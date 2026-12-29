@@ -14,7 +14,6 @@
     '(abort-destroy override copy-stuck copy-ok copy-after-abort never-idle capture no-query dma-stuck dma-ok
                     shared-stuck shared-handle
       capture-query already-aborted barrier-ok barrier-skipped))
-  (def- in? ((k sym) (ks (list sym))) -> bool (not (null (member k ks))))
 
   (on-call on-capturing ((_s int) (status int)) (st-i32 status 0 1) 0)
   (on-call on-destroy-stream ((s int)) (if (not (= s (stream target))) (inc! early)) (inc! stream_destroys) 0)
@@ -102,7 +101,6 @@
           ((eq k 'shared-handle) 50)
           ((in? k '(abort-free abort-destroy override barrier-skipped)) (fx/ cap 2)) (t nil)))
 
-  (def- bit ((b bool)) -> i64 (if b 1 0))
 
   ;; Runs one case and checks the reply, the budget, who was aborted, destroyed and closed, and what was released and
   ;; when.

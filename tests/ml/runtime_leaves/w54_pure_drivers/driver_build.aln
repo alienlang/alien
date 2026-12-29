@@ -12,10 +12,11 @@
   (export Driver make-driver host-target alien-bin step! build! run!)
 
   ;; A driver: its name, the directory for everything built, the alien target, a library directory for its modules, its
-  ;; .aln files with the main program first, its Typed Alien-S files, and C lines after the runtime include. native.aln,
-  ;; which the files import, uses no names of its own but the word tag, which follows the state of every driver.
+  ;; .aln files with the main program first, its Typed Alien-S files, and exports: static objects and functions of the
+  ;; runtime, and words of the driver's state, that other objects of the program import as c_NAME. native.aln, which the
+  ;; files import, uses no names of its own but the word tag, which follows the state of every driver.
   (struct Driver (name str) (dir str) (target str) (lib str) (files (list str)) (leaves (list str))
-          (c-lines (list str)))
+          (exports (list str)))
   (def- shared-lib () -> str "tests/ml/runtime_leaves")
 
   ;; What driver sources ask for: C types, functions and enumerators, fields, table entries, and the words of state.
@@ -54,7 +55,7 @@
            (uses-with-cells u (append (uses-cells u) (nth 1 (car (reverse x))))))
           (t (add-list u x))))
   (def- add-list ((u Uses) xs) -> Uses (if (pairp xs) (add-list (add-uses u (car xs)) (cdr xs)) u))
-  ;; C int variables that a var or inc! form reads, or that a var! form stores.
+  ;; Variables that a var or inc! form reads, or that a var! form stores. Those that aren't words of state are C ints.
   (def- add-vars ((u Uses) xs (pairs bool)) -> Uses
     (if (null xs) u
       (let* ((place (if (pairp (car xs)) (car (car xs)) (car xs))) (more (use-entry u (cat "&" (str place)))))
@@ -71,33 +72,48 @@
 
   ;; ---- C unit and layout ----
 
-  ;; Text of the unit. The table is a constant initializer, except with C lines, which may need the address of a
-  ;; thread-local object.
-  (def- unit-text ((d Driver) (u Uses) (words i64)) -> str
-    (cat "#include \"ext/ml/alien_ml_rt.c\"\n#undef main\n" (string-join (driver-c-lines d) "\n")
-         "\n#define E(x) (void *)(uintptr_t)(x)\n"
-         "static uint64_t w54_cells[" (str (fx+ words 1)) "];\nvoid *w54_entry(int64_t i);\n"
-         "void *w54_entry(int64_t i) {\n    " (if (null (driver-c-lines d)) "static " "") "void *const entries[] = {"
-         (wrapped (cons "w54_cells" (reverse (uses-entries u))) 100 "") "};\n    return entries[i];\n}\n"))
-  ;; Table entries, broken before column 100; col is the end of the last line.
-  (def- wrapped ((xs (list str)) (col i64) (acc str)) -> str
+  ;; Text of the unit.
+  (def- unit-text ((entries (list str)) (words i64)) -> str
+    (cat "#include \"ext/ml/alien_ml_rt.c\"\n#undef main\n#define E(i, x) case i: return (void *)(uintptr_t)(x);\n"
+         "static uint64_t w54_cells[" (str words) "];\nvoid *w54_entry(int64_t i);\n"
+         "void *w54_entry(int64_t i) {\n    switch (i) {\n   " (wrapped entries 0 3 "")
+         "\n    }\n    return NULL;\n}\n"))
+  ;; Entries of the table from number i on, broken before column 100; col is the end of the last line.
+  (def- wrapped ((xs (list str)) (i i64) (col i64) (acc str)) -> str
     (if (null xs) acc
-      (let* ((e (cat " E(" (car xs) "),")) (end (fx+ col (len e))))
-        (if (fx> end 98) (wrapped (cdr xs) (fx+ 7 (len e)) (cat acc "\n       " e))
-            (wrapped (cdr xs) end (cat acc e))))))
+      (let* ((e (cat " E(" (str i) ", " (car xs) ")")) (end (fx+ col (len e))))
+        (if (fx> end 98) (wrapped (cdr xs) (fx+ i 1) (fx+ 3 (len e)) (cat acc "\n   " e))
+            (wrapped (cdr xs) (fx+ i 1) end (cat acc e))))))
 
-  ;; "(name offset)" of each cell and, last, the number of words.
+  ;; "(name offset length)" of each cell and, last, the number of words.
   (def- cell-rows (cells (off i64) (acc (list str))) -> (list str)
     (if (null cells) (cons (str (fx/ off 8)) acc)
-      (cell-rows (cdr cells) (fx+ off (fx* 8 (nth 1 (car cells))))
-                 (cons (cat "(" (str (car (car cells))) " " (str off) ")") acc))))
+      (let ((n (nth 1 (car cells))))
+        (cell-rows (cdr cells) (fx+ off (fx* 8 n))
+                   (cons (cat "(" (str (car (car cells))) " " (str off) " " (str n) ")") acc)))))
+  (def- all-cells ((u Uses)) -> list (append (uses-cells u) '((tag 1))))
+  ;; Offset of the cell called name, or nil.
+  (def- cell-offset (cells (name str) (off i64)) -> (? i64)
+    (cond ((null cells) nil) ((equal (str (car (car cells))) name) off)
+          (t (cell-offset (cdr cells) name (fx+ off (fx* 8 (nth 1 (car cells))))))))
+
+  ;; Entries of the table: the state, what the sources ask for, and what the driver exports.
+  (def- entries-of ((d Driver) (u Uses)) -> (list str)
+    (cons "w54_cells" (c-only (all-cells u) (append (reverse (uses-entries u)) (addresses (driver-exports d))))))
+  (def- addresses ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "&" (car names)) (addresses (cdr names)))))
+  ;; xs without the addresses of variables that are cells.
+  (def- c-only (cells (xs (list str))) -> (list str)
+    (cond ((null xs) nil)
+          ((and (s/starts-with (car xs) "&") (cell-offset cells (sub (car xs) 1 (len (car xs))) 0))
+           (c-only cells (cdr xs)))
+          (t (cons (car xs) (c-only cells (cdr xs))))))
 
   ;; Compiles the unit with cc and returns the text of the generated module driver_layout.
-  (def- compile-unit! ((d Driver) (cc str) (flags (list str)) (obj str)) -> str (!fs !fs-ro !exec)
-    (let* ((u (uses-of (driver-files d) (make-uses (map) (map) nil nil)))
-           (cells (cell-rows (append (uses-cells u) '((tag 1))) 0 nil))
+  (def- compile-unit! ((d Driver) (u Uses) (cc str) (flags (list str)) (obj str)) -> str (!fs !fs-ro !exec)
+    (let* ((cells (cell-rows (all-cells u) 0 nil)) (entries (entries-of d u))
            (src (cat (sub obj 0 (fx- (len obj) 2)) ".c")))
-      (write-file src (unit-text d u (s/parse-uint (car cells))))
+      (write-file src (unit-text entries (s/parse-uint (car cells))))
       (step! (cat "compile " src)
              (append (list cc "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-g"
                            "-gdwarf-4" "-I." "-Iext/ml"
@@ -107,14 +123,44 @@
            (string-join (s/sort-strings (used-rows u (dwarf/layout (read-file obj) (map-keys (uses-names u))) nil))
                         "\n")
            "))\n  (def cells () -> list '(" (string-join (cdr cells) " ")
-           "))\n  (def entries () -> list '(\n\"w54_cells\"\n"
-           (string-join (quoted (reverse (uses-entries u))) "\n") ")))\n")))
-  ;; Layout rows of functions, enumerators, sizes and the fields in use, whose elements may be too. Fields of system
-  ;; types can differ between the headers of two compilers.
+           "))\n  (def entries () -> list '(\n" (string-join (quoted entries) "\n") ")))\n")))
+
+  ;; Makes the exports of the unit obj global symbols. Words of state get theirs from their place after w54_cells.
+  (def- export! ((d Driver) (u Uses) (obj str)) -> any !exec
+    (let ((names (driver-exports d)))
+      (cond ((null names) nil)
+            ((not (s/ends-with (driver-target d) "-linux")) (error "driver_build: exports need an ELF object"))
+            (t (step! "rename exports" (cons "objcopy" (append (renames names) (list obj))))
+               (step! "make exports global"
+                      (cons "objcopy" (append (globals names)
+                                              (append (words-of-state (all-cells u) names (state-at obj))
+                                                      (list obj)))))))))
+  ;; GNU and LLVM objcopy disagree on whether --globalize-symbol in the same run means the old name or the new one.
+  (def- renames ((names (list str))) -> (list str)
+    (if (null names) nil (cons "--redefine-sym" (cons (cat (car names) "=c_" (car names)) (renames (cdr names))))))
+  (def- globals ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "--globalize-symbol=c_" (car names)) (globals (cdr names)))))
+  (def- words-of-state (cells (names (list str)) (at str)) -> (list str)
+    (if (null names) nil
+      (let ((off (cell-offset cells (car names) 0)) (rest (words-of-state cells (cdr names) at)))
+        (if (null off) rest
+          (cons "--add-symbol" (cons (cat "c_" (car names) "=.bss:" (str (fx+ (s/parse-uint at) off)) ",global,object")
+                                     rest))))))
+  ;; Offset of w54_cells in the zeroed data of the unit, in decimal.
+  (def- state-at ((obj str)) -> str !exec
+    (let ((line (first-with " b w54_cells" (s/split-lines (step! "symbols of the unit" (list "nm" "--radix=d" obj))))))
+      (car (s/split-ws line))))
+  (def- first-with ((part str) (lines (list str))) -> str
+    (cond ((null lines) (error (cat "driver_build: no symbol" part))) ((s/ends-with (car lines) part) (car lines))
+          (t (first-with part (cdr lines)))))
+
+  ;; Layout rows of functions, enumerators, sizes and the fields in use, whose elements and lengths may be too. Fields
+  ;; of system types can differ between the headers of two compilers.
   (def- used-rows ((u Uses) (rows (list str)) (acc (list str))) -> (list str)
     (if (null rows) acc
       (let* ((name (string-downcase (sub (car rows) 1 (string-find (car rows) " " 0))))
-             (field (if (s/ends-with name ".item") (sub name 0 (fx- (len name) 5)) name)))
+             (field (cond ((s/ends-with name ".item") (sub name 0 (fx- (len name) 5)))
+                          ((s/ends-with name ".len") (sub name 0 (fx- (len name) 4))) (t name))))
         (used-rows u (cdr rows)
                    (if (or (fx< (string-find name "." 0) 0) (s/ends-with name ".size") (has (uses-fields u) name)
                            (has (uses-fields u) field))
@@ -170,14 +216,16 @@
   ;; Builds dir/name-tag: the C unit with cc and cflags, the driver, its leaves, and objs. Returns the program.
   (def build! ((d Driver) (cc str) (tag str) (cflags (list str)) (objs (list str))) -> str (!fs !fs-ro !exec)
     (let* ((exe (sh/path-join (driver-dir d) (cat (driver-name d) "-" tag))) (unit (cat exe ".o"))
-           (driver (driver-object! d (compile-unit! d cc cflags unit)))
+           (uses (uses-of (driver-files d) (make-uses (map) (map) nil nil)))
+           (driver (driver-object! d (compile-unit! d uses cc cflags unit))) (_exports (export! d uses unit))
            (sanitizer (if (member "-fsanitize=undefined" cflags)
                           (list "-fsanitize=undefined" "-fsanitize-trap=undefined") nil))
            (libs (if (s/ends-with (driver-target d) "-linux") (list "-rdynamic" "-pthread" "-ldl" "-lm")
                      (list "-pthread" "-lm"))))
       (step! (cat "link " exe)
-             (append (cons cc sanitizer) (append (list "-o" exe unit driver)
-                                                 (append (leaf-objects! d cc (driver-leaves d)) (append objs libs)))))
+             (append (cons cc sanitizer)
+                     (append (list "-o" exe unit driver)
+                             (append (leaf-objects! d cc (driver-leaves d)) (append objs libs)))))
       exe))
 
   ;; Runs argv, which must exit with 0 and print marker as its last line. Returns its output.

@@ -1,0 +1,148 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_graphs.aln -- Captured graphs for the teardown probes: a driver
+;;; whose collectives only record a node during a capture, so that work starts with the launch of the graph on the
+;;; stream of the replay, and the requests that capture, replay and free one.
+
+(module w54_pure_drivers.teardown_graphs
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import str :as s)
+  (export graph-driver! on-graph-launch on-node on-gather-node on-kernel-node on-record on-event-wait on-event-free
+          on-stream-done on-timed-record on-timed-query
+          collect! capture-end! capture! replay! replay-request refused! free-graph! free-graph-buffers! graph
+          graph-slot for-slot
+          capture-channel capture-channel! capture-size event close-gen close-gen-at all-groups close-graphs!)
+
+  ;; Nodes captured and graphs that exist; which launch fails, or 0, and the launches since then; and when the event of
+  ;; on-timed-record is done.
+  (def- cells () -> list '((nodes 1) (graphs 1) (fail-at 1) (submits 1) (event-at 1)))
+
+  (def- capturing? () -> bool !ffi (fx= (rd (current-session) RtState.cu.is_capturing) 1))
+  (def- on-begin ((_s int) (_mode i64)) -> i64 (!io !ffi !try)
+    (driver-call 0))
+  (def- on-end ((_s int) (out int)) -> i64 (!io !ffi !try)
+    (driver-call (st-u64 out 0 1) 0))
+  (def- on-instantiate ((out int) (_graph int) (_flags int)) -> i64 (!io !ffi !try)
+    (driver-call (inc! graphs) (st-u64 out 0 2) 0))
+  (def- on-graph-free ((_graph int)) -> i64 (!io !ffi !try)
+    (driver-call 0))
+  (def- on-exec-free ((_exec int)) -> i64 (!io !ffi !try)
+    (driver-call (var! graphs (fx- (var graphs) 1)) 0))
+  ;; Tracking of the group comes before even the first driver call.
+  (def on-graph-launch ((exec int) (s int)) -> i64 (!io !ffi !try)
+    (driver-call (chk (not (= exec 0)) "launch of a graph")
+    (if (fx> (var fail-at) 0) (chk (not (= (call "rt_fallback_bits" (group 0) s) 0)) "launch of an untracked graph") t)
+    (if (and (fx> (var fail-at) 0) (fx= (inc! submits) (var fail-at))) (driver-error) (progn (enqueue! s) 0))))
+
+  ;; A node of communicator comm, or work on stream s outside a capture.
+  (def- node! ((n int) (comm int) (s int)) -> i64 !ffi
+    (if (capturing?) (progn (chk (and (not (= n 0)) (not (= comm 0))) "captured collective") (inc! nodes)) (enqueue! s))
+    0)
+  (def on-node ((_source int) (_dest int) (n int) (_dtype i64) (_op i64) (comm int) (s int)) -> i64 (!io !ffi !try)
+    (driver-call (node! n comm s)))
+  (def on-gather-node ((_source int) (_dest int) (n int) (_dtype i64) (comm int) (s int)) -> i64 (!io !ffi !try)
+    (driver-call (node! n comm s)))
+  (def on-kernel-node ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (params int)
+                       (extra int)) -> i64 (!io !ffi !try)
+    (if (capturing?) (driver-call (inc! nodes) 0) (on-kernel f gx gy gz bx by bz shared s params extra)))
+
+  (def on-record ((e int) (s int)) -> i64 (!io !ffi !try)
+    (driver-call (chk (and (not (= e 0)) (not (= s 0))) "record an event") 0))
+  (def on-event-wait ((s int) (e int) (flags i64)) -> i64 (!io !ffi !try)
+    (driver-call (chk (and (not (= e 0)) (not (= s 0)) (fx= flags 0)) "wait for an event")
+    0))
+  (def on-event-free ((_e int)) -> i64 (!io !ffi !try)
+    (driver-call 0))
+  ;; Work on the stream is done, but its launches still count.
+  (def on-stream-done ((s int)) -> i64 (!io !ffi !try)
+    (driver-call (var! (ready (small s)) 0) 0))
+  ;; The driver of one event, which is done when the work before it is.
+  (def on-timed-record ((_e int) (s int)) -> i64 (!io !ffi !try)
+    (driver-call (var! event-at (var ready (small s))) 0))
+  (def on-timed-query ((_e int)) -> i64 (!io !ffi !try)
+    (driver-call (if (and (fx>= (var event-at) 0) (fx>= (elapsed) (var event-at))) (success) (not-ready))))
+
+  (def graph-driver! ((st int)) -> bool !ffi
+    (var! graphs 0 fail-at 0 submits 0)
+    (on! st RtState.cu.cuStreamBeginCapture_v2 on-begin RtState.cu.cuStreamEndCapture on-end
+         RtState.cu.cuGraphInstantiateWithFlags on-instantiate RtState.cu.cuGraphLaunch on-graph-launch
+         RtState.cu.cuGraphDestroy on-graph-free RtState.cu.cuGraphExecDestroy on-exec-free
+         RtState.cu.cuLaunchKernel on-kernel-node))
+
+  ;;; Requests.
+
+  ;; Captures one collective of group pg, whose request takes the given route.
+  (def collect! ((st int) (verb str) (pg i64) (from i64) (to i64) (route str)) -> bool !ffi
+    (let ((before (var nodes)))
+      (expect-wire! st (if (s/contains verb "ALLGATHER") (cat verb " " (str pg) " " (handle from) " " (handle to))
+                           (sum-request verb pg from to)) route)
+      (chk (fx= (var nodes) (fx+ before 1)) (cat verb ": one captured node"))))
+  ;; Ends a capture and returns the number of the graph.
+  (def capture-end! ((st int)) -> i64 !ffi
+    (let* ((reply (wire! st "CGRAPH_END")) (words (s/split-ws reply)))
+      (chk (and (s/starts-with reply "OK 81 ") (fx= (length words) 3)) (cat "end of a capture: " reply))
+      (let ((id (s/parse-uint (nth 2 words)))) (chk (fx> id 0) "number of a graph") id)))
+  (def capture! ((st int) (verb str) (pg i64) (from i64) (to i64) (route str)) -> i64 !ffi
+    (expect-wire! st "CGRAPH_BEGIN" "")
+    (collect! st verb pg from to route)
+    (capture-end! st))
+
+  (def replay-request ((id i64) (synced i64)) -> str (cat "CGRAPH_RUN " (str id) " " (str synced)))
+  ;; Replays a graph once on user stream sid, where it runs ms.
+  (def replay! ((st int) (id i64) (sid i64) (ms i64) (synced i64)) -> bool !ffi
+    (expect-wire! st (cat "STREAM_SET " (str sid)) "")
+    (let* ((i (small (rd st RtState.cu.stream))) (before (var launches i)))
+      (var! (delay i) ms)
+      (expect-wire! st (replay-request id synced) "")
+      (chk (fx= (var launches i) (fx+ before 1)) "one launch of the graph")))
+  ;; A refused replay names its group and reaches neither the driver nor the fences of the group.
+  (def refused! ((st int) (id i64) (synced i64)) -> bool !ffi
+    (let* ((before (numbers (cell launches))) (reply (wire! st (replay-request id synced))))
+      (chk (and (says? reply "ERR_DIST_GROUP_ABORTED") (equal before (numbers (cell launches))))
+           (cat "stale graph " (str id) " not refused before the launch: " reply))))
+  (def free-graph! ((st int) (id i64)) -> bool !ffi (expect-wire! st (cat "CGRAPH_FREE " (str id)) ""))
+  ;; Frees what graphs of the session keep after that.
+  (def free-graph-buffers! ((st int)) -> bool !ffi
+    (each (i 0 (const RtState.cgraphs.len))
+      (release (rd (graph st i) RtCudaGraph.ref_handles) (rd (graph st i) RtCudaGraph.pinned_pool))))
+  ;; The record of the graph in a slot, and element slot of an array of items of n bytes that follows the slots.
+  (def graph ((st int) (slot i64)) -> int !ffi (addr st RtState.cgraphs slot))
+  (def for-slot ((p int) (slot i64) (n i64)) -> int !ffi
+    (+ p (fx* n (within slot (const RtState.cgraphs.len) "slot of a graph"))))
+  (def graph-slot ((st int) (id i64)) -> i64 !ffi (call "rt_cgraph_lookup" st id))
+
+  ;;; Capture channels.
+
+  (def event () -> i64 11)
+  ;; Generation of group i, which each close raises, and its address.
+  (def close-gen ((i i64)) -> int !ffi (ld-u64 (close-gen-at i) 0))
+  (def close-gen-at ((i i64)) -> int !ffi
+    (+ (ref "g_dist_close_gen") (fx* 8 (within i (macro "RT_MAX_DIST_GROUPS") "generation"))))
+  (def capture-size () -> i64 (const RtDmaCapCtl.size))
+  (def capture-channel ((i i64)) -> int !ffi
+    (+ (ref "g_dma_cap") (fx* (within i (macro "RT_MAX_DIST_GROUPS") "capture channel") (const RtDmaCap.size))))
+  ;; Makes the channel of group i ready, with control page ctl and one event for its work.
+  (def capture-channel! ((i i64) (st int) (ctl int) (gen int)) -> int !ffi
+    (let ((c (capture-channel i)))
+      (assign! c RtDmaCap RtDmaCap.st st RtDmaCap.state (enum RT_DMA_READY) RtDmaCap.map ctl RtDmaCap.dma_gen gen
+               RtDmaCap.ev_done (event))
+      c))
+
+  ;; Bytes of all groups, and the end of tests that used more than two.
+  (def all-groups () -> i64 !ffi (macro "sizeof(g_dist_groups)"))
+  (def close-graphs! () -> bool !ffi
+    (close-tests!)
+    (wr! (nccl) RtNcclApi.ncclReduceScatter 0)
+    (fill! (group 0) 0 (all-groups)))
+
+  ;; For the shared-tail probes.
+  (def- collect-for-c ((st int) (verb str) (pg i64) (from i64) (to i64) (route str)) -> int !ffi
+    (collect! st verb pg from to route) 0)
+  (export-c "graph_collect" collect-for-c ((st c-ptr) (verb c-str) (pg i32) (from i32) (to i32) (route c-str)) -> i32)
+  (export-c "graph_capture_end" capture-end! ((st c-ptr)) -> i32)
+  (export-c "graph_begin" on-begin ((s c-ptr) (mode i32)) -> i32)
+  (export-c "graph_end" on-end ((s c-ptr) (out c-ptr)) -> i32)
+  (export-c "graph_instantiate" on-instantiate ((out c-ptr) (graph c-ptr) (flags u64)) -> i32)
+  (export-c "graph_free" on-graph-free ((graph c-ptr)) -> i32)
+  (export-c "graph_exec_free" on-exec-free ((exec c-ptr)) -> i32)
+  (export-c "graph_node" on-node ((source c-ptr) (dest c-ptr) (n u64) (dtype i32) (op i32) (comm c-ptr) (s c-ptr))
+            -> i32))

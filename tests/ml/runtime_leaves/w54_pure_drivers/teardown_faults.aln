@@ -1,0 +1,159 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_faults.aln -- A teardown reports a fault that a worker or a copy
+;;; of the DMA channel met before it, and an ncclCommDestroy that fails, but not a worker that it stops itself. The
+;;; workers are threads of the runtime on the real clock.
+
+(module w54_pure_drivers.teardown_faults
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import w54_pure_drivers.teardown_graphs :only (event capture-size capture-channel capture-channel! close-gen))
+  (import w54_pure_drivers.teardown_channels :only (on-event-query))
+  (import w54_pure_drivers.teardown_ranks :only (on-failed-destroy))
+  (export test-faults!)
+
+  (extern-c release-store! "w54_release" ((p c-ptr) (v u64)) -> i64)
+
+  ;; Whether the GPU's writes reach the control page, and whether downloads fail.
+  (def- cells () -> list '((writes-land 1) (download-fails 1)))
+  (def- on-wait-value ((_s int) (_p int) (_v int) (_flags i64)) -> i64 (!io !ffi !try) (driver-call 0))
+  (def- on-write-value ((_s int) (p int) (v int) (_flags i64)) -> i64 (!io !ffi !try)
+    (driver-call (if (and (= (g writes-land) 1) (not (= p 0))) (release-store! p v) 0) 0))
+  (on-call on-download ((_dest int) (_source int) (_n int) (_s int)) (count download-fails))
+  (on-call on-channel-copy ((_dest int) (_source int) (_n int) (_s int)) 0)
+  (on-call on-idle-query ((_s int)) 0)
+  (def- value-hooks! ((wait int) (write int)) -> bool !ffi
+    (st-u64 (ref "&g_hrg.wait64") 0 wait)
+    (st-u64 (ref "&g_hrg.write64") 0 write))
+
+  ;; Reductions, gathers and pipeline steps of the DMA channel, whose peer is late, fails or is stopped; the capture
+  ;; channel after an abort; a channel without a function to abort; and the communicator.
+  (def- reduce-cases () -> (list sym) '(reduce-late reduce-late-synced reduce-done reduce-stopped))
+  (def- step-cases () -> (list sym) '(step-late step-stopped put-fails))
+  (def- capture-cases () -> (list sym) '(capture-aborted capture-stuck))
+  (def- cases () -> (list sym)
+    (append (reduce-cases) (append '(gather-fails) (append (step-cases) (append (capture-cases)
+      '(no-abort destroy-fails destroyed))))))
+  ;; Cases whose worker needs the real clock, and their budget in ms.
+  (def- wall-budget ((k sym)) -> i64
+    (case k ((reduce-stopped step-stopped) 60000) (reduce-done 5000) ((reduce-late reduce-late-synced step-late) 20)
+      (t 0)))
+
+  (def- channel () -> int !ffi (ref "g_dma"))
+  (def- drain-queue! ((q int)) -> bool !ffi (call "rt_dma_q_drain" q) t)
+  (def- tensors! ((st int) (i i64)) -> bool !ffi
+    (wr! (addr st RtState.slots i) RtSlot.numel 32 RtSlot.nbytes 128 RtSlot.alloc_bytes 128))
+
+  (def- open-channel! ((st int) (map int) (bytes i64)) -> bool !ffi
+    (let ((c (channel)))
+      (assign! c RtDmaChan RtDmaChan.st st RtDmaChan.state (enum RT_DMA_READY) RtDmaChan.gen (close-gen 0) RtDmaChan.W 2
+               RtDmaChan.rank 0 RtDmaChan.node -1 RtDmaChan.map map RtDmaChan.bytes bytes RtDmaChan.dev map
+               RtDmaChan.s_ag_up (stream up) RtDmaChan.s_ag_dn (stream down) RtDmaChan.s_rs_up (stream up)
+               RtDmaChan.s_rs_dn (stream down) RtDmaChan.s_cp_up (stream up) RtDmaChan.s_cp_dn (stream down)
+               RtDmaChan.scratch (dev 987))
+      (each (i 0 (const RtDmaChan.rs_slot_last.len)) (wr! c (RtDmaChan.rs_slot_last i) 18446744073709551615))))
+
+  ;; A reduction on the worker, for which the peer has only arrived in reduce-done.
+  (def- reduce! ((k sym) (st int) (map int)) -> bool !ffi
+    (let ((c (channel)) (done (eq k 'reduce-done)))
+      (chk (call "rt_dma_ensure_rs_thread" c) "reduction worker")
+      (tensors! st 1)
+      (if done
+        (progn (release-store! (addr map RtDmaCtl.rs_up 1) 1) (release-store! (addr map RtDmaCtl.rs_red 1) 1))
+        0)
+      (expect-wire! st (cat "SHM_DMA_RS_ASYNC 0 " (handle 1) " " (handle 2) " 0 0") "")
+      (if (eq k 'reduce-stopped) t
+        (progn (drain-queue! (addr c RtDmaChan.rsq))
+               (chk (fx= (rd c RtDmaChan.rs_fault) (bit (not done))) (cat "fault of " (str k)))))
+      (if (eq k 'reduce-late-synced) (chk (says? (wire! st "SHM_DMA_SYNC 0") "ERR_DIST_TIMEOUT") "synchronization") t)))
+
+  (def- gather! ((st int)) -> bool !ffi
+    (tensors! st 2)
+    (chk (says? (wire! st (cat "SHM_DMA_AG_ASYNC 0 " (handle 1) " " (handle 2) " 0 0")) "ERR_CUDA") "gather")
+    (chk (fx= (rd (channel) RtDmaChan.ag_fault) 1) "fault of a gather"))
+
+  ;; The checkpoint half has pages of its own.
+  (def- step! ((k sym) (st int)) -> bool !ffi
+    (let ((c (channel)) (bytes 40960))
+      (wr! c RtDmaChan.cp_state (enum RT_DMA_READY) RtDmaChan.cp_map (map! bytes) RtDmaChan.cp_bytes bytes
+           RtDmaChan.cp_kv_stride 4096 RtDmaChan.cp_dkv_stride 4096)
+      (if (eq k 'put-fails)
+        (progn (chk (says? (wire! st (cat "SHM_CP_KV_PUT 0 0 0 0 1 " (handle 1))) "ERR_CUDA") "put")
+               (chk (fx= (rd c RtDmaChan.cp_fault) 1) "fault of a put"))
+        (progn (chk (call "rt_dma_ensure_cp_thread" c) "step worker")
+               (expect-wire! st "SHM_CP_DKV_START 0 1 16" "")
+               (if (eq k 'step-stopped) t
+                 (progn (drain-queue! (addr c RtDmaChan.cpq))
+                        (chk (fx= (rd c RtDmaChan.cp_fault) 1) "fault of a step")))))))
+
+  (def- open-capture! ((k sym) (st int) (map int)) -> bool !ffi
+    (wr! map RtDmaCapCtl.abort_flag 1)
+    (wr! (capture-channel! 0 st map 7) RtDmaCap.bytes (capture-size) RtDmaCap.reg (bit (eq k 'capture-stuck))
+         RtDmaCap.s_up (stream up) RtDmaCap.dev_seq (dev 888) RtDmaCap.has_ev_done 1)
+    (g! cap-ctl 0)
+    (var! event-ready 0)
+    (on! (p2p) RtNcclP2pApi.cuEventQuery on-event-query)
+    (if (eq k 'capture-stuck) (var! (ready (stream up)) -2) t))
+
+  ;; Leaves the group with the fault of the case. Returns the control page and its size, or 0.
+  (def- fault! ((k sym) (st int)) -> (list int) !ffi
+    (cond
+      ((in? k (capture-cases)) (let ((map (map! (capture-size)))) (open-capture! k st map) (list map (capture-size))))
+      ((in? k '(destroy-fails destroyed))
+       (if (eq k 'destroy-fails) (on! (nccl) RtNcclApi.ncclCommDestroy on-failed-destroy) t)
+       '(0 0))
+      (t (let* ((bytes (if (eq k 'reduce-done) (small (call "rt_dma_total_bytes" 2)) (const RtDmaCtl.size)))
+                (map (map! bytes)))
+           (open-channel! st map bytes)
+           (cond ((in? k (reduce-cases)) (reduce! k st map)) ((eq k 'gather-fails) (gather! st))
+                 ((in? k (step-cases)) (step! k st))
+                 (t (wr! (channel) RtDmaChan.rs_fault 1)
+                    (on! (p2p) RtNcclP2pApi.ncclCommAbort nil)
+                    (on! (nccl) RtNcclApi.ncclCommAbort nil)))
+           (list map bytes)))))
+
+  (def- check-communicator! ((k sym) (fine bool) (stuck int) (label str)) -> bool !ffi
+    (chk (cond ((eq k 'no-abort) (and (fx= (var g_r6_destroy_cnt) 0) (fx= (var g_r6_abort_cnt) 0)
+                                      (= (ld-u64 (ref "&g_cublas_stuck_total") 0) (+ stuck 1))))
+               ((or fine (eq k 'destroy-fails)) (and (fx= (var g_r6_destroy_cnt) 1) (fx= (var abort_mask) 0)
+                                                     (fx= (var g_r6_abort_cnt) 0)))
+               (t (and (fx= (var g_r6_destroy_cnt) 0) (fx= (var abort_mask) 1) (fx= (var g_r6_abort_cnt) 1))))
+         label))
+
+  (def- check-fault! ((k sym)) -> bool !ffi
+    (let* ((wall (fx> (wall-budget k) 0)) (fine (in? k '(reduce-done reduce-stopped step-stopped destroyed)))
+           (poison (eq k 'capture-stuck)) (pg (group 0))
+           (label (lambda ((what str)) -> str (cat "fault " (str k) ": " what))))
+      (with-session (st ss reply 2 (if wall (wall-budget k) 60))
+        (on! st RtState.cu.cuMemcpyDtoHAsync_v2 on-download RtState.cu.cuMemcpyDtoDAsync_v2 on-channel-copy)
+        (value-hooks! (ffi-callback on-wait-value ((s c-ptr) (p u64) (v u64) (flags u32)) -> i32)
+                      (ffi-callback on-write-value ((s c-ptr) (p u64) (v u64) (flags u32)) -> i32))
+        (g! writes-land (bit (eq k 'reduce-done)) download-fails (bit (in? k '(gather-fails put-fails))))
+        (if wall (progn (clock! 0) (on! (p2p) RtNcclP2pApi.cuStreamQuery on-idle-query)) t)
+        (fill! (channel) 0 (const RtDmaChan.size))
+        (fill! (capture-channel 0) 0 (const RtDmaCap.size))
+        (let* ((peer (group-snapshot (group 1))) (map (fault! k st)) (generation (close-gen 0))
+               (stuck (ld-u64 (ref "&g_cublas_stuck_total") 0)))
+          (wr! pg RtDistGroup.bf16_send_buf 0)
+          (wire! st "DIST_DESTROY 0")
+          (chk (says? (text-at reply) (cond (fine "OK 81") (poison "ERR_SESSION_POISONED")
+                                            ((eq k 'destroy-fails) "ERR_DIST_NCCL") (t "ERR_DIST_TIMEOUT")))
+               (label (text-at reply)))
+          (chk (and (no-deadline?) (fx= (rd pg RtDistGroup.active) 0) (= (rd pg RtDistGroup.nccl_comm) 0)
+                    (= (close-gen 0) (+ generation 1))) (label "group"))
+          (chk (and (same? peer (group 1) (const RtDistGroup.size)) (fx= (rd st RtState.poisoned) (bit poison))
+                    (= (rd (capture-channel 0) RtDmaCap.dma_gen) 0)) (label "peer, poison or capture channel"))
+          (check-communicator! k fine stuck (label "communicator"))
+          (cond (poison
+                 (chk (and (fx= (elapsed) 60) (fx= (var releases) 0)
+                           (fx= (rd (nth 0 map) RtDmaCapCtl.abort_flag) 1)) (label "quarantine"))
+                 (unmap! (nth 0 map) (small (nth 1 map))))
+                (t (chk (or (= (nth 0 map) 0) (fx= (var releases) 1)) (label "releases"))))
+          (chk (or (not (eq k 'destroy-fails)) (says? (wire! st "DIST_DESTROY 0") "ERR_INVALID_ARG"))
+               (label "second teardown"))
+          (release peer)))))
+
+  (def test-faults! () -> bool !ffi
+    (each (i 0 (length (cases))) (check-fault! (nth i (cases))))
+    (value-hooks! 0 0)
+    (on! (nccl) RtNcclApi.ncclCommAbort nil)
+    (on! (p2p) RtNcclP2pApi.ncclCommAbort nil RtNcclP2pApi.cuStreamQuery nil RtNcclP2pApi.cuEventQuery nil)
+    (close-tests!)))

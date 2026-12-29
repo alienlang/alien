@@ -2,7 +2,7 @@
 ;;; for a failed DIST_ALLREDUCE_SLICE ncclAllReduce launch.
 ;;;
 ;;; Compiled via `alien --alien-s --hidden -O2 --verify-ir --out-obj` (0 UND, STV_HIDDEN) and linked into
-;;; m18_w8d_teardown_probes_test.aln. The C bridge in m18_w8d_slice_helpers.aln only issues wire commands and
+;;; m18_w8d_teardown_probes_test.aln. w54_pure_drivers/teardown_slices.aln only issues wire commands and
 ;;; records observations: every scenario, expected code, drain time and invariant lives here.
 ;;;
 ;;; Encodings (all i64):

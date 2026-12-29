@@ -1,0 +1,124 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_slices.aln -- DIST_ALLREDUCE_SLICE whose launch fails: the reply
+;;; comes when the output can't change any more, or the session is poisoned. The scenarios and what they must give are
+;;; in ../m18_w8d_slice_policy_s.aln, and this file sends the requests and writes down what happens.
+
+(module w54_pure_drivers.teardown_slices
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import w54_pure_drivers.teardown_model)
+  (export test-slices!)
+
+  (extern-c slice-count "w8d_slice_case_count" () -> i64)
+  (extern-c slice-case "w8d_slice_case_spec" ((i i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c slice-verdict "w8d_slice_check_verdict" ((spec c-ptr) (spec-n i64) (seen c-ptr) (seen-n i64)) -> i64)
+
+  ;; The scenario; the arguments of the last launch of group 0, the launches and when the last one was; writes to the
+  ;; output, and those while the group was busy; and the record that the ranks exchange before a launch.
+  (def- cells () -> list
+    '((slice-spec 1) (slice-call 5) (slice-calls 1) (slice-at 1) (output-writes 1) (hot-writes 1) (slice-record 1)))
+  (def- spec ((i i64)) -> i64 !ffi (small (ld-i64 (g slice-spec) (fx* 8 (within i 12 "spec")))))
+  (def- output () -> i64 131072)
+
+  (on-call on-broken-query ((_s int)) (driver-error))
+  (on-call on-slice-upload ((dest int) (source int) (n int))
+    (if (= dest (output)) (progn (var! output-writes 1) (if (busy?) (inc! hot-writes) 0)) 0)
+    (if (= n (const DistPreflight.size)) (copy! (g slice-record) source (const DistPreflight.size)) t)
+    0)
+  ;; Both ranks have the same record.
+  (on-call on-slice-download ((dest int) (_source int) (n int))
+    (let ((size (const DistPreflight.size)))
+      (chk (= n (fx* 2 size)) "download of the records")
+      (each (i 0 2) (copy! (+ dest (fx* i size)) (g slice-record) size)))
+    0)
+  ;; Modes of a scenario: 3 and 5 have no cuStreamQuery, and 4 has one that fails.
+  (on-call on-slice-reduce ((source int) (dest int) (n int) (dtype i64) (op i64) (comm int) (s int))
+    (chk (fx= dtype (enum ncclFloat32)) "type of a slice")
+    (inc! slice-calls)
+    (var! slice-at (small (clock)))
+    (if (= comm 1)
+      (progn
+        (words! (cell slice-call) (list source dest n op s))
+        (if (fx= (spec 1) 0) t (run! s 25 (case (spec 2) (1 (stuck)) ((2 5) (dead)) (t (runs))) 1))
+        (if (fx= (spec 2) 4) (on! (p2p) RtNcclP2pApi.cuStreamQuery on-broken-query) t)
+        (if (fx= (spec 0) 0) 0 3))
+      (progn (run! s 5 (runs) (small comm)) 0)))
+
+  ;; Code of a reply in the scenarios.
+  (def- code-of ((reply str)) -> i64
+    (cond ((says? reply "ERR_SESSION_POISONED") 3) ((says? reply "ERR_DIST_GROUP_ABORTED") 4)
+          ((says? reply "ERR_DIST_NCCL") 1)
+          ((and (says? reply "OK 81") (not (says? reply "ERR_"))) 0) (t 5)))
+
+  (def- open-slices! ((ss int) (reply int)) -> int !ffi
+    (let ((st (model-session! ss reply)))
+      (on! st RtState.cu.cuMemcpyHtoD_v2 on-slice-upload RtState.cu.cuMemcpyDtoH_v2 on-slice-download)
+      (wr! st RtState.active_handles 2 RtState.last_new_slot 2)
+      (each (i 1 3)
+        (let ((s (addr st RtState.slots i)))
+          (wr! s RtSlot.alloc_bytes (call "rt_cuda_align_alloc" (rd s RtSlot.nbytes)))))
+      (on! (nccl) RtNcclApi.ncclAllReduce on-slice-reduce)
+      (model! (op-ms) 0)
+      (if (or (fx= (spec 2) 3) (fx= (spec 2) 5)) (on! (p2p) RtNcclP2pApi.cuStreamQuery nil) t)
+      (var! slice-calls 0 hot-writes 0 output-writes 0 slice-at (small (clock)))
+      (fill! (cell slice-call) 0 40)
+      st))
+
+  (def- send! ((st int) (pg i64) (from i64) (to i64) (off i64) (numel i64) (op i64)) -> i64 !ffi
+    (code-of (wire! st (cat "DIST_ALLREDUCE_SLICE " (str pg) " 1 " (nth op '("sum" "mean" "max")) " " (handle from) " "
+                            (handle to) " " (str off) " " (str numel)))))
+  ;; Frees the output and uploads twice. The first upload takes the free block of the records, and the second the
+  ;; output.
+  (def- reuse-output! ((st int)) -> i64 !ffi
+    (let ((upload "UPLOAD_INLINE f32 1 0000803f"))
+      (wire! st (cat "FREE " (handle 2)))
+      (wire! st upload)
+      (code-of (wire! st upload))))
+
+  ;; Runs the scenario and writes the 24 words that the policy checks.
+  (def- run-slice! ((seen int)) -> bool !ffi
+    (let* ((ss (record RtCudaStreamsState)) (reply (alloc 1024)) (st (open-slices! ss reply)) (pg (group 0))
+           (from (if (fx= (spec 3) 0) 1 2)) (slice! (lambda () -> i64 (send! st 0 from 2 (spec 6) (spec 7) (spec 8)))))
+      (if (fx= (spec 4) 0) t (expect-wire! st "STREAM_SET 1" ""))
+      (if (fx= (spec 5) 0) t (run! (stream user3) 60 (runs) 2))
+      (let* ((peer (group-snapshot (group 1))) (code (slice!)) (calls (var slice-calls)))
+        (words! seen
+          (list code (bit (says? (text-at reply) "DIST_ALLREDUCE_SLICE ncclAllReduce failed"))
+                (- (clock) (var slice-at))
+                (bit (busy?)) (rd st RtState.poisoned)
+                (bit (and (fx= (rd pg RtDistGroup.aborted) 1) (= (rd pg RtDistGroup.nccl_comm) 0))) (var abort_mask)
+                calls))
+        (words! (+ seen 128) (list (bit (tail-busy? (stream user3)))))
+        (copy! (+ seen 144) (cell slice-call) 40)
+        (let* ((again (slice!)) (more (fx- (var slice-calls) calls)) (upload (reuse-output! st))
+               (kept (peer-kept? peer))
+               (ended (code-of (wire! st "DIST_DESTROY 0"))) (peer-code (send! st 1 1 1 0 16 0)))
+          (words! (+ seen 64)
+            (list again more upload (var output-writes) (var hot-writes) ended
+                  (fx+ (fx+ (faults (early-releases)) (faults (early-streams)))
+                       (fx+ (faults (hangs)) (faults (dangling))))
+                  (bit kept)))
+          (words! (+ seen 136) (list peer-code))
+          (words! (+ seen 184) (list (bit (not (no-deadline?))))))
+        (release peer))
+      (end-model! st)
+      (release ss reply)))
+
+  (def- spec-text () -> str !ffi (string-join (words-text (g slice-spec) 12) " "))
+  (def- words-text ((p int) (n i64)) -> (list str) !ffi
+    (if (fx= n 0) nil (cons (str (ld-i64 p 0)) (words-text (+ p 8) (fx- n 1)))))
+
+  (def test-slices! () -> bool !ffi
+    (env! "ALIEN_ML_NCCL_TIMEOUT_MS" nil)
+    (g! slice-record (zalloc (const DistPreflight.size)))
+    (each (i 0 (slice-count))
+      (let ((s (zalloc 96)) (seen (alloc 192)))
+        (chk (fx= (slice-case i s 96) 0) "scenario of a slice")
+        (g! slice-spec s)
+        (run-slice! seen)
+        (let ((bad (slice-verdict s 96 seen 192)))
+          (chk (fx= bad 0) (cat "slice " (str i) " (" (spec-text) "): mask 0x" (hex (unsigned bad)) ", saw "
+                                (string-join (words-text seen 24) " "))))
+        (release s seen)))
+    (release (g slice-record))
+    (on! (p2p) RtNcclP2pApi.cuStreamQuery nil RtNcclP2pApi.cuEventQuery nil)
+    (close-tests!)))

@@ -1,0 +1,418 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_events.aln -- Events that track replays. A capture reserves those
+;;; of its groups, so no replay ever creates one, not even the first on a stream that is made later. A replay on a
+;;; recycled stream handle waits for the event of the work before it, and one that is refused changes nothing.
+
+(module w54_pure_drivers.teardown_events
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import w54_pure_drivers.teardown_graphs)
+  (export test-zero-alloc! test-rollback! test-verified-replay!)
+
+  ;;; Driver of 256 events, two of which belong to others: 254 to the arena and 255 to the session. While denied is 1
+  ;;; nobody may create one, and left tells how many more can be made, where a negative number has no end.
+  ;;; For replays on a recycled stream: the event to wait for, or 0, how often that was done, whether the wait fails,
+  ;;; and whether the peer rejects the replay. last-slot is the slot of a capture that failed.
+  (def- cells () -> list
+    '((creates 1) (live 1) (left 1) (mode 1) (denied 1) (used 256) (done-at 256)
+      (tail-event 1) (waits 1) (wait-fails 1) (rejects 1) (last-slot 1)))
+  (def- arena-event () -> i64 254)
+  (def- session-event () -> i64 255)
+  (def- never () -> i64 1000000000000)
+  (def- all-events () -> i64 62) ;; Two for each of the 31 entries of a group.
+  (def- used? ((e int)) -> bool !ffi (fx= (var used (small e)) 1))
+
+  (on-call on-mode ((place int)) (let ((old (var mode))) (var! mode (ld-i32 place 0)) (st-i32 place 0 old) 0))
+  (def- unused ((i i64)) -> i64 !ffi (if (fx= (var used i) 0) i (unused (fx+ i 1))))
+  (on-call on-create ((out int) (flags i64))
+    (chk (and (fx= (var denied) 0) (fx= flags 2)
+              (or (fx= (rd (current-session) RtState.cu.is_capturing) 0)
+                  (fx= (var mode) (macro "CU_STREAM_CAPTURE_MODE_RELAXED"))))
+         "creation of an event")
+    (inc! creates)
+    (if (fx= (var left) 0) 2
+      (let ((e (unused 1)))
+        (var! left (fx- (var left) 1) (used e) 1 (done-at e) 0)
+        (inc! live)
+        (st-u64 out 0 e)
+        0)))
+  (on-call on-free-event ((e int))
+    (chk (used? e) "event freed twice")
+    (var! (used (small e)) 0 live (fx- (var live) (bit (< e (arena-event)))))
+    0)
+  (on-call on-event-record ((e int) (s int))
+    (chk (used? e) "record of a freed event")
+    (var! (done-at (small e)) (if (< s (streams)) (fx+ 1000 (var ready (small s))) (never)))
+    0)
+  (def- done-event? ((e int)) -> bool !ffi
+    (chk (used? e) "query of a freed event")
+    (>= (clock) (var done-at (small e))))
+  (on-call on-event-state ((e int)) (if (done-event? e) (success) (not-ready)))
+
+  ;;; Sessions.
+
+  (def- arena! () -> bool !ffi
+    (wr! (group 0) RtDistGroup.p2p_ar_ready 1 RtDistGroup.p2p_max_bytes 64 RtDistGroup.p2p_cta_stride 4096
+         RtDistGroup.p2p_self_ptr (dev 123) RtDistGroup.p2p_order_ev (arena-event))
+    (var! (used (arena-event)) 1))
+  (def- forget-tracking! () -> bool !ffi (fill! (ref "g_fallback") 0 (macro "sizeof(g_fallback)")))
+  ;; Entry i of the streams that group g tracks.
+  (def- entry-of ((g i64) (i i64)) -> int !ffi
+    (+ (ref "g_fallback") (fx* (fx+ (fx* (within g (macro "RT_MAX_DIST_GROUPS") "group") 31) (within i 31 "entry"))
+                               (const RtWork.size))))
+
+  (def- event-session! ((st int) (ss int) (arena bool)) -> bool !ffi
+    (forget-tracking!)
+    (fill! (ref "g_detached") 0 (macro "sizeof(g_detached)"))
+    (each (i 0 256) (var! (used i) 0))
+    (var! creates 0 live 0 mode 0 left -1 denied 0)
+    (graph-driver! st)
+    (on! st RtState.cu.cuThreadExchangeStreamCaptureMode on-mode RtState.cu.cuEventCreate on-create
+         RtState.cu.cuEventRecord on-event-record RtState.cu.cuEventDestroy_v2 on-free-event
+         RtState.cu.cuStreamWaitEvent on-event-wait RtState.cu.cuStreamSynchronize on-stream-done)
+    (on! (p2p) RtNcclP2pApi.cuEventQuery on-event-state)
+    (on! (nccl) RtNcclApi.ncclAllReduce on-node RtNcclApi.ncclAllGather on-gather-node)
+    (each (i 3 5) (slot! st i 32 (dev 65536)))
+    (wr! st RtState.active_handles 4 RtState.last_new_slot 4)
+    (wr! ss RtCudaStreamsState.has_comm_stream 1 RtCudaStreamsState.comm_stream (stream shared))
+    (each (i 0 2) (wr! (group i) RtDistGroup.bf16_send_buf 0 RtDistGroup.nccl_comm_stream 0))
+    (var! g_nccl_comm_stream_active 0)
+    (if arena (arena!) t)
+    (wr! st RtState.cu.cap_rejoin_ev (session-event))
+    (var! (used (session-event)) 1))
+  (def- end-events! ((st int)) -> bool !ffi
+    (var! denied 0)
+    (free-graph-buffers! st)
+    (forget-tracking!)
+    (on! (p2p) RtNcclP2pApi.cuEventQuery nil))
+  (defmacro with-events (bind &rest body)
+    (let ((st (nth 0 bind)) (ss (nth 1 bind)))
+      `(with-session (,st ,ss ,(nth 2 bind) 2 100)
+         (event-session! ,st ,ss ,(nth 3 bind)) ,@body (end-events! ,st))))
+
+  ;;; No events during a replay. v is 0 for an NCCL capture, 1 for a peer-to-peer request without an arena and 2 with
+  ;;; one, which tensors 3 and 4 are too large for.
+
+  (def- verb ((v i64)) -> str (if (fx= v 0) "NCCL_ALLREDUCE_CAPTURE" "DIST_P2P_ALLREDUCE"))
+  (def- capture-sum! ((st int) (v i64) (from i64) (to i64)) -> i64 !ffi
+    (capture! st (verb v) 0 from to (if (and (fx= v 2) (fx= from 1)) "p2p" "nccl")))
+  (def- shared-streams () -> i64 2147483648) ;; Bit 31 of the streams of a group: work that has no event.
+
+  ;; Replays on every stream, one of which was made after the capture and one is the caller's, while nobody may create
+  ;; an event. To leave, the caller may ask for the two of a detached tail and doesn't get them.
+  (def- check-replays! ((st int) (id i64) (ms i64)) -> bool !ffi
+    (let ((sids '(0 1 2 3 5 -1)))
+      (var! denied 1)
+      (each (_round 0 2)
+        (let ((before (var creates)))
+          (each (i 0 6) (replay! st id (nth i sids) ms 0))
+          (expect-wire! st "STREAM_SET 0" "")
+          (caller-stream! st (stream last))
+          (var! (delay (stream last)) ms)
+          (expect-wire! st (cat (replay-request id 0) " 3") "")
+          (chk (fx= (var creates) before) "a replay creates events")
+          (var! denied 0 left 0)
+          (caller-stream! st -1)
+          (var! denied 1)
+          (chk (fx<= (fx- (var creates) before) 2) "events of a detached tail")))
+      (chk (fx< (rd (group 0) RtDistGroup.fallback_streams) (shared-streams)) "work without an event")))
+
+  ;; Too few events end the capture before its node exists. The next try keeps what there is. Returns the slot.
+  (def- check-scarcity! ((st int) (cmd str)) -> i64 !ffi
+    (let ((pg (group 0)) (before (var nodes)))
+      (var! left 0)
+      (each (try 0 8)
+        (let ((more (if (fx= (fxand try 1) 1) (fx* 3 try) 0)) (had (var live)))
+          (var! left more)
+          (expect-wire! st "CGRAPH_BEGIN" "")
+          (let ((slot (rd st RtState.cu.capturing_gid)) (reply (wire! st cmd)))
+            (chk (and (says? reply "ERR_CAPTURE") (fx= (var live) (fx+ had (fx* 2 (fx/ more 2))))
+                      (fx= (var nodes) before) (fx= (var mode) 0)) (cat "capture without events: " reply))
+            (chk (and (fx= (rd (graph st slot) RtCudaGraph.dma_pg_mask) 0) (fx= (rd pg RtDistGroup.fallback_streams) 0)
+                      (fx= (rd pg RtDistGroup.aborted) 0) (fx= (rd st RtState.poisoned) 0)
+                      (fx= (rd st RtState.cu.is_capturing) 0)) "state after a capture without events")
+            (g! last-slot slot))))
+      (count last-slot)))
+
+  (def- bits-in ((v i64)) -> i64 (if (fx= v 0) 0 (fx+ (fxand v 1) (bits-in (fxshr v 1)))))
+  ;; All 31 entries of a group, 16 of them for streams of the caller. One more is refused before the launch.
+  (def- check-full-table! ((st int) (ss int) (id i64)) -> bool !ffi
+    (let* ((pg (group 0)) (slot (graph-slot st id)) (table (addr ss RtCudaStreamsState.streams))
+           (n (fx* (const RtCudaStreamsState.streams.len) (const RtCudaStreamsState.streams.item)))
+           (saved (copied table n)) (sid (rd ss RtCudaStreamsState.active_sid)) (code (alloc 64)) (text (alloc 256)))
+      (wr! pg RtDistGroup.fallback_streams 0)
+      (each (i 1 32)
+        (let ((s (fx+ (streams) i)))
+          (wr! ss RtCudaStreamsState.active_sid (if (fx< i 16) i 0))
+          (if (fx< i 16) (wr! ss (RtCudaStreamsState.streams i) s) t)
+          (chk (call "rt_dma_cap_graph_wait_ev" st slot s code text 256) (cat "entry " (str i)))
+          (call "rt_track_done" st s)
+          (let ((work (call "rt_fallback_bits" pg s)))
+            (chk (and (fx< (rd pg RtDistGroup.fallback_streams) (shared-streams)) (not (= work 0))
+                      (not (= (rd work RtWork.done) 0))) (cat "event of entry " (str i))))))
+      (chk (not (call "rt_dma_cap_graph_wait_ev" st slot (fx+ (streams) 32) code text 256)) "entry 32")
+      (chk (and (equal (text-at code) "ERR_CUDA") (fx= (rd pg RtDistGroup.fallback_streams) (fx- (shared-streams) 1))
+                (fx= (var live) (all-events))) "state after entry 32")
+      (copy! table saved n)
+      (wr! ss RtCudaStreamsState.active_sid sid)
+      (wr! pg RtDistGroup.fallback_streams 0)
+      (release saved code text)))
+
+  ;; Puts back a group that was destroyed, with its arena if it had one.
+  (def- group-again! ((saved int) (v i64)) -> bool !ffi
+    (copy! (group 0) saved (const RtDistGroup.size))
+    (var! (used (arena-event)) (bit (fx= v 2)) denied 0))
+
+  (def- check-events! ((v i64)) -> bool !ffi
+    (with-events (st ss reply (fx= v 2))
+      (let* ((pg (group 0)) (peer (group 1)) (saved (group-snapshot pg)) (cmd (sum-request (verb v) 0 1 2))
+             (slot (check-scarcity! st cmd)) (code (alloc 64)) (text (alloc 256)))
+        (var! left (fx- (all-events) (var live)))
+        (expect-wire! st "CGRAPH_BEGIN" "")
+        (chk (fx= (rd st RtState.cu.capturing_gid) slot) "slot of the next try")
+        (expect-wire! st cmd "")
+        (expect-wire! st cmd "")
+        (chk (and (fx= (var live) (all-events)) (fx= (var left) 0) (= (rd (entry-of 1 0) RtWork.pre) 0)
+                  (= (rd (entry-of 1 0) RtWork.spare) 0)) "events of one group")
+        ;; A member with only a channel replays on the event of that and reserves nothing. No channel is behind it here.
+        (chk (and (call "rt_capture_group" st 1 7 nil code text 256) (fx= (var live) (all-events))) "channel member")
+        (wr! (graph st slot) RtCudaGraph.dma_pg_mask (fx- (rd (graph st slot) RtCudaGraph.dma_pg_mask) 2))
+        (chk (and (not (call "rt_dma_cap_graph_wait_ev" st slot (stream user1) code text 256))
+                  (fx= (rd pg RtDistGroup.fallback_streams) 0)) "replay during the capture")
+        (release code text)
+        (let* ((id (capture-end! st)) (only (capture-sum! st v 3 4)))
+          (wr! ss (RtCudaStreamsState.stream_used 5) 1 (RtCudaStreamsState.streams 5) (stream lane))
+          (check-replays! st id 0)
+          (check-replays! st only 45)
+          (chk (and (fx= (bits-in (rd pg RtDistGroup.fallback_streams)) 7)
+                    (fx= (rd peer RtDistGroup.fallback_streams) 0))
+               "seven streams of the group")
+          (check-full-table! st ss only)
+          (check-reuse! st v (check-arena-again! st v id only) only saved))
+        (release saved))))
+
+  ;; The end of the arena revokes its graphs. Those of NCCL and of a new arena keep the same events. Returns the graph
+  ;; that can still run.
+  (def- check-arena-again! ((st int) (v i64) (id i64) (only i64)) -> i64 !ffi
+    (let ((pg (group 0)))
+      (wr! pg RtDistGroup.world_size 1)
+      (fill! (cell ready) 0 (fx* 8 (streams)))
+      (if (fx= v 2)
+        (progn
+          (expect-wire! st "DIST_P2P_AR_FREE 0" "")
+          (chk (fx= (var live) (all-events)) "events without an arena")
+          (wr! pg RtDistGroup.world_size 2)
+          (refused! st id 0)
+          (check-replays! st only 0)
+          (arena!)
+          (let ((again (capture-sum! st v 1 2))) (wr! pg RtDistGroup.world_size 1) again))
+        id)))
+
+  ;; The end of the group waits for its replays and frees each event once. A new group gets new ones. A sibling that
+  ;; got none stays in quarantine, and the replay of another group doesn't try again for it.
+  (def- check-reuse! ((st int) (v i64) (id i64) (only i64) (saved int)) -> bool !ffi
+    (let ((pg (group 0)) (peer (group 1)))
+      (check-replays! st id 45)
+      (expect-wire! st "DIST_DESTROY 0" "")
+      (chk (and (fx= (elapsed) 45) (fx= (var live) 0) (fx= (var destroyed_early) 0) (fx= (var early) 0)
+                (fx= (rd st RtState.poisoned) 0)) "end of the group")
+      (refused! st id 0)
+      (refused! st only 0)
+      (group-again! saved v)
+      (var! left (all-events))
+      (let ((again (capture-sum! st v 1 2)))
+        (chk (fx= (var live) (all-events)) "events of the new group")
+        (check-replays! st again 0)
+        (wr! pg RtDistGroup.world_size 1)
+        (expect-wire! st "DIST_DESTROY 0" "")
+        (chk (fx= (var live) 0) "end of the new group"))
+      (group-again! saved v)
+      (var! left 0)
+      (launch! st 1 1 0 "DIST_P2P_ALLREDUCE" "nccl")
+      (chk (fx= (rd peer RtDistGroup.fallback_streams) (fx+ (shared-streams) 2)) "sibling without events")
+      (var! left (all-events))
+      (check-replays! st (capture-sum! st v 1 2) 0)
+      (chk (and (fx= (var live) (all-events)) (fx>= (rd peer RtDistGroup.fallback_streams) (shared-streams)))
+           "no new try for the sibling")
+      (chk (says? (wire! st "DIST_DESTROY 1") "ERR_SESSION_POISONED") "end of the sibling")))
+
+  ;; Without event functions a capture still works, and the teardown waits for the stream of the replay.
+  (def- check-no-events! ((missing i64)) -> bool !ffi
+    (with-events (st ss reply nil)
+      (case missing
+        (0 (on! st RtState.cu.cuEventCreate nil))
+        (1 (on! st RtState.cu.cuEventRecord nil))
+        (t (on! (p2p) RtNcclP2pApi.cuEventQuery nil)))
+      (let ((id (capture-sum! st 0 1 2)))
+        (chk (and (fx= (var creates) 0) (= (rd (entry-of 0 0) RtWork.pre) 0)) "capture without event functions")
+        (replay! st id 1 45 0)
+        (chk (fx= (rd (group 0) RtDistGroup.fallback_streams) 2) "stream of the replay")
+        (expect-wire! st "DIST_DESTROY 0" "")
+        (chk (and (fx= (elapsed) 45) (fx= (var destroyed_early) 0) (fx= (var creates) 0)) "end without events"))))
+
+  (def test-zero-alloc! () -> bool !ffi
+    (each (v 0 3) (check-events! v))
+    (each (missing 0 3) (check-no-events! missing)))
+
+  ;;; Replays on a stream handle that the caller has recycled. The event of the old work belongs to the old queue.
+
+  (on-call on-tail-wait ((s int) (e int) (flags i64))
+    (chk (and (= s (stream last)) (fx= flags 0) (= e (g tail-event)) (not (done-event? e))) "wait for the old work")
+    (inc! waits)
+    (if (fx= (var wait-fails) 1) (driver-error)
+      (progn (var! (ready (stream last)) (fx- (var done-at (small e)) 1000)) 0)))
+  (on-call on-mark ((e int) (s int) (flags i64))
+    (chk (and (fx= (rd (current-session) RtState.cu.is_capturing) 1) (fx= flags (macro "RT_CU_EVENT_RECORD_EXTERNAL"))
+              (not (= e 0)) (not (= s 0))) "mark in a graph")
+    0)
+
+  ;; The exchange of headers with the peer: header 0 is sent, and 1 and 2 are received.
+  (def- header-size () -> i64 (const RtFxHdr.size))
+  (def- exchange () -> int !ffi (ref "&g_fx"))
+  (def- sent () -> int !ffi (rd (exchange) RtFxState.hbuf))
+  (def- received-at ((i i64)) -> int !ffi (+ (rd (exchange) RtFxState.dbuf) (fx* (fx+ i 1) (header-size))))
+  ;; Before a replay on the recycled stream is agreed on, nothing was launched, and the group still tracks the old work.
+  (on-call on-header-gather ((source int) (dest int) (n int) (dtype i64) (comm int) (s int))
+    (let ((pg (group 0)) (op (rd (sent) RtFxHdr.pf.op_code)))
+      (chk (and (= source (rd (exchange) RtFxState.dbuf)) (= dest (received-at 0)) (= n (header-size))
+                (fx= dtype (enum ncclUint8)) (not (= comm 0))) "exchange of headers")
+      (if (and (= s (stream last)) (not (fx= op (macro "RT_DIST_OP_GRAPH_COMMIT"))))
+        (let ((work (call "rt_fallback_bits" pg s)))
+          (chk (and (fx= (var launches (stream last)) 0)
+                    (fx= op (if (fx= (var wait-fails) 1) -1 (macro "RT_DIST_OP_GRAPH_RUN")))) "agreement on the replay")
+          (chk (if (= (g tail-event) 0)
+                 (and (fx= (rd pg RtDistGroup.fallback_streams) 0) (fx= (rd pg RtDistGroup.p2p_has_last_stream) 0))
+                 (and (not (= work 0)) (= (rd work RtWork.done) (g tail-event)))) "tracking of the old work"))
+        t)
+      0))
+
+  (extern-c c-build-header "dllm_as_fx_build_hdr"
+            ((out c-ptr) (n i64) (record c-ptr) (record-n i64) (config c-ptr) (config-n i64)) -> i64)
+  ;; The header of the peer, which agrees or, when it rejects, has the operation -1.
+  (def- peer-header! ((out int)) -> bool !ffi
+    (let* ((h (sent)) (schedule (copied (addr h RtFxHdr.pf) (const DistPreflight.size)))
+           (config (record DllmFxHdrCfg DllmFxHdrCfg.rank 1 DllmFxHdrCfg.block_cap (rd h RtFxHdr.block_cap)
+                           DllmFxHdrCfg.graph_req (rd h RtFxHdr.graph_req))))
+      (if (fx= (var rejects) 1) (wr! schedule DistPreflight.op_code -1) t)
+      (chk (fx= (c-build-header out (header-size) schedule (const DistPreflight.size) config (const DllmFxHdrCfg.size))
+                0)
+           "header of the peer")
+      (release schedule config)))
+  (on-call on-header-download ((dest int) (source int) (n int) (s int))
+    (chk (and (= n (header-size)) (= s (rd (current-session) RtState.cu.stream))) "download of a header")
+    (if (= source (received-at 0)) (copy! dest (sent) (header-size))
+      (progn (chk (= source (received-at 1)) "source of a header") (peer-header! dest)))
+    0)
+  (def on-copy ((_dest int) (_source int) (_n int) (_s int)) -> i64 (!io !ffi !try)
+    (driver-call 0))
+  (export-c "copy_ok" on-copy ((dest u64) (source u64) (n u64) (s c-ptr)) -> i32)
+
+  (def on-verified-launch ((exec int) (s int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (chk (and (= s (stream last)) (not (= (g tail-event) 0)) (fx= (var wait-fails) 0) (fx= (var rejects) 0))
+           "launch of a verified replay")
+      (chk (and (fx= (var waits) 1) (done-event? (g tail-event)))
+           (cat "verified replay at " (str (elapsed)) " ms after " (str (var waits)) " waits"))
+      (var! (delay (stream last)) (fx+ (elapsed) 3))
+      (on-graph-launch exec s)))
+
+  ;; A replay commits to both groups or to none: the second one can't take the stream, because its table is full or the
+  ;; wait for its old work fails.
+  (def- check-rollback! ((full bool)) -> bool !ffi
+    (with-events (st ss reply t)
+      (let ((pg (group 0)) (last (group 1)) (code (alloc 64)) (text (alloc 256)))
+        (expect-wire! st "CGRAPH_BEGIN" "")
+        (collect! st "DIST_P2P_ALLREDUCE" 0 1 2 "p2p")
+        (collect! st "NCCL_ALLREDUCE_CAPTURE" 1 1 2 "nccl")
+        (let ((slot (graph-slot st (capture-end! st))))
+          (chk (and (not (call "rt_dist_graph_has" slot)) (fx= (rd (graph st slot) RtCudaGraph.dma_pg_mask) 196608))
+               "graph of two groups")
+          (caller-stream! st (stream last))
+          (var! (ready (stream last)) 45)
+          (each (i 0 (if full 16 1))
+            (let ((s (if full (fx+ (streams) i) (stream last))))
+              (call "rt_track_stream" st last s)
+              (call "rt_track_done" st s)))
+          (let ((mask (rd last RtDistGroup.fallback_streams)))
+            (chk (fx= mask (if full 2147418113 1)) "streams of the second group")
+            (g! tail-event (rd (entry-of 1 0) RtWork.done))
+            (chk (not (= (g tail-event) 0)) "event of the second group")
+            (var! waits 0 wait-fails 1 (ready (stream last)) 0)
+            (on! st RtState.cu.cuStreamWaitEvent on-tail-wait)
+            (chk (and (not (call "rt_dma_cap_graph_wait_ev" st slot (stream last) code text 256))
+                      (equal (text-at code) "ERR_CUDA")) "replay that can't be tracked")
+            (chk (and (fx= (rd pg RtDistGroup.fallback_streams) 0) (fx= (rd pg RtDistGroup.p2p_has_last_stream) 0)
+                      (fx= (var waits) (bit (not full)))) "first group")
+            (chk (and (fx= (rd last RtDistGroup.fallback_streams) mask)
+                      (= (rd (entry-of 1 0) RtWork.done) (g tail-event))) "second group")))
+        (release code text))))
+  (def test-rollback! () -> bool !ffi (check-rollback! nil) (check-rollback! t))
+
+  ;; Work of 45 ms on the stream of the caller, whose handle is then recycled. The tensors are others than in the
+  ;; graph, but the arena is the same.
+  (def- old-work! ((st int)) -> bool !ffi
+    (each (i 3 5) (slot! st i 16 (dev (fx* 65536 (fx+ i 2)))))
+    (caller-stream! st (stream last))
+    (var! (delay (stream last)) 45)
+    (expect-wire! st (sum-request "DIST_P2P_ALLREDUCE" 0 3 4) "p2p")
+    (let ((work (call "rt_fallback_bits" (group 0) (stream last))))
+      (chk (and (not (= work 0)) (not (= (rd work RtWork.done) 0)) (fx= (var launches (stream last)) 1)) "old work")
+      (g! tail-event (rd work RtWork.done)))
+    (chk (and (fx= (var done-at (count tail-event)) 1045) (fx= (rd (group 0) RtDistGroup.p2p_has_last_stream) 1))
+         "event of the old work")
+    (caller-stream! st -1)
+    (var! (ready (stream last)) 0 (launches (stream last)) 0))
+
+  ;; After a replay that didn't run, the group tracks what it did before.
+  (def- check-unchanged! ((k sym) (mask i64)) -> bool !ffi
+    (let* ((pg (group 0)) (work (call "rt_fallback_bits" pg (stream last))))
+      (chk (and (fx= (rd pg RtDistGroup.fallback_streams) mask)
+                (fx= (rd pg RtDistGroup.p2p_has_last_stream) (bit (not (eq k 'peer-idle))))) "streams after a refusal")
+      (chk (or (= (g tail-event) 0)
+               (and (= (rd pg RtDistGroup.p2p_last_stream) (stream last)) (not (= work 0))
+                    (= (rd work RtWork.done) (g tail-event)))) "old work after a refusal")
+      (chk (or (fx= (var wait-fails) 0) (not (done-event? (g tail-event)))) "old work is running")))
+
+  (def- check-verified! ((k sym)) -> bool !ffi
+    (with-events (st ss reply t)
+      (let* ((pg (group 0)) (headers (zalloc (fx* 3 (header-size)))) (graphs (ref "&g_dg"))
+             (rejected (in? k '(peer-idle peer-reused)))
+             (saved (copied (exchange) (const RtFxState.size)))
+             (saved-graphs (copied graphs (const RtDistGraphState.size))))
+        (assign! (exchange) RtFxState RtFxState.enabled 1 RtFxState.syms 1 RtFxState.hbuf headers)
+        (assign! graphs RtDistGraphState RtDistGraphState.tried 1 RtDistGraphState.env 1)
+        (on! graphs RtDistGraphState.cuEventRecordWithFlags on-mark)
+        (wr! pg RtDistGroup.fx_graph_ok 1)
+        (on! (nccl) RtNcclApi.ncclAllGather on-header-gather)
+        (var! rejects 0 wait-fails 0)
+        (on! st RtState.cu.cuMemcpyDtoHAsync_v2 on-header-download RtState.cu.cuMemcpyDtoDAsync_v2 on-copy)
+        (expect-wire! st "CGRAPH_BEGIN" "")
+        (collect! st "DIST_P2P_ALLREDUCE" 0 1 2 "p2p")
+        (expect-wire! st (cat "DIST_ALLREDUCE 0 1 sum " (handle 1) " " (handle 2)) "")
+        (let* ((id (capture-end! st)) (slot (graph-slot st id))
+               (verified (for-slot (ref "g_dgraph") slot (const RtDistGraph.size))))
+          (chk (and (call "rt_dist_graph_has" slot) (fx= (rd verified RtDistGraph.fin_commit) 1)
+                    (fx= (ld-u16 (for-slot (ref "g_p2p_cap") slot 2) 0) 1) (fx= (rd pg RtDistGroup.fallback_streams) 0))
+               "verified graph")
+          (g! tail-event 0)
+          (var! waits 0 wait-fails (bit (eq k 'wait-fails)) rejects (bit rejected))
+          (if (eq k 'peer-idle) t (old-work! st))
+          (caller-stream! st (stream last))
+          (on! st RtState.cu.cuStreamWaitEvent on-tail-wait RtState.cu.cuGraphLaunch on-verified-launch)
+          (let ((mask (rd pg RtDistGroup.fallback_streams)) (runs (eq k 'replay)))
+            (wire! st (cat (replay-request id 1) " 1"))
+            (chk (says? (text-at reply) (cond ((eq k 'wait-fails) "ERR_CUDA") (rejected "ERR_DIST_PEER_REJECTED")
+                                              (t "OK 81")))
+                 (cat "verified replay " (str k) ": " (text-at reply)))
+            ;; One exchange for the capture, one before the replay and, if that runs, one after it.
+            (chk (and (= (rd (exchange) RtFxState.n_hdr) (if runs 3 2)) (fx= (rd pg RtDistGroup.aborted) 0)
+                      (fx= (rd st RtState.poisoned) 0)) (cat "verified replay " (str k) ": exchanges"))
+            (chk (and (fx= (var waits) (bit (not (eq k 'peer-idle)))) (fx= (var launches (stream last)) (bit runs)))
+                 (cat "verified replay " (str k) ": launches"))
+            (if runs t (check-unchanged! k mask)))
+          (caller-stream! st -1)
+          (free-graph! st id))
+        (copy! (exchange) saved (const RtFxState.size))
+        (copy! graphs saved-graphs (const RtDistGraphState.size))
+        (release headers saved saved-graphs))))
+  (def test-verified-replay! () -> bool !ffi
+    (let ((cases '(replay wait-fails peer-idle peer-reused))) (each (i 0 4) (check-verified! (nth i cases))))))

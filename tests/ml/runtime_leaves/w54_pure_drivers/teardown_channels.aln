@@ -6,44 +6,38 @@
 (module w54_pure_drivers.teardown_channels
   (import w54_pure_drivers.native)
   (import w54_pure_drivers.teardown_script)
-  (export test-channels!)
+  (export test-channels! on-event-query)
 
-  (extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
-  (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
   (extern-c c-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
   (extern-c c-sleep "probe_sleep" ((ts c-ptr) (rest c-ptr)) -> i32)
 
   ;; Driver calls: events synchronized; device and host buffers, registrations, streams, events and modules released;
   ;; those of them too early; whether the stop flags were ever missing while the driver was asked; whether unregistering
-  ;; fails; and the control block of the DMA channel.
+  ;; fails; the control blocks of the DMA and the capture channel; and when the event of the latter is done.
   (def- cells () -> list
     '((ev-syncs 1) (mem-frees 1) (host-frees 1) (unregs 1) (stream-dels 1) (event-dels 1) (module-dels 1) (too-early 1)
       (no-stop 1) (unreg-fails 1)
-      (dma-ctl 1)))
-  (def- in? ((k sym) (ks (list sym))) -> bool (not (null (member k ks))))
-  (def- bit ((b bool)) -> i64 (if b 1 0))
-  (def- driver-error () -> i64 999)
+      (dma-ctl 1) (cap-ctl 1) (event-ready 1)))
 
   ;;; Driver. Streams UP to USER3 belong to channels; one whose time is -999 fails to answer.
 
   (def- quiet-from? ((i i64)) -> bool !ffi (or (fx= i 12)
                                                (and (or (fx= (var ready i) 0) (done? i)) (quiet-from? (fx+ i 1)))))
-  (def- event-done? () -> bool !ffi (and (fx>= (var h3_ev_ready) 0) (>= (clock) (fx+ 1000 (var h3_ev_ready)))))
-  (def- channels-idle? () -> bool !ffi (and (or (fx= (var h3_ev_ready) 0) (event-done?)) (quiet-from? (stream up))))
+  (def- event-done? () -> bool !ffi (and (fx>= (var event-ready) 0) (>= (clock) (fx+ 1000 (var event-ready)))))
+  (def- channels-idle? () -> bool !ffi (and (or (fx= (var event-ready) 0) (event-done?)) (quiet-from? (stream up))))
   (on-call on-channel-query ((s int))
     (let ((i (small s)))
       (chk (fx< i 12) "unknown stream")
       (if (fx>= i (stream up)) (note-stops!) t)
       (cond ((fx= (var ready i) -999) (driver-error)) ((done? i) (success)) (t (not-ready)))))
   (def on-event-query ((_e int)) -> i64 (!io !ffi !try)
-    (driver-call (note-stops!) (cond ((fx= (var h3_ev_ready) -999) (driver-error)) ((event-done?) (success))
+    (driver-call (note-stops!) (cond ((fx= (var event-ready) -999) (driver-error)) ((event-done?) (success))
                                      (t (not-ready)))))
-  (export-c "h3_ev_query" on-event-query ((e c-ptr)) -> i32)
 
   ;; Every flag that a peer or a kernel may wait for must be released before the driver is asked.
   (def- released () -> int 9223372036854775807)
   (def- note-stops! () -> bool !ffi
-    (let ((dma (g dma-ctl)) (cap (ld-u64 (ref "&h3_cap_ctl") 0)))
+    (let ((dma (g dma-ctl)) (cap (g cap-ctl)))
       (if (or (= dma 0)
               (and (= (rd dma RtDmaCtl.cp_dkv_rdy 0) (released))
                    (= (ld-u64 (addr dma RtDmaCtl.cp_dkv_dn 0) 0) (released))
@@ -64,20 +58,13 @@
   (on-call on-event-delete ((_e int)) (in-time!) (bump! event-dels) 0)
   (on-call on-module-unload ((_m int)) (in-time!) (bump! module-dels) 0)
 
-  (def- osg () -> int !ffi (ref "&g_osg"))
   (def- dma-size () -> i64 (const RtDmaCtl.size))
   (def- cap-size () -> i64 (const RtDmaCapCtl.size))
-  (def- map! ((n i64)) -> int !ffi
-    (let ((p (c-mmap 0 n (macro "PROT_READ | PROT_WRITE") (macro "MAP_PRIVATE | MAP_ANONYMOUS") -1 0)))
-      (chk (< p 18446744073709551615) "mmap")
-      p))
-  (def- unmap! ((p int) (n i64)) -> bool !ffi (chk (fx= (c-munmap p n) 0) "munmap"))
   (def- mapped-zero? ((p int) (n i64)) -> bool !ffi (fx= (ld-u8 p (fx- n 1)) 0))
   (def- reset-channels! () -> bool !ffi
     (g! ev-syncs 0 mem-frees 0 host-frees 0 unregs 0 stream-dels 0 event-dels 0 module-dels 0 too-early 0 no-stop 0
-        unreg-fails 0 dma-ctl 0)
-    (st-u64 (ref "&h3_cap_ctl") 0 0)
-    (var! h3_ev_ready 0))
+        unreg-fails 0 dma-ctl 0 cap-ctl 0)
+    (var! event-ready 0))
 
   ;;; Channels, all ready.
 
@@ -113,11 +100,11 @@
          RtDmaCap.s_up (stream up) RtDmaCap.s_dn (stream down) RtDmaCap.has_ev_done 1 RtDmaCap.ev_done 49
          RtDmaCap.ev_fork 50
          RtDmaCap.dev_stage (dev 13107) RtDmaCap.dev_seq (dev 17476) RtDmaCap.mod 21845)
-    (st-u64 (ref "&h3_cap_ctl") 0 map)
+    (g! cap-ctl map)
     (case k
-      (cap-stuck (var! h3_ev_ready 10 (ready (stream up)) 180))
-      (cap-ev-stuck (var! h3_ev_ready 180))
-      (cap-ok (var! h3_ev_ready 15 (ready (stream up)) 30 (ready (stream down)) 45))
+      (cap-stuck (var! event-ready 10 (ready (stream up)) 180))
+      (cap-ev-stuck (var! event-ready 180))
+      (cap-ok (var! event-ready 15 (ready (stream up)) 30 (ready (stream down)) 45))
       (cap-err (var! (ready (stream down)) -999))
       (t t)))
   (def- open-hostred! ((k sym) (st int) (map int)) -> bool !ffi

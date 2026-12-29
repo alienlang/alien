@@ -1,8 +1,8 @@
 ;;; tests/ml/runtime_leaves/w54_pure_drivers/probe_clock.als -- Clock, sleep and heap of the C runtime under the
 ;;; teardown probes. Worker threads of the runtime call them, so they can't be plain Alien.
 ;;;
-;;; The first four words of the driver's state hold the addresses of rpc_ms, rpc_tick, probe_on_calloc and
-;;; probe_on_free. While rpc_ms isn't 0 it is the monotonic clock in milliseconds, and only sleeping moves it.
+;;; The driver's state starts with four words: the monotonic clock in milliseconds, which only sleeping moves while it
+;;; isn't 0, and whether a probe wants to know of each sleep, calloc and free.
 
 (extern-leaf entry "w54_entry" ((i i64)) -> i64)
 (extern-leaf c_clock "clock_gettime" ((id i64) (ts i64)) -> i64)
@@ -19,12 +19,8 @@
 (def- put_word ((a i64) (i i64) (v i64)) -> i64
   (let-mv ((p (ptr u64 mut)) (z i64)) (call-leaf words (+ a (shl i 3))) (ptr-put-u64! p z v) (return 0)))
 
-;; Address of C variable i, or 0 before the driver starts, and its value.
-(def- at_var ((i i64)) -> i64 (return (call-leaf word (call-leaf entry 0) i)))
-(def- var ((i i64)) -> i64
-  (let ((a i64 (call-leaf at_var i)))
-    (if (= a 0) (return 0))
-    (return (call-leaf word a 0))))
+;; Word i of the state.
+(def- var ((i i64)) -> i64 (return (call-leaf word (call-leaf entry 0) i)))
 
 ;; clock_gettime. Clock 1 is CLOCK_MONOTONIC on Linux.
 (def probe_clock ((id i64) (ts i64)) -> i64
@@ -39,7 +35,7 @@
   (let ((ms i64 (call-leaf var 0)))
     (if (= ms 0) (return (call-leaf c_sleep ts rest)))
     (set! ms (+ ms (+ (* (call-leaf word ts 0) 1000) (udiv (+ (call-leaf word ts 1) 999999) 1000000))))
-    (call-leaf put_word (call-leaf at_var 0) 0 ms)
+    (call-leaf put_word (call-leaf entry 0) 0 ms)
     (if (!= (call-leaf var 1) 0) (call-leaf tell_tick))
     (return 0)))
 

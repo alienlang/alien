@@ -1,0 +1,269 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_unrelated.aln -- Teardowns next to work that isn't the group's:
+;;; the runtime may ask once whether the device is busy, and then aborts the communicator, because destroying it would
+;;; wait for all work. It drains only what the group launched, also when a launch failed or made its stream itself.
+
+(module w54_pure_drivers.teardown_unrelated
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (import w54_pure_drivers.teardown_graphs :only
+          (capture-channel capture-channel! capture-size close-gen all-groups event))
+  (import w54_pure_drivers.teardown_channels :only (on-event-query))
+  (export test-unrelated! test-implicit-streams!)
+
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; Events created, when each is done, and whether an all-gather fails.
+  (def- cells () -> list '((created 1) (done-in 8) (gather-fails 1)))
+  (def- all-reduce () -> str "DIST_P2P_ALLREDUCE")
+
+  ;;; Work of others.
+
+  (on-call on-partial-kernel ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int)
+                              (params int) (extra int))
+    (on-kernel f gx gy gz bx by bz shared s params extra)
+    (driver-error))
+
+  (def- busy-cases () -> (list sym)
+    '(copy copy-alone arena-copy compute user graph plan peer-event grace free-grace lazy failed-dma))
+  ;; An asynchronous copy of the session on stream s, which takes ms.
+  (def- start-copy! ((st int) (s i64) (ms i64)) -> bool !ffi
+    (wr! st RtState.cu.async_dma_pending 1 RtState.cu.async_dma_stream s)
+    (var! (ready s) ms))
+
+  ;; Work of the group that ends some time after the abort.
+  (def- grace-work! ((st int)) -> bool !ffi
+    (let ((pg (group 0)))
+      (launch! st 0 1 10 (all-reduce) "nccl")
+      (on! st RtState.cu.cuStreamSynchronize on-fence)
+      (expect-wire! st "SYNC" "")
+      (chk (fx= (rd (group 1) RtDistGroup.fallback_streams) 0) "synchronized peer")
+      (wr! pg RtDistGroup.p2p_ar_ready 1 RtDistGroup.p2p_max_bytes 4096 RtDistGroup.p2p_cta_stride 4096
+           RtDistGroup.p2p_self_ptr (dev 123))
+      (launch! st 0 0 -3 (all-reduce) "p2p")))
+
+  ;; A launch of the capture channel that fails after its kernel started.
+  (def- failed-launch! ((st int)) -> bool !ffi
+    (let ((c (capture-channel! 0 st (map! (capture-size)) 9)))
+      (wr! c RtDmaCap.tried 1 RtDmaCap.gen (close-gen 0) RtDmaCap.W 2 RtDmaCap.cfg_has_min_bytes 1
+           RtDmaCap.bytes (capture-size) RtDmaCap.dev_seq (dev 888) RtDmaCap.ev_done 0)
+      (on! st RtState.cu.cuLaunchKernel on-partial-kernel)
+      (var! (delay (stream user1)) 20)
+      (expect-wire! st "STREAM_SET 1" "")
+      (chk (says? (wire! st (sum-request "NCCL_ALLREDUCE_CAPTURE" 0 1 2)) "ERR_CUDA") "failed launch")
+      (chk (and (fx= (var launches (stream user1)) 1) (fx= (rd (group 0) RtDistGroup.fallback_streams) 2))
+           "stream of a failed launch")
+      (expect-wire! st "STREAM_SET 0" "")))
+
+  (def- busy-work! ((k sym) (st int) (ss int) (ms i64)) -> bool !ffi
+    (let ((pg (group 0)))
+      (case k
+        ((copy copy-alone) (start-copy! st (stream session) ms))
+        (arena-copy
+          (wr! pg RtDistGroup.world_size 1 RtDistGroup.p2p_ar_ready 1)
+          (wr! ss RtCudaStreamsState.h2d_stream (stream up))
+          (start-copy! st (stream up) ms))
+        (compute (var! (ready (stream session)) ms))
+        (user (var! (ready (stream user1)) ms))
+        ((graph plan)
+          (wr! st RtState.live_cgraph_count (bit (eq k 'graph)) RtState.live_plan_cgraph_count (bit (eq k 'plan)))
+          (launch! st 0 1 ms (all-reduce) "nccl"))
+        (peer-event
+          (assign! (capture-channel 1) RtDmaCap RtDmaCap.st st RtDmaCap.state (enum RT_DMA_READY) RtDmaCap.has_ev_done 1
+                   RtDmaCap.ev_done (event))
+          (on! (p2p) RtNcclP2pApi.cuEventQuery on-event-query)
+          (g! cap-ctl 0)
+          (var! event-ready ms))
+        ((grace free-grace) (grace-work! st))
+        (lazy ;; The runtime hasn't looked for cuStreamQuery yet.
+          (let ((lib (c-dlopen 0 (macro "RTLD_NOW"))))
+            (chk (not (= lib 0)) "dlopen")
+            (wr! st RtState.cu.dl_handle lib)
+            (wr! pg RtDistGroup.nccl_comm_stream 0)
+            (wr! (group 1) RtDistGroup.nccl_last_done_slot_plus1 1)
+            (wr! (p2p) RtNcclP2pApi.cu_tried 0 RtNcclP2pApi.cuStreamQuery 0)))
+        (t (failed-launch! st)))))
+
+  (def- check-busy! ((k sym) (slow bool)) -> bool !ffi
+    (let* ((grace (in? k '(grace free-grace))) (timeout (or grace (eq k 'failed-dma))) (lazy (eq k 'lazy))
+           (cap (cond (slow 30000) (grace 100) (t 60))) (ms (if slow 6000 75)) (pg (group 0))
+           (label (lambda ((what str)) -> str (cat "unrelated " (str k) (if slow ", slow: " ": ") what))))
+      (with-session (st ss reply (if (eq k 'copy-alone) 1 2) cap)
+        (wr! pg RtDistGroup.bf16_send_buf 0)
+        (wr! ss (RtCudaStreamsState.stream_used 4) 0)
+        (busy-work! k st ss ms)
+        (fill! (cell polls) 0 (fx* 8 (streams)))
+        (on! st RtState.cu.cuStreamSynchronize on-count-sync)
+        (wire! st (if (eq k 'free-grace) "DIST_P2P_AR_FREE 0" "DIST_DESTROY 0"))
+        (chk (says? (text-at reply) (if timeout "ERR_DIST_TIMEOUT" "OK 81")) (label (text-at reply)))
+        (chk (and (fx= (var early) 0) (fx= (var destroyed_early) 0) (fx= (rd st RtState.poisoned) 0)
+                  (fx= (var g_r6_sync_cnt) 0)
+                  (fx= (rd pg RtDistGroup.active) (bit (eq k 'free-grace)))) (label "state"))
+        (chk (fx= (elapsed) (cond (grace (if slow 4002 52)) ((eq k 'failed-dma) 20) (t 0))) (label "wait"))
+        (chk (and (fx= (var abort_mask) (bit (not lazy))) (fx= (var g_r6_destroy_cnt) (bit lazy)))
+             (label "communicator"))
+        (case k
+          (lazy (let ((lib (rd st RtState.cu.dl_handle)))
+                  (chk (and (= (rd (p2p) RtNcclP2pApi.cuStreamQuery) (c-dlsym lib "cuStreamQuery"))
+                            (fx= (var polls (stream other)) 1)) (label "cuStreamQuery of the library"))
+                  (call "rt_nccl_p2p_on_cuda_dlclose" lib)
+                  (c-dlclose lib)
+                  t))
+          (failed-dma (chk (and (fx> (var polls (stream user1)) 0) (fx= (var releases) 1)
+                                (= (rd (capture-channel 0) RtDmaCap.map) 0)) (label "failed launch is awaited")))
+          (user (chk (fx= (var polls (stream user1)) 1) (label "one poll")))
+          (arena-copy (chk (and (fx= (rd st RtState.cu.async_dma_pending) 1) (fx= (var polls (stream up)) 1))
+                           (label "copy is left alone")))
+          ((copy copy-alone) (chk (and (fx= (rd st RtState.cu.async_dma_pending) 1)
+                                       (= (rd st RtState.cu.async_dma_stream)
+                                          (stream session))) (label "copy is left alone")))
+          (t t))
+        (if (in? k '(copy-alone peer-event lazy)) t (launch! st 2 1 20 (all-reduce) "nccl"))
+        (fill! (capture-channel 1) 0 (const RtDmaCap.size))
+        (var! event-ready 0))))
+
+  (def- each-speed! ((cases (list sym)) (check! (fn (sym bool) bool !ffi))) -> bool !ffi
+    (each (slow 0 2) (each (i 0 (length cases)) (funcall check! (nth i cases) (fx= slow 1)))))
+  (def test-unrelated! () -> bool !ffi
+    (each-speed! (busy-cases) (lambda ((k sym) (slow bool)) -> bool (check-busy! k slow)))
+    (close-tests!)
+    (fill! (group 0) 0 (all-groups)))
+
+  ;;; Collectives that make the shared stream themselves. In the first ones it runs work of the peer when group 0 ends,
+  ;;; and in the others the group's own.
+
+  (def- sibling-cases () -> (list sym)
+    '(peer-gather peer-bucket peer-scatter peer-exchange peer-after-refusal peer-after-exchange))
+  (def- own-cases () -> (list sym) '(own-gather own-scatter own-exchange own-grace failed-gather captured))
+
+  (on-call on-implicit-stream ((out int) (_flags i64)) (st-u64 out 0 (stream shared)) 0)
+  (on-call on-implicit-event ((out int) (_flags i64))
+    (chk (fx< (var created) 8) "ninth event")
+    (st-u64 out 0 (inc! created))
+    0)
+  (def- index-of-event ((e int)) -> i64 (fx- (small e) 1))
+  (on-call on-implicit-record ((e int) (s int)) (var! (done-in (index-of-event e)) (var ready (small s))) 0)
+  (on-call on-implicit-sync ((e int))
+    (let ((end (fx+ 1000 (var done-in (index-of-event e))))) (if (> end (clock)) (clock! end) t) 0))
+  (on-call on-implicit-event-free ((_e int)) 0)
+  (on-call on-implicit-wait ((_s int) (_e int) (_flags i64)) 0)
+  (on-call on-implicit-copy ((_dest int) (_source int) (_n int) (s int)) (enqueue! s) 0)
+  (on-call on-implicit-gather ((_source int) (_dest int) (_n int) (_dtype i64) (_comm int) (s int))
+    (enqueue! s)
+    (if (fx= (var gather-fails) 1) 2 0))
+  (on-call on-implicit-scatter ((_source int) (_dest int) (_n int) (_dtype i64) (_op i64) (_comm int) (s int))
+    (enqueue! s) 0)
+  (on-call on-implicit-group () 0)
+  (on-call on-implicit-send ((_source int) (_n int) (_dtype i64) (_rank i64) (_comm int) (s int)) (enqueue! s) 0)
+  (on-call on-implicit-receive ((_dest int) (_n int) (_dtype i64) (_rank i64) (_comm int) (_s int)) 0)
+
+  (def- open-implicit! ((st int) (ss int)) -> bool !ffi
+    (each (i 0 2) (wr! (group i) RtDistGroup.nccl_comm_stream 0))
+    (var! g_nccl_comm_stream_active 0 gather-fails 0 created 0)
+    (each (i 0 8) (var! (done-in i) 0))
+    (wr! ss (RtCudaStreamsState.stream_used 4) 0 (RtCudaStreamsState.streams 4) 0)
+    (on! st RtState.cu.cuStreamCreate on-implicit-stream RtState.cu.cuEventCreate on-implicit-event
+         RtState.cu.cuEventRecord on-implicit-record
+         RtState.cu.cuEventSynchronize on-implicit-sync RtState.cu.cuEventDestroy_v2 on-implicit-event-free
+         RtState.cu.cuMemcpyDtoDAsync_v2 on-implicit-copy)
+    (on! ss RtCudaStreamsState.cuStreamWaitEvent on-implicit-wait)
+    (on! (nccl) RtNcclApi.ncclAllGather on-implicit-gather RtNcclApi.ncclReduceScatter on-implicit-scatter)
+    (wr! (p2p) RtNcclP2pApi.p2p_ok 1)
+    (on! (p2p) RtNcclP2pApi.ncclGroupStart on-implicit-group RtNcclP2pApi.ncclGroupEnd on-implicit-group
+         RtNcclP2pApi.ncclSend on-implicit-send RtNcclP2pApi.ncclRecv on-implicit-receive)
+    (slot! st 3 32 (dev 196608))
+    (each (i 4 6)
+      (let ((s (addr st RtState.slots i)))
+        (slot! st i 16 (dev (fx* 65536 i)))
+        (wr! s RtSlot.dtype (enum DT_BF16) RtSlot.nbytes 32 RtSlot.alloc_bytes 32))))
+
+  ;; Requests of group pg. The event is that of the request, or 0 to wait for the result.
+  (def- gather ((pg i64) (event i64)) -> str !ffi
+    (cat "FSDP_P2P_AG_ASYNC " (str pg) " " (handle 1) " " (handle 3) " 0 " (str event)))
+  (def- scatter ((pg i64)) -> str !ffi (cat "FSDP_P2P_RS_ASYNC " (str pg) " " (handle 3) " " (handle 1) " 0 0"))
+  (def- exchange ((pg i64) (event i64)) -> str !ffi
+    (cat "HYBRID_TBE_QCOMMS " (str pg) " 1 " (handle 4) " " (handle 5) " bf16 8 0 " (str event) " 2 2"))
+  (def- shared-for! ((ms i64)) -> bool !ffi (var! (delay (stream shared)) ms))
+
+  ;; Launches before the end of group 0. Work of the peer takes ms.
+  (def- implicit-work! ((k sym) (st int) (ms i64)) -> bool !ffi
+    (let ((pg (group 0)) (run! (lambda ((after i64) (cmd str)) -> bool (shared-for! after) (expect-wire! st cmd ""))))
+      (case k
+        (peer-gather (run! ms (gather 1 0)))
+        (peer-after-refusal
+          (chk (and (says? (wire! st (cat "FSDP_P2P_AG_ASYNC 0 " (handle 1) " " (handle 3) " 99 0")) "ERR_INVALID_ARG")
+                    (fx= (rd pg RtDistGroup.fallback_streams) 0)) "refused request")
+          (run! ms (gather 1 0)))
+        (peer-bucket
+          (expect-wire! st "EVENT_CREATE 0" " 1")
+          (run! 5 (gather 1 1))
+          (expect-wire! st "EVENT_SYNC 1" "")
+          (run! (fx+ 5 ms) (cat "NCCL_BUCKET_ALLREDUCE_ASYNC 1 sum 0 0 1 " (handle 1))))
+        (peer-scatter (run! ms (scatter 1)))
+        (peer-exchange (expect-wire! st "EVENT_CREATE 0" " 1") (run! ms (exchange 1 1)))
+        (peer-after-exchange
+          (run! 5 (exchange 0 0))
+          (chk (and (fx= (rd pg RtDistGroup.fallback_streams) 0) (fx= (elapsed) 5))
+               "exchange that waits for its result")
+          (run! (fx+ 5 ms) (gather 1 0)))
+        (own-gather (run! 25 (gather 0 0)))
+        (own-scatter (run! 25 (scatter 0)))
+        (own-grace (run! -3 (gather 0 0)))
+        (own-exchange (expect-wire! st "EVENT_CREATE 0" " 1") (run! 25 (exchange 0 1)))
+        (t ;; failed-gather
+          (shared-for! 25)
+          (var! gather-fails 1)
+          (chk (and (says? (wire! st (gather 0 0)) "ERR_DIST_NCCL") (fx= (rd pg RtDistGroup.aborted) 1)
+                    (not (fx= (rd pg RtDistGroup.fallback_streams) 0))) "failed gather")
+          (var! g_r6_abort_cnt 0 abort_mask 0)))))
+
+  ;; Both collectives refuse to run in a capture, before they make a stream.
+  (def- check-in-capture! ((st int) (ss int)) -> bool !ffi
+    (let ((clean? (lambda () -> bool (and (fx= (rd (group 0) RtDistGroup.fallback_streams) 0)
+                                          (fx= (rd ss RtCudaStreamsState.has_comm_stream) 0)))))
+      (wr! st RtState.cu.is_capturing 1)
+      (chk (and (says? (wire! st (gather 0 0)) "cannot run during CUDA Graph capture") (clean?)) "gather in a capture")
+      (wr! st RtState.poisoned 0)
+      (chk (and (says? (wire! st (exchange 0 0)) "cannot run during graph capture") (clean?)) "exchange in a capture")))
+
+  (def- check-implicit-end! ((k sym) (slow bool) (st int) (ss int) (reply int)) -> bool !ffi
+    (let* ((pg (group 0)) (sibling (in? k (sibling-cases))) (grace (eq k 'own-grace)) (saved (group-snapshot (group 1)))
+           (start (elapsed)) (label (lambda ((what str)) -> str
+                                      (cat "implicit " (str k) (if slow ", slow: " ": ") what))))
+      (chk (and (fx= (rd ss RtCudaStreamsState.has_comm_stream) 1)
+                (= (rd ss RtCudaStreamsState.comm_stream) (stream shared)) (fx> (var launches (stream shared)) 0))
+           (label "shared stream"))
+      (fill! (cell polls) 0 (fx* 8 (streams)))
+      (on! st RtState.cu.cuStreamSynchronize on-count-sync)
+      (wire! st "DIST_DESTROY 0")
+      (chk (and (says? (text-at reply) (if grace "ERR_DIST_TIMEOUT" "OK 81")) (fx= (rd pg RtDistGroup.active) 0))
+           (label (text-at reply)))
+      (chk (and (fx= (var early) 0) (fx= (var destroyed_early) 0) (fx= (rd st RtState.poisoned) 0)
+                (fx= (var g_r6_sync_cnt) 0) (no-deadline?)) (label "state"))
+      (chk (same? saved (group 1) (const RtDistGroup.size)) (label "peer changed"))
+      (release saved)
+      (chk (fx= (fx- (elapsed) start) (cond (sibling 0) (grace (if slow 4002 52)) (t 25))) (label "wait"))
+      (chk (fx= (var abort_mask) (bit (or sibling grace))) (label "aborts"))
+      (chk (fx= (var g_r6_destroy_cnt) (bit (not (or sibling (in? k '(own-grace failed-gather))))))
+           (label "communicator"))
+      (chk (cond (sibling (fx= (var polls (stream shared)) 1)) (grace (fx= (var releases) 1))
+                 (t (and (fx= (var releases) 1) (fx> (var polls (stream shared)) 0)))) (label "polls or releases"))
+      (if (or sibling grace) (launch! st 2 1 20 (all-reduce) (if (eq k 'peer-exchange) "local" "nccl")) t)))
+
+  (def- check-implicit! ((k sym) (slow bool)) -> bool !ffi
+    (with-session (st ss reply 2 (cond (slow 30000) ((eq k 'own-grace) 100) (t 60)))
+      (open-implicit! st ss)
+      (if (in? k (sibling-cases)) (wr! (group 0) RtDistGroup.bf16_send_buf 0) t)
+      (if (eq k 'peer-exchange) (wr! (group 1) RtDistGroup.world_size 1) t)
+      (if (in? k '(peer-after-exchange own-exchange)) (wr! (group 0) RtDistGroup.world_size 1) t)
+      (if (eq k 'captured) (check-in-capture! st ss)
+        (progn (implicit-work! k st (if slow 6000 200)) (check-implicit-end! k slow st ss reply)))))
+
+  (def test-implicit-streams! () -> bool !ffi
+    (each-speed! (append (sibling-cases) (own-cases)) (lambda ((k sym) (slow bool)) -> bool (check-implicit! k slow)))
+    (close-tests!)
+    (wr! (nccl) RtNcclApi.ncclReduceScatter 0)
+    (wr! (p2p) RtNcclP2pApi.p2p_ok 0)
+    (on! (p2p) RtNcclP2pApi.ncclGroupStart nil RtNcclP2pApi.ncclGroupEnd nil RtNcclP2pApi.ncclSend nil
+         RtNcclP2pApi.ncclRecv nil)))

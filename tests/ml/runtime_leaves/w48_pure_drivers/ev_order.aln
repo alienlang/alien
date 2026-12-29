@@ -11,7 +11,7 @@
   (extern-c last-kernel "ev_last_kernel" ((s i64) (comm i64)) -> i64)
   (extern-c p2p-overlaps "ev_p2p_overlaps" ((comm i64)) -> i64)
   (extern-c start-of "ev_start_of" ((s i64) (n i64)) -> i64)
-  (extern-c cap-finish "c_cap_finish" ((st c-ptr)) -> i32)
+  (extern-c cap-finish "graph_capture_end" ((st c-ptr)) -> i32)
   (extern-c model-kernel "ev_kernel"
     ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (s c-ptr) (args c-ptr)
      (extra c-ptr)) -> i32)
@@ -22,9 +22,9 @@
   (def- capture! ((st int) (body (fn () any !ffi))) -> i64 !ffi (expect! st "CGRAPH_BEGIN" "") (body) (cap-finish st))
   ;; Prepares the session for graphs on functions that accept everything. A replay takes op-ms.
   (def accept-graphs! ((st int)) -> int !ffi
-    (hook! st "cuStreamBeginCapture_v2" "c_co_begin" "cuStreamEndCapture" "c_co_end" "cuGraphInstantiateWithFlags"
-           "c_co_inst"
-           "cuGraphLaunch" "ev_graph_launch" "cuGraphDestroy" "c_co_g_free" "cuGraphExecDestroy" "c_co_e_free")
+    (hook! st "cuStreamBeginCapture_v2" "graph_begin" "cuStreamEndCapture" "graph_end" "cuGraphInstantiateWithFlags"
+           "graph_instantiate"
+           "cuGraphLaunch" "ev_graph_launch" "cuGraphDestroy" "graph_free" "cuGraphExecDestroy" "graph_exec_free")
     (c/fields! st "RtState" "active_handles" 2 "last_new_slot" 2))
   ;; The number of a graph without work.
   (def empty-graph! ((st int)) -> i64 !ffi (accept-graphs! st) (capture! st (lambda () -> any nil)))
@@ -43,9 +43,9 @@
       (model-kernel f gx gy gz bx by bz shared s args extra)))
   ;; Prepares the session for graphs that remember whether they have such a kernel, with slots tensors.
   (def- graph-hooks! ((st int) (slots i64)) -> i64 !ffi
-    (hook! st "cuStreamBeginCapture_v2" "ev_cap_begin" "cuStreamEndCapture" "c_co_end" "cuGraphInstantiateWithFlags"
+    (hook! st "cuStreamBeginCapture_v2" "ev_cap_begin" "cuStreamEndCapture" "graph_end" "cuGraphInstantiateWithFlags"
            "ev_cap_inst"
-           "cuGraphLaunch" "ev_cap_glaunch" "cuGraphDestroy" "c_co_g_free" "cuGraphExecDestroy" "c_co_e_free")
+           "cuGraphLaunch" "ev_cap_glaunch" "cuGraphDestroy" "graph_free" "cuGraphExecDestroy" "graph_exec_free")
     (c/put! st "RtState.cu.cuLaunchKernel"
       (ffi-callback on-kernel ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (s c-ptr)
                                (args c-ptr)

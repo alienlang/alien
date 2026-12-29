@@ -12,8 +12,8 @@
   (import w48_pure_drivers.ev_order :only (accept-graphs! empty-graph! run-graph! free-graph!))
   (export check-fences reduce-range call-range)
 
-  (extern-c cap-coll! "c_cap_coll" ((st c-ptr) (verb c-str) (pg i32) (in i32) (out i32) (route c-str)) -> void)
-  (extern-c cap-finish "c_cap_finish" ((st c-ptr)) -> i32)
+  (extern-c cap-coll! "graph_collect" ((st c-ptr) (verb c-str) (pg i32) (in i32) (out i32) (route c-str)) -> void)
+  (extern-c cap-finish "graph_capture_end" ((st c-ptr)) -> i32)
   (extern-c range-reduce! "c_rt_streams_lane_allreduce_range"
     ((st c-ptr) (pg i32) (p u64) (n u64) (dtype i32) (ndt i32) (op i32) (wait i32) (done i32) (join bool) (code c-ptr)
      (msg c-ptr)
@@ -113,7 +113,7 @@
       (let ((c "faulty replay"))
         (accept-graphs! st)
         (c/put! st "RtState.cu.cuGraphLaunch" (ffi-callback on-faulty-graph ((exec c-ptr) (s c-ptr)) -> i32))
-        (nccl! "ncclAllReduce" "c_cap_reduce")
+        (nccl! "ncclAllReduce" "graph_node")
         (expect! st "CGRAPH_BEGIN" "")
         (cap-coll! st "DIST_P2P_ALLREDUCE" 0 1 2 "nccl")
         (let ((gid (cap-finish st)))

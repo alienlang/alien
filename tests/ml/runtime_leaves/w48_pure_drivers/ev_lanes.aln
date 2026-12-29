@@ -137,7 +137,7 @@
         (if events nil (p2p! "cuEventQuery" nil))
         (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.p2p_ok" 1)
         (p2p-functions! t)
-        (hook! st "cuMemcpyDtoDAsync_v2" "c_h4_d2d")
+        (hook! st "cuMemcpyDtoDAsync_v2" "copy_ok")
         (ev! op-ms 15)
         (must c (car (call-range (lambda ((code int) (msg int)) -> bool
                                    (all-to-all! st (group 0) (c/tag 65536) n at (c/tag 131072) n at 16 code msg 256))))

@@ -1,0 +1,263 @@
+;;; tests/ml/runtime_leaves/w54_pure_drivers/teardown_owners.aln -- Teardowns of groups whose work is on streams with
+;;; other owners: streams that a DLPack exchange brings, the stream that all groups share, and work of another session.
+;;; And pages that the driver may still use, which stay registered and mapped until it can't.
+
+(module w54_pure_drivers.teardown_owners
+  (import w54_pure_drivers.native)
+  (import w54_pure_drivers.teardown_script)
+  (export test-owners! test-quarantine! on-unregister-page)
+
+  ;; The page that is registered, when it was unregistered, or 0, and whether that fails.
+  (def- cells () -> list '((page 1) (unregistered-at 1) (unregister-fails 1)))
+  (def- all-reduce () -> str "DIST_P2P_ALLREDUCE")
+
+  ;;; Launches on streams that come and go.
+
+  ;; In the first ones the peer works and the group is idle.
+  (def- peer-cases () -> (list sym) '(peer-comm peer-bucket user-sync comm-sync external-sync null-sync null-slot))
+  (def- owner-cases () -> (list sym)
+    '(adopt-pool stale-sid adopt-bare many partial-sync saved-free shared-caller bucket lane sync-other slot-zero
+      idle-caller idle-peer stuck))
+  (def- bucket-request ((pg i64)) -> str !ffi
+    (cat "NCCL_BUCKET_ALLREDUCE_ASYNC " (str pg) " sum 0 0 1 " (handle 1)))
+  (def- fence! ((st int) (cmd str)) -> bool !ffi
+    (on! st RtState.cu.cuStreamSynchronize on-fence)
+    (expect-wire! st cmd ""))
+
+  ;; Work of the peer, after work of the group that was synchronized.
+  (def- peer-work! ((k sym) (st int) (ss int)) -> bool !ffi
+    (let ((pg (group 0)) (sid (if (eq k 'user-sync) 1 -1)))
+      (wr! ss RtCudaStreamsState.has_comm_stream 1 RtCudaStreamsState.comm_stream (stream shared))
+      (wr! pg RtDistGroup.bf16_send_buf 0)
+      (case k
+        ((user-sync comm-sync) (launch! st sid 0 10 (all-reduce) "nccl"))
+        ((external-sync null-sync null-slot)
+          (case k
+            (null-slot (wr! ss RtCudaStreamsState.default_stream 0) (wr! st RtState.cu.stream 0))
+            (t (caller-stream! st (if (eq k 'null-sync) 0 (stream last)))))
+          (var! (delay (small (rd st RtState.cu.stream))) 10)
+          (expect-wire! st (sum-request (all-reduce) 0 1 2) "nccl"))
+        (t t))
+      (if (in? k '(peer-comm peer-bucket)) t
+        (progn
+          (fence! st (if (eq k 'null-slot) "STREAM_SYNC 0" "SYNC"))
+          (chk (and (fx= (rd pg RtDistGroup.fallback_streams) 0)
+                    (fx= (var launches (small (rd st RtState.cu.stream))) 0)) "synchronized work is forgotten")
+          (if (fx= (rd st RtState.dlpack_stream_active) 0) t (caller-stream! st -1))))
+      (if (eq k 'peer-bucket)
+        (progn
+          (var! (delay (stream shared)) 200)
+          (expect-wire! st (bucket-request 1) "")
+          (chk (fx> (var launches (stream shared)) 0) "launch of the peer's bucket"))
+        (launch! st sid 1 200 (all-reduce) "nccl"))
+      (expect-wire! st "STREAM_SET 0" "")))
+
+  ;; Work of the group and then 45 ms of the peer on the shared stream. Returns when all is done.
+  (def- shared-work! ((k sym) (st int) (ss int)) -> i64 !ffi
+    (wr! ss RtCudaStreamsState.has_comm_stream 1 RtCudaStreamsState.comm_stream (stream shared))
+    (var! (delay (stream shared)) 12)
+    (expect-wire! st (if (eq k 'bucket) (bucket-request 0) (cat (sum-request "NCCL_ALLREDUCE_ASYNC" 0 1 2) " 0 0")) "")
+    (chk (fx> (var launches (stream shared)) 0) "launch on the shared stream")
+    (launch! st -1 1 45 (all-reduce) "nccl")
+    (expect-wire! st "STREAM_SET 0" "")
+    45)
+
+  ;; Work on a stream of the caller, which leaves before the teardown. Returns when it is done.
+  (def- caller-work! ((k sym) (st int)) -> i64 !ffi
+    (let* ((idle (in? k '(idle-caller idle-peer))) (ms (if idle 0 25))
+           (reduce! (lambda () -> bool
+                      (expect-wire! st (sum-request (all-reduce) (bit (eq k 'idle-peer)) 1 2) "nccl"))))
+      (if (eq k 'saved-free) (expect-wire! st "STREAM_SET 1" "") t)
+      (caller-stream! st (stream last))
+      (case k
+        ((adopt-pool stale-sid)
+          (if (eq k 'adopt-pool) (expect-wire! st "STREAM_GET" " 0") (expect-wire! st "STREAM_SET 2" ""))
+          (caller-stream! st -1)
+          (var! (delay (stream session)) 25)
+          (reduce!)
+          25)
+        (t
+          (var! (delay (stream last)) (if (eq k 'stuck) -2 ms))
+          (reduce!)
+          (if (eq k 'saved-free)
+            (progn
+              (on! st RtState.cu.cuStreamDestroy_v2 on-drop)
+              (expect-wire! st "STREAM_FREE 1" "")
+              (chk (= (rd st RtState.cu.stream) (stream last)) "the stream of the caller stays"))
+            t)
+          (if (in? k '(many partial-sync))
+            (progn (caller-stream! st 0) (var! (delay 0) 29) (reduce!)
+                   (if (eq k 'partial-sync) (fence! st "SYNC") t))
+            t)
+          (if (eq k 'shared-caller) (launch! st -2 1 45 (all-reduce) "nccl") t)
+          (caller-stream! st -1)
+          (chk (= (rd st RtState.cu.stream) (stream session)) "back on the stream of the session")
+          (if (eq k 'sync-other) (fence! st "SYNC") t)
+          (if (eq k 'slot-zero) (progn (var! (delay (stream session)) 28) (reduce!)) t)
+          (case k (many 29) (shared-caller 45) (slot-zero 28) (stuck 60) (t ms))))))
+
+  ;; Every stream with a launch was asked: while it was closed, or before, when the caller took it back.
+  (def- check-polls! ((k sym) (st int) (before (list i64))) -> bool !ffi
+    (each (i 0 (streams))
+      (chk (cond ((fx= (var launches i) 0) t)
+                 ((call "rt_stream_is_live" st i) (fx> (var polls i) 0))
+                 (t (and (fx> (nth i before) 0) (fx= (var polls i) 0))))
+           (cat "owners " (str k) ": polls of stream " (str i))))
+    (chk (or (not (eq k 'partial-sync)) (fx= (var polls 0) 0)) "polls of a synchronized stream"))
+
+  (def- check-owner! ((k sym)) -> bool !ffi
+    (let* ((bare (in? k '(adopt-pool adopt-bare))) (peer (in? k (peer-cases))) (stuck (eq k 'stuck))
+           (ss (record RtCudaStreamsState)) (reply (alloc 1024))
+           (st (session! (if bare 0 ss) reply 2 60 (dev 0))) (pg (group 0)))
+      (wr! st RtState.is_inproc 1)
+      (each (i 0 2) (wr! (group i) RtDistGroup.nccl_comm_stream 0))
+      (var! g_nccl_comm_stream_active 0)
+      (wr! ss (RtCudaStreamsState.stream_used 4) 0 (RtCudaStreamsState.streams 4) 0)
+      (let* ((ms (cond (peer (peer-work! k st ss) 0) ((in? k '(bucket lane)) (shared-work! k st ss))
+                       (t (caller-work! k st))))
+             (before (numbers (cell polls))) (saved (group-snapshot (group 1)))
+             (label (lambda ((what str)) -> str (cat "owners " (str k) ": " what))))
+        (on! st RtState.cu.cuStreamSynchronize on-count-sync)
+        (fill! (cell polls) 0 (fx* 8 (streams)))
+        (wire! st "DIST_DESTROY 0")
+        (chk (and (says? (text-at reply) (if stuck "ERR_SESSION_POISONED" "OK 81"))
+                  (fx= (rd pg RtDistGroup.active) 0)) (label (text-at reply)))
+        (chk (and (fx= (var early) 0) (fx= (var destroyed_early) 0) (fx= (var g_r6_sync_cnt) 0) (no-deadline?))
+             (label "early release, blocking call or deadline"))
+        (chk (and (same? saved (group 1) (const RtDistGroup.size)) (fx= (rd st RtState.poisoned) (bit stuck)))
+             (label "peer or poison"))
+        (chk (and (fx= (elapsed) ms) (fx= (var abort_mask) (bit (or peer stuck)))) (label "wait or aborts"))
+        (chk (and (fx= (var releases) (bit (not (or peer stuck)))) (fx= (var g_r6_destroy_cnt) (var releases)))
+             (label "releases"))
+        (cond (peer
+               (chk (fx= (var polls (if (eq k 'user-sync) (stream user1) (stream shared))) 1) (label "one poll"))
+               (launch! st 2 1 201 (all-reduce) "nccl"))
+              (stuck (chk (and (fx> (nth (stream last) before) 0) (fx= (var polls (stream last)) 0))
+                          (label "polls of the stream that left")))
+              (t (check-polls! k st before)))
+        (release saved))
+      (if bare (release (rd st RtState.streams_state)) t)
+      (end-session! st)
+      (release ss reply)))
+
+  (def test-owners! () -> bool !ffi
+    (let ((cases (append (peer-cases) (owner-cases))))
+      (each (i 0 (length cases)) (check-owner! (nth i cases)))
+      (close-tests!)))
+
+  ;;; Registered pages.
+
+  (extern-c c-mincore "mincore" ((p c-ptr) (n u64) (resident c-ptr)) -> i32)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+
+  (def on-unregister-page ((p int)) -> i64 (!io !ffi !try)
+    (driver-call
+      (chk (and (= p (g page)) (= (g unregistered-at) 0)) "unregister the page once")
+      (g! unregistered-at (clock))
+      (if (= (g unregister-fails) 1) (driver-error) 0)))
+  (on-call on-page-upload ((dest int) (source int) (n int) (s int))
+    (chk (and (= dest (+ (g page) (macro "RT_HR_CTL"))) (= source (dev 65536)) (= n 64) (= s (stream user1)))
+         "upload to the page")
+    (enqueue! s)
+    0)
+  (def- on-failed-signal ((s int) (p int) (v int) (flags i64)) -> i64 (!io !ffi !try)
+    (driver-call
+      (chk (and (= s (stream user1)) (fx= (var launches (stream user1)) 1) (= p (rd (ref "&g_hr[0]") RtHrChan.dev))
+                (= v 1) (fx= flags 0)) "signal after the upload")
+      (driver-error)))
+
+  ;; 0 if the page at p is mapped, and otherwise the error.
+  (def- unmapped ((p int)) -> i64 !ffi
+    (with-bufs ((resident 1)) (if (fx= (c-mincore p 1 resident) 0) 0 (ld-i32 (c-errno) 0))))
+
+  ;; A barrier of 45 ms that the budget doesn't cover, and a page that can't be unregistered.
+  (def- check-barrier! ((k sym) (st int) (reply int)) -> bool !ffi
+    (let ((pg (group 0)) (stalled (eq k 'stalled-barrier)) (p (map! 4096)))
+      (g! page p)
+      (st-u8 p 0 73)
+      (wr! pg RtDistGroup.p2p_ar_ready 1 RtDistGroup.p2p_is_shm 1 RtDistGroup.p2p_shm_host p
+           RtDistGroup.p2p_shm_bytes 4096)
+      (on! (nccl) RtNcclApi.ncclAllGather on-barrier)
+      (on! (p2p) RtNcclP2pApi.cuMemHostUnregister on-unregister-page)
+      (wire! st "DIST_P2P_AR_FREE 0")
+      (chk (and (says? (text-at reply) (if stalled "ERR_SESSION_POISONED" "OK 81"))
+                (fx= (rd st RtState.poisoned) (bit stalled))) (cat "barrier: " (text-at reply)))
+      (chk (and (fx= (var ready (stream session)) 45) (fx= (elapsed) (if stalled 30 45))
+                (fx= (var abort_mask) (bit stalled))) "barrier: wait")
+      (chk (and (fx= (var releases) (bit (not stalled))) (fx= (var early) 0) (fx= (rd pg RtDistGroup.p2p_ar_ready) 0)
+                (= (rd pg RtDistGroup.p2p_shm_host) 0)) "barrier: releases")
+      (chk (= (g unregistered-at) (if stalled 0 1045)) "barrier: unregistration")
+      (if (eq k 'unregister-ok)
+        (chk (fx= (unmapped p) (macro "ENOMEM")) "barrier: the page is unmapped")
+        (progn (chk (and (fx= (unmapped p) 0) (fx= (ld-u8 p 0) 73)) "barrier: the page stays") (unmap! p 4096)))
+      (on! (p2p) RtNcclP2pApi.cuMemHostUnregister nil)))
+
+  ;; The peer uses the slot of the same number, in this session or another one. A slot of another session doesn't give
+  ;; the group the whole budget of the tail they share.
+  (def- check-shared-tail! ((k sym) (st int) (ss int) (reply int)) -> bool !ffi
+    (let ((pg (group 0)) (peer (group 1)) (foreign (eq k 'other-owner)))
+      (launch! st 1 0 45 (all-reduce) "nccl")
+      (expect-wire! st "STREAM_SET 0" "")
+      (wr! ss (RtCudaStreamsState.stream_used 4) 0)
+      (call "rt_track_stream" st peer (stream user1))
+      (if foreign (wr! peer RtDistGroup.owner ss) t)
+      (let ((saved (group-snapshot peer)))
+        (wire! st "DIST_DESTROY 0")
+        (chk (says? (text-at reply) (if foreign "ERR_DIST_TIMEOUT" "OK 81")) (cat "shared tail: " (text-at reply)))
+        (chk (and (fx= (var abort_mask) (bit foreign)) (fx= (var g_r6_destroy_cnt) (bit (not foreign))))
+             "shared tail: communicators")
+        (chk (and (same? saved peer (const RtDistGroup.size)) (fx= (var polls (stream other)) 0)
+                  (fx= (var destroyed_early) 0)) "shared tail: peer")
+        (chk (and (fx= (rd pg RtDistGroup.active) 0) (fx= (rd st RtState.poisoned) 0)
+                  (fx> (var polls (stream user1)) 0) (fx= (elapsed) 45) (fx= (var releases) 1) (fx= (var early) 0))
+             "shared tail: wait")
+        (release saved))))
+
+  ;; Host reduction whose signal fails after the upload was queued. The channel has one control page and one slot.
+  (def- check-partial-upload! ((st int)) -> bool !ffi
+    (let* ((pg (group 0)) (c (ref "&g_hr[0]")) (bytes (fx+ (macro "RT_HR_CTL") 64)) (p (map! bytes)))
+      (g! page p)
+      (assign! c RtHrChan RtHrChan.st st RtHrChan.state (enum RT_HR_READY)
+               RtHrChan.gen (ld-u64 (ref "g_dist_close_gen") 0)
+               RtHrChan.W 2 RtHrChan.dev (dev 196608) RtHrChan.map p RtHrChan.bytes bytes RtHrChan.reg 1)
+      (assign! (call "rt_hr_pf_slot" c 1 1) RtHrPfSlot RtHrPfSlot.seq 1 RtHrPfSlot.pf.op_code (macro "RT_HR_OP")
+               RtHrPfSlot.pf.seq_num 1 RtHrPfSlot.pf.meta1 16)
+      (st-u8 (ref "&g_hrg.tried") 0 1)
+      (st-u8 (ref "&g_hrg.sym_ok") 0 1)
+      (st-u32 (ref "&g_hrg.env_bytes") 0 1)
+      (st-u64 (ref "&g_hrg.write64") 0
+              (ffi-callback on-failed-signal ((s c-ptr) (p u64) (v u64) (flags u32)) -> i32))
+      (on! (osg) RtOsState.cuMemHostUnregister on-unregister-page)
+      (on! st RtState.cu.cuMemcpyDtoHAsync_v2 on-page-upload)
+      (expect-wire! st "STREAM_SET 1" "")
+      (var! (delay (stream user1)) 42)
+      (chk (says? (wire! st (cat "DIST_ALLREDUCE 0 1 sum " (handle 1) " " (handle 2))) "ERR_CUDA") "upload: failure")
+      (chk (and (fx= (rd pg RtDistGroup.aborted) 1) (fx= (var launches (stream user1)) 1) (= (rd c RtHrChan.cseq) 1))
+           "upload: launch")
+      (expect-wire! st "STREAM_SET 0" "")
+      (chk (and (fx= (elapsed) 0) (= (g unregistered-at) 0) (= (rd st RtState.cu.stream) (stream session)))
+           "upload: no wait before the teardown")
+      (expect-wire! st "DIST_DESTROY 0" "")
+      (chk (and (= (g unregistered-at) 1042) (fx> (var polls (stream user1)) 0) (fx= (var early) 0)
+                (fx= (var releases) 1) (= (rd c RtHrChan.map) 0)) "upload: unregistration")
+      (chk (and (fx= (rd pg RtDistGroup.active) 0) (fx= (rd st RtState.poisoned) 0) (fx= (var abort_mask) 1)
+                (fx= (var g_r6_destroy_cnt) 0)) "upload: group")
+      (on! (osg) RtOsState.cuMemHostUnregister nil)
+      (fill! (ref "&g_hrg") 0 (macro "sizeof(g_hrg)"))))
+
+  (def- check-page! ((k sym)) -> bool !ffi
+    (let ((tail (in? k '(same-owner other-owner))))
+      (with-session (st ss reply (if tail 2 1)
+                        (case k (stalled-barrier 30) ((unregister-fails unregister-ok) 100) (t 60)))
+        (on! st RtState.cu.cuStreamSynchronize on-count-sync)
+        (g! unregistered-at 0 unregister-fails (bit (eq k 'unregister-fails)))
+        (cond (tail (check-shared-tail! k st ss reply)) ((eq k 'partial-upload) (check-partial-upload! st))
+              (t (check-barrier! k st reply)))
+        (chk (and (fx= (var g_r6_sync_cnt) 0) (no-deadline?) (fx= (var g_r6_abort_cnt) (var abort_mask)))
+             (cat "page " (str k) ": blocking call, deadline or aborts"))
+        (g! page 0))))
+
+  (def test-quarantine! () -> bool !ffi
+    (let ((cases '(stalled-barrier unregister-fails unregister-ok same-owner other-owner partial-upload)))
+      (each (i 0 (length cases)) (check-page! (nth i cases)))
+      (close-tests!))))
