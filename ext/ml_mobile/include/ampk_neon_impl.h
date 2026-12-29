@@ -7,7 +7,6 @@
 
 #include <arm_neon.h>
 #include "ampk_kernels.h"
-#include "ampk_neon_f16.h"
 
 #define AMPK_CAT2(a, b) a##b
 #define AMPK_CAT(a, b) AMPK_CAT2(a, b)
@@ -27,6 +26,15 @@
 #endif
 
 /* ---- Baseline ARMv8.0-A NEON helpers shared by NEON, DotProd and I8MM ---- */
+/* Shared AArch64 baseline ARMv8.0-A binary16 helpers (fcvtl/fcvtn, zero FEAT_FP16 arith).
+ * Precondition: caller runs inside ampk_fenv_call (FPCR == 0: AHP/DN/RMode/FZ16 all 0). */
+AMPK_NEON_INLINE float32x4_t ampk_neon_f16x4_to_f32x4(const uint8_t *p) {
+    uint16_t tmp[4]; AMPK_MEMCPY(tmp, p, 8);
+    return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(tmp)));
+}
+AMPK_NEON_INLINE float ampk_neon_f16_to_f32(uint16_t h) {
+    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(h))), 0);
+}
 AMPK_NEON_INLINE int8x16_t ampk_neon_ld_s8(const uint8_t *p) { return vld1q_s8((const int8_t *)(p)); }
 AMPK_NEON_INLINE uint16_t n_ld_u16(const uint8_t *p) { uint16_t v; AMPK_MEMCPY(&v, p, 2); return v; }
 AMPK_NEON_INLINE uint32_t n_ld_u32(const uint8_t *p) { uint32_t v; AMPK_MEMCPY(&v, p, 4); return v; }
