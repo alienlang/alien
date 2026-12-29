@@ -569,7 +569,7 @@
     "                            (if (not (fx= (aos-rdy-pop q 8388608) -1)) 14 0)))))))))))))))"))
 
 ;; Verify pure-Alien `uk_elf_link.aln` on both x86-64 and AArch64, negative metadata checks, COMMON align, and ring unit tests.
-(def- check-elf-linker ((work str)) -> bool (!fs-ro !fs !exec !io)
+(def- check-elf-linker ((work str)) -> bool (!fs-ro !fs !exec !io !try)
   (let* ((a64-src (cat work "/a64_smoke.aln"))
          (a64-obj (cat work "/a64_smoke.o"))
          (a64-elf (cat work "/a64_smoke.elf"))
@@ -2894,7 +2894,7 @@
 
 ;; The hosted entry calls every step through one untyped address table, so the signatures are compared here, and its
 ;; requests, windows, threads, signals and error routing run against scripted steps.
-(def- check-vmm-entry ((work str)) -> bool (!fs-ro !exec !io)
+(def- check-vmm-entry ((work str)) -> bool (!fs-ro !exec !io !try)
   (let* ((hdr (read-file (cat work "/uk_vmm_leaves.h"))) (i (string-find hdr "\nint64_t vmm_x_enter(" 0))
          (params (if (fx< i 0) "?" (sub hdr (fx+ i 20) (fx+ (string-find hdr ";" i) 1))))
          (src (read-file "bench/alien_os/uk_web/uk_vmm_entry.aln")) (a (string-find src "'(\"enter\"" 0))

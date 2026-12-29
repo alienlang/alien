@@ -2,7 +2,7 @@
 ;;; tests/os/run_os_kvm_md_test.aln -- End-to-end hardening and functional test suite for AlienOS K3 multi-domain KVM.
 ;;; Usage: build/alien-run --lib-dir lib tests/os/run_os_kvm_md_test.aln [--require-kvm] [WORKDIR]
 
-(import os_kvm_test_helpers :only (apply-elf-patches check-policy-unit field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le word-asserts))
+(import os_kvm_test_helpers :only (apply-elf-patches cc-or-skip check-policy-unit field find-phdr host-cpu-flag-p ifield kvm-available-p line-with parse-cli-args patch-all patch-bytes report skip skip-host stale-files-p tally u16-le u32-le u64-le word-asserts))
 (import sh :as sh)
 (import str :as s)
 (import os_test_check :only (check-rc77-loop run-bad-cli))
@@ -752,7 +752,7 @@
        "  puts(\"K3-HOST-UNIT PASS\");\n  return 0;\n}\n"))
 
 ;; Test the production policy leaves in the VMM object that kvm_md_build.aln linked.
-(def- check-policy ((work str)) -> sym (!fs-ro !exec !io)
+(def- check-policy ((work str)) -> sym (!fs-ro !exec !io !try)
   (check-policy-unit work "3" "kvm_md_host.o" "kvm_md_host_abi.h"
     '("k3_io_policy(int64_t port, int64_t dir, int64_t size, int64_t count)"
       "k3_io_payload_ok(int64_t map_size, int64_t off, int64_t size, int64_t count)"
@@ -761,7 +761,7 @@
       "k3_layout_ok(const uint8_t *l_base, int64_t l_len, const uint8_t *want_base, int64_t want_len)")))
 
 ;; Pin constants and layouts to the kernel headers and kvm_md.h, and compare the errno texts with strerror.
-(def- check-host-unit ((work str)) -> sym (!fs-ro !exec !io)
+(def- check-host-unit ((work str)) -> sym (!fs-ro !exec !io !try)
   (let* ((name "K3 host constants and layouts vs UAPI and kvm_md.h, errno texts vs strerror")
          (dir "bench/alien_os/kvm_md/kvm_md_host_") (bin (cat work "/host-unit"))
          (src (cat "\n" (read-file (cat dir "abi.aln")) "\n" (read-file (cat dir "virtio.aln"))))
@@ -770,13 +770,18 @@
                  (word-asserts "aoslayout" '("magic" "version" "entry" "rx_lo" "rx_filesz" "rx_pg_hi" "rw_lo" "file_size"
                                              "trap_off" "fn_count" "elf_hash" "offsets_hash") 0)
                  (host-unit-c)))
-         (b (sh/exec-timeout 60 nil
-              (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os/kvm_md" (cat "-I" work)
-                    "-x" "c" "-" "-x" "none" (cat work "/kvm_md_host.o") "-o" bin) c)))
-    (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
-      (let ((r (sh/exec-timeout 60 nil (list bin) nil)))
-        (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "K3-HOST-UNIT PASS") (fx>= (length pins) 300)) name
-                (cat (str (length pins)) " constants pinned, " (s/trim (cat (at r 1) (at r 2)))))))))
+         (ccres (cc-or-skip)))
+    (cond
+      ((eq (at ccres 0) 'skip) (skip name (at ccres 1)))
+      ((eq (at ccres 0) 'err) (report nil name (cat "invalid CC: " (at ccres 1))))
+      (t
+       (let ((b (sh/exec-timeout 60 nil
+                  (append (at ccres 1) (list "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-Ibench/alien_os/kvm_md" (cat "-I" work)
+                                          "-x" "c" "-" "-x" "none" (cat work "/kvm_md_host.o") "-o" bin)) c)))
+         (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
+           (let ((r (sh/exec-timeout 60 nil (list bin) nil)))
+             (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "K3-HOST-UNIT PASS") (fx>= (length pins) 300)) name
+                     (cat (str (length pins)) " constants pinned, " (s/trim (cat (at r 1) (at r 2))))))))))))
 
 ;; Preloaded library that runs the real kvm_md_bench under a seccomp filter, without /dev/kvm. Every ioctl traps into a
 ;; scripted KVM whose KVM_RUN returns a prepared OUT record or hangs until a signal, after what the guest's preflight
@@ -1021,7 +1026,7 @@
                    " full " (at full 1))))))
 
 ;; Execute the full K3 multi-domain hardening and functional test suite inside work, returning all statuses.
-(def- run-suite ((work str) (require-kvm bool)) -> (list sym) (!fs-ro !fs !exec !io)
+(def- run-suite ((work str) (require-kvm bool)) -> (list sym) (!fs-ro !fs !exec !io !try)
   (let* ((bld (run-k3-build work))
          (b-ok (at bld 0))
          (b-out (at bld 1))

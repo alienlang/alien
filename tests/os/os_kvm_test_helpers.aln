@@ -4,9 +4,10 @@
   (export report skip skip-host tally line-with field ifield u16-le u32-le u64-le
           patch-bytes patch-all find-phdr kvm-available-p host-cpu-flag-p stale-files-p
           parse-cli-args apply-elf-patches check-policy-unit missing-protos word-asserts
-          compile-probe fault-errs)
+          compile-probe fault-errs cc-or-skip)
   (import sh :as sh)
   (import str :as s)
+  (import ml.cabi_harness :as ch)
 
   ;; Print one test verdict line and return pass or fail.
   (def report ((ok bool) (name str) (detail str)) -> sym !io
@@ -90,7 +91,15 @@
           (if (fx= want 0) off (find-phdr buf phoff (fx+ i 1) n tag (fx- want 1)))
           (find-phdr buf phoff (fx+ i 1) n tag want)))))
 
-  ;; Compile the native FFI probes separately so the policy and link tests always run under strict typing and IR checks.
+  ;; Resolve the host C command via ml.cabi_harness/cc-command, honoring CC="gcc -pipe",
+  ;; CC="gcc '-DA=b c'" and CC=cc on gcc-only boxes. Returns #(status payload): 'ok with
+  ;; the argv list, 'skip with a reason when no compiler is installed, or 'err with the
+  ;; reason when an explicit CC is invalid (fail closed, never silently skip).
+  (def cc-or-skip () -> (vec any) (!fs-ro !exec !try)
+    (let ((r (xa-try (lambda () -> (vec any) (let ((cc (ch/cc-command))) (if (null cc) (vec 'skip "cc/gcc/clang not found") (vec 'ok cc)))))))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (vec 'err (str (at r 1))))))
   (def compile-probe ((name str) (obj str)) -> bool (!fs-ro !exec !io)
     (let ((r (sh/exec-timeout 90 nil (list "./build/alien" "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib"
                                          "--file" (cat "tests/os/" name ".aln") "--out-obj" obj) nil)))
@@ -109,17 +118,23 @@
         (if (s/contains text (cat "\nint64_t " (car protos) ";\n")) acc (cat acc " " (car protos))))))
 
   ;; Build kvm_policy_k<n>.aln, link it with the VMM's own object obj, and require its exact success line. The generated
-  ;; header must declare every leaf that the probe calls as in protos.
-  (def check-policy-unit ((work str) (n str) (obj str) (header str) (protos (list str))) -> sym (!fs-ro !exec !io)
-    (let* ((name (cat "K" n " host policy, linked with the VMM's own leaves")) (cc (sh/which "gcc"))
-           (probe (cat work "/policy.o")) (bin (cat work "/policy-test"))
+  ;; header must declare every leaf that the probe calls as in protos. Links with ml.cabi_harness/cc-command so that
+  ;; CC="gcc -pipe", CC="gcc '-DA=b c'" and CC=cc on gcc-only boxes work; an invalid explicit CC fails closed and a
+  ;; missing compiler skips only this C-dependent check.
+  (def check-policy-unit ((work str) (n str) (obj str) (header str) (protos (list str))) -> sym (!fs-ro !exec !io !try)
+    (let* ((name (cat "K" n " host policy, linked with the VMM's own leaves"))
+           (cres (cc-or-skip))
+           (probe (cat work "/policy.o"))
+           (bin (cat work "/policy-test"))
            (bad (missing-protos (read-file (cat work "/" header)) protos "")))
       (cond
-        ((null cc) (skip name "gcc not found"))
+        ((eq (at cres 0) 'skip) (skip name (at cres 1)))
+        ((eq (at cres 0) 'err) (report nil name (cat "invalid CC: " (at cres 1))))
         ((not (equal bad "")) (report nil name (cat header " does not declare:" bad)))
         ((not (compile-probe (cat "kvm_policy_k" n) probe)) (report nil name "probe compilation failed"))
         (t
-         (let ((b (sh/exec-timeout 60 nil (list cc probe (cat work "/" obj) "-lm" "-ldl" "-lpthread" "-o" bin) nil)))
+         (let* ((cc (at cres 1))
+                (b (sh/exec-timeout 60 nil (append cc (list probe (cat work "/" obj) "-lm" "-ldl" "-lpthread" "-o" bin)) nil)))
            (if (not (fx= (at b 0) 0)) (report nil name (cat "link failed: " (at b 2)))
              (let ((r (sh/exec-timeout 20 nil (list bin) nil)))
                (report (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat "K" n "-POLICY-UNIT PASS ports=65536")))
@@ -148,13 +163,18 @@
         (if (and (fx= (at r 0) 1) (equal (at r 1) "") (equal (at r 2) (cat (cdr c) "\n"))) (fault-run lib argv (cdr cases))
           (cat (car c) ": rc=" (str (at r 0)) " stdout=" (at r 1) " stderr=" (at r 2))))))
 
-  ;; Same as fault-run, after building the library in work.
-  (def fault-errs ((work str) (argv (list str)) (cases (list (pair str str)))) -> str (!fs-ro !exec)
-    (let* ((lib (cat work "/fault.so"))
-           (b (sh/exec-timeout 60 nil
-                (list "gcc" "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-shared" "-fPIC" "-x" "c" "-" "-ldl" "-lpthread"
-                      "-o" lib) (fault-lib-c))))
-      (if (fx= (at b 0) 0) (fault-run lib argv cases) (cat "build failed: " (at b 2)))))
+  ;; Same as fault-run, after building the library in work. Builds with ml.cabi_harness/cc-command (honoring CC);
+  ;; returns "SKIP:cc-missing" when no compiler exists so callers can skip only this C-dependent check, and a
+  ;; "build failed" string (a FAIL, never a skip) when an explicit CC is invalid or compilation fails.
+  (def fault-errs ((work str) (argv (list str)) (cases (list (pair str str)))) -> str (!fs-ro !exec !try)
+    (let* ((lib (cat work "/fault.so")) (cres (cc-or-skip)))
+      (cond
+        ((eq (at cres 0) 'skip) "SKIP:cc-missing")
+        ((eq (at cres 0) 'err) (cat "build failed: invalid CC: " (at cres 1)))
+        (t
+         (let ((b (sh/exec-timeout 60 nil
+                  (append (at cres 1) (list "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-shared" "-fPIC" "-x" "c" "-" "-ldl" "-lpthread" "-o" lib)) (fault-lib-c))))
+           (if (fx= (at b 0) 0) (fault-run lib argv cases) (cat "build failed: " (at b 2))))))))
 
   ;; Check whether /dev/kvm exists and can be opened read-write on this host.
   (def kvm-available-p () -> bool (!fs-ro !exec)

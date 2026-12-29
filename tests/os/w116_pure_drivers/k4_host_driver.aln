@@ -1,0 +1,344 @@
+;;; k4_host_driver.aln -- Pure-Alien differential driver for the K4 host leaves.
+;;; Replaces the embedded C model in tests/os/run_os_density_test.aln host-unit-c: map-policy cases,
+;;; strerror (200 errnos), 100,000 ns-overflow/cycles cases against an INDEPENDENT 128-bit reference,
+;;; 999-rank against a sorted copy, and two smaps cases. Links against kvm_host.o VIA CALLEE-SAVED
+;;; GUARDS (guard_k4h_* from lib/ml/cabi_callee_guard.aln); prints exactly "K4-HOST-UNIT PASS" and
+;;; returns 0 on success. Unsigned words use u64-* ops with true unsigned equality throughout.
+;;;
+;;; Independence: the leaves use a two-step 32-bit long division (udiv/urem twice). This driver uses
+;;; schoolbook 64x64->128 multiply by 1000000 (32-bit limbs, no mulhi) plus bit-by-bit 128/64 long
+;;; division (shifts/compares/subtracts only, no div/rem), so a wrong 16-bit mask in the leaf cannot
+;;; cancel out. Golden vectors below pin externally-computed edges including cycles=2^60 at khz=100000.
+
+(extern-c k4h-map-policy "guard_k4h_map_policy" ((mode i64) (ranges c-ptr) (rlen u64) (count i64) (st c-ptr) (slen u64)) -> i64)
+(extern-c k4h-put-errno "guard_k4h_put_errno" ((out c-ptr) (olen u64) (pos i64) (e i64)) -> i64)
+(extern-c k4h-ns-overflow "guard_k4h_ns_overflow" ((cycles i64) (khz i64)) -> i64)
+(extern-c k4h-cycles-ns "guard_k4h_cycles_ns" ((cycles i64) (khz i64)) -> i64)
+(extern-c k4h-rank "guard_k4h_rank" ((xs c-ptr) (xlen u64) (k i64)) -> i64)
+(extern-c k4h-smaps-kib "guard_k4h_smaps_kib" ((text c-ptr) (tlen u64) (key c-ptr) (klen u64)) -> i64)
+(extern-c c-strerror "strerror" ((e i64)) -> c-ptr)
+(extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+;; A bounded int as a fixnum.
+(def- small ((x int)) -> i64
+  (if (fixnump x) x 0))
+
+;; Next xorshift64 word from the state at g.
+(def- next! ((g int)) -> int !ffi
+  (let* ((a (ffi-read-u64 g 0)) (b (u64-xor a (u64-shl a 13))) (c (u64-xor b (u64-shr b 7)))
+         (e (u64-xor c (u64-shl c 17))))
+    (ffi-write-u64 g 0 e)
+    e))
+
+;; Write one u64 word to buf at index i.
+(def- put-u64! ((buf int) (i i64) (v int)) -> bool !ffi
+  (progn (ffi-write-u64 buf (fx* i 8) v) t))
+
+;; MAP(mode,count) against the shared r/st buffers.
+(def- map-check! ((r int) (st int) (mode i64) (count i64) (want i64)) -> bool !ffi
+  (fx= (k4h-map-policy mode r 64 count st 40) want))
+
+;; All 12 map-policy cases from the C model (including the state mutations).
+(def- maps-ok? ((r int) (st int)) -> bool !ffi
+  (progn
+    (put-u64! r 0 4259840)
+    (put-u64! r 1 98304)
+    (put-u64! r 2 0)
+    (put-u64! r 3 0)
+    (put-u64! r 4 0)
+    (put-u64! r 5 0)
+    (put-u64! r 6 0)
+    (put-u64! r 7 0)
+    (put-u64! st 0 0)
+    (put-u64! st 1 0)
+    (put-u64! st 2 4259840)
+    (put-u64! st 3 94208)
+    (put-u64! st 4 126976)
+    (and
+      (map-check! r st 2 1 4358144)
+      (map-check! r st 0 1 -420)
+      (map-check! r st 4 1 -420)
+      (map-check! r st 1 0 -421)
+      (map-check! r st 1 5 -421)
+      (after-r1! r st))))
+
+;; Second map block after r[1]=0x19000.
+(def- after-r1! ((r int) (st int)) -> bool !ffi
+  (progn
+    (put-u64! r 1 102400)
+    (and
+      (map-check! r st 2 1 -426)
+      (map-check! r st 1 1 4362240)
+      (map-check! r st 3 1 4362240)
+      (after-r2! r st))))
+
+;; Third map block after r[1]=0x1771000 then 0x18001.
+(def- after-r2! ((r int) (st int)) -> bool !ffi
+  (progn
+    (put-u64! r 1 24580096)
+    (and
+      (map-check! r st 1 1 -426)
+      (progn
+        (put-u64! r 1 98305)
+        (and (map-check! r st 2 1 -424) (after-r3! r st))))))
+
+;; Fourth map block after r=[0x200000,0x62000].
+(def- after-r3! ((r int) (st int)) -> bool !ffi
+  (progn
+    (put-u64! r 0 2097152)
+    (put-u64! r 1 401408)
+    (and
+      (map-check! r st 2 1 0)
+      (map-check! r st 1 1 -427)
+      (after-r4! r st))))
+
+;; Fifth map block after r=[0x6000,0x2000].
+(def- after-r4! ((r int) (st int)) -> bool !ffi
+  (progn
+    (put-u64! r 0 24576)
+    (put-u64! r 1 8192)
+    (and
+      (map-check! r st 1 1 0)
+      (map-check! r st 2 1 -427)
+      (map-check! r st 3 1 -427)
+      (after-r5! r st))))
+
+;; Sixth map block with r=[0x17000,0x1f000] twice.
+(def- after-r5! ((r int) (st int)) -> bool !ffi
+  (progn
+    (put-u64! r 0 94208)
+    (put-u64! r 1 126976)
+    (put-u64! r 2 94208)
+    (put-u64! r 3 126976)
+    (and
+      (map-check! r st 3 1 0)
+      (map-check! r st 3 2 -424)
+      (after-r6! r st))))
+
+;; Seventh map block with the IRQ-top and exhaustion cases.
+(def- after-r6! ((r int) (st int)) -> bool !ffi
+  (progn
+    (put-u64! r 2 4059136)
+    (put-u64! r 3 4096)
+    (and
+      (map-check! r st 3 2 0)
+      (progn
+        (put-u64! r 2 4259840)
+        (and
+          (map-check! r st 3 2 -425)
+          (after-r7! r st))))))
+
+;; Eighth map block with the used-state cases.
+(def- after-r7! ((r int) (st int)) -> bool !ffi
+  (progn
+    (put-u64! st 0 1)
+    (put-u64! st 1 1)
+    (and
+      (map-check! r st 3 1 -422)
+      (progn
+        (put-u64! r 0 4259840)
+        (map-check! r st 3 1 -423)))))
+
+;; strerror loop for errnos 0..199 against k4h_put_errno.
+(def- strerror-ok? ((out int) (e i64)) -> bool !ffi
+  (if (fx>= e 200) t
+    (let* ((n (k4h-put-errno out 128 0 e))
+           (p (c-strerror e))
+           (m (small (c-strlen p))))
+      (if (and (fx= n m) (fx= (c-memcmp out p (c-strlen p)) 0))
+        (strerror-ok? out (fx+ e 1))
+        nil))))
+
+;; Schoolbook 64x64->128 multiply by 1000000 via 32-bit limbs (independent of u64-mulhi).
+;; a*1e6 = p1*2^32 + p0 where p0 = a0*1e6, p1 = a1*1e6; lo = p1lo*2^32 + p0, hi = p1hi + carry.
+;; Uses only narrow multiplies, shifts, adds and an unsigned compare for the carry.
+(def- mul1e6-lo ((a int)) -> int
+  (let* ((a0 (u64-and a 4294967295))
+         (a1 (u64-shr a 32))
+         (p0 (u64* a0 1000000))
+         (p1 (u64* a1 1000000)))
+    (u64+ p0 (u64-shl (u64-and p1 4294967295) 32))))
+
+(def- mul1e6-hi ((a int)) -> int
+  (let* ((a0 (u64-and a 4294967295))
+         (a1 (u64-shr a 32))
+         (p0 (u64* a0 1000000))
+         (p1 (u64* a1 1000000))
+         (lo (u64+ p0 (u64-shl (u64-and p1 4294967295) 32)))
+         (carry (if (u64< lo p0) 1 0)))
+    (u64+ (u64-shr p1 32) carry)))
+
+;; Unsigned ns overflow reference via the independent schoolbook high word: hi( cycles*1e6 ) >= khz.
+(def- ref-overflow ((cu int) (khz int)) -> bool
+  (u64>= (mul1e6-hi cu) khz))
+
+;; One step of bit-by-bit 128/64 division from bit i downwards.
+;; rem/q are the running remainder/quotient; hi/lo hold the 128-bit dividend.
+;; No u64-div/rem: only shifts, compares and subtracts, so the leaf two-step formula is not shared.
+(def- div128-step ((hi int) (lo int) (d int) (rem int) (q int) (i i64)) -> int
+  (if (fx< i 0) q
+    (let* ((bit (if (fx>= i 64) (u64-and (u64-shr hi (fx- i 64)) 1) (u64-and (u64-shr lo i) 1)))
+           (r2 (u64+ (u64-shl rem 1) bit))
+           (q2 (u64-shl q 1)))
+      (if (u64>= r2 d)
+        (div128-step hi lo d (u64- r2 d) (u64+ q2 1) (fx- i 1))
+        (div128-step hi lo d r2 q2 (fx- i 1))))))
+
+;; Exact floor(hi:lo / d) via 128 bit-by-bit steps. Requires hi < d (no overflow); d != 0.
+(def- div128-64 ((hi int) (lo int) (d int)) -> int
+  (div128-step hi lo d 0 0 127))
+
+;; Unsigned ns reference via independent schoolbook multiply + bit-by-bit division.
+(def- ref-ns ((cu int) (khz int)) -> int
+  (div128-64 (mul1e6-hi cu) (mul1e6-lo cu) khz))
+
+;; One ns differential case for the already-drawn x: compare both leaves against the reference.
+;; Uses true unsigned 64-bit bit-equality: the leaf returns i64 bits, the reference is a u64 word.
+;; cycles = 2^60 at khz = 100000 yields ns > 2^63, which signed = would falsely reject.
+(def- ns-check! ((x int) (i i64)) -> bool !ffi
+  (let* ((cu (u64-shr x (fxmod i 64)))
+         (cc (u64->i64 cu))
+         (khz-int (u64+ (u64-shr (u64* x 31) 33) 1))
+         (khz (u64->i64 khz-int))
+         (over (if (ref-overflow cu khz-int) 1 0))
+         (got-over (k4h-ns-overflow cc khz))
+         (ref (ref-ns cu khz-int))
+         (got-s (k4h-cycles-ns cc khz))
+         (got-u (u64 got-s)))
+    (and
+      (fx= got-over over)
+      (or (ref-overflow cu khz-int) (u64= got-u ref)))))
+
+;; All 100,000 ns cases, filling xs along the way with the same draws as the checks.
+(def- ns-loop! ((g int) (xs int) (i i64)) -> bool !ffi
+  (if (fx>= i 100000) t
+    (let ((x (next! g)))
+      (progn
+        (put-u64! xs (fxmod i 999) (u64-shr x (fxmod i 50)))
+        (if (ns-check! x i)
+          (ns-loop! g xs (fx+ i 1))
+          nil)))))
+
+;; Insertion sort of 999 unsigned words (returns sorted buffer in place).
+(def- sort-loop! ((s int) (i i64)) -> bool !ffi
+  (if (fx>= i 999) t
+    (progn
+      (insert! s i)
+      (sort-loop! s (fx+ i 1)))))
+
+;; Insert word i into the sorted prefix.
+(def- insert! ((s int) (i i64)) -> bool !ffi
+  (insert-from! s i i))
+
+;; Shift down from j while out of order.
+(def- insert-from! ((s int) (i i64) (j i64)) -> bool !ffi
+  (if (fx<= j 0) t
+    (let* ((v (ffi-read-u64 s (fx* (fx- j 1) 8)))
+           (w (ffi-read-u64 s (fx* j 8))))
+      (if (u64> v w)
+        (progn
+          (ffi-write-u64 s (fx* j 8) v)
+          (ffi-write-u64 s (fx* (fx- j 1) 8) w)
+          (insert-from! s i (fx- j 1)))
+        t))))
+
+;; Copy 999 words from xs to sorted and sort the copy.
+(def- make-sorted! ((xs int) (sorted int)) -> bool !ffi
+  (progn
+    (copy-words! xs sorted 0)
+    (sort-loop! sorted 1)))
+
+;; Copy loop for make-sorted!.
+(def- copy-words! ((a int) (b int) (i i64)) -> bool !ffi
+  (if (fx>= i 999) t
+    (progn (ffi-write-u64 b (fx* i 8) (ffi-read-u64 a (fx* i 8))) (copy-words! a b (fx+ i 1)))))
+
+;; All 999 rank checks against the sorted copy.
+(def- rank-ok? ((xs int) (sorted int) (k i64)) -> bool !ffi
+  (cond
+    ((fx>= k 999) t)
+    ((= (k4h-rank xs (fx* 8 999) (fx+ k 1)) (u64->i64 (ffi-read-u64 sorted (fx* k 8))))
+     (rank-ok? xs sorted (fx+ k 1)))
+    (t nil)))
+
+;; Write a bytes string into buf for smaps.
+(def- put-str! ((buf int) (off i64) (s str)) -> bool !ffi
+  (put-str-loop! buf s off 0))
+
+;; Loop for put-str!.
+(def- put-str-loop! ((buf int) (s str) (off i64) (i i64)) -> bool !ffi
+  (if (fx>= i (len s)) t
+    (progn (ffi-write-u8 buf (fx+ off i) (byte s i)) (put-str-loop! buf s off (fx+ i 1)))))
+
+;; Two smaps cases.
+(def- smaps-ok? ((buf int)) -> bool !ffi
+  (progn
+    (put-str! buf 0 "0-1 [rollup]\nRss:   12 kB\nPss:  345 kB\nPss_Dirty: 6 kB\n")
+    (put-str! buf 256 "Pss:")
+    (and
+      (fx= (k4h-smaps-kib buf 55 (ffi-ptr-add buf 256) 4) 345)
+      (progn
+        (put-str! buf 0 "Pss: 7 MB\nPss:\n")
+        (put-str! buf 256 "Pss:")
+        (fx= (k4h-smaps-kib buf 15 (ffi-ptr-add buf 256) 4) -1)))))
+
+;; Fixed externally-computed edge-case golden vectors (python -c "print((2**60*10**6)//10**5)" etc.).
+;; Each checks overflow + ns against the independent reference AND both leaves with unsigned equality.
+;; Vector 3 is the M3 proof: cycles = 2^60 at khz = 100000 gives ns = 11529215046068469760 > 2^63.
+;; Signed = would call it wrong; u64= proves it PASSES.
+(def- golden-one? ((cycles-u int) (khz-u int) (want-over i64) (want-ns int)) -> bool !ffi
+  (let* ((cc (u64->i64 cycles-u))
+         (kk (u64->i64 khz-u))
+         (over (if (ref-overflow cycles-u khz-u) 1 0))
+         (ref (ref-ns cycles-u khz-u))
+         (got-over (k4h-ns-overflow cc kk))
+         (got-s (k4h-cycles-ns cc kk))
+         (got-u (u64 got-s)))
+    (and (fx= over want-over)
+         (fx= got-over want-over)
+         (if (fx= want-over 1) t (and (u64= ref want-ns) (u64= got-u want-ns))))))
+
+(def- golden-ok? () -> bool !ffi
+  (let* ((one (u64 1))
+         (p60 (u64-shl one 60))
+         (p61 (u64-shl one 61))
+         (p63 (u64-shl one 63))
+         ;; 11529215046068469760 = 2^63 + 2^61
+         (want-2pow60 (u64+ p63 p61))
+         (khz-1e5 (u64 100000))
+         (khz-1 (u64 1))
+         (khz-1e6 (u64 1000000))
+         (max-u (u64- 0 1)))
+    (and
+      ;; cycles=0, khz=1 -> ns=0, no overflow
+      (golden-one? 0 khz-1 0 0)
+      ;; cycles=1, khz=1 -> ns=1000000, no overflow
+      (golden-one? one khz-1 0 khz-1e6)
+      ;; cycles=2^60, khz=100000 -> ns=2^63+2^61 (above 2^63), no overflow (M3 proof)
+      (golden-one? p60 khz-1e5 0 want-2pow60)
+      ;; cycles=2^63, khz=1000000 -> ns=2^63, no overflow (signed-negative ns)
+      (golden-one? p63 khz-1e6 0 p63)
+      ;; cycles=MAX_U64, khz=1 -> overflow (hi=999999 >= 1)
+      (golden-one? max-u khz-1 1 0)
+      ;; cycles=MAX_U64, khz=1000000 -> ns=MAX_U64, no overflow (hi=999999 < 1000000).
+      ;; Uses a small divisor so the bit-by-bit reference needs no 65-bit remainder; the
+      ;; 128/64 quotient still exceeds 2^63 and proves unsigned equality end to end.
+      (golden-one? max-u khz-1e6 0 max-u))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((r (ffi-alloc-buf 64)) (st (ffi-alloc-buf 40)) (out (ffi-alloc-buf 128))
+         (g (ffi-alloc-buf 8)) (xs (ffi-alloc-buf 7992)) (sorted (ffi-alloc-buf 7992)) (buf (ffi-alloc-buf 512)))
+    (ffi-write-u64 g 0 88172645463325252)
+    (let ((ok (and (maps-ok? r st) (strerror-ok? out 0) (golden-ok?) (ns-loop! g xs 0) (make-sorted! xs sorted) (rank-ok? xs sorted 0) (smaps-ok? buf))))
+      (ffi-free-buf r 64)
+      (ffi-free-buf st 40)
+      (ffi-free-buf out 128)
+      (ffi-free-buf g 8)
+      (ffi-free-buf xs 7992)
+      (ffi-free-buf sorted 7992)
+      (ffi-free-buf buf 512)
+      (if ok
+        (progn (print "K4-HOST-UNIT PASS") 0)
+        (progn (print "host unit mismatch\n") 1)))))

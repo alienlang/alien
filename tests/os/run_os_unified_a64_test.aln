@@ -1549,16 +1549,16 @@
        (a64-insn-fp-simd-p 3575333921)
        (not (a64-insn-fp-simd-p 2332164128))))
 
-;; Compiles real negative-control AArch64 .o files (double FP math + MRS FPCR/FPSR) and verifies
-;; elf-count-a64-fp catches both (L5 non-vacuity proof).
+;; Compile a verified Typed Alien-S FP negative control and an FPCR/FPSR ISA fixture.
+;; The separate integer-only image detector must reject both (L5 non-vacuity proof).
 (def- check-fp-negative-controls ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
-  (let* ((fp-c (cat work "/neg_fp.c"))
-         (fp-o (cat work "/neg_fp.o"))
+  (let* ((fp-o (cat work "/neg_fp.o"))
          (sr-s (cat work "/neg_fpsr.S"))
          (sr-o (cat work "/neg_fpsr.o")))
-    (write-file fp-c "double neg_add_fp(double a, double b) { return a + b; }\n")
     (write-file sr-s ".text\n.globl neg_sys\nneg_sys:\n  mrs x0, fpcr\n  mrs x1, fpsr\n  ret\n")
-    (let ((r1 (sh/exec-timeout 30 nil (list clang "--target=aarch64-linux-gnu" "-O2" "-c" fp-c "-o" fp-o) ""))
+    (let ((r1 (sh/exec-timeout 30 nil
+                (list "build/alien" "--alien-s" "--target" "aarch64-linux" "--allow-fp-simd"
+                      "--verify-ir" "--file" "tests/os/w116_pure_drivers/fp_negative.als" "--out-obj" fp-o) ""))
           (r2 (sh/exec-timeout 30 nil (list clang "--target=aarch64-linux-gnu" "-c" sr-s "-o" sr-o) "")))
       (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)))
         (progn (print-err "FAIL L5 negative-control FP .o compile failed") 1)
