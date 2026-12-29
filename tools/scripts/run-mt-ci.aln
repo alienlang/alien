@@ -250,6 +250,7 @@
     "win64_tar_num_md_links_parity_test.aln"
     "win64_traceparent_httpdate_parity_test.aln"
     "win64_v18paint_devreload_parity_test.aln"
+    "win64_gpuir_shapefast_parity_test.aln"
 ))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.
