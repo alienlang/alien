@@ -235,7 +235,7 @@
     (let ((i (sign-width s 0))) (mantissa-go s i i -1 -1 0 (strbuf-new 32))))
 
   ;; True for a finite f64.
-  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  (def- finite-p ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
 
   ;; Nearest f64 of a decimal, or nil when it is too large. Its magnitude is below 10^top and at least 10^(top - 1).
   (def- dec-f64 ((d FlDec)) -> (? f64)

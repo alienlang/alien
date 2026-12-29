@@ -1577,7 +1577,7 @@
     (let* ((i (jws s i0)) (z (jnumber-end s i (list "expected JSON number" "bad JSON fraction" "bad JSON exponent"))))
       (cond ((stringp z) z)
             ((fx>= (fx- z i) 64) "JSON number too long")
-            (t (let ((v (c-strtod (sub s i z)))) (if (f64= (f64- v v) 0.0) (cons z v) "non-finite JSON number"))))))
+            (t (let ((v (c-strtod (sub s i z)))) (if (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312) (cons z v) "non-finite JSON number"))))))
   ;; A JSON number with an integral value within 2^53.
   (def- ji64 ((s str) (i i64)) -> any
     (let ((r (jf64 s i)))

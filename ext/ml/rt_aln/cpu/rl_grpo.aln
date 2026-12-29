@@ -69,7 +69,7 @@
     (m/let-ok ((s (rt/arg-str args i name)))
       (if (not (decimal? s)) (rt/err-val "ERR_PARSE" (cat "RL invalid decimal for " name))
         (let ((x (f64 s)))
-          (if (and (f64= (f64- x x) 0.0) (not (or (f64< x 0.0) (f64> x hi)))) (rt/ok-val x)
+          (if (and (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312) (not (or (f64< x 0.0) (f64> x hi)))) (rt/ok-val x)
             (rt/err-val "ERR_INVALID_ARG" (cat "RL scalar out of range: " name)))))))
 
   ;; Match a floating data dtype (expected=-1 selects either) or a flag dtype.
@@ -184,7 +184,7 @@
   (def- group-max ((r Span) (i i64) (end i64) (mx f64)) -> f64 !ffi
     (if (fx= i end) mx
       (let* ((x (load-float r i)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
-        (if (f64= (f64- x x) 0.0)
+        (if (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312)
           (group-max r (fx+ i 1) end (if (f64> ax mx) ax mx))
           (bits->f64 9221120237041090560)))))
 
@@ -280,7 +280,7 @@
   ;; Recover a finite product when the standalone ratio underflows or overflows.
   (def- ratio-times ((delta f64) (ratio f64) (a f64)) -> f64
     (if (and (or (f64< ratio 2.2250738585072014e-308) (f64> ratio 1.7976931348623157e308))
-             (f64= (f64- a a) 0.0))
+             (u64< (u64-and (f64->bits a) 9223372036854775807) 9218868437227405312))
       (if (f64< a 0.0) (f64- 0.0 (math/exp (f64+ delta (math/log (f64- 0.0 a)))))
         (math/exp (f64+ delta (math/log a))))
       (f64* ratio a)))
@@ -337,9 +337,9 @@
   ;; Keep a finite scaled margin when a difference overflows before multiplying by beta.
   (def- dpo-logit ((pw f64) (rw f64) (pl f64) (rl f64) (beta f64)) -> f64
     (let ((d (f64- (f64- pw rw) (f64- pl rl))))
-      (if (or (f64= (f64- d d) 0.0)
-              (not (and (f64= (f64- pw pw) 0.0) (f64= (f64- rw rw) 0.0)
-                        (f64= (f64- pl pl) 0.0) (f64= (f64- rl rl) 0.0))))
+      (if (or (u64< (u64-and (f64->bits d) 9223372036854775807) 9218868437227405312)
+              (not (and (u64< (u64-and (f64->bits pw) 9223372036854775807) 9218868437227405312) (u64< (u64-and (f64->bits rw) 9223372036854775807) 9218868437227405312)
+                        (u64< (u64-and (f64->bits pl) 9223372036854775807) 9218868437227405312) (u64< (u64-and (f64->bits rl) 9223372036854775807) 9218868437227405312))))
         (f64* beta d)
         (let ((w (f64- (f64* 0.25 pw) (f64* 0.25 rw)))
               (l (f64- (f64* 0.25 pl) (f64* 0.25 rl))))

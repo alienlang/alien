@@ -244,7 +244,7 @@
   ;; Sign flip, for zeros too.
   (def- fneg ((x f64)) -> f64 (bits->f64 (u64-xor (f64->bits x) 9223372036854775808)))
   ;; True unless x is NaN or infinite.
-  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  (def- finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
   ;; True for NaN only.
   (def- nan? ((x f64)) -> bool (not (f64= x x)))
   ;; x <= y. False if either is NaN.

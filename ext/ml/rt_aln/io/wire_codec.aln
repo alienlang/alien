@@ -96,7 +96,7 @@
   ;; The Alien decimal converter rounds to binary64; call it only after full token validation.
   (def- decimal-float ((s str)) -> (pair sym any)
     (let ((x (f64 s)))
-      (if (f64= (f64- x x) 0.0) (rt/ok-val x) (invalid "f64 overflow"))))
+      (if (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312) (rt/ok-val x) (invalid "f64 overflow"))))
 
   ;; Scan a validated exponent's magnitude with a cap beyond any significand correction.
   (def- exp-loop ((s str) (i i64) (end i64) (cap i64) (acc i64)) -> i64

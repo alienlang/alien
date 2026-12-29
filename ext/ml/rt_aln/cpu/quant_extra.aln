@@ -78,7 +78,7 @@
   ;; Preserve the IEEE sign bit when selecting or decoding a signed zero.
   (def- abs-f64 ((x f64)) -> f64 (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
   ;; Infinities and NaNs are not valid quantizer or scale inputs.
-  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  (def- finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
 
   ;; Return -1 for any nonfinite input; otherwise return max absolute value.
   (def- amax ((ptr i64) (i i64) (end i64) (best f64)) -> f64 !ffi

@@ -363,7 +363,7 @@
         (weigh-rows g i (fx+ j 1) b keys))))
 
   ;; True when v is neither infinite nor NaN.
-  (def- finite? ((v f64)) -> bool (f64= (f64- v v) 0.0))
+  (def- finite? ((v f64)) -> bool (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312))
 
   ;; True when all n values at x are finite. Squares of f32 values cannot overflow the f64 sum.
   (def- all-finite? ((x i64) (n i64)) -> bool !ffi (finite? (sk/simd-dot-f32 x x n)))
@@ -528,7 +528,7 @@
   (def- scales-ok? ((p i64) (i i64) (n i64) (zero-ok bool)) -> bool !ffi
     (or (fx>= i n)
         (let ((s (ffi-read-f32 p (fx* i 4))))
-          (and (or (f64> s 0.0) (and zero-ok (f64= s 0.0))) (f64= (f64- s s) 0.0)
+          (and (or (f64> s 0.0) (and zero-ok (f64= s 0.0))) (u64< (u64-and (f64->bits s) 9223372036854775807) 9218868437227405312)
                (scales-ok? p (fx+ i 1) n zero-ok)))))
 
   ;; Checks an FP8 scale tensor and returns its block count per row or column, 0 for a scalar.

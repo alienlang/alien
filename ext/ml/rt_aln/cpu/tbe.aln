@@ -620,7 +620,7 @@
           (let* ((lr (update-lr u))
                  (denom (f32-round (f64+ (f32-round (f64sqrt new)) (update-eps u))))
                  (step (f32-round (f64/ lr denom)))
-                 (finite (f64= (f64- step step) 0.0))
+                 (finite (u64< (u64-and (f64->bits step) 9223372036854775807) 9218868437227405312))
                  (exact (or (not finite) (and (f64= step 0.0) (not (f64= lr 0.0))))))
             (cond
               ((or exact (not (null (update-key u))))
@@ -661,7 +661,7 @@
     (if (fx>= i n)
       t
       (let ((x (f32-ref p i)))
-        (and (f64= (f64- x x) 0.0) (all-finite? p (fx+ i 1) n)))))
+        (and (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312) (all-finite? p (fx+ i 1) n)))))
 
   ;; Smallest and largest value of columns d.. ; the first of two equal zeros wins.
   (def- row-range ((row i64) (d i64) (dim i64) (mn f64) (mx f64)) -> (values f64 f64) !ffi

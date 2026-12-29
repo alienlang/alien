@@ -10,8 +10,10 @@
   ;; Narrow each native float operation at exactly the CPU reference assignment boundary.
   (def f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
 
-  ;; Finite in both binary64 and binary32; overflow and NaN are rejected.
-  (def finite? ((x f64)) -> bool (f64= (f64- (f32 x) (f32 x)) 0.0))
+  ;; Finite in both binary64 and binary32; overflow and NaN are rejected by magnitude
+  ;; bits alone (0x47EFFFFFF0000000 = 2^128 - 2^103, the round-to-nearest overflow boundary
+  ;; for binary32) so no conversion ever raises FE_OVERFLOW.
+  (def finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 5183643170835005440))
 
   ;; Scalars are wire objects, not raw host pointers stored as fixnums.
   (def f32-wire ((x f64)) -> str (rt/wire-int (f64->f32-bits x) 4))

@@ -41,7 +41,7 @@
   ;; Scalar maximum chooses the second operand on ties.
   (def max ((a int) (b int)) -> int (if (> a b) a b))
   ;; Reject NaN and either infinity without depending on truthiness of numbers.
-  (def finite? ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
+  (def finite? ((x f64)) -> bool (and (f64= x x) (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312)))
   ;; Round exactly once at an F32 storage or arithmetic boundary.
   (def f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
   ;; Absolute value preserves finite positive arguments.

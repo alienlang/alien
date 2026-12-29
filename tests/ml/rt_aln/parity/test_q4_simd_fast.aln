@@ -646,6 +646,10 @@
     (check-bits (run 0 32256 1 a1) -1 (cat name " NaN binary16 scale"))
     ;; Zero times infinity: per block in a q8a GEMM and per weight in the others.
     (check-bits (run 1 inf 0 a1) (if (and (eq kind 'int) (fx> k 1)) inf -1) (cat name " zero weight, infinite scale"))
+    ;; H1(a): Q4_0 GEMV with binary16 +Inf scale and a zero weight must give NaN. The exact per-term sum is
+    ;; NaN (0 times Inf). gemv_rows pre-checks each block's peak exponent against room (255 > room), so the
+    ;; row takes row_f64 and returns NaN like the scalar model (live-main 61bbd0cd rewrite).
+    (if (eq kind 'gemv) (check-bits (run 0 31744 0 a1) -1 (cat name " f16 +Inf scale zero weight gives NaN (H1a)"))) 0
     (if (eq kind 'int) 0
       (progn
         (check-bits (run 0 15360 1 inf) inf (cat name " infinite operand"))

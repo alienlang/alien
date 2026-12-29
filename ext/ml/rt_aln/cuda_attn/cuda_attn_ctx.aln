@@ -427,7 +427,7 @@
   ;; True when a value stays finite in binary32.
   (def f32-finite-p ((v f64)) -> bool (< (u64-and (f64->f32-bits v) 2139095040) 2139095040))
   ;; True for a finite binary64.
-  (def f64-finite-p ((v f64)) -> bool (f64= (f64- v v) 0.0))
+  (def f64-finite-p ((v f64)) -> bool (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312))
   ;; Largest integer not above a finite v, as an exact integer. Values from 2^53 on are integers already.
   (def f64-floor ((v f64)) -> any
     (if (f64< (if (f64< v 0.0) (f64- 0.0 v) v) 9007199254740992.0)

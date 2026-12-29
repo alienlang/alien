@@ -1235,7 +1235,7 @@
             (cond
               ((not consumed)
                (err-val "ERR_INVALID_ARG" (cat "trailing bytes in f64 for " name)))
-              ((f64= (f64- v v) 0.0)
+              ((u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312)
                (ok-val v))
               (t
                (err-val "ERR_INVALID_ARG" (cat "overflow f64 for " name)))))))))

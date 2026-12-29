@@ -764,7 +764,7 @@
   ;; ---- Floats ----
 
   ;; True for a finite f64.
-  (def f64-finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  (def f64-finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
   ;; True when x narrows to a finite f32: below the midpoint past FLT_MAX.
   (def f32-ok? ((x f64)) -> bool
     (and (f64-finite? x) (f64< (f64-abs x) (bits->f64 5183643170835005440))))
