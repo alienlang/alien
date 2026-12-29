@@ -1109,6 +1109,10 @@
               (code abort-bare "ERR_INVALID_ARG") (null (trace abort-bare))))
        (ck "free of address zero reports invalid argument"
          (and (code free-zero-ptr "ERR_INVALID_ARG") (null (trace free-zero-ptr))))
+       (ck "33-byte i32 token refused before driver"
+         (wire-error s0 "STREAM_SET" '("000000000000000000000000000000000") "ERR_PARSE"))
+       (ck "explicit negative graph begin token is a parse failure"
+         (wire-error s0 "CGRAPH_BEGIN" '("-1") "ERR_PARSE"))
        (ck "unlisted driver code stays recoverable"
          (and (code unlisted "ERR_CUDA") (= (g/Outcome-cu unlisted) 705)
               (not (g/Session-poisoned (session unlisted))) (code unlisted-next ""))))))

@@ -932,6 +932,25 @@
          (= (p/module-for-ptx (session refused) "fixture-ptx") 0)
          (not (p/Session-poisoned (session refused))))))))
 
+;; Device limits must agree with each other, and an odd scalar width keeps its
+;; exact ceiling instead of silently discarding the first bit past it.
+(def- limit-and-width-checks ((ids int)) -> int !ffi
+  (let* ((f (closed-fixture ids))
+         (low (p/open! (one-fault f 'device-attr 97 0 49151) 0))
+         (exact (p/open! (one-fault f 'device-attr 97 0 49152) 0))
+         (el (p/Session-limits (session exact)))
+         (o (two-streams ids))
+         (g (load (one-fault o 'function-param -1 0 7) "plain"))
+         (ready (ok g)) (fn (val g))
+         (top (fire ready fn (side) 0 (list (p/scalar-arg 72057594037927935) (p/scalar-arg 1)) nil))
+         (over (fire ready fn (side) 0 (list (p/scalar-arg 72057594037927936) (p/scalar-arg 1)) nil)))
+    (+ (ck "opt-in shared memory below the standard limit fails closed"
+         (and (err low "ERR_CUDA" 0) (p/Session-poisoned (session low)) (null (called low 'primary-retain))
+              (ok-p exact) el (= (p/Limits-smem-default el) 49152) (= (p/Limits-smem-optin el) 49152)))
+       (ck "seven-byte scalar accepts 2^56-1 and refuses 2^56"
+         (and (ok-p top) (equal (words top) '(72057594037927935 1))
+              (err over "ERR_INVALID_ARG" 0) (no-call-p over))))))
+
 ;; Runner-discovered CLI and native ELF modes execute the same checks.
 (def xa-cli-main () -> int (!io !ffi)
   (let* ((ids (ffi-alloc-buf 8)) (init (ffi-write-i64 ids 0 0))
@@ -941,7 +960,8 @@
                (duplicate-checks ids) (idle-duplicate-checks ids) (size-end-checks ids)
                (authoritative-buffer-checks ids) (reopened-session-checks ids)
                (concurrent-session-checks ids) (reuse-fence-checks ids) (mock-checks ids)
-               (fatal-checks ids) (counter-checks) (bound-checks ids) (kernel-name-checks ids))))
+               (fatal-checks ids) (counter-checks) (bound-checks ids) (kernel-name-checks ids)
+               (limit-and-width-checks ids))))
     (ffi-free-buf ids 8)
     (print (cat "CUDA_KERNELS_POOL_PASS checks=" (str n)))
     0))
