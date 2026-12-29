@@ -1,0 +1,824 @@
+;;; tests/ml/rt_aln/core/ibmm_session_test.aln -- Eager scratch session checks. Needs no GPU.
+;;; Runner: alien-run
+;;;
+;;; A scripted driver records every call, so the suite can prove the negatives that matter:
+;;; a held buffer isn't freed or lent twice, a capturing stream is asked about and then
+;;; left alone, and a failed fence doesn't turn into a sync behind the caller's back. The
+;;; driver can also answer with any code or any handle, which is how the bad-payload rows
+;;; get a session to admit what it still owns.
+;;;
+;;; Run from the repository root with --lib-dir lib, --lib-dir ext/ml/rt_aln, and
+;;; --lib-dir ext/ml/rt_aln/cuda_interact_bmm. The ML runner discovers this suite itself.
+
+(import ibmm_session :as ib)
+
+;; Counts one check, and stops the suite with its name when it fails.
+(def- ck ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "ibmm_session_test: " name))))
+;; Sums check counts.
+(def- total ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+;; Sums check counts from zero.
+(def- all ((xs (list i64))) -> i64 (total xs 0))
+
+;; One scripted driver answer, for the first matching call. An argument of -1 matches any.
+(struct Plan (op sym) (arg int) (rc int) (value int))
+;; A pure driver with a call log, fresh handles, streams somebody else is capturing, and
+;; scripted answers it hasn't used yet.
+(struct Mock (log (list str)) (next int) (caps (list int)) (plans (list Plan)))
+
+;; A driver failure for the next call of this kind.
+(def- fail ((op sym) (rc int)) -> Plan (make-Plan op -1 rc 0))
+;; A driver failure for the next call of this kind with this first argument.
+(def- fail-arg ((op sym) (a int) (rc int)) -> Plan (make-Plan op a rc 0))
+;; A success carrying a chosen value, which is how unusable handles and capture states arrive.
+(def- give ((op sym) (v int)) -> Plan (make-Plan op -1 0 v))
+;; True when a value is in a list.
+(def- has-int ((xs (list int)) (x int)) -> bool
+  (and xs (or (= (car xs) x) (has-int (cdr xs) x))))
+;; True when a text is in a list.
+(def- has-str ((xs (list str)) (x str)) -> bool
+  (and xs (or (equal (car xs) x) (has-str (cdr xs) x))))
+;; Removes the first plan this call matches, and returns it beside the rest.
+(def- take-plan ((ps (list Plan)) (op sym) (a int)) -> (pair (? Plan) (list Plan))
+  (cond ((null ps) (cons nil nil))
+        ((and (eq (Plan-op (car ps)) op) (or (= (Plan-arg (car ps)) -1) (= (Plan-arg (car ps)) a)))
+         (cons (car ps) (cdr ps)))
+        (t (let ((r (take-plan (cdr ps) op a))) (cons (car r) (cons (car ps) (cdr r)))))))
+
+(impl (ib/IbmmDriver Mock)
+  ;; Logs the call, then answers from the script or as a working driver would.
+  (def ibmm-call! ((d0 Mock) (op sym) (a int) (b int) (c int)) -> (pair Mock ib/DriverReply)
+    (let* ((t1 (take-plan (Mock-plans d0) op a)) (plan (car t1))
+           (d (Mock-with-plans (Mock-with-log d0 (cons (cat (str op) " " (str a) " " (str b)) (Mock-log d0)))
+                               (cdr t1))))
+      (cond (plan (cons d (ib/make-DriverReply (Plan-rc plan) (Plan-value plan) 0)))
+            ((eq op 'capture-state) (cons d (ib/make-DriverReply 0 (if (has-int (Mock-caps d) a) 1 0) 0)))
+            ((or (eq op 'mem-alloc) (eq op 'event-create))
+             (cons (Mock-with-next d (+ (Mock-next d) 1048576)) (ib/make-DriverReply 0 (Mock-next d) 0)))
+            (t (cons d (ib/make-DriverReply 0 0 0)))))))
+
+;; A new session around module 77, with a working driver.
+(def- fresh () -> (ib/Outcome Mock)
+  (born 77))
+;; A session around a module with this handle, and a working driver.
+(def- born ((h int)) -> (ib/Outcome Mock)
+  (ib/outcome-new (ib/session-new h) (make-Mock nil 1048576 nil nil)))
+;; The same state with an empty log, so each step's checks name only its own calls.
+(def- quiet ((o (ib/Outcome Mock))) -> (ib/Outcome Mock)
+  (ib/outcome-new (ib/Outcome-session o) (Mock-with-log (ib/Outcome-driver o) nil)))
+;; The same state with these scripted answers waiting.
+(def- script ((o (ib/Outcome Mock)) (ps (list Plan))) -> (ib/Outcome Mock)
+  (ib/outcome-new (ib/Outcome-session o) (Mock-with-plans (ib/Outcome-driver o) ps)))
+;; The same state with these streams under somebody else's capture.
+(def- capturing ((o (ib/Outcome Mock)) (ss (list int))) -> (ib/Outcome Mock)
+  (ib/outcome-new (ib/Outcome-session o) (Mock-with-caps (ib/Outcome-driver o) ss)))
+;; The same state once the driver works again and no capture is open.
+(def- calm ((o (ib/Outcome Mock))) -> (ib/Outcome Mock)
+  (ib/outcome-new (ib/Outcome-session o)
+                  (Mock-with-plans (Mock-with-caps (Mock-with-log (ib/Outcome-driver o) nil) nil) nil)))
+;; The driver calls a step made, in the order it made them.
+(def- calls ((o (ib/Outcome Mock))) -> (list str) (reverse (Mock-log (ib/Outcome-driver o))))
+;; One check that a call succeeded with this value.
+(def- ok-is ((name str) (o (ib/Outcome Mock)) (v int)) -> i64
+  (ck name (and (equal (ib/Outcome-code o) "") (= (ib/Outcome-cu o) 0) (= (ib/Outcome-value o) v))))
+;; One check that a call failed with exactly this code and driver code.
+(def- err-is ((name str) (o (ib/Outcome Mock)) (code str) (cu int)) -> i64
+  (ck (cat name ": got " (ib/Outcome-code o) " " (str (ib/Outcome-cu o)))
+      (and (equal (ib/Outcome-code o) code) (= (ib/Outcome-cu o) cu))))
+;; One check on the exact driver calls a step made.
+(def- calls-are ((name str) (o (ib/Outcome Mock)) (want (list str))) -> i64
+  (ck (cat name ": got " (format-sexp (calls o))) (equal (calls o) want)))
+;; One check that the session is in the promised state.
+(def- state-is ((name str) (o (ib/Outcome Mock)) (poisoned bool) (closed bool)) -> i64
+  (ck name (and (equal (ib/Session-poisoned (ib/Outcome-session o)) poisoned)
+                (equal (ib/Session-closed (ib/Outcome-session o)) closed))))
+;; Inserts a handle into a sorted list.
+(def- insert-int ((x int) (xs (list int))) -> (list int)
+  (cond ((null xs) (list x)) ((<= x (car xs)) (cons x xs)) (t (cons (car xs) (insert-int x (cdr xs))))))
+;; Handles in sorted order, since the session promises no order of its own.
+(def- sorted ((xs (list int))) -> (list int)
+  (if (null xs) nil (insert-int (car xs) (sorted (cdr xs)))))
+;; One check that an abandoned session kept exactly these objects.
+(def- kept-are ((name str) (o (ib/Outcome Mock)) (want (list int))) -> i64
+  (ck (cat name ": got " (format-sexp (ib/abandoned-handles (ib/Outcome-session o))))
+      (equal (sorted (ib/abandoned-handles (ib/Outcome-session o))) (sorted want))))
+;; The driver's timeout answer.
+(def- timeout () -> int 2147421463)
+;; Two idle buffers: 1048576 last used on stream 11 and fenced by 3145728, and 2097152 last
+;; used on stream 22 and fenced by 4194304. Several sweeps start from exactly this state.
+(def- two-idle () -> (ib/Outcome Mock)
+  (let* ((a (ib/op-scratch! (fresh) 11 512))
+         (b (ib/op-scratch! a 22 512))
+         (c (ib/scratch-release! b 11)))
+    (quiet (ib/scratch-release! c 22))))
+
+;; ---- Holds and reuse ----
+
+;; A pointer comes back ready to use, a hold keeps everyone else off the buffer, and reuse
+;; orders the buffer after its older work before the caller sees it again.
+(def- holds () -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 1))
+         (again (ib/op-scratch! (quiet a) 11 10))
+         (b (ib/op-scratch! (quiet a) 22 512))
+         (c (ib/scratch-release! (quiet b) 11))
+         (d (ib/scratch-release! (quiet c) 22))
+         (e (ib/op-scratch! (quiet d) 33 100))
+         (f (ib/scratch-release! (quiet e) 33))
+         (g (ib/op-scratch! (quiet f) 33 512)))
+    (all (list
+      (ok-is "fresh scratch" a 1048576)
+      (calls-are "sizes round up to 512" a '("capture-state 11 0" "mem-alloc 512 0"))
+      (err-is "one hold per stream" again "ERR_INVALID_ARG" 0)
+      (calls-are "a second hold asks the driver nothing" again nil)
+      (ok-is "held memory isn't lent to another stream" b 2097152)
+      (calls-are "the other stream gets fresh memory" b '("capture-state 22 0" "mem-alloc 512 0"))
+      (calls-are "release creates and records a fence" c
+                 '("capture-state 11 0" "event-create 2 0" "event-record 3145728 11"))
+      (calls-are "the second buffer gets its own fence" d
+                 '("capture-state 22 0" "event-create 2 0" "event-record 4194304 22"))
+      (ok-is "reuse returns the buffer" e 2097152)
+      (calls-are "reuse waits on the fence first" e
+                 '("capture-state 33 0" "stream-wait-event 33 4194304"))
+      (calls-are "re-release records the same fence" f
+                 '("capture-state 33 0" "event-record 4194304 33"))
+      (ok-is "the same stream reuses its buffer" g 2097152)
+      (calls-are "stream order needs no wait" g '("capture-state 33 0"))
+      (state-is "plain holds keep the session live" g nil nil)))))
+
+;; The smallest buffer that fits wins, and a request nothing fits allocates.
+(def- best-fit () -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 4096))
+         (b (ib/op-scratch! (quiet a) 22 512))
+         (c (ib/scratch-release! (quiet b) 11))
+         (d (ib/scratch-release! (quiet c) 22))
+         (e (ib/op-scratch! (quiet d) 33 512))
+         (f (ib/scratch-release! (quiet e) 33))
+         (g (ib/op-scratch! (quiet f) 33 8192)))
+    (all (list
+      (ok-is "a small request takes the small buffer" e 2097152)
+      (calls-are "and waits on that buffer's fence" e
+                 '("capture-state 33 0" "stream-wait-event 33 4194304"))
+      (ok-is "nothing fits, so the session allocates" g 5242880)
+      (calls-are "at the rounded size" g '("capture-state 33 0" "mem-alloc 8192 0"))))))
+
+;; The same choice when the small buffer is the older one, so its place in the ledger can't
+;; decide.
+(def- best-fit-older () -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 512))
+         (b (ib/op-scratch! a 22 4096))
+         (c (ib/scratch-release! (ib/scratch-release! b 11) 22))
+         (small (ib/op-scratch! (quiet c) 33 512))
+         (large (ib/op-scratch! (quiet small) 44 512)))
+    (all (list
+      (ok-is "a small request takes the older small buffer" small 1048576)
+      (ok-is "the next one takes the large buffer" large 2097152)))))
+
+;; Arguments no driver could accept refuse before any call, while stream 0 works.
+(def- arguments () -> i64
+  (let* ((zero-bytes (ib/op-scratch! (fresh) 11 0))
+         (neg-bytes (ib/op-scratch! (fresh) 11 -1))
+         (huge-bytes (ib/op-scratch! (fresh) 11 18446744073709551105))
+         (neg-stream (ib/op-scratch! (fresh) -1 512))
+         (huge-stream (ib/op-scratch! (fresh) 18446744073709551616 512))
+         (no-hold (ib/scratch-release! (fresh) 11))
+         (bad-release (ib/scratch-release! (fresh) -1))
+         (default (ib/op-scratch! (fresh) 0 512))
+         (done (ib/scratch-release! (quiet default) 0))
+         (zero-idle (quiet done))
+         (from-zero (ib/op-scratch! zero-idle 11 512))
+         (to-zero (ib/op-scratch! (quiet (ib/scratch-release! from-zero 11)) 0 512))
+         (empty (ib/reclaim-all! (fresh))))
+    (all (list
+      (err-is "zero bytes" zero-bytes "ERR_INVALID_ARG" 0)
+      (err-is "negative bytes" neg-bytes "ERR_INVALID_ARG" 0)
+      (err-is "bytes past rounding range" huge-bytes "ERR_INVALID_ARG" 0)
+      (err-is "negative stream" neg-stream "ERR_INVALID_ARG" 0)
+      (err-is "stream at 2^64" huge-stream "ERR_INVALID_ARG" 0)
+      (err-is "the second name of the default stream" (ib/op-scratch! (fresh) 1 512) "ERR_INVALID_ARG" 0)
+      (err-is "the stream of each thread" (ib/op-scratch! (fresh) 2 512) "ERR_INVALID_ARG" 0)
+      (ok-is "stream 3 is an ordinary handle" (ib/op-scratch! (fresh) 3 512) 1048576)
+      (err-is "release without a hold" no-hold "ERR_INVALID_ARG" 0)
+      (err-is "release on a bad stream" bad-release "ERR_INVALID_ARG" 0)
+      (calls-are "invalid arguments never reach the driver" huge-bytes nil)
+      (calls-are "an unheld release doesn't either" no-hold nil)
+      (ok-is "stream 0 is a real stream" default 1048576)
+      (calls-are "and it releases like any other" done
+                 '("capture-state 0 0" "event-create 2 0" "event-record 2097152 0"))
+      (calls-are "another stream waits for the work of stream 0" from-zero
+                 '("capture-state 11 0" "stream-wait-event 11 2097152"))
+      (calls-are "stream 0 waits for the work of another stream" to-zero
+                 '("capture-state 0 0" "stream-wait-event 0 2097152"))
+      (calls-are "reclaim syncs stream 0" (ib/reclaim-all! zero-idle)
+                 '("capture-state 0 0" "stream-sync 0 0" "event-destroy 2097152 0" "mem-free 1048576 0"))
+      (calls-are "teardown syncs stream 0" (ib/teardown! (quiet default))
+                 '("capture-state 0 0" "stream-sync 0 0" "mem-free 1048576 0" "module-unload 77 0"))
+      (ok-is "reclaim with nothing idle" empty 0)
+      (calls-are "reclaim with nothing idle makes no calls" empty nil)))))
+
+;; ---- Captures somebody else opened ----
+
+;; A capturing stream gets no buffer, keeps its hold, and doesn't poison the session.
+(def- captures () -> i64
+  (let* ((refused (ib/op-scratch! (capturing (fresh) '(11)) 11 512))
+         (retry (ib/op-scratch! (calm refused) 11 512))
+         (held (ib/scratch-release! (capturing (quiet retry) '(11)) 11))
+         (still (ib/op-scratch! (quiet held) 11 512))
+         (done (ib/scratch-release! (calm held) 11)))
+    (all (list
+      (err-is "a capturing stream gets no buffer" refused "ERR_CAPTURE" 900)
+      (calls-are "the session asks, then stops" refused '("capture-state 11 0"))
+      (state-is "a capture doesn't poison" refused nil nil)
+      (ok-is "the same request works after the capture" retry 1048576)
+      (err-is "a capturing stream can't release" held "ERR_CAPTURE" 900)
+      (calls-are "nothing is recorded on it" held '("capture-state 11 0"))
+      (state-is "the refused release doesn't poison" held nil nil)
+      (err-is "the hold survived the capture" still "ERR_INVALID_ARG" 0)
+      (calls-are "release works once the capture ends" done
+                 '("capture-state 11 0" "event-create 2 0" "event-record 2097152 11"))))))
+
+;; A capture the driver reports in another way: a broken one that hasn't ended (state 2), 906
+;; for the default stream, and 900 from a call that a capture elsewhere forbids.
+(def- capture-answers () -> i64
+  (let* ((broken (ib/op-scratch! (script (fresh) (list (give 'capture-state 2))) 11 512))
+         (legacy (ib/op-scratch! (script (fresh) (list (fail 'capture-state 906))) 0 512))
+         (alloc (ib/op-scratch! (script (fresh) (list (fail 'mem-alloc 900))) 11 512))
+         (held (ib/op-scratch! (fresh) 11 512))
+         (record (ib/scratch-release! (script (quiet held) (list (fail 'event-record 900))) 11))
+         (done (ib/scratch-release! (calm record) 11)))
+    (all (list
+      (err-is "a broken capture is still a capture" broken "ERR_CAPTURE" 900)
+      (state-is "a broken capture doesn't poison" broken nil nil)
+      (calls-are "nothing follows the question" broken '("capture-state 11 0"))
+      (err-is "the default stream answers 906" legacy "ERR_CAPTURE" 906)
+      (state-is "906 doesn't poison" legacy nil nil)
+      (ok-is "the default stream works afterwards" (ib/op-scratch! (calm legacy) 0 512) 1048576)
+      (err-is "a capture elsewhere can forbid an allocation" alloc "ERR_CAPTURE" 900)
+      (state-is "a forbidden allocation doesn't poison" alloc nil nil)
+      (err-is "a forbidden record keeps the hold" record "ERR_CAPTURE" 900)
+      (calls-are "the retry records the same event" done
+                 '("capture-state 11 0" "event-record 2097152 11"))
+      (ok-is "and the hold ends" done 0)))))
+
+;; One sweep whose first call of this kind is refused because of a capture. The sweep goes on, nothing
+;; is poisoned, and the next one leaves only the module.
+(def- refused-sweep ((op sym) (rc int)) -> i64
+  (let* ((r (ib/reclaim-all! (script (two-idle) (list (fail op rc)))))
+         (r2 (ib/reclaim-all! (calm r))))
+    (all (list
+      (err-is (cat "reclaim, refused " (str op)) r "ERR_CAPTURE" rc)
+      (state-is (cat "no poison after a refused " (str op)) r nil nil)
+      (ck (cat "the other buffer goes after a refused " (str op)) (has-str (calls r) "mem-free 1048576 0"))
+      (ok-is (cat "reclaim again after a refused " (str op)) r2 0)
+      (kept-are (cat "nothing stays after a refused " (str op)) (ib/session-abandon! r2) '(77))))))
+
+;; The same refusal in the calls that a sweep doesn't make, and the codes next to it.
+(def- refused-calls () -> i64
+  (let* ((held (ib/op-scratch! (fresh) 11 512))
+         (create (ib/scratch-release! (script (quiet held) (list (fail 'event-create 900))) 11))
+         (idle (ib/scratch-release! (calm create) 11))
+         (wait (ib/op-scratch! (script (quiet idle) (list (fail 'stream-wait-event 906))) 0 512))
+         (unload (ib/teardown! (script (fresh) (list (fail 'module-unload 900)))))
+         (other (ib/op-scratch! (script (fresh) (list (fail 'mem-alloc 901))) 11 512)))
+    (all (list
+      (calls-are "after a refused free the fence isn't destroyed twice"
+                 (ib/reclaim-all! (calm (ib/reclaim-all! (script (two-idle) (list (fail 'mem-free 900))))))
+                 '("mem-free 2097152 0"))
+      (err-is "a refused event-create keeps the hold" create "ERR_CAPTURE" 900)
+      (ok-is "and the release works later" idle 0)
+      (err-is "a refused wait lends nothing" wait "ERR_CAPTURE" 906)
+      (ok-is "and the buffer is lent later" (ib/op-scratch! (calm wait) 0 512) 1048576)
+      (err-is "a refused unload stays open" unload "ERR_CAPTURE" 900)
+      (state-is "without a poison" unload nil nil)
+      (ok-is "and closes later" (ib/teardown! (calm unload)) 0)
+      (err-is "901 isn't a refusal" other "ERR_SESSION_POISONED" 901)
+      (err-is "capture state 3 is a bad payload"
+              (ib/op-scratch! (script (fresh) (list (give 'capture-state 3))) 11 512) "ERR_DRIVER_PAYLOAD" 0)
+      (err-is "capture state -1 is a bad payload"
+              (ib/op-scratch! (script (fresh) (list (give 'capture-state -1))) 11 512) "ERR_DRIVER_PAYLOAD" 0)))))
+
+;; A capture covers one stream only: sweeps settle everything else and keep the rest honest.
+(def- capture-sweeps () -> i64
+  (let* ((r (ib/reclaim-all! (capturing (two-idle) '(11))))
+         (r2 (ib/reclaim-all! (calm r)))
+         (t1 (ib/teardown! (capturing (two-idle) '(11))))
+         (t2 (ib/teardown! (calm t1))))
+    (all (list
+      (err-is "reclaim can't claim a captured buffer" r "ERR_CAPTURE" 900)
+      (calls-are "reclaim frees the other buffer and its fence" r
+                 '("capture-state 22 0" "stream-sync 22 0" "event-destroy 4194304 0"
+                   "mem-free 2097152 0" "capture-state 11 0"))
+      (state-is "the sweep didn't poison" r nil nil)
+      (ok-is "reclaim finishes on retry" r2 0)
+      (calls-are "retry syncs before it frees" r2
+                 '("capture-state 11 0" "stream-sync 11 0" "event-destroy 3145728 0"
+                   "mem-free 1048576 0"))
+      (err-is "teardown stays open under a capture" t1 "ERR_CAPTURE" 900)
+      (calls-are "teardown frees what it can, and unloads nothing" t1
+                 '("capture-state 22 0" "stream-sync 22 0" "mem-free 2097152 0" "capture-state 11 0"))
+      (state-is "a captured teardown isn't closed" t1 nil nil)
+      (ok-is "teardown finishes after the capture" t2 0)
+      (calls-are "buffers go before fences, and the module goes last" t2
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0"
+                   "event-destroy 4194304 0" "event-destroy 3145728 0" "module-unload 77 0"))
+      (state-is "the retry closed it" t2 nil t)))))
+
+;; reclaim-all! leaves a held buffer exactly where it is, however idle the rest looks.
+(def- reclaim-held () -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 512))
+         (b (ib/scratch-release! a 11))
+         (c (ib/op-scratch! b 22 4096))
+         (r (ib/reclaim-all! (quiet c)))
+         (d (ib/op-scratch! (quiet r) 33 4096))
+         (same-a (ib/op-scratch! (fresh) 11 512))
+         (same-b (ib/scratch-release! same-a 11))
+         (same-c (ib/op-scratch! same-b 11 4096))
+         (same-r (ib/reclaim-all! (quiet same-c)))
+         (same-end (ib/teardown! (quiet same-r))))
+    (all (list
+      (ok-is "reclaim succeeds with a hold outstanding" r 0)
+      (calls-are "only the idle buffer and fence go" r
+                 '("capture-state 11 0" "stream-sync 11 0" "event-destroy 2097152 0"
+                   "mem-free 1048576 0"))
+      (ok-is "the held buffer still isn't lent" d 4194304)
+      (calls-are "a fitting request allocates instead" d
+                 '("capture-state 33 0" "mem-alloc 4096 0"))
+      (calls-are "reclaim syncs a stream that also holds a buffer" same-r
+                 '("capture-state 11 0" "stream-sync 11 0" "event-destroy 2097152 0"
+                   "mem-free 1048576 0"))
+      (calls-are "teardown syncs it again, since a hold can gain work" same-end
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 3145728 0"
+                   "module-unload 77 0"))))))
+
+;; ---- Answers that don't poison, and answers that do ----
+
+;; Out of memory and timeouts are worth a retry. The session stays live through all three.
+(def- retryable () -> i64
+  (let* ((oom (ib/op-scratch! (script (fresh) (list (fail 'mem-alloc 2))) 11 512))
+         (oom-retry (ib/op-scratch! (calm oom) 11 512))
+         (idle (quiet (ib/scratch-release! oom-retry 11)))
+         (wait (ib/op-scratch! (script idle (list (fail 'stream-wait-event (timeout)))) 22 512))
+         (wait-retry (ib/op-scratch! (calm wait) 22 512))
+         (sync (ib/reclaim-all! (script (two-idle) (list (fail-arg 'stream-sync 22 (timeout))))))
+         (sync-retry (ib/reclaim-all! (calm sync))))
+    (all (list
+      (err-is "out of memory keeps the driver's code" oom "ERR_CUDA" 2)
+      (state-is "out of memory doesn't poison" oom nil nil)
+      (ok-is "the allocation works on retry" oom-retry 1048576)
+      (err-is "a wait timeout keeps its code" wait "ERR_CUDA" (timeout))
+      (calls-are "the timed-out wait lends nothing" wait
+                 '("capture-state 22 0" "stream-wait-event 22 2097152"))
+      (state-is "a wait timeout doesn't poison" wait nil nil)
+      (ok-is "the buffer is still idle for the retry" wait-retry 1048576)
+      (calls-are "the retry waits again" wait-retry
+                 '("capture-state 22 0" "stream-wait-event 22 2097152"))
+      (err-is "a sync timeout keeps its code" sync "ERR_CUDA" (timeout))
+      (calls-are "reclaim moves past the timeout" sync
+                 '("capture-state 22 0" "stream-sync 22 0" "capture-state 11 0"
+                   "stream-sync 11 0" "event-destroy 3145728 0" "mem-free 1048576 0"))
+      (state-is "a sync timeout doesn't poison" sync nil nil)
+      (ok-is "reclaim finishes on retry" sync-retry 0)))))
+
+;; The retryable table is narrow: 2 belongs to the allocator, and a timeout belongs to a
+;; sync or a wait. Everywhere else the same codes poison.
+(def- narrow-table () -> i64
+  (let* ((probe-t (ib/op-scratch! (script (fresh) (list (fail 'capture-state (timeout)))) 11 512))
+         (probe-2 (ib/op-scratch! (script (fresh) (list (fail 'capture-state 2))) 11 512))
+         (probe-bad (ib/op-scratch! (script (fresh) (list (give 'capture-state 7))) 11 512))
+         (free-2 (ib/reclaim-all! (script (two-idle) (list (fail 'mem-free 2)))))
+         (event-2 (ib/scratch-release! (script (ib/op-scratch! (fresh) 11 512) (list (fail 'event-create 2))) 11))
+         (alloc-999 (ib/op-scratch! (script (fresh) (list (fail 'mem-alloc 999))) 11 512))
+         (wait-1 (let* ((a (ib/op-scratch! (fresh) 11 512)) (b (ib/scratch-release! a 11)))
+                   (ib/op-scratch! (script (quiet b) (list (fail 'stream-wait-event 1))) 22 512))))
+    (all (list
+      (err-is "a capture probe timeout poisons" probe-t "ERR_SESSION_POISONED" (timeout))
+      (state-is "and the session shows it" probe-t t nil)
+      (err-is "a capture probe answering 2 poisons" probe-2 "ERR_SESSION_POISONED" 2)
+      (err-is "a capture state of 7 is a bad payload" probe-bad "ERR_DRIVER_PAYLOAD" 0)
+      (state-is "a bad capture state poisons" probe-bad t nil)
+      (calls-are "the probe is where the request stops" probe-bad '("capture-state 11 0"))
+      (err-is "an event-create answering 2 poisons" event-2 "ERR_SESSION_POISONED" 2)
+      (state-is "and the session shows that too" event-2 t nil)
+      (err-is "a free answering 2 poisons" free-2 "ERR_SESSION_POISONED" 2)
+      (calls-are "reclaim stops at the poison" free-2
+                 '("capture-state 22 0" "stream-sync 22 0" "event-destroy 4194304 0" "mem-free 2097152 0"))
+      (err-is "an allocation failure poisons" alloc-999 "ERR_SESSION_POISONED" 999)
+      (err-is "an ordinary wait failure poisons" wait-1 "ERR_SESSION_POISONED" 1)))))
+
+;; A failed fence poisons where it stands. There's no fallback sync, and teardown still
+;; drains the stream whose work may touch the buffer.
+(def- fence-failures () -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 512))
+         (create (ib/scratch-release! (script (quiet a) (list (fail 'event-create 999))) 11))
+         (create-end (ib/teardown! (calm create)))
+         (b (ib/op-scratch! (fresh) 11 512))
+         (record (ib/scratch-release! (script (quiet b) (list (fail 'event-record 1))) 11))
+         (record-end (ib/teardown! (calm record))))
+    (all (list
+      (err-is "a failed event-create poisons" create "ERR_SESSION_POISONED" 999)
+      (calls-are "no sync stands in for the fence" create '("capture-state 11 0" "event-create 2 0"))
+      (ok-is "teardown still closes" create-end 0)
+      (calls-are "teardown drains the held stream first" create-end
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0" "module-unload 77 0"))
+      (err-is "a failed event-record poisons" record "ERR_SESSION_POISONED" 1)
+      (calls-are "no sync stands in for the record either" record
+                 '("capture-state 11 0" "event-create 2 0" "event-record 2097152 11"))
+      (ok-is "teardown closes after a failed record" record-end 0)
+      (calls-are "the created event isn't forgotten" record-end
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0"
+                   "event-destroy 2097152 0" "module-unload 77 0"))))))
+
+;; A sweep reports what matters most: a lost context, then a driver failure, then an answer or
+;; handle nobody can use, then what a retry can clear. Of two alike it reports the first, and
+;; a poisoned session keeps its first cause.
+(def- sweep-errors () -> i64
+  (let* ((cap-then-999 (ib/reclaim-all! (script (capturing (two-idle) '(22)) (list (fail 'mem-free 999)))))
+         (fence (ib/reclaim-all! (script (two-idle) (list (fail 'event-destroy 1)))))
+         (cap-then-7 (ib/reclaim-all! (script (capturing (two-idle) '(22)) (list (make-Plan 'capture-state 11 0 7)))))
+         (cap-then-1 (ib/teardown! (script (capturing (two-idle) '(22)) (list (fail 'mem-free 1)))))
+         (lost-late (ib/teardown! (script (two-idle) (list (fail-arg 'mem-free 2097152 999)
+                                                           (fail-arg 'mem-free 1048576 700)))))
+         (two (ib/teardown! (script (two-idle) (list (fail-arg 'mem-free 2097152 1)
+                                                     (fail-arg 'mem-free 1048576 3)))))
+         (bad (ib/scratch-release! (script (quiet (ib/op-scratch! (fresh) 11 512))
+                                           (list (give 'event-create 0))) 11))
+         (bad-cap (ib/teardown! (capturing (calm bad) '(11))))
+         (over (ib/op-scratch! (script (two-idle) (list (give 'mem-alloc 0))) 33 8192))
+         (over-cap (ib/teardown! (capturing (calm over) '(22))))
+         (over-1 (ib/teardown! (script (calm over) (list (fail 'mem-free 1))))))
+    (all (list
+      (err-is "reclaim reports the failure, not the capture before it" cap-then-999 "ERR_SESSION_POISONED" 999)
+      (state-is "and the session shows it" cap-then-999 t nil)
+      (err-is "reclaim reports a fence it can't destroy" fence "ERR_SESSION_POISONED" 1)
+      (calls-are "and stops there" fence
+                 '("capture-state 22 0" "stream-sync 22 0" "event-destroy 4194304 0"))
+      (err-is "reclaim reports a useless answer, not the capture before it" cap-then-7 "ERR_DRIVER_PAYLOAD" 0)
+      (err-is "teardown reports the failure, not the capture" cap-then-1 "ERR_SESSION_POISONED" 1)
+      (err-is "a lost context replaces an earlier failure" lost-late "ERR_SESSION_POISONED" 700)
+      (calls-are "and stops the sweep" lost-late
+                 '("capture-state 22 0" "stream-sync 22 0" "mem-free 2097152 0"
+                   "capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0"))
+      (err-is "the first of two failures is reported" two "ERR_SESSION_POISONED" 1)
+      (err-is "a poisoned session keeps its first cause" (ib/op-scratch! (quiet lost-late) 33 512)
+              "ERR_SESSION_POISONED" 999)
+      (err-is "a capture stops teardown before the events" bad-cap "ERR_CAPTURE" 900)
+      (err-is "an unusable handle and then a capture" over-cap "ERR_DRIVER_PAYLOAD" 0)
+      (err-is "a driver failure replaces an unusable handle" over-1 "ERR_SESSION_POISONED" 1)))))
+
+;; Once poisoned, only teardown talks to the driver, and a hold taken before the poison
+;; still tells teardown which stream to drain.
+(def- poisoned () -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 512))
+         (b (ib/op-scratch! (script (quiet a) (list (fail 'mem-alloc 999))) 22 512))
+         (op (ib/op-scratch! (quiet b) 33 512))
+         (rel (ib/scratch-release! (quiet b) 11))
+         (rec (ib/reclaim-all! (quiet b)))
+         (end (ib/teardown! (calm b))))
+    (all (list
+      (err-is "poisoned op-scratch!" op "ERR_SESSION_POISONED" 999)
+      (calls-are "poisoned op-scratch! makes no calls" op nil)
+      (err-is "poisoned scratch-release!" rel "ERR_SESSION_POISONED" 999)
+      (calls-are "poisoned release makes no calls" rel nil)
+      (err-is "poisoned reclaim-all!" rec "ERR_SESSION_POISONED" 999)
+      (calls-are "poisoned reclaim makes no calls" rec nil)
+      (ok-is "teardown closes a poisoned session" end 0)
+      (calls-are "the hold from before the poison still drains" end
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0" "module-unload 77 0"))
+      (state-is "closed, and still marked poisoned" end t t)))))
+
+;; ---- Payloads no driver may return ----
+
+;; One unusable allocation handle. The session records it, refuses to end it or anything
+;; behind it, and finally hands it to the caller by name.
+(def- bad-alloc ((v int)) -> i64
+  (let* ((a (ib/op-scratch! (script (fresh) (list (give 'mem-alloc v))) 11 512))
+         (t1 (ib/teardown! (calm a)))
+         (gone (ib/session-abandon! (quiet t1))))
+    (all (list
+      (err-is (cat "bad allocation " (str v)) a "ERR_DRIVER_PAYLOAD" 0)
+      (state-is (cat "bad allocation " (str v) " poisons") a t nil)
+      (err-is (cat "teardown refuses bad allocation " (str v)) t1 "ERR_DRIVER_PAYLOAD" 0)
+      (calls-are (cat "teardown never frees or unloads past " (str v)) t1 nil)
+      (ok-is (cat "abandon counts " (str v)) gone 2)
+      (kept-are (cat "abandon names " (str v)) gone (list v 77))))))
+
+;; One unusable event handle, arriving while a buffer is held. The buffer still goes back
+;; cleanly; the event is what's left.
+(def- bad-event ((v int)) -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 512))
+         (b (ib/scratch-release! (script (quiet a) (list (give 'event-create v))) 11))
+         (t1 (ib/teardown! (calm b)))
+         (gone (ib/session-abandon! (quiet t1))))
+    (all (list
+      (err-is (cat "bad event " (str v)) b "ERR_DRIVER_PAYLOAD" 0)
+      (calls-are (cat "bad event " (str v) " gets no record or sync") b
+                 '("capture-state 11 0" "event-create 2 0"))
+      (state-is (cat "bad event " (str v) " poisons") b t nil)
+      (err-is (cat "teardown refuses bad event " (str v)) t1 "ERR_DRIVER_PAYLOAD" 0)
+      (calls-are (cat "teardown drains the buffer, keeps the event " (str v)) t1
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0"))
+      (ok-is (cat "abandon counts event " (str v)) gone 2)
+      (kept-are (cat "abandon names event " (str v)) gone (list v 77))))))
+
+;; Handles that collide with what the session owns. A second buffer at the same address is
+;; already on record, so teardown frees it once; an overlap is a new object nobody may free.
+;; The same number in another kind names another object, and teardown ends both.
+(def- collisions () -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 512))
+         (alias (ib/op-scratch! (script (quiet a) (list (give 'mem-alloc 1048576))) 22 512))
+         (alias-end (ib/teardown! (calm alias)))
+         (c (ib/op-scratch! (fresh) 11 100000))
+         (over (ib/op-scratch! (script (quiet c) (list (give 'mem-alloc 1049088))) 22 512))
+         (over-end (ib/teardown! (calm over)))
+         (over-gone (ib/session-abandon! (quiet over-end)))
+         (below (ib/op-scratch! (script (quiet c) (list (give 'mem-alloc 1048320))) 22 512))
+         (beside (ib/op-scratch! (script (quiet c) (list (give 'mem-alloc 1048064))) 22 512))
+         (after (ib/op-scratch! (script (quiet c) (list (give 'mem-alloc 1148928))) 22 512))
+         (d (ib/op-scratch! (fresh) 11 512))
+         (module-alias (ib/scratch-release! (script (quiet d) (list (give 'event-create 77))) 11))
+         (module-end (ib/teardown! (calm module-alias)))
+         (mem-alias (ib/op-scratch! (born 1048576) 11 512))
+         (event-alias (ib/scratch-release! (script (quiet d) (list (give 'event-create 1048576))) 11)))
+    (all (list
+      (err-is "an alias poisons" alias "ERR_DRIVER_PAYLOAD" 0)
+      (ok-is "teardown can still close an alias" alias-end 0)
+      (calls-are "the aliased buffer frees exactly once" alias-end
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0" "module-unload 77 0"))
+      (err-is "an overlapping allocation poisons" over "ERR_DRIVER_PAYLOAD" 0)
+      (err-is "teardown refuses the overlap" over-end "ERR_DRIVER_PAYLOAD" 0)
+      (calls-are "the good buffer drains, the overlap stays" over-end
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0"))
+      (kept-are "abandon names the overlap" over-gone '(1049088 77))
+      (err-is "so does one that overlaps from below" below "ERR_DRIVER_PAYLOAD" 0)
+      (ok-is "one that ends where the buffer starts is fine" beside 1048064)
+      (ok-is "256-byte alignment is enough"
+             (ib/op-scratch! (script (fresh) (list (give 'mem-alloc 1048832))) 11 512) 1048832)
+      (ok-is "one that starts where the buffer ends is fine" after 1148928)
+      (ok-is "an event may have the number of the module" module-alias 0)
+      (ok-is "teardown closes" module-end 0)
+      (calls-are "after it has ended both" module-end
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0" "event-destroy 77 0"
+                   "module-unload 77 0"))
+      (ok-is "a buffer may have the number of the module" mem-alias 1048576)
+      (calls-are "teardown frees it and unloads the module" (ib/teardown! (quiet mem-alias))
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0" "module-unload 1048576 0"))
+      (ok-is "an event may have the number of its buffer" event-alias 0)
+      (calls-are "the buffer is reused with that event" (ib/op-scratch! (quiet event-alias) 22 512)
+                 '("capture-state 22 0" "stream-wait-event 22 1048576"))
+      (calls-are "and both end" (ib/teardown! (quiet event-alias))
+                 '("capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0" "event-destroy 1048576 0"
+                   "module-unload 77 0"))))))
+
+;; Values with the top bit set, as tagged ARM64 addresses have, and the ends of the accepted ranges
+;; reach the driver and come back unchanged.
+(def- wide-values () -> i64
+  (let* ((a (ib/op-scratch! (script (fresh) (list (give 'mem-alloc 12970367451234567680))) 12970367451235614720 512))
+         (b (ib/scratch-release! (script (quiet a) (list (give 'event-create 12970367451236663304))) 12970367451235614720))
+         (c (ib/op-scratch! (quiet b) 18446744073709551615 512))
+         (again (ib/scratch-release! (quiet c) 18446744073709551615))
+         (end (ib/teardown! (quiet again)))
+         (big (ib/op-scratch! (script (fresh) (list (give 'mem-alloc 512))) 11 18446744073709551104)))
+    (all (list
+      (ok-is "a tagged buffer is lent" a 12970367451234567680)
+      (calls-are "a tagged event is recorded on a tagged stream" b
+                 '("capture-state 12970367451235614720 0" "event-create 2 0"
+                   "event-record 12970367451236663304 12970367451235614720"))
+      (calls-are "the largest stream waits on it" c
+                 '("capture-state 18446744073709551615 0" "stream-wait-event 18446744073709551615 12970367451236663304"))
+      (calls-are "a second release records the same tagged event" again
+                 '("capture-state 18446744073709551615 0" "event-record 12970367451236663304 18446744073709551615"))
+      (calls-are "teardown ends both" end
+                 '("capture-state 18446744073709551615 0" "stream-sync 18446744073709551615 0"
+                   "mem-free 12970367451234567680 0" "event-destroy 12970367451236663304 0" "module-unload 77 0"))
+      (ok-is "and closes" end 0)
+      (ok-is "stream 2^60 - 1 works" (ib/op-scratch! (fresh) 1152921504606846975 512) 1048576)
+      (ok-is "stream 2^60 works" (ib/op-scratch! (fresh) 1152921504606846976 512) 1048576)
+      (ok-is "the largest request ends at 2^64" big 512)
+      (calls-are "and isn't cut" big '("capture-state 11 0" "mem-alloc 18446744073709551104 0"))
+      (err-is "a wide driver code stays whole"
+              (ib/op-scratch! (script (fresh) (list (fail 'mem-alloc 18446744073709551616))) 11 512)
+              "ERR_SESSION_POISONED" 18446744073709551616)))))
+
+;; A driver that returns the event of another buffer again. One entry stays, so it's destroyed once.
+(def- same-event () -> i64
+  (let* ((a (ib/op-scratch! (ib/op-scratch! (fresh) 11 512) 22 512))
+         (b (ib/scratch-release! (script a (list (give 'event-create 9000))) 11))
+         (c (ib/scratch-release! (script (quiet b) (list (give 'event-create 9000))) 22)))
+    (all (list
+      (ok-is "the first event is fine" b 0)
+      (err-is "the same event again poisons" c "ERR_DRIVER_PAYLOAD" 0)
+      (state-is "and the session shows it" c t nil)
+      (kept-are "it's on record once" (ib/session-abandon! c) '(1048576 2097152 9000 77))))))
+
+;; ---- Teardown and abandon ----
+
+;; Ordinary failures keep their entry and let the sweep finish the rest, so a later
+;; teardown closes the session once the driver works again.
+(def- teardown-retries () -> i64
+  (let* ((free1 (ib/teardown! (script (two-idle) (list (fail-arg 'mem-free 2097152 1)))))
+         (free2 (ib/teardown! (calm free1)))
+         (ev1 (ib/teardown! (script (two-idle) (list (fail-arg 'event-destroy 4194304 1)))))
+         (ev2 (ib/teardown! (calm ev1)))
+         (un1 (ib/teardown! (script (two-idle) (list (fail 'module-unload 1)))))
+         (un2 (ib/teardown! (calm un1)))
+         (sync1 (ib/teardown! (script (two-idle) (list (fail-arg 'stream-sync 22 999)))))
+         (sync2 (ib/teardown! (calm sync1)))
+         (cap1 (ib/teardown! (script (quiet (ib/op-scratch! (fresh) 0 512)) (list (fail 'mem-free 900)))))
+         (cap2 (ib/teardown! (calm cap1))))
+    (all (list
+      (err-is "a free refused by a capture reports it" cap1 "ERR_CAPTURE" 900)
+      (state-is "and leaves the session open and usable" cap1 nil nil)
+      (calls-are "the buffer keeps the module loaded" cap1
+                 '("capture-state 0 0" "stream-sync 0 0" "mem-free 1048576 0"))
+      (kept-are "both are still on record" (ib/session-abandon! cap1) '(1048576 77))
+      (ok-is "the retry after the capture closes" cap2 0)
+      (calls-are "syncs the held buffer again and frees both" cap2
+                 '("capture-state 0 0" "stream-sync 0 0" "mem-free 1048576 0" "module-unload 77 0"))
+      (err-is "an ordinary free error reports itself" free1 "ERR_SESSION_POISONED" 1)
+      (calls-are "the sweep frees the other buffer anyway" free1
+                 '("capture-state 22 0" "stream-sync 22 0" "mem-free 2097152 0"
+                   "capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0"))
+      (ok-is "the retry closes" free2 0)
+      (calls-are "the drained buffer needs no second sync" free2
+                 '("mem-free 2097152 0" "event-destroy 4194304 0" "event-destroy 3145728 0"
+                   "module-unload 77 0"))
+      (err-is "an ordinary destroy error reports itself" ev1 "ERR_SESSION_POISONED" 1)
+      (calls-are "the other event still goes, the module stays" ev1
+                 '("capture-state 22 0" "stream-sync 22 0" "mem-free 2097152 0"
+                   "capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0"
+                   "event-destroy 4194304 0" "event-destroy 3145728 0"))
+      (calls-are "the retry destroys what's left, then unloads" ev2
+                 '("event-destroy 4194304 0" "module-unload 77 0"))
+      (err-is "a failed unload stays open" un1 "ERR_SESSION_POISONED" 1)
+      (state-is "a failed unload isn't closed" un1 t nil)
+      (calls-are "the retry only unloads" un2 '("module-unload 77 0"))
+      (ok-is "and closes" un2 0)
+      (calls-are "a failed sync keeps its buffer, frees the rest" sync1
+                 '("capture-state 22 0" "stream-sync 22 0" "capture-state 11 0"
+                   "stream-sync 11 0" "mem-free 1048576 0"))
+      (ok-is "the sync retry closes" sync2 0)))))
+
+;; Every code of a lost context stops teardown and is reported ahead of an earlier error, and the codes around
+;; them don't. The first sync fails with 999, the probe of the second stream with the code under test.
+(def- gone-code ((codes (list int)) (gone bool)) -> i64
+  (if (null codes) 0
+    (let* ((cu (car codes)) (tag (str cu))
+           (r (ib/teardown! (script (two-idle) (list (fail-arg 'stream-sync 22 999) (fail-arg 'capture-state 11 cu)
+                                                     (fail-arg 'mem-free 1048576 cu))))))
+      (err-is (cat tag " ranks") r "ERR_SESSION_POISONED" (if gone cu 999))
+      (gone-code (cdr codes) gone))))
+(def- gone-stops ((codes (list int))) -> i64
+  (if (null codes) 0
+    (progn
+      (calls-are (cat (str (car codes)) " stops the sweep")
+                 (ib/teardown! (script (two-idle) (list (fail-arg 'capture-state 22 (car codes))))) '("capture-state 22 0"))
+      (gone-stops (cdr codes)))))
+(def- lost-codes () -> i64
+  (progn
+    (gone-code '(226 700 702 709 710 714 715 716 717 718 719 721 810 911) t)
+    (gone-stops '(226 700 702 709 710 714 715 716 717 718 719 721 810 911))
+    (gone-code '(1 201 225 227 699 701 703 708 711 713 720 722 809 811 910 912 999) nil)))
+
+;; A lost context is the one thing that stops teardown where it stands, at any step.
+(def- teardown-context-gone () -> i64
+  (let* ((f700 (ib/teardown! (script (two-idle) (list (fail-arg 'mem-free 2097152 700)))))
+         (f700-end (ib/teardown! (calm f700)))
+         (s702 (ib/teardown! (script (two-idle) (list (fail-arg 'stream-sync 22 702)))))
+         (e700 (ib/teardown! (script (two-idle) (list (fail-arg 'event-destroy 4194304 700)))))
+         (p702 (ib/teardown! (script (two-idle) (list (fail-arg 'capture-state 22 702))))))
+    (all (list
+      (err-is "700 reports itself" f700 "ERR_SESSION_POISONED" 700)
+      (calls-are "700 stops the sweep at the free" f700
+                 '("capture-state 22 0" "stream-sync 22 0" "mem-free 2097152 0"))
+      (ok-is "a later teardown can still close" f700-end 0)
+      (calls-are "one that finds the context still lost stops at that answer"
+                 (ib/teardown! (script (calm f700) (list (fail 'mem-free 700)))) '("mem-free 2097152 0"))
+      (calls-are "702 stops the sweep at the sync" s702 '("capture-state 22 0" "stream-sync 22 0"))
+      (err-is "702 reports itself" s702 "ERR_SESSION_POISONED" 702)
+      (calls-are "702 stops the sweep at the capture probe" p702 '("capture-state 22 0"))
+      (calls-are "700 stops the events, and the module stays" e700
+                 '("capture-state 22 0" "stream-sync 22 0" "mem-free 2097152 0"
+                   "capture-state 11 0" "stream-sync 11 0" "mem-free 1048576 0"
+                   "event-destroy 4194304 0"))))))
+
+;; Abandoning hands over every object without a driver call, and it's final.
+(def- abandon () -> i64
+  (let* ((a (ib/op-scratch! (fresh) 11 512))
+         (b (ib/op-scratch! a 22 512))
+         (c (ib/scratch-release! b 11))
+         (before (ib/abandoned-handles (ib/Outcome-session c)))
+         (gone (ib/session-abandon! (quiet c)))
+         (again (ib/session-abandon! (quiet gone)))
+         (end (ib/teardown! (quiet gone)))
+         (op (ib/op-scratch! (quiet gone) 33 512))
+         (closed (ib/teardown! (fresh)))
+         (closed-again (ib/teardown! (quiet closed)))
+         (closed-abandon (ib/session-abandon! (quiet closed)))
+         (bad-module (born -3))
+         (bad-end (ib/teardown! bad-module))
+         (bad-gone (ib/session-abandon! (quiet bad-end))))
+    (all (list
+      (ck "no handles before an abandon" (null before))
+      (ok-is "abandon counts buffers, fence, and module" gone 4)
+      (calls-are "abandon makes no driver calls" gone nil)
+      (kept-are "abandon names every object" gone '(77 1048576 2097152 3145728))
+      (state-is "abandon closes the session" gone nil t)
+      (ok-is "abandoning twice answers the same count" again 4)
+      (err-is "teardown after abandon is an error" end "ERR_SESSION_CLOSED" 0)
+      (calls-are "teardown after abandon calls nothing" end nil)
+      (err-is "an abandoned session lends nothing" op "ERR_SESSION_CLOSED" 0)
+      (calls-are "an abandoned session makes no calls" op nil)
+      (ok-is "teardown of a bare session unloads its module" closed 0)
+      (calls-are "the bare teardown only unloads" closed '("module-unload 77 0"))
+      (ok-is "teardown again is a quiet success" closed-again 0)
+      (calls-are "the second teardown calls nothing" closed-again nil)
+      (err-is "a closed session lends nothing" (ib/op-scratch! (quiet closed) 11 512) "ERR_SESSION_CLOSED" 0)
+      (calls-are "and calls nothing" (ib/op-scratch! (quiet closed) 11 512) nil)
+      (err-is "a cleanly closed session can't be abandoned" closed-abandon "ERR_SESSION_CLOSED" 0)
+      (state-is "an unusable module poisons at birth" bad-module t nil)
+      (state-is "module 0 is unusable" (born 0) t nil)
+      (state-is "module 2^64 is unusable" (born 18446744073709551616) t nil)
+      (state-is "module 2^64 - 1 is usable" (born 18446744073709551615) nil nil)
+      (err-is "teardown refuses an unusable module" bad-end "ERR_DRIVER_PAYLOAD" 0)
+      (calls-are "teardown doesn't unload it" bad-end nil)
+      (kept-are "abandon names the unusable module" bad-gone '(-3))))))
+
+;; ---- Churn ----
+
+;; The held pointer for a stream in the test's own ledger, or 0.
+(def- held-ptr ((holds (list (pair int int))) (stream int)) -> int
+  (cond ((null holds) 0) ((= (car (car holds)) stream) (cdr (car holds)))
+        (t (held-ptr (cdr holds) stream))))
+;; True when some stream already holds this pointer.
+(def- ptr-held? ((holds (list (pair int int))) (p int)) -> bool
+  (and holds (or (= (cdr (car holds)) p) (ptr-held? (cdr holds) p))))
+;; The test's ledger without one stream's hold.
+(def- drop-hold ((holds (list (pair int int))) (stream int)) -> (list (pair int int))
+  (cond ((null holds) nil) ((= (car (car holds)) stream) (cdr holds))
+        (t (cons (car holds) (drop-hold (cdr holds) stream)))))
+;; Releases every hold the test still knows about.
+(def- release-all ((o (ib/Outcome Mock)) (holds (list (pair int int)))) -> (ib/Outcome Mock)
+  (if (null holds) o (release-all (ib/scratch-release! o (car (car holds))) (cdr holds))))
+;; A small deterministic generator, so the walk is the same on every run.
+(def- step ((x int)) -> int (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; A long walk over four streams and four sizes against a working driver, checked against
+;; the test's own ledger at every step: a request from a free stream always succeeds, no
+;; pointer is ever held twice, and reclaim never disturbs a hold.
+(def- walk ((o (ib/Outcome Mock)) (holds (list (pair int int))) (r int) (n i64) (checks i64))
+    -> (pair (ib/Outcome Mock) i64)
+  (if (fx<= n 0)
+    (cons (ib/teardown! (release-all o holds)) checks)
+    (let* ((r1 (step r)) (r2 (step r1)) (r3 (step r2))
+           (stream (+ 11 (* 11 (mod (/ r1 65536) 4))))
+           (k (mod (/ r2 65536) 10))
+           (size (* 512 (+ 1 (mod (/ r3 65536) 4))))
+           (held (> (held-ptr holds stream) 0)))
+      (cond
+        ((and held (< k 7))
+         (let ((o2 (ib/scratch-release! o stream)))
+           (walk o2 (drop-hold holds stream) r3 (fx- n 1)
+                 (fx+ checks (ck "walk: a held stream can always release" (equal (ib/Outcome-code o2) ""))))))
+        ((< k 8)
+         (if held
+           (walk o holds r3 (fx- n 1) checks)
+           (let ((o2 (ib/op-scratch! o stream size)))
+             (walk o2 (cons (cons stream (ib/Outcome-value o2)) holds) r3 (fx- n 1)
+                   (fx+ checks (all (list
+                     (ck "walk: a free stream always gets scratch" (equal (ib/Outcome-code o2) ""))
+                     (ck "walk: no pointer is held twice" (not (ptr-held? holds (ib/Outcome-value o2))))
+                     (ck "walk: scratch is aligned" (= (mod (ib/Outcome-value o2) 256) 0)))))))))
+        (t (let ((o2 (ib/reclaim-all! o)))
+             (walk o2 holds r3 (fx- n 1)
+                   (fx+ checks (ck "walk: reclaim succeeds on a working driver" (equal (ib/Outcome-code o2) ""))))))))))
+
+;; The walk ends closed, with the module unloaded last, and it reuses memory instead of
+;; allocating for every request.
+(def- churn () -> i64
+  (let* ((r (walk (fresh) nil 1234567 600 0))
+         (first-allocs (alloc-count (calls (car r)))))
+    (all (list (cdr r)
+      (ok-is "the walk closes cleanly" (car r) 0)
+      (state-is "the walk ends closed" (car r) nil t)
+      (ck "the module unloads last" (equal (car (reverse (calls (car r)))) "module-unload 77 0"))
+      (ck (cat "the walk reuses memory, allocations=" (str first-allocs)) (and (> first-allocs 0) (< first-allocs 200)))))))
+;; How many allocations a log contains.
+(def- alloc-count ((xs (list str))) -> i64
+  (cond ((null xs) 0)
+        ((and (>= (len (car xs)) 9) (equal (sub (car xs) 0 9) "mem-alloc")) (fx+ 1 (alloc-count (cdr xs))))
+        (t (alloc-count (cdr xs)))))
+
+;; Every section, counted.
+(def- run-checks () -> i64
+  (all (list (holds) (best-fit) (best-fit-older) (arguments) (captures) (capture-answers) (refused-sweep 'stream-sync 900)
+             (refused-sweep 'event-destroy 900) (refused-sweep 'mem-free 906) (refused-calls) (capture-sweeps) (reclaim-held)
+             (retryable) (narrow-table) (fence-failures) (sweep-errors) (poisoned)
+             (bad-alloc 0) (bad-alloc -5) (bad-alloc 18446744073709551616)
+             (bad-alloc 1048577) (bad-alloc 1048704) (bad-alloc 18446744073709551360)
+             (bad-event 0) (bad-event -1) (bad-event 18446744073709551616)
+             (collisions) (wide-values) (same-event) (teardown-retries) (teardown-context-gone) (lost-codes)
+             (abandon) (churn))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (let ((n (run-checks)))
+    (progn (print (cat "ibmm_session checks=" (str n) " IBMM_SESSION_TEST_PASS")) 0)))

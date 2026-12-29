@@ -1,0 +1,398 @@
+;;; ext/ml/rt_aln/cuda_interact_bmm/ibmm_session.aln -- Eager scratch session for interaction BMM.
+;;;
+;;; The session owns one loaded module and the scratch buffers for eagerly launched work.
+;;; op-scratch! returns a pointer the caller can use on its stream right away, because the
+;;; call has already ordered a reused buffer after the work that touched it last. The stream
+;;; holds that buffer until scratch-release! succeeds, and the caller may queue more work
+;;; on it at any point in between, so nothing but teardown! frees a held buffer, and nothing
+;;; lends it. teardown! drains and frees held buffers too, even when it can't finish.
+;;;
+;;; The caller launches a hold's work on the holding stream, queues nothing new once the
+;;; session is poisoned or teardown! has started, and threads the newest outcome onward.
+;;; The session knows a stream only by its handle, so a stream it has lent to must stay
+;;; alive until teardown! succeeds. A new stream under an old handle would skip the wait.
+;;; A stream that somebody else is capturing when a call asks about it is never synced, waited
+;;; on, or recorded on here. That question can't see other captures, and a call that touches no
+;;; stream doesn't ask it. So the caller has one duty: while a call runs, no capture of any mode
+;;; is open in the process, starts, or spreads to another stream. The one exception is a capture
+;;; that is open on the stream given to op-scratch! or scratch-release! from before the call,
+;;; which both of them refuse. CUDA allows more than that, but the session doesn't rely on it.
+;;;
+;;; A session belongs to one CUDA context, the one its module is loaded in. The caller makes that
+;;; context current on the calling thread before every call, because stream 0 and the handles mean
+;;; something else in another context. A real adapter implements IbmmDriver over the CUDA driver.
+;;; It binds the plain names of the driver's calls, not the per-thread ones (_ptsz), so that within
+;;; the context stream 0 is the same stream on every host thread. Its calls are:
+;;; - mem-alloc bytes, mem-free pointer, and module-unload module
+;;; - event-create flags, event-record event stream, event-destroy event
+;;; - capture-state stream (value 0, 1 for a capture, or 2 for a broken one that hasn't
+;;;   ended yet), stream-sync stream, and stream-wait-event stream event
+;;; Unused arguments are 0, and a factory returns its new handle in the reply value.
+
+(module ibmm_session
+  (export DriverReply make-DriverReply DriverReply-p DriverReply-rc DriverReply-value DriverReply-extra
+          IbmmDriver ibmm-call! Session Session-p Session-poisoned Session-closed
+          Outcome Outcome-p Outcome-session Outcome-driver Outcome-code Outcome-cu Outcome-value
+          session-new outcome-new op-scratch! scratch-release! reclaim-all! teardown!
+          session-abandon! abandoned-handles)
+
+  ;; One driver answer: its result code, the value it produced (a handle, for a factory),
+  ;; and one spare word an adapter may use for its own bookkeeping.
+  (struct DriverReply (rc int) (value int) (extra int))
+  ;; One driver object: a buffer ('mem), a fence event ('event), or the module. A buffer's
+  ;; stream is whose work may still touch it (-1 once the host knows it's done), and a bad
+  ;; entry exists but can't be ended, because no driver call may take its handle.
+  (struct Entry (kind sym) (handle int) (bytes int) (stream int) (fence int) (held bool) (bad bool))
+  ;; The session itself. Callers can't build one directly, so its ledger of driver objects
+  ;; always matches what the gate saw, and a poisoned session can't come back as a live one.
+  (struct Session (entries (list Entry)) (poisoned bool) (poison-cu int) (closed bool) (abandoned bool))
+  ;; The session and driver after a call. An empty code means success; otherwise code names
+  ;; the failure and cu carries the driver's own code when a driver call caused it.
+  (struct (Outcome d) (session Session) (driver d) (code str) (cu int) (value int))
+
+  ;; The driver seam. A real adapter binds !e to !ffi, while tests stay pure and scripted.
+  (trait (IbmmDriver d !e)
+    (ibmm-call! ((x d) (op sym) (a int) (b int) (c int)) -> (pair d DriverReply) !e))
+
+  ;; One past the largest unsigned 64-bit handle, kept exact.
+  (def- u64-limit () -> int 18446744073709551616)
+  ;; The driver's timeout answer for a sync or a wait that didn't finish in time.
+  (def- timeout-rc () -> int 2147421463)
+  ;; True when the session is closed or poisoned, as an error outcome the caller returns as is.
+  (def- (unusable d) ((o (Outcome d))) -> (? (Outcome d))
+    (cond ((Session-closed (Outcome-session o)) (lost o "ERR_SESSION_CLOSED" 0))
+          ((Session-poisoned (Outcome-session o))
+           (lost o "ERR_SESSION_POISONED" (Session-poison-cu (Outcome-session o))))
+          (t nil)))
+  ;; The same session and driver, carrying a successful value.
+  (def- (fine d) ((o (Outcome d)) (v int)) -> (Outcome d)
+    (make-Outcome (Outcome-session o) (Outcome-driver o) "" 0 v))
+  ;; The same session and driver, carrying a failure.
+  (def- (lost d) ((o (Outcome d)) (code str) (cu int)) -> (Outcome d)
+    (make-Outcome (Outcome-session o) (Outcome-driver o) code cu 0))
+  ;; True when an outcome is a failure.
+  (def- (failed? d) ((o (Outcome d))) -> bool (not (equal (Outcome-code o) "")))
+  ;; The outcome after replacing its session.
+  (def- (with-session d) ((o (Outcome d)) (s Session)) -> (Outcome d) (Outcome-with-session o s))
+
+  ;; Starts a session around a module it will unload last. A handle no driver could have
+  ;; issued poisons the session at once and stays on record for session-abandon!.
+  (def session-new ((module int)) -> Session
+    (let ((bad (or (<= module 0) (>= module (u64-limit)))))
+      (make-Session (list (make-Entry 'module module 0 -1 0 nil bad)) bad 0 nil nil)))
+  ;; Pairs a session with its driver before the first call.
+  (def (outcome-new d) ((s Session) (x d)) -> (Outcome d) (make-Outcome s x "" 0 0))
+
+  ;; ---- The ledger ----
+  ;; It's a list, meant for tens of buffers: a call walks it a few times, and a sweep walks it
+  ;; for each buffer.
+  ;; True for the entry of this kind with this handle. A buffer's address may equal the host
+  ;; pointer of an event or a module, so the handle alone doesn't name an object.
+  (def- entry? ((e Entry) (k sym) (h int)) -> bool (and (eq (Entry-kind e) k) (= (Entry-handle e) h)))
+  ;; The entry of this kind with this handle, or nil.
+  (def- entry-of ((es (list Entry)) (k sym) (h int)) -> (? Entry)
+    (cond ((null es) nil) ((entry? (car es) k h) (car es)) (t (entry-of (cdr es) k h))))
+  ;; The ledger with one entry replaced by kind and handle, or unchanged when it isn't there.
+  (def- put-entry ((es (list Entry)) (e Entry)) -> (list Entry)
+    (cond ((null es) nil)
+          ((entry? (car es) (Entry-kind e) (Entry-handle e)) (cons e (cdr es)))
+          (t (cons (car es) (put-entry (cdr es) e)))))
+  ;; The session with one entry updated in place.
+  (def- updated ((s Session) (e Entry)) -> Session (Session-with-entries s (put-entry (Session-entries s) e)))
+  ;; The entries of one kind, in ledger order.
+  (def- entries-of ((es (list Entry)) (k sym)) -> (list Entry)
+    (cond ((null es) nil)
+          ((eq (Entry-kind (car es)) k) (cons (car es) (entries-of (cdr es) k)))
+          (t (entries-of (cdr es) k))))
+  ;; The ledger without one kind of object, used only after the driver ended it.
+  (def- drop-entry ((es (list Entry)) (k sym) (h int)) -> (list Entry)
+    (cond ((null es) nil)
+          ((entry? (car es) k h) (cdr es))
+          (t (cons (car es) (drop-entry (cdr es) k h)))))
+  ;; True when a buffer would overlap one the session already owns. Bad entries have no
+  ;; trustworthy extent, so only well-formed buffers take part.
+  (def- overlaps? ((es (list Entry)) (p int) (n int)) -> bool
+    (and es
+         (or (and (eq (Entry-kind (car es)) 'mem) (not (Entry-bad (car es)))
+                  (< p (+ (Entry-handle (car es)) (Entry-bytes (car es))))
+                  (< (Entry-handle (car es)) (+ p n)))
+             (overlaps? (cdr es) p n))))
+
+  ;; ---- The gate: every driver call, and the only place that poisons ----
+  ;; True when the driver refused a call because of a capture (900, or 906 on the default
+  ;; stream). Such a call did nothing to the session's objects, and it works once the capture
+  ;; has ended.
+  (def- capture-rc? ((rc int)) -> bool (or (= rc 900) (= rc 906)))
+  ;; The retryable answers: a refusal because of a capture, the allocator out of memory (2),
+  ;; and a timed-out sync or wait. Every other nonzero answer poisons, whatever the call was.
+  (def- retryable? ((op sym) (rc int)) -> bool
+    (or (capture-rc? rc) (and (eq op 'mem-alloc) (= rc 2))
+        (and (= rc (timeout-rc)) (or (eq op 'stream-sync) (eq op 'stream-wait-event)))))
+  ;; The session, poisoned with the first cause it ever saw.
+  (def- poisoned-with ((s Session) (cu int)) -> Session
+    (if (Session-poisoned s) s (Session-with-poison-cu (Session-with-poisoned s t) cu)))
+  ;; Records a factory's object before judging its handle, so a zero, negative, oversized,
+  ;; misaligned, or overlapping handle still shows up in an abandon. A handle that an object
+  ;; of the same kind already has is the exception: a second entry would end it twice.
+  (def- (recorded d) ((o (Outcome d)) (kind sym) (h int) (n int)) -> (Outcome d)
+    (let* ((s (Outcome-session o))
+           (bad (or (<= h 0) (>= h (u64-limit))
+                    (and (eq kind 'mem) (or (not (= (mod h 256) 0)) (> (+ h n) (u64-limit))
+                                            (overlaps? (Session-entries s) h n)))))
+           (known (entry-of (Session-entries s) kind h)))
+      (cond (known (lost (with-session o (poisoned-with s 0)) "ERR_DRIVER_PAYLOAD" 0))
+            (bad (lost (with-session o (poisoned-with
+                                         (Session-with-entries s (cons (make-Entry kind h n -1 0 nil t)
+                                                                       (Session-entries s))) 0))
+                       "ERR_DRIVER_PAYLOAD" 0))
+            (t (fine (with-session o (Session-with-entries s (cons (make-Entry kind h n -1 0 nil nil)
+                                                                    (Session-entries s)))) h)))))
+  ;; Ends an object in the ledger after the driver said it did, and leaves other calls alone.
+  (def- (ended d) ((o (Outcome d)) (op sym) (a int)) -> (Outcome d)
+    (let ((k (cond ((eq op 'mem-free) 'mem) ((eq op 'event-destroy) 'event)
+                   ((eq op 'module-unload) 'module) (t nil))))
+      (fine (if k
+              (with-session o (Session-with-entries (Outcome-session o)
+                                                     (drop-entry (Session-entries (Outcome-session o)) k a)))
+              o) 0)))
+  ;; Makes one driver call and settles everything about its answer. Callers decide what to
+  ;; do next, but they never decide about poison: a nonzero answer poisons here unless the
+  ;; table above calls it retryable, and a bad payload behind a 0 poisons just the same.
+  (def- (call! d !e :where (IbmmDriver d !e)) ((o (Outcome d)) (op sym) (a int) (b int) (c int))
+      -> (Outcome d) !e
+    (let* ((r (ibmm-call! (Outcome-driver o) op a b c))
+           (o2 (Outcome-with-driver o (car r)))
+           (rc (DriverReply-rc (cdr r)))
+           (v (DriverReply-value (cdr r))))
+      (cond ((not (= rc 0))
+             (if (retryable? op rc)
+               (lost o2 (if (capture-rc? rc) "ERR_CAPTURE" "ERR_CUDA") rc)
+               (lost (with-session o2 (poisoned-with (Outcome-session o2) rc)) "ERR_SESSION_POISONED" rc)))
+            ((eq op 'mem-alloc) (recorded o2 'mem v a))
+            ((eq op 'event-create) (recorded o2 'event v 0))
+            ((eq op 'capture-state)
+             (if (and (>= v 0) (<= v 2))
+               (fine o2 v)
+               (lost (with-session o2 (poisoned-with (Outcome-session o2) 0)) "ERR_DRIVER_PAYLOAD" 0)))
+            (t (ended o2 op a)))))
+
+  ;; Asks whether somebody else is capturing this stream. A capture, broken or not, is an
+  ;; error the caller can retry later; it isn't a driver failure, so it never poisons.
+  (def- (not-capturing! d !e :where (IbmmDriver d !e)) ((o (Outcome d)) (stream int)) -> (Outcome d) !e
+    (let ((r (call! o 'capture-state stream 0 0)))
+      (cond ((failed? r) r) ((> (Outcome-value r) 0) (lost r "ERR_CAPTURE" 900)) (t (fine r 0)))))
+  ;; Marks this stream's idle buffers as done on the host. Held buffers stay marked with
+  ;; their stream, because the caller may queue more work on a hold at any time.
+  (def- host-done ((es (list Entry)) (stream int)) -> (list Entry)
+    (cond ((null es) nil)
+          ((and (eq (Entry-kind (car es)) 'mem) (not (Entry-held (car es)))
+                (= (Entry-stream (car es)) stream))
+           (cons (Entry-with-stream (car es) -1) (host-done (cdr es) stream)))
+          (t (cons (car es) (host-done (cdr es) stream)))))
+  ;; The one way the module syncs, and it asks about capture first. Op and release ask
+  ;; the same question, so a capturing stream isn't waited or recorded on either.
+  (def- (sync-stream! d !e :where (IbmmDriver d !e)) ((o (Outcome d)) (stream int)) -> (Outcome d) !e
+    (let ((r (not-capturing! o stream)))
+      (if (failed? r) r
+        (let ((r2 (call! r 'stream-sync stream 0 0)))
+          (if (failed? r2) r2
+            (fine (with-session r2 (Session-with-entries (Outcome-session r2)
+                                                          (host-done (Session-entries (Outcome-session r2)) stream))) 0))))))
+
+  ;; ---- Holds ----
+  ;; The buffer this stream holds, if any.
+  (def- held-by ((es (list Entry)) (stream int)) -> (? Entry)
+    (cond ((null es) nil)
+          ((and (Entry-held (car es)) (= (Entry-stream (car es)) stream)) (car es))
+          (t (held-by (cdr es) stream))))
+  ;; The smallest idle buffer that fits, so a big buffer stays free for a big request.
+  (def- best-fit ((es (list Entry)) (n int) (best (? Entry))) -> (? Entry)
+    (cond ((null es) best)
+          ((and (eq (Entry-kind (car es)) 'mem) (not (Entry-bad (car es))) (not (Entry-held (car es)))
+                (>= (Entry-bytes (car es)) n)
+                (or (null best) (< (Entry-bytes (car es)) (Entry-bytes best))))
+           (best-fit (cdr es) n (car es)))
+          (t (best-fit (cdr es) n best))))
+  ;; Hands a buffer to a stream; the recorded hold keeps every other call off it.
+  (def- (lend d) ((o (Outcome d)) (e Entry) (stream int)) -> (Outcome d)
+    (fine (with-session o (updated (Outcome-session o)
+                                   (Entry-with-held (Entry-with-stream e stream) t)))
+          (Entry-handle e)))
+  ;; Orders a reused buffer after its older work, then lends it. Work on the same stream is
+  ;; already ordered, and work the host has seen finish needs no ordering at all; anything
+  ;; else makes the new stream wait on the fence the release recorded.
+  (def- (reuse! d !e :where (IbmmDriver d !e)) ((o (Outcome d)) (e Entry) (stream int)) -> (Outcome d) !e
+    (if (or (< (Entry-stream e) 0) (= (Entry-stream e) stream))
+      (lend o e stream)
+      (let ((r (call! o 'stream-wait-event stream (Entry-fence e) 0)))
+        (if (failed? r) r (lend r e stream)))))
+  ;; True when a stream handle can name one stream. Stream 0 is the default stream. Handle 1 is
+  ;; another name for it, and handle 2 is a different stream on each host thread, so both refuse.
+  (def- stream? ((s int)) -> bool (and (>= s 0) (< s (u64-limit)) (not (= s 1)) (not (= s 2))))
+
+  ;; Returns scratch of at least bytes, ready for work on this stream. Reused memory comes
+  ;; back ordered after its older work, so the caller launches straight away either way.
+  ;; One hold per stream, sizes round up to 512, and an out-of-memory session stays live
+  ;; for the caller to reclaim and retry.
+  (def (op-scratch! d !e :where (IbmmDriver d !e)) ((o (Outcome d)) (stream int) (bytes int))
+      -> (Outcome d) !e
+    (let ((stop (unusable o)))
+      (cond (stop stop)
+            ((or (not (stream? stream)) (<= bytes 0) (> bytes (- (u64-limit) 512))
+                 (held-by (Session-entries (Outcome-session o)) stream))
+             (lost o "ERR_INVALID_ARG" 0))
+            (t (let ((r (not-capturing! o stream)))
+                 (if (failed? r) r
+                   (let* ((n (* 512 (/ (+ bytes 511) 512)))
+                          (e (best-fit (Session-entries (Outcome-session r)) n nil)))
+                     (if e (reuse! r e stream)
+                       (let* ((r2 (call! r 'mem-alloc n 0 0))
+                              (e2 (entry-of (Session-entries (Outcome-session r2)) 'mem (Outcome-value r2))))
+                         (if (or (failed? r2) (null e2)) r2 (lend r2 e2 stream)))))))))))
+
+  ;; Ends a hold by recording the buffer's fence, which a later stream waits on. Only a
+  ;; successful release ends the hold: a capture, failed event, or failed record leaves it
+  ;; held, with no fallback sync, and teardown still knows which stream to drain.
+  (def (scratch-release! d !e :where (IbmmDriver d !e)) ((o (Outcome d)) (stream int)) -> (Outcome d) !e
+    (let* ((stop (unusable o))
+           (e (if (stream? stream) (held-by (Session-entries (Outcome-session o)) stream) nil)))
+      (cond (stop stop)
+            ((null e) (lost o "ERR_INVALID_ARG" 0))
+            (t (let ((r (not-capturing! o stream)))
+                 (if (failed? r) r (fence! r e stream)))))))
+  ;; Gives a buffer a fence event if it hasn't got one, then records it and ends the hold.
+  (def- (fence! d !e :where (IbmmDriver d !e)) ((o (Outcome d)) (e Entry) (stream int)) -> (Outcome d) !e
+    (if (> (Entry-fence e) 0)
+      (record-fence! o e stream)
+      (let ((r (call! o 'event-create 2 0 0)))
+        (if (failed? r) r
+          (let ((e2 (Entry-with-fence e (Outcome-value r))))
+            (record-fence! (with-session r (updated (Outcome-session r) e2)) e2 stream))))))
+  ;; Records the fence; the hold ends only when the driver accepts the record.
+  (def- (record-fence! d !e :where (IbmmDriver d !e)) ((o (Outcome d)) (e Entry) (stream int)) -> (Outcome d) !e
+    (let ((r (call! o 'event-record (Entry-fence e) stream 0)))
+      (if (failed? r) r
+        (fine (with-session r (updated (Outcome-session r) (Entry-with-held e nil))) 0))))
+
+  ;; ---- Giving memory back ----
+  ;; How much an error matters to a sweep: 1 for one a retry can clear, 2 for an answer or a
+  ;; handle nobody can use, 3 for a driver failure, and 4 for a lost context.
+  (def- rank ((err (pair str int))) -> i64
+    (cond ((equal (car err) "") 0)
+          ((context-gone? err) 4)
+          ((equal (car err) "ERR_SESSION_POISONED") 3)
+          ((equal (car err) "ERR_DRIVER_PAYLOAD") 2)
+          (t 1)))
+  ;; A sweep's error so far: the one that matters most, and the first of those.
+  (def- (swept d) ((err (pair str int)) (o (Outcome d))) -> (pair str int)
+    (let ((e (cons (Outcome-code o) (Outcome-cu o)))) (if (fx> (rank e) (rank err)) e err)))
+  ;; True when a sweep must stop where it is: the context is gone, so later calls would
+  ;; only be guessing about objects nobody can reach. These are the codes whose cuda.h text says
+  ;; that the context or the process is lost, the same ones as in cuda_driver_guard. An unknown
+  ;; error (999) isn't one of them, so teardown still frees what it can after it.
+  (def- context-gone? ((err (pair str int))) -> bool
+    (let ((cu (cdr err)))
+      (or (= cu 226) (= cu 700) (= cu 702) (= cu 709) (= cu 710) (and (>= cu 714) (<= cu 719))
+          (= cu 721) (= cu 810) (= cu 911))))
+  ;; A sweep's outcome: the error it kept, or success when it saw none.
+  (def- (sweep-result d) ((o (Outcome d)) (err (pair str int))) -> (Outcome d)
+    (if (equal (car err) "") (fine o 0) (lost o (car err) (cdr err))))
+
+  ;; Frees every buffer nobody holds, along with its fence, and says success only when none
+  ;; is left. A buffer still touched by a capturing stream, or one whose sync timed out,
+  ;; stays for a later retry while the sweep moves on. A poison stops the sweep, because
+  ;; teardown is the only call that's allowed to keep talking to a poisoned driver.
+  (def (reclaim-all! d !e :where (IbmmDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (let ((stop (unusable o)))
+      (if stop stop
+        (reclaim-loop! o (entries-of (Session-entries (Outcome-session o)) 'mem) (cons "" 0)))))
+  ;; Walks a snapshot of the buffers, looking each one up again so a sync that settled
+  ;; several buffers on one stream isn't repeated for each of them.
+  (def- (reclaim-loop! d !e :where (IbmmDriver d !e))
+      ((o (Outcome d)) (es (list Entry)) (err (pair str int))) -> (Outcome d) !e
+    (if (null es) (sweep-result o err)
+      (let ((e (entry-of (Session-entries (Outcome-session o)) 'mem (Entry-handle (car es)))))
+        (if (or (null e) (Entry-held e)) (reclaim-loop! o (cdr es) err)
+          (reclaim-one! o e es err)))))
+  ;; Drains one idle buffer, then destroys its fence, then frees it. After the drain the
+  ;; buffer needs no fence, so a refusal at any step leaves it idle for the next sweep. The
+  ;; sweep carries on past a refusal and stops only at a poison.
+  (def- (reclaim-one! d !e :where (IbmmDriver d !e))
+      ((o (Outcome d)) (e Entry) (es (list Entry)) (err (pair str int))) -> (Outcome d) !e
+    (let* ((r (if (< (Entry-stream e) 0) (fine o 0) (sync-stream! o (Entry-stream e))))
+           (r1 (if (or (failed? r) (= (Entry-fence e) 0)) r (call! r 'event-destroy (Entry-fence e) 0 0)))
+           (r2 (if (failed? r1) r1
+                 (call! (with-session r1 (updated (Outcome-session r1) (Entry-with-fence (Entry-with-stream e -1) 0)))
+                        'mem-free (Entry-handle e) 0 0))))
+      (if (Session-poisoned (Outcome-session r2))
+        (sweep-result r2 (swept err r2))
+        (reclaim-loop! r2 (cdr es) (swept err r2)))))
+
+  ;; Closes the session -- buffers, then events, then the module -- and says success only
+  ;; once nothing remains. Teardown runs poisoned too, so an ordinary failure keeps its
+  ;; entry while the sweep moves on for a later retry; only a lost context stops it. A later
+  ;; teardown asks the driver again and stops at the first answer that says it's still lost. A
+  ;; second teardown is a quiet success, and one after an abandon is an error.
+  (def (teardown! d !e :where (IbmmDriver d !e)) ((o (Outcome d))) -> (Outcome d) !e
+    (cond ((Session-abandoned (Outcome-session o)) (lost o "ERR_SESSION_CLOSED" 0))
+          ((Session-closed (Outcome-session o)) (fine o 0))
+          (t (teardown-events! (teardown-buffers! o (entries-of (Session-entries (Outcome-session o)) 'mem)
+                                                  (cons "" 0))))))
+  ;; Frees what it can, draining each buffer on its own stream first, held ones included,
+  ;; because a hold promises work may still be queued against the memory.
+  (def- (teardown-buffers! d !e :where (IbmmDriver d !e))
+      ((o (Outcome d)) (es (list Entry)) (err (pair str int))) -> (pair (Outcome d) (pair str int)) !e
+    (cond ((or (null es) (context-gone? err)) (cons o err))
+          ((Entry-bad (car es))
+           (teardown-buffers! o (cdr es) (swept err (lost o "ERR_DRIVER_PAYLOAD" 0))))
+          (t (let* ((e (entry-of (Session-entries (Outcome-session o)) 'mem (Entry-handle (car es))))
+                    (r (if (or (null e) (< (Entry-stream e) 0)) (fine o 0) (sync-stream! o (Entry-stream e)))))
+               (if (failed? r)
+                 (teardown-buffers! r (cdr es) (swept err r))
+                 (let ((r2 (call! r 'mem-free (Entry-handle (car es)) 0 0)))
+                   (teardown-buffers! r2 (cdr es) (swept err r2))))))))
+  ;; Destroys the events once the buffers are gone, then unloads the module. Events stay
+  ;; while a buffer does, so a buffer never outlives the fence that orders its reuse.
+  (def- (teardown-events! d !e :where (IbmmDriver d !e)) ((p (pair (Outcome d) (pair str int)))) -> (Outcome d) !e
+    (let ((o (car p)))
+      (if (or (context-gone? (cdr p)) (entries-of (Session-entries (Outcome-session o)) 'mem))
+        (sweep-result o (cdr p))
+        (teardown-module! (end-each! o (entries-of (Session-entries (Outcome-session o)) 'event)
+                                     'event-destroy (cdr p))))))
+  ;; Ends each object with one driver call, keeping the ones that refuse and stopping only
+  ;; when the context is gone.
+  (def- (end-each! d !e :where (IbmmDriver d !e))
+      ((o (Outcome d)) (es (list Entry)) (op sym) (err (pair str int))) -> (pair (Outcome d) (pair str int)) !e
+    (cond ((or (null es) (context-gone? err)) (cons o err))
+          ((Entry-bad (car es))
+           (end-each! o (cdr es) op (swept err (lost o "ERR_DRIVER_PAYLOAD" 0))))
+          (t (let ((r (call! o op (Entry-handle (car es)) 0 0)))
+               (end-each! r (cdr es) op (swept err r))))))
+  ;; Unloads the module, which is only safe with nothing else left, and closes the session.
+  (def- (teardown-module! d !e :where (IbmmDriver d !e)) ((p (pair (Outcome d) (pair str int)))) -> (Outcome d) !e
+    (let* ((o (car p)) (mods (entries-of (Session-entries (Outcome-session o)) 'module)))
+      (cond ((or (context-gone? (cdr p)) (entries-of (Session-entries (Outcome-session o)) 'event))
+             (sweep-result o (cdr p)))
+            ((null mods) (fine (with-session o (Session-with-closed (Outcome-session o) t)) 0))
+            ((Entry-bad (car mods)) (sweep-result o (swept (cdr p) (lost o "ERR_DRIVER_PAYLOAD" 0))))
+            (t (let ((r (call! o 'module-unload (Entry-handle (car mods)) 0 0)))
+                 (if (failed? r) (sweep-result r (swept (cdr p) r))
+                   (fine (with-session r (Session-with-closed (Outcome-session r) t)) 0)))))))
+
+  ;; Gives up without touching the driver and returns how many objects the caller now
+  ;; owns, unusable handles included. Twice gives the same count; a cleanly closed
+  ;; session has nothing to take over, so that's an error.
+  (def (session-abandon! d) ((o (Outcome d))) -> (Outcome d)
+    (let ((s (Outcome-session o)))
+      (cond ((Session-abandoned s) (fine o (+ (len (Session-entries s)) 0)))
+            ((Session-closed s) (lost o "ERR_SESSION_CLOSED" 0))
+            (t (fine (with-session o (Session-with-abandoned (Session-with-closed s t) t))
+                     (+ (len (Session-entries s)) 0))))))
+  ;; Every handle an abandoned session kept, in no promised order, and nil for a session
+  ;; nobody abandoned. Kinds and streams aren't listed: an abandon is for a context the
+  ;; caller is about to destroy, and the handles are there for a report.
+  (def abandoned-handles ((s Session)) -> (list int)
+    (if (Session-abandoned s) (handles (Session-entries s)) nil))
+  ;; The handles of a list of entries.
+  (def- handles ((es (list Entry))) -> (list int)
+    (if (null es) nil (cons (Entry-handle (car es)) (handles (cdr es))))))
