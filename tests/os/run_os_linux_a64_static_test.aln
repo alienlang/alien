@@ -1,0 +1,403 @@
+#!/usr/bin/env alien-run
+;;; Build and run a static AArch64 Linux role with no C, no libc and no system linker.
+;;; Run from the repository root with build/alien-run --lib-dir lib. Pass --require-live-a64
+;;; to fail rather than skip when qemu-aarch64 or the ELF inspection tools are missing.
+;;;
+;;; QEMU user mode proves the ELF layout, startup stack, syscalls, collection and exit status.
+;;; It isn't a kernel boot, so this test doesn't claim that the binary has run as PID 1.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Abort at the first failed requirement rather than inspecting stale output.
+(def- require ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "AArch64 Linux static role: " what))))
+
+;; Run one build or inspection command and keep its diagnostics when it fails.
+(def- command ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (fx= (at r 0) 0) (cat (string-join argv " ") " failed: " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Read a small ELF64 field, rejecting high bits before the value can be used as an index.
+(def- small-u64 ((raw str) (off i64)) -> i64
+  (require (fx= (bytes-u32-at raw (fx+ off 4)) 0) "ELF field exceeds 32 bits")
+  (bytes-u32-at raw off))
+
+;; Round a nonnegative value up to a page boundary.
+(def- align-up ((v i64) (page i64)) -> i64
+  (let ((r (fxmod v page)))
+    (if (fx= r 0) v (fx+ v (fx- page r)))))
+
+;; The file offset of one program header.
+(def- phdr ((raw str) (i i64)) -> i64
+  (fx+ (small-u64 raw 32) (fx* i 56)))
+
+;; Check one PT_LOAD: exact permissions, page congruence between file and memory, and real extents.
+(def- load-ok ((raw str) (i i64) (flags i64) (page i64)) -> bool
+  (let ((h (phdr raw i)))
+    (and (fx= (bytes-u32-at raw h) 1)
+         (fx= (bytes-u32-at raw (fx+ h 4)) flags)
+         (fx= (fxmod (small-u64 raw (fx+ h 8)) page) 0)
+         (fx= (fxmod (small-u64 raw (fx+ h 16)) page) 0)
+         (fx<= (small-u64 raw (fx+ h 32)) (small-u64 raw (fx+ h 40)))
+         (fx> (small-u64 raw (fx+ h 40)) 0)
+         (fx<= (fx+ (small-u64 raw (fx+ h 8)) (small-u64 raw (fx+ h 32))) (len raw))
+         (fx= (small-u64 raw (fx+ h 48)) page))))
+
+;; True when a load starts at or after the page that ends the previous load.
+(def- after-load ((raw str) (i i64) (page i64)) -> bool
+  (let ((prev (phdr raw (fx- i 1)))
+        (h (phdr raw i)))
+    (fx>= (small-u64 raw (fx+ h 16))
+          (align-up (fx+ (small-u64 raw (fx+ prev 16)) (small-u64 raw (fx+ prev 40))) page))))
+
+;; Check that no program header asks for an interpreter or dynamic linking.
+(def- no-dynamic ((raw str) (i i64) (n i64)) -> bool
+  (if (fx= i n)
+    t
+    (let ((kind (bytes-u32-at raw (phdr raw i))))
+      (and (not (or (fx= kind 2) (fx= kind 3))) (no-dynamic raw (fx+ i 1) n)))))
+
+;; Audit the ELF bytes directly, so the result doesn't depend on one readelf's text format.
+;; The Linux image has a fourth header, PT_GNU_STACK, while the fixed guest image deliberately
+;; doesn't. Both keep page zero unmapped and put _start at the start of executable text.
+(def- audit-elf ((raw str) (page i64) (gnu-stack bool)) -> bool
+  (let ((n (if gnu-stack 4 3)))
+    (and (fx>= (len raw) 64)
+         (fx= (bytes-u32-at raw 0) 1179403647)
+         (fx= (bytes-u32-at raw 4) 65794)
+         (fx= (bytes-u16-at raw 16) 2)
+         (fx= (bytes-u16-at raw 18) 183)
+         (fx= (bytes-u16-at raw 54) 56)
+         (fx= (bytes-u16-at raw 56) n)
+         (fx<= (fx+ (small-u64 raw 32) (fx* n 56)) (len raw))
+         (load-ok raw 0 5 page)
+         (load-ok raw 1 4 page)
+         (load-ok raw 2 6 page)
+         (after-load raw 1 page)
+         (after-load raw 2 page)
+         (fx>= (small-u64 raw (fx+ (phdr raw 0) 16)) page)
+         (fx= (small-u64 raw 24) (small-u64 raw (fx+ (phdr raw 0) 16)))
+         (no-dynamic raw 0 n)
+         (if gnu-stack
+           (let ((h (phdr raw 3)))
+             (and (fx= (bytes-u32-at raw h) 1685382481)
+                  (fx= (bytes-u32-at raw (fx+ h 4)) 6)
+                  (fx= (small-u64 raw (fx+ h 40)) 0)))
+           t))))
+
+;; Collect the last word of each nm line, which is the symbol name in both nm formats.
+(def- symbol-names ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((words (s/split-ws (car lines))))
+      (symbol-names (cdr lines)
+        (if (null words) acc (cons (nth (fx- (len words) 1) words) acc))))))
+
+;; True when every expected symbol appears in names.
+(def- has-symbols ((names (list str)) (want (list str))) -> bool
+  (or (null want) (and (member (car want) names) (has-symbols names (cdr want)))))
+
+;; The closed PAL ABI from the compiler, plus the startup and argument helpers _start relies on.
+(def- pal-symbols () -> (list str)
+  (list "alienos_pal_mmap" "alienos_pal_munmap" "alienos_pal_mprotect" "alienos_pal_clock_ns"
+    "alienos_pal_realtime_ns" "alienos_pal_getrandom" "alienos_pal_write" "alienos_pal_exit"
+    "alienos_pal_yield" "alienos_pal_tid" "alienos_pal_stack_limit" "alienos_pal_tc_get"
+    "alienos_pal_tc_set" "alienos_linux_set_init_sp" "alienos_linux_argc"
+    "alienos_linux_argv" "alienos_linux_envp"))
+
+;; Run the role under QEMU and require the exact result, stdout and stderr.
+(def- run-role ((qemu str) (timeout-bin str) (elf str) (args (list str))
+                (want-rc i64) (want-out str) (label str)) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd (append (list timeout-bin "60" qemu elf) args) "")))
+    (require (and (fx= (at r 0) want-rc) (equal (at r 1) want-out) (equal (at r 2) ""))
+      (cat label " gave rc=" (str (at r 0)) " stdout=" (str (at r 1)) " stderr=" (at r 2)))
+    (print (cat "[PASS] " label " rc=" (str want-rc)))
+    t))
+
+;; Link expecting failure: nonzero exit and no output file.
+(def- link-fails ((args (list str)) (out str) (label str)) -> bool (!exec !io !fs-ro)
+  (let ((r (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib"
+                                  "lib/os/linux_mods/elf_link_static.aln") args) "")))
+    (require (and (not (fx= (at r 0) 0)) (not (sh/file-p out)))
+      (cat label " should fail closed without writing " out " (rc=" (str (at r 0)) ")"))
+    (print (cat "[PASS] " label))
+    t))
+
+;; The 300001-byte EINTR payload expectation: 36-byte cycle cut exact, plus print's newline.
+(def- eintr-expected () -> str
+  (cat (sub (s/repeat "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" 8340) 0 300001) "\n"))
+
+;; Prove a blocked 300001-byte PAL write survives periodic signals: the guest arms a
+;; 10 ms SIGALRM (no SA_RESTART) and prints the payload into a fifo the reader opens
+;; at once but only drains after 3 seconds, so the write blocks across hundreds of
+;; alarms. Old code turned the first EINTR into a short write with a clean exit;
+;; the fixed PAL retries it.
+(def- run-eintr ((work str) (qemu str) (timeout-bin str) (elf str)) -> bool (!exec !io !fs-ro)
+  (let* ((fifo (cat work "/eintr.fifo"))
+         (out (cat work "/eintr.out"))
+         (err (cat work "/eintr.err"))
+         (rcf (cat work "/eintr.rc"))
+         (script (cat "rm -f '" fifo "' '" out "' '" err "' '" rcf "'; mkfifo '" fifo "'; (exec 3< '" fifo "'; sleep 3; cat <&3 > '" out "') & "
+                      timeout-bin " 50 '" qemu "' '" elf "' e1 e2 e3 e4 e5 e6 > '" fifo "' 2> '" err "'; echo $? > '" rcf "'; wait"))
+         (r (sh/exec-cmd (list timeout-bin "58" "sh" "-c" script) "")))
+    (require (fx= (at r 0) 0) (cat "eintr orchestration failed: rc=" (str (at r 0)) " err=" (at r 2)))
+    (require (equal (s/trim (read-file rcf)) "43") (cat "eintr guest exited " (read-file rcf) " not 43: " (read-file err)))
+    (require (equal (read-file out) (eintr-expected))
+      (cat "eintr payload is short or corrupt: got " (str (len (read-file out))) " want " (str (len (eintr-expected)))))
+    (let ((alarms (read-file err)))
+      (require (s/starts-with alarms "alarms=") (cat "eintr guest left no alarm report: " alarms))
+      (let* ((pc (s/parse-uint (s/trim (sub alarms 7 (len alarms)))))
+             (nal (if (null pc) 0 pc)))
+        (require (fx>= nal 5) (cat "eintr guest saw too few alarms: " alarms))))
+    (print "[PASS] blocked 300001-byte write survives signals with every byte intact")
+    t))
+
+;; Build n pad arguments counting down from n to 1.
+(def- huge-args ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (huge-args (fx- n 1) (cons (cat "w57pad" (str n)) acc))))
+
+;; Build n pad environment assignments counting down from n to 1.
+(def- huge-env-strs ((n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (huge-env-strs (fx- n 1) (cons (cat "W57E" (str n) "=v57pad" (str n)) acc))))
+
+;; Pass 9000 arguments and 9000 environment entries, then verify the exact argc, a
+;; valid terminated envp, and a stack guard that stops deep recursion cleanly.
+(def- run-huge ((qemu str) (timeout-bin str) (elf str)) -> bool (!exec !io)
+  (let* ((args (huge-args 9000 nil))
+         (envs (huge-env-strs 9000 nil))
+         (r (sh/exec-cmd (append (list timeout-bin "60" "env" "-i") (append envs (append (list qemu elf) args))) "")))
+    (require (and (fx= (at r 0) 1) (equal (at r 1) "huge argc=9001 injected=9000\n") (equal (at r 2) ""))
+      (cat "huge-vector run gave rc=" (str (at r 0)) " stdout=" (str (at r 1)) " stderr=" (at r 2)))
+    (print "[PASS] 9000 args and 9000 env entries keep exact argc, valid envp, and a safe stack guard")
+    t))
+
+;; Compile the PAL as-is or with a test-only adapter for the syscall boundary.
+(def- compile-pal ((src str) (out str) (externs (list str))) -> str !exec
+  (command (append (list "build/alien" "--alien-s" "--target" "aarch64-linux" "--allow-syscall"
+                     "--allow-static-mut" "-O2" "--verify-ir" "--emit-leaf-sigs")
+             (append externs (list "--file" src "--out-obj" out)))))
+
+;; Fail when an adapted site disappears or changes so a test cannot silently
+;; fall back to the host kernel's behavior.
+(def- replace-site ((src str) (site str) (replacement str) (count i64)) -> str
+  (require (fx= (len (s/split-str src site)) (fx+ count 1)) (cat "expected PAL site " site))
+  (s/replace-all src site replacement))
+
+;; Run one synthetic stack with the corresponding real RLIMIT_STACK in QEMU.
+(def- run-pal-probe ((qemu str) (timeout-bin str) (elf str) (args (list str))
+                     (stack-kib str) (label str)) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd (append
+                         (list timeout-bin "60" "sh" "-c" "ulimit -S -s \"$1\" || exit 125; shift; exec \"$@\"" "sh"
+                           stack-kib qemu elf) args) "")))
+    (require (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) ""))
+      (cat label " gave rc=" (str (at r 0)) " stdout=" (at r 1) " stderr=" (at r 2)))
+    (print (cat "[PASS] " label))
+    t))
+
+;; Run production stack, mapping and entropy code against synthetic syscall
+;; replies. The separate ordinary role below still uses all real Linux syscalls.
+(def- run-pal-cases ((work str) (qemu str) (timeout-bin str)
+                     (start str) (sys str) (role str)) -> bool (!exec !io !fs !fs-ro)
+  (let* ((src (read-file "lib/os/linux_mods/linux_pal_a64.als"))
+         (random "(linux-syscall 278 (+ (ptr-addr buf) got) (- n got) 0)")
+         (pal-src (cat work "/pal-probe.als"))
+         (pal (cat work "/pal-probe.o"))
+         (probe (cat work "/probe.o"))
+         (elf (cat work "/probe.elf"))
+         (link (list "build/alien-run" "--lib-dir" "lib" "lib/os/linux_mods/elf_link_static.aln" "--entry" "_start" "--out"))
+         (mapped (replace-site src "(linux-syscall 222 0 size 3 34 -1 0)" "(call-leaf probe_sys_mmap size)" 1))
+         (unmapped (replace-site mapped "(linux-syscall 215 start (- stop start))"
+                     "(call-leaf probe_sys_munmap start (- stop start))" 2))
+         (patched (replace-site unmapped random "(call-leaf probe_sys_getrandom (+ (ptr-addr buf) got) (- n got) 0)" 1)))
+    (write-file pal-src
+      (cat "(extern-leaf probe_sys_mmap ((n i64)) -> i64)\n"
+           "(extern-leaf probe_sys_munmap ((addr i64) (size i64)) -> i64)\n"
+           "(extern-leaf probe_sys_getrandom ((addr i64) (n i64) (flags i64)) -> i64)\n"
+           (replace-site patched "(def alienos_linux_set_init_sp" "(def probe_set_init_sp" 1)))
+    (compile-pal pal-src pal
+      (list "--allow-extern-c" "--allow-extern-leaf" "probe_sys_mmap:1:gpr,probe_sys_munmap:2:gpr,probe_sys_getrandom:3:gpr"))
+    (command (list "build/alien" "--alien-s" "--target" "aarch64-linux" "--allow-syscall" "--allow-static-mut"
+               "--allow-extern-c" "--allow-extern-leaf"
+               (cat "probe_set_init_sp:1:gpr,alienos_linux_argc:0:gpr,alienos_linux_argv:0:gpr,alienos_linux_envp:0:gpr,"
+                    "alienos_pal_mmap:3:gpr,alienos_pal_munmap:4:gpr,alienos_pal_getrandom:4:gpr,alienos_pal_stack_limit:2:gpr")
+               "-O2" "--verify-ir" "--emit-leaf-sigs" "--file" "tests/os/linux_a64_pal_probe.als" "--out-obj" probe))
+    (command (append link (list elf start pal probe sys role)))
+    (run-pal-probe qemu timeout-bin elf nil "128" "AT_PAGESZ=4096: 20000 frees plus out-of-order, full-table, multi-interval, front-to-back, split, below-base, 128 KiB stack, EINTR/short reads")
+    (run-pal-probe qemu timeout-bin elf (list "16k") "128" "AT_PAGESZ=16384: 20000 frees plus out-of-order, full-table, multi-interval, front-to-back, split, below-base, 128 KiB stack, EINTR/short reads")
+    (run-pal-probe qemu timeout-bin elf (list "64k" "small") "128" "AT_PAGESZ=65536: 20000 frees plus out-of-order, full-table, multi-interval, front-to-back, split, below-base, 128 KiB stack, EINTR/short reads")
+    (run-pal-probe qemu timeout-bin elf (list "64k" "large" "argv") "8192" "AT_PAGESZ=65536: 6 MiB argument block without AT_EXECFN")
+    (run-pal-probe qemu timeout-bin elf (list "nostr" "a" "b" "c") "128" "AT_PAGESZ=65536: empty startup vectors use the aligned floor")
+    (run-pal-probe qemu timeout-bin elf (list "badexec" "a" "b" "c" "d") "128" "AT_PAGESZ=65536: out-of-range AT_EXECFN falls back to argv and envp")
+    (run-pal-probe qemu timeout-bin elf (list "badexec" "a" "b" "c" "d" "e") "128" "AT_PAGESZ=65536: AT_EXECFN above the stack window falls back to argv and envp")
+    (run-pal-probe qemu timeout-bin elf (list "s800" "a" "b" "c" "d" "e" "f") "800" "AT_PAGESZ=65536: 800 KiB stack limit keeps the 256 KiB reserve")
+    (run-pal-probe qemu timeout-bin elf (list "huge" "a" "b" "c" "d" "e" "f" "g") "1048576" "AT_PAGESZ=65536: RLIMIT_STACK above 256 MiB caps to 256 MiB like 2^63")
+    (write-file pal-src (replace-site src random "-5" 1))
+    (compile-pal pal-src pal nil)
+    (command (append link (list elf start pal sys role)))
+    (run-role qemu timeout-bin elf (list "alpha" "beta") 124 "" "getrandom startup failure")))
+
+;; Prove the static linker folds read-only .eh_frame into .rodata for -g objects on both targets.
+;; The x86-64 tiny object carries SHT_X86_64_UNWIND, which the AArch64 tiny object does not.
+(def- run-g-proof ((work str) (pal str) (readelf str)) -> bool (!exec !io !fs !fs-ro)
+  (let* ((tiny-src (cat work "/tiny_g.aln"))
+         (tiny-x64 (cat work "/tiny_g_x64.o"))
+         (tiny-x64-elf (cat work "/tiny_g_x64.elf"))
+         (tiny-a64 (cat work "/tiny_g_a64.o"))
+         (tiny-a64-elf (cat work "/tiny_g_a64.elf"))
+         (stub-src (cat work "/pal_stub_x64.als"))
+         (stub-obj (cat work "/pal_stub_x64.o"))
+         (bad-name (cat work "/tiny_g_bad_name.o"))
+         (bad-name-elf (cat work "/tiny_g_bad_name.elf"))
+         (bad-a64 (cat work "/tiny_g_bad_a64.o"))
+         (bad-a64-elf (cat work "/tiny_g_bad_a64.elf"))
+         (q (bytes-byte 34))
+         (_w1 (write-file tiny-src (cat "(def tiny_entry () -> i64 42)" (bytes-byte 10)
+                                     "(export-c " q "tiny_entry" q " tiny_entry () -> i64)" (bytes-byte 10))))
+         (_w2 (write-file stub-src (cat "(def alienos_pal_mmap ((ctx (ptr i64 mut)) (size i64) (sp i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_munmap ((ctx (ptr i64 mut)) (addr i64) (size i64) (sp i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_mprotect ((ctx (ptr i64)) (addr i64) (size i64) (prot i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_clock_ns ((ctx (ptr i64 mut))) -> i64 (return 0))\n"
+                                     "(def alienos_pal_realtime_ns ((ctx (ptr i64 mut))) -> i64 (return 0))\n"
+                                     "(def alienos_pal_getrandom ((ctx (ptr i64)) (buf (ptr u8 mut)) (n i64) (sp i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_write ((ctx (ptr i64)) (fd i64) (buf (ptr u8)) (n i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_exit ((ctx (ptr i64)) (code i64) (sp i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_yield ((ctx (ptr i64))) -> i64 (return 0))\n"
+                                     "(def alienos_pal_tid ((ctx (ptr i64)) (sp i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_stack_limit ((ctx (ptr i64 mut)) (sp i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_tc_get ((ctx (ptr i64)) (sp i64)) -> i64 (return 0))\n"
+                                     "(def alienos_pal_tc_set ((ctx (ptr i64 mut)) (sp i64) (tc i64)) -> i64 (return 0))\n"))))
+    (command (list "build/alien" "--lib-dir" "lib" "--target" "x86-64-alienos" "--lib" "-O2" "-g" "--file" tiny-src "--out-obj" tiny-x64))
+    (command (list "build/alien" "--lib-dir" "lib" "--target" "aarch64-alienos" "--lib" "-O2" "-g" "--file" tiny-src "--out-obj" tiny-a64))
+    (command (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut" "-O2" "--verify-ir" "--emit-leaf-sigs" "--file" stub-src "--out-obj" stub-obj))
+    (let ((secs (command (list readelf "-SW" tiny-x64))))
+      (require (s/contains secs ".eh_frame") "x86-64 -g object must carry .eh_frame"))
+    (command (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+               "--entry" "tiny_entry" "--out" tiny-x64-elf stub-obj tiny-x64))
+    (command (list "build/alien-run" "--lib-dir" "lib" "lib/os/linux_mods/elf_link_static.aln"
+               "--entry" "tiny_entry" "--out" tiny-a64-elf pal tiny-a64))
+    (let ((rohex (command (list readelf "-x" ".rodata" tiny-x64-elf))))
+      (require (s/contains rohex "14000000 00000000 017a5200 01781001")
+        "linked .rodata must contain the x86-64 .eh_frame CIE bytes"))
+    (let ((_bad (write-file bad-name (s/replace-all (read-file tiny-x64) ".eh_frame" ".eh_framX"))))
+      (require (s/contains (command (list readelf "-SW" bad-name)) ".eh_framX")
+        "bad-name object must rename the unwind section"))
+    (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+                                "--entry" "tiny_entry" "--out" bad-name-elf stub-obj bad-name) "")))
+      (require (and (not (fx= (at r 0) 0)) (not (sh/file-p bad-name-elf)))
+        "linker must reject a renamed SHT_X86_64_UNWIND section"))
+    (let ((patch (cat "cp '" tiny-a64 "' '" bad-a64 "'; shoff=$(" readelf " -h '" bad-a64 "' | sed -n 's/.*Start of section headers:[[:space:]]*\\([0-9]*\\).*/\\1/p'); idx=$(" readelf " -SW '" bad-a64 "' | sed -n 's/.*\\[\\s*\\([0-9]*\\)\\]\\s*\\.eh_frame[[:space:]].*/\\1/p' | head -1); printf '\\001\\000\\000\\160' | dd of='" bad-a64 "' bs=1 seek=$((shoff + idx * 64 + 4)) count=4 conv=notrunc status=none")))
+      (require (fx= (at (sh/exec-cmd (list "sh" "-c" patch) "") 0) 0) "patching AArch64 section type failed"))
+    (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "lib/os/linux_mods/elf_link_static.aln"
+                                "--entry" "tiny_entry" "--out" bad-a64-elf pal bad-a64) "")))
+      (require (and (not (fx= (at r 0) 0)) (not (sh/file-p bad-a64-elf)))
+        "linker must reject SHT_X86_64_UNWIND on AArch64"))
+    (print "[PASS] -g link folds .eh_frame into .rodata on x86-64 and AArch64 with bytes present")
+    t))
+
+;; Compile every object with build/alien, link it with Pure Alien, and run the result.
+;; A fourth, separate syscall object stands in for the syscall layer a real role carries, so the
+;; test covers more than the minimum start, PAL and role list.
+(def- run-test ((work str) (qemu str) (nm str) (readelf str) (timeout-bin str)) -> i64 (!io !fs !exec)
+  (let* ((start (cat work "/linux_start_a64.o"))
+         (pal (cat work "/linux_pal_a64.o"))
+         (sys (cat work "/role_sys.o"))
+         (role (cat work "/role.o"))
+         (debug-role (cat work "/role-debug.o"))
+         (debug-elf (cat work "/role-debug.elf"))
+         (elf (cat work "/role.elf"))
+         (guest (cat work "/role-guest.elf"))
+         (ok-out "linux-a64-role ok argc=3 pages=12288 bytes=50331648 churn=889440\n"))
+    (compile-pal "lib/os/linux_mods/linux_pal_a64.als" pal nil)
+    (command (list "build/alien" "--alien-s" "--target" "aarch64-linux" "--allow-syscall"
+               "--allow-static-mut" "--allow-extern-c"
+               "--allow-extern-leaf" "alienos_pal_mmap:3:gpr,alienos_pal_munmap:4:gpr,alienos_pal_mprotect:4:gpr"
+               "-O2" "--verify-ir" "--file" "tests/os/linux_a64_role_sys.als" "--out-obj" sys))
+    (command (list "build/alien" "--lib-dir" "lib" "--target" "aarch64-alienos" "--lib"
+               "-O2" "--verify-ir" "--file" "tests/os/linux_a64_role_fixture.aln" "--out-obj" role))
+    (command (list "build/alien-run" "--lib-dir" "lib" "lib/os/linux_mods/linux_start_a64.aln" start))
+    (require (has-symbols (symbol-names (s/split-lines (command (list nm pal))) nil) (pal-symbols))
+      "PAL object doesn't define the full closed ABI")
+    (require (equal (s/trim (command (list nm "-u" pal))) "") "PAL object has an unresolved import")
+    (command (list "build/alien-run" "--lib-dir" "lib" "lib/os/linux_mods/elf_link_static.aln"
+               "--entry" "_start" "--out" elf start pal sys role))
+    (let* ((raw (read-file elf))
+           (headers (command (list readelf "-h" "-l" elf))))
+      (require (and (audit-elf raw 65536 t)
+                    (fx= (small-u64 raw (fx+ (phdr raw 1) 16))
+                         (align-up (fx+ (small-u64 raw (fx+ (phdr raw 0) 16))
+                                        (small-u64 raw (fx+ (phdr raw 0) 40))) 65536))
+                    (fx= (small-u64 raw (fx+ (phdr raw 2) 16))
+                         (align-up (fx+ (small-u64 raw (fx+ (phdr raw 1) 16))
+                                        (small-u64 raw (fx+ (phdr raw 1) 40))) 65536)))
+        "Linux image isn't compact, static, W^X and 64 KiB page aligned")
+      (require (and (s/contains headers "EXEC") (s/contains headers "AArch64")
+                    (s/contains headers "GNU_STACK")
+                    (not (s/contains headers "INTERP"))
+                    (not (s/contains headers "DYNAMIC")))
+        (cat "readelf objected to the Linux image:\n" headers))
+      (require (equal (s/trim (command (list nm "-u" elf))) "") "linked role has unresolved symbols")
+      (print (cat "[PASS] static AArch64 Linux role: " (str (len raw))
+               " bytes, RX/R/RW loads, GNU_STACK, no interpreter or dynamic segment")))
+    (run-role qemu timeout-bin elf (list "alpha" "beta") 37 ok-out
+      "GC role with a 48 MiB buffer under qemu-aarch64")
+    (command (list "build/alien" "--lib-dir" "lib" "--target" "aarch64-alienos" "--lib"
+               "-O2" "--verify-ir" "-g" "--file" "tests/os/linux_a64_role_fixture.aln" "--out-obj" debug-role))
+    (let ((sections (command (list readelf "-SW" debug-role))))
+      (require (and (s/contains sections " .eh_frame ") (s/contains sections " .rela.eh_frame "))
+        "the debug role must contain .eh_frame and its relocations"))
+    (command (list "build/alien-run" "--lib-dir" "lib" "lib/os/linux_mods/elf_link_static.aln"
+               "--entry" "_start" "--out" debug-elf start pal sys debug-role))
+    (run-role qemu timeout-bin debug-elf (list "alpha" "beta") 37 ok-out
+      "debug role with relocated .eh_frame under qemu-aarch64")
+    (run-g-proof work pal readelf)
+    (run-role qemu timeout-bin elf (list "a" "b" "c") 1 ""
+      "uncaught Alien error still cleans up and exits nonzero")
+    (run-role qemu timeout-bin elf (list "a" "b" "c" "d") 1 "linux-a64-role wrap\n"
+      "an out-of-range role result doesn't wrap through the kernel status")
+    (run-role qemu timeout-bin elf (list "a" "b" "c" "d" "e") 1 ""
+      "deep recursion stops at Alien's stack check, not a kernel fault")
+    (run-role qemu timeout-bin elf (list "a" "b" "c" "d" "e" "f" "g") 44 "pal-probe ok\n"
+      "PAL mprotect/munmap probe and vector accessors")
+    (link-fails (list "--entry" "_start" "--out" (cat work "/bad-t0.elf") "--text-va" "0" start pal sys role)
+      (cat work "/bad-t0.elf") "linker rejects --text-va 0")
+    (link-fails (list "--entry" "_start" "--out" (cat work "/bad-r0.elf") "--rodata-va" "0" start pal sys role)
+      (cat work "/bad-r0.elf") "linker rejects explicit --rodata-va 0")
+    (link-fails (list "--entry" "_start" "--out" (cat work "/bad-d0.elf") "--data-va" "0" start pal sys role)
+      (cat work "/bad-d0.elf") "linker rejects explicit --data-va 0")
+    (link-fails (list "--entry" "_start" "--out" (cat work "/bad-t64.elf") "--text-va" "0x10000000000000000" start pal sys role)
+      (cat work "/bad-t64.elf") "linker rejects --text-va at 2^64")
+    (link-fails (list "--entry" "_start" "--out" (cat work "/bad-tend.elf") "--text-va" "0xffffffffffff0000" start pal sys role)
+      (cat work "/bad-tend.elf") "linker rejects a text end past 2^64")
+    (run-eintr work qemu timeout-bin elf)
+    (run-huge qemu timeout-bin elf)
+    (run-pal-cases work qemu timeout-bin start sys role)
+    ;; The same objects still fit the fixed guest map, which protects the unikernel entry point
+    ;; now that both entry points share one linker.
+    (command (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln"
+               "--entry" "_start" "--out" guest start pal sys role))
+    (let ((raw (read-file guest)))
+      (require (and (audit-elf raw 4096 nil)
+                    (fx= (small-u64 raw (fx+ (phdr raw 1) 16)) 7340032)
+                    (fx= (small-u64 raw (fx+ (phdr raw 2) 16)) 8388608))
+        "fixed guest layout changed"))
+    (run-role qemu timeout-bin guest (list "alpha" "beta") 37 ok-out
+      "same objects in the fixed 4 KiB guest layout")
+    0))
+
+;; Discover the emulator and inspection tools without pretending a skip is a pass.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (qemu (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static")))
+         (nm (or (sh/which "llvm-nm") (sh/which "nm")))
+         (readelf (or (sh/which "llvm-readelf") (sh/which "readelf")))
+         (timeout-bin (sh/which "timeout")))
+    (cond
+      ((and (not (null args)) (not (equal args (list "--require-live-a64"))))
+       (print-err "Usage: run_os_linux_a64_static_test.aln [--require-live-a64]") 1)
+      ((or (null qemu) (null nm) (null readelf) (null timeout-bin))
+       (let ((msg "static AArch64 Linux role requires qemu-aarch64, nm or llvm-nm, readelf or llvm-readelf, and timeout"))
+         (if (null args) (progn (print (cat "[SKIP] " msg)) 0) (progn (print-err msg) 1))))
+      (t (sh/with-temp-dir "linux-a64-static"
+           (lambda ((wd str)) (run-test wd qemu nm readelf timeout-bin)))))))

@@ -1,0 +1,16 @@
+#!/usr/bin/env alien-run
+;;; Link a static Alien executable without a system linker.
+;;;
+;;;   build/alien-run --lib-dir lib lib/os/linux_mods/elf_link_static.aln \
+;;;     --entry _start --out role start.o linux_pal_a64.o role.o
+;;;
+;;; Inputs may come in any number, and the linker checks their sections, symbols and relocations
+;;; before it writes anything. See elf_link_static_core.aln for the layout and the options that
+;;; fixed-memory guests use instead of the Linux defaults.
+
+(import os.linux_mods.elf_link_static_core :as linker)
+
+;; Pass the command line through unchanged. Keeping this file thin is what lets other entry
+;; points share the linker instead of carrying a second copy of the relocation logic.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io)
+  (linker/elf-link-static-run (cdr (sys-argv))))

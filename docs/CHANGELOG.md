@@ -99,6 +99,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `os.keystore/` in stderr. Those `os.keystore` struct `any` fields (`hwlockstate`/`bootoutcome`) currently cause
   transitive strict-type failure on `pkg_sandbox` and can mask strict-type errors inside `pkg_sandbox` itself until
   `os.keystore` removes explicit `any`.
+- **Static AArch64 Linux roles:** An ordinary GC-managed Alien program can now link into a W^X `ET_EXEC` image with no libc and no system linker. A Typed Alien-S platform layer supplies real kernel mappings, entropy, clocks and output, `_start` preserves the role's exact exit status, and the Pure Alien linker aligns segments for 64 KiB pages while it keeps the fixed unikernel layout available. The [guide](../lib/os/linux_mods/README.md) covers the role contract, and QEMU runs a role that keeps a 48 MiB buffer live through collection. The live suite also checks that 4, 16, and 64 KiB page handling releases every page after whole frees and tail trims, and that debug roles link with unwind metadata.
 - **`--verify-ir` is fast again for Typed Alien-S on x86-64.** The proofs behind callbacks, pointer tables and computed buffer
   addresses had made every leaf two to three times slower to verify, even a leaf that uses none of them. Such a leaf now passes
   without these proofs, and any other is verified in full as before. What is accepted and what each error says stay the same.

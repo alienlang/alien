@@ -1,0 +1,142 @@
+#!/usr/bin/env alien-run
+;;; Emit the AArch64 Linux _start object for a static Alien role binary.
+;;;
+;;; The kernel enters _start with the stack pointer at argc, followed by argv, envp and the
+;;; auxiliary vector. We hand that original pointer to the PAL, align the stack for calls, then
+;;; install the PAL context, initialize the runtime, call alien_role_main(), detach the Alien
+;;; thread, shut the runtime down, and leave through exit_group. Typed Alien-S can't express this
+;;; boundary because a leaf already assumes a caller, a return address and a usable stack, so
+;;; this generator is the one place that contains raw instruction words. Each word comes from a
+;;; named encoder below rather than from an external assembler.
+;;;
+;;; A role should export alien_role_main with :on-error 1, because the export boundary otherwise
+;;; reports an uncaught Alien error as success. _start preserves a role result in 0..255 exactly.
+;;; Anything outside that range becomes 1 instead of wrapping through the kernel's 8-bit status.
+;;; Startup failures use 126 (kernel stack or PAL context), 125 (context installation) and 124
+;;; (runtime initialization). Cleanup won't replace a role failure, but a successful role can
+;;; still return 123 for a failed detach or 122 for a failed shutdown.
+
+;; Map a small fixed list without pulling in a library for one object generator.
+(def- (encode-list a) ((f (fn (a) str)) (xs (list a))) -> (list str)
+  (if (null xs) nil (cons (funcall f (car xs)) (encode-list f (cdr xs)))))
+
+;; Encode MOV Xd, Xm, which is ORR Xd, XZR, Xm (0xAA0003E0).
+(def- enc-mov ((rd i64) (rm i64)) -> i64
+  (fxor 2852127712 (fxor (fxshl rm 16) rd)))
+
+;; Encode MOVZ Xd, #imm16 (0xD2800000).
+(def- enc-movz ((rd i64) (imm i64)) -> i64
+  (fxor 3531603968 (fxor (fxshl imm 5) rd)))
+
+;; Encode CBZ Xt, target (0xB4000000), with positions counted in instructions.
+(def- enc-cbz ((rt i64) (from i64) (to i64)) -> i64
+  (fxor 3019898880 (fxor (fxshl (fxand (fx- to from) 524287) 5) rt)))
+
+;; Encode CBNZ Xt, target (0xB5000000), with positions counted in instructions.
+(def- enc-cbnz ((rt i64) (from i64) (to i64)) -> i64
+  (fxor 3036676096 (fxor (fxshl (fxand (fx- to from) 524287) 5) rt)))
+
+;; Encode CMP Xn, #imm12, which is SUBS XZR, Xn, #imm12 (0xF100001F).
+(def- enc-cmp ((rn i64) (imm i64)) -> i64
+  (fxor 4043309087 (fxor (fxshl imm 10) (fxshl rn 5))))
+
+;; Encode B.cond target (0x54000000). This file only needs LS, unsigned lower or same.
+(def- enc-bcond ((cond i64) (from i64) (to i64)) -> i64
+  (fxor 1409286144 (fxor (fxshl (fxand (fx- to from) 524287) 5) cond)))
+
+;; Encode an unconditional B target (0x14000000).
+(def- enc-b ((from i64) (to i64)) -> i64
+  (fxor 335544320 (fxand (fx- to from) 67108863)))
+
+;; Build _start in instruction order. A placeholder BL (0x94000000) receives a CALL26 relocation
+;; from the linker, while X19 keeps the kernel stack and X20 keeps the result across cleanup.
+;; Callee-saved registers work here even without a caller, because every called function follows
+;; AAPCS64 and must preserve them.
+(def- entry-code () -> str
+  (bytes-concat (encode-list bytes-u32
+    (list
+      ;; 0: MOV X19, SP (ADD X19, SP, #0). 1: align SP down to 16 bytes for AAPCS64 calls.
+      2432697331 2457661055
+      ;; 2..3: a null frame and link register terminate any backtrace at the real process root.
+      (enc-movz 29 0) (enc-movz 30 0)
+      ;; 4..6: save argc/argv/envp/auxv through the PAL, which returns its context page or zero.
+      (enc-mov 0 19) 2483027968 (enc-cbz 0 6 29)
+      ;; 7..11: install the context before runtime initialization, as the PAL ABI requires.
+      2483027968 (enc-cbnz 0 8 31) (enc-movz 0 0) 2483027968 (enc-cbnz 0 11 33)
+      ;; 12..16: run the role, then reject a result that the kernel would silently wrap.
+      2483027968 (enc-mov 20 0) (enc-cmp 20 255) (enc-bcond 9 15 17) (enc-movz 20 1)
+      ;; 17..20: detach even after a role failure, without hiding that failure.
+      2483027968 (enc-cbz 0 18 21) (enc-cbnz 20 19 21) (enc-movz 20 123)
+      ;; 21..24: shut down under the same rule, so the first meaningful failure wins.
+      2483027968 (enc-cbz 0 22 25) (enc-cbnz 20 23 25) (enc-movz 20 122)
+      ;; 25..28: exit_group(X20), where 94 is the AArch64 Linux syscall number.
+      (enc-mov 0 20) (enc-movz 8 94) 3556769793 (enc-b 28 25)
+      ;; 29..34: distinct startup failures, since no Alien code is available to report them.
+      (enc-movz 20 126) (enc-b 30 25)
+      (enc-movz 20 125) (enc-b 32 25)
+      (enc-movz 20 124) (enc-b 34 25)))))
+
+;; Encode one little-endian halfword for an ELF field.
+(def- le16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; Pack consecutive little-endian 32-bit ELF fields.
+(def- u32s ((xs (list i64))) -> str (bytes-concat (encode-list bytes-u32 xs)))
+
+;; Pack consecutive little-endian 64-bit ELF fields.
+(def- u64s ((xs (list i64))) -> str (bytes-concat (encode-list bytes-u64 xs)))
+
+;; Build one symbol record. Names in this fixed table aren't suffixes of one another, and the
+;; trailing NUL in the search keeps an import from matching inside a longer name.
+(def- symbol ((strings str) (name str) (info i64) (sec i64) (value i64) (size i64)) -> str
+  (bytes-concat (list (bytes-u32 (if (= (len name) 0) 0
+                                 (string-find strings (cat name (bytes-byte 0)) 0)))
+                  (le16 info) (le16 sec) (u64s (list value size)))))
+
+;; Build a CALL26 relocation (283) with no addend for one placeholder BL.
+(def- rela ((insn i64) (sym i64)) -> str
+  (bytes-concat (list (bytes-u64 (fx* insn 4)) (u32s (list 283 sym)) (bytes-u64 0))))
+
+;; Build one section header. A relocatable section has no load address yet.
+(def- section ((name i64) (kind i64) (flags i64) (off i64) (size i64) (link i64) (info i64) (align i64) (entsz i64)) -> str
+  (bytes-concat (list (u32s (list name kind)) (u64s (list flags 0 off size))
+                  (u32s (list link info)) (u64s (list align entsz)))))
+
+;; Assemble the relocatable object: executable .text, its relocations, and the symbol tables.
+;; Symbol order is null, _start, then the imports in call order, so relocation indices stay clear.
+(def- entry-object () -> str
+  (let* ((z (bytes-byte 0))
+         (imports (list "alienos_linux_set_init_sp" "alienos_pal_set_ctx" "alien_lib_init"
+                    "alien_role_main" "alien_lib_thread_detach" "alien_lib_shutdown"))
+         (st (cat (string-join (append (list "" "_start") imports) z) z))
+         (sh (cat (string-join (list "" ".text" ".rela.text" ".symtab" ".strtab" ".shstrtab") z) z))
+         (text (entry-code))
+         (rel (bytes-concat (list (rela 5 2) (rela 7 3) (rela 10 4) (rela 12 5)
+                              (rela 17 6) (rela 21 7))))
+         (syms (bytes-concat
+                 (append (list (symbol st "" 0 0 0 0)
+                           (symbol st "_start" 18 1 0 (len text)))
+                   (encode-list (lambda ((nm str)) -> str (symbol st nm 16 0 0 0)) imports))))
+         (text-off 64)
+         (rel-off (fx+ text-off (len text)))
+         (sym-off (fx+ rel-off (len rel)))
+         (st-off (fx+ sym-off (len syms)))
+         (shstr-off (fx+ st-off (len st)))
+         (end (fx+ shstr-off (len sh)))
+         (shoff (fxand (fx+ end 7) -8))
+         (hdr (bytes-concat (list (bytes-u32 1179403647) (bytes-u32 65794) (bytes-u64 0)
+                              (le16 1) (le16 183) (bytes-u32 1) (u64s (list 0 0 shoff)) (bytes-u32 0)
+                              (bytes-concat (encode-list le16 (list 64 0 0 64 6 5)))))))
+    (bytes-concat (list hdr text rel syms st sh (sub (bytes-u64 0) 0 (fx- shoff end))
+                    (section 0 0 0 0 0 0 0 0 0)
+                    (section (string-find sh ".text" 0) 1 6 text-off (len text) 0 0 16 0)
+                    (section (string-find sh ".rela.text" 0) 4 64 rel-off (len rel) 3 1 8 24)
+                    (section (string-find sh ".symtab" 0) 2 0 sym-off (len syms) 4 1 8 24)
+                    (section (string-find sh ".strtab" 0) 3 0 st-off (len st) 0 0 1 0)
+                    (section (string-find sh ".shstrtab" 0) 3 0 shstr-off (len sh) 0 0 1 0)))))
+
+;; Write the object to the one output path the build chooses.
+(def xa-cli-main () -> i64 (!fs !io)
+  (let ((args (cdr (sys-argv))))
+    (if (fx= (len args) 1)
+      (progn (write-file (car args) (entry-object)) 0)
+      (progn (print-err "Usage: linux_start_a64.aln OUT.o") 1))))

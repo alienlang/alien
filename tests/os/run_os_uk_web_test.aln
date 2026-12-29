@@ -4843,12 +4843,19 @@
 (def- verdict ((ok bool)) -> i64 !io
   (if ok (progn (print "UK-WEB-TEST PASS") 0) (progn (print "UK-WEB-TEST FAIL") 1)))
 
-;; Run AArch64 parity outside the KVM network namespace and preserve its optional skip or failure.
-(def- run-a64-alienweb () -> bool (!fs-ro !fs !exec !io !try)
-  (let ((r (run-aln 300 "tests/os/run_os_a64_alienweb_test.aln" nil)))
+;; Run one AArch64 suite outside the KVM network namespace and preserve its optional skip or failure.
+(def- run-a64-suite ((script str)) -> bool (!fs-ro !fs !exec !io !try)
+  (let ((r (run-aln 300 script nil)))
     (write-stdout (at r 1))
     (if (> (len (at r 2)) 0) (print-err (at r 2)))
     (= (at r 0) 0)))
+
+;; AlienWeb proves the AlienOS fixture, while the Linux role proves the shared linker and the
+;; real-syscall PAL that a static system service uses.
+(def- run-a64-alienweb () -> bool (!fs-ro !fs !exec !io !try)
+  (let ((alienweb (run-a64-suite "tests/os/run_os_a64_alienweb_test.aln"))
+        (linux (run-a64-suite "tests/os/run_os_linux_a64_static_test.aln")))
+    (and alienweb linux)))
 
 ;; Entry: run AArch64 parity and KVM-free checks; require KVM prerequisites only for the live KVM suites.
 ;; --require-kvm makes absence of those prerequisites a failure.
