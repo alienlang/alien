@@ -1,0 +1,99 @@
+;;; w7_cache_ratelimit_acr regression helpers: mailbox.
+
+(module w7_cache_ratelimit_acr_mods.mailbox
+  (export test-selective-receive-mailbox test-m3-l1-l2-l7-regressions)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import web.cache_core :as cc)
+  (import web.cache :as wc)
+  (import web.ratelimit_core :as rlc)
+  (import web.ratelimit :as wrl)
+  (import w7_cache_ratelimit_acr_mods.common :only (chk sleep-ms salt32))
+  (import w7_cache_ratelimit_acr_mods.writer :only (mock-writer-loop mock-l2-writer-loop))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. M1 Selective Receive, M3 Ack Correlation, L1/L2/L6/L7 & M4 Flood/Refs/Bind-Deadline
+  ;; ---------------------------------------------------------------------------
+
+  ;; M1 regression: an actor sending itself 'hello MUST still receive 'hello after cache and rl calls.
+  (def test-selective-receive-mailbox () -> bool (!io !actors !fs-ro !try)
+    (let* ((cfg (cc/make-cachecfg 64 32768 512 64 10 32 1000 60000 128))
+           (sh (wc/make-cacheshellcfg 2 100 65536 nil 1000 256))
+           (ch (match (wc/cache-start cfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+           (tcfg (rlc/make-ratetablecfg 50 16 8 16 (salt32)))
+           (plan (match (wrl/rl-stages-plan (list (rlc/make-ratepolicy "p1" 50 60000 50 1 32)) tcfg
+                                            (rlc/rate-key-cfg-default) nil
+                                            (list (wrl/make-rateroute "/x" "p1" "p1")))
+                   ((res/Ok pl) pl) ((res/Err e) (error e))))
+           (rh (match (wrl/rl-start plan 1 2 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+           ((me (pid sym)) (self))
+           (k (cc/make-cachekey "t" "mbox" "k1"))
+           (rk (match (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:mbox-u" "p1") ((res/Ok x) x) (_ (error "rk")))))
+      (send me 'hello)
+      (let* ((p1 (wc/cache-put! ch k "world" 60000 nil))
+             (g1 (wc/cache-get! ch k))
+             (r1 (wrl/rl-check! rh (wrl/RlStagePrincipal) rk))
+             (got-hello (recv-match ('hello t) ((:after 100) nil)))
+             (_sc (wc/cache-stop ch (fx+ (net/acr-monotonic-ns) 2000000000)))
+             (_sr (wrl/rl-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))))
+        (and (chk "m1-cache-put-ok" (match p1 ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+             (chk "m1-cache-get-hit" (match g1 ((wc/CacheGetHit v) (equal v "world")) (_ nil)))
+             (chk "m1-rl-check-ok" (match r1 ((wrl/RateOk _ _) t) (_ nil)))
+             (chk "m1-hello-preserved-intact" got-hello)))))
+
+  ;; M3 ack correlation, L1 attach-persist validation, L2 unknown-seq PersistFailed drop, L7 stop stops writers.
+  (def test-m3-l1-l2-l7-regressions () -> bool (!io !actors !fs-ro !try)
+    (let* ((cfg (cc/make-cachecfg 128 65536 1024 128 10 64 1000 60000 256))
+           ;; L1: persist=nil handle MUST reject cache-attach-persist!
+           (h-mem (match (wc/cache-start cfg (wc/make-cacheshellcfg 2 100 65536 nil 500 256) 1 (salt32))
+                    ((res/Ok x) x) ((res/Err e) (error e))))
+           (gref-m (wc/cache-handle-gate-ref h-mem))
+           ((w-m (pid wc/CachePersistMsg)) (spawn (lambda () (mock-writer-loop gref-m 1 0 nil)) nil))
+           (l1-mem-rej (not (wc/cache-attach-persist! h-mem 0 w-m 100 16)))
+           (_sm (sup/exit-actor w-m 'kill))
+           (_stop-m (wc/cache-stop h-mem (fx+ (net/acr-monotonic-ns) 2000000000)))
+           ;; persist=t handle for L1 bounds, L2 stale PersistFailed, M3 bogus shard ack, and L7 writer stop
+           (h (match (wc/cache-start cfg (wc/make-cacheshellcfg 2 150 65536 t 500 256) 1 (salt32))
+                ((res/Ok x) x) ((res/Err e) (error e))))
+           (tok (match (wc/cache-attach-begin! h 55 (fx+ (net/acr-monotonic-ns) 5000000000))
+                  ((wc/AttachOkTok t1) t1) (_ -1)))
+           (gref (wc/cache-handle-gate-ref h))
+           ((w-ok (pid wc/CachePersistMsg)) (spawn (lambda () (mock-l2-writer-loop gref tok 0)) nil))
+           (_mon-w (monitor w-ok))
+           (_reg (wc/cache-attach-writer! h tok 0 w-ok))
+           (_wst (wc/cache-attach-writer-start! h tok 0 w-ok))
+           ;; L1: persist-window=1025 and ptmo=501 (> max-persist-timeout-ms=500) MUST be rejected!
+           (l1-win-hi (not (wc/cache-attach-persist! h 0 w-ok 100 1025)))
+           (l1-win-0 (not (wc/cache-attach-persist! h 0 w-ok 100 0)))
+           (l1-ptmo-hi (not (wc/cache-attach-persist! h 0 w-ok 501 16)))
+           (l1-ptmo-0 (not (wc/cache-attach-persist! h 0 w-ok 0 16)))
+           ;; M3: pre-queue a stale AttRepShardAck with bogus nonce -> valid attach-persist still completes!
+           (_bog1 (wc/cache-test-send-bogus-shard-ack! h 0 999999999))
+           (l1-ok (wc/cache-attach-persist! h 0 w-ok 200 16))
+           (_opn (wc/cache-attach-open! h tok))
+           ;; L2: mock-l2-writer-loop sends PersistFailed 99999 (unknown seq) before PersistDone -> dropped in O(1)!
+           (k-l2 (cc/make-cachekey "t" "l2" "k1"))
+           (p-l2 (wc/cache-put! h k-l2 "ok-l2" 60000 t))
+           (_sl-l2 (sleep-ms 30))
+           (ss-l2 (match (wc/cache-test-shard-stats h 0) ((res/Ok x) x) ((res/Err e) (error e))))
+           ;; M3: bogus stale ack before warm-load cannot falsely satisfy warm-load!
+           (_bog2 (wc/cache-test-send-bogus-shard-ack! h 0 12345))
+           (wl-ok (wc/cache-warm-load! h 0 (cc/make-cachekey "t" "wl" "w1") "warm-val" 60000))
+           ;; L7: cache-stop cleanly transitions gate to 'detached and stops recorded writer w-ok!
+           (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000)))
+           (w-dead (recv-match
+                     ((list 'down from _r) :when (equal from w-ok) t)
+                     ((:after 500) nil))))
+      (and (chk "l1-persist-nil-rejected" l1-mem-rej)
+           (chk "l1-pwin-1025-rejected" l1-win-hi)
+           (chk "l1-pwin-0-rejected" l1-win-0)
+           (chk "l1-ptmo-hi-rejected" l1-ptmo-hi)
+           (chk "l1-ptmo-0-rejected" l1-ptmo-0)
+           (chk "m3-attach-persist-ignores-bogus-ack" l1-ok)
+           (chk "l2-put-ok" (match p-l2 ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+           (chk "l2-writer-still-attached" (eq (car (cdr ss-l2)) 'attached))
+           (chk "m3-warm-load-ignores-bogus-ack" wl-ok)
+           (chk "l7-cache-stop-ok" stopped)
+           (chk "l7-writer-stopped" w-dead))))
+)

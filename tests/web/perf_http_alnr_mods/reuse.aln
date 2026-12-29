@@ -1,0 +1,72 @@
+;;; perf_http_alnr regression helpers: reuse.
+
+(module perf_http_alnr_mods.reuse
+  (export test-http-reuse test-conn-loop-exact-and-max-ka)
+  (import result :as res)
+  (import web.server :as srv)
+  (import web.types :as wt)
+  (import perf_http_alnr_mods.wire :only (connect send-wire expect-wire expect-closed doubled response ka-get))
+  (import perf_http_alnr_mods.http :only (ka-seq-loop))
+
+  ;; Exercise exact-head hits, framing misses and the request cap on the same connection.
+  (def- test-http-request-reuse ((p i64)) -> bool !io
+    (let* ((fd (connect p))
+           (head "HEAD /same?x=1 HTTP/1.1\r\nHost: a.example\r\n\r\n")
+           (one (response 200 "/same|x=1|a.example|" t t)))
+      (send-wire fd head)
+      (expect-wire fd one "prime request reuse")
+      (send-wire fd head)
+      (expect-wire fd one "repeat HEAD still omits the body")
+      (send-wire fd (cat "GET /same?x=2 HTTP/1.1\r\nHost: b.example\r\nContent-Length: 1\r\n\r\nz" head))
+      (expect-wire fd (cat (response 200 "/same|x=2|b.example|z" t nil)
+                        one) "framed miss and ordered pipelined HEAD")
+      (send-wire fd head)
+      (expect-wire fd (response 200 "/same|x=1|a.example|" nil t) "cached HEAD still enforces the cap")
+      (expect-closed fd)))
+
+  ;; Use a short keep-alive cap and expose request fields that must not come from a stale memo.
+  (def test-http-reuse () -> bool (!io !fs-ro !actors)
+    (let ((opts (srv/make-webserveropts 1 5 5000 5000 5000 1024 (wt/default-socket-budget) (map))))
+      (match (srv/web-server-start-opts 0
+               (lambda ((rq wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                 (wt/resp-text 200 (cat (wt/webreq-path rq) "|" (wt/webreq-raw-query rq) "|" (wt/webreq-authority rq) "|"
+                   (match (wt/webreq-body rq) ((wt/ReqBytes b) b) (_ ""))))) opts)
+        ((res/Err e) (error e))
+        ((res/Ok server)
+         (test-http-request-reuse (srv/web-server-port server))
+         (srv/web-server-stop server)))))
+
+  ;; Pin conn-loop-exact (small + medium 128..4095B replies) and exact max-ka close boundary for both fast loops.
+  (def test-conn-loop-exact-and-max-ka () -> bool (!io !fs-ro !actors !dyn)
+    (let* ((plain-hs (list (cons "content-type" "text/plain; charset=utf-8")))
+           (med-body (sub (doubled "0123456789abcdef" 6) 0 400))
+           (opts-exact (srv/make-webserveropts 1 3 5000 5000 5000 65536 (wt/default-socket-budget) (map)))
+           (opts-dyn (srv/make-webserveropts 1 7 5000 5000 5000 65536 (wt/default-socket-budget) (map)))
+           (h (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                (if (equal (wt/webreq-path req) "/med")
+                  (wt/make-webresp 200 plain-hs nil (wt/RespBytes med-body) nil)
+                  (wt/make-webresp 200 plain-hs nil (wt/RespBytes (wt/webreq-path req)) nil)))))
+      (match (srv/web-server-start-opts 0 h opts-exact)
+        ((res/Err e) (error e))
+        ((res/Ok s1)
+         (let* ((p (srv/web-server-port s1))
+                (fd (connect p)))
+           (send-wire fd (ka-get "/med" "localhost"))
+           (expect-wire fd (response 200 med-body t nil) "exact-loop med req 1")
+           (send-wire fd (ka-get "/med" "localhost"))
+           (expect-wire fd (response 200 med-body t nil) "exact-loop med req 2")
+           (send-wire fd (ka-get "/med" "localhost"))
+           (expect-wire fd (response 200 med-body nil nil) "exact-loop max-ka=3 closes on req 3")
+           (expect-closed fd)
+           (srv/web-server-stop s1))))
+      (match (srv/web-server-start-opts 0 h opts-dyn)
+        ((res/Err e) (error e))
+        ((res/Ok s2)
+         (let* ((p (srv/web-server-port s2))
+                (fd (connect p)))
+           (ka-seq-loop fd (list "/d1" "/d2" "/d3" "/d4" "/d5" "/d6"))
+           (send-wire fd "GET /d7 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+           (expect-wire fd (response 200 "/d7" nil nil) "hm0-loop max-ka=7 closes on req 7")
+           (expect-closed fd)
+           (srv/web-server-stop s2))))))
+)

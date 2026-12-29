@@ -1,0 +1,22 @@
+;;; w7_cache_ratelimit_acr regression helpers: counter.
+
+(module w7_cache_ratelimit_acr_mods.counter
+  (export eval-counter-loop EvalCntMsg EvalCntMsg-p EvalInc EvalInc-p EvalGet EvalGet-p EvalGet-reply)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Rate Limiter: Stage Disjointness, Slot Retirement & Live Two-Stage JWT Server
+  ;; ---------------------------------------------------------------------------
+
+  ;; Typed counter message for proving wrl/rl-with-stack evaluates middleware arguments exactly once.
+  (data EvalCntMsg
+    (EvalInc)
+    (EvalGet (reply (pid i64))))
+
+  ;; Simple counter actor proving wrl/rl-with-stack evaluates middleware args exactly once.
+  (def eval-counter-loop ((n i64)) -> bool (!actors !try)
+    (recv-match
+      ((EvalInc) (eval-counter-loop (fx+ n 1)))
+      ((EvalGet rp) (xa-try (lambda () -> bool (progn (send rp n) t))) t)
+      ((:after 2000) t)))
+)

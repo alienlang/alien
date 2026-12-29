@@ -1,0 +1,101 @@
+;;; w7_cache_ratelimit_acr regression helpers: slots.
+
+(module w7_cache_ratelimit_acr_mods.slots
+  (export test-cache-slot-retirement-and-churn rl-call-burst test-single-slot-back-to-back)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import web.cache_core :as cc)
+  (import web.cache :as wc)
+  (import web.ratelimit_core :as rlc)
+  (import web.ratelimit :as wrl)
+  (import w7_cache_ratelimit_acr_mods.common :only (chk sleep-ms stat-get salt32))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Bounded Slot Gate Concurrency, Killed Callers & Supervisor-Then-Slot-Call Retirement
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run n sequential cache put+get operations and return t iff all succeed.
+  (def- cache-call-burst ((h wc/CacheHandle) (i i64) (n i64)) -> bool (!io !actors !try)
+    (if (fx>= i n)
+      t
+      (let* ((k (cc/make-cachekey "t" "ret" (cat "k" (str i))))
+             (p (wc/cache-put! h k "ok" 60000 nil))
+             (g (wc/cache-get! h k)))
+        (if (and (match p ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil))
+                 (match g ((wc/CacheGetHit v) (equal v "ok")) (_ nil)))
+          (cache-call-burst h (fx+ i 1) n)
+          nil))))
+
+  ;; Spawn n short-lived callers, killing half of them immediately, and confirm gate permits recover.
+  (def- spawn-churn-callers ((h wc/CacheHandle) (done (pid sym)) (i i64) (n i64)) -> bool (!io !actors !try)
+    (if (fx>= i n)
+      t
+      (let* ((k (cc/make-cachekey "t" "churn" (cat "c" (str i))))
+             ((p (pid sym)) (spawn (lambda ()
+                                     (wc/cache-put! h k "v" 60000 nil)
+                                     (wc/cache-get! h k)
+                                     (xa-try (lambda () -> bool (progn (send done 'done) t)))
+                                     t)
+                                   nil)))
+        (if (fx= (fxmod i 3) 0) (sup/exit-actor p 'kill) nil)
+        (spawn-churn-callers h done (fx+ i 1) n))))
+
+  ;; Verify supervisor-then-slot-call retirement (Sol R15 M1) and caller churn recovery on web.cache.
+  (def test-cache-slot-retirement-and-churn () -> bool (!io !actors !fs-ro !try)
+    (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+           (sh (wc/make-cacheshellcfg 2 200 131072 nil 1000 512))
+           (h (match (wc/cache-start cfg sh 2 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+           ;; 1. Caller churn with killed callers
+           ((me (pid sym)) (self))
+           (_ch (spawn-churn-callers h me 0 30))
+           (_sl0 (sleep-ms 120))
+           (ok-after-churn (cache-call-burst h 0 10))
+           ;; 2. Kill supervisor, then kill slot-call 0 -> gate dual-half probe retires slot 0 & stops ctl 0!
+           (_ks (wc/cache-test-kill-supervisor! h))
+           (_sl1 (sleep-ms 20))
+           (_kc0 (wc/cache-test-kill-slot-call! h 0))
+           (_sl2 (sleep-ms 20))
+           (burst-ok (cache-call-burst h 100 160))
+           (_sl3 (sleep-ms 30))
+           (gs (match (wc/cache-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+           (ctl0-dead (not (wc/cache-test-actor-alive-p h 'slot-ctl 0)))
+           (slot1-alive (and (wc/cache-test-actor-alive-p h 'slot-call 1)
+                             (wc/cache-test-actor-alive-p h 'slot-ctl 1)))
+           (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))))
+      (and (chk "cache-churn-ok" ok-after-churn)
+           (chk "cache-sup-then-slot-call-burst-ok" burst-ok)
+           (chk "cache-slot0-retired" (fx= (stat-get gs 'retired) 1))
+           (chk "cache-slot0-ctl-stopped" ctl0-dead)
+           (chk "cache-slot1-healthy" slot1-alive)
+           (chk "cache-ret-stopped" stopped))))
+
+  ;; Run n rl-check! calls and return t iff every call returns RateOk.
+  (def rl-call-burst ((h wrl/RateLimitHandle) (k rlc/RateKey) (i i64) (n i64)) -> bool (!io !actors !try)
+    (if (fx>= i n)
+      t
+      (match (wrl/rl-check! h (wrl/RlStagePrincipal) k)
+        ((wrl/RateOk _ _) (rl-call-burst h k (fx+ i 1) n))
+        ((wrl/RateUnavailable) nil))))
+
+  ;; Slot release order: with one slot, every back-to-back call races the previous call's slot return, so the slot-ctl
+  ;; must hand the slot back to the gate before the caller can read its answer (no spurious CallerDenied / RlDenied).
+  (def test-single-slot-back-to-back () -> bool (!io !actors !fs-ro !try)
+    (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+           (ch (match (wc/cache-start cfg (wc/make-cacheshellcfg 1 200 131072 nil 1000 512) 1 (salt32))
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+           (c-ok (cache-call-burst ch 0 150))
+           (tcfg (rlc/make-ratetablecfg 50 16 8 16 (salt32)))
+           (plan (match (wrl/rl-stages-plan (list (rlc/make-ratepolicy "p1" 50 60000 50 1 32)) tcfg
+                                            (rlc/rate-key-cfg-default) nil
+                                            (list (wrl/make-rateroute "/x" "p1" "p1")))
+                   ((res/Ok pl) pl) ((res/Err e) (error e))))
+           (rh (match (wrl/rl-start plan 1 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+           (rk (match (rlc/rate-key-make (rlc/KeyPrincipal) "" "r:b2b-u" "p1") ((res/Ok x) x) (_ (error "rk"))))
+           (r-ok (rl-call-burst rh rk 0 300))
+           (c-stop (wc/cache-stop ch (fx+ (net/acr-monotonic-ns) 2000000000)))
+           (r-stop (wrl/rl-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))))
+      (and (chk "single-slot-cache-back-to-back-ok" c-ok)
+           (chk "single-slot-rl-back-to-back-ok" r-ok)
+           (chk "single-slot-stopped" (and c-stop r-stop)))))
+)

@@ -1,0 +1,73 @@
+;;; perf_http_alnr regression helpers: parse.
+
+(module perf_http_alnr_mods.parse
+  (export test-parse-fast-paths)
+  (import result :as res)
+  (import web.server :as srv)
+  (import perf_http_alnr_mods.wire :only (check))
+
+  ;; True when byte c is an ASCII hex digit, the only bytes RFC 3986 2.1 allows in the two places after a "%".
+  (def- hex-digit? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102))))
+
+  ;; Accept iff every target byte is visible ASCII (33..126) excluding '#' (35, RFC 9112 3.2)
+  ;; at each probed word-scan offset, and every '%' is followed by two hex digits (RFC 3986).
+  (def- target-bytes-loop ((b i64) (offs (list i64))) -> bool
+    (cond
+      ((fx> b 255) t)
+      ((null offs) (target-bytes-loop (fx+ b 1) (list 1 4 7 8 11 15 16 19)))
+      (t
+       (let* ((k (car offs))
+              (tgt (cat "/" (sub "abcdefghijklmnopqrstu" 0 (fx- k 1)) (bytes-byte b) (sub "abcdefghijklmnopqrstu" k 20)))
+              (wire (cat "GET " tgt " HTTP/1.1\r\nHost: x\r\n\r\n"))
+              (ok (match (srv/web-parse-h1-request wire (string-find wire "\r\n\r\n" 0))
+                    ((res/Ok _) t)
+                    ((res/Err _) nil))))
+         (check (cat "target byte " (str b) " at " (str k))
+           (equal ok (and (fx>= b 33) (fx<= b 126) (not (fx= b 35))
+                          (or (not (fx= b 37))
+                              (and (fx< (fx+ k 2) (len tgt))
+                                   (hex-digit? (byte tgt (fx+ k 1)))
+                                   (hex-digit? (byte tgt (fx+ k 2))))))))
+         (target-bytes-loop b (cdr offs))))))
+
+  ;; Parse checks for the word-compare fast paths: bare CR, version words, and Host / Connection literals.
+  (def test-parse-fast-paths () -> bool !dyn
+    (let ((parse (lambda ((w str)) -> i64
+                   (match (srv/web-parse-h1-request w (string-find w "\r\n\r\n" 0))
+                     ((res/Ok hd) (if (srv/h1head-keep-alive hd) 1 2))
+                     ((res/Err st) (fx- 0 st))))))
+      (target-bytes-loop 0 (list 1 4 7 8 11 15 16 19))
+      (check "bare CR in target" (fx< (funcall parse "GET /a\rb HTTP/1.1\r\nHost: x\r\n\r\n") 0))
+      (check "valid pct across word" (fx= (funcall parse "GET /abcdef%2Fghijklmn%41%7e HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+      (check "pct non-hex" (fx= (funcall parse "GET /abcdefghij%G1klmnop HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+      (check "pct one hex at end" (fx= (funcall parse "GET /abcdefghijklmn%4 HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+      (check "bare pct at end" (fx= (funcall parse "GET /a% HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+      (check "bare CR in host" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: a\rb\r\n\r\n") -400))
+      (check "HTTP/1.0 close" (fx= (funcall parse "GET /a HTTP/1.0\r\nHost: x\r\n\r\n") 2))
+      (check "HTTP/1.2 rejected" (fx= (funcall parse "GET /a HTTP/1.2\r\nHost: x\r\n\r\n") -505))
+      (check "HTTPS/1.1 rejected" (fx= (funcall parse "GET /a XTTP/1.1\r\nHost: x\r\n\r\n") -505))
+      (check "host-only fast head" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+      (check "keep-alive fast head" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n") 1))
+      (check "near-miss Connection literal" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost: x\r\nConnection: keep-alivX\r\n\r\n") 1))
+      (check "Host without space" (fx= (funcall parse "GET /a HTTP/1.1\r\nHost:x\r\n\r\n") 1))
+      (check "Hosts header is not Host" (fx= (funcall parse "GET /a HTTP/1.1\r\nHosts: x\r\n\r\n") -400))
+      (check "GETX method" (fx= (funcall parse "GETX /a HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+      (check "TRACE method" (fx= (funcall parse "TRACE /a HTTP/1.1\r\nHost: x\r\n\r\n") -405))
+      (check "min 14B GET / HTTP/1.1" (fx= (funcall parse "GET / HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+      (check "GET embedded space matches general 505" (fx= (funcall parse "GET /a b HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+      (check "POST embedded space matches 505" (fx= (funcall parse "POST /a b HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+      (check "GET empty target rejected" (fx= (funcall parse "GET  HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+      (check "GET double space before slash rejected" (fx= (funcall parse "GET  / HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+      (check "GET trailing space in target matches 505" (fx= (funcall parse "GET /a  HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+      (check "GET duplicate version matches 505" (fx= (funcall parse "GET /a HTTP/1.1 HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+      (check "GET non-slash with space matches 505" (fx= (funcall parse "GET x y HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+      (check "GET HTTP/1.0 no host ok" (fx= (funcall parse "GET / HTTP/1.0\r\n\r\n") 2))
+      (check "POST / HTTP/1.1 ok" (fx= (funcall parse "POST / HTTP/1.1\r\nHost: x\r\n\r\n") 1))
+      (check "GET trailing space after ver rejected" (fx= (funcall parse "GET /a HTTP/1.1 \r\nHost: x\r\n\r\n") -505))
+      (check "GET 14B triple space rejected 400" (fx= (funcall parse "GET   HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+      (check "GET bare CR in target rejected 400" (fx= (funcall parse "GET /a\r HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+      (check "GET bare LF in target rejected 400" (fx= (funcall parse "GET /a\n/b HTTP/1.1\r\nHost: x\r\n\r\n") -400))
+      (check "GET bad pct plus space matches 505" (fx= (funcall parse "GET /a%ZZ b HTTP/1.1\r\nHost: x\r\n\r\n") -505))
+      (check "GET bare CR plus space matches 505" (fx= (funcall parse "GET /a\r b HTTP/1.1\r\nHost: x\r\n\r\n") -505))))
+)

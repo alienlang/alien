@@ -1,0 +1,123 @@
+;;; perf_http_alnr regression helpers: headers.
+
+(module perf_http_alnr_mods.headers
+  (export test-http-hdr-cache test-http-bad-status)
+  (import result :as res)
+  (import web.server :as srv)
+  (import web.types :as wt)
+  (import perf_http_alnr_mods.wire :only (check connect send-wire expect-wire expect-closed response))
+
+  ;; Header lists built once, so the server's per-connection cache sees the same (eq) list on every request.
+  (def- cache-http ((json (list (pair str str))) (html (list (pair str str))) (bare (list (pair str str)))
+                    (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (let ((path (wt/webreq-path req)))
+      (cond
+        ((equal path "/bare-empty") (wt/make-webresp 200 bare nil (wt/RespBytes "") nil))
+        ((equal path "/bare-bytes") (wt/make-webresp 200 bare nil (wt/RespBytes "x") nil))
+        ((equal path "/html-empty") (wt/make-webresp 200 html nil (wt/RespEmpty) nil))
+        ((equal path "/json") (wt/make-webresp 200 json nil (wt/RespBytes "{}") nil))
+        ((equal path "/json-201") (wt/make-webresp 201 json nil (wt/RespBytes "{}") nil))
+        ((equal path "/json-empty") (wt/make-webresp 200 json nil (wt/RespBytes "") nil))
+        ((equal path "/html-raw") (wt/make-webresp 200 html nil (wt/RespBytes "<b>x</b>") t))
+        ((equal path "/html-bytes") (wt/make-webresp 200 html nil (wt/RespBytes "<b>x</b>") nil))
+        ((equal path "/bad")
+         (wt/make-webresp 200 (list (cons "content-type" "text/plain; charset=utf-8") (cons "x-bad" (bytes-byte 127)))
+           nil (wt/RespBytes "x") nil))
+        (t (wt/resp-text 200 path)))))
+
+  ;; Expected wire bytes of a cache-http response with the given status line, Content-Type and body.
+  (def- cached-response ((status-line str) (ct str) (body str)) -> str
+    (cat status-line "\r\ncontent-type: " ct "\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n"
+      "content-length: " (str (len body)) "\r\nconnection: keep-alive\r\n\r\n" body))
+
+  ;; Expected wire bytes of the empty-body response carrying only x-frame-options.
+  (def- bare-response () -> str
+    (cat "HTTP/1.1 200 OK\r\nx-frame-options: DENY\r\nx-content-type-options: nosniff\r\n"
+      "content-length: 0\r\nconnection: keep-alive\r\n\r\n"))
+
+  ;; A cached header list must never bypass checks that differ by status or body variant: the raw-HTML opt-in list is
+  ;; not cached for plain RespBytes, and a fresh invalid list is still rejected after cache hits.
+  (def test-http-hdr-cache () -> bool (!io !fs-ro !actors)
+    (let ((json (list (cons "content-type" "application/json; charset=utf-8") (cons "x-frame-options" "DENY")
+                      (cons "x-content-type-options" "nosniff")))
+          (html (list (cons "content-type" "text/html; charset=utf-8") (cons "x-frame-options" "DENY")))
+          (bare (list (cons "x-frame-options" "DENY"))))
+      (match (srv/web-server-start 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (cache-http json html bare req env)))
+        ((res/Err e) (error e))
+        ((res/Ok server)
+         (let* ((p (srv/web-server-port server))
+                (jct "application/json; charset=utf-8")
+                (hct "text/html; charset=utf-8")
+                (ok-json (cached-response "HTTP/1.1 200 OK" jct "{}"))
+                (fd (connect p)))
+           (send-wire fd (cat "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                             "GET /json-201 HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                             "GET /json-empty HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /html-raw HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                             "GET /html-raw HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                             "GET /html-empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                             "GET /html-bytes HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+           (expect-wire fd (cat ok-json ok-json (cached-response "HTTP/1.1 201 Created" jct "{}") ok-json
+                             (cached-response "HTTP/1.1 200 OK" jct "")
+                             (cached-response "HTTP/1.1 200 OK" hct "<b>x</b>") (cached-response "HTTP/1.1 200 OK" hct "<b>x</b>")
+                             (cached-response "HTTP/1.1 200 OK" hct "") (response 500 "Internal Server Error" nil nil))
+             "HTTP header cache keyed by list, status and strictest check")
+           (expect-closed fd)
+           (let ((fd2 (connect p)))
+             (send-wire fd2 (cat "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n" "GET /bad HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+             (expect-wire fd2 (cat ok-json (response 500 "Internal Server Error" nil nil)) "HTTP invalid list after cache hit")
+             (expect-closed fd2))
+           (let ((fd3 (connect p)))
+             (send-wire fd3 (cat "GET /bare-empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                              "GET /bare-empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                              "GET /bare-bytes HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+             (expect-wire fd3 (cat (bare-response) (bare-response) (response 500 "Internal Server Error" nil nil))
+               "HTTP list cached without Content-Type is rechecked for a non-empty body")
+             (expect-closed fd3))
+           (srv/web-server-stop server))))))
+
+  ;; Non-final and out-of-range statuses probed by the W5-S1 regression.
+  (def- bad-statuses () -> (list i64)
+    (list 100 101 0 -1 600 1000))
+
+  ;; Reply with the status named by the path, reusing one (eq) header list so a cached prefix could be hit.
+  (def- status-http ((json (list (pair str str))) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (let* ((path (wt/webreq-path req))
+           (st (cond
+                 ((equal path "/s100") 100) ((equal path "/s101") 101) ((equal path "/s0") 0)
+                 ((equal path "/s-1") -1) ((equal path "/s600") 600) ((equal path "/s1000") 1000)
+                 (t 200))))
+      (wt/make-webresp st json nil (wt/RespBytes "{}") nil)))
+
+  ;; Each bad status must get a 500 and close, both on a cold cache and right after the same list was cached as 200,
+  ;; and the standalone serializer must reject it too.
+  (def- test-status-cases ((p i64) (sts (list i64)) (ok-json str)) -> bool (!io !fs-ro)
+    (if (null sts)
+      t
+      (let* ((st (car sts))
+             (req (cat "GET /s" (str st) " HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+             (fd (connect p)))
+        (send-wire fd (cat req "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        (expect-wire fd (response 500 "Internal Server Error" nil nil) (cat "HTTP status " (str st) " rejected cold"))
+        (expect-closed fd)
+        (let ((fd2 (connect p)))
+          (send-wire fd2 (cat "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n" req "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+          (expect-wire fd2 (cat ok-json (response 500 "Internal Server Error" nil nil))
+            (cat "HTTP status " (str st) " rejected after cache hit"))
+          (expect-closed fd2))
+        (check (cat "serializer rejects status " (str st))
+          (match (srv/web-serialize-h1-response (wt/make-webresp st nil nil (wt/RespEmpty) nil) nil t)
+            ((res/Err _) t)
+            ((res/Ok _) nil)))
+        (test-status-cases p (cdr sts) ok-json))))
+
+  ;; W5-S1: handler statuses outside 200..599 are never serialized or cached; they fail closed with 500.
+  (def test-http-bad-status () -> bool (!io !fs-ro !actors)
+    (let ((json (list (cons "content-type" "application/json; charset=utf-8") (cons "x-frame-options" "DENY"))))
+      (match (srv/web-server-start 0 (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (status-http json req env)))
+        ((res/Err e) (error e))
+        ((res/Ok server)
+         (let ((ok (test-status-cases (srv/web-server-port server) (bad-statuses)
+                     (cached-response "HTTP/1.1 200 OK" "application/json; charset=utf-8" "{}"))))
+           (srv/web-server-stop server)
+           ok)))))
+)

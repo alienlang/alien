@@ -1,0 +1,55 @@
+;;; perf_http_alnr regression helpers: wire.
+
+(module perf_http_alnr_mods.wire
+  (export check connect send-wire expect-wire expect-closed doubled response ka-get)
+  (import acr_net :as net)
+  (import web.types :as wt)
+
+  ;; Fail with the name of the violated wire contract.
+  (def check ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Open a loopback client with a bounded connect timeout.
+  (def connect ((port i64)) -> i64 !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (if (null fd) (error "connect failed") fd)))
+
+  ;; Each pipeline starts with a single complete socket write.
+  (def send-wire ((fd i64) (wire str)) -> bool !io
+    (let ((n (net/acr-tcp-write-opt fd wire 2000)))
+      (check "write complete" (and (not (null n)) (fx= n (len wire))))))
+
+  ;; Read precisely one expected prefix regardless of response-side TCP segmentation.
+  (def- read-exact ((fd i64) (n i64) (acc str)) -> str !io
+    (if (fx= n 0)
+      acc
+      (let ((s (net/acr-tcp-read-opt fd n 2000)))
+        (if (or (null s) (fx= (len s) 0))
+          (error "premature response EOF or timeout")
+          (read-exact fd (fx- n (len s)) (cat acc s))))))
+
+  ;; Check the complete ordered response bytes, not just the first status line.
+  (def expect-wire ((fd i64) (wire str) (label str)) -> bool !io
+    (check label (equal wire (read-exact fd (len wire) ""))))
+
+  ;; Require real EOF, not just a stalled socket after a terminal request.
+  (def expect-closed ((fd i64)) -> bool !io
+    (let ((s (net/acr-tcp-read-opt fd 1 2000)))
+      (net/acr-tcp-close fd)
+      (check "closed without extra response" (equal s ""))))
+
+  ;; Build a large response body without a large fixture literal.
+  (def doubled ((s str) (left i64)) -> str
+    (if (fx= left 0) s (doubled (cat s s) (fx- left 1))))
+
+  ;; Independently specify fixed wire framing for the plain-text test responses.
+  (def response ((status i64) (body str) (ka bool) (head bool)) -> str
+    (cat "HTTP/1.1 " (str status) " " (wt/http-status-reason status) "\r\n"
+      "content-type: text/plain; charset=utf-8\r\nx-content-type-options: nosniff\r\ncontent-length: "
+      (str (len body)) (if ka "\r\nconnection: keep-alive\r\n\r\n" "\r\nconnection: close\r\n\r\n")
+      (if head "" body)))
+
+  ;; Request for path on the minimal Host + keep-alive fast path.
+  (def ka-get ((path str) (host str)) -> str
+    (cat "GET " path " HTTP/1.1\r\nHost: " host "\r\nConnection: keep-alive\r\n\r\n"))
+)

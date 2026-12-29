@@ -1,0 +1,72 @@
+;;; w7_cache_ratelimit_acr regression helpers: purge.
+
+(module w7_cache_ratelimit_acr_mods.purge
+  (export put-many test-cache-4shard-purge-and-faults)
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.cache_core :as cc)
+  (import web.cache :as wc)
+  (import w7_cache_ratelimit_acr_mods.common :only (chk sleep-ms salt32))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. 4-Shard Purge Fan-Out, Dead Shard Partial Purge & Killed Gate
+  ;; ---------------------------------------------------------------------------
+
+  ;; Insert 20 keys in namespace ns across all 4 shards so every shard holds multiple entries.
+  (def put-many ((h wc/CacheHandle) (ns str) (i i64) (n i64)) -> bool (!io !actors !try)
+    (if (fx>= i n)
+      t
+      (let ((r (wc/cache-put! h (cc/make-cachekey "ten" ns (cat "key-" (str i))) (cat "val-" (str i)) 60000 nil)))
+        (and (match r ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil))
+             (put-many h ns (fx+ i 1) n)))))
+
+  ;; Check that every key belonging to a live shard (shard != dead-sid) misses after purge.
+  (def- verify-live-shards-purged ((h wc/CacheHandle) (ns str) (dead-sid i64) (i i64) (n i64)) -> bool (!io !actors !try)
+    (if (fx>= i n)
+      t
+      (let* ((k (cc/make-cachekey "ten" ns (cat "key-" (str i))))
+             (sid (wc/cache-handle-shard-of h (cc/cache-key-encode k))))
+        (if (fx= sid dead-sid)
+          (verify-live-shards-purged h ns dead-sid (fx+ i 1) n)
+          (match (wc/cache-get! h k)
+            ((wc/CacheGetMiss) (verify-live-shards-purged h ns dead-sid (fx+ i 1) n))
+            (_ nil))))))
+
+  ;; Verify 4-shard put/get/del/purge, 1 dead shard partial purge, and killed gate fail-closed.
+  (def test-cache-4shard-purge-and-faults () -> bool (!io !actors !fs-ro !try)
+    (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+           (sh (wc/make-cacheshellcfg 4 200 131072 nil 1000 512))
+           (h (match (wc/cache-start cfg sh 4 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+           (ok-p1 (put-many h "nsA" 0 24))
+           (ok-p2 (put-many h "nsB" 0 12))
+           (k0 (cc/make-cachekey "ten" "nsA" "key-0"))
+           (kb0 (cc/make-cachekey "ten" "nsB" "key-0"))
+           (h0 (wc/cache-get! h k0))
+           (d0 (wc/cache-del! h k0))
+           (m0 (wc/cache-get! h k0))
+           (pg1 (wc/cache-purge! h "ten" "nsA"))
+           (hb0 (wc/cache-get! h kb0))
+           ;; Re-populate nsA, then kill shard 1, wait briefly for supervisor GateDown, purge nsA!
+           (ok-p3 (put-many h "nsA" 0 24))
+           (_k1 (wc/cache-test-kill-shard! h 1))
+           (_sl (sleep-ms 40))
+           (pg-dead (wc/cache-purge! h "ten" "nsA"))
+           (live-purged (verify-live-shards-purged h "nsA" 1 0 24))
+           ;; Kill gate -> immediate Unavailable
+           (_kg (wc/cache-test-kill-gate! h))
+           (_sl2 (sleep-ms 20))
+           (g-dead (wc/cache-get! h kb0))
+           (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))))
+      (and (chk "4sh-put-a" ok-p1)
+           (chk "4sh-put-b" ok-p2)
+           (chk "4sh-hit0" (match h0 ((wc/CacheGetHit v) (equal v "val-0")) (_ nil)))
+           (chk "4sh-del0" (match d0 ((wc/CacheWriteDone) t) (_ nil)))
+           (chk "4sh-miss0" (match m0 ((wc/CacheGetMiss) t) (_ nil)))
+           (chk "4sh-purge-done" (match pg1 ((wc/CacheWriteDone) t) (_ nil)))
+           (chk "4sh-nsb-untouched" (match hb0 ((wc/CacheGetHit v) (equal v "val-0")) (_ nil)))
+           (chk "4sh-repop" ok-p3)
+           (chk "4sh-purge-1dead-unavail" (match pg-dead ((wc/CacheWriteUnavailable) t) (_ nil)))
+           (chk "4sh-3live-still-purged" live-purged)
+           (chk "gate-killed-unavail" (match g-dead ((wc/CacheUnavailable) t) (_ nil)))
+           (chk "4sh-stopped" stopped))))
+)
