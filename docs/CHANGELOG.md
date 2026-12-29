@@ -80,6 +80,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   so programs with no other static quotes don't carry the lazy quote unpacker or its cells.
 - **AArch64 stack objects can use `x6` and `x7`:** A `local-buf`, slot address or pointer table may now be the seventh or eighth integer argument of a C call, a callback or a local leaf on AArch64, so audio calls that take their buffer last need no wrapper. The compiler had used the six-register SysV limit on every target, even though the backend and the IR verifier already handled all eight AAPCS64 registers. Scalars past the registers still go on the stack, and x86-64 and Wasm32 keep their previous limits.
 - **Shared UDP sockets keep every reader:** On the epoll backend, the UDP receives now sample the socket readiness epoch before trying the kernel, much as TCP accept already did. A reader that was still on its way to the reactor when a peer consumed the edge retries instead of timing out with its datagram queued.
+- **Cached ELFs match the direct runtime diets:** The XAOA linker now applies every link-time runtime diet that direct
+  `-O2` applies and that live relocations can prove, including the no-arena slab set, R1 handle scanners, closure arity
+  diagnostic, and the `--` argument builder. On the `sjson` + `crypto` fixture, the `--stdlib-cache` ELF goes from 3.4% larger
+  than direct to 0.49% larger (2.9% smaller in absolute terms), and `json_web` stays 4.1% smaller than direct. New
+  witnesses keep the full paths honest for `with-arena` escapes, FFI handles, indirect closure calls, and dynamic
+  interning, and pin cross-unit symbol identity under the deduping interner.
 - **Touch layout ABI:** Native packages include the compiler-emitted Typed Alien-S layout header. The layout audit compares emitted record sizes, field offsets and widths against the C hosts, and the compatibility header retains the narrow C ABI and the Wasm build pins.
 
 - Fixed shard moves of the `ALNR` cluster that lost acknowledged writes or left two owners. A coordinator that got no reply to
