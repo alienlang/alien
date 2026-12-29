@@ -1,0 +1,515 @@
+#!/usr/bin/env alien-run
+;;; tests/mvc/constant_time/mvc_session_auth_ct_test.aln -- checks how lib/mvc/session.aln, lib/mvc/auth_flows.aln and
+;;; lib/mvc/auth_oidc.aln compare, scan and encode session IDs, CSRF tokens, OIDC state, authorization codes, PKCE
+;;; verifiers, client secrets, passkey user handles and binding tags.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/mvc/constant_time/mvc_session_auth_ct_test.aln
+;;; 1. Static: alien-ir-verify --ct-check for x86-64 and AArch64 at -O1 and -O2, on the imported modules mvc.session and
+;;; mvc.auth_oidc. mvc.auth_flows is too large for the verifier's dump, so sid-match-p and the four conditions that compare
+;;; secrets are taken from its parsed text into the module flows_cut, with the shipped types.
+;;; - shipped: the modules as they are.
+;;; - closed: mvc.auth_oidc with sec-public replaced. The stand-in stores its argument and returns a zero that the
+;;; compiler cannot fold, so all code that computes an encoded size, and all code after it, is checked. That includes the
+;;; functions that put the encoded code and verifier into a request, with public stand-ins for the encoding of the redirect
+;;; URI and the client ID. In grant-body the cat of three texts is written as two cats of two, which the checker can follow.
+;;; - arms: oidc-token-request, once for each kind of client authentication, with the match on that kind replaced by its
+;;; arm. The client secret is a parameter of its own there and is secret like the code and the verifier. form-body-secret,
+;;; checked above, and oidc-basic-auth, which is in secret_text_ct_test.aln, have stand-ins that take all their arguments.
+;;; Only level A models these copies, so no machine code of oidc-token-request itself is checked.
+;;; - leak0 and leak1: copies with a leak in every checked function, each of which must be reported at every checked level,
+;;; in the function that has the leak and with the class of that leak. leak2: the same for the client secret in the arms.
+;;; A report must have the expected lines in the expected order and nothing else; tests of that reader come first.
+;;; 2. Source: oidc-token-request and grant-body hand the code and the verifier only to checked functions and to len, and
+;;; oidc-token-request reads the client secret of the provider only in that match.
+;;; 3. Results: session_auth_sweep.aln, at -O1 and -O2 on both targets, with the shipped comparisons and with opposite ones
+;;; of the same length rule. The x86-64 runs also limit the cost of the longest request that a client can cause. AArch64
+;;; programs run under qemu-aarch64; without it only those runs are left out, with a [SKIP] line and
+;;; MVC_SESSION_AUTH_CT_PASSED-WITH-SKIPS at the end. A missing or unsafe tool of build/ is a failure.
+;;; Not checked: other modules, such as pkce-verifier-valid-p of lib/web/auth.aln, which reads a new verifier at the start
+;;; of a login, the parsers of requests and of JSON, and the functions between a request and the checked ones. Comparisons
+;;; that act on a verdict in mvc.session and mvc.auth_flows are in ../mvc_auth_session_ct_test.aln.
+;;; Scope: the static check reads compiler dumps at -O1 and -O2, some of them of copies. -Os is not covered, lengths and
+;;; verdicts are public, and a pass is no guarantee about timing.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Replacement in a source: (index into sources, from, to).
+(type edit (tuple i64 str str))
+;; A checked function: (name with its module, secret parameters, how the report lists them).
+(type spec (tuple str str str))
+;; A leak: (edit, checked function that must fail, function that the violations must name, their class).
+(type leak (tuple edit str str str))
+;; An expected line, and for a row that fails: (line, levels that need evidence, function, class).
+(type row (tuple str str str str))
+
+;; f applied to each element of xs.
+(def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a))) -> (list b) (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; == 1. Reader of a report ==
+
+;; Lines of x without surrounding space, empty ones left out.
+(def- trimmed ((xs (list str))) -> (list str)
+  (if (null xs) nil
+    (let ((l (s/trim (car xs))) (more (trimmed (cdr xs)))) (if (equal l "") more (cons l more)))))
+(def- lines-of ((x str)) -> (list str) (trimmed (s/split-lines x)))
+
+;; True iff x is all of parts in order with some text between each two, which has no ": " and no space at an end.
+(def- fits-p ((x str) (parts (list str))) -> bool
+  (let ((p (car parts)) (more (cdr parts)))
+    (cond ((not (s/starts-with x p)) nil)
+          ((null more) (fx= (len x) (len p)))
+          (t (let* ((y (sub x (len p) (len x))) (k (if (null (cdr more)) (fx- (len y) (len (car more))) (string-find y (car more) 0))))
+               (and (fx> k 0) (let ((gap (sub y 0 k))) (and (fx< (string-find gap ": " 0) 0) (equal gap (s/trim gap))))
+                    (fits-p (sub y k (len y)) more)))))))
+
+;; The end of a violation line for a leak of this class, as parts for fits-p.
+(def- reason ((level str) (class str)) -> (list str)
+  (let ((a (equal level "A")))
+    (cond ((equal class "secret branch") (if a (list ": secret branch condition (br " ")") (list "): " " (secret branch)")))
+          ((equal class "secret memory index")
+           (list (if a ": secret index in l.loadx (secret table lookup)" "): secret index register in memory operand (secret table lookup)")))
+          ((equal class "secret alloc length") (list (if a ": secret capacity passed to rt_b_strbuf_new" "): secret capacity passed to rt_b_strbuf_new")))
+          ((equal class "unaudited call")
+           (if a (list ": call to non-CT-summarized function " " with secret input") (list "): call to unaudited runtime helper " " (fail closed)")))
+          (t (error (cat "mvc_session_auth_ct_test: unknown class " class))))))
+
+;; True iff ln is a whole violation line at this level for a leak of this class in the function site, or in its part that the
+;; compiler has split off.
+(def- evidence-p ((ln str) (level str) (site str) (class str)) -> bool
+  (let* ((head (cat "violation: [" level "] " site)) (place (if (equal level "A") ": block " " (")) (why (reason level class))
+         (tail (if (equal level "A") why (cons "): inst " (cons " (" why)))))
+    (or (fits-p ln (cons (cat head place) tail)) (fits-p ln (cons (cat head "__") (cons place tail))))))
+
+;; What is wrong with the report xs, or nil: its lines must be exactly those of want, in order. Only a row that fails is
+;; followed by violations, each with its class; need has the levels at which its leak still has to show.
+(def- report-fault ((xs (list str)) (want (list row)) (need str) (site str) (class str)) -> (? str)
+  (cond
+    ((and (not (null xs)) (not (equal class "")) (s/starts-with (car xs) "violation: ["))
+     (let ((c (if (null (cdr xs)) "" (car (cdr xs)))) (level (sub (cat (car xs) "  ") 12 13)))
+       (cond ((not (s/starts-with c "class: ")) (cat "no class below: " (car xs)))
+             ((and (s/starts-with c (cat "class: " class "; hint: ")) (member level '("A" "B")) (evidence-p (car xs) level site class))
+              (report-fault (cdr (cdr xs)) want (s/replace-all need level "") site class))
+             (t (report-fault (cdr (cdr xs)) want need site class)))))
+    ((not (equal need "")) (cat "no " class " in " site " at level " need))
+    ((null want) (if (null xs) nil (cat "unexpected line: " (car xs))))
+    ((null xs) (cat "missing line: " (at (car want) 0)))
+    ((not (equal (car xs) (at (car want) 0))) (cat "expected: " (at (car want) 0) "\nfound: " (car xs)))
+    (t (report-fault (cdr xs) (cdr want) (at (car want) 1) (at (car want) 2) (at (car want) 3)))))
+
+;; The one leak for the checked function name.
+(def- leak-for ((xs (list leak)) (name str)) -> leak
+  (cond ((null xs) (error (cat "mvc_session_auth_ct_test: no leak for " name))) ((equal (at (car xs) 1) name) (car xs)) (t (leak-for (cdr xs) name))))
+
+;; Lines of a report on specs for arch at the levels "AB" or "A": a row for each check at -O1, then at -O2, and the summary.
+;; Without leaks all rows pass, and with them all fail.
+(def- report-rows ((specs (list spec)) (arch str) (levels str) (opt str) (leaks (list leak))) -> (list row)
+  (map-list (lambda ((x spec)) -> row
+              (let* ((pass (null leaks)) (v (if pass "pass" "fail"))
+                     (ln (cat "CT-CHECK " (if pass "PASS" "FAIL") " [" (if (equal arch "aarch64") "a64-" "") opt "] " (at x 0) ":" (at x 1) " levelA=" v
+                              " levelB=" (if (equal levels "A") "skipped" v) " isa=" arch " opt=-" opt " fn=" (at x 0) " secret=" (at x 2))))
+                (if pass (vec ln "" "" "") (let ((k (leak-for leaks (at x 0)))) (vec ln levels (at k 2) (at k 3))))))
+    specs))
+(def- full-report ((specs (list spec)) (arch str) (levels str) (leaks (list leak))) -> (list row)
+  (let ((n (str (fx* 2 (length specs)))))
+    (append (report-rows specs arch levels "O1" leaks)
+      (append (report-rows specs arch levels "O2" leaks)
+        (list (vec (cat "CT-CHECK SUMMARY " (if (null leaks) (cat "PASS: " n) "FAIL: 0") " of " n " checks passed, " (if (null leaks) "0" n) " failed (isa=" arch
+                        ", -O1 and -O2, Level A AIR-L" (if (equal levels "A") "" " + Level B post-RA MIR") ")") "" "" ""))))))
+
+;; Violations in m/f, one of each class at each level: (level, class, line).
+(def- samples () -> (list (tuple str str str))
+  (list (vec "A" "secret branch" "violation: [A] m/f: block entry: secret branch condition (br c0)")
+        (vec "B" "secret branch" "violation: [B] m/f (xfn_1): inst 3 (cbz 0 9): cbz on secret register x0 (secret branch)")
+        (vec "A" "secret memory index" "violation: [A] m/f__pwf: block lb_1: secret index in l.loadx (secret table lookup)")
+        (vec "B" "secret memory index" "violation: [B] m/f__pwf (xfn_1): inst 3 (ldr-rb 1 2 3 0): secret index register in memory operand (secret table lookup)")
+        (vec "A" "secret alloc length" "violation: [A] m/f: block lb_1: secret capacity passed to rt_b_strbuf_new")
+        (vec "B" "secret alloc length" "violation: [B] m/f (xfn_1): inst 3 (bl \"rt_b_strbuf_new\"): secret capacity passed to rt_b_strbuf_new")
+        (vec "A" "unaudited call" "violation: [A] m/f: block entry: call to non-CT-summarized function rt_b_equal with secret input")
+        (vec "B" "unaudited call" "violation: [B] m/f (xfn_1): inst 3 (bl \"rt_b_equal\"): call to unaudited runtime helper rt_b_equal (fail closed)")))
+
+;; Lines that evidence-p gets wrong: it must accept each of xs whole, and none that is cut off after its first k bytes.
+(def- cut-faults ((xs (list (tuple str str str))) (k i64)) -> (list str)
+  (if (null xs) nil
+    (let* ((x (car xs)) (ln (at x 2)) (n (len ln)) (cut (sub ln 0 k)) (more (if (fx= k n) (cut-faults (cdr xs) 0) (cut-faults xs (fx+ k 1)))))
+      (if (eq (evidence-p cut (at x 0) "m/f" (at x 1)) (fx= k n)) more (cons (cat "evidence: " cut) more)))))
+
+;; Reports that the reader gets wrong, one per line: it must accept only those with t.
+(def- reader-faults () -> (list str)
+  (let* ((specs (list (vec "m/f" "0s" "#0:str") (vec "m/g" "1s" "#1:str"))) (good (full-report specs "x86-64" "AB" nil))
+         (leaks (list (vec (vec 0 "" "") "m/f" "m/f" "secret branch") (vec (vec 0 "" "") "m/g" "m/h" "unaudited call")))
+         (bad (full-report specs "x86-64" "AB" leaks)) (g (map-list (lambda ((x row)) -> str (at x 0)) good)) (b (map-list (lambda ((x row)) -> str (at x 0)) bad))
+         (a (nth 0 g)) (more (cdr (cdr g))) (br "class: secret branch; hint: h") (ca "class: unaudited call; hint: h")
+         (fa (at (nth 0 (samples)) 2)) (fb (at (nth 1 (samples)) 2)) (ha (s/replace-all (at (nth 6 (samples)) 2) "m/f" "m/h")) (hb (s/replace-all (at (nth 7 (samples)) 2) "m/f" "m/h"))
+         (one (lambda ((name str) (ok bool) (xs (list str)) (want (list row))) -> (list str)
+                (if (eq (null (report-fault (lines-of (string-join xs "\n")) want "" "" "")) ok) nil (list name))))
+         ;; The report of leaks with these lines below its first row.
+         (below (lambda ((name str) (ok bool) (xs (list str))) -> (list str)
+                  (funcall one name ok (append (cons (nth 0 b) xs) (append (list (nth 1 b) ha ca hb ca (nth 2 b) fa br fb br) (list (nth 3 b) ha ca hb ca (nth 4 b)))) bad))))
+    (->> (append (funcall one "a good report" t (cons (cat "  " a "  ") (cons "" (cdr g))) good) (funcall below "a report of leaks" t (list fa br fb br)))
+         (append (funcall below "a leak with violations elsewhere" t (list ha ca fa br hb ca fb br "violation: [B] xfn_9: x" "class: unmodeled")))
+         (append (funcall below "a leak in a split function" t (list (s/replace-all fa "m/f" "m/f__pwf") br (s/replace-all fb "m/f" "m/f__pwf") br)))
+         (append (funcall below "a level A line cut off after the function" nil (list "violation: [A] m/f (" br fb br)))
+         (append (funcall below "a level B line cut off after the function" nil (list fa br "violation: [B] m/f (" br)))
+         (append (funcall below "a level A line without a text" nil (list "violation: [A] m/f: " br fb br)))
+         (append (funcall below "a level B line without a text" nil (list fa br "violation: [B] m/f (xfn_1): " br)))
+         (append (funcall below "a level A line with another text" nil (list "violation: [A] m/f: block entry: x" br fb br)))
+         (append (funcall below "a level A line without a block" nil (list "violation: [A] m/f: block : secret branch condition (br c0)" br fb br)))
+         (append (funcall below "a level A line with a blank block" nil (list "violation: [A] m/f: block  : secret branch condition (br c0)" br fb br)))
+         (append (funcall below "a level A line with two texts" nil (list "violation: [A] m/f: block entry: x: secret branch condition (br c0)" br fb br)))
+         (append (funcall below "a class line cut off" nil (list fa br fb "class: secret branch")))
+         (append (funcall below "no violation" nil nil))
+         (append (funcall below "level A only" nil (list fa br)))
+         (append (funcall below "level B only" nil (list fb br)))
+         (append (funcall below "level A twice" nil (list fa br fa br)))
+         (append (funcall below "another function at level A" nil (list ha br fb br)))
+         (append (funcall below "another function at level B" nil (list fa br hb br)))
+         (append (funcall below "a function with a longer name" nil (list (s/replace-all fa "m/f" "m/f2") br fb br)))
+         (append (funcall below "the function named in the text only" nil (list fa br (s/replace-all fb "m/f" "xfn_1: m/f") br)))
+         (append (funcall below "another class at level A" nil (list fa ca fb br)))
+         (append (funcall below "another class at level B" nil (list fa br fb ca)))
+         (append (funcall below "a class with a longer name" nil (list fa br fb "class: secret branches; hint: h")))
+         (append (funcall below "no class" nil (list fa br fb br fa)))
+         (append (funcall below "a class alone" nil (list br fa br fb br)))
+         (append (funcall below "level B passed" nil (list fa br fb br (s/replace-all (nth 0 b) "levelB=fail" "levelB=pass"))))
+         (append (funcall one "a leak that shows below the other row" nil (list (nth 0 b) ha ca hb ca (nth 1 b) fa br fb br (nth 2 b) fa br fb br (nth 3 b) ha ca hb ca (nth 4 b)) bad))
+         (append (funcall one "an empty report" nil nil good))
+         (append (funcall one "a repeated row" nil (cons a g) good))
+         (append (funcall one "a row in place of another" nil (cons a (cons a more)) good))
+         (append (funcall one "rows in another order" nil (cons (nth 1 g) (cons a more)) good))
+         (append (funcall one "a missing row" nil (cdr g) good))
+         (append (funcall one "a missing summary" nil (list a (nth 1 g) (nth 2 g) (nth 3 g)) good))
+         (append (funcall one "a row of another function" nil (cons (s/replace-all a "m/f" "m/h") g) good))
+         (append (funcall one "a row of another target" nil (cons (s/replace-all a "x86-64" "aarch64") (cdr g)) good))
+         (append (funcall one "a row without level B" nil (cons (s/replace-all a "levelB=pass" "levelB=skipped") (cdr g)) good))
+         (append (funcall one "a violation in a passed row" nil (cons a (cons fa (cons br (cdr g)))) good))
+         (append (funcall one "text before a row" nil (cons (cat "x " a) (cdr g)) good))
+         (append (funcall one "text after a row" nil (cons (cat a " x") (cdr g)) good))
+         (append (funcall one "a line after the summary" nil (append g (list "done")) good))
+         (append (funcall one "a second summary" nil (append g (list (nth 4 g))) good))
+         (append (funcall one "a failed row" nil (cons (nth 0 b) (cons fa (cons br (cdr g)))) good))
+         (append (funcall one "a passed row among leaks" nil (append (list a (nth 1 b) ha ca hb ca) (list (nth 2 b) fa br fb br (nth 3 b) ha ca hb ca (nth 4 b))) bad)))))
+
+;; == 2. Text of the shipped modules ==
+
+(def- sources () -> (list str) (list "lib/mvc/auth_oidc.aln" "lib/mvc/session.aln" "lib/mvc/auth_flows.aln"))
+
+;; src with the one occurrence of from replaced by to; raises when it is missing or repeated.
+(def- swap-once ((src str) (from str) (to str)) -> str
+  (let ((k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+      (error (cat "mvc_session_auth_ct_test: text missing or repeated: " from))
+      (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+;; Source k with the edits that belong to it.
+(def- source-with ((k i64) (xs (list edit))) -> str !fs-ro
+  (if (null xs) (read-file (nth k (sources)))
+    (let ((src (source-with k (cdr xs)))) (if (fx= (at (car xs) 0) k) (swap-once src (at (car xs) 1) (at (car xs) 2)) src))))
+
+;; Forms of the only module of src.
+(def- forms-of ((src str)) -> any
+  (let* ((r (try-parse-lisp src)) (fs (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (and (pairp fs) (null (cdr fs)) (pairp (car fs)) (eq (car (car fs)) 'module)) (cdr (cdr (car fs)))
+      (error "mvc_session_auth_ct_test: a source is not one module"))))
+
+;; Definitions of name among the forms fs, before acc.
+(def- defs-of ((fs any) (name sym) (acc any)) -> any
+  (if (not (pairp fs)) acc
+    (let ((f (car fs)))
+      (defs-of (cdr fs) name (if (and (pairp f) (member (car f) '(def def- struct)) (eq (car (cdr f)) name)) (cons f acc) acc)))))
+
+;; The one element of xs, or an error that names what.
+(def- only ((xs any) (what str)) -> any
+  (if (and (pairp xs) (null (cdr xs))) (car xs) (error (cat "mvc_session_auth_ct_test: not exactly one " what))))
+(def- def-of ((fs any) (name sym)) -> any (only (defs-of fs name nil) (cat "definition of " (str name))))
+
+;; Last element of a definition: its body.
+(def- body-of ((x any)) -> any (if (null (cdr x)) (car x) (body-of (cdr x))))
+
+;; True iff symbol a occurs in x.
+(def- holds-p ((x any) (a sym)) -> bool (if (pairp x) (or (holds-p (car x) a) (holds-p (cdr x) a)) (eq x a)))
+
+;; Conditions of the ifs in x that hold both a and b, before acc.
+(def- tests-with ((x any) (a sym) (b sym) (acc any)) -> any
+  (if (not (pairp x)) acc
+    (let ((more (tests-with (car x) a b (tests-with (cdr x) a b acc))))
+      (if (and (eq (car x) 'if) (pairp (cdr x)) (holds-p (car (cdr x)) a) (holds-p (car (cdr x)) b)) (cons (car (cdr x)) more) more))))
+
+;; Arguments of the outermost ors in x that hold both a and b, before acc.
+(def- choices-with ((x any) (a sym) (b sym) (acc any)) -> any
+  (cond ((not (pairp x)) acc)
+        ((eq (car x) 'or) (holding (cdr x) a b acc))
+        (t (choices-with (car x) a b (choices-with (cdr x) a b acc)))))
+(def- holding ((xs any) (a sym) (b sym) (acc any)) -> any
+  (if (not (pairp xs)) acc (holding (cdr xs) a b (if (and (holds-p (car xs) a) (holds-p (car xs) b)) (cons (car xs) acc) acc))))
+
+;; Condition of the if that is the whole body of name.
+(def- first-test ((fs any) (name sym)) -> str
+  (let ((b (body-of (def-of fs name)))) (if (and (pairp b) (eq (car b) 'if)) (format-sexp (car (cdr b))) (error (cat "mvc_session_auth_ct_test: no condition in " (str name))))))
+
+;; Module flows_cut from the text of mvc.auth_flows.
+(def- flows-cut ((src str)) -> str
+  (let* ((fs (forms-of src)) (marker (body-of (def-of fs 'sealed-marker))))
+    (cat "(module flows_cut\n  (export sid-match-p login-refused enroll-refused handle-refused tag-refused marker-for PasskeyLogin make-passkeylogin\n"
+         "          make-verifiedpasskey TotpBatchA make-totpbatcha)\n  (import crypto :as crypto)\n  (import ct :as ct)\n  (import mvc.auth_core :as ac)\n  (import mvc.auth_mfa_core :as mf)\n"
+         "  (import mvc.auth_oidc :as ao)\n  (import mvc.types :as mvc)\n  (import web.types :as wt)\n"
+         (string-join (map-list (lambda ((name sym)) -> str (cat "  " (format-sexp (def-of fs name)) "\n")) '(sdata uid-of sid-of now-of sid-match-p verifiedpasskey passkeylogin totpbatcha)) "")
+         "  (def login-refused ((ctx mvc/MvcCtx) (p PasskeyLogin)) -> bool " (first-test fs 'auth-passkey-login-use) ")\n"
+         "  (def enroll-refused ((ctx mvc/MvcCtx) (ba TotpBatchA)) -> bool " (first-test fs 'auth-totp-enroll-finish) ")\n"
+         "  (def handle-refused ((uh (? str)) (u mf/UserRow)) -> bool "
+         (format-sexp (only (tests-with (def-of fs 'assert-verify) 'uh 'mf/userrow-handle nil) "comparison of a user handle")) ")\n"
+         "  (def tag-refused ((m mf/ChalObs) (fl ao/OidcFlow)) -> bool "
+         (format-sexp (only (choices-with marker 'mf/chalobs-bind 'ao/oidcflow-stepup-tag nil) "comparison of a binding tag")) ")\n"
+         "  (def marker-for ((ctx mvc/MvcCtx) (fl ao/OidcFlow) (m (? mf/ChalObs))) -> (? mf/ChalObs)\n    "
+         (if (eq (car marker) 'let) (format-sexp (body-of marker)) (error "mvc_session_auth_ct_test: sealed-marker has another form")) "))\n")))
+
+;; Calls in x that have the symbol a as an argument, before acc.
+(def- calls-with ((x any) (a sym) (acc (list str))) -> (list str)
+  (if (not (pairp x)) acc
+    (let ((more (calls-with (car x) a (calls-with (cdr x) a acc)))) (if (and (pairp (car x)) (member a (cdr (car x)))) (cons (format-sexp (car x)) more) more))))
+
+;; Uses of the code and of the verifier in the functions that only pass them on, and of the provider, which holds the client
+;; secret, in oidc-token-request, which differ from the expected ones.
+(def- use-faults ((src str)) -> (list str)
+  (let* ((fs (forms-of src))
+         (one (lambda ((name sym) (a sym) (want (list str))) -> (list str)
+                (let ((got (calls-with (list (body-of (def-of fs name))) a nil))) (if (equal got want) nil (list (cat (str name) ": " (string-join got " "))))))))
+    (append (funcall one 'oidc-token-request 'code (list "(len code)" "(len code)" "(grant-body c code verifier nil)" "(grant-body c code verifier t)" "(grant-body c code verifier t)"))
+      (append (funcall one 'oidc-token-request 'verifier
+                (list "(verifier-ok-p verifier)" "(grant-body c code verifier nil)" "(grant-body c code verifier t)" "(grant-body c code verifier t)"))
+        (append (append (funcall one 'oidc-token-request 'p (list "(oidcprovider-client p)" "(oidcprovider-client-auth p)"))
+                 (funcall one 'grant-body 'code (list "(code-fields code verifier ru)"))) (funcall one 'grant-body 'verifier (list "(code-fields code verifier ru)")))))))
+
+;; == 3. Copies ==
+
+;; sec-public with an argument that stays secret: all its bits are stored, and the length of the text gives a zero. text-public
+;; stands for an encoder of public text, basic-stand-in for oidc-basic-auth and form-stand-in for form-body-secret. The last two
+;; keep the secret in their result.
+(def- closed-edits () -> (list edit)
+  (list (vec 0 "(def- sec-public ((x i64)) -> i64 x)"
+             (cat "(def- sec-public ((x i64)) -> i64 (fx- (len (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 12)"
+                  " (fxand x 1048575)) (fxand (fxshr x 20) 1048575)) (fxand (fxshr x 40) 2097151)))) 12))\n"
+                  "  (def- text-public ((s str)) -> (res/Result str str) (if (fx= (len s) 0) (res/Err \"e\") (res/Ok s)))\n"
+                  "  (def- basic-stand-in ((id str) (secret str)) -> (res/Result str str)\n"
+                  "    (if (or (fx= (len id) 0) (fx= (len secret) 0)) (res/Err \"e\") (res/Ok secret)))\n"
+                  "  (def- form-stand-in ((hs (list (pair str str))) (b str) (secret str)) -> (res/Result (pair (list (pair str str)) str) str)\n"
+                  "    (form-body (cons (cons \"s\" secret) hs) (res/Ok b)))"))
+        ;; The checker does not follow the general URI encoder, and models cat of two texts only.
+        (vec 0 "(uri/uri-query-encode (list (cons \"redirect_uri\" (oidc/oidcclientcfg-redirect-uri c))) 'form)" "(text-public (oidc/oidcclientcfg-redirect-uri c))")
+        (vec 0 "(uri/uri-query-encode (list (cons \"client_id\" (oidc/oidcclientcfg-client-id c))) 'form)" "(text-public (oidc/oidcclientcfg-client-id c))")
+        (vec 0 "(cat fs \"&\" id)" "(cat fs (cat \"&\" id))")))
+
+;; x with every part that equals from replaced by to.
+(def- put-for ((x any) (from any) (to any)) -> any
+  (cond ((equal x from) to) ((pairp x) (cons (put-for (car x) from to) (put-for (cdr x) from to))) (t x)))
+
+;; The forms in x whose first two parts are a and b, before acc.
+(def- forms-with ((x any) (a sym) (b any) (acc any)) -> any
+  (if (not (pairp x)) acc
+    (let ((more (forms-with (car x) a b (forms-with (cdr x) a b acc)))) (if (and (eq (car x) a) (pairp (cdr x)) (equal (car (cdr x)) b)) (cons x more) more))))
+
+;; let bindings of the names xs to the parameter client-secret.
+(def- secret-names ((xs any)) -> any (if (pairp xs) (cons (list (car xs) 'client-secret) (secret-names (cdr xs))) nil))
+
+;; Names of the copies of oidc-token-request, one for each kind of client authentication. The first two have a client secret.
+(def- arm-names () -> (list str) (list "arm-clientsecretbasic" "arm-clientsecretpost" "arm-clientpublic"))
+
+;; whole, which is oidc-token-request, with the arm of its match choice instead of that match. The client secret, which the match
+;; takes from the provider, is one more parameter, so that a check can treat it as secret and the rest of the provider as public.
+(def- arm-copy ((whole any) (choice any) (arm any)) -> str
+  (let* ((names (cdr (car arm))) (body (put-for (put-for (car (cdr arm)) 'oidc-basic-auth 'basic-stand-in) 'form-body-secret 'form-stand-in))
+         (params (nth 2 whole)) (one (put-for whole choice (list 'let (secret-names names) body)))
+         (copy (if (pairp names) (put-for one params (append params '((client-secret str)))) one)))
+    (cat "  " (swap-once (format-sexp copy) "oidc-token-request" (cat "arm-" (str (car (car arm))))) "\n")))
+
+;; src with those copies.
+(def- with-arms ((src str)) -> str
+  (let* ((whole (def-of (forms-of src) 'oidc-token-request)) (choice (only (forms-with whole 'match '(oidcprovider-client-auth p) nil) "match on the client authentication"))
+         (arms (cdr (cdr choice))) (next "  ;; Form fields of the code grant, with the client ID")
+         (copies (map-list (lambda ((arm any)) -> str (arm-copy whole choice arm)) arms)))
+    (if (not (equal (map-list (lambda ((arm any)) -> str (cat "arm-" (str (car (car arm))))) arms) (arm-names)))
+      (error "mvc_session_auth_ct_test: other kinds of client authentication")
+      (swap-once (swap-once src next (cat (string-join copies "") next)) "(export\n" (cat "(export " (string-join (arm-names) " ") "\n")))))
+
+;; A comparison that also tests byte k of both texts.
+(def- prefix ((a str) (b str) (k str) (call str)) -> str (cat "(and (fx= (len " a ") (len " b ")) (fx= (byte " a " " k ") (byte " b " " k ")) " call ")"))
+
+;; The text x copied to a buffer whose size depends on its byte k, and x itself after a branch on that byte.
+(def- sized ((x str) (k str)) -> str (cat "(strbuf-to-str (strbuf-push-str! (strbuf-new (byte " x " " k ")) " x "))"))
+(def- branched ((x str) (k str)) -> str (cat "(if (fx= (byte " x " " k ") 37) (sub " x " 0 40) " x ")"))
+;; A zero read from a table at an index that depends on byte k of x.
+(def- looked-up ((x str) (k str)) -> str (cat "(fx- (byte \"00\" (fxand (byte " x " " k ") 1)) 48)"))
+
+;; Leak in source k: to in place of from, in the checked function name itself.
+(def- own ((k i64) (name str) (class str) (from str) (to str)) -> leak (vec (vec k from to) name name class))
+
+;; Two sets of leaks, each with one for every checked function. Byte 35 of a request is the first one of the encoded code.
+(def- leaks0 () -> (list leak)
+  (list (own 0 "mvc.auth_oidc/sec-size" "secret branch" "(sec-size s (fx+ i 1) n form?" "(sec-size s (if (fx= c 0) n (fx+ i 1)) n form?")
+        (own 0 "mvc.auth_oidc/sec-word" "secret memory index" "(fx+ (fx+ v 48) (fxand (fxshr (fx- 9 v) 60) 7))" "(byte \"0123456789ABCDEF\" (fxand v 15))")
+        (own 0 "mvc.auth_oidc/sec-spread" "secret branch" "(if (fx< b 0) v (sec-spread" "(if (or (fx< b 0) (fx= (byte v 0) 0)) v (sec-spread")
+        (own 0 "mvc.auth_oidc/verifier-ok-p" "secret branch" "(fx<= n 128) " "(fx<= n 128) (not (fx= (byte v 0) 37)) ")
+        (own 0 "mvc.auth_oidc/basic-value" "secret branch" "(cat \"Basic \" (b64/base64-encode-ct" (cat "(cat " (branched "secret" "0") " (b64/base64-encode-ct"))
+        (vec (vec 0 "(if (fx< t d) 0 (sec-when" "(if (or (fx< t d) (fx= (byte v (fx* t 4)) 0)) 0 (sec-when") "mvc.auth_oidc/sec-encode" "mvc.auth_oidc/sec-shift" "secret branch")
+        (own 0 "mvc.auth_oidc/code-fields" "secret branch" "(or (null c) (null v))" "(or (null c) (null v) (fx= (byte c 0) 37))")
+        (own 0 "mvc.auth_oidc/grant-body" "secret branch" "(res/Ok (if id? (cat fs" (cat "(res/Ok (if (or id? (fx= (byte fs 35) 37)) (cat fs"))
+        (own 0 "mvc.auth_oidc/form-body" "secret branch" "((res/Ok b) (res/Ok (cons hs b)))" (cat "((res/Ok b) (res/Ok (cons hs " (branched "b" "35") ")))"))
+        (own 0 "mvc.auth_oidc/form-body-secret" "secret branch" "(if (null enc) (res/Err" "(if (or (null enc) (fx= (byte b 35) 37)) (res/Err")
+        (own 0 "mvc.auth_oidc/arm-clientsecretbasic" "secret branch" "(grant-body c code verifier nil)" (cat "(grant-body c " (branched "code" "0") " verifier nil)"))
+        (own 0 "mvc.auth_oidc/arm-clientsecretpost" "secret branch" "(form-body-secret (list ct) b s)" (cat "(form-body-secret (list ct) " (branched "b" "35") " s)"))
+        (own 0 "mvc.auth_oidc/arm-clientpublic" "secret branch" "(form-body (list ct) (grant-body c code verifier t))" (cat "(form-body (list ct) (grant-body c " (branched "code" "0") " verifier t))"))
+        (own 1 "mvc.session/sid-valid-p" "secret branch" "(b64/base64url-id16-ct? sid)" "(and (fx= (len sid) 22) (not (fx= (byte sid 0) 61)) (b64/base64url-id16-ct? sid))")
+        (own 1 "mvc.session/csrf-conflict-p" "unaudited call" "(not (ct/ct-eq header hidden))" "(not (equal header hidden))")
+        (own 1 "mvc.session/token-marks" "secret branch" "(token-marks s (fx+ i 1) " "(token-marks s (if (fx= b 44) (len s) (fx+ i 1)) ")
+        (own 1 "mvc.session/header-token-clean-p" "secret branch" "(fx>= (token-marks s i 0) 0)" "(and (fx> (byte s i) 32) (fx>= (token-marks s i 0) 0))")
+        (own 2 "flows_cut/sid-match-p" "unaudited call" "(ct/ct-eq (sid-of ctx) sid)" "(equal (sid-of ctx) sid)")
+        (own 2 "flows_cut/login-refused" "secret branch" "(sid-match-p ctx (passkeylogin-sid p))" "(and (fx> (byte (passkeylogin-sid p) 0) 65) (sid-match-p ctx (passkeylogin-sid p)))")
+        (own 2 "flows_cut/enroll-refused" "secret branch" "(sid-match-p ctx (totpbatcha-sid ba))" "(and (fx> (byte (totpbatcha-sid ba) 0) 65) (sid-match-p ctx (totpbatcha-sid ba)))")
+        (own 2 "flows_cut/handle-refused" "unaudited call" "(not (crypto/ct-eq uh (mf/userrow-handle u)))" "(not (equal uh (mf/userrow-handle u)))")
+        (own 2 "flows_cut/tag-refused" "unaudited call" "(not (crypto/ct-eq (mf/chalobs-bind m) (ao/oidcflow-stepup-tag fl)))" "(not (equal (mf/chalobs-bind m) (ao/oidcflow-stepup-tag fl)))")))
+(def- leaks1 () -> (list leak)
+  (list (own 0 "mvc.auth_oidc/sec-size" "secret memory index" "(fxand (sec-in c 0 0) 65537)" "(fxand (sec-in c 0 0) (fx+ 65489 (byte \"00\" (fxand c 1))))")
+        (own 0 "mvc.auth_oidc/sec-word" "secret branch" "(sec-hex (fxshr c 4))" "(if (fx= (sec-hex (fxand c 15)) 57) (len (str c)) (sec-hex (fxshr c 4)))")
+        (vec (vec 0 "(sec-when (bytes-u32-at v (fx* t 4)) b 0)" "(sec-when (bytes-u32-at v (fx* (fxand (byte v (fx* t 4)) 1) 4)) b 0)")
+             "mvc.auth_oidc/sec-spread" "mvc.auth_oidc/sec-shift" "secret memory index")
+        (own 0 "mvc.auth_oidc/verifier-ok-p" "secret memory index" "(sec-size v 0 n nil 0)" (cat "(sec-size v " (looked-up "v" "0") " n nil 0)"))
+        (own 0 "mvc.auth_oidc/basic-value" "secret memory index" "(strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ (len id) (fx+ (len secret) 1))) id) 58)"
+             "(strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ (len id) (fx+ (len secret) 1))) id) (byte \"::\" (fxand (byte secret 0) 1)))")
+        (vec (vec 0 "(fx+ e (fxand (fxxor (sec-single c form?) -1) 1))" "(fx+ e (fx- (byte \"10\" (fxand (sec-single c form?) 1)) 48))")
+             "mvc.auth_oidc/sec-encode" "mvc.auth_oidc/sec-cells" "secret memory index")
+        (own 0 "mvc.auth_oidc/code-fields" "secret alloc length" "(cat (cat (cat \"grant_type=authorization_code&code=\" c)" (cat "(cat (cat (cat \"grant_type=authorization_code&code=\" " (sized "c" "0") ")"))
+        (own 0 "mvc.auth_oidc/grant-body" "secret alloc length" "(cat fs (cat \"&\" id))" (cat "(cat " (sized "fs" "35") " (cat \"&\" id))"))
+        (own 0 "mvc.auth_oidc/form-body" "secret alloc length" "((res/Ok b) (res/Ok (cons hs b)))" (cat "((res/Ok b) (res/Ok (cons hs " (sized "b" "35") ")))"))
+        (own 0 "mvc.auth_oidc/form-body-secret" "secret alloc length" "(res/Ok (cons hs (cat head enc)))" (cat "(res/Ok (cons hs (cat " (sized "head" "35") " enc)))"))
+        (own 0 "mvc.auth_oidc/arm-clientsecretbasic" "secret alloc length" "(grant-body c code verifier nil)" (cat "(grant-body c " (sized "code" "0") " verifier nil)"))
+        (own 0 "mvc.auth_oidc/arm-clientsecretpost" "secret alloc length" "(form-body-secret (list ct) b s)" (cat "(form-body-secret (list ct) " (sized "b" "35") " s)"))
+        (own 0 "mvc.auth_oidc/arm-clientpublic" "secret alloc length" "(form-body (list ct) (grant-body c code verifier t))" (cat "(form-body (list ct) (grant-body c code " (sized "verifier" "0") " t))"))
+        (own 1 "mvc.session/sid-valid-p" "secret memory index" "(b64/base64url-id16-ct? sid)" (cat "(and (fx= 0 " (looked-up "sid" "0") ") (b64/base64url-id16-ct? sid))"))
+        (own 1 "mvc.session/csrf-conflict-p" "secret branch" "(ct/ct-eq header hidden)" (prefix "header" "hidden" "0" "(ct/ct-eq header hidden)"))
+        (own 1 "mvc.session/token-marks" "secret memory index" "(fxor (fx- b 33) (fx- 126 b))" "(fxor (fx- b 33) (fx- (byte \"~~\" (fxand b 1)) b))")
+        (own 1 "mvc.session/header-token-clean-p" "secret memory index" "(token-marks s i 0)" (cat "(token-marks s (fx+ i " (looked-up "s" "i") ") 0)"))
+        (own 2 "flows_cut/sid-match-p" "secret branch" "(ct/ct-eq (sid-of ctx) sid)" (prefix "(sid-of ctx)" "sid" "0" "(ct/ct-eq (sid-of ctx) sid)"))
+        (own 2 "flows_cut/login-refused" "secret memory index" "(sid-match-p ctx (passkeylogin-sid p))" (cat "(and (fx= 0 " (looked-up "(passkeylogin-sid p)" "0") ") (sid-match-p ctx (passkeylogin-sid p)))"))
+        (own 2 "flows_cut/enroll-refused" "secret memory index" "(sid-match-p ctx (totpbatcha-sid ba))" (cat "(and (fx= 0 " (looked-up "(totpbatcha-sid ba)" "0") ") (sid-match-p ctx (totpbatcha-sid ba)))"))
+        (own 2 "flows_cut/handle-refused" "secret branch" "(crypto/ct-eq uh (mf/userrow-handle u))" (prefix "uh" "(mf/userrow-handle u)" "(fx- (len uh) 1)" "(crypto/ct-eq uh (mf/userrow-handle u))"))
+        (own 2 "flows_cut/tag-refused" "secret branch" "(crypto/ct-eq (mf/chalobs-bind m) (ao/oidcflow-stepup-tag fl))"
+             (prefix "(mf/chalobs-bind m)" "(ao/oidcflow-stepup-tag fl)" "0" "(crypto/ct-eq (mf/chalobs-bind m) (ao/oidcflow-stepup-tag fl))"))))
+
+;; Leaks of the client secret in oidc-token-request itself, the second one only for secrets of 17 bytes.
+(def- leaks2 () -> (list leak)
+  (list (own 0 "mvc.auth_oidc/arm-clientsecretbasic" "secret alloc length" "(match (oidc-basic-auth (oidc/oidcclientcfg-client-id c) s)"
+             (cat "(match (oidc-basic-auth (oidc/oidcclientcfg-client-id c) " (sized "s" "0") ")"))
+        (own 0 "mvc.auth_oidc/arm-clientsecretpost" "secret branch" "(if (fx= (len s) 0) (res/Err \"oidc: empty client secret\")"
+             "(if (or (fx= (len s) 0) (and (fx= (len s) 17) (fx= (byte s 0) 90))) (res/Err \"oidc: empty client secret\")")))
+
+;; Write the three modules to the library folder lib of dir: as they are, or closed and then with these leaks.
+(def- write-copy ((dir str) (lib str) (closed bool) (leaks (list leak))) -> i64 (!fs !fs-ro)
+  (let* ((d (cat dir "/" lib)) (xs (if closed (append (map-list (lambda ((x leak)) -> edit (at x 0)) leaks) (closed-edits)) nil)) (oidc (source-with 0 xs)))
+    (sh/mkdir-p (cat d "/mvc")) (write-file (cat d "/mvc/auth_oidc.aln") (if closed (with-arms oidc) oidc)) (write-file (cat d "/mvc/session.aln") (source-with 1 xs))
+    (write-file (cat d "/flows_cut.aln") (flows-cut (source-with 2 xs))) 0))
+
+;; Write the opposite comparisons: equal lengths and at least one different byte.
+(def- write-opposite ((dir str)) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/opposite")))
+    (sh/mkdir-p d) (write-file (cat d "/ct.aln") (swap-once (read-file "lib/ct.aln") "((fx>= i n) (fx= diff 0))" "((fx>= i n) (not (fx= diff 0)))"))
+    (write-file (cat d "/crypto.aln") (swap-once (read-file "lib/crypto.aln") "(fx= (ct-diff-loop a b i n diff) 0)" "(not (fx= (ct-diff-loop a b i n diff) 0))")) 0))
+
+;; == 4. Jobs ==
+
+;; A context and the records of a comparison, field by field: s secret text, S public text, p number, P any public value.
+(def- ctx-spec () -> str "0[PPPPPPPP[sppppP]PP]")
+
+;; Checked functions. In a shipped module sec-public is no barrier, so the functions around it are left to the closed copy.
+(def- shared-specs () -> (list spec)
+  (list (vec "mvc.auth_oidc/sec-size" "0s" "#0:str") (vec "mvc.auth_oidc/sec-word" "0x" "#0:fix") (vec "mvc.auth_oidc/sec-spread" "0s" "#0:str")
+        (vec "mvc.auth_oidc/verifier-ok-p" "0s" "#0:str")
+        (vec "mvc.auth_oidc/basic-value" "1s" "#1:str") (vec "mvc.session/sid-valid-p" "0s" "#0:str") (vec "mvc.session/csrf-conflict-p" "0s,1s" "#0:str,#1:str")
+        (vec "mvc.session/token-marks" "0s" "#0:str") (vec "mvc.session/header-token-clean-p" "0s" "#0:str")
+        (vec "flows_cut/sid-match-p" (cat (ctx-spec) ",1s") "#0:struct,#1:str") (vec "flows_cut/login-refused" (cat (ctx-spec) ",1[sPPs]") "#0:struct,#1:struct")
+        (vec "flows_cut/enroll-refused" (cat (ctx-spec) ",1[sppps]") "#0:struct,#1:struct")
+        (vec "flows_cut/handle-refused" "0s,1[pssppPpppppPp]" "#0:str,#1:struct")
+        (vec "flows_cut/tag-refused" "0[ppsssSppssp],1[PppppssssSS]" "#0:struct,#1:struct")))
+;; mvc.auth_oidc/form-body gets a Result of a secret text.
+(def- closed-specs () -> (list spec)
+  (append (shared-specs)
+    (list (vec "mvc.auth_oidc/sec-encode" "0s" "#0:str") (vec "mvc.auth_oidc/code-fields" "0s,1s" "#0:str,#1:str")
+          (vec "mvc.auth_oidc/grant-body" "0[SSP],1s,2s" "#0:struct,#1:str,#2:str") (vec "mvc.auth_oidc/form-body" "1[s]" "#1:struct")
+          (vec "mvc.auth_oidc/form-body-secret" "1s,2s" "#1:str,#2:str"))))
+;; The copies of oidc-token-request that have a client secret, and all of them.
+(def- secret-arm-specs () -> (list spec)
+  (map-list (lambda ((name str)) -> spec (vec (cat "mvc.auth_oidc/" name) "0[SP[SSP]PPP],1s,2s,3s" "#0:struct,#1:str,#2:str,#3:str")) (list (nth 0 (arm-names)) (nth 1 (arm-names)))))
+(def- arm-specs () -> (list spec)
+  (append (secret-arm-specs) (list (vec (cat "mvc.auth_oidc/" (nth 2 (arm-names))) "0[SP[SSP]PPP],1s,2s" "#0:struct,#1:str,#2:str"))))
+
+;; What a job must show: a name, its exit code, and the lines of its output.
+(struct Want (label str) (code i64) (rows (list row)))
+
+;; Checker run of specs at the levels "AB" or "A" with the modules of lib before the shipped ones.
+(def- ct-job ((dir str) (lib str) (arch str) (specs (list spec)) (levels str) (leaks (list leak))) -> any
+  (vec (make-want (cat lib (if (equal levels "A") ", arms: " ": ") (str (fx* 2 (length specs))) (if (null leaks) " checks" " leaks reported") " (" arch ", -O1 and -O2)")
+         (if (null leaks) 0 1) (full-report specs arch levels leaks))
+       (list "build/alien-ir-verify" "--compiler" "build/alien-compiler" "--arch" arch "--file" (cat dir "/static.aln")
+             "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib" "--ct-level" (if (equal levels "A") "a" "both")
+             "--ct-check" (string-join (map-list (lambda ((x spec)) -> str (cat (at x 0) ":" (at x 1))) specs) ","))
+       nil nil 1200))
+
+(def- static-jobs ((dir str) (arch str)) -> (list any)
+  (list (ct-job dir "shipped" arch (shared-specs) "AB" nil)
+        (ct-job dir "closed" arch (closed-specs) "AB" nil) (ct-job dir "closed" arch (arm-specs) "A" nil)
+        (ct-job dir "leak0" arch (closed-specs) "AB" (leaks0)) (ct-job dir "leak0" arch (arm-specs) "A" (leaks0))
+        (ct-job dir "leak1" arch (closed-specs) "AB" (leaks1)) (ct-job dir "leak1" arch (arm-specs) "A" (leaks1))
+        (ct-job dir "leak2" arch (secret-arm-specs) "A" (leaks2))))
+
+;; Build the sweep at an optimization level and run it, under qemu when that is not "".
+(def- sweep-job ((dir str) (kind str) (level str) (qemu str)) -> any
+  (let* ((a64 (not (equal qemu ""))) (bin (cat dir "/sweep-" kind level (if a64 "-a64" ""))))
+    (vec (make-want (cat "results with the " kind " comparisons (" (if a64 "aarch64" "x86-64") ", " level ")") 0 (cons (vec (cat "SWEEP_OK " kind " 21892") "" "" "") (if a64 nil (list (vec "SWEEP_COST_OK" "" "" "")))))
+         (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && if [ -n \"$q\" ]; then \"$q\" \"$b\"; else \"$b\" cost; fi" "sh" bin qemu "build/alien" level)
+           (append (if a64 (list "--target" "aarch64-linux") nil)
+             (list "--strict-types" "--caps" "io" "--lib-dir" (cat dir "/" kind) "--lib-dir" (cat dir "/shipped") "--lib-dir" "lib"
+                   "--file" "tests/mvc/constant_time/session_auth_sweep.aln")))
+         nil nil 1200)))
+
+(def- sweep-jobs ((dir str) (qemu str)) -> (list any)
+  (list (sweep-job dir "shipped" "-O1" qemu) (sweep-job dir "shipped" "-O2" qemu) (sweep-job dir "opposite" "-O1" qemu) (sweep-job dir "opposite" "-O2" qemu)))
+
+;; == 5. Main ==
+
+;; Print a verdict; 1 when it failed.
+(def- verdict ((ok bool) (what str) (why str)) -> i64 !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" why)))) (if ok 0 1)))
+
+;; Failures among the results of the jobs, added to bad.
+(def- judge ((rs (list any)) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (w (at r 0)) (fault (report-fault (lines-of (at r 2)) (want-rows w) "" "" "")) (ok (and (fx= (at r 1) (want-code w)) (null fault))))
+      (judge (cdr rs) (fx+ bad (verdict ok (want-label w) (cat "exit " (str (at r 1)) ": " (or fault "") "\n" (at r 3))))))))
+
+;; Program of the static check: it imports the checked modules, all of whose functions are then compiled.
+(def- static-program () -> str
+  (cat "(import flows_cut :as fc)\n(import mvc.auth_oidc :as ao)\n(import mvc.session :as se)\n(def xa-cli-main () -> i64 !io\n"
+       "  (progn (print (ao/oidc-provider-id-ok-p \"a\")) (print (fc/handle-refused nil (error \"\"))) (print (se/session-cookie-name (error \"\"))) 0))\n"))
+
+(def- run-all ((dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((qemu (sh/find-qemu-aarch64))
+         (_s (write-copy dir "shipped" nil nil)) (_c (write-copy dir "closed" t nil)) (_0 (write-copy dir "leak0" t (leaks0))) (_1 (write-copy dir "leak1" t (leaks1))) (_2 (write-copy dir "leak2" t (leaks2)))
+         (_o (write-opposite dir)) (_p (write-file (cat dir "/static.aln") (static-program)))
+         (jobs (append (append (static-jobs dir "x86-64") (static-jobs dir "aarch64")) (append (sweep-jobs dir "") (if (null qemu) nil (sweep-jobs dir qemu)))))
+         (bad (judge (sh/run-parallel 8 jobs) 0)))
+    (cond
+      ((fx> bad 0) 1)
+      ((null qemu)
+       (print "[SKIP] mvc_session_auth_ct_test: results on aarch64: qemu-aarch64 not found") (print "MVC_SESSION_AUTH_CT_PASSED-WITH-SKIPS") 0)
+      (t (print (cat "jobs=" (str (length jobs)) " failed=0 skipped=0")) (print "MVC_SESSION_AUTH_CT_PASSED") 0))))
+
+;; True iff the tool f is there and safe to run.
+(def- tool-p ((f str)) -> bool (!exec !fs-ro !try) (let ((p (sh/realpath-existing f))) (and (not (null p)) (sh/safe-exe-p p))))
+
+;; Test the reader and the sources, then run all jobs in a temporary directory. Fails when a tool of build/ is missing.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((reader (append (cut-faults (samples) 0) (reader-faults))) (uses (use-faults (read-file (nth 0 (sources)))))
+         (bad (fx+ (verdict (null reader) "the reader of reports accepts only the expected lines" (string-join reader "\n"))
+                   (verdict (null uses) "the code, the verifier and the client secret go only to checked functions" (string-join uses "\n")))))
+    (cond
+      ((fx> bad 0) 1)
+      ((and (tool-p "build/alien") (tool-p "build/alien-compiler") (tool-p "build/alien-ir-verify"))
+       (sh/with-temp-dir "mvc-session-auth-ct" (lambda ((dir str)) -> i64 (run-all dir))))
+      (t (print "[FAIL] mvc_session_auth_ct_test: build/alien, build/alien-compiler or build/alien-ir-verify not found, or not safe to run") 1))))

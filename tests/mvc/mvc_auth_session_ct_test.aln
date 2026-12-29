@@ -27,7 +27,7 @@
 ;;; for the empty session ID: that equal is not a leak of the text.
 ;;; Without the verifier, the tests of the extraction and a scan of both modules still run. The scan refuses equal or = on
 ;;; an argument that names a session ID or a CSRF token, unless the other one is "".
-;;; Not checked: what the stand-ins replace (header-token-clean-p stops at the first character that it refuses, and the
+;;; Not checked: what the stand-ins replace (header-token-clean-p is in constant_time/mvc_session_auth_ct_test.aln, and the
 ;;; form parser reads tokens too), a request with one token or a repeated one, and comparisons in other modules, such
 ;;; as those of session IDs in lib/mvc/controller.aln. Lookups in indexes are not covered, nor are those in maps: st-fence in
 ;;; lib/mvc/auth_session.aln, for example, looks for a session ID in the index of revoked ones.
