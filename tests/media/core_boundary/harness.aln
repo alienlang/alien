@@ -1,0 +1,13 @@
+;;; tests/media/core_boundary/harness.aln -- Program that core_boundary_test.aln links with one build of amm_core.c, one build
+;;; of its Typed Alien-S leaf, and hooks/. Usage: harness MODE, with a scenario of mods/harness_scenarios_mods/lifecycle.aln.
+;;; Each scenario runs in a process of its own, because a trapped runtime stays trapped.
+;;; Status 0 follows the line CORE_BOUNDARY_<MODE>_OK, 2 an unknown mode, and 42 a line on stderr that starts with MISMATCH.
+
+(import mods.harness_model_mods.heap_model_tracker :only (tally))
+(import mods.harness_scenarios_mods.lifecycle :only (scenario))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (sys-argv)) (mode (if (fx= (length args) 2) (cadr args) "")) (rc (scenario mode)))
+    (if (fx= rc 0) (print (cat "CORE_BOUNDARY_" mode "_OK cases=" (str (tally 0)))) nil)
+    rc))

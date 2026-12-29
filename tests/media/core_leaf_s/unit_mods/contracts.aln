@@ -1,0 +1,105 @@
+;;; tests/media/core_leaf_s/unit_mods/contracts.aln -- Output records, unpacking, allocator contracts and outcome texts.
+
+(module core_leaf_s.unit_mods.contracts
+  (export test-unpack-and-contracts)
+  (import core_leaf_s.driver_kit :only (with-bufs buf buf-free chk put-u32s! text?))
+  (import core_leaf_s.leaf_abi :only (img-width img-height img-channels img-pixel-format img-orientation img-orientation-applied
+                                      img-thumbnail-source img-data! probe-format probe-width probe-height probe-progressive
+                                      probe-orientation meta-icc-data meta-icc-len meta-exif-data meta-exif-len meta-xmp-data
+                                      meta-xmp-data! meta-xmp-len))
+  (import sdk_c_driver.support_mods.heap :only (u8@ u8! u32! u64! ptr!))
+
+  (def test-unpack-and-contracts () -> i64 (!io !ffi)
+    (with-bufs ((dummy 1) (im 48) (mw 24) (mt 56))
+      (u8! dummy 0 1)
+      (zero-struct im 48)
+      (zero-struct mt 56)
+      ;; Width, height, channels, pixel format, the source, applied and orientation bytes, and the length.
+      (put-u32s! mw (list 640 480 4 3 65798 1228800))
+      (out-records im mt dummy)
+      (unpack-image im mw)
+      (unpack-probe-record)
+      (single-slot dummy mw)
+      (meta-slots mt dummy)
+      (outcomes)))
+
+  ;; An output record must state its size and own nothing yet.
+  (def- out-records ((im int) (mt int) (dummy int)) -> i64 (!io !ffi)
+    (with-bufs ((pr 24))
+      (chk (= (image-out-valid im 48) 1) 60)
+      (img-data! im dummy)
+      (chk (= (image-out-valid im 48) 0) 61)
+      (img-data! im 0)
+      (zero-struct pr 24)
+      (chk (= (probe-out-valid pr 24) 1) 62)
+      (chk (= (meta-out-valid mt 56) 1) 63)
+      (meta-xmp-data! mt dummy)
+      (chk (= (meta-out-valid mt 56) 0) 64)
+      (meta-xmp-data! mt 0)
+      0))
+
+  ;; The record with its orientation, and then without one.
+  (def- unpack-image ((im int) (mw int)) -> i64 (!io !ffi)
+    (progn
+      (chk (= (unpack-image-meta mw 24 im 48 1) 1) 65)
+      (chk (and (= (img-width im) 640) (= (img-height im) 480) (= (img-channels im) 4) (= (img-pixel-format im) 3)
+                (= (img-orientation im) 6) (= (img-orientation-applied im) 1) (= (img-thumbnail-source im) 1)) 66)
+      (chk (and (= (unpack-image-meta mw 24 im 48 0) 1) (= (img-orientation im) 1) (= (img-orientation-applied im) 0)
+                (= (img-thumbnail-source im) 0)) 67)))
+
+  (def- unpack-probe-record () -> i64 (!io !ffi)
+    (with-bufs ((pw 32) (pr 24))
+      (zero-struct pr 24)
+      (put-u32s! pw (list 4 1920 1080 3 8 0 1 6))
+      (chk (and (= (unpack-probe pw 32 pr 24) 1) (= (probe-format pr) 4) (= (probe-width pr) 1920) (= (probe-height pr) 1080)
+                (= (probe-progressive pr) 1) (= (probe-orientation pr) 6)) 68)))
+
+  ;; The one-slot allocator record: an address and a length.
+  (def- single-slot ((dummy int) (mw int)) -> i64 (!io !ffi)
+    (with-bufs ((ac 16))
+      (ptr! ac 0 0)
+      (u64! ac 8 0)
+      (chk (and (= (host-alloc-ok ac 16 0 0) 1) (= (host-alloc-ok ac 16 0 -1) 0) (= (host-alloc-ok ac 16 0 268435456) 1)
+                (= (host-alloc-ok ac 16 0 268435457) 0) (= (host-alloc-ok ac 16 1 16) 0) (= (host-alloc-ok ac 16 -1 16) 0)) 69)
+      (ptr! ac 0 dummy)
+      (u64! ac 8 1228800)
+      (chk (and (= (host-alloc-ok ac 16 0 16) 0) (= (host-alloc-ok 0 16 0 16) 0) (= (out-contract-ok ac 16 mw 24) 1)) 70)
+      (u64! ac 8 16)
+      (chk (= (out-contract-ok ac 16 mw 24) 0) 109)))
+
+  ;; The three-slot metadata record: three addresses, then their lengths.
+  (def- meta-slots ((mt int) (dummy int)) -> i64 (!io !ffi)
+    (with-bufs ((mc 48) (lens 16))
+      (ptr! mc 0 dummy)
+      (ptr! mc 8 0)
+      (ptr! mc 16 dummy)
+      (u64! mc 24 16)
+      (u64! mc 32 0)
+      (u64! mc 40 12)
+      (put-u32s! lens (list 16 0 12 0))
+      (chk (and (= (host-alloc-ok mc 48 1 26) 1) (= (host-alloc-ok mc 48 1 268435457) 0) (= (host-alloc-ok mc 48 1 0) 0)
+                (= (host-alloc-ok mc 48 0 16) 0) (= (host-alloc-ok mc 48 2 16) 0) (= (host-alloc-ok mc 48 3 16) 0)
+                (= (host-alloc-ok mc 48 -1 16) 0) (= (host-alloc-ok mc 47 1 26) 0)) 71)
+      (chk (= (unpack-meta mc 48 lens 16 mt 56) 1) 72)
+      (chk (and (= (meta-icc-data mt) dummy) (= (meta-icc-len mt) 16) (= (meta-exif-data mt) 0) (= (meta-exif-len mt) 0)
+                (= (meta-xmp-data mt) dummy) (= (meta-xmp-len mt) 12)) 73)
+      (u32! lens 8 13)
+      (chk (= (check-meta-contract mc 48 lens 16) 0) 74)))
+
+  ;; True when a call returned code and left "amm: " and what in the text buffer.
+  (def- says? ((got i64) (code i64) (at int) (what str)) -> bool !ffi
+    (and (= got code) (text? at (cat "amm: " what))))
+
+  (def- outcomes () -> i64 (!io !ffi)
+    (with-bufs ((msg 600))
+      (chk (and (= (classify-raw-rc 1 1) 0) (= (classify-raw-rc 1 0) -1) (= (classify-raw-rc -4 0) 4)
+                (= (classify-raw-rc -10 0) -1)) 75)
+      (chk (and (says? (outcome 1 msg 512) 8 msg "runtime is trapped") (says? (outcome 2 msg 512) 9 msg "runtime is shut down")
+                (says? (outcome 3 msg 512) 8 msg "worker spawn failed")
+                (says? (outcome 4 msg 512) 8 msg "alien_lib_init failed")
+                (= (outcome 0 msg 512) 0) (= (u8@ msg 0) 0)) 76)
+      (chk (and (says? (trap-text-null msg 512 0) 8 msg "runtime trap") (says? (trap-text msg 512 "") 8 msg "runtime trap")
+                (says? (trap-text msg 512 "amm: x") 8 msg "x")) 77)
+      (chk (and (= (validate-simple-op 100 16 108 4 64) 1) (= (validate-simple-op 0 16 200 4 64) 2)
+                (= (validate-simple-op 100 65 200 4 64) 3) (= (validate-simple-op 100 64 200 4 64) 0)) 78)))
+)

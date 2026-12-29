@@ -4,7 +4,7 @@
 ;;; The driver plays everything that the leaf calls: amm_run, the heap and the engine. The heap has the names that the suite gives it.
 
 (extern-c step "amm_s_step" ((state i64) (event i64)) -> i64)
-(extern-c abi-version "amm_abi_version" () -> i32)
+(extern-c abi-version "amm_abi_version" () -> u32)
 (extern-c image-init "amm_image_init" ((rec c-ptr)) -> void)
 (extern-c probe-init "amm_probe_init" ((rec c-ptr)) -> void)
 (extern-c meta-init "amm_meta_init" ((rec c-ptr)) -> void)

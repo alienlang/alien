@@ -2,16 +2,11 @@
   (export need targets compile-leaf tracked check-targets build-bin run-modes emit-native-hdr build-driver run-leaf-driver run-teardown-driver)
   (import sh :as sh)
   (import str :as s)
+  (import entry_mods.harness :only (must harness-inputs))
 
   ;; Stop the suite with a useful message when a check fails.
   (def need ((ok bool) (msg str)) -> i64
     (if ok 0 (error (cat "core_boundary_test: " msg))))
-
-  ;; Run a command that must succeed, keeping its output around for the failure message.
-  (def- must ((label str) (cmd (list str))) -> str !exec
-    (let ((r (sh/exec-cmd cmd "")))
-      (if (fx= (at r 0) 0) (at r 1)
-        (error (cat "core_boundary_test: " label " failed:\n" (at r 1) (at r 2))))))
 
   ;; Leaf targets whose emitted MIR gets verified against the object, with the flags each one needs.
   (def targets () -> (list (vec any))
@@ -47,7 +42,7 @@
                              (append extra (append (c-calls target heap) (list "--air-file" mir "--obj-file" obj)))))))
       obj))
 
-  ;; Verify the clean leaf for every target; the host object gets rebuilt with the header the C code includes.
+  ;; Verify the clean leaf for every target; the host object gets rebuilt with the header that amm_core.c includes.
   (def check-targets ((root str) (tmp str) (src str) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
     (if (null xs)
       0
@@ -55,23 +50,21 @@
         (print (cat "[OK] core_boundary_test leaf verified for " t))
         (check-targets root tmp src (cdr xs)))))
 
-  ;; The generated leaf header has lower-case struct tags. With the public ones it agrees with amm_core.h, as in amm_core.c.
-  (def- public-tags () -> (list str) (list "-Dammlimits=AmmLimits" "-Dammimage=AmmImage" "-Dammprobe=AmmProbe" "-Dammmeta=AmmMeta"))
-
-  ;; Build the harness against one tracked leaf object and one C wrapper source. The extra arguments go to the harness compiler and linker.
-  (def- link-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str) (extra (list str))) -> str !exec
+  ;; Link the harness with one leaf object and one build of the C wrapper. The leaf object is the tracked build, so its heap
+  ;; calls go to the tracker's amm_track_malloc and amm_track_free, which is what makes its leaks and double frees visible
+  ;; to the harness. The C wrapper makes no heap calls today. Its compile step renames malloc and free all the same, so that a
+  ;; heap call added later reaches the tracker, and its leaks fail a scenario even where there is no Valgrind. Only a compile
+  ;; step may have these flags: at a link step they do nothing, and Clang can reject unused ones under -Werror.
+  (def build-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
     (let* ((core-o (cat tmp "/" name "-core.o")) (bin (cat tmp "/" name))
            (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                         (cat "-DAMM_PROFILE=" prof) "-DAMM_TESTING"
                         (cat "-I" root "/ext/media_mobile/core") (cat "-I" tmp)))
            (_1 (must (cat "C wrapper " name)
-                     (append flags (list "-c" core-src "-o" core-o))))
-           (_2 (must (cat "harness " name) (append flags (append (public-tags) (append extra (list (cat tmp "/harness.c") core-o leaf-o "-lm" "-lpthread" "-o" bin)))))))
+                     (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
+           (_2 (must (cat "harness " name)
+                     (cons cc (append (harness-inputs tmp prof) (list core-o leaf-o "-lm" "-lpthread" "-o" bin))))))
       bin))
-
-  ;; Build the harness with its own scenarios.
-  (def build-bin ((cc str) (root str) (tmp str) (leaf-o str) (core-src str) (prof str) (name str)) -> str !exec
-    (link-bin cc root tmp leaf-o core-src prof name nil))
 
   ;; Run scenarios until one fails; returns its exit code and everything the scenarios printed.
   (def run-modes ((bin str) (ms (list str)) (acc str)) -> (vec any) !exec
@@ -81,8 +74,8 @@
              (out (cat acc (at r 1) (at r 2))))
         (if (fx= (at r 0) 0) (run-modes bin (cdr ms) out) (vec (at r 0) out)))))
 
-  ;; The native prototypes come from the real generated header, so the scripted replies can't drift
-  ;; from the library the wrapper ships with.
+  ;; The native prototypes come from the real generated header. The wrapper includes it, and build-harness compares the hooks with
+  ;; it, so the scripted replies can't drift from the library the wrapper ships with.
   (def emit-native-hdr ((root str) (tmp str)) -> i64 !exec
     (let ((_ (must "native header"
                    (list (cat root "/build/alien") "--lib-dir" (cat root "/lib") "--lib" "--strict-types"
@@ -90,8 +83,8 @@
                          "--file" (cat root "/lib/media_mods/media_ffi_full_native.aln")
                          "--out-obj" (cat tmp "/amm_native.o")))))
       0))
-
   ;; Compile leaf_driver.aln or teardown_driver.aln to an object that every leaf or wrapper can be linked with.
+  ;; From W93 R1 (7107311583a7): the worker-step and teardown drivers stay, now built against the Alien leaf.
   (def build-driver ((root str) (tmp str) (target str) (name str)) -> str !exec
     (let* ((obj (cat tmp "/" name ".o"))
            (_ (must name
@@ -105,7 +98,20 @@
            (r (sh/exec-timeout 60 nil (list bin) "")))
       (vec (at r 0) (cat (at r 1) (at r 2)))))
 
-  ;; Link teardown_driver.aln with one wrapper, the leaf and the scripted replies of the harness, whose own main gets another
-  ;; name, and run it. Returns its exit code and output.
+  ;; Link teardown_driver.aln with one wrapper, the leaf and the scripted Alien hooks (W111), which replace the
+  ;; scripted replies of the old C harness that W93 R1 used via -Dmain=harness_main. build-harness must run first
+  ;; so tmp holds hooks_hooks.o, hooks_full.o and hooks_sigs.s. The wrapper is compiled with the renamed heap calls of
+  ;; build-bin. Returns its exit code and output.
   (def run-teardown-driver ((cc str) (root str) (tmp str) (driver str) (leaf-o str) (core-src str)) -> (vec any) !exec
-    (run-modes (link-bin cc root tmp leaf-o core-src "1" "teardown_driver" (list "-Dmain=harness_main" driver)) (list "") "")))
+    (let* ((core-o (cat tmp "/teardown_driver-core.o")) (bin (cat tmp "/teardown_driver"))
+           (flags (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                        "-DAMM_PROFILE=1" "-DAMM_TESTING"
+                        (cat "-I" root "/ext/media_mobile/core") (cat "-I" tmp)))
+           (_1 (must "C wrapper teardown_driver"
+                     (append flags (list "-Dmalloc=amm_track_malloc" "-Dfree=amm_track_free" "-c" core-src "-o" core-o))))
+           (_2 (must "teardown_driver link"
+                     (list cc driver core-o leaf-o
+                           (cat tmp "/hooks_hooks.o") (cat tmp "/hooks_full.o") (cat tmp "/hooks_sigs.s")
+                           "-lm" "-lpthread" "-o" bin))))
+      (run-modes bin (list "") "")))
+)

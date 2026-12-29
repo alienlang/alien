@@ -1,84 +1,156 @@
-;;; Image, read-trace, and thumbnail C harness scenarios for core_boundary_test.aln.
+;;; tests/media/core_boundary/mods/harness_scenarios_mods/image_thumb.aln -- Published images, recorded argument vectors, and the
+;;; thumbnail calls of the core boundary harness.
 
 (module mods.harness_scenarios_mods.image_thumb
-  (export harness-c-3a)
+  (export set-input! check-image check-read-trace trace? thumbnail-calls)
+  (import core_leaf_s.driver_kit :only (with-bufs buf buf-free put-bytes!))
+  (import core_leaf_s.leaf_abi :only (img-struct-size img-data img-len img-width img-width! img-height img-channels
+                                      img-pixel-format img-orientation img-orientation-applied img-thumbnail-source))
+  (import core_leaf_s.sdk_abi :only (last-error))
+  (import sdk_c_driver.support_mods.heap :only (u8@ u8! u64!))
+  (import mods.harness_model_mods.heap_model_tracker :only (die chk tally))
 
-  ;; Image and argument-vector checks, plus thumbnail scenarios for each profile.
-  (def harness-c-3a () -> str
-    (cat
-      "static void check_image_source(const AmmImage *im, int kind, int64_t n, int seed, int source) {\n"
-      "  CHK(im->struct_size==sizeof *im && im->data && im->len==(size_t)n, \"image ownership\");\n"
-      "  CHK(im->width==(uint32_t)(100+kind) && im->height==50 && im->channels==4 && im->pixel_format==3, \"image fields\");\n"
-      "  CHK(im->orientation==(kind==7?1:6) && im->orientation_applied==(kind==7?0:1), \"image orientation\");\n"
-      "  CHK(im->thumbnail_source==(uint8_t)source, \"image thumbnail source\");\n"
-      "  for (int64_t i=0;i<n;i++) if (im->data[i]!=(uint8_t)(seed+i*7)) die(\"image bytes\",i,im->data[i]);\n"
-      "}\n"
-      "static void check_image(const AmmImage *im, int kind, int64_t n, int seed) {\n"
-      "  check_image_source(im,kind,n,seed,0);\n"
-      "}\n"
-      "/* The shared read path has to hand the worker the same three-word vector and nothing else. */\n"
-      "static void check_read_trace(int kind, const void *in, int64_t n, const void *out) {\n"
-      "  CHK(atomic_load(&g_trace_kind)==kind && g_trace_extent==0 && g_trace_cap==512, \"read dispatch\");\n"
-      "  CHK(g_trace[0]==(int64_t)(uintptr_t)in && g_trace[1]==n && g_trace[2]==(int64_t)(uintptr_t)out, \"read arguments\");\n"
-      "  for (int i=3;i<12;i++) CHK(g_trace[i]==-777, \"read vector length\");\n"
-      "}\n"
-      "#if AMM_PROFILE >= 1\n"
-      "static void thumbnail_calls(int live0) {\n"
-      "  uint8_t in[8]={0,20,11,0,0,0,0,0}; AmmImage im; amm_image_init(&im);\n"
-      "  CHK(amm_decode_thumbnail(in,sizeof in,64,48,NULL,&im)==AMM_OK,\"thumbnail call\");\n"
-      "  CHK(atomic_load(&g_trace_kind)==9 && g_trace_extent==0 && g_trace_cap==512,\"thumbnail dispatch\");\n"
-      "  CHK(g_trace[0]==(int64_t)(uintptr_t)in && g_trace[1]==8 && g_trace[2]==0 &&\n"
-      "      g_trace[3]==(int64_t)(uintptr_t)&im && g_trace[7]==-777,\"thumbnail spans\");\n"
-      "  CHK(g_trace[4]==64 && g_trace[5]==48 && g_trace[6]==0,\"plain thumbnail asks for the main image\");\n"
-      "  check_image(&im,9,21,11); amm_image_free(&im);\n"
-      "  AmmLimits lim=amm_limits_default(); in[2]=12; amm_image_init(&im);\n"
-      "  CHK(amm_decode_thumbnail_ex(in,sizeof in,65,49,1,&lim,&im)==AMM_OK,\"preview thumbnail call\");\n"
-      "  CHK(g_trace[2]==(int64_t)(uintptr_t)&lim && g_trace[4]==65 && g_trace[5]==49 && g_trace[6]==1,\"preview argument reaches the worker\");\n"
-      "  check_image_source(&im,9,21,12,1); amm_image_free(&im);\n"
-      "  /* Asking doesn't guarantee the preview, and the published source has to say so. */\n"
-      "  in[2]=13; in[3]=1; amm_image_init(&im);\n"
-      "  CHK(amm_decode_thumbnail_ex(in,sizeof in,66,50,1,NULL,&im)==AMM_OK && g_trace[6]==1,\"preview fallback call\");\n"
-      "  check_image(&im,9,21,13); amm_image_free(&im); in[3]=0;\n"
-      "  in[2]=14; amm_image_init(&im);\n"
-      "  CHK(amm_decode_thumbnail_ex(in,sizeof in,65535,1,0,NULL,&im)==AMM_OK,\"explicit main thumbnail\");\n"
-      "  CHK(g_trace[4]==65535 && g_trace[5]==1 && g_trace[6]==0,\"explicit main arguments\");\n"
-      "  check_image(&im,9,21,14); amm_image_free(&im);\n"
-      "  static const uint32_t bad[]={2,3,0xffffffffu};\n"
-      "  for (int i=0;i<3;i++) {\n"
-      "    int calls=atomic_load(&g_execute_calls); amm_image_init(&im); im.width=777;\n"
-      "    CHK(amm_decode_thumbnail_ex(in,sizeof in,64,48,bad[i],NULL,&im)==AMM_ERR_INVALID_ARG,\"preview option range\");\n"
-      "    CHK(!strcmp(amm_last_error(),\"amm: invalid decode_thumbnail preview option\"),\"preview option text\");\n"
-      "    CHK(atomic_load(&g_execute_calls)==calls && im.width==777 && im.data==NULL,\"rejected preview runs nothing\");\n"
-      "  }\n"
-      "  int calls=atomic_load(&g_execute_calls); amm_image_init(&im);\n"
-      "  CHK(amm_decode_thumbnail_ex(in,sizeof in,0,48,2,NULL,&im)==AMM_ERR_INVALID_ARG &&\n"
-      "      !strcmp(amm_last_error(),\"amm: invalid decode_thumbnail max dimensions\"),\"dimensions checked first\");\n"
-      "  CHK(amm_decode_thumbnail_ex((const uint8_t *)&im,sizeof im,64,48,2,NULL,&im)==AMM_ERR_INVALID_ARG &&\n"
-      "      !strcmp(amm_last_error(),\"amm: invalid decode_thumbnail preview option\"),\"preview checked before overlap\");\n"
-      "  CHK(atomic_load(&g_execute_calls)==calls,\"rejected thumbnails stay off the worker\");\n"
-      "  in[0]=1; amm_image_init(&im);\n"
-      "  CHK(amm_decode_thumbnail_ex(in,sizeof in,64,48,1,NULL,&im)==AMM_ERR_CORRUPT_INPUT,\"preview thumbnail error\");\n"
-      "  CHK(live_count()==live0 && im.data==NULL,\"failed preview thumbnail frees its output\"); in[0]=0;\n"
-      "  /* The Android bridge builds this vector itself and submits it through the hidden entry. */\n"
-      "  in[2]=15; amm_image_init(&im);\n"
-      "  const int64_t cmd[]={(int64_t)(uintptr_t)in,8,0,(int64_t)(uintptr_t)&im,70,52,1};\n"
-      "  CHK(amm_run(9,cmd,NULL,&im,(int64_t)sizeof im,NULL)==AMM_OK,\"direct thumbnail submission\");\n"
-      "  CHK(atomic_load(&g_trace_kind)==9 && g_trace[4]==70 && g_trace[5]==52 && g_trace[6]==1,\"direct thumbnail arguments\");\n"
-      "  check_image_source(&im,9,21,15,1); amm_image_free(&im);\n"
-      "  g_cases+=11;\n"
-      "}\n"
-      "#else\n"
-      "static void thumbnail_calls(int live0) {\n"
-      "  (void)live0;\n"
-      "  uint8_t in[8]={0,20,11,0,0,0,0,0}; AmmImage im; amm_image_init(&im); im.width=777;\n"
-      "  int calls=atomic_load(&g_execute_calls);\n"
-      "  CHK(amm_decode_thumbnail_ex(in,sizeof in,64,48,1,NULL,&im)==AMM_ERR_PROFILE_DISABLED,\"preview thumbnail disabled\");\n"
-      "  CHK(!strcmp(amm_last_error(),\"amm: decode_thumbnail disabled in AMM_PROFILE=0 (decode-only)\"),\"disabled thumbnail text\");\n"
-      "  CHK(amm_decode_thumbnail_ex(in,sizeof in,64,48,2,NULL,&im)==AMM_ERR_PROFILE_DISABLED,\"profile checked before preview\");\n"
-      "  CHK(amm_decode_thumbnail(in,sizeof in,64,48,NULL,&im)==AMM_ERR_PROFILE_DISABLED,\"thumbnail disabled\");\n"
-      "  CHK(atomic_load(&g_execute_calls)==calls && im.width==777 && im.data==NULL,\"disabled thumbnails run nothing\");\n"
-      "  g_cases+=3;\n"
-      "}\n"
-      "#endif\n"
-      ""))
+  ;; What hooks/hooks.als recorded: the commands so far, and the kind and words of the last one. A word is an address or a number.
+  (extern-c execute-calls "cb_execute_calls" () -> i64)
+  (extern-c trace-kind "cb_trace_kind" () -> i64)
+  (extern-c trace-word "cb_trace" ((i i64)) -> i64)
+  (extern-c trace-address "cb_trace" ((i i64)) -> u64)
+  ;; The hidden entry that the Android bridge submits through.
+  (extern-c submit "amm_run" ((kind i64) (args c-ptr) (lim c-ptr) (out c-ptr) (size i64) (outlen c-ptr)) -> i32)
+
+  ;; Sets the scripted input at p: the outcome, one less than the output length, the seed, and whether to ignore a preview.
+  (def set-input! ((p int) (tag i64) (n i64) (seed i64) (main i64)) -> int !ffi
+    (put-bytes! p (list tag (fxand n 255) (fxand seed 255) main 0 0 0 0)))
+
+  ;; True when the numbers of the last argument vector from word i on are xs.
+  (def trace? ((i i64) (xs (list i64))) -> bool !ffi
+    (or (null xs) (and (= (trace-word i) (car xs)) (trace? (fx+ i 1) (cdr xs)))))
+
+  ;; The image that the scripted reply for kind must become: n bytes from seed on, and the source of its pixels. A region publishes
+  ;; stored pixels, so its orientation says nothing.
+  (def- check-image-source ((im int) (kind i64) (n i64) (seed i64) (source i64)) -> i64 (!io !ffi)
+    (progn
+      (chk (and (= (img-struct-size im) 48) (not (= (img-data im) 0)) (= (img-len im) n)) "image ownership")
+      (chk (and (= (img-width im) (fx+ 100 kind)) (= (img-height im) 50) (= (img-channels im) 4) (= (img-pixel-format im) 3))
+           "image fields")
+      (chk (and (= (img-orientation im) (if (fx= kind 7) 1 6)) (= (img-orientation-applied im) (if (fx= kind 7) 0 1)))
+           "image orientation")
+      (chk (= (img-thumbnail-source im) source) "image thumbnail source")
+      (check-bytes (img-data im) 0 n seed)))
+  (def- check-bytes ((p int) (i i64) (n i64) (seed i64)) -> i64 (!io !ffi)
+    (cond ((fx= i n) 0)
+          ((= (u8@ p i) (fxand (fx+ seed (fx* i 7)) 255)) (check-bytes p (fx+ i 1) n seed))
+          (t (die "image bytes" i (u8@ p i)))))
+  (def check-image ((im int) (kind i64) (n i64) (seed i64)) -> i64 (!io !ffi) (check-image-source im kind n seed 0))
+
+  ;; Every call of the shared read path hands the worker the same three words and nothing else.
+  (def check-read-trace ((kind i64) (in int) (n i64) (out int)) -> i64 (!io !ffi)
+    (progn
+      (chk (and (= (trace-kind) kind) (= (trace-word 12) 0) (= (trace-word 13) 512)) "read dispatch")
+      (chk (and (= (trace-address 0) in) (= (trace-word 1) n) (= (trace-address 2) out)) "read arguments")
+      (chk (trace? 3 '(-777 -777 -777 -777 -777 -777 -777 -777 -777)) "read vector length")))
+
+  ;; ---- Thumbnails ----
+
+  (def thumbnail-calls ((full bool) (live0 i64)) -> i64 (!io !ffi)
+    (with-bufs ((in 8) (im 48))
+      (set-input! in 0 20 11 0)
+      (sdk-image-init im)
+      (if full
+        (progn
+          (thumbnail-options in im)
+          (thumbnail-refusals in im live0)
+          (thumbnail-submission in im)
+          (tally 11))
+        (progn (thumbnail-disabled in im) (tally 3)))))
+
+  ;; A decode-only build refuses every thumbnail before it looks at the arguments.
+  (def- thumbnail-disabled ((in int) (im int)) -> i64 (!io !ffi)
+    (let ((calls (execute-calls)))
+      (img-width! im 777)
+      (chk (= (sdk-thumbnail-ex in 8 64 48 1 0 im) 7) "preview thumbnail disabled")
+      (chk (equal (last-error) "amm: decode_thumbnail disabled in AMM_PROFILE=0 (decode-only)") "disabled thumbnail text")
+      (chk (= (sdk-thumbnail-ex in 8 64 48 2 0 im) 7) "profile checked before preview")
+      (chk (= (sdk-thumbnail in 8 64 48 0 im) 7) "thumbnail disabled")
+      (chk (and (= (execute-calls) calls) (= (img-width im) 777) (= (img-data im) 0)) "disabled thumbnails run nothing")))
+
+  ;; Dimensions, limits and the preview option all reach the worker, and the result says which pixels it holds.
+  (def- thumbnail-options ((in int) (im int)) -> i64 (!io !ffi)
+    (with-bufs ((lim 48))
+      (chk (= (sdk-thumbnail in 8 64 48 0 im) 0) "thumbnail call")
+      (chk (and (= (trace-kind) 9) (= (trace-word 12) 0) (= (trace-word 13) 512)) "thumbnail dispatch")
+      (chk (and (= (trace-address 0) in) (= (trace-word 1) 8) (= (trace-address 2) 0) (= (trace-address 3) im)
+                (= (trace-word 7) -777)) "thumbnail spans")
+      (chk (trace? 4 '(64 48 0)) "plain thumbnail asks for the main image")
+      (check-image im 9 21 11)
+      (sdk-image-free im)
+      (sdk-limits-default lim)
+      (u8! in 2 12)
+      (sdk-image-init im)
+      (chk (= (sdk-thumbnail-ex in 8 65 49 1 lim im) 0) "preview thumbnail call")
+      (chk (and (= (trace-address 2) lim) (trace? 4 '(65 49 1))) "preview argument reaches the worker")
+      (check-image-source im 9 21 12 1)
+      (sdk-image-free im)
+      ;; Asking doesn't guarantee the preview, and the published source has to say so.
+      (u8! in 2 13)
+      (u8! in 3 1)
+      (sdk-image-init im)
+      (chk (and (= (sdk-thumbnail-ex in 8 66 50 1 0 im) 0) (= (trace-word 6) 1)) "preview fallback call")
+      (check-image im 9 21 13)
+      (sdk-image-free im)
+      (u8! in 3 0)
+      (u8! in 2 14)
+      (sdk-image-init im)
+      (chk (= (sdk-thumbnail-ex in 8 65535 1 0 0 im) 0) "explicit main thumbnail")
+      (chk (trace? 4 '(65535 1 0)) "explicit main arguments")
+      (check-image im 9 21 14)
+      (sdk-image-free im)
+      0))
+
+  ;; Preview options from 2 on are invalid, and then nothing runs or changes.
+  (def- bad-previews ((in int) (im int) (options (list i64))) -> i64 (!io !ffi)
+    (if (null options) 0
+      (let ((calls (execute-calls)))
+        (sdk-image-init im)
+        (img-width! im 777)
+        (chk (= (sdk-thumbnail-ex in 8 64 48 (car options) 0 im) 1) "preview option range")
+        (chk (equal (last-error) "amm: invalid decode_thumbnail preview option") "preview option text")
+        (chk (and (= (execute-calls) calls) (= (img-width im) 777) (= (img-data im) 0)) "rejected preview runs nothing")
+        (bad-previews in im (cdr options)))))
+
+  ;; Dimensions come before the preview option, and that comes before an overlap of input and output.
+  (def- thumbnail-refusals ((in int) (im int) (live0 i64)) -> i64 (!io !ffi)
+    (progn
+      (bad-previews in im '(2 3 4294967295))
+      (let ((calls (execute-calls)))
+        (sdk-image-init im)
+        (chk (and (= (sdk-thumbnail-ex in 8 0 48 2 0 im) 1)
+                  (equal (last-error) "amm: invalid decode_thumbnail max dimensions")) "dimensions checked first")
+        (chk (and (= (sdk-thumbnail-ex im 48 64 48 2 0 im) 1)
+                  (equal (last-error) "amm: invalid decode_thumbnail preview option")) "preview checked before overlap")
+        (chk (= (execute-calls) calls) "rejected thumbnails stay off the worker"))
+      (u8! in 0 1)
+      (sdk-image-init im)
+      (chk (= (sdk-thumbnail-ex in 8 64 48 1 0 im) 4) "preview thumbnail error")
+      (chk (and (= (live-count) live0) (= (img-data im) 0)) "failed preview thumbnail frees its output")
+      (u8! in 0 0)
+      0))
+
+  ;; The Android bridge builds this vector itself: input, length, limits, output, width, height and preview.
+  (def- thumbnail-submission ((in int) (im int)) -> i64 (!io !ffi)
+    (with-bufs ((cmd 56))
+      (u8! in 2 15)
+      (sdk-image-init im)
+      (u64! cmd 0 in)
+      (u64! cmd 8 8)
+      (u64! cmd 16 0)
+      (u64! cmd 24 im)
+      (u64! cmd 32 70)
+      (u64! cmd 40 52)
+      (u64! cmd 48 1)
+      (chk (= (submit 9 cmd 0 im 48 0) 0) "direct thumbnail submission")
+      (chk (and (= (trace-kind) 9) (trace? 4 '(70 52 1))) "direct thumbnail arguments")
+      (check-image-source im 9 21 15 1)
+      (sdk-image-free im)
+      0))
 )

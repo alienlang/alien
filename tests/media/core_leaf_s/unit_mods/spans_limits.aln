@@ -1,0 +1,62 @@
+;;; tests/media/core_leaf_s/unit_mods/spans_limits.aln -- Overlap, struct, text, limits and span checks of the core leaf.
+
+(module core_leaf_s.unit_mods.spans_limits
+  (export test-overlap-and-limits)
+  (import core_leaf_s.driver_kit :only (with-bufs buf buf-free chk text?))
+  (import core_leaf_s.leaf_abi :only (img-struct-size img-data img-width lim-struct-size lim-auto-orient lim-auto-orient!
+                                      lim-max-input-bytes! lim-max-pixels! lim-max-bytes!))
+  (import sdk_c_driver.support_mods.heap :only (fill u8@ u32@ u64@ u32!))
+
+  (def test-overlap-and-limits () -> i64 (!io !ffi)
+    (progn (overlaps) (structs-and-text) (limits) (input-spans)))
+
+  ;; NULL, empty, exact, adjacent, partial, and high addresses that only an unsigned compare orders right.
+  (def- overlaps () -> i64 (!io !ffi)
+    (progn
+      (chk (and (= (spans-overlap 0 10 100 10) 0) (= (spans-overlap 100 0 100 10) 0)) 1)
+      (chk (and (= (spans-overlap 100 10 100 10) 1) (= (spans-overlap 100 10 110 10) 0)) 2)
+      (chk (and (= (spans-overlap 100 10 109 1) 1) (= (spans-overlap 109 1 100 10) 1)) 3)
+      (chk (= (spans-overlap -16 8 -8 8) 0) 4)
+      (chk (= (spans-overlap -16 9 -8 8) 1) 5)
+      (chk (= (spans-overlap 100 -1 200 1) 1) 6)))
+
+  (def- structs-and-text () -> i64 (!io !ffi)
+    (with-bufs ((im 48) (cb 6))
+      (fill im 170 48)
+      (chk (and (= (zero-struct im 48) 1) (= (img-struct-size im) 48) (= (img-data im) 0) (= (img-width im) 0)) 7)
+      (chk (= (zero-struct im 3) 0) 8)
+      (fill cb 85 6)
+      (chk (and (= (copy-null cb 6 0) 0) (= (u8@ cb 0) 0)) 9)
+      (chk (and (= (copy-cstr cb 6 "abcdefghi") 5) (text? cb "abcde")) 10)))
+
+  ;; A record that states a size of 4 is only 4 bytes long, so Memcheck sees a leaf that reads more of it.
+  (def- limits () -> i64 (!io !ffi)
+    (with-bufs ((short 4) (wire 56) (lim 48))
+      (u32! short 0 4)
+      (chk (and (= (lim-span 0 48) 0) (= (lim-span short 48) 4)) 11)
+      (chk (= (load-pack-limits short 4 wire 56) 0) 12)
+      (chk (= (load-pack-limits 0 0 wire 56) 67108864) 13)
+      (chk (and (= (u64@ wire 0) 16384) (= (u64@ wire 16) 16777216) (= (u64@ wire 24) 67108864) (= (u32@ wire 48) 1)
+                (= (u32@ wire 52) 67108864)) 14)
+      (chk (and (= (leaf-limits-default lim 48) 1) (= (lim-struct-size lim) 48) (= (lim-auto-orient lim) 1)) 15)
+      (chk (= (lim-span lim 48) 48) 16)
+      (lim-max-input-bytes! lim 1234)
+      (chk (= (load-pack-limits lim 48 wire 56) 1234) 17)
+      (lim-max-input-bytes! lim 134217728)
+      (chk (= (load-pack-limits lim 48 wire 56) 67108864) 18)
+      ;; The largest cap on pixels and on bytes is 2^60 - 1.
+      (lim-max-pixels! lim 1152921504606846976)
+      (chk (= (load-pack-limits lim 48 wire 56) 0) 19)
+      (lim-max-pixels! lim 1152921504606846975)
+      (lim-max-bytes! lim 18446744073709551615)
+      (chk (= (load-pack-limits lim 48 wire 56) 0) 20)
+      (lim-max-bytes! lim 1024)
+      (lim-auto-orient! lim 2)
+      (chk (= (load-pack-limits lim 48 wire 56) 0) 21)))
+
+  (def- input-spans () -> i64 (!io !ffi)
+    (progn
+      (chk (and (= (check-in-span 0 10 100) 1) (= (check-in-span 1 0 100) 1)) 22)
+      (chk (and (= (check-in-span 1 268435457 67108864) 1) (= (check-in-span 1 -1 67108864) 1)) 23)
+      (chk (and (= (check-in-span 1 67108865 67108864) 3) (= (check-in-span 1 67108864 67108864) 0)) 24)))
+)

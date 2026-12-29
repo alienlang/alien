@@ -1,0 +1,130 @@
+;;; tests/media/core_boundary/entry_mods/harness.aln -- Builds the Alien harness and its Typed Alien-S hooks, checks their C
+;;; declarations, and runs a harness binary under Memcheck.
+
+(module entry_mods.harness
+  (export must build-harness harness-inputs memcheck-modes)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Run a command that must succeed, keeping its output around for the failure message.
+  (def must ((label str) (cmd (list str))) -> str !exec
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat "core_boundary_test: " label " failed:\n" (at r 1) (at r 2))))))
+
+  ;; Compile the pure Alien program src to tmp/name.o, with its own directory, lib and tests/media as module roots.
+  (def- compile-program ((root str) (tmp str) (target str) (src str) (name str) (extra (list str))) -> str !exec
+    (let* ((obj (cat tmp "/" name ".o"))
+           (_ (must (cat "program " name)
+                    (append (list (cat root "/build/alien") "-O2" "--verify-ir" "--target" target "--lib-dir" (cat root "/lib")
+                                  "--lib-dir" (cat root "/tests/media") "--file" (cat root "/tests/media/" src) "--out-obj" obj)
+                            extra))))
+      obj))
+
+  ;; The C functions that hooks.als may call. For write, bit 1 says that the text may be a static.
+  (def- hook-imports () -> str
+    (cat "malloc,free,sched_yield,exit,write:b2,amm_host_alloc,amm_host_alloc_meta,amm_decode,amm_image_init,amm_image_free,"
+         "cb_profile"))
+
+  ;; Compile hooks/name.als to its object with the machine code verified. The signature companions make the linker check the calls
+  ;; between hooks.
+  (def- compile-hooks ((root str) (tmp str) (target str) (name str)) -> str !exec
+    (let* ((obj (cat tmp "/hooks_" name ".o"))
+           (_ (must (cat "hooks " name)
+                    (list (cat root "/build/alien") "--alien-s" "--hidden" "--target" target "-O2" "--allow-static-mut"
+                          "--allow-extern-c" "--verify-ir" "--emit-leaf-sigs" "--allow-extern-leaf" (hook-imports)
+                          "--file" (cat root "/tests/media/core_boundary/hooks/" name ".als") "--out-obj" obj))))
+      obj))
+
+  ;; Verify the hooks for every hosted target. The objects of this host are built last, over the others.
+  (def- verify-hooks ((root str) (tmp str) (targets (list str))) -> i64 !exec
+    (if (null targets) 0
+      (progn
+        (compile-hooks root tmp (car targets) "hooks")
+        (compile-hooks root tmp (car targets) "full")
+        (compile-hooks root tmp (car targets) "decode_only")
+        (verify-hooks root tmp (cdr targets)))))
+
+  ;; Position after the C identifier at i.
+  (def- name-end ((o str) (i i64)) -> i64
+    (let ((c (byte o i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)) (name-end o (fx+ i 1)) i)))
+
+  ;; Assembly labels for the signature companions that object bytes o name from position i on. A C function has none, so its
+  ;; importer would not link. The companions of the cb_* hooks stay undefined here, because their own objects must define them.
+  (def- companion-labels ((o str) (i i64) (mac bool)) -> str
+    (let ((k (string-find o "xa_leafsig_" i)))
+      (if (fx< k 0) ""
+        (let* ((nm (sub o k (name-end o k))) (sym (if mac (cat "_" nm) nm)))
+          (cat (if (s/contains nm "_cb_") ""
+                 (cat (if mac (cat ".globl " sym "\n.weak_definition ") ".weak ") sym "\n" sym ":\n"))
+               (companion-labels o (fx+ k (len nm)) mac))))))
+
+  ;; Write the labels for hooks.als as tmp/hooks_sigs.s.
+  (def- write-labels ((tmp str) (hooks str) (target str)) -> i64 (!fs !fs-ro)
+    (let ((mac (s/ends-with target "-darwin")))
+      (write-file (cat tmp "/hooks_sigs.s")
+                  (cat ".text\n" (companion-labels (read-file hooks) 0 mac)
+                       (if mac "" ".section .note.GNU-stack,\"\",%progbits\n")))
+      0))
+
+  ;; Alien sources that declare amm_* functions or fields.
+  (def- declaring-sources ((root str)) -> (list str)
+    (let ((dir (cat root "/tests/media/")))
+      (list (cat dir "core_leaf_s/leaf_abi.aln") (cat dir "core_leaf_s/sdk_abi.aln") (cat dir "core_boundary/hooks/hooks.als")
+            (cat dir "core_boundary/hooks/decode_only.als") (cat dir "core_boundary/leaf_driver.aln")
+            (cat dir "core_boundary/teardown_driver.aln")
+            (cat dir "core_boundary/mods/harness_scenarios_mods/image_thumb.aln")
+            (cat dir "core_boundary/mods/harness_scenarios_mods/wrapper.aln")
+            (cat dir "core_boundary/mods/harness_scenarios_mods/lifecycle.aln"))))
+
+  ;; File src of the media core as the compiler reads it with the flags extra, without comments and disabled code. The result is an
+  ;; argument of abi_check for group.
+  (def- preprocessed ((cc str) (root str) (tmp str) (group str) (src str) (extra (list str))) -> str !exec
+    (let ((core (cat root "/ext/media_mobile/core")) (out (cat tmp "/abi_" group ".h")))
+      (must (cat "preprocessed " src)
+            (append (list cc "-std=c11" "-E" "-P" (cat "-I" core) (cat "-I" tmp)) (append extra (list "-x" "c" (cat core "/" src) "-o" out))))
+      (cat group "=" out)))
+
+  ;; Compare those declarations with the generated headers and amm_core. A public function has to be in amm_core.h, as an
+  ;; application sees it. Only the functions that abi_check.aln lists as hidden come from amm_core.c.
+  (def- check-declarations ((cc str) (root str) (tmp str) (target str)) -> str !exec
+    (let* ((obj (compile-program root tmp target "core_leaf_s/abi_check.aln" "abi_check" (list "--caps" "io,fs-ro")))
+           (bin (cat tmp "/abi_check"))
+           (_ (must "abi_check link" (list cc obj "-lm" "-lpthread" "-o" bin))))
+      (s/trim (must "C declarations"
+                    (append (list bin (cat "leaf=" tmp "/amm_leaf_s.h") (cat "native=" tmp "/amm_native.h")
+                                  (preprocessed cc root tmp "sdk" "amm_core.h" nil)
+                                  (preprocessed cc root tmp "testing" "amm_core.h" (list "-DAMM_TESTING"))
+                                  (preprocessed cc root tmp "hidden" "amm_core.c" (list "-DAMM_TESTING" "-DAMM_PROFILE=1")) "--")
+                            (declaring-sources root))))))
+
+  ;; Build everything that every harness binary shares. The headers of the leaf and of the native library must be in tmp.
+  (def build-harness ((cc str) (root str) (tmp str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((_1 (compile-program root tmp target "core_boundary/harness.aln" "harness" (list "--strict-types" "--caps" "ffi,io")))
+           (_2 (verify-hooks root tmp (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" target)))
+           (_3 (write-labels tmp (cat tmp "/hooks_hooks.o") target)))
+      (print (cat "[OK] core_boundary_test C declarations: " (check-declarations cc root tmp target)))
+      0))
+
+  ;; Linker inputs of a harness binary for one AMM_PROFILE, beside the wrapper and the leaf.
+  (def harness-inputs ((tmp str) (prof str)) -> (list str)
+    (list (cat tmp "/harness.o") (cat tmp "/hooks_hooks.o") (cat tmp (if (equal prof "0") "/hooks_decode_only.o" "/hooks_full.o"))
+          (cat tmp "/hooks_sigs.s")))
+
+  ;; Suppresses one false positive of the glibc loader; tests/media/memcheck/support.aln explains it.
+  (def- write-suppression ((tmp str)) -> str !fs
+    (let ((path (cat tmp "/loader.supp")))
+      (write-file path (cat "{\n   glibc_ld_preload_strcmp_avx2_uninit\n   Memcheck:Cond\n   fun:strcmp\n"
+                            "   fun:_dl_name_match_p\n   ...\n   fun:handle_preload_list\n}\n"))
+      (cat "--suppressions=" path)))
+
+  ;; Run each scenario of bin under Memcheck, which must report no error and no lost block.
+  (def memcheck-modes ((tmp str) (bin str) (ms (list str))) -> i64 (!fs !exec)
+    (if (null ms)
+      0
+      (let ((r (sh/exec-env (list (cons "DEBUGINFOD_URLS" ""))
+                 (list "valgrind" "-q" "--error-exitcode=99" "--leak-check=full" (write-suppression tmp) bin (car ms)) "")))
+        (if (fx= (at r 0) 0) (memcheck-modes tmp bin (cdr ms))
+          (error (cat "core_boundary_test: Memcheck of " bin " " (car ms) " failed (rc=" (str (at r 0)) "):\n" (at r 1)
+                      (at r 2))))))))

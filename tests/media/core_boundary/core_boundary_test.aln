@@ -16,15 +16,17 @@
 ;;; against the object for Linux, Android, iOS, and macOS targets. It doesn't replace a real
 ;;; Android NDK or Xcode build, which the SDK packager tests also leave to those hosts.
 ;;; Run from the repository root. The last line is CORE_BOUNDARY_TEST_OK.
-;;; The C harness text lives under tests/media/core_boundary/mods/, and the build, scenario, and
-;;; planted-fault helpers live under tests/media/core_boundary/entry_mods/.
+;;; Both clean harnesses also run under Memcheck when Valgrind is there.
+;;; The harness is tests/media/core_boundary/harness.aln with the modules under mods/, all pure Alien, and
+;;; the functions that amm_core.c calls back are Typed Alien-S leaves under hooks/. No C is compiled but amm_core.c.
+;;; The build, scenario, driver and planted-fault helpers live under tests/media/core_boundary/entry_mods/.
+;;; Join of W93 R1 (7107311583a7) leaf/teardown drivers with W111 R2 (76e9eba21f49) pure Alien harness.
 
 (import sh :as sh)
 (import str :as s)
-(import mods.harness_model :only (harness-c-1 harness-c-2))
-(import mods.harness_scenarios :only (harness-c-3a harness-c-3 harness-c-4))
 (import entry_mods.builds :only (need targets compile-leaf tracked check-targets build-bin run-modes emit-native-hdr build-driver run-leaf-driver
                                    run-teardown-driver))
+(import entry_mods.harness :only (build-harness memcheck-modes))
 (import entry_mods.mutants :only (modes leaf-mutants driver-mutants core-mutants run-mutants run-driver-mutants run-teardown-mutant))
 
 ;; Alien target name of this host, or "" when the SDK has no native build for it.
@@ -33,26 +35,39 @@
     (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux")
           ((equal u "Darwin arm64") "aarch64-apple-darwin") (t ""))))
 
-;; Verify the targets, run both profiles clean, then kill every planted fault.
+;; Run the full-profile scenarios and the decode-only direct and wrap scenarios under Memcheck, or say that there is no Valgrind.
+(def- memcheck ((tmp str) (full-bin str) (decode-bin str)) -> i64 (!io !fs !exec)
+  (if (null (sh/which "valgrind"))
+    (progn (print "[SKIP] core_boundary_test (Valgrind): valgrind not found") 0)
+    (progn
+      (memcheck-modes tmp full-bin (modes))
+      (memcheck-modes tmp decode-bin (list "direct" "wrap"))
+      (print "[OK] core_boundary_test (Valgrind Memcheck: 0 errors, 0 leaks, both profiles)")
+      0)))
+
+;; Verify the targets, run both profiles clean, the W93 drivers, then kill every planted fault.
 (def- run-all ((root str) (tmp str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((leaf (cat root "/ext/media_mobile/core/amm_core_leaf_s.als"))
          (core (cat root "/ext/media_mobile/core/amm_core.c"))
-         (_1 (write-file (cat tmp "/harness.c") (cat (harness-c-1) (harness-c-2) (harness-c-3a) (harness-c-3) (harness-c-4))))
-         (_2 (check-targets root tmp leaf (targets)))
-         (_3 (emit-native-hdr root tmp))
+         (_1 (check-targets root tmp leaf (targets)))
+         (_2 (emit-native-hdr root tmp))
          (tracked-src (cat tmp "/tracked.als"))
          (_8 (write-file tracked-src (tracked (read-file leaf))))
          (leaf-o (compile-leaf root tmp tracked-src target nil "leaf-host" t))
+         (_3 (build-harness cc root tmp target))
          (driver (build-driver root tmp target "leaf_driver"))
          (steps (run-leaf-driver cc tmp driver leaf-o))
-         (_6 (need (and (fx= (at steps 0) 0) (equal (at steps 1) "LEAF_DRIVER_OK steps=3072 records=3 commands=8 frees=5 requests=8\n")) (cat "leaf driver failed:\n" (at steps 1))))
-         (full (run-modes (build-bin cc root tmp leaf-o core "1" "clean-full") (modes) ""))
-         (_4 (need (fx= (at full 0) 0) (cat "full profile failed:\n" (at full 1))))
-         (decode (run-modes (build-bin cc root tmp leaf-o core "0" "clean-decode") (list "direct" "wrap") ""))
-         (_5 (need (fx= (at decode 0) 0) (cat "decode-only profile failed:\n" (at decode 1))))
+         (_4 (need (and (fx= (at steps 0) 0) (equal (at steps 1) "LEAF_DRIVER_OK steps=3072 records=3 commands=8 frees=5 requests=8\n")) (cat "leaf driver failed:\n" (at steps 1))))
+         (full-bin (build-bin cc root tmp leaf-o core "1" "clean-full"))
+         (full (run-modes full-bin (modes) ""))
+         (_5 (need (fx= (at full 0) 0) (cat "full profile failed:\n" (at full 1))))
+         (decode-bin (build-bin cc root tmp leaf-o core "0" "clean-decode"))
+         (decode (run-modes decode-bin (list "direct" "wrap") ""))
+         (_6 (need (fx= (at decode 0) 0) (cat "decode-only profile failed:\n" (at decode 1))))
+         (_7 (memcheck tmp full-bin decode-bin))
          (teardown-o (build-driver root tmp target "teardown_driver"))
          (teardown (run-teardown-driver cc root tmp teardown-o leaf-o core))
-         (_7 (need (and (fx= (at teardown 0) 0) (equal (at teardown 1) "TEARDOWN_DRIVER_OK\n")) (cat "teardown driver failed:\n" (at teardown 1))))
+         (_9 (need (and (fx= (at teardown 0) 0) (equal (at teardown 1) "TEARDOWN_DRIVER_OK\n")) (cat "teardown driver failed:\n" (at teardown 1))))
          (k4 (run-teardown-mutant cc root tmp teardown-o leaf-o core))
          (k1 (run-mutants cc root tmp target tracked-src core leaf-o t (leaf-mutants) 0))
          (k3 (run-driver-mutants cc root tmp target tracked-src driver (driver-mutants) 0))
