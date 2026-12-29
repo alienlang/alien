@@ -108,15 +108,6 @@
   (def- nsv-leaf-set () -> (tuple str (list str))
     (vec "am_" (list "am_https_url_valid" "am_nsv_ws" "am_nsv_string" "am_nsv_parse")))
 
-  ;; Filter prototype lines in am_ios_leaf_s.h down to the four native-service exports.
-  (def- nsv-header-protos ((xs (list str))) -> (list str)
-    (cond
-      ((null xs) nil)
-      ((or (s/starts-with (car xs) "int64_t am_https_url_valid(")
-           (s/starts-with (car xs) "int64_t am_nsv_"))
-       (cons (car xs) (nsv-header-protos (cdr xs))))
-      (t (nsv-header-protos (cdr xs)))))
-
   ;; Audit all 8 shipped targets at -Os and -O2: --verify-ir, 0 UND, exact hidden exports, headers and AArch64 regs.
   (def- nsv-audit-targets ((root str) (wd str) (src str)) -> i64 (!io !fs-ro !exec)
     (let* ((alien (sh/path-join root "build/alien"))
@@ -124,11 +115,13 @@
            (lf (nsv-leaf-set))
            (job-os (vec (sh/path-join root src) "am_native_service_os" lf (list "--verify-ir" "-Os")))
            (job-o2 (vec (sh/path-join root src) "am_native_service_o2" lf (list "--verify-ir" "-O2")))
-           (want (nsv-header-protos (oa/protos "am_" (read-file (sh/path-join root "ext/touch/ios/am_ios_leaf_s.h")))))
            (f1 (oa/run-targets alien job-os wd specs 0))
-           (f2 (oa/run-targets alien job-o2 wd specs 0)))
+           (f2 (oa/run-targets alien job-o2 wd specs 0))
+           (want (if (or (not (= f1 0)) (not (= f2 0))) nil
+                   (oa/protos "am_" (read-file (sh/path-join wd "am_native_service_o2_x86-64-linux.h"))))))
       (cond
-        ((or (> (+ f1 f2) 0) (not (= (len want) 4))
+        ((or (not (= (len want) 4))
+             (not (equal (common/abi-digest want) "e795f299b62dd4f037925ccaf20cbf790af1b1bd112d973309c73d696085d290"))
              (not (null (oa/header-drift job-os wd specs want)))
              (not (null (oa/header-drift job-o2 wd specs want))))
          (progn (print-err "[FAIL] am_native_service 8-target -Os/-O2 object or header audit") -1))

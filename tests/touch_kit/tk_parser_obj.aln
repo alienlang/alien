@@ -107,22 +107,23 @@
           (pin (car p) (if (integerp got) (str got) value) (cdr p)))
         (check-constants facts kind (cdr xs)))))
 
-  ;; The engine's types, beside the header with the validator.
-  (def- engine-header () -> str "ext/touch/core/am_runtime.h")
+  ;; Both compilation modes see the generated leaf ABI, the engine types and the C inline wrapper.
+  (def- header-args ((nsv-header str)) -> (list str)
+    (list "-include" nsv-header "-include" "ext/touch/core/am_runtime.h" "ext/touch/ios/am_ios_leaf_s.h"))
 
   ;; AST types preserve signedness and pointee widths that the raw FFI cannot check.
-  (def- check-prototypes ((cc str) (header str) (xs (list (pair str str)))) -> bool !exec
+  (def- check-prototypes ((cc str) (headers (list str)) (xs (list (pair str str)))) -> bool !exec
     (if (null xs) t
       (let* ((p (car xs))
-             (ast (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
-                              "-include" (engine-header) "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" (cat "-ast-dump-filter=" (car p)) header)
+             (ast (run! (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
+                                      "-fsyntax-only" "-Xclang" "-ast-dump" "-Xclang" (cat "-ast-dump-filter=" (car p))) headers)
                         "" (cat "TouchKit C11 prototype " (car p)))))
         (if (s/contains ast (cat " " (car p) " '" (cdr p) "'")) t
           (error (cat "TouchKit C11 ABI: " (car p) " prototype changed; expected " (cdr p))))
-        (check-prototypes cc header (cdr xs)))))
+        (check-prototypes cc headers (cdr xs)))))
 
   ;; Retain the old C shim's ABI, wire constant, and prototype pins in Alien.
-  (def- check-abi ((cc str) (header str) (lines (list str))) -> bool !exec
+  (def- check-abi ((cc str) (headers (list str)) (lines (list str))) -> bool !exec
     (let ((facts (index-debug lines (map))))
       (check-layout facts "AmNativeServiceArgs" 10016 nil)
       (check-layout facts "AmTNode" 0 '(("extra_off" . 24) ("prop_count" . 28) ("field_id" . 36) ("total_items" . 68)))
@@ -140,7 +141,7 @@
           ("AM_VIEW_TEXT_FIELD" . "6") ("AM_VIEW_IMAGE" . "7") ("AM_VIEW_LAZY_LIST" . "9") ("AM_VIEW_NATIVE" . "12")
           ("AM_PROP_TEXT" . "100") ("AM_PROP_PLACEHOLDER" . "101") ("AM_PROP_ASSET_ID" . "102") ("AM_PROP_A11Y_ROLE" . "104")
           ("AM_PROP_NATIVE_KIND" . "108") ("AM_PROP_NATIVE_CONFIG" . "109")))
-      (check-prototypes cc header
+      (check-prototypes cc headers
         '(("am_app_read_effects" . "int (AmApp *, const uint8_t **, uint32_t *)")
           ("am_validate_native_service_json" . "int (const char *, const uint8_t *, size_t, AmNativeServiceArgs *)")))))
 
@@ -153,16 +154,12 @@
   ;; Emit the static definitions from the shipped header, then give only the validator external linkage.
   ;; Clang's final optimization drops the remaining unreferenced internal functions.
   (def build ((cc str) (dir str) (nsv-header str)) -> str !exec
-    ;; Including both headers makes Clang reject drift in every emitted native-service declaration.
-    (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c"
-                "-include" nsv-header "-fsyntax-only" "ext/touch/ios/am_ios_leaf_s.h")
-          "" "TouchKit native-service header agreement")
-    (let* ((header "ext/touch/ios/am_ios_leaf_s.h") (obj (cat dir "/tk_parser.o"))
-           (ir (run! (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c" "-Dinline="
-                           "-O2" "-g" "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-fdebug-macro"
-                           "-Xclang" "-femit-all-decls" "-Xclang" "-disable-llvm-passes" "-S" "-emit-llvm" "-include" (engine-header) header "-o" "-")
+    (let* ((headers (header-args nsv-header)) (obj (cat dir "/tk_parser.o"))
+           (ir (run! (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c" "-Dinline="
+                                   "-O2" "-g" "-fstandalone-debug" "-fno-eliminate-unused-debug-types" "-fdebug-macro"
+                                   "-Xclang" "-femit-all-decls" "-Xclang" "-disable-llvm-passes" "-S" "-emit-llvm" "-o" "-") headers)
                      "" "TouchKit C11 parser frontend")))
-      (check-abi cc header (s/split-lines ir))
+      (check-abi cc headers (s/split-lines ir))
       (run! (list cc "-x" "ir" "-O2" "-c" "-" "-o" obj)
         (expose ir "am_validate_native_service_json")
         "TouchKit C11 parser object")
