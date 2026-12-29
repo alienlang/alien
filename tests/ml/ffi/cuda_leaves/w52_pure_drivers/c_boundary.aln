@@ -3,7 +3,7 @@
 ;;; Two callback types have more parameters than the 16 of an Alien callback, and one has 18: blas-boundary hands their words
 ;;; to the driver as an array. The dispatchers under test are static functions of ext/ml/alien_ml_rt.c, and a few functions
 ;;; that they call have to be the driver's: a runtime boundary includes that file with those calls renamed, and lists the
-;;; addresses that the driver calls.
+;;; addresses that the driver calls. The main function is static there, so the compiler drops what these addresses don't reach.
 
 (module w52_pure_drivers.c_boundary
   (export blas-boundary flash-boundary quant-boundary)
@@ -55,6 +55,7 @@ extern __typeof__(rt_cuda_sm90a_dense_bshd_attn_fp8_fwd) trace_hopper_fp8;
 #define rt_cuda_sm90a_wgmma_free trace_hopper_free
 #define rt_cuda_sm90a_dense_bshd_attn_fwd trace_hopper_fwd
 #define rt_cuda_sm90a_dense_bshd_attn_fp8_fwd trace_hopper_fp8
+__attribute__((unused)) static int rt_daemon_main(int argc, char **argv);
 #define main rt_daemon_main
 #include \"alien_ml_rt.c\"
 #undef main
@@ -75,6 +76,7 @@ void *const trace_entries[] = {
 #include \"rt_path_guard.h\"
 bool trace_cublas_init(RtState *st);
 #define rt_cublas_init(st) trace_cublas_init(st)
+__attribute__((unused)) static int rt_daemon_main(int argc, char **argv);
 #define main rt_daemon_main
 #include \"alien_ml_rt.c\"
 #undef main
