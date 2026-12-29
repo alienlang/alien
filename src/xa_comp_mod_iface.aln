@@ -314,7 +314,9 @@
          (fn-lbl-map0 (map-fold (lambda (m k v) (put m k v)) fn-lbl-map-ext fn-lbl-map-loc))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
          (lmod0 (xa-air-opt-compile-hmod-cw-on-pgo-prof nil hmod nil nil nil nil (xa-cmod-rmv-opt-prof mod1ty)))
-         (lmod (if acr-mode (xa-xao-acr-rewrite-lmod lmod0 mod1ty ext-sigs preempt-p) lmod0))
+         (lmod (cond (acr-mode (xa-xao-acr-rewrite-lmod lmod0 mod1ty ext-sigs preempt-p))
+                     ((and xaoa-p (xa-cli-xaoa-nojit-p)) (xa-air-opt-no-sb2-mod lmod0))
+                     (t lmod0)))
          (verify-ir (xa-cli-verify-ir-p))
          (_verify (if verify-ir (xa-air-m4b-require-verified (xa-air-verify-mod-ext-opts lmod nil ext-sigs)) t))
          (lfuncs (xa-air-mod-funcs lmod))
@@ -2979,7 +2981,6 @@
   (cond ((null xs) nil)
         ((fx<= k 0) t)
         (t (xa-air-pwf-len-gt-p (cdr xs) (fx- k 1)))))
-
 ;; Restrict `xa-air-ipa-len-range-l-ptw-par` on large PTW batches to the kept-twin 2-hop caller/callee subgraph
 ;; (100% sound: delegates excluded-function escape marking and order-preserving merge to shared `xa-air-ipa-ext-out`
 ;; and `xa-air-ipa-merge-sub`).

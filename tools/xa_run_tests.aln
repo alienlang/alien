@@ -1686,6 +1686,7 @@
     (xrt-cmd-job "f32-cvt-fma-parity" "" (xrt-aln-script repo "tests/multi_target/optimizer/f32_cvt_fma_parity_test.aln" nil) env wd 180)
     (xrt-cmd-job "w4k-avx2-mem-vbcast-parity" "" (xrt-aln-script repo "tests/multi_target/codegen/w4k_avx2_mem_vbcast_parity_test.aln" nil) env wd 180)
     (xrt-cmd-job "sweep33-compiler-bigo-scaling" "" (xrt-aln-script repo "tests/multi_target/toolchain/sweep33_compiler_bigo_scaling_test.aln" nil) env wd 180)
+    (xrt-cmd-job "xaoa-x64-encoder" "" (xrt-aln-script repo "tests/multi_target/lib_objects/xaoa_x64_encoder_test.aln" nil) env wd 180)
     (xrt-cmd-job "unboxed-u64-hash" "" (xrt-aln-script repo "tests/multi_target/runtime/unboxed_u64_hash_test.aln" nil) env wd 180)
     (xrt-cmd-job "compiler-fast-xao" "" (xrt-aln-script repo "tests/multi_target/toolchain/compiler_fast_xao_test.aln" nil) env wd 1200)
     (xrt-cmd-job "stdlib-xao10-xis" "" (xrt-aln-script repo "tests/multi_target/lib_objects/stdlib_xao10_xis_test.aln" nil) env wd 600)

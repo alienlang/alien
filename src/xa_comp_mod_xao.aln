@@ -83,48 +83,23 @@
   (let ((r (xa-xao-enc-text-chs codeinsts)))
     (list (nth 0 r) (xa-chunks-to-bytes (nth 1 r)) (nth 2 r) (nth 3 r))))
 
-;; Encode one relaxed x86-64 `fspan` chunk at base offset `base`, emitting `TEXT_REL32` (0) for cross-span/ext
-;; jumps & calls and `RIP_REL32` (1) for all RIP-relative loads/stores (`op 15/16/17/180`).
-(def- xa-xaoa-x64-span-loop (insts pos base tbl chs defs rels)
-  (if (null insts)
-    (list pos chs defs rels)
-    (let* ((ins (car insts)) (rem (cdr insts)) (op (car ins)))
-      (cond
-        ((equal op 0)
-         (let ((lbl (nth 1 ins)))
-           (xa-xaoa-x64-span-loop rem pos base tbl chs
-             (if (stringp lbl) (cons (cons lbl (+ base pos)) defs) defs) rels)))
-        ((or (equal op 7) (equal op 9))
-         (let ((opc (if (equal op 7) 233 232)) (lbl (nth 1 ins)))
-           (if (xa-sb-has-p lbl tbl)
-             (xa-xaoa-x64-span-loop rem (+ pos 5) base tbl (xa-enc-rel5-raw opc lbl pos tbl chs) defs rels)
-             (xa-xaoa-x64-span-loop rem (+ pos 5) base tbl (cons (xa-pk1-u32 opc 0) chs) defs
-               (cons (list 0 (+ base (+ pos 1)) lbl) rels)))))
-        ((equal op 5)
-         (let ((cc (nth 1 ins)) (lbl (nth 2 ins)))
-           (if (xa-sb-has-p lbl tbl)
-             (xa-xaoa-x64-span-loop rem (+ pos 6) base tbl (xa-enc-jcc-raw cc lbl pos tbl chs) defs rels)
-             (let ((pk (xa-pk2-u32 15 (+ 128 (xa-cc-code cc)) 0)))
-               (xa-xaoa-x64-span-loop rem (+ pos 6) base tbl (cons pk chs) defs
-                 (cons (list 0 (+ base (+ pos 2)) lbl) rels))))))
-        ((or (equal op 15) (equal op 16) (equal op 17))
-         (let* ((opc (cond ((equal op 15) 141) ((equal op 16) 139) (t 137)))
-                (r (if (equal op 17) (nth 2 ins) (nth 1 ins)))
-                (lbl (if (equal op 17) (nth 1 ins) (nth 2 ins)))
-                (pk (xa-pk3-u32 (xa-rex 1 (xa-reg-hi r) 0 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0)))
-           (xa-xaoa-x64-span-loop rem (+ pos 7) base tbl (cons pk chs) defs
-             (cons (list 1 (+ base (+ pos 3)) lbl) rels))))
-        ((equal op 180)
-         (let* ((xmm (nth 1 ins)) (lbl (nth 2 ins))
-                (sz (if (fx= (xa-reg-hi (xa-chk-reg16 xmm "movdqu-xrip")) 1) 9 8)))
-           (xa-xaoa-x64-span-loop rem (+ pos sz) base tbl (xa-enc-movdqu-xrip-ext xmm chs) defs
-             (cons (list 1 (+ base (+ pos (- sz 4))) lbl) rels))))
-        ((equal op 420)
-         (xa-xaoa-x64-span-loop rem (+ pos 9) base tbl (xa-enc-vbcast-yrip-ext (nth 1 ins) (nth 3 ins) chs) defs
-           (cons (list 1 (+ base (+ pos 5)) (nth 2 ins)) rels)))
-        (t
-         (let* ((sz (xa-inst-size ins pos)) (nchs (xa-enc-inst-raw ins pos tbl chs)))
-           (xa-xaoa-x64-span-loop rem (+ pos sz) base tbl nchs defs rels)))))))
+;; Move one span's forward streamed chunks onto `chs` at text offset `base`. Each unresolved `(lbl . next)` patch becomes a
+;; zero rel32 plus an `xrel2` `(kind off lbl addend)`: `TEXT_REL32` (0) after a 1-2 byte jmp/call/jcc opcode, else
+;; `RIP_REL32` (1); `addend` is the tag folded into `lea [rip+lbl+tag]`. Returns `(list end-pos chs rels)`.
+(def- xa-xaoa-x64-take-stream (cacc (pos i64) (base i64) (plen i64) chs rels)
+  (if (null cacc)
+    (list pos chs rels)
+    (let ((el (car cacc)))
+      (if (pairp el)
+        (xa-xaoa-x64-take-stream (cdr cacc) (fx+ pos 4) base 0 (cons (xa-pk-u32 0) chs)
+          (cons (list (if (fx>= plen 3) 1 0) (fx+ base pos) (car el) (fx- (fx+ pos 4) (cdr el))) rels))
+        (let ((n (cond ((stringp el) (len el)) ((fx< el 0) (fx- 0 el)) (t (fxshr el 56)))))
+          (xa-xaoa-x64-take-stream (cdr cacc) (fx+ pos n) base n (cons el chs) rels))))))
+
+;; Prepend forward span-relative `(lbl . off)` definitions to reversed `defs`, rebased to text offset `base`.
+(def- xa-xaoa-rebase-defs (sdefs (base i64) defs)
+  (if (null sdefs) defs
+    (xa-xaoa-rebase-defs (cdr sdefs) base (cons (cons (car (car sdefs)) (fx+ base (cdr (car sdefs)))) defs))))
 
 ;; Extend the most-recently-emitted `fspan`'s byte length by `pad` so NOP padding stays contiguous with `[0, text_len)`.
 (def- xa-xaoa-pad-prev-fspan (fspans pad)
@@ -133,24 +108,27 @@
     (let ((p (car fspans)))
       (cons (list (nth 0 p) (nth 1 p) (fx+ (nth 2 p) pad) (nth 3 p) (nth 4 p)) (cdr fspans)))))
 
-;; Relax and encode each x86-64 `fspan` independently so cross-span jumps NEVER relax to 2-byte `rel8`,
-;; computing `align = max(base_align, max_internal_align_op)` (capped at 64) and padding `base` BEFORE recording start offset.
+;; Encode each x86-64 `fspan` independently with the per-function streaming encoder of direct builds, under the fusion
+;; mode in spec slot 4 (`nil`: none). Cross-span jumps never relax to 2-byte `rel8`. `align = max(base_align,
+;; max_internal_align_op)` (capped at 64) pads `base` before the start offset is recorded.
 (def- xa-xaoa-enc-x64-spans-loop (specs base chs defs rels fspans)
   (if (null specs)
     (list base (xa-chunks-to-bytes (reverse chs)) (reverse defs) (reverse rels) (reverse fspans))
     (let* ((sp (car specs))
            (ir (nth 1 sp))
            (aln (xa-xaoa-ir-max-align-x64 ir (nth 2 sp)))
-           (rel (xa-relax-code-chunk ir 0 0 nil))
-           (slen0 (nth 0 rel))
-           (pad (if (and (fx> slen0 0) (not (null fspans))) (fxand (fx- 0 base) (fx- aln 1)) 0))
+           (sr (xa-par-stream-fn-mode ir (list 0 (map) nil) nil (xa-nth-safe 4 sp)))
+           (slen (car (car sr)))
+           (pad (if (and (fx> slen 0) (not (null fspans))) (fxand (fx- 0 base) (fx- aln 1)) 0))
            (base1 (fx+ base pad))
            (chs0 (if (fx> pad 0) (xa-push-nops-raw pad chs) chs))
            (fs0 (xa-xaoa-pad-prev-fspan fspans pad))
-           (r (xa-xaoa-x64-span-loop (nth 2 rel) 0 base1 (nth 1 rel) chs0 defs rels))
-           (slen (nth 0 r))
+           (r (xa-xaoa-x64-take-stream (reverse (nth 2 (car sr))) 0 base1 0 chs0 rels))
            (nf (if (fx> slen 0) (cons (list (nth 0 sp) base1 slen aln (nth 3 sp)) fs0) fs0)))
-      (xa-xaoa-enc-x64-spans-loop (cdr specs) (+ base1 slen) (nth 1 r) (nth 2 r) (nth 3 r) nf))))
+      (if (not (fx= (nth 0 r) slen))
+        (error (cat "xa-xaoa: x86-64 span size mismatch in " (nth 0 sp)))
+        (xa-xaoa-enc-x64-spans-loop (cdr specs) (fx+ base1 slen) (nth 1 r)
+          (xa-xaoa-rebase-defs (reverse (cdr sr)) base1 defs) (nth 2 r) nf)))))
 
 ;; Encode x86-64 `span-specs` into `(list total-len text-bytes defs xrel2-list fspans)` for `XAOA`.
 (def xa-xaoa-enc-text-x64 (span-specs)
@@ -1822,7 +1800,8 @@
          (fn-lbl-map-loc (xa-air-build-fn-lbl-map mod1ty top-fn))
          (fn-lbl-map0 (map-fold (lambda (m k v) (put m k v)) fn-lbl-map-ext fn-lbl-map-loc))
          (data-map (xa-be-x64-build-data-map-loop mod-data (map)))
-         (lmod (xa-air-opt-compile-hmod-cw-on-pgo-prof nil hmod nil nil nil nil (xa-cmod-rmv-opt-prof mod1ty)))
+         (lmod0 (xa-air-opt-compile-hmod-cw-on-pgo-prof nil hmod nil nil nil nil (xa-cmod-rmv-opt-prof mod1ty)))
+         (lmod (if (and xaoa-p (xa-cli-xaoa-nojit-p)) (xa-air-opt-no-sb2-mod lmod0) lmod0))
          (verify-ir (xa-cli-verify-ir-p))
          (_verify (if verify-ir (xa-air-m4b-require-verified (xa-air-verify-mod-ext-opts lmod nil ext-sigs)) t))
          (lfuncs (xa-air-mod-funcs lmod))

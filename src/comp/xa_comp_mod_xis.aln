@@ -4,7 +4,7 @@
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, <= 3,000 LOC file cap, <= 150 LOC/fn).
 
 ;; ============================================================================
-;; 1. Post-`--` CLI Flag Readers (`--xaoa`, `--xaoa-jit`, `--stdlib-unit`, `--xis-*`)
+;; 1. Post-`--` CLI Flag Readers (`--xaoa`, `--xaoa-jit`, `--xaoa-nojit`, `--stdlib-unit`, `--xis-*`)
 ;; ============================================================================
 
 ;; Scan post-`--` argv for exact flag `want`, or last `pfx` `=`-flag suffix.
@@ -21,6 +21,8 @@
             (t (xa-cli-eq-flag-loop (cdr av) pfx plen best))))))
 (def xa-cli-xaoa-p () (!io !try) (let ((av (xa-cli-argv-after-dd))) (or (xa-cli-xaoa-flag-loop av "--xaoa") (xa-cli-xaoa-flag-loop av "--xao10"))))
 (def xa-cli-xaoa-jit-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--xaoa-jit"))
+;; True when the caller promises that the unit is never linked with the JIT runtime, so `TC[sandbox]` never becomes 2.
+(def xa-cli-xaoa-nojit-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--xaoa-nojit"))
 (def xa-cli-xaoa-climain-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--xaoa-climain"))
 (def- xa-cli-stdlib-unit-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--stdlib-unit"))
 (def- xa-cli-xis-out () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-out=" 10 nil))
@@ -582,7 +584,7 @@
       (xa-xaoa-build-fspans (cdr specs) (cdr smarks) total-len
         (if (fx> slen 0) (cons (list (nth 0 sp) off slen (nth 2 sp) (nth 3 sp)) acc) acc)))))
 
-;; Build per-function span specs `(list sym ir-list align flags)` from compiled `(irs, fns)` lists.
+;; Build per-function span specs `(list sym ir-list align flags x64-fusion-mode)` from compiled `(irs, fns)` lists.
 (def- xa-xaoa-fn-specs-loop (irs fns fn-lbl-map pub-set base-fl stdlib-p is-a64 mod acc)
   (if (or (null irs) (null fns))
     (reverse acc)
@@ -592,7 +594,7 @@
            (lbl (if (and (pairp ent) (pairp (cdr ent)) (stringp (car (cdr ent)))) (car (cdr ent)) (cat "xfn:" fnm)))
            (fl (if (and (fx= base-fl 0) (not stdlib-p) (xa-sb-has-p fnm pub-set)) 4 base-fl)))
       (xa-xaoa-fn-specs-loop (cdr irs) (cdr fns) fn-lbl-map pub-set base-fl stdlib-p is-a64 mod
-        (cons (list lbl ir (if is-a64 4 1) fl) acc)))))
+        (cons (list lbl ir (if is-a64 4 1) fl 'user-xao) acc)))))
 
 ;; Split `init-ir` at `(label "xa_top_<objid>")` into `is_init_root` (1) and optional `is_top_root` (2) spans.
 (def- xa-xaoa-split-init-loop (ir top-lbl is-a64 acc)
@@ -613,12 +615,12 @@
          (tsp (xa-xaoa-fn-specs-loop t-irs t-fns fn-lbl-map pub-set 2 stdlib-p is-a64 mod nil))
          (aln (if is-a64 4 1))
          (isp (xa-xaoa-split-init-loop init-ir (cat "xa_top_" objid) is-a64 nil))
-         (s-init (if (null (car isp)) nil (list (list initlbl (car isp) aln (if (equal objid "std_") 0 1)))))
-         (s-top (if (null (cdr isp)) nil (list (list (cat "xa_top_" objid) (cdr isp) aln (if (equal objid "std_") 0 2)))))
+         (s-init (if (null (car isp)) nil (list (list initlbl (car isp) aln (if (equal objid "std_") 0 1) 'user-xao))))
+         (s-top (if (null (cdr isp)) nil (list (list (cat "xa_top_" objid) (cdr isp) aln (if (equal objid "std_") 0 2) 'user-xao))))
          (s-hk (if (null hook-ir) nil (list (list (cat objid "x_hooks") hook-ir aln 0))))
          (usp (if (null usp0) nil
                 (let* ((ru (reverse usp0)) (last (car ru))
-                       (nlast (list (nth 0 last) (xa-append-fast (nth 1 last) (list bt-ins)) (nth 2 last) (nth 3 last))))
+                       (nlast (list (nth 0 last) (xa-append-fast (nth 1 last) (list bt-ins)) (nth 2 last) (nth 3 last) (nth 4 last))))
                   (reverse (cons nlast (cdr ru)))))))
     (xa-append-fast (if (null usp) (list (list bt-end-lbl (list bt-ins) 16 0)) usp)
       (xa-append-fast tsp (xa-append-fast s-hk (xa-append-fast s-init s-top))))))
@@ -733,7 +735,7 @@
   (if (null rs) (list smap srev cnt chunks)
     (let* ((r (car rs)) (rt (xa-xaoa-resolve-tid (nth 2 r) xaoa-loc smap srev cnt)))
       (xa-xaoa-pack-span-rels psec (cdr rs) xaoa-loc (nth 1 rt) (nth 2 rt) (nth 3 rt)
-        (cons (xa-xaoa-pack-xrel2-one psec (nth 0 r) (nth 1 r) (nth 0 rt) 0) chunks)))))
+        (cons (xa-xaoa-pack-xrel2-one psec (nth 0 r) (nth 1 r) (nth 0 rt) (or (xa-nth-safe 3 r) 0)) chunks)))))
 (def- xa-xaoa-convert-loc-map (ks lm sec-lens out)
   (if (null ks) out
     (let* ((k (car ks)) (v (get lm k)) (s7 (fxand (fxshr v 29) 3)) (off (fxand v 536870911))

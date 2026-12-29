@@ -1192,18 +1192,6 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
 
 ---
 
-### Native IR Verifier Condition Flags
-
-The freestanding static-data verifier keeps a compare record separate from register values. Flag writers replace
-that record. A flag-preserving instruction keeps it only if all named operands still hold their compared values.
-For example, x86-64 `movzx` and AArch64 `orr` preserve flags, while `bzhi`, `ucomiss` and `fcmp` do not.
-
-For AArch64 in-place `subs`, N and Z describe the machine result. Signed and unsigned ordering describe the
-original operand. The verifier reconstructs that operand only if the entire inverse interval fits in signed
-64 bits; otherwise it keeps the edge without narrowing. In immediate `adds` and `subs`, operand 31 reads SP
-but destination 31 discards the result as XZR. The safepoint verifier tracks stack-derived results in real
-registers, including for immediates shifted by 12. Register `cmp` and `tst` read XZR, not SP.
-
 ## Known Issues & Open Work
 
 - **Legacy `append` on flat vectors**: An untyped call such as `(append (vec 1 2) (vec 3))` may return only the second vector. Use [`vec-append`](api-reference.md#family-preserving-vector-operations), which checks that both operands belong to the same vector family and copies both payloads.
@@ -1425,12 +1413,12 @@ registers, including for immediates shifted by 12. Register `cmp` and `tst` read
   unchecked cast; parameters met only in argument positions, and every non-claiming instantiation, are
   unaffected. The one exemption is a generic ADT constructor the compiler generated: its body only stores its
   parameters behind the variant tag, so the producer keeps `(__xa_vec_lit <tag>)` as the body of its interface stub
-  ([`xa-xif-ctor-body`](../src/xa_comp_mod_iface.aln#L1035)) and an importer records the name as a proven constructor
-  ([`xa-xif-put-xctor`](../src/xa_comp_mod_iface.aln#L1443)) when that tag belongs to the ADT the stub
+  ([`xa-xif-ctor-body`](../src/xa_comp_mod_iface.aln#L1037)) and an importer records the name as a proven constructor
+  ([`xa-xif-put-xctor`](../src/xa_comp_mod_iface.aln#L1445)) when that tag belongs to the ADT the stub
   returns. The proof comes from the producer alone and is never inferred from a signature: a user function or an
   override of a constructor, whatever its name and type, publishes no proof and stays refused, and a build with
   `--check-contracts` trusts none. A constructor of an effect-parameterized ADT takes the `keep-cap` branch of
-  [`xa-xif-sig-line-pair`](../src/xa_comp_mod_iface.aln#L990) instead, because its stub has to carry the capability
+  [`xa-xif-sig-line-pair`](../src/xa_comp_mod_iface.aln#L992) instead, because its stub has to carry the capability
   spec, so it publishes no proof either and a claiming instantiation of it still fails closed. A `match` binder
   never calls the field's accessor, so it takes the field type the
   `data` declaration gives, even when a module keeps the accessor private or a definition replaces it. Whole-program builds

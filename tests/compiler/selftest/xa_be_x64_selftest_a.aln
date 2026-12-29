@@ -1231,6 +1231,20 @@
          (equal (xa-be-x64-clo-lbl "__xa_b_car" hijack-fm) "rt_clo_car")
          (null (xa-be-x64-clo-lbl "__xa_b_bogus" hijack-fm)))))
 
+;; Rows `(label own any)`: `own` is what xa-fn-lbl-own-p must answer (no C symbol can be spelled like it), `any` what
+;; xa-fn-lbl-p must answer (every label the compiler gives a function). Symbols of C functions are neither.
+(def- xa-be-x64-sta-fn-lbl-ok-p ()
+  (xa-be-x64-sta-all (l own any)
+    (and (equal (if (xa-fn-lbl-own-p l) t nil) own) (equal (if (xa-fn-lbl-p l) t nil) any))
+    '(("xfn_12" t t) ("xfn_lam_3" t t) ("xfn___xa_sort_keys" t t) ("xfn:f" t t) ("xfn:f_xfn:g" t t) ("std_xfn:f" t t)
+      ("oe1_xfn:f" t t) ("o1a2b3c4d_xfn:f" t t) ("o1a2b3c4d_2_xfn:f" t t)
+      ("_c0_xfn_lam_0" nil t) ("_c12_xfn_lam_345" nil t) ("std_xfn_lam_7" nil t) ("o1a2b3c4d_xfn_lam_0" nil t)
+      ("o1a2b3c4d_2_xfn_lam_10" nil t) ("o1a2b3c4d__c3_xfn_lam_1" nil t)
+      ("host_xfn_var" nil nil) ("something_xfn_something" nil nil) ("host_xfn_lam_0" nil nil) ("std_xfn_var" nil nil)
+      ("std_xfn_lam_" nil nil) ("std_xfn_lam_0x" nil nil) ("_c0_xfn_var" nil nil) ("_c_xfn_lam_0" nil nil) ("_xfn_12" nil nil)
+      ("o1a2b3c_xfn_lam_0" nil nil) ("o1a2b3g4d_xfn_lam_0" nil nil) ("o1a2b3c4d_x_xfn_lam_0" nil nil) ("o1a2b3c4d_xfn_" nil nil)
+      ("xclo:f_xfn:1" nil nil) (".Lmt_xfn:f_0" nil nil) (".Lmt_xfn_f_0" nil nil) ("rt_b_cons" nil nil) ("" nil nil) (7 nil nil))))
+
 ;; Sub-suite 2: `l.val.bits`/`l.fix.word`, `l.clo.self`, parallel data label, stack-guard negative, H2 shift, privileged ops, M4b.
 (def- xa-be-x64-sta-priv-m4b (fn-lbl-map cmod0)
   (let* ((vb-pr (xa-air-parse-str "(air-module vb_mod (func vb_test ((x val)) -> (val) (attrs (effects) (caps)) (block entry ((x val)) (= (w i64) (l.val.bits x)) (= (y val) (l.fix.word w) (attr tag0 t)) (ret y))))"))
@@ -2528,7 +2542,7 @@
          (_ (if (xa-fev-funcall-selftest) t (error "xa-fev selftest: funcall/lam-union/metering regression"))))
     (if (not (xa-be-x64-w7-selftest))
       (xa-air-err "xa-be-x64-w7-selftest failed")
-      (let* ((abi-ok (xa-be-x64-sta-abi-ok-p))
+      (let* ((abi-ok (and (xa-be-x64-sta-abi-ok-p) (xa-be-x64-sta-fn-lbl-ok-p)))
              (pr (xa-air-parse-str (xa-be-x64-selftest-air-src))) (parsed-ok (car pr)) (mod-ir (if parsed-ok (cdr pr) nil))
              (fn-lbl-map (xa-be-x64-st-fn-lbl-map)) (cmod0 (xa-cmod-new))
              (res-full (if parsed-ok (xa-be-x64-compile-mod mod-ir fn-lbl-map cmod0 nil) (xa-air-err "parse failed")))

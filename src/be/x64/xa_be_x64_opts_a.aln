@@ -32,7 +32,7 @@
           (let ((rk (xa-be-x64-rt-fixed-arity-1 tgt)))
             ;; Fixed-arity SysV `rt_*` helpers never read closure-env `%r10` (bit 10 = 1024).
             (if (fx>= rk 0) (fxand (xa-be-x64-lv-arity-use-mask rk) 64511) 14326)))))
-      ((and (stringp tgt) (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_")) 14326)
+      ((xa-fn-lbl-own-p tgt) 14326)
       (t 14327))))
 ;; True when `xs` may call a local label via direct `(9 ".L...")` or `(59 _)` with a local-label address (`15`/`16`/`47`).
 (def xa-be-x64-lv-has-lcall-p (xs (has59 bool) (hasll bool)) -> bool

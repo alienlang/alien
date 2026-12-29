@@ -2805,7 +2805,7 @@
 ;; True when direct call `tgt` never reads `rax` on entry and unconditionally overwrites `rax`.
 (def- xa-be-x64-stt-call-kills-rax-p (tgt lbl-m) -> bool
   (and (stringp tgt) (not (has lbl-m tgt))
-       (or (and (fx>= (len tgt) 4) (string-eq-at tgt 0 "xfn_"))
+       (or (xa-fn-lbl-own-p tgt)
            (equal tgt "rt_alloc") (equal tgt "rt_b_cons")
            (equal tgt "rt_b_equal") (equal tgt "rt_b_str_eq"))))
 

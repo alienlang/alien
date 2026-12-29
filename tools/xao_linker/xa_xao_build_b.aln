@@ -1650,7 +1650,7 @@
          (otel (if (fx>= (string-find tc-mode "+otel" 0) 0) "1" "0")) (lse (or (xal-a64-lse-dd-flag tc-mode) ""))
          (dp (or (xal-a64-dp-dd-flag tc-mode) "")))
     (bytes-concat (list (xal-sc-lp target) (xal-sc-lp tc) (xal-sc-lp o2) (xal-sc-lp fpc)
-                        (xal-sc-lp otel) (xal-sc-lp lse) (xal-sc-lp dp)))))
+                        (xal-sc-lp otel) (xal-sc-lp lse) (xal-sc-lp dp) (xal-sc-lp (if (xal-sc-mode-has-p tc-mode "scjit") "jit" ""))))))
 
 ;; Ensure lazy snapshot file `snap` exists on disk for stdlib unit `u` before handing it to a compiler subprocess.
 (def- xal-sc-ensure-snap ((bdir str) (u vec) (snap str)) -> bool (!io !fs !try)
@@ -1882,8 +1882,9 @@
     (t (xal-sc-closure-all-std-ok (cdr ord) urecs l2-fail))))
 
 ;; Format compiler post-`--` args for XAOA compile jobs (`-O2`, `--xaoa`, `--strict-types`/`--no-typecheck`, `--verify-ir`, etc.).
+;; Every mode but `+scjit` promises units that they are never linked with the JIT runtime (`--xaoa-nojit`).
 (def- xal-sc-comp-dd-flags ((tc-mode str) (is-std-unit bool) (owner str) (xis-out str) (xis-in str) (ver-ir bool)) -> xal-StrList
-  (let* ((f0 (list "--xaoa")) (f1 (if ver-ir (cons "--verify-ir" f0) f0))
+  (let* ((f0 (if (xal-sc-mode-has-p tc-mode "scjit") (list "--xaoa") (list "--xaoa" "--xaoa-nojit"))) (f1 (if ver-ir (cons "--verify-ir" f0) f0))
          (f2 (if (xal-o2-mode-p tc-mode) (cons "-O2" f1) f1))
          (f3 (if (fx>= (string-find tc-mode "+fp-contract=fast" 0) 0) (cons "--fp-contract=fast" f2) f2))
          (f4 (if (fx>= (string-find tc-mode "+otel" 0) 0) (cons "--otel" f3) f3))
@@ -2862,7 +2863,7 @@
          (cli-sha (if (fx> (len cli-bin0) 0) (xal-sc-image-sha cli-bin0) lnk-sha))
          (tr (cond ((at pin 3) (vec 'ok (vec nil (at pin 3))))
                    ((or (null lnk-sha) (null cli-sha) (null bdir)) (vec 'ok (vec nil "Cannot hash the running alien-link / CLI image or create a private build dir")))
-                   (t (xa-try (lambda () (bind (r e) (xal-sc-build-in-bdir upaths out-elf sd (at an 1) bdir sinfo (vec (at pin 0) (at pin 1) lnk-sha cli-sha strict)
+                   (t (xa-try (lambda () (bind (r e) (xal-sc-build-jit-retry upaths out-elf sd (at an 1) bdir sinfo (vec (at pin 0) (at pin 1) lnk-sha cli-sha strict)
                                                           std-root ntgt tc-mode ver-ir wb-pair t0) (vec r e)))))))
          (err0 (if (eq (at tr 0) 'ok) (at (at tr 1) 1) (str (at tr 1))))
          (err (if (and err0 (string-eq-at err0 0 "[xif-unsupported]")) (cat "stdlib-cache-bypass: " err0) err0)))
@@ -2871,7 +2872,7 @@
     (if err (xal-fail-staged sinfo err) (values (put (at (at tr 1) 0) 3 store-path) nil))))
 
 ;; Core body executing inside private temp dir `bdir` (always cleaned up by caller); `pin = #(comp-snap comp lnk cli strict)`.
-(def- xal-sc-build-in-bdir ((upaths xal-StrList) (out-elf str) (store-dir str) (secret any) (bdir str) stage-info (pin vec)
+(def xal-sc-build-in-bdir ((upaths xal-StrList) (out-elf str) (store-dir str) (secret any) (bdir str) stage-info (pin vec)
                             (std-root str) (target str) (tc-mode str) (ver-ir bool) (wb-pair xal-IntPair) (t-tot0 i64)) (!io !fs !exec !actors !try)
   (xal-let-chain (xal-sc-syn-fail syn comp-snap bdir) ((t-scan0 (sys-time-ns)) (syn nil)
        (comp-snap (at pin 0)) (comp-sha (at pin 1)) (strict (at pin 4))
@@ -2947,6 +2948,7 @@
        ;; ONE runtime per family from post-expansion compiled facts (never a no-parallelism variant; every program-dependent
        ;; alias is link-time): JIT iff a compiled unit names a JIT entry, custom-CLI `_start` iff a unit defines `xa-cli-main`.
        (jit-p (xal-sc-objs-jit-p (if inc-std (cons std-obj u-objs) u-objs))) (cm-p (and (not jit-p) (xal-sc-objs-climain-p u-objs)))
+       (retry (and jit-p (not (xal-sc-mode-has-p tc-mode "scjit")))) (syn (if retry nil syn)) (fail-when retry "stdlib-cache-jit-retry")
        (bind-ok (rt-raw rt-hit rterr)
          (xal-sc-ensure-base-xaoa store-dir secret comp-snap bdir (cat "_rt_" (xal-sha256-hex (cat rt-fam (cond (jit-p "J") (cm-p "C") (t "G")))) ".bun")
            (if (equal target "aarch64-linux") "xa-compile-rt-xao7-a64" "xa-compile-rt-xao7-air-x64")

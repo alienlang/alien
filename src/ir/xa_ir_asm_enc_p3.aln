@@ -504,3 +504,45 @@
     ((or (and (equal sym "__environ@GOT") (has om "__environ")) (and (equal sym "__environ") (has ext-idx-m "__environ@GOT")))
      (error "Linux target cannot declare extern-c '__environ' (conflicts with libc __environ@GOT)"))
     (t nil)))
+
+;; End index of the run of decimal (or, with `hex-p`, lowercase hex) digits of `s` that starts at `i` and stops before `n`.
+(def- xa-fn-lbl-digits-end (s i n hex-p)
+  (if (and (fx< i n)
+           (let ((c (char-code-at s i))) (or (and (fx>= c 48) (fx<= c 57)) (and hex-p (fx>= c 97) (fx<= c 102)))))
+    (xa-fn-lbl-digits-end s (fx+ i 1) n hex-p)
+    i))
+
+;; End index of the unit prefix the build driver gives an XAO unit: `std_`, `o<8 hex digits>_` or, when two units share a
+;; hash, `o<8 hex digits>_<idx>_`. 0 when `s` (length `n`) starts with none of them.
+(def- xa-fn-lbl-unit-end (s n)
+  (cond
+    ((string-eq-at s 0 "std_") 4)
+    ((and (fx> n 10) (string-eq-at s 0 "o") (fx= (xa-fn-lbl-digits-end s 1 9 t) 9) (string-eq-at s 9 "_"))
+     (let ((e (xa-fn-lbl-digits-end s 10 n nil))) (if (and (fx> e 10) (string-eq-at s e "_")) (fx+ e 1) 10)))
+    (t 0)))
+
+;; True when `s` is exactly `[<unit>][_c<k>_]xfn_lam_<idx>` with at least one of the two prefixes: a lifted lambda of an XAO
+;; unit or of a parallel lowering chunk.
+(def- xa-fn-lbl-lam-p (s n)
+  (let* ((u (xa-fn-lbl-unit-end s n))
+         (k (if (string-eq-at s u "_c") (xa-fn-lbl-digits-end s (fx+ u 2) n nil) 0))
+         (p (if (and (fx> k (fx+ u 2)) (string-eq-at s k "_")) (fx+ k 1) u)))
+    (and (fx> p 0) (string-eq-at s p "xfn_lam_") (fx> n (fx+ p 8)) (fx= (xa-fn-lbl-digits-end s (fx+ p 8) n nil) n))))
+
+;; True when `tgt` labels an Alien function entry and no C symbol can be spelled like it: `xfn_*` (a reserved C prefix) in
+;; whole-program builds, `xfn:*` or `<objid>_xfn:*` in separately compiled XAO units (C has no `:`). Passes that drop a write
+;; of `rax` before a call must ask this one, because a variadic C callee such as `host_xfn_var` reads `al`.
+(def xa-fn-lbl-own-p (tgt)
+  (and (stringp tgt)
+       (or (string-eq-at tgt 0 "xfn_") (string-eq-at tgt 0 "xfn:")
+           (and (not (string-eq-at tgt 0 "rt_")) (not (string-eq-at tgt 0 "."))
+                (let ((c (string-find tgt ":" 0))) (and (fx> c 4) (string-eq-at tgt (fx- c 4) "_xfn:")))))))
+
+;; True when `tgt` labels an Alien function entry, prefixed lambdas included. All of them share one calling convention, so
+;; every pass that reasons about direct Alien calls must accept all of them. A C symbol can match only when it is spelled
+;; exactly like a prefixed lambda, so callers may rely on it only for facts that hold for C too (`r11`, flags, MV marker).
+(def xa-fn-lbl-p (tgt) (or (xa-fn-lbl-own-p tgt) (and (stringp tgt) (xa-fn-lbl-lam-p tgt (len tgt)))))
+
+;; True for the XAOA span modes: `'user-xao` (unit code) and `'rt-xao` (runtime routines, which keep their legacy SSE forms).
+;; Both use every scalar user fusion; `xrel2` records carry the tag of a fused `lea [rip+lbl+tag]`, which must be positive.
+(def xa-stream-xao-mode-p (mode) (or (eq mode 'user-xao) (eq mode 'rt-xao)))

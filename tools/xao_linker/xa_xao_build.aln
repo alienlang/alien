@@ -2029,6 +2029,15 @@
       (let ((e (fx+ p (len needle))))
         (or (fx= e (len mode)) (fx= (at mode e) 43) (fx= (at mode e) 58))))))
 
+;; Build with units that fold `TC[sandbox] == 2` away (`--xaoa-nojit`); once compiled facts name a JIT entry, build again under
+;; mode `+scjit`, whose units keep the check. Both unit families have separate cache keys.
+(def xal-sc-build-jit-retry ((upaths xal-StrList) (out-elf str) (store-dir str) (secret any) (bdir str) stage-info (pin vec)
+                             (std-root str) (target str) (tc-mode str) (ver-ir bool) (wb-pair xal-IntPair) (t0 i64)) (!io !fs !exec !actors !try)
+  (bind (r e) (xal-sc-build-in-bdir upaths out-elf store-dir secret bdir stage-info pin std-root target tc-mode ver-ir wb-pair t0)
+    (if (equal e "stdlib-cache-jit-retry")
+      (xal-sc-build-in-bdir upaths out-elf store-dir secret bdir stage-info pin std-root target (cat tc-mode "+scjit") ver-ir wb-pair t0)
+      (values r e))))
+
 ;; Constant-time equality comparison over fixed-length hex MAC strings.
 (def- xal-sc-ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
   (if (fx>= i n) (fx= diff 0)

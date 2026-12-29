@@ -1343,7 +1343,7 @@
 ;; True iff `lbl` starts an independent non-root x86-64 trampoline section safe to split into its own `fspan`.
 (def- xa-xaoa-tramp-cut-p (lbl)
   (and (stringp lbl)
-       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_call_clo_vec rt_tail_guard rt_x64_wr_slow rt_fma_soft_f32_pa rt_fma_soft_f64_pa rt_fmsub_soft_f32_pa rt_fmsub_soft_f64_pa rt_catch_barrier rt_b_unwind_protect rt_clone_thread rt_sb_longjmp rt_jit_invoke_tramp rt_crc32c_hw rt_x64_sys_time_ns rt_x64_u8_copy_avx512 rt_x64_detect_sse41 ")))
+       (xa-set-has lbl " rt_gc_entry rt_call_clo rt_call_clo_vec rt_tail_guard rt_x64_wr_slow rt_fma_soft_f32_pa rt_fma_soft_f64_pa rt_fmsub_soft_f32_pa rt_fmsub_soft_f64_pa rt_catch_barrier rt_b_unwind_protect rt_clone_thread rt_sb_longjmp rt_jit_invoke_tramp rt_crc32c_hw m4b_detect_sse42 rt_x64_sys_time_ns rt_x64_u8_copy_fast rt_x64_u8_copy_avx512 rt_x64_detect_sse41 ")))
 ;; True iff `lbl` starts an independent non-root AArch64 trampoline section safe to split into its own `fspan`.
 (def- xa-xaoa-tramp-cut-a64-p (lbl)
   (and (stringp lbl)
@@ -1390,7 +1390,7 @@
                      (t (xa-air-rt-x64-rewrite-ir-aliases ir1 am nil))))
            (nm (xa-air-fn-name (car fns))))
       (xa-xaoa-rt-fn-specs (cdr irs) (cdr fns) rset am is-a64 mod
-        (cons (list nm ir (if is-a64 4 1) (if (has rset nm) 8 0)) acc)))))
+        (cons (list nm ir (if is-a64 4 1) (if (has rset nm) 8 0) 'rt-xao) acc)))))
 ;; Rewrite x86-64 IR jump/call/jcc/RIP-relative target labels through alias map `am` for non-JIT `_runtime.xao10`.
 (def- xa-air-rt-x64-rewrite-ir-aliases (ir am acc)
   (if (null ir)
