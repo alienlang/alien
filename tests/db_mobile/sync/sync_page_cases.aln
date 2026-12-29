@@ -1,0 +1,222 @@
+;;; tests/db_mobile/sync/sync_page_cases.aln -- Damaged register frames, a damaged tree digest, and
+;;; managed passes that are aborted, evicted or resumed. Each refusal has a valid control beside it.
+;;; - ADRG, ADSM and ADGP need each byte of their magic word, and ADRG its whole header.
+;;; - A chunk that claims more bytes than its frame holds is refused, also when its rows decode.
+;;; - Recovery stops at a write that it can't replay, instead of leaving the row out.
+;;; - A leaf check compares both halves of the digest.
+;;; - A new pass ignores the answer to an aborted one. The paused pass unused for longest is evicted
+;;;   first. A resumed pass gets the new number of round trips, without what was left.
+;;; Pure (--caps none --strict-types). sync_page_all_test.aln runs main, which returns 0 on pass.
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.codec :as cd)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_persist :as sp)
+(import db_mobile.engine :as en)
+(import db_mobile.step_codec :as sc)
+(import sync_fixtures :as f)
+(import sync_test_replicas :only (TBLS peer row1 put1 put-range cell))
+(import sync_test_requester :only (mgr-start asks))
+
+;; ---------------------------------------------------------------------------
+;; Register frames
+;; ---------------------------------------------------------------------------
+
+;; raw with byte i replaced by b, and raw with the u32 at offset off increased by d.
+(def- with-byte ((raw str) (i i64) (b i64)) -> str
+  (cat (sub raw 0 i) (bytes-byte b) (sub raw (fx+ i 1) (len raw))))
+(def- grow-u32 ((raw str) (off i64) (d i64)) -> str
+  (let (((sb !strbuf) (strbuf-push-u32! (strbuf-new 4) (fx+ (bytes-u32-at raw off) d))))
+    (cat (sub raw 0 off) (strbuf-to-str sb) (sub raw (fx+ off 4) (len raw)))))
+
+;; bad? holds for raw with any one of its bytes 0..i changed.
+(def- each-magic-byte ((name str) (raw str) (i i64) (bad? (fn (str) bool))) -> bool
+  (or (fx< i 0)
+      (and (f/chk (cat name " magic byte " (str i)) (bad? (with-byte raw i (fx+ (at raw i) 1))))
+           (each-magic-byte name raw (fx- i 1) bad?))))
+
+;; The first n bytes of raw are no ADRG, for n and every shorter length.
+(def- short-adrg ((raw str) (n i64) (bad? (fn (str) bool))) -> bool
+  (or (fx< n 0)
+      (and (f/chk (cat "ADRG of " (str n) " bytes") (bad? (sub raw 0 n)))
+           (short-adrg raw (fx- n 1) bad?))))
+
+;; The row of replica a as the only pair of a frame.
+(def- one-pair ((a sy/SyncReplica)) -> (list (pair i64 sy/SyncRow)) (list (cons 1 (cell a 1))))
+
+;; ADSM and ADRG refuse a changed magic word, a header cut short, and chunks past the end.
+(def- damaged-frames () -> bool
+  (let* ((a (put1 (peer 1) 1 "one" 1.0 5000)) (fp (sy/syncreplica-schema-fp a)) (rows (one-pair a))
+         (adsm (f/must "ADSM" (sp/adsm-encode 5000 "" rows fp)))
+         (adrg (f/must "ADRG" (sp/adrg-encode a))) (bare (f/must "ADRG" (sp/adrg-encode (peer 1))))
+         (refused (sp/adsm-decode "")) (cut (sp/adrg-decode ""))
+         ;; Version 2 with one chunk: the header alone, then with the rows of adrg behind it.
+         (none2 (grow-u32 (grow-u32 bare 4 1) 12 1))
+         (adrg2 (cat none2 (sub adrg 12 16) (sub adrg 32 (len adrg))))
+         (bad-adsm (lambda ((raw str)) -> bool (equal (sp/adsm-decode raw) refused)))
+         (bad-adrg (lambda ((raw str)) -> bool (equal (sp/adrg-decode raw) cut)))
+         (adsm1 (f/must "whole ADSM" (sp/adsm-decode adsm)))
+         (adrg1 (f/must "whole ADRG" (sp/adrg-decode adrg)))
+         (chunk1 (f/must "whole ADRG chunk" (sp/adrg-decode adrg2))))
+    (and (f/chk "an empty frame is an error" (and (res/err-p refused) (res/err-p cut)))
+         (f/chk "whole ADSM" (equal rows (sp/syncmergeframe-rows adsm1)))
+         (f/chk "whole ADRG" (equal rows (sp/regckptpayload-rows adrg1)))
+         (f/chk "whole ADRG chunk" (equal rows (sp/regckptpayload-rows chunk1)))
+         (each-magic-byte "ADSM" adsm 3 bad-adsm) (each-magic-byte "ADRG" adrg 3 bad-adrg)
+         (f/want "ADRG without rows is its header" 32 (len bare))
+         (f/chk "header alone decodes" (res/ok-p (sp/adrg-decode bare)))
+         (short-adrg bare 31 bad-adrg)
+         (f/chk "ADSM chunk one byte past the end" (bad-adsm (grow-u32 adsm 20 1)))
+         (f/chk "ADRG chunk one byte past the end" (bad-adrg (grow-u32 adrg 12 1)))
+         (f/chk "ADRG version 2 chunk one byte past the end" (bad-adrg (grow-u32 adrg2 32 1)))
+         (f/chk "ADRG version 2 chunk that is missing" (bad-adrg none2)))))
+
+;; ---------------------------------------------------------------------------
+;; Replay
+;; ---------------------------------------------------------------------------
+
+;; Replay these (operation . payload) frames, from LSN 1 on, into replica rep of the new database c.
+(def- replay ((c en/CreateResult) (rep sy/SyncReplica) (frames (list (pair i64 str))))
+    -> (res/Result (? sy/SyncReplica) i64)
+  (sp/sync-drain-open (en/createresult-engine c)
+                      (f/must "manifest" (sg/admn-decode (en/createresult-manifest-bytes c)))
+                      (map) (map) rep (numbered frames 1)))
+(def- numbered ((frames (list (pair i64 str))) (lsn i64)) -> (list (pair i64 (pair i64 str)))
+  (if (null frames) nil
+    (let ((x (car frames)))
+      (cons (cons (car x) (cons lsn (cdr x))) (numbered (cdr frames) (fx+ lsn 1))))))
+
+;; Status of a failed replay, or 0; and the keys of table 1 after one that succeeds.
+(def- status ((r (res/Result (? sy/SyncReplica) i64))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err code) code)))
+(def- keys ((r (res/Result (? sy/SyncReplica) i64))) -> (list i64)
+  (let ((rep (f/must "replay" r)))
+    (if (null rep) nil (map-keys (sy/synctable-cell-rows (get (sy/syncreplica-tables rep) 1))))))
+(def- group-of ((r (res/Result (? sy/SyncReplica) i64))) -> i64
+  (let ((rep (f/must "replay" r)))
+    (if (null rep) -1
+      (match (sy/syncreplica-bind rep)
+        ((sy/BindPending g) g) ((sy/BindConfirmed g) g) ((sy/BindUnbound) 0)))))
+
+;; A group frame needs its magic word. A write whose text is too long for its column, or whose
+;; payload is cut, ends the replay with its status, although the write after it is fine.
+(def- damaged-replay () -> bool
+  (let* ((c (f/must "database" (en/eng-create (TBLS) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM)
+                                               8388608 0 11 "SALT0001")))
+         (rep (f/must "replica" (sy/sync-replica-new 11 (TBLS) nil nil 1000)))
+         (corrupt (sc/status-from-eng (en/EngBadPayload)))
+         (group (f/must "ADGP" (sp/adgp-encode 77)))
+         (join (lambda ((raw str)) -> (res/Result (? sy/SyncReplica) i64)
+                 (replay c rep (list (cons (lg/ADML-OP-GROUP) raw)))))
+         (put (lambda ((pk i64) (n i64)) -> cd/WriteOp (cd/OpPut 1 (row1 pk (f/copies 120 n) 1.0))))
+         (admw (lambda ((ops (list cd/WriteOp))) -> str (f/must "ADMW" (cd/admw-encode ops))))
+         (writes (lambda ((raw str)) -> (res/Result (? sy/SyncReplica) i64)
+                   (replay c rep (list (cons (lg/ADML-OP-WRITE) raw)
+                                       (cons (lg/ADML-OP-WRITE) (admw (list (put 3 5))))))))
+         (whole (admw (list (put 1 32) (put 2 5)))))
+    (and (f/want "whole ADGP binds the group" 77 (group-of (join group)))
+         (each-magic-byte "ADGP" group 3
+                          (lambda ((raw str)) -> bool (fx= (status (join raw)) corrupt)))
+         (f/chk "text of 32 bytes is replayed" (equal (keys (writes whole)) (list 1 2 3)))
+         (f/want "text of 33 bytes ends the replay" (sc/status-from-sync 14)
+                 (status (writes (admw (list (put 1 33) (put 2 5))))))
+         (f/want "a cut write ends the replay" corrupt
+                 (status (writes (sub whole 0 (fx- (len whole) 1))))))))
+
+;; ---------------------------------------------------------------------------
+;; Tree digest
+;; ---------------------------------------------------------------------------
+
+;; tr with this root, which only a test can build.
+(def- with-root ((tr ft/FpTree) (root ft/FpNode)) -> ft/FpTree (funcall vec-set tr 1 root))
+
+;; A leaf whose digest differs from its entries in one half only breaks the invariants.
+(def- half-digest () -> bool
+  (let ((tr (ft/fpt-put (ft/fpt-put (ft/fpt-empty) 1 (rg/make-rowdigest 11 22)) 2
+                        (rg/make-rowdigest 33 44))))
+    (match (ft/fptree-root tr)
+      ((ft/FpLeaf p c x es)
+       (let ((ok? (lambda ((hi i64) (lo i64)) -> bool
+                    (let ((x1 (rg/digest-xor x (rg/make-rowdigest hi lo))))
+                      (ft/fpt-check-invariants (with-root tr (ft/FpLeaf p c x1 es)))))))
+         (and (f/chk "leaf with its own digest" (ok? 0 0))
+              (f/chk "leaf with a wrong high half" (not (ok? 1 0)))
+              (f/chk "leaf with a wrong low half" (not (ok? 0 1))))))
+      (_ (error "FAIL: two rows are no leaf")))))
+
+;; ---------------------------------------------------------------------------
+;; Managed passes
+;; ---------------------------------------------------------------------------
+
+;; Manager and next step after b's answer to the request in st reaches the pass with who.
+(def- answered ((m sy/SyncManager) (a sy/SyncReplica) (b sy/SyncReplica) (who str) (st sy/PassStep))
+    -> (pair sy/SyncManager (? sy/PassStep))
+  (match st
+    ((sy/PassSendReq _ rq _ _)
+     (let ((resp (sy/respondresult-resp (sy/sync-respond b rq 9000 100))))
+       (if (null resp) (error "FAIL: no answer") (sy/sync-mgr-on-resp m a who resp 9000))))
+    (_ (error "FAIL: no request"))))
+
+;; Pass id of a step; 0 for no step.
+(def- pass-of ((st (? sy/PassStep))) -> i64
+  (match st
+    ((or (sy/PassSendReq p _ _ _) (sy/PassPaused p _ _) (sy/PassDone p _ _) (sy/PassFailed p _ _))
+     (sy/syncpass-pass-id p))
+    (_ 0)))
+
+;; Both passes send request 1 for the roots. The answer to the aborted one changes nothing, and the
+;; answer to the new one still counts after it.
+(def- aborted-pass () -> bool
+  (let* ((a (peer 1)) (b (put-range (peer 2) 1 5 "b" 8000))
+         (old (mgr-start (sy/sync-mgr-empty) a "b" 1 9))
+         (new (mgr-start (sy/sync-mgr-abort (car old) "b") a "b" 2 9))
+         (late (answered (car new) a b "b" (cdr old)))
+         (right (answered (car late) a b "b" (cdr new))))
+    (and (f/want "answer to the aborted pass" 0 (pass-of (cdr late)))
+         (f/chk "it leaves the new pass as it was" (equal (car late) (car new)))
+         (f/want "answer to the new pass" 2 (pass-of (cdr right))))))
+
+;; m after new passes i..n with peers p<i>, each of which pauses after its only round trip.
+(def- paused-peers ((m sy/SyncManager) (a sy/SyncReplica) (b sy/SyncReplica) (i i64) (n i64))
+    -> sy/SyncManager
+  (if (fx> i n) m
+    (let* ((who (cat "p" (str i))) (s (mgr-start m a who i 1))
+           (r (answered (car s) a b who (cdr s))))
+      (f/chk (cat who " pauses") (match (cdr r) ((sy/PassPaused _ _ _) t) (_ nil)))
+      (paused-peers (car r) a b (fx+ i 1) n))))
+
+;; Four paused passes, of which p1 is resumed. Two more peers then evict p2 and p3 in this order.
+(def- evicted-peers () -> bool
+  (let* ((a (peer 1)) (b (put-range (peer 2) 1 5 "b" 8000))
+         (m4 (car (mgr-start (paused-peers (sy/sync-mgr-empty) a b 1 4) a "p1" 999 5)))
+         (m5 (car (mgr-start m4 a "p5" 5 5))) (m6 (car (mgr-start m5 a "p6" 6 5)))
+         (kept (lambda ((m sy/SyncManager) (who str)) -> i64
+                 (pass-of (cdr (mgr-start m a who 999 5))))))
+    (and (f/want "p1 goes on after p5" 1 (kept m5 "p1")) (f/want "p5 evicts p2" 999 (kept m5 "p2"))
+         (f/want "p3 stays after p5" 3 (kept m5 "p3")) (f/want "p4 stays after p5" 4 (kept m5 "p4"))
+         (f/want "p1 goes on after p6" 1 (kept m6 "p1")) (f/want "p6 evicts p3" 999 (kept m6 "p3"))
+         (f/want "p4 stays after p6" 4 (kept m6 "p4"))
+         (f/want "four passes" 4 (sy/sync-mgr-count m6)))))
+
+;; Step of a pass that starts with 9 round trips, uses one, is resumed with n, and gets its rows.
+(def- resumed ((n i64)) -> sy/PassStep
+  (let* ((a (peer 1)) (b (put-range (peer 2) 1 5 "b" 8000))
+         (s (mgr-start (sy/sync-mgr-empty) a "b" 1 9)) (r (answered (car s) a b "b" (cdr s)))
+         (again (mgr-start (car r) a "b" 1 n)))
+    (match (cdr (answered (car again) a b "b" (cdr again)))
+      (nil (error "FAIL: answer not taken")) (st st))))
+
+;; The rows use up a resumed pass of one round trip; with two it goes on and asks for the roots.
+(def- resumed-budget () -> bool
+  (and (f/chk "two round trips go on" (equal (asks (resumed 2)) (list (sy/ReqRoots))))
+       (f/chk "one round trip pauses" (match (resumed 1) ((sy/PassPaused _ _ _) t) (_ nil)))))
+
+;; Run every group; 0 iff all pass.
+(def main () -> i64
+  (if (and (damaged-frames) (damaged-replay) (half-digest) (aborted-pass) (evicted-peers)
+           (resumed-budget))
+    0 1))
