@@ -61,12 +61,28 @@
 ;; Adversarial fixture descriptor (source inputs, tier, expected tap status and text).
 (struct AdvCase (name str) (a str) (b str) (defs str) (expr str) (tier i64) (want-st i64) (want-text str))
 
+(def- str-repeat ((n i64) (s str)) -> str (if (<= n 0) "" (cat s (str-repeat (- n 1) s))))
+
 ;; Build string equality work-budget fixture for op ("str-eq" or "=").
 (def- eq-work-str-case ((name str) (op str)) -> AdvCase
   (make-AdvCase name "2100" "0"
     (cat "(def- dbl ((n i64) (s str)) -> str (if (<= n 0) s (dbl (- n 1) (str-cat s s))))\n"
          "(def- eqs-loop ((n i64) (x str) (y str) (acc i64)) -> i64 (if (<= n 0) acc (eqs-loop (- n 1) x y (+ acc (if (" op " x y) 1 0)))))")
     "(let* ((x (dbl 9 \"0123456789abcdef\")) (y (dbl 9 \"0123456789abcdef\"))) (str-cat \"r=\" (int->str (eqs-loop a x y 0))))" 2 -5 ""))
+
+;; A literal on the left: the work of a comparison goes by its left operand, so the operands may not change places. form is the
+;; compare as a condition or as a value.
+(def- eq-work-lit-case ((name str) (form str) (y str) (want-st i64) (want-text str)) -> AdvCase
+  (make-AdvCase name "2100" "0"
+    (cat "(def- dbl ((n i64) (s str)) -> str (if (<= n 0) s (dbl (- n 1) (str-cat s s))))\n(def- one ((v bool)) -> i64 (if v 1 0))\n"
+         "(def- eqs-lit ((n i64) (y str) (acc i64)) -> i64 (if (<= n 0) acc (eqs-lit (- n 1) y (+ acc " form "))))")
+    (cat "(let* ((y " y ")) (str-cat \"r=\" (int->str (eqs-lit a y 0))))") 2 want-st want-text))
+(def- eq-work-lit-cases () -> (list AdvCase)
+  (let ((long (cat "\"" (str-repeat 512 "0123456789abcdef") "\"")) (grown "(dbl 9 \"0123456789abcdef\")") (short "(str-cat \"rea\" \"dy\")"))
+    (list (eq-work-lit-case "eq_work_lit_long_cond" (cat "(if (str-eq " long " y) 1 0)") short -5 "")
+          (eq-work-lit-case "eq_work_lit_long_val" (cat "(one (str-eq " long " y))") short -5 "")
+          (eq-work-lit-case "eq_work_lit_short_cond" "(if (str-eq \"x\" y) 1 0)" grown 2 "r=0")
+          (eq-work-lit-case "eq_work_lit_short_val" "(one (= \"x\" y))" grown 2 "r=0"))))
 
 ;; Return the first half of the 38 core adversarial fixtures (i59, div/rem, effect, vec, depth, oom).
 (def- adv-cases-a () -> (list AdvCase)
@@ -430,7 +446,8 @@
           (vec "w23b_tail_oob" 0 -1 "(struct State (n i64))\n(def get-tail ((v (vec i64)) (i i64)) -> i64 (vec-get v i))\n(def init () -> State (make-State 0))\n(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (get-tail (vec 10 20) 5)) nil))\n(def view ((s State)) -> VNode (v-button 1 (default-style) (int->str (State-n s)) 1))\n")
           (vec "w24b_cstr_pair_tail" 2 2 "(struct State (n i64) (a str) (b str))\n(def- sum-tail ((i i64) (acc i64)) -> i64 (if (<= i 0) acc (sum-tail (- i 1) (+ acc i))))\n(def- pair-cstr ((n i64)) -> str (cdr (cons n \"adj2\")))\n(def init () -> State (make-State (vec-get (vec 10 20 30) 1) \"\" \"adj1\"))\n(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (sum-tail 4 (State-n s)) (State-b s) (pair-cstr (State-n s))) nil))\n(def view ((s State)) -> VNode (v-node 4 1 (vec (make-prop 2 255) (make-prop 3 (+ 200 (State-n s))) (make-prop 100 (str-cat (State-a s) (str-cat \":\" (State-b s))))) nil nil (default-style) nil))\n")
           (vec "w26_vget_k_slice_cp" 2 2 "(struct State (n i64) (tx str))\n(def- vg5 ((v (vec i64))) -> i64 (+ (vec-get v 0) (+ (vec-get v 0) (+ (vec-get v 1) (+ (vec-get v 1) (vec-get v 1))))))\n(def init () -> State (let ((v (vec 3 7 11))) (make-State (+ (vg5 v) (+ (vec-get v 0) (+ (vec-get v 0) (vec-get v 0)))) \"abcdef\")))\n(def update ((s State) (ev Event)) -> (pair State (list Effect)) (let* ((v (vec (State-n s) 5 9)) (sub (str-slice-bytes (State-tx s) 1 4)) (cp (str-codepoints sub))) (cons (make-State (+ (vec-get v 1) (+ (vec-get v 1) cp)) sub) nil)))\n(def view ((s State)) -> VNode (v-button 1 (default-style) (str-cat (State-tx s) (int->str (State-n s))) 1))\n")
-          (vec "w26_soa_carry_and_long_cstr" 2 2 (cat "(struct State (tx str))\n(def init () -> State (make-State \"" (s/repeat "abcdefghij" 27) "\"))\n(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (str-cat (str-slice-bytes (State-tx s) 0 5) \":ok\")) nil))\n(def view ((s State)) -> VNode (v-button 1 (default-style) (str-cat (int->str (str-byte-len (State-tx s))) (State-tx s)) 1))\n")))))
+          (vec "w26_soa_carry_and_long_cstr" 2 2 (cat "(struct State (tx str))\n(def init () -> State (make-State \"" (s/repeat "abcdefghij" 27) "\"))\n(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (str-cat (str-slice-bytes (State-tx s) 0 5) \":ok\")) nil))\n(def view ((s State)) -> VNode (v-button 1 (default-style) (str-cat (int->str (str-byte-len (State-tx s))) (State-tx s)) 1))\n"))
+          (vec "w26_bool_lattice_and_lstr_eq" 2 2 "(struct State (n i64) (tx str))\n(def- is-hit ((x i64)) -> bool (or (= x 3) (= x 7)))\n(def init () -> State (let* ((b (is-hit 3)) (nb (not b)) (z (or 0 99))) (make-State (+ (if b 10 0) (+ (if nb 100 0) z)) \"ok\")))\n(def update ((s State) (ev Event)) -> (pair State (list Effect)) (let* ((x (if (= (State-n s) 999) t nil)) (nl (and x 99)) (eq1 (str-eq \"ok\" (State-tx s))) (eq2 (and eq1 (not (is-hit (State-n s)))))) (cons (make-State (+ (State-n s) (+ (if (nilp nl) 100 0) (if eq2 5 1))) (if (str-eq \"ok\" (State-tx s)) \"done\" \"no\")) nil)))\n(def view ((s State)) -> VNode (v-button 1 (default-style) (str-cat (State-tx s) (int->str (State-n s))) 1))\n"))))
     (compile-wave-loop dir cases)
     cases))
 
@@ -556,7 +573,7 @@
 (def- run-suite ((node-bin str) (art-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "touch-wasm32-aot-adv"
     (lambda ((dir str)) -> i64
-      (let* ((adv-all (append (adv-cases-a) (append (adv-cases-b) (append (adv-cases-prefix) (adv-cases-d219))))) (adv-cmds (compile-adv-cmds dir adv-all nil))
+      (let* ((adv-all (append (adv-cases-a) (append (adv-cases-b) (append (adv-cases-prefix) (append (eq-work-lit-cases) (adv-cases-d219)))))) (adv-cmds (compile-adv-cmds dir adv-all nil))
              (_ (verify-cli-emitters dir art-dir))
              (live-defs "(def- count-chars ((s str)) -> i64 (str-codepoints s))")
              (dead-pfx (cat dir "/dead")) (live-pfx (cat dir "/live")) (fz-pfx (cat dir "/fuel_zero")) (tf-pfx (cat dir "/w19d_tail_fuel1"))
