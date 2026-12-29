@@ -9,6 +9,7 @@
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_skinny_gemm_leaves.aln (sk_as_*)
 
 (import sh :as sh)
+(import valgrind_support :as vgs)
 (import ml.cabi_harness :as ch)
 (import str :as s)
 (import ml.runtime_build :as rb)
@@ -143,374 +144,7 @@
     (print "[OK] Fail-closed #error verified when -DALIEN_ML_HAVE_W3D_LEAVES is unset")
     t))
 
-;; Direct Pure-Alien C-ABI driver declarations and helpers.
-(def- driver-preamble () -> str
-  (string-join
-    (list
-      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
-      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
-      "(extern-c stm-verb \"stm_as_classify_verb\" ((v c-ptr) (n i64) (c i64)) -> i64)"
-      "(extern-c stm-op \"stm_as_parse_nccl_op\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c stm-prio \"stm_as_clamp_prio\" ((p i64) (g i64) (l i64)) -> i64)"
-      "(extern-c stm-tmo \"stm_as_parse_timeout_ms\" ((s c-ptr) (n i64) (td i64) (cur i64)) -> i64)"
-      "(extern-c stm-free \"stm_as_find_free_slot\" ((u c-ptr) (ul i64) (st i64) (lm i64)) -> i64)"
-      "(extern-c stm-dag \"stm_as_cap_dag_op\" ((d c-ptr) (dl i64) (op i64) (eid i64) (si i64) (io i64)) -> i64)"
-      "(extern-c stm-unj \"stm_as_cap_has_unjoined\" ((d c-ptr) (dl i64) (orig i64)) -> i64)"
-      "(extern-c stm-dedup \"stm_as_dedup_streams\" ((ip c-ptr) (il i64) (op c-ptr) (ol i64) (sk i64)) -> i64)"
-      "(extern-c stm-csv \"stm_as_parse_csv_u64\" ((c c-ptr) (cl i64) (n i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c stm-coll \"stm_as_plan_coll\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (p c-ptr) (pl i64)) -> i64)"
-      "(extern-c stm-bar \"stm_as_plan_bucket_ar\" ((p c-ptr) (pl i64) (sc c-ptr) (scl i64) (b c-ptr) (bl i64)) -> i64)"
-      "(extern-c stm-bmeta \"stm_as_pack_bucket_meta\" ((i c-ptr) (il i64) (m c-ptr) (ml i64) (p c-ptr) (pl i64)) -> i64)"
-      "(extern-c stm-bf \"stm_as_plan_bucket_fsdp\" ((p c-ptr) (pl i64) (sc c-ptr) (scl i64) (b c-ptr) (bl i64)) -> i64)"
-      "(extern-c l3-verb \"l3tp_as_classify_verb\" ((v c-ptr) (n i64)) -> i64)"
-      "(extern-c l3-sh \"l3tp_as_shape_select\" ((s c-ptr) (n i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-fits \"l3tp_as_shape_fits\" ((s c-ptr) (sl i64) (w i64)) -> i64)"
-      "(extern-c l3-sd \"l3tp_as_shard_dims\" ((s c-ptr) (sl i64) (wbc i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-ml \"l3tp_as_matrix_layout\" ((n i64) (k i64) (e i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-cat \"l3tp_as_concat_plan\" ((p c-ptr) (pl i64) (c i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-norm \"l3tp_as_convert_norm_bf16\" ((r c-ptr) (rl i64) (d c-ptr) (dl i64) (c i64) (fc i64)) -> i64)"
-      "(extern-c l3-pt \"l3tp_as_fill_page_table\" ((o c-ptr) (ol i64) (b i64) (bl i64) (sp i64)) -> i64)"
-      "(extern-c l3-fnv \"l3tp_as_fnv1a_bytes\" ((sd i64) (d c-ptr) (n i64)) -> i64)"
-      "(extern-c l3-cl \"l3tp_as_conf_match_line\" ((l c-ptr) (ll i64) (k c-ptr) (kl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-stz \"l3tp_as_strtoll_nz\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c l3-os \"l3tp_as_oneshot_policy\" ((e c-ptr) (n i64) (w i64) (so i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-sp \"l3tp_as_parse_splits\" ((s c-ptr) (n i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-ipl \"l3tp_as_init_plan\""
-      " ((sh c-ptr) (shl i64) (sr c-ptr) (srl i64) (pi c-ptr) (pil i64)"
-      "  (cf i64) (sd c-ptr) (sdl i64) (ic c-ptr) (icl i64)) -> i64)"
-      "(extern-c l3-ierr \"l3tp_as_init_err\""
-      " ((rc i64) (c c-ptr) (cl i64) (m c-ptr) (ml i64)) -> i64)"
-      "(extern-c l3-idec \"l3tp_as_init_decide\" ((g i64) (fl i64)) -> i64)"
-      "(extern-c l3-fp \"l3tp_as_fmt_path\""
-      " ((k i64) (d c-ptr) (dl i64) (r i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-cm \"l3tp_as_concat_matrices\""
-      " ((p c-ptr) (pl i64) (c i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-hfm \"l3tp_as_hf_mat_prep\""
-      " ((m c-ptr) (ml i64) (i c-ptr) (il i64) (hp c-ptr) (hpl i64)"
-      "  (cr c-ptr) (crl i64)) -> i64)"
-      "(extern-c l3-wmd \"l3tp_as_weight_mat_desc\""
-      " ((m c-ptr) (ml i64) (sd c-ptr) (sdl i64) (wt c-ptr) (wtl i64)"
-      "  (li i64) (wi i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-of \"l3tp_as_oneshot_fmt\""
-      " ((k i64) (b i64) (w i64) (so i64) (sr c-ptr) (srl i64)"
-      "  (ap i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-np \"l3tp_as_norm_plan\""
-      " ((m c-ptr) (ml i64) (r i64) (x i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c l3-rp \"l3tp_as_run_prep\""
-      " ((m c-ptr) (ml i64) (pg c-ptr) (pgl i64) (fl i64) (st i64)"
-      "  (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c ep8-verb \"ep8_as_classify_verb\" ((v c-ptr) (n i64) (nt i64)) -> i64)"
-      "(extern-c ep8-grow \"ep8_as_buf_grow\" ((n i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c ep8-dq \"ep8_as_dequant_gx\" ((n i64) (k i64)) -> i64)"
-      "(extern-c ep8-sim \"ep8_as_plan_simple\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (p c-ptr) (pl i64)) -> i64)"
-      "(extern-c ep8-bp \"ep8_as_build_plan\" ((c c-ptr) (cl i64) (cnt c-ptr) (cnl i64) (sc c-ptr) (sl i64)) -> i64)"
-      "(extern-c sk-mode \"sk_as_parse_f32_mode\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c sk-bns \"sk_as_parse_budget_ns\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c sk-arch \"sk_as_swiglu_arch_ok\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c sk-am \"sk_as_plan_argmax\" ((n i64) (v i64) (bf i64) (lp i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c sk-gm \"sk_as_plan_gemm\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c sk-f32 \"sk_as_plan_gemm_f32\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c sk-rope \"sk_as_plan_rope_qkv\" ((s i64) (hq i64) (hkv i64) (dh i64)) -> i64)"
-      "(extern-c sk-sw \"sk_as_plan_swiglu\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c sk-lt \"sk_as_plan_lt_desc\" ((kf i64) (m i64) (n i64) (k i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c sk-pput \"sk_as_plan_ht_put\" ((ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (idx i64)) -> i64)"
-      "(extern-c sk-pfnd \"sk_as_plan_find\" ((ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (t c-ptr) (tl i64)) -> i64)"
-      "(extern-c sk-ksync \"sk_as_km_ht_sync\" ((ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (op i64)) -> i64)"
-      "(extern-c sk-kfnd \"sk_as_km_find\" ((ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (t c-ptr) (tl i64)) -> i64)"
-      "(extern-c sk-swc \"sk_as_static_weights_check\" ((fl i64) (le i64)) -> i64)"
-      "(extern-c sk-abba \"sk_as_abba_eval\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c sk-tset \"sk_as_tune_setup\" ((eb c-ptr) (ebl i64) (ef c-ptr) (efl i64) (ar c-ptr) (arl i64) (io c-ptr) (iol i64) (rc c-ptr) (rcl i64)) -> i64)"
-      "(extern-c sk-kmlk \"sk_as_km_lookup\" ((sl c-ptr) (sll i64) (ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (io c-ptr) (iol i64)) -> i64)"
-      "(extern-c sk-kmcm \"sk_as_km_commit\" ((sl c-ptr) (sll i64) (km c-ptr) (kml i64) (ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (io c-ptr) (iol i64)) -> i64)"
-      "(extern-c sk-gsop \"sk_as_graph_scratch_op\" ((g c-ptr) (gl i64) (gk c-ptr) (gkl i64) (gh c-ptr) (ghl i64) (sp c-ptr) (spl i64) (io c-ptr) (iol i64)) -> i64)"
-      "(extern-c sk-esop \"sk_as_eager_scratch_op\" ((e c-ptr) (el i64) (es c-ptr) (esl i64) (ne i64) (stm i64) (buf i64)) -> i64)"
-      "(extern-c sk-pfen \"sk_as_prefill_enter\" ((rq c-ptr) (rql i64) (pk c-ptr) (pkl i64) (ph c-ptr) (phl i64) (pl c-ptr) (pll i64) (io c-ptr) (iol i64)) -> i64)"
-      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
-      "(def- eq-cstr! ((p int) (want str) (i i64)) -> bool !ffi"
-      "  (if (fx>= i (len want)) (fx= (ffi-read-u8 p i) 0)"
-      "    (if (fx= (ffi-read-u8 p i) (byte want i)) (eq-cstr! p want (fx+ i 1)) nil)))"
-      "(def- put-str! ((p int) (s str) (i i64)) -> i64 !ffi"
-      "  (if (fx>= i (len s)) (len s) (progn (ffi-write-u8 p i (byte s i)) (put-str! p s (fx+ i 1)))))")
-    "\n"))
-
-;; Direct C-ABI tests for Streams and Llama-3 TP4 leaves.
-(def- driver-stm-l3-src () -> str
-  (string-join
-    (list
-      "(def- fill-pairs! ((pairs int) (i i64)) -> i64 !ffi"
-      "  (if (fx>= i 32) 0"
-      "    (let ((bi (fx* i 96)) (bo (fx+ (fx* i 96) 48)) (p (fx* (fx+ i 1) 4096)))"
-      "      (ffi-write-i64 pairs bi p) (ffi-write-i64 pairs (fx+ bi 8) 64) (ffi-write-i64 pairs (fx+ bi 16) 256)"
-      "      (ffi-write-i64 pairs (fx+ bi 24) 0) (ffi-write-i64 pairs (fx+ bi 32) 1) (ffi-write-i64 pairs (fx+ bi 40) 1)"
-      "      (ffi-write-i64 pairs bo p) (ffi-write-i64 pairs (fx+ bo 8) 64) (ffi-write-i64 pairs (fx+ bo 16) 256)"
-      "      (ffi-write-i64 pairs (fx+ bo 24) 0) (ffi-write-i64 pairs (fx+ bo 32) 1) (ffi-write-i64 pairs (fx+ bo 40) 1)"
-      "      (fill-pairs! pairs (fx+ i 1)))))"
-      "(def- test-streams! () -> bool (!io !ffi)"
-      "  (let ((sb (c-calloc 1 64)) (dag (c-calloc 1 1048)) (csvo (c-calloc 8 8))"
-      "        (pairs (c-calloc 128 48)) (sc (c-calloc 1 10240)) (bp (c-calloc 1 64)))"
-      "    (put-str! sb \"STREAM_SYNC\" 0)"
-      "    (chk! \"verb STREAM_SYNC eager\" (fx= (stm-verb sb 11 0) 5))"
-      "    (chk! \"verb STREAM_SYNC cap forbid\" (fx= (stm-verb sb 11 1) -2))"
-      "    (put-str! sb \"NCCL_ALLREDUCE_CAPTURE\" 0)"
-      "    (chk! \"verb AR_CAPTURE allowed in cap\" (fx= (stm-verb sb 22 1) 22))"
-      "    (put-str! sb \"mean\" 0) (chk! \"op mean==4\" (fx= (stm-op sb 4) 4))"
-      "    (put-str! sb \"avg\" 0) (chk! \"op avg==4\" (fx= (stm-op sb 3) 4))"
-      "    (chk! \"clamp prio\" (and (fx= (stm-prio -9 -5 0) -5) (fx= (stm-prio 3 -5 0) 0)))"
-      "    (put-str! sb \"0\" 0) (chk! \"timeout 0 eager ok\" (fx= (stm-tmo sb 1 0 5000) 0))"
-      "    (chk! \"timeout 0 teardown keep\" (fx= (stm-tmo sb 1 1 5000) 5000))"
-      "    ;; Capture DAG fork/join tracking."
-      "    (chk! \"dag reset\" (fx= (stm-dag dag 1048 0 0 0 0) 0))"
-      "    (chk! \"dag cap_set sid2\" (fx= (stm-dag dag 1048 1 0 2 0) 0))"
-      "    (chk! \"dag unjoined true\" (fx= (stm-unj dag 1048 0) 1))"
-      "    (chk! \"dag ev_rec e1 on sid2\" (fx= (stm-dag dag 1048 2 1 2 0) 0))"
-      "    (chk! \"dag wait e1 on orig\" (fx= (stm-dag dag 1048 3 1 0 1) 0))"
-      "    (chk! \"dag joined false\" (fx= (stm-unj dag 1048 0) 0))"
-      "    ;; CSV parser valid + trailing comma + extra count reject."
-      "    (put-str! sb \"10,20,30\" 0) (chk! \"csv 3 ok\" (and (fx= (stm-csv sb 8 3 csvo 64) 0) (fx= (ffi-read-i64-fx csvo 16) 30)))"
-      "    (put-str! sb \"10,20,\" 0) (chk! \"csv trailing comma\" (fx< (stm-csv sb 6 2 csvo 64) 0))"
-      "    (put-str! sb \"10,20,30\" 0) (chk! \"csv extra reject\" (fx< (stm-csv sb 8 2 csvo 64) 0))"
-      "    ;; Bucket AllReduce O(M log M) duplicate output rejection."
-      "    (fill-pairs! pairs 0)"
-      "    (chk! \"bucket 32 ok\" (and (fx= (stm-bar pairs 3072 sc 10240 bp 64) 0) (fx= (ffi-read-i64-fx bp 0) 32)))"
-      "    (ffi-write-i64 pairs (fx+ (fx* 31 96) 48) 4096)"
-      "    (chk! \"bucket dup out -> -5\" (fx= (stm-bar pairs 3072 sc 10240 bp 64) -5))"
-      "    (c-free sb) (c-free dag) (c-free csvo) (c-free pairs) (c-free sc) (c-free bp))"
-      "  (print \"[OK] Direct C-ABI Streams leaves (25 verbs, DAG, CSV, O(M log M) bucket validation)\") t)"
-      "(def- test-l3tp! () -> bool (!io !ffi)"
-      "  (let ((sb (c-calloc 1 64)) (sh (c-calloc 1 56)) (sd (c-calloc 1 104))"
-      "        (ml (c-calloc 1 40)) (pt (c-calloc 16 4)) (ln (c-calloc 1 64)) (kv (c-calloc 1 64)) (sp (c-calloc 10 4)))"
-      "    (put-str! sb \"LLAMA3_INIT\" 0) (chk! \"l3 verb INIT==1\" (fx= (l3-verb sb 11) 1))"
-      "    (put-str! sb \"full\" 0) (chk! \"shape full\" (and (fx= (l3-sh sb 4 sh 56) 1) (fx= (ffi-read-i64-fx sh 0) 80)))"
-      "    (chk! \"full fits TP=8\" (fx= (l3-fits sh 56 8) 1))"
-      "    (chk! \"full not TP=3\" (fx= (l3-fits sh 56 3) 0))"
-      "    (chk! \"shard_dims\" (and (fx= (l3-sd sh 56 (fxor 4 (fxor (fxshl 2 8) (fxshl 512 16))) sd 104) 1)"
-      "                            (fx= (ffi-read-i64-fx sd 0) 2048) (fx= (ffi-read-i64-fx sd 32) 32)))"
-      "    (chk! \"matrix_layout\" (and (fx= (l3-ml 2048 8192 0 ml 40) 1) (fx= (ffi-read-i64-fx ml 0) 8192)))"
-      "    (chk! \"page_table spec\" (and (fx= (l3-pt pt 64 4 4 1) 0) (fx= (ffi-read-u32 pt 20) 1)))"
-      "    (put-str! ln \"NCCL_SHM_DISABLE=0x1\\r\\n\" 0) (put-str! sb \"NCCL_SHM_DISABLE\" 0)"
-      "    (chk! \"conf_match_line\" (and (fx= (l3-cl ln 22 sb 16 kv 64) 1) (fx= (l3-stz kv 3) 1)))"
-      "    (put-str! sb \"-1,0,8,64\" 0) (chk! \"parse_splits ok\" (fx= (l3-sp sb 9 sp 40) 0))"
-      "    (put-str! sb \"65\" 0) (chk! \"parse_splits >64 reject\" (fx= (l3-sp sb 2 sp 40) -1))"
-      "    ;; BD6 R3 Llama-3 TP4 leaves: exact field/string/error/totality pins."
-      "    (let ((fl (c-calloc 1 64)) (sr (c-calloc 1 64)) (pin (c-calloc 8 8))"
-      "          (ic (c-calloc 8 8)) (eb (c-calloc 1 256)))"
-      "      (put-str! fl \"scaled\" 0) (put-str! sr \"fixture\" 0)"
-      "      (ffi-write-i64 pin 0 0) (ffi-write-i64 pin 8 0) (ffi-write-i64 pin 16 4)"
-      "      (ffi-write-i64 pin 24 4) (ffi-write-i64 pin 32 512) (ffi-write-i64 pin 40 1)"
-      "      (ffi-write-i64 pin 48 1) (ffi-write-i64 pin 56 1)"
-      "      (chk! \"init_plan ok\""
-      "            (and (fx= (l3-ipl fl 6 sr 7 pin 64 6 sh 56 ic 64) 0)"
-      "                 (fx= (ffi-read-i64-fx ic 24) 4)"
-      "                 (fx= (ffi-read-i64-fx ic 32) 512)"
-      "                 (fx= (ffi-read-i64-fx ic 40) 1)"
-      "                 (fx= (ffi-read-i64-fx ic 48) 1)"
-      "                 (fx= (ffi-read-i64-fx ic 56) 1)))"
-      "      (ffi-write-i64 pin 40 2)"
-      "      (chk! \"init_plan capf -> -3 preserves graphs=2\""
-      "            (and (fx= (l3-ipl fl 6 sr 7 pin 64 7 sh 56 ic 64) -3)"
-      "                 (fx= (ffi-read-i64-fx ic 40) 2)))"
-      "      (chk! \"init_plan hw unsup -> -4 preserves graphs=2\""
-      "            (and (fx= (l3-ipl fl 6 sr 7 pin 64 0 sh 56 ic 64) -4)"
-      "                 (fx= (ffi-read-i64-fx ic 40) 2)))"
-      "      (ffi-write-i64 pin 16 3)"
-      "      (chk! \"init_plan !fits -> -2 preserves graphs=2\""
-      "            (and (fx= (l3-ipl fl 6 sr 7 pin 64 6 sh 56 ic 64) -2)"
-      "                 (fx= (ffi-read-i64-fx ic 40) 2)))"
-      "      (chk! \"init_err -1 exact\""
-      "            (and (fx= (l3-ierr -1 kv 64 eb 256) 1)"
-      "                 (eq-cstr! kv \"ERR_INVALID_ARG\" 0)"
-      "                 (eq-cstr! eb \"invalid Llama-3 model, batch, context or graph mode\" 0)))"
-      "      (chk! \"init_err -2 exact\""
-      "            (and (fx= (l3-ierr -2 kv 64 eb 256) 1)"
-      "                 (eq-cstr! kv \"ERR_INVALID_ARG\" 0)"
-      "                 (eq-cstr! eb \"Llama-3 shape does not shard evenly over the group's ranks\" 0)))"
-      "      (chk! \"init_err -3 exact\""
-      "            (and (fx= (l3-ierr -3 kv 64 eb 256) 1)"
-      "                 (eq-cstr! kv \"ERR_INVALID_ARG\" 0)"
-      "                 (eq-cstr! eb \"Llama-3 requires an unopened model and no outer epoch\" 0)))"
-      "      (chk! \"init_err -4 exact\""
-      "            (and (fx= (l3-ierr -4 kv 64 eb 256) 1)"
-      "                 (eq-cstr! kv \"ERR_UNSUPPORTED\" 0)"
-      "                 (eq-cstr! eb \"Llama-3 requires real NCCL TP and sm_80+ CUDA\" 0)))"
-      "      (chk! \"init_err empty msg still sets code\""
-      "            (and (fx= (l3-ierr -4 kv 64 0 0) 1)"
-      "                 (eq-cstr! kv \"ERR_UNSUPPORTED\" 0)))"
-      "      (chk! \"init_decide graphs=1 all ok -> 3\" (fx= (l3-idec 1 13) 3))"
-      "      (chk! \"init_decide graphs=0 -> 0\" (fx= (l3-idec 0 13) 0))"
-      "      (chk! \"init_decide step_off -> 0\" (fx= (l3-idec 1 15) 0))"
-      "      (chk! \"init_decide spec skips ctrl -> 1\" (fx= (l3-idec 1 29) 1))"
-      "      (put-str! sb \"/tmp/m\" 0)"
-      "      (chk! \"fmt_path kind0 exact\""
-      "            (and (fx= (l3-fp 0 sb 6 0 eb 256) 35)"
-      "                 (eq-cstr! eb \"/tmp/m/model.safetensors.index.json\" 0)))"
-      "      (chk! \"fmt_path kind1 exact\""
-      "            (and (fx= (l3-fp 1 sb 6 0 eb 256) 24)"
-      "                 (eq-cstr! eb \"/tmp/m/model.safetensors\" 0)))"
-      "      (chk! \"fmt_path kind2 exact\""
-      "            (and (fx= (l3-fp 2 sb 6 3 eb 256) 12)"
-      "                 (eq-cstr! eb \"/tmp/m.3.bin\" 0)))"
-      "      (chk! \"fmt_path kind3 exact\""
-      "            (and (fx= (l3-fp 3 sb 6 0 eb 256) 17)"
-      "                 (eq-cstr! eb \"/tmp/m/.nccl.conf\" 0)))"
-      "      (chk! \"fmt_path kind0 empty dir\""
-      "            (and (fx= (l3-fp 0 sb 0 0 eb 256) 29)"
-      "                 (eq-cstr! eb \"/model.safetensors.index.json\" 0)))"
-      "      (chk! \"fmt_path kind1 empty dir\""
-      "            (and (fx= (l3-fp 1 sb 0 0 eb 256) 18)"
-      "                 (eq-cstr! eb \"/model.safetensors\" 0)))"
-      "      (chk! \"fmt_path tiny buf reject\" (fx< (l3-fp 0 sb 6 0 eb 4) 0))"
-      "      (chk! \"fmt_path INT64_MAX-5 -> -1\""
-      "            (fx= (l3-fp 0 sb 9223372036854775802 0 eb 256) -1))"
-      "      (put-str! sr \"env\" 0)"
-      "      (chk! \"oneshot_fmt k1 applied\""
-      "            (and (fx= (l3-of 1 0 4 0 sr 3 1 eb 256) 1)"
-      "                 (eq-cstr! eb \"ALIEN_ML_LLAMA3_ONESHOT_BYTES\" 0)))"
-      "      (chk! \"oneshot_fmt k2 !applied\""
-      "            (and (fx= (l3-of 2 1048576 8 1 sr 3 0 eb 256) 2)"
-      "                 (eq-cstr! eb"
-      "                   \"twoshot_1mib,tp8,nccl_shm_off(env),group_configured_or_channel_exists\""
-      "                   0)))"
-      "      (chk! \"oneshot_fmt k3 default\""
-      "            (and (fx= (l3-of 3 0 4 0 sr 3 0 eb 256) 3)"
-      "                 (eq-cstr! eb \"nccl_shm_on(env),group_default\" 0)))"
-      "      (chk! \"oneshot_fmt null src len>0 -> 0\""
-      "            (fx= (l3-of 2 1048576 8 1 0 10 0 eb 256) 0))"
-      "      ;; Pin l3tp_as_hf_mat_prep non-256 words (n=20, k=128, emb=1 -> words=320, pack_gx=2)."
-      "      (let ((mb (c-calloc 1 103512)) (hi (c-calloc 12 8))"
-      "            (hp (c-calloc 8 8)) (cr (c-calloc 12 8)))"
-      "        (ffi-write-i32 mb 32 1) (ffi-write-i32 mb 36 4)"
-      "        (ffi-write-i64 hi 0 20) (ffi-write-i64 hi 8 128)"
-      "        (ffi-write-i64 hi 16 1) (ffi-write-i64 hi 24 1)"
-      "        (ffi-write-i64 hi 32 2) (ffi-write-i64 hi 40 80)"
-      "        (ffi-write-i64 hi 48 128) (ffi-write-i64 hi 56 1)"
-      "        (ffi-write-i64 hi 64 2) (ffi-write-i64 hi 72 65536)"
-      "        (ffi-write-i64 hi 80 64) (ffi-write-i64 hi 88 4096)"
-      "        (chk! \"hf_mat_prep non-256 words -> pack_gx=2\""
-      "              (and (fx= (l3-hfm mb 103512 hi 96 hp 64 cr 96) 0)"
-      "                   (fx= (ffi-read-i64-fx hp 8) 320)"
-      "                   (fx= (ffi-read-i64-fx hp 56) 2)"
-      "                   (fx= (ffi-read-i64-fx cr 0) 1)"
-      "                   (fx= (ffi-read-i64-fx cr 8) 20)"
-      "                   (fx= (ffi-read-i64-fx cr 56) 64)"
-      "                   (fx= (ffi-read-i64-fx cr 64) 4096)))"
-      "        ;; Pin col-sharded (rs=0, rank=1) col_off & l3tp_as_matrix_layout pack_gx."
-      "        (ffi-write-i64 hi 16 0) (ffi-write-i64 hi 24 0)"
-      "        (ffi-write-i64 hi 40 20) (ffi-write-i64 hi 48 512)"
-      "        (chk! \"hf_mat_prep col-sharded col_off=256\""
-      "              (and (fx= (l3-hfm mb 103512 hi 96 hp 64 cr 96) 0)"
-      "                   (fx= (ffi-read-i64-fx cr 80) 256)))"
-      "        (chk! \"matrix_layout pack_gx exact\""
-      "              (and (fx= (l3-ml 16 128 0 ml 40) 1)"
-      "                   (fx= (ffi-read-i64-fx ml 32) 1)))"
-      "        (c-free mb) (c-free hi) (c-free hp) (c-free cr))"
-      "      (c-free fl) (c-free sr) (c-free pin) (c-free ic) (c-free eb))"
-      "    (c-free sb) (c-free sh) (c-free sd) (c-free ml) (c-free pt) (c-free ln) (c-free kv) (c-free sp))"
-      "  (print \"[OK] Direct C-ABI Llama-3 TP4 leaves (30 exports: verbs, shapes, init/fmt/oneshot/hf/norm)\") t)")
-    "\n"))
-
-;; Direct C-ABI tests for EP8 MoE Train and Skinny-M GEMM leaves (incl. O(1) hash tables).
-(def- driver-ep8-sk-src () -> str
-  (string-join
-    (list
-      "(def- fill-cnt! ((cnt int) (i i64)) -> i64 !ffi"
-      "  (if (fx>= i 32) 0 (progn (ffi-write-i32 cnt (fx* i 4) 3) (fill-cnt! cnt (fx+ i 1)))))"
-      "(def- fill-plans! ((pks int) (pht int) (i i64)) -> bool (!io !ffi)"
-      "  (if (fx>= i 128) t"
-      "    (let ((o (fx* i 40)))"
-      "      (ffi-write-i64 pks o (fx+ i 16)) (ffi-write-i64 pks (fx+ o 8) (fx* (fx+ i 1) 64))"
-      "      (ffi-write-i64 pks (fx+ o 16) 512) (ffi-write-i64 pks (fx+ o 24) 8) (ffi-write-i64 pks (fx+ o 32) 1)"
-      "      (chk! \"plan_ht_put\" (fx= (sk-pput pks 5120 pht 512 i) 0))"
-      "      (fill-plans! pks pht (fx+ i 1)))))"
-      "(def- test-ep8! () -> bool (!io !ffi)"
-      "  (let ((sb (c-calloc 1 64)) (dm (c-calloc 1 72)) (gr (c-calloc 2 8))"
-      "        (cfg (c-calloc 1 56)) (cnt (c-calloc 32 4)) (sc (c-calloc 1 53600)))"
-      "    (put-str! sb \"EP8T_MOE_EP_FWD\" 0) (chk! \"ep8 verb FWD==6\" (fx= (ep8-verb sb 15 40) 6))"
-      "    (chk! \"ep8 verb FWD bad argc\" (fx= (ep8-verb sb 15 10) -137))"
-      "    (chk! \"ep8 buf_grow(100)==125\" (and (fx= (ep8-grow 100 gr 16) 0) (fx= (ffi-read-i64-fx gr 8) 125)))"
-      "    (chk! \"ep8 dequant_gx ovf cap\" (fx= (ep8-dq 1000000000 1000000000) 65535))"
-      "    ;; Schedule builder: W=4, rank=1, E=8, E_local=2, all counts = 3 -> total_recv=24, c_max=12, batched=1."
-      "    (ffi-write-i64 cfg 0 4) (ffi-write-i64 cfg 8 1) (ffi-write-i64 cfg 16 8) (ffi-write-i64 cfg 24 2)"
-      "    (ffi-write-i64 cfg 32 256) (ffi-write-i64 cfg 40 512) (ffi-write-i64 cfg 48 1)"
-      "    (fill-cnt! cnt 0)"
-      "    (chk! \"ep8 build_plan ok\" (and (fx= (ep8-bp cfg 56 cnt 128 sc 53600) 0)"
-      "                                   (fx= (ffi-read-i64-fx sc 0) 24) (fx= (ffi-read-i64-fx sc 8) 12)"
-      "                                   (fx= (ffi-read-i64-fx sc 16) 1) (fx= (ffi-read-i64-fx sc 24) 8)))"
-      "    (ffi-write-i32 cnt 0 -1) (chk! \"ep8 build_plan neg count -> -2\" (fx= (ep8-bp cfg 56 cnt 128 sc 53600) -2))"
-      "    (c-free sb) (c-free dm) (c-free gr) (c-free cfg) (c-free cnt) (c-free sc))"
-      "  (print \"[OK] Direct C-ABI EP8 MoE Train leaves (verbs, dims, overflow-safe grids, schedule/spans)\") t)"
-      "(def- test-skinny! () -> bool (!io !ffi)"
-      "  (let ((sb (c-calloc 1 64)) (amp (c-calloc 1 64)) (grq (c-calloc 1 56)) (gpl (c-calloc 1 72))"
-      "        (frq (c-calloc 1 104)) (fpl (c-calloc 1 40)) (swr (c-calloc 1 72)) (swp (c-calloc 1 32))"
-      "        (ltd (c-calloc 1 104)) (pks (c-calloc 128 40)) (pht (c-calloc 256 2)) (ptg (c-calloc 1 40))"
-      "        (kks (c-calloc 512 48)) (kht (c-calloc 1024 2)) (ktg (c-calloc 1 48)))"
-      "    (put-str! sb \"sm_90a\" 0) (chk! \"arch sm_90a ok\" (fx= (sk-arch sb 6) 1))"
-      "    (put-str! sb \"sm_100a\" 0) (chk! \"arch sm_100a off\" (fx= (sk-arch sb 7) 0))"
-      "    (put-str! sb \"50\" 0) (chk! \"budget clamp min 100ms\" (fx= (sk-bns sb 2) 100000000))"
-      "    (put-str! sb \"999999999999999999999\" 0) (chk! \"budget sat 60s\" (fx= (sk-bns sb 21) 60000000000))"
-      "    (chk! \"argmax N=4,V=128256 ok\" (and (fx= (sk-am 4 128256 1 65536 amp 64) 1) (fx= (ffi-read-i64-fx amp 0) 63)))"
-      "    (chk! \"argmax V>INT_MAX reject\" (fx= (sk-am 4 2147483648 1 65536 amp 64) 0))"
-      "    (ffi-write-i64 grq 0 8) (ffi-write-i64 grq 8 8) (ffi-write-i64 grq 16 4096) (ffi-write-i64 grq 24 8192)"
-      "    (ffi-write-i64 grq 32 4) (ffi-write-i64 grq 40 2048) (ffi-write-i64 grq 48 4096)"
-      "    (chk! \"plan_gemm bf16 ok\" (and (fx= (sk-gm grq 56 gpl 72) 1) (fx= (ffi-read-i64-fx gpl 16) 256)))"
-      "    (ffi-write-i64 frq 0 1) (ffi-write-i64 frq 16 4096) (ffi-write-i64 frq 24 8192) (ffi-write-i64 frq 32 1)"
-      "    (ffi-write-i64 frq 40 4096) (ffi-write-i64 frq 48 4096) (ffi-write-i64 frq 56 1) (ffi-write-i64 frq 64 4096)"
-      "    (ffi-write-i64 frq 72 4096) (ffi-write-i64 frq 80 4096)"
-      "    (chk! \"plan_gemm_f32 gemv nt\" (and (fx= (sk-f32 frq 104 fpl 40) 1) (fx= (ffi-read-i64-fx fpl 0) 0)))"
-      "    (chk! \"plan_rope_qkv\" (fx= (sk-rope 64 32 8 128) 12))"
-      "    (ffi-write-i64 swr 0 1) (ffi-write-i64 swr 8 1) (ffi-write-i64 swr 16 1) (ffi-write-i64 swr 24 4096)"
-      "    (ffi-write-i64 swr 32 8192) (ffi-write-i64 swr 40 16384) (ffi-write-i64 swr 48 32) (ffi-write-i64 swr 56 1024) (ffi-write-i64 swr 64 512)"
-      "    (chk! \"plan_swiglu m32\" (and (fx= (sk-sw swr 72 swp 32) 1) (fx= (ffi-read-i64-fx swp 24) 1)))"
-      "    (chk! \"plan_lt_desc LT_ROW\" (and (fx= (sk-lt (fxor 2 (fxor (fxshl 1 8) (fxshl 1 9))) 64 256 128 ltd 104) 1)"
-      "                                      (fx= (ffi-read-i64-fx ltd 0) 1) (fx= (ffi-read-i64-fx ltd 24) 1)))"
-      "    ;; O(1) hash tables: insert all 128 plans and verify every lookup hits exact index."
-      "    (fill-plans! pks pht 0)"
-      "    (ffi-write-i64 ptg 0 115) (ffi-write-i64 ptg 8 6400) (ffi-write-i64 ptg 16 512) (ffi-write-i64 ptg 24 8) (ffi-write-i64 ptg 32 1)"
-      "    (chk! \"plan_find O(1) hit 99\" (fx= (sk-pfnd pks 5120 pht 512 ptg 40) 99))"
-      "    ;; O(1) km_ht_sync insert + rebuild."
-      "    (ffi-write-i64 kks 0 7) (ffi-write-i64 kks 8 42) (ffi-write-i64 kks 16 1) (ffi-write-i64 kks 24 65536) (ffi-write-i64 kks 32 128) (ffi-write-i64 kks 40 256)"
-      "    (chk! \"km_ht rebuild 1\" (fx= (sk-ksync kks 24576 kht 2048 -2) 0))"
-      "    (ffi-write-i64 ktg 0 7) (ffi-write-i64 ktg 8 42) (ffi-write-i64 ktg 16 1) (ffi-write-i64 ktg 24 65536) (ffi-write-i64 ktg 32 128) (ffi-write-i64 ktg 40 256)"
-      "    (chk! \"km_find O(1) hit 0\" (fx= (sk-kfnd kks 24576 kht 2048 ktg 48) 0))"
-      "    ;; BD8 new sk_as_* direct C-ABI checks (static_weights_check, eager_scratch_op, tune_setup)."
-      "    (chk! \"swc no-st\" (fx= (sk-swc 0 0) 2))"
-      "    (chk! \"swc poisoned\" (fx= (sk-swc 5 0) 3))"
-      "    (chk! \"swc non-cuda noop\" (fx= (sk-swc 1 0) 0))"
-      "    (chk! \"swc proceed\" (fx= (sk-swc 345 0) 1))"
-      "    (chk! \"swc oom stage1\" (fx= (sk-swc 1881 2) 6))"
-      "    (chk! \"swc non-oom stage1\" (fx= (sk-swc 1881 99) 7))"
-      "    (let ((eg (c-calloc 16 16)) (es (c-calloc 16 8)) (cio (c-calloc 8 8)) (rcp (c-calloc 1 152)))"
-      "      (chk! \"esop miss\" (fx= (sk-esop eg 256 es 128 0 4096 0) -1))"
-      "      (chk! \"esop commit\" (fx= (sk-esop eg 256 es 128 0 4096 8192) 1))"
-      "      (chk! \"esop hit\" (fx= (sk-esop eg 256 es 128 1 4096 0) 0))"
-      "      (put-str! sb \"sm_90\" 0)"
-      "      (ffi-write-i64 cio 0 8) (ffi-write-i64 cio 8 512) (ffi-write-i64 cio 16 8192) (ffi-write-i64 cio 24 8192)"
-      "      (ffi-write-i64 cio 32 1) (ffi-write-i64 cio 40 3) (ffi-write-i64 cio 48 1)"
-      "      (chk! \"tune_setup bf16 sm_90\" (and (fx= (sk-tset sb 0 sb 0 sb 5 cio 64 rcp 152) 1)"
-      "                                         (fx= (ffi-read-i64-fx cio 0) 2000000000)"
-      "                                         (fx= (ffi-read-i64-fx cio 32) 1) (fx= (ffi-read-i64-fx cio 40) 1)))"
-      "      (put-str! sb \"sm_90a\" 0)"
-      "      (ffi-write-i64 cio 0 8) (ffi-write-i64 cio 8 512) (ffi-write-i64 cio 16 8192) (ffi-write-i64 cio 24 8192)"
-      "      (ffi-write-i64 cio 32 1) (ffi-write-i64 cio 40 3) (ffi-write-i64 cio 48 1)"
-      "      (chk! \"tune_setup bf16 sm_90a\" (and (fx= (sk-tset sb 0 sb 0 sb 6 cio 64 rcp 152) 1)"
-      "                                          (fx= (ffi-read-i64-fx cio 40) 1)))"
-      "      (put-str! sb \"sm_90b\" 0)"
-      "      (ffi-write-i64 cio 0 8) (ffi-write-i64 cio 8 512) (ffi-write-i64 cio 16 8192) (ffi-write-i64 cio 24 8192)"
-      "      (ffi-write-i64 cio 32 1) (ffi-write-i64 cio 40 3) (ffi-write-i64 cio 48 1)"
-      "      (chk! \"tune_setup bf16 sm_90b reject\" (and (fx= (sk-tset sb 0 sb 0 sb 6 cio 64 rcp 152) 1)"
-      "                                                 (fx= (ffi-read-i64-fx cio 40) 0)))"
-      "      (put-str! sb \"sm_100\" 0)"
-      "      (ffi-write-i64 cio 0 8) (ffi-write-i64 cio 8 512) (ffi-write-i64 cio 16 8192) (ffi-write-i64 cio 24 8192)"
-      "      (ffi-write-i64 cio 32 1) (ffi-write-i64 cio 40 3) (ffi-write-i64 cio 48 1)"
-      "      (chk! \"tune_setup bf16 sm_100 reject\" (and (fx= (sk-tset sb 0 sb 0 sb 6 cio 64 rcp 152) 1)"
-      "                                                 (fx= (ffi-read-i64-fx cio 40) 0)))"
-      "      (c-free eg) (c-free es) (c-free cio) (c-free rcp))"
-      "    (c-free sb) (c-free amp) (c-free grq) (c-free gpl) (c-free frq) (c-free fpl) (c-free swr) (c-free swp)"
-      "    (c-free ltd) (c-free pks) (c-free pht) (c-free ptg) (c-free kks) (c-free kht) (c-free ktg))"
-      "  (print \"[OK] Direct C-ABI Skinny-GEMM leaves (arch/budget, argmax/gemm/f32/swiglu/lt, O(1) hash tables)\") t)"
-      "(def main () -> i64 (!io !ffi) (test-streams!) (test-l3tp!) (test-ep8!) (test-skinny!) (print \"W3D_DIRECT_CABI_OK\") 0)")
-    "\n"))
-
-;; C11 trapping UBSan host-integration & exhaustive bit-exact parity harness across all 4 modules.
+;; C11 trapping UBSan host mock/seeding integration harness (leaf parity lives in the Alien oracle).
 (def- ubsan-harness-src () -> str
   (string-join
     (list
@@ -523,14 +157,6 @@
       "#include \"ext/ml/alien_ml_rt.c\""
       "#undef main"
       "#include <assert.h>"
-      "static uint16_t ref_f32_bf16(float v) {"
-      "  uint32_t u = 0; memcpy(&u, &v, 4);"
-      "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
-      "}"
-      "static int cmp_f32(const void *a, const void *b) {"
-      "  float x = *(const float *)a, y = *(const float *)b;"
-      "  return (x > y) - (x < y);"
-      "}"
       "static const void *g_sk_last_sgemm_a = NULL, *g_sk_last_lt_a = NULL;"
       "static RtLtPreference g_sk_first_heur_pref = NULL;"
       "static uint64_t g_sk_ev_query_until_ns = 0;"
@@ -633,91 +259,13 @@
       "static void w3d_guard_paged_fuzz(void);"
       "static void w3d_ep8_mock_test(void);"
       "int main(void) {"
-      "  /* 1. Exhaustive bit-exact parity for ALL 65,536 IEEE-754 F16 patterns -> BF16 norm conversion! */"
-      "  for (uint32_t h = 0; h < 65536u; ++h) {"
-      "    uint16_t h16 = (uint16_t)h, out_b = 0;"
-      "    int exp = (h >> 10) & 31, mant = h & 1023;"
-      "    int64_t rc = l3tp_as_convert_norm_bf16((const uint8_t *)&h16, 2, (uint8_t *)&out_b, 2, 1, 2);"
-      "    if (exp == 31) { assert(rc == -1); continue; }"
-      "    assert(rc == 0);"
-      "    double dv = (exp == 0) ? ldexp((double)mant, -24) : ldexp((double)(1024 + mant), exp - 25);"
-      "    if (h & 0x8000u) dv = -dv;"
-      "    assert(out_b == ref_f32_bf16((float)dv));"
-      "  }"
-      "  /* 2. Bit-exact F32 -> BF16 norm conversion across 16,384 bit patterns incl. NaN/Inf reject. */"
-      "  uint32_t rng = 0x51a7f319u;"
-      "  for (int i = 0; i < 16384; ++i) {"
-      "    rng = rng * 1664525u + 1013904223u;"
-      "    uint32_t u = (i == 0) ? 0u : (i == 1) ? 0x80000000u : (i == 2) ? 0x3f808000u :"
-      "                 (i == 3) ? 0x3f818000u : (i == 4) ? 0x7f800000u : (i == 5) ? 0x7fc00001u : rng;"
-      "    float f = 0.0f; memcpy(&f, &u, 4); uint16_t out_b = 0;"
-      "    int64_t rc = l3tp_as_convert_norm_bf16((const uint8_t *)&u, 4, (uint8_t *)&out_b, 2, 1, 0);"
-      "    if (!isfinite(f)) { assert(rc == -1); } else { assert(rc == 0 && out_b == ref_f32_bf16(f)); }"
-      "  }"
-      "  /* 3. Bit-exact EP8 routing schedule & span-table parity on randomized W=8, E=32 counts. */"
-      "  { int W = 8, rank = 3, E = 32, El = 4, D = 256, I = 512;"
-      "    int32_t cnt[8 * 32];"
-      "    for (int i = 0; i < W * E; ++i) { rng = rng * 1664525u + 1013904223u; cnt[i] = (int32_t)((rng >> 16) % 7u); }"
-      "    RtEp8PlanCfg cfg = {W, rank, E, El, D, I, 1};"
-      "    RtEp8tSched sc; memset(&sc, 0, sizeof(sc));"
-      "    assert(ep8_as_build_plan((const uint8_t *)&cfg, sizeof(cfg), (const uint8_t *)cnt, sizeof(cnt), (uint8_t *)&sc, sizeof(sc)) == 0);"
-      "    int ref_r = 0, ref_cm = 0;"
-      "    for (int le = 0; le < El; ++le) {"
-      "      int s = 0; for (int p = 0; p < W; ++p) s += cnt[p * E + rank * El + le];"
-      "      ref_r += s; if (s > ref_cm) ref_cm = s;"
-      "      assert(sc.exp_offs[le + 1] == ref_r);"
-      "    }"
-      "    assert(sc.total_recv == ref_r);"
-      "    int exp_b = (El > 1 && ref_r > 0 && ref_cm > 0 && (int64_t)El * ref_cm <= (int64_t)ref_r * 4 + 256) ? 1 : 0;"
-      "    assert(sc.batched == exp_b && sc.c_max == (exp_b ? ref_cm : 0));"
-      "    int span_sum = 0; for (int64_t k = 0; k < sc.n_spans; ++k) span_sum += (int)sc.spans[k * 3 + 2];"
-      "    assert(span_sum == ref_r);"
-      "  }"
-      "  /* 4. Bit-exact sk_as_sort6_u32 parity across 1,000 random non-negative 6-float tuples. */"
-      "  for (int t = 0; t < 1000; ++t) {"
-      "    float a[6], b[6];"
-      "    for (int i = 0; i < 6; ++i) { rng = rng * 1664525u + 1013904223u; a[i] = b[i] = (float)(rng & 0xFFFFu) * 0.00125f; }"
-      "    assert(sk_as_sort6_u32((uint8_t *)a, sizeof(a)) == 0);"
-      "    qsort(b, 6, sizeof(float), cmp_f32);"
-      "    assert(memcmp(a, b, sizeof(a)) == 0);"
-      "  }"
-      "  /* 5. Bit-exact bucket AllReduce metadata packing parity (64 tensors out-of-place & inplace). */"
-      "  { uint64_t info[3 + 64 * 3], mhost[3 * 64 + 1]; RtStmMetaPlan mp; memset(&mp, 0, sizeof(mp));"
-      "    info[0] = 64; info[1] = 0; info[2] = 0x1000;"
-      "    uint64_t tot_w = 0;"
-      "    for (int i = 0; i < 64; ++i) {"
-      "      uint64_t nb = (uint64_t)((i + 1) * 16);"
-      "      info[3 + i * 3 + 0] = 0x100000ULL + (uint64_t)i * 4096ULL;"
-      "      info[3 + i * 3 + 1] = 0x200000ULL + (uint64_t)i * 4096ULL;"
-      "      info[3 + i * 3 + 2] = nb; tot_w += nb / 8u;"
-      "    }"
-      "    assert(stm_as_pack_bucket_meta((const uint8_t *)info, sizeof(info), (uint8_t *)mhost, sizeof(mhost), (uint8_t *)&mp, sizeof(mp)) == 0);"
-      "    assert(mp.word_shift == 3 && mp.total_words == (int64_t)tot_w && mp.dev_dst_off == 64 * 8 && mp.dev_offs_off == 128 * 8);"
-      "    assert(mhost[128 + 64] == tot_w);"
-      "  }"
-      "  /* 6. Live rt_streams_capture_count / rt_sk_cgraph_validate / rt_llama3_conf_value under UBSan. */"
       "  RtState *st = (RtState *)calloc(1, sizeof(*st)); assert(st);"
       "  assert(rt_streams_capture_count(st) == 1);"
       "  RtCudaGraph cg; memset(&cg, 0, sizeof(cg)); cg.uses_static_kmajor = true; cg.static_kmajor_epoch = 1;"
       "  char ec[64] = {0}, eb[128] = {0};"
       "  assert(!rt_sk_cgraph_validate(st, &cg, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_STALE_HANDLE\") == 0);"
-      "  /* 6b. BD8 differential oracles & C-caller tests for new sk_as_* leaves. */"
-      "  { uint32_t raw12[12]; float med[12], ref0[6], ref1[6];"
-      "    for (int t = 0; t < 200; ++t) {"
-      "      for (int i = 0; i < 12; ++i) {"
-      "        rng = rng * 1664525u + 1013904223u;"
-      "        float v = (float)((rng & 0xFFFFu) + 1u) * 0.00125f;"
-      "        memcpy(&raw12[i], &v, 4);"
-      "        int side = ((i + 1) >> 1) & 1, pos = (i / 4) * 2 + (i % 4 >= 2);"
-      "        if (side) ref1[pos] = v; else ref0[pos] = v;"
-      "      }"
-      "      assert(sk_as_abba_eval((const uint8_t *)raw12, 48, (uint8_t *)med, 48) == 1);"
-      "      qsort(ref0, 6, sizeof(float), cmp_f32); qsort(ref1, 6, sizeof(float), cmp_f32);"
-      "      assert(med[0] == ref0[2] && med[1] == ref0[3] && med[2] == ref1[2] && med[3] == ref1[3]);"
-      "    }"
-      "    raw12[5] = 0x7fc00001u; assert(sk_as_abba_eval((const uint8_t *)raw12, 48, (uint8_t *)med, 48) == 0);"
-      "    raw12[5] = 0xbf800000u; assert(sk_as_abba_eval((const uint8_t *)raw12, 48, (uint8_t *)med, 48) == 0);"
-      "    raw12[5] = 0u; assert(sk_as_abba_eval((const uint8_t *)raw12, 48, (uint8_t *)med, 48) == 0);"
+      "  /* 6b (leaf part moved to the Alien oracle driver; host parts kept here). */"
+      "  {"
       "    /* Static-weights C caller error paths. */"
       "    assert(!rt_sk_set_static_weights(NULL, true, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_STATE\") == 0);"
       "    st->poisoned = true;"
@@ -2150,7 +1698,7 @@
       "}")
     "\n"))
 
-;; Compiles and runs the trapping UBSan host-integration & bit-exact parity harness.
+;; Compiles and runs the trapping UBSan host mock/seeding integration harness.
 (def- run-ubsan-host! ((tmp str) (objs (list str)) (cc (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((ar (find-tool "alien-run"))
          (w3dir (sh/path-join tmp "w3_all"))
@@ -2188,8 +1736,202 @@
     (let ((rr (sh/exec-cmd (list exe) "")))
       (chk! (cat "UBSan run failed: " (at rr 1) (at rr 2))
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W3D_UBSAN_HOST_OK")))
-      (print "[OK] Trapping UBSan host-integration + exhaustive 65536 F16/F32/EP8/bucket/sort6 parity")
+      (print "[OK] Trapping UBSan host-integration (whitebox mocks + seeded fuzz; leaf parity in Alien oracle)")
       t)))
+
+;; Drop one text attribute's readelf form, such as "(strp) (offset: 0x1234): " or "(data1) ".
+(def- dwarf-attr-text ((line str)) -> str
+  (let* ((tail (string-join (cdr (s/split-str line ": ")) ": ")) (named (s/split-str tail "): ")))
+    (s/trim (cond ((not (null (cdr named))) (string-join (cdr named) "): "))
+                  ((s/contains tail ") ") (string-join (cdr (s/split-str tail ") ")) ") "))
+                  (t tail)))))
+
+;; Parse the trailing unsigned number of one attribute line.
+(def- dwarf-num ((line str)) -> int
+  (let ((words (s/split-ws line)))
+    (or (s/parse-uint (nth (fx- (length words) 1) words))
+        (error (cat "bad DWARF number in: " line)))))
+
+;; True when line is a readelf DIE header line.
+(def- dwarf-die-header? ((line str)) -> bool
+  (s/contains line ": Abbrev Number:"))
+
+;; True when line is a CU file-level DIE header (not nested under another DIE).
+;; readelf marks depth-1 headers with " <1>".
+(def- dwarf-cu-level? ((line str)) -> bool
+  (s/starts-with line " <1>"))
+
+;; True when line is a level-2 child header (RtStmMetaPlan members live at <2>).
+(def- dwarf-child-level? ((line str)) -> bool
+  (s/starts-with line " <2>"))
+
+;; Read one DW_AT_name value from readelf output.
+(def- dwarf-attr-value ((line str)) -> str
+  (dwarf-attr-text line))
+
+;; Find the RtStmMetaPlan typedef and return the hex address of its struct DIE.
+;; Attributes may appear in any order within the entry (gcc emits DW_AT_name
+;; first, clang emits DW_AT_type first), so scan up to the next DIE header.
+;; Only CU file-level DIEs are considered, so a nested typedef cannot shadow it.
+(def- find-meta-struct-addr ((lines (list str)) (i i64)) -> str
+  (if (>= i (length lines))
+    (error "RtStmMetaPlan typedef not found in DWARF")
+    (let ((head (nth i lines)))
+      (if (and (s/contains head "DW_TAG_typedef") (dwarf-die-header? head) (dwarf-cu-level? head))
+        (find-meta-name-in-entry lines (+ i 1) (+ i 1))
+        (find-meta-struct-addr lines (+ i 1))))))
+
+;; Scan one DIE entry's attributes for DW_AT_name RtStmMetaPlan, in any order.
+(def- find-meta-name-in-entry ((lines (list str)) (start i64) (i i64)) -> str
+  (if (>= i (length lines))
+    (error "RtStmMetaPlan typedef not found in DWARF")
+    (let ((line (nth i lines)))
+      (cond
+        ((dwarf-die-header? line) (find-meta-struct-addr lines i))
+        ((and (s/contains line "DW_AT_name") (equal (dwarf-attr-value line) "RtStmMetaPlan"))
+         (find-meta-type-in-entry lines start))
+        (t (find-meta-name-in-entry lines start (+ i 1)))))))
+
+;; Find DW_AT_type anywhere in the entry (before or after DW_AT_name).
+(def- find-meta-type-in-entry ((lines (list str)) (start i64)) -> str
+  (if (>= start (length lines))
+    (error "RtStmMetaPlan struct ref not found in DWARF")
+    (let ((line (nth start lines)))
+      (cond
+        ((dwarf-die-header? line) (error "RtStmMetaPlan struct ref not found in DWARF"))
+        ((s/contains line "DW_AT_type")
+         (car (s/split-str (car (cdr (s/split-str line "<0x"))) ">")))
+        (t (find-meta-type-in-entry lines (+ start 1)))))))
+
+;; Read one member's DW_AT_data_member_location from filtered struct DIE lines.
+;; Stops at the next sibling/same-level DIE (<1> or any non-<2> header past
+;; the struct header) so the search never runs past RtStmMetaPlan.
+(def- find-member-off ((lines (list str)) (i i64) (name str)) -> int
+  (if (>= i (length lines))
+    (error (cat "RtStmMetaPlan member not found: " name))
+    (let ((line (nth i lines)))
+      (cond
+        ((and (fx> i 0) (dwarf-die-header? line) (not (dwarf-child-level? line)))
+         (error (cat "RtStmMetaPlan member not found: " name)))
+        ((and (s/contains line "DW_AT_name") (equal (dwarf-attr-text line) name))
+         (find-member-loc lines (+ i 1) name))
+        (t (find-member-off lines (+ i 1) name))))))
+
+(def- find-member-loc ((lines (list str)) (i i64) (name str)) -> int
+  (if (>= i (length lines))
+    (error (cat "RtStmMetaPlan member location not found: " name))
+    (let ((line (nth i lines)))
+      (cond
+        ((dwarf-die-header? line)
+         (error (cat "RtStmMetaPlan member location not found: " name)))
+        ((or (s/contains line "DW_AT_bit_offset") (s/contains line "DW_AT_data_bit_offset") (s/contains line "DW_AT_bit_size"))
+         (error (cat "RtStmMetaPlan member is a bit-field (bit attribute present), not a byte offset: " name)))
+        ((s/contains line "DW_AT_data_member_location") (dwarf-num line))
+        (t (find-member-loc lines (+ i 1) name))))))
+
+;; Read the struct's DW_AT_byte_size from filtered struct DIE lines.
+(def- find-struct-size ((lines (list str)) (i i64)) -> int
+  (if (>= i (length lines))
+    (error "RtStmMetaPlan byte size not found in DWARF")
+    (let ((line (nth i lines)))
+      (cond
+        ((and (fx> i 0) (dwarf-die-header? line))
+         (error "RtStmMetaPlan byte size not found in DWARF"))
+        ((s/contains line "DW_AT_byte_size") (dwarf-num line))
+        (t (find-struct-size lines (+ i 1)))))))
+
+;; Drop leading zero nibbles for readelf's compact DIE address form.
+(def- trim-zeros ((s str) (i i64)) -> str
+  (if (or (>= i (- (len s) 1)) (not (equal (sub s i (+ i 1)) "0"))) (sub s i (len s)) (trim-zeros s (+ i 1))))
+
+;; Append one DWARF reader candidate (exe + dump flags) when the reader exists.
+(def- dwarf-cands ((acc (list (list str))) (exe any) (flags (list str))) -> (list (list str))
+  (if (stringp exe) (append acc (list (cons (str exe) flags))) acc))
+
+;; The only DWARF reader is readelf. An absent readelf returns no candidates
+;; and the caller skips the bucket check with an explicit [SKIP].
+(def- dwarf-reader-commands () -> (list (list str)) (!exec)
+  (dwarf-cands nil (sh/which "readelf") (list "-W" "--debug-dump=info")))
+
+;; Single-quote a token for sh -c so paths with spaces (e.g. under a
+;; TMPDIR containing a space) survive word splitting. Embedded single
+;; quotes use the standard close-escape-reopen form.
+(def- shell-quote ((s str)) -> str
+  (cat "'" (s/replace-all s "'" "'\\''") "'"))
+
+;; Join argv with each element shell-quoted.
+(def- shell-join ((argv (list str)) (i i64) (acc str)) -> str
+  (if (>= i (length argv))
+    acc
+    (shell-join argv (+ i 1) (if (= i 0) (shell-quote (nth i argv)) (cat acc " " (shell-quote (nth i argv)))))))
+
+;; Run one DWARF reader over the probe, piped through grep; return lines or nil.
+(def- dwarf-window-lines ((argv (list str)) (obj str) (pipe str)) -> (list str) (!exec)
+  (let* ((cmd (cat (shell-join argv 0 "") " " (shell-quote obj) " | " pipe))
+         (r (sh/exec-cmd (list "sh" "-c" (cat "env LC_ALL=C LANGUAGE=C " cmd)) "")))
+    (if (fx= (at r 0) 0) (s/split-lines (at r 1)) nil)))
+
+;; Return the readelf typedef window, paired with its lines. An empty result
+;; under a running readelf is an error: a missing typedef never skips.
+(def- dwarf-next-reader ((cands (list (list str))) (obj str)) -> (? (pair (list str) (list str))) (!exec)
+  (if (null cands)
+    nil
+    (let ((lines (dwarf-window-lines (car cands) obj "grep -B3 -A8 'DW_AT_name.*RtStmMetaPlan'")))
+      (if (null lines)
+        (error "RtStmMetaPlan typedef not found in DWARF (readelf produced no match)")
+        (cons (car cands) lines)))))
+
+;; Compile ext/ml/alien_ml_rt.c with -gdwarf-4, resolve the typedef, then parse the real field offsets.
+;; Returns nil only when readelf is absent (caller prints [SKIP] and skips
+;; the bucket check); a missing typedef or member under readelf is an error.
+(def- meta-offsets! ((tmp str) (cc (list str)) (cands (list (list str)))) -> (list int) (!io !fs !exec)
+  (let* ((obj (sh/path-join tmp "mp_probe.o"))
+         (br (sh/exec-cmd (append cc (list "-std=c11" "-gdwarf-4" "-I." "-Iext/ml"
+                                    "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                                    "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                                    "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                                    "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                    "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
+                                    "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
+                                    "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES"
+                                    "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES"
+                                    "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES"
+                                    "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES"
+                                    "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES"
+                                    "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES"
+                                    "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
+                                    "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES"
+                                    "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES"
+                                    "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES"
+                                    "-c" "ext/ml/alien_ml_rt.c" "-o" obj)) ""))
+         (_b (chk! (cat "meta probe build: " (at br 2)) (fx= (at br 0) 0)))
+         (hit (dwarf-next-reader cands obj)))
+    (if (null hit)
+      nil
+      (let* ((addr (find-meta-struct-addr (cdr hit) 0))
+             (dies (dwarf-window-lines (car hit) obj (cat "grep -A60 -e '<" (trim-zeros addr 0) ">:'"))))
+        (if (null dies) (error (cat "RtStmMetaPlan struct DIE not found in DWARF addr=" addr))
+          (progn
+            (print (cat "[OK] RtStmMetaPlan DWARF: size " (str (find-struct-size dies 0)) ", "
+                        (str (find-member-off dies 0 "word_shift")) "/"
+                        (str (find-member-off dies 0 "dev_dst_off")) "/"
+                        (str (find-member-off dies 0 "dev_offs_off")) "/"
+                        (str (find-member-off dies 0 "meta_bytes")) "/"
+                        (str (find-member-off dies 0 "total_words")) "/"
+                        (str (find-member-off dies 0 "gx"))))
+            (list (find-member-off dies 0 "word_shift") (find-member-off dies 0 "dev_dst_off")
+                  (find-member-off dies 0 "dev_offs_off") (find-member-off dies 0 "total_words")
+                  (find-struct-size dies 0))))))))
 
 ;; Main entrypoint: builds & audits all 4 W3D leaves, runs direct Pure-Alien C-ABI driver and trapping UBSan host test.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -2218,14 +1960,14 @@
                               (all-syms (append (cdr r-stm) (append (cdr r-l3) (append (cdr r-ep8) (cdr r-sk)))))
                               (al (find-tool "alien"))
                               (cc (ch/cc-command))
+                              (rc (dwarf-reader-commands))
                               (_cc (chk! "C compiler required for link" (pairp cc)))
                               (_so (audit-so-no-leaks! tmp cc all-syms darwin))
                               (_fc (check-fail-closed-guard! tmp cc))
-                              (drv-src (sh/path-join tmp "w3d_drv.aln"))
                               (drv-o (sh/path-join tmp "w3d_drv.o"))
                               (drv-exe (sh/path-join tmp "w3d_drv"))
-                              (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-stm-l3-src) "\n" (driver-ep8-sk-src) "\n")))
-                              (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+                              (drv-src "tests/ml/ffi/cuda_leaves/w19_pure_drivers/w3d_direct.aln")
+                              (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o "--verify-ir") ""))
                               (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
                               (lr (sh/exec-cmd (append (append cc (list drv-o)) (append objs (list "-o" drv-exe "-lm" "-lpthread"))) "")))
                          (chk! (cat "link direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))
@@ -2233,6 +1975,32 @@
                            (print (s/rstrip-nl (at rr 1)))
                            (chk! (cat "direct C-ABI driver failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
                                  (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W3D_DIRECT_CABI_OK"))))
+                         (let* ((offs (meta-offsets! tmp cc rc))
+                                (or-o (sh/path-join tmp "w3d_oracle.o"))
+                                (or-exe (sh/path-join tmp "w3d_oracle"))
+                                (or-src "tests/ml/ffi/cuda_leaves/w19_pure_drivers/w3d_oracle.aln")
+                                (or-args (if (null offs)
+                                             (list "-1" "-1" "-1" "-1" "-1")
+                                             (list (str (nth 0 offs)) (str (nth 1 offs)) (str (nth 2 offs))
+                                                   (str (nth 3 offs)) (str (nth 4 offs)))))
+                                (oc (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" or-src "--out-obj" or-o "--verify-ir") "")))
+                           (if (null offs)
+                             (print "[SKIP] bucket meta packing: readelf not found in PATH; running remaining leaf oracles")
+                             (print "[OK] RtStmMetaPlan DWARF offsets passed to bucket oracle"))
+                           (chk! (cat "compile oracle driver: " (at oc 1) (at oc 2)) (fx= (at oc 0) 0))
+                           (let ((ol (sh/exec-cmd (append (append cc (list or-o)) (append objs (list "-o" or-exe "-lm" "-lpthread"))) "")))
+                             (chk! (cat "link oracle driver: " (at ol 1) (at ol 2)) (fx= (at ol 0) 0))
+                             (let ((orr (sh/exec-cmd (append (list or-exe) or-args) "")))
+                               (print (s/rstrip-nl (at orr 1)))
+                               (chk! (cat "oracle driver failed (rc=" (str (at orr 0)) "): " (at orr 1) (at orr 2))
+                                     (and (fx= (at orr 0) 0) (s/contains (at orr 1) "W3D_ORACLE_OK")))
+                               (let ((vg (sh/which "valgrind")))
+                                 (if (stringp vg)
+                                   (let ((vr (sh/exec-cmd (append (vgs/valgrind-argv (str vg) tmp (list "-q" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" or-exe)) or-args) "")))
+                                     (chk! (cat "oracle Memcheck failed (rc=" (str (at vr 0)) "): " (at vr 1) (at vr 2))
+                                           (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W3D_ORACLE_OK")))
+                                     (print "[OK] Oracle driver under Valgrind Memcheck (0 errors, 0 leaks)"))
+                                   (print "[SKIP] Oracle Memcheck: valgrind not found"))))))
                          (run-ubsan-host! tmp objs (ch/ubsan-cc-command))
                          (print "M18_W3D_STREAMS_TP4_EP8_SKINNY_FS_OK")
                          0)))))
