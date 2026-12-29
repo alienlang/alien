@@ -9,7 +9,6 @@
 (import abi.toolchain :as tc)
 (import result :as res)
 (import sh :as sh)
-(import str :as s :only (split-lines starts-with))
 (import valgrind_support :as vgs)
 (import touch.ios_build :as ib)
 (import touch.fe_sexpr :as sx)
@@ -292,15 +291,15 @@
        (babi-fields-ok? tb "AmHeroRect"
          (list (cons "x" 0) (cons "y" 4) (cons "w" 8) (cons "h" 12) (cons "radius" 16) (cons "opacity" 20)))))
 
-;; Repeat what a check that passed could not verify.
-(def- babi-echo-skips ((lines (list str))) -> i64 !io
-  (cond ((null lines) 0)
-        (t (if (s/starts-with (car lines) "[SKIP]") (print (car lines)) nil) (babi-echo-skips (cdr lines)))))
+;; Repeat what a check that passed could not verify. Strict callers of this file reject a type of the str module.
+(def- babi-echo-skips ((out str) (from i64)) -> i64 !io
+  (let* ((a (string-find out "[SKIP]" from)) (b (if (fx< a 0) -1 (string-find out "\n" a))) (end (if (fx< b 0) (len out) b)))
+    (if (fx< a 0) 0 (progn (print (sub out a end)) (babi-echo-skips out end)))))
 
 ;; Check the full driver projection against Typed Alien-S and live compiler facts in this mode.
 (def- babi-cc-oracle-ok? ((cc str) (mode str)) -> bool (!io !exec)
   (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" mode cc) "")))
-    (babi-echo-skips (s/split-lines (at r 1)))
+    (babi-echo-skips (at r 1) 0)
     (if (fx= (at r 0) 0)
       t
       (progn (print-err (cat "[FAIL] Touch bench ABI oracle: " (at r 1) (at r 2))) nil))))
