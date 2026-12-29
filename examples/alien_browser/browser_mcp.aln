@@ -1,0 +1,217 @@
+;;; examples/alien_browser/browser_mcp.aln -- Thin read-only stdio JSONL MCP server for AlienBrowser
+;;; Uses static capabilities (!io !fs-ro !try): zero file writes, zero network, zero subprocesses, zero JS exec.
+;;; All protocol logic and rendering execute in pure browser_mcp_core.aln.
+;;; Requires an explicit --root <dir> canonical allowlist; all file reads are confined inside it fail-closed.
+;;; Build: build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --strict-types --caps io,fs-ro,try --file examples/alien_browser/browser_mcp.aln --bin /tmp/ab_mcp
+;;; Run:   /tmp/ab_mcp --root <dir>
+
+(import result :as res)
+(import fs_safe :as fss)
+(import browser_mcp_core :as mcp)
+
+;; Maximum bytes accepted for one JSON-RPC request line on stdin (1 MiB).
+(def- max-line-bytes () -> i64 1048576)
+
+;; Static fallback JSON-RPC error emitted when stdin read or framing fails unexpectedly.
+(def- static-err ((msg str)) -> str
+  (cat "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"" msg "\"}}"))
+
+;; Write one JSON-RPC response line to stdout, logging transport failures to stderr only.
+(def- write-resp-line ((line str)) -> bool (!io !try)
+  (let ((wr (xa-try (lambda () (write-stdout (cat line "\n"))))))
+    (if (eq (at wr 0) 'ok)
+      t
+      (progn (print-err "browser-mcp: stdout write failed") nil))))
+
+;; The one answer for every path that does not lead into root, so that a client learns nothing else about it.
+(def- err-outside () -> str "path outside allowed --root")
+
+;; Refuse a symlink as the file itself, also one that stays inside root. Only for a path that resolves into root. A link
+;; that is not itself below root gets the answer for outside paths.
+(def- check-not-symlink-leaf ((root str) (clean-path str)) -> (res/Result bool str) (!fs-ro !try)
+  (let* ((abs (fx= (byte clean-path 0) 47))
+         (lr (xa-try (lambda () (sys-lstat (if abs clean-path (cat root "/" clean-path)))))))
+    (cond
+      ((not (eq (at lr 0) 'ok)) (res/Err "file stat failed"))
+      ((null (at lr 1)) (res/Ok t))
+      ((not (fx= (fxand (int (nth 2 (at lr 1))) 61440) 40960)) (res/Ok t))
+      ((and abs (not (fx= (string-find clean-path (cat root "/") 0) 0))) (res/Err (err-outside)))
+      (t (res/Err "path must refer to a regular non-symlink file")))))
+
+;; Canonicalize and validate a --root directory fail-closed (must exist, be a real dir, and not be '/').
+(def- resolve-root-dir ((raw-root str)) -> (res/Result str str) (!fs-ro !try)
+  (cond
+    ((fx= (len raw-root) 0) (res/Err "missing required --root <dir>"))
+    ((fx>= (bytes-find-byte raw-root 0 0) 0) (res/Err "--root must not contain NUL bytes"))
+    ((or (fx>= (bytes-find-byte raw-root 0 10) 0) (fx>= (bytes-find-byte raw-root 0 13) 0))
+     (res/Err "--root must not contain newline characters"))
+    (t
+     (let ((rp (fss/realpath-m raw-root)))
+       (if (not (car rp))
+         (res/Err (cat "invalid --root directory: " (cdr rp)))
+         (let* ((canon (cdr rp))
+                (sr (xa-try (lambda () (sys-lstat canon)))))
+           (cond
+             ((equal canon "/") (res/Err "--root must not be '/'"))
+             ((not (eq (at sr 0) 'ok)) (res/Err "--root stat failed"))
+             ((null (at sr 1)) (res/Err "--root directory does not exist"))
+             ((not (fx= (fxand (int (nth 2 (at sr 1))) 61440) 16384))
+              (res/Err "--root must be an existing directory"))
+             (t (res/Ok canon)))))))))
+
+;; Read a validated regular local file confined to canonical root and bounded by max-bytes.
+;; Rejects out-of-root paths, traversals, a symlink as the file itself, dirs, devices, and oversized files. A directory link
+;; that stays inside root is followed. The check is path-based: it does not guard against a concurrent swap of the file.
+(def- read-bounded-file ((root str) (path str) (max-bytes i64)) -> (res/Result str str) (!fs-ro !try)
+  (match (mcp/mcp-validate-path path)
+    ((res/Err e) (res/Err e))
+    ((res/Ok clean-path)
+     (let ((cr (fss/resolve-canonical root clean-path)))
+       (if (not (car cr))
+         (res/Err (err-outside))
+         (match (check-not-symlink-leaf root clean-path)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (let* ((canon-path (cdr cr))
+                   (sr (xa-try (lambda () (sys-lstat canon-path)))))
+              (cond
+                ((not (eq (at sr 0) 'ok)) (res/Err "file stat failed"))
+                ((null (at sr 1)) (res/Err "file not found"))
+                (t
+                 (let* ((st (at sr 1))
+                        (fsize (int (nth 0 st)))
+                        (mode (int (nth 2 st))))
+                   (cond
+                     ((not (fx= (fxand mode 61440) 32768))
+                      (res/Err "path must refer to a regular non-symlink file"))
+                     ((or (fx< fsize 0) (fx> fsize max-bytes)) (res/Err "file exceeds maxBytes limit"))
+                     (t
+                      (let ((rr (xa-try (lambda () (read-file canon-path)))))
+                        (cond
+                          ((not (eq (at rr 0) 'ok)) (res/Err "file read failed"))
+                          ((not (stringp (at rr 1))) (res/Err "file read returned non-string"))
+                          ((fx> (len (str (at rr 1))) max-bytes) (res/Err "file grew past maxBytes limit"))
+                          (t (res/Ok (str (at rr 1)))))))))))))))))))
+
+;; Run one validated ToolReq against bounded local file bytes inside root.
+(def- run-tool-req ((root str) (req mcp/ToolReq)) -> mcp/ToolResp (!io !fs-ro !try)
+  (match (read-bounded-file root (mcp/toolreq-path req) (mcp/toolreq-max-bytes req))
+    ((res/Err e) (mcp/make-toolresp nil e))
+    ((res/Ok src)
+     (let ((er (xa-try (lambda () (mcp/mcp-exec-tool-bytes req src)))))
+       (if (eq (at er 0) 'ok)
+         (at er 1)
+         (mcp/make-toolresp nil "internal tool execution error"))))))
+
+;; Trim a single trailing CR byte so CRLF-delimited stdio clients work cleanly.
+(def- trim-cr ((line str)) -> str
+  (let ((n (len line)))
+    (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13)) (sub line 0 (fx- n 1)) line)))
+
+;; True when line contains only ASCII whitespace characters.
+(def- blank-line? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+        (blank-line? s (fx+ i 1) n)
+        nil))))
+
+;; Process one newline-delimited JSON-RPC line; notifications and responses emit nothing.
+(def- process-line ((root str) (raw str)) -> bool (!io !fs-ro !try)
+  (let ((line (trim-cr raw)))
+    (cond
+      ((fx> (len line) (max-line-bytes))
+       (write-resp-line "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request line exceeds 1 MiB limit\"}}"))
+      ((blank-line? line 0 (len line)) t)
+      (t
+       (let ((hr (xa-try (lambda () (mcp/mcp-handle-line line (lambda ((req mcp/ToolReq)) (run-tool-req root req)))))))
+         (cond
+           ((not (eq (at hr 0) 'ok))
+            (progn (print-err "browser-mcp: internal request failure")
+                   (write-resp-line (static-err "internal server error"))))
+           ((stringp (at hr 1)) (write-resp-line (str (at hr 1))))
+           (t t)))))))
+
+;; Append chunk[i..end) into linear !strbuf in O(end - i).
+(def- push-u8-range! ((sb !strbuf) (chunk u8-vec) (i i64) (end i64)) -> !strbuf
+  (if (fx>= i end)
+    sb
+    (push-u8-range! (strbuf-push-byte! sb (u8-vec-ref chunk i)) chunk (fx+ i 1) end)))
+
+;; Consume complete lines from chunk, discarding oversized lines in O(1) memory until the next LF.
+(def- consume-chunk ((root str) (chunk u8-vec) (pos i64) (clen i64) (sb !strbuf) (discard bool)) -> i64 (!io !fs-ro !try)
+  (if (fx>= pos clen)
+    (read-loop root sb discard)
+    (let ((nl (u8-vec-find chunk 10 pos)))
+      (if (fx< nl 0)
+        (let ((rem (fx- clen pos)))
+          (if (or discard (fx> (fx+ (strbuf-len sb) rem) (max-line-bytes)))
+            (read-loop root (strbuf-clear! sb) t)
+            (read-loop root (push-u8-range! sb chunk pos clen) nil)))
+        (let ((seg-len (fx- nl pos)))
+          (if (or discard (fx> (fx+ (strbuf-len sb) seg-len) (max-line-bytes)))
+            (if (write-resp-line "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request line exceeds 1 MiB limit\"}}")
+              (consume-chunk root chunk (fx+ nl 1) clen (strbuf-clear! sb) nil)
+              1)
+            (let* (((sb1 !strbuf) (push-u8-range! sb chunk pos nl))
+                   (ok (process-line root (strbuf-to-str sb1))))
+              (if ok
+                (consume-chunk root chunk (fx+ nl 1) clen (strbuf-new 256) nil)
+                1))))))))
+
+;; Read bounded 64 KiB raw stdin chunks and dispatch line-delimited JSON-RPC frames.
+(def- read-loop ((root str) (sb !strbuf) (discard bool)) -> i64 (!io !fs-ro !try)
+  (let ((rr (xa-try (lambda () (sys-fd-read-bytes 0 65536)))))
+    (if (not (eq (at rr 0) 'ok))
+      (progn (print-err "browser-mcp: stdin read error")
+             (write-resp-line (static-err "stdin read error"))
+             1)
+      (let* ((chunk (at rr 1))
+             (clen (u8-vec-len chunk)))
+        (if (fx= clen 0)
+          (cond
+            (discard
+             (if (write-resp-line "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request line exceeds 1 MiB limit\"}}")
+               0
+               1))
+            ((fx> (strbuf-len sb) 0)
+             (if (process-line root (strbuf-to-str sb)) 0 1))
+            (t 0))
+          (consume-chunk root chunk 0 clen sb discard))))))
+
+;; Parse CLI argv strictly: allow --help/-h or exactly one --root <dir> flag.
+(def- parse-cli-args ((xs (list str)) (root (? str)) (help? bool)) -> (res/Result (pair bool str) str)
+  (cond
+    ((null xs)
+     (cond
+       (help? (res/Ok (cons t "")))
+       ((null root) (res/Err "missing required --root <dir>"))
+       (t (res/Ok (cons nil (str root))))))
+    ((or (equal (car xs) "--help") (equal (car xs) "-h"))
+     (parse-cli-args (cdr xs) root t))
+    ((equal (car xs) "--root")
+     (cond
+       ((not (null root)) (res/Err "duplicate --root flag"))
+       ((null (cdr xs)) (res/Err "missing value for --root"))
+       (t (parse-cli-args (cdr (cdr xs)) (car (cdr xs)) help?))))
+    (t (res/Err (cat "unknown argument: " (car xs))))))
+
+;; Entry point serving MCP JSON-RPC 2.0 over stdio strictly confined to --root <dir>.
+(def main () -> i64 (!io !fs-ro !try)
+  (match (parse-cli-args (cdr (sys-argv)) nil nil)
+    ((res/Err e)
+     (progn (print-err (cat "browser-mcp: " e))
+            (print-err "Usage: browser_mcp --root <dir> (serves read-only MCP JSON-RPC 2.0 over stdio)")
+            2))
+    ((res/Ok parsed)
+     (if (car parsed)
+       (progn (print-err "Usage: browser_mcp --root <dir> (serves read-only MCP JSON-RPC 2.0 over stdio)") 0)
+       (match (resolve-root-dir (cdr parsed))
+         ((res/Err e)
+          (progn (print-err (cat "browser-mcp: " e)) 2))
+         ((res/Ok canon-root)
+          (read-loop canon-root (strbuf-new 256) nil)))))))
+
+;; Program entry point, so the built server receives --root and --help itself.
+(def xa-cli-main () -> i64 (!io !fs-ro !try) (main))

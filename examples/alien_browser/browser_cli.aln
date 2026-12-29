@@ -10,7 +10,8 @@
 ;;;   --a11y-dump           Dump verified ARIA Accessibility Tree & keyboard focus order
 ;;;   --find <query>        Run O(N) bounded Find-in-Page and print match locations/snippets
 ;;;   --reader              Extract clean zero-cap Reader Mode `.aml` with word count & read time
-;;; Build & run: build/alien --lib-dir lib -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli && /tmp/ab_cli --call main
+;;;   --allow-tier2-preview Opt-in inert preview for Tier-2 HTML (zero network, zero auto-fetch, zero JS)
+;;; Build & run: build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli && /tmp/ab_cli --call main
 
 (import result :as res)
 (import browser.verify_sec :as vs)
@@ -27,6 +28,7 @@
 (import browser.net_cache :as nc)
 (import browser.a11y :as a11y)
 (import browser.reader :as rdr)
+(import browser_tier2_preview :as t2p)
 
 (def sample-aml () -> str
   "(aml 1
@@ -122,6 +124,7 @@
          (a11y-dump? (arg-flag? args "--a11y-dump"))
          (find-q (arg-val args "--find" ""))
          (reader? (arg-flag? args "--reader"))
+         (allow-t2? (arg-flag? args "--allow-tier2-preview"))
          (dark? (not (equal theme-s "light")))
          (pal (if (equal theme-s "light") (ga/theme-light) (ga/theme-dark)))
          (bg (ga/themepalette-bg pal))
@@ -147,20 +150,33 @@
           (match (lh/legacy-lower-to-aml-doc ld 640 nil (lim/browser-default-limits))
             ((res/Err e) (progn (print (cat "[ERR] legacy lower: " e "\n")) 1))
             ((res/Ok doc)
-             (match (ab/aml-encode-bin doc 0)
-               ((res/Err e) (progn (print (cat "[ERR] legacy amlb: " e "\n")) 1))
-               ((res/Ok bin)
-                (match (br/browser-load-amlb bin orig (sv/audit-default-policy) 640 360 bg nil)
-                  ((res/Err e) (progn (print (cat "[ERR] legacy render: " e "\n")) 1))
-                  ((res/Ok rr)
-                   (let* ((t1 (sys-time-ns))
-                          (png (br/renderresult-png rr))
-                          (_ (if (> (len out-png) 0) (write-file out-png png) nil)))
-                     (print (cat "=== AlienBrowser Legacy HTML5+CSS4 Renderer ===\n"
-                                 "  HTML bytes       : " (str (len src)) " B\n"
-                                 "  Rendered PNG     : " (str (len png)) " B\n"
-                                 (if metrics? (cat "  Total pipeline   : " (str (/ (- t1 t0) 1000)) " us\n") "")))
-                     0))))))))))
+             (let* ((apol (sv/audit-default-policy))
+                    (enc-doc (if allow-t2? (t2p/tier2-preview-doc doc orig apol) doc))
+                    (enc-tier (if allow-t2? 2 0)))
+               (match (ab/aml-encode-bin enc-doc enc-tier)
+                 ((res/Err e) (progn (print (cat "[ERR] legacy amlb: " e "\n")) 1))
+                 ((res/Ok bin)
+                  (match (br/browser-load-amlb bin orig apol 640 360 bg nil)
+                    ((res/Err e) (progn (print (cat "[ERR] legacy render: " e "\n")) 1))
+                    ((res/Ok rr)
+                     (let* ((t1 (sys-time-ns))
+                            (rep (br/renderresult-report rr))
+                            (png (br/renderresult-png rr))
+                            (_ (if (> (len out-png) 0) (write-file out-png png) nil)))
+                       (print (cat "=== AlienBrowser Legacy HTML5+CSS4 Renderer ===\n"
+                                   "  HTML bytes       : " (str (len src)) " B\n"
+                                   (if allow-t2?
+                                     (cat "  Security Tier    : Tier " (str (sv/secreport-risk-tier rep))
+                                          " (allow-tier2-preview=true, no_auto_fetch="
+                                          (if (sv/secreport-no-auto-fetch rep) "true" "false")
+                                          ", network_fetched=false, js_executed=false)\n"
+                                          "  256x256 Tiles    : " (str (len (br/renderresult-tile-hashes rr))) "\n")
+                                     "")
+                                   "  Rendered PNG     : " (str (len png)) " B\n"
+                                   (if metrics? (cat "  Total pipeline   : " (str (/ (- t1 t0) 1000)) " us\n") "")))
+                       (if allow-t2?
+                         (run-v5-extras rr dark? a11y-dump? find-q reader?)
+                         0))))))))))))
       (t
        (let ((res-rr (if (equal mode "amlb")
                        (br/browser-load-amlb src orig (sv/audit-default-policy) 640 360 bg nil)

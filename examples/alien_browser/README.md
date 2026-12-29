@@ -62,9 +62,12 @@ Native mobile AOT (`examples/alien_browser/mobile/`, `--release --aot-only --a11
 ## 1. Native CLI (`browser_cli.aln`)
 
 ```sh
-build/alien --lib-dir lib -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli
+build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli
 /tmp/ab_cli --call main
+/tmp/ab_cli --call main -- --file page.html --allow-tier2-preview --a11y-dump
 ```
+
+HTML needs `--allow-tier2-preview`. The preview fetches nothing, runs no JavaScript, and removes image references and links that are not HTTPS.
 
 ## 3. Live Networking, TLS 1.3, HTTP/2, HTTP/3 QUIC, WebSocket & `AMLP1` Demos (`--acr`)
 
@@ -87,3 +90,12 @@ Run all **25 unified verification gates**:
 ```sh
 ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
 ```
+
+## 5. Read-Only MCP Server (`browser_mcp.aln`)
+
+```sh
+build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --strict-types --caps io,fs-ro,try --file examples/alien_browser/browser_mcp.aln --bin /tmp/ab_mcp
+/tmp/ab_mcp --root /path/to/documents
+```
+
+The server speaks MCP 2026-07-28 and 2025-11-25. It reads JSON-RPC lines from stdin and offers `browser_render`, `browser_a11y`, `browser_reader`, `browser_find` and `browser_devtools`. It opens only files inside `--root`, writes no files and uses no network. A tool takes HTML only with `allowTier2Preview: true`. The path checks do not protect against another process that swaps files at the same time.
