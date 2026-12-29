@@ -12,8 +12,8 @@
 ;;; never raises: header list bytes (name + value + 32 per field), field count and string length are checked before
 ;;; any string is materialized, so a block that would expand to megabytes fails closed after the first oversized
 ;;; field. Dynamic tables up to 4096 octets use batched chunked rings (16x8 decoder chunks with precomputed entry
-;;; sizes; 8x16 encoder chunks with unboxed link chunks and flat hash heads); larger tables (up to 1 MiB) use
-;;; power-of-two chunked rings of about sqrt(slots) entries.
+;;; sizes; 8x16 encoder chunks with flat hash heads). Larger tables (up to 1 MiB) use power-of-two rings: decoder chunks
+;;; of about sqrt(slots) entries, and the same batches of 16 in the encoder, indexed by hash heads and unboxed link chunks.
 
 (module http.hpack
   (export HpackField make-hpackfield hpackfield-p hpackfield-name hpackfield-value hpackfield-rep
@@ -227,9 +227,10 @@
 
   ;; Appends the continuation octets of v (7 bits each, least significant group first).
   (def- push-int-tail ((sb !strbuf) (v i64)) -> !strbuf
-    (if (fx< v 128)
-      (strbuf-push-byte! sb v)
-      (push-int-tail (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7))))
+    (cond
+      ((fx< v 128) (strbuf-push-byte! sb v))
+      ((fx< v 16384) (strbuf-push-u16! sb (fxor (fxor (fxand v 127) 128) (fxshl (fxshr v 7) 8))))
+      (t (push-int-tail (strbuf-push-byte! sb (fxor (fxand v 127) 128)) (fxshr v 7)))))
 
   ;; Inline 1-byte and 2-byte fast path for Section 5.1 prefix integer append (eliminates 100k+ push-int-tail calls!).
   (defmacro push-int-fast (sb flags n v)
@@ -1037,8 +1038,11 @@
   ;; Packed 4-field (40 B!) encoder dynamic entry; id-esz = esz(0..21)|id<<22; nh-ph = nh(0..28)|ph<<29|static?<<58.
   (struct EncEntry (name str) (value str) (id-esz i64) (nh-ph i64))
 
-  ;; Cold storage for > 4096 B encoder dynamic tables (nil on 99.99% of HTTP/2 connections!).
-  (struct ETableLarge (ring (vec (vec EncEntry))) (lchunks (vec i64-vec)) (nheads (vec i32-vec)) (pheads (vec i32-vec)) (geom i64))
+  ;; Hash index of a > 4096 B encoder table (nil on 99.99% of HTTP/2 connections!). links has one 16-lane chunk per ring
+  ;; chunk: the previous id in the entry's name bucket | the previous id in its pair bucket << 29. heads has the newest id
+  ;; of each pair bucket, then of each name bucket (a quarter as many). zero is an all-0 vector as long as heads.
+  ;; geom = (slots-1) | (pair buckets - 1)<<20.
+  (struct ETableLarge (links (vec i64-vec)) (heads i32-vec) (zero i32-vec) (geom i64))
 
   ;; Cold index/ring fields of ETable (4 fields = 5 vec slots <= 12 -> inline rt_alloc, only recreated once every 16 inserts!):
   ;; 384B meta u8-vec ([0..127]=esizes, [128..255]=ptags0, [256..383]=ntags) + 256-lane fingerprinted pflat (O(1) 1-load probe;
@@ -1054,18 +1058,22 @@
   ;; Inline accessors for ETableCold fields via ETable (zero runtime overhead on hot indexed path!).
   (defmacro etable-ring (tb) `(etablecold-ring (etable-cold ,tb)))
   (defmacro etable-pflat (tb) `(etablecold-pflat (etable-cold ,tb)))
-  (defmacro etable-large (tb) `(etablecold-large (etable-cold ,tb)))
 
-  ;; Inline accessors for packed ETable and EncEntry fields (id-esz packs esz[0..21] | id[22..50] | static-si[51..56]).
+  ;; Inline accessors for packed ETable and EncEntry fields (id-esz packs esz[0..21] | id[22..50]).
   (defmacro ee-id (e) `(fxand (fxshr (encentry-id-esz ,e) 22) 536870911))
-  (defmacro ee-si (e) `(fxshr (encentry-id-esz ,e) 51))
-  (defmacro ee-mk-ie (esz id si) `(fxor ,esz (fxor (fxshl ,id 22) (fxshl ,si 51))))
+  (defmacro ee-mk-ie (esz id) `(fxor ,esz (fxshl ,id 22)))
   (defmacro et-ins (tb) `(fxand (etable-icnt ,tb) 1073741823))
   (defmacro et-cnt (tb) `(fxand (fxshr (etable-icnt ,tb) 30) 1048575))
   (defmacro et-rlen (tb) `(fxshr (etable-icnt ,tb) 50))
   (defmacro et-size (tb) `(fxand (etable-szcap ,tb) 4194303))
   (defmacro et-cap (tb) `(fxshr (etable-szcap ,tb) 22))
-  (defmacro et-mk-geom (cs mask bmask) `(fxor ,cs (fxor (fxshl ,mask 4) (fxshl ,bmask 22))))
+  ;; Heads lane of a 29-bit pair hash (ks 29) or name hash (ks 0) for a table of this geom: product bits 29.. depend on
+  ;; every hash bit (short strings differ only in the high ones).
+  (defmacro et-bucket (key geom ks)
+    `(let ((pm# (fxshr ,geom 20)) (h# (fxshr (fx* ,key 668265263) 29)))
+       (if (fx= ,ks 0) (fx+ (fx+ pm# 1) (fxand h# (fxshr pm# 2))) (fxand h# pm#))))
+  ;; Ring slot mask of the table whose large index is lg, shifted left 30 bits.
+  (defmacro et-mask30 (lg) `(let ((l# ,lg)) (if (null l#) 136365211648 (fxshl (fxand (etablelarge-geom l#) 1048575) 30))))
   (defmacro et-mk-icnt (ins cnt rl) `(fxor ,ins (fxor (fxshl ,cnt 30) (fxshl ,rl 50))))
   (defmacro et-mk-szcap (sz cap) `(fxor ,sz (fxshl ,cap 22)))
   ;; Branchless 2+2-bit 116-bit two-word bloom filter for pair hash ph (2.6% FP at 15 entries vs 16.4% for 1-word!).
@@ -1148,50 +1156,16 @@
                      (h# (fx* (fxxor w0# (fxshl sn# 24)) 16777619)))
                 (fxand (fxxor h# (fxshr h# 29)) 536870911)))))))
 
-  ;; An empty encoder table: 4-field ETableCold (8x16 ring + 384B meta u8-vec + 256-bucket pflat) + 9-field ETable.
+  ;; An empty encoder table: 4-field ETableCold (16-entry ring chunks + 384B meta u8-vec + 256-bucket pflat) + 9-field ETable.
+  ;; A > 4096 B table fills meta with 255 (read each size from the ring) and pflat with ones (look every pair up in heads).
   (def- et-new ((max-size i64) (cap i64)) -> ETable
-    (let ((s (slots-for max-size))
-          (si (i32-vec-make 62 0))
-          (sv (vec-make 62 "")))
-      (if (fx= s 128)
-        (let ((ec (vec-make 16 (enc-empty))))
-          (make-etable (make-etablecold (vec-make 8 ec) (u8-vec-make 384 0) (i32-vec-make 256 0) nil)
-                       si sv 0 nil 0 0 0 (et-mk-szcap 0 cap)))
-        (let* ((bs (if (fx< s 256) 256 s))
-               (cs (fxshr (fx+ (log2 s 0) 1) 1))
-               (n (fxshl 1 cs))
-               (ec (vec-make n (enc-empty)))
-               (lc (i64-vec-make n 0))
-               (hc (i32-vec-make n 0)))
-          (make-etable (make-etablecold (vec-make 0 ec) (u8-vec-make 0 0) (i32-vec-make 0 0)
-                                        (make-etablelarge (vec-make (fxshr s cs) ec) (vec-make (fxshr s cs) lc)
-                                                          (vec-make (fxshr s cs) hc) (vec-make (fxshr bs cs) hc)
-                                                          (et-mk-geom cs (fx- s 1) (fx- bs 1))))
-                       si sv 0 nil 0 0 0 (et-mk-szcap 0 cap))))))
-
-  ;; Entry at chunked ring slot (> 4096 B tables).
-  (def- et-entry ((ring (vec (vec EncEntry))) (cs i64) (cm i64) (slot i64)) -> EncEntry
-    (vec-ref (vec-ref ring (fxshr slot cs)) (fxand slot cm)))
-
-  ;; Chunked i32-vec table with element k replaced by x.
-  (def- chunk-put ((v (vec i32-vec)) (cs i64) (cm i64) (k i64) (x i64)) -> (vec i32-vec)
-    (let ((c (fxshr k cs))) (put v c (i32-vec-set (vec-ref v c) (fxand k cm) x))))
-
-  ;; Element k of a chunked i32-vec table.
-  (def- chunk-ref ((v (vec i32-vec)) (cs i64) (cm i64) (k i64)) -> i64
-    (i32-vec-ref (vec-ref v (fxshr k cs)) (fxand k cm)))
-
-  ;; Chunked i64-vec links table with element k replaced by x (> 4096 B tables).
-  (def- lchunk-put ((v (vec i64-vec)) (cs i64) (cm i64) (k i64) (x i64)) -> (vec i64-vec)
-    (let ((c (fxshr k cs))) (put v c (i64-vec-set (vec-ref v c) (fxand k cm) x))))
-
-  ;; Element k of a chunked i64-vec links table (> 4096 B tables).
-  (def- lchunk-ref ((v (vec i64-vec)) (cs i64) (cm i64) (k i64)) -> i64
-    (i64-vec-ref (vec-ref v (fxshr k cs)) (fxand k cm)))
-
-  ;; Chunked ring with slot replaced by e.
-  (def- et-ring-put ((ring (vec (vec EncEntry))) (cs i64) (cm i64) (slot i64) (e EncEntry)) -> (vec (vec EncEntry))
-    (let ((c (fxshr slot cs))) (put ring c (put (vec-ref ring c) (fxand slot cm) e))))
+    (let* ((s (slots-for max-size)) (big (fx> s 128)) (pb (if (fx< s 4096) s 4096))
+           (ec (vec-make 16 (enc-empty))) (z (i32-vec-make (if big (fx+ pb (fxshr pb 2)) 0) 0)))
+      (make-etable (make-etablecold (vec-make (fxshr s 4) ec) (u8-vec-make 384 (if big 255 0)) (i32-vec-make 256 (if big 2147483647 0))
+                                    (if big (make-etablelarge (vec-make (fxshr s 4) (i64-vec-make 16 0)) z z
+                                                              (fxor (fx- s 1) (fxshl (fx- pb 1) 20)))
+                                      nil))
+                   (i32-vec-make 62 0) (vec-make 62 "") 0 nil 0 0 0 (et-mk-szcap 0 cap))))
 
   ;; Returns the d-th element (0 = newest) of a short ETable recent list (d < rlen <= 15).
   (def- recent-e-nth ((xs (list EncEntry)) (d i64)) -> EncEntry
@@ -1207,14 +1181,6 @@
       (let* ((e (car xs)) (np (encentry-nh-ph e)) (ph (fxand (fxshr np 29) 536870911))
              (ns (if (fx= (fxshr np 58) 0) 288230376151711744 0)))
         (bloom-e (cdr xs) (fxor a1 (fxor (ph-bloom1 ph) ns)) (fxor a2 (ph-bloom2 ph))))))
-
-  ;; Clones a 16-entry EncEntry chunk for partial first-batch flush (dst FIRST -> __pwf!).
-  (def- clone-e-chunk ((dst (!vec EncEntry)) (src (vec EncEntry)) (i i64)) -> (!vec EncEntry)
-    (if (fx>= i 16) dst (clone-e-chunk (vec-set dst i (vec-ref src i)) src (fx+ i 1))))
-
-  ;; Clones a 16-lane i64-vec links chunk for partial first-batch flush (dst FIRST -> __pwf!).
-  (def- clone-l-chunk ((dst !i64-vec) (src i64-vec) (i i64)) -> !i64-vec
-    (if (fx>= i 16) dst (clone-l-chunk (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1))))
 
   ;; Scatters recent list (newest-first, len <= 16) into 16-slot affine ch (ch FIRST -> __pwf!).
   (def- scatter-e-chunk ((ch (!vec EncEntry)) (xs (list EncEntry)) (slot i64)) -> (vec EncEntry)
@@ -1246,23 +1212,40 @@
              (t3 (cdr t4)) (e3 (car t3)) (t2 (cdr t3)) (e2 (car t2)) (t1 (cdr t2)) (e1 (car t1)) (e0 (car (cdr t1))))
         (vec e0 e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12 e13 e14 e15))))
 
-  ;; Flushes an aligned 1..16 entry batch ending at (id & 15) == 15 into 8x16 ring + 384B meta + 256-bucket pflat!
+  ;; Adds entries j..15 of ring chunk ch to the pair and name chains of a > 4096 B table.
+  (def- link-e-heads ((hv !i32-vec) (lk !i64-vec) (ch (vec EncEntry)) (j i64) (geom i64)) -> (values i64-vec i32-vec)
+    (if (fx>= j 16) (values lk hv)
+      (let* ((e (vec-ref ch j)) (np (encentry-nh-ph e)) (id (ee-id e))
+             (pb (et-bucket (fxand (fxshr np 29) 536870911) geom 29)) (pp (fxshl (i32-vec-ref hv pb) 29))
+             ((hv1 !i32-vec) (i32-vec-set hv pb id)))
+        (if (fx>= np 288230376151711744)
+          (link-e-heads hv1 (i64-vec-set lk j pp) ch (fx+ j 1) geom)
+          (let* ((nb (et-bucket (fxand np 536870911) geom 0)) (l (fxor pp (i32-vec-ref hv1 nb))))
+            (link-e-heads (i32-vec-set hv1 nb id) (i64-vec-set lk j l) ch (fx+ j 1) geom))))))
+
+  ;; Flushes an aligned 1..16 entry batch ending at (id & 15) == 15 into the 16-entry ring chunks and the pair and name index.
   ;; rl-ml packs rl(0..4) | min-live(5..25). Impossible self-call guard keeps cold flush code out of hot enc-cold-plan.
   (def- flush-e-batch ((cd ETableCold) (cfg HpackEncCfg) (id i64) (xs (list EncEntry)) (rl-ml i64) (non-st bool))
     -> ETableCold
     (if (fx< id -1) (flush-e-batch cd cfg 0 xs rl-ml non-st)
-      (let* ((rl (fxand rl-ml 31)) (ml (fxshr rl-ml 5))
-             (ring (etablecold-ring cd)) (rc (fxshr (fxand id 127) 4))
-             (jb0 (fxor (fx- 16 rl) (fxor (fxshl (fxshl rc 4) 5) (fxor (if non-st 4096 0) (fxshl ml 13)))))
-             (ch (if (fx= rl 16) (scatter-e-16 xs 0)
-                   (scatter-e-chunk (clone-e-chunk (vec-make 16 (enc-empty)) (vec-ref ring rc) 0) xs 15)))
-             ((pf !i32-vec) (i32-vec-add (etablecold-pflat cd) (hpackenccfg-z256 cfg)))
-             ((m0 !u8-vec) (u8-vec-copy (u8-vec-make 384 0) 0 (etablecold-meta cd) 0 384)))
-        (bind ((pf2 i32-vec) (m2 u8-vec)) (link-e-meta-pf pf m0 ch jb0)
-          (make-etablecold (put ring rc ch) m2 pf2 nil)))))
+      (let* ((rl (fxand rl-ml 31)) (ml (fxshr rl-ml 5)) (ring (etablecold-ring cd)) (lg (etablecold-large cd))
+             (ch (if (fx= rl 16) (scatter-e-16 xs 0) (scatter-e-chunk (vec-make 16 (enc-empty)) xs 15))))
+        (if (null lg)
+          (let* ((rc (fxshr (fxand id 127) 4))
+                 (jb0 (fxor (fx- 16 rl) (fxor (fxshl (fxshl rc 4) 5) (fxor (if non-st 4096 0) (fxshl ml 13)))))
+                 ((pf !i32-vec) (i32-vec-add (etablecold-pflat cd) (hpackenccfg-z256 cfg)))
+                 ((m0 !u8-vec) (u8-vec-copy (u8-vec-make 384 0) 0 (etablecold-meta cd) 0 384)))
+            (bind ((pf2 i32-vec) (m2 u8-vec)) (link-e-meta-pf pf m0 ch jb0)
+              (make-etablecold (put ring rc ch) m2 pf2 nil)))
+          (let* ((g (etablelarge-geom lg)) (rc (fxshr (fxand id (fxand g 1048575)) 4)) (z (etablelarge-zero lg))
+                 ((hv !i32-vec) (i32-vec-add (etablelarge-heads lg) z)))
+            (bind ((lk i64-vec) (hv2 i32-vec)) (link-e-heads hv (i64-vec-make 16 0) ch (fx- 16 rl) g)
+              (make-etablecold (put ring rc ch) (etablecold-meta cd) (etablecold-pflat cd)
+                               (make-etablelarge (put (etablelarge-links lg) rc lk) hv2 z g))))))))
 
-  ;; Constant-shift 8x16 eviction reading flat 128B u8-vec meta[0..127] (ZERO EncEntry tag checks for esz < 255!); cr = cnt | (rlen<<20).
-  (def- et-evict-128 ((ring (vec (vec EncEntry))) (meta u8-vec) (ins i64) (cr i64) (sz i64) (rec (list EncEntry)) (target i64))
+  ;; Eviction reading flat 128B u8-vec meta[0..127] (ZERO EncEntry tag checks for esz < 255!); cr = cnt | (rlen<<20),
+  ;; im = inserted | slot mask << 30 (a > 4096 B table has 255 in every meta size, so its sizes come from the ring).
+  (def- et-evict-core ((ring (vec (vec EncEntry))) (meta u8-vec) (im i64) (cr i64) (sz i64) (rec (list EncEntry)) (target i64))
     -> (values (vec (vec EncEntry)) i64 i64 (list EncEntry) i64)
     (let ((cnt (fxand cr 1048575)) (rl (fxshr cr 20)))
       (if (or (fx<= sz target) (fx<= cnt 0))
@@ -1270,29 +1253,17 @@
         (let ((d-old (fx- cnt 1)))
           (if (fx< d-old rl)
             (let ((oesz (fxand (encentry-id-esz (recent-e-nth rec d-old)) 4194303)))
-              (et-evict-128 ring meta ins (fx- cr 1) (let ((ns (fx- sz oesz))) (if (fx< ns 0) 0 ns)) rec target))
-            (let* ((slot (fxand (fx- ins d-old) 127))
-                   (eb (u8-vec-ref meta slot)))
+              (et-evict-core ring meta im (fx- cr 1) (let ((ns (fx- sz oesz))) (if (fx< ns 0) 0 ns)) rec target))
+            (let* ((oid (fx- (fxand im 1073741823) d-old))
+                   (eb (u8-vec-ref meta (fxand oid 127))))
               (if (fx< eb 255)
                 (let ((ns (fx- sz eb)))
-                  (et-evict-128 ring meta ins (fx- cr 1) (if (fx< ns 0) 0 ns) rec target))
-                (let* ((c (fxshr slot 4)) (o (fxand slot 15))
+                  (et-evict-core ring meta im (fx- cr 1) (if (fx< ns 0) 0 ns) rec target))
+                (let* ((c (fxshr (fxand oid (fxshr im 30)) 4)) (o (fxand oid 15))
                        (oesz (fxand (encentry-id-esz (vec-ref (vec-ref ring c) o)) 4194303))
                        (ns (fx- sz oesz))
                        (r2 (if (fx> oesz 256) (put ring c (put (vec-ref ring c) o (enc-empty))) ring)))
-                  (et-evict-128 r2 meta ins (fx- cr 1) (if (fx< ns 0) 0 ns) rec target)))))))))
-
-  ;; General 5-register-arg eviction (> 4096 B tables); cfg = cs | (mask<<4) | (ins<<20).
-  (def- et-evict-core ((ring (vec (vec EncEntry))) (cfg i64) (cnt i64) (sz i64) (target i64))
-    -> (values (vec (vec EncEntry)) i64 i64)
-    (if (or (fx<= sz target) (fx<= cnt 0))
-      (values ring cnt sz)
-      (let* ((cs (fxand cfg 15)) (cm (fx- (fxshl 1 cs) 1))
-             (mask (fxand (fxshr cfg 4) 65535)) (ins (fxshr cfg 20))
-             (slot (fxand (fx+ (fx- ins cnt) 1) mask))
-             (oesz (fxand (encentry-id-esz (et-entry ring cs cm slot)) 4194303))
-             (r2 (if (fx> oesz 256) (et-ring-put ring cs cm slot (enc-empty)) ring)))
-        (et-evict-core r2 cfg (fx- cnt 1) (fx- sz oesz) target))))
+                  (et-evict-core r2 meta im (fx- cr 1) (if (fx< ns 0) 0 ns) rec target)))))))))
 
   ;; Evicts oldest entries until the table size is at most target.
   (def- et-evict-to ((tb ETable) (target i64)) -> ETable
@@ -1300,36 +1271,33 @@
            (cnt (fxand (fxshr ic 30) 1048575)))
       (if (or (fx<= sz target) (fx<= cnt 0))
         tb
-        (let* ((ins (fxand ic 1073741823)) (rl (fxshr ic 50)) (cap (fxshr sc 22))
-               (cd (etable-cold tb)) (lg (etablecold-large cd)))
-          (if (null lg)
-            (bind ((r2 (vec (vec EncEntry))) (cnt2 i64) (sz2 i64) (rec2 (list EncEntry)) (rl2 i64))
-                  (et-evict-128 (etablecold-ring cd) (etablecold-meta cd) ins (fxor cnt (fxshl rl 20)) sz (etable-recent tb) target)
-              (bind ((rb1 i64) (rb2 i64)) (if (fx= rl2 rl) (values (etable-rbloom tb) (etable-rbloom2 tb)) (bloom-e rec2 0 0))
-                (let ((cd2 (if (eq r2 (etablecold-ring cd)) cd
-                             (make-etablecold r2 (etablecold-meta cd) (etablecold-pflat cd) nil))))
-                  (make-etable cd2 (etable-sids tb) (etable-svals tb) (etable-mru-id tb) rec2 rb1 rb2
-                               (et-mk-icnt ins cnt2 rl2) (et-mk-szcap sz2 cap)))))
-            (let* ((g (etablelarge-geom lg)) (cs (fxand g 15)) (mask (fxand (fxshr g 4) 262143)))
-              (bind ((r2 (vec (vec EncEntry))) (cnt2 i64) (sz2 i64))
-                    (et-evict-core (etablelarge-ring lg) (fxor cs (fxor (fxshl mask 4) (fxshl ins 20))) cnt sz target)
-                (make-etable (make-etablecold (etablecold-ring cd) (etablecold-meta cd) (etablecold-pflat cd)
-                                              (make-etablelarge r2 (etablelarge-lchunks lg) (etablelarge-nheads lg) (etablelarge-pheads lg) g))
-                             (etable-sids tb) (etable-svals tb) (etable-mru-id tb) nil 0 0
-                             (et-mk-icnt ins cnt2 0) (et-mk-szcap sz2 cap)))))))))
+        (let* ((ins (fxand ic 1073741823)) (rl (fxshr ic 50)) (cap (fxshr sc 22)) (cd (etable-cold tb)))
+          (bind ((r2 (vec (vec EncEntry))) (cnt2 i64) (sz2 i64) (rec2 (list EncEntry)) (rl2 i64))
+                (et-evict-core (etablecold-ring cd) (etablecold-meta cd) (fxor ins (et-mask30 (etablecold-large cd)))
+                               (fxor cnt (fxshl rl 20)) sz (etable-recent tb) target)
+            (bind ((rb1 i64) (rb2 i64)) (if (fx= rl2 rl) (values (etable-rbloom tb) (etable-rbloom2 tb)) (bloom-e rec2 0 0))
+              (make-etable (et-with-ring cd r2) (etable-sids tb) (etable-svals tb) (etable-mru-id tb) rec2 rb1 rb2
+                           (et-mk-icnt ins cnt2 rl2) (et-mk-szcap sz2 cap))))))))
 
-  ;; Reads live entry at relative index k (0 = newest) across recent and 8x16 chunked ring (used by id rebase).
+  ;; cd with this ring (cd itself when the ring is unchanged).
+  (def- et-with-ring ((cd ETableCold) (ring (vec (vec EncEntry)))) -> ETableCold
+    (if (eq ring (etablecold-ring cd)) cd
+      (make-etablecold ring (etablecold-meta cd) (etablecold-pflat cd) (etablecold-large cd))))
+
+  ;; Size of entry id oid, read from the ring (for a saturated meta size, as every size of a > 4096 B table is). A macro: a call
+  ;; there makes enc-cold-plan clear 9 more stack slots on entry.
+  (defmacro ring-esz (cd oid)
+    `(let* ((cd# ,cd) (i# ,oid) (r# (etablecold-ring cd#)) (m# (fxshr (et-mask30 (etablecold-large cd#)) 30)))
+       (fxand (encentry-id-esz (vec-ref (vec-ref r# (fxshr (fxand i# m#) 4)) (fxand i# 15))) 4194303)))
+
+  ;; Reads live entry at relative index k (0 = newest) across recent and the 16-entry ring chunks (used by id rebase).
   (def- et-get ((tb ETable) (k i64)) -> EncEntry
     (if (fx< k (et-rlen tb))
       (recent-e-nth (etable-recent tb) k)
-      (let ((lg (etable-large tb)))
-        (if (null lg)
-          (let ((slot (fxand (fx- (et-ins tb) k) 127)))
-            (vec-ref (vec-ref (etable-ring tb) (fxshr slot 4)) (fxand slot 15)))
-          (let* ((g (etablelarge-geom lg)) (cs (fxand g 15)) (cm (fx- (fxshl 1 cs) 1)) (mask (fxand (fxshr g 4) 262143)))
-            (et-entry (etablelarge-ring lg) cs cm (fxand (fx- (et-ins tb) k) mask)))))))
+      (let* ((oid (fx- (et-ins tb) k)) (cd (etable-cold tb)))
+        (vec-ref (vec-ref (etablecold-ring cd) (fxshr (fxand oid (fxshr (et-mask30 (etablecold-large cd)) 30)) 4)) (fxand oid 15)))))
 
-  ;; Rebuilds ETable from its live entries oldest-first to keep ids < 2^20 (small pflat tables) or < 2^29 (large tables).
+  ;; Rebuilds ETable from its live entries oldest-first to keep ids < 2^20.
   (def- et-rebase-loop ((src ETable) (cfg HpackEncCfg) (k i64) (dst ETable)) -> ETable
     (if (fx< k 0)
       dst
@@ -1339,61 +1307,38 @@
                                         (fxand np 536870911) (fxand (fxshr np 29) 536870911)
                                         (fxand ie 4194303) 0)))))
 
-  ;; Cold encoder table insert slow path: id rebase (1M for small pflat tables, 2^29 for large tables), warm-up fill, eviction.
-  ;; Impossible self-call guard keeps -O2 from inlining cold rebase/large code into hot enc-cold-plan.
+  ;; Cold encoder table insert slow path: id rebase after 1M inserts, warm-up fill, evicting several entries or a large one.
+  ;; Impossible self-call guard keeps -O2 from inlining cold rebase code into hot enc-cold-plan.
   (def- et-insert-slow ((tb ETable) (cfg HpackEncCfg) (nm str) (v str) (nh i64) (ph i64) (esz i64) (static-si i64)) -> ETable
     (if (fx< esz -1) (et-insert-slow tb cfg nm v nh ph 0 static-si)
-      (let* ((lg0 (etable-large tb))
-             (tb0 (if (fx>= (et-ins tb) (if (null lg0) 1000000 536870900))
-                    (let ((ms (if (null lg0) 4096 (fxshl (fx+ (fxand (fxshr (etablelarge-geom lg0) 4) 262143) 1) 5))))
-                      (et-rebase-loop tb cfg (fx- (et-cnt tb) 1) (et-new ms (et-cap tb))))
+      (let* ((tb0 (if (fx>= (et-ins tb) 1000000)
+                    (et-rebase-loop tb cfg (fx- (et-cnt tb) 1) (et-new (fxshl (vec-len (etable-ring tb)) 9) (et-cap tb)))
                     tb))
              (ic (etable-icnt tb0)) (ins (fxand ic 1073741823)) (cnt (fxand (fxshr ic 30) 1048575)) (rl (fxshr ic 50))
              (sc (etable-szcap tb0)) (sz (fxand sc 4194303)) (cap (fxshr sc 22)) (tgt (fx- cap esz))
-             (cd (etable-cold tb0)) (lg (etablecold-large cd))
+             (cd (etable-cold tb0))
              (st-p (fx> static-si 0))
              (np (fxor nh (fxor (fxshl ph 29) (if st-p 288230376151711744 0)))))
-        (if (null lg)
-          (bind ((r1 (vec (vec EncEntry))) (cnt1 i64) (sz1 i64) (rec1 (list EncEntry)) (rl1 i64))
-                (if (fx<= sz tgt)
-                  (values (etablecold-ring cd) cnt sz (etable-recent tb0) rl)
-                  (et-evict-128 (etablecold-ring cd) (etablecold-meta cd) ins (fxor cnt (fxshl rl 20)) sz (etable-recent tb0) tgt))
-            (let* ((id (fx+ ins 1))
-                   (mid (if (and (not st-p) (eq (vec-ref (etable-svals tb0) 0) nm)) id (etable-mru-id tb0)))
-                   (en (make-encentry nm v (ee-mk-ie esz id static-si) np))
-                   (rec2 (cons en rec1)) (rl2 (fx+ rl1 1))
-                   (cd1 (if (eq r1 (etablecold-ring cd)) cd
-                          (make-etablecold r1 (etablecold-meta cd) (etablecold-pflat cd) nil))))
-              (bind ((rb0a i64) (rb0b i64)) (if (fx= rl1 rl) (values (etable-rbloom tb0) (etable-rbloom2 tb0)) (bloom-e rec1 0 0))
-                (let ((rb1 (fxor rb0a (fxor (ph-bloom1 ph) (if st-p 0 288230376151711744))))
-                      (rb2 (fxor rb0b (ph-bloom2 ph))))
-                  (if (fx= (fxand id 15) 15)
-                    (make-etable (flush-e-batch cd1 cfg id rec2 (fxor rl2 (fxshl (fx- id (fx+ cnt1 1)) 5))
-                                                (not (fx= (fxand rb1 288230376151711744) 0)))
-                                 (etable-sids tb0) (etable-svals tb0) mid
-                                 nil 0 0 (et-mk-icnt id (fx+ cnt1 1) 0) (et-mk-szcap (fx+ sz1 esz) cap))
-                    (make-etable cd1 (etable-sids tb0) (etable-svals tb0) mid rec2 rb1 rb2
-                                 (et-mk-icnt id (fx+ cnt1 1) rl2) (et-mk-szcap (fx+ sz1 esz) cap)))))))
-          (let* ((g (etablelarge-geom lg)) (cs (fxand g 15)) (cm (fx- (fxshl 1 cs) 1))
-                 (mask (fxand (fxshr g 4) 262143)) (bmask (fxshr g 22)))
-            (bind ((r1 (vec (vec EncEntry))) (cnt1 i64) (sz1 i64))
-                  (if (fx<= sz tgt)
-                    (values (etablelarge-ring lg) cnt sz)
-                    (et-evict-core (etablelarge-ring lg) (fxor cs (fxor (fxshl mask 4) (fxshl ins 20))) cnt sz tgt))
-              (let* ((id (fx+ ins 1)) (slot (fxand id mask))
-                     (mid (if (and (not st-p) (eq (vec-ref (etable-svals tb0) 0) nm)) id (etable-mru-id tb0)))
-                     (nk (fxand nh mask)) (pk (fxand ph bmask))
-                     (nheads (etablelarge-nheads lg)) (pheads (etablelarge-pheads lg))
-                     (nnext (if st-p 0 (chunk-ref nheads cs cm nk)))
-                     (pnext (chunk-ref pheads cs cm pk))
-                     (en (make-encentry nm v (ee-mk-ie esz id 0) np)))
-                (make-etable (make-etablecold (etablecold-ring cd) (etablecold-meta cd) (etablecold-pflat cd)
-                                              (make-etablelarge (et-ring-put r1 cs cm slot en)
-                                                                (lchunk-put (etablelarge-lchunks lg) cs cm slot (fxor nnext (fxshl pnext 29)))
-                                                                (if st-p nheads (chunk-put nheads cs cm nk id))
-                                                                (chunk-put pheads cs cm pk id) g))
-                             (etable-sids tb0) (etable-svals tb0) mid nil 0 0
-                             (et-mk-icnt id (fx+ cnt1 1) 0) (et-mk-szcap (fx+ sz1 esz) cap)))))))))
+        (bind ((r1 (vec (vec EncEntry))) (cnt1 i64) (sz1 i64) (rec1 (list EncEntry)) (rl1 i64))
+              (if (fx<= sz tgt)
+                (values (etablecold-ring cd) cnt sz (etable-recent tb0) rl)
+                (et-evict-core (etablecold-ring cd) (etablecold-meta cd) (fxor ins (et-mask30 (etablecold-large cd)))
+                               (fxor cnt (fxshl rl 20)) sz (etable-recent tb0) tgt))
+          (let* ((id (fx+ ins 1))
+                 (mid (if (and (not st-p) (mru-name? tb0 nh nm)) id (etable-mru-id tb0)))
+                 (en (make-encentry nm v (ee-mk-ie esz id) np))
+                 (rec2 (cons en rec1)) (rl2 (fx+ rl1 1))
+                 (cd1 (et-with-ring cd r1)))
+            (bind ((rb0a i64) (rb0b i64)) (if (fx= rl1 rl) (values (etable-rbloom tb0) (etable-rbloom2 tb0)) (bloom-e rec1 0 0))
+              (let ((rb1 (fxor rb0a (fxor (ph-bloom1 ph) (if st-p 0 288230376151711744))))
+                    (rb2 (fxor rb0b (ph-bloom2 ph))))
+                (if (fx= (fxand id 15) 15)
+                  (make-etable (flush-e-batch cd1 cfg id rec2 (fxor rl2 (fxshl (fx- id (fx+ cnt1 1)) 5))
+                                              (not (fx= (fxand rb1 288230376151711744) 0)))
+                               (etable-sids tb0) (etable-svals tb0) mid
+                               nil 0 0 (et-mk-icnt id (fx+ cnt1 1) 0) (et-mk-szcap (fx+ sz1 esz) cap))
+                  (make-etable cd1 (etable-sids tb0) (etable-svals tb0) mid rec2 rb1 rb2
+                               (et-mk-icnt id (fx+ cnt1 1) rl2) (et-mk-szcap (fx+ sz1 esz) cap))))))))))
 
   ;; Scans recent list (newest-first, len <= 15) for exact (nm, v) match with pair hash ph; returns entry id or 0.
   (def- scan-recent-pair ((xs (list EncEntry)) (ph i64) (nm str) (v str)) -> i64
@@ -1411,6 +1356,12 @@
         (if (and (fx= (fxand (encentry-nh-ph e) 536870911) nh) (str-eq? (encentry-name e) nm))
           (ee-id e)
           (scan-recent-name (cdr xs) nh nm)))))
+
+  ;; Name hash of the newest entry in xs whose name is not a static one, or -1.
+  (def- recent-custom-nh ((xs (list EncEntry))) -> i64
+    (if (null xs) -1
+      (let ((np (encentry-nh-ph (car xs))))
+        (if (fx< np 288230376151711744) (fxand np 536870911) (recent-custom-nh (cdr xs))))))
 
   ;; Checks matching slots in mask m (highest/newest bit first) of chunk ch for exact (ph, nm, v) with eid > min-live.
   (def- simd-check-pair-mask ((ch (vec EncEntry)) (m i64) (min-live i64) (ph i64) (nm str) (v str)) -> i64
@@ -1432,7 +1383,26 @@
           (if (fx> hit 0) hit
             (simd-verify-pair cd (fxor (fxand (fx- c 1) 7) (fxshl (fx- rem 1) 4)) min-live ph nm v))))))
 
+  ;; Id of the newest live entry with name nm (ks 0) or with name nm and value v (ks 29) in a > 4096 B table, or 0:
+  ;; walks the bucket chain from id; key is the entry's 29-bit hash at bit ks of nh-ph.
+  (def- find-large ((cd ETableCold) (id i64) (min-live i64) (ks i64) (key i64) (nm str) (v str)) -> i64
+    (if (fx<= id min-live) 0
+      (let ((lg (etablecold-large cd)))
+        (if (null lg) 0
+          (let* ((c (fxshr (fxand id (fxand (etablelarge-geom lg) 1048575)) 4)) (o (fxand id 15))
+                 (e (vec-ref (vec-ref (etablecold-ring cd) c) o)))
+            (if (and (fx= (fxand (fxshr (encentry-nh-ph e) ks) 536870911) key)
+                     (or (fx= ks 0) (str-eq? (encentry-value e) v)) (str-eq? (encentry-name e) nm))
+              id
+              (find-large cd (fxand (fxshr (i64-vec-ref (vec-ref (etablelarge-links lg) c) o) ks) 536870911)
+                          min-live ks key nm v)))))))
+
+  ;; Newest id in the pair (ks 29) or name (ks 0) bucket of key in a > 4096 B table.
+  (def- large-head ((lg ETableLarge) (ks i64) (key i64)) -> i64
+    (i32-vec-ref (etablelarge-heads lg) (et-bucket key (etablelarge-geom lg) ks)))
+
   ;; Cold non-inlined pflat hit/chain verifier: checks head ONLY when fp10 matches (skips cold EncEntry load on 99.9% of has_chain misses!).
+  ;; Head 1048575 is above every id and marks a > 4096 B table.
   (def- enc-cold-pflat-hit ((cd ETableCold) (pfv i64) (min-live i64) (ph i64) (nm str) (v str)) -> i64
     (if (fx< pfv 0)
       (enc-cold-pflat-hit cd 0 min-live ph nm v)
@@ -1440,6 +1410,9 @@
              (c (fxshr (fxand head 127) 4))
              (fp-ok (fx= (fxand (fxshr pfv 20) 1023) (fxand (fxshr ph 8) 1023))))
         (cond
+          ((fx= head 1048575)
+           (let ((lg (etablecold-large cd)))
+             (if (null lg) 0 (find-large cd (large-head lg 29 ph) min-live 29 ph nm v))))
           ((and fp-ok
                 (let ((en (vec-ref (vec-ref (etablecold-ring cd) c) (fxand head 15))))
                   (and (fx= (fxand (fxshr (encentry-nh-ph en) 29) 536870911) ph)
@@ -1470,27 +1443,6 @@
           (if (fx> hit 0) hit
             (simd-find-name cd (fxor (fxand (fx- c 1) 7) (fxshl (fx- rem 1) 4)) min-live nh nm))))))
 
-  ;; General pair-chain lookup (> 4096 B tables); cfg = cs | (mask<<4) | (min-live<<20).
-  (def- find-pair ((ring (vec (vec EncEntry))) (lchunks (vec i64-vec)) (cfg i64)
-                   (id i64) (ph i64) (nm str) (v str)) -> i64
-    (if (fx<= id (fxshr cfg 20)) 0
-      (let* ((cs (fxand cfg 15)) (cm (fx- (fxshl 1 cs) 1)) (mask (fxand (fxshr cfg 4) 65535))
-             (slot (fxand id mask)) (e (et-entry ring cs cm slot)))
-        (cond ((not (fx= (ee-id e) id)) 0)
-              ((and (fx= (fxand (fxshr (encentry-nh-ph e) 29) 536870911) ph)
-                    (str-eq? (encentry-value e) v) (str-eq? (encentry-name e) nm)) id)
-              (t (find-pair ring lchunks cfg (fxshr (lchunk-ref lchunks cs cm slot) 29) ph nm v))))))
-
-  ;; General name-chain lookup (> 4096 B tables); cfg = cs | (mask<<4) | (min-live<<20).
-  (def- find-name ((ring (vec (vec EncEntry))) (lchunks (vec i64-vec)) (cfg i64)
-                   (id i64) (nh i64) (nm str)) -> i64
-    (if (fx<= id (fxshr cfg 20)) 0
-      (let* ((cs (fxand cfg 15)) (cm (fx- (fxshl 1 cs) 1)) (mask (fxand (fxshr cfg 4) 65535))
-             (slot (fxand id mask)) (e (et-entry ring cs cm slot)))
-        (cond ((not (fx= (ee-id e) id)) 0)
-              ((and (fx= (fxand (encentry-nh-ph e) 536870911) nh) (str-eq? (encentry-name e) nm)) id)
-              (t (find-name ring lchunks cfg (fxand (lchunk-ref lchunks cs cm slot) 536870911) nh nm))))))
-
   ;; Fast 1-multiply 31-bit non-negative hash using u32 word sampling (used at init for static-probe).
   (def- str-hash ((x str)) -> i64
     (str-hash-inline x))
@@ -1499,22 +1451,26 @@
   (defmacro static-phash (nm n)
     `(fxand (fx+ (fxshl (byte ,nm 0) 1) (fx+ (fx* (byte ,nm (fx- ,n 1)) 33) (fx* ,n 121))) 127))
 
-  ;; True when s[o+i..o+n) equals nm[i..n) (4 bytes per step; callers keep o+n within s).
+  ;; True when s[o+i..o+n) equals nm[i..n) (8 or 4 bytes per step, the last step overlapping; callers keep o+n within s).
   (def- static-span-eq? ((s str) (o i64) (nm str) (i i64) (n i64)) -> bool
     (cond
-      ((fx<= (fx+ i 4) n)
-       (if (fx= (bytes-u32-at s (fx+ o i)) (bytes-u32-at nm i)) (static-span-eq? s o nm (fx+ i 4) n) nil))
       ((fx>= i n) t)
+      ((fx>= n 8)
+       (let ((j (if (fx> (fx+ i 8) n) (fx- n 8) i)))
+         (if (u64= (bytes-u64-at s (fx+ o j)) (bytes-u64-at nm j)) (static-span-eq? s o nm (fx+ j 8) n) nil)))
+      ((fx>= n 4)
+       (let ((j (if (fx> (fx+ i 4) n) (fx- n 4) i)))
+         (if (fx= (bytes-u32-at s (fx+ o j)) (bytes-u32-at nm j)) (static-span-eq? s o nm (fx+ j 4) n) nil)))
       ((fx= (byte s (fx+ o i)) (byte nm i)) (static-span-eq? s o nm (fx+ i 1) n))
       (t nil)))
 
-  ;; First 1-based static index of name nm (n = its length, n > 0), or 0 when nm is not a static table name (impossible
+  ;; First 1-based static index of name nm (n = its length, n > 0), or -1 when nm is not a static table name (impossible
   ;; self-call guard keeps it out of the encoder planner's L1i footprint).
   (def- static-name-index ((nm str) (n i64)) -> i64
     (let ((ix (if (fx< n 0) (static-name-index nm 1) (fx- (byte (static-probe-packed) (static-phash nm n)) 48))))
-      (if (fx= ix 0) 0
+      (if (fx= ix 0) -1
         (let* ((os (static-offs-packed)) (o (static-off os ix)))
-          (if (and (fx= (fx- (static-off os (fx+ ix 1)) o) (fx+ n 1)) (static-span-eq? (static-names-packed) o nm 0 n)) ix 0)))))
+          (if (and (fx= (fx- (static-off os (fx+ ix 1)) o) (fx+ n 1)) (static-span-eq? (static-names-packed) o nm 0 n)) ix -1)))))
 
   ;; Static exact index for a known static-name first index si (1..61) and value v, or 0 (non-inlined cold guard -> -1.2 KiB off enc-cold-plan!).
   ;; Indexes 1, 15, and 17..61 all have empty static values, avoiding string comparisons on the common case.
@@ -1573,29 +1529,7 @@
       (hf/huff-push-str (push-int-fast sb flags n nix) hcodes v h)
       (hf/huff-push-str (hf/huff-push-str (push-int-fast sb flags n 0) hcodes nm h) hcodes v h)))
 
-  ;; Cold > 4096 B dynamic pair lookup (impossible self-call guard keeps dyn-exact-index & enc-cold-plan compact!).
-  (def- dyn-exact-large ((lg ETableLarge) (ins i64) (min-live i64) (nm str) (v str) (ph i64)) -> i64
-    (if (fx< ph -1) (dyn-exact-large lg ins min-live nm v 0)
-      (let* ((g (etablelarge-geom lg)) (cs (fxand g 15)) (cm (fx- (fxshl 1 cs) 1))
-             (mask (fxand (fxshr g 4) 262143))
-             (head (chunk-ref (etablelarge-pheads lg) cs cm (fxand ph (fxshr g 22)))))
-        (if (fx<= head min-live) 0
-          (let ((id (find-pair (etablelarge-ring lg) (etablelarge-lchunks lg)
-                               (fxor cs (fxor (fxshl mask 4) (fxshl min-live 20))) head ph nm v)))
-            (if (fx> id 0) (fx+ 62 (fx- ins id)) 0))))))
-
-  ;; Cold > 4096 B dynamic name lookup (impossible self-call guard keeps name-index & enc-cold-plan compact!).
-  (def- name-index-large ((lg ETableLarge) (ins i64) (min-live i64) (nm str) (nh i64)) -> i64
-    (if (fx< nh -1) (name-index-large lg ins min-live nm 0)
-      (let* ((g (etablelarge-geom lg)) (cs (fxand g 15)) (cm (fx- (fxshl 1 cs) 1))
-             (mask (fxand (fxshr g 4) 262143))
-             (head (chunk-ref (etablelarge-nheads lg) cs cm (fxand nh mask))))
-        (if (fx<= head min-live) 0
-          (let ((id (find-name (etablelarge-ring lg) (etablelarge-lchunks lg)
-                               (fxor cs (fxor (fxshl mask 4) (fxshl min-live 20))) head nh nm)))
-            (if (fx> id 0) (fx+ 62 (fx- ins id)) 0))))))
-
-  ;; Combined index of the newest dynamic entry equal to (nm, v) (29-bit pair hash ph), or 0 (inlineable, cold large out-of-line!).
+  ;; Combined index of the newest dynamic entry equal to (nm, v) (29-bit pair hash ph), or 0.
   (def- dyn-exact-index ((tb ETable) (nm str) (v str) (ph i64)) -> i64
     (let* ((ic (etable-icnt tb))
            (cnt (fxand (fxshr ic 30) 1048575)))
@@ -1604,19 +1538,16 @@
         (let* ((ins (fxand ic 1073741823))
                (min-live (fx- ins cnt))
                (cd (etable-cold tb))
-               (lg (etablecold-large cd)))
-          (if (null lg)
-            (let* ((rid (if (bloom-has? tb ph) (scan-recent-pair (etable-recent tb) ph nm v) 0))
-                   (pfv (if (fx> rid 0) 0 (i32-vec-ref (etablecold-pflat cd) (fxand ph 255))))
-                   (head (fxand pfv 1048575))
-                   (pid (cond
-                          ((fx> rid 0) rid)
-                          ((or (fx<= head min-live)
-                               (and (fx< pfv 1073741824)
-                                    (not (fx= (fxshr pfv 20) (fxand (fxshr ph 8) 1023))))) 0)
-                          (t (enc-cold-pflat-hit cd pfv min-live ph nm v)))))
-              (if (fx> pid 0) (fx+ 62 (fx- ins pid)) 0))
-            (dyn-exact-large lg ins min-live nm v ph))))))
+               (rid (if (bloom-has? tb ph) (scan-recent-pair (etable-recent tb) ph nm v) 0))
+               (pfv (if (fx> rid 0) 0 (i32-vec-ref (etablecold-pflat cd) (fxand ph 255))))
+               (head (fxand pfv 1048575))
+               (pid (cond
+                      ((fx> rid 0) rid)
+                      ((or (fx<= head min-live)
+                           (and (fx< pfv 1073741824)
+                                (not (fx= (fxshr pfv 20) (fxand (fxshr ph 8) 1023))))) 0)
+                      (t (enc-cold-pflat-hit cd pfv min-live ph nm v)))))
+          (if (fx> pid 0) (fx+ 62 (fx- ins pid)) 0)))))
 
   ;; Combined index of a name match (static first, then newest dynamic entry), or 0 (non-inlined cold fallback for non-MRU names).
   (def- name-index ((tb ETable) (si i64) (nm str) (nh i64)) -> i64
@@ -1624,23 +1555,27 @@
       ((fx< nh -1) (name-index tb si nm 0))
       ((fx> si 0) si)
       (t
-       (let* ((ic (etable-icnt tb)) (cnt (fxand (fxshr ic 30) 1048575)))
-         (if (fx= cnt 0) 0
-           (let* ((ins (fxand ic 1073741823)) (rl (fxshr ic 50)) (min-live (fx- ins cnt))
-                  (cd (etable-cold tb)) (lg (etablecold-large cd)))
-             (if (null lg)
-               (let ((rid (if (not (fx= (fxand (etable-rbloom tb) 288230376151711744) 0))
-                            (scan-recent-name (etable-recent tb) nh nm) 0)))
-                 (cond
-                   ((fx> rid 0) (fx+ 62 (fx- ins rid)))
-                   ((fx> cnt rl)
-                    (let* ((c-hi (fxand (fxshr (fx- ins rl) 4) 7))
-                           (c-lo (fxand (fxshr (fx- ins (fx- cnt 1)) 4) 7))
-                           (nc (fx+ (fxand (fx- c-hi c-lo) 7) 1))
-                           (id (simd-find-name cd (fxor c-hi (fxshl nc 4)) min-live nh nm)))
-                      (if (fx> id 0) (fx+ 62 (fx- ins id)) 0)))
-                   (t 0)))
-               (name-index-large lg ins min-live nm nh))))))))
+       (let* ((ic (etable-icnt tb))
+              (cnt (fxand (fxshr ic 30) 1048575)))
+         (if (fx= cnt 0)
+           0
+           (let* ((ins (fxand ic 1073741823))
+                  (rl (fxshr ic 50))
+                  (min-live (fx- ins cnt))
+                  (cd (etable-cold tb))
+                  (lg (etablecold-large cd))
+                  (rid (if (not (fx= (fxand (etable-rbloom tb) 288230376151711744) 0))
+                         (scan-recent-name (etable-recent tb) nh nm) 0)))
+             (cond
+               ((fx> rid 0) (fx+ 62 (fx- ins rid)))
+               ((fx> cnt rl)
+                (let* ((c-hi (fxand (fxshr (fx- ins rl) 4) 7))
+                       (c-lo (fxand (fxshr (fx- ins (fx- cnt 1)) 4) 7))
+                       (nc (fx+ (fxand (fx- c-hi c-lo) 7) 1))
+                       (id (if (null lg) (simd-find-name cd (fxor c-hi (fxshl nc 4)) min-live nh nm)
+                             (find-large cd (large-head lg 0 nh) min-live 0 nh nm ""))))
+                  (if (fx> id 0) (fx+ 62 (fx- ins id)) 0)))
+               (t 0))))))))
 
   ;; Zero-tag-check, zero-jump-table frequency-ordered inline static-name classifier (1-2 branches for 70%+ of HTTP/2 headers!):
   ;; checks ':' (58) pseudo-headers FIRST, then 'a'/'c'/'u'/...; returns > 0 static index, -1 non-static, or 0 -> static-name-index.
@@ -1687,6 +1622,10 @@
   (def- freeze-sb ((sb !strbuf) (g i64)) -> str
     (if (fx< g 0) (freeze-sb sb 0) (strbuf-to-str sb)))
 
+  ;; True when nm (hash nh) is the cached custom name, whose newest entry id is mru-id.
+  (defmacro mru-name? (tb nh nm)
+    `(let ((tb# ,tb)) (and (fx= (i32-vec-ref (etable-sids tb#) 0) ,nh) (str-eq? (vec-ref (etable-svals tb#) 0) ,nm))))
+
   ;; Cold non-inlined sids/svals slot updater (skips 512 B svals copy on si > 0 when cached value already matches sv;
   ;; si == 0 always updates so the non-static MRU name identity shortcut stays fresh for newly allocated name strings).
   (def- et-set-scache ((tb ETable) (si i64) (idv i64) (sv str) (mid i64)) -> ETable
@@ -1696,22 +1635,38 @@
         (make-etable (etable-cold tb) (i32-vec-set (etable-sids tb) si idv) sv1 mid
                      (etable-recent tb) (etable-rbloom tb) (etable-rbloom2 tb) (etable-icnt tb) (etable-szcap tb)))))
 
-  ;; Cold fallback planner for rare paths (static-name-index si0==0, rep 2/3, static-value matches, >4096 B tables, multi-evict, warm-up).
+  ;; L1i-compact static (:method/:scheme) + dynamic sids/svals hit lookup.
+  (defmacro enc-hit-static (tb si0 v)
+    `(let* ((v# ,v) (si# ,si0)
+            (sv# (if (fx> si# 6) 0
+                   (cond
+                     ((fx= si# 2)
+                      (let ((vl# (len v#)))
+                        (cond ((and (fx= vl# 3) (fx= (bytes-u16-at v# 0) 17735) (fx= (byte v# 2) 84)) 2)
+                              ((and (fx= vl# 4) (fx= (bytes-u32-at v# 0) 1414745936)) 3) (t 0))))
+                     ((fx= si# 6)
+                      (let ((vl# (len v#)))
+                        (cond ((and (fx= vl# 5) (fx= (bytes-u32-at v# 0) 1886680168) (fx= (byte v# 4) 115)) 7)
+                              ((and (fx= vl# 4) (fx= (bytes-u32-at v# 0) 1886680168)) 6) (t 0))))
+                     (t 0)))))
+       (if (fx> sv# 0) sv#
+         (let ((eid# (i32-vec-ref (etable-sids ,tb) si#)))
+           (if (fx<= eid# 0) 0
+             (let* ((ic# (etable-icnt ,tb))
+                    (ins# (fxand ic# 1073741823))
+                    (cnt# (fxand (fxshr ic# 30) 1048575)))
+               (if (and (fx> eid# (fx- ins# cnt#)) (str-eq? (vec-ref (etable-svals ,tb) si#) v#))
+                 (fx+ 62 (fx- ins# eid#)) 0)))))))
+
+  ;; Cold fallback planner for rare paths (rep 2/3, empty values, a custom name to cache, id rebase).
   ;; Impossible self-call guard keeps cold code completely out of hot enc-cold-plan (zero duplication of et-insert!).
   (def- enc-cold-plan-rare ((cfg HpackEncCfg) (tb ETable) (nm str) (v str) (rep i64) (si0 i64)) -> (values ETable i64)
     (if (fx< rep -1)
       (enc-cold-plan-rare cfg tb nm v 4 si0)
       (let* ((nlen (len nm))
-             (si (cond
-                   ((fx> si0 0) si0)
-                   ((fx< si0 0) 0)
-                   ((fx= nlen 0) 0)
-                   (t (static-name-index nm nlen))))
-             (ns-mru (and (fx= si 0) (eq (vec-ref (etable-svals tb) 0) nm)))
-             (nh (cond
-                   ((fx> si 0) (fxand (fx* si 132721789) 536870911))
-                   (ns-mru (i32-vec-ref (etable-sids tb) 0))
-                   (t (str-hash nm)))))
+             (si (if (fx> si0 0) si0 0))
+             (nh (if (fx> si 0) (fxand (fx* si 132721789) 536870911) (str-hash nm)))
+             (ns-mru (and (fx= si 0) (mru-name? tb nh nm))))
         (if (fx= rep 3)
           (let ((nix (if (fx> si 0) si
                        (let* ((ic (etable-icnt tb)) (ins (fxand ic 1073741823)) (min-live (fx- ins (fxand (fxshr ic 30) 1048575)))
@@ -1741,11 +1696,32 @@
                                   (if (and ns-mru (fx> mid min-live)) (fx+ 62 (fx- ins mid)) (name-index tb 0 nm nh))))))
                     (if (or (fx= rep 2) (fx> esz (et-cap tb)))
                       (values tb (fxor (fxshl nix 2) 2))
-                      (let ((tb1 (if (and (fx= si 0) (fx<= nlen 64) (not ns-mru))
+                      (let ((tb1 (if (and (fx= si 0) (not ns-mru) (cache-name? tb nm nh))
                                    (et-set-scache tb 0 nh nm 0) tb)))
                         (values (et-insert-slow tb1 cfg nm v nh ph esz si) (fxor (fxshl nix 2) 3)))))))))))))
 
-  ;; @opt-hot Compact fused steady-state planner for sids/svals misses & non-static MRU names (loads ic/cd/bloom/svals ONCE!):
+  ;; Hash of custom name nm, + 2^29 when nm is the cached name.
+  (def- custom-key ((tb ETable) (nm str)) -> i64
+    (let ((h (str-hash nm))) (if (mru-name? tb h nm) (fxor h 536870912) h)))
+
+  ;; True when custom name nm (key from custom-key) follows itself among custom names and is worth caching: a cache update copies
+  ;; two 62-entry vectors, which is wasted while several custom names take turns.
+  (def- cache-name? ((tb ETable) (nm str) (key i64)) -> bool
+    (and (fx< key 536870912) (fx<= (len nm) 64) (fx= (recent-custom-nh (etable-recent tb)) key)))
+
+  ;; Plans the fields that need another call before enc-cold-plan: finds the static index of a name enc-loop did not classify
+  ;; (si0 0) and tries its cached value, or checks a short value against the static table and then passes rep 5 for "checked".
+  (def- enc-plan-name ((cfg HpackEncCfg) (tb ETable) (nm str) (v str) (rep i64) (si0 i64)) -> (values ETable i64)
+    (cond
+      ((fx< rep -1) (enc-plan-name cfg tb nm v 4 si0))
+      ((fx= si0 0)
+       (let* ((si (static-name-index nm (len nm))) (hit (if (and (fx> si 0) (not (fx= rep 3))) (enc-hit-static tb si v) 0)))
+         (if (fx> hit 0) (values tb (fxshl hit 2)) (enc-cold-plan cfg tb nm v rep si))))
+      ((or (fx= rep 3) (fx= rep 2)) (enc-cold-plan-rare cfg tb nm v rep si0))
+      (t (let ((sval (static-value-index si0 v)))
+           (if (fx> sval 0) (values tb (fxshl sval 2)) (enc-cold-plan cfg tb nm v 5 si0))))))
+
+  ;; @opt-hot Compact fused steady-state planner for sids/svals misses & custom names (loads ic/cd/bloom/svals ONCE!):
   ;; Returns (values next-tb action) where action = (idx << 2) | kind: 0=indexed, 1=never(16,4), 2=without(0,4), 3=incr(64,6).
   (def- enc-cold-plan ((cfg HpackEncCfg) (tb ETable) (nm str) (v str) (rep i64) (si0 i64)) -> (values ETable i64)
     (let* ((vlen (len v))
@@ -1753,67 +1729,70 @@
            (ic (etable-icnt tb))
            (ins (fxand ic 1073741823))
            (cnt (fxand (fxshr ic 30) 1048575))
-           (rl (fxshr ic 50)))
-      (if (or (fx= si0 0) (fx= rep 3) (fx= rep 2) (fx= vlen 0)
-              (and (fx> si0 0) (fx<= si0 16) (fx<= vlen 13))
-              (not (null (etablecold-large cd))) (fx>= ins 1000000) (fx<= cnt rl))
-        (enc-cold-plan-rare cfg tb nm v rep si0)
-        (let* ((st-p (fx> si0 0))
-               (sv0 (etable-svals tb))
-               (ns-mru (and (not st-p) (eq (vec-ref sv0 0) nm))))
-          (if (and (not st-p) (not ns-mru))
-            (enc-cold-plan-rare cfg tb nm v rep si0)
-            (let* ((nh (if st-p (fxand (fx* si0 132721789) 536870911) (i32-vec-ref (etable-sids tb) 0)))
-                   (ph (fxand (fxxor nh (fx* (str-hash-inline v) 40503)) 536870911))
-                   (min-live (fx- ins cnt))
-                   (pfv (i32-vec-ref (etablecold-pflat cd) (fxand ph 255)))
-                   (head (fxand pfv 1048575))
-                   (m1 (ph-bloom1 ph)) (m2 (ph-bloom2 ph))
-                   (rb0a (etable-rbloom tb)) (rb0b (etable-rbloom2 tb))
-                   (rid (if (and (fx= (fxand rb0a m1) m1) (fx= (fxand rb0b m2) m2))
-                          (scan-recent-pair (etable-recent tb) ph nm v) 0))
-                   (eid (cond
-                          ((fx> rid 0) rid)
-                          ((or (fx<= head min-live)
-                               (and (fx< pfv 1073741824)
-                                    (not (fx= (fxshr pfv 20) (fxand (fxshr ph 8) 1023))))) 0)
-                          (t (enc-cold-pflat-hit cd pfv min-live ph nm v))))
-                   (nlen (len nm))
-                   (esz (fx+ (fx+ nlen vlen) 32)))
-              (if (fx> eid 0)
-                (let ((tb2 (if (and st-p (not (fx= (i32-vec-ref (etable-sids tb) si0) eid)) (fx<= esz 256))
-                             (et-set-scache tb si0 eid v (etable-mru-id tb))
-                             tb)))
-                  (values tb2 (fxshl (fx+ 62 (fx- ins eid)) 2)))
-                (let* ((sc (etable-szcap tb)) (sz (fxand sc 4194303)) (cap (fxshr sc 22))
-                       (tgt (fx- cap esz))
-                       (oesz (if (fx> sz tgt) (u8-vec-ref (etablecold-meta cd) (fxand (fx- ins (fx- cnt 1)) 127)) 255))
-                       (ns (fx- sz oesz))
-                       (nix (if st-p si0
-                              (let ((mid (etable-mru-id tb)))
-                                (if (fx> mid min-live) (fx+ 62 (fx- ins mid)) (name-index tb 0 nm nh))))))
-                  (if (or (fx> esz cap) (fx>= oesz 255) (fx> ns tgt))
-                    (if (fx> esz cap)
-                      (values tb (fxor (fxshl nix 2) 2))
-                      (values (et-insert-slow tb cfg nm v nh ph esz (if st-p si0 0)) (fxor (fxshl nix 2) 3)))
-                    (let* ((id (fx+ ins 1))
-                           (si-val (if st-p si0 0))
-                           (mid (if st-p (etable-mru-id tb) id))
-                           (np (fxor nh (fxor (fxshl ph 29) (if st-p 288230376151711744 0))))
-                           (rb1 (fxor rb0a (fxor m1 (if st-p 0 288230376151711744))))
-                           (rb2 (fxor rb0b m2))
-                           (nsz (fx+ (if (fx< ns 0) 0 ns) esz))
-                           (sids1 (if (and st-p (fx<= esz 256) (str-eq? (vec-ref sv0 si0) v))
-                                    (i32-vec-set (etable-sids tb) si0 id) (etable-sids tb)))
-                           (en (make-encentry nm v (ee-mk-ie esz id si-val) np))
-                           (rec2 (cons en (etable-recent tb))) (rl2 (fx+ rl 1)))
-                      (if (fx= (fxand id 15) 15)
-                        (values (make-etable (flush-e-batch cd cfg id rec2 (fxor rl2 (fxshl (fx- id cnt) 5))
-                                                            (not (fx= (fxand rb1 288230376151711744) 0)))
-                                             sids1 sv0 mid nil 0 0 (et-mk-icnt id cnt 0) (et-mk-szcap nsz cap))
-                                (fxor (fxshl nix 2) 3))
-                        (values (make-etable cd sids1 sv0 mid rec2 rb1 rb2 (et-mk-icnt id cnt rl2) (et-mk-szcap nsz cap))
-                                (fxor (fxshl nix 2) 3)))))))))))))
+           (rl (fxshr ic 50))
+           (sv0 (etable-svals tb)))
+      (cond
+        ((or (fx= si0 0) (and (fx> si0 0) (fx<= si0 16) (fx<= vlen 13) (not (fx= rep 5)))) (enc-plan-name cfg tb nm v rep si0))
+        ((or (fx= rep 3) (fx= rep 2) (fx= vlen 0) (fx>= ins 1000000)) (enc-cold-plan-rare cfg tb nm v rep si0))
+        (t
+         (let* ((key (cond ((fx> si0 0) (fxand (fx* si0 132721789) 536870911))
+                           ((eq (vec-ref sv0 0) nm) (fxor (i32-vec-ref (etable-sids tb) 0) 536870912))
+                           (t (custom-key tb nm))))
+                (nh (fxand key 536870911))
+                (ph (fxand (fxxor nh (fx* (str-hash-inline v) 40503)) 536870911))
+                (min-live (fx- ins cnt))
+                (pfv (i32-vec-ref (etablecold-pflat cd) (fxand ph 255)))
+                (head (fxand pfv 1048575))
+                (m1 (ph-bloom1 ph)) (m2 (ph-bloom2 ph))
+                (rb0a (etable-rbloom tb)) (rb0b (etable-rbloom2 tb))
+                (rid (if (and (fx= (fxand rb0a m1) m1) (fx= (fxand rb0b m2) m2))
+                       (scan-recent-pair (etable-recent tb) ph nm v) 0))
+                (eid (cond
+                       ((fx> rid 0) rid)
+                       ((or (fx<= head min-live)
+                            (and (fx< pfv 1073741824)
+                                 (not (fx= (fxshr pfv 20) (fxand (fxshr ph 8) 1023))))) 0)
+                       (t (enc-cold-pflat-hit cd pfv min-live ph nm v))))
+                (nlen (len nm))
+                (esz (fx+ (fx+ nlen vlen) 32)))
+           (if (fx> eid 0)
+             (let ((tb2 (if (and (fx> si0 0) (not (fx= (i32-vec-ref (etable-sids tb) si0) eid)) (fx<= esz 256))
+                          (et-set-scache tb si0 eid v (etable-mru-id tb))
+                          tb)))
+               (values tb2 (fxshl (fx+ 62 (fx- ins eid)) 2)))
+             (let* ((sc (etable-szcap tb)) (sz (fxand sc 4194303)) (cap (fxshr sc 22))
+                    (tgt (fx- cap esz))
+                    (oid (fx- ins (fx- cnt 1)))
+                    (oesz (if (and (fx> sz tgt) (fx> cnt rl))
+                            (let ((z (u8-vec-ref (etablecold-meta cd) (fxand oid 127)))) (if (fx= z 255) (ring-esz cd oid) z))
+                            255))
+                    (ns (fx- sz oesz))
+                    (mru (if (fx= (fxand key 536870912) 0) 0 (etable-mru-id tb)))
+                    (nix (cond ((fx> si0 0) si0) ((fx> mru min-live) (fx+ 62 (fx- ins mru))) (t (name-index tb 0 nm nh)))))
+               (cond
+                 ((fx> esz cap) (values tb (fxor (fxshl nix 2) 2)))
+                 ((and (fx<= si0 0) (fx< key 536870912) (cache-name? tb nm key)) (enc-cold-plan-rare cfg tb nm v rep si0))
+                 ((or (fx>= oesz 255) (fx> ns tgt))
+                  (values (et-insert-slow tb cfg nm v nh ph esz (if (fx> si0 0) si0 0)) (fxor (fxshl nix 2) 3)))
+                 (t
+                  (let* ((id (fx+ ins 1))
+                         (mid (if (fx= (fxand key 536870912) 0) (etable-mru-id tb) id))
+                         (st (if (fx> si0 0) 288230376151711744 0))
+                         (np (fxor nh (fxor (fxshl ph 29) st)))
+                         (rb1 (fxor rb0a (fxor m1 (fxxor st 288230376151711744))))
+                         (rb2 (fxor rb0b m2))
+                         (nsz (fx+ (if (fx< ns 0) 0 ns) esz))
+                         (sids1 (if (and (fx> si0 0) (fx<= esz 256) (str-eq? (vec-ref sv0 si0) v))
+                                  (i32-vec-set (etable-sids tb) si0 id) (etable-sids tb)))
+                         (en (make-encentry nm v (ee-mk-ie esz id) np))
+                         (rec2 (cons en (etable-recent tb))) (rl2 (fx+ rl 1)))
+                    (if (fx= (fxand id 15) 15)
+                      (values (make-etable (flush-e-batch cd cfg id rec2 (fxor rl2 (fxshl (fx- id cnt) 5))
+                                                          (not (fx= (fxand rb1 288230376151711744) 0)))
+                                           sids1 sv0 mid nil 0 0 (et-mk-icnt id cnt 0) (et-mk-szcap nsz cap))
+                              (fxor (fxshl nix 2) 3))
+                      (values (make-etable cd sids1 sv0 mid rec2 rb1 rb2 (et-mk-icnt id cnt rl2) (et-mk-szcap nsz cap))
+                              (fxor (fxshl nix 2) 3)))))))))))))
 
   ;; @opt-hot Emits the encoded bytes for one enc-cold-plan action into sb (sb !strbuf FIRST -> zero-COW __pwf!).
   (def- enc-cold-emit ((sb !strbuf) (hcodes i32-vec) (huff i64) (act i64) (nm str) (v str)) -> !strbuf
@@ -1825,29 +1804,6 @@
         (else (if (fx> ix 0)
                 (hf/huff-push-str (push-int-fast sb 64 6 ix) hcodes v huff)
                 (hf/huff-push-str (hf/huff-push-str (push-int-fast sb 64 6 0) hcodes nm huff) hcodes v huff))))))
-
-  ;; Single-site L1i-compact static (:method/:scheme) + dynamic sids/svals hit lookup.
-  (defmacro enc-hit-static (tb si0 v)
-    `(let* ((v# ,v) (si# ,si0)
-            (sv# (if (fx> si# 6) 0
-                   (cond
-                     ((fx= si# 2)
-                      (let ((vl# (len v#)))
-                        (cond ((and (fx= vl# 3) (fx= (bytes-u16-at v# 0) 17735) (fx= (byte v# 2) 84)) 2)
-                              ((and (fx= vl# 4) (fx= (bytes-u32-at v# 0) 1414745936)) 3) (t 0))))
-                     ((fx= si# 6)
-                      (let ((vl# (len v#)))
-                        (cond ((and (fx= vl# 5) (fx= (bytes-u32-at v# 0) 1886680168) (fx= (byte v# 4) 115)) 7)
-                              ((and (fx= vl# 4) (fx= (bytes-u32-at v# 0) 1886680168)) 6) (t 0))))
-                     (t 0)))))
-       (if (fx> sv# 0) sv#
-         (let ((eid# (i32-vec-ref (etable-sids ,tb) si#)))
-           (if (fx<= eid# 0) 0
-             (let* ((ic# (etable-icnt ,tb))
-                    (ins# (fxand ic# 1073741823))
-                    (cnt# (fxand (fxshr ic# 30) 1048575)))
-               (if (and (fx> eid# (fx- ins# cnt#)) (str-eq? (vec-ref (etable-svals ,tb) si#) v#))
-                 (fx+ 62 (fx- ins# eid#)) 0)))))))
 
   ;; Cold non-inlined Huffman pair-table promoter (keeps 1.5 KiB fill-pair-rows/copy-enc32-lo out of hot enc-loop!).
   (def- promote-enc-cfg ((cfg HpackEncCfg) (g i64)) -> HpackEncCfg
