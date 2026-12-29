@@ -26,9 +26,9 @@
     "\"_Block_copy\")" "\"kit_block_copy\")") "\"_Block_release\")" "\"kit_block_release\")")
     ;; parse_leaves.als looks at where the parser's names go.
     "(io (ptr i64 mut))) -> i64 \"am_nsv_string\")" "(io (ptr i64 mut))) -> i64 \"kit_string\")"))
-(def- kit-object ((dir str) (level str) (out str)) -> str (!exec !fs !fs-ro !try)
+(def- kit-object ((jbin str) (dir str) (level str) (out str)) -> str (!exec !fs !fs-ro !try)
   (let ((src (cat out ".als")))
-    (command (list "env" (cat "TOUCH_KIT_DIR=" dir) "build/alien-run" "--lib-dir" "lib" (cat (kit-dir) "/join_touch_kit.aln") "join" src (cat (test-dir) "/parse_leaves.als")))
+    (command (list "env" (cat "TOUCH_KIT_DIR=" dir) jbin "join" src (cat (test-dir) "/parse_leaves.als")))
     (sh/write-atomic src (renamed (read-file src)) 420)
     (command (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-extern-c" "--allow-fp-simd" "--allow-static-mut" level "--file" src "--out-obj" out))
     out))
@@ -50,8 +50,8 @@
 ;; ---- Runs ----
 
 (def- clean-p ((got str)) -> bool (and (s/ends-with got "\ndone\n") (not (s/contains got "\nFAIL ")) (not (s/contains got "violation: "))))
-(def- run-level ((cc str) (tmp str) (level str)) -> i64 (!exec !fs !fs-ro !io !try)
-  (let* ((exe (link cc tmp (kit-object (kit-dir) level (cat tmp "/kit" level ".o")) (cat tmp "/service.o") (cat tmp "/run" level))) (got (output (list exe))) (ok (clean-p got)))
+(def- run-level ((jbin str) (cc str) (tmp str) (level str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((exe (link cc tmp (kit-object jbin (kit-dir) level (cat tmp "/kit" level ".o")) (cat tmp "/service.o") (cat tmp "/run" level))) (got (output (list exe))) (ok (clean-p got)))
     (print (cat (if ok "[OK] TouchKit probes at " "[FAIL] TouchKit probes at ") level got)) (if ok 0 1)))
 ;; The same run with memory that is really freed.
 (def- memcheck ((tmp str) (vg (? str))) -> i64 (!exec !fs !io !try)
@@ -92,17 +92,40 @@
       (if text
         (progn
           (sh/write-atomic file (str text) 420)
-          (let* ((got (output (list "env" "KIT_CASE=quick" (link cc tmp (kit-object dir "-Os" (cat dir "/kit.o")) (service-object (cat dir "/am_native_service.als") (cat dir "/service.o")) (cat dir "/run")))))
+          (let* ((got (output (list "env" "KIT_CASE=quick" (link cc tmp (kit-object (cat tmp "/join-bin") dir "-Os" (cat dir "/kit.o")) (service-object (cat dir "/am_native_service.als") (cat dir "/service.o")) (cat dir "/run")))))
                  (hit (or (s/contains got (cat "\nFAIL " id "\n")) (s/contains got (cat "\nFAIL " id " ")) (and (equal id "crash") (s/contains got "\nstatus ")))))
             (command (list "rm" "-rf" dir))
             (if hit (progn (print (cat "killed " what)) 0) (progn (print (cat "[FAIL] survived " what "\n" (sub got 0 (if (> (len got) 1500) 1500 (len got))))) 1))))
         (progn (print (cat "[FAIL] the text of the fault is not there once: " what)) 1)))))
-(def- specs ((tmp str) (i i64) (n i64)) -> (list (vec any))
-  (if (= i n) nil (cons (vec i (list "build/alien-run" "--lib-dir" "lib" (cat (test-dir) "/test_touch_kit_ios.aln") "--fault" tmp (str i)) nil nil 180) (specs tmp (+ i 1) n))))
+(def- specs ((bin str) (tmp str) (i i64) (n i64)) -> (list (vec any))
+  (if (= i n) nil (cons (vec i (list bin "--fault" tmp (str i)) nil nil 180) (specs bin tmp (+ i 1) n))))
 (def- survivors ((rs (list any)) (bad i64)) -> i64 !io
   (if (null rs) bad (let ((r (car rs))) (if (= (at r 1) 0) (survivors (cdr rs) bad) (progn (print (cat (str (at r 2)) (str (at r 3)))) (survivors (cdr rs) (+ bad 1)))))))
 (def- jobs () -> i64 (!exec !fs-ro)
-  (let ((n (s/parse-pos-int (sh/getenv-or "JOBS" "")))) (if (and (fixnump n) (< n 12)) n 12)))
+  (let* ((n (sh/nproc))
+         (cap (cond ((< n 1) 1) ((> n 12) 12) (t n)))
+         (j (s/parse-pos-int (sh/getenv-or "JOBS" "")))
+         (want (if (and (fixnump j) (< j 12)) j cap)))
+    (if (< want cap) want cap)))
+
+;; Compile this script once per run so every fault leg reuses one binary in its
+;; own fresh OS process instead of recompiling the runner hundreds of times.
+;; Returns "" (with an explicit [FAIL]) when the binary does not build.
+(def- prebuild-self ((tmp str)) -> str (!io !exec !fs-ro)
+  (let* ((bin (cat tmp "/test_touch_kit_ios_bin"))
+         (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--lib-dir" "lib" "--lib-dir" (test-dir)
+                               "--file" (cat (test-dir) "/test_touch_kit_ios.aln") "--bin" bin) "")))
+    (if (and (= (at r 0) 0) (sh/file-p bin)) bin
+      (progn (print-err (cat "[FAIL] TouchKit iOS self-binary prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))
+
+;; Compile the kit join tool once per run instead of once per fault leg.
+;; Returns "" (with an explicit [FAIL]) when the tool does not build.
+(def- prebuild-join ((tmp str)) -> str (!io !exec !fs-ro)
+  (let* ((bin (cat tmp "/join-bin"))
+         (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--lib-dir" "lib"
+                               "--file" (cat (kit-dir) "/join_touch_kit.aln") "--bin" bin) "")))
+    (if (and (= (at r 0) 0) (sh/file-p bin)) bin
+      (progn (print-err (cat "[FAIL] TouchKit iOS join-binary prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))
 
 ;; ---- The header ----
 
@@ -177,8 +200,12 @@
 ;; ---- Main ----
 
 (def- run-all ((cc str) (tmp str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (let* ((_ (build-shared tmp)) (runs (+ (header) (run-level cc tmp "-O2") (run-level cc tmp "-Os") (memcheck tmp (sh/which "valgrind")) (arm64 tmp))) (n (length (f/faults)))
-         (missed (if (= runs 0) (survivors (sh/run-parallel (jobs) (specs tmp 0 n)) 0) n)) (ld (sh/which "ld64.lld"))
+  (let* ((bin (prebuild-self tmp)) (jbin (if (equal bin "") "" (prebuild-join tmp)))
+         (pre-ok (and (not (equal bin "")) (not (equal jbin ""))))
+         (_ (if pre-ok (build-shared tmp) 0))
+         (runs (if pre-ok (+ (header) (run-level jbin cc tmp "-O2") (run-level jbin cc tmp "-Os") (memcheck tmp (sh/which "valgrind")) (arm64 tmp)) 1))
+         (n (length (f/faults)))
+         (missed (if (and pre-ok (= runs 0)) (survivors (sh/run-parallel (jobs) (specs bin tmp 0 n)) 0) n)) (ld (sh/which "ld64.lld"))
          (ar (sh/which "llvm-ar"))
          (apple (+ (ios tmp "aarch64-apple-ios" "ios" ld ar) (ios tmp "aarch64-apple-ios-sim" "ios-simulator" ld ar)))
          (bad (+ (+ runs missed) apple)))
