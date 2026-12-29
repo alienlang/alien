@@ -7,11 +7,11 @@
 (import sched_test_mods.sched_regressions :only (t-regressions))
 (import sched_test_mods.sched_guards :only (t-guard-bypasses t-guard-bypasses-2 t-bank-wrap-guard t-two-trips t-guard-edges))
 (import sched_test_mods.sched_declarations :only (t-declarations t-header-limits t-storage))
-(import sched_test_mods.sched_runtime :only (t-runtime-limits t-bank-table-custom t-const-walls t-template-exact t-clamp-bank-edges))
+(import sched_test_mods.sched_runtime :only (t-runtime-limits t-bank-table-custom t-const-walls t-template-exact t-clamp-bank-edges t-template-fades))
 
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
   (first-fail (list (t-validation) (t-entries) (t-ring-and-drain) (t-split-invariance) (t-regressions)
                     (t-guard-bypasses) (t-guard-bypasses-2) (t-bank-wrap-guard) (t-declarations)
                     (t-header-limits) (t-storage) (t-two-trips) (t-guard-edges) (t-runtime-limits)
-                    (t-bank-table-custom) (t-const-walls) (t-template-exact) (t-clamp-bank-edges)) 1))
+                    (t-bank-table-custom) (t-const-walls) (t-template-exact) (t-clamp-bank-edges) (t-template-fades)) 1))

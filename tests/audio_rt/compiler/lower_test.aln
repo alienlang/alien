@@ -5,6 +5,7 @@
 (import result :as res)
 (import num.dsp_filter :as df)
 (import audio_rt.ir :as ir)
+(import audio_rt.bounds :as bd)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
@@ -418,8 +419,10 @@
   (let* ((lp (gr/SvfLP))
          (vb (lambda ((np i64) (vs i64) (dt i64) (gt i64)) -> gr/Graph (lone np (gr/NVoiceBank vs dt gt 0 0 0 0 0 0 nil))))
          (lim (lambda ((cap i64) (la i64)) -> gr/Graph (lone 1 (gr/NLimiter 1 cap la 0 0))))
+         (comp (lambda ((cap i64)) -> gr/Graph (lone 1 (gr/NComp 1 cap 1 0 0 0 0 0))))
          (cap-says (lambda ((frac bool) (cap i64)) -> bool
                      (says (lone 1 (if frac (gr/NDelayFrac 1 cap 0 0) (gr/NDelayInt 1 cap 0 0))) "cap must be power of two")))
+         (dyn-cap "la_cap must be")
          (hist "warm_hist must be 0 or a power of two"))
     (and (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NGain n 0))) 1 16 "NGain chans must be")
          (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NDcBlock n 0))) 1 16 "NDcBlock chans must be")
@@ -429,6 +432,8 @@
          (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NMix n 1))) 2 16 "NMix needs")
          (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NMix 2 n))) 1 16 "NMix needs")
          (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NDelayInt n 8 0 0))) 1 8 "NDelayInt chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NDelayFrac n 8 0 0))) 1 8 "NDelayFrac chans must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NComp n 4 1 0 0 0 0 0))) 1 8 "NComp chans must be")
          (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NLimiter n 4 1 0 0))) 1 8 "NLimiter chans must be")
          (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NBiquad n 1 0))) 1 8 "NBiquad chans must be")
          (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NBiquad 1 n 0))) 1 32 "NBiquad sections must be")
@@ -438,27 +443,38 @@
          (edge (lambda ((n i64)) -> gr/Graph (lone 4 (gr/NGain 1 n))) 0 3 "NGain invalid param id")
          (edge (lambda ((n i64)) -> gr/Graph (funcall vb 1 n 0 0)) 4 256 "NVoiceBank voices must be")
          (edge (lambda ((n i64)) -> gr/Graph (funcall lim 8 n)) 1 7 "la_frames must be")
+         (edge (lambda ((n i64)) -> gr/Graph (lone 1 (gr/NComp 1 8 n 0 0 0 0 0))) 1 7 "NComp la_frames must be")
+         (edge (lambda ((n i64)) -> gr/Graph (header-graph "h" n 4 nil)) 1 4096 "graph max_frames must be")
          (edge (lambda ((n i64)) -> gr/Graph (bare-graph n 1 4 0)) 1 384000 "graph rates must be")
          (edge (lambda ((n i64)) -> gr/Graph (bare-graph 48000 n 4 0)) 0 64 "graph channel counts must be")
+         (edge (lambda ((n i64)) -> gr/Graph (gr/make-graph "gb" 64 0 n (list 48000) 4 4 1 nil 0 nil nil nil nil))
+               0 64 "graph channel counts must be")
          (edge (lambda ((n i64)) -> gr/Graph (bare-graph 48000 1 n 0)) 4 12 "graph ring_log2 must be")
          (edge (lambda ((n i64)) -> gr/Graph (gr/make-graph "gb" 64 1 0 (list 48000) 4 4 n nil 0 nil nil nil nil)) 1 4
                "graph ring_log2 must be")
+         (edge (lambda ((n i64)) -> gr/Graph (header-graph "h" 64 n nil)) 4 16 "graph ring_log2 must be")
          (edge (lambda ((n i64)) -> gr/Graph (bank-graph n 0 0)) 1 32 "sections must be in 1..32")
          (edge (lambda ((n i64)) -> gr/Graph (bank-graph 1 n 0)) 0 4096 "fade_len must be in")
          (bool-cases says
            ((bare-graph 48000 1 4 -1) "graph ceiling must be") ((header-graph "" 64 4 nil) "graph name must be a C identifier")
-           ((bank-graph 1 4 512) hist) ((funcall lim 2 1) "la_cap must be") ((funcall lim 8192 1) "la_cap must be")
+           ((bank-graph 1 4 512) hist) ((funcall lim 2 1) dyn-cap) ((funcall lim 8192 1) dyn-cap)
+           ((funcall comp 2) dyn-cap) ((funcall comp 8192) dyn-cap)
            ((one "nb" 1 1 nil nil (list (bank "b" 1 100.0 (rep-f 5 0.0 nil))) (gr/NBiquad 1 1 1) (list (gr/GIn 0)) (list (pt 0 0)))
             "NBiquad bank id missing")
            ((funcall vb 16 4 16 0) "NVoiceBank dt_base must be") ((funcall vb 16 4 0 16) "NVoiceBank gate_base must be")
-           ((funcall vb 16 4 -4 0) "NVoiceBank dt_base must be") ((funcall vb 16 4 0 -4) "NVoiceBank gate_base must be"))
+           ((funcall vb 16 4 -4 0) "NVoiceBank dt_base must be") ((funcall vb 16 4 0 -4) "NVoiceBank gate_base must be")
+           ((lone 1 (gr/NSvf 68 0 0 lp nil)) "NSvf n-filters must be")
+           ((funcall vb 1 260 0 0) "NVoiceBank voices must be"))
          (not (says (bare-graph 48000 1 4 0) "graph ceiling must be"))
          (not (says (bank-graph 1 4 1) hist)) (not (says (bank-graph 1 4 256) hist))
-         (not (says (funcall lim 4096 1) "la_cap must be")) (not (says (funcall lim 4 1) "la_cap must be"))
+         (says (bank-graph 1 4 -1) hist) (says (bank-graph 1 4 3) hist) (not (says (bank-graph 1 4 0) hist))
+         (not (says (funcall lim 4096 1) dyn-cap)) (not (says (funcall lim 4 1) dyn-cap))
+         (not (says (funcall comp 4096) dyn-cap)) (not (says (funcall comp 4) dyn-cap))
          ;; The last four parameters are a valid base for four voices, for either role.
          (not (says (funcall vb 16 4 12 12) "_base must be")) (not (says (funcall vb 16 4 0 0) "_base must be"))
          (funcall cap-says nil 1) (not (funcall cap-says nil 2)) (not (funcall cap-says nil 65536)) (funcall cap-says nil 131072)
-         (funcall cap-says t 2) (not (funcall cap-says t 4)))))
+         (funcall cap-says t 2) (not (funcall cap-says t 4))
+         (not (funcall cap-says t 65536)) (funcall cap-says t 131072))))
 
 ;; A stereo feedback loop: delay node 0 reads the mixer's outputs, and the mixer adds the halved delay to the input.
 (def- loop-graph ((nm str) (dly gr/NodeKind)) -> gr/Graph
@@ -554,28 +570,136 @@
          (says (funcall bq (list 0.1 0.2 0.1 0.0 0.9999998807907104) 100.0 1.1920928955078125e-7)
                "unstable defaults"))))
 
-;; Group 10: every node parameter id is looked up in the parameter list, SVF widths admit
-;; only 1 or a multiple of 4, voice-bank bases must be 4-aligned, and the init-phase count
-;; must match the voice count.
+;; Every slot can serve as either an ordinary parameter or a stable feedback coefficient.
+(def- stable-pars ((n i64) (acc (list gr/GParam))) -> (list gr/GParam)
+  (if (fx= n 0) acc
+    (let ((i (fx- n 1))) (stable-pars i (cons (par i (cat "p" (str i)) 0.0 0.75 0.5 1.0) acc)))))
+
+;; Every id slot has its own trial, with all other slots valid.
+(def- param-id-edge ((mk (fn (i64) gr/NodeKind)) (txt str)) -> bool
+  (let ((ps (stable-pars 4 nil)))
+    (edge (lambda ((id i64)) -> gr/Graph (one "ids" 0 0 nil ps nil (funcall mk id) nil nil))
+          0 3 txt)))
+
+;; Group 10: check validity at and just outside both ends of the parameter list.
 (def- t-node-param-ids () -> bool
-  (and (says (mono-graph "pbad" nil (pars 1 nil) (gr/NPan 3)) "NPan invalid param id")
-       (says (one "psb" 0 1 nil (pars 1 nil) nil (gr/NPolySine 3) nil (list (pt 0 0)))
-             "NPolySine invalid dt param")
-       (says (one "pol" 0 1 nil (pars 1 nil) nil (gr/NPolyBlep 0 3) nil (list (pt 0 0)))
-             "NPolyBlep invalid dt param")
-       (says (one "mtb" 1 2 nil (pars 1 nil) nil (gr/NMeter 1 3) (list (gr/GIn 0)) (list (pt 0 0) (pt 0 1)))
-             "NMeter invalid decay param")
-       (says (mono-graph "wvb" nil (pars 1 nil) (gr/NWaveshaper 1 3 0)) "NWaveshaper invalid drive param")
-       (says (one "adb" 0 1 nil (pars 1 nil) nil (gr/NAdsr 9 0 0 0 0) nil (list (pt 0 0)))
-             "NAdsr invalid parameter id")
-       (says (mono-graph "nilim" nil (pars 1 nil) (gr/NLimiter 1 4 1 3 0)) "NLimiter invalid parameter id")
-       (says (mono-graph "nclim" nil (pars 1 nil) (gr/NComp 1 4 1 3 0 0 0 0)) "NComp invalid parameter id")
+  (let ((adsr "NAdsr invalid parameter id") (comp "NComp invalid parameter id")
+        (lim "NLimiter invalid parameter id") (svf "NSvf invalid g or k param")
+        (vb "NVoiceBank invalid shared filter/envelope parameter id")
+        (ph (list 0.0 0.25 0.5 0.75)))
+    (and
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NPan i)) "NPan invalid param id")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NDcBlock 1 i)) "NDcBlock pole param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NSmooth i 0.5)) "NSmooth invalid param id")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NPolySine i)) "NPolySine invalid dt param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NPolyBlep 0 i)) "NPolyBlep invalid dt param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NMeter 1 i)) "NMeter invalid decay param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NWaveshaper 1 i 0)) "NWaveshaper invalid drive param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NSvf 1 i 0 (gr/SvfLP) (list 1.0))) svf)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NSvf 1 0 i (gr/SvfLP) (list 1.0))) svf)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NDelayInt 1 8 i 0)) "NDelayInt invalid delay param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NDelayInt 1 8 0 i)) "NDelayInt feedback param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NDelayFrac 1 8 i 0)) "NDelayFrac invalid delay param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NDelayFrac 1 8 0 i)) "NDelayFrac feedback param")
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NAdsr i 0 0 0 0)) adsr)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NAdsr 0 i 0 0 0)) adsr)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NAdsr 0 0 i 0 0)) adsr)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NAdsr 0 0 0 i 0)) adsr)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NAdsr 0 0 0 0 i)) adsr)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NComp 1 4 1 i 0 0 0 0)) comp)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NComp 1 4 1 0 i 0 0 0)) comp)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NComp 1 4 1 0 0 i 0 0)) comp)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NComp 1 4 1 0 0 0 i 0)) comp)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NComp 1 4 1 0 0 0 0 i)) comp)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NLimiter 1 4 1 i 0)) lim)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NLimiter 1 4 1 0 i)) lim)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NVoiceBank 4 0 0 i 0 0 0 0 0 ph)) vb)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NVoiceBank 4 0 0 0 i 0 0 0 0 ph)) vb)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NVoiceBank 4 0 0 0 0 i 0 0 0 ph)) vb)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NVoiceBank 4 0 0 0 0 0 i 0 0 ph)) vb)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NVoiceBank 4 0 0 0 0 0 0 i 0 ph)) vb)
+       (param-id-edge (lambda ((i i64)) -> gr/NodeKind (gr/NVoiceBank 4 0 0 0 0 0 0 0 i ph)) vb)
        (says (mono-graph "sv6" nil (pars 2 nil) (gr/NSvf 6 0 1 (gr/SvfLP) (list 1.0 1.0 1.0 1.0 1.0 1.0)))
              "n-filters")
        (says (one "vb6" 0 0 nil (pars 16 nil) nil (gr/NVoiceBank 4 6 0 0 0 0 0 0 0 (list 0.0 0.25 0.5 0.75)) nil nil)
              "dt_base must be")
+       (says (lone 16 (gr/NVoiceBank 4 0 6 0 0 0 0 0 0 ph)) "gate_base must be")
        (says (one "vb3" 0 0 nil (pars 4 nil) nil (gr/NVoiceBank 4 0 0 0 0 0 0 0 0 (list 0.0 0.5)) nil nil)
-             "init_phases must have")))
+             "init_phases must have"))))
+
+;; Record each distinct parameter slot range in first-use order. Repeated reads from a clamp share a range.
+(def- param-ranges ((e ir/Expr) (env (list bd/VarInfo)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (match e
+    ((ir/XLoad ty "g_params" idx)
+     (match (bd/iexpr-range env idx)
+       ((res/Ok r)
+        (let ((span (cons (bd/range-lo r) (fx+ (bd/range-hi r) (fx- (ir/ty-lanes ty) 1)))))
+          (if (member span acc) acc (cons span acc))))
+       ((res/Err m) (error m))))
+    (_ (ir/fold-sub (x acc) e (param-ranges x env acc)))))
+
+;; Collect parameter reads in statement order, including every lane across a voice-bank loop.
+(def- step-param-ranges ((ss (list ir/Stmt)) (env (list bd/VarInfo)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null ss) acc
+    (let ((next (match (car ss)
+                  ((ir/SFor v n body) (step-param-ranges body (cons (bd/make-varinfo v n nil) env) acc))
+                  (_ (ir/fold-stmt (car ss) acc e (param-ranges e env acc) body (step-param-ranges body env acc))))))
+      (step-param-ranges (cdr ss) env next))))
+
+;; Lower a fully wired node. Distinct in-range slots expose wrong bindings even when the defaults are identical.
+(def- node-param-ranges ((kind gr/NodeKind)) -> (list (pair i64 i64))
+  (let* ((ci (gr/node-kind-ins kind))
+         (co (gr/node-kind-outs kind))
+         (ps (stable-pars 24 nil))
+         (ins (if (fx= ci 0) nil (list (gr/GIn 0))))
+         (outs (if (fx= co 2) (list (pt 0 0) (pt 0 1)) (list (pt 0 0))))
+         (q (must-lower (one "binding" ci co t ps nil kind ins outs)))
+         (step (car (ir/kernel-steps (sc/program-kernel q)))))
+    (reverse (step-param-ranges (ir/step-body step) nil nil))))
+
+;; A scalar range has the same first and last slot.
+(def- scalar-ranges ((slots (list i64))) -> (list (pair i64 i64))
+  (if (null slots) nil (cons (cons (car slots) (car slots)) (scalar-ranges (cdr slots)))))
+
+;; Scalar loads in node argument order must read exactly the requested slots.
+(def- scalar-bindings ((kind gr/NodeKind) (slots (list i64))) -> bool
+  (equal (node-param-ranges kind) (scalar-ranges slots)))
+
+;; Group 12: pin every parameter requested by a node, including both voice vectors and both SVF widths.
+(def- t-param-bindings () -> bool
+  (and (scalar-bindings (gr/NGain 1 4) (list 4))
+       (scalar-bindings (gr/NPan 4) (list 4))
+       (scalar-bindings (gr/NDcBlock 1 3) (list 3))
+       (scalar-bindings (gr/NSmooth 4 0.5) (list 4))
+       (scalar-bindings (gr/NSmooth 4 1.0) (list 4))
+       (scalar-bindings (gr/NDelayInt 1 8 4 3) (list 4 3))
+       (scalar-bindings (gr/NDelayFrac 1 8 4 3) (list 4 3))
+       (scalar-bindings (gr/NSvf 1 7 4 (gr/SvfLP) (list 1.0)) (list 7 4))
+       (scalar-bindings (gr/NSvf 4 7 4 (gr/SvfLP) (list 1.0 1.0 1.0 1.0)) (list 7 4))
+       (scalar-bindings (gr/NPolySine 4) (list 4))
+       (scalar-bindings (gr/NPolyBlep 0 4) (list 4))
+       (scalar-bindings (gr/NWaveshaper 1 4 0) (list 4))
+       (scalar-bindings (gr/NMeter 1 4) (list 4))
+       (scalar-bindings (gr/NAdsr 7 4 2 6 1) (list 7 4 2 6 1))
+       (scalar-bindings (gr/NComp 1 8 7 7 4 2 6 1) (list 7 4 2 6 1))
+       (scalar-bindings (gr/NLimiter 1 8 1 7 4) (list 7 4))
+       (equal (node-param-ranges (gr/NVoiceBank 8 4 12 21 20 2 23 22 1 (rep-f 8 0.0 nil)))
+              (list (cons 21 21) (cons 20 20) (cons 2 2) (cons 23 23) (cons 22 22) (cons 1 1)
+                    (cons 4 11) (cons 12 19)))))
+
+;; Group 13: lowering preserves both declared endpoints, defaults, and every parameter's slot.
+(def- t-param-specs () -> bool
+  (let* ((ps (list (par 0 "signed" -0.5 0.75 -0.125 1.0)
+                   (par 1 "offset" 0.25000000000000006 2.0000000000000004 0.5000000000000001 0.0)
+                   (par 2 "fixed" -2.0 -2.0 -2.0 0.0)))
+         (p (must-lower (mono-graph "specs" nil ps (gr/NGain 1 1))))
+         (st (start p 48000)))
+    (and (equal (sc/program-params p)
+           (list (sc/make-paramspec 0 "signed" "g_params" 0 -0.5 0.75 -0.125 t 1.0)
+                 (sc/make-paramspec 1 "offset" "g_params" 1 0.25000000000000006 2.0000000000000004 0.5000000000000001 t 0.0)
+                 (sc/make-paramspec 2 "fixed" "g_params" 2 -2.0 -2.0 -2.0 t 0.0)))
+         (f64= (first-sample (mono p (set1 p st 1 -8.0) (list 1.0) 1) 0) 0.25)
+         (f64= (first-sample (mono p (set1 p st 1 8.0) (list 1.0) 1) 0) 2.0))))
 
 ;; Asymmetric, edge, and fallback checks: a swapped fractional split, a swapped smoother weight, a
 ;; fractional delay below 1 that clamps to a 1-sample delay, and a NaN pan that falls back to center.
@@ -592,18 +716,36 @@
          (st-df (start p-df 48000))
          (imp9 (impulse 9 1.0))
          (df-225 (delay-output p-df st-df 2.25 imp9))
-         (df-05 (delay-output p-df st-df 0.5 imp9)))
+         (df-05 (delay-output p-df st-df 0.5 imp9))
+         (df-cap (delay-output p-df st-df 10.0 imp9)))
     (and (near (first-sample r-pan-nan 0) 0.70710678 1.0e-5)
          (near (first-sample r-pan-nan 1) 0.70710678 1.0e-5)
          (lists-near sm25-o (list 0.25 0.4375 0.578125 0.68359375) 1.0e-6)
          (at-is df-225 2 0.75 1.0e-6)
          (at-is df-225 3 0.25 1.0e-6)
-         (at-is df-05 1 1.0 1.0e-6))))
+         (at-is df-05 1 1.0 1.0e-6)
+         (lists-near df-cap (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0) 1.0e-6))))
 
 ;; Group 11: asymmetric edges in both profiles.
 (def- t-nodes-edges () -> bool (and (check-edges-profile t) (check-edges-profile nil)))
 
+;; Group 14: pin the rounded endpoints for smoothing coefficients and initial voice phases.
+(def- t-rounded-limits () -> bool
+  (let* ((p (par 0 "v" 0.0 1.0 0.5 0.0))
+         (smooth (lambda ((c f64)) -> gr/Graph (smooth-graph "smooth_bound" nil p c)))
+         (pole "NSmooth coeff")
+         (phase "NVoiceBank init_phases"))
+    (and (says (funcall smooth (f32-bits->f64 855638016)) pole)
+         (good (funcall smooth (f32-bits->f64 855638017)))
+         (good (funcall smooth 1.0))
+         (says (funcall smooth (f32-bits->f64 1065353217)) pole)
+         (says (voices 0 -1.401298464324817e-45) phase)
+         (good (voices 0 0.0))
+         (good (voices 0 0.9999999403953552))
+         (says (voices 0 0.9999999701976776) phase))))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
   (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit) (t-graph-limits)
-                    (t-node-limits) (t-graph-order) (t-lowered-state) (t-bank-edges) (t-node-param-ids) (t-nodes-edges)) 1))
+                    (t-node-limits) (t-graph-order) (t-lowered-state) (t-bank-edges) (t-node-param-ids) (t-nodes-edges)
+                    (t-param-bindings) (t-param-specs) (t-rounded-limits)) 1))

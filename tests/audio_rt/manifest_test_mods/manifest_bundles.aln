@@ -1,7 +1,8 @@
 ;;; tests/audio_rt/manifest_test_mods/manifest_bundles.aln -- C11, registry, certificate and COFF bundle checks for manifest_test.aln.
 
 (module manifest_test_mods.manifest_bundles
-  (export t-primitives t-negatives t-registry t-certificate-integrity t-phase3-and-coff)
+  (export t-primitives t-negatives t-registry t-registry-lookup t-certificate-integrity t-phase3-and-coff)
+  (import result :as res)
   (import audio_rt.manifest :as man)
   (import audio_rt.sched :as sc)
   (import audio_rt.ir :as ir)
@@ -36,16 +37,66 @@
            (rejects (man/build-c11-bundle p (cat "import Std\n" (mini-model))) "accepted model with forbidden import")
            (req (not (man/verify-bundle bad)) "verify-bundle must reject swapped source/header hashes"))))
 
-  ;; The command's documented aliases resolve to the named kernels in either profile.
+  ;; The CLI advertises the fused catalog first, then the same entries with the profile suffix.
+  (def- unfused-names ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat (car names) "_unfused") (unfused-names (cdr names)))))
+
+  ;; Exact enumeration catches a missing, reordered, repeated, or accidentally advertised alias.
   (def t-registry () -> bool
-    (let* ((names (man/kernel-names))
-           (gain (sc/program-kernel (prog "w1_gain_mix")))
-           (delay (sc/program-kernel (prog "w1_delay_unfused"))))
-      (bool-cases req
-        ((and (not (null (member "gain_mix" names))) (not (null (member "gain_mix_unfused" names))))
-         "registry lists both gain_mix profiles")
-        ((and (equal (ir/kernel-name gain) "adsp_w1_gain_mix") (ir/kernel-fused gain)) "w1_gain_mix alias")
-        ((and (equal (ir/kernel-name delay) "adsp_w1_delay") (not (ir/kernel-fused delay))) "w1_delay_unfused alias"))))
+    (let ((bases (list "gain_mix" "biquad8" "svf16" "delay" "synth64" "comp_lim" "conv_reverb_dyn"
+                       "conv_reverb_short" "freeverb" "stft_ola" "logmel" "w10a_music_chain" "w7_vad" "w8_ns"
+                       "w9_aec" "w9_aec_48k" "agc2" "w10b_voice" "w7_rnn_vad" "w10b_full" "binaural_hrtf"
+                       "pitch_shift" "multiband_comp3" "chorus" "flanger" "fm4_synth" "wt_synth" "granular"
+                       "zdf_ladder" "tape_sat" "shimmer_delay" "w8b_neural_ns" "w10c_neural_voice")))
+      (req (equal (man/kernel-names) (append bases (unfused-names bases))) "ordered CLI catalog and profiles")))
+
+  ;; An alias must preserve the canonical kernel identity, sample rates, and requested profile.
+  (def- alias-profile ((alias str) (canonical str) (fused bool)) -> bool
+    (let* ((suffix (if fused "" "_unfused"))
+           (a (sc/program-kernel (prog (cat alias suffix))))
+           (c (sc/program-kernel (prog (cat canonical suffix)))))
+      (req (and (equal (ir/kernel-name a) (ir/kernel-name c))
+                (equal (ir/kernel-rates a) (ir/kernel-rates c))
+                (equal (ir/kernel-fused a) fused)
+                (equal (ir/kernel-fused c) fused))
+           (cat alias suffix " should resolve to " canonical suffix))))
+
+  ;; Verify every documented alias in both profiles.
+  (def- alias-pairs ((pairs (list (pair str str)))) -> bool
+    (if (null pairs) t
+      (let ((p (car pairs)))
+        (and (alias-profile (car p) (cdr p) t)
+             (alias-profile (car p) (cdr p) nil)
+             (alias-pairs (cdr pairs))))))
+
+  ;; A rejected name must be reported verbatim, including the suffix if present.
+  (def- unknown-names ((names (list str))) -> bool
+    (if (null names) t
+      (let ((nm (car names)))
+        (and (req (match (man/kernel-program nm)
+                    ((res/Err m) (equal m (cat "unknown kernel: " nm)))
+                    (_ nil))
+                  (cat "exact unknown-kernel diagnostic for '" nm "'"))
+             (unknown-names (cdr names))))))
+
+  ;; Cover both sample-rate variants and distinguish an exact terminal suffix from its near misses.
+  (def t-registry-lookup () -> bool
+    (let ((aec16 (sc/program-kernel (prog "w9_aec")))
+          (aec48 (sc/program-kernel (prog "w9_aec_48k_unfused"))))
+      (and (req (and (equal (ir/kernel-name aec16) "adsp_w9_aec_16k")
+                     (equal (ir/kernel-rates aec16) (list 16000))
+                     (equal (ir/kernel-name aec48) "adsp_w9_aec_48k")
+                     (equal (ir/kernel-rates aec48) (list 48000)))
+                "AEC catalog names select distinct sample rates")
+           (alias-pairs (list (cons "w1_gain_mix" "gain_mix") (cons "w1_biquad8" "biquad8") (cons "w2_svf16" "svf16")
+                              (cons "w1_delay" "delay") (cons "w3_synth64" "synth64") (cons "w6_comp_lim" "comp_lim")
+                              (cons "w4_conv_reverb_dyn" "conv_reverb_dyn") (cons "convolver_1s" "conv_reverb_dyn")
+                              (cons "w5_freeverb" "freeverb") (cons "w7_vad_48k" "w7_vad") (cons "vad_48k" "w7_vad")
+                              (cons "w8_ns_48k" "w8_ns") (cons "ns_48k" "w8_ns") (cons "w9_aec_16k" "w9_aec")
+                              (cons "aec_dual" "w9_aec_48k") (cons "rnn_vad" "w7_rnn_vad")))
+           (unknown-names (list "" "unfused" "_unfused" "missing_unfused" "gain_mix_unfuse" "gain_mix_unfused_"
+                                "gain_mix_unfused_unfused" "gain_mix_Unfused" "Gain_mix" "gain_mix-unfused"
+                                "w1_gain_mix_unfusedx")))))
 
   ;; Change only the last artifact's bytes after packaging. Source and header still verify.
   (def t-certificate-integrity () -> bool

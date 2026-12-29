@@ -61,6 +61,8 @@
                        (reg "bp" (ir/EF32) 5 (ir/KBank) "")
                        (reg "bs" (ir/EF32) 5 (ir/KStage) "")
                        (reg "dl" (ir/EF32) 4 (ir/KState) "n0")
+                       (reg "dl2" (ir/EF32) 4 (ir/KState) "n0")
+                       (reg "dl3" (ir/EF32) 4 (ir/KState) "n0")
                        (reg "st0" (ir/EF32) 2 (ir/KState) "n0")
                        (reg "blk_acc" (ir/EF32) 1 (ir/KState) "nb")
                        (reg "ctl_cnt" (ir/EI32) 1 (ir/KState) "nc")))
@@ -95,7 +97,7 @@
            ;; Logical-to-physical reversed: logical 0 -> phys 4, ..., logical 4 -> phys 0.
            (banks (list (sc/make-bankspec 0 "eq" "ba" "bt" "bp" "bs" 5 5 partial-bank 100.0 0.001 t
                                           (list 4 3 2 1 0) (list 1.0 0.0 0.0 0.0 0.0) (list "st0") 0 0)))
-           (delays (list (sc/make-delayspec "dl" "n0")))
+           (delays (list (sc/make-delayspec "dl" "n0") (sc/make-delayspec "dl2" "n0") (sc/make-delayspec "dl3" "n0")))
            (sws (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)) nil))
            (ows (list (sc/WireOut 0 0)))
            (resets (list (sc/make-resetinit "st0" (list (ev/VF 0.125) (ev/VF 0.25))))))

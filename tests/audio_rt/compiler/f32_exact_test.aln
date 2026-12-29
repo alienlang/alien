@@ -233,7 +233,68 @@
       ((= (fx/bits-f64-to-i64 nan-payload) 9221120237041090560) "binary64 cast canonicalizes a payload NaN")
       ((= (f64->bits (fx/bits-i64-to-f64 -9223372036854775807)) neg-tiny) "signed binary64 cast preserves low bit"))))
 
+;; A binary64 encoding and its binary32 result, checked through both public conversion paths.
+(def- rounds-to ((u int) (b i64)) -> bool
+  (let ((x (bits->f64 u)))
+    (and (fx= (fx/f32-bits x) b)
+         (same (fx/f32-round x) (f32-bits->f64 b)))))
+
+;; Check the adjacent binary64 values on either side of the exact tie as well as the tie.
+;; The caller supplies the outputs in bit-pattern order, which is magnitude order for either sign.
+(def- midpoint ((u int) (below i64) (tie i64) (above i64)) -> bool
+  (and (rounds-to (- u 1) below) (rounds-to u tie) (rounds-to (+ u 1) above)))
+
+;; Midpoints from binary32 spacing: 2^-150, 2^-126 - 2^-150, 1 + {1,3}*2^-24, and 2^128 - 2^103.
+(def- t-rounding-midpoints () -> bool
+  (bool-cases req
+    ((midpoint 3931642474694443008 0 0 1) "half of the least positive subnormal")
+    ((midpoint 13155014511549218816 2147483648 2147483648 2147483649) "half of the least negative subnormal")
+    ((midpoint 4039728865214464000 8388607 8388608 8388608) "largest subnormal to smallest normal")
+    ((midpoint 13263100902069239808 2155872255 2155872256 2155872256) "negative subnormal to normal")
+    ((midpoint 4607182419068452864 1065353216 1065353216 1065353217) "normal tie with even lower significand")
+    ((midpoint 4607182419605323776 1065353217 1065353218 1065353218) "normal tie with even upper significand")
+    ((midpoint 13830554456460099584 3212836865 3212836866 3212836866) "negative normal tie with even upper magnitude")
+    ((midpoint 14407015207689781248 4286578687 4286578688 4286578688) "negative finite to overflow")
+    ((same (fx/f32-of-bits 2147483649) -1.401298464324817e-45) "decode the least negative subnormal")
+    ((same (fx/f32-of-bits 2155872255) (bits->f64 13263100901532368896)) "decode the greatest negative subnormal magnitude")
+    ((same (fx/f32-of-bits 2155872256) -1.1754943508222875e-38) "decode the negative normal boundary")))
+
+;; A negative quiet NaN with payload 0x12345 survives the raw binary32 conversion.
+;; Unary sign operations keep the binary64 payload, and the canonical forms clear it and the sign.
+(def- t-nan-signs () -> bool
+  (let ((pos 9221120237041090626)
+        (neg 18444492273895866434)
+        (widened 18444532305675419648)
+        (raw32 4290847557))
+    (bool-cases req
+      ((= (f64->bits (fx/f32-of-bits raw32)) widened) "raw binary32 NaN widens with sign and payload")
+      ((fx= (fx/f32-bits (bits->f64 widened)) raw32) "raw binary32 NaN narrows with sign and payload")
+      ((= (fx/f64-bits-u (bits->f64 neg)) neg) "raw binary64 NaN encodes with sign and payload")
+      ((= (f64->bits (fx/f64-of-bits-u neg)) neg) "raw binary64 NaN decodes with sign and payload")
+      ((= (f64->bits (fx/f-neg (bits->f64 pos))) neg) "negating a positive payload NaN sets its sign")
+      ((= (f64->bits (fx/f-neg (bits->f64 neg))) pos) "negating a negative payload NaN clears its sign")
+      ((= (f64->bits (fx/f-abs (bits->f64 neg))) pos) "abs clears only the sign of a payload NaN")
+      ((= (f64->bits (fx/canon32 (bits->f64 widened))) 9221120237041090560) "canon32 uses the full canonical NaN image")
+      ((fx= (fx/bits-f32-to-i32 (bits->f64 widened)) 2143289344) "i32 bit cast clears NaN sign and payload"))))
+
+;; Exact subnormal arithmetic on both sides of ties. All operands are representable in binary32.
+(def- t-subnormal-arithmetic () -> bool
+  (let ((u (tiny))
+        (normal 1.1754943508222875e-38)
+        (below-one 0.9999999403953552))
+    (bool-cases req
+      ((same (fx/f32-div u 2.0) 0.0) "division ties at half a subnormal unit")
+      ((same (fx/f32-div (f64* -3.0 u) 2.0) (f64* -2.0 u)) "negative division ties at 1.5 subnormal units")
+      ((same (fx/f32-add (bits->f64 4039728864677593088) u) normal) "adding one unit crosses into normal numbers")
+      ((same (fx/f32-sub normal u) (bits->f64 4039728864677593088)) "subtracting one unit crosses into subnormals")
+      ((same (fx/f32-sqrt u) (f32-bits->f64 439682291)) "square root of the least subnormal")
+      ((same (fx/f32-fma-exact normal below-one 0.0) normal) "fused exact tie at the normal boundary rounds up")
+      ((same (fx/f32-fma-exact normal below-one (f64- 0.0 u)) (f32-bits->f64 8388606))
+       "fused exact tie one subnormal unit below the normal boundary rounds down")
+      ((same (fx/f32-fma-exact (f64- 0.0 normal) below-one u) (f32-bits->f64 2155872254))
+       "negative fused tie picks the even subnormal magnitude"))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-round) (t-arith) (t-fma) (t-int) (t-cvt) (t-ops) (t-mutation-walls)
-                    (t-arithmetic-edges) (t-bit-patterns)) 1))
+                    (t-arithmetic-edges) (t-bit-patterns) (t-rounding-midpoints) (t-nan-signs) (t-subnormal-arithmetic)) 1))
