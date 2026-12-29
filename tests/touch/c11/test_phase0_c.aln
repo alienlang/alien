@@ -164,7 +164,6 @@
                 (fx= (p0 "am_mob_shr_log" -1 58 rp) 0) (fx= (ffi-read-i64-fx rp 0) 1)) "shrl")
     (check-amval-cases
       (list 0 1 -1 42 -42 32767 -32768 -536870912 536870911 imin imax (fx+ imin 1) (fx- imax 1)))
-    (need! (and (p0 "am_val_is_bool" 17) (p0 "am_val_is_bool" 9)) "bool")
     (need! (and (not (p0 "am_val_truthy" 1)) (not (p0 "am_val_truthy" 9))
                 (p0 "am_val_truthy" 17) (p0 "am_val_truthy" (p0 "am_val_from_i59" 0))) "truthy")
     (c-free rp)

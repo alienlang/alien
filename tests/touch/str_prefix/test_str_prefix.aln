@@ -137,22 +137,10 @@
            (must-fail (at f 0) "VM" (list bin (cat dir "/app.ambc") "1000")) 1)
          (run-faults clang dir htgt text (cdr fs) objs bridge)))))
 
-;; Inspect live header macros/AST/layout via Clang, compile public.o, and run the Alien helper check.
-(def- check-public-helpers ((clang str) (dir str) (tgt str)) -> i64 (!io !exec !fs-ro)
-  (let* ((obj (cat dir "/public.o")) (driver (cat dir "/public_driver.o")) (symbols (cat dir "/public_symbols.o")) (bin (cat dir "/public"))
-         (inspected (sh/exec-timeout 300 nil
-                      (list "build/alien-run" "--no-cache" "tests/touch/str_prefix/str_prefix_header.aln" clang obj) ""))
-         (facts (s/split-ws (s/trim (at inspected 1)))))
-    (if (not (and (or (= (at inspected 0) 0) (= 0 (fail (cat (at inspected 1) (at inspected 2)))))
-                  (= (len facts) 8)
-                  (all-ok "helpers of the public header"
-                    (list (driver-cmd tgt "str_prefix_public_helpers" driver)
-                          (list "build/alien" "--target" tgt "--allow-extern-c" "--file" "tests/touch/str_prefix/str_prefix_symbols.als" "--out-obj" symbols)
-                          (list clang "-Wl,--gc-sections" driver symbols obj "-o" bin))))) 1
-      (let ((r (sh/exec-cmd (cons bin facts) "")))
-        (if (and (= (at r 0) 0) (equal (at r 1) "[PASS] public layout flag helpers: all 256 bytes\n"))
-          (ok "public layout flag helpers: all 256 bytes")
-          (fail (cat "helpers of the public header:\n" (at r 1) (at r 2))))))))
+;; Check the live C layout and test every byte against the shipped layout flag operations.
+(def- check-header-and-flags ((clang str)) -> i64 (!io !exec)
+  (must-pass "header and layout flags"
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/str_prefix/str_prefix_header.aln" clang)))
 
 ;; The verifier as it was before both operators: six string operations and their arities.
 (def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 8 17)" "(if (= op 27) 6 17)") "0xe7a5" "0x7a5"))
@@ -196,7 +184,7 @@
          (must-fail "strict slice in the C11 app" "C11 AOT slice" (list (cat bin "_strict") bc "1000"))
          (run-faults clang dir htgt (read-file "ext/touch/core/am_rt_leaf_s.als") (faults) all bridge)
          (check-old-vm clang dir htgt all bridge)
-         (check-public-helpers clang dir htgt)))))
+         (check-header-and-flags clang)))))
 
 (def- map-list ((f (fn (str) (list str))) (xs (list str))) -> (list (list str))
   (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
