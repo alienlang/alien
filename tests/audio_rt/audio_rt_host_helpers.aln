@@ -5,7 +5,7 @@
 
 (module audio_rt_host_helpers
   (export repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines
-          compile-driver-object ca-duplex-leaf ca-duplex-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
+          compile-driver-object ca-duplex-leaf ca-duplex-flags ca-duplex-verify-flags aa-duplex-allow compile-sanitizer-main probe-sanitizer
           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type
           tok-at first-defined-dynsym compile-aa-duplex-leaf aa-core-leaf-flags ca-core-leaf-flags fmt-f32-line c-callee-args)
 
@@ -52,6 +52,10 @@
   ;; Delegate to plugin_shim/host_helpers_build.
   (def ca-duplex-flags () -> (list str)
     (builder/ca-duplex-flags))
+
+  ;; Delegate to plugin_shim/host_helpers_build.
+  (def ca-duplex-verify-flags ((target str)) -> (list str)
+    (builder/ca-duplex-verify-flags target))
 
   ;; Delegate to plugin_shim/host_helpers_build.
   (def aa-duplex-allow () -> str

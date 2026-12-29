@@ -106,7 +106,7 @@
                             (list (obj "duplex_shim_driver.o") (obj "adsp_native_leaf_s.o") (obj "adsp_shim_leaf_s.o")
                                   (obj "adsp_aaudio_duplex_leaf_s.o") (obj "audio_test_cb_s.o") (obj (cat "adsp_native_core_leaf_s" tsan))
                                   (obj "dpb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))
-                                  (src "native/adsp_gate.c") (src "native/adsp_fifo.c") (src "apple/adsp_coreaudio_duplex.c")
+                                  (src "native/adsp_gate.c") (src "native/adsp_fifo.c")
                                   (src "android/adsp_aaudio_duplex.c")
                                   (w9-obj tmp (if (or (equal tag "rt_interpose") (equal tag "valgrind")) "plain" tag))
                                   (or gate (obj "missing_gate_inlines.o")) "-ldl" "-pthread" "-lm" "-o" (obj (cat "dup_" tag)))))

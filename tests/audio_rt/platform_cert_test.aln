@@ -1340,8 +1340,7 @@
 ;; A build with a smoke driver object also gets its entry point, and macOS links the duplex adapter.
 (def- link-apple ((xc str) (root str) (dir str) (sdk str) (tag str) (options (list str)) (driver (? str)) (out str)) -> (vec any) !exec
   (let ((duplex (if (equal tag "macos")
-                  (list (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
-                        (sh/path-join dir "adsp_coreaudio_duplex_leaf_macos.o") "-framework" "CoreAudio")
+                  (list (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") (sh/path-join dir "adsp_coreaudio_duplex_leaf_macos.o") "-framework" "CoreAudio")
                   nil))
         (smoke (if-some (obj driver)
                  (append (list "-D_DARWIN_C_SOURCE=1" (entry-flag t)) (smoke-inputs dir tag (boundary-path dir tag) obj))
