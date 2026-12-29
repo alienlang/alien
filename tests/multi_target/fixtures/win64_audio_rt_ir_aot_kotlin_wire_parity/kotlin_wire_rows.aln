@@ -1,0 +1,130 @@
+(import touch.aot_kotlin_wire :as kw)
+(import observe :as obs)
+
+;; Emit one chunk digest row for bytes [lo, hi) of text.
+(def- emit-chunks ((prefix str) (text str) (lo i64) (idx i64) (step i64)) -> i64 !io
+  (let ((n (len text)))
+    (if (fx>= lo n) 0
+      (let* ((hi (if (fx> (fx+ lo step) n) n (fx+ lo step)))
+             (fnv (obs/fnv1a32-range text lo hi 2166136261))
+             (crc (fxxor (obs/crc32-range text lo hi 4294967295) 4294967295)))
+        (progn
+          (print (cat prefix "=" (str idx)
+                      " off=" (str lo)
+                      " len=" (str (fx- hi lo))
+                      " fnv=" (obs/hex-u32 fnv)
+                      " crc=" (obs/hex-u32 crc)))
+          (emit-chunks prefix text hi (fx+ idx 1) step))))))
+
+;; Emit a full-string summary row with byte length and three independent 32-bit digests.
+(def- emit-digest ((tag str) (s str)) -> i64 !io
+  (let* ((n (len s))
+         (fnv (obs/fnv1a32-range s 0 n 2166136261))
+         (djb (obs/djb2-range s 0 n 5381))
+         (crc (fxxor (obs/crc32-range s 0 n 4294967295) 4294967295)))
+    (progn
+      (print (cat "digest=" tag
+                  " len=" (str n)
+                  " fnv=" (obs/hex-u32 fnv)
+                  " djb=" (obs/hex-u32 djb)
+                  " crc=" (obs/hex-u32 crc)))
+      0)))
+
+;; Emit exact byte-offset row for a Kotlin wire marker substring.
+(def- emit-marker ((tag str) (text str) (needle str)) -> i64 !io
+  (progn
+    (print (cat "marker=" tag " off=" (str (string-find text needle 0))))
+    0))
+
+;; Emit markers inside pre and post segments.
+(def- emit-markers ((pre str) (post str)) -> i64 !io
+  (progn
+    (emit-marker "pre_sha256_k" pre "private val SHA256_K")
+    (emit-marker "pre_sha256" pre "public fun sha256(")
+    (emit-marker "pre_bytebuf" pre "public class ByteBuf(")
+    (emit-marker "pre_schema_check" pre "public fun amSchemaCheck(")
+    (emit-marker "pre_conforms" pre "public fun amStateConforms(")
+    (emit-marker "pre_amst_enc" pre "public fun amstEncode(")
+    (emit-marker "pre_amst_dec_dir" pre "public fun amstDecodeDirect(")
+    (emit-marker "pre_amst_dec_val" pre "public fun amstDecodeAmstVal(")
+    (emit-marker "pre_deeplink" pre "public fun amDeepLinkRouteValid(")
+    (emit-marker "pre_asset_id" pre "public fun isValidAssetId(")
+    (emit-marker "pre_image_uri" pre "public fun amValidImageUri(")
+    (emit-marker "pre_amev_dec" pre "public fun amAmevDecodeProfile(")
+    (emit-marker "pre_validate_dir" pre "public fun validateDirectAmevRecord(")
+    (emit-marker "pre_runner_head" pre "public class AlienTurnRunner(")
+    (emit-marker "post_turn_job" post "private class TurnJob(")
+    (emit-marker "post_lazy_win" post "public fun lazyComputeWindow(")
+    (emit-marker "post_layout_root" post "internal fun layoutRoot(")
+    (emit-marker "post_wire_builder" post "private class WireBuilder(")
+    (emit-marker "post_headless" post "public class HeadlessSession(")
+    (emit-marker "post_step_amev" post "public fun stepAmev(")
+    (emit-marker "post_migrate" post "public fun migrateFromSnapshot(")
+    (emit-marker "post_atob" post "public object AtobSerializer {")
+    (emit-marker "post_atsc" post "public fun runAtscScript(")
+    0))
+
+;; Emit one app-name splice row checking parts order, parts == emit, and seam bytes.
+(def- emit-app-case ((tag str) (name str) (base-pre str) (base-post str)) -> i64 !io
+  (let* ((parts (kw/kotlin-wire-parts name))
+         (p0 (nth 0 parts))
+         (p1 (nth 1 parts))
+         (p2 (nth 2 parts))
+         (full (kw/emit-kotlin-wire name))
+         (pre-len (len base-pre))
+         (nm-len (len name))
+         (post-len (len base-post))
+         (seam-lo (if (fx> pre-len 16) (fx- pre-len 16) 0))
+         (seam-hi (fx+ (fx+ pre-len nm-len) (if (fx> post-len 16) 16 post-len)))
+         (seam (sub full seam-lo seam-hi))
+         (fnv (obs/fnv1a32-range full 0 (len full) 2166136261))
+         (crc (fxxor (obs/crc32-range full 0 (len full) 4294967295) 4294967295)))
+    (progn
+      (print (cat "app=" tag
+                  " plen=" (str (len parts))
+                  " p0=" (obs/flag (equal p0 base-pre))
+                  " p1=" (obs/flag (equal p1 name))
+                  " p2=" (obs/flag (equal p2 base-post))
+                  " eq=" (obs/flag (equal full (cat p0 p1 p2)))
+                  " len=" (str (len full))
+                  " fnv=" (obs/hex-u32 fnv)
+                  " crc=" (obs/hex-u32 crc)
+                  " seam=" (obs/hex-bytes seam)))
+      0)))
+
+;; Build a repeated ASCII string of length n by doubling.
+(def- repeat-byte ((unit str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (repeat-byte (cat unit unit) (fx/ n 2) (cat acc unit)))
+    (t (repeat-byte (cat unit unit) (fx/ n 2) acc))))
+
+;; Entry point printing all deterministic touch.aot_kotlin_wire observation rows.
+(def xa-cli-main () -> i64 !io
+  (let* ((base (kw/kotlin-wire-parts ""))
+         (pre (nth 0 base))
+         (post (nth 2 base)))
+    (progn
+      (emit-digest "pre" pre)
+      (emit-digest "post" post)
+      (emit-chunks "pre_chunk" pre 0 0 4096)
+      (emit-chunks "post_chunk" post 0 0 4096)
+      (emit-markers pre post)
+      (print (cat "edge=pre_head hex=" (obs/hex-bytes (sub pre 0 32))))
+      (print (cat "edge=pre_tail hex=" (obs/hex-bytes (sub pre (fx- (len pre) 32) (len pre)))))
+      (print (cat "edge=post_head hex=" (obs/hex-bytes (sub post 0 32))))
+      (print (cat "edge=post_tail hex=" (obs/hex-bytes (sub post (fx- (len post) 32) (len post)))))
+      (emit-app-case "empty" "" pre post)
+      (emit-app-case "single" "a" pre post)
+      (emit-app-case "demo" "DemoApp" pre post)
+      (emit-app-case "hyphen" "my_app-2" pre post)
+      (emit-app-case "punct" "A/B:C?x=1" pre post)
+      (emit-app-case "quotes" "x\"y\\z" pre post)
+      (emit-app-case "newline" "line1\nline2" pre post)
+      (emit-app-case "nul" (cat "a" (bytes-byte 0) "b") pre post)
+      (emit-app-case "utf8" (cat "caf" (bytes-byte 195) (bytes-byte 169)) pre post)
+      (emit-app-case "suffix" "-turn-worker" pre post)
+      (emit-app-case "len64" (repeat-byte "k" 64 "") pre post)
+      (emit-app-case "len256" (repeat-byte "z" 256 "") pre post)
+      (print "complete")
+      0)))

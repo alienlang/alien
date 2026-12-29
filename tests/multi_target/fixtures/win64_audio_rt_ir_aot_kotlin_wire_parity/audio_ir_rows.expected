@@ -1,0 +1,148 @@
+ty=f32 lanes=1 flt=1 int=0 msk=0 vec=0 vreg=1 scalar=f32 ebytes=4 elem=f32
+ty=f64 lanes=1 flt=1 int=0 msk=0 vec=0 vreg=1 scalar=f64 ebytes=8 elem=f64
+ty=i32 lanes=1 flt=0 int=1 msk=0 vec=0 vreg=0 scalar=i32 ebytes=4 elem=i32
+ty=i64 lanes=1 flt=0 int=1 msk=0 vec=0 vreg=0 scalar=i64 ebytes=8 elem=i64
+ty=mask lanes=1 flt=0 int=0 msk=1 vec=0 vreg=0 scalar=mask ebytes=0 elem=nil
+ty=f32x4 lanes=4 flt=1 int=0 msk=0 vec=1 vreg=1 scalar=f32 ebytes=4 elem=f32
+ty=f64x2 lanes=2 flt=1 int=0 msk=0 vec=1 vreg=1 scalar=f64 ebytes=8 elem=f64
+ty=i32x4 lanes=4 flt=0 int=1 msk=0 vec=1 vreg=1 scalar=i32 ebytes=4 elem=i32
+ty=i16x8 lanes=8 flt=0 int=1 msk=0 vec=1 vreg=1 scalar=i32 ebytes=2 elem=i16
+ty=mask4 lanes=4 flt=0 int=0 msk=1 vec=1 vreg=1 scalar=mask ebytes=0 elem=nil
+ty=mask2 lanes=2 flt=0 int=0 msk=1 vec=1 vreg=1 scalar=mask ebytes=0 elem=nil
+ty=mask8 lanes=8 flt=0 int=0 msk=1 vec=1 vreg=1 scalar=mask ebytes=0 elem=nil
+elem=f32 bytes=4
+elem=f64 bytes=8
+elem=i32 bytes=4
+elem=i64 bytes=8
+elem=i16 bytes=2
+rkind=state const=0 owned=1
+rkind=param const=0 owned=0
+rkind=table const=0 owned=0
+rkind=bank const=0 owned=0
+rkind=stage const=0 owned=0
+rkind=table_stage const=0 owned=0
+rkind=bank_stage const=0 owned=0
+rkind=scratch const=0 owned=1
+rkind=event_stage const=0 owned=0
+rkind=io const=0 owned=0
+rkind=ring const=0 owned=0
+rkind=mailbox const=0 owned=0
+rkind=stats const=0 owned=0
+rkind=const const=1 owned=0
+reg=f32_0 name=a0 elem=f32 count=0 align=16 kind=state owner=n0 bytes=0
+reg=f32_1 name=a1 elem=f32 count=1 align=16 kind=param owner=- bytes=4
+reg=f32_7 name=a2 elem=f32 count=7 align=32 kind=scratch owner=n1 bytes=28
+reg=f64_0 name=b0 elem=f64 count=0 align=8 kind=table owner=- bytes=0
+reg=f64_3 name=b1 elem=f64 count=3 align=8 kind=bank owner=- bytes=24
+reg=f64_1024 name=b2 elem=f64 count=1024 align=64 kind=const owner=- bytes=8192
+reg=i32_5 name=c0 elem=i32 count=5 align=4 kind=stage owner=- bytes=20
+reg=i32_64 name=c1 elem=i32 count=64 align=16 kind=table_stage owner=- bytes=256
+reg=i64_1 name=d0 elem=i64 count=1 align=8 kind=bank_stage owner=- bytes=8
+reg=i64_13 name=d1 elem=i64 count=13 align=8 kind=ring owner=- bytes=104
+reg=i16_1 name=e0 elem=i16 count=1 align=2 kind=event_stage owner=- bytes=2
+reg=i16_257 name=e1 elem=i16 count=257 align=16 kind=stats owner=mix bytes=514
+iexpr=const0 vars=-
+iexpr=const_neg vars=-
+iexpr=var_i vars=i
+iexpr=add_ab vars=a,b
+iexpr=add_ba vars=b,a
+iexpr=add_aa vars=a
+iexpr=add_nest vars=x,y,z
+iexpr=add_rdup vars=k,j,m
+iexpr=add_rdup_mid vars=a,b
+iexpr=add_mulc_ab vars=a,b
+iexpr=add_mulc_aa vars=a
+iexpr=add_mulc_abc vars=a,b,c
+iexpr=add_clamp_ab vars=a,b
+iexpr=add_clamp_aa vars=a
+iexpr=add_clamp_abc vars=a,b,c
+iexpr=mulc_c vars=-
+iexpr=mulc_v vars=ch
+iexpr=mask_v vars=pos,off
+iexpr=clamp_v vars=idx
+iexpr=deep_dup vars=p,q
+iexpr=const_wrap vars=-
+step=frame node=n0 kind=frame ins=2 outs=2 body=2
+step=block0 node=n1 kind=block 0 ins=0 outs=0 body=0
+step=block1 node=n2 kind=block 1 ins=1 outs=0 body=1
+step=block16 node=n3 kind=block 16 ins=4 outs=0 body=1
+step=block256 node=n4 kind=block 256 ins=2 outs=0 body=0
+step=ctrl1 node=n5 kind=control 1 ins=0 outs=0 body=0
+step=ctrl32 node=n6 kind=control 32 ins=1 outs=0 body=1
+step=ctrl1024 node=n7 kind=control 1024 ins=0 outs=0 body=0
+step=event node=n8 kind=event ins=0 outs=0 body=2
+kmeta=k12 mf=64 ci=2 co=2 rates=2 ring=10 e=8 g=4 fused=1 ceil=512 steps=0
+kern=k0 name=k0 n=0 slab=- const=-
+kfind=k0 q=r0 lin=nil idx=nil
+kfind=k0 q=missing lin=nil idx=nil
+kern=k1 name=k1 n=1 slab=- const=only
+kfind=k1 q=only lin=only:4:c0 idx=only:4:c0
+kfind=k1 q=other lin=nil idx=nil
+kern=k11 name=k11 n=11 slab=r1,r2,r4,r5,r7,r8,r10 const=r0,r3,r6,r9
+kfind=k11 q=r0 lin=r0:1:o0 idx=r0:1:o0
+kfind=k11 q=r5 lin=r5:6:o5 idx=r5:6:o5
+kfind=k11 q=r10 lin=r10:11:o10 idx=r10:11:o10
+kfind=k11 q=r11 lin=nil idx=nil
+kern=k12 name=k12 n=12 slab=dup,r1,r2,r4,r5,r7,r8,r10,dup const=r3,r6,r9
+kfind=k12 q=dup lin=dup:10:first idx=dup:10:first
+kfind=k12 q=dup_cat lin=dup:10:first idx=dup:10:first
+kfind=k12 q=r1 lin=r1:2:o1 idx=r1:2:o1
+kfind=k12 q=r10 lin=r10:11:o10 idx=r10:11:o10
+kfind=k12 q=r11 lin=nil idx=nil
+kfind=k12 q=missing lin=nil idx=nil
+kern=k13 name=k13 n=13 slab=dup,r1,r2,r4,r5,r7,r8,r10,r11,dup const=r3,r6,r9
+kfind=k13 q=dup lin=dup:10:first idx=dup:10:first
+kfind=k13 q=dup_cat lin=dup:10:first idx=dup:10:first
+kfind=k13 q=r1 lin=r1:2:o1 idx=r1:2:o1
+kfind=k13 q=r6 lin=r6:7:o6 idx=r6:7:o6
+kfind=k13 q=r11 lin=r11:12:o11 idx=r11:12:o11
+kfind=k13 q=missing lin=nil idx=nil
+kern=k14 name=k14 n=14 slab=dup,r1,r2,r4,mid,r7,r8,r11,dup const=r3,r6,r9,mid,r12
+kfind=k14 q=dup lin=dup:10:first idx=dup:10:first
+kfind=k14 q=mid lin=mid:22:mid1 idx=mid:22:mid1
+kfind=k14 q=r1 lin=r1:2:o1 idx=r1:2:o1
+kfind=k14 q=r6 lin=r6:7:o6 idx=r6:7:o6
+kfind=k14 q=r12 lin=r12:13:o12 idx=r12:13:o12
+kfind=k14 q=missing lin=nil idx=nil
+kern=kc name=kc n=2 slab=- const=c0,c1
+kfind=kc q=c0 lin=c0:1: idx=c0:1:
+kfind=kc q=c1 lin=c1:2: idx=c1:2:
+kfind=kc q=c2 lin=nil idx=nil
+kern=ks name=ks n=2 slab=s0,s1 const=-
+kfind=ks q=s0 lin=s0:3:a idx=s0:3:a
+kfind=ks q=s1 lin=s1:4:b idx=s1:4:b
+kfind=ks q=s2 lin=nil idx=nil
+neq=same_obj eq=1
+neq=built eq=1
+neq=empty eq=1
+neq=prefix eq=0
+neq=last_byte eq=0
+neq=case eq=0
+nmem=empty has=0
+nmem=single_hit has=1
+nmem=single_miss has=0
+nmem=first has=1
+nmem=mid has=1
+nmem=last has=1
+nmem=miss has=0
+ewalk=leaf_f32 ord=- any=0 all=1
+ewalk=leaf_hit ord=- any=0 all=1
+ewalk=un_miss ord=a any=0 all=0
+ewalk=un_hit ord=hit any=1 all=1
+ewalk=bin_ff ord=a,b any=0 all=0
+ewalk=bin_tf ord=hit,b any=1 all=0
+ewalk=bin_ft ord=a,hit any=1 all=0
+ewalk=bin_tt ord=hit,hit any=1 all=1
+ewalk=tri_fff ord=a,b,c any=0 all=0
+ewalk=tri_ftf ord=a,hit,c any=1 all=0
+ewalk=tri_fft ord=a,b,hit any=1 all=0
+ewalk=tri_ttt ord=hit,hit,hit any=1 all=1
+swalk=let trace=E:a;
+swalk=set trace=E:b;
+swalk=store trace=E:c;
+swalk=if trace=E:a;B:1;B:2;
+swalk=for trace=B:2;
+swalk=loopexit trace=E:b;B:1;
+swalk=out trace=E:c;
+swalk=delay trace=E:a;
+complete

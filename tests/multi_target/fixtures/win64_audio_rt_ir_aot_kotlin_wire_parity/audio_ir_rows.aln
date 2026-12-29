@@ -1,0 +1,334 @@
+(import audio_rt.ir :as ir)
+(import observe :as obs)
+(import str :as s)
+
+;; Format an optional Elem as its spelling or "nil".
+(def- opt-elem-name ((oe (? ir/Elem))) -> str
+  (if-some (e oe) (ir/elem-name e) "nil"))
+
+;; Format an optional Region as name:count:owner or "nil".
+(def- opt-region-tag ((or_ (? ir/Region))) -> str
+  (if-some (r or_)
+    (cat (ir/region-name r) ":" (str (ir/region-count r)) ":" (ir/region-owner r))
+    "nil"))
+
+;; Collect region names in order.
+(def- region-names ((rs (list ir/Region))) -> (list str)
+  (if (null rs) nil (cons (ir/region-name (car rs)) (region-names (cdr rs)))))
+
+;; Emit one row for a value type covering all type queries.
+(def- emit-ty ((ty ir/Ty)) -> i64 !io
+  (let ((line (cat "ty=" (ir/ty-name ty)
+                   " lanes=" (str (ir/ty-lanes ty))
+                   " flt=" (obs/flag (ir/ty-float-p ty))
+                   " int=" (obs/flag (ir/ty-int-p ty))
+                   " msk=" (obs/flag (ir/ty-mask-p ty))
+                   " vec=" (obs/flag (ir/ty-vector-p ty))
+                   " vreg=" (obs/flag (ir/ty-vreg-p ty))
+                   " scalar=" (ir/ty-name (ir/ty-scalar ty))
+                   " ebytes=" (str (ir/ty-elem-bytes ty))
+                   " elem=" (opt-elem-name (ir/elem-of-ty ty)))))
+    (progn (print line) 0)))
+
+;; Emit rows for all 12 Ty constructors.
+(def- emit-tys ((xs (list ir/Ty))) -> i64 !io
+  (if (null xs) 0 (progn (emit-ty (car xs)) (emit-tys (cdr xs)))))
+
+;; Emit one row for a region element type.
+(def- emit-elem ((e ir/Elem)) -> i64 !io
+  (progn (print (cat "elem=" (ir/elem-name e) " bytes=" (str (ir/elem-bytes e)))) 0))
+
+;; Emit rows for all 5 Elem constructors.
+(def- emit-elems ((xs (list ir/Elem))) -> i64 !io
+  (if (null xs) 0 (progn (emit-elem (car xs)) (emit-elems (cdr xs)))))
+
+;; Emit one row for a region kind.
+(def- emit-rkind ((k ir/RKind)) -> i64 !io
+  (progn (print (cat "rkind=" (ir/rkind-name k)
+                     " const=" (obs/flag (ir/rkind-const-p k))
+                     " owned=" (obs/flag (ir/rkind-node-owned-p k))))
+         0))
+
+;; Emit rows for all 14 RKind constructors.
+(def- emit-rkinds ((xs (list ir/RKind))) -> i64 !io
+  (if (null xs) 0 (progn (emit-rkind (car xs)) (emit-rkinds (cdr xs)))))
+
+;; Emit one region row exercising every Region accessor and region-bytes.
+(def- emit-region ((tag str) (r ir/Region)) -> i64 !io
+  (progn (print (cat "reg=" tag
+                     " name=" (ir/region-name r)
+                     " elem=" (ir/elem-name (ir/region-elem r))
+                     " count=" (str (ir/region-count r))
+                     " align=" (str (ir/region-align r))
+                     " kind=" (ir/rkind-name (ir/region-kind r))
+                     " owner=" (if (equal (ir/region-owner r) "") "-" (ir/region-owner r))
+                     " bytes=" (str (ir/region-bytes r))))
+         0))
+
+;; Emit region-bytes rows covering all element widths and boundary counts.
+(def- emit-regions () -> i64 !io
+  (progn
+    (emit-region "f32_0" (ir/make-region "a0" (ir/EF32) 0 16 (ir/KState) "n0"))
+    (emit-region "f32_1" (ir/make-region "a1" (ir/EF32) 1 16 (ir/KParam) ""))
+    (emit-region "f32_7" (ir/make-region "a2" (ir/EF32) 7 32 (ir/KScratch) "n1"))
+    (emit-region "f64_0" (ir/make-region "b0" (ir/EF64) 0 8 (ir/KTable) ""))
+    (emit-region "f64_3" (ir/make-region "b1" (ir/EF64) 3 8 (ir/KBank) ""))
+    (emit-region "f64_1024" (ir/make-region "b2" (ir/EF64) 1024 64 (ir/KConst) ""))
+    (emit-region "i32_5" (ir/make-region "c0" (ir/EI32) 5 4 (ir/KStage) ""))
+    (emit-region "i32_64" (ir/make-region "c1" (ir/EI32) 64 16 (ir/KTableStage) ""))
+    (emit-region "i64_1" (ir/make-region "d0" (ir/EI64) 1 8 (ir/KBankStage) ""))
+    (emit-region "i64_13" (ir/make-region "d1" (ir/EI64) 13 8 (ir/KRing) ""))
+    (emit-region "i16_1" (ir/make-region "e0" (ir/EI16) 1 2 (ir/KEventStage) ""))
+    (emit-region "i16_257" (ir/make-region "e1" (ir/EI16) 257 16 (ir/KStats) "mix"))
+    0))
+
+;; Emit one iexpr-vars row.
+(def- emit-iexpr ((tag str) (e ir/IExpr)) -> i64 !io
+  (progn (print (cat "iexpr=" tag " vars=" (obs/join-or-dash (ir/iexpr-vars e)))) 0))
+
+;; Emit iexpr-vars rows covering every IExpr constructor, order, and deduplication.
+(def- emit-iexprs () -> i64 !io
+  (progn
+    (emit-iexpr "const0" (ir/IConst 0))
+    (emit-iexpr "const_neg" (ir/IConst -42))
+    (emit-iexpr "var_i" (ir/IVar "i"))
+    (emit-iexpr "add_ab" (ir/IAdd (ir/IVar "a") (ir/IVar "b")))
+    (emit-iexpr "add_ba" (ir/IAdd (ir/IVar "b") (ir/IVar "a")))
+    (emit-iexpr "add_aa" (ir/IAdd (ir/IVar "a") (ir/IVar "a")))
+    (emit-iexpr "add_nest" (ir/IAdd (ir/IAdd (ir/IVar "x") (ir/IVar "y")) (ir/IAdd (ir/IVar "z") (ir/IVar "x"))))
+    (emit-iexpr "add_rdup" (ir/IAdd (ir/IVar "k") (ir/IAdd (ir/IVar "j") (ir/IAdd (ir/IVar "k") (ir/IVar "m")))))
+    (emit-iexpr "add_rdup_mid" (ir/IAdd (ir/IVar "a") (ir/IAdd (ir/IVar "b") (ir/IVar "b"))))
+    (emit-iexpr "add_mulc_ab" (ir/IAdd (ir/IVar "a") (ir/IMulc 2 (ir/IVar "b"))))
+    (emit-iexpr "add_mulc_aa" (ir/IAdd (ir/IVar "a") (ir/IMulc 2 (ir/IVar "a"))))
+    (emit-iexpr "add_mulc_abc" (ir/IAdd (ir/IVar "a") (ir/IMulc 2 (ir/IAdd (ir/IVar "b") (ir/IVar "c")))))
+    (emit-iexpr "add_clamp_ab" (ir/IAdd (ir/IVar "a") (ir/IClamp 0 10 (ir/IVar "b"))))
+    (emit-iexpr "add_clamp_aa" (ir/IAdd (ir/IVar "a") (ir/IClamp 0 10 (ir/IVar "a"))))
+    (emit-iexpr "add_clamp_abc" (ir/IAdd (ir/IVar "a") (ir/IClamp 0 10 (ir/IAdd (ir/IVar "b") (ir/IVar "c")))))
+    (emit-iexpr "mulc_c" (ir/IMulc 4 (ir/IConst 9)))
+    (emit-iexpr "mulc_v" (ir/IMulc -3 (ir/IVar "ch")))
+    (emit-iexpr "mask_v" (ir/IMask 63 (ir/IAdd (ir/IVar "pos") (ir/IVar "off"))))
+    (emit-iexpr "clamp_v" (ir/IClamp 0 127 (ir/IMask 255 (ir/IVar "idx"))))
+    (emit-iexpr "deep_dup" (ir/IClamp 1 9 (ir/IMulc 2 (ir/IAdd (ir/IVar "p") (ir/IMask 7 (ir/IAdd (ir/IVar "q") (ir/IVar "p")))))))
+    (emit-iexpr "const_wrap" (ir/IClamp 0 5 (ir/IMask 7 (ir/IMulc 3 (ir/IAdd (ir/IConst 1) (ir/IConst 2))))))
+    0))
+
+;; Emit one Step row covering StepKind spelling and Step accessors.
+(def- emit-step ((tag str) (st ir/Step)) -> i64 !io
+  (progn (print (cat "step=" tag
+                     " node=" (ir/step-node st)
+                     " kind=" (ir/stepkind-name (ir/step-kind st))
+                     " ins=" (str (ir/step-ins st))
+                     " outs=" (str (ir/step-outs st))
+                     " body=" (str (len (ir/step-body st)))))
+         0))
+
+;; Emit step rows covering all 4 StepKind variants.
+(def- emit-steps () -> i64 !io
+  (let ((body1 (list (ir/SOut 0 (ir/XIn 0))))
+        (body2 (list (ir/SLet "t" (ir/TF32) (ir/XIn 0)) (ir/SOut 0 (ir/XVar "t")))))
+    (progn
+      (emit-step "frame" (ir/make-step "n0" (ir/SKFrame) 2 2 body2))
+      (emit-step "block0" (ir/make-step "n1" (ir/SKBlock 0) 0 0 nil))
+      (emit-step "block1" (ir/make-step "n2" (ir/SKBlock 1) 1 0 body1))
+      (emit-step "block16" (ir/make-step "n3" (ir/SKBlock 16) 4 0 body1))
+      (emit-step "block256" (ir/make-step "n4" (ir/SKBlock 256) 2 0 nil))
+      (emit-step "ctrl1" (ir/make-step "n5" (ir/SKControl 1) 0 0 nil))
+      (emit-step "ctrl32" (ir/make-step "n6" (ir/SKControl 32) 1 0 body1))
+      (emit-step "ctrl1024" (ir/make-step "n7" (ir/SKControl 1024) 0 0 nil))
+      (emit-step "event" (ir/make-step "n8" (ir/SKEvent) 0 0 body2))
+      0)))
+
+;; Build a Kernel with the given name and region list.
+(def- mk-kernel ((name str) (rs (list ir/Region))) -> ir/Kernel
+  (ir/make-kernel name 64 2 2 (list 44100 48000) 10 8 4 t 512 rs nil))
+
+;; Build n sequential regions named r0..r{n-1}.
+(def- seq-regions ((i i64) (n i64) (acc (list ir/Region))) -> (list ir/Region)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((m (fx- i (fx* (fx/ i 3) 3)))
+           (rk
+             (cond
+               ((fx= m 0) (ir/KConst))
+               ((fx= m 1) (ir/KState))
+               (t (ir/KScratch)))))
+      (seq-regions (fx+ i 1) n
+        (cons (ir/make-region (cat "r" (str i)) (ir/EF32) (fx+ i 1) 16 rk (cat "o" (str i))) acc)))))
+
+;; Pair each query string with itself as its printed label.
+(def- qplain ((qs (list str))) -> (list (pair str str))
+  (if (null qs) nil (cons (cons (car qs) (car qs)) (qplain (cdr qs)))))
+
+;; Emit a kernel summary including slab/const partition and region lookups.
+(def- emit-kernel-case ((tag str) (k ir/Kernel) (queries (list (pair str str)))) -> i64 !io
+  (let* ((idx (ir/kernel-region-index k))
+         (slab (obs/join-or-dash (region-names (ir/kernel-slab-regions k))))
+         (consts (obs/join-or-dash (region-names (ir/kernel-const-regions k)))))
+    (progn
+      (print (cat "kern=" tag
+                  " name=" (ir/kernel-name k)
+                  " n=" (str (len (ir/kernel-regions k)))
+                  " slab=" slab
+                  " const=" consts))
+      (emit-kernel-queries tag k idx queries))))
+
+;; Emit paired kernel-find-region and region-index-find results for each (label . query).
+(def- emit-kernel-queries ((tag str) (k ir/Kernel) (idx ir/RegionIndex) (qs (list (pair str str)))) -> i64 !io
+  (if (null qs) 0
+    (let* ((item (car qs))
+           (lbl (car item))
+           (q (cdr item))
+           (lin (opt-region-tag (ir/kernel-find-region k q)))
+           (ix (opt-region-tag (ir/region-index-find idx q))))
+      (progn
+        (print (cat "kfind=" tag " q=" lbl " lin=" lin " idx=" ix))
+        (emit-kernel-queries tag k idx (cdr qs))))))
+
+;; Exercise kernel accessors and the 12/13 region-index boundary with duplicate names.
+(def- emit-kernels () -> i64 !io
+  (let* ((r0 (ir/make-region "dup" (ir/EF32) 10 16 (ir/KState) "first"))
+         (rdup-last (ir/make-region "dup" (ir/EF32) 99 16 (ir/KScratch) "second"))
+         (rdup-mid (ir/make-region "mid" (ir/EI32) 22 4 (ir/KParam) "mid1"))
+         (rdup-mid2 (ir/make-region "mid" (ir/EI32) 77 4 (ir/KConst) "mid2"))
+         (k0 (mk-kernel "k0" nil))
+         (k1 (mk-kernel "k1" (list (ir/make-region "only" (ir/EF64) 4 8 (ir/KConst) "c0"))))
+         (k11 (mk-kernel "k11" (seq-regions 0 11 nil)))
+         (k12 (mk-kernel "k12" (cons r0 (append (seq-regions 1 11 nil) (list rdup-last)))))
+         (k13 (mk-kernel "k13" (cons r0 (append (seq-regions 1 12 nil) (list rdup-last)))))
+         (k14 (mk-kernel "k14" (cons r0 (append (seq-regions 1 5 nil)
+                                  (cons rdup-mid (append (seq-regions 6 10 nil)
+                                    (cons rdup-mid2 (append (seq-regions 11 13 nil) (list rdup-last)))))))))
+         (kall-c (mk-kernel "kc" (list (ir/make-region "c0" (ir/EF32) 1 4 (ir/KConst) "")
+                                       (ir/make-region "c1" (ir/EF64) 2 8 (ir/KConst) ""))))
+         (kall-s (mk-kernel "ks" (list (ir/make-region "s0" (ir/EI16) 3 2 (ir/KState) "a")
+                                       (ir/make-region "s1" (ir/EI32) 4 4 (ir/KScratch) "b")))))
+    (progn
+      (print (cat "kmeta=" (ir/kernel-name k12)
+                  " mf=" (str (ir/kernel-max-frames k12))
+                  " ci=" (str (ir/kernel-chans-in k12))
+                  " co=" (str (ir/kernel-chans-out k12))
+                  " rates=" (str (len (ir/kernel-rates k12)))
+                  " ring=" (str (ir/kernel-ring-log2 k12))
+                  " e=" (str (ir/kernel-budget-e k12))
+                  " g=" (str (ir/kernel-group-g k12))
+                  " fused=" (obs/flag (ir/kernel-fused k12))
+                  " ceil=" (str (ir/kernel-ceiling k12))
+                  " steps=" (str (len (ir/kernel-steps k12)))))
+      (emit-kernel-case "k0" k0 (qplain (list "r0" "missing")))
+      (emit-kernel-case "k1" k1 (qplain (list "only" "other")))
+      (emit-kernel-case "k11" k11 (qplain (list "r0" "r5" "r10" "r11")))
+      (emit-kernel-case "k12" k12 (cons (cons "dup" "dup")
+                                    (cons (cons "dup_cat" (cat "d" "up"))
+                                      (qplain (list "r1" "r10" "r11" "missing")))))
+      (emit-kernel-case "k13" k13 (cons (cons "dup" "dup")
+                                    (cons (cons "dup_cat" (cat "d" "up"))
+                                      (qplain (list "r1" "r6" "r11" "missing")))))
+      (emit-kernel-case "k14" k14 (qplain (list "dup" "mid" "r1" "r6" "r12" "missing")))
+      (emit-kernel-case "kc" kall-c (qplain (list "c0" "c1" "c2")))
+      (emit-kernel-case "ks" kall-s (qplain (list "s0" "s1" "s2")))
+      0)))
+
+;; Emit name-equal-p and name-member-p rows.
+(def- emit-names () -> i64 !io
+  (let ((same "alpha")
+        (built (cat "al" "pha"))
+        (names (list "first" "mid" "last")))
+    (progn
+      (print (cat "neq=same_obj eq=" (obs/flag (ir/name-equal-p same same))))
+      (print (cat "neq=built eq=" (obs/flag (ir/name-equal-p same built))))
+      (print (cat "neq=empty eq=" (obs/flag (ir/name-equal-p "" (cat "" "")))))
+      (print (cat "neq=prefix eq=" (obs/flag (ir/name-equal-p "alp" "alpha"))))
+      (print (cat "neq=last_byte eq=" (obs/flag (ir/name-equal-p "alpha" "alphb"))))
+      (print (cat "neq=case eq=" (obs/flag (ir/name-equal-p "Alpha" "alpha"))))
+      (print (cat "nmem=empty has=" (obs/flag (ir/name-member-p "first" nil))))
+      (print (cat "nmem=single_hit has=" (obs/flag (ir/name-member-p "x" (list "x")))))
+      (print (cat "nmem=single_miss has=" (obs/flag (ir/name-member-p "y" (list "x")))))
+      (print (cat "nmem=first has=" (obs/flag (ir/name-member-p "first" names))))
+      (print (cat "nmem=mid has=" (obs/flag (ir/name-member-p (cat "m" "id") names))))
+      (print (cat "nmem=last has=" (obs/flag (ir/name-member-p "last" names))))
+      (print (cat "nmem=miss has=" (obs/flag (ir/name-member-p "none" names))))
+      0)))
+
+;; Render a leaf tag for traversal macro tests.
+(def- expr-tag ((e ir/Expr)) -> str
+  (match e
+    ((ir/XVar n) n)
+    ((ir/XF32 b) (cat "f" (str b)))
+    ((ir/XInt _ v) (cat "i" (str v)))
+    (_ "x")))
+
+;; True when e is the sentinel variable "hit".
+(def- is-hit-p ((e ir/Expr)) -> bool
+  (match e ((ir/XVar n) (equal n "hit")) (_ nil)))
+
+;; Emit one fold-sub / any-sub-p / all-sub-p row.
+(def- emit-expr-walk ((tag str) (e ir/Expr)) -> i64 !io
+  (let* ((acc "")
+         (ord (ir/fold-sub (x acc) e (if (equal acc "") (expr-tag x) (cat acc "," (expr-tag x)))))
+         (anyh (ir/any-sub-p x e (is-hit-p x)))
+         (allh (ir/all-sub-p x e (is-hit-p x))))
+    (progn
+      (print (cat "ewalk=" tag
+                  " ord=" (if (equal ord "") "-" ord)
+                  " any=" (obs/flag anyh)
+                  " all=" (obs/flag allh)))
+      0)))
+
+;; Emit one fold-stmt row capturing accumulator threading order.
+(def- emit-stmt-walk ((tag str) (st ir/Stmt)) -> i64 !io
+  (let* ((acc "")
+         (out (ir/fold-stmt st acc e
+                (cat acc "E:" (expr-tag e) ";")
+                b
+                (cat acc "B:" (str (len b)) ";"))))
+    (progn (print (cat "swalk=" tag " trace=" out)) 0)))
+
+;; Exercise all four exported traversal macros across arities and statement forms.
+(def- emit-macros () -> i64 !io
+  (let ((va (ir/XVar "a"))
+        (vb (ir/XVar "b"))
+        (vc (ir/XVar "c"))
+        (vh (ir/XVar "hit"))
+        (s1 (list (ir/SOut 0 (ir/XVar "a"))))
+        (s2 (list (ir/SOut 0 (ir/XVar "a")) (ir/SOut 1 (ir/XVar "b")))))
+    (progn
+      (emit-expr-walk "leaf_f32" (ir/XF32 10))
+      (emit-expr-walk "leaf_hit" vh)
+      (emit-expr-walk "un_miss" (ir/XFUn (ir/FNeg) (ir/TF32) va))
+      (emit-expr-walk "un_hit" (ir/XIUn (ir/INot) (ir/TI32) vh))
+      (emit-expr-walk "bin_ff" (ir/XFBin (ir/FAdd) (ir/TF32) va vb))
+      (emit-expr-walk "bin_tf" (ir/XIBin (ir/IAddW) (ir/TI32) vh vb))
+      (emit-expr-walk "bin_ft" (ir/XGuard (ir/TF32) va vh))
+      (emit-expr-walk "bin_tt" (ir/XInsert (ir/TF32x4) 1 vh vh))
+      (emit-expr-walk "tri_fff" (ir/XFma (ir/TF32) va vb vc))
+      (emit-expr-walk "tri_ftf" (ir/XSelect (ir/TF32) va vh vc))
+      (emit-expr-walk "tri_fft" (ir/XFma (ir/TF32) va vb vh))
+      (emit-expr-walk "tri_ttt" (ir/XSelect (ir/TF32) vh vh vh))
+      (emit-stmt-walk "let" (ir/SLet "t" (ir/TF32) va))
+      (emit-stmt-walk "set" (ir/SSet "t" vb))
+      (emit-stmt-walk "store" (ir/SStore (ir/TF32) "r" (ir/IConst 0) vc))
+      (emit-stmt-walk "if" (ir/SIf va s1 s2))
+      (emit-stmt-walk "for" (ir/SFor "i" 4 s2))
+      (emit-stmt-walk "loopexit" (ir/SLoopExit "i" 8 vb s1))
+      (emit-stmt-walk "out" (ir/SOut 0 vc))
+      (emit-stmt-walk "delay" (ir/SDelayWrite "dl" va))
+      0)))
+
+;; Entry point printing all deterministic audio_rt.ir observation rows.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit-tys (list (ir/TF32) (ir/TF64) (ir/TI32) (ir/TI64) (ir/TMask)
+                    (ir/TF32x4) (ir/TF64x2) (ir/TI32x4) (ir/TI16x8)
+                    (ir/TMask4) (ir/TMask2) (ir/TMask8)))
+    (emit-elems (list (ir/EF32) (ir/EF64) (ir/EI32) (ir/EI64) (ir/EI16)))
+    (emit-rkinds (list (ir/KState) (ir/KParam) (ir/KTable) (ir/KBank) (ir/KStage)
+                       (ir/KTableStage) (ir/KBankStage) (ir/KScratch) (ir/KEventStage)
+                       (ir/KIo) (ir/KRing) (ir/KMailbox) (ir/KStats) (ir/KConst)))
+    (emit-regions)
+    (emit-iexprs)
+    (emit-steps)
+    (emit-kernels)
+    (emit-names)
+    (emit-macros)
+    (print "complete")
+    0))
