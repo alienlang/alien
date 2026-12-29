@@ -22,6 +22,54 @@
   (cat "(extern-c sink ((p (ptr i64 mut))) -> i64 \"sink\")\n(extern-c sinkt ((p (ptr c-ptr))) -> i64 \"sinkt\")\n"
        "(struct-layout Node (v i64) (next (ptr Node mut)))\n(def- keep ((p (ptr u8 mut))) -> (ptr u8 mut) (return p))\n"))
 
+;; Struct with one field of each address type, and a C function that takes a table of addresses.
+(def- fr-addr-decls () -> str
+  "(struct-layout Adr (h c-ptr) (n (ptr Adr mut)) (b (ptr u8 mut)) (cb (c-fn ((x i64)) -> i64)))\n(extern-c sinkp ((p (ptr c-ptr))) -> i64 \"sinkp\")\n")
+
+;; `(name body)` of leaves that convert between `c-ptr` and an integer in a binding, a spilled local or a typed struct field.
+(def- fr-cptr-accepts () -> list
+  '(("let i64 and u64 from a c-ptr parameter" "(def f ((h c-ptr)) -> i64 (let ((a i64 h) (b u64 h)) (return (+ a b))))")
+    ("let* i64 and u64 from c-ptr locals" "(def f ((h c-ptr)) -> i64 (let* ((q c-ptr h) (a i64 q) (b u64 q)) (return (+ a b))))")
+    ("let i64 from a c-ptr field" "(def f ((p (ptr Adr))) -> i64 (let ((a i64 (field-get Adr h p))) (return a)))")
+    ("spilled i64 locals from c-ptr" "(def f ((h c-ptr)) -> i64 (let ((a i64 h)) (let* ((b i64 h) (r i64 (+ (sink (slot-addr a)) (sink (slot-addr b))))) (set! a h) (return (+ r (+ a b))))))")
+    ("spilled c-ptr local from i64" "(def f ((n i64)) -> i64 (let ((h c-ptr (+ n 8))) (let* ((g c-ptr n) (r i64 (+ (sinkp (slot-addr h)) (sinkp (slot-addr g)))) (a i64 h)) (set! h (+ n 1)) (return (+ r (+ a (sinkp (slot-addr h))))))))")
+    ("c-ptr field of a (ptr Struct mut) from i64" "(def f ((p (ptr Adr mut)) (n i64)) -> i64 (field-put! Adr h p n) (field-put! Adr h p 1 (+ n 1)) (return 0))")
+    ("c-ptr field of a (stack-ptr Struct mut) from i64" "(def f ((n i64)) -> i64 (alloca-fixed p Adr (let ((q (stack-ptr Adr mut) p)) (field-put! Adr h p n) (field-put! Adr h q (+ n 1)) (let ((a i64 (field-get Adr h q))) (return a)))))")
+    ("zero in every address field" "(def f ((p (ptr Adr mut))) -> i64 (field-put! Adr h p 0) (field-put! Adr n p 0) (field-put! Adr b p 0) (field-put! Adr cb p 0) (return 0))")))
+
+;; `(name needle body)` of conversions that stay refused: other pointer types are no integers, and a stack address stays in its frame.
+(def- fr-cptr-rejects () -> list
+  (let ((no-int "type mismatch: expected i64") (no-ptr "type mismatch: expected (ptr") (esc "stack-ptr cannot escape"))
+    (list
+      (list "let i64 from (ptr Struct)" no-int "(def f ((p (ptr Adr))) -> i64 (let ((a i64 p)) (return a)))")
+      (list "let* u64 from (ptr u8 mut)" no-int "(def f ((p (ptr u8 mut))) -> i64 (let* ((a u64 p)) (return a)))")
+      (list "let i64 from a callback" no-int "(def f ((c (c-fn ((x i64)) -> i64))) -> i64 (let ((a i64 c)) (return a)))")
+      (list "spilled i64 from (ptr Struct)" "a pointer isn't a scalar" "(def f ((p (ptr Adr))) -> i64 (let ((a i64 p)) (return (sink (slot-addr a)))))")
+      (list "let (ptr u8) from i64" no-ptr "(def f ((n i64)) -> i64 (let ((p (ptr u8) n)) (return (ptr-load-u8 p 0))))")
+      (list "spilled (ptr u8) from i64" no-ptr "(def f ((n i64)) -> i64 (let ((p (ptr u8) n)) (return (sinkp (slot-addr p)))))")
+      (list "set! of a spilled (ptr u8) from i64" no-ptr "(def f ((q (ptr u8)) (n i64)) -> i64 (let ((p (ptr u8) q)) (set! p n) (return (sinkp (slot-addr p)))))")
+      (list "(ptr Struct) field from i64" no-ptr "(def f ((p (ptr Adr mut)) (n i64)) -> i64 (field-put! Adr n p n) (return 0))")
+      (list "(ptr Struct) field from a constant" no-ptr "(def f ((p (ptr Adr mut))) -> i64 (field-put! Adr n p 8) (return 0))")
+      (list "(ptr u8) field from i64" no-ptr "(def f ((p (ptr Adr mut)) (n i64)) -> i64 (field-put! Adr b p n) (return 0))")
+      (list "callback field from i64" "type mismatch: expected (c-fn" "(def f ((p (ptr Adr mut)) (n i64)) -> i64 (field-put! Adr cb p n) (return 0))")
+      (list "(ptr Struct) field of a stack struct from i64" no-ptr "(def f ((n i64)) -> i64 (alloca-fixed p Adr (field-put! Adr n p n) (return 0)))")
+      (list "callback field of a stack struct from i64" "type mismatch: expected (c-fn" "(def f ((n i64)) -> i64 (alloca-fixed p Adr (field-put! Adr cb p n) (return 0)))")
+      (list "let i64 from a stack address" esc "(def f () -> i64 (alloca-fixed b (array i64 2) (let ((a i64 b)) (return a))))")
+      (list "let c-ptr from a stack address" esc "(def f () -> i64 (alloca-fixed b (array i64 2) (let ((a c-ptr b)) (return a))))")
+      (list "let i64 from a slot address" esc "(def f ((n i64)) -> i64 (let ((x i64 n)) (let ((a i64 (slot-addr x))) (return a))))")
+      (list "c-ptr field from a stack address" esc "(def f ((p (ptr Adr mut))) -> i64 (alloca-fixed b (array i64 2) (field-put! Adr h p b) (return 0)))")
+      (list "c-ptr field from a slot address" esc "(def f ((p (ptr Adr mut)) (n i64)) -> i64 (let ((x i64 n)) (field-put! Adr h p (slot-addr x)) (return x)))")
+      (list "c-ptr field from a :borrowed c-ptr" esc "(def f ((p (ptr Adr mut)) (h c-ptr :borrowed)) -> i64 (field-put! Adr h p h) (return 0))")
+      (list "spilled c-ptr from a stack address" esc "(def f () -> i64 (alloca-fixed b (array i64 2) (let ((a c-ptr b)) (return (sinkp (slot-addr a))))))")
+      (list "set! of a spilled c-ptr from a stack address" esc "(def f ((h c-ptr)) -> i64 (alloca-fixed b (array i64 2) (let ((a c-ptr h)) (set! a b) (return (sinkp (slot-addr a))))))"))))
+
+;; Rows for every target of `(name body)` or `(name needle body)`, with the declarations above.
+(def- fr-addr-rows ((rows list)) -> list
+  (if (null rows) nil
+    (let* ((r (car rows)) (tl (cdr r)))
+      (cons (append (list (car r) (fr-all-targets) nil) (if (null (cdr tl)) (list (cat (fr-addr-decls) (car tl))) (list (car tl) (cat (fr-addr-decls) (nth 1 tl)))))
+            (fr-addr-rows (cdr rows))))))
+
 ;; Strings `(g i)` up to `(g (- n 1))`, separated by spaces.
 (def- fr-join ((g any) (i i64) (n i64) (acc str)) -> str (if (fx>= i n) acc (fr-join g (fx+ i 1) n (cat acc " " (funcall g i)))))
 
@@ -54,7 +102,7 @@
 ;; `(name targets flags source)`: programs that must compile and verify.
 (def- fr-accept-rows () -> list
   (let ((nat (fr-native)) (all (fr-all-targets)) (fp '("--allow-fp-simd")))
-    (list
+    (append (fr-addr-rows (fr-cptr-accepts)) (list
       (list "unrolled loop allocates once" all nil
         "(def f () -> i64 (let* ((i i64 0) (s i64 0)) (while (< i 8) (alloca-fixed buf (array u8 16384) (ptr-put-u8! buf 3 (bit-and i 255)) (set! s (+ s (ptr-load-u8 buf 3)))) (set! i (+ i 1))) (return s)))")
       (list "address from a leaf after another leaf used the buffer" all nil
@@ -129,13 +177,13 @@
       (list "local-buf through a :borrowed callback" all nil
         "(def f ((g (c-fn ((p (ptr u8 mut) :borrowed)) -> i64))) -> i64 (local-buf b 16) (slice-sub s b 0 16) (return (call-fn-ptr g s)))")
       (list "parameter slice through a local leaf to a callback" all nil
-        "(def- w ((c (c-fn ((s (slice u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (return (call-fn-ptr c s)))\n(def f ((c (c-fn ((s (slice u8 mut))) -> i64)) (q (slice u8 mut))) -> i64 (return (call-leaf w c q)))"))))
+        "(def- w ((c (c-fn ((s (slice u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (return (call-fn-ptr c s)))\n(def f ((c (c-fn ((s (slice u8 mut))) -> i64)) (q (slice u8 mut))) -> i64 (return (call-leaf w c q)))")))))
 
 ;; `(name targets flags needle source)`: programs the compiler must refuse with `needle`.
 (def- fr-reject-rows () -> list
   (let* ((all (fr-all-targets)) (nat (fr-native)) (fp '("--allow-fp-simd")) (nb "local-buf cannot be passed to non-:borrowed call-fn-ptr") (through "reaches a non-:borrowed call-fn-ptr parameter")
          (w "(def- w ((c (c-fn ((s (slice u8 mut))) -> i64)) (s (slice u8 mut))) -> i64 (return (call-fn-ptr c s)))\n"))
-    (list
+    (append (fr-addr-rows (fr-cptr-rejects)) (list
       (list "slice-sub of local-buf kept by a callback" all nil nb "(def f () -> (ptr u8 mut) (local-buf b 16) (slice-sub s b 0 16) (return (call-fn-ptr (leaf-addr keep) s)))")
       (list "nested slice-sub of local-buf kept by a callback" all nil nb "(def f () -> (ptr u8 mut) (local-buf b 16) (slice-sub s b 0 16) (slice-sub q s 4 8) (return (call-fn-ptr (leaf-addr keep) q)))")
       (list "slice-sub of local-buf in stack word 6" all nil "word index >= 6"
@@ -179,7 +227,7 @@
       (list "two pointers of unknown origin" all nil "mutable access"
         "(def f ((g (c-fn ((a (ptr Node mut)) (b (ptr Node mut))) -> i64)) (p (ptr Node mut)) (q (ptr Node mut))) -> i64 (return (call-fn-ptr g (field-get Node next p) (field-get Node next q))))")
       (list "reserved symbol prefix" all nil "invalid or reserved" "(extern-c a ((n i64)) -> i64 \"__alien_rt_evil\")\n(def f () -> i64 (return 0))")
-      (list "reserved verifier symbol prefix" all nil "invalid or reserved" "(extern-c a ((n i64)) -> i64 \"xrt_evil\")\n(def f () -> i64 (return 0))"))))
+      (list "reserved verifier symbol prefix" all nil "invalid or reserved" "(extern-c a ((n i64)) -> i64 \"xrt_evil\")\n(def f () -> i64 (return 0))")))))
 
 ;; Compile `src` for every target in `tgts` at each level in `opts`. A nil `needle` demands success.
 (def- fr-compile-loop ((dir str) (name str) (flags (list str)) needle (tgts (list str)) (opts (list str))) -> bool (!io !fs-ro !exec)
@@ -235,6 +283,7 @@
        "(def host_var ((tag i64) (y i64) (x f64)) -> i64 (if (= tag 1) (return (+ y 1000)) (return (+ (* y 10) (f64->i64 x)))))\n"
        "(def host_tbl ((tb (ptr Ent)) (n i64)) -> i64 (let* ((i i64 0) (s i64 0)) (while (< i n) (set! s (+ s (ptr-load-i64 (field-get Ent p tb i) 0))) (set! i (+ i 1))) (return s)))\n"
        "(def host_bump ((p (ptr i64 mut)) (d i64)) -> i64 (let ((v i64 (+ (ptr-load-i64 p 0) d))) (ptr-put-i64! p 0 v) (return v)))\n"
+       "(def host_bump_h ((p (ptr i64 mut)) (d i64)) -> i64 (let ((v i64 (+ (ptr-load-i64 p 0) d))) (ptr-put-i64! p 0 v) (return v)))\n"
        "(def host_c10 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (p (ptr u8)) (n i64) (q (ptr u8)) (w (ptr u32))) -> i64\n"
        "  (return (+ (+ (+ a b) (+ c (+ d (+ e (* g 10))))) (+ (* (ptr-load-u8 p n) 100) (+ (ptr-load-u8 q 1) (ptr-load-u32 w 1))))))\n"
        "(def host_c9 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (k i64) (p (ptr u8))) -> i64 (return (+ (+ (+ a b) (+ c d)) (+ (+ (+ e g) (+ h k)) (ptr-load-u8 p 0)))))\n"))
@@ -260,13 +309,15 @@
          ;; `msg` goes in the 9th integer argument, a stack word below `buf` in the same realigned frame.
          "(extern-c c9 ((a i64) (b i64) (c i64) (d i64) (e i64) (g i64) (h i64) (k i64) (p (ptr u8))) -> i64 \"host_c9\")\n"
          "(def aligned_const ((k i64)) -> i64 (alloca-fixed buf (array i64 8) :align 64 (ptr-put-i64! buf (bit-and k 7) 41) (let ((r i64 (c9 1 2 3 4 5 6 7 8 msg))) (return (+ r (ptr-load-i64 buf (bit-and k 7)))))))\n"
+         "(struct-layout Adr (h c-ptr) (n (ptr Adr mut)))\n(extern-c bump-h ((p (ptr c-ptr mut)) (d i64)) -> i64 \"host_bump_h\")\n"
+         "(def address_words ((h c-ptr) (n i64)) -> i64 (alloca-fixed p Adr (let* ((a i64 h) (g c-ptr (+ n 1)) (r i64 (bump-h (slot-addr g) 5))) (field-put! Adr n p 0) (field-put! Adr h p (+ a 2)) (set! g (+ r n)) (let ((b u64 (field-get Adr h p)) (c i64 g)) (return (+ (* a 10000) (+ (* b 100) c)))))))\n"
          "(def big_frame ((x i64)) -> i64 " (fr-big-body 64 (lambda ((e str)) -> str e)) ")\n"
          "(def fr_entry () -> i64\n"
          "  (if (!= (packed_value) 42) (return (linux-syscall @x 1)))\n  (if (!= (packed_mix 1000) 2315) (return (linux-syscall @x 2)))\n"
          "  (if (!= (variadic 7 3.0) 100701074) (return (linux-syscall @x 3)))\n  (if (!= (table_mix 1 10) 5012) (return (linux-syscall @x 4)))\n"
          "  (if (!= (spilled_slot 2 20) 2751) (return (linux-syscall @x 5)))\n  (if (!= (loop_alloca) 28) (return (linux-syscall @x 6)))\n"
          "  (if (!= (loop_shadow) 24) (return (linux-syscall @x 7)))\n  (if (!= (two_shapes (leaf-addr fill) (leaf-addr half)) 24) (return (linux-syscall @x 8)))\n  (if (!= (big_frame 0) 378) (return (linux-syscall @x 9)))\n"
-         "  (if (!= (const_words 2) 1010312107) (return (linux-syscall @x 10)))\n  (if (!= (aligned_const 13) 174) (return (linux-syscall @x 11)))\n"
+         "  (if (!= (const_words 2) 1010312107) (return (linux-syscall @x 10)))\n  (if (!= (aligned_const 13) 174) (return (linux-syscall @x 11)))\n  (if (!= (address_words 7 20) 70946) (return (linux-syscall @x 12)))\n"
          "  (return (linux-syscall @x 0)))\n")
     "@x" (str exit-nr)))
 
@@ -291,7 +342,7 @@
 
 (def- fr-live ((dir str)) -> bool (!io !fs !exec)
   (let* ((lld (sh/which "ld.lld")) (qemu (sh/find-qemu-aarch64)) (m (sys-exec '("uname" "-m") "")) (host (if (fx= (at m 0) 0) (s/trim (at m 1)) ""))
-         (names '("packed_value" "packed_mix" "variadic" "table_mix" "spilled_slot" "loop_alloca" "loop_shadow" "two_shapes" "big_frame" "const_words" "aligned_const")) (opts '("-O1" "-O2" "-Os")))
+         (names '("packed_value" "packed_mix" "variadic" "table_mix" "spilled_slot" "loop_alloca" "loop_shadow" "two_shapes" "big_frame" "const_words" "aligned_const" "address_words")) (opts '("-O1" "-O2" "-Os")))
     (write-file (cat dir "/callee.aln") (fr-live-callee))
     (write-file (cat dir "/caller-x86-64-linux.aln") (fr-calls (fr-live-src 60) names))
     (write-file (cat dir "/caller-aarch64-linux.aln") (fr-calls (fr-live-src 93) names))
