@@ -1,0 +1,163 @@
+;;; tests/web/slice_w_wasm_mods/sw_large_delta.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_large_delta
+  (import touch.bc_emit :as bc)
+  (import sjson :as j)
+  (import str :as s)
+  (import slice_w_wasm_mods.sw_counter_cmds :only (c-call c-stage run-shim))
+  (import slice_w_wasm_mods.sw_kit :only (IDLE INVALID OOM UNINIT chk chk-eq-i chk-eq-s chk-rej make-amev make-identity-amdp))
+  (import slice_w_wasm_mods.sw_wasm_tools :only (limit-memory))
+  (export exercise-large-delta)
+
+  ;; Compile AlienTouch source to AMBC bytes and write to tmp/<name>.ambc.
+  (def- emit-big ((tmp str) (name str) (src str)) -> str !fs
+    (match (bc/bc-compile-src src)
+      ((bc/BcErr code msg) (error (cat "bc-compile-src " name " (" (str code) "): " msg)))
+      ((bc/BcOk b) (progn (write-file (cat tmp "/" name ".ambc") b) b))))
+
+  ;; Flip one byte of a byte string at position p.
+  (def- flip-at ((b str) (p i64)) -> str
+    (cat (sub b 0 p) (bytes-byte (fxxor (byte b p) 1)) (sub b (fx+ p 1) (len b))))
+
+  ;; The committed epochs and turn state after a refused call must equal the ones
+  ;; before it. Each refusal below is followed by a state observation for this check.
+  (def- chk-state-kept ((st any) (pre any) (label str)) -> bool
+    (progn (chk-eq-i (j/jget-int st "ve" -1) (j/jget-int pre "ve" -2) (cat label " keeps view epoch"))
+           (chk-eq-i (j/jget-int st "fs" -1) (j/jget-int pre "fs" -2) (cat label " keeps frame number"))
+           (chk-eq-i (j/jget-int st "ce" -1) (j/jget-int pre "ce" -2) (cat label " keeps code epoch"))
+           (chk-eq-i (j/jget-int st "ts" -1) (j/jget-int pre "ts" -2) (cat label " keeps turn state"))))
+
+  ;; A 235 KiB base plus its patch through apply_delta on the dev feed tier must
+  ;; behave like a fresh load of that base; refusals must leave state untouched.
+  ;; The event capacity is read from the instance itself.
+  (def exercise-large-delta ((node-bin str) (tmp str) (wasm-path str) (counter str)) -> bool (!fs !exec)
+    (let* ((c-src (read-file "examples/touch/counter.aln"))
+           (big-src (s/replace-all (cat c-src "\n(def- pad () -> str \"" (s/repeat "x" 240000) "\")\n")
+                                    "(+ (State-count s) 1)"
+                                    "(+ (State-count s) (if (equal (pad) \"\") 0 1))"))
+           (big (emit-big tmp "counter-big" big-src))
+           (small-src (s/replace-all c-src "(+ (State-count s) 1)" "(+ (State-count s) 2)"))
+           (small (emit-big tmp "counter-two" small-src))
+           (patch (make-identity-amdp big nil))
+           (patch-bad (make-identity-amdp big t))
+           ;; A flip in the patch's base digest (bytes 8 to 40) fails only the base
+           ;; check; the target digest still names the rebuilt base. So does a flip of
+           ;; the last byte of the base's own digest: the body still rebuilds. The flip
+           ;; at byte 50 in patch-bad sits in the target digest (bytes 40 to 72), so
+           ;; only the target check catches that one. A flip in the base length field
+           ;; is refused by the header size check before any digest.
+           (patch-bad-base (flip-at patch 20))
+           (big-bad (flip-at big 10))
+           (big-bad-digest (flip-at big (fx- (len big) 1)))
+           (both (cat big patch)) (both-bad (cat big-bad patch)) (both-bad-p (cat big patch-bad))
+           (both-bad-b (cat big patch-bad-base)) (both-bad-d (cat big-bad-digest patch))
+           (ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+           (res-main (run-shim node-bin
+                   (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                         (c-call "init" (vec 0 0 2) nil) "{\"op\":\"state\"}"
+                         (c-stage 0 big) (c-call "load_bytecode" (vec (len big)) nil)
+                         (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+                         "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+                         (c-stage 1 both) (c-call "apply_delta" (vec (len big) (len patch)) nil) "{\"op\":\"state\"}"
+                         (c-call "hot_reload_live" (vec (len big) 0 3) nil)
+                         "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil) "{\"op\":\"state\"}"
+                         (c-call "destroy" (vec) nil) (c-call "init" (vec 0 0 2) nil)
+                         (c-stage 0 big) (c-call "load_bytecode" (vec (len big)) nil)
+                         (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+                         "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil) "{\"op\":\"state\"}")))
+           (cap (at (j/jget-vec (at res-main 2) "caps" (vec)) 1))
+           (tap-a (make-amev 2 (j/jget-int (at res-main 15) "ve" 0) (j/jget-int (at res-main 15) "fs" 0) 0 1
+                              (j/jget-int (at res-main 7) "tapId" 0) 1 0 (j/jget-int (at res-main 15) "ve" 0) ""))
+           (tap-b (make-amev 2 (j/jget-int (at res-main 24) "ve" 0) (j/jget-int (at res-main 24) "fs" 0) 0 1
+                              (j/jget-int (at res-main 22) "tapId" 0) 1 0 (j/jget-int (at res-main 24) "ve" 0) ""))
+           (ra (run-shim node-bin
+                   (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                         (c-call "init" (vec 0 0 2) nil)
+                         (c-stage 0 small) (c-call "load_bytecode" (vec (len small)) nil)
+                         (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+                         "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil) "{\"op\":\"state\"}"
+                         (c-stage 1 both) (c-call "apply_delta" (vec (len big) (len patch)) nil)
+                         (c-call "hot_reload_live" (vec (len big) 0 3) nil)
+                         "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil) "{\"op\":\"state\"}"
+                         (c-stage 1 tap-a) (c-call "step" (vec (len tap-a)) nil)
+                         "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}")))
+           (rb (run-shim node-bin
+                   (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                         (c-call "init" (vec 0 0 2) nil)
+                         (c-stage 0 big) (c-call "load_bytecode" (vec (len big)) nil)
+                         (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+                         "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil)
+                         (c-stage 1 tap-b) (c-call "step" (vec (len tap-b)) nil)
+                         "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}")))
+           (labels-a (str (j/jget-vec (at ra 17) "labels" (vec))))
+           (labels-b (str (j/jget-vec (at rb 10) "labels" (vec)))))
+      (chk (fx> (len big) 235520) "large base exceeds 230 KiB")
+      (chk (fx> (fx+ (len big) (len patch)) 235520) "large base plus patch exceeds 230 KiB")
+      (chk (fx<= (len big) 262144) "large base fits the bytecode buffer")
+      (chk (fx>= cap 524288) "event capacity holds at least 512 KiB")
+      (chk-eq-i (j/jget-int (at res-main 10) "rc" -1) 0 "large apply_delta succeeds")
+      (chk-eq-s (j/jget-str (j/jget-map (at res-main 11) "out" (map)) "borrowed" "") (s/bytes-to-hex big) "identity large delta rebuilds the base")
+      (chk (fx>= (j/jget-int (at res-main 12) "rc" -1) 0) "hot_reload_live of delta output starts a turn")
+      (chk-eq-i (j/jget-int (at ra 8) "ce" -1) 1 "small app starts at code epoch 1")
+      (chk-eq-i (j/jget-int (at ra 14) "ce" -1) 2 "rebuilt base installs at code epoch 2")
+      (chk-eq-i (j/jget-int (at ra 14) "ve" -1) (j/jget-int (at ra 8) "ve" -2) "reload keeps view epoch")
+      (chk-eq-i (j/jget-int (at ra 14) "fs" -1) (fx+ (j/jget-int (at ra 8) "fs" -2) 1) "reload moves frame number by one")
+      (chk-eq-s labels-a labels-b "tap labels match between delta live reload and fresh load")
+      (chk (s/contains labels-a "Count: 1") "tap increments the large app")
+      (let* ((rej (run-shim node-bin
+                    (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                          (c-call "init" (vec 0 0 2) nil)
+                          (c-stage 0 counter) (c-call "load_bytecode" (vec (len counter)) nil)
+                          (c-stage 1 ev-vp) (c-call "step" (vec (len ev-vp)) nil)
+                          "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":0}" (c-call "commit" (vec "$TOK") nil) "{\"op\":\"state\"}"
+                          (c-stage 1 both) (c-call "apply_delta" (vec (len big) (len patch)) nil)
+                          (c-stage 1 (s/repeat (bytes-byte 0) cap))
+                          (c-call "apply_delta" (vec "$CAP1" 1) t) "{\"op\":\"state\"}"
+                          (c-call "apply_delta" (vec (fx- cap 84) 84) t) "{\"op\":\"state\"}"
+                          (c-call "apply_delta" (vec 4294967295 1) t) "{\"op\":\"state\"}"
+                          (c-call "apply_delta" (vec 1 4294967295) t) "{\"op\":\"state\"}"
+                          (c-call "apply_delta" (vec 4294967295 4294967295) t) "{\"op\":\"state\"}"
+                          (c-stage 1 both-bad) (c-call "apply_delta" (vec (len big) (len patch)) t) "{\"op\":\"state\"}"
+                          (c-stage 1 both-bad-p) (c-call "apply_delta" (vec (len big) (len patch)) t) "{\"op\":\"state\"}"
+                          (c-stage 1 both-bad-b) (c-call "apply_delta" (vec (len big) (len patch)) t) "{\"op\":\"state\"}"
+                          (c-stage 1 both-bad-d) (c-call "apply_delta" (vec (len big) (len patch)) t) "{\"op\":\"state\"}"
+                          (c-stage 1 both) (c-call "apply_delta" (vec (len big) (len patch)) nil) "{\"op\":\"state\"}")))
+                         (pre (at rej 8)))
+        ;; The over-limit probe runs first, while the output record still shows the fill
+        ;; success, so a refusal keeps it and a run let in would disturb it. The exact-limit
+        ;; run then proves the other direction: admitted, it fails in the engine and
+        ;; disturbs the record a refusal would keep. That tells the two paths apart where
+        ;; the return code alone cannot: both are negative.
+        (chk-rej (at rej 12) (INVALID) "over-limit delta by one")
+        (chk-state-kept (at rej 13) pre "over-limit refusal")
+        (chk (fx< (j/jget-int (at rej 14) "rc" 0) 0) "exact-limit delta is refused by the engine")
+        (chk (not (j/jget-bool (at rej 14) "same" t)) "exact-limit run disturbs the output record")
+        (chk-state-kept (at rej 15) pre "exact-limit refusal")
+        (chk-rej (at rej 16) (INVALID) "u32-max base length")
+        (chk-state-kept (at rej 17) pre "u32-max base refusal")
+        (chk-rej (at rej 18) (INVALID) "u32-max patch length")
+        (chk-state-kept (at rej 19) pre "u32-max patch refusal")
+        (chk-rej (at rej 20) (INVALID) "u32-max lengths sum")
+        (chk-state-kept (at rej 21) pre "u32-max sum refusal")
+        (chk-eq-i (j/jget-int (at rej 23) "rc" 0) -22 "damaged base refused")
+        (chk-state-kept (at rej 24) pre "damaged base refusal")
+        (chk-eq-i (j/jget-int (at rej 26) "rc" 0) -22 "damaged patch target digest refused")
+        (chk-state-kept (at rej 27) pre "damaged patch refusal")
+        (chk-eq-i (j/jget-int (at rej 29) "rc" 0) -22 "damaged patch base digest refused")
+        (chk-state-kept (at rej 30) pre "damaged digest refusal")
+        (chk-eq-i (j/jget-int (at rej 32) "rc" 0) -22 "damaged base digest refused")
+        (chk-state-kept (at rej 33) pre "damaged base digest refusal")
+        (chk-eq-i (j/jget-int (at rej 35) "rc" -1) 0 "valid large delta still works after refusals")
+        (chk-eq-s (j/jget-str (j/jget-map (at rej 36) "out" (map)) "borrowed" "") (s/bytes-to-hex big) "state rebuilds after refusals"))
+      (let* ((lim-p (cat tmp "/lim_large.wasm"))
+             (_ (write-file lim-p (limit-memory (read-file wasm-path) 100)))
+             (oomr (run-shim node-bin
+                    (list (cat "{\"op\":\"inst\",\"path\":" (j/encode lim-p) "}")
+                          (c-call "init" (vec 0 0 2) t) "{\"op\":\"state\"}"))))
+        (chk-eq-i (j/jget-int (at oomr 1) "rc" 0) (OOM) "feed tier over page cap -> OOM")
+        (chk-eq-i (j/jget-int (at oomr 2) "ts" -1) (UNINIT) "failed grow stays UNINIT")
+        (chk-eq-i (j/jget-int (at oomr 2) "ve" -1) 0 "failed grow keeps view epoch")
+        (chk-eq-i (j/jget-int (at oomr 2) "fs" -1) 0 "failed grow keeps frame number")
+        (chk-eq-i (j/jget-int (at oomr 2) "ce" -1) 0 "failed grow keeps code epoch"))
+      t))
+)
