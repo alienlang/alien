@@ -2131,8 +2131,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   exports automatically. `--no-shake` disables shaking on both native and Wasm32 (retaining unreachable
   imported `mod/fn` exports for direct `--call mod/fn` invocation and unshaken closure audits such as
   `examples/alien_os/hal/build_hal.aln`, whose `[SIZE]` lines therefore report unshaken closure sizes
-  rather than shipped tree-shaken sizes). Dropped user definitions are still validated (name/arity, static
-  types, `--strict-types`), so shaking never hides compile errors.
+  rather than shipped tree-shaken sizes). An explicit `(export ...)` list still drops unexported definitions in
+  every mode, `--no-shake` included, for executables and `--lib` objects alike. Dropped user definitions are
+  still validated (name/arity, static types, `--strict-types`), so shaking never hides compile errors.
 - **`--caps <list>`:** Restrict static capabilities: `none`, `all`, or a comma list of `io`, `fs-ro`, `fs-rw`, `fs`, `net`, `exec`, `actors`, `jit`, `try`, `ffi`, `trace` (unknown names are an error). Raw `c-ptr` foreign memory and lock-free atomic builtins (`ffi-read-*`, `ffi-write-*`, `ffi-atomic-{load-acq,store-rel,cas,xadd}-{u32,i64}`, `ffi-atomic-fence!`; see [multi-target.md](multi-target.md#foreign-memory-builtins-ffi-)) require `!ffi` / `--caps ffi` and are rejected under `--caps none`.
 - **`--otel` / `--no-otel`:** Toggle OpenTelemetry tracing instrumentation (default `--no-otel`; accepted by `alien` and `alien-link`).
   - Under `--no-otel`, all 30 Layer A tracing forms are statically validated (arity, `OtelSyncOpTok` non-escape whitelist, transitive metadata purity, `--caps`, and pre-erasure static types) and then erased to zero runtime cost (preserving left-to-right operand evaluation on provider/lifecycle forms and keeping the 9 pure `otel-kv-*` constructors intact).

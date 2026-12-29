@@ -112,20 +112,25 @@
                            (lib-obj-rejects-p alien "-O2" s20b (cat dir "/t_ext_rt_o2.o") "Type error"))))
     (list ext-dead-ok ext-unbound-ok ext-arity-ok ext-type-ok)))
 
-;; Native libraries with export-c must retain unreferenced functions only with --no-shake, even for a pure leaf.
+;; Native export-c libraries retain unreferenced functions only with --no-shake, even for a pure leaf, while an
+;; explicit (export ...) list still drops unexported definitions in every mode, --no-shake included.
 (def- c6-export-c-retention ((alien str) (dir str) (target str) (live bool)) -> bool (!exec !fs-ro !fs-rw)
   (let* ((stem (cat dir "/expc-" target (if live "-live" "-leaf")))
-         (src (cat stem ".aln")) (obj (cat stem ".o")) (all (cat stem "-all.o"))
+         (src (cat stem ".aln")) (obj (cat stem ".o")) (all (cat stem "-all.o")) (exp (cat stem "-exp.o"))
          (sentinel "C6_UNREACHABLE_OBJECT_SENTINEL")
-         (_w (write-file src (cat (if live
-                                    "(def entry ((x i64)) -> i64 !io (print x) x)\n"
-                                    "(def entry ((x i64)) -> i64 (fx+ x 1))\n")
-                               "(def- retained () -> str \"" sentinel "\")\n"
-                               "(export-c \"c6_entry\" entry ((x i64)) -> i64)\n")))
+         (body (cat (if live
+                      "(def entry ((x i64)) -> i64 !io (print x) x)\n"
+                      "(def entry ((x i64)) -> i64 (fx+ x 1))\n")
+                    "(def- retained () -> str \"" sentinel "\")\n"
+                    "(export-c \"c6_entry\" entry ((x i64)) -> i64)\n"))
+         (_w (write-file src body))
          (opts (list alien "-O2" "--target" target "--lib" "--file" src))
          (r (sys-exec (append opts (list "--out-obj" obj)) ""))
-         (a (sys-exec (append opts (list "--no-shake" "--out-obj" all)) "")))
-    (and (fx= (car r) 0) (fx= (car a) 0) (not (bin-has-p obj sentinel)) (bin-has-p all sentinel))))
+         (a (sys-exec (append opts (list "--no-shake" "--out-obj" all)) ""))
+         (_we (write-file src (cat body "(export entry)\n")))
+         (e (sys-exec (append opts (list "--no-shake" "--out-obj" exp)) "")))
+    (and (fx= (car r) 0) (fx= (car a) 0) (fx= (car e) 0)
+         (not (bin-has-p obj sentinel)) (bin-has-p all sentinel) (not (bin-has-p exp sentinel)))))
 
 ;; Check backend root selection before the frontend has had any chance to remove dead definitions.
 (def- c6-callback-backend-ok () -> bool !exec
@@ -139,6 +144,7 @@
 (def- run-c6-soundness-checks ((alien str) (dir str)) -> (list bool) (!exec !fs-ro !fs-rw)
   (let* (;; Callback-only flat units keep public siblings unless an explicit export list excludes them.
          (cb-src (cat dir "/explicit_cb.aln")) (cb-all (cat dir "/public_cb.o")) (cb-exp (cat dir "/explicit_cb.o"))
+         (cb-exp-ns (cat dir "/explicit_cb_ns.o"))
          (cb-body (cat "(def cb-fn ((x i64)) -> i64 (fx+ x 1))\n"
                        "(def sibling () -> str \"C6_CB_SIBLING\")\n"
                        "(def- dead () -> str \"C6_CB_PRIVATE\")\n"
@@ -146,8 +152,10 @@
          (cb-opts (list alien "-O2" "--lib" "--file" cb-src "--out-obj"))
          (_cb-all (write-file cb-src cb-body)) (cb-r1 (sys-exec (append cb-opts (list cb-all)) ""))
          (_cb-exp (write-file cb-src (cat cb-body "(export entry-fn)\n"))) (cb-r2 (sys-exec (append cb-opts (list cb-exp)) ""))
-         (cb-ok (and (fx= (car cb-r1) 0) (fx= (car cb-r2) 0) (bin-has-p cb-all "C6_CB_SIBLING")
-                     (not (bin-has-p cb-all "C6_CB_PRIVATE")) (not (bin-has-p cb-exp "C6_CB_SIBLING"))))
+         (cb-r3 (sys-exec (list alien "-O2" "--lib" "--no-shake" "--file" cb-src "--out-obj" cb-exp-ns) ""))
+         (cb-ok (and (fx= (car cb-r1) 0) (fx= (car cb-r2) 0) (fx= (car cb-r3) 0) (bin-has-p cb-all "C6_CB_SIBLING")
+                     (not (bin-has-p cb-all "C6_CB_PRIVATE")) (not (bin-has-p cb-exp "C6_CB_SIBLING"))
+                     (not (bin-has-p cb-exp-ns "C6_CB_SIBLING")) (not (bin-has-p cb-exp-ns "C6_CB_PRIVATE"))))
          ;; 13: Standalone (module ...) with internal (impl ...) and pack-dyn retains all exports.
          (s13 (cat dir "/t_solo_impl_dyn.aln"))
          (b13 (cat dir "/t_solo_impl_dyn"))
