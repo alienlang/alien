@@ -274,6 +274,7 @@
   ;; Builds a row-major GEMM/BMM plan. Strides passed to cuBLAS are signed 64-bit element counts.
   ;; Refusals come in C's order, so an empty or K=0 batch cannot hide a missing BMM_EX function.
   ;; A half GEMM needs GEMM_EX only when it launches; geometry reports that as missing-ex.
+  ;; BMM_EX checks alpha finiteness before dtypes, as cb_plan_bmm_ex checks code 7 before code 2.
   (def classic-plan ((s CbSession) (q (map sym any)) (a CudaView) (b CudaView) (out CudaView)) -> CbResult
     (let* ((kind (map-get-or q 'kind 'gemm)) (m (get q 'm)) (n (get q 'n)) (k (get q 'k))
            (batch (if (eq kind 'gemm) 1 (get q 'batch))) (alpha (map-get-or q 'alpha 1.0))
@@ -282,6 +283,8 @@
       (cond ((not (or (eq kind 'gemm) (eq kind 'bmm) (eq kind 'bmm-ex)))
              (fail s 'ERR_INVALID_ARG 0 'classic-shape))
             ((and (eq kind 'bmm-ex) no-bmm-ex) (fail s 'ERR_UNSUPPORTED 0 'classic-ex))
+            ((and (eq kind 'bmm-ex) (not (f32-scalar? alpha)))
+             (fail s 'ERR_INVALID_ARG 0 'classic-shape))
             ((or (= sz 0) (not (eq dt (CudaView-dtype b)))
                  (if (eq kind 'bmm-ex)
                    (or (eq dt 'f64) (not (or (eq dt ot) (and (= sz 2) (eq ot 'f32)))))

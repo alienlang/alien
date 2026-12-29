@@ -1,0 +1,203 @@
+;;; C-oracle differential audit for ext/ml/rt_aln/cuda_cublas/.
+;;; Rows labeled [C] are expectations produced directly by compiling and executing
+;;; the real shipped C leaves with a disposable C harness (cc -O2, deleted before
+;;; commit). The harness linked the freestanding leaves built by
+;;; build_fs_leaf_obj.aln for rt_cublas, rt_cublaslt_fp4 and w8a cublas,
+;;; then called cb_as_plan_op, w8a_cb_bmm_ex_cfg and fp4_as_plan_op.
+;;; Its printed vectors are frozen below as Alien plan checks.
+;;; Rows labeled [H] mirror pinned C header constants from ext/ml/rt_device_abi.h:60
+;;; (CUBLAS_COMPUTE_32F 68, CUBLAS_COMPUTE_32F_PEDANTIC 69, CUBLAS_COMPUTE_32F_FAST_TF32 77,
+;;; CUBLAS_GEMM_DEFAULT -1, CUBLAS_GEMM_DEFAULT_TENSOR_OP 99, CUBLAS_PEDANTIC_MATH 2).
+;;; Rows labeled [A] are Alien-only checks with no C leaf twin: routing,
+;;; poison precedence, host predicates, scale layout and Alien field mirrors.
+;;; Provenance notes frozen from the harness vectors:
+;;; f32 GEMM dispatch is SGEMM in both lanes. The harness shows cb_as_plan_op
+;;; op GEMM returns 0 with lda ldb ldc 8 and w8a_cb_bmm_ex_cfg ck 0 returns mode 1
+;;; compute 68 algo 99 (SGEMM dispatch config). Alien models math pedantic as mode 2
+;;; compute 69 algo -1 (header [H]) and dispatch as tag sgemm ([C] harness op
+;;; GEMM), so mode 1 and mode 2 are different enums (dispatch versus cublasMath)
+;;; and must not be conflated.
+;;; Product 2^63 is kept by Alien checked-bytes (unsigned limit 2^64, [A]) while
+;;; the C product is signed, so overflow returns -5 (harness BMM overflow ret -5).
+;;; Float finiteness uses fixed u64 bit patterns and the masked f32 check, never
+;;; a computed NaN or a zero difference. All labels are check arguments; the
+;;; program prints one [PASS] line and nothing else on success.
+(import cuda_cublas_classic :as cb)
+(import cuda_cublaslt_fp4 :as fp)
+(import cuda_kv.cuda_kv_float :as fl)
+(struct Mock (next int) (log (list any)))
+(def- check ((label str) (pass bool)) -> int
+  (if pass 1 (error (cat "ORACLE_FAIL " label))))
+(def- cbt ((r cb/CbResult) (want sym)) -> bool (eq (cb/CbResult-code r) want))
+(def- sess ((opts (map sym any))) -> cb/CbSession
+  (cdr (cb/open-session (cb/session-ids) 4611686018427388160 (map) opts)))
+(def- view ((s cb/CbSession) (handle int) (base int) (n int) (dt sym)) -> cb/CudaView
+  (cb/make-CudaView (cb/CbSession-id s) handle base n 0 n dt))
+(def- base1 () -> int 4611686018427387904)
+(def- base2 () -> int 4611686018428426500)
+(def- base3 () -> int 4611686018429464100)
+(def- slot-base ((i int)) -> int (+ 4611686018427387904 (* 1048576 i)))
+(def- pad ((n int) (to int)) -> int (* to (/ (+ n (- to 1)) to)))
+(def- mock-ok ((s any) (x any)) -> cb/DriverReply (cb/make-DriverReply s 'cuda 0 x))
+(def- mock-next ((s any) (n int)) -> any
+  (put (put s 'next (+ (get s 'next) 1)) 'log (cons (car s) (get s 'log))))
+(def- count-op ((s any) (op sym)) -> int
+  (map-count (get s 'log) op 0))
+(def- map-count ((xs (list any)) (op sym) (n int)) -> int
+  (if (null xs) n (map-count (cdr xs) op (+ n (if (eq (if (null (car xs)) 'none (car (car xs))) op) 1 0)))))
+(def- last-plan ((s any) (op sym)) -> any
+  (let ((hit (assoc op (get s 'log))))
+    (if hit (at (cdr hit) 2) nil)))
+(impl (cb/CublasFp4Driver Mock)
+  (def cb-driver-call ((d Mock) (s any) (op sym) (a (vec any))) -> cb/DriverReply
+    (let* ((nxt (+ (get s 'next) 1)) (ns (put (put s 'next nxt) 'log (cons (cons op a) (get s 'log)))))
+      (cond ((eq op 'bind-context) (mock-ok ns nil))
+            ((eq op 'device-major) (mock-ok ns 10))
+            ((eq op 'lt-version) (mock-ok ns 120800))
+            ((member op '(stream-create mem-alloc classic-create lt-create op-create
+                         layout-create pref-create capture-end)) (mock-ok ns (+ 4611686018427387904 (* 4096 nxt))))
+            ((eq op 'heuristic) (mock-ok ns (list (fp/make-LtAlgo 'free 0 0))))
+            ((member op '(classic-stream classic-math classic-workspace sgemm dgemm sbmm dbmm
+                         gemm-ex bmm-ex matmul op-set pref-set stream-sync stream-destroy
+                         capture-begin capture-release mem-free mem-zero classic-destroy
+                         lt-destroy op-destroy layout-destroy pref-destroy)) (mock-ok ns nil))
+            (t (mock-ok ns nil))))))
+(def- mock-state () -> (map sym any) (map 'next 1 'log nil))
+(def- drv () -> Mock (make-Mock 0 nil))
+(def- mkdrv-sess ((opts (map sym any))) -> cb/CbSession
+  (cdr (cb/open-session (cb/session-ids) 4611686018427388160 (mock-state) opts)))
+;; [C] Classic GEMM and BMM planner geometry from the harness vectors.
+;; [H] rows mirror pinned header enums, [A] rows are Alien field mirrors.
+(def- c-classic-ok () -> int
+  (let* ((s (sess (map 'bmm-ex t 'gemm-ex t)))
+         (a (view s 1 (base1) 256 'f32)) (b (view s 2 (base2) 256 'f32))
+         (o (view s 3 (base3) 256 'f32))
+         (g (cb/classic-plan s (map 'kind 'gemm 'm 8 'n 8 'k 8 'alpha 1.0) a b o))
+         (gp (if (cb/ok? g) (cb/CbResult-value g) nil))
+         (bm (cb/classic-plan s (map 'kind 'bmm 'm 4 'n 4 'k 4 'batch 2 'alpha 1.0)
+                (view s 1 (base1) 128 'f32) (view s 2 (base2) 128 'f32)
+                (view s 3 (base3) 128 'f32)))
+         (bp (if (cb/ok? bm) (cb/CbResult-value bm) nil)))
+    (+ (check "[C] gemm-f32 dispatched" (and (cb/ok? g) (eq (get gp 'tag) 'sgemm)))
+       (check "[H] gemm-f32 pedantic mode" (= (get gp 'mode) 2))
+       (check "[H] gemm-f32 compute pedantic" (= (get gp 'compute) 69))
+       (check "[H] gemm-f32 algo default" (= (get gp 'algo) -1))
+       (check "[C] gemm-f32 ld layout" (and (= (get gp 'ldx) 8) (= (get gp 'ldy) 8) (= (get gp 'ldout) 8)))
+       (check "[A] gemm-f32 swapped operands"
+              (and (= (get gp 'x) (base2)) (= (get gp 'y) (base1)) (= (get gp 'out) (base3))))
+       (check "[C] bmm-f32 dispatched" (and (cb/ok? bm) (eq (get bp 'tag) 'sbmm)))
+       (check "[C] bmm-f32 strides" (and (= (get bp 'sx) 16) (= (get bp 'sy) 16) (= (get bp 'sout) 16)))
+       (check "[A] bmm-f32 batch kept" (= (get bp 'batch) 2)))))
+;; [C] Classic dtype, zero and bounds refusals frozen from the harness.
+(def- c-classic-refuse () -> int
+  (let* ((s (sess (map 'bmm-ex t 'gemm-ex t)))
+         (a8 (view s 1 (base1) 256 'f32)) (b8 (view s 2 (base2) 256 'f32))
+         (o8 (view s 3 (base3) 256 'f32))
+         (noex (sess (map 'bmm-ex t 'gemm-ex nil)))
+         (dkok (cb/classic-plan s (map 'kind 'gemm 'm 8 'n 8 'k 8 'alpha 1.0) a8 b8 o8))
+         (half (cb/classic-plan noex (map 'kind 'gemm 'm 8 'n 8 'k 8 'alpha 1.0)
+                 (view noex 1 (base1) 128 'f16) (view noex 2 (base2) 128 'f16)
+                 (view noex 3 (base3) 128 'f16)))
+         (hp (if (cb/ok? half) (cb/CbResult-value half) nil))
+         (half-ok (cb/classic-plan s (map 'kind 'gemm 'm 8 'n 8 'k 8 'alpha 1.0)
+                 (view s 1 (base1) 128 'f16) (view s 2 (base2) 128 'f16)
+                 (view s 3 (base3) 128 'f16)))
+         (hop (if (cb/ok? half-ok) (cb/CbResult-value half-ok) nil))
+         (k0 (cb/classic-plan s (map 'kind 'gemm 'm 8 'n 8 'k 0 'alpha 1.0) a8 b8 o8))
+         (dims (cb/classic-plan s (map 'kind 'gemm 'm 2147483648 'n 8 'k 8 'alpha 1.0) a8 b8 o8))
+         (small (cb/classic-plan s (map 'kind 'gemm 'm 100 'n 100 'k 100 'alpha 1.0) a8 b8 o8)))
+    (+ (check "[C] classic ok baseline" (cb/ok? dkok))
+       (check "[C] half gemm planner ok" (cb/ok? half))
+       (check "[A] half gemm without ex needs launch"
+              (and (eq (get hp 'tag) 'gemm-ex) (get hp 'missing-ex)))
+       (check "[C] half gemm compute tensor" (= (get hop 'compute) 68))
+       (check "[C] half gemm algo tensor" (= (get hop 'algo) 99))
+       (check "[A] half gemm with ex clears flag" (not (get hop 'missing-ex)))
+       (check "[C] k0 fills with bytes" (= (get (cb/CbResult-value k0) 'bytes) 256))
+       (check "[C] dims over int refused"
+              (and (cbt dims 'ERR_INVALID_ARG) (eq (cb/CbResult-site dims) 'classic-shape)))
+       (check "[C] buffer too small refused"
+              (and (cbt small 'ERR_INVALID_ARG) (eq (cb/CbResult-site small) 'classic-view))))))
+;; [C] BMM_EX numeric refusal precedence. The shipped leaf checks alpha code 7
+;; before dtype code 2, so combined bad inputs must report the alpha shape error.
+;; C parity here holds for the inner planner; the outer BMM_EX verb checks dtype first.
+(def- c-bmmex-precedence () -> int
+  (let* ((s (sess (map 'bmm-ex t 'gemm-ex t)))
+         (a (view s 1 (base1) 128 'f64)) (b (view s 2 (base2) 128 'f64))
+         (o (view s 3 (base3) 128 'f64))
+         (bad-nan (bits->f64 9222248318633498624)) (bad-inf (bits->f64 9218868437227405312))
+         (both (cb/classic-plan s (map 'kind 'bmm-ex 'm 4 'n 4 'k 4 'batch 1 'alpha bad-nan) a b o))
+         (bad-alpha (cb/classic-plan s (map 'kind 'bmm-ex 'm 4 'n 4 'k 4 'batch 1 'alpha bad-inf)
+                (view s 1 (base1) 128 'f32) (view s 2 (base2) 128 'f32) (view s 3 (base3) 128 'f32)))
+         (bad-dtype (cb/classic-plan s (map 'kind 'bmm-ex 'm 4 'n 4 'k 4 'batch 1 'alpha 1.0) a b o)))
+    (+ (check "[C] bmmex bad alpha wins over bad dtype" (eq (cb/CbResult-site both) 'classic-shape))
+       (check "[C] bmmex inf alpha refused"
+              (and (cbt bad-alpha 'ERR_INVALID_ARG) (eq (cb/CbResult-site bad-alpha) 'classic-shape)))
+       (check "[C] bmmex f64 dtype refused"
+              (and (cbt bad-dtype 'ERR_INVALID_ARG) (eq (cb/CbResult-site bad-dtype) 'classic-dtype))))))
+;; [A] Float finiteness through fixed bit patterns and the masked f32 rule.
+(def- c-float-bits () -> int
+  (let ((one (bits->f64 4607182418800017408)) (inf (bits->f64 9218868437227405312))
+        (nan (bits->f64 9222248318633498624)) (sub (bits->f64 1)))
+    (+ (check "[A] one is finite f32" (cb/f32-scalar? one))
+       (check "[A] inf rejected by mask" (not (cb/f32-scalar? inf)))
+       (check "[A] nan rejected by mask" (not (cb/f32-scalar? nan)))
+       (check "[A] tiny subnormal is finite" (cb/f32-scalar? sub))
+       (check "[A] strtod token one" (f64= (fl/parse-f64 "1.0") 1.0))
+       (check "[A] strtod token half" (f64= (fl/parse-f64 "0.5") 0.5)))))
+;; [A] Integer wire bounds for addresses, dims and products.
+(def- c-int-bounds () -> int
+  (+ (check "[A] zero is not an address" (not (cb/address? 0)))
+     (check "[A] u64 endpoint allowed" (cb/range? 18446744073709551600 16))
+     (check "[A] u64 overflow refused" (not (cb/range? 18446744073709551600 17)))
+     (check "[A] dim cap" (and (cb/dim? 2147483647) (not (cb/dim? 2147483648))))
+     (check "[A] product overflow refused" (null (cb/checked-bytes 4294967296 4294967296)))
+     (check "[A] exact product kept" (= (cb/checked-bytes 4294967296 2147483648) 9223372036854775808))))
+;; [C] FP4 geometry frozen from the harness vectors. [A] rows are Alien mirrors.
+(def- c-fp4-geometry () -> int
+  (let* ((s (sess (map)))
+         (a (view s 1 (slot-base 1) 262144 'fp4)) (b (view s 2 (slot-base 2) 262144 'fp4))
+         (sa (view s 3 (slot-base 3) 262144 'ue4m3)) (sb (view s 4 (slot-base 4) 262144 'ue4m3))
+         (d (view s 5 (slot-base 5) 262144 'f32))
+         (q (map 'mode 'nvfp4 'm 17 'n 32 'k 32 'alpha 1.0 'beta 0.0))
+         (p (fp/fp4-plan s q a b sa sb nil d))
+         (pv (if (cb/ok? p) (cb/CbResult-value p) nil))
+         (lay (fp/fp4-scale-layout 'nvfp4 129 96)))
+    (+ (check "[C] fp4 gemm dispatched" (cb/ok? p))
+       (check "[C] fp4 m padded" (= (get pv 'm) 32))
+       (check "[C] fp4 scale mode vec16" (= (get pv 'scale-mode) 1))
+       (check "[A] fp4 key shares mode" (equal (get pv 'key) (list 32 32 32 0 nil)))
+       (check "[A] fp4 scale block" (= (get lay 'block) 16))
+       (check "[A] fp4 scale bytes" (= (get lay 'bytes) 2048))
+       (check "[A] fp4 swizzle offset" (= (fp/fp4-scale-offset 'nvfp4 129 96 128 4) 1536)))))
+;; [A] Alien-only routing and refusal precedence with the mock driver.
+(def- a-routing () -> int
+  (let* ((d (drv)) (s (mkdrv-sess (map 'optional-cuda-routes nil)))
+         (sr (cb/stream-create d s)) (st (cb/CbResult-value sr))
+         (s1 (cb/CbResult-session sr))
+         (v1 (view s1 1 (slot-base 1) 262144 'f32)) (v2 (view s1 2 (slot-base 2) 262144 'f32))
+         (v5 (view s1 5 (slot-base 5) 262144 'f32))
+         (r (cb/classic-gemm d s1 st (map 'kind 'gemm 'm 2 'n 3 'k 4 'alpha 1.0) v1 v2 v5)))
+    (+ (check "[A] classic gemm launches" (cb/ok? r))
+       (check "[A] classic gemm op is sgemm"
+              (= (count-op (cb/CbSession-backend (cb/CbResult-session r)) 'sgemm) 1)))))
+;; [A] Poison, closed and capture precedence through the driver gate.
+(def- a-precedence () -> int
+  (let* ((d (drv))
+         (poisoned (cb/session-put (mkdrv-sess (map)) 'poison (cons 2 'bind-context)))
+         (closed (cb/session-put (mkdrv-sess (map)) 'closed t))
+         (s (mkdrv-sess (map))) (sr (cb/stream-create d s)) (st (cb/CbResult-value sr))
+         (s1 (cb/CbResult-session sr))
+         (v1 (view s1 1 (slot-base 1) 262144 'f32)) (v2 (view s1 2 (slot-base 2) 262144 'f32))
+         (v5 (view s1 5 (slot-base 5) 262144 'f32))
+         (q (map 'kind 'gemm 'm 2 'n 3 'k 4 'alpha 1.0))
+         (rp (cb/classic-gemm d poisoned st q v1 v2 v5))
+         (rc (cb/classic-gemm d closed st q v1 v2 v5)))
+    (+ (check "[A] poisoned refuses before plan" (cbt rp 'ERR_POISONED))
+       (check "[A] closed refuses before plan" (cbt rc 'ERR_CLOSED)))))
+(def xa-cli-main () -> int !io
+  (let ((n (+ (c-classic-ok) (c-classic-refuse) (c-bmmex-precedence) (c-float-bits)
+              (c-int-bounds) (c-fp4-geometry) (a-routing) (a-precedence))))
+    (print (cat "[PASS] cuda_cublas_oracle: " (str n) " checks passed"))
+    0))
+(def main () -> int !io (xa-cli-main))
