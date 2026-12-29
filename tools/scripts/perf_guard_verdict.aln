@@ -366,20 +366,23 @@
   ;; Emits a one-line JSON string array.
   (def- emit-str-vec ((xs (list any)) (acc str)) -> str (if (null xs) (cat "[" acc "]")
       (emit-str-vec (cdr xs) (cat acc (if (equal acc "") "" ", ") (jstr (str (car xs)))))))
-  ;; Emits the debts array in deterministic key order.
-  (def- emit-debts ((ds (list any)) (acc str)) -> str (cond ((and (null ds) (equal acc "")) "[]") ((null ds) (cat "[\n" acc "\n  ]"))
-      (t (let ((d (car ds))) (emit-debts (cdr ds) (cat acc (if (equal acc "") "" ",\n") "    {\"metric\": " (jstr (js/jget-str d "metric" ""))
-                            ", \"since\": " (jstr (js/jget-str d "since" "")) ", \"owner\": " (jstr (js/jget-str d "owner" ""))
-                            ", \"reason\": " (jstr (js/jget-str d "reason" "")) ", \"expires\": " (jstr (js/jget-str d "expires" "")) "}"))))))
-  ;; Emits the raises array in deterministic key order.
-  (def- emit-raises ((rs (list any)) (acc str)) -> str (cond ((and (null rs) (equal acc "")) "[]") ((null rs) (cat "[\n" acc "\n  ]"))
-      (t (let ((r (car rs))) (emit-raises (cdr rs) (cat acc (if (equal acc "") "" ",\n") "    {\"metric\": " (jstr (js/jget-str r "metric" ""))
-                             ", \"old\": " (str (js/jget-int r "old" 0)) ", \"new\": " (str (js/jget-int r "new" 0))
-                             ", \"reason\": " (jstr (js/jget-str r "reason" "")) ", \"approver\": " (jstr (js/jget-str r "approver" "")) "}"))))))
-  ;; Emits the profiles array with sorted metric maps.
+  ;; Keys of m that are not in `known`, sorted, before acc.
+  (def- other-keys ((m any) (known (list str)) (acc (list str))) -> (list str) (keep-other (reverse (s/sort-strings (map-keys m))) known acc))
+  ;; Loop of other-keys over keys in reverse order.
+  (def- keep-other ((ks (list str)) (known (list str)) (acc (list str))) -> (list str)
+    (if (null ks) acc (keep-other (cdr ks) known (if (member-str (car ks) known) acc (cons (car ks) acc)))))
+  ;; Keeps the keys that m has.
+  (def- keep-present ((ks (list str)) (m any)) -> (list str) (cond ((null ks) nil) ((has m (car ks)) (cons (car ks) (keep-present (cdr ks) m))) (t (keep-present (cdr ks) m))))
+  ;; Emits the members `ks` of m with any JSON values, one on each line after acc.
+  (def- emit-members ((ks (list str)) (m any) (acc str)) -> str
+    (if (null ks) acc (emit-members (cdr ks) m (cat acc (if (equal acc "") "" ",\n") "      " (jstr (car ks)) ": " (js/encode (get m (car ks)))))))
+  ;; Emits the debts or raises array: of each entry the `known` keys in that order, then all others sorted, so no field is lost.
+  (def- emit-entries ((xs (list any)) (known (list str)) (acc str)) -> str (cond ((and (null xs) (equal acc "")) "[]") ((null xs) (cat "[\n" acc "\n  ]"))
+      (t (emit-entries (cdr xs) known (cat acc (if (equal acc "") "" ",\n") "    {\n" (emit-members (append (keep-present known (car xs)) (other-keys (car xs) known nil)) (car xs) "") "\n    }")))))
+  ;; Emits the profiles array with sorted metric maps, and any other field of a profile after them.
   (def- emit-profiles ((ps (list any)) (acc str)) -> str (cond ((and (null ps) (equal acc "")) "[]") ((null ps) (cat "[\n" acc "\n  ]"))
       (t (emit-profiles (cdr ps) (cat acc (if (equal acc "") "" ",\n") "    {\n      \"host\": " (jstr (js/jget-str (car ps) "host" "")) ",\n"
-                             "      \"metrics\": " (emit-int-map (js/jget-map (car ps) "metrics" (make-map)) "      ") "\n    }")))))
+                             (emit-members (other-keys (car ps) (list "host" "metrics") nil) (car ps) (cat "      \"metrics\": " (emit-int-map (js/jget-map (car ps) "metrics" (make-map)) "      "))) "\n    }")))))
   ;; Serializes a budgets map deterministically as Schema v3 JSON preserving all sections.
   (def emit-budgets ((b any)) -> str (cat "{\n" "  \"schema\": \"alien-perf-guard/v3\",\n"
          "  \"notes\": " (emit-str-vec (vec-to-list (js/jget-vec b "notes" (vec))) "") ",\n"
@@ -387,8 +390,8 @@
          "  \"ratchet_floor_bp\": " (emit-int-map (js/jget-map b "ratchet_floor_bp" (make-map)) "  ") ",\n"
          "  \"abs_limit_bytes\": " (emit-int-map (js/jget-map b "abs_limit_bytes" (make-map)) "  ") ",\n"
          "  \"workloads\": " (emit-str-map (js/jget-map b "workloads" (make-map)) "  ") ",\n"
-         "  \"debts\": " (emit-debts (vec-to-list (js/jget-vec b "debts" (vec))) "") ",\n"
-         "  \"raises\": " (emit-raises (vec-to-list (js/jget-vec b "raises" (vec))) "") ",\n"
+         "  \"debts\": " (emit-entries (vec-to-list (js/jget-vec b "debts" (vec))) (list "metric" "since" "owner" "reason" "expires") "") ",\n"
+         "  \"raises\": " (emit-entries (vec-to-list (js/jget-vec b "raises" (vec))) (list "metric" "old" "new" "to" "reason" "approver") "") ",\n"
          "  \"goals\": " (emit-int-map (js/jget-map b "goals" (make-map)) "  ") ",\n" "  \"sizes\": " (emit-int-map (js/jget-map b "sizes" (make-map)) "  ") ",\n"
          "  \"profiles\": " (emit-profiles (vec-to-list (js/jget-vec b "profiles" (vec))) "") "\n" "}\n"))
   ;; ===========================================================================
@@ -870,10 +873,10 @@
            (ratchet-loop b (cdr rows) (if (or (host-metric-p id) (not (fixnump nv))) sizes (put sizes id nv))
                          (if (and (host-metric-p id) (fixnump nv)) (put prof id nv) prof) reps quiet-ok no-ratchet-ids scs (if (equal note "") ch (cons note ch))
                          (if hold (cons (cat "held " id " at " (if (fixnump old) (str old) "no budget") ": " (str nv0) " would fail the measured " (median-scale-id id)) held) held))))))
-  ;; Replaces or appends the profile object for host hid.
+  ;; Replaces the metrics of the profile of host hid and keeps its other fields, or appends a new profile.
   (def- set-profile ((ps (list any)) (hid str) (metrics any) (acc (list any))) -> (list any) (cond
       ((null ps) (reverse (cons (map "host" hid "metrics" metrics) acc))) ((equal (js/jget-str (car ps) "host" "") hid)
-       (append (reverse acc) (cons (map "host" hid "metrics" metrics) (cdr ps)))) (t (set-profile (cdr ps) hid metrics (cons (car ps) acc)))))
+       (append (reverse acc) (cons (put (car ps) "metrics" metrics) (cdr ps)))) (t (set-profile (cdr ps) hid metrics (cons (car ps) acc)))))
   ;; Prints messages prefixed by pfx.
   (def- print-ratchet-notes ((ms (list str))) -> i64 !io (if (null ms) 0 (progn (print (cat "[RATCHET] " (car ms))) (print-ratchet-notes (cdr ms)))))
   ;; Verifies every non-INFO row still passes Gate 2 (including quiet-core wall/cycles/branch_misses and warn-only wall/mt-par RSS classification) against freshly-loaded budgets b0 before CAS write. Scaling rows are checked against the budget that b0's medians now imply.
