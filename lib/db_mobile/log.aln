@@ -187,12 +187,13 @@
 
   ;; Skip the frame at off by its header alone, for frames at or below the checkpoint cut.
   ;; Uses the same negative boundary sentinels as frame-boundary.
-  (def- skip-at ((raw str) (off i64) (salt str) (seed i64) (expected i64)) -> i64
+  (def- skip-at ((raw str) (off i64) (seed i64) (expected i64)) -> i64
     (let ((rlen (len raw)))
       (cond
+        ((or (fx< (fxor off seed) 0) (fx> off rlen) (not (adml-lsn-valid-p expected))) -3)
         ((fx= off rlen) -2)
         ((fx< (fx- rlen off) 20) -1)
-        (t (bind (n _hcrc bad) (check-head raw off (if (fx< seed 0) (crc32c-str 0 salt 0 8) seed) expected)
+        (t (bind (n _hcrc bad) (check-head raw off seed expected)
              (if (fx< bad 0)
                -3
                (let ((end (fx+ off (fx+ n 24))))
@@ -230,7 +231,7 @@
              ((or (fx< next -2) eof?) (scan-out hdr acc (fx- expected 1) off nil -1))
              (t (scan-out hdr acc expected off nil 0))))))
       ((fx<= expected cut)
-       (let ((next (skip-at raw off (logheader-salt hdr) seed expected)))
+       (let ((next (skip-at raw off seed expected)))
          (cond
            ((fx>= next 0)
             (if (fx= expected (sl/DBM-U60-MAX))
@@ -289,6 +290,12 @@
   (def adml-scan-chunk ((raw str) (off i64) (seq i64) (salt str) (first-lsn i64) (expected i64) (cut i64)
                         (required i64) (end i64) (end-recorded? bool) (max-frames i64) (eof? bool)) -> (res/Result (pair Scan i64) LogErr)
     (cond
+      ((or (u64> off (len raw)) (fx< max-frames 0) (fx< end -1)
+           (and (fx>= end 0) (or (fx<= first-lsn 0) (fx< end (fx- first-lsn 1)) (fx< end required)))
+           (if (fx= expected 0)
+             (not (fx= off 0))
+             (or (not (fx= (len salt) 8)) (fx< seq 1) (fx< first-lsn 1) (fx< expected first-lsn))))
+       (res/Err (LogBadHeader "header mismatch")))
       ((not (fx= expected 0))
        (scan-from raw (make-logheader seq salt first-lsn) off expected cut required end end-recorded? max-frames eof?))
       ((and (fx< (len raw) (ADML-HEADER-BYTES)) (not eof?))
@@ -298,8 +305,7 @@
          ((res/Err e) (res/Err (LogBadHeader e)))
          ((res/Ok hdr)
           (if (or (not (fx= (logheader-seq hdr) seq)) (not (equal (logheader-salt hdr) salt))
-                  (not (fx= (logheader-first-lsn hdr) first-lsn))
-                  (and (fx>= end 0) (or (fx< end (fx- first-lsn 1)) (fx< end required))))
+                  (not (fx= (logheader-first-lsn hdr) first-lsn)))
             (res/Err (LogBadHeader "header mismatch"))
             (scan-from raw hdr (ADML-HEADER-BYTES) first-lsn cut required end end-recorded? max-frames eof?)))))))
 

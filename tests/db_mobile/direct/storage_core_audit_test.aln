@@ -1,0 +1,314 @@
+;;; Regression suite for storage-core bugs in row_seg_view, log, codec, and verified_view:
+;;; 1. row_seg_view: merge-range-loop-vc must emit delta keys <= spk before advancing past tombstoned
+;;;    segment keys, preventing false skip-budget exhaustion, work-charge drift, and O(N) lazy-block
+;;;    reads past a satisfied page limit.
+;;; 2. log: skip-at and adml-scan-chunk must reject negative/past-end offsets, invalid salt lengths,
+;;;    and invalid continuation/chunk bounds without OOB traps, i61 wraparound, or 9-byte salt prefix hits.
+;;; 3. codec: fast-validate-row-enc-bytes must reject out-of-range pk-idx, mismatched cols/limits
+;;;    counts, and negative base bytes; adml-write-frame-parts must enforce the 3.5 MiB ADML frame cap;
+;;;    adsm-v2-chunks-valid-p must reject negative chunk counts.
+;;; 4. verified_view: vv-open-lazy must reject negative owner-id caches at open rather than minting
+;;;    unreadable views with dead cache entries.
+;;; Every refusal sits beside a valid control. Pure (--caps none --strict-types).
+;;; Prints 0 when all groups pass, else the 1-based index of the first failing group.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.scalar :as sl)
+(import db_mobile.validate :as val)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.codec :as cd)
+(import db_mobile.recover :as rc)
+(import db_mobile.verified_view :as vv)
+(import db_mobile.row_seg_view :as rsv)
+(import db_mobile.engine :as en)
+(import db_mobile.query :as qr)
+
+;; Repeat chunk s n times into sb (100% tail-recursive).
+(def- rep-into! ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-into! s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Repeat byte string s n times.
+(def- rep-str ((s str) (n i64)) -> str
+  (rep-into! s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
+
+;; Flip bit 0 of byte off in s.
+(def- flip-byte ((s str) (off i64)) -> str
+  (cat (sub s 0 off) (bytes-byte (fxxor (char-code-at s off) 1)) (sub s (fx+ off 1) (len s))))
+
+;; Simple 2-column local table (id:i64 PK, body:str) with max-bytes mb.
+(def- mk-tbl ((tid i64) (mb i64)) -> val/MobileTable
+  (let* ((cols (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "body" 'str nil "")))
+         (sc (dbt/make-tableschema tid "items" 1 "id" cols nil 'local)))
+    (val/make-mobiletable sc (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes mb))
+                          (val/SyncLocal) nil 0)))
+
+;; Build one 2-column row (pk, text).
+(def- mk-row ((pk i64) (txt str)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText txt))))
+
+;; Build ascending rows for PKs [lo..hi] with fixed text payload (100% tail-recursive).
+(def- mk-rows-range ((lo i64) (hi i64) (txt str) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (cond
+    ((fx> hi lo) (mk-rows-range lo (fx- hi 1) txt (cons (mk-row hi txt) acc)))
+    ((fx= hi lo) (cons (mk-row lo txt) acc))
+    (t acc)))
+
+;; Build a tombstone map marking every PK in [lo..hi] (100% tail-recursive).
+(def- mk-tombs-range ((lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
+  (if (fx> lo hi) acc (mk-tombs-range (fx+ lo 1) hi (put acc lo t))))
+
+;; Build OpDel list for PKs [lo..hi] on tid (100% tail-recursive).
+(def- mk-del-ops ((tid i64) (lo i64) (hi i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (cond
+    ((fx> hi lo) (mk-del-ops tid lo (fx- hi 1) (cons (cd/OpDel tid hi) acc)))
+    ((fx= hi lo) (cons (cd/OpDel tid lo) acc))
+    (t acc)))
+
+;; Stage, append, and flush one write batch on eng in full durability mode.
+(def- commit-batch ((eng en/Engine) (ops (list cd/WriteOp))) -> (? en/Engine)
+  (match (en/eng-stage-write eng ops 67108864)
+    ((res/Err _) nil)
+    ((res/Ok sr)
+     (let ((lsn (en/stageresult-lsn sr)))
+       (match (en/eng-on-append-ok (en/stageresult-engine sr) lsn)
+         ((res/Err _) nil)
+         ((res/Ok e1)
+          (match (en/eng-on-flush-ok e1 lsn)
+            ((res/Err _) nil)
+            ((res/Ok e2) e2))))))))
+
+;; ---------------------------------------------------------------------------
+;; Group 1: row_seg_view two-pointer range merge (delta before tombstones)
+;; ---------------------------------------------------------------------------
+
+;; Minimal ReplayResult helper for recovery open at cut.
+(def- rc-empty ((cut i64)) -> rc/ReplayResult
+  (rc/make-replayresult nil cut nil nil))
+
+;; End-to-end Engine + qry-exec PageAll 1 over 80 tombstones after 2 delta rows.
+(def- g1-engine-page-ok ((mt val/MobileTable) (fp str) (r1 dbt/DbRow) (r2 dbt/DbRow)) -> bool
+  (match (en/eng-create (list mt) 1 2 2 8388608 0 1 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let* ((e0 (en/createresult-engine cr))
+            (gen-b (en/createresult-genesis-bytes cr))
+            (e1 (commit-batch e0 (rsv/rows->put-ops 1 (mk-rows-range 10 89 "v" nil) nil))))
+       (if (null e1)
+         nil
+         (match (en/eng-ckpt-start e1 1 67108864)
+           ((res/Err _) nil)
+           ((res/Ok ck)
+            (let ((m-open (sg/make-manifest 1 2 2 8388608 fp 1 1 1 1 nil
+                            (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gen-b) 0 0 0 0))
+                            (list (sg/make-logentry 1 "log-1.adml" "SALT0001" 2 0)))))
+              (match (en/eng-open-for-recovery m-open (rc-empty 1) gen-b 0 (put (map) 1 36) 0 1 1 nil)
+                ((res/Err _) nil)
+                ((res/Ok er0)
+                 (match (en/eng-load-row-segment er0 (en/ckptstartresult-seg-bytes ck))
+                   ((res/Err _) nil)
+                   ((res/Ok er1)
+                    (match (en/eng-finish-open-phase er1)
+                      ((res/Err _) nil)
+                      ((res/Ok er2)
+                       (let ((er3 (commit-batch er2 (append (mk-del-ops 1 10 89 nil)
+                                                            (list (cd/OpPut 1 r1) (cd/OpPut 1 r2))))))
+                         (if (null er3)
+                           nil
+                           (let* ((snap (en/engine-pub-snap er3))
+                                  (sid (qr/make-snapid 1 (en/engine-published-lsn er3)))
+                                  (q-tight (qr/qry-exec snap sid 1 (qr/AccPkRange 1 200) (qr/QPredTrue)
+                                                        nil nil (qr/PageAll 1)
+                                                        (qr/make-qrybudget 800 100000 10))))
+                             (match q-tight
+                               ((res/Err _) nil)
+                               ((res/Ok qr0)
+                                (and (equal (qr/qryresult-rows qr0) (list r1))
+                                     (qr/qryresult-has-more qr0)
+                                     (fx< (qr/qryresult-work-charged qr0) 500)))))))))))))))))))))
+
+;; Verify that delta rows preceding tombstoned segment PKs satisfy limit without scanning
+;; tombstones, inflating query work, or touching unreached lazy ADMS v2 blocks.
+(def- g1-range-merge-delta-before-tombs () -> bool
+  (let* ((mt (mk-tbl 1 1048576))
+         (adsc (match (cd/adsc-encode 1 (list mt)) ((res/Ok s) s) ((res/Err _) "")))
+         (fp (match (val/schema-fingerprint (list mt)) ((res/Ok s) s) ((res/Err _) "")))
+         (r1 (mk-row 1 "one"))
+         (r2 (mk-row 2 "two"))
+         (r10-new (mk-row 10 "ten-new"))
+         (delta12 (put (put (map) 1 r1) 2 r2))
+         (pay1 (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (list (mk-row 10 "ten")
+                                                                                       (mk-row 20 "twenty")))))
+                 ((res/Ok s) s) ((res/Err _) ""))))
+    (match (rsv/row-seg-open-view pay1)
+      ((res/Err _) nil)
+      ((res/Ok vw)
+       (let* ((tombs10 (put (map) 10 t))
+              (rb0 (vv/vblkresult-val
+                     (rsv/row-seg-range-overlay-budgeted-vcache vw 1 delta12 tombs10 1 100 1 0 (vv/vv-cache-new 1))))
+              (rb3-fail (vv/vblkresult-val
+                          (rsv/row-seg-range-overlay-budgeted-vcache vw 1 delta12 tombs10 1 100 3 0 (vv/vv-cache-new 1))))
+              (rb3-ok (vv/vblkresult-val
+                        (rsv/row-seg-range-overlay-budgeted-vcache vw 1 delta12 tombs10 1 100 3 1 (vv/vv-cache-new 1))))
+              (delta-ov (put (map) 10 r10-new))
+              (rov (vv/vblkresult-val
+                     (rsv/row-seg-range-overlay-budgeted-vcache vw 1 delta-ov tombs10 1 100 1 0 (vv/vv-cache-new 1))))
+              (rmat (vv/vblkresult-val
+                      (rsv/row-seg-materialize-overlay-vcache vw 1 delta-ov tombs10 (vv/vv-cache-new 1))))
+              (seg-rows (mk-rows-range 10 8209 "a" nil))
+              (pay-big (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 seg-rows)))
+                         ((res/Ok s) s) ((res/Err _) "")))
+              (adms-big (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay-big) 1) pay-big)
+                          ((res/Ok s) s) ((res/Err _) "")))
+              (mcrc (bytes-u32-at adms-big (fx- (len adms-big) 4)))
+              ;; 8,200 x 8 B PKs = 65,600 B, so PKs ~8,180..8,209 lie inside Block 1 (offset >= 65,536).
+              ;; Corrupt Block 1 at payload offset 65,540; limit=2 satisfied by delta PKs 1 & 2 must NOT touch Block 1!
+              (adms-bad1 (flip-byte adms-big (fx+ (sg/ADMS-HEADER-BYTES) 65540)))
+              (tombs-big (mk-tombs-range 10 8209 (map)))
+              (ro-lazy (rsv/row-seg-open-adms-ext-lazy (ext-bytes-from-str adms-bad1) "seg-1-0.adms"
+                                                       mcrc nil (vv/vv-cache-new 7))))
+         (and (equal rb0 (res/Ok (cons (list r1) 0)))
+              (equal rb3-fail (res/Ok (cons nil -1)))
+              (equal rb3-ok (res/Ok (cons (list r1 r2 (mk-row 20 "twenty")) 1)))
+              (equal rov (res/Ok (cons (list r10-new) 0)))
+              (match rmat ((res/Ok m) (equal (get m 10) r10-new)) ((res/Err _) nil))
+              (match (vv/vblkresult-val ro-lazy)
+                ((res/Err _) nil)
+                ((res/Ok pr-l)
+                 (let* ((vw-l (cdr pr-l))
+                        (vc-l (vv/vblkresult-vcache ro-lazy))
+                        (res-lim2 (rsv/row-seg-range-metered-vcache vw-l 1 delta12 tombs-big 1 10000 2 10000 65536 vc-l))
+                        (res-lim3 (rsv/row-seg-range-metered-vcache vw-l 1 delta12 tombs-big 1 10000 3 10000 65536 vc-l)))
+                   (and (equal (vv/vblkresult-val res-lim2)
+                               (res/Ok (cons (list r1 r2)
+                                             (cons 0 (fx- 65536 (fx+ (rsv/row-vals-enc-size r1)
+                                                                     (rsv/row-vals-enc-size r2)))))))
+                        (null (vv/vblkresult-corrupt-id res-lim2))
+                        (not (vv/vv-cache-block-verified-p (rsv/rowsegview-vv vw-l)
+                                                           (vv/vblkresult-vcache res-lim2) 1))
+                        (res/err-p (vv/vblkresult-val res-lim3))
+                        (not (null (vv/vblkresult-corrupt-id res-lim3))))))
+              (g1-engine-page-ok mt fp r1 r2))))))))
+
+;; ---------------------------------------------------------------------------
+;; Group 2: log.aln skip-at & adml-scan-chunk bounds and salt validation
+;; ---------------------------------------------------------------------------
+
+;; Verify pre-cut skip-at and adml-scan-chunk never trap, wrap i61, or accept invalid salts/bounds.
+(def- g2-log-skip-and-chunk-bounds () -> bool
+  (let* ((salt "SALT0001")
+         (hdr (match (lg/adml-header-encode 1 salt 1) ((res/Ok s) s) ((res/Err _) "")))
+         (f1 (match (lg/adml-frame-encode salt (lg/ADML-OP-WRITE) 1 "abc") ((res/Ok s) s) ((res/Err _) "")))
+         (f2 (match (lg/adml-frame-encode salt (lg/ADML-OP-WRITE) 2 "def") ((res/Ok s) s) ((res/Err _) "")))
+         (full-log (cat hdr f1 f2))
+         (body (cat f1 f2)))
+    (and ;; Valid controls: header+body chunk at expected=0 and continuation chunk at expected=1 with cut=2:
+         (match (lg/adml-scan-chunk full-log 0 1 salt 1 0 2 2 -1 nil 10 t)
+           ((res/Ok pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 2)))
+           ((res/Err _) nil))
+         (match (lg/adml-scan-chunk body 0 1 salt 1 1 2 2 -1 nil 10 t)
+           ((res/Ok pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 2) (null (lg/scan-frames (car pr)))))
+           ((res/Err _) nil))
+         ;; Refusal 2a: negative off (-1, -100, DBM-I61-MIN) in pre-cut continuation (previously trapped / wrapped!).
+         (res/err-p (lg/adml-scan-chunk body -1 1 salt 1 1 2 2 -1 nil 10 nil))
+         (res/err-p (lg/adml-scan-chunk body -100 1 salt 1 1 2 0 -1 nil 10 nil))
+         (res/err-p (lg/adml-scan-chunk body (sl/DBM-I61-MIN) 1 salt 1 1 2 0 -1 nil 10 nil))
+         ;; Refusal 2b: off > (len raw) in pre-cut or post-cut continuation (previously paused with end-offset > len!).
+         (res/err-p (lg/adml-scan-chunk body (fx+ (len body) 1) 1 salt 1 1 2 0 -1 nil 10 nil))
+         ;; Refusal 2c: short salt (< 8 B, previously trapped!) and 9-byte salt ("SALT0001X", previously accepted!).
+         (res/err-p (lg/adml-scan-chunk body 0 1 "" 1 1 2 1 -1 nil 10 t))
+         (res/err-p (lg/adml-scan-chunk body 0 1 "short" 1 1 2 1 -1 nil 10 t))
+         (res/err-p (lg/adml-scan-chunk body 0 1 "SALT0001X" 1 1 2 1 -1 nil 10 t))
+         ;; Refusal 2d: non-zero off when expected=0, end < -1, max-frames < 0, expected < first-lsn.
+         (res/err-p (lg/adml-scan-chunk full-log 4 1 salt 1 0 2 2 -1 nil 10 t))
+         (res/err-p (lg/adml-scan-chunk full-log 0 1 salt 1 0 2 2 -2 nil 10 t))
+         (res/err-p (lg/adml-scan-chunk full-log 0 1 salt 1 0 2 2 -1 nil -1 t))
+         (res/err-p (lg/adml-scan-chunk full-log 0 1 salt (sl/DBM-I61-MIN) 0 2 2 5 nil 10 t))
+         (res/err-p (lg/adml-scan-chunk body 0 1 salt 5 3 5 5 -1 nil 10 t)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 3: codec.aln fast-validate-row-enc-bytes, 3.5 MiB frame cap, chunks
+;; ---------------------------------------------------------------------------
+
+;; Verify fast-validate-row-enc-bytes metadata invariants, ADML 3.5 MiB write-frame ceiling, and chunk count >= 0.
+(def- g3-codec-guards () -> bool
+  (let* ((mt (mk-tbl 1 1048576))
+         (sc (val/mobiletable-schema mt))
+         (cols (dbt/tableschema-cols sc))
+         (lims (val/mobiletable-limits mt))
+         (good-row (mk-row 7 "hello"))
+         (bad-pk-row (dbt/make-dbrow 99 (vec (dbt/DbInt 7) (dbt/DbText "hello"))))
+         (nan-row (dbt/make-dbrow 7 (vec (dbt/DbInt 7) (dbt/DbReal (f64/ 0.0 0.0)))))
+         (base (val/ROW-HEADER-BYTES))
+         ;; Build a write batch of 4 x ~917 KiB rows: each row <= 1 MiB, total ADML frame = 3,670,016 B (exact cap)!
+         ;; Frame overhead = 24, ADMW header = 12, 4 OpPuts * (15 + 5 + s) = 80 + 4*s -> 36 + 80 + 4*s = 3670016
+         ;; => 4*s = 3669900 => s = 917475!
+         (s-fit (rep-str "x" 917475))
+         (s-over (rep-str "x" 917476))
+         (r-fit (dbt/make-dbrow 1 (vec (dbt/DbText s-fit))))
+         (r-over (dbt/make-dbrow 1 (vec (dbt/DbText s-over))))
+         (ops-fit (list (cd/OpPut 1 r-fit) (cd/OpPut 1 r-fit) (cd/OpPut 1 r-fit) (cd/OpPut 1 r-fit)))
+         (ops-over (list (cd/OpPut 1 r-fit) (cd/OpPut 1 r-fit) (cd/OpPut 1 r-fit) (cd/OpPut 1 r-over))))
+    (and ;; 3a. Valid control for fast-validate-row-enc-bytes:
+         (fx= (cd/fast-validate-row-enc-bytes cols lims 0 "id" 2 base good-row)
+              (val/row-encoded-size mt good-row))
+         ;; Out-of-range pk-idx (-1 or 2) must return -1 (matching val/validate-row-checked):
+         (res/err-p (val/validate-row-checked mt -1 bad-pk-row))
+         (res/err-p (val/validate-row-checked mt 2 bad-pk-row))
+         (fx= (cd/fast-validate-row-enc-bytes cols lims -1 "id" 2 base bad-pk-row) -1)
+         (fx= (cd/fast-validate-row-enc-bytes cols lims 2 "id" 2 base bad-pk-row) -1)
+         ;; Mismatched limits vector length (1 or 3 != ncols=2) must return -1 without trapping:
+         (fx= (cd/fast-validate-row-enc-bytes cols (vec (val/col-limit-none)) 0 "id" 2 base good-row) -1)
+         (fx= (cd/fast-validate-row-enc-bytes cols (vec (val/col-limit-none) (val/col-limit-none) (val/col-limit-none))
+                                              0 "id" 2 base good-row) -1)
+         ;; Mismatched cols list length (1 < ncols=2 hiding NaN in col 1, or 3 > ncols=2) must return -1:
+         (fx= (cd/fast-validate-row-enc-bytes (list (car cols)) lims 0 "id" 2 base nan-row) -1)
+         (fx= (cd/fast-validate-row-enc-bytes (cons (car cols) cols) lims 0 "id" 2 base good-row) -1)
+         ;; Negative base must return -1:
+         (fx= (cd/fast-validate-row-enc-bytes cols lims 0 "id" 2 -1 good-row) -1)
+         ;; 3b. Exact 3,670,016 B ADML write frame succeeds and decodes via lg/adml-next; 3,670,017 B is refused
+         ;;     even when caller passes max-frame-bytes = 16 MiB:
+         (match (cd/adml-write-frame-encode "SALT0001" 1 ops-fit 16777216)
+           ((res/Err _) nil)
+           ((res/Ok fr)
+            (and (fx= (len fr) (lg/ADML-MAX-FRAME-BYTES))
+                 (match (lg/adml-next fr 0 "SALT0001" 1) ((lg/NextFrame _) t) (_ nil)))))
+         (res/err-p (cd/adml-write-frame-encode "SALT0001" 1 ops-over 16777216))
+         (res/err-p (cd/adml-write-frame-parts "SALT0001" 1 ops-over 16777216))
+         ;; 3c. adsm-v2-chunks-valid-p: rem=0 at end is valid control; negative rem=-1 must fail closed:
+         (cd/adsm-v2-chunks-valid-p "abc" 3 3 0)
+         (not (cd/adsm-v2-chunks-valid-p "abc" 3 3 -1)))))
+
+;; ---------------------------------------------------------------------------
+;; Group 4: verified_view.aln negative owner-id cache rejection at vv-open-lazy
+;; ---------------------------------------------------------------------------
+
+;; Verify vv-open-lazy accepts owner-id >= 0 and rejects owner-id < 0 before minting a dead view.
+(def- g4-verified-view-owner-id () -> bool
+  (let* ((fp (rep-str "a" 32))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 4 1))
+         (seg (match (sg/adms-encode-v2 hdr "data") ((res/Ok s) s) ((res/Err _) "")))
+         (mcrc (bytes-u32-at seg (fx- (len seg) 4)))
+         (eb (ext-bytes-from-str seg)))
+    (and ;; Valid control: owner-id = 0 opens and reads payload cleanly:
+         (match (vv/vv-open-lazy eb "seg-1-0.adms" mcrc (vv/vv-cache-new 0))
+           ((res/Err _) nil)
+           ((res/Ok pr)
+            (let ((vw (car (cdr pr))) (vc1 (cdr (cdr pr))))
+              (equal (vv/vblkresult-val (vv/vv-to-str vw vc1 0 4)) (res/Ok "data")))))
+         ;; Refusal: negative owner-id (-1) fails at vv-open-lazy instead of minting an unreadable view:
+         (match (vv/vv-open-lazy eb "seg-1-0.adms" mcrc (vv/vv-cache-new -1))
+           ((res/Err (sg/SegBadHeader)) t)
+           (_ nil)))))
+
+;; Run groups in order; return 0 when all pass, else the 1-based failing group index.
+(def- run-groups ((gs (list (fn () bool))) (i i64)) -> i64
+  (cond ((null gs) 0) (((car gs)) (run-groups (cdr gs) (fx+ i 1))) (t i)))
+
+;; Entrypoint returning 0 on pass or the 1-based failing group index.
+(def main () -> i64
+  (run-groups (list g1-range-merge-delta-before-tombs
+                    g2-log-skip-and-chunk-bounds
+                    g3-codec-guards
+                    g4-verified-view-owner-id) 1))

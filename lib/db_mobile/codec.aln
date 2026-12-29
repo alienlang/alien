@@ -133,7 +133,7 @@
 
   ;; Validate the span and require exactly rem non-empty ADSM v2 chunks with no trailing bytes.
   (def adsm-v2-chunks-valid-p ((raw str) (off i64) (end i64) (rem i64)) -> bool
-    (and (fx>= off 0) (fx>= end off) (fx<= end (len raw))
+    (and (fx>= rem 0) (fx>= off 0) (fx>= end off) (fx<= end (len raw))
          (adsm-v2-chunks-loop raw off end rem)))
 
   ;; Push u16 little-endian into sb.
@@ -583,7 +583,7 @@
         (res/Err (CodecBadArg))
         (let* ((plen (ops-admw-size ops 12))
                (tot (fx+ plen 24)))
-          (if (fx> tot max-frame-bytes)
+          (if (or (fx> tot max-frame-bytes) (fx> tot 3670016))
             (res/Err (CodecBadArg))
             (let* (((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) 1) lsn))
                    (h16 (strbuf-to-str sbh))
@@ -837,41 +837,43 @@
   ;; encoded row byte size >= 0, -1 on any validation failure, or -2 when a DbReal needs -0.0 canonicalization.
   (def- fast-val-cols-loop ((cols (list dbt/ColDef)) (limits (vec val/ColLimit)) (vs (vec dbt/DbVal))
                             (pk-idx i64) (pk-col str) (pk i64) (i i64) (used i64)) -> i64
-    (if (null cols)
-      used
-      (let* ((col (car cols)) (is-pk (fx= i pk-idx)) (lim (vec-ref limits i))
-             (tg (col-type-tag (dbt/coldef-type col))))
-        (if (or (fx< tg 0) (and is-pk (not (equal (dbt/coldef-name col) pk-col))))
-          -1
-          (let ((sz
-                 (match (vec-ref vs i)
-                   (dbt/DbNull (if (or is-pk (not (dbt/coldef-nullable col))) -1 1))
-                   ((dbt/DbInt n)
-                    (if (or (not (fx= tg 0)) (not (dbt/db-i61-valid-p n)) (and is-pk (not (fx= n pk)))
-                            (and (val/collimit-has-int-range lim)
-                                 (or (fx< n (val/collimit-min-int lim)) (fx> n (val/collimit-max-int lim)))))
-                      -1 9))
-                   ((dbt/DbReal r)
-                    (cond
-                      ((or (not (fx= tg 1)) (not (sl/dbm-f64-finite-p r))) -1)
-                      ((sl/dbm-neg-zero-p r) -2)
-                      (t 9)))
-                   ((dbt/DbBool _) (if (fx= tg 2) 2 -1))
-                   ((dbt/DbText s)
-                    (let ((sn (len s)))
-                      (if (or (not (fx= tg 3))
-                              (and (val/collimit-has-max-bytes lim) (fx> sn (val/collimit-max-bytes lim)))
-                              (fx> (fx+ 5 sn) (fx- (val/MAX-ROW-BYTES) used)))
-                        -1
-                        (let ((j (bytes-find-non-ascii s 0)))
-                          (if (or (fx= j sn) (sl/dbm-utf8-range-p s j sn)) (fx+ 5 sn) -1)))))
-                   ((dbt/DbBytes b)
-                    (if (or (not (fx= tg 4))
-                            (and (val/collimit-has-max-bytes lim) (fx> (len b) (val/collimit-max-bytes lim))))
-                      -1 (fx+ 5 (len b)))))))
-            (if (or (fx< sz 0) (fx> sz (fx- (val/MAX-ROW-BYTES) used)))
-              (if (fx= sz -2) -2 -1)
-              (fast-val-cols-loop (cdr cols) limits vs pk-idx pk-col pk (fx+ i 1) (fx+ used sz))))))))
+    (cond
+      ((null cols) (if (fx= i (vec-len vs)) used -1))
+      ((fx>= i (vec-len vs)) -1)
+      (t
+       (let* ((col (car cols)) (is-pk (fx= i pk-idx)) (lim (vec-ref limits i))
+              (tg (col-type-tag (dbt/coldef-type col))))
+         (if (or (fx< tg 0) (and is-pk (not (equal (dbt/coldef-name col) pk-col))))
+           -1
+           (let ((sz
+                  (match (vec-ref vs i)
+                    (dbt/DbNull (if (or is-pk (not (dbt/coldef-nullable col))) -1 1))
+                    ((dbt/DbInt n)
+                     (if (or (not (fx= tg 0)) (not (dbt/db-i61-valid-p n)) (and is-pk (not (fx= n pk)))
+                             (and (val/collimit-has-int-range lim)
+                                  (or (fx< n (val/collimit-min-int lim)) (fx> n (val/collimit-max-int lim)))))
+                       -1 9))
+                    ((dbt/DbReal r)
+                     (cond
+                       ((or (not (fx= tg 1)) (not (sl/dbm-f64-finite-p r))) -1)
+                       ((sl/dbm-neg-zero-p r) -2)
+                       (t 9)))
+                    ((dbt/DbBool _) (if (fx= tg 2) 2 -1))
+                    ((dbt/DbText s)
+                     (let ((sn (len s)))
+                       (if (or (not (fx= tg 3))
+                               (and (val/collimit-has-max-bytes lim) (fx> sn (val/collimit-max-bytes lim)))
+                               (fx> (fx+ 5 sn) (fx- (val/MAX-ROW-BYTES) used)))
+                         -1
+                         (let ((j (bytes-find-non-ascii s 0)))
+                           (if (or (fx= j sn) (sl/dbm-utf8-range-p s j sn)) (fx+ 5 sn) -1)))))
+                    ((dbt/DbBytes b)
+                     (if (or (not (fx= tg 4))
+                             (and (val/collimit-has-max-bytes lim) (fx> (len b) (val/collimit-max-bytes lim))))
+                       -1 (fx+ 5 (len b)))))))
+             (if (or (fx< sz 0) (fx> sz (fx- (val/MAX-ROW-BYTES) used)))
+               (if (fx= sz -2) -2 -1)
+               (fast-val-cols-loop (cdr cols) limits vs pk-idx pk-col pk (fx+ i 1) (fx+ used sz)))))))))
 
   ;; Zero-alloc single-pass validation + exact encoded byte-size computation for a row against pre-extracted table
   ;; metadata; returns encoded size >= 0, -1 on validation error, or -2 when -0.0 canonicalization fallback is needed.
@@ -879,7 +881,8 @@
                                     (pk-col str) (ncols i64) (base i64) (row dbt/DbRow)) -> i64
     (let ((pk (dbt/dbrow-pk row))
           (vs (dbt/dbrow-vals row)))
-      (if (or (not (dbt/db-i61-valid-p pk)) (not (fx= (vec-len vs) ncols)) (fx> base (val/MAX-ROW-BYTES)))
+      (if (or (not (dbt/db-i61-valid-p pk)) (not (fx= (vec-len vs) ncols)) (not (fx= (vec-len limits) ncols))
+              (u64>= pk-idx ncols) (u64> base (val/MAX-ROW-BYTES)))
         -1
         (fast-val-cols-loop cols limits vs pk-idx pk-col pk 0 base))))
 

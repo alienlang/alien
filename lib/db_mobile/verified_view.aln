@@ -242,7 +242,7 @@
       -> (res/Result (pair sg/SegHeader (pair VerifiedView VerifiedCache)) sg/SegErr)
     (match vcache
       ((PrivCache cbr oid gen ents)
-       (if (not (eq cbr vv-brand-fn))
+       (if (or (not (eq cbr vv-brand-fn)) (fx< oid 0) (fx>= gen (dbt/DB-U60-MAX)))
          (res/Err (sg/SegBadHeader))
          (let ((n (ext-bytes-len raw)))
            (cond
