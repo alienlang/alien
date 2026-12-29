@@ -447,6 +447,7 @@
 ;;;         all native modes, -Os, -O1/-O2 --check-contracts, AArch64 and compact Wasm32;
 ;;;         every public zero-GC API has an exact 0 B delta over 10,000 reusable rounds.
 ;;;         Convenience urn-validate/urn-valid? allocate metadata and are excluded from that probe.
+;;;   varint_checked     checked LEB128, SLEB128, ZigZag, and QUIC varint codecs
 ;;;   netstring_checked  netstring_checked strict DJB Netstring + SCGI header-block wire validator
 ;;;         (DoS budgets, absolute error offsets, reusable 10-slot meta), zero-alloc streaming frame
 ;;;         scanner, and canonical encoder (--strict-types --caps none, --check-contracts at -O1/-O2,
@@ -2278,6 +2279,7 @@
     ((equal name "logfmt_checked") '(("\"LOGFMT_GC_PROBE_OK\"" "gc-probe-0") ("\"LOGFMT_GC_PROBE_OK\"" "gc-probe-10k")))
     ((equal name "spdx_checked") '(("\"SPDX_CHECKED_ALLOC_OK\"" "gc-probe-0") ("\"SPDX_CHECKED_ALLOC_OK\"" "gc-probe-10000") ("0" "gc-probe")))
     ((equal name "netstring_checked") '(("1" "gc-probe" "--args" "(1)") ("1" "gc-probe" "--args" "(9999)")))
+    ((equal name "varint_checked") '(("10000" "gc-probe-0") ("18000" "gc-probe-8000")))
     ((equal name "urn_checked") '(("0" "gc-probe-0") ("0" "gc-probe-10k")))
     ((equal name "data_uri_checked") '(("0" "gc-probe-1") ("0" "gc-probe-2000") ("0" "gc-probe" "--args" "(0)")))
     ((equal name "email_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)")))
@@ -2465,6 +2467,45 @@
 (def- run-checked-zero-alloc ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (tally (pair i64 i64)))
     -> (pair i64 i64) (!io !fs-ro !exec)
   (run-checked-zero-alloc-opt repo-dir alien tmp-dir name file "-O2" tally))
+
+;; Enforce an exact zero-byte GC64K delta for an already-built varint probe pair.
+(def- run-varint-gc-exact ((tmp str) (opt str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp (cat "varint_checked_alloc_" opt)))
+         (rows (checked-codec-probes "varint_checked")) (short (car rows)) (long (cadr rows)))
+    (if (not (sh/exec-p bin)) (cons (car tally) (fx+ (cdr tally) 1))
+      (let* ((cmd (list bin "--gc-size" "65536" "--gc-stats" "--call"))
+             (r0 (sh/exec-timeout 10 nil (append cmd (cdr short)) ""))
+             (r1 (sh/exec-timeout 10 nil (append cmd (cdr long)) ""))
+             (a0 (sole-gc-stat (at r0 2) "ALLOC_BYTES")) (a1 (sole-gc-stat (at r1 2) "ALLOC_BYTES"))
+             (problem (cat (probe-run-problem r0 (car short)) (probe-run-problem r1 (car long))
+                           (probe-growth-problem (at r0 2) (at r1 2)))))
+        (if (and (equal problem "") (fx= a0 a1))
+          (progn (print (cat "[PASS] varint_checked " opt " GC64K 0 B delta (" (str a0) ")"))
+            (cons (fx+ (car tally) 1) (cdr tally)))
+          (progn (print (cat "[FAIL] varint_checked " opt " GC64K alloc=" (str a0) "/" (str a1) problem))
+            (cons (car tally) (fx+ (cdr tally) 1))))))))
+
+;; Reuse the -O2 probe build and check exact GC64K growth in all native release modes.
+(def- run-varint-gc-checks ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let ((file "tests/stdlib/checked/data/varint_checked_test.aln") (name "varint_checked"))
+    (->> tally
+      (run-varint-gc-exact tmp "-O2")
+      (run-checked-zero-alloc-opt repo alien tmp name file "-O1")
+      (run-varint-gc-exact tmp "-O1")
+      (run-checked-zero-alloc-opt repo alien tmp name file "-Os")
+      (run-varint-gc-exact tmp "-Os"))))
+
+;; The same module must pass the object route as well as the ELF check-only route.
+(def- run-varint-objects ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((file "lib/checked_data_mods/varint_checked.aln")
+         (args (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--fail-on-opt-fallback")))
+    (->> tally
+      (run-marker-check repo "varint_checked x86-64 check-only" (append args '("--target" "x86-64-linux" "--check-only")) nil "0 fallback(s)")
+      (run-marker-check repo "varint_checked AArch64 check-only" (append args '("--target" "aarch64-linux" "--check-only")) nil "0 fallback(s)")
+      (run-marker-check repo "varint_checked x86-64 object"
+        (append args (list "--target" "x86-64-linux" "--out-obj" (sh/path-join tmp "varint-x64.o"))) nil "0 fallback(s)")
+      (run-marker-check repo "varint_checked AArch64 object"
+        (append args (list "--target" "aarch64-linux" "--out-obj" (sh/path-join tmp "varint-a64.o"))) nil "0 fallback(s)"))))
 
 ;; Run a Lean-verified checked codec suite across all native modes, -O2 --fail-on-opt-fallback, AArch64, and Wasm32
 ;; compact, then check that its reuse probe does not allocate per iteration.
@@ -9606,6 +9647,13 @@
     ;; Section netstring_checked: strict DJB Netstring + SCGI conformance on x86-64, AArch64, Wasm32 compact, and --check-contracts.
     (sec "netstring_checked" '((rat run-checked-codec "netstring_checked" "tests/stdlib/checked/data/netstring_checked_test.aln" "NETSTRING_CHECKED_OK ALL_TESTS_PASSED")
       (ra run-modes "netstring_checked --strict-types --caps none --check-contracts" "tests/stdlib/checked/data/netstring_checked_test.aln" ("--strict-types" "--caps" "none" "--check-contracts") "NETSTRING_CHECKED_OK ALL_TESTS_PASSED" (o1 o2))))
+    ;; Section varint_checked: four integer wire formats and a 5000-value compact Wasm stack gate.
+    (sec "varint_checked" '((rat run-checked-codec-wasm-stack "varint_checked"
+      "tests/stdlib/checked/data/varint_checked_test.aln" "VARINT_CHECKED_OK ALL_TESTS_PASSED" nil t)
+      (rat run-varint-gc-checks)
+      (rat run-varint-objects)
+      (ra run-modes "varint_checked --check-contracts" "tests/stdlib/checked/data/varint_checked_test.aln"
+        ("--strict-types" "--caps" "none" "--check-contracts") "VARINT_CHECKED_OK ALL_TESTS_PASSED" (o1 o2))))
     ;; Section urn_checked: strict RFC 8141, contracts, every-API 0 B reuse and multi-target parity.
     (sec "urn_checked" '((rat run-urn-checked)))
     ;; Section email_checked: strict wire grammar, caller contracts, zero-GC and planted semantic faults.
@@ -10247,7 +10295,7 @@
     "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw" "dw_hot" "dw_suite" "dw_core" "dw_regress" "dw_lake" "dw_gpu" "dw_codec" "png" "png_checked" "jpeg"
     "image" "gif" "gif_checked" "webp" "webp_checked" "media")
    (append (append (media-sections) (split-names (split-suites)))
-           (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked"
+           (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked" "uri_template_checked" "varint_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
     "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
@@ -10359,7 +10407,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif")
    (append (media-sections)
-           (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked"
+           (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked" "uri_template_checked" "varint_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "accept_encoding_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
     "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "cron_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -11099,7 +11147,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|cron_checked|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|link_header_checked|url_checked|accept_encoding_checked|range_header_checked|sip_uri_checked|data_uri_checked|ssh_checked|elf_checked|elf_checked_edges|pe_checked|macho_checked|ogg_checked|jpeg_checked|hex_checked|uuid_checked|ulid_checked|json_pointer_checked|bech32_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|x509_dn_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked|email_checked|urn_checked|dns_name_checked|netstring_checked|spdx_checked|logfmt_checked|base58_checked|dotenv_checked|bencode_checked|iban_checked|semver_range_checked|duration_checked|basic_auth_checked|sri_checked|baggage_checked|permissions_policy_checked|punycode_checked|etag_checked|traceparent_checked|http_date_checked|content_disp_checked|content_range_checked|via_header_checked|x_forwarded_for_checked|hsts_checked|server_timing_checked|retry_after_checked|host_header_checked|cookie_checked|prometheus_text_checked|uri_template_checked] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|cron_checked|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|link_header_checked|url_checked|accept_encoding_checked|range_header_checked|sip_uri_checked|data_uri_checked|ssh_checked|elf_checked|elf_checked_edges|pe_checked|macho_checked|ogg_checked|jpeg_checked|hex_checked|uuid_checked|ulid_checked|json_pointer_checked|bech32_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|x509_dn_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked|email_checked|urn_checked|dns_name_checked|netstring_checked|spdx_checked|logfmt_checked|base58_checked|dotenv_checked|bencode_checked|iban_checked|semver_range_checked|duration_checked|basic_auth_checked|sri_checked|baggage_checked|permissions_policy_checked|punycode_checked|etag_checked|traceparent_checked|http_date_checked|content_disp_checked|content_range_checked|via_header_checked|x_forwarded_for_checked|hsts_checked|server_timing_checked|retry_after_checked|host_header_checked|cookie_checked|prometheus_text_checked|uri_template_checked|varint_checked] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn

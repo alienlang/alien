@@ -1,0 +1,285 @@
+;;; Checked, constant-space integer wire codecs (pure; zero steady-state GC).
+;;;   mode 0: DWARF/WebAssembly unsigned LEB128, 0..2^64-1.
+;;;   mode 1: DWARF/WebAssembly signed LEB128, -2^63..2^63-1.
+;;;   mode 2: Protobuf sint64 ZigZag followed by unsigned LEB128.
+;;;   mode 3: QUIC RFC 9000 section 16, big-endian 1/2/4/8 bytes, 0..2^62-1.
+;;; Flags: 0 requires shortest form. FLAG-ALLOW-OVERLONG (1) accepts all
+;;; representable, correctly extended LEB128 encodings up to ten bytes and all
+;;; RFC 9000 widths that hold the value. QUIC permits nonminimal widths except
+;;; where a field's own protocol requires minimal form. Other flags are invalid.
+;;; Emitters always use shortest form.
+;;;
+;;; Public i64 arguments are typed Alien signed 61-bit fixnums at the call
+;;; border. Full-domain values are two unsigned 32-bit limbs (lo, hi), even
+;;; for signed modes (two's-complement bits). Raw i64-vec slots can contain any
+;;; 64-bit pattern and are range checked before any accessor returns a fixnum.
+;;;
+;;; Inputs are half-open slices [start,end). `varint-validate` requires one
+;;; exact encoding; `varint-validate-stream` accepts zero or more adjacent
+;;; encodings; `varint-next-into` reads just the first, ignoring the suffix.
+;;; For iteration, advance to slot 3 after success and stop at end or error.
+;;; On -2, retry from the same start with a larger end (or from the incomplete
+;;; token's start if iterating). No bytes outside the slice are read.
+;;;   0  success
+;;;  -1  bad arguments / short result (offset -1)
+;;;  -2  incomplete with at least one valid completion (offset end)
+;;;  -3  LEB128 continuation or invalid unused bits in byte ten (offset byte ten)
+;;;  -4  nonminimal encoding (offset first byte that makes minimality impossible)
+;;;  -5  trailing bytes in exact one-value validation (offset first extra byte)
+;;; After argument admission the first irrevocable wire fault wins; appending
+;;; bytes cannot move or replace it. In particular QUIC can reject an overlong
+;;; prefix before its declared width is present.
+;;;
+;;; Reusable result/state prefix (8 slots; extra slots and short vectors untouched):
+;;;   0 status [-5..0]; 1 absolute error offset (-1 on success or bad arguments)
+;;;   2 count; 3 absolute next offset; 4 last token start; 5 last token width
+;;;   6 last value lo; 7 last value hi
+;;; Slots 2..7 are -1 on failure. For an empty stream, count is 0, next is end,
+;;; and slots 4..7 are -1. Offsets/counts admit -1 or a nonnegative fixnum;
+;;; width admits -1 or 1..10; limbs admit -1 or 0..2^32-1. The accessor checks
+;;; slots independently, returning -1 on any invalid slot/index or short vector.
+;;; Result fields are outputs only; iteration takes an explicit cursor, not
+;;; trusted input fields from the result vector. `varint-valid?` reads only
+;;; the status, not the consistency of user-edited fields. Only `varint-meta-new` allocates
+;;; when callers reuse owned affine result and destination buffers.
+(module varint_checked
+  (export FLAG-ALLOW-OVERLONG varint-meta-new varint-meta-slot varint-error-offset
+          varint-valid? varint-validate varint-validate-stream varint-next-into
+          varint-wire-size varint-emit-check varint-emit-into)
+
+  ;; Permit representable nonminimal encodings, never invalid high bits.
+  (def FLAG-ALLOW-OVERLONG () -> i64 1)
+
+  ;; Allocate the result once before scanning or iterating.
+  (def varint-meta-new () -> !i64-vec (i64-vec-make 8 -1))
+
+  ;; Reject foreign slot values before their first use as a tagged scalar.
+  (def varint-meta-slot ((m &i64-vec) (slot i64)) -> i64
+    (cond
+      ((or (fx< (i64-vec-len m) 8) (not (u64< slot 8))) -1)
+      ((fx= slot 0)
+       (if (u64<= (u64+ (i64-vec-ref m 0) 5) 5) (i64-vec-ref m 0) -1))
+      ((fx< slot 5)
+       (if (u64< (i64-vec-ref m slot) 1152921504606846976) (i64-vec-ref m slot) -1))
+      ((fx= slot 5)
+       (if (u64< (u64+ (i64-vec-ref m 5) -1) 10) (i64-vec-ref m 5) -1))
+      (t (if (u64<= (i64-vec-ref m slot) 4294967295) (i64-vec-ref m slot) -1))))
+
+  ;; A short or malformed status cannot be mistaken for success.
+  (def varint-valid? ((m &i64-vec)) -> bool (fx= (varint-meta-slot m 0) 0))
+
+  ;; Read a checked absolute fault offset (or -1 when absent).
+  (def varint-error-offset ((m &i64-vec)) -> i64 (varint-meta-slot m 1))
+
+  ;; Commit the complete result only after the caller has checked capacity.
+  (def- result-write ((m !i64-vec) (rc i64) (off i64) (n i64) (next i64)
+                      (start i64) (width i64) (lo i64) (hi i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 n) 3 next)
+      4 start) 5 width) 6 lo) 7 hi))
+
+  ;; Wire and argument errors never expose stale success fields.
+  (def- reject ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (result-write m rc off -1 -1 -1 -1 -1 -1))
+
+  ;; Sign-extend a negative SLEB token whose terminator is before byte ten.
+  (def- sign-extend ((next i64) (bits i64) (lo i64) (hi i64)) -> (values i64 i64 i64)
+    (if (fx< bits 32)
+      (values next (fx+ lo (fx- 4294967296 (fxshl 1 bits))) 4294967295)
+      (values next lo (fx+ hi (fx- 4294967296 (fxshl 1 (fx- bits 32)))))))
+
+  ;; A terminal extension digit is redundant if it repeats the preceding sign.
+  (def- redundant? ((signed bool) (digit i64) (prev-negative bool)) -> bool
+    (if signed
+      (or (and (fx= digit 0) (not prev-negative)) (and (fx= digit 127) prev-negative))
+      (fx= digit 0)))
+
+  ;; Finish a LEB terminator. At bit 63, only 0/1 (unsigned) or 0/127 (signed)
+  ;; fit; the upper six payload bits must be the correct extension regardless of policy.
+  (def- leb-terminal ((p i64) (opts i64) (shift i64) (digit i64) (prev-negative bool)
+                      (lo i64) (hi i64)) -> (values i64 i64 i64)
+    (let ((signed (fx> (fxand opts 1) 0)) (next (fx+ p 1)))
+      (cond
+        ((and (fx= shift 63) (if signed (and (fx> digit 0) (fx< digit 127)) (fx> digit 1)))
+         (values -3 p 0))
+        ((and (fx> (fxand opts 2) 0) (fx> shift 0) (redundant? signed digit prev-negative))
+         (values -4 p 0))
+        ((and signed (fx>= digit 64) (fx< shift 63)) (sign-extend next (fx+ shift 7) lo hi))
+        (t (values next lo hi)))))
+
+  ;; The tenth byte can contribute only bit 63, and cannot continue.
+  (def- scan-leb-tenth ((b &u8-vec) (p i64) (end i64) (opts i64) (lo i64) (hi i64)) -> (values i64 i64 i64)
+    (if (fx= p end) (values -2 end 0)
+      (let ((byte (u8-vec-ref b p)))
+        (if (fx>= byte 128) (values -3 p 0)
+          (leb-terminal p opts 63 byte (fx>= hi 1073741824) lo (fx+ hi (fxshl (fxand byte 1) 31)))))))
+
+  ;; Byte nine contributes bits 56..62; bit 55 is the previous sign.
+  (def- scan-leb-ninth ((b &u8-vec) (p i64) (end i64) (opts i64) (lo i64) (hi i64)) -> (values i64 i64 i64)
+    (let* ((byte (u8-vec-ref b p)) (digit (fxand byte 127)) (high (fx+ hi (fxshl digit 24))))
+      (if (fx>= byte 128)
+        (scan-leb-tenth b (fx+ p 1) end opts lo high)
+        (leb-terminal p opts 56 digit (fx>= hi 8388608) lo high))))
+
+  ;; The first eight LEB digits fit in a single 56-bit fixnum. The wide path
+  ;; continues with two limbs without rereading any bytes.
+  (def- scan-leb ((b &u8-vec) (p i64) (end i64) (opts i64) (shift i64)
+                  (acc i64)) -> (values i64 i64 i64)
+    (requires (and (fx<= p end) (fx<= 0 shift) (fx<= shift 56)))
+    (decreases (fx- end p))
+    (cond
+      ((fx= p end) (values -2 end 0))
+      ((fx= shift 56) (scan-leb-ninth b p end opts (fxand acc 4294967295) (fxshr acc 32)))
+      (t
+       (let* ((byte (u8-vec-ref b p)) (digit (fxand byte 127)) (word (fx+ acc (fxshl digit shift))))
+         (if (fx>= byte 128)
+           (scan-leb b (fx+ p 1) end opts (fx+ shift 7) word)
+           (leb-terminal p opts shift digit (and (fx> shift 0) (fx>= acc (fxshl 1 (fx- shift 1))))
+             (fxand word 4294967295) (fxshr word 32)))))))
+
+  ;; A strict QUIC value of width w > 1 must be at least 2^(4*w - 2).
+  ;; At byte w/2 + 1 the prefix must therefore hold at least 64. Before
+  ;; that byte a minimal completion exists; later bytes cannot change it.
+  (def- scan-quic ((b &u8-vec) (p i64) (end i64) (pivot i64) (left i64)
+                   (lo i64) (hi i64)) -> (values i64 i64 i64)
+    (requires (and (fx<= p end) (fx>= left 0)))
+    (decreases left)
+    (cond
+      ((fx= left 0) (values p lo hi))
+      ((fx= p end) (values -2 end 0))
+      (t
+       (let ((low (fx+ (fxshl (fxand lo 16777215) 8) (u8-vec-ref b p)))
+             (high (fx+ (fxshl hi 8) (fxshr lo 24))))
+         (if (and (fx= left pivot) (fx= high 0) (fx< low 64))
+           (values -4 p 0)
+           (scan-quic b (fx+ p 1) end pivot (fx- left 1) low high))))))
+
+  ;; Return three scalars: (next lo hi) on success, (negative status offset 0) otherwise.
+  (def- scan-value ((b &u8-vec) (p i64) (end i64) (mode i64) (strict bool)) -> (values i64 i64 i64)
+    (cond
+      ((fx= p end) (values -2 end 0))
+      ((fx= mode 3)
+       (let* ((head (u8-vec-ref b p)) (width (fxshl 1 (fxshr head 6)))
+              (pivot (if strict (fxshr width 1) 0)))
+         (scan-quic b (fx+ p 1) end pivot (fx- width 1) (fxand head 63) 0)))
+      (t (scan-leb b p end (fx+ (if (fx= mode 1) 1 0) (if strict 2 0)) 0 0))))
+
+  ;; Commit the scalar scan result, undoing ZigZag only on success.
+  (def- scan-one ((b &u8-vec) (p i64) (end i64) (n i64) (mode i64) (flags i64) (m !i64-vec)) -> !i64-vec
+    (bind (next lo hi) (scan-value b p end mode (fx= flags 0))
+      (cond
+        ((fx< next 0) (reject m next lo))
+        ((fx= mode 2)
+         (let ((mask (if (fx= (fxand lo 1) 0) 0 4294967295)))
+           (result-write m 0 -1 n next p (fx- next p)
+             (fxxor mask (fx+ (fxshr lo 1) (fxshl (fxand hi 1) 31))) (fxxor mask (fxshr hi 1)))))
+        (t (result-write m 0 -1 n next p (fx- next p) lo hi)))))
+
+  ;; Admit all slice and format arguments before reading input.
+  (def- scan-args? ((b &u8-vec) (p i64) (end i64) (mode i64) (flags i64)) -> bool
+    (and (u64< mode 4) (u64<= flags 1) (u64<= p end) (u64<= end (u8-vec-len b))))
+
+  ;; Advance from an explicit cursor; the output vector need not be initialized.
+  (def varint-next-into ((b &u8-vec) (p i64) (end i64) (mode i64) (flags i64)
+                         (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 8) m)
+          ((not (scan-args? b p end mode flags)) (reject m -1 -1))
+          (t (scan-one b p end 1 mode flags m))))
+
+  ;; Validate exactly one token, checking trailing bytes only after token success.
+  (def varint-validate ((b &u8-vec) (start i64) (end i64) (mode i64) (flags i64)
+                         (m !i64-vec)) -> !i64-vec
+    (let (((r !i64-vec) (varint-next-into b start end mode flags m)))
+      (if (varint-valid? r)
+        (let ((next (varint-meta-slot r 3)))
+          (if (fx< next end) (reject r -5 next) r))
+        r)))
+
+  ;; Reuse one result while walking adjacent tokens; never scan beyond a fault.
+  (def- scan-stream ((b &u8-vec) (p i64) (end i64) (count i64) (mode i64) (flags i64)
+                      (m !i64-vec)) -> !i64-vec
+    (requires (fx< p end))
+    (decreases (fx- end p))
+    (let (((r !i64-vec) (scan-one b p end count mode flags m)))
+      (if (varint-valid? r)
+        (let ((next (varint-meta-slot r 3)))
+          (if (fx< next end) (scan-stream b next end (fx+ count 1) mode flags r) r))
+        r)))
+
+  ;; Validate a sequence with no prepass, including the empty sequence.
+  (def varint-validate-stream ((b &u8-vec) (start i64) (end i64) (mode i64) (flags i64)
+                                (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 8) m)
+          ((not (scan-args? b start end mode flags)) (reject m -1 -1))
+          ((fx= start end) (result-write m 0 -1 0 end -1 -1 -1 -1))
+          (t (scan-stream b start end 1 mode flags m))))
+
+  ;; Preserve the seven high-limb bits that cross into the low limb.
+  (def- shift7-lo ((lo i64) (hi i64)) -> i64
+    (fx+ (fxshr lo 7) (fxshl (fxand hi 127) 25)))
+
+  ;; Canonical width is the first group that can hold the remaining bits.
+  (def- leb-size ((lo i64) (hi i64) (n i64)) -> i64
+    (decreases (fx- 10 n))
+    (if (and (fx= hi 0) (fx< lo 128)) n
+      (leb-size (shift7-lo lo hi) (fxshr hi 7) (fx+ n 1))))
+
+  ;; ZigZag doubles signed magnitude adjusted by one for negatives. SLEB
+  ;; uses the same width: its sign bit takes the place of ZigZag's parity.
+  (def- zigzag-lo ((lo i64) (hi i64)) -> i64
+    (fxxor (fxshl (fxand lo 2147483647) 1) (if (fx>= hi 2147483648) 4294967295 0)))
+
+  ;; Carry the low limb's top bit into the high limb before complementing.
+  (def- zigzag-hi ((lo i64) (hi i64)) -> i64
+    (fxxor (fx+ (fxshl (fxand hi 2147483647) 1) (fxshr lo 31))
+      (if (fx>= hi 2147483648) 4294967295 0)))
+
+  ;; Return exact canonical size (or -1 for invalid mode, limbs or QUIC range).
+  (def varint-wire-size ((mode i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((not (and (u64< mode 4) (u64<= lo 4294967295) (u64<= hi 4294967295))) -1)
+      ((fx= mode 3)
+       (cond ((and (fx= hi 0) (fx< lo 64)) 1)
+             ((and (fx= hi 0) (fx< lo 16384)) 2)
+             ((and (fx= hi 0) (fx< lo 1073741824)) 4)
+             ((fx< hi 1073741824) 8)
+             (t -1)))
+      ((fx= mode 0) (leb-size lo hi 1))
+      (t (leb-size (zigzag-lo lo hi) (zigzag-hi lo hi) 1))))
+
+  ;; Check the exact size and room before any destination write.
+  (def varint-emit-check ((dst &u8-vec) (pos i64) (mode i64) (lo i64) (hi i64)) -> i64
+    (let ((n (varint-wire-size mode lo hi)) (len (u8-vec-len dst)))
+      (if (and (fx> n 0) (u64<= pos len) (fx<= n (fx- len pos))) n -1)))
+
+  ;; Emit LEB from low to high bits; arithmetic shifts preserve a negative
+  ;; SLEB value's sign even at the tenth digit.
+  (def- emit-leb ((dst !u8-vec) (pos i64) (left i64) (lo i64) (hi i64) (negative bool)) -> !u8-vec
+    (requires (fx> left 0))
+    (decreases left)
+    (let ((digit (fxand lo 127)))
+      (if (fx= left 1) (u8-vec-set dst pos digit)
+        (emit-leb (u8-vec-set dst pos (fx+ digit 128)) (fx+ pos 1) (fx- left 1)
+          (shift7-lo lo hi) (fx+ (fxshr hi 7) (if negative 4261412864 0)) negative))))
+
+  ;; Write from least to most significant byte, adding the width bits only
+  ;; at the first wire byte. Room was checked for the complete span.
+  (def- emit-quic ((dst !u8-vec) (pos i64) (left i64) (lo i64) (hi i64) (prefix i64)) -> !u8-vec
+    (requires (fx> left 0))
+    (decreases left)
+    (let ((digit (fxand lo 255)))
+      (if (fx= left 1) (u8-vec-set dst pos (fx+ digit prefix))
+        (emit-quic (u8-vec-set dst pos digit) (fx- pos 1) (fx- left 1)
+          (fx+ (fxshr lo 8) (fxshl (fxand hi 255) 24)) (fxshr hi 8) prefix))))
+
+  ;; Encode a value atomically into a caller-owned destination; on any refusal
+  ;; return dst unchanged. Use varint-emit-check to distinguish refusal.
+  (def varint-emit-into ((dst !u8-vec) (pos i64) (mode i64) (lo i64) (hi i64)) -> !u8-vec
+    (let ((n (varint-emit-check dst pos mode lo hi)))
+      (cond
+        ((fx< n 0) dst)
+        ((fx= mode 3)
+         (let ((prefix (case n (1 0) (2 64) (4 128) (else 192))))
+           (emit-quic dst (fx- (fx+ pos n) 1) n lo hi prefix)))
+        ((fx= mode 2) (emit-leb dst pos n (zigzag-lo lo hi) (zigzag-hi lo hi) nil))
+        (t (emit-leb dst pos n lo hi (and (fx= mode 1) (fx>= hi 2147483648))))))))
