@@ -464,9 +464,6 @@
                   ((fx> (fx* cnt w) 268435456) (cons -4 nil))
                   (t (cons 0 (bp-loop src cnt w bits (fx- (fxshl 1 bits) 1) 0 1 0 0
                               (strbuf-new (if (fx> (fx* cnt w) 65536) 65536 (fx* cnt w))))))))))))))
-  ;; A bitpacked column, or nil when malformed or when it does not fit in one Alien string.
-  (def- decode-bits ((count int) (w i64) (src str)) -> (? str) (cdr (decode-bits-st count w src)))
-
   ;; Appends one run of identical 4- or 8-byte lanes without slicing temporary strings.
   (def- rle-fill32 ((v i64) (n i64) (out !strbuf)) -> !strbuf
     (if (fx<= n 0) out (rle-fill32 v (fx- n 1) (strbuf-push-u32! out v))))
@@ -512,9 +509,6 @@
                   (t
                    (cons 0 (rle-loop src w rec 4 runs cnt
                              (strbuf-new (if (fx> (fx* cnt w) 65536) 65536 (fx* cnt w))))))))))))))
-  ;; An RLE column, or nil when malformed or when it does not fit in one Alien string.
-  (def- decode-rle ((count int) (w i64) (src str)) -> (? str) (cdr (decode-rle-st count w src)))
-
   ;; One wire column with its status: 0 with the column, -3 when malformed, -4 when it does
   ;; not fit in one Alien string. Bitpack is integer-only, and unknown tags fail closed.
   (def- decode-column-st ((count int) (w i64) (tag i64) (is-float bool) (src str)) -> (pair i64 (? str))
