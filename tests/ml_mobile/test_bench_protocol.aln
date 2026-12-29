@@ -263,7 +263,7 @@
             (if (fx= tot 0)
               (progn
                 (print (cat "[PASS] bench_protocol: ampk-bench-v13 protocol, 7 pure modules, on-disk e2e + "
-                            "BP-30/33/36/37 + 14 attacks, 63 git-history tests, 195 Section 4 fixtures, & adversarial chart boundaries"))
+                            "BP-30/33/36/37 + 14 attacks, git-history tests, 195 Section 4 fixtures, & adversarial chart boundaries"))
                 0)
               (progn (print-err (cat "[FAIL] bench_protocol: " (str tot) " fixture failure(s)")) 1))))))))
 

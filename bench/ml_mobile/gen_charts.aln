@@ -16,6 +16,7 @@
 (import bench_replay :as br)
 (import bench_screens :as bs)
 (import bench_svg :as bv)
+(import devtools.git_env :as ge)
 (import result :as res)
 (import macros :as m)
 (import sh :as sh)
@@ -499,7 +500,7 @@
 
 ;; Run `git -C root <args>` and return its stdout. A nonzero exit is always an error, never empty output.
 (def- git-out ((root str) (args (list str))) -> (res/Result str str) !exec
-  (let ((r (sh/exec-cmd (append (list "git" "-C" root) args) "")))
+  (let ((r (ge/git-exec-cmd (append (list "git" "-C" root) args) "")))
     (if (fx= (at r 0) 0)
       (res/Ok (at r 1))
       (res/Err (cat "git " (car args) " failed (exit " (str (at r 0)) "): " (s/trim (at r 2)))))))
@@ -613,19 +614,51 @@
     (let ((ln (s/trim (car lines))))
       (if (and (fx> (len ln) 0) (not (s/starts-with ln "#"))) t (has-real-signer-line? (cdr lines))))))
 
+;; True iff the first gpgsig line of the raw commit is an SSH signature. It reads all lines: the gpgsig of a
+;; signed commit stands before the text, and an armour only in the text is refused by verify-commit. Git chooses
+;; its verifier from the gpgsig header, not gpg.format, so a PGP or X.509 signed commit must be refused here.
+(def- gpgsig-ssh-header? ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "gpgsig -----BEGIN SSH SIGNATURE-----") t)
+    ((s/starts-with (car lines) "gpgsig") nil)
+    (t (gpgsig-ssh-header? (cdr lines)))))
+
+;; Read the raw commit object and require an SSH gpgsig header.
+(def- commit-ssh-gpgsig? ((root str) (commit str)) -> (res/Result bool str) !exec
+  (let ((r (ge/git-exec-cmd (list "git" "-C" root "cat-file" "commit" commit) "")))
+    (if (not (fx= (at r 0) 0))
+      (res/Err (cat "commit " commit ": cannot read raw commit object: " (s/trim (at r 2))))
+      (res/Ok (gpgsig-ssh-header? (s/split-lines (at r 1)))))))
+
 ;; Verify git SSH commit signature strictly against trusted signers text from <base-ref> (BP-23: never HEAD worktree!).
+;; The ssh-keygen program is pinned via -c so ambient gpg.ssh.program config
+;; (GIT_CONFIG_* or include.path) cannot redirect verification to a fake tool.
+;; The gpg.program and gpg.x509.program pins to /bin/false are defense-in-depth:
+;; the gpgsig header gate above already refuses PGP/X.509 before verify-commit runs.
 (def- verify-commit-signed-with-text ((root str) (commit str) (signers-txt str) (tmp-dir str))
   -> (res/Result bool str) (!fs !fs-ro !exec)
   (if (not (has-real-signer-line? (split-lines signers-txt)))
     (res/Err (cat "commit " commit ": trusted .github/ALLOWED_SIGNERS from base-ref missing or has zero pinned signer keys"))
-    (let* ((sp (sh/path-join tmp-dir "allowed_signers"))
-           (_ (write-file sp signers-txt))
-           (r (sh/exec-cmd (list "git" "-C" root "-c" "gpg.format=ssh"
-                                 "-c" (cat "gpg.ssh.allowedSignersFile=" sp)
-                                 "verify-commit" commit) "")))
-      (if (fx= (at r 0) 0)
-        (res/Ok t)
-        (res/Err (cat "commit " commit " failed git verify-commit against base-ref ALLOWED_SIGNERS: " (s/trim (at r 2))))))))
+    (match (commit-ssh-gpgsig? root commit)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ssh?)
+       (if ssh?
+         (let ((sk (sh/which "ssh-keygen")))
+           (if (null sk)
+             (res/Err (cat "commit " commit ": ssh-keygen not found, cannot verify SSH signature"))
+             (let* ((sp (sh/path-join tmp-dir "allowed_signers"))
+                    (_ (write-file sp signers-txt))
+                    (r (ge/git-exec-cmd (list "git" "-C" root "-c" "gpg.format=ssh"
+                                          "-c" "gpg.program=/bin/false"
+                                          "-c" "gpg.x509.program=/bin/false"
+                                          "-c" (cat "gpg.ssh.allowedSignersFile=" sp)
+                                          "-c" (cat "gpg.ssh.program=" sk)
+                                          "verify-commit" commit) "")))
+               (if (fx= (at r 0) 0)
+                 (res/Ok t)
+                 (res/Err (cat "commit " commit " failed git verify-commit against base-ref ALLOWED_SIGNERS: " (s/trim (at r 2))))))))
+         (res/Err (cat "commit " commit ": gpgsig header is not an SSH signature (PGP/X.509/missing), rejected")))))))
 
 ;; Check whether a single referenced archive path under bench/ml_mobile/ is intact at git commit `commit`.
 (def- git-file-hash-ok? ((root str) (commit str) (rel-in-bench str) (want-sha str))

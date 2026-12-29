@@ -1,0 +1,87 @@
+;;; lib/devtools/git_env.aln -- Fixed-list GIT_* scrubber for the non-interactive local git calls in this tree.
+;;;
+;;; A fixed list of the names that can send git elsewhere or change what it
+;;; reads, given as (name . nil) unset pairs to sh/exec-env, needs no listing
+;;; of the environment and can never refuse. Zero environment enumeration,
+;;; zero `env -0`, zero refusal path (no exit 127 on GIT_FOO-BAR=1 or 6000
+;;; vars), zero secret values on any command line: only names travel as
+;;; `env -u NAME`, never values. The list is ALWAYS non-empty, so sh/exec-env
+;;; ALWAYS resolves bare argv[0] via its safe PATH (system dirs then absolute
+;;; PATH entries, never CWD), even when the caller has zero GIT_* set.
+;;;
+;;; The fixed list covers repo redirection (GIT_DIR, work-tree, index, object,
+;;; common-dir, namespace, prefix), pathspec mode (literal, glob, noglob,
+;;; icase), quarantine and implicit-work-tree state, attr files, and every
+;;; GIT_TRACE* family, so ambient trace or pathspec settings cannot hide files
+;;; or leak output into results.
+;;;
+;;; GIT_CONFIG_COUNT / GIT_CONFIG_KEY_* / GIT_CONFIG_VALUE_* and
+;;; GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM / GIT_CONFIG_PARAMETERS are kept
+;;; deliberately so a user safe.directory passed as config survives on every
+;;; channel git accepts (including `git -c safe.directory=...` in commit
+;;; hooks), matching lib/devtools/os_ref_lookup.aln. HOME and XDG_CONFIG_HOME
+;;; also still reach git (they only locate the user's config); only the listed
+;;; redirect, pathspec, trace, attr, and override variables are scrubbed.
+;;; Other GIT_* names stay unsanitized: GIT_SSH / GIT_SSH_COMMAND /
+;;; GIT_SSH_VARIANT, editors (GIT_EDITOR, GIT_SEQUENCE_EDITOR), pagers
+;;; (GIT_PAGER, PAGER), GIT_ASKPASS, GIT_PROXY_COMMAND, and GIT_DIFF_TOOL are
+;;; never invoked by these non-interactive local read-only git calls
+;;; (ls-tree, show, rev-list, diff --name-only, verify-commit, log,
+;;; rev-parse, reset, clone), so they cannot change what the call returns.
+(module devtools.git_env
+  (import sh :as sh)
+  (export git-scrub-pairs git-exec-cmd)
+
+  ;; One shared helper: the fixed 46-name list as (name . nil) unset pairs.
+  (def git-scrub-pairs () -> (list (pair str (? str)))
+    (list (cons "GIT_DIR" nil)
+          (cons "GIT_WORK_TREE" nil)
+          (cons "GIT_INDEX_FILE" nil)
+          (cons "GIT_OBJECT_DIRECTORY" nil)
+          (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
+          (cons "GIT_COMMON_DIR" nil)
+          (cons "GIT_NAMESPACE" nil)
+          (cons "GIT_SUPER_PREFIX" nil)
+          (cons "GIT_PREFIX" nil)
+          (cons "GIT_CONFIG" nil)
+          (cons "GIT_CONFIG_NOSYSTEM" nil)
+          (cons "GIT_EXEC_PATH" nil)
+          (cons "GIT_TEMPLATE_DIR" nil)
+          (cons "GIT_GRAFT_FILE" nil)
+          (cons "GIT_REPLACE_REF_BASE" nil)
+          (cons "GIT_NO_REPLACE_OBJECTS" nil)
+          (cons "GIT_SHALLOW_FILE" nil)
+          (cons "GIT_EXTERNAL_DIFF" nil)
+          (cons "GIT_DIFF_OPTS" nil)
+          (cons "GIT_ATTR_NOSYSTEM" nil)
+          (cons "GIT_CEILING_DIRECTORIES" nil)
+          (cons "GIT_DISCOVERY_ACROSS_FILESYSTEM" nil)
+          (cons "GIT_LITERAL_PATHSPECS" nil)
+          (cons "GIT_GLOB_PATHSPECS" nil)
+          (cons "GIT_NOGLOB_PATHSPECS" nil)
+          (cons "GIT_ICASE_PATHSPECS" nil)
+          (cons "GIT_QUARANTINE_PATH" nil)
+          (cons "GIT_IMPLICIT_WORK_TREE" nil)
+          (cons "GIT_ATTR_GLOBAL" nil)
+          (cons "GIT_ATTR_SYSTEM" nil)
+          (cons "GIT_ATTR_SOURCE" nil)
+          (cons "GIT_TRACE" nil)
+          (cons "GIT_TRACE2" nil)
+          (cons "GIT_TRACE2_EVENT" nil)
+          (cons "GIT_TRACE2_PERF" nil)
+          (cons "GIT_TRACE_SETUP" nil)
+          (cons "GIT_TRACE_REFS" nil)
+          (cons "GIT_TRACE_PERFORMANCE" nil)
+          (cons "GIT_TRACE_PACK_ACCESS" nil)
+          (cons "GIT_TRACE_PACKET" nil)
+          (cons "GIT_TRACE_PACKFILE" nil)
+          (cons "GIT_TRACE_FSMONITOR" nil)
+          (cons "GIT_TRACE_SHALLOW" nil)
+          (cons "GIT_TRACE_BARE" nil)
+          (cons "GIT_TRACE_CURL" nil)
+          (cons "GIT_TRACE_WORKING_TREE_ENCODING" nil)))
+
+  ;; Run argv with every listed GIT_* unset via sh/exec-env. The pairs are
+  ;; non-empty by construction, so resolution always uses the safe PATH.
+  (def git-exec-cmd ((argv (list str)) (stdin (? str))) -> (tuple i64 str str) !exec
+    (sh/exec-env (git-scrub-pairs) argv stdin)))
