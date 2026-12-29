@@ -1,0 +1,641 @@
+;;; Pure-Alien Linux C-ABI tests for the freestanding layout object.
+;;; From the repo root: build/alien -Os --lib-dir lib --file <this> --link-lib m --link-lib dl --link-exe <exe>
+;;; ALIEN_NO_SIMD=1 runs the scalar arm first. ALIEN_V128_LAYOUT_BENCH=1 adds unpinned timings.
+
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-close "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((key i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-clear "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-flags "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-enable "feenableexcept" ((flags i32)) -> i32)
+(extern-c c-enabled "fegetexcept" () -> i32)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limits c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-alarm "alarm" ((seconds i32)) -> i32)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+
+;; Fail with a specific assertion, not a generic test process status.
+(def- must! ((ok bool) (label str)) -> i64 (if ok 0 (error (cat "v128 layout: " label))))
+
+;; Keep entry names in the same slot order as the test driver's ABI dispatch.
+(def- names () -> (vec str)
+  (vec "sep_conv1d_horiz_f32" "sep_conv1d_vert_f32" "rgb_to_luma_planar_f32" "nchw_to_nhwc_f32"
+       "nhwc_to_nchw_f32" "fill_f32" "transpose_2d_f32" "pack_row_panel_f32" "unpack_row_panel_f32"
+       "pad_2d_f32" "permute_3d_f32" "layout_check_overlap" "layout_init" "layout_has_simd"))
+
+;; Resolve every symbol; a missing export is a setup failure, never a caught mutant.
+(def- entries ((h i64) (ns (vec str)) (i i64) (ps (vec i64))) -> (vec i64) !ffi
+  (if (= i (len ns)) ps
+    (let* ((name (cat "v128_" (at ns i))) (p (c-sym h name)))
+      (must! (not (= p 0)) (cat "missing " name))
+      (entries h ns (fx+ i 1) (vec-push ps p)))))
+
+;; Keep the verified shared object loaded for the lifetime of its addresses.
+(def- (with-api !e) ((so str) (f (fn ((vec i64)) i64 !e))) -> i64 (!ffi !try !e)
+  (let ((lib (c-open so 2)))
+    (must! (not (= lib 0)) (cat "dlopen " so))
+    (unwind-protect (funcall f (entries lib (names) 0 (vec)))
+      (must! (= (c-close lib) 0) "dlclose"))))
+
+;; Pass exact 64-bit ABI words, including synthetic high addresses and negative sizes.
+(defmacro aw (a i)
+  `(let ((v# (at ,a ,i))) (u64 (if (< v# 0) (+ v# 18446744073709551616) v#))))
+
+;; Invoke layout operations; the explicit token replaces a mutable process-wide dispatch cache.
+(def- invoke ((api (vec i64)) (op i64) (a (vec int)) (mode i64)) -> i64 !ffi
+  (let ((f (at api op)))
+    (cond
+      ((fx< op 3)
+       (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64 u64 u64 u64 i64) -> i64) f
+         (aw a 0) (aw a 1) (aw a 2) (aw a 3) (aw a 4) (aw a 5) (aw a 6) (aw a 7) (aw a 8) mode))
+      ((or (fx< op 5) (= op 6))
+       (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64 u64 u64 i64) -> i64) f
+         (aw a 0) (aw a 1) (aw a 2) (aw a 3) (aw a 4) (aw a 5) (aw a 6) (aw a 7) mode))
+      ((= op 5)
+       (call-c-fn (c-fn (u64 u64 u64 u64 i64) -> i64) f (aw a 0) (aw a 1) (aw a 2) (aw a 3) mode))
+      ((= op 9)
+       (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64 i64) -> i64) f
+         (aw a 0) (aw a 1) (aw a 2) (aw a 3) (aw a 4) (aw a 5) (aw a 6) (aw a 7) (aw a 8) (aw a 9) (aw a 10) mode))
+      ((= op 11)
+       (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) f (aw a 0) (aw a 1) (aw a 2) (aw a 3)))
+      (t (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64 u64 i64) -> i64) f
+         (aw a 0) (aw a 1) (aw a 2) (aw a 3) (aw a 4) (aw a 5) (aw a 6) mode)))))
+
+;; Check both choices and reject non-token values without any persistent state.
+(def- mode! ((api (vec i64)) (off i64)) -> i64 !ffi
+  (let ((mode (call-c-fn (c-fn (i64) -> i64) (at api 12) off)) (has (at api 13)))
+    (must! (= mode (if (= off 0) 1 0)) "init dispatch token")
+    (must! (= (call-c-fn (c-fn (i64) -> i64) has mode) mode) "has_simd dispatch token")
+    (must! (= (call-c-fn (c-fn (i64) -> i64) has 2) 0) "invalid token selected SIMD")
+    mode))
+
+;; Walk indices for effects without allocating a result collection.
+(def- (each !e) ((i i64) (n i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0 (progn (funcall f i) (each (fx+ i 1) n f))))
+
+;; Walk a fixture list without allocating a mapped copy.
+(def- (for-cases a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (funcall f (car xs)) (for-cases (cdr xs) f))))
+
+;; Allocate independent spans between two PROT_NONE pages, aligning each live range
+;; against the left or right guard. Empty buffers point into a guard.
+(def- (with-buffers !e) ((pg i64) (right bool) (sizes (list i64)) (ps (vec i64)) (f (fn ((vec i64)) i64 !e)))
+    -> i64 (!ffi !try !e)
+  (if (null sizes) (funcall f ps)
+    (let* ((bytes (fx* 4 (car sizes))) (span (fx* pg (fx/ (fx+ bytes (fx- pg 1)) pg)))
+           (total (fx+ span (fx* 2 pg))) (base (c-mmap 0 total 0 34 -1 0)))
+      (must! (not (= base 18446744073709551615)) "mmap returned MAP_FAILED")
+      (unwind-protect
+        (let ((data (ffi-ptr-add base pg)))
+          (if (= span 0) 0 (must! (= (c-mprotect data span 3) 0) "mprotect middle pages"))
+          (with-buffers pg right (cdr sizes) (vec-push ps (ffi-ptr-add data (if right (fx- span bytes) 0))) f))
+        (must! (= (c-munmap base total) 0) "munmap")))))
+
+;; Write and read exact integer encodings, never converting NaNs through FP.
+(def- word! ((p i64) (i i64) (bits i64)) -> i64 !ffi
+  (ffi-write-i32 p (fx* i 4) (if (fx> bits 2147483647) (fx- bits 4294967296) bits)) 0)
+
+;; Read one f32 word without interpreting any of its bits.
+(def- bits-at ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+;; Widen only finite fixture values (or outputs of arithmetic under test).
+(def- f32-at ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Unique finite and NaN payloads, mixed with -0.0 and the smallest subnormal.
+(def- pattern ((i i64)) -> i64
+  (cond ((= (fxmod i 13) 0) 2147483648) ((= (fxmod i 13) 1) (fx+ 2143289344 i))
+        ((= (fxmod i 13) 2) (fx+ 4286578688 i)) ((= (fxmod i 13) 3) 1)
+        ((= (fxmod i 13) 4) (fx+ 2139095040 i)) (t (fx+ 1065353216 i))))
+
+;; Distinguish missed writes and writes into stride gaps from valid results.
+(def- poison! ((p i64) (n i64)) -> i64 !ffi
+  (if (= n 0) 0 (progn (ffi-memset p 165 (fx* 4 n)) 0)))
+
+;; Return the first failing index, or -1 only after checking all words.
+(def- bad-index ((i i64) (n i64) (ok? (fn (i64) bool !ffi))) -> i64 !ffi
+  (cond ((fx>= i n) -1) ((funcall ok? i) (bad-index (fx+ i 1) n ok?)) (t i)))
+
+;; Time batches without allocation in the output checks or clearing inside the timed interval.
+(def- repeat-kernel! ((api (vec i64)) (op i64) (a (vec int)) (mode i64) (want i64) (left i64)) -> i64 !ffi
+  (if (= left 0) 0
+    (progn (must! (= (invoke api op a mode) want) "benchmark dispatch changed")
+           (repeat-kernel! api op a mode want (fx- left 1)))))
+
+;; Poison before each arm and check the entire output immediately after the sample.
+(def- sample! ((api (vec i64)) (op i64) (a (vec int)) (out i64) (n i64) (mode i64) (reps i64) (ok? (fn (i64) bool !ffi)))
+    -> i64 (!io !ffi)
+  (poison! out n)
+  (let* ((start (sys-time-ns)) (_ (repeat-kernel! api op a mode mode reps)) (elapsed (fx- (sys-time-ns) start)))
+    (must! (fx> elapsed 0) "benchmark clock did not advance")
+    (must! (= (bad-index 0 n ok?) -1) (cat "benchmark output mismatch: " (at (names) op)))
+    elapsed))
+
+;; Alternate arm order and report medians after one checked warm-up per arm.
+(def- bench-rounds! ((api (vec i64)) (op i64) (a (vec int)) (out i64) (n i64) (reps i64) (ok? (fn (i64) bool !ffi))
+                     (round i64) (on (list i64)) (off (list i64))) -> i64 (!io !ffi)
+  (if (= round 5)
+    (let ((wide (nth 2 (s/sort-i64s on))) (scalar (nth 2 (s/sort-i64s off))))
+      (print (cat "[BENCH] unpinned " (at (names) op) " words=" (str n) " reps=" (str reps)
+                  " SIMD_ns=" (str wide) " scalar_ns=" (str scalar) " scalar/SIMD=" (str (f64/ (f64 scalar) (f64 wide))))) 0)
+    (let* ((first (fxmod round 2)) (x (sample! api op a out n first reps ok?))
+           (y (sample! api op a out n (fx- 1 first) reps ok?)))
+      (bench-rounds! api op a out n reps ok? (fx+ round 1) (cons (if (= first 1) x y) on) (cons (if (= first 0) x y) off)))))
+
+;; Shared oracle path. Only a successful kernel call with wrong output can kill a mutant.
+(def- trial! ((api (vec i64)) (op i64) (a (vec int)) (out i64) (n i64) (mode i64) (wide bool) (reps i64)
+              (fp i64) (ok? (fn (i64) bool !ffi))) -> i64 (!io !ffi)
+  (if (fx> reps 0)
+    (progn (sample! api op a out n 0 1 ok?) (sample! api op a out n 1 1 ok?)
+           (bench-rounds! api op a out n reps ok? 0 nil nil) -1)
+    (progn
+      (poison! out n)
+      (if (= fp 0) 0 (must! (= (c-clear fp) 0) "clear FP flags"))
+      (let* ((rc (invoke api op a mode)) (flags (if (= fp 0) 0 (c-flags fp))))
+        (must! (= rc (if wide mode 0)) (cat (at (names) op) " unexpected dispatch " (str rc)))
+        (must! (= flags 0) (cat (at (names) op) " raised FP flags " (str flags)))
+        (bad-index 0 n ok?)))))
+
+;; Finite signed inputs have a different phase in each plane.
+(def- fixture! ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (each 0 n (lambda ((i i64)) -> i64
+    (ffi-write-f32 p (fx* i 4) (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) seed) 251) 125)) 127.0)) 0)))
+
+;; Clip one reference coordinate to a non-empty axis.
+(def- clip ((x i64) (n i64)) -> i64 (cond ((fx< x 0) 0) ((fx>= x n) (fx- n 1)) (t x)))
+
+;; Independent f64 coordinate-based convolution. No shared indexing or rounding code with the kernel.
+(def- conv-ref ((p i64) (k i64) (w i64) (h i64) (r i64) (x i64) (y i64) (vert bool) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx> j (fx* 2 r)) acc
+    (let* ((delta (fx- j r)) (xx (if vert x (clip (fx+ x delta) w))) (yy (if vert (clip (fx+ y delta) h) y)))
+      (conv-ref p k w h r x y vert (fx+ j 1)
+        (f64+ acc (f64* (f32-at k j) (f32-at p (fx+ (fx* yy w) xx))))))))
+
+;; Both comparisons are ordered, so NaN and either infinity are mismatches.
+(def- close? ((got f64) (want f64)) -> bool
+  (let ((delta (f64- got want))) (and (f64< -1.0e-6 delta) (f64< delta 1.0e-6))))
+
+;; Check each convolution output, including both clamped fringes and odd vector tails.
+(def- conv-case! ((api (vec i64)) (pg i64) (right bool) (mode i64) (reps i64) (op i64) (w i64) (h i64) (r i64))
+    -> i64 (!io !ffi !try)
+  (let ((n (fx* w h)) (nk (fx+ 1 (fx* 2 r))))
+    (with-buffers pg right (list n n nk) (vec) (lambda ((ps (vec i64))) -> i64
+      (let ((out (at ps 0)) (src (at ps 1)) (k (at ps 2)))
+        (fixture! src n 11)
+        (each 0 nk (lambda ((i i64)) -> i64
+          (ffi-write-f32 k (fx* 4 i) (f64/ (f64 (fx- (fxmod (fx+ i 3) 7) 2)) (f64 (fx* 4 nk)))) 0))
+        (trial! api op (vec out n src n k nk w h r) out n mode
+          (and (fx> h 0) (fx>= w (if (= op 0) (fx+ 4 (fx* 2 r)) 4))) reps 0
+          (lambda ((i i64)) -> bool
+            (close? (f32-at out i) (conv-ref src k w h r (fxmod i w) (fx/ i w) (= op 1) 0 0.0)))))))))
+
+;; Reference BT.709 coefficients are decimal f64, applied to the stored inputs.
+(def- luma-case! ((api (vec i64)) (pg i64) (right bool) (mode i64) (reps i64) (n i64)) -> i64 (!io !ffi !try)
+  (with-buffers pg right (list n n n n) (vec) (lambda ((ps (vec i64))) -> i64
+    (let ((out (at ps 0)) (r (at ps 1)) (g (at ps 2)) (b (at ps 3)))
+      (fixture! r n 1) (fixture! g n 62) (fixture! b n 131)
+      (trial! api 2 (vec out n r n g n b n n) out n mode (fx>= n 4) reps 0
+        (lambda ((i i64)) -> bool
+          (close? (f32-at out i)
+            (f64+ (f64+ (f64* 0.2126 (f32-at r i)) (f64* 0.7152 (f32-at g i))) (f64* 0.0722 (f32-at b i))))))))))
+
+;; Append operation-specific dimensions to the common pointer/capacity arguments.
+(def- append-dims ((args (vec int)) (dims (vec i64)) (i i64)) -> (vec int)
+  (if (= i (len dims)) args (append-dims (vec-push args (at dims i)) dims (fx+ i 1))))
+
+;; Run a movement operation against a coordinate oracle with a sticky FP flag check.
+(def- words-case! ((api (vec i64)) (pg i64) (right bool) (mode i64) (reps i64) (fp i64) (op i64)
+                   (dn i64) (sn i64) (dims (vec i64)) (wide bool) (ref (fn (i64) i64 !pure))) -> i64 (!io !ffi !try)
+  (with-buffers pg right (list dn sn) (vec) (lambda ((ps (vec i64))) -> i64
+    (let* ((out (at ps 0)) (src (at ps 1)) (base (if (= op 5) (vec out dn) (vec out dn src sn)))
+           (args (append-dims base dims 0)))
+      (each 0 sn (lambda ((i i64)) -> i64 (word! src i (pattern i))))
+      (trial! api op args out dn mode wide reps fp (lambda ((i i64)) -> bool (= (bits-at out i) (funcall ref i))))))))
+
+;; Last-row extent excludes trailing padding in a strided view.
+(def- extent ((rows i64) (cols i64) (ld i64)) -> i64
+  (if (or (= rows 0) (= cols 0)) 0 (fx+ (fx* (fx- rows 1) ld) cols)))
+
+;; Unpack operation dimensions and compute where each destination word comes from.
+(def- move! ((api (vec i64)) (pg i64) (right bool) (mode i64) (reps i64) (fp i64) (op i64) (d (vec i64))) -> i64 (!io !ffi !try)
+  (let ((a (at d 0))
+        (b (at d 1)))
+    (cond
+      ((fx< op 5)
+       (let* ((hw (fx* (at d 2) (at d 3))) (batch (fx* b hw)) (n (fx* a batch))
+              (wide (and (fx> n 0) (if (or (= b 1) (= hw 1)) (fx>= n 4) (and (fx>= b 4) (fx>= hw 4))))))
+         (words-case! api pg right mode reps fp op n n d wide (lambda ((i i64)) -> i64
+           (let ((j (fxmod i batch)) (base (fx* (fx/ i batch) batch)))
+             (pattern (fx+ base (if (= op 3) (fx+ (fx* (fxmod j b) hw) (fx/ j b))
+                                                   (fx+ (fx* (fxmod j hw) b) (fx/ j hw))))))))))
+      ((= op 5) (words-case! api pg right mode reps fp op a 0 d (fx>= a 4) (lambda ((i i64)) -> i64 b)))
+      ((= op 6)
+       (let* ((lds (at d 2)) (ldd (at d 3)) (sn (extent a b lds)) (dn (extent b a ldd))
+              (wide (or (and (fx>= a 4) (fx>= b 4)) (and (= a 1) (= ldd 1) (fx>= b 4))
+                        (and (= b 1) (= lds 1) (fx>= a 4)))))
+         (words-case! api pg right mode reps fp op dn sn d wide (lambda ((i i64)) -> i64
+           (let ((x (fxmod i ldd)) (y (fx/ i ldd)))
+             (if (fx>= x a) 2779096485 (pattern (fx+ (fx* x lds) y))))))))
+      ((fx< op 9)
+       (let* ((ld (at d 2))
+              (padded (fxand (fx+ b 3) -4))
+              (pack (= op 7))
+              (ss (if pack ld padded))
+              (ds (if pack padded ld))
+              (sn (extent a b ss))
+              (dn (if pack (fx* a padded) (extent a b ld))))
+         (words-case! api
+           pg
+           right
+           mode
+           reps
+           fp
+           op
+           dn
+           sn
+           d
+           (and (fx> a 0) (fx>= b 4))
+           (lambda ((i i64)) -> i64
+             (let ((col (fxmod i ds)))
+               (cond
+                 ((fx< col b) (pattern (fx+ (fx* (fx/ i ds) ss) col)))
+                 (pack 0)
+                 (t 2779096485)))))))
+      ((= op 9)
+       (let* ((top (at d 2)) (bottom (at d 3)) (left (at d 4)) (right-pad (at d 5)) (pad (at d 6))
+              (w (fx+ b (fx+ left right-pad))) (dn (fx* w (fx+ a (fx+ top bottom)))) (sn (fx* a b))
+              (wide (and (fx> dn 0) (if (= sn 0) (fx>= dn 4)
+                (or (fx>= (fx* top w) 4) (fx>= (fx* bottom w) 4) (fx>= b 4) (fx>= left 4) (fx>= right-pad 4))))))
+         (words-case! api pg right mode reps fp op dn sn d wide (lambda ((i i64)) -> i64
+           (let ((x (fx- (fxmod i w) left)) (y (fx- (fx/ i w) top)))
+             (if (and (fx>= x 0) (fx< x b) (fx>= y 0) (fx< y a)) (pattern (fx+ (fx* y b) x)) pad))))))
+      (t
+       (let* ((c (at d 2)) (n (fx* (fx* a b) c))
+              (wide (and (fx> n 0) (cond ((or (= a 1) (= b 1)) (fx>= n 4))
+                                        ((= c 1) (and (fx>= a 4) (fx>= b 4))) (t (fx>= c 4))))))
+         (words-case! api pg right mode reps fp op n n d wide (lambda ((i i64)) -> i64
+           (let* ((group (fx/ i c)) (x (fxmod group a)) (y (fx/ group a)))
+             (pattern (fx+ (fx* (fx+ (fx* x b) y) c) (fxmod i c)))))))))))
+
+;; Assert functional parity on the standard and degenerate paths of every movement entry.
+(def- movement! ((api (vec i64)) (pg i64) (right bool) (mode i64) (fp i64)) -> i64 (!io !ffi !try)
+  (each 3 11 (lambda ((op i64)) -> i64
+    (let ((shapes
+            (cond ((fx< op 5) (list (vec 2 5 3 7) (vec 2 35 1 39) (vec 2 1 1 5) (vec 2 7 1 1) (vec 2 2 1 3) (vec 0 5 3 7)))
+                  ((= op 5) (list (vec 0 1) (vec 1 2147483648) (vec 3 2143289345) (vec 4 2147483648)
+                                   (vec 7 2139095047) (vec 19 4286578689) (vec 67 2143289651)))
+                  ((= op 6) (list (vec 7 9 12 13) (vec 35 33 34 39) (vec 5 1 1 8) (vec 1 7 9 1) (vec 1 7 9 3) (vec 0 7 7 0)))
+                  ((fx< op 9) (list (vec 5 7 11) (vec 2 3 5) (vec 3 4 7) (vec 3 0 5) (vec 0 7 11)))
+                  ((= op 9) (list (vec 5 7 1 2 3 1 4286578689) (vec 0 5 2 1 2 1 2147483648)
+                                   (vec 3 0 0 0 1 1 2143289345) (vec 3 0 2 5 0 0 2143289345) (vec 1 2 0 0 0 0 0)))
+                  (t (list (vec 3 5 7) (vec 7 5 1) (vec 5 1 3) (vec 1 5 3) (vec 3 5 2) (vec 5 3 0))))))
+      (for-cases shapes (lambda ((d (vec i64))) -> i64
+        (let ((bad (move! api pg right mode 0 fp op d)))
+          (if (= bad -1) 0 (must! nil (cat (at (names) op) " bits at index " (str bad) " dims " (str d)))))))))))
+
+;; Walk each side of the vector boundary using odd widths, empty work and large radii.
+(def- arithmetic! ((api (vec i64)) (pg i64) (right bool) (mode i64)) -> i64 (!io !ffi !try)
+  (each 0 16 (lambda ((n i64)) -> i64
+    (must! (= (luma-case! api pg right mode 0 n) -1) "luma numerical parity")
+    (each 0 2 (lambda ((op i64)) -> i64
+      (must! (= (conv-case! api pg right mode 0 op n (fxmod n 5) (fxmod n 4)) -1) "convolution parity")))))
+  (each 0 2 (lambda ((op i64)) -> i64
+    (must! (= (conv-case! api pg right mode 0 op 135 3 64) -1) "radius-64 convolution")
+    (must! (= (conv-case! api pg right mode 0 op 1 1 64) -1) "radius-64 singleton"))))
+
+;; Require the explicit rejection, not a signal or a no-work status.
+(def- reject! ((api (vec i64)) (op i64) (a (vec int)) (arg i64) (bad int) (mode i64)) -> i64 !ffi
+  (must! (= (invoke api op (vec-set a arg bad) mode) -1)
+    (cat (at (names) op) " accepted invalid argument " (str arg) " = " (str bad))))
+
+;; Check every declaration both for productive work and before an empty return.
+(def- declarations! ((api (vec i64)) (op i64) (mode i64) (a (vec int)) (ptrs (list i64)) (dims (list i64)) (work i64))
+    -> i64 !ffi
+  (let ((empty (if (= op 9) (vec-set (vec-set (vec-set a 5 0) 8 0) 9 0) (vec-set a work 0))))
+    (must! (= (invoke api op empty mode) 0) (cat "valid empty " (at (names) op)))
+    (for-cases ptrs (lambda ((p i64)) -> i64
+      (let ((c (fx+ p 1)))
+        (reject! api op a c (- (at a c) 1) mode)
+        (for-cases (list a empty) (lambda ((args (vec int))) -> i64
+          (reject! api op args p 0 mode)
+          (reject! api op args p -4 mode)
+          (reject! api op args c -1 mode)
+          (reject! api op args c 4611686018427387903 mode) ; bytes fit, end address wraps
+          (reject! api op args c 4611686018427387904 mode) ; byte count wraps
+          (reject! api op args c 9223372036854775808 mode))))))
+    (for-cases dims (lambda ((i i64)) -> i64
+      (reject! api op a i -1 mode) (reject! api op a i 1073741825 mode)
+      (if (= i work) 0 (progn (reject! api op empty i -1 mode) (reject! api op empty i 1073741825 mode)))))))
+
+;; Probe the last word of each range in both orders, with backing memory for both ranges.
+(def- aliases! ((api (vec i64)) (op i64) (mode i64) (a (vec int)) (reads (list i64)) (base i64)) -> i64 !ffi
+  (for-cases reads (lambda ((i i64)) -> i64
+    (let ((tail-in (+ base (* 4 (- (at a (fx+ i 1)) 1))))
+          (tail-out (+ base (* 4 (- (at a 1) 1)))))
+      (reject! api op a i base mode)
+      (reject! api op (vec-set a 0 tail-in) i base mode)
+      (reject! api op a i tail-out mode)))))
+
+;; Exercise unsigned ordering, touching endpoints, containment, null and both wrap directions.
+(def- overlap! ((api (vec i64))) -> i64 !ffi
+  (for-cases '((100 8 108 1 0) (100 8 107 1 1) (101 1 100 8 1) (100 8 100 8 1) (108 1 100 8 0)
+               (0 0 100 8 0) (100 8 104 0 0) (0 1 100 8 -1) (100 8 0 1 -1) (-8 7 -2 1 1)
+               (4 8 -8 7 0) (9223372036854775806 4 9223372036854775808 1 1)
+               (-4 4 100 8 -1) (0 0 -4 4 -1) (-4 4 0 0 -1) (1 18446744073709551615 0 0 -1))
+    (lambda ((c (list int))) -> i64
+      (must! (= (invoke api 11 (vec (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c)) 0) (nth 4 c))
+        (cat "overlap classification " (str c))))))
+
+;; Strides, tapped inputs and output shapes have independent bounds.
+(def- invalid-shapes! ((api (vec i64)) (mode i64) (a (vec int)) (op i64) (dst i64) (src i64)) -> i64 !ffi
+  (let ((top 1073741824))
+    (cond
+      ((fx< op 2)
+       (reject! api op a 8 -1 mode) (reject! api op a 8 65 mode)
+       (let ((empty (vec-set a 6 0)))
+         (reject! api op empty 5 2 mode) (reject! api op empty 8 65 mode)
+         (reject! api op (vec-set empty 5 131) 8 65 mode)))
+      ((or (= op 3) (= op 4))
+       (must! (= (invoke api op (vec dst 0 src 0 0 top top top) mode) 0) "zero batch at max axis sizes")
+       (must! (= (invoke api op (vec dst 0 src 0 top top top top) mode) -1) "product wraps to zero")
+       (must! (= (invoke api op (vec dst 0 src 0 4 top top 1) mode) -1) "transpose byte size overflow"))
+      ((= op 5)
+       (reject! api op a 3 4294967296 mode) (reject! api op (vec-set a 2 0) 3 -1 mode)
+       (must! (= (invoke api op (vec 3 4611686018427387903 0 0) mode) 0) "largest nonwrapping empty declaration"))
+      ((= op 6)
+       (reject! api op a 6 6 mode) (reject! api op a 7 4 mode)
+       (reject! api op (vec-set a 4 0) 6 6 mode))
+      ((or (= op 7) (= op 8)) (reject! api op a 6 6 mode) (reject! api op (vec-set a 4 0) 6 6 mode))
+      ((= op 9)
+       (reject! api op a 10 4294967296 mode)
+       (reject! api op (vec-set a 8 0) 10 -1 mode)
+       (must! (= (invoke api op (vec dst 0 src 0 top top top top top top 0) mode) -1) "padded byte size overflow"))
+      ((= op 10)
+       (must! (= (invoke api op (vec dst 0 src 0 top top top) mode) -1) "permute product wraps to zero")
+       (must! (= (invoke api op (vec dst 0 src 0 top top 4) mode) -1) "permute byte size overflow"))
+      (t 0))))
+
+;; All rejected and empty calls leave the full output unchanged. Adjacent used
+;; ranges with overlapping declared capacities, and read/read aliasing, remain legal.
+(def- validation! ((api (vec i64)) (pg i64) (mode i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(512 220 51 51 3) (vec) (lambda ((ps (vec i64))) -> i64
+    (let* ((dst (at ps 0)) (src (at ps 1)) (g (at ps 2)) (b (at ps 3)) (k (at ps 4))
+           (cv (vec dst 45 src 45 k 3 9 5 1)) (tr (vec dst 210 src 210 2 5 3 7))
+           (rows (vec cv cv (vec dst 17 src 17 g 17 b 17 17) tr tr (vec dst 19 19 0)
+                       (vec dst 53 src 43 5 7 9 8) (vec dst 40 src 43 5 7 9) (vec dst 43 src 39 5 7 9)
+                       (vec dst 88 src 35 5 7 1 2 3 1 0) (vec dst 105 src 105 3 5 7)))
+           (dims (vec '(6 7) '(6 7) '(8) '(4 5 6 7) '(4 5 6 7) '(2) '(4 5 6 7)
+                      '(4 5 6) '(4 5 6) '(4 5 6 7 8 9) '(4 5 6))))
+      (poison! dst 512)
+      (each 0 11 (lambda ((op i64)) -> i64
+        (let* ((a (at rows op)) (ds (at dims op)) (ptrs (cond ((fx< op 2) '(0 2 4)) ((= op 2) '(0 2 4 6))
+                                                             ((= op 5) '(0)) (t '(0 2)))))
+          (declarations! api op mode a ptrs ds (if (= op 9) 5 (car ds)))
+          (invalid-shapes! api mode a op dst src)
+          (aliases! api op mode a (cdr ptrs) dst))))
+      (must! (= (bad-index 0 512 (lambda ((i i64)) -> bool (= (bits-at dst i) 2779096485))) -1) "rejections wrote output")
+      (fixture! src 16 1)
+      (let ((next (ffi-ptr-add src 16)))
+        (must! (= (invoke api 2 (vec src 16 next 12 next 12 next 12 4) mode) mode)
+          "adjacent used ranges with overlapping capacities and read/read alias"))))))
+
+;; One full vector and an odd tail must not evaluate an inactive lane with 0*Inf.
+(def- infinite-taps! ((api (vec i64)) (pg i64) (mode i64) (overflow i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(7 7 3) (vec) (lambda ((ps (vec i64))) -> i64
+    (let ((out (at ps 0)) (src (at ps 1)) (k (at ps 2)) (flags (fx+ 1 overflow)))
+      (each 0 7 (lambda ((i i64)) -> i64 (word! src i 1065353216)))
+      (word! k 0 1065353216) (word! k 1 2139095040) (word! k 2 1065353216)
+      (each 0 2 (lambda ((op i64)) -> i64
+        (must! (= (c-clear flags) 0) "clear flags before infinity tap")
+        (let* ((rc (invoke api op (vec out 7 src 7 k 3 7 1 1) mode)) (actual (c-flags flags)))
+          (must! (and (= rc mode) (= actual 0)) "infinite tap raised flags or selected the wrong arm")
+          (must! (= (bad-index 0 7 (lambda ((i i64)) -> bool (= (bits-at out i) 2139095040))) -1) "infinite tap result"))))))))
+
+;; Exercise IEEE quiet NaN and signed infinities in both real lanes and the scalar tail.
+(def- propagation! ((api (vec i64)) (pg i64) (mode i64) (fp i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(7 7 7 7 1) (vec) (lambda ((ps (vec i64))) -> i64
+    (let ((out (at ps 0)) (src (at ps 1)) (g (at ps 2)) (b (at ps 3)) (k (at ps 4)))
+      (each 0 7 (lambda ((i i64)) -> i64 (word! src i 1065353216)))
+      (word! src 0 2143289413) (word! src 3 4286578688) (word! src 6 2139095040)
+      (word! k 0 1065353216)
+      (each 0 3 (lambda ((op i64)) -> i64
+        (poison! out 7)
+        (must! (= (c-clear fp) 0) "clear flags before IEEE fixture")
+        (let* ((rc (invoke api op (if (= op 2) (vec out 7 src 7 g 7 b 7 7) (vec out 7 src 7 k 1 7 1 0)) mode))
+               (flags (c-flags fp)))
+          (must! (and (= rc mode) (= flags 0)) "quiet NaN or infinity raised flags or dispatched incorrectly")
+          (must! (and (fx> (fxand (bits-at out 0) 2147483647) 2139095040)
+                      (= (bits-at out 3) 4286578688) (= (bits-at out 6) 2139095040))
+            "NaN and signed infinity propagation"))))))))
+
+;; A vector's second product rounds to 1 before adding -1. FMA would leave a nonzero residual.
+(def- rounding! ((api (vec i64)) (pg i64) (mode i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(21 21 3) (vec) (lambda ((ps (vec i64))) -> i64
+    (let ((out (at ps 0)) (src (at ps 1)) (k (at ps 2)))
+      (ffi-memset src 0 84)
+      (word! k 0 1065353216) (word! k 1 1065353214) (word! k 2 0)
+      (word! src 0 3212836864) (word! src 1 1065353217) (word! src 7 1065353217)
+      (must! (= (invoke api 0 (vec out 21 src 21 k 3 7 3 1) mode) mode) "horizontal rounding dispatch")
+      (must! (= (bits-at out 1) 0) "horizontal multiply/add order")
+      (must! (= (invoke api 1 (vec out 21 src 21 k 3 7 3 1) mode) mode) "vertical rounding dispatch")
+      (must! (= (bits-at out 7) 0) "vertical multiply/add order")))))
+
+;; Check fork and wait status, suppress cores, and bound each deliberate signal probe.
+(def- child-status! ((f (fn () i64 (!io !ffi !try)))) -> i64 (!io !ffi !try)
+  (let ((mem (ffi-alloc-buf 16)))
+    (unwind-protect
+      (let ((pid (c-fork)))
+        (must! (not (= pid -1)) "fork failed")
+        (if (= pid 0)
+          (progn
+            (c-alarm 30)
+            (ffi-memset mem 0 16)
+            (if (and (= (c-prctl 4 0 0 0 0) 0) (= (c-setrlimit 4 mem) 0)) nil (c-exit 70))
+            (let ((r (xa-try (lambda () (funcall f)))))
+              (if (eq (at r 0) 'ok) (c-exit (at r 1))
+                (progn (print-err (str (at r 1))) (c-exit 71)))) 0)
+          (progn (must! (= (c-waitpid pid mem 0) pid) "waitpid did not reap the child") (ffi-read-u32 mem 0))))
+      (ffi-free-buf mem 16))))
+
+;; Prove the page immediately outside each logical placement actually faults.
+(def- guard-controls! ((pg i64)) -> i64 (!io !ffi !try)
+  (for-cases '(nil t) (lambda ((right bool)) -> i64
+    (with-buffers pg right '(7) (vec) (lambda ((ps (vec i64))) -> i64
+      (let ((offset (if right 28 -1)))
+        (must! (= (child-status! (lambda () -> i64 (ffi-read-u8 (ffi-ptr-add (at ps 0) offset) 0))) 11)
+          (if right "right guard did not SIGSEGV" "left guard did not SIGSEGV"))))))))
+
+;; Enable and read back the requested hardware exceptions before performing any FP work.
+(def- enable! ((mask i64)) -> i64 !ffi
+  (must! (= (c-clear mask) 0) "clear FP exceptions")
+  (must! (fx>= (c-enable mask) 0) "feenableexcept failed")
+  (must! (= (fxand (c-enabled) mask) mask) "feenableexcept readback"))
+
+;; The same verified object must raise a real overflow, in both the vector and scalar arms.
+(def- overflow-control! ((api (vec i64)) (pg i64) (mode i64) (overflow i64)) -> i64 (!io !ffi !try)
+  (with-buffers pg t '(7 7 1) (vec) (lambda ((ps (vec i64))) -> i64
+    (let ((out (at ps 0)) (src (at ps 1)) (k (at ps 2)))
+      (each 0 7 (lambda ((i i64)) -> i64 (word! src i 2139095039))) ; FLT_MAX
+      (word! k 0 1073741824) ; 2.0f
+      (must! (= (child-status! (lambda () -> i64
+                 (enable! overflow)
+                 (invoke api 0 (vec out 7 src 7 k 1 7 1 0) mode)
+                 72)) 8) "overflow control did not SIGFPE")))))
+
+;; Native exec, including when the parent runs under Memcheck, which does not emulate
+;; FP exception unmasking. The ordinary guarded correctness cases also run in the parent.
+(def- native-controls! ((so str) (pg i64) (fp i64) (overflow i64)) -> i64 (!io !ffi !try)
+  (guard-controls! pg)
+  (with-api so (lambda ((api (vec i64))) -> i64
+    (each 0 2 (lambda ((mode i64)) -> i64
+      (overflow-control! api pg mode overflow)
+      (must! (= (child-status! (lambda () -> i64
+                 (enable! fp)
+                 (movement! api pg nil mode fp)
+                 (movement! api pg t mode fp)
+                 0)) 0) "movement failed with live traps")))))
+  (print "[PASS] both PROT_NONE guards SIGSEGV, both overflow controls SIGFPE, all movement bit-exact with live traps and zero FP flags")
+  0)
+
+;; All temporary compiler/linker/exec work is bounded; propagate its diagnostics.
+(def- step! ((args (list str))) -> str (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 120 nil args "")))
+    (must! (= (at r 0) 0) (cat (str args) ": " (at r 1) (at r 2))) (at r 1)))
+
+;; Build and link the verified object without generating or compiling C.
+(def- build! ((alien str) (target str) (source str) (stem str)) -> str (!exec !fs-ro)
+  (let ((obj (cat stem ".o")) (so (cat stem ".so")))
+    (step! (list alien "--file" source "--target" target "-Os" "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! (list "ld" "-shared" "-z" "defs" "-z" "noexecstack" "-o" so obj)) so))
+
+;; Patch one unique expression inside exactly one named function.
+(def- patch ((source str) (fn str) (old str) (new str)) -> str
+  (let* ((name (cat "\n(" fn " ")) (outer (s/split-str source name)))
+    (must! (= (len outer) 2) (cat "ambiguous fault function " fn))
+    (let* ((tail (nth 1 outer)) (body (car (s/split-str tail "\n(def"))) (parts (s/split-str body old)))
+      (must! (= (len parts) 2) (cat "ambiguous fault expression in " fn))
+      (cat (car outer) name (car parts) new (nth 1 parts) (sub tail (len body) (len tail))))))
+
+;; Each fault preserves sizes and dispatch and changes an output value or coordinate.
+(struct Fault (name str) (fn str) (old str) (new str) (op i64) (mode i64))
+
+;; Cover each data export and both arithmetic arms; scalar and vector faults are separate.
+(def- faults () -> (list Fault)
+  (list
+    (make-fault "horizontal axis" "def v128_sep_conv1d_horiz_f32" "radius 0 simd" "radius 1 simd" 0 1)
+    (make-fault "vertical axis" "def v128_sep_conv1d_vert_f32" "radius 1 simd" "radius 0 simd" 1 1)
+    (make-fault "convolution vector product" "def- layout-conv-wide" "(v128-f32x4-mul pixels tap)" "(v128-f32x4-add pixels tap)" 0 1)
+    (make-fault "convolution scalar tap order" "def- layout-conv-pixel" "(ptr-load-f32 weights j)" "(ptr-load-f32 weights (- (* radius 2) j))" 1 0)
+    (make-fault "luma vector coefficient" "def v128_rgb_to_luma_planar_f32" "(v128-splat-f32 0.7152)" "(v128-splat-f32 0.625)" 2 1)
+    (make-fault "luma scalar coefficient" "def v128_rgb_to_luma_planar_f32" "(ptr-load-f32 b i) 0.0722" "(ptr-load-f32 b i) 0.125" 2 0)
+    (make-fault "NCHW order" "def v128_nchw_to_nhwc_f32" "h w 1 simd" "h w 0 simd" 3 1)
+    (make-fault "NHWC order" "def v128_nhwc_to_nchw_f32" "h w 0 simd" "h w 1 simd" 4 1)
+    (make-fault "fill payload" "def- layout-fill" "(v128-splat-i32 bits)" "(v128-splat-i32 (bit-xor bits 1))" 5 1)
+    (make-fault "strided transpose column" "def- layout-tile-wide" "(v128-unpacklo-i32 ac1 be1)" "(v128-unpackhi-i32 ac1 be1)" 6 1)
+    (make-fault "pack padding" "def- layout-panel" "(- rounded cols) 0 0" "(- rounded cols) 1 0" 7 1)
+    (make-fault "unpack row offset" "def- layout-panel" "src (* r lds) cols" "src 0 cols" 8 1)
+    (make-fault "top padding payload" "def v128_pad_2d_f32" "out 0 d bits simd" "out 0 d (bit-xor bits 1) simd" 9 1)
+    (make-fault "permute group stride" "def v128_permute_3d_f32" "(set! s (+ s (* b c)))" "(set! s (+ s c))" 10 1)))
+
+;; Invoke the same oracles for each mutant, the unmodified object and the noop control.
+(def- fault-result! ((api (vec i64)) (pg i64) (f Fault)) -> i64 (!io !ffi !try)
+  (let ((op (fault-op f)) (mode (fault-mode f)))
+    (cond ((fx< op 2) (conv-case! api pg t mode 0 op 11 5 2))
+          ((= op 2) (luma-case! api pg t mode 0 11))
+          (t (move! api pg t mode 0 0 op
+               (at (vec (vec 2 5 3 7) (vec 2 5 3 7) (vec 19 4286578689) (vec 7 9 12 13) (vec 5 7 11)
+                        (vec 5 7 11) (vec 5 7 1 2 3 1 4286578689) (vec 3 5 7)) (fx- op 3)))))))
+
+;; Fingerprint the whole emitted object, independent of the source or output path.
+(def- digest ((stem str)) -> str (!exec !fs-ro)
+  (car (s/split-ws (step! (list "sha256sum" (cat stem ".o"))))))
+
+;; Refuse equivalent mutants and require a numeric/bit mismatch, not a build or loader error.
+(def- plant! ((alien str) (target str) (pg i64) (dir str) (source str) (fs (list Fault)) (seen (list str)))
+    -> i64 (!io !exec !fs !fs-ro !ffi !try)
+  (if (null fs) (fx- (len seen) 1)
+    (let* ((f (car fs)) (stem (cat dir "/fault-" (str (len seen)))) (path (cat stem ".als")))
+      (write-file path (patch source (fault-fn f) (fault-old f) (fault-new f)))
+      (let* ((so (build! alien target path stem)) (hash (digest stem)))
+        (must! (not (member hash seen)) (cat "duplicate object bytes for " (fault-name f)))
+        (with-api so (lambda ((api (vec i64))) -> i64
+          (let ((i (fault-result! api pg f)))
+            (must! (fx>= i 0) (cat "surviving fault " (fault-name f)))
+            (print (cat "[PASS] caught " (fault-name f) " at word " (str i))) 0)))
+        (plant! alien target pg dir source (cdr fs) (cons hash seen))))))
+
+;; A source-only change must compile to the original bytes and pass every fault oracle.
+(def- planted! ((alien str) (target str) (pg i64) (dir str) (source str) (base str)) -> i64 (!io !exec !fs !fs-ro !ffi !try)
+  (let* ((noop (cat dir "/noop")) (path (cat noop ".als")) (hash (digest base)) (fs (faults)))
+    (write-file path (patch source "def v128_layout_init" "(return (if" "; noop control\n  (return (if"))
+    (let ((so (build! alien target path noop)))
+      (must! (equal (digest noop) hash) "noop changed the object bytes")
+      (with-api so (lambda ((api (vec i64))) -> i64
+        (for-cases fs (lambda ((f Fault)) -> i64 (must! (= (fault-result! api pg f) -1) "noop oracle failed"))))))
+    (let ((caught (plant! alien target pg dir source fs (list hash))))
+      (must! (= caught (len fs)) "fault count")
+      (print (cat "[PASS] " (str caught) "/" (str (len fs)) " byte-distinct numerical faults caught; byte-identical noop survived")) 0)))
+
+;; Small and large odd working sets for every operation, same verified -Os object on both arms.
+(def- benchmark! ((api (vec i64)) (pg i64) (fp i64) (large bool)) -> i64 (!io !ffi !try)
+  (let ((w (if large 509 17)) (h (if large 257 11)) (reps (if large 12 3072)))
+    (print (if large "[BENCH] large workloads" "[BENCH] small workloads"))
+    (conv-case! api pg t 1 reps 0 w h 2)
+    (conv-case! api pg t 1 reps 1 w h 2)
+    (luma-case! api pg t 1 reps (fx* w h))
+    (each 3 11 (lambda ((op i64)) -> i64
+      (let ((d (cond ((fx< op 5) (vec 3 (if large 65 5) 1 w)) ((= op 5) (vec (fx* w h) 4286578689))
+                     ((= op 6) (vec h w (fx+ w 2) (fx+ h 3))) ((fx< op 9) (vec h w (fx+ w 2)))
+                     ((= op 9) (vec h w 1 2 3 2 2143289345)) (t (vec h (if large 33 3) (if large 17 7))))))
+        (move! api pg t 1 reps fp op d))))))
+
+;; Project-relative source path; never patch or replace the production file during tests.
+(def- kernel-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_layout.als")
+
+;; Exercise both tokens in the requested order, then run positive controls and mutations.
+(def- suite! ((alien str) (target str) (pg i64) (fp i64) (overflow i64) (dir str)) -> i64 (!io !exec !fs !fs-ro !ffi !try)
+  (let* ((base (cat dir "/layout")) (so (build! alien target (kernel-path) base))
+         (off (if (equal (sh/getenv "ALIEN_NO_SIMD") "1") 1 0)))
+    (with-api so (lambda ((api (vec i64))) -> i64
+      (overlap! api)
+      (for-cases (list off (fx- 1 off)) (lambda ((disable i64)) -> i64
+        (let ((mode (mode! api disable)))
+          (validation! api pg mode)
+          (infinite-taps! api pg mode overflow)
+          (rounding! api pg mode)
+          (propagation! api pg mode fp)
+          (for-cases '(nil t) (lambda ((right bool)) -> i64
+            (arithmetic! api pg right mode)
+            (movement! api pg right mode fp)))
+          (print (cat "[PASS] dual-end guards, validation, oracles and zero movement FP flags; SIMD=" (str mode))) 0)))
+      (for-cases (faults) (lambda ((f Fault)) -> i64 (must! (= (fault-result! api pg f) -1) "shipped fault-oracle control")))
+      (if (equal (sh/getenv "ALIEN_V128_LAYOUT_BENCH") "1")
+        (progn (print "[BENCH] single-threaded, unpinned; -Os, five alternating samples after checked warm-ups; scalar/SIMD wall ns")
+               (benchmark! api pg fp nil) (benchmark! api pg fp t)) 0)))
+    (print (step! (list (car (sys-argv)) "--native-controls" so)))
+    (planted! alien target pg dir (read-file (kernel-path)) base))
+  (print "[PASS] test_simd_v128_layout") 0)
+
+;; Linux glibc uses different FE_ALL_EXCEPT and FE_OVERFLOW encodings on the two architectures.
+(def main () -> i64 (!io !exec !fs !fs-ro !ffi !try)
+  (let* ((args (cdr (sys-argv))) (alien (sh/getenv-or "ALIEN" "build/alien")) (target (ch/host-target))
+         (arm (equal target "aarch64-linux")) (fp (if arm 31 61)) (overflow (if arm 4 8)))
+    (cond
+      ((not (or arm (equal target "x86-64-linux"))) (print "[SKIP-SUITE] v128 layout: Linux x86-64/AArch64 only") 0)
+      (t
+       (let ((pg (c-sysconf 30)))
+         (must! (fx>= pg 4096) "sysconf(_SC_PAGESIZE)")
+         (cond ((and args (equal (car args) "--native-controls")) (native-controls! (nth 1 args) pg fp overflow))
+               ((not (and (sh/exec-p alien) (sh/which "ld") (sh/which "sha256sum")))
+                (print "[SKIP-SUITE] v128 layout: need alien, ld, and sha256sum") 0)
+               (t (sh/with-temp-dir "v128-layout" (lambda ((dir str)) -> i64
+                    (suite! alien target pg fp overflow dir))))))))))
