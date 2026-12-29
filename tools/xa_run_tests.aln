@@ -1613,6 +1613,7 @@
     (xrt-cmd-job "alien-s-s3-syscall" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_syscall_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-freestanding-core" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_freestanding_core_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-unroll-cond" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_unroll_cond_test.aln" nil) env wd 180)
+    (xrt-cmd-job "alien-s-unroll-subst" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_unroll_subst_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-osx-extern" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_osx_extern_test.aln" nil) env wd 300)
     (xrt-cmd-job "ffi-cstruct-multisig" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_cstruct_multisig_test.aln" nil) env wd 300)
     (xrt-cmd-job "alien-s-s3-priv-isa" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_priv_isa_test.aln" nil) env wd 180)
