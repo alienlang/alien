@@ -1,0 +1,249 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux parity for four uncovered modules: ml.gpu_mods.verify_fusion_laws,
+;;; surface.alien_h_wasm, db_mobile.host_codec_native and db_mobile.profile_seal.
+;;; The four files are standalone verification/FFI entrypoints with no (module ...) wrapper, so no
+;;; fixture can import them. The suite regenerates combined programs at run time from the
+;;; current lib sources plus the driver tails beside the fixtures, so a mutated lib always
+;;; changes the built program. The (law ...) forms in verify_fusion_laws are verifier only,
+;;; with no run-time semantics, and are stripped from the generated program; the (export-c ...)
+;;; forms in the three FFI entrypoints require --out-obj and are also stripped, since the harness
+;;; builds executables with --bin; every (def ...) is kept byte identical.
+;;; Every row prints "label = got" with the actual value, and the strict checker in each
+;;; driver fails loudly on a wrong value, a duplicate label, a missing label and an
+;;; unknown label. Expected values come from independent Python models of the .aln bodies.
+;;; Every exercised boundary is checked on both sides with unequal indices where the
+;;; rule has two sides: each boundary row pair pins the last accepted value and the first
+;;; value outside its rule. One single-line fault per distinct rule pins both sides at
+;;; -O1 and -O2; duplicate syntactic occurrences of the same rule share the same input
+;;; pair. Every refusal pin breaks only one rule.
+;;; Not covered, with reasons (this list names known gaps and may not be exhaustive):
+;;; - verify_fusion_laws (12 defs plus 13 law forms): law forms are verifier only
+;;;   and have no run-time row. Requires/ensures contracts trap in the harness
+;;;   without contract checks, so these refusal sides are simply untested:
+;;;   fuse-identity-elim x outside [-1000000, 1000000]; fuse-scale-bias x and b
+;;;   outside [-100000, 100000]; fuse-two-affine b1, b2 and x outside [-10000,
+;;;   10000]; fuse-bias-residual wx, b1, b2 and r outside [-100000, 100000];
+;;;   fuse-double-scale x outside [-100000, 100000]; fuse-clamp-bounds lo > hi;
+;;;   fuse-scale-two x outside [-1000000, 1000000]; fuse-transpose-involution
+;;;   rows and cols outside (0, 10000], r outside [0, rows) and c outside
+;;;   [0, cols); fuse-launch-count-reduction cluster-ops < 2, total-ops <
+;;;   cluster-ops and total-ops > 1000000; fuse-scaled-sum n outside [0, 1000].
+;;;   Accepted sides and body branches (relu <, clamp < and >, scaled-sum <=)
+;;;   are pinned with exact values.
+;;; - surface.alien_h_wasm (alien-h-to-aln, alien-h-to-aln-with-map,
+;;;   alien-h-from-aln, alien-h-map-errors plus ahw helpers): accepted and refused
+;;;   rows pin modes 0..3, map JSON digest and error numbers/texts. Simply
+;;;   untested: ahw-write-out output > 999998 (ahw-max-out-bytes) and 1 MiB
+;;;   input cap refusal (needs multi-MiB fixtures); ahw-write-err truncation
+;;;   beyond 4096 bytes; JSON high-byte \\ufffd fallback for invalid sequences
+;;;   (valid 2/3/4-byte seq-len is pinned directly, and JSON for ascii, quote,
+;;;   backslash, control 31, newline, carriage return 13 and tab is pinned
+;;;   with exact strings); alien-h-from-aln out-cap resize, bad input, null
+;;;   pointer and negative length refusals (only the happy 28-byte round trip
+;;;   is pinned); alien-h-to-aln-with-map bad input and null/negative refusals
+;;;   (only happy 305-byte JSON and resize -306 are pinned); alien-h-map-errors
+;;;   individual map_len, gen_len and src_len overlong refusals beyond the one
+;;;   combined 9999 header row, and resize refusals for map-errors output.
+;;; - db_mobile.host_codec_native (28 exports): accepted and refused rows pin
+;;;   durability mask, edition id/dir, raw/enc/boot/query-tag validators,
+;;;   engine filenames, post-create, intent markers, record encode/decode
+;;;   happy paths, CRC hello/seeded values and mountinfo ext4 contrast.
+;;;   Record encoder out-cap exact and 1-byte-short, NULL CRC with non-zero
+;;;   seed, .intent-failed-unknown output and ADMF boot_known 0 are pinned.
+;;;   Simply untested: hc-admn-slot-header with a valid 64 KiB unsealed slot
+;;;   (only a short 10-byte slot returning -2 is pinned); raw-name 120 accepted
+;;;   and 121 refused boundary; enc-name 240 accepted and 241 refused boundary;
+;;;   boot-id 128 accepted and 129 refused boundary; query-tag 64 accepted and
+;;;   65 refused boundary; engine filename 32 accepted and overlong refused;
+;;;   post-create overlong; intent filename null output and 0 cap; intent-active
+;;;   null filename and null current boot id; record decode len below minimum
+;;;   and above maximum for ADMK/ADMT/ADMD/ADMF; mountinfo f2fs happy path
+;;;   needing checkpoint and fsync tokens, overlong >= 2048 line, embedded NUL
+;;;   and CR refusals, and 4 MiB tlen refusal; parse-seq-name leading zero,
+;;;   u60 overflow and invalid mode; store-id 64 accepted and 65 refused;
+;;;   CRC chunking beyond 256 MiB (needs 256 MiB inputs); hardware CRC with
+;;;   null data (unsafe by contract, only the null-safe update is pinned
+;;;   with null data and non-zero seed).
+;;; - db_mobile.profile_seal (18 exports): every export is called, including
+;;;   manifest, segment, log-header, log-frame, log-unseal and sync round trips
+;;;   with FNV digests, generation/kind/direction single-rule refusals and
+;;;   1-byte-short output caps expecting -105. Simply untested: is-sealed-manifest
+;;;   with an unsealed 64 KiB slot returning 0; keyring-open with 0-length keys,
+;;;   negative or oversize gid, both keys absent (-3), null key pointers and
+;;;   full 16-slot table; keyring-close with negative or non-fixnum handle;
+;;;   manifest-seal short request (< 28), nsalts > 64 and feat-flags refusal;
+;;;   manifest-select-open negative min-gen range (-103) and short request (< 8);
+;;;   segment-seal invalid seg-kind and short request; segment-open fname_len
+;;;   > 64 and inner ADMS version refusal (-106); log-header-seal log-seq and
+;;;   first-lsn range and null salt pointer; log-header-open short raw span;
+;;;   log-frame-seal short request (< 52) and seq/off/lsn validation; log-frame-open
+;;;   short request (< 48) and clean EOF (-110) and short frame (-111); log-unseal
+;;;   end_rec == 2 strict higher-log mode and rescue lanes; sync-seal invalid
+;;;   direction; sync-open malformed envelope.
+;;; This Not covered list names known gaps and may not be exhaustive.
+(import mt_test_helpers :only (tally3-check))
+(import result :as res)
+(import pe :as pe)
+(import sh :as sh)
+(import str :as s)
+(import row_check :as rc)
+(import win64_parity_harness :as h)
+;; Pure program names; each generated file is lib source plus its driver tail.
+(def- pure-names () -> (list str) (list "fusion" "wasm" "host" "seal"))
+;; Committed fixture directory with driver tails.
+(def- fix () -> str "tests/multi_target/fixtures/win64_gpu_fusion_wasm_host_codec_seal_parity")
+;; Lines each program must print before complete (data rows plus the rows count line):
+;; fusion 42 data rows (43 lines), wasm 54 data rows (55 lines), host 106 data rows (107 lines),
+;; seal 70 data rows (71 lines), or -1 for one that the suite does not know.
+(def- lines-of ((name str)) -> i64
+  (cond ((equal name "fusion") 43) ((equal name "wasm") 55) ((equal name "host") 107) ((equal name "seal") 71) (t -1)))
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+;; Build sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 60 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+;; True when out ends with the line `complete`, has it only there, and has exactly `want` lines before it.
+(def- known-answers? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+;; Validate rc=0, empty stderr, exact transcript match, and five rejected tamperings.
+(def- checked ((st (list i64)) (b h/Build) (run h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (at run 1))
+         (ok (and (fx= (at run 0) 0) (equal (at run 2) "") (h/same? want got)))
+         (s1 (h/check-run st (cat tag " runs") run))
+         (s2 (tally3-check s1 (cat tag claim) ok)))
+    (if (and (fx= (at run 0) 0) (not (equal (at run 2) ""))) (print (cat "    unexpected stderr: " (at run 2))) nil)
+    (tally3-check s2 (cat tag " refuses all transcript tampering") (and ok (h/tampering-refused? got)))))
+;; Capture validated Linux -O1 outputs as the per-program reference transcripts.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (run (car rs)) (text (at run 1))
+           (lines-ok (known-answers? text (lines-of (h/title b))))
+           (next (checked st b run text " gives complete known answers")))
+      (references (tally3-check next (cat (h/label b) " has exact line count") lines-ok) (cdr bs) (cdr rs) (if (fx= (nth 1 next) (nth 1 st)) (put out (h/title b) text) out)))))
+;; Compare each build's complete transcript byte-for-byte against the Linux -O1 reference.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (compare (checked st (car bs) (car rs) (get-or refs (h/title (car bs)) "") " gives byte-identical complete output")
+      (cdr bs) (cdr rs) refs)))
+;; Find matching ")" for "(" at index s in text, skipping string literals.
+(def- scan-close ((text str) (i i64) (depth i64) (in-str bool) (esc bool)) -> i64
+  (if (fx>= i (len text)) -1
+    (let ((c (byte text i)))
+      (cond
+        ((and (fx= c 34) in-str esc) (scan-close text (fx+ i 1) depth t nil))
+        ((and (fx= c 34) in-str) (scan-close text (fx+ i 1) depth nil nil))
+        ((fx= c 34) (scan-close text (fx+ i 1) depth (not in-str) nil))
+        ((and in-str (fx= c 92)) (scan-close text (fx+ i 1) depth t t))
+        ((and (not in-str) (fx= c 40)) (scan-close text (fx+ i 1) (fx+ depth 1) nil nil))
+        ((and (not in-str) (fx= c 41)) (if (fx<= depth 1) (fx+ i 1) (scan-close text (fx+ i 1) (fx- depth 1) nil nil)))
+        (t (scan-close text (fx+ i 1) depth in-str nil))))))
+;; Remove one (export-c ...) form; loop until none remain.
+(def- strip-one-exportc ((text str)) -> str
+  (let ((s (string-find text "(export-c" 0)))
+    (if (fx< s 0) text
+      (let ((e (scan-close text s 0 nil nil)))
+        (if (fx< e 0) text
+          (let ((e2 (if (and (fx< e (len text)) (fx= (byte text e) 10)) (fx+ e 1) e)))
+            (cat (sub text 0 s) (sub text e2 (len text)))))))))
+(def- strip-all-exportc ((text str)) -> str
+  (let ((next (strip-one-exportc text)))
+    (if (equal next text) text (strip-all-exportc next))))
+;; Remove one (law ...) line; loop until none remain.
+(def- strip-one-law ((text str)) -> str
+  (let ((s (string-find text "(law " 0)))
+    (if (fx< s 0) text
+      (let ((nl (string-find text "\n" s)))
+        (if (fx< nl 0) (sub text 0 s) (cat (sub text 0 s) (sub text (fx+ nl 1) (len text))))))))
+(def- strip-all-laws ((text str)) -> str
+  (let ((next (strip-one-law text)))
+    (if (equal next text) text (strip-all-laws next))))
+;; Generate the four pure programs from lib sources plus committed driver tails.
+(def- generate ((env h/Env)) -> (list i64) (!io !fs !fs-ro !try)
+  (let* ((fusion (strip-all-laws (sh/read-file-or "lib/ml/gpu_mods/verify_fusion_laws.aln" "")))
+         (fusion-tail (sh/read-file-or (cat (fix) "/fusion_tail.aln") ""))
+         (wasm (strip-all-exportc (sh/read-file-or "lib/surface/alien_h_wasm.aln" "")))
+         (wasm-tail (sh/read-file-or (cat (fix) "/wasm_tail.aln") ""))
+         (host (strip-all-exportc (sh/read-file-or "lib/db_mobile/host_codec_native.aln" "")))
+         (host-tail (sh/read-file-or (cat (fix) "/host_tail.aln") ""))
+         (seal (strip-all-exportc (sh/read-file-or "lib/db_mobile/profile_seal.aln" "")))
+         (seal-tail (sh/read-file-or (cat (fix) "/seal_tail.aln") ""))
+         (ok (and (not (equal fusion "")) (not (equal fusion-tail "")) (not (equal wasm "")) (not (equal wasm-tail "")) (not (equal host "")) (not (equal host-tail "")) (not (equal seal "")) (not (equal seal-tail "")))))
+    (if ok
+      (progn
+        (write-file (cat (h/env-dir env) "/fusion.aln") (cat fusion "\n" fusion-tail))
+        (write-file (cat (h/env-dir env) "/wasm.aln") (cat wasm "\n" wasm-tail))
+        (write-file (cat (h/env-dir env) "/host.aln") (cat host "\n" host-tail))
+        (write-file (cat (h/env-dir env) "/seal.aln") (cat seal "\n" seal-tail))
+        (list 1 0 0))
+      (progn (print-err "generated pure programs lack a lib source or driver tail") (list 0 1 0)))))
+;; Compile jobs for generated pure programs, reading from the scratch directory.
+(def- pure-jobs ((env h/Env) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 120 (h/file-of env b ".cc")
+                (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "--lib-dir" (h/env-dir env) (h/build-opt b)
+                          "--file" (cat (h/env-dir env) "/" (h/build-name b) ".aln"))
+                  (if (h/build-win b) (list "--target" "win64" "--out-obj" (h/file-of env b ".obj"))
+                    (list "--bin" (h/file-of env b ".exe")))))
+        (pure-jobs env (cdr bs))))))
+;; Adapt run-files results to the landed check-compiled format without masking exit codes.
+(def- compiled ((bs (list h/Build)) (rs (list h/Run))) -> (list any)
+  (if (null bs) nil
+    (let ((b (car bs)) (r (car rs)))
+      (cons (vec (h/label b) (at r 0) (at r 1) (at r 2)) (compiled (cdr bs) (cdr rs))))))
+;; Strict row-checker negative control on synthetic labels over the REAL row_check
+;; checker the driver tails call (rc/*): each defect must be noticed, so turning that
+;; checker off fails the suite at its exact named label.
+(def- checker-selftest ((st (list i64))) -> (list i64) (!io)
+  (let* ((good (list "a" "b" "c"))
+         (st1 (tally3-check st "row checker notices duplicate" (and (fx= (rc/dup-scan good nil 0) 0) (fx> (rc/dup-scan (list "a" "a" "b") nil 0) 0))))
+         (st2 (tally3-check st1 "row checker notices missing" (and (fx= (len (rc/missing-scan good good)) 0) (fx> (len (rc/missing-scan good (list "a" "a" "b"))) 0))))
+         (st3 (tally3-check st2 "row checker notices unknown" (and (fx= (len (rc/unknown-scan good good)) 0) (fx> (len (rc/unknown-scan (list "a" "b" "z") good)) 0))))
+         (st4 (tally3-check st3 "row checker notices wrong value" (fx> (rc/show (list (rc/make-row "x" "1" "2")) 0) 0)))
+         (st5 (tally3-check st4 "row checker notices reordered" (and (fx= (rc/order-check good good 0) 0) (fx> (rc/order-check (list "b" "a" "c") good 0) 0))))
+         (st6 (tally3-check st5 "row checker finish fails on bad rows" (and (fx= (rc/finish (list "a" "b") (list (rc/make-row "a" "1" "1") (rc/make-row "b" "2" "2"))) 0) (fx> (rc/finish (list "b" "a") (list (rc/make-row "a" "1" "1") (rc/make-row "b" "2" "2"))) 0))))
+         (st7 (tally3-check st6 "row checker finish notices wrong value" (fx> (rc/finish (list "a") (list (rc/make-row "a" "1" "2"))) 0)))
+         (st8 (tally3-check st7 "row checker finish notices duplicate" (fx> (rc/finish (list "a" "b") (list (rc/make-row "a" "1" "1") (rc/make-row "b" "2" "2") (rc/make-row "b" "2" "2"))) 0)))
+         (st9 (tally3-check st8 "row checker finish notices missing" (fx> (rc/finish (list "a" "b") (list (rc/make-row "a" "1" "1"))) 0)))
+         (st10 (tally3-check st9 "row checker finish notices unknown" (fx> (rc/finish (list "a") (list (rc/make-row "a" "1" "1") (rc/make-row "z" "9" "9"))) 0))))
+    (tally3-check st10 "row checker notices good rows" (fx= (rc/show (list (rc/make-row "x" "1" "1")) 0) 0))))
+;; Full suite: generate, compile, run, compare, and drive Wine only after links and DLL checks pass.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((gen (generate env)) (st0 (tally3-check (list 0 0 0) "pure programs generated from lib sources" (fx= (nth 1 gen) 0)))
+         (pn (pure-names))
+         (pl1 (h/builds pn "-O1" nil)) (pl2 (h/builds pn "-O2" nil))
+         (pwins (append (h/builds pn "-O1" t) (h/builds pn "-O2" t))) (pure-all (append pl1 pl2 pwins))
+         (st1 (if (fx> (nth 1 gen) 0) (list 0 1 0)
+                (h/check-compiled st0 env pure-all (compiled pure-all (h/run-files env (h/compilers) (pure-jobs env pure-all)))))))
+    (if (fx> (nth 1 st1) 0) (checker-selftest st1)
+      (let* ((ref (references st1 pl1 (h/run-files env 1 (jobs env pl1 nil nil)) (map)))
+             (native (compare (car ref) pl2 (h/run-files env 1 (jobs env pl2 nil nil)) (cdr ref))))
+        (if (or (fx> (nth 1 native) 0) (not (equal (h/tools-no-linker tools) ""))) (checker-selftest native)
+          (let ((linked (check-dlls (h/link-all native env pwins tools) env pwins)))
+            (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) (checker-selftest linked)
+              (checker-selftest (compare linked pwins (h/run-files env 1 (jobs env pwins (h/wine-vars env tools) (list (h/tools-runner tools)))) (cdr ref))))))))))
+;; Fail closed on --no-skip and refuse caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_gpu_fusion_wasm_host_codec_seal_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_gpu_fusion_wasm_host_codec_seal_parity: unset WINEPREFIX for private Wine cleanup") 1)))
