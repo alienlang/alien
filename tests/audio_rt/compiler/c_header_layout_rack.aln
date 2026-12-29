@@ -28,6 +28,81 @@
   ;; The two buffer addresses that adsp_s_swap_finish_init takes as int64_t words, where the leaf has unsigned ones.
   (def- signed-words () -> (list str) '("adsp_s_swap_finish_init argument buf" "adsp_s_swap_finish_init argument ptrs_word"))
 
+  ;; adsp_gate.h renames these source names to gate C identifiers, keeping the source name as the
+  ;; __asm__ linkage symbol (DW_AT_linkage_name). The probe reads types through the gate identifier
+  ;; while keeping source names as members, and pins the linkage symbol below.
+  (def- gate-aliases () -> (list (pair str str))
+    (list (cons "adsp_shim_stats_init" "adsp_gate_stats_init")
+          (cons "adsp_shim_stats_record_frames" "adsp_gate_stats_record")
+          (cons "adsp_producer_gate_init" "adsp_gate_producer_init")
+          (cons "adsp_producer_try_enter" "adsp_gate_producer_enter")
+          (cons "adsp_producer_leave" "adsp_gate_producer_leave")
+          (cons "adsp_producer_resume" "adsp_gate_producer_resume")))
+
+  ;; The C identifier the headers declare for source name `name`.
+  (def- gate-c-name ((name str)) -> str
+    (let ((row (assoc name (gate-aliases)))) (if (null row) name (cdr row))))
+
+  ;; Undo the source to gate macros so probe members keep source names while typeof reads gate identifiers.
+  (def- gate-undefs () -> str
+    "#undef adsp_shim_stats_init\n#undef adsp_shim_stats_record_frames\n#undef adsp_producer_gate_init\n#undef adsp_producer_try_enter\n#undef adsp_producer_leave\n#undef adsp_producer_resume\n")
+
+  ;; One file-scope pointer pair pinning the linkage of gate `new` to source `old`. Both initializers
+  ;; must resolve to the source symbol: a split, swapped or retargeted __asm__ label changes the
+  ;; undefined symbol, and a broken macro fails to compile.
+  (def- gate-link-src ((old str) (new str)) -> str
+    (cat "void *rack_link_" new " = &" new ";\nvoid *rack_link_" new "_alias = &" old ";\n"))
+
+  ;; The undefined symbols of `nm -u` output `lines`.
+  (def- nm-syms ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) acc
+      (let ((line (s/trim (car lines))))
+        (nm-syms (cdr lines)
+          (if (s/starts-with line "U ") (cons (s/trim (sub line 2 (len line))) acc) acc)))))
+
+  ;; The undefined symbols of object `obj`.
+  (def- nm-undefined ((obj str)) -> (list str) !exec
+    (let ((nm (sh/which "nm")))
+      (if (null nm) (error "rack ABI: nm not found")
+        (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+          (if (not (fx= (at r 0) 0)) (error (cat "rack ABI: nm failed\n" (at r 2)))
+            (nm-syms (s/split-lines (at r 1)) nil))))))
+
+  ;; Compile one caller stub per gate entry and require its only undefined symbol to be `old`.
+  (def- check-gate-link-one ((cc str) (root str) (dir str) (old str) (new str)) -> bool !exec
+    (let* ((obj (sh/path-join dir (cat "rack-link-" new ".o")))
+           (r (sh/exec-cmd (list cc (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                 "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h")
+                                 "-include" "adsp_native_core_leaf_s.h"
+                                 "-x" "c" "-c" "-" "-o" obj)
+                           (gate-link-src old new))))
+      (if (not (fx= (at r 0) 0)) (error (cat "rack ABI: gate linkage probe failed for " new "\n" (at r 2)))
+        (let ((syms (nm-undefined obj)))
+          (if (and (fx= (len syms) 1) (equal (car syms) old)) t
+            (error (cat "rack ABI: gate linkage " new " expected undefined " old ", got " (str syms))))))))
+
+  ;; Every gate entry must link to its source symbol.
+  (def- check-gate-link-objs ((cc str) (root str) (dir str) (pairs (list (pair str str)))) -> bool !exec
+    (if (null pairs) t
+      (and (check-gate-link-one cc root dir (car (car pairs)) (cdr (car pairs)))
+           (check-gate-link-objs cc root dir (cdr pairs)))))
+
+  ;; Require the gate macros to map each source name to its gate C identifier.
+  (def- check-gate-alias ((defines (map str str)) (pairs (list (pair str str)))) -> bool
+    (if (null pairs) t
+      (let ((old (car (car pairs))) (want (cdr (car pairs))) (got (map-get-or defines (car (car pairs)) "")))
+        (if (equal got want) (check-gate-alias defines (cdr pairs))
+          (error (cat "rack ABI: gate macro " old " expected " want ", got " got))))))
+
+  ;; Check the gate renames against the real headers: macro map plus one compiled caller per
+  ;; gate entry whose only undefined symbol must be the source symbol, under this `cc`.
+  (def- check-gate-links ((cc str) (root str) (dir str)) -> bool (!exec)
+    (let* ((flags (list (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                        "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h")
+                        "-include" "adsp_native_core_leaf_s.h"))
+           (defines (layout/read-defines cc "/dev/null" "" flags)))
+      (and (check-gate-alias defines (gate-aliases)) (check-gate-link-objs cc root dir (gate-aliases)))))
+
   ;; The scalar row whose column `i` is `key`, or nil.
   (def- scalar-by ((i i64) (key any) (rows (list any))) -> any
     (cond ((null rows) nil) ((equal (nth i (car rows)) key) (car rows)) (t (scalar-by i key (cdr rows)))))
@@ -141,9 +216,10 @@
            (cons (if (eq kind 'extern-c) (nth 5 (car forms)) (str (nth 1 (car forms)))) (declared (cdr forms) kind)))
           (t (declared (cdr forms) kind))))
 
-  ;; One struct whose members have the types of pointers to `names`, so that DWARF spells each prototype.
+  ;; One struct whose members have the types of the gate identifiers for `names`, so that DWARF spells
+  ;; each prototype. Members keep source names; see `gate-undefs`.
   (def- probe-rows ((names (list str))) -> str
-    (if (null names) "" (cat "__typeof__(&" (car names) ") " (car names) ";\n" (probe-rows (cdr names)))))
+    (if (null names) "" (cat "__typeof__(&" (gate-c-name (car names)) ") " (car names) ";\n" (probe-rows (cdr names)))))
 
   ;; Compile the probe of `names` against the real headers with extra `flags`. Returns (exit stdout stderr).
   (def- probe ((cc str) (flags (list str)) (root str) (dir str) (obj str) (names (list str))) -> (tuple i64 str str) !exec
@@ -152,7 +228,7 @@
                     "-include" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.h") "-include" "adsp_native_leaf_s.h"
                     "-include" "adsp_native_core_leaf_s.h" "-include" "stdlib.h" "-include" "string.h")
               (append flags (list "-x" "c" "-c" "-" "-o" obj)))
-      (cat "struct rack_protos {\n" (probe-rows names) "};\nstruct adsp_swap_rack rack; struct adsp_event event;\n"
+      (cat (gate-undefs) "struct rack_protos {\n" (probe-rows names) "};\nstruct adsp_swap_rack rack; struct adsp_event event;\n"
            "struct rack_protos protos;\n")))
 
   ;; The member types of the probe struct by name.
@@ -274,6 +350,7 @@
                (f (make-Facts types (proto-map (layout/struct-fields (layout/record-layout types "rack_protos")) (map)) offsets))
                (bad (all-errors forms f)))
           (cond ((not (null bad)) (error (cat "rack ABI: " (string-join bad "\n"))))
+                ((not (check-gate-links cc root dir)) (error "rack ABI: gate linkage check failed"))
                 ((not (equal (declared forms 'struct-layout) (struct-names))) (error "rack ABI: the leaf's structs changed"))
                 ((not (equal (declared forms 'def) (public-names)))
                  (error "rack ABI: the leaf's public functions changed"))
