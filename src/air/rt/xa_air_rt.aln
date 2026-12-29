@@ -1116,6 +1116,23 @@
          (ld (xa-air-rt-emit1 "ld_" mty "l.load" (list (xa-air-top mty) (car (car ad)) (cdr (car ad))) (cdr ad))))
     (if (= w 8) ld (xa-air-rt-emit1 "cv_" "i64" "l.zext" (list (xa-air-top "i64") (car (car ld))) (cdr ld)))))
 
+;; Checked non-null, byte-indexed unaligned 8-byte little-endian load for `(ptr T)` parameters: the 64-bit NEON
+;; memory forms address bytes, so an element-scaled width would be wrong and an 8-byte alignment is not provable.
+;; One `l.load` replaces eight byte loads; guards are the `(ptr u8)` guards (null base, negative index). The caller
+;; must guard the element index against its overflow-safe largest value before scaling it to this byte index
+;; (as `xa-s3-ptr-load64-rt` and `xa-s3-ptr-store64-rt` do); this helper never scales an index itself.
+(def- xa-air-rt-s-ptr-load-w8 (ptr base idx st)
+  (let* ((st1 (xa-air-rt-s-guarded (list (list "l.eq" base (xa-air-iop 0)) (list "l.lt" idx (xa-air-iop 0))) st))
+         (ad (xa-air-rt-s-addr ptr idx 0 st1)))
+    (xa-air-rt-emit1 "ld_" "i64" "l.load" (list (xa-air-top "i64") (car (car ad)) (cdr (car ad))) (cdr ad))))
+
+;; Checked non-null, byte-indexed unaligned 8-byte little-endian store for `(ptr T mut)` parameters. Same caller
+;; contract as the load above: the element index is guarded before scaling, never here.
+(def- xa-air-rt-s-ptr-put-w8 (ptr base idx val st)
+  (let* ((st1 (xa-air-rt-s-guarded (list (list "l.eq" base (xa-air-iop 0)) (list "l.lt" idx (xa-air-iop 0))) st))
+         (ad (xa-air-rt-s-addr ptr idx 0 st1)))
+    (xa-air-rt-emit0 "l.store" (list (xa-air-top "i64") (car (car ad)) (cdr (car ad)) val) (cdr ad))))
+
 ;; Checked non-null, element-indexed multi-width little-endian store for typed Alien-S `(ptr T mut)` parameters.
 ;; Fails closed with `trap bounds` on null base (`base == 0`), negative/overflowing element index, or sub-64-bit unsigned value overflow.
 (def- xa-air-rt-s-ptr-put-w (w ptr base idx val st)
@@ -1232,6 +1249,8 @@
     ((eq kind 's-ptr-load-w) (xa-air-rt-s-ptr-load-w extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((xa-air-rt-in-list-p kind '(s-load-signed-w s-ptr-load-ex s-sptr-load s-sptr-step s-sptr-align-chk s-ptr-step s-call-ext s-ptr-align-chk))
      (xa-air-rt-s-finish-expr-p2 kind extra vals st))
+    ((eq kind 's-ptr-load-w8) (xa-air-rt-s-ptr-load-w8 (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
+    ((eq kind 's-ptr-load-v12864) (xa-s3-ptr-load64-rt (nth 0 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((eq kind 's-load-fp) (xa-air-rt-s-load-fp (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((eq kind 's-ptr-load-fp) (xa-air-rt-s-ptr-load-fp extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((eq kind 's-load-v128) (xa-air-rt-s-load-v128 (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
@@ -1400,10 +1419,13 @@
     ((eq kind 's-fat-put) (xa-fs-s3-emit-fat-put extra vals st))
     ((eq kind 's-put-signed-w) (xa-air-rt-s-put-signed-w (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-ptr-put-w) (xa-air-rt-s-ptr-put-w extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
+    ((eq kind 's-ptr-put-w8) (xa-air-rt-s-ptr-put-w8 (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-put-fp) (xa-air-rt-s-put-fp (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-ptr-put-fp) (xa-air-rt-s-ptr-put-fp extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-put-v128) (xa-air-rt-s-put-v128 (nth 0 extra) (nth 1 extra) (nth 2 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-ptr-put-v128) (xa-air-rt-s-ptr-put-v128 (nth 0 extra) (nth 1 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
+    ((eq kind 's-put-v12864) (xa-s3-store64-rt (nth 0 extra) (nth 1 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
+    ((eq kind 's-ptr-put-v12864) (xa-s3-ptr-store64-rt (nth 0 extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) (car (nth 3 vals)) st))
     ((eq kind 's-prefetch) (xa-s3-prefetch-rt extra (car (nth 0 vals)) st))
     ((eq kind 's-ptr-put-ex) (xa-air-rt-s-ptr-put-ex extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((eq kind 's-sptr-put) (xa-fs-p3-sptr-put-lower extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
@@ -2127,6 +2149,9 @@
     ((equal hd "xa-s-fat-load") (xa-air-rt-eval-args 's-fat-load (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-load-signed-w") (xa-air-rt-eval-args 's-load-signed-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) nil kstk st))
     ((equal hd "xa-s-ptr-load-w") (xa-air-rt-eval-args 's-ptr-load-w (nth 1 form) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-ptr-load-w8") (xa-air-rt-eval-args 's-ptr-load-w8 nil (cdr form) nil kstk st))
+    ((equal hd "xa-s-ptr-load-v12864") (xa-air-rt-eval-args 's-ptr-load-v12864 (list (nth 1 form)) (cdr (cdr form)) nil kstk st))
+    ((equal hd "xa-s-ptr-put-w8") (xa-air-rt-eval-args 's-ptr-put-w8 nil (cdr form) t kstk st))
     ((equal hd "xa-s-load-fp") (xa-air-rt-eval-args 's-load-fp (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) nil kstk st))
     ((equal hd "xa-s-ptr-load-fp") (xa-air-rt-eval-args 's-ptr-load-fp (nth 1 form) (cdr (cdr form)) nil kstk st))
     ((equal hd "xa-s-load-v128") (xa-air-rt-eval-args 's-load-v128 (list (xa-air-rt-parse-ty (nth 1 form)) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) nil kstk st))
@@ -2440,6 +2465,8 @@
     ((equal hd "xa-s-put-signed-w") (xa-air-rt-eval-args 's-put-signed-w (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) t kstk st))
     ((equal hd "xa-s-ptr-put-w") (xa-air-rt-eval-args 's-ptr-put-w (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-put-fp") (xa-air-rt-eval-args 's-put-fp (list (nth 1 form) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) t kstk st))
+    ((equal hd "xa-s-put-v12864") (xa-air-rt-eval-args 's-put-v12864 (list (nth 1 form) (xa-air-rt-kw-str (nth 2 form))) (cdr (cdr (cdr form))) t kstk st))
+    ((equal hd "xa-s-ptr-put-v12864") (xa-air-rt-eval-args 's-ptr-put-v12864 (list (nth 1 form)) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-ptr-put-fp") (xa-air-rt-eval-args 's-ptr-put-fp (nth 1 form) (cdr (cdr form)) t kstk st))
     ((equal hd "xa-s-put-v128") (xa-air-rt-eval-args 's-put-v128 (list (xa-air-rt-parse-ty (nth 1 form)) (nth 2 form) (xa-air-rt-kw-str (nth 3 form))) (cdr (cdr (cdr (cdr form)))) t kstk st))
     ((equal hd "xa-s-prefetch") (xa-air-rt-eval-args 's-prefetch (nth 2 form) (list (nth 1 form)) t kstk st))

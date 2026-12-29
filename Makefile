@@ -1059,6 +1059,7 @@ test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-r
 		build/alien-verify build/alien-render build/alien-link build/alien-air-eval build/alien-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/alien_s/als_neon_bf16_simd_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/alien_s/als_neon_v2_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(subst 120,600,$(TIMEOUT_120)) build/alien-run --lib-dir lib tests/multi_target/alien_s/als_v128_ml_ops_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(subst 120,300,$(TIMEOUT_120)) build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_test_lsp_doc_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/toolchain/win64_cache_pkg_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/run_cache_test.aln

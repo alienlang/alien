@@ -978,7 +978,7 @@
             (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl
               (if (stringp nm) (cons nm acc) acc))))
          ((and (fx>= hl 5) (string-eq-at hd 0 "xa-s-")
-               (xa-set-has hd " xa-s-byte-at xa-s-load-u64 xa-s-byte-put xa-s-mmio-load xa-s-mmio-put xa-s-atomic-load xa-s-atomic-store xa-s-atomic-cas xa-s-atomic-xadd xa-s-atomic-xchg xa-s-atomic-xbor xa-s-atomic-xband xa-s-ptr-atomic-load xa-s-ptr-atomic-store xa-s-ptr-atomic-cas xa-s-ptr-atomic-xadd xa-s-ptr-atomic-xchg xa-s-ptr-atomic-xbor xa-s-ptr-atomic-xband xa-s-ptr-load-w xa-s-ptr-put-w xa-s-ptr-load-ex xa-s-ptr-put-ex xa-s-sptr-load xa-s-sptr-put xa-s-sptr-step xa-s-sptr-align-chk xa-s-spill-store xa-s-ptr-step xa-s-call-ext xa-s-ptr-diff xa-s-ptr-tbl-set "))
+               (xa-set-has hd " xa-s-byte-at xa-s-load-u64 xa-s-byte-put xa-s-mmio-load xa-s-mmio-put xa-s-atomic-load xa-s-atomic-store xa-s-atomic-cas xa-s-atomic-xadd xa-s-atomic-xchg xa-s-atomic-xbor xa-s-atomic-xband xa-s-ptr-atomic-load xa-s-ptr-atomic-store xa-s-ptr-atomic-cas xa-s-ptr-atomic-xadd xa-s-ptr-atomic-xchg xa-s-ptr-atomic-xbor xa-s-ptr-atomic-xband xa-s-ptr-load-w xa-s-ptr-put-w xa-s-ptr-load-ex xa-s-ptr-put-ex xa-s-sptr-load xa-s-sptr-put xa-s-sptr-step xa-s-sptr-align-chk xa-s-spill-store xa-s-ptr-step xa-s-call-ext xa-s-ptr-diff xa-s-ptr-tbl-set xa-s-ptr-load-w8 xa-s-ptr-put-w8 "))
           (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr (cdr form)) rem) target bclo-tbl (cons "rt_prim_oob" acc)))
          (t (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc))))
       (else (xa-air-rt-raw-scan-body (xa-air-rt-raw-push-list (cdr form) rem) target bclo-tbl acc)))))
