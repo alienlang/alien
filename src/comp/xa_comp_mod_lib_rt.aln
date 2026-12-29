@@ -1124,12 +1124,13 @@
           (xa-lrt-mark-tramp-loop (cdr xs) a64-p otel-sym (list f) (cdr r) (car r)))
         (xa-lrt-mark-tramp-loop (cdr xs) a64-p otel-sym (cons f cur-rev) idx acc)))))
 
-;; Mark every shared-rt export trampoline in structured `exp-ir` with a live OTel ABI relocation and `__xa_exp_eh_<n>` marker.
-(def- xa-lrt-mark-tramp-ir (exp-ir a64-p otel-sym)
+;; Mark every shared-rt export trampoline in structured `exp-ir` with a live OTel ABI relocation (none when `otel-sym` is
+;; nil) and `__xa_exp_eh_<n>` marker.
+(def xa-lrt-mark-tramp-ir (exp-ir a64-p otel-sym)
   (xa-lrt-mark-tramp-loop exp-ir a64-p otel-sym nil 0 nil))
 ;; As `xa-lrt-mark-tramp-ir`, but marker numbering starts at `start-idx` so a second
 ;; trampoline stream (ffi-callbacks) cannot duplicate `__xa_exp_eh_<n>` labels.
-(def- xa-lrt-mark-tramp-ir-from (exp-ir a64-p otel-sym start-idx)
+(def xa-lrt-mark-tramp-ir-from (exp-ir a64-p otel-sym start-idx)
   (xa-lrt-mark-tramp-loop exp-ir a64-p otel-sym nil start-idx nil))
 
 ;; Collect all label definitions across a list of IR lists (normalizing on demand) into `m`.

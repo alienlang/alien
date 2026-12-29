@@ -777,6 +777,15 @@ Every library scheduler worker, reactor, dirty-I/O, and control thread is a join
 3. Closes reactor/wakeup fds and open ACR sockets, unmaps shards, fd tables, worker arrays, timer heaps, actor tables, and ledger chunks, and resets ACR globals.
 4. Runs stock teardown and returns `0` so the host may `dlclose()` the library (reloading starts clean; calling `<pfx>alien_lib_init()` without unloading fails closed). Any thread failing to stop within ~5 s returns `-1` and blocks new attaches.
 
+**C++ exceptions (AArch64):** when a C++ function called from Alien throws, the host can catch the exception after it leaves the export or `ffi-callback`. Each one it leaves restores the calling thread's state, so further calls, GC, thread detach and shutdown work as usual. As after an Alien trap, a handle that is still taken (`ffi-handle-take`) is poisoned. Four limits apply:
+
+- `unwind-protect` and `defer` cleanups do not run for the discarded Alien frames.
+- A throw inside an actor, or from a top-level form during init, still ends in `std::terminate`.
+- x86-64 `--acr --lib` objects have no unwind tables, so there every such throw ends in `std::terminate`.
+- Throws are tested on Linux only. The macOS, iOS and simulator objects have the same tables, and `ld64.lld` links them.
+
+The tables add 29 KiB to a small library, about 14% of its loaded size. [`acr_lib_throw_test.aln`](../tests/multi_target/lib_objects/acr_lib_throw_test.aln) covers this.
+
 Executables and non-library objects tree-shake this shutdown code out completely. [`tests/multi_target/lib_objects/acr_lib_mobile_test.aln`](../tests/multi_target/lib_objects/acr_lib_mobile_test.aln) verifies 3 `dlopen`/`dlclose` cycles on x86-64 Linux (zero leaked threads, fds, or bytes under `strace`), static Bionic runs on both Android ISAs, and Mach-O audits on all three Apple targets.
 
 See [Section 4](#4-cli-flags-and-runtime-configuration-knobs) for `--acr` CLI flags, fail-closed combinations, and `ALIEN_ACR_*` runtime environment variables.

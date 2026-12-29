@@ -1075,7 +1075,7 @@ generations) for `--lib` C-ABI and `wasm32` libraries. Fail closed in Tier-1 san
 workers, and ACR green actors; `alien_lib_thread_detach` returns busy (`-1`) while live or busy handles
 remain on the thread; any trapping `export-c` call automatically poisons busy handles on unwind (native
 `rt_ffi_set_last_err_val`, `wasm32` `rt_wasm_reset_state`, and `wasm32` EH catch blocks) without touching
-idle sibling handles.
+idle sibling handles. On AArch64, a C++ exception that leaves an `export-c` call does the same.
 
 - **[`ffi-handle-new`](../src/xa_air_rt_pal_lib.aln):**
   - **Signature:** `(ffi-handle-new val)`

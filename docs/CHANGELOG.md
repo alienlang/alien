@@ -126,6 +126,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - `alien-ir-verify` rejects oversized ELF function extents and tests longest-alias, nested-function and bounded Mach-O entry checks.
 
+- **C++ hosts can catch exceptions thrown through AArch64 `--acr --lib` exports:** these objects had no unwind tables, so
+  an exception thrown by a C++ callback ended in `std::terminate` before it reached the host's `catch`, at `-O1`, `-O2` and
+  `-Os`. Now each export and callback it leaves restores the thread's call depth, saved frames, string buffers, arenas and
+  open `--otel` spans, and poisons taken handles as a trap does. The tables add 29 KiB to a small library. x86-64 output is
+  byte-identical, and its `--acr --lib` objects still terminate.
+- **Apple `--lib-shared-rt` objects link with `ld64.lld`:** the linker rejected the macOS and iOS module and runtime objects
+  over the form of their personality pointers. They now use the indirect form of Apple's own compiler. The linker also took
+  labels inside functions for functions without unwind tables, which hid the tables of the code after them (a third of
+  the calls in a small library). Such labels are gone from these symbol tables, except those that a relocation needs: one
+  or two in each export and callback of a `--lib-shared-rt` library, for example six in a small one for macOS.
 - **AArch64 `--lib-shared-rt` survives a C++ exception followed by a collection:** an exception thrown from a C callback
   through exported Alien functions left the thread's list of saved Alien frames pointing into discarded stack. The next
   collection then crashed, never finished, or missed live lists of the surviving frames, at every optimization level. The

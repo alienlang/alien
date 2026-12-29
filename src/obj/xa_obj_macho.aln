@@ -148,7 +148,7 @@
         (xa-macho-i64v-floor-loop v x lo (fx- mid 1) best)))))
 
 ;; Return the largest element <= x in strictly ascending i64-vec v, or -1 if v is empty or all elements > x.
-(def- xa-macho-i64v-floor (v (x i64)) -> i64
+(def xa-macho-i64v-floor (v (x i64)) -> i64
   (let ((n (i64-vec-len v))) (if (fx<= n 0) -1 (xa-macho-i64v-floor-loop v x 0 (fx- n 1) -1))))
 
 ;; Collect all explicit .text relocation byte offsets into a list.
@@ -724,6 +724,7 @@
     (let* ((d (car locals)) (nm (xa-obj-sym-name d)) (sec (xa-obj-sym-sec d)) (off (xa-obj-sym-off d))
            (ord (xa-macho-sec-ord sec has-ro)) (sec-sz (xa-macho-sec-size ord sec-szs))
            (mname (cond ((equal nm "xa_lib_export_eh_pers") "l_xa_lib_export_eh_pers")
+                        ((equal nm "rt_lib_export_eh_personality") "l_rt_lib_export_eh_personality")
                         ((and (fx>= (len nm) 12) (equal (sub nm 0 12) "__xa_exp_eh_")) (cat "l_xa_eh_" (str idx)))
                         (t (cat "l_xa_" (str idx)))))
            (pk (xa-macho-pos-key ord off))

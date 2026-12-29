@@ -1,0 +1,411 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/lib_objects/acr_lib_throw_test.aln -- C++ exceptions through AArch64 `--acr --lib` exports
+;;; These objects had no `.eh_frame`, so an exception that left an extern-c call found no caller and ended in
+;;; `std::terminate` (exit 134) before the host's catch. They now carry unwind rows, and the personality of the export and
+;;; callback trampolines restores the thread context: call depth, saved-frame chain (TC[70056]), C string buffers
+;;; (TC[70064]), taken handles (TC[73704]), arenas and OTel span depth.
+;;; Live lanes, each at -O1, -O2 and -Os (`--acr` has no -O0), without and with --otel, under qemu-aarch64: an exception
+;;; raised from C through `_Unwind_RaiseException`, and a C++ throw where a cross C++ library exists. Both
+;;; - throw through five nested exports and callbacks, reuse the dead stack and collect, first from the host's outermost
+;;;   frame, then below three live Alien frames whose lists and span context must survive. This comes first: once 64 spans
+;;;   have leaked, new ones are not recorded, and the context of a live frame could no longer change;
+;;; - throw 70 times (more than arenas can nest) through `hold`, which has a 4 MiB C string, an open arena, a taken handle
+;;;   and an OTel sync operation, into a frame that keeps known values in x19 to x28 and d8 to d15. The registers must
+;;;   survive, the string buffer must be unmapped, and the next `hold` must be able to start its sync operation;
+;;; - throw through the nested exports once more;
+;;; - detach the thread and shut the library down.
+;;; Object checks for Linux, Android, macOS, iOS and the iOS simulator need no tool: one row per function except the one that
+;;; runs top-level forms, x30 as return-address column of each row, the same trampoline rows as the object of the live lanes, an Apple personality pointer that Apple
+;;; linkers accept, and no label inside a row (a linker would take it for a function without rows). With ld64.lld on PATH
+;;; the Apple objects are also linked, with and without -dead_strip.
+;;; Usage: [BUILD=build] ./tests/multi_target/lib_objects/acr_lib_throw_test.aln [--no-skip]
+;;; Optional tools (each missing tool prints [SKIP], a failure under --no-skip, ALIEN_NO_SKIP or CI=1): qemu-aarch64 and
+;;; aarch64-linux-gnu-gcc with a static libc. AARCH64_CC and AARCH64_CXX name other static cross compilers (gcc or clang).
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (combined-out cstr elf-find-sec env-nonempty find-qemu-a64-or-nil no-skip-mode-p rd-u16 rd-u32
+                               rd-u64 vec3-chk vec3-new vec3-skip))
+
+;; ---- Probe library and host program ----
+
+;; Exports `nest` (holds a 50-element list and a span across the C call, then reuses 1,000 dead frames and collects) and
+;; `hold` (passes a 4 MiB C string with an open arena, a taken handle and an OTel sync operation, of which only one can be
+;; open). `cap` turns tracing on under --otel and returns a handle of the capability that `hold` needs, or frees that handle.
+(def- probe-src () -> str
+  (cat "(extern-c c-cb \"cb\" ((d i64) (f (c-fn ((d i64)) -> i64))) -> i64)\n"
+       "(extern-c c-txt \"txt\" ((s c-str) (d i64)) -> i64)\n"
+       "(def- build ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (build (fx- n 1) (cons n acc))))\n"
+       "(def- total ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (total (cdr xs) (fx+ n (car xs)))))\n"
+       "(def- churn ((n i64)) -> i64 (if (fx<= n 0) 0 (churn (fx- n (len (build 200 nil))))))\n"
+       "(def- deep ((n i64)) -> i64 (if (fx<= n 0) 0 (fx- (deep (fx- n 1)) 0)))\n"
+       "(def nest ((d i64)) -> i64 (!ffi !trace !io)\n"
+       "  (with-span \"nest\" nil\n"
+       "    (let* ((c0 (otel-ctx-get)) (live (build 50 nil)) (r (c-cb d (ffi-callback nest ((d i64)) -> i64)))\n"
+       "           (z (fx+ (deep 1000) (churn 400000))))\n"
+       "      (if (equal c0 (otel-ctx-get)) (fx+ (total live r) z) -100000))))\n"
+       "(export-c \"nest\" nest ((d i64)) -> i64 :on-error -7)\n"
+       "(def- text ((n i64) (s str)) -> str (if (fx<= n 0) s (text (fx- n 1) (cat s s))))\n"
+       "(def hold ((c i64)) -> i64 (!ffi !trace !io)\n"
+       "  (let* ((s (text 18 \"0123456789abcdef\")) (h (ffi-handle-new s)) (v (ffi-handle-take h)))\n"
+       "    (with-arena (let (((w !i64-vec) (i64-vec-make 9000 7))) (fx+ (otel-with-sync-op (tok (ffi-handle-get c)) (c-txt s 4)) (fx+ (i64-vec-ref w 0) (len v)))))))\n"
+       "(export-c \"hold\" hold ((c i64)) -> i64 :on-error -7)\n"
+       "(def cap ((c i64)) -> i64 (!ffi !trace !io)\n"
+       "  (if (fx> c 0) (ffi-handle-free c)\n"
+       "    (let ((k (cdr (otel-claim-drain-cap)))) (progn (otel-provider-activate k 1024 4194304) (ffi-handle-new k)))))\n"
+       "(export-c \"cap\" cap ((c i64)) -> i64 :on-error -7)\n"))
+
+;; Host program. Each `nest` level adds 1275 and each catch 1000. Odd levels enter through the callback. `mincore` returns 0
+;; for a mapped page: `text` lies inside the string buffer of the last throw. The exit status names the failed step.
+(def- host-src () -> str
+  (cat "typedef long I;\n"
+       "I nest(I), hold(I), cap(I), toss(I), caught(void), pin(I (*)(I), I);\n"
+       "int alien_lib_thread_detach(void), alien_lib_shutdown(void);\n"
+       "int mincore(void *, I, char *);\n"
+       "static char *text, in;\n"
+       "I cb(I d, I (*f)(I)) {\n"
+       "  if (d <= 0)\n"
+       "    return d ? 0 : toss(1);\n"
+       "  return d == 9 ? caught() : (d & 1 ? f : nest)(d - 1);\n"
+       "}\n"
+       "I txt(char *s, I d) {\n"
+       "  text = s + 65536 - ((I)s & 65535);\n"
+       "  return nest(d);\n"
+       "}\n"
+       "int main(void) {\n"
+       "  I c = cap(0);\n"
+       "  if (caught() + nest(11) != 8375)\n"
+       "    return 1;\n"
+       "  for (int i = 0; i < 70; i++)\n"
+       "    if (pin(hold, c) != 1000 || !mincore(text, 1, &in))\n"
+       "      return 2;\n"
+       "  if (caught() + nest(11) != 8375 || cap(c) != 1)\n"
+       "    return 3;\n"
+       "  return alien_lib_thread_detach() || alien_lib_shutdown() ? 4 : 0;\n"
+       "}\n"))
+
+;; C++ halves of the host: throw, and catch in an ordinary try block.
+(def- cxx-src () -> str
+  (cat "extern \"C\" long nest(long);\n"
+       "extern \"C\" long raise1(long x) { throw x; }\n"
+       "extern \"C\" long caught() {\n"
+       "  try {\n"
+       "    return nest(4);\n"
+       "  } catch (long) {\n"
+       "    return 1000 + nest(-1);\n"
+       "  }\n"
+       "}\n"))
+
+;; The same halves for a C-only toolchain: raise a fresh, zeroed, 16-byte aligned exception object, and catch it in `pin`.
+(def- c-half-src () -> str
+  (cat ".globl raise1, caught\n"
+       "raise1:\n  .cfi_startproc\n  stp x29, x30, [sp, #-16]!\n  .cfi_def_cfa_offset 16\n  .cfi_offset 29, -16\n"
+       "  .cfi_offset 30, -8\n  adrp x0, exc\n  add x0, x0, :lo12:exc\n  stp xzr, xzr, [x0]\n  stp xzr, xzr, [x0, #16]\n"
+       "  bl _Unwind_RaiseException\n  bl abort\n  .cfi_endproc\n"
+       "caught:\n  .cfi_startproc\n  stp x29, x30, [sp, #-16]!\n  .cfi_def_cfa_offset 16\n  .cfi_offset 29, -16\n"
+       "  .cfi_offset 30, -8\n  adrp x0, nest\n  add x0, x0, :lo12:nest\n  mov x1, #4\n  bl pin\n  cmp x0, #1000\n  b.ne 1f\n"
+       "  mov x0, #-1\n  bl nest\n  add x0, x0, #1000\n1: ldp x29, x30, [sp], #16\n  ret\n  .cfi_endproc\n"
+       ".bss\n.balign 16\nexc: .zero 32\n.section .note.GNU-stack,\"\",%progbits\n"))
+
+;; Append `(f i)` for each i from `i` to `n` - 1.
+(def- rep ((i i64) (n i64) (f (fn (i64) str)) (acc str)) -> str
+  (if (fx>= i n) acc (rep (fx+ i 1) n f (cat acc (funcall f i)))))
+
+;; Assembly for register `i` of the 18 callee-saved ones (x19 to x28, then d8 to d15): its name, and `op` on its stack slot.
+(def- reg-name ((i i64)) -> str (if (fx< i 10) (cat "x" (str (fx+ i 19))) (cat "d" (str (fx- i 2)))))
+(def- slot ((op str) (i i64)) -> str (cat "  " op " " (reg-name i) ", [sp, #" (str (fx+ 16 (fx* i 8))) "]\n"))
+
+;; `toss` overwrites every callee-saved register without unwind rows for that, as Alien code may below a trampoline, and
+;; raises. So each value must come back from the slots of a trampoline.
+(def- toss-src () -> str
+  (cat ".globl toss\ntoss:\n  .cfi_startproc\n"
+       (rep 0 18 (lambda ((i i64)) (cat "  " (if (fx< i 10) "mov " "fmov ") (reg-name i) ", xzr\n")) "")
+       "  b raise1\n  .cfi_endproc\n"))
+
+;; `pin(f, d)` calls f(d) with 1000 + i in callee-saved register i. It returns f's result, 1000 when an exception arrives
+;; instead (its personality claims every one), or -1 when a register has changed on either way back.
+(def- pin-src () -> str
+  (cat ".globl pin\npin:\n  .cfi_startproc\n  .cfi_personality 0x1b, pin_pers\n  stp x29, x30, [sp, #-160]!\n"
+       "  .cfi_def_cfa_offset 160\n  .cfi_offset 29, -160\n  .cfi_offset 30, -152\n"
+       (rep 0 18 (lambda ((i i64)) (cat (slot "str" i) "  .cfi_offset " (str (if (fx< i 10) (fx+ i 19) (fx+ i 62))) ", "
+                                     (str (fx- (fx* i 8) 144)) "\n")) "")
+       "  mov x9, x0\n  mov x0, x1\n"
+       (rep 0 18 (lambda ((i i64)) (cat "  mov x10, #" (str (fx+ 1000 i)) "\n  " (if (fx< i 10) "mov " "fmov ") (reg-name i) ", x10\n")) "")
+       "  blr x9\n  b 1f\npin_land:\n  mov x0, #1000\n1: mov x9, #0\n"
+       (rep 0 18 (lambda ((i i64)) (cat "  " (if (fx< i 10) "mov" "fmov") " x10, " (reg-name i) "\n  sub x10, x10, #" (str (fx+ 1000 i))
+                                     "\n  orr x9, x9, x10\n")) "")
+       "  cbz x9, 2f\n  mov x0, #-1\n2:\n" (rep 0 18 (lambda ((i i64)) (slot "ldr" i)) "")
+       "  ldp x29, x30, [sp], #160\n  ret\n  .cfi_endproc\n"
+       ;; Personality: claim the exception in the search phase (6), then enter pin_land (7). Pass by any other cleanup (8).
+       "pin_pers:\n  tbz w1, #0, 1f\n  mov w0, #6\n  ret\n1: tbnz w1, #2, 2f\n  mov w0, #8\n  ret\n"
+       "2: stp x29, x30, [sp, #-16]!\n  mov x0, x4\n  adr x1, pin_land\n  bl _Unwind_SetIP\n  mov w0, #7\n"
+       "  ldp x29, x30, [sp], #16\n  ret\n.section .note.GNU-stack,\"\",%progbits\n"))
+
+;; ---- Unwind rows of an object ----
+
+;; Facts about one object: text size, `__eh_frame`/`.eh_frame` offset, size and address, the width of a code pointer in its
+;; rows, row starts by row offset (ELF relocations), symbols `(name . text-offset)`, and personality relocations as text.
+(struct Image (text i64) (eh i64) (size i64) (addr i64) (w i64) (rel (map i64 i64)) (syms (list (pair str i64))) (pers str))
+
+;; One row: function start and length, whether its CIE names a personality, its CFA instructions without padding, and from
+;; its CIE the return-address column, and as decimal bytes the code and data alignment factors and first CFA instructions.
+(struct Row (at i64) (len i64) (pers bool) (ops str) (ra i64) (cie str))
+
+;; Drop trailing DW_CFA_nop padding.
+(def- strip-nops ((x str)) -> str
+  (let ((n (len x))) (if (and (fx> n 0) (fx= (char-code-at x (fx- n 1)) 0)) (strip-nops (sub x 0 (fx- n 1))) x)))
+
+;; The bytes of `x` in decimal, each followed by a space.
+(def- nums ((x str)) -> str (rep 0 (len x) (lambda ((i i64)) (cat (str (char-code-at x i)) " ")) ""))
+
+;; Rows of `o` in object bytes `b` from section offset `p`, in address order (the writer sorts them).
+(def- rows ((b str) (o Image) (p i64) (acc (list Row))) -> (list Row)
+  (if (fx>= p (image-size o)) (reverse acc)
+    (let* ((q (fx+ (image-eh o) p)) (n (rd-u32 b q)) (cp (rd-u32 b (fx+ q 4))) (w (image-w o)) (c (fx- (fx+ q 4) cp)))
+      (rows b o (fx+ p (fx+ n 4))
+        (if (fx= cp 0) acc
+          (let* ((pers (equal (sub b (fx+ c 9) (fx+ c 12)) "zPR")) (r (fx+ c (if pers 15 14))))
+            (cons (make-Row (if (fx= w 4) (let ((v (get (image-rel o) (fx+ p 8)))) (if (null v) -1 v))
+                         (fxand (fx+ (fx+ (image-addr o) (fx+ p 8)) (rd-u32 b (fx+ q 8))) 4294967295))
+                    (rd-u32 b (fx+ q (fx+ 8 w)))
+                    pers
+                    (strip-nops (sub b (fx+ q (fx+ 9 (fx* 2 w))) (fx+ q (fx+ n 4))))
+                    (char-code-at b r)
+                    (nums (cat (sub b (fx- r 2) r)
+                            (strip-nops (sub b (fx+ r (fx+ 2 (char-code-at b (fx+ r 1)))) (fx+ c (fx+ 4 (rd-u32 b c))))))))
+              acc)))))))
+
+;; What is wrong with the CIEs of `rs`, or "". The return address must be in column 30 (x30), the alignment factors must be 4
+;; and -8 (120 as a 7-bit LEB128), and a function must start with DW_CFA_def_cfa sp, 0 and DW_CFA_same_value x30.
+(def- cie-fault ((rs (list Row))) -> str
+  (cond ((null rs) "")
+        ((not (fx= (row-ra (car rs)) 30)) (cat "return-address column " (str (row-ra (car rs))) ", not 30 (x30)"))
+        ((not (equal (row-cie (car rs)) "4 120 12 31 0 8 30 ")) (cat "CIE factors and first instructions " (row-cie (car rs))))
+        (t (cie-fault (cdr rs)))))
+
+;; Gaps `(start . length)` that ascending `rs` leave in text from `at` to `end`.
+(def- gaps ((rs (list Row)) (at i64) (end i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null rs) (reverse (if (fx< at end) (cons (cons at (fx- end at)) acc) acc))
+    (let ((r (car rs)))
+      (gaps (cdr rs) (fx+ (row-at r) (row-len r)) end (if (fx= (row-at r) at) acc (cons (cons at (fx- (row-at r) at)) acc))))))
+
+;; Length and instructions of each row with a personality.
+(def- pers-rows ((rs (list Row)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (cond ((null rs) (reverse acc))
+        ((row-pers (car rs)) (pers-rows (cdr rs) (cons (cons (row-len (car rs)) (row-ops (car rs))) acc)))
+        (t (pers-rows (cdr rs) acc))))
+
+;; True when CFA instructions `ops` have the rule of callee-saved register `i` (see `reg-name`) and up. A trampoline has a
+;; 480-byte frame with x19 at sp + 48 and the others above it. Offsets count 8-byte words down from the frame top.
+(def- saves-ok ((ops str) (i i64)) -> bool
+  (or (fx>= i 18)
+      (and (s/contains ops (if (fx< i 10) (cat (bytes-byte (fx+ 147 i)) (bytes-byte (fx- 54 i)))
+                             (cat (bytes-byte 5) (bytes-byte (fx+ 62 i)) (bytes-byte (fx- 54 i)))))
+           (saves-ok ops (fx+ i 1)))))
+
+;; True when each row has the frame size (DW_CFA_def_cfa_offset 480), the return address at sp + 40, and every save rule.
+(def- frames-ok ((ps (list (pair i64 str)))) -> bool
+  (or (null ps)
+      (let ((ops (cdr (car ps))))
+        (and (s/contains ops (cat (bytes-byte 14) (bytes-byte 224) (bytes-byte 3))) (s/contains ops (cat (bytes-byte 158) (bytes-byte 55)))
+             (saves-ok ops 0) (frames-ok (cdr ps))))))
+
+;; Map each row start in `rs` to t.
+(def- row-starts ((rs (list Row)) (m (map i64 bool))) -> (map i64 bool)
+  (if (null rs) m (row-starts (cdr rs) (put m (row-at (car rs)) t))))
+
+;; Names of symbols in `ys` at a text offset where no row starts and that is not in the gap `g`.
+(def- stray ((ys (list (pair str i64))) (starts (map i64 bool)) (g (pair i64 i64)) (acc (list str))) -> (list str)
+  (cond ((null ys) acc)
+        ((or (has starts (cdr (car ys))) (and (fx>= (cdr (car ys)) (car g)) (fx< (cdr (car ys)) (fx+ (car g) (cdr g))))) (stray (cdr ys) starts g acc))
+        (t (stray (cdr ys) starts g (cons (car (car ys)) acc)))))
+
+;; ELF text symbols (section 1) from `p` to `end`, with string table `names`.
+(def- elf-syms ((b str) (p i64) (end i64) (names i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx>= p end) acc
+    (elf-syms b (fx+ p 24) end names
+      (if (and (fx= (rd-u16 b (fx+ p 6)) 1) (not (fx= (fxand (char-code-at b (fx+ p 4)) 15) 3)))
+        (cons (cons (cstr b (fx+ names (rd-u32 b p)) (len b)) (rd-u64 b (fx+ p 8))) acc) acc))))
+
+;; Row starts of `.rela.eh_frame` from `p` to `end`: relocated offset -> addend.
+(def- elf-rels ((b str) (p i64) (end i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (fx>= p end) m (elf-rels b (fx+ p 24) end (put m (rd-u64 b p) (rd-u64 b (fx+ p 16))))))
+
+;; Read an ELF64 object.
+(def- elf-obj ((b str)) -> Image
+  (let* ((sho (rd-u64 b 40)) (n (rd-u16 b 60)) (fld (lambda ((i i64) (o i64)) (rd-u64 b (fx+ sho (fx+ (fx* i 64) o)))))
+         (sto (funcall fld (rd-u16 b 62) 24)) (sec (lambda ((nm str)) (elf-find-sec b sho n sto (len b) 0 nm 0)))
+         (eh (funcall sec ".eh_frame")) (rel (funcall sec ".rela.eh_frame")) (sym (funcall sec ".symtab"))
+         (r0 (funcall fld rel 24)) (s0 (funcall fld sym 24)))
+    (make-Image (funcall fld (funcall sec ".text") 32) (funcall fld eh 24) (funcall fld eh 32) 0 4
+      (elf-rels b r0 (fx+ r0 (funcall fld rel 32)) (map))
+      (elf-syms b s0 (fx+ s0 (funcall fld sym 32)) (funcall fld (funcall sec ".strtab") 24) nil) "")))
+
+;; Offset of the first Mach-O load command of kind `cmd` from `p`.
+(def- macho-cmd ((b str) (cmd i64) (p i64)) -> i64
+  (if (fx= (rd-u32 b p) cmd) p (macho-cmd b cmd (fx+ p (rd-u32 b (fx+ p 4))))))
+
+;; Offset of the header of Mach-O section `nm`, searched from header `p`.
+(def- macho-sec ((b str) (nm str) (p i64)) -> i64
+  (if (equal (cstr b p (fx+ p 16)) nm) p (macho-sec b nm (fx+ p 80))))
+
+;; Name of symbol `i` in the Mach-O symbol table command at `st`.
+(def- macho-name ((b str) (st i64) (i i64)) -> str
+  (cstr b (fx+ (rd-u32 b (fx+ st 16)) (rd-u32 b (fx+ (rd-u32 b (fx+ st 8)) (fx* i 16)))) (len b)))
+
+;; Mach-O `__text` symbols (section 1) with index `i` and up.
+(def- macho-syms ((b str) (st i64) (i i64) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx>= i (rd-u32 b (fx+ st 12))) acc
+    (let ((p (fx+ (rd-u32 b (fx+ st 8)) (fx* i 16))))
+      (macho-syms b st (fx+ i 1) (if (fx= (char-code-at b (fx+ p 5)) 1) (cons (cons (macho-name b st i) (rd-u64 b (fx+ p 8))) acc) acc)))))
+
+;; Read a Mach-O64 object. `pers` is "<encoding> <relocation kind and flags> <symbol>" of the only `__eh_frame` relocation.
+(def- macho-obj ((b str)) -> Image
+  (let* ((s0 (fx+ (macho-cmd b 25 32) 72)) (st (macho-cmd b 2 32)) (eh (macho-sec b "__eh_frame" s0)) (off (rd-u32 b (fx+ eh 48)))
+         (r (rd-u32 b (fx+ eh 56))) (w1 (rd-u32 b (fx+ r 4))))
+    (make-Image (rd-u64 b (fx+ (macho-sec b "__text" s0) 40)) off (rd-u64 b (fx+ eh 40)) (rd-u64 b (fx+ eh 32)) 8 (map) (macho-syms b st 0 nil)
+      (if (not (fx= (rd-u32 b (fx+ eh 60)) 1)) "not one relocation"
+        (cat (str (char-code-at b (fx+ off (fx- (rd-u32 b r) 1)))) " " (str (fxshr w1 24)) " " (macho-name b st (fxand w1 16777215)))))))
+
+;; Offset of the symbol `nm`, or -1.
+(def- sym-at ((ys (list (pair str i64))) (nm str)) -> i64
+  (cond ((null ys) -1) ((equal (car (car ys)) nm) (cdr (car ys))) (t (sym-at (cdr ys) nm))))
+
+;; What is wrong with the rows of object `b`, or "". `ref` is the Linux object: its only gap must be the function that runs
+;; top-level forms, and all others must have the same gap and the same rows for the four trampolines (`nest`, `hold` and
+;; `cap` as exports, `nest` as callback). 155 is encoding 0x9b; 125 is an external, PC-relative, 4-byte ARM64_RELOC_POINTER_TO_GOT.
+(def- rows-fault ((b str) (ref str) (apple bool)) -> str
+  (let* ((o (if apple (macho-obj b) (elf-obj b))) (rs (rows b o 0 nil)) (gs (gaps rs 0 (image-text o) nil))
+         (l (elf-obj ref)) (lrs (rows ref l 0 nil)) (ps (pers-rows rs nil)) (cf (cie-fault rs)))
+    (cond
+      ((not (equal cf "")) cf)
+      ((not (fx= (len gs) 1)) (cat "gaps " (str gs)))
+      ((not (equal (car (car gs)) (sym-at (image-syms l) "rt_lib_run_init_on_tc"))) (cat "gap at " (str (car (car gs)))))
+      ((not (equal gs (gaps lrs 0 (image-text l) nil))) "another gap than on Linux")
+      ((not (fx= (len ps) 4)) (cat (str (len ps)) " rows with a personality"))
+      ((not (equal ps (pers-rows lrs nil))) "trampoline rows differ from Linux")
+      ((not (frames-ok ps)) "a trampoline row has a wrong frame size or save slot")
+      ((and apple (not (equal (image-pers o) "155 125 l_rt_lib_export_eh_personality"))) (cat "personality " (image-pers o)))
+      (t (let ((x (stray (image-syms o) (row-starts rs (map)) (car gs) nil)))
+           (if (or (null x) (not apple)) "" (cat (str (len x)) " labels inside rows")))))))
+
+;; ---- Checks ----
+
+;; Run argv for at most 60 s, without a core file for a guest crash.
+(def- run ((argv (list str))) -> (vec any) !exec
+  (sh/exec-timeout 60 nil (append (list "/bin/sh" "-c" "ulimit -c 0; exec \"$0\" \"$@\"") argv) ""))
+
+;; Run the commands in order: "" when all exit 0, else the first failure's status and output.
+(def- run-all ((cmds (list (list str)))) -> str !exec
+  (if (null cmds) ""
+    (let ((r (run (car cmds))))
+      (if (fx= (at r 0) 0) (run-all (cdr cmds)) (cat "rc=" (str (at r 0)) " " (s/trim (combined-out r)))))))
+
+;; Command that builds the probe for `target` with `flags`.
+(def- build-cmd ((tools str) (target str) (flags (list str)) (dir str) (out str)) -> (list str)
+  (append (list (sh/path-join tools "alien") "--lib" "--target" target "--file" (sh/path-join dir "probe.aln") "--out-obj" out) flags))
+
+;; ld64.lld commands that link `objs` into an Apple dylib, without and with -dead_strip.
+(def- ld-cmds ((ld str) (target str) (dir str) (objs (list str))) -> (list (list str))
+  (let* ((os (cond ((s/contains target "darwin") "macos") ((s/contains target "sim") "ios-simulator") (t "ios")))
+         (base (append (list ld "-arch" "arm64" "-platform_version" os "16.0" "16.0" "-dylib" "-undefined" "dynamic_lookup"
+                         "-o" (sh/path-join dir "a.dylib")) objs)))
+    (list base (append base '("-dead_strip")))))
+
+;; Check the rows of one object per target against the Linux object, and link the Apple ones.
+(def- object-checks (targets st tools dir ld) (!io !fs-ro !exec)
+  (if (null targets) st
+    (let* ((tg (car targets)) (apple (s/contains tg "apple")) (out (sh/path-join dir "rows.o")) (ref (sh/path-join dir "linux.o"))
+           (e1 (run-all (list (build-cmd tools tg '("--acr" "-O2") dir out)
+                              (build-cmd tools "aarch64-linux" '("--acr" "-O2") dir ref))))
+           (b (if (equal e1 "") (read-file out) ""))
+           (err (cond ((not (equal e1 "")) e1)
+                      ((not (s/contains b "eh_frame")) "no unwind rows")
+                      (t (rows-fault b (read-file ref) apple))))
+           (st1 (vec3-chk st (equal err "") (cat tg " unwind rows and trampoline personality " err)))
+           (e2 (if (or (not apple) (null ld)) "" (run-all (ld-cmds ld tg dir (list out))))))
+      (object-checks (cdr targets) (if (or (not apple) (null ld)) st1 (vec3-chk st1 (equal e2 "") (cat tg " links with and without -dead_strip " e2)))
+        tools dir ld))))
+
+;; `--lib-shared-rt` macOS objects have the same kind of personality pointer, to the runtime object's symbol, and link.
+(def- shared-check (st tools dir ld) (!io !fs-ro !exec)
+  (let* ((tg "aarch64-apple-darwin") (m (sh/path-join dir "shared.o")) (rt (sh/path-join dir "rt.o"))
+         (e1 (run-all (list (build-cmd tools tg '("--lib-shared-rt" "-O2") dir m)
+                            (list (sh/path-join tools "alien") "--lib" "--emit-lib-rt" "-O2" "--rt-from" m "--target" tg "--out-obj" rt))))
+         (b (if (equal e1 "") (read-file m) ""))
+         (p (if (equal e1 "") (let* ((o (macho-obj b)) (cf (cie-fault (rows b o 0 nil)))) (if (equal cf "") (image-pers o) cf)) e1))
+         (st1 (vec3-chk st (equal p "155 125 _rt_lib_export_eh_personality") (cat tg " --lib-shared-rt personality pointer: " p))))
+    (if (null ld)
+      (progn (print "[SKIP] Apple links: ld64.lld not found (the object checks cover their input)") st1)
+      (let ((e2 (run-all (ld-cmds ld tg dir (list m rt)))))
+        (vec3-chk st1 (equal e2 "") (cat tg " --lib-shared-rt links with and without -dead_strip " e2))))))
+
+;; The object writer must refuse, and leave the file alone, when it cannot leave out the function that stops an unwinder.
+(def- refuse-check (st tools dir name flags macho-p stop want) (!io !fs-ro !exec)
+  (let* ((o (sh/path-join dir "refuse.o"))
+         (e0 (run-all (list (build-cmd tools (if macho-p "aarch64-apple-darwin" "aarch64-linux") flags dir o))))
+         (b0 (if (equal e0 "") (read-file o) ""))
+         (r (run (list (sh/path-join tools "alien-compiler") "--call" "xa-dwarf-obj-add-eh-only-but-file" "--args"
+                   (cat "(\"" o "\" " (if macho-p "t" "nil") " " stop ")"))))
+         (ok (and (equal e0 "") (not (fx= (at r 0) 0)) (s/contains (combined-out r) want) (equal (read-file o) b0))))
+    (vec3-chk st ok (cat (if macho-p "Mach-O" "ELF") " object writer refuses " name (if ok "" (cat ": " e0 (combined-out r)))))))
+
+;; Refusals in both formats: a function that is not in the object, and an object that already has rows.
+(def- refuse-checks (st tools dir) (!io !fs-ro !exec)
+  (let* ((gone "is not in the object") (lay "cannot add unwind rows")
+         (st1 (refuse-check st tools dir "a missing function" '("-O2") nil "\"no_such_function\"" gone))
+         (st2 (refuse-check st1 tools dir "a missing function" '("-O2") t "2" gone))
+         (st3 (refuse-check st2 tools dir "an unknown layout" '("--acr" "-O2") nil "\"rt_lib_run_init_on_tc\"" lay)))
+    (refuse-check st3 tools dir "an unknown layout" '("--acr" "-O2") t "80" lay)))
+
+;; Build the probe with each flag list, link it with the argv `link`, and run the program under `qemu`.
+(def- lanes (flags st tools dir name link qemu) (!io !exec)
+  (if (null flags) st
+    (let* ((obj (sh/path-join dir "m.o")) (exe (sh/path-join dir "host"))
+           (err (run-all (list (build-cmd tools "aarch64-linux" (cons "--acr" (car flags)) dir obj) (append link (list obj "-o" exe)) (list qemu exe))))
+           (ok (equal err "")))
+      (lanes (cdr flags) (vec3-chk st ok (cat name " " (string-join (car flags) " ") (if ok "" (cat ": " err)))) tools dir name link qemu))))
+
+;; A static AArch64 compiler: the one that `env` names, else `name` when it has the static library `lib`, else nil.
+(def- cross ((env str) (name str) (lib str)) -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv env)) (cc (sh/which name)))
+    (cond
+      ((and (stringp ov) (sh/exec-p ov)) ov)
+      ((and (stringp cc) (s/contains (combined-out (run (list cc (cat "-print-file-name=" lib)))) "/")) cc)
+      (t nil))))
+
+;; Live lanes under `qemu`. Few hosts have a cross C++ library, and the C lanes cover its absence, so that skip is shown but
+;; never fails a --no-skip run.
+(def- live-lanes (st tools dir qemu) (!io !fs-ro !exec)
+  (let* ((cc (cross "AARCH64_CC" "aarch64-linux-gnu-gcc" "libc.a")) (cxx (cross "AARCH64_CXX" "aarch64-linux-gnu-g++" "libstdc++.a"))
+         (modes '(("-O1") ("-O2") ("-Os") ("-O1" "--otel") ("-O2" "--otel") ("-Os" "--otel")))
+         (link (lambda (tool half) (list tool "-O2" "-Wall" "-Wextra" "-Werror" "-fexceptions" "-static" "-pthread" (sh/path-join dir half)
+                                     "-x" "c" (sh/path-join dir "host.c") "-x" "none" (sh/path-join dir "pin.s"))))
+         (cname "aarch64-linux exception from C, registers, buffers, handles and GC")
+         (st1 (if (null cc) (vec3-skip st cname "aarch64-linux-gnu-gcc with a static libc not found")
+                (lanes modes st tools dir cname (funcall link cc "half.s") qemu))))
+    (if (null cxx)
+      (progn (print "[SKIP] aarch64-linux C++ throw: no aarch64-linux-gnu-g++ with libstdc++ (the C lanes cover it)") st1)
+      (lanes modes st1 tools dir "aarch64-linux C++ throw, registers, buffers, handles and GC" (funcall link cxx "half.cc") qemu))))
+
+;; Run every check in a private temporary directory; the exit status counts the failures, and the skips under --no-skip,
+;; ALIEN_NO_SKIP or CI=1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((tools (env-nonempty "BUILD" "build")) (qemu (find-qemu-a64-or-nil)) (ld (sh/which "ld64.lld")))
+    (if (not (sh/exec-p (sh/path-join tools "alien")))
+      (progn (print (cat "[FAIL] " tools "/alien not found (run make compiler tools)")) 1)
+      (sh/with-temp-dir "alien-acr-throw"
+        (lambda ((dir str))
+          (progn
+            (write-file (sh/path-join dir "probe.aln") (probe-src))
+            (write-file (sh/path-join dir "host.c") (host-src))
+            (write-file (sh/path-join dir "half.cc") (cxx-src))
+            (write-file (sh/path-join dir "half.s") (c-half-src))
+            (write-file (sh/path-join dir "pin.s") (cat (toss-src) (pin-src)))
+            (let* ((st1 (object-checks '("aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim")
+                          (vec3-new) tools dir ld))
+                   (st2 (refuse-checks (shared-check st1 tools dir ld) tools dir))
+                   (st (if (null qemu) (vec3-skip st2 "aarch64-linux live lanes" "qemu-aarch64 not found")
+                         (live-lanes st2 tools dir qemu))))
+              (print (cat "acr_lib_throw: PASS=" (str (at st 0)) " FAIL=" (str (at st 1)) " SKIP=" (str (at st 2))))
+              (fx+ (at st 1) (if (no-skip-mode-p) (at st 2) 0)))))))))

@@ -864,7 +864,7 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
     `+0 B` overhead when unused; note `catch-return`/`return-val` is native, `alien-air-eval`, and
     `alien-eval` only; see
     [`tests/multi_target/lib_objects/lib_defer_cleanup_test.aln`](../tests/multi_target/lib_objects/lib_defer_cleanup_test.aln)).
-  - Throwing C++ exceptions, calling `longjmp()`, or POSIX thread cancellation across active Alien frames is Undefined Behavior.
+  - Throwing C++ exceptions, calling `longjmp()`, or POSIX thread cancellation across active Alien frames is Undefined Behavior, with one exception: a host can catch what its callback throws through exports of `--lib-shared-rt` objects and of AArch64 `--acr --lib` objects ([ACR guide](acr.md#embedding-acr-in-a-host-process---acr---lib)). Other objects have no unwind tables without `-g`, so the throw ends in `std::terminate`. On x86-64 `--lib-shared-rt`, a handle taken with `ffi-handle-take` in a discarded frame stays busy, and thread detach and shutdown then return `-1`; AArch64 poisons it.
 - **Idle memory trimming (`<pfx>alien_lib_thread_trim()`):**
   - Intended as an idle-boundary or memory-pressure hook (e.g. between requests, on app backgrounding, or OS trim callbacks), not inside tight per-microsecond loops.
   - On Linux/Android/Apple, collects quiescent dead heap when nursery or tenured growth exceeds `clamp(idle_live / 8, 64 KiB, 4 MiB)` or after tenured root drops, then advises unused nursery and old-gen pages past a 256 KiB warm floor.
