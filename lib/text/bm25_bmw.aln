@@ -1211,6 +1211,14 @@
                 ((hs1 !f64-vec) (heap-apply-f64 hs0 k hlen plan)))
            (rank-accum acc (fx+ i 1) k filt hi1 hs1 (if (fx< hlen k) (fx+ hlen 1) hlen) base idx qts))))))
 
+  ;; Keeps three-term frequency checks off solo dispatch. Positive counts preserve the zero sentinel; filtered
+  ;; queries retain cursor evaluation order, and windowed queries retain their existing density policy.
+  (def- accum-query? ((po i32-vec) (tmq i32-vec) (nd i64) (qts (list (pair i64 i64)))
+                      (dfp i64) (mub i64) (min-ub i64)) -> bool
+    (and (or (fx> nd 0) (fx> (len qts) 3)
+             (and (fx> (cdr (car qts)) 0) (fx> (cdr (car (cdr qts))) 0) (fx> (cdr (car (cdr (cdr qts)))) 0)))
+         (dense-qts? po tmq nd qts dfp mub min-ub)))
+
   ;; Runs Block-Max WAND over already-canonicalized sorted unique (tid . qtf) query terms.
   (def bm25-search-terms-bmw ((idx core/Bm25Index) (qts (list (pair i64 i64))) (k i64)
                               (filt (? (fn (i64) bool)))) -> (list core/Bm25Hit)
@@ -1267,12 +1275,13 @@
         ;; Keep the single-window density rule up to 16,384 documents. Above that, sum in 2,048-document L1 windows
         ;; (pruning cold windows via block bounds) only when every term is dense (>= nd / 16), companion terms total
         ;; >= nd / 8, and Q14 score bounds stay balanced; selective or skewed queries stay on cursors.
-        ((let ((small (and (fx> q 3) (or (fx= keff nd) (and (fx<= nd 16384) (or (fx>= q 8) (fx>= keff 10)))))))
+        ((let ((small (and (or (fx> q 3) (and (fx= q 3) (fx<= nd 16384) (null filt)))
+                          (or (fx= keff nd) (and (fx<= nd 16384) (or (fx>= q 8) (fx>= keff 10)))))))
            (and (or small
                     (and (fx> nd 16384)
                          (or (fx>= q 4) (and (fx>= keff 4) (or (fx= q 3) (not (null filt)))) (fx>= keff 10))))
-                (dense-qts? (core/bm25index-term-post-off idx) (core/bm25index-term-max-q idx)
-                            (if small (fx- 0 nd) nd) qts 0 0 1152921504606846975)))
+                (accum-query? (core/bm25index-term-post-off idx) (core/bm25index-term-max-q idx)
+                              (if small (fx- 0 nd) nd) qts 0 0 1152921504606846975)))
          (let ((w0 (if (fx<= nd 16384) nd (accum-window))))
            (rank-accum (score-sums (lim/f64-vec-zeros w0) 0 idx qts) 0 keff filt
                        (i32-vec-make (fx+ keff 1) 0) (lim/f64-vec-zeros (fx+ keff 1)) 0 0 idx qts)))
