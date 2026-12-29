@@ -1215,6 +1215,39 @@
       (th/ck "offset table split spans" "|x |x |"
              (sp "\\w+=[aeiou.]+" "key=aeiou.x k=aeix kk=aei")))))
 
+;; Checks literal class replacement across scanner lanes and the Pike/DFA subject-length boundary.
+(def- t-class-replacement ((tl th/Tally)) -> th/Tally
+  (let* ((digits (re "[0-9]+")) (mixed (re "[a-f0-9]+"))
+         (lut (re "[ab\\x00\\x80-\\xff]+")) (word (re "\\b\\w+\\b"))
+         (utf (cat (bytes-byte 195) (bytes-byte 169)))
+         (nuls (cat "a" (bytes-byte 0) utf "!" (bytes-byte 255) "b?"))
+         (short (th/rep "x" 251)) (long (cat short "xx")) (gap (th/rep "?" 4101)))
+    (->> tl
+      (th/ck "class replace empty subject" "" (rx/regex-replace-all digits "" "#"))
+      (th/ck "full class replace empty subject" "" (ra "[\\x00-\\xff]+" "" "#"))
+      (th/ck "full class replace starts at zero" "#" (ra "[\\x00-\\xff]+" nuls "#"))
+      (th/ck "class replace rejects forged word plan without table" "x#" (rx/regex-replace-all (re-vput (re "a+") 13 -2) "xaaaaa" "#"))
+      (th/ck "class replace no member" utf (rx/regex-replace-all digits utf "#"))
+      (th/ck "class replace 40-byte miss" (th/rep "XYZ!_gh?" 5) (rx/regex-replace-all mixed (th/rep "XYZ!_gh?" 5) "#"))
+      (th/ck "class replace 8-byte one match" "Z__#___" (rx/regex-replace-all mixed "Z__a7___" "#"))
+      (th/ck "class replace 200-byte dense matches" (th/rep "#!" 100) (rx/regex-replace-all mixed (th/rep "a!" 100) "#"))
+      (th/ck "class replace scans a long separator gap" (cat "#" gap "#!")
+             (rx/regex-replace-all mixed (cat "ab7" gap "d9!") "#"))
+      (th/ck "class replace lazy fallback" "###x##" (ra "[ab]+?" "aabxab" "#"))
+      (th/ck "class replace anchored fallback" "#xaba" (ra "^[ab]+" "aabxaba" "#"))
+      (th/ck "class replace maximal runs with single-byte gaps and no tail" "X#x#y#" (rx/regex-replace-all digits "X1x23456789y0" "#"))
+      (th/ck "class replace all members" "#" (rx/regex-replace-all digits "12345678901234567890" "#"))
+      (th/ck "class replace empty template and preserves tail" "x-y!" (rx/regex-replace-all digits "x23-7y99!" ""))
+      (th/ck "class replace only first" "#x234y0" (rx/regex-replace digits "1x234y0" "#"))
+      (th/ck "class replace reference fallback" "<1>$x<234>$" (rx/regex-replace-all digits "1x234" "<$0>$$"))
+      (th/ck "class replace trailing dollar fallback" "x$y$" (rx/regex-replace-all digits "x22y3" "$"))
+      (th/ck "class replace byte table with binary input" "#!#?" (rx/regex-replace-all lut nuls "#"))
+      (th/ck "class replace word boundary uses ASCII" (cat "%" utf "%\n%!")
+             (rx/regex-replace-all word (cat "a_Z8" utf "x\n_!") "%"))
+      (th/ck "class replace at 255 bytes" (cat short "#-#") (rx/regex-replace-all digits (cat short "1-23") "#"))
+      (th/ck "class replace at 256 bytes" (cat short "#-#!") (rx/regex-replace-all digits (cat short "1-23!") "#"))
+      (th/ck "class replace at 257 bytes" (cat long "#-#") (rx/regex-replace-all digits (cat long "1-23") "#")))))
+
 ;; Runs every group and reports the check count, or the labels of the failed checks.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil)
@@ -1249,7 +1282,8 @@
               (t-analysis)
               (t-forged-regex)
               (t-p24-fastpaths)
-              (t-hostile-boundaries))))
+              (t-hostile-boundaries)
+              (t-class-replacement))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (th/tally-fails tl)) "; ")))))
