@@ -2,7 +2,8 @@
 ;;; tests/db_mobile/web_sdk_runner_test.aln -- Live Node Wasm32 + OPFS SDK conformance test runner
 ;;; Compiles profile_core.wasm, profile_search.wasm, and profile_full.wasm into a temp directory using the
 ;;; shipped Web flags and runs `build/alien-run --lib-dir lib tests/db_mobile/web_sdk/web_sdk_suite.aln <wasm-dir>`,
-;;; then web_sdk_key_wipe_suite.aln and web_sdk_power_suite.aln the same way.
+;;; then web_sdk_key_wipe_suite.aln the same way, for Node and then for Bun. web_sdk_power_suite.aln comes last and runs
+;;; for both at the same time: it computes on simulated files and has no clock, while the others wait for real timers.
 ;;; Prints [SKIP] and 0 when `node` is unavailable or DB_MOBILE_NO_WASM=1; prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
@@ -28,29 +29,47 @@
       0
       (progn (print-err (cat "[FAIL] web_sdk_runner_test build_wasm: " (cat (at r 1) (at r 2)))) 1))))
 
-;; Run one suite of tests/db_mobile/web_sdk under the specified JS/Wasm runtime (Node or Bun).
+;; alien-run argv of one suite of tests/db_mobile/web_sdk on the binaries in wd.
+(def- suite-argv ((root str) (wd str) (suite str)) -> (list str)
+  (alien-run-argv root (sh/path-join root (cat "tests/db_mobile/web_sdk/" suite)) wd))
+
+;; Print the output of a finished suite: 0 when it exited with 0 and printed its [PASS] line, else 1.
+(def- report-suite ((label str) (suite str) (rc i64) (out str) (err str)) -> i64 !io
+  (if (not (equal out "")) (print (s/rstrip-nl out)) 0)
+  (if (not (equal err "")) (print-err (s/rstrip-nl err)) 0)
+  (if (and (fx= rc 0) (s/contains out (cat "[PASS] " suite)))
+    0
+    (progn (print-err (cat "[FAIL] web_sdk_runner_test: " label " " suite " failed")) 1)))
+
+;; Run one suite under the specified JS/Wasm runtime (Node or Bun).
 (def- run-web-sdk-suite ((root str) (rt str) (label str) (wd str) (suite str)) -> i64 (!io !exec !try)
-  (let ((r (sh/exec-in-dir root (list (cons "NODE_BIN" rt))
-             (alien-run-argv root (sh/path-join root (cat "tests/db_mobile/web_sdk/" suite)) wd) "")))
-    (if (not (equal (at r 1) "")) (print (s/rstrip-nl (at r 1))) 0)
-    (if (not (equal (at r 2) "")) (print-err (s/rstrip-nl (at r 2))) 0)
-    (if (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "[PASS] " suite)))
-      0
-      (progn (print-err (cat "[FAIL] web_sdk_runner_test: " label " " suite " failed")) 1))))
+  (let ((r (sh/exec-in-dir root (list (cons "NODE_BIN" rt)) (suite-argv root wd suite) "")))
+    (report-suite label suite (at r 0) (at r 1) (at r 2))))
 
-;; Run the SDK conformance suite, the seal key wipe suite and the power cut suite, stopping at the first failure.
-(def- run-web-sdk-suites ((root str) (rt str) (label str) (wd str)) -> i64 (!io !exec !try)
-  (let ((rc (run-web-sdk-suite root rt label wd "web_sdk_suite.aln")))
-    (if (fx= rc 0) (let ((rc2 (run-web-sdk-suite root rt label wd "web_sdk_key_wipe_suite.aln")))
-                   (if (fx= rc2 0) (run-web-sdk-suite root rt label wd "web_sdk_power_suite.aln") rc2)) rc)))
-
-;; Run both suites under one runtime unless an earlier stage already failed. A missing
-;; runtime prints its skip and leaves the result at 0, exactly as the inline stages did.
+;; Run the SDK conformance suite and the seal key wipe suite under one runtime, stopping at the first failure, unless an
+;; earlier stage already failed. A missing runtime prints its skip and leaves the result at 0.
 (def- run-runtime ((rc i64) (root str) (rt (? str)) (label str) (missing str) (wd str)) -> i64 (!io !exec !try)
   (cond
     ((not (fx= rc 0)) rc)
     ((null rt) (progn (print missing) 0))
-    (t (run-web-sdk-suites root rt label wd))))
+    (t (let ((rc1 (run-web-sdk-suite root rt label wd "web_sdk_suite.aln")))
+         (if (fx= rc1 0) (run-web-sdk-suite root rt label wd "web_sdk_key_wipe_suite.aln") rc1)))))
+
+;; Run the power cut suite under every runtime of rts, (label . binary or nil), at the same time, unless an earlier stage
+;; already failed. All of them report.
+(def- run-power ((rc i64) (root str) (rts (list (pair str (? str)))) (wd str)) -> i64 (!io !fs-ro !exec !actors !try)
+  (if (not (fx= rc 0)) rc (report-power (sh/run-parallel 2 (power-jobs root rts wd)) 0)))
+(def- power-jobs ((root str) (rts (list (pair str (? str)))) (wd str)) -> (list (vec any))
+  (cond
+    ((null rts) nil)
+    ((null (cdr (car rts))) (power-jobs root (cdr rts) wd))
+    (t (cons (vec (car (car rts)) (suite-argv root wd "web_sdk_power_suite.aln") (list (cons "NODE_BIN" (cdr (car rts)))) root nil)
+             (power-jobs root (cdr rts) wd)))))
+(def- report-power ((rs (list any)) (rc i64)) -> i64 !io
+  (if (null rs)
+    rc
+    (let* ((r (car rs)) (rc1 (report-suite (at r 0) "web_sdk_power_suite.aln" (at r 1) (at r 2) (at r 3))))
+      (report-power (cdr rs) (if (fx= rc1 0) rc 1)))))
 
 ;; Return the first trusted system binary among names, probing them in order.
 (def- first-sys-which ((names (list str))) -> (? str) (!fs-ro !exec)
@@ -58,7 +77,7 @@
 
 ;; CLI entrypoint: check Node/Bun availability, compile wasm32 profiles, run live SDK suites, and clean temp dir.
 ;; Both runtimes are probed through sys-which only, so an untrusted PATH entry cannot run the suites.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
          (node (sh/sys-which "node"))
@@ -72,10 +91,11 @@
        (let* ((wd (sh/mktemp-dir "dbm-web-sdk"))
               (rc1 (build-web-wasms root wd))
               (rc2 (run-runtime rc1 root node "Node(V8)" "[SKIP] web_sdk node(V8): node not found" wd))
-              (rc3 (run-runtime rc2 root bun "Bun(JSC)" "[SKIP] web_sdk bun(JSC): bun not found" wd)))
+              (rc3 (run-runtime rc2 root bun "Bun(JSC)" "[SKIP] web_sdk bun(JSC): bun not found" wd))
+              (rc4 (run-power rc3 root (list (cons "Node(V8)" node) (cons "Bun(JSC)" bun)) wd)))
          (if (null (first-sys-which (list "chromium" "chromium-browser" "google-chrome" "playwright")))
            (print "[SKIP] web_sdk browser-kill conformance: headless Chromium/WebKit not found")
            0)
          (sh/rm-rf wd)
-         (print rc3)
-         rc3)))))
+         (print rc4)
+         rc4)))))
