@@ -287,15 +287,10 @@
       (progn (print "[engine] SKIP: clang not found") nil)
       (let* ((target (host-target))
              (leaf-o (if (abi/check-engine clang-bin target release) (ios-leaf-obj out-dir) nil))
-             (nsv (cat out-dir "/am_native_service.o"))
-             (defs (if release (list "-DAM_TEST_WITH_IOS" "-DALIEN_TOUCH_RELEASE") (list "-DAM_TEST_WITH_IOS"))))
-        ;; The shared ABI adapter also references native-service helpers; keep them out of the Node addon link.
-        (if (or (null leaf-o)
-                (not (sc-anim-build "ABI native service leaf"
-                       (list (host-alien) "--hidden" "--target" target "-O2" "--verify-ir"
-                             "--file" "ext/touch/core/am_native_service.als" "--out-obj" nsv)))) nil
+             (defs (if release '("-DALIEN_TOUCH_RELEASE") nil)))
+        (if (null leaf-o) nil
           (compile-srcs clang-bin out-dir (if release "rel" "dev") defs
-            (cons "tests/touch/touch_test_abi.c" (cons nsv (if release (core-c-srcs leaf-o) (core-c-srcs-dev leaf-o)))) nil))))))
+            (if release (core-c-srcs leaf-o) (core-c-srcs-dev leaf-o)) nil))))))
 
 ;; Link a driver with the engine and the real AOT getter or the explicit VM-only fallback.
 (def- link-driver ((p Pre) (out-dir str) (src-dir str) (name str) (bin str) (extra (list str)) (engine (list str)) (aot bool))

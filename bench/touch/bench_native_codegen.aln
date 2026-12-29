@@ -12,6 +12,7 @@
 (import touch.aot_kotlin :as kt)
 (import sh :as sh)
 (import clean_aot_kit :only (swift-turn-driver))
+(import abi_objs :as test-abi)
 (import bench_abi :as abi)
 (import abi.toolchain :as tc)
 
@@ -199,7 +200,7 @@
       (write-kt-files dir (cdr fs) (cons p acc)))))
 
 ;; Prepare the same hidden runtime objects and Pure-Alien oracle for the AMBC and C11 programs.
-;; Their C links take touch_test_abi.c with the engine flags, asserting the oracle's ABI table.
+;; Their C links take the shared test ABI objects with the engine flags, asserting the oracle's ABI table.
 (def- oracle-leaves ((dir str) (label str)) -> (list str) (!exec !io)
   (let ((base (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"))
         (core (cat dir "/am_core_leaf_s.o")) (aot (cat dir "/am_core_aot_leaf_s.o"))
@@ -303,9 +304,9 @@
                                       (list "-o" (cat d "/app_c11"))))
                       (cat label " cc")))
          (_ (time-cmd-us
-              (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
-                            "tests/touch/touch_test_abi.c" (cat d "/app.c"))
-                      (append (core-srcs) leaves (list "-pthread" "-o" (cat d "/oracle_c11"))))
+              (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" (cat d "/app.c"))
+                      (append (test-abi/objects (list "oracle-aot") "x86-64-linux" d)
+                              (append (core-srcs) leaves (list "-pthread" "-o" (cat d "/oracle_c11")))))
               (cat label " oracle cc")))
          (sw-cc-us (time-cmd-us
                      (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-O"
@@ -460,9 +461,9 @@
          (driver-ambc (cat work-dir "/driver_ambc"))
          (leaves (oracle-leaves work-dir "build"))
          (_ (time-cmd-us
-              (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AMBC"
-                            "tests/touch/touch_test_abi.c")
-                      (append (core-srcs) leaves (list "-pthread" "-o" oracle-ambc)))
+              (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core")
+                      (append (test-abi/objects (list "oracle-ambc") "x86-64-linux" work-dir)
+                              (append (core-srcs) leaves (list "-pthread" "-o" oracle-ambc))))
               "build oracle_ambc"))
          ;; The Alien turn driver of the bytecode and C11 rows, compiled once outside every timer.
          (_ (if (abi/check-app clang nil) nil (error "app host ABI check failed")))
@@ -543,12 +544,12 @@
     (write-file ambc (bc/bc-ok-bytes (bc/bc-compile-src src)))
     (write-file c-file (c11/aot-ok-c (c11/aot-compile-src src "app")))
     (write-file atsc script)
-    (time-cmd-us (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AMBC"
-                               "tests/touch/touch_test_abi.c")
-                         (append (core-srcs) leaves (list "-pthread" "-o" vm))) "self-check VM link")
-    (time-cmd-us (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
-                               "tests/touch/touch_test_abi.c" c-file)
-                         (append (core-srcs) leaves (list "-pthread" "-o" aot))) "self-check AOT link")
+    (time-cmd-us (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core")
+                         (append (test-abi/objects (list "oracle-ambc") "x86-64-linux" dir)
+                                 (append (core-srcs) leaves (list "-pthread" "-o" vm)))) "self-check VM link")
+    (time-cmd-us (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" c-file)
+                         (append (test-abi/objects (list "oracle-aot") "x86-64-linux" dir)
+                                 (append (core-srcs) leaves (list "-pthread" "-o" aot)))) "self-check AOT link")
     (time-cmd-us (list vm "--profile" "2" "--policy-mask" "63" "--ambc" ambc "--in" atsc "--out" (cat dir "/vm.atob"))
                  "self-check VM run")
     (time-cmd-us (list aot "--profile" "2" "--policy-mask" "63" "--in" atsc "--out" (cat dir "/aot.atob"))

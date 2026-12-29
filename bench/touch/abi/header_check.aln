@@ -195,12 +195,21 @@
          (fail-msg diag (cat "record size mismatch for " label ": expected sizeof=" (str size))))
         (t (all-present-diag ls fields (cat "record field " label) diag)))))
 
-  ;; Run Clang on the existing checked-in ABI adapter, never on synthesized C.
+  ;; Force the same declarations as the former adapter into an empty translation unit.
+  (def- headers ((flags (list str))) -> (list str)
+    (if (member "-DAM_TEST_ONLY_ANIM" flags)
+      '("-include" "am_anim.h")
+      (append '("-include" "am_aot_rt.h" "-include" "am_arena.h" "-include" "am_runtime.h"
+                "-include" "am_ambp_stream.h" "-include" "am_layout_v2.h" "-include" "am_primitives.h")
+        (if (member "-DAM_TEST_WITH_IOS" flags) '("-include" "am_ios_reconciler.h" "-include" "am_ios_leaf_s.h") nil)
+        (if (member "-DAM_TEST_WITH_POSIX" flags) '("-D_GNU_SOURCE" "-include" "time.h") '("-D_POSIX_C_SOURCE=200809L")))))
+
+  ;; Inspect live declarations, never synthesized C or an executable adapter.
   (def dump ((cc str) (flags (list str)) (options (list str))) -> str (!exec !io)
     (if (equal cc "")
       ""
       (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-Iext/touch/core" "-Iext/touch/ios")
-                                    flags options (list "tests/touch/touch_test_abi.c")) "")))
+                                    flags (headers flags) options '("-x" "c" "/dev/null")) "")))
         (if (fx= (at r 0) 0)
           (at r 1)
           (progn (print-err (cat "[FAIL] live ABI header inspection: " (at r 2))) "")))))
@@ -640,7 +649,7 @@
       (progn (fail-msg diag (cat "missing host driver source: " path)) nil)
       (collect-host-protos (source-forms path) slots leaves count nil nil diag)))
 
-  ;; Inspect the same existing adapter in dev or release mode without emitting C source.
+  ;; Inspect the app headers in dev or release mode without emitting C source.
   (def inspect-app ((c str) (release bool)) -> bool (!io !exec !fs-ro)
     (progn
       (if (equal c "")

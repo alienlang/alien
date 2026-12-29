@@ -50,7 +50,7 @@ done
 Run the [native smoke runner](../../../tests/browser/run_mobile_smokes.aln) from the repository root with `cc` and `nm` on `PATH`. Append `v17` or `v18` to run just that version. No Node or device is required.
 
 ```sh
-./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln
+./build/alien-run --lib-dir lib --lib-dir tests/touch tests/browser/run_mobile_smokes.aln
 ```
 
 At both `-O1` and `-O2`, the Alien callers use `extern-c` against separately compiled `--lib --caps none --strict-types` engines. V17 reuses the Touch test ABI for mock UIKit access, audits the AOT-only binary with `nm -g` for the app vtable and zero VM/reload/tape symbols, then runs the same replay in AMBC mode.

@@ -681,7 +681,7 @@
        "(for d in lib/browser lib/browser/*_mods; do [ ! -e \"$d\" ] || ls \"$d\" > /dev/null || exit 1; done) && "
        "for f in lib/browser/*.aln lib/browser/*_mods/*.aln; do [ -f \"$f\" ] || continue; n=$(wc -l < \"$f\"); if [ \"$n\" -gt 1450 ]; then echo \"FAIL: $f has $n LOC (> 1450)\" >&2; exit 1; fi; done && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+.*(raster|ttf|paint|layout|jpeg|png|pdf)' examples/alien_browser/browser_wasm_js.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
-       (cat "ALIEN_BROWSER_TOUCH_APP=" touch " ./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v17")))
+       (cat "ALIEN_BROWSER_TOUCH_APP=" touch " ./build/alien-run --lib-dir lib --lib-dir tests/touch tests/browser/run_mobile_smokes.aln v17")))
 
 ;; Build shell command for Gate 19: V15 web shell minifier, Wave 21C mobile Wasm32 ratchet, and AlienOS Desktop Shell non-regression.
 (def- gate19-v14-consolidation-cmd ((tmp str)) -> str
@@ -1285,7 +1285,7 @@
                  (list (job-in tmp 3 "g22-diet-canvas" (lambda ((d str)) -> str (gate22-v17-live-e2e-cmd w d)))) node?)
       (gate "23. Mobile V18 AOT smoke_v18.aln (16 checks at -O1 and -O2)" nil
             (list (job-in tmp 5 "g23-mobile-v18" (lambda ((d str)) -> str
-                    "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v18"))))
+                    "./build/alien-run --lib-dir lib --lib-dir tests/touch tests/browser/run_mobile_smokes.aln v18"))))
       (gate "23. V18 Mac Shootout & Mobile Safari Runner (HTTP server, 12-round schedule, PNG and request checks with stand-ins for the Mac programs)" nil
             (list (job-timed tmp 118 "g23-mac-runner" (lambda ((d str)) -> str
                     "./build/alien-run --lib-dir lib --lib-dir bench/browser/macos --lib-dir tests/browser tests/browser/run_macos_v18_test.aln"))))
