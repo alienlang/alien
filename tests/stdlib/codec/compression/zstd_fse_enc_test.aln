@@ -697,6 +697,49 @@
       (check (and (fx= (fe/fse-enc-status w2) 0) (filled? w2 0 384 36) (filled? w2 1 420 32) (filled? w2 2 452 53)) (cat "kept codes, seed " (str x)))
       (kept-codes w2 d (fx- left 1) (fx+ hits custom)))))
 
+;; Predefined normalized counts of RFC 8878 Appendix A for literal lengths, offsets and match lengths.
+(def- appendix-a ((kind i64)) -> (vec i64)
+  (cond ((fx= kind 0) #(4 3 2 2 2 2 2 2 2 2 2 2 2 1 1 1 2 2 2 2 2 2 2 2 2 3 2 1 1 1 1 1 -1 -1 -1 -1))
+        ((fx= kind 1) #(1 1 1 1 1 1 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1))
+        (t #(1 4 3 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1 -1 -1))))
+
+;; Gives each symbol of count -1 the highest free slot, and returns the owners of all slots.
+(def- rare-slots ((norm (vec i64)) (s i64) (top i64) (own !i32-vec)) -> i32-vec
+  (cond ((fx= s (vec-len norm)) own) ((fx= (at norm s) -1) (rare-slots norm (fx+ s 1) (fx- top 1) (i32-vec-set own top s)))
+        (t (rare-slots norm (fx+ s 1) top own))))
+
+;; Gives k more slots to symbol s and then the counts of the later ones, at the spread's stride over free slots.
+(def- even-slots ((norm (vec i64)) (s i64) (k i64) (pos i64) (size i64) (rare i32-vec) (own !i32-vec)) -> i32-vec
+  (let ((next (fxand (fx+ pos (fx+ (fx+ (fxshr size 1) (fxshr size 3)) 3)) (fx- size 1))))
+    (cond ((fx> k 0) (if (fx>= (i32-vec-ref rare pos) 0) (even-slots norm s k next size rare own)
+                       (even-slots norm s (fx- k 1) next size rare (i32-vec-set own pos s))))
+          ((fx= (fx+ s 1) (vec-len norm)) own) (t (even-slots norm (fx+ s 1) (at norm (fx+ s 1)) pos size rare own)))))
+
+;; Owner of slot p in either half of the table.
+(def- slot-owner ((rare &i32-vec) (own &i32-vec) (p i64)) -> i64 (let ((r (i32-vec-ref rare p))) (if (fx>= r 0) r (i32-vec-ref own p))))
+
+;; Compares the states of symbol s from slot p on with lane q and the lanes after it, and returns the lane behind them.
+(def- states-end ((ws &u8-vec) (rare &i32-vec) (own &i32-vec) (s i64) (p i64) (size i64) (q i64)) -> i64
+  (cond ((fx= p size) q) ((not (fx= (slot-owner rare own p) s)) (states-end ws rare own s (fx+ p 1) size q))
+        ((fx= (lane ws q) (fx+ p size)) (states-end ws rare own s (fx+ p 1) size (fx+ q 1))) (t -1)))
+
+;; Compares the constant tables of one lane kind, whose transforms start at lane tt, initial states at in, biased states
+;; at st, and counts at norm-at, with tables built here from the specification. `base` is the lane of the active states.
+(def- constants-ok? ((ws &u8-vec) (norm (vec i64)) (rare &i32-vec) (own &i32-vec) (s i64) (cum i64) (lg i64) (tt i64) (in i64) (st i64) (norm-at i64) (base i64)) -> bool
+  (if (fx= s (vec-len norm)) (fx= cum (fxshl 1 lg))
+    (let* ((n (at norm s)) (c (if (fx< n 0) 1 n)) (nb (fx- lg (cond ((fx< c 2) 0) ((fx< c 4) 1) (t 2)))) (size (fxshl 1 lg))
+           (want (fxor (fxand (fx- (fx+ base cum) c) 65535) (fxshl (fx- (fxshl nb 10) (fxshl c nb)) 16))))
+      (and (fx= (lane ws (fx+ norm-at s)) n) (fx= (lane ws (fx+ tt s)) want) (fx= (lane ws (fx+ in s)) (lane ws (fx+ st cum)))
+           (fx= (states-end ws rare own s 0 size (fx+ st cum)) (fx+ (fx+ st cum) c))
+           (constants-ok? ws norm rare own (fx+ s 1) (fx+ cum c) lg tt in st norm-at base)))))
+
+;; Checks every lane of the cached predefined tables of a new context.
+(def- predefined-ok? ((ws &u8-vec) (kind i64)) -> bool
+  (let* ((norm (appendix-a kind)) (lg (if (fx= kind 1) 5 6)) (size (fxshl 1 lg)) (rare (rare-slots norm 0 (fx- size 1) (i32-vec-make size -1)))
+         (own (even-slots norm 0 (at norm 0) 0 size rare (i32-vec-make size -1))))
+    (constants-ok? ws norm rare own 0 0 lg (at #(2560 2596 2625) kind) (at #(2678 2714 2743) kind) (at #(2796 2860 2892) kind) (at #(3904 3940 3969) kind)
+                   (at #(512 1024 1280) kind))))
+
 ;; Encodes `blocks` further blocks in a warm context and requires the same size each time.
 (def- spin ((ws !u8-vec) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (blocks i64) (want i64)) -> bool
   (if (fx<= blocks 0) t
@@ -741,11 +784,25 @@
 ;; Exports all frames in hex for the live zstd -dc check in tests/run_pkg_test.aln.
 (def oracle-frames-hex () -> str (cr/hex-encode (oracle-batch (build-oracle-frames) (strbuf-new 1048576))))
 
-;; Entry point: decodes all 114 frames and checks the output limits, kept codes and the allocation probe.
+;; Digest of the normalized counts of 64 skewed blocks of 16 to 2,000 sequences, with table logs from 5 to 9.
+(def- counts-digest ((ws !u8-vec) (x i64) (left i64) (h i64)) -> i64
+  (if (fx= left 0) h
+    (let* ((a (lcg x)) (n (fx+ 16 (fxmod (fxshr a 8) 1985))) (p (fx+ (c/fse-base) (fxshl 384 2)))
+           ((w1 !u8-vec) (fe/fse-enc-prepare! (skewed! (fe/fse-enc-reset! ws) 0 n a (fx+ 64 (fxmod (fxshr a 5) 192)) 60 44) n 0)) (h1 (bytes-xxh64-low w1 p (fx+ p 484) h)))
+      (counts-digest w1 (lcg a) (fx- left 1) h1))))
+
+;; Digest of the frames. A change of the encoder that is meant to change them has to update the value in main.
+(def- frames-digest ((frames (list (pair str str))) (h i64)) -> i64
+  (if (null frames) h (let ((f (car (car frames)))) (frames-digest (cdr frames) (bytes-xxh64-low f 0 (len f) h)))))
+
+;; Entry point: decodes all 114 frames and checks the output limits, kept codes, constant tables and the allocation probe.
 (def main () -> str
   (let ((frames (build-oracle-frames)))
     (check (fx= (length frames) 114) (cat "expected 114 frames, got " (str (length frames))))
+    (check (fx= (frames-digest frames 0) 2894549398) "encoded sections changed")
+    (check (fx= (counts-digest (make-ws) 11 64 0) 3753964651) "normalized counts changed")
     (check (limits) "output limits")
+    (check (let ((ws (make-ws))) (and (predefined-ok? ws 0) (predefined-ok? ws 1) (predefined-ok? ws 2))) "constant predefined tables")
     (check (fx> (kept-codes (make-ws) 7 400 0) 100) "short blocks with custom tables")
     (check (equal (gc-probe-2000) "ZSTD_FSE_ENC_ALLOC_OK") "allocation probe")
     "ZSTD_FSE_ENC_OK ALL_TESTS_PASSED"))

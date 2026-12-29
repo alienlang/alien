@@ -104,7 +104,7 @@
 
   ;; Writes the parsed block s[pos..end) at the output cursor as a compressed block, or raw when that is not smaller.
   ;; A raw block drops the FSE tables, whose lanes prepare! has already overwritten, but keeps the committed tree.
-  ;; `quick` favors repeated tables over the last bytes of size.
+  ;; `quick` favors repeated tables over the last bytes of size. The tree of a frame's last block has no use after it.
   ;; cctx-end is nonzero only for a compressed block, so the caller knows whether the decoder saw the sequences.
   (def emit-block! ((c !u8-vec) (s str) (pos i64) (end i64) (last i64) (quick bool)) -> !u8-vec
     (let* ((n (fx- end pos)) (k (ctx/cctx-lit-len c)) (nseq (ctx/cctx-nseq c)) (op (ctx/cctx-op c)) (p (fx+ op 3))
@@ -119,7 +119,7 @@
             (let* (((c4 !u8-vec) (f/fse-enc-write! c3 nseq lend (fx+ p n))) (e (ctx/cctx-end c4)) (size (fx- e p)))
               (if (or (fx= e 0) (fx>= size n)) (reject! c4 s pos end last)
                 (let (((c5 !u8-vec) (ctx/cctx-set-op! (block-header! c4 op last 2 size) e)))
-                  (if (fx= kind (kind-fresh)) (h/huff-commit-tree! c5 k) c5)))))))))
+                  (if (and (fx= kind (kind-fresh)) (fx= last 0)) (h/huff-commit-tree! c5 k) c5)))))))))
 
   ;; Falls back to a raw block and clears cctx-end. When the parse found only literals, they are already contiguous
   ;; in the context, so the raw payload can use the same-vector bulk copy.

@@ -70,12 +70,34 @@
                (fxand n 127))
       (wide-code n 36)))
 
-  ;; Returns RFC 8878 Appendix A predefined normalized counts for lane kind (0=LL, 1=OF, 2=ML).
-  (def- predef-norm-vec ((kind i64)) -> (vec i64)
-    (cond
-      ((fx= kind 0) #(4 3 2 2 2 2 2 2 2 2 2 2 2 1 1 1 2 2 2 2 2 2 2 2 2 3 2 1 1 1 1 1 -1 -1 -1 -1))
-      ((fx= kind 1) #(1 1 1 1 1 1 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1))
-      (t #(1 4 3 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1 -1 -1))))
+  ;; Compile-time images of the predefined encode tables of RFC 8878 Appendix A as u32 lanes, in the layout that
+  ;; fse-build-ctable! gives a custom table: `part` 0 is the transforms, 1 the initial states, 2 the biased states and 3
+  ;; the normalized counts, each for literal lengths, offsets and match lengths. Lists and strings keep the
+  ;; expansion fast; vectors and builders do not.
+  (defmacro mk-predef-lanes (part)
+    (let* ((norms (list (list 4 3 2 2 2 2 2 2 2 2 2 2 2 1 1 1 2 2 2 2 2 2 2 2 2 3 2 1 1 1 1 1 -1 -1 -1 -1)
+                        (list 1 1 1 1 1 1 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1)
+                        (list 1 4 3 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1 -1 -1)))
+           ;; Next slot of the spread's stride that is not above hi.
+           (jump (lambda (self pos size hi)
+                   (let ((p (fxand (fx+ pos (fx+ (fx+ (fxshr size 1) (fxshr size 3)) 3)) (fx- size 1)))) (if (fx> p hi) (self self p size hi) p))))
+           (insert (lambda (self x xs) (if (or (null xs) (fx< x (car xs))) (cons x xs) (cons (car xs) (self self x (cdr xs))))))
+           ;; The cursor behind the next k slots, then their biased states in ascending order.
+           (grab (lambda (self k pos size hi states)
+                   (if (fx= k 0) (cons pos states) (self self (fx- k 1) (jump jump pos size hi) size hi (insert insert (fx+ pos size) states)))))
+           (rares (lambda (self norm s) (if (fx= s (length norm)) 0 (fx+ (if (fx= (at norm s) -1) 1 0) (self self norm (fx+ s 1))))))
+           (words (lambda (self xs) (if (null xs) "" (cat (bytes-u32 (fxand (car xs) 4294967295)) (self self (cdr xs))))))
+           ;; Lanes of the symbols from s on. A count of -1 takes the slot `top`, others take slots from pos on, and the
+           ;; symbols before s hold `cum` slots.
+           (symbols (lambda (self norm s pos top cum hi lg base)
+                      (if (fx= s (length norm)) ""
+                        (let* ((n (at norm s)) (size (fxshl 1 lg)) (g (if (fx= n -1) (list pos (fx+ top size)) (grab grab n pos size hi nil)))
+                               (c (length (cdr g))) (nb (fx- lg (cond ((fx< c 2) 0) ((fx< c 4) 1) (t 2)))))
+                          (cat (words words (cond ((fx= part 0) (list (fxor (fxand (fx- (fx+ base cum) c) 65535) (fxshl (fx- (fxshl nb 10) (fxshl c nb)) 16))))
+                                                  ((fx= part 1) (list (car (cdr g)))) ((fx= part 2) (cdr g)) (t (list n))))
+                               (self self norm (fx+ s 1) (car g) (if (fx= n -1) (fx- top 1) top) (fx+ cum c) hi lg base))))))
+           (lane (lambda (norm lg base) (let ((top (fx- (fxshl 1 lg) 1))) (symbols symbols norm 0 0 top 0 (fx- top (rares rares norm 0)) lg base)))))
+      (cat (lane (at norms 0) 6 512) (lane (at norms 1) 5 1024) (lane (at norms 2) 6 1280))))
 
   ;; Workspace offsets of prev_norm (384/420/452), hist (1792/1828/1860), and predef_norm (3904/3940/3969) for kind.
   (def- lane-off ((kind i64) (a i64) (b i64) (c i64)) -> i64 (cond ((fx= kind 0) a) ((fx= kind 1) b) (t c)))
@@ -88,51 +110,47 @@
   (def- ws-copy! ((ws !u8-vec) (dst i64) (src i64) (n i64)) -> !u8-vec
     (u8-vec-copy ws (fx+ (ctx/fse-base) (fxshl dst 2)) ws (fx+ (ctx/fse-base) (fxshl src 2)) (fxshl n 2)))
 
-  ;; Copies a static .rodata vector into ws[dst..dst+n).
-  (def- ws-copy-ro! ((ws !u8-vec) (dst i64) (src (vec i64)) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) ws
-      (ws-copy-ro! (wset ws (fxand (fx+ dst i) 4095) (vec-ref src i)) dst src (fx+ i 1) n)))
+  ;; Lowest symbol of the nonzero mask m. Loops over the symbols of a table visit only those in use, which are few in a
+  ;; short block.
+  (defmacro first-sym (m) `(fxand (i64-ctz ,m) 63))
+  ;; Mask m without its lowest symbol.
+  (defmacro rest-syms (m) `(let ((m# ,m)) (fxand m# (fx- m# 1))))
 
-  ;; Places low-probability (-1) symbols at the top of spread_tmp[2048..2048+size) in ascending symbol order.
-  (def- build-place-rare! ((ws !u8-vec) (noff i64) (s i64) (nsyms i64) (hi i64)) -> !u8-vec
-    (cond
-      ((or (fx>= s nsyms) (fx< (u8-vec-len ws) (ctx/tab-base))) (wset ws 4052 hi))
-      ((fx= (sget ws (fxand (fx+ noff s) 4095)) -1)
-       (build-place-rare! (wset ws (fxand (fx+ 2048 hi) 4095) s) noff (fx+ s 1) nsyms (fx- hi 1)))
-      (t (build-place-rare! ws noff (fx+ s 1) nsyms hi))))
+  ;; Places low-probability (-1) symbols of mask m at the top of spread_tmp[2048..2048+size) in ascending symbol order.
+  (def- build-place-rare! ((ws !u8-vec) (noff i64) (m i64) (hi i64)) -> !u8-vec
+    (if (or (fx= m 0) (fx< (u8-vec-len ws) (ctx/tab-base))) (wset ws 4052 hi)
+      (let* ((s (first-sym m)) (m1 (rest-syms m)))
+        (if (fx= (sget ws (fxand (fx+ noff s) 4095)) -1)
+          (build-place-rare! (wset ws (fxand (fx+ 2048 hi) 4095) s) noff m1 (fx- hi 1))
+          (build-place-rare! ws noff m1 hi)))))
 
   ;; Advances the RFC 8878 spread cursor past any reserved high slots (> hi).
   (def- spread-next-pos ((pos i64) (step i64) (mask i64) (hi i64)) -> i64
     (let ((p (fxand (fx+ pos step) mask)))
       (if (fx> p hi) (spread-next-pos p step mask hi) p)))
 
-  ;; Spreads positive normalized counts from ws[noff..noff+nsyms) into spread_tmp[2048..2048+size).
-  (def- build-spread! ((ws !u8-vec) (noff i64) (s i64) (rem i64) (nsyms i64)
+  ;; Spreads the positive normalized counts of mask m into spread_tmp[2048..2048+size), `rem` more slots of symbol s first.
+  (def- build-spread! ((ws !u8-vec) (noff i64) (s i64) (rem i64) (m i64)
                        (pos i64) (step i64) (mask i64) (hi i64)) -> !u8-vec
-    (if (fx> rem 0)
-      (build-spread! (wset ws (fxand (fx+ 2048 pos) 4095) s)
-                     noff s (fx- rem 1) nsyms (spread-next-pos pos step mask hi) step mask hi)
-      (let ((j (fx+ s 1)))
-        (if (fx>= j nsyms) ws
-          (let ((c (sget ws (fxand (fx+ noff j) 4095))))
-            (build-spread! ws noff j (if (fx> c 0) c 0) nsyms pos step mask hi))))))
+    (cond ((fx> rem 0)
+           (build-spread! (wset ws (fxand (fx+ 2048 pos) 4095) s)
+                          noff s (fx- rem 1) m (spread-next-pos pos step mask hi) step mask hi))
+          ((fx= m 0) ws)
+          (t (let* ((j (first-sym m)) (c (sget ws (fxand (fx+ noff j) 4095))))
+               (build-spread! ws noff j c (rest-syms m) pos step mask hi)))))
 
-  ;; Computes per-symbol cumulative starts (sub_pos[1984..]) and packs sym_tt[sym] = dfs_abs | (dnb_biased << 16). A
-  ;; symbol that fills the table takes no state bits; its threshold is 0, because the lane cannot hold the usual -size.
-  (def- build-sym-tt! ((ws !u8-vec) (noff i64) (s i64) (nsyms i64) (lg i64) (size i64)
-                       (tt-dst i64) (st-base i64) (cum i64)) -> !u8-vec
-    (if (fx>= s nsyms) ws
-      (let ((raw (sget ws (fxand (fx+ noff s) 4095))))
-        (if (fx= raw 0)
-          (build-sym-tt! (wset ws (fxand (fx+ tt-dst s) 4095) 0)
-                         noff (fx+ s 1) nsyms lg size tt-dst st-base cum)
-          (let* ((c (if (fx< raw 0) 1 raw))
-                 (mbo (fx- lg (fxxor (i64-clz c) 63)))
-                 (dnb (if (fx= mbo 0) 0 (fx- (fxshl mbo 10) (fxshl c mbo))))
-                 (dfs (fx- (fx+ st-base cum) c))
-                 ((w1 !u8-vec) (wset ws (fxand (fx+ tt-dst s) 4095) (fxor (fxand dfs 65535) (fxshl dnb 16))))
-                 ((w2 !u8-vec) (wset w1 (fxand (fx+ 1984 s) 4095) cum)))
-            (build-sym-tt! w2 noff (fx+ s 1) nsyms lg size tt-dst st-base (fx+ cum c)))))))
+  ;; Computes the cumulative starts (sub_pos[1984..]) of the symbols in mask m and packs sym_tt[sym] = dfs_abs |
+  ;; (dnb_biased << 16). A symbol that fills the table takes no state bits; its threshold is 0, because the lane cannot
+  ;; hold the usual -size. Symbols outside the mask keep stale lanes, which the mask of the table keeps from use.
+  (def- build-sym-tt! ((ws !u8-vec) (noff i64) (m i64) (lg i64) (tt-dst i64) (st-base i64) (cum i64)) -> !u8-vec
+    (if (fx= m 0) ws
+      (let* ((s (first-sym m)) (raw (sget ws (fxand (fx+ noff s) 4095))) (c (if (fx< raw 0) 1 raw))
+             (mbo (fx- lg (fxxor (i64-clz c) 63)))
+             (dnb (if (fx= mbo 0) 0 (fx- (fxshl mbo 10) (fxshl c mbo))))
+             (dfs (fx- (fx+ st-base cum) c))
+             ((w1 !u8-vec) (wset ws (fxand (fx+ tt-dst s) 4095) (fxor (fxand dfs 65535) (fxshl dnb 16))))
+             ((w2 !u8-vec) (wset w1 (fxand (fx+ 1984 s) 4095) cum)))
+        (build-sym-tt! w2 noff (rest-syms m) lg tt-dst st-base (fx+ cum c)))))
 
   ;; Fills state_table[st-dst..st-dst+size) with biased states (state + size) in symbol-grouped order.
   (def- build-state-table! ((ws !u8-vec) (st-dst i64) (state i64) (size i64)) -> !u8-vec
@@ -142,30 +160,24 @@
              ((w1 !u8-vec) (wset ws (fxand (fx+ st-dst p) 4095) (fx+ state size))))
         (build-state-table! (wset w1 (fxand (fx+ 1984 s) 4095) (fx+ p 1)) st-dst (fx+ state 1) size))))
 
-  ;; Populates init_state[init-dst + s] with the first biased state for each live symbol s.
-  (def- build-init-states! ((ws !u8-vec) (noff i64) (s i64) (nsyms i64)
-                            (init-dst i64) (st-dst i64) (cum i64)) -> !u8-vec
-    (if (fx>= s nsyms) ws
-      (let ((raw (sget ws (fxand (fx+ noff s) 4095))))
-        (if (fx= raw 0)
-          (build-init-states! (wset ws (fxand (fx+ init-dst s) 4095) 0)
-                              noff (fx+ s 1) nsyms init-dst st-dst cum)
-          (let ((c (if (fx< raw 0) 1 raw)))
-            (build-init-states! (wset ws (fxand (fx+ init-dst s) 4095) (sget ws (fxand (fx+ st-dst cum) 4095)))
-                                noff (fx+ s 1) nsyms init-dst st-dst (fx+ cum c)))))))
+  ;; Populates init_state[init-dst + s] with the first biased state for each symbol s of mask m.
+  (def- build-init-states! ((ws !u8-vec) (noff i64) (m i64) (init-dst i64) (st-dst i64) (cum i64)) -> !u8-vec
+    (if (fx= m 0) ws
+      (let* ((s (first-sym m)) (raw (sget ws (fxand (fx+ noff s) 4095))) (st (sget ws (fxand (fx+ st-dst cum) 4095))))
+        (build-init-states! (wset ws (fxand (fx+ init-dst s) 4095) st) noff (rest-syms m) init-dst st-dst (fx+ cum (if (fx< raw 0) 1 raw))))))
 
-  ;; Builds a complete FSE encode table (sym_tt, init_state, state_table) from normalized counts at
-  ;; ws[noff..noff+nsyms).
-  (def fse-build-ctable! ((ws !u8-vec) (noff i64) (nsyms i64) (lg i64)
+  ;; Builds a complete FSE encode table (sym_tt, init_state, state_table) from the normalized counts at ws[noff..), which
+  ;; are nonzero for exactly the symbols of mask m.
+  (def fse-build-ctable! ((ws !u8-vec) (noff i64) (m i64) (lg i64)
                           (tt-dst i64) (init-dst i64) (st-dst i64) (st-base i64)) -> !u8-vec
     (if (fx< (u8-vec-len ws) (ctx/tab-base)) ws (let* ((size (fxshl 1 lg)) (mask (fx- size 1))
            (step (fx+ (fx+ (fxshr size 1) (fxshr size 3)) 3))
-           ((w1 !u8-vec) (build-place-rare! ws noff 0 nsyms mask))
+           ((w1 !u8-vec) (build-place-rare! ws noff m mask))
            (hi (sget w1 4052))
-           ((w2 !u8-vec) (build-spread! w1 noff -1 0 nsyms 0 step mask hi))
-           ((w3 !u8-vec) (build-sym-tt! w2 noff 0 nsyms lg size tt-dst st-base 0))
+           ((w2 !u8-vec) (build-spread! w1 noff 0 0 m 0 step mask hi))
+           ((w3 !u8-vec) (build-sym-tt! w2 noff m lg tt-dst st-base 0))
            ((w4 !u8-vec) (build-state-table! w3 st-dst 0 size)))
-      (build-init-states! w4 noff 0 nsyms init-dst st-dst 0))))
+      (build-init-states! w4 noff m init-dst st-dst 0))))
 
   ;; Resets repeat-table state in ws; call at frame start or whenever a block falls back to raw/RLE.
   (def fse-enc-reset! ((ws !u8-vec)) -> !u8-vec
@@ -174,34 +186,28 @@
            ((w3 !u8-vec) (wset (wset w2 4043 -1) 4044 -1)))
       (ws-zero! w3 4064 12)))
 
-  ;; Fills the cached Appendix A tables. Run once per context.
+  ;; Installs the cached Appendix A tables. Run once per context.
   (def fse-enc-init! ((ws !u8-vec)) -> !u8-vec
-    (let* (((w1 !u8-vec) (ws-copy-ro! ws 3904 (predef-norm-vec 0) 0 36))
-           ((w2 !u8-vec) (ws-copy-ro! w1 3940 (predef-norm-vec 1) 0 29))
-           ((w3 !u8-vec) (ws-copy-ro! w2 3969 (predef-norm-vec 2) 0 53))
-           ((w4 !u8-vec) (fse-build-ctable! w3 3904 36 6 2560 2678 2796 512))
-           ((w5 !u8-vec) (fse-build-ctable! w4 3940 29 5 2596 2714 2860 1024)))
-      (fse-enc-reset! (fse-build-ctable! w5 3969 53 6 2625 2743 2892 1280))))
+    (let* (((w1 !u8-vec) (u8-vec-copy-str ws (fx+ (ctx/fse-base) 10240) (mk-predef-lanes 0)))
+           ((w2 !u8-vec) (u8-vec-copy-str w1 (fx+ (ctx/fse-base) 10712) (mk-predef-lanes 1)))
+           ((w3 !u8-vec) (u8-vec-copy-str w2 (fx+ (ctx/fse-base) 11184) (mk-predef-lanes 2))))
+      (fse-enc-reset! (u8-vec-copy-str w3 (fx+ (ctx/fse-base) 15616) (mk-predef-lanes 3)))))
 
-  ;; Initial normalization pass: assigns -1 to low-prob symbols (2*freq*size < total) and rounded slots to others.
-  (def- norm-pass1! ((ws !u8-vec) (hoff i64) (noff i64) (s i64) (nsyms i64)
+  ;; Initial normalization pass over the symbols of mask m, whose counts are positive: assigns -1 to low-prob symbols
+  ;; (2*freq*size < total) and rounded slots to others.
+  (def- norm-pass1! ((ws !u8-vec) (hoff i64) (noff i64) (m i64)
                       (total i64) (size i64) (still i64) (best-s i64) (best-f i64)) -> !u8-vec
-    (if (fx>= s nsyms)
+    (if (fx= m 0)
       (wset (wset ws 4053 still) 4054 best-s)
-      (let ((f (sget ws (fxand (fx+ hoff s) 4095))))
-        (if (fx<= f 0)
-          (norm-pass1! (wset ws (fxand (fx+ noff s) 4095) 0)
-                       hoff noff (fx+ s 1) nsyms total size still best-s best-f)
-          (let* ((nb-s (if (fx> f best-f) s best-s)) (nb-f (if (fx> f best-f) f best-f))
-                 (scaled (fx* f size)))
-            (if (fx< (fxshl scaled 1) total)
-              (norm-pass1! (wset ws (fxand (fx+ noff s) 4095) -1)
-                           hoff noff (fx+ s 1) nsyms total size (fx- still 1) nb-s nb-f)
-              (let* ((q (fx/ scaled total))
-                     (p0 (if (fx>= (fxshl (fx- scaled (fx* q total)) 1) total) (fx+ q 1) q))
-                     (p (if (fx<= p0 0) 1 p0)))
-                (norm-pass1! (wset ws (fxand (fx+ noff s) 4095) p)
-                             hoff noff (fx+ s 1) nsyms total size (fx- still p) nb-s nb-f))))))))
+      (let* ((s (first-sym m)) (m1 (rest-syms m)) (f (sget ws (fxand (fx+ hoff s) 4095)))
+             (nb-s (if (fx> f best-f) s best-s)) (nb-f (if (fx> f best-f) f best-f))
+             (scaled (fx* f size)))
+        (if (fx< (fxshl scaled 1) total)
+          (norm-pass1! (wset ws (fxand (fx+ noff s) 4095) -1) hoff noff m1 total size (fx- still 1) nb-s nb-f)
+          (let* ((q (fx/ scaled total))
+                 (p0 (if (fx>= (fxshl (fx- scaled (fx* q total)) 1) total) (fx+ q 1) q))
+                 (p (if (fx<= p0 0) 1 p0)))
+            (norm-pass1! (wset ws (fxand (fx+ noff s) 4095) p) hoff noff m1 total size (fx- still p) nb-s nb-f))))))
 
   ;; Finds the symbol with norm[s] > 1 minimizing (freq[s] * 1024 / (norm[s] - 1)) to trim excess slots cleanly.
   (def- norm-find-trim ((ws &u8-vec) (hoff i64) (noff i64) (s i64) (nsyms i64)
@@ -224,12 +230,12 @@
           (let ((idx (fxand (fx+ noff s) 4095)))
             (norm-trim! (wset ws idx (fx- (sget ws idx) 1)) hoff noff nsyms (fx- excess 1)))))))
 
-  ;; Normalizes raw frequencies ws[hoff..hoff+nsyms) (sum = total) into ws[noff..noff+nsyms) summing to 2^lg. Lane 4053
-  ;; is 0 afterwards, or negative when 2^lg slots cannot hold all symbols.
-  (def fse-normalize-counts! ((ws !u8-vec) (hoff i64) (noff i64) (nsyms i64)
+  ;; Normalizes raw frequencies ws[hoff..hoff+nsyms) (sum = total), which are positive for the symbols of mask m, into
+  ;; ws[noff..noff+nsyms) summing to 2^lg. Lane 4053 is 0 afterwards, or negative when 2^lg slots cannot hold all symbols.
+  (def fse-normalize-counts! ((ws !u8-vec) (hoff i64) (noff i64) (nsyms i64) (m i64)
                               (total i64) (lg i64)) -> !u8-vec
     (if (fx< (u8-vec-len ws) (ctx/tab-base)) ws (let* ((size (fxshl 1 lg))
-           ((w1 !u8-vec) (norm-pass1! ws hoff noff 0 nsyms total size size -1 -1))
+           ((w1 !u8-vec) (norm-pass1! (ws-zero! ws noff nsyms) hoff noff m total size size -1 -1))
            (still (sget w1 4053)) (idx (fxand (fx+ noff (sget w1 4054)) 4095))
            (cur (sget w1 idx)))
       (cond
@@ -261,16 +267,15 @@
   (def- fse-header-bytes ((ws &u8-vec) (noff i64) (nsyms i64) (lg i64)) -> i64
     (fxshr (fx+ (hdr-bits-loop ws noff 0 nsyms (fxshl 1 lg) 4) 7) 3))
 
-  ;; Computes 1/8-bit precision FSE cost for raw histogram ws[hoff..) under normalized counts ws[noff..) at log lg.
-  (def- table-bitcost-x8 ((ws &u8-vec) (hoff i64) (noff i64) (s i64) (nsyms i64)
-                          (lg i64) (acc i64)) -> i64
-    (if (fx>= s nsyms) acc
-      (let ((f (sget ws (fxand (fx+ hoff s) 4095))))
-        (if (fx<= f 0) (table-bitcost-x8 ws hoff noff (fx+ s 1) nsyms lg acc)
-          (let* ((raw (sget ws (fxand (fx+ noff s) 4095)))
-                 (ac (if (fx< raw 0) 1 raw)) (k (fxxor (i64-clz ac) 63))
-                 (cost (fx- (fxshl (fx- lg k) 3) (fxshr (fxshl (fx- ac (fxshl 1 k)) 3) k))))
-            (table-bitcost-x8 ws hoff noff (fx+ s 1) nsyms lg (fx+ acc (fx* f cost))))))))
+  ;; Computes 1/8-bit precision FSE cost for the counts of the symbols of mask m in histogram ws[hoff..) under normalized
+  ;; counts ws[noff..) at log lg.
+  (def- table-bitcost-x8 ((ws &u8-vec) (hoff i64) (noff i64) (m i64) (lg i64) (acc i64)) -> i64
+    (if (fx= m 0) acc
+      (let* ((s (first-sym m)) (f (sget ws (fxand (fx+ hoff s) 4095)))
+             (raw (sget ws (fxand (fx+ noff s) 4095)))
+             (ac (if (fx< raw 0) 1 raw)) (k (fxxor (i64-clz ac) 63))
+             (cost (fx- (fxshl (fx- lg k) 3) (fxshr (fxshl (fx- ac (fxshl 1 k)) 3) k))))
+        (table-bitcost-x8 ws hoff noff (rest-syms m) lg (fx+ acc (fx* f cost))))))
 
   ;; Scans histogram ws[hoff..hoff+nsyms) once, stamping (live | single<<8) at meta-slot, the 60-bit mask at
   ;; mask-slot, and the lane extra bits onto the running total in lane 4051. The lane kind is meta-slot - 4048.
@@ -424,7 +429,7 @@
            (st-dst (lane-off kind 512 1024 1280))
            (pn-dst (lane-off kind 384 420 452))
            ((w1 !u8-vec) (ws-copy! ws pn-dst 1920 nsyms))
-           ((w2 !u8-vec) (fse-build-ctable! w1 pn-dst nsyms lg tt-dst in-dst st-dst st-dst)))
+           ((w2 !u8-vec) (fse-build-ctable! w1 pn-dst mask lg tt-dst in-dst st-dst st-dst)))
       (lane-active! w2 kind lg mask nil -1)))
 
   ;; Adds a cost in eighths of a bit to the section estimate.
@@ -476,21 +481,21 @@
           (wset (activate-rle! ws kind single) (fx+ 4055 kind) 1))
         (let* ((p-lg (if (fx= kind 1) 5 6))
                (c-pre (if predef-ok?
-                        (fx+ (fxshl p-lg 3) (table-bitcost-x8 ws hoff (lane-off kind 3904 3940 3969) 0 (if (fx= kind 1) 29 nsyms) p-lg 0))
+                        (fx+ (fxshl p-lg 3) (table-bitcost-x8 ws hoff (lane-off kind 3904 3940 3969) cmask p-lg 0))
                         (no-cost)))
                (r-lg (sget ws (fx+ 4033 kind)))
                (c-rep (if prev-ok?
-                        (fx+ (fxshl r-lg 3) (table-bitcost-x8 ws hoff (lane-off kind 384 420 452) 0 nsyms r-lg 0))
+                        (fx+ (fxshl r-lg 3) (table-bitcost-x8 ws hoff (lane-off kind 384 420 452) cmask r-lg 0))
                         (no-cost)))
                (try-custom? (or (not predef-ok?) (fx>= nseq 16)))
                (clg (optimal-log nseq live max-lg)) (slack (if (fx= quick 0) 0 (fx+ 1024 nseq)))
                (old (if (and try-custom? (not (fx= quick 0)) (fx= (fxand (fxxor (uget ws 4041) 7) (fxand (uget ws 4032) bit)) bit)) (fxand pmask (fxxor cmask pmask)) 0))
                (seen (codes-to-keep old live clg))
                ((w0 !u8-vec) (if (fx= seen 0) ws (keep-codes! ws kind hoff seen 0 nseq 0))) (total (if (fx= seen 0) nseq (uget w0 4059)))
-               ((w1 !u8-vec) (if try-custom? (fse-normalize-counts! w0 hoff 1920 nsyms total clg) w0))
+               ((w1 !u8-vec) (if try-custom? (fse-normalize-counts! w0 hoff 1920 nsyms (fxor cmask seen) total clg) w0))
                (c-fse (if (and try-custom? (fx= (uget w1 4053) 0))
                         (fx+ (fxshl (fse-header-bytes w1 1920 nsyms clg) 6)
-                             (fx+ (fxshl clg 3) (table-bitcost-x8 w1 hoff 1920 0 nsyms clg 0)))
+                             (fx+ (fxshl clg 3) (table-bitcost-x8 w1 hoff 1920 (fxor cmask seen) clg 0)))
                         (no-cost))))
           (cond
             ((and prev-ok? (fx<= c-rep (fx+ c-pre slack)) (fx<= c-rep (fx+ c-fse slack))) (wset (add-cost! w1 c-rep) (fx+ 4055 kind) 3))
@@ -519,7 +524,7 @@
          (let* ((min-lg (if (fx<= live 32) 5 6))
                 (lg (if (fx<= req-lg 0) (optimal-log nseq live max-lg) req-lg)))
            (if (or (fx< live 2) (fx< lg min-lg) (fx> lg max-lg)) (wset ws 4039 -1)
-             (let (((w1 !u8-vec) (fse-normalize-counts! ws hoff 1920 nsyms nseq lg)))
+             (let (((w1 !u8-vec) (fse-normalize-counts! ws hoff 1920 nsyms cmask nseq lg)))
                (if (fx= (uget w1 4053) 0) (wset (activate-custom! w1 kind lg cmask) (fx+ 4055 kind) 2) (wset w1 4039 -1))))))
         ((fx= mode 3)
          (if (and (not (fx= (fxand (sget ws 4032) bit) 0)) (fx= (fxand cmask pmask) cmask))

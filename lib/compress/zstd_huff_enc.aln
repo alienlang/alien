@@ -6,11 +6,13 @@
           huff-plan-bits huff-repeat-bits huff-entropy-bits huff-put-fresh! huff-put-repeat! huff-repeat-cost huff-put-plain! huff-commit-tree!)
   (import compress.zstd_cctx :as ctx)
 
-  ;; Workspace lanes: symbol counts at 0 (four banks of u32 counters up to lane 1023 while counting), sorted leaves at
-  ;; 1024, internal weights at 1280, parents at 1536, candidate table at 2048, length ranks at 2560, and at most 224
-  ;; tree bytes at 2576. Weight FSE uses 2800 (counts), 2816 (probabilities), 2832 (cursors), 2848 (spread), and 2912
-  ;; (inverse). Plan metadata: tree bytes at 2976, depth 2977, repeat depth 2979 and cost 2980 (bits per 1,024
-  ;; literals), and fresh bit cost 2981. Lanes 2982 and 2983 are scratch for scalar results.
+  ;; Workspace lanes: symbol counts at 0 (four banks of u32 counters up to lane 1023 while counting), the symbols that
+  ;; occur at 256, digit counters of their sort at 512, sorted leaves at 1024, internal weights at 1280 (scratch of the
+  ;; sort before), internal nodes by depth at 1536, their parents and then depths at 1792, candidate table at 2048,
+  ;; length ranks at 2560, and at most 224 tree bytes at 2576. Weight FSE uses 2800 (counts), 2816 (probabilities), 2832
+  ;; (cursors), 2848 (spread), and 2912 (inverse). Plan metadata: tree bytes at 2976, depth 2977, repeat depth 2979 and
+  ;; cost 2980 (bits per 1,024 literals), and fresh bit cost 2981. Lane 2982 is scratch for scalar results, 2983 holds
+  ;; the largest count and 2984 the number of symbols that occur.
   (defmacro wget (wk i) `(u8-vec-u32-at ,wk (fx+ (ctx/huf-base) (fxshl ,i 2))))
   ;; Writes one lane.
   (defmacro wset (wk i v) `(u8-vec-set-u32 ,wk (fx+ (ctx/huf-base) (fxshl ,i 2)) ,v))
@@ -47,112 +49,116 @@
              ((c7 !u8-vec) (count-byte c6 w 6 2)) ((c8 !u8-vec) (count-byte c7 w 7 3)))
         (count-loop! c8 (fx+ p 8) end))))
 
-  ;; Counts the last literals one by one, carrying the largest count into lane 2983.
-  (def- count-tail! ((c !u8-vec) (p i64) (end i64) (top i64)) -> !u8-vec
-    (if (fx>= p end) (wset c 2983 top)
-      (let* ((i (u8-vec-ref c p)) (n (fx+ (wget c i) 1))) (count-tail! (wset c i n) (fx+ p 1) end (if (fx> n top) n top)))))
+  ;; Counts the last literals one by one in the first bank.
+  (def- count-tail! ((c !u8-vec) (p i64) (end i64)) -> !u8-vec
+    (if (fx>= p end) c (let* ((i (u8-vec-ref c p)) (n (fx+ (wget c i) 1))) (count-tail! (wset c i n) (fx+ p 1) end))))
 
-  ;; Clears the banks and counts whole words. A function of its own, so that the loop is compiled on its own.
+  ;; Clears the banks and counts the whole words that start at or before end. A function of its own, so that the loop is compiled on its own.
   (def- count-banks! ((c !u8-vec) (p i64) (end i64)) -> !u8-vec (count-loop! (clear c 0 1024) p end))
 
-  ;; Sums the banks into the u32 lanes 0 to 255 and leaves the largest total in lane 2983. Lane i never overtakes
-  ;; the counters still to read, because each bank starts at or after it.
-  (def- fold-banks! ((c !u8-vec) (i i64) (top i64)) -> !u8-vec
-    (if (or (fx>= i 256) (fx< (u8-vec-len c) (ctx/tab-base))) (wset c 2983 top)
-      (let* ((j (fxand i 255)) (n (fx+ (fx+ (bank-at c j 0) (bank-at c j 1)) (fx+ (bank-at c j 2) (bank-at c j 3)))))
-        (fold-banks! (wset c j n) (fx+ i 1) (if (fx> n top) n top)))))
+  ;; Loads lanes i + k and i + k + 1 as one word, for an even i below 4096. Most byte values do not occur in a block, so
+  ;; scans of the symbol tables skip empty pairs with one comparison.
+  (defmacro pair-at (c i k) `(u8-vec-u64-at ,c (fx+ (fxshl ,i 2) (fx+ (ctx/huf-base) ,(fxshl k 2)))))
+  ;; Lane i of the pair in word w.
+  (defmacro lane-lo (w) `(word-fx ,w 4294967295))
+  ;; Lane i + 1 of the pair in word w.
+  (defmacro lane-hi (w) `(word-fx (u64-shr ,w 32) 4294967295))
 
-  ;; Counter i of bank k.
-  (defmacro bank-at (c i k) `(u8-vec-u32-at ,c (fx+ (fx+ (ctx/huf-base) ,(fxshl k 10)) (fxshl ,i 2))))
+  ;; Sums the banks into lanes 0 to 255, two at a time: a count stays below 2^18, so no sum carries into its neighbor.
+  ;; Lists the symbols that occur from lane 256 on as count << 8 | symbol, in symbol order, with their number in lane
+  ;; 2984 and the largest count in lane 2983. Neither output overtakes the counters still to read: each bank starts at
+  ;; or after lane i, and the n symbols listed so far are at most i.
+  (def- fold-banks! ((c !u8-vec) (i i64) (n i64) (top i64)) -> !u8-vec
+    (if (or (fx>= i 256) (not (fixed-ok? c))) (wset (wset c 2983 top) 2984 n)
+      (let* ((j (fxand i 254)) (w (u64+ (u64+ (pair-at c j 0) (pair-at c j 256)) (u64+ (pair-at c j 512) (pair-at c j 768)))))
+        (if (u64= w 0) (fold-banks! c (fx+ i 2) n top)
+          (let* ((a (lane-lo w)) (b (lane-hi w)) (m (if (fx> a b) a b)) (n1 (if (fx> a 0) (fx+ n 1) n))
+                 ((c1 !u8-vec) (u8-vec-set-u64 c (fx+ (ctx/huf-base) (fxshl j 2)) w))
+                 ((c2 !u8-vec) (wset c1 (fx+ 256 (fxand n 255)) (fxor (fxshl a 8) j)))
+                 ((c3 !u8-vec) (if (fx> b 0) (wset c2 (fx+ 256 (fxand n1 255)) (fxor (fxshl b 8) (fxor j 1))) c2)))
+            (fold-banks! c3 (fx+ i 2) (if (fx> b 0) (fx+ n1 1) n1) (if (fx> m top) m top)))))))
 
-  ;; Counts the first n bytes of the literal region (at most 128 KiB) and finds the largest count.
+  ;; Counts the first n bytes of the literal region (at most 128 KiB), lists their symbols and finds the largest count.
   (def huff-histogram! ((c !u8-vec) (n i64)) -> !u8-vec
-    (let* ((p (ctx/lit-base)) (e (fx+ p n)))
-      (if (fx< n 512) (count-tail! (clear c 0 256) p e 0)
-        (let* (((c1 !u8-vec) (fold-banks! (count-banks! c p (fx- e 8)) 0 0)) (top (wget c1 2983)))
-          (count-tail! c1 (fx+ p (fxand n -8)) e top)))))
+    (let* ((p (ctx/lit-base)) (e (fx+ p n))) (fold-banks! (count-tail! (count-banks! c p (fx- e 8)) (fx+ p (fxand n -8)) e) 0 0 0)))
 
   ;; Counts the first or, from k = 1, the last 4 KiB of n >= 16384 literals.
   (def huff-sample! ((c !u8-vec) (n i64) (k i64)) -> !u8-vec
-    (let ((p (fx+ (ctx/lit-base) (fxand (fx* k (fx- n 4096)) 131071)))) (fold-banks! (count-banks! c p (fx+ p 4088)) 0 0)))
+    (let ((p (fx+ (ctx/lit-base) (fxand (fx* k (fx- n 4096)) 131071)))) (fold-banks! (count-banks! c p (fx+ p 4088)) 0 0 0)))
 
-  ;; Largest symbol count, valid until a tree is planned.
+  ;; Largest symbol count.
   (def huff-max-count ((wk &u8-vec)) -> i64 (wget wk 2983))
 
   ;; Count of one symbol, or zero outside the byte alphabet.
   (def huff-count ((wk &u8-vec) (sym i64)) -> i64 (if (or (fx< sym 0) (fx> sym 255)) 0 (wget wk sym)))
 
-  ;; Packs nonzero frequencies in symbol order; returns count and highest symbol.
-  (def- collect-leaves ((wk !u8-vec) (s i64) (n i64) (last i64)) -> !u8-vec
-    (if (or (fx>= s 256) (not (fixed-ok? wk)))
-      (wset (wset wk 2982 (fxand n 511)) 2983 (fxand last 255))
-      (let ((freq (huff-count wk s)))
-        (if (fx= freq 0) (collect-leaves wk (fx+ s 1) n last)
-          (collect-leaves (wset wk (fxor 1024 (fxand n 255)) (fxand (fxor (fxshl freq 8) s) 67108863))
-                          (fx+ s 1) (fx+ n 1) s)))))
+  ;; Counts one digit of the leaves in lanes [q, end): the bits of `mask` after a right shift by sh.
+  (def- digit-counts ((wk !u8-vec) (q i64) (end i64) (sh i64) (mask i64)) -> !u8-vec
+    (if (or (fx>= q end) (not (fixed-ok? wk))) wk
+      (let ((d (fx+ 512 (fxand (fxshr (wget wk (fxand q 2047)) sh) (fxand mask 511)))))
+        (digit-counts (wset wk d (fx+ (wget wk d) 1)) (fx+ q 1) end sh mask))))
 
-  ;; Restores a max heap by moving its larger children up into the hole.
-  (def- sift ((wk !u8-vec) (p i64) (n i64) (key i64)) -> !u8-vec
-    (let* ((left (fx+ (fxshl p 1) 1)) (right (fx+ left 1)) (pi (fxor 1024 (fxand p 255))))
-      (if (fx>= left n) (wset wk pi key)
-        (let* ((a (wget wk (fxor 1024 (fxand left 255))))
-               (b (if (fx< right n) (wget wk (fxor 1024 (fxand right 255))) -1))
-               (v (if (fx> b a) b a)))
-          (if (fx>= key v) (wset wk pi key)
-            (sift (wset wk pi v) (if (fx> b a) right left) n key))))))
+  ;; Turns the digit counts in lanes [d, end) into the first lane of each digit's leaves.
+  (def- digit-starts ((wk !u8-vec) (d i64) (end i64) (at i64)) -> !u8-vec
+    (if (or (fx>= d end) (not (fixed-ok? wk))) wk
+      (let ((n (wget wk (fxand d 1023)))) (digit-starts (wset wk (fxand d 1023) at) (fx+ d 1) end (fx+ at n)))))
 
-  ;; Heapifies the leaves in linear time before the sort phase.
-  (def- heapify ((wk !u8-vec) (p i64) (n i64)) -> !u8-vec
-    (if (or (fx< p 0) (not (fixed-ok? wk))) wk
-      (let ((key (wget wk (fxor 1024 (fxand p 255)))))
-        (heapify (sift wk p n key) (fx- p 1) n))))
+  ;; Moves each leaf to the next free lane of its digit, which keeps the order of equal digits.
+  (def- digit-moves ((wk !u8-vec) (q i64) (end i64) (sh i64) (mask i64)) -> !u8-vec
+    (if (or (fx>= q end) (not (fixed-ok? wk))) wk
+      (let* ((leaf (wget wk (fxand q 2047))) (d (fx+ 512 (fxand (fxshr leaf sh) (fxand mask 511)))) (at (wget wk d)))
+        (digit-moves (wset (wset wk d (fx+ at 1)) (fxand at 2047) leaf) (fx+ q 1) end sh mask))))
 
-  ;; Sorts by frequency, then symbol, in place and with bounded worst-case work.
-  (def- sort-leaves ((wk !u8-vec) (n i64)) -> !u8-vec
-    (if (or (fx<= n 1) (not (fixed-ok? wk))) wk
-      (let* ((j (fx- n 1)) (p (fxor 1024 (fxand j 255)))
-             (key (wget wk p)) (root (wget wk 1024)))
-        (sort-leaves (sift (wset wk p root) 0 j key) j))))
+  ;; One stable pass of a radix sort: moves n leaves from lane q on to lane `to` on, in the order of the k <= 9 bits from
+  ;; bit sh up. The counters take lanes 512 to 1023, which are free once the banks are summed.
+  (def- sort-pass ((wk !u8-vec) (q i64) (to i64) (n i64) (sh i64) (k i64)) -> !u8-vec
+    (let* ((size (fxshl 1 k)) (mask (fx- size 1)) (end (fx+ q n)))
+      (digit-moves (digit-starts (digit-counts (clear wk 512 (fx+ 512 size)) q end sh mask) 512 (fx+ 512 size) to) q end sh mask)))
 
-  ;; Selects the cheaper head of the sorted leaf and internal queues.
-  (def- leaf-first? ((wk &u8-vec) (leaf i64) (node i64) (n i64) (end i64)) -> bool
-    (and (fx< leaf n)
-         (or (fx>= node end)
-             (fx<= (fxshr (wget wk (fxor 1024 (fxand leaf 255))) 8)
-                   (wget wk (fxor 1280 (fxand node 255)))))))
+  ;; Sorts the n listed symbols by count, then symbol, into the lanes from 1024 on. The largest count, below 2^17,
+  ;; bounds the work: one pass when it is below 128, as in short blocks, and otherwise two over half of its bits.
+  (def- sorted-leaves ((wk !u8-vec) (n i64)) -> !u8-vec
+    (let* ((bits (fx- 64 (i64-clz (wget wk 2983)))) (k (fxshr (fx+ bits 1) 1)))
+      (if (fx< bits 8) (sort-pass wk 256 1024 n 8 bits)
+        (sort-pass (sort-pass wk 256 1280 n 8 k) 1280 1024 n (fx+ 8 k) (fx- bits k)))))
 
-  ;; Builds an ordinary Huffman tree by merging two FIFO queues. Node IDs 0..255
-  ;; are leaves; internal IDs start at 256. Parents always have a larger ID.
-  (def- merge-tree ((wk !u8-vec) (leaf i64) (node i64) (n i64) (end i64)) -> !u8-vec
-    (if (fx>= end (fx- n 1)) wk
-      (let* ((al (leaf-first? wk leaf node n end)) (l1 (fx+ leaf (if al 1 0))) (n1 (fx+ node (if al 0 1)))
-             (bl (leaf-first? wk l1 n1 n end)) (l2 (fx+ l1 (if bl 1 0))) (n2 (fx+ n1 (if bl 0 1)))
-             (aw (if al (fxshr (wget wk (fxor 1024 (fxand leaf 255))) 8)
-                   (wget wk (fxor 1280 (fxand node 255)))))
-             (bw (if bl (fxshr (wget wk (fxor 1024 (fxand l1 255))) 8)
-                   (wget wk (fxor 1280 (fxand n1 255)))))
-             (ai (if al leaf (fx+ node 256))) (bi (if bl l1 (fx+ n1 256)))
-             (parent (fxor 256 (fxand end 255)))
-             ((wk !u8-vec) (wset wk (fxor 1536 (fxand ai 511)) parent))
-             ((wk !u8-vec) (wset wk (fxor 1536 (fxand bi 511)) parent)))
-        (merge-tree (wset wk (fxor 1280 (fxand end 255)) (fxand (fx+ aw bw) 262143)) l2 n2 n (fx+ end 1)))))
+  ;; Builds an ordinary Huffman tree by merging two FIFO queues, the sorted leaves and the internal nodes in order of
+  ;; creation, whose heads weigh lw and nw: more than any weight at the end of a queue. Each step takes the lighter head,
+  ;; a leaf among equals, as a child of the node to come at `end`. The first of its two children leaves its weight in
+  ;; `half`, which is -1 before, and the second completes it. Only internal nodes record their parent.
+  (def- merge-tree ((wk !u8-vec) (leaf i64) (node i64) (n i64) (end i64) (lw i64) (nw i64) (half i64)) -> !u8-vec
+    (cond ((or (fx>= end (fx- n 1)) (not (fixed-ok? wk))) wk)
+          ((fx<= lw nw)
+           (let* ((l1 (fx+ leaf 1)) (lw1 (if (fx< l1 n) (fxshr (wget wk (fxor 1024 (fxand l1 255))) 8) (no-weight))))
+             (if (fx< half 0) (merge-tree wk l1 node n end lw1 nw lw)
+               (let ((sum (fx+ half lw)))
+                 (merge-tree (wset wk (fxor 1280 (fxand end 255)) sum) l1 node n (fx+ end 1) lw1 (if (fx= node end) sum nw) -1)))))
+          (t
+           (let* (((w !u8-vec) (wset wk (fxor 1792 (fxand node 255)) end)) (n1 (fx+ node 1))
+                  (nw1 (if (fx< n1 end) (wget w (fxor 1280 (fxand n1 255))) (no-weight))))
+             (if (fx< half 0) (merge-tree w leaf n1 n end lw nw1 nw)
+               (let ((sum (fx+ half nw)))
+                 (merge-tree (wset w (fxor 1280 (fxand end 255)) sum) leaf n1 n (fx+ end 1) lw (if (fx= n1 end) sum nw1) -1)))))))
 
-  ;; Replaces each internal parent link with its already-known depth, top-down.
+  ;; More than the weight of any tree.
+  (defmacro no-weight () 1073741823)
+
+  ;; Replaces the parent of each internal node from p down with its depth, top-down, and counts the nodes of each depth
+  ;; from lane 1536 on. A tree over 2^17 literals has fewer than 32 levels.
   (def- internal-depths ((wk !u8-vec) (p i64)) -> !u8-vec
-    (if (or (fx< p 256) (not (fixed-ok? wk))) wk
-      (let* ((i (fxor 1536 (fxand p 511))) (par (wget wk i))
-             (d (fx+ (wget wk (fxor 1536 (fxand par 511))) 1)))
-        (internal-depths (wset wk i (fxand d 255)) (fx- p 1)))))
+    (if (or (fx< p 0) (not (fixed-ok? wk))) wk
+      (let* ((i (fxor 1792 (fxand p 255))) (d (fx+ (wget wk (fxor 1792 (fxand (wget wk i) 255))) 1)) (r (fxor 1536 (fxand d 63)))
+             (k (fx+ (wget wk r) 1)))
+        (internal-depths (wset (wset wk i d) r k) (fx- p 1)))))
 
-  ;; Clamps leaf depths to 11 and counts the excess in units of a deepest leaf.
-  (def- length-counts ((wk !u8-vec) (p i64) (slots i64) (longest i64)) -> !u8-vec
-    (if (or (fx< p 0) (not (fixed-ok? wk)))
-      (wset (wset wk 2982 (fxand (fx- slots 2048) 511)) 2977 (fxand longest 15))
-      (let* ((par (wget wk (fxor 1536 (fxand p 255))))
-             (d0 (fx+ (wget wk (fxor 1536 (fxand par 511))) 1)) (d (if (fx> d0 11) 11 d0))
-             (r (fxor 2560 (fxand d 15))) (c (fxand (fx+ (wget wk r) 1) 511))
-             (s (fxshl 1 (fxand (fx- 11 d) 15))))
-        (length-counts (wset wk r c) (fx- p 1) (fx+ slots s) (if (fx> d longest) d longest)))))
+  ;; Counts the leaves by depth, from d down to the last level: what the two children of each of the `inner` nodes one
+  ;; level up leave after the nodes at depth d. Depths are clamped to 11; the excess is counted in units of a deepest leaf.
+  (def- length-counts ((wk !u8-vec) (d i64) (inner i64) (slots i64)) -> !u8-vec
+    (let ((r (if (fx> d 11) 11 d)))
+      (if (or (fx= inner 0) (not (fixed-ok? wk)))
+        (wset (wset wk 2982 (fxand (fx- slots 2048) 511)) 2977 (if (fx> d 11) 11 (fx- d 1)))
+        (let* ((in (wget wk (fxor 1536 (fxand d 63)))) (leaves (fx- (fxshl inner 1) in)) (i (fxor 2560 (fxand r 15))) (c (fx+ (wget wk i) leaves)))
+          (length-counts (wset wk i c) (fx+ d 1) in (fx+ slots (fxshl leaves (fxand (fx- 11 r) 15))))))))
 
   ;; Split a shallower leaf and drop one depth-11 leaf. This preserves leaf
   ;; count and reduces the integer Kraft excess by exactly one each time.
@@ -177,27 +183,26 @@
                (assign-lengths (wset wk (fxor 2048 s) (fxand d 15)) d (fx+ p 1) (fx- left 1)
                                (fx+ rank 1) (fx+ cost (fx* d (fxshr leaf 8))))))))
 
-  ;; Finishes canonical codes in byte order within each rank. An entry holds the width in its low six bits and the
-  ;; code from bit 15 up. A missing symbol is zero.
-  (def- canonical ((wk !u8-vec) (s i64)) -> !u8-vec
-    (if (or (fx>= s 256) (not (fixed-ok? wk))) wk
-      (let* ((d (wget wk (fxor 2048 (fxand s 255)))))
-        (if (fx= d 0) (canonical wk (fx+ s 1))
-          (let* ((r (fxor 2560 (fxand d 15))) (code (wget wk r)) (e (fxor (fxshl code 15) d))
-                 ((wk !u8-vec) (wset wk (fxor 2048 (fxand s 255)) e)))
-            (canonical (wset wk r (fx+ code 1)) (fx+ s 1)))))))
+  ;; Finishes canonical codes in byte order within each rank, for the symbols listed in lanes [q, end). An entry holds the
+  ;; width in its low six bits and the code from bit 15 up. A missing symbol is zero.
+  (def- canonical ((wk !u8-vec) (q i64) (end i64)) -> !u8-vec
+    (if (or (fx>= q end) (not (fixed-ok? wk))) wk
+      (let* ((i (fxor 2048 (fxand (wget wk (fxand q 511)) 255))) (d (fxand (wget wk i) 15)) (r (fxor 2560 d)) (code (wget wk r)))
+        (canonical (wset (wset wk i (fxor (fxshl code 15) d)) r (fx+ code 1)) (fx+ q 1) end))))
 
   ;; Converts a planned width to its wire weight; zero denotes an absent symbol.
   (def- weight ((wk &u8-vec) (s i64) (depth i64)) -> i64
     (let ((d (fxand (wget wk (fxor 2048 (fxand s 255))) 15)))
       (if (fx= d 0) 0 (fx- (fx+ depth 1) d))))
 
-  ;; Direct weights are high-nibble first and omit the last nonzero symbol.
+  ;; Direct weights are high-nibble first and omit the last nonzero symbol, n. A pair of absent symbols is common.
   (def- direct-tree ((wk !u8-vec) (n i64) (depth i64) (i i64)) -> !u8-vec
-    (if (fx>= i n)
+    (if (or (fx>= i n) (not (fixed-ok? wk)))
       (wset (wset wk 2576 (fxand (fx+ 127 n) 255)) 2976 (fxand (fx+ 1 (fxshr i 1)) 255))
-      (let* ((a (weight wk i depth)) (b (if (fx< (fx+ i 1) n) (weight wk (fx+ i 1) depth) 0)))
-        (direct-tree (wset wk (fx+ 2577 (fxand (fxshr i 1) 127)) (fxand (fxor (fxshl a 4) b) 255)) n depth (fx+ i 2)))))
+      (let* ((w (pair-at wk (fxand i 126) 2048)) (q (fx+ 2577 (fxand (fxshr i 1) 127))))
+        (if (u64= w 0) (direct-tree (wset wk q 0) n depth (fx+ i 2))
+          (let* ((a (word-fx w 15)) (b (if (fx< (fx+ i 1) n) (word-fx (u64-shr w 32) 15) 0)) (top (fx+ depth 1)))
+            (direct-tree (wset wk q (fxor (if (fx= a 0) 0 (fxshl (fx- top a) 4)) (if (fx= b 0) 0 (fx- top b)))) n depth (fx+ i 2)))))))
 
   ;; Counts weights, not literals, for the finite-state header alphabet (0..11).
   (def- weight-counts ((wk !u8-vec) (n i64) (depth i64)) -> !u8-vec
@@ -310,19 +315,20 @@
   ;; Plans a fresh Huffman tree for the counted literals, which must hold at least two distinct symbols. The repeat
   ;; tree never changes here.
   (def huff-plan! ((wk !u8-vec)) -> !u8-vec
-    (if (not (fixed-ok? wk)) wk (let* (((w !u8-vec) (collect-leaves wk 0 0 -1)) (live (wget w 2982)) (last (wget w 2983)))
-      (if (fx< live 2) (wset w 2976 0)
-        (let* (((w !u8-vec) (sort-leaves (heapify w (fx- (fxshr live 1) 1) live) live))
-               ((w !u8-vec) (merge-tree w 0 0 live 0))
-               (root (fx+ 254 live))
-               ((w !u8-vec) (internal-depths (wset w (fxor 1536 (fxand root 511)) 0) (fx- root 1)))
-               ((w !u8-vec) (length-counts (clear w 2560 2576) (fx- live 1) 0 0))
-               (excess (wget w 2982)) (depth (wget w 2977))
-               ((w !u8-vec) (limit-lengths w excess 10))
-               (rank (fxor 2560 (fxand depth 15))) (count (wget w rank))
-               ((w !u8-vec) (wset (clear w 2048 2304) rank 0))
-               ((w !u8-vec) (canonical (assign-lengths (wset w 2976 0) depth 0 count 0 0) 0)))
-          (if (fx<= last 128) (direct-tree w last depth 0) (fse-tree w last depth)))))))
+    (if (not (fixed-ok? wk)) wk
+      (let ((live (wget wk 2984)))
+        (if (fx< live 2) (wset wk 2976 0)
+          (let* ((last (fxand (wget wk (fx+ 255 (fxand live 511))) 255)) ((w !u8-vec) (sorted-leaves wk live)) (light (fxshr (wget w 1024) 8))
+                 ((w !u8-vec) (merge-tree (clear w 1536 1600) 0 0 live 0 light (no-weight) -1))
+                 (root (fx- live 2))
+                 ((w !u8-vec) (internal-depths (wset w (fxor 1792 (fxand root 255)) 0) (fx- root 1)))
+                 ((w !u8-vec) (length-counts (clear w 2560 2576) 1 1 0))
+                 (excess (wget w 2982)) (depth (wget w 2977))
+                 ((w !u8-vec) (limit-lengths w excess 10))
+                 (rank (fxor 2560 (fxand depth 15))) (count (wget w rank))
+                 ((w !u8-vec) (wset (clear w 2048 2304) rank 0))
+                 ((w !u8-vec) (canonical (assign-lengths (wset w 2976 0) depth 0 count 0 0) 256 (fx+ 256 live))))
+            (if (fx<= last 128) (direct-tree w last depth 0) (fse-tree w last depth)))))))
 
   ;; Wire bytes of the planned tree, or zero when there is no usable plan.
   (def huff-plan-tree-size ((wk &u8-vec)) -> i64 (wget wk 2976))
@@ -330,26 +336,26 @@
   (def huff-plan-bits ((wk &u8-vec)) -> i64 (wget wk 2981))
 
   ;; Payload bits of the counted literals under the committed tree, or -1 when it lacks one of them or does not exist.
-  (def huff-repeat-bits ((wk &u8-vec)) -> i64 (if (fx= (wget wk 2979) 0) -1 (repeat-bits wk 0 0)))
+  (def huff-repeat-bits ((wk &u8-vec)) -> i64 (if (fx= (wget wk 2979) 0) -1 (repeat-bits wk 256 (fx+ 256 (wget wk 2984)) 0)))
 
-  ;; Sums count times width over all symbols.
-  (def- repeat-bits ((wk &u8-vec) (i i64) (acc i64)) -> i64
-    (if (or (fx>= i 256) (not (fixed-ok? wk))) acc
-      (let* ((j (fxand i 255)) (n (wget wk j)) (w (word-fx (u8-vec-u64-at wk (fx+ (repeat-table) (fxshl j 3))) 63)))
-        (if (and (fx= w 0) (fx> n 0)) -1 (repeat-bits wk (fx+ i 1) (fx+ acc (fx* n w)))))))
+  ;; Sums count times width over the symbols listed in lanes [q, end).
+  (def- repeat-bits ((wk &u8-vec) (q i64) (end i64) (acc i64)) -> i64
+    (if (or (fx>= q end) (not (fixed-ok? wk))) acc
+      (let* ((leaf (wget wk (fxand q 511))) (w (word-fx (u8-vec-u64-at wk (fx+ (repeat-table) (fxshl (fxand leaf 255) 3))) 63)))
+        (if (fx= w 0) -1 (repeat-bits wk (fx+ q 1) end (fx+ acc (fx* (fxshr leaf 8) w)))))))
 
   ;; Rounded-down order-0 entropy of the n counted literals in bits: a lower bound for every tree, up to 1/64.
-  (def huff-entropy-bits ((wk &u8-vec) (n i64)) -> i64 (fxshr (fx- (fx* n (log2-q8 n)) (sum-nlogn wk 0 0)) 8))
+  (def huff-entropy-bits ((wk &u8-vec) (n i64)) -> i64 (fxshr (fx- (fx* n (log2-q8 n)) (sum-nlogn wk 256 (fx+ 256 (wget wk 2984)) 0)) 8))
 
   ;; Fixed-point log2(x) in 1/256 bits for x >= 1, with a quadratic correction (error below 0.02 bit).
   (defmacro log2-q8 (x)
     `(let* ((y# ,x) (e# (fxxor (i64-clz y#) 63)) (f# (fxand (fxshr (fxshl y# 8) e#) 255)))
        (fx+ (fxshl e# 8) (fx+ f# (fxshr (fx* (fx* f# (fx- 256 f#)) 88) 16)))))
 
-  ;; Sums n * log2(n) over all counts in 1/256 bits.
-  (def- sum-nlogn ((wk &u8-vec) (i i64) (acc i64)) -> i64
-    (if (or (fx>= i 256) (not (fixed-ok? wk))) acc
-      (let ((n (wget wk (fxand i 255)))) (sum-nlogn wk (fx+ i 1) (if (fx< n 2) acc (fx+ acc (fx* n (log2-q8 n))))))))
+  ;; Sums n * log2(n) in 1/256 bits over the counts n listed in lanes [q, end).
+  (def- sum-nlogn ((wk &u8-vec) (q i64) (end i64) (acc i64)) -> i64
+    (if (or (fx>= q end) (not (fixed-ok? wk))) acc
+      (let ((n (fxshr (wget wk (fxand q 511)) 8))) (sum-nlogn wk (fx+ q 1) end (fx+ acc (fx* n (log2-q8 n)))))))
 
   ;; First byte of the repeat table: 256 u64 entries in unused lanes of the FSE workspace. An entry has the layout of a
   ;; candidate entry, and a missing symbol has only high bits set, which survive arithmetic shifts.
@@ -363,8 +369,11 @@
   ;; Copies the candidate table into the repeat table.
   (def- copy-codes ((wk !u8-vec) (i i64)) -> !u8-vec
     (if (or (fx>= i 256) (not (fixed-ok? wk))) wk
-      (let ((e (wget wk (fx+ 2048 i))) (p (fx+ (repeat-table) (fxshl i 3))))
-        (copy-codes (u8-vec-set-u64 wk p (if (fx= e 0) 18446744073709518848 (u64 e))) (fx+ i 1)))))
+      (let* ((j (fxand i 254)) (w (pair-at wk j 2048)) (p (fx+ (repeat-table) (fxshl j 3))))
+        (copy-codes (u8-vec-set-u64 (u8-vec-set-u64 wk p (repeat-entry (u64-and w 4294967295))) (fx+ p 8) (repeat-entry (u64-shr w 32))) (fx+ i 2)))))
+
+  ;; Repeat table entry of candidate entry e: the same, or all bits from 15 up for a zero one.
+  (defmacro repeat-entry (e) `(let ((e# ,e)) (u64-or e# (u64-shl (u64-sar (u64- e# 1) 63) 15))))
 
   ;; Selects the RAW/RLE size format: 5, 12 or 20 regenerated size bits.
   (def- raw-header-size ((n i64)) -> i64 (cond ((fx< n 32) 1) ((fx< n 4096) 2) (t 3)))
