@@ -1,0 +1,20 @@
+;;; Real full-public-API caller for loadable ELF and compact Wasm size measurement.
+(import content_range_checked :as c)
+
+;; Dynamic length keeps the complete API reachable in the actual final binary.
+(def call-api ((total i64)) -> i64
+  (let* ((last (fx- total 1)) (size (c/crange-satisfied-size 0 last total))
+         ((b !u8-vec) (c/crange-emit-satisfied-into (u8-vec-make 100 113) 4 0 last total))
+         ((m !i64-vec) (c/crange-validate-into b 4 (fx+ 4 size) 100 0 (i64-vec-make 12 77)))
+         ((canonical !u8-vec) (c/crange-emit-canonical-into (u8-vec-make 100 113) 4 m))
+         ((unsat !u8-vec) (c/crange-emit-unsatisfied-into (u8-vec-make 100 113) 4 total)))
+    (if (and (fx= (c/FLAG-ALLOW-OWS) 1) (fx= (c/FLAG-ALLOW-OTHER-UNIT) 2)
+             (fx= (c/crange-meta-rc m) (fx+ 4 size)) (fx= (c/crange-meta-kind m) 0)
+             (fx= (c/crange-meta-first m) 0) (fx= (c/crange-meta-last m) last)
+             (fx= (c/crange-meta-total m) total) (c/crange-matches-body-len? m 206 total)
+             (c/crange-valid? b 4 (fx+ 4 size) 100 0)
+             (fx> (c/crange-unsatisfied-size total) 0)
+             (fx= (u8-vec-ref canonical 4) 98) (fx= (u8-vec-ref unsat 10) 42))
+      0 (error "CONTENT_RANGE_CALLER_ASSERT"))))
+;; Stable CLI fixture calls the dynamic, whole-public-API entry.
+(def main () -> i64 (call-api 10))

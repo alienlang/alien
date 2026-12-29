@@ -1,0 +1,102 @@
+#!/usr/bin/env alien-run
+;;; Scratch-only production operator sweep. Never modifies checkout source.
+;;; Semantic assertions, runtime errors and watchdog timeouts are behavioral kills;
+;;; compiler failures, signals and unexplained failures are NOT counted as kills.
+;;; One explicitly audited equivalent is reported separately, never silently dropped.
+(import sh :as sh)
+(import str :as s)
+
+;; Compile one live-source fault under a scratch-only --lib-dir, then run the real suite.
+(def- fault ((alien str) (tmp str) (source str) (offset i64) (old str) (new str)) -> i64 (!io !fs !exec)
+  (let* ((path (sh/path-join tmp "content_range_checked.aln")) (bin (sh/path-join tmp "mutant"))
+         (mutant (cat (sub source 0 offset) new (sub source (fx+ offset (len old)) (len source))))
+         (_ (write-file path mutant))
+         (built (sh/exec-timeout 60 nil (list alien "--no-cache" "-O2" "--strict-types" "--caps" "none"
+                   "--lib-dir" tmp "--file" "tests/stdlib/checked/http/content_range_checked_test.aln" "--bin" bin) "")))
+    (if (not (fx= (at built 0) 0))
+      (progn (print (cat "MUTATION_INVALID offset=" (str offset) " " old "->" new)) 4)
+      (let* ((run (sh/exec-timeout 3 (list (cons "ALIEN_MAX_HEAP" "134217728")) (list bin "--call" "main") ""))
+             (out (cat (at run 1) (at run 2))) (rc (at run 0))
+             (kind (cond ((and (fx= rc 1) (s/contains out "CONTENT_RANGE_ASSERT")) 1)
+                         ((and (fx= rc 1) (s/contains out "LispError:")) 2)
+                         ((fx= rc 124) 3) (t 0))))
+        (print (cat (if (fx> kind 0) "MUTATION_KILLED " "MUTATION_SURVIVED ") "offset=" (str offset)
+                    " " old "->" new " kind=" (str kind) " rc=" (str rc))) kind))))
+;; Parse the exact runtime allocation counter, failing closed when missing.
+(def- counter ((out str) (start i64) (p i64)) -> i64
+  (cond ((and (fx< p (len out)) (fx>= (byte out p) 48) (fx<= (byte out p) 57))
+         (counter out start (fx+ p 1)))
+        ((fx= p start) -1) (t (int (sub out start p)))))
+;; Locate rather than assume the counter's position in runtime output.
+(def- allocated ((out str)) -> i64
+  (let ((p (s/index-of out "ALLOC_BYTES=")))
+    (if (fx< p 0) -1 (counter out (fx+ p 12) (fx+ p 12)))))
+;; A semantics-preserving allocation mutation is caught by the exact zero-GC gate.
+(def- allocation-fault ((alien str) (tmp str) (source str)) -> bool (!io !fs !exec)
+  (let* ((old "(i64-vec-ref meta slot) -1)")
+         (mutant (s/replace-all source old "(i64-vec-ref (i64-vec-make 1 (i64-vec-ref meta slot)) 0) -1)"))
+         (bin (sh/path-join tmp "allocation_mutant"))
+         (_ (write-file (sh/path-join tmp "content_range_checked.aln") mutant))
+         (built (sh/exec-timeout 60 nil (list alien "--no-cache" "-O2" "--strict-types" "--caps" "none"
+                   "--lib-dir" tmp "--file" "tests/stdlib/checked/http/content_range_checked_test.aln" "--bin" bin) "")))
+    (if (not (fx= (at built 0) 0)) nil
+      (let* ((r0 (sh/exec-timeout 30 nil (list bin "--gc-stats" "--gc-size" "65536" "--call" "gc-probe-00000") ""))
+             (rn (sh/exec-timeout 30 nil (list bin "--gc-stats" "--gc-size" "65536" "--call" "gc-probe-10000") ""))
+             (a0 (allocated (cat (at r0 1) (at r0 2)))) (an (allocated (cat (at rn 1) (at rn 2))))
+             (ok (and (not (equal source mutant)) (fx= (at r0 0) 0) (fx= (at rn 0) 0)
+                      (s/contains (at r0 1) "CONTENT_RANGE_GC_OK") (s/contains (at rn 1) "CONTENT_RANGE_GC_OK")
+                      (fx>= a0 0) (fx> an a0))))
+        (print (cat (if ok "ALLOCATION_MUTATION_KILLED " "ALLOCATION_MUTATION_SURVIVED ")
+                    "baseline=" (str a0) " hot=" (str an) " delta=" (str (fx- an a0)))) ok))))
+;; Invert a complete comparison or shift bounded arithmetic by one operator.
+(def- replacement ((op str)) -> str
+  (cond ((equal op "fx<=") "fx>") ((equal op "fx>=") "fx<")
+        ((equal op "fx<") "fx>=") ((equal op "fx>") "fx<=")
+        ((equal op "fx=") "fx<") ((equal op "fx+") "fx-")
+        ((equal op "fx-") "fx+") ((equal op "fx*") "fx+")
+        ((equal op "u64<") "u64>=") ((equal op "u64=") "u64<") (t "")))
+;; Match full code tokens; comments and contracts are skipped by the sweep.
+(def- op-at ((source str) (i i64)) -> str
+  (cond ((string-eq-at source i "fx<= ") "fx<=") ((string-eq-at source i "fx>= ") "fx>=")
+        ((string-eq-at source i "fx< ") "fx<") ((string-eq-at source i "fx> ") "fx>")
+        ((string-eq-at source i "fx= ") "fx=") ((string-eq-at source i "fx+ ") "fx+")
+        ((string-eq-at source i "fx- ") "fx-") ((string-eq-at source i "fx* ") "fx*")
+        ((string-eq-at source i "u64< ") "u64<") ((string-eq-at source i "u64= ") "u64=") (t "")))
+;; Audited equivalent: total is -1 or >=0; digits(-1)=1, so both branches give 1
+;; for -1, and both select digits(total) for >=0. Invalid totals are preflighted.
+(def- equivalent? ((source str) (i i64)) -> bool
+  (string-eq-at source i "fx= n -1) 1 (digits n 0)"))
+;; Enumerate every eligible source operator, with exact counts and a 100% threshold.
+(def- sweep ((alien str) (tmp str) (source str) (i i64) (skip bool)
+             (tried i64) (assertions i64) (runtime i64) (timeouts i64) (invalid i64) (equiv i64)) -> i64 (!io !fs !exec)
+  (cond
+    ((fx>= i (len source))
+     (let ((killed (fx+ assertions (fx+ runtime timeouts))))
+       (print (cat "CONTENT_RANGE_MUTATION tried=" (str tried) " non-equivalent=" (str (fx- tried equiv))
+         " killed=" (str killed) " assertion=" (str assertions) " runtime-error=" (str runtime)
+         " watchdog=" (str timeouts) " equivalent=" (str equiv) " invalid=" (str invalid)))
+       (if (and (fx= invalid 0) (fx= equiv 1) (fx= killed (fx- tried equiv)) (fx>= killed 154)) 0 1)))
+    ((fx= (byte source i) 10) (sweep alien tmp source (fx+ i 1) nil tried assertions runtime timeouts invalid equiv))
+    ((or skip (fx= (byte source i) 59) (string-eq-at source i "(requires ") (string-eq-at source i "(decreases "))
+     (sweep alien tmp source (fx+ i 1) t tried assertions runtime timeouts invalid equiv))
+    (t (let ((op (if (and (fx> i 0) (fx= (byte source (fx- i 1)) 40)) (op-at source i) "")))
+         (cond ((equal op "") (sweep alien tmp source (fx+ i 1) nil tried assertions runtime timeouts invalid equiv))
+           ((equivalent? source i)
+            (print (cat "MUTATION_EQUIVALENT offset=" (str i) " total-sentinel digit-size identity"))
+            (sweep alien tmp source (fx+ i (len op)) nil (fx+ tried 1) assertions runtime timeouts invalid (fx+ equiv 1)))
+           (t (let ((rc (fault alien tmp source i op (replacement op))))
+                (sweep alien tmp source (fx+ i (len op)) nil (fx+ tried 1)
+                  (fx+ assertions (if (fx= rc 1) 1 0)) (fx+ runtime (if (fx= rc 2) 1 0))
+                  (fx+ timeouts (if (fx= rc 3) 1 0)) (fx+ invalid (if (fx= rc 4) 1 0)) equiv))))))))
+;; Require an unchanged scratch baseline and an allocation kill before the sweep.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (not (fx= (len args) 2)) (progn (print-err "usage: content_range_checked_mutation.aln ALIEN SCRATCH") 2)
+      (let* ((alien (car args)) (tmp (cadr args))
+             (source (read-file "lib/checked_http_mods/content_range_checked.aln"))
+             (_ (sh/mkdir-p tmp)) (_w (write-file (sh/path-join tmp "content_range_checked.aln") source))
+             (base (sh/exec-timeout 60 nil (list alien "--no-cache" "-O2" "--strict-types" "--caps" "none"
+                      "--lib-dir" tmp "--file" "tests/stdlib/checked/http/content_range_checked_test.aln" "--run" "main") "")))
+        (if (and (fx= (at base 0) 0) (s/contains (at base 1) "ALL_TESTS_PASSED") (allocation-fault alien tmp source))
+          (sweep alien tmp source 0 nil 0 0 0 0 0 0)
+          (progn (print-err (cat "CONTENT_RANGE_MUTATION baseline failed " (at base 1) (at base 2))) 1))))))
