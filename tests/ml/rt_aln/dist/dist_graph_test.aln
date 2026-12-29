@@ -115,6 +115,9 @@
                (ck (cat name " raw status got " (str (m/Outcome-raw o))) (or (< raw 0) (= (m/Outcome-raw o) raw)))
                (ck (cat name " missing tape calls after " (str calls)) (= calls (len (Tape-rows tape)))))))
     (make-Run (m/Outcome-session o) (+ (Run-checks run) n calls))))
+;; Dtype element widths (F16/BF16 are 2 bytes, F64 is 8); used by the collective planning below.
+(def- dtype-widths () -> i64
+  (+ (ck "dg dtype-width F16 is 2" (= (c/dtype-width 7) 2)) (ck "dg dtype-width BF16 is 2" (= (c/dtype-width 8) 2)) (ck "dg dtype-width F64 is 8" (= (c/dtype-width 1) 8))))
 ;; Wire cases all use the normal public entry; nil is never accepted as success.
 (def- rpc ((run Run) (verb str) (args (vec str)) (name str) (rows (list Row)) (code str) (value int) (raw int)) -> Run
   (verified run (need (w/dispatch (start run name rows) verb args) name) code value raw))
@@ -1212,6 +1215,7 @@
                  (sparse) (packed) (unjoined) (slot-allocation) (timeout-replay) (oneshot) (host-controls)
                  (poison-tests) (capture-refusal) (dist-refusal) (driver-900) (nonsticky-driver '(1 2 400 704 713 720 901) 0) (end-errors) (abort-ends) (raw-survivor) (free-in-capture)
                  (mode-errors) (comm-order) (profile-errors) (nested-begin) (oneshot-abort-order) (slot-invalidation) (raw-invalidation) (bit-63 -9223372036854775808)
+                 (dtype-widths)
                  (bit-63 9223372036854775808) (bit-63-watch) (span-tests) (teardown-tail)
                  (fatal-codes '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) t)
                  (fatal-codes '(0 1 2 5 600 701 703 704 708 711 713 720 901 904) nil))))

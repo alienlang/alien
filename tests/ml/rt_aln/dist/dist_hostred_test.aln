@@ -491,6 +491,8 @@
        (refusal (h/bind-buffer st id 33 0 4 2) (s/invalid) "zero device pointer")
        (refusal (h/bind-buffer st id 0 (src) 4 2) (s/invalid) "zero bound handle")
        (refusal (h/bind-buffer st id 33 (- (c/u64-end) 3) 4 2) (s/invalid) "address+bytes overflow")
+       (refusal (s/attach-group st id 9 (comm) 2 2 'ring 100 t nil) (s/invalid) "attach refuses rank equal to world size")
+       (ok (equal (s/step-state (s/attach-group st id 9 (comm) 2 2 'ring 100 t nil)) st) "attach refusal keeps the session unchanged")
        (ok (= (s/step-status (s/open-session (at f 3) 0 nil 0 (map) 0)) (s/invalid)) "stream zero")
        (ok (and (c/span? 9223372036854775808 9223372036854775808) (c/span? (src) 12)
                 (not (c/span? 9223372036854775808 9223372036854775809))) "64-bit end arithmetic")
