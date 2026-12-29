@@ -24,24 +24,33 @@
   ;; The larger of two exact integers.
   (def- imax ((a int) (b int)) -> int (if (< a b) b a))
 
-  ;; The operations in an index expression: one per sum, multiple, mask, and clamp.
-  (def iexpr-cost ((e ir/IExpr)) -> i64
+  ;; Count index operations, keeping unary chains and the right side of sums in tail position.
+  (def- iexpr-cost-acc ((e ir/IExpr) (acc i64)) -> i64
     (match e
-      ((ir/IConst _) 0) ((ir/IVar _) 0)
-      ((ir/IAdd a b) (fx+ 1 (fx+ (iexpr-cost a) (iexpr-cost b))))
-      ((ir/IMulc _ a) (fx+ 1 (iexpr-cost a)))
-      ((ir/IMask _ a) (fx+ 1 (iexpr-cost a)))
-      ((ir/IClamp _ _ a) (fx+ 1 (iexpr-cost a)))))
+      ((or (ir/IConst _) (ir/IVar _)) acc)
+      ((ir/IAdd a b) (iexpr-cost-acc b (iexpr-cost-acc a (fx+ acc 1))))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (iexpr-cost-acc a (fx+ acc 1)))))
+
+  ;; The operations in an index expression: one per sum, multiple, mask, and clamp.
+  (def iexpr-cost ((e ir/IExpr)) -> i64 (iexpr-cost-acc e 0))
+
+  ;; Count expression operations, accumulating through the last operand in tail position.
+  (def- expr-cost-acc ((e ir/Expr) (acc i64)) -> i64
+    (match e
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XInt _ _) (ir/XVar _)) acc)
+      ((or (ir/XLoad _ _ idx) (ir/XIdx idx) (ir/XBlockIn _ idx)) (iexpr-cost-acc idx (fx+ acc 1)))
+      ((ir/XIn _) (fx+ acc 1))
+      ((or (ir/XFUn _ _ a) (ir/XIUn _ _ a) (ir/XCvt _ _ _ a) (ir/XSplat _ a)
+           (ir/XExtract _ _ a) (ir/XHadd _ a) (ir/XDelayRead _ a))
+       (expr-cost-acc a (fx+ acc 1)))
+      ((or (ir/XFBin _ _ a b) (ir/XFCmp _ _ a b) (ir/XIBin _ _ a b)
+           (ir/XICmp _ _ a b) (ir/XGuard _ a b) (ir/XInsert _ _ a b))
+       (expr-cost-acc b (expr-cost-acc a (fx+ acc 1))))
+      ((or (ir/XFma _ a b c) (ir/XSelect _ a b c))
+       (expr-cost-acc c (expr-cost-acc b (expr-cost-acc a (fx+ acc 1)))))))
 
   ;; The operations in an expression: 1 per operation plus its operands; constants and names cost nothing.
-  (def expr-cost ((e ir/Expr)) -> i64
-    (match e
-      ((ir/XF32 _) 0) ((ir/XF64 _) 0) ((ir/XInt _ _) 0) ((ir/XVar _) 0)
-      ((ir/XLoad _ _ idx) (fx+ 1 (iexpr-cost idx)))
-      ((ir/XIdx idx) (fx+ 1 (iexpr-cost idx)))
-      ((ir/XIn _) 1)
-      ((ir/XBlockIn _ j) (fx+ 1 (iexpr-cost j)))
-      (_ (let ((acc 0)) (fx+ 1 (ir/fold-sub (x acc) e (fx+ acc (expr-cost x))))))))
+  (def expr-cost ((e ir/Expr)) -> i64 (expr-cost-acc e 0))
 
   ;; Tail-recursive accumulator for the static bound of a statement list (O(1) Wasm32 stack over flat bodies).
   (def- stmts-cost-acc ((ss (list ir/Stmt)) (acc int)) -> int
@@ -102,19 +111,17 @@
   ;; and control runs (each a segment end), and the dearest event step.
   (struct Tally (frame int) (periodic int) (runs int) (ev int))
 
-  ;; Add each step's contribution to the tally.
-  (def- tally ((sts (list ir/Step)) (frames i64) (acc Tally)) -> Tally
+  ;; Thread the exact running costs through the step list and allocate only the final tally.
+  (def- tally ((sts (list ir/Step)) (frames i64) (frame int) (periodic int) (run-count int) (ev int)) -> Tally
     (if (null sts)
-      acc
-      (let* ((st (car sts)) (c (step-cost st)))
-        (tally (cdr sts) frames
-               (match (ir/step-kind st)
-                 ((ir/SKFrame) (tally-with-frame acc (+ (tally-frame acc) c)))
-                 ((ir/SKBlock b) (make-tally (tally-frame acc) (+ (tally-periodic acc) (* (runs frames b) c))
-                                             (+ (tally-runs acc) (runs frames b)) (tally-ev acc)))
-                 ((ir/SKControl p) (make-tally (tally-frame acc) (+ (tally-periodic acc) (* (runs frames p) c))
-                                               (+ (tally-runs acc) (runs frames p)) (tally-ev acc)))
-                 ((ir/SKEvent) (tally-with-ev acc (imax (tally-ev acc) c))))))))
+      (make-tally frame periodic run-count ev)
+      (let* ((st (car sts)) (rest (cdr sts)) (c (step-cost st)))
+        (match (ir/step-kind st)
+          ((ir/SKFrame) (tally rest frames (+ frame c) periodic run-count ev))
+          ((or (ir/SKBlock b) (ir/SKControl b))
+           (let ((n (runs frames b)))
+             (tally rest frames frame (+ periodic (* n c)) (+ run-count n) ev)))
+          ((ir/SKEvent) (tally rest frames frame periodic run-count (imax ev c)))))))
 
   ;; Sum `runs(frames, fl)` over positive crossfade lengths `xf-lens` (section 6.3).
   (def- xf-runs ((frames i64) (xf-lens (list i64)) (acc int)) -> int
@@ -128,7 +135,7 @@
 
   ;; The work bound of a call of `frames` frames with event budget e and crossfade lengths `xf-lens` (section 6.3).
   (def call-bound-with-xf ((k ir/Kernel) (tm Template) (xf-lens (list i64)) (frames i64)) -> int
-    (let* ((tl (tally (ir/kernel-steps k) frames (make-tally 0 0 0 0)))
+    (let* ((tl (tally (ir/kernel-steps k) frames 0 0 0 0))
            (e (ir/kernel-budget-e k))
            (segments (+ (+ (+ e 1) (tally-runs tl)) (xf-runs frames xf-lens 0))))
       (+ (* frames (+ (template-a-seg tm) (tally-frame tl)))
