@@ -419,13 +419,19 @@
        (rt-err (ERR-OOM) "dist_io_ops: ticket generations are spent"))
       (t (rt-ok (fx+ (fxshl counter 6) slot)))))
 
+  ;; True when ticket is a word rt-ticket-pack could issue: counter at least 1, and no
+  ;; larger than 2^59 - 1, the widest counter beside slot 63. Words past that ceiling
+  ;; belong to other id spaces, so the decoders below must not claim them as tickets.
+  (def- ticket-word-ok? ((ticket i64)) -> bool
+    (and (fx>= ticket 64) (fx<= ticket 576460752303423487)))
+
   ;; The counter inside a ticket word, or -1 when the word isn't one this module could issue.
   (def rt-ticket-counter ((ticket i64)) -> i64
-    (if (fx>= ticket 64) (fxshr ticket 6) -1))
+    (if (ticket-word-ok? ticket) (fxshr ticket 6) -1))
 
   ;; The slot inside a ticket word, or -1 when the word isn't one this module could issue.
   (def rt-ticket-slot ((ticket i64)) -> i64
-    (if (fx>= ticket 64) (fxand ticket 63) -1))
+    (if (ticket-word-ok? ticket) (fxand ticket 63) -1))
 
   ;; Byte offset of slot i.
   (def- slot-off ((i i64)) -> i64

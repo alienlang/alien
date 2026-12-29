@@ -35,7 +35,7 @@
 ;;;     O_CREAT or O_TRUNC, so a missing file stays missing and a present one keeps its inode and size.
 ;;;
 ;;; A PathGuardPolicy takes its four environment-like strings as arguments, so tests never mutate the
-;;; process environment. path-guard-policy-from-env reads the real ones for the daemon. The daemon
+;;; process environment. The daemon reads the real ones and passes them in. The daemon
 ;;; should keep one policy for a session's whole life, once the session directory exists, because the
 ;;; policy opens that directory a single time and relative paths duplicate the held descriptor exactly
 ;;; as the C code duplicates st->dir_fd. Renaming or replacing the session path afterwards therefore
@@ -69,7 +69,7 @@
           PathGuardInplace pathguardinplace-p PathGuardInplace-fd PathGuardInplace-size
           PathGuardStaged pathguardstaged-p PathGuardStaged-fd PathGuardStaged-leaf
           PathGuardStaged-tmp-name PathGuardStaged-in-session PathGuardStaged-unsafe
-          path-guard-policy path-guard-policy-with-cache path-guard-policy-from-env
+          path-guard-policy path-guard-policy-with-cache
           path-guard-policy-close! path-guard-unsafe?
           path-guard-open-read path-guard-open-rw-inplace path-guard-open-write-staged
           path-guard-commit-staged! path-guard-abort-staged! path-guard-close-read!
@@ -134,8 +134,6 @@
   (extern-c c-getpid "getpid" () -> i32)
   (extern-c c-getuid "getuid" () -> u32)
   (extern-c c-geteuid "geteuid" () -> u32)
-  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
-  (extern-c c-strlen "strlen" ((s c-ptr)) -> u64)
   (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
   (extern-c c-errno-loc "__errno_location" () -> c-ptr)
   (extern-c c-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
@@ -752,17 +750,6 @@
   (def path-guard-policy ((session-dir str) (tmpdir str) (path-roots-env str)
                           (allow-unsafe-env str)) -> PathGuardPolicy !ffi
     (path-guard-policy-with-cache session-dir tmpdir path-roots-env allow-unsafe-env ""))
-
-  ;; Value of an environment variable, whole, or "" when it isn't set.
-  (def- env-str ((name str)) -> str !ffi
-    (let ((value (c-getenv name)))
-      (if (= value 0) "" (ffi-read-str value (c-strlen value)))))
-
-  ;; A policy that reads TMPDIR, ALIEN_ML_PATH_ROOTS and ALIEN_ML_ALLOW_UNSAFE_PATHS once, here.
-  ;; Later environment changes don't move a live session's roots.
-  (def path-guard-policy-from-env ((session-dir str) (cache-dir str)) -> PathGuardPolicy !ffi
-    (path-guard-policy-with-cache session-dir (env-str "TMPDIR") (env-str "ALIEN_ML_PATH_ROOTS")
-                                  (env-str "ALIEN_ML_ALLOW_UNSAFE_PATHS") cache-dir))
 
   ;; True when this policy was told to allow unsafe paths, which takes the exact string "1".
   (def path-guard-unsafe? ((policy PathGuardPolicy)) -> bool
