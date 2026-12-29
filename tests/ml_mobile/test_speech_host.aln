@@ -662,6 +662,12 @@
                                          "(set! j (+ j 1))) (return 0))) " unary)
                                     "r2" "got 0xa5a5a5a5 want 0x00000000" dir))))
 
+  ;; Separate children preserve case names even if a weakened guard reaches an implicit slice bounds trap.
+  (def- run-frontend-short ((ebin str) (variant str)) -> i64 (!io !exec)
+    (let* ((pcm (run-pass (cat "speech frontend stft-pcm-short " variant) (list ebin "frontend-short" "stft-pcm-short")))
+           (hann (run-pass (cat "speech frontend stft-hann-short " variant) (list ebin "frontend-short" "stft-hann-short"))))
+      (fx+ (if (car pcm) 0 1) (if (car hann) 0 1))))
+
   ;; Run diff-ops (plus negative/FIFO/hostile-bounds/0xA5-poison-canary checks), whisper-state, and vad-e2e across Clang -O2, GCC -O2, and UBSan.
   ;; gap is the reason why ebin has no allocation audit, or nil.
   (def run-core-checks ((dir str) (ebin str) (eubin str) (egbin str)
@@ -670,7 +676,13 @@
     (let* ((dv (cat dir "/diff_vectors.txt"))
            (leaf (run-pass "speech direct leaf ABI" (list ebin "leaf-checks")))
            (_leaf (if (car leaf) (print (cdr leaf)) nil))
-           (fneg (fx+ (if (car leaf) 0 1) (run-diff-negatives eubin dir)))
+           (leaf-ub (run-pass "speech direct leaf ABI ubsan" (list eubin "leaf-checks")))
+           (leaf-gc (if has-gcc (run-pass "speech direct leaf ABI gcc" (list egbin "leaf-checks")) (cons t "")))
+           (short (fx+ (run-frontend-short ebin "clang")
+                       (fx+ (run-frontend-short eubin "ubsan") (if has-gcc (run-frontend-short egbin "gcc") 0))))
+           (fneg (fx+ short
+                      (fx+ (fx+ (if (car leaf) 0 1) (fx+ (if (car leaf-ub) 0 1) (if (car leaf-gc) 0 1)))
+                           (run-diff-negatives eubin dir))))
            (fpoi (run-poison-canaries cl rt-obj whisper-s ops dir))
            (rd1 (run-pass "speech diff-ops clang" (list ebin "diff-ops" dv)))
            (rd2 (run-pass "speech diff-ops ubsan" (list eubin "diff-ops" dv)))
@@ -716,6 +728,7 @@
 
   ;; Emit explicit [SKIP] lines for every native/cross-target speech family when no host C compiler is installed.
   (def skip-all-native-speech () -> i64 !io
+    (fx+ (tc/skip "speech frontend leaves: no C compiler")
     (fx+ (tc/skip "speech diff-ops: no C compiler")
          (fx+ (tc/skip "whisper-state: no C compiler")
               (fx+ (tc/skip "speech Silero VAD E2E: no C compiler")
@@ -723,13 +736,14 @@
                         (fx+ (tc/skip "speech AArch64 E2E parity: no C compiler")
                              (fx+ (tc/skip "speech wasm single memory.grow audit: no C compiler")
                                   (fx+ (tc/skip "speech wasm32 E2E: no C compiler")
-                                       (tc/skip "speech alien ffi e2e: no C compiler")))))))))
+                                       (tc/skip "speech alien ffi e2e: no C compiler"))))))))))
 
   ;; Fallback when host Alien native object link is unsupported: emit explicit [SKIP] lines for hosted-Alien-dependent
   ;; families while keeping AArch64 and Wasm checks running.
   (def run-native-no-alien-obj ((r-ao i64)) -> i64 !io
+    (fx+ (tc/skip "speech frontend leaves: unsupported host target for Alien native object link")
     (fx+ r-ao
          (fx+ (tc/skip "speech diff-ops: unsupported host target for Alien native object link")
               (fx+ (tc/skip "whisper-state: unsupported host target for Alien native object link")
                    (fx+ (tc/skip "speech Silero VAD E2E: unsupported host target for Alien native object link")
-                        (tc/skip "speech alien ffi e2e: unsupported host target for Alien native object link")))))))
+                        (tc/skip "speech alien ffi e2e: unsupported host target for Alien native object link"))))))))

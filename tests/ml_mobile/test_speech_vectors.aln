@@ -714,10 +714,29 @@
             (fmt-gram-case w64 (list 41 63))
             (fmt-gram-case w64 (list 41 64)))))
 
+  ;; Sparse filters isolate the first/last FFT bins and exact triangular edge weights.
+  ;; The quiet case straddles 1e-10; the loud case forces a global max-minus-eight clamp across frames.
+  (def- build-mel-edges () -> (list str)
+    (let* ((filters (list (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                          (list 0.0 0.0 0.0 0.5 1.0 0.5 0.0 0.0)
+                          (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0)))
+           (quiet (list (list (rn/r32 1.0e-11) 0.0 0.0 0.0 (rn/r32 1.0e-10) 0.0 0.0 (rn/r32 1.0e-9))))
+           (loud (list (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                       (list 1.0 0.0 0.0 2.0 2.0 2.0 0.0 100.0))))
+      (list (fmt-mel-edge quiet filters) (fmt-mel-edge loud filters))))
+
+  ;; Emit the bit-exact independent reference for each sparse projection and both normalization passes.
+  (def- fmt-mel-edge ((powers (list (list f64))) (filters (list (list f64)))) -> str
+    (let ((out (rs/ref-mel-log powers filters)))
+      (if (not (fx= (car out) 0)) (error "sparse mel reference rejected valid geometry")
+        (bytes-concat (list "MEL_LOG " (str (len powers)) " 8 3 0\n"
+                            (mat->hex powers nil) "\n" (mat->hex filters nil) "\n" (mat->hex (cdr out) nil))))))
+
   ;; Write all differential op cases to path; returns total case count.
   (def emit-diff-vectors ((path str)) -> i64 !fs
     (let* ((cases (append (build-elem-cases) (append (build-dsp-cases) (build-split-cases) (append (build-attn-cases)
-        (build-whisper-rule-cases) (append (build-elem-boundaries) (append (build-whisper-boundaries) (build-edge-cases)))))))
+        (build-whisper-rule-cases) (append (build-elem-boundaries) (build-mel-edges)
+          (build-whisper-boundaries) (build-edge-cases))))))
            (body (cat "COUNT " (cat (str (len cases)) (cat "\n" (cat (string-join cases "\n") "\n"))))))
       (write-file path body)
       (len cases))))
