@@ -1012,6 +1012,140 @@
             (edge-is "largest weight stride"
                      (list (dense-fp8 ctx st 16810048 65408) (dense-fp8 ctx st 1048576 1048576)) '("0" "-1"))))))
 
+;; One cluster launch of a loaded kernel, with only the grid and the kernel arguments varying.
+(def- cluster ((ctx Mock) (st c/HState) (grid (list str)) (args (list str)))
+    -> (pair (pair sym any) c/HState) !ffi
+  (call ctx st "hopper_wgmma_cluster_launch"
+        (append (append (cons "alien_sm90a_grouped_gemm_bf16_bf16" grid)
+                        '("384" "1" "1" "1" "1" "1" "0" "77"))
+                args)))
+
+;; Names one boundary when it fails, since the family name alone wouldn't say which limit moved.
+(def- bound ((label str) (ok bool)) -> bool !io
+  (if ok t (progn (print (cat "[FAIL] " label)) nil)))
+
+;; launch-ok-p itself, on both sides of each grid cap and each i32 end. The wire rows below can't
+;; reach these guards, since the token parser already refuses anything past a uint32 grid extent or
+;; an int kernel argument, so only a direct call says whether the launch check still holds the line.
+(def- test-launch-ok-edges () -> (list bool) !io
+  (list (bound "launch-ok-p takes grid x at 4294967295, not one past it"
+               (and (c/launch-ok-p 4294967295 1 1 nil) (not (c/launch-ok-p 4294967296 1 1 nil))))
+        (bound "launch-ok-p takes grid y at 4294967295, not one past it"
+               (and (c/launch-ok-p 1 4294967295 1 nil) (not (c/launch-ok-p 1 4294967296 1 nil))))
+        (bound "launch-ok-p takes grid z at 4294967295, not one past it"
+               (and (c/launch-ok-p 1 1 4294967295 nil) (not (c/launch-ok-p 1 1 4294967296 nil))))
+        (bound "launch-ok-p takes an i32 argument at -2147483648, not one below it"
+               (and (c/launch-ok-p 1 1 1 (list (c/ki32 -2147483648)))
+                    (not (c/launch-ok-p 1 1 1 (list (c/ki32 -2147483649))))))
+        (bound "launch-ok-p takes an i32 argument at 2147483647, not one past it"
+               (and (c/launch-ok-p 1 1 1 (list (c/ki32 2147483647)))
+                    (not (c/launch-ok-p 1 1 1 (list (c/ki32 2147483648))))))))
+
+;; Both sides of the launch, workspace and quantized-tile limits this suite did not pin before.
+;; Each pair keeps every other field at a working value, so the limit itself decides the result.
+(def- test-boundaries () -> bool (!io !ffi)
+  (let* ((buf (mock-buf))
+         (ctx (mock-ctx buf))
+         (st (initialized ctx))
+         (max "4294967295")
+         (past "4294967296")
+         (one '("i32:4"))
+         (gx-r (payload (cluster ctx st (list max "1" "1") one)))
+         (gx-n (slot buf 20))
+         (gy-r (payload (cluster ctx st (list "1" max "1") one)))
+         (gy-n (slot buf 20))
+         (gz-r (payload (cluster ctx st (list "1" "1" max) one)))
+         (gz-n (slot buf 20))
+         (axes (list gx-r gy-r gz-r))
+         (axes-grids (list (size-text buf 1002) (size-text buf 1066) (size-text buf 1130)))
+         (past-axes (list (err-code (cluster ctx st (list past "1" "1") one))
+                          (err-code (cluster ctx st (list "1" past "1") one))
+                          (err-code (cluster ctx st (list "1" "1" past) one))))
+         (after-axes (slot buf 20))
+         (i32s (payload (cluster ctx st '("1" "1" "1")
+                                  '("i32:-2147483648" "i32:2147483647"))))
+         (past-i32s (list (err-code (cluster ctx st '("1" "1" "1") '("i32:-2147483649")))
+                          (err-code (cluster ctx st '("1" "1" "1") '("i32:2147483648")))))
+         (launches (slot buf 20))
+         (dbuf (mock-buf))
+         (dctx (mock-ctx dbuf))
+         (pin (call dctx (c/hopper-state-new) "h100_cu_pin_mod" (list "1" "2" "h100_b1_fp8" "0")))
+         (launch (lambda ((state c/HState) (smem str)) -> (pair (pair sym any) c/HState)
+                   (call dctx state "h100_cu_launch"
+                         (list "1" "2" "k_bounds" "1" "1" "1" "128" "1" "1" smem "0" "i32:7"))))
+         (plain (launch (cdr pin) "49152"))
+         (plain-attrs (slot dbuf 25))
+         (plain-max (slot dbuf 37))
+         (optin (launch (cdr plain) "49153"))
+         (optin-attrs (slot dbuf 25))
+         (optin-max (slot dbuf 37))
+         (moe (lambda ((args (list str))) -> str
+                (payload (call ctx st "alien_h100_moe_workspace_bytes" args))))
+         (qbuf (mock-buf))
+         (qctx (mock-ctx qbuf))
+         (w4 (lambda ((state c/HState) (m str)) -> (pair (pair sym any) c/HState)
+               (call qctx state "alien_h100_w4a16_gemv_bf16"
+                     (list (p 1) (p 2) (p 3) (p 4) m "320" "128" "0"))))
+         (m2 (w4 (c/hopper-state-new) "2"))
+         (m2-record (launch-record qbuf "k_h100_w4a16_gemv_128b_bf16_m2"))
+         (m3 (w4 (cdr m2) "3"))
+         (m3-record (launch-record qbuf "k_h100_w4a16_tc_gemm_bf16_bm1"))
+         (m16 (w4 (cdr m3) "16"))
+         (m16-record (launch-record qbuf "k_h100_w4a16_tc_gemm_bf16_bm1"))
+         (m17 (w4 (cdr m16) "17"))
+         (m17-record (launch-record qbuf "k_h100_w4a16_tc_gemm_bf16_bm2"))
+         (w8 (lambda ((k str)) -> str
+               (payload (call qctx (cdr m17) "alien_h100_w8a16_gemv_bf16"
+                              (list (p 1) (p 2) (p 3) (p 4) "1" "320" k "0")))))
+         (checks
+           (append (test-launch-ok-edges)
+                   (list (bound "grid x at 4294967295 launches, one past is refused by the parser"
+                                (and (equal (nth 0 axes) "0") (fx= gx-n 1)
+                                     (equal (nth 0 axes-grids) "4294967295,1,1")
+                                     (equal (nth 0 past-axes) "ERR_INVALID_ARG")))
+                         (bound "grid y at 4294967295 launches, one past is refused by the parser"
+                                (and (equal (nth 1 axes) "0") (fx= gy-n 2)
+                                     (equal (nth 1 axes-grids) "1,4294967295,1")
+                                     (equal (nth 1 past-axes) "ERR_INVALID_ARG")))
+                         (bound "grid z at 4294967295 launches, one past is refused by the parser"
+                                (and (equal (nth 2 axes) "0") (fx= gz-n 3) (fx= after-axes 3)
+                                     (equal (nth 2 axes-grids) "1,1,4294967295")
+                                     (equal (nth 2 past-axes) "ERR_INVALID_ARG")))
+                         (bound "i32 kernel arguments hold both ends of int, and nothing past them"
+                                (and (equal i32s "0") (equal past-i32s '("ERR_INVALID_ARG" "ERR_INVALID_ARG"))
+                                     (fx= (fx- launches after-axes) 1)))
+                         (bound "49152 bytes of shared memory needs no opt-in, 49153 does"
+                                (and (equal (payload plain) "0") (fx= plain-attrs 0) (fx= plain-max 0)
+                                     (equal (payload optin) "0") (fx= optin-attrs 1) (fx= optin-max 49153)))
+                         ;; The end-to-end suite calls the workspace function directly. These rows stay here
+                         ;; because this suite owns the wire verb, so its parsing and dispatch get the same
+                         ;; limits, plus the n*k cap that suite does not reach.
+                         (bound "MoE workspace takes 256 experts, not 257"
+                                (equal (list (moe '("128" "256" "1")) (moe '("128" "257" "1"))) '("36864" "0")))
+                         ;; Sixteen experts leave k=9 under the expert count, so only the k cap can refuse it.
+                         (bound "MoE workspace takes k=8, not 9"
+                                (equal (list (moe '("128" "16" "8")) (moe '("128" "16" "9"))) '("2688" "0")))
+                         ;; The wire's int token can't spell cap+1 rows at k=1, so the exact cap gets its own
+                         ;; call and the crossing pair then varies n alone, by one, at fixed experts and k.
+                         (bound "MoE n*k stops at the int32 cap"
+                                (equal (list (moe '("2147483647" "1" "1")) (moe '("1073741823" "2" "2"))
+                                             (moe '("1073741824" "2" "2")))
+                                       '("2214854672" "2282225680" "0")))
+                         (bound "W4A16 m=2 keeps the small-m kernel and m=3 takes the tensor-core tile"
+                                (and (equal (list (payload m2) (payload m3)) '("0" "0"))
+                                     (equal m2-record "80,1,1 128,1,1 0: P1 P2 P3 P4 2 320 128")
+                                     (equal m3-record "20,1,1 128,1,1 0: P1 P2 P3 P4 3 320 128")))
+                         (bound "W4A16 m=16 keeps the first tile and m=17 takes the second"
+                                (and (equal (list (payload m16) (payload m17)) '("0" "0"))
+                                     (equal m16-record "20,1,1 128,1,1 0: P1 P2 P3 P4 16 320 128")
+                                     (equal m17-record "20,1,1 128,1,1 0: P1 P2 P3 P4 17 320 128")))
+                         ;; Zero is a multiple of 16, so only the k minimum can refuse it.
+                         (bound "W8A16 takes k=16, not 0" (equal (list (w8 "16") (w8 "0")) '("0" "-1")))))))
+    (ffi-free-buf buf 262144)
+    (ffi-free-buf dbuf 262144)
+    (ffi-free-buf qbuf 262144)
+    (all-p checks)))
+
 ;; Runs every suite and reports the first failing family by name.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let ((suites (list (cons "init" (test-init))
@@ -1025,7 +1159,8 @@
                       (cons "registry" (test-registry))
                       (cons "driver edges" (test-driver-edges))
                       (cons "attention edges" (test-attn-edges))
-                      (cons "gemm edges" (test-gemm-edges)))))
+                      (cons "gemm edges" (test-gemm-edges))
+                      (cons "boundaries" (test-boundaries)))))
     (report suites 0)))
 
 ;; Prints suite results and returns a process exit code.

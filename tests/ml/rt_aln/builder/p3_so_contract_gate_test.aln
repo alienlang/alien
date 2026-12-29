@@ -296,6 +296,36 @@
       (check-image root dir zero "required export with value 0 in an executable load"
                    (list (cat "required export is outside executable PT_LOAD: " required)))))))
 
+;; Both sides of the image, dynamic-table, section-index and string-table limits. A field on its
+;; limit reaches the next check and fails there by name, while one step past it stops at the guard.
+(def- check-boundary-images ((root str) (dir str) (image str) (required str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((program (bytes-u64-at image 32)) (phnum (bytes-u16-at image 56))
+         (dyn-ph (find-program image 2 program phnum)) (dyn (fixture-section-data image 6))
+         (symbol (fixture-symbol image required)))
+    (len (list
+      (check-image root dir (sub image 0 64) "a bare 64-byte ELF64 header parses, then its table doesn't fit"
+                   '("ELF program header table is out of bounds"))
+      (check-image root dir (sub image 0 63) "63 bytes isn't an ELF64 image"
+                   '("candidate is not an ELF64 image"))
+      (mutated root dir image (vec "a one-entry PT_DYNAMIC has the minimum size, but no DT_NULL"
+                                   (fx+ dyn-ph 32) (bytes-u64 16)
+                                   '("ELF dynamic table has no DT_NULL")))
+      (mutated root dir image (vec "15 bytes is below the PT_DYNAMIC minimum" (fx+ dyn-ph 32) (bytes-u64 15)
+                                   '("invalid PT_DYNAMIC size")))
+      ;; Zero passes the entry alignment check, so only the minimum itself can refuse an empty table.
+      (mutated root dir image (vec "an empty PT_DYNAMIC is below the minimum" (fx+ dyn-ph 32) (bytes-u64 0)
+                                   '("invalid PT_DYNAMIC size")))
+      (mutated root dir image (vec "the last ordinary section index still carries an export" (fx+ symbol 6)
+                                   (elf-half 65279) (len image)))
+      (mutated root dir image (vec "the reserved section indexes start at 65280" (fx+ symbol 6) (elf-half 65280)
+                                   (list (cat "required export is outside executable PT_LOAD: " required))))
+      (mutated root dir image (vec "a one-byte string table is positive, but holds no names"
+                                   (fx+ (find-tag image 10 dyn) 8) (bytes-u64 1)
+                                   '("binfmt: string table offset out of bounds")))
+      (mutated root dir image (vec "an empty string table isn't a dynamic table at all"
+                                   (fx+ (find-tag image 10 dyn) 8) (bytes-u64 0)
+                                   '("invalid DT_STRTAB/DT_STRSZ/DT_SYMTAB/DT_SYMENT")))))))
+
 ;; Reject header, mapping, function metadata and hash mutations with .dynsym still present.
 (def- check-elf-mutations ((root str) (dir str) (image str) (required str)) -> i64 (!io !fs !fs-ro !try)
   (let* ((mach (bytes-u16-at image 18)) (foreign (if (fx= mach 62) 183 62))
@@ -392,7 +422,14 @@
                                  '("control or non-ASCII byte in ELF dynamic symbol name")))
       (mutated root dir one (vec "raw at-sign bytes are not a version suffix" (fx+ name (fx- (len required) 3)) "@@x"
                                  (list (cat "missing required export: " required)
-                                       (cat "unexpected export: " (sub required 0 (fx- (len required) 3)) "@@x"))))))))
+                                       (cat "unexpected export: " (sub required 0 (fx- (len required) 3)) "@@x"))))
+      (mutated root dir one (vec "tilde is the last printable byte a symbol name may hold" (fx+ name 3)
+                                 (bytes-byte 126)
+                                 (list (cat "missing required export: " required)
+                                       (cat "unexpected export: " (sub required 0 3) "~"
+                                            (sub required 4 (len required))))))
+      (mutated root dir one (vec "DEL past tilde isn't a symbol name" (fx+ name 3) (bytes-byte 127)
+                                 '("control or non-ASCII byte in ELF dynamic symbol name")))))))
 
 ;; Lay the two version records out first and their single auxiliary entries after them, as some
 ;; linkers do. The first aux offset (40) then passes its next-record offset (20) quite legally.
@@ -430,7 +467,17 @@
                                    '("wrong ELF version hash")))
       (check-image root dir empty "empty-named marker with an unknown version" '("unexpected export: "))
       (check-image root dir (records-before-aux image) "version records before their auxiliaries accepted"
-                   (len image))))))
+                   (len image))
+      (mutated root dir image (vec "128 version auxiliaries pass the count, then the chain runs out"
+                                   (fx+ vd 6) (elf-half 128) '("invalid ELF version auxiliary chain")))
+      (mutated root dir image (vec "129 version auxiliaries exceed the definition limit" (fx+ vd 6)
+                                   (elf-half 129) '("invalid ELF version definition")))
+      (mutated root dir image (vec "128 version definitions pass the count, then the chain runs out"
+                                   (fx+ (find-tag image 1879048189 dyn) 8) (bytes-u64 128)
+                                   '("invalid ELF version definition chain")))
+      (mutated root dir image (vec "129 version definitions exceed DT_VERDEFNUM"
+                                   (fx+ (find-tag image 1879048189 dyn) 8) (bytes-u64 129)
+                                   '("invalid DT_VERDEF/DT_VERDEFNUM")))))))
 
 ;; Alter just the on-disk size, keeping the ELF contents and trusted headers unchanged.
 (def- check-packed-size ((root str) (path str) (cap i64) (size i64)) -> i64 (!io !fs-ro !exec !try)
@@ -485,7 +532,8 @@
          (raw (read-file ok)) (plain (read-file unversioned))
          (not-elf (cat dir "/not-elf.so")) (bytes (car (sys-stat ok))))
     (write-file not-elf "NODELETE is not an ELF header\n")
-    (fx+ (fx+ (fx+ (fx+ (check-elf-mutations root dir plain missing-name)
+    (fx+ (fx+ (fx+ (fx+ (fx+ (check-elf-mutations root dir plain missing-name)
+                             (check-boundary-images root dir plain missing-name))
                         (check-loader-exports root dir plain missing-name leaked leaked-name))
                    (check-versions root dir raw missing-name versioned-sysv))
                (fx+ (check-sysv root dir sysv missing-name) (fx+ (check-packed-sizes root dir raw) (check-header-counts root dir ok))))
