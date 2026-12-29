@@ -1,0 +1,397 @@
+;;; RFC 2397 checked data URI profile. Pure, zero imports, O(n) time/O(1) stack.
+;;; Every bounded numeric path uses fixnum primitives. No decoding allocations.
+;;; Grammar: data:[type/subtype][;name=value]*[;base64],payload. Omitted media
+;;; type means text/plain (RFC 2397); canonical emission makes that default explicit.
+;;; RFC 9110 tchar names and token values; raw quoted-string values require flag 16,
+;;; allow ASCII SP/HTAB and quoted-pair, including commas/semicolons inside quotes.
+;;; Percent escapes in media names/values are literal token bytes, not decoded.
+;;; Payload uric = RFC 3986 unreserved, sub-delims, : @ / ? (not # or brackets).
+;;; Strict Base64 permits only the standard alphabet and canonical padding bits.
+;;; Flag 32 permits %XX alphabet/padding and percent-encoded SP/HTAB/CR/LF only;
+;;; raw whitespace remains forbidden. Flag 4 permits nonzero unused padding bits.
+;;; Canonical output lowercases scheme/type/subtype/base64, preserves parameters,
+;;; uppercases payload %XX, removes encoded Base64 whitespace and zeros pad bits.
+;;; Errors: -1 arguments/flags/max-len/short meta/destination room or alias;
+;;; -2 scheme; -3 missing comma; -4 required media type omitted; -5 type;
+;;; -6 subtype; -7 parameter name or missing '='; -8 parameter value/quote policy;
+;;; -9 bare/misplaced base64 indicator; -10 payload byte/Base64 alphabet;
+;;; -11 Base64 length; -12 Base64 padding; -13 noncanonical pad bits; -14 %XX.
+;;; Left-to-right grammar errors win; missing comma/length are detected at end.
+;;; Same-byte ties: percent syntax, alphabet, padding, then padding bits.
+;;; Offsets are absolute: -1 uses -1, success uses end, truncation uses end,
+;;; percent errors use '%', pad-bit errors use the preceding sextet's offset.
+;;; Meta slots (>=14, tail untouched): rc, err-off, type-off, type-len, sub-off,
+;;; sub-len, param-count, is-base64, data-off, data-len, decoded-len, flags-seen,
+;;; meta-off, meta-len. flags-seen is the accepted policy mask, not a usage mask.
+;;; Errors clear all 14 slots to -1 before writing rc/err-off; short meta untouched.
+;;; All -into/-check/-size/accessor APIs allocate 0 B. validate/valid? allocate
+;;; exactly one 14-slot meta vector. Caller-owned meta is refreshed, never trusted.
+;;; Decode/emit validate the entire span and exact room before their first store;
+;;; src and dst must be distinct objects. Successful -into returns dst, -check
+;;; returns decoded length, -size returns canonical size; errors return rc or dst
+;;; unchanged. Scalar APIs take no meta and reuse the same production scanner.
+;;; validate-into alone owns/refreshes meta; wp/dlen checks precede scanning.
+(module data_uri_checked
+  (export FLAG-NONE FLAG-ALLOW-SCHEME-CASE FLAG-ALLOW-BASE64-CASE
+          FLAG-ALLOW-NONCANON-B64 FLAG-REQUIRE-MEDIATYPE FLAG-ALLOW-QUOTED-PARAM FLAG-ALLOW-B64-PCT
+          data-uri-meta-new data-uri-meta-rc data-uri-meta-err-off
+          data-uri-meta-type-off data-uri-meta-type-len data-uri-meta-sub-off data-uri-meta-sub-len
+          data-uri-meta-param-count data-uri-meta-is-base64 data-uri-meta-data-off data-uri-meta-data-len
+          data-uri-meta-decoded-len data-uri-meta-flags-seen data-uri-meta-meta-off data-uri-meta-meta-len
+          data-uri-validate-into data-uri-validate data-uri-valid?
+          data-uri-decode-check data-uri-decode-into data-uri-canonical-size data-uri-emit-canonical-into)
+
+  ;; Strict policy, with no optional relaxations.
+  (def FLAG-NONE () -> i64 0)
+  ;; Permit ASCII case-insensitive data scheme.
+  (def FLAG-ALLOW-SCHEME-CASE () -> i64 1)
+  ;; Permit ASCII case-insensitive trailing base64 indicator.
+  (def FLAG-ALLOW-BASE64-CASE () -> i64 2)
+  ;; Permit unused nonzero Base64 padding bits (emitter clears them).
+  (def FLAG-ALLOW-NONCANON-B64 () -> i64 4)
+  ;; Refuse the RFC 2397 omitted text/plain default.
+  (def FLAG-REQUIRE-MEDIATYPE () -> i64 8)
+  ;; Permit ASCII RFC 9110 quoted-string parameter values.
+  (def FLAG-ALLOW-QUOTED-PARAM () -> i64 16)
+  ;; Permit percent-encoded Base64 characters and encoded whitespace.
+  (def FLAG-ALLOW-B64-PCT () -> i64 32)
+
+  ;; Fresh reusable metadata; only this constructor and convenience wrappers allocate.
+  (def data-uri-meta-new () -> !i64-vec (i64-vec-make 14 -1))
+  ;; Fail closed on short metadata, boxed integers, and out-of-range statuses.
+  (def data-uri-meta-rc ((meta &i64-vec)) -> i64
+    (if (fx< (i64-vec-len meta) 14) -1
+      (let ((v (i64-vec-ref meta 0)))
+        (if (and (fixnump v) (fx>= v -14) (fx<= v 0)) v -1))))
+  ;; Safe accessor for the fixed metadata prefix.
+  (def- slot ((meta &i64-vec) (i i64)) -> i64
+    (if (fx< (i64-vec-len meta) 14) -1 (i64-vec-ref meta i)))
+  ;; Absolute error offset, or end on success.
+  (def data-uri-meta-err-off ((m &i64-vec)) -> i64 (slot m 1))
+  ;; Type offset, -1 for omitted text/plain.
+  (def data-uri-meta-type-off ((m &i64-vec)) -> i64 (slot m 2))
+  ;; Type byte length, zero when omitted.
+  (def data-uri-meta-type-len ((m &i64-vec)) -> i64 (slot m 3))
+  ;; Subtype offset, -1 when omitted.
+  (def data-uri-meta-sub-off ((m &i64-vec)) -> i64 (slot m 4))
+  ;; Subtype byte length, zero when omitted.
+  (def data-uri-meta-sub-len ((m &i64-vec)) -> i64 (slot m 5))
+  ;; Number of media parameters, excluding the base64 indicator.
+  (def data-uri-meta-param-count ((m &i64-vec)) -> i64 (slot m 6))
+  ;; One for Base64, zero for percent/raw payload.
+  (def data-uri-meta-is-base64 ((m &i64-vec)) -> i64 (slot m 7))
+  ;; Absolute payload offset after the mandatory comma.
+  (def data-uri-meta-data-off ((m &i64-vec)) -> i64 (slot m 8))
+  ;; Raw wire payload length.
+  (def data-uri-meta-data-len ((m &i64-vec)) -> i64 (slot m 9))
+  ;; Exact decoded payload byte length.
+  (def data-uri-meta-decoded-len ((m &i64-vec)) -> i64 (slot m 10))
+  ;; Accepted policy mask.
+  (def data-uri-meta-flags-seen ((m &i64-vec)) -> i64 (slot m 11))
+  ;; Absolute header offset immediately after data:.
+  (def data-uri-meta-meta-off ((m &i64-vec)) -> i64 (slot m 12))
+  ;; Header length excluding scheme and comma.
+  (def data-uri-meta-meta-len ((m &i64-vec)) -> i64 (slot m 13))
+
+  ;; Reset the whole fixed prefix, preserving all extra caller slots.
+  (def- reset ((m !i64-vec) (i i64)) -> !i64-vec
+    (if (fx>= i 14) m (reset (i64-vec-set m i -1) (fx+ i 1))))
+  ;; Clear stale spans on every error, including reused destination checks.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 14) m
+      (i64-vec-set (i64-vec-set (reset m 0) 0 rc) 1 off)))
+  ;; O(1) checks BEFORE end-start: invalid/extreme inputs cannot box subtraction.
+  (def- bounds? ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> bool
+    (and (fixnump s) (fixnump e) (fixnump f) (fixnump max-len)
+         (fx>= s 0) (fx>= e s) (fx<= e (u8-vec-len b))
+         (fx>= f 0) (fx<= f 63) (fx>= max-len 0)
+         (or (fx> max-len (fx- 1152921504606846975 s))
+             (fx<= e (fx+ s max-len)))))
+  ;; Destination index guard before any scan or room subtraction.
+  (def- dest? ((wp i64) (dlen i64)) -> bool
+    (and (fixnump wp) (fixnump dlen) (fx>= dlen 0) (fx>= wp 0) (fx<= wp dlen)))
+  ;; ASCII lowercase, never locale-sensitive.
+  (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  ;; ASCII alpha or decimal digit.
+  (def- alnum? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx>= b 48) (fx<= b 57))))
+  ;; RFC 9110 tchar; delimiters and non-ASCII never enter media tokens.
+  (def- token? ((b i64)) -> bool
+    (or (alnum? b) (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38)
+        (fx= b 39) (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94)
+        (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+  ;; RFC 3986 uric profile without fragment marker or IP-literal brackets.
+  (def- uric? ((b i64)) -> bool
+    (or (alnum? b) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)
+        (fx= b 33) (fx= b 36) (fx= b 38) (fx= b 39) (fx= b 40) (fx= b 41)
+        (fx= b 42) (fx= b 43) (fx= b 44) (fx= b 59) (fx= b 61)
+        (fx= b 58) (fx= b 64) (fx= b 47) (fx= b 63)))
+  ;; Either-case hex value, or -1.
+  (def- hex ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87)) (t -1)))
+  ;; Safe percent read only after a subtraction-based three-byte room check.
+  (def- pct ((b &u8-vec) (i i64) (e i64)) -> i64
+    (if (fx< (fx- e i) 3) -1
+      (let ((h (hex (u8-vec-ref b (fx+ i 1)))) (l (hex (u8-vec-ref b (fx+ i 2)))))
+        (if (or (fx< h 0) (fx< l 0)) -1 (fxor (fxshl h 4) l)))))
+  ;; Standard RFC 4648 sextet value, or -1.
+  (def- sextet ((b i64)) -> i64
+    (cond ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
+          ((and (fx>= b 97) (fx<= b 122)) (fx- b 71))
+          ((and (fx>= b 48) (fx<= b 57)) (fx+ b 4))
+          ((fx= b 43) 62) ((fx= b 47) 63) (t -1)))
+  ;; Standard alphabet inverse, including bounded 0..63 inputs.
+  (def- alphabet ((v i64)) -> i64
+    (cond ((fx< v 26) (fx+ v 65)) ((fx< v 52) (fx+ v 71))
+          ((fx< v 62) (fx- v 4)) ((fx= v 62) 43) (t 47)))
+  ;; Only percent-encoded MIME whitespace is optionally ignored.
+  (def- ws? ((b i64)) -> bool (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+  ;; Stop at the first non-token, monotonically advancing within the validated span.
+  (def- token-end ((b &u8-vec) (i i64) (e i64)) -> i64
+    (if (and (fx< i e) (token? (u8-vec-ref b i))) (token-end b (fx+ i 1) e) i))
+  ;; Compare a bounded ASCII literal, optionally folding case.
+  (def- literal? ((b &u8-vec) (i i64) (e i64) (txt str) (k i64) (fold bool)) -> bool
+    (cond ((fx>= k (len txt)) t) ((fx>= i e) nil)
+          (t (let ((c (u8-vec-ref b i)))
+               (and (fx= (if fold (lower c) c) (byte txt k))
+                    (literal? b (fx+ i 1) e txt (fx+ k 1) fold))))))
+  ;; Return the first mismatched scheme byte (or end for truncation).
+  (def- scheme-end ((b &u8-vec) (i i64) (e i64) (k i64) (fold bool)) -> i64
+    (cond ((fx>= k 5) i) ((fx>= i e) i)
+          (t (let ((c (u8-vec-ref b i)))
+               (if (fx= (if fold (lower c) c) (byte "data:" k))
+                 (scheme-end b (fx+ i 1) e (fx+ k 1) fold) i)))))
+  ;; Find a closing quote; negative -(offset+1) encodes the first illegal byte.
+  (def- quote-end ((b &u8-vec) (i i64) (e i64)) -> i64
+    (if (fx>= i e) (fx- -1 e)
+      (let ((c (u8-vec-ref b i)))
+        (cond ((fx= c 34) i)
+              ((fx= c 92)
+               (if (fx< (fx- e i) 2) (fx- -1 e)
+                 (let ((v (u8-vec-ref b (fx+ i 1))))
+                   (if (or (fx= v 9) (and (fx>= v 32) (fx<= v 126)))
+                     (quote-end b (fx+ i 2) e) (fx- -1 (fx+ i 1))))))
+              ((or (fx= c 9) (and (fx>= c 32) (fx<= c 126))) (quote-end b (fx+ i 1) e))
+              (t (fx- -1 i))))))
+
+  ;; A scalar error result is either rc or absolute offset, using the same parser.
+  ;; This avoids boxed tuples and mutable metadata aliases in scalar APIs.
+  (def- err ((rc i64) (off i64) (offsets bool)) -> i64 (if offsets off rc))
+  ;; Non-Base64 payload: every escape contributes one byte; unsafe raw bytes fail.
+  (def- raw-scan ((b &u8-vec) (i i64) (e i64) (n i64) (offsets bool)) -> i64
+    (if (fx>= i e) n
+      (let ((c (u8-vec-ref b i)))
+        (cond ((fx= c 37) (if (fx< (pct b i e) 0) (err -14 i offsets)
+                           (raw-scan b (fx+ i 3) e (fx+ n 1) offsets)))
+              ((uric? c) (raw-scan b (fx+ i 1) e (fx+ n 1) offsets))
+              (t (err -10 i offsets))))))
+  ;; Streaming quartet verifier: q=0..3, pads=0..2, n=exact decoded length.
+  ;; The offset-only replay uses this identical scanner, not a second grammar.
+  (def- b64-scan ((b &u8-vec) (i i64) (e i64) (f i64) (q i64) (pads i64)
+                  (last i64) (prev i64) (n i64) (offsets bool)) -> i64
+    (if (fx>= i e) (if (fx= q 0) n (err -11 e offsets))
+      (let* ((c (u8-vec-ref b i)) (esc (fx= c 37))
+             (v (if esc (pct b i e) c)) (step (if esc 3 1)))
+        (cond
+          ((and esc (fx< v 0)) (err -14 i offsets))
+          ((and esc (fx= (fxand f 32) 0)) (err -10 i offsets))
+          ((and esc (ws? v)) (b64-scan b (fx+ i step) e f q pads last prev n offsets))
+          ((fx= v 61)
+           (cond ((or (fx< q 2) (fx>= pads 2)) (err -12 i offsets))
+                 ((and (fx= pads 0) (fx= (fxand f 4) 0)
+                       (not (fx= (fxand last (if (fx= q 2) 15 3)) 0))) (err -13 prev offsets))
+                 (t (b64-scan b (fx+ i step) e f (fxand (fx+ q 1) 3) (fx+ pads 1) last prev n offsets))))
+          ((fx< (sextet v) 0) (err -10 i offsets))
+          ((fx> pads 0) (err -12 i offsets))
+          (t (b64-scan b (fx+ i step) e f (fxand (fx+ q 1) 3) 0 (sextet v) i
+               (fx+ n (if (fx= q 0) 0 1)) offsets))))))
+  ;; Scan parameters and trailing indicator; success returns the comma position.
+  (def- parameters ((b &u8-vec) (i i64) (e i64) (f i64) (offsets bool)) -> i64
+    (cond
+      ((fx>= i e) (err -3 e offsets))
+      ((fx= (u8-vec-ref b i) 44) i)
+      ((not (fx= (u8-vec-ref b i) 59)) (err -7 i offsets))
+      (t
+       (let* ((p (fx+ i 1)) (ne (token-end b p e)))
+         (cond
+           ((fx= p ne) (err -7 p offsets))
+           ((and (fx< ne e) (fx= (u8-vec-ref b ne) 61))
+            (let ((v (fx+ ne 1)))
+              (cond
+                ((fx>= v e) (err -8 v offsets))
+                ((fx= (u8-vec-ref b v) 34)
+                 (if (fx= (fxand f 16) 0) (err -8 v offsets)
+                   (let ((qe (quote-end b (fx+ v 1) e)))
+                     (if (fx< qe 0) (err -8 (fx- -1 qe) offsets)
+                       (let ((next (fx+ qe 1)))
+                         (if (and (fx< next e) (not (fx= (u8-vec-ref b next) 59))
+                                  (not (fx= (u8-vec-ref b next) 44))) (err -8 next offsets)
+                           (parameters b next e f offsets)))))))
+                (t (let ((ve (token-end b v e)))
+                     (if (or (fx= ve v) (and (fx< ve e) (not (fx= (u8-vec-ref b ve) 59))
+                                                              (not (fx= (u8-vec-ref b ve) 44)))) (err -8 ve offsets)
+                       (parameters b ve e f offsets)))))))
+           ((and (fx= (fx- ne p) 6) (literal? b p ne "base64" 0 (not (fx= (fxand f 2) 0))))
+            (cond ((fx>= ne e) (err -3 e offsets))
+                  ((not (fx= (u8-vec-ref b ne) 44)) (err -9 ne offsets)) (t ne)))
+           ((and (fx< ne e) (not (fx= (u8-vec-ref b ne) 59)) (not (fx= (u8-vec-ref b ne) 44)))
+            (err -7 ne offsets))
+           (t (err -9 p offsets)))))))
+  ;; Optional type/subtype followed by the shared parameter grammar.
+  (def- media ((b &u8-vec) (p i64) (e i64) (f i64) (offsets bool)) -> i64
+    (cond
+      ((fx>= p e) (err -3 e offsets))
+      ((or (fx= (u8-vec-ref b p) 59) (fx= (u8-vec-ref b p) 44))
+       (if (not (fx= (fxand f 8) 0)) (err -4 p offsets) (parameters b p e f offsets)))
+      (t (let ((te (token-end b p e)))
+           (if (or (fx= te p) (fx>= te e) (not (fx= (u8-vec-ref b te) 47))) (err -5 te offsets)
+             (let* ((sp (fx+ te 1)) (se (token-end b sp e)))
+               (if (or (fx= se sp) (and (fx< se e) (not (fx= (u8-vec-ref b se) 59))
+                                                               (not (fx= (u8-vec-ref b se) 44)))) (err -6 se offsets)
+                 (parameters b se e f offsets))))))))
+  ;; Header entry point, after scalar bounds preflight; success is comma, error rc.
+  (def- header ((b &u8-vec) (s i64) (e i64) (f i64) (offsets bool)) -> i64
+    (let ((se (scheme-end b s e 0 (not (fx= (fxand f 1) 0)))))
+      (if (not (fx= (fx- se s) 5)) (err -2 se offsets) (media b se e f offsets))))
+  ;; Detect the already-validated bare trailing indicator, never a parameter value.
+  (def- base64? ((b &u8-vec) (s i64) (comma i64)) -> bool
+    (and (fx>= (fx- comma s) 12) (fx= (u8-vec-ref b (fx- comma 7)) 59)
+         (literal? b (fx- comma 6) comma "base64" 0 t)))
+  ;; Shared payload entry point used by validation, decoding and sizing.
+  (def- payload ((b &u8-vec) (s i64) (comma i64) (e i64) (f i64) (offsets bool)) -> i64
+    (if (base64? b s comma) (b64-scan b (fx+ comma 1) e f 0 0 0 -1 0 offsets)
+      (raw-scan b (fx+ comma 1) e 0 offsets)))
+  ;; Primary production validator: exact decoded length on success, rc on failure.
+  (def- checked ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> i64
+    (if (not (bounds? b s e f max-len)) -1
+      (let ((h (header b s e f nil))) (if (fx< h 0) h (payload b s h e f nil)))))
+  ;; Count validated parameters without allocating span objects.
+  (def- param-count ((b &u8-vec) (i i64) (comma i64) (n i64)) -> i64
+    (if (fx>= i comma) n
+      (let ((ne (token-end b (fx+ i 1) comma)))
+        (if (fx>= ne comma) n
+          (let* ((v (fx+ ne 1))
+                 (next (if (fx= (u8-vec-ref b v) 34) (fx+ (quote-end b (fx+ v 1) comma) 1)
+                         (token-end b v comma))))
+            (param-count b next comma (fx+ n 1)))))))
+  ;; Refresh the 14-slot prefix; scalar production scanner is the only validator.
+  (def data-uri-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 14) m)
+          ((not (bounds? b s e f max-len)) (fail m -1 -1))
+          (t (let ((h (header b s e f nil)))
+               (if (fx< h 0) (fail m h (header b s e f t))
+                 (let ((n (payload b s h e f nil)))
+                   (if (fx< n 0) (fail m n (payload b s h e f t))
+                     (let* ((p (fx+ s 5)) (omitted (or (fx= (u8-vec-ref b p) 59) (fx= p h)))
+                            (te (if omitted p (token-end b p h)))
+                            (sp (if omitted p (fx+ te 1))) (se (if omitted p (token-end b sp h)))
+                            (pc (param-count b se h 0))
+                            ((m0 !i64-vec) (reset m 0)))
+                       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                         (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                           (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                             (i64-vec-set (i64-vec-set m0 0 0) 1 e) 2 (if omitted -1 p)) 3 (fx- te p))
+                           4 (if omitted -1 sp)) 5 (fx- se sp)) 6 pc) 7 (if (base64? b s h) 1 0))
+                         8 (fx+ h 1)) 9 (fx- e (fx+ h 1))) 10 n) 11 f) 12 p) 13 (fx- h p))))))))))
+  ;; Convenience wrapper: allocates exactly one metadata vector.
+  (def data-uri-validate ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> i64
+    (data-uri-meta-rc (data-uri-validate-into b s e f max-len (data-uri-meta-new))))
+  ;; Convenience predicate: allocates one metadata vector via validate.
+  (def data-uri-valid? ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> bool
+    (fx= (data-uri-validate b s e f max-len) 0))
+  ;; Zero-alloc decoder preflight; destination indices are checked before scanning.
+  (def data-uri-decode-check ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64) (wp i64) (dlen i64)) -> i64
+    (if (not (dest? wp dlen)) -1
+      (let ((n (checked b s e f max-len)))
+        (if (or (fx< n 0) (fx<= n (fx- dlen wp))) n -1))))
+  ;; Decode validated raw/percent payload into exact-fit room.
+  (def- raw-decode ((b &u8-vec) (i i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= i e) d
+      (let ((esc (fx= (u8-vec-ref b i) 37)))
+        (raw-decode b (fx+ i (if esc 3 1)) e
+          (u8-vec-set d wp (if esc (pct b i e) (u8-vec-ref b i))) (fx+ wp 1)))))
+  ;; Decode quartets with an at-most-22-bit accumulator; padding emits no byte.
+  (def- b64-decode ((b &u8-vec) (i i64) (e i64) (q i64) (acc i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= i e) d
+      (let* ((esc (fx= (u8-vec-ref b i) 37)) (v (if esc (pct b i e) (u8-vec-ref b i)))
+             (next (fx+ i (if esc 3 1))))
+        (cond ((or (fx= v 61) (ws? v)) (b64-decode b next e q acc d wp))
+              (t (let* ((a (fxor (fxshl (fxand acc 65535) 6) (sextet v))) (out (not (fx= q 0)))
+                        ((d0 !u8-vec) (if out (u8-vec-set d wp (fxand (fxshr a (fx- 6 (fx* q 2))) 255)) d)))
+                   (b64-decode b next e (fxand (fx+ q 1) 3) a d0 (fx+ wp (if out 1 0)))))))))
+  ;; Decode both wire forms; src/dst identity aliases are rejected, not compared as values.
+  (def data-uri-decode-into ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (eq b d) d
+      (let ((n (data-uri-decode-check b s e f max-len wp (u8-vec-len d))))
+        (if (fx< n 0) d
+          (let ((h (header b s e f nil)))
+            (if (base64? b s h) (b64-decode b (fx+ h 1) e 0 0 d wp) (raw-decode b (fx+ h 1) e d wp)))))))
+  ;; Count significant Base64 symbols; encoded whitespace is omitted canonically.
+  (def- b64-size ((b &u8-vec) (i i64) (e i64) (n i64)) -> i64
+    (if (fx>= i e) n
+      (let* ((esc (fx= (u8-vec-ref b i) 37)) (v (if esc (pct b i e) (u8-vec-ref b i))))
+        (b64-size b (fx+ i (if esc 3 1)) e (fx+ n (if (ws? v) 0 1))))))
+  ;; Sum wire sizes with no fixnum overflow.
+  (def- add-size ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> a (fx- 1152921504606846975 b))) -1 (fx+ a b)))
+  ;; Exact canonical size from the validated header, including explicit text/plain.
+  (def- canonical-size ((b &u8-vec) (s i64) (h i64) (e i64)) -> i64
+    (let* ((p (fx+ s 5)) (head (add-size 6 (fx- h p)))
+           (default (if (or (fx= p h) (fx= (u8-vec-ref b p) 59)) 10 0))
+           (n (if (base64? b s h) (b64-size b (fx+ h 1) e 0) (fx- e (fx+ h 1)))))
+      (add-size (add-size head default) n)))
+  ;; Zero-alloc full validator plus exact canonical wire size, or error code.
+  (def data-uri-canonical-size ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> i64
+    (let ((n (checked b s e f max-len)))
+      (if (fx< n 0) n (canonical-size b s (header b s e f nil) e))))
+  ;; Copy static ASCII literals without dynamic strings.
+  (def- emit-literal ((txt str) (i i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= i (len txt)) d (emit-literal txt (fx+ i 1) (u8-vec-set d wp (byte txt i)) (fx+ wp 1))))
+  ;; Lowercase only type/subtype and the validated trailing indicator.
+  (def- emit-header ((b &u8-vec) (i i64) (comma i64) (mtend i64) (b64start i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= i comma) d
+      (let ((c (u8-vec-ref b i)))
+        (emit-header b (fx+ i 1) comma mtend b64start
+          (u8-vec-set d wp (if (or (fx< i mtend) (fx>= i b64start)) (lower c) c)) (fx+ wp 1)))))
+  ;; Uppercase hex digit from a bounded nibble.
+  (def- hex-char ((v i64)) -> i64 (if (fx< v 10) (fx+ v 48) (fx+ v 55)))
+  ;; Preserve raw payload and uppercase both digits in each validated escape.
+  (def- emit-raw ((b &u8-vec) (i i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (cond
+      ((fx>= i e) d)
+      ((fx= (u8-vec-ref b i) 37)
+       (let* ((v (pct b i e))
+              ((d0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set d wp 37)
+                               (fx+ wp 1) (hex-char (fxshr v 4))) (fx+ wp 2) (hex-char (fxand v 15)))))
+         (emit-raw b (fx+ i 3) e d0 (fx+ wp 3))))
+      (t
+       (emit-raw b (fx+ i 1) e (u8-vec-set d wp (u8-vec-ref b i)) (fx+ wp 1)))))
+  ;; Emit Base64 symbols; first padding character repairs unused preceding bits.
+  (def- emit-b64 ((b &u8-vec) (i i64) (e i64) (q i64) (last i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx>= i e) d
+      (let* ((esc (fx= (u8-vec-ref b i) 37)) (v (if esc (pct b i e) (u8-vec-ref b i)))
+             (next (fx+ i (if esc 3 1))))
+        (if (ws? v) (emit-b64 b next e q last d wp)
+          (let* (((d0 !u8-vec) (if (and (fx= v 61) (fx>= last 0))
+                                (u8-vec-set d (fx- wp 1) (alphabet (fxand last (if (fx= q 2) 48 60)))) d))
+                 ((d1 !u8-vec) (u8-vec-set d0 wp v)))
+            (emit-b64 b next e (fxand (fx+ q 1) 3) (if (fx= v 61) -1 (sextet v)) d1 (fx+ wp 1)))))))
+  ;; Exact-room, all-or-nothing emitter; destination preflight precedes scanning.
+  (def data-uri-emit-canonical-into ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (or (eq b d) (not (dest? wp (u8-vec-len d)))) d
+      (let ((n (data-uri-canonical-size b s e f max-len)))
+        (if (or (fx< n 0) (fx> n (fx- (u8-vec-len d) wp))) d
+          (let* ((p (fx+ s 5)) (h (header b s e f nil))
+                 (default (or (fx= p h) (fx= (u8-vec-ref b p) 59)))
+                 (mtend (if default p (token-end b (fx+ (token-end b p h) 1) h)))
+                 (bs (if (base64? b s h) (fx- h 6) h))
+                 ((d0 !u8-vec) (emit-literal "data:" 0 d wp))
+                 ((d1 !u8-vec) (if default (emit-literal "text/plain" 0 d0 (fx+ wp 5)) d0))
+                 (hp (fx+ wp (if default 15 5)))
+                 ((d2 !u8-vec) (emit-header b p h mtend bs d1 hp))
+                 (dp (fx+ hp (fx- h p))) ((d3 !u8-vec) (u8-vec-set d2 dp 44)))
+            (if (base64? b s h) (emit-b64 b (fx+ h 1) e 0 -1 d3 (fx+ dp 1))
+              (emit-raw b (fx+ h 1) e d3 (fx+ dp 1)))))))))

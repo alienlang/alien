@@ -1,0 +1,287 @@
+#!/usr/bin/env alien-run
+;;; Strict RFC 2397 oracle and scratch-library mutation gates. No production copies.
+;;; Python is only an independent standard-library reference boundary; all harness
+;;; decisions, mutation generation, builds, status handling and size gates are Alien.
+(import sh :as sh)
+(import str :as s)
+
+;; Required executable preflight; absent dependencies are failures, not fake passes.
+(def- required-tool ((name str)) -> str (!fs-ro !exec)
+  (or (sh/which name) (error (cat "[SKIP] data_uri_checked gates: " name " not found"))))
+;; Full-API loadable caller, with dynamic exported input so shaking retains all paths.
+(def- caller-source () -> str
+  (cat "(import data_uri_checked :as d)\n"
+       "(def caller ((b &u8-vec) (s i64) (e i64) (f i64) (limit i64) (m !i64-vec) (out !u8-vec)) -> i64\n"
+       "  (let* (((m0 !i64-vec) (d/data-uri-validate-into b s e f limit m))\n"
+       "         (rc (d/data-uri-meta-rc m0))\n"
+       "         (a (d/data-uri-meta-err-off m0)) (b0 (d/data-uri-meta-type-off m0))\n"
+       "         (c (d/data-uri-meta-type-len m0)) (d0 (d/data-uri-meta-sub-off m0))\n"
+       "         (x (d/data-uri-meta-sub-len m0)) (y (d/data-uri-meta-param-count m0))\n"
+       "         (z (d/data-uri-meta-is-base64 m0)) (p (d/data-uri-meta-data-off m0))\n"
+       "         (q (d/data-uri-meta-data-len m0)) (n (d/data-uri-meta-decoded-len m0))\n"
+       "         (fs (d/data-uri-meta-flags-seen m0)) (mo (d/data-uri-meta-meta-off m0))\n"
+       "         (ml (d/data-uri-meta-meta-len m0))\n"
+       "         (ch (d/data-uri-decode-check b s e f limit 0 (u8-vec-len out)))\n"
+       "         (sz (d/data-uri-canonical-size b s e f limit))\n"
+       "         (v (d/data-uri-validate b s e f limit)) (vp (d/data-uri-valid? b s e f limit))\n"
+       "         ((o0 !u8-vec) (d/data-uri-decode-into b s e f limit out 0))\n"
+       "         ((o1 !u8-vec) (d/data-uri-emit-canonical-into b s e f limit o0 0)))\n"
+       "    (fx+ (u8-vec-ref o1 0) (fx+ rc (fx+ a (fx+ b0 (fx+ c (fx+ d0 (fx+ x (fx+ y (fx+ z (fx+ p (fx+ q (fx+ n (fx+ fs (fx+ mo (fx+ ml (fx+ ch (fx+ sz (fx+ v (if vp 1 0)))))))))))))))))))))\n"
+       ";; Copy a real valid data URI into the caller's owned source buffer.\n"
+       "(def- source ((i i64) (out !u8-vec)) -> !u8-vec\n"
+       "  (if (fx= i 31) out (source (fx+ i 1) (u8-vec-set out i (byte \"data:text/plain;base64,SGVsbG8=\" i)))))\n"
+       "(def main () -> i64\n"
+       "  (let ((f (fxor (d/FLAG-NONE) (fxor (d/FLAG-ALLOW-SCHEME-CASE) (fxor (d/FLAG-ALLOW-BASE64-CASE) (fxor (d/FLAG-ALLOW-NONCANON-B64) (fxor (d/FLAG-REQUIRE-MEDIATYPE) (fxor (d/FLAG-ALLOW-QUOTED-PARAM) (d/FLAG-ALLOW-B64-PCT)))))))))\n"
+       "    (caller (source 0 (u8-vec-make 31 0)) 0 31 f 100 (d/data-uri-meta-new) (u8-vec-make 128 0))))\n"))
+
+;; Fail closed on command errors and preserve diagnostic stderr in the report.
+(def- run! ((argv (list str)) (input str) (seconds i64)) -> str (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout seconds nil argv input)))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat "command failed: " (str argv) "\n" (at r 1) (at r 2))))))
+;; Digits only for bounded mutation target tokenization.
+(def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+;; End of a decimal source token; numeric types such as i64 are not standalone tokens.
+(def- number-end ((src str) (i i64) (e i64)) -> i64
+  (if (and (fx< i e) (digit? (byte src i))) (number-end src (fx+ i 1) e) i))
+;; A targeted source mutation with an exact single literal change and a unique name.
+(struct Mutant (name str) (pos i64) (end i64) (replacement str))
+;; Generate +/-1 boundary perturbations within named production character classifiers.
+(def- numeric-mutants ((src str) (fn str) (i i64) (e i64) (acc (list Mutant))) -> (list Mutant)
+  (if (fx>= i e) acc
+    (let* ((c (byte src i)) (prev (if (fx= i 0) 32 (byte src (fx- i 1))))
+           (start (or (digit? c) (and (fx= c 45) (fx< (fx+ i 1) e) (digit? (byte src (fx+ i 1)))))))
+      (if (and start (or (fx= prev 32) (fx= prev 40) (fx= prev 10)))
+        (let* ((end (number-end src (if (fx= c 45) (fx+ i 1) i) e))
+               (n (int (sub src i end))) (tag (cat fn "@" (str i))))
+          ;; Eight proved-equivalent candidates are excluded, never counted as kills:
+          ;; lower's '@'/'[' extensions cannot reach canonical emission; the three
+          ;; hex lower-bound extensions and sextet's '@' extension still return -1;
+          ;; hex/sextet default -1 -> -2 remains the same rejected negative result.
+          (numeric-mutants src fn end e
+            (let* ((minus (if (or (and (equal fn "lower") (fx= n 65))
+                                        (and (equal fn "hex") (equal (sub src (fx- i 8) i) "(fx>= b "))
+                                        (and (equal fn "sextet") (fx= n 65) (equal (sub src (fx- i 8) i) "(fx>= b "))
+                                        (and (or (equal fn "hex") (equal fn "sextet")) (fx= n -1))) acc
+                           (cons (make-mutant (cat tag "-1") i end (str (fx- n 1))) acc)))
+                   (plus (if (and (equal fn "lower") (fx= n 90)) minus
+                          (cons (make-mutant (cat tag "+1") i end (str (fx+ n 1))) minus))))
+              plus)))
+        (numeric-mutants src fn (fx+ i 1) e acc)))))
+;; Select only live, semantically distinct class/boundary and policy constant sites.
+(def- mutation-sites ((src str) (names (list str)) (acc (list Mutant))) -> (list Mutant)
+  (if (null names) (reverse acc)
+    (let* ((fn (car names)) (pub (s/starts-with fn "FLAG-"))
+           (st (string-find src (cat "  (" (if pub "def " "def- ") fn " ") 0))
+           (end (if (fx< st 0) -1 (string-find src "\n  ;;" (fx+ st 1)))))
+      (if (or (fx< st 0) (fx< end 0)) (error (cat "missing mutation target " fn))
+        (mutation-sites src (cdr names) (numeric-mutants src fn st end acc))))))
+;; Every mutant compiles cleanly before execution; compile errors never count as kills.
+(def- run-mutants ((alien str) (src str) (dir str) (xs (list Mutant)) (killed i64)) -> i64 (!io !fs !exec !fs-ro)
+  (if (null xs) killed
+    (let* ((x (car xs))
+           (changed (cat (sub src 0 (mutant-pos x)) (mutant-replacement x) (sub src (mutant-end x) (len src))))
+           (libdir (sh/path-join dir "mutant-lib")) (path (sh/path-join libdir "data_uri_checked.aln"))
+           (bin (sh/path-join dir "mutant-test"))
+           (_w (write-file path changed))
+           (_b (run! (list alien "-O2" "--strict-types" "--caps" "none" "--no-cache" "--lib-dir" libdir "--lib-dir" "lib"
+                          "--file" "tests/stdlib/checked/net/data_uri_checked_test.aln" "--bin" bin) "" 60))
+           (rr (sh/exec-timeout 30 nil (list bin "--gc-size" "65536" "--call" "main") ""))
+           (out (cat (at rr 1) (at rr 2))))
+      (if (and (not (fx= (at rr 0) 0)) (s/contains out "LispError:"))
+        (progn (print (cat "[KILL] " (mutant-name x))) (run-mutants alien src dir (cdr xs) (fx+ killed 1)))
+        (error (cat "mutant survived or did not execute: " (mutant-name x) "\n" out))))))
+;; External reference corpus then actual compiled production API comparisons.
+(def- oracle ((alien str) (dir str) (py str)) -> i64 (!io !fs !exec !fs-ro)
+  (let* ((corpus (run! (list py "-c" (python-oracle-source) "50000") "" 60))
+         (path (sh/path-join dir "oracle.sexp")) (bin (sh/path-join dir "oracle-test"))
+         (_w (write-file path corpus))
+         (_b (run! (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                        "tests/stdlib/checked/net/data_uri_checked_test.aln" "--bin" bin) "" 60))
+         (out (run! (list bin "--gc-size" "65536" "--call" "oracle-batch" "--file-arg" path) "" 180)))
+    (if (equal (s/trim out) "50000") (progn (print "[PASS] data_uri_checked Python oracle: 50000 trials") 50000)
+      (error (cat "oracle count mismatch: " out)))))
+;; Native and Wasm loadable full-API caller sizes, never module-only check artifacts.
+(def- sizes ((alien str) (dir str) (targets (list str)) (opts (list str))) -> i64 (!io !fs !exec !fs-ro)
+  (cond ((null targets) 0)
+        ((null opts) (sizes alien dir (cdr targets) (list "-O2" "-Os")))
+        (t (let* ((target (car targets)) (opt (car opts)) (wasm (equal target "wasm32"))
+                  (src (sh/path-join dir "full-api-caller.aln"))
+                  (bin (sh/path-join dir (cat "full-api-" target opt (if wasm ".wasm" ".elf"))))
+                  (_w (write-file src (caller-source)))
+                  (_b (run! (append (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src
+                                         "--target" target)
+                                   (if wasm (list "--wasm-compact" "--wasm-no-tail-call" "--wasm-strip" "--out-obj" bin)
+                                     (list "--bin" bin))) "" 60))
+                  (n (run! (list (required-tool "stat") "-c" "%s" bin) "" 30))
+                  (_r (if (equal target "x86-64-linux")
+                        (let ((out (run! (list bin "--call" "main") "" 30)))
+                          (if (equal (s/trim out) "314") 0 (error (cat "full-API caller mismatch: " out)))) 0)))
+             (print (cat "[SIZE] data_uri_checked full-API " target " " opt " " (s/trim n) " B"))
+             (sizes alien dir targets (cdr opts))))))
+;; Driver uses the runner's isolated scratch directory and never edits the real library.
+(def xa-cli-main () -> i64 (!io !fs !exec !fs-ro)
+  (let* ((args (cdr (sys-argv))) (alien (at args 0)) (dir (at args 1))
+         (py (sh/which "python3"))
+         (src (read-file "lib/checked_net_mods/data_uri_checked.aln"))
+         (xs (mutation-sites src (list "FLAG-NONE" "FLAG-ALLOW-SCHEME-CASE" "FLAG-ALLOW-BASE64-CASE"
+                    "FLAG-ALLOW-NONCANON-B64" "FLAG-REQUIRE-MEDIATYPE" "FLAG-ALLOW-QUOTED-PARAM" "FLAG-ALLOW-B64-PCT"
+                    "lower" "alnum?" "token?" "uric?" "hex" "sextet") nil)))
+    (if (null py) (error "[SKIP] data_uri_checked Python oracle: python3 not found")
+      (progn
+        (run! (list (required-tool "mkdir") "-p" (sh/path-join dir "mutant-lib")) "" 30)
+        (oracle alien dir py)
+        (print "[INFO] 8 equivalent boundary mutations excluded by reachable-value reasoning")
+        (let ((n (run-mutants alien src dir xs 0)))
+          (if (fx< n 120) (error "fewer than 120 killed mutants")
+            (print (cat "[PASS] data_uri_checked mutation kills: " (str n) "/" (str n) " non-equivalent"))))
+        (sizes alien dir (list "x86-64-linux" "aarch64-linux" "wasm32") (list "-O2" "-Os"))
+        (print "DATA_URI_CHECKED_GATES_OK") 0))))
+
+;; Independent RFC reference using Python regex, urllib.parse and strict base64.
+(def- python-oracle-source () -> str
+  (cat
+    "import base64, binascii, random, re, sys, urllib.parse\n"
+    "T = rb\"[!#$%&'*+.^_`|~0-9A-Za-z-]+\"\n"
+    "TOKEN = re.compile(T)\n"
+    "QUOTED = re.compile(rb'\"(?:[\\x09\\x20-\\x21\\x23-\\x5b\\x5d-\\x7e]|\\\\[\\x09\\x20-\\x7e])*\"')\n"
+    "URIC = set(b\"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/?\")\n"
+    "ABC = b'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'\n"
+    "HEX = set(b'0123456789ABCDEFabcdef')\n"
+    "class Bad(Exception):\n"
+    "    def __init__(self, code, off): self.code, self.off = code, off\n"
+    "def fail(code, off): raise Bad(code, off)\n"
+    "def token_end(w, p):\n"
+    "    m = TOKEN.match(w, p)\n"
+    "    return m.end() if m else p\n"
+    "def escaped(w, p):\n"
+    "    if p+3 > len(w) or w[p+1] not in HEX or w[p+2] not in HEX: fail(-14,p)\n"
+    "    return int(w[p+1:p+3],16)\n"
+    "def reference(w, f):\n"
+    "    try:\n"
+    "        for p,c in enumerate(b'data:'):\n"
+    "            if p>=len(w) or (w[p] | 32 if f&1 and 65<=w[p]<=90 else w[p])!=c: fail(-2,p)\n"
+    "        p=5\n"
+    "        if p>=len(w): fail(-3,p)\n"
+    "        mt=b''\n"
+    "        if w[p] in b';,':\n"
+    "            if f&8: fail(-4,p)\n"
+    "        else:\n"
+    "            te=token_end(w,p)\n"
+    "            if te==p or te==len(w) or w[te]!=47: fail(-5,te)\n"
+    "            se=token_end(w,te+1)\n"
+    "            if se==te+1 or se<len(w) and w[se] not in b';,': fail(-6,se)\n"
+    "            mt=w[p:se].lower();p=se\n"
+    "        params=b'';b64=False\n"
+    "        while True:\n"
+    "            if p>=len(w): fail(-3,p)\n"
+    "            if w[p]==44: break\n"
+    "            if w[p]!=59: fail(-7,p)\n"
+    "            st=p;p+=1;ne=token_end(w,p)\n"
+    "            if ne==p: fail(-7,p)\n"
+    "            if ne<len(w) and w[ne]==61:\n"
+    "                v=ne+1\n"
+    "                if v==len(w): fail(-8,v)\n"
+    "                if w[v]==34:\n"
+    "                    if not f&16: fail(-8,v)\n"
+    "                    qm=QUOTED.match(w,v)\n"
+    "                    if not qm:\n"
+    "                        # Locate the first illegal quote byte, or truncation, independently.\n"
+    "                        k=v+1\n"
+    "                        while k<len(w):\n"
+    "                            c=w[k]\n"
+    "                            if c==92:\n"
+    "                                k+=1\n"
+    "                                if k==len(w): fail(-8,k)\n"
+    "                                c=w[k]\n"
+    "                                if c!=9 and not 32<=c<=126: fail(-8,k)\n"
+    "                            elif c!=9 and not 32<=c<=126: fail(-8,k)\n"
+    "                            k+=1\n"
+    "                        fail(-8,len(w))\n"
+    "                    ve=qm.end()\n"
+    "                else:\n"
+    "                    ve=token_end(w,v)\n"
+    "                    if ve==v: fail(-8,ve)\n"
+    "                if ve<len(w) and w[ve] not in b';,': fail(-8,ve)\n"
+    "                params+=w[st:ve];p=ve\n"
+    "            else:\n"
+    "                name=w[p:ne]\n"
+    "                if name==(name.lower() if f&2 else name) and name==b'base64' or f&2 and name.lower()==b'base64':\n"
+    "                    if ne==len(w): fail(-3,ne)\n"
+    "                    if w[ne]!=44: fail(-9,ne)\n"
+    "                    b64=True;p=ne;break\n"
+    "                if ne<len(w) and w[ne] not in b';,': fail(-7,ne)\n"
+    "                fail(-9,p)\n"
+    "        h=b'data:'+(mt or b'text/plain')+params+(b';base64' if b64 else b'')+b','\n"
+    "        dp=p+1;body=w[dp:]\n"
+    "        if not b64:\n"
+    "            k=dp;clean=bytearray()\n"
+    "            while k<len(w):\n"
+    "                if w[k]==37:\n"
+    "                    escaped(w,k);clean+=w[k:k+3].upper();k+=3\n"
+    "                elif w[k] in URIC: clean.append(w[k]);k+=1\n"
+    "                else: fail(-10,k)\n"
+    "            decoded=urllib.parse.unquote_to_bytes(body)\n"
+    "            return 0,len(w),decoded,h+clean\n"
+    "        # Tokenize percent escapes first, retaining exact source positions.\n"
+    "        chars=[];positions=[];k=dp\n"
+    "        while k<len(w):\n"
+    "            c=w[k];st=k\n"
+    "            if c==37:\n"
+    "                c=escaped(w,k)\n"
+    "                if not f&32: fail(-10,k)\n"
+    "                k+=3\n"
+    "                if c in b' \\t\\r\\n': continue\n"
+    "            else: k+=1\n"
+    "            # Detect earliest alphabet/padding errors with a regex on each prefix.\n"
+    "            if c!=61 and c not in ABC: fail(-10,st)\n"
+    "            if c==61:\n"
+    "                q=len(chars)%4\n"
+    "                if q<2 or chars.count(61)>=2: fail(-12,st)\n"
+    "                if 61 not in chars:\n"
+    "                    last=ABC.index(chars[-1]);mask=15 if q==2 else 3\n"
+    "                    if not f&4 and last&mask: fail(-13,positions[-1])\n"
+    "            elif 61 in chars: fail(-12,st)\n"
+    "            chars.append(c);positions.append(st)\n"
+    "        if len(chars)%4: fail(-11,len(w))\n"
+    "        compact=bytes(chars)\n"
+    "        decoded=base64.b64decode(compact,validate=True)\n"
+    "        return 0,len(w),decoded,h+base64.b64encode(decoded)\n"
+    "    except Bad as e: return e.code,e.off,b'',b''\n"
+    "    except binascii.Error as e: raise AssertionError((w,f,str(e)))\n"
+    "def corpus(count):\n"
+    "    rng=random.Random(23974648)\n"
+    "    for i in range(count):\n"
+    "        f=rng.randrange(64)\n"
+    "        plain=rng.randbytes(rng.randrange(65))\n"
+    "        scheme=rng.choice([b'data:',b'DATA:',b'Data:'])\n"
+    "        mt=rng.choice([b'',b'text/plain',b'TEXT/PLAIN',b'image/png',b'application/octet-stream',b'x!a/y+z'])\n"
+    "        params=rng.choice([b'',b';charset=utf-8',b';x=a;y=b',b';base64=yes',b';x=\"a,b;c\"',b';x=\"a\\\\\"b\"',b';x=\"\"'])\n"
+    "        b64=rng.randrange(2)==0\n"
+    "        if b64:\n"
+    "            indicator=rng.choice([b';base64',b';BASE64',b';Base64'])\n"
+    "            body=base64.b64encode(plain)\n"
+    "            if body.endswith(b'=') and rng.randrange(5)==0:\n"
+    "                j=len(body.rstrip(b'='))-1\n"
+    "                body=body[:j]+bytes([ABC[ABC.index(body[j])|1]])+body[j+1:]\n"
+    "            if rng.randrange(3)==0:\n"
+    "                body=b''.join((b'%%%02x'%c if rng.randrange(3)==0 else bytes([c])) for c in body)\n"
+    "                if rng.randrange(2): body=b'%20'+body+b'%0a'\n"
+    "        else:\n"
+    "            indicator=b''\n"
+    "            body=b''.join((bytes([c]) if c in URIC and rng.randrange(2) else b'%%%02x'%c) for c in plain)\n"
+    "        w=scheme+mt+params+indicator+b','+body\n"
+    "        if rng.randrange(3)==0:\n"
+    "            action=rng.randrange(4);j=rng.randrange(len(w)+1)\n"
+    "            if action==0 and j<len(w): w=w[:j]+bytes([rng.randrange(256)])+w[j+1:]\n"
+    "            elif action==1: w=w[:j]\n"
+    "            elif action==2: w=w[:j]+rng.choice([b'%',b'=',b';',b'\\x00',b'#',b','])+w[j:]\n"
+    "            else: w=w.replace(b',',b'',1)\n"
+    "        rc,off,decoded,canonical=reference(w,f)\n"
+    "        fields=[w.hex(),str(f),str(rc),str(off),decoded.hex(),canonical.hex()]\n"
+    "        yield '('+' '.join('\"'+v+'\"' for v in fields)+')'\n"
+    "count=int(sys.argv[1])\n"
+    "print('(')\n"
+    "for row in corpus(count): print(row)\n"
+    "print(')')\n"
+  ))

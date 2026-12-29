@@ -1,0 +1,341 @@
+;;; RFC 2397 checked codec regression, exhaustive byte classes, and full-API probes.
+;;; Pure --caps none. The effectful oracle/mutant driver is run_data_uri_checked.aln.
+(import data_uri_checked :as du)
+
+;; Fail with an exact numeric mismatch, allocating only on test failure.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name ": got " (str got) " expected " (str want)))))
+;; Fail with a named boolean assertion.
+(def- ok! ((name str) (p bool)) -> i64 (if p 0 (error name)))
+;; Copy a string into caller bytes behind non-NUL canaries at both ends.
+(def- copy ((s str) (i i64) (p i64) (d !u8-vec)) -> !u8-vec
+  (if (fx>= i (len s)) d (copy s (fx+ i 1) p (u8-vec-set d (fx+ p i) (byte s i)))))
+;; Build a span with optional prefix and a mandatory 0xFF suffix.
+(def- bytes ((s str) (p i64)) -> u8-vec
+  (copy s 0 p (u8-vec-make (fx+ (fx+ p (len s)) 2) 255)))
+;; Compare byte vectors over fixed spans, without allocation.
+(def- same? ((a &u8-vec) (p i64) (b &u8-vec) (q i64) (n i64)) -> bool
+  (if (fx= n 0) t (and (fx= (u8-vec-ref a p) (u8-vec-ref b q))
+                           (same? a (fx+ p 1) b (fx+ q 1) (fx- n 1)))))
+;; Check a whole range retains its caller's canary.
+(def- canary? ((d &u8-vec) (p i64) (e i64)) -> bool
+  (if (fx>= p e) t (and (fx= (u8-vec-ref d p) 173) (canary? d (fx+ p 1) e))))
+;; All metadata after rc/offset must have been cleared on errors; tail untouched.
+(def- error-slots ((m &i64-vec) (i i64)) -> i64
+  (if (fx>= i 14) (eq! "tail preserved" (i64-vec-ref m 14) 777)
+    (progn (eq! "stale error slot" (i64-vec-ref m i) -1) (error-slots m (fx+ i 1)))))
+;; Exercise each error through every checked API and verify all-or-nothing stores.
+(def- bad-at ((s str) (f i64) (limit i64) (rc i64) (off i64) (p i64)) -> i64
+  (let* ((b (bytes s p)) (e (fx+ p (len s)))
+         ((m !i64-vec) (du/data-uri-validate-into b p e f limit (i64-vec-make 15 777))))
+    (progn
+      (eq! (cat "bad rc " s) (du/data-uri-meta-rc m) rc)
+      (eq! "absolute off" (du/data-uri-meta-err-off m) (if (fx< off 0) off (fx+ p off)))
+      (error-slots m 2)
+      (eq! "wrapper rc" (du/data-uri-validate b p e f limit) rc)
+      (ok! "bad valid?" (not (du/data-uri-valid? b p e f limit)))
+      (eq! "bad decode check" (du/data-uri-decode-check b p e f limit 1 99) rc)
+      (eq! "bad canonical size" (du/data-uri-canonical-size b p e f limit) rc)
+      (let (((d !u8-vec) (du/data-uri-decode-into b p e f limit (u8-vec-make 99 173) 1)))
+        (ok! "bad decoder touched dst" (canary? d 0 99)))
+      (let (((d !u8-vec) (du/data-uri-emit-canonical-into b p e f limit (u8-vec-make 99 173) 1)))
+        (ok! "bad emitter touched dst" (canary? d 0 99)))
+      0)))
+;; Both zero and nonzero start, with sentinels outside the requested span.
+(def- bad ((s str) (f i64) (limit i64) (rc i64) (off i64)) -> i64
+  (progn (bad-at s f limit rc off 0) (bad-at s f limit rc off 3) 0))
+;; Every public error, same-byte precedence and multiple-error precedence.
+(def- errors () -> i64
+  (progn
+    (bad "data:," 64 100 -1 -1)
+    (bad "Data:," 0 100 -2 0)
+    (bad "datX:," 0 100 -2 3)
+    (bad "data" 0 100 -2 4)
+    (bad "data:text/plain" 0 100 -3 15)
+    (bad "data:," 8 100 -4 5)
+    (bad "data:x," 0 100 -5 6)
+    (bad "data:x/," 0 100 -6 7)
+    (bad "data:;=a," 0 100 -7 6)
+    (bad "data:;a=," 0 100 -8 8)
+    (bad "data:;bogus," 0 100 -9 6)
+    (bad "data:,[" 0 100 -10 6)
+    (bad "data:;base64,A" 0 100 -11 14)
+    (bad "data:;base64,=AAA" 0 100 -12 13)
+    (bad "data:;base64,AB==" 0 100 -13 14)
+    (bad "data:,%g0" 0 100 -14 6)
+    (bad "data:," 0 5 -1 -1)
+    (bad "data:," -1 100 -1 -1)
+    (bad "data:," 0 -1 -1 -1)
+    (bad "data:/x," 0 100 -5 5)
+    (bad "data:x/y/z," 0 100 -6 8)
+    (bad "data:;a b=v," 0 100 -7 7)
+    (bad "data:;a=\"v\"," 0 100 -8 8)
+    (bad "data:;a=\"v\"x," 16 100 -8 11)
+    (bad "data:;a=\"v" 16 100 -8 10)
+    (bad "data:;a=\"\\" 16 100 -8 10)
+    (bad (cat "data:;a=\"" (octet 1) "\",") 16 100 -8 9)
+    (bad "data:;base64;x=y,AQ==" 0 100 -9 12)
+    (bad "data:;BASE64,AQ==" 0 100 -9 6)
+    (bad "data:;base64" 0 100 -3 12)
+    (bad "data:;base64,AQ=Z" 0 100 -12 16)
+    (bad "data:;base64,AQ===" 0 100 -12 17)
+    (bad "data:;base64,AQ==AAAA" 0 100 -12 17)
+    (bad "data:;base64,AQ=" 0 100 -11 16)
+    (bad "data:;base64,AQ-_" 0 100 -10 15)
+    (bad "data:;base64,%41Q==" 0 100 -10 13)
+    (bad "data:;base64,%ZZ" 0 100 -14 13)
+    (bad "data:;base64,%20AQ== " 32 100 -10 20)
+    (bad "data:;base64,%41%42==" 32 100 -13 16)
+    (bad "data:,%" 0 100 -14 6)
+    (bad "data:,%0" 0 100 -14 6)
+    (bad "data:, %zz" 0 100 -10 6)
+    (bad "data:,%zz " 0 100 -14 6)
+    (bad "data:;base64,AB==!" 0 100 -13 14)
+    0))
+;; Validate/decode/canonicalize exact outputs at both offsets with exact-fit buffers.
+(def- good-at ((wire str) (f i64) (plain str) (canonical str) (p i64)) -> i64
+  (let* ((b (bytes wire p)) (e (fx+ p (len wire))) (want (bytes plain 0)) (cw (bytes canonical 0))
+         ((m !i64-vec) (du/data-uri-validate-into b p e f (len wire) (i64-vec-make 15 777))))
+    (progn
+      (eq! "good rc" (du/data-uri-meta-rc m) 0)
+      (eq! "good end" (du/data-uri-meta-err-off m) e)
+      (eq! "decoded length" (du/data-uri-meta-decoded-len m) (len plain))
+      (eq! "policy mask" (du/data-uri-meta-flags-seen m) f)
+      (eq! "header off" (du/data-uri-meta-meta-off m) (fx+ p 5))
+      (eq! "good tail" (i64-vec-ref m 14) 777)
+      (ok! "valid wrapper" (du/data-uri-valid? b p e f (len wire)))
+      (eq! "decode exact" (du/data-uri-decode-check b p e f (len wire) 1 (fx+ 1 (len plain))) (len plain))
+      (let (((d !u8-vec) (du/data-uri-decode-into b p e f (len wire) (u8-vec-make (fx+ 1 (len plain)) 173) 1)))
+        (progn (ok! "decode bytes" (same? d 1 want 0 (len plain))) (ok! "decode prefix" (canary? d 0 1))))
+      (eq! "canonical size" (du/data-uri-canonical-size b p e f (len wire)) (len canonical))
+      (let (((d !u8-vec) (du/data-uri-emit-canonical-into b p e f (len wire) (u8-vec-make (fx+ 1 (len canonical)) 173) 1)))
+        (progn (ok! "canonical bytes" (same? d 1 cw 0 (len canonical)))
+               (ok! "canonical prefix" (canary? d 0 1))
+               (eq! "canonical roundtrip" (du/data-uri-validate d 1 (u8-vec-len d) (fxand f 16) 10000) 0)))
+      0)))
+;; Successful wire examples at start 0 and 3.
+(def- good ((wire str) (f i64) (plain str) (canonical str)) -> i64
+  (progn (good-at wire f plain canonical 0) (good-at wire f plain canonical 3) 0))
+;; Media defaults, token parameters, quoted delimiters, flags and padding.
+(def- examples () -> i64
+  (progn
+    (good "data:," 0 "" "data:text/plain,")
+    (good "data:,hello" 0 "hello" "data:text/plain,hello")
+    (good "data:;charset=utf-8,hello" 0 "hello" "data:text/plain;charset=utf-8,hello")
+    (good "data:;base64,SGVsbG8=" 0 "Hello" "data:text/plain;base64,SGVsbG8=")
+    (good "DATA:TEXT/PLAIN;A=b;BASE64,SGVsbG8=" 3 "Hello" "data:text/plain;A=b;base64,SGVsbG8=")
+    (good "data:Text/Plain,Hi%2f" 8 "Hi/" "data:text/plain,Hi%2F")
+    (good "data:AZ/az," 0 "" "data:az/az,")
+    (good "data:;base64," 0 "" "data:text/plain;base64,")
+    (good "data:;base64,AA==" 0 (octet 0) "data:text/plain;base64,AA==")
+    (good "data:;base64,AAA=" 0 (cat (octet 0) (octet 0)) "data:text/plain;base64,AAA=")
+    (good "data:;base64,AAAA" 0 (cat (octet 0) (octet 0) (octet 0)) "data:text/plain;base64,AAAA")
+    (good "data:;base64,AB==" 4 (octet 0) "data:text/plain;base64,AA==")
+    (good "data:;base64,AAB=" 4 (cat (octet 0) (octet 0)) "data:text/plain;base64,AAA=")
+    (good "data:;base64,%20S%47VsbG8%3d%0a" 32 "Hello" "data:text/plain;base64,SGVsbG8=")
+    (good "data:;base64,%41%42%3d%3d" 36 (octet 0) "data:text/plain;base64,AA==")
+    (good "data:;x=\"a,b;c\\\"d\",ok" 16 "ok" "data:text/plain;x=\"a,b;c\\\"d\",ok")
+    (good "data:;x=\"\",ok" 16 "ok" "data:text/plain;x=\"\",ok")
+    (good "data:;base64=yes,raw" 0 "raw" "data:text/plain;base64=yes,raw")
+    (good "data:a/b;x=v;x=w,+/?:@!$&'()*;,=" 0 "+/?:@!$&'()*;,=" "data:a/b;x=v;x=w,+/?:@!$&'()*;,=")
+    0))
+;; Every metadata accessor equals its specified slot, preventing dead API coverage.
+(def- accessors ((m &i64-vec)) -> i64
+  (progn
+    (eq! "slot1" (du/data-uri-meta-err-off m) (i64-vec-ref m 1))
+    (eq! "slot2" (du/data-uri-meta-type-off m) (i64-vec-ref m 2))
+    (eq! "slot3" (du/data-uri-meta-type-len m) (i64-vec-ref m 3))
+    (eq! "slot4" (du/data-uri-meta-sub-off m) (i64-vec-ref m 4))
+    (eq! "slot5" (du/data-uri-meta-sub-len m) (i64-vec-ref m 5))
+    (eq! "slot6" (du/data-uri-meta-param-count m) (i64-vec-ref m 6))
+    (eq! "slot7" (du/data-uri-meta-is-base64 m) (i64-vec-ref m 7))
+    (eq! "slot8" (du/data-uri-meta-data-off m) (i64-vec-ref m 8))
+    (eq! "slot9" (du/data-uri-meta-data-len m) (i64-vec-ref m 9))
+    (eq! "slot10" (du/data-uri-meta-decoded-len m) (i64-vec-ref m 10))
+    (eq! "slot11" (du/data-uri-meta-flags-seen m) (i64-vec-ref m 11))
+    (eq! "slot12" (du/data-uri-meta-meta-off m) (i64-vec-ref m 12))
+    (eq! "slot13" (du/data-uri-meta-meta-len m) (i64-vec-ref m 13)) 0))
+;; Assert all 14 slots have their exact specified meanings.
+(def- meta-values ((m &i64-vec) (xs (list i64)) (i i64)) -> i64
+  (if (null xs) 0 (progn (eq! "meta value" (i64-vec-ref m i) (car xs)) (meta-values m (cdr xs) (fx+ i 1)))))
+;; Check all short-vector slots without constructing an expected list.
+(def- short-values ((m &i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len m)) 0 (progn (eq! "short untouched" (i64-vec-ref m i) 777) (short-values m (fx+ i 1)))))
+;; Short metadata must remain entirely untouched.
+(def- short-meta ((n i64)) -> i64
+  (if (fx>= n 14) 0
+    (let* ((b (bytes "data:,x" 0))
+           ((m !i64-vec) (du/data-uri-validate-into b 0 7 0 99 (i64-vec-make n 777))))
+      (progn (eq! "short meta rc" (du/data-uri-meta-rc m) -1)
+             (short-values m 0) (short-meta (fx+ n 1))))))
+;; Metadata reuse plus invalid/extreme arguments before scanning.
+(def- metadata () -> i64
+  (let* ((b (bytes "data:TEXT/PLAIN;x=y;base64,QQ==" 3))
+         ((m !i64-vec) (du/data-uri-validate-into b 3 34 0 99 (i64-vec-make 15 777))))
+    (progn
+      (meta-values m (list 0 34 8 4 13 5 1 1 30 4 1 0 8 21) 0)
+      (accessors m)
+      (short-meta 0)
+      (eq! "rc positive" (du/data-uri-meta-rc (i64-vec-make 14 1)) -1)
+      (eq! "rc too negative" (du/data-uri-meta-rc (i64-vec-make 14 -15)) -1)
+      (eq! "rc bignum" (du/data-uri-meta-rc (i64-vec-make 14 1152921504606846976)) -1)
+      (let (((m1 !i64-vec) (du/data-uri-validate-into b -1152921504606846976 32 0 99 m)))
+        (progn (eq! "extreme start" (du/data-uri-meta-rc m1) -1) (error-slots m1 2)))
+      (eq! "end too big" (du/data-uri-validate b 0 1000 0 1000) -1)
+      (eq! "reverse bounds" (du/data-uri-validate b 5 4 0 99) -1)
+      (eq! "max fixnum cap" (du/data-uri-validate b 3 34 0 1152921504606846975) 0)
+      0)))
+;; Destination index checks must beat malformed source; both codecs preserve dst.
+(def- destination ((wp i64) (dlen i64)) -> i64
+  (let* ((b (bytes "bad" 0)) ((m !i64-vec) (du/data-uri-meta-new)))
+    (progn
+      (eq! "wp before scan" (du/data-uri-decode-check b 0 3 0 99 wp dlen) -1)
+      (let (((d !u8-vec) (du/data-uri-decode-into b 0 3 0 99 (u8-vec-make dlen 173) wp)))
+        (progn (ok! "decode wp untouched" (canary? d 0 dlen))))
+      (let (((d !u8-vec) (du/data-uri-emit-canonical-into b 0 3 0 99 (u8-vec-make dlen 173) wp)))
+        (progn (ok! "emit wp untouched" (canary? d 0 dlen))))
+      0)))
+;; One-byte-short destinations and zero-sized decoded payloads at wp=dlen.
+(def- room () -> i64
+  (let* ((b (bytes "data:,AB" 0)) ((m !i64-vec) (du/data-uri-meta-new)))
+    (progn
+      (destination -1 8) (destination 9 8) (destination -1152921504606846976 8)
+      (eq! "negative dlen" (du/data-uri-decode-check b 0 8 0 99 0 -1) -1)
+      (eq! "room-1 check" (du/data-uri-decode-check b 0 8 0 99 1 2) -1)
+      (let (((d !u8-vec) (du/data-uri-decode-into b 0 8 0 99 (u8-vec-make 2 173) 1)))
+        (progn (ok! "room-1 decode" (canary? d 0 2))))
+      (let (((d !u8-vec) (du/data-uri-emit-canonical-into b 0 8 0 99 (u8-vec-make 17 173) 0)))
+        (progn (ok! "room-1 emit" (canary? d 0 17))))
+      (let ((b64 (bytes "data:;base64,SGVsbG8=" 0)))
+        (progn
+          (eq! "b64 room-1 check" (du/data-uri-decode-check b64 0 21 0 99 1 5) -1)
+          (let (((d !u8-vec) (du/data-uri-decode-into b64 0 21 0 99 (u8-vec-make 5 173) 1)))
+            (ok! "b64 room-1 decode" (canary? d 0 5)))
+          (let (((d !u8-vec) (du/data-uri-emit-canonical-into b64 0 21 0 99 (u8-vec-make 30 173) 0)))
+            (ok! "b64 room-1 emit" (canary? d 0 30)))))
+      (eq! "empty at dlen" (du/data-uri-decode-check (bytes "data:," 0) 0 6 0 99 8 8) 0)
+      0)))
+;; Independent literal sets for exhaustive RFC character classifications.
+(def- member? ((c i64) (s str) (i i64)) -> bool
+  (and (fx< i (len s)) (or (fx= c (byte s i)) (member? c s (fx+ i 1)))))
+;; Create one-byte strings, including arbitrary octets, for character sweeps.
+(def- octet ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+;; Exhaust every raw payload byte and type/parameter token byte.
+(def- classes ((c i64)) -> i64
+  (if (fx> c 255)
+    0
+    (let* ((x (octet c))
+           (alpha (member? c "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" 0))
+           (uric (or alpha (member? c "-._~!$&'()*+,;=:@/?" 0)))
+           (token (or alpha (member? c "!#$%&'*+-.^_`|~" 0)))
+           (wire (cat "data:," x))
+           (typewire (cat "data:a" x "/b,"))
+           (paramwire (cat "data:;a" x "=v,")))
+      (progn
+        (eq! "raw class"
+          (du/data-uri-validate (bytes wire 0) 0 (len wire) 0 99)
+          (cond
+            (uric 0)
+            ((fx= c 37) -14)
+            (t -10)))
+        (if token
+          (progn (eq! "type token" (du/data-uri-validate (bytes typewire 0) 0 (len typewire) 0 99) 0)
+                 (eq! "param token" (du/data-uri-validate (bytes paramwire 0) 0 (len paramwire) 0 99) 0))
+          (progn (ok! "invalid type token" (fx< (du/data-uri-validate (bytes typewire 0) 0 (len typewire) 0 99) 0))
+                 (ok! "invalid param token" (fx< (du/data-uri-validate (bytes paramwire 0) 0 (len paramwire) 0 99) 0))))
+        (let ((bs (cat "data:;base64,AAA" x)))
+          (eq! "Base64 byte class"
+            (du/data-uri-validate (bytes bs 0) 0 (len bs) 0 99)
+            (cond
+              ((or alpha (fx= c 43) (fx= c 47) (fx= c 61)) 0)
+              ((fx= c 37) -14)
+              (t -10))))
+        (classes (fx+ c 1))))))
+;; Uppercase hex nibble, used independently by the percent sweep.
+(def- hx ((n i64)) -> i64 (byte "0123456789ABCDEF" n))
+;; Exhaust all %00..%FF values with exact decoded-byte and canonical checks.
+(def- percent-values ((c i64)) -> i64
+  (if (fx> c 255) 0
+    (let ((s (cat "data:,%" (octet (hx (fxshr c 4))) (octet (hx (fxand c 15))))))
+      (progn (good s 0 (octet c) (cat "data:text/plain," (sub s 6 9))) (percent-values (fx+ c 1))))))
+;; Exhaust both hex positions over all octets, validating percent precedence.
+(def- percent-digits ((c i64)) -> i64
+  (if (fx> c 255) 0
+    (let* ((x (octet c)) (hex (member? c "0123456789ABCDEFabcdef" 0))
+           (a (cat "data:,%" x "0")) (b (cat "data:,%0" x)))
+      (progn
+        (eq! "pct high" (du/data-uri-validate (bytes a 0) 0 9 0 99) (if hex 0 -14))
+        (eq! "pct low" (du/data-uri-validate (bytes b 0) 0 9 0 99) (if hex 0 -14))
+        (percent-digits (fx+ c 1))))))
+;; Exhaust all sextets at both possible final data positions, including relaxed mode.
+(def- padding-bits ((c i64)) -> i64
+  (if (fx>= c 64) 0
+    (let* ((x (octet (byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" c)))
+           (a (cat "data:;base64,A" x "==")) (b (cat "data:;base64,AA" x "=")))
+      (progn
+        (eq! "2 pad bits" (du/data-uri-validate (bytes a 0) 0 17 0 99) (if (fx= (fxand c 15) 0) 0 -13))
+        (eq! "1 pad bits" (du/data-uri-validate (bytes b 0) 0 17 0 99) (if (fx= (fxand c 3) 0) 0 -13))
+        (eq! "relaxed 2 pad" (du/data-uri-validate (bytes a 0) 0 17 4 99) 0)
+        (eq! "relaxed 1 pad" (du/data-uri-validate (bytes b 0) 0 17 4 99) 0)
+        (good (cat "data:;base64,AAA" x) 0 (cat (octet 0) (octet 0) (octet c))
+              (cat "data:text/plain;base64,AAA" x))
+        (good a 4 (octet (fxshr c 4))
+              (cat "data:text/plain;base64,A" (octet (byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (fxand c 48))) "=="))
+        (good b 4 (cat (octet 0) (octet (fxshr c 2)))
+              (cat "data:text/plain;base64,AA" (octet (byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (fxand c 60))) "="))
+        (padding-bits (fx+ c 1))))))
+;; Exercise all zero-alloc public APIs repeatedly over BOTH formats and failure paths.
+(def- hot ((a &u8-vec) (b &u8-vec) (n i64) (m !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) 0
+    (let* (((m0 !i64-vec) (du/data-uri-validate-into a -1152921504606846976 12 0 99 m))
+           (_a (eq! "hot negative start" (du/data-uri-meta-rc m0) -1))
+           (_b (eq! "hot bad wp" (du/data-uri-decode-check a 0 12 0 99 -1 99) -1))
+           (_c (eq! "hot raw check" (du/data-uri-decode-check a 0 12 0 99 0 99) 4))
+           (_d (eq! "hot raw size" (du/data-uri-canonical-size a 0 12 0 99) 22))
+           ((m1 !i64-vec) (du/data-uri-validate-into a 0 12 0 99 m0))
+           (_e (accessors m1))
+           ((d0 !u8-vec) (du/data-uri-decode-into a 0 12 0 99 d 0))
+           ((d1 !u8-vec) (du/data-uri-emit-canonical-into a 0 12 0 99 d0 0))
+           (_f (eq! "hot b64 check" (du/data-uri-decode-check b 0 21 0 99 0 99) 5))
+           (_g (eq! "hot b64 size" (du/data-uri-canonical-size b 0 21 0 99) 31))
+           ((d2 !u8-vec) (du/data-uri-decode-into b 0 21 0 99 d1 0))
+           ((d3 !u8-vec) (du/data-uri-emit-canonical-into b 0 21 0 99 d2 0))
+           (_h (eq! "hot status" (du/data-uri-meta-rc m1) 0)))
+      (hot a b (fx- n 1) m1 d3))))
+;; Same setup allocations regardless of iteration count; runner compares ALLOC_BYTES.
+(def gc-probe ((n i64)) -> i64
+  (hot (bytes "data:,A%00BC" 0) (bytes "data:;base64,SGVsbG8=" 0) n (du/data-uri-meta-new) (u8-vec-make 99 173)))
+;; Warm allocation baseline.
+(def gc-probe-1 () -> i64 (gc-probe 1))
+;; 2,000 iterations over exactly the same buffers.
+(def gc-probe-2000 () -> i64 (gc-probe 2000))
+;; Strict pure suite marker, including flags and full API callers.
+(def main () -> str
+  (progn
+    (eq! "flag0" (du/FLAG-NONE) 0) (eq! "flag1" (du/FLAG-ALLOW-SCHEME-CASE) 1)
+    (eq! "flag2" (du/FLAG-ALLOW-BASE64-CASE) 2) (eq! "flag4" (du/FLAG-ALLOW-NONCANON-B64) 4)
+    (eq! "flag8" (du/FLAG-REQUIRE-MEDIATYPE) 8) (eq! "flag16" (du/FLAG-ALLOW-QUOTED-PARAM) 16)
+    (eq! "flag32" (du/FLAG-ALLOW-B64-PCT) 32)
+    (errors) (examples) (metadata) (room) (classes 0) (percent-values 0) (percent-digits 0) (padding-bits 0)
+    (gc-probe 3)
+    "DATA_URI_CHECKED_OK ALL_TESTS_PASSED"))
+
+;; Decode hexadecimal corpus fields without importing any codecs.
+(def- hexval ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+;; Hex bytes builder for the independent Python oracle transport.
+(def- from-hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str out)
+    (from-hex-loop s (fx+ i 2)
+      (strbuf-push-byte! out (fxor (fxshl (hexval (byte s i)) 4) (hexval (byte s (fx+ i 1))))))))
+;; Convert a lowercase ASCII hex transport field to exact octets.
+(def- from-hex ((s str)) -> str (from-hex-loop s 0 (strbuf-new 0)))
+;; Each corpus row pins status, absolute error offset, decoded bytes and canonical wire.
+(def- oracle-row ((row (list str))) -> i64
+  (let* ((wire (from-hex (at row 0))) (f (int (at row 1))) (rc (int (at row 2))) (off (int (at row 3))))
+    (if (fx= rc 0) (good wire f (from-hex (at row 4)) (from-hex (at row 5)))
+      (bad wire f 100000 rc off))))
+;; Execute every independently generated row and count actual comparisons.
+(def- oracle-loop ((rows (list (list str))) (n i64)) -> i64
+  (if (null rows) n (progn (oracle-row (car rows)) (oracle-loop (cdr rows) (fx+ n 1)))))
+;; File-argument entry point: no external effects, exact count returned to the driver.
+(def oracle-batch ((corpus str)) -> i64 (oracle-loop (car (parse-lisp corpus)) 0))
