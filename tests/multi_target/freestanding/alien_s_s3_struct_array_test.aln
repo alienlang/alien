@@ -1310,6 +1310,78 @@
       (write-file psrc "(def f ((link-addr i64)) -> i64 (return (+ link-addr 1)))\n")
       (s8a-ok "s7 param named link-addr does not trigger extern-object error"
         (list alien "--target" "x86-64-none" "-O1" "--file" psrc "--out-obj" (cat d "/s7_pname.o") "--verify-ir")))
+    ;; P1: binding-position shadow -- `let`/`let*`/`let-mv`/`local-buf`/`slice-sub`/precise `field-slice` names like `link-addr` must not misread, genuine uses still fail closed; `extern-c` named `fn`/`lambda`/`field-slice` must scan args (RED on R1 -> GREEN on R2).
+    (let ((lsrc (cat d "/s7_link_bind.aln")) (lneg (cat d "/s7_link_neg.aln")) (esrc (cat d "/s7_link_extc.aln")))
+      (write-file lsrc "(def f ((x i64)) -> i64 (let ((link-addr i64 x)) (return link-addr)))\n")
+      (s8a-ok "s7 let named link-addr x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_lb_x.o") "--verify-ir"))
+      (s8a-ok "s7 let named link-addr a64 --verify-ir"
+        (list alien "--target" "aarch64-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_lb_a.o") "--verify-ir"))
+      (s8a-ok "s7 let named link-addr wasm32 --verify-ir"
+        (list alien "--target" "wasm32-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_lb_w.o") "--verify-ir"))
+      (write-file lsrc "(def f ((x i64)) -> i64 (let ((link-range i64 x)) (return link-range)))\n")
+      (s8a-ok "s7 let named link-range x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_lr_x.o") "--verify-ir"))
+      (write-file lsrc "(def f ((x i64)) -> i64 (let* ((link-addr i64 x)) (return link-addr)))\n")
+      (s8a-ok "s7 let* named link-addr x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_lstar_x.o") "--verify-ir"))
+      (write-file lsrc "(def- p ((x i64)) -> (values i64 i64) (return (values x x)))\n(def f ((x i64)) -> i64 (let-mv ((link-addr i64) (b i64)) (call-leaf p x) (return (+ link-addr b))))\n")
+      (s8a-ok "s7 let-mv named link-addr x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_lmv_x.o") "--verify-ir"))
+      (write-file lsrc "(def f ((x i64)) -> i64 (local-buf link-addr 32) (return x))\n")
+      (s8a-ok "s7 local-buf named link-addr x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_lbuf_x.o") "--verify-ir"))
+      (write-file lsrc "(def f ((s (slice u8))) -> i64 (slice-sub link-addr s 0 4) (return (len link-addr)))\n")
+      (s8a-ok "s7 slice-sub named link-addr x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_ssub_x.o") "--verify-ir"))
+      (write-file lsrc "(struct-layout Pkt (hdr u64) (pay (array u8 16)))\n(def f ((src (slice u8))) -> i64 (local-buf raw 32) (field-slice link-addr Pkt pay raw 0) (return (len link-addr)))\n")
+      (s8a-ok "s7 field-slice named link-addr x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lsrc "--out-obj" (cat d "/s7_fsl_x.o") "--verify-ir"))
+      (write-file esrc "(extern-c fn ((a u64)) -> u64 \"c_fn\")\n(def f () -> u64 (return (fn (- (link-addr e) (link-addr s)))))\n")
+      (s8a-ok "s7 extern-c fn of link-addr diff x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--allow-extern-c" "--allow-extern-object" "s:0:8:mut:linker,e:0:8:mut:linker" "--file" esrc "--out-obj" (cat d "/s7_ec_fn_x.o") "--verify-ir"))
+      (s8a-ok "s7 extern-c fn of link-addr diff a64 --verify-ir"
+        (list alien "--target" "aarch64-none" "-O1" "--allow-extern-c" "--allow-extern-object" "s:0:8:mut:linker,e:0:8:mut:linker" "--file" esrc "--out-obj" (cat d "/s7_ec_fn_a.o") "--verify-ir"))
+      (write-file esrc "(extern-c lambda ((a u64)) -> u64 \"c_lambda\")\n(def f () -> u64 (return (lambda (- (link-addr e) (link-addr s)))))\n")
+      (s8a-ok "s7 extern-c lambda of link-addr diff x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--allow-extern-c" "--allow-extern-object" "s:0:8:mut:linker,e:0:8:mut:linker" "--file" esrc "--out-obj" (cat d "/s7_ec_lam_x.o") "--verify-ir"))
+      (s8a-ok "s7 extern-c lambda of link-addr diff a64 --verify-ir"
+        (list alien "--target" "aarch64-none" "-O1" "--allow-extern-c" "--allow-extern-object" "s:0:8:mut:linker,e:0:8:mut:linker" "--file" esrc "--out-obj" (cat d "/s7_ec_lam_a.o") "--verify-ir"))
+      (write-file esrc "(extern-c field-slice ((a u64)) -> u64 \"c_fslice\")\n(def f () -> u64 (return (field-slice (- (link-addr e) (link-addr s)))))\n")
+      (s8a-ok "s7 extern-c field-slice of link-addr diff x64 --verify-ir"
+        (list alien "--target" "x86-64-none" "-O1" "--allow-extern-c" "--allow-extern-object" "s:0:8:mut:linker,e:0:8:mut:linker" "--file" esrc "--out-obj" (cat d "/s7_ec_fs_x.o") "--verify-ir"))
+      (s8a-ok "s7 extern-c field-slice of link-addr diff a64 --verify-ir"
+        (list alien "--target" "aarch64-none" "-O1" "--allow-extern-c" "--allow-extern-object" "s:0:8:mut:linker,e:0:8:mut:linker" "--file" esrc "--out-obj" (cat d "/s7_ec_fs_a.o") "--verify-ir"))
+      (write-file lneg "(def f ((x i64)) -> i64 (let ((tmp i64 (link-addr foo))) (return tmp)))\n")
+      (s8a-fail "s7 let value link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_let_v.o") "--verify-ir"))
+      (write-file lneg "(def f ((x i64)) -> i64 (let ((tmp i64 x)) (return (link-addr foo))))\n")
+      (s8a-fail "s7 let body link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_let_b.o") "--verify-ir"))
+      (write-file lneg "(def f ((x i64)) -> i64 (let* ((tmp i64 (link-addr foo))) (return tmp)))\n")
+      (s8a-fail "s7 let* value link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_lstar_v.o") "--verify-ir"))
+      (write-file lneg "(def f ((x i64)) -> i64 (let* ((tmp i64 x)) (return (link-addr foo))))\n")
+      (s8a-fail "s7 let* body link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_lstar_b.o") "--verify-ir"))
+      (write-file lneg "(def- p ((x i64)) -> (values i64 i64) (return (values x x)))\n(def f ((x i64)) -> i64 (let-mv ((a i64) (b i64)) (call-leaf p (link-addr foo)) (return (+ a b))))\n")
+      (s8a-fail "s7 let-mv rhs link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_lmv_r.o") "--verify-ir"))
+      (write-file lneg "(def- p ((x i64)) -> (values i64 i64) (return (values x x)))\n(def f ((x i64)) -> i64 (let-mv ((a i64) (b i64)) (call-leaf p x) (return (+ a (link-addr foo)))))\n")
+      (s8a-fail "s7 let-mv body link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_lmv_b.o") "--verify-ir"))
+      (write-file lneg "(def f ((x i64)) -> i64 (local-buf tmp (link-addr foo)) (return x))\n")
+      (s8a-fail "s7 local-buf size link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_lbuf.o") "--verify-ir"))
+      (write-file lneg "(def f ((s (slice u8))) -> i64 (slice-sub sub (link-addr foo) 0 4) (return 0))\n")
+      (s8a-fail "s7 slice-sub src link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_ssub.o") "--verify-ir"))
+      (write-file lneg "(struct-layout Pkt (hdr u64) (pay (array u8 16)))\n(def f ((src (slice u8))) -> i64 (local-buf raw 32) (field-slice dst Pkt pay (link-addr foo) 0) (return 0))\n")
+      (s8a-fail "s7 field-slice src link-addr foo still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_neg_fsl.o") "--verify-ir"))
+      (write-file lneg "(def f () -> i64 (return (link-addr foo)))\n")
+      (s8a-fail "s7 genuine link-addr still fails closed" "is not authorized"
+        (list alien "--target" "x86-64-none" "-O1" "--file" lneg "--out-obj" (cat d "/s7_ln.o") "--verify-ir")))
     ;; 4. `local-buf` + `field-slice` + `slice-memcpy!` live execution + `--verify-ir`!
     (let ((lsrc (cat d "/s7_lb_fs.aln")) (lo (cat d "/s7_lb_fs.o")))
       (write-file lsrc
