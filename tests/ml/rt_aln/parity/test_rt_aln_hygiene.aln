@@ -288,6 +288,50 @@
         '(".c" ".i" ".ii" ".cc" ".cp" ".cxx" ".cpp" ".c++" ".h" ".hh" ".hp" ".hxx" ".hpp" ".h++" ".tcc"
           ".m" ".mi" ".mm" ".mii" ".cl" ".clcpp" ".cu" ".cui" ".hip" ".s" ".sx" ".ll" ".bc") 0)))))
 
+;; The kernel host exemption is path scoped: another file in the same directory still fails.
+(def- check-third-shared ((root str) (rt str)) -> i64 (!fs !fs-ro !try)
+  (let* ((rel (cat rt "/submods/extra_kernel_link.aln")) (path (cat root "/" rel)))
+    (assert! (sh/mkdir-p (cat root "/" rt "/submods")) "mkdir for third-file fixture")
+    (write-file path "(def link (cc obj out) (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out))\n")
+    (expect-refused-with root "c-emitter" rel)
+    (sys-unlink path)
+    (write-file path "(def link (cc obj out) (list \"cc\" \"-shared\" obj \"-o\" out))\n")
+    (expect-refused-with root "c-emitter" rel)
+    (sys-unlink path)
+    (write-file path "(def link (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
+    (expect-refused-with root "c-emitter" rel)
+    (sys-unlink path)
+    3))
+
+;; The kernel host file accepts only its exact run-grouped call, once; every other link shape is refused.
+(def- check-kernel-rules ((root str) (rt str)) -> i64 (!fs !fs-ro !try)
+  (let* ((rel (cat rt "/submods/submods_kernel_load_host.aln"))
+         (path (cat root "/" rel))
+         (allowed "(def link (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
+         (negatives
+           (list
+             (list "c-emitter" rel "(def bad (cc obj out) (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out \"-pthread\"))\n")
+             (list "c-emitter" rel "(def bad (cc obj out) (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out))\n")
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-Wl,-z,nodelete\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj out) (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out . \"C source\"))\n")
+             (list "c-emitter" rel "(def bad (cc wrong out remaining rcf-l) (run-grouped (list cc \"-shared\" wrong \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
+             (list "c-emitter" rel "(def a (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n(def b (cc obj out remaining rcf-l) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (link-with (list \"b.o\") run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (append (cadr (list run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l)) (list \"b.o\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) #((run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l)))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) 60 rcf-l))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining out))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l (list \"b.o\")))\n")
+             (list "c-emitter" rel "(def bad (cc obj out remaining rcf-l link-with run-grouped) (list (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l) #(1 2) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l)))\n")
+             (list "c-emitter" rel "(def ok (cc obj out remaining rcf-l link-with run-grouped) (run-grouped (list cc \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out) remaining rcf-l))\n(def bad () \"clang -c x.c\")\n")
+             (list "c-emitter" rel "(def bad (obj out) (list \"gcc\" \"-shared\" obj \"-pthread\" \"-lm\" \"-ldl\" \"-o\" out))\n")
+             (list "c-emitter" rel "(def bad () \"clang -c x.c\")\n"))))
+    (assert! (sh/mkdir-p (cat root "/" rt "/submods")) "mkdir for kernel host fixture")
+    (write-file path allowed)
+    (expect-clean root 9)
+    (sys-unlink path)
+    (check-fixtures root negatives 0)))
+
 ;; Keep test oracles outside the production scan; resolve a two-hop .als wrapper in the fixture lib.
 (def- run-fixtures ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((rt "ext/ml/rt_aln") (tests "tests/ml/rt_aln")
@@ -318,9 +362,11 @@
     (check-unreadable root deep)
     (check-symlink root rt)
     (let ((nb (check-builder-rules root rt))
-          (n (check-fixtures root (make-fixtures deep test-deep) 0)))
+          (n (check-fixtures root (make-fixtures deep test-deep) 0))
+          (kernel (check-kernel-rules root rt))
+          (third (check-third-shared root rt)))
       (expect-clean root 8)
-      (fx+ nb n))))
+      (fx+ nb (fx+ n (fx+ kernel third))))))
 
 ;; Run isolated fixtures first, then audit the live tree so fixtures always prove.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
