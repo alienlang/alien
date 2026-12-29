@@ -7,6 +7,8 @@
 ;;;   5. Raft §6 overlapping uncommitted config-change rejection (single-server safety).
 ;;;   6. Dynamic AddVoter (4th & 5th voters) catching up via InstallSnapshot + dynamic quorum verification.
 ;;;   7. Dynamic RemoveVoter of active leader -> clean step-down, new leader election, continued commits.
+;;; This checks the calls and the recovery from the files, not that the data survives a power failure: nothing here turns
+;;; the machine off, and the files are in memory when there is room for them.
 
 (import acr_raft :as raft)
 (import acr_raft_store :as rs)
@@ -614,6 +616,25 @@
     ((raft/raft-kv-put c (cat pfx (str i)) val 20000) (put-val-n c pfx (fx+ i 1) n val))
     (t nil)))
 
+;; Take the memory for the first n bytes of the file path, without a change of its size. flags are those of fd-open.
+;; Gives 0 or the negative errno.
+(def- take-pages ((path str) (flags i64) (n i64)) -> i64 !fs
+  (let ((fd (fd-open path flags 420)))
+    (if (fx< fd 0) fd (let ((e (fd-fallocate-keep-size fd 0 n))) (fd-close fd) e))))
+
+;; True for the two errors that say that there is no room: ENOSPC and EDQUOT.
+(def- no-room-p ((e i64)) -> bool (or (fx= e -28) (fx= e -122)))
+
+;; How the message of reserve begins when there is no room.
+(def- no-room () -> str "FAIL no room: ")
+
+;; Take the memory for the next n bytes of the log wal, so that no write of these can find too little room. If they fail
+;; after this, it is for another reason. When there is no room now, the message says so, and run-all starts again on disk.
+;; Any other error is a failure of its own. On disk there is nothing to take.
+(def- reserve ((wal str) (n i64)) -> bool (!io !fs)
+  (let ((e (if (string-eq-at wal 0 "/dev/shm/") (take-pages wal 1 n) 0)))
+    (or (fx= e 0) (error (cat (if (no-room-p e) (no-room) "FAIL reserve: ") wal " errno " (str (fx- 0 e)))))))
+
 ;; Verify R3-2 (exact forged-frame boundary tear fails to brick recovery thanks to chained CRC)
 ;; and R3-1 (scaled recovery scan catches B1 >4 MiB value flip and B2 >32 MiB suffix flip, and
 ;; fails closed with Err on scan budget exhaustion).
@@ -645,6 +666,7 @@
   (let* ((b1dir (fresh-dir base-dir "/r3_b1"))
          (c (raft/raft-start-persistent 1 b1dir)))
     (check "r3-b1 leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (reserve (cat (rs/raft-store-node-dir b1dir 0) "/wal.bin") 6000000)
     (check "r3-b1 put 5MiB" (raft/raft-kv-put c "big" (repeat-str "x" 5000000 "") 20000))
     (check "r3-b1 put 6 small" (put-val-n c "s" 0 6 "small"))
     (check "r3-b1 stop" (raft/raft-cluster-stop c))
@@ -665,6 +687,9 @@
          (c (raft/raft-start-persistent 1 b2dir)))
     (check "r3-b2 leader" (fx>= (raft/raft-await-leader c 3000) 0))
     (check "r3-b2 put early" (raft/raft-kv-put c "a" "b" 3000))
+    ;; These 36 MB go where take-room has kept 44 MB. The empty file still tells other runs to wait.
+    (write-file (cat base-dir "/room") "")
+    (reserve (cat (rs/raft-store-node-dir b2dir 0) "/wal.bin") 40000000)
     (check "r3-b2 put 9x4MiB" (put-val-n c "m" 0 9 (repeat-str "y" 4000000 "")))
     (check "r3-b2 stop" (raft/raft-cluster-stop c))
     (let* ((ndir (rs/raft-store-node-dir b2dir 0))
@@ -678,7 +703,7 @@
       (write-wal wpath (cat (sub raw 0 victim) (bytes-byte 255) (sub raw (fx+ victim 1) orig-len)))
       (expect-recover-err ndir "FAIL r3-b2 >32MiB suffix length flip silently truncated!")
       (check "r3-b2 wal not truncated" (fx= (len (read-file wpath)) orig-len)))
-    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" b2dir) ""))))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" b2dir (cat base-dir "/room")) ""))))
   ;; R3-1 budget fail-closed: dense plausible fake headers exhausting CRC budget must return Err.
   (let* ((hdr16 (cat (enc-u32 32768) (enc-u32 0) (bytes-byte 2) (enc-u32 1) "\x00\x00\x00"))
          (blob (cat "RWL2" (enc-u32 2) (enc-u32 99999999) (enc-u32 0)
@@ -930,10 +955,68 @@
       (check "wal recovery rejects unknown command tag" ok-rej))
     t))
 
-;; Run every case in a directory of its own.
+;; Make a directory in /dev/shm and take 44 MB there, more than the largest case writes, or return nil without that room.
+;; Runs take turns: the file "room" stays until test-r3-wal-chain-and-scale is done with it, about two seconds later, and a
+;; run waits up to 10 s until no other has one. The lock makes looking and taking one step. Later cases need under 1 MB.
+;; What a run left behind goes after ten minutes if its process, whose number is in the name, is gone.
+;; Why not /tmp: the checks give a commit about 3 s and an election less, but every commit waits for two or more syncs. On
+;; a disk that others use too, a single sync can take over a second. In memory, the same calls check the same files.
+(def- take-room () -> (? str) (!io !fs !exec)
+  (let* ((r (sys-exec (list "/bin/sh" "-c"
+                        (cat "d=/dev/shm/alien_w11e_raft_${PPID}_$1; [ -w /dev/shm ] && mkdir \"$d\" || exit 1; printf %s \"$d\"; "
+                             "exec 9</dev/shm && flock -w 10 9 || exit 1; n=0; "
+                             "for f in $(find /dev/shm -maxdepth 1 -name 'alien_w11e_raft_*' -mmin +10); do "
+                             "p=${f#*raft_}; [ -d \"/proc/${p%%_*}\" ] || rm -rf \"$f\"; done 2>/dev/null; "
+                             "while ls /dev/shm/alien_w11e_raft_*/room >/dev/null 2>&1; do "
+                             "n=$((n+1)); [ $n -le 50 ] || exit 1; sleep 0.2; done; "
+                             "df -Pk /dev/shm | awk 'NR==2 && $4>=50000{f=1} END{exit !f}' && head -c 44000000 /dev/zero > \"$d/room\"")
+                        "sh" (str (sys-time-ns))) ""))
+         (d (at r 1)))
+    (cond ((equal d "") nil)
+          ((and (fx= (at r 0) 0) (fx= (probe d) 0)) d)
+          (t (progn (sh/rm-rf d) nil)))))
+
+;; Take 64 KiB below dir and give them back. Gives 0 or the negative errno.
+(def- probe ((dir str)) -> i64 !fs
+  (let ((e (take-pages (cat dir "/probe") 5 65536))) (sys-unlink (cat dir "/probe")) e))
+
+;; Run every case in /tmp, and remove the logs also when a case fails.
+(def- run-on-disk () -> i64 (!io !fs !exec !actors !try)
+  (let* ((base (fresh-dir "/tmp/alien_w11e_raft_" (str (sys-time-ns))))
+         (r (xa-try (lambda () (run-cases base)))))
+    (sh/rm-rf base)
+    (if (eq (at r 0) 'ok) 0 (error (cat (str (at r 1)) " (with the logs in /tmp)")))))
+
+;; Run every case in memory if there is room, else on disk. Only when reserve finds no room does a new process run every case on
+;; disk. Any other failure stands, and says so if the memory is full right after it.
 (def- run-all () -> i64 (!io !fs !exec !actors !try)
-  (let* ((base (cat "/tmp/alien_w11e_raft_" (str (sys-time-ns))))
-         (_ (xa-try (lambda () (sys-mkdir base)))))
+  (let ((base (take-room)))
+    (if (null base)
+      (run-on-disk)
+      (let* ((r (xa-try (lambda () (run-cases base))))
+             (why (if (eq (at r 0) 'ok) "" (str (at r 1))))
+             (full (and (not (eq (at r 0) 'ok)) (no-room-p (probe base)))))
+        (sh/rm-rf base)
+        (cond
+          ((eq (at r 0) 'ok) 0)
+          ((fx>= (string-find why (no-room) 0) 0)
+           (print (cat "/dev/shm ran out of room; every case starts again in /tmp after: " why))
+           (run-again))
+          (t (error (if full (cat why " (/dev/shm is full now)") why))))))))
+
+;; Run this program once more with --on-disk and return its exit code.
+(def- run-again () -> i64 (!io !fs-ro !exec)
+  (let* ((exe (car (sys-argv)))
+         (go (lambda ((prog (list str))) (sys-exec (append (list "/bin/sh" "-c" "exec \"$@\"" "_") (append prog (list "--on-disk"))) "")))
+         (r0 (go (list exe)))
+         (q (if (or (fx= (at r0 0) 126) (fx= (at r0 0) 127)) (th/find-qemu) nil))
+         (r (if (null q) r0 (go (list q exe)))))
+    (print (cat (at r 1) (at r 2)))
+    (at r 0)))
+
+;; Every case, with its logs below base.
+(def- run-cases ((base str)) -> i64 (!io !fs !exec !actors !try)
+  (progn
     (test-wal-corruption-unit base)
     (test-h2-mid-wal-len-and-enoent base)
     (test-n2-torn-forged-frame-and-rwl2 base)
@@ -955,11 +1038,13 @@
     (test-targeted-write-after-failover base)
     (test-overlapping-config-rejection)
     (test-persistent-and-membership base)
-    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" base) "")))
     (print "PASS t_w11e_raft_wal_membership: wal+crc32c+rwl2+chained-crc+scaled-scan+torn-tail+forged-tail+mid-corrupt-reject+h1-durability+h3-rollback+m4-lease+targeted-failover+snapshot+cold-restart+overlap-reject+add-voters+remove-leader")
     0))
 
-;; Entry point: every case, or with --full-disk only the body of test-full-disk.
+;; Entry point: every case (with --on-disk in /tmp in any case), or with --full-disk only the body of test-full-disk.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let ((argv (sys-argv)))
-    (if (and (fx= (len argv) 3) (equal (nth 1 argv) "--full-disk")) (run-full-disk (nth 2 argv)) (run-all))))
+    (cond
+      ((and (fx= (len argv) 3) (equal (nth 1 argv) "--full-disk")) (run-full-disk (nth 2 argv)))
+      ((and (fx= (len argv) 2) (equal (nth 1 argv) "--on-disk")) (run-on-disk))
+      (t (run-all)))))
