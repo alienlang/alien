@@ -1,0 +1,47 @@
+;;; tests/ml/pure_drivers/c_facts.aln
+;;; Prints facts about the C code in a linked ELF executable, or on Darwin in an object, one number a line. They come from its
+;;; DWARF 4 and from the macros of `cc -E -dM`, so a driver never repeats an offset or a constant of a C header by hand.
+;;;
+;;;   alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/pure_drivers/c_facts.aln IMAGE MACROS [--als] FACT...
+;;;
+;;; IMAGE and MACROS are files, or "-" for none. A FACT is an enumerator or macro NAME, sizeof(TYPE), the offset TYPE.member or
+;;; the size TYPE.member# of a member. A name that is not defined is an error, so a renamed member stops the suite. With --als,
+;;; each line is a Typed Alien-S leaf that returns the value: k_NAME, k_sizeof_TYPE, k_TYPE_member or k_TYPE_member_size.
+
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+
+;; Offset and size of the member that x, "type.path", names.
+(def- place-of ((dw d/Dwarf) (x str)) -> (? (pair i64 i64))
+  (let* ((dot (s/index-of x ".")) (root (sub x 0 dot)) (path (sub x (fx+ dot 1) (len x))))
+    (or (d/field-of dw root path) (d/field-of dw (cat "struct " root) path))))
+
+;; The value of fact x, or nil. Without an image, only macros have one.
+(def- fact ((dw (? d/Dwarf)) (ms (map str str)) (x str)) -> (? int)
+  (cond
+    ((null dw) (m/macro-int ms (lambda ((_nm str)) -> (? int) nil) x))
+    ((s/starts-with x "sizeof(") (d/size-of dw (sub x 7 (fx- (len x) 1))))
+    ((s/ends-with x "#") (let ((f (place-of dw (sub x 0 (fx- (len x) 1))))) (if (null f) nil (cdr f))))
+    ((s/contains x ".") (let ((f (place-of dw x))) (if (null f) nil (car f))))
+    (t (m/macro-int ms (lambda ((nm str)) -> (? int) (d/const-of dw nm)) x))))
+
+;; Fact x as part of the name of a leaf.
+(def- leaf-name ((x str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all x "(" "_") ")" "") "." "_") "#" "_size"))
+
+;; Prints the facts in order.
+(def- print-facts! ((dw (? d/Dwarf)) (ms (map str str)) (als bool) (xs (list str))) -> i64 !io
+  (if (null xs) 0
+    (let ((v (fact dw ms (car xs))))
+      (cond ((null v) (error (cat "c_facts: nothing defines " (car xs))))
+            (als (print (cat "(def- k_" (leaf-name (car xs)) " () -> i64 (return " (str v) "))")))
+            (t (print (str v))))
+      (print-facts! dw ms als (cdr xs)))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((args (cdr (sys-argv))) (image (nth 0 args)) (macros (nth 1 args)) (als (equal (nth 2 args) "--als")))
+    (print-facts! (if (equal image "-") nil (d/dwarf-new (d/load-image image)))
+                  (if (equal macros "-") (map) (m/read-macros (s/split-lines (read-file macros)) (map)))
+                  als (if als (cdr (cddr args)) (cddr args)))))

@@ -147,6 +147,10 @@
                                 "--file" "tests/ml/fixtures/m13_vulkan_driver.aln" "--out-obj" out))
     out))
 
+;; Linker flags that let dlsym find the program's own functions. Apple's linker exports them anyway.
+(def- export-flags ((timer str)) -> (list str) (!fs-ro !exec)
+  (if (s/ends-with (host-target timer) "darwin") nil (list "-rdynamic")))
+
 ;; Returns the C boundary, backend, verifier/ops leaves and Pure-Alien driver objects linked into every executable.
 (def- driver-srcs ((dir str)) -> (list str)
   (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c" (spv-leaf-obj dir) (vkops-leaf-obj dir)
@@ -154,10 +158,10 @@
 
 ;; Links the driver with `cc` plus extra flags and returns the executable path. The driver resolves rt_vulkan_*
 ;; by name in its own executable, because extern-c reserves the rt_ namespace, so every driver link exports them.
-(def- build-driver! ((dir str) (cc str) (tag str) (gen-flags (list str)) (extra (list str)) (timer str)) -> str (!exec)
+(def- build-driver! ((dir str) (cc str) (tag str) (gen-flags (list str)) (extra (list str)) (timer str)) -> str (!fs-ro !exec)
   (let ((exe (sh/path-join dir (cat "m13-vulkan-" tag))))
     (checked! timer "180" (append (list cc) (strict-flags gen-flags) extra (driver-srcs dir)
-                                  (list "-rdynamic" "-o" exe "-ldl" "-lm" "-pthread")))
+                                  (export-flags timer) (list "-o" exe "-ldl" "-lm" "-pthread")))
     exe))
 
 ;; Checks the pass markers of one driver run.
@@ -168,7 +172,7 @@
   out)
 
 ;; Builds the driver with `cc` plus extra flags, runs it and returns its output after checking the pass marker.
-(def- build-and-run! ((dir str) (cc str) (tag str) (gen-flags (list str)) (extra (list str)) (timer str)) -> str (!io !exec)
+(def- build-and-run! ((dir str) (cc str) (tag str) (gen-flags (list str)) (extra (list str)) (timer str)) -> str (!io !fs-ro !exec)
   (expect-driver-pass! tag (checked! timer "600" (list (build-driver! dir cc tag gen-flags extra timer)))))
 
 ;; Runs the driver under Valgrind Memcheck (Alien foreign-memory reads of C heap words are not ASan-instrumented).
@@ -183,19 +187,21 @@
         (print "[PASS] Valgrind Memcheck: Pure-Alien Vulkan driver + interpreter, 0 errors, 0 definite leaks")))
     t))
 
-;; Returns t when cc links and runs a trivial program with -fsanitize=address,undefined.
-(def- asan-works-p ((cc str) (dir str)) -> bool (!fs !fs-ro !exec)
-  (let* ((src (sh/path-join dir "asan_probe.c"))
-         (out (sh/path-join dir "asan_probe"))
-         (_w (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" src "-o" out) "")))
-    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list out) "") 0) 0))))
+;; Returns t when cc compiles for -fsanitize=address,undefined, and an empty Alien program that it links that way runs.
+(def- asan-works-p ((cc str) (dir str) (timer str)) -> bool (!fs !fs-ro !exec)
+  (let* ((src (sh/path-join dir "asan_probe.aln")) (obj (sh/path-join dir "asan_probe.o")) (unit (sh/path-join dir "asan_probe_unit.o"))
+         (exe (sh/path-join dir "asan_probe")) (san "-fsanitize=address,undefined"))
+    (write-file src "(def main () -> i64 0)\n")
+    (checked! timer "120" (list (tool "alien") "--target" (host-target timer) "--file" src "--out-obj" obj))
+    (and (fx= (at (sh/exec-cmd (list cc san "-x" "c" "-c" "/dev/null" "-o" unit) "") 0) 0)
+         (fx= (at (sh/exec-cmd (list cc san obj unit "-o" exe) "") 0) 0)
+         (fx= (at (sh/exec-cmd (list exe) "") 0) 0))))
 
 ;; Runs the driver with the C boundary and backend under ASan+UBSan when the toolchain supports it.
 (def- run-asan! ((dir str) (cc any) (gen-flags (list str)) (timer str)) -> bool (!io !fs !fs-ro !exec)
   (cond
     ((null cc) (print "[SKIP] ASan+UBSan driver build: no C compiler"))
-    ((not (asan-works-p (str cc) dir)) (print "[SKIP] ASan+UBSan driver build: sanitizer runtime not available"))
+    ((not (asan-works-p (str cc) dir timer)) (print "[SKIP] ASan+UBSan driver build: sanitizer runtime not available"))
     (t (build-and-run! dir (str cc) "asan" gen-flags
                        (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") timer)
        (print "[PASS] ASan+UBSan: C boundary + rt_vulkan_ops.c linked with the -O2 Pure-Alien driver")))
@@ -259,29 +265,28 @@
     (if (sh/file-p vg-exe) (run-valgrind! vg-exe timer) (print "[SKIP] Valgrind Memcheck: no driver build")))
   (run-asan! dir (if (null clang-bin) gcc-bin clang-bin) gen-flags timer))
 
-;; Writes the minimal glibc header shim that lets host clang cross-compile AArch64 objects.
-(def- write-aarch64-shim! ((dir str)) -> str (!fs-ro !fs)
-  (let* ((shim (sh/path-join dir "aarch64_shim"))
-         (bits (sh/path-join shim "bits"))
-         (gnu (sh/path-join shim "gnu")))
-    (sh/mkdir-p bits)
-    (sh/mkdir-p gnu)
-    (write-file (sh/path-join bits "wordsize.h") "#define __WORDSIZE 64\n#define __WORDSIZE_TIME64_COMPAT32 1\n")
-    (write-file (sh/path-join gnu "stubs-64.h") "/* cross-target header shim */\n")
-    (write-file (sh/path-join gnu "stubs-32.h") "/* cross-target header shim */\n")
-    shim))
+;; Flags that let host clang cross-compile AArch64 objects with the host's glibc headers. Their x86 wordsize.h and the stubs
+;; lists give way to empty files, and the macros of wordsize.h come from the command line.
+(def- aarch64-header-flags! ((dir str)) -> (list str) (!fs-ro !fs)
+  (let ((shim (sh/path-join dir "aarch64_shim")))
+    (sh/mkdir-p (sh/path-join shim "bits"))
+    (sh/mkdir-p (sh/path-join shim "gnu"))
+    (write-file (sh/path-join shim "bits/wordsize.h") "")
+    (write-file (sh/path-join shim "gnu/stubs-64.h") "")
+    (write-file (sh/path-join shim "gnu/stubs-32.h") "")
+    (list "-D__WORDSIZE=64" "-D__WORDSIZE_TIME64_COMPAT32=1" (cat "-I" shim))))
 
 ;; Cross-compiles the backend, C boundary and Pure-Alien driver for AArch64 Linux (Mali / Adreno class SoCs).
 (def- verify-aarch64-cross! ((dir str) (clang-bin any) (gen-flags (list str)) (timer str)) -> bool (!io !fs-ro !fs !exec)
   (if (null clang-bin)
     (print "[SKIP] AArch64 cross-compile: clang not found")
-    (let ((shim (write-aarch64-shim! dir)) (clang (str clang-bin)))
+    (let ((shim (aarch64-header-flags! dir)) (clang (str clang-bin)))
       (checked! timer "120"
         (append (list clang "--target=aarch64-linux-gnu") (strict-flags gen-flags)
-          (list (cat "-I" shim) "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join dir "rvo-a64.o"))))
+          shim (list "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join dir "rvo-a64.o"))))
       (checked! timer "120"
         (append (list clang "--target=aarch64-linux-gnu") (strict-flags gen-flags)
-          (list (cat "-I" shim) "-c" "tests/ml/fixtures/m13_vulkan_driver.c" "-o" (sh/path-join dir "drv-a64.o"))))
+          shim (list "-c" "tests/ml/fixtures/m13_vulkan_driver.c" "-o" (sh/path-join dir "drv-a64.o"))))
       (alien-driver-obj! dir "aarch64-linux" "aarch64-linux" timer)
       (print "[PASS] clang --target=aarch64-linux-gnu -Werror: backend + C boundary (LP64 Vulkan ABI layout pins) + alien --target aarch64-linux driver")))
   t)
@@ -355,7 +360,7 @@
              (spv-dir (sh/path-join dir "spv")))
          (sh/mkdir-p spv-dir)
          (checked! timer "180" (append (list (str cc)) (strict-flags gen-flags) (driver-srcs dir)
-                                       (list "-rdynamic" "-o" exe "-ldl" "-lm" "-pthread")))
+                                       (export-flags timer) (list "-o" exe "-ldl" "-lm" "-pthread")))
          (expect-contains! "SPIR-V dump" (checked! timer "600" (list exe "--dump-spv" spv-dir)) "SPV_DUMPED 15")
          (spirv-val-all! (str val) spv-dir
            (list "alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32"
@@ -367,41 +372,37 @@
          (print "[PASS] spirv-val --target-env vulkan1.1: all 15 emitted SPIR-V modules valid")))))
   t)
 
+;; Links tests/ml/pure_drivers/vk_init_driver.aln with rt_vulkan_ops.c, compiled with flags, and with the objects objs. Returns
+;; the program and the value that RT_VULKAN_ERR_UNAVAILABLE has in it.
+(def- init-driver! ((dir str) (cc str) (tag str) (flags (list str)) (objs (list str)) (timer str)) -> (pair str str) (!fs-ro !exec)
+  (let* ((exe (sh/path-join dir (cat "vk_init_" tag))) (drv (cat exe "_driver.o")) (ops (cat exe "_ops.o")) (target (host-target timer)))
+    (checked! timer "120" (list (tool "alien") "-O2" "--lib-dir" "lib" "--target" target "--file" "tests/ml/pure_drivers/vk_init_driver.aln"
+                                "--out-obj" drv))
+    (checked! timer "60" (append (cons cc flags) (list "-gdwarf-4" "-c" "ext/ml/rt_vulkan_ops.c" "-o" ops)))
+    (checked! timer "60" (append (list cc drv ops) objs (export-flags timer) (list "-o" exe "-ldl" "-lm")))
+    (cons exe
+          (s/trim (checked! timer "120" (list (tool "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                              "tests/ml/pure_drivers/c_facts.aln" (if (s/ends-with target "darwin") ops exe) "-"
+                                              "RT_VULKAN_ERR_UNAVAILABLE"))))))
+
 ;; Verifies rt_vulkan_ops.c clamps driver-returned extension counts above RT_VK_MAX_EXTS without OOB read.
 (def- verify-ext-count-clamp! ((dir str) (cc any) (gen-flags (list str)) (timer str)) -> bool (!io !fs-ro !fs !exec)
   (if (null cc)
     t
-    (let* ((fake-c (sh/path-join dir "fake_vk_ext.c"))
-           (fake-so (sh/path-join dir "libfake_vk_ext.so"))
-           (drv-c (sh/path-join dir "vk_ext_clamp.c"))
-           (drv-exe (sh/path-join dir "vk_ext_clamp"))
-           (vg (sh/which "valgrind")))
-      (write-file fake-c
-        (cat "#include <stdint.h>\n#include <string.h>\n"
-             "typedef int32_t VkResult; typedef struct VkInstance_T *VkInstance;\n"
-             "static VkResult f_ver(uint32_t *v){ *v = (1u<<22)|(1u<<12); return 0; }\n"
-             "static VkResult f_ext(const char *l, uint32_t *n, void *p){ (void)l;(void)p; *n = 5000u; return 5; }\n"
-             "static VkResult f_ci(const void *c, const void *a, VkInstance *o){ (void)c;(void)a;(void)o; return -7; }\n"
-             "void *vkGetInstanceProcAddr(VkInstance i, const char *s){\n"
-             "  (void)i;\n"
-             "  if(strcmp(s,\"vkEnumerateInstanceVersion\")==0) return (void*)f_ver;\n"
-             "  if(strcmp(s,\"vkEnumerateInstanceExtensionProperties\")==0) return (void*)f_ext;\n"
-             "  if(strcmp(s,\"vkCreateInstance\")==0) return (void*)f_ci;\n"
-             "  return NULL;\n}\n"))
-      (write-file drv-c
-        (cat "#include <stdio.h>\n#include \"rt_vulkan_ops.h\"\n"
-             "int main(int argc, char **argv){\n"
-             "  RtVulkanCtx *ctx = NULL; char err[256] = {0};\n"
-             "  RtVulkanStatus st = rt_vulkan_init_ex(&ctx, argc > 1 ? argv[1] : NULL, err, sizeof(err));\n"
-             "  return (st == RT_VULKAN_ERR_UNAVAILABLE && ctx == NULL) ? 0 : 1;\n}\n"))
-      (checked! timer "60" (list (str cc) "-std=c11" "-O1" "-g" "-shared" "-fPIC" fake-c "-o" fake-so))
-      (checked! timer "60" (append (list (str cc)) (strict-flags gen-flags) (list "-g" drv-c "ext/ml/rt_vulkan_ops.c" (spv-leaf-obj dir) (vkops-leaf-obj dir) "-o" drv-exe "-ldl" "-lm")))
-      (checked! timer "60" (list drv-exe fake-so))
+    (let* ((loader (sh/path-join dir "libvk_ext_loader.so")) (vg (sh/which "valgrind"))
+           (als (s/split-ws (checked! timer "120" (list (tool "alien-run") "--lib-dir" "lib" "tests/ml/pure_drivers/als_object.aln" (tool "alien")
+                                                        (sh/path-join dir "vk_ext_loader.o") "vk_get_proc=vkGetInstanceProcAddr"
+                                                        "tests/ml/pure_drivers/base.als"
+                                                        "tests/ml/pure_drivers/vk_ext_loader.als"))))
+           (drv (init-driver! dir (str cc) "clamp" (strict-flags gen-flags) (list (spv-leaf-obj dir) (vkops-leaf-obj dir)) timer))
+           (argv (list (car drv) loader (cdr drv) "vkCreateInstance failed")))
+      (checked! timer "60" (append (list (str cc) "-shared") als (list "-o" loader)))
+      (expect-contains! "extension-count clamp" (checked! timer "60" argv) "VK_INIT_REFUSED")
       (if (null vg)
         (print "[SKIP] Vulkan extension-count clamp Valgrind check: valgrind not found")
         (progn
-          (checked! timer "120" (vgs/valgrind-argv (str vg) dir
-                                  (list "--leak-check=full" "--error-exitcode=1" drv-exe fake-so)))
+          (expect-contains! "extension-count clamp under Valgrind"
+            (checked! timer "120" (vgs/valgrind-argv (str vg) dir (append (list "--leak-check=full" "--error-exitcode=1") argv))) "VK_INIT_REFUSED")
           (print "[PASS] Valgrind: Vulkan extension-count clamp rejects VK_INCOMPLETE n_ext > RT_VK_MAX_EXTS with 0 OOB reads")))
       t)))
 
@@ -411,21 +412,44 @@
   (if (null cc)
     t
     (let* ((empty-inc (sh/path-join dir "ptx_only_empty_inc"))
-           (drv-c (sh/path-join dir "no_spirv_drv.c"))
-           (drv-exe (sh/path-join dir "no_spirv_drv")))
-      (sh/mkdir-p empty-inc)
-      (write-file drv-c
-        (cat "#include <stdio.h>\n#include <string.h>\n#include \"rt_vulkan_ops.h\"\n"
-             "int main(void){\n"
-             "  RtVulkanCtx *ctx = NULL; char err[256] = {0};\n"
-             "  RtVulkanStatus st = rt_vulkan_init_ex(&ctx, \"/nonexistent\", err, sizeof(err));\n"
-             "  return (st == RT_VULKAN_ERR_UNAVAILABLE && ctx == NULL && strstr(err, \"SPIR-V\") != NULL) ? 0 : 1;\n}\n"))
-      (checked! timer "60"
-        (list (str cc) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-              "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" empty-inc) "-I." "-Iext/ml"
-              drv-c "ext/ml/rt_vulkan_ops.c" (vkops-leaf-obj dir) "-o" drv-exe "-ldl" "-lm"))
-      (checked! timer "60" (list drv-exe))
+           (_mk (sh/mkdir-p empty-inc))
+           (drv (init-driver! dir (str cc) "no_spirv"
+                  (strict-flags (list "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" (cat "-I" empty-inc)))
+                  (list (vkops-leaf-obj dir)) timer)))
+      (expect-contains! "PTX-only build" (checked! timer "60" (list (car drv) "/nonexistent" (cdr drv) "SPIR-V")) "VK_INIT_REFUSED")
       (print "[PASS] PTX-only build without ALIEN_ML_HAVE_GENERATED_SPIRV compiles cleanly and fails closed with RT_VULKAN_ERR_UNAVAILABLE")
+      t)))
+
+;; ---- ELF64 objects that the leaf builder must refuse ----
+
+;; Little-endian number in the n bytes of b at i.
+(def- elf-num ((b str) (i i64) (n i64)) -> i64 (if (fx= n 0) 0 (fx+ (byte b i) (fxshl (elf-num b (fx+ i 1) (fx- n 1)) 8))))
+;; b with the bytes at i replaced by x.
+(def- elf-put ((b str) (i i64) (x str)) -> str (cat (sub b 0 i) x (sub b (fx+ i (len x)) (len b))))
+;; n zero bytes.
+(def- elf-zeros ((n i64)) -> str (if (fx= n 0) "" (cat (bytes-byte 0) (elf-zeros (fx- n 1)))))
+
+;; File offset of the first STB_GLOBAL symbol from record i on, before end, or -1.
+(def- global-symbol ((b str) (i i64) (end i64)) -> i64
+  (cond ((fx> (fx+ i 24) end) -1) ((fx= (fxshr (byte b (fx+ i 4)) 4) 1) i) (t (global-symbol b (fx+ i 24) end))))
+;; The same over the symbol tables among the n section headers from h on.
+(def- first-global ((b str) (h i64) (n i64)) -> i64
+  (if (fx= n 0) -1
+    (let* ((off (elf-num b (fx+ h 24) 8)) (hit (if (fx= (elf-num b (fx+ h 4) 4) 2) (global-symbol b off (fx+ off (elf-num b (fx+ h 32) 8))) -1)))
+      (if (fx>= hit 0) hit (first-global b (fx+ h 64) (fx- n 1))))))
+
+;; Derives two objects from the valid leaf object good. The first has one more section header, an SHT_RELA section of 24 zero
+;; bytes, and no undefined symbol. In the second, the first global symbol is undefined, and there is no relocation.
+(def- write-bad-objects! ((good str) (reloc str) (undef str)) -> bool (!fs !fs-ro)
+  (let* ((b (read-file good)) (n (len b)) (shoff (elf-num b 40 8)) (shnum (elf-num b 60 2)))
+    (if (or (not (fx= (elf-num b 58 2) 64)) (fx= shnum 0)) (error (cat "no usable section headers in " good)) nil)
+    (write-file reloc
+      (cat (elf-put (elf-put b 40 (bytes-u64 (fx+ n 24))) 60 (sub (bytes-u32 (fx+ shnum 1)) 0 2)) (elf-zeros 24)
+           (sub b shoff (fx+ shoff (fx* shnum 64)))
+           (bytes-u32 0) (bytes-u32 4) (elf-zeros 16) (bytes-u64 n) (bytes-u64 24) (elf-zeros 16) (bytes-u64 24)))
+    (let ((sym (first-global b shoff shnum)))
+      (if (fx< sym 0) (error (cat "no global symbol in " good)) nil)
+      (write-file undef (elf-put b (fx+ sym 6) (elf-zeros 2)))
       t)))
 
 ;; Asserts a leaf-builder negative invocation exits non-zero, publishes no output, and prints needle.
@@ -452,8 +476,6 @@
       (let* ((sub (sh/path-join dir "leaf_reloc_neg"))
              (rel-o (sh/path-join sub "reloc_only.o"))
              (und-o (sh/path-join sub "undef_only.o"))
-             (patch-c (sh/path-join sub "mk_bad_elf.c"))
-             (patch-exe (sh/path-join sub "mk_bad_elf"))
              (good-o (sh/path-join sub "good.o"))
              (good-mir (sh/path-join sub "good.mir"))
              (stub-rel (sh/path-join sub "stub_reloc.sh"))
@@ -473,44 +495,7 @@
           (list alien "--target" "x86-64-none" "-O2" "--file" "ext/ml/vlm/vlm_arena_leaves.aln"
                 "--quoted-def" "xa-vlm-arena-leaves-src" "--trap-mode" "inline"
                 "--out-obj" good-o "--emit-mir" good-mir "--verify-ir"))
-        (write-file patch-c
-          (cat "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
-               "int main(int argc, char **argv){\n"
-               "  if(argc!=4) return 1;\n"
-               "  FILE *f=fopen(argv[1],\"rb\"); if(!f) return 2;\n"
-               "  fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);\n"
-               "  unsigned char *b=malloc((size_t)n); if(!b||fread(b,1,(size_t)n,f)!=(size_t)n) return 3; fclose(f);\n"
-               "  uint64_t shoff; uint16_t shent, shnum;\n"
-               "  memcpy(&shoff,b+40,8); memcpy(&shent,b+58,2); memcpy(&shnum,b+60,2);\n"
-               "  if(shent!=64||shnum==0) return 4;\n"
-               "  /* 1) reloc_only.o: append 24B zero payload + relocated shdr table with extra SHT_RELA */\n"
-               "  size_t rel_sz=(size_t)n+24+(size_t)(shnum+1)*64;\n"
-               "  unsigned char *r=calloc(1,rel_sz); if(!r) return 5;\n"
-               "  memcpy(r,b,(size_t)n);\n"
-               "  uint64_t new_shoff=(uint64_t)n+24; uint16_t new_shnum=(uint16_t)(shnum+1);\n"
-               "  memcpy(r+40,&new_shoff,8); memcpy(r+60,&new_shnum,2);\n"
-               "  memcpy(r+new_shoff,b+shoff,(size_t)shnum*64);\n"
-               "  unsigned char *ns=r+new_shoff+(size_t)shnum*64;\n"
-               "  uint32_t ty=4; uint64_t off=(uint64_t)n, sz=24, esz=24;\n"
-               "  memcpy(ns+4,&ty,4); memcpy(ns+24,&off,8); memcpy(ns+32,&sz,8); memcpy(ns+56,&esz,8);\n"
-               "  FILE *o1=fopen(argv[2],\"wb\"); if(!o1||fwrite(r,1,rel_sz,o1)!=rel_sz) return 6; fclose(o1); free(r);\n"
-               "  /* 2) undef_only.o: flip first STB_GLOBAL symbol in SHT_SYMTAB to SHN_UNDEF */\n"
-               "  int patched=0;\n"
-               "  for(uint16_t i=0;i<shnum&&!patched;i++){\n"
-               "    unsigned char *s=b+shoff+(size_t)i*64; uint32_t sty; memcpy(&sty,s+4,4);\n"
-               "    if(sty==2){\n"
-               "      uint64_t soff, ssz; memcpy(&soff,s+24,8); memcpy(&ssz,s+32,8);\n"
-               "      for(uint64_t j=0;j+24<=ssz;j+=24){\n"
-               "        unsigned char *sym=b+soff+j;\n"
-               "        if((sym[4]>>4)==1){ uint16_t z=0; memcpy(sym+6,&z,2); patched=1; break; }\n"
-               "      }\n"
-               "    }\n"
-               "  }\n"
-               "  if(!patched) return 7;\n"
-               "  FILE *o2=fopen(argv[3],\"wb\"); if(!o2||fwrite(b,1,(size_t)n,o2)!=(size_t)n) return 8; fclose(o2); free(b);\n"
-               "  return 0;\n}\n"))
-        (checked! timer "60" (list (str cc) "-std=c11" "-O2" patch-c "-o" patch-exe))
-        (checked! timer "60" (list patch-exe good-o rel-o und-o))
+        (write-bad-objects! good-o rel-o und-o)
         (write-file stub-rel
           (cat "#!/bin/sh\nset -eu\no=''; m=''\n"
                "while [ $# -gt 0 ]; do\n"

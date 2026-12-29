@@ -1,0 +1,94 @@
+;;; tests/ml/pure_drivers/als_object.aln
+;;; Compiles a Typed Alien-S test driver for this host and prints what the C compiler has to link: the object and an assembly
+;;; file. Suites in any folder run it, because a suite can only import modules next to it.
+;;;
+;;;   alien-run --lib-dir lib tests/ml/pure_drivers/als_object.aln ALIEN OUT.o [LOCAL=SYMBOL...] PART.als...
+;;;
+;;; The parts are joined to one module, which the IR verifier checks. LOCAL=SYMBOL renames a symbol of the object afterwards:
+;;; Typed Alien-S can neither import a name that starts with alien_ or rt_ nor spell one with capitals. The assembly file defines the
+;;; signature symbol of each import: only an Alien-S module has one, and nothing reads or calls it. A driver whose entry point
+;;; is the leaf driver_main also gets the flag that makes it the main function.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Runs argv and returns its output; any other status than 0 is an error.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (string-join argv " ") " (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The compiler's name for this host. A host without one is an error.
+(def- host-target () -> str !exec
+  (let ((h (s/trim (run! (list "uname" "-sm")))))
+    (cond ((equal h "Linux x86_64") "x86-64-linux")
+          ((equal h "Linux aarch64") "aarch64-linux")
+          ((equal h "Darwin arm64") "aarch64-apple-darwin")
+          (t (error (cat "als_object: no Alien target for " h))))))
+
+;; First position at or after i that is not part of a C name.
+(def- name-end ((x str) (i i64)) -> i64
+  (if (fx>= i (len x)) i
+    (let* ((c (byte x i)) (low (fxand c 223)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= low 65) (fx<= low 90)) (fx= c 95)) (name-end x (fx+ i 1)) i))))
+
+;; Occurrences of pat in x.
+(def- count ((x str) (pat str) (i i64)) -> i64
+  (let ((k (string-find x pat i))) (if (fx< k 0) 0 (fx+ 1 (count x pat (fx+ k 1))))))
+
+;; What the verifier may assume of an import, SYMBOL:WORDS:RESULT:FLOATS, from the text of its parameters and result.
+(def- contract ((nm str) (params str) (ret str)) -> str
+  (let ((floats (fx+ (count params " f32)" 0) (count params " f64)" 0))) (all (count params ")" 0)))
+    (cat nm ":" (str (fx- (fx- all floats) 1)) (cond ((s/starts-with ret "f") ":fp:") ((equal ret "void") ":void:") (t ":gpr:"))
+         (str floats))))
+
+;; Contracts of the lines (extern-leaf local "symbol" (parameters) -> result) in x from i on.
+(def- contracts ((x str) (i i64)) -> (list str)
+  (let ((k (string-find x "\n(extern-leaf " i)))
+    (if (fx< k 0) nil
+      (let* ((q (fx+ (string-find x "\"" k) 1)) (e (name-end x q)) (r (fx+ (string-find x " -> " e) 4)))
+        (cons (contract (sub x q e) (sub x (fx+ e 2) (fx- r 4)) (sub x r (name-end x r))) (contracts x r))))))
+
+;; The signature symbols that the object bytes x name, from i on, each once.
+(def- signatures ((x str) (i i64) (acc (map str bool))) -> (list str)
+  (let ((k (string-find x "xa_leafsig_" i)))
+    (if (fx< k 0) (map-keys acc) (let ((e (name-end x k))) (signatures x e (put acc (sub x k e) t))))))
+
+;; Assembly that defines each of the names as a weak label.
+(def- labels ((nms (list str)) (mac bool)) -> str
+  (if (null nms) (if mac "" "\t.section .note.GNU-stack,\"\",%progbits\n")
+    (cat (if mac (cat "\t.globl _" (car nms) "\n\t.weak_definition _" (car nms) "\n_") (cat "\t.weak " (car nms) "\n"))
+         (car nms) ":\n" (labels (cdr nms) mac))))
+
+;; objcopy arguments for the renames LOCAL=SYMBOL.
+(def- rename-args ((xs (list str)) (mac bool)) -> (list str)
+  (if (null xs) nil
+    (cons "--redefine-sym" (cons (if mac (cat "_" (s/replace-all (car xs) "=" "=_")) (car xs)) (rename-args (cdr xs) mac)))))
+
+;; The elements of xs that have an equals sign, or those that have none.
+(def- pick ((xs (list str)) (renames bool)) -> (list str)
+  (cond ((null xs) nil) ((equal (s/contains (car xs) "=") renames) (cons (car xs) (pick (cdr xs) renames)))
+    (t (pick (cdr xs) renames))))
+
+;; Joined text of the files.
+(def- joined ((paths (list str))) -> str !fs-ro (if (null paths) "" (cat (read-file (car paths)) "\n" (joined (cdr paths)))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (obj (nth 1 args)) (target (host-target)) (mac (s/ends-with target "darwin"))
+         (stem (sub obj 0 (fx- (len obj) 2))) (text (joined (pick (cddr args) nil))) (cs (contracts text 0))
+           (renames (pick (cddr args) t))
+         (oc (or (sh/which "objcopy") (sh/which "llvm-objcopy"))))
+    (write-file (cat stem ".als") text)
+    (run! (append (list (nth 0 args) "--file" (cat stem ".als") "--target" target "-O2" "--verify-ir" "--allow-fp-simd"
+                        "--allow-static-mut"
+                        "--out-obj" obj)
+                  (if (null cs) nil (list "--allow-extern-leaf" (string-join cs ",")))))
+    (cond ((null renames) nil)
+          ((null oc) (error "als_object: objcopy not found"))
+          (t (run! (cons (str oc) (append (rename-args renames mac) (list obj))))))
+    (write-file (cat stem ".sig.s") (labels (signatures (read-file obj) 0 (map)) mac))
+    (print obj)
+    (print (cat stem ".sig.s"))
+    (if (s/contains text "\n(def driver_main ") (print (if mac "-Wl,-alias,_driver_main,_main" "-Wl,--defsym=main=driver_main"))
+        nil)
+    0))
