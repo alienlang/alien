@@ -40,7 +40,7 @@
          (row "W3_synth64" with-simd) (row "W6_comp_lim" common))))
 
 ;; Report a cohort failure and return its code.
-(def- cohort-fail ((msg str)) -> i64 !io (progn (print-err (cat "[FAIL] " msg)) -1))
+(def- cohort-fail ((msg str)) -> i64 !io (progn (print-err (cat "[CHECK-FAIL] " msg)) -1))
 
 ;; Validate one cohort slice. A null cohort counts as skipped only with a matching [SKIP]
 ;; line; anything else must carry BIT_EXACT_0ULP, a verified reference, and every row.
@@ -61,18 +61,53 @@
 ;; A cohort's name when it ran, and nothing when it skipped.
 (def- ran-name ((c i64) (name str)) -> (list str) (if (fx= c 1) (list name) nil))
 
+;; Unit: slice-cohort edges.
+(def- t-slice () -> bool
+  (and (equal (slice-cohort "a \"x\": 1 \"y\": 2" "\"x\":" "\"y\":") "\"x\": 1 ")
+       (equal (slice-cohort "a \"x\": 1" "\"x\":" "") "\"x\": 1")
+       (equal (slice-cohort "a" "\"x\":" "\"y\":") "")
+       (equal (slice-cohort "\"x\":1\"y\":2" "\"x\":" "\"y\":") "\"x\":1")
+       (equal (slice-cohort "\"x\":1" "\"x\":" "\"z\":") "\"x\":1")))
+
+;; Unit: has-arm-rows / has-bench-rows sensitivity to separators and SIMD arms.
+(def- t-bench-rows () -> bool
+  (let* ((nat "\"workload\":\"W1_biquad8\",\"arm\":\"alien_c11\" \"workload\":\"W1_biquad8\",\"arm\":\"cpp_scalar\" \"workload\":\"W1_biquad8\",\"arm\":\"cpp_fastmath\"")
+         (w1n (has-arm-rows nat "\"workload\":\"W1_biquad8" "\",\"arm\":\"" (list "alien_c11" "cpp_scalar" "cpp_fastmath"))))
+    (and w1n
+         (not (has-arm-rows nat "\"workload\":\"W1_biquad8" "\",\"arm\":\"" (list "alien_c11" "cpp_simd")))
+         (not (has-arm-rows nat "\"workload\":\"W1_biquad8" "\",\n      \"arm\": \"" (list "alien_c11")))
+         (not (has-bench-rows "" nil))
+         (not (has-bench-rows "" t)))))
+
+;; Unit: check-cohort branches (pure part via synthetic slices through check-named-cohort logic).
+(def- t-check-cohort () -> bool !io
+  (let* ((ok "\"native_x86_64\": {\"parity\": \"BIT_EXACT_0ULP\",\"ref_verified\": true,\"ref_frames\": 512}")
+         (null "\"native_x86_64\": null")
+         (miss "\"native_x86_64\": {}"))
+    (and (fx= (check-cohort "native_x86_64" "native_x86_64" "" "" nil) -1)
+         (fx= (check-cohort "native_x86_64" "native_x86_64" null "[SKIP] native_x86_64" nil) 0)
+         (fx= (check-cohort "native_x86_64" "native_x86_64" null "nothing" nil) -1)
+         (fx= (check-cohort "native_x86_64" "native_x86_64" miss "" nil) -1)
+         (equal (ran-name 1 "native_x86_64") (list "native_x86_64"))
+         (equal (ran-name 0 "native_x86_64") nil)
+         (equal (ran-name -1 "x") nil))))
+
 ;; Run the smoke benchmark: 128 iterations, 16 warmup, one round. Returns 0 on pass.
+(def- bench-main-unit () -> bool !io (and (t-slice) (t-bench-rows) (t-check-cohort)))
+
 (def main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((marker "bench/audio_rt/run_bench.aln")
+  (if (not (bench-main-unit))
+    (progn (print-err "[CHECK-FAIL] bench_parity_test: unit groups failed") 1)
+    (let* ((marker "bench/audio_rt/run_bench.aln")
          (root (find-root-at (sh/cwd) marker)))
     (if (not (sh/file-p (sh/path-join root marker)))
-      (progn (print-err "[FAIL] could not locate Alien repo root") 1)
+      (progn (print-err "[CHECK-FAIL] could not locate Alien repo root") 1)
       (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                    (sh/path-join root marker)
                                    "--iters" "128" "--warmup" "16" "--rounds" "1") ""))
              (rc (at r 0)) (out (at r 1)) (err (at r 2)))
         (if (not (fx= rc 0))
-          (progn (print-err (cat "[FAIL] bench_parity_test: run_bench.aln rc=" (str rc)))
+          (progn (print-err (cat "[CHECK-FAIL] bench_parity_test: run_bench.aln rc=" (str rc)))
                  (print-err out) (print-err err) 1)
           ;; Cohorts check in output order, and let* keeps each report in that order too.
           (let* ((skip-lines (forward-skips-ls (s/split-lines out) ""))
@@ -86,4 +121,4 @@
                 (if (equal ran "")
                   (progn (print "[SKIP] bench_parity_test: all benchmark cohorts skipped (missing toolchain)") 0)
                   (progn (print (cat "[OK] bench_parity_test: W1/W2/W3/W6 0-ULP bit-exact vs audio_rt.sched + C++ (" ran ")"))
-                         0))))))))))
+                         0)))))))))))

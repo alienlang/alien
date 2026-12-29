@@ -427,9 +427,107 @@
     (and (not (null (sc/program-violations p)))
          (match (ce/cert-for-program p) ((res/Err s) (any-has (list s) "rates")) (_ nil))
          (match (ce/cert-for-program-profile p) ((res/Err s) (any-has (list s) "rates")) (_ nil)))))
+;; Group 12: every init command word is forbidden in model code, one rejection per word.
+(def- t-forbidden-full () -> bool
+  (let ((m (clean-model)))
+    (rejects-inside m (list "  implemented_by x\n" "  extern x\n" "  unsafe x\n" "  opaque x\n" "  macro x\n"
+                            "  syntax x\n" "  elab x\n" "  notation x\n" "  attribute x\n" "  private x\n"
+                            "  protected x\n" "  noncomputable x\n" "  lemma x\n" "  example x\n" "  partial x\n"
+                            "  mutual x\n" "  export x\n" "  universe x\n" "  include x\n" "  omit x\n"
+                            "  class x\n" "  public x\n" "  nonrec x\n" "  meta x\n" "  local x\n"
+                            "  scoped x\n" "  deriving x\n" "  infix x\n" "  infixl x\n" "  infixr x\n"
+                            "  prefix x\n" "  postfix x\n" "  macro_rules x\n" "  elab_rules x\n"
+                            "  declare_syntax_cat x\n" "  run_cmd x\n" "  run_meta x\n" "  run_elab x\n"
+                            "  simproc x\n" "  dsimproc x\n" "  initialize x\n" "  builtin_initialize x\n"
+                            "  opaque_def x\n" "  coinductive x\n" "  unif_hint x\n" "  with_weak_namespace x\n"
+                            "  end_local_scope x\n" "  seal x\n" "  unseal x\n" "  init_quot x\n"
+                            "  aux_def x\n" "  reprove x\n" "  add_decl_doc x\n" "  gen_injective_theorems x\n"
+                            "  unlock_limits x\n" "  declare_bitwise_int_theorems x\n" "  declare_bitwise_uint_theorems x\n"
+                            "  declare_decidable_int_quantifiers x\n" "  declare_decidable_uint_quantifiers x\n"
+                            "  declare_int_theorems x\n" "  declare_uint_theorems x\n" "  simproc_pattern x\n"
+                            "  builtin_simproc_pattern x\n" "  cbv_simproc_pattern x\n" "  builtin_cbv_simproc_pattern x\n"
+                            "  grind_pattern x\n" "  grind_annotated x\n" "  init_grind_norm x\n" "  reset_grind_attrs x\n"
+                            "  norm_cast_add_elim x\n" "  register_sym_simp x\n" "  register_sym_dsimp x\n"
+                            "  register_tactic_tag x\n" "  register_try x\n" "  register_try? x\n"
+                            "  register_error_explanation x\n" "  set_library_suggestions x\n" "  assert_not_exists x\n"
+                            "  assert_not_imported x\n" "  deprecated_module x\n" "  deprecated_syntax x\n"
+                            "  docs_to_verso x\n" "  recommended_spelling x\n" "  xa_glued_comment_opener x\n"
+                            "  sorryAx x\n" "  admit x\n" "  open x\n" "  section x\n" "  variable x\n"
+                            "  instance x\n"))))
+
+;; Group 13: exact fixed strings and forbidden characters for the model source.
+(def- t-cert-fixed () -> bool
+  (let ((m (clean-model)))
+    (and (equal (cert/cert-banner)
+                (cat "-- GENERATED FILE, do not edit. audio_rt.cert (lib/audio_rt/cert.aln) renders it from\n"
+                     "-- bench/verify/audio_rt/AdspModel.lean.in and the checked-in kernels; regenerate it with\n"
+                     "-- bench/verify/audio_rt/gen_certs.aln --write.\n"))
+         (equal (cert/cert-namespace) "AdspCertificates")
+         (equal (cert/cert-model-path) "bench/verify/audio_rt/AdspModel.lean.in")
+         (equal (cert/cert-file-path) "bench/verify/audio_rt/AdspCertificates.lean")
+         (equal (cert/cert-contract-path) "bench/verify/audio_rt/AdspContract.txt")
+         (equal (cert/cert-helpers-file-path) "bench/verify/audio_rt/AdspHelpers.lean")
+         (equal (cert/cert-helpers-contract-path) "bench/verify/audio_rt/AdspHelpersContract.txt")
+         (equal (cert/cert-helpers-begin-marker) "-- BEGIN EXTRACTED VOICE_ALLOC\n")
+         (equal (cert/cert-helpers-end-marker) "-- END EXTRACTED VOICE_ALLOC\n")
+         (equal (cert/cert-axioms-block (list "c" "a" "b"))
+                (cat "-- Axiom audit: one report for every theorem above.\n"
+                     "#print axioms AdspCertificates.c\n#print axioms AdspCertificates.a\n#print axioms AdspCertificates.b\n"))
+         (rejects-inside m (list "theorem p : True := by\n  exact \"x\"\n"
+                                "theorem p : True := by\n  exact `x`\n"
+                                "theorem p : True := by\n  exact #x\n"
+                                "theorem p : True := by\n  exact @[x]\n"))
+         (equal (cert/cert-theorem-names "theorem foo.bar : True := trivial\ntheorem _x1! : True := trivial\ntheorem y? : True := trivial\n")
+                (list "foo.bar" "_x1!" "y?")))))
+
+;; Group 14: spec edges (inductive, bare statements, bracket truncation) and helper contract edges.
+(def- t-cert-edges () -> bool
+  (let* ((ind (cat "namespace AdspCertificates\n\ninductive T where\n  | zero : T\n"
+                  "  | succ (t : T) : T\n\ntheorem a : True := trivial\n\nend AdspCertificates\n"))
+         (bare (cat "namespace AdspCertificates\n\ntheorem a : True\ntheorem b : True := trivial\n\nend AdspCertificates\n"))
+         (brk (cat "namespace AdspCertificates\n\ntheorem a : (1 = 1) := trivial\n\nend AdspCertificates\n"))
+         (assign-paren (cat "namespace AdspCertificates\n\ntheorem t_paren (x : Nat := 5) : True := trivial\n\nend AdspCertificates\n"))
+         (assign-brack (cat "namespace AdspCertificates\n\ntheorem t_brack [h : Nat := 6] : True := trivial\n\nend AdspCertificates\n"))
+         (assign-brace (cat "namespace AdspCertificates\n\ntheorem t_brace {{x : Nat := 7}} : True := trivial\n\nend AdspCertificates\n"))
+         (f (helper-file "import AlienPrelude\ndef x : Nat := 1\n")))
+    (and (violations-n ind 0)
+         (equal (cert/cert-spec ind) "inductive T where | zero : T | succ (t : T) : T\ntheorem a : True\n")
+         (equal (cert/cert-spec bare) "theorem a : True\ntheorem b : True\n")
+         (equal (cert/cert-spec brk) "theorem a : (1 = 1)\n")
+         (violations-n assign-paren 0)
+         (violations-n assign-brack 0)
+         (violations-n assign-brace 0)
+         (equal (cert/cert-spec assign-paren) "theorem t_paren (x : Nat := 5) : True\n")
+         (equal (cert/cert-spec assign-brack) "theorem t_brack [h : Nat := 6] : True\n")
+         (equal (cert/cert-spec assign-brace) "theorem t_brace {{x : Nat := 7}} : True\n")
+         (equal (cert/cert-spec "") "")
+         (equal (cert/cert-theorem-names "") nil)
+         (equal (cert/cert-missing-required "") (cert/cert-required-theorems))
+         (equal (cert/cert-missing-kernel-required "") (cert/cert-required-kernel-theorems))
+         (equal (cert/cert-helpers-spec "") "")
+         (equal (cert/cert-helpers-missing-required "") (cert/cert-helpers-required-theorems))
+         (null (cert/cert-helpers-violations f "import AlienPrelude\ndef x : Nat := 1\n"))
+         (any-has (cert/cert-helpers-violations f (cat "import AlienPrelude\ndef x : Nat := 1\n" "\n")) "region differs"))))
+
+;; Group 15: wave1 kernel section order and required-theorem order are pinned exactly.
+(def- t-cert-kernel-order () -> bool
+  (let* ((secs (cert/cert-kernel-sections))
+         (rall (cert/cert-render (clean-model) secs))
+         (want (list "adsp_w1_gain_mix_layout_ok" "adsp_w1_gain_mix_access_in_bounds" "adsp_w1_gain_mix_work_bound"
+                     "adsp_w1_biquad8_layout_ok" "adsp_w1_biquad8_access_in_bounds" "adsp_w1_biquad8_work_bound"
+                     "adsp_w2_svf16_layout_ok" "adsp_w2_svf16_access_in_bounds" "adsp_w2_svf16_work_bound"
+                     "adsp_w1_delay_layout_ok" "adsp_w1_delay_access_in_bounds" "adsp_w1_delay_work_bound"
+                     "adsp_w3_synth64_layout_ok" "adsp_w3_synth64_access_in_bounds" "adsp_w3_synth64_work_bound"
+                     "adsp_w6_comp_lim_layout_ok" "adsp_w6_comp_lim_access_in_bounds" "adsp_w6_comp_lim_work_bound")))
+    (and (fx= (len secs) 6)
+         (equal (cert/cert-required-kernel-theorems) want)
+         (equal (cert/cert-theorem-names rall)
+                (append (list "one_eq" "two_le") want))
+         (equal (cert/cert-missing-kernel-required rall) nil)
+         (not (equal (cert/cert-render (clean-model) (list (car secs))) (cert/cert-render (clean-model) secs))))))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths) (t-spec)
                     (t-linear-code-scan) (t-utf8-bytes) (t-char-literals) (t-helpers) (t-emit)
-                    (t-spec-bindings) (t-emit-control) (t-emit-invalid)) 1))
+                    (t-spec-bindings) (t-emit-control) (t-emit-invalid) (t-forbidden-full) (t-cert-fixed) (t-cert-edges) (t-cert-kernel-order)) 1))
