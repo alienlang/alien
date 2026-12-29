@@ -1,0 +1,71 @@
+;;; CoreState updaters: each one replaces only its own fields and keeps every neighbor in its slot.
+
+(module step_cases.state_updates
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.live :as lv)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (export test-state-updates)
+
+  ;; Integers stand in for the replica and the manager, so that each slot can hold its own value.
+  (type State (ss/CoreState i64 i64))
+  ;; What the updaters replace, then the numbers that they all copy.
+  (struct Fields
+    (eng (? en/Engine)) (live lv/LiveRegistry) (rep i64) (staged-rep i64) (mgr i64) (structs (list sg/StructEntry))
+    (active (? sg/SegEntry)) (pending (? sg/SegEntry)) (specs (map i64 pr/Mv)) (lsn i64) (ops (list cd/WriteOp))
+    (drops (list (pair i64 i64))) (r2 ss/R2ExtState) (copied (vec i64)))
+  ;; Read them back through the accessors.
+  (def- fields ((st State)) -> Fields
+    (make-Fields (ss/corestate-eng st) (ss/corestate-live st) (ss/corestate-sync-rep st)
+      (ss/corestate-staged-sync-rep st) (ss/corestate-sync-mgr st) (ss/corestate-active-structs st)
+      (ss/corestate-active-reg-seg st) (ss/corestate-pending-reg-seg st) (ss/corestate-sub-specs st)
+      (ss/corestate-last-staged-lsn st) (ss/corestate-last-published-ops st)
+      (ss/corestate-last-dropped-pks st) (ss/corestate-r2 st)
+      (vec (ss/corestate-profile st) (ss/corestate-handle-id st) (ss/corestate-phase st) (ss/corestate-sel-slot st)
+           (ss/corestate-pending-group-lsn st) (ss/corestate-pending-flush-lsn st) (ss/corestate-open-free-bytes st)
+           (ss/corestate-gc-headroom st) (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
+           (ss/corestate-decode-budget st) (len (ss/corestate-staged-tids st)))))
+  ;; A register segment and an index entry that differ by n alone.
+  (def- seg ((n i64)) -> sg/SegEntry (sg/make-segentry (sg/SEG-KIND-REGISTERS) (cat "reg-" (str n)) n n n n n))
+  (def- index ((id i64)) -> sg/StructEntry (sg/make-structentry id 1 (sg/STRUCT-KIND-INDEX) t))
+
+  ;; A READY state in which no two compared slots of one type hold the same value, so any swap of neighbors shows.
+  (def- distinct-state ((eng en/Engine)) -> State
+    (let* ((st0 (ss/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES) 1 13))
+           (st1 (ss/cs-make-open st0 21 (ss/PHASE-READY) eng 11 12 22 nil nil nil nil 23 24 25 26 nil nil nil
+                  (map) (map) 0 nil (map) 0 (list (index 41)) (seg 31) (map 51 (pr/MvInt 51)) (ss/r2-init-open 61 0 1)))
+           (st2 (ss/core-state-with-ready-step st1 eng (ss/corestate-live st1) 11 12 27 28
+                  (map 71 (ss/make-stagedwriteinfo nil nil nil 14 0 nil 0)) 72
+                  (list (cd/OpDel 1 73)) (list (cons 1 74)))))
+      (ss/core-state-with-reg-segs st2 eng (seg 31) (seg 32))))
+
+  ;; Run every updater on that state and compare all fields with the old ones, except those it was given.
+  (def test-state-updates () -> bool
+    (let* ((created (fx/c-call (fx/core-state) (wire/fast-notes "saltU001")))
+           (eng (or (core/corestate-eng (car created)) (error "no engine")))
+           (st (distinct-state eng)) (old (fields st)) (r2 (ss/r2-init-open 62 0 1)) (specs (map 52 (pr/MvInt 52)))
+           (live (match (lv/live-empty 5) ((res/Ok r) r) ((res/Err _) (error "live-empty"))))
+           (is (lambda ((name str) (new State) (want Fields)) -> bool (fx/chk name (equal (fields new) want)))))
+      (and (is "with-eng" (ss/core-state-with-eng st nil) (Fields-with-eng old nil))
+           (is "with-live" (ss/core-state-with-live st live specs)
+             (Fields-with-specs (Fields-with-live old live) specs))
+           (is "with-sync" (ss/core-state-with-sync st 15 16 17)
+             (Fields-with-mgr (Fields-with-staged-rep (Fields-with-rep old 15) 16) 17))
+           (is "with-reg-segs" (ss/core-state-with-reg-segs st nil (seg 33) (seg 34))
+             (Fields-with-pending (Fields-with-active (Fields-with-eng old nil) (seg 33)) (seg 34)))
+           (is "with-r2" (ss/core-state-with-r2 st r2) (Fields-with-r2 old r2))
+           (is "with-structs" (ss/core-state-drop-struct st (sg/STRUCT-KIND-INDEX) 41) (Fields-with-structs old nil))
+           (is "register-struct"
+             (match (ss/core-state-register-struct st (index 42))
+               ((res/Ok s) s)
+               ((res/Err _) (error "register-struct")))
+             (Fields-with-structs old (list (index 42) (index 41))))
+           (is "clear-step-meta" (ss/core-state-clear-step-meta st)
+             (Fields-with-drops (Fields-with-ops (Fields-with-lsn old 0) nil) nil))))))
