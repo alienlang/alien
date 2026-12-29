@@ -13,6 +13,7 @@
 ;;; functions, and tagged_probe.aln refuses one that never ran or never got a 0xb4 address. Planted edits of the driver, such
 ;;; as a call that never runs, must fail there.
 (import ml.cabi_harness :as ch)
+(import abi_objs :as abi)
 (import touch.layout_build :as layout-build)
 (import sh)
 (import str :as s)
@@ -36,9 +37,9 @@
     (if (fx= (at r 0) 0) (at r 1)
       (error (cat (s/join-nonempty argv " ") "\nexited " (str (at r 0)) "\n" (at r 1) (at r 2))))))
 
-;; Maximum parallel worker count for sh/run-parallel, clamped to 1..16.
+;; Limit parallel compiles and mutants on shared hosts.
 (def- jobs () -> i64 !exec
-  (let ((n (sh/nproc))) (cond ((fx< n 1) 4) ((fx> n 16) 16) (t n))))
+  (let ((n (sh/nproc))) (cond ((fx< n 1) 4) ((fx> n 8) 8) (t n))))
 
 ;; Run up to (jobs) compilers or linkers at a time. Each must succeed.
 (def- built! ((cmds (list (list str)))) -> i64 (!io !fs-ro !exec !actors !try)
@@ -65,8 +66,8 @@
 (def- objs-of ((dir str) (srcs (list str))) -> (list str)
   (if (null srcs) nil (cons (obj-of dir (car srcs)) (objs-of dir (cdr srcs)))))
 
-;; The compiler of src, which is the leaf `path` or a copy of it with a fault. --emit-leaf-sigs lets tagged_sha256.als name the
-;; codec leaf. Only the host leaf keeps state, its class references.
+;; The compiler of src, which is the leaf `path` or a copy of it with a fault.
+;; Only the host leaf keeps state, its class references.
 (def- leaf-cmd ((path str) (src str) (obj str) (l leg)) -> (list str)
   (leaf src obj (at l 1) (at l 2)
         (append (if (equal path "ext/touch/android/am_android_leaf_s.aln") (list "--allow-static-mut") nil)
@@ -85,15 +86,13 @@
           (list "--lib-dir" dir "--lib-dir" (here) "--strict-types" "--caps" "ffi,io,fs-ro" "-O2" "--verify-ir"
                 "--file" (cat dir "tagged_driver.aln") "--out-obj" obj)))
 
-;; The driver, the tagged heap and the hash.
+;; The driver and its custom tagged heap and counter slab. Only the hash is shared.
 (def- driver-srcs () -> (list str)
-  (list (cat (here) "tagged_driver.aln") (cat (here) "tagged_heap.als") (cat (here) "tagged_sha256.als")))
+  (list (cat (here) "tagged_driver.aln") (cat (here) "tagged_heap.als")))
 (def- driver-cmds ((dir str) (arch str)) -> (list (list str))
   (let ((srcs (driver-srcs)))
     (list (driver-cmd (here) (obj-of dir (car srcs)) arch)
-          (leaf (cadr srcs) (obj-of dir (cadr srcs)) arch "-O2" (list "--allow-static-mut" "--verify-ir"))
-          (leaf (car (cddr srcs)) (obj-of dir (car (cddr srcs))) arch "-O2"
-                (list "--verify-ir" "--allow-extern-leaf" "am_codec_s_digest")))))
+          (leaf (cadr srcs) (obj-of dir (cadr srcs)) arch "-O2" (list "--allow-static-mut" "--verify-ir")))))
 
 ;; Send the heap calls of the driver and of the engine to the tagged heap.
 (def- wraps ((pre str)) -> (list str)
@@ -250,7 +249,7 @@
     (prep-run-dir dir app-bytes (cases))
     (built! (cons (probe-cmd dir (at l 1)) (append (driver-cmds dir (at l 1)) (append (leaf-cmds dir l srcs) (c-cmds dir l cs)))))
     (let* ((own (cons (probed l (obj-of dir (car (driver-srcs)))) (objs-of dir (cons "probe" (cdr (driver-srcs))))))
-           (objs (append own (append (at l 6) (append (objs-of dir srcs) (objs-of dir cs)))))
+           (objs (append own (abi/sha256-objects (cat (at l 1) "-linux") dir) (at l 6) (objs-of dir srcs) (objs-of dir cs)))
            (r (run-linked dir "driver" l objs (cases))))
       (if (not (passed? r))
         (error (cat (at l 0) " exited " (str (at r 0)) "\n" (at r 1) (at r 2))) nil)
