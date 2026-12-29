@@ -1,0 +1,784 @@
+;;; ext/ml/rt_aln/core/arena_planner.aln -- Pure planning for one compiled plan: packs intermediates into one scratch
+;;; arena, keys cached arenas by input signature, and journals KV cursors for rollback. Works under --caps none.
+;;; Only its test uses it so far.
+;;;
+;;; Liveness turns ops into one interval per slot, inclusive at both ends: a value written by op 1 and a value last read
+;;; by op 1 conflict, because op 1 may need both at once. A linear chain therefore needs exactly two buffers.
+;;;
+;;; Packing places slots with the same rules and in the same order as w5a_cp_arena_pack, which ext/ml/rt_plan.h calls
+;;; for CUDA arenas, so both give every block the same offset. There a slot is numbered by the op that defines it; here
+;;; slots may start in any order, so equal starts are ordered by slot index.
+;;;   - Up to 256 slots: largest block first, each into the tightest gap no conflicting block occupies.
+;;;   - Above 256 slots: a sweep in start order. Blocks that ended leave an expiry min-heap and become free gaps, which
+;;;     merge with adjacent gaps; a gap that reaches the end of the arena pulls that end back. Each block then takes the
+;;;     lowest gap that fits, found in an AVL tree of gaps, or extends the arena. This is O(n log n).
+;;; Every layout is checked before it is returned: a sweep over the plan keeps live blocks in an AVL tree by offset and
+;;; compares each new block with its two neighbors, which is enough because live blocks never overlap one another.
+;;;
+;;; A zero size excludes a slot, such as an output that the caller owns. An output may instead stay in the arena if
+;;; arena-pin-outputs keeps it live to the end of the plan. The KV journal records cursors, not bytes, so it covers
+;;; appends that leave the bytes below the cursor alone.
+
+(module core.arena_planner
+  (import core.error :only (rt-ok rt-err ERR-INVALID-ARG ERR-INTERNAL))
+  (export ArenaOp make-arenaop arenaop-defs arenaop-uses
+          LiveRange make-liverange liverange-first-def liverange-last-use
+          ArenaLayout arenalayout-total-bytes arenalayout-offsets
+          arenalayout-peak-live-slots arenalayout-reuse-ratio
+          PlanInput make-planinput planinput-dtype planinput-shape
+          planinput-nbytes planinput-device-flags planinput-ptr-align
+          PlanSig plansig-hash plansig-inputs
+          KvTxn
+          arena-align-cpu arena-align-cuda arena-max-bytes arena-max-slots
+          live-range-dead? compute-liveness arena-pin-outputs
+          pack-arena-intervals audit-arena-layout make-plan-sig plan-sig-equal?
+          kv-txn-new kv-txn-len kv-txn-record! kv-txn-rollback!)
+
+  ;; The error for a plan that breaks rule why, which the message names. Only a broken packer is an internal error.
+  (def- refuse ((why sym)) -> (pair sym any)
+    (rt-err (if (eq why 'internal-overlap) (ERR-INTERNAL) (ERR-INVALID-ARG))
+      (cat "arena planner: " (symbol-to-string why))))
+
+  ;; One compiled plan op reduced to what liveness needs: slot indices it writes and reads.
+  ;; Register, input, and handle distinctions stay with the caller, who numbers only arena slots.
+  (struct ArenaOp (defs (vec i64)) (uses (vec i64)))
+
+  ;; A slot's inclusive live interval in op indices; (-1, -1) means nothing ever defined it.
+  (struct LiveRange (first-def i64) (last-use i64))
+
+  ;; A finished arena: buffer size, one offset per slot (-1 when unpacked), and reuse evidence.
+  ;; Reuse ratio is the sum of aligned packed sizes over total bytes, so 10.0 means a tenth the memory.
+  (struct ArenaLayout (total-bytes i64) (offsets (vec i64))
+          (peak-live-slots i64) (reuse-ratio f64))
+
+  ;; One plan input as the cache sees it, with dtype and device flags as caller-defined codes.
+  ;; Pointer alignment is a class the caller guarantees (say 256), not an address, so a moved
+  ;; buffer that kept its alignment still hits the cache; use 1 for an empty or null input.
+  (struct PlanInput (dtype i64) (shape (vec i64)) (nbytes i64)
+          (device-flags i64) (ptr-align i64))
+
+  ;; A cache key whose hash rejects almost every miss in O(1); equality still confirms every field.
+  ;; The constructor stays private, because a forged hash would quietly break that contract.
+  (struct PlanSig (hash i64) (inputs (vec PlanInput)))
+
+  ;; One KV cursor as it stood before the step first touched it.
+  (struct KvUndo (kv-id i64) (old-len i64))
+
+  ;; A transaction journal: entries, newest first so rollback needs no reversal, and the set of cache ids they cover.
+  ;; The trailing ! in the operations below is a naming convention only: values stay immutable.
+  (struct KvTxn (entries (list KvUndo)) (seen (map i64 bool)))
+
+  ;; CPU arena block alignment, one cache line, matching the C plan's host arena.
+  (def arena-align-cpu () -> i64 64)
+
+  ;; CUDA arena block alignment, matching the C plan's graph-capture arena.
+  (def arena-align-cuda () -> i64 256)
+
+  ;; Ceiling on any arena or input (2^48 bytes), far above real devices and far below overflow.
+  (def arena-max-bytes () -> i64 281474976710656)
+
+  ;; Ceiling on slots or ops in one plan, comfortably above the C plan's 16384 ops.
+  (def arena-max-slots () -> i64 65536)
+
+  ;; Most inputs one plan may take, as in the C plan.
+  (def- max-inputs () -> i64 4096)
+
+  ;; Most dimensions one input shape may carry, as in the C plan's op descriptor.
+  (def- max-rank () -> i64 8)
+
+  ;; Modulus keeping every hash step inside fixnum range without giving up much spread.
+  (def- hash-modulus () -> i64 1000000007)
+
+  ;; True when nothing ever defined this slot, so the packer leaves it unpacked.
+  (def live-range-dead? ((r LiveRange)) -> bool
+    (and (= (liverange-first-def r) -1) (= (liverange-last-use r) -1)))
+
+  ;; True for positive powers of two, the only alignments offset arithmetic can honor exactly.
+  (def- power-of-two? ((x i64)) -> bool
+    (and (> x 0) (= (fxand x (- x 1)) 0)))
+
+  ;; Round a size up to the alignment; callers have already bounded both well away from overflow.
+  (def- align-up ((size i64) (align i64)) -> i64
+    (* (/ (+ size (- align 1)) align) align))
+
+  ;; ---- Liveness ----
+
+  ;; Reject slot indices outside the plan before any affine update starts, so building cannot fail.
+  (def- check-refs ((refs (vec i64)) (i i64) (n-slots i64)) -> (? sym)
+    (cond
+      ((>= i (vec-len refs)) nil)
+      ((or (< (vec-ref refs i) 0) (>= (vec-ref refs i) n-slots)) 'slot-out-of-range)
+      (t (check-refs refs (+ i 1) n-slots))))
+
+  ;; Check every op's definitions and uses against the slot count.
+  (def- check-ops ((ops (vec ArenaOp)) (i i64) (n-slots i64)) -> (? sym)
+    (if (>= i (vec-len ops))
+      nil
+      (let ((bad (or (check-refs (arenaop-defs (vec-ref ops i)) 0 n-slots)
+                     (check-refs (arenaop-uses (vec-ref ops i)) 0 n-slots))))
+        (if bad bad (check-ops ops (+ i 1) n-slots)))))
+
+  ;; Record a write at op i. A slot read before any write stays poisoned as (-1, last-use),
+  ;; because a later write must not hide the bad read. Ops come in order, so i is never before last-use.
+  (def- note-def ((r LiveRange) (i i64)) -> LiveRange
+    (cond
+      ((live-range-dead? r) (make-liverange i i))
+      ((= (liverange-first-def r) -1) r)
+      (t (make-liverange (liverange-first-def r) i))))
+
+  ;; Record a read at op i, extending a live slot or poisoning one nothing has defined yet.
+  (def- note-use ((r LiveRange) (i i64)) -> LiveRange
+    (make-liverange (liverange-first-def r) i))
+
+  ;; Fold one op's references into the ranges, reads first so a fresh slot that is read and
+  ;; written in the same op is use-before-def: the read has no definition yet. An in-place op
+  ;; on an already defined slot still reads as defined, because its first-def is set.
+  (def- apply-refs ((ranges (!vec LiveRange)) (refs (vec i64)) (j i64)
+                    (i i64) (is-def bool)) -> (!vec LiveRange)
+    (if (>= j (vec-len refs))
+      ranges
+      (let* ((slot (vec-ref refs j))
+             (old (vec-ref ranges slot)))
+        (apply-refs (vec-set ranges slot (if is-def (note-def old i) (note-use old i)))
+          refs (+ j 1) i is-def))))
+
+  ;; Walk the ops in order, which is what lets first-def and last-use fall out of one pass.
+  (def- apply-ops ((ranges (!vec LiveRange)) (ops (vec ArenaOp)) (i i64)) -> (!vec LiveRange)
+    (if (>= i (vec-len ops))
+      ranges
+      (let* ((op (vec-ref ops i))
+             ((r1 (!vec LiveRange)) (apply-refs ranges (arenaop-uses op) 0 i nil)))
+        (apply-ops (apply-refs r1 (arenaop-defs op) 0 i t) ops (+ i 1)))))
+
+  ;; Find a slot that was read before anything defined it, if the walk left one poisoned.
+  (def- check-poisoned ((ranges (vec LiveRange)) (i i64)) -> (? sym)
+    (cond
+      ((>= i (vec-len ranges)) nil)
+      ((and (= (liverange-first-def (vec-ref ranges i)) -1)
+            (>= (liverange-last-use (vec-ref ranges i)) 0))
+       'use-before-def)
+      (t (check-poisoned ranges (+ i 1)))))
+
+  ;; Compute each slot's interval as [first definition, last use], with (-1, -1) for dead slots.
+  ;; A slot defined but never read is live at its writing op, and a redefined slot keeps one
+  ;; interval spanning the whole story, which wastes a little space but never aliases live data.
+  (def compute-liveness ((n-slots i64) (ops (vec ArenaOp)))
+    -> (pair sym any)
+    (cond
+      ((or (< n-slots 0) (> n-slots (arena-max-slots))) (refuse 'bad-slot-count))
+      ((> (vec-len ops) (arena-max-slots)) (refuse 'too-many-ops))
+      (t (let ((bad (check-ops ops 0 n-slots)))
+           (if bad
+             (refuse bad)
+             (let* ((ranges (apply-ops (vec-make n-slots (make-liverange -1 -1)) ops 0))
+                    (poisoned (check-poisoned ranges 0)))
+               (if poisoned (refuse poisoned) (rt-ok ranges))))))))
+
+  ;; Reject pins naming dead, missing, or not-yet-defined slots before copying anything.
+  ;; A slot whose first-def is -1 was never defined, so it can never be pinned.
+  (def- check-pins ((ranges (vec LiveRange)) (outputs (vec i64)) (j i64) (end-op i64)) -> (? sym)
+    (cond
+      ((>= j (vec-len outputs)) nil)
+      ((or (< (vec-ref outputs j) 0) (>= (vec-ref outputs j) (vec-len ranges))) 'slot-out-of-range)
+      ((< (liverange-first-def (vec-ref ranges (vec-ref outputs j))) 0) 'dead-output)
+      ((< end-op (liverange-first-def (vec-ref ranges (vec-ref outputs j)))) 'pin-before-def)
+      (t (check-pins ranges outputs (+ j 1) end-op))))
+
+  ;; Extend each pinned slot to end-op without ever shrinking an interval that already ran longer.
+  (def- apply-pins ((ranges (!vec LiveRange)) (outputs (vec i64)) (j i64)
+                    (end-op i64)) -> (!vec LiveRange)
+    (if (>= j (vec-len outputs))
+      ranges
+      (let* ((slot (vec-ref outputs j))
+             (r (vec-ref ranges slot))
+             (last (if (> end-op (liverange-last-use r)) end-op (liverange-last-use r))))
+        (apply-pins (vec-set ranges slot (make-liverange (liverange-first-def r) last))
+          outputs (+ j 1) end-op))))
+
+  ;; Keep plan outputs live through end-op (usually the op count), so the packer never reuses
+  ;; a result the caller still expects to read. Duplicate outputs are harmless.
+  (def arena-pin-outputs ((ranges (vec LiveRange)) (outputs (vec i64)) (end-op i64))
+    -> (pair sym any)
+    (if (< end-op 0)
+      (refuse 'bad-end-op)
+      (let ((bad (check-pins ranges outputs 0 end-op)))
+        (if bad
+          (refuse bad)
+          (let (((fresh (!vec LiveRange)) (vec-append ranges (vec))))
+            (rt-ok (apply-pins fresh outputs 0 end-op)))))))
+
+  ;; ---- Packing input checks ----
+
+  ;; True when this slot wants arena bytes: something defined it and it is not owned elsewhere.
+  (def- packed? ((ranges (vec LiveRange)) (sizes (vec i64)) (i i64)) -> bool
+    (and (not (live-range-dead? (vec-ref ranges i))) (> (vec-ref sizes i) 0)))
+
+  ;; Validate one slot's interval and size, including a size whose alignment crosses the ceiling.
+  ;; Dead slots skip the checks that only matter for placement, so stale sizes stay harmless.
+  (def- check-slot ((ranges (vec LiveRange)) (sizes (vec i64)) (i i64) (align i64)) -> (? sym)
+    (let ((r (vec-ref ranges i)) (size (vec-ref sizes i)))
+      (cond
+        ((< size 0) 'negative-size)
+        ((live-range-dead? r) nil)
+        ((or (< (liverange-first-def r) 0)
+             (< (liverange-last-use r) (liverange-first-def r))
+             (> (liverange-last-use r) 2147483647))
+         'bad-interval)
+        ((or (> size (arena-max-bytes)) (> (align-up size align) (arena-max-bytes))) 'arena-overflow)
+        (t nil))))
+
+  ;; Validate every slot up front, since the affine packing loops have no error channel of their own.
+  (def- check-slots ((ranges (vec LiveRange)) (sizes (vec i64)) (i i64) (align i64)) -> (? sym)
+    (if (>= i (vec-len ranges))
+      nil
+      (let ((bad (check-slot ranges sizes i align)))
+        (if bad bad (check-slots ranges sizes (+ i 1) align)))))
+
+  ;; Name the first rule that a packing request breaks, or nil when it can be packed.
+  (def- check-request ((ranges (vec LiveRange)) (sizes (vec i64)) (align i64)) -> (? sym)
+    (cond
+      ((not (= (vec-len ranges) (vec-len sizes))) 'length-mismatch)
+      ((> (vec-len ranges) (arena-max-slots)) 'bad-slot-count)
+      ((or (not (power-of-two? align)) (> align 1048576)) 'bad-alignment)
+      (t (check-slots ranges sizes 0 align))))
+
+  ;; Precompute aligned sizes, zero for slots the packer will skip.
+  (def- fill-aligned ((out (!vec i64)) (ranges (vec LiveRange)) (sizes (vec i64))
+                      (i i64) (align i64)) -> (!vec i64)
+    (if (>= i (vec-len ranges))
+      out
+      (fill-aligned (vec-set out i (if (packed? ranges sizes i) (align-up (vec-ref sizes i) align) 0))
+        ranges sizes (+ i 1) align)))
+
+  ;; ---- Min-heap of slots by position ----
+  ;;
+  ;; Word 0 holds the entry count and entries start at word 1, so the children of i are 2i and 2i+1. One integer holds
+  ;; both a position in the plan and a slot, which orders entries by position first and slot index second.
+
+  ;; Combine a position (at most 2^33) and a slot (below arena-max-slots) into one heap entry.
+  (def- entry-of ((pos i64) (slot i64)) -> i64 (fx+ (fx* pos 65536) slot))
+
+  ;; The two halves of an entry.
+  (def- entry-pos ((entry i64)) -> i64 (fxshr entry 16))
+  (def- entry-slot ((entry i64)) -> i64 (fxand entry 65535))
+
+  ;; Add one entry in O(log n), or O(1) when entries arrive in order.
+  (def- heap-push ((h !i64-vec) (entry i64)) -> !i64-vec
+    (let ((n (fx+ (i64-vec-ref h 0) 1)))
+      (heap-rise (i64-vec-set h 0 n) n entry)))
+
+  ;; Move the hole at i up past larger parents, then fill it.
+  (def- heap-rise ((h !i64-vec) (i i64) (entry i64)) -> !i64-vec
+    (if (fx= i 1)
+      (i64-vec-set h 1 entry)
+      (let* ((up (fxshr i 1)) (parent (i64-vec-ref h up)))
+        (if (fx<= parent entry)
+          (i64-vec-set h i entry)
+          (heap-rise (i64-vec-set h i parent) up entry)))))
+
+  ;; Remove the smallest entry, word 1, from a heap that is not empty.
+  (def- heap-drop ((h !i64-vec)) -> !i64-vec
+    (let* ((n (i64-vec-ref h 0)) (last (i64-vec-ref h n)))
+      (heap-sink (i64-vec-set h 0 (fx- n 1)) 1 (fx- n 1) last)))
+
+  ;; Move the hole at i down past smaller children, then fill it.
+  (def- heap-sink ((h !i64-vec) (i i64) (n i64) (entry i64)) -> !i64-vec
+    (let ((kid (fx* i 2)))
+      (if (fx> kid n)
+        (i64-vec-set h i entry)
+        (let* ((right? (and (fx< kid n) (fx< (i64-vec-ref h (fx+ kid 1)) (i64-vec-ref h kid))))
+               (least (if right? (fx+ kid 1) kid))
+               (value (i64-vec-ref h least)))
+          (if (fx>= value entry)
+            (i64-vec-set h i entry)
+            (heap-sink (i64-vec-set h i value) least n entry))))))
+
+  ;; Queue every packed slot at its first definition.
+  (def- push-starts ((h !i64-vec) (ranges (vec LiveRange)) (aligned (vec i64)) (i i64)) -> !i64-vec
+    (cond
+      ((fx>= i (vec-len ranges)) h)
+      ((fx= (vec-ref aligned i) 0) (push-starts h ranges aligned (fx+ i 1)))
+      (t (push-starts (heap-push h (entry-of (liverange-first-def (vec-ref ranges i)) i)) ranges aligned (fx+ i 1)))))
+
+  ;; ---- AVL tree of byte ranges by offset ----
+  ;;
+  ;; One flat vector holds the whole tree, so updates are in place and allocate nothing. Word 0 is the root of whichever
+  ;; subtree was rebuilt last, which is how the recursive updates return it. Word 1 is the packer's arena end. Node i
+  ;; takes six words from 6i+2: offset, size, largest size in its subtree, left child, right child, height. Node 0 is
+  ;; the empty tree, all zeros. Slot s owns node s+1 and enters a tree once, so a node is never needed twice. Recursion
+  ;; is as deep as the tree, under 24 levels at arena-max-slots.
+
+  ;; Words of node i.
+  (def- off-at ((i i64)) -> i64 (fx+ (fx* i 6) 2))
+  (def- size-at ((i i64)) -> i64 (fx+ (fx* i 6) 3))
+  (def- widest-at ((i i64)) -> i64 (fx+ (fx* i 6) 4))
+  (def- left-at ((i i64)) -> i64 (fx+ (fx* i 6) 5))
+  (def- right-at ((i i64)) -> i64 (fx+ (fx* i 6) 6))
+  (def- height-at ((i i64)) -> i64 (fx+ (fx* i 6) 7))
+
+  ;; An empty tree with room for one node per slot.
+  (def- tree-new ((n-slots i64)) -> !i64-vec (i64-vec-make (fx+ (fx* n-slots 6) 8) 0))
+
+  ;; The larger of two integers.
+  (def- larger ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Recompute the height and the widest range of node i from its children.
+  (def- tree-refresh ((tr !i64-vec) (i i64)) -> !i64-vec
+    (let* ((l (i64-vec-ref tr (left-at i)))
+           (r (i64-vec-ref tr (right-at i)))
+           (height (fx+ 1 (larger (i64-vec-ref tr (height-at l)) (i64-vec-ref tr (height-at r)))))
+           (widest (larger (i64-vec-ref tr (size-at i))
+                     (larger (i64-vec-ref tr (widest-at l)) (i64-vec-ref tr (widest-at r))))))
+      (i64-vec-set (i64-vec-set tr (height-at i) height) (widest-at i) widest)))
+
+  ;; Rotate the subtree at i to the right, which makes its left child the root.
+  (def- rotate-right ((tr !i64-vec) (i i64)) -> !i64-vec
+    (let* ((l (i64-vec-ref tr (left-at i)))
+           (mid (i64-vec-ref tr (right-at l)))
+           ((moved !i64-vec) (i64-vec-set (i64-vec-set tr (left-at i) mid) (right-at l) i)))
+      (i64-vec-set (tree-refresh (tree-refresh moved i) l) 0 l)))
+
+  ;; Rotate the subtree at i to the left, which makes its right child the root.
+  (def- rotate-left ((tr !i64-vec) (i i64)) -> !i64-vec
+    (let* ((r (i64-vec-ref tr (right-at i)))
+           (mid (i64-vec-ref tr (left-at r)))
+           ((moved !i64-vec) (i64-vec-set (i64-vec-set tr (right-at i) mid) (left-at r) i)))
+      (i64-vec-set (tree-refresh (tree-refresh moved i) r) 0 r)))
+
+  ;; How many levels the left subtree of i is taller than the right one.
+  (def- tilt ((tr &i64-vec) (i i64)) -> i64
+    (fx- (i64-vec-ref tr (height-at (i64-vec-ref tr (left-at i))))
+         (i64-vec-ref tr (height-at (i64-vec-ref tr (right-at i))))))
+
+  ;; Restore AVL balance at i after one of its subtrees changed height by at most one level.
+  (def- tree-balance ((tr0 !i64-vec) (i i64)) -> !i64-vec
+    (let* (((tr1 !i64-vec) (tree-refresh tr0 i))
+           (lean (tilt tr1 i))
+           (l (i64-vec-ref tr1 (left-at i)))
+           (r (i64-vec-ref tr1 (right-at i))))
+      (cond
+        ((fx> lean 1)
+         (if (fx< (tilt tr1 l) 0)
+           (rotate-right (hang-root (rotate-left tr1 l) (left-at i)) i)
+           (rotate-right tr1 i)))
+        ((fx< lean -1)
+         (if (fx> (tilt tr1 r) 0)
+           (rotate-left (hang-root (rotate-right tr1 r) (right-at i)) i)
+           (rotate-left tr1 i)))
+        (t (i64-vec-set tr1 0 i)))))
+
+  ;; Store the subtree that was rebuilt last into a child word of its parent.
+  (def- hang-root ((tr !i64-vec) (word i64)) -> !i64-vec
+    (let ((root (i64-vec-ref tr 0)))
+      (i64-vec-set tr word root)))
+
+  ;; Insert the range (off, size) as node i below cur. No range in the tree starts at off.
+  (def- tree-insert ((tr !i64-vec) (cur i64) (i i64) (off i64) (size i64)) -> !i64-vec
+    (if (fx= cur 0)
+      (tree-balance (i64-vec-set (i64-vec-set tr (off-at i) off) (size-at i) size) i)
+      (let* ((word (if (fx< off (i64-vec-ref tr (off-at cur))) (left-at cur) (right-at cur)))
+             (child (i64-vec-ref tr word)))
+        (tree-balance (hang-root (tree-insert tr child i off size) word) cur))))
+
+  ;; Lowest node of the nonempty subtree at i.
+  (def- tree-lowest ((tr &i64-vec) (i i64)) -> i64
+    (let ((l (i64-vec-ref tr (left-at i))))
+      (if (fx= l 0) i (tree-lowest tr l))))
+
+  ;; Delete the range that starts at off below cur. A node with two children takes over the range of its
+  ;; successor, whose own node then leaves the tree instead.
+  (def- tree-delete ((tr !i64-vec) (cur i64) (off i64)) -> !i64-vec
+    (let ((here (i64-vec-ref tr (off-at cur)))
+          (l (i64-vec-ref tr (left-at cur)))
+          (r (i64-vec-ref tr (right-at cur))))
+      (cond
+        ((fx= cur 0) (i64-vec-set tr 0 0))
+        ((fx< off here) (tree-balance (hang-root (tree-delete tr l off) (left-at cur)) cur))
+        ((fx> off here) (tree-balance (hang-root (tree-delete tr r off) (right-at cur)) cur))
+        ((fx= l 0) (i64-vec-set tr 0 r))
+        ((fx= r 0) (i64-vec-set tr 0 l))
+        (t (let* ((next (tree-lowest tr r))
+                  (next-off (i64-vec-ref tr (off-at next)))
+                  (next-size (i64-vec-ref tr (size-at next)))
+                  ((moved !i64-vec) (i64-vec-set (i64-vec-set tr (off-at cur) next-off) (size-at cur) next-size)))
+             (tree-balance (hang-root (tree-delete moved r next-off) (right-at cur)) cur))))))
+
+  ;; Cut need bytes off the front of the range that starts at off. It stays between the same neighbors, so only the
+  ;; widest sizes on the way back up change, and word 0 keeps the root.
+  (def- tree-trim ((tr !i64-vec) (cur i64) (off i64) (need i64)) -> !i64-vec
+    (let ((here (i64-vec-ref tr (off-at cur)))
+          (size (i64-vec-ref tr (size-at cur)))
+          (l (i64-vec-ref tr (left-at cur)))
+          (r (i64-vec-ref tr (right-at cur))))
+      (cond
+        ((fx< off here) (tree-refresh (tree-trim tr l off need) cur))
+        ((fx> off here) (tree-refresh (tree-trim tr r off need) cur))
+        (t (tree-refresh
+             (i64-vec-set (i64-vec-set tr (off-at cur) (fx+ off need)) (size-at cur) (fx- size need)) cur)))))
+
+  ;; Lowest range below cur with at least need bytes, or 0. The widest sizes tell which side to descend.
+  (def- tree-first-fit ((tr &i64-vec) (cur i64) (need i64)) -> i64
+    (let ((l (i64-vec-ref tr (left-at cur))))
+      (cond
+        ((fx= cur 0) 0)
+        ((fx>= (i64-vec-ref tr (widest-at l)) need) (tree-first-fit tr l need))
+        ((fx>= (i64-vec-ref tr (size-at cur)) need) cur)
+        (t (tree-first-fit tr (i64-vec-ref tr (right-at cur)) need)))))
+
+  ;; Nearest range that starts at or before off, or best when the subtree at cur has none.
+  (def- tree-before ((tr &i64-vec) (cur i64) (off i64) (best i64)) -> i64
+    (cond
+      ((fx= cur 0) best)
+      ((fx<= (i64-vec-ref tr (off-at cur)) off) (tree-before tr (i64-vec-ref tr (right-at cur)) off cur))
+      (t (tree-before tr (i64-vec-ref tr (left-at cur)) off best))))
+
+  ;; Nearest range that starts after off, or best when the subtree at cur has none.
+  (def- tree-after ((tr &i64-vec) (cur i64) (off i64) (best i64)) -> i64
+    (cond
+      ((fx= cur 0) best)
+      ((fx> (i64-vec-ref tr (off-at cur)) off) (tree-after tr (i64-vec-ref tr (left-at cur)) off cur))
+      (t (tree-after tr (i64-vec-ref tr (right-at cur)) off best))))
+
+  ;; One past the last byte of node i.
+  (def- range-end ((tr &i64-vec) (i i64)) -> i64
+    (fx+ (i64-vec-ref tr (off-at i)) (i64-vec-ref tr (size-at i))))
+
+  ;; ---- Placement above 256 slots: a sweep in start order ----
+
+  ;; Free the block of one ended slot. Adjacent gaps merge with it. If the merged gap reaches the arena end, the end
+  ;; moves back to where the gap starts; otherwise the gap joins the tree.
+  (def- gap-free ((tr !i64-vec) (slot i64) (off i64) (size i64)) -> !i64-vec
+    (let* ((root (i64-vec-ref tr 0))
+           (before (tree-before tr root off 0))
+           (after (tree-after tr root off 0))
+           (after-off (i64-vec-ref tr (off-at after)))
+           (join-before (and (fx> before 0) (fx= (range-end tr before) off)))
+           (join-after (and (fx> after 0) (fx= (fx+ off size) after-off)))
+           (lo (if join-before (i64-vec-ref tr (off-at before)) off))
+           (hi (if join-after (range-end tr after) (fx+ off size)))
+           ((tr1 !i64-vec) (if join-before (tree-delete tr root lo) tr))
+           (root1 (i64-vec-ref tr1 0))
+           ((tr2 !i64-vec) (if join-after (tree-delete tr1 root1 after-off) tr1))
+           (root2 (i64-vec-ref tr2 0)))
+      (if (fx= hi (i64-vec-ref tr2 1))
+        (i64-vec-set tr2 1 lo)
+        (tree-insert tr2 root2 (fx+ slot 1) lo (fx- hi lo)))))
+
+  ;; Take need bytes at off: from the front of a gap, or past the arena end when gap is 0.
+  (def- gap-take ((tr !i64-vec) (gap i64) (off i64) (need i64)) -> !i64-vec
+    (let ((root (i64-vec-ref tr 0)))
+      (cond
+        ((fx= gap 0) (i64-vec-set tr 1 (fx+ off need)))
+        ((fx= (i64-vec-ref tr (size-at gap)) need) (tree-delete tr root off))
+        (t (tree-trim tr root off need)))))
+
+  ;; Place slots in start order. Blocks that ended before the next start are freed first, earliest end first. When a
+  ;; block would pass the ceiling the sweep stops, and the offsets still at -1 report the overflow.
+  (def- place-sweep ((starts !i64-vec) (ends !i64-vec) (gaps !i64-vec) (offsets (!vec i64))
+                     (ranges (vec LiveRange)) (aligned (vec i64))) -> (!vec i64)
+    (let ((next (i64-vec-ref starts 1)) (ended (i64-vec-ref ends 1)))
+      (cond
+        ((fx= (i64-vec-ref starts 0) 0) offsets)
+        ((and (fx> (i64-vec-ref ends 0) 0) (fx< (entry-pos ended) (entry-pos next)))
+         (let* ((slot (entry-slot ended)) (off (vec-ref offsets slot)))
+           (place-sweep starts (heap-drop ends) (gap-free gaps slot off (vec-ref aligned slot)) offsets
+             ranges aligned)))
+        (t (let* ((slot (entry-slot next))
+                  (need (vec-ref aligned slot))
+                  (gap (tree-first-fit gaps (i64-vec-ref gaps 0) need))
+                  (off (if (fx= gap 0) (i64-vec-ref gaps 1) (i64-vec-ref gaps (off-at gap)))))
+             (if (fx> need (fx- (arena-max-bytes) off))
+               offsets
+               (place-sweep (heap-drop starts)
+                 (heap-push ends (entry-of (liverange-last-use (vec-ref ranges slot)) slot))
+                 (gap-take gaps gap off need) (vec-set offsets slot off) ranges aligned)))))))
+
+  ;; ---- Placement up to 256 slots: largest block first, tightest gap ----
+
+  ;; Insert a slot behind every block at least as large, so equal sizes keep start order.
+  (def- insert-by-size ((slot i64) (sorted (list i64)) (aligned (vec i64))) -> (list i64)
+    (cond
+      ((null sorted) (list slot))
+      ((> (vec-ref aligned slot) (vec-ref aligned (car sorted))) (cons slot sorted))
+      (t (cons (car sorted) (insert-by-size slot (cdr sorted) aligned)))))
+
+  ;; Drain the start queue into placement order. Big blocks go first because small ones fit the gaps they leave.
+  (def- order-by-size ((starts !i64-vec) (aligned (vec i64)) (sorted (list i64))) -> (list i64)
+    (let ((next (i64-vec-ref starts 1)))
+      (if (= (i64-vec-ref starts 0) 0)
+        sorted
+        (order-by-size (heap-drop starts) aligned (insert-by-size (entry-slot next) sorted aligned)))))
+
+  ;; True when two inclusive intervals share at least one op, and so may not share any bytes.
+  (def- intervals-conflict? ((a LiveRange) (b LiveRange)) -> bool
+    (and (<= (liverange-first-def a) (liverange-last-use b))
+         (<= (liverange-first-def b) (liverange-last-use a))))
+
+  ;; Offset of the tightest gap between conflicting blocks, or past all of them when none is wide enough. Placed blocks
+  ;; come in offset order and may share bytes with one another, so prev-end is the furthest end among those seen so far.
+  (def- tightest-gap ((slot i64) (placed (list i64)) (ranges (vec LiveRange)) (aligned (vec i64))
+                      (offsets (&vec i64)) (prev-end i64) (best-off i64) (best-gap i64)) -> i64
+    (cond
+      ((null placed) (if (= best-off -1) prev-end best-off))
+      ((not (intervals-conflict? (vec-ref ranges slot) (vec-ref ranges (car placed))))
+       (tightest-gap slot (cdr placed) ranges aligned offsets prev-end best-off best-gap))
+      (t (let* ((off (vec-ref offsets (car placed)))
+                (gap (- off prev-end))
+                (fits (and (>= gap (vec-ref aligned slot)) (or (= best-off -1) (< gap best-gap)))))
+           (tightest-gap slot (cdr placed) ranges aligned offsets
+             (larger prev-end (+ off (vec-ref aligned (car placed))))
+             (if fits prev-end best-off)
+             (if fits gap best-gap))))))
+
+  ;; Insert a placed slot keeping the list sorted by offset, which the gap scan relies on.
+  (def- insert-placed ((slot i64) (placed (list i64)) (offsets (&vec i64))) -> (list i64)
+    (cond
+      ((null placed) (list slot))
+      ((< (vec-ref offsets slot) (vec-ref offsets (car placed))) (cons slot placed))
+      (t (cons (car placed) (insert-placed slot (cdr placed) offsets)))))
+
+  ;; Place slots one by one. Overflow stops the loop and leaves the rest at -1, as in place-sweep.
+  (def- place-largest ((order (list i64)) (placed (list i64)) (ranges (vec LiveRange))
+                       (aligned (vec i64)) (offsets (!vec i64))) -> (!vec i64)
+    (if (null order)
+      offsets
+      (let* ((slot (car order))
+             (off (tightest-gap slot placed ranges aligned offsets 0 -1 0)))
+        (if (> (vec-ref aligned slot) (- (arena-max-bytes) off))
+          offsets
+          (let (((next (!vec i64)) (vec-set offsets slot off)))
+            (place-largest (cdr order) (insert-placed slot placed next) ranges aligned next))))))
+
+  ;; ---- Layout check ----
+
+  ;; Queue the start and the end of every packed slot. Doubled op indices leave room to handle an end, which falls after
+  ;; its last op, before any start at the next op: starts are odd and ends are even.
+  (def- push-events ((h !i64-vec) (ranges (vec LiveRange)) (aligned (vec i64)) (i i64)) -> !i64-vec
+    (cond
+      ((fx>= i (vec-len ranges)) h)
+      ((fx= (vec-ref aligned i) 0) (push-events h ranges aligned (fx+ i 1)))
+      (t (let ((r (vec-ref ranges i)))
+           (push-events
+             (heap-push (heap-push h (entry-of (fx+ (fx* (liverange-first-def r) 2) 1) i))
+               (entry-of (fx* (fx+ (liverange-last-use r) 1) 2) i))
+             ranges aligned (fx+ i 1))))))
+
+  ;; True when a range shares a byte with the live block on either side of it. Live blocks are disjoint, so a block
+  ;; further away can only overlap the range if one of these two does.
+  (def- overlaps-neighbor? ((live &i64-vec) (off i64) (size i64)) -> bool
+    (let ((before (tree-before live (i64-vec-ref live 0) off 0))
+          (after (tree-after live (i64-vec-ref live 0) off 0)))
+      (or (and (fx> before 0) (fx> (range-end live before) off))
+          (and (fx> after 0) (fx> (fx+ off size) (i64-vec-ref live (off-at after)))))))
+
+  ;; Replay the plan with every live block in a tree by offset. Returns the most slots live at once, or -1 when a slot
+  ;; starts on bytes that are still in use.
+  (def- replay-peak ((events !i64-vec) (live !i64-vec) (aligned (vec i64)) (offsets (vec i64))
+                     (count i64) (peak i64)) -> i64
+    (let* ((next (i64-vec-ref events 1)) (slot (entry-slot next)) (root (i64-vec-ref live 0)))
+      (cond
+        ((fx= (i64-vec-ref events 0) 0) peak)
+        ((fx= (fxand (entry-pos next) 1) 0)
+         (replay-peak (heap-drop events) (tree-delete live root (vec-ref offsets slot)) aligned offsets
+           (fx- count 1) peak))
+        ((overlaps-neighbor? live (vec-ref offsets slot) (vec-ref aligned slot)) -1)
+        (t (replay-peak (heap-drop events)
+             (tree-insert live root (fx+ slot 1) (vec-ref offsets slot) (vec-ref aligned slot)) aligned offsets
+             (fx+ count 1) (larger (fx+ count 1) peak))))))
+
+  ;; True when every packed block is aligned and inside total, and every other slot is marked -1.
+  (def- in-bounds? ((aligned (vec i64)) (offsets (vec i64)) (i i64) (align i64) (total i64)) -> bool
+    (if (>= i (vec-len aligned))
+      t
+      (let ((off (vec-ref offsets i)) (size (vec-ref aligned i)))
+        (and (if (= size 0)
+               (= off -1)
+               (and (>= off 0) (<= off total) (= (fxand off (- align 1)) 0) (<= size (- total off))))
+             (in-bounds? aligned offsets (+ i 1) align total)))))
+
+  ;; Check a whole layout in O(n log n) and return its peak of live slots, or -1 when live blocks overlap.
+  (def- layout-peak ((ranges (vec LiveRange)) (aligned (vec i64)) (offsets (vec i64))) -> i64
+    (let ((n (vec-len ranges)))
+      (replay-peak (push-events (i64-vec-make (+ (* n 2) 2) 0) ranges aligned 0) (tree-new n) aligned offsets 0 0)))
+
+  ;; Check offsets that came from somewhere else, such as a stored plan, against total bytes and the given intervals.
+  ;; Returns the peak of live slots, or an error when a block is out of bounds or two live blocks share a byte.
+  (def audit-arena-layout ((ranges (vec LiveRange)) (sizes (vec i64)) (offsets (vec i64)) (align i64) (total i64))
+    -> (pair sym any)
+    (let ((bad (check-request ranges sizes align)))
+      (cond
+        (bad (refuse bad))
+        ((not (= (vec-len offsets) (vec-len ranges))) (refuse 'length-mismatch))
+        ((or (< total 0) (> total (arena-max-bytes))) (refuse 'bad-total))
+        (t (let ((aligned (fill-aligned (vec-make (vec-len ranges) 0) ranges sizes 0 align)))
+             (if (not (in-bounds? aligned offsets 0 align total))
+               (refuse 'bad-offset)
+               (let ((peak (layout-peak ranges aligned offsets)))
+                 (if (< peak 0) (refuse 'live-overlap) (rt-ok peak)))))))))
+
+  ;; ---- The packer ----
+
+  ;; True when some slot that wanted bytes never got an offset, meaning placement overflowed.
+  (def- any-unpacked? ((aligned (vec i64)) (offsets (vec i64)) (i i64)) -> bool
+    (cond
+      ((>= i (vec-len aligned)) nil)
+      ((and (> (vec-ref aligned i) 0) (< (vec-ref offsets i) 0)) t)
+      (t (any-unpacked? aligned offsets (+ i 1)))))
+
+  ;; The end of the highest placed block, which is exactly how big the arena must be.
+  (def- layout-total ((aligned (vec i64)) (offsets (vec i64)) (i i64) (best i64)) -> i64
+    (if (>= i (vec-len aligned))
+      best
+      (layout-total aligned offsets (+ i 1)
+        (if (> (vec-ref aligned i) 0) (larger best (+ (vec-ref offsets i) (vec-ref aligned i))) best))))
+
+  ;; Sum aligned sizes as a float, since the exact sum of a long chain may exceed any byte ceiling.
+  (def- aligned-sum ((aligned (vec i64)) (i i64) (acc f64)) -> f64
+    (if (>= i (vec-len aligned))
+      acc
+      (aligned-sum aligned (+ i 1) (f64+ acc (f64 (vec-ref aligned i))))))
+
+  ;; Choose offsets by slot count. The count includes slots that need no bytes, as the C op count does.
+  (def- place-slots ((ranges (vec LiveRange)) (aligned (vec i64))) -> (vec i64)
+    (let* ((n (vec-len ranges))
+           ((starts !i64-vec) (push-starts (i64-vec-make (+ n 2) 0) ranges aligned 0)))
+      (if (> n 256)
+        (place-sweep starts (i64-vec-make (+ n 2) 0) (tree-new n) (vec-make n -1) ranges aligned)
+        (place-largest (order-by-size starts aligned nil) nil ranges aligned (vec-make n -1)))))
+
+  ;; Pack every live, nonzero slot into one arena. Other slots keep offset -1, and a plan that packs nothing gets zero
+  ;; bytes with a reuse ratio of 1.0. A layout that fails its own check is an internal error, never a result.
+  (def pack-arena-intervals ((ranges (vec LiveRange)) (sizes (vec i64)) (align i64))
+    -> (pair sym any)
+    (let ((bad (check-request ranges sizes align)))
+      (if bad
+        (refuse bad)
+        (let* ((aligned (fill-aligned (vec-make (vec-len ranges) 0) ranges sizes 0 align))
+               (offsets (place-slots ranges aligned)))
+          (if (any-unpacked? aligned offsets 0)
+            (refuse 'arena-overflow)
+            (let* ((total (layout-total aligned offsets 0 0))
+                   (peak (if (in-bounds? aligned offsets 0 align total) (layout-peak ranges aligned offsets) -1)))
+              (if (< peak 0)
+                (refuse 'internal-overlap)
+                (rt-ok (make-arenalayout total offsets peak
+                         (if (= total 0) 1.0 (f64/ (aligned-sum aligned 0 0.0) (f64 total))))))))))))
+
+  ;; ---- Signature cache ----
+
+  ;; Fold one integer into the hash; floored mod keeps negative codes from poisoning later steps.
+  (def- hash-mix ((h i64) (x i64)) -> i64
+    (mod (+ (* h 1000003) (mod x (hash-modulus))) (hash-modulus)))
+
+  ;; Fold a shape's dimensions in order, since (2, 3) and (3, 2) must not share a plan.
+  (def- hash-shape ((shape (vec i64)) (i i64) (h i64)) -> i64
+    (if (>= i (vec-len shape)) h (hash-shape shape (+ i 1) (hash-mix h (vec-ref shape i)))))
+
+  ;; Fold one input, rank included so a dimension cannot bleed into the next input's fields.
+  (def- hash-input ((input PlanInput) (h i64)) -> i64
+    (let* ((h1 (hash-mix (hash-mix h (planinput-dtype input)) (vec-len (planinput-shape input))))
+           (h2 (hash-shape (planinput-shape input) 0 h1))
+           (h3 (hash-mix (hash-mix h2 (planinput-nbytes input)) (planinput-device-flags input))))
+      (hash-mix h3 (planinput-ptr-align input))))
+
+  ;; Fold every input in order, seeded with the count.
+  (def- hash-inputs ((inputs (vec PlanInput)) (i i64) (h i64)) -> i64
+    (if (>= i (vec-len inputs)) h (hash-inputs inputs (+ i 1) (hash-input (vec-ref inputs i) h))))
+
+  ;; Reject negative dimensions; zero is fine, because empty tensors are ordinary inputs.
+  (def- check-shape ((shape (vec i64)) (i i64)) -> (? sym)
+    (cond
+      ((>= i (vec-len shape)) nil)
+      ((< (vec-ref shape i) 0) 'negative-dimension)
+      (t (check-shape shape (+ i 1)))))
+
+  ;; Validate one input, including the byte count that catches padded storage a shape alone misses.
+  (def- check-input ((input PlanInput)) -> (? sym)
+    (let ((bad-shape (check-shape (planinput-shape input) 0)))
+      (cond
+        ((> (vec-len (planinput-shape input)) (max-rank)) 'rank-too-large)
+        (bad-shape bad-shape)
+        ((or (< (planinput-nbytes input) 0) (> (planinput-nbytes input) (arena-max-bytes))) 'bad-nbytes)
+        ((< (planinput-device-flags input) 0) 'bad-device-flags)
+        ((or (not (power-of-two? (planinput-ptr-align input))) (> (planinput-ptr-align input) 65536))
+         'bad-ptr-align)
+        (t nil))))
+
+  ;; Validate every input before hashing, so a signature only ever describes runnable inputs.
+  (def- check-inputs ((inputs (vec PlanInput)) (i i64)) -> (? sym)
+    (if (>= i (vec-len inputs))
+      nil
+      (let ((bad (check-input (vec-ref inputs i))))
+        (if bad bad (check-inputs inputs (+ i 1))))))
+
+  ;; Build the cache key for one run's inputs. Building costs what the inputs cost to read;
+  ;; the saving comes later, when a shape change shows up as one hash comparison.
+  (def make-plan-sig ((slots (vec PlanInput))) -> (pair sym any)
+    (if (> (vec-len slots) (max-inputs))
+      (refuse 'too-many-inputs)
+      (let ((bad (check-inputs slots 0)))
+        (if bad
+          (refuse bad)
+          (rt-ok (make-plansig (hash-inputs slots 0 (hash-mix 17 (vec-len slots))) slots))))))
+
+  ;; Compare two shapes exactly, dimension by dimension.
+  (def- shape-equal? ((a (vec i64)) (b (vec i64)) (i i64)) -> bool
+    (cond
+      ((not (= (vec-len a) (vec-len b))) nil)
+      ((>= i (vec-len a)) t)
+      ((not (= (vec-ref a i) (vec-ref b i))) nil)
+      (t (shape-equal? a b (+ i 1)))))
+
+  ;; Compare every field of two inputs, because a hash collision must never reuse a wrong arena.
+  (def- input-equal? ((a PlanInput) (b PlanInput)) -> bool
+    (and (= (planinput-dtype a) (planinput-dtype b))
+         (shape-equal? (planinput-shape a) (planinput-shape b) 0)
+         (= (planinput-nbytes a) (planinput-nbytes b))
+         (= (planinput-device-flags a) (planinput-device-flags b))
+         (= (planinput-ptr-align a) (planinput-ptr-align b))))
+
+  ;; Confirm two input lists of known equal length, in order.
+  (def- inputs-equal? ((a (vec PlanInput)) (b (vec PlanInput)) (i i64)) -> bool
+    (cond
+      ((>= i (vec-len a)) t)
+      ((not (input-equal? (vec-ref a i) (vec-ref b i))) nil)
+      (t (inputs-equal? a b (+ i 1)))))
+
+  ;; True when a cached arena may serve this run: count and hash reject misses in O(1),
+  ;; and only a likely hit pays for confirming every input exactly.
+  (def plan-sig-equal? ((a PlanSig) (b PlanSig)) -> bool
+    (and (= (vec-len (plansig-inputs a)) (vec-len (plansig-inputs b)))
+         (= (plansig-hash a) (plansig-hash b))
+         (inputs-equal? (plansig-inputs a) (plansig-inputs b) 0)))
+
+  ;; ---- KV transaction journal ----
+
+  ;; An empty journal for a step that has not touched any KV cache yet.
+  (def kv-txn-new () -> KvTxn (make-kvtxn nil (map)))
+
+  ;; How many distinct KV caches this journal can roll back.
+  (def kv-txn-len ((txn KvTxn)) -> i64 (len (kvtxn-entries txn)))
+
+  ;; Journal a KV cursor before touching it. Only the first record per cache counts, so a
+  ;; caller may record before every append and still get the pre-step length back.
+  (def kv-txn-record! ((txn KvTxn) (kv-id i64) (old-len i64)) -> (pair sym any)
+    (cond
+      ((< kv-id 0) (refuse 'bad-kv-id))
+      ((< old-len 0) (refuse 'bad-kv-len))
+      ((map-has (kvtxn-seen txn) kv-id) (rt-ok txn))
+      (t (rt-ok (make-kvtxn (cons (make-kvundo kv-id old-len) (kvtxn-entries txn))
+                         (map-put (kvtxn-seen txn) kv-id t))))))
+
+  ;; Restore entries in stored order, which is newest first, collecting each callback's result.
+  (def- (rollback-entries a !e) ((entries (list KvUndo)) (restore-fn (fn (i64 i64) a !e))
+                                 (acc (list a))) -> (list a) !e
+    (if (null entries)
+      (reverse acc)
+      (rollback-entries (cdr entries) restore-fn
+        (cons (restore-fn (kvundo-kv-id (car entries)) (kvundo-old-len (car entries))) acc))))
+
+  ;; Roll every journalled cursor back through restore-fn, newest first, and return its results
+  ;; in that same order so a caller can inspect statuses. Restoring sets an absolute length,
+  ;; which makes a repeated rollback harmless even though the journal value itself never changes.
+  (def (kv-txn-rollback! a !e) ((txn KvTxn) (restore-fn (fn (i64 i64) a !e))) -> (vec a) !e
+    (apply vec (rollback-entries (kvtxn-entries txn) restore-fn nil))))

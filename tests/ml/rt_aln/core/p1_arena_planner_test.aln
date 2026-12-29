@@ -1,0 +1,848 @@
+;;; tests/ml/rt_aln/core/p1_arena_planner_test.aln -- Native test of ext/ml/rt_aln/core/arena_planner.aln. Needs no GPU.
+;;; Run from the repository root:
+;;;
+;;;   build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/core/p1_arena_planner_test.aln --link-exe /tmp/p1_arena_planner_test \
+;;;     && /tmp/p1_arena_planner_test
+;;;
+;;; The audits here share no code with the planner, since a packer checked by its own helpers only agrees with itself.
+;;; Small plans compare every pair of slots. Large plans paint each block onto the arena in start order.
+
+(import core.arena_planner :as a)
+(import core.error :as e)
+
+;; Running count of checks plus the labels of the ones that failed.
+(struct Tally (n i64) (fails (list str)))
+
+;; Record one assertion without effects, so a run reports every failure at once.
+(def- check ((label str) (ok bool) (tally Tally)) -> Tally
+  (make-tally (+ (tally-n tally) 1) (if ok (tally-fails tally) (cons label (tally-fails tally)))))
+
+;; True when a result failed with exactly this error, not merely somehow.
+(def- err-is? ((r (pair sym any)) (want sym)) -> bool
+  (and (equal (e/rt-err-code r) "ERR_INVALID_ARG")
+       (equal (e/rt-err-msg r) (cat "arena planner: " (symbol-to-string want)))))
+
+;; Unwrap a fixture that the test knows is valid; an unexpected error should be loud.
+(def- must ((r (pair sym any))) -> any (e/rt-val r))
+
+;; Shorthand for one plan op from its written and read slots.
+(def- op ((defs (vec i64)) (uses (vec i64))) -> a/ArenaOp (a/make-arenaop defs uses))
+
+;; Shorthand for one live interval.
+(def- rng ((first i64) (last i64)) -> a/LiveRange (a/make-liverange first last))
+
+;; ---- Independent layout audit ----
+
+;; Aligned size this slot should occupy, or zero when dead or owned elsewhere.
+(def- want-aligned ((ranges (vec a/LiveRange)) (sizes (vec i64)) (i i64) (align i64)) -> i64
+  (if (or (a/live-range-dead? (vec-ref ranges i)) (= (vec-ref sizes i) 0))
+    0
+    (* (/ (+ (vec-ref sizes i) (- align 1)) align) align)))
+
+;; True when two inclusive intervals share an op index.
+(def- share-op? ((x a/LiveRange) (y a/LiveRange)) -> bool
+  (and (<= (a/liverange-first-def x) (a/liverange-last-use y))
+       (<= (a/liverange-first-def y) (a/liverange-last-use x))))
+
+;; Check slot i against every later slot for a single shared byte between live intervals.
+(def- audit-pairs ((ranges (vec a/LiveRange)) (sizes (vec i64)) (offsets (vec i64))
+                   (align i64) (i i64) (j i64)) -> bool
+  (if (>= j (vec-len ranges))
+    t
+    (let ((si (want-aligned ranges sizes i align)) (sj (want-aligned ranges sizes j align)))
+      (and (or (= si 0) (= sj 0)
+               (not (share-op? (vec-ref ranges i) (vec-ref ranges j)))
+               (<= (+ (vec-ref offsets i) si) (vec-ref offsets j))
+               (<= (+ (vec-ref offsets j) sj) (vec-ref offsets i)))
+           (audit-pairs ranges sizes offsets align i (+ j 1))))))
+
+;; Check every offset's alignment, bounds, unpacked marker, and pairs.
+(def- audit-slots ((ranges (vec a/LiveRange)) (sizes (vec i64)) (layout a/ArenaLayout)
+                   (align i64) (i i64)) -> bool
+  (if (>= i (vec-len ranges))
+    t
+    (let ((size (want-aligned ranges sizes i align))
+          (off (vec-ref (a/arenalayout-offsets layout) i)))
+      (and (if (= size 0)
+             (= off -1)
+             (and (>= off 0) (= (mod off align) 0)
+                  (<= (+ off size) (a/arenalayout-total-bytes layout))))
+           (audit-pairs ranges sizes (a/arenalayout-offsets layout) align i (+ i 1))
+           (audit-slots ranges sizes layout align (+ i 1))))))
+
+;; The true arena size: the end of the highest block, with no slack allowed at the top.
+(def- want-total ((ranges (vec a/LiveRange)) (sizes (vec i64)) (offsets (vec i64))
+                  (align i64) (i i64) (best i64)) -> i64
+  (if (>= i (vec-len ranges))
+    best
+    (let ((size (want-aligned ranges sizes i align)))
+      (want-total ranges sizes offsets align (+ i 1)
+        (if (and (> size 0) (> (+ (vec-ref offsets i) size) best))
+          (+ (vec-ref offsets i) size)
+          best)))))
+
+;; Packed slots live at one op, counted directly rather than sampled at interval starts.
+(def- count-live ((ranges (vec a/LiveRange)) (sizes (vec i64)) (align i64)
+                  (at i64) (i i64) (n i64)) -> i64
+  (cond
+    ((>= i (vec-len ranges)) n)
+    ((and (> (want-aligned ranges sizes i align) 0)
+          (<= (a/liverange-first-def (vec-ref ranges i)) at)
+          (<= at (a/liverange-last-use (vec-ref ranges i))))
+     (count-live ranges sizes align at (+ i 1) (+ n 1)))
+    (t (count-live ranges sizes align at (+ i 1) n))))
+
+;; Latest op any packed interval reaches, which bounds the peak sweep.
+(def- latest-op ((ranges (vec a/LiveRange)) (sizes (vec i64)) (align i64) (i i64) (best i64)) -> i64
+  (if (>= i (vec-len ranges))
+    best
+    (latest-op ranges sizes align (+ i 1)
+      (if (and (> (want-aligned ranges sizes i align) 0)
+               (> (a/liverange-last-use (vec-ref ranges i)) best))
+        (a/liverange-last-use (vec-ref ranges i))
+        best))))
+
+;; Sweep every op index for the real peak, unlike the planner's start-only sampling.
+(def- sweep-peak ((ranges (vec a/LiveRange)) (sizes (vec i64)) (align i64)
+                  (at i64) (last i64) (best i64)) -> i64
+  (if (> at last)
+    best
+    (let ((here (count-live ranges sizes align at 0 0)))
+      (sweep-peak ranges sizes align (+ at 1) last (if (> here best) here best)))))
+
+;; Sum of aligned packed sizes as a float, for checking the reuse ratio.
+(def- sum-aligned ((ranges (vec a/LiveRange)) (sizes (vec i64)) (align i64) (i i64) (acc f64)) -> f64
+  (if (>= i (vec-len ranges))
+    acc
+    (sum-aligned ranges sizes align (+ i 1) (f64+ acc (f64 (want-aligned ranges sizes i align))))))
+
+;; Float closeness with a tolerance suited to ratios of large byte counts.
+(def- close? ((x f64) (y f64)) -> bool
+  (let* ((d (f64- x y)) (m (if (f64< d 0.0) (f64- 0.0 d) d)))
+    (f64< m 0.000000001)))
+
+;; Full independent audit: zero live overlap, exact total, exact peak, and an honest ratio.
+(def- audit? ((ranges (vec a/LiveRange)) (sizes (vec i64)) (align i64) (layout a/ArenaLayout)) -> bool
+  (let ((total (want-total ranges sizes (a/arenalayout-offsets layout) align 0 0)))
+    (and (= (vec-len (a/arenalayout-offsets layout)) (vec-len ranges))
+         (audit-slots ranges sizes layout align 0)
+         (= (a/arenalayout-total-bytes layout) total)
+         (= (a/arenalayout-peak-live-slots layout)
+            (sweep-peak ranges sizes align 0 (latest-op ranges sizes align 0 -1) 0))
+         (close? (a/arenalayout-reuse-ratio layout)
+           (if (= total 0) 1.0 (f64/ (sum-aligned ranges sizes align 0 0.0) (f64 total)))))))
+
+;; Pack a fixture and demand both success and a clean independent audit.
+(def- packs-cleanly? ((ranges (vec a/LiveRange)) (sizes (vec i64)) (align i64)) -> bool
+  (let ((r (a/pack-arena-intervals ranges sizes align)))
+    (and (e/rt-ok? r) (audit? ranges sizes align (cdr r)))))
+
+;; Compare ranges against expected (first last) pairs, exact length included.
+(def- ranges-are? ((ranges (vec a/LiveRange)) (want (list (vec i64))) (i i64)) -> bool
+  (cond
+    ((null want) (= i (vec-len ranges)))
+    ((>= i (vec-len ranges)) nil)
+    (t (and (= (a/liverange-first-def (vec-ref ranges i)) (vec-ref (car want) 0))
+            (= (a/liverange-last-use (vec-ref ranges i)) (vec-ref (car want) 1))
+            (ranges-are? ranges (cdr want) (+ i 1))))))
+
+;; ---- Fixture builders ----
+
+;; Ops for a linear chain where each op reads only its predecessor's result.
+(def- chain-ops ((i i64) (n i64) (acc (list a/ArenaOp))) -> (vec a/ArenaOp)
+  (if (>= i n)
+    (apply vec (reverse acc))
+    (chain-ops (+ i 1) n
+      (cons (op (vec i) (if (= i 0) (vec) (vec (- i 1)))) acc))))
+
+;; One xorshift step on a 31-bit state, small enough that fixnum arithmetic stays exact.
+(def- xorshift ((x i64)) -> i64
+  (let* ((s1 (fxand (fxxor x (fxshl x 13)) 2147483647))
+         (s2 (fxxor s1 (fxshr s1 17))))
+    (fxand (fxxor s2 (fxshl s2 5)) 2147483647)))
+
+;; A reproducible pseudo-random word for one seed, op, and draw, with no ambient state.
+(def- draw ((seed i64) (i i64) (k i64)) -> i64
+  (let ((x (fxand (+ seed (* i 123456789) (* k 987654321) 12345) 2147483647)))
+    (xorshift (xorshift (if (= x 0) 1 x)))))
+
+;; Reads for one randomized op: earlier slots only, possibly inside a recent window.
+(def- rand-uses ((seed i64) (i i64) (window i64) (k i64) (count i64) (acc (list i64))) -> (vec i64)
+  (if (>= k count)
+    (apply vec (reverse acc))
+    (let* ((earliest (if (or (= window 0) (< i window)) 0 (- i window)))
+           (slot (+ earliest (mod (draw seed i (+ k 1)) (- i earliest)))))
+      (rand-uses seed i window (+ k 1) count (cons slot acc)))))
+
+;; A randomized DAG where slot i is defined by op i and read by a few later ops.
+(def- rand-ops ((seed i64) (window i64) (i i64) (n i64) (acc (list a/ArenaOp))) -> (vec a/ArenaOp)
+  (if (>= i n)
+    (apply vec (reverse acc))
+    (rand-ops seed window (+ i 1) n
+      (cons (op (vec i)
+              (if (= i 0) (vec) (rand-uses seed i window 0 (+ 1 (mod (draw seed i 0) 3)) nil)))
+        acc))))
+
+;; Mixed intermediate sizes, with occasional blocks an order of magnitude larger.
+(def- rand-sizes ((seed i64) (i i64) (n i64) (acc (list i64))) -> (vec i64)
+  (if (>= i n)
+    (apply vec (reverse acc))
+    (let* ((r (draw seed i 77))
+           (base (+ 1 (mod r 100000))))
+      (rand-sizes seed (+ i 1) n (cons (if (= (mod r 7) 0) (* base 17) base) acc)))))
+
+;; ---- Liveness and packing shape ----
+
+;; Intervals for a diamond, a dead slot, an unused write, an in-place op, and a redefinition.
+(def- liveness-tests ((t0 Tally)) -> Tally
+  (let* ((diamond (must (a/compute-liveness 4
+                    (vec (op (vec 0) (vec)) (op (vec 1) (vec 0))
+                         (op (vec 2) (vec 0)) (op (vec 3) (vec 1 2))))))
+         ;; Slot 0 is rewritten after its last read, 1 is written but never read,
+         ;; 2 is never defined, and 3 is written but never read.
+         (odd (must (a/compute-liveness 4
+                (vec (op (vec 0) (vec)) (op (vec 1) (vec 0))
+                     (op (vec 0 3) (vec))))))
+         (empty (a/compute-liveness 0 (vec)))
+         (no-ops (must (a/compute-liveness 3 (vec)))))
+    (->> t0
+      (check "diamond intervals" (ranges-are? diamond (list (vec 0 2) (vec 1 3) (vec 2 3) (vec 3 3)) 0))
+      (check "redefinition, in-place, dead, and unused intervals"
+        (ranges-are? odd (list (vec 0 2) (vec 1 1) (vec -1 -1) (vec 2 2)) 0))
+      (check "dead slot reports itself" (and (a/live-range-dead? (vec-ref odd 2))
+                                          (not (a/live-range-dead? (vec-ref odd 3)))))
+      (check "empty plan has no ranges" (and (e/rt-ok? empty) (= (vec-len (cdr empty)) 0)))
+      (check "slots without ops are dead" (ranges-are? no-ops (list (vec -1 -1) (vec -1 -1) (vec -1 -1)) 0))
+      (check "use before a later def is rejected"
+        (err-is? (a/compute-liveness 2 (vec (op (vec 1) (vec 0)) (op (vec 0) (vec))))
+          'use-before-def))
+      (check "use with no def at all is rejected"
+        (err-is? (a/compute-liveness 1 (vec (op (vec) (vec 0)))) 'use-before-def))
+      (check "read and first written in one op is rejected"
+        (err-is? (a/compute-liveness 1 (vec (op (vec 0) (vec 0)))) 'use-before-def))
+      (check "slot past the end is rejected"
+        (err-is? (a/compute-liveness 2 (vec (op (vec 2) (vec)))) 'slot-out-of-range))
+      (check "negative slot is rejected"
+        (err-is? (a/compute-liveness 2 (vec (op (vec) (vec -1)))) 'slot-out-of-range))
+      (check "negative slot count is rejected"
+        (err-is? (a/compute-liveness -1 (vec)) 'bad-slot-count))
+      (check "oversized slot count is rejected"
+        (err-is? (a/compute-liveness (+ (a/arena-max-slots) 1) (vec)) 'bad-slot-count))
+      (check "too many ops are rejected"
+        (err-is? (a/compute-liveness 1 (vec-make (+ (a/arena-max-slots) 1) (op (vec 0) (vec))))
+          'too-many-ops)))))
+
+;; Exact reuse on chains, since inclusive intervals make a chain need precisely two buffers.
+(def- chain-tests ((t0 Tally)) -> Tally
+  (let* ((r4 (must (a/compute-liveness 4 (chain-ops 0 4 nil))))
+         (l4 (must (a/pack-arena-intervals r4 (vec-make 4 1000) (a/arena-align-cpu))))
+         (r20 (must (a/compute-liveness 20 (chain-ops 0 20 nil))))
+         (l20 (must (a/pack-arena-intervals r20 (vec-make 20 1000) (a/arena-align-cpu))))
+         (r10 (must (a/compute-liveness 10 (chain-ops 0 10 nil))))
+         (cuda (must (a/pack-arena-intervals r10 (vec-make 10 100) (a/arena-align-cuda)))))
+    (->> t0
+      (check "chain of 4 reuses its arena 2x"
+        (and (= (a/arenalayout-total-bytes l4) 2048)
+             (close? (a/arenalayout-reuse-ratio l4) 2.0)
+             (= (a/arenalayout-peak-live-slots l4) 2)))
+      (check "chain of 20 reuses its arena 10x"
+        (and (= (a/arenalayout-total-bytes l20) 2048)
+             (close? (a/arenalayout-reuse-ratio l20) 10.0)
+             (= (a/arenalayout-peak-live-slots l20) 2)))
+      (check "chain slots two apart share an offset"
+        (and (= (vec-ref (a/arenalayout-offsets l20) 0) (vec-ref (a/arenalayout-offsets l20) 2))
+             (not (= (vec-ref (a/arenalayout-offsets l20) 0) (vec-ref (a/arenalayout-offsets l20) 1)))))
+      (check "CUDA chain aligns to 256 and reuses 5x"
+        (and (= (a/arenalayout-total-bytes cuda) 512)
+             (close? (a/arenalayout-reuse-ratio cuda) 5.0)))
+      (check "chains pass the independent audit"
+        (and (audit? r4 (vec-make 4 1000) 64 l4) (audit? r20 (vec-make 20 1000) 64 l20)
+             (audit? r10 (vec-make 10 100) 256 cuda))))))
+
+;; Diamond totals, gap reuse across unequal blocks, exclusion markers, and determinism.
+(def- shape-tests ((t0 Tally)) -> Tally
+  (let* ((diamond (must (a/compute-liveness 4
+                    (vec (op (vec 0) (vec)) (op (vec 1) (vec 0))
+                         (op (vec 2) (vec 0)) (op (vec 3) (vec 1 2))))))
+         (dl (must (a/pack-arena-intervals diamond (vec-make 4 1000) 64)))
+         ;; Three long-lived blocks of different sizes plus short ones that should
+         ;; settle into the spaces the long blocks free up.
+         (mixed (vec (rng 0 9) (rng 0 4) (rng 5 9) (rng 1 2) (rng 3 6) (rng 7 8) (rng 0 9)))
+         (mixed-sizes (vec 4096 1000 2000 300 700 300 128))
+         (ml (must (a/pack-arena-intervals mixed mixed-sizes 64)))
+         (ml2 (must (a/pack-arena-intervals mixed mixed-sizes 64)))
+         (excluded (must (a/pack-arena-intervals
+                     (vec (rng 0 1) (rng -1 -1) (rng 0 1) (rng 2 2))
+                     (vec 64 999999 0 64) 64)))
+         (empty (must (a/pack-arena-intervals (vec) (vec) 64)))
+         (all-zero (must (a/pack-arena-intervals (vec (rng 0 3) (rng 1 2)) (vec 0 0) 256))))
+    (->> t0
+      (check "diamond needs three buffers, not four"
+        (and (= (a/arenalayout-total-bytes dl) 3072)
+             (= (a/arenalayout-peak-live-slots dl) 3)
+             (audit? diamond (vec-make 4 1000) 64 dl)))
+      (check "diamond sink reuses the source block"
+        (= (vec-ref (a/arenalayout-offsets dl) 0) (vec-ref (a/arenalayout-offsets dl) 3)))
+      (check "mixed sizes pack below their aligned sum"
+        (and (< (a/arenalayout-total-bytes ml) 8576)
+             (audit? mixed mixed-sizes 64 ml)))
+      (check "packing is deterministic"
+        (equal (a/arenalayout-offsets ml) (a/arenalayout-offsets ml2)))
+      (check "dead and zero-size slots stay unpacked"
+        (and (equal (a/arenalayout-offsets excluded) (vec 0 -1 -1 0))
+             (= (a/arenalayout-total-bytes excluded) 64)
+             (= (a/arenalayout-peak-live-slots excluded) 1)))
+      (check "empty plan packs to zero bytes"
+        (and (= (a/arenalayout-total-bytes empty) 0)
+             (close? (a/arenalayout-reuse-ratio empty) 1.0)
+             (audit? (vec) (vec) 64 empty)))
+      (check "all-zero sizes pack to zero bytes"
+        (and (= (a/arenalayout-total-bytes all-zero) 0)
+             (audit? (vec (rng 0 3) (rng 1 2)) (vec 0 0) 256 all-zero)))
+      (check "alignment of 1 packs exact sizes"
+        (packs-cleanly? (vec (rng 0 1) (rng 1 2) (rng 2 3)) (vec 37 100 37) 1)))))
+
+;; Pinning several outputs at once, which is where a naive packer would corrupt a result.
+(def- pinning-tests ((t0 Tally)) -> Tally
+  (let* ((ranges (must (a/compute-liveness 6
+                   (vec (op (vec 0) (vec)) (op (vec 1) (vec)) (op (vec 2) (vec))
+                        (op (vec 3) (vec 2)) (op (vec 4) (vec 3)) (op (vec 5) (vec 4))))))
+         (plain (must (a/pack-arena-intervals ranges (vec-make 6 64) 64)))
+         (pinned (must (a/arena-pin-outputs ranges (vec 0 1 1) 6)))
+         (pl (must (a/pack-arena-intervals pinned (vec-make 6 64) 64))))
+    (->> t0
+      (check "unpinned early results die at their writing op"
+        (and (= (a/arenalayout-total-bytes plain) 128) (audit? ranges (vec-make 6 64) 64 plain)))
+      (check "pinned outputs extend to the end, duplicates included"
+        (ranges-are? pinned (list (vec 0 6) (vec 1 6) (vec 2 3) (vec 3 4) (vec 4 5) (vec 5 5)) 0))
+      (check "two pinned outputs plus a chain need four buffers"
+        (and (= (a/arenalayout-total-bytes pl) 256)
+             (= (a/arenalayout-peak-live-slots pl) 4)
+             (audit? pinned (vec-make 6 64) 64 pl)))
+      (check "pinning never shrinks a longer interval"
+        (ranges-are? (must (a/arena-pin-outputs (vec (rng 0 9)) (vec 0) 3)) (list (vec 0 9)) 0))
+      (check "pinning a dead output is rejected"
+        (err-is? (a/arena-pin-outputs (vec (rng -1 -1)) (vec 0) 4) 'dead-output))
+      (check "pinning past the slots is rejected"
+        (err-is? (a/arena-pin-outputs (vec (rng 0 1)) (vec 1) 4) 'slot-out-of-range))
+      (check "pinning before the definition is rejected"
+        (err-is? (a/arena-pin-outputs (vec (rng 5 6)) (vec 0) 2) 'pin-before-def))
+      (check "pinning a never-defined slot is rejected"
+        (err-is? (a/arena-pin-outputs (vec (rng -1 5)) (vec 0) 4) 'dead-output))
+      (check "negative pin end is rejected"
+        (err-is? (a/arena-pin-outputs (vec (rng 0 1)) (vec 0) -1) 'bad-end-op)))))
+
+;; Hostile sizes and intervals, including sums that overflow only once blocks must coexist.
+(def- hostile-tests ((t0 Tally)) -> Tally
+  (let* ((half (+ (/ (a/arena-max-bytes) 2) 64))
+         (together (vec (rng 0 1) (rng 1 2)))
+         (apart (vec (rng 0 0) (rng 1 1) (rng 2 2)))
+         (huge-chain (must (a/pack-arena-intervals apart (vec-make 3 half) 64)))
+         (one (vec (rng 0 0))))
+    (->> t0
+      (check "overlapping halves overflow instead of wrapping"
+        (err-is? (a/pack-arena-intervals together (vec half half) 64) 'arena-overflow))
+      (check "sequential huge blocks still pack, since only their sum overflows"
+        (and (= (a/arenalayout-total-bytes huge-chain) half)
+             (close? (a/arenalayout-reuse-ratio huge-chain) 3.0)
+             (audit? apart (vec-make 3 half) 64 huge-chain)))
+      (check "a block at exactly the ceiling packs"
+        (packs-cleanly? one (vec (a/arena-max-bytes)) 256))
+      (check "a block past the ceiling is rejected"
+        (err-is? (a/pack-arena-intervals one (vec (+ (a/arena-max-bytes) 1)) 64) 'arena-overflow))
+      (check "negative size is rejected, also on a slot that nothing defines"
+        (and (err-is? (a/pack-arena-intervals one (vec -1) 64) 'negative-size)
+             (err-is? (a/pack-arena-intervals (vec (rng -1 -1)) (vec -1) 64) 'negative-size)))
+      (check "65,536 slots pack and one more is rejected"
+        (and (e/rt-ok? (a/pack-arena-intervals (vec-make 65536 (rng 0 0)) (vec-make 65536 0) 64))
+             (err-is? (a/pack-arena-intervals (vec-make 65537 (rng 0 0)) (vec-make 65537 0) 64) 'bad-slot-count)))
+      (check "length mismatch is rejected"
+        (err-is? (a/pack-arena-intervals one (vec 64 64) 64) 'length-mismatch))
+      (check "zero, negative, non-power, and huge alignments are rejected"
+        (and (err-is? (a/pack-arena-intervals one (vec 64) 0) 'bad-alignment)
+             (err-is? (a/pack-arena-intervals one (vec 64) -64) 'bad-alignment)
+             (err-is? (a/pack-arena-intervals one (vec 64) 96) 'bad-alignment)
+             (err-is? (a/pack-arena-intervals one (vec 64) 2097152) 'bad-alignment)))
+      (check "backwards, poisoned, and absurd intervals are rejected"
+        (and (err-is? (a/pack-arena-intervals (vec (rng 3 1)) (vec 64) 64) 'bad-interval)
+             (err-is? (a/pack-arena-intervals (vec (rng -1 3)) (vec 64) 64) 'bad-interval)
+             (err-is? (a/pack-arena-intervals (vec (rng 0 2147483648)) (vec 64) 64) 'bad-interval))))))
+
+;; Randomized 200-op DAGs at both alignments, with pinned outputs and a full audit each time.
+(def- rand-case-tests ((seed i64) (window i64) (t0 Tally)) -> Tally
+  (let* ((ranges0 (must (a/compute-liveness 200 (rand-ops seed window 0 200 nil))))
+         (ranges (must (a/arena-pin-outputs ranges0 (vec 190 197 199) 200)))
+         (sizes (rand-sizes seed 0 200 nil))
+         (cpu (must (a/pack-arena-intervals ranges sizes (a/arena-align-cpu))))
+         (cuda (must (a/pack-arena-intervals ranges sizes (a/arena-align-cuda))))
+         (label (cat "random DAG seed " (str seed) " window " (str window))))
+    (->> t0
+      (check (cat label ": CPU has zero overlapping live intervals")
+        (audit? ranges sizes 64 cpu))
+      (check (cat label ": CUDA has zero overlapping live intervals")
+        (audit? ranges sizes 256 cuda))
+      (check (cat label ": arena beats separate buffers")
+        (and (f64< 1.0 (a/arenalayout-reuse-ratio cpu))
+             (> (a/arenalayout-peak-live-slots cpu) 1))))))
+
+;; Many seeds, alternating long-lived references with a tight recent window.
+(def- rand-tests ((seed i64) (t0 Tally)) -> Tally
+  (if (> seed 24)
+    t0
+    (rand-tests (+ seed 1) (rand-case-tests (* seed 7919) (if (= (mod seed 2) 0) 8 0) t0))))
+
+;; ---- Plans up to 65,536 slots ----
+;;
+;; Expected totals and offset checksums below were recorded from w5a_cp_arena_pack, the packer behind ext/ml/rt_plan.h,
+;; on the same intervals and sizes. The checksum covers every offset, so another layout of the same size shows up too,
+;; short of a collision.
+
+;; One plan to pack: an interval and a size per slot, plus the alignment.
+(struct Plan (ranges (vec a/LiveRange)) (sizes (vec i64)) (align i64))
+
+;; Interval and size of slot i in a named shape of n slots.
+(def- shape-slot ((shape sym) (n i64) (i i64)) -> (tuple i64 i64 i64)
+  (case shape
+    ;; Starts collide, sizes vary, and one slot in 16 may stay live for the whole plan.
+    (random (let ((start (mod (draw 11 i 1) n)))
+              (vec start (+ start (mod (draw 11 i 2) (if (= (mod (draw 11 i 3) 16) 0) n 48)))
+                (+ 1 (mod (draw 11 i 4) 4096)))))
+    ;; Slot order is nothing like start order.
+    (stride (let ((start (mod (* i 7919) n)))
+              (vec start (+ start 6) (+ 1 (mod (draw 13 i 1) 4096)))))
+    ;; Every slot outgrows the one before it, and no two are ever live together.
+    (growing (vec i i (* 256 (+ i 1))))
+    ;; Every slot outgrows the one before it while that one is still live.
+    (growing-chain (vec i (+ i 1) (* 256 (+ i 1))))
+    ;; Equal blocks, each read by the next op.
+    (t (vec i (+ i 1) 1000))))
+
+;; Fill ranges for a shape.
+(def- shape-ranges ((out (!vec a/LiveRange)) (shape sym) (i i64)) -> (!vec a/LiveRange)
+  (if (>= i (vec-len out))
+    out
+    (let* ((n (vec-len out)) (s (shape-slot shape n i)))
+      (shape-ranges (vec-set out i (rng (vec-ref s 0) (vec-ref s 1))) shape (+ i 1)))))
+
+;; Fill sizes for a shape.
+(def- shape-sizes ((out (!vec i64)) (shape sym) (i i64)) -> (!vec i64)
+  (if (>= i (vec-len out))
+    out
+    (let* ((n (vec-len out)) (s (shape-slot shape n i)))
+      (shape-sizes (vec-set out i (vec-ref s 2)) shape (+ i 1)))))
+
+;; Build the plan of one shape, with CPU alignment for equal chains and CUDA alignment otherwise.
+(def- shape-plan ((shape sym) (n i64)) -> Plan
+  (make-plan (shape-ranges (vec-make n (rng 0 0)) shape 0) (shape-sizes (vec-make n 0) shape 0)
+    (if (eq shape 'equal-chain) 64 256)))
+
+;; Fold every offset into one number, in slot order.
+(def- offsets-checksum ((offsets (vec i64)) (align i64) (i i64) (h i64)) -> i64
+  (if (>= i (vec-len offsets))
+    h
+    (offsets-checksum offsets align (+ i 1) (mod (+ (* h 1000003) (/ (vec-ref offsets i) align) 1) 1000000007))))
+
+;; Largest interval end, which bounds the op-indexed vectors below.
+(def- last-op ((ranges (vec a/LiveRange)) (i i64) (best i64)) -> i64
+  (if (>= i (vec-len ranges))
+    best
+    (let ((last (a/liverange-last-use (vec-ref ranges i))))
+      (last-op ranges (+ i 1) (if (> last best) last best)))))
+
+;; Count +1 at every start and -1 after every end.
+(def- live-deltas ((out (!vec i64)) (ranges (vec a/LiveRange)) (i i64)) -> (!vec i64)
+  (if (>= i (vec-len ranges))
+    out
+    (let* ((start (a/liverange-first-def (vec-ref ranges i)))
+           (after (+ (a/liverange-last-use (vec-ref ranges i)) 1))
+           (at-start (vec-ref out start))
+           ((next (!vec i64)) (vec-set out start (+ at-start 1)))
+           (at-after (vec-ref next after)))
+      (live-deltas (vec-set next after (- at-after 1)) ranges (+ i 1)))))
+
+;; Largest prefix sum, which is the true peak of live slots.
+(def- max-prefix ((deltas (vec i64)) (i i64) (sum i64) (best i64)) -> i64
+  (if (>= i (vec-len deltas))
+    best
+    (let ((here (+ sum (vec-ref deltas i))))
+      (max-prefix deltas (+ i 1) here (if (> here best) here best)))))
+
+;; Bucket slots by start op: heads holds the first slot of each op and links the next slot with the same start. Both
+;; share one vector, links after heads.
+(def- start-buckets ((out (!vec i64)) (ranges (vec a/LiveRange)) (ops i64) (i i64)) -> (!vec i64)
+  (if (< i 0)
+    out
+    (let* ((start (a/liverange-first-def (vec-ref ranges i)))
+           (head (vec-ref out start)))
+      (start-buckets (vec-set (vec-set out (+ ops i) head) start i) ranges ops (- i 1)))))
+
+;; Paint one block onto the arena. A cell holds the last op of its latest owner, so a cell whose owner is still live at
+;; start means two live blocks share it; that marks cell 0 of the page with -2 and stops.
+(def- paint-block ((cells (!vec i64)) (cell i64) (end i64) (start i64) (last i64)) -> (!vec i64)
+  (cond
+    ((>= cell end) cells)
+    ((>= (vec-ref cells cell) start) (vec-set cells 0 -2))
+    (t (paint-block (vec-set cells cell last) (+ cell 1) end start last))))
+
+;; Paint every block in start order, cells of align bytes each. Cell 0 is a flag, so blocks begin at cell 1.
+(def- paint-ops ((cells (!vec i64)) (plan Plan) (offsets (vec i64)) (buckets (vec i64))
+                 (ops i64) (op i64) (slot i64)) -> bool
+  (cond
+    ((= (vec-ref cells 0) -2) nil)
+    ((>= slot 0)
+     (let* ((r (vec-ref (plan-ranges plan) slot))
+            (align (plan-align plan))
+            (first (+ 1 (/ (vec-ref offsets slot) align)))
+            (end (+ first (/ (+ (vec-ref (plan-sizes plan) slot) (- align 1)) align))))
+       (paint-ops (paint-block cells first end (a/liverange-first-def r) (a/liverange-last-use r))
+         plan offsets buckets ops op (vec-ref buckets (+ ops slot)))))
+    ((>= (+ op 1) ops) t)
+    (t (paint-ops cells plan offsets buckets ops (+ op 1) (vec-ref buckets (+ op 1))))))
+
+;; Check overlap by painting, an audit that shares no idea with the planner's tree.
+(def- paint-audit? ((plan Plan) (offsets (vec i64)) (total i64)) -> bool
+  (let* ((ops (+ (last-op (plan-ranges plan) 0 0) 1))
+         (n (vec-len offsets))
+         (buckets (start-buckets (vec-make (+ ops n) -1) (plan-ranges plan) ops (- n 1))))
+    (paint-ops (vec-make (+ 1 (/ total (plan-align plan))) -1) plan offsets buckets ops -1 -1)))
+
+;; True when no slot shares a byte with the next one, the only other slot it is live with in a chain.
+(def- chain-disjoint? ((sizes (vec i64)) (offsets (vec i64)) (i i64)) -> bool
+  (if (>= (+ i 1) (vec-len offsets))
+    t
+    (let ((here (vec-ref offsets i)) (next (vec-ref offsets (+ i 1))))
+      (and (or (<= (+ here (vec-ref sizes i)) next) (<= (+ next (vec-ref sizes (+ i 1))) here))
+           (chain-disjoint? sizes offsets (+ i 1))))))
+
+;; Growing blocks cover too many cells to paint at scale, but which slots meet is known: none, or only neighbors.
+(def- shape-audit? ((shape sym) (plan Plan) (layout a/ArenaLayout)) -> bool
+  (let ((offsets (a/arenalayout-offsets layout)))
+    (case shape
+      (growing (equal offsets (vec-make (vec-len offsets) 0)))
+      (growing-chain (chain-disjoint? (plan-sizes plan) offsets 0))
+      (t (paint-audit? plan offsets (a/arenalayout-total-bytes layout))))))
+
+;; Pack one shape and compare it with the recorded C layout and with the audits above. The time limit leaves
+;; room for slow hosts and Valgrind, since packing takes well under a second, but not for a quadratic step.
+(def- scale-case ((shape sym) (n i64) (total i64) (checksum i64) (t0 Tally)) -> Tally (!io !exec)
+  (let* ((plan (shape-plan shape n))
+         (began (sys-time-ns))
+         (r (a/pack-arena-intervals (plan-ranges plan) (plan-sizes plan) (plan-align plan)))
+         (ms (/ (- (sys-time-ns) began) 1000000))
+         (label (cat (symbol-to-string shape) " n=" (str n))))
+    (if (not (e/rt-ok? r))
+      (check (cat label ": packs, got " (e/rt-err-msg r)) nil t0)
+      (let* ((layout (cdr r))
+             (offsets (a/arenalayout-offsets layout))
+             (got (a/arenalayout-total-bytes layout))
+             (sum (offsets-checksum offsets (plan-align plan) 0 7))
+             (ops (+ (last-op (plan-ranges plan) 0 0) 2))
+             (peak (max-prefix (live-deltas (vec-make ops 0) (plan-ranges plan) 0) 0 0 0)))
+        (->> t0
+          (check (cat label ": total " (str got) " bytes, want " (str total)) (= got total))
+          (check (cat label ": offsets checksum " (str sum) ", want " (str checksum)) (= sum checksum))
+          (check (cat label ": offsets pass the independent audit") (shape-audit? shape plan layout))
+          (check (cat label ": peak of live slots") (= (a/arenalayout-peak-live-slots layout) peak))
+          (check (cat label ": accepted when audited again")
+            (equal (a/audit-arena-layout (plan-ranges plan) (plan-sizes plan) offsets (plan-align plan) got)
+              (e/rt-ok peak)))
+          (check (cat label ": packs in " (str ms) " ms, limit 20000") (< ms 20000)))))))
+
+;; Every shape at every size, against the recorded layouts.
+(def- scale-tests ((t0 Tally)) -> Tally (!io !exec)
+  (->> t0
+    (scale-case 'random 256 96256 804168851)
+    (scale-case 'random 257 109056 872767188)
+    (scale-case 'random 1000 184832 830299193)
+    (scale-case 'random 16384 1312512 38813165)
+    (scale-case 'random 65536 4943616 492248590)
+    (scale-case 'stride 256 27648 350270475)
+    (scale-case 'stride 257 26880 646303403)
+    (scale-case 'stride 1000 29952 306103887)
+    (scale-case 'stride 16384 33024 336041471)
+    (scale-case 'stride 65536 32512 1557715)
+    (scale-case 'growing 257 65792 990508117)
+    (scale-case 'growing 1000 256000 56237292)
+    (scale-case 'growing 16384 4194304 112827511)
+    (scale-case 'growing 65536 16777216 210594038)
+    (scale-case 'growing-chain 257 195840 791429237)
+    (scale-case 'growing-chain 1000 767232 45693134)
+    (scale-case 'growing-chain 16384 12582144 275695229)
+    (scale-case 'growing-chain 65536 50330880 293563853)
+    (scale-case 'equal-chain 257 2048 44820524)
+    (scale-case 'equal-chain 1000 2048 514531477)
+    (scale-case 'equal-chain 16384 2048 709990654)
+    (scale-case 'equal-chain 65536 2048 115662163)))
+
+;; Ranges that start one op apart and all stay live to op n.
+(def- stacked-ranges ((out (!vec a/LiveRange)) (i i64)) -> (!vec a/LiveRange)
+  (if (>= i (vec-len out))
+    out
+    (let ((n (vec-len out)))
+      (stacked-ranges (vec-set out i (rng i n)) (+ i 1)))))
+
+;; Position of slot i in a stack of n blocks. Each order would turn a tree without rebalancing into a list; inward,
+;; from both ends to the middle, uses double rotations.
+(def- stack-place ((order sym) (n i64) (i i64)) -> i64
+  (case order
+    (upward i)
+    (downward (- (- n 1) i))
+    (t (if (= (mod i 2) 0) (/ i 2) (- (- n 1) (/ i 2))))))
+
+;; Offsets for a stack of 128-byte blocks.
+(def- stacked-offsets ((out (!vec i64)) (order sym) (i i64)) -> (!vec i64)
+  (if (>= i (vec-len out))
+    out
+    (let ((n (vec-len out)))
+      (stacked-offsets (vec-set out i (* 128 (stack-place order n i))) order (+ i 1)))))
+
+;; Move the middle block 64 bytes up, onto half of its neighbor. In an upward stack the neighbor starts later and finds
+;; the moved block below itself; in a downward stack the moved block starts later and finds the neighbor above itself.
+;; The time limit catches a tree that has turned into a list.
+(def- planted-case ((n i64) (order sym) (t0 Tally)) -> Tally (!io !exec)
+  (let* ((ranges (stacked-ranges (vec-make n (rng 0 0)) 0))
+         (sizes (vec-make n 128))
+         (good (stacked-offsets (vec-make n 0) order 0))
+         (mid (/ n 2))
+         (bad (vec-set good mid (+ (vec-ref good mid) 64)))
+         (began (sys-time-ns))
+         (good-audit (a/audit-arena-layout ranges sizes good 64 (* n 128)))
+         (ms (/ (- (sys-time-ns) began) 1000000))
+         (label (cat (symbol-to-string order) " stack of " (str n))))
+    (->> t0
+      (check (cat label ": disjoint blocks pass") (equal good-audit (e/rt-ok n)))
+      (check (cat label ": audited in " (str ms) " ms, limit 20000") (< ms 20000))
+      (check (cat label ": a block planted on half of its neighbor is caught")
+        (err-is? (a/audit-arena-layout ranges sizes bad 64 (* n 128)) 'live-overlap)))))
+
+;; Move one slot of a packed random plan onto a block that is live together with it, then expect the audit to object.
+(def- planted-random ((n i64) (t0 Tally)) -> Tally
+  (let* ((plan (shape-plan 'random n))
+         (r (a/pack-arena-intervals (plan-ranges plan) (plan-sizes plan) 256))
+         (label (cat "random n=" (str n) ": a slot moved onto a live block is caught")))
+    (if (not (e/rt-ok? r))
+      (check label nil t0)
+      (let* ((offsets (a/arenalayout-offsets (cdr r)))
+             (other (live-with (plan-ranges plan) (/ n 2) 0))
+             (bad (vec-set offsets (/ n 2) (vec-ref offsets other)))
+             (total (+ (a/arenalayout-total-bytes (cdr r)) 4096)))
+        (check label
+          (err-is? (a/audit-arena-layout (plan-ranges plan) (plan-sizes plan) bad 256 total) 'live-overlap) t0)))))
+
+;; First slot other than s that is live together with s.
+(def- live-with ((ranges (vec a/LiveRange)) (s i64) (i i64)) -> i64
+  (if (and (not (= i s)) (share-op? (vec-ref ranges s) (vec-ref ranges i)))
+    i
+    (live-with ranges s (+ i 1))))
+
+;; Planted overlaps at one size.
+(def- planted-at ((n i64) (t0 Tally)) -> Tally (!io !exec)
+  (->> t0 (planted-case n 'upward) (planted-case n 'downward) (planted-case n 'inward) (planted-random n)))
+
+;; Planted overlaps at every size.
+(def- planted-tests ((t0 Tally)) -> Tally (!io !exec)
+  (->> t0 (planted-at 257) (planted-at 1000) (planted-at 16384) (planted-at 65536)))
+
+;; What the layout audit accepts and rejects on small layouts, one rule at a time.
+(def- audit-rule-tests ((t0 Tally)) -> Tally
+  (let ((two (vec (rng 0 1) (rng 1 2))) (sizes (vec 64 64)))
+    (->> t0
+      (check "blocks that touch in bytes pass" (equal (a/audit-arena-layout two sizes (vec 64 0) 64 128) (e/rt-ok 2)))
+      (check "a block may reuse bytes from the op after the last read"
+        (equal (a/audit-arena-layout (vec (rng 0 1) (rng 2 3)) sizes (vec 0 0) 64 64) (e/rt-ok 1)))
+      (check "a shared op makes shared bytes an overlap"
+        (err-is? (a/audit-arena-layout two sizes (vec 0 0) 64 128) 'live-overlap))
+      (check "a block inside a larger live block is an overlap"
+        (err-is? (a/audit-arena-layout two (vec 256 64) (vec 0 128) 64 256) 'live-overlap))
+      (check "a block around a smaller live block is an overlap"
+        (err-is? (a/audit-arena-layout two (vec 64 256) (vec 128 0) 64 256) 'live-overlap))
+      (check "misaligned, negative and out of range offsets are rejected"
+        (and (err-is? (a/audit-arena-layout two sizes (vec 0 96) 64 256) 'bad-offset)
+             (err-is? (a/audit-arena-layout two sizes (vec -64 64) 64 256) 'bad-offset)
+             (err-is? (a/audit-arena-layout two sizes (vec 0 64) 64 127) 'bad-offset)))
+      (check "an offset for an excluded slot is rejected"
+        (err-is? (a/audit-arena-layout two (vec 64 0) (vec 0 64) 64 128) 'bad-offset))
+      (check "wrong lengths and totals are rejected"
+        (and (err-is? (a/audit-arena-layout two sizes (vec 0) 64 128) 'length-mismatch)
+             (err-is? (a/audit-arena-layout two sizes (vec 0 64) 64 -1) 'bad-total)
+             (err-is? (a/audit-arena-layout two sizes (vec 0 64) 64 (+ (a/arena-max-bytes) 1)) 'bad-total)))
+      (check "bad requests are rejected before the offsets are read"
+        (err-is? (a/audit-arena-layout two sizes (vec 0 64) 96 128) 'bad-alignment)))))
+
+;; Pad a plan with dead slots up to n, which selects the packer without changing the plan.
+(def- pad-dead ((ranges (vec a/LiveRange)) (n i64)) -> (vec a/LiveRange)
+  (vec-append ranges (vec-make (- n (vec-len ranges)) (rng -1 -1))))
+
+;; True when a plan padded with dead slots to n packs into exactly total bytes at these offsets.
+(def- packs-to? ((ranges (vec a/LiveRange)) (sizes (vec i64)) (n i64) (align i64)
+                 (total i64) (offsets (vec i64))) -> bool
+  (let* ((pad (- n (vec-len sizes)))
+         (r (a/pack-arena-intervals (pad-dead ranges n) (vec-append sizes (vec-make pad 0)) align)))
+    (and (e/rt-ok? r)
+         (= (a/arenalayout-total-bytes (cdr r)) total)
+         (equal (a/arenalayout-offsets (cdr r)) (vec-append offsets (vec-make pad -1))))))
+
+;; The two placement rules, chosen by whether the plan has more than 256 slots.
+(def- rule-tests ((t0 Tally)) -> Tally
+  (let* ((three (vec (rng 0 1) (rng 1 3) (rng 2 3)))
+         (three-sizes (vec 256 256 1024))
+         (gaps (vec (rng 0 0) (rng 0 2) (rng 0 0) (rng 0 2) (rng 1 1)))
+         (half (+ (/ (a/arena-max-bytes) 2) 64))
+         (huge (pad-dead (vec (rng 0 1) (rng 1 2)) 257)))
+    (->> t0
+      (check "256 slots place the largest block first" (packs-to? three three-sizes 256 256 1280 (vec 0 1024 0)))
+      (check "257 slots place blocks in start order" (packs-to? three three-sizes 257 256 1536 (vec 0 256 512)))
+      (check "257 slots take the lowest gap that fits, not the tightest"
+        (packs-to? gaps (vec 256 64 64 64 64) 257 64 448 (vec 0 256 320 384 0)))
+      (check "the sweep reports overflow too"
+        (err-is? (a/pack-arena-intervals huge (vec-append (vec half half) (vec-make 255 0)) 64) 'arena-overflow)))))
+
+;; The tightest gap wins up to 256 slots. The last slot could use 512 bytes at 0 or 384 bytes at 960.
+(def- tight-gap-tests ((t0 Tally)) -> Tally
+  (let* ((ranges (vec (rng 0 0) (rng 0 3) (rng 0 0) (rng 0 3) (rng 1 3)))
+         (sizes (vec 512 448 384 320 64))
+         (r (must (a/pack-arena-intervals ranges sizes 64))))
+    (->> t0
+      (check "the tightest gap wins" (equal (a/arenalayout-offsets r) (vec 0 512 960 1344 960)))
+      (check "the tightest gap layout passes the independent audit" (audit? ranges sizes 64 r)))))
+
+;; ---- Signature cache ----
+
+;; One ordinary CUDA input, 2x3 f32-ish storage at 256-byte alignment.
+(def- input-a () -> a/PlanInput (a/make-planinput 1 (vec 2 3) 24 1 256))
+
+;; A second input of a different dtype and rank.
+(def- input-b () -> a/PlanInput (a/make-planinput 2 (vec 7) 14 1 256))
+
+;; True when this candidate signature misses the cached one.
+(def- misses? ((cached a/PlanSig) (slots (vec a/PlanInput))) -> bool
+  (not (a/plan-sig-equal? cached (must (a/make-plan-sig slots)))))
+
+;; True when this input has the hash of the cached one and still misses. The hash is taken modulo 1000000007, so adding
+;; that to a field keeps it.
+(def- collides? ((cached a/PlanSig) (input a/PlanInput)) -> bool
+  (let ((sig (must (a/make-plan-sig (vec input)))))
+    (and (= (a/plansig-hash cached) (a/plansig-hash sig)) (not (a/plan-sig-equal? cached sig)))))
+
+;; A field that changes without changing the hash must miss, or a run would use the arena of another plan.
+(def- collision-tests ((t0 Tally)) -> Tally
+  (let ((cached (must (a/make-plan-sig (vec (input-a))))) (p 1000000007))
+    (->> t0
+      (check "a dtype with the same hash misses" (collides? cached (a/make-planinput (+ 1 p) (vec 2 3) 24 1 256)))
+      (check "a dimension with the same hash misses" (collides? cached (a/make-planinput 1 (vec 2 (+ 3 p)) 24 1 256)))
+      (check "a byte count with the same hash misses" (collides? cached (a/make-planinput 1 (vec 2 3) (+ 24 p) 1 256)))
+      (check "device flags with the same hash miss" (collides? cached (a/make-planinput 1 (vec 2 3) 24 (+ 1 p) 256))))))
+
+;; Hits for identical inputs and a miss for every single field that could change a layout.
+(def- sig-tests ((t0 Tally)) -> Tally
+  (let ((cached (must (a/make-plan-sig (vec (input-a) (input-b))))))
+    (->> t0
+      (check "identical inputs hit the cache"
+        (a/plan-sig-equal? cached (must (a/make-plan-sig (vec (input-a) (input-b))))))
+      (check "empty inputs hit each other"
+        (a/plan-sig-equal? (must (a/make-plan-sig (vec))) (must (a/make-plan-sig (vec)))))
+      (check "zero-sized dimension is a valid input"
+        (e/rt-ok? (a/make-plan-sig (vec (a/make-planinput 1 (vec 0 3) 0 1 1)))))
+      (check "changed dimension misses"
+        (misses? cached (vec (a/make-planinput 1 (vec 2 4) 32 1 256) (input-b))))
+      (check "transposed shape with equal bytes misses"
+        (misses? cached (vec (a/make-planinput 1 (vec 3 2) 24 1 256) (input-b))))
+      (check "changed rank misses"
+        (misses? cached (vec (a/make-planinput 1 (vec 6) 24 1 256) (input-b))))
+      (check "changed dtype misses"
+        (misses? cached (vec (a/make-planinput 3 (vec 2 3) 24 1 256) (input-b))))
+      (check "changed byte count misses, catching padded storage"
+        (misses? cached (vec (a/make-planinput 1 (vec 2 3) 32 1 256) (input-b))))
+      (check "changed device flags miss"
+        (misses? cached (vec (a/make-planinput 1 (vec 2 3) 24 0 256) (input-b))))
+      (check "changed pointer alignment misses"
+        (misses? cached (vec (a/make-planinput 1 (vec 2 3) 24 1 64) (input-b))))
+      (check "reordered inputs miss" (misses? cached (vec (input-b) (input-a))))
+      (check "dropped input misses" (misses? cached (vec (input-a))))
+      (check "a shape change already differs in the hash"
+        (not (= (a/plansig-hash cached)
+                (a/plansig-hash (must (a/make-plan-sig
+                                        (vec (a/make-planinput 1 (vec 2 4) 32 1 256) (input-b)))))))))))
+
+;; Signature inputs that could never describe a runnable plan.
+(def- sig-hostile-tests ((t0 Tally)) -> Tally
+  (->> t0
+    (check "negative dimension is rejected"
+      (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2 -1) 8 1 64))) 'negative-dimension))
+    (check "rank past eight is rejected"
+      (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec-make 9 1) 4 1 64))) 'rank-too-large))
+    (check "negative and absurd byte counts are rejected"
+      (and (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) -1 1 64))) 'bad-nbytes)
+           (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) (+ (a/arena-max-bytes) 1) 1 64)))
+             'bad-nbytes)))
+    (check "negative device flags are rejected"
+      (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) 8 -1 64))) 'bad-device-flags))
+    (check "an alignment of 65536 is accepted and 131072 is rejected"
+      (and (e/rt-ok? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) 8 1 65536))))
+           (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) 8 1 131072))) 'bad-ptr-align)))
+    (check "zero and non-power alignments are rejected"
+      (and (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) 8 1 0))) 'bad-ptr-align)
+           (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) 8 1 96))) 'bad-ptr-align)))
+    (check "too many inputs are rejected"
+      (err-is? (a/make-plan-sig (vec-make 4097 (input-a))) 'too-many-inputs))))
+
+;; ---- KV rollback ----
+
+;; Apply recorded (kv-id old-len) restores to a cursor vector, as a runtime adapter would.
+(def- apply-restores ((cursors (vec i64)) (restores (vec (vec i64))) (i i64)) -> (vec i64)
+  (if (>= i (vec-len restores))
+    cursors
+    (apply-restores (vec-set cursors (vec-ref (vec-ref restores i) 0) (vec-ref (vec-ref restores i) 1))
+      restores (+ i 1))))
+
+;; A mid-plan failure: three caches appended, one of them twice, then everything rolls back.
+(def- kv-tests ((t0 Tally)) -> Tally
+  (let* ((txn0 (a/kv-txn-new))
+         (txn1 (must (a/kv-txn-record! txn0 0 10)))
+         (txn2 (must (a/kv-txn-record! txn1 2 5)))
+         (txn3 (must (a/kv-txn-record! txn2 1 0)))
+         ;; A second append to cache 0 records again, at its already-grown length.
+         (txn4 (must (a/kv-txn-record! txn3 0 14)))
+         (restores (a/kv-txn-rollback! txn4 (lambda (kv-id old-len) (vec kv-id old-len))))
+         (again (a/kv-txn-rollback! txn4 (lambda (kv-id old-len) (vec kv-id old-len)))))
+    (->> t0
+      (check "journal counts distinct caches only"
+        (and (= (a/kv-txn-len txn0) 0) (= (a/kv-txn-len txn4) 3)))
+      (check "rollback runs newest first with pre-step lengths"
+        (equal restores (vec (vec 1 0) (vec 2 5) (vec 0 10))))
+      (check "rollback restores every mutated cursor and leaves the rest"
+        (equal (apply-restores (vec 18 7 9 44) restores 0) (vec 10 0 5 44)))
+      (check "rolling back twice restores the same absolute lengths"
+        (equal restores again))
+      (check "statuses come back in rollback order"
+        (equal (a/kv-txn-rollback! txn4 (lambda (kv-id old-len) (+ (* kv-id 1000) old-len)))
+          (vec 1000 2005 10)))
+      (check "empty journal rolls back to nothing"
+        (= (vec-len (a/kv-txn-rollback! (a/kv-txn-new) (lambda (kv-id old-len) kv-id))) 0))
+      (check "negative cache id is rejected"
+        (err-is? (a/kv-txn-record! txn0 -1 3) 'bad-kv-id))
+      (check "negative cursor is rejected"
+        (err-is? (a/kv-txn-record! txn0 0 -3) 'bad-kv-len)))))
+
+;; Print the failing labels, one per line, so the first bad case is easy to find.
+(def- print-fails ((fails (list str))) -> i64 !io
+  (if (null fails)
+    0
+    (progn
+      (print (cat "FAIL: " (car fails)))
+      (print-fails (cdr fails)))))
+
+;; Run every suite and exit nonzero on any failure, with the exact check count either way.
+(def main () -> i64 (!io !exec)
+  (let ((tally (->> (make-tally 0 nil) (liveness-tests) (chain-tests) (shape-tests)
+                 (pinning-tests) (hostile-tests) (rand-tests 1) (scale-tests) (planted-tests)
+                 (audit-rule-tests) (rule-tests) (tight-gap-tests) (sig-tests) (collision-tests) (sig-hostile-tests) (kv-tests))))
+    (if (null (tally-fails tally))
+      (progn
+        (print (cat "P1_ARENA_PLANNER_TEST_PASSED (" (str (tally-n tally)) " checks)"))
+        0)
+      (progn
+        (print-fails (reverse (tally-fails tally)))
+        (print (cat "FAILED (" (str (len (tally-fails tally))) " of " (str (tally-n tally)) " checks)"))
+        1))))
