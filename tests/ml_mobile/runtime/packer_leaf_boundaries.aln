@@ -1,0 +1,38 @@
+;;; Native calls to the shipping Typed Alien-S PLAN leaves. No reimplementation of either leaf.
+(extern-c view-end "ampk_view_end" ((off i64) (stride i64) (width i64) (rows i64)) -> i64)
+(extern-c view-hit "ampk_view_hit" ((delta i64) (stride i64) (width i64) (rows i64) (other i64)) -> i64)
+(extern-c plan-need "ampk_plan_need" ((buffers i64) (views i64)) -> i64)
+
+;; Preserve the exact expected and observed return values rather than using exit status as an oracle.
+(def- expect ((label str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want) 0
+    (progn (print-err (cat "[FAIL] packer leaf boundary " label ": expected " (str want) ", got " (str got))) 1)))
+
+;; Half-open bytes: touching is not overlap, but one byte on either side is overlap.
+(def- overlaps () -> i64 (!ffi !io)
+  (fx+ (expect "strided rows touching" (view-hit 12 16 4 3 4) 0)
+    (fx+ (expect "strided rows overlap one byte" (view-hit 13 16 4 3 4) 1)
+      (fx+ (expect "row start overlap" (view-hit 16 16 4 3 1) 1)
+        (fx+ (expect "row end touching" (view-hit 20 16 4 3 1) 0)
+          (fx+ (expect "last row end touching" (view-hit 36 16 4 3 13) 0)
+               (expect "no successor after singleton" (view-hit 13 16 4 1 4) 0)))))))
+
+;; The 48-bit exclusive end must itself remain representable; arithmetic can overflow only at addition.
+(def- ends () -> i64 (!ffi !io)
+  (fx+ (expect "last 48-bit end" (view-end 281474976710650 4 1 2) 281474976710655)
+    (fx+ (expect "end reaches 2^48" (view-end 281474976710651 4 1 2) -1)
+      (fx+ (expect "offset reaches 2^48" (view-end 281474976710656 1 1 1) -1)
+           (expect "u32 stride and row overflow" (view-end 0 4294967295 4 4294967295) -1)))))
+
+;; Workspace includes context and seven alignment bytes, with the view sweep capped at 1536 entries.
+(def- workspace () -> i64 (!ffi !io)
+  (fx+ (expect "zero-buffer workspace" (plan-need 0 0) 8)
+    (fx+ (expect "workspace below sweep cap" (plan-need 1 1535) 43459)
+      (fx+ (expect "workspace at sweep cap" (plan-need 1 1536) 43487)
+           (expect "workspace above sweep cap" (plan-need 1 1537) 43491)))))
+
+;; Link faults are reported by the parent; this executable returns one only for observed value mismatches.
+(def main () -> i64 (!ffi !io)
+  (let ((fails (fx+ (overlaps) (fx+ (ends) (workspace)))))
+    (if (fx= fails 0)
+      (progn (print "[PASS] packer leaf boundaries: strided overlap, 48-bit ends and workspace cap") 0) 1)))
