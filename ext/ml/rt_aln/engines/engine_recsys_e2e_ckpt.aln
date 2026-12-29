@@ -1,0 +1,194 @@
+;;; ext/ml/rt_aln/engines/engine_recsys_e2e_ckpt.aln -- ALNCKPT v1 checkpoints and the seeded starting state.
+;;;
+;;; The file format does not move: the eight-byte magic, a canonical JSON manifest, the tensors packed without gaps in
+;;; manifest order, and the SHA-256 of the manifest and data together. A load judges the whole file before it returns a
+;;; single byte of state, so a partial or altered checkpoint can never reach the device, and the state check then judges
+;;; what the hash cannot, namely finite weights, a BF16 embedding that agrees with its binary32 copy, non-negative
+;;; variances and a maximum variance that really is one.
+;;;
+;;; The model identity lives in the first tensor's name, exactly as it did in C. Changing a width, the pool or either
+;;; dense normalization word therefore changes the manifest, and a checkpoint from another model fails the manifest
+;;; comparison rather than loading into the wrong shapes.
+
+(module engine_recsys_e2e_ckpt
+  (import engine_recsys_e2e_config)
+  (import engine_recsys_e2e_shard)
+  (export checkpoint-tensors checkpoint-manifest checkpoint-encode checkpoint-decode checkpoint-total
+          state-valid? initial-state scale-of tensor-name tensor-dtype tensor-shape tensor-bytes tensor-at)
+
+  ;; A tensor is (name dtype shape bytes arena-offset). Shape keeps its real rank, which the manifest writes back out.
+  (def tensor-name ((t list)) -> str (nth 0 t))
+  (def tensor-dtype ((t list)) -> str (nth 1 t))
+  (def tensor-shape ((t list)) -> list (nth 2 t))
+  (def tensor-bytes ((t list)) -> int (nth 3 t))
+  (def tensor-at ((t list)) -> int (nth 4 t))
+
+  ;; Eight lowercase hex digits of a u32.
+  (def- hex8 ((v int)) -> str
+    (fold-l (lambda ((a any) (i any))
+              (let ((n (mod (/ v (pow16 (- 7 i))) 16)))
+                (cat a (bytes-byte (if (< n 10) (+ 48 n) (+ 87 n))))))
+            "" (range-l 0 8)))
+  (def- pow16 ((n int)) -> int (if (<= n 0) 1 (* 16 (pow16 (- n 1)))))
+  ;; The embedding name, carrying the widths and normalization words that identify the model.
+  (def- embedding-name ((c Cfg)) -> str
+    (cat "embedding.d" (str (cfg-dense c)) ".h" (str (cfg-hidden c)) ".f" (str (cfg-features c))
+         ".p" (str (cfg-pool c)) ".m" (hex8 (cfg-dense-mean c)) ".s" (hex8 (cfg-dense-std c)) ".weight"))
+  ;; The sixteen tensors in file order: both embeddings, the Adagrad rows, the beta powers, then weight, first moment,
+  ;; variance and maximum variance for each of the three layers.
+  (def checkpoint-tensors ((c Cfg) (p map)) -> list
+    (let ((shape (list (cfg-tables c) (cfg-rows c) (cfg-dim c))) (embs (pl p "embeddings")))
+      (append (list (list (embedding-name c) "BF16" shape (* embs 2) (pl p "emb"))
+                    (list "embedding.training" "F32" shape (* embs 4) (pl p "emb_fp32"))
+                    (list "embedding.adagrad" "F32" (list (cfg-tables c) (cfg-rows c))
+                          (* (pl p "rows") 4) (pl p "emb_var"))
+                    (list "adam.beta_powers" "F32" (list 2) 8 (pl p "power")))
+              (fold-l (lambda ((a any) (i any))
+                        (append a (map-l (lambda ((kv any))
+                                           (list (cat (nth i (list "first" "second" "heads")) "." (car kv)) "F32"
+                                                 (list (ly p i "k") (ly p i "n")) (* (ly p i "nw") 4)
+                                                 (ly p i (cdr kv))))
+                                         (list (cons "weight" "w0") (cons "m" "w1")
+                                               (cons "v" "w2") (cons "vmax" "w3")))))
+                      nil (range-l 0 3)))))
+  ;; Packed size of every tensor, or nil when a size is not a count this format can hold.
+  (def checkpoint-total ((ts list)) -> any
+    (let ((n (fold-l (lambda ((a any) (t any)) (if (or (null a) (< (nth 3 t) 0)) nil (+ a (nth 3 t)))) 0 ts)))
+      (if (or (null n) (> n 2305843009213693952)) nil n)))
+  ;; One canonical JSON string. Control bytes and DEL become \u00xx, a quote and a backslash take a backslash, and a byte
+  ;; past ASCII makes the whole manifest invalid, which is the leaf's rule rather than a looser JSON one.
+  (def- json-string ((s str)) -> any
+    (let ((r (fold-l (lambda ((a any) (i any))
+                       (let ((ch (byte s i)))
+                         (cond ((null a) nil)
+                               ((fx>= ch 128) nil)
+                               ((or (fx< ch 32) (fx= ch 127))
+                                (cat a "\\u00" (bytes-byte (hex-digit (fxshr ch 4)))
+                                     (bytes-byte (hex-digit (fxand ch 15)))))
+                               ((or (fx= ch 34) (fx= ch 92)) (cat a "\\" (bytes-byte ch)))
+                               (t (cat a (bytes-byte ch))))))
+                     "" (range-l 0 (len s)))))
+      (if (null r) nil (cat "\"" r "\""))))
+  (def- hex-digit ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+  ;; The manifest bytes, or nil for an invalid tensor list. A rank past four, a negative size or offset overflow, a
+  ;; non-ASCII name, and data that is not really there all fail here, before any file is touched.
+  (def checkpoint-manifest ((ts list)) -> any
+    (let ((r (manifest-from ts 0 nil)))
+      (if (null r) nil (cat "[" (string-join (reverse r) ",") "]\n"))))
+  (def- manifest-from ((ts list) (at int) (acc list)) -> any
+    (if (null ts)
+      acc
+      (let* ((t (car ts)) (name (json-string (nth 0 t))) (dtype (json-string (nth 1 t))) (shape (nth 2 t)))
+        (if (or (null name) (null dtype) (fx> (list-len shape) 4) (< (nth 3 t) 0)
+                (> (+ at (nth 3 t)) 18446744073709551615)
+                (not (fold-l (lambda ((a any) (x any)) (and a (integerp x) (>= x 0) (<= x 18446744073709551615))) t shape)))
+          nil
+          (manifest-from (cdr ts) (+ at (nth 3 t))
+                         (cons (cat "{\"name\":" name ",\"dtype\":" dtype ",\"rank\":" (str (list-len shape))
+                                    ",\"shape\":[" (string-join (map-l (lambda ((x any)) (str x)) shape) ",")
+                                    "],\"bytes\":" (str (nth 3 t)) ",\"offset\":" (str at) "}")
+                               acc))))))
+  ;; The whole checkpoint file for packed state, or nil when the tensors or the state's length are wrong.
+  (def checkpoint-encode ((ts list) (data str)) -> any
+    (let* ((m (checkpoint-manifest ts)) (n (checkpoint-total ts)))
+      (if (or (null m) (null n) (not (= (len data) n)))
+        nil
+        (cat "ALNCKPT" (bytes-byte 1) m data (sha256 (cat m data))))))
+  ;; Packed state from a whole file, or nil. The manifest has to match the expected tensors byte for byte and the file
+  ;; has to end on the digest, so trailing bytes are as fatal as a flipped one.
+  (def checkpoint-decode ((ts list) (data str)) -> any
+    (let* ((m (checkpoint-manifest ts)) (n (checkpoint-total ts)))
+      (if (or (null m) (null n) (not (= (len data) (+ (+ 8 (len m)) (+ n 32))))
+              (not (equal (sub data 0 8) (cat "ALNCKPT" (bytes-byte 1))))
+              (not (equal (sub data 8 (fx+ 8 (len m))) m)))
+        nil
+        (let ((body (sub data (fx+ 8 (len m)) (+ (+ 8 (len m)) n))))
+          (if (equal (sub data (+ (+ 8 (len m)) n) (len data)) (sha256 (cat m body))) body nil)))))
+
+  ;; ------------------------------------------------------------------ state
+
+  ;; True when every binary32 word in a span is finite, with mode 1 also asking for a sign a variance can have and mode 2
+  ;; for the [0, 1] range of the beta powers. Negative zero counts as zero throughout.
+  (def- f32-span-ok? ((data str) (at int) (n int) (mode i64) (i int)) -> bool
+    (or (>= i n)
+        (let* ((u (u32-at data (+ at i))) (mag (fxand u 2147483647)))
+          (and (fx< mag 2139095040)
+               (or (fx< mode 1) (fx= mag 0) (fx= (fxshr u 31) 0))
+               (or (not (fx= mode 2)) (fx= mag 0) (fx<= u 1065353216))
+               (f32-span-ok? data at n mode (+ i 4))))))
+  ;; True when the BF16 embedding is the rounding of its binary32 copy and both are finite.
+  (def- embedding-ok? ((data str) (n int) (i int)) -> bool
+    (or (>= i n)
+        (let ((e (u16-at data (* i 2))) (f (u32-at data (+ (* n 2) (* i 4)))))
+          (and (not (fx= (fxand e 32640) 32640)) (fx< (fxand f 2147483647) 2139095040)
+               (fx= (bf16-of f) e) (embedding-ok? data n (+ i 1))))))
+  ;; True when one layer's variance never passes its maximum, both are finite and non-negative, and every weight still
+  ;; rounds to a finite BF16. A weight that is finite in binary32 but not in BF16 would poison the next forward pass.
+  (def- layer-ok? ((data str) (w int) (v int) (vm int) (n int) (i int)) -> bool
+    (or (>= i n)
+        (let* ((wu (u32-at data (+ w i))) (vu (u32-at data (+ v i))) (mu (u32-at data (+ vm i)))
+               (vmag (fxand vu 2147483647)) (mmag (fxand mu 2147483647)))
+          (and (fx< vmag 2139095040) (fx< mmag 2139095040)
+               (or (fx= vmag 0) (fx= (fxshr vu 31) 0)) (or (fx= mmag 0) (fx= (fxshr mu 31) 0))
+               (fx<= vmag mmag) (not (fx= (fxand (bf16-of wu) 32640) 32640))
+               (layer-ok? data w v vm n (+ i 4))))))
+  ;; Packed offsets of the tensors.
+  (def- offsets ((ts list) (at int) (acc list)) -> list
+    (if (null ts) (reverse acc) (offsets (cdr ts) (+ at (nth 3 (car ts))) (cons at acc))))
+  ;; True when a packed state is one this model could have produced. The tensor sizes have to keep the relationships the
+  ;; checks lean on, so a hand-made tensor list cannot walk a check off the end of its own data.
+  (def state-valid? ((ts list) (data str)) -> bool
+    (let* ((n (checkpoint-total ts)) (offs (offsets ts 0 nil)))
+      (and (fx= (list-len ts) 16) (not (null n)) (= (len data) n)
+           (= (nth 3 (nth 1 ts)) (* (nth 3 (nth 0 ts)) 2))
+           (embedding-ok? data (/ (nth 3 (nth 0 ts)) 2) 0)
+           (fold-l (lambda ((a any) (k any))
+                     (and a (f32-span-ok? data (nth k offs) (nth 3 (nth k ts))
+                                          (cond ((fx= k 2) 1) ((fx= k 3) 2) (t 0)) 0)))
+                   t (range-l 2 16))
+           (fold-l (lambda ((a any) (l any))
+                     (let* ((k (fx+ 4 (fx* l 4))) (size (nth 3 (nth k ts))))
+                       (and a (= size (nth 3 (nth (fx+ k 1) ts))) (= size (nth 3 (nth (fx+ k 2) ts)))
+                            (= size (nth 3 (nth (fx+ k 3) ts)))
+                            (layer-ok? data (nth k offs) (nth (fx+ k 2) offs) (nth (fx+ k 3) offs) size 0))))
+                   t (range-l 0 3)))))
+  ;; A draw in [-0.5, 0.5), exact in binary32.
+  (def- centered ((x int)) -> f64 (f64- (f64* (f64 (fxshr (random32 x) 8)) 5.9604644775390625e-8) 0.5))
+  ;; Embeddings, with the BF16 copy kept as the rounding of the binary32 one.
+  (def- init-embeddings ((b !u8-vec) (n int) (i int) (seed int)) -> !u8-vec
+    (if (>= i n)
+      b
+      (let ((bits (f32-bits-of (f64* (f32-of 1036831949) (centered (+ seed i))))))
+        (init-embeddings (buf-u16 (buf-u32 b (+ (* n 2) (* i 4)) bits) (* i 2) (bf16-of bits)) n (+ i 1) seed))))
+  ;; The used rows of one padded weight matrix. Padding stays zero, and the seed advances by the used columns alone.
+  (def- init-weights ((b !u8-vec) (at int) (rows int) (cols int) (stride int) (scale f64) (seed int) (i int)) -> !u8-vec
+    (if (>= i rows)
+      b
+      (init-weights (init-row b (+ at (* i stride)) cols scale (+ seed (* i cols)) 0)
+                    at rows cols stride scale seed (+ i 1))))
+  (def- init-row ((b !u8-vec) (at int) (cols int) (scale f64) (seed int) (j int)) -> !u8-vec
+    (if (>= j cols)
+      b
+      (init-row (buf-u32 b (+ at (* j 4)) (f32-bits-of (f64* scale (centered (+ seed j))))) at cols scale seed (+ j 1))))
+  ;; Xavier scale of a layer, with the C code's binary32 rounding at each step of the expression.
+  (def scale-of ((rows int) (cols int)) -> f64
+    (let ((f32r (lambda ((x any)) (f32-of (f32-bits-of x)))))
+      (funcall f32r (f64sqrt (funcall f32r (f64/ 24.0 (funcall f32r (f64+ (funcall f32r (f64 rows))
+                                                                           (funcall f32r (f64 cols))))))))))
+  ;; Dense layers from l on. The state is layer-major here even though the arena is field-major, because the tensors pack
+  ;; each layer with its own optimizer state.
+  (def- init-layers ((c Cfg) (p map) (b !u8-vec) (at int) (l i64) (seed int)) -> !u8-vec
+    (if (fx>= l 3)
+      b
+      (let* ((cols (ly p l "width"))
+             (rows (cond ((fx= l 0) (pl p "input_width")) ((fx= l 1) (cfg-hidden c)) (t (cfg-features c)))))
+        (init-layers c p (init-weights b at rows cols (* (ly p l "n") 4) (scale-of rows cols) seed 0)
+                     (+ at (* (ly p l "nw") 16)) (fx+ l 1) (+ seed (* rows cols))))))
+  ;; The seeded starting state: embeddings, both beta powers at one, and the dense weights, with every optimizer tensor
+  ;; zero. The first step uses beta to the first power because the update advances the powers before Adam reads them.
+  (def initial-state ((c Cfg) (p map)) -> str
+    (let* ((embs (pl p "embeddings")) (pow (+ (* embs 6) (* (pl p "rows") 4)))
+           (n (checkpoint-total (checkpoint-tensors c p)))
+           ((b !u8-vec) (init-embeddings (buf-new n) embs 0 (cfg-seed c)))
+           ((b !u8-vec) (buf-u32 (buf-u32 b pow 1065353216) (+ pow 4) 1065353216)))
+      (buf-done (init-layers c p b (+ pow 8) 0 (+ (cfg-seed c) embs)) n))))

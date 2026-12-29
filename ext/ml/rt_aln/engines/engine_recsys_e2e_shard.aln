@@ -1,0 +1,455 @@
+;;; ext/ml/rt_aln/engines/engine_recsys_e2e_shard.aln -- Arena plan, ALDW input, synthetic batches and telemetry.
+;;;
+;;; The planner carves one device arena in exactly the order rt_cuda_recsys_e2e.h did, because checkpoint offsets, the
+;;; gradient bucket handed to NCCL and the dense Adam span all fall out of that order. Every reservation keeps its real
+;;; byte count next to its offset, and the finished plan proves its own regions disjoint and inside the arena before
+;;; anyone allocates anything. Training and FP8 regions follow the request, not what a device later turns out to support.
+;;;
+;;; A plan is a map. Scalar keys hold the RsPlan fields by their C names, "layers" holds three layer maps, and "regions"
+;;; holds (name offset bytes) for every reservation. Aliases such as "grads" are scalars and not regions, since they name
+;;; a span of regions that already exist.
+;;;
+;;; Table placement stays what the baseline always did: tables are replicated on every rank and lie end to end in the
+;;; embedding region, each table's rows are hashed modulo its row count, and the dense and sparse gradient buckets are
+;;; averaged as one replicated bucket. There is no FSDP or sharded embedding exchange to plan here.
+
+(module engine_recsys_e2e_shard
+  (import engine_recsys_e2e_config)
+  (import ml.math_pure :as mp)
+  (export pl ly make-plan workspace-bytes shard-header shard-body shard-frame synthetic-batch random32
+          metrics-new metrics-batch metric-values report-json select-kth format-9g
+          buf-new buf-u32 buf-u64 buf-u16 buf-str buf-done)
+
+  ;; Plan or layer field by name, or nil.
+  (def pl ((p map) (k str)) -> any (get p k))
+  ;; Field k of layer i.
+  (def ly ((p map) (i i64) (k str)) -> any (get (nth i (get p "layers")) k))
+  ;; Reserved cuBLASLt workspace of every rank.
+  (def workspace-bytes () -> i64 4194304)
+
+  ;; A writable byte buffer and the writes the batch and state builders need. Words go in little-endian at full width.
+  (def buf-new ((n any)) -> !u8-vec (u8-vec-make n 0))
+  (def buf-u32 ((b !u8-vec) (i any) (v int)) -> !u8-vec (u8-vec-set-u32 b i (mod v 4294967296)))
+  (def buf-u16 ((b !u8-vec) (i any) (v int)) -> !u8-vec (u8-vec-set-u16 b i (mod v 65536)))
+  (def buf-u64 ((b !u8-vec) (i any) (v int)) -> !u8-vec (u8-vec-set-u64 b i (mod v 18446744073709551616)))
+  (def buf-str ((b !u8-vec) (i any) (s str)) -> !u8-vec (u8-vec-copy-str b i s))
+  (def buf-done ((b !u8-vec) (n any)) -> str (bytes-from-tvec b 0 n))
+
+  ;; ------------------------------------------------------------------ arena plan
+
+  ;; x times y when the product is a count the u32 kernel indices can hold, else nil. The product is exact first, so no
+  ;; wrap can make an oversized model look small.
+  (def- cnt ((x int) (y int)) -> any
+    (let ((n (* x y))) (if (or (<= n 0) (> n 4294967167)) nil n)))
+  (def- align ((n int) (a int)) -> int (* (/ (+ n (- a 1)) a) a))
+  ;; Reserves n bytes at a 256-byte boundary under name, in the plan map itself.
+  (def- res ((p map) (name str) (n int)) -> map
+    (let ((at (pl p "bytes")))
+      (put (put (put p name at) "bytes" (+ at (align n 256)))
+           "regions" (cons (list name at n) (pl p "regions")))))
+  ;; Reserves a layer region, keeping the layer map and the region list in step.
+  (def- res-ly ((p map) (i i64) (k str) (n int)) -> map
+    (let* ((at (pl p "bytes")) (ls (pl p "layers")))
+      (put (put (put p "layers" (put-at ls i (put (nth i ls) k at))) "bytes" (+ at (align n 256)))
+           "regions" (cons (list (cat "l" (str i) "." k) at n) (pl p "regions")))))
+  ;; One weight field of every layer. Field-major order is what lets Adam run over all dense weights as one span.
+  (def- res-weights ((p map) (j i64)) -> map
+    (if (fx>= j 4)
+      p
+      (res-weights (fold-l (lambda ((q any) (i any)) (res-ly q i (cat "w" (str j)) (* (ly q i "nw") 4))) p (range-l 0 3))
+                   (fx+ j 1))))
+  (def- res-layers ((p map) (k str) (size any)) -> map
+    (fold-l (lambda ((q any) (i any)) (res-ly q i k (funcall size q i))) p (range-l 0 3)))
+  ;; Activations of each layer, with the norm output and statistics of the first two.
+  (def- res-acts ((p map) (c Cfg) (i i64)) -> map
+    (if (fx>= i 3)
+      p
+      (let ((q (res-ly p i "pre" (* (ly p i "ny") 4))))
+        (res-acts (if (fx< i 2)
+                    (res-ly (res-ly q i "act" (* (ly q i "ny") 2)) i "stats" (* (cfg-batch c) 8))
+                    q)
+                  c (fx+ i 1)))))
+  ;; The three layers before any address exists, or nil when a count leaves the u32 index range.
+  (def- layers-of ((c Cfg) (inw int)) -> any
+    (let ((ls (map-l (lambda ((i any))
+                       (let* ((wi (cond ((fx= i 0) inw) ((fx= i 1) (cfg-hidden c)) (t (cfg-features c))))
+                              (wo (cond ((fx= i 0) (cfg-hidden c)) ((fx= i 1) (cfg-features c)) (t 9)))
+                              (k (align wi 16)) (n (align wo 16))
+                              (nx (cnt (cfg-batch c) k)) (ny (cnt (cfg-batch c) n)) (nw (cnt k n)))
+                         (if (or (null nx) (null ny) (null nw))
+                           nil
+                           (put (put (put (put (put (put (map) "k" k) "n" n) "width" wo) "nx" nx) "ny" ny) "nw" nw))))
+                     (range-l 0 3))))
+      (if (member? nil ls) nil ls)))
+  (def- biggest ((xs any)) -> int (fold-l (lambda ((a any) (x any)) (if (> x a) x a)) 0 xs))
+  ;; True when the config's floats can drive the input kernel: a finite mean and a reciprocal deviation that is finite
+  ;; and positive after rounding to binary32.
+  (def- floats-ok? ((c Cfg)) -> bool
+    (let* ((inv (f32-bits-of (f64/ 1.0 (f32-of (cfg-dense-std c))))))
+      (and (< (mod (cfg-dense-mean c) 2147483648) 2139095040)
+           (> inv 0) (< inv 2139095040))))
+  ;; The full plan, or nil for an invalid or oversized model and batch. Limits match the C planner one for one: 32
+  ;; devices, a million steps and warmup steps each, widths a signed kernel index can pad, a host ring of at most 4 GiB
+  ;; across ranks, and a dense weight span the u32 Adam index can cover.
+  (def make-plan ((c Cfg)) -> any
+    (let* ((ngpu (list-len (cfg-gpus c))) (sparse (cnt (cfg-tables c) (cfg-dim c)))
+           (raw-c (cnt (cfg-batch c) (cfg-dense c))) (task-c (cnt (cfg-batch c) 3))
+           (bags (cnt (cfg-tables c) (cfg-batch c))) (ids (if (null bags) nil (cnt bags (cfg-pool c))))
+           (rows (cnt (cfg-tables c) (cfg-rows c))) (embs (if (null rows) nil (cnt rows (cfg-dim c))))
+           (inw (if (null sparse) 0 (+ (cfg-dense c) sparse))) (ls (layers-of c inw)))
+      (if (or (fx= ngpu 0) (fx> ngpu 32) (fx= (cfg-steps c) 0) (fx> (cfg-steps c) 1000000)
+              (fx> (cfg-warmup c) 1000000) (fx> (cfg-hidden c) 2147483632) (fx> (cfg-features c) 2147483632)
+              (not (floats-ok? c)) (null sparse) (> inw 2147483632) (null raw-c) (null task-c) (null bags)
+              (null ids) (null rows) (> rows 2147483647) (null embs) (null ls))
+        nil
+        (plan-from c (list ngpu raw-c task-c bags ids rows embs inw ls)))))
+  (def- plan-from ((c Cfg) (v list)) -> any
+    (let* ((ls (nth 8 v)) (ido (align (* (nth 1 v) 4) 8)) (labels (+ ido (* (nth 4 v) 8)))
+           (weights (+ labels (* (nth 2 v) 4))) (bb (+ weights (* (nth 2 v) 4)))
+           (ma (biggest (map-l (lambda ((l any)) (biggest (list (get l "nx") (get l "ny")))) ls)))
+           (mw (biggest (map-l (lambda ((l any)) (get l "nw")) ls))))
+      (if (> (* (* bb 3) (nth 0 v)) 4294967296)
+        nil
+        (let* ((p0 (fold-l (lambda ((p any) (kv any)) (put p (car kv) (cdr kv))) (map)
+                           (list (cons "layers" ls) (cons "input_width" (nth 7 v)) (cons "bags" (nth 3 v))
+                                 (cons "ids" (nth 4 v)) (cons "rows" (nth 5 v)) (cons "embeddings" (nth 6 v))
+                                 (cons "max_act" ma) (cons "max_weight" mw) (cons "bytes" 0)
+                                 (cons "batch_bytes" bb) (cons "labels" labels) (cons "weights" weights)
+                                 (cons "id_offset" ido) (cons "regions" nil))))
+               (p1 (res (res (res (res p0 "emb" (* (nth 6 v) 2)) "emb_fp32" (* (nth 6 v) 4))
+                             "emb_var" (* (nth 5 v) 4)) "power" 8))
+               (ws0 (pl p1 "bytes")) (p2 (res-weights p1 0)) (words (/ (- (ly p2 0 "w1") ws0) 4)))
+          (if (> words 4294967167)
+            nil
+            (let* ((p3 (res-layers (put p2 "dense_words" words) "packed"
+                                   (lambda ((q any) (i any)) (* (ly q i "nw") 2))))
+                   (p4 (res (res (res (res p3 "raw" bb) "buckets" (* (nth 4 v) 4))
+                                 "input" (* (ly p3 0 "nx") 2)) "workspace" (workspace-bytes)))
+                   (p5 (res-acts p4 c 0))
+                   (p6 (if (cfg-train c) (plan-train p5 v) p5))
+                   (p7 (if (cfg-fp8 c)
+                         (res (res (res (res p6 "amax_a" 4) "amax_b" 4) "fp8_a" ma) "fp8_b" mw)
+                         p6))
+                   (done (put p7 "regions" (reverse (pl p7 "regions")))))
+              (if (spans-ok? (map-l (lambda ((r any)) (list (nth 1 r) (nth 2 r))) (pl done "regions")) (pl done "bytes"))
+                done
+                nil)))))))
+  ;; Training regions. The gradient bucket starts where the layers' gradients do and runs through the embedding
+  ;; gradient, padding included, which is the one span NCCL averages.
+  (def- plan-train ((p map) (v list)) -> map
+    (let* ((p1 (res (res (res (res p "update_error" 4) "dx" (* (pl p "max_act") 4))
+                         "head" (* (nth 5 v) 4)) "links" (* (nth 4 v) 8)))
+           (p2 (res-layers p1 "dy" (lambda ((q any) (i any)) (* (ly q i "ny") 2))))
+           (g0 (pl p2 "bytes"))
+           (p3 (res (res-layers (put p2 "grads" g0) "g" (lambda ((q any) (i any)) (* (ly q i "nw") 4)))
+                    "emb_grad" (* (nth 6 v) 4))))
+      (put p3 "grad_words" (/ (- (pl p3 "bytes") g0) 4))))
+
+  ;; ------------------------------------------------------------------ ALDW shards
+
+  ;; A 120-byte ALDW v1 header judged against the run and the bytes left in the file. Columns lie end to end in a fixed
+  ;; order, the two UHM columns are absent, and the frame ends exactly where the weights do, so a header that lies about
+  ;; any offset, width or count is refused before a body is read. Returns the meta map the body check needs, or nil.
+  (def shard-header ((c Cfg) (remaining int) (h str)) -> any
+    (if (or (fx< (len h) 120) (not (fx= (u32-at h 0) 1464093761)) (not (fx= (u32-at h 4) 1))
+            (not (fx= (u32-at h 8) 120)) (not (fx= (fxand (u32-at h 12) -16777217) 0))
+            (not (fx= (u32-at h 16) (cfg-batch c))) (not (fx= (u32-at h 20) (cfg-dense c)))
+            (not (fx= (u32-at h 24) (cfg-tables c))) (not (fx= (u32-at h 28) 0))
+            (not (fx= (u32-at h 32) 0)) (not (fx= (u32-at h 36) 3)) (not (= (u64-at h 48) 0)))
+      nil
+      (let* ((nids (u64-at h 40)) (frame (u64-at h 56)) (ow (if (fx= (u32-at h 12) 0) 8 4))
+             (sizes (list (* (* (cfg-batch c) (cfg-dense c)) 4) (* (+ (* (cfg-batch c) (cfg-tables c)) 1) ow)
+                          (* nids 8) 0 0 (* (cfg-batch c) 12) (* (cfg-batch c) 12)))
+             (offs (column-offsets sizes 120 nil)))
+        (if (or (< frame 120) (> frame 268435456) (> frame remaining)
+                (not (equal (map-l (lambda ((i any)) (u64-at h (fx+ 64 (fx* i 8)))) (range-l 0 7)) offs))
+                (not (= (+ (nth 6 offs) (nth 6 sizes)) frame)))
+          nil
+          (fold-l (lambda ((m any) (kv any)) (put m (car kv) (cdr kv))) (map)
+                  (list (cons "frame" frame) (cons "nids" nids) (cons "ow" ow)
+                        (cons "offsets" (map-l (lambda ((o any)) (- o 120)) offs)) (cons "sizes" sizes)))))))
+  (def- column-offsets ((sizes list) (at int) (acc list)) -> list
+    (if (null sizes) (reverse acc) (column-offsets (cdr sizes) (+ at (car sizes)) (cons at acc))))
+  ;; One CSR boundary, 32 or 64 bit as the header said.
+  (def- csr-at ((body str) (meta map) (i int)) -> int
+    (let ((at (+ (nth 1 (pl meta "offsets")) (* i (pl meta "ow")))))
+      (if (= (pl meta "ow") 4) (u32-at body at) (u64-at body at))))
+  ;; True for the exact binary32 spellings of the classes 0 to 6, negative zero included.
+  (def- class? ((u i64)) -> bool
+    (or (fx= (fxand u 2147483647) 0)
+        (member? u (list 1065353216 1073741824 1077936128 1082130432 1084227584 1086324736))))
+  ;; True when one label and weight pair is usable. Task 2 holds a class, the binary tasks hold values in [0, 1], and a
+  ;; weight may reach a million. NaN and infinity lose on the magnitude test, while negative zero passes as zero.
+  (def- label-ok? ((task i64) (y i64) (w i64)) -> bool
+    (let ((ym (fxand y 2147483647)) (wm (fxand w 2147483647)))
+      (and (fx< ym 2139095040) (fx< wm 2139095040)
+           (or (fx= wm 0) (and (fx= (fxshr w 31) 0) (fx<= w 1232348160)))
+           (or (fx= ym 0) (fx= (fxshr y 31) 0))
+           (if (fx= task 2) (class? y) (or (fx= ym 0) (fx<= y 1065353216))))))
+  ;; CSR boundaries start at zero, never fall, stay inside the ids and end on their count.
+  (def- csr-ok? ((c Cfg) (meta map) (body str) (i int) (prev int)) -> bool
+    (let ((cells (* (cfg-batch c) (cfg-tables c))))
+      (cond ((= i 0) (and (= (csr-at body meta 0) 0) (csr-ok? c meta body 1 0)))
+            ((> i cells) (= prev (pl meta "nids")))
+            (t (let ((nxt (csr-at body meta i)))
+                 (and (>= nxt prev) (<= nxt (pl meta "nids")) (csr-ok? c meta body (+ i 1) nxt)))))))
+  (def- labels-ok? ((c Cfg) (meta map) (body str) (i i64)) -> bool
+    (or (fx>= i (fx* (cfg-batch c) 3))
+        (and (label-ok? (mod i 3) (u32-at body (fx+ (nth 5 (pl meta "offsets")) (fx* i 4)))
+                        (u32-at body (fx+ (nth 6 (pl meta "offsets")) (fx* i 4))))
+             (labels-ok? c meta body (fx+ i 1)))))
+  ;; A validated frame body packed as one pinned ring slot, or nil. Dense values are not judged, since the input kernel
+  ;; owns what a NaN feature means; ids keep the first pool of each bag and pad with all ones.
+  (def shard-body ((c Cfg) (p map) (meta map) (body str)) -> any
+    (if (or (not (fx= (len body) (- (pl meta "frame") 120))) (not (csr-ok? c meta body 0 0))
+            (not (labels-ok? c meta body 0)))
+      nil
+      (let* ((n (pl p "batch_bytes"))
+             ((b !u8-vec) (buf-str (buf-new n) 0 (sub body 0 (nth 0 (pl meta "sizes")))))
+             ((b !u8-vec) (unpack-ids c p meta body b 0))
+             ((b !u8-vec) (buf-str b (pl p "labels")
+                                    (sub body (nth 5 (pl meta "offsets")) (len body)))))
+        (buf-done b n))))
+  (def- unpack-ids ((c Cfg) (p map) (meta map) (body str) (b !u8-vec) (i int)) -> !u8-vec
+    (if (>= i (* (cfg-batch c) (cfg-tables c)))
+      b
+      (let* ((lo (csr-at body meta i)) (hi (csr-at body meta (+ i 1))))
+        (unpack-ids c p meta body
+                    (unpack-bag c p meta body b i lo (- hi lo) 0) (+ i 1)))))
+  (def- unpack-bag ((c Cfg) (p map) (meta map) (body str) (b !u8-vec) (i int) (lo int) (cnt int) (k int)) -> !u8-vec
+    (if (>= k (cfg-pool c))
+      b
+      (unpack-bag c p meta body
+                  (buf-u64 b (+ (+ (pl p "id_offset") (* (+ (* i (cfg-pool c)) k) 8)) 0)
+                           (if (< k cnt)
+                             (u64-at body (+ (nth 2 (pl meta "offsets")) (* (+ lo k) 8)))
+                             18446744073709551615))
+                  i lo cnt (+ k 1))))
+  ;; One frame of a whole shard held in memory, as (ok next-offset batch), (eof offset nil) or (bad offset nil). A short
+  ;; tail is bad rather than an end, which is what stops a truncated shard from passing as a shorter one.
+  (def shard-frame ((c Cfg) (p map) (data str) (at i64)) -> list
+    (cond ((= at (len data)) (list 'eof at nil))
+          ((or (< at 0) (> at (len data)) (fx< (- (len data) at) 120)) (list 'bad at nil))
+          (t (let ((meta (shard-header c (- (len data) at) (sub data at (fx+ at 120)))))
+               (if (null meta)
+                 (list 'bad at nil)
+                 (let ((b (shard-body c p meta (sub data (fx+ at 120) (+ at (pl meta "frame"))))))
+                   (if (null b) (list 'bad at nil) (list 'ok (+ at (pl meta "frame")) b))))))))
+
+  ;; ------------------------------------------------------------------ synthetic batches
+
+  ;; The integer stream the C leaves used, judged on its low 32 bits at every step.
+  (def random32 ((x int)) -> i64
+    (let* ((a0 (mod x 4294967296)) (a (if (fixnump a0) a0 0))
+           (b (fxand (fx* (fxxor a (fxshr a 16)) 2146121005) 4294967295))
+           (d (fxand (fx* (fxxor b (fxshr b 15)) 2221713035) 4294967295)))
+      (fxxor d (fxshr d 16))))
+  ;; Rounds a binary64 intermediate to binary32 and back, which is how the label arithmetic keeps its C rounding.
+  (def- f32r ((x f64)) -> f64 (f32-of (f32-bits-of x)))
+  ;; One synthetic slot for a rank and a step. Rows come first in stream order, each row's labels draw from the word after
+  ;; its dense values, and the sparse ids follow every row, so a rank's batch depends only on the seed, the world, the
+  ;; step and the rank.
+  (def synthetic-batch ((c Cfg) (p map) (step int) (rank i64)) -> str
+    (let* ((seed (random32 (+ (+ (cfg-seed c) rank) (* (mod step 4294967296) (list-len (cfg-gpus c))))))
+           ((b !u8-vec) (synth-rows c p (buf-new (pl p "batch_bytes")) 0 seed)))
+      (buf-done (synth-ids p b 0 (+ seed (* (cfg-batch c) (fx+ (cfg-dense c) 1)))) (pl p "batch_bytes"))))
+  ;; Rows from i on. Dense values are the high 24 bits of a draw times 2^-22, and each row uses one more draw for its
+  ;; class, which is why the next row's seed is a plain function of i.
+  (def- synth-rows ((c Cfg) (p map) (b !u8-vec) (i i64) (base int)) -> !u8-vec
+    (if (fx>= i (cfg-batch c))
+      b
+      (let* ((seed (+ base (* i (fx+ (cfg-dense c) 1)))) (next (+ seed (cfg-dense c)))
+             ((b0 !u8-vec) (synth-dense c b (fx* i (fx* (cfg-dense c) 4)) 0 seed))
+             (x (f32-of (f32-bits-of (f64* (f64 (fxshr (random32 seed) 8)) 2.384185791015625e-7))))
+             (y (fx+ (pl p "labels") (fx* i 12))) (w (fx+ (pl p "weights") (fx* i 12)))
+             (prod (f32r (f64* (f32-of 1045220557) x)))
+             ((b1 !u8-vec) (buf-u32 b0 y (f32-bits-of (if (f64> x 2.0) 1.0 0.0))))
+             ((b2 !u8-vec) (buf-u32 b1 (fx+ y 4) (f32-bits-of (f32r (f64+ (f32-of 1036831949) prod)))))
+             ((b3 !u8-vec) (buf-u32 b2 (fx+ y 8) (f32-bits-of (f64 (mod (random32 next) 7)))))
+             ((b4 !u8-vec) (buf-u32 (buf-u32 (buf-u32 b3 w 1065353216) (fx+ w 4) 1065353216) (fx+ w 8) 1065353216)))
+        (synth-rows c p b4 (fx+ i 1) base))))
+  (def- synth-dense ((c Cfg) (b !u8-vec) (at i64) (j i64) (seed int)) -> !u8-vec
+    (if (fx>= j (cfg-dense c))
+      b
+      (synth-dense c (buf-u32 b (fx+ at (fx* j 4))
+                              (f32-bits-of (f64* (f64 (fxshr (random32 seed) 8)) 2.384185791015625e-7)))
+                   at (fx+ j 1) (+ seed 1))))
+  (def- synth-ids ((p map) (b !u8-vec) (i int) (seed int)) -> !u8-vec
+    (if (>= i (pl p "ids"))
+      b
+      (synth-ids p (buf-u64 b (+ (pl p "id_offset") (* i 8)) (random32 seed)) (+ i 1) (+ seed 1))))
+
+  ;; ------------------------------------------------------------------ metrics
+
+  ;; Three task accumulators, each (losses weight predicted observed classes) with seven class weights.
+  (def metrics-new () -> list (map-l (lambda ((i any)) (list 0.0 0.0 0.0 0.0 (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0))) (range-l 0 3)))
+  ;; log(1 + u) for u in [0, 1] without losing a small u to the addition.
+  (def- log1p-unit ((u f64)) -> f64
+    (cond ((not (f64> u 0.0)) 0.0)
+          ((f64< u 1.0e-6) (f64- u (f64* (f64* u u) (f64- 0.5 (f64* 0.3333333333333333 u)))))
+          (t (mp/log (f64+ 1.0 u)))))
+  ;; One binary sample. The click task clamps its logit and weights negatives by 0.8432, and its class weights record the
+  ;; positive and weighted negative mass so normalized entropy compares against the best constant predictor.
+  (def- binary-sample ((m list) (neg f64) (x0 f64) (y f64) (w f64) (clamp bool)) -> list
+    (let* ((x (if clamp (cond ((f64> x0 8.1) 8.1) ((f64< x0 -8.1) -8.1) (t x0)) x0))
+           (e (mp/exp (f64- 0.0 (if (f64< x 0.0) (f64- 0.0 x) x)))) (lp (log1p-unit e))
+           (sp-pos (f64+ (if (f64> x 0.0) x 0.0) lp)) (sp-neg (f64+ (if (f64< x 0.0) (f64- 0.0 x) 0.0) lp))
+           (one-my (f64- 1.0 y))
+           (dl (f64* w (f64+ (f64* y sp-neg) (f64* (f64* neg one-my) sp-pos))))
+           (wy (f64* w y)) (wn (f64* w (f64* neg one-my)))
+           (wp (cond ((not (f64< x 0.0)) (f64/ w (f64+ 1.0 e)))
+                     ((not (f64> x -709.782712893384)) 0.0)
+                     (t (f64/ w (f64+ 1.0 (f64/ 1.0 e))))))
+           (cs (nth 4 m)))
+      (list (f64+ (nth 0 m) dl) (f64+ (nth 1 m) w) (f64+ (nth 2 m) wp) (f64+ (nth 3 m) wy)
+            (put-at (put-at cs 0 (f64+ (nth 0 cs) wy)) 1 (f64+ (nth 1 cs) wn)))))
+  ;; One seven-class sample, with the class-zero probability and mass behind calibration and CTR.
+  (def- softmax-sample ((m list) (logits str) (z i64) (lbl i64) (w f64)) -> list
+    (let* ((zs (map-l (lambda ((j any)) (f32-at logits (fx+ z (fx* (fx+ 2 j) 4)))) (range-l 0 7)))
+           (lg (fold-l (lambda ((a any) (x any)) (if (f64> x a) x a)) (nth 0 zs) zs))
+           (es (map-l (lambda ((x any)) (mp/exp (f64- x lg))) zs))
+           (den (fold-l (lambda ((a any) (x any)) (f64+ a x)) 0.0 es))
+           (dl (f64* w (f64+ (mp/log den) (f64- lg (nth lbl zs))))) (cs (nth 4 m)))
+      (list (f64+ (nth 0 m) dl) (f64+ (nth 1 m) w) (f64+ (nth 2 m) (f64/ (f64* w (nth 0 es)) den))
+            (f64+ (nth 3 m) (if (fx= lbl 0) w 0.0))
+            (put-at cs lbl (f64+ (nth lbl cs) w)))))
+  ;; Class index of an exact label word, or -1.
+  (def- class-index ((u i64)) -> i64
+    (if (fx= (fxand u 2147483647) 0)
+      0
+      (let ((i (fold-l (lambda ((a any) (kv any)) (if (fx= u (cdr kv)) (car kv) a)) -1
+                       (list (cons 1 1065353216) (cons 2 1073741824) (cons 3 1077936128)
+                             (cons 4 1082130432) (cons 5 1084227584) (cons 6 1086324736)))))
+        i)))
+  ;; Folds one rank's logits into the metrics, or nil for a non-finite logit or a bad class. Warmup still judges the
+  ;; logits, because a model that has already diverged should not reach the measured steps.
+  (def metrics-batch ((m list) (c Cfg) (p map) (logits str) (input str) (measured bool)) -> any
+    (metrics-from m c p logits input measured 0))
+  (def- metrics-from ((m list) (c Cfg) (p map) (logits str) (input str) (measured bool) (i i64)) -> any
+    (if (fx>= i (cfg-batch c))
+      m
+      (let* ((z (fx* (fx* i (ly p 2 "n")) 4))
+             (finite (fold-l (lambda ((a any) (j any))
+                               (and a (fx< (fxand (u32-at logits (fx+ z (fx* j 4))) 2147483647) 2139095040)))
+                             t (range-l 0 9))))
+        (cond ((not finite) nil)
+              ((not measured) (metrics-from m c p logits input measured (fx+ i 1)))
+              (t (let* ((y (fx+ (pl p "labels") (fx* i 12))) (w (fx+ (pl p "weights") (fx* i 12)))
+                        (lbl (class-index (u32-at input (fx+ y 8)))))
+                   (if (fx< lbl 0)
+                     nil
+                     (metrics-from
+                       (list (binary-sample (nth 0 m) 0.8432 (f32-at logits z) (f32-at input y) (f32-at input w) t)
+                             (binary-sample (nth 1 m) 1.0 (f32-at logits (fx+ z 4)) (f32-at input (fx+ y 4))
+                                            (f32-at input (fx+ w 4)) nil)
+                             (softmax-sample (nth 2 m) logits z lbl (f32-at input (fx+ w 8))))
+                       c p logits input measured (fx+ i 1)))))))))
+  ;; Loss, normalized entropy, calibration and CTR of each task. A ratio without a denominator is NaN, which the report
+  ;; writes as null.
+  (def metric-values ((m list)) -> list (map-l (lambda ((x any)) (values-of x)) m))
+  (def- values-of ((m list)) -> list
+    (let* ((cs (nth 4 m)) (tot (fold-l (lambda ((a any) (x any)) (f64+ a x)) 0.0 cs))
+           (base (f64- 0.0 (fold-l (lambda ((a any) (x any))
+                                     (f64+ a (if (and (f64> tot 0.0) (f64> x 0.0)) (f64* x (mp/log (f64/ x tot))) 0.0)))
+                                   0.0 cs)))
+           (qn (f64/ 0.0 0.0)) (w (nth 1 m)) (obs (nth 3 m)))
+      (list (if (f64> w 0.0) (f64/ (nth 0 m) w) qn) (if (f64> base 0.0) (f64/ (nth 0 m) base) qn)
+            (if (f64> obs 0.0) (f64/ (nth 2 m) obs) qn) (if (f64> w 0.0) (f64/ obs w) qn))))
+
+  ;; ------------------------------------------------------------------ report
+
+  ;; %.9g for a finite binary64, worked out from the exact mantissa rather than by scaling in floating point. Nine
+  ;; significant digits round once, ties to even; the exponent then picks the C spelling, trailing zeros go away, and a
+  ;; scientific exponent keeps its sign and at least two digits.
+  (def format-9g ((x f64)) -> str
+    (let* ((bits (f64->bits x)) (neg (>= bits 9223372036854775808)) (mag (mod bits 9223372036854775808)))
+      (cond ((= mag 0) (if neg "-0" "0"))
+            ((>= mag 9218868437227405312) "null")
+            (t (let* ((e (- (/ mag 4503599627370496) 1023)) (frac (mod mag 4503599627370496))
+                      (mant (if (= e -1023) frac (+ frac 4503599627370496)))
+                      (exp2 (if (= e -1023) -1074 (- e 52)))
+                      (num (* mant (pow2-c (if (> exp2 0) exp2 0)))) (den (pow2-c (if (< exp2 0) (- 0 exp2) 0)))
+                      (d (decimal-exponent num den (- (/ (* e 30103) 100000) 2)))
+                      (r (round-9 num den d)) (digits (nth 0 r)) (de (nth 1 r)))
+                 (cat (if neg "-" "") (g-spelling digits de)))))))
+  (def- pow2-c ((n int)) -> int (if (<= n 0) 1 (* 2 (pow2-c (- n 1)))))
+  (def- pow10-c ((n int)) -> int (cond ((<= n 0) 1) ((= (mod n 2) 0) (let ((h (pow10-c (/ n 2)))) (* h h))) (t (* 10 (pow10-c (- n 1))))))
+  ;; True when num / den is at least 10^d.
+  (def- ge-pow10? ((num int) (den int) (d int)) -> bool
+    (>= (* num (pow10-c (- 0 d))) (* den (pow10-c d))))
+  ;; The decimal exponent, found by walking an estimate to where the exact comparisons bracket the value.
+  (def- decimal-exponent ((num int) (den int) (d int)) -> int
+    (cond ((not (ge-pow10? num den d)) (decimal-exponent num den (- d 1)))
+          ((ge-pow10? num den (+ d 1)) (decimal-exponent num den (+ d 1)))
+          (t d)))
+  ;; Nine significant digits of num / den at decimal exponent d, as (digits exponent). A carry to a tenth digit shifts it.
+  (def- round-9 ((num int) (den int) (d int)) -> any
+    (let* ((shift (- 8 d)) (n (* num (pow10-c shift))) (q (/ n (* den (pow10-c (- 0 shift)))))
+           (dd (* den (pow10-c (- 0 shift)))) (r (- n (* q dd)))
+           (m (if (or (> (* 2 r) dd) (and (= (* 2 r) dd) (= (mod q 2) 1))) (+ q 1) q)))
+      (if (>= m 1000000000) (list (/ m 10) (+ d 1)) (list m d))))
+  (def- strip-zeros ((s str)) -> str
+    (if (and (fx> (len s) 1) (fx= (byte s (fx- (len s) 1)) 48)) (strip-zeros (sub s 0 (fx- (len s) 1))) s))
+  ;; Zeros for the plain spellings.
+  (def- zero-text ((n int)) -> str (if (<= n 0) "" (cat "0" (zero-text (- n 1)))))
+  ;; The C %g choice: scientific outside [-4, 9), plain inside it.
+  (def- g-spelling ((digits int) (d0 int)) -> str
+    (let* ((d (if (fixnump d0) d0 0)) (s (strip-zeros (str digits))))
+      (cond ((or (< d -4) (>= d 9))
+             (cat (sub s 0 1) (if (fx> (len s) 1) (cat "." (sub s 1 (len s))) "")
+                  "e" (if (< d 0) "-" "+") (if (< (if (< d 0) (- 0 d) d) 10) "0" "") (str (if (< d 0) (- 0 d) d))))
+            ((>= d 0)
+             (let ((whole (cat (sub s 0 (if (fx< (+ d 1) (len s)) (+ d 1) (len s)))
+                               (zero-text (- (+ d 1) (len s))))))
+               (if (fx> (len s) (+ d 1)) (cat whole "." (sub s (+ d 1) (len s))) whole)))
+            (t (cat "0." (zero-text (- (- 0 d) 1)) s)))))
+  ;; Kth smallest sample, NaN last. Samples are sorted once with mergesort in guaranteed O(n log n) before indexing,
+  ;; since quickselect has a quadratic worst case on a mountain (rise then fall). NaN sorts last, as C did.
+  (def select-kth ((xs list) (k i64)) -> f64
+    (nth k (sort-samples xs)))
+  (def- sort-samples ((xs list)) -> list
+    (let ((n (list-len xs)))
+      (if (fx<= n 1)
+        xs
+        (let ((h (sort-split xs (fx/ n 2) nil)))
+          (sort-merge (sort-samples (car h)) (sort-samples (cdr h)) nil)))))
+  (def- sort-split ((xs list) (n i64) (acc list)) -> any
+    (if (or (fx<= n 0) (null xs))
+      (cons (reverse acc) xs)
+      (sort-split (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  (def- sort-first? ((a f64) (b f64)) -> bool
+    (cond ((not (f64= a a)) nil) ((not (f64= b b)) t) (t (or (f64< a b) (f64= a b)))))
+  (def- sort-merge ((a list) (b list) (acc list)) -> list
+    (cond ((null a) (append (reverse acc) b))
+          ((null b) (append (reverse acc) a))
+          ((sort-first? (car a) (car b)) (sort-merge (cdr a) b (cons (car a) acc)))
+          (t (sort-merge a (cdr b) (cons (car b) acc)))))
+  ;; One JSON number, or null for a value that is not finite.
+  (def- json-num ((x f64)) -> str (if (< (mod (f64->bits x) 9223372036854775808) 9218868437227405312) (format-9g x) "null"))
+  ;; The telemetry document. Step time is the measured samples only, peak HBM is the reserved arenas, and the task rows
+  ;; transpose at this boundary, all as the C report had them.
+  (def report-json ((c Cfg) (p map) (fp8 bool) (startup f64) (wall f64) (cpu f64) (samples list) (m list)) -> str
+    (let* ((steps (cfg-steps c)) (total (fold-l (lambda ((a any) (x any)) (f64+ a x)) 0.0 samples))
+           (sorted (sort-samples samples))
+           (p50 (nth (fx/ (fx- steps 1) 2) sorted))
+           (p95 (nth (fx- (fx/ (fx+ (fx* steps 95) 99) 100) 1) sorted))
+           (world (list-len (cfg-gpus c)))
+           (stats (list startup (f64/ total (f64 steps)) p50 p95
+                        (f64/ (f64* (f64* (f64* 1000.0 (f64 steps)) (f64 (cfg-batch c))) (f64 world)) total)
+                        (f64/ (f64* (f64 (pl p "bytes")) (f64 world)) 1000000000.0) (f64/ cpu wall)))
+           (vals (metric-values m))
+           (row (lambda ((j any)) (cat "[" (json-num (nth j (nth 0 vals))) ", " (json-num (nth j (nth 1 vals)))
+                                       ", " (json-num (nth j (nth 2 vals))) "]"))))
+      (cat "{\n  \"compile_startup_ms\": " (json-num (nth 0 stats))
+           ",\n  \"steady_step_ms\": " (json-num (nth 1 stats))
+           ",\n  \"p50_ms\": " (json-num (nth 2 stats))
+           ",\n  \"p95_ms\": " (json-num (nth 3 stats))
+           ",\n  \"qps_global\": " (json-num (nth 4 stats))
+           ",\n  \"peak_hbm_gb\": " (json-num (nth 5 stats))
+           ",\n  \"cpu_util_cores\": " (json-num (nth 6 stats))
+           ",\n  \"per_task_loss\": " (funcall row 0)
+           ",\n  \"per_task_ne\": " (funcall row 1)
+           ",\n  \"per_task_cal\": " (funcall row 2)
+           ",\n  \"per_task_ctr\": " (funcall row 3)
+           ",\n  \"fp8_active\": " (if fp8 "true" "false")
+           ",\n  \"world_size\": " (str world) "\n}\n"))))

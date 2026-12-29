@@ -1,0 +1,490 @@
+;;; ext/ml/rt_aln/engines/engine_recsys_e2e_cuda.aln -- Pure-Alien RecSys E2E engine core: driver boundary and commands.
+;;;
+;;; The Drv trait below is effect-polymorphic and ready for Phase-3 native CUDA/NCCL/FS/clock driver wiring: a mock keeps
+;;; the engine pure, a real native driver adapter makes exactly the calls that reach it effectful, and no callback is ever
+;;; stored anywhere. ext/ml/alien_recsys_e2e.c stays until that adapter is wired in Phase 3.
+;;;
+;;; Everything outside Pure Alien goes through that one trait. The driver answers a small set of operations:
+;;;
+;;;   lib-open (name), lib-symbol (lib name), lib-close (lib)   dlopen, dlsym and dlclose
+;;;   call (symbol name args)                                    one call through a resolved symbol
+;;;   host-alloc (bytes), host-free (p)                          ordinary host memory
+;;;   host-put (p offset bytes), host-get (p offset bytes)       host memory contents, pinned or not
+;;;   fs-stat (path follow), fs-open (path), fs-read (h at n), fs-close (h)
+;;;   fs-write-new (path bytes), fs-write-atomic (path bytes)    O_EXCL create, and temp file, fsync, rename
+;;;   fs-temp-dir (), fs-remove (path), fs-rmdir (path)
+;;;   clock (kind), little-endian ()
+;;;
+;;; fs-stat reports aux as (device inode regular) at full width or nil, with rc 1 only for a missing name. fs-open opens a
+;;; regular file without blocking and reports its size in aux. A call's arguments follow the C signature with outputs
+;;; removed: a created handle or address comes back in val, a count or list in aux, and a fixed-size output record such as
+;;; the cuBLASLt heuristics in bytes. PTX text, an algorithm record and the NCCL device list travel as themselves, since
+;;; the C pointers to them named engine-owned values rather than allocations.
+;;;
+;;; Handles and addresses are exact unsigned 64-bit words. Zero is never a handle, while device ordinal zero is a device
+;;; and the null context is how a thread gives its context back, so the registry below says which is which for every
+;;; argument. A driver may answer with the high bit set as a negative signed i64 (for example 0xb400000000001000 as
+;;; -5476377146882519040); the boundary reads that spelling as the same unsigned word, never as a missing handle, and no
+;;; such word is leaked or narrowed past 64 bits. A fatal CUDA result poisons the session at this boundary, and a poisoned
+;;; session makes no further driver call of any kind.
+
+(module engine_recsys_e2e_cuda
+  (import engine_recsys_e2e_config)
+  (import engine_recsys_e2e_shard)
+  (import emit_recsys_e2e :as ebf16)
+  (import emit_recsys_e2e_fp8 :as efp8)
+  (export Drv drv Ret make-ret ret-rc ret-val ret-aux ret-bytes Sess make-sess sess-x sess-cfg sess-plan sess-syms
+          sess-libs sess-ranks sess-comms sess-fp8 sess-poison sess-queue sess-failed sess-shard sess-leaked sess-tear
+          sess-with-x sess-with-cfg sess-with-plan sess-with-syms sess-with-libs sess-with-ranks sess-with-comms
+          sess-with-fp8 sess-with-poison sess-with-queue sess-with-failed sess-with-shard sess-with-leaked sess-with-tear api-map
+          new-session ask call-sym call-ok? api-open api-registry load-plan sticky? nccl-width poison rank-of put-rank
+          rank-set gemm-prepare make-queue run-queue recsys-ptx kernel-names with-step)
+
+  ;; Result of a driver operation: its status, a handle or address, a further value, and a byte record.
+  (struct Ret (rc i64) (val int) (aux any) (bytes str))
+  ;; A driver of state type d whose calls perform effect !e.
+  (trait (Drv d !e)
+    (drv ((x d) (op sym) (args list)) -> (pair Ret d) !e))
+  ;; The engine's whole state beside its driver. Ranks and GEMMs are maps, listed in device and descriptor order, because
+  ;; a rank exists from the moment its preparation starts and cleanup must see whatever part of it got made.
+  (struct (Sess d)
+    (x d) (cfg any) (plan any) (syms map) (libs list) (ranks list) (comms list) (fp8 bool) (poison bool)
+    (queue any) (failed bool) (shard any) (leaked list) (tear any))
+  ;; A session with a driver and nothing open.
+  (def (new-session d) ((x d)) -> (Sess d)
+    (make-sess x nil nil (map) nil nil nil nil nil nil nil nil nil nil))
+  ;; Binds the value and session of a step, which is the shape every driver step returns.
+  (defmacro with-step (v w call &rest body) `(let* ((p# ,call) (,v (car p#)) ((,w (Sess d)) (cdr p#))) ,@body))
+
+  ;; Rank i, or an empty map.
+  (def (rank-of d) ((s (Sess d)) (i i64)) -> map (at-or (sess-ranks s) i (map)))
+  ;; The session with rank i replaced.
+  (def (put-rank d) ((s (Sess d)) (i i64) (r map)) -> (Sess d) (sess-with-ranks s (put-at (sess-ranks s) i r)))
+  ;; The session with one rank field set.
+  (def (rank-set d) ((s (Sess d)) (i i64) (k str) (v any)) -> (Sess d)
+    (put-rank s i (put (rank-of s i) k v)))
+  ;; Poisons a session. What the device may still be using stays where it is.
+  (def (poison d) ((s (Sess d))) -> (Sess d) (sess-with-failed (sess-with-poison s t) t))
+
+  ;; One driver operation, unless the session is poisoned, in which case the driver hears nothing at all.
+  (def (ask d !e :where (Drv d !e)) ((s (Sess d)) (op sym) (args list)) -> (pair Ret (Sess d)) !e
+    (if (sess-poison s)
+      (cons (make-ret 700 0 nil "") s)
+      (let ((r (drv (sess-x s) op args))) (cons (car r) (sess-with-x s (cdr r))))))
+  ;; True for a CUresult that leaves a context unusable, 700 included.
+  (def sticky? ((rc i64)) -> bool
+    (or (fx= rc 3) (fx= rc 4) (fx= rc 201) (fx= rc 214) (fx= rc 700) (fx= rc 702) (fx= rc 709) (fx= rc 710)
+        (and (fx>= rc 714) (fx<= rc 719)) (fx= rc 999)))
+
+  ;; ------------------------------------------------------------------ library registry
+
+  ;; Every symbol the engine resolves, in load-plan order, with its library and one letter per argument: h a live handle,
+  ;; p a non-null address, o a handle that may be null (zero means null, also as a negative high-bit spelling), n a signed
+  ;; word, u an unsigned one, s text, l a list. The 51 entries are a literal table rebuilt on each lookup; spec-of finds
+  ;; an entry through the name map built from that table.
+  (def api-registry () -> list
+    (list
+     (list "cuInit" 0 "u") (list "cuDeviceGet" 0 "u") (list "cuDeviceGetAttribute" 0 "un")
+     (list "cuDevicePrimaryCtxRetain" 0 "n") (list "cuDevicePrimaryCtxRelease_v2" 0 "n")
+     (list "cuCtxSetCurrent" 0 "o") (list "cuCtxSynchronize" 0 "")
+     (list "cuStreamCreate" 0 "u") (list "cuStreamDestroy_v2" 0 "h")
+     (list "cuStreamSynchronize" 0 "h") (list "cuEventCreate" 0 "u")
+     (list "cuEventDestroy_v2" 0 "h") (list "cuEventRecord" 0 "hh")
+     (list "cuStreamWaitEvent" 0 "hhu") (list "cuMemAlloc_v2" 0 "u")
+     (list "cuMemFree_v2" 0 "p") (list "cuMemHostAlloc" 0 "uu") (list "cuMemFreeHost" 0 "p")
+     (list "cuMemsetD32Async" 0 "puuh") (list "cuMemcpyHtoD_v2" 0 "ppu")
+     (list "cuMemcpyDtoH_v2" 0 "ppu") (list "cuMemcpyHtoDAsync_v2" 0 "ppuh")
+     (list "cuMemcpyDtoHAsync_v2" 0 "ppuh") (list "cuModuleLoadDataEx" 0 "s")
+     (list "cuModuleUnload" 0 "h") (list "cuModuleGetFunction" 0 "hs")
+     (list "cuLaunchKernel" 0 "huuuuuuuhl")
+     (list "cuStreamBeginCapture_v2" 0 "hu") (list "cuStreamEndCapture" 0 "h")
+     (list "cuGraphDestroy" 0 "h") (list "cuGraphInstantiateWithFlags" 0 "hu")
+     (list "cuGraphExecDestroy" 0 "h") (list "cuGraphLaunch" 0 "hh")
+     (list "cublasLtCreate" 1 "") (list "cublasLtDestroy" 1 "h")
+     (list "cublasLtMatmulDescCreate" 1 "uu") (list "cublasLtMatmulDescDestroy" 1 "h")
+     (list "cublasLtMatmulDescSetAttribute" 1 "huu")
+     (list "cublasLtMatrixLayoutCreate" 1 "uuun") (list "cublasLtMatrixLayoutDestroy" 1 "h")
+     (list "cublasLtMatmulPreferenceCreate" 1 "") (list "cublasLtMatmulPreferenceDestroy" 1 "h")
+     (list "cublasLtMatmulPreferenceSetAttribute" 1 "huu")
+     (list "cublasLtMatmulAlgoGetHeuristic" 1 "hhhhhhhu")
+     (list "cublasLtMatmul" 1 "hhuphp huphp hspuh")
+     (list "ncclCommInitAll" 2 "l") (list "ncclCommDestroy" 2 "h") (list "ncclCommAbort" 2 "h")
+     (list "ncclGroupStart" 2 "") (list "ncclGroupEnd" 2 "") (list "ncclAllReduce" 2 "ppuuuhh")))
+  ;; The registry as a name to entry map, rebuilt from the literal table on each lookup.
+  (def api-map () -> map
+    (fold-l (lambda ((m any) (x any)) (put m (nth 0 x) x)) (map) (api-registry)))
+  ;; The registry entry of a symbol, or nil, looked up in the map.
+  (def- spec-of ((name str)) -> any (get (api-map) name))
+  ;; How many arguments a spec takes. Spaces only group a long signature for the reader.
+  (def- arg-kinds ((spec list)) -> list
+    (filter-l (lambda ((i any)) (not (fx= (byte (nth 2 spec) i) 32))) (range-l 0 (len (nth 2 spec)))))
+  ;; True when a call may reach the driver: a known and resolved symbol, the exact argument count, no zero handle or null
+  ;; address, every address inside the 64-bit space, and launch parameters whose ranges are real and whose scalars fit.
+  (def (call-ok? d) ((s (Sess d)) (name str) (args list)) -> bool
+    (let* ((spec (spec-of name)) (ks (if (null spec) nil (arg-kinds spec))))
+      (and (not (null spec)) (not (null (get (sess-syms s) name))) (> (u64-of (get (sess-syms s) name)) 0)
+           (fx= (list-len args) (list-len ks))
+           (fold-l (lambda ((a any) (i any)) (and a (arg-ok? (byte (nth 2 spec) (nth i ks)) (nth i args))))
+                   t (range-l 0 (list-len ks)))
+           (or (not (equal name "cuLaunchKernel")) (launch-args-ok? (nth 9 args)))
+           (pair-ok? name args))))
+  ;; NCCL element width for one reduction data type, in bytes. The numbers are NCCL's own: 0=INT8, 1=UINT8,
+  ;; 2=INT32, 3=UINT32, 4=INT64, 5=UINT64, 6=FP16, 7=FP32, 8=FP64, 9=BF16, 10=FP8E4M3, 11=FP8E5M2,
+  ;; as asserted in the C header (ncclUint8=1, ncclInt32=2, ncclUint32=3, ncclInt64=4, ncclUint64=5,
+  ;; ncclFloat16=6, ncclFloat32=7, ncclFloat64=8, ncclBfloat16=9). Unknown types have no width and refuse.
+  (def- nccl-width ((dtype int)) -> i64
+    (cond ((= dtype 0) 1) ((= dtype 1) 1) ((= dtype 2) 4) ((= dtype 3) 4) ((= dtype 4) 8)
+          ((= dtype 5) 8) ((= dtype 6) 2) ((= dtype 7) 4) ((= dtype 8) 8) ((= dtype 9) 2)
+          ((or (= dtype 10) (= dtype 11)) 1) (t 0)))
+  ;; Address plus extent inside the 64-bit space for copies, memsets and reductions. A wrapping extent is refused here
+  ;; rather than thrown by the driver.
+  (def- pair-ok? ((name str) (args list)) -> bool
+    (cond ((equal name "cuMemsetD32Async")
+           (and (fx= (list-len args) 4) (span-ok? (nth 0 args) (* (nth 2 args) 4))))
+          ((or (equal name "cuMemcpyHtoD_v2") (equal name "cuMemcpyDtoH_v2") (equal name "cuMemcpyHtoDAsync_v2")
+               (equal name "cuMemcpyDtoHAsync_v2"))
+           (and (fx= (list-len args) (if (has-part2 name "Async") 4 3))
+                (span-ok? (nth 0 args) (nth 2 args)) (span-ok? (nth 1 args) (nth 2 args))))
+          ((equal name "ncclAllReduce")
+           (and (fx= (list-len args) 7) (> (nccl-width (nth 3 args)) 0)
+                (span-ok? (nth 0 args) (* (nth 2 args) (nccl-width (nth 3 args))))
+                (span-ok? (nth 1 args) (* (nth 2 args) (nccl-width (nth 3 args))))))
+          (t t)))
+  (def- has-part2 ((s str) (part str)) -> bool (fx>= (string-find s part 0) 0))
+  (def- arg-ok? ((k i64) (v any)) -> bool
+    (cond ((or (fx= k 104) (fx= k 112))
+           (and (integerp v) (>= v -9223372036854775808) (<= v 18446744073709551615) (> (u64-of v) 0)))
+          ((fx= k 111) (and (integerp v) (>= v -9223372036854775808) (<= v 18446744073709551615)))
+          ((fx= k 110) (and (integerp v) (>= v -2147483648) (<= v 2147483647)))
+          ((fx= k 117) (and (integerp v) (>= v 0) (<= v 18446744073709551615)))
+          ((fx= k 115) (stringp v))
+          (t (or (null v) (pairp v)))))
+  ;; Kernel parameters: a pointer names a real byte range, an optional one is null or does, and scalars fit their words.
+  (def- launch-args-ok? ((args list)) -> bool
+    (fold-l (lambda ((a any) (x any))
+              (and a (pairp x)
+                   (cond ((eq (nth 0 x) 'ptr) (and (fx= (list-len x) 3) (span-ok? (nth 1 x) (nth 2 x))))
+                         ((eq (nth 0 x) 'opt)
+                          (and (fx= (list-len x) 3) (or (= (nth 1 x) 0) (span-ok? (nth 1 x) (nth 2 x)))))
+                         ((or (eq (nth 0 x) 'u32) (eq (nth 0 x) 'f32))
+                          (and (fx= (list-len x) 2) (integerp (nth 1 x)) (>= (nth 1 x) 0) (<= (nth 1 x) 4294967295)))
+                         (t nil))))
+            t args))
+  ;; One call through a resolved symbol, as (result . session). A call this file cannot vouch for never reaches the
+  ;; driver, and a fatal CUDA result poisons the session before the caller sees it.
+  (def (call-sym d !e :where (Drv d !e)) ((s (Sess d)) (name str) (args list)) -> (pair Ret (Sess d)) !e
+    (cond ((sess-poison s) (cons (make-ret 700 0 nil "") s))
+          ((not (call-ok? s name args)) (cons (make-ret 1 0 nil "") (sess-with-failed s t)))
+          (t (with-step r s (ask s 'call (list (get (sess-syms s) name) name args))
+               (cons r (if (and (fx= (nth 1 (spec-of name)) 0) (sticky? (ret-rc r))) (poison s) s))))))
+
+  ;; What each library contributes for a run, as (candidates symbols). Graph mode adds six CUDA bindings, and only
+  ;; multi-device training needs NCCL, so a serving host without it still starts.
+  (def load-plan ((c Cfg)) -> list
+    (let ((r (api-registry)))
+      (list (list (list "libcuda.so.1") (take-symbols r 0 (if (cfg-graph c) 33 27)))
+            (list (list "libcublasLt.so.13" "libcublasLt.so.12" "libcublasLt.so") (take-symbols r 33 12))
+            (if (and (cfg-train c) (fx> (list-len (cfg-gpus c)) 1))
+              (list (list "libnccl.so.2") (take-symbols r 45 6))
+              (list nil nil)))))
+  (def- take-symbols ((xs list) (at i64) (n i64)) -> list
+    (map-l (lambda ((i any)) (nth 0 (nth i xs))) (range-l at (fx+ at n))))
+  ;; Opens the libraries a run needs and resolves their symbols, as (error-or-nil . session). cuInit runs as soon as the
+  ;; CUDA symbols exist, before cuBLASLt is even looked for.
+  (def (api-open d !e :where (Drv d !e)) ((s (Sess d)) (c Cfg)) -> (pair any (Sess d)) !e
+    (open-libs s (load-plan c) 0))
+  (def- (open-libs d !e :where (Drv d !e)) ((s (Sess d)) (plans list) (kind i64)) -> (pair any (Sess d)) !e
+    (if (null plans)
+      (cons nil s)
+      (let ((names (nth 1 (car plans))))
+        (if (null names)
+          (open-libs s (cdr plans) (fx+ kind 1))
+          (with-step lib s (try-libs s (nth 0 (car plans)))
+            (if (null lib)
+              (cons (cat "cannot load " (if (fx= kind 1) "cuBLASLt" (nth 0 (nth 0 (car plans))))) s)
+              (with-step err s (resolve (sess-with-libs s (append (sess-libs s) (list lib))) lib names)
+                (cond ((not (null err)) (cons err s))
+                      ((fx= kind 0)
+                       (with-step r s (call-sym s "cuInit" (list 0))
+                         (if (fx= (ret-rc r) 0)
+                           (open-libs s (cdr plans) (fx+ kind 1))
+                           (cons (cat "cuInit failed (status " (str (ret-rc r)) ")") s))))
+                      (t (open-libs s (cdr plans) (fx+ kind 1)))))))))))
+  (def- (try-libs d !e :where (Drv d !e)) ((s (Sess d)) (names list)) -> (pair any (Sess d)) !e
+    (if (null names)
+      (cons nil s)
+      (with-step r s (ask s 'lib-open (list (car names)))
+        (if (and (fx= (ret-rc r) 0) (not (= (ret-val r) 0))) (cons (ret-val r) s) (try-libs s (cdr names))))))
+  (def- (resolve d !e :where (Drv d !e)) ((s (Sess d)) (lib int) (names list)) -> (pair any (Sess d)) !e
+    (if (null names)
+      (cons nil s)
+      (with-step r s (ask s 'lib-symbol (list lib (car names)))
+        (if (and (fx= (ret-rc r) 0) (not (= (ret-val r) 0)))
+          (resolve (sess-with-syms s (put (sess-syms s) (car names) (ret-val r))) lib (cdr names))
+          (cons (cat "missing symbol: " (car names)) s)))))
+
+  ;; ------------------------------------------------------------------ cuBLASLt descriptors
+
+  ;; Column-major layouts of C[m,n] = op(A)[m,k] op(B)[k,n], each operand packed, or nil for a dimension out of range.
+  (def- gemm-layout ((m int) (n int) (k int) (ta bool) (tb bool)) -> any
+    (if (or (<= m 0) (> m 4294967295) (<= n 0) (> n 4294967295) (<= k 0) (> k 4294967295))
+      nil
+      (list (if ta 1 0) (if tb 1 0) (if ta k m) (if ta m k) (if tb n k) (if tb k n) m n)))
+  ;; The first heuristic that succeeded and fits the reserved workspace, as (algorithm workspace), or nil. Records are 96
+  ;; bytes: a 64-byte algorithm, the workspace, then the state.
+  (def- select-heuristic ((data str) (count int)) -> any
+    (let ((i (fold-l (lambda ((a any) (j any))
+                       (if (and (null a) (fx= (u32-at data (fx+ (fx* j 96) 72)) 0)
+                                (<= (u64-at data (fx+ (fx* j 96) 64)) (workspace-bytes)))
+                         j
+                         a))
+                     nil (range-l 0 (if (and (>= count 0) (<= count 8) (fx= (len data) 768)) count 0)))))
+      (if (null i) nil (list (sub data (fx* i 96) (fx+ (fx* i 96) 64)) (u64-at data (fx+ (fx* i 96) 64))))))
+  ;; Prepares descriptor idx of a rank, stopping at the first failure and keeping whatever was made for cleanup. Returns
+  ;; (ok . session): FP8 treats a refusal as a reason to use BF16, while BF16 has nowhere else to go.
+  (def (gemm-prepare d !e :where (Drv d !e)) ((s (Sess d)) (rank i64) (idx i64) (m int) (n int) (k int)
+                                               (ta bool) (tb bool) (dtype i64)) -> (pair bool (Sess d)) !e
+    (let ((l (gemm-layout m n k ta tb)) (r (rank-of s rank)))
+      (if (null l)
+        (cons nil s)
+        (with-step op s (created s "cublasLtMatmulDescCreate" (list 68 0))
+          (if (null op)
+            (cons nil s)
+            (let ((s (gemm-set s rank idx "op" op)))
+              (with-step ok s (calls-ok s (list (list "cublasLtMatmulDescSetAttribute" (list op 3 (nth 0 l)))
+                                                 (list "cublasLtMatmulDescSetAttribute" (list op 4 (nth 1 l)))))
+                (if (not ok)
+                  (cons nil s)
+                  (gemm-layouts s rank idx l dtype (list (list "a" dtype 2) (list "b" dtype 4) (list "c" 0 6)))))))))))
+  ;; A created handle, or nil when the call failed or answered zero. Zero is never a handle here.
+  (def- (created d !e :where (Drv d !e)) ((s (Sess d)) (name str) (args list)) -> (pair any (Sess d)) !e
+    (with-step r s (call-sym s name args)
+      (cons (if (and (fx= (ret-rc r) 0) (> (u64-of (ret-val r)) 0)) (u64-of (ret-val r)) nil) s)))
+  (def- (calls-ok d !e :where (Drv d !e)) ((s (Sess d)) (xs list)) -> (pair bool (Sess d)) !e
+    (if (null xs)
+      (cons t s)
+      (with-step r s (call-sym s (nth 0 (car xs)) (nth 1 (car xs)))
+        (if (fx= (ret-rc r) 0) (calls-ok s (cdr xs)) (cons nil s)))))
+  (def- (gemm-set d) ((s (Sess d)) (rank i64) (idx i64) (k str) (v any)) -> (Sess d)
+    (let* ((r (rank-of s rank)) (gs (at-or (list (get r "gemms")) 0 nil))
+           (gs (if (null (get r "gemms")) (map-l (lambda ((i any)) (map)) (range-l 0 12)) (get r "gemms"))))
+      (rank-set s rank "gemms" (put-at gs idx (put (nth idx gs) k v)))))
+  (def- (gemm-layouts d !e :where (Drv d !e)) ((s (Sess d)) (rank i64) (idx i64) (l list) (dtype i64) (xs list)) ->
+      (pair bool (Sess d)) !e
+    (if (null xs)
+      (gemm-heuristic s rank idx)
+      (let ((x (car xs)))
+        (with-step h s (created s "cublasLtMatrixLayoutCreate"
+                                (list (nth 1 x) (nth (nth 2 x) l) (nth (fx+ (nth 2 x) 1) l) (nth (nth 2 x) l)))
+          (if (null h)
+            (cons nil s)
+            (gemm-layouts (gemm-set s rank idx (nth 0 x) h) rank idx l dtype (cdr xs)))))))
+  (def- (gemm-heuristic d !e :where (Drv d !e)) ((s (Sess d)) (rank i64) (idx i64)) -> (pair bool (Sess d)) !e
+    (let* ((r (rank-of s rank)) (g (nth idx (get r "gemms"))))
+      (with-step h s (call-sym s "cublasLtMatmulAlgoGetHeuristic"
+                               (list (get r "lt") (get g "op") (get g "a") (get g "b") (get g "c") (get g "c")
+                                     (get r "pref") 8))
+        (let ((sel (if (fx= (ret-rc h) 0) (select-heuristic (ret-bytes h) (ret-val h)) nil)))
+          (if (null sel)
+            (cons nil s)
+            (cons t (gemm-set (gemm-set s rank idx "algo" (nth 0 sel)) rank idx "workspace" (nth 1 sel))))))))
+
+  ;; ------------------------------------------------------------------ PTX and one step
+
+  ;; PTX of the BF16 module, or of the FP8 overlay when fp8 holds. Both come straight from the Pure-Alien emitters.
+  (def recsys-ptx ((fp8 bool)) -> str (if fp8 (efp8/emit-recsys-e2e-fp8-ptx) (ebf16/emit-recsys-e2e-ptx)))
+  ;; Kernel names in module order, the FP8 overlay last.
+  (def kernel-names () -> list
+    (list "rs_hash" "rs_input" "rs_pack" "rs_norm" "rs_loss_grad" "rs_adam" "rs_power" "rs_links"
+          "rs_sparse_grad" "rs_adagrad" "rs_amax" "rs_quant" "rs_unscale"))
+
+  ;; A command is (kern name grid block args), (gemm index x y out) with (offset bytes) operands, or
+  ;; (memset offset bytes value words). Offsets are arena-relative, because every rank runs the same queue and only its
+  ;; arena address differs. A pointer argument keeps the bytes its kernel may touch, which is what lets the queue prove
+  ;; its own commands disjoint and lets a driver refuse an extent it never allocated.
+  (def- ptr ((at int) (n int)) -> list (list 'ptr at n))
+  (def- u32a ((v int)) -> list (list 'u32 v))
+  (def- f32a ((v int)) -> list (list 'f32 v))
+  (def- kern ((name str) (grid int) (block int) (args list)) -> list (list 'kern name grid block args))
+  (def- run-n ((name str) (n int) (args list)) -> list (kern name (/ (+ n 127) 128) 128 args))
+  ;; Swish and LayerNorm of a layer, or its gradient. The forward pass passes no gradient, and the kernel reads that
+  ;; pointer only when the backward word says so, which is why this one parameter is optional and no other is.
+  (def- norm-cmd ((c Cfg) (p map) (i i64) (grad any) (back i64)) -> list
+    (kern "rs_norm" (cfg-batch c) 32
+          (list (ptr (ly p i "pre") (* (ly p i "ny") 4))
+                (ptr (ly p i (if (fx= back 0) "act" "dy")) (* (ly p i "ny") 2))
+                (list 'opt grad (* (ly p i "ny") 4))
+                (ptr (ly p i "stats") (* (cfg-batch c) 8))
+                (u32a (ly p i "width")) (u32a (ly p i "n")) (u32a back))))
+  ;; The FP8 forward product of a layer: clear both maxima, reduce them, write both E4M3 copies with per-tensor scales,
+  ;; multiply, then put the scales back. Backward never uses this path.
+  (def- fp8-cmds ((c Cfg) (p map) (i i64) (x int) (x-bytes int)) -> list
+    (let ((w (ly p i "packed")) (out (ly p i "pre")) (nx (ly p i "nx")) (nw (ly p i "nw")) (ny (ly p i "ny")))
+      (list (list 'memset (pl p "amax_a") 4 0 1) (list 'memset (pl p "amax_b") 4 0 1)
+            (run-n "rs_amax" nx (list (ptr x x-bytes) (ptr (pl p "amax_a") 4) (u32a nx)))
+            (run-n "rs_amax" nw (list (ptr w (* nw 2)) (ptr (pl p "amax_b") 4) (u32a nw)))
+            (run-n "rs_quant" nx (list (ptr x x-bytes) (ptr (pl p "fp8_a") nx) (ptr (pl p "amax_a") 4)
+                                       (u32a nx) (u32a (ly p i "k")) (u32a (cfg-batch c)) (u32a 0)))
+            (run-n "rs_quant" nw (list (ptr w (* nw 2)) (ptr (pl p "fp8_b") nw) (ptr (pl p "amax_b") 4)
+                                       (u32a nw) (u32a (ly p i "n")) (u32a (ly p i "k")) (u32a 1)))
+            (list 'gemm i (list (pl p "fp8_b") nw) (list (pl p "fp8_a") nx) (list out (* ny 4)))
+            (run-n "rs_unscale" ny (list (ptr out (* ny 4)) (ptr (pl p "amax_a") 4)
+                                         (ptr (pl p "amax_b") 4) (u32a ny))))))
+  ;; Hashing, the input gather and the three layers.
+  (def- forward-cmds ((c Cfg) (p map) (fp8 bool)) -> list
+    (let* ((raw (pl p "raw")) (nx (ly p 0 "nx"))
+           (head (list (run-n "rs_hash" (pl p "ids")
+                              (list (ptr (+ raw (pl p "id_offset")) (* (pl p "ids") 8))
+                                    (ptr (pl p "buckets") (* (pl p "ids") 4))
+                                    (u32a (pl p "ids")) (u32a (cfg-rows c))))
+                       (run-n "rs_input" nx
+                              (list (ptr raw (* (* (cfg-batch c) (cfg-dense c)) 4))
+                                    (ptr (pl p "buckets") (* (pl p "ids") 4))
+                                    (ptr (pl p "emb") (* (pl p "embeddings") 2))
+                                    (ptr (pl p "input") (* nx 2)) (u32a nx) (u32a (ly p 0 "k"))
+                                    (u32a (cfg-dense c)) (u32a (cfg-dim c)) (u32a (pl p "input_width"))
+                                    (u32a (cfg-rows c)) (u32a (cfg-batch c)) (u32a (cfg-pool c))
+                                    (f32a (cfg-dense-mean c))
+                                    (f32a (f32-bits-of (f64/ 1.0 (f32-of (cfg-dense-std c))))))))))
+      (append head (layer-cmds c p fp8 0 (pl p "input") (* nx 2)))))
+  (def- layer-cmds ((c Cfg) (p map) (fp8 bool) (i i64) (x int) (x-bytes int)) -> list
+    (if (fx>= i 3)
+      nil
+      (let* ((nw (ly p i "nw"))
+             (pack (run-n "rs_pack" nw (list (ptr (ly p i "w0") (* nw 4)) (ptr (ly p i "packed") (* nw 2))
+                                             (u32a nw) (u32a (ly p i "width")) (u32a (ly p i "n")))))
+             (product (if fp8
+                        (fp8-cmds c p i x x-bytes)
+                        (list (list 'gemm (fx+ 3 i) (list (ly p i "packed") (* nw 2)) (list x x-bytes)
+                                    (list (ly p i "pre") (* (ly p i "ny") 4)))))))
+        (append (cons pack product)
+                (if (fx< i 2)
+                  (cons (norm-cmd c p i nil 0) (layer-cmds c p fp8 (fx+ i 1) (ly p i "act") (* (ly p i "ny") 2)))
+                  nil)))))
+  ;; The loss gradient, both products of every layer from the last one back, and the sparse embedding gradient through
+  ;; integer occurrence lists rather than floating-point atomics.
+  (def- backward-cmds ((c Cfg) (p map)) -> list
+    (let ((raw (pl p "raw")) (dy (ly p 2 "dy")))
+      (append (list (run-n "rs_loss_grad" (cfg-batch c)
+                           (list (ptr (ly p 2 "pre") (* (ly p 2 "ny") 4))
+                                 (ptr (+ raw (pl p "labels")) (* (cfg-batch c) 12))
+                                 (ptr (+ raw (pl p "weights")) (* (cfg-batch c) 12))
+                                 (ptr dy (* (ly p 2 "ny") 2)) (u32a (cfg-batch c)) (u32a (ly p 2 "n")))))
+              (append (backward-layers c p 2 dy)
+                      (list (list 'memset (pl p "head") (* (pl p "rows") 4) 4294967295 (pl p "rows"))
+                            (run-n "rs_links" (pl p "bags")
+                                   (list (ptr (pl p "buckets") (* (pl p "ids") 4))
+                                         (ptr (pl p "head") (* (pl p "rows") 4))
+                                         (ptr (pl p "links") (* (pl p "ids") 8)) (u32a (pl p "bags"))
+                                         (u32a (cfg-batch c)) (u32a (cfg-pool c)) (u32a (cfg-rows c))))
+                            (run-n "rs_sparse_grad" (pl p "embeddings")
+                                   (list (ptr (pl p "head") (* (pl p "rows") 4))
+                                         (ptr (pl p "links") (* (pl p "ids") 8))
+                                         (ptr (pl p "dx") (* (ly p 0 "nx") 4))
+                                         (ptr (pl p "emb_grad") (* (pl p "embeddings") 4))
+                                         (u32a (pl p "embeddings")) (u32a (cfg-dim c)) (u32a (cfg-rows c))
+                                         (u32a (cfg-pool c)) (u32a (cfg-batch c)) (u32a (cfg-dense c))
+                                         (u32a (ly p 0 "k")))))))))
+  (def- backward-layers ((c Cfg) (p map) (i i64) (dy int)) -> list
+    (if (fx< i 0)
+      nil
+      (let* ((prev (if (fx= i 0) (pl p "input") (ly p (fx- i 1) "act")))
+             (cmds (list (list 'gemm (fx+ 6 i) (list dy (* (ly p i "ny") 2)) (list prev (* (ly p i "nx") 2))
+                               (list (ly p i "g") (* (ly p i "nw") 4)))
+                         (list 'gemm (fx+ 9 i) (list (ly p i "packed") (* (ly p i "nw") 2))
+                               (list dy (* (ly p i "ny") 2)) (list (pl p "dx") (* (ly p i "nx") 4))))))
+        (if (fx> i 0)
+          (append cmds (cons (norm-cmd c p (fx- i 1) (pl p "dx") 1)
+                             (backward-layers c p (fx- i 1) (ly p (fx- i 1) "dy"))))
+          cmds))))
+  ;; The optimizer: clear the error word, advance the beta powers with one thread, then dense Adam over every layer as
+  ;; one span and sparse Adagrad over the embedding rows.
+  (def- update-cmds ((c Cfg) (p map)) -> list
+    (let ((n (pl p "dense_words")) (err (pl p "update_error")))
+      (list (list 'memset err 4 0 1)
+            (kern "rs_power" 1 1 (list (ptr (pl p "power") 8)))
+            (run-n "rs_adam" n
+                   (list (ptr (ly p 0 "w0") (* n 4)) (ptr (pl p "grads") (* n 4))
+                         (ptr (ly p 0 "w1") (* n 4)) (ptr (ly p 0 "w2") (* n 4))
+                         (ptr (ly p 0 "w3") (* n 4)) (ptr (pl p "power") 8) (ptr err 4)
+                         (u32a n) (f32a (cfg-lr c))))
+            (kern "rs_adagrad" (pl p "rows") 32
+                  (list (ptr (pl p "emb") (* (pl p "embeddings") 2))
+                        (ptr (pl p "emb_fp32") (* (pl p "embeddings") 4))
+                        (ptr (pl p "emb_grad") (* (pl p "embeddings") 4))
+                        (ptr (pl p "emb_var") (* (pl p "rows") 4)) (ptr err 4)
+                        (u32a (cfg-dim c)) (f32a (cfg-sparse-lr c)))))))
+  ;; Byte ranges one command touches, the full reserved workspace included for a product.
+  (def- cmd-spans ((p map) (cmd list)) -> list
+    (cond ((eq (nth 0 cmd) 'kern)
+           (map-l (lambda ((a any)) (list (nth 1 a) (nth 2 a)))
+                  (filter-l (lambda ((a any)) (and (or (eq (nth 0 a) 'ptr) (eq (nth 0 a) 'opt)) (not (null (nth 1 a)))))
+                            (nth 4 cmd))))
+          ((eq (nth 0 cmd) 'gemm)
+           (list (nth 2 cmd) (nth 3 cmd) (nth 4 cmd) (list (pl p "workspace") (workspace-bytes))))
+          (t (list (list (nth 1 cmd) (nth 2 cmd))))))
+  ;; True when a command can run: a launch CUDA accepts, and ranges that lie in the arena without meeting each other. A
+  ;; product whose output met an input, or a kernel writing over its own source, would be a silent wrong answer.
+  (def- cmd-ok? ((p map) (cmd list)) -> bool
+    (and (spans-ok? (cmd-spans p cmd) (pl p "bytes"))
+         (or (not (eq (nth 0 cmd) 'kern))
+             (and (> (nth 2 cmd) 0) (<= (nth 2 cmd) 2147483647) (> (nth 3 cmd) 0) (<= (nth 3 cmd) 1024)
+                  (member? (nth 1 cmd) (kernel-names))))))
+  ;; One step of every device as (commands ends), where ends counts the commands after the forward pass, the backward
+  ;; pass and the update. Serving has only the first, and multi-device training splits at the second so the gradient
+  ;; bucket can be averaged before the optimizer reads it. Nil when any command fails its own checks.
+  (def make-queue ((c Cfg) (p map) (fp8 bool)) -> any
+    (let* ((fwd (forward-cmds c p fp8))
+           (bwd (if (cfg-train c) (backward-cmds c p) nil))
+           (upd (if (cfg-train c) (update-cmds c p) nil))
+           (cmds (append fwd (append bwd upd))))
+      (if (and (fx<= (list-len cmds) 48)
+               (fold-l (lambda ((a any) (x any)) (and a (cmd-ok? p x))) t cmds))
+        (list cmds (list (list-len fwd) (fx+ (list-len fwd) (list-len bwd)) (list-len cmds)))
+        nil)))
+
+  ;; ------------------------------------------------------------------ running commands
+
+  ;; Kernel parameters at a rank's arena. A null optional pointer becomes zero only here, at the call itself.
+  (def- rebase-args ((arena int) (args list)) -> list
+    (map-l (lambda ((a any))
+             (cond ((eq (nth 0 a) 'ptr) (list 'ptr (+ arena (nth 1 a)) (nth 2 a)))
+                   ((eq (nth 0 a) 'opt)
+                    (if (null (nth 1 a)) (list 'opt 0 0) (list 'opt (+ arena (nth 1 a)) (nth 2 a))))
+                   (t a)))
+           args))
+  ;; Commands from..to on a rank's compute stream, as (status . session). The first failure stops the queue, because
+  ;; the commands after it read what it was supposed to write.
+  (def (run-queue d !e :where (Drv d !e)) ((s (Sess d)) (rank i64) (from i64) (to i64)) -> (pair i64 (Sess d)) !e
+    (queue-from s rank (nth 0 (sess-queue s)) from to))
+  (def- (queue-from d !e :where (Drv d !e)) ((s (Sess d)) (rank i64) (cmds list) (i i64) (to i64)) ->
+      (pair i64 (Sess d)) !e
+    (if (fx>= i to)
+      (cons 0 s)
+      (with-step rc s (run-cmd s rank (nth i cmds))
+        (if (fx= rc 0) (queue-from s rank cmds (fx+ i 1) to) (cons rc s)))))
+  (def- (run-cmd d !e :where (Drv d !e)) ((s (Sess d)) (rank i64) (cmd list)) -> (pair i64 (Sess d)) !e
+    (let* ((r (rank-of s rank)) (arena (get r "arena")) (stream (get r "compute")))
+      (cond ((eq (nth 0 cmd) 'kern)
+             (let ((fn (get (get r "fns") (nth 1 cmd))))
+               (if (or (null fn) (= fn 0))
+                 (cons 1 (sess-with-failed s t))
+                 (with-step h s (call-sym s "cuLaunchKernel"
+                                          (list fn (nth 2 cmd) 1 1 (nth 3 cmd) 1 1 0 stream
+                                                (rebase-args arena (nth 4 cmd))))
+                   (cons (ret-rc h) s)))))
+            ((eq (nth 0 cmd) 'gemm)
+             (let ((g (nth (nth 1 cmd) (get r "gemms"))))
+               (if (or (null (get g "algo")) (null (get g "op")))
+                 (cons 1 (sess-with-failed s t))
+                 (with-step h s (call-sym s "cublasLtMatmul"
+                                          (list (get r "lt") (get g "op") 1065353216
+                                                (+ arena (nth 0 (nth 2 cmd))) (get g "a")
+                                                (+ arena (nth 0 (nth 3 cmd))) (get g "b") 0
+                                                (+ arena (nth 0 (nth 4 cmd))) (get g "c")
+                                                (+ arena (nth 0 (nth 4 cmd))) (get g "c") (get g "algo")
+                                                (+ arena (pl (sess-plan s) "workspace")) (get g "workspace") stream))
+                   (cons (ret-rc h) s)))))
+            (t (with-step h s (call-sym s "cuMemsetD32Async"
+                                        (list (+ arena (nth 1 cmd)) (nth 3 cmd) (nth 4 cmd) stream))
+                 (cons (ret-rc h) s)))))))

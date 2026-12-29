@@ -1,0 +1,429 @@
+;;; ext/ml/rt_aln/engines/engine_recsys_e2e_config.aln -- Command line and JSON spec for the standalone RecSys E2E engine.
+;;;
+;;; This is the Pure-Alien replacement for rt_recsys_e2e_config.h and the option, JSON and run-policy leaves behind it. The
+;;; accepted language does not change: fourteen long options, each at most once, a value after an equals sign or in the next
+;;; argument, and a flat JSON object with twelve known keys and no others. A spec field never overlaps a command line field,
+;;; so reading the spec after the arguments gives the same configuration as applying it where it appears.
+;;;
+;;; The four floating fields keep their binary32 bits rather than a binary64 widening, because the checkpoint name and the
+;;; kernel parameters both need the exact word the C code had. Numbers convert with one exact rounding. The parser keeps 800
+;;; significant decimal digits and folds any nonzero tail into a single sticky digit, which is far more than a binary32
+;;; rounding boundary can distinguish, so its time stays linear in the token and its integers stay small.
+
+(module engine_recsys_e2e_config
+  (export Cfg make-cfg cfg-dense cfg-hidden cfg-features cfg-tables cfg-rows cfg-dim cfg-pool cfg-seed cfg-batch cfg-steps
+          cfg-warmup cfg-gpus cfg-lr cfg-sparse-lr cfg-dense-mean cfg-dense-std cfg-spec cfg-shard cfg-ckpt-load cfg-ckpt-save
+          cfg-out-json cfg-train cfg-fp8 cfg-graph cfg-self-test cfg-help cfg-with-dense cfg-with-hidden cfg-with-features
+          cfg-with-tables cfg-with-rows cfg-with-dim cfg-with-pool cfg-with-seed cfg-with-batch cfg-with-steps cfg-with-warmup
+          cfg-with-gpus cfg-with-lr cfg-with-sparse-lr cfg-with-dense-mean cfg-with-dense-std cfg-with-spec cfg-with-shard
+          cfg-with-ckpt-load cfg-with-ckpt-save cfg-with-out-json cfg-with-train cfg-with-fp8 cfg-with-graph
+          cfg-with-self-test cfg-with-help default-cfg usage parse-args apply-spec spec-ok? parse-f32-bits f32-of
+          f32-bits-of valid-steps? run-validation preflight same-path? paths-safe?
+          at-or list-len map-l filter-l fold-l range-l put-at member? assoc-or u32-at u64-at i64-at u64-of
+          u16-at put-u32 put-u64 put-u16 put-bytes zeros f32-at bf16-of span-ok? overlap? spans-ok?)
+
+  ;; ------------------------------------------------------------------ small shared helpers
+
+  ;; Element i of xs, or d when i is out of range.
+  (def at-or ((xs any) (i int) (d any)) -> any
+    (cond ((or (< i 0) (null xs)) d) ((= i 0) (car xs)) (t (at-or (cdr xs) (- i 1) d))))
+  ;; Length of a list.
+  (def list-len ((xs any)) -> i64 (len-from xs 0))
+  (def- len-from ((xs any) (n i64)) -> i64 (if (null xs) n (len-from (cdr xs) (fx+ n 1))))
+  ;; f applied to every element, in order. The function is used at once and never stored.
+  (def (map-l !e) ((f (fn (any) any !e)) (xs any)) -> any !e (map-from f xs nil))
+  (def- (map-from !e) ((f (fn (any) any !e)) (xs any) (acc any)) -> any !e
+    (if (null xs) (reverse acc) (map-from f (cdr xs) (cons (funcall f (car xs)) acc))))
+  ;; The elements that satisfy f.
+  (def (filter-l !e) ((f (fn (any) any !e)) (xs any)) -> any !e (filter-from f xs nil))
+  (def- (filter-from !e) ((f (fn (any) any !e)) (xs any) (acc any)) -> any !e
+    (if (null xs) (reverse acc) (filter-from f (cdr xs) (if (funcall f (car xs)) (cons (car xs) acc) acc))))
+  ;; Left fold.
+  (def (fold-l !e) ((f (fn (any any) any !e)) (acc any) (xs any)) -> any !e
+    (if (null xs) acc (fold-l f (funcall f acc (car xs)) (cdr xs))))
+  ;; lo, lo + 1, .., hi - 1.
+  (def range-l ((lo int) (hi int)) -> any (range-from lo (- hi 1) nil))
+  (def- range-from ((lo int) (i int) (acc any)) -> any (if (< i lo) acc (range-from lo (- i 1) (cons i acc))))
+  ;; xs with element i replaced by v. An index past the end changes nothing.
+  (def put-at ((xs any) (i int) (v any)) -> any
+    (cond ((null xs) nil) ((= i 0) (cons v (cdr xs))) (t (cons (car xs) (put-at (cdr xs) (- i 1) v)))))
+  ;; True when x is in xs.
+  (def member? ((x any) (xs any)) -> bool (and (not (null xs)) (or (equal x (car xs)) (member? x (cdr xs)))))
+  ;; Value of key k in an association list, or d.
+  (def assoc-or ((xs any) (k any) (d any)) -> any
+    (cond ((null xs) d) ((equal (car (car xs)) k) (cdr (car xs))) (t (assoc-or (cdr xs) k d))))
+
+  ;; Little-endian words of a byte string. A u64 is an exact integer, so 2^63 and above keep every bit.
+  (def u32-at ((s str) (i any)) -> i64 (bytes-u32-at s i))
+  (def u16-at ((s str) (i any)) -> i64 (fxor (byte s i) (fxshl (byte s (fx+ i 1)) 8)))
+  (def u64-at ((s str) (i any)) -> int (+ (bytes-u32-at s i) (* (bytes-u32-at s (+ i 4)) 4294967296)))
+  (def i64-at ((s str) (i any)) -> int (let ((v (u64-at s i))) (if (>= v 9223372036854775808) (- v 18446744073709551616) v)))
+  ;; The unsigned 64-bit word of x. A driver may answer with the high bit set as a negative signed i64 (for example
+  ;; 0xb400000000001000 as -5476377146882519040); this is the same word, so handles judged below use it and never leak.
+  (def u64-of ((x any)) -> int (if (integerp x) (mod x 18446744073709551616) 0))
+  ;; Binary64 value of the binary32 word at i.
+  (def f32-at ((s str) (i any)) -> f64 (f32-bits->f64 (bytes-u32-at s i)))
+  ;; A string of n zero bytes.
+  (def zeros ((n any)) -> str (if (<= n 0) "" (bytes-from-tvec (u8-vec-make n 0) 0 n)))
+  ;; s with a little-endian word written at i. The copy keeps every caller honest about who owns a buffer, and the buffers
+  ;; this engine patches word by word are headers and descriptors, not batches.
+  (def put-bytes ((s str) (i i64) (b str)) -> str
+    (cat (sub s 0 i) b (sub s (fx+ i (len b)) (len s))))
+  (def put-u32 ((s str) (i i64) (v int)) -> str (put-bytes s i (word-bytes v 4 0 "")))
+  (def put-u16 ((s str) (i i64) (v int)) -> str (put-bytes s i (word-bytes v 2 0 "")))
+  (def put-u64 ((s str) (i i64) (v int)) -> str (put-bytes s i (word-bytes v 8 0 "")))
+  (def- word-bytes ((v int) (n i64) (i i64) (acc str)) -> str
+    (if (fx>= i n)
+      acc
+      (word-bytes (/ (mod v 18446744073709551616) 256) n (fx+ i 1)
+                  (cat acc (bytes-byte (mod v 256))))))
+  ;; Nearest BF16 word of a binary32 word, ties to even, with every NaN kept a NaN.
+  (def bf16-of ((bits int)) -> i64
+    (let ((u (mod bits 4294967296)))
+      (if (> (mod u 2147483648) 2139095040)
+        32767
+        (mod (/ (+ (+ u 32767) (mod (/ u 65536) 2)) 65536) 65536))))
+
+  ;; True when n bytes at p are a real range: the unsigned word of p above zero, n above zero, and the end inside the
+  ;; 64-bit address space. A negative i64 spelling of a high-bit address (for example 0xb400000000001000) reads as its
+  ;; unsigned word here, so it is accepted cleanly and never leaked. The addition uses exact integers, so a range near
+  ;; 2^64, at 2^62, or past 2^63 is judged by its real end and never by a wrap.
+  (def span-ok? ((p any) (n any)) -> bool
+    (and (integerp p) (integerp n) (>= p -9223372036854775808) (<= p 18446744073709551615)
+         (> (u64-of p) 0) (> n 0) (<= (+ (u64-of p) n) 18446744073709551616)))
+  ;; True when two byte ranges share a byte. Empty ranges share nothing.
+  (def overlap? ((a int) (an int) (b int) (bn int)) -> bool
+    (and (> an 0) (> bn 0) (< a (+ b bn)) (< b (+ a an))))
+  ;; True when every (start bytes) range is real, lies at or before lim when lim is positive, and meets no other range.
+  (def spans-ok? ((xs any) (lim int)) -> bool
+    (or (null xs)
+        (and (let ((x (car xs)))
+               (and (integerp (nth 0 x)) (integerp (nth 1 x)) (>= (nth 0 x) 0) (> (nth 1 x) 0) (<= (+ (nth 0 x) (nth 1 x)) 18446744073709551616)
+                    (or (<= lim 0) (<= (+ (nth 0 x) (nth 1 x)) lim))
+                    (fold-l (lambda ((a any) (y any)) (and a (not (overlap? (nth 0 x) (nth 1 x) (nth 0 y) (nth 1 y)))))
+                            t (cdr xs))))
+             (spans-ok? (cdr xs) lim))))
+
+  ;; ------------------------------------------------------------------ configuration
+
+  ;; One run. Widths, counts and the seed come from the spec, everything else from the command line. lr, sparse-lr,
+  ;; dense-mean and dense-std are binary32 bits. A path is nil when the option never appeared.
+  (struct Cfg
+    (dense i64) (hidden i64) (features i64) (tables i64) (rows i64) (dim i64) (pool i64) (seed i64)
+    (batch i64) (steps i64) (warmup i64) (gpus list) (lr i64) (sparse-lr i64) (dense-mean i64) (dense-std i64)
+    (spec any) (shard any) (ckpt-load any) (ckpt-save any) (out-json any)
+    (train bool) (fp8 bool) (graph bool) (self-test bool) (help bool))
+
+  ;; The compact baseline the C program started from: dense 63, hidden 64, features 32, tables 4, rows 128, dim 16,
+  ;; pool 4, seed 1, per-device batch 8, one measured step, both rates 0.01f and a unit dense deviation.
+  (def default-cfg () -> Cfg
+    (make-cfg 63 64 32 4 128 16 4 1 8 1 0 (list 0) 1008981770 1008981770 0 1065353216
+              nil nil nil nil nil t nil nil nil nil))
+
+  ;; The help text, byte for byte.
+  (def usage () -> str
+    (cat "Usage: alien-recsys-e2e [options]\n"
+         "RecSysUniArch compact baseline: dense=63, hidden=64, features=32, tables=4, dim=16, pool=4, rows=128, per-device batch=8.\n"
+         "  --mode train|serve --spec FILE --shard PATH --gpus ID[,ID...] --batch N --steps N --warmup N\n"
+         "  --dtype bf16|fp8 --cuda-graph=0|1 (one GPU) --ckpt-load PATH --ckpt-save PATH --out-json PATH\n"
+         "  --self-test-cpu --dump-ptx=bf16|fp8 --help\n"
+         "Options with values accept --name=value or --name value. Flags may also take true or false.\n"))
+
+  ;; Value of binary32 bits.
+  (def f32-of ((bits i64)) -> f64 (f32-bits->f64 bits))
+  ;; Binary32 bits of a binary64 value, rounded once.
+  (def f32-bits-of ((x f64)) -> i64 (f64->f32-bits x))
+
+  ;; ------------------------------------------------------------------ exact decimal to binary32
+
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; b^n for n at or above zero, and 1 below it, so a caller can ask for either side of a ratio.
+  (def- int-pow ((b any) (n any)) -> any
+    (cond ((<= n 0) 1) ((= (mod n 2) 0) (int-pow (* b b) (/ n 2))) (t (* b (int-pow b (- n 1))))))
+  ;; Number of bits of v at or above zero.
+  (def- bit-length ((v int) (n i64)) -> i64
+    (cond ((= v 0) n) ((>= v 4294967296) (bit-length (/ v 4294967296) (fx+ n 32))) (t (bit-length (/ v 2) (fx+ n 1)))))
+  ;; First index from i on whose byte is not a decimal digit.
+  (def- digits-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (digit? (byte s i))) (digits-end s (fx+ i 1)) i))
+  ;; Signed exponent digits held at 10^15. No token this program accepts is long enough to bring a larger one back.
+  (def- exponent-value ((s str) (i i64) (z i64) (acc i64)) -> i64
+    (cond ((fx>= i z) acc)
+          ((fx= (byte s i) 45) (fx- 0 (exponent-value s (fx+ i 1) z 0)))
+          ((fx= (byte s i) 43) (exponent-value s (fx+ i 1) z 0))
+          (t (exponent-value s (fx+ i 1) z
+                             (if (fx> acc 99999999999999) 1000000000000000 (fx+ (fx* 10 acc) (fx- (byte s i) 48)))))))
+  ;; One pass over the digits and the point: (end digits-seen kept-value kept-count power sticky). Leading zeros go away.
+  ;; After 800 significant digits a further digit only moves the power, and a nonzero one sets the sticky flag, which the
+  ;; end of the scan turns into one appended digit 1. That digit keeps the kept value on the right side of every rounding
+  ;; boundary, because the midpoint of two binary32 neighbours needs far fewer than 800 digits to write down.
+  (def- float-scan ((s str) (i i64) (dot bool) (nd i64) (v int) (kept i64) (e i64) (sticky bool)) -> any
+    (let* ((c (if (fx< i (len s)) (byte s i) -1)) (d (if (digit? c) (fx- c 48) -1)) (j (fx+ i 1))
+           (up (if dot (fx- e 1) e)))
+      (cond ((and (fx= c 46) (not dot)) (float-scan s j t nd v kept e sticky))
+            ((fx< d 0) (list i nd (if sticky (+ (* v 10) 1) v) (if sticky (fx+ kept 1) kept)
+                             (if sticky (fx- e 1) e) sticky))
+            ((and (fx= kept 0) (fx= d 0)) (float-scan s j dot (fx+ nd 1) v kept up sticky))
+            ((fx< kept 800) (float-scan s j dot (fx+ nd 1) (+ (* v 10) d) (fx+ kept 1) up sticky))
+            (t (float-scan s j dot (fx+ nd 1) v kept (if dot e (fx+ e 1)) (or sticky (not (fx= d 0))))))))
+  ;; (bits exact) for num / den rounded once to binary32, ties to even. The last place is worth at least 2^-149, so a
+  ;; subnormal rounds where its bits really end.
+  (def- ratio-f32 ((num int) (den int)) -> any
+    (let* ((s0 (- (- (bit-length num 0) (bit-length den 0)) 24))
+           (s1 (if (>= (* num (int-pow 2 (- 0 (+ s0 24)))) (* den (int-pow 2 (+ s0 24)))) (+ s0 1) s0))
+           (s (if (< s1 -149) -149 s1)) (n (* num (int-pow 2 (- 0 s)))) (d (* den (int-pow 2 s)))
+           (q (/ n d)) (r (- n (* q d))) (r2 (* 2 r))
+           (m (if (or (> r2 d) (and (= r2 d) (= (mod q 2) 1))) (+ q 1) q)) (bits (+ (* (+ s 149) 8388608) m)))
+      (list (if (>= bits 2139095040) 2139095040 bits) (= r 0))))
+  ;; (bits exact) of digits times 10^e, with the magnitude checked first so no power of ten gets large.
+  (def- scaled-f32 ((v int) (kept i64) (e int) (sticky bool)) -> any
+    (let ((top (+ e kept)))
+      (cond ((= v 0) (list 0 t))
+            ((< top -60) (list 0 nil))
+            ((> top 60) (list 2139095040 nil))
+            (t (let ((r (ratio-f32 (* v (int-pow 10 e)) (int-pow 10 (- 0 e)))))
+                 (list (nth 0 r) (and (nth 1 r) (not sticky))))))))
+  ;; True when digits times 10^e lies below 33554431 * 2^-151, the strtof underflow line a quarter ulp below the
+  ;; smallest normal 8388608 * 2^-149. Only an inexact value below that line sets ERANGE; one that lands within the
+  ;; quarter ulp still rounds to the smallest normal without it.
+  (def- underflow-below? ((v int) (e int)) -> bool
+    (if (>= e 0) nil (< (* v (int-pow 2 151)) (* 33554431 (int-pow 10 (- 0 e))))))
+  ;; Binary32 bits of one JSON number token, or nil when strtof would have set ERANGE or produced a non-finite value. That
+  ;; rule rejects an overflow, a nonzero value that rounds to zero, an inexact subnormal, and an inexact value below
+  ;; the quarter-ulp underflow line that rounds up to the smallest normal (such as 1.1754943e-38), while an exactly
+  ;; written subnormal still passes. The caller has already checked the JSON grammar of the token.
+  (def parse-f32-bits ((s str)) -> any
+    (let* ((neg (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+           (r (float-scan s (if neg 1 0) nil 0 0 0 0 nil)) (p (nth 0 r))
+           (x (if (and (fx< p (len s)) (or (fx= (byte s p) 101) (fx= (byte s p) 69)))
+                (exponent-value s (fx+ p 1) (len s) 0)
+                0))
+           (e (+ x (nth 4 r)))
+           (m (scaled-f32 (nth 2 r) (nth 3 r) e (nth 5 r))) (bits (nth 0 m)))
+      (cond ((fx= (nth 1 r) 0) nil)
+            ((>= bits 2139095040) nil)
+            ((and (< bits 8388608) (not (nth 1 m))) nil)
+            ((and (= bits 8388608) (not (nth 1 m)) (underflow-below? (nth 2 r) e)) nil)
+            (t (+ bits (if neg 2147483648 0))))))
+
+  ;; ------------------------------------------------------------------ JSON spec
+
+  ;; Skips JSON whitespace.
+  (def- ws ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (member? (byte s i) (list 32 9 13 10))) (ws s (fx+ i 1)) i))
+  ;; The twelve keys, in the leaf numbering: eight integers, then four floats.
+  (def- spec-keys () -> list
+    (list "dense" "hidden" "features" "tables" "rows" "dim" "pool" "seed" "lr" "sparse_lr" "dense_mean" "dense_std"))
+  ;; Value of one hex digit, or -1.
+  (def- hex-val ((c i64)) -> i64
+    (cond ((digit? c) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1)))
+  ;; The escape at the backslash of s, as (code-point next), or nil. Only \uXXXX is a key escape here, exactly as the leaf
+  ;; had it, so \" and \\ in a key are errors rather than spellings.
+  (def- key-escape ((s str) (i i64)) -> any
+    (if (or (fx> (fx+ i 6) (len s)) (not (fx= (byte s (fx+ i 1)) 117)))
+      nil
+      (let ((ds (map-l (lambda ((k any)) (hex-val (byte s (fx+ i (fx+ 2 k))))) (range-l 0 4))))
+        (if (member? -1 ds)
+          nil
+          (list (+ (* (nth 0 ds) 4096) (* (nth 1 ds) 256) (* (nth 2 ds) 16) (nth 3 ds)) (fx+ i 6))))))
+  ;; A quoted key from i, as (key next), or nil. A key holds at most fifteen lowercase letters and underscores, which rules
+  ;; out every other escape result as well.
+  (def- parse-key ((s str) (i i64)) -> any
+    (if (or (fx>= i (len s)) (not (fx= (byte s i) 34))) nil (key-from s (fx+ i 1) "")))
+  (def- key-from ((s str) (i i64) (acc str)) -> any
+    (if (fx>= i (len s))
+      nil
+      (let* ((c (byte s i)) (esc (if (fx= c 92) (key-escape s i) nil))
+             (ch (if esc (nth 0 esc) c)) (j (if esc (nth 1 esc) (fx+ i 1))))
+        (cond ((and (fx= c 34)) (list acc (fx+ i 1)))
+              ((and (fx= c 92) (null esc)) nil)
+              ((or (fx>= (len acc) 15) (and (not (fx= ch 95)) (or (fx< ch 97) (fx> ch 122)))) nil)
+              (t (key-from s j (cat acc (bytes-byte ch))))))))
+  ;; End of the RFC 8259 number at i, or -1. A leading zero stands alone, and a point or exponent needs digits.
+  (def- number-end ((s str) (i0 i64)) -> i64
+    (let* ((n (len s)) (i (if (and (fx< i0 n) (fx= (byte s i0) 45)) (fx+ i0 1) i0)))
+      (if (or (fx>= i n) (not (digit? (byte s i))))
+        -1
+        (let* ((a (if (fx= (byte s i) 48) (fx+ i 1) (digits-end s i)))
+               (b (if (and (fx< a n) (fx= (byte s a) 46))
+                    (let ((z (digits-end s (fx+ a 1)))) (if (fx= z (fx+ a 1)) -1 z))
+                    a)))
+          (if (or (fx< b 0) (fx>= b n) (not (or (fx= (byte s b) 101) (fx= (byte s b) 69))))
+            b
+            (let* ((j (fx+ b 1))
+                   (k (if (and (fx< j n) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j))
+                   (z (digits-end s k)))
+              (if (fx= z k) -1 z)))))))
+  ;; An integer field: plain digits whose value fits a u32, and nonzero except for the seed. The grammar check has already
+  ;; ruled out a leading zero with digits after it, and this check rules out a sign, a point and an exponent.
+  (def- spec-int ((tok str) (kid i64)) -> any
+    (let ((v (digits-value tok 0 0)))
+      (if (or (null v) (> v 4294967295) (and (not (fx= kid 7)) (= v 0))) nil v)))
+  (def- digits-value ((s str) (i i64) (v int)) -> any
+    (cond ((> v 4294967295) nil)
+          ((fx>= i (len s)) v)
+          ((digit? (byte s i)) (digits-value s (fx+ i 1) (+ (* v 10) (fx- (byte s i) 48))))
+          (t nil)))
+  ;; A float field. Only the dense mean may be zero or negative, and the C code compared the rounded value, so a tiny
+  ;; positive rate that rounds into the subnormals is out on range before it reaches this test.
+  (def- spec-float ((tok str) (kid i64)) -> any
+    (let ((b (parse-f32-bits tok)))
+      (if (or (null b) (and (not (fx= kid 10)) (or (>= b 2147483648) (= b 0)))) nil b)))
+  ;; cfg with spec field kid set to v.
+  (def- spec-set ((c Cfg) (kid i64) (v i64)) -> Cfg
+    (cond ((fx= kid 0) (cfg-with-dense c v)) ((fx= kid 1) (cfg-with-hidden c v))
+          ((fx= kid 2) (cfg-with-features c v)) ((fx= kid 3) (cfg-with-tables c v))
+          ((fx= kid 4) (cfg-with-rows c v)) ((fx= kid 5) (cfg-with-dim c v))
+          ((fx= kid 6) (cfg-with-pool c v)) ((fx= kid 7) (cfg-with-seed c v))
+          ((fx= kid 8) (cfg-with-lr c v)) ((fx= kid 9) (cfg-with-sparse-lr c v))
+          ((fx= kid 10) (cfg-with-dense-mean c v)) (t (cfg-with-dense-std c v))))
+  ;; Index of x in xs, or -1.
+  (def- index-of ((x any) (xs any) (i i64)) -> i64
+    (cond ((null xs) -1) ((equal x (car xs)) i) (t (index-of x (cdr xs) (fx+ i 1)))))
+  ;; Applies a whole spec document, or nil when any byte of it is wrong. Nothing is published part way: the caller keeps its
+  ;; own configuration unless this returns one.
+  (def apply-spec ((c Cfg) (s str)) -> any
+    (let ((i (ws s 0)))
+      (if (or (fx>= i (len s)) (not (fx= (byte s i) 123)) (fx>= (string-find s (bytes-byte 0) 0) 0))
+        nil
+        (let ((j (ws s (fx+ i 1))))
+          (if (and (fx< j (len s)) (fx= (byte s j) 125))
+            (if (fx= (ws s (fx+ j 1)) (len s)) c nil)
+            (spec-from c s j 0))))))
+  (def- spec-from ((c Cfg) (s str) (i i64) (seen i64)) -> any
+    (let ((k (parse-key s i)))
+      (if (null k)
+        nil
+        (let* ((kid (index-of (nth 0 k) (spec-keys) 0))
+               (a (ws s (nth 1 k))))
+          (if (or (fx< kid 0) (not (fx= (fxand seen (fxshl 1 kid)) 0)) (fx>= a (len s)) (not (fx= (byte s a) 58)))
+            nil
+            (let* ((b (ws s (fx+ a 1)))
+                   (e (number-end s b))
+                   (tok (if (fx< e 0) "" (sub s b e)))
+                   (v
+                     (cond
+                       ((fx< e 0) nil)
+                       ((fx< kid 8) (spec-int tok kid))
+                       (t (spec-float tok kid))))
+                   (j (if (fx< e 0) -1 (ws s e))))
+              (cond ((null v) nil)
+                    ((and (fx< j (len s)) (fx= (byte s j) 125))
+                     (if (fx= (ws s (fx+ j 1)) (len s)) (spec-set c kid v) nil))
+                    ((or (fx>= j (len s)) (not (fx= (byte s j) 44))) nil)
+                    (t (spec-from (spec-set c kid v) s (ws s (fx+ j 1)) (fxor seen (fxshl 1 kid)))))))))))
+  ;; True when a spec file's bytes are a document this program takes. The reader caps the file at 8192 bytes plus the byte
+  ;; that proves it was longer, and a NUL anywhere ends the C string early, so both are errors here too.
+  (def spec-ok? ((s str)) -> bool (and (fx<= (len s) 8192) (not (null (apply-spec (default-cfg) s)))))
+
+  ;; ------------------------------------------------------------------ command line
+
+  ;; The fourteen options in leaf numbering. 0 and 7 are enums, 11 to 13 are flags that may also take a boolean.
+  (def- options () -> list
+    (list "mode" "spec" "shard" "gpus" "batch" "steps" "warmup" "dtype" "ckpt-load" "ckpt-save" "out-json"
+          "cuda-graph" "self-test-cpu" "help"))
+  ;; One argument as (option value-or-nil), or nil. The name has to be known exactly, and the first equals sign splits it.
+  (def- parse-flag ((arg str)) -> any
+    (if (or (fx< (len arg) 4) (not (equal (sub arg 0 2) "--")))
+      nil
+      (let* ((e (string-find arg "=" 2)) (z (if (fx< e 0) (len arg) e))
+             (oid (index-of (sub arg 2 z) (options) 0)))
+        (if (fx< oid 0) nil (list oid (if (fx< e 0) nil (sub arg (fx+ e 1) (len arg))))))))
+  ;; Enum or flag value as 1 or 0, or -1. Only --cuda-graph also takes 1 and 0.
+  (def- enum-value ((oid i64) (v str)) -> i64
+    (cond ((fx= oid 0) (cond ((equal v "train") 1) ((equal v "serve") 0) (t -1)))
+          ((fx= oid 7) (cond ((equal v "fp8") 1) ((equal v "bf16") 0) (t -1)))
+          (t (cond ((equal v "true") 1) ((equal v "false") 0)
+                   ((and (fx= oid 11) (equal v "1")) 1) ((and (fx= oid 11) (equal v "0")) 0) (t -1)))))
+  ;; A u32 written as plain digits, or nil. A long token stops as soon as it passes the limit.
+  (def- decimal ((s str)) -> any (if (fx= (len s) 0) nil (digits-value s 0 0)))
+  ;; The device list: one to 32 distinct u32 ids separated by commas, compared by value and not by spelling.
+  (def- gpu-list ((s str)) -> any (gpus-from s 0 nil))
+  (def- gpus-from ((s str) (i i64) (acc list)) -> any
+    (let* ((e (digits-end s i)) (v (if (fx= e i) nil (digits-value (sub s i e) 0 0))))
+      (cond ((null v) nil)
+            ((member? v acc) nil)
+            ((fx= e (len s)) (reverse (cons v acc)))
+            ((or (not (fx= (byte s e) 44)) (fx>= (list-len acc) 31)) nil)
+            (t (gpus-from s (fx+ e 1) (cons v acc))))))
+  ;; cfg with one option applied, or nil. code is the enum value, or 1 for an option that has none.
+  (def- set-option ((c Cfg) (oid i64) (v any) (code i64)) -> any
+    (cond
+      ((fx< code 0) nil)
+      ((fx= oid 0) (cfg-with-train c (fx= code 1)))
+      ((fx= oid 7) (cfg-with-fp8 c (fx= code 1)))
+      ((fx= oid 11) (cfg-with-graph c (fx= code 1)))
+      ((fx= oid 12) (cfg-with-self-test c (fx= code 1)))
+      ((fx= oid 13) (cfg-with-help c (fx= code 1)))
+      ((or (null v) (fx= (len v) 0)) nil)
+      ((fx= oid 3) (let ((g (gpu-list v))) (if (null g) nil (cfg-with-gpus c g))))
+      ((and (fx>= oid 4) (fx<= oid 6))
+       (let ((n (decimal v)))
+         (cond
+           ((or (null n) (and (= n 0) (not (fx= oid 6)))) nil)
+           ((fx= oid 4) (cfg-with-batch c n))
+           ((fx= oid 5) (cfg-with-steps c n))
+           (t (cfg-with-warmup c n)))))
+      ((fx= oid 1) (cfg-with-spec c v))
+      ((fx= oid 2) (cfg-with-shard c v))
+      ((fx= oid 8) (cfg-with-ckpt-load c v))
+      ((fx= oid 9) (cfg-with-ckpt-save c v))
+      (t (cfg-with-out-json c v))))
+  ;; True when the next argument may serve as a value. Anything opening with two dashes is an option, which is why a path
+  ;; that looks like an option needs the equals form.
+  (def- value-arg? ((s str)) -> bool (not (and (fx>= (len s) 2) (equal (sub s 0 2) "--"))))
+  ;; The configuration of argv, program name included, or nil for any error. A refused option publishes nothing, an option
+  ;; may appear once, and the step counts are checked last so a command line error always precedes help and the self test.
+  (def parse-args ((argv list)) -> any
+    (let ((c (args-from (default-cfg) (if (null argv) nil (cdr argv)) 0)))
+      (if (or (null c) (not (valid-steps? (cfg-steps c) (cfg-warmup c)))) nil c)))
+  (def- args-from ((c Cfg) (xs list) (seen i64)) -> any
+    (if (null xs)
+      c
+      (let ((f (parse-flag (car xs))))
+        (if (null f)
+          nil
+          (let* ((oid (nth 0 f)) (given (nth 1 f))
+                 (next (if (and (null given) (not (null (cdr xs))) (value-arg? (car (cdr xs)))) (car (cdr xs)) nil))
+                 (v (if (null given) next given))
+                 (rest (if (null next) (cdr xs) (cdr (cdr xs))))
+                 (code (if (and (not (null v)) (or (fx= oid 0) (fx= oid 7) (fx>= oid 11))) (enum-value oid v) 1)))
+            (if (or (not (fx= (fxand seen (fxshl 1 oid)) 0))
+                    (and (fx< oid 11) (or (null v) (fx= (len v) 0))))
+              nil
+              (let ((d (set-option c oid v code)))
+                (if (null d) nil (args-from d rest (fxor seen (fxshl 1 oid)))))))))))
+  ;; Measured steps fit the 30-bit partition indices, and the total never passes a u32.
+  (def valid-steps? ((steps i64) (warmup i64)) -> bool
+    (and (fx> steps 0) (fx< steps 1073741824) (fx>= warmup 0) (fx<= warmup (fx- 4294967295 steps))))
+
+  ;; ------------------------------------------------------------------ run policy
+
+  ;; 1 for a big-endian host, 2 for a graph over several devices, 3 for step counts no planner takes, else 0.
+  (def run-validation ((c Cfg) (little-endian bool)) -> i64
+    (cond ((not little-endian) 1)
+          ((or (fx= (cfg-steps c) 0) (fx> (cfg-steps c) 4294967295) (fx> (cfg-warmup c) 4294967295)) 3)
+          ((and (cfg-graph c) (fx> (list-len (cfg-gpus c)) 1)) 2)
+          (t 0)))
+  ;; The error a run reports. A path conflict masks a bad plan, and a bad plan masks a graph error.
+  (def preflight ((validation i64) (paths bool) (plan bool)) -> i64
+    (cond ((fx= validation 1) 1) ((or (fx> validation 3) (not paths)) 4) ((not plan) 3) (t validation)))
+  ;; True when two paths name one file. stat-a and stat-b hold (device inode) at full width, or nil when the stat failed,
+  ;; so a device or inode past 2^62 still compares by its real value.
+  (def same-path? ((a any) (b any) (stat-a any) (stat-b any)) -> bool
+    (and (not (null a)) (not (null b))
+         (or (equal a b)
+             (and (not (null stat-a)) (not (null stat-b))
+                  (= (nth 0 stat-a) (nth 0 stat-b)) (= (nth 1 stat-a) (nth 1 stat-b))))))
+  ;; True when the output paths may be written. Telemetry goes to a new file, so any existing name, a link included, is a
+  ;; conflict, and the checkpoint being saved may not be the shard, the spec or the telemetry. stats maps a path to its
+  ;; (device inode) and present lists the paths lstat found.
+  (def paths-safe? ((c Cfg) (stats map) (present list)) -> bool
+    (let ((st (lambda ((p any)) (if (null p) nil (get stats p)))))
+      (and (or (null (cfg-out-json c))
+               (and (not (same-path? (cfg-out-json c) (cfg-ckpt-save c) (funcall st (cfg-out-json c))
+                                     (funcall st (cfg-ckpt-save c))))
+                    (not (member? (cfg-out-json c) present))))
+           (not (same-path? (cfg-ckpt-save c) (cfg-shard c) (funcall st (cfg-ckpt-save c)) (funcall st (cfg-shard c))))
+           (not (same-path? (cfg-ckpt-save c) (cfg-spec c) (funcall st (cfg-ckpt-save c)) (funcall st (cfg-spec c))))))))
