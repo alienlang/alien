@@ -181,6 +181,7 @@
     "win64_sched_time_fmt_parity_test.aln"
     "win64_cli_flags_errors_parity_test.aln"
     "win64_runtime_data_extra_parity_test.aln"
+    "win64_simd_bins_parity_test.aln"
     "win64_text_index_unicode_parity_test.aln"
     "win64_game_engine_parity_test.aln"
     "win64_lang_web_mods_parity_test.aln"

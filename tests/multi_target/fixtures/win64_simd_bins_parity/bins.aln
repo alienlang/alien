@@ -1,0 +1,75 @@
+;;; Parity rows exercising trees_bins (cuts, feature-major ids and row-major ids).
+(import stats.trees_bins :as tb)
+(import w :as w)
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Fill lanes from i with deterministic values in [-1, 1).
+(def- gen-into ((v !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+  (if (fx>= i n) v
+    (let ((s (lcg seed)))
+      (gen-into (f64-vec-set v i (f64- (f64/ (f64 (fxmod s 2000003)) 1000001.5) 1.0)) (fx+ i 1) n s))))
+
+;; n generated values in [-1, 1).
+(def- gen ((n i64) (seed i64)) -> !f64-vec (gen-into (f64-vec-make n 0.0) 0 n seed))
+
+;; FNV-1a digest over u8 lanes for large id vectors.
+(def- u8-from ((v u8-vec) (i i64) (h int)) -> int
+  (if (fx>= i (len v)) h
+    (u8-from v (fx+ i 1) (u64* (u64-xor h (u64 (u8-vec-ref v i))) 1099511628211))))
+
+;; Length and digest of a u8 vector.
+(def- u8-digest ((v u8-vec)) -> any (list (len v) (u8-from v 0 1469598103934665603)))
+
+;; Eight rows, two features, distinct scales per feature.
+(def- small () -> f64-vec (w/fv (list 0.0 0.0 1.0 10.0 2.0 20.0 3.0 30.0 4.0 40.0 5.0 50.0 6.0 60.0 7.0 70.0)))
+
+;; Constant matrix: every lane is 2.5.
+(def- constant () -> f64-vec (f64-vec-make 48 2.5))
+
+;; Tied matrix with signed-zero lanes and duplicates.
+(def- tied () -> f64-vec (w/fv (list 0.0 -0.0 1.0 1.0 -0.0 0.0 2.0 2.0 2.0 -0.0 1.0 0.0 -1.0 -1.0 0.5 0.5 2.0 0.0 1.0 -0.0 0.0 0.0 3.0 3.0)))
+
+;; One bins case: full cuts, feature-major ids and row-major ids.
+(def- show-bins ((name str) (x f64-vec) (rows i64) (dim i64)) -> str
+  (let ((b (tb/bin-matrix x rows dim)))
+    (cat (w/line (cat name " cuts") (tb/bins-thresholds b))
+         (w/line (cat name " ids") (tb/bins-ids b))
+         (w/line (cat name " row-ids") (tb/bins-row-ids b)))))
+
+;; One bins case with digests for large outputs plus head and tail bytes.
+(def- show-bins-large ((name str) (x f64-vec) (rows i64) (dim i64)) -> str
+  (let* ((b (tb/bin-matrix x rows dim)) (ids (tb/bins-ids b)) (rids (tb/bins-row-ids b))
+         (n (len ids)))
+    (cat (w/line (cat name " cuts digest") (w/digest (tb/bins-thresholds b)))
+         (w/line (cat name " ids digest") (u8-digest ids))
+         (w/line (cat name " row-ids digest") (u8-digest rids))
+         (w/line (cat name " ids head") (u8-vec-from-list (list (u8-vec-ref ids 0) (u8-vec-ref ids 1) (u8-vec-ref ids 2) (u8-vec-ref ids 3) (u8-vec-ref ids 4))))
+         (w/line (cat name " ids tail") (u8-vec-from-list (list (u8-vec-ref ids (fx- n 5)) (u8-vec-ref ids (fx- n 4)) (u8-vec-ref ids (fx- n 3)) (u8-vec-ref ids (fx- n 2)) (u8-vec-ref ids (fx- n 1))))))))
+
+;; Every check prints the actual computed value before the completion marker.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (let* ((wide (gen 2400 811)) (dim16 (gen 320 812)) (dim3 (gen 72 813)) (para (gen 32800 814))
+         (wide-par (tb/bin-matrix-par wide 600 4))
+         (para-seq (tb/bin-matrix para 4100 8))
+         (para-par (tb/bin-matrix-par para 4100 8)))
+    (w/finish (cat
+    (show-bins "bins small" (small) 8 2)
+    (show-bins "bins constant" (constant) 16 3)
+    (show-bins "bins tied" (tied) 12 2)
+    (show-bins-large "bins wide" wide 600 4)
+    (show-bins "bins dim16" dim16 20 16)
+    (show-bins "bins dim3" dim3 24 3)
+    (w/line "bins wide par cuts" (tb/bins-thresholds wide-par))
+    (w/line "bins wide par ids digest" (u8-digest (tb/bins-ids wide-par)))
+    (w/line "bins wide par row-ids" (tb/bins-row-ids wide-par))
+    (w/line "bins para cuts digest" (w/digest (tb/bins-thresholds para-seq)))
+    (w/line "bins para ids digest" (u8-digest (tb/bins-ids para-seq)))
+    (w/line "bins para row-ids" (tb/bins-row-ids para-seq))
+    (w/line "bins para par cuts digest" (w/digest (tb/bins-thresholds para-par)))
+    (w/line "bins para par ids digest" (u8-digest (tb/bins-ids para-par)))
+    (w/line "bins para par row-ids" (tb/bins-row-ids para-par))
+    (w/line "bins single row" (tb/bins-row-ids (tb/bin-matrix (w/fv (list 3.5 -2.5)) 1 2)))
+    (w/line "bins single cuts" (tb/bins-thresholds (tb/bin-matrix (w/fv (list 3.5 -2.5)) 1 2)))
+    ))))
