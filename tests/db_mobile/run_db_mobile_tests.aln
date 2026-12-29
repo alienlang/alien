@@ -153,6 +153,8 @@
            (sds (folder-shards (sharded-suites) sub))
            (suite-flags (cond ((equal sub "native_aux")
                                (append flags (list "--lib-dir" (sh/path-join root "ext/db_mobile/core/native_aux"))))
+                              ((equal sub "step_bounds")
+                               (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile"))))
                               ((and (equal sub "step") (sh/dir-p (sh/path-join root "ext/db_mobile/core/native_aux")))
                                (append flags (list "--lib-dir" (sh/path-join root "tests/db_mobile")
                                                    "--lib-dir" (sh/path-join root "ext/db_mobile/core/native_aux"))))
