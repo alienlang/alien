@@ -950,6 +950,62 @@
                 (equal (at caught 1) "String length limit exceeded (limit 67108864 bytes)\n"))
            "unchanged path exceeds the 64 MiB string ceiling")))
 
+;; A base of 1 MiB and a delta that copies all of it and adds four bytes, for the allocation cases.
+(def- mib-base () -> str (double-str "0123456789abcdef" 16))
+(def- mib-delta () -> str (make-delta 1048576 1048580 (cat (mib-copies 0 "") (bytes-byte 4) "TAIL")))
+
+;; Copy ops for the sixteen 64 KiB blocks of the base from block i on, behind acc.
+(def- mib-copies ((i i64) (acc str)) -> str
+  (if (fx= i 16) acc (mib-copies (fx+ i 1) (cat acc (delta-copy-op (fx* i 65536) 65536)))))
+
+;; Apply delta n times and return the summed output length, counting a refusal as one.
+(def- apply-times ((base str) (delta str) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (apply-times base delta (fx- n 1) (fx+ acc (match (g/apply-delta base delta 67108864) ((res/Ok o) (len o)) ((res/Err _) 1))))))
+
+;; Allocation case: 32 deltas over a 1 MiB base allocate their outputs once at full size.
+(def mem-delta-output () -> str
+  (progn (check (fx= (apply-times (mib-base) (mib-delta) 32 0) (fx* 32 1048580)) "1 MiB delta outputs") "GIT_MEM_OK"))
+
+;; Allocation case: listing a pack with 16 such deltas builds each object once at full size, with room for its header.
+(def mem-list-output () -> str
+  (let* ((base (mib-base)) (d (mib-delta)) (e0 (cat (encode-pack-hdr 3 1048576) (zlib/zlib-compress base))) (dz (zlib/zlib-compress d))
+         (raw (finish-pack 17 (list-deltas 0 16 (fx+ 12 (len e0)) (len d) dz e0))))
+    (match (g/pack-list-entries raw)
+      ((res/Err m) (error m))
+      ((res/Ok xs) (progn (check (and (fx= (len xs) 17) (fx= (obj/gitobject-size (nth 16 xs)) 1048580)) "1 MiB delta objects") "GIT_MEM_OK")))))
+
+;; Append deltas i..n of the first entry, each dlen bytes long and packed as dz, to acc.
+(def- list-deltas ((i i64) (n i64) (off i64) (dlen i64) (dz str) (acc str)) -> str
+  (if (fx= i n) acc
+    (let ((e (cat (encode-pack-hdr 6 dlen) (encode-ofs-delta (fx- off 12)) dz)))
+      (list-deltas (fx+ i 1) n (fx+ off (len e)) dlen dz (cat acc e)))))
+
+;; Allocation case: 200 deltas that claim 64 MiB over a base of ten bytes, and stop early, stay near 64 KiB each.
+(def mem-delta-claim () -> str
+  (let ((ops (cat (delta-copy-op 0 10) (repeat-str-sb (delta-copy-op 0 1) 20 (strbuf-new 64)))))
+    (progn (check (fx= (apply-times "0123456789" (make-delta 10 67108864 ops) 200 0) 200) "claimed 64 MiB outputs") "GIT_MEM_OK")))
+
+;; Read the object at off n times through one cache, checking it against oid, and return the last cache.
+(def- reread ((raw str) (off i64) (oid str) (n i64) (c pk/GitPackCache)) -> pk/GitPackCache
+  (if (fx<= n 0) c
+    (match (pk/pack-read-at-with raw 0 off oid (g/default-limits) c 0
+             (lambda ((s0 i64) (o str) (d i64) (ao (map i64 bool)) (ai (map str bool)) (c1 pk/GitPackCache))
+               -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str) (res/Err "git: no ref")))
+      ((res/Err m) (error m))
+      ((res/Ok v) (reread raw off oid (fx- n 1) (at v 2))))))
+
+;; Allocation case: 1 MiB objects that stay in the cache are hashed once, when they arrive as a base, as a delta, or on
+;; the first read of a base that a delta brought in.
+(def mem-warm-reads () -> str
+  (let* ((base (mib-base)) (d (mib-delta)) (e0 (cat (encode-pack-hdr 3 1048576) (zlib/zlib-compress base))) (off1 (fx+ 12 (len e0)))
+         (raw (finish-pack 2 (list-deltas 0 1 off1 (len d) (zlib/zlib-compress d) e0)))
+         (o0 (g/git-hash-object (obj/GitBlob) base)) (o1 (g/git-hash-object (obj/GitBlob) (cat base "TAIL")))
+         (new (pk/pack-cache-new 8 16777216))
+         (c1 (reread raw 12 o0 50 new))
+         (c2 (reread raw 12 o0 50 (reread raw off1 o1 50 new))))
+    (progn (check (and (fx= (pk/pack-cache-count c1) 1) (fx= (pk/pack-cache-count c2) 2)) "warm 1 MiB reads") "GIT_MEM_OK")))
+
 ;; Entry point verifying hostile bomb rejections and native scale budgets.
 (def main () -> str (!io !try)
   (let* ((bomb-msg (run-bombs))

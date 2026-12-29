@@ -223,7 +223,8 @@
 ;;;            limit on 60,000 out-of-range refusals that each precede 1 MiB of blanks.
 ;;;   git      git.git (--caps none --strict-types) and git.git_fs (--caps fs-ro,try --strict-types) compile checks, pure
 ;;;         synthetic pack/idx/delta/index/revwalk suite across all modes and AArch64 -O2 under qemu-aarch64, hostile
-;;;         bomb/cycle/deep-chain and scale timing gates (tests/stdlib/net/git_scale_test.aln), and live system git
+;;;         bomb/cycle/deep-chain and scale timing gates and --gc-stats allocation limits for delta outputs, forged
+;;;         target sizes and warm cached reads (tests/stdlib/net/git_scale_test.aln), and live system git
 ;;;         differential oracle (tests/stdlib/net/git_oracle_test.aln, [SKIP] only if git is missing).
 ;;;   flatbuffers flatbuffers reader and builder: zero-caps compile check and its suite (--strict-types --caps none)
 ;;;         in every mode and AArch64 -O2 under qemu-aarch64.
@@ -7692,7 +7693,7 @@
     (sec "sexp_checked" '((rat run-sexp-checked)))
     (sec "css_color_checked" '((rat run-css-color-checked)))
     ;; Section git: strict zero-capability compile of git.git and !fs-ro !try compile of git.git_fs, pure unit/synthetic
-    ;; suite in every mode and on AArch64, hostile bomb/cycle/scale timing gates, and live system git oracle.
+    ;; suite in every mode and on AArch64, hostile bomb/cycle/scale timing gates, allocation limits, and live system git oracle.
     (sec "git" '((rat run-pdf-compiles ("git.git"))
       (r run-marker-check "git.git_fs compiles with --caps fs-ro,try --strict-types -O2"
         (alien "--caps" "fs-ro,try" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/git/git_fs.aln" "--bin" (tmp "git_fs")) nil nil)
@@ -7700,6 +7701,10 @@
       (rat run-pure-a64 "git" "tests/stdlib/net/git_test.aln")
       (ra run-modes "git_scale bombs/cycles/deep-chains and scale gates" "tests/stdlib/net/git_scale_test.aln" ("--strict-types" "--caps" "io,try")
         "GIT_SCALE_OK" (o1 o2))
+      (rat run-peak-live-cases "git_scale pack reads" "tests/stdlib/net/git_scale_test.aln" ("--strict-types" "--caps" "io,try")
+        ((pair "mem-delta-output" (mem 33554432 40000000 0)) (pair "mem-list-output" (mem 33554432 44000000 0))
+         (pair "mem-delta-claim" (mem 33554432 16000000 0)) (pair "mem-warm-reads" (mem 33554432 13900000 0)))
+        "GIT_MEM_OK" (mem 33554432 44000000 0) (o1 o2))
       (ra run-git-oracle-modes all)))
     ;; Section flatbuffers: zero-caps compile check of flatbuffers, then its suite and Wave-8A regression suite in every mode, AArch64, and Wasm32 compact/no-tail-call.
     (sec "flatbuffers" '((rat run-pdf-compiles ("data.flatbuffers"))

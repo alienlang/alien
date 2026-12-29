@@ -1716,6 +1716,137 @@
              "pack cache lookup by key")
       (check (null (pk/pack-cache-get warm off1)) "pack cache lookup misses another pack id"))))
 
+;; Read off from raw as pack 2 through cache c, claiming the object is exp; a read at depth 1 stands for a delta base.
+(def- hash-read ((raw str) (off i64) (exp (? str)) (l obj/GitLimits) (depth i64) (c pk/GitPackCache))
+  -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str)
+  (pk/pack-read-at-rec raw 2 off exp l depth (map) (map) c 0
+    (lambda ((s i64) (o str) (n i64) (ao (map i64 bool)) (ai (map str bool)) (cc pk/GitPackCache))
+      -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str) (res/Err "git: no ref"))))
+
+;; The OID and payload length of a read, or its error.
+(def- hash-shown ((r (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str))) -> str
+  (match r
+    ((res/Err e) e)
+    ((res/Ok v) (cat (obj/oid-to-hex (obj/gitobject-oid (at v 0))) " " (str (len (obj/gitobject-data (at v 0))))))))
+
+;; The cache a read returns; the read must succeed.
+(def- hash-cache ((r (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str))) -> pk/GitPackCache
+  (match r ((res/Ok v) (at v 2)) ((res/Err e) (error e))))
+
+;; Check that a cached object answers only to the OID of its payload, whatever earlier reads claimed or hashed. The
+;; payloads are n and n + 1 bytes: a cache hit keeps the first hash of a payload of 1 KiB or more.
+(def- check-cached-hashes ((n i64)) -> bool
+  (let* ((b0 (repeat-str "h" n (strbuf-new n)))
+         (b1 (cat b0 "X"))
+         (o0 (g/git-hash-object (obj/GitBlob) b0))
+         (o1 (g/git-hash-object (obj/GitBlob) b1))
+         (d (make-delta n (fx+ n 1) (cat (delta-copy-op 0 n) (delta-ins-op "X"))))
+         (e0 (cat (encode-pack-hdr 3 n) (zlib/zlib-compress b0)))
+         (off1 (fx+ 12 (len e0)))
+         (raw (finish-pack 2 (cat e0 (encode-pack-hdr 6 (len d)) (encode-ofs-delta (len e0)) (zlib/zlib-compress d))))
+         (lim (g/default-limits)) (fast (g/fast-limits))
+         (key0 (fxor (fxshl 2 40) 12))
+         (rd (lambda ((off i64) (exp (? str)) (c pk/GitPackCache)) -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str)
+               (hash-read raw off exp lim 0 c)))
+         (want0 (cat (obj/oid-to-hex o0) " " (str n)))
+         (want1 (cat (obj/oid-to-hex o1) " " (str (fx+ n 1))))
+         (bad "git: pack object sha1 mismatch")
+         (hits (lambda ((c pk/GitPackCache) (what str)) -> bool
+                 (and
+                   (check (equal (hash-shown (funcall rd 12 o0 c)) want0) (cat what " base by its oid"))
+                   (check (equal (hash-shown (funcall rd 12 nil c)) want0) (cat what " base unnamed"))
+                   (check (equal (hash-shown (funcall rd 12 o1 c)) bad) (cat what " base by another oid"))
+                   (check (equal (hash-shown (funcall rd 12 (sub o0 0 19) c)) "git: expected oid must be 20 bytes") (cat what " short oid"))
+                   (check (equal (hash-shown (hash-read raw 12 o1 fast 0 c)) (cat (obj/oid-to-hex o1) " " (str n))) (cat what " unchecked claim"))
+                   (check (equal (hash-shown (hash-read raw 12 nil lim 1 c)) (cat " " (str n))) (cat what " unnamed delta base"))
+                   (check (equal (hash-shown (funcall rd off1 o1 c)) want1) (cat what " delta by its oid"))
+                   (check (equal (hash-shown (funcall rd off1 nil c)) want1) (cat what " delta unnamed"))
+                   (check (equal (hash-shown (funcall rd off1 o0 c)) bad) (cat what " delta by another oid")))))
+         (new (pk/pack-cache-new 8 100000))
+         (deep (hash-cache (funcall rd off1 o1 new)))
+         (both (hash-cache (funcall rd 12 o0 deep)))
+         (claimed (hash-cache (hash-read raw off1 o0 fast 0 (hash-cache (hash-read raw 12 o1 fast 0 new)))))
+         (lie (pk/pack-cache-put new key0 (obj/make-gitobject (obj/GitBlob) o1 n b0)))
+         (tip (hash-cache (funcall rd off1 o1 (hash-cache (funcall rd 12 nil deep))))))
+    (and
+      (funcall hits new "cold")
+      (funcall hits (hash-cache (funcall rd 12 o0 new)) "hashed base")
+      (funcall hits deep "hashed delta")
+      (funcall hits both "base hashed on a hit")
+      (funcall hits claimed "unchecked cache")
+      (funcall hits (hash-cache (hash-read raw off1 o0 fast 0 (hash-cache (hash-read raw 12 o1 fast 0 claimed)))) "unchecked hits")
+      (funcall hits (hash-cache (funcall rd off1 o1 claimed)) "claimed delta hashed on a hit")
+      (funcall hits lie "wrong oid stored by a caller")
+      (check (match (pk/pack-cache-get both key0) (nil nil) (o (equal (obj/gitobject-oid o) ""))) "hashing a cached object leaves it as it was")
+      (check (and (fx= (pk/pack-cache-count both) 2) (fx= (pk/pack-cache-chain-bytes both) n)) "hashing a cached object changes no count")
+      (check (equal (hash-shown (hash-read raw off1 o1 (obj/limits-with-max-delta-depth lim 0) 0 (hash-cache (funcall rd off1 o1 claimed))))
+                    "git: delta chain exceeds max-delta-depth")
+             "hashing a cached delta keeps its depth")
+      (check (equal (hash-shown (hash-read raw off1 o1 (obj/limits-with-max-decompressed-bytes lim (fx+ n (fx- (len d) 1))) 0
+                                           (hash-cache (funcall rd off1 o1 claimed))))
+                    "git: delta chain exceeds max-decompressed-bytes")
+             "hashing a cached delta keeps its cost")
+      (check (equal (hash-shown (hash-read raw off1 o1 (obj/limits-with-max-object-bytes lim n) 0 (hash-cache (funcall rd off1 o1 claimed))))
+                    "git: pack entry exceeds max-object-bytes")
+             "hashing a cached delta keeps its largest object")
+      (check (fx= (pk/pack-cache-count tip) 2) "hashing both cached objects"))))
+
+;; Check that delta targets around the size base and delta can cover without repeats, and above 64 KiB, come out whole.
+(def- check-delta-target ((base str) (reps i64) (tail i64)) -> bool
+  (let* ((n (len base))
+         (lit (delta-ins-op (repeat-str "t" 100 (strbuf-new 100))))
+         (ops (cat (repeat-str (delta-copy-op 0 n) reps (strbuf-new 64)) (sub (repeat-str lit 3 (strbuf-new 303)) 0 (fx* tail 101))))
+         (want (cat (repeat-str base reps (strbuf-new n)) (repeat-str "t" (fx* tail 100) (strbuf-new 300))))
+         (d (make-delta n (len want) ops))
+         (e0 (cat (encode-pack-hdr 3 n) (zlib/zlib-compress base)))
+         (raw (finish-pack 2 (cat e0 (encode-pack-hdr 6 (len d)) (encode-ofs-delta (len e0)) (zlib/zlib-compress d))))
+         (say (cat "delta target of " (str (len want)) " bytes")))
+    (and
+      (check (match (g/apply-delta base d (len want)) ((res/Ok out) (equal out want)) ((res/Err _) nil)) say)
+      (check (equal (match (g/apply-delta base (make-delta n (fx+ (len want) 1) ops) 67108864) ((res/Ok _) "") ((res/Err m) m))
+                    "git: delta output size mismatch") (cat say " claimed one longer"))
+      (check (match (g/pack-list-entries raw)
+               ((res/Ok xs) (and (equal (obj/gitobject-data (nth 1 xs)) want)
+                                 (equal (obj/gitobject-oid (nth 1 xs)) (g/git-hash-object (obj/GitBlob) want))))
+               ((res/Err _) nil)) (cat say " listed")))))
+
+;; Check cached hashes below and above 1 KiB and delta targets of every capacity class.
+(def- test-pack-hash-and-capacity () -> bool
+  (let ((big (repeat-str "0123456789abcdef" 4090 (strbuf-new 65440))))
+    (and (check-cached-hashes 40) (check-cached-hashes 1022) (check-cached-hashes 1023) (check-cached-hashes 1024) (check-cached-hashes 3000)
+         (check-delta-target "abc" 1 0) (check-delta-target "abc" 5 1) (check-delta-target big 1 0) (check-delta-target big 1 3)
+         (check-delta-target big 2 0) (check-delta-target big 3 2)
+         (check-delta-target (cat big big) 1 0) (check-delta-target (cat big big) 1 1) (check-delta-target (cat big big) 2 1))))
+
+;; Check the depth and byte limits of a delta whose base comes from outside the pack, through a loader that enforces
+;; neither. Both must stop the read before the delta's own stream is inflated.
+(def- test-external-base-limits () -> bool
+  (let* ((d1 (make-delta 10 11 (cat (delta-copy-op 0 10) (delta-ins-op "X"))))
+         (d2 (make-delta 11 12 (cat (delta-copy-op 0 11) (delta-ins-op "Y"))))
+         (e0 (cat (encode-pack-hdr 3 10) (zlib/zlib-compress "0123456789")))
+         (other (finish-pack 2 (cat e0 (encode-pack-hdr 6 (len d1)) (encode-ofs-delta (len e0)) (zlib/zlib-compress d1))))
+         (ref (cat (encode-pack-hdr 7 (len d2)) (g/git-hash-object (obj/GitBlob) "0123456789X")))
+         (good (finish-pack 1 (cat ref (zlib/zlib-compress d2))))
+         (broken (finish-pack 1 (cat ref "zzzzzzzz")))
+         (rd (lambda ((raw str) (max-depth i64) (max-bytes i64)) -> str
+               (match (pk/pack-read-at-with raw 0 12 nil
+                        (obj/limits-with-max-decompressed-bytes (obj/limits-with-max-delta-depth (g/default-limits) max-depth) max-bytes)
+                        (pk/pack-cache-new 8 100) 0
+                        (lambda ((s i64) (o str) (n i64) (ao (map i64 bool)) (ai (map str bool)) (c pk/GitPackCache))
+                          -> (res/Result (tuple obj/GitObject i64 pk/GitPackCache) str)
+                          (hash-read other (fx+ 12 (len e0)) nil (g/default-limits) 0 c)))
+                 ((res/Err e) e)
+                 ((res/Ok v) (obj/gitobject-data (at v 0))))))
+         (spent (fx+ 10 (len d1))))
+    (and
+      (check (equal (funcall rd good 2 1000) "0123456789XY") "external base within the depth limit")
+      (check (equal (funcall rd good 1 1000) "git: delta chain exceeds max-delta-depth") "external base over the depth limit")
+      (check (equal (funcall rd broken 1 1000) "git: delta chain exceeds max-delta-depth") "external base depth checked first")
+      (check (equal (funcall rd broken 2 1000) "git: pack zlib: unsupported compression method") "external base with a broken delta")
+      (check (equal (funcall rd broken 2 spent) "git: pack zlib: unsupported compression method") "external base at the byte limit")
+      (check (equal (funcall rd broken 2 (fx- spent 1)) "git: delta chain exceeds max-decompressed-bytes")
+             "external base over the byte limit"))))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1739,6 +1870,8 @@
            (test-index-required-extensions)
            (test-in-place-tree-walks)
            (test-shared-diff)
-           (test-pack-cache-accounting))
+           (test-pack-cache-accounting)
+           (test-pack-hash-and-capacity)
+           (test-external-base-limits))
     "ALL_TESTS_PASSED"
     (error "git_test failed")))
