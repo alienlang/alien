@@ -113,7 +113,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/acr_web_test.aln --run main`
 - **[`h3_server_test`](../../tests/web/server/h3_server_test.aln)**
   - **Covers:** HTTP/3 admission and finalization units, live QUIC loopback, 24 multiplexed streams, `503` bound, clean stop
-  - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/h3_server_test.aln --run xa-cli-main`
+  - **Command:** `./build/alien --acr --strict-types --lib-dir lib --lib-dir tests/web --file tests/web/server/h3_server_test.aln --run xa-cli-main`
 - **[`perf_http_alnr_test`](../../tests/web/server/perf_http_alnr_test.aln)**
   - **Covers:** Buffered HTTP/1.1 and ALNR v1 response ordering over loopback
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --lib-dir tests/web --file tests/web/server/perf_http_alnr_test.aln --run main`
@@ -125,7 +125,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/data_perf_test.aln --run main`
 - **[`web_words_test`](../../tests/web/pure/web_words_test.aln)**, **[`web_rules_test`](../../tests/web/pure/web_rules_test.aln)**
   - **Covers:** Every length and place of the word-wise loops (escaping, routes, tokens), and rules over all small cases (JWT claims, token buckets, ranges, static files, answers to `HEAD`, WebSocket masks, outgoing requests)
-  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_words_test.aln --run main`
+  - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web --file tests/web/pure/web_words_test.aln --run main` and `./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web --file tests/web/pure/web_rules_test.aln --run main`
 - **[`module_copy_test`](../../tests/web/module_copy_test.aln)**
   - **Covers:** Parts that are not public, built from copies of their modules with a longer export list: the client worker, the dev-reload hub, the connection limit, a host stop with a part that does not end, and `408` to `GET` and `HEAD` for a head whose time is over, without a clock in the test
   - **Command:** `./build/alien-run --lib-dir lib tests/web/module_copy_test.aln`
