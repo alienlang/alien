@@ -712,13 +712,12 @@
 
   ;; Deterministic Edition-Scoped Two-Layer Crash/Fault Simulator (sections 5.1-5.3, 6.4)
 
-  ;; Pure two-layer filesystem simulator: `durable` survives power loss; `pending` holds unflushed changes scoped
-  ;; per edition; `lost` marks keys whose write-back failed on a flush so they stay visible in `pending` as "clean"
-  ;; cached pages that subsequent flushes cannot promote to `durable` (reproducing section 6.4's lost-writeback hazard).
+  ;; The durable layer survives power loss. The pending layer includes cached edits and deletions.
+  ;; The changes map records keys eligible for writeback (t) or lost after a failed flush (nil, section 6.4).
   (struct SimFs
     (durable (map str str))
     (pending (map str str))
-    (lost (map str bool))
+    (changes (map str bool))
     (unreadable (map str bool))
     (adapter-cls i64)
     (strongest-cls i64)
@@ -759,7 +758,7 @@
 
   ;; Single-allocation SimFs updater macro validating keys at macro-expansion time and evaluating fs once.
   (defmacro upd-simfs (fs &rest kvs)
-    (let* ((fields '(durable pending lost unreadable adapter-cls strongest-cls is-web boot-known
+    (let* ((fields '(durable pending changes unreadable adapter-cls strongest-cls is-web boot-known
                      boot-id data-quar intent-quar flushes probes fail-flush-at fail-write-at crash-after-op))
            (parse (lambda (self xs acc)
                     (cond
@@ -810,11 +809,17 @@
   ;; Increment the durability-probe counter on fs (skipped for `none` databases and unreadable `.destroying`).
   (def- sim-inc-probe ((fs SimFs)) -> SimFs (simfs-with-probes fs (fx+ (simfs-probes fs) 1)))
 
-  ;; Apply the same raw edit to pending and, when requested, durable state.
+  ;; A byte-identical write or a deletion of an absent durable file needs no writeback.
+  (def- track-writeback ((changes (map str bool)) (key str) (bytes (? str)) (durable (map str str)))
+      -> (map str bool)
+    (if (equal bytes (get durable key)) (del changes key) (put changes key t)))
+
+  ;; Apply a raw edit and re-arm writeback if it differs from the durable layer.
   (def- sim-edit-raw ((fs SimFs) (key str) (bytes (? str)) (durable-too bool)) -> SimFs
     (let* ((p (edit-file (simfs-pending fs) key bytes))
-           (d (if durable-too (edit-file (simfs-durable fs) key bytes) (simfs-durable fs))))
-      (upd-simfs fs durable d pending p lost (del (simfs-lost fs) key))))
+           (d (if durable-too (edit-file (simfs-durable fs) key bytes) (simfs-durable fs)))
+           (ch (if durable-too (del (simfs-changes fs) key) (track-writeback (simfs-changes fs) key bytes d))))
+      (upd-simfs fs durable d pending p changes ch)))
 
   ;; Optional bytes distinguish removal from an empty file.
   (def- edit-file ((files (map str str)) (key str) (bytes (? str))) -> (map str str)
@@ -883,13 +888,13 @@
   ;; power-loss=nil (process termination) retains pending page-cache state AND lost-writeback marks. Registries clear.
   (def sim-crash ((fs SimFs) (power-loss bool)) -> SimFs
     (upd-simfs fs pending (if power-loss (simfs-durable fs) (simfs-pending fs))
-               lost (if power-loss (map) (simfs-lost fs))
+               changes (if power-loss (map) (simfs-changes fs))
                data-quar (quar-empty) intent-quar (quar-empty)
                fail-flush-at 0 fail-write-at 0 crash-after-op 0))
 
   ;; Simulate a device reboot to a new boot identifier: keeps durable state, clears pending/lost and registries.
   (def sim-reboot ((fs SimFs) (boot-known bool) (boot-id str)) -> SimFs
-    (upd-simfs fs pending (simfs-durable fs) lost (map) boot-known boot-known boot-id boot-id
+    (upd-simfs fs pending (simfs-durable fs) changes (map) boot-known boot-known boot-id boot-id
                data-quar (quar-empty) intent-quar (quar-empty)
                fail-flush-at 0 fail-write-at 0 crash-after-op 0))
 
@@ -939,13 +944,13 @@
         ((fx= ca 1) (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed))))
         ((fx= fw 1) (res/Err (cons (sim-set-fail-write fs 0) (StoreQuotaFull))))
         (t (let ((k (sim-key nm ed fnm)))
-             (res/Ok (upd-simfs fs pending (put (simfs-pending fs) k bytes) lost (del (simfs-lost fs) k)
+             (res/Ok (upd-simfs fs pending (put (simfs-pending fs) k bytes)
+                                changes (track-writeback (simfs-changes fs) k bytes (simfs-durable fs))
                                 fail-write-at (advance-fault fw) crash-after-op (advance-fault ca))))))))
 
-  ;; Unlink a file from pending (clearing any lost mark so a deliberate unlink updates pending).
+  ;; Unlink a file from pending and make the deletion eligible for writeback.
   (def- sim-unlink ((fs SimFs) (nm str) (ed str) (fnm str)) -> SimFs
-    (let ((k (sim-key nm ed fnm)))
-      (upd-simfs fs pending (del (simfs-pending fs) k) lost (del (simfs-lost fs) k))))
+    (sim-edit-raw fs (sim-key nm ed fnm) nil nil))
 
   ;; Crash-steppable unlink: interrupts with StorePersistFailed when crash-after-op == 1, else decrements and unlinks.
   (def sim-unlink-step ((fs SimFs) (nm str) (ed str) (fnm str)) -> (res/Result SimFs (pair SimFs StoreErr))
@@ -964,59 +969,33 @@
       (t (with-ok f1 (sim-unlink-step fs nm ed (car files))
            (sim-unlink-except-step f1 nm ed (cdr files))))))
 
-  ;; Apply this edition's changed files and tombstones. Independent keys can be visited in any order.
-  (def- flush-pref ((pref str) (pend (map str str)) (lost (map str bool)) (dur (map str str)))
-      -> (map str str)
-    (let* ((plen (len pref))
-           (written
-             (map-fold
-               (lambda ((acc (map str str)) (k str) (b str)) -> (map str str)
-                 (if (and (edition-key-p k pref plen) (not (has lost k)) (not (equal (get dur k) b)))
-                   (put acc k b)
-                   acc))
-               dur pend)))
+  ;; Visit only files edited since their last flush. A false value marks lost writeback;
+  ;; a fresh write or unlink re-arms that key. Keep the full path for exact edition matching.
+  (def- flush-changes ((fs SimFs) (pref str) (failed bool))
+      -> (pair (map str str) (map str bool))
+    (let ((plen (len pref)) (pending (simfs-pending fs)) (changes (simfs-changes fs)))
       (map-fold
-        (lambda ((acc (map str str)) (k str) (_ str)) -> (map str str)
-          (if (and (edition-key-p k pref plen) (not (has pend k)) (not (has lost k)))
-            (del acc k)
+        (lambda ((acc (pair (map str str) (map str bool))) (key str) (eligible bool))
+            -> (pair (map str str) (map str bool))
+          (if (and eligible (edition-key-p key pref plen))
+            (if failed
+              (cons (car acc) (put (cdr acc) key nil))
+              (cons (edit-file (car acc) key (get pending key)) (del (cdr acc) key)))
             acc))
-        written dur)))
+        (cons (simfs-durable fs) changes) changes)))
 
-  ;; Mark every dirty (pending != durable) key matching `pref` as lost write-back (section 6.4 hazard).
-  (def- mark-lost-pref ((ks (list str)) (pref str) (plen i64) (pend (map str str)) (dur (map str str))
-                        (lost (map str bool))) -> (map str bool)
-    (if (null ks)
-      lost
-      (let ((k (car ks)))
-        (mark-lost-pref (cdr ks) pref plen pend dur
-          (if (and (edition-key-p k pref plen)
-                   (not (equal (get pend k) (get dur k))))
-            (put lost k t)
-            lost)))))
-
-  ;; Edition-scoped durability flush barrier for `<nm>/<ed>/` (skipped with 0 flushes when mode == none).
-  ;; On flush failure, marks dirty keys under `<nm>/<ed>/` in `lost` so subsequent flushes cannot persist them
-  ;; (reproducing section 6.4's lost-writeback hazard), and clears the one-shot fail-flush-at fault.
+  ;; Edition-scoped durability flush barrier for `<nm>/<ed>/` (skipped with mode none).
+  ;; A failed flush marks dirty files lost and clears the one-shot flush fault.
   (def- sim-flush-ed ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
-    (if (fx= mode (sg/DUR-MODE-NONE))
-      (res/Ok fs)
-      (let ((ca (simfs-crash-after-op fs))
-            (ff (simfs-fail-flush-at fs))
-            (pref (ed-pref nm ed)))
-        (cond
-          ((fx= ca 1) (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed))))
-          ((fx= ff 1)
-           (let* ((l1 (mark-lost-pref (map-keys (simfs-pending fs)) pref (len pref)
-                                      (simfs-pending fs) (simfs-durable fs) (simfs-lost fs)))
-                  (l2 (mark-lost-pref (map-keys (simfs-durable fs)) pref (len pref)
-                                      (simfs-pending fs) (simfs-durable fs) l1))
-                  (f-lost (upd-simfs fs lost l2 fail-flush-at 0)))
-             (res/Err (cons f-lost (StorePersistFailed)))))
-          (t (let* ((ca1 (advance-fault ca))
-                    (ff1 (advance-fault ff))
-                    (d (flush-pref pref (simfs-pending fs) (simfs-lost fs) (simfs-durable fs))))
-               (res/Ok (upd-simfs fs durable d flushes (fx+ (simfs-flushes fs) 1)
-                                  fail-flush-at ff1 crash-after-op ca1))))))))
+    (let ((ca (simfs-crash-after-op fs)) (ff (simfs-fail-flush-at fs)))
+      (cond
+        ((fx= mode (sg/DUR-MODE-NONE)) (res/Ok fs))
+        ((fx= ca 1) (res/Err (cons (sim-set-crash-after fs 0) (StorePersistFailed))))
+        (t (let ((out (flush-changes fs (ed-pref nm ed) (fx= ff 1))))
+             (if (fx= ff 1)
+               (res/Err (cons (upd-simfs fs changes (cdr out) fail-flush-at 0) (StorePersistFailed)))
+               (res/Ok (upd-simfs fs durable (car out) changes (cdr out) flushes (fx+ (simfs-flushes fs) 1)
+                                  fail-flush-at (advance-fault ff) crash-after-op (advance-fault ca)))))))))
 
   ;; Flush one edition, recording quarantine for an actual storage fault only.
   ;; Web rolls back a newly written destruction intent when that intent's first flush fails.
@@ -1042,10 +1021,6 @@
   (def- sim-flush-intent ((fs SimFs) (nm str) (ed str) (mode i64)) -> (res/Result SimFs (pair SimFs StoreErr))
     (sim-flush-quar fs nm ed mode t nil))
 
-  ;; Add an encoded marker to either filesystem layer when its encoding succeeded.
-  (def- mark-file ((files (map str str)) (key str) (record (res/Result str StoreErr))) -> (map str str)
-    (match record ((res/Ok bytes) (put files key bytes)) ((res/Err _) files)))
-
   ;; Record a data-flush quarantine in data-quar AND persist `.write-failed` unless already valid for current boot.
   (def- sim-record-data-quar ((fs SimFs) (nm str) (ed str)) -> SimFs
     (let* ((dq (quar-mark (simfs-data-quar fs) (ed-key nm ed)))
@@ -1060,11 +1035,14 @@
                          (_ nil))))
       (if already-ok
         (upd-simfs fs data-quar dq fail-flush-at 0)
-        (let* ((wf-r (admf-encode (make-writefailedrec bk bid ed nm)))
-               (k (sim-key nm ed ".write-failed"))
-               (p1 (mark-file (simfs-pending fs) k wf-r))
-               (d1 (mark-file (simfs-durable fs) k wf-r)))
-          (upd-simfs fs durable d1 pending p1 lost (del (simfs-lost fs) k) data-quar dq fail-flush-at 0)))))
+        (let ((bytes (enc-failed-rec (make-writefailedrec bk bid ed nm)))
+              (key (sim-key nm ed ".write-failed")))
+          ;; If encoding fails, still clear any lost writeback mark for the existing path.
+          (if (null bytes)
+            (upd-simfs fs changes (track-writeback (simfs-changes fs) key (get (simfs-pending fs) key)
+                                      (simfs-durable fs))
+                          data-quar dq fail-flush-at 0)
+            (upd-simfs (sim-edit-raw fs key bytes t) data-quar dq fail-flush-at 0))))))
 
   ;; Record a native destruction intent-flush quarantine (marker `.intent-failed-*` + intent-quar; on Web clears ff).
   (def- sim-record-intent-quar ((fs SimFs) (nm str) (ed str)) -> SimFs
@@ -1074,9 +1052,10 @@
              (bk (and (simfs-boot-known fs) (boot-id-valid-p (simfs-boot-id fs))))
              (bid (if bk (simfs-boot-id fs) "")))
         (if-some (fnm (intent-failed-name bk bid))
-          (let ((key (sim-key nm ed fnm)))
+          (let* ((key (sim-key nm ed fnm)) (changes (simfs-changes fs)))
+            ;; The durable marker synchronizes both layers without re-arming a previously lost writeback.
             (upd-simfs fs durable (put (simfs-durable fs) key "") pending (put (simfs-pending fs) key "")
-                       intent-quar iq fail-flush-at 0))
+                       changes (if (get changes key) (del changes key) changes) intent-quar iq fail-flush-at 0))
           (upd-simfs fs intent-quar iq fail-flush-at 0)))))
 
   ;; True iff any filename in files is an active native `.intent-failed-*` marker for current boot.
