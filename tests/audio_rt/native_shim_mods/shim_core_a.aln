@@ -1,4 +1,4 @@
-;;; tests/audio_rt/native_shim_mods/shim_core_a.aln -- startup, validity, chunking and gate tests 1 and 2.
+;;; tests/audio_rt/native_shim_mods/shim_core_a.aln -- startup and validity tests 1 and 2.
 
 (module native_shim_mods.shim_core_a
   (export test-1-startup-and-parity test-2-validity-bus)

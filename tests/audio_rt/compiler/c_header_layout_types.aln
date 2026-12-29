@@ -3,7 +3,7 @@
 (module compiler.c_header_layout_types
   (import str :as chl-str)
   (import compiler.c_header_layout_parse :only (chl-die chl-die-attrs chl-die-children chl-die-tag chl-field chl-field-bits chl-field-path chl-layout chl-layout-by-path chl-object chl-object-dies chl-object-little-endian chl-object-records make-chl-field make-chl-layout chl-attr chl-type-id chl-die-at chl-constant chl-record-kind chl-union chl-qualifier chl-nested-record signed-constant))
-  (export chl-type chl-record chl-find-field chl-find-ordinary-field record-layout)
+  (export chl-type chl-find-field chl-find-ordinary-field record-layout)
 
   ;; Normalize differing spellings for GCC and Clang's builtin integer types.
   (def- chl-base-name ((name str)) -> str
@@ -165,7 +165,7 @@
                          (chl-union (map-get-or records union nil) (map-get-or records alias nil)))))))
 
   ;; Compute the requested record layout from the object's DIEs.
-  (def chl-record ((object chl-object) (name str)) -> chl-layout
+  (def- chl-record ((object chl-object) (name str)) -> chl-layout
     (let* ((found (chl-candidates (chl-object-records object) name)) (ids (cdr found)))
       (cond
         ((null ids) (error (cat (if (car found) "incomplete C record " "missing C record ") name)))
