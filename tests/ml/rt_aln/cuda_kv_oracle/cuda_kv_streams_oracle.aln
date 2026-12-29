@@ -1,0 +1,110 @@
+;;; tests/ml/rt_aln/cuda_kv_oracle/cuda_kv_streams_oracle.aln -- C-oracle golden
+;;; rows for ext/ml/rt_aln/cuda_kv streams and graph.
+;;;
+;;; 50 of the 81 rows are C-leaf goldens: timeout, clamp, live, plan,
+;;; bucket-ar, bucket-fsdp and w4a_cgp_closed_range, from the actual shipped
+;;; freestanding leaves compiled in scratch (never committed) with
+;;; build_fs_leaf_obj.aln and called from a temporary C harness linked only
+;;; in scratch. The harness drove stm_as_clamp_prio,
+;;; stm_as_parse_timeout_ms, stm_as_is_live, stm_as_plan_coll,
+;;; stm_as_plan_bucket_ar, stm_as_plan_bucket_fsdp and
+;;; w4a_cgp_closed_range from rt_streams_leaves.aln and
+;;; rt_cuda_cg_patch_leaves.aln. The other 31 rows are runtime, pool, parked,
+;;; poison, capture, boundary and graph-parameter contract rows pinned
+;;; against the live Alien runtime, not the C leaves. Every row stores its
+;;; exact inputs next to its want; the parity test runs each row against the
+;;; live Alien runtime and fails on any mismatch, so editing any want fails
+;;; the suite. Rows whose inputs cannot be observed through the exported
+;;; runtime are dropped, rather than left dead.
+;;;
+;;; Row shape: (list name inputs want). inputs is (list tag ...) with tag one
+;;; of timeout, clamp, live, plan, bucket-ar, bucket-fsdp, pool, boundary,
+;;; active, parked, graph, poison, capture. want is the exact live reply
+;;; string the test must see.
+(module cuda_kv_streams_oracle
+  (export oracle-rows)
+
+  ;; Golden rows with exact inputs and wants.
+  (def oracle-rows () -> any
+    (list
+      (list "timeout-space" (list "timeout" " 123" 0) "123")
+      (list "timeout-plus" (list "timeout" "+123" 0) "123")
+      (list "timeout-tab" (list "timeout" "\t123" 0) "123")
+      (list "timeout-nl" (list "timeout" "\n123" 0) "123")
+      (list "timeout-cr" (list "timeout" "\r123" 0) "123")
+      (list "timeout-vt" (list "timeout" 11 0) "123")
+      (list "timeout-ff" (list "timeout" 12 0) "123")
+      (list "timeout-bs" (list "timeout" 8 0) "5000")
+      (list "timeout-so" (list "timeout" 14 0) "5000")
+      (list "timeout-fs" (list "timeout" 28 0) "5000")
+      (list "timeout-gs" (list "timeout" 29 0) "5000")
+      (list "timeout-rs" (list "timeout" 30 0) "5000")
+      (list "timeout-us" (list "timeout" 31 0) "5000")
+      (list "timeout-85" (list "timeout" 133 0) "5000")
+      (list "timeout-a0" (list "timeout" 160 0) "5000")
+      (list "timeout-neg" (list "timeout" "-5" 0) "5000")
+      (list "timeout-negzero" (list "timeout" "-0" 0) "0")
+      (list "timeout-negzero-t" (list "timeout" "-0" 1) "5000")
+      (list "timeout-zero-n" (list "timeout" "0" 0) "0")
+      (list "timeout-zero-t" (list "timeout" "0" 1) "5000")
+      (list "timeout-trail" (list "timeout" "123 " 0) "5000")
+      (list "timeout-junk" (list "timeout" "123abc" 0) "5000")
+      (list "timeout-overflow" (list "timeout" "99999999999999999999" 0) "5000")
+      (list "timeout-empty" (list "timeout" "" 0) "5000")
+      (list "timeout-plusonly" (list "timeout" "+" 0) "5000")
+      (list "timeout-spaces" (list "timeout" "   " 0) "5000")
+      (list "timeout-max" (list "timeout" "9223372036854775807" 0) "9223372036854775807")
+      (list "timeout-overmax" (list "timeout" "9223372036854775808" 0) "5000")
+      (list "clamp-hi" (list "clamp" 10) "0")
+      (list "clamp-lo" (list "clamp" -10) "-5")
+      (list "clamp-mid" (list "clamp" -2) "-2")
+      (list "live-cur" (list "live" 0) "1")
+      (list "live-zero" (list "live" 1) "0")
+      (list "live-wide" (list "live" 2) "1")
+      (list "plan-ar-ok" (list "plan" 1 16 16) "0")
+      (list "plan-ar-mis" (list "plan" 1 16 17) "-6")
+      (list "plan-ag-ok" (list "plan" 2 16 32) "0")
+      (list "plan-ag-63" (list "plan" 2 4611686018427387904 9223372036854775808) "-6")
+      (list "plan-ag-under" (list "plan" 2 4611686018427387903 9223372036854775806) "0")
+      (list "plan-rs-ok" (list "plan" 3 32 16) "0")
+      (list "plan-bc-ok" (list "plan" 4 16 16) "0")
+      (list "plan-bc-mis" (list "plan" 4 16 17) "-6")
+      (list "bucket-ok" (list "bucket-ar" (list (list 0 16))) "0")
+      (list "bucket-mis" (list "bucket-ar-mis" 16 17) "-3:0")
+      (list "bucket-sum3" (list "bucket-ar-sum3") "-6:2")
+      (list "fsdp-ok" (list "bucket-fsdp" 16 32) "0")
+      (list "fsdp-62" (list "bucket-fsdp" 2305843009213693952 4611686018427387904) "0")
+      (list "fsdp-63" (list "bucket-fsdp" 4611686018427387904 9223372036854775808) "-3:0")
+      (list "pool-recycle" (list "pool" 0) "2")
+      (list "event-recycle" (list "pool" 1) "1")
+      (list "stream-pool-full" (list "pool" 2) "ERR_OOM")
+      (list "event-pool-full" (list "pool" 3) "ERR_OOM")
+      (list "boundary-stream-16" (list "boundary" 0) "ERR_INVALID_ARG")
+      (list "boundary-event-64" (list "boundary" 1) "ERR_INVALID_ARG")
+      (list "active-same" (list "active" 0) "0")
+      (list "active-diff" (list "active" 1) "1")
+      (list "parked-stuck" (list "parked" 0) "1")
+      (list "parked-capture" (list "parked" 1) "1")
+      (list "parked-drained" (list "parked" 2) "0")
+      (list "parked-drainfails" (list "parked" 3) "1")
+      (list "graph-closed" (list "graph" 0) "1")
+      (list "graph-wrap" (list "graph" 1) "0")
+      (list "graph-null-8b" (list "graph" 2) "nil")
+      (list "graph-null-small" (list "graph" 3) "nil")
+      (list "graph-null-entry" (list "graph" 4) "nil")
+      (list "graph-null-short" (list "graph" 5) "nil")
+      (list "graph-zero-ok" (list "graph" 6) "ok")
+      (list "retarget-wrap" (list "graph" 7) "nil")
+      (list "graph-nil5-12" (list "graph" 8) "nil")
+      (list "graph-nil5-16" (list "graph" 9) "nil")
+      (list "graph-5nil-12" (list "graph" 10) "nil")
+      (list "graph-5nil-16" (list "graph" 11) "nil")
+      (list "graph-short5-12" (list "graph" 12) "nil")
+      (list "graph-short5-16" (list "graph" 13) "nil")
+      (list "graph-55-16" (list "graph" 14) "bad")
+      (list "graph-5x-16" (list "graph" 15) "nil")
+      (list "graph-567-16" (list "graph" 16) "bad")
+      (list "poison-sync" (list "poison" 0) "ERR_SESSION_POISONED")
+      (list "capture-set" (list "capture" 0) "ERR_INVALID_ARG")
+      (list "capture-async" (list "capture" 1) "ERR_INVALID_ARG")
+      (list "capture-sync" (list "capture" 2) "ERR_INVALID_ARG"))))
