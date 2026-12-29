@@ -87,7 +87,7 @@
 
   ;; Start of the C functions that each header declares.
   (def- engine-prefixes () -> (list str)
-    '("am_app_" "am_rt_" "am_ios_host_" "calloc" "malloc" "free" "memcpy" "getenv" "setenv" "sched_yield"))
+    '("am_app_" "am_rt_" "am_ios_host_" "calloc" "malloc" "free" "memcpy" "sched_yield"))
   (def- node-prefixes () -> (list str)
     '("napi_get_" "napi_create_" "napi_throw_" "napi_is_" "napi_typeof" "napi_set_" "napi_call_" "napi_define_"))
   (def- uv-prefixes () -> (list str) '("uv_"))
@@ -282,14 +282,20 @@
           ((sh/file-p (cat (car dirs) "/../" file)) (cat (car dirs) "/.."))
           (t (find-header file (cdr dirs)))))
 
-  ;; Where node_api.h and uv.h are, as (node uv), each nil when it is not installed. NODE_INCLUDE_DIR names Node's directory.
-  (def header-dirs ((node str)) -> (vec (? str)) (!exec !fs-ro)
-    (let* ((custom (sh/getenv "NODE_INCLUDE_DIR"))
+  ;; Where node_api.h and uv.h are, as (node uv), each nil when it is not installed. NODE_INCLUDE_DIR names Node's directory;
+  ;; an explicit directory without the headers is an error, never a fall-back to another folder.
+  (def header-dirs ((node str)) -> (vec (? str)) (!exec !fs-ro !io)
+    (let* ((custom (or (sh/getenv "NODE_INCLUDE_DIR") ""))
            (r (sh/exec-cmd (list node "-p" "process.config.variables.node_prefix || ''") nil))
-           (dirs (if (null custom)
+           (dirs (if (equal custom "")
                    (list (cat (s/trim (at r 1)) "/include/node") "/usr/include/node" "/usr/local/include/node")
-                   (list custom))))
-      (vec (find-header "node_api.h" dirs) (find-header "uv.h" dirs))))
+                   (list custom)))
+           (found (vec (find-header "node_api.h" dirs) (find-header "uv.h" dirs))))
+      (if (and (not (equal custom "")) (or (null (at found 0)) (null (at found 1))))
+        (print-err (cat "[FAIL] addon ABI: NODE_INCLUDE_DIR=" custom " must hold node_api.h and uv.h (node_api.h "
+                      (if (null (at found 0)) "missing" "found") ", uv.h " (if (null (at found 1)) "missing" "found") ")"))
+        nil)
+      found))
 
   ;; Report the result of one header.
   (def- say-header ((diag bool) (dir (? str)) (what str)) -> bool !io
@@ -303,7 +309,10 @@
   ;; them. `work` is a scratch directory. Prints what it checked and what no header declares, when `diag` is set.
   (def check-abi ((diag bool) (cc str) (alien str) (target str) (src str) (work str) (dirs (vec (? str)))) -> bool (!io !exec !fs-ro)
     (let ((lines (extern-lines (source-lines src (cons "napi_faults_s" (sources)) nil) nil)) (nd (at dirs 0)) (ud (at dirs 1)))
-      (and (engine-ok diag cc alien target src work lines)
+      (and (if (and (not (equal (or (sh/getenv "NODE_INCLUDE_DIR") "") "")) (or (null nd) (null ud)))
+             (wrong diag (cat "NODE_INCLUDE_DIR=" (or (sh/getenv "NODE_INCLUDE_DIR") "") " must hold node_api.h and uv.h, not a fall-back folder"))
+             t)
+           (engine-ok diag cc alien target src work lines)
            (or (null nd) (node-ok diag cc src nd lines))
            (say-header diag nd "node_api.h")
            (or (null ud) (uv-ok diag cc src ud lines))

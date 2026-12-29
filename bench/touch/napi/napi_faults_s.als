@@ -5,14 +5,14 @@
 ;;; napi_callback_info, napi_value, AmApp, AmIosHost and the mock UIKit. A sign test on one of them, or a use of one, fails. The
 ;;; handles are numbers here, because this file never follows one.
 ;;;
-;;; The environment variable NAPI_FAULT selects a fault: digits k fail the k-th counted call, m with digits k fails the k-th
+;;; The script selects a fault through the standin function below: digits k fail the k-th counted call, m with digits k fails the k-th
 ;;; allocation, n makes every handle NULL, r makes each patch ask for a reset, whatever its result, and w puts registration off:
-;;; the module is then a function that registers the addon, in which making the thread-local key takes a while. Unset, it restarts the count. NAPI_HIT tells that a fault happened,
-;;; and NAPI_LIVE is the number of live apps, of live blocks, and of live hosts and mocks, in three letters from A on.
-;;; NAPI_KEYS is the number of keys asked for, in one letter. A key that is used before any was made counts as 24.
+;;; the module is then a function that registers the addon, in which making the thread-local key takes a while. No fault selected restarts the count.
+;;; The selection, whether a fault happened, and the live counts all live in the statics here, never in the process environment:
+;;; Writing the process environment is not safe while threads run, and Node, libuv and the script itself all read and write it without any lock.
+;;; The live counts are the number of live apps, of live blocks, and of live hosts and mocks, in three letters from A on.
+;;; The key count is the number of keys asked for, in one letter. A key that is used before any was made counts as 24.
 
-(extern-c getenv ((name (ptr u8))) -> c-ptr "getenv")
-(extern-c setenv ((name (ptr u8)) (value (ptr u8)) (over i32)) -> i32 "setenv")
 (static-i64 calls 0 :atomic)
 (static-i64 allocs 0 :atomic)
 (static-i64 apps 0 :atomic)
@@ -20,11 +20,11 @@
 (static-i64 hosts 0 :atomic)
 (static-i64 keys 0 :atomic)
 (static-i64 made 0 :atomic)
-(const-cstr fault-name "NAPI_FAULT")
-(const-cstr hit-name "NAPI_HIT")
-(const-cstr live-name "NAPI_LIVE")
-(const-cstr keys-name "NAPI_KEYS")
-(const-cstr one "1")
+(static-i64 hit-flag 0 :atomic)
+;; The selected fault: its first letter (0 for none) and its number.
+(static-i64 fault-kind 0 :atomic)
+(static-i64 fault-num 0 :atomic)
+
 
 ;; The decimal number at `p`, up to its NUL.
 (def- number ((p (ptr u8)) (i i64)) -> i64
@@ -36,7 +36,7 @@
 
 ;; Report that the selected fault happened.
 (def- hit () -> i64
-  (setenv hit-name one 1)
+  (static-atomic-store! hit-flag 1)
   (return 1))
 
 ;; Count one more call or allocation, and start both counts again. Each is a leaf, so that no caller keeps the address of a
@@ -50,37 +50,25 @@
 
 ;; Count a call; 1 when it is the one to fail.
 (def- failing () -> i64
-  (let ((v c-ptr (getenv fault-name)))
-    (if (ptr-null? v)
-      (return (call-leaf restart)))
-    (let ((p (ptr u8) (ptr-cast v (ptr u8))))
-      (if (> (ptr-load-u8 p 0) 57) (return 0))
-      (if (= (call-leaf next-call) (call-leaf number p 0)) (return (call-leaf hit)))
-      (return 0))))
+  (let ((kind i64 (static-atomic-load fault-kind)))
+    (if (= kind 0) (return (call-leaf restart)))
+    (if (> kind 57) (return 0))
+    (if (= (call-leaf next-call) (static-atomic-load fault-num)) (return (call-leaf hit)))
+    (return 0)))
 
 ;; The same for allocations.
 (def- failing-alloc () -> i64
-  (let ((v c-ptr (getenv fault-name)))
-    (if (ptr-null? v) (return 0))
-    (let ((p (ptr u8) (ptr-cast v (ptr u8))))
-      (if (!= (ptr-load-u8 p 0) 109) (return 0))
-      (if (= (call-leaf next-alloc) (call-leaf number p 1)) (return (call-leaf hit)))
-      (return 0))))
-
-;; 1 when NAPI_FAULT starts with the letter `c`.
-(def- selected ((c i64)) -> i64
-  (let ((v c-ptr (getenv fault-name)))
-    (if (ptr-null? v) (return 0))
-    (return (if (= (ptr-load-u8 (ptr-cast v (ptr u8)) 0) c) 1 0))))
-
-;; Publish the live counts.
-(def- report-live () -> i64
-  (local-buf text 4)
-  (put! text 0 (bit-and (+ 65 (static-atomic-load apps)) 255))
-  (put! text 1 (bit-and (+ 65 (static-atomic-load blocks)) 255))
-  (put! text 2 (bit-and (+ 65 (static-atomic-load hosts)) 255))
-  (setenv live-name text 1)
+  (if (!= (static-atomic-load fault-kind) 109) (return 0))
+  (if (= (call-leaf next-alloc) (static-atomic-load fault-num)) (return (call-leaf hit)))
   (return 0))
+
+;; 1 when the selected fault starts with the letter `c`.
+(def- selected ((c i64)) -> i64
+  (let ((kind i64 (static-atomic-load fault-kind)))
+    (return (if (= (- kind c) 0) 1 0))))
+
+;; The live counts stay in the statics; the script reads them through standin.
+(def- report-live () -> i64 (return 0))
 
 ;; Change one of the live counts by `n` and publish it.
 (def- count-apps ((n i64)) -> i64
@@ -93,11 +81,7 @@
 (def- count-made () -> i64 (return (static-atomic-xadd! made 1)))
 (def- none-made () -> i64 (return (if (= (static-atomic-load made) 0) 1 0)))
 (def- keys-now () -> i64 (return (static-atomic-load keys)))
-(def- report-keys () -> i64
-  (local-buf text 2)
-  (put! text 0 (bit-and (+ 65 (call-leaf keys-now)) 255))
-  (setenv keys-name text 1)
-  (return 0))
+(def- report-keys () -> i64 (return 0))
 (def- count-hosts ((n i64)) -> i64
   (static-atomic-xadd! hosts n)
   (return (call-leaf report-live)))
@@ -235,6 +219,62 @@
   (return (call-leaf tag-slot o (real-call (call-leaf untag env) (call-leaf untag recv) (call-leaf untag f) n args o))))
 
 (extern-c real-define ((env u64) (exports u64) (n u64) (props (ptr u8))) -> i32 "napi_define_properties")
+(extern-c real-get-str ((env u64) (v u64) (buf (ptr u8 mut)) (n u64) (result (ptr u64 mut))) -> i32 "napi_get_value_string_utf8")
+(const-cstr standin-name "standin")
+
+;; The script's one door to the stand-in, reached as A.standin. It reads or sets the fault selection and the results:
+;; hit and clear for whether a fault happened, live and keys for the counts as letters, keys0 to restart the key count,
+;; and fault:<text> to select a fault, which the script sets before any thread starts and clears after they end.
+(def- standin-cb ((env u64) (info u64)) -> u64
+  (local-buf argc 8)
+  (local-buf argv 8)
+  (local-buf text 64)
+  (local-buf len 8)
+  (local-buf out 8)
+  (put-u64! argc 0 1)
+  (real-info env info argc argv 0 0)
+  (if (= (load-u64 argc 0) 0)
+    (progn (real-undefined env out) (return (load-u64 out 0))))
+  (real-get-str env (load-u64 argv 0) text 64 len)
+  (let ((c0 i64 (at text 0)))
+    (if (= c0 104) (progn (real-make-i32 env (static-atomic-load hit-flag) out) (return (load-u64 out 0))))
+    (if (= c0 99) (progn (static-atomic-store! hit-flag 0) (real-make-i32 env 0 out) (return (load-u64 out 0))))
+    (if (= c0 108)
+      (progn (put! text 0 (bit-and (+ 65 (static-atomic-load apps)) 255))
+             (put! text 1 (bit-and (+ 65 (static-atomic-load blocks)) 255))
+             (put! text 2 (bit-and (+ 65 (static-atomic-load hosts)) 255))
+             (real-name env text 3 out) (return (load-u64 out 0))))
+    (if (= c0 107)
+      (progn (if (= (at text 4) 48)
+               (progn (static-atomic-store! keys 0)))
+             (put! text 0 (bit-and (+ 65 (static-atomic-load keys)) 255))
+             (real-name env text 1 out) (return (load-u64 out 0))))
+    (if (= c0 102)
+      (progn (if (= (at text 5) 58)
+               (progn (static-atomic-store! fault-kind (at text 6))
+                      (let ((n i64 0) (i i64 6))
+                        ;; The digits start after the kind letter, unless the kind is itself a digit.
+                        (if (or (< (at text 6) 48) (> (at text 6) 57)) (set! i 7))
+                        (while (and (<= (at text i) 57) (>= (at text i) 48))
+                          (set! n (+ (* n 10) (- (at text i) 48)))
+                          (set! i (+ i 1)))
+                        (static-atomic-store! fault-num n)))
+               (progn (static-atomic-store! fault-kind 0) (static-atomic-store! fault-num 0)))
+             (real-make-i32 env 0 out) (return (load-u64 out 0))))
+    (real-undefined env out) (return (load-u64 out 0))))
+
+;; Put standin on the test addon's exports with real napi_define_properties and attribute napi_default (0), which is not
+;; enumerable, so Object.keys and the count of exports do not see it, while A.standin still reaches it.
+(def- add-standin ((env u64) (exports u64)) -> i64
+  (local-buf name 8)
+  (local-buf fun 8)
+  (local-buf d 64)
+  (real-name (call-leaf untag env) standin-name 7 name)
+  (real-function (call-leaf untag env) 0 0 (leaf-addr standin-cb) 0 fun)
+  (put-u64! d 8 (load-u64 name 0))
+  (put-u64! d 40 (load-u64 fun 0))
+  (return (real-define (call-leaf untag env) (call-leaf untag exports) 1 d)))
+
 (def fault_napi_define_properties ((env u64) (exports u64) (n u64) (from (ptr u64))) -> i32
   (if (or (= (call-leaf failing) 1) (!= n 1)) (return 9))
   (local-buf d 64)
@@ -246,7 +286,9 @@
   (put-u64! d 40 (call-leaf untag (ptr-load-u64 from 5)))
   (put-u64! d 48 (ptr-load-u64 from 6))
   (put-u64! d 56 (ptr-load-u64 from 7))
-  (return (real-define (call-leaf untag env) (call-leaf untag exports) n d)))
+  (let ((rc i64 (real-define (call-leaf untag env) (call-leaf untag exports) n d)))
+    (if (= rc 0) (call-leaf add-standin env exports))
+    (return rc)))
 
 ;; Node must see no tag, and the addon none without one, so each method runs behind this one, which finds it in the function's
 ;; data word.
@@ -285,11 +327,38 @@
 
 ;; Registration. Node loads addons under a lock, so only a function called later can register one in several threads at once.
 (extern-c real-attach ((env u64) (exports u64)) -> u64 "am_napi_attach")
+(extern-c open ((name (ptr u8)) (flags i32)) -> i32 "open")
+(extern-c read ((fd i32) (buf (ptr u8 mut)) (n u64)) -> i64 "read")
+(extern-c close ((fd i32)) -> i32 "close")
+
+;; A copy or a worker shares no statics with the script, so the script leaves the fault it wants in a file and registration
+;; reads it once, before choosing.
+(def- sync-sel () -> i64
+  (local-buf name 16)
+  (local-buf text 16)
+  (put! name 0 110) (put! name 1 97) (put! name 2 112) (put! name 3 105) (put! name 4 45)
+  (put! name 5 102) (put! name 6 97) (put! name 7 117) (put! name 8 108) (put! name 9 116)
+  (put! name 10 45) (put! name 11 115) (put! name 12 101) (put! name 13 108)
+  (let ((fd i64 (open name 0)))
+    (if (< fd 0) (return 0))
+    (let ((got i64 (read fd text 16)))
+      (close fd)
+      (if (= got 0) (return 0))
+      (static-atomic-store! fault-kind (at text 0))
+      (let ((n i64 0) (i i64 1))
+        (if (and (>= (at text 0) 48) (<= (at text 0) 57)) (set! i 0))
+        (while (and (< i got) (<= (at text i) 57) (>= (at text i) 48))
+          (set! n (+ (* n 10) (- (at text i) 48)))
+          (set! i (+ i 1)))
+        (static-atomic-store! fault-num n))
+      (return 1))))
+
 (def- attach-later ((env u64) (info u64)) -> u64
   (let ((exports u64 0))
     (real-object env (slot-addr exports))
     (return (call-leaf untag (real-attach (call-leaf tag env) (call-leaf tag exports))))))
 (def fault_am_napi_attach ((env u64) (exports u64)) -> u64
+  (call-leaf sync-sel)
   (if (= (call-leaf selected 119) 0) (return (call-leaf untag (real-attach (call-leaf tag env) (call-leaf tag exports)))))
   (let ((later u64 0))
     (real-function env 0 0 (leaf-addr attach-later) 0 (slot-addr later))
