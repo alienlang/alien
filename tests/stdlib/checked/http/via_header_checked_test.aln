@@ -1,0 +1,445 @@
+;;; RFC 9110 section 7.6.3 Via codec: exact vectors, exhaustive byte, port, octet, IPv6 and
+;;; name-length sweeps, O(1) refusals, 5000-hop constant-stack stress and one allocation
+;;; probe for each zero-allocation export. Zero capabilities.
+(import via_header_checked :as v)
+
+;; Fail with the assertion name and both values.
+(def- eqn ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "FAIL " name " got=" (str got) " want=" (str want)))))
+;; Fail with the assertion name.
+(def- yes ((name str) (ok bool)) -> i64 (if ok 0 (error (cat "FAIL " name))))
+;; Copy s[i..) into b at p.
+(def- fill ((s str) (i i64) (b !u8-vec) (p i64)) -> !u8-vec
+  (if (fx= i (len s)) b (fill s (fx+ i 1) (u8-vec-set b (fx+ p i) (byte s i)) p)))
+;; s at offset p with the non-NUL sentinel g on both sides, or with nothing after it if g is 0.
+(def- framed ((s str) (p i64) (g i64)) -> u8-vec
+  (fill s 0 (u8-vec-make (fx+ (fx+ p (len s)) (if (fx= g 0) 0 3)) g) p))
+;; s as an exact vector.
+(def- exact ((s str)) -> u8-vec (fill s 0 (u8-vec-make (len s) 0) 0))
+;; Repeat s n times.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (fx= n 0) acc (rep s (fx- n 1) (cat acc s))))
+;; Every slot in i..n holds want.
+(def- slots ((name str) (m &i64-vec) (i i64) (n i64) (want i64)) -> i64
+  (if (fx>= i n) 0 (progn (eqn name (i64-vec-ref m i) want) (slots name m (fx+ i 1) n want))))
+;; Every byte in i..n holds want.
+(def- canary ((name str) (b &u8-vec) (i i64) (n i64) (want i64)) -> i64
+  (if (fx>= i n) 0 (progn (eqn name (u8-vec-ref b i) want) (canary name b (fx+ i 1) n want))))
+;; b[p..) starts with s.
+(def- same ((name str) (b &u8-vec) (p i64) (s str) (i i64)) -> i64
+  (if (fx= i (len s)) 0
+    (progn (eqn (cat name " byte " (str i) " of " s) (u8-vec-ref b (fx+ p i)) (byte s i)) (same name b p s (fx+ i 1)))))
+
+;; Walk hops until rc is not 0. Checks the final rc and next position, returns the count.
+(def- walk ((name str) (b &u8-vec) (pos i64) (end i64) (f i64) (md i64) (rc i64) (off i64)
+            (n i64) (o !i64-vec)) -> i64
+  (let (((h !i64-vec) (v/via-next-hop-into b pos end f md o)))
+    (if (fx= (i64-vec-ref h 9) 0) (walk name b (i64-vec-ref h 8) end f md rc off (fx+ n 1) h)
+      (progn (eqn (cat name " walk rc") (i64-vec-ref h 9) rc) (eqn (cat name " walk off") (i64-vec-ref h 8) off)
+        (slots (cat name " walk tail") h 10 12 77)
+        (eqn "walk cleared" (fx+ (fx+ (fx+ (i64-vec-ref h 0) (i64-vec-ref h 2)) (i64-vec-ref h 4)) (i64-vec-ref h 6)) -4)
+        (eqn "walk lengths" (fxor (fxor (i64-vec-ref h 1) (i64-vec-ref h 3)) (fxor (i64-vec-ref h 5) (i64-vec-ref h 7))) 0)
+        n))))
+
+;; One refusal at offset p between g sentinels, through every entry point that can see it.
+(def- bad-at ((s str) (p i64) (g i64) (f i64) (ml i64) (mh i64) (md i64) (rc i64) (off i64)) -> i64
+  (let* ((b (framed s p g)) (e (fx+ p (len s))) (at (if (fx< off 0) -1 (fx+ p off)))
+         ((m !i64-vec) (v/via-validate-into b p e f ml mh md (i64-vec-make 14 77))))
+    (progn (eqn (cat "rc of " s) (v/via-meta-rc m) rc) (eqn (cat "offset of " s) (v/via-meta-err-off m) at)
+      (eqn "raw offset" (i64-vec-ref m 1) at) (slots "error counts" m 2 9 0) (eqn "error first off" (i64-vec-ref m 9) -1) (slots "error rest" m 10 12 0)
+      (slots "meta tail" m 12 14 77)
+      (eqn "check" (v/via-check b p e f ml mh md) rc)
+      (eqn "size" (v/via-canonical-size b p e f ml mh md) rc)
+      (eqn "strip size" (v/via-strip-comments-size b p e f ml mh md) rc)
+      (eqn "contains" (v/via-contains-by-check b p e f ml mh md (exact "no-such-name") 0 12) rc)
+      (eqn "emit check" (v/via-emit-canonical-check b p e f ml mh md 9 9 0) rc)
+      (eqn "strip check" (v/via-emit-strip-comments-check b p e f ml mh md 9 9 0) rc)
+      (canary "emit untouched" (v/via-emit-canonical-into b p e f ml mh md 9 (u8-vec-make 9 170) 0) 0 9 170)
+      (canary "strip untouched" (v/via-emit-strip-comments-into b p e f ml mh md 9 (u8-vec-make 9 170) 0) 0 9 170)
+      (if (fx< rc -3) (walk s b p e f md rc at 0 (i64-vec-make 12 77)) 0) 0)))
+;; The refusal at start 0 and 3 before each sentinel that could extend or close the input.
+(def- bad-each ((s str) (f i64) (mh i64) (md i64) (rc i64) (off i64) (gs (list i64))) -> i64
+  (if (null gs) 0
+    (progn (bad-at s 0 (car gs) f 999 mh md rc off) (bad-at s 3 (car gs) f 999 mh md rc off) (bad-each s f mh md rc off (cdr gs)))))
+;; The refusal at the end of the buffer and before nine sentinels.
+(def- bad ((s str) (f i64) (mh i64) (md i64) (rc i64) (off i64)) -> i64
+  (bad-each s f mh md rc off (list 0 255 49 41 44 58 91 47 40 32)))
+;; Common refusal with room for every hop and the default nesting.
+(def- no ((s str) (f i64) (rc i64) (off i64)) -> i64 (bad s f 99 8 rc off))
+
+;; Emit into a window with one spare byte on each side, then check exact fit and refusals.
+(def- emits ((b &u8-vec) (p i64) (e i64) (f i64) (strip bool) (want str)) -> i64
+  (let* ((n (len want))
+         (size (if strip (v/via-strip-comments-size b p e f 999 99 16) (v/via-canonical-size b p e f 999 99 16)))
+         ((d !u8-vec) (if strip (v/via-emit-strip-comments-into b p e f 999 99 16 n (u8-vec-make (fx+ n 2) 170) 1)
+                        (v/via-emit-canonical-into b p e f 999 99 16 n (u8-vec-make (fx+ n 2) 170) 1)))
+         ((x !u8-vec) (if strip (v/via-emit-strip-comments-into b p e f 999 99 16 n (u8-vec-make n 170) 0)
+                        (v/via-emit-canonical-into b p e f 999 99 16 n (u8-vec-make n 170) 0)))
+         ((r !u8-vec) (if strip (v/via-emit-strip-comments-into b p e f 999 99 16 n (u8-vec-make n 170) 1)
+                        (v/via-emit-canonical-into b p e f 999 99 16 n (u8-vec-make n 170) 1)))
+         ((w !u8-vec) (if strip (v/via-emit-strip-comments-into b p e f 999 99 16 (fx+ n 1) (u8-vec-make (fx+ n 1) 170) 0)
+                        (v/via-emit-canonical-into b p e f 999 99 16 (fx+ n 1) (u8-vec-make (fx+ n 1) 170) 0))))
+    (progn (eqn (cat "size of " want) size n)
+      (eqn "check of size" (if strip (v/via-emit-strip-comments-check b p e f 999 99 16 n n 0) (v/via-emit-canonical-check b p e f 999 99 16 n n 0)) n)
+      (eqn "left canary" (u8-vec-ref d 0) 170) (eqn "right canary" (u8-vec-ref d (fx+ n 1)) 170)
+      (same "emit" d 1 want 0) (same "exact fit" x 0 want 0)
+      (if (fx= n 0) 0 (progn (canary "room - 1" r 0 n 170) (canary "wrong size" w 0 (fx+ n 1) 170))))))
+;; One accepted value: all twelve slots, both canonical forms, iteration, and the canonical
+;; form is a fixed point with the same counts.
+(def- good-at ((s str) (p i64) (g i64) (f i64) (hc i64) (cc i64) (dm i64) (pc i64) (v6 i64) (pt i64)
+               (fo i64) (fl i64) (seen i64) (canon str) (bare str)) -> i64
+  (let* ((b (framed s p g)) (e (fx+ p (len s))) (n (len canon))
+         ((m !i64-vec) (v/via-validate-into b p e f (len s) hc dm (i64-vec-make 14 77)))
+         ((c !i64-vec) (v/via-validate-into (framed canon 2 g) 2 (fx+ 2 n) f n hc dm (v/via-meta-new))))
+    (progn (eqn (cat "rc of " s) (v/via-meta-rc m) 0) (eqn "err off" (i64-vec-ref m 1) -1)
+      (eqn (cat "hops of " s) (v/via-meta-hop-count m) hc) (eqn "comments" (v/via-meta-comment-count m) cc)
+      (eqn "depth" (v/via-meta-max-comment-depth m) dm) (eqn "named" (v/via-meta-named-proto-count m) pc)
+      (eqn "ipv6" (v/via-meta-ipv6-hop-count m) v6) (eqn "ports" (v/via-meta-port-hop-count m) pt)
+      (eqn "canon len" (v/via-meta-canon-len m) n)
+      (eqn "first off" (v/via-meta-first-by-off m) (if (fx< fo 0) -1 (fx+ p fo)))
+      (eqn "first len" (v/via-meta-first-by-len m) fl) (eqn (cat "seen of " s) (v/via-meta-flags-seen m) seen)
+      (slots "meta tail" m 12 14 77)
+      (eqn "check" (v/via-check b p e f (len s) hc dm) 0)
+      (eqn "absent" (v/via-contains-by-check b p e f 999 99 16 (exact "no-such-name") 0 12) 0)
+      (emits b p e f nil canon) (emits b p e f t bare)
+      (eqn "iterated hops" (walk s b p e f dm 1 (fx+ e 1) 0 (i64-vec-make 12 77)) hc)
+      (eqn (cat "canonical rc of " s) (v/via-meta-rc c) (if (and (fx= hc 0) (fx= (fxand f 1) 0)) -4 0))
+      (eqn "canonical size" (v/via-meta-canon-len c) n) (eqn "canonical comments" (v/via-meta-comment-count c) cc)
+      (eqn "canonical seen" (v/via-meta-flags-seen c) (if (fx= hc 0) 1 (fxand seen 14))))))
+;; The accepted value before each sentinel that could extend it, at several starts.
+(def- good ((s str) (f i64) (hc i64) (cc i64) (dm i64) (pc i64) (v6 i64) (pt i64)
+            (fo i64) (fl i64) (seen i64) (canon str) (bare str)) -> i64
+  (progn (good-at s 0 0 f hc cc dm pc v6 pt fo fl seen canon bare) (good-at s 0 255 f hc cc dm pc v6 pt fo fl seen canon bare)
+    (good-at s 3 49 f hc cc dm pc v6 pt fo fl seen canon bare) (good-at s 1 58 f hc cc dm pc v6 pt fo fl seen canon bare)
+    (good-at s 5 40 f hc cc dm pc v6 pt fo fl seen canon bare) (good-at s 2 44 f hc cc dm pc v6 pt fo fl seen canon bare)
+    (good-at s 1 47 f hc cc dm pc v6 pt fo fl seen canon bare) (good-at s 4 32 f hc cc dm pc v6 pt fo fl seen canon bare)))
+;; One hop "1 by" that must pass with FLAG-STRICT-HOST-BY.
+(def- host ((by str) (v6 i64) (pt i64)) -> i64
+  (let ((s (cat "1 " by))) (good s 8 1 0 0 0 v6 pt 2 (len by) 4 s s)))
+
+;; Accepted grammar, policy and projection vectors.
+(def- accepted () -> i64
+  (let ((spec "1.0 fred, 1.1 p.example.net (Apache/2.4), HTTP/2.0 [::1]:8080"))
+    (progn
+      (good spec 0 3 1 1 1 1 1 4 4 6 spec "1.0 fred, 1.1 p.example.net, HTTP/2.0 [::1]:8080")
+      (good "\t 1.1 \t a ,\t1.1  b\t(x) , 2 c \t" 0 3 1 1 0 0 0 8 1 6 "1.1 a, 1.1 b (x), 2 c" "1.1 a, 1.1 b, 2 c")
+      (good "1 a,2 b" 0 2 0 0 0 0 0 2 1 4 "1 a, 2 b" "1 a, 2 b")
+      (good "1 a (((x)y)(z)), 1 b" 1 2 1 3 0 0 0 2 1 6 "1 a (((x)y)(z)), 1 b" "1 a, 1 b") (good ",1 a" 1 1 0 0 0 0 0 3 1 5 "1 a" "1 a")
+      (good "!1 a,+2 b" 1 2 0 0 0 0 0 3 1 4 "!1 a, +2 b" "!1 a, +2 b") (good "H/3 a" 15 1 0 0 1 0 0 4 1 0 "H/3 a" "H/3 a")
+      (good "WS/13 fred" 4 1 0 0 1 0 0 6 4 0 "WS/13 fred" "WS/13 fred")
+      (good "HTTP/3 a:1 ()" 12 1 1 1 1 0 1 7 3 2 "HTTP/3 a:1 ()" "HTTP/3 a:1")
+      (good "1 a (b(c)d(e(f)))" 0 1 1 3 0 0 0 2 1 6 "1 a (b(c)d(e(f)))" "1 a")
+      (good "1 a (a (b \\(c\\)) d)" 0 1 1 2 0 0 0 2 1 6 "1 a (a (b \\(c\\)) d)" "1 a")
+      (good "1 a (x, 2 b \\\\), 2 b (((((((())))))))" 0 2 2 8 0 0 0 2 1 6
+        "1 a (x, 2 b \\\\), 2 b (((((((())))))))" "1 a, 2 b")
+      (good (cat "1 a " (rep "(" 16 "") (rep ")" 16 "")) 0 1 1 16 0 0 0 2 1 6 (cat "1 a " (rep "(" 16 "") (rep ")" 16 "")) "1 a")
+      (good ", ,\t1 a,, ,2 _x ,\t," 1 2 0 0 0 0 0 6 1 13 "1 a, 2 _x" "1 a, 2 _x")
+      (good "" 1 0 0 0 0 0 0 -1 0 1 "" "") (good " \t" 1 0 0 0 0 0 0 -1 0 1 "" "") (good " , \t," 1 0 0 0 0 0 0 -1 0 1 "" "")
+      (good "1 a," 1 1 0 0 0 0 0 2 1 5 "1 a" "1 a")
+      (good "1 my_proxy!, 1 1234" 0 2 0 0 0 0 0 2 9 12 "1 my_proxy!, 1 1234" "1 my_proxy!, 1 1234")
+      (good "1 -a, 1 a-, 1 a., 1 .a, 1 1.2.3" 0 5 0 0 0 0 0 2 2 12 "1 -a, 1 a-, 1 a., 1 .a, 1 1.2.3" "1 -a, 1 a-, 1 a., 1 .a, 1 1.2.3")
+      (good "1 [::]:1,1 [1::],1 a:65535" 8 3 0 0 0 2 2 2 6 4 "1 [::]:1, 1 [1::], 1 a:65535" "1 [::]:1, 1 [1::], 1 a:65535")
+      (host "a" 0 0) (host "p.example.net" 0 0) (host "p.example.net:80" 0 1) (host "192.0.2.1" 0 0) (host "192.0.2.1:9" 0 1)
+      (host "255.249.199.0" 0 0) (host "999.example" 0 0) (host "1.2.3.4.5a" 0 0) (host "01.x" 0 0) (host "a-b.c--d" 0 0)
+      (host "1.2.3.4.example" 0 0) (host "a.1a" 0 0) (host (cat "a" (rep "0" 40 "")) 0 0) (host (cat (rep "9" 40 "") ".x") 0 0) (host "1a.b1:1" 0 1)
+      (host "[::1]:8080" 1 1) (host "[::ffff:192.0.2.1]" 1 0) (host "[1:2:3:4:5:6:7::]" 1 0) (host "[::2:3:4:5:6:7:8]" 1 0)
+      (host "[1:2:3:4:5:6:7:8]" 1 0) (host "[1:2:3:4:5:6:192.0.2.1]" 1 0) (host "[2001:DB8::aF09]:443" 1 1)
+      (host "[1::3:4:5:6:1.2.3.4]" 1 0) (host "[::1.2.3.4]" 1 0) (host "[1:2:3:4:5::1.2.3.4]" 1 0) (host "[abcd:ef01::]" 1 0) 0)))
+
+;; Refusals: every validator code, exact first offset, and precedence at one byte.
+(def- refused () -> i64
+  (progn
+    (bad "1 a, 1 b" 0 1 8 -3 5) (bad "1 a" 0 0 8 -3 0) (bad "1 a, @" 0 1 8 -3 5) (bad ", 1 a,,1 b" 1 1 8 -3 7) (bad "1 a, ," 0 1 8 -4 5)
+    (no "" 0 -4 0) (no " \t" 0 -4 2) (no "," 0 -4 0) (no "1 a," 0 -4 4) (no "1 a, " 0 -4 5) (no "1 a,,1 b" 0 -4 4) (no " ,1 a" 0 -4 1)
+    (no "@" 0 -5 0) (no "/1 a" 0 -5 0) (no "HTTP/ a" 0 -5 5) (no "HTTP/" 0 -5 5) (no "HTTP//1 a" 0 -5 5) (no "(x)" 0 -5 0) (no "1 a, )" 0 -5 5)
+    (no "HTTP/, a" 0 -5 5) (no "/1 a" 4 -5 0) (no "HTTP/ a" 4 -5 5)
+    (no "1.1 a" 4 -6 3) (no "1.1" 4 -6 3) (no "1.1@" 4 -6 3) (no "H/1 a, 1.1 b" 4 -6 10)
+    (no "1.1" 0 -7 3) (no "1.1,1 a" 0 -7 3) (no "1.1;a" 0 -7 3) (no "a/b/c x" 0 -7 3) (no "1(x) a" 0 -7 1)
+    (no "1 a(x)" 0 -7 3) (no "1 a b" 0 -7 4) (no "1 a )" 0 -7 4) (no "1 a)" 0 -7 3) (no "1 a;" 0 -7 3) (no "1 a (x) (y)" 0 -7 8)
+    (no "1 a (x)y" 0 -7 7) (no "1 a (x))" 0 -7 7) (no "1 a:80x" 0 -7 6) (no "1 a:80(x)" 0 -7 6) (no "1 a:80:1" 0 -7 6) (no "1 [::]a" 0 -7 6)
+    (no "1 a(x)" 2 -7 3) (no "1 a b" 2 -7 4)
+    (no "1 " 0 -8 2) (no "1 ," 0 -8 2) (no "1 (x)" 0 -8 2) (no "1 :80" 0 -8 2) (no "1 \"a\"" 0 -8 2) (no "1  /" 0 -8 3)
+    (no "1 _a" 8 -8 2) (no "1 a_b" 8 -8 3) (no "1 a_b_c" 8 -8 3) (no "1 -a" 8 -8 2) (no "1 a-" 8 -8 4) (no "1 a-.b" 8 -8 4) (no "1 a..b" 8 -8 4)
+    (no "1 .a" 8 -8 2) (no "1 a." 8 -8 4) (no "1 a.-b" 8 -8 4) (no "1 123" 8 -8 5) (no "1 1.2.3" 8 -8 7) (no "1 1.2.3." 8 -8 8) (no "1 a.0" 8 -8 5) (no "1 0" 8 -8 3) (no "1 a.1.2.3.4.5" 8 -8 13) (no "1 0.0.0.2305843009213693953" 8 -8 27) (no "1 0.0.0.18446744073709551617" 8 -8 28) (no "1 _a;" 0 -7 4) (no "1 1.2.3.4.5" 8 -8 11)
+    (no "1 1.2.3.256" 8 -8 11) (no "1 256.2.3.4" 8 -8 11) (no "1 1.02.3.4" 8 -8 10) (no "1 1.2.3.04" 8 -8 10) (no "1 a.2.3.4" 8 -8 9)
+    (no "1 1.2.3.4." 8 -8 10) (no "1 a.b.c.d.1" 8 -8 11) (no "1 1a.2.3.4" 8 -8 10) (no "1 1.2.a3.4" 8 -8 10) (no "1 a.1.2.3.4" 8 -8 11)
+    (no "1 a_b:80" 0 -8 3) (no "1 1234:80" 0 -8 6) (no "1 a.:80" 0 -8 4) (no "1 a-:80" 0 -8 4) (no "1 a_:x" 0 -8 3)
+    (no "1 [::1:2:3:4:5:6:7:8]" 0 -9 18) (no "1 [1:2:3:4:5:6:7:8:9]" 0 -9 18) (no "1 [1:2:3:4:5:6:7]" 0 -9 16) (no "1 []" 0 -9 3) (no "1 [" 0 -9 3)
+    (no "1 [:]" 0 -9 4) (no "1 [:1]" 0 -9 4) (no "1 [1:]" 0 -9 5) (no "1 [:::]" 0 -9 5) (no "1 [1::2::3]" 0 -9 8) (no "1 [::" 0 -9 5) (no "1 [::1" 0 -9 6)
+    (no "1 [12345::]" 0 -9 7) (no "1 [::g]" 0 -9 5) (no "1 [fe80::1%25a]" 0 -9 10) (no "1 [v1.a]" 0 -9 3) (no "1 [1.2.3.4]" 0 -9 4) (no "1 [::1:]" 0 -9 7)
+    (no "1 [::1.2.3]" 0 -9 10) (no "1 [::1.2.3.]" 0 -9 11) (no "1 [::1.2.3.4.5]" 0 -9 12) (no "1 [::1.2.3.4:1]" 0 -9 12) (no "1 [::1.2.3.256]" 0 -9 13)
+    (no "1 [::1.2.3.04]" 0 -9 12) (no "1 [::1..3.4]" 0 -9 7) (no "1 [::1.a.3.4]" 0 -9 7) (no "1 [::1.2.3.4" 0 -9 12) (no "1 [::.1.2.3]" 0 -9 5)
+    (no "1 [::256.2.3.4]" 0 -9 8) (no "1 [::01.2.3.4]" 0 -9 7) (no "1 [::a.2.3.4]" 0 -9 6) (no "1 [::f.2.3.4]" 0 -9 6) (no "1 [::a5.2.3.4]" 0 -9 7) (no "1 [::1a5.2.3.4]" 0 -9 8) (no "1 [00000::]" 0 -9 7) (no "1 [::1a.2.3.4]" 0 -9 7) (no "1 [::00.2.3.4]" 0 -9 7) (no "1 [::012.2.3.4]" 0 -9 8)
+    (no "1 [1:2:3:4:5:1.2.3.4]" 0 -9 14) (no "1 [1:2:3:4:5:6:7:1.2.3.4]" 0 -9 18) (no "1 [::2:3:4:5:6:7:1.2.3.4]" 0 -9 18) (no "1 [1:2:3:4:5:6::1.2.3.4]" 0 -9 17)
+    (no "1 [1::2:3:4:5:6:7:8]" 0 -9 17) (no "1 [1:2:3:4:5:6:7::8]" 0 -9 18) (no "1 [1:2:3:4:5:6:7:::]" 0 -9 18) (no "1 [::1 ]" 0 -9 6) (no "1 [::1,]" 0 -9 6)
+    (no "1 a:" 0 -10 4) (no "1 a: 1" 0 -10 4) (no "1 a:," 0 -10 4) (no "1 a:0" 0 -10 4) (no "1 a:080" 0 -10 4) (no "1 a:65536" 0 -10 8) (no "1 a:x" 0 -10 4)
+    (no "1 a:99999999999999999999999" 0 -10 8) (no "1 [::]:" 0 -10 7) (no "1 [::]:0" 8 -10 7) (no "1 a:-1" 8 -10 4)
+    (no "1 a (x)" 2 -11 4) (no "1 a, 1 b (" 2 -11 9)
+    (no "1 a (" 0 -12 5) (no "1 a (x" 0 -12 6) (no "1 a ((x)" 0 -12 8) (no "1 a (\\" 0 -12 6) (no "1 a (\\)" 0 -12 7) (no "1 a (\n)" 0 -12 5) (no "1 a (\\\n)" 0 -12 6)
+    (no "1 a (x\r\n)" 0 -12 6) (no "1 a (x, 2 b" 0 -12 11)
+    (no "1 a ((((((((()))))))))" 0 -13 12) (bad "1 a (x)" 0 99 0 -13 4) (bad "1 a (())" 0 99 1 -13 5)
+    (bad (cat "1 a " (rep "(" 17 "")) 0 99 16 -13 20) (no "1 a ((((((((\\(x))))))))\r" 0 -7 23)))
+
+;; O(1) refusals for arguments, limits and windows, with their precedence.
+(def- arguments () -> i64
+  (let ((b (framed "1 a, 1 b" 2 255)) (own (exact "xb:7")) (top 1152921504606846975) (low -1152921504606846976))
+    (progn
+      (bad-at "1 a, @" 0 255 0 3 9 8 -2 3) (bad-at "1 a, @" 3 255 0 5 0 8 -2 5) (bad-at "@" 0 255 0 0 9 8 -2 0)
+      (bad-at "@" 0 255 16 0 9 8 -1 -1) (bad-at "@" 3 255 -1 0 9 8 -1 -1) (bad-at "@" 0 255 0 -1 9 8 -1 -1) (bad-at "@" 0 255 0 9 -1 8 -1 -1)
+      (bad-at "@" 0 255 0 9 9 17 -1 -1) (bad-at "@" 3 255 0 9 9 -1 -1 -1) (bad-at "@" 0 255 1152921504606846975 9 9 8 -1 -1)
+      (eqn "max fixnum limits" (v/via-check b 2 10 0 1152921504606846975 1152921504606846975 16) 0)
+      (eqn "exact max-len" (v/via-check b 2 10 0 8 2 0) 0)
+      (eqn "start < 0" (v/via-check b -1 10 0 99 9 8) -1) (eqn "end > len" (v/via-check b 2 14 0 99 9 8) -1)
+      (eqn "end = len" (v/via-check b 2 13 0 99 9 8) -7) (eqn "start > end" (v/via-check b 10 9 0 99 9 8) -1)
+      (eqn "start -2^60" (v/via-check b low 10 0 99 9 8) -1) (eqn "end -2^60" (v/via-check b 2 low 0 99 9 8) -1)
+      (eqn "start max" (v/via-check b top 10 0 99 9 8) -1) (eqn "end max" (v/via-check b 2 top 0 99 9 8) -1)
+      (eqn "limits -2^60" (v/via-check b 2 10 0 low 9 8) -1) (eqn "hops -2^60" (v/via-check b 2 10 0 99 low 8) -1)
+      (eqn "depth max" (v/via-check b 2 10 0 99 9 top) -1) (eqn "flags -2^60" (v/via-check b 2 10 low 99 9 8) -1)
+      (eqn "size max" (v/via-emit-canonical-check b 2 10 0 99 9 8 top 20 0) -14) (eqn "wp max" (v/via-emit-canonical-check b 2 10 0 99 9 8 8 20 top) -1)
+      (eqn "own max" (v/via-contains-by-check b 2 10 0 99 9 8 own 0 top) -1) (eqn "own -2^60" (v/via-contains-by-check b 2 10 0 99 9 8 own low 2) -1)
+      (walk "hop pos max" b top 10 0 8 -1 -1 0 (i64-vec-make 12 77)) (walk "hop pos -2^60" b low 10 0 8 -1 -1 0 (i64-vec-make 12 77))
+      (yes "valid?" (v/via-valid? b 2 10 0 99 9 8)) (yes "not valid?" (not (v/via-valid? b 2 9 0 99 9 8))) (eqn "validate" (v/via-validate b 2 9 0 99 9 8) -8)
+      (eqn "wp < 0" (v/via-emit-canonical-check b 2 10 0 99 9 8 8 20 -1) -1) (eqn "wp > dlen" (v/via-emit-canonical-check b 2 10 0 99 9 8 0 20 21) -1)
+      (eqn "wp = dlen" (v/via-emit-canonical-check b 2 10 0 99 9 8 8 20 20) -14) (eqn "size for empty" (v/via-emit-canonical-check b 2 2 1 99 9 8 1 20 0) -1) (eqn "wp = dlen, empty" (v/via-emit-canonical-check b 2 2 1 99 9 8 0 20 20) 0)
+      (eqn "exact fit" (v/via-emit-canonical-check b 2 10 0 99 9 8 8 20 12) 8) (eqn "room - 1" (v/via-emit-canonical-check b 2 10 0 99 9 8 8 20 13) -14)
+      (eqn "strip fit" (v/via-emit-strip-comments-check b 2 10 0 99 9 8 8 8 0) 8) (eqn "strip room - 1" (v/via-emit-strip-comments-check b 2 10 0 99 9 8 8 7 0) -14)
+      (eqn "room at start 0" (v/via-emit-canonical-check (exact "1 a") 0 3 0 99 9 8 3 2 0) -14)
+      (eqn "size < 0" (v/via-emit-canonical-check b 2 10 0 99 9 8 -1 20 0) -1) (eqn "size - 1" (v/via-emit-canonical-check b 2 10 0 99 9 8 7 20 0) -1)
+      (eqn "size + 1" (v/via-emit-canonical-check b 2 10 0 99 9 8 9 20 0) -1) (eqn "dlen < 0" (v/via-emit-canonical-check b 2 10 0 99 9 8 8 -1 -1) -1)
+      (eqn "room before scan" (v/via-emit-canonical-check b 2 9 0 99 9 8 8 7 0) -14) (eqn "max-len before room" (v/via-emit-canonical-check b 2 10 0 7 9 8 8 7 0) -2)
+      (canary "emit wp < 0" (v/via-emit-canonical-into b 2 10 0 99 9 8 8 (u8-vec-make 9 170) -1) 0 9 170)
+      (canary "emit wp > len" (v/via-emit-strip-comments-into b 2 10 0 99 9 8 8 (u8-vec-make 9 170) 10) 0 9 170)
+      (eqn "own span" (v/via-contains-by-check b 2 10 0 99 9 8 own 1 2) 1) (eqn "own past end" (v/via-contains-by-check b 2 10 0 99 9 8 own 1 5) -1)
+      (eqn "own reversed" (v/via-contains-by-check b 2 10 0 99 9 8 own 2 1) -1) (eqn "own < 0" (v/via-contains-by-check b 2 10 0 99 9 8 own -1 2) -1)
+      (eqn "own empty" (v/via-contains-by-check b 2 10 0 99 9 8 own 1 1) -1) (eqn "own no host at 0" (v/via-contains-by-check b 2 10 0 99 9 8 (exact "_a:1") 0 4) -1) (eqn "own whole" (v/via-contains-by-check b 2 10 0 99 9 8 own 0 4) 0)
+      (slots "short hop" (v/via-next-hop-into b 2 10 0 8 (i64-vec-make 9 77)) 0 9 77)
+      (walk "hop start > end + 1" b 12 10 0 8 -1 -1 0 (i64-vec-make 12 77)) (walk "hop start < 0" b -1 10 0 8 -1 -1 0 (i64-vec-make 12 77))
+      (walk "hop end > len" b 2 14 0 8 -1 -1 0 (i64-vec-make 12 77)) (walk "hop end + 1 > len" b 15 14 0 8 -1 -1 0 (i64-vec-make 12 77))
+      (walk "hop flags" b 2 10 16 8 -1 -1 0 (i64-vec-make 12 77)) (walk "hop depth" b 2 10 0 17 -1 -1 0 (i64-vec-make 12 77))
+      (walk "done flags" b 11 10 16 8 -1 -1 0 (i64-vec-make 12 77)) (walk "done depth" b 11 10 0 17 -1 -1 0 (i64-vec-make 12 77))
+      (walk "done end < 0" b 0 -1 0 8 -1 -1 0 (i64-vec-make 12 77)) (eqn "exact hop vector" (i64-vec-ref (v/via-next-hop-into b 2 10 0 8 (v/via-hop-new)) 9) 0)
+      (walk "done" b 11 10 0 8 1 11 0 (i64-vec-make 12 77)) (walk "done at len" b 14 13 0 8 1 14 0 (i64-vec-make 12 77))
+      (eqn "none" (v/FLAG-NONE) 0) (eqn "empty" (v/FLAG-ALLOW-EMPTY-ELEMENTS) 1) (eqn "comments" (v/FLAG-FORBID-COMMENTS) 2)
+      (eqn "name" (v/FLAG-REQUIRE-PROTOCOL-NAME) 4) (eqn "strict" (v/FLAG-STRICT-HOST-BY) 8) (eqn "depth" (v/via-default-max-depth) 8)
+      (eqn "meta len" (v/via-meta-len) (i64-vec-len (v/via-meta-new))) (eqn "meta 12" (v/via-meta-len) 12)
+      (eqn "hop len" (v/via-hop-len) (i64-vec-len (v/via-hop-new))) (eqn "hop 10" (v/via-hop-len) 10)
+      (slots "new meta" (v/via-meta-new) 0 12 -1) (slots "new hop" (v/via-hop-new) 0 10 -1))))
+;; Every vector shorter than 12 is untouched, and its accessors read -1.
+(def- short-meta ((n i64)) -> i64
+  (if (fx= n 12) 0
+    (let (((m !i64-vec) (v/via-validate-into (exact "1 a") 0 3 0 9 9 8 (i64-vec-make n 0))))
+      (progn (slots "short meta" m 0 n 0) (accessors m 0 -1) (short-meta (fx+ n 1))))))
+
+;; Metadata accessor k.
+(def- accessor ((k i64) (m &i64-vec)) -> i64
+  (case k (0 (v/via-meta-rc m)) (1 (v/via-meta-err-off m)) (2 (v/via-meta-hop-count m)) (3 (v/via-meta-comment-count m))
+    (4 (v/via-meta-max-comment-depth m)) (5 (v/via-meta-named-proto-count m)) (6 (v/via-meta-ipv6-hop-count m))
+    (7 (v/via-meta-port-hop-count m)) (8 (v/via-meta-canon-len m)) (9 (v/via-meta-first-by-off m))
+    (10 (v/via-meta-first-by-len m)) (else (v/via-meta-flags-seen m))))
+;; All accessors from k read want.
+(def- accessors ((m &i64-vec) (k i64) (want i64)) -> i64
+  (if (fx= k 12) 0 (progn (eqn (cat "accessor " (str k)) (accessor k m) want) (accessors m (fx+ k 1) want))))
+;; Raw slot contents: only a fixnum in range is returned.
+(def- raw-slots () -> i64
+  (progn (accessors (i64-vec-make 12 9223372036854775807) 0 -1) (accessors (i64-vec-make 12 -9223372036854775808) 0 -1)
+    (accessors (i64-vec-make 12 1152921504606846976) 0 -1) (accessors (i64-vec-make 12 -1152921504606846977) 0 -1)
+    (accessors (i64-vec-make 12 -15) 0 -1) (accessors (i64-vec-make 12 0) 0 0) (accessors (i64-vec-make 12 -1) 0 -1)
+    (accessors (i64-vec-make 12 1152921504606846975) 1 1152921504606846975)
+    (eqn "rc -14" (v/via-meta-rc (i64-vec-make 12 -14)) -14) (eqn "rc -2" (v/via-meta-rc (i64-vec-make 12 -2)) -2)
+    (eqn "rc 1" (v/via-meta-rc (i64-vec-make 12 1)) -1)))
+;; One vector reused for a rich value, a refusal, a plain value and an empty list.
+(def- reuse () -> i64
+  (let* ((s "H/1 [::1]:9 ((x)), 1 _") (b (exact s)) ((m !i64-vec) (v/via-validate-into b 0 (len s) 0 99 9 8 (v/via-meta-new)))
+         (_rich (eqn "rich seen" (v/via-meta-flags-seen m) 14)) ((r !i64-vec) (v/via-validate-into b 0 18 0 99 9 8 m))
+         (_err (progn (eqn "reuse rc" (v/via-meta-rc r) -4) (slots "reuse error" r 2 9 0)))
+         ((p !i64-vec) (v/via-validate-into (exact "H/1 a") 0 5 0 99 9 8 r))
+         (_ok (progn (eqn "reuse ok" (v/via-meta-rc p) 0) (eqn "reuse off" (i64-vec-ref p 1) -1) (eqn "reuse hops" (i64-vec-ref p 2) 1)
+                (slots "reuse comments" p 3 5 0) (eqn "reuse canon" (i64-vec-ref p 8) 5) (eqn "reuse seen" (i64-vec-ref p 11) 0)))
+         ((e !i64-vec) (v/via-validate-into b 0 0 1 99 9 8 p)))
+    (progn (slots "reuse empty" e 2 9 0) (eqn "reuse no by" (i64-vec-ref e 9) -1) (eqn "reuse no len" (i64-vec-ref e 10) 0))))
+
+;; Expect one hop with these ten slots, relative to p.
+(def- hop-is ((b &u8-vec) (p i64) (pos i64) (e i64) (f i64) (w &i64-vec) (o !i64-vec)) -> !i64-vec
+  (let (((h !i64-vec) (v/via-next-hop-into b pos e f 8 o)))
+    (progn (hop-slots h w p 0) h)))
+;; Offsets (even slots) move with p, and -1 stays.
+(def- hop-slots ((h &i64-vec) (w &i64-vec) (p i64) (i i64)) -> i64
+  (if (fx= i 10) 0
+    (let ((x (i64-vec-ref w i)))
+      (progn (eqn (cat "hop slot " (str i)) (i64-vec-ref h i) (if (and (fx= (fxand i 1) 0) (fx>= x 0)) (fx+ p x) x)) (hop-slots h w p (fx+ i 1))))))
+;; Ten slots as a vector.
+(def- ten ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (n i64)) -> i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+    (i64-vec-set (i64-vec-make 10 0) 0 a) 1 b) 2 c) 3 d) 4 e) 5 f) 6 g) 7 h) 8 n))
+;; Exact iterator spans, positions and refusal of a trailing comma by the preceding call.
+(def- hops ((p i64)) -> i64
+  (let* ((s "HTTP/2.0  [::1]:80 (a, b) ,1.1 fred") (b (framed s p 120)) (e (fx+ p (len s)))
+         ((h1 !i64-vec) (hop-is b p p e 0 (ten 0 4 5 3 10 8 19 6 27) (i64-vec-make 12 77)))
+         ((h2 !i64-vec) (hop-is b p (i64-vec-ref h1 8) e 0 (ten -1 0 27 3 31 4 -1 0 36) h1))
+         ((h3 !i64-vec) (v/via-next-hop-into b (i64-vec-ref h2 8) e 0 8 h2))
+         (t (framed ",1 a, ," p 120)) (te (fx+ p 7))
+         ((h4 !i64-vec) (hop-is t p p te 1 (ten -1 0 1 1 3 1 -1 0 8) (i64-vec-make 12 77)))
+         ((h5 !i64-vec) (hop-is t p (fx+ p 1) (fx+ p 4) 0 (ten -1 0 1 1 3 1 -1 0 5) h4)))
+    (progn (eqn "exhausted" (i64-vec-ref h3 9) 1) (slots "hop tail" h3 10 12 77)
+      (walk "trailing comma" t (fx+ p 1) (fx+ p 6) 0 8 -4 (fx+ p 6) 0 (i64-vec-make 12 77))
+      (walk "second comma" t (fx+ p 1) te 0 8 -4 (fx+ p 6) 0 (i64-vec-make 12 77))
+      (eqn "short hop end" (i64-vec-ref h5 8) (fx+ p 5)))))
+
+;; Loop detector result for one chain and own name.
+(def- own ((chain str) (f i64) (name str) (want i64)) -> i64
+  (let ((b (framed chain 3 49)) (e (fx+ 3 (len chain))) (n (framed name 2 49)) (ne (fx+ 2 (len name))))
+    (progn (eqn (cat "loop " name " in " chain) (v/via-contains-by-check b 3 e f 999 9 8 n 2 ne) want)
+      (yes "contains-by?" (equal (v/via-contains-by? b 3 e f 999 9 8 n 2 ne) (fx= want 1))))))
+;; Proxy-loop vectors: case, ports, IPv6, comments, prefixes and malformed neighbors.
+(def- loops () -> i64
+  (let ((c "1.0 fred, 1.1 P.Example.NET:8080 (me), HTTP/2.0 [2001:DB8::a]:443, 1 [::1]"))
+    (progn (own c 0 "fred" 1) (own c 0 "FRED" 1) (own c 0 "p.example.net" 1) (own c 0 "p.example.net:8080" 1) (own c 0 "p.example.net:80" 0)
+      (own c 0 "p.example.net:8081" 0) (own c 0 "[2001:db8::A]" 1) (own c 0 "[2001:db8::a]:443" 1) (own c 0 "[2001:db8::a]:444" 0) (own c 0 "[::1]" 1)
+      (own c 0 "[::1]:443" 0) (own c 0 "me" 0) (own c 0 "fre" 0) (own c 0 "fredd" 0) (own c 0 "1.0" 0) (own c 0 "example.net" 0) (own c 0 "fred:80" 0)
+      (own c 0 "gred" 0) (own c 0 "ered" 0) (own "1 fred" 0 "fred1" 0) (own c 0 "free" 0) (own c 0 "a b" -1) (own c 0 "" -1) (own c 0 "fred," -1) (own c 0 "a:0" -1) (own c 0 "a_b:1" -1) (own c 0 "[::1" -1)
+      (own "1 a@, 1 fred" 0 "fred" -7) (own "1 fred, 1 a@" 0 "fred" 1) (own "1 fred, 1 a@" 0 "b" -7) (own "1 fred,," 0 "b" -4) (own ",1 fred," 1 "fred" 1) (own ",1 fred," 1 "b" 0)
+      (own "1 a, 1 b, 1 c, 1 d, 1 e, 1 f, 1 g, 1 h, 1 i, 1 fred" 0 "fred" -3) (own "1 a, 1 b, 1 c, 1 d, 1 e, 1 f, 1 g, 1 h, 1 fred" 0 "fred" 1)
+      (own "1 a@b" 0 "a" -7) (own "1 fred (x) y" 0 "fred" -7) (own "1 a`b" 0 "a@b" -1) (own "1 a^b" 0 "a~b" 0) (own "1 x~" 0 "x^" 0) (own "1 AZaz" 0 "azAZ" 1)
+      (own "1 _a" 8 "_a" -8) (own "1 a" 8 "_a" 0) (own "1 a:65535" 0 "a" 1) (own "1 a:1" 0 "a" 1) (own "1 a:1" 0 "a:1" 1) (own "1 [::1]" 0 "[::2]" 0))))
+
+;; RFC 9110 token bytes, listed independently of the codec's masks.
+(def- token? ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+    (case c ((33 35 36 37 38 39 42 43 45 46 94 95 96 124 126) t) (else nil))))
+;; Letters and digits.
+(def- alnum? ((c i64)) -> bool (and (token? c) (case c ((33 35 36 37 38 39 42 43 45 46 94 95 96 124 126) nil) (else t))))
+;; Hexadecimal digits.
+(def- hex? ((c i64)) -> bool
+  (case c ((48 49 50 51 52 53 54 55 56 57 65 66 67 68 69 70 97 98 99 100 101 102) t) (else nil)))
+;; Space or tab.
+(def- ws? ((c i64)) -> bool (or (fx= c 9) (fx= c 32)))
+;; Bytes allowed in a comment, including parentheses and backslash.
+(def- text? ((c i64)) -> bool (or (fx= c 9) (and (fx>= c 32) (fx<= c 126)) (fx>= c 128)))
+;; Status of s after its byte i becomes c, with the offset checked on a refusal.
+(def- hole ((s str) (i i64) (c i64) (f i64) (rc i64) (off i64)) -> i64
+  (let* (((b !u8-vec) (fill s 0 (u8-vec-make (fx+ (len s) 3) 255) 2)) ((w !u8-vec) (u8-vec-set b (fx+ i 2) c))
+         ((m !i64-vec) (v/via-validate-into w 2 (fx+ 2 (len s)) f 99 9 8 (v/via-meta-new))))
+    (progn (eqn (cat "byte " (str c) " in " s) (v/via-meta-rc m) rc) (eqn (cat "offset of byte " (str c) " in " s) (v/via-meta-err-off m) (if (fx< rc 0) (fx+ 2 off) -1)))))
+;; All 256 bytes in each lexical position.
+(def- byte-sweep ((c i64)) -> i64
+  (if (fx= c 256) 0
+    (progn
+      (hole "?a x" 0 c 0 (cond ((or (token? c) (ws? c)) 0) ((fx= c 44) -4) (t -5)) 0)
+      (hole "a?c x" 1 c 0 (cond ((or (token? c) (fx= c 47)) 0) (t -7)) (if (ws? c) 4 1))
+      (hole "a/?c x" 2 c 0 (if (token? c) 0 -5) 2)
+      (hole "1 ?" 2 c 0 (cond ((token? c) 0) ((fx= c 91) -9) (t -8)) (if (or (ws? c) (fx= c 91)) 3 2))
+      (hole "1 a?c" 3 c 0 (cond ((token? c) 0) ((fx= c 58) -10) (t -7)) (cond ((ws? c) 4) ((fx= c 58) 4) ((fx= c 44) 5) (t 3)))
+      (hole "1 a?c" 3 c 8 (cond ((or (alnum? c) (fx= c 45) (fx= c 46)) 0) ((token? c) -8) ((fx= c 58) -10) (t -7))
+        (cond ((ws? c) 4) ((fx= c 58) 4) ((fx= c 44) 5) (t 3)))
+      (hole "1 a (x?y)" 6 c 0 (cond ((fx= c 40) -12) ((fx= c 41) -7) ((text? c) 0) (t -12)) (cond ((fx= c 40) 9) ((fx= c 41) 7) (t 6)))
+      (hole "1 a (\\?)" 6 c 0 (if (text? c) 0 -12) 6)
+      (hole "1 [::?]" 5 c 0 (cond ((hex? c) 0) ((fx= c 93) -7) (t -9)) (if (fx= c 93) 6 5))
+      (hole "1 [::1.?.3.4]" 7 c 0 (if (and (fx>= c 48) (fx<= c 57)) 0 -9) 7)
+      (hole "1 [::1.2?3.4]" 8 c 0 (if (fx= c 46) 0 -9) (cond ((and (fx>= c 48) (fx<= c 53)) 12) ((and (fx>= c 54) (fx<= c 57)) 9) (t 8)))
+      (hole "1 [::1.2.3.4?" 12 c 0 (if (fx= c 93) 0 -9) (if (and (fx>= c 48) (fx<= c 57)) 13 12))
+      (hole "1 [::1?" 6 c 0 (if (fx= c 93) 0 -9) (if (or (hex? c) (fx= c 58) (fx= c 46)) 7 6))
+      (hole "1 a ?" 4 c 0 (cond ((ws? c) 0) ((fx= c 44) -4) ((fx= c 40) -12) (t -7)) (if (or (fx= c 44) (fx= c 40)) 5 4))
+      (hole "1 a:?" 4 c 0 (if (and (fx>= c 49) (fx<= c 57)) 0 -10) 4)
+      (hole "1 a:1?" 5 c 0 (cond ((or (ws? c) (and (fx>= c 48) (fx<= c 57))) 0) ((fx= c 44) -4) (t -7)) (if (fx= c 44) 6 5))
+      (byte-sweep (fx+ c 1)))))
+;; Status of s alone.
+(def- rc-of ((s str) (f i64)) -> i64 (v/via-check (exact s) 0 (len s) f 999 9 8))
+;; Every port 0..70000 and its form with a leading zero.
+(def- port-sweep ((n i64)) -> i64
+  (if (fx= n 70000) 0
+    (progn (eqn (cat "port " (str n)) (rc-of (cat "1 a:" (str n)) 8) (if (and (fx> n 0) (fx< n 65536)) 0 -10))
+      (if (fx= (mod n 97) 0) (eqn "port with zero" (rc-of (cat "1 a:0" (str n)) 8) -10) 0) (port-sweep (fx+ n 1)))))
+;; Every octet 0..1100 in each quad position, as a host and as an IPv6 tail.
+(def- octet-sweep ((n i64)) -> i64
+  (if (fx= n 1100) 0
+    (let ((s (str n)) (ok (fx< n 256)))
+      (progn (eqn (cat "octet 1 " s) (rc-of (cat "1 " s ".0.10.255") 8) (if ok 0 -8)) (eqn (cat "octet 3 " s) (rc-of (cat "1 0.0." s ".9") 8) (if ok 0 -8))
+        (eqn (cat "octet 4 " s) (rc-of (cat "1 0.99.0." s) 8) (if ok 0 -8)) (eqn (cat "octet 0" s) (rc-of (cat "1 0.99.0" s ".1") 8) -8)
+        (eqn (cat "tail 1 " s) (rc-of (cat "1 [::" s ".0.10.255]") 0) (if ok 0 -9)) (eqn (cat "tail 2 " s) (rc-of (cat "1 [::9." s ".0.0]") 0) (if ok 0 -9))
+        (eqn (cat "tail 4 " s) (rc-of (cat "1 [::9.0.0." s "]") 0) (if ok 0 -9)) (eqn (cat "tail 0" s) (rc-of (cat "1 [::0" s ".1.1.1]") 0) -9)
+        (octet-sweep (fx+ n 1))))))
+;; a groups, "::" or not, b groups, and an IPv4 tail or not: valid exactly by group count.
+(def- group-sweep ((a i64) (b i64)) -> i64
+  (cond ((fx= a 10) 0) ((fx= b 10) (group-sweep (fx+ a 1) 0))
+    (t
+     (let* ((l (if (fx= a 0) "" (cat (rep "9:" (fx- a 1) "") "beef"))) (r (if (fx= b 0) "" (cat (rep "0:" (fx- b 1) "") "1")))
+            (tail (cat (rep "a:" b "") "1.2.3.4")) (ok (fx<= (fx+ a b) 7)))
+       (progn (eqn (cat "groups " l "::" r) (rc-of (cat "1 [" l "::" r "]") 0) (if ok 0 -9))
+         (eqn (cat "groups " l "::" tail) (rc-of (cat "1 [" l "::" tail "]") 0) (if (fx<= (fx+ a b) 5) 0 -9))
+         (eqn (cat "groups " l) (rc-of (cat "1 [" l "]") 0) (if (fx= a 8) 0 -9))
+         (eqn (cat "groups " tail) (rc-of (cat "1 [" tail "]") 0) (if (fx= b 6) 0 -9)) (group-sweep a (fx+ b 1)))))))
+;; Label and name length limits: 63 and 253, counted without the port.
+(def- lengths () -> i64
+  (let* ((l63 (rep "a" 63 "")) (l61 (rep "b" 61 "")) (n253 (cat l63 "." l63 "." l63 "." l61)))
+    (progn (host l63 0 0) (host n253 0 0) (host (cat n253 ":65535") 0 1) (host (cat "a." l63) 0 0)
+      (no (cat "1 " l63 "a") 8 -8 65) (no (cat "1 b." l63 "a") 8 -8 67) (no (cat "1 " n253 "b") 8 -8 255) (no (cat "1 " n253 ".") 8 -8 255)
+      (no (cat "1 " n253 "b:1") 0 -8 255) (no (cat "1 " l63 "a.b:1") 0 -8 65) (no (cat "1 " l63 "-.b") 8 -8 65)
+      (good (cat "1 " n253 "b") 0 1 0 0 0 0 0 2 254 12 (cat "1 " n253 "b") (cat "1 " n253 "b")))))
+
+;; n copies of "H/1 a (b)," in b.
+(def- hop-fill ((b !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx= i n) b (hop-fill (fill "H/1 a (b)," 0 b (fx* i 10)) (fx+ i 1) n)))
+;; Long inputs that would overflow a small stack if any loop called another loop back.
+(def- stress () -> i64
+  (let* ((n 5000) (b (hop-fill (u8-vec-make 50000 0) 0 n)) (e 49999) (own (exact "zz")) (blank (u8-vec-make 50000 32)) (commas (u8-vec-make 50000 44))
+         ((m !i64-vec) (v/via-validate-into b 0 e 0 50000 n 8 (v/via-meta-new))) (size (v/via-canonical-size b 0 e 0 50000 n 8))
+         ((d !u8-vec) (v/via-emit-canonical-into b 0 e 0 50000 n 8 size (u8-vec-make size 170) 0))
+         ((s !u8-vec) (v/via-emit-strip-comments-into b 0 e 0 50000 n 8 34998 (u8-vec-make 34998 170) 0))
+         ((name !u8-vec) (fill "1 " 0 (u8-vec-make 50000 95) 0)) ((note !u8-vec) (fill "1 a (" 0 (u8-vec-make 50000 92) 0)))
+    (progn (eqn "stress rc" (v/via-meta-rc m) 0) (eqn "stress hops" (v/via-meta-hop-count m) n) (eqn "stress comments" (v/via-meta-comment-count m) n)
+      (eqn "stress named" (v/via-meta-named-proto-count m) n) (eqn "stress size" size 54998) (eqn "stress canon" (v/via-meta-canon-len m) size)
+      (eqn "stress walk" (walk "stress" b 0 e 0 8 1 50000 0 (i64-vec-make 12 77)) n) (eqn "stress limit" (v/via-check b 0 e 0 50000 4999 8) -3)
+      (eqn "stress loop" (v/via-contains-by-check b 0 e 0 50000 n 8 own 0 2) 0) (same "stress first" d 0 "H/1 a (b), H/1 a" 0) (same "stress last" d 54989 "H/1 a (b)" 0)
+      (same "stress bare" s 34991 ", H/1 a" 0) (eqn "stress bare check" (v/via-check s 0 34998 6 34998 n 0) 0)
+      (eqn "stress blank" (v/via-check blank 0 50000 1 50000 n 8) 0) (eqn "stress commas" (v/via-check commas 0 50000 1 50000 n 8) 0)
+      (eqn "stress commas walk" (walk "commas" commas 0 50000 1 8 1 50001 0 (i64-vec-make 12 77)) 0)
+      (eqn "stress name" (v/via-check name 0 50000 0 50000 n 8) 0) (eqn "stress comment" (v/via-check (u8-vec-set (u8-vec-set note 49998 41) 49999 41) 0 50000 0 50000 n 8) 0))))
+;; n refusals of a 1 MiB value: a scan before any of them would read many gigabytes.
+(def- refuse-loop ((b &u8-vec) (n i64) (m !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) (progn (eqn "refused" (v/via-meta-rc m) -2) (canary "refused emit" d 0 8 170))
+    (progn (eqn "refused room" (v/via-emit-canonical-check b 0 1048576 0 1048576 9 8 1048576 8 0) -14)
+      (refuse-loop b (fx- n 1) (v/via-validate-into b 0 1048576 0 8192 9 8 m) (v/via-emit-canonical-into b 0 1048576 0 1048576 9 8 1048576 d 0)))))
+;; 10000 rounds of O(1) refusal, also timed by the package runner.
+(def early-refusals () -> str
+  (progn (refuse-loop (fill "1 " 0 (u8-vec-make 1048576 97) 0) 10000 (v/via-meta-new) (u8-vec-make 8 170)) "VIA_EARLY_REFUSALS_OK"))
+
+;; One call of the scalar export k. Accessors get three raw values that would box.
+(def- scalar ((k i64) (b &u8-vec) (o &u8-vec) (hi &i64-vec) (lo &i64-vec) (big &i64-vec)) -> i64
+  (case k
+    (12 (eqn "p" (v/via-check b 0 27 0 99 9 8) 0)) (13 (eqn "p" (v/via-canonical-size b 0 27 0 99 9 8) 27))
+    (14 (eqn "p" (v/via-strip-comments-size b 0 27 0 99 9 8) 19)) (15 (eqn "p" (v/via-contains-by-check b 0 27 0 99 9 8 o 0 1) 1))
+    (16 (yes "p" (v/via-contains-by? b 0 27 0 99 9 8 o 0 1))) (17 (eqn "p" (v/via-emit-canonical-check b 0 27 0 99 9 8 27 40 0) 27))
+    (18 (eqn "p" (v/via-emit-strip-comments-check b 0 27 0 99 9 8 19 40 0) 19)) (19 (eqn "p" (v/via-check b -1152921504606846976 27 0 99 9 8) -1))
+    (20 (eqn "p" (len (v/via-err-msg -14)) 34)) (21 (eqn "p" (fx+ (fx+ (v/FLAG-NONE) (v/FLAG-ALLOW-EMPTY-ELEMENTS)) (v/FLAG-FORBID-COMMENTS)) 3))
+    (22 (eqn "p" (fx+ (fx+ (v/FLAG-REQUIRE-PROTOCOL-NAME) (v/FLAG-STRICT-HOST-BY)) (v/via-default-max-depth)) 20))
+    (23 (eqn "p" (fx+ (v/via-meta-len) (v/via-hop-len)) 22))
+    (else (progn (eqn "p" (accessor k hi) -1) (eqn "p" (accessor k lo) -1) (eqn "p" (accessor k big) -1)))))
+;; n rounds of export k. A plant allocates one vector for each round.
+(def- probe-loop ((k i64) (n i64) (plant bool) (b &u8-vec) (o &u8-vec) (hi &i64-vec) (lo &i64-vec) (big &i64-vec)
+                  (m !i64-vec) (h !i64-vec) (d !u8-vec)) -> i64
+  (if (fx= n 0) (fxand (fx+ (i64-vec-ref m 0) (fx+ (i64-vec-ref h 9) (u8-vec-ref d 0))) 0)
+    (let* ((x (if plant (i64-vec-ref (i64-vec-make 12 n) 3) n)) (_n (eqn "round" x n))
+           ((m1 !i64-vec) (cond ((fx= k 24) (v/via-validate-into b 0 27 0 99 9 8 m)) ((fx= k 25) (v/via-validate-into b 0 26 0 99 9 8 m)) (t m)))
+           ((h1 !i64-vec) (cond ((fx= k 26) (v/via-next-hop-into b 0 27 0 8 h)) ((fx= k 27) (v/via-next-hop-into b 28 27 0 8 h)) (t h)))
+           ((d1 !u8-vec) (cond ((fx= k 28) (v/via-emit-canonical-into b 0 27 0 99 9 8 27 d 0)) ((fx= k 29) (v/via-emit-strip-comments-into b 0 27 0 99 9 8 19 d 0)) (t d)))
+           (_s (case k (24 (eqn "p" (i64-vec-ref m1 0) 0)) (25 (eqn "p" (i64-vec-ref m1 0) -12)) (26 (eqn "p" (i64-vec-ref h1 9) 0)) (27 (eqn "p" (i64-vec-ref h1 9) 1))
+                 (28 (eqn "p" (u8-vec-ref d1 26) 41)) (29 (eqn "p" (u8-vec-ref d1 18) 48)) (else (scalar k b o hi lo big)))))
+      (probe-loop k (fx- n 1) plant b o hi lo big m1 h1 d1))))
+;; Allocation probe with a setup that does not depend on k or n: accessor k for 0..11, the
+;; other zero-allocation exports for 12..29. The package runner compares its allocation
+;; counter for n = 0, for n = 2000, and with a plant for each k.
+(def gc-probe ((k i64) (n i64) (plant i64)) -> i64
+  (probe-loop k n (fx= plant 1) (exact "H/1 a (b), 1.1 [::1]:80 (c)!") (exact "A") (i64-vec-make 12 9223372036854775807)
+    (i64-vec-make 12 -9223372036854775808) (i64-vec-make 12 1152921504606846976) (v/via-meta-new) (v/via-hop-new) (u8-vec-make 40 170)))
+;; Every status has its own text.
+(def- messages ((rc i64) (seen str)) -> i64
+  (if (fx= rc -16) 0
+    (let ((s (v/via-err-msg rc))) (progn (yes "message" (and (equal (sub s 0 5) "via: ") (not (contains-line? seen s 0)))) (messages (fx- rc 1) (cat seen s "\n"))))))
+;; True if s occurs in text at or after i.
+(def- contains-line? ((text str) (s str) (i i64)) -> bool
+  (cond ((fx> (fx+ i (len s)) (len text)) nil) ((equal (sub text i (fx+ i (len s))) s) t) (t (contains-line? text s (fx+ i 1)))))
+
+;; Conformance suite for every optimization mode and target.
+(def main () -> str
+  (progn (accepted) (refused) (arguments) (short-meta 0) (raw-slots) (reuse) (hops 0) (hops 3) (loops) (messages 0 "")
+    (byte-sweep 0) (port-sweep 0) (octet-sweep 0) (group-sweep 0 0) (lengths) (stress)
+    "VIA_HEADER_CHECKED_OK ALL_TESTS_PASSED"))
