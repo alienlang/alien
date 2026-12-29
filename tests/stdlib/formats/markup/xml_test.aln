@@ -532,6 +532,83 @@
        (match (xml/xml-parse-opts (cat "<r>" (repeat-str "<a>x</a>" 4) "<a>x<!--c-->y</a>p<!--c-->q</r>") (xml/xml-opts 1024 8 40 8 nil nil nil))
          ((res/Err _) nil) ((res/Ok doc) (canonical-is doc (cat "<r>" (repeat-str "<a>x</a>" 4) "<a>xy</a>pq</r>"))))))
 
+;; Pin decoded content, canonical spelling and fused namespace parity for LF-prefixed text spans.
+(def- indent-content-ok? ((pad str) (raw str) (want str) (spelling str)) -> bool
+  (let ((src (cat "<r>\n" pad raw "</r>")))
+    (match (xml/xml-parse src)
+      ((res/Err _) nil)
+      ((res/Ok doc)
+       (and (equal (xml/xml-text (xml/xmldoc-root doc)) (cat "\n" pad want))
+            (canonical-is doc (cat "<r>\n" pad spelling "</r>"))
+            (equal (xml/xml-parse-ns src) (xml/xml-resolve-ns doc)))))))
+
+;; Invalid XML bytes must still stop scanning before and after the text rewriter is entered.
+(def- indent-controls-ok? ((pad str) (b i64)) -> bool
+  (if (fx= b 32) t
+    (and (or (fx= b 9) (fx= b 10) (fx= b 13)
+             (and (err-has (xml/xml-parse (cat "<r>\n" pad (bytes-byte b) "x</r>")) "invalid")
+                  (err-has (xml/xml-parse-ns (cat "<r>\n" pad "&amp;" (bytes-byte b) "x</r>")) "invalid")))
+         (indent-controls-ok? pad (fx+ b 1)))))
+
+;; Check both SIMD word edges and the namespace parser's 1024-byte entry threshold.
+(def- indent-boundary-ok? ((n i64)) -> bool
+  (let ((pad (repeat-str " " n))
+        (max-char (cat (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191))))
+    (and (indent-content-ok? pad "" "" "")
+         (indent-content-ok? pad "tail" "tail" "tail")
+         (indent-content-ok? pad "\r\nend" "\nend" "\nend")
+         (indent-content-ok? pad "\t\n\r\nend" "\t\n\nend" "\t\n\nend")
+         (indent-content-ok? pad "&amp;&#9;&#10;&#13;&#x10FFFF;]]&gt;" (cat "&\t\n\r" max-char "]]>")
+           (cat "&amp;\t\n&#xD;" max-char "]]&gt;"))
+         (indent-content-ok? pad "]]x]y" "]]x]y" "]]x]y")
+         (indent-controls-ok? pad 0)
+         (reject-all (list (cat "<r>\n" pad "]]>x</r>")
+                          (cat "<r>\n" pad "&amp;]]>x</r>")
+                          (cat "<r>\n" pad "&#0;</r>")
+                          (cat "<r>\n" pad "&#xD800;</r>")
+                          (cat "<r>\n" pad "&#x110000;</r>")
+                          (cat "<r>\n" pad "&#99999999999999999999;</r>")
+                          (cat "<r>\n" pad (bytes-byte 192) (bytes-byte 128) "</r>")
+                          (cat "<r>\n" pad (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "</r>")
+                          (cat "<r>\n" pad (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) "</r>")
+                          (cat "<r>\n" pad (bytes-byte 226) "</r>")
+                          (cat "<r>\n" pad "tail")
+                          (cat "<r>\n" pad "<a>")
+                          (cat "<r>\n" pad "<!--x--y--></r>")
+                          (cat "<r>\n" pad "<![CDATA[x</r>")
+                          (cat "<r>\n" pad "<?p x</r>")
+                          (cat "<r>\n" pad "<!DOCTYPE r [<!ENTITY a 'x'>]></r>"))))))
+
+;; Cover every short tail alignment and larger hostile-input span boundaries.
+(def- indent-boundaries-ok? ((ns (list i64))) -> bool
+  (or (null ns) (and (indent-boundary-ok? (car ns)) (indent-boundaries-ok? (cdr ns)))))
+
+;; Exercise common pooled indents, long bulk spans, post-warmup handoff, and dropped-node text coalescing.
+(def- indent-span-tests () -> bool
+  (let* ((pad (repeat-str " " 65536))
+         (src (cat "<r>" (repeat-str "\n  <item k='v'>x</item>" 40)
+                   "\n" pad "a<!--c--><![CDATA[b]]><?p x?>c</r>"))
+         (o (xml/xml-opts 67108864 256 500000 256 nil nil nil)))
+    (and (reject-all (list "<r>\n   " "<r>\n\t\t\t"))
+         (indent-boundaries-ok? (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17
+                                    18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
+                                    63 64 65 127 128 255 256 1023 1024 1025 4095 4096 65535 65536))
+         (indent-content-ok? (repeat-str " " 1048576) "tail" "tail" "tail")
+         (indent-content-ok? (repeat-str "\t" 1048576) "tail" "tail" "tail")
+         (indent-content-ok? (repeat-str " \t\n" 43) "tail" "tail" "tail")
+         (ns-same? src)
+         (match (xml/xml-parse-opts src o)
+           ((res/Err _) nil)
+           ((res/Ok doc)
+            (and (equal (xml/xml-text (xml/xmldoc-root doc))
+                        (cat (repeat-str "\n  x" 40) "\n" pad "abc"))
+                 (equal (xml/xml-parse-ns-opts src o) (xml/xml-resolve-ns doc))
+                 (match (xml/xml-format doc)
+                   ((res/Err _) nil)
+                   ((res/Ok out)
+                    (match (xml/xml-parse out)
+                      ((res/Err _) nil) ((res/Ok round) (xml/xml-equal? doc round)))))))))))
+
 ;; Return a distinct failing group to keep the pure suite easy to diagnose.
 (def main () -> str
   (cond ((not (dom-tests)) "FAIL: XML DOM and canonical spelling")
@@ -547,5 +624,6 @@
     ((not (fast-path-ns-entity-tests)) "FAIL: XML fast-path entity/CDATA/namespace edge cases")
     ((not (repeat-and-handoff-tests)) "FAIL: XML repeated attributes or namespace path handoff")
     ((not (sibling-run-tests)) "FAIL: XML runs of like siblings")
+    ((not (indent-span-tests)) "FAIL: XML LF-prefixed text spans")
     ((not (swar16-xml-len-ok? 0)) "FAIL: XML SWAR16 0..33B boundary & control/UTF-8 regressions")
     (t "ALL_TESTS_PASSED")))

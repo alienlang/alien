@@ -168,6 +168,9 @@
     (if (fx>= i n) i
       (let ((b (byte s i)))
         (if (or (fx= b 32) (fx= b 10) (fx= b 9)) (skip-text-indent s (fx+ i 1) n) i))))
+  ;; Scan blank words only, leaving a changed word for the original scalar indent loop.
+  (def- skip-text-blanks ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx<= 8 (fx- n i)) (u64= (bytes-u64-at s i) (swar8-u64 32))) (skip-text-blanks s (fx+ i 8) n) i))
   ;; Pre-allocated indent XText nodes (5-slot vector created once per document; 1 direct vec-ref, zero jump table).
   (type IndentPool (vec XmlNode))
   ;; Allocates the 5 common indent XText nodes once per xml-parse call.
@@ -188,10 +191,14 @@
             ((fx< b 128) -1)
             (t (bind (cp size) (scalar s hit n b)
                  (if (char? cp) (plain-end-text-go s (fx+ hit size) n lut) -1))))))))
-  ;; Scans XML element text starting at i, fast-skipping leading LF/SP/TAB indentation before 8B->16B carry-free SWAR.
+  ;; Word-scan blanks only, then finish short, tab or mixed remainders in the original scalar loop once.
+  ;; Assumes n <= the source byte-length; using that full length for the scalar loop keeps byte checks hoisted.
   (def- plain-end-text ((s str) (i i64) (n i64)) -> i64
+    (requires (= n (string-length s)))
     (if (and (fx< i n) (fx= (byte s i) 10))
-      (let ((j (skip-text-indent s (fx+ i 1) n)))
+      (let* ((start (fx+ i 1))
+             (p (skip-text-blanks s start n))
+             (j (skip-text-indent s p (string-length s))))
         (if (and (fx< j n) (fx= (byte s j) 60)) j (plain-end-text-go s j n (text-lut))))
       (plain-end-text-go s i n (text-lut))))
   ;; Scalar tail for quoted attribute values starting at i.
