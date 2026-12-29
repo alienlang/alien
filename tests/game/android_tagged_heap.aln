@@ -9,6 +9,7 @@
 (extern-c c-dlsym "dlsym" ((scope c-ptr) (name c-str)) -> c-ptr)
 (extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
 (extern-c c-state "jni_test_state" () -> c-ptr)
+(extern-c c-arm "tagged_arm" ((enabled i64)) -> i64)
 
 ;; The byte 0xb4 in bits 56..63.
 (def- heap-tag () -> int (* 180 72057594037927936))
@@ -59,7 +60,8 @@
 (def tagged-main () -> i64 (!io !ffi)
   (if (not (and (install 11 "ag_tbi_on_fault") (install 7 "ag_tbi_on_fault") (install 5 "ag_tbi_on_step")))
     (progn (print-err "[FAIL] android_tagged_heap: sigaction") 1)
-    (let* ((st (c-state)) (_ (ffi-write-i64 st 112 1)) (_0 (ffi-write-i64 st 64 0)) (rc (run-drivers)) (live (live-blocks 0)))
+    (let* ((st (c-state)) (_ (ffi-write-i64 st 112 1)) (_0 (ffi-write-i64 st 64 0)) (_arm (c-arm 1)) (rc (run-drivers)) (live (live-blocks 0))
+           (_off (c-arm 0)))
       (cond
         ((not (fx= live 0))
          (print-err (cat "[FAIL] android_tagged_heap: " (str live) " blocks not freed through a tagged pointer"))

@@ -26,8 +26,8 @@
           (let* ((d (sh/path-join wd "aarch64")) (bridge (sh/path-join d "bridge.o")))
             (sh/mkdir-p d)
             (compile-mocks d "aarch64")
-            (run-mocks (list qemu) (link-mocks cc d bridge "mocks" (list "-static") nil) "test_android_jni_lifecycle" nil)
-            (run-mocks (list qemu) (link-mocks cc d bridge "tagged" (list "-static") "aarch64")
+            (run-mocks (list qemu) (link-mocks (list cc) d bridge "mocks" (list "-static") nil) "test_android_jni_lifecycle" nil)
+            (run-mocks (list qemu) (link-mocks (list cc) d bridge "tagged" (list "-static") "aarch64")
                        "test_android_jni_lifecycle"
                        (list "[PASS] test_android_jni_lifecycle heap failures:" "[PASS] android_tagged_heap:"))
             (print "[PASS] Android AArch64 QEMU: lifecycle, GLES3 and tagged-heap programs")

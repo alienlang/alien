@@ -31,7 +31,9 @@
               (stub-library e "log" nil)
               (step "cmake configure"
                     (list cm "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" (w e "cm") (cat "-DANDROID_ABI=" abi)
-                          (cat "-DCMAKE_C_COMPILER=" (Env-cc e)) (cat "-DALIEN_COMPILER=" cwd "/build/alien")
+                          (cat "-DCMAKE_C_COMPILER=" (car (Env-cc e)))
+                          (cat "-DCMAKE_C_COMPILER_ARG1=" (string-join (cdr (Env-cc e)) " "))
+                          (cat "-DALIEN_COMPILER=" cwd "/build/alien")
                           (cat "-DCMAKE_SHARED_LINKER_FLAGS=-L" (Env-wd e))))
               (step "cmake build" (list cm "--build" (w e "cm"))))
          (let* ((r (sh/exec-cmd (list re "--dyn-syms" "-W" (w e "cm/libalien_game_jni.so")) ""))

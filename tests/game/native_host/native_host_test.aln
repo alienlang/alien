@@ -19,18 +19,18 @@
 ;;; build and scenario invocation, including every tests/**/*.aln path.
 
 (import native_host_mods.env :only (Env make-Env Env-root Env-dump Env-wd Env-cc Env-host Env-bare Env-run))
-(import native_host_mods.build :only (prelude-h step w leaf-step leaf-src hosted))
+(import native_host_mods.build :only (step w leaf-step leaf-src hosted))
 (import native_host_mods.drivers :only (check-all))
 (import native_host_mods.mutants :only (audits check-cmake mutants-alive))
 (import nh_mutants :as mu)
 (import san_probe :as sp)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 
 ;; Build the leaves, drivers, game sides and generated headers once.
 (def- build-parts ((e Env)) -> bool (!io !fs !exec)
   (let ((d (list "--lib-dir" "tests/game/native_host")) (lib (list "--lib" "--lib-prefix" "nhp_")))
-    (write-file (w e "prelude.h") (prelude-h))
     (and (leaf-step e (leaf-src "ag_agdl_s") (Env-bare e) "-O2" "ag_agdl_s")
          (step "context slot" (list "build/alien" "--hidden" "--target" (Env-host e) "-O2" "--allow-static-mut" "--verify-ir"
                                     "--file" "tests/media/sdk_c_state.als" "--out-obj" (w e "slot.o")))
@@ -44,18 +44,22 @@
 (def- check-san ((e Env) (kind sym) (tag str) (drvs (list str)) (flags (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((san (sp/probe-sanitizer-cc kind nil)))
     (if (not (eq (car san) 'ok)) (progn (print (cat "[SKIP] native_host_test " tag ": " (cdr san))) 0)
-      (check-all (make-Env (Env-root e) (Env-dump e) (Env-wd e) (cdr san) (Env-host e) (Env-bare e) nil) drvs tag (cons "-g" flags)))))
+      (check-all (make-Env (Env-root e) (Env-dump e) (Env-wd e) (list (cdr san)) (Env-host e) (Env-bare e) nil) drvs tag (cons "-g" flags)))))
 
 ;; On an x86-64 host, repeat the leaf run as an AArch64 program under qemu.
-(def- check-a64 ((e Env)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cc (or (sh/getenv "AARCH64_CC") (sh/which "aarch64-linux-gnu-gcc") "")) (qemu (or (sh/find-qemu-aarch64) "")) (wd (w e "a64"))
+(def- check-a64 ((e Env)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((external (xa-try (lambda () -> (list str) (ch/compiler-command "AARCH64_CC" (list "aarch64-linux-gnu-gcc")))))
+         (cc (if (eq (at external 0) 'ok) (at external 1) nil))
+         (qemu (or (sh/find-qemu-aarch64) "")) (wd (w e "a64"))
          (a (make-Env (Env-root e) "" wd cc "aarch64-linux" "aarch64-none" (list qemu))) (probe (cat wd "/probe")))
     (sh/mkdir-p wd)
-    (write-file (cat probe ".c") "#include <stdlib.h>\nint main(void) { return abs(0); }\n")
     (cond
       ((not (equal (Env-host e) "x86-64-linux")) 0)
-      ((or (equal cc "") (equal qemu "")
-           (not (fx= (at (sh/exec-cmd (list cc "-static" (cat probe ".c") "-o" probe) "") 0) 0)))
+      ;; Quiet standalone C probe: absence is an external dependency skip, not a failed Alien build.
+      ((or (null cc) (equal qemu "")
+           (not (and (fx= (at (sh/exec-cmd (append cc (list "-static" "-x" "c" "-" "-lm" "-pthread" "-o" probe))
+                                           "int main(void){return 0;}\n") 0) 0)
+                     (fx= (at (sh/exec-cmd (list qemu probe) "") 0) 0))))
        (progn (print "[SKIP] native_host_test AArch64 run: qemu-aarch64 or a static aarch64-linux-gnu-gcc link not available") 0))
       ((not (build-parts a)) 1)
       (t (check-all a (list "leaf") "aarch64" (list "-static"))))))
@@ -84,13 +88,13 @@
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((o (parse-opts (cdr (sys-argv)) "." "")) (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang") ""))
+  (let* ((o (parse-opts (cdr (sys-argv)) "." "")) (cc (ch/cc-command))
          (u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
          (host (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux") (t "")))
          (bare (if (equal host "x86-64-linux") "x86-64-none" "aarch64-none")))
     (cond
       ((null o) (progn (print-err "usage: native_host_test.aln [--root <checkout>] [--dump <dir>]") 2))
-      ((or (equal cc "") (equal host ""))
+      ((or (null cc) (equal host ""))
        (progn (print "[SKIP] native_host_test: needs Linux on x86-64 or AArch64 and a C compiler") (print "NATIVE_HOST_TEST_OK") 0))
       (t (if (fx= (sh/with-temp-dir "ag-native-host" (lambda ((wd str)) -> i64
                     (run-all (make-Env (car o) (cdr o) wd cc host bare nil)))) 0)

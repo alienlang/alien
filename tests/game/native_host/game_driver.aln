@@ -7,6 +7,7 @@
 (import nh_trace :as nt)
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c frame-ok "ag_jni_frame_ok" ((out c-ptr) (cap i64) (n i64)) -> i64)
 (extern-c b-open "ag_bridge_open" ((mu-size i32) (cv-size i32)) -> c-ptr)
 (extern-c b-close "ag_bridge_close" ((q c-ptr)) -> i32)
@@ -50,9 +51,12 @@
 
 ;; Play all games on one queue, then print the digest. 128 bytes hold a mutex or a condition of any host.
 (def main () -> i64 (!io !ffi)
-  (progn
-    (nt/nh-open (not (null (member "--dump" (sys-argv)))))
+  (let ((context (nt/nh-open (not (null (member "--dump" (sys-argv)))))))
     (nt/nh-w32! (ovr-p) 0 1448036161) (nt/nh-w32! (ovr-p) 4 1)
-    (let* ((out (c-calloc 1 524288)) (q (b-open 128 128)) (n (if (= q 0) -2 (games q out 0 0))))
-      (if (and (fx= n 72) (fx= (b-close q) 0)) (progn (print (cat "GAME_OK frames=" (str n) " " (nt/nh-digest))) 0)
-        (progn (print (cat "MISMATCH frame " (str n))) 1)))))
+    (let* ((out (c-calloc 1 524288)) (q (b-open 128 128)) (n (if (= q 0) -2 (games q out 0 0)))
+           (status (if (and (fx= n 72) (fx= (b-close q) 0))
+                     (progn (print (cat "GAME_OK frames=" (str n) " " (nt/nh-digest))) 0)
+                     (progn (print (cat "MISMATCH frame " (str n))) 1))))
+      (c-free out)
+      (c-free context)
+      status)))

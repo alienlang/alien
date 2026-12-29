@@ -4,12 +4,13 @@
 ;;;    or external module (e.g. dw.*, acr_raft, db.{vector*,fts*,jsonb*,graph*,aql_multi,...}).
 ;;; 2. Runs in-memory unit regressions verifying 2-hop transitive and external-module leak rejection.
 ;;; 3. Compiles and tests lib/db/embed_mods/embed_lite_wasm.aln end-to-end on Node.js and Bun (when present).
-;;; 4. Compiles and tests lib/db/embed_mods/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux
+;;; 4. Compiles and tests lib/db/embed_mods/embed_lite_c.aln with a Pure-Alien ABI driver and aarch64-linux
 ;;;    (ELF64 header check + QEMU execution when aarch64-linux-gnu-gcc and qemu-aarch64 are present).
 ;;; Run with: ALIEN_MACRO_CACHE=... build/alien --strict-types -O2 --lib-dir lib \
 ;;;             --file tests/db/w12_lite_import_gate_test.aln --run main
 
 (import devtools.mod_path :as mp)
+(import ml.cabi_words :only (WordsOk WordsErr split-shell-words))
 
 ;; Trim trailing ASCII whitespace (\n, \r, space, tab) from s up to length n.
 (def- trim-end ((s str) (n i64)) -> str
@@ -243,6 +244,27 @@
          (r (sys-exec (list "sh" "-c" cmd) "")))
     (rtrim (at r 1))))
 
+;; Honor CC without shell evaluation; use the shared pure tokenizer so this suite stays strict.
+(def- cc-command () -> (list str) !exec
+  (let* ((r (sys-exec (list "sh" "-c" "if [ \"${CC+x}\" = x ]; then printf 'SET\\n%s' \"$CC\"; fi") ""))
+         (text (at r 1)))
+    (cond
+      ((not (fx= (at r 0) 0)) (error "cannot read CC"))
+      ((starts-with-p text "SET\n")
+       (match (split-shell-words (sub text 4 (len text)))
+         ((WordsErr msg) (error (cat "invalid CC: " msg)))
+         ((WordsOk words)
+          (if (or (null words) (equal (car words) "")) (error "invalid CC: empty command")
+            (let ((which (sys-exec (list "sh" "-c" "command -v \"$1\"" "_" (car words)) "")))
+              (if (not (fx= (at which 0) 0)) (error (cat "CC executable not found: " (car words)))
+                (cons (rtrim (at which 1)) (cdr words))))))))
+      (t
+       (let ((cc (find-tool "cc")) (gcc (find-tool "gcc")) (clang (find-tool "clang")))
+         (cond ((not (equal cc "")) (list cc))
+               ((not (equal gcc "")) (list gcc))
+               ((not (equal clang "")) (list clang))
+               (t nil)))))))
+
 ;; Inline JS verification harness for all 10 embed_lite_wasm.aln database exports and bounds checks.
 (def- wasm-lite-verify-js () -> str
   (cat
@@ -321,55 +343,20 @@
     "  console.log('EMBED_LITE_WASM_E2E_OK');\n"
     "}).catch((err) => { console.error(err); process.exit(1); });\n"))
 
-;; Inline C11 verification harness for all 5 embed_lite_c.aln C-ABI exports + fail-closed bounds checks.
-(def- embed-lite-c-harness () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "extern int64_t alndb_lite_pk_batch(int64_t n_rows, int64_t n_lookups);\n"
-    "extern int64_t alndb_lite_idx_batch(int64_t n_rows, int64_t n_lookups);\n"
-    "extern int64_t alndb_lite_sum_ge(int64_t n_rows, int64_t thresh, int64_t reps);\n"
-    "extern int64_t alndb_lite_wal_roundtrip(int64_t n_rows);\n"
-    "extern int64_t alndb_lite_reactive_delta(int64_t n_rows, int64_t n_ticks, int64_t thresh);\n"
-    "static int64_t gen_bal(int64_t id) { return ((id * 7919) + 13) % 100000; }\n"
-    "static int64_t gen_code(int64_t id) { return ((id * 31337) + 7) % 5000; }\n"
-    "static int64_t probe_key(int64_t i, int64_t n) { return ((i % n) * (2654435761LL % n)) % n; }\n"
-    "int main(void) {\n"
-    "  const int64_t N = 500, PK_N = 2000, IDX_N = 500;\n"
-    "  int64_t want_pk = 0, want_idx = 0, want_sum = 0;\n"
-    "  for (int64_t i = 0; i < PK_N; i++) want_pk += gen_bal(probe_key(i, N));\n"
-    "  for (int64_t i = 0; i < IDX_N; i++) {\n"
-    "    int64_t c = gen_code(probe_key(i, N));\n"
-    "    for (int64_t id = 0; id < N; id++) if (gen_code(id) == c) want_idx += gen_bal(id);\n"
-    "  }\n"
-    "  for (int64_t id = 0; id < N; id++) { int64_t b = gen_bal(id); if (b >= 50000) want_sum += b; }\n"
-    "  int64_t bals[128];\n"
-    "  for (int64_t id = 0; id < 128; id++) bals[id] = gen_bal(id);\n"
-    "  for (int64_t i = 0; i < 400; i++) bals[(i * 37) % 128] = (i * 7919 + 101) % 100000;\n"
-    "  int64_t want_react = 0;\n"
-    "  for (int64_t id = 0; id < 128; id++) if (bals[id] >= 50000) want_react += bals[id];\n"
-    "  int64_t got_pk = alndb_lite_pk_batch(N, PK_N);\n"
-    "  int64_t got_idx = alndb_lite_idx_batch(N, IDX_N);\n"
-    "  int64_t got_sum = alndb_lite_sum_ge(N, 50000, 3);\n"
-    "  int64_t got_wal = alndb_lite_wal_roundtrip(64);\n"
-    "  int64_t got_react = alndb_lite_reactive_delta(128, 400, 50000);\n"
-    "  if (got_pk != want_pk) { fprintf(stderr, \"FAIL pk %lld != %lld\\n\", (long long)got_pk, (long long)want_pk); return 1; }\n"
-    "  if (got_idx != want_idx) { fprintf(stderr, \"FAIL idx %lld != %lld\\n\", (long long)got_idx, (long long)want_idx); return 1; }\n"
-    "  if (got_sum != want_sum) { fprintf(stderr, \"FAIL sum %lld != %lld\\n\", (long long)got_sum, (long long)want_sum); return 1; }\n"
-    "  if (got_wal != 65) { fprintf(stderr, \"FAIL wal %lld != 65\\n\", (long long)got_wal); return 1; }\n"
-    "  if (got_react != want_react) { fprintf(stderr, \"FAIL react %lld != %lld\\n\", (long long)got_react, (long long)want_react); return 1; }\n"
-    "  if (alndb_lite_pk_batch(0, 10) != -1) { fprintf(stderr, \"FAIL bounds pk low\\n\"); return 1; }\n"
-    "  if (alndb_lite_pk_batch(10, 1000001) != -1) { fprintf(stderr, \"FAIL bounds pk cap\\n\"); return 1; }\n"
-    "  if (alndb_lite_idx_batch(10, 200001) != -1) { fprintf(stderr, \"FAIL bounds idx cap\\n\"); return 1; }\n"
-    "  if (alndb_lite_sum_ge(10, 50000, 10001) != -1) { fprintf(stderr, \"FAIL bounds sum cap\\n\"); return 1; }\n"
-    "  if (alndb_lite_wal_roundtrip(0) != -1) { fprintf(stderr, \"FAIL bounds wal low\\n\"); return 1; }\n"
-    "  if (alndb_lite_wal_roundtrip(100001) != -1) { fprintf(stderr, \"FAIL bounds wal cap\\n\"); return 1; }\n"
-    "  if (alndb_lite_reactive_delta(10, 100001, 50000) != -1) { fprintf(stderr, \"FAIL bounds react ticks cap\\n\"); return 1; }\n"
-    "  if (alndb_lite_reactive_delta(4097, 10, 50000) != -1) { fprintf(stderr, \"FAIL bounds react rows cap\\n\"); return 1; }\n"
-    "  printf(\"EMBED_LITE_C_OK\\n\");\n"
-    "  return 0;\n"
-    "}\n"))
+;; Derive the native target rather than assuming the machine architecture.
+(def- host-target () -> str !exec
+  (let ((u (rtrim (at (sys-exec (list "uname" "-sm") "") 1))))
+    (cond ((equal u "Linux x86_64") "x86-64-linux")
+          ((equal u "Linux aarch64") "aarch64-linux")
+          ((equal u "Darwin x86_64") "x86-64-apple-darwin")
+          ((equal u "Darwin arm64") "aarch64-apple-darwin")
+          (t (error "unsupported native target")))))
+
+;; Compile the real Pure-Alien driver for the requested target with strict verification.
+(def- driver-object ((obj str) (target str)) -> (tuple i64 str str) !exec
+  (let ((r (sys-exec (list "build/alien" "--target" target "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib"
+                          "--file" "tests/db/fixtures/embed_lite_driver.aln" "--out-obj" obj) "")))
+    (vec (at r 0) (at r 1) (at r 2))))
 
 ;; Parse a non-negative base-10 ASCII integer from s, skipping leading whitespace.
 (def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -521,75 +508,78 @@
                         "unit-regression: missing-arm-libc-err-p matches exact missing header/crt/libc/flag errors"))))
     (fx+ (if neg-ok 0 1) (if pos-ok 0 1))))
 
-;; Probe whether cross-GCC can compile and link a minimal C11 program against AArch64 target libc.
+;; Probe only cross-GCC and AArch64 target libc with a standalone one-line C consumer.
 ;; Returns (cons 0 "") on success, (cons 1 first-stderr-line) ONLY when stderr clearly indicates missing
 ;; AArch64 target libc/headers, or (cons 2 first-stderr-line) on any other compiler/environment failure.
 (def- arm-cc-has-libc-p ((arm-cc str) (tmp str)) -> (pair i64 str) (!fs !exec)
-  (let* ((pc (cat tmp "/a64_libc_probe.c"))
-         (pb (cat tmp "/a64_libc_probe"))
-         (_ (write-file pc "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\nint main(void) { return 0; }\n"))
-         (r (sys-exec (list arm-cc "-std=c11" pc "-pthread" "-lm" "-o" pb) ""))
+  (let* ((pb (cat tmp "/a64_libc_probe"))
+         (r (sys-exec (list arm-cc "-x" "c" "-" "-pthread" "-lm" "-o" pb)
+                      "int main(void){return 0;}\n"))
          (err (at r 2)))
     (cond
       ((fx= (at r 0) 0) (cons 0 ""))
       ((missing-arm-libc-err-p err) (cons 1 (first-line err)))
       (t (cons 2 (first-line err))))))
 
-;; Compile and verify lib/db/embed_mods/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux, returning fail count.
-(def- test-embed-lite-c ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
+;; Compile and verify embed_lite_c with the Pure-Alien ABI driver natively and on AArch64.
+(def- test-embed-lite-c ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((obj-x64 (cat tmp "/embed_lite_c_x64.o"))
          (obj-arm (cat tmp "/embed_lite_c_arm64.o"))
-         (c-path (cat tmp "/harness_lite_c.c"))
+         (c-path (cat tmp "/harness_lite_alien.o"))
+         (driver-arm (cat tmp "/harness_lite_arm.o"))
          (bin-x64 (cat tmp "/harness_lite_c_x64"))
          (bin-arm (cat tmp "/harness_lite_c_arm64"))
-         (bx (sys-exec (list "build/alien" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+         (host (host-target))
+         (bx (sys-exec (list "build/alien" "--target" host "--verify-ir" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
                              "--file" "lib/db/embed_mods/embed_lite_c.aln" "--out-obj" obj-x64) ""))
-         (ba (sys-exec (list "build/alien" "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_mods/embed_lite_c.aln" "--out-obj" obj-arm) "")))
+         (ba (sys-exec (list "build/alien" "--target" "aarch64-linux" "--verify-ir" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
+                             "--file" "lib/db/embed_mods/embed_lite_c.aln" "--out-obj" obj-arm) ""))
+         (dx (driver-object c-path host))
+         (da (driver-object driver-arm "aarch64-linux")))
     (cond
       ((not (fx= (at bx 0) 0))
        (progn (print (cat "  [FAIL] compile embed_lite_c x86-64: " (at bx 2))) 1))
       ((not (fx= (at ba 0) 0))
        (progn (print (cat "  [FAIL] compile embed_lite_c aarch64-linux: " (at ba 2))) 1))
+      ((or (not (fx= (at dx 0) 0)) (not (fx= (at da 0) 0)))
+       (progn (print (cat "  [FAIL] compile Pure-Alien lite driver: " (at dx 2) (at da 2))) 1))
       (t
-       (let* ((_ (write-file c-path (embed-lite-c-harness)))
-              (arm-ok (elf64-aarch64-obj-p obj-arm))
+       (let* ((arm-ok (and (elf64-aarch64-obj-p obj-arm) (elf64-aarch64-obj-p driver-arm)))
               (_ (print (cat (if arm-ok "  [PASS] " "  [FAIL] ")
                              "embed_lite_c aarch64-linux valid ELF64 AArch64 relocatable object")))
               (f0 (if arm-ok 0 1))
-              (cc (let ((c1 (find-tool "cc")))
-                    (if (not (equal c1 "")) c1 (find-tool "gcc"))))
-              (f1 (if (equal cc "")
-                    (progn (print "  [SKIP] embed_lite_c x86-64 C11 harness: cc/gcc not found") f0)
-                    (let ((lc (sys-exec (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                              c-path obj-x64 "-pthread" "-lm" "-o" bin-x64) "")))
+              (cc (cc-command))
+              (f1 (if (null cc)
+                    (progn (print "  [SKIP] embed_lite_c native Pure-Alien ABI driver: C compiler not found") f0)
+                    (let ((lc (sys-exec (append cc (list "-rdynamic" "-O1" "-Wall" "-Wextra" "-Werror"
+                                                       c-path obj-x64 "-pthread" "-lm" "-ldl" "-o" bin-x64)) "")))
                       (if (not (fx= (at lc 0) 0))
-                        (progn (print (cat "  [FAIL] link embed_lite_c x86-64 C11 harness: " (at lc 2))) (fx+ f0 1))
+                        (progn (print (cat "  [FAIL] link embed_lite_c native Pure-Alien ABI driver: " (at lc 2))) (fx+ f0 1))
                         (let ((rr (sys-exec (list bin-x64) "")))
                           (if (and (fx= (at rr 0) 0) (contains-p (at rr 1) "EMBED_LITE_C_OK"))
-                            (progn (print "  [PASS] embed_lite_c x86-64 C11 harness (PK, B+Tree, ColSegment, WAL, reactive)") f0)
-                            (progn (print (cat "  [FAIL] run embed_lite_c x86-64 C11 harness: " (at rr 2))) (fx+ f0 1))))))))
+                            (progn (print "  [PASS] embed_lite_c native Pure-Alien ABI driver (PK, B+Tree, ColSegment, WAL, reactive)") f0)
+                            (progn (print (cat "  [FAIL] run embed_lite_c native Pure-Alien ABI driver: " (at rr 2))) (fx+ f0 1))))))))
               (arm-cc (find-tool "aarch64-linux-gnu-gcc"))
               (qemu (find-tool "qemu-aarch64"))
               (f2 (if (or (equal arm-cc "") (equal qemu ""))
                     (progn
-                      (print "  [SKIP] embed_lite_c aarch64-linux QEMU C11 harness: aarch64-linux-gnu-gcc or qemu-aarch64 not found")
+                      (print "  [SKIP] embed_lite_c aarch64-linux QEMU Pure-Alien ABI driver: aarch64-linux-gnu-gcc or qemu-aarch64 not found")
                       f1)
                     (let ((probe (arm-cc-has-libc-p arm-cc tmp)))
                       (cond
                         ((fx= (car probe) 1)
                          (progn
-                           (print (cat "  [SKIP] embed_lite_c aarch64-linux QEMU C11 harness: aarch64-linux-gnu-gcc lacks AArch64 target libc (" (cdr probe) ")"))
+                           (print (cat "  [SKIP] embed_lite_c aarch64-linux QEMU Pure-Alien ABI driver: aarch64-linux-gnu-gcc lacks AArch64 target libc (" (cdr probe) ")"))
                            f1))
                         ((not (fx= (car probe) 0))
                          (progn
                            (print (cat "  [FAIL] embed_lite_c aarch64-linux C11 libc probe failed: " (cdr probe)))
                            (fx+ f1 1)))
                         (t
-                         (let ((la (sys-exec (list arm-cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
-                                                   c-path obj-arm "-pthread" "-lm" "-o" bin-arm) "")))
+                         (let ((la (sys-exec (list arm-cc "-rdynamic" "-O1" "-Wall" "-Wextra" "-Werror"
+                                                   driver-arm obj-arm "-pthread" "-lm" "-ldl" "-o" bin-arm) "")))
                            (if (not (fx= (at la 0) 0))
-                             (progn (print (cat "  [FAIL] link embed_lite_c aarch64-linux C11 harness: " (at la 2))) (fx+ f1 1))
+                             (progn (print (cat "  [FAIL] link embed_lite_c aarch64-linux Pure-Alien ABI driver: " (at la 2))) (fx+ f1 1))
                              (let* ((sr (sys-exec (list "sh" "-c"
                                                         "for d in \"$(\"$1\" -print-sysroot 2>/dev/null || true)\" /usr/aarch64-linux-gnu; do if [ -n \"$d\" ] && [ -e \"$d/lib/ld-linux-aarch64.so.1\" ]; then printf '%s' \"$d\"; break; fi; done"
                                                         "_" arm-cc)
@@ -598,8 +588,8 @@
                                     (qargv (if (not (equal ldp "")) (list qemu "-L" ldp bin-arm) (list qemu bin-arm)))
                                     (ra (sys-exec qargv "")))
                                (if (and (fx= (at ra 0) 0) (contains-p (at ra 1) "EMBED_LITE_C_OK"))
-                                 (progn (print "  [PASS] embed_lite_c aarch64-linux QEMU C11 harness") f1)
-                                 (progn (print (cat "  [FAIL] run embed_lite_c aarch64-linux QEMU C11 harness: " (at ra 2))) (fx+ f1 1))))))))))))
+                                 (progn (print "  [PASS] embed_lite_c aarch64-linux QEMU Pure-Alien ABI driver") f1)
+                                 (progn (print (cat "  [FAIL] run embed_lite_c aarch64-linux Pure-Alien ABI driver: " (at ra 2))) (fx+ f1 1))))))))))))
          f2)))))
 
 ;; Module files among the entries of lib/db/, topic folders included.
@@ -608,7 +598,7 @@
     (let ((n (len (car es)))) (db-sources (cdr es) (if (and (fx> n 4) (equal (sub (car es) (fx- n 4) n) ".aln")) (cons (cat "lib/db/" (car es)) acc) acc)))))
 
 ;; Entry point: run unit regressions, strict allowlist import-graph gate, and E2E lite Wasm & C-ABI checks.
-(def main () -> i64 (!io !fs !fs-ro !exec)
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((paths (db-sources (mp/package-files "lib/db") nil))
          (g (build-graph-loop paths (map)))
          (cores (core-lite-modules))

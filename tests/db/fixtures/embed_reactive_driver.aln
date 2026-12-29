@@ -1,0 +1,168 @@
+;;; Exact C-ABI regression driver for embed_reactive, without a C test body.
+;;; Full-width signed values use int; host pointers use the unsigned c-ptr FFI.
+
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-open "alndb_react_open" () -> c-ptr)
+(extern-c c-close "alndb_react_close" ((h c-ptr)) -> void)
+(extern-c c-subscribe-table "alndb_react_subscribe_table" ((h c-ptr) (table i32) (kind i32) (lo int) (hi int)) -> i32)
+(extern-c c-unsubscribe "alndb_react_unsubscribe" ((h c-ptr) (id i32)) -> i32)
+(extern-c c-put-i64 "alndb_react_put_i64" ((h c-ptr) (table i32) (key int) (value int)) -> i32)
+(extern-c c-del "alndb_react_del" ((h c-ptr) (table i32) (key int)) -> i32)
+(extern-c c-poll-dirty "alndb_react_poll_dirty" ((h c-ptr) (id i32)) -> i32)
+(extern-c c-result-i64 "alndb_react_result_i64" ((h c-ptr) (id i32)) -> int)
+(extern-c c-result-aux "alndb_react_result_aux" ((h c-ptr) (id i32)) -> int)
+(extern-c c-version "alndb_react_version" ((h c-ptr) (id i32)) -> int)
+(extern-c c-revision "alndb_react_revision" ((h c-ptr)) -> int)
+(extern-c c-dirty-mask "alndb_react_dirty_mask" ((h c-ptr)) -> int)
+
+;; Resolve lifecycle exports of the linked library, not the standalone runtime.
+(def- lifecycle ((name str)) -> i64 !ffi
+  (call-c-fn (c-fn () -> i32) (c-dlsym 0 name)))
+
+;; The library clears its thread-local error on each successful export.
+(def- alien-last-error () -> c-ptr !ffi
+  (call-c-fn (c-fn () -> c-ptr) (c-dlsym 0 "alien_last_error")))
+
+;; Preserve the original assertion order and report its original C line.
+(def- check ((ok bool) (line i64)) -> i64 !io
+  (if ok 0 (error (cat "REACT_ABI_FAIL C line " (str line)))))
+
+;; Full-width marshaling, revisions, exact 128-bit sums and per-query dirtiness.
+(def- reactive ((h c-ptr) (other c-ptr)) -> i64 (!io !ffi)
+  (check (= (c-put-i64 h 0 -9223372036854775808 9223372036854775807) 1) 13)
+  (let* ((point (c-subscribe-table h 0 1 -9223372036854775808 0))
+         (count (c-subscribe-table h 0 2 0 9223372036854775807))
+         (sum (c-subscribe-table h 0 3 -9223372036854775808 9223372036854775807))
+         (disjoint (c-subscribe-table h 31 1 -9223372036854775808 0)))
+    (check (and (= point 1) (= count 2) (= sum 3) (= disjoint 4)) 18)
+    (check (and (= (c-result-i64 h point) 9223372036854775807) (= (c-result-aux h point) 1)) 19)
+    (check (= (lifecycle "alien_lib_thread_detach") 0) 20)
+    (check (and (= (c-result-i64 h point) 9223372036854775807) (= (c-result-aux h point) 1)) 21)
+    (check (and (= (c-result-i64 h count) 1) (= (c-poll-dirty h point) 0)) 22)
+    (check (and (= (c-version h point) 0) (= (c-dirty-mask h) 0)) 23)
+    (check (and (= (c-put-i64 other 0 -9223372036854775808 7) 1) (= (c-dirty-mask other) 0)) 24)
+    (check (= (c-put-i64 h 0 9223372036854775807 9223372036854775807) 1) 25)
+    (check (and (= (c-revision h) 2) (= (c-poll-dirty h point) 0)) 26)
+    (check (and (= (c-result-i64 h sum) 9223372036854775807) (= (c-version h sum) 1)) 27)
+    (check (and (= (c-poll-dirty h sum) 1) (= (c-result-i64 h sum) (- 0 2))) 28)
+    (check (and (= (c-result-aux h sum) 0) (= (c-dirty-mask h) 1)) 29)
+    (check (= (c-put-i64 h 31 -9223372036854775808 17) 1) 30)
+    (check (= (c-dirty-mask h) 2147483649) 31)
+    (check (and (= (c-poll-dirty h count) 1) (= (c-result-i64 h count) 2)) 32)
+    (check (= (c-dirty-mask h) 2147483648) 33)
+    (check (and (= (c-poll-dirty h disjoint) 1) (= (c-result-i64 h disjoint) 17)) 34)
+    (check (= (c-put-i64 h 0 -9223372036854775808 -9223372036854775808) 1) 35)
+    (check (= (c-put-i64 h 0 -9223372036854775808 9223372036854775807) 1) 36)
+    (check (and (= (c-version h point) 2) (= (c-version h count) 3)) 37)
+    (check (= (c-dirty-mask h) 1) 38)
+    (check (and (= (c-poll-dirty h point) 0) (= (c-poll-dirty h count) 0)) 39)
+    (check (and (= (c-poll-dirty h sum) 0) (= (c-dirty-mask h) 0)) 40)
+    (check (and (= (c-put-i64 h 0 -9223372036854775808 9223372036854775807) 0) (= (c-revision h) 5)) 41)
+    (check (= (c-put-i64 h 0 -9223372036854775808 -9223372036854775808) 1) 42)
+    (check (= (c-put-i64 h 0 9223372036854775807 -9223372036854775808) 1) 43)
+    (check (and (= (c-poll-dirty h sum) 1) (= (c-result-i64 h sum) 0)) 44)
+    (check (= (c-result-aux h sum) (- 0 1)) 45)
+    (check (= (c-put-i64 h 0 0 (- 0 3)) 1) 46)
+    (check (and (= (c-poll-dirty h sum) 1) (= (c-result-i64 h sum) (- 0 3))) 47)
+    (check (= (c-result-aux h sum) (- 0 2)) 48)
+    (check (and (= (c-del h 0 -9223372036854775808) 1) (= (c-del h 0 -9223372036854775808) 0)) 49)
+    (check (and (= (c-poll-dirty h point) 1) (= (c-result-aux h point) 0)) 50)
+    (let ((moved (c-subscribe-table h 0 1 0 0)))
+      (check (and (= moved 5) (= (c-result-i64 h moved) (- 0 3))) 52))
+    (check (and (= (c-poll-dirty h sum) 1) (= (c-result-i64 h sum) (- 9223372036854775807 2))) 53)
+    (check (and (= (c-result-aux h sum) (- 0 1)) (= (c-revision h) 9)) 54)
+    (check (and (= (c-poll-dirty h count) 1) (= (c-result-i64 h count) 0)) 55)
+    (check (and (= (c-dirty-mask h) 0) (= (c-revision other) 1)) 56)
+    (check (= (alien-last-error) 0) 57)
+    0))
+
+;; Execute every loop assertion, including all subscription reuse rounds.
+(def- fill ((h c-ptr) (i i64)) -> i64 (!io !ffi)
+  (if (= i 256) 0
+    (progn (check (= (c-put-i64 h 1 i i) 1) 66) (fill h (+ i 1)))))
+
+;; Register the remaining slots and check fresh result/version on reuse.
+(def- subscribe ((h c-ptr) (i i64) (reuse bool)) -> i64 (!io !ffi)
+  (if (> i 64) 0
+    (let ((id (c-subscribe-table h 1 2 0 255)))
+      (check (if reuse (and (= id i) (= (c-version h id) 0) (= (c-result-i64 h id) 255)) (= id i))
+             (if reuse 86 67))
+      (subscribe h (+ i 1) reuse))))
+
+;; Poll every intermediate subscription, not just the last slot.
+(def- poll ((h c-ptr) (i i64)) -> i64 (!io !ffi)
+  (if (= i 64) 0
+    (progn (check (and (= (c-poll-dirty h i) 0) (= (c-version h i) 2)) 75) (poll h (+ i 1)))))
+
+;; Unsubscribe dirty slots and prove that each is still live until removed.
+(def- unsubscribe ((h c-ptr) (i i64) (line i64)) -> i64 (!io !ffi)
+  (if (> i 64) 0
+    (progn (check (= (c-unsubscribe h i) 1) line) (unsubscribe h (+ i 1) line))))
+
+;; Exhaust and reuse all slots three times, as in the original nested loop.
+(def- reuse ((h c-ptr) (round i64)) -> i64 (!io !ffi)
+  (if (= round 3) 0
+    (progn (subscribe h 2 t) (check (= (c-subscribe-table h 1 2 0 255) -2) 88)
+           (unsubscribe h 2 89) (reuse h (+ round 1)))))
+
+;; Invalid handles, exact table/subscription capacities and dirty slot reuse.
+(def- capacity ((h c-ptr)) -> i64 (!io !ffi)
+  (check (= (c-put-i64 0 0 0 0) (- 0 1)) 60)
+  (check (= (c-subscribe-table h (- 0 1) 1 0 0) (- 0 1)) 61)
+  (check (= (c-subscribe-table h 32 1 0 0) (- 0 1)) 62)
+  (check (= (c-subscribe-table h 1 0 0 0) (- 0 1)) 63)
+  (check (= (c-subscribe-table h 1 2 1 0) (- 0 1)) 64)
+  (check (and (= (c-poll-dirty h 0) (- 0 1)) (= (c-version h 2147483647) (- 0 1))) 65)
+  (fill h 0)
+  (subscribe h 2 nil)
+  (check (= (c-subscribe-table h 1 2 0 255) (- 0 2)) 68)
+  (check (and (= (c-put-i64 h 1 256 0) (- 0 2)) (= (c-revision h) 257)) 69)
+  (check (and (= (c-version h 64) 0) (= (c-dirty-mask h) 0)) 70)
+  (check (and (= (c-del h 1 0) 1) (= (c-poll-dirty h 64) 1)) 71)
+  (check (and (= (c-result-i64 h 64) 255) (= (c-dirty-mask h) 2)) 72)
+  (check (and (= (c-put-i64 h 1 256 0) 1) (= (c-poll-dirty h 64) 1)) 73)
+  (check (and (= (c-result-i64 h 64) 256) (= (c-version h 64) 2)) 74)
+  (poll h 2)
+  (check (and (= (c-dirty-mask h) 0) (= (c-revision h) 259)) 76)
+  (check (and (= (c-del h 1 256) 1) (= (c-dirty-mask h) 2)) 78)
+  (unsubscribe h 2 79)
+  (check (= (c-dirty-mask h) 0) 80)
+  (check
+    (and (= (c-unsubscribe h 2) (- 0 1))
+      (= (c-unsubscribe h 0) (- 0 1))
+      (= (c-unsubscribe h 65) (- 0 1)))
+    81)
+  (check
+    (and (= (c-poll-dirty h 2) (- 0 1))
+      (= (c-version h 2) (- 0 1))
+      (= (c-result-i64 h 2) 0))
+    82)
+  (reuse h 0)
+  (check (= (alien-last-error) 0) 91)
+  0)
+
+;; A sum can change only its high word while the low word stays zero.
+(def- high-word-only () -> i64 (!io !ffi)
+  (let (((h c-ptr) (c-open)))
+    (check (and (not (= h 0)) (= (c-subscribe-table h 0 3 -9223372036854775808 9223372036854775807) 1)) 95)
+    (check (and (= (c-result-i64 h 1) 0) (= (c-result-aux h 1) 0)) 96)
+    (check (= (c-put-i64 h 0 1 -9223372036854775808) 1) 97)
+    (check (= (c-put-i64 h 0 2 -9223372036854775808) 1) 98)
+    (check (= (c-poll-dirty h 1) 1) 99)
+    (check (and (= (c-result-i64 h 1) 0) (= (c-result-aux h 1) (- 0 1))) 100)
+    (check (= (alien-last-error) 0) 101)
+    (c-close h)
+    0))
+
+;; Drive the same lifecycle, isolated handles and all three assertion families.
+(def main () -> i64 (!io !ffi)
+  (check (= (lifecycle "alien_lib_init") 0) 105)
+  (let (((h c-ptr) (c-open)) ((other c-ptr) (c-open)))
+    (check (and (not (= h 0)) (not (= other 0)) (not (= h other))) 107)
+    (check (= (c-subscribe-table other 31 1 0 0) 1) 108)
+    (reactive h other) (capacity other) (high-word-only)
+    (c-close h) (c-close other) (c-close 0))
+  (check (= (lifecycle "alien_lib_thread_detach") 0) 113)
+  (check (= (lifecycle "alien_lib_shutdown") 0) 114)
+  (print "REACT_ABI_OK")
+  0)

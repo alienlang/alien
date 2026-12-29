@@ -8,6 +8,7 @@
   (import fs_safe :as fs-safe)
   (import sh :as sh)
   (import str :as s)
+  (import ml.cabi_words :as cw)
   (export WordsRes WordsOk WordsErr
           CcRes CcOk CcMissing CcErr
           FlagQuad FlagsOk FlagsErr
@@ -35,10 +36,16 @@
           clang-native-flags
           compile-and-link-cabi!)
 
-  ;; Result of POSIX shell-word tokenization: valid word list or syntax error.
+  ;; Keep the public result constructors stable while sharing the pure tokenizer.
   (data WordsRes
     (WordsOk (words (list str)))
     (WordsErr (msg str)))
+
+  ;; Translate the pure tokenizer result to this facade's existing public result.
+  (def split-shell-words ((src str)) -> WordsRes
+    (match (cw/split-shell-words src)
+      ((cw/WordsOk words) (WordsOk words))
+      ((cw/WordsErr msg) (WordsErr msg))))
 
   ;; Result of C11 compiler discovery: resolved argv, absent compiler, or invalid configuration.
   (data CcRes
@@ -50,62 +57,6 @@
   (data FlagQuad
     (FlagsOk (cppf (list str)) (cf (list str)) (ldf (list str)) (ldl (list str)))
     (FlagsErr (msg str)))
-
-  ;; Check whether ASCII byte code c is POSIX shell word whitespace (space, tab, LF, CR).
-  (def- sh-ws-byte? ((c i64)) -> bool
-    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
-
-  ;; Check whether ASCII byte code c is escapable inside POSIX double quotes.
-  (def- sh-dq-esc-byte? ((c i64)) -> bool
-    (or (fx= c 34) (fx= c 92) (fx= c 36) (fx= c 96)))
-
-  ;; Linear-time affine !strbuf POSIX shell-word tokenizer rejecting unterminated quotes and trailing escapes.
-  (def- split-sh-loop ((src str) (i i64) (n i64) (mode i64) (cur !strbuf) (has-tok bool) (acc (list str))) -> WordsRes
-    (if (fx>= i n)
-      (cond
-        ((fx= mode 1) (WordsErr "unterminated single quote"))
-        ((fx= mode 2) (WordsErr "unterminated double quote"))
-        (t (WordsOk (reverse (if has-tok (cons (strbuf-to-str cur) acc) acc)))))
-      (let ((c (char-code-at src i)))
-        (cond
-          ((fx= mode 1)
-           (if (fx= c 39)
-             (split-sh-loop src (fx+ i 1) n 0 cur t acc)
-             (split-sh-loop src (fx+ i 1) n 1 (strbuf-push-byte! cur c) t acc)))
-          ((fx= mode 2)
-           (cond
-             ((fx= c 34) (split-sh-loop src (fx+ i 1) n 0 cur t acc))
-             ((fx= c 92)
-              (if (fx< (fx+ i 1) n)
-                (let ((nx (char-code-at src (fx+ i 1))))
-                  (cond
-                    ((fx= nx 10) (split-sh-loop src (fx+ i 2) n 2 cur t acc))
-                    ((sh-dq-esc-byte? nx)
-                     (split-sh-loop src (fx+ i 2) n 2 (strbuf-push-byte! cur nx) t acc))
-                    (t (split-sh-loop src (fx+ i 2) n 2 (strbuf-push-byte! (strbuf-push-byte! cur 92) nx) t acc))))
-                (WordsErr "unterminated escape in double quote")))
-             (t (split-sh-loop src (fx+ i 1) n 2 (strbuf-push-byte! cur c) t acc))))
-          ((sh-ws-byte? c)
-           (if has-tok
-             (let ((tok (strbuf-to-str cur))
-                   ((nsb !strbuf) (strbuf-new 32)))
-               (split-sh-loop src (fx+ i 1) n 0 nsb nil (cons tok acc)))
-             (split-sh-loop src (fx+ i 1) n 0 cur nil acc)))
-          ((fx= c 39) (split-sh-loop src (fx+ i 1) n 1 cur t acc))
-          ((fx= c 34) (split-sh-loop src (fx+ i 1) n 2 cur t acc))
-          ((fx= c 92)
-           (if (fx< (fx+ i 1) n)
-             (let ((nx (char-code-at src (fx+ i 1))))
-               (if (fx= nx 10)
-                 (split-sh-loop src (fx+ i 2) n 0 cur has-tok acc)
-                 (split-sh-loop src (fx+ i 2) n 0 (strbuf-push-byte! cur nx) t acc)))
-             (WordsErr "trailing unescaped backslash")))
-          (t (split-sh-loop src (fx+ i 1) n 0 (strbuf-push-byte! cur c) t acc))))))
-
-  ;; Tokenize a POSIX shell flag or command string into words, failing closed on syntax errors.
-  (def split-shell-words ((src str)) -> WordsRes
-    (let (((sb !strbuf) (strbuf-new 32)))
-      (split-sh-loop src 0 (len src) 0 sb nil nil)))
 
   ;; Canonicalize an existing temp directory path to its symlink-free form for PTX emitters.
   (def canonical-temp-dir ((raw str)) -> (? str) (!fs-ro !try)

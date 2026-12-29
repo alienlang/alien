@@ -13,9 +13,9 @@
         (error (cat (car argv) " exited " (str (at r 0)) "\n" (at r 1) (at r 2))))))
 
   ;; Link the same bridge and drivers with or without sanitizer interposition.
-  (def- link-with ((cc str) (wd str) (bridge str) (name str) (rt str) (entry str) (flags (list str))) -> str (!exec !try)
+  (def- link-with ((cc (list str)) (wd str) (bridge str) (name str) (rt str) (entry str) (flags (list str))) -> str (!exec !try)
     (let ((bin (sh/path-join wd name)))
-      (checked (append (list cc "-rdynamic" (cat "-Wl,--defsym=main=" entry) "-Wl,--defsym=jni_test_draw=test_android_gles3_draw")
+      (checked (append (append cc (list "-rdynamic" (cat "-Wl,--defsym=main=" entry) "-Wl,--defsym=jni_test_draw=test_android_gles3_draw"))
                        (append flags
                                (list bridge (sh/path-join wd "ag.o") (sh/path-join wd "callbacks.o") (sh/path-join wd "gles3_draw.o")
                                      rt "-pthread" "-lm" "-ldl" "-o" bin))))
@@ -26,13 +26,20 @@
   (def- tagged-heap-flags ((wd str) (arch (? str))) -> (list str)
     (if (null arch) nil
       (append (list "-Wl,--wrap=malloc,--wrap=calloc,--wrap=free"
-                    "-Wl,--defsym=__wrap_malloc=tagged_malloc,--defsym=__wrap_calloc=tagged_calloc"
-                    "-Wl,--defsym=__wrap_free=tagged_free"
-                    (sh/path-join wd "tagged_heap.o"))
+                    "-Wl,--defsym=__wrap_malloc=tagged_gate_malloc,--defsym=__wrap_calloc=tagged_gate_calloc"
+                    "-Wl,--defsym=__wrap_free=tagged_gate_free"
+                    "-Wl,--defsym=tagged_real_malloc=__real_malloc,--defsym=tagged_real_calloc=__real_calloc,--defsym=tagged_real_free=__real_free"
+                    "-Wl,--defsym=xa_leafsig_tagged_malloc_4d2ec1294ab9e941=tagged_malloc"
+                    "-Wl,--defsym=xa_leafsig_tagged_real_malloc_4d2ec1294ab9e941=tagged_real_malloc"
+                    "-Wl,--defsym=xa_leafsig_tagged_calloc_718953e6255f8ae1=tagged_calloc"
+                    "-Wl,--defsym=xa_leafsig_tagged_real_calloc_718953e6255f8ae1=tagged_real_calloc"
+                    "-Wl,--defsym=xa_leafsig_tagged_free_c6f6ee9bf84c171c=tagged_free"
+                    "-Wl,--defsym=xa_leafsig_tagged_real_free_c6f6ee9bf84c171c=tagged_real_free"
+                    (sh/path-join wd "tagged_heap.o") (sh/path-join wd "tagged_gate.o"))
               (if (equal arch "x86-64") (list (sh/path-join wd "tbi.o")) nil))))
 
   ;; Link the lifecycle driver and its game ABI fixture.
-  (def link-mocks ((cc str) (wd str) (bridge str) (name str) (flags (list str)) (tagged-arch (? str))) -> str (!exec !try)
+  (def link-mocks ((cc (list str)) (wd str) (bridge str) (name str) (flags (list str)) (tagged-arch (? str))) -> str (!exec !try)
     (link-with cc wd bridge name (sh/path-join wd "runtime.o") (if (null tagged-arch) "jni_test_main" "tagged_main")
                (append flags
                        (append (list "-Wl,--defsym=alien_lib_init=jni_test_init" "-Wl,--defsym=jni_test_run=test_android_jni_lifecycle"
@@ -64,7 +71,7 @@
                    "--lib-dir" "lib" "--file" src "--out-obj" out)))
 
   ;; Link the bridge to a real game entry that supplies alien_lib_init.
-  (def link-native ((cc str) (wd str) (bridge str) (arch str) (game str) (name str)) -> str (!exec !try)
+  (def link-native ((cc (list str)) (wd str) (bridge str) (arch str) (game str) (name str)) -> str (!exec !try)
     (let ((rt (sh/path-join wd (cat name "-runtime.o"))) (driver (sh/path-join wd "native_game.o")))
       (checked (list "build/alien" "--target" (cat arch "-linux") "--lib" "--emit-lib-rt" "--rt-from" game
                      "--rt-from" bridge "--rt-from" driver "--rt-from" (sh/path-join wd "gles3_draw.o")

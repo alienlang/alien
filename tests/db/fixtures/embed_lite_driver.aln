@@ -1,0 +1,91 @@
+;;; Independent reference checks for every embed_lite_c export and original bound.
+;;; No C test code or production reference implementation is imported.
+
+(extern-c lite-pk "alndb_lite_pk_batch" ((rows i64) (lookups i64)) -> i64)
+(extern-c lite-idx "alndb_lite_idx_batch" ((rows i64) (lookups i64)) -> i64)
+(extern-c lite-sum "alndb_lite_sum_ge" ((rows i64) (threshold i64) (reps i64)) -> i64)
+(extern-c lite-wal "alndb_lite_wal_roundtrip" ((rows i64)) -> i64)
+(extern-c lite-react "alndb_lite_reactive_delta" ((rows i64) (ticks i64) (threshold i64)) -> i64)
+(extern-c lite-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+
+;; Fail on the exact comparison, naming the original C check.
+(def- check ((name str) (got i64) (want i64)) -> i64 !io
+  (if (= got want) 0 (error (cat "LITE_FAIL " name " " (str got) " != " (str want)))))
+
+;; Deterministic balance independent of the library implementation.
+(def- balance ((id i64)) -> i64 (mod (+ (* id 7919) 13) 100000))
+
+;; Deterministic secondary code independent of the library implementation.
+(def- code ((id i64)) -> i64 (mod (+ (* id 31337) 7) 5000))
+
+;; Reduce before multiplying, as the original independent C reference did.
+(def- probe ((i i64) (n i64)) -> i64 (mod (* (mod i n) (mod 2654435761 n)) n))
+
+;; Sum the exact original primary-key probe stream.
+(def- pk-reference ((n i64) (i i64) (total i64)) -> i64
+  (if (= i 0) total (pk-reference n (- i 1) (+ total (balance (probe (- i 1) n))))))
+
+;; Scan all rows for one code, retaining duplicate-code contributions.
+(def- bucket ((n i64) (c i64) (id i64) (total i64)) -> i64
+  (if (= id n) total
+    (bucket n c (+ id 1) (+ total (if (= (code id) c) (balance id) 0)))))
+
+;; Independent nested-loop secondary-index reference.
+(def- idx-reference ((n i64) (i i64) (total i64)) -> i64
+  (if (= i 0) total
+    (idx-reference n (- i 1) (+ total (bucket n (code (probe (- i 1) n)) 0 0)))))
+
+;; Independent threshold sum over the generated rows.
+(def- sum-reference ((n i64) (threshold i64) (id i64) (total i64)) -> i64
+  (if (= id n) total
+    (let ((b (balance id)))
+      (sum-reference n threshold (+ id 1) (+ total (if (>= b threshold) b 0))))))
+
+;; Initialize exactly the rows that the C reference initialized (no zeroed output buffers).
+(def- balances ((n i64) (id i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (= id n) m (balances n (+ id 1) (put m id (balance id)))))
+
+;; Apply the independent update schedule to the reference balances.
+(def- updates ((n i64) (ticks i64) (i i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (= i ticks) m
+    (updates n ticks (+ i 1) (put m (mod (* i 37) n) (mod (+ (* i 7919) 101) 100000)))))
+
+;; Read each initialized balance and retain only values at or above the threshold.
+(def- react-sum ((n i64) (threshold i64) (id i64) (m (map i64 i64)) (total i64)) -> i64
+  (if (= id n) total
+    (let ((b (get m id)))
+      (react-sum n threshold (+ id 1) m (+ total (if (>= b threshold) b 0))))))
+
+;; Compare all original successful-path values with their independent references.
+(def- valid ((n i64) (pk-n i64) (idx-n i64) (rows i64) (ticks i64) (threshold i64)) -> i64 (!io !ffi)
+  (check "pk" (lite-pk n pk-n) (pk-reference n pk-n 0))
+  (check "idx" (lite-idx n idx-n) (idx-reference n idx-n 0))
+  (check "sum" (lite-sum n threshold 3) (sum-reference n threshold 0 0))
+  (check "wal" (lite-wal 64) 65)
+  (check "react" (lite-react rows ticks threshold)
+         (react-sum rows threshold 0 (updates rows ticks 0 (balances rows 0 (map))) 0)))
+
+;; Add deterministic random and edge cases without replacing the original golden case.
+(def- differential ((i i64) (seed i64)) -> i64 (!io !ffi)
+  (if (= i 64) 0
+    (let* ((next (mod (+ (* seed 1664525) 1013904223) 4294967296))
+           (n (+ 1 (mod next 64))) (threshold (mod next 100001)))
+      (valid n (mod next 97) (mod next 67) n (mod next 89) threshold)
+      (differential (+ i 1) next))))
+
+;; Every original failure bound is checked exactly, then library state is released.
+(def main () -> i64 (!io !ffi)
+  (valid 500 2000 500 128 400 50000)
+  (check "bounds pk low" (lite-pk 0 10) -1)
+  (check "bounds pk cap" (lite-pk 10 1000001) -1)
+  (check "bounds idx cap" (lite-idx 10 200001) -1)
+  (check "bounds sum cap" (lite-sum 10 50000 10001) -1)
+  (check "bounds wal low" (lite-wal 0) -1)
+  (check "bounds wal cap" (lite-wal 100001) -1)
+  (check "bounds react ticks cap" (lite-react 10 100001 50000) -1)
+  (check "bounds react rows cap" (lite-react 4097 10 50000) -1)
+  (differential 0 77)
+  (check "detach" (call-c-fn (c-fn () -> i32) (lite-dlsym 0 "alien_lib_thread_detach")) 0)
+  (check "shutdown" (call-c-fn (c-fn () -> i32) (lite-dlsym 0 "alien_lib_shutdown")) 0)
+  (print "EMBED_LITE_C_OK")
+  0)

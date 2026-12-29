@@ -5,19 +5,23 @@
 ;;; line and exits 1.
 
 (import nh_trace :as nt)
-(import apple_driver_mods.support :only (make-Mem Mem-verts seen lists))
+(import apple_driver_mods.support :only (make-Mem Mem-dl Mem-fr Mem-verts seen lists))
 (import apple_driver_mods.display_list :only (tables check-tables check-random check-full check-refused))
 (import apple_driver_mods.voice :only (check-voice))
 (import apple_driver_mods.input_frames :only (check-input check-override))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-ctx-set "sdkb_ctx_ptr_set" ((p i64)) -> i64)
 
 ;; Run every family, then print the counts.
 (def main () -> i64 (!io !ffi)
   (let* ((_ (nt/nh-open nil)) (m (make-Mem (c-calloc 1 262200) (c-calloc 1 128) (c-calloc 1 5505032))))
     (c-memset (ffi-ptr-add (Mem-verts m) 5505024) 165 8)
-    (if (and (check-refused m) (check-tables m (tables)) (check-random m 1500 4242) (check-full m) (check-voice m)
-             (check-input m 1 0) (check-override m))
-      (progn (print (cat "APPLE_OK lists=" (str (nt/nh-get (lists))) " vertices=" (str (nt/nh-get (seen))))) 0)
-      1)))
+    (let ((ok (and (check-refused m) (check-tables m (tables)) (check-random m 1500 4242) (check-full m) (check-voice m)
+                   (check-input m 1 0) (check-override m))))
+      (if ok (print (cat "APPLE_OK lists=" (str (nt/nh-get (lists))) " vertices=" (str (nt/nh-get (seen))))) nil)
+      (c-free (Mem-verts m)) (c-free (Mem-fr m)) (c-free (Mem-dl m))
+      (let ((ctx (nt/nh-ctx))) (c-ctx-set 0) (c-free ctx))
+      (if ok 0 1))))
