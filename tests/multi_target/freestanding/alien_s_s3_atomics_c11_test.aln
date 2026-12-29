@@ -403,6 +403,74 @@
     "  if(fn_acq()!=1 || fn_rel()!=2 || fn_ar()!=3 || fn_sc()!=4) sys_exit(10);\n"
     "  sys_exit(0);\n}\n")))
 
+;; Minimal `:acq-rel` RMW sources covering all five LSE families (`casal`/`ldaddal`/`swpal`/`ldsetal`/`ldclral`).
+(def- a7-src-ar () -> str
+  (cat "(def ar_cas ((s (slice u8 mut)) (o i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u16! s o e d :acq-rel)))\n"
+       "(def ar_xadd ((s (slice u8 mut)) (o i64) (d i64)) -> i64 (return (atomic-xadd-u16! s o d :acq-rel)))\n"
+       "(def ar_xchg ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-xchg-u32! s o v :acq-rel)))\n"
+       "(def ar_or ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-fetch-or-u32! s o v :acq-rel)))\n"
+       "(def ar_and ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-fetch-and-u32! s o v :acq-rel)))\n"))
+
+;; Minimal `:seq-cst` RMW sources proving the ordering barrier is kept.
+(def- a7-src-sc () -> str
+  (cat "(def sc_cas ((s (slice u8 mut)) (o i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u16! s o e d :seq-cst)))\n"
+       "(def sc_xchg ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-xchg-u64! s o v :seq-cst)))\n"))
+
+;; Extract one function from a MIR dump, from its `(lbl "name")` to the next named label, so a barrier in one
+;; function can never satisfy a check that names another.
+(def- a7-fn-mir ((mir str) (fn-name str)) -> str
+  (let ((i (s/index-of mir (cat "(lbl \"" fn-name "\")"))))
+    (if (fx< i 0) ""
+      (let* ((rest (sub mir i (len mir)))
+             (j (s/index-of (sub rest 1 (len rest)) "\n(lbl \"")))
+        (if (fx< j 0) rest (sub rest 0 (fx+ j 1)))))))
+
+;; True when LL/SC `sc_cas` and `sc_xchg` each keep their own exclusive pair and `dmb-ish` barrier.
+(def- a7-llsc-sc-p ((mir str)) -> bool
+  (let ((c (a7-fn-mir mir "sc_cas")) (x (a7-fn-mir mir "sc_xchg")))
+    (and (s/contains c "ldaxr-h") (s/contains c "stlxr-h") (s/contains c "(dmb-ish)")
+         (s/contains x "ldaxr-x") (s/contains x "stlxr-x") (s/contains x "(dmb-ish)"))))
+
+;; True when LSE `sc_cas` and `sc_xchg` each keep their own `*al` op and `dmb-ish` barrier.
+(def- a7-lse-sc-p ((mir str)) -> bool
+  (let ((c (a7-fn-mir mir "sc_cas")) (x (a7-fn-mir mir "sc_xchg")))
+    (and (s/contains c "casal-h") (s/contains c "(dmb-ish)")
+         (s/contains x "swpal-x") (s/contains x "(dmb-ish)"))))
+
+;; MIR proof (objdump-independent, so it also covers Mach-O64): `:acq-rel` LSE `*al` and LL/SC
+;; `ldaxr`+`stlxr` RMWs emit zero `dmb-ish`, while `:seq-cst` keeps its ordering barrier.
+(def- a7-run-a64-mir ((alien str) (wd str)) -> bool (!io !fs !exec)
+  (let ((ar (a7-write wd "ar_mir.aln" (a7-src-ar))) (sc (a7-write wd "sc_mir.aln" (a7-src-sc)))
+        (ar-elf (cat wd "/ar_elf.mir")) (sc-elf (cat wd "/sc_elf.mir"))
+        (ar-llsc (cat wd "/ar_llsc.mir")) (sc-llsc (cat wd "/sc_llsc.mir"))
+        (ar-mac (cat wd "/ar_mac.mir")) (sc-mac (cat wd "/sc_mac.mir")))
+    (a7-ok "aarch64-none LSE :acq-rel MIR"
+      (list alien "--target" "aarch64-none" "-O2" "--a64-lse" "--allow-static-mut" "--verify-ir" "--file" ar "--out-obj" (cat wd "/ar_elf.o") "--emit-mir" ar-elf))
+    (a7-ok "aarch64-none LSE :seq-cst MIR"
+      (list alien "--target" "aarch64-none" "-O2" "--a64-lse" "--allow-static-mut" "--verify-ir" "--file" sc "--out-obj" (cat wd "/sc_elf.o") "--emit-mir" sc-elf))
+    (a7-ok "aarch64-none LL/SC :acq-rel MIR"
+      (list alien "--target" "aarch64-none" "-O2" "--no-a64-lse" "--allow-static-mut" "--verify-ir" "--file" ar "--out-obj" (cat wd "/ar_llsc.o") "--emit-mir" ar-llsc))
+    (a7-ok "aarch64-none LL/SC :seq-cst MIR"
+      (list alien "--target" "aarch64-none" "-O2" "--no-a64-lse" "--allow-static-mut" "--verify-ir" "--file" sc "--out-obj" (cat wd "/sc_llsc.o") "--emit-mir" sc-llsc))
+    (a7-ok "aarch64-apple-none LSE :acq-rel MIR (Mach-O64)"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--a64-lse" "--allow-static-mut" "--verify-ir" "--file" ar "--out-obj" (cat wd "/ar_mac.o") "--emit-mir" ar-mac))
+    (a7-ok "aarch64-apple-none LSE :seq-cst MIR (Mach-O64)"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--a64-lse" "--allow-static-mut" "--verify-ir" "--file" sc "--out-obj" (cat wd "/sc_mac.o") "--emit-mir" sc-mac))
+    (let ((m-ar-elf (read-file ar-elf)) (m-sc-elf (read-file sc-elf))
+          (m-ar-llsc (read-file ar-llsc)) (m-sc-llsc (read-file sc-llsc))
+          (m-ar-mac (read-file ar-mac)) (m-sc-mac (read-file sc-mac)))
+      (a7-chk "MIR LSE ELF :acq-rel uses casal/ldaddal/swpal/ldsetal/ldclral with zero dmb-ish"
+        (and (s/contains m-ar-elf "casal-h") (s/contains m-ar-elf "ldaddal-h") (s/contains m-ar-elf "swpal-w") (s/contains m-ar-elf "ldsetal-w") (s/contains m-ar-elf "ldclral-w") (not (s/contains m-ar-elf "dmb-ish"))))
+      (a7-chk "MIR LSE ELF :seq-cst sc_cas and sc_xchg each keep their own dmb-ish barrier" (a7-lse-sc-p m-sc-elf))
+      (a7-chk "MIR LL/SC ELF :acq-rel uses ldaxr+stlxr with zero dmb-ish"
+        (and (s/contains m-ar-llsc "ldaxr-h") (s/contains m-ar-llsc "stlxr-h") (s/contains m-ar-llsc "ldaxr-w") (s/contains m-ar-llsc "stlxr-w") (not (s/contains m-ar-llsc "dmb-ish"))))
+      (a7-chk "MIR LL/SC ELF :seq-cst sc_cas and sc_xchg each keep their own dmb-ish barrier" (a7-llsc-sc-p m-sc-llsc))
+      (a7-chk "MIR LL/SC :seq-cst check fails when only sc_xchg loses its barrier"
+        (not (a7-llsc-sc-p (cat (a7-fn-mir m-sc-llsc "sc_cas") (s/replace-all (a7-fn-mir m-sc-llsc "sc_xchg") "(dmb-ish)" "(nop)")))))
+      (a7-chk "MIR LSE Mach-O :acq-rel uses casal/ldaddal/swpal/ldsetal/ldclral with zero dmb-ish"
+        (and (s/contains m-ar-mac "casal-h") (s/contains m-ar-mac "ldaddal-h") (s/contains m-ar-mac "swpal-w") (s/contains m-ar-mac "ldsetal-w") (s/contains m-ar-mac "ldclral-w") (not (s/contains m-ar-mac "dmb-ish"))))
+      (a7-chk "MIR LSE Mach-O :seq-cst sc_cas and sc_xchg each keep their own dmb-ish barrier" (a7-lse-sc-p m-sc-mac)))))
+
 ;; Section 2: AArch64 LSE + LL/SC + Mach-O64 --verify-ir, order-specific disassembly, and live qemu-aarch64 execution.
 (def- a7-run-a64 ((alien str) (objdump (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str)) -> bool (!io !fs !exec)
   (let ((lse-o (cat wd "/a64_lse.o")) (llsc-o (cat wd "/a64_llsc.o")) (mac-o (cat wd "/a64_mac.o")))
@@ -423,14 +491,21 @@
         (a7-chk "a64 LSE :acquire u8 xadd uses ldaddab (no dmb)" (and (s/contains (a7-fn-dis dl "xadd_u8_acq") "ldaddab") (not (s/contains (a7-fn-dis dl "xadd_u8_acq") "dmb"))))
         (a7-chk "a64 LSE :release u8 xchg uses swplb (no dmb)" (and (s/contains (a7-fn-dis dl "xchg_u8_rel") "swplb") (not (s/contains (a7-fn-dis dl "xchg_u8_rel") "dmb"))))
         (a7-chk "a64 LSE :seq-cst u16 cas uses casalh + dmb ish" (and (s/contains (a7-fn-dis dl "cas_u16_sc") "casalh") (s/contains (a7-fn-dis dl "cas_u16_sc") "dmb\tish")))
-        (a7-chk "a64 LSE :acq-rel u16 xadd uses ldaddalh + dmb ish" (and (s/contains (a7-fn-dis dl "xadd_u16_ar") "ldaddalh") (s/contains (a7-fn-dis dl "xadd_u16_ar") "dmb\tish")))
+        (a7-chk "a64 LSE :acq-rel u16 xadd uses ldaddalh with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xadd_u16_ar") "ldaddalh") (not (s/contains (a7-fn-dis dl "xadd_u16_ar") "dmb"))))
+        (a7-chk "a64 LSE :acq-rel u16 cas uses casalh with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "cas_u16_ar") "casalh") (not (s/contains (a7-fn-dis dl "cas_u16_ar") "dmb"))))
+        (a7-chk "a64 LSE :acq-rel u32 xchg uses swpal with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xchg_u32_ar") "swpal") (not (s/contains (a7-fn-dis dl "xchg_u32_ar") "dmb"))))
+        (a7-chk "a64 LSE :acq-rel u8 xadd wide uses ldaddalb with zero trailing dmb ish" (and (s/contains (a7-fn-dis dl "xadd_u8_wide") "ldaddalb") (not (s/contains (a7-fn-dis dl "xadd_u8_wide") "dmb"))))
+        (a7-chk "a64 LSE :seq-cst u64 xchg uses swpal + dmb ish" (and (s/contains (a7-fn-dis dl "xchg_u64_sc") "swpal") (s/contains (a7-fn-dis dl "xchg_u64_sc") "dmb\tish")))
         (a7-chk "a64 LSE :relaxed u16 xchg uses swph (no dmb)" (and (s/contains (a7-fn-dis dl "xchg_u16_rlx") "swph") (not (s/contains (a7-fn-dis dl "xchg_u16_rlx") "dmb"))))
         (a7-chk "a64 atomic-fence :acquire emits dmb ishld" (s/contains (a7-fn-dis dl "fn_acq") "dmb\tishld"))
         (a7-chk "a64 atomic-fence :release/:seq-cst emit dmb ish" (and (s/contains (a7-fn-dis dl "fn_rel") "dmb\tish") (s/contains (a7-fn-dis dl "fn_sc") "dmb\tish")))
         (a7-chk "a64 LL/SC :relaxed uses ldxrb+stxrb (no dmb)" (and (s/contains (a7-fn-dis de "cas_u8_rlx") "ldxrb") (s/contains (a7-fn-dis de "cas_u8_rlx") "stxrb") (not (s/contains (a7-fn-dis de "cas_u8_rlx") "dmb"))))
         (a7-chk "a64 LL/SC :acquire uses ldaxrb+stxrb" (and (s/contains (a7-fn-dis de "xadd_u8_acq") "ldaxrb") (s/contains (a7-fn-dis de "xadd_u8_acq") "stxrb")))
         (a7-chk "a64 LL/SC :release uses ldxrb+stlxrb" (and (s/contains (a7-fn-dis de "xchg_u8_rel") "ldxrb") (s/contains (a7-fn-dis de "xchg_u8_rel") "stlxrb")))
-        (a7-chk "a64 LL/SC :seq-cst u16 uses ldaxrh+stlxrh+dmb ish" (and (s/contains (a7-fn-dis de "cas_u16_sc") "ldaxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "stlxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "dmb\tish")))))
+        (a7-chk "a64 LL/SC :seq-cst u16 uses ldaxrh+stlxrh+dmb ish" (and (s/contains (a7-fn-dis de "cas_u16_sc") "ldaxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "stlxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "dmb\tish")))
+        (a7-chk "a64 LL/SC :acq-rel u16 xadd uses ldaxrh+stlxrh with zero trailing dmb ish" (and (s/contains (a7-fn-dis de "xadd_u16_ar") "ldaxrh") (s/contains (a7-fn-dis de "xadd_u16_ar") "stlxrh") (not (s/contains (a7-fn-dis de "xadd_u16_ar") "dmb"))))
+        (a7-chk "a64 LL/SC :acq-rel u16 cas uses ldaxrh+stlxrh with zero trailing dmb ish" (and (s/contains (a7-fn-dis de "cas_u16_ar") "ldaxrh") (s/contains (a7-fn-dis de "cas_u16_ar") "stlxrh") (not (s/contains (a7-fn-dis de "cas_u16_ar") "dmb"))))))
+    (a7-run-a64-mir alien wd)
     (cond
       ((or (null clang) (null lld) (null qemu)) (progn (print "[SKIP] live qemu-aarch64 run: clang/ld.lld/qemu-aarch64 not found") t))
       (t
