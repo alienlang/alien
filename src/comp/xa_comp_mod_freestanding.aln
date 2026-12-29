@@ -2579,7 +2579,7 @@
          (routines (xa-s3-v512-add-probe (car exp-r) pmode)) (cg-info (cdr exp-r))
          (m0 (xa-fs-s3-mark-fpu-xfer-mod (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa))))
          (_brv (if allow-br (xa-fs-p3-verify-airl-scc-depth m0 cg-info) t))
-         (inl0 (if (and o2-p (not opt-size)) (xa-fs-p3-inline-o2 m0 leaves (xa-fs-p3-collect-leaf-addrs forms) (cond (is-wasm 'wasm) (is-x64 'x64) (t 'a64)) ext-leaves) (cons m0 leaves)))
+         (inl0 (if (and o2-p (not opt-size)) (xa-fs-p3-inline-o2 (if is-wasm m0 (xa-fs-s3-mark-tracked m0 sctx structs leaves)) leaves (xa-fs-p3-collect-leaf-addrs forms) (cond (is-wasm 'wasm) (is-x64 'x64) (t 'a64)) ext-leaves) (cons m0 leaves)))
          (leaves (cdr inl0)) (lmodr (xa-fs-opt-lmod-raw (car inl0) o2-p opt-size is-x64 (xa-fs-s3-wasm-cfg is-wasm leaves cfg))) (lmod0 (xa-s3-v256-post-if is-x64 lmodr))
          (vr (xa-air-verify-mod-driver-opts lmod0 t nil (cdr hw)))
          (_vchk (if (car vr) t (error (cat "freestanding AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr) "")))))

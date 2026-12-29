@@ -846,7 +846,8 @@
            (r (xa-fs-s3-bfs-rev-push ps (cdr wl) vis)))
       (xa-fs-s3-bfs-rev (car r) rev-m (cdr r)))))
 
-(def- xa-fs-s3-fpu-xfer-closure (funcs seed)
+;; The names in `seed` and every function of `funcs` that reaches one of them through calls.
+(def xa-fs-s3-callers-of (funcs seed)
   (xa-fs-s3-bfs-rev (map-keys seed) (xa-fs-s3-rev-cg-fns funcs (map)) seed))
 
 ;; `l.isa` kind of AIR-L instruction `ins`, or "".
@@ -903,8 +904,8 @@
          (cseed (xa-fs-s3-seed-fpu-fns fns t (map))))
     (if (and (fx= (map-len fseed) 0) (fx= (map-len cseed) 0))
       air-mod
-      (let* ((fcl (if (fx= (map-len fseed) 0) (map) (xa-fs-s3-fpu-xfer-closure fns fseed)))
-             (ccl (if (fx= (map-len cseed) 0) (map) (xa-fs-s3-fpu-xfer-closure fns cseed))))
+      (let* ((fcl (if (fx= (map-len fseed) 0) (map) (xa-fs-s3-callers-of fns fseed)))
+             (ccl (if (fx= (map-len cseed) 0) (map) (xa-fs-s3-callers-of fns cseed))))
         (xa-air-mk-mod (xa-air-mod-name air-mod) (xa-air-mod-data air-mod)
           (xa-fs-s3-tag-fpu-fns fns fcl ccl (map-merge fcl ccl) nil) (xa-air-mod-attrs air-mod))))))
 

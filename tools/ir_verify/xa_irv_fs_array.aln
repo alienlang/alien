@@ -410,15 +410,13 @@
   (let ((ek (cat bk ":" (str foff))))
     (cons (put em ek (cons it (get-or em ek nil))) (put bm bk (cons it (get-or bm bk nil))))))
 
-;; Index `wr == 2` (`field-slice`) row across read/write and valid access widths (`1/2/4/8` for `u8`, else `stride`).
-(def- xav-arr-add-aa-fs ((it any) (knd str) (foff i64) (tot i64) (ws list) (em map) (bm map)) -> (pair map map)
-  (if (null ws) (cons em bm)
-    (let ((w1 (car ws)))
-      (if (> w1 tot)
-        (xav-arr-add-aa-fs it knd foff tot (cdr ws) em bm)
-        (let* ((p0 (xav-arr-add-aa-bk it (cat knd ":" (str w1) ":0") foff em bm))
-               (p1 (xav-arr-add-aa-bk it (cat knd ":" (str w1) ":1") foff (car p0) (cdr p0))))
-          (xav-arr-add-aa-fs it knd foff tot (cdr ws) (car p1) (cdr p1)))))))
+;; Index a `field-slice` row (`wr == 2`) for loads and stores of its element width `w` and each wider power of two up to 64, since
+;; vector operations on the slice access several elements at once. `xav-arr-row-ok-p` proves that all bytes lie in the field.
+(def- xav-arr-add-aa-fs ((it any) (knd str) (foff i64) (tot i64) (w i64) (em map) (bm map)) -> (pair map map)
+  (if (or (> w tot) (fx> w 64)) (cons em bm)
+    (let* ((p0 (xav-arr-add-aa-bk it (cat knd ":" (str w) ":0") foff em bm))
+           (p1 (xav-arr-add-aa-bk it (cat knd ":" (str w) ":1") foff (car p0) (cdr p0))))
+      (xav-arr-add-aa-fs it knd foff tot (fx* w 2) (car p1) (cdr p1)))))
 
 ;; Pre-index `aa` rows into `#(exact-map sorted-vec-map)` in O(R log R):
 ;;   `exact-map`: `"(kind):(w):(wr):(foff)" -> ((idx . row) ...)` for O(1) lookup on `elo == foff`;
@@ -428,8 +426,7 @@
     (vec em (map-fold (lambda ((acc map) k xs) -> map (put acc k (xav-t2-list-to-vec (xav-arr-msort-aa xs)))) (map) bm))
     (let* ((r (car rows)) (it (cons i r)) (wrm (at r 5)))
       (if (fx= wrm 2)
-        (let* ((ws (if (fx= (at r 3) 1) '(1 2 4 8) (list (at r 3))))
-               (p (xav-arr-add-aa-fs it (at r 0) (at r 1) (* (at r 2) (at r 3)) ws em bm)))
+        (let ((p (xav-arr-add-aa-fs it (at r 0) (at r 1) (* (at r 2) (at r 3)) (at r 3) em bm)))
           (xav-arr-index-aa-loop (cdr rows) (fx+ i 1) (car p) (cdr p)))
         (let* ((bk (cat (at r 0) ":" (str (at r 4)) ":" (str wrm)))
                (p (xav-arr-add-aa-bk it bk (at r 1) em bm)))

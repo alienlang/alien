@@ -8,6 +8,8 @@
 ;;;   2. The same shapes with the missing check present, which must verify.
 ;;;   3. Valid sources that must compile and verify on x86-64 and AArch64 at -O1, -O2, and -Os, two of them within a time limit.
 ;;;   4. `--tsan-atomics` hooks: the address of a hook is checked like the access it stands for.
+;;;   5. Vector loops over a `field-slice`, in the function or in a helper that `-O2` inlines: they verify, and the same MIR is
+;;;      rejected when it reaches one byte outside the field, although still inside the struct, or writes a read-only object.
 
 (import str :as s)
 (import sh :as sh)
@@ -1168,6 +1170,112 @@
       (write-file mir (cat (sub m 0 i) new (sub m (fx+ i (len old)) (len m)))))
     (fl-run (cat "moved atomics hook address rejected " tgt) need (list "./build/alien-ir-verify" "--strict-unpriv" "--target" tgt "--tsan-atomics" "--air-file" mir))))
 
+;;; ---- 5. Vector Accesses of an Array Field ----
+
+;; A struct with neighbors on both sides of `a`. `p` is a slice of its fields from byte slice `r` or struct pointer `q`.
+(def- fl-vec-lay () -> str "(struct-layout S (hdr (array f32 16)) (a (array f32 96)) (b (array f32 96)) (c (array u8 128)))\n")
+(def- fl-vec-sources () -> (list (vec any))
+  (list
+    (vec "vector stores through a field-slice" (list "--allow-fp-simd") nil (bytes-concat (list (fl-vec-lay)
+      "(def- clear ((p (slice f32 mut)) (k i64)) -> i64\n"
+      "  (let ((i i64 k) (z v128 (v128-splat-f32 (bits->f32 0))))\n"
+      "    (while (<= (+ i 8) (len p)) (put-v128-f32! p i z) (put-v128-f32! p (+ i 4) z) (set! i (+ i 8)))\n"
+      "    (while (< i (len p)) (put-f32! p i (bits->f32 0)) (set! i (+ i 1))))\n"
+      "  (return 0))\n"
+      "(def zero ((r (slice u8 mut)) (o i64)) -> i64 (field-slice p S a r o) (return (call-leaf clear p 0)))\n"
+      "(def zero_ptr ((q (ptr S mut))) -> i64 (field-slice p S a q) (return (call-leaf clear p 0)))\n"
+      "(def copy ((q (ptr S mut))) -> i64\n"
+      "  (field-slice p S a q) (field-slice s S b q)\n"
+      "  (let ((i i64 0)) (while (<= (+ i 4) (len p)) (put-v128-f32! p i (load-v128-f32 s i)) (set! i (+ i 4))))\n"
+      "  (return 0))\n"
+      "(def bytes ((r (slice u8 mut)) (o i64)) -> i64\n"
+      "  (field-slice p S c r o)\n"
+      "  (let ((i i64 0) (z v128 (v128-splat-f32 (bits->f32 0)))) (while (<= (+ i 16) (len p)) (put-v128! p i z) (set! i (+ i 16))))\n"
+      "  (return 0))\n")))
+    ;; Loops that only read have their bounds tests hoisted at -O2 elsewhere, which would leave nothing for the verifier here.
+    (vec "vector loads through a field-slice" (list "--allow-fp-simd") nil (bytes-concat (list (fl-vec-lay)
+      "(def- sum ((p (slice f32))) -> f32\n"
+      "  (let ((i i64 0) (s v128 (v128-splat-f32 (bits->f32 0))))\n"
+      "    (while (<= (+ i 8) (len p))\n"
+      "      (set! s (v128-f32x4-add s (v128-f32x4-add (load-v128-f32 p i) (load-v128-f32 p (+ i 4))))) (set! i (+ i 8)))\n"
+      "    (return (v128-f32x4-hsum s))))\n"
+      "(def- sum_by_index ((p (slice f32))) -> f32\n"
+      "  (let ((i i64 0) (s v128 (v128-splat-f32 (bits->f32 0))))\n"
+      "    (while (< i (len p)) (set! s (v128-f32x4-add s (load-v128-f32 p i))) (set! i (+ i 4)))\n"
+      "    (return (v128-f32x4-hsum s))))\n"
+      "(def total ((r (slice u8)) (o i64)) -> f32 (field-slice p S a r o) (return (call-leaf sum p)))\n"
+      "(def total_ptr ((q (ptr S))) -> f32 (field-slice p S a q) (field-slice s S b q) (return (f32+ (call-leaf sum p) (call-leaf sum_by_index s))))\n"
+      "(def dot ((q (ptr S))) -> f32\n"
+      "  (field-slice p S a q) (field-slice s S b q)\n"
+      "  (let ((i i64 0) (y v128 (v128-splat-f32 (bits->f32 0))))\n"
+      "    (while (<= (+ i 4) (len p)) (set! y (v128-f32x4-add y (v128-f32x4-mul (load-v128-f32 p i) (load-v128-f32 s i)))) (set! i (+ i 4)))\n"
+      "    (return (v128-f32x4-hsum y))))\n"
+      ;; A plain byte slice next to a struct pointer is checked too.
+      "(def words ((r (slice u8)) (q (ptr S)) (k i64)) -> i64\n"
+      "  (let ((i i64 0) (n i64 (field-at S c q k)))\n"
+      "    (while (<= (+ i 16) (len r)) (set! n (+ n (+ (load-u64 r i) (load-u64 r (+ i 8))))) (set! i (+ i 16)))\n"
+      "    (return n)))\n")))
+    (vec "256-bit and 512-bit accesses through a field-slice" (list "--allow-fp-simd") "x86-64-none" (bytes-concat (list (fl-vec-lay)
+      "(def- sum8 ((p (slice f32))) -> f32 (attrs avx2-fma)\n"
+      "  (let ((i i64 0) (s f32x8 (v256-setzero-f32)))\n"
+      "    (while (<= (+ i 8) (len p)) (set! s (v256-add-f32 s (v256-loadu-f32 p i))) (set! i (+ i 8)))\n"
+      "    (return (v256-hsum-f32 s))))\n"
+      "(def total8 ((r (slice u8)) (o i64)) -> f32 (attrs avx2-fma) (field-slice p S a r o) (return (call-leaf sum8 p)))\n"
+      "(def zero8 ((q (ptr S mut))) -> i64 (attrs avx2-fma)\n"
+      "  (field-slice p S a q)\n"
+      "  (let ((i i64 0) (z f32x8 (v256-setzero-f32))) (while (<= (+ i 8) (len p)) (v256-storeu-f32 p i z) (set! i (+ i 8))))\n"
+      "  (return 0))\n"
+      "(def total16 ((q (ptr S))) -> f32 (attrs avx512)\n"
+      "  (field-slice p S a q)\n"
+      "  (let ((i i64 0) (s f32x16 (v512-setzero-f32)))\n"
+      "    (while (<= (+ i 16) (len p)) (set! s (v512-add-f32 s (v512-loadu-f32 p i))) (set! i (+ i 16)))\n"
+      "    (return (v512-reduce-add-f32 s))))\n"
+      "(def zero16 ((r (slice u8 mut)) (o i64)) -> i64 (attrs avx512)\n"
+      "  (field-slice p S a r o)\n"
+      "  (let ((i i64 0) (z f32x16 (v512-setzero-f32))) (while (<= (+ i 16) (len p)) (v512-storeu-f32! p i z) (set! i (+ i 16))))\n"
+      "  (return 0))\n")))))
+
+;; Require that `alien-ir-verify` rejects the MIR text `m` with the error `need` once `old` is replaced, for each `#(tag old new need)`.
+(def- fl-vec-muts ((d str) (tgt str) (m str) (cs (list (vec any)))) -> bool (!io !fs !exec)
+  (if (null cs) t
+    (let* ((c (car cs)) (f (cat d "/vm.mir")) (old (at c 1)))
+      (if (s/contains m old) nil (error (cat "[FAIL] `" old "` not found in MIR:\n" m)))
+      (write-file f (s/replace-all m old (at c 2)))
+      (fl-run (cat "vector access rejected " tgt ": " (at c 0)) (at c 3) (list "./build/alien-ir-verify" "--strict-unpriv" "--allow-fp-simd" "--target" tgt "--air-file" f))
+      (fl-vec-muts d tgt m (cdr cs)))))
+;; A loop at -O2 that stores or, without `wr`, loads all of `a` in a private helper, given a byte slice or, with `ptr-p`, a struct
+;; pointer. Its MIR verifies, but not with the field's address moved by a byte, a shorter field, an entry for single elements
+;; only, or a read-only object. The neighbors of `a` keep each moved access inside the struct, while a byte slice need only reach
+;; to the end of `a`.
+(def- fl-vec-neg ((d str) (x64 bool) (ptr-p bool) (wr bool)) -> bool (!io !fs !exec)
+  (let* ((tgt (if x64 "x86-64-none" "aarch64-none"))
+         (src (cat d "/v5.als"))
+         (mir (cat d "/v5.mir"))
+         (row (lambda ((n i64) (k i64)) -> str (cat (if ptr-p "(ptr 64 " "(slice 64 ") (str n) " 4 4 " (str k) ")")))
+         (base (lambda ((o i64)) -> str (cat (cond ((not x64) "(add-i 0 0 ") (ptr-p "(11 7 ") (t "(148 7 7 2 0 ")) (str o) ")")))
+         (oob (if ptr-p "A1/A3 unannotated or out-of-bounds variable-offset access on (ptr s)" "A1/A2 slice array access site exceeds declared field bounds")))
+    (write-file src (bytes-concat (list (fl-vec-lay)
+      (if wr
+        "(def- h ((p (slice f32 mut))) -> i64 (let ((i i64 0) (z v128 (v128-splat-f32 (bits->f32 0)))) (while (<= (+ i 4) (len p)) (put-v128-f32! p i z) (set! i (+ i 4)))) (return 0))\n"
+        "(def- h ((p (slice f32))) -> i64 (let ((i i64 0) (z v128 (v128-splat-f32 (bits->f32 0)))) (while (<= (+ i 4) (len p)) (set! z (v128-f32x4-add z (load-v128-f32 p i))) (set! i (+ i 4))) (return (f32->bits (v128-f32x4-hsum z)))))\n")
+      "(def f (" (if ptr-p "(r (ptr S" "(r (slice u8") (if wr " mut))" "))") (if ptr-p "" " (o i64)") ") -> i64 (field-slice p S a r" (if ptr-p "" " o") ") (return (call-leaf h p)))\n")))
+    (fl-run (cat "vector loop over an array field " tgt) ""
+      (list "./build/alien" "--alien-s" "--target" tgt "-O2" "--allow-fp-simd" "--file" src "--out-obj" (cat d "/v5.o") "--emit-mir" mir "--verify-ir"))
+    (fl-vec-muts d
+      tgt
+      (read-file mir)
+      (append
+        (list (vec "one byte past the field" (funcall base 64) (funcall base 65) (if ptr-p oob (fl-no-bound))) (vec "one byte before the field" (funcall base 64) (funcall base 63) oob)
+              (vec "field one element shorter" (funcall row 96 2) (funcall row 95 2) oob) (vec "entry for single elements" (funcall row 96 2) (funcall row 96 (if wr 1 0)) oob))
+        (cond
+          ((not wr) nil)
+          (ptr-p
+           (list (vec "store through a read-only pointer" "\" 1)" "\" 0)" "write through read-only (ptr s)")))
+          (t
+           (list (vec "store through a read-only slice" "(0 1 1)" "(0 1 0)" "write through read-only slice"))))))))
+(def- fl-vec-negs ((d str) (i i64)) -> bool (!io !fs !exec)
+  (if (fx>= i 8) t (progn (fl-vec-neg d (fx= (fxand i 1) 0) (fx= (fxand i 2) 0) (fx= (fxand i 4) 0)) (fl-vec-negs d (fx+ i 1)))))
+
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "alien-s-struct-flow-"
     (lambda ((d str)) -> i64
@@ -1180,5 +1288,7 @@
       (fl-sums d (list (vec "x86-64-none" "-O1") (vec "aarch64-none" "-O1")))
       (fl-hook d "x86-64-none" "(14 0 7 16)" "(14 0 7 100000)" "xfn:tl@14: A2/A3 slice access not proven within enclosing slice bounds [0, len) (atomics hook '__tsan_atomic64_load')")
       (fl-hook d "aarch64-none" "(add-i 0 0 16)" "(add-i 0 0 4000)" "tl@14: A2/A3 slice access not proven within enclosing slice bounds [0, len) (atomics hook '__tsan_atomic64_load')")
+      (fl-valid d (fl-vec-sources))
+      (fl-vec-negs d 0)
       (print "=== ALL STRUCT-ARRAY DATA-FLOW CHECKS PASSED ===")
       0)))

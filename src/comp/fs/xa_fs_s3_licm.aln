@@ -448,7 +448,8 @@
 
 ;; Provenance bits of `opnd` from `tm[-1]` = `(vec key-prefix bits-map valtbl)`: 1 = may derive from a 64-bit load, 2 = may
 ;; receive one through an internal call argument, 4 = may point into a stack `local-buf` of this function or a caller,
-;; 8 = may point into a `static-buf` or other symbol. Values LICM created itself are absent from `valtbl` and fail closed (15).
+;; 8 = may point into a `static-buf`, another symbol, or memory that `xa-fs-s3-mark-tracked` marked. Values LICM created itself
+;; are absent from `valtbl` and fail closed (15).
 (def- xa-fl-mp-bits (opnd tm)
   (if (not (eq (xa-air-v-op-tag opnd) 'var)) 0
     (let* ((mp (get tm -1)) (nm (xa-air-v-op-arg1 opnd)) (k (cat (vec-ref mp 0) (str nm))))
@@ -745,7 +746,8 @@
 ;; True when some block of `bids` accesses memory with a provenance bit of `mask` (see `xa-fl-mp-bits`): any access when `any-p`,
 ;; else only one at a variable offset. For a stack `local-buf` (4), of this function or of a caller, `alien-ir-verify` proves the
 ;; access, and that a caller may pass its buffer, from the compare next to it, so that compare must not be hoisted, nor its index
-;; spilled in between by a second loop copy. A `static-buf` (8) has the same proof, so no pass here may change its offsets.
+;; spilled in between by a second loop copy. A `static-buf` or struct array (8) has the same proof, so no pass here may change
+;; its offsets.
 (def- xa-fl-buf-acc-p (bids iv i n (blocks vec) dm tm any-p (mask i64))
   (cond
     ((fx< i n)
@@ -816,6 +818,10 @@
                      (xa-fl-mp-op (xa-air-opt-licm-opstr (xa-air-term-op term)) (xa-air-term-args term) nil pfx pm st))))
          (xa-fl-mp-blks blocks (fx+ b 1) nb biv 0 (vec-len biv) pfx pm st1)))))
 
+;; Add to `seeds` bit 8 for each of the parameters `nms` that `xa-fs-s3-mark-tracked` marked in the function with key prefix `pfx`.
+(def- xa-fl-mp-tracked (nms pfx seeds)
+  (if (null nms) seeds (xa-fl-mp-tracked (cdr nms) pfx (cons (cons (cat pfx (car nms)) 8) seeds))))
+
 ;; Accumulate the flow graph and seeds of every function, using parameter lists `pm`.
 (def- xa-fl-mp-fns (fns ks bp pfx pm st)
   (cond
@@ -826,8 +832,10 @@
     (t (let* ((fn (car fns)) (blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0))
               (fpfx (cat (str (xa-air-fn-name fn)) "|"))
               (fbp (if (fx= nb 0) (map) (xa-fl-bp-in-map blocks 0 nb nil nil nil (xa-air-fn-blkidx fn) (map))))
-              (st1 (if (fx= nb 0) st (xa-fl-mp-blks blocks 0 nb nil 0 0 fpfx pm st))))
-         (xa-fl-mp-fns (cdr fns) (map-keys fbp) fbp fpfx pm st1)))))
+              (st1 (if (fx= nb 0) st (xa-fl-mp-blks blocks 0 nb nil 0 0 fpfx pm st)))
+              (tr (xa-air-v-get-attr (xa-air-fn-attrs fn) "s3-tracked")))
+         (xa-fl-mp-fns (cdr fns) (map-keys fbp) fbp fpfx pm
+           (if (null tr) st1 (cons (car st1) (xa-fl-mp-tracked (cdr tr) fpfx (cdr st1)))))))))
 
 ;; Keys join a function and a value name with `|`. Two names that join alike share bits, which only keeps more checks.
 ;; Propagate provenance bits through `g`: each value is expanded at most four times because its bits only grow. A call
@@ -848,6 +856,61 @@
     (let* ((fn (car fns)) (blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)) (bx (xa-air-fn-blkidx fn)))
       (xa-fl-mp-params (cdr fns) (put m (str (xa-air-fn-name fn)) (xa-air-fn-params fn))
         (or has-lp (and (fx> nb 1) (not (null bx)) (xa-air-opt-licm-has-retreat-p blocks 0 nb bx)))))))
+
+;;; ---- Struct arrays that `alien-ir-verify` tracks ----
+;;; In a module with struct arrays, pointer tables or extern objects, `alien-ir-verify --strict-unpriv` proves every access through
+;;; a struct pointer or byte slice of the functions that use them, and through a slice made from one, such as a `field-slice`. The
+;;; proof needs the test on the unshared index, as for a `static-buf`, so those parameters get the same provenance bit.
+
+;; Names of the parameters `ps` that hold a struct pointer or the base of a byte slice; `ks` are the kinds of the leaf's
+;; parameters, and each slice or pointer among them has one parameter named `xa-s-base-<name>`.
+(def- xa-fl-trk-bases (ks ps acc)
+  (if (or (null ks) (null ps)) acc
+    (let ((k (car ks)) (nm (str (xa-air-v-param-name (car ps)))))
+      (cond
+        ((not (string-eq-at nm 0 "xa-s-base-")) (xa-fl-trk-bases ks (cdr ps) acc))
+        ((not (or (pairp k) (eq k 'slice-ro) (eq k 'slice-mut))) (xa-fl-trk-bases (cdr ks) ps acc))
+        (t (xa-fl-trk-bases (cdr ks) (cdr ps)
+             (if (or (not (pairp k)) (if (eq (car k) 'slice) (eq (nth 1 k) 'u8) (not (xa-air-rt-in-list-p (nth 1 k) '(u8 u16 u32 u64 i64 f32 f64)))))
+               (cons nm acc) acc)))))))
+
+;; True when blocks `b..nb-1` take the address of a pointer table or extern object or, with `isa-p`, use an ISA intrinsic, which
+;; may read a system register that holds an address.
+(def- xa-fl-trk-src-p ((blocks vec) b nb iv i n isa-p)
+  (cond
+    ((fx< i n)
+     (let* ((ins (vec-ref iv i)) (op (xa-air-opt-licm-opstr (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+            (lbl (if (and (equal op "l.sym.addr") (pairp as)) (str (xa-air-v-op-arg1 (car as))) "")))
+       (or (and isa-p (equal op "l.isa")) (string-eq-at lbl 0 "xpt_") (string-eq-at lbl 0 "xeo_")
+           (xa-fl-trk-src-p blocks b nb iv (fx+ i 1) n isa-p))))
+    ((fx>= b nb) nil)
+    (t (let ((biv (xa-air-blk-insts (vec-ref blocks b)))) (xa-fl-trk-src-p blocks (fx+ b 1) nb biv 0 (vec-len biv) isa-p)))))
+(def- xa-fl-trk-srcs (fns isa-p m)
+  (if (null fns) m
+    (let ((blocks (xa-air-fn-blocks (car fns))))
+      (xa-fl-trk-srcs (cdr fns) isa-p
+        (if (xa-fl-trk-src-p blocks 0 (vec-len blocks) nil 0 0 isa-p) (put m (xa-air-fn-name (car fns)) t) m)))))
+
+;; Attach `("s3-tracked" names)` to each function of `fns` in `fset`; `km` maps functions to parameter kinds.
+(def- xa-fl-trk-tag (fns fset km acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn))
+           (nms (if (and (has fset nm) (has km nm)) (xa-fl-trk-bases (get km nm) (xa-air-fn-params fn) nil) nil)))
+      (xa-fl-trk-tag (cdr fns) fset km
+        (cons (if (null nms) fn
+                (xa-air-mk-fn nm (xa-air-fn-params fn) (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn) (xa-air-fn-blocks fn)
+                  (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) (cons (list "s3-tracked" nms) (xa-air-fn-attrs fn)))) acc)))))
+(def- xa-fl-trk-kinds (leaves m)
+  (if (null leaves) m (xa-fl-trk-kinds (cdr leaves) (put m (nth 0 (car leaves)) (nth 2 (car leaves))))))
+
+;; Mark the struct pointer and byte slice parameters that the verifier tracks in the lowered module `lmod`, before helpers are
+;; inlined. A function counts when it, or a private helper below it, uses a struct array, a struct pointer or one of the data
+;; labels above. Once a module has one, so does each function that an ISA intrinsic's result can reach.
+(def xa-fs-s3-mark-tracked (lmod sctx structs leaves)
+  (let* ((fns (xa-air-mod-funcs lmod)) (aa (xa-fs-s3-aa-fn-set sctx structs leaves nil nil)) (lb (xa-fl-trk-srcs fns nil (map))))
+    (if (and (fx= (map-len aa) 0) (fx= (map-len lb) 0)) lmod
+      (xa-fl-with-fns lmod
+        (xa-fl-trk-tag fns (map-merge aa (xa-fs-s3-callers-of fns (xa-fl-trk-srcs fns t (map)))) (xa-fl-trk-kinds leaves (map)) nil)))))
 
 ;;; ============================================================================
 ;;; 7. Loop Versioning (Fast Hoisted Clone + Original Checked Slow Fallback) & Driver
@@ -1186,12 +1249,16 @@
                      (top-ex (and one-ex (fx= (car exits) h)))
                      (bot-ex (and one-ex (fx= (car exits) latch)))
                      ;; On wasm32 the extra clones only grew the module, so look-ahead tests stay unversioned there. In a loop on
-                     ;; static storage, hoisting them would remove the verifier's proof.
-                     (native (and (vec-ref (get tm -1) 3) (not (xa-fl-buf-acc-p bids nil 0 0 blocks dm tm t 8))))
+                     ;; static storage or a struct array (`held`), hoisting them would remove the verifier's proof. So would
+                     ;; hoisting out of `(while (< i n) ...)` with a step above 1: the check holds up to the last index reached,
+                     ;; but the test that stays in the loop only gives `i <= n - 1`.
+                     (nat-t (vec-ref (get tm -1) 3)) (held (and nat-t (xa-fl-buf-acc-p bids nil 0 0 blocks dm tm t 8)))
+                     (native (and nat-t (not held)))
                      (m0 (cond (top-ex (xa-fl-match-exit h h hname body blocks blkidx dm inv-pm iv-m fn-params valtbl nil))
                                (bot-ex (xa-fl-match-exit latch h hname body blocks blkidx dm inv-pm iv-m fn-params valtbl t))
                                (t nil)))
-                     (k-info (if (and (not (null m0)) (fx= (fxand (xa-fl-mp-bits (nth 4 m0) tm) 2) 0) (or native (fx= (nth 5 m0) 0)))
+                     (k-info (if (and (not (null m0)) (fx= (fxand (xa-fl-mp-bits (nth 4 m0) tm) 2) 0)
+                                      (or native (and (fx= (nth 5 m0) 0) (or (not held) (= (nth 2 m0) 1)))))
                                (append m0 (list native)) nil))
                      (top-m (if top-ex k-info nil))
                      (dom-tgts (if (not (null top-m)) (list latch) (cons latch exits)))
@@ -1375,7 +1442,7 @@
     (t (xa-fl-ivs-used (cdr blks) (xa-air-blk-insts (car blks)) 0 (xa-fl-op-vars (xa-air-term-args (xa-air-blk-term (car blks))) used)))))
 
 ;; Share scaled addresses in every function that has a loop, dropping index adds that become dead. A function that indexes a stack
-;; or static buffer is left alone, because the verifier proves such an access from the test on the unshared index.
+;; or static buffer or a struct array is left alone, because the verifier proves such an access from the test on the unshared index.
 (def- xa-fl-ivs-fns (fns mpm acc chg)
   (if (null fns) (cons (reverse acc) chg)
     (let* ((fn (car fns)) (blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)) (bi (xa-air-fn-blkidx fn))
@@ -1391,7 +1458,7 @@
 ;;; ---- AArch64 base rebasing ----
 ;;; An AArch64 register-offset access takes no displacement, so `[b + (q + K)]` costs an add in every iteration. When `b` is
 ;;; fixed at function entry, `b + K` can be computed once before the loop and the access becomes `[b' + q]`.
-;;; A base that may point into a stack or static buffer, directly or through a caller's argument, stays as it is:
+;;; A base that may point into a stack or static buffer or a struct array, directly or through a caller's argument, stays as it is:
 ;;; `alien-ir-verify` proves such an access from the bounds test on that same offset.
 
 ;; Rebase every function that has a loop. `ofns` are the functions before check hoisting, whose names `mpm` covers.
