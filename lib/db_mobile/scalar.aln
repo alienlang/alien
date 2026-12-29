@@ -141,10 +141,7 @@
       ((or (fx< i 0) (fx< end i) (fx> end (len raw))) nil)
       (t (utf8-range-loop raw i end))))
 
-  ;; True when byte string s is strictly valid RFC 3629 UTF-8 (fast-paths whole ASCII strings inline).
+  ;; Scan short strings in place before falling back to the runtime ASCII scan for longer strings.
   (def dbm-utf8-valid-p ((s str)) -> bool
-    (let ((n (len s)))
-      (if (fx= n 0)
-        t
-        (let ((p (if (fx> n 16) (bytes-find-non-ascii s 0) (ascii-stop-words s 0 n))))
-          (if (fx>= p n) t (utf8-range-loop s p n)))))))
+    (let* ((n (len s)) (p (if (fx>= n 16) (bytes-find-non-ascii s 0) (ascii-stop-words s 0 n))))
+      (or (fx>= p n) (utf8-range-loop s p n)))))

@@ -59,8 +59,8 @@
   (defmacro with-block (name result body)
     `(with-read ,name ,result nil ,body))
 
-  ;; ADRS v2 format version tag.
-  (def- ADRS-V2-VERSION () -> i64 2)
+  ;; "ADRS" followed by version 2, as a little-endian word.
+  (def- ADRS-V2-MAGIC () -> i64 9987834945)
 
   ;; ADRS v2 fixed header size in bytes: magic(4) ver(4) ntables(4) dir-off(4) rows-off(4) schema-len(4).
   (def ADRS-V2-HEADER-BYTES () -> i64 24)
@@ -169,8 +169,7 @@
   ;; True iff raw starts with the ADRS v2 header magic and version=2 (O(1) sniff).
   (def adrs-v2-payload-p ((raw str)) -> bool
     (and (fx>= (len raw) (ADRS-V2-HEADER-BYTES))
-         (string-eq-at raw 0 "ADRS")
-         (fx= (bytes-u32-at raw 4) (ADRS-V2-VERSION))))
+         (u64= (bytes-u64-at raw 0) (ADRS-V2-MAGIC))))
 
   ;; Heap-resident byte footprint charged against manifest-heap-budget (64 B descriptor + parsed metadata for
   ;; host-mapped views, or full payload byte length for heap-backed views, PLUS lazy verification metadata overhead).
@@ -227,25 +226,28 @@
   (defmacro read-scan-pk (vw td idx vc)
     `(vv/vv-i61-at ,vw ,vc (fx+ (rowsegtabledir-pk-off ,td) (fx* ,idx 8))))
 
-  ;; Read a verified offset pair as scalar values, preserving block errors and cache progress.
+  ;; Both offsets of a valid pair fit in the 64 MiB payload cap, so their packed word is a valid i61.
+  ;; A packed value of -1 marks a bad payload, with cache progress and corrupt ID.
   (def- read-row-span-vc ((vw vv/VerifiedView) (td RowSegTableDir) (idx i64) (vc vv/VerifiedCache) (dirty bool))
-      -> (values i64 i64 vv/VerifiedCache bool (? vv/VerifiedSegId) (? cd/CodecErr))
+      -> (values i64 vv/VerifiedCache bool (? vv/VerifiedSegId))
     (let* ((p0 (fx+ (rowsegtabledir-row-offs-off td) (fx* idx 4)))
-           (r8 (vv/vv-to-str vw vc p0 8))
+           (r8 (vv/vv-i61-at vw vc p0))
            (next (vv/vblkresult-vcache r8))
            (changed (or dirty (vv/vblkresult-dirty r8))))
       (match (vv/vblkresult-val r8)
-        ((res/Err e) (values 0 0 next changed (vv/vblkresult-corrupt-id r8) e))
-        ((res/Ok s8)
-         (let ((o0 (bytes-u32-at s8 0)) (o1 (bytes-u32-at s8 4)))
+        ((res/Err _) (values -1 next changed (vv/vblkresult-corrupt-id r8)))
+        ((res/Ok bits)
+         (let ((o0 (fxand bits 4294967295)) (o1 (fxshr bits 32)))
            (if (and (fx>= o0 (rowsegtabledir-data-start td)) (fx<= o0 o1) (fx<= o1 (rowsegtabledir-data-end td)))
-             (values o0 o1 next changed nil nil)
-             (values 0 0 next changed (vv/vv-id vw) (cd/CodecBadPayload))))))))
+             (values bits next changed nil)
+             (values -1 next changed (vv/vv-id vw))))))))
 
   ;; Continue with the checked span without boxing offsets, error status or cache progress.
   (defmacro with-row-span (o0 o1 next changed vw td idx vc dirty body)
-    `(bind (,o0 ,o1 ,next ,changed cid# e#) (read-row-span-vc ,vw ,td ,idx ,vc ,dirty)
-       (if (null e#) ,body (vblk-err ,next ,changed cid# e#))))
+    `(bind (bits# ,next ,changed cid#) (read-row-span-vc ,vw ,td ,idx ,vc ,dirty)
+       (if (fx< bits# 0)
+         (vblk-err ,next ,changed cid# (cd/CodecBadPayload))
+         (let ((,o0 (fxand bits# 4294967295)) (,o1 (fxshr bits# 32))) ,body))))
 
   ;; Verify that the row offset stored at payload offset off equals want.
   (def- check-offset-vc ((vw vv/VerifiedView) (off i64) (want i64) (vc vv/VerifiedCache) (dirty bool))
@@ -266,28 +268,28 @@
         (check-offset-vc vw (fx+ offs-off (fx* (rowsegtabledir-nrows td) 4)) (rowsegtabledir-data-end td)
                          (vv/vblkresult-vcache r0) (vv/vblkresult-dirty r0)))))
 
-  ;; Decode a verified span and return the row or its error alongside block-cache progress.
+  ;; Decode a verified span. A missing row means bad payload, with cache progress and corrupt ID.
   (def- decode-row-span-vc ((vw vv/VerifiedView) (td RowSegTableDir) (pk i64) (o0 i64) (o1 i64)
                             (vc vv/VerifiedCache) (dirty bool))
-      -> (values (? dbt/DbRow) vv/VerifiedCache bool (? vv/VerifiedSegId) (? cd/CodecErr))
+      -> (values (? dbt/DbRow) vv/VerifiedCache bool (? vv/VerifiedSegId))
     (let* ((rlen (fx- o1 o0))
            (rb (vv/vv-to-str vw vc o0 rlen))
            (vc1 (vv/vblkresult-vcache rb)) (d1 (or dirty (vv/vblkresult-dirty rb))))
       (match (vv/vblkresult-val rb)
-        ((res/Err e) (values nil vc1 d1 (vv/vblkresult-corrupt-id rb) e))
+        ((res/Err _) (values nil vc1 d1 (vv/vblkresult-corrupt-id rb)))
         ((res/Ok row-s)
          (match (cd/dec-row-vals row-s 0 rlen)
-           ((res/Err e) (values nil vc1 d1 (vv/vv-id vw) e))
+           ((res/Err _) (values nil vc1 d1 (vv/vv-id vw)))
            ((res/Ok vs)
             (match (val/validate-row-checked (rowsegtabledir-table td) (rowsegtabledir-pk-idx td)
                                              (dbt/make-dbrow pk vs))
-              ((res/Err _) (values nil vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload)))
-              ((res/Ok row) (values row vc1 d1 nil nil)))))))))
+              ((res/Err _) (values nil vc1 d1 (vv/vv-id vw)))
+              ((res/Ok row) (values row vc1 d1 nil)))))))))
 
   ;; A successful decode has a row; the failed path keeps its cache progress and corrupt ID.
   (defmacro with-decoded-span (row next changed vw td pk o0 o1 vc dirty body)
-    `(bind (,row ,next ,changed cid# e#) (decode-row-span-vc ,vw ,td ,pk ,o0 ,o1 ,vc ,dirty)
-       (if (null ,row) (vblk-err ,next ,changed cid# (or e# (cd/CodecBadPayload))) ,body)))
+    `(bind (,row ,next ,changed cid#) (decode-row-span-vc ,vw ,td ,pk ,o0 ,o1 ,vc ,dirty)
+       (if (null ,row) (vblk-err ,next ,changed cid# (cd/CodecBadPayload)) ,body)))
 
   ;; The scan already verified the PK. Read the offsets and decode that span.
   (defmacro with-scan-row (row next changed vw td idx pk vc dirty body)
@@ -392,7 +394,7 @@
           (t (schema-pk-index (cdr cols) name (fx+ i 1)))))
 
   ;; Parse and P5-validate table directory entries [i..nt) enforcing contiguous packing and per-mode scans (tail-rec).
-  (def- parse-dir-loop-vc ((vw vv/VerifiedView) (dir-off i64) (rows-off i64) (tot-len i64) (i i64) (nt i64)
+  (def- parse-dir-loop-vc ((vw vv/VerifiedView) (dir-off i64) (tot-len i64) (i i64) (nt i64)
                            (prev-tid i64) (prev-end i64) (mts (list val/MobileTable)) (lazy bool)
                            (out (!vec RowSegTableDir)) (vc vv/VerifiedCache) (dirty bool))
       -> (vv/VblkResult (res/Result (vec RowSegTableDir) cd/CodecErr))
@@ -416,7 +418,7 @@
             (if (or (not (fx= tid-hi 0)) (fx<= tid-lo prev-tid) (fx> tid-lo 2147483647)
                     (null remaining) (not (fx= (dbt/tableschema-id (val/mobiletable-schema mt)) tid-lo))
                     (fx> nrows (val/MAX-TABLE-ROWS))
-                    (fx< pk-off rows-off) (not (fx= pk-off prev-end)) (not (fx= pk-end offs-off))
+                    (not (fx= pk-off prev-end)) (not (fx= pk-end offs-off))
                     (fx> dstart end-off) (fx> end-off tot-len) (fx< (fx- end-off dstart) (fxshl nrows 1)))
               (vblk-bad vw vc1 d1)
               (let* ((sc (val/mobiletable-schema mt))
@@ -426,7 +428,7 @@
                   (let* ((td (make-rowsegtabledir tid-lo nrows pk-off offs-off end-off dstart end-off mt pk-idx))
                          (va (validate-dir-entry-arrays vw td lazy vc1 d1)))
                     (with-read _ va nil
-                      (parse-dir-loop-vc vw dir-off rows-off tot-len (fx+ i 1) nt tid-lo end-off (cdr remaining) lazy
+                      (parse-dir-loop-vc vw dir-off tot-len (fx+ i 1) nt tid-lo end-off (cdr remaining) lazy
                                          (vec-set out i td) (vv/vblkresult-vcache va) (vv/vblkresult-dirty va))))))))))))
 
   ;; Stage 2 & 3 of ADRS v2 open: verify [24, rows-off) across ALL intersecting blocks (>64 KiB safe),
@@ -456,7 +458,7 @@
                    ((null mts) (vblk-bad vw vc2 d2))
                    (t
                     (let* ((dummy (make-rowsegtabledir 0 0 0 0 0 0 0 (car mts) 0))
-                           (rd (parse-dir-loop-vc vw dir-off rows-off n 0 nt 0 rows-off mts lazy
+                           (rd (parse-dir-loop-vc vw dir-off n 0 nt 0 rows-off mts lazy
                                                   (vec-make nt dummy) vc2 d2)))
                       (with-read tbls rd nil
                         (vv/make-vblkresult (vv/vblkresult-vcache rd) (vv/vblkresult-dirty rd) nil
@@ -472,12 +474,12 @@
         (let ((rh (vv/vv-to-str vw vc 0 (ADRS-V2-HEADER-BYTES))))
           (with-read hb rh dirty
             (let* ((vc1 (vv/vblkresult-vcache rh)) (d1 (or dirty (vv/vblkresult-dirty rh)))
-                   (ver (bytes-u32-at hb 4)) (nt (bytes-u32-at hb 8))
+                   (nt (bytes-u32-at hb 8))
                    (dir-off (bytes-u32-at hb 12)) (rows-off (bytes-u32-at hb 16))
                    (slen (bytes-u32-at hb 20))
                    (exp-dir (fx+ (ADRS-V2-HEADER-BYTES) slen))
                    (exp-rows (fx+ exp-dir (fx* nt (ADRS-V2-DIR-ENTRY-BYTES)))))
-              (if (or (not (string-eq-at hb 0 "ADRS")) (not (fx= ver (ADRS-V2-VERSION)))
+              (if (or (not (u64= (bytes-u64-at hb 0) (ADRS-V2-MAGIC)))
                       (fx> nt (val/MAX-TABLES)) (fx< slen 14)
                       (not (fx= dir-off exp-dir)) (not (fx= rows-off exp-rows)) (fx> rows-off n))
                 (vblk-bad vw vc1 d1)
@@ -617,8 +619,8 @@
     (let ((td (row-seg-find-table view tid)))
       (if (null td)
         (res/Err (cd/CodecBadPayload))
-        (bind (row _vc _dirty _cid e) (decode-row-span-vc (rowsegview-vv view) td pk o0 o1 vcache nil)
-          (if (null row) (res/Err (or e (cd/CodecBadPayload))) (res/Ok row))))))
+        (bind (row _vc _dirty _cid) (decode-row-span-vc (rowsegview-vv view) td pk o0 o1 vcache nil)
+          (if (null row) (res/Err (cd/CodecBadPayload)) (res/Ok row))))))
 
   ;; Write a validated ADMP tag and payload. The payload is already in wire order.
   (defmacro push-raw-col-mv! (sb tag kind &rest payload)
@@ -636,13 +638,12 @@
 
   ;; Validate one ADRS column and advance to its end, reusing decoded scalars for emission.
   (defmacro raw-col-end (s pos end pk col lim is-pk sb cols lims pki i)
-    (let ((bad (if sb '(values "" 0) 0))
-          (non-ascii (if sb '(values "" -1) -1))
+    (let ((bad (if sb '(values "" nil) nil))
           (state `(,s ,end ,pk (cdr ,cols) ,lims ,pki (fx+ ,i 1))))
       `(let ((ty# (dbt/coldef-type ,col)) (tag# (char-code-at ,s ,pos)) (p# (fx+ ,pos 1)))
          (cond
            ((fx= tag# 0)
-            (if (or ,is-pk (not (dbt/coldef-nullable ,col)) (null (val/col-kind-of ty#)))
+            (if (or ,is-pk (not (dbt/coldef-nullable ,col)))
               ,bad
               (raw-col-next ,sb p# ,state (push-raw-col-mv! ,sb 0 byte))))
            ((fx= tag# 1)
@@ -673,61 +674,63 @@
                 (if (fx> b# 1)
                   ,bad
                   (raw-col-next ,sb (fx+ p# 1) ,state (push-raw-col-mv! ,sb (fx+ b# 1) byte))))))
-           ((or (fx= tag# 4) (fx= tag# 5))
+           ((fx<= tag# 5)
             (if (or (fx> (fx+ p# 4) ,end)
                     (if (fx= tag# 4) (not (or (eq ty# 'str) (eq ty# 'text))) (not (eq ty# 'bytes))))
               ,bad
               (let* ((n# (bytes-u32-at ,s p#)) (s0# (fx+ p# 4)) (s1# (fx+ s0# n#)))
                 (cond
-                  ((or (fx> n# (val/MAX-ROW-BYTES)) (fx> n# (fx- ,end s0#))
+                  ((or (fx> n# (fx- ,end s0#))
                        (and (val/collimit-has-max-bytes ,lim) (fx> n# (val/collimit-max-bytes ,lim)))) ,bad)
-                  ((and (fx= tag# 4) (not (sl/dbm-ascii-span-p ,s s0# s1#))) ,non-ascii)
+                  ,(if sb
+                     `((and (fx= tag# 4) (not (sl/dbm-ascii-span-p ,s s0# s1#))) (values "" t))
+                     `((and (not (fx= tag# 5))
+                            (let ((ascii# (sl/dbm-ascii-span-p ,s s0# s1#)))
+                              (and (not ascii#) (not (sl/dbm-utf8-range-p ,s s0# s1#))))) ,bad))
                   (t (raw-col-next ,sb s1# ,state (push-raw-col-mv! ,sb (fx+ tag# 1) slice ,s p# s1#)))))))
            (t ,bad)))))
 
-  ;; Validate and transcode directly to ADMP, returning status 1, 0 on corruption or -1 for UTF-8 fallback.
+  ;; Return ADMP bytes or an empty string for UTF-8 fallback. A false status means corruption.
   (def- transcode-raw-cols-mv! ((s str) (pos i64) (end i64) (pk i64) (cols (list dbt/ColDef))
-                               (lims (vec val/ColLimit)) (pki i64) (i i64) (sb !strbuf)) -> (values str i64)
+                               (lims (vec val/ColLimit)) (pki i64) (i i64) (sb !strbuf)) -> (values str bool)
     (cond
-      ((null cols) (if (fx= pos end) (values (strbuf-to-str sb) 1) (values "" 0)))
-      ((fx>= pos end) (values "" 0))
+      ((null cols) (if (fx= pos end) (values (strbuf-to-str sb) t) (values "" nil)))
+      ((fx>= pos end) (values "" nil))
       (t (let ((col (car cols)) (lim (vec-ref lims i)) (is-pk (fx= i pki)))
            (raw-col-end s pos end pk col lim is-pk sb cols lims pki i)))))
 
   ;; Encode OP-GET from a verified span without a DbRow. Return Ok "" for the non-ASCII fallback.
   (def row-seg-encode-get-at-span ((view RowSegView) (tid i64) (pk i64) (o0 i64) (o1 i64)
                                    (vcache vv/VerifiedCache)) -> (res/Result str cd/CodecErr)
-    (row-seg-encode-get-at-span-w view tid pk o0 o1 vcache))
-
-  ;; Body of row-seg-encode-get-at-span. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
-  (def- row-seg-encode-get-at-span-w ((view RowSegView) (tid i64) (pk i64) (o0 i64) (o1 i64)
-                                      (vcache vv/VerifiedCache)) -> (res/Result str cd/CodecErr)
-    (let ((td (row-seg-find-table view tid)))
-      (if (null td)
-        (res/Err (cd/CodecBadPayload))
-        (let* ((mt (rowsegtabledir-table td))
-               (lims (val/mobiletable-limits mt))
-               (ncols (vec-len lims))
-               (rlen (fx- o1 o0)))
-          (if (or (fx< rlen 2) (fx> rlen (table-max-adrs-row-span mt ncols)))
-            (res/Err (cd/CodecBadPayload))
-            (let ((rb (vv/vv-to-str (rowsegview-vv view) vcache o0 rlen)))
-              (with-ok row-s (vv/vblkresult-val rb)
-                (let ((cols (dbt/tableschema-cols (val/mobiletable-schema mt))))
-                  (if (not (fx= (cd/u16-at row-s 0) ncols))
-                    (res/Err (cd/CodecBadPayload))
-                    (let* (((s0 !strbuf) (strbuf-new (fx+ rlen 32)))
-                           ;; [MvList(2), MvBool(true), MvList(2), MvInt(pk), MvList(ncols), ...cols]
-                           ;; Fixed tags and list lengths as little-endian words (07 02 00 00 00 02 07 02 00 00 00 03).
-                           ((s1 !strbuf) (strbuf-push-u64! s0 146087711936086535))
-                           ((s2 !strbuf) (strbuf-push-u32! s1 50331648))
-                           ((s3 !strbuf) (strbuf-push-u64! s2 pk))
-                           ((s4 !strbuf) (strbuf-push-u32! (strbuf-push-byte! s3 7) ncols)))
-                      (bind (body st) (transcode-raw-cols-mv! row-s 2 rlen pk cols lims (rowsegtabledir-pk-idx td) 0 s4)
-                        (cond
-                          ((fx= st 1) (res/Ok body))
-                          ((fx= st -1) (res/Ok ""))
-                          (t (res/Err (cd/CodecBadPayload)))))))))))))))
+    (match view
+      ((PrivRowSegView br vw _ _ tbls _)
+       (let ((td (if (eq br rsv-brand-fn) (lookup-table tbls tid) nil)))
+         (if (null td)
+           (res/Err (cd/CodecBadPayload))
+           (let* ((mt (rowsegtabledir-table td))
+                  (lims (val/mobiletable-limits mt))
+                  (ncols (vec-len lims))
+                  (rlen (fx- o1 o0)))
+             (if (or (fx< rlen 2) (fx> rlen (table-max-adrs-row-span mt ncols)))
+               (res/Err (cd/CodecBadPayload))
+               (let ((rb (vv/vv-to-str vw vcache o0 rlen)))
+                 (with-ok row-s (vv/vblkresult-val rb)
+                   (let ((cols (dbt/tableschema-cols (val/mobiletable-schema mt))))
+                     (if (not (fx= (bytes-u16-at row-s 0) ncols))
+                       (res/Err (cd/CodecBadPayload))
+                       (let* (((s0 !strbuf) (strbuf-new (fx+ rlen 23)))
+                              ;; Pack the fixed ADMP prefix, signed key and column count as little-endian words.
+                              ((s1 !strbuf) (strbuf-push-u64! s0 146087711936086535))
+                              ((s2 !strbuf) (strbuf-push-u64! s1 (u64-or 50331648 (u64-shl pk 32))))
+                              ((s3 !strbuf)
+                               (strbuf-push-u64! s2 (u64-or (u64-shr pk 32)
+                                                            (u64-shl (fxor 7 (fxshl ncols 8)) 32))))
+                              ((s4 !strbuf) (strbuf-push-byte! s3 0)))
+                         (bind (body ok)
+                           (transcode-raw-cols-mv! row-s 2 rlen pk cols lims
+                                                  (rowsegtabledir-pk-idx td) 0 s4)
+                           (if ok (res/Ok body) (res/Err (cd/CodecBadPayload))))))))))))))
+      (_ (res/Err (cd/CodecBadPayload)))))
 
   ;; Look up and decode a single row by PK in table tid of view in O(log N) time, threading VerifiedCache.
   ;; Uses single-session verified binary search + span extraction (1 HAMT/brand check per lookup instead of 23).
@@ -745,9 +748,10 @@
               ((not ok) (vblk-err vc1 d1 cid (cd/CodecBadPayload)))
               ((fx< idx 0) (vv/make-vblkresult vc1 d1 nil (res/Ok nil)))
               (t
-               (match (row-seg-decode-at-span view tid pk o0 o1 vc1)
-                 ((res/Err e) (vblk-err vc1 d1 (vv/vv-id vw) e))
-                 ((res/Ok crow) (vv/make-vblkresult vc1 d1 nil (res/Ok crow)))))))))))
+               (bind (row _vc _dirty _cid) (decode-row-span-vc vw td pk o0 o1 vc1 nil)
+                 (if (null row)
+                   (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload))
+                   (vv/make-vblkresult vc1 d1 nil (res/Ok row)))))))))))
 
   ;; Compatibility wrapper for eager views: look up and decode a single row by PK.
   (def row-seg-get ((view RowSegView) (tid i64) (pk i64)) -> (res/Result (? dbt/DbRow) cd/CodecErr)
@@ -959,16 +963,21 @@
           (values 0 0 nil)
           (check-rows-v2 (cdr rs) t pk (fx+ cnt 1) (fx+ dbytes (row-vals-enc-size r)))))))
 
+  ;; Finalize the common PK, relative offset and row-data buffers of an encoded table.
+  (def- finish-enc-block ((tid i64) (n i64) (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf)) -> EncTableBlk
+    (let ((rel (strbuf-len dat-sb)))
+      (make-enctableblk tid n (strbuf-to-str pk-sb) (i32-vec-set offs n rel) (strbuf-to-str dat-sb))))
+
   ;; Encode sorted rows of one table into PK buffer, unboxed i32-vec rel-offs, and row-data buffer (tail-rec).
-  (def- enc-table-rows-loop ((rs (list dbt/DbRow)) (i i64) (pk-sb !strbuf)
-                             (offs !i32-vec) (dat-sb !strbuf)) -> (values str i32-vec str)
+  (def- enc-table-rows-loop ((tid i64) (rs (list dbt/DbRow)) (i i64) (pk-sb !strbuf)
+                             (offs !i32-vec) (dat-sb !strbuf)) -> EncTableBlk
     (if (null rs)
-      (values (strbuf-to-str pk-sb) (i32-vec-set offs i (strbuf-len dat-sb)) (strbuf-to-str dat-sb))
+      (finish-enc-block tid i pk-sb offs dat-sb)
       (let* ((r (car rs))
              (rel (strbuf-len dat-sb))
              ((pk1 !strbuf) (cd/push-i61! pk-sb (dbt/dbrow-pk r)))
              ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
-        (enc-table-rows-loop (cdr rs) (fx+ i 1) pk1 (i32-vec-set offs i rel) dat1))))
+        (enc-table-rows-loop tid (cdr rs) (fx+ i 1) pk1 (i32-vec-set offs i rel) dat1))))
 
   ;; Validate and pre-encode all AdrsTableRows into EncTableBlks (100% tail-recursive).
   (def- enc-all-v2-tables ((trs (list cd/AdrsTableRows)) (prev-tid i64) (mts (list val/MobileTable))
@@ -981,10 +990,9 @@
           (bind (nr dbytes ok) (check-rows-v2 rs nil 0 0 0)
             (if (or (not ok) (fx> nr (val/MAX-TABLE-ROWS)))
               (res/Err (cd/CodecBadArg))
-              (bind (pk-b roffs dat-b)
-                    (enc-table-rows-loop rs 0 (strbuf-new (fx* nr 8)) (i32-vec-make (fx+ nr 1) 0) (strbuf-new dbytes))
-                (enc-all-v2-tables (cdr trs) tid mts
-                                   (cons (make-enctableblk tid nr pk-b roffs dat-b) acc)))))))))
+              (let ((blk (enc-table-rows-loop tid rs 0 (strbuf-new (fx* nr 8))
+                                              (i32-vec-make (fx+ nr 1) 0) (strbuf-new dbytes))))
+                (enc-all-v2-tables (cdr trs) tid mts (cons blk acc)))))))))
 
   ;; Push u32 absolute offsets (base + rel-offs[i]) for i in [0..n) into sb (100% tail-recursive).
   (def- push-abs-offs! ((sb !strbuf) (roffs i32-vec) (base i64) (i i64) (n i64)) -> !strbuf
@@ -1002,15 +1010,10 @@
              (offs-off (fx+ pk-off (fx* nr 8)))
              (dstart (fx+ offs-off (fx* (fx+ nr 1) 4)))
              (end-off (fx+ dstart (len (enctableblk-data-bytes b))))
-             ((s1 !strbuf) (strbuf-push-u32!
-                             (strbuf-push-u32!
-                               (strbuf-push-u32!
-                                 (strbuf-push-u32!
-                                   (strbuf-push-u64! sb (enctableblk-tid b))
-                                   nr)
-                                 pk-off)
-                               offs-off)
-                             end-off)))
+             ((s1 !strbuf)
+              (strbuf-push-u64!
+                (strbuf-push-u64! (strbuf-push-u64! sb (enctableblk-tid b)) (u64-or nr (u64-shl pk-off 32)))
+                (u64-or offs-off (u64-shl end-off 32)))))
         (push-dir-entries! s1 (cdr blks) end-off))))
 
   ;; Push table body sections [pk-bytes, abs-row-offs, data-bytes] for blks starting at cur (tail-rec).
@@ -1040,17 +1043,11 @@
   ;; Push ADRS v2 header, ADSC, table directory, and table bodies directly into sb.
   (def- push-adrs-v2-into! ((sb !strbuf) (adsc-bytes str) (blks (list EncTableBlk))
                             (nt i64) (dir-off i64) (rows-off i64) (slen i64)) -> !strbuf
-    (let* (((s0 !strbuf) (strbuf-push-u32!
-                           (strbuf-push-u32!
-                             (strbuf-push-u32!
-                               (strbuf-push-u32!
-                                 (strbuf-push-u32!
-                                   (strbuf-push-str! sb "ADRS")
-                                   (ADRS-V2-VERSION))
-                                 nt)
-                               dir-off)
-                             rows-off)
-                           slen))
+    (let* (;; "ADRS" and version 2, followed by two pairs of little-endian u32 fields.
+           ((s0 !strbuf)
+            (strbuf-push-u64!
+              (strbuf-push-u64! (strbuf-push-u64! sb (ADRS-V2-MAGIC)) (u64-or nt (u64-shl dir-off 32)))
+              (u64-or rows-off (u64-shl slen 32))))
            ((s1 !strbuf) (strbuf-push-str! s0 adsc-bytes))
            ((s2 !strbuf) (push-dir-entries! s1 blks rows-off)))
       (push-table-bodies! s2 blks rows-off)))
@@ -1096,8 +1093,9 @@
         (let* ((is-v2 (fx= eff-fmt 2))
                (nb (if is-v2 (sg/adms-v2-block-count plen) 0))
                (total (if is-v2 (sg/adms-v2-file-len plen) (fx+ (sg/ADMS-MIN-BYTES) plen)))
-               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new total) "ADMS")
-                                               (if is-v2 (sg/ADMS-V2-VERSION) (sg/ADMS-VERSION))))
+               ((s0 !strbuf)
+                (strbuf-push-u64! (strbuf-new total)
+                  (u64-or 1397572673 (u64-shl (if is-v2 (sg/ADMS-V2-VERSION) (sg/ADMS-VERSION)) 32))))
                ((s1 !strbuf) (strbuf-push-u32! s0 (sg/SEG-KIND-ROWS)))
                ((s2 !strbuf) (strbuf-push-u32! (strbuf-push-str! s1 fp) sver))
                ((s3 !strbuf) (strbuf-push-u64! s2 0))
@@ -1110,13 +1108,8 @@
             (let* ((raw0 (strbuf-to-str s5))
                    (foff (fx+ (sg/ADMS-HEADER-BYTES) plen))
                    (ft-body (fx+ 16 (fx* 4 nb)))
-                   ((s6 !strbuf) (strbuf-push-u32!
-                                   (strbuf-push-u32!
-                                     (strbuf-push-u32!
-                                       (strbuf-push-str! s5 "ADMB")
-                                       (sg/ADMS-V2-BLOCK-BYTES))
-                                     nb)
-                                   0))
+                   ((s6 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s5
+                                    281476089070657) nb))
                    ((s7 !strbuf) (push-adms-v2-bcrcs! s6 raw0 plen 0 nb))
                    (raw1 (strbuf-to-str s7))
                    (mcrc (crc32c-str (crc32c-str 0 raw1 0 (sg/ADMS-HEADER-BYTES)) raw1 foff ft-body)))
@@ -1130,43 +1123,27 @@
         (with-ok blks (enc-all-v2-tables table-rows 0 (cd/adscpayload-tables sc) nil)
           (assemble-adrs-v2 adsc-bytes blks)))))
 
-  ;; Zero-alloc in-place schema & canonical wire validator for raw ADRS v2 row bytes s[pos..end).
-  ;; Returns 1 on valid ASCII/scalar row, 0 on definite error, -1 to fall back to full UTF-8 decode on non-ASCII text.
+  ;; Validate canonical columns in place, including UTF-8 text, without decoding DbVals.
   (def- val-raw-cols-loop ((s str) (pos i64) (end i64) (pk i64) (cols (list dbt/ColDef))
-                           (lims (vec val/ColLimit)) (pki i64) (i i64)) -> i64
+                           (lims (vec val/ColLimit)) (pki i64) (i i64)) -> bool
     (cond
-      ((null cols) (if (fx= pos end) 1 0))
-      ((fx>= pos end) 0)
+      ((null cols) (fx= pos end))
+      ((fx>= pos end) nil)
       (t (let ((col (car cols)) (lim (vec-ref lims i)) (is-pk (fx= i pki)))
            (raw-col-end s pos end pk col lim is-pk nil cols lims pki i)))))
 
-  ;; Zero-alloc validate raw ADRS v2 row bytes s[o0..o1) against td's schema (falls back to dec-row-vals on non-ASCII).
-  (def- validate-raw-row-in-str ((s str) (o0 i64) (o1 i64) (pk i64) (td RowSegTableDir)
-                                 (cols (list dbt/ColDef)) (ncols i64) (lims (vec val/ColLimit)) (pki i64)) -> bool
-    (if (or (fx> (fx+ o0 2) o1) (not (fx= (cd/u16-at s o0) ncols)))
-      nil
-      (let ((r (val-raw-cols-loop s (fx+ o0 2) o1 pk cols lims pki 0)))
-        (cond
-          ((fx= r 1) t)
-          ((fx= r 0) nil)
-          (t (match (cd/dec-row-vals s o0 o1)
-               ((res/Err _) nil)
-               ((res/Ok vs)
-                (res/ok-p (val/validate-row-checked (rowsegtabledir-table td) pki (dbt/make-dbrow pk vs))))))))))
+  ;; Validate a row span against the schema of its parsed table directory.
+  (def- validate-raw-row-in-str ((s str) (o0 i64) (o1 i64) (pk i64) (cols (list dbt/ColDef))
+                                 (ncols i64) (lims (vec val/ColLimit)) (pki i64)) -> bool
+    (and (fx<= (fx+ o0 2) o1) (fx= (bytes-u16-at s o0) ncols)
+         (val-raw-cols-loop s (fx+ o0 2) o1 pk cols lims pki 0)))
 
-  ;; Exact maximum ADRS v2 row-payload span (2 + sum(val_bytes)) that fits within val/MAX-ROW-BYTES after adding
-  ;; ROW-HEADER-BYTES (14) and sync-granularity overhead (matches validate/row-encoded-size to the exact byte).
+  ;; ADRS replaces the fixed row header and sync metadata with a two-byte column count.
   (def- table-max-adrs-row-span ((mt val/MobileTable) (ncols i64)) -> i64
-    (let ((sync-ov
-           (match (val/mobiletable-sync-gran mt)
-             ((val/SyncLocal) 0)
-             ((val/SyncRow) (val/SYNC-ROW-OVERHEAD))
-             ((val/SyncCell) (fx+ (val/SYNC-ROW-OVERHEAD)
-                                  (fx* (if (fx> ncols 0) (fx- ncols 1) 0) (val/SYNC-REG-OVERHEAD)))))))
-      (fx- (val/MAX-ROW-BYTES) (fx+ (fx- (val/ROW-HEADER-BYTES) 2) sync-ov))))
+    (fx- (fx+ (val/MAX-ROW-BYTES) 2) (val/row-base-bytes mt ncols)))
 
   ;; Validate all rows in bulk-copied base segment (pk-b, offs-b, dat-b) and return rel-offs i32-vec (or nil on error).
-  (def- validate-bulk-base-loop ((pk-b str) (offs-b str) (dat-b str) (dstart i64) (dend i64) (td RowSegTableDir)
+  (def- validate-bulk-base-loop ((pk-b str) (offs-b str) (dat-b str) (dstart i64) (dend i64)
                                  (cols (list dbt/ColDef)) (ncols i64) (lims (vec val/ColLimit)) (pki i64)
                                  (max-span i64) (i i64) (nr i64) (has-prev bool) (prev-pk i64) (prev-o i64)
                                  (roffs !i32-vec)) -> (? i32-vec)
@@ -1176,9 +1153,9 @@
         (let ((o1 (bytes-u32-at offs-b (fx* (fx+ i 1) 4))))
           (if (or (not ok-pk) (and has-prev (fx<= pk prev-pk)) (fx< o1 prev-o) (fx> o1 dend)
                   (fx> (fx- o1 prev-o) max-span)
-                  (not (validate-raw-row-in-str dat-b (fx- prev-o dstart) (fx- o1 dstart) pk td cols ncols lims pki)))
+                  (not (validate-raw-row-in-str dat-b (fx- prev-o dstart) (fx- o1 dstart) pk cols ncols lims pki)))
             nil
-            (validate-bulk-base-loop pk-b offs-b dat-b dstart dend td cols ncols lims pki max-span (fx+ i 1) nr t pk o1
+            (validate-bulk-base-loop pk-b offs-b dat-b dstart dend cols ncols lims pki max-span (fx+ i 1) nr t pk o1
                                      (i32-vec-set roffs i (fx- prev-o dstart))))))))
 
   ;; Fast bulk-copy & zero-alloc raw validation path for unchanged base RowSegView tables (0 delta, 0 tombstones).
@@ -1198,7 +1175,7 @@
                    (vc3 (vv/vblkresult-vcache rdat)) (d3 (or d2 (vv/vblkresult-dirty rdat))))
               (with-cached-block dat-b rdat vc3 d3
                 ;; The caller has checked that the first row starts at dstart.
-                (let ((roffs (validate-bulk-base-loop pk-b offs-b dat-b dstart dend td cols ncols lims
+                (let ((roffs (validate-bulk-base-loop pk-b offs-b dat-b dstart dend cols ncols lims
                                                       (rowsegtabledir-pk-idx td) max-span 0 nr nil 0 dstart
                                                       (i32-vec-make (fx+ nr 1) 0))))
                   (if (null roffs)
@@ -1232,9 +1209,7 @@
       (cond
         ((and end? (null dks))
          (vv/make-vblkresult vc dirty nil
-                             (res/Ok (make-enctableblk (rowsegtabledir-tid td) out-i (strbuf-to-str pk-sb)
-                                                       (i32-vec-set offs out-i (strbuf-len dat-sb))
-                                                       (strbuf-to-str dat-sb)))))
+                             (res/Ok (finish-enc-block (rowsegtabledir-tid td) out-i pk-sb offs dat-sb))))
         ((and (not end?) (fx> (fx+ (fx- pp pb) 8) (len pw)))
          (let ((r (read-window vw vc pp 8 (rowsegtabledir-row-offs-off td))))
            (with-read w r dirty
@@ -1277,7 +1252,7 @@
                                                out-i pk-sb offs dat-sb pw pb ow ob w o0
                                                (vv/vblkresult-vcache r) (or dirty (vv/vblkresult-dirty r))))))
                       ((or (fx< o0 db) (fx> (fx- o1 db) (len dw)) (fx> (fx- o1 o0) max-span)
-                           (not (validate-raw-row-in-str dw (fx- o0 db) (fx- o1 db) spk td cols ncols lims pki)))
+                           (not (validate-raw-row-in-str dw (fx- o0 db) (fx- o1 db) spk cols ncols lims pki)))
                        (vblk-bad vw vc dirty))
                       (t
                        (let* ((rel (strbuf-len dat-sb))
@@ -1288,11 +1263,11 @@
                                              pw pb ow ob dw db vc dirty))))))))))))))
 
   ;; Single-pass delta-only encoder over sorted PK list ks: validates & pushes PKs, rel-offs, and rows in 1 pass.
-  (def- enc-delta-vec-loop ((ks (list i64)) (i i64) (delta (map i64 dbt/DbRow))
+  (def- enc-delta-vec-loop ((tid i64) (ks (list i64)) (i i64) (delta (map i64 dbt/DbRow))
                             (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf))
-      -> (res/Result (pair str (pair i32-vec str)) cd/CodecErr)
+      -> (res/Result EncTableBlk cd/CodecErr)
     (if (null ks)
-      (res/Ok (cons (strbuf-to-str pk-sb) (cons (i32-vec-set offs i (strbuf-len dat-sb)) (strbuf-to-str dat-sb))))
+      (res/Ok (finish-enc-block tid i pk-sb offs dat-sb))
       (let* ((pk (car ks))
              (r (get delta pk))
              (vs (dbt/dbrow-vals r))
@@ -1303,46 +1278,38 @@
           (let* ((rel (strbuf-len dat-sb))
                  ((pk1 !strbuf) (cd/push-i61! pk-sb pk))
                  ((dat1 !strbuf) (cd/push-row-vals! dat-sb vs)))
-            (enc-delta-vec-loop (cdr ks) (fx+ i 1) delta pk1 (i32-vec-set offs i rel) dat1))))))
+            (enc-delta-vec-loop tid (cdr ks) (fx+ i 1) delta pk1 (i32-vec-set offs i rel) dat1))))))
 
   ;; Pre-encode one delta-only RowSegSrc table in 1 pass over canonical ascending map-keys (0 sort, 1 row pass!).
   (def- enc-one-src-delta ((tid i64) (delta (map i64 dbt/DbRow))) -> (res/Result EncTableBlk cd/CodecErr)
     (let ((nr (len delta)))
       (if (fx> nr (val/MAX-TABLE-ROWS))
         (res/Err (cd/CodecBadArg))
-        (with-ok pr
-            (enc-delta-vec-loop (map-keys delta) 0 delta (strbuf-new (fx* nr 8))
-                                (i32-vec-make (fx+ nr 1) 0) (strbuf-new (fx* nr 96)))
-          (res/Ok (make-enctableblk tid nr (car pr) (car (cdr pr)) (cdr (cdr pr))))))))
+        (enc-delta-vec-loop tid (map-keys delta) 0 delta (strbuf-new (fx* nr 8))
+                            (i32-vec-make (fx+ nr 1) 0) (strbuf-new (fx* nr 96))))))
 
   ;; Pre-encode one RowSegSrc table checking endpoints and threading VerifiedCache in a single pass.
-  (def- enc-one-src-vc ((src RowSegSrc) (vc vv/VerifiedCache) (dirty bool))
+  (def- enc-base-and-delta ((sv RowSegView) (td RowSegTableDir) (delta (map i64 dbt/DbRow))
+                            (tombs (map i64 bool)) (vc vv/VerifiedCache) (dirty bool))
       -> (vv/VblkResult (res/Result EncTableBlk cd/CodecErr))
-    (let* ((tid (rowsegsrc-tid src))
-           (sv (rowsegsrc-seg-view src))
-           (delta (rowsegsrc-delta-rows src))
-           (tombs (rowsegsrc-tombstones src))
-           (td (if (null sv) nil (row-seg-find-table sv tid))))
-      (if (or (null sv) (null td))
-        (vv/make-vblkresult vc dirty nil (enc-one-src-delta tid delta))
-        (let* ((vw (rowsegview-vv sv))
-               (re (check-table-endpoints-vc vw td vc dirty))
-               (vc1 (vv/vblkresult-vcache re))
-               (d1 (vv/vblkresult-dirty re)))
-          (with-cached-block _ re vc1 d1
-            (let* ((mt (rowsegtabledir-table td))
-                   (cols (dbt/tableschema-cols (val/mobiletable-schema mt)))
-                   (ncols (len cols))
-                   (lims (val/mobiletable-limits mt))
-                   (max-span (table-max-adrs-row-span mt ncols)))
-              (if (and (fx= (map-len delta) 0) (fx= (map-len tombs) 0))
-                (enc-unchanged-base-vc vw td cols ncols lims max-span vc1 d1)
-                (let* ((ub0 (fx+ (rowsegtabledir-nrows td) (map-len delta)))
-                       (ub (if (fx> ub0 (val/MAX-TABLE-ROWS)) (val/MAX-TABLE-ROWS) ub0))
-                       (base-d (fx- (rowsegtabledir-data-end td) (rowsegtabledir-data-start td))))
-                  (enc-merged-loop-vc vw td cols ncols lims (rowsegtabledir-pk-idx td) max-span 0 (map-keys delta)
-                                      delta tombs nil 0 (strbuf-new (fx* ub 8)) (i32-vec-make (fx+ ub 1) 0)
-                                      (strbuf-new (if (fx> base-d 64) base-d 64)) "" 0 "" 0 "" 0 vc1 d1)))))))))
+    (let* ((vw (rowsegview-vv sv))
+           (re (check-table-endpoints-vc vw td vc dirty))
+           (vc1 (vv/vblkresult-vcache re))
+           (d1 (vv/vblkresult-dirty re)))
+      (with-cached-block _ re vc1 d1
+        (let* ((mt (rowsegtabledir-table td))
+               (cols (dbt/tableschema-cols (val/mobiletable-schema mt)))
+               (ncols (len cols))
+               (lims (val/mobiletable-limits mt))
+               (max-span (table-max-adrs-row-span mt ncols)))
+          (if (and (fx= (map-len delta) 0) (fx= (map-len tombs) 0))
+            (enc-unchanged-base-vc vw td cols ncols lims max-span vc1 d1)
+            (let* ((ub0 (fx+ (rowsegtabledir-nrows td) (map-len delta)))
+                   (ub (if (fx> ub0 (val/MAX-TABLE-ROWS)) (val/MAX-TABLE-ROWS) ub0))
+                   (base-d (fx- (rowsegtabledir-data-end td) (rowsegtabledir-data-start td))))
+              (enc-merged-loop-vc vw td cols ncols lims (rowsegtabledir-pk-idx td) max-span 0 (map-keys delta)
+                                  delta tombs nil 0 (strbuf-new (fx* ub 8)) (i32-vec-make (fx+ ub 1) 0)
+                                  (strbuf-new (if (fx> base-d 64) base-d 64)) "" 0 "" 0 "" 0 vc1 d1)))))))
 
   ;; Pre-encode all sorted RowSegSrc tables into EncTableBlks threading VerifiedCache (tail-rec).
   (def- enc-all-srcs-vc ((srcs (list RowSegSrc)) (prev-tid i64) (mts (list val/MobileTable))
@@ -1353,7 +1320,12 @@
       (let* ((s (car srcs)) (tid (rowsegsrc-tid s)))
         (if (or (fx<= tid prev-tid) (fx> tid 2147483647) (not (cd/tid-in-mts-p tid mts)))
           (vblk-err vc dirty nil (cd/CodecBadArg))
-          (let ((rb (enc-one-src-vc s vc dirty)))
+          (let* ((sv (rowsegsrc-seg-view s))
+                 (td (if (null sv) nil (row-seg-find-table sv tid)))
+                 (delta (rowsegsrc-delta-rows s))
+                 (rb (if (or (null sv) (null td))
+                       (vv/make-vblkresult vc dirty nil (enc-one-src-delta tid delta))
+                       (enc-base-and-delta sv td delta (rowsegsrc-tombstones s) vc dirty))))
             (with-block blk rb
               (enc-all-srcs-vc (cdr srcs) tid mts (cons blk acc)
                                (vv/vblkresult-vcache rb) (vv/vblkresult-dirty rb))))))))
@@ -1398,15 +1370,15 @@
                             (assemble-adms-adrs-v2 adsc-bytes blks fp sver cut ckpt-id eff-fmt)))))
 
   ;; Walk sorted chunk ID list cids and slots j in 0..63 in one O(n) self-tail-recursive pass (0 HAMT row lookups!).
-  (def- enc-delta-chunks-loop ((cids (list i64)) (chunks (map i64 (vec (? dbt/DbRow))))
+  (def- enc-delta-chunks-loop ((tid i64) (cids (list i64)) (chunks (map i64 (vec (? dbt/DbRow))))
                                (base-pk i64) (cv (vec (? dbt/DbRow))) (j i64) (out-i i64) (nr i64)
                                (pk-sb !strbuf) (offs !i32-vec) (dat-sb !strbuf))
-      -> (? (pair str (pair i32-vec str)))
+      -> (? EncTableBlk)
     (cond
       ((fx>= j 64)
        (if (null cids)
          (if (fx= out-i nr)
-           (cons (strbuf-to-str pk-sb) (cons (i32-vec-set offs nr (strbuf-len dat-sb)) (strbuf-to-str dat-sb)))
+           (finish-enc-block tid nr pk-sb offs dat-sb)
            nil)
          (let ((cid (car cids)))
            (if (or (fx< cid 0) (fx> cid 18014398509481983))
@@ -1414,11 +1386,11 @@
              (let ((ncv (get chunks cid)))
                (if (not (fx= (vec-len ncv) 64))
                  nil
-                 (enc-delta-chunks-loop (cdr cids) chunks (fxshl cid 6) ncv 0 out-i nr pk-sb offs dat-sb)))))))
+                 (enc-delta-chunks-loop tid (cdr cids) chunks (fxshl cid 6) ncv 0 out-i nr pk-sb offs dat-sb)))))))
       (t
        (let ((r (vec-ref cv j)))
          (if (null r)
-           (enc-delta-chunks-loop cids chunks base-pk cv (fx+ j 1) out-i nr pk-sb offs dat-sb)
+           (enc-delta-chunks-loop tid cids chunks base-pk cv (fx+ j 1) out-i nr pk-sb offs dat-sb)
            (let* ((vs (dbt/dbrow-vals r)) (vlen (vec-len vs)))
              (if (or (fx>= out-i nr) (not (fx= (dbt/dbrow-pk r) (fx+ base-pk j)))
                      (fx< vlen 1) (fx> vlen (val/MAX-COLS)) (not (cd/valid-vals-p vs 0 vlen)))
@@ -1426,7 +1398,7 @@
                (let* ((rel (strbuf-len dat-sb))
                       ((pk1 !strbuf) (cd/push-i61! pk-sb (dbt/dbrow-pk r)))
                       ((dat1 !strbuf) (cd/push-row-vals! dat-sb vs)))
-                 (enc-delta-chunks-loop cids chunks base-pk cv (fx+ j 1) (fx+ out-i 1) nr
+                 (enc-delta-chunks-loop tid cids chunks base-pk cv (fx+ j 1) (fx+ out-i 1) nr
                                         pk1 (i32-vec-set offs out-i rel) dat1)))))))))
 
   ;; Pre-encode one delta-only table using pre-sorted 64-slot delta-chunks in O(n) when sparse delta is empty.
@@ -1442,12 +1414,12 @@
              ((fx> nr (val/MAX-TABLE-ROWS)) (res/Err (cd/CodecBadArg)))
              ((fx= nr 0) (enc-one-src-delta tid delta))
              (t
-              (let ((fast (enc-delta-chunks-loop (map-keys chunks) chunks 0 (vec-make 0 nil) 64 0 nr
+              (let ((fast (enc-delta-chunks-loop tid (map-keys chunks) chunks 0 (vec-make 0 nil) 64 0 nr
                                                  (strbuf-new (fx* nr 8)) (i32-vec-make (fx+ nr 1) 0)
                                                  (strbuf-new (fx* nr 96)))))
                 (if (null fast)
                   (enc-one-src-delta tid (cd/materialize-delta-map delta chunks))
-                  (res/Ok (make-enctableblk tid nr (car fast) (car (cdr fast)) (cdr (cdr fast)))))))))))))
+                  (res/Ok fast))))))))))
 
   ;; Pre-encode all sorted CkptTableSrc tables into EncTableBlks threading VerifiedCache (tail-rec).
   (def- enc-all-ckpt-srcs-vc ((srcs (list CkptTableSrc)) (prev-tid i64) (mts (list val/MobileTable))
@@ -1461,11 +1433,11 @@
           (let* ((sv (ckpttablesrc-seg-view s))
                  (delta (ckpttablesrc-delta-rows s))
                  (chunks (ckpttablesrc-delta-chunks s))
-                 (rb (if (or (null sv) (null (row-seg-find-table sv tid)))
+                 (td (if (null sv) nil (row-seg-find-table sv tid)))
+                 (rb (if (or (null sv) (null td))
                        (vv/make-vblkresult vc dirty nil (enc-one-src-delta-chunks tid delta chunks))
-                       (enc-one-src-vc (make-rowsegsrc tid sv (cd/materialize-delta-map delta chunks)
-                                                       (ckpttablesrc-tombstones s))
-                                       vc dirty))))
+                       (enc-base-and-delta sv td (cd/materialize-delta-map delta chunks)
+                                           (ckpttablesrc-tombstones s) vc dirty))))
             (with-block blk rb
               (enc-all-ckpt-srcs-vc (cdr srcs) tid mts (cons blk acc)
                                     (vv/vblkresult-vcache rb) (vv/vblkresult-dirty rb))))))))
