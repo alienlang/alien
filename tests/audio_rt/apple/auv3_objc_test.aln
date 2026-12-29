@@ -1,0 +1,135 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/audio_rt
+;;; Execute the shipped AUv3 trampoline on Linux and mutate its source wiring.
+;;; SDK stand-ins test control flow, not Apple SDK ABI or Objective-C object execution.
+(import sh :as sh)
+(import str :as s)
+(import apple.auv3_objc_contracts :only (kill-contracts))
+(import apple.apple_sdk_stub_texts :only (audio-toolbox-h))
+(import bridges.c_header_layout :as layout)
+(import bridges.leaf_suite_helpers :only (host-target cmd-must alien-s-cmd verify-obj-cmd driver-cmd plant! count-text each need!))
+
+;; Actual SDK union members expose common fields directly; no global member macros may alter portable names.
+(def- event-types () -> str
+  "typedef OSStatus AUAudioUnitStatus;
+typedef UInt32 AUAudioFrameCount;
+enum { AURenderEventParameter = 1, AURenderEventParameterRamp = 2, AURenderEventMIDI = 8, kAudioUnitRenderAction_OutputIsSilence = 16 };
+union AURenderEvent;
+#define EVENT_HEAD const union AURenderEvent *next; int64_t eventSampleTime; uint8_t eventType, reserved[3]
+typedef struct { EVENT_HEAD; } AUEventHead;
+typedef struct { EVENT_HEAD; uint64_t parameterAddress; float value; } AUParameterEvent;
+typedef struct { EVENT_HEAD; uint16_t length; uint8_t cable, data[3]; } AUMIDIEvent;
+typedef union AURenderEvent { AUEventHead head; AUParameterEvent parameter; AUMIDIEvent MIDI; } AURenderEvent;
+#undef EVENT_HEAD
+typedef AUAudioUnitStatus (^AURenderPullInputBlock)(AudioUnitRenderActionFlags *, const AudioTimeStamp *, AUAudioFrameCount, NSInteger, AudioBufferList *);
+struct AdspAuTestBlock { void *isa; int flags, reserved; void *invoke, *descriptor, *capture; };
+")
+
+;; Slice a unique shipped section; fail closed when its boundaries move or become ambiguous.
+(def- section ((src str) (start str) (stop str)) -> str
+  (need! (and (= (count-text src start) 1) (= (count-text src stop) 1)) "unique AUv3 section boundaries required")
+  (let ((a (string-find src start 0)) (b (string-find src stop 0)))
+    (need! (< a b) "reversed AUv3 section boundaries")
+    (sub src a b)))
+
+;; Use real C-header assertions and the exact shipped trampoline, exporting only its static entry point.
+(def- translation-unit ((src str)) -> str
+  (cat "#define ADSP_AUV3_RENDER_ONLY 1\n#include \"adsp_auv3.h\"\n#include <adsp_auv3_objc_leaf_s.h>\n"
+       (audio-toolbox-h) "\ntypedef long NSInteger;\n" (event-types)
+       (section src "_Static_assert(sizeof(float)" "@interface AdspAUAudioUnit")
+       (plant! "unique trampoline entry" (section src "static AUAudioUnitStatus adsp_auv3_block_trampoline(" "- (AUInternalRenderBlock)internalRenderBlock")
+               "static AUAudioUnitStatus adsp_auv3_block_trampoline(" "AUAudioUnitStatus adsp_auv3_block_trampoline(")))
+
+;; Build the real portable leaves with independent MIR/object verification, never a test shadow.
+(def- build-leaf ((root str) (dir str) (target str)) -> str !exec
+  (let ((obj (sh/path-join dir "leaf.o")) (mir (sh/path-join dir "leaf.mir")))
+    (cmd-must "AUv3 leaf compile" (alien-s-cmd root (list "--allow-fp-simd" "--verify-ir" "--hidden" "-O2") target
+      (sh/path-join root "ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln") obj
+      (list "--emit-header" (sh/path-join dir "adsp_auv3_objc_leaf_s.h") "--emit-mir" mir)))
+    (cmd-must "AUv3 leaf audit" (verify-obj-cmd root (list "--allow-fp-simd") target mir obj nil))
+    obj))
+
+;; Compile each clean or mutated trampoline under identical strict host Clang flags.
+(def- compile-shell ((root str) (dir str) (cc str) (src str)) -> str (!fs !exec)
+  (let ((file (sh/path-join dir "trampoline.m")) (obj (sh/path-join dir "trampoline.o")))
+    (write-file file (translation-unit src))
+    (cmd-must "AUv3 trampoline compile" (list cc "-fblocks" "-std=c11" "-D_POSIX_C_SOURCE=200809L" "-O2" "-g" "-fno-eliminate-unused-debug-types"
+      "-Wall" "-Wextra" "-Werror" (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/apple")) "-c" file "-o" obj))
+    obj))
+
+;; Pin every raw fixture offset against the object compiled from the shipped C header.
+(def- check-layout ((obj str)) -> bool !exec
+  (let ((records (layout/read-layouts obj)))
+    (layout/assert-struct-size records "adsp_auv3_adapter" 696)
+    (layout/assert-field-offset records "adsp_auv3_adapter" "active_ctx" 160)
+    (layout/assert-struct-size records "adsp_auv3_active_ctx" 83344)
+    (layout/assert-struct-size records "AudioTimeStamp" 64)
+    (layout/assert-field-offset records "AudioTimeStamp" "mSampleTime" 0)
+    (layout/assert-field-offset records "AudioTimeStamp" "mFlags" 56)
+    (layout/assert-struct-size records "AUParameterEvent" 40)
+    (layout/assert-field-offset records "AUParameterEvent" "parameterAddress" 24)
+    (layout/assert-field-offset records "AUParameterEvent" "value" 32)
+    (layout/assert-field-offset records "AUMIDIEvent" "length" 20)
+    (layout/assert-field-offset records "AUMIDIEvent" "cable" 22)
+    (layout/assert-field-offset records "AUMIDIEvent" "data" 23)
+    (layout/assert-struct-size records "AdspAuTestBlock" 40)
+    (layout/assert-field-offset records "AdspAuTestBlock" "invoke" 16)
+    (layout/assert-field-offset records "AdspAuTestBlock" "capture" 32)
+    (each (lambda ((pin (tuple str i64))) -> bool
+            (layout/assert-field-offset records "adsp_auv3_active_ctx" (at pin 0) (at pin 1)))
+          (list (vec "gate" 0) (vec "h_max" 40) (vec "channels_in" 48) (vec "in_ptrs" 72) (vec "ev_nodes" 1376)))
+    t))
+
+;; Link against the same hosted recording driver for every source fault.
+(def- execute ((dir str) (cc str) (driver str) (leaf str) (shell str)) -> (tuple i64 str str) !exec
+  (let ((bin (sh/path-join dir "trampoline-test")))
+    (cmd-must "AUv3 trampoline link" (list cc driver leaf shell "-o" bin))
+    (sh/exec-cmd (list "timeout" "30" bin) "")))
+
+;; These faults must compile and disagree at runtime; source-only failures do not count.
+(def- runtime-mutants () -> (list (tuple str str str str))
+  (list (vec "empty callback renders" "if (status != 1) goto done;" "if (status < 0) goto done;" "empty")
+        (vec "missing readiness check" "!ctx || !adsp_gate_is_ready(&ctx->gate) ||" "!ctx ||" "unready context")
+        (vec "gate not released" "adsp_gate_exit(&ctx->gate);" "(void)ctx;" "empty")
+        (vec "pull error erased" "status = prc;" "status = 0;" "pull error")
+        (vec "short pull accepted" "status = (AUAudioUnitStatus)pulled;" "status = 0;" "short pull")
+        (vec "pulled input omitted" "in_list.num_buffers = (uint32_t)pulled;" "in_list.num_buffers = 0u;" "pull arguments")
+        (vec "timestamp validity ignored" "timestamp ? timestamp->mFlags : 0u" "timestamp ? 1u : 0u" "timestamp validity")
+        (vec "timestamp value ignored" "timestamp ? timestamp->mSampleTime : 0.0" "0.0" "render arguments")
+        (vec "event bound reduced" "ev_cnt <= ADSP_AU_MAX_SUFFIX_SCAN" "ev_cnt < ADSP_AU_MAX_SUFFIX_SCAN" "event bound")
+        (vec "suffix overflow erased" "ev_cnt ? ev_nodes : NULL, re != NULL" "ev_cnt ? ev_nodes : NULL, 0" "event bound")
+        (vec "parameter payload omitted" "if (payload == 1)" "if (payload == 7)" "event bound")
+        (vec "MIDI payload omitted" "else if (payload == 2)" "else if (payload == 7)" "MIDI payload")
+        (vec "output status erased" "n_out, rc);" "n_out, rc * 0);" "render error")))
+
+;; Run a clean control first, then require a semantic mismatch from every compiled source fault.
+(def- run-suite ((root str) (dir str) (cc str) (src str) (target str)) -> i64 (!fs !exec !io)
+  (let* ((leaf (build-leaf root dir target)) (driver (sh/path-join dir "driver.o"))
+         (shell (compile-shell root dir cc src)))
+    (check-layout shell)
+    (cmd-must "AUv3 hosted driver compile" (driver-cmd root
+      (list "--strict-types" "--verify-ir" "--caps" "ffi,io" "-O2" "--lib-dir" (sh/path-join root "tests/audio_rt/bridges"))
+      target (sh/path-join root "tests/audio_rt/apple/auv3_objc_driver.aln") driver))
+    (let ((clean (execute dir cc driver leaf shell)))
+      (need! (and (= (at clean 0) 0) (equal (s/trim (at clean 1)) "trampoline parity matched") (equal (at clean 2) ""))
+             (cat "clean AUv3 trampoline failed: " (str clean))))
+    (each (lambda ((row (tuple str str str str))) -> bool
+            (let* ((mutant (plant! (cat "unique runtime anchor: " (at row 0)) src (at row 1) (at row 2)))
+                   (obj (compile-shell root dir cc mutant)) (r (execute dir cc driver leaf obj)))
+              (need! (and (= (at r 0) 42) (equal (at r 1) (cat "mismatch trampoline " (at row 3) "\n")) (equal (at r 2) ""))
+                     (cat "AUv3 runtime fault survived or failed outside its oracle: " (at row 0) " " (str r)))
+              (print (cat "[KILLED] " (at row 0) ": " (s/trim (at r 1))))
+              t)) (runtime-mutants))
+    (print (cat "[OK] shipped trampoline parity and " (str (len (runtime-mutants))) " runtime mutation kills"))
+    0))
+
+;; Keep source coverage portable; missing host tools are explicit skips, never native passes.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
+  (let* ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) ".")))
+         (src (read-file (sh/path-join root "ext/audio_rt/apple/adsp_auv3.m")))
+         (kills (kill-contracts src)) (target (host-target nil)) (cc (sh/which "clang")))
+    (print (cat "[OK] Objective-C wiring: " (str kills) " source-contract kills with comment/literal decoy controls"))
+    (cond ((equal target "") (print "[SKIP] auv3_objc_test native trampoline: x86-64/AArch64 Linux required") 0)
+          ((null cc) (print "[SKIP] auv3_objc_test native trampoline: clang not found") 0)
+          ((null (sh/which "readelf")) (print "[SKIP] auv3_objc_test native trampoline: readelf not found") 0)
+          ((null (sh/which "timeout")) (print "[SKIP] auv3_objc_test native trampoline: timeout not found") 0)
+          (t (sh/with-temp-dir "auv3-objc" (lambda ((dir str)) -> i64 (run-suite root dir cc src target)))))))

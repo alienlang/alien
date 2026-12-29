@@ -1,0 +1,145 @@
+;;; Run the shipped trampoline against a recording renderer and a host block stand-in.
+;;; Context offsets are checked against the C header by the runner before this object executes.
+(import driver_common :only (memory-api def-c-fixture write-fields! ca-buffer! bytes-are?))
+(memory-api alloc release)
+(extern-c trampoline "adsp_auv3_block_trampoline"
+  ((ad c-ptr) (timestamp c-ptr) (frames u32) (output c-ptr) (events c-ptr) (pull c-ptr)) -> i32)
+
+;; Record arguments while the real gate is held, and alter only portable output descriptors.
+(def-c-fixture record-render "adsp_auv3_render_ctx_c"
+  ((ad c-ptr) (ctx c-ptr) (base i64) (frames u32) (events c-ptr) (overflow i32) (input c-ptr) (output c-ptr)) i32 !ffi
+  (ffi-write-u64 ad 0 (+ (ffi-read-u64 ad 0) 1))
+  (ffi-write-i64 ad 8 base)
+  (ffi-write-i32 ad 16 overflow)
+  (ffi-write-i32 ad 20 (ffi-read-u32 ctx 0))
+  (ffi-write-i32 ad 24 (if (= input 0) 0 (ffi-read-u32 input 0)))
+  (ffi-write-ptr ad 32 events)
+  (if (not (= events 0))
+    (progn (ffi-write-u64 ad 40 (ffi-read-u64 events 24))
+           (ffi-write-i32 ad 48 (ffi-read-u8 events 36))))
+  (let ((buffers (ffi-read-ptr output 8)))
+    (ffi-write-i32 buffers 4 (* frames 4))
+    (ffi-write-ptr buffers 8 (+ ctx 64)))
+  (ffi-read-i32 ad 56))
+
+;; Use the block ABI's implicit first argument to reach the test's adapter record.
+(def- pull-input ((block int) (flags int) (timestamp int) (frames i64) (bus i64) (list int)) -> i64 !ffi
+  (let ((ad (ffi-read-ptr block 32)))
+    (ffi-write-u64 ad 64 (+ (ffi-read-u64 ad 64) 1))
+    (ffi-write-i32 ad 72 bus)
+    (ffi-write-i32 ad 76 (ffi-read-u32 list 0))
+    (ffi-write-i32 flags 0 (ffi-read-u32 ad 80))
+    (if (= (ffi-read-u32 ad 84) 1) (ffi-write-i32 list 12 0))
+    (ffi-read-i32 ad 88)))
+
+;; Reset callback telemetry and one mono output while retaining the context publication.
+(def- reset! ((ad int) (ctx int) (output int)) -> i64 !ffi
+  (write-fields! ffi-write-u64 ad (0 0) (8 0) (16 0) (24 0) (32 0) (40 0) (48 0) (56 0) (64 0) (72 0) (80 0) (88 0))
+  (write-fields! ffi-write-i32 ctx (0 0) (4 1) (40 8) (48 0))
+  (ffi-write-i32 output 0 1)
+  (ca-buffer! (+ output 8) (+ ctx 56) 99)
+  0)
+
+;; Require exact status, render and pull counts, and a released gate on every exit.
+(def- result? ((ad int) (ctx int) (status i64) (want i64) (renders i64) (pulls i64)) -> bool !ffi
+  (and (= status want) (= (ffi-read-u64 ad 0) renders) (= (ffi-read-u64 ad 64) pulls)
+       (= (ffi-read-u32 ctx 0) 0)))
+
+;; Stop on the first semantic mismatch; crashes and compiler failures never count as mutant kills.
+(def- need ((ok bool) (label str)) -> bool !io
+  (if ok t (progn (print (cat "mismatch trampoline " label)) nil)))
+
+;; Rejected, empty and oversized callbacks must not pull, render, or change output.
+(def- admission ((ad int) (ctx int) (output int) (block int)) -> bool (!ffi !io)
+  (reset! ad ctx output)
+  (and (need (= (trampoline 0 0 1 output 0 block) -50) "null adapter")
+       (need (= (trampoline ad 0 1 0 0 block) -50) "null output")
+       (progn (ffi-write-ptr ad 160 0)
+              (need (= (trampoline ad 0 1 output 0 block) -10863) "missing context"))
+       (progn (ffi-write-ptr ad 160 ctx) (ffi-write-i32 ctx 4 0)
+              (need (= (trampoline ad 0 1 output 0 block) -10863) "unready context"))
+       (progn (ffi-write-i32 ctx 4 1) (ffi-write-i32 ctx 0 2)
+              (need (= (trampoline ad 0 1 output 0 block) -10863) "closed gate"))
+       (progn (ffi-write-i32 ctx 0 1)
+              (need (= (trampoline ad 0 1 output 0 block) -10863) "held gate"))
+       (progn (reset! ad ctx output)
+              (need (result? ad ctx (trampoline ad 0 0 output 0 block) 0 0 0) "empty"))
+       (progn (reset! ad ctx output)
+              (need (result? ad ctx (trampoline ad 0 9 output 0 block) -10874 0 0) "oversized"))
+       (need (= (ffi-read-u32 output 12) 99) "rejected writeback")))
+
+;; The fake block exercises success, silence, short buffers, and an exact host error.
+(def- pull-cases ((ad int) (ctx int) (output int) (block int)) -> bool (!ffi !io)
+  (reset! ad ctx output)
+  (ffi-write-i32 ctx 48 1)
+  (ffi-write-ptr ctx 72 (+ ctx 56))
+  (and (need (result? ad ctx (trampoline ad 0 8 output 0 block) 0 1 1) "pull success")
+       (need (and (= (ffi-read-u32 ad 24) 1) (= (ffi-read-u32 ad 76) 1) (= (ffi-read-u32 ad 72) 0)) "pull arguments")
+       (progn (reset! ad ctx output) (ffi-write-i32 ctx 48 1) (ffi-write-i32 ad 80 16)
+              (need (result? ad ctx (trampoline ad 0 8 output 0 block) 0 1 1) "pull silence"))
+       (need (= (ffi-read-u32 ad 24) 0) "silent input")
+       (progn (reset! ad ctx output) (ffi-write-i32 ctx 48 1) (ffi-write-i32 ad 84 1)
+              (need (result? ad ctx (trampoline ad 0 8 output 0 block) -50 0 1) "short pull"))
+       (progn (reset! ad ctx output) (ffi-write-i32 ctx 48 1) (ffi-write-i32 ad 88 -777)
+              (need (result? ad ctx (trampoline ad 0 8 output 0 block) -777 0 1) "pull error"))
+       (need (= (ffi-read-u32 output 12) 99) "pull failure writeback")
+       (progn (reset! ad ctx output) (ffi-write-i32 ctx 48 1)
+              (need (result? ad ctx (trampoline ad 0 8 output 0 0) 0 1 0) "absent pull"))
+       (need (= (ffi-read-u32 ad 24) 0) "absent input")))
+
+;; Pin success-only output writeback, timestamp validity, raw pointers and gate ownership.
+(def- render-cases ((ad int) (ctx int) (output int) (timestamp int)) -> bool (!ffi !io)
+  (reset! ad ctx output)
+  (ffi-write-f64 timestamp 0 123.75)
+  (ffi-write-i32 timestamp 56 1)
+  (and (need (result? ad ctx (trampoline ad timestamp 8 output 0 0) 0 1 0) "render success")
+       (need (and (= (ffi-read-i64 ad 8) 123) (= (ffi-read-u32 ad 20) 1)
+                  (= (ffi-read-u32 output 8) 1) (= (ffi-read-u32 output 12) 32)
+                  (= (ffi-read-ptr output 16) (+ ctx 64))) "render arguments")
+       (progn (reset! ad ctx output) (ffi-write-i32 ad 56 -888)
+              (need (result? ad ctx (trampoline ad timestamp 8 output 0 0) -888 1 0) "render error"))
+       (need (= (ffi-read-u32 output 12) 99) "failed render writeback")
+       (progn (reset! ad ctx output) (ffi-write-i32 timestamp 56 0)
+              (need (result? ad ctx (trampoline ad timestamp 8 output 0 0) 0 1 0) "invalid timestamp"))
+       (need (= (ffi-read-i64 ad 8) 0) "timestamp validity")))
+
+;; A linked chain of 2050 SDK stand-in nodes must stop after 2049 nodes and flag the suffix.
+(def- link-events! ((events int) (i i64)) -> i64 !ffi
+  (if (= i 2050) 0
+    (let ((node (+ events (* i 40))))
+      (ffi-write-ptr node 0 (if (= i 2049) 0 (+ node 40)))
+      (ffi-write-i64 node 8 (+ i 100))
+      (ffi-write-u8 node 16 1)
+      (ffi-write-u64 node 24 4294967297)
+      (ffi-write-f32 node 32 0.5)
+      (link-events! events (+ i 1)))))
+
+;; Check SDK union dispatch and the exact inclusive bound using the real translation leaves.
+(def- event-cases ((ad int) (ctx int) (output int) (events int)) -> bool (!ffi !io)
+  (link-events! events 0)
+  (reset! ad ctx output)
+  (and (need (result? ad ctx (trampoline ad 0 1 output events 0) 0 1 0) "event render")
+       (need (and (= (ffi-read-u32 ad 16) 1) (= (ffi-read-ptr ad 32) (+ ctx 1376))
+                  (= (ffi-read-u64 ad 40) 4294967297)
+                  (= (ffi-read-i64 ctx (+ 1376 (* 2048 40) 8)) 2148)
+                  (= (ffi-read-ptr ctx (+ 1376 (* 2048 40))) 0)) "event bound")
+       (progn (reset! ad ctx output) (ffi-write-ptr events 0 0) (ffi-write-u8 events 16 8)
+              (ffi-write-u16 events 20 3) (ffi-write-u8 events 22 2)
+              (ffi-write-u8 events 23 144) (ffi-write-u8 events 24 60) (ffi-write-u8 events 25 90)
+              (need (result? ad ctx (trampoline ad 0 1 output events 0) 0 1 0) "MIDI render"))
+       (need (and (= (ffi-read-u32 ad 16) 0) (= (ffi-read-u32 ad 48) 144)
+                  (= (ffi-read-u16 ctx (+ 1376 18)) 3) (= (ffi-read-u8 ctx (+ 1376 17)) 2)) "MIDI payload")))
+
+;; Allocate independent fixtures and keep callback ownership entirely in the hosted test.
+(def main () -> i64 (!ffi !io)
+  (let ((ad (alloc 1 696)) (ctx (alloc 1 83344)) (output (alloc 1 24))
+        (timestamp (alloc 1 64)) (block (alloc 1 40)) (events (alloc 2050 40)))
+    (if (or (= ad 0) (= ctx 0) (= output 0) (= timestamp 0) (= block 0) (= events 0)) (error "trampoline fixture allocation"))
+    (ffi-write-ptr ad 160 ctx)
+    (ffi-write-ptr block 16 (ffi-callback pull-input
+      ((block c-ptr) (flags c-ptr) (timestamp c-ptr) (frames u32) (bus u32) (list c-ptr)) -> i32))
+    (ffi-write-ptr block 32 ad)
+    (let ((ok (and (admission ad ctx output block) (pull-cases ad ctx output block)
+                   (render-cases ad ctx output timestamp) (event-cases ad ctx output events))))
+      (release events) (release block) (release timestamp) (release output) (release ctx) (release ad)
+      (if ok (progn (print "trampoline parity matched") 0) 42))))

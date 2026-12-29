@@ -1,0 +1,99 @@
+;;; Source contracts supplement native trampoline tests; they do not certify the Apple SDK.
+(module apple.auv3_objc_contracts
+  (export check-contracts kill-contracts)
+  (import str :as s)
+  (import bridges.leaf_suite_helpers :only (count-text plant! each need!))
+
+  ;; Ignore comments and literals so a stale call hidden in either cannot satisfy a contract.
+  ;; States: code, block comment, line comment, string, character, and their escapes.
+  (def- code-loop ((src str) (i i64) (state i64) (out !strbuf)) -> str
+    (if (= i (len src))
+      (if (or (= state 0) (= state 2)) (strbuf-to-str out) (error "unterminated Objective-C comment or literal"))
+      (let ((b (byte src i)) (next (if (< (+ i 1) (len src)) (byte src (+ i 1)) 0)))
+        (cond
+          ((= state 1)
+           (if (and (= b 42) (= next 47)) (code-loop src (+ i 2) 0 out) (code-loop src (+ i 1) 1 out)))
+          ((= state 2) (code-loop src (+ i 1) (if (= b 10) 0 2) out))
+          ((or (= state 5) (= state 6)) (code-loop src (+ i 1) (- state 2) out))
+          ((or (= state 3) (= state 4))
+           (code-loop src (+ i 1) (cond ((= b 92) (+ state 2))
+                                         ((= b (if (= state 3) 34 39)) 0) (t state)) out))
+          ((and (= b 47) (or (= next 42) (= next 47)))
+           (code-loop src (+ i 2) (if (= next 42) 1 2) (strbuf-push-byte! out 32)))
+          ((or (= b 34) (= b 39))
+           (code-loop src (+ i 1) (if (= b 34) 3 4) (strbuf-push-byte! out 35)))
+          (t (code-loop src (+ i 1) 0 (strbuf-push-byte! out b)))))))
+
+  ;; Collapse whitespace only after lexical removal, preserving token separators.
+  (def- code ((src str)) -> str
+    (s/join-nonempty (s/split-ws (code-loop src 0 0 (strbuf-new (len src)))) " "))
+
+  ;; Each row pins a live SDK-to-leaf edge and supplies one plausible source fault.
+  ;; These are structural checks, not substitutes for running Objective-C objects on Apple.
+  (def- contracts () -> (list (tuple str str str))
+    (list
+      (vec "super initialization" "if (!self) return nil;" "if (self) return nil;")
+      (vec "adapter initialization" "adsp_auv3_adapter_init(&_adapter, vt, desc, 500000000ull)" "adsp_auv3_adapter_init(&_adapter, vt, desc, 0)")
+      (vec "input bus direction" "AUAudioUnitBusTypeInput, vt->channels_in()" "AUAudioUnitBusTypeOutput, vt->channels_in()")
+      (vec "output bus channels" "AUAudioUnitBusTypeOutput, vt->channels_out()" "AUAudioUnitBusTypeOutput, vt->channels_in()")
+      (vec "parameter enumeration" "i < desc->param_count" "i + 1 < desc->param_count")
+      (vec "parameter address" "address:(AUParameterAddress)pd->id" "address:(AUParameterAddress)i")
+      (vec "parameter default" "p.value = (AUValue)pd->default_val;" "p.value = (AUValue)pd->min_val;")
+      (vec "parameter observer" "if (id >= 0) (void)adsp_auv3_set_param_offthread(rawAdapter, (uint32_t)id, value);"
+           "if (id > 0) (void)adsp_auv3_set_param_offthread(rawAdapter, (uint32_t)id, value);")
+      (vec "parameter provider" "id >= 0 && adsp_auv3_get_param(rawAdapter, (uint32_t)id, &v)"
+           "id > 0 && adsp_auv3_get_param(rawAdapter, (uint32_t)id, &v)")
+      (vec "super allocation" "if (![super allocateRenderResourcesAndReturnError:outError]) return NO;"
+           "if ([super allocateRenderResourcesAndReturnError:outError]) return NO;")
+      (vec "allocation plan" "adsp_s_auv3o_alloc_plan(sr, (uint32_t)self.maximumFramesToRender, ADSP_DEFAULT_H_MAX, &hmax)"
+           "adsp_s_auv3o_alloc_plan(sr, ADSP_DEFAULT_H_MAX, ADSP_DEFAULT_H_MAX, &hmax)")
+      (vec "allocation rollback" "[super deallocateRenderResources];\n    if (outError)"
+           "if (outError)")
+      (vec "deallocation ordering" "adsp_auv3_adapter_deallocate(&_adapter);\n  [super deallocateRenderResources];"
+           "[super deallocateRenderResources]; adsp_auv3_adapter_deallocate(&_adapter);")
+      (vec "adapter destruction" "- (void)dealloc { adsp_auv3_adapter_destroy(&_adapter); }" "- (void)dealloc { }")
+      (vec "gate publication" "__atomic_load_n(&ad->active_ctx, __ATOMIC_ACQUIRE)" "__atomic_load_n(&ad->active_ctx, __ATOMIC_RELAXED)")
+      (vec "gate readiness" "!ctx || !adsp_gate_is_ready(&ctx->gate) ||" "!ctx ||")
+      (vec "gate admission" "adsp_gate_try_enter(&ctx->gate, &gap) != ADSP_GATE_ADMITTED"
+           "adsp_gate_try_enter(&ctx->gate, &gap) == ADSP_GATE_ADMITTED")
+      (vec "frame admission before pull" "if (status != 1) goto done;" "if (status < 0) goto done;")
+      (vec "input block presence" "n_in > 0u && pullInputBlock != NULL" "n_in > 0u")
+      (vec "pull error propagation" "if (prc != noErr) { status = prc; goto done; }" "if (prc != noErr) { status = 0; goto done; }")
+      (vec "pull validation" "if (pulled < 0) { status = (AUAudioUnitStatus)pulled; goto done; }"
+           "if (pulled < 0) { status = 0; goto done; }")
+      (vec "bounded event traversal" "re != NULL && ev_cnt <= ADSP_AU_MAX_SUFFIX_SCAN" "re != NULL && ev_cnt < ADSP_AU_MAX_SUFFIX_SCAN")
+      (vec "parameter union dispatch" "if (payload == 1)" "if (payload == 2)")
+      (vec "MIDI union dispatch" "else if (payload == 2)" "else if (payload == 7)")
+      (vec "timestamp validity" "timestamp ? timestamp->mFlags : 0u" "timestamp ? 1u : 0u")
+      (vec "overflow forwarding" "ev_cnt ? ev_nodes : NULL, re != NULL" "ev_cnt ? ev_nodes : NULL, 0")
+      (vec "gate release" "done:\n  adsp_gate_exit(&ctx->gate);\n  ADSP_RT_SCOPE_LEAVE();\n  return status;"
+           "done: ADSP_RT_SCOPE_LEAVE(); return status;")
+      (vec "raw render capture" "return adsp_auv3_block_trampoline(rawAdapter, timestamp, frameCount, outputData, realtimeEventListHead, pullInputBlock);"
+           "return adsp_auv3_block_trampoline(&_adapter, timestamp, frameCount, outputData, realtimeEventListHead, pullInputBlock);")))
+
+  ;; Return the first broken source contract, including duplicate stale code, or an empty string.
+  (def check-contracts ((src str)) -> str
+    (let ((clean (code src)))
+      (check-rows clean (contracts))))
+
+  ;; Check the fixed contract list in order with O(source size) work per row.
+  (def- check-rows ((clean str) (rows (list (tuple str str str)))) -> str
+    (cond ((null rows) "")
+          ((not (= (count-text clean (code (at (car rows) 1))) 1)) (at (car rows) 0))
+          (t (check-rows clean (cdr rows)))))
+
+  ;; Every planted fault must break its own contract, even with its old text in a comment or literal.
+  (def kill-contracts ((src str)) -> i64
+    (need! (equal (check-contracts src) "") (cat "Objective-C source contract: " (check-contracts src)))
+    (each (lambda ((row (tuple str str str))) -> bool
+            (let* ((old (at row 1)) (mutant (plant! (cat "unique Objective-C anchor: " (at row 0)) src old (at row 2)))
+                   (decoy (cat mutant "\n/* " old " */\nconst char *decoy = \""
+                               (s/replace-all (s/replace-all old "\n" "\\n") "\"" "\\\"") "\";\n")))
+              (need! (equal (check-contracts mutant) (at row 0)) (cat "source mutant survived: " (at row 0)))
+              (need! (equal (check-contracts decoy) (at row 0)) (cat "source decoy survived: " (at row 0)))
+              t)) (contracts))
+    ;; Positive controls: formatting and inert comments must not change the source verdict.
+    (need! (equal (check-contracts (cat "/* inert */\n" src "\n// inert\n")) "") "inert source changed contracts")
+    (need! (equal (check-contracts (s/replace-all src "\n" "\n\n")) "") "formatting changed contracts")
+    (need! (equal (code "a/* gap */b // line\n c \"escaped \\\" text\" 'x' 'y'") "a b c # # #") "source lexer control")
+    (len (contracts))))
