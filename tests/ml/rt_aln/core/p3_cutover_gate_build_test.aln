@@ -1,0 +1,10 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/core/p3_cutover_gate_build_test.aln -- Build, tool, and SDK environment tests of tools/scripts/check-ml-phase3-cutover.aln.
+;;; Runner: alien-run
+;;;
+;;; Run with: ./build/alien-run --lib-dir lib tests/ml/rt_aln/core/p3_cutover_gate_build_test.aln
+
+(import p3_cutover_gate_common :as g)
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (g/run-suite-main "p3_cutover_gate_build_test" 'build))
