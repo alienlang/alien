@@ -1,79 +1,238 @@
 #!/usr/bin/env alien-run
-;;; Check the shipped policy ABI against a scalar oracle and the NDK adapter against a fake SDK.
+;;; Check the Android AAudio host adapter, which is one Typed Alien-S object without a C file. It runs against a fake
+;;; SDK, its policy leaves against a scalar oracle, and its declarations against adsp_aaudio.h and <aaudio/AAudio.h>.
 
+(import cli :as cli)
 (import sh :as sh)
 (import str :as s)
 (import bridges.leaf_abi_build :as probe)
+(import bridges.leaf_suite_helpers :only (map-l plant! kill-count cmd-must alien-s-cmd))
 (import bridges.aaudio_host_cases :only (cases answers))
-(import native.aaudio_host_leaf_tools :only (wire mutant mutants checked compile-leaf compile-driver observe))
-(import native.aaudio_host_leaf_integration :only (run-sdk-suite))
+(import native.aaudio_host_leaf_sdk :only (sdk-header contract-source source-drift c-callees))
+(import native.aaudio_host_leaf_integration :only (fault sdk-cases behavior-faults contract-faults symbol-faults))
 
-;; Return the input index of the first unequal scalar or -1 on exact agreement.
-(def- first-diff ((want (list str)) (got (list str)) (index i64)) -> i64
-  (cond
-    ((null want) -1)
-    ((equal (car want) (car got)) (first-diff (cdr want) (cdr got) (fx+ index 1)))
-    (t index)))
+;; What every step needs: the checkout, a private directory, the C compiler and the host target.
+(struct Suite (root str) (tmp str) (cc str) (host str))
 
-;; Reject lost or extra output even when a mutation is expected to disagree.
-(def- compare-rows ((want (list str)) (got (list str))) -> i64
-  (if (fx= (len want) (len got)) (first-diff want got 0)
-    (error (cat "expected " (str (len want)) " answers, got " (str (len got))))))
+;; A file in the suite's directory, and the shipped source.
+(def- in-tmp ((c Suite) (name str)) -> str (sh/path-join (suite-tmp c) name))
+(def- source-path ((c Suite)) -> str (sh/path-join (suite-root c) "ext/audio_rt/android/adsp_aaudio_host_leaf_s.als"))
 
-;; Verify both ELF targets, compare the host ABI side by side, then rebuild and kill each mutant.
-(def- run-suite ((root str) (cc str) (tmp str) (host str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((alien (sh/path-join root "build/alien"))
-         (verifier (or (sh/getenv "ALIEN_IR_VERIFY_BIN") (sh/path-join root "build/alien-ir-verify")))
-         (inc (sh/path-join root "ext/audio_rt/android"))
-         (src (sh/path-join inc "adsp_aaudio_host_leaf_s.aln"))
-         (other (if (equal host "x86-64-linux") "aarch64-linux" "x86-64-linux"))
-         (rows (cases))
-         (driver (cons (compile-driver root alien host tmp "aaudio_host_leaf_driver" nil)
-                       (probe/build-probe root tmp cc "aaudio_host_leaf"
-                         (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok" "adsp_s_aa_host_buffer_request"
-                               "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))))
-         (want (answers rows nil))
-         (text (read-file src))
-         (m-path (sh/path-join tmp "mutant.aln")))
-    (if (fx< (len rows) 2000) (error "AAudio parity corpus has fewer than 2000 cases"))
-    (compile-leaf alien verifier other src tmp)
-    (let* ((obj (compile-leaf alien verifier host src tmp))
-           (got (observe cc inc tmp obj driver))
-           (diff (compare-rows want got)))
-      (if (fx>= diff 0)
-        (error (cat "AAudio parity failed for " (wire (nth diff rows))
-                    " expected " (nth diff want) " got " (nth diff got))))
-      (print (cat "[OK] AAudio strict IR verification for " host " and " other))
-      (print (cat "[OK] AAudio host differential parity: " (str (len rows)) " cases"))
-      (probe/check-trap (sh/path-join tmp "check-leaf") "aaudio_host_leaf")
-      (run-sdk-suite root alien host cc inc tmp obj))
-    (run-mutants (mutants) alien verifier host cc inc tmp m-path text driver rows want)))
+;; Run a tool that has to succeed.
+(def- checked ((cmd (list str))) -> str !exec (cmd-must (cat (string-join cmd " ") "\n") cmd))
 
-;; Apply each source change in isolation and require a concrete wrong answer.
-(def- run-mutants ((remaining (list mutant)) (alien str) (verifier str)
-                   (host str) (cc str) (inc str) (tmp str) (m-path str) (text str)
-                   (driver (list str)) (rows (list (list i64))) (want (list str))) -> i64 (!io !fs !exec)
-  (if (null remaining) 0
-    (let* ((m (car remaining)) (parts (s/split-str text (at m 1))))
-      (if (not (fx= (len parts) 2)) (error (cat "expected one mutation site for " (at m 0))))
-      (write-file m-path (string-join parts (at m 2)))
-      (let* ((obj (compile-leaf alien verifier host m-path tmp))
-             (got (observe cc inc tmp obj driver))
-             (diff (compare-rows want got)))
-        (if (fx< diff 0) (error (cat "surviving AAudio mutant: " (at m 0))))
-        (print (cat "[OK] killed " (at m 0) " on " (wire (nth diff rows))
-                    " expected " (nth diff want) " got " (nth diff got))))
-      (run-mutants (cdr remaining) alien verifier host cc inc tmp m-path text driver rows want))))
+;; Flags that an Android or Apple object needs on top.
+(def- platform-flags ((target str)) -> (list str)
+  (cond ((s/ends-with target "-android") (list "--android-api" "29"))
+        ((equal target "aarch64-apple-darwin") (list "--minos" "14.0"))
+        ((equal target "aarch64-apple-ios") (list "--minos" "17.0")) (t nil)))
+
+;; Compile the adapter with the strict verifier, which also checks the finished object.
+(def- compile-leaf ((c Suite) (target str) (src str) (obj str) (tail (list str))) -> str !exec
+  (progn (checked (alien-s-cmd (suite-root c) (append (list "--verify-ir" "--hidden" "--allow-extern-c" "-O2") (platform-flags target))
+                               target src obj tail))
+         obj))
+
+;; Compile the Alien driver and its register probes once. Replays only relink them.
+(def- compile-driver ((c Suite)) -> (list str) (!io !exec)
+  (let ((obj (in-tmp c "driver.o")) (root (suite-root c)))
+    (checked (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" (suite-host c)
+                   "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                   "--file" (sh/path-join root "tests/audio_rt/bridges/aaudio_host_sdk_driver.aln") "--out-obj" obj))
+    (cons obj (probe/build-probe root (suite-tmp c) (suite-cc c) "aaudio_host"
+                (append (list "adsp_aa_android_ops_init" "adsp_aa_android_ops_destroy") (policy-leaves))))))
+
+;; The hidden policy leaves, in name order.
+(def- policy-leaves () -> (list str)
+  (list "adsp_s_aa_host_buffer_request" "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_handle_ok"
+        "adsp_s_aa_host_no_stream" "adsp_s_aa_host_request_ok" "adsp_s_aa_host_retry_shared"))
+
+;; Link one object with the driver and return the program.
+(def- link ((c Suite) (obj str) (driver (list str))) -> str !exec
+  (let ((bin (in-tmp c "check-host")))
+    (checked (append (list (suite-cc c) obj "-o" bin) driver))
+    bin))
+
+;; Expected output of the policy corpus and of every scenario.
+(def- expected-runs () -> (list (pair str str))
+  (cons (cons "policy" (cat (string-join (answers (cases) nil) "\n") "\n")) (sdk-cases)))
+
+;; First run whose exit status or output is wrong, as its name and what it printed, or "". A trap or a failed fixture
+;; assertion is a wrong status.
+(def- first-wrong ((bin str) (rows (list (pair str str)))) -> str !exec
+  (if (null rows) ""
+    (let ((r (sh/exec-cmd (list bin (car (car rows))) "")))
+      (if (and (fx= (at r 0) 0) (equal (at r 1) (cdr (car rows)))) (first-wrong bin (cdr rows))
+        (cat (car (car rows)) (if (equal (car (car rows)) "policy") (first-row (s/split-lines (cdr (car rows))) (s/split-lines (at r 1)) 0)
+                                (cat " exit " (str (at r 0)) ": " (at r 1))))))))
+
+;; Name the first corpus row with a wrong answer.
+(def- first-row ((want (list str)) (got (list str)) (i i64)) -> str
+  (cond ((or (null want) (null got)) (cat " stopped at row " (str i)))
+        ((equal (car want) (car got)) (first-row (cdr want) (cdr got) (fx+ i 1)))
+        (t (cat " row " (str (nth i (cases))) " expected " (car want) " got " (car got)))))
+
+;; Global symbols of an ELF object as "visibility name", with UND for the visibility of an undefined one.
+(def- symbol-rows ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (s/sort-strings acc)
+    (let ((w (s/split-ws (car lines))))
+      (symbol-rows (cdr lines)
+        (if (and (fx= (len w) 8) (or (equal (nth 4 w) "GLOBAL") (equal (nth 4 w) "WEAK")))
+          (cons (cat (if (equal (nth 6 w) "UND") "UND" (nth 5 w)) " " (nth 7 w)) acc) acc)))))
+
+;; The two exports, the hidden policy leaves and the C functions they are linked with, and nothing else.
+(def- symbols-ok? ((readelf str) (obj str)) -> bool !exec
+  (let ((tag (lambda ((kind str) (names (list str))) -> (list str) (map-l (lambda ((n str)) -> str (cat kind " " n)) names))))
+    (equal (symbol-rows (s/split-lines (checked (list readelf "-sW" obj))) nil)
+           (s/sort-strings (append (tag "DEFAULT" (list "adsp_aa_android_ops_init" "adsp_aa_android_ops_destroy"))
+                                   (append (tag "HIDDEN" (policy-leaves)) (tag "UND" (c-callees))))))))
+
+;; Compile the contract file against the public header, the leaf header in dir and an AAudio header.
+(def- contract-cmd ((c Suite) (cc str) (dir str) (sdk (list str))) -> (list str)
+  (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" dir)
+          (append sdk (list "-I" (sh/path-join (suite-root c) "ext/audio_rt/android") (in-tmp c "src/contract.c")))))
+
+;; Flags that make a host compiler see the fake SDK as Android's.
+(def- fake-sdk ((c Suite)) -> (list str) (list "-D__ANDROID__" "-I" (in-tmp c "sdk")))
+
+;; Plant one fault into a copy of the source.
+(def- plant-file ((c Suite) (text str) (m fault)) -> str !fs
+  (let ((path (in-tmp c "fault.als")))
+    (write-file path (plant! (cat "fault site drifted: " (at m 0)) text (at m 1) (at m 2)))
+    path))
+
+;; Require judge to reject every fault of a class, and report how many it did.
+(def- kill-all ((class str) (faults (list fault)) (judge (fn (fault) str (!io !fs !fs-ro !exec)))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((n (kill-count (lambda ((m fault)) -> bool
+                         (let ((why (judge m)))
+                           (if (equal why "") (error (cat "surviving AAudio host " class " fault: " (at m 0))))
+                           (print (cat "[OK] killed " (at m 0) " (" (car (s/split-char why ":")) ")")) t)) faults)))
+    (print (cat "[OK] AAudio host " class ": " (str n) " faults killed"))
+    n))
+
+;; Verify every platform's object, and audit the symbols of the ELF ones.
+(def- check-objects ((c Suite) (text str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((elf (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "x86-64-linux-android")))
+    (map-l (lambda ((target str)) -> str
+             (compile-leaf c target (source-path c) (in-tmp c (cat target ".o"))
+                           (list "--emit-header" (in-tmp c "adsp_aaudio_host_leaf_s.h"))))
+           (append elf (list "aarch64-apple-darwin" "aarch64-apple-ios")))
+    (print "[OK] AAudio host strict verification: x86-64 and AArch64 Linux and Android, AArch64 macOS and iOS")
+    (if-some (readelf (sh/which "readelf"))
+      (progn
+        (map-l (lambda ((target str)) -> i64
+                 (if (symbols-ok? readelf (in-tmp c (cat target ".o"))) 0 (error (cat target " object has the wrong global symbols")))) elf)
+        (print (cat "[OK] AAudio host symbols: 2 exports, 6 hidden leaves and " (str (len (c-callees))) " C imports"))
+        (kill-all "symbol" (symbol-faults)
+          (lambda ((m fault)) -> str
+            (if (symbols-ok? readelf (compile-leaf c "x86-64-linux" (plant-file c text m) (in-tmp c "fault.o") nil)) "" "symbol table"))))
+      (progn (print "[SKIP] AAudio host symbols: readelf not found") 0))))
+
+;; Drift each SDK callback independently, including the data result's width and signedness. Diagnostics must name it.
+(def- check-header-drift ((c Suite)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((header (in-tmp c "sdk/aaudio/AAudio.h")) (text (sdk-header)))
+    (kill-all "SDK header drift"
+      (list #("AAudioStream_dataCallback" "void *, void *, int32_t);" "void *, void *, int64_t);")
+            #("AAudioStream_errorCallback" "void (*AAudioStream_errorCallback)(AAudioStream *, void *, int32_t);"
+              "void (*AAudioStream_errorCallback)(AAudioStream *, void *, int64_t);")
+            #("AAudioStream_dataCallback" "typedef int32_t aaudio_data_callback_result_t;" "typedef int64_t aaudio_data_callback_result_t;")
+            #("AAudioStream_dataCallback" "typedef int32_t aaudio_data_callback_result_t;" "typedef uint32_t aaudio_data_callback_result_t;"))
+      (lambda ((m fault)) -> str
+        (write-file header (plant! (at m 0) text (at m 1) (at m 2)))
+        (let* ((r (sh/exec-cmd (contract-cmd c (suite-cc c) (suite-tmp c) (fake-sdk c)) ""))
+               (diagnostic (cat (at r 1) (at r 2))))
+          (if (and (not (fx= (at r 0) 0)) (s/contains diagnostic (cat "AAudio host contract: " (at m 0))))
+            "callback assertion" ""))))
+    (write-file header text)
+    (checked (contract-cmd c (suite-cc c) (suite-tmp c) (fake-sdk c)))
+    0))
+
+;; Check the source's declarations and both headers against the C types. The real NDK header is the last word on the
+;; numbers and prototypes, so the same file runs against it when an NDK is installed.
+(def- check-contract ((c Suite) (text str) (ndk (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((drift (source-drift text)) (dir (in-tmp c "planted")))
+    (if (not (equal drift "")) (error (cat "AAudio host declarations: " drift)))
+    (sh/mkdir-p (in-tmp c "sdk/aaudio")) (sh/mkdir-p dir)
+    (write-file (in-tmp c "sdk/aaudio/AAudio.h") (sdk-header))
+    ;; In a directory of its own, since an include looks beside the including file first.
+    (sh/mkdir-p (in-tmp c "src"))
+    (write-file (in-tmp c "src/contract.c") (contract-source))
+    (checked (contract-cmd c (suite-cc c) (suite-tmp c) (fake-sdk c)))
+    (print "[OK] AAudio host contract: constants, prototypes, both callback signatures, 17 fields and 2 sizes")
+    (check-header-drift c)
+    (kill-all "contract" (contract-faults)
+      (lambda ((m fault)) -> str
+        (let ((path (plant-file c text m)))
+          (if (not (equal (source-drift (read-file path)) "")) "declaration"
+            (progn
+              ;; Without --verify-ir, since the C compiler judges this one.
+              (checked (alien-s-cmd (suite-root c) (list "--hidden" "--allow-extern-c" "-O2") "x86-64-linux" path (in-tmp c "fault.o")
+                                    (list "--emit-header" (sh/path-join dir "adsp_aaudio_host_leaf_s.h"))))
+              (if (fx= (at (sh/exec-cmd (contract-cmd c (suite-cc c) dir (fake-sdk c)) "") 0) 0) "" "C header"))))))
+    (if-some (cc ndk)
+      (progn (checked (contract-cmd c cc (suite-tmp c) nil)) (print "[OK] AAudio host contract: Android NDK API 29") 0)
+      (progn (print (cat "[SKIP] AAudio host contract with the NDK: aarch64-linux-android29-clang " (if (sh/which "aarch64-linux-android29-clang") "unusable (--version failed)" "not found"))) 0))))
+
+;; Run the corpus and every scenario over the shipped object, then require one of them to notice each fault.
+(def- check-behavior ((c Suite) (text str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((driver (compile-driver c)) (rows (expected-runs))
+         (bin (link c (in-tmp c (cat (suite-host c) ".o")) driver)) (wrong (first-wrong bin rows)))
+    (if (not (equal wrong "")) (error (cat "AAudio host " wrong)))
+    (print (cat "[OK] AAudio host policy parity: " (str (len (cases))) " cases"))
+    (print (cat "[OK] AAudio host fake SDK: " (str (len (sdk-cases))) " scenarios"))
+    (probe/check-trap bin "aaudio_host")
+    (kill-all "behavior" (behavior-faults)
+      (lambda ((m fault)) -> str
+        (first-wrong (link c (compile-leaf c (suite-host c) (plant-file c text m) (in-tmp c "fault.o") nil) driver) rows)))
+    0))
+
+;; An explicitly configured NDK makes the SDK check mandatory, even when its directory is empty or invalid.
+(def- ndk-root () -> (? str) !exec (or (let ((v (sh/getenv "ANDROID_NDK_HOME"))) (if (equal v "") nil v)) (let ((v (sh/getenv "ANDROID_NDK_ROOT"))) (if (equal v "") nil v))))
+
+;; Probe the compiler itself, not merely its filename, before selecting it.
+(def- usable-ndk ((cc str)) -> (? str) !exec
+  (if (fx= (at (sh/exec-cmd (list cc "--version") "") 0) 0) cc nil))
+
+;; Search every supported NDK prebuilt directory when the API-29 compiler is not on PATH.
+(def- ndk-prebuilt ((root str) (hosts (list str))) -> (? str) !exec
+  (if (null hosts) nil
+    (or (usable-ndk (sh/path-join root (cat "toolchains/llvm/prebuilt/" (car hosts) "/bin/aarch64-linux-android29-clang")))
+        (ndk-prebuilt root (cdr hosts)))))
+
+;; PATH takes precedence; an unusable PATH entry fails closed rather than silently selecting another compiler.
+(def- ndk-compiler ((root (? str))) -> (? str) (!fs-ro !exec)
+  (if-some (cc (sh/which "aarch64-linux-android29-clang"))
+    (usable-ndk cc)
+    (if-some (dir root)
+      (ndk-prebuilt dir (list "linux-x86_64"))
+      nil)))
 
 ;; Run standalone from the repository root or under the audio suite's isolated runner.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-suite ((require-ndk bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") (sh/cwd) "."))
          (os (s/trim (checked (list "uname" "-s"))))
          (arch (s/trim (checked (list "uname" "-m"))))
-         (host (cond ((equal arch "x86_64") "x86-64-linux") ((equal arch "aarch64") "aarch64-linux") (t ""))))
-    (if (or (not (equal os "Linux")) (equal host ""))
-      (progn (print "[SKIP] AAudio host differential parity: needs x86-64 or AArch64 Linux") 0)
-      (if-some (cc (sh/which "cc"))
-        (sh/with-temp-dir "aaudio-host-leaf"
-          (lambda ((tmp str)) -> i64 (run-suite root cc tmp host)))
-        (progn (print "[SKIP] AAudio host differential parity: cc not found") 0)))))
+         (host (cond ((equal arch "x86_64") "x86-64-linux") ((equal arch "aarch64") "aarch64-linux") (t "")))
+         (dir (ndk-root)) (explicit-required require-ndk) (required (or explicit-required (not (null dir)))) (ndk (ndk-compiler dir)))
+    (cond
+      ((or (not (equal os "Linux")) (equal host ""))
+       (progn (print (cat (if explicit-required "[FAIL]" "[SKIP]") " AAudio host leaf: needs x86-64 or AArch64 Linux")) (if explicit-required 1 0)))
+      ((and required (null ndk))
+       (progn (print "[FAIL] required NDK API 29: aarch64-linux-android29-clang missing or unusable") 1))
+      (t
+       (if-some (cc (sh/which "cc"))
+         (sh/with-temp-dir "aaudio-host-leaf"
+           (lambda ((tmp str)) -> i64
+             (let* ((c (make-suite root tmp cc host)) (text (read-file (source-path c))))
+               (check-objects c text)
+               (if (fx= (check-contract c text ndk) 0) (check-behavior c text) 1))))
+         (progn (print (cat (if required "[FAIL]" "[SKIP]") " AAudio host leaf: cc not found")) (if required 1 0)))))))
+
+;; Strict mode requires the real NDK contract check; ordinary developer runs may skip it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((specs (list (list "require-ndk" 'flag nil nil "Fail with exit 1 when NDK API 29 clang is absent (also ALIEN_REQUIRE_NDK=1)")
+                      (list "help" 'flag "-h" nil "Show usage")))
+         (parsed (cli/parse-args (cdr (sys-argv)) specs)))
+    (cond ((not (cli/ok-p parsed)) (print-err (cdr parsed)) 2)
+          ((get (cdr parsed) "help") (print (cli/format-usage "aaudio_host_leaf_s_test.aln" "AAudio host contract and parity" specs)) 0)
+          (t (run-suite (or (get (cdr parsed) "require-ndk") (equal (sh/getenv-or "ALIEN_REQUIRE_NDK" "") "1")))))))

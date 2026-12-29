@@ -1,15 +1,22 @@
-;;; Exercise the actual Android AAudio host adapter against an Alien SDK fixture.
-;;; All SDK and engine callbacks use the public C ABI. The adapter is built unchanged.
+;;; Exercise the Android AAudio host adapter against an Alien SDK fixture, and its policy leaves with a scalar corpus.
+;;; All SDK and engine callbacks use the public C ABI. The adapter object is the one that ships.
 
 (import bridges.leaf_abi :as abi)
+(import bridges.aaudio_host_cases :only (cases))
 (import driver_common :only (memory-api))
 
 (memory-api c-calloc c-free)
 (extern-c c-abort "abort" () -> void)
 (abi/leaf c-ops-init "adsp_aa_android_ops_init" ((ops c-ptr) (host c-ptr)) -> i32)
 (abi/leaf c-ops-destroy "adsp_aa_android_ops_destroy" ((host c-ptr)) -> void)
+(abi/leaf request-ok "adsp_s_aa_host_request_ok" ((ctx i64) (rate i64) (channels i64) (frames i64) (limit i64)) -> i64)
+(abi/leaf handle-ok "adsp_s_aa_host_handle_ok" ((status i64) (handle i64)) -> i64)
+(abi/leaf buffer-request "adsp_s_aa_host_buffer_request" ((capacity i64) (burst i64) (frames i64)) -> i64)
+(abi/leaf buffer-set-ok "adsp_s_aa_host_buffer_set_ok" ((size i64)) -> i64)
+(abi/leaf retry-shared "adsp_s_aa_host_retry_shared" ((status i64) (has-info i64) (actual i64) (requested i64)) -> i64)
+(abi/leaf no-stream "adsp_s_aa_host_no_stream" ((op i64)) -> i64)
 
-(struct Fixture (scenario str) (builder int) (exclusive int) (shared int) (context int) (samples int))
+(struct Fixture (scenario str) (builder int) (exclusive int) (shared int) (context int) (samples int) (storage int))
 
 ;; Each process runs one scenario. The SDK callbacks share its opaque handles.
 (def- fixture () -> Fixture !ffi (ffi-state-get))
@@ -31,7 +38,11 @@
 (def- scenario-p ((name str)) -> bool !ffi
   (equal (fixture-scenario (fixture)) name))
 
-;; Require the expected builder before reading or mutating its storage.
+;; Successful non-default rates are independent of the SDK setter's trace.
+(def- requested-rate () -> i64 !ffi
+  (cond ((scenario-p "rate-96000") 96000) ((scenario-p "rate-44100") 44100) (t 48000)))
+
+;; Require the expected builder before reading or mutating its separate backing storage.
 (def- check-builder ((b int)) -> i64 !ffi
   (require (= b (fixture-builder (fixture)))))
 
@@ -41,11 +52,12 @@
     (if (= stream (fixture-exclusive f)) 0
       (progn (require (= stream (fixture-shared f))) 1))))
 
-;; Allow a successful builder call to return no handle in the null-builder case.
+;; Allow a successful builder call to return no handle, and a failed one to return a handle.
 (def- create-builder ((out int)) -> i64 (!io !ffi)
   (trace "create")
+  (require (= (ffi-read-ptr out 0) 0))
   (ffi-write-ptr out 0 (if (scenario-p "null-builder") (ffi-null-ptr) (fixture-builder (fixture))))
-  0)
+  (if (scenario-p "builder-error") -889 0))
 
 ;; Every ordinary builder setter validates the handle and records its argument.
 (def- set-builder ((b int) (v i64) (name str)) -> i64 (!io !ffi)
@@ -71,15 +83,15 @@
   (check-builder b)
   (require (or (fx= mode 0) (fx= mode 1)))
   (trace-value "sharing" mode)
-  (ffi-write-i32 b 0 mode)
+  (ffi-write-i32 (fixture-storage (fixture)) 0 mode)
   0)
 
 ;; Record callback registration and keep the exact callback/user pair for start-stream.
 (def- set-callback ((b int) (cb int) (user int) (off i64) (label str)) -> i64 (!io !ffi)
   (check-builder b)
   (trace-value label (if (and (not (= cb 0)) (= user (fixture-context (fixture)))) 1 0))
-  (ffi-write-ptr b off cb)
-  (ffi-write-ptr b (fx+ off 8) user)
+  (ffi-write-ptr (fixture-storage (fixture)) off cb)
+  (ffi-write-ptr (fixture-storage (fixture)) (fx+ off 8) user)
   0)
 
 ;; Save the SDK data callback independently of the error callback.
@@ -94,9 +106,10 @@
 (def- open-stream ((b int) (out int)) -> i64 (!io !ffi)
   (check-builder b)
   (trace "open")
-  (let ((mode (ffi-read-i32 b 0)) (f (fixture)))
+  (require (= (ffi-read-ptr out 0) 0))
+  (let ((mode (ffi-read-i32 (fixture-storage (fixture)) 0)) (f (fixture)))
     (cond
-      ((and (scenario-p "open-retry") (fx= mode 0)) -889)
+      ((and (fx= mode 0) (or (scenario-p "open-retry") (scenario-p "no-info-retry"))) -889)
       (t
        (if (not (scenario-p "null-stream"))
          (ffi-write-ptr out 0 (if (fx= mode 0) (fixture-exclusive f) (fixture-shared f))) nil)
@@ -120,12 +133,12 @@
 (define-getter get-capacity "AAudioStream_getBufferCapacityInFrames" "capacity" (if (scenario-p "bad-capacity") 257 192))
 (define-getter get-buffer "AAudioStream_getBufferSizeInFrames" "get-buffer" 72)
 (define-getter get-format "AAudioStream_getFormat" "fmt" 2)
-(define-getter get-rate "AAudioStream_getSampleRate" "sample" (if (and (fx= sharing 0) (not (scenario-p "exclusive"))) 44100 48000))
+(define-getter get-rate "AAudioStream_getSampleRate" "sample" (if (and (fx= sharing 0) (or (scenario-p "rate-retry") (scenario-p "close-failure") (scenario-p "no-info"))) 44100 (requested-rate)))
 (define-getter get-channels "AAudioStream_getChannelCount" "channels" 2)
 (define-getter get-performance "AAudioStream_getPerformanceMode" "perf" 12)
 (define-getter get-sharing "AAudioStream_getSharingMode" "sharing" sharing)
 (define-getter get-xruns "AAudioStream_getXRunCount" "xruns" 7)
-(define-getter get-state "AAudioStream_getState" "state" 10)
+(define-getter get-state "AAudioStream_getState" "state" 4)
 
 ;; Exercise the fallback getter when the buffer size call returns zero.
 (def- set-buffer ((stream int) (n i64)) -> i64 (!io !ffi)
@@ -136,31 +149,32 @@
 ;; An exclusive-close error must prevent a subsequent shared open.
 (def- close-stream ((stream int)) -> i64 (!io !ffi)
   (trace-value "close" (stream-sharing stream))
-  (if (scenario-p "close-failure") -885 0))
+  (cond ((scenario-p "close-failure") -885) ((scenario-p "silent-wait") -895) (t 0)))
 
 ;; Invoke the registered callbacks through their actual SDK C signatures.
 (def- start-stream ((stream int)) -> i64 (!io !ffi)
   (stream-sharing stream)
   (trace "start")
-  (let* ((f (fixture)) (b (fixture-builder f))
+  (let* ((f (fixture)) (b (fixture-storage f))
          (data (ffi-read-ptr b 8)) (error-cb (ffi-read-ptr b 24)))
     (require (and (not (= data 0)) (not (= error-cb 0))))
     (trace-value "data-result"
       (abi/call (c-fn (c-ptr c-ptr c-ptr i32) -> i32) data stream (ffi-read-ptr b 16) (fixture-samples f) 3))
     (abi/call (c-fn (c-ptr c-ptr i32) -> void) error-cb stream (ffi-read-ptr b 32) -899)
-    0))
+    5))
 
-;; Record a successful stop request.
+;; Record a stop request. Its result, like that of a start, is a number that no other call returns.
 (def- stop-stream ((stream int)) -> i64 (!io !ffi)
   (stream-sharing stream)
-  (trace "stop"))
+  (trace "stop")
+  6)
 
-;; Publish the stopped state even when the wait returns the SDK timeout code.
+;; Publish the stopped state even when the wait returns the SDK timeout code. A silent wait reports no state.
 (def- wait-stream ((stream int) (state i64) (out int) (ns i64)) -> i64 (!io !ffi)
   (stream-sharing stream)
   (trace-value "wait" state)
   (trace-value "timeout" ns)
-  (ffi-write-i32 out 0 10)
+  (if (scenario-p "silent-wait") nil (ffi-write-i32 out 0 10))
   -885)
 
 ;; Check the context and buffer that the adapter forwards to the engine data callback.
@@ -193,18 +207,22 @@
 (def- stream-op ((ops int) (off i64) (stream int)) -> i64 !ffi
   (abi/call (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr ops off) (ffi-read-ptr ops 0) stream))
 
+;; Wait through the operations table with a timeout that needs 64 bits.
+(def- wait-op ((ops int) (stream int) (state i64) (next int)) -> i64 !ffi
+  (abi/call (c-fn (c-ptr c-ptr i32 c-ptr i64) -> i32) (ffi-read-ptr ops 40) (ffi-read-ptr ops 0) stream state next 5000000000))
+
 ;; Call the real adapter's live or null lifecycle operations in their original order.
 (def- lifecycle ((ops int) (stream int) (next int)) -> i64 (!io !ffi)
   (ffi-write-i32 next 0 -1)
   (let* ((start (stream-op ops 16 stream))
          (state (stream-op ops 24 stream))
          (stop (stream-op ops 32 stream))
-         (wait (abi/call (c-fn (c-ptr c-ptr i32 c-ptr i64) -> i32)
-                 (ffi-read-ptr ops 40) (ffi-read-ptr ops 0) stream state next 123))
+         (wait (wait-op ops stream state next))
+         (blind (wait-op ops stream state (ffi-null-ptr)))
          (xruns (stream-op ops 56 stream))
          (close (stream-op ops 48 stream)))
     (print (cat "=> " (str start) " " (str state) " " (str stop) " " (str wait) " "
-                (str (ffi-read-i32 next 0)) " " (str xruns) " " (str close)))
+                (str blind) " " (str (ffi-read-i32 next 0)) " " (str xruns) " " (str close)))
     0))
 
 ;; Serialize all nine consecutive i32 fields from adsp_aa_stream_info.
@@ -217,38 +235,75 @@
   (let ((ctx (fixture-context f)))
     (ffi-write-ptr out 0 ctx)
     (let* ((rc (abi/call (c-fn (c-ptr c-ptr u32 u32 u32 c-ptr c-ptr) -> i32)
-                 (ffi-read-ptr ops 8) (ffi-read-ptr ops 0) ctx
-                 (if (scenario-p "bad-request") 0 48000) 2 256
-                 (if (scenario-p "no-info") (ffi-null-ptr) info) out))
+                 (ffi-read-ptr ops 8) (ffi-read-ptr ops 0) (if (scenario-p "null-context") (ffi-null-ptr) ctx)
+                 (if (scenario-p "bad-request") 0 (requested-rate))
+                 (cond ((scenario-p "most-channels") 32) ((scenario-p "too-many-channels") 33) (t 2))
+                 (if (scenario-p "no-frames") 0 256)
+                 (if (or (scenario-p "no-info") (scenario-p "no-info-retry")) (ffi-null-ptr) info) out))
            (stream (ffi-read-ptr out 0))
            (handle (cond ((= stream (fixture-exclusive f)) "E") ((= stream (fixture-shared f)) "S")
                          ((= stream ctx) "U") (t "?"))))
       (print (cat "=> " (str rc) " " handle ":" (info-text info 0 "")))
-      (if (and (scenario-p "exclusive") (fx= rc 0)) (lifecycle ops stream next) 0))))
+      (if (and (or (scenario-p "exclusive") (scenario-p "silent-wait") (scenario-p "tagged-builder")
+                   (scenario-p "tagged-stream") (scenario-p "tagged-handles")) (fx= rc 0)) (lifecycle ops stream next) 0))))
 
-;; Initialize the production ops and require its host-state output to be cleared.
+;; Fill the operations table with a value that the adapter has to replace.
+(def- soil ((ops int) (off i64)) -> i64 !ffi
+  (if (fx= off 64) 0 (progn (ffi-write-i32 ops off -1) (soil ops (fx+ off 4)))))
+
+;; Initialize the production ops. Without a table nothing may change, the host-state output is optional, and it is
+;; cleared when present.
+(def- init-ok? ((f Fixture) (ops int) (host int)) -> bool !ffi
+  (ffi-write-ptr host 0 (fixture-context f))
+  (soil ops 0)
+  (and (fx= (c-ops-init (ffi-null-ptr) host) -1) (= (ffi-read-ptr host 0) (fixture-context f))
+       (fx= (c-ops-init ops (ffi-null-ptr)) 0) (= (ffi-read-ptr ops 0) 0)
+       (fx= (c-ops-init ops host) 0) (= (ffi-read-ptr host 0) 0)))
+
+;; Run one scenario over the initialized operations.
 (def- run-scenario ((f Fixture) (arena int)) -> i64 (!io !ffi)
   (let* ((host (ffi-ptr-add arena 64)) (out (ffi-ptr-add arena 72))
          (info (ffi-ptr-add arena 80)) (next (ffi-ptr-add arena 116)))
-    (ffi-write-ptr host 0 (fixture-context f))
     (cond
-      ((or (not (fx= (c-ops-init arena host) 0)) (not (= (ffi-read-ptr host 0) 0))) 2)
+      ((not (init-ok? f arena host)) (print "bad init") 0)
       ((scenario-p "null-lifecycle") (lifecycle arena (ffi-null-ptr) next))
       (t (let ((rc (run-open f arena info out next)))
            (c-ops-destroy (ffi-read-ptr host 0))
            rc)))))
 
+;; Print exactly one policy answer per corpus row. The suite owns the expected answers.
+(def- policy ((rows (list (list i64))) (limit i64)) -> i64 (!ffi !io)
+  (if (null rows) 0
+    (let* ((row (car rows)) (a (nth 1 row)) (b (nth 2 row)) (c (nth 3 row)) (d (nth 4 row)))
+      (print (str (case (nth 0 row)
+                    (0 (request-ok a b c d limit))
+                    (1 (handle-ok a b))
+                    (2 (buffer-request a b c))
+                    (3 (buffer-set-ok a))
+                    (4 (retry-shared a b c d))
+                    (t (no-stream a)))))
+      (policy (cdr rows) limit))))
+
+;; Keep tagged handles opaque, never dereferenced. These words are 0xb400007a00001000 and 0xb400007a00002000.
+(def- make-sdk-fixture ((scenario str) (arena int)) -> Fixture !ffi
+  (let ((storage (ffi-ptr-add arena 120)))
+    (make-fixture scenario
+      (if (or (equal scenario "tagged-builder") (equal scenario "tagged-handles")) 12970367450813042688 storage)
+      (if (or (equal scenario "tagged-stream") (equal scenario "tagged-handles")) 12970367450813046784 (ffi-ptr-add arena 160))
+      (ffi-ptr-add arena 168) (ffi-ptr-add arena 176) (ffi-ptr-add arena 184) storage)))
+
 ;; Pack non-overlapping native objects, plus opaque distinct identities for the mock handles.
 (def main () -> i64 (!io !ffi)
   (if (abi/negative-request?) (abi/check-negative)
   (let ((av (sys-argv)))
-    (if (not (fx= (len av) 2)) 2
-      (let ((arena (c-calloc 1 256)))
+    (cond
+      ((not (fx= (len av) 2)) 2)
+      ((equal (nth 1 av) "policy") (policy (cases) 32))
+      (t (let ((arena (c-calloc 1 256)))
         (if (= arena 0) 1
-          (let ((f (make-fixture (nth 1 av) (ffi-ptr-add arena 120) (ffi-ptr-add arena 160)
-                                (ffi-ptr-add arena 168) (ffi-ptr-add arena 176) (ffi-ptr-add arena 184))))
+          (let ((f (make-sdk-fixture (nth 1 av) arena)))
             (ffi-state-set f)
             (let ((rc (run-scenario f arena)))
               (ffi-state-set nil)
               (c-free arena)
-              rc))))))))
+              rc)))))))))

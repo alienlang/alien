@@ -44,8 +44,7 @@
                      ca-probe)
              nil)
         (bin "fp_leaf_parity" (append (list clang (obj "fp_leaf_parity.o") shim) ts-probe) nil)
-        (bin "host_policy_unit" (list clang (obj "host_policy_unit.o") (obj "adsp_aaudio_host_leaf_s.o")
-                                      (obj "adsp_aaudio_duplex_leaf_s.o") shim) nil)
+        (bin "host_policy_unit" (list clang (obj "host_policy_unit.o") (obj "adsp_aaudio_duplex_leaf_s.o") shim) nil)
         (bin "mobile_leaf_unit" (list clang (obj "mobile_leaf_driver.o") shim) nil))))
 
   ;; Check the leaf drivers' runs, and that both ABI probes trap on a clobber.
@@ -57,7 +56,7 @@
            (r-ts (if-some (out (ran linked done "fp_leaf_parity"))
                    (progn (pass out) (probe/check-trap (sh/path-join tmp "fp_leaf_parity") "native_timestamp"))
                    1))
-           (r-host (if (ran linked done "host_policy_unit") (pass "AAudio host policy and duplex dimension boundaries") 1))
+           (r-host (if (ran linked done "host_policy_unit") (pass "AAudio duplex dimension boundaries") 1))
            (r-mobile
              (if-some (out (ran linked done "mobile_leaf_unit"))
                (progn (print out) 0)

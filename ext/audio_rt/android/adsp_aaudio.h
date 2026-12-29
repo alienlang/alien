@@ -3,7 +3,7 @@
  *
  * Separates the pure C11 data callback & control-thread stop/wait/close/restart engine
  * (adsp_aaudio_core.c, testable under ASan/UBSan/TSan and LD_PRELOAD RT interposer) from the
- * Android NDK <aaudio/AAudio.h> host adapter (adsp_aaudio_host.c).
+ * Android NDK <aaudio/AAudio.h> host adapter (adsp_aaudio_host_leaf_s.als).
  */
 #ifndef ALIEN_AUDIO_RT_ADSP_AAUDIO_H
 #define ALIEN_AUDIO_RT_ADSP_AAUDIO_H

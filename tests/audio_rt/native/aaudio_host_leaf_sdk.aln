@@ -1,76 +1,182 @@
 (module native.aaudio_host_leaf_sdk
-  (import sh :as sh)
   (import str :as s)
-  (export field ops-fields info-fields sdk-header adapter-command)
+  (import bridges.leaf_suite_helpers :only (map-l))
+  (export sdk-header contract-source source-drift c-callees)
 
-  ;; The fake SDK's own types. The driver exports plain pointers and 32-bit integers.
+  ;; A C function: name, result type and comma-separated parameter types.
+  (type cfun (tuple str str str))
+  ;; A struct field: name, offset and C type. A type that ends in "(*)" is a function pointer, with its parameters last.
+  (type field (tuple str i64 str str))
+
+  ;; The fake SDK's own types, spelled as in the NDK.
   (def- sdk-types () -> str
-    "typedef struct AAudioStreamBuilder AAudioStreamBuilder;
+    "#include <stdint.h>
+typedef struct AAudioStreamBuilder AAudioStreamBuilder;
 typedef struct AAudioStream AAudioStream;
-typedef int32_t aaudio_result_t, aaudio_data_callback_result_t, aaudio_stream_state_t, aaudio_sharing_mode_t;
+typedef int32_t aaudio_data_callback_result_t;
 typedef aaudio_data_callback_result_t (*AAudioStream_dataCallback)(AAudioStream *, void *, void *, int32_t);
-typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result_t);
+typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, int32_t);
 ")
 
-  ;; Public NDK values that the adapter uses or asserts.
-  (def- sdk-constants () -> (list (pair str i64))
-    (list (cons "CALLBACK_RESULT_CONTINUE" 0) (cons "CALLBACK_RESULT_STOP" 1)
-          (cons "OK" 0) (cons "ERROR_UNAVAILABLE" -889) (cons "ERROR_DISCONNECTED" -899) (cons "ERROR_INVALID_STATE" -895)
-          (cons "ERROR_INVALID_HANDLE" -892) (cons "ERROR_TIMEOUT" -885)
-          (cons "STREAM_STATE_STOPPED" 10) (cons "STREAM_STATE_CLOSING" 11)
-          (cons "STREAM_STATE_CLOSED" 12) (cons "STREAM_STATE_DISCONNECTED" 13)
-          (cons "FORMAT_PCM_FLOAT" 2) (cons "DIRECTION_OUTPUT" 0) (cons "PERFORMANCE_MODE_LOW_LATENCY" 12)
-          (cons "SHARING_MODE_EXCLUSIVE" 0) (cons "SHARING_MODE_SHARED" 1)))
+  ;; NDK values behind the plain numbers of the adapter and of adsp_aaudio.h, with the header's name for each.
+  (def- sdk-constants () -> (list (tuple str i64 str))
+    (list #("CALLBACK_RESULT_CONTINUE" 0 "CONTINUE") #("CALLBACK_RESULT_STOP" 1 "STOP") #("OK" 0 "OK")
+          #("ERROR_DISCONNECTED" -899 "ERR_DISCONNECTED") #("ERROR_INVALID_STATE" -895 "ERR_INVALID_STATE")
+          #("ERROR_INVALID_HANDLE" -892 "ERR_INVALID_HANDLE") #("ERROR_TIMEOUT" -885 "ERR_TIMEOUT")
+          #("STREAM_STATE_OPEN" 2 "STATE_OPEN") #("STREAM_STATE_STARTED" 4 "STATE_STARTED") #("STREAM_STATE_STOPPING" 9 "STATE_STOPPING")
+          #("STREAM_STATE_STOPPED" 10 "STATE_STOPPED") #("STREAM_STATE_CLOSING" 11 "STATE_CLOSING")
+          #("STREAM_STATE_CLOSED" 12 "STATE_CLOSED") #("STREAM_STATE_DISCONNECTED" 13 "STATE_DISCONNECTED")
+          #("FORMAT_PCM_FLOAT" 2 "FORMAT_PCM_FLOAT") #("PERFORMANCE_MODE_LOW_LATENCY" 12 "PERF_LOW_LATENCY")
+          #("SHARING_MODE_EXCLUSIVE" 0 "SHARING_EXCLUSIVE") #("SHARING_MODE_SHARED" 1 "SHARING_SHARED")
+          #("DIRECTION_OUTPUT" 0 "")))
 
-  ;; Pointer parameters of the emitted prototypes, their exact NDK types and how often each occurs. With them,
-  ;; cc -Werror rejects a wrong pointer in the adapter and checks the engine callbacks against adsp_aaudio.h.
-  (def- sdk-pointers () -> (list (tuple str str i64))
-    (list #("Builder(void *out)" "Builder(AAudioStreamBuilder **out)" 1)
-          #("openStream(void *b, void *out)" "openStream(AAudioStreamBuilder *b, AAudioStream **out)" 1)
-          #("void *b," "AAudioStreamBuilder *b," 9)
-          #("delete(void *b)" "delete(AAudioStreamBuilder *b)" 1)
-          #("setDataCallback(AAudioStreamBuilder *b, void *cb," "setDataCallback(AAudioStreamBuilder *b, AAudioStream_dataCallback cb," 1)
-          #("setErrorCallback(AAudioStreamBuilder *b, void *cb," "setErrorCallback(AAudioStreamBuilder *b, AAudioStream_errorCallback cb," 1)
-          #("void *stream" "AAudioStream *stream" 15)
-          #("int32_t state, void *out," "int32_t state, aaudio_stream_state_t *out," 1)
-          #("void *ctx" "struct adsp_aa_ctx *ctx" 2)))
+  ;; Every NDK function that the adapter calls, in the order of its extern-c forms.
+  (def- sdk-functions () -> (list cfun)
+    (let ((setter (lambda ((n str)) -> cfun (vec (cat "AAudioStreamBuilder_set" n) "void" "AAudioStreamBuilder *, int32_t")))
+          (query (lambda ((n str)) -> cfun (vec (cat "AAudioStream_" n) "int32_t" "AAudioStream *"))))
+      (append
+        (list (vec "AAudio_createStreamBuilder" "int32_t" "AAudioStreamBuilder **"))
+        (append
+          (map-l setter (list "Direction" "Format" "ChannelCount" "SampleRate" "PerformanceMode" "SharingMode" "BufferCapacityInFrames"))
+          (append
+            (list (vec "AAudioStreamBuilder_setDataCallback" "void" "AAudioStreamBuilder *, AAudioStream_dataCallback, void *")
+                  (vec "AAudioStreamBuilder_setErrorCallback" "void" "AAudioStreamBuilder *, AAudioStream_errorCallback, void *")
+                  (vec "AAudioStreamBuilder_openStream" "int32_t" "AAudioStreamBuilder *, AAudioStream **")
+                  (vec "AAudioStreamBuilder_delete" "int32_t" "AAudioStreamBuilder *"))
+            (append
+              (map-l query (list "getFramesPerBurst" "getBufferCapacityInFrames" "getBufferSizeInFrames"))
+              (append
+                (list (vec "AAudioStream_setBufferSizeInFrames" "int32_t" "AAudioStream *, int32_t"))
+                (append
+                  (map-l query (list "getFormat" "getSampleRate" "getChannelCount" "getPerformanceMode" "getSharingMode" "getXRunCount"
+                                     "getState" "requestStart" "requestStop"))
+                  (list (vec "AAudioStream_waitForStateChange" "int32_t" "AAudioStream *, int32_t, int32_t *, int64_t")
+                        (query "close"))))))))))
 
-  ;; Give every emitted pointer parameter its NDK type, failing if the driver's exports changed.
-  (def- type-pointers ((text str) (rows (list (tuple str str i64)))) -> str
-    (if (null rows) text
-      (let* ((row (car rows)) (parts (s/split-str text (at row 0))))
-        (if (not (fx= (len parts) (fx+ (at row 2) 1))) (error (cat "unexpected count of " (at row 0))))
-        (type-pointers (string-join parts (at row 1)) (cdr rows)))))
+  ;; The two functions of the AAudio core that the SDK callbacks forward to.
+  (def- core-functions () -> (list cfun)
+    (list (vec "adsp_aa_data_callback" "int32_t" "struct adsp_aa_ctx *, void *, int32_t")
+          (vec "adsp_aa_error_callback" "void" "struct adsp_aa_ctx *, int32_t")))
 
-  (type field (tuple str i64 str))
+  ;; Fields of the operations table, which the SDK driver calls by these offsets.
+  (def- ops-fields () -> (list field)
+    (let ((op (lambda ((n str) (off i64)) -> field (vec n off "int32_t (*)" "void *, void *"))))
+      (list (vec "user" 0 "void *" "")
+            (vec "open_stream" 8 "int32_t (*)" "void *, struct adsp_aa_ctx *, uint32_t, uint32_t, uint32_t, struct adsp_aa_stream_info *, void **")
+            (op "start_stream" 16) (op "get_state" 24) (op "request_stop" 32)
+            (vec "wait_for_state_change" 40 "int32_t (*)" "void *, void *, int32_t, int32_t *, int64_t")
+            (op "close_stream" 48) (op "get_xrun_count" 56))))
 
-  ;; Offsets and C types of the ops that the driver calls, in the order it expects.
-  (def ops-fields () -> (list field)
-    (let ((op "int32_t (*)(void *, void *)"))
-      (list #("user" 0 "void *")
-            #("open_stream" 8 "int (*)(void *, struct adsp_aa_ctx *, uint32_t, uint32_t, uint32_t, struct adsp_aa_stream_info *, void **)")
-            (vec "start_stream" 16 op) (vec "get_state" 24 op) (vec "request_stop" 32 op)
-            #("wait_for_state_change" 40 "int32_t (*)(void *, void *, int32_t, int32_t *, int64_t)")
-            (vec "close_stream" 48 op) (vec "get_xrun_count" 56 op))))
+  ;; Fields of the negotiated parameters, which the SDK driver prints in this order.
+  (def- info-fields () -> (list field)
+    (let ((word (lambda ((n str) (off i64)) -> field (vec n off "int32_t" ""))))
+      (list (word "format" 0) (word "sample_rate" 4) (word "channel_count" 8) (word "performance_mode" 12) (word "sharing_mode" 16)
+            (word "frames_per_burst" 20) (word "buffer_capacity" 24) (word "buffer_size" 28) (word "xrun_probe_result" 32))))
 
-  ;; Offsets of the negotiated fields that the driver prints, in print order.
-  (def info-fields () -> (list field)
-    (list #("format" 0 "int32_t") #("sample_rate" 4 "int32_t") #("channel_count" 8 "int32_t")
-          #("performance_mode" 12 "int32_t") #("sharing_mode" 16 "int32_t") #("frames_per_burst" 20 "int32_t")
-          #("buffer_capacity" 24 "int32_t") #("buffer_size" 28 "int32_t") #("xrun_probe_result" 32 "int32_t")))
+  ;; Build the fake SDK header for hosts without an NDK.
+  (def sdk-header () -> str
+    (cat (sdk-types)
+         (string-join (map-l (lambda ((c (tuple str i64 str))) -> str (cat "enum { AAUDIO_" (at c 0) " = " (str (at c 1)) " };\n")) (sdk-constants)) "")
+         (string-join (map-l (lambda ((f cfun)) -> str (cat (at f 1) " " (at f 0) "(" (at f 2) ");\n")) (sdk-functions)) "")))
 
-  ;; Declare each constant as an enumerator, as the NDK does.
-  (def- enumerators ((rows (list (pair str i64)))) -> str
-    (if (null rows) ""
-      (cat "enum { AAUDIO_" (car (car rows)) " = " (str (cdr (car rows))) " };\n" (enumerators (cdr rows)))))
+  ;; One compile-time check. The name of what differs is part of the diagnostic.
+  (def- check ((what str) (condition str)) -> str
+    (cat "_Static_assert(" condition ", \"AAudio host contract: " what "\");\n"))
 
-  ;; Build the fake SDK header from the emitted prototypes.
-  (def sdk-header ((emitted str)) -> str
-    (cat (sdk-types) (enumerators (sdk-constants)) (type-pointers emitted (sdk-pointers))))
+  ;; The header and the leaf layout must put a field at the same offset, with exactly this type.
+  (def- field-check ((record str) (f field)) -> str
+    (check (cat record "." (at f 0))
+      (cat "offsetof(struct " record ", " (at f 0) ") == " (str (at f 1)) " && " record "_OFF_" (at f 0) " == " (str (at f 1))
+           " && _Generic(&((struct " record " *)0)->" (at f 0) ", __typeof__(" (at f 2)
+           (if (equal (at f 3) "") "" (cat "(" (at f 3) ")")) ") *: 1, default: 0)")))
 
-  ;; Compile the actual Android branch of an adapter source against the fake SDK header. -g records the struct
-  ;; layouts in the same object that gets linked.
-  (def adapter-command ((cc str) (inc str) (tmp str) (src str)) -> (list str)
-    (list cc "-std=c11" "-g" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__" "-I" tmp "-I" inc
-          "-c" src "-o" (sh/path-join tmp "host.o")))
-)
+  ;; Both sides must agree on a record's size and on each of its fields.
+  (def- record-check ((record str) (bytes i64) (fields (list field))) -> str
+    (cat (check (cat "sizeof " record) (cat "sizeof(struct " record ") == " (str bytes) " && " record "_SIZEOF == " (str bytes)))
+         (string-join (map-l (lambda ((f field)) -> str (field-check record f)) fields) "")))
+
+  ;; A C file that checks the public header, the generated leaf header and <aaudio/AAudio.h> against the tables above.
+  ;; Including both of our headers also makes the compiler compare the prototypes of the two exports.
+  (def contract-source () -> str
+    (cat "#include <aaudio/AAudio.h>\n#include \"adsp_aaudio.h\"\n#include \"adsp_aaudio_host_leaf_s.h\"\n"
+         ;; Pin each callback independently, not through the SDK typedef on both sides of a setter check.
+         (check "AAudioStream_dataCallback"
+           "_Generic((AAudioStream_dataCallback)0, int32_t (*)(AAudioStream *, void *, void *, int32_t): 1, default: 0)")
+         (check "AAudioStream_errorCallback"
+           "_Generic((AAudioStream_errorCallback)0, void (*)(AAudioStream *, void *, int32_t): 1, default: 0)")
+         (check "ADSP_AA_MAX_CHANS" "ADSP_AA_MAX_CHANS == 32u")
+         (string-join
+           (map-l (lambda ((c (tuple str i64 str))) -> str
+                    (check (at c 0) (cat "AAUDIO_" (at c 0) " == " (str (at c 1))
+                                         (if (equal (at c 2) "") "" (cat " && ADSP_AA_" (at c 2) " == " (str (at c 1)))))))
+                  (sdk-constants)) "")
+         (string-join
+           (map-l (lambda ((f cfun)) -> str
+                    (check (at f 0) (cat "_Generic(&" (at f 0) ", " (at f 1) " (*)(" (at f 2) "): 1, default: 0)")))
+                  (append (sdk-functions) (core-functions))) "")
+         (record-check "adsp_aa_platform_ops" 64 (ops-fields))
+         (record-check "adsp_aa_stream_info" 36 (info-fields))))
+
+  ;; Names that the leaf object leaves undefined.
+  (def c-callees () -> (list str) (map-l (lambda ((f cfun)) -> str (at f 0)) (append (sdk-functions) (core-functions))))
+
+  ;; The Alien-S type that has to stand for a C type.
+  (def- alien-type ((c str)) -> any
+    (case c
+      ("void" 'void) ("int32_t" 'i32) ("uint32_t" 'u32) ("int64_t" 'i64) ("int32_t *" '(ptr i32 mut))
+      ("struct adsp_aa_stream_info *" '(ptr adsp_aa_stream_info mut)) ("void **" '(ptr u64 mut))
+      ("AAudioStream_dataCallback" '(c-fn (c-ptr c-ptr c-ptr i32) -> i32))
+      ("AAudioStream_errorCallback" '(c-fn (c-ptr c-ptr i32) -> void))
+      (t (if (s/ends-with c "**") '(ptr c-ptr mut) 'c-ptr))))
+
+  ;; Alien-S types of the parameters of a C function.
+  (def- alien-types ((cs (list str))) -> any (if (null cs) nil (cons (alien-type (car cs)) (alien-types (cdr cs)))))
+
+  ;; Drop the parameter names of a c-fn type.
+  (def- shape ((ty any)) -> any
+    (if (and (pairp ty) (eq (car ty) 'c-fn)) (list 'c-fn (shapes (nth 1 ty)) '-> (nth 3 ty)) ty))
+
+  ;; Types of a list of (name type) pairs.
+  (def- shapes ((params any)) -> any (if (null params) nil (cons (shape (nth 1 (car params))) (shapes (cdr params)))))
+
+  ;; The (name parameters result) rows of a module's extern-c forms.
+  (def- extern-rows ((forms any)) -> any
+    (cond ((null forms) nil)
+          ((and (pairp (car forms)) (eq (car (car forms)) 'extern-c))
+           (let ((f (car forms))) (cons (list (nth 5 f) (shapes (nth 2 f)) (nth 4 f)) (extern-rows (cdr forms)))))
+          (t (extern-rows (cdr forms)))))
+
+  ;; The (name type) rows of one struct-layout.
+  (def- layout-rows ((forms any) (name str)) -> any
+    (cond ((null forms) nil)
+          ((and (pairp (car forms)) (eq (car (car forms)) 'struct-layout) (equal (str (nth 1 (car forms))) name))
+           (field-rows (cdr (cdr (car forms)))))
+          (t (layout-rows (cdr forms) name))))
+
+  ;; Name and type of each field.
+  (def- field-rows ((fields any)) -> any
+    (if (null fields) nil (cons (list (str (car (car fields))) (shape (nth 1 (car fields)))) (field-rows (cdr fields)))))
+
+  ;; The rows that a list of C functions asks for.
+  (def- want-externs ((fs (list cfun))) -> any
+    (if (null fs) nil (cons (list (at (car fs) 0) (alien-types (s/split-str (at (car fs) 2) ", ")) (alien-type (at (car fs) 1))) (want-externs (cdr fs)))))
+
+  ;; The rows that a list of C fields asks for.
+  (def- want-fields ((fs (list field))) -> any
+    (if (null fs) nil
+      (let* ((f (car fs)) (params (at f 3)))
+        (cons (list (at f 0) (if (equal params "") (alien-type (at f 2)) (list 'c-fn (alien-types (s/split-str params ", ")) '-> 'i32))) (want-fields (cdr fs))))))
+
+  ;; First difference between the declarations of the leaf source and the C types in the tables, or "". The object
+  ;; carries no C types, so only this check sees an NDK function that is declared with a wrong one.
+  (def source-drift ((source str)) -> str
+    (let ((forms (parse-lisp source)))
+      (first-drift (list (list "extern-c" (want-externs (append (sdk-functions) (core-functions))) (extern-rows forms))
+                         (list "adsp_aa_platform_ops" (want-fields (ops-fields)) (layout-rows forms "adsp_aa_platform_ops"))
+                         (list "adsp_aa_stream_info" (want-fields (info-fields)) (layout-rows forms "adsp_aa_stream_info"))))))
+
+  ;; Name the first pair of tables that differ, with both of them.
+  (def- first-drift ((rows any)) -> str
+    (cond ((null rows) "")
+          ((equal (nth 1 (car rows)) (nth 2 (car rows))) (first-drift (cdr rows)))
+          (t (cat (nth 0 (car rows)) ": expected " (str (nth 1 (car rows))) "\ngot " (str (nth 2 (car rows))))))))

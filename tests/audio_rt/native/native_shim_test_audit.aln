@@ -269,18 +269,14 @@
           (check (equal miss "") (cat "missing GLOBAL HIDDEN symbol in " obj ": " miss))))
       1))
 
-  ;; Audit the AAudio host object and verify hidden visibility for the duplex dimension packer.
-  (def audit-host-policy-vis ((aa-host str) (aa-duplex str)) -> i64 (!io !fs-ro !exec)
+  ;; Verify hidden visibility for the duplex dimension packer; host suites own the SDK-linked policy objects.
+  (def audit-host-policy-vis ((aa-duplex str)) -> i64 (!io !fs-ro !exec)
     (if-some (re (find-readelf))
-      (let ((rule "undefined or non-HIDDEN external symbol"))
-        (if (fx= 0 (total (list
-                     (check (audit-parser-selftest) "native audit parser controls")
-                     (audit-hidden re aa-host rule first-invalid-external
-                       (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok" "adsp_s_aa_host_buffer_request"
-                             "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))
-                     (audit-hidden re aa-duplex "" (lambda ((_lines (list str))) -> str "") (list "adsp_s_aa_duplex_dims")))))
-          (pass "host policy leaves: 6 defined GLOBAL HIDDEN, 0 undefined or non-HIDDEN external symbols; duplex packer GLOBAL HIDDEN")
-          1))
+      (if (fx= 0 (total (list
+                   (check (audit-parser-selftest) "native audit parser controls")
+                   (audit-hidden re aa-duplex "" (lambda ((_lines (list str))) -> str "") (list "adsp_s_aa_duplex_dims")))))
+        (pass "AAudio duplex dimension packer GLOBAL HIDDEN")
+        1)
       (skip "(host policy hidden vis): readelf not found")))
 
   ;; Run `cmd` and require that it prints nothing, reporting `rule` with whatever it printed.

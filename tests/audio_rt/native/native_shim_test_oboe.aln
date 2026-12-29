@@ -113,25 +113,11 @@
                     (list "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
                           "--errors-for-leak-kinds=definite,indirect,possible" bin)))))
 
-  ;; Pass `label` when the leaf build and then the compile that uses it succeed.
-  (def- leaf-then-compile ((leaf (list str)) (cc (list str)) (label str)) -> i64 (!io !exec)
-    (if (and (run-out leaf (cat label " host leaf")) (run-out cc (cat "compile " label))) (pass label) 1))
-
-  ;; Probe optional Android NDK and Oboe SDK headers for host adapter compile checks (M7). The CoreAudio adapter has no C
-  ;; file, and coreaudio_host_leaf_s_test.aln checks its declarations against the Apple SDK.
+  ;; Probe optional Oboe SDK headers for host adapter compile checks (M7). Both C hosts are gone;
+  ;; aaudio_host_leaf_s_test.aln and coreaudio_host_leaf_s_test.aln check their SDK declarations.
   (def probe-host-sdks ((root str) (tmp str)) -> i64 (!io !fs-ro !exec)
     (let* ((oboe-inc (or (sh/getenv "OBOE_INCLUDE_DIR") ""))
            (inc (sh/path-join root "ext/audio_rt"))
-           (alien (list (sh/path-join root "build/alien") "--alien-s" "--verify-ir" "--hidden" "-O2" "--target"))
-           (r-ndk (if-some (cc (find-tool "aarch64-linux-android29-clang"))
-                    (leaf-then-compile
-                      (append alien (list "aarch64-linux-android" "--android-api" "29"
-                                          "--file" (sh/path-join inc "android/adsp_aaudio_host_leaf_s.aln")
-                                          "--out-obj" (sh/path-join tmp "aa_host_leaf.o")
-                                          "--emit-header" (sh/path-join tmp "adsp_aaudio_host_leaf_s.h")))
-                      (append (c11-cmd cc root tmp) (list "-c" (sh/path-join inc "android/adsp_aaudio_host.c") "-o" (sh/path-join tmp "aa_host.o")))
-                      "NDK API-29 adsp_aaudio_host.c")
-                    (skip "(adsp_aaudio_host.c): aarch64-linux-android29-clang not found")))
            (r-ob (if (equal oboe-inc "") (skip "(ADSP_HAS_OBOE): OBOE_INCLUDE_DIR not set")
                    (if-some (cxx (find-tool "clang++"))
                      (if-some (_out (run-out (list cxx "-std=c++17" "-fsyntax-only" "-DADSP_HAS_OBOE" (cat "-I" inc) (cat "-I" tmp)
@@ -139,5 +125,5 @@
                        (pass "ADSP_HAS_OBOE syntax")
                        1)
                      0))))
-      (total (list r-ndk r-ob))))
+      (total (list r-ob))))
 )
