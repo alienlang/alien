@@ -1,0 +1,234 @@
+;;; Pure-Alien plan records and the single effect-polymorphic CUDA boundary.
+;;; Device addresses, object handles and byte counts are exact integers throughout.
+;;; Adapters return (next-driver . (CUresult . value)); they never store callbacks.
+
+(module cuda_plan_exec_common
+  (export PeSlot make-peslot peslot-handle peslot-addr peslot-dtype peslot-numel peslot-nbytes
+          peslot-readonly peslot-state peslot-owned peslot-synth peslot-dyn
+          PeRef make-peref peref-kind peref-index peref-position
+          PeOp make-peop peop-id peop-name peop-tokens peop-refs peop-fields peop-graph peop-patch
+          PePlan make-peplan peplan-inputs peplan-outputs peplan-ops peplan-count peplan-last
+          peplan-expiry peplan-graph peplan-patch peplan-modules
+          PeSession pesession-m session-new sg sp poison fatal-p handle-p range-p buf-bytes dtype-size
+          fail err-p ok indexed map-values take drop uint sint tokens lines overlaps-p result rs rd rv re
+          PeResult pin-slots PlanExecDriver pe-driver-call! boundary! drain! free-slots! free-slots-drained! unique-slots slot-check
+          pe-ptx pe-module-key)
+  (import emit_plan_ops :as emit)
+  (import emit_plan_ops_multi :as multi)
+  (import emit_cuda_optim :as optim)
+  (import emit_tbe_fast :as tbe)
+  (import emit_hstu_fast :as hstu)
+  (import emit_topk_fast :as topk)
+  (import emit_p1b_util :as ptx)
+
+  ;; Slots are validated before entering the live session table. owned distinguishes
+  ;; plan scratch from borrowed caller memory; state forbids ordinary tensor reads.
+  ;; synth marks compile-time register metadata; it never overlaps real buffers.
+  ;; dyn marks a UNIQUE-derived register whose runtime length is unknown at compile
+  ;; time; capacity numel still bounds every in-range check.
+  (struct PeSlot (handle int) (addr int) (dtype int) (numel int) (nbytes int)
+          (readonly bool) (state bool) (owned bool) (synth bool) (dyn bool))
+  (struct PeRef (kind sym) (index int) (position int))
+  (struct PeOp (id int) (name str) (tokens map) (refs list) (fields map) (graph bool) (patch bool))
+  (struct PePlan (inputs int) (outputs list) (ops map) (count int) (last map)
+          (expiry map) (graph bool) (patch bool) (modules map))
+  ;; All session state is data. plans, slots, graph bindings and loaded modules are maps.
+  (struct PeSession (m map))
+  (trait (PlanExecDriver d !e)
+    ;; Supported calls are documented and checked in boundary!. prepare returns a
+    ;; PeSlot plus opaque, non-callable launch data and reserves all device scratch.
+    ;; launch receives that data and mode eager, warmup (no external updates), or capture.
+    ;; graph-patch receives a complete canonical-to-current address map, including
+    ;; identity entries for restoration, and returns the count of dirty node setters.
+    ;; graph-end returns a template even on recoverable errors, for clean abort.
+    (pe-driver-call! ((driver d) (op sym) (args list)) -> (pair d any) !e))
+
+  (def session-new () -> PeSession
+    (make-pesession (map 'plans (map) 'slots (map) 'modules (map) 'graphs (map)
+                         'poison 0 'capture nil 'pins (map) 'live-graphs (map) 'busy (map) 'quarantine (map) 'stream 0 'streams '(0))))
+  (def sg ((s PeSession) (k sym)) -> any (get (pesession-m s) k))
+  (def sp ((s PeSession) (k sym) (v any)) -> PeSession (make-pesession (put (pesession-m s) k v)))
+  (def fatal-p ((rc int)) -> bool
+    (or (< rc 0) (not (null (member rc '(3 4 46 201 214 220 226 700 702 709 710 714 715 716 717 718 719 721 803 810 911 999))))))
+  (def poison ((s PeSession) (rc int)) -> PeSession
+    (if (not (= (sg s 'poison) 0)) s
+      (sp (sp s 'quarantine (sg s 'slots)) 'poison (if (= rc 0) 999 rc))))
+  (def handle-p ((h int)) -> bool (and (> h 0) (< h 18446744073709551616)))
+  ;; Half-open spans may end exactly at 2^64, but neither null nor wrapped addresses pass.
+  (def range-p ((addr int) (nb int)) -> bool
+    (and (handle-p addr) (>= nb 0) (<= (+ addr nb) 18446744073709551616)))
+  (def dtype-size ((dt int)) -> int
+    (cond ((member dt '(0 2 3)) 4) ((member dt '(1 4 5)) 8)
+          ((member dt '(7 8)) 2) ((member dt '(6 9)) 1) (t 0)))
+  ;; Negative codes preserve the pointer-buffer validation categories of the runtime.
+  (def buf-bytes ((dt int) (n int) (addr int)) -> int
+    (let ((es (dtype-size dt)))
+      (cond ((or (= es 0) (< n 0) (> n 9223372036854775807)) -1)
+            ((> (* n es) 68719476736) -2) ((= addr 0) -3)
+            ((not (range-p addr (* n es))) -5)
+            ((and (> n 0) (not (= (mod addr es) 0))) -4) (t (* n es)))))
+  (def slot-check ((a PeSlot)) -> any
+    (let ((nb (buf-bytes (peslot-dtype a) (peslot-numel a) (peslot-addr a))))
+      (cond ((not (handle-p (peslot-handle a))) (fail "ERR_STALE_HANDLE" "null or invalid handle"))
+            ((or (< nb 0) (not (= nb (peslot-nbytes a)))) (fail "ERR_INVALID_ARG" "invalid slot range, dtype or size"))
+            (t nil))))
+  (def fail ((code str) (msg str)) -> any (cons 'err (cons code msg)))
+  (def err-p ((v any)) -> bool (and (pairp v) (eq (car v) 'err)))
+  (def ok ((v any)) -> any (cons 'ok v))
+  (struct (PeResult d) (session PeSession) (driver d) (value any) (err any))
+  (def (result d) ((s PeSession) (driver d) (v any) (e any)) -> (PeResult d) (make-peresult s driver v e))
+  (def (rs d) ((r (PeResult d))) -> PeSession (peresult-session r))
+  (def (rd d) ((r (PeResult d))) -> d (peresult-driver r))
+  (def (rv d) ((r (PeResult d))) -> any (peresult-value r))
+  (def (re d) ((r (PeResult d))) -> any (peresult-err r))
+  (def take ((xs list) (n int)) -> list (if (or (<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (- n 1)))))
+  (def drop ((xs list) (n int)) -> list (if (or (<= n 0) (null xs)) xs (drop (cdr xs) (- n 1))))
+  (def- index-loop ((xs list) (i int) (m map)) -> map
+    (if (null xs) m (index-loop (cdr xs) (+ i 1) (put m i (car xs)))))
+  (def indexed ((xs list)) -> map (index-loop xs 0 (map)))
+  (def map-values ((m map)) -> list
+    (map-fold (lambda ((out list) (k any) (v any)) -> list (cons v out)) nil m))
+  (def- digits ((s str) (i i64) (v int) (limit int)) -> any
+    (if (= i (len s)) v
+      (let ((b (byte s i)))
+        (if (or (< b 48) (> b 57) (> (+ (* v 10) (- b 48)) limit)) nil
+          (digits s (fx+ i 1) (+ (* v 10) (- b 48)) limit)))))
+  (def uint ((s any)) -> any
+    (if (or (not (stringp s)) (= (len s) 0)) nil (digits s 0 0 18446744073709551615)))
+  (def sint ((s any)) -> any
+    (cond
+      ((or (not (stringp s)) (= (len s) 0)) nil)
+      ((= (byte s 0) 45)
+       (if (= (len s) 1) nil (let ((v (digits s 1 0 9223372036854775808))) (if (null v) nil (- 0 v)))))
+      (t (digits s 0 0 9223372036854775807))))
+  ;; Tokenization is linear and rejects control bytes before plan parsing.
+  (def- token-loop ((s str) (i i64) (start i64) (out list)) -> list
+    (cond
+      ((= i (len s))
+       (reverse (if (< start i) (cons (sub s start i) out) out)))
+      ((member (byte s i) '(32 9))
+       (token-loop s (fx+ i 1) (fx+ i 1) (if (< start i) (cons (sub s start i) out) out)))
+      (t (token-loop s (fx+ i 1) start out))))
+  (def tokens ((s str)) -> list (token-loop s 0 0 nil))
+  (def- line-loop ((s str) (i i64) (start i64) (out list)) -> any
+    (cond ((= i (len s)) (reverse (if (< start i) (cons (sub s start i) out) out)))
+          ((member (byte s i) '(0 13)) (fail "ERR_PARSE" "NUL or CR in plan"))
+          ((= (byte s i) 10) (line-loop s (fx+ i 1) (fx+ i 1) (if (< start i) (cons (sub s start i) out) out)))
+          (t (line-loop s (fx+ i 1) start out))))
+  (def lines ((s str)) -> any (line-loop s 0 0 nil))
+  (def overlaps-p ((a PeSlot) (b PeSlot)) -> bool
+    (and (not (peslot-synth a)) (not (peslot-synth b))
+         (> (peslot-nbytes a) 0) (> (peslot-nbytes b) 0)
+         (< (peslot-addr a) (+ (peslot-addr b) (peslot-nbytes b)))
+         (< (peslot-addr b) (+ (peslot-addr a) (peslot-nbytes a)))))
+
+  ;; Live emitter lookup, never a stored PTX payload or a freestanding leaf import.
+  (def pe-ptx ((key str)) -> any
+    (cond ((equal key "plan-ops") (emit/emit-plan-ops-ptx))
+          ((equal key "plan-recsys")
+           (cat (emit/emit-plan-recsys-ptx) "\n" (emit/emit-topk-f32-entries) "\n" (emit/emit-batch-copy-entries)
+                "\n" (ptx/strip-ptx-preamble (tbe/emit-tbe-fast-ptx)) "\n" (ptx/strip-ptx-preamble (tbe/emit-tbe-sr-ptx))
+                "\n" (ptx/strip-ptx-preamble (hstu/emit-hstu-fast-ptx)) "\n" (topk/emit-topk-fast-body)))
+          ((equal key "topk") (emit/emit-topk-f32-ptx))
+          ((equal key "batch-copy") (emit/emit-batch-copy-ptx))
+          ((equal key "plan-multi") (multi/emit-plan-ops-multi-ptx))
+          ((equal key "plan-muon") (cdr (multi/emit-plan-muon-ptx-result)))
+          ((equal key "cuda-optim") (optim/emit-cuda-optim-ptx))
+          ((equal key "tbe-fast") (tbe/emit-tbe-fast-ptx)) ((equal key "tbe-sr") (tbe/emit-tbe-sr-ptx))
+          ((equal key "hstu-fast") (hstu/emit-hstu-fast-ptx)) ((equal key "topk-fast") (topk/emit-topk-fast-ptx)) (t nil)))
+  (def pe-module-key ((id int)) -> any
+    (cond ((and (>= id 15) (<= id 23)) "plan-ops")
+          ((or (and (>= id 24) (<= id 34)) (= id 43)) "plan-recsys")
+          ((= id 41) "topk") ((member id '(50 51 52)) "cuda-optim")
+          ((member id '(54 55 56)) "plan-multi") ((= id 57) "plan-muon") (t nil)))
+
+  (def pin-slots ((s PeSession) (exec int) (xs list)) -> PeSession
+    (cond
+      ((null xs) s)
+      ((null (car xs)) (pin-slots s exec (cdr xs)))
+      (t
+       (let* ((h (peslot-handle (car xs))) (gs (or (get (sg s 'pins) h) (map))))
+         (pin-slots (sp s 'pins (put (sg s 'pins) h (put gs exec t))) exec (cdr xs))))))
+  (def- unpin ((pins map) (exec int)) -> map
+    (map-fold (lambda ((m map) (h any) (gs any)) -> map
+                (let ((left (map-del gs exec))) (if (= (map-len left) 0) m (put m h left)))) (map) pins))
+  ;; Arity validation is centralized along with poison classification. A failed sync,
+  ;; join, restore, graph replay or graph destroy is fatal even for recoverable CUresults.
+  (def (boundary! d !e :where (PlanExecDriver d !e)) ((s PeSession) (driver d) (op sym) (args list)) -> (PeResult d) !e
+    (let* ((arity (get (map 'alloc 2 'load 2 'prepare 3 'launch 4 'free 1 'unload 1 'sync 1 'join 2
+                           'switch 1 'restore 1 'copy 4 'upload 4 'download 4 'unique-count 1
+                           'graph-begin 1 'graph-end 1 'graph-instantiate 1 'graph-destroy 1
+                           'graph-patch 2 'graph-launch 2) op))
+           (invalid (or (null arity) (not (= (length args) arity)))))
+      (cond
+        ((not (= (sg s 'poison) 0)) (result s driver nil (fail "ERR_SESSION_POISONED" "CUDA session is poisoned")))
+        (invalid (result s driver nil (fail "ERR_INVALID_ARG" "unknown driver operation or wrong arity")))
+        ((and (sg s 'capture) (member op '(free unload load sync join)))
+         (result s driver nil (fail "ERR_CAPTURE" "operation forbidden during capture")))
+        ((and (member op '(free unload graph-instantiate graph-destroy graph-launch graph-patch))
+              (not (handle-p (car args))))
+         (result s driver nil (fail "ERR_INVALID_ARG" "null driver object")))
+        ((and (eq op 'free) (or (not (get (sg s 'slots) (car args))) (get (sg s 'pins) (car args))))
+         (result s driver nil (fail "ERR_INVALID_ARG" "dead or graph-pinned slot")))
+        ((and (member op '(graph-instantiate graph-destroy graph-launch graph-patch))
+              (not (get (sg s 'live-graphs) (car args))))
+         (result s driver nil (fail "ERR_INVALID_ARG" "dead graph object")))
+        ((and (eq op 'graph-launch) (sg s 'capture))
+         (result s driver nil (fail "ERR_CAPTURE" "graph replay during capture")))
+        ((and (eq op 'alloc) (or (= (dtype-size (nth 0 args)) 0) (< (nth 1 args) 0)
+                                      (> (* (dtype-size (nth 0 args)) (nth 1 args)) 68719476736)))
+         (result s driver nil (fail "ERR_INVALID_ARG" "invalid device allocation")))
+        ((and (member op '(free unload)) (not (= (map-len (sg s 'busy)) 0)))
+         (result s driver nil (fail "ERR_INVALID_ARG" "drain all streams before release")))
+        ((and (member op '(copy upload download))
+              (or (not (range-p (nth 0 args) (nth 2 args)))
+                  (not (range-p (nth 1 args) (nth 2 args)))))
+         (result s driver nil (fail "ERR_INVALID_ARG" "invalid copy span")))
+        (t
+         (let* ((r (pe-driver-call! driver op args))
+                (rc (car (cdr r)))
+                (value (cdr (cdr r)))
+                (fatal (and (not (= rc 0)) (or (fatal-p rc) (member op '(sync join restore graph-launch graph-destroy)))))
+                (next (if fatal (poison s rc) s))
+                (next (if (and (= rc 0) (not (sg s 'capture)) (member op '(launch copy upload download graph-launch)))
+                        (sp next 'busy (put (sg next 'busy) (sg next 'stream) t)) next))
+                (next (if (and (eq op 'graph-end) (pairp value) (car value) (handle-p (cdr value)))
+                        (sp next 'live-graphs (put (sg next 'live-graphs) (cdr value) t)) next))
+                (next (if (and (= rc 0) (eq op 'graph-instantiate) (handle-p value))
+                        (sp next 'live-graphs (put (map-del (sg next 'live-graphs) (car args)) value t)) next))
+                (next (if (and (= rc 0) (eq op 'graph-destroy))
+                        (sp (sp next 'pins (unpin (sg next 'pins) (car args))) 'live-graphs
+                            (map-del (sg next 'live-graphs) (car args))) next)))
+           (result next (car r) value
+                   (if (= rc 0) nil (fail (if fatal "ERR_SESSION_POISONED" "ERR_CUDA") (cat (str op) " failed: " (str rc))))))))))
+  (def- (drain-loop! d !e :where (PlanExecDriver d !e)) ((s PeSession) (driver d) (ss list)) -> (PeResult d) !e
+    (if (null ss) (result (sp s 'busy (map)) driver nil nil)
+      (let ((r (boundary! s driver 'sync (list (car ss)))))
+        (if (re r) r (drain-loop! (rs r) (rd r) (cdr ss))))))
+  (def (drain! d !e :where (PlanExecDriver d !e)) ((s PeSession) (driver d)) -> (PeResult d) !e
+    (if (not (= (sg s 'poison) 0)) (result s driver nil (fail "ERR_SESSION_POISONED" "stream storage quarantined"))
+      (drain-loop! s driver (sg s 'streams))))
+  (def- unique-loop ((xs list) (seen map) (out list)) -> list
+    (if (null xs) (reverse out)
+      (let ((a (car xs)))
+        (if (and (peslot-owned a) (not (get seen (peslot-handle a))))
+          (unique-loop (cdr xs) (put seen (peslot-handle a) t) (cons a out))
+          (unique-loop (cdr xs) seen out)))))
+  (def unique-slots ((xs list)) -> list (unique-loop xs (map) nil))
+  ;; Recoverable release failures do not hide the remaining live allocations.
+  (def- (free-loop! d !e :where (PlanExecDriver d !e))
+      ((s PeSession) (driver d) (xs list) (left list) (bad any)) -> (PeResult d) !e
+    (cond ((null xs) (result s driver (reverse left)
+                    (if (not (= (sg s 'poison) 0)) (fail "ERR_SESSION_POISONED" "storage quarantined") bad)))
+          ((not (= (sg s 'poison) 0)) (result s driver (append (reverse left) xs) (fail "ERR_SESSION_POISONED" "storage quarantined")))
+          (t (let* ((a (car xs)) (h (peslot-handle a))
+                    (r (if (get (sg s 'slots) h) (boundary! s driver 'free (list h)) (result s driver nil nil)))
+                    (next-bad (or (and (re r) (pairp (re r)) (equal (car (cdr (re r))) "ERR_SESSION_POISONED") (re r)) bad (re r))))
+               (free-loop! (if (re r) (rs r) (sp (rs r) 'slots (map-del (sg (rs r) 'slots) h)))
+                 (rd r) (cdr xs) (if (re r) (cons a left) left) next-bad)))))
+  ;; Internal teardown after a successful all-stream drain, with no repeated sync.
+  (def (free-slots-drained! d !e :where (PlanExecDriver d !e)) ((s PeSession) (driver d) (xs list)) -> (PeResult d) !e
+    (free-loop! s driver (unique-slots xs) nil nil))
+  (def (free-slots! d !e :where (PlanExecDriver d !e)) ((s PeSession) (driver d) (xs list)) -> (PeResult d) !e
+    (let ((r (drain! s driver)))
+      (if (re r) r (free-slots-drained! (rs r) (rd r) xs)))))

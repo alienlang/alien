@@ -1,0 +1,1195 @@
+;;; Pure-Alien plan compiler. The wire grammar is compiled once into indexed data.
+;;; Register references are backwards only; last-use and expiry buckets are maps.
+
+(module cuda_plan_exec_compile
+  (import cuda_plan_exec_common :as c)
+  (import str :as text)
+  (export opcode-catalog operand-table compile-plan compile-op resolve-op validate-operands output-meta resident-handles
+          preflight fresh-outputs written-residents op-mutates-ext)
+
+  ;; Derive public opcode metadata from the same rows that compile operands.
+  (def opcode-catalog () -> map
+    (catalog-loop (operand-table) (map)))
+  ;; Keep one indexed catalog per call, with no second grammar to drift.
+  (def- catalog-loop ((rows list) (out map)) -> map
+    (if (null rows) out
+      (let ((row (car rows)))
+        (catalog-loop (cdr rows) (put out (car row) (list (nth 1 row) (nth 2 row)))))))
+
+  ;; Shipped plan grammar: (verb id schema writes size limits).
+  ;; Schema drives arity and read references; writes drives mutability checks.
+  ;; Sizes are expressions over fields (f) and operand lengths (a); limits
+  ;; contain (field minimum maximum). Dynamic tails are expanded by verb.
+  ;; The gradient-norm flags use mask32 because the shipped check negates a
+  ;; 32-bit constant, so high flag bits never reach the comparison.
+  (def operand-table () -> list
+    (list
+      '("FILL" 1 "d i f" nil (f 2) nil)
+      '("ARANGE" 2 "d i" nil (f 2) nil)
+      '("EW_UNARY" 3 "x r" nil (a 2) nil)
+      '("EW_BINARY" 4 "x r r" nil (a 2) nil)
+      '("EW_TERNARY" 5 "x r r r" nil (a 3) nil)
+      '("CAST" 6 "d r" nil (a 2) nil)
+      '("COPY_STRIDED" 7 "r i i v v i i v" nil (f 6) ((2 1 8)))
+      '("CONCAT2" 8 "r r i i i" nil (* (f 3) (+ (f 4) (f 5))) nil)
+      '("GEMM" 9 "r r i i i i i" nil (* (f 3) (f 4)) nil)
+      '("BMM" 10 "r r i i i i i i" nil (* (f 3) (f 4) (f 5)) nil)
+      '("BMM_EX" 11 "dynamic" nil (* (f 3) (f 4) (f 5)) ((3 0 2147483647) (4 0 2147483647) (5 0 2147483647) (6 0 2147483647)))
+      '("REDUCE_AXIS" 12 "x r i i i" nil (* (f 3) (f 5)) nil)
+      '("GATHER" 13 "r r i i" nil (* (a 2) (f 4)) nil)
+      '("SCATTER_ADD" 14 "i i r r" nil (* (f 1) (f 2)) nil)
+      '("EMBEDDING_BAG" 15 "r r r o i i i b" nil (* (f 6) (f 7)) nil)
+      '("EMBEDDING_BAG_BWD" 16 "r r r o i i i b" nil (* (f 5) (f 7)) nil)
+      '("ROWWISE_ADAGRAD_STATE" 17 "r r r i i f" nil (f 4) nil)
+      '("ROWWISE_ADAGRAD_PARAM" 18 "r r r i i f f f" nil (* (f 4) (f 5)) nil)
+      '("JAGGED_TO_PADDED" 19 "d r r i i i f" nil (* (f 4) (f 5) (f 6)) nil)
+      '("PADDED_TO_JAGGED" 20 "r r i i i i" nil (* (f 5) (f 6)) nil)
+      '("ARGSORT" 21 "r i i i b" nil (* (f 2) (f 3)) nil)
+      '("BUCKETIZE" 22 "r r b" nil (a 1) nil)
+      '("UNIQUE_CONSECUTIVE" 23 "r" nil (a 1) nil)
+      '("HSTU_ATTN_FWD" 24 "r r r r o i i i i i i f i i" nil (* (f 7) (f 8) (f 9)) nil)
+      '("HSTU_ATTN_BWD" 25 "r r r r r o i i i i i i f i i" nil hstu-bwd nil)
+      '("TBE_FWD" 26 "r r r r o i i i b" nil (* (f 6) (f 7) (f 8)) nil)
+      '("TBE_BWD_ADAGRAD" 27 "w w r r r r o i i i f f f b b" (1 2) 1 nil)
+      '("TBE_BWD_ADAGRAD_SR" 27 "dynamic" (1 2) 1 nil)
+      '("TBE_QUANT_FWD" 28 "r r r r r o i i i x b" nil (* (f 7) (f 8) (f 9)) nil)
+      '("INTERACT_DOT_FWD" 29 "r r i i i" nil (* (f 3) (+ (f 5) (/ (* (f 4) (+ (f 4) 1)) 2))) nil)
+      '("INTERACT_DOT_BWD" 30 "r r r i i i" nil (* (f 4) (+ (f 5) 1) (f 6)) nil)
+      '("QGEMM" 31 "x r r r i i i" nil (* (f 5) (f 6)) nil)
+      '("GEMM_EPI" 32 "x r r o o i i i b b" nil (* (f 6) (f 7)) nil)
+      '("LAYERNORM_FWD" 33 "r r o i i f" nil (* (f 4) (f 5)) nil)
+      '("LAYERNORM_BWD" 34 "r r r i i f b" nil layer-bwd nil)
+      '("EW_CHAIN" 35 "dynamic" nil (a 1) ((2 1 16)))
+      '("KERNEL_LAUNCH" 36 "dynamic" kernel 1 ((1 1 4095) (2 1 4294967295) (3 1 4294967295) (4 1 4294967295) (5 1 4294967295) (6 1 4294967295) (7 1 4294967295)))
+      '("CPU_FUSED" 37 "cpu" nil 0 nil)
+      '("CPU_VERB" 38 "cpu" nil 0 nil)
+      '("PAGED_ATTN_APPEND" 39 "cpu" nil 0 nil)
+      '("ALLOC" 40 "dynamic" nil (f 2) nil)
+      '("TOPK_F32" 41 "r i i i w" (5) (* (f 2) (f 4)) ((2 0 2147483647) (3 0 2147483647) (4 0 1024)))
+      '("QGATHER" 42 "x r r r i i" nil (* (a 4) (f 6)) nil)
+      '("LT_GEMM" 43 "dynamic" lt lt nil)
+      '("LT_GEMM_ACC" 43 "dynamic" nil lt nil)
+      '("GRAD_FINITE_INIT" 44 "w" (1) 1 nil)
+      '("GRAD_FINITE_CHECK" 45 "r w" (2) 1 nil)
+      '("ADAMW_STEP_GUARDED" 46 "dynamic" (1 3 4) 1 nil)
+      '("ROWWISE_ADAGRAD_GUARDED" 47 "dynamic" (1 3) 1 ((5 0 9223372036854775807) (6 1 2147483647)))
+      '("GRAD_GUARD_STEP_ADVANCE" 48 "r w f f" (2) 1 nil)
+      '("QUANT_MATMUL" 49 "x r r r o o i i i d" nil (* (f 7) (f 8)) nil)
+      '("ADAMW_MULTI_STEP" 50 "dynamic" multi 1 ((8 1 512)))
+      '("ADAMW_AMP_MULTI_STEP" 51 "dynamic" multi 1 ((8 1 512)))
+      '("GRAD_NORM_MULTI" 52 "dynamic" (1) 1 ((3 mask32 3) (4 1 512)))
+      '("VIEW" 53 "r d i i" nil (f 4) ((3 0 9223372036854775807) (4 0 9223372036854775807)))
+      '("EMB_BAG_MULTI" 54 "dynamic" bag 1 ((1 1 192)))
+      '("EMB_BAG_BWD_MULTI" 55 "dynamic" bag 1 ((1 1 192)))
+      '("ROWWISE_ADAGRAD_MULTI" 56 "dynamic" rowwise 1 ((6 1 384)))
+      '("MUON_GNS_MULTI_STEP" 57 "dynamic" multi 1 ((8 1 427)))))
+
+  ;; Find the driving row; unknown verbs fail before any operand is decoded.
+  (def- table-row ((name str) (rows list)) -> any
+    (cond ((null rows) nil) ((equal name (car (car rows))) (car rows))
+          (t (table-row name (cdr rows)))))
+  ;; Enforce declarative bounds before operator-specific relationships.
+  (def- table-limits ((limits list) (fields map)) -> any
+    (if (null limits) nil
+      (let* ((r (car limits)) (v0 (get fields (car r))) (masked (eq (nth 1 r) 'mask32))
+             (v (if (and masked v0) (mod v0 4294967296) v0)))
+        (if (or (null v) (< v (if masked 0 (nth 1 r))) (> v (nth 2 r)))
+          (c/fail "ERR_PARSE" "plan operand outside table limits")
+          (table-limits (cdr limits) fields)))))
+
+  (def- dtype ((s str)) -> any
+    (get (map "f32" 0 "f64" 1 "i32" 2 "u32" 3 "i64" 4 "u64" 5 "bool" 6 "f16" 7 "bf16" 8 "u8" 9) s))
+  (def- repeat-schema ((s list) (n int) (out list)) -> list
+    (if (= n 0) out (repeat-schema s (- n 1) (append s out))))
+  (def- expanded ((name str) (id int) (tm map) (n int)) -> any
+    (cond
+      ((and (= id 35) (< n 3)) nil)
+      ((and (= id 36) (< n 10)) nil)
+      ((and (member id '(50 51 57)) (< n 9)) nil)
+      ((and (= id 52) (< n 5)) nil)
+      ((and (member id '(54 55)) (< n 2)) nil)
+      ((and (= id 56) (< n 7)) nil)
+      ((= id 40) (cond ((= n 3) '("d" "n")) ((= n 4) '("d" "n" "x")) (t nil)))
+      ((= id 11) (cond ((or (= n 8) (= n 9)) (append '("r" "r" "n" "n" "n" "n" "d") (if (= n 9) '("f") nil)))
+                      ((or (= n 10) (= n 11)) (append '("r" "r" "n" "n" "n" "n" "b" "b" "d") (if (= n 11) '("f") nil))) (t nil)))
+      ((= id 35) (let ((k (c/sint (get tm 2))))
+                   (if (and k (>= k 1) (= n (+ 3 k))) (append '("r" "n") (repeat-schema '("x") k nil)) nil)))
+      ((= id 36) (let ((k (c/sint (get tm 9))))
+                   (if (and k (>= k 0) (<= k 48) (or (= n (+ 10 k)) (= n (+ 11 k))))
+                     (append '("u" "n" "n" "n" "n" "n" "n" "b" "n")
+                             (append (repeat-schema '("a") k nil) (if (= n (+ 11 k)) '("z") nil))) nil)))
+      ((= id 43) (if (< n 2) nil
+                   (let* ((is-acc (equal name "LT_GEMM_ACC"))
+                          (is-dr (member (ep-name (get tm 1)) '("drelu_bgrad")))
+                          (extra (or is-acc is-dr)) (base (if extra 11 10)))
+                     (if (or (= n base) (= n (+ base 1)))
+                       (append '("x" "r" "r") (append (cond (is-acc '("o" "o")) (is-dr '("w" "r")) (t '("o")))
+                         (append '("n" "n" "n" "b" "b") (if (= n (+ base 1)) '("d") nil)))) nil))))
+      ((= id 46) (if (or (= n 12) (= n 13))
+                   (append '("w" "r" "w" "w" "r" "f" "f" "f" "f" "f" "q") (if (= n 13) '("q") nil)) nil))
+      ((= id 47) (if (or (= n 10) (= n 11))
+                   (append '("w" "r" "w" "r" "n" "n" "f" "f" "f") (if (= n 11) '("q") nil)) nil))
+      ((member id '(50 51 57))
+       (let ((k (c/sint (get tm 8)))
+             (width
+               (cond
+                 ((= id 57) 6)
+                 ((= id 51) 5)
+                 (t 4))))
+         (if (and k (>= k 1) (= n (+ 9 (* k width))))
+           (append '("s" "f" "f" "f" "f" "f" "u" "n")
+             (repeat-schema (if (= id 57) '("w" "r" "w" "r" "n" "n")
+                              (if (= id 51) '("r" "r" "r" "r" "r") '("r" "r" "r" "r"))) k nil)) nil)))
+      ((= id 52) (let ((k (c/sint (get tm 4))))
+                   (if (and k (>= k 1) (= n (+ 5 k)))
+                     (append '("s" "f" "u" "n") (repeat-schema '("r") k nil)) nil)))
+      ((member id '(54 55)) (let ((k (c/sint (get tm 1))))
+                             (if (and k (>= k 1) (= n (+ 2 (* k 10))))
+                               (cons "n" (repeat-schema '("x" "r" "r" "r" "o" "w" "n" "n" "i" "n") k nil)) nil)))
+      ((= id 56) (let ((k (c/sint (get tm 6))))
+                   (if (and k (>= k 1) (= n (+ 7 (* k 5))))
+                     (append '("s" "f" "f" "f" "u" "n") (repeat-schema '("w" "r" "w" "n" "n") k nil)) nil)))
+      ((equal name "TBE_BWD_ADAGRAD_SR")
+       (if (= n 19) (append (c/tokens "w w r r r r o i i i f f f b b") '("b" "u" "t")) nil))
+      (t nil)))
+
+  (def- decimal-digits ((s str) (i i64)) -> i64
+    (if (and (< i (len s)) (>= (byte s i) 48) (<= (byte s i) 57)) (decimal-digits s (fx+ i 1)) i))
+  ;; Exact powers by squaring. A bounded exponent must never cost a linear
+  ;; chain of large-integer multiplications.
+  (def- pow-int ((a int) (n int)) -> int
+    (cond ((= n 0) 1) ((= (mod n 2) 0) (let ((h (pow-int a (/ n 2)))) (* h h)))
+          (t (* a (pow-int a (- n 1))))))
+  ;; Bits in a positive integer, found by doubling a power of two.
+  (def- bit-len ((m int)) -> int (bit-len-loop m 1 2))
+  (def- bit-len-loop ((m int) (n int) (p int)) -> int
+    (if (< m p) n (bit-len-loop m (+ n 1) (* p 2))))
+  ;; Round m * 2^e, plus a positive amount below 2^e when sticky is set, once
+  ;; to p significant bits. Callers keep far more than p bits whenever sticky
+  ;; can be set, so the discarded part decides the halfway comparison. The
+  ;; result is the quantum exponent, significand, inexact flag and midpoint flag.
+  ;; A shift past the significand's bit length puts even the sticky tail
+  ;; strictly below half of the smallest quantum, so the value rounds to
+  ;; zero before any power of two is built. Every remaining shift is bounded
+  ;; by that bit length or by p, whichever direction it points, so no
+  ;; exponent a literal wrote down can size an integer here.
+  (def- round-binary ((m int) (e int) (sticky bool) (p int) (emin int)) -> list
+    (let* ((b (bit-len m)) (big (+ (- b 1) e)) (q0 (+ (- emin p) 1))
+           (q (if (> (+ (- big p) 1) q0) (+ (- big p) 1) q0)) (shift (- q e)))
+      (cond ((> shift b) (list q 0 (or sticky (not (= m 0))) nil))
+            ((<= shift 0) (list q (* m (pow-int 2 (- 0 shift))) sticky nil))
+            (t (let* ((unit (pow-int 2 shift)) (quo (/ m unit)) (rem (mod m unit)) (half (/ unit 2))
+                      (up (or (> rem half) (and (= rem half) (or sticky (= (mod quo 2) 1)))))
+                      (sig (+ quo (if up 1 0))) (carry (= sig (pow-int 2 p))))
+                 (list (if carry (+ q 1) q) (if carry (/ sig 2) sig)
+                       (or sticky (not (= rem 0))) (and (= rem half) (not sticky))))))))
+  ;; Encode a rounded magnitude. A magnitude at or above 2^(emax+1) is
+  ;; infinity from its bit length and exponent alone, with the same inexact
+  ;; flag rounding to p bits would have given. The C library judges tininess
+  ;; after rounding to p bits, so a value within half a p-bit step below the
+  ;; smallest normal isn't tiny, while the largest p-bit value below it is.
+  ;; Both underflow facts travel with the bits.
+  (def- format-bits ((sign int) (m int) (e int) (sticky bool) (p int) (emin int) (emax int) (width int)) -> list
+    (let* ((b (bit-len m)) (big (+ (- b 1) e)) (bias emax) (top (pow-int 2 (- p 1))))
+      (if (>= big (+ emax 1))
+        (list (+ (* sign (pow-int 2 (- width 1))) (* (+ (* bias 2) 1) top))
+              (or sticky (and (> b p) (not (= (mod m (pow-int 2 (- b p))) 0)))) nil)
+        (let* ((r (round-binary m e sticky p emin)) (q (nth 0 r)) (sig (nth 1 r))
+               (exp (if (>= sig top) (- (+ q p) 1) (- emin 1)))
+               (field (cond ((= sig 0) 0) ((> exp emax) (* (+ (* bias 2) 1) top))
+                            ((< sig top) sig) (t (+ (* (+ exp bias) top) (- sig top)))))
+               (tiny (cond ((< big (- emin 1)) t) ((>= big emin) nil)
+                           (t (or (<= b p) (< m (- (pow-int 2 b) (pow-int 2 (- b p 1)))))))))
+          (list (+ (* sign (pow-int 2 (- width 1))) field) (nth 2 r) tiny)))))
+  (def- f64-format ((sign int) (m int) (e int) (sticky bool)) -> list
+    (format-bits sign m e sticky 53 -1022 1023 64))
+  (def- f32-format ((sign int) (m int) (e int) (sticky bool)) -> list
+    (format-bits sign m e sticky 24 -126 127 32))
+  ;; Widen a narrow pattern with integer arithmetic alone. A signaling NaN
+  ;; keeps its payload, and no conversion can raise a floating-point trap.
+  (def- widen-bits ((bits int) (p int) (bias int) (width int)) -> int
+    (let* ((top (pow-int 2 (- p 1))) (sign (/ bits (pow-int 2 (- width 1))))
+           (rest (mod bits (pow-int 2 (- width 1)))) (field (/ rest top)) (mant (mod rest top))
+           (sgn (* sign 9223372036854775808)) (scale (pow-int 2 (- 53 p))))
+      (cond ((= rest 0) sgn)
+            ((= field (+ (* bias 2) 1)) (+ sgn 9218868437227405312 (* mant scale)))
+            ((= field 0) (widen-sub sgn mant (+ (- 1 bias) 1023) top scale))
+            (t (+ sgn (* (+ (- field bias) 1023) 4503599627370496) (* mant scale))))))
+  (def- widen-sub ((sgn int) (mant int) (exp int) (top int) (scale int)) -> int
+    (if (>= mant top)
+      (+ sgn (* exp 4503599627370496) (* (- mant top) scale))
+      (widen-sub sgn (* mant 2) (- exp 1) top scale)))
+  ;; Split a finite nonzero binary64 into sign, significand and exponent.
+  (def- f64-parts ((v f64)) -> list
+    (let* ((u (f64->bits v)) (field (mod (/ u 4503599627370496) 2048))
+           (mant (mod u 4503599627370496)))
+      (list (/ u 9223372036854775808)
+            (if (= field 0) mant (+ mant 4503599627370496))
+            (if (= field 0) -1074 (- field 1075)))))
+  ;; Binary64 to binary32 patterns, including NaNs, without hardware narrowing.
+  (def- f64-f32-bits ((v f64)) -> int
+    (let* ((u (f64->bits v)) (sign (/ u 9223372036854775808))
+           (rest (mod u 9223372036854775808)) (field (/ rest 4503599627370496))
+           (mant (mod rest 4503599627370496)))
+      (cond ((= rest 0) (* sign 2147483648))
+            ((= field 2047)
+             (+ (* sign 2147483648) 2139095040
+                (if (= mant 0) 0 (let ((x (/ mant 536870912))) (if (= x 0) 4194304 x)))))
+            (t (let ((a (f64-parts v))) (nth 0 (f32-format sign (nth 1 a) (nth 2 a) nil)))))))
+  (def- nonfinite-p ((v any)) -> bool
+    (>= (mod (f64->bits v) 9223372036854775808) 9218868437227405312))
+  ;; Keep the shipped narrowing for half and bfloat values, where C also goes
+  ;; through binary64 first. Binary32 returns its widened exact pattern.
+  (def- round-scalar ((v f64) (dt int)) -> any
+    (cond ((= (mod (f64->bits v) 9223372036854775808) 0) v)
+          ((= dt 0)
+           (let ((bits (f64-f32-bits v)))
+             (if (and (not (nonfinite-p v))
+                      (or (= (mod bits 2147483648) 2139095040) (= (mod bits 2147483648) 0)))
+               nil (bits->f64 (widen-bits bits 24 127 32)))))
+          ((member dt '(7 8))
+           (let ((bits (lowp-bits v (= dt 8))))
+             (if (= dt 7) (bits->f64 (widen-bits bits 11 15 16))
+               (bits->f64 (widen-bits (* bits 65536) 24 127 32)))))
+          (t v)))
+  ;; Single-step IEEE RNE from binary64 to half or bfloat, including subnormals.
+  (def- lowp-bits ((v f64) (bf bool)) -> int
+    (let* ((u (f64->bits v)) (sign (u64-and (u64-shr u 48) 32768))
+           (ex (u64-and (u64-shr u 52) 2047)) (mant (u64-and u 4503599627370495))
+           (bias (if bf 127 15)) (nb (if bf 7 10)) (emin (- 1 bias)) (e (- ex 1023))
+           (inf (if bf 32640 31744)))
+      (cond ((= ex 2047) (u64-or sign (u64-or inf (if (= mant 0) 0 (u64-or (if bf 64 512) (u64-shr mant (- 52 nb)))))))
+            ((or (= ex 0) (< e (- emin nb 1))) sign)
+            ((> e bias) (+ sign inf))
+            (t (let* ((sig (+ 4503599627370496 mant))
+                      (shift (if (>= e emin) (- 52 nb) (+ (- 52 nb) (- emin e))))
+                      (q (round-shift sig shift)) (carry (= q (u64-shl 1 (+ nb 1)))))
+                 (+ sign (cond ((< e emin) q) (carry (if (= e bias) inf (* (+ e bias 1) (u64-shl 1 nb))))
+                               (t (+ (* (+ e bias) (u64-shl 1 nb)) (mod q (u64-shl 1 nb)))))))))))
+  ;; Integer rounding cannot raise FP exceptions for exceptional bit patterns.
+  (def- round-shift ((sig int) (shift int)) -> int
+    (let* ((unit (u64-shl 1 shift)) (q (/ sig unit)) (rem (mod sig unit)) (half (/ unit 2)))
+      (+ q (if (or (> rem half) (and (= rem half) (= (mod q 2) 1))) 1 0))))
+  (def- hex-val ((b i64)) -> any
+    (cond ((and (>= b 48) (<= b 57)) (- b 48))
+          ((and (>= b 65) (<= b 70)) (+ (- b 65) 10))
+          ((and (>= b 97) (<= b 102)) (+ (- b 97) 10))
+          (t nil)))
+  (def- hex-fold ((s str) (i i64) (tl i64) (acc int)) -> any
+    (if (= i tl) acc
+      (let ((d (hex-val (byte s i))))
+        (if (null d) nil (hex-fold s (fx+ i 1) tl (+ (* acc 16) d))))))
+  ;; Fixed-width unsigned hex is a raw bit pattern in the shipped scalar leaf.
+  ;; Any other hex form is a number, so a bad digit here is not yet an error.
+  (def- small-hex ((s str) (dt int)) -> any
+    (let ((width (cond ((= dt 1) 18) ((= dt 0) 10) (t 6))))
+      (if (and (= (len s) width) (= (byte s 0) 48) (member (byte s 1) '(120 88)))
+        (let ((v (hex-fold s 2 (len s) 0)))
+          (cond ((null v) nil)
+                ((= dt 1) (bits->f64 v))
+                ((= dt 7) (bits->f64 (widen-bits v 11 15 16)))
+                ((= dt 8) (bits->f64 (widen-bits (* v 65536) 24 127 32)))
+                (t (bits->f64 (widen-bits v 24 127 32)))))
+        nil)))
+  ;; Decimal exponents saturate well past every format. The remaining digits
+  ;; still have to be digits, which the syntax scan has already proved.
+  (def- exp-value ((s str) (i i64) (tl i64) (v int)) -> int
+    (if (= i tl) v
+      (exp-value s (fx+ i 1) tl
+                 (if (> v 100000000) v (+ (* v 10) (- (byte s i) 48))))))
+  ;; Optional signed decimal exponent between two positions, or zero when absent.
+  (def- signed-exp ((s str) (i i64) (tl i64)) -> int
+    (if (or (= i tl) (< i 0)) 0
+      (let ((neg (= (byte s i) 45))
+            (j (if (member (byte s i) '(43 45)) (fx+ i 1) i)))
+        (let ((v (exp-value s j tl 0))) (if neg (- 0 v) v)))))
+  ;; Scan significant digits in one tail loop, keeping a bounded prefix. The
+  ;; count still covers every digit, and sticky records a nonzero dropped tail,
+  ;; so a million-digit literal costs linear time and constant large integers.
+  ;; The base is 16 or 10; the state is (kept kept-count significant sticky started).
+  (def- scan-digits ((s str) (i i64) (tl i64) (dot i64) (base int) (cap int) (st list)) -> list
+    (cond ((= i tl) st)
+          ((= i dot) (scan-digits s (fx+ i 1) tl dot base cap st))
+          (t (let* ((d (if (= base 16) (hex-val (byte s i)) (- (byte s i) 48)))
+                    (started (or (nth 4 st) (not (= d 0)))))
+               (scan-digits s (fx+ i 1) tl dot base cap
+                 (cond ((not started) st)
+                       ((< (nth 1 st) cap)
+                        (list (+ (* (nth 0 st) base) d) (+ (nth 1 st) 1) (+ (nth 2 st) 1) (nth 3 st) t))
+                       (t (list (nth 0 st) (nth 1 st) (+ (nth 2 st) 1)
+                                (or (nth 3 st) (not (= d 0))) t))))))))
+  (def- hex-end ((s str) (i i64)) -> i64
+    (if (and (< i (len s)) (not (null (hex-val (byte s i))))) (hex-end s (fx+ i 1)) i))
+  ;; C99 hex floats and plain hex integers. Forty significant digits are far
+  ;; more than binary64 needs; the rest only set sticky and the exponent.
+  (def- hex-number ((s str)) -> any
+    (let* ((tl (len s)) (start (if (and (> tl 0) (member (byte s 0) '(43 45))) 1 0)))
+      (if (and (> tl (+ start 2)) (= (byte s start) 48) (member (byte s (+ start 1)) '(120 88)))
+        (let* ((i0 (fx+ start 2)) (a (hex-end s i0))
+               (dot (if (and (< a tl) (= (byte s a) 46)) a -1))
+               (b (if (>= dot 0) (hex-end s (fx+ a 1)) a))
+               (pexp (and (< b tl) (member (byte s b) '(112 80))))
+               (ej (if pexp (let ((j (fx+ b 1)))
+                              (if (and (< j tl) (member (byte s j) '(43 45))) (fx+ j 1) j)) b))
+               (end (if pexp (decimal-digits s ej) b))
+               (frac (if (>= dot 0) (- b a 1) 0)))
+          (if (and (or (> a i0) (> frac 0)) (= end tl) (or (not pexp) (> end ej)))
+            (let* ((st (scan-digits s i0 b dot 16 40 (list 0 0 0 nil nil)))
+                   (dropped (- (nth 2 st) (nth 1 st))))
+              (list (if (and (= start 1) (= (byte s 0) 45)) 1 0) (nth 0 st)
+                    (+ (* 4 (- dropped frac)) (if pexp (signed-exp s (fx+ b 1) tl) 0))
+                    (nth 3 st)))
+            nil))
+        nil)))
+  ;; Refuse a finite literal that overflows, or underflows to zero. Optimizer
+  ;; parameters also refuse the C underflow condition: tiny and inexact. An
+  ;; exact subnormal is not underflow, and it stays accepted.
+  (def- hex-value ((h list) (dt int)) -> any
+    (let ((sign (nth 0 h))
+          (m (nth 1 h))
+          (e (nth 2 h))
+          (sticky (nth 3 h)))
+      (cond
+        ((= m 0) (bits->f64 (* sign 9223372036854775808)))
+        ((= dt 0)
+         (let ((r (f32-format sign m e sticky)))
+           (if (member (mod (nth 0 r) 2147483648) '(0 2139095040)) nil
+             (bits->f64 (widen-bits (nth 0 r) 24 127 32)))))
+        (t
+         (let ((r (f64-format sign m e sticky)))
+           (if (or (member (mod (nth 0 r) 9223372036854775808) '(0 9218868437227405312))
+                   (and (= dt -1) (nth 1 r) (nth 2 r)))
+             nil (round-scalar (bits->f64 (nth 0 r)) dt)))))))
+  ;; A NaN payload is the C base-zero integer when the whole sequence is one,
+  ;; saturated at 2^64-1. Anything else, including 08, contributes zero.
+  (def- payload-digit ((b i64) (base int)) -> any
+    (let ((d (hex-val b))) (if (and d (< d base)) d nil)))
+  (def- payload-loop ((s str) (i i64) (tl i64) (base int) (v int)) -> any
+    (if (= i tl) v
+      (let ((d (payload-digit (byte s i) base)))
+        (if (null d) nil
+          (payload-loop s (fx+ i 1) tl base
+            (if (> v (/ (- 18446744073709551615 d) base)) 18446744073709551615 (+ (* v base) d)))))))
+  (def- payload-of ((s str)) -> int
+    (let* ((tl (len s))
+           (v (cond ((= tl 0) 0)
+                    ((and (> tl 2) (= (byte s 0) 48) (member (byte s 1) '(120 88)))
+                     (payload-loop s 2 tl 16 0))
+                    ((and (> tl 1) (= (byte s 0) 48)) (payload-loop s 0 tl 8 0))
+                    (t (payload-loop s 0 tl 10 0)))))
+      (if (null v) 0 v)))
+  (def- payload-text-p ((s str) (i i64)) -> bool
+    (if (= i (len s)) t
+      (let ((b (byte s i)))
+        (if (or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 90))
+                (and (>= b 97) (<= b 122)) (= b 95))
+          (payload-text-p s (fx+ i 1)) nil))))
+  ;; Infinity and NaN words, case-insensitively, with the sign and the target
+  ;; format payload mask the C conversion uses.
+  (def- word-of ((s str) (dt int)) -> any
+    (let* ((tl (len s)) (start (if (and (> tl 0) (member (byte s 0) '(43 45))) 1 0))
+           (sign (if (and (= start 1) (= (byte s 0) 45)) 1 0))
+           (low (string-downcase (sub s start tl))))
+      (cond ((member low '("inf" "infinity"))
+             (round-scalar (bits->f64 (+ (* sign 9223372036854775808) 9218868437227405312)) dt))
+            ((equal low "nan") (nan-value sign 0 dt))
+            ((and (> (len low) 4) (equal (sub low 0 4) "nan(")
+                  (= (byte low (fx- (len low) 1)) 41)
+                  (payload-text-p (sub s (+ start 4) (fx- tl 1)) 0))
+             (nan-value sign (payload-of (sub s (+ start 4) (fx- tl 1))) dt))
+            (t nil))))
+  (def- nan-value ((sign int) (payload int) (dt int)) -> any
+    (if (= dt 0)
+      (bits->f64 (widen-bits (+ (* sign 2147483648) 2143289344 (mod payload 4194304)) 24 127 32))
+      (round-scalar (bits->f64 (+ (* sign 9223372036854775808) 9221120237041090560
+                                  (mod payload 2251799813685248))) dt)))
+  (def- mantissa-nonzero-p ((s str) (i i64) (tl i64)) -> bool
+    (cond ((= i tl) nil)
+          ((and (>= (byte s i) 49) (<= (byte s i) 57)) t)
+          (t (mantissa-nonzero-p s (fx+ i 1) tl))))
+  ;; Compare a kept decimal integer times a power of ten against m * 2^e.
+  ;; Callers run only after the runtime parser returned a finite nonzero
+  ;; binary64, and the kept prefix has at most two thousand digits, so the
+  ;; net decimal exponent can't grow with the exponent a literal wrote down.
+  ;; A huge one already became zero or infinity, and it was refused there.
+  (def- dec-cmp-one ((d int) (e10 int) (m int) (e int)) -> int
+    (let ((l (* d (* (pow-int 10 (if (> e10 0) e10 0)) (pow-int 2 (if (< e 0) (- 0 e) 0)))))
+          (r (* m (* (pow-int 10 (if (< e10 0) (- 0 e10) 0)) (pow-int 2 (if (> e 0) e 0))))))
+      (cond ((> l r) 1) ((< l r) -1) (t 0))))
+  ;; The binary operands here need well under a thousand decimal digits, while
+  ;; the kept decimal prefix has two thousand. A sticky interval therefore
+  ;; cannot contain one in its interior, and the comparison stays exact.
+  (def- dec-cmp ((parts list) (m int) (e int)) -> int
+    (let ((c (dec-cmp-one (nth 0 parts) (nth 1 parts) m e)))
+      (cond ((not (nth 2 parts)) c)
+            ((>= c 0) 1)
+            ((<= (dec-cmp-one (+ (nth 0 parts) 1) (nth 1 parts) m e) 0) -1)
+            (t 0))))
+  ;; Decimal literals. The runtime parser gives the correctly rounded binary64;
+  ;; exact decimal comparisons then settle the two places where that is not
+  ;; enough: a binary32 midpoint, and optimizer underflow near the subnormals.
+  ;; The tininess threshold sits half a binary64 step below the smallest
+  ;; normal, at (2^54-1) * 2^-1076, because C judges it after rounding.
+  (def- decimal-value ((s str) (dt int)) -> any
+    (let* ((tl (len s)) (start (if (and (> tl 0) (member (byte s 0) '(43 45))) 1 0))
+           (a (decimal-digits s start)) (dot (if (and (< a tl) (= (byte s a) 46)) a -1))
+           (b (if (>= dot 0) (decimal-digits s (fx+ a 1)) a))
+           (eexp (and (< b tl) (member (byte s b) '(101 69))))
+           (ej (if eexp (let ((j (fx+ b 1)))
+                          (if (and (< j tl) (member (byte s j) '(43 45))) (fx+ j 1) j)) b))
+           (end (if eexp (decimal-digits s ej) b)))
+      (if (and (or (> a start) (and (>= dot 0) (> b (fx+ a 1)))) (= end tl) (or (not eexp) (> end ej)))
+        (let ((v (f64 s)) (frac (if (>= dot 0) (- b a 1) 0))
+              (x10 (if eexp (signed-exp s (fx+ b 1) tl) 0)))
+          (cond ((not (mantissa-nonzero-p s start b)) (round-scalar v dt))
+                ((or (nonfinite-p v) (= (mod (f64->bits v) 9223372036854775808) 0)) nil)
+                ((= dt 0) (decimal-f32 s start b dot frac x10 v))
+                ((and (= dt -1) (<= (mod (f64->bits v) 9223372036854775808) 4503599627370496))
+                 (let* ((parts (decimal-parts s start b dot frac x10)) (a2 (f64-parts v)))
+                   (if (and (< (dec-cmp parts 18014398509481983 -1076) 0)
+                            (not (= (dec-cmp parts (nth 1 a2) (nth 2 a2)) 0)))
+                     nil v)))
+                (t (round-scalar v dt))))
+        nil)))
+  (def- decimal-parts ((s str) (start i64) (b i64) (dot i64) (frac int) (x10 int)) -> list
+    (let ((st (scan-digits s start b dot 10 2000 (list 0 0 0 nil nil))))
+      (list (nth 0 st) (+ (- (- (nth 2 st) (nth 1 st)) frac) x10) (nth 3 st))))
+  ;; Double rounding can only bite when the binary64 result is an exact binary32
+  ;; midpoint. Compare the literal itself against that midpoint and nudge by
+  ;; one binary64 step toward the literal before narrowing.
+  (def- decimal-f32 ((s str) (start i64) (b i64) (dot i64) (frac int) (x10 int) (v f64)) -> any
+    (let* ((a (f64-parts v)) (r (round-binary (nth 1 a) (nth 2 a) nil 24 -126)))
+      (if (not (nth 3 r)) (round-scalar v 0)
+        (let* ((c (dec-cmp (decimal-parts s start b dot frac x10) (nth 1 a) (nth 2 a)))
+               (u (f64->bits v)) (sign (* (nth 0 a) 9223372036854775808)))
+          (round-scalar (bits->f64 (+ sign (+ (mod u 9223372036854775808) c))) 0)))))
+  (def- float-value ((s str) (dt int)) -> any
+    (let ((word (word-of s dt)) (hex (if (= dt -1) nil (small-hex s dt))) (hv (hex-number s)))
+      (cond (word word) (hex hex) (hv (hex-value hv dt)) (t (decimal-value s dt)))))
+  ;; Integer scalar ranges match cmn_as_parse_scalar_int, including signed bool.
+  (def- scalar-value ((s str) (dt int)) -> any
+    (if (member dt '(0 1 7 8)) (float-value s dt)
+      (let ((v (if (member dt '(3 5)) (c/uint s) (c/sint s))))
+        (cond ((null v) nil)
+              ((and (= dt 2) (or (< v -2147483648) (> v 2147483647))) nil)
+              ((and (= dt 3) (> v 4294967295)) nil)
+              ((and (= dt 9) (or (< v 0) (> v 255))) nil)
+              ((= dt 6) (if (= v 0) 0 1)) (t v)))))
+  (def- ref-value ((s str) (kind str) (ni int) (cur int) (pos int) (opname str)) -> any
+    (cond
+      ((and (member kind '("o" "s")) (equal s "none"))
+       (c/make-peref 'none 0 pos))
+      ((or (< (len s) 3) (not (= (byte s 1) 58))) nil)
+      (t
+       (let* ((colon (text/split-str s ":")) (hand (if (>= (length colon) 2) (c/uint (nth 1 colon)) nil))
+              (typed-ok (if (= (length colon) 2) (not (null hand))
+                          (and (= (length colon) 4) (not (null hand)) (not (null (dtype (nth 2 colon)))) (c/uint (nth 3 colon)) (> (c/uint (nth 3 colon)) 0))))
+              (v (c/uint (sub s 2 (len s)))) (ch (byte s 0)))
+         (cond ((= ch 104) (if typed-ok (c/make-peref (if (equal kind "s") 'state 'handle) hand pos) nil))
+               ((null v) nil)
+               ((= ch 114) (if (< v cur) (c/make-peref 'reg v pos) nil))
+               ((= ch 112) (if (and (< v ni) (or (equal kind "r") (equal kind "o") (and (equal kind "w") (or (equal opname "TBE_BWD_ADAGRAD") (equal opname "TBE_BWD_ADAGRAD_SR"))))) (c/make-peref 'input v pos) nil))
+               (t nil))))))
+  ;; The shipped CSV leaf caps each stride token below 256 bytes.
+  (def- csv ((s str)) -> any
+    (if (>= (len s) 256) nil (csv-loop (text/split-str s ",") nil)))
+  (def- csv-loop ((xs list) (out list)) -> any
+    (if (null xs) (reverse out) (let ((v (c/sint (car xs)))) (if (null v) nil (csv-loop (cdr xs) (cons v out))))))
+  ;; FILL and jagged padding are typed scalars; all optimizer parameters are f64.
+  (def- scalar-dtype ((tm map) (pos int)) -> int
+    (cond ((member (get tm 0) '("FILL" "JAGGED_TO_PADDED")) (dtype (get tm 1)))
+          ((member (get tm 0) '("BMM_EX" "LAYERNORM_FWD" "LAYERNORM_BWD")) 0)
+          (t 1)))
+  (def- parse-fields ((schema list) (tm map) (pos int) (ni int) (cur int) (fs map) (refs list)) -> any
+    (if (null schema)
+      (list fs (reverse refs))
+      (let* ((kind (car schema))
+             (s (get tm pos))
+             (refp (member kind '("r" "o" "w" "s")))
+             (v
+               (cond
+                 (refp (ref-value s kind ni cur pos (get tm 0)))
+                 ((equal kind "d") (dtype s))
+                 ((equal kind "f") (if (member (get tm 0) '("ADAMW_MULTI_STEP" "ADAMW_AMP_MULTI_STEP" "MUON_GNS_MULTI_STEP" "GRAD_NORM_MULTI" "ROWWISE_ADAGRAD_MULTI"))
+(float-value s -1) (scalar-value s (scalar-dtype tm pos))))
+                 ((equal kind "u") (c/uint s))
+                 ((member kind '("i" "n" "b")) (let ((a (c/sint s)))
+                   (if (and a (or (equal kind "i") (and (>= a 0) (or (not (equal kind "b")) (<= a 1))))) a nil)))
+                 ((equal kind "v") (csv s))
+                 ((equal kind "q")
+                  (cond
+                    ((and (>= (len s) 2) (= (byte s 1) 58))
+                     (ref-value s "r" ni cur pos (get tm 0)))
+                    ((and (= pos 11) (equal (get tm 0) "ADAMW_STEP_GUARDED"))
+                     (c/sint s))
+                    (t (float-value s 1))))
+                 ((equal kind "t")
+                  (if (and (>= (len s) 2) (= (byte s 1) 58)) (ref-value s "r" ni cur pos (get tm 0)) (c/uint s)))
+                 ((equal kind "a") (kernel-arg s ni cur pos))
+                 ((equal kind "z") (let ((a (if (and (> (len s) 5) (equal (sub s 0 5) "smem=")) (c/uint (sub s 5 (len s))) nil)))
+                   (if (and a (<= a 4294967295)) a nil)))
+                 (t (if (and (> (len s) 0)
+                             (or (not (and (= pos 1) (member (get tm 0) '("EW_UNARY" "EW_BINARY" "REDUCE_AXIS" "QGEMM" "GEMM_EPI" "QGATHER" "LT_GEMM" "LT_GEMM_ACC"))))
+                                 (< (len s) 24))) s nil)))))
+        (if (null v) (c/fail "ERR_PARSE" (cat "invalid plan field " (str pos)))
+          (parse-fields (cdr schema) tm (+ pos 1) ni cur (put fs pos v)
+                        (if (or refp (and (member kind '("q" "t")) (> (len s) 1) (= (byte s 1) 58)))
+                          (cons v refs) (if (and (equal kind "a") (pairp v) (eq (car v) 'ref)) (cons (cdr v) refs) refs)))))))
+  (def- kernel-arg ((s str) (ni int) (cur int) (pos int)) -> any
+    (let* ((xs (text/split-str s ":"))
+           (dt (if (>= (length xs) 2) (dtype (nth 1 xs)) nil))
+           (rw (if (>= (length xs) 1) (car xs) "")))
+      (cond
+        ((null dt) nil)
+        ((and (equal rw "s") (= (length xs) 3))
+         (let ((v (scalar-value (nth 2 xs) dt)))
+           (if (null v) nil (cons 'scalar (cons dt v)))))
+        ((and (member rw '("r" "w")) (= (length xs) 4))
+         (let ((r (ref-value (cat (nth 2 xs) ":" (nth 3 xs)) "r" ni cur pos "")))
+           (if r (cons 'ref r) nil)))
+        (t nil))))
+  (def- ep-name ((s str)) -> str
+    (if (and (> (len s) 5) (equal (sub s (fx- (len s) 5) (len s)) "_tf32")) (sub s 0 (fx- (len s) 5)) s))
+  ;; rt_plan_is_cgraph_safe parity. Any KERNEL_LAUNCH with checked=1 or any
+  ;; w: argument writes caller-visible memory and must stay eager.
+  (def- kernel-write-p ((tm map) (i int) (k int)) -> bool
+    (cond ((= i k) nil)
+          ((let* ((s (get tm (+ 10 i)))
+                 (xs (if (stringp s) (text/split-str s ":") nil)))
+             (and (>= (length xs) 3) (equal (nth 0 xs) "w")
+                  (member (nth 2 xs) '("p" "h")))) t)
+          (t (kernel-write-p tm (+ i 1) k))))
+  (def- graph-safe-p ((name str) (id int) (tm map) (f map)) -> bool
+    (cond ((and (= id 27) (or (eq (c/peref-kind (get f 1)) 'input) (eq (c/peref-kind (get f 2)) 'input))) nil)
+          ((member id '(23 33 34 35 37 38 39 42)) nil)
+          ((and (= id 31) (not (member (get tm 1) '("fp8" "e4m3" "e4m3fn")))) nil)
+          ((and (= id 49) (member (get tm 1) '("w8a8_dyn" "w8a8_dynamic"))) nil)
+          ((= id 36) (and (not (= (get f 8) 1)) (not (kernel-write-p tm 0 (get f 9)))))
+          ((and (= id 43) (member (ep-name (get tm 1)) '("bgradb" "bgrada")) (eq (c/peref-kind (get f 4)) 'input)) nil)
+          ((and (equal name "TBE_BWD_ADAGRAD_SR")
+                (or (= (get f 16) 1) (and (> (len (get tm 18)) 1) (= (byte (get tm 18) 1) 58)))) nil)
+          (t t)))
+  (def- adamw-input-bad ((f map) (i int) (k int) (width int) (zg bool)) -> any
+    (if (= i k) nil
+      (let* ((base (+ 9 (* i width))) (r0 (get f base)) (r1 (get f (+ base 1))) (r2 (get f (+ base 2)))
+             (r3 (get f (+ base 3))) (r4 (if (= width 5) (get f (+ base 4)) nil)))
+        (or (if (or (eq (c/peref-kind r0) 'input) (eq (c/peref-kind r2) 'input)
+                    (eq (c/peref-kind r3) 'input) (and r4 (eq (c/peref-kind r4) 'input)))
+                (c/fail "ERR_PARSE" "ADAMW_MULTI_STEP plan input as parameter or state refused") nil)
+            (if (and zg (eq (c/peref-kind r1) 'input))
+                (c/fail "ERR_PARSE" "ADAMW_MULTI_STEP plan input grad with ZERO_GRAD refused") nil)
+            (adamw-input-bad f (+ i 1) k width zg)))))
+  (def- muon-rows-bad ((f map) (i int) (k int) (zg bool)) -> any
+    (if (= i k) nil
+      (let* ((base (+ 9 (* i 6))) (rows (get f (+ base 4))) (cols (get f (+ base 5))))
+        (or (if (and zg (eq (c/peref-kind (get f (+ base 1))) 'input))
+                  (c/fail "ERR_PARSE" "MUON_GNS_MULTI_STEP plan input grad with ZERO_GRAD refused") nil)
+            (if (eq (c/peref-kind (get f (+ base 3))) 'input) (c/fail "ERR_PARSE" "MUON model cannot be an input") nil)
+            (if (or (< rows 1) (> rows 1073741824) (< cols 1) (> cols 1073741824))
+              (c/fail "ERR_PARSE" "MUON_GNS rows or cols out of range") nil)
+            (muon-rows-bad f (+ i 1) k zg)))))
+  ;; A hyperparameter is usable when it is finite in binary64 and stays
+  ;; finite after narrowing to binary32, and positive there when C asks for
+  ;; that. Epsilon underflow and a learning rate just above the binary32
+  ;; maximum, which still narrows to that maximum, come out right this way.
+  (def- f32-ok ((v f64) (pos bool)) -> bool
+    (let ((bits (f64-f32-bits v)))
+      (and (not (nonfinite-p v)) (< (mod bits 2147483648) 2139095040)
+           (or (not pos) (and (< bits 2147483648) (> bits 0))))))
+  (def- finite-fields ((f map) (positions list)) -> bool
+    (if (null positions) t
+      (and (not (nonfinite-p (get f (car positions)))) (finite-fields f (cdr positions)))))
+  ;; A literal inverse scale must narrow to a positive finite binary32. A
+  ;; reference carries its value at run time, so only its form is checked here.
+  (def- inv-ok ((f map) (tm map) (pos int)) -> bool
+    (let ((s (get tm pos)))
+      (or (null s) (and (> (len s) 1) (= (byte s 1) 58)) (f32-ok (get f pos) t))))
+  ;; Static-step bias terms, exactly as C prepares them: sequential products,
+  ;; then the step size lr / (1 - beta1^step). The second term is the square
+  ;; root of a value in (0, 1], so checking that value is enough.
+  (def- bias-loop ((b1 f64) (b2 f64) (n int) (x f64) (y f64)) -> list
+    (if (or (= n 0) (and (f64= x 0.0) (f64= y 0.0))) (list x y)
+      (bias-loop b1 b2 (- n 1) (f64* x b1) (f64* y b2))))
+  (def- adam-bias-ok ((f map) (tm map)) -> bool
+    (cond ((and (> (len (get tm 11)) 1) (= (byte (get tm 11) 1) 58)) t)
+          ((or (< (get f 11) 1) (> (get f 11) 10000000)
+               (f64< (get f 7) 0.0) (not (f64< (get f 7) 1.0))
+               (f64< (get f 8) 0.0) (not (f64< (get f 8) 1.0))) nil)
+          (t (let ((a (bias-loop (get f 7) (get f 8) (get f 11) 1.0 1.0)))
+        (and (f64< (nth 1 a) 1.0)
+             (f32-ok (f64/ (get f 6) (f64- 1.0 (nth 0 a))) nil))))))
+  ;; Dynamic multi-table modes and state requirements follow the C create path.
+  (def- multi-parse-check ((id int) (f map) (tm map)) -> any
+    (cond
+      ((and (member id '(50 51 52)) (not (eq (c/peref-kind (get f 1)) 'state))) (c/fail "ERR_PARSE" "CUDA optimizer state must be resident"))
+      ((and (= id 57) (not (member (c/peref-kind (get f 1)) '(state none)))) (c/fail "ERR_PARSE" "CUDA MUON state must be resident or none"))
+      ((and (= id 56) (or (eq (c/peref-kind (get f 1)) 'input) (and (> (get f 5) 0) (eq (c/peref-kind (get f 1)) 'none)))) (c/fail "ERR_PARSE" "rowwise flags require state"))
+      ((member id '(54 55)) (bag-modes tm f 0 (get f 1)))
+      (t nil)))
+  ;; Every table has a checked mode and a padding index of -1 or more.
+  ;; The other three dimensions are nonnegative by their schema.
+  (def- bag-modes ((tm map) (f map) (i int) (k int)) -> any
+    (cond
+      ((= i k) nil)
+      ((not (member (get tm (+ 2 (* i 10))) '("sum" "mean")))
+       (c/fail "ERR_PARSE" "invalid embedding mode"))
+      ((< (get f (+ 10 (* i 10))) -1) (c/fail "ERR_PARSE" "invalid embedding padding index"))
+      (t (bag-modes tm f (+ i 1) k))))
+  ;; Chain steps have a bounded opcode, with optional f32 scalar tails.
+  (def- chain-check ((tm map) (i int) (k int)) -> any
+    (if (= i k) nil
+      (let* ((parts (text/split-str (get tm (+ 3 i)) ":")) (name (car parts)))
+        (if (or (and (= (length parts) 1) (member name '("neg" "abs" "relu" "silu" "gelu" "tanh" "sigmoid" "exp" "log" "sqrt" "rsqrt" "sin" "cos")))
+                (and (= (length parts) 2) (member name '("adds" "subs" "rsubs" "muls" "divs" "rdivs" "mins" "maxs" "pows")) (scalar-value (nth 1 parts) 0)))
+          (chain-check tm (+ i 1) k) (c/fail "ERR_PARSE" "invalid EW_CHAIN step")))))
+  (def- check-special ((name str) (id int) (f map) (tm map)) -> any
+    (cond
+      ((multi-parse-check id f tm) (multi-parse-check id f tm))
+      ((and (member id '(48 50 51 57))
+        (not (finite-fields f (if (= id 48) '(3 4) '(2 3 4 5 6)))))
+       (c/fail "ERR_PARSE" "nonfinite optimizer hyperparameters"))
+      ((and (= id 47) (or (f64< (get f 7) 0.0) (f64< (get f 8) 0.0)
+            (not (f32-ok (get f 7) nil)) (not (f32-ok (get f 8) nil))
+            (not (f32-ok (get f 9) t)) (not (inv-ok f tm 10))))
+       (c/fail "ERR_PARSE" "invalid ROWWISE_ADAGRAD_GUARDED hyperparameters"))
+      ((and (= id 48) (or (f64< (get f 3) 0.0) (not (f64< (get f 3) 1.0)) (f64< (get f 4) 0.0) (not (f64< (get f 4) 1.0))))
+       (c/fail "ERR_PARSE" "invalid guard betas"))
+      ((and (= id 27) (not (= (get f 15) 1))) (c/fail "ERR_PARSE" "TBE backward requires unique rows"))
+      ((and (= id 35) (chain-check tm 0 (get f 2))) (chain-check tm 0 (get f 2)))
+      ((and (= id 11) (or (not (member (get f (if (null (get f 9)) 7 9)) '(0 7 8)))
+        (> (* (get f 3) (get f 4) (get f 6)) 9223372036854775807)
+        (> (* (get f 3) (get f 5) (get f 6)) 9223372036854775807)
+        (> (* (get f 3) (get f 4) (get f 5) (c/dtype-size (get f (if (null (get f 9)) 7 9)))) 68719476736)
+        (and (= (map-len tm) 9) (nonfinite-p (get f 8)))
+        (and (= (map-len tm) 11) (nonfinite-p (get f 10)))))
+       (c/fail "ERR_PARSE" "invalid BMM_EX size"))
+      ((and (= id 43) (let ((base (if (or (equal name "LT_GEMM_ACC") (equal (ep-name (get tm 1)) "drelu_bgrad")) 6 5)))
+        (or (table-limits (list (list base 1 2147483647) (list (+ base 1) 1 2147483647) (list (+ base 2) 1 2147483647)) f)
+          (and (equal name "LT_GEMM_ACC") (eq (c/peref-kind (get f 5)) 'none)))))
+       (c/fail "ERR_PARSE" "invalid LT_GEMM dimensions or accumulator"))
+      ((and (member id '(50 51)) (eq (c/peref-kind (get f 1)) 'input))
+       (c/fail "ERR_PARSE" "ADAMW_MULTI_STEP plan input as state refused"))
+      ((and (member id '(50 51)) (eq (c/peref-kind (get f 1)) 'none))
+       (c/fail "ERR_PARSE" "ADAMW_MULTI_STEP state none refused"))
+      ((and (= id 57) (eq (c/peref-kind (get f 1)) 'none)
+            (or (= (mod (get f 7) 2) 1) (= (mod (/ (get f 7) 32) 2) 1)))
+       (c/fail "ERR_PARSE" "MUON_GNS_MULTI_STEP state none refused"))
+      ((and (= id 57) (muon-rows-bad f 0 (get f 8) (= (mod (/ (get f 7) 8) 2) 1)))
+       (muon-rows-bad f 0 (get f 8) (= (mod (/ (get f 7) 8) 2) 1)))
+      ((and (member id '(50 51)) (adamw-input-bad f 0 (get f 8) (if (= id 51) 5 4) (= (mod (/ (get f 7) 8) 2) 1)))
+       (adamw-input-bad f 0 (get f 8) (if (= id 51) 5 4) (= (mod (/ (get f 7) 8) 2) 1)))
+      ((and (= id 5) (not (equal (get tm 1) "where"))) (c/fail "ERR_PARSE" "EW_TERNARY expects where"))
+      ((and (= id 40) (get tm 3) (not (member (get tm 3) '("UNINIT" "ZERO_ONCE")))) (c/fail "ERR_PARSE" "bad ALLOC initialization mode"))
+      ((and (= id 40) (> (* (get f 2) (c/dtype-size (get f 1))) 68719476736)) (c/fail "ERR_PARSE" "plan allocation exceeds 64 GiB"))
+      ((and (= id 7) (or (not (= (length (get f 4)) (get f 2))) (not (= (length (get f 5)) (get f 2)))
+        (not (= (length (get f 8)) (get f 2))))) (c/fail "ERR_PARSE" "bad COPY_STRIDED rank"))
+      ((and (= id 41) (or (> (get f 4) (get f 3))
+        (not (eq (c/peref-kind (get f 5)) 'reg))
+        (equal (get tm 1) (get tm 5)))) (c/fail "ERR_PARSE" "invalid TOPK_F32 sizes or index output"))
+      ((and (member id '(50 51)) (or (> (get f 7) 111) (= (mod (/ (get f 7) 16) 2) 1)
+                 (and (= (mod (/ (get f 7) 2) 2) 1) (= (mod (get f 7) 2) 0))))
+       (c/fail "ERR_PARSE" "invalid optimizer flags"))
+      ((and (= id 57) (or (> (get f 7) 255) (= (mod (/ (get f 7) 2) 2) 1)
+                 (= (mod (/ (get f 7) 16) 2) 1))) (c/fail "ERR_PARSE" "invalid MUON flags"))
+      ((and (= id 56) (> (get f 5) 3)) (c/fail "ERR_PARSE" "invalid rowwise flags"))
+      ((and (= id 43) (not (member (ep-name (get tm 1)) '("none" "relu" "bias" "relu_bias" "gelu" "gelu_bias" "silu" "silu_bias" "bgradb" "bgrada" "drelu_bgrad"))))
+       (c/fail "ERR_PARSE" "bad LT_GEMM epilogue"))
+      ((and (= id 43) (member (ep-name (get tm 1)) '("bgradb" "bgrada" "drelu_bgrad"))
+            (eq (c/peref-kind (get f 4)) 'input))
+       (c/fail "ERR_PARSE" "LT_GEMM writes a plan input"))
+      ((and (= id 32) (not (member (get tm 1) '("none" "relu" "gelu" "silu" "sigmoid" "gelu_erf" "gelu_tanh" "relu_bwd"))))
+       (c/fail "ERR_PARSE" "bad GEMM_EPI activation"))
+      ((and (= id 43) (member (ep-name (get tm 1)) '("bias" "relu_bias" "gelu_bias" "silu_bias" "bgradb" "bgrada" "drelu_bgrad"))
+            (eq (c/peref-kind (get f 4)) 'none))
+       (c/fail "ERR_PARSE" "LT_GEMM epilogue and bias disagree"))
+      ((and (= id 43) (member (ep-name (get tm 1)) '("none" "relu" "gelu" "silu"))
+            (not (eq (c/peref-kind (get f 4)) 'none)))
+       (c/fail "ERR_PARSE" "LT_GEMM epilogue and bias disagree"))
+      ((and (= id 43)
+            (let* ((is-acc (equal name "LT_GEMM_ACC"))
+                   (is-dr (member (ep-name (get tm 1)) '("drelu_bgrad")))
+                   (base (if (or is-acc is-dr) 11 10))
+                   (nt (map-len tm)))
+              (and (= nt (+ base 1)) (not (member (get f (- nt 1)) '(0 7 8))))))
+       (c/fail "ERR_PARSE" "bad LT_GEMM output dtype"))
+      ((and (= id 43) (equal name "LT_GEMM_ACC") (member (ep-name (get tm 1)) '("bgradb" "bgrada" "drelu_bgrad")))
+       (c/fail "ERR_PARSE" "LT_GEMM_ACC takes no gradient epilogue"))
+      ((and (= id 28) (not (member (get tm 10) '("fp8" "e4m3" "e4m3fn" "4" "8")))) (c/fail "ERR_PARSE" "bad TBE quantization mode"))
+      ((and (= id 49) (not (member (get tm 1) '("w8a16" "w8a8" "w8a8_static" "w8a8_dyn" "w8a8_dynamic"))))
+       (c/fail "ERR_PARSE" "bad QUANT_MATMUL mode"))
+      ((and (= id 52) (or (f64< (get f 2) 0.0) (not (f32-ok (get f 2) nil))))
+       (c/fail "ERR_PARSE" "GRAD_NORM_MULTI max_norm negative"))
+      ((and (= id 56) (or (f64< (get f 2) 0.0) (f64< (get f 4) 0.0)
+            (not (f32-ok (get f 2) nil)) (not (f32-ok (get f 3) t)) (not (f32-ok (get f 4) nil))))
+       (c/fail "ERR_PARSE" "invalid ROWWISE_ADAGRAD_MULTI hyperparameters"))
+      ((and (= id 57) (or (f64< (get f 2) 0.0) (f64< (get f 3) 0.0) (not (f64< (get f 3) 1.0)) (f64< (get f 4) 1.0) (f64< 12.0 (get f 4)) (not (f64= (get f 4) (f64-floor (get f 4))))
+        (f64< (get f 5) 1e-37) (f64< 1e38 (get f 5)) (f64< 1e38 (get f 2)) (f64< (get f 6) 0.0) (f64< 1e38 (get f 6))))
+       (c/fail "ERR_PARSE" "invalid MUON hyperparameters"))
+      ((and (member id '(50 51)) (or (f64< (get f 2) 0.0) (f64< (get f 3) 0.0) (not (f64< (get f 3) 1.0))
+            (f64< (get f 4) 0.0) (not (f64< (get f 4) 1.0)) (f64< (get f 5) 0.0) (f64< (get f 6) 0.0)))
+       (c/fail "ERR_PARSE" "invalid optimizer hyperparameters"))
+      ((and (= id 46) (or (and (not (and (> (len (get tm 11)) 1) (= (byte (get tm 11) 1) 58))) (or (< (get f 11) 1) (> (get f 11) 10000000)))
+            (f64< (get f 6) 0.0) (f64< (get f 7) 0.0) (not (f64< (get f 7) 1.0))
+            (f64< (get f 8) 0.0) (not (f64< (get f 8) 1.0)) (f64< (get f 10) 0.0)
+            (not (finite-fields f '(6 7 8 9 10)))
+            (not (f32-ok (get f 6) nil)) (not (f32-ok (get f 9) t)) (not (f32-ok (get f 10) nil))
+            (not (f32-ok (f64- 1.0 (f64* (get f 6) (get f 10))) nil))
+            (not (inv-ok f tm 12)) (not (adam-bias-ok f tm))))
+       (c/fail "ERR_PARSE" "invalid ADAMW_STEP_GUARDED hyperparameters"))
+      (t nil)))
+  (def compile-op ((line str) (ni int) (cur int)) -> any
+    (let* ((xs (c/tokens line)) (tm (c/indexed xs)) (name (or (get tm 0) ""))
+           (spec (table-row name (operand-table))))
+      (cond ((null spec) (c/fail "ERR_PARSE" "unknown CUDA plan opcode"))
+            ((or (< (length xs) 2) (> (length xs) 4112)) (c/fail "ERR_PARSE" "wrong plan opcode arity"))
+            ((equal (nth 2 spec) "cpu") (c/fail "ERR_PARSE" "CPU-only opcode in CUDA plan"))
+            (t (let* ((id (nth 1 spec)) (schema (if (equal (nth 2 spec) "dynamic") (expanded name id tm (length xs)) (c/tokens (nth 2 spec))))
+                      (fields (if (and schema (= (length schema) (- (length xs) 1))) (parse-fields schema tm 1 ni cur (map) nil)
+                                (c/fail "ERR_PARSE" "wrong plan opcode arity"))))
+                 (if (c/err-p fields) fields
+                   (let ((bad (or (table-limits (nth 5 spec) (car fields)) (check-special name id (car fields) tm))))
+                     (if bad bad
+                       (c/ok (c/make-peop id name tm (nth 1 fields) (car fields)
+                         (graph-safe-p name id tm (car fields))
+                         (not (member id '(23 35 36 50 51 52 53 54 55 56 57)))))))))))))
+  (def- last-refs ((refs list) (cur int) (last map)) -> map
+    (if (null refs) last
+      (let ((r (car refs))) (last-refs (cdr refs) cur (if (eq (c/peref-kind r) 'reg) (put last (c/peref-index r) cur) last)))))
+  (def- compile-ops ((xs list) (ni int) (cur int) (ops map) (last map) (mods map) (graph bool) (patch bool)) -> any
+    (if (null xs) (list ops last mods graph patch)
+      (let ((r (compile-op (car xs) ni cur)))
+        (if (c/err-p r) r
+          (let* ((op (cdr r)) (key (c/pe-module-key (c/peop-id op))))
+            (compile-ops (cdr xs) ni (+ cur 1) (put ops cur op)
+              (last-refs (c/peop-refs op) cur (put last cur cur))
+              (if key (put mods key t) mods) (and graph (c/peop-graph op)) (and patch (c/peop-patch op))))))))
+  ;; Header refusals keep the shipped codes: a bad register is a parse
+  ;; error, while a duplicate or out-of-range one is an invalid argument.
+  (def- outputs ((xs list) (n int) (seen map) (out list)) -> any
+    (if (null xs) (reverse out)
+      (let ((v (c/uint (car xs))))
+        (cond ((or (null v) (>= v 16384)) (c/fail "ERR_PARSE" "bad output reg"))
+              ((get seen v) (c/fail "ERR_INVALID_ARG" "duplicate output reg"))
+              ((>= v n) (c/fail "ERR_INVALID_ARG" "output reg out of range"))
+              (t (outputs (cdr xs) n (put seen v t) (cons v out)))))))
+  (def- expiries ((i int) (n int) (last map) (kept map) (buckets map)) -> map
+    (if (= i n) buckets
+      (let ((at (get last i)))
+        (expiries (+ i 1) n last kept (if (get kept i) buckets (put buckets at (cons i (get buckets at))))))))
+  ;; A VIEW aliases its source, so the source has to live at least as long as
+  ;; the view. Walking backwards carries that through chains in one pass. The
+  ;; source of an output view counts as kept too, because the caller still
+  ;; reads through it after the plan returns.
+  (def- view-liveness ((ops map) (i int) (n int) (last map) (kept map)) -> list
+    (if (< i 0) (list last kept)
+      (let* ((op (get ops i)) (r (get (c/peop-fields op) 1)))
+        (if (and (= (c/peop-id op) 53) (eq (c/peref-kind r) 'reg))
+          (let* ((sr (c/peref-index r)) (need (if (get kept i) (- n 1) (get last i))))
+            (view-liveness ops (- i 1) n
+              (if (> need (get last sr)) (put last sr need) last)
+              (if (get kept i) (put kept sr t) kept)))
+          (view-liveness ops (- i 1) n last kept)))))
+  (def compile-plan ((raw str)) -> any
+    (let ((ls (if (or (= (len raw) 0) (> (len raw) 268435456)) (c/fail "ERR_PARSE" "bad plan text length") (c/lines raw))))
+      (cond
+        ((c/err-p ls) ls)
+        ((< (length ls) 3) (c/fail "ERR_PARSE" "missing plan headers"))
+        (t
+         (let* ((a (c/tokens (nth 0 ls))) (b (c/tokens (nth 1 ls))) (d (c/tokens (nth 2 ls)))
+                (ni (c/uint (nth 1 a))) (no (c/uint (nth 1 b))) (n (c/uint (nth 1 d))))
+           (if (or (not (equal (car a) "INPUTS")) (not (= (length a) 2)) (null ni) (> ni 4096)
+                   (not (equal (car b) "OUTPUTS")) (null no) (> no 4096) (not (= (length b) (+ no 2)))
+                   (not (equal (car d) "NOPS")) (not (= (length d) 2)) (null n) (> n 16384)
+                   (not (= (length ls) (+ n 3)))) (c/fail "ERR_PARSE" "malformed plan header")
+             (let ((outs (outputs (c/drop b 2) n (map) nil)) (ops (compile-ops (c/drop ls 3) ni 0 (map) (map) (map) t t)))
+               (cond ((c/err-p outs) outs) ((c/err-p ops) ops)
+                     ((zero-output-p outs (zero-regs (nth 0 ops) 0 n (map)))
+                      (c/fail "ERR_INVALID_ARG" "plan ALLOC ZERO_ONCE cannot be a plan output"))
+                     (t (let ((live (view-liveness (nth 0 ops) (- n 1) n (nth 1 ops) (output-set outs (map)))))
+                          (c/ok (c/make-peplan ni outs (nth 0 ops) n (nth 0 live)
+                            (expiries 0 n (nth 0 live) (nth 1 live) (map))
+                            (nth 3 ops) (nth 4 ops) (nth 2 ops)))))))))))))
+  ;; Track persistent scratch aliases transitively in one forward pass.
+  (def- zero-regs ((ops map) (i int) (n int) (m map)) -> map
+    (if (= i n) m
+      (let* ((op (get ops i)) (r (get (c/peop-fields op) 1))
+             (zero (or (and (= (c/peop-id op) 40) (equal (get (c/peop-tokens op) 3) "ZERO_ONCE"))
+                       (and (= (c/peop-id op) 53) (eq (c/peref-kind r) 'reg) (get m (c/peref-index r))))))
+        (zero-regs ops (+ i 1) n (if zero (put m i t) m)))))
+  (def- zero-output-p ((outs list) (zero map)) -> bool
+    (and outs (or (get zero (car outs)) (zero-output-p (cdr outs) zero))))
+  ;; Synthetic registers carry metadata only, so no driver resources are
+  ;; acquired. Preflight and fresh-output planning share this one walk; they
+  ;; differ only in what they keep from it.
+  (def preflight ((p c/PePlan) (inputs list) (slots map)) -> any
+    (let ((r (meta-loop p (c/indexed inputs) slots 0 (map)))) (if (c/err-p r) r nil)))
+  (def fresh-outputs ((p c/PePlan) (inputs list) (slots map)) -> any
+    (let ((r (meta-loop p (c/indexed inputs) slots 0 (map))))
+      (if (c/err-p r) r (c/ok (output-loop (c/peplan-outputs p) r nil)))))
+  (def- meta-loop ((p c/PePlan) (inputs map) (slots map) (i int) (regs map)) -> any
+    (if (= i (c/peplan-count p)) regs
+      (let* ((op (get (c/peplan-ops p) i)) (r (resolve-op op inputs regs slots))
+             (bad (if (c/err-p r) r (validate-operands op (cdr r)))))
+        (if bad bad
+          (let* ((meta (output-meta op (cdr r))) (dt (nth 0 meta)) (n (nth 1 meta))
+                 (view (= (c/peop-id op) 53)) (base (if view (get (cdr r) 1) nil))
+                 (addr (if view (+ (c/peslot-addr base) (* (get (c/peop-fields op) 3) (c/dtype-size dt)))
+                         (+ 256 (* i 68719476992))))
+                 ;; Only VIEW outputs are read-only, as in the shipped executor.
+                 ;; ALLOC and other registers stay writable, and every write
+                 ;; through a read-only operand fails validation.
+                 (a (c/make-peslot (+ i 1) addr dt n (* n (c/dtype-size dt)) view nil nil t (nth 2 meta))))
+            (or (c/slot-check a) (meta-loop p inputs slots (+ i 1) (put regs i a))))))))
+  (def- output-loop ((xs list) (regs map) (out list)) -> list
+    (if (null xs) (reverse out) (output-loop (cdr xs) regs (cons (get regs (car xs)) out))))
+  ;; This block is the only write-role definition: resident writes, in-place
+  ;; mutation, and read-only validation all consult write-p, so no verb can
+  ;; write through a read-only operand while escaping the check.
+  (def- write-p ((op c/PeOp) (pos int)) -> any
+    (let* ((id (c/peop-id op)) (row (table-row (c/peop-name op) (operand-table))) (rule (nth 3 row)))
+      (cond
+        ((null rule) nil)
+        ((eq rule 'kernel) (equal (car (text/split-str (get (c/peop-tokens op) pos) ":")) "w"))
+        ((eq rule 'lt) (and (= pos 4) (member (ep-name (get (c/peop-tokens op) 1)) '("drelu_bgrad" "bgradb" "bgrada"))))
+        ((eq rule 'multi)
+         (or (= pos 1) (and (>= pos 9)
+           (or (= (mod (/ (get (c/peop-fields op) 7) 8) 2) 1)
+               (not (= (mod (- pos 9) (cond ((= id 57) 6) ((= id 51) 5) (t 4))) 1))))))
+        ((eq rule 'bag) (and (>= pos 2) (= (mod (- pos 2) 10) 5)))
+        ((eq rule 'rowwise) (or (= pos 1) (and (>= pos 7) (member (mod (- pos 7) 5) '(0 2)))))
+        (t (member pos rule)))))
+  ;; Return resident writes, including mutable lanes of multi-tensor operations.
+  (def written-residents ((p c/PePlan)) -> map (written-ops p 0 (map)))
+  (def- written-ops ((p c/PePlan) (i int) (m map)) -> map
+    (if (= i (c/peplan-count p)) m
+      (let ((op (get (c/peplan-ops p) i)))
+        (written-ops p (+ i 1) (written-refs op (c/peop-refs op) m)))))
+  (def- written-refs ((op c/PeOp) (refs list) (m map)) -> map
+    (if (null refs)
+      m
+      (let* ((r (car refs)) (w (write-p op (c/peref-position r))))
+        (written-refs op (cdr refs) (if (and w (member (c/peref-kind r) '(handle state))) (put m (c/peref-index r) t) m)))))
+  ;; True iff this op writes caller-visible storage, following the shipped
+  ;; rule exactly. An absent operand writes nothing, and a rowwise multi
+  ;; state does not count, because only its tables decide the question.
+  (def op-mutates-ext ((op c/PeOp)) -> bool (op-mutates-refs op (c/peop-refs op)))
+  (def- op-mutates-refs ((op c/PeOp) (refs list)) -> bool
+    (if (null refs) nil
+      (let* ((r (car refs)) (w (write-p op (c/peref-position r))))
+        (or (and w (not (member (c/peref-kind r) '(reg none)))
+                 (not (and (= (c/peop-id op) 56) (= (c/peref-position r) 1))))
+            (op-mutates-refs op (cdr refs))))))
+  ;; Every write operand of every verb is checked against read-only storage.
+  (def- write-readonly-check ((op c/PeOp) (args map) (refs list)) -> any
+    (if (null refs) nil
+      (let* ((r (car refs)) (a (get args (c/peref-position r))))
+        (or (and a (write-p op (c/peref-position r)) (not (eq (c/peref-kind r) 'state)) (c/peslot-readonly a)
+                  (c/fail "ERR_INVALID_ARG" "readonly in-place plan operand"))
+            (write-readonly-check op args (cdr refs))))))
+  (def- output-set ((xs list) (m map)) -> map
+    (if (null xs) m (output-set (cdr xs) (put m (car xs) t))))
+  (def resident-handles ((p c/PePlan)) -> map (resident-ops p 0 (map)))
+  (def- resident-ops ((p c/PePlan) (i int) (m map)) -> map
+    (if (= i (c/peplan-count p)) m
+      (resident-ops p (+ i 1) (resident-refs (c/peop-refs (get (c/peplan-ops p) i)) m))))
+  (def- resident-refs ((refs list) (m map)) -> map
+    (if (null refs) m
+      (let* ((r (car refs)) (kind (c/peref-kind r)) (h (c/peref-index r)))
+        (resident-refs (cdr refs) (if (member kind '(handle state))
+          (put m h (cons kind (get m h))) m)))))
+  (def resolve-op ((op c/PeOp) (inputs map) (regs map) (slots map)) -> any
+    (resolve-refs (c/peop-refs op) inputs regs slots (map)))
+  (def- resolve-refs ((refs list) (ins map) (regs map) (slots map) (out map)) -> any
+    (if (null refs) (c/ok out)
+      (let* ((r (car refs)) (kind (c/peref-kind r)) (idx (c/peref-index r))
+             (a (cond ((eq kind 'none) nil) ((eq kind 'input) (get ins idx))
+                      ((eq kind 'reg) (get regs idx)) (t (get slots idx)))))
+        (cond ((and (not (eq kind 'none)) (null a)) (c/fail "ERR_STALE_HANDLE" "stale plan reference"))
+              ((and a (c/slot-check a)) (c/slot-check a))
+              ((and a (peslot-state-p a kind)) (c/fail "ERR_INVALID_ARG" "optimizer state used as tensor"))
+              (t (resolve-refs (cdr refs) ins regs slots (put out (c/peref-position r) a)))))))
+  (def- peslot-state-p ((a c/PeSlot) (kind sym)) -> bool (and (c/peslot-state a) (not (eq kind 'state))))
+  ;; plan-run preflight checks every operand before module loading or execution.
+  ;; prepare repeats these checks against the actual driver-allocated registers.
+  (def validate-operands ((op c/PeOp) (args map)) -> any
+    (let ((id (c/peop-id op)) (f (c/peop-fields op)))
+      (or (write-readonly-check op args (c/peop-refs op))
+        (cond
+        ((member id '(3 4)) (or (ew-mode-check op) (elementwise-check (c/map-values args))))
+        ((= id 5) (or (ew-mode-check op) (where-check args)))
+        ((member id '(8 12 13 14 31 32 42 49)) (tensor-shape-check op args))
+        ((member id '(15 16)) (bag-check op args))
+        ((member id '(17 18)) (rowwise-check op args))
+        ((member id '(19 20)) (jagged-check op args))
+        ((member id '(24 25)) (hstu-check op args))
+        ((member id '(26 28)) (tbe-check op args))
+        ((= id 27) (tbe-bwd-check op args))
+        ((member id '(29 30)) (interact-check op args))
+        ((member id '(33 34)) (layernorm-check op args))
+        ((= id 43) (lt-check op args))
+        ((member id '(50 51 52 54 55 56 57)) (multi-check op args))
+        ((= id 36) (kernel-check op args))
+        ((= id 7) (strided-check op args))
+        ((= id 53) (let* ((a (get args 1)) (dt (get f 2)) (off (get f 3)) (n (get f 4)) (es (c/dtype-size dt)))
+                     (if (or (not (= dt (c/peslot-dtype a))) (> (* (+ off n) es) (c/peslot-nbytes a)))
+                       (c/fail "ERR_INVALID_ARG" "VIEW outside source range") nil)))
+        ((member id '(9 10 11)) (gemm-check op args))
+        ((= id 41) (let ((x (get args 1)) (ix (get args 5)))
+                     (cond ((not (= (c/peslot-dtype x) 0)) (c/fail "BAD_DTYPE" "TOPK_F32 expects f32"))
+                           ((or (< (c/peslot-numel x) (* (get f 2) (get f 3)))
+                                (< (c/peslot-numel ix) (* (get f 2) (get f 4)))
+                                (not (= (c/peslot-dtype ix) 4))) (c/fail "SHAPE_MISMATCH" "TOPK_F32 input or indices shape"))
+                           ((c/overlaps-p x ix) (c/fail "ERR_INVALID_ARG" "TOPK_F32 alias or readonly indices")) (t nil))))
+        ((= id 22) (if (and (= (c/peslot-dtype (get args 1)) 0) (= (c/peslot-dtype (get args 2)) 0)) nil
+                     (c/fail "ERR_INVALID_ARG" "CUDA bucketize requires f32 input and boundaries")))
+        ((member id '(21 23)) (if (and (= (c/peslot-dtype (get args 1)) 4)
+                                      (or (= id 23) (and (= (get f 4) 1) (<= (* (get f 2) (get f 3)) (c/peslot-numel (get args 1))))))
+                                nil (c/fail "ERR_INVALID_ARG" "CUDA sort requires i64 input and inner=1")))
+        (t nil)))))
+  ;; CUDA strided copies require unit inner strides and in-bounds signed spans.
+  (def- stride-span ((shape list) (strides list) (lo int) (hi int)) -> list
+    (if (null shape) (list lo hi)
+      (let ((d (* (- (car shape) 1) (car strides))))
+        (stride-span (cdr shape) (cdr strides) (+ lo (if (< d 0) d 0)) (+ hi (if (> d 0) d 0))))))
+  (def- shape-product ((xs list) (n int)) -> int
+    (cond
+      ((null xs) n)
+      ((< (car xs) 0) -1)
+      (t (shape-product (cdr xs) (* n (car xs))))))
+  (def- strided-check ((op c/PeOp) (args map)) -> any
+    (let* ((f (c/peop-fields op)) (a (get args 1)) (shape (get f 4)) (is (get f 5)) (os (get f 8))
+           (n (shape-product shape 1)) (in (stride-span shape is (get f 3) (get f 3)))
+           (out (stride-span shape os (get f 7) (get f 7))))
+      (if (or (not (member (c/peslot-dtype a) '(0 7 8)))
+              (not (= (nth (- (get f 2) 1) is) 1)) (not (= (nth (- (get f 2) 1) os) 1))
+              (< n 0) (> n 9223372036854775807) (< (get f 6) 0)
+              (> (* (get f 6) (c/dtype-size (c/peslot-dtype a))) 68719476736)
+              (and (> n 0) (or (< (nth 0 in) 0) (>= (nth 1 in) (c/peslot-numel a))
+                                 (< (nth 0 out) 0) (>= (nth 1 out) (get f 6)))))
+        (c/fail "ERR_INVALID_ARG" "bad CUDA COPY_STRIDED source, shape or strides") nil)))
+  ;; Writable kernel inputs are legal, but their dtype and mutability still matter.
+  (def- kernel-check ((op c/PeOp) (args map)) -> any
+    (map-fold (lambda ((bad any) (pos any) (a any)) -> any
+      (let ((spec (text/split-str (get (c/peop-tokens op) pos) ":")))
+        (or bad (if (or (not (= (dtype (nth 1 spec)) (c/peslot-dtype a)))
+                       (and (equal (car spec) "w") (c/peslot-readonly a)))
+                    (c/fail "ERR_INVALID_ARG" "kernel argument dtype or writable mismatch") nil)))) nil args))
+  (def- where-check ((args map)) -> any
+    (let ((mask (get args 2)) (a (get args 3)) (b (get args 4)))
+      (if (and (= (c/peslot-dtype mask) 6)
+               (or (c/peslot-dyn mask) (c/peslot-dyn a) (c/peslot-dyn b)
+                   (and (= (c/peslot-numel mask) (c/peslot-numel a)) (= (c/peslot-numel a) (c/peslot-numel b))))
+               (= (c/peslot-dtype a) (c/peslot-dtype b))) nil
+        (c/fail "SHAPE_MISMATCH" "where needs bool mask and matching value tensors"))))
+  (def- tensor-shape-check ((op c/PeOp) (args map)) -> any
+    (let* ((id (c/peop-id op))
+           (f (c/peop-fields op))
+           (a
+             (get args
+               (cond
+                 ((member id '(12 31 32 42 49)) 2)
+                 ((= id 14) 3)
+                 (t 1))))
+           (b
+             (get args
+               (cond
+                 ((member id '(31 32 42 49)) 3)
+                 ((= id 14) 4)
+                 (t 2)))))
+      (cond
+        ((= id 8) (if (and (= (c/peslot-dtype a) (c/peslot-dtype b))
+                   (enough a nil (* (get f 3) (get f 4))) (enough b nil (* (get f 3) (get f 5)))) nil
+                   (c/fail "SHAPE_MISMATCH" "CONCAT2 shape mismatch")))
+        ((= id 12) (if (and (member (get (c/peop-tokens op) 1) '("sum" "max" "min" "mean" "prod"))
+                    (enough a nil (* (get f 3) (get f 4) (get f 5)))) nil (c/fail "SHAPE_MISMATCH" "reduction mode or shape mismatch")))
+        ((= id 13) (if (and (index-slot b 0) (enough a nil (* (get f 3) (get f 4)))) nil
+                     (c/fail "SHAPE_MISMATCH" "GATHER shape mismatch")))
+        ((= id 14) (if (and (index-slot a 0) (enough b 0 (* (c/peslot-numel a) (get f 2)))) nil
+                     (c/fail "SHAPE_MISMATCH" "SCATTER_ADD shape mismatch")))
+        ((= id 32) (if (and (enough a 0 (* (get f 6) (get f 8))) (enough b 0 (* (get f 7) (get f 8)))) nil
+                     (c/fail "SHAPE_MISMATCH" "GEMM_EPI shape mismatch")))
+        ((= id 49) (if (and (enough a nil (* (get f 7) (get f 9))) (enough b 9 (* (get f 8) (get f 9)))
+                           (enough (get args 4) 0 (get f 8))) nil (c/fail "SHAPE_MISMATCH" "QUANT_MATMUL shape mismatch")))
+        (t nil))))
+  (def- elementwise-check ((xs list)) -> any
+    (if (or (null xs) (null (cdr xs))) nil
+      (let ((a (car xs)) (b (car (cdr xs))))
+        (if (or (not (= (c/peslot-dtype a) (c/peslot-dtype b)))
+                (and (not (c/peslot-dyn a)) (not (c/peslot-dyn b))
+                     (not (= (c/peslot-numel a) (c/peslot-numel b)))))
+          (c/fail "SHAPE_MISMATCH" "elementwise operand mismatch") (elementwise-check (cdr xs))))))
+  (def- gemm-check ((op c/PeOp) (args map)) -> any
+    (let* ((id (c/peop-id op)) (f (c/peop-fields op)) (a (get args 1)) (b (get args 2))
+           (batch (if (= id 9) 1 (get f 3))) (base (if (= id 9) 3 4))
+           (m (get f base)) (n (get f (+ base 1))) (k (get f (+ base 2))))
+      (cond ((not (= (c/peslot-dtype a) (c/peslot-dtype b))) (c/fail "BAD_DTYPE" "GEMM matching dtypes required"))
+            ((and (= id 11) (or (not (member (c/peslot-dtype a) '(7 8)))
+                                (not (member (get f (if (null (get f 9)) 7 9)) '(0 7 8)))))
+             (c/fail "BAD_DTYPE" "BMM_EX requires half inputs and f32 or half output"))
+            ((or (> (* batch m k) (c/peslot-numel a)) (> (* batch k n) (c/peslot-numel b))
+                 (> (* batch m n (c/dtype-size (if (= id 11) (get f (if (null (get f 9)) 7 9)) (c/peslot-dtype a)))) 68719476736))
+             (c/fail "SHAPE_MISMATCH" "GEMM shape or size mismatch")) (t nil))))
+  (def- ew-mode-check ((op c/PeOp)) -> any
+    (let ((name (get (c/peop-tokens op) 1)) (id (c/peop-id op)))
+      (if (member name (cond ((= id 3) '("neg" "abs" "sqrt" "rsqrt" "relu" "exp" "log" "tanh" "sigmoid" "silu" "gelu" "sin" "cos" "floor" "ceil" "isfinite"))
+                            ((= id 4) '("add" "sub" "mul" "div" "min" "max" "pow" "eq" "ne" "lt" "le" "gt" "ge" "and" "or"))
+                            (t '("where")))) nil (c/fail "BAD_OP" "unknown elementwise operation"))))
+  (def- enough ((a any) (dt any) (n int)) -> bool
+    (and a (or (null dt) (= (c/peslot-dtype a) dt)) (>= (c/peslot-numel a) n)))
+  (def- index-slot ((a any) (n int)) -> bool (and a (member (c/peslot-dtype a) '(2 4)) (>= (c/peslot-numel a) n)))
+  (def- bag-check ((op c/PeOp) (args map)) -> any
+    (let* ((f (c/peop-fields op)) (v (get f 5)) (b (get f 6)) (d (get f 7)) (mode (get f 8))
+           (first (get args 1)) (idx (get args 2)) (offs (get args 3)) (w (get args 4)))
+      (if (and (<= b 2147483647) (> d 0) (<= d 16776960)
+               (enough first 0 (* (if (= (c/peop-id op) 15) v b) d))
+               (index-slot idx 0) (index-slot offs (+ b 1))
+               (or (null w) (and (= mode 0) (enough w 0 (c/peslot-numel idx))))) nil
+        (c/fail "ERR_INVALID_ARG" "invalid CUDA embedding_bag args"))))
+  (def- rowwise-check ((op c/PeOp) (args map)) -> any
+    (let ((f (c/peop-fields op)))
+      (if (and (> (get f 5) 0) (enough (get args 1) 0 (* (get f 4) (get f 5)))
+               (enough (get args 2) 0 (* (get f 4) (get f 5))) (enough (get args 3) 0 (get f 4))) nil
+        (c/fail "ERR_INVALID_ARG" "invalid CUDA rowwise_adagrad args"))))
+  (def- jagged-check ((op c/PeOp) (args map)) -> any
+    (let* ((id (c/peop-id op)) (f (c/peop-fields op)) (a (get args (if (= id 19) 2 1)))
+           (offs (get args (if (= id 19) 3 2))) (b (get f (if (= id 19) 4 3)))
+           (ml (get f (if (= id 19) 5 4))) (d (get f (if (= id 19) 6 5))))
+      (if (and (> d 0) (index-slot offs (+ b 1))
+               (if (= id 19) (and (= (get f 1) 0) (= (c/peslot-dtype a) 0) (= (mod (c/peslot-numel a) d) 0)
+                                 (<= b 2147483647) (<= ml 2147483647))
+                 (and (member (c/peslot-dtype a) '(0 1 2 4)) (enough a nil (* b ml d))))) nil
+        (c/fail "ERR_INVALID_ARG" "invalid CUDA jagged conversion args"))))
+  (def- tbe-check ((op c/PeOp) (args map)) -> any
+    (let* ((f (c/peop-fields op)) (q (= (c/peop-id op) 28)) (base (if q 7 6))
+           (b (get f base)) (nt (get f (+ base 1))) (d (get f (+ base 2)))
+           (w (get args 1)) (ro (get args (if q 3 2))) (idx (get args (if q 4 3)))
+           (bo (get args (if q 5 4))) (psw (get args (if q 6 5))))
+      (cond ((or (not (member (c/peslot-dtype w) (if q '(9) '(0 7 8))))
+                 (and q (not (enough (get args 2) 0 0))) (and q (<= d 0))
+                 (not (index-slot ro (+ nt 1))) (not (index-slot idx 0)) (not (index-slot bo (+ (* b nt) 1)))
+                 (and psw (not (enough psw 0 (c/peslot-numel idx)))))
+             (c/fail "ERR_INVALID_ARG" "invalid CUDA TBE args"))
+            ((> (* b nt d 4) 68719476736) (c/fail "ERR_RANGE" "CUDA TBE output shape overflow")) (t nil))))
+  (def- tbe-bwd-check ((op c/PeOp) (args map)) -> any
+    (let* ((f (c/peop-fields op)) (b (get f 8)) (nt (get f 9)) (d (get f 10))
+           (w (get args 1)) (dout (get args 3)) (acc (get args 2)))
+      (if (or (<= d 0) (not (member (c/peslot-dtype w) '(0 7 8)))
+              (not (enough dout 0 (* b nt d))) (not (enough acc 0 0))
+              (not (= (get f 15) 1)) (c/overlaps-p w acc) (c/overlaps-p w dout) (c/overlaps-p acc dout))
+        (c/fail "ERR_INVALID_ARG" "invalid or aliased CUDA TBE_BWD_ADAGRAD args") nil)))
+  (def- interact-check ((op c/PeOp) (args map)) -> any
+    (let* ((f (c/peop-fields op)) (bwd (= (c/peop-id op) 30)) (base (if bwd 4 3))
+           (b (get f base)) (nt (get f (+ base 1))) (d (get f (+ base 2)))
+           (od (+ d (/ (* nt (+ nt 1)) 2))))
+      (if (and (enough (get args (if bwd 2 1)) 0 (* b d))
+               (enough (get args (if bwd 3 2)) 0 (* b nt d))
+               (or (not bwd) (enough (get args 1) 0 (* b od)))) nil
+        (c/fail "SHAPE_MISMATCH" "interaction dot shape mismatch"))))
+  (def- layernorm-check ((op c/PeOp) (args map)) -> any
+    (let* ((f (c/peop-fields op)) (r (get f 4)) (n (get f 5)) (bwd (= (c/peop-id op) 34)))
+      (if (and (> n 0) (enough (get args 1) 0 (* r n))
+               (enough (get args 2) 0 (if bwd (* r n) n))
+               (or (null (get args 3)) (enough (get args 3) 0 n))) nil
+        (c/fail "SHAPE_MISMATCH" "layernorm shape mismatch"))))
+  (def- hstu-check ((op c/PeOp) (args map)) -> any
+    (let* ((f (c/peop-fields op)) (bwd (= (c/peop-id op) 25)) (base (if bwd 7 6))
+           (b (get f base)) (l (get f (+ base 1))) (h (get f (+ base 2))) (d (get f (+ base 3)))
+           (maxs (get f (+ base 4))) (mode (get f (+ base 7))) (qbase (if bwd 2 1))
+           (q (get args qbase)) (k (get args (+ qbase 1))) (v (get args (+ qbase 2)))
+           (offs (get args (+ qbase 3))) (nn (* l h d)))
+      (cond ((not (member (c/peslot-dtype q) '(0 8))) (c/fail "BAD_DTYPE" "HSTU requires f32 or bf16"))
+            ((or (<= h 0) (> h 65535) (> b 65535) (<= d 0) (> d 256) (> maxs 1073741823)
+                 (> mode 2) (and (= mode 0) (<= maxs 0)) (> (* h d) 2147483647))
+             (c/fail "BAD_ARG" "invalid HSTU geometry"))
+            ((or (not (= (c/peslot-numel q) nn)) (not (enough k (c/peslot-dtype q) nn))
+                 (not (enough v (c/peslot-dtype q) nn)) (not (index-slot offs (+ b 1)))
+                 (not (= (c/peslot-numel offs) (+ b 1))) (and bwd (not (enough (get args 1) (c/peslot-dtype q) nn))))
+             (c/fail "BAD_ARG" "HSTU tensor shape mismatch")) (t nil))))
+  (def- lt-check ((op c/PeOp) (args map)) -> any
+    (let* ((f (c/peop-fields op)) (tm (c/peop-tokens op))
+           (is-acc (equal (c/peop-name op) "LT_GEMM_ACC"))
+           (is-dr (member (ep-name (get tm 1)) '("drelu_bgrad")))
+           (extra (or is-acc is-dr))
+           (base (if extra 6 5)) (m (get f base)) (n (get f (+ base 1))) (k (get f (+ base 2)))
+           (a (get args 2)) (b (get args 3)) (bias (get args 4)))
+      (cond ((or (not (member (c/peslot-dtype a) '(0 7 8))) (not (= (c/peslot-dtype a) (c/peslot-dtype b))))
+             (c/fail "BAD_DTYPE" "LT_GEMM matching f32, bf16 or f16 operands required"))
+            ((or (<= m 0) (<= n 0) (<= k 0) (> m 2147483647) (> n 2147483647) (> k 2147483647)
+                 (not (enough a nil (* m k))) (not (enough b nil (* k n)))
+                 (and bias (not (enough bias (c/peslot-dtype a) n)))
+                 (and is-acc (not (enough (get args 5) nil (* m n))))
+                 (and is-dr (or (null (get args 5)) (< (c/peslot-numel (get args 5)) 1))))
+             (c/fail "SHAPE_MISMATCH" "LT_GEMM shape mismatch")) (t nil))))
+  (def- multi-check ((op c/PeOp) (args map)) -> any
+    (let* ((id (c/peop-id op))
+           (state (get args 1))
+           (flags (get (c/peop-fields op) 7)))
+      (cond
+        ((and (member id '(50 51 52 57))
+           (or
+             (and (null state)
+               (or (not (= id 57))
+                 (= (mod flags 2) 1)
+                 (= (mod (/ flags 32) 2) 1)))
+             (and state (not (enough state nil 64)))))
+         (c/fail "ERR_INVALID_ARG" "invalid optimizer state"))
+        (t nil))))
+  ;; LT output dtype is the explicit trailing dtype when present, else the
+  ;; bf16/f16 input dtype. GRAD_FINITE_* verdicts are i32; multi-optimizer
+  ;; status words are u32. UNIQUE capacity is input numel; the runtime length
+  ;; is the unique-consecutive count (unique-count driver op).
+  (def- lt-output-dtype ((op c/PeOp) (f map) (a any)) -> int
+    (let* ((tm (c/peop-tokens op)) (nt (map-len tm))
+           (is-acc (equal (c/peop-name op) "LT_GEMM_ACC"))
+           (is-dr (member (ep-name (get tm 1)) '("drelu_bgrad")))
+           (base (if (or is-acc is-dr) 11 10)))
+      (if (= nt (+ base 1)) (get f (- nt 1)) (c/peslot-dtype a))))
+  ;; A register is dynamic when its runtime length is unknowable at compile
+  ;; time: UNIQUE_CONSECUTIVE itself, or an op propagating a dynamic input.
+  ;; GATHER and QGATHER lengths follow their indices, so fixed indices keep
+  ;; the shape check. EW_CHAIN and BUCKETIZE follow
+  ;; their leading operand. Cast and elementwise follow every operand.
+  (def- dyn-of ((a any)) -> any (and a (c/peslot-dyn a)))
+  (def- output-dyn ((id int) (op c/PeOp) (args map)) -> any
+    (cond ((= id 23) t)
+          ((member id '(3 4 5 6))
+           (or (dyn-of (get args 1)) (dyn-of (get args 2)) (dyn-of (get args 3)) (dyn-of (get args 4)) (dyn-of (get args 5))))
+          ((= id 13) (dyn-of (get args 2)))
+          ((= id 42) (dyn-of (get args 4)))
+          ((= id 35) (dyn-of (get args 1)))
+          ((= id 22) (dyn-of (get args 1)))
+          (t nil)))
+  ;; Evaluate the table's size expression with exact integer arithmetic.
+  (def- size-value ((expr any) (op c/PeOp) (args map)) -> int
+    (let ((f (c/peop-fields op)))
+      (cond
+        ((integerp expr) expr)
+        ((eq expr 'lt) (let ((base (if (or (equal (c/peop-name op) "LT_GEMM_ACC")
+          (equal (ep-name (get (c/peop-tokens op) 1)) "drelu_bgrad")) 6 5))) (* (get f base) (get f (+ base 1)))))
+        ((eq expr 'hstu-bwd) (+ (* 3 (get f 8) (get f 9) (get f 10)) (if (get args 6) (c/peslot-numel (get args 6)) 0)))
+        ((eq expr 'layer-bwd) (+ (* (get f 4) (get f 5)) (if (> (get f 7) 0) (* 2 (get f 5)) (get f 5))))
+        ((eq (car expr) 'f) (get f (nth 1 expr)))
+        ((eq (car expr) 'a) (let ((a (get args (nth 1 expr)))) (if a (c/peslot-numel a) 0)))
+        (t (size-fold (car expr) (cdr expr) op args (if (eq (car expr) '*) 1 0))))))
+  ;; Products and sums fold all operands; division is the exact two-term formula.
+  (def- size-fold ((kind sym) (xs list) (op c/PeOp) (args map) (acc int)) -> int
+    (if (null xs) acc
+      (let ((v (size-value (car xs) op args)))
+        (cond ((eq kind '/) (/ v (size-value (nth 1 xs) op args)))
+              (t (size-fold kind (cdr xs) op args (if (eq kind '*) (* acc v) (+ acc v))))))))
+  ;; Metadata for the output allocation is data passed to prepare. Complex operators
+  ;; additionally validate their descriptor through the adapter before allocating it.
+  (def output-meta ((op c/PeOp) (args map)) -> any
+    (let* ((id (c/peop-id op)) (f (c/peop-fields op)) (a (get args (if (member id '(3 4 6 12 19 31 32 42 43 49)) 2 1)))
+           (dt (cond ((member id '(1 2 6 19 40)) (get f 1)) ((= id 53) (get f 2))
+                     ((member id '(21 22 23 27)) 4) ((= id 49) (get f 10))
+                     ((= id 11) (get f (if (null (get f 9)) 7 9))) ((= id 36) 3)
+                     ((= id 24) (c/peslot-dtype (get args 1)))
+                     ((= id 5) (c/peslot-dtype (get args 3)))
+                     ((and (member id '(3 4)) (member (get (c/peop-tokens op) 1) '("isfinite" "eq" "ne" "lt" "le" "gt" "ge"))) 6)
+                     ((member id '(15 16 17 18 24 25 26 28 29 30 31 32 33 34 42)) 0)
+                     ((= id 43) (lt-output-dtype op f a)) ((member id '(44 45 46 47 48)) 2) ((>= id 50) 3)
+                     (a (c/peslot-dtype a)) (t 0)))
+           (row (table-row (c/peop-name op) (operand-table)))
+           (n (size-value (nth 4 row) op args)))
+      (list dt n (output-dyn id op args)))))
