@@ -254,7 +254,7 @@
                           (not (g/cabi-op-known? 'abi-version)) (not (g/cabi-op-known? 'not-an-export)))
                   "handleless exports and unknown names aren't gate operations"))
          (t8 (chk t7 (equal (g/ERR-OOM) "ERR_OOM") "OOM wire code is ERR_OOM")))
-    (chk t8 (equal (g/rt-err-code (g/rt-err (g/ERR-OOM) "boom")) "ERR_OOM")
+    (chk t8 (equal (g/RtErr-code (cdr (g/rt-err (g/ERR-OOM) "boom"))) "ERR_OOM")
          "OOM error record preserves ERR_OOM")))
 
 ;; Creates contexts i..63, checking slot, generation, session id and token shape for each one.
