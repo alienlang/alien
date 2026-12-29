@@ -138,7 +138,7 @@
 ;; A checkpoint that also starts log n, in row format fmt.
 (def- rot-ckpt ((ses sm/SimDb) (n i64) (fmt i64)) -> sm/SimDb
   (let* ((c (f/must "rotating checkpoint"
-                    (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot (sm/simdb-engine ses) n (FREE) fmt n (salt n)))))
+                    (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot (sm/simdb-engine ses) n (FREE) fmt n (salt n) nil nil))))
          (d (make-dev (sm/simdb-fs ses) (srch/search-state-new (sc/PROFILE-CORE) 65536) (sc/PROFILE-CORE) n))
          (d1 (put-file d (en/ckptstartresult-seg-name c) (en/ckptstartresult-seg-bytes c)))
          (ln (en/ckptstartresult-new-log-name c))

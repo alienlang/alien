@@ -42,7 +42,7 @@
 (def- mut-started () -> (? en/CkptStartResult)
   (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
           (e1 (write (eng0 cr) (put1 1 "alpha")))
-          (ck (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 2 "ROTSALT2"))))
+          (ck (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 2 "ROTSALT2" nil nil))))
     ck))
 
 ;; Replay accepts the largest allowed chunk count and refuses one more.
@@ -108,7 +108,7 @@
 
 ;; Start checkpoint 1 in segment format fmt. It cuts over to log seq when seq is above 0.
 (def- mut-start ((e en/Engine) (fmt i64) (seq i64) (salt str)) -> (Eng? en/CkptStartResult)
-  (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e 1 8388608 fmt seq salt)))
+  (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e 1 8388608 fmt seq salt nil nil)))
 
 ;; A checkpoint must not cut over to the number or the salt of a listed log. While a write is
 ;; staged, it keeps the active log instead of cutting over.

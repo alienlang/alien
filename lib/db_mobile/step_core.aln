@@ -730,9 +730,10 @@
   (def- handle-flushed ((st CoreState) (body pr/Mv)) -> StepOut
     (loc/handle-flushed-with st body finish-publish))
 
-  ;; Build ADRG register checkpoint segment entry + bytes for OP-MAINTAIN action 1 (shrinks handle-maintain frame).
+  ;; Build ADRG register checkpoint segment entry (in a list, empty without sync) + name and bytes for OP-MAINTAIN action 1
+  ;; (shrinks handle-maintain frame).
   (def- build-ckpt-reg-seg ((eng en/Engine) (rep (? sy/SyncReplica)) (cid i64))
-      -> (values (? sg/SegEntry) str str i64)
+      -> (values (list sg/SegEntry) str str i64)
     (if (or (null rep) (null (sy/syncreplica-table-ids rep)))
       (values nil "" "" 0)
       (match (sp/adrg-encode rep)
@@ -750,7 +751,7 @@
               (let* ((rcrc (bytes-crc32c rbytes 0 (fx- (len rbytes) (sg/ADMS-TRAILER-BYTES))))
                      (rse (sg/make-segentry (sg/SEG-KIND-REGISTERS) rname (len rbytes)
                                             rcrc df 0 0)))
-                (values rse rname rbytes 0)))))))))
+                (values (list rse) rname rbytes 0)))))))))
 
   ;; Execute OP-MAINTAIN action 1 (checkpoint start with ADRG register segment; split out to keep handle-maintain frame tiny).
   (def- handle-ckpt-start-core ((st CoreState) (eng en/Engine) (cid i64) (fb i64) (fmt-ov i64)
@@ -774,23 +775,17 @@
                (ss/core-eng-fail st (en/EngAdmitStorageFull)))
               (t
                (let* ((cvr (en/eng-ckpt-start-v2-vcache-rot eng cid (if (fx>= fb rlen) (fx- fb rlen) 0)
-                                                            fmt-ov rseq rsalt))
+                                                            fmt-ov rseq rsalt (ss/corestate-active-structs st) reg-seg))
                       (st-c (ss/core-commit-vr st cvr)))
                  (match (vv/vblkresult-val cvr)
                    ((res/Err ee) (ss/core-eng-fail st-c ee))
                    ((res/Ok cr)
-                    (match (ss/patch-manifest-ckpt (en/ckptstartresult-manifest-bytes cr)
-                                                   (ss/corestate-active-structs st-c) reg-seg)
-                      ((res/Err e) (ss/core-fail-code st-c e))
-                      ((res/Ok mb)
-                       (let* ((outs0 (put (map) (en/ckptstartresult-seg-name cr) (en/ckptstartresult-seg-bytes cr)))
-                              (outs1 (if (equal rnm "") outs0 (put outs0 rnm rbs)))
-                              (eng1 (en/ckptstartresult-engine cr))
-                              (r2b (ss/r2-start-ckpt (ss/corestate-r2 st-c) outs1 (en/engine-vcache eng1)))
-                              (st1 (ss/core-state-with-r2
-                                     (ss/core-state-with-reg-segs st-c eng1 (ss/corestate-active-reg-seg st-c) reg-seg)
-                                     r2b)))
-                         (loc/finish-ckpt-start-resp st-c st1 cr mb rnm rbs)))))))))))))))
+                    (let* ((outs0 (put (map) (en/ckptstartresult-seg-name cr) (en/ckptstartresult-seg-bytes cr)))
+                           (outs1 (if (equal rnm "") outs0 (put outs0 rnm rbs)))
+                           (eng1 (en/ckptstartresult-engine cr))
+                           (r2b (ss/r2-start-ckpt (ss/corestate-r2 st-c) outs1 (en/engine-vcache eng1)))
+                           (st1 (ss/core-state-with-r2 (ss/core-state-with-eng st-c eng1) r2b)))
+                      (loc/finish-ckpt-start-resp st-c st1 cr rnm rbs)))))))))))))
 
   ;; OP-MAINTAIN body: [action, args...] (action 1=ckpt-start with ADRG, actions 2..7 via step_local/handle-maintain-common).
   (def- handle-maintain ((st CoreState) (body pr/Mv)) -> StepOut

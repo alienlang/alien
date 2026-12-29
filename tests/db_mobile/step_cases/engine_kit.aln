@@ -115,7 +115,7 @@
 
   ;; Run 2-phase rotation (rotate-start -> manifest-published) and return Engine.
   (def full-rotate ((eng en/Engine) (seq i64) (salt str)) -> EngRes
-    (let-result ((rr (en/eng-rotate-start eng seq salt))
+    (let-result ((rr (en/eng-rotate-start eng seq salt nil))
                  (mp (en/eng-on-manifest-published (en/rotatestartresult-engine rr)
                        (en/rotatestartresult-manifest-gen rr))))
       (res/Ok (en/manifestpubresult-engine mp))))

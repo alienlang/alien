@@ -134,7 +134,7 @@
     (steps
       ((e0 (new (list (mk-tbl 1 "items" 'local 256)) 2 2097152 1 "SALT0013"))
        (e1 (write e0 (put1 1 "alpha")))
-       (ck (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 2 "ROTSALT2")))
+       (ck (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 2 "ROTSALT2" nil nil)))
        (:let e2 (ck-eng ck))
        (:check (chk "ckpt-rot produced fresh 36B log-2.adml"
                     (and (equal (en/ckptstartresult-new-log-name ck) "log-2.adml")

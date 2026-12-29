@@ -5,6 +5,7 @@
   (import db_mobile.proto :as pr)
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
+  (import db_mobile.admit :as ad)
   (import db_mobile.engine :as en)
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_state :as ss)
@@ -13,7 +14,8 @@
   (import db_mobile.step_full :as fstep)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
-  (export test-checkpoint-and-reopen test-read-only-degraded test-ckpt-read-chunk-i61-wrap test-full-dur-out-of-order-flush)
+  (export test-checkpoint-and-reopen test-read-only-degraded test-ckpt-read-chunk-i61-wrap test-full-dur-out-of-order-flush
+          test-synced-ckpt-obsolete-bytes)
 
   ;; Select manifest slot 0 and begin the open with the given capacity and write requirement.
   (def- begin-recovery ((manifest str) (writable bool) (free i64) (handle i64)) -> core/CoreState
@@ -65,6 +67,59 @@
            (fx/check-int "w2-ok" (cdr w2) 0 2) (fx/chk "g8" (fx/list-bool (cdr g8) 0))
            (fx/chk "low-storage-ro" (and (wire/ok (cdr ro-oe))
                                       (not (fx/list-bool (cdr ro-oe) 0)) (fx/list-bool (cdr ro-oe) 1))))))
+
+  ;; Bytes that the storage ledger of st expects from deleting files.
+  (def- obsolete-bytes ((st core/CoreState)) -> i64
+    (let ((eng (core/corestate-eng st)))
+      (if (null eng) -1 (ad/storageledger-known-obsolete-bytes (en/engine-storage-ledger eng)))))
+  ;; Files that the host must delete, as a reply lists them.
+  (def- named ((reply pr/Msg)) -> (list str)
+    (let ((xs (sc/mv-as-list (pr/msg-body reply))))
+      (if (or (null xs) (fx< (vec-len xs) 1)) nil (res/result-unwrap-or (sc/mv-to-str-list (vec-ref xs 0)) nil))))
+
+  ;; Insert row n of a synced table and start checkpoint n.
+  (def- synced-ckpt ((st core/CoreState) (n i64)) -> (pair core/CoreState pr/Msg)
+    (let ((w (fx/c-call st (wire/write-op (wire/note-insert n "row" n)))))
+      (fx/c-call (fx/flush fx/c-call (car w) n) (wire/checkpoint n))))
+
+  ;; Report n obsolete bytes as deleted.
+  (def- deleted ((st core/CoreState) (n i64)) -> core/CoreState
+    (car (fx/c-call st (wire/request (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 5) (pr/MvInt n) (pr/MvBool nil)))))))
+
+  ;; Publish checkpoint ck, which replaces the files of the checkpoint with reply old. The host must
+  ;; delete its row and register segments, and the ledger must count the bytes of both. Return the
+  ;; state after the host has done so.
+  (def- replace-both ((ck (pair core/CoreState pr/Msg)) (old pr/Msg)) -> core/CoreState
+    (let* ((p (fx/finish-checkpoint fx/c-call (car ck) (fx/list-int (cdr ck) 3))) (names (named (cdr p)))
+           (row (len (fx/list-bytes old 1))) (reg (len (fx/list-bytes old 6))) (got (obsolete-bytes (car p)))
+           (st (deleted (car p) got)))
+      (if (and (fx/chk "checkpoint has a row and a register segment" (and (fx> row 0) (fx> reg 0)))
+               (fx/chk "checkpoint replaces both segments"
+                 (and (fx= (len names) 2) (not (null (member (fx/list-str old 0) names)))
+                      (not (null (member (fx/list-str old 5) names)))))
+               (fx/chk (cat "obsolete bytes of row " (str row) " and register " (str reg) ": " (str got))
+                       (fx= got (fx+ row reg)))
+               (fx/chk "nothing is left to delete" (fx= (obsolete-bytes st) 0)))
+        st (error "replace-both"))))
+
+  ;; A later checkpoint in a session with sync replaces two segments of the one before. An abandoned
+  ;; checkpoint in between names its own register segment, and does not change what the next one
+  ;; replaces.
+  (def test-synced-ckpt-obsolete-bytes () -> bool
+    (let* ((cr (fx/c-call (fx/core-state)
+                 (wire/create-notes 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 78 "saltO001" 1)))
+           (c1 (synced-ckpt (car cr) 1)) (p1 (fx/finish-checkpoint fx/c-call (car c1) 2))
+           (c2 (synced-ckpt (car p1) 2)) (st2 (replace-both c2 (cdr c1)))
+           (c3 (synced-ckpt st2 3)) (row3 (len (fx/list-bytes (cdr c3) 1)))
+           (ab (fx/c-call (car c3) (wire/maintain (list 3))))
+           (late (fx/c-call (car ab) (wire/maintain (list 4 row3))))
+           (c4 (synced-ckpt (deleted (car late) row3) 4)) (st4 (replace-both c4 (cdr c2))))
+      (and (fx/check-count "first checkpoint replaces nothing" (cdr p1) 0 0)
+           (fx/chk "first checkpoint counts nothing" (fx= (obsolete-bytes (car p1)) 0))
+           (fx/chk "abandoned checkpoint names its register segment"
+                   (equal (named (cdr ab)) (list (fx/list-str (cdr c3) 5))))
+           (fx/check-ok "abandoned row segment settles late" (cdr late))
+           (fx/check-int "next checkpoint after an abandoned one" (cdr (synced-ckpt st4 5)) 3 5))))
 
   ;; What a handle must report once it is poisoned: its healthy statistics with the poisoned phase
   ;; and flag.

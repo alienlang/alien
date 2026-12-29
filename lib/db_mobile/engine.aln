@@ -1213,10 +1213,10 @@
   ;; Two-Phase Fenced Log Rotation & Pinned Durable-Frontier Checkpoint Protocol
   ;; ---------------------------------------------------------------------------
 
-  ;; Begin a fenced log rotation (section 6.6 steps 1-4; non-acyclic).
-  (def eng-rotate-start ((eng Engine) (new-seq i64) (new-salt str)) -> (res/Result RotateStartResult EngErr)
+  ;; Begin a fenced log rotation whose manifest lists structs and the segments they own (section 6.6 steps 1-4; non-acyclic).
+  (def eng-rotate-start ((eng Engine) (new-seq i64) (new-salt str) (structs (list sg/StructEntry))) -> (res/Result RotateStartResult EngErr)
     (cond
-      ((fx< (len new-salt) 0) (eng-rotate-start eng new-seq new-salt))
+      ((fx< (len new-salt) 0) (eng-rotate-start eng new-seq new-salt structs))
       ((engine-poisoned eng) (eng-err (EngPoisoned)))
       ((engine-read-only eng) (eng-err (EngReadOnly)))
       ((or (match (engine-pending-pub eng) ((PubNone) nil) (_ t)) (not (null (engine-staged eng))) (not (engine-replayed-p eng))
@@ -1242,8 +1242,8 @@
                   (m (sg/make-manifest-feat new-gen (engine-dur-mode eng) (engine-dur-class eng)
                                             (engine-heap-budget eng) (engine-cut-schema-fp eng)
                                             (engine-cut-schema-version eng) (engine-cut-lsn eng)
-                                            (engine-durable-frontier eng) new-seq nil (engine-listed-segs eng)
-                                            new-logs ff)))
+                                            (engine-durable-frontier eng) new-seq structs
+                                            (rc/owned-segs (engine-listed-segs eng) structs nil) new-logs ff)))
              (with-required mb (EngInvariantErr) (sg/admn-encode m)
                (let* ((pp (PubRotate new-gen tgt-slot new-seq new-salt lname new-logs new-lsz closed-b))
                       (eng1 (eng-with-pp-meta eng (engine-last-ckpt-id eng) new-seq pp
@@ -1278,14 +1278,15 @@
               ((res/Ok _) (sweep-tbls-ckpt-vc (cdr tids) tbls (vv/vblkresult-vcache rs) d1))))))))
 
   ;; Private worker for eng-ckpt-start-v2-vcache (optional rot-seq/rot-salt atomically cuts over covered active WAL).
-  (def- ckpt-v2-w ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64) (rot-seq i64) (rot-salt str))
+  (def- ckpt-v2-w ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64) (rot-seq i64) (rot-salt str)
+                   (structs (list sg/StructEntry)) (regs (list sg/SegEntry)))
       -> (vv/VblkResult (res/Result CkptStartResult EngErr))
     (let* ((vc0 (engine-vcache eng)) (eff-fmt (if (fx= fmt-override 0) (engine-seg-format eng) fmt-override))
            (rot-bad (and (fx> rot-seq 0)
                          (or (fx<= rot-seq (engine-last-log-seq eng)) (not (dbt/db-u60-valid-p rot-seq))
                              (not (fx= (len rot-salt) 8)) (rc/salt-in-logs-p (engine-listed-logs eng) rot-salt)))))
       (cond
-        ((fx< (len (engine-cut-schema-fp eng)) 0) (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt))
+        ((fx< (len (engine-cut-schema-fp eng)) 0) (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt structs regs))
         ((engine-poisoned eng) (eng-vblk-err vc0 nil nil (EngPoisoned)))
         ((engine-read-only eng) (eng-vblk-err vc0 nil nil (EngReadOnly)))
         ((vv/eng-v2-keeps-p (engine-v2 eng) (fx+ (vv/KEPT-SYNC) (vv/KEPT-INDEX)))
@@ -1332,25 +1333,25 @@
                                 ((res/Ok seg-b)
                                  (let ((vc2 (vv/vblkresult-vcache rm)))
                                    (vv/make-vblkresult vc2 d2 nil
-                                     (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc2 eff-rot rot-salt)))))))))))))))))))))
+                                     (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc2 eff-rot rot-salt structs regs)))))))))))))))))))))
   ;; Phase 1 of checkpoint threading VblkResult (partial vcache + exact corrupt-id on sweep/merge failure).
   (def eng-ckpt-start-v2-vcache ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64)) -> (vv/VblkResult (res/Result CkptStartResult EngErr))
-    (ckpt-v2-w eng ckpt-id free-bytes fmt-override 0 ""))
-  ;; Phase 1 of checkpoint with optional atomic active-log cutover (reclaims covered active WAL in 1 manifest write).
-  (def eng-ckpt-start-v2-vcache-rot ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64) (rot-seq i64) (rot-salt str))
-      -> (vv/VblkResult (res/Result CkptStartResult EngErr))
-    (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt))
+    (ckpt-v2-w eng ckpt-id free-bytes fmt-override 0 "" nil nil))
+  ;; The same with an optional atomic active-log cutover, listing structs and the caller's register segment regs (none or one).
+  (def eng-ckpt-start-v2-vcache-rot ((eng Engine) (ckpt-id i64) (free-bytes i64) (fmt-override i64) (rot-seq i64) (rot-salt str)
+                                     (structs (list sg/StructEntry)) (regs (list sg/SegEntry))) -> (vv/VblkResult (res/Result CkptStartResult EngErr))
+    (ckpt-v2-w eng ckpt-id free-bytes fmt-override rot-seq rot-salt structs regs))
   ;; Finalize eng-ckpt-start-v2 after segment encoding (non-acyclic: keeps 1 copy at -O2).
   (def- finish-ckpt-start ((eng Engine) (dsnap DbSnap) (cut i64) (ckpt-id i64) (free-bytes i64) (eff-fmt i64)
-                           (seg-b str) (vc vv/VerifiedCache) (eff-rot i64) (rot-salt str)) -> (res/Result CkptStartResult EngErr)
-    (if (fx< (len seg-b) 0) (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc eff-rot rot-salt)
+                           (seg-b str) (vc vv/VerifiedCache) (eff-rot i64) (rot-salt str) (structs (list sg/StructEntry))
+                           (regs (list sg/SegEntry))) -> (res/Result CkptStartResult EngErr)
+    (if (fx< (len seg-b) 0) (finish-ckpt-start eng dsnap cut ckpt-id free-bytes eff-fmt seg-b vc eff-rot rot-salt structs regs)
       (let* ((sbytes (len seg-b)) (scrc (bytes-u32-at seg-b (fx- sbytes (sg/ADMS-TRAILER-BYTES))))
              (sname (sl/dbm-cat3 "seg-" (cd/u60-to-dec ckpt-id) "-0.adms"))
              (new-se (sg/make-segentry (sg/SEG-KIND-ROWS) sname sbytes scrc cut 0 0)))
-        (bind (gen-segs obs-segs obs-seg-bytes)
-              (rc/split-replaced-segs (engine-listed-segs eng) (not (fx= cut (engine-cut-lsn eng))) nil nil 0)
-          (let* ((new-segs (rc/append-seg-end gen-segs new-se nil))
-                 (new-vers (sg/seg-vers-update-for-segs new-segs (engine-listed-seg-vers eng) sname eff-fmt))
+        (bind (new-segs obs-segs obs-seg-bytes)
+              (rc/split-replaced-segs (engine-listed-segs eng) structs (not (fx= cut (engine-cut-lsn eng))) (cons new-se regs) nil nil 0)
+          (let* ((new-vers (sg/seg-vers-update-for-segs new-segs (engine-listed-seg-vers eng) sname eff-fmt))
                  (new-ff (sg/compute-feat-flags new-segs new-vers)))
             (bind (new-logs obs-logs obs-log-bytes ret-closed new-lsz nln nlh)
                   (rc/split-logs-for-ckpt (engine-listed-logs eng) cut (engine-log-sizes eng) eff-rot rot-salt)
@@ -1368,7 +1369,7 @@
                        (pp (PubCkpt new-gen tgt-slot ckpt-id sname sbytes nil cut cfp cver new-logs new-segs
                                     new-lsz obs-all obs-seg-bytes obs-log-bytes ret-closed pinned eff-fmt eff-rot asalt))
                        (m (sg/make-manifest-feat new-gen (engine-dur-mode eng) (engine-dur-class eng)
-                                                 (engine-heap-budget eng) cfp cver cut cut aseq nil new-segs new-logs new-ff)))
+                                                 (engine-heap-budget eng) cfp cver cut cut aseq structs new-segs new-logs new-ff)))
                   (match (sg/admn-encode m) ((res/Err _) (eng-err (EngInvariantErr)))
                     ((res/Ok mb)
                      (with-engine hl1
@@ -1384,7 +1385,7 @@
                                                             sname seg-b tgt-slot new-gen mb nln nlh)))))))))))))))))
   ;; Phase 1 of checkpoint using Engine.seg-format (backwards-compatible 3-arg entrypoint).
   (def eng-ckpt-start ((eng Engine) (ckpt-id i64) (free-bytes i64)) -> (res/Result CkptStartResult EngErr)
-    (vv/vblkresult-val (ckpt-v2-w eng ckpt-id free-bytes 0 0 "")))
+    (vv/vblkresult-val (ckpt-v2-w eng ckpt-id free-bytes 0 0 "" nil nil)))
   ;; Phase 2 of checkpoint: shell reports the checkpoint segment file settled on disk.
   (def eng-ckpt-seg-written ((eng Engine)) -> (res/Result Engine EngErr)
     (if (engine-poisoned eng) (eng-err (EngPoisoned))
@@ -1402,15 +1403,14 @@
   (def eng-ckpt-abandon ((eng Engine)) -> (res/Result ManifestFailResult EngErr)
     (if (engine-poisoned eng) (eng-err (EngPoisoned))
       (match (engine-pending-pub eng)
-        ((PubCkpt _ _ _ sn _ written _ _ _ _ _ _ _ _ _ _ _ _ cseq _)
+        ((PubCkpt _ _ _ sn _ written _ _ _ _ nsegs _ _ _ _ _ _ _ cseq _)
          (with-admission sl1 (ad/ledger-abandon-ckpt (engine-storage-ledger eng))
            (let* ((hl (engine-heap-ledger eng))
                   (hl1 (recompute-heap hl (ad/heapledger-live-bytes hl) (engine-pub-unflushed eng) (engine-staged eng) (PubNone)))
-                  (eng1 (eng-with-ctl eng nil (engine-rebuild-fence-lsn eng) (engine-manifest-gen eng)
-                                      (PubNone) sl1 hl1))
+                  (eng1 (eng-with-ctl eng nil (engine-rebuild-fence-lsn eng) (engine-manifest-gen eng) (PubNone) sl1 hl1))
                   (obs0 (if (fx> cseq 0) (list (sl/dbm-cat3 "log-" (cd/u60-to-dec cseq) ".adml")) nil))
-                  (obs1 (if written (cons sn obs0) obs0)))
-             (res/Ok (make-manifestfailresult eng1 obs1)))))
+                  (obs1 (if written (cons sn obs0) obs0)) (reg (rc/find-seg-by-kind nsegs (sg/SEG-KIND-REGISTERS))))
+             (res/Ok (make-manifestfailresult eng1 (if (null reg) obs1 (cons (sg/segentry-name reg) obs1)))))))
         (_ (eng-err (EngInvalidState))))))
 
   ;; True iff any table in tbls holds a host-mapped RowSegView (100% tail-recursive).
