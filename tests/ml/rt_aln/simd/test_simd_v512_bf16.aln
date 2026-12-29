@@ -1,0 +1,2032 @@
+;;; tests/ml/rt_aln/simd/test_simd_v512_bf16.aln -- Accuracy, safety and speed of cpu/simd/simd_v512_bf16.als
+;;;
+;;; Compiles the Typed Alien-S kernels at -O1 and -O2 with --verify-ir and links each object into two shared
+;;; libraries. One is probed with the original environment and the other with ALIEN_NO_AVX512=1. Every arm is
+;;; checked against a hardware probe that ignores the environment and is taken from a freestanding target:
+;;;   - f32 <-> BF16 conversions bit for bit: every one of the 65536 BF16 values widened exactly, every f32 value
+;;;     that sits exactly halfway between two BF16 values rounds to even, all 254 subnormal-boundary results
+;;;     (0x00008000 ties to 0x0000, 0x00400000 narrows to 0x0040, 0x007FFFFF rounds up to 0x0080) plus a
+;;;     widen-then-narrow round trip, and NaNs, infinities, subnormals and signed zeros against an integer reference
+;;;   - v512-dpbf16ps GEMM and GEMV bit for bit on exact inputs across M in {1,2,3,4,7,15,16,17,33},
+;;;     N in {1,2,7,15,16,17,32,33,65}, K in {1,2,15,16,31,32,33,64,65,127,257,513} (K<32 runs one masked step,
+;;;     so fast K=31 is exact too), subnormal flush 0x0040 * 2^100 == 0.0, smallest normal 0x0080 kept, and
+;;;     large-K exactness (K=16777316 ones is exact, no f32 stall); general inexact inputs live under the
+;;;     (K/16 + 8) * 2^-24 * S + K * 2^-126 bound in the kernel header (S = sum of absolute products)
+;;;   - Vector-length (n >= 32, tails K = 33/47/65) extreme/cancelling inputs checked cell by cell, with Inf, NaN,
+;;;     subnormal and 2^127 pairs agreeing exactly on both paths; finite extremes (1.7e38 BF16, 1.5e-36-like tiny,
+;;;     subnormal flush, cancelling and exact-zero rows) with no invalid, overflow or divide FP exception except
+;;;     true overflow to Inf, and cross-pair 2^127 cancellation via per-cell f64 recompute. Extreme and cancelling
+;;;     cases also run at M=4..9 (N=M) with distinct data in every row and column (cancelling gives (r+1)*(c+1) per
+;;;     cell), so each of the eight gemv4/gemm4 Inf/NaN repair sites and wrong-row reads fail
+;;;   - Every invalid argument from a valid base (single-argument spoils), for full and for empty calls, and every
+;;;     overlapping pair of operands in both directions, including bidirectional one-byte last-element overlaps,
+;;;     exact adjacency (0) and empty-plus-wrapped ranges checked before the empty shortcut (also byte counts
+;;;     above 2^32). No rejected call writes. Exact limit 2^30, gemm(0, -1, 0) and K = 0 zeroing on both paths.
+;;;   - Normal-only guard-page conversion tails for n in
+;;;     {1,15,16,17,31,32,33,63,64,65,127,128,129} with an unmapped page right after (and, in the second pass,
+;;;     right before) input and output, plus sentinel checks one past every tail. Narrowing late lanes: one
+;;;     0x00408001 alone in each lane 0..31 (32-block) and 0..15 (16-tail), both in default mode and with FTZ+DAZ
+;;;     actively verified in MXCSR, plus a mixed 50%-zeros/50%-normals block (opt-in bench measures throughput)
+;;;   - Planted faults in the kernel source (contract faults, the 0x00400000 flush, the 2^127 cancellation, one
+;;;     targeted fault per gemv4/gemm4 repair site, and the M<4, tail-skipped and subnormal-block faults), each
+;;;     required to be caught by a value witness on either dispatch path (no timing gate). The witness is first
+;;;     proven on the unmodified kernel and on a comment-only no-op. Speed is never asserted here; benchmarks stay
+;;;     opt-in with ALIEN_V512_BF16_BENCH=1.
+;;; Every operand touches an inaccessible page, at its end in one pass and at its start in the other. The only
+;;; reported skips are the hardware bench and the planted faults when the wide path is unavailable (a host
+;;; without AVX-512 BF16, a Valgrind run, or ALIEN_NO_AVX512=1); forced fallback on a BF16 host still runs
+;;; every accuracy check on the scalar path. The benchmark times both dispatch paths of the -O2 build on one and eight threads
+;;; after oracle-checking a small shape and rechecking 1T == 8T, for GEMM, GEMV, f32 -> BF16 and BF16 -> f32
+;;; (including n=1000 vs n=1024), and prints GFLOP/s and GB/s. Speed never fails the test.
+;;; Benchmarks are opt in: the default (ALIEN_V512_BF16_BENCH unset) skips timing, ALIEN_V512_BF16_BENCH=0 also
+;;; skips (for example under Valgrind), and ALIEN_V512_BF16_BENCH=1 runs larger tables.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-feclearexcept "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-fegetenv "fegetenv" ((p c-ptr)) -> i32)
+(extern-c c-fesetenv "fesetenv" ((p c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-sched-setaffinity "sched_setaffinity" ((pid i32) (size u64) (mask c-ptr)) -> i32)
+
+;; ---- Kernel library ----
+
+;; Entry points of one loaded library and its asserted dispatch path.
+(struct Arm (name str) (lib i64) (gemm i64) (gemv i64) (f2b i64) (b2f i64) (ovl i64) (has i64) (wide bool))
+
+;; Stops the suite with a message unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_bf16: " what))))
+
+;; Path of the kernel source from the repository root.
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v512_bf16.als")
+
+;; Runs a build step with a 60 second bound and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Resolves one exported kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; Uses a freestanding target for the independent hardware probe so it cannot see ALIEN_NO_AVX512. The probe is
+;; two lines of Typed Alien-S: one checks AVX-512 and one checks BF16, and the hardware path needs both.
+(def- hardware-bf16? ((alien str) (lk (list str)) (dir str)) -> bool (!exec !ffi !fs)
+  (let ((src (cat dir "/probe.als")) (obj (cat dir "/probe.o")) (so (cat dir "/probe.so")))
+    (write-file src "(def has-avx512 () -> i64 (return (if (cpu-has-avx512) 1 0)))\n(def has-bf16 () -> i64 (return (if (cpu-has-avx512-bf16) 1 0)))\n")
+    (step! "compile hardware probe" (list alien "--file" src "--target" "x86-64-none" "--allow-fp-simd" "--verify-ir"
+                                         "--out-obj" obj))
+    (step! "link hardware probe" (append lk (list "-shared" "-o" so obj)))
+    (let ((lib (c-dlopen so 2)))
+      (must! (not (= lib 0)) "cannot load the hardware probe")
+      (let ((a (call-c-fn (c-fn () -> i64) (entry lib "has-avx512")))
+            (b (call-c-fn (c-fn () -> i64) (entry lib "has-bf16"))))
+        (c-dlclose lib)
+        (must! (and (or (fx= a 0) (fx= a 1)) (or (fx= b 0) (fx= b 1))) "invalid hardware probe result")
+        (and (fx= a 1) (fx= b 1))))))
+
+;; Loads a private library copy and asserts its cached dispatch choice, then restores the exact original environment.
+(def- load-arm ((so str) (level str) (off bool) (old (? str)) (wide bool)) -> Arm (!io !exec !ffi)
+  (let* ((lib (c-dlopen so 2)) (var "ALIEN_NO_AVX512") (mode (if off "forced off" "original env"))
+         (label (cat level " " mode)))
+    (must! (not (= lib 0)) (cat "cannot load " so))
+    (must! (equal (sh/getenv var) old) (cat label ": original environment changed"))
+    (let ((probe (entry lib "v512_bf16_has_avx512_bf16")) (want (if wide 1 0)))
+      (if off (must! (fx= (c-setenv var "1" 1) 0) "cannot disable AVX-512 BF16") 0)
+      (let ((got (call-c-fn (c-fn () -> i64) probe)))
+        (if off
+          (must! (fx= (if (null old) (c-unsetenv var) (c-setenv var old 1)) 0) "cannot restore ALIEN_NO_AVX512")
+          0)
+        (must! (equal (sh/getenv var) old) (cat label ": ALIEN_NO_AVX512 was not restored"))
+        (must! (and (fx= got want) (fx= (call-c-fn (c-fn () -> i64) probe) want))
+               (cat label ": expected dispatch " (str want) ", got " (str got)))
+        (print (cat "[PASS] " label ": dispatch=" (if wide "AVX-512-BF16" "fallback")))
+        (make-arm (cat (if wide "bf16" "fallback") level) lib (entry lib "v512_bf16_gemm_f32")
+                  (entry lib "v512_bf16_gemv_f32") (entry lib "v512_f32_to_bf16_rne")
+                  (entry lib "v512_bf16_to_f32") (entry lib "v512_bf16_check_overlap")
+                  (entry lib "v512_bf16_has_avx512_bf16") wide)))))
+
+;; Calls GEMM with (m n k a b c).
+(def- gemm! ((f i64) (m i64) (n i64) (k i64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 c-ptr c-ptr c-ptr) -> i64) f m n k a b c))
+
+;; Calls GEMV with (m k a x y).
+(def- gemv! ((f i64) (m i64) (k i64) (a i64) (x i64) (y i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr) -> i64) f m k a x y))
+
+;; Calls a conversion with (n dst src).
+(def- cvt! ((f i64) (n i64) (dst i64) (src i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr) -> i64) f n dst src))
+
+;; Asks the exported range test about [a, a + an) and [b, b + bn), as unsigned 64-bit values.
+(def- ovl! ((f i64) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) f a an b bn))
+
+;; ---- Guarded memory ----
+
+;; Six buffers of `body` bytes, each between two inaccessible pages. slots holds their addresses.
+(struct Mem (page i64) (body i64) (slots (vec i64)))
+
+;; Maps one buffer of body bytes between two PROT_NONE pages and returns its address.
+(def- map-guarded ((page i64) (body i64)) -> i64 !ffi
+  (let ((p (c-mmap 0 (fx+ body (fx* 2 page)) 0 34 -1 0)))
+    (must! (fx> p 0) "mmap failed")
+    (must! (fx= (c-mprotect (fx+ p page) body 3) 0) "mprotect failed")
+    (fx+ p page)))
+
+;; Maps the six buffers (128 KiB each to hold 65x513 BF16). 30 is _SC_PAGESIZE.
+(def- open-mem () -> Mem !ffi
+  (let* ((page (c-sysconf 30)) (body (fx* page (fx/ (fx+ 131071 page) page))))
+    (must! (fx> page 0) "sysconf(_SC_PAGESIZE) failed")
+    (make-mem page body (vec (map-guarded page body) (map-guarded page body) (map-guarded page body)
+                             (map-guarded page body) (map-guarded page body) (map-guarded page body)))))
+
+;; Unmaps buffers [i, 6).
+(def- close-mem! ((m Mem) (i i64)) -> i64 !ffi
+  (if (fx= i 6) 0
+    (progn
+      (c-munmap (fx- (at (mem-slots m) i) (mem-page m)) (fx+ (mem-body m) (fx* 2 (mem-page m))))
+      (close-mem! m (fx+ i 1)))))
+
+;; Address of n bytes in buffer i, touching the page after it (side 0) or the one before it (side 1).
+(def- place ((m Mem) (i i64) (n i64) (side i64)) -> i64
+  (must! (fx<= n (mem-body m)) "operand is larger than its buffer")
+  (fx+ (at (mem-slots m) i) (if (fx= side 0) (fx- (mem-body m) n) 0)))
+
+;; ---- Values and references ----
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Reads the bits of f32 element i.
+(def- bits@ ((p i64) (i i64)) -> i64 !ffi (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+;; Writes f32 bits at element i.
+(def- bits! ((p i64) (i i64) (b i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx> b 2147483647) (fx- b 4294967296) b)) 0))
+;; Reads i64 element i.
+(def- i64@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* i 8)))
+;; Reads BF16 element i.
+(def- u16@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-u16 p (fx* i 2)))
+;; Writes BF16 element i.
+(def- u16! ((p i64) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-u16 p (fx* i 2) v) 0))
+;; Quiet NaN from f32 bits 0x7fc00000.
+(def- nan () -> f64 (f32-bits->f64 2143289344))
+;; Positive infinity from f32 bits 0x7f800000, used for unbounded gaps.
+(def- inf () -> f64 (f32-bits->f64 2139095040))
+;; True when v is NaN.
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Ordered f64 <= (false on NaN), the local form of the f32_math macro.
+(def- f64<= ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+;; Larger of two gaps. NaN in either one gives infinity, so a NaN cell never passes a limit.
+(def- worse ((a f64) (b f64)) -> f64
+  (cond ((or (nan? a) (nan? b)) (inf))
+        ((f64> a b) a)
+        (t b)))
+
+;; Hashes a 32-bit coordinate.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Writes a random small integer in [-8, 8) as BF16 bits at element i of p. The values are exact in f32 and BF16.
+(def- small-bits ((v i64)) -> i64 (fxshr (f64->f32-bits (f64 v)) 16))
+
+;; Fills BF16 elements [i, n) of p with hashed small integers in [-8, 8).
+(def- fill-exact! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (u16! p i (small-bits (fx- (fxmod (mix32 (fx+ i seed)) 16) 8)))
+      (fill-exact! p (fx+ i 1) n seed))))
+
+;; Fills BF16 elements [i, n) of p with hashed values in [lo, lo + 2 * scale), narrowed to BF16 by truncation.
+(def- fill-gen! ((p i64) (i i64) (n i64) (seed i64) (lo f64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (u16! p i (fxand (fxshr (f64->f32-bits (f64+ lo (f64* scale (f64/ (f64 (mix32 (fx+ i seed))) 2147483648.0)))) 16) 65535))
+      (fill-gen! p (fx+ i 1) n seed lo scale))))
+
+;; Fills f32 elements [i, n) with full-mantissa values in [lo, lo + 2 * scale).
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (lo f64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64+ lo (f64* scale (f64/ (f64 (mix32 (fx+ i seed))) 2147483648.0))))
+      (fill! p (fx+ i 1) n seed lo scale))))
+
+;; Bit patterns of NaN, infinities, zeros, subnormals and values near the ends of the f32 range.
+(def- odd-bits () -> (vec i64)
+  #(2143289344 4290772992 2139095040 4286578688 0 2147483648 1 2147483649 8388607 8388608 2139095039 4286578687
+    1065353216 3212836864 2130706432 2143354880))
+
+;; Replaces about half of the f32 elements [i, n) with odd-bits.
+(def- fill-odd! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((h (mix32 (fx+ i seed))) (b (at (odd-bits) (fxand (fxshr h 8) 15))))
+      (if (fx= (fxand h 1) 0) (bits! p i b) 0)
+      (fill-odd! p (fx+ i 1) n seed))))
+
+;; Sets f32 elements [i, n) to v.
+(def- set-all! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i v) (set-all! p (fx+ i 1) n v))))
+
+;; Sets BF16 elements [i, n) to u16 value v.
+(def- set-all16! ((p i64) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (u16! p i v) (set-all16! p (fx+ i 1) n v))))
+
+;; Gap between f32 element i of got and want: 0 for equal bits, else relative to scale. exact also accepts any two
+;; NaNs; otherwise NaN in either cell gives NaN.
+(def- cell-gap ((got i64) (i i64) (want f64) (scale f64) (exact bool)) -> f64 !ffi
+  (let ((g (f32@ got i)))
+    (cond
+      ((and exact (nan? g) (nan? want)) 0.0)
+      ((or (nan? g) (nan? want)) (nan))
+      ((fx= (bits@ got i) (f64->f32-bits want)) 0.0)
+      (exact (inf))
+      ((f64= g want) 0.0)
+      (t (f64/ (absf (f64- g want)) scale)))))
+
+;; BF16 RNE reference for f32 bits x, as an unsigned 32-bit value in an i64. The generic hi/lo rule also holds
+;; for f32 subnormals (e = 0): 0x00008000 ties to 0x0000, 0x00400000 narrows to 0x0040, 0x00408001 rounds up to 0x0041, 0x007FFFFF to 0x0080.
+(def- ref-round ((x i64)) -> i64
+  (let* ((e (fxand (fxshr x 23) 255)) (m (fxand x 8388607)) (hi (fxshr x 16)) (lo (fxand x 65535)))
+    (cond
+      ((and (fx= e 255) (fx> m 0)) (fxor hi 64))
+      ((or (fx> lo 32768) (and (fx= lo 32768) (fx= (fxand hi 1) 1))) (fx+ hi 1))
+      (t hi))))
+
+;; Reads element i of a BF16 array as f64, exactly (for conversion oracles, never flushed).
+(def- bf@ ((tab i64) (i i64)) -> f64 !ffi (f32-bits->f64 (fxshl (u16@ tab i) 16)))
+
+;; Reads element i of a BF16 array as the dot-product helper sees it: subnormals flush to signed zero.
+(def- dp@ ((tab i64) (i i64)) -> f64 !ffi
+  (let ((h (u16@ tab i)))
+    (if (fx= (fxand h 32640) 0) (if (fx= (fxand h 32768) 0) 0.0 -0.0) (bf@ tab i))))
+
+;; f64 sum of K flushed BF16 products from (ao, bo), matching both dispatch paths. Exact for small-integer
+;; operands and for every exactly representable dot; round32 rounds each add to f32 for comparison on
+;; inexact sums, else the f64 sum rounds once.
+(def- dot-ref ((a i64) (ao i64) (b i64) (bo i64) (k i64) (acc f64) (round32 bool)) -> f64 !ffi
+  (if (fx= k 0) acc
+    (dot-ref a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)
+             (let ((v (f64* (dp@ a ao) (dp@ b bo))))
+               (if round32 (f32-round (f64+ acc (f32-round v))) (f64+ acc v)))
+             round32)))
+
+;; Worst gap over output cells [i, m * n).
+(def- gemm-gap ((a i64) (b i64) (c i64) (m i64) (n i64) (k i64) (round32 bool) (exact bool)
+                (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i (fx* m n)) err
+    (let* ((r (fx/ i n)) (col (fxmod i n))
+           (want (dot-ref a (fx* r k) b (fx* col k) k 0.0 round32)))
+      (gemm-gap a b c m n k round32 exact (fx+ i 1)
+                (worse err (cell-gap c i want (absf want) exact))))))
+
+;; Worst gap over output cells [i, m) of a GEMV.
+(def- gemv-gap ((a i64) (x i64) (y i64) (m i64) (k i64) (round32 bool) (exact bool)
+                (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i m) err
+    (gemv-gap a x y m k round32 exact (fx+ i 1)
+              (worse err (cell-gap y i (dot-ref a (fx* i k) x 0 k 0.0 round32)
+                                      (absf (dot-ref a (fx* i k) x 0 k 0.0 round32)) exact)))))
+
+;; ---- GEMM and GEMV cases ----
+
+;; One GEMM call on fresh exact data. The 64 bytes on each side of the output must keep their value.
+(def- gemm-case ((arm Arm) (mem Mem) (m i64) (n2 i64) (k i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((mn (fx* m n2)) (ab (fx* (fx* m k) 2)) (bb (fx* (fx* n2 k) 2)) (cb (fx* mn 4))
+         (a (place mem 1 ab side)) (b (place mem 2 bb side)) (c (place mem 0 cb side))
+         (pad (if (fx= side 0) (fx- c 64) (fx+ c cb))))
+    (fill-exact! a 0 (fx* m k) (fx+ seed 1))
+    (fill-exact! b 0 (fx* n2 k) (fx+ seed 2))
+    (ffi-memset c 165 cb)
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (gemm! (arm-gemm arm) m n2 k a b c)) "GEMM rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "GEMM wrote outside its output")
+    (gemm-gap a b c m n2 k nil t 0 0.0)))
+
+;; One GEMV call on fresh exact data.
+(def- gemv-case ((arm Arm) (mem Mem) (m i64) (k i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((ab (fx* (fx* m k) 2)) (xb (fx* k 2)) (yb (fx* m 4))
+         (a (place mem 1 ab side)) (x (place mem 2 xb side)) (y (place mem 0 yb side))
+         (pad (if (fx= side 0) (fx- y 64) (fx+ y yb))))
+    (fill-exact! a 0 (fx* m k) (fx+ seed 3))
+    (fill-exact! x 0 k (fx+ seed 4))
+    (ffi-memset y 165 yb)
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (gemv! (arm-gemv arm) m k a x y)) "GEMV rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "GEMV wrote outside its output")
+    (gemv-gap a x y m k nil t 0 0.0)))
+
+;; ---- Conversions ----
+
+;; Worst gap over widened elements [i, n): each result must equal its exact bits.
+(def- wide-gap ((dst i64) (src i64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (wide-gap dst src (fx+ i 1) n
+              (worse err (cell-gap dst i (bf@ src i) (absf (bf@ src i)) t)))))
+
+;; Worst gap over narrowed elements [i, n): each result must equal the integer RNE reference.
+(def- narrow-gap ((dst i64) (src i64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (narrow-gap dst src (fx+ i 1) n
+                (if (fx= (u16@ dst i) (ref-round (bits@ src i))) err (inf)))))
+
+;; Fills f32 elements [i, n) of src with the exact tie midpoint of BF16 value i.
+(def- fill-ties! ((src i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (bits! src i (fxor (fxshl i 16) 32768)) (fill-ties! src (fx+ i 1) n))))
+
+;; Fills f32 elements [i, n) with true normal ties: midpoint of BF16 (0x3f80 + i) for witness RNE on both paths.
+(def- fill-ties-normal! ((src i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (bits! src i (fxor (fxshl (fx+ 16256 i) 16) 32768)) (fill-ties-normal! src (fx+ i 1) n))))
+
+;; Fills f32 elements [i, n) of src with hashed bits over the full f32 range.
+(def- fill-bits! ((src i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (bits! src i (mix32 (fx+ i seed))) (fill-bits! src (fx+ i 1) n seed))))
+
+;; ---- Rejected and empty calls ----
+
+;; One argument change: position and new value.
+(type Edit (pair i64 i64))
+
+;; Calls kernel f of kind 0 (GEMM), 1 (GEMV), 2 (narrow) or 3 (widen) with one of two argument layouts.
+(def- call-kind! ((kind i64) (f i64) (a (vec i64))) -> i64 !ffi
+  (cond ((fx= kind 0) (gemm! f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5)))
+        ((fx= kind 1) (gemv! f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4)))
+        ((fx= kind 2) (cvt! f (at a 0) (at a 1) (at a 2)))
+        (t (cvt! f (at a 0) (at a 1) (at a 2)))))
+
+;; Requires that a kernel returns want for args with each edit applied, and that buffer m0 keeps the bytes saved
+;; in m5.
+(def- edits! ((label str) (m Mem) (kind i64) (f i64) (args (vec i64)) (want i64) (edits (list Edit))) -> i64 !ffi
+  (if (null edits) 0
+    (let* ((e (car edits)) (got (call-kind! kind f (vec-set args (car e) (cdr e)))))
+      (must! (and (fx= got want) (ffi-memeq (at (mem-slots m) 0) 0 (at (mem-slots m) 5) 0 (mem-body m)))
+             (cat label ": argument " (str (car e)) " = " (str (cdr e)) " of " (str args) " gave " (str got)
+                  " or wrote memory"))
+      (edits! label m kind f args want (cdr edits)))))
+
+;; Edits of the dimension arguments that every kernel must refuse.
+(def- shape-edits () -> (list Edit)
+  '((0 . -1) (0 . 1073741825) (0 . 1152921504606846975)))
+
+;; Byte offsets of the operands inside buffer 0 for the argument tests.
+(def- arena ((m Mem) (i i64)) -> i64 (fx+ (at (mem-slots m) 0) (fx* i 8192)))
+
+;; Overlap edits of output argument pos (nb bytes) against an operand of n bytes at p: the same start, 4 bytes
+;; shared at either end, one byte shared at either end, and bidirectional one-byte last-element overlaps (the
+;; output starts on the operand's last byte, or ends on the operand's first byte).
+(def- overlaps ((pos i64) (nb i64) (p i64) (n i64)) -> (list Edit)
+  (list (cons pos p) (cons pos (fx+ p (fx- n 4))) (cons pos (fx- p (fx- nb 4)))
+        (cons pos (fx- p 1)) (cons pos (fx+ p (fx- n 1))) (cons pos (fx+ (fx- p nb) 1))))
+
+;; Fills buffer 0 with small values and saves it in buffer 5.
+(def- save-arena! ((m Mem)) -> i64 !ffi
+  (ffi-memcpy (at (mem-slots m) 5) (at (mem-slots m) 0) (mem-body m)))
+
+;; GEMM with every bad argument, with every operand pair that overlaps, and with empty dimensions. Adjacent
+;; operands on either side must be accepted.
+(def- gemm-args! ((label str) (m Mem) (f i64)) -> i64 !ffi
+  (let* ((c (arena m 1)) (a (arena m 3)) (b (arena m 5)) (cb 884) (ab 578) (bb 442)
+         (args (vec 17 13 17 a b c))
+         (bad (append (shape-edits) '((1 . -1) (1 . 1073741825) (1 . 1073741825) (2 . -1) (2 . 1073741825)
+                                      (2 . 1152921504606846975) (3 . 0) (4 . 0) (5 . 0)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! label m 0 f args -1 bad)
+    (edits! (cat label ", empty m") m 0 f (vec-set args 0 0) -1
+            '((1 . -1) (2 . -1) (3 . 0) (4 . 0) (5 . 0)))
+    (edits! (cat label ", empty n") m 0 f (vec-set args 1 0) -1
+            '((0 . -1) (2 . -1) (3 . 0) (4 . 0) (5 . 0)))
+    (edits! (cat label ", empty k") m 0 f (vec-set args 2 0) -1
+            '((0 . -1) (1 . -1) (3 . 0) (4 . 0) (5 . 0)))
+    (edits! (cat label ", empty") m 0 f args 0 '((0 . 0) (1 . 0) (2 . 0)))
+    (edits! (cat label ", overlap") m 0 f args -1
+            (append (overlaps 5 cb a ab)
+                    (append (overlaps 5 cb b bb)
+                            (list (cons 5 (fx+ a 512)) (cons 5 (fx- b 1))))))
+    (must! (and (fx= 0 (call-kind! 0 f (vec-set args 5 (fx- a cb))))
+                (fx= 0 (call-kind! 0 f (vec-set args 5 (fx+ a ab))))
+                (fx= 0 (call-kind! 0 f (vec-set args 5 (fx- b cb))))
+                (fx= 0 (call-kind! 0 f (vec-set args 5 (fx+ b bb)))))
+           (cat label " must accept adjacent operands"))
+    0))
+
+;; GEMV with every bad argument and overlap, and with empty dimensions.
+(def- gemv-args! ((label str) (m Mem) (f i64)) -> i64 !ffi
+  (let* ((y (arena m 1)) (a (arena m 3)) (x (arena m 5)) (yb 68) (ab 578) (xb 34)
+         (args (vec 17 17 a x y))
+         (bad (append (shape-edits) '((1 . -1) (1 . 1073741825) (2 . 0) (3 . 0) (4 . 0)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! label m 1 f args -1 bad)
+    (edits! (cat label ", empty m") m 1 f (vec-set args 0 0) -1 '((1 . -1) (2 . 0) (3 . 0) (4 . 0)))
+    (edits! (cat label ", empty k") m 1 f (vec-set args 1 0) -1 '((0 . -1) (2 . 0) (3 . 0) (4 . 0)))
+    (edits! (cat label ", empty") m 1 f args 0 '((0 . 0) (1 . 0)))
+    (edits! (cat label ", overlap") m 1 f args -1
+            (append (overlaps 4 yb a ab) (overlaps 4 yb x xb)))
+    (must! (and (fx= 0 (call-kind! 1 f (vec-set args 4 (fx- a yb))))
+                (fx= 0 (call-kind! 1 f (vec-set args 4 (fx+ a ab))))
+                (fx= 0 (call-kind! 1 f (vec-set args 4 (fx- x yb))))
+                (fx= 0 (call-kind! 1 f (vec-set args 4 (fx+ x xb)))))
+           (cat label " must accept adjacent operands"))
+    0))
+
+;; Conversions with every bad argument and overlap, and with empty dimensions.
+(def- cvt-args! ((m Mem) (f2b i64) (b2f i64)) -> i64 !ffi
+  (let* ((dst (arena m 1)) (src (arena m 3)) (args2 (vec 17 dst src)) (args3 (vec 17 dst src))
+         (bad2 (append (shape-edits) '((1 . 0) (2 . 0))))
+         (bad3 (append (shape-edits) '((1 . 0) (2 . 0))))
+         (ov2 (list (cons 1 src) (cons 1 (fx+ src 64)) (cons 1 (fx- src 33)) (cons 1 (fx+ src 67))))
+         (ov3 (list (cons 1 src) (cons 1 (fx+ src 30)) (cons 1 (fx- src 67)) (cons 1 (fx+ src 33)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! "narrow" m 2 f2b args2 -1 bad2)
+    (edits! "narrow, empty" m 2 f2b args2 0 '((0 . 0)))
+    (edits! "narrow, empty with null" m 2 f2b (vec-set args2 0 0) -1 '((1 . 0) (2 . 0)))
+    (edits! "widen" m 3 b2f args3 -1 bad3)
+    (edits! "widen, empty" m 3 b2f args3 0 '((0 . 0)))
+    (edits! "widen, empty with null" m 3 b2f (vec-set args3 0 0) -1 '((1 . 0) (2 . 0)))
+    (edits! "narrow, overlap" m 2 f2b args2 -1 ov2)
+    (edits! "widen, overlap" m 3 b2f args3 -1 ov3)
+    (must! (and (fx= 0 (call-kind! 2 f2b (vec-set args2 1 (fx- src 34))))
+                (fx= 0 (call-kind! 2 f2b (vec-set args2 1 (fx+ src 68))))
+                (fx= 0 (call-kind! 3 b2f (vec-set args3 1 (fx- src 68))))
+                (fx= 0 (call-kind! 3 b2f (vec-set args3 1 (fx+ src 34)))))
+           "conversions must accept adjacent operands")))
+
+;; True when every element of xs is v.
+(def- all-are? ((v i64) (xs (list i64))) -> bool (or (null xs) (and (fx= (car xs) v) (all-are? v (cdr xs)))))
+
+;; Checks the range test on nested, partial, adjacent, empty and wrapping ranges, also above 2^32 and 2^63.
+(def- check-ovl! ((f i64)) -> i64 !ffi
+  (must! (all-are? 1 (list
+           (ovl! f 100 11 110 10) (ovl! f 110 10 100 11) (ovl! f 100 10 100 10) (ovl! f 100 100 150 1)
+           (ovl! f 150 1 100 100) (ovl! f 9223372036854775800 16 9223372036854775808 8)
+           (ovl! f 18446744073709551600 17 100 8) (ovl! f 100 8 18446744073709551600 32)
+           (ovl! f 18446744073709551600 8 18446744073709551607 1) (ovl! f 100 18446744073709551615 50 10)
+           (ovl! f 4294967296 4294967296 4294967296 4294967296) (ovl! f 4294967196 4294967296 0 4294967296)
+           (ovl! f 100 0 18446744073709551600 32) (ovl! f 18446744073709551600 32 100 0)))
+         "ranges that share a byte must overlap")
+  (must! (all-are? 0 (list
+           (ovl! f 100 10 110 10) (ovl! f 110 10 100 10) (ovl! f 100 0 100 10) (ovl! f 100 10 105 0) (ovl! f 0 0 0 0)
+           (ovl! f 9223372036854775800 8 9223372036854775808 8) (ovl! f 18446744073709551600 16 100 8)
+           (ovl! f 18446744073709551600 8 18446744073709551608 8) (ovl! f 16 8 9223372036854775824 8)
+           (ovl! f 4294967296 4294967296 8589934592 4294967296) (ovl! f 0 4294967296 4294967296 1)))
+         "ranges that share no byte must not overlap"))
+
+;; ---- Finite extremes and FP exceptions ----
+
+;; x86-64 Linux FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW. Inexact and underflow are not part of this check.
+(def- fp-exceptions () -> i64 13)
+
+;; Accepts (rc, flags) only when both parts are right; otherwise stops the suite with a label.
+(def- check-fenv! ((label str) (rc i64) (flags i64)) -> i64 !ffi
+  (must! (and (fx= rc 0) (fx= flags 0)) (cat label ": fetestexcept=" (str flags) ", rc=" (str rc))))
+
+;; True when this process propagates FE_OVERFLOW (Valgrind does not, so the kernel FE_OVERFLOW
+;; assertion is gated on this self-test; the Inf value itself is still checked).
+(def- fe-ovf-visible? () -> bool !ffi
+  (progn
+    (c-feclearexcept 31)
+    (let ((z (f64* 1.0e308 1.0e308)))
+      (and (f64= z (f64/ 1.0 0.0)) (fx> (fxand (c-fetestexcept 31) 8) 0)))))
+
+;; True when this process propagates FE_INVALID (Valgrind does not).
+(def- fe-inv-visible? () -> bool !ffi
+  (progn
+    (c-feclearexcept 31)
+    (let ((z (f64/ 0.0 0.0)))
+      (and (nan? z) (fx> (fxand (c-fetestexcept 31) 1) 0)))))
+
+;; One extreme GEMM: m, n, k are 3, 2 and 4 with 1.7e38 (0x7eff) and 1.5e-36-like (0x03fb) lanes, one product
+;; row and one exact-zero row (row 2 all zeros, so C row 2 must be +0.0). Every product and sum stays finite,
+;; so no listed exception may fire. Subnormal 0x0001 factors flush to zero on both paths.
+(def- extreme-gemm! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((cb 24) (ab 24) (bb 16) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0))
+         (args (vec 3 2 4 a b c)))
+    (u16! a 0 32511) (u16! a 1 16384) (u16! a 2 0) (u16! a 3 0)
+    (u16! a 4 32511) (u16! a 5 0) (u16! a 6 0) (u16! a 7 0)
+    (u16! a 8 0) (u16! a 9 0) (u16! a 10 0) (u16! a 11 0)
+    (u16! b 0 1019) (u16! b 1 16256) (u16! b 2 1) (u16! b 3 16384)
+    (u16! b 4 16384) (u16! b 5 1019) (u16! b 6 0) (u16! b 7 1)
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (call-kind! 0 (arm-gemm arm) args)))
+      (check-fenv! (cat (arm-name arm) " extreme GEMM") rc (c-fetestexcept (fp-exceptions))))
+    (must! (and (f64= 0.0 (gemm-gap a b c 3 2 4 t t 0 0.0))
+                (fx= (bits@ c 4) 0) (fx= (bits@ c 5) 0))
+           (cat (arm-name arm) " extreme GEMM gave a wrong value"))))
+
+;; One extreme GEMV: 1.5e-36 times -1.1e-8 (a tiny underflow-near product) in row 0, then two exact-zero rows
+;; (rows 1 and 2 all zeros, so y[1] and y[2] must be +0.0; the test checks y[2]). No listed exception fires.
+(def- extreme-gemv! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((xb 8) (yb 12) (ab 24) (a (place m 1 ab 0)) (x (place m 2 xb 0)) (y (place m 0 yb 0))
+         (args (vec 3 4 a x y)))
+    (u16! a 0 1019) (u16! a 1 0) (u16! a 2 0) (u16! a 3 0)
+    (u16! a 4 0) (u16! a 5 0) (u16! a 6 0) (u16! a 7 0)
+    (u16! a 8 0) (u16! a 9 0) (u16! a 10 0) (u16! a 11 0)
+    (u16! x 0 45633) (u16! x 1 0) (u16! x 2 0) (u16! x 3 0)
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (call-kind! 1 (arm-gemv arm) args)))
+      (check-fenv! (cat (arm-name arm) " extreme GEMV") rc (c-fetestexcept (fp-exceptions))))
+    (must! (fx= (bits@ y 2) 0) (cat (arm-name arm) " extreme GEMV gave a wrong value"))))
+
+;; Conversions of finite extremes: 1e38, 1e-38, subnormals, signed zeros and ties, with no listed exception.
+(def- extreme-cvt! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((sb 64) (db 128) (src (place m 1 sb 0)) (dst (place m 2 db 0)) (wdst (place m 3 64 0))
+         (src16 (place m 4 32 0)))
+    (f32! src 0 1.0e38)
+    (f32! src 1 -1.0e38)
+    (f32! src 2 1.0e-38)
+    (f32! src 3 -1.0e-38)
+    (bits! src 4 1)
+    (bits! src 5 2147483649)
+    (f32! src 6 0.0)
+    (f32! src 7 -0.0)
+    (f32! src 8 1.0)
+    (f32! src 9 1.5)
+    (u16! src16 0 32511)
+    (u16! src16 1 1)
+    (u16! src16 2 32768)
+    (u16! src16 3 0)
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (cvt! (arm-f2b arm) 10 dst src)))
+      (check-fenv! (cat (arm-name arm) " extreme narrowing") rc (c-fetestexcept (fp-exceptions))))
+    (must! (and (fx= (u16@ dst 4) 0) (fx= (u16@ dst 5) 32768) (fx= (u16@ dst 6) 0) (fx= (u16@ dst 7) 32768))
+           (cat (arm-name arm) " extreme narrowing gave a wrong value"))
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((wide-rc (cvt! (arm-b2f arm) 4 wdst src16)))
+      (check-fenv! (cat (arm-name arm) " extreme widening") wide-rc (c-fetestexcept (fp-exceptions))))
+    (must! (and (fx= (bits@ wdst 1) 65536) (fx= (bits@ wdst 2) 2147483648))
+           (cat (arm-name arm) " extreme widening gave a wrong value"))))
+
+;; Wide extremes at K = 64 so v512-dpbf16ps runs: 0x0040 * 2^100 flushes to 0.0 on both K = 31 and K = 64,
+;; and a 2.0 * 2.0 row gives the exact sum. Also checks K = 31 and K = 32 agree on the subnormal vector.
+(def- extreme-wide! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((cb 4096) (ab 256) (bb 256) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0)))
+    ;; Subnormal row: all 0x0040 (subnormal) times all 0x7180 (2^100).
+    (set-all16! a 0 64 64)
+    (set-all16! b 0 64 29056)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1 1 31 a b c)) "wide GEMM k=31 rejected")
+    (must! (f64= 0.0 (f32@ c 0)) (cat (arm-name arm) " subnormal k=31 did not flush to 0.0"))
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1 1 32 a b c)) "wide GEMM k=32 rejected")
+    (must! (f64= 0.0 (f32@ c 0)) (cat (arm-name arm) " subnormal k=32 did not flush to 0.0"))
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1 1 64 a b c)) "wide GEMM k=64 rejected")
+    (must! (f64= 0.0 (f32@ c 0)) (cat (arm-name arm) " subnormal k=64 did not flush to 0.0"))
+    ;; Exact 2.0 row at K = 64: 64 * 4 = 256.
+    (set-all16! a 0 64 16384)
+    (set-all16! b 0 64 16384)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1 1 64 a b c)) "wide GEMM 2x2 k=64 rejected")
+    (must! (f64= 256.0 (f32@ c 0)) (cat (arm-name arm) " k=64 exact 2x2 sum wrong"))
+    ;; Same flush through GEMV at K = 31 and K = 64.
+    (set-all16! a 0 64 64)
+    (set-all16! b 0 64 29056)
+    (must! (fx= 0 (gemv! (arm-gemv arm) 1 31 a b c)) "wide GEMV k=31 rejected")
+    (must! (f64= 0.0 (f32@ c 0)) (cat (arm-name arm) " GEMV subnormal k=31 did not flush"))
+    (must! (fx= 0 (gemv! (arm-gemv arm) 1 64 a b c)) "wide GEMV k=64 rejected")
+    (must! (f64= 0.0 (f32@ c 0)) (cat (arm-name arm) " GEMV subnormal k=64 did not flush"))
+    0))
+
+;; Fills elements [i, k) of a and b with exact 1.0 (BF16 0x3f80 = 16256), tail-recursively.
+(def- fill-ones! ((a i64) (b i64) (i i64) (k i64)) -> i64 !ffi
+  (if (fx>= i k) 0
+    (progn
+      (u16! a i 16256)
+      (u16! b i 16256)
+      (fill-ones! a b (fx+ i 1) k))))
+
+;; Fills elements [i, q) 32-bit words of a and b with pat (2 BF16 each), tail-recursively.
+(def- fill-ones64! ((a i64) (b i64) (i i64) (q i64) (pat i64)) -> i64 !ffi
+  (if (fx>= i q) 0
+    (progn
+      (ffi-write-i32 a (fx* i 4) pat)
+      (ffi-write-i32 b (fx* i 4) pat)
+      (fill-ones64! a b (fx+ i 1) q pat))))
+
+;; Large-k stall check: K = 16777316 ones must be exact on both paths. Uses big mmap (32 MiB per operand).
+(def- extreme-largek! ((arm Arm) (m Mem)) -> i64 (!ffi !io)
+  (let* ((k 16777316) (num (fx* k 2))
+         (a (big num)) (b (big num)) (c (big 4)))
+    (fill-ones! a b 0 k)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1 1 k a b c)) "large-k GEMM rejected")
+    (must! (f64= 16777316.0 (f32@ c 0)) (cat (arm-name arm) " large-k ones stalled: got " (str (f32@ c 0))))
+    (unmap-all! (list a num b num c 4))
+    0))
+
+;; ---- Vector-length extremes, cancellation and general inexact inputs ----
+
+;; Fills BF16 elements [i, n) of p with an extreme pattern (2^127, -2^127, subnormal, Inf, NaN, tiny/large).
+(def- fill-extreme! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (cond
+                ((fx= (fxmod i 8) 0) 32512)
+                ((fx= (fxmod i 8) 1) 65280)
+                ((fx= (fxmod i 8) 2) 64)
+                ((fx= (fxmod i 8) 3) 32640)
+                ((fx= (fxmod i 8) 4) 32704)
+                ((fx= (fxmod i 8) 5) 1)
+                ((fx= (fxmod i 8) 6) 32511)
+                (t 1019))))
+      (u16! p i v)
+      (fill-extreme! p (fx+ i 1) n))))
+
+;; Same pattern without Inf/NaN (finite only), for the FE-exception check.
+(def- fill-finite! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (cond
+                ((fx= (fxmod i 6) 0) 32512)
+                ((fx= (fxmod i 6) 1) 65280)
+                ((fx= (fxmod i 6) 2) 64)
+                ((fx= (fxmod i 6) 3) 32511)
+                ((fx= (fxmod i 6) 4) 1)
+                (t 1019))))
+      (u16! p i v)
+      (fill-finite! p (fx+ i 1) n))))
+
+;; Extreme value at global index i (same table as fill-extreme! below, reusable with a per-row offset).
+(def- extreme-at ((i i64)) -> i64
+  (cond ((fx= (fxmod i 8) 0) 32512)
+        ((fx= (fxmod i 8) 1) 65280)
+        ((fx= (fxmod i 8) 2) 64)
+        ((fx= (fxmod i 8) 3) 32640)
+        ((fx= (fxmod i 8) 4) 32704)
+        ((fx= (fxmod i 8) 5) 1)
+        ((fx= (fxmod i 8) 6) 32511)
+        (t 1019)))
+
+;; Fills elements [i, n) of p with extreme-at(i + off), tail-recursively.
+(def- fill-extreme-off-rec! ((p i64) (i i64) (n i64) (off i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (u16! p i (extreme-at (fx+ i off))) (fill-extreme-off-rec! p (fx+ i 1) n off))))
+
+;; Fills [base, base + k) with the extreme table shifted by off, so different rows or columns use different data.
+(def- fill-extreme-off! ((p i64) (base i64) (k i64) (off i64)) -> i64 !ffi
+  (fill-extreme-off-rec! p base (fx+ base k) off))
+
+;; Fills every BF16 row [r*k, (r+1)*k) of a [m, k] matrix with the extreme table.
+(def- fill-extreme-rows! ((p i64) (r i64) (m i64) (k i64) (step i64) (start i64)) -> i64 !ffi
+  (if (fx>= r m) 0
+    (progn
+      (fill-extreme-off! p (fx* r k) k (fx+ start (fx* r step)))
+      (fill-extreme-rows! p (fx+ r 1) m k step start))))
+
+;; BF16 bits for small exact integer v (1..9 used below, never flushed).
+(def- small16 ((v i64)) -> i64 (fxshr (f64->f32-bits (f64 v)) 16))
+
+;; Cancelling A row [base, base+k): first k-2 alternate +2^127/-2^127, then small (exact), then +0.
+(def- fill-a-cancel-rec! ((p i64) (i i64) (base i64) (k i64) (small i64)) -> i64 !ffi
+  (if (fx>= i (fx- k 2)) 0
+    (progn
+      (u16! p (fx+ base i) (if (fx= (fxmod i 2) 0) 32512 65280))
+      (fill-a-cancel-rec! p (fx+ i 1) base k small))))
+
+(def- fill-a-cancel! ((p i64) (base i64) (k i64) (small i64)) -> i64 !ffi
+  (progn
+    (fill-a-cancel-rec! p 0 base k small)
+    (u16! p (fx+ base (fx- k 2)) (small16 small))
+    (u16! p (fx+ base (fx- k 1)) 0)
+    0))
+
+;; Cancelling B row [base, base+k): first k-2 all 2^127, then small, then +0, so products cancel except small*small.
+(def- fill-b-cancel-rec! ((p i64) (i i64) (base i64) (k i64)) -> i64 !ffi
+  (if (fx>= i (fx- k 2)) 0
+    (progn
+      (u16! p (fx+ base i) 32512)
+      (fill-b-cancel-rec! p (fx+ i 1) base k))))
+
+(def- fill-b-cancel! ((p i64) (base i64) (k i64) (small i64)) -> i64 !ffi
+  (progn
+    (fill-b-cancel-rec! p 0 base k)
+    (u16! p (fx+ base (fx- k 2)) (small16 small))
+    (u16! p (fx+ base (fx- k 1)) 0)
+    0))
+
+;; Fills every row of a [m, k] matrix with fill-a-cancel! and per-row small = row + 1 (1..m).
+(def- fill-a-cancel-rows! ((p i64) (r i64) (m i64) (k i64)) -> i64 !ffi
+  (if (fx>= r m) 0 (progn (fill-a-cancel! p (fx* r k) k (fx+ r 1)) (fill-a-cancel-rows! p (fx+ r 1) m k))))
+
+;; Fills every row of a [n, k] matrix with fill-b-cancel! and per-row small = row + 1 (1..n).
+(def- fill-b-cancel-rows! ((p i64) (r i64) (n i64) (k i64)) -> i64 !ffi
+  (if (fx>= r n) 0 (progn (fill-b-cancel! p (fx* r k) k (fx+ r 1)) (fill-b-cancel-rows! p (fx+ r 1) n k))))
+
+;; Cross-pair A row [base, base+k): [+,+,-,-] then zeros except small at k-2 and +0 at k-1.
+(def- fill-a-cross! ((p i64) (base i64) (k i64) (small i64)) -> i64 !ffi
+  (progn
+    (u16! p base 32512)
+    (u16! p (fx+ base 1) 32512)
+    (u16! p (fx+ base 2) 65280)
+    (u16! p (fx+ base 3) 65280)
+    (set-all16! p (fx+ base 4) (fx+ base (fx- k 2)) 0)
+    (u16! p (fx+ base (fx- k 2)) (small16 small))
+    (u16! p (fx+ base (fx- k 1)) 0)
+    0))
+
+;; Cross-pair B row: [2^127,2^127,2^127,2^127] then zeros except small at k-2 and +0 at k-1.
+(def- fill-b-cross! ((p i64) (base i64) (k i64) (small i64)) -> i64 !ffi
+  (progn
+    (u16! p base 32512)
+    (u16! p (fx+ base 1) 32512)
+    (u16! p (fx+ base 2) 32512)
+    (u16! p (fx+ base 3) 32512)
+    (set-all16! p (fx+ base 4) (fx+ base (fx- k 2)) 0)
+    (u16! p (fx+ base (fx- k 2)) (small16 small))
+    (u16! p (fx+ base (fx- k 1)) 0)
+    0))
+
+(def- fill-a-cross-rows! ((p i64) (r i64) (m i64) (k i64)) -> i64 !ffi
+  (if (fx>= r m) 0 (progn (fill-a-cross! p (fx* r k) k (fx+ r 1)) (fill-a-cross-rows! p (fx+ r 1) m k))))
+
+(def- fill-b-cross-rows! ((p i64) (r i64) (n i64) (k i64)) -> i64 !ffi
+  (if (fx>= r n) 0 (progn (fill-b-cross! p (fx* r k) k (fx+ r 1)) (fill-b-cross-rows! p (fx+ r 1) n k))))
+
+;; M1, one K: GEMM/GEMV with extreme patterns, every output cell checked exactly against the f64 oracle.
+(def- extreme-vector-k! ((arm Arm) (m Mem) (k i64)) -> i64 !ffi
+  (let* ((nm (arm-name arm)) (mrows 3) (ncols 3)
+         (ab (fx* (fx* mrows k) 2)) (bb (fx* (fx* ncols k) 2)) (cb (fx* (fx* mrows ncols) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)))
+    (fill-extreme! a 0 (fx* mrows k))
+    (fill-extreme! b 0 (fx* ncols k))
+    (must! (fx= 0 (gemm! (arm-gemm arm) mrows ncols k a b c)) "vector GEMM rejected")
+    (must! (f64= 0.0 (gemm-gap a b c mrows ncols k nil t 0 0.0))
+           (cat nm " vector GEMM k=" (str k) ": a cell differs from both-paths oracle"))
+    (let* ((xb (fx* k 2)) (yb (fx* mrows 4)) (x (place m 2 xb 0)) (y (place m 0 yb 0)))
+      (fill-extreme! x 0 k)
+      (must! (fx= 0 (gemv! (arm-gemv arm) mrows k a x y)) "vector GEMV rejected")
+      (must! (f64= 0.0 (gemv-gap a x y mrows k nil t 0 0.0))
+             (cat nm " vector GEMV k=" (str k) ": a cell differs from both-paths oracle")))))
+
+;; M1: K = 33, 47 and 65 masked tails over extreme patterns.
+(def- extreme-vector! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (extreme-vector-k! arm m 33)
+  (extreme-vector-k! arm m 47)
+  (extreme-vector-k! arm m 65)
+  (print (cat "[PASS] " (arm-name arm) " vector-length extremes K=33,47,65 (Inf, NaN, subnormal, 2^127, every cell)"))
+  0)
+
+;; Finite-only pattern with every product in [1, 2^120] up to flush-to-zero, so every sum is a normal f32.
+(def- fill-mid! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (cond
+                ((fx= (fxmod i 6) 0) 23936)
+                ((fx= (fxmod i 6) 1) 56704)
+                ((fx= (fxmod i 6) 2) 64)
+                ((fx= (fxmod i 6) 3) 1)
+                ((fx= (fxmod i 6) 4) 16384)
+                (t 16256))))
+      (u16! p i v)
+      (fill-mid! p (fx+ i 1) n))))
+
+;; M1 finite-only tails at n = 33, 47 and 65: no invalid, overflow or divide exception fires.
+(def- extreme-vector-fe! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((k 65) (mrows 3) (ncols 3)
+         (ab (fx* (fx* mrows k) 2)) (bb (fx* (fx* ncols k) 2)) (cb (fx* (fx* mrows ncols) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)))
+    (fill-mid! a 0 (fx* mrows k))
+    (fill-mid! b 0 (fx* ncols k))
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (gemm! (arm-gemm arm) mrows ncols k a b c)))
+      (check-fenv! (cat (arm-name arm) " vector finite GEMM") rc (c-fetestexcept (fp-exceptions))))
+    (must! (f64= 0.0 (gemm-gap a b c mrows ncols k nil t 0 0.0)) "vector finite GEMM cell wrong")
+    (let* ((xb (fx* k 2)) (yb (fx* mrows 4)) (x (place m 2 xb 0)) (y (place m 0 yb 0)))
+      (fill-mid! x 0 k)
+      (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+      (let ((rc (gemv! (arm-gemv arm) mrows k a x y)))
+        (check-fenv! (cat (arm-name arm) " vector finite GEMV") rc (c-fetestexcept (fp-exceptions))))
+      (must! (f64= 0.0 (gemv-gap a x y mrows k nil t 0 0.0)) "vector finite GEMV cell wrong"))
+    0))
+
+;; M2, one K and one M/N: GEMM/GEMV with extreme patterns distinct in every row and column (4-row kernels).
+;; A rows use extreme table offset r*5, B rows use c*3+2, X uses offset 7, so no two rows coincide when
+;; K is a multiple of 8 and reading the wrong row or disabling any one repair site changes a cell.
+(def- extreme-4row-one! ((arm Arm) (m Mem) (k i64) (mrows i64) (ncols i64)) -> i64 !ffi
+  (let* ((nm (arm-name arm))
+         (ab (fx* (fx* mrows k) 2)) (bb (fx* (fx* ncols k) 2)) (cb (fx* (fx* mrows ncols) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)))
+    (fill-extreme-rows! a 0 mrows k 5 0)
+    (fill-extreme-rows! b 0 ncols k 3 2)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mrows ncols k a b c)) "4-row extreme GEMM rejected")
+    (must! (f64= 0.0 (gemm-gap a b c mrows ncols k nil t 0 0.0))
+           (cat nm " 4-row extreme GEMM m=" (str mrows) " n=" (str ncols) " k=" (str k) ": cell differs from oracle"))
+    (let* ((xb (fx* k 2)) (yb (fx* mrows 4)) (x (place m 2 xb 0)) (y (place m 0 yb 0)))
+      (fill-extreme-off! x 0 k 7)
+      (must! (fx= 0 (gemv! (arm-gemv arm) mrows k a x y)) "4-row extreme GEMV rejected")
+      (must! (f64= 0.0 (gemv-gap a x y mrows k nil t 0 0.0))
+             (cat nm " 4-row extreme GEMV m=" (str mrows) " k=" (str k) ": cell differs from oracle")))))
+
+;; M2: every M=4..9 (and N=M) at K=32,33,47,64,65 so bf16-gemv4 and bf16-gemm4 always run.
+(def- extreme-4row! ((arm Arm) (m Mem) (mm i64)) -> i64 !ffi
+  (if (fx> mm 9) 0
+    (progn
+      (extreme-4row-one! arm m 32 mm mm)
+      (extreme-4row-one! arm m 33 mm mm)
+      (extreme-4row-one! arm m 47 mm mm)
+      (extreme-4row-one! arm m 64 mm mm)
+      (extreme-4row-one! arm m 65 mm mm)
+      (extreme-4row! arm m (fx+ mm 1)))))
+
+;; M2, one K and one M/N: cancelling 2^127 pairs with distinct small products smallA*smallB per cell.
+;; Every cell needs the per-cell f64 repair (wide gives Inf/NaN first); disabling any one of the eight
+;; gemv4/gemm4 repair sites or reading the wrong row gives a different cell than (r+1)*(c+1).
+(def- cancel-4row-one! ((arm Arm) (m Mem) (k i64) (mrows i64) (ncols i64)) -> i64 !ffi
+  (let* ((nm (arm-name arm))
+         (ab (fx* (fx* mrows k) 2)) (bb (fx* (fx* ncols k) 2)) (cb (fx* (fx* mrows ncols) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)))
+    (fill-a-cancel-rows! a 0 mrows k)
+    (fill-b-cancel-rows! b 0 ncols k)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mrows ncols k a b c)) "4-row cancel GEMM rejected")
+    (must! (f64= 0.0 (gemm-gap a b c mrows ncols k nil t 0 0.0))
+           (cat nm " 4-row cancel GEMM m=" (str mrows) " n=" (str ncols) " k=" (str k) ": cell differs from (r+1)*(c+1)"))
+    (let* ((xb (fx* k 2)) (yb (fx* mrows 4)) (x (place m 2 xb 0)) (y (place m 0 yb 0)))
+      (fill-b-cancel! x 0 k 1)
+      (must! (fx= 0 (gemv! (arm-gemv arm) mrows k a x y)) "4-row cancel GEMV rejected")
+      (must! (f64= 0.0 (gemv-gap a x y mrows k nil t 0 0.0))
+             (cat nm " 4-row cancel GEMV m=" (str mrows) " k=" (str k) ": cell differs from r+1")))))
+
+(def- cancel-4row! ((arm Arm) (m Mem) (mm i64)) -> i64 !ffi
+  (if (fx> mm 9) 0
+    (progn
+      (cancel-4row-one! arm m 32 mm mm)
+      (cancel-4row-one! arm m 33 mm mm)
+      (cancel-4row-one! arm m 64 mm mm)
+      (cancel-4row-one! arm m 65 mm mm)
+      (cancel-4row! arm m (fx+ mm 1)))))
+
+;; M2 cross-pair at M=4..9: [+,+,-,-] overflows each lane to Inf/-Inf, reduction NaN, repair gives (r+1)*(c+1).
+(def- cross-4row-one! ((arm Arm) (m Mem) (k i64) (mrows i64) (ncols i64)) -> i64 !ffi
+  (let* ((nm (arm-name arm))
+         (ab (fx* (fx* mrows k) 2)) (bb (fx* (fx* ncols k) 2)) (cb (fx* (fx* mrows ncols) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)))
+    (fill-a-cross-rows! a 0 mrows k)
+    (fill-b-cross-rows! b 0 ncols k)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mrows ncols k a b c)) "4-row cross GEMM rejected")
+    (must! (f64= 0.0 (gemm-gap a b c mrows ncols k nil t 0 0.0))
+           (cat nm " 4-row cross GEMM m=" (str mrows) " n=" (str ncols) " k=" (str k) ": cell differs from (r+1)*(c+1)"))
+    (let* ((xb (fx* k 2)) (yb (fx* mrows 4)) (x (place m 2 xb 0)) (y (place m 0 yb 0)))
+      (fill-b-cross! x 0 k 1)
+      (must! (fx= 0 (gemv! (arm-gemv arm) mrows k a x y)) "4-row cross GEMV rejected")
+      (must! (f64= 0.0 (gemv-gap a x y mrows k nil t 0 0.0))
+             (cat nm " 4-row cross GEMV m=" (str mrows) " k=" (str k) ": cell differs from r+1")))))
+
+(def- cross-4row! ((arm Arm) (m Mem) (mm i64)) -> i64 !ffi
+  (if (fx> mm 9) 0
+    (progn
+      (cross-4row-one! arm m 32 mm mm)
+      (cross-4row-one! arm m 33 mm mm)
+      (cross-4row-one! arm m 65 mm mm)
+      (cross-4row! arm m (fx+ mm 1)))))
+
+;; Extreme-value table sweep at M=4..9 (k=4), exercising 4-row GEMM/GEMV repair cells across every nonfinite
+;; and overflow extreme in the table against the f64 oracle.
+(def- overflow-4row-one! ((arm Arm) (m Mem) (mrows i64) (ncols i64)) -> i64 !ffi
+  (let* ((k 4) (ab (fx* (fx* mrows k) 2)) (bb (fx* (fx* ncols k) 2)) (cb (fx* (fx* mrows ncols) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)))
+    (fill-extreme-rows! a 0 mrows k 1 1)
+    (fill-extreme-rows! b 0 ncols k 1 3)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mrows ncols k a b c)) "4-row overflow GEMM rejected")
+    (must! (f64= 0.0 (gemm-gap a b c mrows ncols k nil t 0 0.0))
+           (cat (arm-name arm) " 4-row overflow GEMM m=" (str mrows) ": cell differs from oracle"))
+    (let* ((xb (fx* k 2)) (yb (fx* mrows 4)) (x (place m 2 xb 0)) (y (place m 0 yb 0)))
+      (fill-extreme-off! x 0 k 5)
+      (must! (fx= 0 (gemv! (arm-gemv arm) mrows k a x y)) "4-row overflow GEMV rejected")
+      (must! (f64= 0.0 (gemv-gap a x y mrows k nil t 0 0.0))
+             (cat (arm-name arm) " 4-row overflow GEMV m=" (str mrows) ": cell differs from oracle")))))
+
+(def- overflow-4row! ((arm Arm) (m Mem) (mm i64)) -> i64 !ffi
+  (if (fx> mm 9) 0 (progn (overflow-4row-one! arm m mm mm) (overflow-4row! arm m (fx+ mm 1)))))
+
+;; M5, one K: cancelling 2^127 pairs, GEMM/GEMV cell exactly 0.0 with no FE flags.
+(def- cancel-127-k! ((arm Arm) (m Mem) (k i64)) -> i64 !ffi
+  (let* ((nm (arm-name arm))
+         (cb 4096) (ab 1024) (bb 1024) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0)))
+    (fill-cancel! a 0 64)
+    (set-all16! b 0 64 32512)
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (gemm! (arm-gemm arm) 1 1 k a b c)))
+      (check-fenv! (cat nm " cancelling 2^127 GEMM k=" (str k)) rc (c-fetestexcept (fp-exceptions))))
+    (must! (and (fx= (bits@ c 0) 0) (f64= 0.0 (f32@ c 0)))
+           (cat nm " cancelling 2^127 GEMM k=" (str k) " is not exact +0.0"))
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (gemv! (arm-gemv arm) 1 k a b c)))
+      (check-fenv! (cat nm " cancelling 2^127 GEMV k=" (str k)) rc (c-fetestexcept (fp-exceptions))))
+    (must! (f64= 0.0 (f32@ c 0))
+           (cat nm " cancelling 2^127 GEMV k=" (str k) " is not exact +0.0"))
+    0))
+
+;; M5: cancelling 2^127 pairs at even K = 64, 32 and 48 (sums cancel to exact +0.0).
+(def- cancel-127! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (cancel-127-k! arm m 64)
+  (cancel-127-k! arm m 32)
+  (cancel-127-k! arm m 48)
+  (print (cat "[PASS] " (arm-name arm) " cancelling 2^127 pairs K=64,32,48 (exact +0.0): fetestexcept=0"))
+  0)
+
+;; M5: cross-pair cancellation [+,+,-,-] overflow to NaN on the vector pair sums and needs the per-cell
+;; f64 recompute for exact +0.0. On the wide arm FE_INVALID is set; on the fallback arm it is not.
+(def- cancel-cross! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((nm (arm-name arm))
+         (cb 4096) (ab 256) (bb 256) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0))
+         (inv-vis (fe-inv-visible?)))
+    (u16! a 0 32512) (u16! a 1 32512) (u16! a 2 65280) (u16! a 3 65280)
+    (set-all16! b 0 4 32512)
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (gemm! (arm-gemm arm) 1 1 4 a b c)))
+      (must! (fx= rc 0) (cat nm " cross-pair GEMM rejected"))
+      (must! (fx= (bits@ c 0) 0) (cat nm " cross-pair GEMM is not exact +0.0: recompute broken"))
+      (if (arm-wide arm)
+        (if inv-vis
+          (must! (fx> (fxand (c-fetestexcept 31) 1) 0) (cat nm " cross-pair GEMM must raise FE_INVALID on the wide arm"))
+          0)
+        (must! (fx= (c-fetestexcept (fp-exceptions)) 0) (cat nm " cross-pair GEMM must not raise on the fallback arm"))))
+    (must! (fx= 0 (c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (gemv! (arm-gemv arm) 1 4 a b c)))
+      (must! (fx= rc 0) (cat nm " cross-pair GEMV rejected"))
+      (must! (fx= (bits@ c 0) 0) (cat nm " cross-pair GEMV is not exact +0.0: recompute broken"))
+      (if (arm-wide arm)
+        (if inv-vis
+          (must! (fx> (fxand (c-fetestexcept 31) 1) 0) (cat nm " cross-pair GEMV must raise FE_INVALID on the wide arm"))
+          0)
+        (must! (fx= (c-fetestexcept (fp-exceptions)) 0) (cat nm " cross-pair GEMV must not raise on the fallback arm"))))
+    0))
+
+;; M2: A = [0xa000, 0x2000], B = [0x2000, 0x2040] sums in f64 to 2^-127 (subnormal). The wide flush gives 0.0
+;; within K * 2^-126; the fallback gives the exact subnormal bits 0x00400000.
+(def- underflow! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((nm (arm-name arm))
+         (cb 4096) (ab 256) (bb 256) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0)))
+    (u16! a 0 40960) (u16! a 1 8192) (u16! b 0 8192) (u16! b 1 8256)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1 1 2 a b c)) "underflow GEMM rejected")
+    (must! (f64<= (absf (f64- (f32@ c 0) 5.877471754111438e-39)) 2.3509887016445766e-38)
+           (cat nm " underflow GEMM outside K * 2^-126"))
+    (if (arm-wide arm)
+      (must! (fx= (bits@ c 0) 0) (cat nm " underflow GEMM wide must flush to 0.0"))
+      (must! (fx= (bits@ c 0) 4194304) (cat nm " underflow GEMM fallback must keep subnormal 2^-127")))
+    (must! (fx= 0 (gemv! (arm-gemv arm) 1 2 a b c)) "underflow GEMV rejected")
+    (must! (f64<= (absf (f64- (f32@ c 0) 5.877471754111438e-39)) 2.3509887016445766e-38)
+           (cat nm " underflow GEMV outside K * 2^-126"))
+    (if (arm-wide arm)
+      (must! (fx= (bits@ c 0) 0) (cat nm " underflow GEMV wide must flush to 0.0"))
+      (must! (fx= (bits@ c 0) 4194304) (cat nm " underflow GEMV fallback must keep subnormal 2^-127")))
+    0))
+
+;; M3: 2^80 + 1 - 2^80 rounds in f64 to 0, not to the exact sum 1.
+(def- f64-round! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((cb 4096) (ab 256) (bb 256) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0)))
+    (u16! a 0 26496) (u16! a 1 16256) (u16! a 2 59264)
+    (set-all16! b 0 3 16256)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1 1 3 a b c)) "f64-round GEMM rejected")
+    (must! (fx= (bits@ c 0) 0) (cat (arm-name arm) " f64-round GEMM must be 0.0, got " (str (f32@ c 0))))
+    (must! (fx= 0 (gemv! (arm-gemv arm) 1 3 a b c)) "f64-round GEMV rejected")
+    (must! (fx= (bits@ c 0) 0) (cat (arm-name arm) " f64-round GEMV must be 0.0"))
+    0))
+
+;; M4: a true dot above FLT_MAX gives Inf and raises FE_OVERFLOW on either path.
+(def- overflow! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((cb 4096) (ab 256) (bb 256) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0))
+         (ovf-vis (fe-ovf-visible?)))
+    (u16! a 0 32512) (u16! b 0 32512)
+    (must! (fx= 0 (c-feclearexcept 31)) "feclearexcept failed")
+    (let ((rc (gemm! (arm-gemm arm) 1 1 1 a b c)))
+      (must! (fx= rc 0) "overflow GEMM rejected")
+      (must! (f64= (f32@ c 0) (inf)) (cat (arm-name arm) " overflow GEMM must be Inf"))
+      (if ovf-vis
+        (must! (fx> (fxand (c-fetestexcept 31) 8) 0) (cat (arm-name arm) " overflow GEMM must raise FE_OVERFLOW"))
+        0))
+    (must! (fx= 0 (c-feclearexcept 31)) "feclearexcept failed")
+    (let ((rc (gemv! (arm-gemv arm) 1 1 a b c)))
+      (must! (fx= rc 0) "overflow GEMV rejected")
+      (must! (f64= (f32@ c 0) (inf)) (cat (arm-name arm) " overflow GEMV must be Inf"))
+      (if ovf-vis
+        (must! (fx> (fxand (c-fetestexcept 31) 8) 0) (cat (arm-name arm) " overflow GEMV must raise FE_OVERFLOW"))
+        0))
+    0))
+
+;; M6: smallest normal 0x0080 is not flushed (2^-126 * 1.0 == 2^-126); exact limit 2^30, gemm(0, -1, 0),
+;; M < 4 still wide (cross-pair FE), and K = 0 zeroing on both paths.
+(def- contract! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((nm (arm-name arm))
+         (cb 4096) (ab 4096) (bb 4096) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0)))
+    (u16! a 0 128) (u16! b 0 16256)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1 1 1 a b c)) "small-normal GEMM rejected")
+    (must! (fx= (bits@ c 0) 8388608) (cat nm " smallest normal 0x0080 must not flush"))
+    (must! (fx= 0 (gemv! (arm-gemv arm) 1 1 a b c)) "small-normal GEMV rejected")
+    (must! (fx= (bits@ c 0) 8388608) (cat nm " smallest normal GEMV must not flush"))
+    (must! (fx= 0 (gemm! (arm-gemm arm) 1073741824 0 0 a b c)) (cat nm " exact limit 2^30 must be accepted"))
+    (must! (fx= -1 (gemm! (arm-gemm arm) 0 -1 0 a b c)) (cat nm " gemm(0, -1, 0) must be -1"))
+    (must! (fx= -1 (gemm! (arm-gemm arm) 1073741825 0 0 a b c)) (cat nm " 2^30 + 1 must be -1"))
+    (ffi-memset c 165 12)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 2 3 0 a b c)) "K=0 GEMM rejected")
+    (must! (and (fx= (bits@ c 0) 0) (fx= (bits@ c 1) 0) (fx= (bits@ c 2) 0) (fx= (bits@ c 3) 0)
+                (fx= (bits@ c 4) 0) (fx= (bits@ c 5) 0))
+           (cat nm " K=0 GEMM must zero all of C"))
+    (ffi-memset c 165 8)
+    (must! (fx= 0 (gemv! (arm-gemv arm) 2 0 a b c)) "K=0 GEMV rejected")
+    (must! (and (fx= (bits@ c 0) 0) (fx= (bits@ c 1) 0)) (cat nm " K=0 GEMV must zero all of y"))
+    0))
+
+;; ---- Absolute-product oracles for general inexact inputs (M6) ----
+
+;; f64 sum of absolute flushed products from (ao, bo) over k elements.
+(def- dot-abs-ref ((a i64) (ao i64) (b i64) (bo i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx= k 0) acc
+    (dot-abs-ref a (fx+ ao 1) b (fx+ bo 1) (fx- k 1)
+                 (f64+ acc (absf (f64* (dp@ a ao) (dp@ b bo)))))))
+
+;; Worst |got - exact| / S over GEMM cells, S = exact sum of absolute products for that cell.
+(def- agemm-gap ((a i64) (b i64) (c i64) (m i64) (n i64) (k i64) (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i (fx* m n)) err
+    (let* ((r (fx/ i n)) (col (fxmod i n))
+           (want (dot-ref a (fx* r k) b (fx* col k) k 0.0 nil))
+           (s (dot-abs-ref a (fx* r k) b (fx* col k) k 0.0)))
+      (agemm-gap a b c m n k (fx+ i 1)
+                 (worse err (cell-gap c i want (if (f64= s 0.0) 1.0 s) nil))))))
+
+;; Worst |got - exact| / S over GEMV cells.
+(def- agemv-gap ((a i64) (x i64) (y i64) (m i64) (k i64) (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i m) err
+    (let* ((want (dot-ref a (fx* i k) x 0 k 0.0 nil))
+           (s (dot-abs-ref a (fx* i k) x 0 k 0.0)))
+      (agemv-gap a x y m k (fx+ i 1)
+                 (worse err (cell-gap y i want (if (f64= s 0.0) 1.0 s) nil))))))
+
+;; The kernel header bound (K/16 + 8) * 2^-24 as an f64 limit.
+(def- ubound ((k i64)) -> f64 (f64/ (f64+ (f64/ (f64 k) 16.0) 8.0) 16777216.0))
+
+;; M6: general full-mantissa inexact inputs over K = 64 and 257 must live under the header bound on the wide
+;; arm (the fallback arm is exact).
+(def- inexact! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (let* ((nm (arm-name arm)))
+    (let* ((mrows 5) (ncols 5) (k 257)
+           (ab (fx* (fx* mrows k) 2)) (bb (fx* (fx* ncols k) 2)) (cb (fx* (fx* mrows ncols) 4))
+           (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)))
+      (fill-gen! a 0 (fx* mrows k) 424242 -1.0 1.0)
+      (fill-gen! b 0 (fx* ncols k) 515151 -1.0 1.0)
+      (must! (fx= 0 (gemm! (arm-gemm arm) mrows ncols k a b c)) "inexact GEMM rejected")
+      (pass! (cat nm " inexact GEMM 5x5x257 (K-growing ULP bound)") (agemm-gap a b c mrows ncols k 0 0.0) (ubound k)))
+    (let* ((mrows 7) (k 64)
+           (ab (fx* (fx* mrows k) 2)) (xb (fx* k 2)) (yb (fx* mrows 4))
+           (a (place m 1 ab 0)) (x (place m 2 xb 0)) (y (place m 0 yb 0)))
+      (fill-gen! a 0 (fx* mrows k) 614614 -1.0 1.0)
+      (fill-gen! x 0 k 777777 -1.0 1.0)
+      (must! (fx= 0 (gemv! (arm-gemv arm) mrows k a x y)) "inexact GEMV rejected")
+      (pass! (cat nm " inexact GEMV 7x64 (K-growing ULP bound)") (agemv-gap a x y mrows k 0 0.0) (ubound k)))
+    0))
+
+;; Fills BF16 elements [i, n) of p with hashed u16 values.
+(def- fill-bits16! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (u16! p i (fxand (mix32 (fx+ i seed)) 65535))
+      (fill-bits16! p (fx+ i 1) n seed))))
+
+;; M7, one tail length: conversions with an unmapped page at the start (side 1) or end (side 0) of both operands.
+(def- cvt-tail-one! ((arm Arm) (m Mem) (n i64) (side i64) (seed i64)) -> i64 !ffi
+  (let* ((src (place m 1 (fx* n 4) side)) (dst (place m 2 (fx* n 2) side))
+         (src16 (place m 1 (fx* n 2) side)) (wdst (place m 2 (fx* n 4) side)))
+    (fill-bits! src 0 n (fx+ seed 11))
+    (fill-odd! src 0 n (fx+ seed 12))
+    (fill-bits16! src16 0 n (fx+ seed 13))
+    (must! (fx= 0 (cvt! (arm-f2b arm) n dst src)) "guarded narrow rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 n 0.0)) "guarded narrow differs from RNE")
+    (must! (fx= 0 (cvt! (arm-b2f arm) n wdst src16)) "guarded widen rejected")
+    (must! (f64= 0.0 (wide-gap wdst src16 0 n 0.0)) "guarded widen differs from exact")
+    0))
+
+;; M7 normal-only, one tail length: no subnormals anywhere, so the narrowing vector blocks actually run.
+(def- cvt-tail-normal-one! ((arm Arm) (m Mem) (n i64) (side i64) (seed i64)) -> i64 !ffi
+  (let* ((src (place m 1 (fx* n 4) side)) (dst (place m 2 (fx* n 2) side))
+         (src16 (place m 1 (fx* n 2) side)) (wdst (place m 2 (fx* n 4) side)))
+    (fill! src 0 n (fx+ seed 11) -1.0 1.0)
+    (fill-ties-normal! src 0 (if (fx> n 8) 8 n))
+    (if (fx> n 8) (bits! src 8 2143289344) 0)
+    (if (fx> n 9) (bits! src 9 2139095040) 0)
+    (fill-bits16! src16 0 n (fx+ seed 13))
+    (must! (fx= 0 (cvt! (arm-f2b arm) n dst src)) "guarded normal narrow rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 n 0.0)) "guarded normal narrow differs from RNE")
+    (must! (fx= 0 (cvt! (arm-b2f arm) n wdst src16)) "guarded normal widen rejected")
+    (must! (f64= 0.0 (wide-gap wdst src16 0 n 0.0)) "guarded normal widen differs from exact")
+    0))
+
+;; M7, one pass: every tail length with the given starting side, alternating sides.
+(def- cvt-tail-run! ((arm Arm) (m Mem) (xs (list i64)) (side i64)) -> i64 !ffi
+  (if (null xs) 0
+    (let ((v (cvt-tail-one! arm m (car xs) side 100)))
+      (cvt-tail-run! arm m (cdr xs) (flip side)))))
+
+;; M7 normal-only pass over boundary sizes, so the vector loops run at every threshold.
+(def- cvt-tail-normal-run! ((arm Arm) (m Mem) (xs (list i64)) (side i64)) -> i64 !ffi
+  (if (null xs) 0
+    (let ((v (cvt-tail-normal-one! arm m (car xs) side 200)))
+      (cvt-tail-normal-run! arm m (cdr xs) (flip side)))))
+
+;; M7: tail lengths 1, 15, 16, 17, 31, 32, 33 plus normal-only 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129
+;; with guard pages on both sides.
+(def- cvt-tail! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (let ((ns '(1 15 16 17 31 32 33)))
+    (cvt-tail-run! arm m ns 0)
+    (cvt-tail-run! arm m ns 1)
+    (let ((all '(15 16 17 31 32 33 63 64 65 127 128 129)))
+      (cvt-tail-normal-run! arm m all 0)
+      (cvt-tail-normal-run! arm m all 1))
+    (print (cat "[PASS] " (arm-name arm) " guard-page conversion tails n=1,15,16,17,31,32,33 plus normal-only 63,64,65,127,128,129 (both sides)"))
+    0))
+
+;; Sets f32 elements [i, n) to bit pattern b.
+(def- set-bits! ((p i64) (i i64) (n i64) (b i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (bits! p i b) (set-bits! p (fx+ i 1) n b))))
+
+;; One 32-value block with 0x00408001 (4227073, subnormal that rounds up to 0x0041) alone in lane `lane`, 1.0
+;; elsewhere. A classifier that ignores any lane (including lane 31) would take the fast cvtne2ps2bf16 path, which
+;; flushes the subnormal to 0x0000 under FTZ and fails narrow-gap. Correct code takes scalar RNE for all 32.
+(def- narrow-lane! ((arm Arm) (m Mem) (lane i64)) -> i64 !ffi
+  (let* ((src (place m 1 128 0)) (dst (place m 2 64 0)))
+    (set-bits! src 0 32 1065353216)
+    (bits! src lane 4227073)
+    (must! (fx= 0 (cvt! (arm-f2b arm) 32 dst src)) "late-lane narrow rejected")
+    (must! (fx= (u16@ dst lane) 65)
+           (cat (arm-name arm) " lane " (str lane) " must round 0x00408001 up to 0x0041, got " (str (u16@ dst lane))))
+    (must! (f64= 0.0 (narrow-gap dst src 0 32 0.0))
+           (cat (arm-name arm) " lane " (str lane) " narrow differs from RNE for some lane"))))
+
+;; Same single-subnormal isolation for the 16-lane tail path (n=16, cvtneps2bf16 block).
+(def- narrow-lane16! ((arm Arm) (m Mem) (lane i64)) -> i64 !ffi
+  (let* ((src (place m 1 64 0)) (dst (place m 2 32 0)))
+    (set-bits! src 0 16 1065353216)
+    (bits! src lane 4227073)
+    (must! (fx= 0 (cvt! (arm-f2b arm) 16 dst src)) "late-lane16 narrow rejected")
+    (must! (fx= (u16@ dst lane) 65)
+           (cat (arm-name arm) " tail lane " (str lane) " must round 0x00408001 up to 0x0041"))
+    (must! (f64= 0.0 (narrow-gap dst src 0 16 0.0))
+           (cat (arm-name arm) " tail lane " (str lane) " narrow differs from RNE"))))
+
+;; Every  32-block lane 0..31 and every 16-tail lane 0..15 alone, so ignoring any single lane fails.
+(def- late-lanes! ((arm Arm) (m Mem) (lane i64)) -> i64 !ffi
+  (if (fx>= lane 32) 0 (progn (narrow-lane! arm m lane) (late-lanes! arm m (fx+ lane 1)))))
+
+(def- late-lanes16! ((arm Arm) (m Mem) (lane i64)) -> i64 !ffi
+  (if (fx>= lane 16) 0 (progn (narrow-lane16! arm m lane) (late-lanes16! arm m (fx+ lane 1)))))
+
+;; M1 FTZ/DAZ: narrowing must stay bit exact with FTZ and DAZ set. The MXCSR word (default 0x1f80 = 8064, flags
+;; in low 7 bits) is found by searching the fenv_t saved by fegetenv for (w & ~0x7f) == 8064; FTZ is 0x8000 and
+;; DAZ is 0x0040 (0x8040 = 32832). After fesetenv, MXCSR is read back to prove both bits actually took effect.
+;; If the word is not found (Valgrind or a non-x86 fenv), the toggle is skipped, never a pass.
+(def- find-mxcsr-off ((env i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 32) -1
+    (let ((w (fxand (ffi-read-i32 env (fx* i 4)) 4294967295)))
+      (if (fx= (fxand w 4294967168) 8064) i (find-mxcsr-off env (fx+ i 1))))))
+
+;; Fills [i, end) with alternating +0.0/-0.0 (even lanes) and 1.0f (odd lanes) for mixed 50%-zeros blocks.
+(def- fill-mixed-zeros! ((dst i64) (i i64) (end i64)) -> i64 !ffi
+  (if (fx>= i end) 0
+    (progn
+      (bits! dst i (if (fx= (fxand i 1) 0) (if (fx= (fxand i 2) 0) 0 2147483648) 1065353216))
+      (fill-mixed-zeros! dst (fx+ i 1) end))))
+
+;; Narrowing sweep under FTZ/DAZ: subnormal block, all-zeros + mixed 50%-zeros block, single-lane isolation
+;; across all 32-block and 16-tail lanes, and boundary ties. Returns 1 when all gaps are 0.
+(def- narrow-ftz-checks! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((nm (arm-name arm)) (src (place m 1 256 0)) (dst (place m 2 128 0)))
+    (set-bits! src 0 64 1065353216)
+    (bits! src 5 4227073)
+    (bits! src 31 4227073)
+    (bits! src 32 1)
+    (bits! src 33 8388607)
+    (bits! src 34 8388608)
+    (bits! src 35 4194304)
+    (bits! src 36 32768)
+    (bits! src 37 0)
+    (bits! src 38 2147483648)
+    (must! (fx= 0 (cvt! (arm-f2b arm) 64 dst src)) "FTZ narrow rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 64 0.0)) (cat nm " FTZ narrow differs from RNE"))
+    (set-bits! src 0 64 0)
+    (set-bits! src 32 64 1065353216)
+    (must! (fx= 0 (cvt! (arm-f2b arm) 64 dst src)) "zero narrow rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 64 0.0)) (cat nm " zero narrow differs from RNE"))
+    (fill-mixed-zeros! src 0 64)
+    (must! (fx= 0 (cvt! (arm-f2b arm) 64 dst src)) "mixed zero narrow rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 64 0.0)) (cat nm " mixed zero narrow differs from RNE"))
+    (late-lanes! arm m 0)
+    (late-lanes16! arm m 0)
+    1))
+
+(def- narrow-ftz! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (let* ((env (big 128)) (orig (big 128)) (chk (big 128)))
+    (must! (fx= 0 (c-fegetenv env)) "fegetenv failed")
+    (ffi-memcpy orig env 128)
+    (let ((off (find-mxcsr-off env 0)))
+      (if (fx< off 0)
+        (progn (print (cat "[SKIP] " (arm-name arm) " FTZ/DAZ: MXCSR not found in fenv_t")) (unmap-all! (list env 128 orig 128 chk 128)) 0)
+        (progn
+          (let* ((w (fxand (ffi-read-i32 env (fx* off 4)) 4294967295))
+                 (nw (fxor w 32832)))
+            (ffi-write-i32 env (fx* off 4) (if (fx> nw 2147483647) (fx- nw 4294967296) nw))
+            (must! (fx= 0 (c-fesetenv env)) "fesetenv FTZ/DAZ failed")
+            (must! (fx= 0 (c-fegetenv chk)) "fegetenv readback failed")
+            (let ((rw (fxand (ffi-read-i32 chk (fx* off 4)) 4294967295)))
+              (must! (fx= (fxand rw 32832) 32832) "FTZ/DAZ bits (0x8040) not active in MXCSR readback"))
+            (must! (fx= 1 (narrow-ftz-checks! arm m)) "FTZ/DAZ narrow wrong")
+            (must! (fx= 0 (c-fesetenv orig)) "fesetenv restore failed"))
+          (print (cat "[PASS] " (arm-name arm) " narrowing bit exact with FTZ/DAZ (0x8040) set (MXCSR off " (str off) ")"))
+          (unmap-all! (list env 128 orig 128 chk 128))
+          0)))))
+
+;; ---- Threads and benchmark ----
+
+;; Makes one call n times. Returns 1, or 0 as soon as one fails.
+(def- repeat ((kind i64) (f i64) (args (vec i64)) (n i64)) -> i64 !ffi
+  (cond ((fx= n 0) 1) ((fx= 0 (call-kind! kind f args)) (repeat kind f args (fx- n 1))) (t 0)))
+
+;; Runs share [lo, hi) of the benchmark work. job layout: (kind f reps m n k a b c total).
+(def- job-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (let* ((w (lambda ((i i64)) -> i64 (ffi-read-i64-fx job (fx* i 8)))) (kind (w 0)) (rows (fx- hi lo))
+         (args (cond
+                 ((fx= kind 0) (vec rows (w 4) (w 5) (fx+ (w 6) (fx* lo (fx* (w 5) 2))) (w 7) (fx+ (w 8) (fx* lo (fx* (w 4) 4)))))
+                 ((fx= kind 1) (vec rows (w 5) (fx+ (w 6) (fx* lo (fx* (w 5) 2))) (w 7) (fx+ (w 8) (fx* lo 4))))
+                 ((fx= kind 3) (vec rows (fx+ (w 6) (fx* lo 4)) (fx+ (w 7) (fx* lo 2))))
+                 (t (vec rows (fx+ (w 6) (fx* lo 2)) (fx+ (w 7) (fx* lo 4)))))))
+    (repeat kind (w 1) args (w 2))))
+
+;; Runs a kernel split over a pool. Argument 9 is the number of rows or elements to split.
+(def- run-job! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pool)
+    (must! (fx= 1 (job-chunk 0 (i64@ job 9) job)) "benchmark kernel failed")
+    (let ((r (tp/cpu-parallel-for-c! pool (i64@ job 9) 1
+                                   (ffi-callback job-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) job)))
+      (must! (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool))) "benchmark kernel failed on a thread"))))
+
+;; Maps n bytes of zeros for a benchmark operand.
+(def- big ((n i64)) -> i64 !ffi
+  (let ((p (c-mmap 0 n 3 34 -1 0))) (must! (fx> p 0) "out of memory") p))
+
+;; Times one call in nanoseconds.
+(def- time! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let ((t0 (sys-time-ns)))
+    (run-job! pool job)
+    (fx- (sys-time-ns) t0)))
+
+;; Best time of each job over rounds [i, out). a goes first in even rounds and b in odd ones.
+(def- best2 ((pool (? tp/CpuPool)) (a i64) (b i64) (i i64) (out i64) (x i64) (y i64)) -> (pair i64 i64)
+    (!io !actors !ffi !try !dyn)
+  (if (fx= i out) (cons x y)
+    (let* ((odd (fx= (fxand i 1) 1)) (early (if odd (time! pool b) 0)) (p (time! pool a))
+           (q (if odd early (time! pool b))))
+      (best2 pool a b (fx+ i 1) out (if (fx< p x) p x) (if (fx< q y) q y)))))
+
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Prints 1T and 8T GFLOP/s and GB/s for the fast arm, with the fallback arm for context. Times are in
+;; nanoseconds, so flops and bytes per call over one nanosecond are already GFLOP/s and GB/s.
+(def- report! ((label str) (pool tp/CpuPool) (a i64) (b i64) (flops i64) (bytes i64) (rounds i64))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((huge 1152921504606846975) (r (best2 nil a b 0 rounds huge huge)) (q (best2 pool a b 0 rounds huge huge))
+         (fl (lambda ((p i64)) -> str (if (fx= flops 0) "" (cat (dec2 (f64/ (f64 flops) (f64 p))) " GFLOP/s, "))))
+         (bw (lambda ((p i64)) -> str (cat (dec2 (f64/ (f64 bytes) (f64 p))) " GB/s"))))
+    (print (cat "[BENCH] " label ": 1T " (fl (car r)) (bw (car r)) ", 8T " (fl (car q)) (bw (car q))
+                " (fallback 1T " (fl (cdr r)) (bw (cdr r)) ", 8T " (fl (cdr q)) (bw (cdr q)) ")"))
+    0))
+
+;; Writes xs starting at index i of the i64 array p.
+(def- put-job! ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-i64 p (fx* i 8) (car xs)) (put-job! p (fx+ i 1) (cdr xs)))))
+
+;; Writes a job block for arm function f.
+(def- job! ((p i64) (kind i64) (f i64) (reps i64) (args (list i64))) -> i64 !ffi
+  (progn (put-job! p 0 (cons kind (cons f (cons reps args)))) p))
+
+;; Runs job on one thread and then on the pool, each from the bytes saved at init, and requires equal results.
+(def- same-on-threads! ((label str) (pool tp/CpuPool) (job i64) (out i64) (init i64) (ref i64) (n i64)) -> i64
+    (!actors !ffi !try !dyn)
+  (ffi-memcpy out init n)
+  (run-job! nil job)
+  (ffi-memcpy ref out n)
+  (ffi-memcpy out init n)
+  (run-job! pool job)
+  (must! (ffi-memeq out 0 ref 0 n) (cat label ": eight threads differ from one")))
+
+;; Tries to pin this process to eight CPUs. Returns 1 when the host accepts the mask, else 0.
+(def- try-pin! ((mask i64)) -> i64 !ffi
+  (ffi-memset mask 0 128)
+  (ffi-write-i64 mask 0 255)
+  (if (fx= (c-sched-setaffinity 0 128 mask) 0) 1 0))
+
+;; Fills [i, q) 32-bit words (2 BF16 each) of p with pat, tail-recursively.
+(def- fill-words! ((p i64) (i i64) (q i64) (pat i64)) -> i64 !ffi
+  (if (fx>= i q) 0
+    (progn
+      (ffi-write-i32 p (fx* i 4) pat)
+      (fill-words! p (fx+ i 1) q pat))))
+
+;; Tail of fill-bench!: elements [rem, n) with 1.5, tail-recursively.
+(def- fill-bench-tail! ((p i64) (rem i64) (n i64)) -> i64 !ffi
+  (if (fx>= rem n) 0
+    (progn
+      (u16! p rem 16320)
+      (fill-bench-tail! p (fx+ rem 1) n))))
+
+;; Fills n BF16 elements with exact 1.0 (0x3f80) via 32-bit writes (2 per step).
+(def- fill-bench! ((p i64) (n i64)) -> i64 !ffi
+  (let* ((pat 1065369472) (q (fx/ n 2)))
+    (fill-words! p 0 q pat)
+    (fill-bench-tail! p (fx* q 2) n)))
+
+;; GEMM benchmark with m, n, k and rounds. Operands are non-zero period-4 (no zero products); the full 1T versus
+;; 8T comparison runs before timing and both arms are checked against the f64 oracle on a small shape.
+(def- bench-gemm! ((wide Arm) (base Arm) (pool tp/CpuPool) (m i64) (n i64) (k i64) (rounds i64) (note str))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((ab (fx* (fx* m k) 2)) (bb (fx* (fx* n k) 2)) (cb (fx* (fx* m n) 4))
+         (a (big ab)) (b (big bb)) (c (big cb)) (ref (big cb)) (zero (big cb)) (ja (big 4096)) (jb (big 4096))
+         (args (list m n k a b c m)))
+    (fill-bench! a (fx* m k))
+    (fill-bench! b (fx* n k))
+    (ffi-memset c 0 cb)
+    (ffi-memset zero 0 cb)
+    (job! ja 0 (arm-gemm wide) 1 args)
+    (job! jb 0 (arm-gemm base) 1 args)
+    (same-on-threads! "gemm" pool ja c zero ref cb)
+    (run-job! nil jb)
+    (must! (ffi-memeq c 0 ref 0 cb) "gemm: the two dispatch paths differ")
+    (report! (cat "gemm " (str m) "x" (str n) "x" (str k) note) pool ja jb
+             (fx* 2 (fx* m (fx* n k))) (fx+ (fx+ ab bb) cb) rounds)
+    (unmap-all! (list a ab b bb c cb ref cb zero cb ja 4096 jb 4096))))
+
+;; GEMV benchmark with m rows of k elements and non-zero period-4 operands.
+(def- bench-gemv! ((wide Arm) (base Arm) (pool tp/CpuPool) (m i64) (k i64) (rounds i64) (note str))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((ab (fx* (fx* m k) 2)) (xb (fx* k 2)) (yb (fx* m 4))
+         (a (big ab)) (x (big xb)) (y (big yb)) (ref (big yb)) (zero (big yb)) (ja (big 4096)) (jb (big 4096))
+         (args (list m 0 k a x y m)))
+    (fill-bench! a (fx* m k))
+    (fill-bench! x k)
+    (ffi-memset y 0 yb)
+    (ffi-memset zero 0 yb)
+    (job! ja 1 (arm-gemv wide) 1 args)
+    (job! jb 1 (arm-gemv base) 1 args)
+    (same-on-threads! "gemv" pool ja y zero ref yb)
+    (run-job! nil jb)
+    (must! (ffi-memeq y 0 ref 0 yb) "gemv: the two dispatch paths differ")
+    (report! (cat "gemv " (str m) "x" (str k) note) pool ja jb
+             (fx* 2 (fx* m k)) (fx+ ab yb) rounds)
+    (unmap-all! (list a ab x xb y yb ref yb zero yb ja 4096 jb 4096))))
+
+;; Narrow (f32 -> BF16) benchmark with n values.
+(def- bench-cvt! ((wide Arm) (base Arm) (pool tp/CpuPool) (n i64) (rounds i64) (note str))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((sb (fx* n 4)) (db (fx* n 2))
+         (src (big sb)) (dst (big db)) (ref (big db)) (zero (big db)) (ja (big 4096)) (jb (big 4096))
+         (args (list 0 0 0 dst src 0 n)))
+    (fill! src 0 n 12345 -1.0 1.0)
+    (ffi-memset zero 0 db)
+    (job! ja 2 (arm-f2b wide) 1 args)
+    (job! jb 2 (arm-f2b base) 1 args)
+    (same-on-threads! "narrow" pool ja dst zero ref db)
+    (run-job! nil jb)
+    (must! (ffi-memeq dst 0 ref 0 db) "narrow: the two dispatch paths differ")
+    (report! (cat "narrow n=" (str n) note) pool ja jb 0 (fx+ sb db) rounds)
+    (unmap-all! (list src sb dst db ref db zero db ja 4096 jb 4096))))
+
+;; Fills f32 elements [i, n) with alternating +0.0 and 1.5 (50% zeros, no subnormals), tail-recursively.
+(def- fill-half-zero! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i (if (fx= (fxand i 1) 0) 0.0 1.5)) (fill-half-zero! p (fx+ i 1) n))))
+
+;; Narrow benchmark with 50% zeros: before the subtract-1 fix a single zero forced 32 values to scalar (2-3 GB/s);
+;; after the fix zero alone stays on cvtne2ps2bf16 (target 25-30+ GB/s). Same oracle check as bench-cvt!.
+(def- bench-cvt-zeros! ((wide Arm) (base Arm) (pool tp/CpuPool) (n i64) (rounds i64) (note str))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((sb (fx* n 4)) (db (fx* n 2))
+         (src (big sb)) (dst (big db)) (ref (big db)) (zero (big db)) (ja (big 4096)) (jb (big 4096))
+         (args (list 0 0 0 dst src 0 n)))
+    (fill-half-zero! src 0 n)
+    (ffi-memset zero 0 db)
+    (job! ja 2 (arm-f2b wide) 1 args)
+    (job! jb 2 (arm-f2b base) 1 args)
+    (same-on-threads! "narrow-zeros" pool ja dst zero ref db)
+    (run-job! nil jb)
+    (must! (ffi-memeq dst 0 ref 0 db) "narrow-zeros: the two dispatch paths differ")
+    (report! (cat "narrow-zeros n=" (str n) note) pool ja jb 0 (fx+ sb db) rounds)
+    (unmap-all! (list src sb dst db ref db zero db ja 4096 jb 4096))))
+
+;; Widen (BF16 -> f32) benchmark with n values.
+(def- bench-wide! ((wide Arm) (base Arm) (pool tp/CpuPool) (n i64) (rounds i64) (note str))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((sb (fx* n 2)) (db (fx* n 4))
+         (src (big sb)) (dst (big db)) (ref (big db)) (zero (big db)) (ja (big 4096)) (jb (big 4096))
+         (args (list 0 0 0 dst src 0 n)))
+    (fill-bench! src n)
+    (ffi-memset zero 0 db)
+    (job! ja 3 (arm-b2f wide) 1 args)
+    (job! jb 3 (arm-b2f base) 1 args)
+    (same-on-threads! "widen" pool ja dst zero ref db)
+    (run-job! nil jb)
+    (must! (ffi-memeq dst 0 ref 0 db) "widen: the two dispatch paths differ")
+    (report! (cat "widen n=" (str n) note) pool ja jb 0 (fx+ sb db) rounds)
+    (unmap-all! (list src sb dst db ref db zero db ja 4096 jb 4096))))
+
+;; Unmaps (address size) pairs of a flat list.
+(def- unmap-all! ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (c-munmap (car xs) (cadr xs)) (unmap-all! (cddr xs)))))
+
+;; Oracle-checked f64 reference once before timing: small 33x17x65 GEMM/GEMV and 65536 conversions on both arms.
+(def- bench-oracle! ((wide Arm) (base Arm)) -> i64 (!io !ffi)
+  (let ((m (open-mem)))
+    (must! (f64= 0.0 (gemm-case wide m 33 17 65 0 777)) "bench oracle: wide GEMM wrong")
+    (must! (f64= 0.0 (gemm-case base m 33 17 65 0 778)) "bench oracle: fallback GEMM wrong")
+    (must! (f64= 0.0 (gemv-case wide m 33 65 0 779)) "bench oracle: wide GEMV wrong")
+    (must! (f64= 0.0 (gemv-case base m 33 65 0 780)) "bench oracle: fallback GEMV wrong")
+    (close-mem! m 0)
+    (print "[BENCH] oracle: 33x17x65 GEMM and 33x65 GEMV exact on both arms")
+    0))
+
+;; Attempts to pin the process (or reports unpinned), rechecks 1T == 8T inside each bench before timing.
+(def- bench! ((wide Arm) (base Arm) (long bool)) -> i64 (!io !actors !ffi !try !dyn)
+  (bench-oracle! wide base)
+  (let ((pool (tp/cpu-pool-create 8)))
+    (must! (fx= (tp/cpu-pool-threads pool) 8) "could not start eight threads")
+    (let* ((mask (big 128)) (pinned (try-pin! mask)))
+      (print (cat "[BENCH] cpu=AVX-512-BF16 flags=-O2 " (arm-name wide) " vs " (arm-name base)
+                  (if (fx= pinned 1) " (pinned)" " (unpinned)")))
+      (bench-gemm! wide base pool 512 512 512 9 ", cache")
+      (bench-gemm! wide base pool 4096 1024 1024 (if long 5 3) ", DRAM")
+      (bench-gemv! wide base pool 8192 64 9 ", cache")
+      (bench-gemv! wide base pool 262144 256 (if long 5 3) ", DRAM")
+      (bench-cvt! wide base pool 262144 9 ", cache")
+      (bench-cvt! wide base pool (if long 16777216 4194304) 5 ", DRAM")
+      (bench-cvt-zeros! wide base pool 262144 9 ", cache-50pct-zeros")
+      (bench-cvt-zeros! wide base pool (if long 16777216 4194304) 5 ", DRAM-50pct-zeros")
+      (bench-wide! wide base pool 262144 9 ", cache")
+      (bench-wide! wide base pool (if long 16777216 4194304) 5 ", DRAM")
+      (bench-cvt! wide base pool 1000 20 ", tail-1000")
+      (bench-cvt! wide base pool 1024 20 ", tail-1024")
+      (bench-wide! wide base pool 1000 20 ", tail-1000")
+      (bench-wide! wide base pool 1024 20 ", tail-1024")
+      (c-munmap mask 128))
+    (must! (fx= (tp/cpu-pool-destroy! pool) 7) "the pool did not join its threads")))
+
+;; ---- Planted faults ----
+
+;; One planted fault: label, old text, new text, witness kind (0 = values, 1 = arguments).
+(type Fault (list str))
+
+;; No timing gate: tail restarts are caught by value (the tail-skipped mutants below leave the tail stale),
+;; not by a 3x wall-clock ratio that flakes under load. Benchmarks stay opt-in with ALIEN_V512_BF16_BENCH=1.
+
+;; Subnormal flush witness: 0x0040 * 2^100 == 0.0 for GEMM/GEMV at K=31 and K=32. Returns 1 when flushed.
+;; Fills BF16 elements [i, n) of p with alternating +2^127 / -2^127 (32512 / 65280).
+(def- fill-cancel! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (u16! p i (if (fx= (fxmod i 2) 0) 32512 65280))
+      (fill-cancel! p (fx+ i 1) n))))
+
+;; Cancelling-2^127 witness: every even-K dot is exact +0.0 on the scalar fallback (f32 would cancel to NaN).
+(def- cancel-witness! ((gemm i64) (gemv i64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (fill-cancel! a 0 64)
+  (set-all16! b 0 64 32512)
+  (let ((o1 (and (fx= 0 (gemm! gemm 1 1 64 a b c)) (fx= (bits@ c 0) 0)))
+        (o2 (and (fx= 0 (gemm! gemm 1 1 32 a b c)) (fx= (bits@ c 0) 0)))
+        (o3 (and (fx= 0 (gemm! gemm 1 1 48 a b c)) (fx= (bits@ c 0) 0)))
+        (o4 (and (fx= 0 (gemv! gemv 1 64 a b c)) (fx= (bits@ c 0) 0))))
+    (if (and o1 o2 o3 o4) 1 0)))
+
+(def- sub-witness! ((gemm i64) (gemv i64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (set-all16! a 0 64 64)
+  (set-all16! b 0 64 29056)
+  (let ((o1 (and (fx= 0 (gemm! gemm 1 1 31 a b c)) (f64= 0.0 (f32@ c 0))))
+        (o2 (and (fx= 0 (gemm! gemm 1 1 32 a b c)) (f64= 0.0 (f32@ c 0))))
+        (o3 (and (fx= 0 (gemv! gemv 1 31 a b c)) (f64= 0.0 (f32@ c 0))))
+        (o4 (and (fx= 0 (gemv! gemv 1 32 a b c)) (f64= 0.0 (f32@ c 0)))))
+    (if (and o1 o2 o3 o4) 1 0)))
+
+;; M2 4-row witness: M=4 (and N=4) distinct rows so every one of the eight gemv4/gemm4 repair sites runs.
+;; Cancelling distinct (r+1)*(c+1) and extreme distinct both go through the exact oracle gap.
+(def- witness-4row! ((gemm i64) (gemv i64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (fill-a-cancel-rows! a 0 4 32)
+  (fill-b-cancel-rows! b 0 4 32)
+  (let ((o1 (and (fx= 0 (gemm! gemm 4 4 32 a b c)) (f64= 0.0 (gemm-gap a b c 4 4 32 nil t 0 0.0)))))
+    (fill-b-cancel! b 0 32 1)
+    (let ((o2 (and (fx= 0 (gemv! gemv 4 32 a b c)) (f64= 0.0 (gemv-gap a b c 4 32 nil t 0 0.0)))))
+      (fill-extreme-rows! a 0 4 33 5 0)
+      (fill-extreme-rows! b 0 4 33 3 2)
+      (let ((o3 (and (fx= 0 (gemm! gemm 4 4 33 a b c)) (f64= 0.0 (gemm-gap a b c 4 4 33 nil t 0 0.0)))))
+        (fill-extreme-off! b 0 33 7)
+        (let ((o4 (and (fx= 0 (gemv! gemv 4 33 a b c)) (f64= 0.0 (gemv-gap a b c 4 33 nil t 0 0.0)))))
+          (if (and o1 o2 o3 o4) 1 0))))))
+
+;; Runs the strong witness on one loaded library: exact GEMM/GEMV cells (including 4-row extremes at M=4..9
+;; with distinct rows), exact conversion cells including late lanes, subnormal flush on both sides of K=32,
+;; empty and overlap arguments. Returns 1 when the library behaves correctly (unmodified passes), else 0.
+;; The has check accepts either dispatch path. No wall-clock timing is asserted here.
+(def- witness! ((lib i64) (kind i64)) -> i64 (!io !ffi)
+  (let* ((gemm (entry lib "v512_bf16_gemm_f32"))
+         (gemv (entry lib "v512_bf16_gemv_f32"))
+         (f2b (entry lib "v512_f32_to_bf16_rne"))
+         (b2f (entry lib "v512_bf16_to_f32"))
+         (ovl (entry lib "v512_bf16_check_overlap"))
+         (has (entry lib "v512_bf16_has_avx512_bf16"))
+         (a (big 8192))
+         (b (big 8192))
+         (c (big 8192))
+         (d (big 8192))
+         (w (big 8192))
+         (z (big 8192))
+         (s (big 8192))
+         (hasv (call-c-fn (c-fn () -> i64) has))
+         (ok (or (fx= hasv 0) (fx= hasv 1))))
+    (fill-exact! a 0 1024 501)
+    (fill-exact! b 0 1024 502)
+    (fill-exact! d 0 128 503)
+    (fill-exact! z 0 100 504)
+    (fill! w 0 51 505 -2.0 2.0)
+    (fill-ties-normal! w 0 32)
+    (bits! w 32 2143289344)
+    (bits! w 33 2139095040)
+    (bits! w 34 2143354880)
+    (bits! w 35 4286578688)
+    (bits! w 36 2139095041)
+    (bits! w 37 1073741824)
+    (bits! w 38 1065353216)
+    (bits! w 39 3212836864)
+    (bits! w 40 2130706432)
+    (bits! w 41 1065353216)
+    (bits! w 42 3212836864)
+    (bits! w 43 1056964608)
+    (bits! w 44 3229614080)
+    (bits! w 45 1073741824)
+    (bits! w 46 1069547520)
+    (bits! w 47 3204448256)
+    (bits! s 0 8388607)
+    (bits! s 1 4227073)
+    (bits! s 2 4194304)
+    (bits! s 3 1)
+    (bits! s 4 2147483649)
+    (bits! s 5 32768)
+    (u16! z 64 1)
+    (u16! z 65 32769)
+    (u16! z 66 64)
+    (u16! z 67 32768)
+    (let* ((vals (and ok (fx= 0 (gemm! gemm 5 9 33 a b c)) (f64= 0.0 (gemm-gap a b c 5 9 33 nil t 0 0.0))
+                  (fx= 0 (gemm! gemm 5 9 31 a b c)) (f64= 0.0 (gemm-gap a b c 5 9 31 nil t 0 0.0))
+                  (fx= 0 (gemm! gemm 5 9 65 a b c)) (f64= 0.0 (gemm-gap a b c 5 9 65 nil t 0 0.0))
+                  (fx= 0 (gemv! gemv 5 33 a d c)) (f64= 0.0 (gemv-gap a d c 5 33 nil t 0 0.0))
+                  (fx= 0 (gemv! gemv 5 65 a d c)) (f64= 0.0 (gemv-gap a d c 5 65 nil t 0 0.0))
+                  (fx= 0 (gemv! gemv 3 31 a d c)) (f64= 0.0 (gemv-gap a d c 3 31 nil t 0 0.0))
+                  (fx= 0 (gemm! gemm 1 1 0 a b c)) (fx= 0 (bits@ c 0))
+                  (fx= 0 (gemm! gemm 0 5 7 a b c)) (fx= 0 (gemv! gemv 0 5 a d c))
+                  (fx= 0 (cvt! f2b 0 d w)) (fx= 0 (cvt! b2f 0 c z)) (fx= 0 (cvt! f2b 51 d w))
+                  (f64= 0.0 (narrow-gap d w 0 51 0.0)) (fx= 0 (cvt! b2f 100 c z))
+                  (f64= 0.0 (wide-gap c z 0 100 0.0))
+                  (fx= 0 (cvt! f2b 6 c s)) (f64= 0.0 (narrow-gap c s 0 6 0.0))
+                  (fx= 1 (sub-witness! gemm gemv a b c))
+                  (fx= 1 (cancel-witness! gemm gemv a b c))
+                  (fx= 1 (witness-4row! gemm gemv a b c))))
+           (argok (and (fx= -1 (gemm! gemm 1 1 1 a b a))
+                       (fx= -1 (gemv! gemv 1 1 a d a))
+                       (fx= -1 (gemm! gemm -1 1 1 a b c))
+                       (fx= -1 (gemv! gemv 1 4 a d d))
+                       (fx= -1 (gemm! gemm 1073741825 1 1 a b c))
+                       (fx= -1 (gemm! gemm 1 1073741825 1 a b c))
+                       (fx= -1 (gemm! gemm 1 1 1073741825 a b c))
+                       (fx= -1 (gemm! gemm 1 -1 1 a b c))
+                       (fx= -1 (gemm! gemm 1 1 -1 a b c))
+                       (fx= -1 (gemm! gemm 1 1 1 0 b c))
+                       (fx= -1 (gemm! gemm 1 1 1 a 0 c))
+                       (fx= -1 (gemm! gemm 1 1 1 a b 0))
+                       (fx= -1 (gemv! gemv -1 1 a d c))
+                       (fx= -1 (gemv! gemv 1073741825 1 a d c))
+                       (fx= -1 (gemv! gemv 1 1073741825 a d c))
+                       (fx= -1 (gemv! gemv 1 1 0 d c))
+                       (fx= -1 (gemv! gemv 1 1 a 0 c))
+                       (fx= -1 (gemv! gemv 1 1 a d 0))
+                       (fx= -1 (cvt! f2b -1 d w))
+                       (fx= -1 (cvt! f2b 1073741825 d w))
+                       (fx= -1 (cvt! f2b 17 0 w))
+                       (fx= -1 (cvt! f2b 17 d 0))
+                       (fx= -1 (cvt! b2f 100 0 z))
+                       (fx= -1 (cvt! b2f 100 c 0))
+                       (fx= -1 (gemm! gemm 1 1 1 a b (fx+ b 1)))
+                       (fx= -1 (gemm! gemm 1 1 1 a b (fx- a 3)))
+                       (fx= -1 (gemv! gemv 1 1 a d (fx+ d 1)))
+                       (fx= -1 (gemv! gemv 1 1 a d (fx- a 3)))
+                       (fx= -1 (cvt! f2b 17 (fx+ w 67) w))
+                       (fx= -1 (cvt! f2b 17 (fx- w 33) w))
+                       (fx= -1 (cvt! b2f 100 (fx+ z 199) z))
+                       (fx= -1 (cvt! b2f 100 (fx- z 399) z))
+                       (fx= 1 (ovl! ovl 4294967296 4294967296 4294967296 1))
+                       (fx= 1 (ovl! ovl 100 0 18446744073709551600 32))
+                       (fx= 1 (ovl! ovl 18446744073709551600 32 100 0))
+                       (fx= 0 (ovl! ovl 100 10 110 10))
+                       (fx= 0 (ovl! ovl 100 0 100 0))
+                       (fx= 0 (ovl! ovl 18446744073709551600 16 100 8))))
+           (pass (if (fx= kind 1) (and vals argok) vals)))
+      (unmap-all! (list a 8192 b 8192 c 8192 d 8192 w 8192 z 8192 s 8192))
+      (if pass 1 0))))
+
+;; Large-k exactness witness: K = 16777316 ones must be exact. Returns 1 when correct, else 0.
+(def- largek-witness! ((lib i64)) -> i64 (!ffi !io)
+  (let* ((gemm (entry lib "v512_bf16_gemm_f32"))
+         (k 16777316) (num (fx* k 2))
+         (a (big num)) (b (big num)) (c (big 4))
+         (pat 1065369472))
+    (fill-ones64! a b 0 (fx/ k 2) pat)
+    (let ((ok (and (fx= 0 (gemm! gemm 1 1 k a b c)) (f64= 16777316.0 (f32@ c 0)))))
+      (unmap-all! (list a num b num c 4))
+      (if ok 1 0))))
+
+;; One mutant load in the current environment: 1 when the witness passes (library behaves), else 0.
+(def- witness-load! ((so str) (kind i64)) -> i64 (!io !ffi)
+  (let ((lib (c-dlopen so 2)))
+    (if (fx= lib 0) 0
+      (let ((w (witness! lib kind)))
+        (c-dlclose lib)
+        w))))
+
+;; One mutant load for large-k: 1 when exact, else 0.
+(def- largek-load! ((so str)) -> i64 (!io !ffi)
+  (let ((lib (c-dlopen so 2)))
+    (if (fx= lib 0) 0
+      (let ((w (largek-witness! lib)))
+        (c-dlclose lib)
+        w))))
+
+;; Applies one fault to the kernel text, compiles and links it, and requires a witness or build failure on
+;; either dispatch path. Kind 2 (large-k) requires the large-k witness to fail on either path.
+(def- fault-one! ((alien str) (lk (list str)) (dir str) (src-str str) (fl Fault) (n i64) (old-env (? str))) -> i64 (!io !exec !ffi !fs !fs-ro)
+  (let* ((label (nth 0 fl))
+         (old (nth 1 fl))
+         (new (nth 2 fl))
+         (kstr (nth 3 fl))
+         (kind
+           (cond
+             ((equal kstr "1") 1)
+             ((equal kstr "2") 2)
+             (t 0)))
+         (i (string-find src-str old 0))
+         (f (cat dir (cat "/fault" (str n))))
+         (mutated (cat (sub src-str 0 i) new (sub src-str (fx+ i (len old)) (len src-str))))
+         (so (cat f ".so"))
+         (obj (cat f ".o")))
+    (must! (fx>= i 0) (cat "fault target missing: " label))
+    (write-file (cat f ".als") mutated)
+    (let ((c (sh/exec-timeout 60 nil (list alien "--file" (cat f ".als") "--target" "x86-64-linux" "-O1" "--allow-fp-simd" "--verify-ir"
+                                      "--out-obj" obj) "")))
+      (if (not (fx= (at c 0) 0))
+        (progn (print (cat "[PASS] fault caught at compile time: " label)) 1)
+        (let ((l (sh/exec-timeout 60 nil (append lk (list "-shared" "-o" so obj)) "")))
+          (if (not (fx= (at l 0) 0))
+            (progn (print (cat "[PASS] fault caught at link time: " label)) 1)
+            (let ((lib0 (c-dlopen so 2)))
+              (if (fx= lib0 0)
+                (progn (print (cat "[PASS] fault caught at load time: " label)) 1)
+                (progn
+                  (c-dlclose lib0)
+                  (let ((wide-pass (witness-load! so kind))
+                        (var "ALIEN_NO_AVX512"))
+                    (must! (fx= (c-setenv var "1" 1) 0) "cannot disable AVX-512 for mutant")
+                    (let ((off-pass (witness-load! so kind)))
+                      (must! (fx= (if (null old-env) (c-unsetenv var) (c-setenv var old-env 1)) 0) "cannot restore ALIEN_NO_AVX512 for mutant")
+                      (must! (equal (sh/getenv var) old-env) "ALIEN_NO_AVX512 was not restored after mutant")
+                      (let ((caught
+                              (cond
+                                ((fx= kind 2)
+                                 (let ((wide-lk (largek-load! so)) (off-lk 0))
+                                   (must! (fx= (c-setenv var "1" 1) 0) "cannot disable AVX-512 for large-k mutant")
+                                   (let ((off-lk2 (largek-load! so)))
+                                     (must! (fx= (if (null old-env) (c-unsetenv var) (c-setenv var old-env 1)) 0) "cannot restore ALIEN_NO_AVX512 for large-k")
+                                     (if (or (fx= wide-lk 0) (fx= off-lk2 0)) 1 0))))
+                                ((or (fx= wide-pass 0) (fx= off-pass 0)) 1)
+                                (t 0))))
+                        (must! (fx= caught 1) (cat "fault NOT caught: " label))
+                        (print (cat "[PASS] fault caught by witness: " label))
+                        1))))))))))))
+
+;; Runs every fault in fl starting at n, then returns the count.
+(def- faults-run! ((alien str) (lk (list str)) (dir str) (src-str str) (fl (list Fault)) (n i64) (caught i64)
+                   (old-env (? str)))
+    -> i64 (!io !exec !ffi !fs !fs-ro)
+  (if (null fl) caught
+    (faults-run! alien lk dir src-str (cdr fl) (fx+ n 1)
+                 (fx+ caught (fault-one! alien lk dir src-str (car fl) n old-env)) old-env)))
+
+;; ---- Suite ----
+
+;; Prints a PASS line with the measured gap, or stops if it is above the limit.
+(def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
+  (must! (or (f64= err limit) (f64< err limit)) (cat label ": gap " (str err) " is above " (str limit)))
+  (print (cat "[PASS] " label ": worst gap " (str err) " (limit " (str limit) ")"))
+  0)
+
+;; Integers [i, n), then those in more.
+(def- upto ((i i64) (n i64) (more (list i64))) -> (list i64)
+  (if (fx>= n i) (upto i (fx- n 1) (cons n more)) more))
+
+;; One side flips 0 with 1 on each case so both guard pages are exercised.
+(def- flip ((side i64)) -> i64 (if (fx= side 0) 1 0))
+
+;; Worst gap over ks for fixed m and n.
+(def- gemm-sweep-k ((arm Arm) (mem Mem) (m i64) (n i64) (ks (list i64)) (side i64) (seed i64) (err f64)) -> f64 !ffi
+  (if (null ks) err
+    (gemm-sweep-k arm mem m n (cdr ks) (flip side) (fx+ seed 1)
+                  (worse err (gemm-case arm mem m n (car ks) side seed)))))
+
+;; Worst gap over ns for fixed m, restoring ks for each n.
+(def- gemm-sweep-n ((arm Arm) (mem Mem) (m i64) (ns (list i64)) (ks (list i64)) (side i64) (seed i64) (err f64)) -> f64 !ffi
+  (if (null ns) err
+    (gemm-sweep-n arm mem m (cdr ns) ks (flip side) (fx+ seed 1)
+                  (gemm-sweep-k arm mem m (car ns) ks side seed err))))
+
+;; Worst exact GEMM gap over the shape product ms x ns x ks, restoring ns and ks for each m.
+(def- gemm-sweep ((arm Arm) (mem Mem) (ms (list i64)) (ns (list i64)) (ks (list i64)) (side i64) (seed i64) (err f64))
+    -> f64 !ffi
+  (if (null ms) err
+    (gemm-sweep arm mem (cdr ms) ns ks (flip side) (fx+ seed 1)
+                (gemm-sweep-n arm mem (car ms) ns ks side seed err))))
+
+;; Worst gap over ks for fixed m.
+(def- gemv-sweep-k ((arm Arm) (mem Mem) (m i64) (ks (list i64)) (side i64) (seed i64) (err f64)) -> f64 !ffi
+  (if (null ks) err
+    (gemv-sweep-k arm mem m (cdr ks) (flip side) (fx+ seed 1)
+                  (worse err (gemv-case arm mem m (car ks) side seed)))))
+
+;; Worst exact GEMV gap over the shape product ms x ks, restoring ks for each m.
+(def- gemv-sweep ((arm Arm) (mem Mem) (ms (list i64)) (ks (list i64)) (side i64) (seed i64) (err f64)) -> f64 !ffi
+  (if (null ms) err
+    (gemv-sweep arm mem (cdr ms) ks (flip side) (fx+ seed 1)
+                (gemv-sweep-k arm mem (car ms) ks side seed err))))
+
+;; Runs every accuracy, conversion, extreme and argument check on one arm.
+(def- check-arm! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (let ((nm (arm-name arm))
+        (ms '(1 2 3 4 7 15 16 17 33))
+        (ns '(1 2 7 15 16 17 32 33 65))
+        (ks '(1 2 15 16 31 32 33 64 65 127 257 513)))
+    (pass! (cat nm " GEMM, exact m x n x k shapes") (gemm-sweep arm m ms ns ks 0 1 0.0) 0.0)
+    (pass! (cat nm " GEMV, exact m x k shapes") (gemv-sweep arm m ms ks 0 2 0.0) 0.0)
+    (extreme-gemm! arm m)
+    (print (cat "[PASS] " nm " extreme GEMM (1.7e38, 1.5e-36-like, subnormal flush, cancelling and zero rows): fetestexcept=0"))
+    (extreme-wide! arm m)
+    (print (cat "[PASS] " nm " extreme wide GEMM/GEMV (k=64, subnormal flush, large-k exact)"))
+    (extreme-largek! arm m)
+    (print (cat "[PASS] " nm " large-k exact (k=16777316 ones)"))
+    (extreme-gemv! arm m)
+    (print (cat "[PASS] " nm " extreme GEMV: fetestexcept=0"))
+    (extreme-cvt! arm m)
+    (print (cat "[PASS] " nm " extreme conversions: fetestexcept=0"))
+    (extreme-vector! arm m)
+    (extreme-vector-fe! arm m)
+    (print (cat "[PASS] " nm " vector-length finite tails K=33,47,65: fetestexcept=0"))
+    (extreme-4row! arm m 4)
+    (print (cat "[PASS] " nm " 4-row extremes M=4..9, N=M, K=32,33,47,64,65 (every row/column distinct)"))
+    (cancel-127! arm m)
+    (cancel-4row! arm m 4)
+    (print (cat "[PASS] " nm " cancelling 2^127 pairs M=4..9 distinct (r+1)*(c+1), K=32,33,64,65"))
+    (cancel-cross! arm m)
+    (cross-4row! arm m 4)
+    (print (cat "[PASS] " nm " cross-pair 2^127 recompute M=4..9 distinct (r+1)*(c+1), K=32,33,65"))
+    (overflow-4row! arm m 4)
+    (print (cat "[PASS] " nm " overflow extremes M=4..9 every row/column distinct, K=4"))
+    (print (cat "[PASS] " nm " cross-pair 2^127 recompute (exact +0.0, FE_INVALID wide only)"))
+    (underflow! arm m)
+    (print (cat "[PASS] " nm " underflow pair K=2 within K * 2^-126 (wide 0.0, fallback 2^-127)"))
+    (f64-round! arm m)
+    (print (cat "[PASS] " nm " f64 rounding 2^80 + 1 - 2^80 == 0.0"))
+    (overflow! arm m)
+    (print (cat "[PASS] " nm " true overflow to Inf with FE_OVERFLOW"))
+    (contract! arm m)
+    (print (cat "[PASS] " nm " contract 0x0080, 2^30, gemm(0, -1, 0), K=0 zeroing"))
+    (inexact! arm m)
+    (cvt-tail! arm m)
+    (late-lanes! arm m 0)
+    (late-lanes16! arm m 0)
+    (print (cat "[PASS] " nm " late lanes: 0x00408001 alone in each lane 0..31 (32-block) and 0..15 (16-tail)"))
+    (narrow-ftz! arm m)
+    (cvt-args! m (arm-f2b arm) (arm-b2f arm))
+    (gemm-args! (cat nm " GEMM") m (arm-gemm arm))
+    (gemv-args! (cat nm " GEMV") m (arm-gemv arm))
+    (check-ovl! (arm-ovl arm))
+    (print (cat "[PASS] " nm " special, empty, rejected and overlapping calls"))
+    0))
+
+;; Fills BF16 elements [i, n) of p with the value i.
+(def- fill-seq! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (u16! p i i) (fill-seq! p (fx+ i 1) n))))
+
+;; True for a BF16 NaN pattern (exponent 255, nonzero mantissa).
+(def- nan16? ((h i64)) -> bool (and (fx= (fxand h 32640) 32640) (fx> (fxand h 127) 0)))
+
+;; True when every BF16 element [i, n) of p equals the matching element of q, accepting any two NaNs.
+(def- same16! ((p i64) (q i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n)
+      (and (or (fx= (u16@ p i) (u16@ q i)) (and (nan16? (u16@ p i)) (nan16? (u16@ q i))))
+           (same16! p q (fx+ i 1) n))))
+
+;; Exhaustive conversions on large buffers: every BF16 widened, every tie rounded, hashed f32 values narrowed,
+;; subnormal-boundary values, and a widen-then-narrow round trip over all 65536 patterns.
+(def- check-exhaustive! ((arm Arm) (n i64)) -> i64 (!io !ffi)
+  (let ((src (big (fx* n 4))) (dst (big (fx* n 2))) (wide (big (fx* n 4))) (seq (big (fx* n 2))) (rt (big (fx* n 2))))
+    (fill-seq! seq 0 n)
+    (must! (fx= 0 (cvt! (arm-b2f arm) n wide seq)) "widen of all values rejected")
+    (must! (f64= 0.0 (wide-gap wide seq 0 n 0.0)) "widen differs from exact")
+    (must! (fx= 0 (cvt! (arm-f2b arm) n rt wide)) "round trip rejected")
+    (must! (same16! rt seq 0 n) "widen-then-narrow round trip differs")
+    (fill-ties! src 0 n)
+    (must! (fx= 0 (cvt! (arm-f2b arm) n dst src)) "ties rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 n 0.0)) "ties differ from RNE")
+    (bits! src 0 4194304)
+    (bits! src 1 4227073)
+    (bits! src 2 8388607)
+    (bits! src 3 8388608)
+    (bits! src 4 1)
+    (bits! src 5 2147483649)
+    (bits! src 6 32768)
+    (bits! src 7 2139095040)
+    (must! (fx= 0 (cvt! (arm-f2b arm) n dst src)) "boundary rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 n 0.0)) "boundary differs from RNE")
+    (fill-bits! src 0 n 777)
+    (fill-odd! src 0 n 999)
+    (must! (fx= 0 (cvt! (arm-f2b arm) n dst src)) "hashed narrowing rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 n 0.0)) "hashed narrowing differs from RNE")
+    (print (cat "[PASS] " (arm-name arm) " all 65536 values and ties, boundary, round trip, hashed narrowing"))
+    (unmap-all! (list src (fx* n 4) dst (fx* n 2) wide (fx* n 4) seq (fx* n 2) rt (fx* n 2)))
+    0))
+
+;; Compiles the kernels at one level with the IR verifier on and links two copies of the library, one for each path.
+(def- build! ((alien str) (lk (list str)) (dir str) (level str) (old (? str)) (wide bool)) -> (list Arm)
+    (!io !exec !ffi)
+  (let* ((obj (cat dir "/bf16" level ".o")) (so (cat dir "/bf16" level ".so")) (so2 (cat dir "/bf16" level "-off.so")))
+    (step! (cat "compile " level)
+           (list alien "--file" (src-path) "--target" "x86-64-linux" level "--allow-fp-simd" "--verify-ir" "--out-obj"
+                 obj))
+    (step! "link" (append lk (list "-shared" "-o" so obj)))
+    (step! "link" (append lk (list "-shared" "-o" so2 obj)))
+    (print (cat "[PASS] " level " object passes the IR verifier"))
+    (list (load-arm so level nil old wide) (load-arm so2 level t old nil))))
+
+;; Checks each arm and unloads those of xs.
+(def- check-arms! ((xs (list Arm)) (m Mem)) -> i64 (!io !ffi)
+  (if (null xs) 0 (progn (check-arm! (car xs) m) (check-arms! (cdr xs) m))))
+
+;; Unloads each library.
+(def- close-arms! ((xs (list Arm))) -> i64 !ffi
+  (if (null xs) 0 (progn (c-dlclose (arm-lib (car xs))) (close-arms! (cdr xs)))))
+
+;; Mandatory sanity: the exact witness must pass on the unmodified kernel on both dispatch paths.
+(def- sanity! ((arms (list Arm))) -> i64 (!io !ffi)
+  (let ((wide (witness! (arm-lib (car arms)) 1))
+        (off (witness! (arm-lib (cadr arms)) 1))
+        (lk-wide (largek-witness! (arm-lib (car arms))))
+        (lk-off (largek-witness! (arm-lib (cadr arms)))))
+    (must! (and (fx= wide 1) (fx= off 1))
+           (cat "witness sanity failed on unmodified kernel (wide=" (str wide) " off=" (str off) ")"))
+    (must! (and (fx= lk-wide 1) (fx= lk-off 1))
+           (cat "large-k sanity failed on unmodified kernel (wide=" (str lk-wide) " off=" (str lk-off) ")"))
+    (print "[PASS] witness sanity on unmodified kernel (wide + fallback + large-k)")
+    0))
+
+;; Comment-only no-op mutation must also pass the witness on both paths.
+(def- noop-sanity! ((alien str) (lk (list str)) (dir str) (src-str str) (old-env (? str))) -> i64 (!io !exec !ffi !fs !fs-ro)
+  (let* ((old ";;; ext/ml/rt_aln/cpu/simd/simd_v512_bf16.als -- AVX-512 BF16 kernels of the Pure-Alien CPU runtime")
+         (i (string-find src-str old 0)) (f (cat dir "/noop"))
+         (mutated (cat (sub src-str 0 i) old (cat "\n;;; no-op witness check") (sub src-str (fx+ i (len old)) (len src-str))))
+         (so (cat f ".so")) (obj (cat f ".o")))
+    (must! (fx>= i 0) "no-op target missing")
+    (write-file (cat f ".als") mutated)
+    (let ((c (sh/exec-timeout 60 nil (list alien "--file" (cat f ".als") "--target" "x86-64-linux" "-O1" "--allow-fp-simd" "--verify-ir"
+                                       "--out-obj" obj) "")))
+      (must! (fx= (at c 0) 0) (cat "no-op compile failed: " (at c 1) (at c 2)))
+      (let ((l (sh/exec-timeout 60 nil (append lk (list "-shared" "-o" so obj)) "")))
+        (must! (fx= (at l 0) 0) "no-op link failed")
+        (let ((w (witness-load! so 1)))
+          (must! (fx= w 1) "no-op witness failed on wide path")
+          (must! (fx= (c-setenv "ALIEN_NO_AVX512" "1" 1) 0) "cannot disable AVX-512 for no-op")
+          (let ((o (witness-load! so 1)))
+            (must! (fx= (if (null old-env) (c-unsetenv "ALIEN_NO_AVX512") (c-setenv "ALIEN_NO_AVX512" old-env 1)) 0) "cannot restore ALIEN_NO_AVX512 for no-op")
+            (must! (fx= o 1) "no-op witness failed on fallback path")
+            (let ((lk1 (largek-load! so)))
+              (must! (fx= lk1 1) "no-op large-k failed on wide path")
+              (must! (fx= (c-setenv "ALIEN_NO_AVX512" "1" 1) 0) "cannot disable AVX-512 for no-op large-k")
+              (let ((lk2 (largek-load! so)))
+                (must! (fx= (if (null old-env) (c-unsetenv "ALIEN_NO_AVX512") (c-setenv "ALIEN_NO_AVX512" old-env 1)) 0) "cannot restore ALIEN_NO_AVX512 for no-op large-k")
+                (must! (fx= lk2 1) "no-op large-k failed on fallback path")
+                (print "[PASS] witness sanity on comment-only no-op kernel (wide + fallback + large-k)")
+                0))))))))
+
+;; The 56 planted faults: label, old text, new text, witness kind ("0" = values, "1" = values and arguments,
+;; "2" = large-k). Kind 2 needs the K=16777316 ones check; a small witness cannot see an f32 stall.
+(def- faults () -> (list (list str))
+  (list
+    (list "tie goes to odd" "(and (= lo 32768) (= (bit-and hi 1) 1))" "(and (= lo 32768) (= (bit-and hi 1) 0))" "0")
+    (list "NaN quiet bit dropped" "(return (bit-or hi 64))" "(return hi)" "0")
+    (list "subnormal narrowing flush (0x00400000)" "(if (and (= e 255) (!= m 0)) (return (bit-or hi 64)))" "(if (= e 0) (return (if (= (bit-and w 2147483648) 0) 0 32768))) (if (and (= e 255) (!= m 0)) (return (bit-or hi 64)))" "0")
+    (list "ties always round up" "(or (> lo 32768)" "(or (>= lo 32768)" "0")
+    (list "narrow halves swapped" "(v512-cvtne2ps2bf16 hi lo)" "(v512-cvtne2ps2bf16 lo hi)" "0")
+    (list "narrow tail half written" "(v512-mask-storeu-f32! 255 fview" "(v512-mask-storeu-f32! 127 fview" "0")
+    (list "narrow tail offset doubled" "(v512-mask-storeu-f32! 255 fview (shr i 1)" "(v512-mask-storeu-f32! 255 fview i" "0")
+    (list "widen high mask narrowed" "(v512-set1-i32 -65536)" "(v512-set1-i32 -32768)" "0")
+    (list "widen odds read evens" "(v512-loadu-i512 src (- i 1))" "(v512-loadu-i512 src i)" "0")
+    (list "weave lane flipped" "(v128-unpacklo-f32 a0 b0)" "(v128-unpackhi-f32 a0 b0)" "0")
+    (list "scalar widen shift short" "(bits->f32 (shl (ptr-load-u16 src i) 16))" "(bits->f32 (shl (ptr-load-u16 src i) 15))" "0")
+    (list "GEMM row 1 reads row 0" "(v512-loadu-i512 a (+ (+ base k) i))" "(v512-loadu-i512 a (+ base i))" "0")
+    (list "GEMM column B frozen" "(v512-dpbf16ps acc (v512-loadu-i512 a (+ base i)) (v512-loadu-i512 b (+ brow i)))" "(v512-dpbf16ps acc (v512-loadu-i512 a (+ base i)) (v512-loadu-i512 b brow))" "0")
+    (list "GEMM row store shifted" "(ptr-put-f32! c (+ o col) v)" "(ptr-put-f32! c (+ o (+ col 1)) v)" "0")
+    (list "GEMM row 3 lands on row 0" "(ptr-put-f32! c (+ (* (+ row 3) n) col) v)" "(ptr-put-f32! c (+ (* row n) col) v)" "0")
+    (list "GEMM row 1 sums row 0" "(v512-reduce-add-f32 c1)" "(v512-reduce-add-f32 c0)" "0")
+    (list "GEMM byte views swapped (live)" "(let-mv ((abytes (ptr u8)) (u0 i64)) (call-leaf bf16-as-bytes a)\n        (let-mv ((bbytes (ptr u8)) (u1 i64)) (call-leaf bf16-as-bytes b)" "(let-mv ((abytes (ptr u8)) (u0 i64)) (call-leaf bf16-as-bytes b)\n        (let-mv ((bbytes (ptr u8)) (u1 i64)) (call-leaf bf16-as-bytes a)" "0")
+    (list "GEMM scalar B is A" "(call-leaf bf16-dot-scalar a (* r k) b (* col k) k)" "(call-leaf bf16-dot-scalar a (* r k) b (* r k) k)" "0")
+    (list "scalar accumulator starts at 1" "(let* ((s f64 0.0) (i i64 0))" "(let* ((s f64 1.0) (i i64 0))" "0")
+    (list "GEMV row base doubled" "(let* ((base i64 (* row k)) (acc f32x16 (v512-setzero-f32)) (i i64 0))" "(let* ((base i64 (* row (* k 2))) (acc f32x16 (v512-setzero-f32)) (i i64 0))" "0")
+    (list "GEMV vector shifted by one" "(v512-loadu-i512 x i)" "(v512-loadu-i512 x (+ i 1))" "0")
+    (list "GEMV tail skips evens" "(v512-maskz-loadu-i8 km xbytes (* 2 i))" "(v512-maskz-loadu-i8 km xbytes (* 3 i))" "0")
+    (list "GEMM overlap always absent" "(ptr-addr c) (* (* m n) 4) (ptr-addr a) (* (* m k) 2)) 1)" "(ptr-addr c) (* (* m n) 4) (ptr-addr a) (* (* m k) 2)) 0)" "1")
+    (list "GEMV overlap always absent" "(ptr-addr y) (* m 4) (ptr-addr a) (* (* m k) 2)) 1)" "(ptr-addr y) (* m 4) (ptr-addr a) (* (* m k) 2)) 0)" "1")
+    (list "zero dimension rejected" "(and (>= n 0) (<= n 1073741824))" "(and (>= n 1) (<= n 1073741824))" "1")
+    (list "narrow overlap always absent" "(ptr-addr dst) (* n 2) (ptr-addr src) (* n 4)) 1)" "(ptr-addr dst) (* n 2) (ptr-addr src) (* n 4)) 0)" "1")
+    (list "GEMM kernel B frozen" "(let ((bx i32x16 (v512-loadu-i512 b (+ brow i))))" "(let ((bx i32x16 (v512-loadu-i512 b brow)))" "0")
+    (list "scalar rounding steps down" "      (return (+ hi 1))" "      (return (- hi 1))" "0")
+    (list "zero-output GEMV mutant" "(ptr-put-f32! y row v)" "(ptr-put-f32! y row 0.0)" "0")
+    (list "duplicate-row GEMM mutant" "(let* ((brow i64 (* col k)) (acc f32x16" "(let* ((brow i64 (* 0 k)) (acc f32x16" "0")
+    (list "tail-skipped mutant (wide, live)" "(if (< i n) (call-leaf bf16-wide-scalar i n dst src))" "(if (< i n) (call-leaf bf16-wide-scalar n n dst src))" "0")
+    (list "tail-skipped mutant (narrow, live)" "(if (< i n) (call-leaf bf16-cvt-scalar i n dst src))" "(if (< i n) (call-leaf bf16-cvt-scalar n n dst src))" "0")
+    (list "subnormal mutant" "(return (if (= (bit-and h 32640) 0)" "(return (if (= (bit-and h 32640) 1)" "0")
+    (list "wraparound mutant" "(if (and (not (= an 0)) (u< (+ a (- an 1)) a)) (return 1))" "(if (and (not (= an 0)) (u< (+ a (- an 1)) a)) (return 0))" "1")
+    (list "scalar f32 accumulator stalls" "(set! s (f64+ s (f64* (f32->f64 (call-leaf bf16-dp-val (ptr-load-u16 a (+ ao i))))\n                            (f32->f64 (call-leaf bf16-dp-val (ptr-load-u16 b (+ bo i)))))))" "(set! s (f32->f64 (f64->f32 (f64+ s (f64* (f32->f64 (call-leaf bf16-dp-val (ptr-load-u16 a (+ ao i))))\n                                     (f32->f64 (call-leaf bf16-dp-val (ptr-load-u16 b (+ bo i)))))))))" "2")
+    ;; Ten contract faults: adjacency, empties, overlap sizes, dimension caps, wrap-side and zero outputs.
+    (list "adjacency rejected" "(if (u< (- b a) an) 1 0)" "(if (u<= (- b a) an) 1 0)" "1")
+    (list "empty GEMV rejected" "(if (= m 0) (return 0))" "(if (= m 0) (return -1))" "1")
+    (list "GEMM output size ignored" "(* (* m n) 4)" "0" "1")
+    (list "GEMV output size ignored" "(* m 4)" "0" "1")
+    (list "narrow output size ignored" "(* n 2)" "0" "1")
+    (list "widen output size ignored" "(ptr-addr dst) (* n 4) (ptr-addr src) (* n 2)) 1)" "(ptr-addr dst) 0 (ptr-addr src) (* n 2)) 1)" "1")
+    (list "dimension cap too low" "(<= n 1073741824)" "(<= n 1)" "1")
+    (list "wraparound second side dropped" "(if (and (not (= bn 0)) (u< (+ b (- bn 1)) b)) (return 1))" "(if (and (not (= bn 0)) (u< (+ b (- bn 1)) b)) (return 0))" "1")
+    (list "zero output not zeroed" "(ptr-put-f32! dst i 0.0)" "(ptr-put-f32! dst i 1.0)" "0")
+    (list "empty GEMM rejected" "(if (or (= m 0) (= n 0)) (return 0))" "(if (or (= m 0) (= n 0)) (return -1))" "1")
+    (list "empty narrow rejected" "(ptr-addr dst) (* n 2) (ptr-addr src) (* n 4)) 1)\n    (return -1))\n  (if (= n 0) (return 0))" "(ptr-addr dst) (* n 2) (ptr-addr src) (* n 4)) 1)\n    (return -1))\n  (if (= n 0) (return -1))" "1")
+    (list "empty widen rejected" "(ptr-addr dst) (* n 4) (ptr-addr src) (* n 2)) 1)\n    (return -1))\n  (if (= n 0) (return 0))" "(ptr-addr dst) (* n 4) (ptr-addr src) (* n 2)) 1)\n    (return -1))\n  (if (= n 0) (return -1))" "1")
+    (list "per-cell recompute disabled (2^127 row)" "(= (bit-and (f32->bits v) 2139095040) 2139095040)" "(= (bit-and (f32->bits v) 2139095040) 0)" "0")
+    (list "gemv4 c0 repair disabled" "(v512-reduce-add-f32 c0)))\n      (if (= (bit-and (f32->bits v) 2139095040) 2139095040)\n        (set! v (call-leaf bf16-dot-scalar a base x 0 k)))" "(v512-reduce-add-f32 c0)))\n      (if (= (bit-and (f32->bits v) 2139095040) 0)\n        (set! v (call-leaf bf16-dot-scalar a base x 0 k)))" "0")
+    (list "gemv4 c1 repair disabled" "(v512-reduce-add-f32 c1)))\n      (if (= (bit-and (f32->bits v) 2139095040) 2139095040)\n        (set! v (call-leaf bf16-dot-scalar a (+ base k) x 0 k)))" "(v512-reduce-add-f32 c1)))\n      (if (= (bit-and (f32->bits v) 2139095040) 0)\n        (set! v (call-leaf bf16-dot-scalar a (+ base k) x 0 k)))" "0")
+    (list "gemv4 c2 repair disabled" "(v512-reduce-add-f32 c2)))\n      (if (= (bit-and (f32->bits v) 2139095040) 2139095040)\n        (set! v (call-leaf bf16-dot-scalar a (+ base (* 2 k)) x 0 k)))" "(v512-reduce-add-f32 c2)))\n      (if (= (bit-and (f32->bits v) 2139095040) 0)\n        (set! v (call-leaf bf16-dot-scalar a (+ base (* 2 k)) x 0 k)))" "0")
+    (list "gemv4 c3 repair disabled" "(v512-reduce-add-f32 c3)))\n      (if (= (bit-and (f32->bits v) 2139095040) 2139095040)\n        (set! v (call-leaf bf16-dot-scalar a (+ base (* 3 k)) x 0 k)))" "(v512-reduce-add-f32 c3)))\n      (if (= (bit-and (f32->bits v) 2139095040) 0)\n        (set! v (call-leaf bf16-dot-scalar a (+ base (* 3 k)) x 0 k)))" "0")
+    (list "gemm4 c0 repair disabled" "(v512-reduce-add-f32 c0)))\n          (if (= (bit-and (f32->bits v) 2139095040) 2139095040)\n            (set! v (call-leaf bf16-dot-scalar a base b brow k)))" "(v512-reduce-add-f32 c0)))\n          (if (= (bit-and (f32->bits v) 2139095040) 0)\n            (set! v (call-leaf bf16-dot-scalar a base b brow k)))" "0")
+    (list "gemm4 c1 repair disabled" "(v512-reduce-add-f32 c1)))\n          (if (= (bit-and (f32->bits v) 2139095040) 2139095040)\n            (set! v (call-leaf bf16-dot-scalar a (+ base k) b brow k)))" "(v512-reduce-add-f32 c1)))\n          (if (= (bit-and (f32->bits v) 2139095040) 0)\n            (set! v (call-leaf bf16-dot-scalar a (+ base k) b brow k)))" "0")
+    (list "gemm4 c2 repair disabled" "(v512-reduce-add-f32 c2)))\n          (if (= (bit-and (f32->bits v) 2139095040) 2139095040)\n            (set! v (call-leaf bf16-dot-scalar a (+ base (* 2 k)) b brow k)))" "(v512-reduce-add-f32 c2)))\n          (if (= (bit-and (f32->bits v) 2139095040) 0)\n            (set! v (call-leaf bf16-dot-scalar a (+ base (* 2 k)) b brow k)))" "0")
+    (list "gemm4 c3 repair disabled" "(v512-reduce-add-f32 c3)))\n          (if (= (bit-and (f32->bits v) 2139095040) 2139095040)\n            (set! v (call-leaf bf16-dot-scalar a (+ base (* 3 k)) b brow k)))" "(v512-reduce-add-f32 c3)))\n          (if (= (bit-and (f32->bits v) 2139095040) 0)\n            (set! v (call-leaf bf16-dot-scalar a (+ base (* 3 k)) b brow k)))" "0")))
+
+;; Builds, checks and times the kernels in a scratch directory.
+(def- run-suite ((alien str) (lk (list str)) (dir str)) -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let* ((old (sh/getenv "ALIEN_NO_AVX512")) (hw (hardware-bf16? alien lk dir)) (wide (and hw (not (equal old "1"))))
+         (arms (append (build! alien lk dir "-O2" old wide) (build! alien lk dir "-O1" old wide))) (m (open-mem))
+         (mode (sh/getenv "ALIEN_V512_BF16_BENCH")))
+    (if (not hw)
+      (print "[SKIP] simd_v512_bf16 hardware paths: host lacks AVX-512 BF16")
+      0)
+    (check-arms! arms m)
+    (let* ((big1 (car arms)))
+      (check-exhaustive! big1 65536)
+      (check-exhaustive! (cadr arms) 65536))
+    (close-mem! m 0)
+    (cond ((equal mode "1") (if hw (bench! (car arms) (cadr arms) t)
+                                     (print "[SKIP] simd_v512_bf16 benchmark: host lacks AVX-512 BF16")))
+          ((equal mode "0") (print "benchmark off (ALIEN_V512_BF16_BENCH=0; default is also off)"))
+          (t (print "benchmark off (opt in with ALIEN_V512_BF16_BENCH=1)")))
+    (if wide
+      (progn
+        (let* ((src-str (read-file (src-path))))
+          (sanity! (append (build! alien lk dir "-O2" old wide) (build! alien lk dir "-O1" old wide)))
+          (noop-sanity! alien lk dir src-str old))
+        (let* ((caught (faults-run! alien lk dir (read-file (src-path)) (faults) 0 0 old)))
+          (must! (fx>= caught 24) (cat "only " (str caught) " planted faults were caught"))
+          (print (cat "[PASS] " (str caught) " planted faults caught"))))
+      (print "[SKIP] simd_v512_bf16 planted faults: wide path unavailable (host lacks AVX-512 BF16 or ALIEN_NO_AVX512=1)"))
+    (close-arms! arms)
+    (print "[PASS] simd_v512_bf16")
+    0))
+
+;; Entry point.
+(def main () -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (lk (ch/cc-command)))
+    (cond
+      ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v512_bf16: needs an x86-64 host") 0)
+      ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] simd_v512_bf16: " alien " not found")) 0)
+      ((null lk) (print "[SKIP-SUITE] simd_v512_bf16: host linker not found") 0)
+      (t (sh/with-temp-dir "v5bf16" (lambda ((dir str)) -> i64 (run-suite alien lk dir)))))))
