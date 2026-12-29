@@ -1,0 +1,435 @@
+;;; tests/ml/w31_pure_drivers/m19_fixtures.aln
+;;; Fixtures of the m19 whitebox suite over private structs of the C runtime: Hopper attention sessions, DLPack plans and slots,
+;;; pointer-patch objects over a fake CUDA graph, and spies on the mock driver. Fields go by C name (whitebox_kit.aln), fake driver
+;;; calls are leaves of m19_hooks.als, and everything here is setup or observation: loops, oracles and verdicts are in the suite.
+;;; Functions named get, set or a field take and return 0 / 1 for a C bool.
+
+(module m19_fixtures
+  (import whitebox_kit)
+  (export wb-timing-enabled wb-heap-bytes wb-memalign wb-raw-state wb-oom-mask-set wb-oom11-skip-set wb-oom11-skip-get
+          wb-has-bf16 wb-has-vnni wb-fe-mode wb-bf16-scr-alloc wb-bf16-tile-bytes wb-bf16-ws-busy-get wb-bf16-ws-busy-set
+          wb-bf16-ws-ptr wb-bf16-ws-cap wb-bf16-ws-fail-set
+          Hsoc wb-hsoc-new wb-hsoc-free wb-hsoc-init-slot wb-hsoc-set-cap wb-hsoc-cap-failed wb-hsoc-set-launch wb-hsoc-launch-n
+          wb-hsoc-call-flash wb-hsoc-reset-seed wb-hsoc-init-fp8-slot wb-hsoc-slot-ro wb-hsoc-slot-get-dp
+          wb-hsoc-slot-set-dp wb-hsoc-slot-dr wb-hsoc-arm-cap-fail wb-hsoc-is-poisoned wb-hsoc-call-fp8
+          new-object wb-slots-alloc wb-slot-ptr-at wb-slot-set-nb wb-slot-set-cuda-ext wb-slot-dev-range wb-dlp-scr-ov
+          wb-plan-bind-en wb-plan-bind-never wb-plan-bind-clear wb-plan-bind-want-set wb-plan-bind-want-get wb-plan-last-ptr
+          wb-plan-ptr-streak wb-plan-ops-alloc wb-plan-ops-zero wb-plan-set-ops wb-plan-op-ref wb-plan-op-fill wb-plan-bind-cgp
+          wb-plan-save-cgp
+          wb-rt-st-free wb-rt-st-set-cuda wb-rt-st-set-slot wb-rt-st-slot-ptr wb-rt-st-set-rgen wb-rt-st-get-rgen wb-rt-st-set-dgen
+          wb-rt-st-slot-dseen wb-rt-st-nsets
+          wb-pa-cfg wb-pa-reset wb-pa-calls wb-dtod-install wb-dtod-restore wb-dtod-reset wb-dtod-calls wb-dtod-dst-at
+          wb-lk-install wb-lk-restore wb-lk-watch-arm wb-lk-watch-disarm wb-lk-calls wb-lk-seen-bits
+          wb-aidx-sizeof wb-aidx-build wb-aidx-valid wb-aidx-has-ovf wb-cgp-pa-new wb-cgp-set-nbok wb-cgp-seg-new wb-cgp-all-p
+          wb-cgp-sha1 wb-cgp-free wb-cgp-inspect wb-cgp-create-k wb-cgp-create-specs wb-comp-reset wb-comp-stat)
+
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-getenv "getenv" ((nm c-str)) -> c-ptr)
+  (extern-c x-memalign "posix_memalign" ((out c-ptr) (al u64) (n u64)) -> i32)
+  (extern-c x-ffi-lock "wb_ffi_lock" () -> void)
+  (extern-c x-ffi-unlock "wb_ffi_unlock" () -> void)
+  (extern-c x-find-slot "wb_ffi_find_slot" ((h c-ptr)) -> c-ptr)
+  (extern-c x-lookup-any "wb_rt_lookup_any" ((st c-ptr) (h u64)) -> c-ptr)
+  (extern-c x-dtype-size "wb_rt_dtype_size" ((dt i32)) -> u64)
+  (extern-c x-pool-workers "wb_rt_bf16_pool_workers" ((pool c-ptr) (most i32)) -> i32)
+  (extern-c x-fp8-verb "wb_rt_flash_b128_fp8_fwd_verb" ((st c-ptr) (av c-ptr) (n i32) (ec c-ptr) (eb c-ptr) (cap u64)) -> i32)
+  (extern-c x-aidx-build "wb_rt_cg_alloc_idx_build" ((log c-ptr) (idx c-ptr)) -> void)
+  (extern-c x-seg-build "wb_rt_cgp_segtree_build_inplace"
+            ((tree c-ptr) (iv c-ptr) (n i32) (sm c-ptr) (sam c-ptr) (sha c-ptr) (owns bool)) -> void)
+  (extern-c x-cgp-free "wb_rt_cgp_free" ((st c-ptr) (p c-ptr)) -> void)
+  (extern-c x-cgp-create "wb_rt_cgp_create_with_api" ((st c-ptr) (api c-ptr) (graph c-ptr) (bufs c-ptr) (n i32)) -> c-ptr)
+
+  ;; ---- Memory, words and environment ----
+
+  ;; A zeroed block of n elements of C type ty.
+  (def- new-array ((n i64) (ty str)) -> int (!io !ffi)
+    (let ((p (x-calloc n (szof ty)))) (if (= p 0) (error (cat "calloc " ty)) p)))
+  ;; A zeroed object of C type ty.
+  (def new-object ((ty str)) -> int (!io !ffi) (new-array 1 ty))
+  ;; n bytes at a multiple of al that hold no defined value; 0 on failure.
+  (def wb-memalign ((al i64) (n int)) -> int (!io !ffi)
+    (let* ((c (x-calloc 1 8)) (rc (x-memalign c al n)) (p (if (= rc 0) (ffi-read-ptr c 0) 0))) (x-free c) p))
+  ;; Address of the fake driver call w32b_<nm>.
+  (def- hook ((nm str)) -> int (!io !ffi) (cfn (cat "w32b_" nm)))
+  ;; Reads and writes the 64-bit word nm of m19_hooks.als.
+  (def- word ((nm str)) -> int (!io !ffi) (ffi-read-u64 (gaddr nm) 0))
+  (def- word! ((nm str) (v int)) -> any (!io !ffi) (ffi-write-u64 (gaddr nm) 0 v))
+  ;; Reads a field that is below 2^60, such as a flag.
+  (def- fgeti ((p int) (fld str)) -> i64 (!io !ffi) (let ((v (fget p fld))) (if (fixnump v) v (error (cat fld " is " (str v))))))
+  ;; Element i of the inline array field fld, whose elements have C type ty, inside the object at p.
+  (def- elem ((p int) (fld str) (i i64) (ty str)) -> int (!io !ffi) (+ (faddr p fld) (* i (szof ty))))
+
+  ;; 1 when environment variable nm is exactly "1".
+  (def- env-one? ((nm str)) -> bool !ffi
+    (let ((p (x-getenv nm))) (and (not (= p 0)) (equal (or (ffi-read-cstr p 8) "") "1"))))
+  ;; 1 when wall-clock limits apply: not under Valgrind, in a sanitizer build, or with ALIEN_ML_SKIP_TIMING.
+  (def wb-timing-enabled () -> i64 !ffi
+    (if (or (env-one? "ALIEN_ML_VALGRIND") (env-one? "WB_SANITIZED") (not (= (x-getenv "ALIEN_ML_SKIP_TIMING") 0))) 0 1))
+  ;; Bytes of C heap in use; -1 where the C library does not report them, -2 where a sanitizer owns malloc.
+  (def wb-heap-bytes () -> i64 (!io !ffi) (if (env-one? "WB_SANITIZED") -2 (heap-bytes)))
+
+  ;; RtState of live session h, or 0.
+  (def wb-raw-state ((h int)) -> int (!io !ffi)
+    (x-ffi-lock)
+    (let* ((slot (x-find-slot h)) (st (if (= slot 0) 0 (fget slot "FfiCtxSlot.st")))) (x-ffi-unlock) st))
+  ;; Scratch allocations to fail, one bit each, and how many growths of the reference ranges to let through first.
+  (def wb-oom-mask-set ((m i64)) -> any (!io !ffi) (ffi-write-i32 (gaddr "g_rt_scratch_oom_mask") 0 m))
+  (def wb-oom11-skip-set ((n i64)) -> any (!io !ffi) (ffi-write-i32 (gaddr "g_rt_scratch_oom11_skip") 0 n))
+  (def wb-oom11-skip-get () -> i64 (!io !ffi) (ffi-read-i32 (gaddr "g_rt_scratch_oom11_skip") 0))
+
+  ;; ---- CPU kernels ----
+
+  ;; CPU features that the runtime was built for.
+  (def wb-has-bf16 () -> i64 (!io !ffi) (k "RT_CPU_HAS_AVX512_BF16"))
+  (def wb-has-vnni () -> i64 (!io !ffi) (fxand (k "__AVX512VNNI__") (fxand (k "__AVX512BW__") (k "__AVX512F__"))))
+  ;; Rounding mode i of nearest, up, down and toward zero, as fesetround takes it.
+  (def wb-fe-mode ((i i64)) -> i64 (!io !ffi) (k (nth i (list "FE_TONEAREST" "FE_UPWARD" "FE_DOWNWARD" "FE_TOWARDZERO"))))
+  ;; Scratch of one BF16 GEMM tile, and the bytes that a multithreaded GEMM of session st takes for its tiles.
+  (def wb-bf16-scr-alloc () -> int (!io !ffi) (wb-memalign 64 (szof "RtBf16GemmScratch")))
+  (def wb-bf16-tile-bytes ((st int)) -> i64 (!io !ffi)
+    (fx* (x-pool-workers (faddr st "RtState.pool") (k "RT_POOL_MAX_THREADS")) (szof "RtBf16GemmScratch")))
+  ;; The session's BF16 workspace: busy flag, address and size, and the size above which allocating it fails (0: never).
+  (def wb-bf16-ws-busy-get ((st int)) -> i64 (!io !ffi) (fgeti st "RtState.bf16_ws_busy"))
+  (def wb-bf16-ws-busy-set ((st int) (v i64)) -> any (!io !ffi) (fset! st "RtState.bf16_ws_busy" v))
+  (def wb-bf16-ws-ptr ((st int)) -> int (!io !ffi) (fget st "RtState.bf16_ws"))
+  (def wb-bf16-ws-cap ((st int)) -> int (!io !ffi) (fget st "RtState.bf16_ws_cap"))
+  (def wb-bf16-ws-fail-set ((v int)) -> any (!io !ffi) (ffi-write-u64 (gaddr "g_rt_bf16_ws_fail_above") 0 v))
+
+  ;; ---- Hopper attention sessions ----
+
+  ;; A CUDA session on an sm_90 device whose WGMMA state uses the fake encoder and launcher, six operand slots, and the slot
+  ;; addresses by operand role.
+  (struct Hsoc (st int) (ws int) (slots int) (roles int))
+
+  ;; Allocates and wires a session.
+  (def wb-hsoc-new () -> Hsoc (!io !ffi)
+    (let* ((st (new-object "RtState")) (ws (new-object "RtSm90WgmmaState")) (slots (new-array 6 "RtSlot")) (roles (x-calloc (k "RT_FLASH_NSLOTS") 8))
+           (h (make-hsoc st ws slots roles)))
+      (fset! st "RtState.is_cuda" 1)
+      (fset! st "RtState.cu.loaded" 1)
+      (ffi-write-bytes (faddr st "RtState.sm_arch") 5 "sm_90")
+      (fset! st "RtState.cu.stream" 30583)
+      (fset! st "RtState.cu.cuLaunchKernel" (hook "launch"))
+      (fset! st "RtState.cu.sm90a_wgmma" ws)
+      (fset! ws "RtSm90WgmmaState.initialized" 1)
+      (fset! ws "RtSm90WgmmaState.has_sm90a" 1)
+      (fset! ws "RtSm90WgmmaState.num_sms" 132)
+      (fset! ws "RtSm90WgmmaState.fn_tmap_encode" (hook "tmap_encode"))
+      (fset! ws "RtSm90WgmmaState.fn_attn_90a[0][1]" 4369)
+      (fset! ws "RtSm90WgmmaState.fn_attn_90a[1][1]" 8738)
+      (set-roles! h 0 (list "RT_FLASH_Q" "RT_FLASH_K" "RT_FLASH_V" "RT_FLASH_O" "RT_FLASH_LSE" "RT_FLASH_NORM"))
+      h))
+  ;; Gives slots i, i + 1, ... the roles nms.
+  (def- set-roles! ((h Hsoc) (i i64) (nms (list str))) -> any (!io !ffi)
+    (if (null nms) nil
+      (progn (ffi-write-ptr (hsoc-roles h) (fx* (k (car nms)) 8) (wb-slot-ptr-at (hsoc-slots h) i)) (set-roles! h (fx+ i 1) (cdr nms)))))
+  ;; Runs the session's own teardown hook, then frees it.
+  (def wb-hsoc-free ((h Hsoc)) -> any (!io !ffi)
+    (let ((down (fget (hsoc-st h) "RtState.flash_b128_teardown")))
+      (if (= down 0) nil (call-c-fn (c-fn (c-ptr) -> void) down (hsoc-st h))))
+    (x-free (hsoc-roles h))
+    (x-free (hsoc-slots h))
+    (x-free (hsoc-ws h))
+    (x-free (hsoc-st h)))
+
+  ;; Fills operand slot i with a CUDA tensor of dtype dt, numel elements and nb bytes at dp.
+  (def wb-hsoc-init-slot ((h Hsoc) (i i64) (dt i64) (numel i64) (nb int) (dp int)) -> any (!io !ffi)
+    (let ((sl (wb-slot-ptr-at (hsoc-slots h) i)))
+      (fset! sl "RtSlot.in_use" 1)
+      (fset! sl "RtSlot.is_cuda" 1)
+      (fset! sl "RtSlot.dtype" dt)
+      (fset! sl "RtSlot.numel" numel)
+      (fset! sl "RtSlot.nbytes" nb)
+      (fset! sl "RtSlot.dev_ptr" dp)))
+  ;; Graph gid of the session.
+  (def- graph ((h Hsoc) (gid i64)) -> int (!io !ffi) (elem (hsoc-st h) "RtState.cgraphs" gid "RtCudaGraph"))
+  ;; Opens or closes a capture into graph gid and sets whether that capture has failed.
+  (def wb-hsoc-set-cap ((h Hsoc) (on i64) (gid i64) (failed i64)) -> any (!io !ffi)
+    (fset! (hsoc-st h) "RtState.cu.is_capturing" on)
+    (fset! (hsoc-st h) "RtState.cu.capturing_gid" gid)
+    (fset! (graph h gid) "RtCudaGraph.failed_capture" failed))
+  (def wb-hsoc-cap-failed ((h Hsoc) (gid i64)) -> i64 (!io !ffi) (fgeti (graph h gid) "RtCudaGraph.failed_capture"))
+  ;; Sets what launches return, and starts their count again when reset is 1.
+  (def wb-hsoc-set-launch ((rc i64) (reset i64)) -> any (!io !ffi)
+    (ffi-write-i32 (gaddr "g_w32b_launch_rc") 0 rc)
+    (if (fx= reset 1) (ffi-write-i32 (gaddr "g_w32b_launches") 0 0) nil))
+  (def wb-hsoc-launch-n () -> i64 (!io !ffi) (ffi-read-i32 (gaddr "g_w32b_launches") 0))
+
+  ;; Runs rt_cuda_flash_fwd, or rt_cuda_flash_train_fwd when train is 1, for one head of width 128 and sq x sk tokens; 1 on success.
+  ;; The third C parameter is a 40-byte RtFlashShape by value. The System V x86-64 ABI puts it on the stack while the other five
+  ;; arguments go in registers, so there a sixth, unused, integer comes before its five words. AAPCS64 passes a copy's address.
+  (def wb-hsoc-call-flash ((h Hsoc) (train i64) (sq i64) (sk i64) (causal i64) (ec int) (eb int) (cap i64)) -> i64 (!io !ffi)
+    (let* ((f (cfn (if (fx= train 1) "rt_cuda_flash_train_fwd" "rt_cuda_flash_fwd"))) (sh (new-object "RtFlashShape")) (st (hsoc-st h))
+           (w (lambda ((i i64)) -> int (ffi-read-u64 sh (fx* i 8)))))
+      (if (= (szof "RtFlashShape") 40) nil (error "RtFlashShape is not 40 bytes"))
+      (set-fields! sh "RtFlashShape."
+        (list (cons "b" 1) (cons "hq" 1) (cons "hkv" 1) (cons "sq" sq) (cons "sk" sk) (cons "d" 128) (cons "causal" causal) (cons "bshd" 1)
+              (cons "scale" (f64->f32-bits 0.088388))))
+      (let ((ok (if (= (k "HOST_AARCH64") 1)
+                  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr u64) -> bool) f st (hsoc-roles h) sh ec eb cap)
+                  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64 u64 u64 u64 u64 u64 u64) -> bool)
+                             f st (hsoc-roles h) ec eb cap 0 (w 0) (w 1) (w 2) (w 3) (w 4)))))
+        (x-free sh)
+        (if ok 1 0))))
+  ;; Writes the (field . value) pairs vs of the struct at p, whose fields are named <pre><field>.
+  (def- set-fields! ((p int) (pre str) (vs (list (pair str int)))) -> any (!io !ffi)
+    (if (null vs) nil (progn (fset! p (cat pre (car (car vs))) (cdr (car vs))) (set-fields! p pre (cdr vs)))))
+
+  ;; Makes the next handle's generation 1 again.
+  (def wb-hsoc-reset-seed ((h Hsoc)) -> any (!io !ffi) (fset! (hsoc-st h) "RtState.handle_seed" 0))
+  ;; Slot i of the session's own table.
+  (def wb-hsoc-slot ((h Hsoc) (i i64)) -> int (!io !ffi) (wb-rt-st-slot-ptr (hsoc-st h) i))
+  ;; Resets that slot to a generation-1 CUDA tensor of dtype dt with numel elements at dp and flash_delta_ready dr.
+  (def wb-hsoc-init-fp8-slot ((h Hsoc) (i i64) (dt i64) (numel i64) (dp int) (dr i64)) -> any (!io !ffi)
+    (let ((sl (wb-hsoc-slot h i)))
+      (x-memset sl 0 (szof "RtSlot"))
+      (set-fields! sl "RtSlot."
+        (list (cons "in_use" 1) (cons "gen" 1) (cons "is_cuda" 1) (cons "dtype" dt) (cons "numel" numel)
+              (cons "nbytes" (* numel (x-dtype-size dt))) (cons "dev_ptr" dp) (cons "flash_delta_ready" dr)))))
+  ;; Fields of that slot.
+  (def wb-hsoc-slot-ro ((h Hsoc) (i i64) (v i64)) -> any (!io !ffi) (fset! (wb-hsoc-slot h i) "RtSlot.is_readonly" v))
+  (def wb-hsoc-slot-get-dp ((h Hsoc) (i i64)) -> int (!io !ffi) (fget (wb-hsoc-slot h i) "RtSlot.dev_ptr"))
+  (def wb-hsoc-slot-set-dp ((h Hsoc) (i i64) (p int)) -> any (!io !ffi) (fset! (wb-hsoc-slot h i) "RtSlot.dev_ptr" p))
+  (def wb-hsoc-slot-dr ((h Hsoc) (i i64)) -> i64 (!io !ffi) (fgeti (wb-hsoc-slot h i) "RtSlot.flash_delta_ready"))
+  ;; Drops the WGMMA state and makes the capture query fail.
+  (def wb-hsoc-arm-cap-fail ((h Hsoc)) -> any (!io !ffi)
+    (fset! (hsoc-st h) "RtState.cu.sm90a_wgmma" 0)
+    (fset! (hsoc-st h) "RtState.cu.cuStreamIsCapturing" (hook "capture_query_fails"))
+    (fset! (hsoc-st h) "RtState.poisoned" 0))
+  (def wb-hsoc-is-poisoned ((h Hsoc)) -> i64 (!io !ffi) (fgeti (hsoc-st h) "RtState.poisoned"))
+
+  ;; Runs the FLASH_ATTN_FP8_FWD verb for the five handles written as text at hs.
+  (def wb-hsoc-call-fp8 ((h Hsoc) (hs (list int)) (ec int) (eb int) (cap i64)) -> i64 (!io !ffi)
+    (let* ((words (list "1" "1" "1" "128" "128" "128" "0.088388" "1.0" "0" "bshd")) (av (x-calloc 15 24)))
+      (put-args! av 0 hs words)
+      (let ((rc (x-fp8-verb (hsoc-st h) av 15 ec eb cap))) (x-free av) rc)))
+  ;; Fills the argument vector at av from entry i: the addresses ps, then the strings ws, which it keeps after the 15 entries.
+  (def- put-args! ((av int) (i i64) (ps (list int)) (ws (list str))) -> any !ffi
+    (cond (ps (ffi-write-ptr av (fx* i 8) (car ps)) (put-args! av (fx+ i 1) (cdr ps) ws))
+          (ws (let ((p (+ av (fx+ 120 (fx* i 16)))))
+                (ffi-write-bytes p (len (car ws)) (car ws))
+                (ffi-write-ptr av (fx* i 8) p)
+                (put-args! av (fx+ i 1) nil (cdr ws))))
+          (t nil)))
+
+  ;; ---- Slots and sessions ----
+
+  ;; An array of n zeroed slots, and slot i of it.
+  (def wb-slots-alloc ((n i64)) -> int (!io !ffi) (new-array n "RtSlot"))
+  (def wb-slot-ptr-at ((slots int) (i i64)) -> int (!io !ffi) (+ slots (* i (szof "RtSlot"))))
+  (def wb-slot-set-nb ((slots int) (i i64) (nb int)) -> any (!io !ffi) (fset! (wb-slot-ptr-at slots i) "RtSlot.nbytes" nb))
+  ;; Makes slot i an external CUDA tensor of nb bytes at p.
+  (def wb-slot-set-cuda-ext ((slots int) (i i64) (p int) (nb int)) -> any (!io !ffi)
+    (set-fields! (wb-slot-ptr-at slots i) "RtSlot." (list (cons "is_cuda" 1) (cons "is_external" 1) (cons "dev_ptr" p) (cons "nbytes" nb))))
+  ;; Stores address and size of the CUDA tensor behind handle h; 1 when there is one.
+  (def wb-slot-dev-range ((st int) (h int) (out-p int) (out-n int)) -> i64 (!io !ffi)
+    (x-ffi-lock)
+    (let* ((sl (x-lookup-any st h)) (dp (if (or (= sl 0) (= (fget sl "RtSlot.is_cuda") 0)) 0 (fget sl "RtSlot.dev_ptr"))))
+      (if (= dp 0) nil (progn (ffi-write-u64 out-p 0 dp) (ffi-write-u64 out-n 0 (fget sl "RtSlot.nbytes"))))
+      (x-ffi-unlock)
+      (if (= dp 0) 0 1)))
+  ;; Merged reference intervals inside the DLPack scratch ds.
+  (def wb-dlp-scr-ov ((ds int)) -> int (!io !ffi) (faddr ds "RtDlpackScratch.ov_intervals"))
+
+  ;; Frees a zeroed RtState and the DLPack scratch that the runtime gave it.
+  (def wb-rt-st-free ((st int)) -> any (!io !ffi) (x-free (fget st "RtState.dlp_scratch")) (x-free st))
+  (def wb-rt-st-set-cuda ((st int) (v i64)) -> any (!io !ffi) (fset! st "RtState.is_cuda" v))
+  (def wb-rt-st-slot-ptr ((st int) (i i64)) -> int (!io !ffi) (elem st "RtState.slots" i "RtSlot"))
+  ;; Makes slot i of the session a live CUDA tensor of generation gen with nb bytes at p.
+  (def wb-rt-st-set-slot ((st int) (i i64) (gen i64) (p int) (nb int)) -> any (!io !ffi)
+    (set-fields! (wb-rt-st-slot-ptr st i) "RtSlot."
+      (list (cons "in_use" 1) (cons "gen" gen) (cons "is_cuda" 1) (cons "dev_ptr" p) (cons "nbytes" nb))))
+  ;; Generation counters of the duplicate checks, and the stamp that slot 1 carries.
+  (def wb-rt-st-set-rgen ((st int) (g i64) (seen i64)) -> any (!io !ffi)
+    (fset! st "RtState.reuse_gen" g)
+    (fset! (wb-rt-st-slot-ptr st 1) "RtSlot.reuse_seen" seen))
+  (def wb-rt-st-get-rgen ((st int)) -> int (!io !ffi) (fget st "RtState.reuse_gen"))
+  (def wb-rt-st-set-dgen ((st int) (g i64) (seen i64)) -> any (!io !ffi)
+    (fset! st "RtState.dlp_ref_gen" g)
+    (fset! (wb-rt-st-slot-ptr st 1) "RtSlot.dlp_ref_seen" seen))
+  (def wb-rt-st-slot-dseen ((st int) (i i64)) -> int (!io !ffi) (fget (wb-rt-st-slot-ptr st i) "RtSlot.dlp_ref_seen"))
+  ;; Graph nodes that pointer patching has rewritten.
+  (def wb-rt-st-nsets ((st int)) -> int (!io !ffi) (fget st "RtState.cg_patch_node_sets"))
+
+  ;; ---- Compiled plans ----
+
+  ;; Pointer-binding state of a plan: whether it is on, and per input whether it is barred, wanted, the last address and its streak.
+  (def wb-plan-bind-en ((pl int) (v i64)) -> any (!io !ffi) (fset! pl "RtCompiledPlan.cg_bind_enable" v))
+  (def wb-plan-bind-never ((pl int) (i i64) (v i64)) -> any (!io !ffi) (ffi-write-u8 (faddr pl "RtCompiledPlan.cg_bind_never") i v))
+  (def wb-plan-bind-want-set ((pl int) (i i64) (v i64)) -> any (!io !ffi) (ffi-write-u8 (faddr pl "RtCompiledPlan.cg_bind_want") i v))
+  (def wb-plan-bind-want-get ((pl int) (i i64)) -> i64 (!io !ffi) (ffi-read-u8 (faddr pl "RtCompiledPlan.cg_bind_want") i))
+  (def wb-plan-last-ptr ((pl int) (i i64)) -> int (!io !ffi) (ffi-read-ptr (faddr pl "RtCompiledPlan.cg_last_ptr") (fx* i 8)))
+  (def wb-plan-ptr-streak ((pl int) (i i64)) -> i64 (!io !ffi) (ffi-read-i32 (faddr pl "RtCompiledPlan.cg_ptr_streak") (fx* i 4)))
+  (def wb-plan-bind-clear ((pl int)) -> any (!io !ffi)
+    (x-memset (faddr pl "RtCompiledPlan.cg_bind_want") 0 (k "RtCompiledPlan.cg_bind_want#"))
+    (x-memset (faddr pl "RtCompiledPlan.cg_bind_never") 0 (k "RtCompiledPlan.cg_bind_never#")))
+
+  ;; An array of n zeroed operations, zeroing it again, and making it the plan's.
+  (def wb-plan-ops-alloc ((n i64)) -> int (!io !ffi) (new-array n "RtPlanOp"))
+  (def wb-plan-ops-zero ((ops int) (n i64)) -> any (!io !ffi) (x-memset ops 0 (* n (szof "RtPlanOp"))))
+  (def wb-plan-set-ops ((pl int) (ops int) (n i64)) -> any (!io !ffi) (fset! pl "RtCompiledPlan.ops" ops) (fset! pl "RtCompiledPlan.n_ops" n))
+  ;; Makes operand ri of operation oi the live handle h.
+  (def wb-plan-op-ref ((ops int) (oi i64) (ri i64) (h int)) -> any (!io !ffi)
+    (let ((r (+ ops (* oi (szof "RtPlanOp")) (* ri (k "RtPlanOp.refs[0]#")))))
+      (fset! r "RtPlanOp.refs[0].kind" (k "REF_HANDLE"))
+      (fset! r "RtPlanOp.refs[0].handle" h)))
+  ;; Makes operation oi a FILL with the 64-bit scalar v.
+  (def wb-plan-op-fill ((ops int) (oi i64) (v int)) -> any (!io !ffi)
+    (let ((op (+ ops (* oi (szof "RtPlanOp")))))
+      (fset! op "RtPlanOp.kind" (k "POP_FILL"))
+      (fset! op "RtPlanOp.klaunch" 0)
+      (fset! op "RtPlanOp.scalar.val.u64" v)))
+
+  ;; Gives the plan patch object cg for nin inputs and nout outputs; wb-plan-save-cgp stores the three at sc, si and so.
+  (def wb-plan-bind-cgp ((pl int) (cg int) (nin i64) (nout i64)) -> any (!io !ffi)
+    (set-fields! pl "RtCompiledPlan." (list (cons "cg_patch" cg) (cons "cg_n_in" nin) (cons "cg_n_out" nout))))
+  (def wb-plan-save-cgp ((pl int) (sc int) (si int) (so int)) -> any (!io !ffi)
+    (ffi-write-ptr sc 0 (fget pl "RtCompiledPlan.cg_patch"))
+    (ffi-write-i32 si 0 (fget pl "RtCompiledPlan.cg_n_in"))
+    (ffi-write-i32 so 0 (fget pl "RtCompiledPlan.cg_n_out")))
+
+  ;; ---- Driver spies ----
+
+  ;; The allocation that cuPointerGetAttribute reports, and how often it was asked.
+  (def wb-pa-cfg ((base int) (n int)) -> any (!io !ffi) (word! "g_w32b_range_base" base) (word! "g_w32b_range_size" n))
+  (def wb-pa-reset () -> any (!io !ffi) (word! "g_w32b_attr_calls" 0))
+  (def wb-pa-calls () -> int (!io !ffi) (word "g_w32b_attr_calls"))
+
+  ;; Installs a spy in field fld of session st and keeps the function it replaces in word keep; the second puts that back.
+  (def- spy-on! ((st int) (fld str) (keep str) (spy str)) -> any (!io !ffi) (word! keep (fget st fld)) (fset! st fld (hook spy)))
+  (def- spy-off! ((st int) (fld str) (keep str)) -> any (!io !ffi) (fset! st fld (word keep)) (word! keep 0))
+
+  ;; cuMemcpyDtoDAsync_v2 that counts and records the first 64 destinations, then forwards.
+  (def spy-dtod ((d int) (s int) (n int) (stream int)) -> i64 (!io !ffi)
+    (let ((i (word "g_w32b_dtod_calls")) (orig (word "g_w32b_dtod_orig")))
+      (if (< i 64) (ffi-write-ptr (gaddr "g_w32b_dtod_dsts") (* i 8) d) nil)
+      (word! "g_w32b_dtod_calls" (+ i 1))
+      (if (= orig 0) 0 (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr) -> i32) orig d s n stream))))
+  (export-c "w32b_dtod_spy" spy-dtod ((d c-ptr) (s c-ptr) (n u64) (stream c-ptr)) -> i32)
+  (def wb-dtod-install ((st int)) -> any (!io !ffi) (spy-on! st "RtState.cu.cuMemcpyDtoDAsync_v2" "g_w32b_dtod_orig" "dtod_spy"))
+  (def wb-dtod-restore ((st int)) -> any (!io !ffi) (spy-off! st "RtState.cu.cuMemcpyDtoDAsync_v2" "g_w32b_dtod_orig"))
+  (def wb-dtod-reset () -> any (!io !ffi) (word! "g_w32b_dtod_calls" 0))
+  (def wb-dtod-calls () -> int (!io !ffi) (word "g_w32b_dtod_calls"))
+  ;; Destination of copy i, or 0 when none is recorded.
+  (def wb-dtod-dst-at ((i i64)) -> int (!io !ffi)
+    (if (and (< i 64) (< i (wb-dtod-calls))) (ffi-read-ptr (gaddr "g_w32b_dtod_dsts") (* i 8)) 0))
+
+  ;; cuLaunchKernel that counts and records the f32 at the watched address, then forwards.
+  (def spy-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (stream int) (ps int) (ex int)) -> i64 (!io !ffi)
+    (let ((watch (word "g_w32b_lk_watch")) (orig (word "g_w32b_lk_orig")))
+      (if (= watch 0) nil (wr! (gaddr "g_w32b_lk_seen") 0 4 (ffi-read-u32 watch 0)))
+      (word! "g_w32b_lk_calls" (+ (word "g_w32b_lk_calls") 1))
+      (if (= orig 0) 0
+        (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) orig f gx gy gz bx by bz smem stream ps ex))))
+  (export-c "w32b_lk_spy" spy-launch
+            ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (stream c-ptr) (ps c-ptr) (ex c-ptr)) -> i32)
+  (def wb-lk-install ((st int)) -> any (!io !ffi) (spy-on! st "RtState.cu.cuLaunchKernel" "g_w32b_lk_orig" "lk_spy"))
+  (def wb-lk-restore ((st int)) -> any (!io !ffi) (spy-off! st "RtState.cu.cuLaunchKernel" "g_w32b_lk_orig"))
+  ;; Watches the f32 at p from a count of 0, with -1.0 as the value seen before any launch.
+  (def wb-lk-watch-arm ((p int)) -> any (!io !ffi)
+    (word! "g_w32b_lk_watch" p)
+    (word! "g_w32b_lk_calls" 0)
+    (wr! (gaddr "g_w32b_lk_seen") 0 4 (f64->f32-bits -1.0)))
+  (def wb-lk-watch-disarm () -> any (!io !ffi) (word! "g_w32b_lk_watch" 0))
+  (def wb-lk-calls () -> int (!io !ffi) (word "g_w32b_lk_calls"))
+  (def wb-lk-seen-bits () -> i64 (!io !ffi) (ffi-read-u32 (gaddr "g_w32b_lk_seen") 0))
+
+  ;; ---- Pointer patching ----
+
+  ;; Index over the n allocations (address and size arrays ps and ns) of a graph capture; wb-aidx-sizeof bytes at idx.
+  (def wb-aidx-sizeof () -> i64 (!io !ffi) (szof "RtCgAllocIdx"))
+  (def wb-aidx-build ((idx int) (ps int) (ns int) (n i64)) -> any (!io !ffi)
+    (let ((log (new-object "RtCgAllocLog")))
+      (set-fields! log "RtCgAllocLog." (list (cons "ptrs" ps) (cons "bytes" ns) (cons "n" n) (cons "cap" n) (cons "active" 1)))
+      (x-aidx-build log idx)
+      (x-free log)))
+  (def wb-aidx-valid ((idx int)) -> i64 (!io !ffi) (fgeti idx "RtCgAllocIdx.valid"))
+  (def wb-aidx-has-ovf ((idx int)) -> i64 (!io !ffi) (fgeti idx "RtCgAllocIdx.has_overflow"))
+
+  ;; A patch object for nbuf buffers with patchable flags ok that asks the fake cuPointerGetAttribute.
+  (def wb-cgp-pa-new ((nbuf i64) (ok int)) -> int (!io !ffi)
+    (let ((p (new-object "RtCgPatch"))) (fset! p "RtCgPatch.api.ptr_attr" (hook "ptr_attr")) (wb-cgp-set-nbok p nbuf ok) p))
+  (def wb-cgp-set-nbok ((p int) (nbuf i64) (ok int)) -> any (!io !ffi) (fset! p "RtCgPatch.nbuf" nbuf) (fset! p "RtCgPatch.ok" ok))
+  ;; A patch object whose interval tree covers the nb buffers d, in caller memory: intervals iv and the tree's three node arrays.
+  (def wb-cgp-seg-new ((nb i64) (d int) (ok int) (iv int) (sm int) (sam int) (sha int)) -> int (!io !ffi)
+    (let ((p (new-object "RtCgPatch")))
+      (wb-cgp-set-nbok p nb ok)
+      (fset! p "RtCgPatch.desc" d)
+      (x-seg-build (faddr p "RtCgPatch.tree") iv nb sm sam sha nil)
+      p))
+  ;; Whether every buffer was ruled out at once, and whether the tree's root still has a live one.
+  (def wb-cgp-all-p ((p int)) -> i64 (!io !ffi) (fgeti p "RtCgPatch.all_poisoned"))
+  (def wb-cgp-sha1 ((p int)) -> i64 (!io !ffi) (ffi-read-u8 (fget p "RtCgPatch.tree.seg_has_alive") 1))
+  (def wb-cgp-free ((p int)) -> any !ffi (x-cgp-free 0 p))
+
+  ;; Row i of the array that pointer field arr of the patch object holds, whose elements have C type ty.
+  (def- cgp-row ((p int) (arr str) (i i64) (ty str)) -> int (!io !ffi) (+ (fget p arr) (* i (szof ty))))
+  ;; Fact number fld about patch object p: 0 sites, 1 nodes, 12 node writes; of buffer i, 2 patchable, 3 site count, 4 first site;
+  ;; of site i, 5 buffer, 6 node, 7 distance from the buffer's start, 8 place in the node; of node i, 9 type, 10 handle; and 11
+  ;; whether the build-time leaf index still exists. A null object has only zeros.
+  (def wb-cgp-inspect ((p int) (fld i64) (i i64)) -> int (!io !ffi)
+    (cond ((= p 0) 0)
+          ((fx= fld 0) (fget p "RtCgPatch.n_sites"))
+          ((fx= fld 1) (fget p "RtCgPatch.n_nodes"))
+          ((fx= fld 2) (ffi-read-u8 (fget p "RtCgPatch.ok") i))
+          ((fx= fld 3) (ffi-read-u32 (fget p "RtCgPatch.count") (fx* i 4)))
+          ((fx= fld 4) (ffi-read-u32 (fget p "RtCgPatch.first") (fx* i 4)))
+          ((fx< fld 9)
+           (fget (cgp-row p "RtCgPatch.sites" i "RtCgpSite") (cat "RtCgpSite." (nth (fx- fld 5) (list "buf" "node" "delta" "where")))))
+          ((fx< fld 11) (fget (cgp-row p "RtCgPatch.nodes" i "RtCgpNode") (if (fx= fld 9) "RtCgpNode.type" "RtCgpNode.node")))
+          ((fx= fld 11) (if (= (fget p "RtCgPatch.buf_leaf") 0) 0 1))
+          (t (fget p "RtCgPatch.node_sets"))))
+
+  ;; Scans the fake graph gid, whose n nodes are the rows at rows, for the nb buffers d, with the driver calls in calls. Returns the
+  ;; patch object, or 0 when no buffer can be patched.
+  (def- cgp-create! ((rows int) (n i64) (calls (list (pair str str))) (gid i64) (d int) (nb i64)) -> int (!io !ffi)
+    (let ((api (new-object "RtCgPatchApi")) (params (x-calloc 4 8)))
+      (set-calls! api calls)
+      (ffi-write-ptr params 0 (+ params 16))
+      (ffi-write-ptr params 8 (+ params 24))
+      (word! "g_w32b_params" params)
+      (word! "g_w32b_nodes" rows)
+      (word! "g_w32b_node_count" n)
+      (word! "g_w32b_type_reads" 0)
+      (word! "g_w32b_copy_reads" 0)
+      (word! "g_w32b_memset_reads" 0)
+      (let ((p (x-cgp-create 0 api gid d nb)))
+        (word! "g_w32b_params" 0)
+        (word! "g_w32b_nodes" 0)
+        (x-free params)
+        (x-free api)
+        p)))
+  ;; Sets the (field . fake call) pairs of the driver table at api.
+  (def- set-calls! ((api int) (calls (list (pair str str)))) -> any (!io !ffi)
+    (if (null calls) nil (progn (fset! api (cat "RtCgPatchApi." (car (car calls))) (hook (cdr (car calls)))) (set-calls! api (cdr calls)))))
+  ;; Calls for kernel nodes, and those that copy and memset nodes add.
+  (def- kernel-calls () -> (list (pair str str))
+    (list (cons "get_nodes" "get_nodes") (cons "node_type" "node_type") (cons "kn_get" "kernel_get") (cons "kn_set" "kernel_set")
+          (cons "fn_pinfo" "param_info")))
+  (def- memory-calls () -> (list (pair str str))
+    (list (cons "mc_get" "copy_get") (cons "ms_get" "memset_get") (cons "ms_set" "memset_set")))
+
+  ;; Patch object of a graph with one kernel node whose only parameter is v.
+  (def wb-cgp-create-k ((v int) (gid i64) (d int) (nb i64)) -> int (!io !ffi)
+    (let ((row (x-calloc 1 32)))
+      (ffi-write-u64 row 8 v)
+      (let ((p (cgp-create! row 1 (kernel-calls) gid d nb))) (x-free row) p)))
+  ;; Patch object of a graph with the n nodes at rows. The driver cannot rewrite copy nodes when no-copy is 1. Unless counts is 0 it
+  ;; receives how often node types, copy and memset parameters were read.
+  (def wb-cgp-create-specs ((rows int) (n i64) (no-copy i64) (gid i64) (d int) (nb i64) (counts int)) -> int (!io !ffi)
+    (let* ((calls (append (kernel-calls) (memory-calls)))
+           (p (cgp-create! rows n (if (fx= no-copy 1) calls (cons (cons "mc_set" "copy_set") calls)) gid d nb)))
+      (if (= counts 0) nil
+        (progn (ffi-write-u64 counts 0 (word "g_w32b_type_reads"))
+               (ffi-write-u64 counts 8 (word "g_w32b_copy_reads"))
+               (ffi-write-u64 counts 16 (word "g_w32b_memset_reads"))))
+      p))
+
+  ;; What replaying the patched graph wrote: kernel, copy and memset nodes, the last kernel node, and its first parameter.
+  (def- write-words () -> (list str)
+    (list "g_w32b_kernel_writes" "g_w32b_copy_writes" "g_w32b_memset_writes" "g_w32b_written_node" "g_w32b_written_word"))
+  (def wb-comp-stat ((i i64)) -> int (!io !ffi) (word (nth i (write-words))))
+  (def wb-comp-reset () -> any (!io !ffi) (clear! (write-words)))
+  (def- clear! ((nms (list str))) -> any (!io !ffi) (if (null nms) nil (progn (word! (car nms) 0) (clear! (cdr nms))))))

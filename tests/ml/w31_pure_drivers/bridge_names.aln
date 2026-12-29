@@ -3,6 +3,8 @@
 ;;; of the table, so a renamed field or function is reported before any suite runs.
 
 (module bridge_names
+  (import m19_names :only (m19-keys m19-fields))
+  (import m20_names :only (m20-keys m20-fields))
   (export names-of)
 
   ;; Macros and enumerators the m21 suites use.
@@ -464,4 +466,8 @@
                (list "tls:g_rt_reg_owner" "tls:g_wire_st" "tls:g_rt_sigbus_tls_depth")))
       ((equal nm "fx-lifetime") (append (fx-keys) (paths (fx-fields))))
       ((equal nm "nccl-host") (append (nccl-host-keys) (paths (nccl-host-fields))))
+      ((equal nm "m19") (append (m19-keys) (paths (m19-fields))))
+      ((equal nm "m19-bf16") (cons "sizeof(RtBf16GemmScratch)" (names-of "m19"))) ; a type of AVX-512 BF16 builds
+      ((member nm (list "m20-dma" "m20-ws" "m20-sess"))
+       (let ((suite (sub nm 4 (len nm)))) (append (m20-keys suite) (paths (m20-fields suite)))))
       (t (error (cat "no bridge table is named " nm))))))

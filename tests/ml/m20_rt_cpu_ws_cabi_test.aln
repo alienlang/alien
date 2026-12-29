@@ -5,10 +5,14 @@
 ;;;   2. st_pr1_runtime_invariants (deadline-aware wait/warmup drain, scratch_out quarantine, packed IEEE TF32 override)
 ;;;   3. st_alloc_zero_once
 ;;;   4. st_bf16_ws_lifecycle
-;;; Fake CUDA / cuBLAS / cuBLASLt driver hooks stay in the C whitebox shim as inert counters; every
-;;; fixture, loop, state mutation, and oracle lives here.
+;;; Every fixture, loop, state mutation, and oracle lives here. The suite calls the runtime's private functions directly, under the
+;;; wb_ names that ml_rt_whitebox.aln gives them, reaches private state by name (whitebox_kit.aln), and installs the fake CUDA,
+;;; cuBLAS and cuBLASLt calls of m20_hooks.als, which only count and inject.
 
 (import str :as s)
+(import ml_ffi_effect_helpers :only (cs))
+(import ml_ffi_pure_helpers :only (umax))
+(import whitebox_kit :only (open-table! k szof gaddr cfn rd wr! fget fset! faddr))
 
 ;; Suite tag used in fail-closed assertion messages.
 (def- suite-tag () -> str "m20_rt_cpu_ws")
@@ -19,16 +23,9 @@
 (extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
 (extern-c c-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
 
-;; Whitebox bridge: sorted name -> value table (struct offsets, field sizes, sizeofs, constants,
-;; global addresses, hook function pointers); UINT64_MAX means "name not registered".
-(extern-c wb-k "c6a_k" ((nm c-str)) -> u64)
-
 ;; Fail-closed assertion helper.
 (def- check! ((ok bool) (msg str)) -> bool !io
   (if ok t (progn (print-err (cat "FAIL " (suite-tag) ": " msg)) (error msg))))
-
-;; Returns UINT64_MAX (2^64 - 1).
-(def- umax () -> int (u64- 0 1))
 
 ;; Checked calloc wrapper failing closed on OOM.
 (def- alloc! ((n i64) (sz i64) (what str)) -> int (!io !ffi)
@@ -36,44 +33,8 @@
     (check! (not (= p 0)) (cat "calloc " what))
     p))
 
-;; Looks up one bridge table entry, failing closed when the name is not registered.
-(def- k ((nm str)) -> i64 (!io !ffi)
-  (let ((v (wb-k nm)))
-    (if (and (not (u64= v (umax))) (fixnump v))
-      v
-      (progn (check! nil (cat "bridge table entry missing or oversized: " nm)) 0))))
-
-;; Returns sizeof(ty) for a registered C type or expression.
-(def- szof ((ty str)) -> i64 (!io !ffi) (k (cat "sizeof(" ty ")")))
-
-;; Returns the address of a registered C global.
-(def- gaddr ((nm str)) -> i64 (!io !ffi) (k (cat "&" nm)))
-
-;; Returns the address of a registered C hook function.
-(def- hook ((nm str)) -> i64 (!io !ffi) (k (cat "fn:c6a_" nm)))
-
-;; Converts an unsigned 32-bit value into the signed i32 range accepted by ffi-write-i32.
-(def- to-i32 ((v int)) -> int (if (>= v 2147483648) (- v 4294967296) v))
-
-;; Reads a w-byte unsigned integer at p + off.
-(def- rd ((p int) (off i64) (w i64)) -> int !ffi
-  (cond ((= w 1) (ffi-read-u8 p off))
-        ((= w 2) (ffi-read-u16 p off))
-        ((= w 4) (ffi-read-u32 p off))
-        (t (ffi-read-u64 p off))))
-
-;; Writes a w-byte integer at p + off; negative values wrap two's complement.
-(def- wr! ((p int) (off i64) (w i64) (v int)) -> any !ffi
-  (cond ((= w 1) (ffi-write-u8 p off v))
-        ((= w 2) (ffi-write-u16 p off v))
-        ((= w 4) (ffi-write-i32 p off (to-i32 (if (< v 0) (+ v 4294967296) v))))
-        (t (ffi-write-u64 p off (if (< v 0) (+ v 18446744073709551616) v)))))
-
-;; Reads one scalar C field (width taken from the bridge table) as an unsigned integer.
-(def- fget ((p int) (fld str)) -> int (!io !ffi) (rd p (k fld) (k (cat fld "#"))))
-
-;; Writes one scalar C field (width taken from the bridge table).
-(def- fset! ((p int) (fld str) (v int)) -> any (!io !ffi) (wr! p (k fld) (k (cat fld "#")) v))
+;; Returns the address of a fake driver call.
+(def- hook ((nm str)) -> int (!io !ffi) (cfn (cat "c6a_" nm)))
 
 ;; Narrows a value read from C memory to a fixnum, failing closed when it does not fit.
 (def- narrow ((v int) (what str)) -> i64 (!io !ffi)
@@ -91,21 +52,8 @@
 ;; Writes element i (w bytes each) of array field fld inside the object at p.
 (def- aset! ((p int) (fld str) (w i64) (i i64) (v int)) -> any (!io !ffi) (wr! p (+ (k fld) (* i w)) w v))
 
-;; Returns the address of field fld inside the object at p.
-(def- faddr ((p int) (fld str)) -> int (!io !ffi) (+ p (k fld)))
-
 ;; Returns the address of element i (of C type ty) of array field fld inside the object at p.
 (def- felem ((p int) (fld str) (ty str) (i i64)) -> int (!io !ffi) (+ p (k fld) (* i (szof ty))))
-
-;; Writes a NUL-terminated ASCII string into a C buffer.
-(def- write-cstr! ((dst int) (sv str)) -> any !ffi
-  (let ((n (len sv)))
-    (if (fx> n 0) (ffi-write-bytes dst n sv) nil)
-    (ffi-write-u8 dst n 0)))
-
-;; Reads a NUL-terminated C string of at most cap bytes (empty when NULL).
-(def- cs ((p int) (cap i64)) -> str !ffi
-  (if (= p 0) "" (or (ffi-read-cstr p cap) "")))
 
 ;; Reads a process-global C int counter.
 (def- gi ((nm str)) -> i64 (!io !ffi) (ffi-read-i32 (gaddr nm) 0))
@@ -113,58 +61,82 @@
 ;; Writes a process-global C int counter.
 (def- gi! ((nm str) (v int)) -> any (!io !ffi) (ffi-write-i32 (gaddr nm) 0 v))
 
-;; Whitebox bridge forwarders over static cuBLASLt / cgraph / plan / bf16 internals.
+;; Private cuBLASLt, CUDA graph, plan and BF16 workspace functions of the runtime, and one fake driver call.
 (extern-c wb-ws-alloc "c6a_ws_alloc" ((out c-ptr) (bytes u64)) -> i32)
-(extern-c wb-lt-warm "c6a_lt_warm_graph_workspace" ((st c-ptr)) -> void)
-(extern-c wb-lt-claim-ws "c6a_lt_claim_graph_workspace" ((st c-ptr)) -> u64)
-(extern-c wb-lt-ensure-ws "c6a_lt_ensure_cgraph_workspace" ((st c-ptr)) -> void)
-(extern-c wb-lt-recycle "c6a_lt_recycle_workspace" ((st c-ptr)) -> u64)
-(extern-c wb-lt-on-free "c6a_lt_on_cgraph_free" ((st c-ptr) (gid i32)) -> void)
-(extern-c wb-lt-reap "c6a_lt_reap_retired" ((st c-ptr)) -> void)
-(extern-c wb-lt-drain "c6a_lt_drain_reclaimable" ((st c-ptr)) -> void)
-(extern-c wb-lt-shutdown "c6a_lt_shutdown" ((st c-ptr)) -> void)
-(extern-c wb-lt-free-bufs "c6a_lt_free_bufs" ((st c-ptr) (b c-ptr)) -> void)
-(extern-c wb-lt-free-scratch "c6a_lt_free_scratch" ((st c-ptr) (sc c-ptr)) -> void)
-(extern-c wb-lt-prep-tr "c6a_lt_prepare_graph_transposes" ((st c-ptr) (bytes u64) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-lt-claim-tr "c6a_lt_claim_graph_transpose" ((st c-ptr) (bytes u64)) -> c-ptr)
-(extern-c wb-lt-pop-tr "c6a_lt_pop_reclaimable_transpose" ((st c-ptr) (bytes u64)) -> c-ptr)
-(extern-c wb-lt-graphs-live "c6a_lt_graphs_live" ((st c-ptr)) -> i32)
-(extern-c wb-lt-exec-ex "c6a_lt_exec_ex"
-          ((st c-ptr) (key c-ptr) (prep i32) (a c-ptr) (b c-ptr) (cin c-ptr) (d c-ptr) (bias c-ptr) (aux c-ptr)
-           (bg i32) (ag i32) (launched c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-cg-discard "c6a_cgraph_discard" ((st c-ptr) (gid i32)) -> i32)
-(extern-c wb-cg-end "c6a_cgraph_end" ((st c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-cg-begin "c6a_cgraph_begin" ((st c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-cg-shutdown-all "c6a_cgraph_shutdown_all" ((st c-ptr)) -> void)
-(extern-c wb-streams-count "c6a_streams_capture_count" ((st c-ptr)) -> i32)
-(extern-c wb-plan-cg-set-exec "c6a_plan_cg_set_exec" ((st c-ptr) (pl c-ptr) (ex u64)) -> void)
-(extern-c wb-plan-cg-quarantine "c6a_plan_cg_quarantine" ((st c-ptr) (pl c-ptr)) -> void)
-(extern-c wb-plan-cg-destroy "c6a_plan_cg_destroy" ((st c-ptr) (pl c-ptr)) -> i32)
-(extern-c wb-lt-confirm-reserve "c6a_lt_confirm_reserve_ns" ((budget u64)) -> u64)
-(extern-c wb-lt-mono-ns "c6a_lt_monotonic_ns" () -> u64)
-(extern-c wb-lt-wait-deadline "c6a_lt_wait_event_deadline" ((st c-ptr) (lt c-ptr) (dl u64)) -> i32)
-(extern-c wb-lt-measure-bits "c6a_lt_measure_bits"
-          ((st c-ptr) (bufs c-ptr) (ent c-ptr) (a c-ptr) (b c-ptr) (out c-ptr) (cand c-ptr) (dl u64)) -> u32)
-(extern-c wb-lt-select-algo "c6a_lt_select_algo"
-          ((st c-ptr) (bufs c-ptr) (ent c-ptr) (a c-ptr) (b c-ptr) (cands c-ptr) (first i32) (cnt i32)) -> i32)
-(extern-c wb-xf-gemm-packed "c6a_xf_gemm_packed"
-          ((st c-ptr) (args c-ptr) (m i64) (n i64) (k i64) (ta i32) (tb i32) (ieee i32) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-plan-create-buf "c6a_plan_create_buf"
-          ((st c-ptr) (raw c-str) (len u64) (pid c-ptr) (failed c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-plan-lookup "c6a_plan_lookup" ((st c-ptr) (pid i32)) -> c-ptr)
-(extern-c wb-plan-exec-alloc "c6a_plan_exec_alloc" ((st c-ptr) (op c-ptr) (out c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-free-slot-idx "c6a_free_slot_idx" ((st c-ptr) (idx i32)) -> void)
-(extern-c wb-handle-slot "c6a_handle_slot" ((h u64)) -> i32)
-(extern-c wb-plan-zero-once-reset "c6a_plan_zero_once_reset" ((st c-ptr) (pl c-ptr)) -> i32)
-(extern-c wb-plan-mark-dirty "c6a_plan_scratch_mark_dirty" ((pl c-ptr)) -> void)
-(extern-c wb-plan-has-dirty "c6a_plan_has_dirty_zero_once" ((pl c-ptr)) -> i32)
-(extern-c wb-plan-free-with-cg "c6a_plan_free_with_cg" ((st c-ptr) (pl c-ptr)) -> i32)
-(extern-c wb-plan-pool-trim "c6a_plan_pool_trim" ((st c-ptr) (keep i32)) -> void)
-(extern-c wb-session-scratch-free "c6a_session_scratch_free" ((st c-ptr)) -> void)
-(extern-c wb-bf16-ws-acquire "c6a_bf16_ws_acquire" ((st c-ptr) (bytes u64) (owned c-ptr)) -> c-ptr)
-(extern-c wb-bf16-ws-release "c6a_bf16_ws_release" ((st c-ptr) (p c-ptr) (owned i32)) -> void)
-(extern-c wb-bf16-ws-free "c6a_bf16_ws_free" ((st c-ptr)) -> void)
-(extern-c wb-bf16-ws-fail-set "c6a_bf16_ws_fail_above_set" ((v u64)) -> void)
+(extern-c wb-lt-warm "wb_rt_lt_warm_graph_workspace" ((st c-ptr)) -> void)
+(extern-c wb-lt-claim-ws "wb_rt_lt_claim_graph_workspace" ((st c-ptr)) -> u64)
+(extern-c wb-lt-ensure-ws "wb_rt_lt_ensure_cgraph_workspace" ((st c-ptr)) -> void)
+(extern-c wb-lt-recycle "wb_rt_lt_recycle_workspace" ((st c-ptr)) -> u64)
+(extern-c wb-lt-on-free "wb_rt_cublaslt_on_cgraph_free" ((st c-ptr) (gid i32)) -> void)
+(extern-c wb-lt-reap "wb_rt_cublaslt_reap_retired" ((st c-ptr)) -> void)
+(extern-c wb-lt-drain "wb_rt_cublaslt_drain_reclaimable" ((st c-ptr)) -> void)
+(extern-c wb-lt-shutdown "wb_rt_cublaslt_shutdown" ((st c-ptr)) -> void)
+(extern-c wb-lt-free-bufs "wb_rt_lt_free_bufs" ((st c-ptr) (b c-ptr)) -> void)
+(extern-c wb-lt-free-scratch "wb_rt_lt_free_scratch" ((st c-ptr) (sc c-ptr)) -> void)
+(extern-c wb-lt-prep-tr "wb_rt_lt_prepare_graph_transposes" ((st c-ptr) (bytes u64) (eb c-ptr) (ecap u64)) -> bool)
+(extern-c wb-lt-claim-tr "wb_rt_lt_claim_graph_transpose" ((st c-ptr) (bytes u64)) -> c-ptr)
+(extern-c wb-lt-pop-tr "wb_rt_lt_pop_reclaimable_transpose" ((st c-ptr) (bytes u64)) -> c-ptr)
+(extern-c wb-lt-graphs-live "wb_rt_lt_graphs_live" ((st c-ptr)) -> bool)
+(extern-c wb-cg-discard "wb_rt_cgraph_discard" ((st c-ptr) (gid i32)) -> bool)
+(extern-c wb-cg-end "wb_rt_cgraph_end" ((st c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
+(extern-c wb-cg-begin "wb_rt_cgraph_begin" ((st c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> bool)
+(extern-c wb-cg-shutdown-all "wb_rt_cgraph_shutdown_all" ((st c-ptr)) -> void)
+(extern-c wb-streams-count "wb_rt_streams_capture_count" ((st c-ptr)) -> i32)
+(extern-c wb-plan-cg-set-exec "wb_rt_plan_cg_set_exec" ((st c-ptr) (pl c-ptr) (ex c-ptr)) -> void)
+(extern-c wb-plan-cg-quarantine "wb_rt_plan_cg_quarantine" ((st c-ptr) (pl c-ptr)) -> void)
+(extern-c wb-plan-cg-destroy "wb_rt_plan_cg_destroy" ((st c-ptr) (pl c-ptr)) -> bool)
+(extern-c wb-lt-confirm-reserve "lt_as_confirm_reserve_ns" ((budget i64)) -> i64)
+(extern-c wb-lt-mono-ns "wb_rt_lt_monotonic_ns" () -> u64)
+(extern-c wb-lt-wait-event "wb_rt_lt_wait_event_ex" ((cu c-ptr) (lt c-ptr) (ev c-ptr) (dl u64) (sync bool)) -> i32)
+(extern-c wb-lt-measure "wb_rt_lt_measure"
+          ((st c-ptr) (bufs c-ptr) (ent c-ptr) (a c-ptr) (b c-ptr) (cin c-ptr) (out c-ptr) (cand c-ptr) (prune f32) (dl u64)) -> f32)
+(extern-c wb-lt-select-algo "wb_rt_lt_select_algo"
+          ((st c-ptr) (bufs c-ptr) (ent c-ptr) (a c-ptr) (b c-ptr) (cin c-ptr) (cands c-ptr) (first i32) (cnt i32) (classic c-ptr)
+           (over c-ptr) (has-over c-ptr)) -> i32)
+(extern-c wb-xf-gemm-packed "wb_rt_xf_gemm_packed"
+          ((st c-ptr) (args c-ptr) (m i64) (n i64) (k i64) (ta bool) (tb bool) (ieee bool) (ec c-ptr) (eb c-ptr) (ecap u64)) -> bool)
+(extern-c wb-plan-create-buf "wb_rt_plan_create_buf"
+          ((st c-ptr) (raw c-str) (len u64) (pid c-ptr) (failed c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> bool)
+(extern-c wb-plan-lookup "wb_rt_plan_lookup" ((st c-ptr) (pid i32)) -> c-ptr)
+(extern-c wb-plan-exec-alloc "wb_rt_plan_exec_alloc" ((st c-ptr) (op c-ptr) (out c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> bool)
+(extern-c wb-free-slot-idx "wb_rt_free_slot_idx" ((st c-ptr) (idx i32)) -> void)
+(extern-c wb-handle-slot "wb_rt_handle_slot" ((h u64)) -> i32)
+(extern-c wb-plan-zero-once-reset "wb_rt_plan_zero_once_reset" ((st c-ptr) (pl c-ptr)) -> bool)
+(extern-c wb-plan-mark-dirty "wb_rt_plan_scratch_mark_dirty" ((pl c-ptr)) -> void)
+(extern-c wb-plan-has-dirty "wb_rt_plan_has_dirty_zero_once" ((pl c-ptr)) -> bool)
+(extern-c wb-plan-free-with-cg "wb_rt_plan_free_with_cg" ((st c-ptr) (pl c-ptr)) -> bool)
+(extern-c wb-plan-pool-trim "wb_rt_plan_pool_trim" ((st c-ptr) (keep i32)) -> void)
+(extern-c wb-session-scratch-free "wb_rt_session_scratch_free" ((st c-ptr)) -> void)
+(extern-c wb-bf16-ws-acquire "wb_rt_bf16_ws_acquire" ((st c-ptr) (bytes u64) (owned c-ptr)) -> c-ptr)
+(extern-c wb-bf16-ws-release "wb_rt_bf16_ws_release" ((st c-ptr) (p c-ptr) (owned bool)) -> void)
+(extern-c wb-bf16-ws-free "wb_rt_bf16_ws_free" ((st c-ptr)) -> void)
+
+;; rt_cublaslt_exec_ex takes its second parameter, a 48-byte RtLtKey, by value. The System V x86-64 ABI puts the key on the stack
+;; after the six integer registers and before the arguments that did not fit in them, so there it is six words after d. AAPCS64
+;; passes the address of a copy instead.
+(extern-c wb-lt-exec-ex-sysv "wb_rt_cublaslt_exec_ex"
+          ((st c-ptr) (prep bool) (a c-ptr) (b c-ptr) (cin c-ptr) (d c-ptr) (k0 u64) (k1 u64) (k2 u64) (k3 u64) (k4 u64) (k5 u64) (bias c-ptr)
+           (aux c-ptr) (bg bool) (ag bool) (launched c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
+;; rt_cublaslt_exec_ex with the RtLtKey at key.
+(def- wb-lt-exec-ex ((st int) (key int) (prep bool) (a int) (b int) (cin int) (d int) (bias int) (aux int) (bg bool) (ag bool)
+                     (launched int) (ec int) (eb int) (ecap i64)) -> i64 (!io !ffi)
+  (check! (= (szof "RtLtKey") 48) "rt_cublaslt_exec_ex takes a key of 48 bytes")
+  (if (= (k "HOST_AARCH64") 1)
+    (call-c-fn (c-fn (c-ptr c-ptr bool c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr bool bool c-ptr c-ptr c-ptr u64) -> i32)
+               (cfn "wb_rt_cublaslt_exec_ex") st key prep a b cin d bias aux bg ag launched ec eb ecap)
+    (let ((w (lambda ((i i64)) -> int (ffi-read-u64 key (fx* i 8)))))
+      (wb-lt-exec-ex-sysv st prep a b cin d (w 0) (w 1) (w 2) (w 3) (w 4) (w 5) bias aux bg ag launched ec eb ecap))))
+
+;; rt_lt_wait_event_ex on the session's tune_stop event, which it also synchronizes on expiry.
+(def- wb-lt-wait-deadline ((st int) (lt int) (deadline int)) -> i64 (!io !ffi)
+  (wb-lt-wait-event (faddr st "RtState.cu") lt (fget lt "RtCublasLt.tune_stop") deadline t))
+
+;; Bits of the time that rt_lt_measure returns without a pruning limit.
+(def- wb-lt-measure-bits ((st int) (bufs int) (ent int) (a int) (b int) (out int) (cand int) (deadline int)) -> i64 !ffi
+  (f64->f32-bits (wb-lt-measure st bufs ent a b 0 out cand (f64/ 1.0 0.0) deadline)))
+
+;; Sets the size above which the BF16 workspace allocator reports out of memory (0: never).
+(def- wb-bf16-ws-fail-set ((v int)) -> any (!io !ffi) (ffi-write-u64 (gaddr "g_rt_bf16_ws_fail_above") 0 v))
 
 ;; ===========================================================================
 ;; Test 1: st_lt_graph_workspace_lease_reclaim
@@ -183,7 +155,7 @@
 (def- lts! ((lt int) (fld str) (v int)) -> any (!io !ffi) (fset! lt (cat "RtCublasLt." fld) v))
 
 ;; Reads n_graph_ws[g].
-(def- lt-nws ((lt int) (g i64)) -> i64 (!io !ffi) (ageti lt "RtCublasLt.n_graph_ws" 4 g))
+(def- lt-nws ((lt int) (g i64)) -> i64 (!io !ffi) (ageti lt "RtCublasLt.lease.n_graph_ws" 4 g))
 
 ;; Writes cgraphs[g].fld.
 (def- cg-set! ((st int) (g i64) (fld str) (v int)) -> any (!io !ffi)
@@ -191,7 +163,7 @@
 
 ;; Returns the address of graph_ws[g][s] (RtLtGraphWsSlot).
 (def- lt-gws ((lt int) (g i64) (s i64)) -> int (!io !ffi)
-  (+ lt (k "RtCublasLt.graph_ws") (* (+ (* g (k "RT_LT_MAX_GRAPH_STREAMS")) s) (szof "RtLtGraphWsSlot"))))
+  (+ lt (k "RtCublasLt.lease.graph_ws") (* (+ (* g (k "RT_LT_MAX_GRAPH_STREAMS")) s) (szof "RtLtGraphWsSlot"))))
 
 ;; Returns the address of spare_transpose[s] (RtLtStreamBufs).
 (def- lt-spare-tr ((lt int) (s i64)) -> int (!io !ffi) (felem lt "RtCublasLt.spare_transpose" "RtLtStreamBufs" s))
@@ -205,7 +177,7 @@
 ;; Appends p to spare_graph_ws[] and bumps n_spare_graph_ws.
 (def- lt-push-spare! ((lt int) (p int)) -> any (!io !ffi)
   (let ((n (ltf lt "n_spare_graph_ws")))
-    (aset! lt "RtCublasLt.spare_graph_ws" 8 n p)
+    (aset! lt "RtCublasLt.lease.spare_graph_ws" 8 n p)
     (lts! lt "n_spare_graph_ws" (+ n 1))))
 
 ;; Frees every spare_transpose[s].scratch and clears the slot.
@@ -270,7 +242,7 @@
     (let* ((scans-before (scans))
            (_cap (ws-capture-loop! st 1 24 leased))
            (uniq (distinct-nonzero? leased 0 24 (make-map))))
-      (check! (and (= (scans) scans-before) (= (ltf lt "reclaimable_graph_ws") 0))
+      (check! (and (= (scans) scans-before) (= (ltf lt "lease.reclaimable_graph_ws") 0))
               "WS-LEASE cold multi-graph capture (24 live graphs) performs 0 O(RT_MAX_CGRAPHS) scans")
       (check! uniq "WS-LEASE all 24 live graphs received non-zero pairwise-distinct workspaces")
       (check! (and (= (gi "g_c6a_ws_allocs") 24) (= (gi "g_c6a_ws_live") 24) (= (ltf lt "n_spare_graph_ws") 0))
@@ -280,21 +252,21 @@
 
 ;; Section 2b: discard enqueues reclaimable gids in O(1), guards duplicate discard, recycle skips in_use gids, steady-state drain.
 (def- ws-check-discard! ((st int) (lt int)) -> bool (!io !ffi)
-  (sts! st "cu.cuGraphExecDestroy" (hook "cg_exec_destroy"))
-  (sts! st "cu.cuThreadExchangeStreamCaptureMode" (hook "cg_xchg_mode"))
+  (sts! st "cu.cuGraphExecDestroy" (hook "ok"))
+  (sts! st "cu.cuThreadExchangeStreamCaptureMode" (hook "ok"))
   (let ((scans-pre (scans)))
     (sts! st "cu.is_capturing" 1)
-    (check! (= (wb-cg-discard st 1) 1) "WS-LEASE rt_cgraph_discard frees live graph 1 mid-capture")
-    (check! (= (wb-cg-discard st 2) 1) "WS-LEASE rt_cgraph_discard frees live graph 2 mid-capture")
-    (check! (and (= (ltf lt "reclaimable_graph_ws") 2) (= (ltf lt "n_reclaimable_gids") 2) (= (scans) scans-pre))
+    (check! (wb-cg-discard st 1) "WS-LEASE rt_cgraph_discard frees live graph 1 mid-capture")
+    (check! (wb-cg-discard st 2) "WS-LEASE rt_cgraph_discard frees live graph 2 mid-capture")
+    (check! (and (= (ltf lt "lease.reclaimable_graph_ws") 2) (= (ltf lt "lease.n_reclaimable_gids") 2) (= (scans) scans-pre))
             "WS-LEASE rt_cgraph_discard enqueues reclaimable_gids in O(1) with 0 graph scans")
-    (aset! lt "RtCublasLt.reclaimable_queued" 1 1 0)
-    (check! (and (= (wb-cg-discard st 1) 1) (= (ltf lt "reclaimable_graph_ws") 2) (= (ltf lt "n_reclaimable_gids") 2))
+    (aset! lt "RtCublasLt.lease.reclaimable_queued" 1 1 0)
+    (check! (and (wb-cg-discard st 1) (= (ltf lt "lease.reclaimable_graph_ws") 2) (= (ltf lt "lease.n_reclaimable_gids") 2))
             "WS-LEASE was_in_use guard alone prevents duplicate discard even when reclaimable_queued is cleared")
-    (aset! lt "RtCublasLt.reclaimable_queued" 1 1 1)
+    (aset! lt "RtCublasLt.lease.reclaimable_queued" 1 1 1)
     (cg-set! st 2 "in_use" 1)
     (let ((rec-skip (wb-lt-recycle st)))
-      (check! (and (not (= rec-skip 0)) (= (ltf lt "reclaimable_graph_ws") 0) (= (ltf lt "n_reclaimable_gids") 0)
+      (check! (and (not (= rec-skip 0)) (= (ltf lt "lease.reclaimable_graph_ws") 0) (= (ltf lt "lease.n_reclaimable_gids") 0)
                    (= (scans) scans-pre))
               "WS-LEASE recycle skipping in_use queued gid decrements reclaimable_graph_ws without drift")
       (lt-push-spare! lt rec-skip))
@@ -302,10 +274,10 @@
     (wb-lt-on-free st 2)
     (sts! st "cu.is_capturing" 0))
   (let ((scans-steady (scans)))
-    (check! (and (= (ltf lt "reap_pending") 1) (= (wb-cg-discard st 3) 1))
+    (check! (and (= (ltf lt "reap_pending") 1) (wb-cg-discard st 3))
             "WS-LEASE rt_cgraph_discard frees live graph 3 outside capture with reap_pending still true")
     (check! (and (= (scans) scans-steady) (= (ltf lt "reap_pending") 0) (= (lt-nws lt 2) 0) (= (lt-nws lt 3) 0)
-                 (= (ltf lt "reclaimable_graph_ws") 0) (= (ltf lt "n_reclaimable_gids") 0))
+                 (= (ltf lt "lease.reclaimable_graph_ws") 0) (= (ltf lt "lease.n_reclaimable_gids") 0))
             "WS-LEASE post-capture discard drains queued dead graphs in O(1) with 0 graph scans and clears reap_pending"))
   t)
 
@@ -315,7 +287,7 @@
     (progn
       (wb-lt-reap st)
       (check! (and (= (gi "g_c6a_ws_frees") 20) (= (gi "g_c6a_ws_live") (k "RT_LT_GRAPH_RESERVES"))
-                   (= (ltf lt "n_spare_graph_ws") (k "RT_LT_GRAPH_RESERVES")) (= (ltf lt "reclaimable_graph_ws") 0))
+                   (= (ltf lt "n_spare_graph_ws") (k "RT_LT_GRAPH_RESERVES")) (= (ltf lt "lease.reclaimable_graph_ws") 0))
               "WS-LEASE reap frees all 20 excess workspaces back down to 4 reserves"))
     (progn
       (cg-set! st g "in_use" 0)
@@ -379,9 +351,9 @@
         (ent (felem lt "RtCublasLt.entries" "RtLtEntry" 0)))
     (lts! lt "handle" 1)
     (lts! lt "transpose" 1)
-    (lts! lt "op_set" (hook "lt_op_set"))
-    (lts! lt "transform" (hook "lt_transform"))
-    (lts! lt "matmul" (hook "lt_matmul"))
+    (lts! lt "op_set" (hook "ok"))
+    (lts! lt "transform" (hook "ok"))
+    (lts! lt "matmul" (hook "ok"))
     (ws-fill-bgradb-key! key)
     (fset! ent "RtLtEntry.used" 1)
     (c-memcpy (faddr ent "RtLtEntry.key") key (szof "RtLtKey"))
@@ -395,8 +367,8 @@
     (check! (= (ltf lt "reap_pending") 0) "WS-LEASE steady-state eager !reap_pending O(1) fast-path active")
     (sts! st "cu.loaded" 1)
     (let* ((scans-before (scans))
-           (brc (wb-lt-exec-ex st key 0 sa sb 0 sd sbias 0 1 0 launched ec eb 256)))
-      (check! (and (= brc 1) (= (ffi-read-u8 launched 0) 1) (= (ltf lt "max_transpose_bytes") 4096)
+           (brc (wb-lt-exec-ex st key nil sa sb 0 sd sbias 0 t nil launched ec eb 256)))
+      (check! (and (= brc 1) (= (ffi-read-u8 launched 0) 1) (= (ltf lt "lease.max_transpose_bytes") 4096)
                    (ws-no-spares? lt 0) (= (ltf lt "reap_pending") 0) (= (scans) scans-before))
               "WS-LEASE real eager rt_cublaslt_exec_ex(BGRADB) records max_transpose_bytes with 0 spare_transpose[], !reap_pending & 0 graph scans"))
     (ws-free-bufs! st lt 0)
@@ -426,13 +398,13 @@
       (gi! "g_c6a_ws_fail_alloc" 1)
       (let ((ok (wb-lt-prep-tr st 8192 teb 128)))
         (gi! "g_c6a_ws_fail_alloc" 0)
-        (check! (and (= ok 1) (= (gi "g_c6a_ws_allocs") allocs-before))
+        (check! (and ok (= (gi "g_c6a_ws_allocs") allocs-before))
                 "WS-LEASE {4KiB, 8KiB} spare pool satisfies 1-stream 8KiB prepare under mock OOM with 0 allocs")))
     (wb-lt-free-scratch st (lt-spare-sc lt 0))
     (wb-lt-free-scratch st (lt-spare-sc lt 1))
     (lt-spare-sc! lt 0 0)
     (lt-spare-sc! lt 1 0)
-    (lts! lt "max_transpose_bytes" 4096)
+    (lts! lt "lease.max_transpose_bytes" 4096)
     (c-free teb)
     t))
 
@@ -440,14 +412,14 @@
 (def- ws-install-cgraph-hooks! ((st int)) -> any (!io !ffi)
   (sts! st "cu.loaded" 1)
   (sts! st "cu.stream" 53248)
-  (sts! st "cu.cuStreamSynchronize" (hook "cg_sync"))
-  (sts! st "cu.cuStreamBeginCapture_v2" (hook "cg_begin"))
+  (sts! st "cu.cuStreamSynchronize" (hook "ok"))
+  (sts! st "cu.cuStreamBeginCapture_v2" (hook "ok"))
   (sts! st "cu.cuStreamEndCapture" (hook "cg_end"))
   (sts! st "cu.cuGraphInstantiateWithFlags" (hook "cg_inst"))
-  (sts! st "cu.cuGraphDestroy" (hook "cg_destroy"))
-  (sts! st "cu.cuGraphExecDestroy" (hook "cg_exec_destroy"))
-  (sts! st "cu.cuGraphLaunch" (hook "cg_launch"))
-  (sts! st "cu.cuThreadExchangeStreamCaptureMode" (hook "cg_xchg_mode")))
+  (sts! st "cu.cuGraphDestroy" (hook "ok"))
+  (sts! st "cu.cuGraphExecDestroy" (hook "ok"))
+  (sts! st "cu.cuGraphLaunch" (hook "ok"))
+  (sts! st "cu.cuThreadExchangeStreamCaptureMode" (hook "ok")))
 
 ;; Clears the fake graph hooks installed by ws-install-cgraph-hooks!.
 (def- ws-clear-cgraph-hooks! ((st int)) -> any (!io !ffi)
@@ -479,7 +451,7 @@
         (cg-set! st 8 "id" 8)
         (let ((w-cap (wb-lt-claim-ws st)))
           (cond
-            ((or (= w-cap 0) (not (= (wb-cg-discard st 7) 1)) (= (ltf lt "reap_pending") 0) (= (lt-nws lt 7) 0))
+            ((or (= w-cap 0) (not (wb-cg-discard st 7)) (= (ltf lt "reap_pending") 0) (= (lt-nws lt 7) 0))
              nil)
             ((or (not (= (wb-cg-end st gec geb 256) 8)) (not (= (lt-nws lt 7) 0)) (= (ltf lt "reap_pending") 1))
              nil)
@@ -490,9 +462,9 @@
   (let ((allocs-before (gi "g_c6a_ws_allocs")) (scans-before (scans)))
     (wb-lt-warm st)
     (if (or (not (= (gi "g_c6a_ws_allocs") allocs-before)) (not (= (scans) scans-before))
-            (not (= (ltf lt "live_graph_ws_total") 1)))
+            (not (= (ltf lt "lease.live_graph_ws_total") 1)))
       nil
-      (and (= (wb-cg-discard st 8) 1) (= (lt-nws lt 8) 0)))))
+      (and (wb-cg-discard st 8) (= (lt-nws lt 8) 0)))))
 
 ;; Runs up to n mid-capture cycles, stopping at the first failure.
 (def- ws-mid-cycles! ((st int) (lt int) (gec int) (geb int) (i i64) (n i64)) -> bool (!io !ffi)
@@ -508,12 +480,12 @@
     (let* ((live-before (gi "g_c6a_ws_live"))
            (p1 (wb-lt-prep-tr st 8192 teb 128))
            (p2 (wb-lt-prep-tr st 32768 teb 128)))
-      (check! (and (= p1 1) (= p2 1) (ws-no-previous? lt 0) (<= (gi "g_c6a_ws_live") (+ live-before 1)))
+      (check! (and p1 p2 (ws-no-previous? lt 0) (<= (gi "g_c6a_ws_live") (+ live-before 1)))
               "WS-LEASE prepare_graph_transposes frees superseded spare_transpose->previous immediately even with live graph"))
     (cg-set! st 9 "in_use" 0)
     (cg-set! st 9 "id" 0)
     (lt-free-spares! st lt 0)
-    (lts! lt "max_transpose_bytes" 4096)
+    (lts! lt "lease.max_transpose_bytes" 4096)
     (c-free teb)
     t))
 
@@ -527,16 +499,16 @@
 (def- ws-check-live-total! ((st int) (lt int)) -> bool (!io !ffi)
   (let* ((saved (ltf lt "n_spare_graph_ws"))
          (parked (alloc! 4 8 "parked spares")))
-    (c-memcpy parked (+ lt (k "RtCublasLt.spare_graph_ws")) (* saved 8))
+    (c-memcpy parked (+ lt (k "RtCublasLt.lease.spare_graph_ws")) (* saved 8))
     (lts! lt "n_spare_graph_ws" 0)
     (let ((p0 (ffi-read-u64 parked 0))
           (g5 (lt-gws lt 5 0))
           (g6 (lt-gws lt 6 0)))
       (fset! g5 "RtLtGraphWsSlot.stream" (stf st "cu.stream"))
       (fset! g5 "RtLtGraphWsSlot.ws" p0)
-      (aset! lt "RtCublasLt.n_graph_ws" 4 5 1)
-      (lts! lt "total_graph_slots" (+ (ltf lt "total_graph_slots") 1))
-      (lts! lt "live_graph_ws_total" (+ (ltf lt "live_graph_ws_total") 1))
+      (aset! lt "RtCublasLt.lease.n_graph_ws" 4 5 1)
+      (lts! lt "lease.total_graph_slots" (+ (ltf lt "lease.total_graph_slots") 1))
+      (lts! lt "lease.live_graph_ws_total" (+ (ltf lt "lease.live_graph_ws_total") 1))
       (cg-set! st 5 "in_use" 0)
       (wb-lt-on-free st 5)
       (cg-set! st 6 "in_use" 1)
@@ -544,20 +516,20 @@
       (sts! st "cu.capturing_gid" 6)
       (fset! g6 "RtLtGraphWsSlot.stream" (stf st "cu.stream"))
       (fset! g6 "RtLtGraphWsSlot.ws" 0)
-      (aset! lt "RtCublasLt.n_graph_ws" 4 6 1)
-      (lts! lt "total_graph_slots" (+ (ltf lt "total_graph_slots") 1))
+      (aset! lt "RtCublasLt.lease.n_graph_ws" 4 6 1)
+      (lts! lt "lease.total_graph_slots" (+ (ltf lt "lease.total_graph_slots") 1))
       (let ((claimed (wb-lt-claim-ws st)))
         (ws-end-cap! st)
-        (check! (and (u64= claimed p0) (= (lt-nws lt 5) 0) (= (ltf lt "live_graph_ws_total") 1)
-                     (= (ltf lt "reclaimable_graph_ws") 0))
+        (check! (and (u64= claimed p0) (= (lt-nws lt 5) 0) (= (ltf lt "lease.live_graph_ws_total") 1)
+                     (= (ltf lt "lease.reclaimable_graph_ws") 0))
                 "WS-LEASE existing-slot claim recycles dead graph ws keeping live_graph_ws_total exact (1 -> 0 -> 1)"))
       (cg-set! st 6 "in_use" 0)
       (wb-lt-on-free st 6)
       (let ((rec-back (wb-lt-recycle st)))
-        (check! (and (u64= rec-back p0) (= (lt-nws lt 6) 0) (= (ltf lt "live_graph_ws_total") 0)
-                     (= (ltf lt "reclaimable_graph_ws") 0) (= (ltf lt "total_graph_slots") 0))
+        (check! (and (u64= rec-back p0) (= (lt-nws lt 6) 0) (= (ltf lt "lease.live_graph_ws_total") 0)
+                     (= (ltf lt "lease.reclaimable_graph_ws") 0) (= (ltf lt "lease.total_graph_slots") 0))
                 "WS-LEASE direct recycle clears slot & decrements live_graph_ws_total to 0")))
-    (c-memcpy (+ lt (k "RtCublasLt.spare_graph_ws")) parked (* saved 8))
+    (c-memcpy (+ lt (k "RtCublasLt.lease.spare_graph_ws")) parked (* saved 8))
     (lts! lt "n_spare_graph_ws" saved)
     (c-free parked)
     t))
@@ -583,7 +555,7 @@
       (lt-push-spare! lt (ffi-read-u64 cell 0))
       (lts! lt "reap_pending" 1)
       (wb-lt-ensure-ws st)
-      (check! (and (not (= w1 0)) (= (lt-nws lt 1) 0) (= (ltf lt "live_graph_ws_total") 0)
+      (check! (and (not (= w1 0)) (= (lt-nws lt 1) 0) (= (ltf lt "lease.live_graph_ws_total") 0)
                    (= (ltf lt "reap_pending") 0) (= (ltf lt "n_spare_graph_ws") (k "RT_LT_GRAPH_RESERVES")))
               "WS-LEASE rt_lt_ensure_cgraph_workspace() drains reap_pending even when spares >= want"))
     (c-free cell)
@@ -596,27 +568,27 @@
         (ec (alloc! 1 64 "errcode")) (eb (alloc! 1 128 "errbuf")))
     (sts! st "live_plan_cgraph_count" 0)
     (sts! st "live_cgraph_count" 0)
-    (check! (= (wb-lt-graphs-live st) 0) "WS-LEASE rt_lt_graphs_live false when counts == 0")
+    (check! (not (wb-lt-graphs-live st)) "WS-LEASE rt_lt_graphs_live false when counts == 0")
     (wb-plan-cg-set-exec st p1 20737)
-    (check! (and (= (stf st "live_plan_cgraph_count") 1) (= (wb-lt-graphs-live st) 1))
+    (check! (and (= (stf st "live_plan_cgraph_count") 1) (wb-lt-graphs-live st))
             "WS-LEASE rt_plan_cg_set_exec increments live_plan_cgraph_count (0 -> 1)")
     (wb-plan-cg-set-exec st p1 20738)
     (wb-plan-cg-set-exec st p2 20993)
-    (check! (and (= (stf st "live_plan_cgraph_count") 2) (= (wb-lt-graphs-live st) 1))
+    (check! (and (= (stf st "live_plan_cgraph_count") 2) (wb-lt-graphs-live st))
             "WS-LEASE rt_plan_cg_set_exec idempotent on overwrite and tracks 2 live plans")
     (wb-plan-cg-quarantine st p1)
-    (check! (and (= (stf st "live_plan_cgraph_count") 1) (= (fget p1 "RtCompiledPlan.cg_exec") 0) (= (wb-lt-graphs-live st) 1))
+    (check! (and (= (stf st "live_plan_cgraph_count") 1) (= (fget p1 "RtCompiledPlan.cg_exec") 0) (wb-lt-graphs-live st))
             "WS-LEASE rt_plan_cg_quarantine decrements live_plan_cgraph_count (2 -> 1)")
     (wb-plan-cg-destroy st p2)
-    (check! (and (= (stf st "live_plan_cgraph_count") 0) (= (fget p2 "RtCompiledPlan.cg_exec") 0) (= (wb-lt-graphs-live st) 0))
+    (check! (and (= (stf st "live_plan_cgraph_count") 0) (= (fget p2 "RtCompiledPlan.cg_exec") 0) (not (wb-lt-graphs-live st)))
             "WS-LEASE rt_plan_cg_destroy decrements live_plan_cgraph_count (1 -> 0)")
     (sts! st "cu.half_mod" 1)
-    (let ((ok (and (= (wb-cg-begin st ec eb 128) 1) (> (wb-cg-end st ec eb 128) 0))))
+    (let ((ok (and (wb-cg-begin st ec eb 128) (> (wb-cg-end st ec eb 128) 0))))
       (sts! st "cu.half_mod" 0)
-      (check! (and ok (= (stf st "live_cgraph_count") 1) (= (wb-lt-graphs-live st) 1))
+      (check! (and ok (= (stf st "live_cgraph_count") 1) (wb-lt-graphs-live st))
               "WS-LEASE real rt_cgraph_begin/end increments live_cgraph_count to 1"))
     (wb-cg-shutdown-all st)
-    (check! (and (= (stf st "live_cgraph_count") 0) (= (wb-lt-graphs-live st) 0))
+    (check! (and (= (stf st "live_cgraph_count") 0) (not (wb-lt-graphs-live st)))
             "WS-LEASE rt_cgraph_shutdown_all resets live_cgraph_count to 0")
     (c-free eb) (c-free ec) (c-free p2) (c-free p1)
     t))
@@ -634,21 +606,21 @@
       (fset! g4 "RtLtGraphWsSlot.stream" (stf st "cu.stream"))
       (fset! g4 "RtLtGraphWsSlot.ws" qws)
       (fset! g4 "RtLtGraphWsSlot.scratch" qsc)
-      (aset! lt "RtCublasLt.n_graph_ws" 4 4 1)
-      (lts! lt "total_graph_slots" (+ (ltf lt "total_graph_slots") 1))
-      (lts! lt "live_graph_ws_total" (+ (ltf lt "live_graph_ws_total") 1))
+      (aset! lt "RtCublasLt.lease.n_graph_ws" 4 4 1)
+      (lts! lt "lease.total_graph_slots" (+ (ltf lt "lease.total_graph_slots") 1))
+      (lts! lt "lease.live_graph_ws_total" (+ (ltf lt "lease.live_graph_ws_total") 1))
       (cg-set! st 4 "in_use" 0)
       (wb-lt-on-free st 4)
       (cg-set! st 4 "in_use" 1)
       (wb-lt-drain st)
       (check! (and (= (lt-nws lt 4) 1) (u64= (fget g4 "RtLtGraphWsSlot.ws") qws) (= (fget g4 "RtLtGraphWsSlot.scratch") qsc)
-                   (= (ltf lt "reclaimable_graph_ws") 0) (= (ltf lt "tbkt.reclaimable_graph_scratch") 0)
+                   (= (ltf lt "lease.reclaimable_graph_ws") 0) (= (ltf lt "tbkt.reclaimable_graph_scratch") 0)
                    (u64= (ltf lt "tbkt.tbkt_mask") 0))
               "WS-LEASE drain_reclaimable never reaps queued gid that became in_use again (0 drift)"))
     (cg-set! st 4 "in_use" 0)
     (wb-lt-on-free st 4)
     (wb-lt-drain st)
-    (check! (and (= (lt-nws lt 4) 0) (= (ltf lt "live_graph_ws_total") 0) (= (ltf lt "total_graph_slots") 0))
+    (check! (and (= (lt-nws lt 4) 0) (= (ltf lt "lease.live_graph_ws_total") 0) (= (ltf lt "lease.total_graph_slots") 0))
             "WS-LEASE subsequent free + drain reaps gid=4 cleanly")
     (c-free cell)
     t))
@@ -665,8 +637,8 @@
       (fset! sc "RtLtScratch.bytes" bsz)
       (fset! slot "RtLtGraphWsSlot.stream" (stf st "cu.stream"))
       (fset! slot "RtLtGraphWsSlot.scratch" sc)
-      (aset! lt "RtCublasLt.n_graph_ws" 4 g 1)
-      (lts! lt "total_graph_slots" (+ (ltf lt "total_graph_slots") 1))
+      (aset! lt "RtCublasLt.lease.n_graph_ws" 4 g 1)
+      (lts! lt "lease.total_graph_slots" (+ (ltf lt "lease.total_graph_slots") 1))
       (cg-set! st g "in_use" 0)
       (wb-lt-on-free st g)
       (ws-seed-dead-scratch! st lt (+ g 1) cell))))
@@ -684,7 +656,7 @@
               "WS-LEASE O(1) size-bucketed transpose reclaim handles miss (64K, 5K) and hit (16K->32K) with 0 scans")
       (if (not (= hit16 0)) (wb-lt-free-scratch st hit16) nil))
     (wb-lt-drain st)
-    (check! (and (= (ltf lt "total_graph_slots") 0) (u64= (ltf lt "tbkt.tbkt_mask") 0) (= (ltf lt "tbkt.reclaimable_graph_scratch") 0))
+    (check! (and (= (ltf lt "lease.total_graph_slots") 0) (u64= (ltf lt "tbkt.tbkt_mask") 0) (= (ltf lt "tbkt.reclaimable_graph_scratch") 0))
             "WS-LEASE size-bucketed drain clears all 20 remaining dead-graph scratch slots")
     (lt-free-spares! st lt 0)
     (c-free cell)
@@ -788,7 +760,7 @@
         (sz (* 512 (u64-shl 1 (if (< cyc 17) cyc 17)))))
     (fset! ss "RtCudaStreamsState.default_stream" sc-cur)
     (sts! st "cu.stream" sc-cur)
-    (if (not (= (wb-lt-prep-tr st sz teb 128) 1))
+    (if (not (wb-lt-prep-tr st sz teb 128))
       nil
       (progn
         (wb-lt-ensure-ws st)
@@ -861,7 +833,7 @@
 (def- ws-phase3b! ((st int) (lt int) (ss int) (s-def int)) -> bool (!io !ffi)
   (lt-free-spares! st lt 0)
   (let* ((teb (alloc! 1 128 "teb steal"))
-         (seed-ok (= (wb-lt-prep-tr st 4096 teb 128) 1)))
+         (seed-ok (wb-lt-prep-tr st 4096 teb 128)))
     (fset! ss "RtCudaStreamsState.default_stream" s-def)
     (sts! st "cu.stream" s-def)
     (ws-begin-cap! st 1)
@@ -886,7 +858,7 @@
   (if (>= cyc 15)
     t
     (let ((sz (* 512 (u64-shl 1 cyc))))
-      (cond ((not (= (wb-lt-prep-tr st sz teb 128) 1)) nil)
+      (cond ((not (wb-lt-prep-tr st sz teb 128)) nil)
             ((= (lt-spare-sc lt 0) 0) nil)
             ((not (= (fget (lt-spare-sc lt 0) "RtLtScratch.previous") 0)) nil)
             (t (ws-grow-cycles! st lt (+ cyc 1) teb))))))
@@ -896,7 +868,7 @@
   (fset! ss "RtCudaStreamsState.default_stream" s-def)
   (sts! st "cu.stream" s-def)
   (lt-free-spares! st lt 0)
-  (lts! lt "max_transpose_bytes" 0)
+  (lts! lt "lease.max_transpose_bytes" 0)
   (let* ((teb (alloc! 1 128 "teb grow"))
          (grow-ok (ws-grow-cycles! st lt 0 teb)))
     (check! (and grow-ok (= (gi "g_c6a_ws_live") (+ (k "RT_LT_GRAPH_RESERVES") 1 (if (> (ltf lt "n_bufs") 0) 1 0))))
@@ -912,8 +884,8 @@
 (def- ws-check-hooked-sections! ((st int) (lt int)) -> bool (!io !ffi)
   (ws-install-cgraph-hooks! st)
   (let ((gec (alloc! 1 64 "graph end errcode")) (geb (alloc! 1 256 "graph end errbuf")))
-    (check! (and (ws-mid-cycles! st lt gec geb 0 20) (= (ltf lt "total_graph_slots") 0)
-                 (= (ltf lt "live_graph_ws_total") 0) (= (ltf lt "reap_pending") 0)
+    (check! (and (ws-mid-cycles! st lt gec geb 0 20) (= (ltf lt "lease.total_graph_slots") 0)
+                 (= (ltf lt "lease.live_graph_ws_total") 0) (= (ltf lt "reap_pending") 0)
                  (<= (ltf lt "n_spare_graph_ws") (k "RT_LT_GRAPH_RESERVES")))
             "WS-LEASE mid-capture CGRAPH_FREE(G7) + REAL rt_cgraph_end() reaps cleanly across 20 cycles & 0-scan O(1) warm/lease/end")
     (ws-check-superseded! st lt)
@@ -958,7 +930,7 @@
     (sts! st "is_cuda" 1)
     (sts! st "cu.cuMemAlloc_v2" (hook "ws_alloc"))
     (sts! st "cu.cuMemFree_v2" (hook "ws_free"))
-    (sts! st "cublas.cublasSetWorkspace_v2" (hook "ws_set_ws"))
+    (sts! st "cublas.cublasSetWorkspace_v2" (hook "ok"))
     (sts! st "cublaslt" lt)
     (ws-check-leases! st lt)
     (ws-check-discard! st lt)
@@ -1065,7 +1037,7 @@
     (fset! key "RtLtKey.k" 128)
     (fset! key "RtLtKey.ldc" 4096)
     (fset! key "RtLtKey.ep" (k "RT_LT_NONE"))
-    (wb-lt-select-algo dst bufs ent sa sb cands 0 2)
+    (wb-lt-select-algo dst bufs ent sa sb 0 cands 0 2 0 0 0)
     (check! (and (= (gi "g_c6a_lt_quarantine_allocs") 1) (>= (gi "g_c6a_lt_stream_sync_calls") 1)
                  (= (stf dst "poisoned") 1) (= (gi "g_c6a_lt_quarantine_frees") 0))
             "rt_lt_select_algo falls back to stream sync, poisons on drain failure, and quarantines scratch_out")
@@ -1112,28 +1084,28 @@
     (sts! mst "cu.is_mock" 0)
     (sts! mst "cublas.loaded" 1)
     (sts! mst "cublas.handle" 1)
-    (sts! mst "cublas.cublasSetMathMode" (hook "xf_set_math"))
+    (sts! mst "cublas.cublasSetMathMode" (hook "ok"))
     (sts! mst "cublas.cublasSgemm_v2" (hook "xf_sgemm"))
-    (sts! mst "cublas.cublasGemmEx" (hook "xf_gemm_ex"))
+    (sts! mst "cublas.cublasGemmEx" (cfn "cublasGemmEx"))
     (pr1-fill-xf-args! args 0)
-    (ffi-write-u64 (gaddr "g_c6a_xf_gemm_st") 0 mst)
+    (ffi-write-u64 (gaddr "g_c6a_xf_tf32_at") 0 (faddr mst "RtState.tf32"))
     (gi! "g_c6a_xf_sgemm_calls" 0)
     (gi! "g_c6a_xf_gemm_ex_calls" 0)
     (ffi-write-u8 (gaddr "g_c6a_xf_observed_tf32") 0 1)
-    (let ((ok-ieee (wb-xf-gemm-packed mst args 128 128 128 0 0 1 ec eb 128)))
-      (check! (and (= ok-ieee 1) (= (gi "g_c6a_xf_sgemm_calls") 1) (= (gi "g_c6a_xf_gemm_ex_calls") 0)
+    (let ((ok-ieee (wb-xf-gemm-packed mst args 128 128 128 nil nil t ec eb 128)))
+      (check! (and ok-ieee (= (gi "g_c6a_xf_sgemm_calls") 1) (= (gi "g_c6a_xf_gemm_ex_calls") 0)
                    (= (ffi-read-u8 (gaddr "g_c6a_xf_observed_tf32") 0) 0) (= (stf mst "tf32") 1))
               "rt_xf_gemm_packed(force_ieee=true) clears st->tf32 during GEMM, calls IEEE Sgemm, and restores st->tf32"))
     (gi! "g_c6a_xf_sgemm_calls" 0)
     (gi! "g_c6a_xf_gemm_ex_calls" 0)
     (ffi-write-u8 (gaddr "g_c6a_xf_observed_tf32") 0 0)
     (gi! "g_c6a_xf_observed_compute" 0)
-    (let ((ok-tf32 (wb-xf-gemm-packed mst args 128 128 128 0 0 0 ec eb 128)))
-      (check! (and (= ok-tf32 1) (= (gi "g_c6a_xf_gemm_ex_calls") 1) (= (gi "g_c6a_xf_sgemm_calls") 0)
+    (let ((ok-tf32 (wb-xf-gemm-packed mst args 128 128 128 nil nil nil ec eb 128)))
+      (check! (and ok-tf32 (= (gi "g_c6a_xf_gemm_ex_calls") 1) (= (gi "g_c6a_xf_sgemm_calls") 0)
                    (= (ffi-read-u8 (gaddr "g_c6a_xf_observed_tf32") 0) 1)
                    (= (gi "g_c6a_xf_observed_compute") (k "CUBLAS_COMPUTE_32F_FAST_TF32")))
               "rt_xf_gemm_packed(force_ieee=false) preserves st->tf32 and dispatches FAST_TF32"))
-    (ffi-write-u64 (gaddr "g_c6a_xf_gemm_st") 0 0)
+    (ffi-write-u64 (gaddr "g_c6a_xf_tf32_at") 0 0)
     (c-free eb) (c-free ec) (c-free args) (c-free mst)
     t))
 
@@ -1167,7 +1139,7 @@
 ;; Runs rt_plan_exec_alloc on op after clearing the 8-byte handle cell; returns true on success.
 (def- zo-exec! ((st int) (op int) (cell int) (ec int) (eb int)) -> bool (!io !ffi)
   (ffi-write-u64 cell 0 0)
-  (= (wb-plan-exec-alloc st op cell ec eb 256) 1))
+  (wb-plan-exec-alloc st op cell ec eb 256))
 
 ;; Frees the pooled/borrowed slot behind the handle in cell.
 (def- zo-free-handle! ((st int) (cell int)) -> any (!io !ffi)
@@ -1176,26 +1148,26 @@
 ;; Returns the slot behind the handle in cell.
 (def- zo-cell-slot ((st int) (cell int)) -> int (!io !ffi) (zo-slot st (wb-handle-slot (ffi-read-u64 cell 0))))
 
-;; Compiles a plan whose first op is the ALLOC line and whose output is a plain ALLOC; returns 1 accepted, 0 rejected.
-(def- zo-parse! ((st int) (line str) (pid int) (ec int) (eb int)) -> int (!io !ffi)
+;; Compiles a plan whose first op is the ALLOC line and whose output is a plain ALLOC; true when it is accepted.
+(def- zo-parse! ((st int) (line str) (pid int) (ec int) (eb int)) -> bool (!io !ffi)
   (let ((body (cat "INPUTS 0\nOUTPUTS 1 1\nNOPS 2\n" line "\nALLOC f32 4")))
-    (ffi-write-u8 eb 0 0)
+    (c-memset eb 90 256) ; the message must bring its own terminator
     (wb-plan-create-buf st body (len body) pid (+ pid 4) ec eb 256)))
 
 ;; Parser and PLAN_CREATE validation: unknown flag, trailing token, byte-size overflow, and plan-output rejection.
 (def- zo-check-parser! ((st int) (eb int) (ec int)) -> bool (!io !ffi)
   (let ((pid (alloc! 2 4 "pid / failed_at"))
         (body "INPUTS 0\nOUTPUTS 1 0\nNOPS 1\nALLOC f32 16 ZERO_ONCE"))
-    (check! (and (= (zo-parse! st "ALLOC f32 16 BOGUS" pid ec eb) 0) (s/contains (cs eb 256) "bad plan ALLOC"))
+    (check! (and (not (zo-parse! st "ALLOC f32 16 BOGUS" pid ec eb)) (s/contains (cs eb 256) "bad plan ALLOC"))
             "ALLOC ZERO_ONCE rejects unknown flag")
-    (check! (and (= (zo-parse! st "ALLOC f32 16 ZERO_ONCE EXTRA" pid ec eb) 0) (s/contains (cs eb 256) "bad plan ALLOC"))
+    (check! (and (not (zo-parse! st "ALLOC f32 16 ZERO_ONCE EXTRA" pid ec eb)) (s/contains (cs eb 256) "bad plan ALLOC"))
             "ALLOC ZERO_ONCE rejects trailing token")
-    (check! (and (= (zo-parse! st "ALLOC f32 4611686018427387904 ZERO_ONCE" pid ec eb) 0)
+    (check! (and (not (zo-parse! st "ALLOC f32 4611686018427387904 ZERO_ONCE" pid ec eb))
                  (s/contains (cs eb 256) "bad plan ALLOC"))
             "ALLOC ZERO_ONCE rejects byte-size overflow")
     (ffi-write-i32 pid 0 0)
     (ffi-write-i32 pid 4 -1)
-    (check! (and (= (wb-plan-create-buf st body (len body) pid (+ pid 4) ec eb 256) 0)
+    (check! (and (not (wb-plan-create-buf st body (len body) pid (+ pid 4) ec eb 256))
                  (s/contains (cs eb 256) "cannot be a plan output") (= (ffi-read-i32 pid 0) 0))
             "PLAN_CREATE rejects ALLOC ZERO_ONCE as a plan output")
     (c-free pid)
@@ -1209,7 +1181,7 @@
     (ffi-write-i32 pid 4 -1)
     (ffi-write-u8 ec 0 0)
     (ffi-write-u8 eb 0 0)
-    (check! (and (= (wb-plan-create-buf st body (len body) pid (+ pid 4) ec eb 256) 1) (> (ffi-read-i32 pid 0) 0))
+    (check! (and (wb-plan-create-buf st body (len body) pid (+ pid 4) ec eb 256) (> (ffi-read-i32 pid 0) 0))
             "PLAN_CREATE allocates op->dscratch for ALLOC ZERO_ONCE on CUDA")
     (let* ((plan-id (ffi-read-i32 pid 0))
            (pl (wb-plan-lookup st plan-id)))
@@ -1244,7 +1216,7 @@
 
 ;; Section 4: pre-capture reset re-zeroes dscratch; the plan's own capture emits 0 memsets and 0 allocs.
 (def- zo-check-capture! ((st int) (pl int) (op int) (cell int) (ec int) (eb int)) -> bool (!io !ffi)
-  (check! (and (= (wb-plan-zero-once-reset st pl) 1) (= (zo-memsets) 2) (= (zo-dirty pl) 0))
+  (check! (and (wb-plan-zero-once-reset st pl) (= (zo-memsets) 2) (= (zo-dirty pl) 0))
           "rt_plan_zero_once_reset zeroes dscratch once before capture")
   (sts! st "cu.is_capturing" 1)
   (sts! st "plan_own_capture" 1)
@@ -1259,7 +1231,7 @@
 ;; Section 5: dirty marking fails closed in capture, re-zeroes on the next warm-up without reallocating, and resets cleanly.
 (def- zo-check-dirty! ((st int) (pl int) (op int) (cell int) (ec int) (eb int)) -> bool (!io !ffi)
   (wb-plan-mark-dirty pl)
-  (check! (and (= (zo-dirty pl) 1) (= (wb-plan-has-dirty pl) 1))
+  (check! (and (= (zo-dirty pl) 1) (wb-plan-has-dirty pl))
           "rt_plan_scratch_mark_dirty marks ZERO_ONCE scratch & O(1) plan flag dirty")
   (sts! st "cu.is_capturing" 1)
   (sts! st "plan_own_capture" 1)
@@ -1273,7 +1245,7 @@
           "dirty ZERO_ONCE re-zeroes on next warm-up without reallocating")
   (zo-free-handle! st cell)
   (sts! st "plan_warmup_dry" 0)
-  (check! (and (= (wb-plan-zero-once-reset st pl) 1) (= (wb-plan-has-dirty pl) 0) (= (zo-memsets) 4))
+  (check! (and (wb-plan-zero-once-reset st pl) (not (wb-plan-has-dirty pl)) (= (zo-memsets) 4))
           "rt_plan_zero_once_reset clears O(1) zero_once_dirty flag")
   t)
 
@@ -1304,7 +1276,7 @@
 ;; Section 7: plan teardown + pool drain releases every device allocation with 0 leaks.
 (def- zo-check-teardown! ((st int) (pl int)) -> bool (!io !ffi)
   (zo-detach-plan! st pl)
-  (check! (= (wb-plan-free-with-cg st pl) 1) "rt_plan_free_with_cg releases ZERO_ONCE dscratch")
+  (check! (wb-plan-free-with-cg st pl) "rt_plan_free_with_cg releases ZERO_ONCE dscratch")
   (wb-plan-pool-trim st 0)
   (check! (and (= (gi "g_c6a_zo_frees") (zo-allocs)) (= (stf st "active_handles") 0))
           "ZERO_ONCE teardown frees all device allocations with 0 leaks and active_handles=0")
@@ -1332,7 +1304,7 @@
     (sts! st "cu.cuMemAlloc_v2" (hook "zo_mem_alloc"))
     (sts! st "cu.cuMemFree_v2" (hook "zo_mem_free"))
     (sts! st "cu.cuMemsetD8Async" (hook "zo_memset_d8"))
-    (sts! st "cu.cuStreamSynchronize" (hook "zo_stream_sync"))
+    (sts! st "cu.cuStreamSynchronize" (hook "ok"))
     (sts! st "handle_seed" 1)
     (ffi-write-u64 (gaddr "g_c6a_zo_next_ptr") 0 536870912)
     (zo-check-parser! st eb ec)
@@ -1373,20 +1345,21 @@
       (let ((q (bf16-acquire! wst 100 own2 0)))
         (check! (and (not (= q 0)) (= (ffi-read-u8 own2 0) 1) (not (u64= q p)))
                 "bf16 ws: a busy workspace hands a nested caller a private buffer")
-        (wb-bf16-ws-release wst q (ffi-read-u8 own2 0)))
-      (wb-bf16-ws-release wst p (ffi-read-u8 own 0))
+        (wb-bf16-ws-release wst q t))
+      (wb-bf16-ws-release wst p nil)
       (check! (= (bf16-busy wst) 0) "bf16 ws: release clears the busy flag")
       (let ((r (bf16-acquire! wst 4000 own 1)))
         (check! (and (u64= r p) (= (ffi-read-u8 own 0) 0))
                 "bf16 ws: a smaller request reuses the retained session buffer")
-        (wb-bf16-ws-release wst r (ffi-read-u8 own 0))))
+        (wb-bf16-ws-release wst r nil)))
     (wb-bf16-ws-free wst)
     (check! (and (= (stf wst "bf16_ws") 0) (= (stf wst "bf16_ws_cap") 0)) "bf16 ws: free drops the session buffer")
     (c-free own2) (c-free own) (c-free wst)
     t))
 
 ;; Entrypoint: runs the 4 retired cuBLASLt / plan-allocator / workspace selftest families in Pure Alien.
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (open-table!)
   (test-lt-graph-workspace-lease-reclaim!)
   (test-pr1-runtime-invariants!)
   (test-alloc-zero-once!)

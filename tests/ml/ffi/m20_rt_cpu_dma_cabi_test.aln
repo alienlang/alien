@@ -6,12 +6,13 @@
 ;;;   3. st_dma_cp_failed_prepare_and_teardown
 ;;;   4. st_hostred_numa_and_pool
 ;;;   5. st_dma_ar_and_cp_hardening
-;;; All fixtures, loops, and oracles live here; the C whitebox shim only exposes a name table
-;;; (offsets, sizes, constants, globals, hooks) plus thin forwarders over static internals.
+;;; All fixtures, loops, and oracles live here. The suite calls the runtime's private functions directly, under the wb_ names that
+;;; ml_rt_whitebox.aln gives them, reaches private state by name (whitebox_kit.aln), and installs the fake driver calls of m20_hooks.als.
 
 (import str :as s)
-(import ml_ffi_effect_helpers :only (cs rd))
+(import ml_ffi_effect_helpers :only (cs))
 (import ml_ffi_pure_helpers :only (to-i32 toks-bytes umax))
+(import whitebox_kit :only (open-table! k szof gaddr cfn fget fset! faddr wrong-fact owner-get owner-set! host-sym))
 
 ;; Suite tag used in fail-closed assertion messages.
 (def- suite-tag () -> str "m20_rt_cpu_dma")
@@ -22,10 +23,6 @@
 (extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
 (extern-c c-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
 (extern-c c-getpid "getpid" () -> i32)
-
-;; Whitebox bridge: sorted name -> value table (struct offsets, field sizes, sizeofs, constants,
-;; global addresses, hook function pointers); UINT64_MAX means "name not registered".
-(extern-c wb-k "c6a_k" ((nm c-str)) -> u64)
 
 ;; Fail-closed assertion helper.
 (def- check! ((ok bool) (msg str)) -> bool !io
@@ -40,37 +37,8 @@
     (check! (not (= p 0)) (cat "calloc " what))
     p))
 
-;; Looks up one bridge table entry, failing closed when the name is not registered.
-(def- k ((nm str)) -> i64 (!io !ffi)
-  (let ((v (wb-k nm)))
-    (if (and (not (u64= v (umax))) (fixnump v))
-      v
-      (progn (check! nil (cat "bridge table entry missing or oversized: " nm)) 0))))
-
-;; Returns sizeof(ty) for a registered C type or expression.
-(def- szof ((ty str)) -> i64 (!io !ffi) (k (cat "sizeof(" ty ")")))
-
-;; Returns the address of a registered C global.
-(def- gaddr ((nm str)) -> i64 (!io !ffi) (k (cat "&" nm)))
-
-;; Returns the address of a registered C hook function.
-(def- hook ((nm str)) -> i64 (!io !ffi) (k (cat "fn:c6a_" nm)))
-
-;; Writes a w-byte integer at p + off; negative values wrap two's complement.
-(def- wr! ((p int) (off i64) (w i64) (v int)) -> any !ffi
-  (cond ((= w 1) (ffi-write-u8 p off v))
-        ((= w 2) (ffi-write-u16 p off v))
-        ((= w 4) (ffi-write-i32 p off (to-i32 (if (< v 0) (+ v 4294967296) v))))
-        (t (ffi-write-u64 p off (if (< v 0) (+ v 18446744073709551616) v)))))
-
-;; Reads one scalar C field (width taken from the bridge table) as an unsigned integer.
-(def- fget ((p int) (fld str)) -> int (!io !ffi) (rd p (k fld) (k (cat fld "#"))))
-
-;; Writes one scalar C field (width taken from the bridge table).
-(def- fset! ((p int) (fld str) (v int)) -> any (!io !ffi) (wr! p (k fld) (k (cat fld "#")) v))
-
-;; Returns the address of field fld inside the object at p.
-(def- faddr ((p int) (fld str)) -> int (!io !ffi) (+ p (k fld)))
+;; Returns the address of a fake driver call.
+(def- hook ((nm str)) -> int (!io !ffi) (cfn (cat "c6a_" nm)))
 
 ;; Returns the address of element i (of C type ty) of array field fld inside the object at p.
 (def- felem ((p int) (fld str) (ty str) (i i64)) -> int (!io !ffi) (+ p (k fld) (* i (szof ty))))
@@ -97,39 +65,50 @@
 (extern-c c-unsetenv "unsetenv" ((nm c-str)) -> i32)
 (extern-c c-usleep "usleep" ((us u32)) -> i32)
 
-;; Whitebox bridge forwarders over static ext/ml DMA and host-reduce internals.
-(extern-c wb-owner-get "c6a_owner_get" () -> c-ptr)
-(extern-c wb-owner-set "c6a_owner_set" ((p c-ptr)) -> void)
-(extern-c wb-make-handle "c6a_make_handle" ((idx i32) (gen u32)) -> u64)
-(extern-c wb-dma-dispatch "c6a_dma_dispatch"
+;; Private DMA and host-reduce functions of the runtime.
+(extern-c wb-make-handle "wb_rt_make_handle" ((idx i32) (gen u64)) -> u64)
+(extern-c wb-dma-dispatch "wb_rt_dma_try_dispatch"
           ((st c-ptr) (verb c-str) (toks c-ptr) (n i32) (pay c-ptr) (pcap u64) (code c-ptr) (err c-ptr) (ecap u64)) -> i32)
-(extern-c wb-rl-rec-toks "c6a_rl_rec_toks"
-          ((st c-ptr) (cx c-ptr) (args c-ptr) (na i32) (code c-ptr) (err c-ptr) (ecap u64)) -> i32)
-(extern-c wb-dma-cp-prepare "c6a_dma_cp_prepare"
-          ((st c-ptr) (pg i32) (kv u64) (dkv u64) (ready c-ptr) (code c-ptr) (err c-ptr) (ecap u64)) -> i32)
-(extern-c wb-dma-cp-free "c6a_dma_cp_free" ((st c-ptr) (c c-ptr) (rel i32)) -> void)
-(extern-c wb-dma-free "c6a_dma_free" ((st c-ptr) (c c-ptr)) -> void)
-(extern-c wb-dma-ensure-chan "c6a_dma_ensure_chan"
-          ((st c-ptr) (pg c-ptr) (out c-ptr) (code c-ptr) (err c-ptr) (ecap u64)) -> i32)
-(extern-c wb-shm-name-ok "c6a_shm_name_ok" ((nm c-str) (pfx c-str)) -> i32)
-(extern-c wb-shm-create "c6a_shm_create_sized" ((nm c-str) (bytes u64) (pre u64) (linked c-ptr)) -> i32)
-(extern-c wb-shm-open-verified "c6a_shm_open_verified" ((nm c-str) (pfx c-str) (bytes u64)) -> i32)
-(extern-c wb-dma-pool-init "c6a_dma_pool_init" ((pool c-ptr) (node i32)) -> void)
-(extern-c wb-dma-pool-destroy "c6a_dma_pool_destroy" ((pool c-ptr)) -> void)
-(extern-c wb-dma-pool-reduce "c6a_dma_pool_reduce"
-          ((pool c-ptr) (srcs c-ptr) (w i32) (dst c-ptr) (n u64) (bf i32) (scale u32)) -> void)
-(extern-c wb-hr-avail "c6a_hr_avail" () -> i64)
-(extern-c wb-hr-numa-place "c6a_hr_numa_place" ((p c-ptr) (len u64) (node i32)) -> void)
-(extern-c wb-hr-pool-start "c6a_hr_pool_start" ((w i32) (avail i64)) -> void)
-(extern-c wb-hr-pool-destroy "c6a_hr_pool_destroy" () -> void)
-(extern-c wb-hr-cleanup-all "c6a_hr_cleanup_all" () -> void)
-(extern-c wb-hr-par-reduce "c6a_hr_par_reduce"
-          ((chan c-ptr) (j u64) (bf i32) (scale u32) (e0 u64) (e1 u64)) -> void)
-(extern-c wb-hr-slot-off "c6a_hr_slot_off" ((chan c-ptr) (r i32) (j u64)) -> u64)
-(extern-c wb-hr-out-off "c6a_hr_out_off" ((chan c-ptr) (j u64)) -> u64)
-(extern-c wb-hr-f2bf "c6a_hr_f2bf" ((bits u32)) -> u32)
-(extern-c wb-getaff "c6a_getaff" ((buf c-ptr) (sz u64)) -> i32)
-(extern-c wb-setaff "c6a_setaff" ((buf c-ptr) (sz u64)) -> i32)
+(extern-c wb-rl-op "wb_rt_rl_op" ((st c-ptr) (verb c-str) (toks c-ptr) (n i32) (code c-ptr) (err c-ptr) (ecap u64)) -> i32)
+(extern-c wb-dma-cp-prepare "wb_rt_dma_cp_prepare"
+          ((st c-ptr) (pg i32) (kv u64) (dkv u64) (ready c-ptr) (code c-ptr) (err c-ptr) (ecap u64)) -> bool)
+(extern-c wb-dma-cp-free "wb_rt_dma_cp_free" ((st c-ptr) (c c-ptr) (rel bool)) -> bool)
+(extern-c wb-dma-free "wb_rt_dma_free" ((st c-ptr) (c c-ptr)) -> bool)
+(extern-c wb-dma-ensure-chan "wb_rt_dma_ensure_chan"
+          ((st c-ptr) (pg c-ptr) (out c-ptr) (code c-ptr) (err c-ptr) (ecap u64)) -> bool)
+(extern-c wb-shm-name-ok "wb_rt_dma_shm_name_ok" ((nm c-str) (pfx c-str)) -> bool)
+(extern-c wb-shm-create-sized "wb_rt_dist_shm_create_sized" ((nm c-str) (bytes u64) (pre u64) (linked c-ptr) (map c-ptr)) -> bool)
+(extern-c wb-shm-open-sized "wb_rt_dist_shm_open_verified" ((nm c-str) (bytes u64) (flags i32)) -> i32)
+(extern-c wb-dma-pool-init "wb_rt_dma_pool_init" ((pool c-ptr) (node i32)) -> void)
+(extern-c wb-dma-pool-destroy "wb_rt_dma_pool_destroy" ((pool c-ptr)) -> void)
+(extern-c wb-dma-pool-reduce "wb_rt_dma_pool_reduce"
+          ((pool c-ptr) (srcs c-ptr) (w i32) (dst c-ptr) (n u64) (bf bool) (scale f32)) -> void)
+(extern-c wb-hr-avail "wb_rt_hr_capture_avail_cpus" () -> i64)
+(extern-c wb-hr-numa-place "wb_rt_hr_numa_place" ((p c-ptr) (len u64) (node i32)) -> void)
+(extern-c wb-hr-pool-start "wb_rt_hr_pool_start" ((w i32) (avail i64)) -> void)
+(extern-c wb-hr-pool-destroy "wb_rt_hr_pool_destroy" () -> void)
+(extern-c wb-hr-cleanup-all "wb_rt_hr_cleanup_all" ((st c-ptr)) -> void)
+(extern-c wb-hr-par-reduce "wb_rt_hr_par_reduce" ((chan c-ptr) (j u64) (bf bool) (scale f32) (e0 u64) (e1 u64)) -> void)
+(extern-c wb-hr-slot-off "wb_rt_hr_slot_off" ((chan c-ptr) (r i32) (j u64)) -> u64)
+(extern-c wb-hr-out-off "wb_rt_hr_out_off" ((chan c-ptr) (j u64)) -> u64)
+(extern-c wb-hr-f2bf-raw "wb_rt_hr_f2bf" ((x f32)) -> u32)
+
+;; rt_hr_f2bf of the f32 with these bits. It returns a uint16_t, whose upper register bits are undefined.
+(def- wb-hr-f2bf ((bits int)) -> int !ffi (u64-and (wb-hr-f2bf-raw (f32-bits->f64 bits)) 65535))
+
+;; Creates shared memory of a well-formed DMA name; true when it exists with the requested size.
+(def- wb-shm-create ((nm str) (bytes int) (pre int) (linked int)) -> bool !ffi
+  (and (wb-shm-name-ok nm "/alien-") (wb-shm-create-sized nm bytes pre linked 0)))
+
+;; Opens shared memory whose name has prefix pfx and whose size, mode and owner check out; -1 otherwise.
+(def- wb-shm-open-verified ((nm str) (pfx str) (bytes int)) -> i64 !ffi
+  (if (wb-shm-name-ok nm pfx) (wb-shm-open-sized nm bytes 0) -1))
+
+;; Calls sched_getaffinity or sched_setaffinity (nm) for this thread; -1 on a host without it.
+(def- affinity-call ((nm str) (buf int) (sz i64)) -> i64 (!io !ffi)
+  (let ((f (host-sym nm))) (if (= f 0) -1 (call-c-fn (c-fn (i32 u64 c-ptr) -> i32) f 0 sz buf))))
+(def- wb-getaff ((buf int) (sz i64)) -> i64 (!io !ffi) (affinity-call "sched_getaffinity" buf sz))
+(def- wb-setaff ((buf int) (sz i64)) -> i64 (!io !ffi) (affinity-call "sched_setaffinity" buf sz))
 
 ;; Fills the char*[] header and packed string area for toks-new.
 (def- toks-fill! ((arr int) (sp int) (i i64) (ts (list str))) -> any !ffi
@@ -156,9 +135,9 @@
 ;; Returns the error message string written by the last dispatch.
 (def- dctx-err ((c int)) -> str !ffi (cs (+ c 128) 256))
 
-;; Clears code and err, then runs rt_dma_try_dispatch for verb with the given token list.
+;; Fills code and err with 0x5a, so that a message must bring its own terminator, then runs rt_dma_try_dispatch for verb with the given token list.
 (def- dma-try! ((st int) (c int) (verb str) (ts (list str))) -> int (!io !ffi)
-  (c-memset (+ c 64) 0 320)
+  (c-memset (+ c 64) 90 320)
   (let* ((arr (toks-new ts))
          (rc (wb-dma-dispatch st verb arr (length ts) c 64 (+ c 64) (+ c 128) 256)))
     (c-free arr)
@@ -190,12 +169,6 @@
   (c-memcpy (gaddr g) buf (szof g))
   (c-free buf))
 
-;; Reads this thread's g_rt_reg_owner (the creating in-process context).
-(def- owner-get () -> int !ffi (wb-owner-get))
-
-;; Writes this thread's g_rt_reg_owner.
-(def- owner-set! ((p int)) -> any !ffi (wb-owner-set p))
-
 ;; Reads g_dist_close_gen[0].
 (def- close-gen0 () -> int (!io !ffi) (ffi-read-u64 (gaddr "g_dist_close_gen") 0))
 
@@ -213,15 +186,21 @@
   (fset! pg "RtDistGroup.rank" 0)
   (fset! pg "RtDistGroup.nccl_comm" 1))
 
-;; Runs RL_RECORD_TOKS (op 11) with b_gen = INT32_MAX and the given hb string; clears the code/err buffers first and returns the rc.
+;; Runs RL_RECORD_TOKS (op 11) with b_gen = INT32_MAX and the given hb string; fills the code/err buffers with 0x5a first and returns the rc.
 (def- rl-rec-toks-run! ((st int) (cx int) (dc int) (hb str)) -> int (!io !ffi)
   (let* ((args (list (str (wb-make-handle 3 1)) (str (wb-make-handle 4 1))
                      (str (wb-make-handle 5 1)) (str (wb-make-handle 6 1))
                      "0" "2147483647" hb "1"))
-         (arr (toks-new args)))
-    (c-memset (+ dc 64) 0 320)
-    (let ((rc (wb-rl-rec-toks st cx arr 8 (+ dc 64) (+ dc 128) 256)))
-      (c-free arr)
+         (toks (toks-new args))
+         (line (alloc! 11 8 "RL token line")) ; the operands follow the three tokens that rt_rl_op does not read
+         (ctx (fget st "RtState.cu.rl_ctx")))
+    (c-memcpy (+ line 24) toks 64)
+    (c-memset (+ dc 64) 90 320)
+    (fset! st "RtState.cu.rl_ctx" cx)
+    (let ((rc (wb-rl-op st "RL_RECORD_TOKS" line 11 (+ dc 64) (+ dc 128) 256)))
+      (fset! st "RtState.cu.rl_ctx" ctx)
+      (c-free line)
+      (c-free toks)
       rc)))
 
 ;; Checks RL_RECORD_TOKS hb bound: hb = INT32_MAX - 64 (2147483583) is accepted (rc 1), hb = INT32_MAX - 63 (2147483584) and
@@ -256,8 +235,8 @@
     (fset! st "RtState.is_cuda" 1)
     (fset! st "RtState.cu.loaded" 1)
     (fset! st "RtState.cu.is_mock" 0)
-    (fset! st "RtState.cu.cuStreamSynchronize" (hook "cp_sync"))
-    (fset! st "RtState.cu.cuLaunchKernel" (hook "noop_launch"))
+    (fset! st "RtState.cu.cuStreamSynchronize" (hook "ok"))
+    (fset! st "RtState.cu.cuLaunchKernel" (hook "ok"))
     (write-cstr! (faddr st "RtState.sm_arch") "sm_80")
     (owner-set! st)
     (init-slot! st 1 "DT_F32" 16 64 65536)
@@ -337,9 +316,10 @@
     (fset! st "RtState.cu.loaded" 1)
     (fset! st "RtState.cu.cuMemcpyHtoDAsync_v2" (hook "cp_h2d"))
     (fset! st "RtState.cu.cuMemcpyDtoHAsync_v2" (hook "cp_d2h"))
-    (fset! st "RtState.cu.cuStreamSynchronize" (hook "cp_sync"))
+    (fset! st "RtState.cu.cuStreamSynchronize" (hook "ok"))
     (ffi-write-u64 (gaddr "g_c6a_cp_lo") 0 dev)
     (ffi-write-u64 (gaddr "g_c6a_cp_hi") 0 (+ dev 65536))
+    (ffi-write-u64 (gaddr "g_c6a_rank_offset") 0 (k "RtDmaRec.rank"))
     (ffi-write-u64 fx 0 st)
     (ffi-write-u64 fx 8 dev)
     (ffi-write-u64 fx 16 ctl)
@@ -352,7 +332,7 @@
     (fset! nccl "g_nccl.loaded" 1)
     (fset! nccl "g_nccl.ncclAllGather" (hook "cp_allgather"))
     (fset! osg "g_osg.cuMemHostRegister" (hook "cp_reg"))
-    (fset! osg "g_osg.cuMemHostUnregister" (hook "cp_unreg"))
+    (fset! osg "g_osg.cuMemHostUnregister" (hook "ok"))
     (cp-setup-channel! st ctl dev)
     fx))
 
@@ -370,9 +350,9 @@
 
 ;; Runs SHM_CP_PREPARE(bytes, bytes) on g_dma[0]; returns rt_dma_cp_prepare's result (ready lands in rdy).
 (def- cp-prepare! ((fx int) (bytes int) (dc int) (rdy int)) -> bool (!io !ffi)
-  (ffi-write-i32 rdy 0 0)
-  (c-memset (+ dc 64) 0 320)
-  (= (wb-dma-cp-prepare (fx-ref fx 0) 0 bytes bytes rdy (+ dc 64) (+ dc 128) 256) 1))
+  (ffi-write-i32 rdy 0 -1)
+  (c-memset (+ dc 64) 90 320)
+  (wb-dma-cp-prepare (fx-ref fx 0) 0 bytes bytes rdy (+ dc 64) (+ dc 128) 256))
 
 ;; Returns true iff the three CP wait semaphores in ctl hold the given values.
 (def- cp-waits-are? ((ctl int) (rdy0 int) (dn00 int) (dn10 int)) -> bool (!io !ffi)
@@ -399,7 +379,7 @@
       (let ((ok2 (and (cp-prepare! fx 65536 dc rdy) (= (ffi-read-i32 rdy 0) 1))))
         (check! (and ok1 ok2 (cp-waits-are? ctl 3 2 3) (= (fget c "RtDmaChan.cp_fault") 0))
                 "SHM_CP_PREPARE re-prepare keeps the CP wait semaphores armed")))
-    (wb-dma-cp-free st c 1)
+    (wb-dma-cp-free st c t)
     (check! (and (u64= (ffi-read-u64 ctl (k "RtDmaCtl.cp_dkv_rdy")) (umax-half))
                  (u64= (ffi-read-u64 ctl (+ (k "RtDmaCtl.cp_dkv_dn") 64)) (umax-half)))
             "CP teardown releases the CP wait semaphores")
@@ -478,7 +458,7 @@
              (ok3 (and (cp-prepare! fx 65536 dc rdy) (= (ffi-read-i32 rdy 0) 1))))
         (check! (and ok1 ok2 armed ok3 (cp-waits-are? ctl 3 2 3) (= (fget c "RtDmaChan.cp_fault") 0))
                 "SHM_CP_PREPARE verification-failure exit and its retry keep the CP wait semaphores armed")))
-    (wb-dma-cp-free st c 0)
+    (wb-dma-cp-free st c nil)
     (check-teardown-releases! fx)
     (c-free rdy)
     (c-free dc)
@@ -537,7 +517,7 @@
 
 ;; Checks rt_hr_numa_place preserves a tighter caller taskset mask instead of widening it (Linux only).
 (def- hr-check-affinity! () -> bool (!io !ffi)
-  (let* ((sz (k "sizeof(cpu_set_t)"))
+  (let* ((sz 128)
          (orig (alloc! 1 sz "orig cpu_set"))
          (pin (alloc! 1 sz "pin cpu_set"))
          (after (alloc! 1 sz "after cpu_set")))
@@ -619,18 +599,17 @@
   (let* ((map-bytes (+ (k "RT_HR_CTL") (* (+ w 1) (k "RT_HR_DEPTH") (k "RT_HR_MAX_CHUNK"))))
          (buf (alloc! 1 map-bytes "hostred map"))
          (chan (alloc! 1 (szof "RtHrChan") "RtHrChan"))
-         (scale-f (f32r (f64/ 1.0 (f64 w))))
-         (scale-bits (f64->f32-bits scale-f)))
+         (scale-f (f32r (f64/ 1.0 (f64 w)))))
     (fset! chan "RtHrChan.W" w)
     (fset! chan "RtHrChan.map" buf)
     (let ((srcs0 (hr-slot-addrs chan buf w 0 0))
           (srcs1 (hr-slot-addrs chan buf w 0 1)))
       (hr-fill-all! srcs0 0 t n)
-      (wb-hr-par-reduce chan 0 1 scale-bits 0 n)
+      (wb-hr-par-reduce chan 0 t scale-f 0 n)
       (check! (hr-check-bf16-loop (+ buf (wb-hr-out-off chan 0)) srcs0 scale-f 0 n)
               "rt_hr_par_reduce BF16 mean bit-exact across non-power-of-2 W=3,5,7 (including sleeping wakeup)")
       (hr-fill-all! srcs1 0 nil n)
-      (wb-hr-par-reduce chan 1 0 (f64->f32-bits 1.0) 0 n)
+      (wb-hr-par-reduce chan 1 nil 1.0 0 n)
       (check! (hr-check-f32-loop (+ buf (wb-hr-out-off chan 1)) srcs1 0 n)
               "rt_hr_par_reduce F32 sum bit-exact across non-power-of-2 W=3,5,7"))
     (c-free chan)
@@ -671,7 +650,7 @@
     (check! (hrp-is? 1 2) "rt_hr_pool_start starts 2 joinable helpers")
     (c-usleep 6000)
     (hr-check-widths! (list 3 5 7))
-    (wb-hr-cleanup-all)
+    (wb-hr-cleanup-all 0)
     (check! (hrp-is? 0 0) "rt_hr_cleanup_all joins hostred pool cleanly")
     (hr-restore-env! had saved)
     t))
@@ -718,7 +697,7 @@
          (ptrs (alloc! (k "RT_DMA_MAX_W") 8 "pool ptr array"))
          (dst (alloc! (if (fx> n 0) n 1) 2 "pool dst")))
     (ptrs-fill! ptrs 0 srcs)
-    (wb-dma-pool-reduce pool ptrs w dst n 1 (f64->f32-bits 1.0))
+    (wb-dma-pool-reduce pool ptrs w dst n t 1.0)
     (check! (pool-check-loop dst srcs 0 n) "rt_dma_pool_reduce BF16 sum exact for W=3,5,7 and n=0,7,24576")
     (free-all! srcs)
     (c-free ptrs)
@@ -779,9 +758,9 @@
   (let ((pg (gaddr "g_dist_groups[0]"))
         (out (alloc! 1 8 "ensure_chan out")))
     (ffi-write-u64 out 0 1)
-    (c-memset (+ dc 64) 0 320)
+    (c-memset (+ dc 64) 90 320)
     (let ((ok (wb-dma-ensure-chan st pg out (+ dc 64) (+ dc 128) 256)))
-      (check! (and (= ok 0) (equal (dctx-code dc) "ERR_INVALID_ARG") (s/contains (dctx-err dc) "another session"))
+      (check! (and (not ok) (equal (dctx-code dc) "ERR_INVALID_ARG") (s/contains (dctx-err dc) "another session"))
               "rt_dma_ensure_chan rejects foreign session channel"))
     (c-free out)
     t))
@@ -820,13 +799,13 @@
 
 ;; Checks rt_dma_shm_name_ok accepts well-formed names and rejects wrong prefix, dot-dot, slash, foreign, and relative names.
 (def- hard-check-shm-names! () -> bool (!io !ffi)
-  (check! (= (wb-shm-name-ok "/alien-dma-1-0-1-1" "/alien-dma-") 1) "valid dma shm name")
-  (check! (= (wb-shm-name-ok "/alien-cp-1-0-1-1" "/alien-cp-") 1) "valid cp shm name")
-  (check! (= (wb-shm-name-ok "/alien-cp-1-0-1-1" "/alien-dma-") 0) "reject wrong shm prefix")
-  (check! (= (wb-shm-name-ok "/alien-dma-.." "/alien-dma-") 0) "reject dot-dot in shm name")
-  (check! (= (wb-shm-name-ok "/alien-dma-1/sub" "/alien-dma-") 0) "reject slash in shm name")
-  (check! (= (wb-shm-name-ok "/other" "/alien-dma-") 0) "reject foreign shm prefix")
-  (check! (= (wb-shm-name-ok "alien-dma-1" "/alien-dma-") 0) "reject missing leading slash")
+  (check! (wb-shm-name-ok "/alien-dma-1-0-1-1" "/alien-dma-") "valid dma shm name")
+  (check! (wb-shm-name-ok "/alien-cp-1-0-1-1" "/alien-cp-") "valid cp shm name")
+  (check! (not (wb-shm-name-ok "/alien-cp-1-0-1-1" "/alien-dma-")) "reject wrong shm prefix")
+  (check! (not (wb-shm-name-ok "/alien-dma-.." "/alien-dma-")) "reject dot-dot in shm name")
+  (check! (not (wb-shm-name-ok "/alien-dma-1/sub" "/alien-dma-")) "reject slash in shm name")
+  (check! (not (wb-shm-name-ok "/other" "/alien-dma-")) "reject foreign shm prefix")
+  (check! (not (wb-shm-name-ok "alien-dma-1" "/alien-dma-")) "reject missing leading slash")
   t)
 
 ;; Checks create-sized + verified-open accept exact size/mode/uid and reject wrong size, wrong prefix, symlink, and mode 0644.
@@ -837,7 +816,7 @@
          (dev-tgt (cat "/dev/shm" shm-ok))
          (dev-sym (cat "/dev/shm" shm-sym))
          (linked (alloc! 1 8 "shm linked cell")))
-    (check! (and (= (wb-shm-create shm-ok 4096 4096 linked) 1) (= (ffi-read-u8 linked 0) 1)) "create verified shm")
+    (check! (and (wb-shm-create shm-ok 4096 4096 linked) (= (ffi-read-u8 linked 0) 1)) "create verified shm")
     (let ((vfd (wb-shm-open-verified shm-ok "/alien-dma-" 4096)))
       (check! (>= vfd 0) "open verified shm accepts exact size/mode/uid")
       (if (>= vfd 0) (c-close vfd) nil))
@@ -870,7 +849,7 @@
          (prev-owner (owner-get)))
     (fset! st "RtState.is_cuda" 1)
     (fset! st "RtState.cu.loaded" 1)
-    (fset! st "RtState.cu.cuStreamSynchronize" (hook "cp_sync"))
+    (fset! st "RtState.cu.cuStreamSynchronize" (hook "ok"))
     (write-cstr! (faddr st "RtState.sm_arch") "sm_80")
     (owner-set! st)
     (hard-setup! st)
@@ -892,8 +871,17 @@
     (c-free dc)
     t))
 
+;; C constants and layouts that the m20 suites write as numbers.
+(def- runtime-abi () -> (list (pair str int)) (!io !ffi)
+  (list (cons "RT_FFI_F32" (k "DT_F32"))
+        (cons "RtDlPtrArg.dev_ptr" 0) (cons "RtDlPtrArg.numel" 8) (cons "RtDlPtrArg.dtype" 16) (cons "RtDlPtrArg.flags" 20)
+        (cons "RtDmaCtl.cp_dkv_dn[0]#" 64) (cons "CUDA_ERROR_UNKNOWN" 999) (cons "RT_CUDA_ERROR_OUT_OF_MEMORY" 2) (cons "RT_CGN_EMPTY" 5)))
+
 ;; Entrypoint: runs the 5 retired DMA / host-reduce selftest families in Pure Alien.
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (open-table!)
+  (let ((wrong (wrong-fact (runtime-abi))))
+    (check! (equal wrong "") (cat "C ABI: " wrong)))
   (test-dma-rl-guards!)
   (test-dma-cp-reprepare-keeps-waits!)
   (test-dma-cp-failed-prepare-and-teardown!)

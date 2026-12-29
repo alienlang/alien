@@ -14,9 +14,11 @@
 ;; Everything a lookup reads: symbols of the executable, DWARF index, macros, and whether the DWARF has final addresses.
 (struct Src (syms (map str d/Mark)) (dw d/Dwarf) (macros (map str str)) (linked bool))
 
-;; Constants that a host may lack, with the value a suite reads as "not available here".
+;; Constants that a host or its CPU may lack, with the value a suite reads as "not available here".
 (def- optional ((k str)) -> (? int)
-  (cond ((or (equal k "SYS_rt_tgsigqueueinfo") (equal k "SYS_gettid")) 0) ((equal k "BUS_MCEERR_AO") 5) (t nil)))
+  (cond ((member k (list "SYS_rt_tgsigqueueinfo" "SYS_gettid" "__AVX512VNNI__" "__AVX512BW__" "__AVX512F__")) 0)
+        ((equal k "BUS_MCEERR_AO") 5)
+        (t nil)))
 
 ;; Text between a prefix of a and a suffix of z bytes.
 (def- inner ((k str) (a i64) (z i64)) -> str (sub k a (fx- (len k) z)))
@@ -76,6 +78,8 @@
     (want "sizeof(CUdeviceptr)" (size x "CUdeviceptr") 8)
     (want "sizeof(RtDlPtrArg)" (size x "RtDlPtrArg") 24)
     (want "RT_FFI_OK" (const "RT_FFI_OK") 0)
+    (want "RT_FFI_E_INVAL" (const "RT_FFI_E_INVAL") -1) ; a table entry cannot hold -1
+    (want "RT_FFI_E_OOM" (const "RT_FFI_E_OOM") -6)
     (want "RT_FFI_E_POISONED" (const "RT_FFI_E_POISONED") -10)
     (want "RT_FFI_E_UNSUPPORTED" (const "RT_FFI_E_UNSUPPORTED") -9)))
 

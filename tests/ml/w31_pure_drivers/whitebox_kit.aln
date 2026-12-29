@@ -1,0 +1,95 @@
+;;; tests/ml/w31_pure_drivers/whitebox_kit.aln
+;;; Access to the private state of the C runtime under test, by C name, for the m19 and m20 whitebox suites. Names resolve through
+;;; the bridge table that ml_rt_whitebox.aln writes for each suite; a missing one ends the process (bridge_access.aln).
+
+(module whitebox_kit
+  (import str :as s)
+  (import bridge_access :as ba)
+  (export open-table! k szof gaddr cfn rd wr! fget fgets fset! faddr wrong-fact owner-get owner-set! host-sym errno heap-bytes)
+
+  (extern-c x-getenv "getenv" ((nm c-str)) -> c-ptr)
+  (extern-c x-dlsym "dlsym" ((h c-ptr) (nm c-str)) -> c-ptr)
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+  (extern-c x-setvbuf "setvbuf" ((f c-ptr) (buf c-ptr) (mode i32) (n u64)) -> i32) ; mode 0 is _IOFBF everywhere
+  (extern-c x-fflush "fflush" ((f c-ptr)) -> i32)
+
+  ;; Loads the table that the runner names in WB_BRIDGE. It must run before the first lookup.
+  (def open-table! () -> any (!io !ffi !fs-ro)
+    (let* ((p (x-getenv "WB_BRIDGE")) (path (if (= p 0) "" (or (ffi-read-cstr p 4096) ""))))
+      (if (> (ba/bridge-load! path) 0) nil (error (cat "empty bridge table: " path)))))
+
+  ;; A constant, field offset or size.
+  (def k ((nm str)) -> i64 (!io !ffi) (ba/k-small nm))
+  ;; sizeof(ty) of a C type or variable.
+  (def szof ((ty str)) -> i64 (!io !ffi) (k (cat "sizeof(" ty ")")))
+  ;; Address of global nm; "g_x[0]" names the first element of an array.
+  (def gaddr ((nm str)) -> int (!io !ffi) (ba/addr (if (s/ends-with nm "[0]") (sub nm 0 (fx- (len nm) 3)) nm)))
+  ;; Address of C function or hook nm.
+  (def cfn ((nm str)) -> int (!io !ffi) (ba/k (cat "fn:" nm)))
+
+  ;; Reads w unsigned bytes at p + off, and writes the low w bytes of v there.
+  (def rd ((p int) (off i64) (w i64)) -> int !ffi (ba/rd (+ p off) w))
+  (def wr! ((p int) (off i64) (w i64) (v int)) -> any !ffi (ba/wr! (+ p off) w v))
+
+  ;; Reads field "Type.path" of the object at p as an unsigned value, or as a signed one.
+  (def fget ((p int) (fld str)) -> int (!io !ffi) (ba/fld p fld))
+  (def fgets ((p int) (fld str)) -> int (!io !ffi)
+    (let ((v (fget p fld)) (top (u64-shl 1 (- (* 8 (k (cat fld "#"))) 1)))) (if (>= v top) (- v (* 2 top)) v)))
+  ;; Writes field "Type.path" of the object at p.
+  (def fset! ((p int) (fld str) (v int)) -> any (!io !ffi) (ba/fld! p fld v))
+  ;; Address of field "Type.path" of the object at p.
+  (def faddr ((p int) (fld str)) -> int (!io !ffi) (+ p (k fld)))
+
+  ;; The first (name . value) of facts that this build of the runtime contradicts, or "".
+  (def wrong-fact ((facts (list (pair str int)))) -> str (!io !ffi)
+    (if (null facts) ""
+      (let* ((v (cdr (car facts))) (got (ba/k (car (car facts)))))
+        (if (= got (if (< v 0) (+ v 18446744073709551616) v)) (wrong-fact (cdr facts)) (cat (car (car facts)) " is " (str got) ", not " (str v))))))
+
+  ;; This thread's g_rt_reg_owner, the in-process context that creates objects.
+  (def owner-get () -> int (!io !ffi) (ffi-read-ptr (ba/tls-addr "g_rt_reg_owner") 0))
+  (def owner-set! ((p int)) -> any (!io !ffi) (ffi-write-ptr (ba/tls-addr "g_rt_reg_owner") 0 p))
+
+  ;; Address of nm in any image of this process, or 0. RTLD_DEFAULT is -2 on Darwin and 0 elsewhere.
+  (def host-sym ((nm str)) -> int (!io !ffi) (x-dlsym (if (= (k "HOST_DARWIN") 1) 18446744073709551614 0) nm))
+
+  ;; The calling thread's errno.
+  (def errno () -> i64 (!io !ffi)
+    (let* ((gnu (host-sym "__errno_location")) (f (if (= gnu 0) (host-sym "__error") gnu)))
+      (if (= f 0) (error "errno has no known location") (ffi-read-i32 (call-c-fn (c-fn () -> c-ptr) f) 0))))
+
+  ;; Bytes that malloc has handed out, mmap'ed blocks included, from the totals that end the C library's malloc_info report; -1
+  ;; when it has none. Each free chunk outside the fast bins is reported one byte too large, with its flag bit, except for the top
+  ;; chunk of each heap.
+  (def heap-bytes () -> i64 (!io !ffi)
+    (let ((info (host-sym "malloc_info")))
+      (if (= info 0) -1
+        (let* ((w (report-stream)) (f (ffi-read-ptr w 0)) (_z (x-memset (+ w 8) 0 (report-cap)))
+               (rc (call-c-fn (c-fn (i32 c-ptr) -> i32) info 0 f)) (text (or (ffi-read-cstr (+ w 8) (report-cap)) ""))
+               (heaps (last-heap text 0 0 0)) (end (car heaps)))
+          (if (and (= rc 0) (= (x-fflush f) 0)) nil (error "malloc_info"))
+          (fx- (fx+ (total text end "<system type=\"current\"" "size") (total text end "<total type=\"mmap\"" "size"))
+               (fx+ (total text end "<total type=\"fast\"" "size")
+                    (fx- (total text end "<total type=\"rest\"" "size") (fx- (total text end "<total type=\"rest\"" "count") (cdr heaps)))))))))
+  ;; Largest report, in bytes.
+  (def- report-cap () -> i64 1048576)
+  ;; The stream that reports go to, followed by its buffer, from which they are read back; both live until the process ends, so that
+  ;; a reading allocates nothing. Its address is this driver's state block.
+  (def- report-stream () -> int (!io !ffi)
+    (let ((old (ba/state)))
+      (if (not (= old 0)) old
+        (let ((w (x-calloc 1 (fx+ 8 (report-cap)))) (f (x-fopen "/dev/null" "w")))
+          (if (or (= w 0) (= f 0) (not (= (x-setvbuf f (+ w 8) 0 (report-cap)) 0))) (error "no stream for the malloc_info report") nil)
+          (ffi-write-ptr w 0 f)
+          (ba/state! w)
+          w))))
+  ;; Offset after the last </heap> of report x, which is end so far, and the number of heaps, which is n before offset i.
+  (def- last-heap ((x str) (i i64) (end i64) (n i64)) -> (pair i64 i64)
+    (let ((j (string-find x "</heap>" i))) (if (fx< j 0) (cons end n) (last-heap x (fx+ j 7) (fx+ j 7) (fx+ n 1)))))
+  ;; Attribute nm of the first element of x from i that starts with tag.
+  (def- total ((x str) (i i64) (tag str) (nm str)) -> i64
+    (let* ((e (string-find x tag i)) (key (cat " " nm "=\"")) (a (if (fx< e 0) -1 (string-find x key e))) (b (fx+ a (len key)))
+           (z (if (fx< a 0) -1 (string-find x "\"" b))) (v (if (fx< z 0) nil (s/parse-int-strict (sub x b z)))))
+      (if (null v) (error (cat "malloc_info report has no " nm " of " tag)) v))))
