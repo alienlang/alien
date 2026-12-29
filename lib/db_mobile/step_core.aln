@@ -158,24 +158,23 @@
   ;; OP-WRITE (O(1) Staged-Head Lookup, Synced Tombstone Guard, Atomic Sync Staging)
   ;; ---------------------------------------------------------------------------
 
-  ;; Apply one WriteOp to staged SyncReplica (non-acyclic & ret-sroa-opaque: keeps 1 uncloned copy at -O2).
-  (def- apply-one-sync-op ((rep (? sy/SyncReplica)) (op cd/WriteOp) (tid i64) (pt i64)) -> (res/Result (? sy/SyncReplica) i64)
+  ;; Apply one WriteOp to a synced table and return the updated replica and wire status.
+  (def- apply-one-sync-op ((rep (? sy/SyncReplica)) (op cd/WriteOp) (tid i64) (pt i64))
+      -> (values (? sy/SyncReplica) i64)
     (if (null rep)
-      (res/Ok nil)
-      (let ((fp (sy/syncreplica-schema-fp rep)))
-        (cond
-          ((fx< (len fp) 0) (at (vec (res/Ok rep)) 0))
-          ((fx< (len fp) -1) (apply-one-sync-op rep op tid pt))
-          (t (let ((tbl (get-or (sy/syncreplica-tables rep) tid nil)))
-               (if (null tbl)
-                 (res/Ok rep)
-                 (let* ((cell (match (val/mobiletable-sync-gran (sy/synctable-mt tbl)) ((val/SyncCell) t) (_ nil)))
-                        (r1 (match op
-                              ((cd/OpPut _ row) (if cell (sy/sync-local-upsert-cell rep tid row pt) (sy/sync-local-upsert-row rep tid row pt)))
-                              ((cd/OpDel _ pk) (if cell (sy/sync-local-delete-cell rep tid pk pt) (sy/sync-local-delete-row rep tid pk pt))))))
-                   (match r1
-                     ((res/Err se) (res/Err (sc/status-from-sync (sy/sync-err-code se))))
-                     ((res/Ok nr) (res/Ok nr)))))))))))
+      (values nil 0)
+      (let ((tbl (get-or (sy/syncreplica-tables rep) tid nil)))
+        (if (null tbl)
+          (values rep 0)
+          (let* ((cell (match (val/mobiletable-sync-gran (sy/synctable-mt tbl)) ((val/SyncCell) t) (_ nil)))
+                 (r (match op
+                      ((cd/OpPut _ row)
+                       (if cell (sy/sync-local-upsert-cell rep tid row pt) (sy/sync-local-upsert-row rep tid row pt)))
+                      ((cd/OpDel _ pk)
+                       (if cell (sy/sync-local-delete-cell rep tid pk pt) (sy/sync-local-delete-row rep tid pk pt))))))
+            (match r
+              ((res/Err e) (values nil (sc/status-from-sync (sy/sync-err-code e))))
+              ((res/Ok nr) (values nr 0))))))))
 
   ;; Prepend tid onto tids only if not equal to head (deduplicates consecutive identical tids in batches).
   (def- cons-tid-dedup ((tid i64) (tids (list i64))) -> (list i64)
@@ -272,11 +271,11 @@
               (bind (op1 ov1 vc2 d2 cid status) (decode-one-wop eng ov srep item k tid vc dirty)
                 (if (null op1)
                   (vv/vv-vblk-err vc2 d2 cid status "")
-                  (match (apply-one-sync-op srep op1 tid pt)
-                    ((res/Err e) (vv/vv-vblk-err vc2 d2 nil e ""))
-                    ((res/Ok srep1)
-                     (decode-write-ops eng ov1 srep1 xs (fx+ i 1) n pt (cons op1 ops) (cons-tid-dedup tid tids)
-                                       (if (fx= k 3) (cons i pidxs) pidxs) vc2 d2)))))))))))
+                  (bind (srep1 code) (apply-one-sync-op srep op1 tid pt)
+                    (if (fx= code 0)
+                      (decode-write-ops eng ov1 srep1 xs (fx+ i 1) n pt (cons op1 ops) (cons-tid-dedup tid tids)
+                                        (if (fx= k 3) (cons i pidxs) pidxs) vc2 d2)
+                      (vv/vv-vblk-err vc2 d2 nil code "")))))))))))
 
   ;; Record a staged transaction onto CoreState with updated engine, staged-sync-rep, staged-tids, and last-staged-lsn.
   (def- commit-staged-state ((st CoreState) (eng1 en/Engine) (srep1 (? sy/SyncReplica)) (lsn i64)
@@ -682,12 +681,11 @@
                       (rep (? sy/SyncReplica)) (sb i64))
       -> (values (map i64 (ss/StagedWriteInfo (? sy/SyncReplica))) (list i64) (list cd/WriteOp) (list (pair i64 i64))
                  (? sy/SyncReplica) i64)
-    (cond
-      ((null ks) (values m (reverse tids) (reverse ops) (reverse drops) rep sb))
-      ((fx> (car ks) up-to) (drain-staged m (cdr ks) up-to tids ops drops rep sb))
-      (t
-       (let* ((swi (get m (car ks))) (nr (ss/stagedwriteinfo-sync-rep swi)))
-         (drain-staged (del m (car ks)) (cdr ks) up-to (sl/dbm-rev-append (ss/stagedwriteinfo-tids swi) tids)
+    (let ((k (if (null ks) nil (car ks))))
+      (if (or (null k) (fx> k up-to))
+        (values m (reverse tids) (reverse ops) (reverse drops) rep sb)
+        (let* ((swi (get m k)) (nr (ss/stagedwriteinfo-sync-rep swi)))
+          (drain-staged (del m k) (cdr ks) up-to (sl/dbm-rev-append (ss/stagedwriteinfo-tids swi) tids)
                        (sl/dbm-rev-append (ss/stagedwriteinfo-ops swi) ops)
                        (sl/dbm-rev-append (ss/stagedwriteinfo-drop-pks swi) drops) (if (null nr) rep nr)
                        (fx+ sb (ss/stagedwriteinfo-sync-delta-bytes swi)))))))
@@ -734,38 +732,38 @@
 
   ;; Build ADRG register checkpoint segment entry + bytes for OP-MAINTAIN action 1 (shrinks handle-maintain frame).
   (def- build-ckpt-reg-seg ((eng en/Engine) (rep (? sy/SyncReplica)) (cid i64))
-      -> (res/Result (pair (? sg/SegEntry) (pair str str)) i64)
+      -> (values (? sg/SegEntry) str str i64)
     (if (or (null rep) (null (sy/syncreplica-table-ids rep)))
-      (res/Ok (cons nil (cons "" "")))
+      (values nil "" "" 0)
       (match (sp/adrg-encode rep)
-        ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
+        ((res/Err _) (values nil "" "" (sc/STATUS-BAD-REQUEST)))
         ((res/Ok rpay)
          (let* ((dsnap (en/engine-dur-snap eng))
+                (df (en/engine-durable-frontier eng))
                 (rname (sl/dbm-cat3 "seg-" (cd/u60-to-dec cid) "-2.adms"))
                 (rhdr (sg/make-segheader (sg/SEG-KIND-REGISTERS) (en/dbsnap-schema-fp dsnap)
-                                         (en/dbsnap-schema-version dsnap) 0 0 (en/engine-durable-frontier eng)
+                                         (en/dbsnap-schema-version dsnap) 0 0 df
                                          (len rpay) cid)))
            (match (sg/adms-encode rhdr rpay)
-             ((res/Err _) (res/Err (sc/STATUS-BAD-REQUEST)))
+             ((res/Err _) (values nil "" "" (sc/STATUS-BAD-REQUEST)))
              ((res/Ok rbytes)
               (let* ((rcrc (bytes-crc32c rbytes 0 (fx- (len rbytes) (sg/ADMS-TRAILER-BYTES))))
                      (rse (sg/make-segentry (sg/SEG-KIND-REGISTERS) rname (len rbytes)
-                                            rcrc (en/engine-durable-frontier eng) 0 0)))
-                (res/Ok (cons rse (cons rname rbytes)))))))))))
+                                            rcrc df 0 0)))
+                (values rse rname rbytes 0)))))))))
 
   ;; Execute OP-MAINTAIN action 1 (checkpoint start with ADRG register segment; split out to keep handle-maintain frame tiny).
   (def- handle-ckpt-start-core ((st CoreState) (eng en/Engine) (cid i64) (fb i64) (fmt-ov i64)
                                 (rseq i64) (rsalt str)) -> StepOut
     (cond
-      ((ss/core-state-quarantined-p st) (ss/core-fail-code st (sc/STATUS-CORRUPT)))
       ((and (not (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE)))
             (not (fx= (en/engine-published-lsn eng) (en/engine-durable-frontier eng))))
        (ss/core-eng-fail st (en/EngInvalidState)))
       (t
-       (match (build-ckpt-reg-seg eng (ss/corestate-sync-rep st) cid)
-         ((res/Err e) (ss/core-fail-code st e))
-         ((res/Ok rpr)
-          (let* ((rnm (car (cdr rpr))) (rbs (cdr (cdr rpr))) (rlen (len rbs))
+       (bind (reg-seg rnm rbs code) (build-ckpt-reg-seg eng (ss/corestate-sync-rep st) cid)
+         (if (not (fx= code 0))
+           (ss/core-fail-code st code)
+           (let* ((rlen (len rbs))
                  (eff-fmt (if (fx= fmt-ov 0) (en/engine-seg-format eng) fmt-ov))
                  (est0 (en/snap-ckpt-est-for-fmt (en/engine-dur-snap eng) eff-fmt))
                  (tot-est (if (fx< est0 0) -1 (cd/add-u60 est0 (if (fx> rseq 0) (fx+ rlen 36) rlen))))
@@ -782,7 +780,7 @@
                    ((res/Err ee) (ss/core-eng-fail st-c ee))
                    ((res/Ok cr)
                     (match (ss/patch-manifest-ckpt (en/ckptstartresult-manifest-bytes cr)
-                                                   (ss/corestate-active-structs st-c) (car rpr))
+                                                   (ss/corestate-active-structs st-c) reg-seg)
                       ((res/Err e) (ss/core-fail-code st-c e))
                       ((res/Ok mb)
                        (let* ((outs0 (put (map) (en/ckptstartresult-seg-name cr) (en/ckptstartresult-seg-bytes cr)))
@@ -790,7 +788,7 @@
                               (eng1 (en/ckptstartresult-engine cr))
                               (r2b (ss/r2-start-ckpt (ss/corestate-r2 st-c) outs1 (en/engine-vcache eng1)))
                               (st1 (ss/core-state-with-r2
-                                     (ss/core-state-with-reg-segs st-c eng1 (ss/corestate-active-reg-seg st-c) (car rpr))
+                                     (ss/core-state-with-reg-segs st-c eng1 (ss/corestate-active-reg-seg st-c) reg-seg)
                                      r2b)))
                          (loc/finish-ckpt-start-resp st-c st1 cr mb rnm rbs)))))))))))))))
 
@@ -938,8 +936,10 @@
 
   ;; Decode and stage a local-table ADMQ OP-WRITE on a READY CoreState without building Mv values. Returns
   ;; (values status state spec response-bytes): -1 when the full decoder must run, 0 with the staged state and response
-  ;; spec (response-bytes is -1 when it is too large), or an error status with the state to report it on.
-  (def- fast-stage-write ((st0 CoreState) (raw str) (budget i64)) -> (values i64 CoreState (? sc/WriteEmitSpec) i64)
+  ;; spec, or an error status with the state to report it on. Direct callers also receive the
+  ;; response length (-1 when too large). The raw encoder measures its own response.
+  (def- fast-stage-write ((st0 CoreState) (raw str) (budget i64) (measure bool))
+      -> (values i64 CoreState (? sc/WriteEmitSpec) i64)
     (let ((eng (ss/corestate-eng st0))
           (srep0 (ss/corestate-staged-sync-rep st0)))
       (cond
@@ -967,11 +967,11 @@
                     (values 0 (commit-staged-write st-s sr srep0 tids wops drops 0)
                             (sc/make-writeemitspec (en/engine-active-log-salt eng-vc) (en/stageresult-lsn sr) wops (cdr pr)
                                                    (en/stageresult-flush-before-publish sr) tids)
-                            (sc/write-ok-resp-total (cdr pr) tids))))))))))))
+                            (if measure (sc/write-ok-resp-total (cdr pr) tids) 0))))))))))))
 
   ;; Zero-Mv-allocation fast path for local-table ADMQ OP-WRITE on a READY CoreState (nil when it does not apply).
   (def- fast-step-core-write ((st0 CoreState) (raw str) (budget i64)) -> (? StepOut)
-    (bind (code st spec _tot) (fast-stage-write st0 raw budget)
+    (bind (code st spec _tot) (fast-stage-write st0 raw budget nil)
       (cond
         ((not (null spec)) (ss/core-make-out st (sc/emit-write-ok-spec spec) nil))
         ((fx< code 0) nil)
@@ -980,24 +980,29 @@
   ;; Zero-GC-response OP-WRITE staging fast path for native R1: stages write onto CoreState and returns
   ;; (values new-st-or-nil status total-len emit-spec-or-nil) so caller encodes ADML+ADMR inside with-arena.
   (def core-fast-stage-write ((st0 CoreState) (raw str)) -> (values (? CoreState) i64 i64 (? sc/WriteEmitSpec))
-    (bind (_code st spec tot) (fast-stage-write st0 raw (ss/corestate-decode-budget st0))
+    (bind (_code st spec tot) (fast-stage-write st0 raw (ss/corestate-decode-budget st0) t)
       (if (fx< tot 0) (values nil -1 0 nil) (values st 0 tot spec))))
 
   ;; Zero-copy single-slot OP-OPEN-SELECT fast path delegated to step_open (for core, search, and full profiles).
   (def core-fast-step-open-select ((st CoreState) (raw str) (budget i64)) -> (? StepOut)
     (sopen/fast-step-open-select st raw budget))
 
-  ;; Run one raw ADMQ request: the fast paths first, then the full decoder.
+  ;; Try point reads first. Only write and open-select requests can use the other fast paths.
   (def- run-raw ((st CoreState) (raw str) (budget i64)) -> StepOut
-    (let ((fast (loc/fast-step-get st raw budget)))
-      (if (not (null fast)) fast
-        (let ((fw (fast-step-core-write st raw budget)))
-          (if (not (null fw)) fw
-            (let ((fo (sopen/fast-step-open-select st raw budget)))
-              (if (not (null fo)) fo
-                (match (pr/admq-decode raw budget)
-                  ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
-                  ((res/Ok msg) (run-msg st msg))))))))))
+    (let ((p (loc/fast-step-get st raw budget)))
+      (if (not (null p))
+        p
+        (let* ((n (len raw))
+               (op (if (fx>= n 36) (bytes-u32-at raw 12) 0))
+               (fast (cond
+                       ((fx= op (pr/OP-WRITE)) (fast-step-core-write st raw budget))
+                       ((fx= op (pr/OP-OPEN-SELECT)) (sopen/fast-step-open-select st raw budget))
+                       (t nil))))
+          (if (not (null fast))
+            fast
+            (match (pr/admq-decode raw budget)
+              ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
+              ((res/Ok msg) (run-msg st msg))))))))
 
   ;; Execute one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32). A step whose
   ;; result does not fit in a response changes nothing.

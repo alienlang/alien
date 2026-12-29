@@ -124,17 +124,14 @@
 
   ;; OP-NEW-ID body: [csprng-8-bytes]. Derives a non-zero 60-bit random primary key (section 6.1).
   (def (handle-new-id r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
-    (let ((xs (sc/mv-as-list body)))
-      (if (or (null xs) (not (fx= (vec-len xs) 1)))
+    (let* ((xs (sc/mv-as-list body))
+           (bs (if (and (not (null xs)) (fx= (vec-len xs) 1)) (sc/mv-as-bytes (vec-ref xs 0)) nil)))
+      (if (or (null bs) (not (fx= (len bs) 8)))
         (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-        (let ((bs (sc/mv-as-bytes (vec-ref xs 0))))
-          (if (or (null bs) (not (fx= (len bs) 8)))
-            (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let* ((lo (bytes-u32-at bs 0))
-                   (hi (fxand (bytes-u32-at bs 4) 268435455))
-                   (raw (fxor lo (fxshl hi 32)))
-                   (id (if (fx= raw 0) 1 raw)))
-              (ss/core-ok-out st (pr/MvList (vec (pr/MvInt id))))))))))
+        (let* ((lo (bytes-u32-at bs 0))
+               (hi (fxand (bytes-u32-at bs 4) 268435455))
+               (raw (fxor lo (fxshl hi 32))))
+          (ss/core-ok-out st (pr/MvList (vec (pr/MvInt (if (fx= raw 0) 1 raw)))))))))
 
   ;; Leave the state in place on clean fast reads, including reads that miss.
   (defmacro commit-get-cache (st vr)
@@ -753,12 +750,11 @@
   ;; OP-PERSIST-FAILED body: null or empty list. Poisons handle and reports lost unflushed LSNs.
   (def (handle-persist-failed r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
     (let ((eng (ss/corestate-eng st)))
-      (if (null eng)
-        (ss/core-make-out (ss/core-state-poison st nil)
-                          (sc/mv-ok-resp (pr/MvList (vec (pr/MvBool t) (sc/mv-list-0)))) t)
-        (let ((pr0 (en/eng-on-io-fail eng)))
-          (ss/core-make-out (ss/core-state-poison st (car pr0))
-                            (sc/mv-ok-resp (pr/MvList (vec (pr/MvBool t) (sc/i64-list-to-mv (cdr pr0))))) t)))))
+      (bind (eng1 lost)
+            (if (null eng) (values nil nil)
+              (let ((failure (en/eng-on-io-fail eng))) (values (car failure) (cdr failure))))
+        (ss/core-make-out (ss/core-state-poison st eng1)
+                          (sc/mv-ok-resp (pr/MvList (vec (pr/MvBool t) (sc/i64-list-to-mv lost)))) t))))
 
   ;; OP-WRITTEN body: null or empty list. Marks active checkpoint segment chunks written.
   (def (handle-written r m) ((st (ss/CoreState r m))) -> (ss/StepOut (ss/CoreState r m))
@@ -766,6 +762,11 @@
       (if (null eng)
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
         (engine-true st (en/eng-ckpt-seg-written eng)))))
+
+  ;; Manifest and checkpoint notifications return a single list of obsolete files.
+  (def- (obsolete-out r m) ((st (ss/CoreState r m)) (files (list str)) (poisoned bool))
+      -> (ss/StepOut (ss/CoreState r m))
+    (ss/core-make-out st (sc/mv-ok-resp (pr/MvList (vec (sc/str-list-to-mv files)))) poisoned))
 
   ;; OP-MANIFEST-PUBLISHED / OP-MANIFEST-FAILED body: [gen].
   ;; Also completes PHASE-OPEN-FINISHING -> PHASE-READY when open-end manifest publishes (section 6.8).
@@ -788,11 +789,10 @@
                                                   nil nil nil (fx+ (ss/corestate-max-seen-log-seq st) 0)
                                                   (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st)
                                                   0 (ss/corestate-sub-specs st))))
-                      (ss/core-ok-out st1 (pr/MvList (vec (sc/str-list-to-mv (ss/corestate-obsolete-files st)))))))
+                      (obsolete-out st1 (ss/corestate-obsolete-files st) nil)))
                    (t
                     (let ((pr0 (en/eng-on-io-fail eng)))
-                      (ss/core-make-out (ss/core-state-poison st (car pr0))
-                                        (sc/mv-ok-resp (pr/MvList (vec (sc/mv-list-0)))) t)))))
+                      (obsolete-out (ss/core-state-poison st (car pr0)) nil t)))))
                 (ok-p
                  (let ((r2 (ss/corestate-r2 st)))
                    (with-engine mr
@@ -812,13 +812,11 @@
                             (r2-clr (ss/r2-clear-ckpt-retain r2 live-ids))
                             (eng2 (en/eng-with-vcache eng1 (ss/r2extstate-verified-blocks r2-clr)))
                             (st1 (ss/core-state-with-r2 (ss/core-state-with-reg-segs st eng2 nact nil) r2-clr)))
-                       (ss/core-ok-out st1 (pr/MvList (vec (sc/str-list-to-mv obs1))))))))
+                       (obsolete-out st1 obs1 (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED)))))))
                 (t
                  (with-engine mr st (en/eng-on-manifest-failed eng gen)
-                   (ss/core-make-out (ss/core-state-poison st (en/manifestfailresult-engine mr))
-                                     (sc/mv-ok-resp (pr/MvList (vec (sc/str-list-to-mv
-                                                                      (en/manifestfailresult-obsolete-files mr)))))
-                                     t))))))))
+                   (obsolete-out (ss/core-state-poison st (en/manifestfailresult-engine mr))
+                                 (en/manifestfailresult-obsolete-files mr) t))))))))
 
   ;; OP-CHECKPOINT-READ-CHUNK body: [seg-name, off, max-len] -> [chunk-bytes, total-len, done-bool].
   ;; Streams <= 1 MiB chunks of an active checkpoint output segment without hitting the 4 MiB ADMR cap.
@@ -903,7 +901,7 @@
                 (st1 (ss/core-state-with-r2 (ss/core-state-with-reg-segs st (en/manifestfailresult-engine mr)
                                                                          (ss/corestate-active-reg-seg st) nil)
                                             r2-clr)))
-           (ss/core-ok-out st1 (pr/MvList (vec (sc/str-list-to-mv obs1)))))))
+           (obsolete-out st1 obs1 (fx= (ss/corestate-phase st1) (ss/PHASE-POISONED))))))
       ((and (fx= act 4) (fx= (vec-len xs) 2))
        (let ((sb (sc/mv-int-at xs 1)))
          (if (null sb)
@@ -1042,11 +1040,11 @@
         ((ss/core-state-quarantined-p st)
          (ss/core-fail-code st (sc/STATUS-CORRUPT)))
         (t
-         (let ((xs (sc/mv-as-list body)))
-           (if (or (null xs) (fx< (vec-len xs) 2) (fx> (vec-len xs) 3))
+         (let* ((xs (sc/mv-as-list body)) (n (if (null xs) 0 (vec-len xs))))
+           (if (or (null xs) (fx< n 2) (fx> n 3))
              (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
              (let ((ops-v (sc/mv-as-list (vec-ref xs 0))) (free-b (sc/mv-int-at xs 1))
-                   (pt (if (fx= (vec-len xs) 3) (sc/mv-int-at xs 2) 0)))
+                   (pt (if (fx= n 3) (sc/mv-int-at xs 2) 0)))
                (if (or (null ops-v) (null free-b) (null pt) (fx< pt 0)
                        (fx= (vec-len ops-v) 0) (fx> (vec-len ops-v) (val/MAX-WRITE-BATCH-ROWS)))
                  (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
@@ -1070,35 +1068,37 @@
   (def- drain-local-staged ((stm (map i64 (ss/StagedWriteInfo i64))) (left (map i64 (ss/StagedWriteInfo i64)))
                              (ks (list i64)) (pub i64)
                              (tids (list i64)) (ops (list cd/WriteOp)) (drops (list (pair i64 i64))))
-      -> (pair (map i64 (ss/StagedWriteInfo i64))
-               (pair (list i64) (pair (list cd/WriteOp) (list (pair i64 i64)))))
+      -> (values (map i64 (ss/StagedWriteInfo i64)) (list i64) (list cd/WriteOp) (list (pair i64 i64)))
     (if (or (null ks) (fx> (car ks) pub))
-      (cons left (cons (reverse tids) (cons (reverse ops) (reverse drops))))
+      (values left (reverse tids) (reverse ops) (reverse drops))
       (let* ((k (car ks)) (swi (get stm k)))
         (drain-local-staged stm (del left k) (cdr ks) pub (ds/dbm-rev-append (ss/stagedwriteinfo-tids swi) tids)
                             (ds/dbm-rev-append (ss/stagedwriteinfo-ops swi) ops)
                             (ds/dbm-rev-append (ss/stagedwriteinfo-drop-pks swi) drops)))))
 
+  ;; Report the published and durable frontiers and the dirty live-query IDs.
+  (def (ack-out r m) ((st (ss/CoreState r m)) (pub i64) (df i64) (reg lv/LiveRegistry))
+      -> (ss/StepOut (ss/CoreState r m))
+    (ss/core-ok-out st (pr/MvList (vec (pr/MvInt pub) (pr/MvInt df) (sc/i64-list-to-mv (lv/live-dirty-ids reg))))))
+
   ;; Complete local OP-PERSISTED or OP-FLUSHED publication.
   (def- finish-local-publish ((st LocalState) (eng1 en/Engine) (pend-fl i64)) -> LocalStepOut
     (let* ((pub (en/engine-published-lsn eng1))
            (stm (ss/corestate-staged-tids st))
-           (ks (map-keys stm))
-           ;; Share the lists of an only entry, so publishing one write costs the same whatever its size.
-           (dr (if (and (not (null ks)) (null (cdr ks)) (fx<= (car ks) pub))
-                 (let ((swi (get stm (car ks))))
-                   (cons (map) (cons (ss/stagedwriteinfo-tids swi)
-                                     (cons (ss/stagedwriteinfo-ops swi) (ss/stagedwriteinfo-drop-pks swi)))))
-                 ;; Without a staged frame every entry is published, so none has to be deleted one by one.
-                 (drain-local-staged stm (if (null (en/engine-staged eng1)) (map) stm) ks pub nil nil nil)))
-           (stm1 (car dr))
-           (tids (car (cdr dr)))
-           (ops (car (cdr (cdr dr))))
-           (drops (cdr (cdr (cdr dr))))
-           (reg1 (lv/live-invalidate-tables (ss/corestate-live st) pub tids))
-           (st1 (ss/core-state-with-ready-step st eng1 reg1 0 0 0 pend-fl stm1 0 ops drops)))
-      (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt pub) (pr/MvInt (en/engine-durable-frontier eng1))
-                                          (sc/i64-list-to-mv (lv/live-dirty-ids reg1)))))))
+           (ks (map-keys stm)))
+      (bind (stm1 tids ops drops)
+            (cond
+              ((or (null ks) (fx> (car ks) pub)) (values stm nil nil nil))
+              ((null (cdr ks))
+               (let ((swi (get stm (car ks))))
+                 (values (map) (ss/stagedwriteinfo-tids swi) (ss/stagedwriteinfo-ops swi)
+                         (ss/stagedwriteinfo-drop-pks swi))))
+              ;; Without a staged frame no keys need to be deleted one by one.
+              (t (drain-local-staged stm (if (null (en/engine-staged eng1)) (map) stm) ks pub nil nil nil)))
+        (let* ((reg (ss/corestate-live st))
+               (reg1 (if (null tids) reg (lv/live-invalidate-tables reg pub tids)))
+               (st1 (ss/core-state-with-ready-step st eng1 reg1 0 0 0 pend-fl stm1 0 ops drops)))
+          (ack-out st1 pub (en/engine-durable-frontier eng1) reg1)))))
 
   ;; Shared polymorphic OP-PERSISTED handler delegating publication completion to fin-fn.
   (def (handle-persisted-with r m) ((st (ss/CoreState r m)) (body pr/Mv)
@@ -1135,12 +1135,11 @@
                      (funcall fin-fn st eng1 (if (fx> pfl lsn) pfl 0))))
                   ((res/Err ee)
                    (if (and (fx= (en/eng-err-code ee) (en/eng-err-code (en/EngBadArg)))
-                            (fx> lsn (en/engine-published-lsn eng)) (fx< lsn (en/engine-next-lsn eng)))
+                            (fx> lsn (en/engine-published-lsn eng)))
                      (let* ((pfl (ss/corestate-pending-flush-lsn st))
                             (st1 (ss/core-state-with-pending-flush st (if (fx> lsn pfl) lsn pfl))))
-                       (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt (en/engine-published-lsn eng))
-                                                           (pr/MvInt (en/engine-durable-frontier eng))
-                                                           (sc/i64-list-to-mv (lv/live-dirty-ids (ss/corestate-live st)))))))
+                       (ack-out st1 (en/engine-published-lsn eng) (en/engine-durable-frontier eng)
+                                (ss/corestate-live st)))
                      (ss/core-eng-fail st ee)))))))))
 
   ;; Shared ADMR encoder for OP-MAINTAIN action 1 (checkpoint start, 7- or 9-elem body with inline-fit check).
@@ -1221,6 +1220,11 @@
         ((and (ss/r2extstate-ckpt-active (ss/corestate-r2 st))
               (not (ss/core-op-allowed-during-ckpt-p op body)))
          (ss/core-fail-code st (sc/STATUS-BUSY)))
+        ((fx= op (pr/OP-WRITE)) (handle-local-write st body))
+        ((fx= op (pr/OP-QUERY)) (handle-query st body))
+        ((fx= op (pr/OP-PERSISTED)) (handle-local-persisted st body))
+        ((fx= op (pr/OP-FLUSHED)) (handle-local-flushed st body))
+        ((fx= op (pr/OP-MAINTAIN)) (handle-local-maintain st body))
         ((fx= op (pr/OP-CREATE)) (sopen/handle-create st body local-on-create))
         ((fx= op (pr/OP-OPEN-SELECT)) (sopen/handle-open-select st body))
         ((fx= op (pr/OP-OPEN-BEGIN)) (sopen/handle-open-begin st body))
@@ -1231,41 +1235,32 @@
         ((fx= op (pr/OP-OPEN-END)) (sopen/handle-open-end st body))
         ((fx= op (pr/OP-STATS)) (handle-stats st))
         ((fx= op (pr/OP-POLL)) (handle-poll st))
-        ((fx= op (pr/OP-WRITE)) (handle-local-write st body))
         ((fx= op (pr/OP-NEW-ID)) (handle-new-id st body))
         ((fx= op (pr/OP-GET)) (handle-get st body))
-        ((fx= op (pr/OP-QUERY)) (handle-query st body))
-        ((fx= op (pr/OP-SEARCH))
-         (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE)))
-        ((fx= op (pr/OP-VECTOR-SEARCH))
-         (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE)))
         ((fx= op (pr/OP-SUBSCRIBE)) (handle-subscribe st body))
         ((fx= op (pr/OP-UNSUBSCRIBE)) (handle-unsubscribe st body))
         ((fx= op (pr/OP-SUBSCRIPTION-RESULT)) (handle-sub-result st body))
-        ((or (fx= op (pr/OP-SYNC-CREATE-GROUP)) (fx= op (pr/OP-SYNC-JOIN)) (fx= op (pr/OP-SYNC-PASS))
-             (fx= op (pr/OP-SYNC-STEP)) (fx= op (pr/OP-SYNC-ABORT)))
-         (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE)))
-        ((fx= op (pr/OP-PERSISTED)) (handle-local-persisted st body))
-        ((fx= op (pr/OP-FLUSHED)) (handle-local-flushed st body))
         ((fx= op (pr/OP-PERSIST-FAILED)) (handle-persist-failed st))
         ((fx= op (pr/OP-WRITTEN)) (handle-written st))
         ((fx= op (pr/OP-MANIFEST-PUBLISHED)) (handle-manifest-report st body t))
         ((fx= op (pr/OP-MANIFEST-FAILED)) (handle-manifest-report st body nil))
-        ((fx= op (pr/OP-MAINTAIN)) (handle-local-maintain st body))
         ((fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (handle-ckpt-read-chunk st body))
         ((fx= op (pr/OP-CHECKPOINT-ATTACH-EXT)) (handle-ckpt-attach-ext st body))
+        ((or (fx= op (pr/OP-SEARCH)) (fx= op (pr/OP-VECTOR-SEARCH))
+             (fx= op (pr/OP-SYNC-CREATE-GROUP)) (fx= op (pr/OP-SYNC-JOIN)) (fx= op (pr/OP-SYNC-PASS))
+             (fx= op (pr/OP-SYNC-STEP)) (fx= op (pr/OP-SYNC-ABORT)))
+         (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE)))
         (t (ss/core-fail-code st (sc/STATUS-UNKNOWN-OP))))))
 
   ;; Execute a decoded request, restoring the previous state if its result does not fit.
   (def local-step-msg ((st LocalState) (msg pr/Msg)) -> LocalStepOut
     (ss/core-out-or-undo st (run-msg st msg)))
 
-  ;; Zero-Mv-allocation fast path for local ADMQ OP-WRITE on a READY LocalState threading VerifiedCache & quarantine.
+  ;; Stage a raw OP-WRITE on a ready handle, threading the verified cache and quarantine.
   (def- fast-step-local-write ((st0 LocalState) (raw str) (budget i64)) -> (? LocalStepOut)
     (let ((eng (ss/corestate-eng st0)))
       (cond
-        ((or (fx< (len raw) 36) (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
-             (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng)
+        ((or (not (fx= (ss/corestate-phase st0) (ss/PHASE-READY))) (null eng)
              (ss/r2extstate-ckpt-active (ss/corestate-r2 st0)))
          nil)
         ((ss/core-state-quarantined-p st0)
@@ -1279,8 +1274,9 @@
                ((fx> fst 0)
                 (ss/core-fail-code (ss/core-state-clear-step-meta (ss/core-commit-vr st0 vr1)) fst))
                (t
-                (let* ((st (ss/core-commit-vr st0 vr1))
-                       (eng-vc (engine-at-cache eng vr1))
+                (let* ((vc (vv/vblkresult-vcache vr1))
+                       (st (ss/core-state-commit-vcache st0 vc (vv/vblkresult-dirty vr1) nil))
+                       (eng-vc (if (eq vc (en/engine-vcache eng)) eng (en/eng-with-vcache eng vc)))
                        (svr (en/eng-stage-write-nofb-vcache eng-vc wops free-b))
                        (st-s (ss/core-commit-vr st svr)))
                   ;; Recording the write replaces the metadata of the last step, so only a failure has to clear it.
@@ -1326,20 +1322,23 @@
                                                             (en/stageresult-flush-before-publish sr) tids)))
                           (values st1 0 tot spec))))))))))))))
 
-  ;; Run one raw ADMQ request: the fast paths first, then the full decoder.
-  (def- run-raw ((st LocalState) (raw str) (budget i64)) -> LocalStepOut
-    (let ((fast (fast-step-get st raw budget)))
+  ;; Route non-point requests to a matching fast path before falling back to the full decoder.
+  (def- run-raw-slow ((st LocalState) (raw str) (budget i64)) -> LocalStepOut
+    (let* ((op (if (fx>= (len raw) 36) (bytes-u32-at raw 12) 0))
+           (fast (cond
+                   ((fx= op (pr/OP-WRITE)) (fast-step-local-write st raw budget))
+                   ((fx= op (pr/OP-OPEN-SELECT)) (sopen/fast-step-open-select st raw budget))
+                   (t nil))))
       (if (not (null fast))
         fast
-        (let ((fw (fast-step-local-write st raw budget)))
-          (if (not (null fw))
-            fw
-            (let ((fo (sopen/fast-step-open-select st raw budget)))
-              (if (not (null fo))
-                fo
-                (match (pr/admq-decode raw budget)
-                  ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
-                  ((res/Ok msg) (run-msg st msg))))))))))
+        (match (pr/admq-decode raw budget)
+          ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
+          ((res/Ok msg) (run-msg st msg))))))
+
+  ;; Keep canonical point reads ahead of the other request shapes.
+  (def- run-raw ((st LocalState) (raw str) (budget i64)) -> LocalStepOut
+    (let ((p (fast-step-get st raw budget)))
+      (if (null p) (run-raw-slow st raw budget) p)))
 
   ;; Execute one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32). A step whose
   ;; result does not fit in a response changes nothing.
