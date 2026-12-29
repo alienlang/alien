@@ -630,6 +630,7 @@
             (c (bad 1) (list (e4 124 1)))
             (c (bad 2) (list (e4 104 65) (e4 108 4)))
             (c (bad 2) (list (e4 104 -64)))
+            (c (bad 2) (list (e4 104 32)))
             (c (bad 3) (list (e4 108 4) (e8 56 -1)))
             (c (bad 4) (list (e8 56 -1))) (c (bad 4) (list (e8 64 -1))) (c (bad 4) (list (e8 72 -1)))
             (c (bad 4) (list (e8 80 -1))) (c (bad 4) (list (e8 88 0))) (c (bad 4) (list (e8 96 0)))
