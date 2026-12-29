@@ -2,10 +2,12 @@
 ;;; and by Gate 4 of m18_w10b_path_cluster_fs_test.aln).
 ;;;
 ;;; Calls the static inline functions of ext/ml/rt_ptx_codec.h, which the runner compiles with its own compiler and
-;;; sanitizer flags and exposes through ptxz_test_fn. m15_ptx_diet_test.aln writes the binary command stream argv[1] and
-;;; the exact record counts argv[2..4] = images mutations shims. The gate fails closed unless the stream holds exactly those
+;;; sanitizer flags. tests/ml/runtime_leaves/static_c_drivers/link_driver.aln makes them callable.
+;;; m15_ptx_diet_test.aln writes the binary command stream argv[1] and the exact record counts argv[2..4] = images
+;;; mutations shims. The gate fails closed unless the stream holds exactly those
 ;;; nonzero counts (so a stream without mutations can never pass) and ends at a clean EOF. Exit status: 0 pass, 1 failed
 ;;; check, 2 usage. Every buffer is a separate malloc block of the exact size, so sanitizer red zones bound each access.
+;;; C types: W10bPtxzPlan
 
 (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -19,26 +21,19 @@
 (extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
 (extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
-(extern-c codec-fn "ptxz_test_fn" ((i i32)) -> c-ptr)
+;; The functions of the header. shim-dlsym is what a file that includes the header calls as dlsym.
+(extern-c decode "c_rt_ptxz_decode" ((blob c-ptr) (avail u64) (out c-ptr) (olen c-ptr)) -> i32)
+(extern-c blob-size "c_rt_ptxz_blob_size" ((blob c-ptr)) -> u64)
+(extern-c register-image "c_rt_ptxz_test_register" ((img c-ptr) (n u64)) -> void)
+(extern-c load-image "c_rt_ptxz_load_with" ((loader c-ptr) (mod c-ptr) (img c-ptr) (nopt u32) (opts c-ptr) (vals c-ptr)) -> i32)
+(extern-c shim-dlsym "c_rt_ptxz_dlsym" ((h c-ptr) (name c-ptr)) -> c-ptr)
 
-;; int rt_ptxz_decode(blob, avail, &out, &out_len).
-(def- decode ((b int) (n i64) (out int) (olen int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr u64 c-ptr c-ptr) -> i32) (codec-fn 0) b n out olen))
+;; Registers an image of n bytes.
+(def- register! ((img int) (n i64)) -> bool !ffi (register-image img n) t)
 
-;; size_t rt_ptxz_blob_size(blob).
-(def- blob-size ((b int)) -> int !ffi (call-c-fn (c-fn (c-ptr) -> u64) (codec-fn 1) b))
-
-;; void rt_ptxz_test_register(img, len).
-(def- register! ((img int) (n i64)) -> bool !ffi
-  (call-c-fn (c-fn (c-ptr u64) -> void) (codec-fn 2) img n)
-  t)
-
-;; int rt_ptxz_load_with(loader, mod, img, nopt, opts, vals).
+;; Loads img through loader with the option pointers of the state block st, which is also the module pointer.
 (def- load-with ((loader int) (st int) (img int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32 c-ptr c-ptr) -> i32) (codec-fn 3) loader st img 5 (ffi-ptr-add st 40) (ffi-ptr-add st 48)))
-
-;; dlsym(handle, name) as a file that includes the header calls it.
-(def- shim-dlsym ((h int) (name int)) -> int !ffi (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (codec-fn 4) h name))
+  (load-image loader st img 5 (ffi-ptr-add st 40) (ffi-ptr-add st 48)))
 
 ;; Reports a failed check and returns how many failed (0 or 1).
 (def- chk ((ok bool) (msg str)) -> i64 !io
