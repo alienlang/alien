@@ -228,6 +228,12 @@
     (refuse! e verb (list f pk sc cd "128" "f" "f@0:1:0:128") "ERR_INVALID_ARG" "share K")
     (refuse! e verb (list f pk sc cd "128" "f@0:1:0:96") "ERR_INVALID_ARG" "multiple")
     (refuse! e verb (list f pk sc cd "16" "f") "ERR_INVALID_ARG" "invalid group")
+    (refuse! e verb (list f pk sc cd "96" "f") "ERR_INVALID_ARG" "invalid group")
+    (refuse! e sv (list f cd sc "96" "0" "4" "0" "256" "f") "ERR_INVALID_ARG" "group must be 32, 64 or 128")
+    (refuse! e verb (list f pk sc cd "256" "f") "ERR_INVALID_ARG" "invalid group")
+    ;; 65 tensors are one too many; with 64 the first missing name is the error.
+    (refuse! e verb (append (list f pk sc cd "32") (s/split-ws (s/repeat "missing " 65))) "ERR_INVALID_ARG" "tensor count")
+    (refuse! e verb (append (list f pk sc cd "32") (s/split-ws (s/repeat "missing " 64))) "ERR_NOT_FOUND" "not found")
     (refuse! e verb (list f "0" sc cd "32" "f") "ERR_STALE_HANDLE" "invalid handle")
     (refuse! e verb (list f pk sc "999999" "32" "f") "ERR_STALE_HANDLE" "invalid handle")
     (refuse! e verb (list f pk cd "0" "32" "f") "ERR_INVALID_ARG" "dtype/size")

@@ -372,7 +372,8 @@
            (r2 (io/parse-st-header h2 0)))
       (check! (eq (car r2) 'ok) "odd and even backslash runs plus max fixnum are valid")
       (check-eq! (io/sttensor-name (car (cdr r2))) "odd\\\"quote\\" "backslash and quote decoding"))
-    (check-eq! (cdr (io/parse-st-header "{}" 0)) nil "no tensors")))
+    (check-eq! (cdr (io/parse-st-header "{}" 0)) nil "no tensors")
+    (check! (eq (car (io/parse-st-header (cat "{\"" (bytes-concat (rep "n" 4096 nil)) "\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}") 4)) 'ok) "4096-byte name accepted")))
 
 ;; File-only dtypes still have exact header widths even without a corresponding host slot dtype.
 (def- test-file-only-dtypes! ((ds (list (pair str i64)))) -> bool
@@ -510,6 +511,7 @@
     (err! e "ST_SAVE_ADD" (list w "" h) "ERR_INVALID_ARG" "bad name")
     (err! e "ST_SAVE_ADD" (list w "__metadata__" h) "ERR_INVALID_ARG" "bad name")
     (err! e "ST_SAVE_ADD" (list w "%FF" h) "ERR_INVALID_ARG" "bad name")
+    (err! e "ST_SAVE_ADD" (list w (bytes-concat (rep "n" 4097 nil)) h) "ERR_INVALID_ARG" "bad name")
     (err! e "ST_SAVE_ADD" (list w "b:" h) "ERR_INVALID_ARG" "shape")
     (err! e "ST_SAVE_ADD" (list w "b:2x" h) "ERR_INVALID_ARG" "shape")
     (err! e "ST_SAVE_ADD" (list w "b:-6" h) "ERR_INVALID_ARG" "shape")
@@ -525,7 +527,7 @@
       (ok! e "ST_SAVE_ADD" (list w1 "b:7" h))
       (ok! e "ST_SAVE_ADD" (list w2 "b" tmp))
       (free! e tmp)
-      (ok! e "ST_SAVE_ADD" (list w3 "new" h))
+      (ok! e "ST_SAVE_ADD" (list w3 (bytes-concat (rep "n" 4096 nil)) h))
       (ok! e "ST_SAVE_BEGIN" (list path))
       (err! e "ST_SAVE_BEGIN" (list path) "ERR_OOM" "writers")
       (err! e "ST_SAVE_COMMIT" (list w1) "ERR_INVALID_ARG" "elements")
