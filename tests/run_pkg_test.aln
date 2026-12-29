@@ -3778,6 +3778,16 @@
   (with-mode-dir modes extra (list "--gc-stats")
     (lambda (tmp) (run-true-peak-live-modes-in repo-dir alien label file extra marker max-live modes tmp nil tally))))
 
+;; The stale fifth return root and this heap ceiling are specific to the Linux x86-64 ABI.
+(def- run-csv-par-memory (repo-dir alien tally) (!io !fs-ro !exec !try)
+  (let ((host (sh/exec-cmd (list "uname" "-sm") "")))
+    (if (and (fx= (at host 0) 0) (equal (s/trim (at host 1)) "Linux x86_64"))
+      ;; At 4 MiB nursery: <= 28.2 MB fixed, >= 37.8 MB with the stale root, including inline pmap.
+      (run-true-peak-live-modes repo-dir alien "csv repeated parallel parses TRUE_PEAK_LIVE <= 32 MiB"
+        "tests/stdlib/formats/json/csv_par_mem_test.aln" (list "--strict-types" "--caps" "none" "--gc-size" "4194304")
+        "CSV_PAR_MEM_OK" 33554432 (list 'o1 'o2) tally)
+      (progn (print "[SKIP] csv repeated parallel parses peak-live gate: requires Linux x86-64") tally))))
+
 ;; Runs case function fn of the built binary bin with --gc-stats in a fresh process under `timeout`, requiring exit 0,
 ;; marker, PEAK_LIVE and ALLOC_BYTES figures within limits (mem-limits) and, when limits bound it, a VMHWM_KB figure
 ;; printed by the case within limits (a missing or malformed figure fails; PEAK_LIVE is 0 when no GC ran).
@@ -7455,6 +7465,7 @@
         ((call "csv --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
           (call "csv hard allocation ceilings" (o2) "main-caps" nil "CSV_CAPS_OK")))
       (ra run-modes "csv parallel randomized, split, BOM, and hostile parity" "tests/stdlib/formats/json/csv_par_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-csv-par-memory)
       (rat run-pure-a64 "csv" "tests/stdlib/formats/csv_test.aln")
       (rat run-pure-wasm32-compact "csv" "tests/stdlib/formats/csv_test.aln")
       (rat run-pure-wasm32-opts "csv_par" "tests/stdlib/formats/json/csv_par_test.aln"

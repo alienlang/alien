@@ -1,0 +1,24 @@
+;;; Repeated parallel row parses must not retain the previous result through GC roots.
+(import data.csv_par :as csvp)
+(import result :as res)
+
+;; Build identical records without temporarily allocating a vector of rows.
+(def- repeat-row ((row str) (n i64)) -> str
+  (if (fx= n 1) row
+    (let ((half (repeat-row row (fxshr n 1))))
+      (if (fx= (fxand n 1) 0) (cat half half) (cat half half row)))))
+
+;; Check and drop each result before the next parse, as a streaming caller would.
+(def- parse-repeatedly ((src str) (left i64)) -> str
+  (if (fx= left 0) "CSV_PAR_MEM_OK"
+    (match (csvp/csv-parse-par src 4)
+      ((res/Err e) (error e))
+      ((res/Ok rows)
+       (if (and (fx= (vec-len rows) 40000)
+                (equal (vec-ref rows 39999) (vec "1234567890" "abcdefghijklmnopqrstuvwxyz" "8.05" "alpha" "false")))
+         (parse-repeatedly src (fx- left 1))
+         (error "unexpected CSV rows"))))))
+
+;; The package runner bounds TRUE_PEAK_LIVE for this dedicated process.
+(def main () -> str
+  (parse-repeatedly (repeat-row "1234567890,abcdefghijklmnopqrstuvwxyz,8.05,alpha,false\n" 40000) 12))
