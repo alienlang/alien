@@ -391,7 +391,9 @@
         (msg "AlienEmbed: exited early with status 7\n  stderr: CUDA out of memory\n  stdout: loading weights"))
       (tool! (list "rm" "--" path (in-dir c "-s")))
       (tool! (list "mv" "--" (in-dir c "bin/nvidia-smi") path))
-      (fails c (bench-args c "no.json" nil) "nvidia-smi is no executable file: nvidia-smi")
+      ;; Restrict PATH to the test's own bin dir so a real /usr/bin/nvidia-smi on GPU hosts cannot satisfy the lookup.
+      (fails (under c (list "env" (cat "PATH=" (in-dir c "bin")) (or (sh/which "nice") "/usr/bin/nice") "-n" "0"))
+             (bench-args c "no.json" nil) "nvidia-smi is no executable file: nvidia-smi")
       (write-file (in-dir c "bin/nvidia-smi") "#!/bin/sh\necho '[N/A]'\necho 'no GPU' >&2\nexit 9\n")
       (tool! (list "chmod" "755" "--" (in-dir c "bin/nvidia-smi")))
       (breaks c nil "" "AlienEmbed: nvidia-smi gave no memory use (status 9): [N/A] no GPU\n" "\n  stdout: listening\n")
