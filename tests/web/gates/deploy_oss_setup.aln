@@ -1,0 +1,77 @@
+(module deploy_oss_setup
+  (export stub-e2e-src link-bins! publish-pages! arm-hook! push-main! setup-repos!)
+  (import sh :as sh)
+  (import deploy_oss_common :only (git! put-file! commit!))
+
+  ;; Stub build_playground.aln copying the snapshot's app.aln into --out-dir/index.html after running (then deleting) the
+  ;; optional out-of-tree hook script at path hook, which tests use to move gh-pages or main mid-build.
+  (def- stub-build-src ((hook str)) -> str
+    (cat ";; Test stub for build_playground.aln.\n(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)\n"
+         "  (let ((out (car (cdr (cdr (sys-argv))))))\n"
+         "    (sys-exec (list \"/bin/sh\" \"-c\" \"h=$1; if [ -f $h ]; then sh $h; rm -f $h; fi; exit 0\" \"_\" \"" hook "\") \"\")\n"
+         "    (write-file (cat out \"/index.html\") (read-file \"examples/alienpic/playground/app.aln\"))\n    0))\n"))
+  ;; Stub playground E2E gate that passes (18/18 groups) or fails.
+  (def stub-e2e-src ((ok bool)) -> str
+    (if ok ";; Test stub for the playground E2E gate.\n(def xa-cli-main () -> i64 !io (progn (print \"[ALL PASS] stub E2E (18/18 groups)!\") 0))\n"
+      ";; Failing test stub for the playground E2E gate.\n(def xa-cli-main () -> i64 !io (progn (print \"stub E2E broken\") 1))\n"))
+  ;; Symlinks the real toolchain binaries into dir/build/.
+  (def link-bins! ((root str) (dir str) (bins (list str))) -> bool (!fs !exec)
+    (or (null bins)
+        (and (fx= (at (sh/exec-cmd (list "/bin/ln" "-s" "--" (sh/path-join root (cat "build/" (car bins)))
+                                         (sh/path-join dir (cat "build/" (car bins)))) "") 0) 0)
+             (link-bins! root dir (cdr bins)))))
+  ;; The deploy tool's lib/ import closure, committed into the synthetic repo so the hook's trusted `git archive`
+  ;; snapshot of origin/main can compile and run the detached deployer exactly as in a real checkout.
+  (def- deployer-lib-closure () -> (list str)
+    (list "sh.aln" "str.aln" "crypto.aln" "crypto_hash.aln" "crypto_field25519.aln" "crypto_ecc_vm.aln" "crypto_scalar25519.aln"
+          "result.aln"))
+  ;; Copies each real lib module in mods into work/lib (tracked).
+  (def- copy-lib-closure! ((root str) (work str) (mods (list str))) -> bool (!fs !fs-ro !try)
+    (or (null mods)
+        (and (put-file! work (cat "lib/" (car mods)) (read-file (sh/path-join root (cat "lib/" (car mods)))))
+             (copy-lib-closure! root work (cdr mods)))))
+  ;; Publishes a gh-pages commit carrying optional playground/BUILD_SHA.txt text into the bare remote via scratch repo pages.
+  (def publish-pages! ((pages str) (stamp (? str)) (tag str)) -> str (!fs !fs-ro !exec !try)
+    (progn
+      (put-file! pages "index.html" (cat "<!doctype html><title>" tag "</title>\n"))
+      (put-file! pages "docs/x.html" "keep\n")
+      (if (null stamp) (progn (sh/rm-rf (sh/path-join pages "playground")) t) (put-file! pages "playground/BUILD_SHA.txt" stamp))
+      (put-file! pages "playground/index.html" (cat tag "\n"))
+      (let ((sha (commit! pages (cat "pages " tag))))
+        (git! pages (list "push" "-q" "--no-verify" "-f" "origin" "HEAD:refs/heads/gh-pages"))
+        sha)))
+  ;; Writes the synthetic work tree: playground inputs, stubs, unrelated docs, real deploy tool copy, and ignored build/.
+  (def- write-work-files! ((root str) (work str)) -> bool (!fs !fs-ro !exec !try)
+    (progn
+      (put-file! work ".gitignore" "build/\n")
+      (put-file! work "examples/alienpic/playground/app.aln" "(def app () 1)\n")
+      (put-file! work "examples/alienpic/playground/build_playground.aln" (stub-build-src (stub-hook-path work)))
+      (put-file! work "tests/web/alienpic_playground_e2e_test.aln" (stub-e2e-src t))
+      (put-file! work "lib/touch/core.aln" "(def touch () 2)\n")
+      (put-file! work "lib/other.aln" "(def other () 2)\n")
+      (put-file! work "ext/touch/web/host.mjs" "export const x = 1;\n")
+      (put-file! work "docs/assets/alien-os-icon.svg" "<svg/>\n")
+      (put-file! work "docs/notes.md" "notes\n")
+      (put-file! work "tools/scripts/deploy_oss_playground.aln" (read-file (sh/path-join root "tools/scripts/deploy_oss_playground.aln")))
+      (sh/mkdir-p (sh/path-join work "build"))
+      (copy-lib-closure! root work (deployer-lib-closure))
+      (link-bins! root work (list "alien-compiler" "alien" "alien-run" "alien-fmt"))))
+  ;; Out-of-tree hook script path executed (once) by the stub build.
+  (def- stub-hook-path ((work str)) -> str (sh/path-join (sh/dirname work) "stub-hook"))
+  ;; Arms the stub build's one-shot hook with shell text cmd.
+  (def arm-hook! ((work str) (cmd str)) -> bool (!fs !try) (put-file! (sh/dirname work) "stub-hook" (cat cmd "\n")))
+  ;; Force-pushes work's HEAD to the bare remote's main.
+  (def push-main! ((work str)) -> str !exec (git! work (list "push" "-q" "--no-verify" "-f" "origin" "HEAD:refs/heads/main")))
+  ;; Creates the synthetic work repo, bare origin, and pages scratch repo under tmp; returns #(work bare pages c1).
+  (def setup-repos! ((root str) (tmp str)) -> (vec any) (!fs !fs-ro !exec !try)
+    (let ((work (sh/path-join tmp "work")) (bare (sh/path-join tmp "origin.git")) (pages (sh/path-join tmp "pages")))
+      (git! tmp (list "init" "-q" "--bare" bare))
+      (git! tmp (list "init" "-q" work))
+      (write-work-files! root work)
+      (let ((c1 (commit! work "c1")))
+        (git! work (list "remote" "add" "origin" bare))
+        (git! work (list "push" "-q" "--no-verify" "origin" "HEAD:refs/heads/main"))
+        (git! tmp (list "init" "-q" pages))
+        (git! pages (list "remote" "add" "origin" bare))
+        (vec work bare pages c1))))
+)
