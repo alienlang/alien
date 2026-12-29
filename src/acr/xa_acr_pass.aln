@@ -762,14 +762,13 @@
 ;; Construct the canonical AIR-L rt_acr_poll call instruction (0 dsts, GC safepoint).
 (def- xa-acr-p-mk-poll-inst () (xa-air-mki1 nil "call.rt" (list 'imm-sym "rt_acr_poll") nil nil nil))
 
-;; Insert poll-inst immediately after any leading l.clo.self instructions in entry block 0.
-(def- xa-acr-p-insert-after-clo-self (insts poll-inst acc)
-  (if (null insts)
-    (reverse (cons poll-inst acc))
-    (let* ((ins (car insts)) (opstr (str (xa-air-inst-op ins))))
-      (if (equal opstr "l.clo.self")
-        (xa-acr-p-insert-after-clo-self (cdr insts) poll-inst (cons ins acc))
-        (xa-rev-prepend acc (cons poll-inst insts))))))
+;; Insert poll-inst into a block after its leading pinned instructions (`h.refine`, which AIR allows only in front of a
+;; block's other instructions) and `l.clo.self` instructions (the poll is a call, so the closure register is read first).
+(def- xa-acr-p-insert-poll (insts poll-inst acc)
+  (if (and (pairp insts)
+           (or (xa-air-r1-pinned-inst-p (car insts)) (equal (str (xa-air-inst-op (car insts))) "l.clo.self")))
+    (xa-acr-p-insert-poll (cdr insts) poll-inst (cons (car insts) acc))
+    (xa-rev-prepend acc (cons poll-inst insts))))
 
 ;; Audit, rewrite, and optionally insert preemption polls across all blocks of one AIR-L function (SSA value
 ;; table valtbl and return list rets feed the hook call-site checks).
@@ -789,10 +788,7 @@
            (term1 (car tr))
            (rw-t (cdr tr))
            (need-poll (and preempt-p (or (fx= i 0) is-hdr)))
-           (insts2 (cond
-                     ((not need-poll) insts1)
-                     ((fx= i 0) (xa-acr-p-insert-after-clo-self insts1 poll-inst nil))
-                     (t (cons poll-inst insts1))))
+           (insts2 (if need-poll (xa-acr-p-insert-poll insts1 poll-inst nil) insts1))
            (nblk (xa-air-mk-blk i bname bparams (xa-air-list-to-vec insts2) term1 (xa-air-blk-attrs blk))))
       (xa-acr-p-proc-blks blocks (fx+ i 1) nb fn-name user-fns valtbl rets preempt-p headers poll-inst
         (cons nblk acc) (fx+ n-rw (fx+ rw-i rw-t)) (fx+ n-polls (if need-poll 1 0))))))
@@ -801,8 +797,9 @@
 ;;; -O2 LICM and FFI loop versioning hoist `(l.i64.to.ptr a) (cap ffi)` out of safepoint-free loops, so the raw
 ;;; foreign `ptr` is live across the loop header. A preemption poll at that header is a GC safepoint, and rule P1
 ;;; forbids a `ptr` live across one. Before the polls go in, every use of such a pointer outside its defining block
-;;; reads a fresh copy defined at the top of the using block (after the poll) from the same `i64` operand, which
-;;; dominates the original definition and so the use. The machine code only loses the hoisted register move.
+;;; reads a fresh copy defined at the top of the using block (after its pinned `h.refine` prefix and the poll) from the
+;;; same `i64` operand, which dominates the original definition and so the use. The machine code only loses the hoisted
+;;; register move.
 
 ;; True when an instruction attribute list carries the `(cap ffi)` foreign-pointer marker.
 (def- xa-acr-p-rm-ffi-attr-p (attrs)
@@ -872,7 +869,7 @@
     (xa-air-list-to-vec (reverse acc))
     (xa-acr-p-rm-cat insts (fx+ i 1) n (cons (xa-air-v-inst-at insts i) acc))))
 
-;; Block b with its cross-block foreign-pointer uses rematerialized at its top, or blk itself when it has none.
+;; Block b with its cross-block foreign-pointer uses rematerialized after its pinned prefix, or blk itself without any.
 (def- xa-acr-p-rm-blk (blk (b i64) defs)
   (let* ((insts (xa-air-blk-insts blk))
          (n (xa-air-v-ninsts insts))
@@ -884,7 +881,8 @@
       (let* ((cs (xa-acr-p-rm-copies (reverse (cdr u1)) defs b nil (map)))
              (sinsts (xa-air-opt-subst-insts-if-changed (xa-acr-p-rm-cat insts 0 n nil) 0 n (cdr cs))))
         (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-          (xa-acr-p-rm-cat sinsts 0 n (car cs)) (xa-air-opt-subst-term term (cdr cs)) (xa-air-blk-attrs blk))))))
+          (xa-air-r1-prepend-vec (reverse (car cs)) sinsts 0 n nil) (xa-air-opt-subst-term term (cdr cs))
+          (xa-air-blk-attrs blk))))))
 
 ;; blocks[b..nb) through xa-acr-p-rm-blk, as a reversed-then-restored list.
 (def- xa-acr-p-rm-blks (blocks (b i64) (nb i64) defs acc)

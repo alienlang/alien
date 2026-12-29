@@ -65,6 +65,22 @@
           (record-pass tly label)
           (record-fail tly label (cat "rc=" (str (at r 0)) " " (short-diag (at r 1) (at r 2)))))))))
 
+;; Build tests/dw/dw_wide_domain_test.aln with --acr -O2 and run it. Loop headers of its parallel aggregation (scan-u8-8-gt of
+;; lib/dw/aql_exec_mods/aql_exec_par_ext.aln) begin with an `h.refine`, behind which their preemption polls must go.
+(def- run-dw-refine ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str)) -> Tally (!io !fs-ro !exec)
+  (let ((label "dw_wide_domain_test [alien --acr -O2 --strict-types]"))
+    (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
+      (record-skip tly (cat label ": build/alien CLI not found"))
+      (let* ((bin (sh/path-join work-dir "dw_wide_domain_acr_o2"))
+             (c (sh/exec-timeout 400 nil
+                  (list alien-cli "--acr" "--compiler" acr-comp "--lib-dir" "lib" "--lib-dir" "tests/dw" "--strict-types"
+                        "-O2" "--file" "tests/dw/dw_wide_domain_test.aln" "--bin" bin)
+                  ""))
+             (r (if (fx= (at c 0) 0) (sh/exec-timeout 200 nil (list bin "--call" "main") "") c)))
+        (if (and (fx= (at r 0) 0) (s/contains (at r 1) "PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges"))
+          (record-pass tly label)
+          (record-fail tly label (cat "build-rc=" (str (at c 0)) " rc=" (str (at r 0)) " " (short-diag (at r 1) (at r 2)))))))))
+
 ;; Stage 1: Verify the alien --acr CLI: its help text, a build to a file and a direct run with --acr-workers.
 (def- run-stage-cli ((tly Tally) (acr-comp str) (alien-cli (? str)) (work-dir str)) -> Tally (!io !fs-ro !exec)
   (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
@@ -1080,8 +1096,8 @@
 
 ;; The checks outside the fixture matrix, in schedule order; run-step runs each by its name.
 (def- step-names () -> StrList
-  (list "cli" "selftests" "cfg-http-tls" "jtbl-android" "model" "hook-negatives" "cli-fail-closed" "cached-cleanup"
-        "dwarf-caps" "tree-shake" "node-wire" "preempt-verify" "raft-sim" "pool-coord" "bench-cleanup" "unit-pool"))
+  (list "cli" "selftests" "cfg-http-tls" "jtbl-android" "dw-refine" "model" "hook-negatives" "cli-fail-closed"
+        "cached-cleanup" "dwarf-caps" "tree-shake" "node-wire" "preempt-verify" "raft-sim" "pool-coord" "bench-cleanup" "unit-pool"))
 
 ;; Run one check of step-names. Any other name is a failure, so that a misspelled unit cannot pass without a check.
 (def- run-step ((tly Tally) (su Suite) (step str)) -> Tally (!io !fs !fs-ro !exec !actors !try)
@@ -1096,6 +1112,7 @@
       ((equal step "selftests") (run-stage-selftests tly verbose))
       ((equal step "cfg-http-tls") (run-one-lib-fixture-matrix tly comp cli work-dir "t_w11a_cfg_http_tls" verbose t))
       ((equal step "jtbl-android") (run-jtbl-android-obj tly comp cli work-dir))
+      ((equal step "dw-refine") (run-dw-refine tly comp cli work-dir))
       ((equal step "model") (run-stage-model tly runner comp cli (get opts "skip-model")))
       ((equal step "hook-negatives") (run-stage-hook-negatives tly comp work-dir (hook-negative-cases)))
       ((equal step "cli-fail-closed") (run-stage-cli-fail-closed tly comp cli work-dir))

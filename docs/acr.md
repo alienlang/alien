@@ -355,7 +355,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 2. **Runtime rewriting:** Rewrites actor/parallel builtins (including first-class closures), routes `unix-*` and `acr_net` hooks to the socket reactor, routes filesystem/stdin/subprocess ops to the dirty pool, and lowers supervision/net hooks directly to `call.rt`/`tailcall.rt`.
 3. **Preemption checkpoint insertion:**
    - Finds AIR-L cycle headers via 3-color DFS, rejects raw `ptr` cycle params, and rematerializes hoisted foreign `(l.i64.to.ptr x) (cap ffi)` pointers so no raw `ptr` crosses a poll (AIR rule P1).
-   - Inserts `(call.rt (sym rt_acr_poll))` at block 0 and every cycle header (unless `--acr-coop`) and verifies with `xa-air-verify-mod-opts` (3-instruction x86-64 fast path: `sub qword ptr gs:[122880], 1; jle rt_acr_poll_slow; ret`).
+   - Inserts `(call.rt (sym rt_acr_poll))` at block 0 and every cycle header (unless `--acr-coop`), behind the block's leading `h.refine` instructions, and verifies with `xa-air-verify-mod-opts` (3-instruction x86-64 fast path: `sub qword ptr gs:[122880], 1; jle rt_acr_poll_slow; ret`).
 4. **Post-RA CFG verification (`xa-acr-verify-post-ra-cfg`):**
    - Runs after register allocation and peephole optimization on every user function, verifying complete jump-table coverage against emitted `xjtbl_*` metadata on both targets (allowing only validated scratch-temp restores before `jmp r11` on x86-64 and failing closed on any `r11` write or missing table).
    - Enforces zero poll-free cycles, zero unpolled external/indirect tail-jumps from every entry root (block 0, global labels, and address-taken labels such as catch landing pads, excluding dead local labels), and a `<= 100,000`-instruction straight-line bound.

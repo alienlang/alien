@@ -503,6 +503,8 @@
       ;; The cron, protobuf and dwarf_line switches whose x86-64 dispatch restores a temp between
       ;; the table load and `jmp r11`, compiled and run under the AArch64 CFG verifier.
       (lib-steps "4" 240 st (list "t_r98_acr_jtbl_restore") skip)
+      ;; Preemption polls behind the `h.refine` of a loop header, which only -O2 puts there.
+      (lib-steps "4" 240 st2 (list "t_acr_o2_refine_poll") skip)
       ;; Wave 12B: keep-alive head deltas, direct inline spawn arguments and cold pooled old-gen slabs.
       (lib-steps "4" 240 nil (list "t_w12b_http_varied_rss") skip)
       (lib-steps "1" 240 nil (list "t_w12b_http_varied_rss") " W=1")
