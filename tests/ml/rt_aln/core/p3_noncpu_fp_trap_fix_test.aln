@@ -6,7 +6,8 @@
 ;;; Every site now uses bit constructed constants with zero runtime trap, with the same
 ;;; idiom as the cpu fix. This suite calls the REAL fixed functions below with traps
 ;;; armed or flags fetched, at whatever optimization level the suite binary is built:
-;;;   - submods_vk_metal      MTL_SOFTMAX, MTL_SDPA      (2 sites, try-dispatch !ffi)
+;;;   - submods_vk_metal      MTL_SOFTMAX (NaN and all minus-infinite rows), MTL_SDPA
+;;;                             (2 sites, try-dispatch !ffi)
 ;;;   - cpu.vision_audio      CPU_MAX_POOL2D, LOG_MEL    (4 sites, registry; the only
 ;;;                                                      !dyn in this file, exactly as
 ;;;                                                      the cpu trap suite; production
@@ -15,27 +16,31 @@
 ;;; cuda_recsys_ext_ctx and dist_io_wire_fmt. Importing the cpu vision module together with
 ;;; cuda_core_vision_plan fails the capability check on escaping closures, so those 12 sites
 ;;; run in probe B (p3_noncpu_fp_trap_fix_probe_b.aln) in the same process group but a
-;;; separate binary. This main suite compiles probe B at -O2, -O1 and -O1 --gc-size 65536
-;;; and runs each binary, asserting exit 0. Probe B also covers feenableexcept directly,
-;;; and the source scan below covers all 18 sites statically.
+;;; separate binary. Probe B also covers the Hopper emitters, the RecSys math leaves
+;;; and the vision fin? test. This main suite compiles probe B at -O2, -O1 and
+;;; -O1 --gc-size 65536 and runs each binary, asserting exit 0. Probe B also covers
+;;; armed traps directly via dlsym lookup, and the source scan below covers all nine
+;;; fixed files statically, including when no C linker is present.
 ;;; A dynamic positive control (a runtime zero loaded from heap memory, never a folded
 ;;; literal) proves the flags are live. FP masks are per arch (glibc): x86-64 FE_INVALID
 ;;; 1, FE_DIVBYZERO 4, FE_OVERFLOW 8 (trap mask 13, FE_ALL_EXCEPT 61); AArch64 1, 2, 4
-;;; (trap mask 7, ALL_EXCEPT 31). macOS (Darwin) has no feenableexcept, so the whole
-;;; suite prints [SKIP] there via testkit.
+;;; (trap mask 7, ALL_EXCEPT 31). macOS (Darwin) and musl may lack feenableexcept, so
+;;; the symbols are resolved via dlsym(RTLD_DEFAULT, ...) and the suite prints [SKIP]
+;;; there via testkit when the lookup returns null.
 ;;; And because run_ml_tests compiles every rt_aln suite at -O2 (where the old literals
 ;;; fold to constants and cannot trap), the -O2 parent ALSO compiles this very file at
 ;;; -O1 and at -O1 --gc-size 65536 into temp binaries and runs them with the child flag
 ;;; set, asserting exit 0. The children do not recurse.
-;;; A source scan asserts none of the old trap literals remain in the six fixed files,
-;;; so reverting any single site fails even when its branch is defensive.
+;;; A source scan asserts none of the old trap forms remain in the nine fixed files
+;;; (the (/ 1.0 0.0) divides and the (f64- v v) finite checks), so reverting any
+;;; single site fails even when its branch is defensive.
 ;;;
 ;;; Build and run from the repository root at each optimization level, for example:
-;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_o2 --link-lib m --link-lib dl --link-lib pthread
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --lib-dir ext/ml/hopper --lib-dir ext/ml/kernels/rt_cuda_mods --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_recsys_ext --lib-dir ext/ml/rt_aln/dist --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_o2 --link-lib m --link-lib dl --link-lib pthread
 ;;;   /tmp/fptrapnc_o2
-;;;   build/alien -O1 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_o1 --link-lib m --link-lib dl --link-lib pthread
+;;;   build/alien -O1 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --lib-dir ext/ml/hopper --lib-dir ext/ml/kernels/rt_cuda_mods --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_recsys_ext --lib-dir ext/ml/rt_aln/dist --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_o1 --link-lib m --link-lib dl --link-lib pthread
 ;;;   /tmp/fptrapnc_o1
-;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_gc --link-lib m --link-lib dl --link-lib pthread
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/submods --lib-dir ext/ml/hopper --lib-dir ext/ml/kernels/rt_cuda_mods --lib-dir ext/ml/rt_aln/cuda --lib-dir ext/ml/rt_aln/cuda_recsys_ext --lib-dir ext/ml/rt_aln/dist --file tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln --link-exe /tmp/fptrapnc_gc --link-lib m --link-lib dl --link-lib pthread
 ;;;   /tmp/fptrapnc_gc
 ;;; Discovered as tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln by
 ;;; tests/ml/run_ml_tests.aln rt_aln (compiled, not alien-run).
@@ -53,8 +58,19 @@
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-fe-clear "feclearexcept" ((e i32)) -> i32)
 (extern-c c-fe-test "fetestexcept" ((e i32)) -> i32)
-(extern-c c-fe-enable "feenableexcept" ((e i32)) -> i32)
-(extern-c c-fe-disable "fedisableexcept" ((e i32)) -> i32)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+
+;; feenableexcept and fedisableexcept are resolved at runtime via dlsym(RTLD_DEFAULT, ...)
+;; (0 on glibc and musl) instead of linked directly, so macOS and musl link cleanly.
+;; Both helpers return -1 when the symbol is missing, and callers skip gracefully.
+(def- fe-enable! ((e i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "feenableexcept")))
+    (if (fx= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f e))))
+
+;; Resolves fedisableexcept via dlsym(RTLD_DEFAULT, ...), or -1 when missing (see fe-enable!).
+(def- fe-disable! ((e i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "fedisableexcept")))
+    (if (fx= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f e))))
 
 ;; FP exception masks for one host. trap = INVALID | DIVBYZERO | OVERFLOW (the three under
 ;; test); allex = FE_ALL_EXCEPT (clear mask); inv/div/ovf = the single bits for the controls.
@@ -163,8 +179,9 @@
                              (chk "ldexp-style scale by POS-INF stays trap clean" (f64= scaled pos)))))))))
 
 ;; Restores the FP environment after all checks: disarm the trap mask and clear the flags.
+;; Missing fedisableexcept (musl, macOS) is harmless: the disable helper returns -1.
 (def- restore-fp! ((m Masks)) -> i64 !ffi
-  (progn (c-fe-disable (masks-trap m)) (c-fe-clear (masks-allex m)) 0))
+  (progn (fe-disable! (masks-trap m)) (c-fe-clear (masks-allex m)) 0))
 
 ;; Decimal handle of a submods slot, as it travels in verb arguments.
 (def- sub-handle ((h i64)) -> str (str h))
@@ -227,6 +244,29 @@
            (sum (f64+ (sub-rf st y 0) (sub-rf st y 1))))
       (fx+ bad (fx+ (chk "sub: finite softmax ok" (and (pairp r) (eq (car r) 'ok)))
                     (chk "sub: finite softmax sums to one" (and (f64> sum 0.999999) (f64< sum 1.000001))))))))
+
+;; submods softmax minus-infinite row: an all -Inf f32 row through MTL_SOFTMAX must
+;; give NaN outputs trap clean. This executes row-max from 0.0 - Inf and finite-p on
+;; -Inf, so the old (f64- x x) finite test traps FE_INVALID at -O1.
+(def- sub-softmax-ninf! ((m Masks) (st k/RtState)) -> i64 (!io !ffi)
+  (let* ((x (sub-alloc st 4))
+         (y (sub-alloc st 4)))
+    (sub-wb! st x 0 4286578688)
+    (sub-wb! st x 1 4286578688)
+    (sub-wb! st x 2 4286578688)
+    (sub-wb! st x 3 4286578688)
+    (sub-fill-vals! st y 0 '(0.0 0.0 0.0 0.0))
+    (clear-flags! m)
+    (let* ((r (m/submods-vk-metal-try-dispatch st "MTL_SOFTMAX" (list (sub-handle x) (sub-handle y) "1" "4")))
+           (bad (expect-clean m "sub: minus-inf softmax stays trap clean"))
+           (d0 (nan? (sub-rf st y 0)))
+           (d1 (nan? (sub-rf st y 1)))
+           (d2 (nan? (sub-rf st y 2)))
+           (d3 (nan? (sub-rf st y 3))))
+      (fx+ bad
+        (fx+
+          (chk "sub: minus-inf softmax ok" (and (pairp r) (eq (car r) 'ok)))
+          (chk "sub: minus-inf softmax gives NaN" (and d0 d1 d2 d3)))))))
 
 ;; submods sdpa: an SDPA row with a +Inf score must give NaN trap clean. This executes
 ;; the score-max +Inf check and the sdpa-row NaN fill (the inf and qnan helpers).
@@ -354,12 +394,21 @@
   (let ((repo (repo-path)))
     (if (fx> (len repo) 0) (sh/path-join repo rel) rel)))
 
-;; True when a production file still holds a trap literal, printed for the mutant kill.
+;; True when a production file still holds a trap form, printed for the mutant kill.
+;; The Hopper emitters built constants with (/ 1.0 0.0) style divides, which -O2 folds
+;; to a constant so no runtime trap fires; the scan is the only backstop at -O2.
+;; The finite checks used (f64- v v) self subtraction on Inf and NaN, which traps
+;; FE_INVALID at every optimization level; both spellings are scanned.
 (def- has-trap-literal ((text str)) -> bool
   (or (s/contains text "(f64/ 1.0 0.0)")
     (s/contains text "(f64/ -1.0 0.0)")
     (s/contains text "(f64/ 0.0 0.0)")
-    (s/contains text "(f64/ (if neg")))
+    (s/contains text "(f64/ (if neg")
+    (s/contains text "(/ 1.0 0.0)")
+    (s/contains text "(/ -1.0 0.0)")
+    (s/contains text "(/ 0.0 0.0)")
+    (s/contains text "(f64- (car r) (car r))")
+    (s/contains text "(f64- x x)")))
 
 ;; Source scan of one file: fails when a trap literal remains. This is the static
 ;; backstop that makes reverting any single site fail, including defensive branches.
@@ -372,14 +421,18 @@
        (progn (print (cat "FAIL source scan: trap literal remains in " rel)) 1))
       (t 0))))
 
-;; Source scan over all six fixed files.
+;; Source scan over all nine fixed files (the six non-cpu sites, the two Hopper emitters
+;; and the RecSys math leaves).
 (def- sources-clean! () -> i64 (!io !exec !fs-ro !try)
   (fx+ (source-clean! "ext/ml/rt_aln/cpu/vision_audio.aln")
        (fx+ (source-clean! "ext/ml/rt_aln/cuda/cuda_core_vision_plan.aln")
             (fx+ (source-clean! "ext/ml/rt_aln/cuda_recsys_ext/cuda_recsys_ext.aln")
                  (fx+ (source-clean! "ext/ml/rt_aln/cuda_recsys_ext/cuda_recsys_ext_ctx.aln")
                       (fx+ (source-clean! "ext/ml/rt_aln/dist/dist_io_wire_fmt.aln")
-                           (source-clean! "ext/ml/rt_aln/submods/submods_vk_metal.aln")))))))
+                           (fx+ (source-clean! "ext/ml/rt_aln/submods/submods_vk_metal.aln")
+                                (fx+ (source-clean! "ext/ml/hopper/h100_b2_embed.aln")
+                                     (fx+ (source-clean! "ext/ml/hopper/h100_b2_embed_fa_f64.aln")
+                                          (source-clean! "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln"))))))))))
 
 ;; Runs build steps of a child in dir and checks the child exit and pass marker.
 (def- child-in! ((ap str) (dir str) (opts (list str)) (label str)) -> i64 (!io !exec !fs-ro !try)
@@ -393,8 +446,10 @@
          (rec (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda_recsys_ext") "ext/ml/rt_aln/cuda_recsys_ext"))
          (dist (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/dist") "ext/ml/rt_aln/dist"))
          (sub (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/submods") "ext/ml/rt_aln/submods"))
+         (hop (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/hopper") "ext/ml/hopper"))
+         (mods (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/rt_cuda_mods") "ext/ml/kernels/rt_cuda_mods"))
          (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln") "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_test.aln"))
-         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" rec "--lib-dir" dist "--lib-dir" sub "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
+         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" rec "--lib-dir" dist "--lib-dir" sub "--lib-dir" hop "--lib-dir" mods "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
          (build (sh/exec-cmd argv "")))
     (if (not (fx= (at build 0) 0))
       (progn (print (cat "FAIL " label " child build: " (at build 1) (at build 2))) 1)
@@ -405,9 +460,14 @@
              (fx+ (chk (cat label " child printed its pass marker") (s/contains (at run 1) "[PASS]"))
                   (chk (cat label " child printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL")))))))))
 
-;; Runs build steps of probe B in dir and checks its exit and pass marker.
-(def- probe-in! ((ap str) (dir str) (opts (list str)) (label str)) -> i64 (!io !exec !fs-ro !try)
+;; Runs build steps of probe B in dir and checks its exit and pass marker. The
+;; RecSys math leaves are freestanding (no (module ...) header to import), so they
+;; are built to an object at the same level and linked in with the probe object
+;; via the host C linker; the probe calls them through extern-c.
+(def- probe-in! ((ap str) (cc (list str)) (dir str) (opts (list str)) (label str)) -> i64 (!io !exec !fs-ro !try)
   (let* ((bin (cat dir "/probe_b_child"))
+         (probe-o (cat dir "/probe_b.o"))
+         (math-o (cat dir "/math_leaves.o"))
          (repo (repo-path))
          (lib (if (fx> (len repo) 0) (sh/path-join repo "lib") "lib"))
          (kern (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels") "ext/ml/kernels"))
@@ -417,28 +477,39 @@
          (rec (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda_recsys_ext") "ext/ml/rt_aln/cuda_recsys_ext"))
          (dist (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/dist") "ext/ml/rt_aln/dist"))
          (sub (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/submods") "ext/ml/rt_aln/submods"))
+         (hop (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/hopper") "ext/ml/hopper"))
+         (mods (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/rt_cuda_mods") "ext/ml/kernels/rt_cuda_mods"))
          (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_probe_b.aln") "tests/ml/rt_aln/core/p3_noncpu_fp_trap_fix_probe_b.aln"))
-         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" rec "--lib-dir" dist "--lib-dir" sub "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
-         (build (sh/exec-cmd argv "")))
-    (if (not (fx= (at build 0) 0))
-      (progn (print (cat "FAIL " label " probe build: " (at build 1) (at build 2))) 1)
-      (let ((run (sh/exec-in-dir dir (list (cons "FP_TRAP_IN_CHILD" "1") (cons "FP_TRAP_REPO_DIR" (or (sh/cwd) "."))) (list bin) "")))
-        (if (fx> (len (at run 1)) 0) (print (s/rstrip-nl (at run 1))) nil)
-        (if (fx> (len (at run 2)) 0) (print (s/rstrip-nl (at run 2))) nil)
-        (fx+ (chk (cat label " probe exited 0") (fx= (at run 0) 0))
-             (fx+ (chk (cat label " probe printed its pass marker") (s/contains (at run 1) "[PASS]"))
-                  (chk (cat label " probe printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL")))))))))
+         (math-src (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln") "ext/ml/kernels/rt_cuda_mods/rt_recsys_math_leaves.aln"))
+         (libdir-list (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--lib-dir" rec "--lib-dir" dist "--lib-dir" sub "--lib-dir" hop "--lib-dir" mods))
+         (math-build (sh/exec-cmd (append (list ap) (append opts (append libdir-list (list "--lib" "--out-obj" math-o "--file" math-src)))) "")))
+    (cond
+      ((not (fx= (at math-build 0) 0))
+       (progn (print (cat "FAIL " label " math-leaves build: " (at math-build 1) (at math-build 2))) 1))
+      (t
+       (let ((build (sh/exec-cmd (append (list ap) (append opts (append libdir-list (list "--file" src "--out-obj" probe-o)))) "")))
+         (if (not (fx= (at build 0) 0))
+           (progn (print (cat "FAIL " label " probe build: " (at build 1) (at build 2))) 1)
+           (let ((link (sh/exec-cmd (append cc (list probe-o math-o "-o" bin "-ldl" "-lpthread" "-lm")) "")))
+             (if (not (fx= (at link 0) 0))
+               (progn (print (cat "FAIL " label " probe link: " (at link 1) (at link 2))) 1)
+               (let ((run (sh/exec-in-dir dir (list (cons "FP_TRAP_IN_CHILD" "1") (cons "FP_TRAP_REPO_DIR" (or (sh/cwd) "."))) (list bin) "")))
+                 (if (fx> (len (at run 1)) 0) (print (s/rstrip-nl (at run 1))) nil)
+                 (if (fx> (len (at run 2)) 0) (print (s/rstrip-nl (at run 2))) nil)
+                 (fx+ (chk (cat label " probe exited 0") (fx= (at run 0) 0))
+                      (fx+ (chk (cat label " probe printed its pass marker") (s/contains (at run 1) "[PASS]"))
+                           (chk (cat label " probe printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL"))))))))))))))
 
 ;; Compiles this file at -O1 and at -O1 --gc-size 65536, plus probe B at -O2, -O1 and
 ;; -O1 --gc-size 65536, into temp binaries and runs each once, unless already in a child.
-(def- child-spawn! ((ap str)) -> i64 (!io !exec !fs-ro !try)
+(def- child-spawn! ((ap str) (cc (list str))) -> i64 (!io !exec !fs-ro !try)
   (if (equal (or (sh/getenv "FP_TRAP_IN_CHILD") "") "1")
     0
     (fx+ (sh/with-temp-dir "fptrapnc-o1" (lambda ((dir str)) -> i64 (child-in! ap dir (list "-O1") "-O1")))
          (fx+ (sh/with-temp-dir "fptrapnc-gc" (lambda ((dir str)) -> i64 (child-in! ap dir (list "-O1" "--gc-size" "65536") "-O1-GC64K")))
-              (fx+ (sh/with-temp-dir "fptrapnc-p-o2" (lambda ((dir str)) -> i64 (probe-in! ap dir (list "-O2") "probe-O2")))
-                   (fx+ (sh/with-temp-dir "fptrapnc-p-o1" (lambda ((dir str)) -> i64 (probe-in! ap dir (list "-O1") "probe-O1")))
-                        (sh/with-temp-dir "fptrapnc-p-gc" (lambda ((dir str)) -> i64 (probe-in! ap dir (list "-O1" "--gc-size" "65536") "probe-O1-GC64K")))))))))
+              (fx+ (sh/with-temp-dir "fptrapnc-p-o2" (lambda ((dir str)) -> i64 (probe-in! ap cc dir (list "-O2") "probe-O2")))
+                   (fx+ (sh/with-temp-dir "fptrapnc-p-o1" (lambda ((dir str)) -> i64 (probe-in! ap cc dir (list "-O1") "probe-O1")))
+                        (sh/with-temp-dir "fptrapnc-p-gc" (lambda ((dir str)) -> i64 (probe-in! ap cc dir (list "-O1" "--gc-size" "65536") "probe-O1-GC64K")))))))))
 
 ;; Finds the alien CLI binary: build/alien from the repo root, else alien on PATH.
 (def- probe-alien () -> str (!fs-ro !exec)
@@ -456,14 +527,15 @@
   (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
 
 ;; One in-process run of every check, plus all children unless already inside one.
-(def- run-all! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState) (sub k/RtState) (ap str))
+(def- run-all! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState) (sub k/RtState) (ap str) (cc (list str)))
     -> i64 (!io !ffi !exec !fs-ro !try !dyn !actors)
   (fx+ (sum-fails (list (control-div-zero! m) (control-zero-zero! m) (control-overflow! m)
                         (constants-clean! m) (sub-softmax! m sub) (sub-softmax-finite! m sub)
+                        (sub-softmax-ninf! m sub)
                         (sub-sdpa! m sub) (va-max-pool! m reg st) (va-log-mel! m reg st)
                         (va-bad-floor! m reg st) (sources-clean!))
                        0)
-       (child-spawn! ap)))
+       (child-spawn! ap cc)))
 
 (def main () -> i64 (!io !ffi !exec !fs-ro !try !dyn !actors)
   (let ((os (uname-arg "-s"))
@@ -480,13 +552,17 @@
           (let* ((ap (probe-alien))
                  (cc (ch/cc-command)))
             (if (or (equal ap "") (null cc))
-              (progn (tk/skip-suite! "rt_aln/core/p3_noncpu_fp_trap_fix_test.aln"
-                                     (if (equal ap "") "build/alien not found" "no C linker found"))
-                     0)
+              (let ((scan (sources-clean!)))
+                (if (fx= scan 0)
+                  (progn (tk/skip-suite! "rt_aln/core/p3_noncpu_fp_trap_fix_test.aln"
+                                         (if (equal ap "") "build/alien not found" "no C linker found"))
+                         0)
+                  (progn (print "[FAIL] rt_aln/core/p3_noncpu_fp_trap_fix_test.aln source scan failed without C linker")
+                         1)))
               (let* ((reg (va/register-vision-audio-verbs! (rt/verb-registry-new)))
                      (st (rt/rt-state-new 1))
                      (sub (k/session-new "cpu" "cpu" nil nil nil nil))
-                     (bad (run-all! masks reg st sub ap)))
+                     (bad (run-all! masks reg st sub ap cc)))
                 (restore-fp! masks)
                 (k/session-end sub)
                 (rt/rt-state-destroy! st)

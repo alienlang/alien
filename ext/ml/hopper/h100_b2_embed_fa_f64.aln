@@ -34,7 +34,7 @@
   (def f64-exp-neg ((dst-var str) (src-e any)) -> (list any)
     (let ((sx (cg/c-var 'f64 "ex_src")) (ek (cg/c-var 'f64 "ex_k")) (rek (cg/c-var 's32 "ex_rk"))
           (er (cg/c-var 'f64 "ex_r")) (ep (cg/c-var 'f64 "ex_p"))
-          (qnan (cg/c-lit 'f64 (/ 0.0 0.0))))
+          (qnan (cg/c-lit 'f64 (bits->f64 9221120237041090560))))
       (list
         (cg/c-set "ex_src" 'f64 src-e)
         (cg/c-if (cg/c-cmp-u 'nan 'f64 sx sx)
@@ -81,8 +81,8 @@
   ;; Builds exact FP64 row attention fallback statements for row qr_var (D in {64, 128}, causal bool).
   (def exact-row-f64-stmts ((d i64) (causal bool) (qr-var str)) -> (list any)
     (let* ((chunks (fx/ d 32))
-           (ninf (cg/c-lit 'f64 (/ -1.0 0.0)))
-           (qnan (cg/c-lit 'f64 (/ 0.0 0.0)))
+           (ninf (cg/c-lit 'f64 (bits->f64 18442240474082181120)))
+           (qnan (cg/c-lit 'f64 (bits->f64 9221120237041090560)))
            (qnan32 (cg/c-lit 'f32 (f32-bits->f64 2143289344)))
            (lane64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-var 'u32 "lane")) (cg/c-lit 'u64 1)))
            (fd-m (cg/c-var 'f64 "ex_m")) (fd-l (cg/c-var 'f64 "ex_l"))

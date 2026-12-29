@@ -421,7 +421,7 @@
 
   ;; Finite binary64 value of a decimal or C hex float token, or nil.
   (def parse-f64 ((s str)) -> any
-    (let ((r (float-value s))) (if (or (null r) (not (f64= (f64- (car r) (car r)) 0.0))) nil (car r))))
+    (let ((r (float-value s))) (if (or (null r) (not (u64< (u64-and (f64->bits (car r)) 9223372036854775807) 9218868437227405312))) nil (car r))))
 
   ;; A DYN_EMB float, or nil. 0x and exactly 16 hex digits are the bits of a binary64 value, which is what the client of
   ;; ml.dyn_emb_rt sends. Another token is a decimal or C hex float, or an infinity or NaN by name. As in the C runtime, a value
@@ -432,10 +432,10 @@
         (bc/bits-to-f64 (cons (fix (mod (cdr raw) 4294967296)) (fix (/ (cdr raw) 4294967296))))
         (let ((r (float-value s)))
           (cond ((null r) (named-float (bytes-ascii-downcase (sub s (sign-end s 0) n)) (and (fx> n 0) (fx= (byte s 0) 45))))
-                ((and (f64= (f64- (car r) (car r)) 0.0) (not (and (f64= (car r) 0.0) (cdr r)))) (car r))
+                ((and (u64< (u64-and (f64->bits (car r)) 9223372036854775807) 9218868437227405312) (not (and (f64= (car r) 0.0) (cdr r)))) (car r))
                 (t nil))))))
 
-  ;; An infinity or NaN by name, or nil.
+  ;; An infinity or NaN by name, or nil, built from bits so traps never see a divide.
   (def- named-float ((s str) (neg bool)) -> any
     (case s (("inf" "infinity") (if neg (bits->f64 18442240474082181120) (bits->f64 9218868437227405312))) ("nan" (bits->f64 9221120237041090560)) (else nil)))
 

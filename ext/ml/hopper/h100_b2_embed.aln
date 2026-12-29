@@ -61,7 +61,7 @@
 
   ;; Emits zero-row-guarded L2 normalize + BF16 store from fd_mv into [op].
   (def- pl-store-bf16 ((op-e any)) -> (list any)
-    (let ((mv (cg/c-var 'f64 "fd_mv")) (pinf (cg/c-lit 'f64 (/ 1.0 0.0))))
+    (let ((mv (cg/c-var 'f64 "fd_mv")) (pinf (cg/c-lit 'f64 (bits->f64 9218868437227405312))))
       (list
         (cg/c-let "zok" 'bool (cg/c-binop 'bool 'bit-and (cg/c-var 'bool "invz") (cg/c-cmp 'lt 'f64 (cg/c-unop 'f64 'abs mv) pinf)))
         (cg/c-st 'global 'u16 op-e
@@ -145,7 +145,7 @@
   ;; Loads sm_mean[8*di+0..7], applies zero-row-guarded invn L2 norm, and packs into hv[0..3] for st.v4.u32.
   (def- pool-v4-norm ((i i64) (acc (list any))) -> (list any)
     (if (fx>= i 4) (reverse acc)
-      (let* ((pinf (cg/c-lit 'f64 (/ 1.0 0.0)))
+      (let* ((pinf (cg/c-lit 'f64 (bits->f64 9218868437227405312)))
              (i0 (fx* i 2)) (i1 (fx+ i0 1))
              (m0 (cg/c-ld 'f64 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_off") (cg/c-lit 'u32 (fx* i0 8)))))
              (m1 (cg/c-ld 'f64 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "sm_off") (cg/c-lit 'u32 (fx* i1 8)))))

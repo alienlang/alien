@@ -73,8 +73,8 @@
   (def parse-i32 ((s any) (lo int) (hi int)) -> any
     (let ((v (parse-i64 s))) (if (and v (>= v lo) (<= v hi)) v nil)))
 
-  ;; True for a finite double.
-  (def fin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; True for a finite double, by exponent bits so +Inf, -Inf and NaN never raise FE_INVALID.
+  (def fin? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
 
   ;; True when the binary32 rounding of x is finite.
   (def f32-fin? ((x f64)) -> bool (fin? (f32-round x)))
