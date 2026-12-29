@@ -1,0 +1,92 @@
+;;; tests/audio_rt/plugin_destroy_test_mods/plugin_destroy_checks.aln -- Live destroy runs and planted-fault checks for plugin_destroy_test.aln.
+
+(module plugin_destroy_test_mods.plugin_destroy_checks
+  (export live-rounds run-in)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (Job Done pool-by-label result-of))
+  (import bridges.leaf_suite_helpers :only (map-l count-p bad))
+  (import plugin_destroy_test_mods.plugin_destroy_faults :only (Run Fault faults plant))
+  (import plugin_destroy_test_mods.plugin_destroy_builds :only (shim-src leaf-jobs alien-jobs c-job c-jobs link-job live-link run-job stage))
+
+  ;; ---- Checks ----
+  ;; A live run ends with its last line and exit code 0.
+  (def- live-ok ((done Done) (rounds str) (mode str)) -> bool !io
+    (let ((r (result-of done (cat "run " mode))))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (cat "destroy cases passed: " rounds " rounds, 0 mismatches")))
+        (progn (print (cat "[OK] plugin_destroy_test (" mode ": " rounds " rounds of every CLAP and WASAPI case)")) t)
+        (bad (cat "[FAIL] plugin_destroy_test (" mode ") exit " (str (at r 0)) ":\n" (at r 1) (at r 2))))))
+
+  ;; One planted run: its fault's number, the fault and the run.
+  (type Planted (tuple i64 Fault Run))
+  (def- fault-obj ((p Planted)) -> str (cat "fault-" (str (at p 0)) "-" (at (at p 2) 0)))
+  (def- fault-label ((p Planted)) -> str (cat (at (at p 1) 0) ": " (at (at p 1) 1) ", " (at (at p 2) 0) " " (at (at p 2) 1)))
+
+  ;; Each run of each fault whose mode this host can build.
+  (def- planted ((fs (list Fault)) (i i64) (modes (list str))) -> (list Planted)
+    (if (null fs) nil
+      (append (map-l (lambda ((r Run)) -> Planted (vec i (car fs) r)) (runs-in (at (car fs) 5) modes)) (planted (cdr fs) (fx+ i 1) modes))))
+  (def- runs-in ((rs (list Run)) (modes (list str))) -> (list Run)
+    (cond ((null rs) nil)
+          ((null (member (at (car rs) 0) modes)) (runs-in (cdr rs) modes))
+          (t (cons (car rs) (runs-in (cdr rs) modes)))))
+
+  ;; The runs that need a binary of their own. A fault's two runs in one mode share it, and stand next to each other.
+  (def- builds ((ps (list Planted)) (last str)) -> (list Planted)
+    (cond ((null ps) nil)
+          ((equal (fault-obj (car ps)) last) (builds (cdr ps) last))
+          (t (cons (car ps) (builds (cdr ps) (fault-obj (car ps)))))))
+
+  ;; Compile and link a faulty copy in the shim's place.
+  (def- fault-compile ((cc str) (root str) (dir str) (p Planted)) -> Job
+    (c-job cc root dir (at (at p 2) 0) (sh/dirname (shim-src (at (at p 1) 0))) (sh/path-join dir (cat "fault-" (str (at p 0)) ".c")) (cat (fault-obj p) ".o")))
+  (def- fault-link ((cc str) (dir str) (p Planted)) -> Job
+    (let* ((mode (at (at p 2) 0)) (obj (cat (fault-obj p) ".o")) (clap? (equal (at (at p 1) 0) "clap")))
+      (link-job cc dir mode (if clap? obj (cat "clap-" mode ".o")) (if clap? (cat "wasapi-" mode ".o") obj) (fault-obj p))))
+
+  ;; A fault counts only when its run fails with the report it names. A plain run must name the faulty shim, too.
+  (def- killed ((done Done) (p Planted)) -> bool !io
+    (let* ((r (result-of done (fault-label p))) (want (at p 2)) (is-plain (equal (at want 0) "plain")))
+      (or (and (fx= (at r 0) (if is-plain 1 99)) (s/contains (at r 2) (cat (at want 2) (if is-plain (cat (at (at p 1) 0) " ") ""))))
+          (bad (cat "[FAIL] plugin_destroy_test: fault survived (" (fault-label p) ") exit " (str (at r 0)) ":\n" (at r 1) (at r 2))))))
+
+  ;; Write, build and run every planted fault.
+  (def- check-faults ((cc str) (root str) (dir str) (modes (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((fs (faults)) (ps (planted fs 0 modes)) (bs (builds ps "")))
+      (map-l (lambda ((p Planted)) -> bool
+               (write-file (sh/path-join dir (cat "fault-" (str (at p 0)) ".c"))
+                           (plant (read-file (sh/path-join root (shim-src (at (at p 1) 0)))) (at p 1))) t) ps)
+      (and (stage "fault compile" (map-l (lambda ((p Planted)) -> Job (fault-compile cc root dir p)) bs))
+           (stage "fault link" (map-l (lambda ((p Planted)) -> Job (fault-link cc dir p)) bs))
+           (let* ((jobs (map-l (lambda ((p Planted)) -> Job (run-job dir (fault-label p) (at (at p 2) 0) (at (at p 2) 1) (fault-obj p) "2")) ps))
+                  (done (pool-by-label "plugin_destroy_test faults" jobs nil))
+                  (n (count-p (lambda ((p Planted)) -> bool (killed done p)) ps)))
+             (and (fx= n (len ps))
+                  (progn (print (cat "[OK] plugin_destroy_test (" (str (len fs)) " planted C faults, " (str n) " failing runs)")) t))))))
+
+  ;; Active build/run modes: plain, ASan+UBSan and TSan always run unless ALIEN_AUDIO_RT_NO_SANITIZERS=1 is set explicitly.
+  (def- active-modes () -> (list str) (!io !exec)
+    (if (equal (or (sh/getenv "ALIEN_AUDIO_RT_NO_SANITIZERS") "") "1")
+      (progn (print "[SKIP] plugin_destroy_test: sanitizers skipped (ALIEN_AUDIO_RT_NO_SANITIZERS=1)") (list "plain"))
+      (list "plain" "asan" "tsan")))
+
+  ;; Live rounds to run, or "" when ADSP_DESTROY_ROUNDS isn't a decimal number from 1 to 999999.
+  (def live-rounds () -> str !exec
+    (let ((r (or (sh/getenv "ADSP_DESTROY_ROUNDS") "20")))
+      (if (and (s/digits-p r) (fx<= (len r) 6) (not (s/starts-with r "0")))
+        r
+        "")))
+
+  ;; Build every object once, run the live shims in each mode, then the faults.
+  (def run-in ((root str) (dir str) (cc str) (tgt str) (rounds str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((modes (active-modes)))
+      (if (and (stage "leaves" (append (alien-jobs root dir tgt) (leaf-jobs root dir tgt)))
+               (stage "compile" (flat-map (lambda ((m str)) -> (list Job) (c-jobs cc root dir m)) modes))
+               (stage "link" (map-l (lambda ((m str)) -> Job (live-link cc dir m)) modes)))
+        (let ((done (pool-by-label "plugin_destroy_test run"
+                      (map-l (lambda ((m str)) -> Job (run-job dir (cat "run " m) m "all" (cat "live-" m) rounds)) modes) nil)))
+          (if (and (fx= (count-p (lambda ((m str)) -> bool (live-ok done rounds m)) modes) (len modes)) (check-faults cc root dir modes)) 0 1))
+        1)))
+  (def- flat-map ((f (fn (str) (list Job))) (xs (list str))) -> (list Job)
+    (if (null xs) nil (append (f (car xs)) (flat-map f (cdr xs)))))
+)

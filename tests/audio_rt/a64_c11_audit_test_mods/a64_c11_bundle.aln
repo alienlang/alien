@@ -1,0 +1,66 @@
+;;; tests/audio_rt/a64_c11_audit_test_mods/a64_c11_bundle.aln -- CLI A64 bundle verification and emitted C11 source pins for a64_c11_audit_test.aln.
+
+(module a64_c11_audit_test_mods.a64_c11_bundle
+  (export test-cli-a64-bundle test-c11-pins)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.emit_c11 :as c11)
+  (import audio_rt.obj_macho :as om)
+  (import audio_rt.a64_audit :as au)
+  (import audio_rt.manifest :as man)
+  (import a64_c11_audit_test_mods.a64_c11_audits :only (suite-fail))
+
+  ;; Verify `examples/audio_rt/emit_kernel.aln biquad8 <dir> a64` produces valid audited artifacts with matching SHA-256.
+  (def test-cli-a64-bundle ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((abs-tmp (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
+           (outd (sh/path-join abs-tmp "cli_a64"))
+           (r (sh/exec-in-dir root nil
+                              (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                    (sh/path-join root "examples/audio_rt/emit_kernel.aln") "biquad8" outd "a64")
+                              "")))
+      (if (not (fx= (at r 0) 0))
+        (suite-fail (cat "[FAIL] emit_kernel a64 failed: " (at r 2)))
+        (let* ((p (kw1/w1-biquad8 t))
+               (rd (lambda ((nm str)) -> str (read-file (sh/path-join outd (cat "adsp_w1_biquad8" nm)))))
+               (ef (rd ".android.arm64.o")) (mf (rd ".macos.arm64.o"))
+               (if-b (rd ".ios.arm64.o")) (sf (rd ".iossim.arm64.o")) (mt (rd ".a64.manifest.json"))
+               (mach (lambda ((plat i64) (bs str)) -> bool (null (au/audit-a64-macho p plat bs))))
+               (ok-aud (and (null (au/audit-a64-elf p ef)) (mach (om/PLAT-MACOS) mf)
+                            (mach (om/PLAT-IOS) if-b) (mach (om/PLAT-IOSSIM) sf)))
+               (sha (lambda ((bs str)) -> bool (s/contains mt (man/sha256-hex bs))))
+               (ok-sha (and (sha ef) (sha mf) (sha if-b) (sha sf))))
+          (if (and ok-aud ok-sha) 0 (suite-fail "[FAIL] cli a64 bundle audit or SHA-256 verification failed"))))))
+
+  ;; Collect needles absent from `hay`.
+  (def- missing-names ((xs (list str)) (hay str)) -> (list str)
+    (cond
+      ((null xs) nil)
+      ((s/contains hay (car xs)) (missing-names (cdr xs) hay))
+      (t (cons (car xs) (missing-names (cdr xs) hay)))))
+
+  ;; Pin emitted C11 source and header fragments and determinism the Clang audit alone misses.
+  (def test-c11-pins () -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (match (c11/emit-c11 (kw1/w1-gain-mix t))
+      ((res/Err m) (suite-fail (cat "[FAIL] c11 pins emit: " m)))
+      ((res/Ok src)
+        (match (c11/emit-c11 (kw1/w1-gain-mix t))
+          ((res/Err m2) (suite-fail (cat "[FAIL] c11 pins emit2: " m2)))
+          ((res/Ok src2)
+            (match (c11/emit-c11-header (kw1/w1-biquad8 t))
+              ((res/Err m3) (suite-fail (cat "[FAIL] c11 pins header: " m3)))
+              ((res/Ok hdr)
+                (let* ((need (list "ADSP_HIDDEN" "#define ADSP_ABI_VERSION 1u" "adsp_add32" "adsp_rd_f32"
+                                   "adsp_wr_f32" "adsp_guard" "adsp_fma" "__ARM_FEATURE_FMA"
+                                   "#include <stdint.h>" "ADSP_SLAB_ALIGN" "adsp_w1_gain_mix_process"))
+                       (need-h (list "struct adsp_event" "adsp_w1_biquad8_abi_version"
+                                     "adsp_w1_biquad8_process" "ADSP_KERNEL_adsp_w1_biquad8_H"))
+                       (miss (missing-names need src))
+                       (miss-h (missing-names need-h hdr)))
+                  (if (and (null miss) (null miss-h) (equal src src2) (not (s/contains hdr "ADSP_HIDDEN")) (equal (man/sha256-hex src) "fb9811dd90a138075479b46287e5a35eeb9bcafe5ec11d1782ff18074e102f18") (equal (man/sha256-hex hdr) "0a606c8838fc610cae421c0ed0cd50df6014884575149e541693c0c5f8c83ca8")
+                           (s/contains src " + ") (s/contains src " * ") (s/contains src " - ")
+                           (s/contains src "adsp_clamp32"))
+                    0
+                    (suite-fail "[FAIL] c11 pins fragment mismatch"))))))))))
+)

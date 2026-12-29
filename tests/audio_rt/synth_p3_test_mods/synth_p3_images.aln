@@ -1,0 +1,53 @@
+;;; tests/audio_rt/synth_p3_test_mods/synth_p3_images.aln -- Shipped synth constant images and the tape DC blocker check for synth_p3_test.aln.
+
+(module synth_p3_test_mods.synth_p3_images
+  (export test-synth-images)
+  (import audio_rt.nodes_synth_p3 :as ns3)
+  (import audio_rt.nodes_fx_p3 :as nf3)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt_ref_helpers :only (start-ok setp poke run-block first-sample region))
+  (import ml.math_pure :as mp)
+  (import studio.synth_p3_common :as common)
+
+  ;; Find shipped constant images by name, rather than relying on their order in a program.
+  (def- constant-values ((xs (list sc/ConstInit)) (name str)) -> (list ev/Val)
+    (cond
+      ((null xs) (error (cat "missing synth constant " name)))
+      ((equal (sc/constinit-region (car xs)) name)
+       (sc/constinit-values (car xs)))
+      (t (constant-values (cdr xs) name))))
+
+  ;; All eight voice pan pairs span 0.25..0.75, with exact f32 rounding and unit pair sums.
+  (def- test-pan-pairs ((xs (list ev/Val)) (voice i64)) -> bool
+    (if (fx= voice 8) (common/need (null xs) "pan image has exactly sixteen samples")
+      (let ((right (f64+ 0.25 (f64/ (f64 voice) 14.0))))
+        (and (common/need (equal (car xs) (ev/VF (fe/f32-round (f64- 1.0 right)))) "voice left pan gain")
+             (common/need (equal (cadr xs) (ev/VF (fe/f32-round right))) "voice right pan gain")
+             (test-pan-pairs (cddr xs) (fx+ voice 1))))))
+
+  ;; The stored half-band polyphase coefficients must match the public 31-tap FIR specification.
+  (def- test-polyphase ((xs (list ev/Val)) (spec (list f64))) -> bool
+    (if (null xs) t
+      (and (common/need (equal (car xs) (ev/VF (fe/f32-round (car spec)))) "tape production FIR differs from specification")
+           (test-polyphase (cdr xs) (cddr spec)))))
+
+  ;; Pin analytic constant endpoints and the DC blocker's signed one-step recurrence in both profiles.
+  (def test-synth-images ((fm sc/Program) (wt sc/Program) (gran sc/Program) (tape sc/Program)) -> bool
+    (let* ((hann (constant-values (sc/program-consts gran) "gr_hann"))
+           (atlas (ns3/wt-default-atlas))
+           (expected (fe/f32-round (mp/sin (f64- 1.5707963267948966 1.4))))
+           (st (poke (setp tape (start-ok tape 48000) (list (cons 1 0.0))) "tp_dc" 4 '(1.0 -0.5 0.0 0.0)))
+           (out (run-block tape st '((0.0) (0.0)) 1)))
+      (and (test-pan-pairs (constant-values (sc/program-consts fm) "fm_pan") 0)
+           (test-pan-pairs (constant-values (sc/program-consts wt) "wt_pan") 0)
+           (common/need (and (fx= (len hann) 256) (equal (car hann) (ev/VF 0.0))
+                             (equal (nth 255 hann) (ev/VF 0.0))) "grain Hann window must close at both endpoints")
+           (common/need (and (fx= (len atlas) 2048) (f64= (nth 1856 atlas) expected)) "metallic atlas quarter-cycle sample")
+           (test-polyphase (constant-values (sc/program-consts tape) "hb_c") (nf3/tape-sat-hb31-coeffs))
+           (common/need (and (f64= (first-sample out 0) (fe/f32-round 0.995))
+                             (f64= (first-sample out 1) (fe/f32-round -0.4975))
+                             (f64= (f64-vec-ref (region (sc/schedout-state out) "tp_dc") 4) (first-sample out 0)))
+                        "tape DC blocker must decay signed stored output by 0.995"))))
+)

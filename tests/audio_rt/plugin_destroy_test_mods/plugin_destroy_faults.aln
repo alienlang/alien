@@ -1,0 +1,72 @@
+;;; tests/audio_rt/plugin_destroy_test_mods/plugin_destroy_faults.aln -- Planted destroy faults and their source replacement for plugin_destroy_test.aln.
+
+(module plugin_destroy_test_mods.plugin_destroy_faults
+  (export Run Fault faults plant)
+
+  ;; ---- Planted faults ----
+  ;; Shim, name, first and last text of the region to replace ("" when the first is all of it), the replacement, and the
+  ;; runs that must fail: mode, cases ("all", or "late" for the late return alone) and the text of the report.
+  (type Run (tuple str str str))
+  (type Fault (tuple str str str str str (list Run)))
+
+  (def- run ((mode str) (cases str) (report str)) -> Run (vec mode cases report))
+  (def- fault ((shim str) (name str) (first str) (last str) (new str) (runs (list Run))) -> Fault (vec shim name first last new runs))
+  (def- plain () -> Run (run "plain" "all" "MISMATCH "))
+  (def- leak () -> Run (run "asan" "all" "LeakSanitizer: detected memory leaks"))
+  (def- double () -> Run (run "asan" "all" "AddressSanitizer: attempting double-free"))
+  (def- uaf () -> (list Run)
+    (list (plain) (run "asan" "all" "AddressSanitizer: heap-use-after-free") (run "tsan" "all" "WARNING: ThreadSanitizer: ")))
+
+  ;; Faults of the walk over the retired list. Match each shim's spelling of the same check.
+  (def- walk-faults ((shim str)) -> (list Fault)
+    (let ((check (if (equal shim "clap")
+                     "if (!adsp_gate_close_and_wait(&r->gate, 0u)) {\n      link = &r->retired_next;\n      continue;\n    }"
+                     "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { link = &r->retired_next; continue; }")))
+      (list
+        (fault shim "busy context freed" check "" "" (uaf))
+        (fault shim "idle context kept" check "" "{ link = &r->retired_next; continue; }" (list (plain) (leak)))
+        (fault shim "walk ends at a busy context" check "" "if (!adsp_gate_close_and_wait(&r->gate, 0u)) break;" (list (plain)))
+        (fault shim "walk ends at the second busy context" check ""
+             (cat "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { if (link != &" (if (equal shim "clap") "ad" "sh")
+                  "->retired_list) break; link = &r->retired_next; continue; }")
+             (list (plain)))
+        (fault shim "busy context forgotten" check ""
+             "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { *link = r->retired_next; continue; }"
+             (if (equal shim "clap") (uaf) (list (plain) (leak)))) ; An empty list lets the adapter go, too.
+        ;; Only a race detector can tell this one from the real check.
+        (fault shim "gate read without acquire" check ""
+             "if (__atomic_load_n(&r->gate.word, __ATOMIC_RELAXED) & ADSP_GATE_B) { link = &r->retired_next; continue; }"
+             (list (run "tsan" "late" "WARNING: ThreadSanitizer: data race"))))))
+
+  ;; The destroy loops as they shipped, then one fault for each release destroy makes and each owner it has to keep.
+  (def faults () -> (list Fault)
+    (append (list
+        (fault "clap" "shipped loop" "  for (struct adsp_active_ctx **link" "if (!ad->retired_list)\n    free(ad);"
+             "  for (struct adsp_active_ctx *r = ad->retired_list, *nxt; r; r = nxt) { nxt = r->retired_next; free(r); }\n  free(ad);"
+             (cons (run "asan" "late" "LeakSanitizer: detected memory leaks") (uaf)))
+        (fault "wasapi" "shipped loop" "  for (struct adsp_wasapi_active_ctx **link" "adsp_slab_free(r, sizeof(*r), 0);\n  }"
+             "  for (struct adsp_wasapi_active_ctx *r = sh->retired_list, *nxt; r; r = nxt) {\n    nxt = r->retired_next; adsp_slab_free(r, sizeof(*r), 0);\n  }\n  sh->retired_list = NULL;"
+             (cons (run "asan" "late" "LeakSanitizer: detected memory leaks") (uaf)))
+        (fault "clap" "adapter freed under a callback" "if (!ad->retired_list)\n    free(ad);" "" "free(ad);" (uaf))
+        (fault "clap" "adapter kept" "if (!ad->retired_list)\n    free(ad);" "" "" (list (plain) (leak)))
+        (fault "clap" "buffers kept" "release(r);\n    free(r);" "" "free(r);" (list (plain) (leak)))
+        (fault "clap" "context kept" "release(r);\n    free(r);" "" "release(r);" (list (plain) (leak)))
+        (fault "clap" "slab freed twice" "ctx->slab = NULL;" "" "" (list (plain) (double)))
+        (fault "clap" "input scratch freed twice" "ctx->in_scratch_mem = NULL;" "" "" (list (plain) (double)))
+        (fault "clap" "output scratch freed twice" "ctx->out_scratch_mem = NULL;" "" "" (list (plain) (double)))
+        (fault "clap" "stop ignores its timeout" "ad->quiesce_timeout_ns) == 1)" "" "ad->quiesce_timeout_ns) >= 0)" (uaf))
+        (fault "wasapi" "buffers kept" "wasapi_free_ctx_bufs(r);" "" "" (list (plain) (leak)))
+        (fault "wasapi" "context kept" "adsp_slab_free(r, sizeof(*r), 0);" "" "" (list (plain) (leak)))
+        (fault "wasapi" "slab freed twice" "ctx->slab = NULL;" "" "" (list (plain) (double)))
+        (fault "wasapi" "samples freed twice" "ctx->out_chunk_buf = ctx->in_chunk_buf" "" "ctx->in_chunk_buf" (list (plain) (double)))
+        (fault "wasapi" "stop ignores its timeout" "if (q == 1) wasapi_free" "" "if (q >= 0) wasapi_free" (uaf)))
+      (append (walk-faults "clap") (walk-faults "wasapi"))))
+
+  ;; Replace the region a fault names. Its first text must name one place.
+  (def plant ((src str) (f Fault)) -> str
+    (let* ((first (at f 2)) (from (string-find src first 0)) (last (if (equal (at f 3) "") first (at f 3)))
+           (to (if (fx< from 0) -1 (string-find src last from))))
+      (if (or (fx< to 0) (fx>= (string-find src first (fx+ from 1)) 0))
+        (error (cat "[FAIL] plugin_destroy_test: " (at f 0) " fault doesn't name one place: " (at f 1)))
+        (cat (sub src 0 from) (at f 4) (sub src (fx+ to (len last)) (len src))))))
+)
