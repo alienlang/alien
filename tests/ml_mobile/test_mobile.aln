@@ -315,11 +315,7 @@
          (r5 (if (ok r4) (build-leaf "aarch64-apple-darwin" (input-of "apple-host-s") (cat dir "/ampk_timing_host_s_mac.o") nil) r4))
          (r6 (if (ok r5) (build-leaf "aarch64-apple-ios" (input-of "apple-host-s") (cat dir "/ampk_timing_host_s_ios.o") nil) r5))
          (r7 (if (ok r6) (build-leaf tgt (input-of "apple-host-s") (nth 3 objs) nil) r6)))
-    (if (ok r7)
-      (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
-                         "--src" (input-of "jni-native")
-                         "--visibility" "hidden" "--out" (car objs)) "")
-      r7)))
+    (if (ok r7) (build-leaf tgt (input-of "jni-native") (car objs) (list "--allow-static-mut")) r7)))
 
 ;; Build the leaves and the pure-Alien driver once; return (status . driver path).
 (def- build-rt-jni-obj ((dir str)) -> (pair i64 str) (!io !fs-ro !exec)

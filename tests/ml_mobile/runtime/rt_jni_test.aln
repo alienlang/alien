@@ -73,8 +73,9 @@
 
 ;; ---- Mock JNINativeInterface_ callbacks (1856 B function table + 256 B scratch string) ----
 
-;; Byte offsets of the three functions the bridge calls, pinned by mlm_abi_pins.aln.
+;; Byte offsets of the four functions the bridge calls, pinned by mlm_abi_pins.aln.
 (def- jni-new-string () -> i64 1336)
+(def- jni-exception-check () -> i64 1824)
 (def- jni-buf-addr () -> i64 1840)
 (def- jni-buf-cap () -> i64 1848)
 (def- jni-table-size () -> i64 1856)
@@ -108,6 +109,9 @@
     (ffi-read-i64 buf 8)
     -1))
 
+;; Mock ExceptionCheck: the models raise nothing.
+(def- cb-exception-check ((env int)) -> i64 0)
+
 ;; Query nativeLastError through JNI NewStringUTF and convert the returned C string to an Alien str.
 (def- last-err-str ((env int)) -> str (!ffi)
   (let ((p (jni-last-error env 0)))
@@ -124,6 +128,7 @@
       (progn (fc/xfree blk) (fc/xfree env) 0)
       (progn
         (ffi-write-ptr blk (jni-new-string) (ffi-callback cb-new-str ((env c-ptr) (u c-ptr)) -> c-ptr))
+        (ffi-write-ptr blk (jni-exception-check) (ffi-callback cb-exception-check ((env c-ptr)) -> u32))
         (ffi-write-ptr blk (jni-buf-addr) (ffi-callback cb-buf-addr ((env c-ptr) (b c-ptr)) -> c-ptr))
         (ffi-write-ptr blk (jni-buf-cap) (ffi-callback cb-buf-cap ((env c-ptr) (b c-ptr)) -> i64))
         (ffi-write-ptr env 0 blk)
@@ -254,7 +259,6 @@
 (extern-c error-text "ampk_jni_text" ((dst c-ptr) (size i64) (text i64)) -> i64)
 
 (extern-c call-step "ampk_jni_step" ((k c-ptr) (size i64) (arg c-ptr) (arg-size i64) (in c-ptr) (cap i64)) -> i64)
-(extern-c call-transition "ampk_jni_transition" ((slots c-ptr) (size i64) (k c-ptr) (k-size i64)) -> i64)
 
 ;; Total length of the bridge's own texts from row i on, which must include none for an unused row.
 (def- text-total ((dst int) (i i64) (acc i64)) -> i64 !ffi
@@ -269,6 +273,9 @@
          (fx= (path-copy 0 1 dst 4096 1 0 0 0) -2) (fx= (path-copy p 1 dst 4096 1 0 0 -1) -1)
          (fx= (error-copy dst 160 p) 159) (fx= (ffi-read-u8 dst 159) 0) (fx= (ffi-read-u8 dst 160) 97)
          (fx= (error-copy dst 160 0) 0) (fx= (ffi-read-u8 dst 0) 0)
+         ;; A missing destination, and an empty one whose first byte stays, then one with room for the terminator alone.
+         (fx= (error-copy 0 160 p) 0) (progn (ffi-write-u8 dst 0 98) (fx= (error-copy dst 0 p) 0)) (fx= (ffi-read-u8 dst 0) 98)
+         (fx= (error-copy dst -1 p) 0) (fx= (ffi-read-u8 dst 0) 98) (fx= (error-copy dst 1 p) 0) (fx= (ffi-read-u8 dst 0) 0)
          (fx= (error-text dst 7 60) 6) (equal (ffi-read-cstr dst 8) "invali") (fx= (ffi-read-u8 dst 7) 97)
          (fx= (error-text dst 160 61) 20) (equal (ffi-read-cstr dst 160) "stale or busy handle") (fx= (text-total dst 0 0) 1040)
          (fx= (error-text dst 160 65) 0) (fx= (ffi-read-u8 dst 0) 0) (fx= (error-text dst 160 -1) 0)
@@ -280,61 +287,100 @@
 ;; A heap address of AArch64 Android with its 0xb4 tag. It is negative as a signed word, and nothing here reads through it.
 (def- tagged-address () -> int 12970367472593281024)
 
-;; Offsets in the call record, which ampk_jni.c pins by static assertions: handle 16, move 24, outcome 32, diagnostic 40,
-;; rc 48, result 56, text 64, op 72, a 76, cap 84, input 96, output 112, model 128, message 144, data 152 and n 160.
-;; Starts a call at step 0.
+;; Offsets in the call record, which ampk_jni.c pins by static assertions: handle 16, move 24, outcome 32, rc 40, result 48,
+;; text 56, op 64, a 68, cap 76, value 80, prob 84, input 88, output 104, model 120, message 136, data 144 and n 152.
+;; Starts a call at step 0, with the operation's own record or none.
+(def- begin-with ((k int) (op i64) (a i64) (in int) (in-cap i64) (out int) (out-cap i64) (arg int) (size i64)) -> i64 !ffi
+  (ffi-memset k 0 160)
+  (ffi-write-i32 k 64 op) (ffi-write-i32 k 68 a)
+  (ffi-write-ptr k 88 in) (ffi-write-i64 k 96 in-cap) (ffi-write-ptr k 104 out) (ffi-write-i64 k 112 out-cap)
+  (call-step k 160 arg size in in-cap))
 (def- begin-call ((k int) (op i64) (a i64) (in int) (in-cap i64) (out int) (out-cap i64)) -> i64 !ffi
-  (ffi-memset k 0 168)
-  (ffi-write-i32 k 72 op) (ffi-write-i32 k 76 a)
-  (ffi-write-ptr k 96 in) (ffi-write-i64 k 104 in-cap) (ffi-write-ptr k 112 out) (ffi-write-i64 k 120 out-cap)
-  (call-step k 168 0 0 in in-cap))
+  (begin-with k op a in in-cap out out-cap 0 0))
 
 ;; Next action once C has done the last one.
-(def- next-call ((k int)) -> i64 !ffi (call-step k 168 0 0 0 -2))
+(def- next-call ((k int)) -> i64 !ffi (call-step k 160 0 0 0 -2))
 
 ;; True when the finished call left the given return value and diagnostic row.
 (def- call-left ((k int) (result i64) (text i64)) -> bool !ffi
-  (and (fx= (ffi-read-i64 k 56) result) (fx= (ffi-read-i64 k 64) text)))
+  (and (fx= (ffi-read-i64 k 48) result) (fx= (ffi-read-i64 k 56) text)))
 
-;; Runs a transition of the record with a handle or model address, and compares its outcome and diagnostic.
-(def- moved ((slots int) (k int) (handle int) (move i64) (outcome int) (diagnostic i64)) -> bool !ffi
+;; Asks for UNLOCK with a handle or model address, which makes the transition on the live table. Compares its outcome.
+(def- moved ((k int) (handle int) (move i64) (outcome int)) -> bool !ffi
   (progn
     (ffi-write-ptr k 16 handle)
-    (and (fx= (ffi-read-i64 k 24) move) (fx= (call-transition slots 1024 k 168) 0)
-         (= (ffi-read-ptr k 32) outcome) (fx= (ffi-read-i64 k 40) diagnostic))))
+    (and (fx= (ffi-read-i64 k 24) move) (fx= (next-call k) 19) (= (ffi-read-ptr k 32) outcome))))
 
-;; Tagged model, buffer and result addresses must pass every check of a call, and only 0 may count as absent.
+;; Runs a call on from LOCK as if it had acquired a tagged model, up to its runtime call. arg is a sampling record or 0.
+(def- leased ((k int) (arg int)) -> i64 !ffi
+  (if (fx= (next-call k) 19) (progn (ffi-write-ptr k 32 (tagged-address)) (call-step k 160 arg 48 0 -2)) -1))
+
+;; Open refuses a missing or short record before it reads or writes one. A full one yields a handle for a tagged model.
+(def- check-open ((k int) (arg int)) -> bool !ffi
+  (let ((at (tagged-address)))
+    (ffi-memset arg 0 4160) (ffi-write-i32 arg 32 7) (ffi-write-u8 arg 4100 109)
+    (and (fx= (begin-with k 11 1 (ffi-ptr-add arg 4100) 1 0 -2 0 4160) 17) (call-left k -1 56) (fx= (next-call k) 18)
+         (fx= (begin-with k 11 1 (ffi-ptr-add arg 4100) 1 0 -2 arg 4159) 17) (call-left k -1 56) (fx= (next-call k) 18)
+         (fx= (ffi-read-i32 arg 32) 7) (fx= (ffi-read-u8 arg 64) 0)
+         (fx= (begin-with k 11 1 (ffi-ptr-add arg 4100) 1 0 -2 arg 4160) 11) (fx= (ffi-read-i32 arg 32) 1)
+         (fx= (ffi-read-u8 arg 64) 109) (progn (ffi-write-ptr k 120 at) (fx= (next-call k) 14)) (moved k at 0 129)
+         (fx= (next-call k) 17) (call-left k 129 -1) (fx= (next-call k) 18)
+         ;; An open that succeeds without a model cannot be installed. It is discarded and fails.
+         (fx= (begin-with k 11 1 (ffi-ptr-add arg 4100) 1 0 -2 arg 4160) 11) (fx= (next-call k) 14)
+         (moved k 0 0 18446744073709551615) (fx= (next-call k) 16) (fx= (next-call k) 17) (call-left k -1 59) (fx= (next-call k) 18))))
+
+;; An unknown operation ends at once and leaves its record alone: a new call with the live handle 129, and one whose next
+;; action would be the UNLOCK that closes it.
+(def- unknown-op ((k int) (op i64)) -> bool !ffi
+  (progn
+    (ffi-memset k 0 160) (ffi-write-i64 k 16 129) (ffi-write-i32 k 64 op)
+    (and (fx= (next-call k) 18) (fx= (ffi-read-i64 k 0) 0) (fx= (ffi-read-i64 k 8) 0) (fx= (ffi-read-i64 k 24) 0)
+         (progn (ffi-write-i64 k 0 19) (ffi-write-i64 k 24 2) (fx= (next-call k) 18))
+         (fx= (ffi-read-i64 k 0) 19) (fx= (ffi-read-i64 k 32) 0))))
+
+;; Tagged model, buffer and result addresses must pass every check of a call, and only 0 may count as absent. The calls
+;; use the live handle table as the bridge does, and leave it empty.
 (def- check-steps ((p int)) -> bool !ffi
-  (let ((k (ffi-ptr-add p 2048)) (at (tagged-address)))
-    (ffi-memset p 0 1024)
-    (and (fx= (call-step 0 168 0 0 0 -2) 18) (fx= (call-transition p 1024 k 167) 0) (fx= (ffi-read-u32 p 8) 0)
-         (progn (ffi-memset k 0 168) (ffi-write-i32 k 72 12) (fx= (call-step k 167 0 0 0 -2) 18))
+  (let ((k (ffi-ptr-add p 4608)) (at (tagged-address)))
+    (ffi-memset k 0 160) (ffi-write-i32 k 64 12)
+    (and (fx= (call-step 0 160 0 0 0 -2) 18) (fx= (call-step k 159 0 0 0 -2) 18) (fx= (ffi-read-i64 k 0) 0) (fx= (ffi-read-i64 k 24) 0)
          ;; Install the tagged model, prefill from a tagged buffer, release, and close.
-         (moved p k at 0 129 -1)
-         (fx= (begin-call k 1 1 0 -2 at 4) 14) (moved p k 129 1 at -1) (fx= (next-call k) 1) (= (ffi-read-ptr k 128) at)
-         (fx= (next-call k) 17) (call-left k 0 -1) (fx= (next-call k) 14) (moved p k 129 3 at -1) (fx= (next-call k) 18)
-         (fx= (begin-call k 12 0 0 -2 0 -2) 14) (moved p k 129 2 at -1) (fx= (next-call k) 16) (= (ffi-read-ptr k 128) at)
+         (check-open k p)
+         ;; The prefill then finds the handle still open and free.
+         (unknown-op k -13) (unknown-op k -1) (unknown-op k 13) (unknown-op k 1000000000)
+         (fx= (begin-call k 1 1 0 -2 at 4) 14) (moved k 129 1 at) (fx= (next-call k) 1) (= (ffi-read-ptr k 120) at)
+         (fx= (next-call k) 17) (call-left k 0 -1) (fx= (next-call k) 14) (moved k 129 3 at) (fx= (next-call k) 18)
+         (fx= (begin-call k 12 0 0 -2 0 -2) 14) (moved k 129 2 at) (fx= (next-call k) 16) (= (ffi-read-ptr k 120) at)
          (fx= (next-call k) 17) (fx= (next-call k) 18) (call-left k 0 -1)
-         ;; The closed handle is stale: status methods return 1 and value methods -1.
-         (fx= (begin-call k 1 1 0 -2 at 4) 14) (moved p k 129 1 0 61) (fx= (next-call k) 17) (call-left k 1 61) (fx= (next-call k) 18)
-         (fx= (begin-call k 3 1 0 -2 at 4) 14) (moved p k 0 1 0 60) (fx= (next-call k) 17) (call-left k -1 60) (fx= (next-call k) 18)
+         ;; The closed handle is stale: status methods return 1 and value methods -1. Close has no text for a malformed one.
+         (fx= (begin-call k 1 1 0 -2 at 4) 14) (moved k 129 1 1) (fx= (next-call k) 17) (call-left k 1 61) (fx= (next-call k) 18)
+         (fx= (begin-call k 3 1 0 -2 at 4) 14) (moved k 0 1 0) (fx= (next-call k) 17) (call-left k -1 60) (fx= (next-call k) 18)
+         (fx= (begin-call k 12 0 0 -2 0 -2) 14) (moved k 129 2 1) (fx= (next-call k) 17) (call-left k 1 61) (fx= (next-call k) 18)
+         (fx= (begin-call k 12 0 0 -2 0 -2) 14) (moved k 0 2 0) (fx= (next-call k) 17) (call-left k 1 -1) (fx= (next-call k) 18)
          ;; Tagged input of tokenize, image and VAD, then each rejected before any transition.
-         (fx= (begin-call k 0 5 at 5 at 16) 14) (fx= (ffi-read-i32 k 84) 4) (fx= (begin-call k 0 5 0 5 at 16) 17) (call-left k -1 1)
+         (fx= (begin-call k 0 5 at 5 at 16) 14) (fx= (ffi-read-i32 k 76) 4) (fx= (begin-call k 0 5 0 5 at 16) 17) (call-left k -1 1)
          (fx= (begin-call k 4 0 at 48 at 16) 14) (fx= (begin-call k 4 0 at 48 0 16) 17) (call-left k -1 21)
          (fx= (begin-call k 5 0 at 2048 at 4) 14) (fx= (begin-call k 5 0 0 2048 at 4) 17) (call-left k 1 26)
+         ;; The probability of VAD is copied from the record itself.
+         (fx= (begin-call k 5 0 at 2048 at 4) 14) (fx= (leased k 0) 5) (fx= (next-call k) 15) (call-left k 0 -1)
+         (= (ffi-read-ptr k 144) (ffi-ptr-add k 84)) (fx= (ffi-read-i64 k 152) 4)
          ;; A tagged result is copied, also when its call left a message. A missing one takes the bridge's own text.
-         (fx= (begin-call k 3 1 0 -2 at 4) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 3))
-         (progn (ffi-write-ptr k 144 at) (ffi-write-ptr k 152 at) (ffi-write-i64 k 160 4) (fx= (next-call k) 15))
-         (call-left k 4 -1) (= (ffi-read-ptr k 144) 0)
-         (fx= (begin-call k 2 0 0 -2 at 4) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 2))
-         (progn (ffi-write-i32 k 88 1) (fx= (next-call k) 17)) (call-left k -1 13)
-         (fx= (begin-call k 2 0 0 -2 at 4) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 2))
-         (progn (ffi-write-i32 k 88 1) (ffi-write-ptr k 152 at) (fx= (next-call k) 15)) (call-left k 1 -1)
+         (fx= (begin-call k 3 1 0 -2 at 4) 14) (fx= (leased k 0) 3)
+         (progn (ffi-write-ptr k 136 at) (ffi-write-ptr k 144 at) (ffi-write-i64 k 152 4) (fx= (next-call k) 15))
+         (call-left k 4 -1) (= (ffi-read-ptr k 136) 0)
+         (fx= (begin-call k 2 0 0 -2 at 4) 14) (fx= (leased k 0) 2)
+         (progn (ffi-write-i32 k 80 1) (fx= (next-call k) 17)) (call-left k -1 13)
+         (fx= (begin-call k 2 0 0 -2 at 4) 14) (fx= (leased k 0) 2)
+         (progn (ffi-write-i32 k 80 1) (ffi-write-ptr k 144 at) (fx= (next-call k) 15)) (call-left k 1 -1)
          ;; Invalid sampling fails only when logits exist, and a tagged address of them is no error.
-         (fx= (begin-call k 6 0 0 -2 0 -2) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 13))
-         (progn (ffi-write-ptr k 152 at) (fx= (next-call k) 17)) (call-left k -1 30)
-         (fx= (begin-call k 6 0 0 -2 0 -2) 14) (progn (ffi-write-ptr k 32 at) (fx= (next-call k) 13)) (fx= (next-call k) 6)
-         (fx= (ffi-read-i32 k 88) -1))))
+         (fx= (begin-call k 6 0 0 -2 0 -2) 14) (fx= (leased k 0) 13)
+         (progn (ffi-write-ptr k 144 at) (fx= (next-call k) 17)) (call-left k -1 30)
+         (fx= (begin-call k 6 0 0 -2 0 -2) 14) (fx= (leased k 0) 13) (fx= (next-call k) 6) (fx= (ffi-read-i32 k 80) -1)
+         ;; Valid sampling needs no probe. The flag selects a decode with or without one.
+         (progn (fc/write-sampling p 0.7 40 0.9 0.0 1.1 7) (fx= (begin-call k 6 0 0 -2 0 -2) 14)) (fx= (leased k p) 6)
+         (fx= (begin-call k 6 1 0 -2 0 -2) 14) (fx= (leased k p) 22)
+         (fx= (begin-call k 6 2 0 -2 0 -2) 14) (fx= (leased k p) 22)
+         (fx= (begin-call k 6 1 0 -2 0 -2) 14) (fx= (leased k 0) 13) (fx= (next-call k) 22))))
 
 ;; Fill all slots and exercise both exclusive transitions at every index, including encoded slot 64.
 (def- fill-slots ((p int) (i i64)) -> bool !ffi
@@ -347,7 +393,12 @@
 
 ;; Reuse one slot, reject an old release during the new lease, then jump to the final generation.
 (def- check-slots ((p int)) -> bool !ffi
-  (and (fx= (slot 0 1024 4096 0) 0) (fx= (slot p 1023 4096 0) 0) (fill-slots p 0)
+  (and (fx= (slot 0 1024 4096 0) 0) (fx= (slot p 1023 4096 0) 0)
+       ;; Install passes over a slot that is only marked busy, and leaves it alone.
+       (progn (ffi-memset p 0 1024) (ffi-write-i32 p 12 1) (fx= (slot p 1024 4096 0) 130)) (= (ffi-read-ptr p 0) 0)
+       (progn (ffi-memset p 0 1024) (fill-slots p 0))
+       ;; A full table refuses an install and keeps its model, and no transition has a negative number.
+       (= (ffi-read-ptr p 0) 4096) (fx= (slot p 1024 129 -1) 0)
        (fx= (slot p 1024 -1 1) 0) (fx= (slot p 1024 1 1) 0) (fx= (slot p 1024 128 1) 0)
        (fx= (slot p 1024 193 1) 0) (fx= (slot p 1024 2147483777 1) 0)
        (fx= (slot p 1024 129 2) 4096) (fx= (slot p 1024 8192 0) 257)
@@ -378,7 +429,7 @@
        (fx= (buffers 0 4 4 0 0 0 -1) -1) (fx= (buffers 1 4 8589934587 0 0 2147483647 0) -2)
        (fx= (buffers 2 5 8 0 0 0 0) -2) (fx= (buffers 3 5 8 0 0 0 0) 0)
        (fx= (buffers 4 4 8 7 -1 0 0) -2) (fx= (buffers 5 4 4 8 2047 0 0) -2)
-       (fx= (buffers 5 4 4 8 2048 0 0) 0) (fx= (copy-size 0 0 0 1) 0)
+       (fx= (buffers 5 4 4 8 2048 0 0) 0) (fx= (buffers -1 4 8 8 8 1 0) -1) (fx= (buffers 6 4 8 8 8 1 0) -1) (fx= (copy-size 0 0 0 1) 0)
        (fx= (copy-size 8 -1 4096 1) -2) (fx= (copy-size 8 2147483648 8589934592 4) -2)
        (fx= (copy-size 8 2147483647 8589934588 4) 8589934588)
        (fx= (result-code 0 17 0) 17) (fx= (result-code 4 17 0) -4) (fx= (result-code 4 17 1) 4)))
@@ -392,6 +443,7 @@
        (progn (ffi-write-i32 p 8 0) (fx= (sampling p 48) 0))
        (progn (ffi-write-f64 p 16 0.0) (fx= (sampling p 48) 1))
        (progn (fc/write-sampling p 0.0 1 1.0 1.0001 1.0 0) (fx= (sampling p 48) 1))
+       (progn (fc/write-sampling p 0.0 1 1.0 -0.05 1.0 0) (fx= (sampling p 48) 1))
        (progn (fc/write-sampling p 0.0 1 1.0 0.0 10.001 0) (fx= (sampling p 48) 1))))
 
 ;; Option and verdict leaves of the Apple timing host.
@@ -927,6 +979,9 @@
     b))
 (def jm-buf-addr ((c int) (r int)) -> int !ffi (ffi-read-ptr c (resolve c r 1)))
 (def jm-buf-cap ((c int) (r int)) -> i64 !ffi (g c (fx+ (resolve c r 2) 8)))
+;; Allowed at any time but under the mutex. Traces nothing, because the pinned traces have no exception to find.
+(def jm-exception-check ((c int)) -> i64 !ffi
+  (progn (if (fx= (g c (o-locked)) 0) nil (bad c "ExceptionCheck with the mutex held")) (g c (o-pending))))
 ;; Copies the text for last-text. A failure returns NULL with an exception pending.
 (def jm-new-string ((c int) (u int)) -> int !ffi
   (let ((k (choose c 2)) (dst (ffi-ptr-add c (at-err))))
@@ -1358,6 +1413,7 @@
         (ctx-set c)
         (ffi-write-ptr c 0 v)
         (ffi-write-ptr v (jni-new-string) (ffi-callback jm-new-string ((c c-ptr) (u c-ptr)) -> c-ptr))
+        (ffi-write-ptr v (jni-exception-check) (ffi-callback jm-exception-check ((c c-ptr)) -> u32))
         (ffi-write-ptr v (jni-buf-addr) (ffi-callback jm-buf-addr ((c c-ptr) (r c-ptr)) -> c-ptr))
         (ffi-write-ptr v (jni-buf-cap) (ffi-callback jm-buf-cap ((c c-ptr) (r c-ptr)) -> i64))
         (s! c (o-negative-cases) 0) (s! c (o-negative-bad) 0) (s! c (o-negative-failed) 0)
@@ -1370,8 +1426,8 @@
           (if (fx= n 0) 0 1))))))
 
 ;; The last diagnostic belongs to one thread. Another thread that calls nativeLastError after a failure here must read an
-;; empty one, and leave ours. The thread runs no Alien code: its start routine and its NewStringUTF, which copies the text
-;; over the environment that it receives, are the two C functions of the "jni" probe of mlm_c_probes.aln.
+;; empty one, and leave ours. The thread runs no Alien code: its start routine, its NewStringUTF, which copies the text
+;; over the environment that it receives, and its ExceptionCheck are the C functions of the "jni" probe of mlm_c_probes.aln.
 (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
 (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
@@ -1379,16 +1435,47 @@
 (extern-c c-join "pthread_join" ((id u64) (ret c-ptr)) -> i32)
 (def- check-thread ((c int)) -> bool !ffi
   (let* ((env (fc/xalloc (fx+ 512 (jni-table-size)))) (id (ffi-ptr-add env 256)) (table (ffi-ptr-add env 512)) (lib (c-dlopen 0 2))
-         (entry (c-dlsym lib "hx_jni_last_error")) (copy (c-dlsym lib "hx_jni_new_string")))
+         (entry (c-dlsym lib "hx_jni_last_error")) (copy (c-dlsym lib "hx_jni_new_string"))
+         (raised (c-dlsym lib "hx_jni_exception_check")))
     (s! c (o-quiet) 1)
     (jni-append c 0 0 0)
     (ffi-write-ptr env 0 table)
     (ffi-write-ptr table (jni-new-string) copy)
-    (let ((ok (and (not (= entry 0)) (not (= copy 0)) (fx= (c-thread id 0 entry env) 0) (fx= (c-join (ffi-read-ptr id 0) 0) 0)
+    (ffi-write-ptr table (jni-exception-check) raised)
+    (let ((ok (and (not (= entry 0)) (not (= copy 0)) (not (= raised 0)) (fx= (c-thread id 0 entry env) 0) (fx= (c-join (ffi-read-ptr id 0) 0) 0)
                    (equal (ffi-read-cstr env 256) "") (equal (last-text c) "invalid handle"))))
       (c-dlclose lib)
       (fc/xfree env)
       ok)))
+
+;; Text of a call that found no buffer, for the entry points that take one, and nil for the others.
+(def- refusal ((op str)) -> (? str)
+  (cond ((equal op "open") "invalid openPath arguments") ((equal op "tokenize") "invalid tokenize args")
+        ((equal op "prefill") "invalid prefill args") ((equal op "audio") "invalid audioEncode args")
+        ((or (equal op "logits") (equal op "bytes")) "null dst ByteBuffer")
+        ((equal op "image") "null rgb or dst ByteBuffer") ((equal op "vad") "null pcm or out_prob ByteBuffer") (t nil)))
+
+;; JNI allows only a few functions while an exception is pending. Every entry point with valid buffers must then return an
+;; error without reading one, taking the lease or calling the runtime, and nativeLastError must return NULL without
+;; creating a string. `leaving` records each call that breaks the rule. The refusal is readable once the exception is gone.
+(def- check-pending ((c int) (xs (list Scenario))) -> bool (!ffi !io)
+  (if (null xs) t
+    (let* ((sc (car xs)) (op (Scenario-op sc)) (want (refusal op)))
+      (if (null want) (check-pending c (cdr xs))
+        (progn
+          (start-path c sc)
+          (s! c (o-pending) 1)
+          (let* ((status (or (equal op "prefill") (equal op "vad") (equal op "audio")))
+                 (r (call-entry c op (Scenario-args sc) (if (equal op "open") 0 (g c (handle-at 0)))
+                                (if (fx< (Scenario-in-len sc) 0) 0 (ref-in)) (if (fx< (Scenario-out-len sc) 0) 0 (ref-out))))
+                 (last (jni-last-error c 0)))
+            (s! c (o-pending) 0)
+            (if (and (fx= r (if status 1 -1)) (= last 0) (equal (last-text c) want)) nil
+              (bad c (cat op " with a pending exception returned " (str r) " and left " (last-text c))))
+            (s! c (o-quiet) 1)
+            (close-models c 0 nil)
+            (if (fx= (open-count c 0 0) 0) nil (bad c "leaked model"))
+            (if (fx= (g c (o-bad)) 0) (check-pending c (cdr xs)) (progn (print-err (trace-text c)) nil))))))))
 
 ;; Runs the bridge through every path. The last line carries the path count and the digest of all traces.
 (def- run-faults ((dump bool)) -> i64 (!io !ffi)
@@ -1398,12 +1485,16 @@
         (ctx-set c)
         (ffi-write-ptr c 0 v)
         (ffi-write-ptr v (jni-new-string) (ffi-callback jm-new-string ((c c-ptr) (u c-ptr)) -> c-ptr))
+        (ffi-write-ptr v (jni-exception-check) (ffi-callback jm-exception-check ((c c-ptr)) -> u32))
         (ffi-write-ptr v (jni-buf-addr) (ffi-callback jm-buf-addr ((c c-ptr) (r c-ptr)) -> c-ptr))
         (ffi-write-ptr v (jni-buf-cap) (ffi-callback jm-buf-cap ((c c-ptr) (r c-ptr)) -> i64))
-        (let* ((st (run-scenarios c (scenarios) dump (make-Tally 0 0 ""))) (own (check-thread c)))
+        (let* ((st (run-scenarios c (scenarios) dump (make-Tally 0 0 ""))) (own (check-thread c))
+               (kept (check-pending c (negative-scenarios))))
           (fc/xfree c)
           (print (tally-line st ""))
-          (if own (if (fx= (Tally-bad st) 0) 0 1) (fail "last diagnostic is not the calling thread's own")))))))
+          (cond ((not own) (fail "last diagnostic is not the calling thread's own"))
+                ((not kept) (fail "JNI call with a pending exception"))
+                (t (if (fx= (Tally-bad st) 0) 0 1))))))))
 
 ;; Entry point: run the fault model, or Text JNI checks and optional Whisper/VAD/Vision JNI suites.
 (def main () -> i64 (!io !ffi)

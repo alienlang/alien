@@ -320,7 +320,7 @@
 ;; Exercise the checked JNI leaves on both ELF architectures and the native Mach-O emitter.
 (def- verify-jni-targets ((m str) (out str) (targets (list str))) -> (vec any) (!exec)
   (let ((r (sh/exec-cmd (list "build/alien" "--alien-s" "--target" (car targets) "--hidden" "-Os"
-                              "--verify-ir" "--file" m "--out-obj" out) "")))
+                              "--verify-ir" "--allow-static-mut" "--file" m "--out-obj" out) "")))
     (if (and (fx= (at r 0) 0) (pairp (cdr targets))) (verify-jni-targets m out (cdr targets)) r)))
 
 ;; Check the first four bytes of path against a magic signature.

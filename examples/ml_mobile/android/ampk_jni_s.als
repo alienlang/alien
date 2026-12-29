@@ -33,14 +33,13 @@ invalid handle
 stale or busy handle
 ")
 
-;; Offset of each line of AMPK_JNI_TEXTS, and its end. A failing call indexes this instead of searching the text.
-(const-table AMPK_JNI_LINES (array u16 30)
-  (0 1 23 93 114 184 204 257 276 312 344 379 406 466 484 520 552 631 646 673 698 776 795 811 838 901 923 945 960 981))
+;; Offset of each line of AMPK_JNI_TEXTS. A failing call indexes this instead of searching the text.
+(const-table AMPK_JNI_LINES (array u16 29)
+  (0 1 23 93 114 184 204 257 276 312 344 379 406 466 484 520 552 631 646 673 698 776 795 811 838 901 923 945 960))
 
 ;; Line of each diagnostic, 0 where the bridge has none. Rows follow the operations of the enum in ampk_jni.c. Columns are
 ;; its causes: bad argument, unsuitable buffer, runtime failure without a message, no result, and destination or table full.
-;; OPEN=11 and HANDLE=12, with five causes, are named and statically pinned in ampk_jni.c and mirrored by the native
-;; leaf. Open uses ARGUMENT/BUFFER/FAILED/FULL; handle uses ARGUMENT (invalid) and BUFFER (stale or busy).
+;; For a handle, a bad argument is a malformed one and an unsuitable buffer a stale or busy one.
 (const-table AMPK_JNI_ROWS (array u8 65)
   (1 2 0 0 0 ; tokenize
    3 4 0 0 0 ; prefill
@@ -61,16 +60,14 @@ stale or busy handle
 ;; its length.
 (def ampk_jni_text ((err (slice u8 mut)) (text i64)) -> i64
   (if (or (slice-null? err) (<= (len err) 0)) (return 0))
-  (put! err 0 0)
-  (if (u>= text 65) (return 0))
-  (let ((line i64 (table-ref AMPK_JNI_ROWS text)) (from i64 0) (size i64 0))
-    (if (= line 0) (return 0))
-    (set! from (table-ref AMPK_JNI_LINES line))
-    (set! size (- (- (table-ref AMPK_JNI_LINES (+ line 1)) from) 1))
-    (if (>= size (len err)) (set! size (- (len err) 1)))
-    (slice-memcpy! err 0 AMPK_JNI_TEXTS from size)
-    (put! err size 0)
-    (return size)))
+  (let ((from i64 (table-ref AMPK_JNI_LINES (if (u< text 65) (table-ref AMPK_JNI_ROWS text) 0))) (i i64 0))
+    (while (and (>= i 0) (< i (- (len err) 1)))
+      (let ((c i64 (at AMPK_JNI_TEXTS (+ from i))))
+        (if (= c 10) (break))
+        (put! err i c))
+      (set! i (+ i 1)))
+    (put! err i 0)
+    (return i)))
 
 ;; Bound the runtime's NUL-terminated message, which may be absent, and always terminate the copy. Returns its length.
 (def ampk_jni_error ((dst (slice u8 mut)) (msg (ptr u8))) -> i64
@@ -82,7 +79,7 @@ stale or busy handle
           (if (= c 0) (break))
           (put! dst i c))
         (set! i (+ i 1))))
-    (if (and (>= i 0) (< i (len dst))) (put! dst i 0))
+    (put! dst i 0)
     (return i)))
 
 ;; Replace the thread's diagnostic. A negative text clears it. Otherwise the runtime's message wins over the bridge's.

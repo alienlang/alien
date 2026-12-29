@@ -260,7 +260,7 @@
   ;; The JNI function table slots that rt_jni_test.aln fills.
   (def- jni-structs () -> (list (pair str str))
     (list (cons "struct JNINativeInterface_"
-                "1856 NewStringUTF 1336 8 GetDirectBufferAddress 1840 8 GetDirectBufferCapacity 1848 8")))
+                "1856 NewStringUTF 1336 8 ExceptionCheck 1824 8 GetDirectBufferAddress 1840 8 GetDirectBufferCapacity 1848 8")))
 
   ;; Exact types of the fields Alien reads or calls itself. A typedef name would not do here, because the
   ;; typedef could change under a call that still spells the old signature.
