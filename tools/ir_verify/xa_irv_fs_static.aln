@@ -1665,12 +1665,20 @@
 ;;; postorder passes over a dirty set (each block at most once per pass) and only loop heads (targets of retreating
 ;;; edges) widen, with threshold steps capped per head before jumping to the signed limits.
 
-;; Index instructions by position and labels by key; returns `(cons idx->ins label-key->idx)`.
+;; Long AArch64 branches have the same abstract successors as their short forms.
+(def- xav-sd-a64-short-branch (op) -> any
+  (case op (b-far 'b) (bcond-far 'bcond) (cbz-far 'cbz) (cbnz-far 'cbnz) (tbz-far 'tbz) (tbnz-far 'tbnz) (else op)))
+
+;; Normalize one abstract branch without changing its operands.
+(def- xav-sd-a64-short-ins ((ins list)) -> list
+  (let ((op (xav-sd-a64-short-branch (car ins)))) (if (eq op (car ins)) ins (cons op (cdr ins)))))
+
+;; Index abstract instructions by position and labels by key; returns `(cons idx->ins label-key->idx)`.
 (def- xav-sd-index ((insts list) (x64 bool) (i i64) (im map) (lm map)) -> (pair map map)
   (if (null insts)
     (cons im lm)
-    (let* ((ins (car insts))
-           (lbl-p (if x64 (equal (car ins) 0) (eq (car ins) 'lbl))))
+    (let* ((ins (if x64 (car insts) (xav-sd-a64-short-ins (car insts))))
+           (lbl-p (xav-sd-lbl-ins-p ins x64)))
       (xav-sd-index (cdr insts) x64 (fx+ i 1) (put im i ins) (if (and lbl-p (pairp (cdr ins))) (put lm (xav-lbl-key (nth 1 ins)) i) lm)))))
 
 ;; True when `ins` is a label.
@@ -1685,7 +1693,7 @@
 
 ;; Local branch target label operand of `ins`, or nil.
 (def- xav-sd-br-lbl ((ins list) (x64 bool)) -> any
-  (let ((op (car ins)))
+  (let ((op (if x64 (car ins) (xav-sd-a64-short-branch (car ins)))))
     (cond
       (x64 (cond ((or (equal op 5) (equal op 6)) (nth 2 ins)) ((or (equal op 7) (equal op 8)) (nth 1 ins)) (t nil)))
       ((or (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz)) (nth 2 ins))
@@ -2084,7 +2092,7 @@
 
 ;; Callee name of a direct call, unconditional tail jump, or conditional tail branch instruction, or nil.
 (def- xav-sd-call-tgt ((ins list) (x64 bool)) -> any
-  (let* ((op (car ins))
+  (let* ((op (if x64 (car ins) (xav-sd-a64-short-branch (car ins))))
          (l (cond
               ((if x64 (or (equal op 9) (equal op 7) (equal op 8)) (or (eq op 'bl) (eq op 'b)))
                (if (pairp (cdr ins)) (nth 1 ins) nil))

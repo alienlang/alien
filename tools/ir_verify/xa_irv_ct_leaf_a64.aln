@@ -1863,6 +1863,8 @@
                                                               (fxor (fxor (at fp 0) (fxand (xav-s-or-mask fp 254 0 0 32) 2048))
                                                                 (fxand (xav-s-or-mask fp 4294967294 0 0 32) 1044991))))))
                                (xav-a64-s-esc-fn rest fn pem prm mc-m nil lm (fxor pe rv) (fxor pr rv))))
+               ;; A computed jump has no statically known successors in this summary.
+               ((eq op 'br) (xav-a64-s-esc-fn rest fn pem prm mc-m nil lm (fxor pe 268435455) (fxor pr (fxor 268435455 (xav-r0-lost)))))
                ;; `--allow-extern-c` callbacks: treat `blr` as a direct call to the unknown external callee "\next".
                ((eq op 'blr)
                 (if (has pem "\next")
@@ -2318,6 +2320,7 @@
        (xav-amir-s-call-param-err op (fxshr mask 1) (fx+ r 1) st tgt ss rt-tbls fn-name idx))
       (t (let* ((fpm (at st 10)) (pb (xav-amir-sysv-pbit r)) (rsp (at st 0)) (framed (xav-flag-pm (at st 2) 1))
                 (ps (get-or (at ss 0) tgt 127)) (pe (get-or (at ss 1) tgt 127)) (pal (if (fx> (vec-len ss) 12) (xav-s-esc-any (get-or (at ss 12) tgt 127) 10) 127))
+                (pw (get-or (at ss 3) tgt nil))
                 (sp (xav-amir-al-span r rsp framed fpm (get-or fpm 48 nil)))
                 (ahi (if (pairp sp) (xav-amir-obj-hi (car sp) nil (at st 7) rt-tbls fn-name) 0))
                 (apad (xav-x64-s3-al-pad fpm r))
@@ -2328,7 +2331,8 @@
              ((and (not (fx= (fxand 61448 (xav-bit r)) 0))
                    (or (xav-amir-ro-reg-p fpm r) (and (pairp sp) (fx>= (car sp) rsp) (fx<= (cdr sp) ahi))))
               (xav-amir-s-call-param-err op (fxshr mask 1) (fx+ r 1) st tgt ss rt-tbls fn-name idx))
-             ((and (xav-amir-ro-reg-p fpm r) (or (fx= pb 0) (not (fx= (fxand (fxor ps pe) pb) 0))))
+             ((and (xav-amir-ro-reg-p fpm r)
+                   (or (fx= pb 0) (not (fx= (fxand (fxor ps pe) pb) 0)) (xav-s-param-written-p pw r t)))
               (cat fn-name "@" (str idx) ": read-only .rodata address in " (xav-reg-name r) " passed to writing/escaping param of " tgt))
              ((has fpm r)
               (cond
@@ -2922,7 +2926,8 @@
   (if (null fents) (values cfg-m callers pwm (reverse wl) in-wl)
     (let* ((fe (car fents)) (fn (str (nth 0 fe))) (insts (nth 4 fe))
            (cfg (if is-x64 (let* ((ix (xav-index-fn insts)) (bmap (nth 2 ix))) (vec (nth 1 ix) bmap (nth 4 ix) (vec-len bmap)))
-                  (let* ((v (apply vec insts)) (ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map))) (bmap (apply vec (nth 0 ix)))) (vec v bmap (nth 1 ix) (vec-len bmap)))))
+                  (let* ((v (apply vec insts)) (ix (xav-a64-index-impl insts 0 0 0 nil nil (map) (map) t))
+                         (bmap (apply vec (nth 0 ix)))) (vec v bmap (nth 1 ix) (vec-len bmap)))))
            (v (at cfg 0)) (c1 (xav-s-pw-scan-callees v 0 (vec-len v) (at cfg 2) fn is-x64 callers)))
       (xav-s-pw-preindex (cdr fents) np is-x64 (put cfg-m fn cfg) c1 (put pwm fn (xav-pw-mk np 0)) (cons fn wl) (put in-wl fn t)))))
 ;; Build initial entry write/read-safety state `ws0` once per target (with `cs-bit` seeded in callee-saved GPRs and empty `css`).

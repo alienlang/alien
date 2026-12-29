@@ -3,9 +3,25 @@
 (import sh :as sh)
 
 ;; Keep the standalone gate and multi-target runner on the same regression cases and diagnostics.
-(def xa-cli-main () -> i64 (!io !exec !try)
+(def- irv-shared-regress () -> i64 (!io !exec !try)
   (let ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target"
                             "tests/multi_target/toolchain/irv_regress_test.aln") "")))
     (if (fx> (len (at r 1)) 0) (print (at r 1)) nil)
     (if (fx> (len (at r 2)) 0) (print (at r 2)) nil)
     (at r 0)))
+
+(def- irv-summary-builds ((tmp str) (cases (list (pair str str)))) -> i64 (!io !exec !try)
+  (if (null cases)
+    (progn (print "[PASS] transitive read-only and mutable leaf arguments on x86-64 and AArch64") 0)
+    (let* ((arch (car (car cases))) (opt (cdr (car cases)))
+           (r (sh/exec-cmd (list "./build/alien" "--file" "tests/ir_verify/escape_summary_positive.als" opt
+                             "--target" arch "--alien-s" "--allow-static-mut" "--verify-ir" "--ir-verify-bin"
+                             "./build/alien-ir-verify" "--out-obj" (cat tmp "/summary.o")) "")))
+      (if (fx= (at r 0) 0) (irv-summary-builds tmp (cdr cases))
+        (progn (print-err (cat "[FAIL] transitive leaf arguments " arch " " opt ": " (at r 2))) (at r 0))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((rc (sh/with-temp-dir "irv-summaries" (lambda ((tmp str)) -> i64
+               (irv-summary-builds tmp '(("x86-64-linux" . "-O1") ("x86-64-linux" . "-O2") ("x86-64-linux" . "-Os")
+                                         ("aarch64-linux" . "-O1") ("aarch64-linux" . "-O2") ("aarch64-linux" . "-Os")))))))
+    (if (fx= rc 0) (irv-shared-regress) rc)))
