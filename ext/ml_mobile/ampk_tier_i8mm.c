@@ -353,5 +353,4 @@ const ampk_tier ampk_tier_i8mm = AMPK_TIER_INIT(
     ampk_dot_q8_0_l2_a8_32_i8mm, ampk_dot_q8_0_l2_rg_a8_32_i8mm, ampk_dot_q4_0_l2_a8_32_i8mm,
     dotprod, ampk_dot_q4_k_4r_a8_256_i8mm, ampk_dot_q6_k_4r_a8_256_i8mm);
 #else
-typedef int ampk_tier_i8mm_absent;
 #endif

@@ -1,0 +1,201 @@
+#!/usr/bin/env alien-run
+;;; tests/ml_mobile/test_pure_boundary.aln -- Boundary table for the three pure modules ampk_defs,
+;;; tok_unicode and ref_numerics. Covers mul48 limits (first and second operand exact edges, product
+;;; at 2^48), zeros-p last byte, 4-byte UTF-8 last byte, layout -1, fmin32 (+0, -0) tie, quant-a8-32
+;;; range edges and rounding, and quant-a8-256 length, exact range and lower edges and zeros. Prints
+;;; the failing group and case name on failure, and one [PASS] marker when every case passes.
+;;; Usage: test_pure_boundary.aln (no arguments)
+
+(import ml_mobile.ampk_defs :as ad)
+(import ml_mobile.tok_unicode :as tu)
+(import ml_mobile.ref_numerics :as rn)
+
+;; Build a list of n copies of f64 val.
+(def- repeat-f64 ((n i64) (val f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (repeat-f64 (fx- n 1) val (cons val acc))))
+
+;; The i64 at index i of xs.
+(def- at-i64 ((xs (list i64)) (i i64)) -> i64 (nth i xs))
+
+;; The byte of the quant block at index i, or -1 when out of range.
+(def- byte-at ((xs (list i64)) (i i64)) -> i64
+  (if (or (fx< i 0) (fx>= i (len xs))) -1 (at-i64 xs i)))
+
+;; The signed quant at block byte index p (0-based over q bytes), or -99 when out of range.
+(def- q-at ((bs (list i64)) (base i64) (p i64)) -> i64
+  (let ((b (byte-at bs (fx+ base p))))
+    (if (fx= b -1) -99 (fx- (fxxor b 128) 128))))
+
+;; Prepend case when ok is nil, so tb is the list of failed cases in reverse order.
+(def- guard ((ok bool) (case str) (tb (list str))) -> (list str)
+  (if ok tb (cons case tb)))
+
+;; ampk_defs mul48: first and second operand at the limit, just below it, and overflow, exact edges.
+(def- check-mul48 ((tb (list str))) -> (list str)
+  (let ((l (ad/value-limit)))
+    (guard (and (fx= (ad/mul48 (fx- l 1) 1) (fx- l 1))
+                (fx= (ad/mul48 1 (fx- l 1)) (fx- l 1))
+                (fx= (ad/mul48 (fx- l 1) 2) -1)
+                (fx= (ad/mul48 2 (fx- l 1)) -1)
+                (fx= (ad/mul48 l 1) -1)
+                (fx= (ad/mul48 1 l) -1)
+                (fx= (ad/mul48 0 (fx- l 1)) 0)
+                (fx= (ad/mul48 (fx- l 1) 0) 0)
+                (fx= (ad/mul48 0 281474976710656) -1)
+                (fx= (ad/mul48 281474976710656 0) -1)
+                (fx= (ad/mul48 0 281474976710655) 0)
+                (fx= (ad/mul48 281474976710655 0) 0)
+                (fx= (ad/mul48 16777216 16777216) -1)
+                (fx= (ad/mul48 16777216 16777215) 281474959933440))
+           "ampk_defs/mul48-limits" tb)))
+
+;; ampk_defs zeros-p: last byte of the span is the decider, with an offset window.
+(def- check-zeros-p ((tb (list str))) -> (list str)
+  (let ((z (ad/zeros 4)) (tail (cat (ad/zeros 3) (bytes-byte 1))) (head (cat (bytes-byte 1) (ad/zeros 3))))
+    (guard (and (ad/zeros-p z 0 4)
+                (not (ad/zeros-p tail 0 4))
+                (ad/zeros-p tail 0 3)
+                (not (ad/zeros-p head 0 4))
+                (ad/zeros-p (cat (bytes-byte 7) (ad/zeros 3)) 1 3)
+                (ad/zeros-p z 0 0))
+           "ampk_defs/zeros-p-last-byte" tb)))
+
+;; ampk_defs utf8-ok-p: last byte of a 4-byte letter, plus truncation at end.
+(def- check-utf8 ((tb (list str))) -> (list str)
+  (let ((good (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+        (bad (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 0)))
+        (trunc (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128))))
+    (guard (and (ad/utf8-ok-p good 0 4)
+                (not (ad/utf8-ok-p bad 0 4))
+                (not (ad/utf8-ok-p trunc 0 3))
+                (ad/utf8-ok-p good 0 0))
+           "ampk_defs/utf8-4byte-last-byte" tb)))
+
+;; ampk_defs layout-ok: layout -1 is refused for every data type, with the positive edges.
+(def- check-layout ((tb (list str))) -> (list str)
+  (guard (and (not (ad/layout-ok (ad/dt-f32) -1)) (not (ad/layout-ok (ad/dt-f16) -1))
+              (not (ad/layout-ok (ad/dt-q4-0) -1)) (not (ad/layout-ok (ad/dt-q8-0) -1))
+              (not (ad/layout-ok (ad/dt-q4-k) -1)) (not (ad/layout-ok (ad/dt-q6-k) -1))
+              (not (ad/layout-ok 99 -1))
+              (ad/layout-ok (ad/dt-f32) 0) (not (ad/layout-ok (ad/dt-f32) 1))
+              (ad/layout-ok (ad/dt-q4-0) 0) (ad/layout-ok (ad/dt-q8-0) 2) (not (ad/layout-ok (ad/dt-q4-0) 3))
+              (ad/layout-ok (ad/dt-q4-k) 0) (ad/layout-ok (ad/dt-q6-k) 3) (not (ad/layout-ok (ad/dt-q4-k) 1)))
+           "ampk_defs/layout-minus1" tb))
+
+;; tok_unicode: version, count, and category at range starts, ends, gaps and the last triple.
+(def- check-tok ((tb (list str))) -> (list str)
+  (let ((v (tu/unicode-ranges-vec)) (n (tu/unicode-range-count)))
+    (guard (and (equal (tu/unicode-version) "16.0.0")
+                (fx= n 831)
+                (fx= (tu/unicode-cat v n 9) 3)
+                (fx= (tu/unicode-cat v n 13) 3)
+                (fx= (tu/unicode-cat v n 14) 0)
+                (fx= (tu/unicode-cat v n 32) 3)
+                (fx= (tu/unicode-cat v n 48) 2)
+                (fx= (tu/unicode-cat v n 57) 2)
+                (fx= (tu/unicode-cat v n 58) 0)
+                (fx= (tu/unicode-cat v n 65) 1)
+                (fx= (tu/unicode-cat v n 90) 1)
+                (fx= (tu/unicode-cat v n 91) 0)
+                (fx= (tu/unicode-cat v n 97) 1)
+                (fx= (tu/unicode-cat v n 122) 1)
+                (fx= (tu/unicode-cat v n 123) 0)
+                (fx= (tu/unicode-cat v n 201552) 1)
+                (fx= (tu/unicode-cat v n 205743) 1)
+                (fx= (tu/unicode-cat v n 205744) 0))
+           "tok_unicode/ranges" tb)))
+
+;; ref_numerics fmin32 and fmax32: the (+0, -0) tie breaks to -0 for min and +0 for max.
+(def- check-fmin ((tb (list str))) -> (list str)
+  (guard (and (fx= (rn/f32-bits (rn/fmin32 0.0 -0.0)) 2147483648)
+              (fx= (rn/f32-bits (rn/fmin32 -0.0 0.0)) 2147483648)
+              (fx= (rn/f32-bits (rn/fmax32 0.0 -0.0)) 0)
+              (fx= (rn/f32-bits (rn/fmax32 -0.0 0.0)) 0)
+              (f64= (rn/fmin32 1.0 2.0) 1.0)
+              (f64= (rn/fmax32 1.0 2.0) 2.0))
+           "ref_numerics/fmin32-tie" tb))
+
+;; ref_numerics quant-a8-32: length, scale, zero block, exact range edges and tie-to-even.
+(def- check-quant32 ((tb (list str))) -> (list str)
+  (let* ((pos (rn/quant-a8-32 (repeat-f64 32 1.0 nil)))
+         (neg (rn/quant-a8-32 (repeat-f64 32 -1.0 nil)))
+         (huge (rn/quant-a8-32 (repeat-f64 32 1.0e30 nil)))
+         (zero (rn/quant-a8-32 (repeat-f64 32 0.0 nil)))
+         (edge-ok (rn/quant-a8-32 (repeat-f64 32 8321039.5 nil)))
+         (edge-bad (rn/quant-a8-32 (repeat-f64 32 8321040.0 nil)))
+         (badlen (rn/quant-a8-32 (repeat-f64 31 1.0 nil)))
+         (bad33 (rn/quant-a8-32 (repeat-f64 33 1.0 nil)))
+         (tie-xs (append (repeat-f64 28 127.0 nil) (list 0.5 1.5 2.5 3.5)))
+         (tie (rn/quant-a8-32 tie-xs))
+         (t1 (guard (and (fx= (car pos) 0) (fx= (len (cdr pos)) 36)
+                         (fx= (q-at (cdr pos) 4 0) 127) (fx= (q-at (cdr pos) 4 31) 127)
+                         (fx= (car neg) 0) (fx= (q-at (cdr neg) 4 0) -127))
+                    "ref_numerics/quant-a8-32-scale" tb))
+         (t2 (guard (and (fx= (car huge) 6) (fx= (car edge-ok) 0)
+                         (fx= (car edge-bad) 6))
+                    "ref_numerics/quant-a8-32-range" t1))
+         (t3 (guard (and (fx= (car zero) 0) (fx= (len (cdr zero)) 36)
+                         (fx= (byte-at (cdr zero) 0) 0) (fx= (byte-at (cdr zero) 35) 0))
+                    "ref_numerics/quant-a8-32-zero" t2))
+         (t4 (guard (and (fx= (car badlen) 1) (fx= (car bad33) 1))
+                    "ref_numerics/quant-a8-32-length" t3))
+         (t5 (guard (and (fx= (car tie) 0)
+                         (fx= (q-at (cdr tie) 4 28) 0)
+                         (fx= (q-at (cdr tie) 4 29) 2)
+                         (fx= (q-at (cdr tie) 4 30) 2)
+                         (fx= (q-at (cdr tie) 4 31) 4))
+                    "ref_numerics/quant-a8-32-rounding" t4)))
+    t5))
+
+;; ref_numerics quant-a8-256: length 276, exact range edges, lower edge, zero block, first/last quant.
+(def- check-quant256 ((tb (list str))) -> (list str)
+  (let* ((pos (rn/quant-a8-256 (repeat-f64 256 1.0 nil)))
+         (zero (rn/quant-a8-256 (repeat-f64 256 0.0 nil)))
+         (huge (rn/quant-a8-256 (repeat-f64 256 1.0e30 nil)))
+         (edge-ok (rn/quant-a8-256
+                   (repeat-f64 256 (rn/f32-from-bits 1602224128) nil)))
+         (edge-bad (rn/quant-a8-256
+                    (repeat-f64 256 (rn/f32-from-bits 1602224129) nil)))
+         (low-ok (rn/quant-a8-256
+                  (repeat-f64 256 (rn/f32-from-bits 394264576) nil)))
+         (low-below (rn/quant-a8-256
+                     (repeat-f64 256 (rn/f32-from-bits 394264575) nil)))
+         (badlen (rn/quant-a8-256 (repeat-f64 255 1.0 nil)))
+         (bad257 (rn/quant-a8-256 (repeat-f64 257 1.0 nil)))
+         (t1 (guard (and (fx= (car pos) 0) (fx= (len (cdr pos)) 276)
+                         (fx= (q-at (cdr pos) 20 0) 127)
+                         (fx= (q-at (cdr pos) 20 255) 127))
+                    "ref_numerics/quant-a8-256-scale" tb))
+         (t2 (guard (and (fx= (car huge) 6) (fx= (car edge-ok) 0)
+                         (fx= (car edge-bad) 6))
+                    "ref_numerics/quant-a8-256-range" t1))
+         (t3 (guard (and (fx= (car low-ok) 0) (fx= (len (cdr low-ok)) 276)
+                         (fx= (byte-at (cdr low-ok) 0) 4)
+                         (fx= (q-at (cdr low-ok) 20 0) 127)
+                         (fx= (car low-below) 0)
+                         (fx= (len (cdr low-below)) 276)
+                         (fx= (byte-at (cdr low-below) 0) 0)
+                         (fx= (q-at (cdr low-below) 20 0) 0))
+                    "ref_numerics/quant-a8-256-lower" t2))
+         (t4 (guard (and (fx= (car zero) 0) (fx= (len (cdr zero)) 276)
+                         (fx= (q-at (cdr zero) 20 0) 0)
+                         (fx= (q-at (cdr zero) 20 255) 0))
+                    "ref_numerics/quant-a8-256-zero" t3))
+         (t5 (guard (and (fx= (car badlen) 1) (fx= (car bad257) 1))
+                    "ref_numerics/quant-a8-256-length" t4)))
+    t5))
+
+;; Print every failed case with its group, then the marker or the failure count.
+(def run-boundary () -> i64 !io
+  (let* ((t1 (check-mul48 nil)) (t2 (check-zeros-p t1)) (t3 (check-utf8 t2)) (t4 (check-layout t3))
+         (t5 (check-tok t4)) (t6 (check-fmin t5)) (t7 (check-quant32 t6)) (tb (check-quant256 t7)))
+    (if (null tb)
+      (progn (print "[PASS] pure boundary table: ampk_defs, tok_unicode and ref_numerics edges") 0)
+      (progn (report-fails (reverse tb)) 1))))
+
+;; Print one [FAIL] line per failed case name.
+(def- report-fails ((cases (list str))) -> bool !io
+  (if (null cases) t (progn (print-err (cat "[FAIL] pure boundary table: " (car cases))) (report-fails (cdr cases)))))
+
+;; Entry point for the pure suite in run_ml_mobile_tests.aln.
+(def xa-cli-main () -> i64 !io (run-boundary))

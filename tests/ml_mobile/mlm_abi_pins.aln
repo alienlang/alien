@@ -10,9 +10,11 @@
   (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text shader-records
           pool-probe-text)
 
-  ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". Two headers
-  ;; define the status codes and the first one included wins, so order names it: "ampk.h" states every row,
-  ;; "ampk_numerics.h" the status rows. The order "os" states the values and functions of the operating system that target
+  ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". The status
+  ;; codes are defined only in ampk.h and ampk_numerics.h includes ../ampk.h, so order names which header is first:
+  ;; "ampk.h" states every row, "ampk_numerics.h" the status rows. The ampk.h
+  ;; probe includes ampk_numerics.h directly as well as via ampk_kernels.h, while the ampk_numerics.h probe includes only
+  ;; ampk_numerics.h. The order "os" states the values and functions of the operating system that target
   ;; names, "Linux", "Darwin" or "iOS", and "sdk" those of Metal and the Objective-C runtime on the last two.
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
@@ -113,7 +115,7 @@
            (check "sizeof(pthread_mutex_t)" (if apple "darwin" (if (equal target "a64") "posix-a64" "posix-x64")) "mutex-bytes")
            (check "sizeof(pthread_cond_t)" "common" "cond-bytes"))))
 
-  ;; Status codes, defined by both ampk.h and ampk_numerics.h.
+  ;; Status codes, defined only in ampk.h (ampk_numerics.h includes ../ampk.h).
   (def- status-consts () -> (list str)
     (list "AMPK_OK 0 AMPK_ERR_ARG 1 AMPK_ERR_FORMAT 2 AMPK_ERR_MEMORY 3 AMPK_ERR_UNSUPPORTED 4 AMPK_ERR_NONFINITE 5"
           "AMPK_ERR_RANGE 6 AMPK_ERR_MAP 7 AMPK_ERR_BACKEND 8 AMPK_ERR_MASKED 9"))

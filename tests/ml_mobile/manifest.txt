@@ -114,6 +114,7 @@ tests/ml_mobile/kernel_builds/runtime.aln builds,fmt,size
 tests/ml_mobile/kernel_builds/wasm.aln builds,fmt,size
 tests/ml_mobile/test_kernel_asm.aln builds,fmt,size
 tests/ml_mobile/test_fp_symbols.aln builds,fmt,size
+tests/ml_mobile/test_pure_boundary.aln pure,fmt,size
 tests/ml_mobile/mlm_wt.aln builds,fmt,size
 tests/ml_mobile/mlm_wt_cases.aln builds,fmt,size
 tests/ml_mobile/harness/wt_abi_bridge.aln builds,fmt,size
