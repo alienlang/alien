@@ -1,6 +1,6 @@
 ;;; tests/ml/recsys_perf/embedding_tables/m13_cr5_tbe_warp_test.aln -- CR5-W3 warp-per-bag CUDA TBE_FWD and sort-based TBE_BWD_ADAGRAD.
 ;;;
-;;; Gate 1 (cc + ptxas): the fast kernels of ext/ml/rt_cuda_tbe_fast.h assemble with 0 spill bytes on sm_80,
+;;; Gate 1 (header preprocessor + ptxas): the fast kernels of ext/ml/rt_cuda_tbe_fast.h assemble with 0 spill bytes on sm_80,
 ;;;   sm_86, sm_90 and sm_100 ([SKIP] when cc or ptxas is missing; sm_100 [SKIP]s on a ptxas without it).
 ;;; Gate 2 (live CUDA, opt-in with ALIEN_ML_TBE_WARP_GPU=1 inside an exclusive GPU allocation): a CPU daemon and a
 ;;;   CUDA daemon with ALIEN_ML_TBE_FAST=2 (an eligible call fails instead of falling back) run the same data:
@@ -11,13 +11,14 @@
 ;;;   captured plan (TBE_FWD + TBE_BWD_ADAGRAD on resident tables) must record exactly one CUDA Graph, replay it
 ;;;   at least 10 times and track the CPU plan bit for bit. Both daemons end with their starting handle count.
 ;;;
-;;; Run from the repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/embedding_tables/m13_cr5_tbe_warp_test.aln --run main
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/w31_pure_drivers --lib-dir tests/ml/recsys_perf --file tests/ml/recsys_perf/embedding_tables/m13_cr5_tbe_warp_test.aln --run main
 ;;; (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one from ext/ml).
 
 (import ml.runtime :as rt)
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import ptx_source :as ps)
 (import ml_recsys_perf_common_pure_helpers :only (rnd))
 (import ml_recsys_perf_pure_helpers :only (iv iv32))
 (import ml_recsys_perf_str_pure_helpers :only (field))
@@ -274,26 +275,21 @@
     (check (cat "emit tbe-fast overlay: " (at r 2)) (fx= 0 (at r 0)))
     gen))
 
-;; Gate 1: extracts RT_CUDA_TBE_FAST_PTX_SRC with a libc-only C program and certifies it on four targets.
+;; Gate 1: reads the preprocessed RT_CUDA_TBE_FAST_PTX_SRC and certifies it on four targets.
 (def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cc (sh/which "cc"))
+  (check "PTX source reader controls" (ps/self-test))
+  (let* ((cc (ps/compiler!))
          (pp (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
          (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
     (if (null cc)
       (print "[SKIP] fast TBE ptxas 0-spill gate: cc not found")
       (let* ((gen (emit-tbe-overlay! dir))
-             (src (sh/path-join dir "tbe_fast_ptx.c"))
-             (bin (sh/path-join dir "tbe_fast_ptx"))
              (ptx (sh/path-join dir "tbe_fast.ptx"))
-             (_w (sh/write-atomic src (cat "#include <stdio.h>\n#include \"rt_cuda_tbe_fast.h\"\n"
-                                           "int main(void) { fputs(\".version 7.0\\n.target sm_80\\n.address_size 64\\n\", stdout);\n"
-                                           "  fputs(RT_CUDA_TBE_FAST_PTX_SRC, stdout); return 0; }\n") 384))
-             (b (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Werror"
-                                   "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" gen) "-Iext/ml" src "-o" bin) ""))
-             (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
-             (r (sh/exec-cmd (list bin) ""))
-             (_o (sh/write-atomic ptx (at r 1) 384))
-             (n (mh/count-sub (at r 1) ".visible .entry" 0 0)))
+             (macros (ps/macros! cc (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" gen) "-Iext/ml"
+                                         "-include" "rt_cuda_tbe_fast.h")))
+             (txt (cat (ps/preamble) (ps/macro-text macros "RT_CUDA_TBE_FAST_PTX_SRC")))
+             (_o (check "write fast TBE PTX" (sh/write-atomic ptx txt 384)))
+             (n (mh/count-sub txt ".visible .entry" 0 0)))
         (check (cat "fast TBE PTX has 12 entries, got " (str n)) (fx= n 12))
         (if (null ptxas)
           (print "[SKIP] fast TBE ptxas 0-spill gate: ptxas not found (set ALIEN_ML_PTXAS)")

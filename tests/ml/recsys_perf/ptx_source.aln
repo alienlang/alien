@@ -1,0 +1,183 @@
+;;; Reads PTX from the runtime's preprocessed headers without generating or compiling a C extractor.
+;;; Macro aliases use the shared C macro reader; array initializers and literals fail closed.
+
+(module ptx_source
+  (import sh :as sh)
+  (import str :as s)
+  (import c_macros :as cm)
+  (import ml.cabi_harness :as ch)
+  (export compiler! macros! macro-text macro-texts array! preamble self-test)
+
+  ;; The standalone TBE and HSTU modules share this exact PTX header.
+  (def preamble () -> str ".version 7.0\n.target sm_80\n.address_size 64\n")
+
+  ;; Resolve only on PATH, matching Makefile execution rather than probing tools outside PATH.
+  (def- resolve-compiler! ((words (list str))) -> (list str) (!fs-ro !exec)
+    (let* ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                            "if [ -n \"$1\" ]; then command -v \"$1\"; else for c in cc gcc clang; do command -v \"$c\" && exit 0; done; exit 1; fi"
+                            "_" (if (null words) "" (car words))) ""))
+           (cc (s/trim (at r 1))))
+      (cond
+        ((and (fx= (at r 0) 0) (sh/exec-p cc)) (cons cc (cdr words)))
+        ((null words) nil)
+        (t (error (cat "CC executable not found: " (car words)))))))
+
+  ;; Share the C-ABI harness's shell-word tokenizer; only unset/empty CC may skip on absence.
+  (def compiler! () -> (list str) (!fs-ro !exec)
+    (let ((raw (sh/getenv-or "CC" "")))
+      (match (ch/split-shell-words raw)
+        ((ch/WordsErr msg) (error (cat "invalid CC: " msg)))
+        ((ch/WordsOk ws)
+         (if (and (not (equal raw "")) (or (null ws) (equal (car ws) "")))
+           (error "invalid CC: empty compiler command") (resolve-compiler! ws))))))
+
+  ;; Syntax-checks the selected header in its include environment, then preprocesses it.
+  ;; This does not compile/link the old C caller or verify its fputs expression.
+  (def- preprocess! ((cc (list str)) (flags (list str)) (step (list str))) -> str !exec
+    (let* ((common (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-x" "c")))
+           (syntax (sh/exec-cmd (append common (append flags (list "-fsyntax-only" "-include" (car (reverse step)) "/dev/null"))) "")))
+      (if (fx= (at syntax 0) 0) nil (error (cat "compile PTX header: " (at syntax 2))))
+      (let ((r (sh/exec-cmd (append common (append flags (cons "-E" step))) "")))
+        (if (fx= (at r 0) 0) (at r 1) (error (cat "preprocess PTX header: " (at r 2)))))))
+
+  ;; Object-like definitions in the exact standalone or runtime include environment.
+  (def macros! ((cc (list str)) (flags (list str))) -> (map str str) !exec
+    (cm/read-macros (s/split-lines (preprocess! cc flags '("-dM" "/dev/null"))) (map)))
+
+  ;; Whitespace between adjacent C string literals or macro names.
+  (def- space? ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+  ;; First non-whitespace byte from i.
+  (def- skip ((src str) (i i64)) -> i64
+    (if (and (fx< i (len src)) (space? (byte src i))) (skip src (fx+ i 1)) i))
+  ;; End of a literal, skipping escaped quotes without interpreting them twice.
+  (def- quote-end ((src str) (i i64)) -> i64
+    (cond ((fx>= i (len src)) (error "unterminated PTX string literal"))
+          ((fx= (byte src i) 34) (fx+ i 1))
+          ((fx= (byte src i) 92) (quote-end src (fx+ i 2)))
+          (t (quote-end src (fx+ i 1)))))
+  ;; These emitted headers use only escapes with identical C and Alien byte semantics.
+  (def- escapes! ((src str) (i i64) (end i64)) -> bool
+    (cond ((fx>= i end) t)
+          ((fx= (byte src i) 92)
+           (if (and (fx< (fx+ i 1) end) (member (byte src (fx+ i 1)) '(34 92 110 114 116)))
+             (escapes! src (fx+ i 2) end) (error "unsupported escape in PTX literal")))
+          (t (escapes! src (fx+ i 1) end))))
+  ;; End of an unquoted object-like macro name.
+  (def- word-end ((src str) (i i64)) -> i64
+    (if (or (fx>= i (len src)) (space? (byte src i))) i (word-end src (fx+ i 1))))
+  ;; Concatenates literals and aliases, with cycle detection and no evaluation of C expressions.
+  (def- pieces ((ms (map str str)) (src str) (i i64) (open (list str)) (acc (list str))) -> str
+    (let ((at (skip src i)))
+      (cond ((fx>= at (len src)) (string-join (reverse acc) ""))
+            ((fx= (byte src at) 34)
+             (let ((end (quote-end src (fx+ at 1))))
+               (escapes! src (fx+ at 1) (fx- end 1))
+               (pieces ms src end open (cons (car (parse-lisp (sub src at end))) acc))))
+            (t (let ((end (word-end src at)))
+                 (pieces ms src end open (cons (expand ms (sub src at end) open) acc)))))))
+  ;; One exact-case macro expansion; missing names and cycles are errors.
+  (def- expand ((ms (map str str)) (name str) (open (list str))) -> str
+    (if (member name open) (error (cat "PTX macro cycle: " name))
+      (let ((body (or (map-get-or ms name nil) (error (cat "missing PTX macro: " name)))))
+        (if (fx= (skip body 0) (len body)) (error (cat "empty PTX macro body: " name))
+          (pieces ms body 0 (cons name open) nil)))))
+  ;; Text that fputs would print, including its first-NUL termination semantics.
+  (def- printed ((text str)) -> str
+    (let ((nul (string-find text (bytes-byte 0) 0))) (if (fx< nul 0) text (sub text 0 nul))))
+  ;; Concatenated text of one macro in the caller's include environment.
+  (def macro-text ((ms (map str str)) (name str)) -> str (macro-texts ms (list name)))
+  ;; NUL terminates the whole concatenated expression, not each macro independently.
+  (def macro-texts ((ms (map str str)) (names (list str))) -> str
+    (printed (string-join (expand-names ms names nil) "")))
+  ;; Expands names in source order and accumulates once, avoiding quadratic concatenation.
+  (def- expand-names ((ms (map str str)) (names (list str)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc) (expand-names ms (cdr names) (cons (expand ms (car names) nil) acc))))
+
+  ;; Finds the terminating semicolon outside literals, rejecting non-string initializer tokens.
+  (def- array-end ((src str) (i i64)) -> i64
+    (let ((at (skip src i)))
+      (cond ((fx>= at (len src)) (error "PTX array has no terminating semicolon"))
+            ((fx= (byte src at) 59) at)
+            ((fx= (byte src at) 34) (array-end src (quote-end src (fx+ at 1))))
+            (t (error "PTX array initializer is not adjacent string literals")))))
+  ;; Identifier bytes prevent selecting a suffix such as ARR inside FOO_ARR.
+  (def- word? ((c i64)) -> bool
+    (or (fx= c 95) (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+  ;; End of a whole C identifier.
+  (def- ident-end ((src str) (i i64)) -> i64
+    (if (and (fx< i (len src)) (word? (byte src i))) (ident-end src (fx+ i 1)) i))
+  ;; Skip unrelated string/character literals so names and braces in them cannot select an array.
+  (def- literal-end ((src str) (i i64) (quote i64)) -> i64
+    (cond ((fx>= i (len src)) (error "unterminated C literal in PTX header"))
+          ((fx= (byte src i) quote) (fx+ i 1))
+          ((fx= (byte src i) 92) (literal-end src (fx+ i 2) quote))
+          (t (literal-end src (fx+ i 1) quote))))
+  ;; A selected name must be a top-level unsized array followed by an equals sign.
+  (def- initializer-start ((src str) (i i64) (depth i64) (name str)) -> i64
+    (let* ((left (skip src i)) (right (skip src (fx+ left 1))) (eq-at (skip src (fx+ right 1))))
+      (if (and (fx= depth 0) (fx< right (len src)) (fx= (byte src left) 91) (fx= (byte src right) 93)) nil
+        (error (cat "PTX name is not a top-level array initializer: " name)))
+      (if (and (fx< eq-at (len src)) (fx= (byte src eq-at) 61)) (fx+ eq-at 1)
+        (error (cat "PTX array has no initializer: " name)))))
+  ;; Scan all tokens, not just the first match; duplicate names and non-top-level uses fail closed.
+  (def- find-array ((src str) (name str) (i i64) (depth i64) (found (? str))) -> str
+    (cond
+      ((fx>= i (len src)) (or found (error (cat "missing PTX array: " name))))
+      ((member (byte src i) '(34 39)) (find-array src name (literal-end src (fx+ i 1) (byte src i)) depth found))
+      ((word? (byte src i))
+       (let ((end (ident-end src i)))
+         (if (not (equal (sub src i end) name)) (find-array src name end depth found)
+           (progn
+             (if (null found) nil (error (cat "duplicate PTX array: " name)))
+             (let* ((start (initializer-start src end depth name)) (stop (array-end src start))
+                    (text (printed (pieces (map) (sub src start stop) 0 nil nil))))
+               (find-array src name (fx+ stop 1) depth text))))))
+      (t (find-array src name (fx+ i 1)
+           (cond ((member (byte src i) '(40 91 123)) (fx+ depth 1))
+                 ((member (byte src i) '(41 93 125)) (fx- depth 1)) (t depth)) found))))
+  ;; Pure half of array!, also used by malformed-source controls before any C syntax check.
+  (def- array-text ((src str) (name str)) -> str (find-array src name 0 0 nil))
+
+  ;; Require the intended diagnostic, not just any exception such as a stack overflow.
+  (def- fails-with ((thunk (fn () any)) (message str)) -> bool !try
+    (let ((r (xa-try thunk))) (and (eq (at r 0) 'err) (s/contains (str (at r 1)) message))))
+  ;; Negative array controls exercise the same parser as array!, including invalid declarations.
+  (def- array-controls () -> bool !try
+    (and (equal (array-text "FOO_ARR[] = \"wrong\"; ARR[] = \"right\";" "ARR") "right")
+         (equal (array-text "char *s = \"ARR[] = wrong; {\"; char c = '}'; ARR [ ] = \"a;b\" \"c\";" "ARR") "a;bc")
+         (fails-with (lambda () (array-text "ARR[] = \"a\"; ARR[] = \"b\";" "ARR")) "duplicate PTX array: ARR")
+         (fails-with (lambda () (array-text "FOO_ARR[] = \"wrong\";" "ARR")) "missing PTX array: ARR")
+         (fails-with (lambda () (array-text "ARR[];" "ARR")) "PTX array has no initializer: ARR")
+         (fails-with (lambda () (array-text "void f() { ARR[] = \"a\"; }" "ARR")) "not a top-level array initializer: ARR")
+         (fails-with (lambda () (array-text "ARR = \"a\";" "ARR")) "not a top-level array initializer: ARR")
+         (fails-with (lambda () (array-text "ARR[] = \"a\" + \"b\";" "ARR")) "not adjacent string literals")
+         (fails-with (lambda () (array-text "ARR[] = \"a\"" "ARR")) "no terminating semicolon")
+         (fails-with (lambda () (array-text "ARR[] = \"a" "ARR")) "unterminated PTX string literal")
+         ;; An unrelated open string or character literal must fail the whole header scan.
+         (fails-with (lambda () (array-text "char *s = \"open" "ARR")) "unterminated C literal in PTX header")
+         (fails-with (lambda () (array-text "ARR[] = \"a\"; char c = 'x" "ARR")) "unterminated C literal in PTX header")))
+  ;; Unsupported C escapes must never be silently decoded with different Alien semantics.
+  (def- bad-escapes ((escs (list str))) -> bool !try
+    (or (null escs)
+        (and (fails-with (lambda () (pieces (map) (cat "\"\\" (car escs) "\"") 0 nil nil)) "unsupported escape in PTX literal")
+             (bad-escapes (cdr escs)))))
+  ;; Pure controls for alias order, escapes, NUL truncation, precise errors and array selection.
+  (def self-test () -> bool !try
+    (let* ((ms (cm/read-macros '("#define A \"a\\n\"" "#define B A \"b;\\\"\\\\\"" "#define C D" "#define D C" "#define EMPTY") (map)))
+           (nul (put ms "N" (cat "\"x" (bytes-byte 0) "y\""))))
+      (if (and (equal (macro-text ms "B") "a\nb;\"\\")
+               (equal (macro-texts ms '("B" "A")) "a\nb;\"\\a\n")
+               (equal (macro-texts nul '("N" "A")) "x")
+               (fails-with (lambda () (macro-text ms "C")) "PTX macro cycle: C")
+               (fails-with (lambda () (macro-text ms "MISSING")) "missing PTX macro: MISSING")
+               (fails-with (lambda () (macro-text ms "EMPTY")) "empty PTX macro body: EMPTY")
+               (fails-with (lambda () (macro-text (put ms "EMPTY" " \t") "EMPTY")) "empty PTX macro body: EMPTY")
+               (fails-with (lambda () (pieces (map) "\"open" 0 nil nil)) "unterminated PTX string literal")
+               (bad-escapes '("q" "0" "123" "x41" "a" "b" "v" "f" "u0041"))
+               (array-controls)) t
+        (error "PTX source reader self-test failed"))))
+
+  ;; Exact unique top-level array selected by the preprocessor, not a separately maintained PTX reference.
+  (def array! ((cc (list str)) (flags (list str)) (header str) (name str)) -> str !exec
+    (array-text (preprocess! cc flags (list "-P" header)) name)))

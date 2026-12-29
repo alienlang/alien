@@ -1,6 +1,6 @@
 ;;; tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln -- CR9-W1 first-class 16-bit CAST and full-model BF16 RecSys graphs.
 ;;;
-;;; Gate 1 (pure, cc + ptxas): the six CR9 CAST kernels (RT_CUDA_CAST_PTX in ext/ml/rt_cuda_cast.h) assemble with
+;;; Gate 1 (pure, header preprocessor + ptxas): the six CR9 CAST kernels (RT_CUDA_CAST_PTX in ext/ml/rt_cuda_cast.h) assemble with
 ;;;   0 stack frame, 0 spill bytes and no warnings on sm_80, sm_86, sm_90 and sm_100 ([SKIP] when cc or ptxas is
 ;;;   missing; sm_100 [SKIP]s on a ptxas without it) and use 128-bit accesses with the integer bf16 rounding;
 ;;;   bf16_lower's lowering decisions and transpose folding, graph.aln's cast rewrites and the autograd rule
@@ -21,7 +21,7 @@
 ;;;     through ml-compile-fast): GPU FP32 within 2e-4 and GPU BF16 within the bf16 tolerance of the CPU FP32 golden;
 ;;;   * zero leaked handles.
 ;;;
-;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln --bin /tmp/t
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --lib-dir tests/ml/w31_pure_drivers --file tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln --bin /tmp/t
 ;;; then /tmp/t --call main (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one).
 
 (import ml.runtime :as rt)
@@ -37,6 +37,7 @@
 (import str :as s)
 (import ml.cabi_harness :as ch)
 (import ml_common_helpers :as mh)
+(import ptx_source :as ps)
 (import ml_recsys_perf_common_pure_helpers :only (ids labels))
 (import ml_recsys_perf_pure_helpers :only (max64 numel ramp rel-sums want))
 (import ml_recsys_perf_tensor_pure_helpers :only (at-keys merge-into pick))
@@ -67,29 +68,20 @@
          (print (cat "[PASS] ptxas " arch ": 6 CAST entries, 0 stack frame, 0 spill stores / loads, 0 warnings"))))
     t))
 
-;; Emits the Pure-Alien cuda-cast overlay, then extracts RT_CUDA_CAST_PTX with a libc-only C program and returns its text.
-(def- extract! ((cc str) (dir str)) -> str (!io !fs !fs-ro !exec !try)
+;; Emits the Pure-Alien cuda-cast overlay and reads the runtime header's selected array initializer.
+(def- extract! ((cc (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((ptx-dir (ch/emit-ptx-overlays! dir (list "cuda-cast")))
-         (_e (check "emit cuda-cast PTX overlay" (not (null ptx-dir))))
-         (src (sh/path-join dir "cast.c"))
-         (bin (sh/path-join dir "cast"))
-         (_w (sh/write-atomic src (cat "#define RT_CUDA_CAST_PTX_ONLY 1\n#include <stdio.h>\n#include \"rt_cuda_cast.h\"\n"
-                                       "int main(void) { fputs(RT_CUDA_CAST_PTX, stdout); return 0; }\n")
-                              384))
-         (b (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror")
-                                         (append (ch/ptx-overlay-cppflags (or ptx-dir "")) (list "-Iext/ml" src "-o" bin))) ""))
-         (_b (check (cat "compile CAST PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
-         (r (sh/exec-cmd (list bin) "")))
-    (check "run CAST PTX extractor" (fx= 0 (at r 0)))
-    (at r 1)))
+         (_e (check "emit cuda-cast PTX overlay" (not (null ptx-dir)))))
+    (ps/array! cc (append (ch/ptx-overlay-cppflags (or ptx-dir "")) '("-DRT_CUDA_CAST_PTX_ONLY=1" "-Iext/ml"))
+               "ext/ml/rt_cuda_cast.h" "RT_CUDA_CAST_PTX")))
 
 ;; The CAST PTX: 6 entries, 128-bit loads and stores, integer bf16 rounding (no canonical-NaN cvt to bf16).
 (def- ptx-gate! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cc (sh/which "cc"))
+  (let* ((cc (ps/compiler!))
          (pp (sh/getenv-or "ALIEN_ML_PTXAS" (sh/getenv-or "PTXAS" "/usr/local/cuda-12.8/bin/ptxas")))
          (ptxas (if (sh/exec-p pp) pp (sh/which "ptxas"))))
-    (if (or (null cc) (null ptxas))
-      (print "[SKIP] CR9 ptxas gate: cc or ptxas not found (set ALIEN_ML_PTXAS)")
+    (if (null cc)
+      (print "[SKIP] CR9 PTX extraction: cc not found")
       (let* ((txt (extract! cc dir))
              (path (sh/path-join dir "cast.ptx")))
         (check "CAST PTX has 6 entries" (fx= 6 (mh/count-sub txt ".visible .entry" 0 0)))
@@ -97,10 +89,13 @@
                (and (fx= (mh/count-sub txt "ld.global.nc.v4." 0 0) 8) (fx= (mh/count-sub txt "st.global.v4." 0 0) 8)))
         (check "f32 -> bf16 rounds with integer RNE (no canonical-NaN cvt.rn.bf16)" (not (s/contains txt "cvt.rn.bf16")))
         (check "write PTX" (sh/write-atomic path txt 384))
-        (ptxas-arch! ptxas path dir "sm_80" nil)
-        (ptxas-arch! ptxas path dir "sm_86" nil)
-        (ptxas-arch! ptxas path dir "sm_90" nil)
-        (ptxas-arch! ptxas path dir "sm_100" t)))
+        (if (null ptxas)
+          (print "[SKIP] CR9 ptxas gate: ptxas not found (set ALIEN_ML_PTXAS)")
+          (progn
+            (ptxas-arch! ptxas path dir "sm_80" nil)
+            (ptxas-arch! ptxas path dir "sm_86" nil)
+            (ptxas-arch! ptxas path dir "sm_90" nil)
+            (ptxas-arch! ptxas path dir "sm_100" t)))))
     t))
 
 ;; ---------------------------------------------------------------------------
