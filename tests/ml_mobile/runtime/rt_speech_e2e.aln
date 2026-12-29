@@ -8,6 +8,7 @@
 (import rt_ip_control :only (ip-fault))
 (import rt_prefill_env :as pe)
 (import rt_speech_diff :as sdiff)
+(import rt_speech_frontend :as frontend)
 
 ;; Public C API declarations mirrored from ext/ml_mobile/ampk.h.
 (extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out-m c-ptr) (err c-ptr)) -> i32)
@@ -1509,13 +1510,15 @@
          (records-ok (and ok (op-records-p x)))
          (args-ok (and ok (leaf-args-p x))) (mel-ok (and ok (mel-zero-p x)))
          (fa-ok (and ok (fa-args-p x))) (bnd-ok (fa-boundary-p))
-         (empty-ok (and ok (empty-leaves-p x))) (room-ok (and ok (lstm-room-p x))))
+         (empty-ok (and ok (empty-leaves-p x))) (room-ok (and ok (lstm-room-p x)))
+         (frontend-ok (and ok (frontend/check x))))
     (fc/xfree x)
     (cond ((not empty-ok) (print-err "[FAIL] speech empty native leaves") 1)
           ((not room-ok) (print-err "[FAIL] speech LSTM native room") 1)
           ((not args-ok) (print-err "[FAIL] speech direct slice or chunk bounds") 1)
           ((not mel-ok) (print-err "[FAIL] speech direct mel_max signed zero / NaN") 1)
           ((not records-ok) 1)
+          ((not frontend-ok) 1)
           ((not fa-ok) (print-err "[FAIL] speech direct full attention slice, geometry or nonfinite check") 1)
           ((not bnd-ok) (print-err "[FAIL] speech direct full attention boundary: 64, 65, 128 and non-uniform 128 keys") 1)
           (t (print "[PASS] speech direct leaves: slice caps, chunk bounds, mel_max signed zero and NaN")
@@ -1524,12 +1527,21 @@
              (print "[PASS] speech direct full attention boundary: 64, 65, 128 and non-uniform 128 keys bit-exact")
              0))))
 
+;; Isolate short slice cases so an implicit Typed Alien-S bounds trap has a named parent diagnostic.
+(def- cmd-frontend-short ((name str)) -> i64 (!io !ffi)
+  (let ((x (fc/xalloc 18432)))
+    (if (= x 0) (progn (print-err "[FAIL] speech frontend short span allocation") 1)
+      (let ((rc (frontend/check-short x name))) (fc/xfree x) rc))))
+
 ;; Native binary entrypoint: direct leaf, differential and E2E checks.
 (def main () -> i64 (!io !fs !ffi)
   (let* ((av (sys-argv))
          (ac (len av)))
     (cond
       ((and (fx= ac 2) (equal (nth 1 av) "leaf-checks")) (cmd-leaf-checks))
+      ((and (fx= ac 3) (equal (nth 1 av) "frontend-short")
+            (member (nth 2 av) (list "stft-pcm-short" "stft-hann-short")))
+       (cmd-frontend-short (nth 2 av)))
       ((and (fx= ac 3) (equal (nth 1 av) "diff-ops"))
        (sdiff/cmd-diff-ops (nth 2 av)))
       ((and (fx= ac 4) (equal (nth 1 av) "whisper-e2e"))
@@ -1545,4 +1557,4 @@
          (if (or (fx<= st 0) (not (or (equal ca "0") (equal ca "1"))))
            (progn (print-err "usage: rt_speech_e2e vad-e2e <biased> <unbiased> <ovf> <steps> <0|1>") 2)
            (cmd-vad-e2e (nth 2 av) (nth 3 av) (nth 4 av) st (equal ca "1")))))
-      (t (progn (print-err "usage: rt_speech_e2e <leaf-checks|diff-ops|whisper-e2e|whisper-state|vad-e2e> ...") 2)))))
+      (t (progn (print-err "usage: rt_speech_e2e <leaf-checks|frontend-short|diff-ops|whisper-e2e|whisper-state|vad-e2e> ...") 2)))))

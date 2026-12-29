@@ -1,0 +1,183 @@
+;;; Direct checks of the shipped speech frontend, without PLAN validation hiding leaf errors.
+;;; Short spans have full backing storage; separate child runs also detect Typed Alien-S bounds traps.
+
+(module rt_speech_frontend
+  (import ml.math_pure :as mp)
+  (export check check-short)
+
+  (extern-c finite "ampk_speech_e10_check_finite" ((a c-ptr) (an i64) (o i64) (n i64)) -> i64)
+  (extern-c pad "ampk_speech_e10_reflect_pad"
+    ((a c-ptr) (an i64) (src i64) (n i64) (dst i64) (l i64) (r i64) (zero i64)) -> i64)
+  (extern-c mag "ampk_speech_e10_magnitude" ((a c-ptr) (an i64) (src i64) (dst i64) (n i64)) -> i64)
+  (extern-c twiddles "ampk_speech_e10_fill_twiddles400" ((tw c-ptr) (n i64)) -> i64)
+  (extern-c mel-max "ampk_speech_e10_mel_max" ((a c-ptr) (an i64) (o i64) (n i64) (cur f32)) -> f32)
+  (extern-c mel-scale "ampk_speech_e10_mel_scale" ((a c-ptr) (an i64) (o i64) (n i64) (floor f32)) -> i64)
+  (extern-c frame "ampk_speech_e10_stft_frame"
+    ((a c-ptr) (an i64) (w c-ptr) (wn i64) (tw c-ptr) (tn i64) (tmp c-ptr) (sn i64)
+     (fo i64) (ho i64) (oo i64) (n i64)) -> i64)
+
+  ;; Report the exact named status or bit-pattern mismatch, not a shared boolean failure.
+  (def- expect ((name str) (got i64) (want i64)) -> i64 !io
+    (if (= got want) 0
+      (progn (print-err (cat "[FAIL] speech frontend " name ": got " (str got) ", want " (str want))) 1)))
+
+  ;; Sum independently evaluated checks so the first failure cannot suppress later diagnostics.
+  (def- sum ((xs (list i64))) -> i64
+    (if (null xs) 0 (fx+ (car xs) (sum (cdr xs)))))
+
+  ;; Initialize all samples or weights explicitly; no poison or previous test becomes an input.
+  (def- fill ((a int) (i i64) (n i64) (v f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-f32 a (fx* i 4) v) (fill a (fx+ i 1) n v))))
+
+  ;; Compare every bin to an analytic constant spectrum, including the final Nyquist bin.
+  (def- spectrum ((a int) (i i64) (n i64) (want f64)) -> i64 (!io !ffi)
+    (if (fx>= i n) 0
+      (let* ((v (ffi-read-f32 a (fx* (fx+ 400 i) 4))) (d (f64- v want))
+             (tol (f64* 0.000002 (f64+ want 1.0e-20)))
+             (good (and (f64= v v) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) tol)))))
+        (if good (spectrum a (fx+ i 1) n want)
+          (progn (print-err (cat "[FAIL] speech frontend impulse bin " (str i) ": spectrum mismatch")) 1)))))
+
+  ;; An impulse at the peak of a periodic Hann has unit power in all 201 bins.
+  ;; Its zero endpoint must vanish; the final endpoint is small but nonzero, unlike a symmetric Hann.
+  (def- impulses ((a int) (w int) (tw int) (tmp int)) -> i64 (!io !ffi)
+    (fill a 0 601 0.0) (fill w 0 400 0.0)
+    (hann w 0)
+    (ffi-write-f32 a 800 1.0)
+    (let* ((peak (expect "Hann peak STFT" (frame a 601 w 400 tw 800 tmp 1600 0 0 400 201) 0))
+           (peak-bins (spectrum a 0 201 1.0)))
+      (fill a 0 601 0.0) (ffi-write-f32 a 0 1.0)
+      (let* ((zero (expect "Hann zero endpoint STFT" (frame a 601 w 400 tw 800 tmp 1600 0 0 400 201) 0))
+             (zero-bins (spectrum a 0 201 0.0)))
+        (fill a 0 601 0.0) (ffi-write-f32 a 1596 1.0)
+        (let* ((last (expect "Hann last endpoint STFT" (frame a 601 w 400 tw 800 tmp 1600 0 0 400 201) 0))
+               (h (f64* 0.5 (f64- 1.0 (mp/cos (f64/ 6.283185307179586 400.0)))))
+               (last-bins (spectrum a 0 201 (f64* h h))))
+          (sum (list peak peak-bins zero zero-bins last last-bins))))))
+
+  ;; Generate a periodic Hann independently in f64, then round only the stored weights to binary32.
+  (def- hann ((w int) (i i64)) -> i64 !ffi
+    (if (fx>= i 400) 0
+      (progn
+        (ffi-write-f32 w (fx* i 4) (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.283185307179586 (f64 i)) 400.0)))))
+        (hann w (fx+ i 1)))))
+
+  ;; Two adjacent unit impulses have power 2 + 2*cos(2*pi*k/400), independently of the FFT implementation.
+  ;; Put them at a nonzero frame offset to expose bin ordering, hop offsets and the imaginary component.
+  (def- pair-spectrum ((a int) (i i64)) -> i64 (!io !ffi)
+    (if (fx> i 200) 0
+      (let* ((want (f64+ 2.0 (f64* 2.0 (mp/cos (f64/ (f64* 6.283185307179586 (f64 i)) 400.0)))))
+             (got (ffi-read-f32 a (fx* (fx+ 400 i) 4))) (d (f64- got want)))
+        (if (and (f64= got got) (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) 0.00002)))
+          (pair-spectrum a (fx+ i 1))
+          (progn (print-err (cat "[FAIL] speech frontend adjacent impulse bin " (str i) ": spectrum mismatch")) 1)))))
+
+  ;; An odd 559-sample input is one short for the second 400-sample frame starting at 160.
+  (def- hop-spectrum ((a int) (w int) (tw int) (tmp int)) -> i64 (!io !ffi)
+    (fill a 0 601 0.0) (fill w 0 400 1.0)
+    (let* ((short (expect "STFT odd second-frame fit" (frame a 559 w 400 tw 800 tmp 1600 160 0 0 201) 1))
+           (fit (expect "STFT second-frame input boundary" (frame a 560 w 400 tw 800 tmp 1600 160 0 0 201) 0)))
+      (ffi-write-f32 a 640 1.0) (ffi-write-f32 a 644 1.0)
+      (let ((rc (expect "STFT second-frame exact fit" (frame a 601 w 400 tw 800 tmp 1600 160 0 400 201) 0)))
+        (sum (list short fit rc (pair-spectrum a 0))))))
+
+  ;; Check short PCM/Hann, zero-bin output, exact output capacity, workspace and twiddle limits separately.
+  (def- frame-bounds ((a int) (w int) (tw int) (tmp int)) -> i64 (!io !ffi)
+    (fill a 0 601 0.0) (fill w 0 400 1.0)
+    (sum (list
+      (expect "STFT empty PCM" (frame a 0 w 400 tw 800 tmp 1600 0 0 0 0) 1)
+      (expect "STFT one PCM sample" (frame a 1 w 400 tw 800 tmp 1600 0 0 0 0) 1)
+      (expect "STFT exact output" (frame a 601 w 400 tw 800 tmp 1600 0 0 400 201) 0)
+      (expect "STFT output one short" (frame a 600 w 400 tw 800 tmp 1600 0 0 400 201) 1)
+      (expect "STFT zero output" (frame a 400 w 400 tw 800 tmp 1600 0 0 400 0) 0)
+      (expect "STFT short workspace" (frame a 601 w 400 tw 800 tmp 1599 0 0 400 201) 1)
+      (expect "STFT short twiddles" (frame a 601 w 400 tw 799 tmp 1600 0 0 400 201) 1)
+      (expect "twiddle-extent-cap" (twiddles tw 268435457) 1)
+      (expect "twiddle exact extent cap" (twiddles tw 268435456) 0)
+      (expect "twiddle output one short" (twiddles tw 799) 1))))
+
+  ;; Run each short span in its own child: an omitted explicit guard may reach an implicit bounds trap.
+  ;; The parent labels a trapped child with this case name, rather than losing all later checks.
+  (def check-short ((x int) (name str)) -> i64 (!io !ffi)
+    (let* ((w (ffi-ptr-add x 2432)) (tw (ffi-ptr-add x 4032)) (tmp (ffi-ptr-add x 7240))
+           (_ (ffi-memset x 0 18432)) (_w (fill w 0 400 1.0))
+           (init (expect "short span twiddles" (twiddles tw 800) 0))
+           (rc (if (equal name "stft-pcm-short")
+                 (frame x 399 w 400 tw 800 tmp 1600 0 0 0 1)
+                 (frame x 400 w 399 tw 800 tmp 1600 0 0 0 1)))
+           (fit (expect "STFT exact PCM and Hann" (frame x 400 w 400 tw 800 tmp 1600 0 0 0 1) 0))
+           (fails (sum (list init (expect name rc 1) fit))))
+      (if (= fails 0) (progn (print (cat "[PASS] speech frontend " name)) 0) 1)))
+
+  ;; Each non-finite word is placed in the last SIMD block, not just the first sample.
+  ;; The smallest subnormal must be accepted and its squared spectrum must underflow to zero.
+  (def- frame-numerics ((a int) (w int) (tw int) (tmp int)) -> i64 (!io !ffi)
+    (fill a 0 601 0.0) (fill w 0 400 1.0)
+    (let ((bad (nonfinite-frames a w tw tmp (list 2143289344 2139095040 4286578688))))
+      (fill a 0 601 0.0) (ffi-write-i32 a 1596 1)
+      (let* ((sub (expect "STFT subnormal PCM" (frame a 601 w 400 tw 800 tmp 1600 0 0 400 201) 0))
+             (sub-bins (spectrum a 0 201 0.0)))
+        (fill a 0 400 1.0e19)
+        (sum (list bad sub sub-bins
+          (expect "stft-power-overflow" (frame a 601 w 400 tw 800 tmp 1600 0 0 400 201) 5))))))
+
+  ;; Use exact IEEE words so NaN, positive infinity and negative infinity stay distinct inputs.
+  (def- nonfinite-frames ((a int) (w int) (tw int) (tmp int) (xs (list i64))) -> i64 (!io !ffi)
+    (if (null xs) 0
+      (progn
+        (fill a 0 601 0.0) (ffi-write-i32 a 1596 (car xs))
+        (let ((f (expect (cat "STFT last PCM word " (str (car xs)))
+                    (frame a 601 w 400 tw 800 tmp 1600 0 0 400 201) 5)))
+          (sum (list f (nonfinite-input a w tw tmp (car xs) 396)
+                     (nonfinite-frames a w tw tmp (cdr xs))))))))
+
+  ;; With no output bins, only the input check can reject a non-finite word in each of the last four samples.
+  (def- nonfinite-input ((a int) (w int) (tw int) (tmp int) (word i64) (i i64)) -> i64 (!io !ffi)
+    (if (fx>= i 400) 0
+      (progn
+        (fill a 0 601 0.0) (ffi-write-i32 a (fx* i 4) word)
+        (let ((f (expect (cat "STFT zero-bin PCM sample " (str i) " word " (str word))
+                    (frame a 601 w 400 tw 800 tmp 1600 0 0 400 0) 5)))
+          (fx+ f (nonfinite-input a w tw tmp word (fx+ i 1)))))))
+
+  ;; Empty operations are no-ops, and mel_max must preserve the caller's exact initial value.
+  ;; The sentinel also catches a successful empty call that accidentally writes one element.
+  (def- empty-spans ((a int)) -> i64 (!io !ffi)
+    (ffi-write-i32 a 0 1065353216)
+    (sum (list
+      (expect "reflect-empty" (pad a 0 0 0 0 0 0 0) 0)
+      (expect "magnitude-empty" (mag a 0 0 0 0) 0)
+      (expect "finite empty" (finite a 0 0 0) 0)
+      (expect "mel scale empty" (mel-scale a 0 0 0 -10.0) 0)
+      (expect "mel-max-empty" (f64->f32-bits (mel-max a 0 0 0 -7.0)) (f64->f32-bits -7.0))
+      (expect "empty output sentinel" (ffi-read-i32 a 0) 1065353216))))
+
+  ;; The second pass uses a global max-minus-eight floor, then (x + 4) / 4.
+  ;; Check both sides of the floor exactly, and require the finite-result check on an infinite floor.
+  (def- mel-numerics ((a int)) -> i64 (!io !ffi)
+    (ffi-write-f32 a 0 -10.0) (ffi-write-f32 a 4 -6.0)
+    (ffi-write-f32 a 8 -5.0) (ffi-write-f32 a 12 2.0)
+    (let* ((floor (mel-max a 4 0 4 -10.0))
+           (scaled (expect "mel dynamic range scale" (mel-scale a 4 0 4 (f64- floor 8.0)) 0))
+           (bits (sum (list
+             (expect "mel below floor" (f64->f32-bits (ffi-read-f32 a 0)) (f64->f32-bits -0.5))
+             (expect "mel at floor" (f64->f32-bits (ffi-read-f32 a 4)) (f64->f32-bits -0.5))
+             (expect "mel above floor" (f64->f32-bits (ffi-read-f32 a 8)) (f64->f32-bits -0.25))
+             (expect "mel global maximum" (f64->f32-bits (ffi-read-f32 a 12)) (f64->f32-bits 1.5))))))
+      (ffi-write-f32 a 0 -10.0)
+      (let ((bad (expect "mel-scale-nonfinite" (mel-scale a 1 0 1 (f32-bits->f64 2139095040)) 5)))
+        (ffi-write-f32 a 0 -10.0)
+        (sum (list scaled bits bad (expect "mel scale finite floor" (mel-scale a 1 0 1 -6.0) 0))))))
+
+  ;; Use disjoint backing regions inside the caller's 18432-byte allocation, with no hot-path allocation.
+  (def check ((x int)) -> bool (!io !ffi)
+    (let* ((a x) (w (ffi-ptr-add x 2432)) (tw (ffi-ptr-add x 4032)) (tmp (ffi-ptr-add x 7240))
+           (_ (ffi-memset x 0 18432))
+           (init (expect "twiddle initialization" (twiddles tw 800) 0))
+           (bounds (frame-bounds a w tw tmp))
+           (fft (impulses a w tw tmp)) (hop (hop-spectrum a w tw tmp))
+           (numeric (frame-numerics a w tw tmp))
+           (empty (empty-spans a)) (mel (mel-numerics a))
+           (fails (sum (list init bounds fft hop numeric empty mel))))
+      (if (= fails 0) (progn (print "[PASS] speech frontend leaves: short spans, Hann impulses, subnormal/nonfinite PCM, overflow, empty ops and mel clamp") t) nil))))
