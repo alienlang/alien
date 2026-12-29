@@ -1,6 +1,6 @@
 ;;; Freestanding native DSP drivers, linking, and checked byte transport for spectral parity.
 (module dsp.spectral_oracle_native
-  (export bytes-ok run-blocks run-native-backend parity-flags c11-object prebuild-c11)
+  (export bytes-ok run-blocks run-native-backend parity-flags elf-object-p c11-object prebuild-c11)
   (import result :as res)
   (import sh :as sh)
   (import str :as s)
@@ -15,6 +15,8 @@
   (import audio_rt.obj_common :as oc)
   (import audio_rt.x64_obj_elf :as xe)
   (import audio_rt_host_helpers :only (repo-root))
+  (import audio_rt_test_helpers :only (u32-at))
+  (import compiler.check_helpers :only (u16-at u64-at))
   (import dsp.spectral_oracle_tasks :only (suite-jobs))
 
   ;; Map a pure formatter over the generated forms or linker symbols.
@@ -118,28 +120,23 @@
   ;; Flags of the C11 parity legs, whose objects link with the freestanding x86-64 driver like the ELF emitter's.
   (def parity-flags () -> (list str)
     (list "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-fast-math" "-ffp-contract=off" "-fno-math-errno"))
-  ;; First bytes of bs starting at i, as booleans pair-wise equal to ws.
-  (def- bytes-eq-p ((bs str) (i i64) (ws (list i64))) -> bool
-    (or (null ws) (and (fx< i (len bs)) (fx= (byte bs i) (car ws)) (bytes-eq-p bs (fx+ i 1) (cdr ws)))))
-  ;; True when bs opens with a complete ELF64 header (magic plus the full fixed-size header).
-  (def- elf-p ((bs str)) -> bool
-    (and (fx>= (len bs) 64) (bytes-eq-p bs 0 (list 127 69 76 70))))
-  ;; True when bs opens with a complete Mach-O or fat header.
-  (def- macho-p ((bs str)) -> bool
-    (and (fx>= (len bs) 32)
-         (or (bytes-eq-p bs 0 (list 254 237 250 206)) (bytes-eq-p bs 0 (list 206 250 237 254))
-             (bytes-eq-p bs 0 (list 254 237 250 207)) (bytes-eq-p bs 0 (list 207 250 237 254))
-             (bytes-eq-p bs 0 (list 202 254 186 190)))))
-  ;; True when bs opens with a known COFF machine and the full 20-byte header.
-  (def- coff-p ((bs str)) -> bool
-    (and (fx>= (len bs) 20)
-         (or (bytes-eq-p bs 0 (list 100 134)) (bytes-eq-p bs 0 (list 76 1))
-             (bytes-eq-p bs 0 (list 100 170)) (bytes-eq-p bs 0 (list 192 1))
-             (bytes-eq-p bs 0 (list 196 1)))))
-  ;; True when obj is a complete ELF, Mach-O or COFF relocatable object, not a truncated stub.
+  ;; True when the `n` ELF64 section headers at `hdr` describe only bytes that bs holds; SHT_NOBITS (8) has none in the file.
+  (def- sections-fit-p ((bs str) (hdr i64) (n i64)) -> bool
+    (or (fx= n 0)
+        (let ((off (u64-at bs (fx+ hdr 24))) (size (u64-at bs (fx+ hdr 32))))
+          (and (or (fx= (u32-at bs (fx+ hdr 4)) 8)
+                   (and (fx>= off 0) (fx>= size 0) (fx<= off (len bs)) (fx<= size (fx- (len bs) off))))
+               (sections-fit-p bs (fx+ hdr 64) (fx- n 1))))))
+  ;; True when bs is a whole little-endian ELF64 object: header, section table and every section, so any cut is rejected.
+  ;; Every C11 consumer links with --defsym, which needs ELF; another format is never reused, only compiled again.
+  (def elf-object-p ((bs str)) -> bool
+    (and (fx>= (len bs) 64) (fx= (u32-at bs 0) 1179403647) (fx= (u16-at bs 4) 258)
+         (let ((table (u64-at bs 40)) (n (u16-at bs 60)))
+           (and (fx= (u16-at bs 58) 64) (fx> n 0) (fx>= table 64) (fx<= table (fx- (len bs) (fx* n 64)))
+                (sections-fit-p bs table n)))))
+  ;; True when the file `obj` is a whole object that can be reused, not a stub or a partial write.
   (def- obj-valid? ((obj str)) -> bool (!fs-ro)
-    (and (sh/file-p obj)
-         (let ((bs (read-file obj))) (or (elf-p bs) (macho-p bs) (coff-p bs)))))
+    (and (sh/file-p obj) (elf-object-p (read-file obj))))
   ;; Write the production C11 output of `p` into `dir` and return `(object . compile command)`. The object is named by the
   ;; hash of the compiler, flags and source, so an object that exists was built from exactly these inputs.
   (def- c11-build ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> (pair str (list str)) (!fs !fs-ro)

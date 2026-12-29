@@ -189,17 +189,26 @@
       (and (escapes-after-ok (byte-str 97 (car lens)) escs)
            (ascii-prefixes-ok (cdr lens) escs))))
 
-;; Check every escape after high-byte runs that straddle SWAR words and alignment edges.
+;; Repeat a literal piece n times, for valid multi-byte UTF-8 runs.
+(def- repeat-loop ((piece str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-loop piece (fx- n 1) (strbuf-push-str! sb piece))))
+
+;; Build a valid UTF-8 run of exactly n bytes (n = 0 or n >= 2): two-byte characters, after one three-byte one when n is odd.
+(def- utf8-run ((n i64)) -> str
+  (if (fx= (fxand n 1) 0) (repeat-loop "é" (fxshr n 1) (strbuf-new n))
+      (repeat-loop "é" (fxshr (fx- n 3) 1) (strbuf-push-str! (strbuf-new n) "€"))))
+
+;; Check every escape after valid UTF-8 runs that straddle SWAR words and alignment edges.
 (def- utf8-prefixes-ok ((lens (list i64)) (escs (list i64))) -> bool
   (if (null lens) t
-      (and (escapes-after-ok (byte-str 195 (car lens)) escs)
+      (and (escapes-after-ok (utf8-run (car lens)) escs)
            (utf8-prefixes-ok (cdr lens) escs))))
 
-;; Check every escape after ASCII plus a high-byte run, so the run starts unaligned.
+;; Check every escape after ASCII plus a valid UTF-8 run, so the run starts unaligned.
 (def- mix-prefixes-ok ((pairs (list (list i64))) (escs (list i64))) -> bool
   (if (null pairs) t
       (let ((p (car pairs)))
-        (and (escapes-after-ok (cat (byte-str 97 (nth 0 p)) (byte-str 169 (nth 1 p))) escs)
+        (and (escapes-after-ok (cat (byte-str 97 (nth 0 p)) (utf8-run (nth 1 p))) escs)
              (mix-prefixes-ok (cdr pairs) escs)))))
 
 ;; Check every escape as the final byte of a string of the named total length.
@@ -214,19 +223,38 @@
   (if (null lens) t
       (and (escapes-at-end (car lens) escs) (escapes-last-ok (cdr lens) escs))))
 
+;; Check a second escape `gap` plain bytes after a first one, with each tail length left behind it.
+(def- escape-pair-ok ((esc i64) (gap i64) (tails (list i64))) -> bool
+  (if (null tails) t
+      (and (req-ref (cat "\n" (byte-str 97 gap) (byte-str esc 1) (byte-str 98 (car tails)))
+                    (cat "escape " (str esc) " " (str gap) " bytes after an escape, tail " (str (car tails))))
+           (escape-pair-ok esc gap (cdr tails)))))
+
+;; Check every escape across gaps from 0 up to `gap`, so scanning resumes at each offset with 31, 32 and 33 bytes left,
+;; and a long span can end in an escape on the last byte.
+(def- escape-pairs-ok ((gap i64) (escs (list i64))) -> bool
+  (cond ((fx< gap 0) t)
+        ((null escs) (escape-pairs-ok (fx- gap 1) (escape-bytes)))
+        (t (and (escape-pair-ok (car escs) gap (list 0 1 29 30 31 32 40)) (escape-pairs-ok gap (cdr escs))))))
+
+;; Check runs of 1..`chars` two-byte characters with up to 6 ASCII bytes after them. Every character ends in 0x80, so 0x80
+;; is one of the last 7 bytes, where the run scan goes byte by byte. Stopping at 0x80 there loops until the time limit.
+(def- run-tail-ok ((chars i64) (tail i64)) -> bool
+  (cond ((fx< chars 1) t)
+        ((fx< tail 0) (run-tail-ok (fx- chars 1) 6))
+        (t (and (req-ref (cat (byte-str 97 40) (repeat-loop "À" chars (strbuf-new 16)) (byte-str 98 tail))
+                         (cat "run of " (str chars) " characters ending in 0x80, tail " (str tail)))
+                (run-tail-ok chars (fx- tail 1))))))
+
 ;; Check consecutive escapes of every kind after a long prefix.
 (def- consecutive-ok ((prefix str)) -> bool
   (req-ref (cat prefix (byte-str 34 1) (byte-str 92 1) (byte-str 10 1) (byte-str 13 1)
                             (byte-str 9 1) (byte-str 8 1) (byte-str 12 1) (byte-str 0 1) (byte-str 31 1) "x")
            (cat "consecutive escapes after " (str (len prefix)))))
 
-;; Repeat a literal piece n times, for valid multi-byte UTF-8 runs.
-(def- repeat-loop ((piece str) (n i64) (sb !strbuf)) -> str
-  (if (fx<= n 0) (strbuf-to-str sb) (repeat-loop piece (fx- n 1) (strbuf-push-str! sb piece))))
-
 ;; Check long strings without specials keep every byte, including the final slice.
 (def- plain-long-ok ((a i64) (u i64) (b i64)) -> bool
-  (let ((s (cat (byte-str 97 a) (byte-str 195 u) (byte-str 98 b))))
+  (let ((s (cat (byte-str 97 a) (utf8-run u) (byte-str 98 b))))
     (req (equal (man/json-escape s) s) (cat "plain long identity a=" (str a) " u=" (str u) " b=" (str b)))))
 
 ;; Pin each named escape literally after a long ASCII prefix, independent of the reference.
@@ -246,16 +274,16 @@
             (cat (byte-str 97 40) "\\\"" (byte-str 97 4))) "long quote literal")
     ((equal (man/json-escape (cat (byte-str 97 40) (byte-str 92 1) (byte-str 97 4)))
             (cat (byte-str 97 40) "\\\\" (byte-str 97 4))) "long backslash literal")
-    ((equal (man/json-escape (cat (byte-str 195 32) (byte-str 13 1) (byte-str 97 4)))
-            (cat (byte-str 195 32) "\\r" (byte-str 97 4))) "post UTF-8 CR literal")
-    ((equal (man/json-escape (cat (byte-str 195 32) (byte-str 9 1) (byte-str 97 4)))
-            (cat (byte-str 195 32) "\\t" (byte-str 97 4))) "post UTF-8 TAB literal")
-    ((equal (man/json-escape (cat (byte-str 195 32) (byte-str 8 1) (byte-str 97 4)))
-            (cat (byte-str 195 32) "\\b" (byte-str 97 4))) "post UTF-8 BS literal")
-    ((equal (man/json-escape (cat (byte-str 195 32) (byte-str 12 1) (byte-str 97 4)))
-            (cat (byte-str 195 32) "\\f" (byte-str 97 4))) "post UTF-8 FF literal")
-    ((equal (man/json-escape (cat (byte-str 195 40) (byte-str 34 1) (byte-str 97 4)))
-            (cat (byte-str 195 40) "\\\"" (byte-str 97 4))) "post UTF-8 quote literal")))
+    ((equal (man/json-escape (cat (utf8-run 32) (byte-str 13 1) (byte-str 97 4)))
+            (cat (utf8-run 32) "\\r" (byte-str 97 4))) "post UTF-8 CR literal")
+    ((equal (man/json-escape (cat (utf8-run 32) (byte-str 9 1) (byte-str 97 4)))
+            (cat (utf8-run 32) "\\t" (byte-str 97 4))) "post UTF-8 TAB literal")
+    ((equal (man/json-escape (cat (utf8-run 32) (byte-str 8 1) (byte-str 97 4)))
+            (cat (utf8-run 32) "\\b" (byte-str 97 4))) "post UTF-8 BS literal")
+    ((equal (man/json-escape (cat (utf8-run 32) (byte-str 12 1) (byte-str 97 4)))
+            (cat (utf8-run 32) "\\f" (byte-str 97 4))) "post UTF-8 FF literal")
+    ((equal (man/json-escape (cat (utf8-run 40) (byte-str 34 1) (byte-str 97 4)))
+            (cat (utf8-run 40) "\\\"" (byte-str 97 4))) "post UTF-8 quote literal")))
 
 ;; Pin fast-path escapes at length boundaries and long ASCII, UTF-8 and mixed prefixes.
 (def- t-json-escape-fast-paths () -> bool
@@ -264,14 +292,15 @@
       ((ascii-prefixes-ok (list 0 1 7 8 15 16 31 32 33 39 40 41 64 65) escs)
        "escapes after ASCII prefixes across 31/32/33 and SWAR words")
       ((utf8-prefixes-ok (list 8 9 16 17 31 32 33 40 64) escs)
-       "escapes after high-byte runs of 8/16/32 and boundaries")
+       "escapes after valid UTF-8 runs of 8/16/32 and boundaries")
       ((mix-prefixes-ok (list (list 1 32) (list 3 16) (list 5 8) (list 7 32) (list 8 16) (list 31 32) (list 32 8))
-       escs) "escapes after unaligned ASCII plus high-byte runs")
+       escs) "escapes after unaligned ASCII plus valid UTF-8 runs")
       ((escapes-last-ok (list 31 32 33 39 40 41 64 65 127 128) escs)
        "single escape as last byte across length boundaries")
+      ((escape-pairs-ok 41 (escape-bytes)) "escape resumed after an earlier escape")
+      ((run-tail-ok 8 6) "0x80 in the last 7 bytes of a UTF-8 run")
       ((consecutive-ok (byte-str 97 40)) "consecutive escapes after long ASCII")
-      ((consecutive-ok (byte-str 195 32)) "consecutive escapes after long high-byte run")
-      ((consecutive-ok (repeat-loop "é" 16 (strbuf-new 32))) "consecutive escapes after valid UTF-8")
+      ((consecutive-ok (utf8-run 32)) "consecutive escapes after long valid UTF-8 run")
       ((plain-long-ok 0 0 40) "plain long ASCII identity")
       ((plain-long-ok 40 0 0) "plain long ASCII leading identity")
       ((plain-long-ok 40 32 40) "plain long ASCII UTF-8 ASCII identity")
@@ -280,8 +309,10 @@
       ((named-escapes-ok) "named escapes pinned literally in long contexts")
       ((req-ref (cat (byte-str 97 40) (byte-str 127 1) (byte-str 97 40)) "DEL passthrough in long string")
        "DEL stays raw in long string")
-      ((req-ref (cat (byte-str 97 63) (byte-str 195 1) (byte-str 97 64)) "single high byte in long ASCII")
-       "single high byte passthrough in long ASCII")
+      ((req-ref (cat (byte-str 97 63) "é" (byte-str 97 64)) "single two-byte character in long ASCII")
+       "single two-byte character passthrough in long ASCII")
+      ((req-ref (cat (byte-str 97 40) (byte-str 128 9) "b" (byte-str 195 9) "\"" (byte-str 255 9)) "bytes that are not UTF-8")
+       "bytes that are not valid UTF-8 pass through raw")
       ((req-ref (cat (repeat-loop "é" 4 (strbuf-new 8)) (byte-str 13 1) (byte-str 97 40)) "escape after 8-byte valid UTF-8")
        "escape after 8-byte valid UTF-8 run")
       ((req-ref (cat (repeat-loop "🎵" 8 (strbuf-new 32)) (byte-str 9 1) (byte-str 97 32)) "escape after 32-byte emoji run")

@@ -3,7 +3,7 @@
 ;;; while checking and reporting them one by one, in the order they were listed.
 
 (module audio_rt_pool_helpers
-  (export EnvPairs SubJob SubRes Out job job-in out-of pool-run pool-results pool-check
+  (export EnvPairs SubJob SubRes Out job job-in out-of pool-run pool-results pool-check require-ordered
           Job Done pool-by-label result-of passed all-passed)
 
   (import sh :as sh)
@@ -71,27 +71,36 @@
           ((fx= k 0) (string-join (at (car jobs) 1) " "))
           (t (job-cmd (cdr jobs) (fx- k 1)))))
 
-  ;; Id of the first result past the job list, for an exact extra-result diagnostic.
-  (def- extra-id ((jobs (list SubJob)) (rs (list SubRes))) -> str
-    (cond ((null jobs) (if (null rs) "<none>" (at (car rs) 0)))
-          ((null rs) "<none>")
-          (t (extra-id (cdr jobs) (cdr rs)))))
+  ;; xs without its first `x`.
+  (def- drop-first ((xs (list str)) (x str)) -> (list str)
+    (cond ((null xs) nil) ((equal (car xs) x) (cdr xs)) (t (cons (car xs) (drop-first (cdr xs) x)))))
+
+  ;; Index and id of the first result beyond what the jobs asked for: the repeat of a doubled job, or an unknown id.
+  (def- surplus ((want (list str)) (got (list str)) (k i64)) -> (pair i64 str)
+    (cond ((null got) (cons k "<none>"))
+          ((null (member (car got) want)) (cons k (car got)))
+          (t (surplus (drop-first want (car got)) (cdr got) (fx+ k 1)))))
+
+  ;; Return `rs` when it holds one result per job in order; otherwise stop with the job that is doubled, missing or misordered.
+  (def require-ordered ((name str) (jobs (list SubJob)) (rs (list SubRes))) -> (list SubRes)
+    (cond
+      ((same-ids jobs rs) rs)
+      ((fx> (len rs) (len jobs))
+       (let ((extra (surplus (map-l (lambda ((j SubJob)) -> str (at j 0)) jobs)
+                             (map-l (lambda ((r SubRes)) -> str (at r 0)) rs) 0)))
+         (error (cat "[FAIL] " name " pool: result count " (str (len rs)) " exceeds command count " (str (len jobs))
+                     " (extra result \"" (cdr extra) "\" at index " (str (car extra))
+                     "; want one result per job in order, got " (str (len rs)) ")"))))
+      (t
+       (let* ((mm (first-mismatch jobs rs 0)) (k (at mm 0)) (want (at mm 1)) (got (at mm 2)))
+         (error (cat "[FAIL] " name " pool: result missing or misordered at index " (str k)
+                     " (failed command " (or want "<none>") " [" (job-cmd jobs k)
+                     "], got " (or got "<ended>") "): want one result for each of " (str (len jobs))
+                     " jobs in order, got " (str (len rs))))))))
 
   ;; Reject a missing or misordered result before any caller can inspect it.
   (def- require-results ((name str) (jobs (list SubJob)) (width (? i64))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
-    (let ((rs (collect jobs width)))
-      (cond
-        ((same-ids jobs rs) rs)
-        ((fx> (len rs) (len jobs))
-         (error (cat "[FAIL] " name " pool: result count " (str (len rs)) " exceeds command count " (str (len jobs))
-                     " (extra result \"" (extra-id jobs rs) "\" at index " (str (len jobs))
-                     "; want one result per job in order, got " (str (len rs)) ")")))
-        (t
-         (let* ((mm (first-mismatch jobs rs 0)) (k (at mm 0)) (want (at mm 1)) (got (at mm 2)))
-           (error (cat "[FAIL] " name " pool: result missing or misordered at index " (str k)
-                       " (failed command " (or want "<none>") " [" (job-cmd jobs k)
-                       "], got " (or got "<ended>") "): want one result for each of " (str (len jobs))
-                       " jobs in order, got " (str (len rs)))))))))
+    (require-ordered name jobs (collect jobs width)))
 
   ;; Run a bounded pool in submission order. The caller checks individual exit codes.
   (def pool-run ((jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)

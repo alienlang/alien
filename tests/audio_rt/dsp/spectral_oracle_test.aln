@@ -12,9 +12,12 @@
   (import audio_rt.nodes_spectral :as nsp)
   (import audio_rt.kernels_w4 :as kw4)
   (import audio_rt.emit_wasm :as ew)
+  (import audio_rt.emit_x64 :as ex)
   (import audio_rt.obj_common :as oc)
   (import audio_rt_test_helpers :only (u32-at))
   (import audio_rt_host_helpers :only (find-qemu))
+  (import audio_rt_pool_helpers :only (SubJob SubRes job require-ordered))
+  (import compiler.check_helpers :only (patch-u32-le u64-at))
   (import dsp.spectral_oracle_native :only (bytes-ok run-blocks run-native-backend))
   (import dsp.spectral_oracle_native :as native)
   (import dsp.spectral_oracle_tasks :as tasks)
@@ -209,6 +212,32 @@
   ;; Every thunk must stop with an error.
   (def- (all-rejected a) ((xs (list (fn () a)))) -> bool !try
     (or (null xs) (and (not (eq (at (xa-try (car xs)) 0) 'ok)) (all-rejected (cdr xs)))))
+  ;; A cached object cut anywhere, including to its bare 64-byte header, must not count as built, nor may one whose first
+  ;; real section runs past the end of the file.
+  (def- check-object-cuts () -> bool
+    (let* ((obj (bytes-ok (ex/emit-x64-elf (kw4/w4-logmel t)))) (n (len obj)))
+      (and (native/elf-object-p obj) (not (native/elf-object-p (cat "\0" (sub obj 1 n))))
+           (not (native/elf-object-p (patch-u32-le obj (fx+ (u64-at obj 40) 96) n)))
+           (cuts-rejected obj (list 0 4 63 64 65 (fxshr n 1) (fx- n 64) (fx- n 1))))))
+  ;; Every listed prefix of obj must be rejected.
+  (def- cuts-rejected ((obj str) (cuts (list i64))) -> bool
+    (or (null cuts) (and (not (native/elf-object-p (sub obj 0 (car cuts)))) (cuts-rejected obj (cdr cuts)))))
+  ;; Pool results that all exited 0, named by `ids`.
+  (def- pool-res ((ids (list str))) -> (list SubRes)
+    (if (null ids) nil (cons (vec (car ids) 0 "" "" 0) (pool-res (cdr ids)))))
+  ;; Too many pool results must name the surplus job and its index, wherever the repeat lands.
+  (def- surplus-named ((rows (list (list str)))) -> bool !try
+    (or (null rows)
+        (let* ((ids (cdr (car rows)))
+               (r (xa-try (lambda () (require-ordered "pool" (list (job "a" nil nil) (job "b" nil nil) (job "c" nil nil))
+                                                      (pool-res ids))))))
+          (and (eq (at r 0) 'err) (s/contains (at r 1) (cat "(extra result " (car (car rows)) ";"))
+               (surplus-named (cdr rows))))))
+  ;; The jobs are a, b and c; each row holds the expected surplus, then the result ids.
+  (def- check-pool-surplus () -> bool !try
+    (surplus-named (list (list "\"a\" at index 1" "a" "a" "b" "c") (list "\"b\" at index 2" "a" "b" "b" "c")
+                         (list "\"c\" at index 3" "a" "b" "c" "c") (list "\"a\" at index 2" "b" "a" "a" "c")
+                         (list "\"a\" at index 3" "a" "b" "c" "a") (list "\"x\" at index 0" "x" "a" "b" "c"))))
   ;; Fused C11 and native plus unfused Wasm for each `(name builder rate blocks)` row.
   (def- spectral-cases ((h Hosts) (dir str) (rows (list any))) -> i64 (!io !fs !fs-ro !exec)
     (if (null rows) (error "spectral_oracle: empty case table")
@@ -218,12 +247,14 @@
              (if (null (cdr rows)) 0 (spectral-cases h dir (cdr rows)))))))
   ;; Check guards and live parity independently of any one host tool.
   (def check-spectral () -> i64 (!io !fs !fs-ro !exec !try)
-    (if (not (check-w4-nparts-guard))
-      (progn (print-err "[FAIL] spectral_oracle: w4-conv non-positive n-parts guard failed") 1)
-      (sh/with-temp-dir "adsp_spec_oracle"
+    (cond
+      ((not (check-w4-nparts-guard)) (print-err "[FAIL] spectral_oracle: w4-conv non-positive n-parts guard failed") 1)
+      ((not (check-object-cuts)) (print-err "[FAIL] spectral_oracle: a truncated object counts as complete") 1)
+      ((not (check-pool-surplus)) (print-err "[FAIL] spectral_oracle: pool error does not name the doubled job") 1)
+      (t (sh/with-temp-dir "adsp_spec_oracle"
         (lambda ((dir str)) (spectral-cases (hosts "spectral_oracle_test" "bun") dir
           (list (list "W4 convolution" kw4/w4-conv-reverb-short 48000 4) (list "W5 Freeverb" kw4/w5-freeverb 48000 16)
-                (list "log-mel" kw4/w4-logmel 16000 5) (list "W10a music chain" kw4/w10a-music-chain 48000 2))))))))
+                (list "log-mel" kw4/w4-logmel 16000 5) (list "W10a music chain" kw4/w10a-music-chain 48000 2)))))))))
 ;; Importers use the shared host helpers without pulling in the executable entry point.
 (defmacro spectral-main () '(dsp.spectral_oracle_test/check-spectral))
 (def main () -> i64 (!io !fs !fs-ro !exec !try) (spectral-main))
