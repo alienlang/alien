@@ -74,7 +74,16 @@
 (def- support-files () -> (list str)
   (list "plugin_shim/native_checks.aln" "plugin_shim/web_checks.aln" "plugin_shim/header_checks.aln" "plugin_shim/layout.aln"
         "plugin_shim/clap_bundle_tables.aln" "plugin_shim/clap_bundle_s.aln"
+        "plugin_shim/plugin_shim_driver_atomic_batch.aln" "plugin_shim/plugin_shim_driver_atomic_cases.aln"
+        "plugin_shim/plugin_shim_driver_auv3.aln" "plugin_shim/plugin_shim_driver_auv3_cases.aln"
+        "plugin_shim/plugin_shim_driver_clap_cases_a.aln" "plugin_shim/plugin_shim_driver_clap_cases_b.aln"
+        "plugin_shim/plugin_shim_driver_clap_native.aln" "plugin_shim/plugin_shim_driver_common.aln"
+        "plugin_shim/plugin_shim_driver_events.aln" "plugin_shim/plugin_shim_driver_leaves_decode.aln"
+        "plugin_shim/plugin_shim_driver_leaves_fp.aln" "plugin_shim/plugin_shim_driver_state.aln"
+        "plugin_shim/plugin_shim_driver_wasapi.aln" "plugin_shim/plugin_shim_driver_wasapi_cases.aln"
         "native/native_leaf_cases.aln" "native/native_leaf_layout.aln"
+        "native/native_leaf_cases_clap.aln" "native/native_leaf_cases_clap_fixture.aln"
+        "native/native_leaf_cases_fifo.aln" "native/native_leaf_cases_fixture.aln"
         "native/native_leaf_posix_driver.aln" "native/native_leaf_win_driver.aln"
         "native/native_leaf_thread_worker.aln"
         "studio/os_media_gate_parity_driver.aln"))
