@@ -914,9 +914,37 @@
 (def- xa-umac-take-chunk (xs (n i64) acc)
   (if (or (null xs) (fx<= n 0)) (cons (reverse acc) xs) (xa-umac-take-chunk (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
+;; Group the dispatch clauses of each macro into `m`: name length -> its `#(is disp ids)` clause triples, last macro first.
+(def- xa-umac-len-groups (is-xs disp-xs ids-xs m)
+  (if (null is-xs)
+    m
+    (let ((n (len (nth 2 (car is-xs)))))
+      (xa-umac-len-groups (cdr is-xs) (cdr disp-xs) (if (null ids-xs) nil (cdr ids-xs))
+        (put m n (cons (vec (car is-xs) (car disp-xs) (if (null ids-xs) nil (car ids-xs))) (get m n)))))))
+
+;; The clause triples of the groups `m` at the name lengths `ns`, longest names first, prepended onto `acc`.
+(def- xa-umac-len-order (ns m acc)
+  (if (null ns) acc (xa-umac-len-order (cdr ns) m (xa-rev-prepend (get m (car ns)) acc))))
+
+;; Slot `k` of each clause triple of `xs`, in order.
+(def- xa-umac-slot (xs (k i64) acc) (if (null xs) (reverse acc) (xa-umac-slot (cdr xs) k (cons (at (car xs) k) acc))))
+
+;; Test for a name `h` of a chunk: its length lies between those of the first and the last of the chunk's length-ordered
+;; `(equal h <name>)` clauses `cls`, and the chunk predicate `is-s` holds.
+(def- xa-umac-chunk-test (is-s cls)
+  (list 'and (list 'fx>= '(len h) (len (nth 2 (car cls)))) (list 'fx<= '(len h) (len (nth 2 (car (reverse cls))))) (list is-s 'h)))
+
 ;; Split large (`> 64`) macro dispatch tables into 64-clause `__xam_{is,call,defids}_<k>` helper functions and top-level
-;; two-level dispatchers so every generated sandbox function stays well under the 32 KiB native frame limit.
+;; two-level dispatchers so every generated sandbox function stays well under the 32 KiB native frame limit. The clauses
+;; are first put in name-length order, stable so that the first clause of a name stays first; one length test then skips a
+;; whole chunk for a name that no macro of the chunk can equal.
 (def- xa-umac-chunk-disps (is-xs disp-xs ids-xs (idx i64) fns-acc is-top disp-top ids-top)
+  (let* ((m (xa-umac-len-groups is-xs disp-xs ids-xs (map))) (xs (xa-umac-len-order (reverse (map-keys m)) m nil)))
+    (xa-umac-chunk-loop (xa-umac-slot xs 0 nil) (xa-umac-slot xs 1 nil) (if (null ids-xs) nil (xa-umac-slot xs 2 nil))
+      idx fns-acc is-top disp-top ids-top)))
+
+;; Emit the chunk functions and top-level dispatchers of the length-ordered clause lists (see `xa-umac-chunk-disps`).
+(def- xa-umac-chunk-loop (is-xs disp-xs ids-xs (idx i64) fns-acc is-top disp-top ids-top)
   (if (null disp-xs)
     (let* ((is-fn (list 'def '__xam_is '(h) (cons 'or (reverse is-top))))
            (disp-fn (list 'def '__xam_call '(h a m)
@@ -931,13 +959,14 @@
            (f-is (list 'def is-s '(h) (cons 'or (car ic))))
            (f-dc (list 'def dc-s '(h a m)
                    (cons 'cond (xa-append-fast (car dc) (list (list t '(error (cat "Unknown macro: " h))))))))
+           (tst (xa-umac-chunk-test is-s (car ic)))
            (f0 (cons f-dc (cons f-is fns-acc)))
            (id-s (if (null idsc) nil (sym (cat "__xam_defids_" (str idx)))))
            (f1 (if (null idsc) f0 (cons (list 'def id-s '(h) (cons 'cond (xa-append-fast (car idsc) (list (list t nil))))) f0))))
-      (xa-umac-chunk-disps (cdr ic) (cdr dc) (if (null idsc) nil (cdr idsc)) (fx+ idx 1) f1
-        (cons (list is-s 'h) is-top)
-        (cons (list (list is-s 'h) (list dc-s 'h 'a 'm)) disp-top)
-        (if (null idsc) ids-top (cons (list (list is-s 'h) (list id-s 'h)) ids-top))))))
+      (xa-umac-chunk-loop (cdr ic) (cdr dc) (if (null idsc) nil (cdr idsc)) (fx+ idx 1) f1
+        (cons tst is-top)
+        (cons (list tst (list dc-s 'h 'a 'm)) disp-top)
+        (if (null idsc) ids-top (cons (list tst (list id-s 'h)) ids-top))))))
 
 ;; Build `__xam_is`, `__xam_call`, and optional `__xam_defids` functions from forward-order clause lists (`<= 64` flat,
 ;; `> 64` chunked into 64-clause two-level dispatchers shared by `xa-umac-compile-ready` and `xa-fev-sb-tchk-core`).

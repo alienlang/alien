@@ -2405,7 +2405,7 @@
          (pre-set (xa-air-fn-name-set (xa-air-mod-funcs hmod) (map)))
          (sb (not (null (xa-cmod-sandbox-p cmod0)))))
     (xa-be-x64-compile-jit-lmod cmod0 top-fn fn-lbl-map0 data-map pre-set sb mscratch-p
-      (if sb (xa-air-opt-verify-hmod t hmod) (xa-air-opt-compile-hmod-jit hmod))
+      (if sb (xa-air-opt-verify-hmod t (xa-umac-live-hmod cmod0 top-fn hmod)) (xa-air-opt-compile-hmod-jit hmod))
       symalist jitvbase)))
 ;; Lower a prepared cmod through AIR to x86-64 and link a W^X JIT package, passing `mscratch-p` for macro-scratch JIT.
 (def- xa-be-x64-compile-jit-from-cmod-ex (cmod0 symalist jitvbase mscratch-p)
