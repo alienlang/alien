@@ -6,6 +6,8 @@
 ;;; Topic checks live beside this file in engine_level_*.aln.
 
 (import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
 (import db_mobile.codec :as cd)
@@ -22,7 +24,8 @@
 (import sync_fixtures :as f)
 (import engine_level_device :only (Dev make-dev dev-fs dev-cs dev-prof dev-n DB ED FREE num with-fs after bump salt
                                    log-name file put-file drop-files cst eng rep newest man ckpt open row put-row
-                                   index hits local new-dev core-dev local-dev synced local-indexed tables-text zeros))
+                                   index hits table local tables new-dev core-dev local-dev synced local-indexed
+                                   tables-text zeros))
 (import engine_level_sessions :only (ready eput ecode scan direct ckpt-refused refused-on sync-cases migrate-cases))
 (import engine_level_direct :only (remade writable claim direct-cases))
 
