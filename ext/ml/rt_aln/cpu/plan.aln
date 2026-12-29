@@ -1,0 +1,637 @@
+;;; ext/ml/rt_aln/cpu/plan.aln -- Pure-Alien CPU execution plans: capture, validate, replay
+;;;
+;;; A plan captures verb-name + argument-list steps once, compiles them into an
+;;; immutable checked form, and replays them through the verb registry that was
+;;; current when the plan verbs were registered. Register operation verbs first
+;;; and plan verbs last: the registry is functional, so a plan can only call
+;;; verbs that already existed at registration time, and it can never call the
+;;; plan verbs themselves. That also keeps the plan store free of reentrancy.
+;;;
+;;; Verb protocol (every verb returns (ok . value) or (err . RtErr)):
+;;;
+;;;   PLAN_BEGIN <n_params>                          -> plan id
+;;;   PLAN_ADD_OP <id> <tensor|value> <verb> [arg...] -> step index
+;;;   PLAN_COMPILE <id> [out_step...]                -> number of steps
+;;;   PLAN_EXEC <id> [binding...]                    -> list of output values
+;;;   PLAN_INFO <id>                                 -> "ops=N cgraph=0 ..." text
+;;;   PLAN_FREE <id>                                 -> 0
+;;;
+;;; Arguments are literals, except for three reference forms. $pK binds
+;;; parameter K at PLAN_EXEC time, $K reads the result of step K, and $$x is
+;;; the literal string $x. Step references must point strictly backward, which
+;;; makes a compiled plan acyclic by construction and lets compilation compute
+;;; an exact last use for every slot. With no out_step arguments the last step
+;;; is the output; an empty plan then has no outputs, and "-" asks for none
+;;; even when the plan has steps, which suits plans run for their effects.
+;;;
+;;; The tensor|value word says what a step returns, because cleanup must never
+;;; guess. A tensor step returns a live tensor handle, and the plan frees it
+;;; right after its last use (or immediately when nothing reads it) unless it
+;;; is an output, in which case ownership passes to the caller. Ownership
+;;; follows the tensor table itself, not the spelling of any argument: before
+;;; each tensor step the executor reads the session's next-handle counter in
+;;; O(1), and it claims only a result handle at or past that mark. Handles are
+;;; handed out monotonically (a fresh block always starts above every earlier
+;;; one), so a handle the caller passed as a literal, bound as a parameter, or
+;;; simply left live in the table sits below the mark and is never freed,
+;;; while a fresh handle that happens to share a number with a scalar binding
+;;; is still cleaned up -- however many unrelated tensors the session holds.
+;;; A value step may return anything as an output, but only a string or number
+;;; can be substituted into a later step.
+;;;
+;;; PLAN_INFO speaks the daemon's text wire format, starting with
+;;; "ops=N cgraph=0 replays=R captures=0" and keeping the graph and arena
+;;; counters at zero because a CPU replay captures no graph. CPU plan facts
+;;; (id, state, params, steps, outputs, execs, failures) follow in the same
+;;; key=value form, so existing clients parse one payload either way.
+;;;
+;;; A failing step frees every live plan-owned tensor and propagates the
+;;; original error code, with the step index and verb added to the message.
+;;;
+;;; A plan belongs to the RtState that began it, exactly like a hybrid table.
+;;; The registry can be shared across sessions, but every verb checks that
+;;; binding first and answers ERR_BAD_HANDLE for a foreign session, so one
+;;; session can't inspect, replay, extend, or free another session's plan by
+;;; guessing its id. The binding is the session's stable 64-bit session ID
+;;; (the disjoint tensor-handle block base), never the raw RtState pointer:
+;;; a destroyed session's address can be reused by a later session, but its
+;;; session ID never is, so the later session can't inherit the earlier
+;;; session's plans. plan-teardown! drops all of one session's plans at
+;;; session end.
+
+(module cpu.plan
+  (export register-plan-verbs! register-plan-context! plan-teardown!)
+  (import cpu.rt_iface :as rt)
+
+  ;; Step and parameter caps mirror the runtime's tensor table scale while
+  ;; keeping a hostile plan from allocating unbounded bookkeeping.
+  (def- max-steps () -> i64 16384)
+  (def- max-params () -> i64 4096)
+  (def- max-args () -> i64 1024)
+
+  ;; One compiled argument: kind 0 literal, 1 parameter, 2 step result.
+  (struct PlanArg
+    (kind i64)
+    (index i64)
+    (text str))
+
+  ;; One captured step; args stay empty until compilation parses raw.
+  (struct PlanStep
+    (verb str)
+    (tensor bool)
+    (raw (list str))
+    (args (list PlanArg)))
+
+  ;; A plan in either state. Building keeps steps-rev (cons-cheap append);
+  ;; compiling fills steps in order, outputs, and the expiry map, which maps
+  ;; a step index to the slots whose last use is that step. Owner is the
+  ;; session ID of the RtState that began the plan, and nsteps is maintained
+  ;; incrementally so neither adding a step nor reporting one ever rescans
+  ;; the step list.
+  (struct Plan
+    (id i64)
+    (owner i64)
+    (params i64)
+    (nsteps i64)
+    (compiled bool)
+    (steps-rev (list PlanStep))
+    (steps (list PlanStep))
+    (outputs (list i64))
+    (expire (map i64 (list i64)))
+    (execs i64)
+    (failures i64))
+
+  ;; Every plan one registry owns. Ids increase forever, so a freed id can
+  ;; never alias a later plan.
+  (struct PlanStore
+    (next-id i64)
+    (plans (map i64 Plan)))
+
+  ;; A live replay slot. Ownership deliberately isn't recorded here, because
+  ;; several slots can alias one tensor and only the last reference may free it.
+  (struct SlotVal
+    (tensor bool)
+    (val any))
+
+  ;; Replay state: live slots, a count of live slots per tensor handle, and
+  ;; the set of handles the plan itself owns. The counts spot aliases in
+  ;; O(log n), and the owned set makes cleanup wait for the last alias.
+  (struct RunState
+    (slots (map i64 SlotVal))
+    (handles (map i64 i64))
+    (owned (map i64 i64)))
+
+  ;; Shorthand for the protocol's invalid-argument error.
+  (def- bad ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Read the immutable store out of its GC-rooted handle. Alien values never
+  ;; mutate, so the handle is the one place registry state can advance. The
+  ;; handle is per-thread, matching the runtime's single-threaded dispatcher.
+  (def- store-get ((h i64)) -> PlanStore !ffi
+    (ffi-handle-get h))
+
+  ;; Replace the store in its handle and hand the new value back.
+  (def- store-put! ((h i64) (store PlanStore)) -> PlanStore !ffi
+    (progn
+      (ffi-handle-set h store)
+      store))
+
+  ;; Store one updated plan, leaving every other plan untouched.
+  (def- store-save-plan! ((h i64) (store PlanStore) (pl Plan)) -> PlanStore !ffi
+    (store-put! h (planstore-with-plans store (map-put (planstore-plans store) (plan-id pl) pl))))
+
+  ;; Word in the reserved RtState header (bytes 192..511, past the frozen
+  ;; control words and before the IO anchors) where this module caches the
+  ;; session ID. Offset 416 is unused by every sibling module today.
+  (def- session-id-word () -> i64 416)
+
+  ;; Narrow an exact integer a bounds check already placed in fixnum range.
+  (def- exact-to-i64 ((v any)) -> i64 (fx+ v 0))
+
+  ;; The session's never-reused 64-bit ID. Sessions claim disjoint monotone
+  ;; tensor-handle blocks of 2^24 (rt_iface), so the block base is a process-global
+  ;; session generation: it never repeats for a later session, even when the
+  ;; later RtState happens to reuse the destroyed one's raw calloc address.
+  ;; The value is computed from the frozen header (handle_end at +112 minus
+  ;; one block) and cached in the reserved header word on first use, so it
+  ;; needs no counter of its own and is stable for the session's lifetime.
+  (def- session-id ((st rt/RtState)) -> i64 !ffi
+    (let* ((raw (rt/rtstate-raw st))
+           (existing (ffi-read-i64-fx raw (session-id-word))))
+      (if (fx> existing 0)
+        existing
+        (let ((base (fx- (ffi-read-i64-fx raw 112) 16777216)))
+          (if (fx<= base 0)
+            (error "plan session identity is unavailable")
+            (progn (ffi-write-i64 raw (session-id-word) base) base))))))
+
+  ;; Look up a plan by id for its owning session. A foreign plan gets the
+  ;; same ERR_BAD_HANDLE a foreign hybrid table gets, before any verb can
+  ;; read a field of it, let alone replay or free it.
+  (def- find-plan ((store PlanStore) (st rt/RtState) (id i64)) -> (pair sym any) !ffi
+    (if (not (map-has (planstore-plans store) id))
+      (rt/err-val "ERR_NOT_FOUND" (cat "unknown or freed plan id: " (str id)))
+      (let ((pl (map-get (planstore-plans store) id)))
+        (if (= (plan-owner pl) (session-id st))
+          (rt/ok-val pl)
+          (rt/err-val "ERR_BAD_HANDLE" "plan belongs to another runtime session")))))
+
+  ;; Parse args[0] as a plan id and resolve it against the store.
+  (def- plan-arg ((store PlanStore) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (rt/arg-i64 args 0 "plan_id")))
+      (if (eq (car r) 'err) r (find-plan store st (cdr r)))))
+
+  ;; A plan's step count, kept current by PLAN_ADD_OP in O(1).
+  (def- step-count ((pl Plan)) -> i64
+    (plan-nsteps pl))
+
+  ;; True when every byte of s from i on is a decimal digit, and there is one.
+  (def- digits-from-p ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((or (fx< (byte s i) 48) (fx> (byte s i) 57)) nil)
+      (t (digits-from-p s (fx+ i 1)))))
+
+  ;; Parse a bare decimal index, rejecting signs and trailing junk outright.
+  (def- parse-index ((s str)) -> (pair sym any)
+    (if (or (fx= (len s) 0) (fx> (len s) 10) (not (digits-from-p s 0)))
+      (bad (cat "bad index: " s))
+      (rt/arg-i64 (list s) 0 "index")))
+
+  ;; True when a verb name is short, printable, and not a plan verb. Unknown
+  ;; names are left to dispatch, because prefix handlers aren't enumerable.
+  (def- verb-bytes-ok-p ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len s)) t)
+      ((or (fx< (byte s i) 33) (fx> (byte s i) 126)) nil)
+      (t (verb-bytes-ok-p s (fx+ i 1)))))
+
+  ;; Validate one step's verb name at compile time.
+  (def- check-verb ((verb str) (i i64)) -> (pair sym any)
+    (cond
+      ((or (fx= (len verb) 0) (fx> (len verb) 128) (not (verb-bytes-ok-p verb 0)))
+       (bad (cat "plan step " (str i) " has a bad verb name")))
+      ((and (fx>= (len verb) 5) (equal (sub verb 0 5) "PLAN_"))
+       (bad (cat "plan step " (str i) " may not call a plan verb: " verb)))
+      ((equal verb "SHUTDOWN")
+       (bad (cat "plan step " (str i) " may not call SHUTDOWN, which ends the session")))
+      (t (rt/ok-val verb))))
+
+  ;; Parse one raw argument against the step that uses it. A step reference
+  ;; at or past its own step is a cycle (or a dangling forward read), and a
+  ;; parameter past the declared count could never be bound.
+  (def- parse-arg ((tok str) (i i64) (params i64)) -> (pair sym any)
+    (cond
+      ((or (fx= (len tok) 0) (not (fx= (byte tok 0) 36)))
+       (rt/ok-val (make-planarg 0 -1 tok)))
+      ((and (fx>= (len tok) 2) (fx= (byte tok 1) 36))
+       (rt/ok-val (make-planarg 0 -1 (sub tok 1 (len tok)))))
+      ((and (fx>= (len tok) 2) (fx= (byte tok 1) 112))
+       (let ((r (parse-index (sub tok 2 (len tok)))))
+         (cond
+           ((eq (car r) 'err) (bad (cat "plan step " (str i) " has a bad parameter reference: " tok)))
+           ((fx>= (cdr r) params)
+            (bad (cat "plan step " (str i) " reads undeclared parameter " tok)))
+           (t (rt/ok-val (make-planarg 1 (cdr r) ""))))))
+      (t
+       (let ((r (parse-index (sub tok 1 (len tok)))))
+         (cond
+           ((eq (car r) 'err) (bad (cat "plan step " (str i) " has a bad slot reference: " tok)))
+           ((fx>= (cdr r) i)
+            (bad (cat "plan step " (str i) " reads step " (str (cdr r))
+                      ", which is not an earlier step (cycle or forward reference)")))
+           (t (rt/ok-val (make-planarg 2 (cdr r) ""))))))))
+
+  ;; Parse a step's arguments left to right, recording each slot's latest
+  ;; reader as it goes so compilation needs only one pass over the plan.
+  (def- parse-args ((toks (list str)) (i i64) (params i64) (last-use (map i64 i64)) (acc (list PlanArg))) -> (pair sym any)
+    (if (null toks)
+      (rt/ok-val (cons (reverse acc) last-use))
+      (let ((r (parse-arg (car toks) i params)))
+        (if (eq (car r) 'err)
+          r
+          (let ((a (cdr r)))
+            (parse-args (cdr toks) i params
+                        (if (fx= (planarg-kind a) 2) (map-put last-use (planarg-index a) i) last-use)
+                        (cons a acc)))))))
+
+  ;; Compile steps in order, threading the last-use map through all of them.
+  (def- compile-steps ((steps (list PlanStep)) (i i64) (params i64) (last-use (map i64 i64)) (acc (list PlanStep))) -> (pair sym any)
+    (if (null steps)
+      (rt/ok-val (cons (reverse acc) last-use))
+      (let* ((step (car steps))
+             (vr (check-verb (planstep-verb step) i)))
+        (if (eq (car vr) 'err)
+          vr
+          (let ((r (parse-args (planstep-raw step) i params last-use (list))))
+            (if (eq (car r) 'err)
+              r
+              (compile-steps (cdr steps) (fx+ i 1) params (cdr (cdr r))
+                             (cons (planstep-with-args (planstep-with-raw step (list)) (car (cdr r))) acc))))))))
+
+  ;; Parse the requested output steps, rejecting repeats and out-of-range ids.
+  (def- parse-outputs ((toks (list str)) (n i64) (seen (map i64 i64)) (acc (list i64))) -> (pair sym any)
+    (if (null toks)
+      (rt/ok-val (reverse acc))
+      (let ((r (parse-index (car toks))))
+        (cond
+          ((eq (car r) 'err) (bad (cat "bad plan output step: " (car toks))))
+          ((fx>= (cdr r) n) (bad (cat "plan output step out of range: " (car toks))))
+          ((map-has seen (cdr r)) (bad (cat "duplicate plan output step: " (car toks))))
+          (t (parse-outputs (cdr toks) n (map-put seen (cdr r) 1) (cons (cdr r) acc)))))))
+
+  ;; Build a set (as a map) from a list of step indices.
+  (def- index-set ((xs (list i64)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null xs) acc (index-set (cdr xs) (map-put acc (car xs) 1))))
+
+  ;; Invert last uses into per-step expiry lists. An unread slot expires at
+  ;; its own step, and an output never expires because the caller owns it.
+  (def- build-expire ((k i64) (n i64) (last-use (map i64 i64)) (outs (map i64 i64)) (acc (map i64 (list i64)))) -> (map i64 (list i64))
+    (cond
+      ((fx>= k n) acc)
+      ((map-has outs k) (build-expire (fx+ k 1) n last-use outs acc))
+      (t (let ((at (map-get-or last-use k k)))
+           (build-expire (fx+ k 1) n last-use outs
+                         (map-put acc at (cons k (map-get-or acc at (list)))))))))
+
+  ;; PLAN_BEGIN: open a building plan with a fixed parameter count.
+  (def- verb-begin ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (rt/arg-i64 args 0 "n_params")))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (fx= (length args) 1)) (bad "PLAN_BEGIN expects n_params"))
+        ((or (fx< (cdr r) 0) (fx> (cdr r) (max-params)))
+         (bad "PLAN_BEGIN n_params out of range"))
+        (t (let* ((store (store-get h))
+                  (id (planstore-next-id store))
+                  (pl (make-plan id (session-id st) (cdr r) 0 nil (list) (list) (list) (map) 0 0))
+                  (grown (make-planstore (fx+ id 1) (map-put (planstore-plans store) id pl))))
+             (store-put! h grown)
+             (rt/ok-val id))))))
+
+  ;; PLAN_ADD_OP: capture one step verbatim. References aren't checked yet,
+  ;; because only compilation sees the whole graph.
+  (def- verb-add-op ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (pr (plan-arg store st args)))
+      (cond
+        ((eq (car pr) 'err) pr)
+        ((fx< (length args) 3) (bad "PLAN_ADD_OP expects id tensor|value verb [arg...]"))
+        ((fx> (length args) (fx+ 3 (max-args))) (bad "PLAN_ADD_OP has too many arguments"))
+        (t (let* ((pl (cdr pr))
+                  (kind (cdr (rt/arg-str args 1 "result_kind")))
+                  (verb (cdr (rt/arg-str args 2 "verb"))))
+             (cond
+               ((plan-compiled pl) (bad "plan is compiled and immutable"))
+               ((not (or (equal kind "tensor") (equal kind "value")))
+                (bad (cat "PLAN_ADD_OP result kind must be tensor or value: " kind)))
+               ((fx>= (step-count pl) (max-steps)) (bad "plan has too many steps"))
+               (t (let* ((i (step-count pl))
+                         (step (make-planstep verb (equal kind "tensor") (cdr (cdr (cdr args))) (list))))
+                    (store-save-plan! h store
+                                      (plan-with-nsteps
+                                        (plan-with-steps-rev pl (cons step (plan-steps-rev pl)))
+                                        (fx+ i 1)))
+                    (rt/ok-val i)))))))))
+
+  ;; PLAN_COMPILE: validate the graph and freeze it. After this point the
+  ;; steps, outputs, and expiry lists never change again.
+  (def- verb-compile ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (pr (plan-arg store st args)))
+      (if (eq (car pr) 'err)
+        pr
+        (let* ((pl (cdr pr))
+               (steps (reverse (plan-steps-rev pl)))
+               (n (plan-nsteps pl)))
+          (if (plan-compiled pl)
+            (bad "plan is already compiled")
+            (let ((out-r (cond
+                           ((null (cdr args)) (rt/ok-val (if (fx> n 0) (list (fx- n 1)) (list))))
+                           ((equal (cdr args) (list "-")) (rt/ok-val (list)))
+                           (t (parse-outputs (cdr args) n (map) (list))))))
+              (if (eq (car out-r) 'err)
+                out-r
+                (let ((r (compile-steps steps 0 (plan-params pl) (map) (list))))
+                  (if (eq (car r) 'err)
+                    r
+                    (let* ((outs (cdr out-r))
+                           (done (make-plan (plan-id pl) (plan-owner pl) (plan-params pl) n t (list) (car (cdr r)) outs
+                                            (build-expire 0 n (cdr (cdr r)) (index-set outs (map)) (map))
+                                            (plan-execs pl) (plan-failures pl))))
+                      (store-save-plan! h store done)
+                      (rt/ok-val n)))))))))))
+
+  ;; Index the EXEC bindings by parameter, so substitution never rescans them.
+  (def- index-bindings ((toks (list str)) (i i64) (acc (map i64 str))) -> (map i64 str)
+    (if (null toks) acc (index-bindings (cdr toks) (fx+ i 1) (map-put acc i (car toks)))))
+
+  ;; The session's next tensor handle, from the frozen RtState header at +0.
+  ;; cpu.rt_iface hands handles out monotonically within a block and claims
+  ;; each fresh block from a process-global generation counter, so a new
+  ;; block always starts above every handle issued before it. One read before
+  ;; a step therefore separates everything that already existed (below the
+  ;; mark: literals, parameters, and handles nobody mentioned) from anything
+  ;; the step itself allocates (at or past it), in O(1) no matter how many
+  ;; unrelated tensors are live. Guessing from argument text instead would
+  ;; also misread a scalar binding as a handle and leak a fresh tensor that
+  ;; happened to get that number.
+  (def- next-handle-mark ((st rt/RtState)) -> i64 !ffi
+    (ffi-read-i64-fx (rt/rtstate-raw st) 0))
+
+  ;; Render a slot value as a verb argument. Structured values can leave a
+  ;; plan as outputs, but they can't travel through an argument list.
+  (def- render-slot ((v any) (i i64)) -> (pair sym any)
+    (cond
+      ((stringp v) (rt/ok-val v))
+      ((integerp v) (rt/ok-val (str v)))
+      ((f64p v) (rt/ok-val (str v)))
+      (t (bad (cat "plan step " (str i) " reads a slot that is not a string or number")))))
+
+  ;; Substitute one step's compiled arguments from bindings and live slots.
+  (def- build-args ((args (list PlanArg)) (i i64) (bindings (map i64 str)) (slots (map i64 SlotVal)) (acc (list str))) -> (pair sym any)
+    (if (null args)
+      (rt/ok-val (reverse acc))
+      (let* ((a (car args))
+             (r (cond
+                  ((fx= (planarg-kind a) 0) (rt/ok-val (planarg-text a)))
+                  ((fx= (planarg-kind a) 1) (rt/ok-val (map-get bindings (planarg-index a))))
+                  ((map-has slots (planarg-index a))
+                   (render-slot (slotval-val (map-get slots (planarg-index a))) i))
+                  (t (rt/err-val "ERR_INTERNAL"
+                                 (cat "plan slot " (str (planarg-index a)) " was not live at step " (str i)))))))
+        (if (eq (car r) 'err)
+          r
+          (build-args (cdr args) i bindings slots (cons (cdr r) acc))))))
+
+  ;; Drop one slot, freeing an owned tensor only when this was its last live
+  ;; reference. A verb may have freed an intermediate itself, so a failed
+  ;; free here is not an error.
+  (def- drop-slot ((st rt/RtState) (run RunState) (k i64)) -> RunState !ffi
+    (if (not (map-has (runstate-slots run) k))
+      run
+      (let* ((sv (map-get (runstate-slots run) k))
+             (slots (map-del (runstate-slots run) k)))
+        (if (not (slotval-tensor sv))
+          (runstate-with-slots run slots)
+          (let* ((handle (slotval-val sv))
+                 (n (fx- (map-get-or (runstate-handles run) handle 1) 1))
+                 (handles (if (fx<= n 0)
+                            (map-del (runstate-handles run) handle)
+                            (map-put (runstate-handles run) handle n))))
+            (if (and (fx<= n 0) (map-has (runstate-owned run) handle))
+              (rt/rt-tensor-free! st handle)
+              (rt/ok-val 0))
+            (make-runstate slots handles
+                           (if (fx<= n 0) (map-del (runstate-owned run) handle) (runstate-owned run))))))))
+
+  ;; Drop a list of slots: one step's expiries, or everything after a failure.
+  (def- drop-slots ((st rt/RtState) (run RunState) (ks (list i64))) -> RunState !ffi
+    (if (null ks) run (drop-slots st (drop-slot st run (car ks)) (cdr ks))))
+
+  ;; Check a step result against its declared kind. Returns (slot . owned),
+  ;; where owned means the handle sits at or past the next-handle mark read
+  ;; before the step ran, so only this step can have allocated it, and no live
+  ;; slot already accounts for it.
+  (def- accept-result ((st rt/RtState) (step PlanStep) (i i64) (v any) (before i64) (run RunState)) -> (pair sym any) !ffi
+    (cond
+      ((not (planstep-tensor step))
+       (rt/ok-val (cons (make-slotval nil v) nil)))
+      ((not (fixnump v))
+       (bad (cat "plan step " (str i) " (" (planstep-verb step) ") is a tensor step but did not return a handle")))
+      ((eq (car (rt/rt-tensor-get st v)) 'err)
+       (bad (cat "plan step " (str i) " (" (planstep-verb step) ") returned a dead tensor handle: " (str v))))
+      (t (rt/ok-val (cons (make-slotval t v)
+                          (and (fx>= v before) (not (map-has (runstate-handles run) v))))))))
+
+  ;; Add a produced slot to the replay state, counting tensor handles and
+  ;; remembering the ones the plan owns.
+  (def- keep-slot ((run RunState) (i i64) (accepted (pair SlotVal bool))) -> RunState
+    (let* ((sv (car accepted))
+           (slots (map-put (runstate-slots run) i sv)))
+      (if (slotval-tensor sv)
+        (make-runstate slots
+                       (map-put (runstate-handles run) (slotval-val sv)
+                                (fx+ (map-get-or (runstate-handles run) (slotval-val sv) 0) 1))
+                       (if (cdr accepted)
+                         (map-put (runstate-owned run) (slotval-val sv) 1)
+                         (runstate-owned run)))
+        (runstate-with-slots run slots))))
+
+  ;; Annotate a verb's error with where the replay stopped, keeping its code.
+  (def- step-error ((r (pair sym any)) (step PlanStep) (i i64)) -> (pair sym any)
+    (rt/err-val (rt/rterr-code (cdr r))
+                (cat "plan step " (str i) " (" (planstep-verb step) ") failed: " (rt/rterr-msg (cdr r)))))
+
+  ;; Replay steps from i on. The executor expires slots as soon as their last
+  ;; reader finishes, and any failure unwinds every live plan-owned tensor
+  ;; before the error reaches the caller.
+  (def- run-steps ((base rt/VerbRegistry) (st rt/RtState) (pl Plan) (steps (list PlanStep)) (i i64) (bindings (map i64 str)) (run RunState)) -> (pair sym any) (!ffi !dyn)
+    (if (null steps)
+      (rt/ok-val run)
+      (let* ((step (car steps))
+             (built (build-args (planstep-args step) i bindings (runstate-slots run) (list))))
+        (if (eq (car built) 'err)
+          (progn (drop-slots st run (map-keys (runstate-slots run))) built)
+          ;; The mark has to precede dispatch: afterwards there is no way to
+          ;; tell a fresh tensor from one the caller already owned. Value
+          ;; steps skip it, because they never claim a handle either way.
+          (let* ((before (if (planstep-tensor step) (next-handle-mark st) 0))
+                 (r (rt/verb-dispatch base st (planstep-verb step) (cdr built))))
+            (if (eq (car r) 'err)
+              (progn
+                (drop-slots st run (map-keys (runstate-slots run)))
+                (step-error r step i))
+              (let ((accepted (accept-result st step i (cdr r) before run)))
+                (if (eq (car accepted) 'err)
+                  (progn (drop-slots st run (map-keys (runstate-slots run))) accepted)
+                  (let* ((kept (keep-slot run i (cdr accepted)))
+                         (live (drop-slots st kept (map-get-or (plan-expire pl) i (list)))))
+                    (run-steps base st pl (cdr steps) (fx+ i 1) bindings live))))))))))
+
+  ;; Gather output values in the order compilation requested them.
+  (def- collect-outputs ((outs (list i64)) (slots (map i64 SlotVal)) (acc (list any))) -> (list any)
+    (if (null outs)
+      (reverse acc)
+      (collect-outputs (cdr outs) slots (cons (slotval-val (map-get slots (car outs))) acc))))
+
+  ;; PLAN_EXEC: bind parameters afresh and replay. Rebinding is simply the
+  ;; next call, because a compiled plan holds no per-run state at all.
+  (def- verb-exec ((h i64) (base rt/VerbRegistry) (st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !dyn)
+    (let* ((store (store-get h))
+           (pr (plan-arg store st args)))
+      (if (eq (car pr) 'err)
+        pr
+        (let ((pl (cdr pr)))
+          (cond
+            ((not (plan-compiled pl)) (bad "plan is not compiled"))
+            ((not (fx= (length (cdr args)) (plan-params pl)))
+             (bad (cat "PLAN_EXEC expects " (str (plan-params pl)) " parameter bindings")))
+            (t (let ((r (run-steps base st pl (plan-steps pl) 0
+                                   (index-bindings (cdr args) 0 (map))
+                                   (make-runstate (map) (map) (map)))))
+                 ;; No plan verb can run during replay, so the store read above
+                 ;; is still current and the counters can land on it directly.
+                 (if (eq (car r) 'err)
+                   (progn
+                     (store-save-plan! h store (plan-with-failures pl (fx+ (plan-failures pl) 1)))
+                     r)
+                   (progn
+                     (store-save-plan! h store (plan-with-execs pl (fx+ (plan-execs pl) 1)))
+                     (rt/ok-val (collect-outputs (plan-outputs pl) (runstate-slots (cdr r)) (list))))))))))))
+
+  ;; One output index as wire text, collected in O(1) per step.
+  (def- output-piece ((outs (list i64)) (acc (list str))) -> (list str)
+    (if (null outs)
+      acc
+      (output-piece (cdr outs) (cons (str (car outs)) acc))))
+
+  ;; Join output step indices as one comma-separated wire value, or "-" when
+  ;; the plan produces none, so the payload stays a flat key=value list. The
+  ;; pieces are collected once and joined once, so the whole rendering is
+  ;; linear in the output count instead of copying the prefix per step.
+  (def- outputs-text ((outs (list i64)) (acc str)) -> str
+    (if (null outs)
+      "-"
+      (string-join (reverse (output-piece outs (list))) ",")))
+
+  ;; PLAN_INFO: the daemon's text payload, never a Lisp map, because clients
+  ;; split it on whitespace and read integer key=value fields (ops, cgraph,
+  ;; replays, captures, arena_bytes and friends). A CPU plan captures no
+  ;; graph and builds no arena, so those counters are honestly zero, while
+  ;; replays counts successful PLAN_EXEC calls. The CPU plan's own facts
+  ;; follow in the same form, with state=building or state=compiled.
+  (def- verb-info ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((pr (plan-arg (store-get h) st args)))
+      (cond
+        ((eq (car pr) 'err) pr)
+        ((not (fx= (length args) 1)) (bad "PLAN_INFO expects id"))
+        (t (let ((pl (cdr pr)))
+             (rt/ok-val
+               (cat "ops=" (str (step-count pl))
+                    " cgraph=0 replays=" (str (plan-execs pl))
+                    " captures=0 arena_bytes=0 arena_runs=0 arena_builds=0"
+                    " arena_last_host_allocs=0 cg_bind=0 cg_binds=0 cg_unbinds=0"
+                    " cg_in_copies=0 cg_in_skipped=0 cg_copy_batches=0"
+                    " cg_bind_captures=0 colred=0 cg_patch=0 cg_patch_live=0"
+                    " cg_patch_in=0 cg_patch_out=0 cg_patch_opaque=0 cg_patch_hits=0"
+                    " cg_patch_fallbacks=0 cg_d2d_bytes_saved=0 cg_patch_sets=0"
+                    " cg_patch_released=0 cg_arena=0 cg_arena_bytes=0"
+                    " cg_arena_raw_bytes=0 cg_arena_slots=0 cg_scratch=0"
+                    " cg_arena_fallbacks=0 dcap=0 drep=0"
+                    " id=" (str (plan-id pl))
+                    " state=" (if (plan-compiled pl) "compiled" "building")
+                    " compiled=" (if (plan-compiled pl) "1" "0")
+                    " params=" (str (plan-params pl))
+                    " steps=" (str (step-count pl))
+                    " outputs=" (outputs-text (plan-outputs pl) "")
+                    " n_outputs=" (str (length (plan-outputs pl)))
+                    " execs=" (str (plan-execs pl))
+                    " failures=" (str (plan-failures pl)))))))))
+
+  ;; PLAN_FREE: forget the plan. Outputs from earlier runs already belong to
+  ;; the caller, so there's nothing else to release here.
+  (def- verb-free ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (pr (plan-arg store st args)))
+      (cond
+        ((eq (car pr) 'err) pr)
+        ((not (fx= (length args) 1)) (bad "PLAN_FREE expects id"))
+        (t (progn
+             (store-put! h (planstore-with-plans store (map-del (planstore-plans store) (plan-id (cdr pr)))))
+             (rt/ok-val 0))))))
+
+  ;; Collect the ids of every plan one session owns, so teardown never has
+  ;; to recall them from the caller.
+  (def- owned-plan-ids ((ids (list i64)) (plans (map i64 Plan)) (sid i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ids) (reverse acc))
+      ((= (plan-owner (map-get plans (car ids))) sid)
+       (owned-plan-ids (cdr ids) plans sid (cons (car ids) acc)))
+      (t (owned-plan-ids (cdr ids) plans sid acc))))
+
+  ;; Drop a list of ids from the plan map.
+  (def- drop-plan-ids ((plans (map i64 Plan)) (ids (list i64))) -> (map i64 Plan)
+    (if (null ids) plans (drop-plan-ids (map-del plans (car ids)) (cdr ids))))
+
+  ;; Drop every plan st's session owns, returning how many were dropped. Call
+  ;; it before rt-state-destroy! (outside verb dispatch, so a poisoned
+  ;; session still gives its plans back). Outputs of earlier runs already
+  ;; belong to the caller, so dropping the plans themselves is all that's owed.
+  (def plan-teardown! ((ctx int) (st rt/RtState)) -> (pair sym any) !ffi
+    (let* ((h (exact-to-i64 ctx))
+           (store (store-get h))
+           (ids (owned-plan-ids (map-keys (planstore-plans store))
+                                 (planstore-plans store) (session-id st) (list))))
+      (store-put! h (planstore-with-plans store (drop-plan-ids (planstore-plans store) ids)))
+      (rt/ok-val (length ids))))
+
+  ;; Register the six plan verbs over one fresh plan store and return
+  ;; (context . registry); plan-teardown! takes the context. Call this after
+  ;; registering the operation verbs a plan should be able to run.
+  (def register-plan-context! ((reg rt/VerbRegistry)) -> (pair int rt/VerbRegistry) (!ffi !dyn)
+    (let ((h (ffi-handle-new (make-planstore 1 (map)))))
+      (if (= h 0) (error "plan store handle table is full") 0)
+      (cons h
+        (rt/verb-register!
+          (rt/verb-register!
+            (rt/verb-register!
+              (rt/verb-register!
+                (rt/verb-register!
+                  (rt/verb-register! reg "PLAN_BEGIN"
+                                     (lambda ((st rt/RtState) (args (list str))) (verb-begin h st args)))
+                  "PLAN_ADD_OP"
+                  (lambda ((st rt/RtState) (args (list str))) (verb-add-op h st args)))
+                "PLAN_COMPILE"
+                (lambda ((st rt/RtState) (args (list str))) (verb-compile h st args)))
+              "PLAN_EXEC"
+              (lambda ((st rt/RtState) (args (list str))) (verb-exec h reg st args)))
+            "PLAN_INFO"
+            (lambda ((st rt/RtState) (args (list str))) (verb-info h st args)))
+          "PLAN_FREE"
+          (lambda ((st rt/RtState) (args (list str))) (verb-free h st args))))))
+
+  ;; Register the six plan verbs for callers that drop plans with PLAN_FREE alone.
+  (def register-plan-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (cdr (register-plan-context! reg))))

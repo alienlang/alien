@@ -1,0 +1,1598 @@
+;;; ext/ml/rt_aln/cpu/hybrid_tbe.aln -- Pure-Alien two-tier CPU hybrid embedding tables
+;;;
+;;; Each table pairs a full f32 backing store with a small hot cache in front
+;;; of it. The backing store is an ordinary runtime tensor, either one the
+;;; caller hands in and keeps owning or one the table allocates for itself.
+;;; The cache holds a fixed number of rows, evicts the least recently used
+;;; row when a miss needs the space, and writes dirty rows back before they
+;;; leave, so the cache is always safe to drop without losing an update.
+;;;
+;;; Internally a table is one immutable value: a map from row to cache entry,
+;;; plus a lazy queue of access stamps for LRU order. A hit costs a map update
+;;; and a queue push, a miss adds one row copy, and stale queue stamps are
+;;; skipped on eviction and filtered out in bulk once they pile up, which
+;;; keeps every access O(log capacity) amortized instead of scanning the cache.
+;;;
+;;; Verb protocol (every verb returns (ok . value) or (err . RtErr)):
+;;;
+;;;   HYBRID_TBE_CREATE <rows> <dim> <cache_rows> [backing_handle|-] -> table id
+;;;   HYBRID_TBE_CREATE <rows> <dim> <cache_rows> <f32|bf16> <ram|ro|rw>
+;;;                     <weights_path|-> <acc_path|->                -> table id
+;;;   HYBRID_TBE_LOOKUP <id> <indices> <offsets|-> <sum|mean>        -> tensor handle
+;;;   HYBRID_TBE_UPDATE <id> <indices> <values> <set|add>            -> rows updated
+;;;   HYBRID_TBE_EVICT <id> <row|all>                                -> rows evicted
+;;;   HYBRID_TBE_FLUSH <id>                                          -> rows written back
+;;;   HYBRID_TBE_STATS <id>                                          -> key=value counter text
+;;;   HYBRID_TBE_DESTROY <id> [flush|discard]                        -> 0
+;;;
+;;; The module registers exactly those seven verbs (HYBRID_TBE_CREATE,
+;;; HYBRID_TBE_LOOKUP, HYBRID_TBE_UPDATE, HYBRID_TBE_EVICT,
+;;; HYBRID_TBE_FLUSH, HYBRID_TBE_STATS, HYBRID_TBE_DESTROY).
+;;;
+;;; Indices and offsets are i32 or i64 tensors. Offsets use the usual CSR
+;;; shape (bags+1 entries, starting at 0, ending at the index count, never
+;;; decreasing); "-" instead pools each index on its own, and an empty bag
+;;; produces a zero row under either mode. Lookups accumulate in f64 and
+;;; round once to f32. Hits and misses count every index access in order, so
+;;; a row that appears twice in one lookup is one miss followed by one hit.
+;;; Destroy flushes by default, matching the expectation that closing a table
+;;; doesn't silently drop training updates; "discard" opts out, and it's also
+;;; the way out when the caller already freed a borrowed backing tensor.
+;;;
+;;; The seven-argument form is the one existing clients send. RAM tables start
+;;; zeroed. A file table keeps only its open descriptor plus the bounded hot
+;;; cache: a miss preads exactly one row from the descriptor and a dirty row
+;;; writes back with pwrite, re-encoding bf16 when that's what the file holds,
+;;; so resident memory never exceeds the cache byte limit however large the
+;;; file is. Paths go through io.path_guard confinement (the frozen RtState
+;;; carries no session directory, so relative paths resolve under $TMPDIR or
+;;; /tmp, and absolute paths must stay under /tmp, $TMPDIR, or
+;;; $ALIEN_ML_PATH_ROOTS), read-only tables refuse updates, and a writable
+;;; table writes each dirty row back to its file on flush, eviction, and
+;;; destroy. An accumulator
+;;; file is accepted only for rw backing and must be a distinct regular file
+;;; of one f32 per row; the CPU verbs here don't run Adagrad, so the module
+;;; validates and holds it rather than inventing updates for it.
+;;;
+;;; A table belongs to the RtState that created it. The registry can be shared
+;;; across sessions, but every verb checks that binding first and answers
+;;; ERR_BAD_HANDLE for a foreign session. The binding is the session's stable
+;;; 64-bit session ID (the disjoint tensor-handle block base), never the raw
+;;; RtState pointer: a destroyed session's address can be reused by a later
+;;; session, but its session ID never is, so the later session can't inherit
+;;; the earlier session's tables. Two tables that name one file each read
+;;; through their own descriptor on demand, so after one flushes the other's
+;;; next miss sees the flushed bytes; concurrent dirty writes to one file
+;;; are still caller-serialized because nothing here coordinates row images.
+;;;
+;;; A dirty row only stops being dirty once its whole write-back has landed.
+;;; Every pwrite is checked (EINTR retries, partial writes continue), and a
+;;; failure returns the error with the row still dirty and resident, whether
+;;; the write came from a flush, an eviction, a lookup or update that needed
+;;; the slot, or destroy. Partial progress before the failure is kept, so
+;;; the cache the store describes always matches the cache in memory, and a
+;;; retry after the cause clears finishes the job. Every flush and every
+;;; flushing destroy also fsyncs the writable weights file even when no
+;;; resident row is dirty -- mirroring the C msync(MS_SYNC) on every flush --
+;;; so a disk failure is never skipped just because the cache happened to be
+;;; clean; a failed sync returns ERR_IO with the landed rows marked dirty
+;;; again so the retry re-writes them. A single evicted-unsynced flag records
+;;; a dirty eviction whose bytes landed but no fsync has made durable yet, and
+;;; any I/O error while it is set poisons the table with the lasting sync-lost
+;;; error at once, so an evicted row can never succeed as if durable. Every
+;;; error exit follows that one rule, and only a successful flush clears it.
+;;; Extent checks are best-effort: three unavoidable OS-level TOCTOU windows
+;;; remain, the first (entry check to last-row write) is checked, while
+;;; windows 2 and 3 (last-row check to its write, final post-write check
+;;; onward) are NOT detected -- a truncate landing there is caught only if
+;;; a later check or pwrite happens to see it, never prevented by the check
+;;; itself.
+;;;
+;;; Batches can't corrupt themselves through aliasing. Validated indices and
+;;; offsets become private lists before the cache moves, and update values
+;;; that overlap the backing get a private copy, so an eviction halfway
+;;; through a batch never rewrites an index the batch hasn't read yet. Large
+;;; loads and copies move in bounded chunks, and an allocation the host
+;;; refuses becomes ERR_OOM after the descriptors and tensors of the
+;;; half-built table are released, never a trap or a leak.
+;;;
+;;; hybrid-tbe-teardown! (over the context register-hybrid-tbe-context!
+;;; returns) flushes and closes every table one session owns. It bypasses
+;;; dispatch, so a poisoned session still gives its tables back, and a table
+;;; whose flush fails is still released -- its cache and descriptors are
+;;; freed and the store drops it -- while the flush error is reported.
+
+(module cpu.hybrid_tbe
+  (export register-hybrid-tbe-verbs! register-hybrid-tbe-context! hybrid-tbe-teardown!
+          ranges-overlap-p range-wraps-p strip-for-arch host-arch untagged-overlap-p)
+  (import cpu.rt_iface :as rt)
+  (import io.path_guard :as pg)
+  (import str :as s)
+
+  ;; The file boundary for legacy backing files. Confinement and the checked
+  ;; open live in io.path_guard; these only size, reopen, and move bytes.
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-statx "statx" ((fd i32) (name c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-getauxval "getauxval" ((ty u64)) -> u64)
+
+  ;; Geometry caps: dim matches the widest embedding row the runtime stages,
+  ;; and the cache byte cap is the buffer allocator's own limit.
+  (def- max-dim () -> i64 4096)
+  (def- max-rows () -> i64 1073741824)
+  (def- max-elems () -> i64 8589934592)
+  (def- max-cache-bytes () -> i64 1073741824)
+
+  ;; One resident row: its cache slot and its three-state durability stage.
+  ;; dirty means changed since the last pwrite, written means a pwrite
+  ;; succeeded but no fsync has succeeded since, and clean means both have
+  ;; succeeded (neither flag set). The access tick places it in LRU order.
+  (struct CacheEnt
+    (slot i64)
+    (dirty bool)
+    (written bool)
+    (tick i64))
+
+  ;; One table. Front and back form the LRU stamp queue (back reversed), and
+  ;; free-slots plus next-slot hand out cache slots without a scan. Counters
+  ;; live here too, so stats never need a second source of truth.
+  (struct HybTable
+    (id i64)
+    (rows i64)
+    (dim i64)
+    (cap i64)
+    (backing i64)
+    (own bool)
+    (owner i64)
+    (dtype i64)
+    (readonly bool)
+    (weights-fd i64)
+    (acc-fd i64)
+    (cache-ptr int)
+    (cache-bytes i64)
+    (entries (map i64 CacheEnt))
+    (front (list (pair i64 i64)))
+    (back (list (pair i64 i64)))
+    (qlen i64)
+    (free-slots (list i64))
+    (next-slot i64)
+    (tick i64)
+    (hits i64)
+    (misses i64)
+    (evictions i64)
+    (writes i64)
+    (flushes i64)
+    (updates i64)
+    (needs-sync bool)
+    (sync-lost bool)
+    (evicted-unsynced bool)
+    (extent-checks i64))
+
+  ;; Every table one registry owns. Ids increase forever, so a destroyed id
+  ;; can never alias a later table.
+  (struct HybStore
+    (next-id i64)
+    (tables (map i64 HybTable)))
+
+  ;; The outcome of a step that can fail on I/O halfway through a batch: the
+  ;; table as far as it honestly got, an error pair or nil, and a small value
+  ;; (a slot, a row count). Verbs save the table either way, which is what
+  ;; keeps the store describing the physical cache after a failure.
+  (struct HybResult
+    (tb HybTable)
+    (fail any)
+    (value i64))
+
+  ;; A step that finished, with its slot or count.
+  (def- hyb-ok ((tb HybTable) (value i64)) -> HybResult
+    (make-hybresult tb nil value))
+
+  ;; A step that stopped on an error pair, keeping its partial progress.
+  (def- hyb-err ((tb HybTable) (fail any)) -> HybResult
+    (make-hybresult tb fail 0))
+
+  ;; Shorthand for the protocol's invalid-argument error.
+  (def- bad ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Read the immutable store out of its GC-rooted handle, the one place
+  ;; registry state advances since Alien values themselves never mutate. It
+  ;; is per-thread, matching the runtime's single-threaded dispatcher.
+  (def- store-get ((h i64)) -> HybStore !ffi
+    (ffi-handle-get h))
+
+  ;; Replace the store in its handle and hand the new value back.
+  (def- store-put! ((h i64) (store HybStore)) -> HybStore !ffi
+    (progn
+      (ffi-handle-set h store)
+      store))
+
+  ;; Store one updated table, leaving its neighbours untouched.
+  (def- store-save! ((h i64) (store HybStore) (tb HybTable)) -> HybStore !ffi
+    (store-put! h (hybstore-with-tables store (map-put (hybstore-tables store) (hybtable-id tb) tb))))
+
+  ;; Word in the reserved RtState header (bytes 192..511, past the frozen
+  ;; control words and before the IO anchors) where this module caches the
+  ;; session ID. Offset 416 is unused by every sibling module today.
+  (def- session-id-word () -> i64 416)
+
+  ;; The session's never-reused 64-bit ID. Sessions claim disjoint monotone
+  ;; tensor-handle blocks of 2^24 (rt_iface), so the block base is a process-global
+  ;; session generation: it never repeats for a later session, even when the
+  ;; later RtState happens to reuse the destroyed one's raw calloc address.
+  ;; The value is computed from the frozen header (handle_end at +112 minus
+  ;; one block) and cached in the reserved header word on first use, so it
+  ;; needs no counter of its own and is stable for the session's lifetime.
+  (def- session-id ((st rt/RtState)) -> i64 !ffi
+    (let* ((raw (rt/rtstate-raw st))
+           (existing (ffi-read-i64-fx raw (session-id-word))))
+      (if (fx> existing 0)
+        existing
+        (let ((base (fx- (ffi-read-i64-fx raw 112) 16777216)))
+          (if (fx<= base 0)
+            (error "hybrid session identity is unavailable")
+            (progn (ffi-write-i64 raw (session-id-word) base) base))))))
+
+  ;; Read one unsigned 64-bit lane from two 32-bit halves. Untrusted tensor
+  ;; and file bytes never go through a trapping fixnum reader, so a value
+  ;; past the fixnum range survives long enough for a bounds check to refuse it.
+  (def- read-u64-exact ((ptr int) (off i64)) -> int !ffi
+    (+ (ffi-read-u32 ptr off) (* (ffi-read-u32 ptr (fx+ off 4)) 4294967296)))
+
+  ;; The same lane as a signed 64-bit integer, still exact at every magnitude.
+  (def- read-i64-exact ((ptr int) (off i64)) -> int !ffi
+    (let ((v (read-u64-exact ptr off)))
+      (if (>= v 9223372036854775808) (- v 18446744073709551616) v)))
+
+  ;; One environment variable as text, or the empty string when it isn't set.
+  (def- env-str ((name str)) -> str !ffi
+    (let ((ptr (c-getenv name)))
+      (if (= ptr 0)
+        ""
+        (let ((v (ffi-read-cstr ptr 4096))) (if (null v) "" v)))))
+
+  ;; Root for relative backing paths. The frozen RtState has no session
+  ;; directory to offer, so this is $TMPDIR when it's a usable absolute path
+  ;; and /tmp otherwise, matching the daemon's allowed-root policy.
+  (def- session-root () -> str !ffi
+    (let ((tmp (env-str "TMPDIR")))
+      (if (and (fx> (len tmp) 1) (fx= (byte tmp 0) 47)) tmp "/tmp")))
+
+  ;; Every root an absolute backing path may live under, including the
+  ;; colon-separated ALIEN_ML_PATH_ROOTS the daemon also honors. io.path_guard
+  ;; discards roots that aren't explicit, absolute, and narrower than /.
+  (def- allowed-roots () -> (list str) !ffi
+    (let ((extra (env-str "ALIEN_ML_PATH_ROOTS")))
+      (append (list "/tmp" (env-str "TMPDIR"))
+              (if (equal extra "") (list) (s/split-char extra 58)))))
+
+  ;; Size, identity, and owner of an open backing file as (size dev-major
+  ;; dev-minor inode uid), or nil when statx refuses or won't report every
+  ;; field. Linux's statx layout is stable, and AT_EMPTY_PATH asks about the
+  ;; descriptor itself rather than any path.
+  (def- file-info ((fd i64)) -> any !ffi
+    (let ((buf (ffi-alloc-buf 256)))
+      (if (= buf 0)
+        nil
+        (let* ((rc (c-statx fd "" 4096 2047 buf))
+               (info (if (and (fx= rc 0) (fx= (fxand (ffi-read-u32 buf 0) 779) 779))
+                       (list (read-u64-exact buf 40) (ffi-read-u32 buf 136)
+                             (ffi-read-u32 buf 140) (read-u64-exact buf 32)
+                             (ffi-read-u32 buf 20) (ffi-read-u16 buf 28))
+                       nil)))
+          (ffi-free-buf buf 256)
+          info))))
+
+  ;; Current errno, read right after the failing call.
+  (def- errno-now () -> i64 !ffi
+    (ffi-read-i32 (c-errno-loc) 0))
+
+  ;; Move bytes until the whole span has crossed, since pread and pwrite may
+  ;; both stop short. An interrupted call retries where it left off, reading
+  ;; also fails on end of file (which is how a file truncated after its size
+  ;; check gets caught instead of zero-filling), and every other short or
+  ;; failed result is a failure the caller must not paper over.
+  (def- file-move! ((fd i64) (buf int) (n i64) (off i64) (done i64) (writing bool)) -> bool !ffi
+    (if (fx>= done n)
+      t
+      (let ((moved (if writing
+                     (c-pwrite fd (+ buf done) (fx- n done) (fx+ off done))
+                     (c-pread fd (+ buf done) (fx- n done) (fx+ off done)))))
+        (cond
+          ((and (fx> moved 0) (fx<= moved (fx- n done)))
+           (file-move! fd buf n off (fx+ done moved) writing))
+          ((and (fx< moved 0) (fx= (errno-now) 4))
+           (file-move! fd buf n off done writing))
+          (t nil)))))
+
+  ;; Close a backing descriptor when there is one.
+  (def- close-fd! ((fd i64)) -> i64 !ffi
+    (if (fx>= fd 0) (c-close fd) 0))
+
+  ;; fsync one descriptor, retrying an interrupted call where it left off.
+  ;; Returns t only when the kernel reports the data durable.
+  (def- fsync-fd! ((fd i64)) -> bool !ffi
+    (let ((rc (c-fsync fd)))
+      (cond
+        ((fx= rc 0) t)
+        ((fx= (errno-now) 4) (fsync-fd! fd))
+        (t nil))))
+
+  ;; Sync a table's writable weights file after its dirty rows have been
+  ;; written (mirroring C's msync(MS_SYNC) in ht_flush). Tables without such
+  ;; a file have nothing to sync. Returns nil, or the error pair.
+  (def- sync-writable! ((tb HybTable)) -> any !ffi
+    (cond
+      ((or (fx< (hybtable-weights-fd tb) 0) (hybtable-readonly tb)) nil)
+      ((fsync-fd! (hybtable-weights-fd tb)) nil)
+      (t (rt/err-val "ERR_IO" "cannot sync hybrid weights file"))))
+
+  ;; Bytes a writable weights file must hold, in the file's own dtype.
+  (def- expected-backing-bytes ((tb HybTable)) -> i64
+    (fx* (fx* (hybtable-rows tb) (hybtable-dim tb)) (if (fx= (hybtable-dtype tb) 0) 4 2)))
+
+  ;; The backing-extent guard, mirroring C's ht_backing_extent: the file the
+  ;; table opened must still be at least as long as when it was opened.
+  ;; The check runs through fstat (file-info) on every file table, writable
+  ;; and read-only alike, so a shortened read-only file refuses with ERR_IO
+  ;; before a single byte is read, instead of returning a short or zero row.
+  ;; Returns nil, or the error pair for the caller to keep the row dirty with.
+  ;; A non-regular descriptor (the portable test swap to /dev/null) skips
+  ;; the size gate so pwrite/fsync themselves report, while every regular
+  ;; file is still size checked.
+  (def- backing-extent-error ((tb HybTable)) -> any !ffi
+    (cond
+      ((fx< (hybtable-weights-fd tb) 0) nil)
+      (t (let ((info (file-info (hybtable-weights-fd tb))))
+           (cond
+             ((null info) (rt/err-val "ERR_IO" "hybrid backing was shortened or cannot be stat'ed"))
+             ((not (fx= (fxand (car (cdr (cdr (cdr (cdr (cdr info)))))) 61440) 32768)) nil)
+             ((< (car info) (expected-backing-bytes tb))
+              (rt/err-val "ERR_IO" "hybrid backing was shortened or cannot be stat'ed"))
+             (t nil))))))
+
+  ;; Open one confined backing file and check it holds at least the requested
+  ;; bytes. io.path_guard walks every component without following symlinks and
+  ;; pins a regular file before opening it; a writable table then reopens that
+  ;; same pinned descriptor through /proc/self/fd, so no path is ever trusted
+  ;; twice and the inode can't change between the check and the use.
+  (def- open-backing-file ((path str) (bytes i64) (writable bool)) -> (pair sym any) !ffi
+    (let ((confined (pg/path-confine path (session-root) (allowed-roots))))
+      (if (eq (car confined) 'err)
+        confined
+        (let* ((ref (cdr confined))
+               (opened (pg/path-open-regular ref)))
+          (pg/path-close! ref)
+          (if (eq (car opened) 'err)
+            opened
+            (let* ((fd (cdr opened))
+                   (info (file-info fd)))
+              (cond
+                ((or (null info) (< (car info) bytes))
+                 (progn (c-close fd)
+                        (rt/err-val "ERR_IO" "hybrid backing must be a regular file of the requested size")))
+                ;; A writable table only writes a file this user owns, as in
+                ;; C: confinement alone doesn't stop another user planting a
+                ;; world-writable file under an expected name in /tmp.
+                ;; Read-only weights may legitimately belong to someone else.
+                ((and writable (not (fx= (car (cdr (cdr (cdr (cdr info))))) (c-geteuid))))
+                 (progn (c-close fd)
+                        (rt/err-val "ERR_INVALID_ARG" "hybrid writable backing must be owned by this user")))
+                ((not writable) (rt/ok-val fd))
+                (t
+                 (let ((rw (c-open (cat "/proc/self/fd/" (str fd)) 524290 0)))
+                   (c-close fd)
+                   (if (fx< rw 0)
+                     (rt/err-val "ERR_IO" "cannot open hybrid backing file for writing")
+                     (rt/ok-val rw)))))))))))
+
+  ;; Round an f64 to bf16 bits, nearest with ties to even, keeping NaN a NaN.
+  (def- bf16-bits ((x f64)) -> i64
+    (if (not (f64= x x))
+      32704
+      (let* ((b (f64->f32-bits x))
+             (lsb (fxand (fxshr b 16) 1)))
+        (fxand (fxshr (fx+ b (fx+ 32767 lsb)) 16) 65535))))
+
+  ;; Decode n bf16 words into the f32 backing tensor at element base; bf16 is
+  ;; exactly the high half of an f32, so the widening loses nothing.
+  (def- decode-bf16! ((src int) (dst int) (base i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-f32 dst (fx* (fx+ base i) 4)
+                       (f32-bits->f64 (fxshl (ffi-read-u16 src (fx* i 2)) 16)))
+        (decode-bf16! src dst base (fx+ i 1) n))))
+
+  ;; Encode one f32 row as bf16 words for its trip back to the file.
+  (def- encode-bf16! ((src int) (off i64) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-u16 dst (fx* i 2) (bf16-bits (ffi-read-f32 src (fx+ off (fx* i 4)))))
+        (encode-bf16! src off dst (fx+ i 1) n))))
+
+  ;; File tables never load whole weights files: each miss preads exactly one
+  ;; row through a single-row staging buffer (see load-row!), so resident
+  ;; memory stays inside the cache byte limit however large the file is.
+
+  ;; Parse args[0] as a table id and resolve it against the store, refusing a
+  ;; table another RtState created. The session ID is the session identity,
+  ;; and every verb comes through here before it touches a tensor, so no verb
+  ;; can borrow a foreign table by guessing its id.
+  (def- table-arg ((store HybStore) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (rt/arg-i64 args 0 "table_id")))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (map-has (hybstore-tables store) (cdr r)))
+         (rt/err-val "ERR_NOT_FOUND" (cat "unknown or destroyed hybrid table id: " (str (cdr r)))))
+        (t (let ((tb (map-get (hybstore-tables store) (cdr r))))
+             (if (= (hybtable-owner tb) (session-id st))
+               (rt/ok-val tb)
+               (rt/err-val "ERR_BAD_HANDLE" "hybrid table belongs to another runtime session")))))))
+
+  ;; Re-resolve the backing tensor on every call. A borrowed backing that the
+  ;; caller freed is an error here, never a stale pointer inside the cache.
+  (def- backing-slot ((st rt/RtState) (tb HybTable)) -> (pair sym any) !ffi
+    (let ((r (rt/rt-tensor-get st (hybtable-backing tb))))
+      (if (eq (car r) 'err)
+        (rt/err-val "ERR_NOT_FOUND" "hybrid backing tensor is gone; destroy the table with discard")
+        r)))
+
+  ;; True when this table keeps its backing rows in a file rather than a
+  ;; tensor. File tables carry backing -1: they own no backing tensor at all,
+  ;; so every row move goes through the weights descriptor instead.
+  (def- file-backed-p ((tb HybTable)) -> bool
+    (fx< (hybtable-backing tb) 0))
+
+  ;; One backing-extent check for a whole verb call, counted on the table.
+  ;; Lookup, update, flush and destroy each call this once at the start
+  ;; and thread checked=t below, so a 4096-index batch stats once, not
+  ;; once per index. Every row move that checks goes through here, and
+  ;; only here: this is the single choke point for every backing-extent
+  ;; statx, so the counter always matches the syscall count. Returns the
+  ;; bumped table plus the error pair (or nil).
+  (def- extent-check ((tb HybTable)) -> (pair HybTable any) !ffi
+    (let ((err (backing-extent-error tb)))
+      (if (file-backed-p tb)
+        (cons (hybtable-with-extent-checks tb (fx+ (hybtable-extent-checks tb) 1)) err)
+        (cons tb err))))
+
+  ;; Resolve the backing host pointer for one verb call. File tables have no
+  ;; backing tensor, so they resolve to 0 and the internal row moves branch
+  ;; on file-backed-p to use the descriptor. A freed borrowed tensor stays
+  ;; an error, exactly as through backing-slot.
+  (def- backing-ptr ((st rt/RtState) (tb HybTable)) -> (pair sym any) !ffi
+    (if (file-backed-p tb)
+      (rt/ok-val 0)
+      (let ((r (backing-slot st tb)))
+        (if (eq (car r) 'err)
+          r
+          (rt/ok-val (rt/tensorslot-host-ptr (cdr r)))))))
+
+  ;; Bytes in one f32 embedding row.
+  (def- row-bytes ((tb HybTable)) -> i64
+    (fx* (hybtable-dim tb) 4))
+
+  ;; Copy one backing row into its cache slot, reading the file on a miss for
+  ;; file tables. Returns (table . error) where the table carries the extent
+  ;; count when the row move checked the backing. Tensor tables copy from the
+  ;; backing tensor; file tables pread exactly one row from the descriptor and
+  ;; decode bf16 through a single-row staging buffer, so a miss never needs
+  ;; more than the cache slot plus that row. An unchecked miss goes through
+  ;; extent-check like every other extent test.
+  (def- load-row! ((tb HybTable) (backing i64) (row i64) (slot i64) (checked bool)) -> (pair HybTable any) !ffi
+    (if (file-backed-p tb)
+      (let* ((ec (if checked (cons tb nil) (extent-check tb)))
+             (tb2 (car ec)) (ext (cdr ec)))
+        (cond
+          ((not (null ext)) (cons tb2 ext))
+          ((fx= (hybtable-dtype tb2) 0)
+           (if (file-move! (hybtable-weights-fd tb2)
+                           (+ (hybtable-cache-ptr tb2) (fx* slot (row-bytes tb2)))
+                           (row-bytes tb2) (fx* row (row-bytes tb2)) 0 nil)
+             (cons tb2 nil)
+             (cons tb2 (rt/err-val "ERR_IO" "cannot read hybrid weights file"))))
+          (t
+           (let ((buf (ffi-alloc-buf (fx* (hybtable-dim tb2) 2))))
+             (if (= buf 0)
+               (cons tb2 (rt/err-val "ERR_OOM" "cannot allocate the hybrid bf16 load buffer"))
+               (let ((got (file-move! (hybtable-weights-fd tb2) buf
+                                      (fx* (hybtable-dim tb2) 2)
+                                      (fx* row (fx* (hybtable-dim tb2) 2)) 0 nil)))
+                 (if got
+                   (decode-bf16! buf (hybtable-cache-ptr tb2) (fx* slot (hybtable-dim tb2)) 0 (hybtable-dim tb2))
+                   0)
+                 (ffi-free-buf buf (fx* (hybtable-dim tb2) 2))
+                 (if got
+                   (cons tb2 nil)
+                   (cons tb2 (rt/err-val "ERR_IO" "cannot read hybrid weights file")))))))))
+      (progn
+        (ffi-copy-at (hybtable-cache-ptr tb) (fx* slot (row-bytes tb)) backing (fx* row (row-bytes tb)) (row-bytes tb))
+        (cons tb nil))))
+
+  ;; Write one dirty row through to a writable weights file, in the file's
+  ;; own dtype. Tables without one simply skip this. The backing extent is
+  ;; re-checked first through extent-check, so a file shortened from outside
+  ;; is refused before a sparse corrupt file can form. Returns (table . error)
+  ;; where the table carries the extent count when the write checked the
+  ;; backing, and nil as the error only when the whole row landed (file-move!
+  ;; retries EINTR and finishes partial writes), an error pair otherwise,
+  ;; because the caller has to keep the row dirty rather than call a lost
+  ;; update a success.
+  (def- write-row-file! ((tb HybTable) (row i64) (slot i64) (checked bool)) -> (pair HybTable any) !ffi
+    (let* ((ec (if checked (cons tb nil) (extent-check tb)))
+           (tb2 (car ec)) (ext (cdr ec)))
+      (cond
+        ((not (null ext)) (cons tb2 ext))
+        ((or (fx< (hybtable-weights-fd tb2) 0) (hybtable-readonly tb2)) (cons tb2 nil))
+        ((fx= (hybtable-dtype tb2) 0)
+         (if (file-move! (hybtable-weights-fd tb2) (+ (hybtable-cache-ptr tb2) (fx* slot (row-bytes tb2)))
+                         (row-bytes tb2) (fx* row (row-bytes tb2)) 0 t)
+           (cons tb2 nil)
+           (cons tb2 (rt/err-val "ERR_IO" "hybrid dirty row write-back failed"))))
+        (t
+         (let ((buf (ffi-alloc-buf (fx* (hybtable-dim tb2) 2))))
+           (if (= buf 0)
+             (cons tb2 (rt/err-val "ERR_OOM" "cannot allocate the hybrid bf16 write-back buffer"))
+             (progn
+               (encode-bf16! (hybtable-cache-ptr tb2) (fx* slot (row-bytes tb2)) buf 0 (hybtable-dim tb2))
+               (let ((got (file-move! (hybtable-weights-fd tb2) buf (fx* (hybtable-dim tb2) 2)
+                                      (fx* row (fx* (hybtable-dim tb2) 2)) 0 t)))
+                 (ffi-free-buf buf (fx* (hybtable-dim tb2) 2))
+                 (if got (cons tb2 nil) (cons tb2 (rt/err-val "ERR_IO" "hybrid dirty row write-back failed")))))))))))
+
+  ;; Write a cache slot back, file first and backing tensor only once the
+  ;; file has the row. Eviction, flushing, and destroy all come through here,
+  ;; so a writable file can't miss a dirty row just because of how the row
+  ;; left the cache, and a failed write changes nothing the retry needs.
+  ;; Returns (table . error), the table carrying any extent count the write
+  ;; checked.
+  (def- write-row! ((tb HybTable) (backing i64) (row i64) (slot i64) (checked bool)) -> (pair HybTable any) !ffi
+    (let* ((wr (write-row-file! tb row slot checked))
+           (tb2 (car wr)) (fail (cdr wr)))
+      (if (null fail)
+        (if (file-backed-p tb2)
+          (cons tb2 nil)
+          (progn
+            (ffi-copy-at backing (fx* row (row-bytes tb2)) (hybtable-cache-ptr tb2)
+                         (fx* slot (row-bytes tb2)) (row-bytes tb2))
+            (cons tb2 nil)))
+        (cons tb2 fail))))
+
+  ;; Mark a list of rows dirty again (for a sync failure after their bytes
+  ;; landed): the update reached the kernel but not durable storage, so it
+  ;; must be written once more before it's called clean.
+  (def- mark-dirty-rows ((tb HybTable) (rows (list i64))) -> HybTable
+    (if (null rows)
+      tb
+      (mark-dirty-rows (hybtable-with-entries tb
+                                              (map-put (hybtable-entries tb) (car rows)
+                                                       (cacheent-with-written (cacheent-with-dirty (map-get (hybtable-entries tb) (car rows)) t) nil)))
+                       (cdr rows))))
+
+  ;; Move every written resident row to clean after a successful fsync.
+  (def- clean-written-rows ((tb HybTable) (rows (list i64))) -> HybTable
+    (if (null rows)
+      tb
+      (let ((ent (map-get (hybtable-entries tb) (car rows))))
+        (clean-written-rows (if (cacheent-written ent)
+                                (hybtable-with-entries tb (map-put (hybtable-entries tb) (car rows)
+                                                              (cacheent-with-written ent nil)))
+                                tb)
+                            (cdr rows)))))
+
+  ;; Move every written resident row back to dirty after a failed fsync
+  ;; while all of them are still resident, so the retry rewrites them all.
+  (def- revert-written-rows ((tb HybTable) (rows (list i64))) -> HybTable
+    (if (null rows)
+      tb
+      (let ((ent (map-get (hybtable-entries tb) (car rows))))
+        (revert-written-rows (if (cacheent-written ent)
+                                 (hybtable-with-entries tb (map-put (hybtable-entries tb) (car rows)
+                                                               (cacheent-with-written (cacheent-with-dirty ent t) nil)))
+                                 tb)
+                             (cdr rows)))))
+
+  ;; Table-level sync debt: set whenever a dirty row's bytes land in a
+  ;; writable weights file, cleared only by a successful fsync. Evicted
+  ;; rows leave the cache but keep this flag, so a later failed fsync still
+  ;; reads as needing sync and a retry syncs them again.
+  (def- mark-needs-sync ((tb HybTable)) -> HybTable
+    (if (and (fx>= (hybtable-weights-fd tb) 0) (not (hybtable-readonly tb)))
+      (hybtable-with-needs-sync tb t)
+      tb))
+
+  ;; Evicted sync debt: set when a dirty row's write lands while the row
+  ;; leaves the cache, cleared only by a successful flush and fsync. One
+  ;; boolean covers every evicted row, so recording an eviction is O(1).
+  (def- mark-evicted-unsynced ((tb HybTable)) -> HybTable
+    (hybtable-with-evicted-unsynced tb t))
+
+  ;; Poison the table when an I/O error lands while evicted bytes are still
+  ;; unsynced: their only durable home may be gone, so no later flush may
+  ;; succeed as if they were safe. Anything but ERR_IO leaves the table alone.
+  (def- poison-on-io ((tb HybTable) (fail any)) -> HybTable
+    (if (and (hybtable-evicted-unsynced tb) (pairp fail) (eq (car fail) 'err)
+             (equal (rt/rterr-code (cdr fail)) "ERR_IO"))
+      (hybtable-with-sync-lost tb t)
+      tb))
+
+  ;; True when a queue stamp still describes its row's latest access.
+  (def- stamp-live-p ((entries (map i64 CacheEnt)) (stamp (pair i64 i64))) -> bool
+    (and (map-has entries (cdr stamp))
+         (fx= (cacheent-tick (map-get entries (cdr stamp))) (car stamp))))
+
+  ;; Keep only the live stamps of a queue, in their original order.
+  (def- filter-stamps ((xs (list (pair i64 i64))) (entries (map i64 CacheEnt)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null xs) (reverse acc))
+      ((stamp-live-p entries (car xs)) (filter-stamps (cdr xs) entries (cons (car xs) acc)))
+      (t (filter-stamps (cdr xs) entries acc))))
+
+  ;; Drop stale stamps in bulk once they outnumber residents a few times
+  ;; over. Without this a cache that never fills would remember every access
+  ;; it ever saw, which is exactly the kind of slow leak training hits.
+  (def- maybe-compact ((tb HybTable)) -> HybTable
+    (if (fx<= (hybtable-qlen tb) (fx+ (fx* 4 (map-len (hybtable-entries tb))) 64))
+      tb
+      (let ((live (filter-stamps (append (hybtable-front tb) (reverse (hybtable-back tb)))
+                                 (hybtable-entries tb) (list))))
+        (hybtable-with-qlen (hybtable-with-back (hybtable-with-front tb live) (list)) (length live)))))
+
+  ;; Stamp a fresh access tick for a row and queue it as most recently used.
+  (def- stamp ((tb HybTable) (row i64)) -> HybTable
+    (let ((tick (fx+ (hybtable-tick tb) 1)))
+      (hybtable-with-qlen
+        (hybtable-with-back (hybtable-with-tick tb tick) (cons (cons tick row) (hybtable-back tb)))
+        (fx+ (hybtable-qlen tb) 1))))
+
+  ;; Evict one resident row, writing it back first when it's dirty. The slot
+  ;; goes back on the free list only once that write has landed; a failure
+  ;; returns the table with the row still resident and dirty, poisoned when
+  ;; the failed write is an I/O error over evicted unsynced bytes. A landed
+  ;; dirty write sets the evicted-unsynced flag in O(1), which only a later
+  ;; successful flush clears.
+  (def- evict-row ((tb HybTable) (backing i64) (row i64) (checked bool)) -> HybResult !ffi
+    (let* ((ent (map-get (hybtable-entries tb) row))
+           (wr (if (cacheent-dirty ent) (write-row! tb backing row (cacheent-slot ent) checked) (cons tb nil)))
+           (tbw (car wr)) (fail (cdr wr)))
+      (if (not (null fail))
+        (hyb-err (poison-on-io tbw fail) fail)
+        (let ((warm (if (cacheent-dirty ent) (mark-evicted-unsynced (mark-needs-sync tbw)) tbw)))
+          (hyb-ok (hybtable-with-evictions
+                    (hybtable-with-writes
+                      (hybtable-with-free-slots
+                        (hybtable-with-entries warm (map-del (hybtable-entries warm) row))
+                        (cons (cacheent-slot ent) (hybtable-free-slots warm)))
+                      (fx+ (hybtable-writes warm) (if (cacheent-dirty ent) 1 0)))
+                    (fx+ (hybtable-evictions warm) 1))
+                  1)))))
+
+  ;; Find the least recently used row, skipping stale stamps and rotating the
+  ;; queue when the front runs out. Returns (table . row), with row -1 when
+  ;; nothing is resident.
+  (def- lru-row ((tb HybTable)) -> (pair HybTable i64)
+    (cond
+      ((and (null (hybtable-front tb)) (null (hybtable-back tb))) (cons tb -1))
+      ((null (hybtable-front tb))
+       (lru-row (hybtable-with-back (hybtable-with-front tb (reverse (hybtable-back tb))) (list))))
+      ((stamp-live-p (hybtable-entries tb) (car (hybtable-front tb)))
+       (cons tb (cdr (car (hybtable-front tb)))))
+      (t (lru-row (hybtable-with-qlen (hybtable-with-front tb (cdr (hybtable-front tb)))
+                                      (fx- (hybtable-qlen tb) 1))))))
+
+  ;; Take a cache slot from the free list, or the next never-used one.
+  (def- take-slot ((tb HybTable)) -> (pair HybTable i64)
+    (if (null (hybtable-free-slots tb))
+      (cons (hybtable-with-next-slot tb (fx+ (hybtable-next-slot tb) 1)) (hybtable-next-slot tb))
+      (cons (hybtable-with-free-slots tb (cdr (hybtable-free-slots tb))) (car (hybtable-free-slots tb)))))
+
+  ;; Load a missed row into a cache that already has room for it. The LRU
+  ;; stamp is taken only after the row loads, so a failed read leaves no
+  ;; orphan queue entry behind; repeated failures keep the queue bounded.
+  ;; The slot is handed back on failure so the store still matches the
+  ;; physical cache.
+  (def- load-miss ((tb HybTable) (backing i64) (row i64) (checked bool)) -> HybResult !ffi
+    (let* ((taken (take-slot tb))
+           (slot (cdr taken))
+           (base0 (car taken))
+           (lr (load-row! base0 backing row slot checked))
+           (base (car lr)) (fail (cdr lr)))
+      (if (null fail)
+        (let ((stamped (stamp base row)))
+          (hyb-ok (maybe-compact
+                    (hybtable-with-entries stamped
+                                           (map-put (hybtable-entries stamped) row
+                                                    (make-cacheent slot nil nil (hybtable-tick stamped)))))
+                  slot))
+        (hyb-err (poison-on-io (hybtable-with-free-slots base (cons slot (hybtable-free-slots base))) fail) fail))))
+
+  ;; Make a row resident and mark it most recently used, counting the access.
+  ;; A miss into a full cache evicts the LRU row first, so capacity is a hard
+  ;; bound rather than a suggestion. When that eviction can't write its dirty
+  ;; row back, the access fails with the table exactly as the batch found it:
+  ;; the dirty row keeps its slot, and the missed row isn't loaded over it.
+  (def- ensure-row ((tb HybTable) (backing i64) (row i64) (checked bool)) -> HybResult !ffi
+    (if (map-has (hybtable-entries tb) row)
+      (let* ((ec (if (and (not checked) (file-backed-p tb)) (extent-check tb) (cons tb nil)))
+             (base (car ec)) (ext (cdr ec)))
+        (if (not (null ext))
+          (hyb-err (poison-on-io base ext) ext)
+          (let* ((hit (hybtable-with-hits (stamp base row) (fx+ (hybtable-hits base) 1)))
+                 (ent (map-get (hybtable-entries hit) row))
+                 (fresh (cacheent-with-tick ent (hybtable-tick hit))))
+            (hyb-ok (maybe-compact (hybtable-with-entries hit (map-put (hybtable-entries hit) row fresh)))
+                    (cacheent-slot ent)))))
+      (let ((missed (hybtable-with-misses tb (fx+ (hybtable-misses tb) 1))))
+        (if (fx< (map-len (hybtable-entries missed)) (hybtable-cap missed))
+          (load-miss missed backing row checked)
+          (let* ((victim (lru-row missed))
+                 (room (evict-row (car victim) backing (cdr victim) checked)))
+            (if (not (null (hybresult-fail room)))
+              (hyb-err (poison-on-io tb (hybresult-fail room)) (hybresult-fail room))
+              (load-miss (hybresult-tb room) backing row checked)))))))
+
+  ;; Write every dirty resident row back and clear the dirty bits, keeping
+  ;; the cache warm. At most three backing-extent checks run per flush, each
+  ;; counted through extent-check so the counter always matches the statx
+  ;; count: one at the start, one just before writing the last row (the one
+  ;; whose pwrite would restore the file size and hide a shorter file), and
+  ;; one after every write has landed and before the fsync. Rows are written
+  ;; through checked=t between checks, so a 128-row flush stats at most
+  ;; three times rather than once per row. A check that finds a shortened
+  ;; backing stops the flush with every row this flush already wrote marked
+  ;; dirty again, and nothing reverted is counted as a writeback, so the
+  ;; retry rewrites it exactly once. The first failed write stops the flush
+  ;; the same way: rows whose pwrite already landed go dirty again, while
+  ;; the failed row and everything after it stay dirty for the retry. Once
+  ;; every write has landed, the table's file is synced -- always, even when
+  ;; no resident row is dirty (for example after dirty rows were already
+  ;; evicted) -- so a disk failure is never skipped because the cache is
+  ;; clean; if the sync fails, the rows whose bytes landed go dirty again so
+  ;; the retry re-writes them, and nothing is counted as written until the
+  ;; sync succeeds. Any I/O error below poisons the table at once when the
+  ;; evicted-unsynced flag is set, and a successful flush clears that flag.
+  ;; The extent guards are best-effort
+  ;; at OS level: the first TOCTOU window (entry check to last-row write)
+  ;; is checked, while windows 2 and 3 (last-row check to its write, final
+  ;; post-write check onward) are NOT detected -- a truncate landing there
+  ;; is caught only if a later check or pwrite happens to see it, never
+  ;; prevented by the check itself.
+  (def- flush-rows ((tb HybTable) (backing i64) (rows (list i64)) (written i64) (written-rows (list i64)) (checked bool)) -> HybResult !ffi
+    (cond
+      ((hybtable-readonly tb) (hyb-ok tb 0))
+      ((hybtable-sync-lost tb)
+       (hyb-err tb (rt/err-val "ERR_IO" "hybrid sync lost after failed fsync")))
+      ((not checked)
+       (let ((ec (extent-check tb)))
+         (cond
+           ((not (null (cdr ec)))
+            (hyb-err (revert-written-rows (poison-on-io (car ec) (cdr ec)) written-rows) (cdr ec)))
+           (t (flush-rows (car ec) backing rows written written-rows t)))))
+      ((null rows)
+       (let ((ec (extent-check tb)))
+         (if (not (null (cdr ec)))
+           (hyb-err (revert-written-rows (poison-on-io (car ec) (cdr ec)) written-rows) (cdr ec))
+           (let* ((tb2 (car ec))
+                  (sync-fail (sync-writable! tb2)))
+             (if (null sync-fail)
+               (hyb-ok (hybtable-with-writes
+                         (clean-written-rows (hybtable-with-evicted-unsynced (hybtable-with-needs-sync tb2 nil) nil) written-rows)
+                         (fx+ (hybtable-writes tb2) written))
+                   written)
+               (hyb-err (revert-written-rows (poison-on-io tb2 sync-fail) written-rows) sync-fail))))))
+      (t (let ((ent (map-get (hybtable-entries tb) (car rows))))
+           (if (not (cacheent-dirty ent))
+             (flush-rows tb backing (cdr rows) written written-rows t)
+             (let ((ec (if (and (fx= (car rows) (fx- (hybtable-rows tb) 1)) (file-backed-p tb))
+                            (extent-check tb)
+                            (cons tb nil))))
+               (if (not (null (cdr ec)))
+                 (hyb-err (revert-written-rows (poison-on-io (car ec) (cdr ec)) written-rows) (cdr ec))
+                 (let ((wr (write-row! (car ec) backing (car rows) (cacheent-slot ent) t)))
+                   (if (not (null (cdr wr)))
+                     (hyb-err (mark-dirty-rows (poison-on-io (car wr) (cdr wr)) written-rows) (cdr wr))
+                     (let ((tb3 (car wr)))
+                       (flush-rows (hybtable-with-entries (mark-needs-sync tb3) (map-put (hybtable-entries tb3) (car rows)
+                                                                                         (cacheent-with-written (cacheent-with-dirty ent nil) t)))
+                                 backing (cdr rows) (fx+ written 1) (cons (car rows) written-rows) t)))))))))))
+
+  ;; Count dirty residents for stats; the cache is small by design.
+  (def- dirty-count ((entries (map i64 CacheEnt)) (rows (list i64)) (acc i64)) -> i64
+    (cond
+      ((null rows) acc)
+      ((cacheent-dirty (map-get entries (car rows))) (dirty-count entries (cdr rows) (fx+ acc 1)))
+      (t (dirty-count entries (cdr rows) acc))))
+
+  ;; Read element i of an i32 or i64 index tensor at full width. Indices are
+  ;; caller bytes, so an i64 past the fixnum range has to come back exact and
+  ;; fail a bounds check rather than trapping the process on the read.
+  (def- index-exact ((slot rt/TensorSlot) (i i64)) -> int !ffi
+    (if (fx= (rt/tensorslot-dtype slot) 4)
+      (read-i64-exact (rt/tensorslot-host-ptr slot) (fx* i 8))
+      (ffi-read-i32 (rt/tensorslot-host-ptr slot) (fx* i 4))))
+
+  ;; Narrow an index a validator already bounded. Anything outside the
+  ;; fixnum range becomes -1, which no offset or row check accepts.
+  (def- index-at ((slot rt/TensorSlot) (i i64)) -> i64 !ffi
+    (let ((v (index-exact slot i)))
+      (if (fixnump v) v -1)))
+
+  ;; Accept a tensor as indices or offsets only when it's really an int tensor.
+  (def- check-index-tensor ((slot rt/TensorSlot) (name str)) -> (pair sym any)
+    (if (or (fx= (rt/tensorslot-dtype slot) 2) (fx= (rt/tensorslot-dtype slot) 4))
+      (rt/ok-val slot)
+      (bad (cat name " must be an i32 or i64 tensor"))))
+
+  ;; Narrow an exact integer a bounds check already placed in fixnum range.
+  (def- exact-to-i64 ((v any)) -> i64 (fx+ v 0))
+
+  ;; Check every index before touching the cache, and keep the validated rows
+  ;; as a private list. That copy matters as much as the check: an index
+  ;; tensor may alias the backing store itself (a borrowed view, say), and
+  ;; reading it lazily would let a dirty eviction halfway through the batch
+  ;; rewrite an index that was already checked into a wild row number.
+  (def- check-indices ((slot rt/TensorSlot) (rows i64) (i i64) (n i64) (acc (list i64))) -> (pair sym any) !ffi
+    (if (fx>= i n)
+      (rt/ok-val (reverse acc))
+      (let ((row (index-exact slot i)))
+        (if (or (< row 0) (>= row rows))
+          (bad (cat "embedding row out of range: " (str row)))
+          (check-indices slot rows (fx+ i 1) n (cons (exact-to-i64 row) acc))))))
+
+  ;; Read an offsets tensor into a list, since bags are walked in order anyway.
+  (def- read-offsets ((slot rt/TensorSlot) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx>= i n) (reverse acc) (read-offsets slot (fx+ i 1) n (cons (index-at slot i) acc))))
+
+  ;; Offsets for "-" pooling: one bag per index.
+  (def- unit-offsets ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx> i n) (reverse acc) (unit-offsets (fx+ i 1) n (cons i acc))))
+
+  ;; Check CSR offsets: at least one entry, anchored at both ends, monotonic.
+  ;; The caller has already checked the first entry is 0.
+  (def- check-offsets-tail ((offs (list i64)) (prev i64) (n i64)) -> bool
+    (cond
+      ((null offs) (fx= prev n))
+      ((or (fx< (car offs) prev) (fx> (car offs) n)) nil)
+      (t (check-offsets-tail (cdr offs) (car offs) n))))
+
+  ;; Validate a whole offsets list against the index count.
+  (def- check-offsets ((offs (list i64)) (n i64)) -> (pair sym any)
+    (if (and (not (null offs)) (fx= (car offs) 0) (check-offsets-tail (cdr offs) 0 n))
+      (rt/ok-val offs)
+      (bad "offsets must start at 0, end at the index count, and never decrease")))
+
+  ;; True when a live table of this session already fronts this backing
+  ;; tensor. Two dirty caches over one store would quietly overwrite each
+  ;; other on write-back. Another session's tables don't count, since their
+  ;; handle blocks are disjoint from this session's anyway.
+  (def- backing-in-use-p ((tables (map i64 HybTable)) (ids (list i64)) (owner i64) (handle i64)) -> bool
+    (cond
+      ((null ids) nil)
+      ((let ((tb (map-get tables (car ids))))
+         (and (= (hybtable-owner tb) owner) (fx= (hybtable-backing tb) handle))) t)
+      (t (backing-in-use-p tables (cdr ids) owner handle))))
+
+  ;; Validate a caller-supplied backing tensor: flattened f32, exact size.
+  (def- check-backing ((slot rt/TensorSlot) (rows i64) (dim i64)) -> (pair sym any)
+    (cond
+      ((not (fx= (rt/tensorslot-dtype slot) 0)) (bad "hybrid backing must be f32"))
+      ((not (fx= (rt/tensorslot-numel slot) (fx* rows dim)))
+       (bad "hybrid backing numel must equal rows * dim"))
+      (t (rt/ok-val (rt/tensorslot-handle slot)))))
+
+  ;; HYBRID_TBE_CREATE: check the geometry, settle the backing store, then
+  ;; allocate the hot cache. Nothing is kept when any step refuses. Both wire
+  ;; forms land here, because they differ only in where the backing comes
+  ;; from. The caps run before any multiplication -- cond stops at the first
+  ;; failure -- so rows*dim and the cache byte count can't wrap a fixnum.
+  (def- verb-create ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((rows-r (rt/arg-i64 args 0 "rows"))
+           (dim-r (rt/arg-i64 args 1 "dim"))
+           (cap-r (rt/arg-i64 args 2 "cache_rows")))
+      (cond
+        ((eq (car rows-r) 'err) rows-r)
+        ((eq (car dim-r) 'err) dim-r)
+        ((eq (car cap-r) 'err) cap-r)
+        ((not (or (fx= (length args) 3) (fx= (length args) 4) (fx= (length args) 7)))
+         (bad "HYBRID_TBE_CREATE expects rows dim cache_rows [backing_handle|-], or rows dim cache_rows dtype backing weights acc"))
+        (t (let* ((rows (cdr rows-r)) (dim (cdr dim-r)) (cap (cdr cap-r)))
+             (cond
+               ((or (fx< rows 1) (fx> rows (max-rows))) (bad "hybrid rows out of range"))
+               ((or (fx< dim 1) (fx> dim (max-dim))) (bad "hybrid dim out of range"))
+               ((or (fx< cap 1) (fx> cap rows)) (bad "hybrid cache_rows must be between 1 and rows"))
+               ((fx> (fx* rows dim) (max-elems)) (bad "hybrid table is too large"))
+               ((fx> (fx* (fx* cap dim) 4) (max-cache-bytes)) (bad "hybrid cache is too large"))
+               ((fx= (length args) 7) (create-legacy h st args rows dim cap))
+               (t (create-table h st args rows dim cap))))))))
+
+  ;; Record one finished table and return its id. Every create form ends here
+  ;; once its backing tensor and descriptors are settled, which is what keeps
+  ;; the session binding impossible to forget on one of the paths. The cache
+  ;; cap already ran in verb-create, but the allocation itself can still be
+  ;; refused; then the owned tensor and both descriptors go back and the
+  ;; caller gets ERR_OOM, never a table built on a null cache.
+  (def- finish-table ((h i64) (st rt/RtState) (rows i64) (dim i64) (cap i64)
+                      (backing i64) (own bool) (dtype i64) (readonly bool)
+                      (weights-fd i64) (acc-fd i64)) -> (pair sym any) !ffi
+    (let* ((bytes (fx* (fx* cap dim) 4))
+           (cache (ffi-alloc-buf bytes)))
+      (if (= cache 0)
+        (progn
+          (abandon-file-table! st (if own backing -1) weights-fd acc-fd)
+          (rt/err-val "ERR_OOM" "cannot allocate the hybrid row cache"))
+        (let* ((store (store-get h))
+               (id (hybstore-next-id store))
+               (tb (make-hybtable id rows dim cap backing own (session-id st) dtype readonly
+                                  weights-fd acc-fd cache bytes (map) (list) (list) 0
+                                  (list) 0 0 0 0 0 0 0 0 nil nil nil 0)))
+          (store-put! h (make-hybstore (fx+ id 1) (map-put (hybstore-tables store) id tb)))
+          (rt/ok-val id)))))
+
+  ;; The backing half of the short CREATE form, split out so the geometry
+  ;; checks stay flat.
+  (def- create-table ((h i64) (st rt/RtState) (args (list str)) (rows i64) (dim i64) (cap i64)) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (given (and (fx= (length args) 4) (not (equal (cdr (rt/arg-str args 3 "backing")) "-"))))
+           (back-r (if given
+                     (let ((r (rt/arg-tensor st args 3 "backing")))
+                       (if (eq (car r) 'err) r (check-backing (cdr r) rows dim)))
+                     (let ((r (rt/rt-tensor-alloc! st 0 (list rows dim) nil)))
+                       (if (eq (car r) 'err) r (rt/ok-val (rt/tensorslot-handle (cdr r))))))))
+      (cond
+        ((eq (car back-r) 'err) back-r)
+        ((backing-in-use-p (hybstore-tables store) (map-keys (hybstore-tables store))
+                           (session-id st) (cdr back-r))
+         (bad "another hybrid table already fronts this backing tensor"))
+        (t (finish-table h st rows dim cap (cdr back-r) (not given) 0 nil -1 -1)))))
+
+  ;; Drop a half-built file table's tensor and descriptors after a failure.
+  (def- abandon-file-table! ((st rt/RtState) (handle i64) (weights-fd i64) (acc-fd i64)) -> i64 !ffi
+    (progn
+      (if (fx>= handle 0) (rt/rt-tensor-free! st handle) (rt/ok-val 0))
+      (close-fd! weights-fd)
+      (close-fd! acc-fd)
+      0))
+
+  ;; True when two open descriptors name the same file, hard links included.
+  (def- same-file-p ((a i64) (b i64)) -> bool !ffi
+    (let ((ia (file-info a)) (ib (file-info b)))
+      (and (not (null ia)) (not (null ib)) (equal (cdr ia) (cdr ib)))))
+
+  ;; Finish a file-backed legacy table: hold only the descriptor and the
+  ;; bounded cache, reading each row on demand (see load-row!) instead of
+  ;; loading the whole file up front. The only allocation left is the cache
+  ;; itself, which finish-table releases again when the host refuses it.
+  (def- create-file-table ((h i64) (st rt/RtState) (rows i64) (dim i64) (cap i64)
+                           (dtype i64) (readonly bool) (weights-fd i64) (acc-fd i64)) -> (pair sym any) !ffi
+    (finish-table h st rows dim cap -1 nil dtype readonly weights-fd acc-fd))
+
+  ;; Open the accumulator a writable table asked for, if any, then build the
+  ;; table. Weights and accumulator must be different files, because one
+  ;; store can't serve as both without the rows corrupting each other.
+  (def- create-legacy-acc ((h i64) (st rt/RtState) (rows i64) (dim i64) (cap i64)
+                           (dtype i64) (weights-fd i64) (acc-path str)) -> (pair sym any) !ffi
+    (if (equal acc-path "-")
+      (create-file-table h st rows dim cap dtype nil weights-fd -1)
+      (let ((r (open-backing-file acc-path (fx* rows 4) t)))
+        (cond
+          ((eq (car r) 'err) (progn (close-fd! weights-fd) r))
+          ((same-file-p weights-fd (cdr r))
+           (progn
+             (abandon-file-table! st -1 weights-fd (cdr r))
+             (bad "hybrid weights and accumulator files must be distinct")))
+          (t (create-file-table h st rows dim cap dtype nil weights-fd (cdr r)))))))
+
+  ;; The seven-argument CREATE existing clients send:
+  ;; rows dim cache_rows <f32|bf16> <ram|ro|rw> <weights|-> <acc|->. The
+  ;; checks mirror the client and daemon rules -- a weights file exactly for
+  ;; ro or rw, an accumulator only for rw, cache capped at 1048576 rows --
+  ;; and file paths go through io.path_guard before any byte is read.
+  (def- create-legacy ((h i64) (st rt/RtState) (args (list str)) (rows i64) (dim i64) (cap i64)) -> (pair sym any) !ffi
+    (let* ((dtype-name (cdr (rt/arg-str args 3 "dtype")))
+           (backing (cdr (rt/arg-str args 4 "backing")))
+           (weights (cdr (rt/arg-str args 5 "weights_path")))
+           (acc (cdr (rt/arg-str args 6 "acc_path")))
+           (dtype (cond ((equal dtype-name "f32") 0) ((equal dtype-name "bf16") 8) (t -1))))
+      (cond
+        ((fx> cap 1048576) (bad "hybrid cache_rows must be at most 1048576"))
+        ((fx< dtype 0) (bad "hybrid dtype must be f32 or bf16"))
+        ((not (or (equal backing "ram") (equal backing "ro") (equal backing "rw")))
+         (bad "hybrid backing must be ram, ro, or rw"))
+        ((not (equal (equal backing "ram") (equal weights "-")))
+         (bad "a hybrid weights file is required exactly for ro or rw backing"))
+        ((and (not (equal acc "-")) (not (equal backing "rw")))
+         (bad "a hybrid accumulator file is allowed only with rw backing"))
+        ((equal backing "ram")
+         (let ((r (rt/rt-tensor-alloc! st 0 (list rows dim) nil)))
+           (if (eq (car r) 'err)
+             r
+             (finish-table h st rows dim cap (rt/tensorslot-handle (cdr r)) t dtype nil -1 -1))))
+        (t
+         (let ((r (open-backing-file weights (fx* (fx* rows dim) (if (fx= dtype 0) 4 2))
+                                     (equal backing "rw"))))
+           (cond
+             ((eq (car r) 'err) r)
+             ((equal backing "ro")
+              (create-file-table h st rows dim cap dtype t (cdr r) -1))
+             (t (create-legacy-acc h st rows dim cap dtype (cdr r) acc))))))))
+
+  ;; Add one cached row into the f64 pooling scratch.
+  (def- add-row! ((tb HybTable) (slot i64) (scratch int) (j i64)) -> i64 !ffi
+    (if (fx>= j (hybtable-dim tb))
+      0
+      (progn
+        (ffi-write-f64 scratch (fx* j 8)
+                       (f64+ (ffi-read-f64 scratch (fx* j 8))
+                             (ffi-read-f32 (hybtable-cache-ptr tb)
+                                           (fx+ (fx* slot (row-bytes tb)) (fx* j 4)))))
+        (add-row! tb slot scratch (fx+ j 1)))))
+
+  ;; Round one pooled bag to f32 in the output, dividing first for mean. An
+  ;; empty bag keeps its zero scratch, so mean never divides by zero.
+  (def- write-bag! ((tb HybTable) (scratch int) (out i64) (bag i64) (count i64) (mean bool) (j i64)) -> i64 !ffi
+    (if (fx>= j (hybtable-dim tb))
+      0
+      (let ((v (ffi-read-f64 scratch (fx* j 8))))
+        (ffi-write-f32 out (fx+ (fx* bag (row-bytes tb)) (fx* j 4))
+                       (if (and mean (fx> count 0)) (f64/ v (f64 count)) v))
+        (write-bag! tb scratch out bag count mean (fx+ j 1)))))
+
+  ;; Pool the next left private indices in order, returning the outcome and
+  ;; the indices that remain. Each row is consumed as soon as it's resident,
+  ;; so a bag wider than the cache still pools correctly even though its
+  ;; early rows get evicted along the way -- and an eviction that can't write
+  ;; its dirty row back stops the batch with that row still dirty.
+  (def- pool-rows ((tb HybTable) (backing i64) (rows (list i64)) (left i64) (scratch int) (checked bool)) -> (pair HybResult (list i64)) !ffi
+    (if (fx<= left 0)
+      (cons (hyb-ok tb 0) rows)
+      (let ((got (ensure-row tb backing (car rows) checked)))
+        (if (not (null (hybresult-fail got)))
+          (cons got rows)
+          (progn
+            (add-row! (hybresult-tb got) (hybresult-value got) scratch 0)
+            (pool-rows (hybresult-tb got) backing (cdr rows) (fx- left 1) scratch checked))))))
+
+  ;; Walk the CSR bags over the private index list, clearing the scratch
+  ;; between them.
+  (def- pool-bags ((tb HybTable) (backing i64) (rows (list i64)) (offs (list i64)) (bag i64) (mean bool) (out i64) (scratch int) (checked bool)) -> HybResult !ffi
+    (if (null (cdr offs))
+      (hyb-ok tb 0)
+      (let* ((start (car offs))
+             (end (car (cdr offs))))
+        (ffi-memset scratch 0 (fx* (hybtable-dim tb) 8))
+        (let ((pooled (pool-rows tb backing rows (fx- end start) scratch checked)))
+          (if (not (null (hybresult-fail (car pooled))))
+            (car pooled)
+            (progn
+              (write-bag! (hybresult-tb (car pooled)) scratch out bag (fx- end start) mean 0)
+              (pool-bags (hybresult-tb (car pooled)) backing (cdr pooled) (cdr offs)
+                         (fx+ bag 1) mean out scratch checked)))))))
+
+  ;; HYBRID_TBE_LOOKUP: validate the whole batch first, then pool through the
+  ;; cache into a fresh f32 tensor the caller owns.
+  (def- verb-lookup ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (tr (table-arg store st args)))
+      (cond
+        ((eq (car tr) 'err) tr)
+        ((not (fx= (length args) 4)) (bad "HYBRID_TBE_LOOKUP expects id indices offsets|- sum|mean"))
+        (t (let* ((tb (cdr tr))
+                  (mode (cdr (rt/arg-str args 3 "mode")))
+                  (idx-r (rt/arg-tensor st args 1 "indices"))
+                  (back-r (backing-ptr st tb)))
+             (cond
+               ((eq (car back-r) 'err) back-r)
+               ((eq (car idx-r) 'err) idx-r)
+               ((eq (car (check-index-tensor (cdr idx-r) "indices")) 'err)
+                (check-index-tensor (cdr idx-r) "indices"))
+               ((not (or (equal mode "sum") (equal mode "mean")))
+                (bad (cat "HYBRID_TBE_LOOKUP mode must be sum or mean: " mode)))
+               (t (lookup-checked h store st args tb (cdr back-r) (cdr idx-r) (equal mode "mean")))))))))
+
+  ;; The second half of LOOKUP: offsets, index bounds, output, pooling.
+  (def- lookup-checked ((h i64) (store HybStore) (st rt/RtState) (args (list str)) (tb HybTable) (backing i64) (idx rt/TensorSlot) (mean bool)) -> (pair sym any) !ffi
+    (let* ((n (rt/tensorslot-numel idx))
+           (off-r (if (equal (cdr (rt/arg-str args 2 "offsets")) "-")
+                    (rt/ok-val (unit-offsets 0 n (list)))
+                    (let ((r (rt/arg-tensor st args 2 "offsets")))
+                      (cond
+                        ((eq (car r) 'err) r)
+                        ((eq (car (check-index-tensor (cdr r) "offsets")) 'err)
+                         (check-index-tensor (cdr r) "offsets"))
+                        (t (check-offsets (read-offsets (cdr r) 0 (rt/tensorslot-numel (cdr r)) (list)) n))))))
+           (idx-ok (check-indices idx (hybtable-rows tb) 0 n (list))))
+      (cond
+        ((eq (car off-r) 'err) off-r)
+        ((eq (car idx-ok) 'err) idx-ok)
+        (t (let* ((ec (extent-check tb))
+                  (tb2 (car ec))
+                  (ext-err (cdr ec)))
+             (if (not (null ext-err))
+               (progn (store-save! h store (hybtable-with-misses (poison-on-io tb2 ext-err) (fx+ (hybtable-misses tb2) n))) ext-err)
+               (let* ((offs (cdr off-r))
+                      (bags (fx- (length offs) 1))
+                      (out-r (rt/rt-tensor-alloc! st 0 (list bags (hybtable-dim tb2)) nil)))
+             (if (eq (car out-r) 'err)
+               out-r
+               (let* ((out (cdr out-r))
+                      (scratch (ffi-alloc-buf (fx* (hybtable-dim tb2) 8))))
+                 (if (= scratch 0)
+                   (progn
+                     (rt/rt-tensor-free! st (rt/tensorslot-handle out))
+                     (rt/err-val "ERR_OOM" "cannot allocate the hybrid pooling scratch"))
+                   (let ((done (pool-bags tb2 backing (cdr idx-ok) offs 0 mean
+                                          (rt/tensorslot-host-ptr out) scratch t)))
+                     (ffi-free-buf scratch (fx* (hybtable-dim tb2) 8))
+                     ;; Save the cache either way: after a failed eviction the
+                     ;; store has to describe the rows actually in memory, or
+                     ;; the next verb would read slots nobody loaded.
+                     (store-save! h store (hybresult-tb done))
+                     (if (not (null (hybresult-fail done)))
+                       (progn
+                         (rt/rt-tensor-free! st (rt/tensorslot-handle out))
+                         (hybresult-fail done))
+                       (rt/ok-val (rt/tensorslot-handle out))))))))))))))
+
+  ;; Add one f32 values row into a cache slot, element by element.
+  (def- add-values! ((tb HybTable) (slot i64) (values int) (k i64) (j i64)) -> i64 !ffi
+    (if (fx>= j (hybtable-dim tb))
+      0
+      (let ((at (fx+ (fx* slot (row-bytes tb)) (fx* j 4))))
+        (ffi-write-f32 (hybtable-cache-ptr tb) at
+                       (f64+ (ffi-read-f32 (hybtable-cache-ptr tb) at)
+                             (ffi-read-f32 values (fx+ (fx* k (row-bytes tb)) (fx* j 4)))))
+        (add-values! tb slot values k (fx+ j 1)))))
+
+  ;; Round one cached row to bf16 values in place, for bf16 tables. The
+  ;; cache speaks f32, but the table's storage doesn't, so a lookup before
+  ;; a flush has to agree with what a reload would bring back.
+  (def- round-row-bf16! ((tb HybTable) (slot i64) (j i64)) -> i64 !ffi
+    (if (fx>= j (hybtable-dim tb))
+      0
+      (let ((at (fx+ (fx* slot (row-bytes tb)) (fx* j 4))))
+        (ffi-write-f32 (hybtable-cache-ptr tb) at
+                       (f32-bits->f64 (fxshl (bf16-bits (ffi-read-f32 (hybtable-cache-ptr tb) at)) 16)))
+        (round-row-bf16! tb slot (fx+ j 1)))))
+
+  ;; Apply updates in index order, so a repeated row sees its earlier update.
+  ;; Every touched row ends up resident and dirty (subject to later
+  ;; eviction). A dirty eviction that can't write back stops the batch with
+  ;; the updates before it kept and that row still dirty, rather than
+  ;; applying this update over a row whose own update was just lost.
+  (def- apply-updates ((tb HybTable) (backing i64) (rows (list i64)) (values int) (add bool) (k i64) (checked bool)) -> HybResult !ffi
+    (if (null rows)
+      (hyb-ok tb k)
+      (let* ((row (car rows))
+             (got (ensure-row tb backing row checked)))
+        (if (not (null (hybresult-fail got)))
+          got
+          (let ((warm (hybresult-tb got))
+                (slot (hybresult-value got)))
+            (if add
+              (add-values! warm slot values k 0)
+              (ffi-copy-at (hybtable-cache-ptr warm) (fx* slot (row-bytes warm))
+                           values (fx* k (row-bytes warm)) (row-bytes warm)))
+            (if (fx= (hybtable-dtype warm) 8) (round-row-bf16! warm slot 0) 0)
+            (let ((ent (map-get (hybtable-entries warm) row)))
+              (apply-updates (hybtable-with-updates
+                               (hybtable-with-entries warm (map-put (hybtable-entries warm) row
+                                                                    (cacheent-with-written (cacheent-with-dirty ent t) nil)))
+                               (fx+ (hybtable-updates warm) 1))
+                             backing (cdr rows) values add (fx+ k 1) checked)))))))
+
+  ;; True when pointer plus size wraps past the top of the unsigned range.
+  (def range-wraps-p ((ptr int) (len i64)) -> bool
+    (and (fx> len 0) (u64< (u64+ ptr len) ptr)))
+
+  ;; True when arch names an AArch64 Linux target, where TBI ignores the
+  ;; top tag byte. Every other target keeps every address bit significant.
+  (def- arch-aarch64-p ((arch str)) -> bool
+    (or (equal arch "aarch64-linux")
+        (equal arch "aarch64-linux-android")
+        (equal arch "aarch64-apple-darwin")
+        (equal arch "aarch64-apple-ios")
+        (equal arch "aarch64")))
+
+  ;; Untag one address for arch: on AArch64 clear the top tag byte (bits
+  ;; 56..63, leaving the low 56 bits), on x86-64 keep the address exact.
+  (def strip-for-arch ((arch str) (p int)) -> int
+    (if (arch-aarch64-p arch) (u64-and p 72057594037927935) p))
+
+  ;; The native target triple, read from AT_PLATFORM in the aux vector.
+  ;; Unknown or non-Linux hosts fall back to x86-64, which never strips.
+  (def host-arch () -> str !ffi
+    (let* ((p (c-getauxval 15))
+           (arch (if (and (fixnump p) (> p 0)) (ffi-read-cstr p 32) "")))
+      (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux")))
+
+  ;; True when two byte ranges share any byte once untagged for arch.
+  ;; On AArch64 the untagged spans decide, so a tagged view and an
+  ;; untagged view of one low address overlap; on x86-64 the raw spans
+  ;; decide, so addresses differing only in the top byte stay distinct.
+  ;; A wrapped range overlaps everything, an empty range overlaps nothing.
+  (def untagged-overlap-p ((arch str) (a int) (an i64) (b int) (bn i64)) -> bool
+    (let ((sa (strip-for-arch arch a))
+          (sb (strip-for-arch arch b)))
+      (cond
+        ((or (range-wraps-p sa an) (range-wraps-p sb bn)) t)
+        ((and (fx> an 0) (fx> bn 0) (u64< sa (u64+ sb bn)) (u64< sb (u64+ sa an))) t)
+        (t nil))))
+
+  ;; True when two byte ranges share any byte on the native host,
+  ;; compared as unsigned 64-bit addresses so ARM64 Android TBI
+  ;; high-bit pointers order correctly against low pointers and each
+  ;; other. A wrapped range overlaps everything, so a wrap can never
+  ;; look disjoint. An empty range overlaps nothing. TBI aliases are
+  ;; found by comparing untagged spans on AArch64 only, so a tagged
+  ;; and an untagged view of the same low address overlap there while
+  ;; staying distinct on x86-64.
+  (def ranges-overlap-p ((a int) (an i64) (b int) (bn i64)) -> bool !ffi
+    (untagged-overlap-p (host-arch) a an b bn))
+
+  ;; Copy a large span in 64 MiB pieces, inside the raw copy's own cap.
+  (def- copy-bytes! ((dst int) (src int) (done i64) (n i64)) -> i64 !ffi
+    (if (fx>= done n)
+      0
+      (let ((chunk (if (fx< (fx- n done) 67108864) (fx- n done) 67108864)))
+        (ffi-copy-at dst done src done chunk)
+        (copy-bytes! dst src (fx+ done chunk) n))))
+
+  ;; Stage update values that alias the backing tensor itself. Without the
+  ;; copy, an eviction halfway through a batch writes a dirty row over a
+  ;; values row the batch hasn't read yet -- updating rows [1, 0] from the
+  ;; backing through a one-row cache turned a swap into [10, 10]. Overlap
+  ;; runs through ranges-overlap-p, which strips the top tag byte on
+  ;; AArch64, so a values view tagged with 0x01 that points into the
+  ;; backing through the same low address stages exactly like an untagged
+  ;; alias. The copy
+  ;; comes from the host allocator and moves in chunks, so a batch past the
+  ;; buffer allocator's 1 GiB cap stages cleanly or reports ERR_OOM instead
+  ;; of trapping. Returns (pointer . staged-bytes), with zero bytes when no
+  ;; copy was needed and -1 when the host refused.
+  (def- stage-values ((st rt/RtState) (values rt/TensorSlot) (backing int) (backing-bytes i64)) -> (pair int i64) !ffi
+    (let ((ptr (rt/tensorslot-host-ptr values))
+          (bytes (rt/tensorslot-nbytes values)))
+      (if (not (ranges-overlap-p ptr bytes backing backing-bytes))
+        (cons ptr 0)
+        (let ((r (rt/rt-host-alloc! st bytes)))
+          (if (eq (car r) 'err)
+            (cons ptr -1)
+            (progn (copy-bytes! (cdr r) ptr 0 bytes) (cons (cdr r) bytes)))))))
+
+  ;; HYBRID_TBE_UPDATE: set or add whole rows through the cache. Like lookup,
+  ;; the batch is fully checked before the first row changes.
+  (def- verb-update ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (tr (table-arg store st args)))
+      (cond
+        ((eq (car tr) 'err) tr)
+        ((not (fx= (length args) 4)) (bad "HYBRID_TBE_UPDATE expects id indices values set|add"))
+        (t (let* ((tb (cdr tr))
+                  (mode (cdr (rt/arg-str args 3 "mode")))
+                  (idx-r (rt/arg-tensor st args 1 "indices"))
+                  (val-r (rt/arg-tensor st args 2 "values"))
+                  (back-r (backing-ptr st tb)))
+             (cond
+               ((eq (car back-r) 'err) back-r)
+               ((hybtable-readonly tb) (bad "hybrid update rejects read-only backing"))
+               ((eq (car idx-r) 'err) idx-r)
+               ((eq (car val-r) 'err) val-r)
+               ((eq (car (check-index-tensor (cdr idx-r) "indices")) 'err)
+                (check-index-tensor (cdr idx-r) "indices"))
+               ((not (or (equal mode "set") (equal mode "add")))
+                (bad (cat "HYBRID_TBE_UPDATE mode must be set or add: " mode)))
+               ((not (fx= (rt/tensorslot-dtype (cdr val-r)) 0)) (bad "update values must be f32"))
+               ;; Exact arithmetic here: an index count times a wide dim is
+               ;; a size the caller controls, so it must not wrap a fixnum
+               ;; into agreeing with a small values tensor.
+               ((not (= (rt/tensorslot-numel (cdr val-r))
+                        (* (rt/tensorslot-numel (cdr idx-r)) (hybtable-dim tb))))
+                (bad "update values must hold one dim-wide row per index"))
+               (t (let* ((idx (cdr idx-r))
+                         (n (rt/tensorslot-numel idx))
+                         (idx-ok (check-indices idx (hybtable-rows tb) 0 n (list))))
+                    (if (eq (car idx-ok) 'err)
+                      idx-ok
+                      (let* ((ec (extent-check tb))
+                             (tb2 (car ec))
+                             (ext-err (cdr ec)))
+                        (if (not (null ext-err))
+                          (progn (store-save! h store (hybtable-with-misses (poison-on-io tb2 ext-err) (fx+ (hybtable-misses tb2) n))) ext-err)
+                          (let ((staged (stage-values st (cdr val-r) (cdr back-r)
+                                                       (if (file-backed-p tb2) 0 (fx* (fx* (hybtable-rows tb2) (hybtable-dim tb2)) 4)))))
+                            (if (fx< (cdr staged) 0)
+                              (rt/err-val "ERR_OOM" "cannot stage aliased hybrid update values")
+                              (let ((done (apply-updates tb2 (cdr back-r)
+                                                         (cdr idx-ok) (car staged)
+                                                         (equal mode "add") 0 t)))
+                            (store-save! h store (hybresult-tb done))
+                            (if (fx> (cdr staged) 0) (rt/rt-host-free! st (exact-to-i64 (car staged))) (rt/ok-val 0))
+                            (if (not (null (hybresult-fail done)))
+                              (hybresult-fail done)
+                              (rt/ok-val n))))))))))))))))
+
+  ;; Evict every resident row, then hand back a clean, empty cache shape. A
+  ;; failed write-back stops with the rows already evicted gone and the
+  ;; failed row (and the rest) still resident, so a retry resumes honestly.
+  (def- evict-all ((tb HybTable) (backing i64) (rows (list i64)) (done i64) (checked bool)) -> HybResult !ffi
+    (if (null rows)
+      (hyb-ok (hybtable-with-next-slot
+                (hybtable-with-qlen (hybtable-with-back (hybtable-with-front
+                                                          (hybtable-with-free-slots tb (list)) (list)) (list)) 0)
+                0)
+              done)
+      (let ((r (evict-row tb backing (car rows) checked)))
+        (if (not (null (hybresult-fail r)))
+          r
+          (evict-all (hybresult-tb r) backing (cdr rows) (fx+ done 1) checked)))))
+
+  ;; HYBRID_TBE_EVICT: drop one row or the whole cache, writing dirty rows
+  ;; back either way. Evicting a row that isn't resident isn't an error.
+  (def- verb-evict ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (tr (table-arg store st args)))
+      (cond
+        ((eq (car tr) 'err) tr)
+        ((not (fx= (length args) 2)) (bad "HYBRID_TBE_EVICT expects id row|all"))
+        (t (let* ((tb (cdr tr))
+                  (back-r (backing-ptr st tb))
+                  (what (cdr (rt/arg-str args 1 "row"))))
+             (cond
+               ((eq (car back-r) 'err) back-r)
+               ((equal what "all")
+                (let ((done (evict-all tb (cdr back-r)
+                                       (map-keys (hybtable-entries tb)) 0 nil)))
+                  (store-save! h store (hybresult-tb done))
+                  (if (not (null (hybresult-fail done)))
+                    (hybresult-fail done)
+                    (rt/ok-val (hybresult-value done)))))
+               (t (let ((row-r (rt/arg-i64 args 1 "row")))
+                    (cond
+                      ((eq (car row-r) 'err) row-r)
+                      ((or (fx< (cdr row-r) 0) (fx>= (cdr row-r) (hybtable-rows tb)))
+                       (bad (cat "embedding row out of range: " what)))
+                      ((not (map-has (hybtable-entries tb) (cdr row-r))) (rt/ok-val 0))
+                      (t (let ((done (evict-row tb (cdr back-r) (cdr row-r) nil)))
+                           (store-save! h store (hybresult-tb done))
+                           (if (not (null (hybresult-fail done)))
+                             (hybresult-fail done)
+                             (rt/ok-val 1)))))))))))))
+
+  ;; HYBRID_TBE_FLUSH: push dirty rows to the backing store and stay warm.
+  (def- verb-flush ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (tr (table-arg store st args)))
+      (cond
+        ((eq (car tr) 'err) tr)
+        ((not (fx= (length args) 1)) (bad "HYBRID_TBE_FLUSH expects id"))
+        (t (let* ((tb (cdr tr))
+                  (back-r (backing-ptr st tb)))
+             (if (eq (car back-r) 'err)
+               back-r
+               (let ((done (flush-rows tb (cdr back-r) (map-keys (hybtable-entries tb)) 0 (list) nil)))
+                 (if (not (null (hybresult-fail done)))
+                   (progn
+                     (store-save! h store (hybresult-tb done))
+                     (hybresult-fail done))
+                   (progn
+                     (store-save! h store (hybtable-with-flushes (hybresult-tb done)
+                                                                 (fx+ (hybtable-flushes tb) 1)))
+                     (rt/ok-val (hybresult-value done)))))))))))
+
+  ;; Hits per access scaled by 10^9, rounded to nearest with ties to even,
+  ;; in exact integer arithmetic so the wire text never depends on a float
+  ;; printer. No accesses yet means a rate of exactly zero, as in C.
+  (def- hit-rate-scaled ((hits i64) (misses i64)) -> int
+    (let ((total (+ hits misses)))
+      (if (= total 0)
+        0
+        (let* ((num (* hits 1000000000))
+               (q (/ num total))
+               (r (mod num total)))
+          (if (or (> (* 2 r) total) (and (= (* 2 r) total) (= (mod q 2) 1)))
+            (+ q 1)
+            q)))))
+
+  ;; Pad a decimal fraction to the nine places %.9f would print.
+  (def- pad-rate ((text str)) -> str
+    (if (fx>= (len text) 9) text (pad-rate (cat "0" text))))
+
+  ;; The hit rate in the C payload's %.9f shape, 1.000000000 included.
+  (def- hit-rate-text ((hits i64) (misses i64)) -> str
+    (let ((q (hit-rate-scaled hits misses)))
+      (if (= q 1000000000) "1.000000000" (cat "0." (pad-rate (str q))))))
+
+  ;; Host bytes this table accounts for: its f32 backing tensor (zero for
+  ;; file tables, which hold only the row cache), the row cache, and an
+  ;; accumulator file's f32 per row when it holds one. A CPU table has no
+  ;; device memory, so hbm_bytes is honestly zero.
+  (def- host-bytes ((tb HybTable)) -> i64
+    (fx+ (fx+ (if (file-backed-p tb) 0 (fx* (fx* (hybtable-rows tb) (hybtable-dim tb)) 4)) (hybtable-cache-bytes tb))
+         (if (fx>= (hybtable-acc-fd tb) 0) (fx* (hybtable-rows tb) 4) 0)))
+
+  ;; HYBRID_TBE_STATS: the daemon's text payload first, field for field and
+  ;; in the C order -- hits, misses, hit_rate as %.9f, evictions,
+  ;; dirty_writebacks, hbm_bytes, host_bytes -- because the client parser
+  ;; reads exactly those key=value tokens. The CPU table's own geometry and
+  ;; residency follow in the same form, which the parser simply ignores.
+  (def- verb-stats ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((tr (table-arg (store-get h) st args)))
+      (cond
+        ((eq (car tr) 'err) tr)
+        ((not (fx= (length args) 1)) (bad "HYBRID_TBE_STATS expects id"))
+        (t (let ((tb (cdr tr)))
+             (rt/ok-val
+               (cat "hits=" (str (hybtable-hits tb))
+                    " misses=" (str (hybtable-misses tb))
+                    " hit_rate=" (hit-rate-text (hybtable-hits tb) (hybtable-misses tb))
+                    " evictions=" (str (hybtable-evictions tb))
+                    " dirty_writebacks=" (str (hybtable-writes tb))
+                    " hbm_bytes=0 host_bytes=" (str (host-bytes tb))
+                    " id=" (str (hybtable-id tb))
+                    " rows=" (str (hybtable-rows tb))
+                    " dim=" (str (hybtable-dim tb))
+                    " capacity=" (str (hybtable-cap tb))
+                    " cached=" (str (map-len (hybtable-entries tb)))
+                    " dirty=" (str (dirty-count (hybtable-entries tb)
+                                                (map-keys (hybtable-entries tb)) 0))
+                    " writes=" (str (hybtable-writes tb))
+                    " flushes=" (str (hybtable-flushes tb))
+                    " updates=" (str (hybtable-updates tb))
+                    " backing=" (str (hybtable-backing tb))
+                    " needs_sync=" (str (if (hybtable-needs-sync tb) 1 0))
+                    " sync_lost=" (str (if (hybtable-sync-lost tb) 1 0))
+                    " qlen=" (str (hybtable-qlen tb))
+                    " extent_checks=" (str (hybtable-extent-checks tb)))))))))
+
+  ;; Release one table's cache, descriptors, and owned backing tensor. The
+  ;; caller has already settled whether its dirty rows were written. Returns
+  ;; 0 only when every close succeeded and -1 when any close failed: a failed
+  ;; close still frees the cache and drops the backing tensor, but the caller
+  ;; hears about it. The two results are combined with a logical error check,
+  ;; never xor, because -1 xor -1 is 0 and would hide a double failure.
+  (def- close-table! ((st rt/RtState) (tb HybTable)) -> i64 !ffi
+    (let* ((w (progn
+                (ffi-free-buf (hybtable-cache-ptr tb) (hybtable-cache-bytes tb))
+                (close-fd! (hybtable-weights-fd tb))))
+           (a (close-fd! (hybtable-acc-fd tb))))
+      (if (hybtable-own tb) (rt/rt-tensor-free! st (hybtable-backing tb)) (rt/ok-val 0))
+      (if (or (fx< w 0) (fx< a 0)) -1 0)))
+
+  ;; HYBRID_TBE_DESTROY: flush unless told to discard, then close. A flush
+  ;; that can't write a dirty row back keeps the table (with its partial
+  ;; progress saved) and returns the error, so destroy never drops training
+  ;; updates and calls it a clean close; "discard" remains the explicit way
+  ;; out, including when a borrowed backing is already gone.
+  (def- verb-destroy ((h i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((store (store-get h))
+           (tr (table-arg store st args)))
+      (cond
+        ((eq (car tr) 'err) tr)
+        ((or (fx< (length args) 1) (fx> (length args) 2))
+         (bad "HYBRID_TBE_DESTROY expects id [flush|discard]"))
+        (t (let* ((tb (cdr tr))
+                  (mode (if (fx= (length args) 2) (cdr (rt/arg-str args 1 "mode")) "flush"))
+                  (back-r (backing-ptr st tb)))
+             (cond
+               ((not (or (equal mode "flush") (equal mode "discard")))
+                (bad (cat "HYBRID_TBE_DESTROY mode must be flush or discard: " mode)))
+               ((and (equal mode "flush") (eq (car back-r) 'err)) back-r)
+               (t (let ((done (if (equal mode "flush")
+                                (flush-rows tb (cdr back-r) (map-keys (hybtable-entries tb)) 0 (list) nil)
+                                (hyb-ok tb 0))))
+                    (if (not (null (hybresult-fail done)))
+                      (progn
+                        (store-save! h store (hybresult-tb done))
+                        (hybresult-fail done))
+                      (let ((rc (close-table! st tb)))
+                        (store-put! h (hybstore-with-tables store
+                                                            (map-del (hybstore-tables store)
+                                                                     (hybtable-id tb))))
+                        (if (fx= rc 0)
+                          (rt/ok-val 0)
+                          (rt/err-val "ERR_IO" "hybrid backing close failed"))))))))))))
+
+  ;; Flush and close one table at session end, matching C's ht_teardown /
+  ;; ht_release: even when the flush fails (or the backing is already gone
+  ;; with dirty rows owed), the cache and descriptors are still released
+  ;; (the result value is 1 so the store drops the table) and the error is
+  ;; reported. A clean table whose borrowed backing disappeared still closes,
+  ;; since nothing is owed to it.
+  (def- teardown-table! ((st rt/RtState) (tb HybTable)) -> HybResult !ffi
+    (let ((back-r (backing-ptr st tb)))
+      (cond
+        ((and (eq (car back-r) 'err)
+              (fx> (dirty-count (hybtable-entries tb) (map-keys (hybtable-entries tb)) 0) 0))
+         (progn
+           (close-table! st tb)
+           (make-hybresult tb back-r 1)))
+        ((eq (car back-r) 'err)
+         (progn (close-table! st tb) (hyb-ok tb 1)))
+        (t (let ((done (flush-rows tb (cdr back-r) (map-keys (hybtable-entries tb)) 0 (list) nil)))
+             (if (not (null (hybresult-fail done)))
+               (progn
+                 (close-table! st (hybresult-tb done))
+                 (make-hybresult (hybresult-tb done) (hybresult-fail done) 1))
+               (let ((rc (close-table! st (hybresult-tb done))))
+                 (if (fx= rc 0)
+                   (hyb-ok (hybresult-tb done) 1)
+                   (make-hybresult (hybresult-tb done)
+                                   (rt/err-val "ERR_IO" "hybrid backing close failed") 1)))))))))
+
+  ;; Close every table of one session among ids, attempting all of them even
+  ;; when one fails. Tables that closed leave the store; tables that didn't
+  ;; keep their saved partial progress, and the first error is what returns.
+  (def- teardown-ids! ((h i64) (st rt/RtState) (ids (list i64)) (first any) (closed i64)) -> (pair sym any) !ffi
+    (if (null ids)
+      (if (null first) (rt/ok-val closed) first)
+      (let ((store (store-get h)))
+        (if (not (map-has (hybstore-tables store) (car ids)))
+          (teardown-ids! h st (cdr ids) first closed)
+          (let ((tb (map-get (hybstore-tables store) (car ids))))
+            (if (not (= (hybtable-owner tb) (session-id st)))
+              (teardown-ids! h st (cdr ids) first closed)
+              (let ((done (teardown-table! st tb)))
+                (if (not (null (hybresult-fail done)))
+                  (if (fx= (hybresult-value done) 1)
+                    ;; Released even though its flush failed: drop it.
+                    (progn
+                      (store-put! h (hybstore-with-tables store
+                                                          (map-del (hybstore-tables store) (car ids))))
+                      (teardown-ids! h st (cdr ids)
+                                     (if (null first) (hybresult-fail done) first) (fx+ closed 1)))
+                    (progn
+                      (store-save! h store (hybresult-tb done))
+                      (teardown-ids! h st (cdr ids)
+                                     (if (null first) (hybresult-fail done) first) closed)))
+                  (progn
+                    (store-put! h (hybstore-with-tables store
+                                                        (map-del (hybstore-tables store) (car ids))))
+                    (teardown-ids! h st (cdr ids) first (fx+ closed 1)))))))))))
+
+  ;; Flush and close every hybrid table st owns, freeing each cache, closing
+  ;; its descriptors, and releasing the backing tensors the tables created.
+  ;; Call it before rt-state-destroy!. It takes the registration context and
+  ;; bypasses verb dispatch, which refuses every verb of a poisoned session,
+  ;; so session end can't leak open tables or strand their dirty rows.
+  (def hybrid-tbe-teardown! ((ctx int) (st rt/RtState)) -> (pair sym any) !ffi
+    (let ((h (exact-to-i64 ctx))) (teardown-ids! h st (map-keys (hybstore-tables (store-get h))) nil 0)))
+
+  ;; Register the seven hybrid-table verbs over one fresh table store and
+  ;; return (context . registry); hybrid-tbe-teardown! takes the context.
+  ;; State lives on the calling thread, which must also dispatch the verbs.
+  (def register-hybrid-tbe-context! ((reg rt/VerbRegistry)) -> (pair int rt/VerbRegistry) (!ffi !dyn)
+    (let ((h (ffi-handle-new (make-hybstore 1 (map)))))
+      (if (= h 0) (error "hybrid table store handle table is full") 0)
+      (cons h
+      (rt/verb-register!
+        (rt/verb-register!
+          (rt/verb-register!
+            (rt/verb-register!
+              (rt/verb-register!
+                (rt/verb-register!
+                  (rt/verb-register! reg "HYBRID_TBE_CREATE"
+                                     (lambda ((st rt/RtState) (args (list str))) (verb-create h st args)))
+                  "HYBRID_TBE_LOOKUP"
+                  (lambda ((st rt/RtState) (args (list str))) (verb-lookup h st args)))
+                "HYBRID_TBE_UPDATE"
+                (lambda ((st rt/RtState) (args (list str))) (verb-update h st args)))
+              "HYBRID_TBE_EVICT"
+              (lambda ((st rt/RtState) (args (list str))) (verb-evict h st args)))
+            "HYBRID_TBE_FLUSH"
+            (lambda ((st rt/RtState) (args (list str))) (verb-flush h st args)))
+          "HYBRID_TBE_STATS"
+          (lambda ((st rt/RtState) (args (list str))) (verb-stats h st args)))
+        "HYBRID_TBE_DESTROY"
+        (lambda ((st rt/RtState) (args (list str))) (verb-destroy h st args))))))
+
+  ;; Register the verbs for callers that close tables through the verbs alone.
+  (def register-hybrid-tbe-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (cdr (register-hybrid-tbe-context! reg))))
