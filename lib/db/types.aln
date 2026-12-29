@@ -139,7 +139,7 @@
 
   ;; True when IEEE-754 double r is finite (neither NaN nor +/-Inf).
   (def db-f64-finite-p ((r f64)) -> bool
-    (and (f64= r r) (f64= (f64- r r) 0.0)))
+    (f64= (f64- r r) 0.0))
 
   ;; Overflow-checked 61-bit signed addition failing closed with DbErrRange.
   (def db-i64-add ((a i64) (b i64)) -> (res/Result i64 DbErr)

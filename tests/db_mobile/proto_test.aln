@@ -352,8 +352,35 @@
          (fx= (p/mv-heap-charge (p/MvNull) 10) 11)
          (fx= (p/mv-heap-charge (p/MvNull) 64) 64))))
 
+
+;; Build a buffer of k repetitions of chunk (exact single-buffer fill, tail-recursive).
+(def- repeat-chunk-loop ((chunk str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (repeat-chunk-loop chunk (fx- k 1) (strbuf-push-str! sb chunk))))
+
+;; Build one fixed 250k-chunk (2 MiB) tail, reused for both scaling sizes so the test heap
+;; stays bounded.
+(def- fixed-tail () -> str
+  (repeat-chunk-loop "aaaaaaaa" 250000 (strbuf-new (fx* 250000 8))))
+
+;; Validate interior slice raw[0..slen) k times via sl/dbm-utf8-range-p (tail-recursive).
+(def- scan-utf8-prefix-slice ((raw str) (slen i64) (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((sl/dbm-utf8-range-p raw 0 slen) (scan-utf8-prefix-slice raw slen
+       (fx- k 1))) (t nil)))
+
+;; Group 16: deterministic linear-time guard for the ASCII pre-scan bound. Many validations of short
+;; ASCII slices (20-byte prefix, span over 16) inside one long ASCII message must stay linear in the
+;; number of validations: each ascii-stop call is bounded to one field length, so 4x the validations
+;; (5M to 20M) on one fixed 2 MiB tail both validate quickly. Without the bound each of the 20M
+;; validations scans the whole tail (40 TB) and times out; the test itself asserts only correctness
+;; on two 4x-apart sizes, with no wall-clock threshold.
+(def- g-ascii-scaling () -> bool
+  (let* ((chunk "abcdefghijklmnopqrst") (slen (len chunk)) (tmp (cat chunk (fixed-tail))))
+    (and (scan-utf8-prefix-slice tmp slen 5000000)
+         (scan-utf8-prefix-slice tmp slen 20000000))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size g-response-size g-bits
                     g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation g-smallest-and-u60
-                    g-mutation-gaps) 1))
+                    g-mutation-gaps g-ascii-scaling) 1))
