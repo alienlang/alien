@@ -1,0 +1,56 @@
+;;; H1 engine test helpers: overload.
+
+(module h1_engine_mods.overload
+  (import web.h1 :as h1)
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (import h1_engine_mods.common :only (Handler chk cr-mk fold-i mk-conn mk-opts ovl-handler pvec-tab rep room-writer status-p))
+  (import h1_engine_mods.fields :only (c@ cr@ sr@))
+  (import h1_engine_mods.steps :only (oracle-wire step-w))
+  (import h1_engine_mods.tables :only (chk-all chk-one dotimes-i fold-n map-macro))
+  (export ovl-req test-pipelined-overload-never-cuts)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; Overload, parking, abort, unsafe-share, concurrent uploads, shares & HEAD
+  ;; ---------------------------------------------------------------------------
+
+  (def ovl-req ((c i64) (k i64)) -> str (h1-req :get (cat "/c" (str c) "/r" (str k)) "h"))
+
+  ;; Simulated pipelined connection: engine state, unacked TX ring bytes, next req index, sent wire bytes, closed flag.
+  (struct OvlConn (conn h1/H1Conn) (unacked i64) (next i64) (out str) (closed bool))
+
+  ;; Round-robin over 100 simulated connections on 4 KiB TX rings; a third acknowledge their ring each round.
+  (def- ovl-rounds ((cs (pvec OvlConn)) (c i64) (r i64) (rounds i64) (depth i64) (cr h1/H1Credit) (peak i64)
+                    (opts h1/H1Opts) (h Handler)) -> (tuple (pvec OvlConn) h1/H1Credit i64) !try
+    (cond
+      ((fx>= r rounds) (vec cs cr peak))
+      ((fx>= c (pvec-len cs)) (ovl-rounds cs 0 (fx+ r 1) rounds depth cr peak opts h))
+      (t (let* ((oc (pvec-ref cs c)) (k (ovlconn-next oc))
+                (un (if (and (fx> r 3) (fx= (fxmod (fx+ c r) 3) 0)) 0 (ovlconn-unacked oc)))
+                (pend (fx> (c@ :pend (ovlconn-conn oc)) 0)))
+           (if (or (ovlconn-closed oc) (and (fx>= k depth) (not pend)))
+             (ovl-rounds cs (fx+ c 1) r rounds depth cr peak opts h)
+             (let* ((rq (if pend "" (ovl-req c k)))
+                    (sr (step-w (ovlconn-conn oc) cr opts rq (fx+ 2000000 (fx* r 1000)) h (room-writer (fx- 4096 un))))
+                    (tx (sr@ :out sr)) (cr1 (sr@ :cr sr)) (u (cr@ :used cr1))
+                    (oc1 (make-ovlconn (sr@ :conn sr) (fx+ un (len tx))
+                           (if (fx> (sr@ :n sr) 0) (fx+ k 1) k) (cat (ovlconn-out oc) tx) (sr@ :closed sr))))
+               (chk "overload credit stays inside the budget" (fx<= u (cr@ :budget cr1)))
+               (ovl-rounds (pvec-set cs c oc1) (fx+ c 1) r rounds depth cr1 (if (fx> u peak) u peak) opts h)))))))
+
+  ;; 8. Pipelined overload: 100 connections pipeline 4 responses each through 4 KiB TX rings; no response may be cut.
+  (def test-pipelined-overload-never-cuts () -> bool !try
+    (let* ((opts (mk-opts 4096 8192 t)) (h (ovl-handler (rep "0123456789" 299)))
+           (cs0 (pvec-tab 0 100 (pvec-empty)
+                  (lambda ((c i64)) -> OvlConn (make-ovlconn (mk-conn c (fx+ c 1) "10.0.1.60" opts) 0 0 "" nil))))
+           (res (ovl-rounds cs0 0 0 200 4 (cr-mk 262144 0 0 0 0) 0 opts h))
+           (cs (at res 0)))
+      (chk (cat "overload saturated queued TX (peak " (str (at res 2)) ")") (fx> (at res 2) 180000))
+      (dotimes-i c (pvec-len cs)
+        (let ((oc (pvec-ref cs c))
+              (want (fold-n k 4 (acc str "") (cat acc (oracle-wire (ovl-req c k) t h)))))
+          (chk-all
+            ((cat "overload conn " (str c) " never closed (sent " (str (len (ovlconn-out oc))) " B)")
+              (not (ovlconn-closed oc)))
+            (:eq (cat "overload conn " (str c) " delivered every response intact") (ovlconn-out oc) want))))))
+)

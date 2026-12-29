@@ -1,0 +1,45 @@
+;;; H1 engine test helpers: fields.
+
+(module h1_engine_mods.fields
+  (import web.h1 :as h1)
+  (export sr@ cr@ c@)
+
+
+  ;; Fail-closed, single-evaluation field accessors for H1StepRes, H1Credit, and H1Conn.
+  (defmacro sr@ (tag sr)
+    (cond
+      ((eq tag ':conn) `(h1/h1stepres-conn ,sr)) ((eq tag ':cr) `(h1/h1stepres-credit ,sr))
+      ((eq tag ':out) `(h1/h1stepres-tx-out ,sr)) ((eq tag ':n) `(h1/h1stepres-consumed ,sr))
+      ((eq tag ':closed) `(h1/h1stepres-closed ,sr)) ((eq tag ':wtx) `(h1/h1stepres-want-tx ,sr))
+      ((eq tag ':wcr) `(h1/h1stepres-want-credit ,sr)) ((eq tag ':freed) `(h1/h1stepres-freed-credit ,sr))
+      ((eq tag ':calls) `(h1/h1stepres-handler-calls ,sr))
+      ((eq tag ':used) `(h1/h1credit-used-bytes (h1/h1stepres-credit ,sr)))
+      ((eq tag ':tx) `(h1/h1credit-tx-bytes (h1/h1stepres-credit ,sr)))
+      ((eq tag ':ctrl) `(h1/h1credit-ctrl-used (h1/h1stepres-credit ,sr)))
+      ((eq tag ':phase) `(h1/h1conn-phase (h1/h1stepres-conn ,sr)))
+      ((eq tag ':held) `(h1/h1conn-held-credit (h1/h1stepres-conn ,sr)))
+      ((eq tag ':cache) `(h1/h1conn-cache-bytes (h1/h1stepres-conn ,sr)))
+      ((eq tag ':pend) `(h1/h1conn-tx-pending-bytes (h1/h1stepres-conn ,sr)))
+      ((eq tag ':parked) `(h1/h1conn-parked-p (h1/h1stepres-conn ,sr)))
+      ((eq tag ':admitted) `(h1/h1conn-admitted (h1/h1stepres-conn ,sr)))
+      (t (error "sr@: unknown field"))))
+
+  (defmacro cr@ (tag cr)
+    (cond
+      ((eq tag ':used) `(h1/h1credit-used-bytes ,cr)) ((eq tag ':tx) `(h1/h1credit-tx-bytes ,cr))
+      ((eq tag ':ctrl) `(h1/h1credit-ctrl-used ,cr)) ((eq tag ':budget) `(h1/h1credit-budget-bytes ,cr))
+      ((eq tag ':avail) `(h1/h1credit-avail-bytes ,cr)) ((eq tag ':body) `(h1/h1credit-body-bytes ,cr))
+      ((eq tag ':solo) `(h1/h1credit-solo ,cr))
+      (t (error "cr@: unknown field"))))
+
+  (defmacro c@ (tag c)
+    (cond
+      ((eq tag ':phase) `(h1/h1conn-phase ,c)) ((eq tag ':held) `(h1/h1conn-held-credit ,c))
+      ((eq tag ':cache) `(h1/h1conn-cache-bytes ,c)) ((eq tag ':pend) `(h1/h1conn-tx-pending-bytes ,c))
+      ((eq tag ':handled) `(h1/h1conn-handled ,c)) ((eq tag ':ctrl) `(h1/h1conn-ctrl-credit ,c))
+      ((eq tag ':bp) `(h1/h1conn-backpressured ,c)) ((eq tag ':dl) `(h1/h1conn-deadline-ns ,c))
+      ((eq tag ':admitted) `(h1/h1conn-admitted ,c)) ((eq tag ':parked) `(h1/h1conn-parked-p ,c))
+      ((eq tag ':closed) `(h1/h1conn-closed-p ,c)) ((eq tag ':aborted) `(h1/h1conn-aborted-p ,c))
+      ((eq tag ':rx) `(h1/h1conn-rx ,c))
+      (t (error "c@: unknown field"))))
+)

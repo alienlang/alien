@@ -1,0 +1,68 @@
+;;; H1 engine test helpers: multiple values.
+
+(module h1_engine_mods.multiple_values
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.fields :only (c@ cr@ sr@))
+  (import h1_engine_mods.common :only (Handler Writer capped-writer chk fold-xs full-writer mk-conn status-p u-path))
+  (import h1_engine_mods.steps :only (step-w))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export test-step-mv-parity)
+
+
+  ;; Packed web-h1-conn-step-mv flags of a step result (bit 0 want-tx, 1 want-credit, 2 closed, 3 freed-credit).
+  (def- mv-flags ((sr h1/H1StepRes)) -> i64
+    (fxor (fxor (if (sr@ :wtx sr) 1 0) (if (sr@ :wcr sr) 2 0))
+          (fxor (if (sr@ :closed sr) 4 0) (if (sr@ :freed sr) 8 0))))
+
+  ;; Step one request list through web-h1-conn-step and web-h1-conn-step-mv in lockstep on fresh twin connections.
+  (def- mv-run ((label str) (slot i64) (ip str) (opts h1/H1Opts) (reqs (list str)) (env wt/ReqEnv)
+                (handler Handler) (wfn Writer)) -> bool !try
+    (let ((init (vec (mk-conn slot slot ip opts) (h1/default-h1-credit)
+                     (mk-conn slot slot ip opts) (h1/default-h1-credit) 0)))
+      (fold-xs reqs init
+        (lambda ((wire str) (st (tuple h1/H1Conn h1/H1Credit h1/H1Conn h1/H1Credit i64)))
+          -> (tuple h1/H1Conn h1/H1Credit h1/H1Conn h1/H1Credit i64)
+          (let ((sr (step-w (at st 0) (at st 1) opts wire 2000000 handler wfn)))
+            (mv-let (cb1 crb1 consumed fl hcalls)
+                    (h1/web-h1-conn-step-mv (at st 2) (at st 3) opts wire 0 (len wire) nil 2000000 env handler wfn)
+              (let ((ca1 (sr@ :conn sr)) (cra1 (sr@ :cr sr)) (lb (cat label " step " (str (at st 4)))))
+                (chk-all
+                  (:= (cat lb " consumed") consumed (sr@ :n sr))
+                  (:= (cat lb " flags") fl (mv-flags sr))
+                  (:= (cat lb " handler calls") hcalls (sr@ :calls sr))
+                  ((cat lb " credit")
+                    (fx= (cr@ :used crb1) (cr@ :used cra1)) (fx= (cr@ :tx crb1) (cr@ :tx cra1))
+                    (fx= (cr@ :tx crb1) (if (fx> (c@ :pend cb1) 0) (fx- (c@ :held cb1) (fx+ 1024 (c@ :cache cb1))) 0))
+                    (fx= (cr@ :ctrl crb1) (cr@ :ctrl cra1)))
+                  ((cat lb " conn state")
+                    (fx= (c@ :phase cb1) (c@ :phase ca1)) (fx= (c@ :handled cb1) (c@ :handled ca1))
+                    (fx= (c@ :held cb1) (c@ :held ca1)) (fx= (c@ :cache cb1) (c@ :cache ca1))
+                    (fx= (c@ :pend cb1) (c@ :pend ca1)) (eq (c@ :bp cb1) (c@ :bp ca1))
+                    (fx= (c@ :dl cb1) (c@ :dl ca1))))
+                (vec ca1 cra1 cb1 crb1 (fx+ (at st 4) 1))))))))
+    t)
+
+  ;; 11. web-h1-conn-step-mv parity with web-h1-conn-step plus web-h1-env-at reuse.
+  (def test-step-mv-parity ((handler Handler)) -> bool !try
+    (let* ((opts (h1/default-h1-opts)) (env0 (h1/web-h1-env-at nil 2000000 1700000000))
+           (env1 (h1/web-h1-env-at env0 2400000 1700000000)) (env2 (h1/web-h1-env-at env0 3000000 1700000000))
+           (w1a (h1-req :get (u-path "42/posts/hello?fmt=compact") "m.local" :ka))
+           (w1b (h1-req :get (u-path "7/posts/x") "m.local" :ka))
+           (w8 (h1-req :get "/kv/42" "m.local" :ka)) (w4 (h1-req :get "/table/3" "m.local" :ka))
+           (hd (h1-req :head "/table/3" "m.local" :ka)) (hnt (h1-req :get "/hints" "m.local" :ka))
+           (crash (h1-req :get "/crash" "m.local" :ka)) (cls (h1-req :get "/kv/9" "m.local" :close))
+           (opts2 (h1/make-h1opts 3 5000 30000 30000 65536 262144 262144 t nil)))
+      (chk-all
+        ("env-at reuses same ms" (eq env1 env0) (not (eq env2 env0))
+          (fx= (wt/reqenv-now-ms env2) 3) (fx= (wt/reqenv-now-unix env0) 1700000000))
+        ("parse-h1-at negative off empty terminates Err" (res/err-p (h1/parse-h1-at "" -2 0 nil nil)))
+        ("parse-h1-at negative off valid-buf terminates Err" (res/err-p (h1/parse-h1-at w8 -2 30 nil nil))))
+      (mv-run "full" 40 "10.0.1.40" opts
+        (list w1a w1a w1b w8 w8 w1a (cat w8 w1b w8) w4 w1a hd hnt w8 crash) env0 handler (full-writer))
+      (mv-run "closing" 41 "10.0.1.41" opts (list w8 w1a cls) env0 handler (full-writer))
+      (mv-run "partial" 42 "10.0.1.42" opts (list w8 w8 w4 "" "" "" w1a "" w8) env0 handler (capped-writer 97))
+      (mv-run "max-ka" 43 "10.0.1.43" opts2 (list w8 w1a w8 w8) env0 handler (full-writer))))
+)

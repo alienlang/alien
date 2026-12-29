@@ -1,0 +1,71 @@
+;;; H1 engine test helpers: errors.
+
+(module h1_engine_mods.errors
+  (import web.h1 :as h1)
+  (import h1_engine_mods.common :only (Handler chk closed-status-p full-writer mk-conn rep status-p test-opts))
+  (import h1_engine_mods.steps :only (oracle-wire release-sr step-f step-fsr step-seq timeout-sr))
+  (import h1_engine_mods.fields :only (cr@ sr@))
+  (import h1_engine_mods.tables :only (chk-all chk-one do-rows-tail do-rows-tail-go map-macro))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export test-errors-timeouts-containment)
+
+
+  ;; Assert a single wire request produces a response starting with prefix and closes with 0 credit.
+  (def- expect-status-close ((label str) (wire str) (opts h1/H1Opts) (want-prefix str) (handler Handler)) -> bool !try
+    (let ((sr (step-f (mk-conn 10 10 "10.0.1.9" opts) (h1/default-h1-credit) opts wire 2000000 handler)))
+      (chk-all
+        (:st (cat label " status") sr want-prefix)
+        ((cat label " closed") (sr@ :closed sr))
+        ((cat label " credit 0") (fx= (sr@ :used sr) 0) (fx= (sr@ :ctrl sr) 0)))))
+
+  ;; 3. Error & containment suite: 400/404/405/411/413/417/431/408/500, short-body EOF, idle EOF, max-resp-bytes.
+  (def test-errors-timeouts-containment ((handler Handler)) -> bool !try
+    (let* ((opts (h1/make-h1opts 100 5000 30000 30000 2048 1024 4096 t t))
+           (of (test-opts)) (wf (full-writer))
+           (eof-step (lambda ((sl i64) (ip str) (cr h1/H1Credit) (w str)) -> h1/H1StepRes
+                       (h1/web-h1-conn-step (mk-conn sl sl ip of) cr of w 0 (len w) t 2000000 0 handler wf)))
+           (to-step (lambda ((sl i64) (ip str) (cr h1/H1Credit) (w str) (t-exp i64)) -> h1/H1StepRes
+                      (timeout-sr (step-f (mk-conn sl sl ip of) cr of w 2000000 handler) of t-exp wf))))
+      (do-rows-tail expect-status-close 4 handler
+        ("400 missing host" (h1-req :get "/kv/1" :none) of "HTTP/1.1 400 ")
+        ("405 TRACE" (h1-req :trace "/kv/1" "a") of "HTTP/1.1 405 ")
+        ("411 chunked" (h1-req :post "/echo" "a" (:hdr "Transfer-Encoding: chunked")) of "HTTP/1.1 411 ")
+        ("413 body too large" (h1-req :post "/echo" "a" (:cl 2048)) opts "HTTP/1.1 413 ")
+        ("414 req line too long" (h1-req :get (cat "/" (rep "a" 8200)) "a") of "HTTP/1.1 414 ")
+        ("505 bad version" "GET /kv/1 HTTP/2.0\r\nHost: a\r\n\r\n" of "HTTP/1.1 505 ")
+        ("417 bad expect" (h1-req :post "/echo" "a" (:expect "bogus") (:cl 1)) of "HTTP/1.1 417 ")
+        ("431 max hdr bytes" (h1-req :get "/kv/1" "a" (:hdr (cat "X-Pad: " (rep "z" 2100)))) opts "HTTP/1.1 431 ")
+        ("431 101 headers" (h1-req :get "/kv/1" "a" (:raw (rep "a:b\r\n" 100))) of "HTTP/1.1 431 ")
+        ("500 handler panic" (h1-req :get "/crash" "a") of "HTTP/1.1 500 ")
+        ("500 html cell panic" (h1-req :get "/html-crash" "a") of "HTTP/1.1 500 ")
+        ("500 max-resp-bytes" (h1-req :get "/big" "a") opts "HTTP/1.1 500 "))
+      ;; 404/405 routed responses, EOF handling, header/body/idle timeouts, complete-body 100-continue, zero-capture mode.
+      (let* ((r404 (h1-req :get "/no-such-route" "a")) (r405 (h1-req :post "/kv/1" "a" :close))
+             (sr404 (step-f (mk-conn 11 11 "10.0.1.10" of) (h1/default-h1-credit) of r404 2000000 handler))
+             (sr405 (step-fsr sr404 of r405 3000000 handler))
+             (srsb (eof-step 12 "10.0.1.11" (sr@ :cr sr405) (h1-req :post "/echo" "a" (:cl 10) (:body "abc"))))
+             (srie (eof-step 13 "10.0.1.12" (sr@ :cr srsb) ""))
+             (sr408 (to-step 14 "10.0.1.13" (sr@ :cr srie) "GET /kv/1 " 9000000000))
+             (srb408 (to-step 15 "10.0.1.14" (sr@ :cr sr408)
+                       (h1-req :post "/echo" "a" (:cl 10) (:body "ab")) 40000000000))
+             (ridl (h1-req :get "/kv/1" "a"))
+             (srid (to-step 16 "10.0.1.15" (sr@ :cr srb408) ridl 40000000000))
+             (r100f (h1-req :post "/echo" "a" (:expect "100-continue") (:cl 3) :close (:body "xyz")))
+             (sr100f (step-f (mk-conn 17 17 "10.0.1.16" of) (sr@ :cr srid) of r100f 2000000 handler))
+             (dopts (h1/default-h1-opts))
+             (srd2 (step-seq (mk-conn 18 18 "10.0.1.17" dopts) (sr@ :cr sr100f) dopts
+                     (list ridl ridl) 2000000 1000000 handler)))
+        (chk-all
+          (:eq "404 routed parity" (sr@ :out sr404) (oracle-wire r404 t handler))
+          (:eq "405 routed parity" (sr@ :out sr405) (oracle-wire r405 t handler))
+          ("short-body EOF -> 400 + close" (closed-status-p srsb "HTTP/1.1 400 "))
+          ("idle EOF silent close" (equal (sr@ :out srie) "") (sr@ :closed srie))
+          ("header timeout -> 408 + close" (closed-status-p sr408 "HTTP/1.1 408 "))
+          ("body timeout -> 408 + close" (closed-status-p srb408 "HTTP/1.1 408 "))
+          ("idle keep-alive timeout -> silent close"
+            (equal (sr@ :out srid) "") (sr@ :closed srid) (fx= (sr@ :used srid) 0))
+          ("100-continue with complete body skips 100"
+            (equal (sr@ :out sr100f) (oracle-wire r100f t handler)) (sr@ :closed sr100f))
+          ("zero-capture default opts fast path"
+            (equal (sr@ :out srd2) "") (fx= (sr@ :calls srd2) 1) (fx= (cr@ :used (release-sr srd2)) 0))))))
+)

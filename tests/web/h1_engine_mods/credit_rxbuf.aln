@@ -1,0 +1,135 @@
+;;; H1 engine test helpers: credit rxbuf.
+
+(module h1_engine_mods.credit_rxbuf
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.fields :only (c@ cr@ sr@))
+  (import h1_engine_mods.steps :only (drain-sr release-sr step-f step-seq))
+  (import h1_engine_mods.tables :only (chk-all chk-one fold-n map-macro))
+  (import h1_engine_mods.common :only (Handler capped-writer chk cr-mk fixed-handler fold-i fold-xs mk-conn mk-opts rep status-p test-opts))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (import h1_engine_mods.router :only (w4-doc))
+  (export test-credit-stress-768 test-mru-hs-credit-and-linear-rxbuf)
+
+
+  ;; Timeout the first `want` backpressured slots and verify 503 delivered from the 64 KiB control reserve.
+  (def- stress-timeout-503-loop ((slots (pvec h1/H1Conn)) (i i64) (n i64) (want i64) (done i64)
+                                 (cr h1/H1Credit) (opts h1/H1Opts)) -> (tuple (pvec h1/H1Conn) h1/H1Credit i64) !try
+    (if (or (fx>= i n) (fx>= done want)) (vec slots cr done)
+      (let ((c (pvec-ref slots i)))
+        (if (not (c@ :bp c)) (stress-timeout-503-loop slots (fx+ i 1) n want done cr opts)
+          (let* ((w30 (capped-writer 30))
+                 (sr (h1/web-h1-conn-check-timeouts c cr opts 9000000000 w30))
+                 (_ctrl (chk "503 uses ctrl reserve" (fx> (sr@ :ctrl sr) 0)))
+                 (dr (drain-sr sr opts 9000000000 (fixed-handler "unused") w30)))
+            (chk-all
+              ("503 delivered from ctrl reserve" (string-eq-at (at dr 3) 0 "HTTP/1.1 503 "))
+              ("503 slot closed" (c@ :closed (at dr 1))))
+            (stress-timeout-503-loop (pvec-set slots i (at dr 1)) (fx+ i 1) n want (fx+ done 1) (at dr 2) opts))))))
+
+  ;; 5. Unified 2 MiB heap-footprint credit stress: 768 simultaneous slots each sending 100 minimal headers
+  ;;    (Host + CL:1 + Expect:100-continue + 97 a:b) stalled, proving backpressure, 503/100 Continue via 64 KiB
+  ;;    control reserve, and exact 0 credit after idempotent RST/teardown.
+  (def test-credit-stress-768 ((handler Handler)) -> bool !try
+    (let* ((opts (test-opts))
+           (req100 (h1-req :post "/echo" "h" (:cl 1) (:expect "100-continue") (:raw (rep "a:b\r\n" 97))))
+           (res1 (fold-n i 768 (st (tuple (pvec h1/H1Conn) h1/H1Credit i64 i64 i64)
+                                   (vec (pvec-empty) (h1/default-h1-credit) 0 0 0))
+                   (let* ((c0 (h1/web-h1-conn-new (fx/ i 256) (fxand i 255) (fx+ i 1) "10.0.1.50" 1000000 opts))
+                          (sr (step-f c0 (at st 1) opts req100 2000000 handler)) (cr1 (sr@ :cr sr)))
+                     (chk "credit never exceeds 2 MiB budget" (fx<= (cr@ :used cr1) (cr@ :budget cr1)))
+                     (vec (pvec-push (at st 0) (sr@ :conn sr)) cr1
+                          (if (fx= (sr@ :phase sr) (h1/H1-PHASE-BODY)) (fx+ (at st 2) 1) (at st 2))
+                          (if (sr@ :wcr sr) (fx+ (at st 3) 1) (at st 3))
+                          (fx+ (at st 4) (len (sr@ :out sr)))))))
+           (adm (at res1 2)) (bp (at res1 3))
+           (res503 (stress-timeout-503-loop (at res1 0) 0 768 20 0 (at res1 1) opts))
+           (slots2 (at res503 0))
+           (cr-end (fold-n i 768 (cr h1/H1Credit (at res503 1))
+                     (let* ((p1 (h1/web-h1-conn-release-credit (pvec-ref slots2 i) cr))
+                            (p2 (h1/web-h1-conn-release-credit (car p1) (cdr p1))))
+                       (chk "release idempotent" (fx= (cr@ :used (cdr p1)) (cr@ :used (cdr p2))))
+                       (cdr p2)))))
+      (chk-all
+        ((cat "admitted ~140 slots (got " (str adm) ")") (fx>= adm 100) (fx<= adm 200))
+        ((cat "backpressured >550 slots (got " (str bp) ")") (fx> bp 550))
+        (:= "admitted + bp == 768" (fx+ adm bp) 768)
+        (:= "100 Continue delivered for every admitted slot" (at res1 4) (fx* adm 25))
+        (:= "20 backpressured slots got 503" (at res503 2) 20)
+        (:= "credit used exact 0 after teardown" (cr@ :used cr-end) 0)
+        (:= "ctrl reserve used exact 0 after teardown" (cr@ :ctrl cr-end) 0))))
+
+  ;; 7. Keep-alive MRU invalidation (R3-HIGH-1), HdrCache.hs footprint (Sol M1), O(1) H1RxBuf & 1 MiB node bound.
+  (def test-mru-hs-credit-and-linear-rxbuf () -> bool !try
+    (let* ((opts (test-opts))
+           (hs-json '(("content-type" . "application/json; charset=utf-8")))
+           (hs-txt '(("content-type" . "text/plain; charset=utf-8")))
+           (hs-html '(("content-type" . "text/html; charset=utf-8")))
+           (big200 (rep "y" 200))
+           (mru-h (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                    (let ((p (wt/webreq-path req)))
+                      (cond
+                        ((equal p "/r1") (wt/make-webresp 200 hs-json nil (wt/RespBytes "0123456789") nil))
+                        ((equal p "/r2") (wt/make-webresp 404 hs-txt nil (wt/RespBytes big200) nil))
+                        ((equal p "/r3") (wt/make-webresp 404 hs-txt nil (wt/RespBytes "not found!") nil))
+                        ((equal p "/h1") (wt/make-webresp 200 hs-html nil (wt/RespHtml (w4-doc 1)) nil))
+                        (t (wt/make-webresp 200 hs-html nil (wt/RespBytes "0123456789") t))))))
+           (q1 (h1-req :get "/r1" "h")) (q2 (h1-req :get "/r2" "h")) (q3 (h1-req :get "/r3" "h"))
+           (s3 (step-seq (mk-conn 40 400 "10.0.1.50" opts) (h1/default-h1-credit) opts (list q1 q2 q3) 1000000 10 mru-h))
+           (s6 (step-seq (sr@ :conn s3) (sr@ :cr s3) opts
+                 (list q1 (h1-req :get "/h1" "h") (h1-req :get "/h2" "h")) 1000030 10 mru-h))
+           (w3 (sr@ :out s3)) (w6 (sr@ :out s6)) (cr1 (release-sr s6))
+           ;; Retained HdrCache.hs footprint oracle: 12 x 8,192 B ignored transport-owned headers MUST be charged.
+           (v8k (rep "v" 8192))
+           (big-hs (cons (cons "content-type" "text/plain; charset=utf-8")
+                     (fold-n i 12 (acc (list (pair str str)) nil)
+                       (cons (cons (if (fx= (fxand i 1) 0) "connection" "transfer-encoding")
+                                   (sub (cat (str i) v8k) 0 8192)) acc))))
+           (big-h (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                    (wt/make-webresp 200 big-hs nil (wt/RespBytes "ok") nil)))
+           (bc0 (mk-conn 41 401 "10.0.1.50" opts))
+           (bs1 (step-f bc0 cr1 opts q1 1000000 big-h)) (cr2 (release-sr bs1))
+           ;; Over-budget giant header list MUST be dropped cleanly without exceeding tight 8 KiB budget.
+           (ts1 (step-f (mk-conn 42 402 "10.0.1.50" opts) (cr-mk 8192 0 0 0 0) opts q1 1000000 big-h))
+           ;; Full 262,143 x 1-byte trickle O(N) copy-volume + depth + FIFO order proof on H1RxBuf.
+           (rb0 (h1/h1rxstate-body-buf (c@ :rx bc0)))
+           (rb1 (fold-n i 262143 (rb h1/H1RxBuf rb0)
+                  (h1/h1rxbuf-push rb (at #("A" "B" "C" "D") (fxand i 3)))))
+           (flat1 (h1/h1rxbuf-flatten rb1))
+           ;; Mixed-size FIFO byte-order check (1B, 63B, 64B, 4096B, 1B, 500B, 4096B, 17B).
+           (m4 (rep "c" 4096))
+           (mparts (list "X" (rep "a" 63) (rep "b" 64) m4 "Y" (rep "d" 500) (rep "e" 4096) "0123456789abcdefZ"))
+           (rm (fold-xs mparts rb0 (lambda ((p str) (rb h1/H1RxBuf)) -> h1/H1RxBuf (h1/h1rxbuf-push rb p))))
+           (want-m (bytes-concat mparts))
+           ;; Structural node/copy count for 4096 alternating 1B/4096B pairs (8,192 tier-2 nodes, 0 copies).
+           (rb-alt (fold-n _i 4096 (rb h1/H1RxBuf rb0) (h1/h1rxbuf-push (h1/h1rxbuf-push rb "z") m4)))
+           ;; Non-default max-body-bytes > 256 KiB (1 MiB) reserves full 2*ceil(cl/4096)+126 = 638 nodes (Opus R4-L-2).
+           (opts-1m (mk-opts 1048576 262144 t))
+           (p-1m (h1-req :post "/kv/1" "bench.local" (:cl 1048576)))
+           (s-1m (step-f (mk-conn 13 130 "10.0.1.13" opts-1m) (cr-mk 4194304 0 0 0 0) opts-1m p-1m 1000000 mru-h))
+           (min-1m (fx+ (fx+ 1024 (fx* 2 (fx+ (len p-1m) 1048576))) (fx* 638 64))))
+      (chk-all
+        ("MRU invalidated across 200/json -> 404/text >=128B -> 404/text 10B (status)"
+          (string-eq-at w3 0 "HTTP/1.1 404 Not Found\r\n"))
+        ("MRU invalidated across 200/json -> 404/text (content-type + body)"
+          (fx>= (string-find w3 "content-type: text/plain; charset=utf-8\r\n" 0) 0)
+          (fx< (string-find w3 "application/json" 0) 0) (fx>= (string-find w3 "\r\n\r\nnot found!" 0) 0))
+        ("MRU invalidated across 200/json -> RespHtml -> 200/html 10B"
+          (string-eq-at w6 0 "HTTP/1.1 200 OK\r\n")
+          (fx>= (string-find w6 "content-type: text/html; charset=utf-8\r\n" 0) 0)
+          (fx< (string-find w6 "application/json" 0) 0))
+        ("12x8KiB ignored response headers charged >= 98,304 B in cache-bytes"
+          (fx>= (sr@ :cache bs1) 98304) (fx= (sr@ :held bs1) (sr@ :used bs1)))
+        (:= "12x8KiB header teardown releases credit to 0" (cr@ :used cr2) 0)
+        ("over-budget 12x8KiB hs dropped without budget overrun" (fx<= (sr@ :used ts1) 8192) (fx< (sr@ :cache ts1) 8192))
+        ("262,143 x 1B trickle: depth <= 190 and copies <= 2*N (strictly O(N))"
+          (fx<= (h1/h1rxbuf-nodes rb1) 190) (fx<= (h1/h1rxbuf-copies rb1) (fx* 2 262143))
+          (fx= (len flat1) 262143) (fx= (byte flat1 0) 65) (fx= (byte flat1 1) 66)
+          (fx= (byte flat1 262141) 66) (fx= (byte flat1 262142) 67))
+        ("mixed-size H1RxBuf preserves exact FIFO byte order and <= 2*N copies"
+          (equal (h1/h1rxbuf-flatten rm) want-m) (fx<= (h1/h1rxbuf-copies rm) (fx* 2 (len want-m))))
+        ("4096 alternating 1B/4096B pairs: exact 8192 nodes, 0 copies"
+          (fx= (h1/h1rxbuf-nodes rb-alt) 8192) (fx= (h1/h1rxbuf-copies rb-alt) 0))
+        ("1 MiB body reserves full 638-node 3-tier overhead (> old 256-node cap)"
+          (fx= (sr@ :phase s-1m) (h1/H1-PHASE-BODY)) (fx>= (sr@ :held s-1m) min-1m)))))
+)

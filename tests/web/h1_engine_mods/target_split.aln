@@ -1,0 +1,110 @@
+;;; H1 engine test helpers: target split.
+
+(module h1_engine_mods.target_split
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.common :only (chk fold-xs status-p test-opts))
+  (import h1_engine_mods.steps :only (step-f step-fsr warm-hm0))
+  (import h1_engine_mods.fields :only (sr@))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (import h1_engine_mods.validation :only (h1-req-ok-p))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export test-target-split-and-mutants)
+
+
+  ;; Fail-closed tagged table macros for valid-target-split and concurrent upload cases.
+  (defmacro check-split-row (opts kh row)
+    (if (not (pairp row)) (error "check-splits: row must be a list")
+      (let ((tag (car row)) (n (length row)))
+        (cond
+          ((and (eq tag ':eq) (fx= n 4))
+           `(let ((s# ,(nth 2 row))) (chk ,(nth 1 row) (fx= (h1/valid-target-split s# 0 0 (len s#)) ,(nth 3 row)))))
+          ((and (eq tag ':slice) (fx= n 6))
+           `(chk ,(nth 1 row)
+              (fx= (h1/valid-target-split ,(nth 2 row) ,(nth 3 row) ,(nth 3 row) ,(nth 4 row)) ,(nth 5 row))))
+          ((and (eq tag ':warm-rej) (fx= n 2)) `(check-warm-reject-one ,opts ,kh ,(nth 1 row)))
+          (t (error "check-splits: unknown tag or wrong arity"))))))
+
+  (defmacro check-splits-go (opts kh &rest rows)
+    (if (null rows) t
+      (if (null (cdr rows)) `(check-split-row ,opts ,kh ,(car rows))
+        `(progn (check-split-row ,opts ,kh ,(car rows)) (check-splits-go ,opts ,kh ,@(cdr rows))))))
+
+  (defmacro check-splits (opts kh &rest rows)
+    `(let ((o# ,opts) (k# ,kh)) (check-splits-go o# k# ,@rows)))
+
+  ;; Echo parsed request path and raw query separated by '|' for warm-vs-cold split parity.
+  (def- echo-split-handler ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+    (wt/resp-text 200 (cat (wt/webreq-path req) "|" (wt/webreq-raw-query req))))
+
+  ;; Verify one invalid target is rejected by valid-target-split and warmed hm0 fast path (400).
+  (def- check-warm-reject-one ((opts h1/H1Opts) (kh str) (tstr str)) -> bool !try
+    (let* ((s2 (warm-hm0 60 600 "10.0.1.61" opts (cat "GET /warm HTTP/1.1" kh) echo-split-handler))
+           (s3 (step-fsr s2 opts (cat "GET " tstr " HTTP/1.1" kh) 1000200 echo-split-handler)))
+      (chk-all
+        (:= (cat "split reject " tstr) (h1/valid-target-split tstr 0 0 (len tstr)) -2)
+        ((cat "warm hm0 reject " tstr) (fx= (sr@ :calls s3) 0) (sr@ :closed s3) (status-p s3 "HTTP/1.1 400 ")))))
+
+  ;; Pin q-tail 8B boundary, %HH bounds/hex pairs, tail-word %HH, and warm/cold '?' split parity.
+  (def test-target-split-and-mutants () -> bool !try
+    (let* ((opts (test-opts)) (kh "\r\nHost: ex.com\r\nConnection: keep-alive\r\n\r\n")
+           (b-del (bytes-byte 127)) (b-obs (bytes-byte 128))
+           (s2 (warm-hm0 60 600 "10.0.1.62" opts (cat "GET /warm HTTP/1.1" kh) echo-split-handler))
+           (bad-list (list "/a%4z" "/a%a#" "/a%z4" "/a%#a" "/a%4%41" "/a%%41" "/a%20#b"
+                           "/123456%4zabcde" "/123456%z4abcde"
+                           "/123?56abcdefgh%4z" "/123?56abcdefgh%z4" "/123?56%20#bcdef"))
+           (cases (list
+                    ;; VT12: valid %HH inside final partial 7B word (lengths 8..13 and 15..20).
+                    (cons "/kv/1234%20" -1) (cons "/kv/123%20" -1) (cons "/kv/123%20?a" 10)
+                    (cons "/kv/1234?%20" 8) (cons "/kv/123456%23" -1) (cons "/kv/12345678901%20" -1)
+                    ;; Word-0 '?' at lanes 1..6 and repeated '?'.
+                    (cons "/?bcdef" 1) (cons "/a?cdef" 2) (cons "/ab?def" 3)
+                    (cons "/abc?ef" 4) (cons "/abcd?f" 5) (cons "/abcde?" 6) (cons "/a?b?cd" 2)
+                    ;; VT04 + QM02/QM04: word-1 '?' at every lane 0..6 and repeated '?'.
+                    (cons "/123456?abcdef" 7) (cons "/123456a?bcdef" 8) (cons "/123456ab?cdef" 9)
+                    (cons "/123456abc?def" 10) (cons "/123456abcd?ef" 11) (cons "/123456abcde?f" 12)
+                    (cons "/123456abcdef?" 13) (cons "/123456?a?b?cd" 7) (cons "/123456a?b?cde" 8)
+                    ;; VT11: overlapping tail '?' across lengths 8..13 and repeated '?'.
+                    (cons "/123456?" 7) (cons "/123456a?b" 8) (cons "/123456ab?cd" 9)
+                    (cons "/123456abc?de" 10) (cons "/123456abcd?e" 11) (cons "/123456abcde?" 12)
+                    (cons "/123456a?b?c" 8)
+                    ;; VS05: slow-path repeated '?' (short targets and '%'-triggered fallback).
+                    (cons "/a?b?c" 2) (cons "/a??b" 2) (cons "/%20a?b?c" 5)
+                    (cons "/123456%20?a?b" 10) (cons "/123%20?x?y" 7)
+                    ;; Query-free neighbor bytes of '?' (0x3E '>' and 0x40 '@').
+                    (cons "/>>>>>>" -1) (cons "/@@@@@@" -1) (cons "/123456>>>>>>>" -1) (cons "/123456@@@@@@@" -1))))
+      ;; VT05, VL02, VT10 + QM lane-0 direct & warmed hm0 checks.
+      (check-splits opts kh
+        (:eq "vt05 direct sp" "/123?56 abcdefg" -2) (:eq "vt05 direct #" "/123?56#abcdefg" -2)
+        (:eq "vt05 direct del" (cat "/123?56" b-del "abcdefg") -2)
+        (:eq "vt05 direct obs" (cat "/123?56" b-obs "abcdefg") -2)
+        (:eq "vt05 2nd word #" "/1234567/12?567#abcdefg" -2)
+        (:eq "vt05 valid 8B" "/123?56aabcdefg" 4) (:eq "vt05 valid 7B" "/123?56abcdefg" 4)
+        (:warm-rej "/kv?567#abcdefg") (:warm-rej (cat "/kv?567" b-del "abcdefg"))
+        (:warm-rej (cat "/kv?567" b-obs "abcdefg"))
+        (:eq "vl02 q>7 %4 end" "/123?56abcdefgh%4" -2) (:slice "vl02 q>7 %4 slice" "/123?56abcdefgh%4a" 0 17 -2)
+        (:eq "vl02 q<=7 %4 end" "/123?56%4" -2) (:slice "vl02 q<=7 %4 slice" "/123?56%4a" 0 9 -2)
+        (:eq "vl02 slow %4 end" "/ab%4" -2) (:slice "vl02 slow %4 slice" "/ab%4a" 0 5 -2)
+        (:warm-rej "/kv?567abcdefgh%4")
+        (:slice "vt10 start guard no-q" "xxxx?/ab" 5 8 -1) (:slice "vt10 start guard q" "xxxx?/a?b" 5 9 7)
+        (:eq "qm word0 lane0" "?abcdef" 0) (:eq "qm word0 lane0 dup" "?a?cdef" 0))
+      ;; VL03: cold H1 + valid-target-split reject hex+non-hex, non-hex+hex, and post-% bad.
+      (fold-xs bad-list t (lambda ((t0 str) (_ bool)) -> bool
+        (chk (cat "cold+split reject " t0)
+          (and (not (h1-req-ok-p (h1-req :get t0 "ex.com"))) (fx= (h1/valid-target-split t0 0 0 (len t0)) -2)))))
+      ;; Warm vs cold '?' split parity across all 34 target cases.
+      (fold-xs cases (vec (sr@ :conn s2) (sr@ :cr s2) 1000200)
+        (lambda ((kv (pair str i64)) (acc (tuple h1/H1Conn h1/H1Credit i64))) -> (tuple h1/H1Conn h1/H1Credit i64)
+          (let* ((tstr (car kv)) (wire (cat "GET " tstr " HTTP/1.1" kh))
+                 (cold (match (h1/web-parse-h1-request wire (string-find wire "\r\n\r\n" 0))
+                         ((res/Ok hd) (cat (h1/h1head-path hd) "|" (h1/h1head-raw-query hd)))
+                         ((res/Err st) (error (cat "cold parse failed " tstr " st=" (str st))))))
+                 (st (step-f (at acc 0) (at acc 1) opts wire (at acc 2) echo-split-handler)))
+            (chk-all
+              (:= (cat "split idx " tstr) (h1/valid-target-split tstr 0 0 (len tstr)) (cdr kv))
+              ((cat "warm==cold split " tstr) (fx= (sr@ :calls st) 1) (status-p st "HTTP/1.1 200 OK\r\n")
+                (fx>= (string-find (sr@ :out st) (cat "\r\n\r\n" cold) 0) 0)))
+            (vec (sr@ :conn st) (sr@ :cr st) (fx+ (at acc 2) 100)))))
+      t))
+)

@@ -1,0 +1,59 @@
+;;; H1 engine test helpers: head overlap.
+
+(module h1_engine_mods.head_overlap
+  (import web.router :as wr)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.steps :only (oracle-wire step-f step-fsr))
+  (import h1_engine_mods.common :only (chk closed-status-p fixed-handler full-writer mk-conn status-p test-opts))
+  (import h1_engine_mods.fields :only (sr@))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (export check-head-overlap check-head-overlap-miss test-get-method-values)
+
+
+  ;; Honor every split of the four-byte head terminator, even when more bytes are already in the backing string.
+  (def check-head-overlap ((k i64)) -> bool !try
+    (let* ((opts (test-opts)) (h (fixed-handler "ok")) (w (full-writer))
+           (req "GET / HTTP/1.1\r\nHost: h\r\nX-Extra: yes\r\n\r\n")
+           (wire (cat "skip" req req)) (n (len req)) (left (fx+ (fx- n 4) k))
+           (s1 (h1/web-h1-conn-step (mk-conn 91 91 "peer" opts) (h1/default-h1-credit) opts
+                 wire 4 left nil 2000000 0 h w))
+           (mid (if (fx< k 3) 1 0)) (sent (fx+ left mid))
+           (sm (h1/web-h1-conn-step (sr@ :conn s1) (sr@ :cr s1) opts
+                 wire (fx+ 4 left) mid nil 2001000 0 h w))
+           (s2 (h1/web-h1-conn-step (sr@ :conn sm) (sr@ :cr sm) opts
+                 wire (fx+ 4 sent) (fx- (fx* 2 n) sent) nil 2002000 0 h w))
+           (want (oracle-wire req t h)))
+      (chk-all
+        (:= "split delimiter: incomplete slice consumed" (sr@ :n s1) left)
+        (:= "split delimiter: middle slice consumed" (sr@ :n sm) mid)
+        ("split delimiter: no early handler or output"
+          (fx= (sr@ :calls s1) 0) (fx= (sr@ :calls sm) 0) (equal (sr@ :out s1) "") (equal (sr@ :out sm) ""))
+        (:= "split delimiter: do not enter body phase early" (sr@ :phase sm) (h1/H1-PHASE-HEAD))
+        (:= "split delimiter: rest of pipeline consumed" (sr@ :n s2) (fx- (fx* 2 n) sent))
+        (:= "split delimiter: two requests dispatched" (sr@ :calls s2) 2)
+        (:eq "split delimiter: byte-exact responses" (sr@ :out s2) (cat want want)))))
+
+  ;; A non-LF byte invalidates a carried CR suffix without hiding the real delimiter later in the input.
+  (def check-head-overlap-miss () -> bool !try
+    (let* ((opts (test-opts)) (h (fixed-handler "unused"))
+           (wire "GET / HTTP/1.1\r\nHost: h\r\nX-Extra: yes\rX\r\n\r\n")
+           (n (fx- (len wire) 5))
+           (s1 (step-f (mk-conn 92 92 "peer" opts) (h1/default-h1-credit) opts (sub wire 0 n) 2000000 h))
+           (s2 (step-fsr s1 opts (sub wire n (len wire)) 2001000 h)))
+      (chk-all
+        (:= "delimiter miss: no early handler call" (sr@ :calls s1) 0)
+        (:= "delimiter miss: rejected at actual delimiter" (sr@ :n s2) 5)
+        ("delimiter miss: preserves malformed header error" (closed-status-p s2 "HTTP/1.1 400 ")))))
+
+  ;; GET literals belong to the caller's object under XAO; runtime-built methods must match too.
+  (def test-get-method-values ((r wr/Router)) -> bool
+    (let ((dyn-get (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 3) "GE") 84))))
+      (and (chk "cross-unit literal GET route"
+             (match (wr/router-match-with-head r "GET" "/kv/42") ((wr/RouteHit _) t) (_ nil)))
+           (chk "runtime GET route"
+             (match (wr/router-match-with-head r dyn-get "/kv/42") ((wr/RouteHit _) t) (_ nil)))
+           (chk "cross-unit GET method mismatch"
+             (match (wr/router-match-with-head r "GET" "/echo") ((wr/RouteMethodNotAllowed a) (equal a "POST")) (_ nil)))
+           (chk "cross-unit HEAD fallback"
+             (match (wr/router-match-with-head r "HEAD" "/kv/42") ((wr/RouteHit _) t) (_ nil))))))
+)

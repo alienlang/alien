@@ -1,0 +1,112 @@
+;;; H1 engine test helpers: parity streaming.
+
+(module h1_engine_mods.parity_streaming
+  (import web.h1 :as h1)
+  (import h1_engine_mods.common :only (Handler capped-writer chk fold-xs full-writer mk-conn slot-base-cache-p status-p test-opts u-path))
+  (import h1_engine_mods.steps :only (drain-sr drain-tx-loop feed-trickle-loop oracle-wire release-sr step-f step-fsr step-w))
+  (import h1_engine_mods.fields :only (c@ cr@ sr@))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export test-parity-and-fast-path test-trickle-pipeline-100-maxka test-partial-write-streaming)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parity, trickle, errors, streaming, 768-slot stress, MRU/RxBuf, target & MV
+  ;; ---------------------------------------------------------------------------
+
+  ;; 1. Byte-exact parity on W1/W8a/W4 (pages 7 & 99999), hm0/ka-heads keep-alive, HEAD, HTTP/1.0, close, 103 Hints.
+  (def test-parity-and-fast-path ((handler Handler)) -> bool !try
+    (let* ((opts (test-opts))
+           (reqs (list (h1-req :get (u-path "42/posts/hello-world?fmt=compact") "bench.local" :ka)
+                       (h1-req :get (u-path "99/posts/fast-path") "bench.local" :ka)
+                       (h1-req :get "/kv/42" "bench.local" :ka) (h1-req :get "/kv/99999" "bench.local" :ka)
+                       (h1-req :get "/table/7" "bench.local" :ka) (h1-req :get "/table/99999" "bench.local" :ka)
+                       (h1-req :head "/table/7" "bench.local" :ka) (h1-req :head "/headlen" "bench.local" :ka)
+                       (h1-req :get "/hints" "bench.local" :ka)))
+           (st (fold-xs reqs (vec (mk-conn 1 1 "10.0.1.1" opts) (h1/default-h1-credit) 2000000)
+                 (lambda ((wire str) (acc (tuple h1/H1Conn h1/H1Credit i64))) -> (tuple h1/H1Conn h1/H1Credit i64)
+                   (let ((sr (step-f (at acc 0) (at acc 1) opts wire (at acc 2) handler)))
+                     (chk-all
+                       (:eq (cat "seq parity len=" (str (len wire))) (sr@ :out sr) (oracle-wire wire t handler))
+                       (:= "seq consumed all" (sr@ :n sr) (len wire))
+                       ("seq stays open" (not (sr@ :closed sr)))
+                       (:= "seq handler ran once" (sr@ :calls sr) 1)
+                       ("seq held credit matches slot base + retained cache"
+                         (slot-base-cache-p (sr@ :conn sr) (sr@ :cr sr))))
+                     (vec (sr@ :conn sr) (sr@ :cr sr) (fx+ (at acc 2) 1000000))))))
+           (r-cls (h1-req :get "/kv/7" "bench.local" :close))
+           (sr-c (step-f (at st 0) (at st 1) opts r-cls 9000000 handler))
+           ;; HTTP/1.0 default close + no 103 Early Hints
+           (r10 "GET /hints HTTP/1.0\r\n\r\n")
+           (sr10 (step-f (mk-conn 2 2 "10.0.1.2" opts) (sr@ :cr sr-c) opts r10 2000000 handler)))
+      (chk-all
+        (:eq "close parity" (sr@ :out sr-c) (oracle-wire r-cls t handler))
+        ("close marks closed" (sr@ :closed sr-c))
+        (:= "close releases all credit" (sr@ :used sr-c) 0)
+        (:eq "http1.0 parity (no 103, close)" (sr@ :out sr10) (oracle-wire r10 t handler))
+        ("http1.0 closes after 1 req" (sr@ :closed sr10))
+        (:= "http1.0 releases credit" (sr@ :used sr10) 0))))
+
+  ;; 2. 1-byte-at-a-time trickle (GET + POST), pipelining, 100 Continue, and max-ka-reqs.
+  (def test-trickle-pipeline-100-maxka ((handler Handler)) -> bool !try
+    (let* ((opts (test-opts)) (wf (full-writer))
+           (r-get (h1-req :get (u-path "7/posts/trickle?fmt=short") "t.local"))
+           (r-post (h1-req :post "/echo" "t.local" (:cl 11) (:body "hello-world")))
+           (p1 (feed-trickle-loop (mk-conn 3 3 "10.0.1.3" opts) (h1/default-h1-credit) opts
+                 r-get 0 (len r-get) 2000000 nil 0 handler wf))
+           (p2 (feed-trickle-loop (at p1 0) (at p1 1) opts r-post 0 (len r-post) 3000000 nil 0 handler wf))
+           (cr-t (cdr (h1/web-h1-conn-release-credit (at p2 0) (at p2 1))))
+           (r1 (h1-req :get "/kv/1" "p.local")) (r2 (h1-req :get "/kv/2" "p.local"))
+           (r3 (h1-req :get "/kv/3" "p.local" :close)) (pipe (cat r1 r2 r3))
+           (srp (step-f (mk-conn 4 4 "10.0.1.4" opts) cr-t opts pipe 2000000 handler))
+           ;; Expect: 100-continue with split body
+           (h100 (h1-req :post "/echo" "e.local" (:expect "100-continue") (:cl 5)))
+           (sr100a (step-f (mk-conn 5 5 "10.0.1.5" opts) (sr@ :cr srp) opts h100 2000000 handler))
+           (sr100b (step-fsr sr100a opts "abcde" 3000000 handler))
+           ;; max-ka-reqs = 2
+           (opts2 (h1/make-h1opts 2 5000 30000 30000 65536 262144 262144 t t))
+           (srk1 (step-f (mk-conn 6 6 "10.0.1.6" opts2) (release-sr sr100b) opts2 r1 2000000 handler))
+           (srk2 (step-fsr srk1 opts2 r1 3000000 handler)))
+      (chk-all
+        ("trickle GET byte-exact" (equal (at p1 2) (oracle-wire r-get t handler)) (fx= (at p1 3) 1))
+        ("trickle POST byte-exact" (equal (at p2 2) (oracle-wire r-post t handler)) (fx= (at p2 3) 1))
+        (:= "trickle release exact 0" (cr@ :used cr-t) 0)
+        ("pipelined 3x parity"
+          (equal (sr@ :out srp) (cat (oracle-wire r1 t handler) (oracle-wire r2 t handler) (oracle-wire r3 t handler)))
+          (fx= (sr@ :calls srp) 3))
+        ("pipelined consumed all & closed" (fx= (sr@ :n srp) (len pipe)) (sr@ :closed srp))
+        (:= "pipelined credit 0" (sr@ :used srp) 0)
+        (:eq "100-continue emitted" (sr@ :out sr100a) "HTTP/1.1 100 Continue\r\n\r\n")
+        (:= "100-continue in body phase" (sr@ :phase sr100a) (h1/H1-PHASE-BODY))
+        (:eq "100-continue final 200" (sr@ :out sr100b) (oracle-wire (cat h100 "abcde") t handler))
+        ("max-ka req 1 keep-alive" (not (sr@ :closed srk1)) (equal (sr@ :out srk1) (oracle-wire r1 t handler)))
+        ("max-ka req 2 closes" (sr@ :closed srk2))
+        (:eq "max-ka req 2 connection: close" (sr@ :out srk2) (oracle-wire r1 nil handler))
+        (:= "max-ka credit 0" (sr@ :used srk2) 0))))
+
+  ;; 4. Partial-write streaming (17 B/step on ~15 KiB W4 page): handler runs once, pipelined 2nd req suspends during TX.
+  (def test-partial-write-streaming ((handler Handler)) -> bool !try
+    (let* ((opts (test-opts)) (r-w4 (h1-req :get "/table/7" "s.local"))
+           (r-kv (h1-req :get "/kv/99" "s.local" :close)) (w17 (capped-writer 17))
+           (sr1 (step-w (mk-conn 20 20 "10.0.1.20" opts) (h1/default-h1-credit) opts (cat r-w4 r-kv) 2000000 handler w17))
+           ;; Stepping with req 2 bytes while TX is pending MUST suspend parsing and consume 0.
+           (sr-mid (step-w (sr@ :conn sr1) (sr@ :cr sr1) opts r-kv 3000000 handler w17))
+           (dr (drain-tx-loop (sr@ :conn sr-mid) (sr@ :cr sr-mid) opts 4000000 0
+                 (list (sr@ :out sr-mid) (sr@ :out sr1)) 0 handler w17))
+           (sr2 (step-w (at dr 1) (at dr 2) opts r-kv 5000000 handler w17))
+           (dr2 (drain-sr sr2 opts 6000000 handler w17)))
+      (chk-all
+        (:= "partial W4 consumed only req 1" (sr@ :n sr1) (len r-w4))
+        ("partial W4 wants tx" (sr@ :wtx sr1))
+        (:= "partial W4 handler ran strictly ONCE" (sr@ :calls sr1) 1)
+        ("partial W4 tx credit charged" (fx> (sr@ :used sr1) 10000))
+        ("while tx pending: consumed 0, handler calls 0" (fx= (sr@ :n sr-mid) 0) (fx= (sr@ :calls sr-mid) 0))
+        ("W4 drained in > 500 17B steps" (fx> (at dr 0) 500))
+        ("W4 drain ran 0 additional handler calls" (fx= (at dr 4) 0) (fx= (c@ :handled (at dr 1)) 1))
+        (:eq "W4 17B streaming byte-exact" (at dr 3) (oracle-wire r-w4 t handler))
+        ("W4 credit returned to slot base + retained cache" (slot-base-cache-p (at dr 1) (at dr 2)))
+        ("req 2 ran strictly once" (fx= (sr@ :calls sr2) 1) (fx= (at dr2 4) 0))
+        (:eq "req 2 byte-exact" (at dr2 3) (oracle-wire r-kv t handler))
+        ("req 2 closed after drain" (c@ :closed (at dr2 1)))
+        (:= "all credit back to 0" (cr@ :used (at dr2 2)) 0))))
+)

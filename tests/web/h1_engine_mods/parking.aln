@@ -1,0 +1,130 @@
+;;; H1 engine test helpers: parking.
+
+(module h1_engine_mods.parking
+  (import web.types :as wt)
+  (import web.h1 :as h1)
+  (import h1_engine_mods.fields :only (c@ cr@ sr@))
+  (import h1_engine_mods.steps :only (drain-sr oracle-wire room-sr room-step step-w timeout-sr))
+  (import h1_engine_mods.common :only (Handler boom-handler chk cr-2m mk-conn mk-opts ovl-handler rep room-writer status-p test-opts))
+  (import h1_engine_mods.tables :only (chk-all chk-one map-macro))
+  (import h1_engine_mods.overload :only (ovl-req))
+  (import h1_engine_mods.wire_macros :only (h1-req h1-req-go sjoin-go))
+  (export parked-step-p test-park-and-resume test-park-deadline-ignores-splits test-small-fast-path-parks)
+
+
+  ;; A parked step: nothing consumed or sent, still open, waiting for TX room or credit, credit untouched.
+  (def parked-step-p ((sr h1/H1StepRes) (cr h1/H1Credit)) -> bool
+    (and (fx= (sr@ :n sr) 0) (fx= (len (sr@ :out sr)) 0) (not (sr@ :closed sr))
+         (sr@ :wtx sr) (sr@ :wcr sr) (sr@ :parked sr) (fx= (sr@ :calls sr) 0)
+         (fx= (sr@ :used sr) (cr@ :used cr))))
+
+  ;; A split request holds credit for its buffered bytes, which dispatch releases before queueing the response.
+  ;; A parked one must count that release: at the safe line (`back` B) it resumes; one byte short stays parked.
+  (def- check-rx-release ((label str) (c0 h1/H1Conn) (opts h1/H1Opts) (first str) (rest str) (want str)
+                          (back i64) (used0 i64) (h Handler)) -> bool !try
+    (let* ((raw (mk-opts 262144 262144 nil)) (n (len rest))
+           (boom (boom-handler "handler must not run while parked"))
+           (q1 (room-step c0 (cr-2m used0 1000000) opts first 900 h)) (c1 (sr@ :conn q1))
+           (rx (fx- (c@ :held c1) (fx+ 1024 (c@ :cache c1))))
+           (at-line (fx+ (fx- (h1/h1-safe-line opts 2097152) back) rx))
+           (short (cr-2m (fx+ at-line 1) 1000000)) (exact (cr-2m at-line 1000000))
+           (q2 (room-step c1 short opts rest 900 h))
+           (q3 (room-step (sr@ :conn q2) short raw rest 900 boom))
+           (q4 (room-step (sr@ :conn q3) exact opts rest 900 h))
+           (f4 (room-step c1 exact opts rest 900 h))
+           (d4 (drain-sr q4 opts 4000000 h (room-writer 65536))))
+      (chk-all
+        ((cat label " first part is buffered") (fx> rx 0) (fx= (sr@ :n q1) (len first)))
+        ((cat label " parks one byte short") (parked-step-p q2 short))
+        ((cat label " re-check does not run the handler") (parked-step-p q3 short))
+        ((cat label " resumes on its own released bytes")
+          (fx= (sr@ :n q4) n) (fx= (sr@ :n f4) n) (equal (at d4 3) want) (fx= (sr@ :used q4) (sr@ :used f4))))))
+
+  ;; Parking without TX room or credit: O(1) re-checks never re-run handler, wakeup by room or credit alone,
+  ;; retained split heads/bodies, and parked-connection deadline.
+  (def test-park-and-resume () -> bool !try
+    (let* ((opts (test-opts)) (h (ovl-handler (rep "0123456789" 299)))
+           (boom (boom-handler "handler must not run while parked"))
+           (s0 (room-step (mk-conn 80 80 "10.0.1.80" opts) (h1/default-h1-credit) opts (ovl-req 80 0) 4096 h))
+           (c0 (sr@ :conn s0)) (full (cr-2m 1572864 1572864)) (free (cr-2m (c@ :held c0) 0))
+           (rq (ovl-req 80 1)) (want (oracle-wire rq t h))
+           (p1 (room-step c0 full opts rq 900 h)) (c1 (sr@ :conn p1))
+           (p2 (room-step c1 full (mk-opts 262144 262144 nil) rq (fx- (len want) 1) boom))
+           (p3 (room-step (sr@ :conn p2) full opts rq (len want) h))
+           (d4 (drain-sr (room-step c1 free opts rq 900 h) opts 4000000 h (room-writer 900)))
+           ;; 128 KiB request body and a 96 KiB response, as uploads in both directions.
+           (big (ovl-handler (rep "0123456789abcdef" 6144))) (b128 (rep "0123456789abcdef" 8192))
+           (big-want (oracle-wire rq t big))
+           (t1 (h1/web-h1-conn-check-timeouts c1 full opts 40000000000 (room-writer 4096))))
+      (chk-all
+        ("no room and no credit parks the request" (parked-step-p p1 full))
+        ("one byte short stays parked without running the handler" (parked-step-p p2 full))
+        ("room alone resumes: whole response, no credit charged"
+          (equal (sr@ :out p3) want) (fx= (sr@ :n p3) (len rq))
+          (not (sr@ :wtx p3)) (not (sr@ :wcr p3)) (fx= (sr@ :used p3) 1572864))
+        (:eq "credit alone resumes: queued remainder drains intact" (at d4 3) want))
+      ;; The multiple-values step reports the same parked state (want-tx + want-credit).
+      (mv-let (cm _crm cons fl hc)
+              (h1/web-h1-conn-step-mv c0 full opts rq 0 (len rq) nil 3000000
+                (h1/web-h1-env-at nil 3000000 0) h (room-writer 900))
+        (chk "step-mv parks identically" (and (fx= fl 3) (fx= cons 0) (fx= hc 0) (c@ :parked cm))))
+      (check-rx-release "split head" c0 opts (sub rq 0 9) (sub rq 9 (len rq)) want (fx+ (len want) 64) 1573000 h)
+      (check-rx-release "split body" c0 opts (h1-req :get "/c80/r1" "h" (:cl 4) (:body "pi")) "ng"
+        want (fx+ (len want) 64) 1573000 h)
+      (check-rx-release "128 KiB body" c0 opts
+        (h1-req :get "/c80/r1" "h" (:cl 131072) (:body (sub b128 0 65536))) (sub b128 65536 131072)
+        big-want (fx+ (len big-want) 128) 1300000 big)
+      (chk "parked past its deadline gets an explicit 503 and a clean close"
+        (and (status-p t1 "HTTP/1.1 503 ") (sr@ :closed t1) (not (c@ :aborted (sr@ :conn t1)))))))
+
+  ;; Parked wait ignores splits: 2nd req waits 30 s idle, 1st keeps 5 s header timeout, re-checks do not extend.
+  (def test-park-deadline-ignores-splits () -> bool !try
+    (let* ((opts (test-opts)) (h (ovl-handler (rep "0123456789" 299))) (sec 1000000000)
+           (s0 (step-w (mk-conn 85 85 "10.0.1.85" opts) (h1/default-h1-credit) opts
+                 (ovl-req 85 0) sec h (room-writer 4096)))
+           (full (cr-2m 1572864 1572864)) (rq (ovl-req 85 1))
+           (chk-park
+             (lambda ((label str) (first str) (rest str)) -> bool
+               (let* ((step (lambda ((c h1/H1Conn) (cr h1/H1Credit) (q str) (now i64)) -> h1/H1StepRes
+                              (step-w c cr opts q now h (room-writer 900))))
+                      (c1 (if (fx> (len first) 0)
+                            (sr@ :conn (step (sr@ :conn s0) (sr@ :cr s0) first (fx* 2 sec))) (sr@ :conn s0)))
+                      (c2 (sr@ :conn (step c1 full rest (fx* 3 sec))))
+                      (c3 (sr@ :conn (step c2 full rest (fx* 20 sec))))
+                      (t1 (h1/web-h1-conn-check-timeouts c3 full opts (fx* 30 sec) (room-writer 4096)))
+                      (t2 (h1/web-h1-conn-check-timeouts c3 full opts (fx* 34 sec) (room-writer 4096))))
+                 (chk-all
+                   ((cat label " parks") (c@ :parked c2))
+                   ((cat label " waits as long as a whole request") (not (sr@ :closed t1)))
+                   (:st (cat label " gets a 503 at its deadline") t2 "HTTP/1.1 503 ")))))
+           ;; Cached GET after 27 s idle: enough credit for fast path, not for a 12 KB response.
+           (used (fx- (h1/h1-safe-line opts 2097152) 8000)) (cr (cr-2m used used))
+           (h12 (ovl-handler (rep "0123456789" 1200)))
+           (cg (sr@ :conn (step-w (sr@ :conn s0) cr opts rq (fx* 28 sec) h12 (room-writer 900))))
+           (exp-g (lambda ((s i64)) -> bool
+                    (sr@ :closed (h1/web-h1-conn-check-timeouts cg cr opts (fx* s sec) (room-writer 4096)))))
+           ;; First request of a connection keeps the shorter header timeout: split over 1 and 3 s, waits until 8 s.
+           (a (h1/web-h1-conn-step (mk-conn 86 86 "10.0.1.85" opts) full opts rq 0 9 nil sec 0 h (room-writer 900)))
+           (p (h1/web-h1-conn-step (sr@ :conn a) (sr@ :cr a) opts rq 9 (fx- (len rq) 9) nil
+                (fx* 3 sec) 0 h (room-writer 900)))
+           (end-p (lambda ((s i64)) -> bool (sr@ :closed (timeout-sr p opts (fx* s sec) (room-writer 4096))))))
+      (chk-park "whole request" "" rq)
+      (chk-park "split head" (sub rq 0 9) (sub rq 9 (len rq)))
+      (chk-park "split body" (h1-req :get "/c85/r1" "h" (:cl 4) (:body "pi")) "ng")
+      (chk-all
+        ("cached GET parks for a fresh idle timeout" (c@ :parked cg) (not (exp-g 57)) (exp-g 58))
+        ("first request parks for the header timeout" (sr@ :parked p) (not (end-p 7)) (end-p 9)))))
+
+  ;; Warm keep-alive fast path (cached headers, small body, no TX capture) also parks at a saturated budget, then resumes.
+  (def test-small-fast-path-parks () -> bool !try
+    (let* ((opts (h1/default-h1-opts)) (rq (h1-req :get "/s" "h")) (hs '(("content-type" . "application/json")))
+           (h (lambda ((_rq wt/WebReq) (_ev wt/ReqEnv)) -> wt/WebResp
+                (wt/make-webresp 200 hs nil (wt/RespBytes "{\"ok\":true}") nil)))
+           (s0 (room-step (mk-conn 84 84 "10.0.1.84" opts) (h1/default-h1-credit) opts rq 4096 h))
+           (c1 (sr@ :conn (room-sr s0 opts rq 4096 h))) (sat (cr-2m 2097152 0))
+           (p1 (room-step c1 sat opts rq 40 h)) (p2 (room-step (sr@ :conn p1) sat opts rq 4096 h)))
+      (chk-all
+        ("small fast path parks at a saturated budget" (parked-step-p p1 sat))
+        ("small fast path resumes on room alone"
+          (fx= (sr@ :n p2) (len rq)) (fx= (sr@ :calls p2) 1) (not (sr@ :wtx p2)) (fx= (sr@ :used p2) 2097152)))))
+)

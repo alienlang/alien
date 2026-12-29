@@ -1,0 +1,57 @@
+;;; H1 engine test helpers: wire macros.
+
+(module h1_engine_mods.wire_macros
+  (export sjoin-go h1-req-go h1-req)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; Hygienic, fail-closed macros for wire fixtures, accessors, loops & tables
+  ;; ---------------------------------------------------------------------------
+
+  ;; Coalesce adjacent compile-time string literals into one literal or flat `(cat ...)`.
+  (defmacro sjoin-go (acc &rest parts)
+    (if (null parts)
+      (cond ((null acc) "") ((null (cdr acc)) (car acc)) (t `(cat ,@(reverse acc))))
+      (let ((p (car parts)))
+        (if (and (stringp p) (pairp acc) (stringp (car acc)))
+          `(sjoin-go (,(cat (car acc) p) ,@(cdr acc)) ,@(cdr parts))
+          `(sjoin-go (,p ,@acc) ,@(cdr parts))))))
+
+  ;; Accumulate HTTP/1.1 request options fail-closed and emit a coalesced wire string.
+  (defmacro h1-req-go (parts body partial &rest opts)
+    (if (null opts)
+      (cond
+        ((and partial (not (null body))) (error "h1-req: :partial cannot combine with :body"))
+        (partial `(sjoin-go () ,@(reverse parts)))
+        ((null body) `(sjoin-go () ,@(reverse (cons "\r\n" parts))))
+        (t `(sjoin-go () ,@(reverse (cons (car body) (cons "\r\n" parts))))))
+      (let ((o (car opts)) (rest (cdr opts)))
+        (cond
+          ((eq o ':ka) `(h1-req-go ("Connection: keep-alive\r\n" ,@parts) ,body ,partial ,@rest))
+          ((eq o ':close) `(h1-req-go ("Connection: close\r\n" ,@parts) ,body ,partial ,@rest))
+          ((eq o ':partial) `(h1-req-go ,parts ,body t ,@rest))
+          ((and (pairp o) (eq (car o) ':cl) (fx= (length o) 2))
+           (let* ((v (nth 1 o)) (vs (cond ((stringp v) v) ((numberp v) (str v)) (t `(str ,v)))))
+             `(h1-req-go ("\r\n" ,vs "Content-Length: " ,@parts) ,body ,partial ,@rest)))
+          ((and (pairp o) (eq (car o) ':expect) (fx= (length o) 2))
+           `(h1-req-go ("\r\n" ,(nth 1 o) "Expect: " ,@parts) ,body ,partial ,@rest))
+          ((and (pairp o) (eq (car o) ':hdr) (fx= (length o) 2))
+           `(h1-req-go ("\r\n" ,(nth 1 o) ,@parts) ,body ,partial ,@rest))
+          ((and (pairp o) (eq (car o) ':raw) (fx= (length o) 2))
+           `(h1-req-go (,(nth 1 o) ,@parts) ,body ,partial ,@rest))
+          ((and (pairp o) (eq (car o) ':body) (fx= (length o) 2))
+           (if (null body) `(h1-req-go ,parts (,(nth 1 o)) ,partial ,@rest) (error "h1-req: duplicate :body")))
+          (t (error "h1-req: unknown option or wrong arity"))))))
+
+  ;; Build an HTTP/1.1 wire request at compile time, fail-closed on unknown method/option.
+  (defmacro h1-req (method path host &rest opts)
+    (let ((mp (cond
+                ((eq method ':get) (list "GET ")) ((eq method ':post) (list "POST "))
+                ((eq method ':head) (list "HEAD ")) ((eq method ':options) (list "OPTIONS "))
+                ((eq method ':trace) (list "TRACE "))
+                ((and (pairp method) (eq (car method) ':dyn) (fx= (length method) 2)) (list " " (nth 1 method)))
+                (t (error "h1-req: unknown method")))))
+      (if (eq host ':none)
+        `(h1-req-go (" HTTP/1.1\r\n" ,path ,@mp) nil nil ,@opts)
+        `(h1-req-go ("\r\n" ,host " HTTP/1.1\r\nHost: " ,path ,@mp) nil nil ,@opts))))
+)
