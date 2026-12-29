@@ -186,6 +186,11 @@ The expander ([`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln)) is a
   - Requires `--allow-syscall` with an explicit `--target x86-64-linux`, `aarch64-linux`,
     `x86-64-linux-android`, or `aarch64-linux-android`. `*-none` is not Linux. Android app seccomp can deny
     a call with `SIGSYS`.
+  - A stack buffer cannot be an argument, so a structure for the kernel comes from the caller or from `mmap`.
+  - The C-ABI leaves in [`linux_sys_x64.als`](../lib/os/linux_mods/linux_sys_x64.als) and
+    [`linux_sys_a64.als`](../lib/os/linux_mods/linux_sys_a64.als) cover mounts, processes, credentials, files,
+    descriptor passing, polling and signals under one set of `als_linux_*` names. Alien code without libc calls them
+    through the typed wrappers of [`os.linux_sys_ffi`](../lib/os/linux_mods/linux_sys_ffi.aln).
 - **Bare-metal scalar system calls (opt-in):** Do not use Linux syscall numbers unless the kernel actually
   implements that ABI. These forms accept the same scalar number and argument types as `linux-syscall` and
   return one `i64`.

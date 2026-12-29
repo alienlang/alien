@@ -1,0 +1,210 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/os
+;;; tests/os/linux/test_linux_sys.aln -- Checks the Linux system-call leaves of lib/os/linux_mods for x86-64 and AArch64.
+;;;
+;;; For each machine it compiles linux_sys_x64.als or linux_sys_a64.als with --verify-ir, and compares the object's
+;;; exported leaves, undefined symbols and system-call numbers with a table of its own, and the two sources with each other. Then it links the object with a
+;;; small PAL and linux_sys_live.aln into a static program and runs that: x86-64 natively and AArch64 on the same
+;;; hardware or in qemu-aarch64 (QEMU_AARCH64 or PATH). No step uses C, an assembler, a system linker or libc.
+;;;
+;;; Usage, from the repository root: tests/os/linux/test_linux_sys.aln [--require-a64-user] [--require-a64-link]
+;;;   --require-a64-user  Fails if AArch64 programs can't run here. Without it that is a [SKIP].
+;;;   --require-a64-link  Accepted, as the AArch64 program is always linked.
+
+(import abi_thunks :as th)
+(import elf :as elf)
+(import os_test_helpers :as h)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+
+;; A leaf als_linux_NAME, its system-call numbers and how many system calls its code has on each machine.
+(struct Call (name str) (x64 i64) (a64 i64) (n-x64 i64) (n-a64 i64))
+(def- c ((name str) (x64 i64) (a64 i64)) -> Call (make-call name x64 a64 1 1))
+
+;; Numbers from asm/unistd_64.h and asm-generic/unistd.h.
+(def- calls () -> (list Call)
+  (list (c "mount" 165 40) (c "umount2" 166 39) (c "sync" 162 81) (c "reboot" 169 142) (c "clone_fork" 56 220) (c "execve" 59 221)
+        (c "dup3" 292 24) (c "close_range" 436 436) (c "setgroups" 116 159) (c "setresgid" 119 149) (c "setresuid" 117 147)
+        (c "capset" 126 91) (c "prctl" 157 167) (c "wait4" 61 260) (c "kill" 62 129) (make-call "poll" 7 73 1 4) (c "ppoll" 271 73)
+        (c "signalfd4" 289 74) (c "rt_sigprocmask" 14 135) (c "socketpair" 53 199) (c "recvfrom" 45 207) (c "sendmsg" 46 211)
+        (c "recvmsg" 47 212) (c "ioctl" 16 29) (c "mmap" 9 222) (c "munmap" 11 215) (c "openat" 257 56) (c "close" 3 57)
+        (c "read" 0 63) (c "write" 1 64) (c "clock_gettime" 228 113) (c "getrandom" 318 278) (c "nanosleep" 35 101)
+        (c "exit_group" 231 94) (c "getpid" 39 172) (c "fstat" 5 80) (c "mkdirat" 258 34) (c "fsync" 74 82) (c "setrlimit" 302 261)
+        (c "prlimit64" 302 261) (c "sched_yield" 24 124)))
+;; Leaves without a system call.
+(def- others () -> (list str) (list "arch" "buf_read_u64" "buf_write_u64" "buf_copy_from_ptr" "buf_copy_to_ptr"))
+
+;; ---- Object audit ----
+
+;; How often the bytes pat are in text from i on.
+(def- count-of ((text str) (pat str) (i i64) (n i64)) -> i64
+  (cond ((fx> (fx+ i (len pat)) (len text)) n)
+        ((equal (sub text i (fx+ i (len pat))) pat) (count-of text pat (fx+ i (len pat)) (fx+ n 1)))
+        (t (count-of text pat (fx+ i 1) n))))
+;; AArch64 movz xReg, #imm.
+(def- movz ((reg i64) (imm i64)) -> str (bytes-u32 (fx+ 3531603968 (fx+ (fx* 32 imm) reg))))
+;; The instruction that loads a syscall number: mov $nr, %eax or movz x8, #nr. x86-64 read is checked separately.
+(def- load-of ((arm bool) (nr i64)) -> str
+  (if arm (movz 8 nr) (cat (bytes-byte 184) (bytes-u32 nr))))
+;; syscall or svc #0.
+(def- trap-of ((arm bool)) -> str (if arm (bytes-u32 3556769793) (cat (bytes-byte 15) (bytes-byte 5))))
+
+;; An offset or size within a small object as a machine integer.
+(def- small ((v int)) -> i64 (bytes-u32-at (bytes-u64 v) 0))
+;; Code of the exported functions by name.
+(def- codes ((raw str) (f elf/ElfFile) (i i64) (m (map str str))) -> (map str str)
+  (let ((syms (elf/elffile-symtab f)))
+    (if (fx>= i (len syms)) m
+      (let ((y (at syms i)))
+        (codes raw f (fx+ i 1)
+          (if (or (not (fx= (elf/elfsym-bind y) 1)) (fx= (elf/elfsym-shndx y) 0)) m
+            (let ((off (fx+ (elf/elfshdr-offset (at (elf/elffile-shdrs f) (elf/elfsym-shndx y))) (small (elf/elfsym-value y)))))
+              (put m (elf/elfsym-name y) (sub raw off (fx+ off (small (elf/elfsym-size y))))))))))))
+;; Names of the undefined symbols.
+(def- undefined ((syms (vec elf/ElfSym)) (i i64) (acc (list str))) -> (list str)
+  (cond ((fx>= i (len syms)) acc)
+        ((and (fx= (elf/elfsym-shndx (at syms i)) 0) (not (equal (elf/elfsym-name (at syms i)) "")))
+         (undefined syms (fx+ i 1) (cons (elf/elfsym-name (at syms i)) acc)))
+        (t (undefined syms (fx+ i 1) acc))))
+;; One check for each leaf: it is there, loads its number and has the expected number of system calls.
+(def- call-checks ((arm bool) (m (map str str)) (cs (list Call)) (acc (list (pair str bool)))) -> (list (pair str bool))
+  (if (null cs) (reverse acc)
+    (let* ((k (car cs)) (nr (if arm (call-a64 k) (call-x64 k))) (code (get-or m (cat "als_linux_" (call-name k)) "")))
+      (call-checks arm m (cdr cs)
+        (cons (h/ck (cat (call-name k) " makes system call " (str nr))
+                (if (and (not arm) (fx= nr 0))
+                  ;; The whole read leaf: zero eax and the three unused arguments, syscall, ret.
+                  (equal code (s/hex-to-bytes "31c04531d24531c04531c90f05c3"))
+                  (and (fx>= (count-of code (load-of arm nr) 0 0) 1)
+                       (fx= (count-of code (trap-of arm) 0 0) (if arm (call-n-a64 k) (call-n-x64 k)))))) acc)))))
+;; True for a matching sequence of aligned AArch64 instructions within a leaf.
+(def- a64-sequence? ((code str) (pat str) (i i64)) -> bool
+  (let ((end (fx+ i (len pat))))
+    (and (fx<= end (len code)) (or (equal (sub code i end) pat) (a64-sequence? code pat (fx+ i 4))))))
+;; Each setup loads x8 with the syscall number and x1 with 4096, then reaches svc without changing either.
+(def- poll-object-checks ((m (map str str))) -> (list (pair str bool))
+  (let* ((code (get-or m "als_linux_poll" "")) (page (movz 1 4096)) (svc (trap-of t))
+         (minus-one (bytes-u32 2457862148)) ;; movn x4, #0 (fd = -1 for mmap)
+         (mmap (bytes-concat (list (load-of t 222) (movz 0 0) page (movz 2 3) (movz 3 34) minus-one (movz 5 0) svc)))
+         (munmap (bytes-concat (list (load-of t 215) page (movz 2 0) (movz 3 0) (movz 4 0) (movz 5 0) svc))))
+    (list (h/ck "poll calls mmap (222) with length 4096" (a64-sequence? code mmap 0))
+          (h/ck "poll calls munmap (215) with length 4096" (a64-sequence? code munmap 0)))))
+;; True if all the named nonsyscall leaves are present.
+(def- all-in? ((m (map str str)) (ns (list str))) -> bool
+  (or (null ns) (and (has m (cat "als_linux_" (car ns))) (all-in? m (cdr ns)))))
+;; Checks of the object at path.
+(def- object-checks ((arm bool) (path str)) -> (list (pair str bool)) !fs-ro
+  (let ((raw (read-file path)))
+    (match (elf/elf-parse raw)
+      ((r/Err why) (list (h/ck (cat path " is an ELF object: " why) nil)))
+      ((r/Ok f)
+       (let ((m (codes raw f 0 (map))) (und (undefined (elf/elffile-symtab f) 0 nil)))
+         (append (call-checks arm m (calls) nil)
+           (if arm (poll-object-checks m) nil)
+           (list (h/ck (cat "no undefined symbols: " (string-join und ", ")) (null und))
+                 (h/ck "no other leaves" (and (all-in? m (others)) (fx= (len m) (fx+ (length (calls)) (length (others))))))
+                 (h/ck "machine" (fx= (elf/elfehdr-machine (elf/elffile-ehdr f)) (if arm 183 62))))))))))
+
+;; ---- Source parity ----
+
+;; Form f without the numbers of its system calls.
+(def- unnumbered ((f any)) -> any
+  (cond ((not (pairp f)) f)
+        ((and (eq (car f) 'linux-syscall) (pairp (cdr f))) (cons 'linux-syscall (map-forms (cdr (cdr f)) nil)))
+        (t (cons (unnumbered (car f)) (unnumbered (cdr f))))))
+(def- map-forms ((fs (list any)) (acc (list any))) -> (list any)
+  (if (null fs) (reverse acc) (map-forms (cdr fs) (cons (unnumbered (car fs)) acc))))
+;; The definitions that both machines must have in common: all but these two.
+(def- shared-forms ((fs (list any)) (acc (list any))) -> (list any)
+  (cond ((null fs) (reverse acc))
+        ((member (str (car (cdr (car fs)))) (list "als_linux_arch" "als_linux_poll")) (shared-forms (cdr fs) acc))
+        (t (shared-forms (cdr fs) (cons (unnumbered (car fs)) acc)))))
+;; What qemu-user can't show for AArch64, the native run shows for the same code.
+(def- parity-checks () -> (list (pair str bool)) !fs-ro
+  (let ((x (shared-forms (parse-lisp (read-file (sys-src nil))) nil)) (a (shared-forms (parse-lisp (read-file (sys-src t))) nil)))
+    (list (h/ck "both sources define the same leaves" (fx= (length x) (length a)))
+          (h/ck "with the same code but for the numbers" (and (fx> (length x) 40) (equal x a))))))
+
+;; ---- Program ----
+
+;; Runs argv, which must succeed, and returns its output.
+(def- step! ((what str) (argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+;; Compiles src to out with flags.
+(def- compile! ((flags (list str)) (src str) (out str)) -> str (!fs-ro !exec)
+  (step! (cat "compile " src) (append (list "build/alien") (append flags (list "-O2" "--verify-ir" "--file" src "--out-obj" out)))))
+(def- sys-src ((arm bool)) -> str (if arm "lib/os/linux_mods/linux_sys_a64.als" "lib/os/linux_mods/linux_sys_x64.als"))
+
+;; True if no program header asks for a loader or has a segment both writable and executable.
+(def- static? ((ps (vec elf/ElfPhdr)) (i i64)) -> bool
+  (or (fx>= i (len ps))
+      (let ((p (at ps i)))
+        (and (not (fx= (elf/elfphdr-type p) 2)) (not (fx= (elf/elfphdr-type p) 3)) (not (fx= (fxand (elf/elfphdr-flags p) 3) 3))
+             (static? ps (fx+ i 1))))))
+(def- program-checks ((path str)) -> (list (pair str bool)) !fs-ro
+  (match (elf/elf-parse (read-file path))
+    ((r/Err why) (list (h/ck (cat path " is an ELF program: " why) nil)))
+    ((r/Ok f) (list (h/ck "a static program without writable code"
+                      (and (fx= (elf/elfehdr-type (elf/elffile-ehdr f)) 2) (static? (elf/elffile-phdrs f) 0)))))))
+
+;; Command that runs AArch64 programs, or nil if this host has none.
+(def- a64-runner () -> (? (list str)) (!fs-ro !exec)
+  (let ((q (sh/getenv-or "QEMU_AARCH64" "")))
+    (cond ((equal (th/target) "aarch64-linux") (list "env")) ((not (equal q "")) (list q))
+          (t (let ((found (or (sh/which "qemu-aarch64") (sh/which "qemu-aarch64-static")))) (if (null found) nil (list found)))))))
+;; Runs the program at path in a new directory below tmp, and passes its report on. Returns checks and how many skips it
+;; reported.
+(def- run-live ((name str) (runner (list str)) (tmp str) (path str)) -> (tuple (list (pair str bool)) i64) (!io !fs !fs-ro !exec)
+  (let ((dir (sh/path-join tmp (cat name ".run"))))
+    (sh/mkdir-p dir)
+    (step! "link" (list "ln" "-s" "dir/file" (sh/path-join dir "link")))
+    (if (equal (car runner) "env") nil (write-file (sh/path-join dir "emulated") ""))
+    (let* ((r (sh/exec-timeout 120 nil (append (list "/bin/sh" "-c" "cd \"$0\" && exec \"$@\"" dir) (append runner (list path))) ""))
+           (out (at r 1)))
+      (write-stdout out)
+      (if (equal (at r 2) "") nil (print-err (at r 2)))
+      (vec
+      (list (h/ck (cat "the live program exits with 0: " (str (at r 0))) (fx= (at r 0) 0))
+            (h/ck "and ran all sections" (and (s/contains out (if (equal name "aarch64") "machine 183\n" "machine 62\n"))
+                                              (s/contains out "mounts and reboot: ") (s/contains out " checks, 0 failed\n")
+                                              (s/contains out "\nlive: ") (not (s/contains out "[FAIL]")))))
+      (count-of out "[SKIP]" 0 0)))))
+
+;; Builds, checks and runs one machine's program. Returns the section results and the number of skips.
+(def- run-machine ((name str) (tmp str) (runner (? (list str)))) -> (tuple (list (vec i64)) i64) (!io !fs !fs-ro !exec)
+  (let* ((arm (equal name "aarch64")) (linux (cat name "-linux")) (f (lambda ((x str)) -> str (sh/path-join tmp (cat name x))))
+         (sys-o (f ".sys.o")) (start-o (f ".start.o")) (live-o (f ".live.o")) (thunk-o (f ".thunk.o")) (out (f ".elf")))
+    (print (compile! (list "--alien-s" "--target" linux "--allow-syscall") (sys-src arm) sys-o))
+    (compile! (list "--alien-s" "--target" linux "--allow-extern-c") "tests/os/linux/linux_sys_start.als" start-o)
+    (compile! (list "--target" (cat name "-alienos") "--lib" "--lib-dir" "lib" "--lib-dir" "tests/os" "--lib-prefix" "lt_")
+      "tests/os/linux/linux_sys_live.aln" live-o)
+    (write-file thunk-o (th/object linux (list (th/start "_start" "lt_start")) nil))
+    (step! "link" (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/uk_elf_link.aln" "--entry" "_start" "--out" out
+                        thunk-o start-o sys-o live-o))
+    (step! "chmod" (list "chmod" "+x" out))
+    (let* ((gate (sh/exec-cmd (list "build/alien" "--alien-s" "--target" linux "--file" (sys-src arm) "--out-obj" (f ".no.o")) ""))
+           (objs (h/section (cat name " objects")
+                   (append (object-checks arm sys-o)
+                     (append (program-checks out)
+                       (list (h/ck "compiling needs --allow-syscall"
+                               (and (not (fx= (at gate 0) 0)) (s/contains (cat (at gate 1) (at gate 2)) "--allow-syscall")))))))))
+      (if (null runner)
+        (progn (print (cat "[SKIP] live " name " run: this host has no such CPU" (if arm " and no qemu-aarch64" "")))
+               (vec (list objs) 1))
+        (let ((live (run-live name runner tmp out)))
+          (vec (list objs (h/section (cat name " live") (at live 0))) (at live 1)))))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (need-a64 (pairp (member "--require-a64-user" args))) (a64 (a64-runner))
+         (x64 (if (equal (th/target) "x86-64-linux") (list "env") nil)))
+    (sh/with-temp-dir "linux_sys_test"
+      (lambda ((tmp str)) -> i64
+        (let* ((rx (run-machine "x86-64" tmp x64)) (ra (run-machine "aarch64" tmp a64))
+               (sums (h/sum-sections (cons (h/section "sources" (parity-checks)) (append (at rx 0) (at ra 0))))) (skips (fx+ (at rx 1) (at ra 1)))
+               (lost (and need-a64 (null a64))) (bad (or lost (fx> (at sums 1) 0))))
+          (if lost (print-err "[FAIL] --require-a64-user: this host can't run AArch64 programs") nil)
+          (print (cat (cond (bad "[FAIL]") ((fx> skips 0) "[PASSED-WITH-SKIPS]") (t "[PASS]")) " test_linux_sys: "
+                      (str (at sums 0)) " checks, " (str (at sums 1)) " failed, " (str skips) " skipped"))
+          (if bad 1 0))))))

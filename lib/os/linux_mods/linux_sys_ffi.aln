@@ -1,0 +1,478 @@
+;;; lib/os/linux_mods/linux_sys_ffi.aln -- Typed Linux system calls for Alien programs without libc.
+;;;
+;;; Wraps the als_linux_* leaves of linux_sys_a64.als and linux_sys_x64.als, so link the one for the target. It is
+;;; for native object builds with !ffi and is tested on the alienos targets, whose runtime makes no system calls itself.
+;;;
+;;; Results are the kernel's: a value >= 0, or -errno. A call with more to return gives a Result whose Err holds the
+;;; negative errno, or a struct whose first field is the return value. The wrappers check what the kernel would silently
+;;; misread, and answer with its usual errors: a descriptor beyond 32 bits is -EBADF instead of another descriptor, a
+;;; string with a zero byte is -EINVAL, and a uid or gid of 2^32 - 1 is -EINVAL instead of "no change", which is -1.
+;;; Nothing here retries after -EINTR except sys-getrandom.
+
+(module os.linux_sys_ffi
+  (import result :as r)
+  (export PollFd make-pollfd pollfd-fd pollfd-events pollfd-revents
+          PollRes make-pollres pollres-rc pollres-fds
+          WaitRes make-waitres waitres-pid waitres-status
+          RecvMsg make-recvmsg recvmsg-rc recvmsg-data recvmsg-fds
+          SigInfo make-siginfo siginfo-signo siginfo-pid siginfo-uid siginfo-status
+          FileStat make-filestat filestat-rc filestat-mode filestat-size filestat-dev filestat-ino filestat-nlink filestat-uid filestat-gid
+          EINTR EBADF EINVAL EMSGSIZE AT-FDCWD O-RDONLY O-WRONLY O-RDWR O-CREAT O-NONBLOCK O-CLOEXEC o-directory o-nofollow
+          SOCK-STREAM SOCK-DGRAM SOCK-SEQPACKET SOCK-NONBLOCK SOCK-CLOEXEC POLLIN POLLOUT POLLERR POLLHUP
+          SIGKILL SIGTERM SIGCHLD WNOHANG CLONE-NEWIPC CLONE-NEWNET CLOCK-REALTIME CLOCK-MONOTONIC PROT-READ PROT-WRITE
+          MAP-SHARED MAP-PRIVATE MAP-ANONYMOUS SIG-BLOCK SIG-UNBLOCK SIG-SETMASK
+          sys-arch sys-mount sys-umount2 sys-sync sys-reboot sys-fork sys-execve sys-spawn sys-wait4 wait-code sys-kill
+          sys-exit-group sys-getpid sys-sched-yield sys-setgroups sys-setresgid sys-setresuid sys-capset sys-prctl
+          sys-setrlimit sys-getrlimit sys-openat sys-close sys-read sys-write sys-fstat sys-mkdirat sys-fsync sys-dup3
+          sys-close-range sys-ioctl sys-ioctl-buf sys-mmap sys-mmap-anon sys-munmap sys-poll sys-signalfd4
+          sys-read-siginfo sys-sigprocmask sys-socketpair sys-sendmsg sys-recvmsg sys-clock-ns sys-nanosleep sys-getrandom)
+
+  ;; ---- Leaves ----
+
+  (extern-c c-arch "als_linux_arch" () -> i64)
+  (extern-c c-mount "als_linux_mount" ((src c-str) (target c-str) (fstype c-str) (flags i64) (data c-str)) -> i64)
+  (extern-c c-mount-nodata "als_linux_mount" ((src c-str) (target c-str) (fstype c-str) (flags i64) (data i64)) -> i64)
+  (extern-c c-umount2 "als_linux_umount2" ((target c-str) (flags i64)) -> i64)
+  (extern-c c-sync "als_linux_sync" () -> i64)
+  (extern-c c-reboot "als_linux_reboot" ((magic1 i64) (magic2 i64) (cmd i64) (arg i64)) -> i64)
+  (extern-c c-clone-fork "als_linux_clone_fork" ((flags i64) (stack i64)) -> i64)
+  (extern-c c-execve "als_linux_execve" ((path c-str) (argv c-ptr) (envp c-ptr)) -> i64)
+  (extern-c c-wait4 "als_linux_wait4" ((pid i64) (status c-ptr) (options i64) (rusage c-ptr)) -> i64)
+  (extern-c c-kill "als_linux_kill" ((pid i64) (sig i64)) -> i64)
+  (extern-c c-exit-group "als_linux_exit_group" ((code i64)) -> i64)
+  (extern-c c-getpid "als_linux_getpid" () -> i64)
+  (extern-c c-sched-yield "als_linux_sched_yield" () -> i64)
+  (extern-c c-setgroups "als_linux_setgroups" ((n i64) (gids c-ptr)) -> i64)
+  (extern-c c-setresgid "als_linux_setresgid" ((r i64) (e i64) (s i64)) -> i64)
+  (extern-c c-setresuid "als_linux_setresuid" ((r i64) (e i64) (s i64)) -> i64)
+  (extern-c c-capset "als_linux_capset" ((hdr c-ptr) (data c-ptr)) -> i64)
+  (extern-c c-prctl "als_linux_prctl" ((opt i64) (a2 u64) (a3 u64) (a4 u64) (a5 u64)) -> i64)
+  (extern-c c-prlimit64 "als_linux_prlimit64" ((pid i64) (resource i64) (new c-ptr) (old c-ptr)) -> i64)
+  (extern-c c-openat "als_linux_openat" ((dirfd i64) (path c-str) (flags i64) (mode i64)) -> i64)
+  (extern-c c-close "als_linux_close" ((fd i64)) -> i64)
+  (extern-c c-read "als_linux_read" ((fd i64) (buf c-ptr) (n i64)) -> i64)
+  (extern-c c-write "als_linux_write" ((fd i64) (buf c-ptr) (n i64)) -> i64)
+  (extern-c c-fstat "als_linux_fstat" ((fd i64) (st c-ptr)) -> i64)
+  (extern-c c-mkdirat "als_linux_mkdirat" ((dirfd i64) (path c-str) (mode i64)) -> i64)
+  (extern-c c-fsync "als_linux_fsync" ((fd i64)) -> i64)
+  (extern-c c-dup3 "als_linux_dup3" ((old i64) (new i64) (flags i64)) -> i64)
+  (extern-c c-close-range "als_linux_close_range" ((first i64) (last i64) (flags i64)) -> i64)
+  (extern-c c-ioctl "als_linux_ioctl" ((fd i64) (req i64) (arg u64)) -> i64)
+  (extern-c c-mmap "als_linux_mmap" ((addr c-ptr) (n i64) (prot i64) (flags i64) (fd i64) (off i64)) -> i64)
+  (extern-c c-munmap "als_linux_munmap" ((addr c-ptr) (n i64)) -> i64)
+  (extern-c c-ppoll "als_linux_ppoll" ((fds c-ptr) (n i64) (ts c-ptr) (mask c-ptr) (size i64)) -> i64)
+  (extern-c c-signalfd4 "als_linux_signalfd4" ((fd i64) (mask c-ptr) (size i64) (flags i64)) -> i64)
+  (extern-c c-sigprocmask "als_linux_rt_sigprocmask" ((how i64) (new c-ptr) (old c-ptr) (size i64)) -> i64)
+  (extern-c c-socketpair "als_linux_socketpair" ((domain i64) (type i64) (proto i64) (sv c-ptr)) -> i64)
+  (extern-c c-sendmsg "als_linux_sendmsg" ((fd i64) (msg c-ptr) (flags i64)) -> i64)
+  (extern-c c-recvmsg "als_linux_recvmsg" ((fd i64) (msg c-ptr) (flags i64)) -> i64)
+  (extern-c c-clock-gettime "als_linux_clock_gettime" ((clk i64) (ts c-ptr)) -> i64)
+  (extern-c c-nanosleep "als_linux_nanosleep" ((req c-ptr) (rem c-ptr)) -> i64)
+  (extern-c c-getrandom "als_linux_getrandom" ((buf c-ptr) (n i64) (flags i64)) -> i64)
+
+  ;; ---- Constants with one value on both machines ----
+
+  (def EINTR () -> i64 4)
+  (def EBADF () -> i64 9)
+  (def EINVAL () -> i64 22)
+  (def EMSGSIZE () -> i64 90)
+  (def AT-FDCWD () -> i64 -100)
+  (def O-RDONLY () -> i64 0)
+  (def O-WRONLY () -> i64 1)
+  (def O-RDWR () -> i64 2)
+  (def O-CREAT () -> i64 64)
+  (def O-NONBLOCK () -> i64 2048)
+  (def O-CLOEXEC () -> i64 524288)
+  (def SOCK-STREAM () -> i64 1)
+  (def SOCK-DGRAM () -> i64 2)
+  (def SOCK-SEQPACKET () -> i64 5)
+  (def SOCK-NONBLOCK () -> i64 2048)
+  (def SOCK-CLOEXEC () -> i64 524288)
+  (def POLLIN () -> i64 1)
+  (def POLLOUT () -> i64 4)
+  (def POLLERR () -> i64 8)
+  (def POLLHUP () -> i64 16)
+  (def SIGKILL () -> i64 9)
+  (def SIGTERM () -> i64 15)
+  (def SIGCHLD () -> i64 17)
+  (def WNOHANG () -> i64 1)
+  (def CLONE-NEWIPC () -> i64 134217728)
+  (def CLONE-NEWNET () -> i64 1073741824)
+  (def CLOCK-REALTIME () -> i64 0)
+  (def CLOCK-MONOTONIC () -> i64 1)
+  (def PROT-READ () -> i64 1)
+  (def PROT-WRITE () -> i64 2)
+  (def MAP-SHARED () -> i64 1)
+  (def MAP-PRIVATE () -> i64 2)
+  (def MAP-ANONYMOUS () -> i64 32)
+  (def SIG-BLOCK () -> i64 0)
+  (def SIG-UNBLOCK () -> i64 1)
+  (def SIG-SETMASK () -> i64 2)
+
+  ;; ---- Checks and buffers ----
+
+  ;; Runs f on a zeroed buffer of n bytes outside the heap and frees it.
+  (def- (with-buf a) ((n i64) (f (fn (int) a !ffi))) -> a !ffi
+    (let* ((p (ffi-alloc-buf n)) (v (f p)))
+      (ffi-free-buf p n)
+      v))
+  ;; True for a value that the kernel reads as the same 32-bit descriptor.
+  (def- fd? ((fd i64)) -> bool (and (fx>= fd -2147483648) (fx<= fd 2147483647)))
+  ;; True for a uid or gid, or -1 for no change.
+  (def- id? ((v i64)) -> bool (and (fx>= v -1) (fx< v 4294967295)))
+  ;; True if all of vs are ids, which excludes -1.
+  (def- ids? ((vs (list i64))) -> bool (or (null vs) (and (fx>= (car vs) 0) (id? (car vs)) (ids? (cdr vs)))))
+  ;; 0 if s can go to the kernel as a C string of at most a page, else -EINVAL or -ENAMETOOLONG.
+  (def- cstr-err ((s str)) -> i64
+    (cond ((fx>= (len s) 4096) -36) ((fx>= (bytes-find-byte s 0 0) 0) -22) (t 0)))
+  ;; The first such error in ss, or 0.
+  (def- cstrs-err ((ss (list str))) -> i64
+    (if (null ss) 0 (let ((e (cstr-err (car ss)))) (if (fx< e 0) e (cstrs-err (cdr ss))))))
+  ;; True if n bytes fit into one transfer.
+  (def- size? ((n i64)) -> bool (and (fx>= n 0) (fx<= n 268435456)))
+  ;; n, or 1 for 0, as there are no empty buffers.
+  (def- room ((n i64)) -> i64 (if (fx= n 0) 1 n))
+  ;; n rounded up to a multiple of 8, the alignment of control messages.
+  (def- align8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
+  ;; Sets the masked bits without changing bits that are already set. Alien's fxor is OR, not fxxor (XOR).
+  (def- set-bits ((word i64) (mask i64)) -> i64 (fxor word mask))
+  ;; Converts signed syscall words to their unsigned bit patterns and leaves tagged addresses intact.
+  (def- syscall-word ((word int)) -> int
+    (if (and (< word 0) (>= word -9223372036854775808)) (+ word 18446744073709551616) word))
+  ;; Stores 32-bit words from off on.
+  (def- write-i32s ((p int) (off i64) (vs (list i64))) -> i64 !ffi
+    (if (null vs) off (progn (ffi-write-i32 p off (car vs)) (write-i32s p (fx+ off 4) (cdr vs)))))
+
+  ;; ---- Machine ----
+
+  ;; ELF machine number: 62 for x86-64, 183 for AArch64.
+  (def sys-arch () -> i64 !ffi (c-arch))
+  ;; O_DIRECTORY. Like O_NOFOLLOW it has another bit on AArch64.
+  (def o-directory () -> i64 !ffi (if (fx= (c-arch) 183) 16384 65536))
+  ;; O_NOFOLLOW, which refuses a symbolic link as the last part of a path.
+  (def o-nofollow () -> i64 !ffi (if (fx= (c-arch) 183) 32768 131072))
+
+  ;; ---- File systems and power ----
+
+  ;; mount(2). Empty data counts as none.
+  (def sys-mount ((src str) (target str) (fstype str) (flags i64) (data str)) -> i64 !ffi
+    (let ((e (cstrs-err (list src target fstype data))))
+      (cond ((fx< e 0) e)
+            ((fx= (len data) 0) (c-mount-nodata src target fstype flags 0))
+            (t (c-mount src target fstype flags data)))))
+  ;; umount2(2).
+  (def sys-umount2 ((target str) (flags i64)) -> i64 !ffi
+    (let ((e (cstr-err target))) (if (fx< e 0) e (c-umount2 target flags))))
+  ;; Writes all file systems back.
+  (def sys-sync () -> i64 !ffi (c-sync))
+  ;; reboot(2) with LINUX_REBOOT_CMD cmd, such as 0x4321fedc to power off. Doesn't sync.
+  (def sys-reboot ((cmd i64)) -> i64 !ffi (c-reboot 4276215469 672274793 cmd 0))
+
+  ;; ---- Processes ----
+
+  ;; Forks with clone(2) flags: 0 in the child, its pid in the parent. An explicit exit signal must be SIGCHLD.
+  ;; Only single-threaded callers may continue in Alien code in the child. It must end in execve or exit_group.
+  (def sys-fork ((flags i64)) -> i64 !ffi
+    (let ((sig (fxand flags 255)))
+      (if (or (fx= sig 0) (fx= sig (SIGCHLD))) (c-clone-fork (set-bits flags (SIGCHLD)) 0) -22)))
+  ;; n plus the bytes that the strings xs take with their final zero and their address.
+  (def- strs-size ((xs (list str)) (n i64)) -> i64 (if (null xs) n (strs-size (cdr xs) (fx+ n (fx+ 9 (len (car xs)))))))
+  ;; -EINVAL if one of xs has a zero byte in it, else 0.
+  (def- strs-err ((xs (list str))) -> i64
+    (cond ((null xs) 0) ((fx>= (bytes-find-byte (car xs) 0 0) 0) -22) (t (strs-err (cdr xs)))))
+  ;; Stores the strings xs from off on and their addresses from slot on, which ends with the 0 that is there. Returns the
+  ;; offset after the last string.
+  (def- write-strs ((p int) (slot i64) (off i64) (xs (list str))) -> i64 !ffi
+    (if (null xs) off
+      (let ((n (len (car xs))))
+        (ffi-write-i64 p slot (+ p off))
+        (ffi-write-bytes (+ p off) (fx+ n 1) (car xs))
+        (write-strs p (fx+ slot 8) (fx+ off (fx+ n 1)) (cdr xs)))))
+  ;; execve(2) with argv, which includes the program's name, and envp of the form NAME=value. Returns only on failure.
+  (def sys-execve ((path str) (argv (list str)) (envp (list str))) -> i64 !ffi
+    (let ((e (cstr-err path)) (e2 (strs-err (append argv envp))) (env (fx* 8 (fx+ 1 (length argv)))))
+      (if (or (fx< e 0) (fx< e2 0)) (if (fx< e 0) e e2)
+        (with-buf (fx+ 16 (strs-size envp (strs-size argv 0)))
+          (lambda ((p int)) -> i64
+            (write-strs p env (write-strs p 0 (fx+ env (fx* 8 (fx+ 1 (length envp)))) argv) envp)
+            (c-execve path p (+ p env)))))))
+  ;; Single-threaded callers only: both setup and sys-execve can use the Alien runtime. After forking a multithreaded
+  ;; GC'd program, only raw execve (with prepared arguments) or exit_group is supported, not runtime calls or setup.
+  ;; Returns the child's pid. The child exits with 126 if setup fails or raises, or 127 if execve fails. It inherits
+  ;; the signal mask, so a caller that blocks signals for a signalfd unblocks them in setup.
+  (def sys-spawn ((flags i64) (path str) (argv (list str)) (envp (list str)) (setup (fn () i64 !ffi))) -> i64 (!ffi !try)
+    (let ((pid (sys-fork flags)))
+      (if (fx= pid 0)
+        (let ((done (xa-try (lambda () (if (fx= (setup) 0) (progn (sys-execve path argv envp) 127) 126)))))
+          (c-exit-group (if (eq (at done 0) 'ok) (at done 1) 126)))
+        pid)))
+  ;; The pid that wait4 returned, 0 with WNOHANG and nothing to report, or -errno, and the wait status.
+  (struct WaitRes (pid i64) (status i64))
+  ;; wait4(2).
+  (def sys-wait4 ((pid i64) (options i64)) -> WaitRes !ffi
+    (with-buf 8 (lambda ((p int)) -> WaitRes
+      (let ((rc (c-wait4 pid p options 0))) (make-waitres rc (if (fx> rc 0) (ffi-read-i32 p 0) 0))))))
+  ;; Exit code of a wait status, 128 + n for a child that signal n ended, or -1 for one that only stopped or continued.
+  (def wait-code ((status i64)) -> i64
+    (let ((sig (fxand status 127)))
+      (cond ((fx= sig 0) (fxand (fxshr status 8) 255)) ((fx= sig 127) -1) (t (fx+ 128 sig)))))
+  ;; kill(2). Signal 0 only checks that the process is there.
+  (def sys-kill ((pid i64) (sig i64)) -> i64 !ffi (if (fd? pid) (c-kill pid sig) -3))
+  ;; Ends all threads. Doesn't return.
+  (def sys-exit-group ((code i64)) -> i64 !ffi (c-exit-group code))
+  ;; getpid(2).
+  (def sys-getpid () -> i64 !ffi (c-getpid))
+  ;; sched_yield(2).
+  (def sys-sched-yield () -> i64 !ffi (c-sched-yield))
+
+  ;; ---- Credentials and limits ----
+
+  ;; Replaces the supplementary groups.
+  (def sys-setgroups ((gids (list i64))) -> i64 !ffi
+    (if (not (ids? gids)) -22
+      (with-buf (room (fx* 4 (length gids))) (lambda ((p int)) -> i64
+        (write-gids p 0 gids)
+        (c-setgroups (length gids) p)))))
+  ;; Stores the ids as unsigned 32-bit words from off on.
+  (def- write-gids ((p int) (off i64) (gids (list i64))) -> i64 !ffi
+    (if (null gids) off
+      (let ((g (car gids)))
+        (ffi-write-i32 p off (if (fx> g 2147483647) (fx- g 4294967296) g))
+        (write-gids p (fx+ off 4) (cdr gids)))))
+  ;; Sets the real, effective and saved gid. -1 keeps one.
+  (def sys-setresgid ((rgid i64) (egid i64) (sgid i64)) -> i64 !ffi
+    (if (and (id? rgid) (id? egid) (id? sgid)) (c-setresgid rgid egid sgid) -22))
+  ;; Sets the real, effective and saved uid. -1 keeps one. Drop groups and gids first.
+  (def sys-setresuid ((ruid i64) (euid i64) (suid i64)) -> i64 !ffi
+    (if (and (id? ruid) (id? euid) (id? suid)) (c-setresuid ruid euid suid) -22))
+  ;; Sets this thread's capability sets, each a mask with bit n for capability n.
+  (def sys-capset ((effective i64) (permitted i64) (inheritable i64)) -> i64 !ffi
+    (if (or (fx< effective 0) (fx< permitted 0) (fx< inheritable 0)) -22
+      (with-buf 32 (lambda ((p int)) -> i64
+        (ffi-write-i64 p 0 537396514)                          ;; _LINUX_CAPABILITY_VERSION_3 and pid 0
+        (write-caps p 8 effective)
+        (write-caps p 12 permitted)
+        (write-caps p 16 inheritable)
+        (c-capset p (+ p 8))))))
+  ;; Stores the lower half of mask at off and the upper half in the second of the two records.
+  (def- write-caps ((p int) (off i64) (mask i64)) -> i64 !ffi
+    (ffi-write-u16 p off (fxand mask 65535))
+    (ffi-write-u16 p (fx+ off 2) (fxand (fxshr mask 16) 65535))
+    (ffi-write-i32 p (fx+ off 12) (fxshr mask 32))
+    0)
+  ;; prctl(2). Arguments can be tagged addresses or signed integers passed as 64-bit words.
+  (def sys-prctl ((opt i64) (a2 int) (a3 int) (a4 int) (a5 int)) -> i64 !ffi
+    (c-prctl opt (syscall-word a2) (syscall-word a3) (syscall-word a4) (syscall-word a5)))
+  ;; Sets both limits of a resource for this process. -1 means unlimited.
+  (def sys-setrlimit ((resource i64) (soft i64) (hard i64)) -> i64 !ffi
+    (with-buf 16 (lambda ((p int)) -> i64
+      (ffi-write-i64 p 0 soft)
+      (ffi-write-i64 p 8 hard)
+      (c-prlimit64 0 resource p 0))))
+  ;; Both limits of a resource, soft first. -1 means unlimited.
+  (def sys-getrlimit ((resource i64)) -> (r/Result (pair int int) i64) !ffi
+    (with-buf 16 (lambda ((p int)) -> (r/Result (pair int int) i64)
+      (let ((rc (c-prlimit64 0 resource 0 p)))
+        (if (fx< rc 0) (r/Err rc) (r/Ok (cons (ffi-read-i64 p 0) (ffi-read-i64 p 8))))))))
+
+  ;; ---- Descriptors and files ----
+
+  ;; openat(2) with flags such as O-RDWR and O-CLOEXEC. mode counts only for a new file.
+  (def sys-openat ((dirfd i64) (path str) (flags i64) (mode i64)) -> i64 !ffi
+    (let ((e (cstr-err path))) (cond ((not (fd? dirfd)) -9) ((fx< e 0) e) (t (c-openat dirfd path flags mode)))))
+  ;; mkdirat(2).
+  (def sys-mkdirat ((dirfd i64) (path str) (mode i64)) -> i64 !ffi
+    (let ((e (cstr-err path))) (cond ((not (fd? dirfd)) -9) ((fx< e 0) e) (t (c-mkdirat dirfd path mode)))))
+  ;; close(2). The descriptor is gone even after -EINTR.
+  (def sys-close ((fd i64)) -> i64 !ffi (if (fd? fd) (c-close fd) -9))
+  ;; fsync(2).
+  (def sys-fsync ((fd i64)) -> i64 !ffi (if (fd? fd) (c-fsync fd) -9))
+  ;; Makes new a copy of old and closes what new was. O-CLOEXEC is the only flag.
+  (def sys-dup3 ((old i64) (new i64) (flags i64)) -> i64 !ffi (if (and (fd? old) (fd? new)) (c-dup3 old new flags) -9))
+  ;; Closes the descriptors first to last. 4294967295 for last means all from first on.
+  (def sys-close-range ((first i64) (last i64) (flags i64)) -> i64 !ffi
+    (if (and (fx>= first 0) (fx<= first last) (fx<= last 4294967295)) (c-close-range first last flags) -22))
+  ;; Up to n bytes, or "" at the end of the file.
+  (def sys-read ((fd i64) (n i64)) -> (r/Result str i64) !ffi
+    (cond ((not (fd? fd)) (r/Err -9)) ((not (size? n)) (r/Err -22))
+          (t (with-buf (room n) (lambda ((p int)) -> (r/Result str i64)
+               (let ((rc (c-read fd p n))) (if (fx< rc 0) (r/Err rc) (r/Ok (ffi-read-str p rc)))))))))
+  ;; Number of bytes written, which can be fewer than data has.
+  (def sys-write ((fd i64) (data str)) -> i64 !ffi
+    (cond ((not (fd? fd)) -9) ((not (size? (len data))) -22)
+          (t (with-buf (room (len data)) (lambda ((p int)) -> i64
+               (ffi-write-bytes p (len data) data)
+               (c-write fd p (len data)))))))
+  ;; Return value and the main fields of struct stat, which are 0 after an error.
+  (struct FileStat (rc i64) (mode i64) (size int) (dev int) (ino int) (nlink int) (uid i64) (gid i64))
+  ;; fstat(2).
+  (def sys-fstat ((fd i64)) -> FileStat !ffi
+    (with-buf 144 (lambda ((p int)) -> FileStat
+      (let ((rc (if (fd? fd) (c-fstat fd p) -9)) (o (if (fx= (c-arch) 183) 16 24)))
+        (make-filestat rc (read-u32 p o) (ffi-read-i64 p 48) (ffi-read-u64 p 0) (ffi-read-u64 p 8)
+          (if (fx= o 16) (read-u32 p 20) (ffi-read-u64 p 16)) (read-u32 p (fx+ o (if (fx= o 16) 8 4)))
+          (read-u32 p (fx+ o (if (fx= o 16) 12 8))))))))
+  ;; Unsigned 32-bit word at p + off.
+  (def- read-u32 ((p int) (off i64)) -> i64 !ffi (fxand (ffi-read-i32 p off) 4294967295))
+  ;; ioctl(2) with a signed integer or a full-width address, including a tagged one.
+  (def sys-ioctl ((fd i64) (req i64) (arg int)) -> i64 !ffi
+    (if (fd? fd) (c-ioctl fd req (syscall-word arg)) -9))
+  ;; ioctl(2) on a copy of the bytes arg. Returns what the kernel made of them.
+  (def sys-ioctl-buf ((fd i64) (req i64) (arg str)) -> (r/Result str i64) !ffi
+    (if (not (fd? fd)) (r/Err -9)
+      (with-buf (room (len arg)) (lambda ((p int)) -> (r/Result str i64)
+        (ffi-write-bytes p (len arg) arg)
+        (let ((rc (c-ioctl fd req p))) (if (fx< rc 0) (r/Err rc) (r/Ok (ffi-read-str p (len arg)))))))))
+
+  ;; ---- Memory ----
+
+  ;; mmap(2): an address for the ffi-read and ffi-write functions, or -errno.
+  (def sys-mmap ((addr int) (n i64) (prot i64) (flags i64) (fd i64) (off i64)) -> i64 !ffi
+    (if (fd? fd) (c-mmap addr n prot flags fd off) -9))
+  ;; Maps n bytes of zeroed private memory for reading and writing.
+  (def sys-mmap-anon ((n i64)) -> i64 !ffi (c-mmap 0 n 3 34 -1 0))
+  ;; munmap(2). Nothing may use the range any more.
+  (def sys-munmap ((addr int) (n i64)) -> i64 !ffi (c-munmap addr n))
+
+  ;; ---- Events and signals ----
+
+  ;; A descriptor, the events to wait for and, in a result, those that happened.
+  (struct PollFd (fd i64) (events i64) (revents i64))
+  ;; Number of ready descriptors, 0 after the timeout or -errno, and the descriptors in their order.
+  (struct PollRes (rc i64) (fds (list PollFd)))
+  ;; Stores struct pollfd records from off on.
+  (def- write-pollfds ((p int) (off i64) (fds (list PollFd))) -> i64 !ffi
+    (if (null fds) off
+      (progn (ffi-write-i32 p off (pollfd-fd (car fds)))
+             (ffi-write-u16 p (fx+ off 4) (pollfd-events (car fds)))
+             (write-pollfds p (fx+ off 8) (cdr fds)))))
+  ;; fds with the events that the kernel reported in those records.
+  (def- read-pollfds ((p int) (off i64) (fds (list PollFd)) (acc (list PollFd))) -> (list PollFd) !ffi
+    (if (null fds) (reverse acc)
+      (read-pollfds p (fx+ off 8) (cdr fds)
+        (cons (pollfd-with-revents (car fds) (ffi-read-u16 p (fx+ off 6))) acc))))
+  ;; True if every descriptor fits into 32 bits. A negative one is ignored by the kernel.
+  (def- pollfds? ((fds (list PollFd))) -> bool (or (null fds) (and (fd? (pollfd-fd (car fds))) (pollfds? (cdr fds)))))
+  ;; poll(2) through ppoll. A negative timeout waits forever.
+  (def sys-poll ((fds (list PollFd)) (timeout-ms i64)) -> PollRes !ffi
+    (if (not (pollfds? fds)) (make-pollres -9 fds)
+      (with-buf (fx+ 16 (fx* 8 (length fds))) (lambda ((p int)) -> PollRes
+        (write-ns p timeout-ms 1000)
+        (write-pollfds p 16 fds)
+        (let ((rc (c-ppoll (+ p 16) (length fds) (if (fx< timeout-ms 0) 0 p) 0 0)))
+          (make-pollres rc (if (fx< rc 0) fds (read-pollfds p 16 fds nil))))))))
+  ;; Stores v, counted in 1/per seconds, as a timespec.
+  (def- write-ns ((p int) (v i64) (per i64)) -> i64 !ffi
+    (ffi-write-i64 p 0 (fx/ v per))
+    (ffi-write-i64 p 8 (fx* (fxmod v per) (fx/ 1000000000 per)))
+    0)
+
+  ;; Sets the bit of each signal, 1 to 64, in the mask at p. False if there is another number.
+  (def- write-sigset ((p int) (sigs (list i64))) -> bool !ffi
+    (cond ((null sigs) t)
+          ((or (fx< (car sigs) 1) (fx> (car sigs) 64)) nil)
+          (t (let* ((bit (fx- (car sigs) 1)) (at-byte (fxshr bit 3)))
+               (ffi-write-u8 p at-byte (set-bits (ffi-read-u8 p at-byte) (fxshl 1 (fxand bit 7))))
+               (write-sigset p (cdr sigs))))))
+  ;; Descriptor that reports the signals sigs, which the caller blocks. fd is -1 for a new one.
+  (def sys-signalfd4 ((fd i64) (sigs (list i64)) (flags i64)) -> i64 !ffi
+    (if (not (fd? fd)) -9
+      (with-buf 8 (lambda ((p int)) -> i64 (if (write-sigset p sigs) (c-signalfd4 fd p 8 flags) -22)))))
+  ;; Changes this thread's signal mask by sigs: how is SIG-BLOCK, SIG-UNBLOCK or SIG-SETMASK.
+  (def sys-sigprocmask ((how i64) (sigs (list i64))) -> i64 !ffi
+    (with-buf 8 (lambda ((p int)) -> i64 (if (write-sigset p sigs) (c-sigprocmask how p 0 8) -22))))
+  ;; A signal read from a signalfd: its number, and the sender's pid and uid. For SIGCHLD also the child's exit code or
+  ;; signal.
+  (struct SigInfo (signo i64) (pid i64) (uid i64) (status i64))
+  ;; Takes one signal from a signalfd.
+  (def sys-read-siginfo ((fd i64)) -> (r/Result SigInfo i64) !ffi
+    (with-buf 128 (lambda ((p int)) -> (r/Result SigInfo i64)
+      (let ((rc (if (fd? fd) (c-read fd p 128) -9)))
+        (cond ((fx< rc 0) (r/Err rc)) ((fx< rc 128) (r/Err -22))
+              (t (r/Ok (make-siginfo (ffi-read-i32 p 0) (ffi-read-i32 p 12) (read-u32 p 16) (ffi-read-i32 p 40)))))))))
+
+  ;; ---- Sockets ----
+
+  ;; Two connected Unix sockets of a type, with any SOCK flags in it.
+  (def sys-socketpair ((type i64)) -> (r/Result (pair i64 i64) i64) !ffi
+    (with-buf 8 (lambda ((p int)) -> (r/Result (pair i64 i64) i64)
+      (let ((rc (c-socketpair 1 type 0 p)))
+        (if (fx< rc 0) (r/Err rc) (r/Ok (cons (ffi-read-i32 p 0) (ffi-read-i32 p 4))))))))
+
+  ;; Message buffers: struct msghdr at 0, its iovec at 64, room for the control message with nfds descriptors at 80, then
+  ;; the data.
+  (def- data-off ((nfds i64)) -> i64 (if (fx= nfds 0) 80 (fx+ 96 (align8 (fx* 4 nfds)))))
+  ;; Fills in the header for n bytes of data and room for exactly nfds descriptors.
+  (def- write-msghdr ((p int) (nfds i64) (n i64)) -> i64 !ffi
+    (ffi-write-i64 p 16 (+ p 64))
+    (ffi-write-i64 p 24 1)
+    (ffi-write-i64 p 64 (+ p (data-off nfds)))
+    (ffi-write-i64 p 72 n)
+    (if (fx> nfds 0)
+      (progn (ffi-write-i64 p 32 (+ p 80))
+             (ffi-write-i64 p 40 (fx+ 16 (fx* 4 nfds)))))
+    0)
+  ;; True if every descriptor fits into 32 bits.
+  (def- fds? ((fds (list i64))) -> bool (or (null fds) (and (fd? (car fds)) (fds? (cdr fds)))))
+  ;; Sends data and copies of the descriptors fds, at most 253, in one message. A stream needs a byte of data for them.
+  ;; Returns the number of bytes sent. A closed peer gives -EPIPE, without SIGPIPE.
+  (def sys-sendmsg ((fd i64) (data str) (fds (list i64)) (flags i64)) -> i64 !ffi
+    (let ((k (length fds)))
+      (cond ((not (and (fd? fd) (fds? fds))) -9)
+            ((or (fx> k 253) (not (size? (len data)))) -22)
+            (t (with-buf (fx+ (data-off k) (room (len data))) (lambda ((p int)) -> i64
+                 (write-msghdr p k (len data))
+                 (if (fx> k 0)
+                   (progn (ffi-write-i64 p 80 (fx+ 16 (fx* 4 k)))
+                          (write-i32s p 88 (cons 1 (cons 1 fds))))) ;; SOL_SOCKET, SCM_RIGHTS
+                 (ffi-write-bytes (+ p (data-off k)) (room (len data)) data)
+                 (c-sendmsg fd p (set-bits flags 16384))))))))
+  ;; Number of bytes received, 0 from a closed peer or -errno, the bytes, and the received descriptors, which the caller
+  ;; owns.
+  (struct RecvMsg (rc i64) (data str) (fds (list i64)))
+  ;; Puts the descriptors between off and end in front of acc.
+  (def- read-fds ((p int) (off i64) (end i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx> (fx+ off 4) end) acc (read-fds p (fx+ off 4) end (cons (ffi-read-i32 p off) acc))))
+  ;; Descriptors in the control messages between off and end, newest first.
+  (def- control-fds ((p int) (off i64) (end i64) (acc (list i64))) -> (list i64) !ffi
+    (if (fx> (fx+ off 16) end) acc
+      (let ((n (ffi-read-i64 p off)))
+        (if (or (< n 16) (> n (fx- end off))) acc
+          (control-fds p (fx+ off (align8 n)) end
+            (if (and (fx= (ffi-read-i32 p (fx+ off 8)) 1) (fx= (ffi-read-i32 p (fx+ off 12)) 1))
+              (read-fds p (fx+ off 16) (fx+ off n) acc) acc))))))
+  ;; Closes fds and returns 0.
+  (def- close-all ((fds (list i64))) -> i64 !ffi (if (null fds) 0 (progn (c-close (car fds)) (close-all (cdr fds)))))
+  ;; Receives a message of at most n bytes and max-fds descriptors, which get close-on-exec. If the message has more of
+  ;; either, the result is -EMSGSIZE, and all of its descriptors are closed. QEMU's user mode doesn't report too many.
+  (def sys-recvmsg ((fd i64) (n i64) (max-fds i64) (flags i64)) -> RecvMsg !ffi
+    (cond ((not (fd? fd)) (make-recvmsg -9 "" nil))
+          ((or (not (size? n)) (fx< max-fds 0) (fx> max-fds 253)) (make-recvmsg -22 "" nil))
+          (t (with-buf (fx+ (data-off max-fds) (room n)) (lambda ((p int)) -> RecvMsg
+               (write-msghdr p max-fds n)
+               (let ((rc (c-recvmsg fd p (set-bits flags 1073741824)))) ;; MSG_CMSG_CLOEXEC
+                 (if (fx< rc 0) (make-recvmsg rc "" nil)
+                   (let ((fds (control-fds p 80 (fx+ 80 (ffi-read-i64 p 40)) nil)))
+                     (if (fx= (fxand (ffi-read-i32 p 48) 40) 0) ;; MSG_TRUNC, MSG_CTRUNC
+                       (make-recvmsg rc (ffi-read-str (+ p (data-off max-fds)) rc) (reverse fds))
+                       (progn (close-all fds) (make-recvmsg -90 "" nil)))))))))))
+
+  ;; ---- Time and randomness ----
+
+  ;; Nanoseconds of a clock, or -errno.
+  (def sys-clock-ns ((clk i64)) -> int !ffi
+    (with-buf 16 (lambda ((p int)) -> int
+      (let ((rc (c-clock-gettime clk p))) (if (fx< rc 0) rc (+ (* (ffi-read-i64 p 0) 1000000000) (ffi-read-i64 p 8)))))))
+  ;; Sleeps for ns nanoseconds, or until a signal.
+  (def sys-nanosleep ((ns i64)) -> i64 !ffi
+    (if (fx< ns 0) -22 (with-buf 16 (lambda ((p int)) -> i64 (write-ns p ns 1000000000) (c-nanosleep p 0)))))
+  ;; n random bytes. Waits until the kernel's generator is ready.
+  (def sys-getrandom ((n i64)) -> (r/Result str i64) !ffi
+    (if (not (size? n)) (r/Err -22)
+      (with-buf (room n) (lambda ((p int)) -> (r/Result str i64)
+        (let ((rc (fill-random p 0 n))) (if (fx< rc 0) (r/Err rc) (r/Ok (ffi-read-str p n))))))))
+  ;; Fills p + off to p + n, going on after a signal. Returns 0 or -errno.
+  (def- fill-random ((p int) (off i64) (n i64)) -> i64 !ffi
+    (if (fx>= off n) 0
+      (let ((rc (c-getrandom (+ p off) (fx- n off) 0)))
+        (cond ((fx>= rc 0) (fill-random p (fx+ off rc) n)) ((fx= rc -4) (fill-random p off n)) (t rc))))))
