@@ -3,16 +3,16 @@
 
 ;; Load or store the word at p. A call is smaller than a checked access, so only hot loops do without.
 (def- get ((m (slice u8)) (p i64)) -> i64 (return (load-u32 m p)))
-(def- set ((m (slice u8 mut)) (p i64) (v i64)) -> i64
+(def- set ((m (slice u8 mut)) (p i64) (v i64)) -> void
   (put-u32! m p (bit-and v 0xffffffff))
-  (return 0))
+  (return))
 
 ;; Clear n bytes, a multiple of 8.
-(def- clear ((m (slice u8 mut)) (p i64) (n i64)) -> i64
+(def- clear ((m (slice u8 mut)) (p i64) (n i64)) -> void
   (while (> n 0)
     (set! n (- n 8))
     (put-u64! m (+ p n) 0))
-  (return 0))
+  (return))
 
 ;; Plan the fewest moves that turn a list into another order. `row` starts six rows of n words and four words more. Row
 ;; 0 holds the old place of each element in new order, a permutation. The leaf stores the elements to move, from the
@@ -99,11 +99,11 @@
     (return p)))
 
 ;; Copy n bytes.
-(def- copy ((m (slice u8 mut)) (to i64) (from i64) (n i64)) -> i64
+(def- copy ((m (slice u8 mut)) (to i64) (from i64) (n i64)) -> void
   (while (> n 0)
     (set! n (- n 1))
     (put! m (+ to n) (at m (+ from n))))
-  (return 0))
+  (return))
 
 ;; 1 if two byte ranges are equal.
 (def- same-bytes ((m (slice u8)) (a i64) (n i64) (b i64) (k i64)) -> i64
@@ -274,7 +274,7 @@
             (if (!= post 0) (progn (call-leaf set m at (- i 1)) (set! at (+ at 4))))
             (set! p (+ p 144))
             (if (= up 0)
-              (progn (while (and (< i n) (!= (load-u32 m p) 0)) (set! i (+ i 1)) (set! p (+ p 144))) (break)))
+              (progn (while (and (< i n) (!= (call-leaf get m p) 0)) (set! i (+ i 1)) (set! p (+ p 144))) (break)))
             (if (and (< i n) (= (load-u32 m p) up)) (break))
             (set! p (+ tree (- (* up 144) 68)))
             (if (!= (+ (call-leaf get m (+ p 4)) (call-leaf get m (+ p 8))) i) (return -1))
@@ -300,12 +300,12 @@
 
 ;; Enter the position of the nonzero word at each `step` from a on, below `end`, the last one first. So `seek` finds the
 ;; latest of several edits of a field.
-(def- index ((m (slice u8 mut)) (r (ptr u32)) (a i64) (end i64) (step i64)) -> i64
+(def- index ((m (slice u8 mut)) (r (ptr u32)) (a i64) (end i64) (step i64)) -> void
   (while (> end a)
     (set! end (- end step))
     (let ((key i64 (call-leaf get m end)))
       (if (!= key 0) (call-leaf seek m r key 0 end))))
-  (return 0))
+  (return))
 
 ;; Give a text field a new revision if its text differs from what the host shows, which is the staged edit if there's
 ;; one and else the old text. Revisions of the app are odd. Return 1 if they ran out.
@@ -381,7 +381,7 @@
     (set! max (- (field-get Node content n 0) (field-get Node h n 0)))
     (if (< max 0) (set! max 0))
     (if (> y max) (set! y max))
-    (field-put! Node look n 0 look)
+    (field-put! Node look n 0 (bit-and look 0xffffffff))
     (field-put! Node jump n 0 (bit-and gen 0xffffffff))
     (field-put! Node scroll n 0 (if (< y 0) 0 y))
     (field-put! Node max_scroll n 0 max)
@@ -460,11 +460,14 @@
         (if (or (= kind 6) (= kind 9) (and (= kind 8) (!= full 2)))
           (set! spent (bit-or spent (call-leaf settle m r p o full))))
         (set! kind (if (or (!= full 0) (= o 0) (= kind 8) (= kind 9)) 0 (call-leaf same-state m r p o)))
-        (if (= kind 0) (progn (put-u32! m list i) (set! list (+ list 4)))))
+        (if (= kind 0) (progn (put-u32! m list (bit-and i 0xffffffff)) (set! list (+ list 4)))))
       (set! k (+ k 1)))
     (put-u32! m (+ fresh 8) (bit-and next 0xffffffff))
     (ptr-put-u32! r (offsetof Rec listed) (bit-and (- list (ptr-load-u32 r (offsetof Rec list))) 0xffffffff))
     (return (if (>= next 0xffffff00) 1 spent))))
+
+;; Store eight bytes at p.
+(def- set8 ((m (slice u8 mut)) (p i64) (v i64)) -> void (put-u64! m p v) (return))
 
 ;; Move the surviving children of the node at p that changed their relative order.
 (def- move ((m (slice u8 mut)) (r (ptr u32 mut)) (p i64)) -> i64
@@ -476,7 +479,7 @@
          (c i64 (+ (ptr-load-u32 r (offsetof Rec fresh)) (+ (* (call-leaf get m (+ p 16)) 144) 64))) (i i64 rank)
          (row i64 (+ rank on)) (k i64 0))
     (if (= rank 0) (return -7))
-    (ptr-put-u32! r (offsetof Rec mem) mem)
+    (ptr-put-u32! r (offsetof Rec mem) (bit-and mem 0xffffffff))
     (while (< i row)
       (call-leaf set m i k)
       (if (!= (call-leaf get m (+ i inverse)) 0) (set! k (+ k 1)))
@@ -497,7 +500,7 @@
     (set! i (+ row k))
     (while (> c 0)
       (let ((q i64 (call-leaf op m r 13 6 pid)))
-        (put-u64! m (+ q 5) (bit-or (call-leaf get m (call-leaf get m (+ row (* (call-leaf get m i) 4))))
+        (call-leaf set8 m (+ q 5) (bit-or (call-leaf get m (call-leaf get m (+ row (* (call-leaf get m i) 4))))
                                     (shl (call-leaf get m (+ i k)) 32))))
       (set! i (+ i 4))
       (set! c (- c 1)))
@@ -535,7 +538,7 @@
           (let* ((x i64 (load-u32 m (+ from i)))
                  (id i64 (load-u32 m (+ (+ fresh 72) (* x 144))))
                  (d i64 (+ table (bit-and (shl (shr id shift) 2) (- digits 4)))) (c i64 (load-u32 m d)))
-            (if (!= fill 0) (put-u32! m c x))
+            (if (!= fill 0) (put-u32! m c (bit-and x 0xffffffff)))
             (put-u32! m d (bit-and (+ c 4) 0xffffffff)))
           (set! i (+ i 4))))
       (let ((prev i64 from))
@@ -547,7 +550,7 @@
 
 ;; Emit the property at a, which has four words, or if `step` is 8 the binding there. That has two, its event in the
 ;; first byte and its handler.
-(def- put ((m (slice u8 mut)) (r (ptr u32 mut)) (id i64) (a i64) (step i64)) -> i64
+(def- put ((m (slice u8 mut)) (r (ptr u32 mut)) (id i64) (a i64) (step i64)) -> void
   (slice-sub x m a 8)
   (let ((w i64 (load-u32 x 0)) (n i64 0) (q i64 0))
     (if (or (= step 8) (= (shr w 16) 0))
@@ -563,13 +566,13 @@
         (call-leaf set m (+ q 5) (bit-or (bit-and w 65535) (shl n 16)))
         (if (<= (ptr-load-u32 r (offsetof Rec at)) (ptr-load-u32 r (offsetof Rec end)))
             (call-leaf copy m (+ q 9) (+ (ptr-load-u32 r (offsetof Rec fresh)) (call-leaf get m (+ a 8))) n))))
-    (return 0)))
+    (return)))
 
 ;; Emit how the properties, or bindings, of the node with the given id differ from the old ones, by one merge of two
 ;; sorted lists from a to `end` and from b to `last`. `own` is 1 for a text field, or 2 if its text and revision go out,
 ;; and only then.
 (def- merge ((m (slice u8 mut)) (r (ptr u32 mut)) (id i64) (a i64) (end i64) (b i64) (last i64) (step i64)
-             (own i64)) -> i64
+             (own i64)) -> void
   (while (or (< a end) (< b last))
     (let ((u i64 65536) (v i64 65536) (wa i64 0) (wb i64 0) (go i64 1) (q i64 0))
       ;; Keep each entry's first word for the equality check as well as its key for the merge.
@@ -588,24 +591,7 @@
               (if (= step 8) (call-leaf set m (+ q 6) 0))))))
       (if (<= u v) (set! a (+ a step)))
       (if (<= v u) (set! b (+ b step)))))
-  (return 0))
-
-;; Emit the properties and then the bindings of the node at p that differ from the old one at o, or all if o is 0.
-(def- props ((m (slice u8 mut)) (r (ptr u32 mut)) (p i64) (o i64)) -> i64
-  (slice-sub n m p 144)
-  (let* ((a i64 (+ (ptr-load-u32 r (offsetof Rec fresh)) (field-get Node extra n 0)))
-         (u i64 (field-get Node counts n 0)) (id i64 (field-get Node id n 0))
-         (end i64 (+ a (shl (bit-and u 65535) 4))) (last i64 (+ end (shl (shr u 16) 3)))
-         (look i64 (field-get Node look n 0)))
-    (if (= o 0)
-      (while (< a last)
-        (call-leaf put m r id a (if (< a end) 16 8))
-        (set! a (+ a (if (< a end) 16 8))))
-      (let* ((b i64 (+ (ptr-load-u32 r (offsetof Rec old)) (call-leaf get m (+ o 24))))
-             (v i64 (call-leaf get m (+ o 28))) (mid i64 (+ b (shl (bit-and v 65535) 4))))
-        (call-leaf merge m r id a end b mid 16 (if (= (bit-and look 255) 6) (+ (bit-and (shr look 8) 1) 1) 0))
-        (call-leaf merge m r id end last mid (+ mid (shl (shr v 16) 3)) 8 0)))
-    (return 0)))
+  (return))
 
 ;; Write the op at q, all 57 bytes but its tag, that shows the window of the lazy list at p, scrolled to y in generation
 ;; `gen`. The runtime uses this for a turn that only scrolls.
@@ -621,62 +607,12 @@
     (call-leaf set m (+ q 37) (sar start 32))
     (call-leaf set m (+ q 41) y)
     (call-leaf set m (+ q 45) (sar y 32))
-    (call-leaf set m (+ q 49) gen)
-    (call-leaf set m (+ q 53) (call-leaf get m (+ p 96)))
-    (return 0)))
-
-;; Emit the window of a lazy list if it changed, and the offset of a list or scroll view after a jump. A full reset
-;; restores every scroll view instead.
-(def- scroll ((m (slice u8 mut)) (r (ptr u32 mut)) (p i64) (o i64) (full i64)) -> i64
-  (slice-sub n m p 144)
-  (let ((look i64 (field-get Node look n 0)) (tag i64 0) (from i64 1) (q i64 0))
-    (if (!= (bit-and look 1024) 0) (set! tag 14))
-    (if (!= full 0) (set! tag (if (= (bit-and look 255) 8) 15 0)))
-    (if (= (bit-and look 255) 9)
-      (progn
-        (if (!= o 0)
-          (progn
-            ;; The words of a node to compare, five bits each: total, item_h, from, to, gen, jump, scroll,
-            ;; content, h.
-            (set! from 0x3bfedeb16ad251)
-            (while (!= from 0)
-              (if (!= (call-leaf get m (+ p (* (bit-and from 31) 4))) (call-leaf get m (+ o (* (bit-and from 31) 4))))
-                  (break))
-              (set! from (shr from 5)))))
-        (if (!= from 0)
-          (progn
-            (set! q (call-leaf op m r 57 13 0))
-            (call-leaf am_rec_s_window m q p (field-get Node scroll n 0) (field-get Node gen n 0))))))
-    (if (!= tag 0)
-      (progn
-        (set! q (call-leaf op m r 17 tag (field-get Node id n 0)))
-        (slice-sub qn m q 17)
-        (put-u64! qn 5 (load-u64 n 104))
-        (put-u32! qn 13 (field-get Node jump n 0))))
+    (call-leaf set8 m (+ q 49) (bit-or (bit-and gen 0xffffffff) (shl (call-leaf get m (+ p 96)) 32)))
     (return 0)))
 
 ;; The id of node number `i` of the tree at `tree`, or 0 for number 0.
 (def- id-of ((m (slice u8)) (tree i64) (i i64)) -> i64
   (return (if (= i 0) 0 (call-leaf get m (+ tree (- (* i 144) 72))))))
-
-;; Emit the stack of screens of a tree, as one op with all its entries, which don't count as ops.
-(def- stack ((m (slice u8 mut)) (r (ptr u32 mut)) (tree i64)) -> i64
-  (let* ((i i64 (+ tree (call-leaf get m (+ tree 20)))) (n i64 (call-leaf get m (+ tree 16))) (end i64 (+ i (* n 16)))
-         (q i64 (call-leaf op m r 2 3 0)))
-    (ptr-put-u32! r (offsetof Rec ops) (bit-and (- (ptr-load-u32 r (offsetof Rec ops)) n) 0xffffffff))
-    (put! m (+ q 1) (bit-and n 255))
-    (while (< i end)
-      ;; An entry has no tag: its id, its root, its kind, then the length of the title and the title.
-      (let* ((info i64 (call-leaf get m (+ i 8))) (size i64 (shr info 16))
-             (root i64 (call-leaf id-of m tree (call-leaf get m (+ i 4)))))
-        (set! q (call-leaf op m r (+ size 11) 0 0))
-        (call-leaf set m q (call-leaf get m i))
-        (call-leaf set m (+ q 4) root)
-        (call-leaf set m (+ q 7) (bit-or (bit-or (shr root 24) (shl (bit-and info 255) 8)) (shl size 16)))
-        (if (<= (ptr-load-u32 r (offsetof Rec at)) (ptr-load-u32 r (offsetof Rec end)))
-            (call-leaf copy m (+ q 11) (+ tree (call-leaf get m (+ i 12))) size)))
-      (set! i (+ i 16)))
-    (return 0)))
 
 ;; 1 if two trees show the same stack of screens: ids, roots, kinds and titles.
 (def- same-stack ((m (slice u8)) (old i64) (fresh i64)) -> i64
@@ -696,67 +632,8 @@
       (set! n (- n 1)))
     (return 1)))
 
-;; Emit the root and the stack of screens, each only if it changed.
-(def- screens ((m (slice u8 mut)) (r (ptr u32 mut)) (old i64)) -> i64
-  (let* ((fresh i64 (ptr-load-u32 r (offsetof Rec fresh)))
-         (id i64 (call-leaf id-of m fresh (call-leaf get m (+ fresh 12)))) (was i64 0) (same i64 0))
-    (if (!= old 0)
-      (progn (set! was (call-leaf id-of m old (call-leaf get m (+ old 12))))
-             (set! same (call-leaf same-stack m old fresh))))
-    (if (!= id was) (call-leaf op m r 5 2 id))
-    (if (= same 0) (call-leaf stack m r fresh))
-    (return 0)))
-
-;; Remove the old nodes without a new one from their parents, then destroy them, both in post-order.
-(def- remove ((m (slice u8 mut)) (r (ptr u32 mut))) -> i64
-  (let* ((old i64 (ptr-load-u32 r (offsetof Rec old))) (mem i64 (ptr-load-u32 r (offsetof Rec mem)))
-         (inv i64 (ptr-load-u32 r (offsetof Rec inverse)))
-         (order i64 (call-leaf walk m r old 1)) (end i64 (+ order (* (call-leaf get m (+ old 4)) 4))) (i i64 order)
-         (tag i64 4))
-    (if (< order 0) (return order))
-    (ptr-put-u32! r (offsetof Rec mem) mem)
-    (while (< tag 6)
-      (let* ((k i64 (call-leaf get m i)) (p i64 (+ old (+ (* k 144) 64))) (up i64 0))
-        (if (= (call-leaf get m (+ inv (+ (* k 4) 4))) 0)
-          (let ((pid i64 (call-leaf get m (+ p 8))))
-            (if (= tag 5) (call-leaf op m r 5 5 pid)
-              (progn
-                (set! up (call-leaf get m (+ p 12)))
-                (if (!= up 0) (call-leaf set m (+ (call-leaf op m r 9 4 (call-leaf id-of m old up)) 5) pid)))))))
-      (set! i (+ i 4))
-      (if (>= i end) (progn (set! i order) (set! tag (+ tag 1)))))
-    (return 0)))
-
-;; For each node index from i up to `end`, emit the moves of its children and the inserts of the new ones, or of all if
-;; `old` is 0.
-(def- children ((m (slice u8 mut)) (r (ptr u32 mut)) (i i64) (end i64) (old i64)) -> i64
-  (let ((fresh i64 (+ (ptr-load-u32 r (offsetof Rec fresh)) 64)))
-    (while (< i end)
-      (let* ((p i64 (+ fresh (* (load-u32 m i) 144))) (k i64 0) (last i64 0))
-        (slice-sub n m p 144)
-        (let* ((a i64 (+ fresh (* (field-get Node first n 0) 144))) (z i64 (+ a (* (field-get Node count n 0) 144)))
-               (q i64 a))
-          (if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (field-get Node link n 0) 0))
-            (progn
-              ;; Only plan moves if a survivor came before the last one in the old tree.
-              (while (< q z)
-                (let ((link i64 (load-u32 m (+ q 140))))
-                  (if (!= link 0) (progn (if (< link last) (break)) (set! last link))))
-                (set! q (+ q 144)))
-              (if (< q z) (if (!= (call-leaf move m r p) 0) (return -7)))
-              (set! q a)))
-          (while (< q z)
-            (slice-sub c m q 144)
-            (if (or (= old 0) (= (field-get Node link c 0) 0))
-              (put-u64! m (+ (call-leaf op m r 13 7 (field-get Node id n 0)) 5)
-                        (bit-or (field-get Node id c 0) (shl k 32))))
-            (set! k (+ k 1))
-            (set! q (+ q 144)))))
-      (set! i (+ i 4)))
-    (return 0)))
-
 ;; Emit ops of one kind for the listed nodes: 0 properties and bindings, 1 frames, 2 scroll state.
-(def- pass ((m (slice u8 mut)) (r (ptr u32 mut)) (old i64) (full i64) (kind i64)) -> i64
+(def- pass ((m (slice u8 mut)) (r (ptr u32 mut)) (old i64) (full i64) (kind i64)) -> void
   (let* ((fresh i64 (ptr-load-u32 r (offsetof Rec fresh))) (i i64 (ptr-load-u32 r (offsetof Rec list)))
          (end i64 (+ i (ptr-load-u32 r (offsetof Rec listed)))))
     (while (< i end)
@@ -766,8 +643,20 @@
         (if (!= old 0)
           (let ((link i64 (field-get Node link n 0)))
             (if (!= link 0) (set! o (+ old (- (* link 144) 80))))))
+        ;; Properties and bindings first, reusing the checked node view above for every kind.
         (cond
-          ((= kind 0) (call-leaf props m r p o))
+          ((= kind 0) (let* ((a i64 (+ fresh (field-get Node extra n 0)))
+                   (u i64 (field-get Node counts n 0)) (id i64 (field-get Node id n 0))
+                   (end i64 (+ a (shl (bit-and u 65535) 4))) (last i64 (+ end (shl (shr u 16) 3)))
+                   (look i64 (field-get Node look n 0)))
+              (if (= o 0)
+                (while (< a last)
+                  (call-leaf put m r id a (if (< a end) 16 8))
+                  (set! a (+ a (if (< a end) 16 8))))
+                (let* ((b i64 (+ old (call-leaf get m (+ o 24))))
+                       (v i64 (call-leaf get m (+ o 28))) (mid i64 (+ b (shl (bit-and v 65535) 4))))
+                  (call-leaf merge m r id a end b mid 16 (if (= (bit-and look 255) 6) (+ (bit-and (shr look 8) 1) 1) 0))
+                  (call-leaf merge m r id end last mid (+ mid (shl (shr v 16) 3)) 8 0)))))
           ((= kind 1)
            (if (or (= o 0) (!= (load-u64 n 44) (load-u64 m (+ o 44)))
                    (!= (load-u64 n 52) (load-u64 m (+ o 52))))
@@ -776,9 +665,30 @@
                (put-u64! qn 5 (load-u64 n 44))
                (put-u64! qn 13 (load-u64 n 52)))))
           (t
-            (if (= (bit-and (field-get Node look n 0) 254) 8) (call-leaf scroll m r p o full)))))
+            (if (= (bit-and (field-get Node look n 0) 254) 8) (let ((look i64 (field-get Node look n 0)) (tag i64 0) (from i64 1) (q i64 0))
+              (if (!= (bit-and look 1024) 0) (set! tag 14))
+              (if (!= full 0) (set! tag (if (= (bit-and look 255) 8) 15 0)))
+              (if (= (bit-and look 255) 9)
+                (progn
+                  (if (!= o 0)
+                    (progn
+                      ;; The words to compare, five bits each: total, item_h, from, to, gen, jump, scroll, content, h.
+                      (set! from 0x3bfedeb16ad251)
+                      (while (!= from 0)
+                        (if (!= (call-leaf get m (+ p (* (bit-and from 31) 4))) (call-leaf get m (+ o (* (bit-and from 31) 4))))
+                            (break))
+                        (set! from (shr from 5)))))
+                  (if (!= from 0)
+                    (progn
+                      (set! q (call-leaf op m r 57 13 0))
+                      (call-leaf am_rec_s_window m q p (field-get Node scroll n 0) (field-get Node gen n 0))))))
+              (if (!= tag 0)
+                (progn
+                  (set! q (call-leaf op m r 17 tag (field-get Node id n 0)))
+                  (call-leaf set8 m (+ q 5) (load-u64 n 104))
+                  (call-leaf set m (+ q 13) (field-get Node jump n 0)))))))))
       (set! i (+ i 4)))
-    (return 0)))
+    (return)))
 
 ;; Write the rest of the body of a patch in canonical order: root and screens, removals, moves and inserts, then by id
 ;; the properties, frames and scroll state. Return 0 or an error.
@@ -786,16 +696,72 @@
   (let* ((fresh i64 (ptr-load-u32 r (offsetof Rec fresh)))
          (old i64 (if (= full 0) (ptr-load-u32 r (offsetof Rec old)) 0)) (n i64 (call-leaf get m (+ fresh 4)))
          (i i64 (ptr-load-u32 r (offsetof Rec order))))
-    (call-leaf screens m r old)
+    ;; The root and the stack of screens, each only if it changed. Screen entries do not count as ops.
+    (let* ((id i64 (call-leaf id-of m fresh (call-leaf get m (+ fresh 12)))) (was i64 0) (same i64 0))
+      (if (!= old 0)
+        (progn (set! was (call-leaf id-of m old (call-leaf get m (+ old 12))))
+               (set! same (call-leaf same-stack m old fresh))))
+      (if (!= id was) (call-leaf op m r 5 2 id))
+      (if (= same 0) (let* ((i i64 (+ fresh (call-leaf get m (+ fresh 20)))) (n i64 (call-leaf get m (+ fresh 16))) (end i64 (+ i (* n 16)))
+               (q i64 (call-leaf op m r 2 3 0)))
+          (ptr-put-u32! r (offsetof Rec ops) (bit-and (- (ptr-load-u32 r (offsetof Rec ops)) n) 0xffffffff))
+          (put! m (+ q 1) (bit-and n 255))
+          (while (< i end)
+            (let* ((info i64 (call-leaf get m (+ i 8))) (size i64 (shr info 16))
+                   (root i64 (call-leaf id-of m fresh (call-leaf get m (+ i 4)))))
+              (set! q (call-leaf op m r (+ size 11) 0 0))
+              (call-leaf set8 m q (bit-or (call-leaf get m i) (shl root 32)))
+              (call-leaf set m (+ q 7) (bit-or (bit-or (shr root 24) (shl (bit-and info 255) 8)) (shl size 16)))
+              (if (<= (ptr-load-u32 r (offsetof Rec at)) (ptr-load-u32 r (offsetof Rec end)))
+                  (call-leaf copy m (+ q 11) (+ fresh (call-leaf get m (+ i 12))) size)))
+            (set! i (+ i 16))))))
+    ;; Remove old nodes with no new counterpart from their parents, then destroy them, both in post-order.
     (if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec matched)) (call-leaf get m (+ old 4))))
-      (let ((rc i64 (call-leaf remove m r)))
+      (let* ((rc i64 0) (mem i64 (ptr-load-u32 r (offsetof Rec mem))) (inv i64 (ptr-load-u32 r (offsetof Rec inverse)))
+             (order i64 (call-leaf walk m r old 1)) (end i64 (+ order (* (call-leaf get m (+ old 4)) 4))) (j i64 order)
+             (tag i64 4))
+        (if (< order 0) (set! rc order)
+          (progn
+            (ptr-put-u32! r (offsetof Rec mem) (bit-and mem 0xffffffff))
+            (while (< tag 6)
+              (let* ((k i64 (call-leaf get m j)) (p i64 (+ old (+ (* k 144) 64))) (up i64 0))
+                (if (= (call-leaf get m (+ inv (+ (* k 4) 4))) 0)
+                  (let ((pid i64 (call-leaf get m (+ p 8))))
+                    (if (= tag 5) (call-leaf op m r 5 5 pid)
+                      (progn
+                        (set! up (call-leaf get m (+ p 12)))
+                        (if (!= up 0) (call-leaf set m (+ (call-leaf op m r 9 4 (call-leaf id-of m old up)) 5) pid)))))))
+              (set! j (+ j 4))
+              (if (>= j end) (progn (set! j order) (set! tag (+ tag 1)))))))
         (if (!= rc 0) (return rc))))
     ;; Every node but the roots is a child, and each costs one unit. The passes by id cost three for each node.
     (if (!= (call-leaf charge r
                        (- (- (* n 4) (call-leaf get m (+ fresh 16))) (if (= (call-leaf get m (+ fresh 12)) 0) 0 1))) 0)
                        (return -5))
+    ;; Moves and inserts for every node in pre-order, or inserts of all children on a full reset.
     (if (!= i 0)
-      (if (!= (call-leaf children m r i (+ i (* n 4)) old) 0) (return -7)))
+      (let ((base i64 (+ fresh 64)) (end i64 (+ i (* n 4))))
+        (while (< i end)
+          (let* ((p i64 (+ base (* (load-u32 m i) 144))) (k i64 0) (last i64 0))
+            (slice-sub n m p 144)
+            (let* ((a i64 (+ base (* (field-get Node first n 0) 144))) (z i64 (+ a (* (field-get Node count n 0) 144)))
+                   (q i64 a))
+              (if (and (!= old 0) (!= (ptr-load-u32 r (offsetof Rec moved)) 0) (!= (field-get Node link n 0) 0))
+                (progn
+                  (while (< q z)
+                    (let ((link i64 (load-u32 m (+ q 140))))
+                      (if (!= link 0) (progn (if (< link last) (break)) (set! last link))))
+                    (set! q (+ q 144)))
+                  (if (< q z) (if (!= (call-leaf move m r p) 0) (return -7)))
+                  (set! q a)))
+              (while (< q z)
+                (slice-sub c m q 144)
+                (if (or (= old 0) (= (field-get Node link c 0) 0))
+                  (call-leaf set8 m (+ (call-leaf op m r 13 7 (field-get Node id n 0)) 5)
+                            (bit-or (field-get Node id c 0) (shl k 32))))
+                (set! k (+ k 1))
+                (set! q (+ q 144)))))
+          (set! i (+ i 4)))))
     (if (!= (call-leaf sort m r (call-leaf get m (+ fresh 8))) 0) (return -7))
     (call-leaf pass m r old full 0)
     (call-leaf pass m r old full 1)
@@ -820,36 +786,10 @@
   (ptr-put-u32! r (offsetof Rec ops) 0)
   (let ((mem i64 (ptr-load-u32 r (offsetof Rec mem))) (spent i64 (call-leaf number m r full)) (rc i64 0))
     (if (or (< spent 0) (and (= full 0) (!= spent 0))) (set! rc spent) (set! rc (call-leaf emit m r full)))
-    (ptr-put-u32! r (offsetof Rec mem) mem)
+    (ptr-put-u32! r (offsetof Rec mem) (bit-and mem 0xffffffff))
     (if (!= rc 0) (return rc))
     (return (if (or (> (ptr-load-u32 r (offsetof Rec at)) (ptr-load-u32 r (offsetof Rec end)))
                     (> (ptr-load-u32 r (offsetof Rec ops)) 65536)) -8 0))))
-
-;; Allocate the reverse links and the table, match the trees and index the staged ids and the old lists. The table holds
-;; each new node at most twice, then the ids as well.
-(def- link ((m (slice u8 mut)) (r (ptr u32 mut))) -> i64
-  (let* ((old i64 (ptr-load-u32 r (offsetof Rec old)))
-         (n i64 (call-leaf get m (+ (ptr-load-u32 r (offsetof Rec fresh)) 4)))
-         (on i64 (if (= old 0) 0 (call-leaf get m (+ old 4)))) (rc i64 0)
-         (inverse i64 (call-leaf alloc r (+ (* on 4) 4)))
-         (slots i64 (shl 1
-                         (- 64 (clz (+ (+ (* n 2) (if (> n on) n on)) (+ (ptr-load-u32 r (offsetof Rec staged)) 7))))))
-         (table i64 (call-leaf alloc r (+ (* slots 4) 8))))
-    (if (or (= inverse 0) (= table 0)) (return -7))
-    (ptr-put-u32! r (offsetof Rec inverse) (bit-and inverse 0xffffffff))
-    (ptr-put-u32! r (offsetof Rec table) (bit-and table 0xffffffff))
-    (ptr-put-u32! r (offsetof Rec mask) (bit-and (- slots 1) 0xffffffff))
-    (if (!= (call-leaf charge r n) 0) (return -5))
-    (call-leaf clear m inverse (+ (- table inverse) (* slots 4)))
-    (if (!= old 0) (call-leaf link-roots m r))
-    (set! rc (call-leaf match m r n))
-    (if (or (!= rc 0) (= old 0)) (return rc))
-    (call-leaf index m r (ptr-load-u32 r (offsetof Rec scrolls)) (ptr-load-u32 r (offsetof Rec scrolls_end)) 32)
-    (call-leaf index m r (ptr-load-u32 r (offsetof Rec views)) (ptr-load-u32 r (offsetof Rec views_end)) 16)
-    (call-leaf index m r (+ (ptr-load-u32 r (offsetof Rec edits)) 4) (+ (ptr-load-u32 r (offsetof Rec edits_end)) 4) 24)
-    (if (!= (ptr-load-u32 r (offsetof Rec scrolling)) 0)
-        (call-leaf index m r (+ old 104) (+ old (+ (* on 144) 104)) 144))
-    (return 0)))
 
 ;; Reconcile the staged tree with the committed one, if any, and write the patch between them, or a full reset if the
 ;; runtime asked for one, the sequence ran out or an incremental patch doesn't work out. `full` 2 instead recovers the
@@ -866,8 +806,31 @@
         (call-leaf copy m (+ fr back) (+ old back) sz)
         (ptr-put-u32! r (offsetof Rec scrolling) 1))
       (progn
-        (set! rc (call-leaf link m r))
-        (if (!= rc 0) (return rc))
+        ;; Allocate the reverse links and table, match the trees, then index staged ids and old lists.
+        (let* ((n i64 (call-leaf get m (+ (ptr-load-u32 r (offsetof Rec fresh)) 4)))
+               (on i64 (if (= old 0) 0 (call-leaf get m (+ old 4))))
+               (inverse i64 (call-leaf alloc r (+ (* on 4) 4)))
+               (slots i64 (shl 1
+                               (- 64 (clz (+ (+ (* n 2) (if (> n on) n on)) (+ (ptr-load-u32 r (offsetof Rec staged)) 7))))))
+               (table i64 (call-leaf alloc r (+ (* slots 4) 8))))
+          (if (or (= inverse 0) (= table 0)) (return -7))
+          (ptr-put-u32! r (offsetof Rec inverse) (bit-and inverse 0xffffffff))
+          (ptr-put-u32! r (offsetof Rec table) (bit-and table 0xffffffff))
+          (ptr-put-u32! r (offsetof Rec mask) (bit-and (- slots 1) 0xffffffff))
+          (if (!= (call-leaf charge r n) 0) (return -5))
+          (call-leaf clear m inverse (+ (- table inverse) (* slots 4)))
+          (if (!= old 0) (call-leaf link-roots m r))
+          (set! rc (call-leaf match m r n))
+          (if (!= rc 0) (return rc))
+          (if (!= old 0)
+            (progn
+              (call-leaf index m r (ptr-load-u32 r (offsetof Rec scrolls)) (ptr-load-u32 r (offsetof Rec scrolls_end)) 32)
+              (call-leaf index m r (ptr-load-u32 r (offsetof Rec views)) (ptr-load-u32 r (offsetof Rec views_end)) 16)
+              (call-leaf index m r (+ (ptr-load-u32 r (offsetof Rec edits)) 4)
+                         (+ (ptr-load-u32 r (offsetof Rec edits_end)) 4) 24)
+              (if (!= (ptr-load-u32 r (offsetof Rec scrolling)) 0)
+                  (call-leaf index m r (+ old 104) (+ old (+ (* on 144) 104)) 144))))
+          (set! rc 0))
         ;; Fail unless a full reset of the new tree would fit, however short the patch. A bound settles that for most
         ;; trees: 40 bytes for a node's create, insert and frame, 57 more for one that scrolls, and at most 5/4 of what
         ;; the tree stores for the rest. For the others write a trial, unmetered. Under the UI profile a patch that's
@@ -904,7 +867,7 @@
         (ptr-put-u32! r (offsetof Rec next_epoch) (bit-and (+ (ptr-load-u32 r (offsetof Rec next_epoch)) 1) 0xffffffff))
         (ptr-put-u32! r (offsetof Rec seq) 0)))
     (ptr-put-u32! r (offsetof Rec seq) (bit-and (+ (ptr-load-u32 r (offsetof Rec seq)) 1) 0xffffffff))
-    (ptr-put-u32! r (offsetof Rec full) full)
+    (ptr-put-u32! r (offsetof Rec full) (bit-and full 0xffffffff))
     (call-leaf am_rec_s_header m (ptr-load-u32 r (offsetof Rec patch)) full (ptr-load-u32 r (offsetof Rec epoch))
                (ptr-load-u32 r (offsetof Rec seq)) (ptr-load-u32 r (offsetof Rec ops)))
     (return (- (ptr-load-u32 r (offsetof Rec at)) (ptr-load-u32 r (offsetof Rec patch))))))
