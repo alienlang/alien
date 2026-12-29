@@ -70,7 +70,21 @@
                 (with-ok ((rdup (vc/vec-hybrid-rrf (append (mk-rep-pks 1 100 nil) (list 2)) nil 5 60.0)))
                   (and (fx= (len rdup) 1) (fx= (vc/vechit-pk (car rdup)) 1)))))))
 
+  ;; A one-row segment keeps its metric tag and dimension through encode and decode.
+  (def- metric-roundtrip-ok ((m vc/VecMetric)) -> bool
+    (with-ok ((s0 (vc/vec-sidecar-new m 2 1048576))
+              (s1 (vc/vec-put s0 1 (vec 1.0 2.0) (vc/make-vectoken 1 1))))
+      (with-ok ((d (vc/vec-seg-decode
+                     (vc/vec-seg-encode (vc/vec-promote-delta s1)))))
+        (and (equal (car d) m)
+             (fx= (car (cdr d)) 2)))))
+
+  ;; IP round-trips beside the L2 twin through the same encode and decode.
+  (def- metric-roundtrip-p () -> bool
+    (and (metric-roundtrip-ok (vc/MetricIP))
+         (metric-roundtrip-ok (vc/MetricL2))))
+
   ;; Group 3: Cross-metric filtered search, query-time cosine floor, and RRF ranking.
   (def g-filtered-hnsw-metrics-and-rrf () -> bool
     (and (filtered-l2-p) (ip-filtered-p) (cosine-floor-p) (cosine-unit-boundaries-p)
-         (rrf-order-and-cap-p))))
+         (rrf-order-and-cap-p) (metric-roundtrip-p))))

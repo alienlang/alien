@@ -745,7 +745,11 @@
       ;; An entirely negative range fits at its exact width and no narrower.
       (equal (list (qr/narrow-span-or-neg -5 -1 5) (qr/narrow-span-or-neg -5 -1 4)
                    (qr/narrow-span-or-neg 5 5 1) (qr/narrow-span-or-neg -5 -1 0))
-             (list 5 -1 1 -1)))))
+             (list 5 -1 1 -1))
+      ;; narrow-span-or-neg at I61 max: zero cap returns -1 beside a span of one.
+      (equal (list (qr/narrow-span-or-neg (dbt/DB-I61-MAX) (dbt/DB-I61-MAX) 0)
+                   (qr/narrow-span-or-neg (dbt/DB-I61-MAX) (dbt/DB-I61-MAX) 1))
+             (list -1 1)))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64

@@ -125,10 +125,19 @@
                 (let ((v (get-vec-ok three pk)))
                   (and (not (null v)) (f64= (f32-vec-ref v 0) (f64 pk)))))))))))
 
+  ;; Tokens differing only in the first word must not compare equal.
+  (def- token-first-word-p () -> bool
+    (and (vc/vectoken-eq (vc/make-vectoken 1 2) (vc/make-vectoken 1 2))
+         (not (vc/vectoken-eq (vc/make-vectoken 1 2) (vc/make-vectoken 7 2)))
+         (not (vc/vectoken-eq (vc/make-vectoken 1 2) (vc/make-vectoken 1 7)))))
+
   ;; Group 1: Validation, shard counts, exact budgets, scalar kernels, snapshot and shard bounds.
+  ;; Dims 0 and 4097 pin the current fallback return 1 of vec-shard-cap-for-dim.
   (def g-domain-kernel-and-cap () -> bool
     (and (domain-p)
-         (all-cases-p (list (cons 4096 63) (cons 384 668) (cons 31 8192) (cons 1 8192))
+         (all-cases-p (list (cons 4096 63) (cons 384 668) (cons 31 8192)
+                            (cons 1 8192) (cons 0 1) (cons 4097 1))
            (lambda ((row (pair i64 i64))) -> bool (fx= (vc/vec-shard-cap-for-dim (car row)) (cdr row))))
+         (token-first-word-p)
          (exact-budget-p) (scalar-kernels-p)
          (snapshot-bounds-p) (mapped-rebuild-ratio-p) (restored-shard-ids-p))))

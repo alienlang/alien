@@ -114,11 +114,31 @@
   (def- entry ((pk i64) (v f32-vec)) -> (pair i64 (pair vc/VecToken f32-vec))
     (cons pk (cons (vc/make-vectoken 1 1) v)))
 
+  ;; A forged vec-off and a short buffer are refused beside a valid header peek.
+  (def- peek-header-edge-p () -> bool
+    (with-ok ((ix (vseg/admv-index-build 1 1 (vc/MetricL2) 1 4 16 (vec 7)
+                                       (vec (vec 2.5)) (vec (vc/make-vectoken 1 1)))))
+      (let ((raw (vseg/admv-encode ix)))
+        (and (with-ok ((h (vseg/admv-peek-header raw)))
+               (and (fx= (vseg/admvheader-n-nodes h) 1)
+                    (fx= (vseg/admvheader-dim h) 1)
+                    (fx= (vseg/admvheader-n-live h) 1)))
+             (let ((forged (with-crc (cat (sub raw 0 48) (bytes-byte 81)
+                                          (sub raw 49 (fx- (len raw) 4))))))
+               (and (fx= (len forged) (len raw)) (code-is-p (vseg/admv-peek-header forged) 6)))
+             ;; Both shorts carry a fresh CRC, so a stale trailer can't refuse them. In the 83-byte
+             ;; one, byte 68 (the low PRNG byte, which the peek doesn't validate) is 199, which
+             ;; makes the CRC low byte zero and leaves the reserved word at 76 reading zero.
+             (code-is-p (vseg/admv-peek-header (with-crc (sub raw 0 40))) 6)
+             (let ((short (with-crc (cat (sub raw 0 68) (bytes-byte 199) (sub raw 69 79)))))
+               (and (fx= (len short) 83) (fx= (bytes-u32-at short 76) 0)
+                    (code-is-p (vseg/admv-peek-header short) 6)))))))
+
   ;; Group 4: ADMV round-trip and exact decoder and recovery error codes.
   (def g-segment-codec-and-recovery () -> bool
     (let ((unit (f32-vec-set (f32-vec-make 2 0.0) 0 1.0)))
       (and (structural-edges-p) (eager-level-padding-p) (segment-roundtrip-p)
-           (rejects-crafted-segments-p)
+           (rejects-crafted-segments-p) (peek-header-edge-p)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 5 unit) (entry 5 unit))) 1)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 3 1.0)))) 2)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 2 -0.0)))) 3)
