@@ -76,6 +76,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   audit takes its blocks back.
 - `--verify-ir` accepts a leaf that reads the CPU flags (`x64-rdflags`) and passes them on while a caller keeps a static address in its
   frame. It took the flags for that address and refused the K4 density guest. A static address that is read back is still refused.
+- The AlienDB guide has a known problem of `db.pager_schema`: a power failure in the middle of a transaction can destroy
+  rows that older transactions have committed, and a kill can leave a part of one. No use is clear of it yet
+  ([details](db.md#known-problem-a-power-failure-can-destroy-older-rows-dbpager_schema)).
 - **Hot loops keep their in-place writes in large programs:** At `-O2`, the compiler looks for read-only helpers that a loop
   can call without losing its proof that it owns a vector. That search stopped at 256 helpers per program, so new
   code in one module could slow down a loop in another: ten new helpers in the CSS selector cost the HTML5 parser its
