@@ -5,12 +5,12 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool tok-at))
-  (import audio_rt_pool_helpers :only (Done Job all-passed pool-by-label result-of))
-  (import native.native_core_leaf_s_host :only (ok compile-leaf compile-driver plant-once))
+  (import audio_rt_pool_helpers :only (Done Job SubJob SubRes all-passed job pool-by-label pool-run result-of))
+  (import native.native_core_leaf_s_host :only (ok driver-job jobs-ok leaf-job plant-once))
   (import native.native_core_leaf_s_driver_trace :only (trace-driver))
   (import native.native_core_leaf_s_rack_cases :only (cases-driver spied-source))
   (import native.native_core_leaf_s_rack_faults :only (rack-mutants))
-  (export rack-leaf rack-obj fallback-obj build-rack build-fallback check-mingw check-trace check-cases)
+  (export rack-leaf rack-obj fallback-obj build-rack build-fallback fallback-job check-mingw check-trace check-cases)
 
   ;; The leaf that every target but Windows links, and its host object.
   (def rack-leaf ((root str)) -> str (sh/path-join root "ext/audio_rt/native/adsp_swap_rack_leaf_s.als"))
@@ -18,9 +18,9 @@
   ;; The Windows C file, compiled for the host.
   (def fallback-obj ((dir str)) -> str (sh/path-join dir "rack_fallback.o"))
 
-  ;; Compile the rack leaf at `src`, which calls C functions and callbacks.
-  (def- compile-rack ((root str) (dir str) (src str) (tgt str) (extra (list str)) (obj str)) -> bool (!io !exec)
-    (compile-leaf root src tgt (cons "--allow-extern-c" extra) obj (sh/path-join dir "adsp_swap_rack_leaf_s.h")))
+  ;; Compile the rack leaf at `src`, which calls C functions and callbacks, into its own object and header.
+  (def- rack-job ((root str) (src str) (tgt str) (extra (list str)) (obj str) (hdr str)) -> SubJob
+    (leaf-job root src tgt (cons "--allow-extern-c" extra) obj hdr))
 
   ;; The public functions, which alone may be visible.
   (def- public-syms () -> (list str)
@@ -55,79 +55,114 @@
             (progn (print-err (cat "[FAIL] native_core_leaf_s_test rack symbols in " obj ":\n" (at r 1) (at r 2))) nil)))
       (progn (print "[SKIP] native_core_leaf_s_test (rack symbols): readelf not found") t)))
 
-  ;; Build and verify the leaf for every target it ships on, and audit the ELF ones.
-  (def build-rack ((root str) (dir str) (tgt str)) -> bool (!io !exec)
-    (let ((build (lambda ((target str) (extra (list str)) (name str)) -> bool
-                   (compile-rack root dir (rack-leaf root) target extra (sh/path-join dir name)))))
-      (and (build "x86-64-linux" nil "rack_x64.o") (audit-rack (sh/path-join dir "rack_x64.o"))
-           (build "aarch64-linux" nil "rack_a64.o") (audit-rack (sh/path-join dir "rack_a64.o"))
-           (build "x86-64-linux-android" (list "--android-api" "29") "rack_android_x64.o") (audit-rack (sh/path-join dir "rack_android_x64.o"))
-           (build "aarch64-linux-android" (list "--android-api" "29") "rack_android.o") (audit-rack (sh/path-join dir "rack_android.o"))
-           (build "aarch64-apple-darwin" (list "--minos" "14.0") "rack_macos.o")
-           (build "aarch64-apple-ios" (list "--minos" "17.0") "rack_ios.o")
-           (build "aarch64-apple-ios-sim" (list "--minos" "17.0") "rack_ios_sim.o")
-           (build tgt nil "rack_host.o"))))
+  ;; Build and verify the leaf for every target it ships on, and audit the ELF ones. Cross targets get
+  ;; private headers; the host job alone writes the canonical one the serial order left behind.
+  (def build-rack ((root str) (dir str) (tgt str)) -> bool (!io !fs-ro !exec !actors !try)
+    (let ((cross (lambda ((target str) (extra (list str)) (name str)) -> SubJob
+                   (rack-job root (rack-leaf root) target extra (sh/path-join dir name)
+                             (sh/path-join dir (cat name ".h"))))))
+      (and (jobs-ok (list (cross "x86-64-linux" nil "rack_x64.o")
+                          (cross "aarch64-linux" nil "rack_a64.o")
+                          (cross "x86-64-linux-android" (list "--android-api" "29") "rack_android_x64.o")
+                          (cross "aarch64-linux-android" (list "--android-api" "29") "rack_android.o")
+                          (cross "aarch64-apple-darwin" (list "--minos" "14.0") "rack_macos.o")
+                          (cross "aarch64-apple-ios" (list "--minos" "17.0") "rack_ios.o")
+                          (cross "aarch64-apple-ios-sim" (list "--minos" "17.0") "rack_ios_sim.o")
+                          (rack-job root (rack-leaf root) tgt nil (rack-obj dir)
+                                    (sh/path-join dir "adsp_swap_rack_leaf_s.h"))))
+           (audit-rack (sh/path-join dir "rack_x64.o"))
+           (audit-rack (sh/path-join dir "rack_a64.o"))
+           (audit-rack (sh/path-join dir "rack_android_x64.o"))
+           (audit-rack (sh/path-join dir "rack_android.o")))))
 
   ;; Compile the Windows C file at `src` with its inline leaves. It calls no Windows API, so a host compiler can.
+  (def- fallback-argv ((cc str) (root str) (src str) (obj str)) -> (list str)
+    (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-D_WIN32"
+          (cat "-I" (sh/path-join root "ext/audio_rt/native")) "-c" src "-o" obj))
+
+  ;; Build the Windows rack on its own.
   (def build-fallback ((cc str) (root str) (src str) (obj str)) -> bool (!io !exec)
-    (ok "compile the Windows rack"
-        (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-D_WIN32"
-              (cat "-I" (sh/path-join root "ext/audio_rt/native")) "-c" src "-o" obj)))
+    (ok "compile the Windows rack" (fallback-argv cc root src obj)))
+
+  ;; One Windows rack compile for a pooled stage, named by its private object.
+  (def fallback-job ((cc str) (root str) (src str) (obj str)) -> SubJob
+    (job (cat "compile the Windows rack " obj) (fallback-argv cc root src obj) nil))
 
   ;; Link the Windows rack and gate into a DLL with MinGW, as the default build does with the C copies of the leaves, and
   ;; under ADSP_USE_WIN64_COFF_OBJ with the COFF leaf objects. Leaving the core object out of that link must fail.
-  (def check-mingw ((root str) (dir str)) -> bool (!io !fs !exec)
+  (def check-mingw ((root str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (if-some (cc (find-tool "x86_64-w64-mingw32-gcc"))
-      (let* ((inc (sh/path-join root "ext/audio_rt/native")) (w (sh/path-join dir "mingw"))
-             (native (sh/path-join w "native.o")) (core (sh/path-join w "core.o"))
-             (leaf (lambda ((src str) (obj str) (hdr str)) -> bool
-                     (ok (cat "compile " hdr " for MinGW")
-                         (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "x86-64-windows"
-                               "--file" (sh/path-join root src) "--out-obj" obj "--emit-header" (sh/path-join w hdr)))))
+      (let* ((inc (sh/path-join root "ext/audio_rt/native"))
+             (w (sh/path-join dir "mingw"))
+             (native (sh/path-join w "native.o"))
+             (core (sh/path-join w "core.o"))
+             (leaf (lambda ((src str) (obj str) (hdr str)) -> SubJob
+                     (job (cat "compile " hdr " for MinGW")
+                          (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "x86-64-windows"
+                                "--file" (sh/path-join root src) "--out-obj" obj "--emit-header" (sh/path-join w hdr)) nil)))
              (link (lambda ((extra (list str)) (dll str)) -> (list str)
                      (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror" "-shared" (cat "-I" w) (cat "-I" inc)
                                    (sh/path-join inc "adsp_swap_rack.c") (sh/path-join inc "adsp_gate.c"))
                              extra (list "-o" (sh/path-join w dll))))))
         (sh/mkdir-p w)
-        (and (ok "adsp_swap_rack.c MinGW" (link nil "default.dll"))
-             (leaf "lib/audio_rt/adsp_native_leaf_s.aln" native "adsp_native_leaf_s.h")
-             (leaf "ext/audio_rt/native/adsp_native_core_leaf_s.als" core "adsp_native_core_leaf_s.h")
-             (ok "adsp_swap_rack.c MinGW with ADSP_USE_WIN64_COFF_OBJ" (link (list "-DADSP_USE_WIN64_COFF_OBJ" native core) "leaves.dll"))
-             (let ((r (sh/exec-cmd (link (list "-DADSP_USE_WIN64_COFF_OBJ" native) "missing.dll") "")))
-               (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "undefined reference to `adsp_s_core_swap_blend'"))
-                 (progn (print "[OK] native_core_leaf_s_test (adsp_swap_rack.c MinGW: default and ADSP_USE_WIN64_COFF_OBJ builds)") t)
-                 (progn (print-err (cat "[FAIL] native_core_leaf_s_test adsp_swap_rack.c MinGW: the COFF build doesn't import the leaves\n" (at r 2))) nil)))))
+        (and
+          (jobs-ok (list (job "adsp_swap_rack.c MinGW" (link nil "default.dll") nil)
+                         (leaf "lib/audio_rt/adsp_native_leaf_s.aln" native "adsp_native_leaf_s.h")
+                         (leaf "ext/audio_rt/native/adsp_native_core_leaf_s.als" core "adsp_native_core_leaf_s.h")))
+          (let* ((rs (pool-run (list (job "adsp_swap_rack.c MinGW with ADSP_USE_WIN64_COFF_OBJ"
+                                          (link (list "-DADSP_USE_WIN64_COFF_OBJ" native core) "leaves.dll") nil)
+                                     (job "adsp_swap_rack.c MinGW without the core object"
+                                          (link (list "-DADSP_USE_WIN64_COFF_OBJ" native) "missing.dll") nil))))
+                 (linked (car rs))
+                 (r (nth 1 rs)))
+            (cond
+              ((not (fx= (at linked 1) 0))
+               (progn (print-err (cat "[FAIL] native_core_leaf_s_test " (at linked 0) ":\n" (at linked 2) (at linked 3))) nil))
+              ((and (not (fx= (at r 1) 0)) (s/contains (at r 3) "undefined reference to `adsp_s_core_swap_blend'"))
+               (progn (print "[OK] native_core_leaf_s_test (adsp_swap_rack.c MinGW: default and ADSP_USE_WIN64_COFF_OBJ builds)") t))
+              (t
+               (progn (print-err (cat "[FAIL] native_core_leaf_s_test adsp_swap_rack.c MinGW: the COFF build doesn't import the leaves\n" (at r 3))) nil))))))
       (progn (print "[SKIP] native_core_leaf_s_test (adsp_swap_rack.c MinGW): x86_64-w64-mingw32-gcc not found") t)))
 
-  ;; Link the trace driver with one rack.
-  (def- link-trace ((cc str) (root str) (dir str) (rack str)) -> bool (!io !exec)
-    (ok "link the rack trace"
-        (list cc "-std=c11" "-O2" (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native"))
-              (sh/path-join root "ext/audio_rt/native/adsp_gate.c") rack (sh/path-join dir "trace_driver.o")
-              (sh/path-join dir "core_host.o") (sh/path-join dir "native_host.o") "-lm" "-o" (sh/path-join dir "rack_trace"))))
+  ;; Link the trace driver with one rack into its own binary.
+  (def- trace-link-job ((cc str) (root str) (dir str) (rack str) (name str)) -> SubJob
+    (job (cat "link the rack trace " name)
+         (list cc "-std=c11" "-O2" (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native"))
+               (sh/path-join root "ext/audio_rt/native/adsp_gate.c") rack (sh/path-join dir "trace_driver.o")
+               (sh/path-join dir "core_host.o") (sh/path-join dir "native_host.o") "-lm"
+               "-o" (sh/path-join dir (cat "rack_trace_" name))) nil))
 
-  ;; The line that the linked trace prints, or "" when it fails.
-  (def- run-trace ((dir str)) -> str (!io !exec)
-    (let* ((r (sh/exec-cmd (list "timeout" "120" (sh/path-join dir "rack_trace")) "")) (line (s/trim (at r 1))))
-      (if (and (fx= (at r 0) 0) (s/starts-with line "rack trace ")) line "")))
-
-  ;; The trace of one rack, or "" when it can't link or run.
-  (def- trace-of ((cc str) (root str) (dir str) (rack str)) -> str (!io !exec)
-    (if (link-trace cc root dir rack) (run-trace dir) ""))
+  ;; The line that one trace run printed, or "" when it failed, timed out, or printed anything else.
+  (def- trace-line ((r SubRes)) -> str
+    (let ((line (s/trim (at r 2)))) (if (and (fx= (at r 1) 0) (s/starts-with line "rack trace ")) line "")))
 
   ;; Run the same 16,000 random operations on the leaf and on the Windows C file, which must agree on every status, kernel
   ;; call, rack word and output bit. A leaf that ends each fade on the wrong slot has to give another trace.
-  (def check-trace ((cc str) (root str) (dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
-    (and (compile-driver root dir tgt "trace_driver" nil (trace-driver))
-         (let* ((leaf (trace-of cc root dir (rack-obj dir))) (c (trace-of cc root dir (fallback-obj dir)))
-                (path (sh/path-join dir "rack_trace_fault.als")) (obj (sh/path-join dir "rack_trace_fault.o"))
-                (bad (plant-once (read-file (rack-leaf root)) "(call-leaf publish-done r (- 1 act)))\n      (return 0)"
-                                 "(call-leaf publish-done r act))\n      (return 0)"))
-                (faulty (if (null bad) ""
-                          (progn (write-file path bad) (if (compile-rack root dir path tgt nil obj) (trace-of cc root dir obj) "")))))
-           (if (and (not (equal leaf "")) (equal leaf c) (not (equal faulty "")) (not (equal faulty leaf)))
-             (progn (print (cat "[OK] native_core_leaf_s_test (" leaf ", same as the Windows C, and different for a faulty leaf)")) t)
-             (progn (print-err (cat "[FAIL] native_core_leaf_s_test rack trace: leaf \"" leaf "\", Windows C \"" c "\", faulty leaf \"" faulty "\"")) nil)))))
+  (def check-trace ((cc str) (root str) (dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((path (sh/path-join dir "rack_trace_fault.als")) (obj (sh/path-join dir "rack_trace_fault.o"))
+           (bad (plant-once (read-file (rack-leaf root)) "(call-leaf publish-done r (- 1 act)))\n      (return 0)"
+                            "(call-leaf publish-done r act))\n      (return 0)")))
+      (if (null bad)
+        (progn (print-err "[FAIL] native_core_leaf_s_test rack trace: faulty leaf anchor missing or not unique") nil)
+        (progn
+          (write-file path bad)
+          (and (jobs-ok (list (driver-job root dir tgt "trace_driver" nil (trace-driver))
+                              (rack-job root path tgt nil obj (cat obj ".h"))))
+               (jobs-ok (list (trace-link-job cc root dir (rack-obj dir) "leaf")
+                              (trace-link-job cc root dir (fallback-obj dir) "windows")
+                              (trace-link-job cc root dir obj "faulty")))
+               (let* ((rs (pool-run (map-trace-runs dir (list "leaf" "windows" "faulty"))))
+                      (leaf (trace-line (car rs))) (c (trace-line (nth 1 rs))) (faulty (trace-line (nth 2 rs))))
+                 (if (and (not (equal leaf "")) (equal leaf c) (not (equal faulty "")) (not (equal faulty leaf)))
+                   (progn (print (cat "[OK] native_core_leaf_s_test (" leaf ", same as the Windows C, and different for a faulty leaf)")) t)
+                   (progn (print-err (cat "[FAIL] native_core_leaf_s_test rack trace: leaf \"" leaf "\", Windows C \"" c "\", faulty leaf \"" faulty "\"")) nil))))))))
+
+  ;; One timed run per trace binary, each under the same hard limit the serial runs had.
+  (def- map-trace-runs ((dir str) (names (list str))) -> (list SubJob)
+    (if (null names) nil
+      (cons (job (cat "run the rack trace " (car names))
+                 (list "timeout" "--foreground" "-k" "2" "120" (sh/path-join dir (cat "rack_trace_" (car names)))) nil)
+            (map-trace-runs dir (cdr names)))))
 
   ;; The files of a build of the leaf for the directed cases.
   (def- case-src ((dir str) (name str)) -> str (sh/path-join dir (cat "rack_case_" name ".als")))
@@ -185,9 +220,10 @@
     (let ((shipped (read-file (rack-leaf root))) (good (list "plain" "hooked")))
       (write-file (case-src dir "plain") (spied-source shipped shipped))
       (write-file (case-src dir "hooked") (spied-source shipped shipped))
-      (and (compile-driver root dir tgt "cases_driver" nil (cases-driver shipped))
-           (ok "compile adsp_gate.c" (list cc "-std=c11" "-O2" (cat "-I" dir) "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                                           "-o" (sh/path-join dir "rack_gate.o")))
+      (and (jobs-ok (list (driver-job root dir tgt "cases_driver" nil (cases-driver shipped))
+                          (job "compile adsp_gate.c"
+                               (list cc "-std=c11" "-O2" (cat "-I" dir) "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
+                                     "-o" (sh/path-join dir "rack_gate.o")) nil)))
            (if-some (faults (write-faults dir shipped (rack-mutants) nil))
              (let* ((names (append good faults))
                     (compiles (jobs-of (lambda ((n str)) -> Job (case-compile root dir tgt n)) names))
@@ -200,5 +236,4 @@
                            (faults-caught done (rack-mutants))
                            (progn (print (cat "[OK] native_core_leaf_s_test (rack cases pass, and " (str (len faults))
                                               " single-site faults each fail their own assertion)")) t)))))
-             nil))))
-)
+             nil)))))

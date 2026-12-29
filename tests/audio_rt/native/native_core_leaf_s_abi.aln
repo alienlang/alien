@@ -3,7 +3,9 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
-  (import native.native_core_leaf_s_host :only (compile-leaf plant-fault))
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
+  (import bridges.leaf_suite_helpers :only (map-l))
+  (import native.native_core_leaf_s_host :only (jobs-ok leaf-job plant-fault))
   (export check-abi)
 
   ;; Pair every field touched by the leaves with its public C declaration.
@@ -81,10 +83,12 @@
          (assertion "ADSP_ABI_VERSION_V1 == 1 && ADSP_KERNEL_MAX_FRAMES_CEIL == 4096 && ADSP_DEFAULT_H_MAX == 4096 && ADSP_PROD_ACTIVE == 1 && ADSP_PROD_PAUSE_REQ == 2")
          (assertion "__builtin_types_compatible_p(__typeof__(((struct adsp_spsc_fifo *)0)->buf), float *)")))
 
-  ;; Compile declarations only against a selected copy of the source headers.
-  (def- compile-declarations ((cc str) (dir str) (inc str)) -> (vec any) !exec
-    (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" dir)
-                      "-fsyntax-only" "-x" "c" "-") (declarations)))
+  ;; Compile the declarations file against include directories in order, so a mutant directory listed
+  ;; first shadows exactly the header it carries and nothing else. The file sits in its own directory,
+  ;; because a quoted include would otherwise find the unmutated headers beside it.
+  (def- declarations-argv ((cc str) (incs (list str)) (src str)) -> (list str)
+    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror")
+            (append (map-l (lambda ((d str)) -> str (cat "-I" d)) incs) (list "-fsyntax-only" src))))
 
   ;; Independent changes to real C declarations must fail for an ABI assertion.
   (def- mutations () -> (list (tuple str str str))
@@ -102,17 +106,35 @@
           (vec "gate" "int adsp_producer_try_enter(" "uint32_t adsp_producer_try_enter(")
           (vec "gate" "struct adsp_gate *g, uint64_t timeout_ns);" "struct adsp_gate *g, uint32_t timeout_ns);")))
 
-  ;; Shadow only the selected header; the baseline is compiled again with each independent fault.
-  (def- reject-mutations ((cc str) (root str) (dir str) (inc str) (xs (list (tuple str str str)))) -> bool (!io !fs !fs-ro !exec)
+  ;; Write each declaration fault into a private directory under the ABI directory, where the mutated
+  ;; gate header still finds "../adsp_abi.h", and return one compile per fault in order.
+  (def- mutation-jobs ((cc str) (root str) (dir str) (inc str) (src str) (xs (list (tuple str str str))) (i i64))
+      -> (? (list SubJob)) (!io !fs !fs-ro)
+    (if (null xs)
+      nil
+      (let* ((m (car xs)) (name (cat "adsp_" (at m 0) ".h")) (scratch (sh/path-join dir (cat "declaration_" (str i))))
+             (text (read-file (sh/path-join root (cat "ext/audio_rt/native/" name)))))
+        (if (and (sh/mkdir-p scratch) (plant-fault text (sh/path-join scratch name) (at m 1) (at m 2) name))
+          (let ((rest (mutation-jobs cc root dir inc src (cdr xs) (fx+ i 1))))
+            (if (and (null rest) (not (null (cdr xs))))
+              nil
+              (cons (job (cat "declaration mutant " (str i)) (declarations-argv cc (list scratch inc dir) src) nil) rest)))
+          nil))))
+
+  ;; An ABI assertion must reject every fault. The baseline compile has already shown the same file passes.
+  (def- declaration-results ((xs (list (tuple str str str))) (rs (list SubRes))) -> bool !io
     (or (null xs)
-        (let* ((m (car xs)) (name (cat "adsp_" (at m 0) ".h")) (out (sh/path-join inc name))
-               (src (read-file (sh/path-join root (cat "ext/audio_rt/native/" name)))))
-          (and (plant-fault src out (at m 1) (at m 2) name)
-               (let* ((r (compile-declarations cc dir inc))
-                      (rejected (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "native source ABI"))))
-                 (write-file out src)
-                 (if rejected (reject-mutations cc root dir inc (cdr xs))
-                   (progn (print-err (cat "[FAIL] native declaration mutant survived: " (at m 1) "\n" (at r 2))) nil)))))))
+        (let* ((r (car rs))
+               (good (or (and (not (fx= (at r 1) 0)) (s/contains (at r 3) "native source ABI"))
+                         (progn (print-err (cat "[FAIL] native declaration mutant survived: " (at (car xs) 1) "\n" (at r 3))) nil))))
+          (and (declaration-results (cdr xs) (cdr rs)) good))))
+
+  ;; Shadow only the selected header for each independent fault, then compile them in one stage.
+  (def- reject-mutations ((cc str) (root str) (dir str) (inc str) (src str) (xs (list (tuple str str str)))) -> bool
+      (!io !fs !fs-ro !exec !actors !try)
+    (if (null xs) t (if-some (jobs (mutation-jobs cc root dir inc src xs 0))
+      (declaration-results xs (pool-run jobs))
+      nil)))
 
   ;; The core module must preserve physical layout and C ABI signatures.
   (def- leaf-mutations () -> (list (pair str str))
@@ -129,19 +151,41 @@
           (cons "(callbacks_admitted u64) (callbacks_rejected_unready u64)" "(callbacks_rejected_unready u64) (callbacks_admitted u64)")
           (cons "AdspProducerGate (word u32)" "AdspProducerGate (word i32)")))
 
-  ;; Regenerate each mutant's declarations from Alien-S; compilation failure is not a mutation kill.
-  (def- reject-leaf-mutations ((cc str) (root str) (dir str) (inc str) (tgt str) (src str) (header str)
-                               (xs (list (pair str str)))) -> bool (!io !fs !exec)
+  ;; Write each Alien-S fault into its own directory and return its leaf compile beside the declaration
+  ;; compile that reads the header that compile regenerates.
+  (def- leaf-mutation-jobs ((cc str) (root str) (dir str) (inc str) (tgt str) (src str) (decl str) (header str)
+                            (xs (list (pair str str))) (i i64))
+      -> (? (list (pair SubJob SubJob))) (!io !fs)
+    (if (null xs)
+      nil
+      (let* ((m (car xs)) (scratch (sh/path-join dir (cat header "_" (str i)))) (path (sh/path-join scratch "abi_mutant.als")))
+        (if (and (sh/mkdir-p scratch) (plant-fault src path (car m) (cdr m) "Alien-S declaration"))
+          (let ((rest (leaf-mutation-jobs cc root dir inc tgt src decl header (cdr xs) (fx+ i 1))))
+            (if (and (null rest) (not (null (cdr xs))))
+              nil
+              (cons (cons (leaf-job root path tgt (list "--emit-struct-defs") (sh/path-join scratch "abi_mutant.o")
+                                    (sh/path-join scratch header))
+                          (job (cat "Alien-S declaration mutant " header " " (str i))
+                               (declarations-argv cc (list scratch inc dir) decl) nil))
+                    rest)))
+          nil))))
+
+  ;; An ABI assertion must reject every regenerated header.
+  (def- leaf-results ((xs (list (pair str str))) (rs (list SubRes))) -> bool !io
     (or (null xs)
-        (let* ((path (sh/path-join dir "abi_mutant.als")) (hdr (sh/path-join dir header))
-               (good (read-file hdr)) (m (car xs)))
-          (and (plant-fault src path (car m) (cdr m) "Alien-S declaration")
-               (compile-leaf root path tgt (list "--emit-struct-defs") (sh/path-join dir "abi_mutant.o") hdr)
-               (let* ((r (compile-declarations cc dir inc))
-                      (rejected (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "native source ABI"))))
-                 (write-file hdr good)
-                 (if rejected (reject-leaf-mutations cc root dir inc tgt src header (cdr xs))
-                   (progn (print-err (cat "[FAIL] Alien-S declaration mutant survived: " (car m) "\n" (at r 2))) nil)))))))
+        (let* ((r (car rs))
+               (good (or (and (not (fx= (at r 1) 0)) (s/contains (at r 3) "native source ABI"))
+                         (progn (print-err (cat "[FAIL] Alien-S declaration mutant survived: " (car (car xs)) "\n" (at r 3))) nil))))
+          (and (leaf-results (cdr xs) (cdr rs)) good))))
+
+  ;; Regenerate each mutant's declarations from Alien-S; compilation failure is not a mutation kill, so
+  ;; every leaf compile must pass before any declaration compile reads a regenerated header.
+  (def- reject-leaf-mutations ((cc str) (root str) (dir str) (inc str) (tgt str) (src str) (decl str) (header str)
+                               (xs (list (pair str str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (if (null xs) t (if-some (stages (leaf-mutation-jobs cc root dir inc tgt src decl header xs 0))
+      (and (jobs-ok (map-l (lambda ((x (pair SubJob SubJob))) -> SubJob (car x)) stages))
+           (leaf-results xs (pool-run (map-l (lambda ((x (pair SubJob SubJob))) -> SubJob (cdr x)) stages))))
+      nil)))
 
   ;; Compile the production adapter with altered packing. Diagnose the layout assertion itself.
   (def- check-packed-fifo ((root str) (dir str)) -> bool (!io !exec)
@@ -153,20 +197,24 @@
       (progn (print "[SKIP] native source ABI (packed FIFO): Clang not found") t)))
 
   ;; Compare both generated leaf headers with the C declarations and reject mutations.
-  (def check-abi ((cc str) (root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec)
+  (def check-abi ((cc str) (root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let* ((inc (sh/path-join dir "abi/native")) (base (sh/path-join dir "abi"))
+           (decl-dir (sh/path-join dir "abi_check")) (decl (sh/path-join decl-dir "declarations.c"))
            (native (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")))
-      (and (sh/mkdir-p inc)
-           (compile-leaf root leaf tgt (list "--emit-struct-defs") (sh/path-join base "source_core.o") (sh/path-join base "adsp_native_core_leaf_s.h"))
-           (compile-leaf root native tgt (list "--emit-struct-defs") (sh/path-join base "source_native.o") (sh/path-join base "source_native.h"))
+      (and (sh/mkdir-p inc) (sh/mkdir-p decl-dir)
+           (jobs-ok (list (leaf-job root leaf tgt (list "--emit-struct-defs") (sh/path-join base "source_core.o")
+                                    (sh/path-join base "adsp_native_core_leaf_s.h"))
+                          (leaf-job root native tgt (list "--emit-struct-defs") (sh/path-join base "source_native.o")
+                                    (sh/path-join base "source_native.h"))))
            (progn
+             (write-file decl (declarations))
              (write-file (sh/path-join base "adsp_abi.h") (read-file (sh/path-join root "ext/audio_rt/adsp_abi.h")))
              (write-file (sh/path-join inc "adsp_gate.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_gate.h")))
              (write-file (sh/path-join inc "adsp_fifo.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")))
-             (let ((r (compile-declarations cc base inc)))
+             (let ((r (sh/exec-cmd (declarations-argv cc (list inc base) decl) "")))
                (or (fx= (at r 0) 0) (progn (print-err (at r 2)) nil))))
-           (reject-mutations cc root base inc (mutations))
-           (reject-leaf-mutations cc root base inc tgt (read-file leaf) "adsp_native_core_leaf_s.h" (leaf-mutations))
-           (reject-leaf-mutations cc root base inc tgt (read-file native) "source_native.h" (native-mutations))
+           (reject-mutations cc root base inc decl (mutations))
+           (reject-leaf-mutations cc root base inc tgt (read-file leaf) decl "adsp_native_core_leaf_s.h" (leaf-mutations))
+           (reject-leaf-mutations cc root base inc tgt (read-file native) decl "source_native.h" (native-mutations))
            (check-packed-fifo root dir)
            (progn (print "[OK] native source ABI: 4 records and 38 fields in each leaf header; declaration and packing mutants rejected") t)))))

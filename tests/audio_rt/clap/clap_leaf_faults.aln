@@ -2,9 +2,10 @@
 
 (module clap.clap_leaf_faults
   (import sh :as sh)
-  (import bridges.leaf_suite_helpers :only (plant-once kill-count bad))
-  (import clap.clap_leaf_build :only (ok compile-leaf link-driver compile-copies rejected))
-  (export mutants run-mutants win-mutants run-win-mutants check-win-mutants)
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
+  (import bridges.leaf_suite_helpers :only (all-p map-l plant-once bad))
+  (import clap.clap_leaf_build :only (copies-job jobs-ok leaf-job link-job rejected-result))
+  (export mutants run-mutants win-mutants check-win-mutants)
 
   ;; One planted fault per decision the driver covers, from caps and drain masks to the classifiers.
   (def mutants () -> (list (list str))
@@ -54,15 +55,35 @@
           (list "queue-index" "(shl bucket 8) i" "(shl bucket 8) (- 255 i)")
           (list "assume-sorted" "(set! ordered 0)" "(set! ordered 1)")))
 
-  ;; Compile and run each fault in turn, where only a driver rejection counts as a kill.
-  (def run-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (src str) (ms (list (list str)))) -> i64 (!io !fs !exec)
-    (kill-count
-      (lambda ((m (list str))) -> bool
-        (let ((path (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")) (bin (sh/path-join dir "mutant")))
-          (if-some (changed (plant-once src (at m 1) (at m 2)))
-            (progn (write-file path changed)
-                   (and (compile-leaf root path obj tgt "") (link-driver cc dir obj nil bin) (rejected bin names (at m 0) tgt)))
-            (bad (cat "[FAIL] clap_leaf_s_test: fault " (at m 0) " doesn't name one place in the leaves"))))) ms))
+  ;; Count the faults the driver rejected, or -1 when one survived. Every run is judged in listed
+  ;; order, so a fault that finished early can't hide behind one that didn't.
+  (def- killed ((tgt str) (ms (list (list str))) (rs (list SubRes))) -> i64 !io
+    (if (null ms) 0
+      (let* ((good (rejected-result (at (car ms) 0) tgt (car rs))) (n (killed tgt (cdr ms) (cdr rs))))
+        (if (and good (fx>= n 0)) (fx+ n 1) -1))))
+
+  ;; Plant one fault in a copy named by the fault, refusing an anchor that names no single place.
+  (def- plant-leaf ((dir str) (src str) (m (list str))) -> bool (!io !fs)
+    (if-some (changed (plant-once src (at m 1) (at m 2)))
+      (progn (write-file (sh/path-join dir (cat "mutant_" (at m 0) ".aln")) changed) t)
+      (bad (cat "[FAIL] clap_leaf_s_test: fault " (at m 0) " doesn't name one place in the leaves"))))
+
+  ;; Compile, link and run each fault in pooled stages, where only a driver rejection counts as a
+  ;; kill. Each fault owns its source, object and binary, and no stage starts until the one it
+  ;; reads has passed in full.
+  (def run-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (src str) (ms (list (list str)))) -> i64
+      (!io !fs !fs-ro !exec !actors !try)
+    (if (and (all-p (lambda ((m (list str))) -> bool (plant-leaf dir src m)) ms)
+             (jobs-ok (map-l (lambda ((m (list str))) -> SubJob
+                               (leaf-job root (sh/path-join dir (cat "mutant_" (at m 0) ".aln"))
+                                         (sh/path-join dir (cat "mutant_" (at m 0) ".o")) tgt "")) ms))
+             (jobs-ok (map-l (lambda ((m (list str))) -> SubJob
+                               (link-job cc dir (sh/path-join dir (cat "mutant_" (at m 0) ".o")) nil
+                                         (sh/path-join dir (cat "mutant_" (at m 0))))) ms)))
+      (killed tgt ms (pool-run (map-l (lambda ((m (list str))) -> SubJob
+                                        (job (cat "run fault " (at m 0))
+                                             (cons (sh/path-join dir (cat "mutant_" (at m 0))) names) nil)) ms)))
+      -1))
 
   ;; Change the pitch calculation and write one byte into each trailing guard, in separate runs.
   (def win-mutants () -> (list (list str))
@@ -71,22 +92,27 @@
       (list "windows-state-overrun" "memcpy(st, w, 48); return" "memcpy(st, w, 48); st[48] = 1; return")
       (list "windows-voices-overrun" "memcpy(st, w, 48); return" "memcpy(st, w, 48); vs[1048] = 1; return")))
 
-  ;; Build each fault from the original header, so a preceding fault cannot mask it.
-  (def run-win-mutants ((inc str) (hdr str) (dir str) (cc str) (tgt str) (names (list str)) (src str)
-                         (ms (list (list str)))) -> i64 (!io !fs !exec)
-    (kill-count
-      (lambda ((m (list str))) -> bool
-        (let ((obj (sh/path-join dir "mutant_win32.o")) (bin (sh/path-join dir "mutant_win32")))
-          (if-some (changed (plant-once src (at m 1) (at m 2)))
-            (progn (write-file hdr changed)
-                   (and (compile-copies cc inc obj) (link-driver cc dir obj t bin) (rejected bin names (at m 0) tgt)))
-            (bad (cat "[FAIL] clap_leaf_s_test: fault " (at m 0) " doesn't name one place in the header"))))) ms))
-
-  ;; Use a private header tree for the Windows-only faults.
-  (def check-win-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (ms (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((inc (sh/path-join dir "audio_rt"))
-           (hdr (sh/path-join inc "clap/adsp_clap_adapter.h")))
-      (if (ok (list "cp" "-R" (sh/path-join root "ext/audio_rt") dir) "copy headers")
-        (run-win-mutants inc hdr dir cc tgt names (read-file hdr) ms)
+  ;; Build each fault from the original header, so a preceding fault cannot mask it. Each fault
+  ;; copies the header tree for itself, because its compile reads a tree no other fault writes.
+  (def check-win-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (ms (list (list str)))) -> i64
+      (!io !fs !fs-ro !exec !actors !try)
+    (let ((tree (lambda ((m (list str))) -> str (sh/path-join dir (cat (at m 0) "_tree")))))
+      (if (jobs-ok (map-l (lambda ((m (list str))) -> SubJob
+                            (job (cat "copy headers " (at m 0))
+                                 (list "cp" "-R" (sh/path-join root "ext/audio_rt") (tree m)) nil)) ms))
+        (let ((src (read-file (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.h"))))
+          (if (and (all-p (lambda ((m (list str))) -> bool
+                            (if-some (changed (plant-once src (at m 1) (at m 2)))
+                              (progn (write-file (sh/path-join (tree m) "clap/adsp_clap_adapter.h") changed) t)
+                              (bad (cat "[FAIL] clap_leaf_s_test: fault " (at m 0) " doesn't name one place in the header")))) ms)
+                   (jobs-ok (map-l (lambda ((m (list str))) -> SubJob
+                                     (copies-job cc (tree m) (sh/path-join dir (cat (at m 0) ".o")))) ms))
+                   (jobs-ok (map-l (lambda ((m (list str))) -> SubJob
+                                     (link-job cc dir (sh/path-join dir (cat (at m 0) ".o")) t
+                                               (sh/path-join dir (at m 0)))) ms)))
+            (killed tgt ms (pool-run (map-l (lambda ((m (list str))) -> SubJob
+                                              (job (cat "run fault " (at m 0))
+                                                   (cons (sh/path-join dir (at m 0)) names) nil)) ms)))
+            -1))
         -1)))
 )

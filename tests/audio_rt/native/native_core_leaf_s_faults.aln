@@ -4,11 +4,13 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
-  (import native.native_core_leaf_s_host :only (ok compile-leaf compile-driver run-driver plant-fault))
-  (import native.native_core_leaf_s_rack :only (build-fallback))
+  (import audio_rt_pool_helpers :only (SubJob SubRes job pool-run))
+  (import bridges.leaf_suite_helpers :only (all-p map-l))
+  (import native.native_core_leaf_s_host :only (compile-driver driver-job DriverJob jobs-ok leaf-job plant-fault run-drivers))
+  (import native.native_core_leaf_s_rack :only (fallback-job))
   (import native.native_core_leaf_s_driver_state :only (driver-common))
   (import native.native_core_leaf_s_driver_wrapper :only (driver-fifo-abi))
-  (export mutants run-mutants wrapper-srcs run-wrapper c-mutants run-c-mutants check-order)
+  (export mutants run-mutants wrapper-srcs wrapper-job c-mutants run-c-mutants check-order)
 
   ;; The two pthreads share sample memory only through production FIFO index publication.
   (def- driver-race () -> (list any)
@@ -78,15 +80,20 @@
       (vec "blend-rem-scalar" "blend sample bits" "(sbase i64 (- fade nsc))" "(sbase i64 (+ (- fade nsc) 1))")
       (vec "proc-begin-pos" "RT fade progress" "(field-put! SwapRack xfade_pos r 0 0)" "(field-put! SwapRack xfade_pos r 0 1)")))
 
-  ;; Compile every leaf fault as a separately verified object and link the same driver.
-  (def run-mutants ((cc str) (root str) (dir str) (tgt str) (src str) (ms (list (vec str)))) -> bool (!io !fs !exec)
-    (or (null ms)
-        (let* ((m (car ms)) (tag (at m 0))
-               (path (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")))
-          (and (plant-fault src path (at m 2) (at m 3) tag)
-               (compile-leaf root path tgt nil obj (sh/path-join dir "mutant.h"))
-               (run-driver cc dir tag (list (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o") obj) (at m 1))
-               (run-mutants cc root dir tgt src (cdr ms))))))
+  ;; Compile every leaf fault as a separately verified object and link the same driver. Each fault owns its
+  ;; source, object, header and binary, so the compile, link and run stages can each use the pool.
+  (def run-mutants ((cc str) (root str) (dir str) (tgt str) (src str) (ms (list (vec str)))) -> bool
+      (!io !fs !fs-ro !exec !actors !try)
+    (and (all-p (lambda ((m (vec str))) -> bool
+                  (plant-fault src (sh/path-join dir (cat "mutant_" (at m 0) ".aln")) (at m 2) (at m 3) (at m 0))) ms)
+         (jobs-ok (map-l (lambda ((m (vec str))) -> SubJob
+                           (leaf-job root (sh/path-join dir (cat "mutant_" (at m 0) ".aln")) tgt nil
+                                     (sh/path-join dir (cat "mutant_" (at m 0) ".o"))
+                                     (sh/path-join dir (cat "mutant_" (at m 0) ".h")))) ms))
+         (run-drivers dir (map-l (lambda ((m (vec str))) -> DriverJob
+                                      (vec cc (at m 0)
+                                           (list (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o")
+                                                 (sh/path-join dir (cat "mutant_" (at m 0) ".o"))) (at m 1))) ms))))
 
   ;; The C wrappers and the object of one rack, with one override for a mutation.
   (def wrapper-srcs ((root str) (which str) (path str) (rack str)) -> (list str)
@@ -94,14 +101,13 @@
           (if (equal which "gate") path (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
           rack))
 
-  ;; Compile the wrapper translation units and link them to the Alien callback driver.
-  (def run-wrapper ((cc str) (root str) (dir str) (tag str) (srcs (list str)) (expected str)) -> bool (!io !exec)
-    (run-driver cc dir tag
-      (append (list "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                    (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native")))
-              (append srcs (list (sh/path-join dir "wrap_driver.o") (sh/path-join dir (if (or (equal tag "fifo-null-src") (equal tag "producer-release-bit") (equal tag "wait-request-bit")) "fifo_mutant.o" "core_host.o"))
-                                 (sh/path-join dir "native_host.o") "-pthread" "-lm")))
-      expected))
+  ;; The wrapper translation units and the Alien callback driver, against one core object.
+  (def wrapper-job ((cc str) (root str) (dir str) (tag str) (srcs (list str)) (core str) (expected str)) -> DriverJob
+    (vec cc tag
+         (append (list "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                       (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native")))
+                 (append srcs (list (sh/path-join dir "wrap_driver.o") core (sh/path-join dir "native_host.o") "-pthread" "-lm")))
+         expected))
 
   ;; Planted wrapper faults use minimal edits to temporary copies of the actual C units. The rack's are in the Windows file.
   (def c-mutants () -> (list (vec str))
@@ -128,20 +134,39 @@
     (let ((h (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
       (cond ((equal h "Linux aarch64") "aarch64-linux") ((equal h "Darwin arm64") "aarch64-apple-darwin") (t "x86-64-linux"))))
 
+  ;; Plant one wrapper fault in a copy named by its tag.
+  (def- write-c-mutant ((root str) (dir str) (m (vec str))) -> bool (!io !fs !fs-ro)
+    (let* ((which (at m 2)) (leaf (equal which "leaf")) (unit (if (equal which "swap") "swap_rack" which))
+           (src (read-file (sh/path-join root (if leaf "ext/audio_rt/native/adsp_native_core_leaf_s.als"
+                                                  (cat "ext/audio_rt/native/adsp_" unit ".c"))))))
+      (plant-fault src (sh/path-join dir (cat (at m 0) (if leaf ".als" ".c"))) (at m 3) (at m 4) (at m 0))))
+
+  ;; The compiles the wrapper faults need first. Leaf faults get a private core object and rack faults a
+  ;; private rack object; the gate fault links its C copy directly, so it needs none.
+  (def- c-mutant-compiles ((cc str) (root str) (dir str) (ms (list (vec str)))) -> (list SubJob) !exec
+    (if (null ms)
+      nil
+      (let* ((m (car ms)) (tag (at m 0)) (which (at m 2)) (obj (sh/path-join dir (cat tag ".o"))))
+        (append (cond ((equal which "leaf")
+                       (list (leaf-job root (sh/path-join dir (cat tag ".als")) (host-tgt) nil obj
+                                       (sh/path-join dir (cat tag ".h")))))
+                      ((equal which "swap") (list (fallback-job cc root (sh/path-join dir (cat tag ".c")) obj)))
+                      (t nil))
+                (c-mutant-compiles cc root dir (cdr ms))))))
+
   ;; Require the corresponding assertion from the wrapper, rather than any nonzero exit.
-  (def run-c-mutants ((cc str) (root str) (dir str) (rack str) (ms (list (vec str)))) -> bool (!io !fs !fs-ro !exec)
-    (or (null ms)
-        (let* ((m (car ms)) (tag (at m 0)) (which (at m 2)) (swap (equal which "swap")) (leaf (equal which "leaf"))
-               (unit (if swap "swap_rack" which))
-               (src (read-file (sh/path-join root (if leaf "ext/audio_rt/native/adsp_native_core_leaf_s.als" (cat "ext/audio_rt/native/adsp_" unit ".c")))))
-               (path (sh/path-join dir (cat tag (if leaf ".als" ".c")))) (obj (sh/path-join dir "rack_c_mutant.o")))
-          (and (plant-fault src path (at m 3) (at m 4) tag)
-               (if leaf
-                   (and (compile-leaf root path (host-tgt) nil (sh/path-join dir "fifo_mutant.o") (sh/path-join dir "fifo_mutant.h"))
-                        (run-wrapper cc root dir tag (wrapper-srcs root "" "" rack) (at m 1)))
-                   (and (or (not swap) (build-fallback cc root path obj))
-                        (run-wrapper cc root dir tag (wrapper-srcs root which path (if swap obj rack)) (at m 1))))
-               (run-c-mutants cc root dir rack (cdr ms))))))
+  (def run-c-mutants ((cc str) (root str) (dir str) (rack str) (ms (list (vec str)))) -> bool
+      (!io !fs !fs-ro !exec !actors !try)
+    (and (all-p (lambda ((m (vec str))) -> bool (write-c-mutant root dir m)) ms)
+         (jobs-ok (c-mutant-compiles cc root dir ms))
+         (run-drivers dir
+           (map-l (lambda ((m (vec str))) -> DriverJob
+                    (let* ((tag (at m 0)) (which (at m 2)) (swap (equal which "swap")) (leaf (equal which "leaf"))
+                           (path (sh/path-join dir (cat tag (if leaf ".als" ".c")))) (obj (sh/path-join dir (cat tag ".o"))))
+                      (wrapper-job cc root dir tag
+                                   (if leaf (wrapper-srcs root "" "" rack)
+                                     (wrapper-srcs root which path (if swap obj rack)))
+                                   (if leaf obj (sh/path-join dir "core_host.o")) (at m 1)))) ms))))
 
   ;; Probe TSan with an Alien executable so the probe shares the driver's link path.
   (def- tsan-ok-p ((clang str) (root str) (dir str) (tgt str)) -> bool (!io !fs !exec)
@@ -150,20 +175,32 @@
            (fx= (at (sh/exec-cmd (list clang "-fsanitize=thread" (sh/path-join dir "tsan_probe.o") "-o" bin) "") 0) 0)
            (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
 
+  ;; A race to link and run: report tag, private binary name, FIFO C copy, leaf object, and whether TSan
+  ;; must flag it. The early-publish fault keeps the good run's tag, because the report names the FIFO it
+  ;; built, but it gets its own binary.
+  (type RaceJob (tuple str str str str bool))
+
+  ;; One race, with the binary and object it owns or shares read-only.
+  (def- race ((tag str) (bin str) (fifo str) (obj str) (fault bool)) -> RaceJob (vec tag bin fifo obj fault))
+
+  ;; Link one race. C instruments the sample copies and the leaf reports its atomics.
+  (def- race-link-job ((clang str) (root str) (dir str) (x RaceJob)) -> SubJob
+    (job (cat "link " (at x 1))
+         (list clang "-std=c11" "-O1" "-g" "-fsanitize=thread" "-Wall" "-Wextra" "-Werror"
+               (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native"))
+               (at x 2) (sh/path-join dir "race_entry.o") (sh/path-join dir "race_driver.o") (at x 3)
+               (sh/path-join dir "native_host.o") "-pthread" "-o" (sh/path-join dir (at x 1))) nil))
+
   ;; A faulty build must report a TSan data race; runtime startup failures cannot kill a mutant.
-  (def- run-race ((clang str) (root str) (dir str) (tag str) (fifo str) (fault bool)) -> bool (!io !exec)
-    (let ((bin (sh/path-join dir tag)))
-      (and (ok (cat "link " tag)
-               (list clang "-std=c11" "-O1" "-g" "-fsanitize=thread" "-Wall" "-Wextra" "-Werror"
-                     (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt/native"))
-                     fifo (sh/path-join dir "race_entry.o") (sh/path-join dir "race_driver.o") (sh/path-join dir (cat tag ".o"))
-                     (sh/path-join dir "native_host.o") "-pthread" "-o" bin))
-           (let* ((r (sh/exec-cmd (list "env" "-u" "TSAN_OPTIONS" bin) ""))
-                  (pass (if fault
-                            (and (fx= (at r 0) 66) (s/contains (at r 2) "ThreadSanitizer: data race"))
-                            (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "native FIFO race ok")))))
-             (if pass (progn (print (cat "[OK] native_core_leaf_s_test " tag)) t)
-               (progn (print-err (cat "[FAIL] native_core_leaf_s_test " tag ":\n" (at r 1) (at r 2))) nil))))))
+  (def- race-results ((xs (list RaceJob)) (rs (list SubRes))) -> bool !io
+    (or (null xs)
+        (let* ((x (car xs)) (r (car rs))
+               (pass (if (at x 4)
+                       (and (fx= (at r 1) 66) (s/contains (at r 3) "ThreadSanitizer: data race"))
+                       (and (fx= (at r 1) 0) (equal (s/trim (at r 2)) "native FIFO race ok"))))
+               (good (if pass (progn (print (cat "[OK] native_core_leaf_s_test " (at x 0))) t)
+                       (progn (print-err (cat "[FAIL] native_core_leaf_s_test " (at x 0) ":\n" (at r 2) (at r 3))) nil))))
+          (and (race-results (cdr xs) (cdr rs)) good))))
 
   ;; Each faulty object changes one part of the live FIFO's publication protocol.
   (def- order-faults () -> (list (tuple str str str))
@@ -174,38 +211,41 @@
           (vec "tsan_fifo_acquire_rd_relaxed" "(atomic-load-u32 f (offsetof NativeFifo rd_idx) :acquire)"
                                              "(atomic-load-u32 f (offsetof NativeFifo rd_idx) :relaxed)")))
 
-  ;; TSan must flag the real C sample accesses for every change.
-  (def- reject-order-faults ((clang str) (root str) (dir str) (tgt str) (src str) (fifo str)
-                            (xs (list (tuple str str str)))) -> bool (!io !fs !exec)
-    (or (null xs)
-        (let* ((m (car xs)) (tag (at m 0)) (mutant (sh/path-join dir "order_mutant.als")))
-          (and (plant-fault src mutant (at m 1) (at m 2) tag)
-               (compile-leaf root mutant tgt (list "--tsan-atomics")
-                 (sh/path-join dir (cat tag ".o")) (sh/path-join dir "order_mutant.h"))
-               (run-race clang root dir tag fifo t)
-               (reject-order-faults clang root dir tgt src fifo (cdr xs))))))
-
   ;; Keep the release store but move it before the sample copy in the production C wrapper.
-  (def- reject-early-publish ((clang str) (root str) (dir str) (fifo str)) -> bool (!io !fs !fs-ro !exec)
+  (def- write-early-publish ((dir str) (fifo str)) -> bool (!io !fs !fs-ro)
     (let* ((src (read-file fifo)) (mutant (sh/path-join dir "early_publish.c"))
            (commit "  adsp_s_core_fifo_commit(owner, (uint32_t)(transfer >> 32));\n"))
       (and (plant-fault src mutant commit "" "remove late publish")
-           (plant-fault (read-file mutant) mutant "  if (ext) {" (cat commit "  if (ext) {") "publish before memcpy")
-           (run-race clang root dir "tsan_fifo" mutant t))))
+           (plant-fault (read-file mutant) mutant "  if (ext) {" (cat commit "  if (ext) {") "publish before memcpy"))))
 
-  ;; The TSan leaf observes the index atomics and C instruments the sample copies.
-  (def check-order ((root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec)
+  ;; The TSan leaf observes the index atomics and C instruments the sample copies. The probe still runs
+  ;; first on its own, because the whole stage skips without a runnable ThreadSanitizer.
+  (def check-order ((root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let ((clang (find-tool "clang")))
       (if (or (null clang) (not (tsan-ok-p clang root dir tgt)))
           (progn (print "[SKIP] native_core_leaf_s_test (FIFO memory orders): no runnable clang ThreadSanitizer") t)
-          (let ((fifo (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")))
-            (and (compile-leaf root leaf tgt (list "--tsan-atomics") (sh/path-join dir "tsan_fifo.o")
-                                (sh/path-join dir "tsan_fifo.h"))
-                 (compile-driver root dir tgt "race_driver" (list "--lib" "--lib-prefix" "race_")
-                                 (append (driver-common) (append (driver-fifo-abi) (driver-race))))
-                 (compile-driver root dir tgt "race_entry" nil
-                                 '((extern-c race "adsp_test_race" () -> i32) (def main () -> i64 !ffi (race))))
-                 (run-race clang root dir "tsan_fifo" fifo nil)
-                 (reject-order-faults clang root dir tgt (read-file leaf) fifo (order-faults))
-                 (reject-early-publish clang root dir fifo)
+          (let* ((fifo (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")) (src (read-file leaf)) (faults (order-faults))
+                 (races (cons (race "tsan_fifo" "tsan_fifo" fifo (sh/path-join dir "tsan_fifo.o") nil)
+                              (append (map-l (lambda ((m (tuple str str str))) -> RaceJob
+                                               (race (at m 0) (at m 0) fifo (sh/path-join dir (cat (at m 0) ".o")) t)) faults)
+                                      (list (race "tsan_fifo" "tsan_early_publish" (sh/path-join dir "early_publish.c")
+                                                  (sh/path-join dir "tsan_fifo.o") t))))))
+            (and (all-p (lambda ((m (tuple str str str))) -> bool
+                          (plant-fault src (sh/path-join dir (cat (at m 0) ".als")) (at m 1) (at m 2) (at m 0))) faults)
+                 (write-early-publish dir fifo)
+                 (jobs-ok (append (list (leaf-job root leaf tgt (list "--tsan-atomics") (sh/path-join dir "tsan_fifo.o")
+                                                  (sh/path-join dir "tsan_fifo.h"))
+                                        (driver-job root dir tgt "race_driver" (list "--lib" "--lib-prefix" "race_")
+                                                    (append (driver-common) (append (driver-fifo-abi) (driver-race))))
+                                        (driver-job root dir tgt "race_entry" nil
+                                                    '((extern-c race "adsp_test_race" () -> i32) (def main () -> i64 !ffi (race)))))
+                                  (map-l (lambda ((m (tuple str str str))) -> SubJob
+                                           (leaf-job root (sh/path-join dir (cat (at m 0) ".als")) tgt (list "--tsan-atomics")
+                                                     (sh/path-join dir (cat (at m 0) ".o"))
+                                                     (sh/path-join dir (cat (at m 0) ".h")))) faults)))
+                 (jobs-ok (map-l (lambda ((x RaceJob)) -> SubJob (race-link-job clang root dir x)) races))
+                 (race-results races
+                               (pool-run (map-l (lambda ((x RaceJob)) -> SubJob
+                                                  (job (cat "run " (at x 1))
+                                                       (list "env" "-u" "TSAN_OPTIONS" (sh/path-join dir (at x 1))) nil)) races)))
                  (progn (print "[OK] native_core_leaf_s_test TSan rejected publish-before-copy") t)))))))
