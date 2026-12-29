@@ -9286,6 +9286,9 @@
         ((call "vision_regress review regressions (H1, M1-M3, LOWs)" all "main" nil "VISION_REGRESS_OK ALL_TESTS_PASSED")
           (peak "vision_regress rgb-to-hsv-px" (o1) ("check-hsv-px-alloc") "HSV_PX_ALLOC_OK" (lim 1048576 6399999 0 30))))
       (rat run-pure-a64 "vision_regress" "tests/stdlib/media/vision_regress_test.aln") (rat vision-harris-mem) (ra run-vision-oracle)
+      (ra run-modes "vision nearest row reuse" "tests/stdlib/media/vision_geom_repeat_test.aln" strict
+        "VISION_GEOM_REPEAT_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "vision nearest row reuse" "tests/stdlib/media/vision_geom_repeat_test.aln")
       (rat run-shared-rows "vision_hostile" "tests/stdlib/media/vision_hostile_test.aln" ("--strict-types" "--caps" "io,try")
         ((call "vision_hostile crafted + 4k mutants --strict-types --caps io,try" all "main" nil "ALL_TESTS_PASSED")
           (call "vision_hostile 50,000 mutated trials: 0 raises" (o2 o2gc) "fuzz50k" nil "FUZZ50K_PASSED")))

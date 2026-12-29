@@ -197,6 +197,33 @@
              ((d1 !u8-vec) (nearest-row-loop src (fx* sy sw) xlut dst (fx* (fx- y ybase) dw) 0 dw)))
         (nearest-strip src sw dw xlut ylut (fx+ y 1) yend ybase d1))))
 
+  ;; Vertical upscales repeat source rows. Reuse only a row already gathered inside this strip,
+  ;; keeping the original half-pixel lookup and never reading across parallel strip boundaries.
+  (def- nearest-strip-repeat ((src u8-vec) (sw i64) (dw i64) (xlut i32-vec) (ylut i32-vec)
+                              (y i64) (yend i64) (ybase i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= y yend)
+      dst
+      (let* ((sy (i32-vec-ref ylut y))
+             (doff (fx* (fx- y ybase) dw))
+             ((d1 !u8-vec)
+              (if (and (fx> y ybase) (fx= sy (i32-vec-ref ylut (fx- y 1))))
+                (u8-vec-copy dst doff dst (fx- doff dw) dw)
+                (nearest-row-loop src (fx* sy sw) xlut dst doff 0 dw))))
+        (nearest-strip-repeat src sw dw xlut ylut (fx+ y 1) yend ybase d1))))
+
+  ;; Dispatch eligible upscales to row reuse with the same parallel partitioning as the direct path.
+  (def- nearest-repeat-output ((src u8-vec) (sw i64) (dw i64) (dh i64) (xlut i32-vec) (ylut i32-vec)
+                               (par-p bool) (dpx i64)) -> u8-vec
+    (if (and par-p (fx>= dh 32) (fx>= dpx 32768))
+      (let* ((nb (c/choose-par-strips dh dpx 16 2097152))
+             (ranges (c/make-strip-ranges dh nb))
+             (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                 (nearest-strip-repeat src sw dw xlut ylut (car rg) (cdr rg) (car rg)
+                                   (u8-vec-make (fx* (fx- (cdr rg) (car rg)) dw) 0)))
+                               ranges)))
+        (c/concat-u8-strips strips dpx))
+      (nearest-strip-repeat src sw dw xlut ylut 0 dh 0 (u8-vec-make dpx 0))))
+
   ;; Unpacks 8 source bytes/iter with hoisted independent f64 conversions into deinterleaved eo (breaks xmm0 serialization).
   (def- unpack-eo8 ((eo !f64-vec) (src u8-vec) (soff i64) (x i64) (dw4 i64) (ost i64)) -> !f64-vec
     (if (fx>= x dw4) eo
@@ -370,15 +397,19 @@
               (let* ((xlut (build-nearest-lut sw dw (f64/ (f64 sw) (f64 dw)) 0 (i32-vec-make dw 0)))
                      (ylut (build-nearest-lut sh dh (f64/ (f64 sh) (f64 dh)) 0 (i32-vec-make dh 0))))
                 (res/Ok (c/make-grayimg dw dh
-                  (if (and par-p (fx>= dh 32) (fx>= dpx 32768))
-                    (let* ((nb (c/choose-par-strips dh dpx 16 2097152))
-                           (ranges (c/make-strip-ranges dh nb))
-                           (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                               (nearest-strip src sw dw xlut ylut (car rg) (cdr rg) (car rg)
-                                                 (u8-vec-make (fx* (fx- (cdr rg) (car rg)) dw) 0)))
-                                             ranges)))
-                      (c/concat-u8-strips strips dpx))
-                    (nearest-strip src sw dw xlut ylut 0 dh 0 (u8-vec-make dpx 0))))))
+                  ;; Short rows and sparse repeats do not repay reuse reliably. Choose once per image,
+                  ;; with a margin above the measured crossover; validated dimensions bound these products.
+                  (if (and (fx>= dw 128) (fx>= (fx* dh 4) (fx* sh 5)))
+                    (nearest-repeat-output src sw dw dh xlut ylut par-p dpx)
+                    (if (and par-p (fx>= dh 32) (fx>= dpx 32768))
+                      (let* ((nb (c/choose-par-strips dh dpx 16 2097152))
+                             (ranges (c/make-strip-ranges dh nb))
+                             (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
+                                                 (nearest-strip src sw dw xlut ylut (car rg) (cdr rg) (car rg)
+                                                   (u8-vec-make (fx* (fx- (cdr rg) (car rg)) dw) 0)))
+                                               ranges)))
+                        (c/concat-u8-strips strips dpx))
+                      (nearest-strip src sw dw xlut ylut 0 dh 0 (u8-vec-make dpx 0)))))))
               (let* ((xtab (make-resample-table mode sw dw))
                      (ytab (if (or (null xtab) (and (fx= sw sh) (fx= dw dh))) xtab (make-resample-table mode sh dh))))
                 (cond

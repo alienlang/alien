@@ -1,0 +1,64 @@
+;;; Nearest resize row reuse: independent byte oracle and parallel strip boundaries.
+
+(import vision.vision_core :as c)
+(import vision.vision_geom :as vg)
+(import result :as r)
+
+;; Fill a row-varying payload with nonzero edge bytes, including the last column.
+(def- fill ((out !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec
+  (if (fx>= i n) out
+    (let ((s (fxand (fx+ (fx* seed 1664525) 1013904223) 2147483647)))
+      (fill (u8-vec-set out i (fx+ 1 (fxmod (fxshr s 8) 255))) (fx+ i 1) n s))))
+
+;; Compute every output address independently, with the original half-pixel rounding order.
+(def- oracle ((src u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (i i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i (fx* dw dh)) out
+    (let* ((x (fxmod i dw)) (y (fx/ i dw))
+           (sx (c/safe-floor-i64 (f64* (f64+ (f64 x) 0.5) (f64/ (f64 sw) (f64 dw))) 0 (fx- sw 1)))
+           (sy (c/safe-floor-i64 (f64* (f64+ (f64 y) 0.5) (f64/ (f64 sh) (f64 dh))) 0 (fx- sh 1))))
+      (oracle src sw sh dw dh (fx+ i 1) (u8-vec-set out i (u8-vec-ref src (fx+ (fx* sy sw) sx)))))))
+
+;; Check every byte, sequential and parallel, rather than only a digest or mutual parity.
+(def- check ((sw i64) (sh i64) (dw i64) (dh i64)) -> bool
+  (let* ((src (fill (u8-vec-make (fx* sw sh) 0) 0 (fx* sw sh) (fx+ sw sh)))
+         (g (c/make-grayimg sw sh src))
+         (expected (oracle src sw sh dw dh 0 (u8-vec-make (fx* dw dh) 0)))
+         (lim (c/vision-default-limits)))
+    (match (vg/vision-resize-opts g dw dh 'nearest lim)
+      ((r/Err e) (error e))
+      ((r/Ok a)
+       (match (vg/vision-resize-par-opts g dw dh 'nearest lim)
+         ((r/Err e) (error e))
+         ((r/Ok b)
+          (if (and (equal expected (c/grayimg-data a)) (equal expected (c/grayimg-data b))) t
+            (error "nearest repeat bytes differ from independent oracle"))))))))
+
+;; Walk threshold, rounding, thin-image, long-run and parallel split shapes.
+(def- checks ((shapes (list (tuple i64 i64 i64 i64)))) -> bool
+  (if (null shapes) t
+    (let ((s (car shapes)))
+      (check (at s 0) (at s 1) (at s 2) (at s 3))
+      (checks (cdr shapes)))))
+
+;; Keep input and output validation ahead of dispatch, including their error order.
+(def- errors () -> bool
+  (let* ((bad (c/make-grayimg 2 2 (u8-vec-make 1 0)))
+         (good (c/make-grayimg 2 2 (u8-vec-make 4 173)))
+         (lim (c/vision-default-limits)))
+    (if (and (equal (vg/vision-resize bad 128 0 'nearest) (c/vision-check-gray bad lim))
+             (equal (vg/vision-resize good 128 0 'nearest) (c/vision-check-gray-dims 128 0 lim))) t
+      (error "nearest resize validation order changed"))))
+
+;; One-channel nearest is the only new path; pin both eligibility boundaries and strip edges.
+(def main () -> str
+  (checks (list (vec 16 16 32 32) (vec 17 13 127 29) (vec 17 13 128 29)
+                (vec 17 13 129 29) (vec 19 17 193 37) (vec 19 17 193 18)
+                (vec 193 37 129 17) (vec 193 37 129 37) (vec 193 37 129 38)
+                (vec 1 1 128 129) (vec 17 1 129 257) (vec 1 17 1 257)
+                (vec 1 17 128 257) (vec 129 1 128 257) (vec 129 257 128 1)
+                (vec 65 67 257 259) (vec 65 67 1025 515) (vec 65 67 2048 1025)
+                (vec 17 3 129 4097) (vec 17 4097 129 4099)
+                (vec 64 128 127 160) (vec 64 128 128 159) (vec 64 128 128 160)
+                (vec 64 128 128 161) (vec 64 128 129 160) (vec 32 4095 128 4096)))
+  (errors)
+  "VISION_GEOM_REPEAT_OK ALL_TESTS_PASSED")
