@@ -1,0 +1,478 @@
+;;; tests/db_mobile/direct/logged_lows_wave_test.aln -- Pure (--caps none --strict-types) regression suite closing
+;;; reviewer-logged Low gaps across lib/db_mobile/{admit,registers,codec,store,row_seg_view,sync,ffi_slot}.aln,
+;;; plus executable SQL LIMIT cases. The runner discovers it where it lives, in direct/, and runs it as a pure
+;;; suite natively and then as a wasm32 program, just as it would a pure suite in any other folder.
+;;; main returns 0 on pass. A failed check raises (error msg), so the suite never returns 0; the native runner
+;;; checks the exit status and a final stdout line of 0, while the wasm32 wrapper maps any nonzero main result
+;;; to 1 and the WASI loader exits nonzero (or the module traps) without its completion marker. This suite
+;;; doesn't rely on any failure text reaching stdout on wasm32.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.scalar :as sl)
+(import db_mobile.validate :as val)
+(import db_mobile.segment :as sg)
+(import db_mobile.admit :as ad)
+(import db_mobile.registers :as rg)
+(import db_mobile.codec :as cd)
+(import db_mobile.store :as st)
+(import db_mobile.row_seg_view :as rsv)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
+(import db_mobile.ffi_slot :as fs)
+(import db_mobile.engine :as en)
+(import db_mobile.sql_migrate :as sm)
+
+;; Assert condition ok or raise constant diagnostic msg.
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 0 (error msg)))
+
+;; True iff Result r is Err with admission error code want.
+(def- admit-err-p ((r (res/Result i64 ad/AdmitErr)) (want i64)) -> bool
+  (match r ((res/Err e) (fx= (ad/admit-err-code e) want)) (_ nil)))
+
+;; True iff Result r over StorageLedger is Err with admission error code want.
+(def- admit-sl-err-p ((r (res/Result ad/StorageLedger ad/AdmitErr)) (want i64)) -> bool
+  (match r ((res/Err e) (fx= (ad/admit-err-code e) want)) (_ nil)))
+
+;; True iff Result r is Err with CodecBadPayload (code 3).
+(def- (codec-bad-p a) ((r (res/Result a cd/CodecErr))) -> bool
+  (match r ((res/Err e) (fx= (cd/codec-err-code e) 3)) (_ nil)))
+
+;; Build a valid active StorageLedger ready for completion (unwritten=0, in-flight=0).
+(def- mk-completable-sl ((known-obs i64)) -> ad/StorageLedger
+  (ad/make-storageledger 0 0 0 0 t 0 0 100 36 1 1 known-obs nil 0 0))
+
+;; Build a simple validated MobileTable with (id i64 PK, name str nullable) and requested sync granularity.
+(def- mk-user-table ((tid i64) (gran val/SyncGran)) -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "name" 'str t ""))
+         (smode (match gran ((val/SyncCell) 'cell) ((val/SyncRow) 'row) (_ 'local)))
+         (sc (dbt/make-tableschema tid "users" 1 "id" (list c0 c1) nil smode))
+         (lim-id (val/make-collimit nil 0 nil 0 0))
+         (lim-nm (val/make-collimit t 64 nil 0 0)))
+    (val/make-mobiletable sc (vec 1 2) (vec lim-id lim-nm) gran nil 0)))
+
+;; Replace byte slice [off, off + len(rep)) inside raw.
+(def- patch-bytes ((raw str) (off i64) (rep str)) -> str
+  (cat (sub raw 0 off) rep (sub raw (fx+ off (len rep)) (len raw))))
+
+;; Push 8-byte word whose low 7 bytes are 0x01..0x07 and top byte is hi.
+(def- word-with-hi ((hi i64)) -> str
+  (strbuf-to-str
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte!
+            (strbuf-push-byte!
+              (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte! (strbuf-new 8) 1) 2) 3) 4) 5) 6) 7) hi)))
+
+;; Expected signed 61-bit value for word-with-hi(hi) when hi is canonical.
+(def- expected-i61-hi ((hi i64)) -> i64
+  (let ((low56 (fxor (fxor 1 (fxshl 2 8))
+                     (fxor (fxor (fxshl 3 16) (fxshl 4 24))
+                           (fxor (fxshl 5 32) (fxor (fxshl 6 40) (fxshl 7 48)))))))
+    (fxor low56 (fxshl hi 56))))
+
+;; Check Group 1: admit.aln double-overflow, simultaneous negative complete-ckpt, and can-reclaim-p edges.
+(def- test-admit-lows () -> i64
+  (let* ((two59 576460752303423488)
+         (u60 (sl/DBM-U60-MAX))
+         (sl-quad (ad/make-storageledger two59 two59 two59 two59 t 0 0 100 36 1 1 0 nil 0 0))
+         (sl-tri (ad/make-storageledger two59 two59 0 two59 nil 0 0 100 36 1 1 0 nil 0 0))
+         (hl-quad (ad/make-heapledger u60 0 two59 two59 0 two59 two59 0))
+         (hl-left (ad/make-heapledger u60 0 two59 two59 0 5 0 0))
+         (hl-right (ad/make-heapledger u60 0 5 0 0 two59 two59 0))
+         (sl-ok-empty (ad/storage-ledger-empty 100))
+         (sl-ckpt (mk-completable-sl 0))
+         (sl-ckpt-maxobs (mk-completable-sl u60))
+         (hl-ok (ad/make-heapledger 1000 0 1 2 3 4 5 6)))
+    ;; Overflowed halves in StorageLedger and HeapLedger, each beside an accepted call to the same entry point.
+    ;; The right-overflow heap is the sign-check case: heap-sum passes (5, -1) to add-u60, so only (fx< b 0)
+    ;; refuses it. The left and quad heaps also reach -1 through the wrapped overflow comparison, so they pin
+    ;; the result without isolating (fx< a 0), which no reachable -1 sentinel can distinguish.
+    (chk (fx= (ad/available-space sl-ok-empty 100) 100) "admit: empty available-space control")
+    (chk (fx= (ad/storage-deficit sl-ok-empty 100) 0) "admit: empty storage-deficit control")
+    (chk (res/ok-p (ad/admit-frame-storage sl-ok-empty 100000 0 0)) "admit: empty frame control")
+    (chk (res/ok-p (ad/admit-start-ckpt sl-ok-empty 1000 0 1)) "admit: empty start ckpt control")
+    (chk (res/ok-p (ad/admit-continue-ckpt sl-ckpt 100)) "admit: active continue ckpt control")
+    (chk (fx= (ad/heap-used hl-ok) 21) "admit: heap-used control")
+    (chk (fx= (ad/available-space sl-quad 100) -1) "admit: quad 2^59 available-space")
+    (chk (fx= (ad/storage-deficit sl-quad 100) -1) "admit: quad 2^59 storage-deficit")
+    (chk (admit-err-p (ad/admit-frame-storage sl-quad 100 0 0) 3) "admit: quad 2^59 frame storage full")
+    (chk (admit-sl-err-p (ad/admit-start-ckpt sl-tri 100 0 1) 3) "admit: tri 2^59 start ckpt full")
+    (chk (admit-err-p (ad/admit-continue-ckpt sl-quad 100) 3) "admit: quad 2^59 continue ckpt full")
+    (chk (fx= (ad/heap-used hl-quad) -1) "admit: quad 2^59 heap-used exact -1")
+    (chk (fx= (ad/heap-used hl-left) -1) "admit: left-overflow heap-used exact -1")
+    (chk (fx= (ad/heap-used hl-right) -1) "admit: right-overflow heap-used exact -1")
+    ;; One variable apart: post-open ckpt u60 overflows the reserve to the -1 that (fx< b 0) must refuse.
+    (chk (res/ok-p (ad/admit-open-mandatory-peak sl-ok-empty 100000 5 0)) "admit: open mandatory peak control")
+    (chk (admit-err-p (ad/admit-open-mandatory-peak sl-ok-empty 100000 5 u60) 3)
+         "admit: open mandatory peak right overflow")
+    ;; Accepted completions first. Each single negative below then differs from one of them in that argument
+    ;; alone, and the simultaneous negatives pin AdmitBadInput (code 5) ahead of AdmitStorageFull.
+    (chk (res/ok-p (ad/ledger-complete-ckpt-with-log sl-ckpt 1 1 0 0 0 36)) "admit: complete-ckpt control")
+    (chk (res/ok-p (ad/ledger-complete-ckpt-with-log sl-ckpt-maxobs 1 1 0 0 0 36))
+         "admit: complete-ckpt max obs control")
+    (chk (res/ok-p (ad/ledger-complete-ckpt sl-ckpt 1 1 0 0 0)) "admit: ledger-complete-ckpt control")
+    (chk (admit-sl-err-p (ad/ledger-complete-ckpt-with-log sl-ckpt 1 1 -1 0 0 -1) 5)
+         "admit: complete-ckpt both negative")
+    (chk (admit-sl-err-p (ad/ledger-complete-ckpt-with-log sl-ckpt-maxobs 1 1 -1 0 0 -1) 5)
+         "admit: complete-ckpt both negative with max obs")
+    (chk (admit-sl-err-p (ad/ledger-complete-ckpt-with-log sl-ckpt 1 1 0 0 0 -1) 5)
+         "admit: complete-ckpt neg active-log-bytes")
+    (chk (admit-sl-err-p (ad/ledger-complete-ckpt-with-log sl-ckpt 1 1 -1 0 0 36) 5)
+         "admit: complete-ckpt neg newly-obsolete-bytes")
+    (chk (admit-sl-err-p (ad/ledger-complete-ckpt sl-ckpt 1 1 -1 0 0) 5)
+         "admit: ledger-complete-ckpt neg newly-obsolete-bytes")
+    ;; Exact shortfall equality edges (>= vs > and <= vs <) in can-reclaim-p active-checkpoint continuation.
+    ;; Every refused ledger differs from its accepted neighbour in one ledger field:
+    ;; rsv = unw + max(res, mrc) + 69632; need = frame + rsv; room = free - committed.
+    ;; 1) obs0 == deficit (1000 == 1000), avail = 0, unw = 0, mrc = 1000, frame = 100 -> need = 70732, sf = 71732.
+    ;;    gross-drop = 70732 -> obs0 + gross-drop == sf (71732).
+    ;;    Continuation succeeds (AdmitMaintenanceRequired=2); abandon fails (ckpt-sz=1000 > avail-post=0).
+    (let* ((sl-d-eq (ad/make-storageledger 1000 0 0 0 t 0 0 1000 36 1 1 1000 nil 70732 0))
+           (sl-d-lt (ad/make-storageledger 1000 0 0 0 t 0 0 1000 36 1 1 999 nil 70732 0))
+           ;; 2) unw == avail1 (500 == 500), obs0 = 1000, deficit = 500, avail = 0, mrc = 1000, frame = 100.
+           ;;    rsv = 500 + 1000 + 69632 = 71132, need = 71232, sf = 71732. Both ledgers carry
+           ;;    gross-drop = 70733, because unw = 501 raises rsv and sf by one to 71733 in the refused
+           ;;    ledger: tot = 1000 + 70733 = 71733 clears that sf exactly (and sits one past the accepted
+           ;;    ledger's 71732), so only the unw <= avail1 guard can refuse it once unw crosses avail1.
+           ;;    Abandon sees obs-ab=1000, avail-post=500 < ckpt-sz=1000 so fresh-ckpt fails; continuation succeeds!
+           (sl-u-eq (ad/make-storageledger 500 0 0 0 t 500 0 1000 36 1 1 1000 nil 70733 0))
+           (sl-u-gt (ad/make-storageledger 500 0 0 0 t 501 0 1000 36 1 1 1000 nil 70733 0))
+           ;; 3) obs0 == sf (70632 == 70632), gross-drop = u60 (so obs0 + gross-drop overflows to -1, isolating obs0>=sf).
+           (sl-o-eq (ad/make-storageledger 0 0 0 0 t 0 0 1000 36 1 1 70632 nil u60 0))
+           (sl-o-lt (ad/make-storageledger 0 0 0 0 t 0 0 1000 36 1 1 70631 nil u60 0))
+           ;; 4) obs0 < sf and obs0 + gross-drop == sf (1000 + 69632 == 70632), unw = 0, avail = 0, deficit = 0.
+           (sl-t-eq (ad/make-storageledger 0 0 0 0 t 0 0 1000 36 1 1 1000 nil 69632 0))
+           (sl-t-lt (ad/make-storageledger 0 0 0 0 t 0 0 1000 36 1 1 1000 nil 69631 0)))
+      (chk (admit-err-p (ad/admit-frame-storage sl-d-eq 0 100 0) 2) "admit: cont obs0==deficit maint")
+      (chk (admit-err-p (ad/admit-frame-storage sl-d-lt 0 100 0) 3) "admit: cont obs0<deficit full")
+      (chk (admit-err-p (ad/admit-frame-storage sl-u-eq 0 100 0) 2) "admit: cont unw==avail1 maint")
+      (chk (admit-err-p (ad/admit-frame-storage sl-u-gt 0 100 0) 3) "admit: cont unw>avail1 full")
+      (chk (admit-err-p (ad/admit-frame-storage sl-o-eq 0 0 0) 2) "admit: cont obs0==sf maint")
+      (chk (admit-err-p (ad/admit-frame-storage sl-o-lt 0 0 0) 3) "admit: cont obs0<sf full")
+      (chk (admit-err-p (ad/admit-frame-storage sl-t-eq 0 0 0) 2) "admit: cont tot==sf maint")
+      (chk (admit-err-p (ad/admit-frame-storage sl-t-lt 0 0 0) 3) "admit: cont tot<sf full"))
+    0))
+
+;; Independently encode the expected RDGC preimage for a single erased column register and return its 120-bit digest.
+(def- expected-erased-digest ((tid i64) (pk i64) (lv rg/RegVer) (cid i64) (rv rg/RegVer)) -> rg/RowDigest
+  (let* ((s0 (strbuf-push-byte!
+               (strbuf-push-u64!
+                 (strbuf-push-u64!
+                   (strbuf-push-byte!
+                     (sl/dbm-push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGC") tid) pk)
+                     1)
+                   (rg/regver-hlc lv))
+                 (rg/regver-replica lv))
+               0))
+         (s1 (strbuf-push-byte!
+               (strbuf-push-u64!
+                 (strbuf-push-u64! (strbuf-push-u32! s0 cid) (rg/regver-hlc rv))
+                 (rg/regver-replica rv))
+               255))
+         (h (sha256 (strbuf-to-str s1))))
+    (rg/make-rowdigest (fxor (fxshl (bytes-u32be-at h 0) 28) (fxshr (bytes-u32be-at h 4) 4))
+                       (fxor (fxshl (fxand (bytes-u32be-at h 7) 268435455) 32) (bytes-u32be-at h 11)))))
+
+;; Check Group 2: registers.aln bit-7 tie-break, erased-register digest, and the same-pk equal-version tie.
+(def- test-registers-lows () -> i64
+  (let* ((v (rg/make-regver 655360 1))
+         (c0 (rg/make-cellreg v (rg/CellValVal (dbt/DbInt 0))))
+         (c128 (rg/make-cellreg v (rg/CellValVal (dbt/DbInt 128))))
+         (cj-ab (rg/cell-reg-join c0 c128))
+         (cj-ba (rg/cell-reg-join c128 c0))
+         (r0 (rg/make-rowgranrow 1 v (rg/RowRegAlive (vec (dbt/DbInt 0)))))
+         (r128 (rg/make-rowgranrow 1 v (rg/RowRegAlive (vec (dbt/DbInt 128)))))
+         (rj-ab (rg/row-gran-join r0 r128))
+         (rj-ba (rg/row-gran-join r128 r0))
+         (rv (rg/make-regver 589824 2))
+         (erased-row (rg/make-cellrow 42 (rg/make-livereg v (rg/LiveAlive))
+                                      (put (map) 2 (rg/make-cellreg rv (rg/CellValErased)))))
+         (got-d (rg/cell-row-digest 7 erased-row))
+         (exp-d (expected-erased-digest 7 42 v 2 rv))
+         (ta (rg/make-rowgranrow 10 v (rg/RowRegAlive (vec (dbt/DbInt 7)))))
+         (tb (rg/make-rowgranrow 10 v (rg/RowRegAlive (vec (dbt/DbInt 7) (dbt/DbNull)))))
+         (tdel (rg/make-rowgranrow 10 v (rg/RowRegDeleted))))
+    ;; Unsigned byte bit-7 tie-break: 128 (0x80) > 0 (0x00) in both argument orders.
+    (chk (equal (rg/cellreg-val cj-ab) (rg/CellValVal (dbt/DbInt 128))) "reg: cell bit7 (0,128)")
+    (chk (equal (rg/cellreg-val cj-ba) (rg/CellValVal (dbt/DbInt 128))) "reg: cell bit7 (128,0)")
+    (chk (equal (rg/rowgranrow-val rj-ab) (rg/RowRegAlive (vec (dbt/DbInt 128)))) "reg: row bit7 (0,128)")
+    (chk (equal (rg/rowgranrow-val rj-ba) (rg/RowRegAlive (vec (dbt/DbInt 128)))) "reg: row bit7 (128,0)")
+    ;; Digest of a row with an erased column register, against the preimage encoded independently above.
+    (chk (rg/digest-eq got-d exp-d) "reg: erased col digest matches SHA-256 tag 255")
+    ;; Equal-version tie under row-gran-join's contract, which takes two rows sharing a pk. The rows aren't
+    ;; identical as written, because one tuple carries a trailing DbNull, but their canonical tuple bytes are
+    ;; equal and canon-rowgran trims that null from whichever row wins. Both orders therefore return ta itself.
+    ;; That's also why changing >= to > in the tuple comparison isn't killable under the contract: canonical
+    ;; bytes only conflate trailing nulls and signed zero, and canon-rowgran erases both differences, so the
+    ;; two candidate winners always canonicalize to the same row. Nothing here claims that mutant.
+    (chk (equal (rg/row-gran-join ta tb) ta) "reg: same-pk eq tie canonical (short,long)")
+    (chk (equal (rg/row-gran-join tb ta) ta) "reg: same-pk eq tie canonical (long,short)")
+    (chk (equal (rg/row-gran-join ta ta) ta) "reg: same-pk join idempotent")
+    ;; The neighbouring branch of the same match: a deletion at the same pk and version beats either tuple.
+    (chk (equal (rg/row-gran-join ta tdel) tdel) "reg: same-pk deleted wins (alive,deleted)")
+    (chk (equal (rg/row-gran-join tdel ta) tdel) "reg: same-pk deleted wins (deleted,alive)")
+    0))
+
+;; Sweep all 256 top bytes of read-i61 via ADMW delete and ADRS v1 row payloads.
+(def- sweep-i61-hi ((hi i64) (adsc str)) -> i64
+  (if (fx> hi 255)
+    0
+    (let* ((canon (or (fx<= hi 15) (fx>= hi 240)))
+           (w (word-with-hi hi))
+           (admw (strbuf-to-str
+                   (strbuf-push-str!
+                     (strbuf-push-u32!
+                       (strbuf-push-byte!
+                         (strbuf-push-u32!
+                           (strbuf-push-u32!
+                             (strbuf-push-str! (strbuf-new 25) "ADMW") 1) 1) 2) 1) w)))
+           (adrs (strbuf-to-str
+                   (strbuf-push-u16!
+                     (strbuf-push-str!
+                       (strbuf-push-u32!
+                         (strbuf-push-u32!
+                           (strbuf-push-u32!
+                             (strbuf-push-str!
+                               (strbuf-push-u32!
+                                 (strbuf-push-u32!
+                                   (strbuf-push-str! (strbuf-new 128) "ADRS") 1) (len adsc)) adsc) 1) 1) 1) w) 1)))
+           (adrs-full (cat adrs (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0))))
+           (dm (cd/admw-decode admw))
+           (dr (cd/adrs-decode adrs-full))
+           (want (if canon (expected-i61-hi hi) 0)))
+      ;; The public read-i61 keeps its own copy of the range check, so it needs the sweep in its own right:
+      ;; ADMW and ADRS below go through the private read-i61-word and can't speak for this copy.
+      (bind (pub-v pub-ok) (cd/read-i61 w 0)
+        (chk (and (equal pub-ok canon) (fx= pub-v want)) "codec: read-i61 top byte"))
+      (if canon
+        (progn
+          (match dm
+            ((res/Ok (list (cd/OpDel tid pk)))
+             (chk (and (fx= tid 1) (fx= pk want)) "codec: admw del canonical pk"))
+            (_ (error "codec: admw del canonical rejected")))
+          (match dr
+            ((res/Ok p)
+             (let* ((ts (cd/adrspayload-table-rows p))
+                    (rs (cd/adrstablerows-rows (car ts))))
+               (chk (fx= (dbt/dbrow-pk (car rs)) want) "codec: adrs row canonical pk")))
+            (_ (error "codec: adrs row canonical rejected"))))
+        (progn
+          (chk (codec-bad-p dm) "codec: admw del non-canonical accepted")
+          (chk (codec-bad-p dr) "codec: adrs row non-canonical accepted")))
+      (sweep-i61-hi (fx+ hi 1) adsc))))
+
+;; Verify compare-ed-ids across all four 4-byte chunks of 16-byte edition IDs.
+(def- test-store-ed-ids () -> i64
+  (let* ((e-base "1000200030004000")
+         (e-c0-lo "0999200030004000")
+         (e-c0-hi "1001200030004000")
+         (e-c1-lo "1000199930004000")
+         (e-c1-hi "1000200130004000")
+         (e-c2-lo "1000200029994000")
+         (e-c2-hi "1000200030014000")
+         (e-c3-lo "1000200030003999")
+         (e-c3-hi "1000200030004001")
+         (fs0 (st/sim-fs-new 2 2 t t "b1"))
+         (fs1 (st/sim-put-raw fs0 "app" e-base "m" "x" t))
+         (fs2 (st/sim-set-unreadable fs1 "app" e-base "m" t))
+         (fs3 (st/sim-set-unreadable fs2 "app" e-c0-lo "m" t))
+         (fs4 (st/sim-set-unreadable fs3 "app" e-c0-hi "m" t))
+         (fs5 (st/sim-set-unreadable fs4 "app" e-c1-lo "m" t))
+         (fs6 (st/sim-set-unreadable fs5 "app" e-c1-hi "m" t))
+         (fs7 (st/sim-set-unreadable fs6 "app" e-c2-lo "m" t))
+         (fs8 (st/sim-set-unreadable fs7 "app" e-c2-hi "m" t))
+         (fs9 (st/sim-set-unreadable fs8 "app" e-c3-lo "m" t))
+         (fs10 (st/sim-set-unreadable fs9 "app" e-c3-hi "m" t))
+         (got (st/sim-editions-for-name fs10 "app"))
+         (want (list e-base e-c0-lo e-c1-lo e-c2-lo e-c3-lo e-c3-hi e-c2-hi e-c1-hi e-c0-hi)))
+    (chk (equal got want) "store: sim-editions-for-name middle edition-id bytes")
+    0))
+
+;; Check Group 3: codec read-i61 sweep & touches=0, store edition-id compare, row_seg_view dir-off gap, sync unknown tid.
+(def- test-codec-store-rsv-sync-lows () -> i64
+  (let* ((mt (mk-user-table 1 (val/SyncCell)))
+         (adsc (match (cd/adsc-encode 1 (list mt)) ((res/Ok b) b) (_ (error "adsc encode failed"))))
+         (fp (match (val/schema-fingerprint (list mt)) ((res/Ok f) f) (_ (error "fp failed")))))
+    ;; 3a: read-i61 top-byte sweep 0..255 via ADMW delete and ADRS row, plus short/negative offset.
+    (sweep-i61-hi 0 adsc)
+    ;; The same canonical word at three offsets, so only the offset separates the control from each refusal.
+    (bind (_vc okc) (cd/read-i61 (word-with-hi 15) 0) (chk okc "codec: read-i61 offset control"))
+    (bind (_v0 ok0) (cd/read-i61 (word-with-hi 15) -1) (chk (not ok0) "codec: read-i61 neg off"))
+    (bind (_v1 ok1) (cd/read-i61 (word-with-hi 15) 1) (chk (not ok1) "codec: read-i61 short off"))
+    ;; 3b: flush-open-cid touches=0 edge leaves existing chunk and dirty list untouched.
+    (let ((chunks0 (put (map) 0 (vec-make 64 nil))))
+      (bind (_d1 c1 dirty1) (cd/flush-open-cid 0 (vec-make 64 nil) t 0 0 (map) chunks0 nil)
+        (chk (and (has c1 0) (null dirty1)) "codec: flush-open-cid touches=0 preserves chunk"))
+      (bind (_d2 c2 dirty2) (cd/flush-open-cid 0 (vec-make 64 nil) t 0 1 (map) chunks0 nil)
+        (chk (and (not (has c2 0)) (fx= (len dirty2) 1)) "codec: flush-open-cid touches=1 drops empty chunk"))
+      (bind (_d3 c3 dirty3) (cd/flush-open-cid -1 (vec-make 64 nil) t 0 1 (map) chunks0 nil)
+        (chk (and (has c3 0) (null dirty3)) "codec: flush-open-cid cid=-1 no-op")))
+    ;; 3c: middle edition-id bytes across all 4 chunks.
+    (test-store-ed-ids)
+    ;; 3d: dir-off gap with valid ADMS v2 CRC. Only the 0-table case isolates the dir-off equality, because a
+    ;; 1-table directory shifted by one would fail while parsing anyway; those cases still pin the refusal,
+    ;; and every patched segment differs from an accepted one in just the patched header word.
+    (let* ((row1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "a"))))
+           (v2 (match (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (list row1))))
+                 ((res/Ok b) b) (_ (error "rsv encode failed"))))
+           (dir-off (bytes-u32-at v2 12))
+           (rows-off (bytes-u32-at v2 16))
+           (seg-ok (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len v2) 1) v2)
+                     ((res/Ok b) b) (_ (error "adms ok failed"))))
+           (v2-0 (match (rsv/row-seg-encode-v2 adsc nil)
+                   ((res/Ok b) b) (_ (error "rsv 0-table encode failed"))))
+           (dir-off-0 (bytes-u32-at v2-0 12))
+           (seg-0-ok (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len v2-0) 1) v2-0)
+                       ((res/Ok b) b) (_ (error "adms 0-ok failed"))))
+           (v2-0-gap (patch-bytes v2-0 12 (bytes-u32 (fx+ dir-off-0 1))))
+           (seg-0-gap (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len v2-0-gap) 1) v2-0-gap)
+                        ((res/Ok b) b) (_ (error "adms 0-gap failed"))))
+           (v2-gap (patch-bytes v2 12 (bytes-u32 (fx+ dir-off 1))))
+           (seg-gap (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len v2-gap) 1) v2-gap)
+                      ((res/Ok b) b) (_ (error "adms gap failed"))))
+           (v2-neg (patch-bytes v2 12 (bytes-u32 (fx- dir-off 1))))
+           (seg-neg (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len v2-neg) 1) v2-neg)
+                      ((res/Ok b) b) (_ (error "adms neg failed"))))
+           (v2-row (patch-bytes v2 16 (bytes-u32 (fx+ rows-off 1))))
+           (seg-row (match (sg/adms-encode-v2 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len v2-row) 1) v2-row)
+                      ((res/Ok b) b) (_ (error "adms row failed")))))
+      (chk (res/ok-p (rsv/row-seg-open-adms seg-ok)) "rsv: valid adrs v2 opens")
+      (chk (res/ok-p (rsv/row-seg-open-adms seg-0-ok)) "rsv: valid 0-table adrs v2 opens")
+      (chk (codec-bad-p (rsv/row-seg-open-adms seg-0-gap)) "rsv: 0-table dir-off+1 gap rejected")
+      (chk (codec-bad-p (rsv/row-seg-open-adms seg-gap)) "rsv: dir-off+1 gap rejected")
+      (chk (codec-bad-p (rsv/row-seg-open-adms seg-neg)) "rsv: dir-off-1 rejected")
+      (chk (codec-bad-p (rsv/row-seg-open-adms seg-row)) "rsv: rows-off+1 rejected"))
+    ;; 3e: unknown table check on every query item kind (ReqRoots stays allowed).
+    (let* ((rep0 (match (sy/sync-replica-new 1 (list mt) nil nil 86400000)
+                   ((res/Ok r) r) (_ (error "sync replica new failed"))))
+           (rep1 (match (sy/sync-create-group rep0 10)
+                   ((res/Ok r) r) (_ (error "sync create group failed"))))
+           (rep (match (sy/sync-confirm-group rep1)
+                  ((res/Ok r) r) (_ (error "sync confirm group failed"))))
+           (s-hdr (sy/make-syncmsghdr (sy/SYNC-PROTO-VERSION) 10 (sy/syncreplica-schema-fp rep) 1 1))
+           (rp (ft/prefix-root))
+           (push-v (rg/make-regver 655360 1))
+           (push-row (sy/SyncRowCell (rg/make-cellrow 1 (rg/make-livereg push-v (rg/LiveAlive))
+                                                     (map 2 (rg/make-cellreg push-v
+                                                                             (rg/CellValVal (dbt/DbText "a")))))))
+           (check-resp (lambda ((it sy/SyncReqItem) (want i64) (msg str)) -> i64
+                         (let* ((res (sy/sync-respond rep (sy/make-syncreq s-hdr (list it)) 1000 16))
+                                (resp (sy/respondresult-resp res)))
+                           (if (null resp)
+                             (error msg)
+                             (chk (fx= (sy/sync-resp-status-code (sy/syncresp-status resp)) want) msg))))))
+      ;; Query items reach the unknown-table check in validate-req-items, while ReqPush takes the earlier
+      ;; null-table branch of the same function, so the push pair doesn't speak for the query check. Every
+      ;; pair below differs only in the table id, and the pushed row is a valid cell row rather than an empty
+      ;; one, because an empty row would be refused for its own sake once the table exists.
+      (check-resp (sy/ReqRoots) 0 "sync: ReqRoots allowed")
+      (check-resp (sy/ReqChildren 1 rp) 0 "sync: ReqChildren known tid allowed")
+      (check-resp (sy/ReqChildren 999 rp) 6 "sync: ReqChildren unknown tid rejected")
+      (check-resp (sy/ReqKeys 1 rp) 0 "sync: ReqKeys known tid allowed")
+      (check-resp (sy/ReqKeys 999 rp) 6 "sync: ReqKeys unknown tid rejected")
+      (check-resp (sy/ReqRows 1 rp nil (rg/make-mixedkey 0 0)) 0 "sync: ReqRows known tid allowed")
+      (check-resp (sy/ReqRows 999 rp nil (rg/make-mixedkey 0 0)) 6 "sync: ReqRows unknown tid rejected")
+      (check-resp (sy/ReqRowsFor 1 (list 1)) 0 "sync: ReqRowsFor known tid allowed")
+      (check-resp (sy/ReqRowsFor 999 (list 1)) 6 "sync: ReqRowsFor unknown tid rejected")
+      (check-resp (sy/ReqPush 1 (list push-row)) 0 "sync: ReqPush known tid allowed")
+      (check-resp (sy/ReqPush 999 (list push-row)) 6 "sync: ReqPush unknown tid rejected"))
+    0))
+
+;; Check pure ffi_slot poisoned-slot consumption (kills pois -> nil in ffi-table-consume-read).
+(def- test-ffi-slot-poisoned-consume () -> i64
+  (let* ((t0 (fs/ffi-table-empty 4))
+         (op (fs/ffi-table-open t0 11))
+         (t1 (car op))
+         (h (cdr op))
+         (resp "012345678901234567890123")
+         (cm-p (fs/ffi-table-commit-exec t1 h 12 resp t))
+         (t2 (car cm-p))
+         (rlen (cdr cm-p))
+         (chk1 (fs/ffi-table-check-read t2 h 64))
+         (t3 (fs/ffi-table-consume-read t2 h))
+         (chk2 (fs/ffi-table-check-read t3 h 64))
+         (cm-ok (fs/ffi-table-commit-exec t1 h 12 resp nil))
+         (t2-ok (car cm-ok))
+         (t3-ok (fs/ffi-table-consume-read t2-ok h))
+         (chk-ok (fs/ffi-table-check-read t3-ok h 64))
+         (cm-min (fs/ffi-table-commit-exec t1 h 12 (sub resp 0 21) nil))
+         (cm-bad (fs/ffi-table-commit-exec t1 h 12 (sub resp 0 20) nil)))
+    (chk (fx= rlen 24) "ffi_slot: poisoned pending len 24")
+    (chk (and (fx= (car chk1) 24) (equal (cdr chk1) resp)) "ffi_slot: poisoned pending readable once")
+    (chk (fx= (car chk2) (fs/ADM-ABI-ERR-POISONED)) "ffi_slot: consumed poisoned slot stays poisoned")
+    (chk (fx= (car chk-ok) (fs/ADM-ABI-ERR-NO-RESP)) "ffi_slot: consumed clean slot returns idle")
+    (chk (fx= (cdr cm-min) 21) "ffi_slot: minimum response accepted")
+    (chk (fx= (cdr cm-bad) (fs/ADM-ABI-ERR-POISONED)) "ffi_slot: short response poisons immediately")
+    0))
+
+;; Ids of SQL result rows, in the order the query returned them.
+(def- sql-row-ids ((rows (list (vec dbt/DbVal)))) -> (list i64)
+  (if (null rows)
+    nil
+    (cons (match (vec-ref (car rows) 0) ((dbt/DbInt n) n) (_ -1)) (sql-row-ids (cdr rows)))))
+
+;; What a query did, as (error code . ids). Success carries code 0, so an empty result can't pass for a refusal.
+(def- sql-ids ((r (res/Result sm/SqlResult sm/SqlErr))) -> (pair i64 (list i64))
+  (match r
+    ((res/Ok out) (cons 0 (sql-row-ids (sm/sqlresult-rows out))))
+    ((res/Err e) (cons (sm/sql-err-code e) nil))))
+
+;; Error code a refused query carried, or 0 when it succeeded.
+(def- sql-err ((r (res/Result sm/SqlResult sm/SqlErr))) -> i64
+  (match r ((res/Err e) (sm/sql-err-code e)) (_ 0)))
+
+;; Check SQL LIMIT without ORDER BY by running the queries, rather than by restating the parser in a comment.
+;; Rows go in out of key order, so ids 1 and 2 show that the scan hands LIMIT a key-ordered prefix instead of
+;; echoing insertion order. The refusals beside the accepted queries pin what LIMIT won't take, and the last
+;; pair shows that LIMIT doesn't shrink the scan, because the caller's max-rows still bounds all three rows.
+(def- test-sql-limit-without-order-by () -> i64
+  (let* ((mt (mk-user-table 1 (val/SyncLocal)))
+         (cr (match (en/eng-create (list mt) 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 4194304 65536 1 "12345678")
+               ((res/Ok c) c) (_ (error "sql: eng-create failed"))))
+         (e0 (en/createresult-engine cr))
+         (ops (list (cd/OpPut 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbText "c"))))
+                    (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "a"))))
+                    (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText "b"))))))
+         (sr (match (en/eng-stage-write e0 ops 1048576)
+               ((res/Ok s) s) (_ (error "sql: eng-stage-write failed"))))
+         (lsn (en/stageresult-lsn sr))
+         (e1 (match (en/eng-on-append-ok (en/stageresult-engine sr) lsn)
+               ((res/Ok e) e) (_ (error "sql: eng-on-append-ok failed"))))
+         (e2 (match (en/eng-on-flush-ok e1 lsn)
+               ((res/Ok e) e) (_ (error "sql: eng-on-flush-ok failed"))))
+         (snap (en/engine-pub-snap e2))
+         (q (lambda ((sql str)) -> (res/Result sm/SqlResult sm/SqlErr) (sm/sql-exec-snap snap sql 100))))
+    (chk (equal (sql-ids (q "SELECT id FROM users")) (cons 0 (list 1 2 3))) "sql: unlimited scan in key order")
+    (chk (equal (sql-ids (q "SELECT id FROM users LIMIT 2")) (cons 0 (list 1 2))) "sql: LIMIT 2 without ORDER BY")
+    (chk (equal (sql-ids (q "SELECT id FROM users LIMIT 2 ;")) (cons 0 (list 1 2))) "sql: LIMIT 2 with semicolon")
+    (chk (equal (sql-ids (q "SELECT id FROM users LIMIT 0")) (cons 0 nil)) "sql: LIMIT 0 returns no rows")
+    (chk (equal (sql-ids (q "SELECT id FROM users LIMIT 99")) (cons 0 (list 1 2 3))) "sql: LIMIT past the end")
+    (chk (equal (sql-ids (q "SELECT id FROM users ORDER BY id DESC LIMIT 2")) (cons 0 (list 3 2)))
+         "sql: LIMIT 2 after ORDER BY DESC")
+    ;; SqlBadExpr is 5 and SqlParseErr is 1. Only the LIMIT tail changes from the accepted query above.
+    (chk (fx= (sql-err (q "SELECT id FROM users LIMIT -1")) 5) "sql: negative LIMIT refused")
+    (chk (fx= (sql-err (q "SELECT id FROM users LIMIT 2 OFFSET 1")) 1) "sql: OFFSET refused")
+    (chk (fx= (sql-err (q "SELECT id FROM users LIMIT")) 1) "sql: LIMIT without a count refused")
+    (chk (fx= (sql-err (q "SELECT id FROM users LIMIT 1152921504606846976")) 5)
+         "sql: LIMIT past i61 refused")
+    ;; SqlBudgetExceeded is 4: max-rows 3 admits the scan, and max-rows 2 refuses it even under LIMIT 2.
+    (chk (equal (sql-ids (sm/sql-exec-snap snap "SELECT id FROM users LIMIT 2" 3)) (cons 0 (list 1 2)))
+         "sql: max-rows covering the scan")
+    (chk (fx= (sql-err (sm/sql-exec-snap snap "SELECT id FROM users LIMIT 2" 2)) 4)
+         "sql: LIMIT doesn't shrink the scan budget")
+    0))
+
+;; Run every pure regression group and return 0 on pass.
+(def main () -> i64
+  (test-admit-lows)
+  (test-registers-lows)
+  (test-codec-store-rsv-sync-lows)
+  (test-ffi-slot-poisoned-consume)
+  (test-sql-limit-without-order-by)
+  0)
