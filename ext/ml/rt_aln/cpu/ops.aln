@@ -1468,35 +1468,23 @@
         (reduce-block! op dt w sc (fx+ p (fx* (fx* (fx* r n) inner) w)) (fx+ o (fx* (fx* r inner) w)) n inner 0)
         (reduce-blocks! op dt w sc p o (fx+ r 1) outer n inner))))
 
-  ;; True when folding rows measured at least 10% faster than the lane loop for this op, dtype
-  ;; and layout, in an -O2 sweep of the grid outer in {1, 256}, n in {8, 15, 32, 100, 128, 512,
-  ;; 1024} and inner in {15, 32, 64, 127, 128, 256, 384, 512, 1024}. Shapes between sweep points
-  ;; keep the lane loop, since neither loop wins everywhere: rows pay a call and accumulator
-  ;; traffic per row while lanes pay a call per output and then strided access.
-  ;; f32 and f64 MIN/MAX always keep the lane loop. SUM, MEAN and PROD keep the earlier limits,
-  ;; and BF16 MIN/MAX keep their bands: MIN at n at most 8, or inner 128 or more, or n at most
-  ;; 32 with inner 32 or more; MAX at n at most 8, or inner 1024 or more, or n at most 32 with
-  ;; inner 64 or more, or n at most 128 with inner 512 or more. VAR and NORM need a second pass
-  ;; over each lane and the ARG ops track positions, so they keep the lane loop, as does f16.
+  ;; True when the row loop may run: SUM, MEAN and PROD on f32, f64 and BF16, and MIN and
+  ;; MAX on BF16 only. The limits below come from an -O2 sweep on one machine; everything
+  ;; else, including all f32 and f64 MIN and MAX, stays on the lane loop.
   (def- row-reduce? ((op sym) (dt i64) (outer i64) (n i64) (inner i64)) -> bool
     (and (member op '(sum mean prod max min))
          (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64)) (fx= dt (rt/DT-BF16)))
          ;; MIN/MAX rows only for BF16; f32/f64 MIN/MAX stay on the lane loop.
          (or (member op '(sum mean prod)) (fx= dt (rt/DT-BF16)))
          (fx> outer 0) (fx> n 0) (fx>= inner 16)
-         (or (and (fx<= n 8)
-                  (or (member op '(sum mean prod))
-                      (fx= dt (rt/DT-BF16))))
+         (or (fx<= n 8)
+             ;; MIN/MAX here are BF16 only; f32/f64 MIN/MAX already returned false above.
              (case op
-               (min (cond
-                      ((fx= dt (rt/DT-BF16)) (or (fx>= inner 128)
-                                                (and (fx<= n 32) (fx>= inner 32))))
-                      (t nil)))
-               (max (cond
-                      ((fx= dt (rt/DT-BF16)) (or (fx>= inner 1024)
-                                                (and (fx<= n 32) (fx>= inner 64))
-                                                (and (fx<= n 128) (fx>= inner 512))))
-                      (t nil)))
+               (min (or (fx>= inner 128)
+                        (and (fx<= n 32) (fx>= inner 32))))
+               (max (or (fx>= inner 1024)
+                        (and (fx<= n 32) (fx>= inner 64))
+                        (and (fx<= n 128) (fx>= inner 512))))
                ;; The block byte count can't overflow here. A nonempty tensor holds at most
                ;; 64 GiB, and one outer block is part of it.
                (else (or (fx>= inner 1024)

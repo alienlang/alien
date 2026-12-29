@@ -77,11 +77,13 @@
 (def- test-cast ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
   (let* ((cases '((0 0) (2147483648 32768) (2139095040 32640) (4286578688 65408)
                   (1065320448 16256) (1065385983 16256) (1065385984 16256) (1065385985 16257)
-                  (1065451520 16258) (3212869632 49024) (3212935168 49026)
+                  (1065451519 16257) (1065451520 16258) (1065451521 16258)
+                  (3212869632 49024) (3212935167 49025) (3212935168 49026) (3212935169 49026)
                   (1 0) (32768 0) (32769 1) (98304 2) (8355840 128) (2147516416 32768)
                   (2139062272 32640) (4286545920 65408)
-                  (2139095041 32704) (4288741377 65505) (2143359540 32705)))
-         (shape (list 2 11)) (src (alloc st (rt/DT-F32) shape)))
+                  (2139095041 32704) (4288741377 65505) (2143359540 32705)
+                  (2139095039 32640) (4286578687 65408)))
+         (shape (list 2 14)) (src (alloc st (rt/DT-F32) shape)))
     (load-cast-cases! (rt/tensorslot-host-ptr src) cases 0)
     (let* ((h (run reg st "CAST_FROM_F32" (list (handle src))))
            (f (run reg st "CAST_TO_F32" (list (handle h))))
@@ -98,6 +100,25 @@
       (check-eq "copy preserves a signaling NaN" 32641 (get16 (run reg st "COPY" (list (handle raw))) 0))
       (check-eq "widening preserves a signaling NaN" 2139160576 (get32 (run reg st "CAST_TO_F32" (list (handle raw))) 0))
       (check-all-bf16 0))))
+
+;; BF16 outputs stay in 0..65535 at every boundary, including infinities, max finite values and
+;; NaN payloads. The extremes land on exact codes, not just inside the range.
+(def- check-bounds ((xs (list i64))) -> i64
+  (if (null xs) 0
+    (let ((got (bf/f32-bits-to-bf16 (car xs))))
+      (check-eq (cat "BF16 bound for " (str (car xs))) t
+                (and (fx>= got 0) (fx<= got 65535)))
+      (check-bounds (cdr xs)))))
+
+(def- test-cast-bounds () -> i64 (!ffi !dyn)
+  (progn
+    (check-bounds '(0 1 32768 2147483648 2139062272 2139095039 2139095040 2139095041
+                    2143359540 2147483647 4286578687 4286578688 4288741377 4294967295))
+    (check-eq "max finite rounds to +inf" 32640 (bf/f32-bits-to-bf16 2139095039))
+    (check-eq "negative max finite rounds to -inf" 65408 (bf/f32-bits-to-bf16 4286578687))
+    (check-eq "positive NaN payload stays at 32767" 32767 (bf/f32-bits-to-bf16 2147483647))
+    (check-eq "negative NaN payload stays at 65535" 65535 (bf/f32-bits-to-bf16 4294967295))
+    0))
 
 ;; Independent RNE reference for finite binary32 values in the numeric fixtures.
 (def- ref-bits ((x f64)) -> i64
@@ -405,6 +426,7 @@
   (let* ((st (rt/rt-state-new 4)) (reg (bf/register-bf16-verbs! (rt/verb-registry-new))))
     (check-eq "registered verb count" 8 (length (rt/verb-names reg)))
     (test-cast reg st)
+    (test-cast-bounds)
     (dense-case reg st 13 33 17 nil nil)
     (dense-case reg st 13 33 17 nil t)
     (dense-case reg st 13 33 17 t nil)
