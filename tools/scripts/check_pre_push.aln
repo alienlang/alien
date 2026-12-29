@@ -1887,6 +1887,7 @@
          (cond
            ((not r) (vec (list "cannot materialize trusted proof auditor") ""))
            ((not (fx= (at r 0) 0)) (vec (list (cat "trusted provenance ratchet failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))) ""))
+           ((not (s/contains (at r 1) "[PASS] provenance-ratchet (")) (vec (list "trusted provenance ratchet ended without a result") ""))
            (t (vec nil (s/trim (at r 1))))))))))
 ;; Prints the note of a check that returned `#(errors note)` and returns its errors. The two functions with `errs` run their check unless there are errors already.
 (def- noted ((r (vec any))) -> (list str) !io (progn (if (equal (at r 1) "") nil (print (at r 1))) (at r 0)))
