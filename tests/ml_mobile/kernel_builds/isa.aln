@@ -130,45 +130,327 @@
         (if apple (list (cat ".private_extern " sym) (cat sym ":") ".byte 0")
           (list (cat ".hidden " sym) (cat ".type " sym ",@notype") (cat sym ":") (cat ".size " sym ", 0"))))))
 
-  (def- pool-asm-block-ok-p ((body (list str)) (apple bool)) -> bool
-    (let* ((idx (if apple 12 16)) (branch (if (fx> (len body) idx) (nth idx body) ""))
+  ;; The exact text-section line clang prints inside the block: ".text" on ELF, and the full
+  ;; __TEXT,__text directive with its regular/pure_instructions attributes on Mach-O.
+  (def- pool-asm-text-line ((apple bool)) -> str
+    (if apple ".section __TEXT,__text,regular,pure_instructions" ".text"))
+
+  ;; The pinned block after its leading text-section line: three thunks whose only landing pad is
+  ;; "hint #34", the mandatory switch to .bss/__DATA,__data, four witnesses, and the return to text.
+  (def- pool-asm-core ((apple bool) (label str) (i i64)) -> (list str)
+    (append (pool-asm-sym "ampk_pool_call" apple) (list "hint #34" "mov x16, x7" "br x16")
+            (pool-asm-end "ampk_pool_call" apple (fx- i 1))
+            (pool-asm-sym "ampk_pool_call_buf" apple)
+            (list "hint #34" "ldr x16, [sp]" (cat "tbnz x1, #63, " label) "mov x7, x0" "br x16" (cat label ":")
+                  "mov x1, x6" "br x16")
+            (pool-asm-end "ampk_pool_call_buf" apple (fx+ i 1))
+            (pool-asm-sym "ampk_pool_yield" apple) (list "hint #34" "yield" "ret")
+            (pool-asm-end "ampk_pool_yield" apple (fx+ i 2))
+            (list (if apple ".section __DATA,__data" ".bss"))
+            (pool-asm-witness "xa_leafsig_ampk_pool_call_ed7b9ff70cba5a21" apple)
+            (pool-asm-witness "xa_leafsig_ampk_pool_call_buf_0fa1fafc1280040d" apple)
+            (pool-asm-witness "xa_leafsig_ampk_pool_task_aeaab8f9a13e30e6" apple)
+            (pool-asm-witness "xa_leafsig_ampk_open_run_975a923d94cd522e" apple)
+            (list (pool-asm-text-line apple))))
+
+  ;; With these flags, clang 18 and clang 21 print the same block, "hint #34" included. LLVM 18
+  ;; elides the leading text-section line when that section is already active before the block, so
+  ;; the line may be missing only when the caller's active-section proof (in-text) covers it.
+  (def- pool-asm-block-ok-p ((body (list str)) (apple bool) (in-text bool)) -> bool
+    (let* ((leading (and (pairp body) (equal (car body) (pool-asm-text-line apple))))
+           (core (if leading (cdr body) body))
+           (idx (if apple 11 15)) (branch (if (fx> (len core) idx) (nth idx core) ""))
            (prefix (if apple "Ltmp" ".Ltmp")) (test-bit "tbnz x1, #63, ")
            (label (if (s/starts-with branch test-bit) (sub branch (len test-bit) (len branch)) ""))
            (i (if (s/starts-with label prefix) (s/parse-uint (sub label (len prefix) (len label))) nil)))
-      (and (fixnump i) (or apple (fx> i 0))
-           (equal body
-             (append (list (if apple ".section __TEXT,__text,regular,pure_instructions" ".text"))
-                     (pool-asm-sym "ampk_pool_call" apple) (list "hint #34" "mov x16, x7" "br x16")
-                     (pool-asm-end "ampk_pool_call" apple (fx- i 1))
-                     (pool-asm-sym "ampk_pool_call_buf" apple)
-                     (list "hint #34" "ldr x16, [sp]" (cat "tbnz x1, #63, " label) "mov x7, x0" "br x16" (cat label ":")
-                           "mov x1, x6" "br x16")
-                     (pool-asm-end "ampk_pool_call_buf" apple (fx+ i 1))
-                     (pool-asm-sym "ampk_pool_yield" apple) (list "hint #34" "yield" "ret")
-                     (pool-asm-end "ampk_pool_yield" apple (fx+ i 2))
-                     (list (if apple ".section __DATA,__data" ".bss"))
-                     (pool-asm-witness "xa_leafsig_ampk_pool_call_ed7b9ff70cba5a21" apple)
-                     (pool-asm-witness "xa_leafsig_ampk_pool_call_buf_0fa1fafc1280040d" apple)
-                     (pool-asm-witness "xa_leafsig_ampk_pool_task_aeaab8f9a13e30e6" apple)
-                     (pool-asm-witness "xa_leafsig_ampk_open_run_975a923d94cd522e" apple)
-                     (list (if apple ".section __TEXT,__text,regular,pure_instructions" ".text")))))))
+      (and (or leading in-text) (fixnump i) (or apple (fx> i 0))
+           (equal core (pool-asm-core apple label i)))))
 
-  (def- audit-pool-asm-body ((lines (list str)) (acc (list str)) (apple bool)) -> i64
+  ;; True when a preamble line holds only tabs and printable bytes, which rejects every carriage
+  ;; return (an assembler statement separator that split-lines keeps mid-line) and other control bytes.
+  (def- pool-clean-bytes-p ((ln str) (i i64)) -> bool
+    (or (fx>= i (len ln))
+        (let ((b (byte ln i)))
+          (and (or (fx= b 9) (fx>= b 32)) (not (fx= b 127)) (pool-clean-bytes-p ln (fx+ i 1))))))
+
+  ;; Fold one preamble line into the active-section state ("text", "other", sticky "bad", or "" for
+  ;; none yet) with one allowlist, because clang prints only these shapes before the pool block.
+  ;; A carriage return, "%%", a block-comment mark, or a ";" outside a whole-line Mach-O comment
+  ;; can hide a second statement, so each one is bad wherever it appears, comments included.
+  ;; Empty lines and whole-line comments preserve the state. Every other line must be a bare
+  ;; ".text", a ".section" (text only for the exact executable text section of this format, other
+  ;; otherwise), a ".file", or a ".build_version", all in exact lowercase. Anything else at all,
+  ;; known or unknown directive, macro, conditional, label, or instruction, is bad for good, and
+  ;; no later line, not even the block's own leading text line, restores the proof.
+  (def- pool-section-line ((state str) (ln str) (apple bool)) -> str
+    (if (equal state "bad")
+      state
+      (let* ((st (s/trim ln)) (macho-comment (and apple (s/starts-with st ";"))) (f (s/split-ws ln))
+             (head (if (pairp f) (car f) "")) (norm (string-join f " ")))
+        (cond
+          ((or (not (pool-clean-bytes-p ln 0)) (s/contains ln "%%") (s/contains ln "/*")
+               (s/contains ln "*/") (and (s/contains ln ";") (not macho-comment)))
+           "bad")
+          ((or (equal st "") macho-comment (s/starts-with st "//")) state)
+          ((equal norm ".text") (if apple "other" "text"))
+          ((equal head ".section")
+           (if (ka/has-word (if apple
+                              (list ".section __TEXT,__text,regular,pure_instructions")
+                              (list ".section .text,\"ax\",@progbits" ".section .text,\"ax\""))
+                            norm)
+             "text"
+             "other"))
+          ((and (or (equal head ".file") (equal head ".build_version")) (pairp (cdr f))) state)
+          (t "bad")))))
+
+  ;; Check the collected block against the pin, then hold any later inline region to the allowlist.
+  (def- audit-pool-asm-body ((lines (list str)) (acc (list str)) (apple bool) (in-text bool)) -> i64
     (cond
       ((null lines) 1)
       ((inline-asm-close-p (car lines))
-       (fx+ (if (pool-asm-block-ok-p (reverse acc) apple) 0 1) (count-inline-asm-bad (cdr lines) nil)))
+       (fx+ (if (pool-asm-block-ok-p (reverse acc) apple in-text) 0 1) (count-inline-asm-bad (cdr lines) nil)))
       (t (let ((st (string-join (s/split-ws (car lines)) " ")))
-           (audit-pool-asm-body (cdr lines) (if (equal st "") acc (cons st acc)) apple)))))
+           (audit-pool-asm-body (cdr lines) (if (equal st "") acc (cons st acc)) apple in-text)))))
 
-  (def- audit-pool-asm ((lines (list str)) (apple bool)) -> i64
+  ;; Walk to the file-scope block while tracking the active section, and reject any earlier inline
+  ;; marker or bad preamble line. The state at the marker alone can stand in for an elided ".text".
+  (def- audit-pool-asm-from ((lines (list str)) (apple bool) (state str)) -> i64
     (cond
-      ((null lines) 1)
+      ((or (null lines) (equal state "bad")) 1)
       ((ka/has-word (list "// Start of file scope inline assembly" "; Start of file scope inline assembly")
                     (s/trim (car lines)))
-       (audit-pool-asm-body (cdr lines) nil apple))
+       (audit-pool-asm-body (cdr lines) nil apple (equal state "text")))
       ((or (inline-asm-open-p (car lines)) (inline-asm-close-p (car lines))) 1)
-      (t (audit-pool-asm (cdr lines) apple))))
+      (t (audit-pool-asm-from (cdr lines) apple (pool-section-line state (car lines) apple)))))
+
+  ;; Audit one ampk_pool.c assembly file's file-scope block.
+  (def- audit-pool-asm ((lines (list str)) (apple bool)) -> i64
+    (audit-pool-asm-from lines apple ""))
+
+  ;; Replace the first line equal to old; a canary mutation that finds nothing stays valid and fails.
+  (def- pool-replace-first ((lines (list str)) (old str) (new str)) -> (list str)
+    (cond ((null lines) nil) ((equal (car lines) old) (cons new (cdr lines)))
+          (t (cons (car lines) (pool-replace-first (cdr lines) old new)))))
+
+  ;; Drop the first line equal to old, for mutations that remove one mandatory switch.
+  (def- pool-drop-first ((lines (list str)) (old str)) -> (list str)
+    (cond ((null lines) nil) ((equal (car lines) old) (cdr lines))
+          (t (cons (car lines) (pool-drop-first (cdr lines) old)))))
+
+  ;; Drop every line holding needle, so a witness loses its declaration and its definition at once.
+  (def- pool-drop-containing ((lines (list str)) (needle str)) -> (list str)
+    (cond ((null lines) nil) ((s/contains (car lines) needle) (pool-drop-containing (cdr lines) needle))
+          (t (cons (car lines) (pool-drop-containing (cdr lines) needle)))))
+
+  ;; Insert new right after the first line equal to old, for the extra-instruction mutation.
+  (def- pool-insert-after-first ((lines (list str)) (old str) (new str)) -> (list str)
+    (cond ((null lines) nil) ((equal (car lines) old) (cons old (cons new (cdr lines))))
+          (t (cons (car lines) (pool-insert-after-first (cdr lines) old new)))))
+
+  ;; Run the pool audit over a synthetic preamble and block, markers included as clang prints them.
+  (def- pool-case ((pre (list str)) (body (list str)) (apple bool)) -> i64
+    (audit-pool-asm (append pre (cons (if apple "; Start of file scope inline assembly"
+                                          "// Start of file scope inline assembly")
+                                      (append body (list (if apple "; End of file scope inline assembly"
+                                                             "// End of file scope inline assembly")))))
+                    apple))
+
+  ;; Run one body against each named preamble, keeping the name beside its audit result.
+  (def- pool-cases ((xs (list (pair str (list str)))) (body (list str)) (apple bool)) -> (list (pair str i64))
+    (if (null xs)
+      nil
+      (cons (cons (car (car xs)) (pool-case (cdr (car xs)) body apple)) (pool-cases (cdr xs) body apple))))
+
+  ;; Run the full body against each bad preamble with a text switch appended. A case passes the
+  ;; audit only if "bad" isn't sticky or the block's leading text line wrongly restores the proof.
+  (def- pool-bad-cases ((xs (list (pair str (list str)))) (text str) (body (list str)) (apple bool))
+      -> (list (pair str i64))
+    (if (null xs)
+      nil
+      (cons (cons (car (car xs)) (pool-case (append (cdr (car xs)) (list text)) body apple))
+            (pool-bad-cases (cdr xs) text body apple))))
+
+  ;; A data section line in this format's preamble.
+  (def- pool-data-section ((apple bool)) -> str (if apple ".section __DATA,__data" ".section .data,\"aw\",@progbits"))
+
+  ;; The .build_version on Mach-O and the .file on ELF that clang prints before the pool block.
+  (def- pool-keep-line ((apple bool)) -> str (if apple ".build_version macos, 11, 0" ".file \"ampk_pool.c\""))
+
+  ;; Shapes that must pass: the full block with no preamble, after data, or after the preserving
+  ;; line alone (clang 21), plus the elided block when the exact text section is active (clang 18).
+  (def- pool-canary-positives ((apple bool) (core (list str)) (full (list str))) -> (list (pair str i64))
+    (let ((text (pool-asm-text-line apple)) (data (pool-data-section apple)) (keep (pool-keep-line apple)))
+      (append (pool-cases (list (cons "full block with no preamble" nil)
+                                (cons "full block after data" (list data))
+                                (cons "full block after the preserving line alone" (list keep)))
+                          full apple)
+              (pool-cases (append (list (cons "elided block after text and the preserving line" (list text keep))
+                                        (cons "elided block after data then text" (list data text keep))
+                                        (cons "elided block after text, an empty line and a // comment"
+                                              (list text "" "// note" keep)))
+                                  (if apple
+                                    (list (cons "elided block after text and a ; comment"
+                                                (list text "; note" keep))
+                                          (cons "elided block after an indented text section"
+                                                (list (cat "\t" text) keep)))
+                                    (list (cons "elided block after .section .text with executable flags"
+                                                (list ".section .text,\"ax\",@progbits" keep))
+                                          (cons "elided block after .section .text with short flags"
+                                                (list ".section .text,\"ax\"" keep)))))
+                          core apple))))
+
+  ;; Preambles that leave some other section, or none, active. The elided block must fail for
+  ;; each one, including near-miss text sections and a text switch that sits inside a comment.
+  (def- pool-canary-other-preambles ((apple bool)) -> (list (pair str (list str)))
+    (let ((text (pool-asm-text-line apple)) (data (pool-data-section apple)) (keep (pool-keep-line apple)))
+      (append (list (cons "elided block with no section" nil)
+                    (cons "elided block after the preserving line alone" (list keep))
+                    (cons "elided block in data" (list data))
+                    (cons "elided block after text then data" (list text data keep))
+                    (cons "elided block when a // comment holds the text switch"
+                          (list data (cat "// " text))))
+              (if apple
+                (list (cons "elided block in __TEXT,__const" (list ".section __TEXT,__const"))
+                      (cons "elided block after a plain .text" (list ".text" keep))
+                      (cons "elided block after __TEXT,__text without its attributes"
+                            (list ".section __TEXT,__text"))
+                      (cons "elided block after __TEXT,__text without pure_instructions"
+                            (list ".section __TEXT,__text,regular"))
+                      (cons "elided block after spaced __TEXT fields"
+                            (list ".section __TEXT, __text, regular, pure_instructions"))
+                      (cons "elided block after the ELF text section"
+                            (list ".section .text,\"ax\",@progbits"))
+                      (cons "elided block when a ; comment holds the text switch"
+                            (list data (cat "; " text))))
+                (list (cons "elided block in .bss" (list ".section .bss,\"aw\",@nobits"))
+                      (cons "elided block in .rodata" (list ".section .rodata,\"a\",@progbits"))
+                      (cons "elided block in .text.foo" (list ".section .text.foo,\"ax\",@progbits"))
+                      (cons "elided block after .section .text without flags" (list ".section .text"))
+                      (cons "elided block after .section .text without the execute flag"
+                            (list ".section .text,\"a\",@progbits"))
+                      (cons "elided block in a unique .text section"
+                            (list ".section .text,\"ax\",@progbits,unique,1"))
+                      (cons "elided block after the Mach-O text section"
+                            (list ".section __TEXT,__text,regular,pure_instructions")))))))
+
+  ;; Preambles outside the allowlist. Each one is bad on its own, so the appended text switch
+  ;; and the full block in pool-bad-cases still can't make any of them pass.
+  (def- pool-canary-bad-preambles ((apple bool)) -> (list (pair str (list str)))
+    (let ((text (pool-asm-text-line apple)) (data (pool-data-section apple)) (keep (pool-keep-line apple)))
+      (append (list (cons "unknown directive" (list ".foo"))
+                    (cons "unknown directive with arguments" (list ".foo 1, 2"))
+                    (cons "%% separator after .build_version"
+                          (list ".build_version macos, 11, 0 %% .section __DATA,__data"))
+                    (cons "%% separator after nop" (list (cat "nop %% " data)))
+                    (cons "%% separator after the preserving line" (list (cat keep " %% " data)))
+                    (cons "%% in a comment" (list "// %%"))
+                    (cons "; separator after text" (list (cat text " ; " data)))
+                    (cons "; separator after the preserving line" (list (cat keep "; " data)))
+                    (cons "embedded carriage return" (list (cat keep "\r" data)))
+                    (cons "carriage return after text" (list (cat text "\r" data)))
+                    (cons "uppercase .MACRO" (list ".MACRO m"))
+                    (cons ".endmacro" (list ".endmacro"))
+                    (cons "uppercase .INCLUDE" (list ".INCLUDE \"x.s\""))
+                    (cons "uppercase .IF" (list ".IF 0"))
+                    (cons "macro definition and invocation"
+                          (list ".macro m" data ".endmacro" "m"))
+                    (cons "conditional hiding the text switch" (list data ".if 0" text ".endif"))
+                    (cons "include" (list ".include \"x.s\""))
+                    (cons "instruction" (list "nop"))
+                    (cons "label" (list "_x:"))
+                    (cons "labelled text switch" (list (cat "_x: " text)))
+                    (cons "quoted label" (list (cat "\"_x\": " text)))
+                    (cons "section shortcut" (list (if apple ".const" ".data")))
+                    (cons "section stack" (list ".pushsection .text"))
+                    (cons "section stack return" (list ".previous"))
+                    (cons "subsection" (list text ".subsection 1"))
+                    (cons ".text with a trailing token" (list ".text 0"))
+                    (cons "uppercase .TEXT" (list ".TEXT"))
+                    (cons "uppercase .SECTION" (list ".SECTION .text"))
+                    (cons "near-miss .textfoo head" (list ".textfoo"))
+                    (cons "near-miss .filefoo head" (list ".filefoo \"x.c\""))
+                    (cons "bare .file without an argument" (list ".file"))
+                    (cons "hash comment" (list "# note"))
+                    (cons "block comment hiding the text switch"
+                          (list data (cat keep " /*") text (cat keep " */"))))
+              (if apple nil (list (cons "; comment on ELF" (list "; note")))))))
+
+  ;; Every mutation of the pinned block on top of the preamble negatives. The elision relaxes one
+  ;; line and nothing else, so each switch, landing pad, instruction, and witness still counts.
+  (def- pool-canary-negatives ((apple bool) (core (list str)) (full (list str))) -> (list (pair str i64))
+    (let ((pre (list (pool-asm-text-line apple))) (data (if apple ".section __DATA,__data" ".bss")))
+      (append (pool-cases (pool-canary-other-preambles apple) core apple)
+              (pool-bad-cases (pool-canary-bad-preambles apple) (pool-asm-text-line apple) full apple)
+              (list (cons "missing data switch" (pool-case pre (pool-drop-first core data) apple))
+                    (cons "missing final return to text"
+                          (pool-case pre (reverse (cdr (reverse core))) apple))
+                    (cons "bti c landing pad"
+                          (pool-case pre (pool-replace-first core "hint #34" "bti c") apple))
+                    (cons "bti jc landing pad"
+                          (pool-case pre (pool-replace-first core "hint #34" "bti jc") apple))
+                    (cons "nop landing pad" (pool-case pre (pool-replace-first core "hint #34" "nop") apple))
+                    (cons "hint #36 landing pad"
+                          (pool-case pre (pool-replace-first core "hint #34" "hint #36") apple))
+                    (cons "extra instruction"
+                          (pool-case pre (pool-insert-after-first core "hint #34" "nop") apple))
+                    (cons "missing witness"
+                          (pool-case pre (pool-drop-containing core "xa_leafsig_ampk_pool_task_aeaab8f9a13e30e6")
+                                     apple))
+                    (cons "doubled leading text line"
+                          (pool-case nil (cons (pool-asm-text-line apple) full) apple))
+                    (cons "data line where the leading text line belongs"
+                          (pool-case nil (cons data core) apple))))))
+
+  ;; Count canary cases whose audit result isn't want, naming each one that slips.
+  (def- pool-canary-check ((cases (list (pair str i64))) (want i64) (tag str)) -> i64 !io
+    (if (null cases)
+      0
+      (let ((ok (fx= (cdr (car cases)) want)))
+        (if ok nil
+          (print-err (cat "[FAIL] pool thunks canary " tag ": " (car (car cases)) " audits as "
+                          (str (cdr (car cases))) ", want " (str want))))
+        (fx+ (if ok 0 1) (pool-canary-check (cdr cases) want tag)))))
+
+  ;; Both leading-text shapes and every mutation for one object format. The synthetic core comes
+  ;; from the pin itself, and the real clang emission below anchors that pin to the compiler.
+  (def- pool-synthetic-canary ((apple bool)) -> i64 !io
+    (let* ((core (pool-asm-core apple (if apple "Ltmp0" ".Ltmp1") (if apple 0 1)))
+           (full (cons (pool-asm-text-line apple) core))
+           (tag (if apple "Mach-O" "ELF"))
+           (pos (pool-canary-positives apple core full))
+           (neg (pool-canary-negatives apple core full))
+           (fails (fx+ (pool-canary-check pos 0 tag) (pool-canary-check neg 1 tag))))
+      (if (fx= fails 0)
+        (print (cat "[PASS] pool thunks canary " tag ": " (str (len pos)) " leading-text shapes pass and "
+                    (str (len neg)) " unproven or mutated blocks are rejected"))
+        nil)
+      fails))
+
+  ;; The real ampk_pool.c emission for each target, compiled with the audit's own flags. This is
+  ;; the case clang 18 and clang 21 split on, because only one of them prints the leading line.
+  (def- pool-real-canary ((cl str) (dir str) (tgts (list (pair str (list str))))) -> i64 (!io !fs-ro !exec)
+    (if (null tgts)
+      0
+      (let* ((tgt (car tgts)) (path (cat dir "/canary-pool-" (car tgt) ".s"))
+             (c (a64/to-asm cl (append (base-flags) (append (with-features (cdr tgt) "")
+                                                             (list "-O2" "-nostdlibinc" "-fno-preserve-as-comments")))
+                            "ext/ml_mobile/ampk_pool.c" path))
+             (ok (and (fx= (at c 0) 0)
+                      (fx= (audit-pool-asm (s/split-lines (read-file path))
+                                           (s/contains (car (cdr tgt)) "apple")) 0))))
+        (if ok nil
+          (print-err (cat "[FAIL] pool thunks canary: real clang ampk_pool.c for " (car tgt)
+                          " doesn't match the pinned block: " (at c 2))))
+        (fx+ (if ok 0 1) (pool-real-canary cl dir (cdr tgts))))))
+
+  ;; Real ELF and Mach-O emission first, then the synthetic shapes the local clang can't produce.
+  (def- pool-asm-canary ((cl str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let* ((real (pool-real-canary cl dir (a64-targets)))
+           (fails (fx+ real (fx+ (pool-synthetic-canary nil) (pool-synthetic-canary t)))))
+      (if (fx= real 0)
+        (print "[PASS] pool thunks canary: real clang ampk_pool.c matches the pinned block on linux, android, macos and ios")
+        nil)
+      fails))
 
   ;; Extra per-unit compiler flags for AArch64 audits (alignment, -fstack-usage, and frame bounds).
   (def- unit-audit-extra ((path str) (opt str) (with-su bool)) -> (list str)
@@ -609,8 +891,9 @@
     (let ((cl (tc/find-clang)) (boundaries (ka/instruction-boundaries)))
       (if (null cl)
         (tc/add-results boundaries (skip "AArch64 ISA audit and decoded scan: clang not found"))
-        (let* ((canaries (fx+ (fx+ (a64-canaries cl dir) (inst-canary cl dir))
-                                 (fx+ (inline-asm-bypass-canary cl dir) (custom-section-canary cl dir))))
+        (let* ((canaries (fx+ (pool-asm-canary cl dir)
+                                 (fx+ (fx+ (a64-canaries cl dir) (inst-canary cl dir))
+                                      (fx+ (inline-asm-bypass-canary cl dir) (custom-section-canary cl dir)))))
                (asm (isa-matrix jobs (a64-targets) cl "" opts (fx* (len (units)) (len opts)) dir))
                (decoded (cross-decoded-scan cl opts dir jobs))
                (fails (tc/add-results (tc/add-results canaries asm) decoded))
