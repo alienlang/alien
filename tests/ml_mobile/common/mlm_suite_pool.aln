@@ -1,0 +1,465 @@
+;;; Run the checks of one ml_mobile suite as parallel worker processes under a single deadline and job budget, and accept
+;;; only results that prove their own completeness.
+;;;
+;;; A suite makes one Worker per independent group of checks and calls run-pool. Each worker is a command that prints only
+;;; verdict lines ([PASS], [PASS-WITH-SKIPS], [SKIP] or [FAIL] at the start of the line, on either stream) and calls finish
+;;; last. run-pool prints all output in submission order and returns (failures . skips).
+;;;
+;;; Processes. lib/devtools_mods/proc_group.aln runs every worker in its own session (its own process group where the host
+;;; has no trusted setsid), ends the whole group at the deadline, and does the same when this process dies. A janitor shell
+;;; owns the scratch directory: when the pool closes, or when this process or its alien-run launcher dies for any reason,
+;;; it ends the groups that are left and removes the directory. No path is ever part of a shell script. Limits: a process
+;;; that starts its own session leaves its worker's group, and only a nested pool cleans up after itself then. Without
+;;; setsid the janitor shares the caller's group, so a SIGKILL to that whole group also ends the janitor.
+;;;
+;;; Environment of a worker: TMPDIR is its own directory, MLM_TEST_JOBS its share of the job budget, and MLM_POOL_END_MS
+;;; the monotonic time at which it is stopped, so that a pool inside a worker ends first and still reports.
+
+(module common.mlm_suite_pool
+  (import proc_group :as pg)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (export Worker make-worker worker-id worker-name worker-argv worker-limit-ms
+          Outcome make-outcome outcome-id
+          parse-jobs child-jobs max-deadline-ms default-grace-ms janitor-body-sh worker-dir finish report run-pool)
+
+  ;; One command: a unique id for its directory and completion record, the name to print, the argv, and its own limit in
+  ;; milliseconds (0 leaves only the pool deadline).
+  (struct Worker (id str) (name str) (argv (list str)) (limit-ms i64))
+
+  ;; What one worker did. why is "" after a normal exit, and otherwise says why the pool stopped or never started it.
+  (struct Outcome (id str) (rc i64) (why str) (out str) (err str))
+
+  ;; What the worker threads share: the directory, the monotonic end in milliseconds, the grace window between SIGTERM and
+  ;; SIGKILL, and the job budget of each worker.
+  (struct Ctx (root str) (end-ms i64) (grace-ms i64) (jobs i64))
+
+  ;; ---- Job budget ----
+
+  ;; A job count is a plain decimal from 1 to 9999.
+  (def- job-count ((raw str)) -> (? i64)
+    (if (and (fx> (len raw) 0) (fx<= (len raw) 4) (not (fx= (byte raw 0) 48))) (s/parse-pos-int raw) nil))
+
+  ;; Say which setting holds a bad job count.
+  (def- bad-jobs ((source str) (raw str)) -> str
+    (cat source ": expected a whole number from 1 to 9999, got \"" raw "\""))
+
+  ;; Take every --jobs N or --jobs=N out of args: Ok (jobs . other arguments), or Err with a usage message for exit status
+  ;; 2. Every --jobs must be valid and the last one wins. Without one, MLM_TEST_JOBS decides if set, else fallback. An
+  ;; argument -- ends the search: it and everything after it are other arguments.
+  (def parse-jobs ((args (list str)) (fallback i64)) -> (res/Result (pair i64 (list str)) str) !exec
+    (parse-jobs-loop args nil fallback nil))
+
+  ;; parse-jobs with the last explicit count so far and the reversed other arguments.
+  (def- parse-jobs-loop ((args (list str)) (jobs (? i64)) (fallback i64) (rest (list str)))
+      -> (res/Result (pair i64 (list str)) str) !exec
+    (cond
+      ((or (null args) (equal (car args) "--"))
+       (let* ((raw (if (null jobs) (sh/getenv "MLM_TEST_JOBS") nil))
+              (n (cond ((not (null jobs)) jobs) ((null raw) fallback) (t (job-count raw)))))
+         (if (null n) (res/Err (bad-jobs "MLM_TEST_JOBS" (or raw ""))) (res/Ok (cons n (append (reverse rest) args))))))
+      ((or (equal (car args) "--jobs") (s/starts-with (car args) "--jobs="))
+       (let* ((joined (s/starts-with (car args) "--jobs="))
+              (more (if joined args (cdr args)))
+              (raw (cond (joined (sub (car args) 7 (len (car args)))) ((null more) "") (t (car more))))
+              (n (job-count raw)))
+         (if (null n) (res/Err (bad-jobs "--jobs" raw)) (parse-jobs-loop (cdr more) n fallback rest))))
+      (t (parse-jobs-loop (cdr args) jobs fallback (cons (car args) rest)))))
+
+  ;; How many of n workers run at once, at least 1. Each takes a thread here, so 64 is the most.
+  (def- width ((jobs i64) (n i64)) -> i64
+    (let* ((most (if (fx< n 64) n 64)) (w (if (fx< jobs most) jobs most))) (if (fx< w 1) 1 w)))
+
+  ;; The budget of each of n workers that share jobs, at least 1. The workers running at once never have more than jobs in
+  ;; total, unless jobs is below 1.
+  (def child-jobs ((jobs i64) (n i64)) -> i64
+    (let ((each (fx/ jobs (width jobs n)))) (if (fx< each 1) 1 each)))
+
+  ;; ---- Worker results ----
+
+  ;; First word of the completion record.
+  (def- mark () -> str "@@mlm-worker-done")
+
+  ;; The completion record of worker id, without its newline.
+  (def- record ((id str) (skips i64) (fails i64)) -> str
+    (cat (mark) " " id " skips=" (str skips) " fails=" (str fails)))
+
+  ;; End a worker: print its completion record, which must be the last thing on stdout, and return its exit status.
+  (def finish ((id str) (skips i64) (fails i64)) -> i64 !io
+    (print (record id skips fails))
+    (if (fx= fails 0) 0 1))
+
+  ;; The lines that meet a condition, in order. A worker may print any number of lines, so no walk over them may nest.
+  (def- keep ((lines (list str)) (ok (fn (str) bool))) -> (list str)
+    (keep-loop lines ok nil))
+
+  ;; keep with the reversed lines so far.
+  (def- keep-loop ((lines (list str)) (ok (fn (str) bool)) (acc (list str))) -> (list str)
+    (if (null lines) (reverse acc) (keep-loop (cdr lines) ok (if (ok (car lines)) (cons (car lines) acc) acc))))
+
+  ;; Whether a line is a verdict.
+  (def- verdict-p ((line str)) -> bool
+    (or (s/starts-with line "[PASS]") (s/starts-with line "[PASS-WITH-SKIPS]") (s/starts-with line "[SKIP]")
+        (s/starts-with line "[FAIL]")))
+
+  ;; The number after key in a record field, or -1.
+  (def- field ((word str) (key str)) -> i64
+    (let ((n (if (and (s/starts-with word key) (fx< (len word) 20)) (s/parse-uint (sub word (len key) (len word))) nil)))
+      (if (null n) -1 n)))
+
+  ;; The last line of stdout if it ends with exactly one newline, else "".
+  (def- last-line ((out str)) -> str
+    (let ((rev (reverse (s/split-char out "\n"))))
+      (if (and (pairp (cdr rev)) (equal (car rev) "")) (cadr rev) "")))
+
+  ;; Check a normal exit of worker id: (vec failures skips problem). Failed checks that the worker reports properly are
+  ;; plain failures with no problem. Any other line counts as diagnostics when the worker fails, and refuses its result
+  ;; when it claims success.
+  (def- check-exit ((id str) (o Outcome)) -> (tuple i64 i64 str)
+    (let* ((rec (last-line (outcome-out o)))
+           (words (s/split-char rec " "))
+           (four (fx= (len words) 4))
+           (skips (if four (field (nth 2 words) "skips=") -1))
+           (fails (if four (field (nth 3 words) "fails=") -1))
+           (all (append (s/split-lines (outcome-out o)) (s/split-lines (outcome-err o))))
+           (marks (len (keep all (lambda ((l str)) -> bool (s/contains l (mark))))))
+           (body (keep all (lambda ((l str)) -> bool (not (s/contains l (mark))))))
+           (junk (keep body (lambda ((l str)) -> bool (not (verdict-p l)))))
+           (f (len (keep body (lambda ((l str)) -> bool (s/starts-with l "[FAIL]")))))
+           (k (len (keep body (lambda ((l str)) -> bool (s/starts-with l "[SKIP]")))))
+           (hidden (keep body (lambda ((l str)) -> bool (s/contains l "[FAIL]"))))
+           (rc (outcome-rc o))
+           (why (cond
+                  ((not (or (fx= rc 0) (fx= rc 1))) "died before it finished")
+                  ((not (s/starts-with rec (cat (mark) " "))) "has no completion record at the end of its stdout")
+                  ((not (fx= marks 1)) "has more than one completion record")
+                  ((not (equal (nth 1 words) id)) (cat "has the completion record of another worker: " rec))
+                  ((not (equal rec (record id skips fails))) (cat "has a malformed completion record: " rec))
+                  ((fx= (len junk) (len body)) "printed no verdict")
+                  ((not (fx= skips k)) (cat "reported " (str skips) " skips but printed " (str k) " [SKIP] lines"))
+                  ((and (fx= rc 0) (pairp hidden)) (cat "passed but printed a failure: " (car hidden)))
+                  ((not (eq (fx= rc 0) (fx= fails 0))) (cat "reported " (str fails) " failures"))
+                  ((and (fx= rc 1) (fx= f 0)) "failed without a [FAIL] line")
+                  ((and (fx= rc 0) (pairp junk)) (cat "printed a line that is no verdict: " (car junk)))
+                  (t ""))))
+      (vec (cond ((not (equal why "")) (fx+ f 1)) ((fx> fails f) fails) (t f)) k why)))
+
+  ;; Print captured lines on their own stream, without the completion record.
+  (def- echo ((lines (list str)) (err bool)) -> bool !io
+    (cond
+      ((null lines) t)
+      ((s/starts-with (car lines) (mark)) (echo (cdr lines) err))
+      (t (if err (print-err (car lines)) (print (car lines))) (echo (cdr lines) err))))
+
+  ;; Print the captured output of each outcome, so that no fault in the results can hide it.
+  (def- echo-all ((os (list Outcome))) -> bool !io
+    (if (null os) t
+      (progn (echo (s/split-lines (outcome-out (car os))) nil) (echo (s/split-lines (outcome-err (car os))) t)
+             (echo-all (cdr os)))))
+
+  ;; The outcomes with this id, or with any other id when same is nil, in order.
+  (def- with-id ((os (list Outcome)) (id str) (same bool)) -> (list Outcome)
+    (with-id-loop os id same nil))
+
+  ;; with-id with the reversed outcomes so far.
+  (def- with-id-loop ((os (list Outcome)) (id str) (same bool) (acc (list Outcome))) -> (list Outcome)
+    (if (null os) (reverse acc)
+      (with-id-loop (cdr os) id same (if (eq (equal (outcome-id (car os)) id) same) (cons (car os) acc) acc))))
+
+  ;; Print the outcomes in worker order and return (failures . skips). Each worker must have exactly one outcome and each
+  ;; outcome a worker. Anything else is a failure, named after the worker.
+  (def report ((suite str) (ws (list Worker)) (os (list Outcome))) -> (pair i64 i64) !io
+    (report-loop suite ws os 0 0))
+
+  ;; report with its running totals. os holds the outcomes that no worker has claimed yet.
+  (def- report-loop ((suite str) (ws (list Worker)) (os (list Outcome)) (fails i64) (skips i64)) -> (pair i64 i64) !io
+    (if (null ws)
+      (progn
+        (echo-all os)
+        (if (pairp os) (print-err (cat "[FAIL] " suite ": unexpected result for worker id " (outcome-id (car os)))) nil)
+        (cons (fx+ fails (len os)) skips))
+      (let* ((w (car ws))
+             (mine (with-id os (worker-id w) t))
+             (o (if (pairp mine) (car mine) (make-outcome (worker-id w) 1 "has no result" "" "")))
+             (v (check-exit (worker-id w) o))
+             (why (cond
+                    ((pairp (cdr mine)) (cat "has " (str (len mine)) " results"))
+                    ((equal (outcome-why o) "") (at v 2))
+                    (t (outcome-why o))))
+             (n (if (and (not (equal why "")) (equal (at v 2) "")) (fx+ (at v 0) 1) (at v 0))))
+        (echo-all mine)
+        (if (equal why "") nil
+          (print-err (cat "[FAIL] " suite " " (worker-name w) ": " why " (rc=" (str (outcome-rc o)) ")")))
+        (report-loop suite (cdr ws) (with-id os (worker-id w) nil) (fx+ fails n) (fx+ skips (at v 1))))))
+
+  ;; ---- Deadline ----
+
+  ;; The longest pool deadline, one minute below the 1800 s that the ml_mobile runner gives a suite.
+  (def max-deadline-ms () -> i64 1740000)
+
+  ;; The usual time between SIGTERM and SIGKILL.
+  (def default-grace-ms () -> i64 2000)
+
+  ;; Monotonic time in milliseconds. All processes of a host share this clock.
+  (def- now-ms () -> i64 !io (fx/ (sys-time-ns) 1000000))
+
+  ;; When this pool must end. A pool inside a worker ends early enough to clean up and report before that worker is
+  ;; stopped, with room for a slow host.
+  (def- pool-end ((deadline-ms i64) (grace-ms i64)) -> i64 (!io !exec)
+    (let* ((own (fx+ (now-ms) deadline-ms))
+           (raw (sh/getenv "MLM_POOL_END_MS"))
+           (outer (cond ((null raw) own) ((fx> (len raw) 15) nil) (t (s/parse-uint raw)))))
+      (if (null outer) (error (cat "MLM_POOL_END_MS is not a time: " (or raw "")))
+        (let ((limit (fx- outer (fx+ grace-ms 5000)))) (if (or (null raw) (fx< own limit)) own limit)))))
+
+  ;; ---- Processes ----
+
+  ;; Start of every script here: no function or PATH of the caller takes the place of a command.
+  (def- plain-sh () -> str
+    (cat "POSIXLY_CORRECT=1; unset -f '[' trap mkdir rmdir printf read readlink set shift kill sleep mv rm cd pwd chmod exit "
+         "return 2>/dev/null\nPATH=/usr/bin:/bin; IFS=' \t\n'\n"))
+
+  ;; Defines fields, which reads /proc/PID/stat into stat, up (the parent) and start (the start time, field 22), or fails.
+  ;; The process name before the last parenthesis may contain blanks, parentheses and newlines.
+  (def- fields-sh () -> str
+    (cat "fields() {\n"
+         "  up= start= stat=\n"
+         "  [ -r \"/proc/$1/stat\" ] || return 1\n"
+         "  while line=; IFS= read -r line || [ -n \"$line\" ]; do stat=$stat$line; done <\"/proc/$1/stat\" || return 1\n"
+         "  case $stat in *')'*) ;; *) return 1 ;; esac\n"
+         "  set -- ${stat##*')'}; up=$2 start=${20}\n"
+         "} 2>/dev/null\n"))
+
+  ;; Records the process group of a worker, then becomes its command. Arguments: the record, the command. The record is
+  ;; three lines: the group, the start time of its leader (- without /proc) and the file that captures its stdout (empty
+  ;; without /proc). It appears whole or not at all. The janitor closes the registry before it looks at it, so a worker
+  ;; that comes too late never starts. The subshell keeps all of this out of the environment of the command.
+  (def- worker-sh () -> str
+    (cat "(\n" (plain-sh) (fields-sh)
+         "born=-; if fields self && [ \"$up\" = \"$$\" ]; then fields \"$$\" && [ -n \"$start\" ] || exit 1; born=$start; fi\n"
+         "out=$(readlink \"/proc/$$/fd/1\" 2>/dev/null)\n"
+         "printf '%s\\n%s\\n%s\\n' \"$$\" \"$born\" \"$out\" >\"$1.tmp\" && mv -f -- \"$1.tmp\" \"$1\"\n"
+         ") || exit 125; shift; exec \"$@\""))
+
+  ;; Defines what the janitor and settle do with the record of a worker:
+  ;;   - record reads it into pg, born and out, and fails unless it is complete. A group is a plain number from 2 to
+  ;;     999999999, because kill gives 0, 1 and numbers that wrap around to them a far wider meaning. Where /proc describes
+  ;;     this shell (proc=1), the start time is required. A path of more than one line is dropped.
+  ;;   - ours tells whether the group is alive and still the one of the record. A leader with another start time got a
+  ;;     reused number. Without a leader the members that are left keep the number from being reused.
+  ;;   - capture tells whether out is DIR/proc_group_<32 hex digits>/stdout, where DIR is one of the two directories that
+  ;;     proc_group.aln uses, TMPDIR and /tmp, without symlinks, as the kernel reports it.
+  ;;   - drop removes record $1 of a group that is gone, and the capture directory that proc_group.aln made for it, because
+  ;;     its owner may have died before it could.
+  (def- record-sh () -> str
+    (cat (fields-sh)
+         "proc=; fields self && [ \"${stat%% *}\" = \"$$\" ] && proc=1\n"
+         "record() {\n"
+         "  pg= born= out= more=\n"
+         "  {\n"
+         "    IFS= read -r pg && IFS= read -r born && IFS= read -r out || return 1\n"
+         "    if IFS= read -r more || [ -n \"$more\" ]; then out=; fi\n"
+         "  } <\"$1\" || return 1\n"
+         "  case $pg in '' | 0* | 1 | *[!0123456789]*) return 1 ;; esac\n"
+         "  [ \"${#pg}\" -le 9 ] || return 1\n"
+         "  case $born in -) [ -z \"$proc\" ] ;; '' | *[!0123456789]*) return 1 ;; esac\n"
+         "} 2>/dev/null\n"
+         "ours() {\n"
+         "  kill -0 -\"$pg\" 2>/dev/null || return 1\n"
+         "  [ -z \"$proc\" ] || ! fields \"$pg\" || [ \"$start\" = \"$born\" ]\n"
+         "}\n"
+         "below() { real=$(cd -P -- \"$1\" 2>/dev/null && pwd -P) && [ \"$out\" = \"${real%/}/proc_group_$hex/stdout\" ]; }\n"
+         "capture() {\n"
+         "  case $out in */../* | */..) return 1 ;; /*/stdout) ;; *) return 1 ;; esac\n"
+         "  hex=${out%/stdout}; hex=${hex##*/proc_group_}\n"
+         "  case $hex in *[!0123456789abcdef]*) return 1 ;; esac\n"
+         "  [ \"${#hex}\" = 32 ] || return 1\n"
+         "  case ${TMPDIR:-} in /*) below \"$TMPDIR\" && return 0 ;; esac\n"
+         "  below /tmp\n"
+         "}\n"
+         "drop() { if capture; then rm -rf -- \"${out%/stdout}\"; fi; rm -f -- \"$1\"; }\n"))
+
+  ;; Removes the record in $1 unless its group is still alive, which leaves it to the janitor.
+  (def- settle-sh () -> str
+    (cat (plain-sh) (record-sh) "[ -f \"$1\" ] || exit 0\nif ! record \"$1\"; then rm -f -- \"$1\"; elif ! ours; then drop \"$1\"; fi\n"))
+
+  ;; The janitor without plain-sh, so that a test can put functions that only log in the place of kill and rm. Arguments:
+  ;; the scratch directory, which it creates, and the grace window in steps of 0.1 s. It cannot be interrupted. A failed
+  ;; write to stdout means that the pool process is gone, by the rule of proc_group.aln. It also ends a pool process whose
+  ;; alien-run launcher was killed, because a signal to the launcher alone does not reach it. Then sweep looks at each
+  ;; record again and again: one that is not valid is removed and nothing else, a group that is gone is never signalled
+  ;; again, and any other gets SIGTERM when it is first seen (told keeps the step) and SIGKILL after its own grace window.
+  ;; The exit status is 0 only when the directory is gone.
+  (def janitor-body-sh () -> str
+    (cat (record-sh)
+         "trap '' HUP INT TERM; lost=0; trap lost=1 PIPE\n"
+         "d=$1 grace=$2 pool=$PPID boss=\n"
+         "nap() { sleep 0.1 2>/dev/null || sleep 1; }\n"
+         "gone() { [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; }\n"
+         "sweep() {\n"
+         "  some=\n"
+         "  for f in \"$d\"/.end/*.pid; do\n"
+         "    [ -f \"$f\" ] || continue\n"
+         "    if ! record \"$f\"; then rm -f -- \"$f\"; continue; fi\n"
+         "    if ! ours; then drop \"$f\"; continue; fi\n"
+         "    some=1\n"
+         "    case $told in\n"
+         "      *\" $pg@\"*)\n"
+         "        since=${told##*\" $pg@\"}; since=${since%% *}\n"
+         "        [ $((n - since)) -lt \"$grace\" ] || kill -KILL -\"$pg\" 2>/dev/null ;;\n"
+         "      *) told=\"$told$pg@$n \" last=$n; kill -TERM -\"$pg\" 2>/dev/null ;;\n"
+         "    esac\n"
+         "  done\n"
+         "  [ -n \"$some\" ]\n"
+         "}\n"
+         "mkdir -m 700 -- \"$d\" || exit 1\n"
+         "mkdir -m 700 -- \"$d/.pg\" || { rmdir -- \"$d\"; exit 1; }\n"
+         "[ -n \"$proc\" ] && fields \"$pool\" && read -r name <\"/proc/$up/comm\" && [ \"$name\" = alien-run ] && boss=$up\n"
+         "while [ -d \"$d/.pg\" ] && [ ! -e \"$d/.pg/done\" ]; do\n"
+         "  printf . || lost=1\n"
+         "  [ \"$lost\" = 0 ] || break\n"
+         "  if [ -n \"$boss\" ] && fields \"$pool\" && [ \"$up\" != \"$boss\" ]; then kill -TERM \"$pool\"; fi\n"
+         "  nap\n"
+         "done 2>/dev/null\n"
+         "mv -- \"$d/.pg\" \"$d/.end\" 2>/dev/null\n"
+         "n=0 last=0 told=' '\n"
+         "while sweep && [ \"$n\" -lt $((last + grace + 50)) ]; do n=$((n + 1)); nap; done\n"
+         "n=0; while ! gone && [ \"$n\" -lt 20 ]; do\n"
+         "  rm -rf -- \"$d\" 2>/dev/null || [ -L \"$d\" ] || chmod -R -- u+rwx \"$d\" 2>/dev/null\n"
+         "  n=$((n + 1)); gone || nap\n"
+         "done\n"
+         "gone\n"))
+
+  ;; Run /bin/sh without the startup variables of the caller.
+  (def- clean-shell ((script str) (name str) (args (list str))) -> (list str)
+    (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "CDPATH" "-u" "ENV" "-u" "BASH_ENV" "/bin/sh" "-c" script name)
+            args))
+
+  ;; Run the janitor from a thread of its own and report its exit status. A session of its own keeps it alive when a
+  ;; signal ends the caller's whole process group.
+  (def- janitor-actor (pool (root str) (grace-ms i64)) -> bool (!fs !exec !actors !try)
+    (let* ((ss (pg/resolve-system-setsid))
+           (r (xa-try (lambda ()
+                        (sys-exec (append (if (null ss) nil (list ss "--"))
+                                          (clean-shell (cat (plain-sh) (janitor-body-sh)) "mlm-janitor"
+                                                       (list root (str (fx+ (fx/ grace-ms 100) 1))))) "")))))
+      (send pool (vec 'mlm-pool-janitor (if (eq (at r 0) 'ok) (car (at r 1)) 127)))
+      t))
+
+  ;; Wait until the janitor has made the directory. Nothing is left behind if this process dies before that.
+  (def- await-root ((root str) (tries i64)) -> bool (!fs-ro !actors)
+    (cond
+      ((sh/dir-p (cat root "/.pg")) t)
+      ((or (fx= tries 0) (recv-match ((vec 'mlm-pool-janitor _) t) ((:after 10) nil)))
+       (error (cat "cannot create pool directory " root)))
+      (t (await-root root (fx- tries 1)))))
+
+  ;; Let the janitor end what is left and remove the directory: "" or what went wrong. A registry that is gone
+  ;; ends the janitor's wait too. If it cannot be written, this fails and the janitor cleans up after this process ends.
+  (def- close-root ((root str) (grace-ms i64)) -> str (!fs !actors !try)
+    (xa-try (lambda () (write-file (cat root "/.pg/done") "")))
+    (let ((rc (recv-match ((vec 'mlm-pool-janitor code) code) ((:after (fx+ grace-ms 30000)) 124))))
+      (if (and (fx= rc 0) (not (sh/exists-p root))) "" (cat "cannot remove pool directory " root " (rc=" (str rc) ")"))))
+
+  ;; The directory of worker id below the pool directory.
+  (def worker-dir ((root str) (id str)) -> str (cat root "/" id))
+
+  ;; Run one worker until its own limit or the pool deadline less the time it takes to stop it. A worker with less than a
+  ;; second left does not start. Its record goes with its group. One whose group outlived its supervisor stays for the janitor.
+  (def- run-worker ((w Worker) (c Ctx)) -> Outcome (!io !fs !exec !try)
+    (let* ((id (worker-id w))
+           (now (now-ms))
+           (left (fx- (fx- (ctx-end-ms c) now) (fx+ (ctx-grace-ms c) 500)))
+           (ms (if (and (fx> (worker-limit-ms w) 0) (fx< (worker-limit-ms w) left)) (worker-limit-ms w) left))
+           (entry (cat (ctx-root c) "/.pg/" id ".pid")))
+      (if (fx< ms 1000)
+        (make-outcome id 124 "timeout: the pool deadline came before it could start" "" "")
+        (let ((r (pg/run-opts (append (list "/bin/sh" "-c" (worker-sh) "mlm-worker" entry) (worker-argv w))
+                              (pg/with-env (pg/with-grace (pg/with-timeout (pg/default-opts) ms) (ctx-grace-ms c))
+                                           (list (cons "TMPDIR" (worker-dir (ctx-root c) id))
+                                                 (cons "MLM_TEST_JOBS" (str (ctx-jobs c)))
+                                                 (cons "MLM_POOL_END_MS" (str (fx+ now ms))))))))
+          (match r
+            ((res/Err e)
+             (sys-exec (clean-shell (settle-sh) "mlm-settle" (list entry)) "")
+             (make-outcome id 125 e "" ""))
+            ((res/Ok p)
+             (fd-unlinkat -100 entry 0)
+             (let ((late (pg/procresult-timed-out p)))
+               (make-outcome id (if late 124 (sh/norm-rc (pg/procresult-exit-code p)))
+                             (if late (cat "timeout after " (str ms) " ms") "")
+                             (pg/procresult-stdout p) (pg/procresult-stderr p)))))))))
+
+  ;; Run the worker in the first message and send its outcome.
+  (def- worker-actor (pool (c Ctx)) -> bool (!io !fs !exec !actors !try)
+    (let* ((w (recv))
+           (r (xa-try (lambda () -> Outcome (run-worker w c)))))
+      (send pool (vec 'mlm-pool-outcome
+                      (if (eq (at r 0) 'ok) (at r 1) (make-outcome (worker-id w) 125 (str (at r 1)) "" ""))))
+      t))
+
+  ;; Keep room threads busy until every worker has run, and return the outcomes. busy maps each thread to its worker id. A
+  ;; thread that dies without an outcome leaves its worker without a result, which report refuses.
+  (def- drive ((todo (list Worker)) (room i64) (busy (map any str)) (c Ctx) (os (list Outcome)))
+      -> (list Outcome) (!io !fs !exec !actors !try)
+    (cond
+      ((and (pairp todo) (fx> room 0))
+       (let ((pid (spawn worker-actor (list (self) c))))
+         (monitor pid)
+         (send pid (car todo))
+         (drive (cdr todo) (fx- room 1) (put busy pid (worker-id (car todo))) c os)))
+      ((fx= (map-len busy) 0) os)
+      (t (recv-match
+           ((vec 'mlm-pool-outcome o) (drive todo room busy c (cons o os)))
+           ((list 'down pid _) :when (has busy pid) (drive todo (fx+ room 1) (del busy pid) c os))))))
+
+  ;; Whether every byte of an id from i on is a letter, a digit, _ or -.
+  (def- id-ok ((id str) (i i64)) -> bool
+    (or (fx= i (len id))
+        (let ((b (byte id i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                   (fx= b 95) (fx= b 45))
+               (id-ok id (fx+ i 1))))))
+
+  ;; Refuse workers that could not be told apart or named, before any starts, and make their directories.
+  (def- prepare ((ws (list Worker)) (root str) (seen (map str bool))) -> bool !fs
+    (if (null ws) t
+      (let* ((w (car ws)) (id (worker-id w)) (limit (worker-limit-ms w)))
+        (cond
+          ((or (equal id "") (not (id-ok id 0))) (error (cat "bad worker id \"" id "\"")))
+          ((has seen id) (error (cat "duplicate worker id " id)))
+          ((or (equal (worker-name w) "") (s/contains (worker-name w) "\n")) (error (cat "bad name for worker " id)))
+          ((not (or (fx= limit 0) (fx>= limit 1000))) (error (cat "limit below one second for worker " id)))
+          ((not (sh/mkdir-p (worker-dir root id))) (error (cat "cannot create the directory of worker " id)))
+          (t (prepare (cdr ws) root (put seen id t)))))))
+
+  ;; The absolute directory to work below: scratch, or TMPDIR (else /tmp) when scratch is "".
+  (def- base-dir ((scratch str)) -> str (!fs-ro !exec)
+    (let* ((tmp (sh/getenv-or "TMPDIR" ""))
+           (dir (sh/abs-path (cond ((not (equal scratch "")) scratch) ((equal tmp "") "/tmp") (t tmp)))))
+      (if (sh/dir-p dir) dir (error (cat "pool scratch is not a directory: " dir)))))
+
+  ;; Run the workers that make-workers returns for the pool directory, at most jobs at a time, and stop all of them at the
+  ;; deadline. Prints their output and every fault, and returns (failures . skips). A directory that cannot be removed is
+  ;; one more failure, also when an error is about to be raised. A deadline that cannot leave a worker one second after the
+  ;; time it takes to stop it is refused.
+  (def run-pool ((suite str) (scratch str) (jobs i64) (deadline-ms i64) (grace-ms i64) (make-workers (fn (str) (list Worker))))
+      -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+    (if (or (fx< jobs 1) (fx< grace-ms 0) (fx> grace-ms 60000) (fx< deadline-ms (fx+ grace-ms 1500)) (fx> deadline-ms (max-deadline-ms)))
+      (error (cat suite ": pool jobs, deadline or grace window out of range")) nil)
+    (let* ((root (cat (base-dir scratch) "/mlm-pool-" (sh/rand-hex 8)))
+           (end-ms (pool-end deadline-ms grace-ms))
+           (_j (spawn janitor-actor (list (self) root grace-ms)))
+           (_w (await-root root 3000))
+           (r (xa-try (lambda () -> (pair i64 i64)
+                        (let* ((ws (make-workers root)) (n (len ws)))
+                          (if (null ws) (error "no workers") nil)
+                          (prepare ws root (map))
+                          (report suite ws (drive ws (width jobs n) (map)
+                                                  (make-ctx root end-ms grace-ms (child-jobs jobs n)) nil))))))
+           (left (close-root root grace-ms)))
+      (if (equal left "") nil (print-err (cat "[FAIL] " suite ": " left)))
+      (if (eq (at r 0) 'ok)
+        (cons (fx+ (car (at r 1)) (if (equal left "") 0 1)) (cdr (at r 1)))
+        (error (cat suite ": " (str (at r 1))))))))
