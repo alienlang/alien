@@ -2304,28 +2304,29 @@
       (if (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
               (not (xa-air-pwf-ptw-h-ro-insts-p ins 0 (xa-air-v-ninsts ins))))
         nil (xa-air-pwf-ptw-h-ro-blks-p blks (fx+ b 1) nb)))))
-;; Forward BFS adding pure read-only AIR-H callees to `sel` (memoizing checked/rejected names in `seen`) so PTW `ro-fns` sees them.
-(def- xa-air-pwf-ptw-fwd-bfs (wl fmap sel seen budget)
-  (if (or (null wl) (fx<= budget 0)) sel
+;; Add every read-only AIR-H callee reachable from `wl` to `sel`, so PTW `ro-fns` sees them. There is no size cap: with one, a new
+;; helper in an unrelated module could cost a hot loop its proof. `seen` memoizes each checked name, so the walk stays linear.
+(def- xa-air-pwf-ptw-fwd-bfs (wl fmap sel seen)
+  (if (null wl) sel
     (let* ((fn (get fmap (car wl))))
-      (if (null fn) (xa-air-pwf-ptw-fwd-bfs (cdr wl) fmap sel seen budget)
+      (if (null fn) (xa-air-pwf-ptw-fwd-bfs (cdr wl) fmap sel seen)
         (let* ((blks (xa-air-fn-blocks fn)) (cs (xa-air-pwf-ptw-h-cs-blks blks 0 (vec-len blks) nil)))
-          (xa-air-pwf-ptw-fwd-push cs (cdr wl) fmap sel seen budget))))))
+          (xa-air-pwf-ptw-fwd-push cs (cdr wl) fmap sel seen))))))
 ;; Enqueue unseen read-only candidate callees from `cs` into `sel` and `wl`, memoizing every checked name in `seen`.
-(def- xa-air-pwf-ptw-fwd-push (cs wl fmap sel seen budget)
-  (if (or (null cs) (fx<= budget 0))
-    (xa-air-pwf-ptw-fwd-bfs wl fmap sel seen budget)
+(def- xa-air-pwf-ptw-fwd-push (cs wl fmap sel seen)
+  (if (null cs)
+    (xa-air-pwf-ptw-fwd-bfs wl fmap sel seen)
     (let ((c (car cs)))
       (if (has seen c)
-        (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel seen budget)
+        (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel seen)
         (let* ((seen1 (put seen c t))
                (cfn (get fmap c))
                (ok (and (not (null cfn)) (not (xa-air-v-has-attr-p (xa-air-fn-attrs cfn) "acr-preempt"))
                         (let ((bs (xa-air-fn-blocks cfn)))
                           (and (vecp bs) (fx> (vec-len bs) 0) (xa-air-pwf-ptw-h-ro-blks-p bs 0 (vec-len bs)))))))
           (if ok
-            (xa-air-pwf-ptw-fwd-push (cdr cs) (cons c wl) fmap (put sel c t) seen1 (fx- budget 1))
-            (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel seen1 budget)))))))
+            (xa-air-pwf-ptw-fwd-push (cdr cs) (cons c wl) fmap (put sel c t) seen1)
+            (xa-air-pwf-ptw-fwd-push (cdr cs) wl fmap sel seen1)))))))
 ;; Carry the pre-partition proof to both the cross-call pass and the late per-worker local fold.
 (def xa-air-pwf-ptw-par-prep-kd (hfuncs data-kinds mod-data flm0 kd-ctx on-p standalone)
   (let* ((sc (xa-air-pwf-ptw-scan-module hfuncs (map) (map) nil (if (eq standalone t) (xa-air-nf32-policy) nil) nil))
@@ -2334,7 +2335,7 @@
       (let* ((all-m (nth 0 sc))
              (sel0 (xa-air-pwf-ptw-bfs seeds (nth 1 sc) all-m flm0 (map)))
              (sel (if (fx= (map-len sel0) 0) sel0
-                    (xa-air-pwf-ptw-fwd-bfs (map-keys sel0) (xa-air-wproof-fn-map-add hfuncs (map)) sel0 sel0 256))))
+                    (xa-air-pwf-ptw-fwd-bfs (map-keys sel0) (xa-air-wproof-fn-map-add hfuncs (map)) sel0 sel0))))
         (if (fx= (map-len sel) 0) (list hfuncs nil nil nil closed)
           (let* ((pt (xa-air-pwf-ptw-part hfuncs sel nil nil))
                  (esc0 (xa-air-pwf-ptw-esc-data mod-data (map)))
