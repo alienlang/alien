@@ -18,11 +18,10 @@
   (export
     zdf-ladder-program tape-sat-program tape-sat-hb31-coeffs shimmer-delay-program)
 
-  (import ml.math_pure :as mp)
   (import audio_rt.ir :as ir)
   (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x stmts onto let-f let-v let-i set-v st-f st-v st-i out
     for))
-  (import audio_rt.nodes_fft :only (frame-program))
+  (import audio_rt.nodes_fft :only (frame-program hann-values))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
@@ -229,19 +228,6 @@
 
   ;; ---- 3. Stereo Beat-Synced Shimmer Ping-Pong Delay (`shimmer-delay-program`, `adsp_shimmer_delay`) ----
 
-  ;; Build a 256-entry periodic Hann table `0.5 * (1 - cos(2 * pi * i / 256))` in `[0, 1]` for dual-tap shifter.
-  (def- shimmer-hann-vals ((i i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= i 256)
-      (reverse acc)
-      (let* ((ang (f64/ (f64* 6.2831853071795864769 (f64 i)) 256.0))
-             (h (f64* 0.5 (f64- 1.0 (mp/cos ang))))
-             (c
-               (cond
-                 ((f64< h 0.0) 0.0)
-                 ((f64> h 1.0) 1.0)
-                 (t h))))
-        (shimmer-hann-vals (fx+ i 1) (cons (ev/VF (fe/f32-round c)) acc)))))
-
   ;; Emit one Schroeder allpass stage (`|c| = 0.5`): `y = buf[rd] - 0.5*x; buf[wr] = x + 0.5*y`.
   (def- schroeder-ap ((after (list ir/Stmt)) (fused bool) (buf str) (bits i64) (delay i64) (in-var str)
                            (out-var str) (pfx str)) -> (list ir/Stmt)
@@ -341,4 +327,4 @@
                    (out 0 (safe (ma fused "mix" "wetL" (* "om_mix" "xL"))))
                    (out 1 (safe (ma fused "mix" "wetR" (* "om_mix" "xR")))))))
       (frame-program "adsp_shimmer_delay" "shim" 0 2 48000 16 fused 1048576 ps nil regs body
-                     (list (sc/make-constinit "sh_hann" (shimmer-hann-vals 0 nil)))))))
+                     (list (sc/make-constinit "sh_hann" (hann-values 256 nil)))))))

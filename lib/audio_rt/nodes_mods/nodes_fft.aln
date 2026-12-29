@@ -8,7 +8,7 @@
 ;;; The node modules also share its assembly of their block and frame Programs.
 (module audio_rt.nodes_fft
   (export
-    fft-size-log2 fft-perm-values fft-twiddle-values fft-qcos-values
+    fft-size-log2 fft-perm-values fft-twiddle-values fft-qcos-values hann-values
     fft-const-regions fft-const-inits
     fft-compact-const-regions fft-compact-const-inits fft-compact-state-regions
     emit-qcos-cs-store emit-unpack-fft-qcos
@@ -20,7 +20,7 @@
     fft-test-program)
 
   (import audio_rt.ir :as ir)
-  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x i-x stmts onto b-when let-f let-v let-i let-m set-i
+  (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x i-x stmts onto b-when b-if let-f let-v let-i let-m set-i
     st-f st-v st-i out for loop-exit stmt splice))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
@@ -64,21 +64,31 @@
     (let ((k (fft-size-log2 n)))
       (if (fx= k 0) nil (perm-vals-loop (fx- n 1) k nil))))
 
-  ;; Append all 6 twiddle vectors `(c1, s1, c2, s2, c3, s3)` for a radix-4 stage of quarter-stride `q`.
-  (def- tw-stage-vals ((q i64) (acc (list ev/Val))) -> (list ev/Val)
-    (let* ((base (f64/ (two-pi) (f64 (fx* 4 q))))
-           (a1 (fc/tw-vec-loop 0 q base nil acc))
-           (a2 (fc/tw-vec-loop 0 q base t a1))
-           (a3 (fc/tw-vec-loop 0 q (f64* 2.0 base) nil a2))
-           (a4 (fc/tw-vec-loop 0 q (f64* 2.0 base) t a3))
-           (a5 (fc/tw-vec-loop 0 q (f64* 3.0 base) nil a4)))
-      (fc/tw-vec-loop 0 q (f64* 3.0 base) t a5)))
+  ;; Fill `v[m] = cos(2 * pi * m / n)` in f32 for `n = 4 * q` from the angles `m = k .. 0` of the first quadrant, sharing
+  ;; one value per magnitude and sign. `v[3 * q]` is exactly 0, since it only serves as `sin(0)`.
+  (def- cos-circle ((v (!vec ev/Val)) (k i64) (q i64) (step f64)) -> (vec ev/Val)
+    (if (fx< k 0)
+      (vec-set v (fx* 3 q) (ev/VF 0.0))
+      (let* ((c (fe/f32-round (mp/cos (f64* (f64 k) step)))) (pos (ev/VF c)) (neg (ev/VF (f64- 0.0 c))) (h (fx* 2 q))
+             ((v1 (!vec ev/Val)) (vec-set (vec-set v (fx- h k) neg) (fx+ h k) neg))
+             ((v2 (!vec ev/Val)) (vec-set v1 (fxand (fx- 0 k) (fx- (fx* 4 q) 1)) pos)))
+        (cos-circle (vec-set v2 k pos) (fx- k 1) q step))))
 
-  ;; Build flat twiddle table for all radix-4 stages with `q >= 4` and `4*q <= n`.
-  (def- tw-all-loop ((q i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx> (fx* 4 q) n)
-      (reverse acc)
-      (tw-all-loop (fx* 4 q) n (tw-stage-vals q acc))))
+  ;; Prepend `circ[(off + i * step) mod n]` for `i = 0 .. j` to `acc`.
+  (def- tw-lane ((circ (vec ev/Val)) (off i64) (step i64) (j i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx< j 0) acc
+      (tw-lane circ off step (fx- j 1)
+               (cons (vec-ref circ (fxand (fx+ off (fx* j step)) (fx- (len circ) 1))) acc))))
+
+  ;; Prepend `q` cosines, then `q` sines (`sin` trails `cos` by a quarter circle), of the angles `i * step`.
+  (def- tw-pair ((circ (vec ev/Val)) (step i64) (q i64) (acc (list ev/Val))) -> (list ev/Val)
+    (tw-lane circ 0 step (fx- q 1) (tw-lane circ (fx* 3 (fxshr (len circ) 2)) step (fx- q 1) acc)))
+
+  ;; Prepend the vectors `(c1, s1, c2, s2, c3, s3)` of every radix-4 stage of quarter-stride `4 <= q' <= q` to `acc`.
+  (def- tw-stages ((circ (vec ev/Val)) (q i64) (step i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx< q 4) acc
+      (tw-stages circ (fxshr q 2) (fx* 4 step)
+                 (tw-pair circ step q (tw-pair circ (fx* 2 step) q (tw-pair circ (fx* 3 step) q acc))))))
 
   ;; First quarter-stride `q >= 4` for an N-point mixed-radix FFT (`4` for even log2, `8` for odd log2).
   (def- first-simd-q ((n i64)) -> i64
@@ -88,17 +98,20 @@
   (def fft-twiddle-values ((n i64)) -> (list ev/Val)
     (if (fx= (fft-size-log2 n) 0)
       nil
-      (let ((vs (tw-all-loop (first-simd-q n) n nil)))
-        (if (null vs) (list (ev/VF 1.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0)) vs))))
+      (let ((q (fxshr n 2)))
+        (tw-stages (cos-circle (vec-make n (ev/VF 0.0)) q q (f64/ (two-pi) (f64 n))) q 1 nil))))
 
   ;; Element count of `fft-twiddle-values`: `6 * (q0 + 4*q0 + .. + n/4) = 2 * (n - q0)`, or 0 if `n` is unsupported.
   (def- tw-len ((n i64)) -> i64 (if (fx= (fft-size-log2 n) 0) 0 (fx* 2 (fx- n (first-simd-q n)))))
 
   ;; `KConst` region declarations `(perm, tw)` with prefix `pfx` for an N-point mixed-radix FFT.
   (def fft-const-regions ((pfx str) (n i64)) -> (list ir/Region)
-    (let ((tw-n (tw-len n)))
-      (list (ir/make-region (cat pfx "_perm") (ir/EI32) n 16 (ir/KConst) "")
-            (ir/make-region (cat pfx "_tw") (ir/EF32) tw-n 16 (ir/KConst) ""))))
+    (table-regions pfx n (ir/KConst) ""))
+
+  ;; Regions `(perm, tw)` of kind `kd` owned by `owner`.
+  (def- table-regions ((pfx str) (n i64) (kd ir/RKind) (owner str)) -> (list ir/Region)
+    (list (ir/make-region (cat pfx "_perm") (ir/EI32) n 16 kd owner)
+          (ir/make-region (cat pfx "_tw") (ir/EF32) (tw-len n) 16 kd owner)))
 
   ;; `ConstInit` payloads `(perm, tw)` matching `fft-const-regions`.
   (def fft-const-inits ((pfx str) (n i64)) -> (list sc/ConstInit)
@@ -115,6 +128,19 @@
   (def fft-qcos-values ((n i64)) -> (list ev/Val)
     (if (fx= (fft-size-log2 n) 0) nil (let ((q (fxshr n 2))) (qcos-loop q q n nil))))
 
+  ;; Periodic Hann window of even length `n` in f32, or its square root when `sqrt-p`.
+  (def hann-values ((n i64) (sqrt-p bool)) -> (list ev/Val) (hann-loop 1 n sqrt-p nil))
+
+  ;; Window from its rising half: `acc` holds the values `i - 1 .. 1`, which are also the last ones of the window.
+  (def- hann-loop ((i i64) (n i64) (sqrt-p bool) (acc (list ev/Val))) -> (list ev/Val)
+    (let* ((w (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* (two-pi) (f64 i)) (f64 n))))))
+           (hs (cons (ev/VF (fe/f32-round (if sqrt-p (f64sqrt w) w))) acc)))
+      (if (fx>= (fx* 2 i) n) (cons (ev/VF 0.0) (rev-vals acc hs)) (hann-loop (fx+ i 1) n sqrt-p hs))))
+
+  ;; Prepend the reverse of `xs` to `acc`.
+  (def- rev-vals ((xs (list ev/Val)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) acc (rev-vals (cdr xs) (cons (car xs) acc))))
+
   ;; Compact `KConst` region (`<pfx>_qcos`, `n/4 + 1` floats) for an N-point mixed-radix FFT.
   (def fft-compact-const-regions ((pfx str) (n i64)) -> (list ir/Region)
     (list (ir/make-region (cat pfx "_qcos") (ir/EF32) (fx+ (fxshr n 2) 1) 16 (ir/KConst) "")))
@@ -125,9 +151,7 @@
 
   ;; Unpacked `KState` regions (`<pfx>_perm`, `<pfx>_tw`) populated once on frame 0 via `emit-unpack-fft-qcos`.
   (def fft-compact-state-regions ((pfx str) (n i64) (owner str)) -> (list ir/Region)
-    (let ((tw-n (tw-len n)))
-      (list (ir/make-region (cat pfx "_perm") (ir/EI32) n 16 (ir/KState) owner)
-            (ir/make-region (cat pfx "_tw") (ir/EF32) tw-n 16 (ir/KState) owner))))
+    (table-regions pfx n (ir/KState) owner))
 
   ;; Emit branchless quarter-wave `cos(2*pi*a/n)` and `sin(2*pi*a/n)` writes into `dst-rn[dst-c]` / `dst-rn[dst-s]`.
   (def emit-qcos-cs-store ((qcos-rn str) (dst-rn str) (dst-max i64) (n i64)
@@ -270,15 +294,16 @@
           (let-f "t3m" (* r2 (if inv (f-x (- "x3r" "x3m")) (f-x (neg (+ "x3r" "x3m"))))))
           (r4-finish f32 inv re-rn im-rn j0 j1 j2 j3)))))
 
-  ;; Emit one complex twiddle multiply (`t<k>r`, `t<k>m`) for a 4-wide `TF32x4` lane group.
-  (def- cmul-v4 ((after (list ir/Stmt)) (fused bool) (inv bool) (k str) (re-rn str) (im-rn str) (tw-rn str)
-                 (ix ir/IExpr) (c-ix ir/IExpr) (s-ix ir/IExpr)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4)) (xn (cat "x" k)) (xr (ir/XVar (cat xn "r"))) (xm (ir/XVar (cat xn "m")))
-           (c (ir/XVar (cat "c" k))) (s (ir/XVar (cat "s" k))))
+  ;; Load the input `(xr, xm)` at `ix` and its twiddle `(c, s)`, whose `q`-element vectors start at `tw-off`, for lane
+  ;; group `j4` and bind their complex product `(tr, tm)`.
+  (def- cmul-v4 ((after (list ir/Stmt)) (fused bool) (inv bool) (xr str) (xm str) (c str) (s str) (tr str) (tm str)
+                 (re-rn str) (im-rn str) (tw-rn str) (ix ir/IExpr) (tw-off i64) (q i64) (j4 ir/IExpr)) -> (list ir/Stmt)
+    (let* ((v4 (ir/TF32x4)) (vxr (ir/XVar xr)) (vxm (ir/XVar xm)) (vc (ir/XVar c)) (vs (ir/XVar s)))
       (onto after
-        (let-v (cat xn "r") (ld re-rn ix)) (let-v (cat xn "m") (ld im-rn ix)) (let-v (cat "c" k) (ld tw-rn c-ix))
-        (let-v (cat "s" k) (ld tw-rn s-ix)) (let-v (cat "t" k "r") (fc/fmac fused v4 inv xm s (v-x (* xr c))))
-        (let-v (cat "t" k "m") (fc/fmac fused v4 (not inv) xr s (v-x (* xm c)))))))
+        (let-v xr (ld re-rn ix)) (let-v xm (ld im-rn ix)) (let-v c (ld tw-rn (+ (ir/IConst tw-off) j4)))
+        (let-v s (ld tw-rn (+ (ir/IConst (fx+ tw-off q)) j4)))
+        (let-v tr (fc/fmac fused v4 inv vxm vs (v-x (* vxr vc))))
+        (let-v tm (fc/fmac fused v4 (not inv) vxr vs (v-x (* vxm vc)))))))
 
   ;; Emit all SIMD128 `TF32x4` radix-4 stages of quarter-stride `q >= 4` in order, reading twiddles from `tw-off`.
   (def- simd-stages ((n i64) (q i64) (tw-off i64) (inv bool) (fused bool) (re-rn str) (im-rn str) (tw-rn str))
@@ -287,15 +312,14 @@
       nil
       (let* ((m (fx* 4 q)) (j4 (ix-x (* 4 "jv"))) (i0 (ix-x (+ (* m "g") j4)))
              (i1 (ix-x (+ i0 (ir/IConst q)))) (i2 (ix-x (+ i0 (ir/IConst (fx* 2 q)))))
-             (i3 (ix-x (+ i0 (ir/IConst (fx* 3 q)))))
-             (tw (lambda ((h i64)) -> ir/IExpr (ix-x (+ (ir/IConst (fx+ tw-off (fx* h q))) j4)))))
+             (i3 (ix-x (+ i0 (ir/IConst (fx* 3 q))))))
         (onto (simd-stages n m (fx+ tw-off (fx* 6 q)) inv fused re-rn im-rn tw-rn)
           (for "g" (fx/ n m)
             (for "jv" (fxshr q 2)
               (let-v "t0r" (ld re-rn i0)) (let-v "t0m" (ld im-rn i0))
-              (cmul-v4 fused inv "1" re-rn im-rn tw-rn i1 (tw 0) (tw 1))
-              (cmul-v4 fused inv "2" re-rn im-rn tw-rn i2 (tw 2) (tw 3))
-              (cmul-v4 fused inv "3" re-rn im-rn tw-rn i3 (tw 4) (tw 5))
+              (cmul-v4 fused inv "x1r" "x1m" "c1" "s1" "t1r" "t1m" re-rn im-rn tw-rn i1 tw-off q j4)
+              (cmul-v4 fused inv "x2r" "x2m" "c2" "s2" "t2r" "t2m" re-rn im-rn tw-rn i2 (fx+ tw-off (fx* 2 q)) q j4)
+              (cmul-v4 fused inv "x3r" "x3m" "c3" "s3" "t3r" "t3m" re-rn im-rn tw-rn i3 (fx+ tw-off (fx* 4 q)) q j4)
               (r4-finish (ir/TF32x4) inv re-rn im-rn i0 i1 i2 i3)))))))
 
   ;; Fused bit-reversal gather + `q = 1` radix-2 stage + `q = 2` radix-4 stage for odd `log2(n)` real finite inputs
@@ -315,20 +339,17 @@
     (let* ((k (fft-size-log2 n)) (i0 (ix-x (* 4 "g"))) (i1 (ix-x (+ i0 1))) (i2 (ix-x (+ i0 2)))
            (i3 (ix-x (+ i0 3))) (p0 (ix-x (mask k "p0"))) (p1 (ix-x (mask k "p1"))) (p2 (ix-x (mask k "p2")))
            (p3 (ix-x (mask k "p3"))) (a3 (ir/XVar "a3")) (a3n (f-x (neg "a3"))))
-      (if (fx= (len src-im) 0)
-        (stmts
-          (for "g" (fxshr n 2)
-            (let-i "p0" (ld perm-rn i0)) (let-i "p1" (ld perm-rn i1)) (let-i "p2" (ld perm-rn i2))
-            (let-i "p3" (ld perm-rn i3)) (let-f "r0" (ld src-re p0)) (let-f "r1" (ld src-re p1))
-            (let-f "r2" (ld src-re p2)) (let-f "r3" (ld src-re p3)) (let-f "a0" (+ "r0" "r2"))
-            (let-f "a1" (- "r0" "r2")) (let-f "a2" (+ "r1" "r3")) (let-f "a3" (- "r1" "r3"))
-            (st-f re-rn i0 (+ "a0" "a2")) (st-f im-rn i0 0.0) (st-f re-rn i2 (- "a0" "a2")) (st-f im-rn i2 0.0)
-            (st-f re-rn i1 "a1") (st-f im-rn i1 (if inv a3 a3n)) (st-f re-rn i3 "a1") (st-f im-rn i3 (if inv a3n a3))))
-        (stmts
-          (for "g" (fxshr n 2)
-            (let-i "p0" (ld perm-rn i0)) (let-i "p1" (ld perm-rn i1)) (let-i "p2" (ld perm-rn i2))
-            (let-i "p3" (ld perm-rn i3)) (ld-t4 src-re src-im p0 p1 p2 p3)
-            (r4-finish (ir/TF32) inv re-rn im-rn i0 i1 i2 i3))))))
+      (stmts
+        (for "g" (fxshr n 2)
+          (let-i "p0" (ld perm-rn i0)) (let-i "p1" (ld perm-rn i1)) (let-i "p2" (ld perm-rn i2))
+          (let-i "p3" (ld perm-rn i3))
+          (b-if (fx= (len src-im) 0)
+            ((let-f "r0" (ld src-re p0)) (let-f "r1" (ld src-re p1)) (let-f "r2" (ld src-re p2))
+             (let-f "r3" (ld src-re p3)) (let-f "a0" (+ "r0" "r2")) (let-f "a1" (- "r0" "r2"))
+             (let-f "a2" (+ "r1" "r3")) (let-f "a3" (- "r1" "r3")) (st-f re-rn i0 (+ "a0" "a2")) (st-f im-rn i0 0.0)
+             (st-f re-rn i2 (- "a0" "a2")) (st-f im-rn i2 0.0) (st-f re-rn i1 "a1") (st-f im-rn i1 (if inv a3 a3n))
+             (st-f re-rn i3 "a1") (st-f im-rn i3 (if inv a3n a3)))
+            ((ld-t4 src-re src-im p0 p1 p2 p3) (r4-finish (ir/TF32) inv re-rn im-rn i0 i1 i2 i3)))))))
 
   ;; Emit all SIMD128 `q >= 4` radix-4 stages (for use after `emit-fft-perm-r4-q1`).
   (def emit-fft-simd-stages ((n i64) (inv bool) (fused bool) (re-rn str) (im-rn str) (tw-rn str)) -> (list ir/Stmt)
