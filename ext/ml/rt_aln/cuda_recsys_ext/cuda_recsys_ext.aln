@@ -107,7 +107,7 @@
   ;; yields tag 0, and so does the operator kill switch.
   (def colred-kernel-tag ((name str) (nparams i64) (bx i64) (by i64) (bz i64)
                           (naliases i64) (digest str) (enabled bool)) -> i64
-    (if (or (not enabled) (fx> naliases 0) (fx> by 1) (fx> bz 1))
+    (if (or (not enabled) (not (fx= naliases 0)) (not (fx= by 1)) (not (fx= bz 1)))
       0
       (colred-tag-in (colred-trusted) name nparams bx digest)))
 
@@ -123,13 +123,19 @@
 
   ;; True when a generated-kernel launch provably computes exactly this
   ;; column sum over valid, distinct buffers, with a grid covering every
-  ;; output. Short axes stay on the generated kernel, which finishes in a
-  ;; few dependent loads per thread.
+  ;; output. A row narrower than 32 with an axis shorter than 64 stays on
+  ;; the generated kernel, which finishes in a few dependent loads per
+  ;; thread. The warp and block kernels store nothing for an axis below 32
+  ;; and 128, so such an axis isn't rerouted either. The element total must
+  ;; fit a signed 64-bit word, which covers the smaller products too once
+  ;; every dimension here is positive.
   (def colred-route-p ((tag i64) (outer int) (alen int) (inner int)
                        (gx int) (gy int) (gz int) (bx int)
                        (in-ptr int) (out-ptr int)) -> bool
     (let ((fam (fxand tag 3)))
       (and (fx> tag 0) (c/in-range outer 1 65535) (>= alen 8) (>= inner 2)
+           (not (and (< inner 32) (< alen 64)))
+           (<= (* outer (* alen inner)) (c/i64-max))
            (= gy 1) (= gz 1) (>= gx 1) (>= bx 1)
            (>= (if (fx= fam 1) (* gx bx) gx) (* outer inner))
            (not (and (fx= fam 2) (< alen 32)))
