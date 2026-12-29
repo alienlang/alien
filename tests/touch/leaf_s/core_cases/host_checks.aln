@@ -1,6 +1,7 @@
 ;;; Native Alien callers, checked C boundaries, and per-profile core object audits.
 (module core_cases.host_checks
   (import sh :as sh)
+  (import abi_objs :as abi)
   (import valgrind_support :as vgs)
   (import str :as s)
   (import leaf_obj_audit :as oa)
@@ -28,10 +29,10 @@
                                  "--out-obj" (cat wd "/core_unit.o")))
            (cases (build-output (list alien "--alien-s" "--target" htgt "-Os" "--verify-ir" "--file"
                                       (cat root "/tests/touch/leaf_s/codec_cases.als")) "--out-obj" (cat wd "/codec_cases.o")))
-           (srcs (join-paths root (list "tests/touch/touch_test_abi.c"
-                                        "ext/touch/core/am_runtime.c")))
-           (args (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" root "/ext/touch/core"))
-                         srcs objects (list driver cases "-pthread")))
+           (bridge (abi/objects nil htgt wd))
+           (args (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" root "/ext/touch/core")
+                               (cat root "/ext/touch/core/am_runtime.c"))
+                         bridge objects (list driver cases "-pthread")))
            (bin (build-output (cons cc args) "-o" (cat wd "/core_unit")))
            (out (need-run (list bin)))
            (flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))

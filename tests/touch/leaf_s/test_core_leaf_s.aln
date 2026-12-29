@@ -3,6 +3,7 @@
 ;;; The checks live by topic in tests/touch/leaf_s/core_cases/, except the PulseFeed AOT oracle below.
 
 (import sh :as sh)
+(import abi_objs :as abi)
 (import str :as s)
 (import leaf_obj_audit :as oa)
 (import core_cases.object_audit :only (audit-aux check-a64-disasm))
@@ -18,8 +19,8 @@
     (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
 
 ;; Verify real PulseFeed + the Pure-Alien native-codegen oracle in an AOT-only release ELF
-;; retains 0 reload/dev leaf symbols. The C bridge goes in with the same release flags.
-(def- check-pulsefeed-aot-oracle ((cc str) (nm str) (root str) (wd str) (leaves (list str))) -> i64 (!io !exec)
+;; retains 0 reload/dev leaf symbols. The test ABI selects the same release and AOT modes.
+(def- check-pulsefeed-aot-oracle ((cc str) (nm str) (root str) (wd str) (leaves (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let* ((inc-core (sh/path-join root "ext/touch/core"))
          (app-c (sh/path-join wd "pulse_feed_aot.c"))
          (bin (sh/path-join wd "pulse_feed_oracle_rel"))
@@ -33,13 +34,12 @@
                                     "--file" (sh/path-join root "tests/touch/c11/test_native_codegen_oracle.aln")
                                     "--out-obj" oracle-o) "")
                  r-em))
-         (srcs (join-paths root (list "tests/touch/touch_test_abi.c"
-                                      "ext/touch/core/am_runtime.c")))
          (r-cc (if (fx= (at r-or 0) 0)
                  (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffunction-sections" "-fdata-sections"
                                             "-Wl,--gc-sections" "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
-                                            "-DAM_ORACLE_MODE_AOT" (cat "-I" inc-core) app-c oracle-o)
-                                      srcs leaves (list "-pthread" "-o" bin)) "")
+                                            (cat "-I" inc-core) app-c oracle-o (cat root "/ext/touch/core/am_runtime.c"))
+                                      (abi/objects (list "release" "aot-only" "oracle-aot") (host-target) wd)
+                                      leaves (list "-pthread" "-o" bin)) "")
                  r-or))
          (r-nm (if (fx= (at r-cc 0) 0) (sh/exec-cmd (list nm "--defined-only" bin) "") r-cc))
          (syms (at r-nm 1)))

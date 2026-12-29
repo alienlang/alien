@@ -1,0 +1,419 @@
+#!/usr/bin/env alien-run
+;;; Build the test ABI, not the engine. Each link owns its artifacts and cleanup.
+(module abi_objs
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as json)
+  (import touch.layout_build :as layout)
+  (import touch.proto_ids :as pid)
+  (export objects objects-opt sha256-objects host-target phase0-object anim-source cli-main)
+
+  ;; The caller supplies the existing parent; mktemp atomically allocates a private child.
+  (def- private-dir ((parent str)) -> str (!exec !fs-ro)
+    (if (not (sh/dir-p parent)) (error (cat "Touch test ABI parent does not exist: " parent)) nil)
+    (let* ((r (sh/exec-cmd (list "mktemp" "-d" "--" (sh/path-join parent "touch-abi.XXXXXXXX")) ""))
+           (out (at r 1)))
+      (if (and (= (at r 0) 0) (> (len out) 1)) (sub out 0 (- (len out) 1))
+        (error (cat "Touch test ABI mktemp: " (at r 2))))))
+
+  ;; Use the same native target as the caller's C compiler on the supported hosts.
+  (def host-target () -> str !exec
+    (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+          (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
+      (cond ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+            ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+            ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+            (t (error (cat "unsupported Touch test ABI host: " os "/" arch))))))
+
+  ;; A compiler failure removes only the builder's private child, never a caller's fault directory.
+  (def- checked ((args (list str)) (obj str)) -> str !exec
+    (let ((r (sh/exec-cmd args "")) (dir (sh/dirname obj)))
+      (if (= (at r 0) 0) obj
+        (progn
+          (if (s/starts-with (sh/basename dir) "touch-abi.") (sh/exec-cmd (list "rm" "-rf" "--" dir) "") nil)
+          (error (cat "Touch test ABI " obj ":\n" (at r 1) (at r 2)))))))
+
+  ;; Keep each leaf's required opt-ins explicit. Address imports cannot use --verify-ir.
+  (def- compile-leaf ((target str) (opt str) (file str) (flags (list str)) (obj str)) -> str !exec
+    (checked (append (list "build/alien" "--target" target opt) flags (list "--file" file "--out-obj" obj)) obj))
+
+  ;; Only composed or mode-dependent sources need to pass through the scratch directory.
+  (def- emit ((target str) (opt str) (dir str) (stem str) (src str) (flags (list str))) -> str (!exec !fs)
+    (let ((base (sh/path-join dir stem)))
+      (write-file (cat base ".als") src)
+      (compile-leaf target opt (cat base ".als") flags (cat base ".o"))))
+
+  ;; Report the path when an adapter source file is missing.
+  (def- source ((name str)) -> str !fs-ro
+    (let ((path (cat "tests/touch/abi_s/" name ".als")))
+      (if (sh/file-p path) (cat (read-file path) "\n") (error (cat "missing Touch test ABI source: " path)))))
+
+  ;; Allow exactly C identifiers in mode operands before inserting them into an Alien-S string.
+  (def- ident? ((symbol str) (i i64)) -> bool
+    (if (= i (len symbol)) (> i 0)
+      (let ((ch (sub symbol i (+ i 1))))
+        (and (or (>= (string-find "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_" ch 0) 0)
+                 (and (> i 0) (>= (string-find "0123456789" ch 0) 0)))
+             (ident? symbol (+ i 1))))))
+
+  ;; Extract ordered symbol operands, rejecting malformed and unrecognized modes eagerly.
+  (def- params ((modes (list str)) (prefix str)) -> (list str)
+    (cond ((null modes) nil)
+          ((s/starts-with (car modes) prefix)
+           (let ((name (sub (car modes) (len prefix) (len (car modes)))))
+             (if (ident? name 0) (cons name (params (cdr modes) prefix))
+               (error (cat "invalid Touch test ABI symbol: " (car modes))))))
+          (t (params (cdr modes) prefix))))
+
+  ;; A misspelled flag must not silently select the development default.
+  (def- validate-modes ((modes (list str))) -> bool
+    (cond ((null modes) t)
+          ((or (member (car modes) '("release" "aot-only" "wasm-aot-only" "ios" "pthread" "posix" "anim"
+                                   "only-anim" "phase0" "counter-aot" "oracle-aot" "oracle-ambc" "vtables"))
+               (s/starts-with (car modes) "vtable:") (s/starts-with (car modes) "counter-vtable:"))
+           (validate-modes (cdr modes)))
+          (t (error (cat "unknown Touch test ABI mode: " (car modes))))))
+
+  ;; Empty modes deliberately select hosted development. Exclusive profiles may not drop requested work.
+  (def- validate-choices ((modes (list str)) (tail (list str))) -> bool
+    (if (null tail) t
+      (let ((mode (car tail)))
+        (if (member mode (cdr tail)) (error (cat "duplicate Touch test ABI mode: " mode)) nil)
+        (if (and (member "only-anim" modes) (not (member mode '("only-anim" "anim"))))
+          (error (cat "only-anim cannot build mode: " mode)) nil)
+        (if (and (member "phase0" modes) (not (member mode '("phase0" "release" "aot-only" "wasm-aot-only" "posix" "anim"))))
+          (error (cat "phase0 cannot build mode: " mode)) nil)
+        (if (and (member "only-anim" modes) (not (member "anim" modes))) (error "only-anim requires anim") nil)
+        (validate-choices modes (cdr tail)))))
+
+  ;; The C build word reports independent release and VM exclusions.
+  (def- build-mask ((modes (list str))) -> i64
+    (+ (if (member "release" modes) 1 0)
+       (if (or (member "aot-only" modes) (member "wasm-aot-only" modes)) 2 0)))
+
+  ;; Emit an integer leaf for a build flag or an operating-system constant.
+  (def- int-leaf ((name str) (n i64) (private bool)) -> str
+    (cat (if private "(def- " "(def ") name " () -> i32 (return " (str n) "))\n"))
+
+  ;; Normalize aliases before selecting Linux or Apple layout constants.
+  (def- canonical-target ((target str)) -> str
+    (cond ((equal target "x86_64-linux") "x86-64-linux")
+          ((member target '("arm64" "aarch64" "arm64-linux")) "aarch64-linux")
+          ((member target '("arm64-macos" "arm64-apple-macos" "arm64-apple-darwin" "arm64-darwin" "macos-arm64")) "aarch64-apple-darwin")
+          ((member target '("arm64-ios" "arm64-apple-ios")) "aarch64-apple-ios")
+          ((member target '("arm64-ios-sim" "arm64-apple-ios-sim")) "aarch64-apple-ios-sim")
+          (t target)))
+
+  ;; Apple's LP64 stat ABI differs from both Linux LP64 layouts.
+  (def- apple? ((target str)) -> bool
+    (member target '("aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim")))
+
+  (def- libc-target? ((target str)) -> bool
+    (or (apple? target) (equal target "x86-64-linux") (equal target "aarch64-linux")))
+
+  ;; Freeze only the libc fields used by the old bridge. fstat owns the rest of its scratch record.
+  (def- files-source ((target str)) -> str !fs-ro
+    (let* ((apple (apple? target))
+           (mode (cond (apple 4) ((s/starts-with target "x86-64-") 24) (t 16))))
+      (cat (int-leaf "open-flags" (if apple 16777220 526336) t)
+           (int-leaf "mode-offset" mode t)
+           (int-leaf "size-offset" (if apple 96 48) t)
+           "(extern-c errno-slot () -> (ptr i32) \"" (if apple "__error" "__errno_location") "\")\n"
+           (source "core_files"))))
+
+  ;; These developer rows exist even on a native VM-free build, unless it is release.
+  (def- dev-names () -> (list str)
+    '("am_reload_auth_init" "am_reload_challenge" "am_reload_verify_request" "am_reload_check_prebody"
+      "am_reload_host_mac" "am_app_hot_reload_authenticated"))
+
+  ;; Locate a required source-section marker or fail with its name.
+  (def- marker ((src str) (text str)) -> i64
+    (let ((i (string-find src text 0)))
+      (if (< i 0) (error (cat "missing Touch test ABI source marker: " text)) i)))
+
+  ;; Do not import VM entry points that were excluded from the iOS adapter.
+  (def- ios-mode-source ((modes (list str))) -> str !fs-ro
+    (cond ((or (not (member "ios" modes)) (member "aot-only" modes) (member "wasm-aot-only" modes)) "")
+          (t (let ((src (source "ios_dev")))
+               (cat (s/replace-all
+                      (if (member "release" modes)
+                        (cat (sub src 0 (marker src ";;; Development-only rows begin here."))
+                             "(def am_t_ios_mode_fn ((name (ptr u8))) -> i64 (return (call-leaf vm_fn name)))\n") src)
+                      "(def am_t_ios_mode_fn " "(def- am_t_ios_mode_fn "))))))
+
+  ;; True C symbol addresses are observable, including when a name is absent.
+  (def- name-decls ((names (list str)) (i i64)) -> str
+    (if (null names) ""
+      (let ((id (str i)))
+        (cat "(extern-data fn" id " \"" (car names) "\")\n"
+             "(const-cstr name" id " \"" (car names) "\")\n"
+             (name-decls (cdr names) (+ i 1))))))
+
+  ;; Generate comparisons in the same order as the C resolver.
+  (def- name-rows ((names (list str)) (i i64)) -> str
+    (if (null names) ""
+      (let ((id (str i)))
+        (cat "  (if (= (same-name name name" id ") 0) (return (extern-addr fn" id ")))\n"
+             (name-rows (cdr names) (+ i 1))))))
+
+  ;; A nonempty iOS table is private to the combined address resolver.
+  (def- lookup-source ((modes (list str))) -> str !fs-ro
+    (let ((names (if (member "release" modes) nil (dev-names))) (ios (ios-mode-source modes)))
+      (cat (source "core_lookup") (name-decls names 0) ios
+           "(def- mode-fn ((name (ptr u8))) -> i64\n" (name-rows names 0)
+           (if (equal ios "") "  (return 0))\n" "  (return (call-leaf am_t_ios_mode_fn name)))\n"))))
+
+  ;; A symbol can occur in several selectors but needs exactly one external declaration.
+  (def- vtable-id ((symbol str) (all (list str)) (i i64)) -> i64
+    (cond ((null all) (error (cat "missing vtable declaration: " symbol)))
+          ((equal symbol (car all)) i)
+          (t (vtable-id symbol (cdr all) (+ i 1)))))
+
+  ;; Declare each nonempty symbol at its first occurrence, preserving stable indices.
+  (def- vtable-decls ((tail (list str)) (all (list str)) (i i64)) -> str
+    (if (null tail) ""
+      (cat (if (and (not (equal (car tail) "")) (= (vtable-id (car tail) all 0) i))
+             (cat "(extern-data vtable" (str i) " \"" (car tail) "\")\n") "")
+           (vtable-decls (cdr tail) all (+ i 1)))))
+
+  ;; A null counter or oracle getter selects bytecode. Native mode returns the engine's data object.
+  (def- getter ((name str) (symbol str) (all (list str))) -> str
+    (cat "(def " name " () -> c-ptr (return "
+         (if (equal symbol "") "0" (cat "(extern-addr vtable" (str (vtable-id symbol all 0)) ")")) "))\n"))
+
+  ;; An index names a generated AOT vtable; a negative or out-of-range index returns null.
+  (def- vtable-entries ((names (list str)) (all (list str)) (i i64)) -> str
+    (if (null names) ""
+      (cat "  (if (= idx " (str i) ") (return (extern-addr vtable" (str (vtable-id (car names) all 0)) ")))\n"
+           (vtable-entries (cdr names) all (+ i 1)))))
+
+  ;; Generated AOT modules export their vtables with a common suffix.
+  (def- vtable-symbols ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat (car names) "_vtable") (vtable-symbols (cdr names)))))
+
+  ;; Each list belongs to one link; never hard-code any caller's generated app names.
+  (def- vtables-source ((modes (list str))) -> str
+    (let* ((names (params modes "vtable:")) (counter (params modes "counter-vtable:"))
+           (indexed (member "vtables" modes)) (aot (member "counter-aot" modes)))
+      (if (or (and indexed (null names)) (and names (not indexed)))
+        (error "Touch test ABI vtables requires vtables and at least one vtable:<module>") nil)
+      (if (or (> (len counter) 1) (and counter (not aot)))
+        (error "Touch test ABI counter-vtable:<symbol> requires counter-aot and exactly one override") nil)
+      (if (and (member "oracle-aot" modes) (member "oracle-ambc" modes))
+        (error "Touch test ABI oracle-aot and oracle-ambc are exclusive") nil)
+      (let* ((c (if aot (if counter (car counter) "counter_vtable") ""))
+             (o (if (member "oracle-aot" modes) "app_vtable" ""))
+             (vs (vtable-symbols names))
+             (all (cons c (cons o vs))))
+        (cat (vtable-decls all all 0) (getter "am_t_counter_vtable" c all) (getter "am_t_oracle_vtable" o all)
+             (if indexed (cat "(def am_t_vtable ((idx i32)) -> c-ptr\n" (vtable-entries vs all 0) "  (return 0))\n") "")))))
+
+  ;; Make the joined-worker entry points private before composing the source.
+  (def- thread-source ((layouts str)) -> str !fs-ro
+    (cat layouts "\n" (s/replace-all (s/replace-all (source "thread") "(def am_t_thread " "(def- am_t_thread ")
+                                    "(def am_t_thr_entry " "(def- am_t_thr_entry ")))
+
+  ;; Retain iOS validation in all iOS builds but the two worker probes only when requested.
+  (def- ios-source ((layouts str) (threaded bool)) -> str !fs-ro
+    (let* ((src (source "ios"))
+           (decls (marker src "(extern-c c_strlen")) (lookup (marker src ";; Core implementations can delegate"))
+           (worker (marker src ";; The callback's record is borrowed"))
+           (validation (marker src ";; Reproduce the header adapter")))
+      (cat layouts "\n" (if threaded (sub src 0 (marker src "(extern-c mode_fn")) "")
+           (sub src decls lookup) (if threaded (sub src worker validation) "") (sub src validation (len src)))))
+
+  ;; Core values share the engine's layouts; these other leaves need no runtime headers.
+  (def- hosted ((modes (list str)) (target str) (opt str) (dir str)) -> (list str) (!exec !fs !fs-ro)
+    (let* ((vtables (vtables-source modes))
+           (layouts (read-file "ext/touch/core/am_layouts.als"))
+           (ffi '("--allow-extern-c" "--verify-ir"))
+           (threaded (if (member "pthread" modes) t nil)))
+      (append
+        (list (emit target opt dir "core_codec" (source "core_codec") ffi)
+              (sha256 target opt dir)
+              (emit target opt dir "core_values" (cat layouts "\n" (source "core_values")) ffi)
+              (emit target opt dir "core_files" (cat (int-leaf "am_t_build" (build-mask modes) nil) (files-source target)) ffi)
+              (emit target opt dir "core_slots" (source "core_slots") '("--allow-static-mut"))
+              (emit target opt dir "core_addresses" (cat (source "core_slabs") (lookup-source modes) vtables) '("--allow-extern-c")))
+        (if threaded (list (emit target opt dir "thread" (thread-source layouts) ffi)) nil)
+        (if (member "ios" modes) (list (emit target opt dir "ios" (ios-source layouts threaded) ffi)) nil))))
+
+  ;; The original Phase 0 lookup also returned these ten profile helpers. Project their finite domains from proto_ids.
+  (def- profile-names () -> (list str)
+    '("am_profile_valid" "am_profile_view_count" "am_profile_view_admitted" "am_profile_prop_i32_admitted"
+      "am_profile_prop_str_admitted" "am_profile_event_admitted" "am_profile_event_bindable"
+      "am_profile_effect_admitted" "am_profile_cap_mask" "am_prop_i32_default"))
+
+  (def- num-rows ((n i64) (i i64) (f (fn (i64) i64))) -> str
+    (if (= i n) "" (cat (str (f i)) " " (num-rows n (+ i 1) f))))
+
+  (def- bit-mask ((n i64) (i i64) (bit i64) (f (fn (i64) bool))) -> i64
+    (if (= i n) 0 (+ (if (f i) bit 0) (bit-mask n (+ i 1) (* bit 2) f))))
+
+  (def- profile-table ((name str) (ty str) (n i64) (f (fn (i64) i64))) -> str
+    (cat "(static-data " name " (array " ty " " (str n) ") (" (num-rows n 0 f) ") :ro)\n"))
+
+  (def- profile-mask-table ((name str) (ty str) (n i64) (f (fn (i64 i64) bool))) -> str
+    (profile-table name ty 3 (lambda ((p i64)) -> i64
+      (bit-mask n 0 1 (lambda ((i i64)) -> bool (f p i))))))
+
+  (def- phase-profile () -> str !fs-ro
+    (cat (source "core_phase0_profile")
+         (profile-table "phase0-view-count" "u32" 3 pid/am-profile-view-count)
+         (profile-mask-table "phase0-prop-i32" "u64" 33 pid/am-profile-prop-i32-p)
+         (profile-mask-table "phase0-prop-str" "u64" 10
+           (lambda ((p i64) (i i64)) -> bool (pid/am-profile-prop-str-p p (+ 100 i))))
+         (profile-mask-table "phase0-events" "u32" 32 pid/am-profile-event-admitted-p)
+         (profile-mask-table "phase0-effects" "u32" 32 pid/am-profile-effect-admitted-p)
+         (profile-table "phase0-bindable" "u32" 39 (lambda ((i i64)) -> i64
+           (bit-mask 32 0 1 (lambda ((event i64)) -> bool (pid/am-profile-event-bindable-p (/ i 13) (mod i 13) event)))))
+         (profile-table "phase0-caps" "u32" 3 pid/am-profile-cap-mask)
+         (profile-table "phase0-defaults" "u32" 33 pid/am-prop-i32-default)))
+
+  ;; These are inline in C. Keep their implementations private and return their real addresses by name.
+  (def- phase-address-names () -> (list str)
+    '("am_i_mob_in_range" "am_mob_add" "am_mob_sub" "am_mob_mul" "am_mob_div_trunc" "am_mob_mod_trunc"
+      "am_mob_shl" "am_mob_shr_arith" "am_mob_shr_log" "am_val_from_i59" "am_val_to_i59" "am_val_is_fixnum"
+      "am_val_is_bool" "am_val_truthy" "am_wr_u32" "am_rd_u32" "am_wr_i64" "am_rd_i64" "am_arena_init"
+      "am_arena_alloc_raw" "am_arena_alloc_obj" "am_arena_alloc_obj_uninit" "am_prop_i32_valid"))
+
+  (def- privatize ((names (list str)) (src str)) -> str
+    (if (null names) src
+      (privatize (cdr names) (s/replace-all src (cat "(def " (car names) " ") (cat "(def- " (car names) " ")))))
+
+  (def- leaf-addrs ((names (list str))) -> str
+    (if (null names) "" (cat "(leaf-addr " (car names) ") " (leaf-addrs (cdr names)))))
+
+  (def- phase-name-bytes ((names (list str))) -> str
+    (if (null names) ""
+      (let ((name (car names)))
+        (cat (num-rows (len name) 0 (lambda ((i i64)) -> i64 (at name i))) "0 " (phase-name-bytes (cdr names))))))
+
+  (def- phase-name-offsets ((names (list str)) (i i64)) -> str
+    (if (null names) "" (cat (str i) " " (phase-name-offsets (cdr names) (+ i 1 (len (car names)))))))
+
+  (def- byte-count ((names (list str))) -> i64
+    (if (null names) 0 (+ 1 (len (car names)) (byte-count (cdr names)))))
+
+  ;; static-data provides verified relocations for function pointers on both ELF and Mach-O.
+  (def- phase-name-source ((names (list str))) -> str !fs-ro
+    (let* ((n (len names)) (bytes (byte-count names)))
+      (cat (int-leaf "phase0-name-count" n t) (int-leaf "phase0-byte-count" bytes t)
+           "(static-data phase0-fns (array u64 " (str n) ") (" (leaf-addrs names) ") :ro)\n"
+           "(static-data phase0-offsets (array u32 " (str n) ") (" (phase-name-offsets names 0) ") :ro)\n"
+           "(static-data phase0-name-bytes (array u8 " (str bytes) ") (" (phase-name-bytes names) ") :ro)\n"
+           (source "core_phase0_lookup"))))
+
+  ;; Find one named shipped definition, failing if its body is no longer available.
+  (def- definition ((forms (list any)) (name any)) -> any
+    (cond ((null forms) (error (cat "missing shipped leaf: " (str name))))
+          ((and (pairp (car forms)) (member (car (car forms)) '(def def- const-table)) (eq (nth 1 (car forms)) name)) (car forms))
+          (t (definition (cdr forms) name))))
+
+  ;; Collect direct leaf edges from a parsed source expression.
+  (def- calls ((form any)) -> (list any)
+    (cond ((not (pairp form)) nil) ((null form) nil)
+          ((eq (car form) 'call-leaf) (cons (nth 1 form) (calls (cdr (cdr form)))))
+          (t (append (calls (car form)) (calls (cdr form))))))
+
+  ;; Keep each live dependency once, with selected exports private to this adapter.
+  (def- closure ((forms (list any)) (todo (list any)) (seen (list any)) (out str)) -> str
+    (cond ((null todo) out)
+          ((member (car todo) seen) (closure forms (cdr todo) seen out))
+          (t (let ((f (definition forms (car todo))))
+               (closure forms (append (calls f) (cdr todo)) (cons (car todo) seen)
+                 (cat out (str (if (eq (car f) 'def) (cons 'def- (cdr f)) f)) "\n"))))))
+
+  ;; Adapter definitions terminate the shipped-leaf dependency walk.
+  (def- defined-names ((forms (list any))) -> (list any)
+    (cond ((null forms) nil)
+          ((and (pairp (car forms)) (member (car (car forms)) '(def def-)))
+           (cons (nth 1 (car forms)) (defined-names (cdr forms))))
+          (t (defined-names (cdr forms)))))
+
+  ;; Select the current value, VM and codec bodies behind the canonical layouts.
+  (def- phase-source ((adapters str)) -> str !fs-ro
+    (let* ((core "ext/touch/core/")
+           (protocol (parse-lisp (read-file "lib/touch/am_core_leaf_s.aln")))
+           (forms (append (parse-lisp (read-file (cat core "am_vm_leaf_s.als")))
+                          (parse-lisp (read-file (cat core "am_rt_leaf_s.als")))
+                          (parse-lisp (read-file (cat core "am_codec_leaf_s.als"))) protocol))
+           (parsed (parse-lisp adapters)))
+      (cat (read-file (cat core "am_layouts.als")) "\n"
+           "(struct-layout AmWord (at usize))\n(struct-layout AmCodecWord (word usize))\n"
+           (str (definition protocol 'PropRange)) "\n"
+           (closure forms (calls parsed) (defined-names parsed) "") adapters)))
+
+  ;; The fault harness supplies a variant of the adapter; layout, name resolution and dependencies remain identical.
+  (def phase0-object ((modes (list str)) (target str) (opt str) (dir str) (stem str) (phase str)) -> str (!exec !fs !fs-ro)
+    (let ((names (phase-address-names)) (tag "(def am_t_build () -> u32 (return 0))"))
+      (marker phase tag)
+      (emit target opt dir stem
+        (phase-source (cat (privatize names (s/replace-all phase tag (int-leaf "am_t_build" (build-mask modes) nil)))
+                            (phase-profile) (phase-name-source (append names (profile-names)))))
+        '("--hidden" "--allow-extern-c" "--verify-ir"))))
+
+  ;; This profile replaces the caller's standalone codec; the size gates also use the selected optimization.
+  (def- phase-zero ((modes (list str)) (target str) (opt str) (dir str)) -> (list str) (!exec !fs !fs-ro)
+    (let ((codec (sh/path-join dir "codec.o")))
+      (append (list (phase0-object modes target opt dir "phase0" (source "phase0"))
+                    (checked (layout/args "." (list "build/alien" "--target" target "--hidden" opt "--verify-ir"
+                                                    "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)) codec))
+              (if (member "release" modes) nil
+                (list (emit target opt dir "phase0_dev" (source "phase0_dev") '("--allow-extern-c" "--verify-ir"))))
+              (list (emit target opt dir "core_codec" (source "core_codec") '("--allow-extern-c" "--verify-ir"))))))
+
+  ;; The FE_OVERFLOW mask belongs to the platform, not to the animation algorithm.
+  (def anim-source ((target str)) -> str !fs-ro
+    (let* ((target (canonical-target target))
+           (mask (cond ((s/starts-with target "x86-64-") 8)
+                       ((or (s/starts-with target "aarch64-") (s/starts-with target "arm64-")) 4)
+                       (t (error (cat "unsupported native fenv ABI: " target)))))
+           (src (source "anim"))
+           (token "@FE_OVERFLOW@")
+           (i (marker src token)))
+      (if (>= (string-find src token (+ i (len token))) 0) (error "expected one FE_OVERFLOW marker")
+        (s/replace-all src token (str mask)))))
+
+  (def- anim-object ((target str) (opt str) (dir str)) -> str (!exec !fs !fs-ro)
+    (emit target opt dir "anim" (anim-source target) '("--allow-fp-simd" "--verify-ir")))
+
+  ;; POSIX needs the platform's socket constants and shared control flow.
+  (def- posix-object ((target str) (opt str) (dir str)) -> str (!exec !fs !fs-ro)
+    (emit target opt dir "posix" (cat (source (if (apple? target) "posix_apple" "posix_linux")) (source "posix_common"))
+          '("--allow-extern-c" "--verify-ir")))
+
+  ;; The freestanding tagged tests already link the codec and provide their own tagged slots.
+  (def- sha256 ((target str) (opt str) (dir str)) -> str !exec
+    (compile-leaf target opt "tests/touch/abi_s/core_sha256.als" '("--allow-extern-c" "--verify-ir")
+                  (sh/path-join dir "core_sha256.o")))
+
+  ;; Return the single adapter object for drivers that already build the codec.
+  (def sha256-objects ((target str) (dir str)) -> (list str) (!exec !fs-ro)
+    (list (sha256 target "-O2" (private-dir dir))))
+
+  ;; The caller links the usual engine and test leaves, and owns the entire existing parent directory.
+  (def objects ((modes (list str)) (target str) (dir str)) -> (list str) (!exec !fs !fs-ro)
+    (objects-opt modes target dir "-O2"))
+
+  ;; Keep the size builds at -Os without changing the ordinary helper interface.
+  (def objects-opt ((modes (list str)) (target str) (dir str) (opt str)) -> (list str) (!exec !fs !fs-ro)
+    (validate-modes modes)
+    (validate-choices modes modes)
+    (vtables-source modes)
+    (if (not (member opt '("-O2" "-Os"))) (error (cat "unsupported Touch test ABI optimization: " opt)) nil)
+    (let ((target (canonical-target target)))
+      (if (and (not (libc-target? target))
+               (or (member "posix" modes) (not (or (member "phase0" modes) (member "only-anim" modes)))))
+        (error (cat "Touch test ABI requires a supported Linux or Apple host libc: " target)) nil)
+      (let* ((build (private-dir dir))
+             (core (cond ((member "only-anim" modes) nil)
+                         ((member "phase0" modes) (phase-zero modes target opt build))
+                         (t (hosted modes target opt build)))))
+        (append core
+                (if (member "posix" modes) (list (posix-object target opt build)) nil)
+                (if (member "anim" modes) (list (anim-object target opt build)) nil)))))
+
+  ;; JSON transport lets other test roots use this same builder without importing test modules into tools.
+  (def cli-main ((target str) (directory str) (modes (list str))) -> str (!fs !fs-ro !exec)
+    (json/encode (apply vec (objects modes target directory)))))

@@ -31,6 +31,8 @@
 
 (struct-layout AmScrollAckReceipt (list_id u32) (origin_scroll_gen u32) (sample_seq u32))
 
+(struct-layout AmIosIndexEntry (key u32) (value u32))
+
 (struct-layout AmPatchEnvelope (pending_token u64) (code_epoch u32) (measure_env_gen u32) (patch_bytes (ptr u8))
   (patch_len u32) (consumed_count u32) (consumed_async (ptr AmAsyncReceipt)) (committed_text_rev_count u32)
   (committed_text_revs (ptr AmTextRevReceipt)) (committed_scroll_ack_count u32)
@@ -133,6 +135,11 @@
 (struct-layout AmVarListWindow (first_idx u32) (end_idx u32) (window_origin_y_q4 i64) (content_h_q4 i64)
   (max_scroll_q4 i64) (clamped_scroll_q4 i64))
 
+;; Public native-service output from am_ios_leaf_s.h; the iOS test ABI uses the shipped parser.
+(struct-layout AmNativeServiceArgs (has_title u8) (has_text u8) (has_url u8)
+  (title (array u8 124)) (title_len usize) (text (array u8 7808)) (text_len usize)
+  (url (array u8 2056)) (url_len usize))
+
 ;; The compiler has no array-of-arrays field type. C's 64 rows of 14 u64s are contiguous.
 (struct-layout AmAnimEngine (active_mask u64) (total_ticks u64) (next_gen u32) (active_count u32)
   (slots (array u64 896)))
@@ -140,6 +147,42 @@
 (struct-layout AmAnimOut (node_id u32) (prop_kind u8) (value_format u8) (settled u8) (slot_index u8) (value i32))
 
 (struct-layout AmSpringConfig (stiffness f64) (damping f64) (mass f64) (pos_eps f64) (vel_eps f64))
+
+;; This pair is the native handle. The Wasm public ABI passes a single i64 instead.
+(struct-layout AmAnimHandle (slot u16) (generation u16))
+
+(struct-layout AmDecayConfig (decel_per_ms f64) (vel_eps f64) (min_bound f64) (max_bound f64)
+  (rubber_dim f64) (rubber_coeff f64) (has_bounds u8) (bounce_back u8))
+
+(struct-layout AmHeroRect (x f32) (y f32) (w f32) (h f32) (radius f32) (opacity f32))
+
+(struct-layout AmIosPresentation (screen_id u32) (root_node_id u32) (pres_kind u8) (title_utf8 (ptr u8)) (title_len u16))
+
+(struct-layout AmIosListWindow (list_id u32) (total_items u32) (first_idx u32) (end_idx u32) (item_h_q4 i32)
+  (content_h_q4 i64) (logical_base_y_q4 i64) (window_origin_y_q4 i64) (restore_scroll_y_q4 i64)
+  (scroll_gen u32) (jump_seq u32) (bind_incarnation u64))
+
+;; Callback kind is the four-byte view enum; restore is a C bool in the byte slot.
+(struct-layout AMUIKitOps
+  (reset_all (c-fn ((ctx c-ptr)) -> i32))
+  (create_view (c-fn ((ctx c-ptr) (id u32) (kind u32)) -> i32))
+  (destroy_view (c-fn ((ctx c-ptr) (id u32)) -> i32))
+  (set_root (c-fn ((ctx c-ptr) (id u32)) -> i32))
+  (insert_child (c-fn ((ctx c-ptr) (parent u32) (child u32) (index u32)) -> i32))
+  (remove_child (c-fn ((ctx c-ptr) (parent u32) (child u32)) -> i32))
+  (move_child (c-fn ((ctx c-ptr) (parent u32) (child u32) (index u32)) -> i32))
+  (set_frame (c-fn ((ctx c-ptr) (id u32) (x i32) (y i32) (w i32) (h i32)) -> i32))
+  (set_prop_i32 (c-fn ((ctx c-ptr) (id u32) (prop u16) (value i32)) -> i32))
+  (set_prop_str (c-fn ((ctx c-ptr) (id u32) (prop u16) (text (ptr u8)) (length u16)) -> i32))
+  (unset_prop (c-fn ((ctx c-ptr) (id u32) (prop u16)) -> i32))
+  (bind_tap (c-fn ((ctx c-ptr) (id u32) (handler u32) (epoch u32)) -> i32))
+  (measure_text (c-fn ((ctx c-ptr) (font u16) (weight u16) (size i32) (max_w i32) (lines u16)
+                       (text (ptr u8)) (length u16) (out_w (ptr i32 mut)) (out_h (ptr i32 mut))) -> i32))
+  (bind_event (c-fn ((ctx c-ptr) (id u32) (event u8) (handler u32) (epoch u32) (incarnation u64) (scroll u32)
+                     (jump u32)) -> i32))
+  (present_stack (c-fn ((ctx c-ptr) (entries (ptr AmIosPresentation)) (depth u8) (epoch u32)) -> i32))
+  (list_window (c-fn ((ctx c-ptr) (id u32) (window (ptr AmIosListWindow))) -> i32))
+  (scroll_to (c-fn ((ctx c-ptr) (id u32) (target i64) (jump u32) (incarnation u64) (restore u8)) -> i32)))
 
 (struct-layout AmPrimSection (id i64) (top i64) (height i64))
 

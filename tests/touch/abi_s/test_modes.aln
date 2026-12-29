@@ -1,0 +1,43 @@
+#!/usr/bin/env alien-run
+;;; Reject requests that would silently lose work, and clean private objects after failed compilation.
+(import abi_objs :as abi)
+(import sh :as sh)
+(import str :as s)
+
+;; Refusal must happen before creating a child directory.
+(def- refused ((dir str) (rows (list (list str)))) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null rows) 0
+    (let ((r (xa-try (lambda () -> (list str) (abi/objects (car rows) "x86-64-linux" dir)))))
+      (if (eq (at r 0) 'ok) (error (cat "accepted ignored or contradictory ABI modes: " (str (car rows)))) nil)
+      (refused dir (cdr rows)))))
+
+;; Both exclusion names must omit the same iOS VM, reload and tape address rows.
+(def- ios-exclusions ((dir str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null flags) 0
+    (let* ((objects (abi/objects (list "ios" (car flags)) "x86-64-linux" dir))
+           (r (sh/exec-cmd (append (list "nm" "-u") objects) "")))
+      (if (or (not (= (at r 0) 0)) (s/contains (at r 1) "am_ios_host_"))
+        (error (cat "iOS exclusion retained host address rows: " (car flags) "\n" (at r 1) (at r 2))) nil)
+      (ios-exclusions dir (cdr flags)))))
+
+;; A nonexistent target reaches the compiler; its failed build must remove the allocated child.
+(def- failed-build ((dir str)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((r (xa-try (lambda () -> (list str) (abi/objects '("phase0") "invalid-target" dir))))
+         (remaining (sh/exec-cmd (list "find" dir "-mindepth" "1" "-maxdepth" "1") "")))
+    (if (or (eq (at r 0) 'ok) (not (= (at remaining 0) 0)) (not (equal (s/trim (at remaining 1)) "")))
+      (error (cat "failed ABI compile left artifacts: " (at remaining 1) (at remaining 2))) 0)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "touch-abi-modes" (lambda ((dir str)) -> i64
+    (let ((bad '(("only-anim") ("only-anim" "anim" "phase0") ("only-anim" "anim" "ios")
+                 ("only-anim" "anim" "pthread") ("only-anim" "anim" "release")
+                 ("only-anim" "anim" "vtables" "vtable:foo") ("phase0" "ios") ("phase0" "pthread")
+                 ("phase0" "oracle-aot") ("phase0" "vtables" "vtable:foo") ("phase0" "vtable:")
+                 ("vtables" "vtable:foo" "vtable:foo") ("counter-aot" "counter-aot") ("oracle-aot" "oracle-ambc"))))
+      (refused dir bad)
+      (failed-build dir)
+      (ios-exclusions dir '("aot-only" "wasm-aot-only"))
+      (if (not (= (len (abi/objects '("only-anim" "anim") "x86-64-linux" dir)) 1))
+        (error "animation-only profile must return its one requested object") nil)
+      (print (cat "[PASS] test ABI modes: " (str (len bad)) " refused combinations, 2 iOS exclusions, clean failed build, animation-only"))
+      0))))
