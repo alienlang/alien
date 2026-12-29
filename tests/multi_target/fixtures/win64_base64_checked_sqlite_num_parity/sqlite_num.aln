@@ -1,0 +1,123 @@
+(import store.sqlite_num :as num)
+(import store.sqlite_record :as r)
+
+;; Print a named result on one ASCII line.
+(def- row ((name str) (value str)) -> unit !io
+  (print (cat name "=" value)))
+
+;; Generate a long run of insignificant zeroes for prefix scanning.
+(def- zeros ((n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (zeros (fx- n 1) (strbuf-push-byte! out 48))))
+
+;; Record the integer and its parse status separately.
+(def- int-row ((name str) (s str)) -> unit !io
+  (bind ((value int) (status i64)) (num/atoi64 s)
+    (row name (cat (str value) ":" (str status)))))
+
+;; Exercise both signs and digit counts bracketing int64 overflow.
+(def- integer-rows () -> unit !io
+  (progn
+    (int-row "int-short-negative" " -173\t")
+    (int-row "int-short-trailing" " -173x")
+    (int-row "int-plus" "+1843")
+    (int-row "int-empty" "")
+    (int-row "int-spaces" " \t\r\n")
+    (int-row "int-sign-only" " +")
+    (int-row "int-no-digits" "ud")
+    (int-row "int-zero" "-000")
+    (int-row "int-zero-trailing" "-000x")
+    (int-row "int-18-digits" "999999999999999999")
+    (int-row "int-19-digits" "1000000000000000000")
+    (int-row "int-max-neighbour" "9223372036854775806")
+    (int-row "int-max" "9223372036854775807")
+    (int-row "int-max-plus-one" "9223372036854775808")
+    (int-row "int-max-plus-two" "9223372036854775809")
+    (int-row "int-max-trailing" "9223372036854775807x")
+    (int-row "int-min-neighbour" "-9223372036854775807")
+    (int-row "int-min" "-9223372036854775808")
+    (int-row "int-min-minus-one" "-9223372036854775809")
+    (int-row "int-min-trailing" "-9223372036854775808x")
+    (int-row "int-20-digits" "10000000000000000000")
+    (int-row "int-20-negative" "-10000000000000000000")
+    (int-row "int-leading-zeroes" (cat "-0" (zeros 271 (strbuf-new 271)) "9223372036854775808\t"))))
+
+;; Record the exact IEEE bits rather than passing the result through a decimal formatter.
+(def- float-row ((name str) (s str)) -> unit !io
+  (bind ((value f64) (status i64)) (num/atof s)
+    (row name (cat (str (f64->bits value)) ":" (str status)))))
+
+;; Exercise full parses and incomplete numeric prefixes.
+(def- float-rows () -> unit !io
+  (progn
+    (float-row "float-empty" "")
+    (float-row "float-negative-zero" "-0")
+    (float-row "float-dot-only" "-.")
+    (float-row "float-integer" " +42\r")
+    (float-row "float-integer-suffix" "42x")
+    (float-row "float-tail-dot" "42.")
+    (float-row "float-head-dot" "-.125")
+    (float-row "float-decimal-suffix" "12.375x")
+    (float-row "float-exponent" "17e2")
+    (float-row "float-exp-plus" "+43E+3")
+    (float-row "float-exp-minus" "1.25E-2")
+    (float-row "float-exp-invalid" "9e+")
+    (float-row "float-exp-invalid-with-dot" "9.e+")
+    (float-row "float-exp-valid-prefix" "9.5e-3 rest")
+    (float-row "float-exp-zero-prefix" (cat "125e-" (zeros 149 (strbuf-new 149)) "3"))
+    (float-row "float-above-double" "1e999999")
+    (float-row "float-underflow" "-1e-999999")
+    (float-row "float-inexact" "1.0000000000000003")))
+
+;; Report the concrete numeric storage class and the unformatted value.
+(def- affinity-row ((name str) (s str)) -> unit !io
+  (row name (match (num/numerify-text s)
+              ((r/SqlInt value) (cat "integer:" (str value)))
+              ((r/SqlReal value) (cat "real:" (str (f64->bits value))))
+              (_ "unrecognized"))))
+
+;; Sample the exact endpoints of real-to-integer conversion.
+(def- affinity-rows () -> unit !io
+  (progn
+    (affinity-row "affinity-integer-prefix" "173 tail")
+    (affinity-row "affinity-decimal-integral" "+25.00")
+    (affinity-row "affinity-decimal-fraction" "+25.25")
+    (affinity-row "affinity-zero" "-0.0")
+    (affinity-row "affinity-empty" "nonnumeric")
+    (affinity-row "affinity-below-lower" "-2251799813685249.0")
+    (affinity-row "affinity-at-lower" "-2251799813685248.0")
+    (affinity-row "affinity-above-lower" "-2251799813685247.0")
+    (affinity-row "affinity-below-upper" "2251799813685247.0")
+    (affinity-row "affinity-at-upper" "2251799813685248.0")
+    (affinity-row "affinity-above-upper" "2251799813685249.0")))
+
+;; Inspect the production real formatter.
+(def- format-row ((name str) (x f64)) -> unit !io
+  (row name (num/fmt15 x)))
+
+;; Exercise decimal/exponent transitions, rounding ties and special IEEE values.
+(def- format-rows () -> unit !io
+  (progn
+    (format-row "fmt-e-minus-six" 0.000003125)
+    (format-row "fmt-e-minus-five" -0.00003125)
+    (format-row "fmt-e-minus-four" -0.0003125)
+    (format-row "fmt-e-minus-three" 0.003125)
+    (format-row "fmt-e-thirteen" 12500000000000.0)
+    (format-row "fmt-e-fourteen" 125000000000000.0)
+    (format-row "fmt-e-fifteen" 1250000000000000.0)
+    (format-row "fmt-e-sixteen" 12500000000000000.0)
+    (format-row "fmt-e-minus-nine" 1.0e-9)
+    (format-row "fmt-e-minus-ten" 1.0e-10)
+    (format-row "fmt-e-minus-eleven" 1.0e-11)
+    (format-row "fmt-one" 1.0)
+    (format-row "fmt-fixed" 17.625)
+    (format-row "fmt-exact-tie" 123456789012344.5)
+    (format-row "fmt-carry" 9.999999999999998)
+    (format-row "fmt-negative-zero" (bits->f64 9223372036854775808))
+    (format-row "fmt-inf" (bits->f64 9218868437227405312))
+    (format-row "fmt-neg-inf" (bits->f64 18442240474082181120))
+    (format-row "fmt-nan" (bits->f64 9221120237041090560))))
+
+;; Emit the rows in golden transcript order.
+(def xa-cli-main () -> i64 !io
+  (progn (integer-rows) (float-rows) (affinity-rows) (format-rows) (print "complete") 0))
