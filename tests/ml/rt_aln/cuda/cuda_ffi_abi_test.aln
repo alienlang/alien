@@ -1108,6 +1108,7 @@
             (c bad (at-offs (list 0 512 256 768 1024 1280)))
             (c bad (at-offs (list 0 256 256 768 1024 1280)))
             (c bad (at-offs (list 0 256 512 768 1280 1024)))
+            (c bad (at-offs (list 128 256 512 768 1024 1280)))
             (c "OK" (sized (list 128 64 32 32 64 64)))
             (c bad (sized (list 129 64 32 32 64 64))) (c bad (sized (list 128 65 32 32 64 64)))
             (c bad (sized (list 128 64 33 32 64 64))) (c bad (sized (list 128 64 32 33 64 64)))
