@@ -1,0 +1,145 @@
+;;; tests/web/fuzz/fuzz_ws_autobahn_common.aln -- Frame codec helpers and message drivers for the Autobahn suite.
+
+(module fuzz_ws_autobahn_common
+  (export chk zk rep bs conts byte-conts sum u16 mf uf cp outcome cs rt prefixes chk1)
+  (import result :as res)
+  (import web.ws :as ws)
+
+
+  ;; Fail loudly with the Autobahn case label.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Fixed 4-byte client masking key used for generated frames.
+  (def- mk () -> str
+    (cat (bytes-byte 55) (bytes-byte 250) (bytes-byte 33) (bytes-byte 61)))
+
+  ;; All-zero masking key: the frame is masked but payload bytes stay readable, for hand-built headers.
+  (def zk () -> str
+    (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+
+  ;; Repeat string s n times into one !strbuf.
+  (def- rep-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (rep-loop s (fx+ i 1) n (strbuf-push-str! sb s))))
+
+  ;; Build a string repeating s n times.
+  (def rep ((s str) (n i64)) -> str
+    (rep-loop s 0 n (strbuf-new (fx+ 1 (fx* (len s) n)))))
+
+  ;; Push byte values into one !strbuf.
+  (def- bs-loop ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (bs-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Concatenate byte values into a string.
+  (def bs ((xs (list i64))) -> str
+    (bs-loop xs (strbuf-new (fx+ 1 (len xs)))))
+
+  ;; n masked continuation frames (b0 = 0) carrying payload p.
+  (def conts ((p str) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (conts p (fx- n 1) (cons (mf 0 p) acc))))
+
+  ;; Masked continuation frames carrying s[i..j) one byte each.
+  (def byte-conts ((s str) (i i64) (j i64) (acc (list str))) -> (list str)
+    (if (fx>= i j) (reverse acc) (byte-conts s (fx+ i 1) j (cons (mf 0 (sub s i (fx+ i 1))) acc))))
+
+  ;; Sum a list of case counts.
+  (def sum ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))
+
+  ;; Encode a 16-bit big-endian integer.
+  (def u16 ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Unwrap an encoder result or abort.
+  (def- must ((r (res/Result str str))) -> str
+    (match r ((res/Ok s) s) ((res/Err e) (error (cat "FAIL: encoder " e)))))
+
+  ;; Masked client frame with arbitrary first byte b0 (FIN/RSV/opcode) and canonical length.
+  (def mf ((b0 i64) (payload str)) -> str
+    (let ((f (must (ws/ws-encode-masked-frame t 2 (mk) payload))))
+      (cat (bytes-byte b0) (sub f 1 (len f)))))
+
+  ;; Unmasked frame with arbitrary first byte b0 and canonical length (server-to-client shape).
+  (def uf ((b0 i64) (payload str)) -> str
+    (let ((f (ws/ws-encode-frame t 2 payload)))
+      (cat (bytes-byte b0) (sub f 1 (len f)))))
+
+  ;; Close payload: big-endian status followed by reason bytes.
+  (def cp ((code i64) (reason str)) -> str
+    (cat (u16 code) reason))
+
+  ;; Map a decode result to an outcome code: 0 frame, -1 need-more, else the close code.
+  (def outcome ((r ws/WsDecodeResult)) -> i64
+    (match r
+      ((ws/WsFrame _ _) 0)
+      ((ws/WsNeedMore _) -1)
+      ((ws/WsErr c _) c)))
+
+  ;; Probe whether a message is still open: a fresh text start is rejected with 1002 mid-message.
+  (def- open-message-p ((st ws/WsFragment)) -> bool
+    (not (fx= (outcome (ws/ws-decode-message-frame (mf 129 "x") t 1048576 st)) 0)))
+
+  ;; Feed one decoded frame through the message state machine, continuing with the remaining frames.
+  (def- step-frame ((f ws/WsFrameData) (st ws/WsFragment) (rest (list str)) (mx i64)) -> i64
+    (match (ws/ws-fragment-step st f mx)
+      ((res/Err c) c)
+      ((res/Ok st2) (run-frames rest st2 mx))))
+
+  ;; Frame-at-a-time driver: 0 when every frame is accepted and no message is left open, -2 if one is open.
+  (def- run-frames ((frames (list str)) (st ws/WsFragment) (mx i64)) -> i64
+    (if (null frames)
+      (if (open-message-p st) -2 0)
+      (match (ws/ws-decode-message-frame (car frames) t mx st)
+        ((ws/WsNeedMore _) -1)
+        ((ws/WsErr c _) c)
+        ((ws/WsFrame f consumed)
+         (if (fx= consumed (len (car frames))) (step-frame f st (cdr frames) mx) -3)))))
+
+  ;; Stream driver over one concatenated buffer, consuming frames by their reported length.
+  (def- run-stream ((buf str) (st ws/WsFragment) (mx i64)) -> i64
+    (if (fx= (len buf) 0)
+      (if (open-message-p st) -2 0)
+      (match (ws/ws-decode-message-frame buf t mx st)
+        ((ws/WsNeedMore _) -1)
+        ((ws/WsErr c _) c)
+        ((ws/WsFrame f consumed)
+         (match (ws/ws-fragment-step st f mx)
+           ((res/Err c) c)
+           ((res/Ok st2) (run-stream (sub buf consumed (len buf)) st2 mx)))))))
+
+  ;; One Autobahn case: both drivers must report the expected outcome (0 accept, -2 open, close code otherwise).
+  (def cs ((label str) (frames (list str)) (want i64)) -> i64
+    (let ((a (run-frames frames (ws/ws-fragment-new) 1048576))
+          (b (run-stream (bytes-concat frames) (ws/ws-fragment-new) 1048576)))
+      (chk (cat label " want=" (str want) " frames=" (str a) " stream=" (str b)) (and (fx= a want) (fx= b want)))
+      1))
+
+  ;; Round-trip one masked frame of length n and verify the payload, consumed count and header shape.
+  (def rt ((label str) (op i64) (n i64) (hdr i64)) -> i64
+    (let* ((p (rep (bytes-byte (fx+ 97 (fxmod n 26))) n))
+           (f (must (ws/ws-encode-masked-frame t op (mk) p)))
+           (u (ws/ws-encode-frame t op p)))
+      (chk (cat label " header") (and (fx= (len f) (fx+ (fx+ hdr 4) n)) (fx= (len u) (fx+ hdr n))))
+      (chk (cat label " masked decode")
+        (match (ws/ws-decode-frame f t 1048576)
+          ((ws/WsFrame d c) (and (equal (ws/wsframedata-payload d) p) (fx= c (len f)) (fx= (ws/wsframedata-opcode d) op)))
+          (_ nil)))
+      (chk (cat label " server decode")
+        (match (ws/ws-decode-server-frame u 1048576)
+          ((ws/WsFrame d c) (and (equal (ws/wsframedata-payload d) p) (fx= c (len u))))
+          (_ nil)))
+      1))
+
+  ;; Every strict prefix of frame must report need-more (never an error or a premature frame).
+  (def prefixes ((label str) (frame str) (i i64)) -> i64
+    (if (fx>= i (len frame))
+      1
+      (progn
+        (chk (cat label " prefix " (str i)) (fx= (outcome (ws/ws-decode-frame (sub frame 0 i) t 1048576)) -1))
+        (prefixes label frame (fx+ i 1)))))
+
+  ;; Single boolean case counted like cs.
+  (def chk1 ((label str) (ok bool)) -> i64
+    (chk label ok)
+    1)
+)

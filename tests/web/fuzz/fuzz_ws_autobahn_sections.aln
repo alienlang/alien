@@ -1,0 +1,191 @@
+;;; tests/web/fuzz/fuzz_ws_autobahn_sections.aln -- RFC 6455 sections 1-9 for the Autobahn suite.
+
+(module fuzz_ws_autobahn_sections
+  (export sec1 sec2 sec3 sec4 sec5-ok sec5-bad sec6-ok sec6-bad sec7-ok sec7-bad sec9)
+  (import web.ws :as ws)
+  (import fuzz_ws_autobahn_common :only (zk rep bs conts byte-conts mf uf cp outcome cs rt prefixes chk1))
+
+
+  ;; Section 1: text and binary framing at every length-encoding boundary.
+  (def sec1 () -> i64
+    (len (list (rt "1.1.1 text 0" 1 0 2) (rt "1.1.2 text 125" 1 125 2) (rt "1.1.3 text 126" 1 126 4)
+               (rt "1.1.4 text 127" 1 127 4) (rt "1.1.5 text 128" 1 128 4) (rt "1.1.6 text 65535" 1 65535 4)
+               (rt "1.1.7 text 65536" 1 65536 10) (rt "1.1.8 text 1" 1 1 2)
+               (rt "1.2.1 bin 0" 2 0 2) (rt "1.2.2 bin 125" 2 125 2) (rt "1.2.3 bin 126" 2 126 4)
+               (rt "1.2.4 bin 127" 2 127 4) (rt "1.2.5 bin 128" 2 128 4) (rt "1.2.6 bin 65535" 2 65535 4)
+               (rt "1.2.7 bin 65536" 2 65536 10) (rt "1.2.8 bin 1" 2 1 2)
+               (prefixes "1.3.1 7-bit" (mf 129 "hello") 0)
+               (prefixes "1.3.2 16-bit" (mf 130 (rep "z" 300)) 0)
+               (prefixes "1.3.3 64-bit" (sub (mf 130 (rep "q" 70000)) 0 40) 0)
+               (cs "1.4.1 two frames in one buffer" (list (mf 129 "a") (mf 130 "bb")) 0))))
+
+  ;; Section 2: ping/pong payload limits and placement.
+  (def sec2 () -> i64
+    (len (list (cs "2.1 ping empty" (list (mf 137 "")) 0)
+               (cs "2.2 ping text payload" (list (mf 137 "Hello, world!")) 0)
+               (cs "2.3 ping binary payload" (list (mf 137 (bs (list 0 255 254 253 252 251 0 255)))) 0)
+               (cs "2.4 ping 125" (list (mf 137 (rep "*" 125))) 0)
+               (cs "2.5 ping 126 rejected" (list (mf 137 (rep "*" 126))) 1002)
+               (cs "2.6 unsolicited pong" (list (mf 138 "unsolicited")) 0)
+               (cs "2.7 pong 125" (list (mf 138 (rep "p" 125))) 0)
+               (cs "2.8 ten pings" (list (mf 137 "1") (mf 137 "2") (mf 137 "3") (mf 137 "4") (mf 137 "5")
+                                         (mf 137 "6") (mf 137 "7") (mf 137 "8") (mf 137 "9") (mf 137 "10")) 0)
+               (cs "2.9 fragmented ping" (list (mf 9 "a") (mf 128 "b")) 1002)
+               (cs "2.10 fragmented pong" (list (mf 10 "a")) 1002)
+               (cs "2.11 ping 65535 via 16-bit" (list (mf 137 (rep "x" 65535))) 1002))))
+
+  ;; Section 3: any non-zero RSV bit without a negotiated extension fails the connection.
+  (def sec3 () -> i64
+    (len (list (cs "3.1 RSV1 text" (list (mf 193 "x")) 1002)
+               (cs "3.2 RSV2 text" (list (mf 161 "x")) 1002)
+               (cs "3.3 RSV3 text" (list (mf 145 "x")) 1002)
+               (cs "3.4 RSV1+2 bin" (list (mf 226 "x")) 1002)
+               (cs "3.5 RSV1+3 bin" (list (mf 210 "x")) 1002)
+               (cs "3.6 RSV2+3 ping" (list (mf 185 "x")) 1002)
+               (cs "3.7 RSV1+2+3 close" (list (mf 248 "")) 1002)
+               (cs "3.8 RSV after valid frame" (list (mf 129 "ok") (mf 193 "x")) 1002)
+               (cs "3.9 RSV on continuation" (list (mf 1 "a") (mf 192 "b")) 1002))))
+
+  ;; Section 4: reserved non-control (3..7) and control (11..15) opcodes are rejected.
+  (def sec4 () -> i64
+    (len (list (cs "4.1.1 opcode 3" (list (mf 131 "")) 1002) (cs "4.1.2 opcode 4" (list (mf 132 "x")) 1002)
+               (cs "4.1.3 opcode 5" (list (mf 133 "")) 1002) (cs "4.1.4 opcode 6" (list (mf 134 "x")) 1002)
+               (cs "4.1.5 opcode 7" (list (mf 135 "")) 1002) (cs "4.2.1 opcode 11" (list (mf 139 "")) 1002)
+               (cs "4.2.2 opcode 12" (list (mf 140 "x")) 1002) (cs "4.2.3 opcode 13" (list (mf 141 "")) 1002)
+               (cs "4.2.4 opcode 14" (list (mf 142 "x")) 1002) (cs "4.2.5 opcode 15" (list (mf 143 "")) 1002)
+               (cs "4.3 reserved after valid" (list (mf 129 "a") (mf 133 "b")) 1002)
+               (cs "4.4 reserved mid-fragment" (list (mf 1 "a") (mf 139 "b")) 1002))))
+
+  ;; Section 5a: legal fragmentation, including control frames between fragments.
+  (def sec5-ok () -> i64
+    (len (list (cs "5.3 text 2 fragments" (list (mf 1 "frag") (mf 128 "ment")) 0)
+               (cs "5.4 text 3 fragments" (list (mf 1 "a") (mf 0 "b") (mf 128 "c")) 0)
+               (cs "5.5 bin 2 fragments" (list (mf 2 (bs (list 0 255))) (mf 128 (bs (list 128 1)))) 0)
+               (cs "5.6 ping between fragments" (list (mf 1 "a") (mf 137 "p") (mf 128 "b")) 0)
+               (cs "5.7 pong between fragments" (list (mf 1 "a") (mf 138 "p") (mf 128 "b")) 0)
+               (cs "5.8 ping+pong between fragments" (list (mf 2 "a") (mf 137 "") (mf 138 "") (mf 0 "b") (mf 128 "c")) 0)
+               (cs "5.9 empty fragments" (list (mf 1 "") (mf 0 "") (mf 128 "")) 0)
+               (cs "5.10 close between fragments" (list (mf 1 "a") (mf 136 (cp 1000 ""))) -2)
+               (cs "5.11 64 one-byte fragments"
+                 (cons (mf 1 "x") (append (conts "y" 62 nil) (list (mf 128 "z")))) 0)
+               (cs "5.12 message then new message" (list (mf 1 "a") (mf 128 "b") (mf 130 "c")) 0))))
+
+  ;; Section 5b: illegal fragmentation sequences.
+  (def sec5-bad () -> i64
+    (len (list (cs "5.13 continuation without start" (list (mf 0 "x")) 1002)
+               (cs "5.14 FIN continuation without start" (list (mf 128 "x")) 1002)
+               (cs "5.15 continuation after complete message" (list (mf 129 "a") (mf 128 "b")) 1002)
+               (cs "5.16 two text starts" (list (mf 1 "a") (mf 1 "b")) 1002)
+               (cs "5.17 text start then FIN text" (list (mf 1 "a") (mf 129 "b")) 1002)
+               (cs "5.18 text start then binary" (list (mf 1 "a") (mf 130 "b")) 1002)
+               (cs "5.19 binary start then text start" (list (mf 2 "a") (mf 1 "b")) 1002)
+               (cs "5.20 unfinished message" (list (mf 1 "a") (mf 0 "b")) -2)
+               (cs "5.21 fragmented close" (list (mf 8 (cp 1000 ""))) 1002))))
+
+  ;; Section 6a: valid UTF-8 single-frame and split across fragments at every byte.
+  (def sec6-ok () -> i64
+    (let ((kosme (bs (list 206 186 225 189 185 207 131 206 188 206 181)))
+          (euro (bs (list 226 130 172)))
+          (max4 (bs (list 244 143 191 191))))
+      (len (list (cs "6.1 empty text" (list (mf 129 "")) 0)
+                 (cs "6.2 kosme" (list (mf 129 kosme)) 0)
+                 (cs "6.3 U+FFFF" (list (mf 129 (bs (list 239 191 191)))) 0)
+                 (cs "6.4 U+D7FF" (list (mf 129 (bs (list 237 159 191)))) 0)
+                 (cs "6.5 U+E000" (list (mf 129 (bs (list 238 128 128)))) 0)
+                 (cs "6.6 U+10FFFF" (list (mf 129 max4)) 0)
+                 (cs "6.7 U+0080" (list (mf 129 (bs (list 194 128)))) 0)
+                 (cs "6.8 euro split 1|2" (list (mf 1 (sub euro 0 1)) (mf 128 (sub euro 1 3))) 0)
+                 (cs "6.9 euro split 2|1" (list (mf 1 (sub euro 0 2)) (mf 128 (sub euro 2 3))) 0)
+                 (cs "6.10 4-byte split 1|1|2" (list (mf 1 (sub max4 0 1)) (mf 0 (sub max4 1 2)) (mf 128 (sub max4 2 4))) 0)
+                 (cs "6.11 kosme per-byte"
+                   (append (cons (mf 1 (sub kosme 0 1)) (byte-conts kosme 1 10 nil))
+                           (list (mf 128 (sub kosme 10 11)))) 0)
+                 (cs "6.12 binary is not validated" (list (mf 130 (bs (list 255 254 192 128)))) 0)))))
+
+  ;; Section 6b: invalid UTF-8 (overlong, surrogate, out of range, truncated) fails with 1007.
+  (def sec6-bad () -> i64
+    (len (list (cs "6.20 overlong 2-byte C0 AF" (list (mf 129 (bs (list 192 175)))) 1007)
+               (cs "6.21 overlong 2-byte C1 BF" (list (mf 129 (bs (list 193 191)))) 1007)
+               (cs "6.22 overlong 3-byte" (list (mf 129 (bs (list 224 128 175)))) 1007)
+               (cs "6.23 overlong 3-byte max" (list (mf 129 (bs (list 224 159 191)))) 1007)
+               (cs "6.24 overlong 4-byte" (list (mf 129 (bs (list 240 128 128 175)))) 1007)
+               (cs "6.25 overlong 4-byte max" (list (mf 129 (bs (list 240 143 191 191)))) 1007)
+               (cs "6.26 surrogate U+D800" (list (mf 129 (bs (list 237 160 128)))) 1007)
+               (cs "6.27 surrogate U+DBFF" (list (mf 129 (bs (list 237 175 191)))) 1007)
+               (cs "6.28 surrogate U+DC00" (list (mf 129 (bs (list 237 176 128)))) 1007)
+               (cs "6.29 surrogate U+DFFF" (list (mf 129 (bs (list 237 191 191)))) 1007)
+               (cs "6.30 surrogate pair" (list (mf 129 (bs (list 237 160 128 237 176 128)))) 1007)
+               (cs "6.31 U+110000" (list (mf 129 (bs (list 244 144 128 128)))) 1007)
+               (cs "6.32 F5 lead" (list (mf 129 (bs (list 245 128 128 128)))) 1007)
+               (cs "6.33 FE byte" (list (mf 129 (bs (list 254)))) 1007)
+               (cs "6.34 FF byte" (list (mf 129 (bs (list 255)))) 1007)
+               (cs "6.35 lone continuation" (list (mf 129 (bs (list 128)))) 1007)
+               (cs "6.36 truncated 3-byte" (list (mf 129 (bs (list 226 130)))) 1007)
+               (cs "6.37 truncated at end of fragments" (list (mf 1 "ok") (mf 128 (bs (list 226 130)))) 1007)
+               (cs "6.38 invalid split across fragments" (list (mf 1 (bs (list 237))) (mf 128 (bs (list 160 128)))) 1007)
+               (cs "6.39 invalid in middle fragment" (list (mf 1 "a") (mf 0 (bs (list 192 175))) (mf 128 "b")) 1007))))
+
+  ;; Section 7a: close frames with legal or absent status codes.
+  (def sec7-ok () -> i64
+    (len (list (cs "7.1 close empty" (list (mf 136 "")) 0)
+               (cs "7.2 close 1000" (list (mf 136 (cp 1000 ""))) 0)
+               (cs "7.3 close 1000 reason" (list (mf 136 (cp 1000 "bye"))) 0)
+               (cs "7.4 close 1001" (list (mf 136 (cp 1001 ""))) 0)
+               (cs "7.5 close 1002" (list (mf 136 (cp 1002 ""))) 0)
+               (cs "7.6 close 1003" (list (mf 136 (cp 1003 ""))) 0)
+               (cs "7.7 close 1007" (list (mf 136 (cp 1007 ""))) 0)
+               (cs "7.8 close 1008" (list (mf 136 (cp 1008 ""))) 0)
+               (cs "7.9 close 1009" (list (mf 136 (cp 1009 ""))) 0)
+               (cs "7.10 close 1010" (list (mf 136 (cp 1010 ""))) 0)
+               (cs "7.11 close 1011" (list (mf 136 (cp 1011 ""))) 0)
+               (cs "7.12 close 1013" (list (mf 136 (cp 1013 ""))) 0)
+               (cs "7.13 close 3000" (list (mf 136 (cp 3000 ""))) 0)
+               (cs "7.14 close 3999" (list (mf 136 (cp 3999 ""))) 0)
+               (cs "7.15 close 4000" (list (mf 136 (cp 4000 ""))) 0)
+               (cs "7.16 close 4999" (list (mf 136 (cp 4999 ""))) 0)
+               (cs "7.17 close 125-byte payload" (list (mf 136 (cp 1000 (rep "r" 123)))) 0)
+               (cs "7.18 close UTF-8 reason" (list (mf 136 (cp 1000 (bs (list 206 186 225 189 185))))) 0))))
+
+  ;; Section 7b: illegal close codes, payload sizes and reasons.
+  (def sec7-bad () -> i64
+    (len (list (cs "7.30 close 0" (list (mf 136 (cp 0 ""))) 1002)
+               (cs "7.31 close 999" (list (mf 136 (cp 999 ""))) 1002)
+               (cs "7.32 close 1004" (list (mf 136 (cp 1004 ""))) 1002)
+               (cs "7.33 close 1005" (list (mf 136 (cp 1005 ""))) 1002)
+               (cs "7.34 close 1006" (list (mf 136 (cp 1006 ""))) 1002)
+               (cs "7.35 close 1015" (list (mf 136 (cp 1015 ""))) 1002)
+               (cs "7.36 close 1016" (list (mf 136 (cp 1016 ""))) 1002)
+               (cs "7.37 close 1100" (list (mf 136 (cp 1100 ""))) 1002)
+               (cs "7.38 close 2000" (list (mf 136 (cp 2000 ""))) 1002)
+               (cs "7.39 close 2999" (list (mf 136 (cp 2999 ""))) 1002)
+               (cs "7.40 close 5000" (list (mf 136 (cp 5000 ""))) 1002)
+               (cs "7.41 close 65535" (list (mf 136 (cp 65535 ""))) 1002)
+               (cs "7.42 close 1-byte payload" (list (mf 136 "x")) 1002)
+               (cs "7.43 close 126-byte payload" (list (mf 136 (cp 1000 (rep "r" 124)))) 1002)
+               (cs "7.44 close invalid UTF-8 reason" (list (mf 136 (cp 1000 (bs (list 192 175))))) 1007)
+               (cs "7.45 close surrogate reason" (list (mf 136 (cp 1000 (bs (list 237 160 128))))) 1007))))
+
+  ;; Section 9: masking direction, minimal length encodings, 64-bit MSB and size limits.
+  (def sec9 () -> i64
+    (let ((z (zk)))
+      (len (list (cs "9.1 unmasked client text" (list (uf 129 "x")) 1002)
+                 (cs "9.2 unmasked client ping" (list (uf 137 "")) 1002)
+                 (cs "9.3 16-bit length for 5 bytes" (list (cat (bs (list 129 254 0 5)) z "hello")) 1002)
+                 (cs "9.4 16-bit length for 125 bytes" (list (cat (bs (list 130 254 0 125)) z (rep "a" 125))) 1002)
+                 (cs "9.5 64-bit length for 200 bytes" (list (cat (bs (list 130 255 0 0 0 0 0 0 0 200)) z (rep "a" 200))) 1002)
+                 (cs "9.6 64-bit length for 65535 bytes" (list (cat (bs (list 130 255 0 0 0 0 0 0 255 255)) z)) 1002)
+                 (cs "9.7 64-bit MSB set" (list (cat (bs (list 130 255 128 0 0 0 0 1 0 0)) z)) 1002)
+                 (cs "9.8 64-bit above fixnum" (list (cat (bs (list 130 255 127 255 255 255 255 255 255 255)) z)) 1009)
+                 (cs "9.9 frame above max-frame" (list (cat (bs (list 130 255 0 0 0 0 0 32 0 0)) z)) 1009)
+                 (cs "9.10 control via 16-bit length" (list (cat (bs (list 137 254 0 1)) z "p")) 1002)
+                 (cs "9.11 zero mask key accepted" (list (cat (bs (list 129 133)) z "hello")) 0)
+                 (chk1 "9.12 server frame masked rejected by client"
+                   (fx= (outcome (ws/ws-decode-server-frame (mf 129 "hi") 4096)) 1002))
+                 (chk1 "9.13 server frame unmasked accepted"
+                   (fx= (outcome (ws/ws-decode-server-frame (ws/ws-encode-frame t 1 "hi") 4096)) 0))
+                 (chk1 "9.14 server frame above max" (fx= (outcome (ws/ws-decode-server-frame (uf 130 (rep "a" 200)) 100)) 1009))
+                 (chk1 "9.15 mask symmetry"
+                   (match (ws/ws-decode-frame (mf 130 (bs (list 0 1 2 3 4 5 6 7 8 255))) t 64)
+                     ((ws/WsFrame d _) (equal (ws/wsframedata-payload d) (bs (list 0 1 2 3 4 5 6 7 8 255))))
+                     (_ nil)))))))
+)
