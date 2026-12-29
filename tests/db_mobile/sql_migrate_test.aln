@@ -8,7 +8,7 @@
 (import db_mobile.engine :as en)
 (import db_mobile.sql_migrate :as sm)
 (import step.sql_migrate_fixtures :only (expect error-code-p mk-test-tables mk-seeded-engine create
-                                         sql-count-p sql-error-p))
+                                         query-rows-p sql-count-p sql-counts-p sql-error-p))
 (import step.sql_migrate_plans :only (reopen-for-migration add-column nullable-column one-step step
                                       migrate-one-at-a-time apply-resumable plan-complete
                                       complete-progress-p))
@@ -33,18 +33,20 @@
     (and (chk "ascending plan versions validate" (expect (res/Ok ok) (funcall validate 3) ok))
          (chk "repeated plan version is refused as non-monotonic"
               (error-code-p 2 (funcall validate 2) sm/mig-err-code)))))
-;; A partly applied step resumes only when the stored integer range matches the planned upper bound.
-(def- resumed-upper-bound () -> bool
-  (let* ((note (lambda ((high i64)) -> sm/MigrateOp
-                 (nullable-column 1 "note" 4 'i64 (val/col-limit-int-range 0 high))))
+;; A partly applied step resumes only when the stored integer range matches both planned bounds.
+(def- resumed-range-bounds () -> bool
+  (let* ((note (lambda ((low i64) (high i64)) -> sm/MigrateOp
+                 (nullable-column 1 "note" 4 'i64 (val/col-limit-int-range low high))))
          (eng (reopen-for-migration (mk-test-tables)))
-         (v2 (car (migrate-one-at-a-time eng (list (funcall note 10)) nil)))
-         (plan (lambda ((high i64)) -> (list sm/MigrationStep)
-                 (one-step 3 "range" (funcall note high) (add-column 1 "age" 5)))))
+         (v2 (car (migrate-one-at-a-time eng (list (funcall note 0 10)) nil)))
+         (plan (lambda ((low i64) (high i64)) -> (list sm/MigrationStep)
+                 (one-step 3 "range" (funcall note low high) (add-column 1 "age" 5)))))
     (and (chk "equal integer range resumes the step"
-              (complete-progress-p (plan-complete v2 (funcall plan 10)) 3 1 1))
+              (complete-progress-p (plan-complete v2 (funcall plan 0 10)) 3 1 1))
          (chk "changed upper bound is a bad plan"
-              (error-code-p 1 (apply-resumable v2 (funcall plan 11)) sm/mig-err-code)))))
+              (error-code-p 1 (apply-resumable v2 (funcall plan 0 11)) sm/mig-err-code))
+         (chk "changed lower bound is a bad plan"
+              (error-code-p 1 (apply-resumable v2 (funcall plan 1 10)) sm/mig-err-code)))))
 ;; A sum equal to the smallest i61 stays an integer; one less becomes a real.
 (def- sum-at-i61-min () -> bool
   (let* ((low (dbt/DB-I61-MIN))
@@ -71,6 +73,26 @@
          (chk "JOIN ON equality runs" (sql-count-p snap (cat join "= orders.uid") 1000 5))
          (chk "JOIN ON inequality is a parse error"
               (sql-error-p snap (cat join "> orders.uid") 1000 1)))))
+;; A NULL literal matches no row even under !=, while IS NOT NULL keeps every row with a value.
+(def- null-literals () -> bool
+  (chk "NULL literal and IS NOT NULL row counts"
+       (sql-counts-p (en/engine-pub-snap (mk-seeded-engine)) 1000
+         (list (cons "SELECT id FROM users WHERE id != 9" 3)
+               (cons "SELECT id FROM users WHERE id != NULL" 0)
+               (cons "SELECT id FROM users WHERE id IS NULL" 0)
+               (cons "SELECT id FROM users WHERE id IS NOT NULL" 3)))))
+;; Rows that tie on the sort key keep scan order in both directions.
+(def- stable-order () -> bool
+  (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
+         (row (lambda ((id i64) (region str)) -> (vec dbt/DbVal)
+                (vec (dbt/DbInt id) (dbt/DbText region))))
+         (a (funcall row 1 "us")) (b (funcall row 2 "us")) (c (funcall row 3 "eu")))
+    (and (chk "ascending ties keep scan order"
+              (query-rows-p snap "SELECT id, region FROM users ORDER BY region ASC" rows
+                (equal rows (list c a b))))
+         (chk "descending ties keep scan order"
+              (query-rows-p snap "SELECT id, region FROM users ORDER BY region DESC" rows
+                (equal rows (list a b c)))))))
 
 ;; Give migration failures distinct result codes to identify regressions and mutation kills.
 (def- migration-resume-tests () -> i64
@@ -107,7 +129,8 @@
     ((not (g6-sql-repeated-order-key)) 6)
     ((not (g7-group-key-distinctness)) 21)
     ((not (g8-where-op-masks)) 22)
-    ((not (and (repeated-version) (resumed-upper-bound) (sum-at-i61-min) (sql-limit-and-join)))
+    ((not (and (repeated-version) (resumed-range-bounds) (sum-at-i61-min) (sql-limit-and-join)
+               (null-literals) (stable-order)))
      24)
     ((not (g9-mutation-gaps)) 30)
     (t (migration-resume-tests))))

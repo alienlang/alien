@@ -185,15 +185,23 @@
                  (index-counts-p live-idx 185 90 25)
                  (null (vs/admv-index-get live-idx 5)) (null (vs/admv-index-get live-idx 123))
                  (not (null (vs/admv-index-get live-idx 15))) (index-counts-p cmp-idx 185 0 0)
+                 ;; A base row and an overlay row past the first 64-slot chunk keep their own lanes.
+                 (equal (vs/admv-index-get live-idx 30) (vs/admv-index-get cmp-idx 30))
+                 (equal (vs/admv-index-get live-idx 15) (vs/admv-index-get cmp-idx 15))
                  (not (null t15)) (vc/vectoken-eq t15 (vc/make-vectoken 15 77))
+                 (equal (vs/admv-index-token live-idx 15) t15)
                  (hits-parity-p (vs/admv-search live-idx q 10 64 t nil)
                                 (vs/admv-search cmp-idx q 10 64 t nil))
                  (check-ok ((hf (vs/admv-search live-idx q 10 64 nil even-f)))
                    (and (fx= (len hf) 10) (not (hits-has-pk-p hf 2)) (not (hits-has-pk-p hf 122)))))))))))
 
+;; Require the same exact code from the view-backed and the eager decoder (0 when Ok).
+(def- both-decode-p ((raw str) (want i64)) -> bool
+  (and (fx= (err-code (vs/admv-decode raw)) want)
+       (fx= (err-code (vs/admv-decode-eager raw)) want)))
+
 ;; Reject a malformed snapshot with exactly VecBadSegment.
-(def- bad-snapshot-p ((raw str)) -> bool
-  (fx= (err-code (vs/admv-decode raw)) 6))
+(def- bad-snapshot-p ((raw str)) -> bool (both-decode-p raw 6))
 
 ;; Group 3: Adversarial corruption suite: every malformed snapshot MUST fail closed with VecBadSegment (code 6).
 (def- g3-adversarial-corruption () -> bool
@@ -205,7 +213,8 @@
              (l0-off (fx+ (bytes-u32-at raw 52) 24))
              (l0-nbr (fx+ l0-off 100))
              (bad-crc (cat (sub raw 0 (fx- n 1)) (bytes-byte (fxxor (char-code-at raw (fx- n 1)) 255)))))
-        (and (cases-pass-p
+        (and (both-decode-p raw 0)
+             (cases-pass-p
                (list "" (sub raw 0 40) (sub raw 0 (fx- n 8)) bad-crc
                      (with-crc (cat (sub raw 0 (fx- n 4)) "JUNK"))) bad-snapshot-p)
              (cases-pass-p
@@ -300,7 +309,7 @@
             (vec 0 0 0 (list 0 2 2 1 1 0)))
       (lambda ((row (tuple i64 i64 i64 (list i64))))
         (let* ((ml (at row 0)) (levels (cat (bytes-byte ml) (bytes-byte 0))))
-          (res/err-p (vs/admv-decode (craft-admh 1 0 ml (at row 1) 2 (at row 2) v2 levels (at row 3)))))))))
+          (bad-snapshot-p (craft-admh 1 0 ml (at row 1) 2 (at row 2) v2 levels (at row 3))))))))
 
 ;; Too many graph lanes must be rejected during header preflight.
 (def- rejects-oversized-graph-p () -> bool
@@ -313,6 +322,15 @@
     -> (res/Result vs/AdmvIndex vc/VecErr)
   (vs/admv-index-build tid cid (vc/MetricL2) (vec-len row) 4 16 (vec pk) (vec row) (vec tok)))
 
+;; An f64 cosine row rejects -0.0 where the norm stays 1, and a lane that breaks the unit norm.
+(def- rejects-bad-f64-lanes-p () -> bool
+  (check-ok ((ix (vs/admv-index-build 1 1 (vc/MetricCosine) 2 4 16 (vec 1) (vec (vec 0.0 1.0))
+                                      (vec (vc/make-vectoken 0 0)))))
+    (let ((raw (vs/admv-encode-f64 ix)))
+      ;; Patch the high word of lane 0 to -0.0, then of lane 1 to 2.0.
+      (and (both-decode-p raw 0) (bad-snapshot-p (patch-u32-re-crc raw 84 2147483648))
+           (bad-snapshot-p (patch-u32-re-crc raw 92 1073741824))))))
+
 ;; Reopening the L2 norm fixture must preserve the distance bits (norm 33570820.0).
 (def- l2-norm-parity-p () -> bool
   (let ((r0 (vec 4097.0 4097.0 1.0 1.0 0.0 0.0 0.0 0.0))
@@ -323,12 +341,19 @@
              (check-ok ((rx (vs/admv-decode snap)))
                (hits-parity-p (vs/admv-search ix q0 1 16 nil nil) (vs/admv-search rx q0 1 16 nil nil))))))))
 
-;; A snapshot with a live delta must preserve the replaced PK.
+;; A snapshot with a live delta must preserve the replaced PK in either lane width.
 (def- encode-keeps-live-delta-p () -> bool
   (check-ok ((ix0 (single-l2 1 1 7 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken 1 1)))
              (ix1 (vs/admv-insert ix0 7 (vec 0.0 1.0 0.0 0.0) (vc/make-vectoken 2 2)))
-             (rx (reopen ix1)))
-    (fx= (vs/admv-index-live-count rx) 1)))
+             (rx (reopen ix1))
+             (hdr (vs/admv-peek-header (vs/admv-encode-f64 ix1)))
+             (wide (vs/admv-decode (vs/admv-encode-f64 ix1))))
+    (and (fx= (vs/admvheader-flags hdr) (vs/ADMV-FLAG-F64))
+         (cases-pass-p (list rx wide)
+           (lambda ((ix vs/AdmvIndex))
+             (and (fx= (vs/admv-index-live-count ix) 1)
+                  (equal (vs/admv-index-get ix 7) (f32-vec-set (f32-vec-make 4 0.0) 1 1.0))
+                  (equal (vs/admv-index-token ix 7) (vc/make-vectoken 2 2))))))))
 
 ;; Preserve M=2 across a shard round-trip and reject duplicated PKs across shards.
 (def- small-shard-parity-p () -> bool
@@ -348,9 +373,9 @@
 (def- g5-adversarial-seal-regressions () -> bool
   (and (rejects-invalid-graphs-p) (rejects-oversized-graph-p)
        ;; Reject a lane pattern whose cosine norm exceeds the exact bound.
-       (res/err-p (vs/admv-decode (craft-admh 4096 1 0 0 1 0 (cos-bypass-f32-bytes 0 (strbuf-new 16384))
-                                             (bytes-byte 0) (list 0 0 0))))
-       (l2-norm-parity-p) (encode-keeps-live-delta-p) (small-shard-parity-p)))
+       (bad-snapshot-p (craft-admh 4096 1 0 0 1 0 (cos-bypass-f32-bytes 0 (strbuf-new 16384))
+                                   (bytes-byte 0) (list 0 0 0)))
+       (rejects-bad-f64-lanes-p) (l2-norm-parity-p) (encode-keeps-live-delta-p) (small-shard-parity-p)))
 
 ;; Insert and immediately delete n delta vectors in idx to leave n dead delta slots (tail-rec).
 (def- ins-del-delta-loop ((idx vs/AdmvIndex) (i i64) (n i64)) -> (res/Result vs/AdmvIndex vc/VecErr)
@@ -532,6 +557,11 @@
                  (equal want (vs/admv-encode-base-only updated)) (equal want (vs/admv-encode dead))
                  (exact-tie-hits-p (vs/admv-search dead q 3 16 t nil))
                  (exact-tie-hits-p (vs/admv-search dead q 3 16 t allow))
+                 ;; PK 3 is a hit until its overlay delete, even if a sparse allowlist names it.
+                 (expected-hits-p (vs/admv-search view q 3 16 t (map 3 t 4 t))
+                   (list (vc/make-vechit 3 0.0) (vc/make-vechit 4 0.0)))
+                 (expected-hits-p (vs/admv-search dead q 3 16 t (map 3 t 4 t))
+                   (list (vc/make-vechit 4 0.0)))
                  (sparse-full-heap-replace-p))))))))
 
 ;; Entrypoint: returns 0 when all groups pass, or 1-based failing group index.

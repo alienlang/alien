@@ -16,6 +16,7 @@
 (def- tickets () -> bool
   (and (h/hybrid-current-p (query) (h/make-hybridquery 7 "fir" "notes" 0))
        (stale-p (h/make-hybridquery 6 "fir" "notes" 0))
+       (stale-p (h/make-hybridquery 8 "fir" "notes" 0))
        (stale-p (h/make-hybridquery 7 "fire" "notes" 0))
        (stale-p (h/make-hybridquery 7 "fir" "books" 0))
        (stale-p (h/make-hybridquery 7 "fir" "notes" 10))))
@@ -56,12 +57,15 @@
     (and (same (merge-page (list p) (list r) 1) (list p) nil)
          (same (merge-page nil (list p r) 1) (list r) (list r)))))
 
-;; Held keys fence replies for deleted, edited, paged-out, or acknowledged rows.
+;; Held keys fence replies for deleted, edited, paged-out, or acknowledged rows, not pending edits.
 (def- protected () -> bool
   (let* ((held (map "gone" nil "edited" t "paged" t "ack" t)) (ok (hit "visible" 3)) (ack (hit "ack" 99))
          (stale (list (hit "gone" 1) (hit "edited" 2) (hit "paged" 7) (hit "ack" 0)))
-         (out (h/hybrid-merge-held (query) (query) (list ack) (cons ok stale) held 4)))
-    (and (same (h/hybrid-merge-held (query) (query) nil stale held 1) nil nil)
+         (out (h/hybrid-merge-held (query) (query) (list ack) (cons ok stale) held 4))
+         (edit (h/make-hybridhit "ack" 5 t)) (mine (list edit)) (both (list edit ok)))
+    (and (same (merge-page mine (list ok) 2) both (list ok))
+         (same (h/hybrid-merge-held (query) (query) mine (cons ok stale) held 2) both (list ok))
+         (same (h/hybrid-merge-held (query) (query) nil stale held 1) nil nil)
          (same out (list ok ack) (list ok)))))
 
 ;; Pinned items can displace the end of a remote page. Recover it in order.
