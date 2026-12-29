@@ -4,7 +4,8 @@
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_rnn_vad :as nrv)
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
-(import audio_rt_ref_helpers :only (lcg lcg-unit noise-list f64v start out-chan region near-abs run-block checked-state))
+(import audio_rt.nodes_rnn_vad_fft :as rvfft)
+(import audio_rt_ref_helpers :only (lcg lcg-unit noise-list f64v start out-chan region near-abs run-block checked-state mono channel))
 (import audio_rt_test_helpers :only (first-fail fabs))
 (import dsp.sample_helpers :only (ref-tanh ref-logistic vector-power))
 ;; ---- Numbers ----
@@ -123,5 +124,162 @@
 ;; Group 2.
 (def- t-trace ((fused bool)) -> bool
   (let ((prog (nrv/features-trace-program fused))) (trace-run prog (net) (start prog 24000) 0 (blank 8 nil) (zeros24) 0)))
+;; ---- Appended spec hardening (independent equations, appended after Group 2) ----
+;; Exact f64 tanh from its exponential definition (independent of the LUT).
+(def- spec-tanh ((x f64)) -> f64
+  (let ((e (mp/exp (f64* 2.0 x)))) (f64/ (f64- e 1.0) (f64+ e 1.0))))
+;; Exact sigmoid from the spec identity `0.5 + 0.5 * tanh(0.5 * x)`.
+(def- spec-sigmoid ((x f64)) -> f64 (f64+ 0.5 (f64* 0.5 (spec-tanh (f64* 0.5 x)))))
+;; Check one input by index for BOTH outputs (exact for nan/inf/limits, spec otherwise).
+;; Limits `8.0`/`-8.0`/`7.99`/`-7.99` use `5e-8` (below `1e-7`) so `7.9` for `8.0` FAILS.
+;; Negatives and `+/-inf` are checked for BOTH, so `0.99` for all `x < 0` FAILS.
+(def- tansig-one ((x f64) (tv f64-vec) (sv f64-vec) (i i64)) -> bool
+  (cond
+    ((fx= i 0) (and (f64= (f64-vec-ref tv i) 1.0) (f64= (f64-vec-ref sv i) 1.0)))
+    ((fx= i 1) (and (f64= (f64-vec-ref tv i) 1.0) (f64= (f64-vec-ref sv i) 1.0)))
+    ((fx= i 2) (and (f64= (f64-vec-ref tv i) -1.0) (f64= (f64-vec-ref sv i) 0.0)))
+    ((fx= i 3) (and (f64< (fabs (f64- (f64-vec-ref tv i) 1.0)) 5.0e-8)
+                    (f64< (fabs (f64- (f64-vec-ref sv i) (spec-sigmoid 8.0))) 1.0e-6)))
+    ((fx= i 4) (and (f64< (fabs (f64- (f64-vec-ref tv i) -1.0)) 5.0e-8)
+                    (f64< (fabs (f64- (f64-vec-ref sv i) (spec-sigmoid -8.0))) 1.0e-6)))
+    ((fx= i 5) (and (f64= (f64-vec-ref tv i) 0.0) (f64= (f64-vec-ref sv i) 0.5)))
+    ((fx= i 12) (and (f64< (fabs (f64- (f64-vec-ref tv i) 1.0)) 5.0e-8)
+                     (f64< (fabs (f64- (f64-vec-ref sv i) (spec-sigmoid 7.99))) 1.0e-6)))
+    ((fx= i 13) (and (f64< (fabs (f64- (f64-vec-ref tv i) -1.0)) 5.0e-8)
+                     (f64< (fabs (f64- (f64-vec-ref sv i) (spec-sigmoid -7.99))) 1.0e-6)))
+    (t (and (f64< (fabs (f64- (f64-vec-ref tv i) (spec-tanh x))) 1.0e-6)
+            (f64< (fabs (f64- (f64-vec-ref sv i) (spec-sigmoid x))) 1.0e-6)))))
+;; Check ALL 20 inputs for BOTH `tansig` and `sigmoid` (negatives and inf included).
+(def- tansig-all ((xs (list f64)) (tv f64-vec) (sv f64-vec) (i i64)) -> bool
+  (or (null xs)
+      (and (tansig-one (car xs) tv sv i)
+           (tansig-all (cdr xs) tv sv (fx+ i 1)))))
+;; Check exact antisymmetry for `tansig` pairs `i,i+1` up to `n` (positive/negative).
+(def- tansig-pairs ((tv f64-vec) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (and (f64= (f64-vec-ref tv i) (f64- 0.0 (f64-vec-ref tv (fx+ i 1))))
+           (tansig-pairs tv (fx+ i 2) n))))
+;; Direct spec test of `TansigApproximated` / `SigmoidApproximated`.
+(def- check-tansig-one ((fused bool)) -> bool
+  (let* ((p (nrv/tansig-test-program fused))
+         (s0 (start p 24000))
+         (nan (f64/ 0.0 0.0))
+         (pinf (f64/ 1.0 0.0))
+         (ninf (f64/ -1.0 0.0))
+         (xs (list nan pinf ninf 8.0 -8.0 0.0 0.5 -0.5 1.37 -1.37 4.2 -4.2 7.99 -7.99 0.01 -0.01 3.5 -3.5 5.5 -5.5))
+         (o (mono p s0 xs (len xs)))
+         (tv (f64v (channel o 0)))
+         (sv (f64v (channel o 1))))
+    (and (fx= (f64-vec-len tv) 20) (fx= (f64-vec-len sv) 20)
+         (tansig-all xs tv sv 0)
+         (tansig-pairs tv 6 20))))
+;; Build a list of `n` copies of `v` (test-local, independent of helpers).
+(def- rep-loc ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (rep-loc (fx- n 1) v (cons v acc))))
+;; Impulse at sample 0 (`1` then zeros) for the FFT flat-spectrum check.
+(def- impulse480 ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= n 480) acc (impulse480 (fx+ n 1) (cons (if (fx= n 0) 1.0 0.0) acc))))
+;; Closed-form DFT check for the 480-pt program (impulse and DC).
+(def- fft-impulse-ok ((fused bool)) -> bool
+  (let* ((p (rvfft/fft480-test-program fused nil))
+         (s0 (start p 24000))
+         (o0 (mono p s0 (reverse (impulse480 0 nil)) 480))
+         (o (mono p (sc/schedout-state o0) (rep-loc 480 0.0 nil) 480))
+         (got (out-chan o 0))
+         (ok (f64< (fabs (f64- (f64-vec-ref got 0) 1.0)) 1e-4)))
+    (and (f64< (fabs (f64- (f64-vec-ref got 0) 1.0)) 1e-3)
+         (f64< (fabs (f64- (f64-vec-ref got 1) 1.0)) 1e-3)
+         (f64< (fabs (f64-vec-ref got 3)) 1e-3)
+         ok)))
+;; DC spectrum check: constant `1` gives `480` at DC and `0` elsewhere.
+(def- fft-dc-ok ((fused bool)) -> bool
+  (let* ((p (rvfft/fft480-test-program fused nil))
+         (s0 (start p 24000))
+         (o0 (mono p s0 (rep-loc 480 1.0 nil) 480))
+         (o (mono p (sc/schedout-state o0) (rep-loc 480 0.0 nil) 480))
+         (got (out-chan o 0)))
+    (and (f64< (fabs (f64- (f64-vec-ref got 0) 480.0)) 0.05)
+         (f64< (fabs (f64-vec-ref got 1)) 0.05)
+         (f64< (fabs (f64-vec-ref got 2)) 0.05)
+         (f64< (fabs (f64-vec-ref got 3)) 0.05))))
+;; Exact f64 DFT bin `k` of 480-sample vector `xs` (naive sum, independent of FFT).
+(def- dft480-bin ((xs f64-vec) (k i64) (n i64) (sr f64) (sm f64)) -> (pair f64 f64)
+  (if (fx>= n 480) (cons sr sm)
+    (let* ((ang (f64/ (f64* -6.2831853071795864769 (f64 (fx* k n))) 480.0))
+           (x (f64-vec-ref xs n)))
+      (dft480-bin xs k (fx+ n 1) (f64+ sr (f64* x (mp/cos ang))) (f64+ sm (f64* x (mp/sin ang)))))))
+;; Relative L2 between PFFFT output and exact DFT (all 240 bins plus Nyquist).
+(def- fft480-l2 ((xs f64-vec) (got f64-vec) (k i64) (err2 f64) (ref2 f64)) -> (pair f64 f64)
+  (if (fx>= k 240)
+    (let* ((nyq (car (dft480-bin xs 240 0 0.0 0.0)))
+           (d (f64- (f64-vec-ref got 1) nyq)))
+      (cons (f64+ err2 (f64* d d)) (f64+ ref2 (f64* nyq nyq))))
+    (let ((b (dft480-bin xs k 0 0.0 0.0)))
+      (if (fx= k 0)
+        (let ((d (f64- (f64-vec-ref got 0) (car b))))
+          (fft480-l2 xs got 1 (f64+ err2 (f64* d d)) (f64+ ref2 (f64* (car b) (car b)))))
+        (let* ((dr (f64- (f64-vec-ref got (fxshl k 1)) (car b)))
+               (dm (f64- (f64-vec-ref got (fx+ (fxshl k 1) 1)) (cdr b))))
+          (fft480-l2 xs got (fx+ k 1) (f64+ err2 (f64+ (f64* dr dr) (f64* dm dm)))
+                     (f64+ ref2 (f64+ (f64* (car b) (car b)) (f64* (cdr b) (cdr b))))))))))
+;; Deterministic mixed-tone signal for the DFT check.
+(def- dft-sig ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 480) (reverse acc)
+    (dft-sig (fx+ i 1) (cons (f64+ (f64* 4500.0 (mp/sin (f64* 0.173 (f64 i))))
+                                (f64+ (f64* 3100.0 (mp/cos (f64* 0.791 (f64 i))))
+                                      (f64* 1800.0 (mp/sin (f64* 2.13 (f64 i))))))
+                              acc))))
+;; Random-signal DFT accuracy for one profile.
+(def- fft-rand-ok ((fused bool)) -> bool
+  (let* ((sig (dft-sig 0 nil))
+         (sv (f64v sig))
+         (p (rvfft/fft480-test-program fused nil))
+         (s0 (start p 24000))
+         (o0 (mono p s0 sig 480))
+         (o (mono p (sc/schedout-state o0) (rep-loc 480 0.0 nil) 480))
+         (got (out-chan o 0))
+         (lr (fft480-l2 sv got 0 0.0 0.0))
+         (rel2 (f64/ (car lr) (f64+ (cdr lr) 1.0e-30))))
+    (f64< rel2 1.0e-10)))
+;; Sum of band energies is the silence-gate total energy.
+(def- sum-eb ((tr f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i 20) acc (sum-eb tr (fx+ i 1) (f64+ acc (f64-vec-ref tr i)))))
+;; One scaled-noise block: check the spec silence gate and speech gate.
+;; The block program has one-block latency, so warm up once and read the second block.
+(def- silence-one ((prog sc/Program) (amp f64) (seed i64)) -> bool
+  (let* ((st (start prog 24000))
+         (pr (noise-list 240 amp seed nil))
+         (xs (car pr))
+         (st1 (sc/schedout-state (sc/sched-process prog st (list xs) 240)))
+         (o (sc/sched-process prog st1 (list xs) 240))
+         (tr (out-chan o 0))
+         (tot (sum-eb tr 0 0.0))
+         (is-sil (f64-vec-ref tr 62))
+         (prob (f64-vec-ref tr 63)))
+    (and (f64= is-sil (if (f64< tot 0.04) 1.0 0.0))
+      (or (f64= is-sil 0.0) (f64= prob 0.0))
+      (f64> prob -0.001)
+      (f64< prob 1.001))))
+;; Silence gate sweep across log-spaced amplitudes (independent `0.04` law).
+;; `0.9/47` gives `tot ~0.037` (JUST BELOW `0.04`, above `0.03`), so `0.04 -> 0.03` FAILS.
+(def- t-silence-law ((fused bool)) -> bool
+  (let ((prog (nrv/features-trace-program fused)))
+    (and (silence-one prog 0.0 7)
+         (silence-one prog 0.2 11)
+         (silence-one prog 0.5 13)
+         (silence-one prog 0.8 17)
+         (silence-one prog 0.9 47)
+         (silence-one prog 1.0 19)
+         (silence-one prog 10.0 23)
+         (silence-one prog 50.0 29)
+         (silence-one prog 200.0 31)
+         (silence-one prog 900.0 37)
+         (silence-one prog 3000.0 41))))
+;; Appended groups: activations, FFT, and silence law (original groups 1-4 kept first).
+(def- t-tansig-all () -> bool (and (check-tansig-one t) (check-tansig-one nil)))
+(def- t-fft-all () -> bool (and (fft-impulse-ok t) (fft-impulse-ok nil) (fft-dc-ok t) (fft-dc-ok nil) (fft-rand-ok t) (fft-rand-ok nil)))
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (first-fail (list (t-net t) (t-net nil) (t-trace t) (t-trace nil)) 1))
+(def main () -> i64
+  (first-fail (list (t-net t) (t-net nil) (t-trace t) (t-trace nil) (t-tansig-all) (t-fft-all)
+                    (t-silence-law t) (t-silence-law nil))
+                1))

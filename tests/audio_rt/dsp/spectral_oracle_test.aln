@@ -6,6 +6,7 @@
           suite-jobs run-tasks parity-flags c11-object prebuild-c11)
   (import sh :as sh)
   (import str :as s)
+  (import ml.math_pure :as mp)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.ir :as ir)
   (import audio_rt.sched :as sc)
@@ -281,6 +282,138 @@
            (a (sched-block p (sched-start p 48000 nil) (list (impulse 64 1.0) zero) 64))
            (ys (sc/schedout-outs (sched-block p (sc/schedout-state a) (list zero zero) 64))))
       (delta-bins (car ys) (cadr ys) 0)))
+  ;; Repeated f64 `v` `n` times (test-local, independent of helpers).
+  (def- rep-spec ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (rep-spec (fx- n 1) v (cons v acc))))
+  ;; Absolute value in f64 (test-local).
+  (def- fabs-spec ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; STFT DC must reconstruct `1.0` on ALL 256 samples with the sqrt-Hann COLA law.
+  ;; Hann-for-sqrt-Hann and half-of-z0 (sample 128 = `0.5`) FAIL.
+  (def- stft-dc-run ((p sc/Program) (st sc/SchedState) (b i64) (dc (list f64))) -> (list f64)
+    (if (fx= b 6)
+      (car (sc/schedout-outs (sched-block p st (list dc) 256)))
+      (let ((o (sched-block p st (list dc) 256)))
+        (stft-dc-run p (sc/schedout-state o) (fx+ b 1) dc))))
+  ;; True when every sample in `xs` reconstructs `1.0` within `0.001`.
+  (def- stft-dc-all ((xs (list f64))) -> bool
+    (or (null xs)
+        (and (f64< (fabs-spec (f64- (car xs) 1.0)) 0.001)
+             (stft-dc-all (cdr xs)))))
+  (def- check-stft-dc () -> bool
+    (let* ((p (nsp/stft-ola-program 512 t))
+           (st (sched-start p 48000 nil))
+           (dc (rep-spec 256 1.0 nil))
+           (got (stft-dc-run p st 0 dc)))
+      (and (fx= (len got) 256) (stft-dc-all got))))
+  ;; Log-mel of silence is `ln(1e-10)` for all 40 mels.
+  (def- logmel-silence-run ((p sc/Program) (st sc/SchedState) (b i64) (z (list f64))) -> f64-vec
+    (if (fx= b 5)
+      (f64v-spec (car (sc/schedout-outs (sched-block p st (list z) 128))))
+      (let ((o (sched-block p st (list z) 128)))
+        (logmel-silence-run p (sc/schedout-state o) (fx+ b 1) z))))
+  (def- f64v-spec ((xs (list f64))) -> f64-vec
+    (f64v-loop xs 0 (f64-vec-make (len xs) 0.0)))
+  (def- f64v-loop ((xs (list f64)) (i i64) (v !f64-vec)) -> f64-vec
+    (if (null xs) v (f64v-loop (cdr xs) (fx+ i 1) (f64-vec-set v i (car xs)))))
+  ;; True when all 40 log-mel bands equal `want` within `0.002` (band 1 = `0.0` FAILS).
+  (def- logmel-all ((got f64-vec) (i i64) (want f64)) -> bool
+    (or (fx>= i 40)
+        (and (f64< (fabs-spec (f64- (f64-vec-ref got i) want)) 0.002)
+             (logmel-all got (fx+ i 1) want))))
+  (def- check-logmel-silence () -> bool
+    (let* ((p (nsp/logmel-program 512 128 40 16000 0.0 8000.0 t))
+           (st (sched-start p 16000 nil))
+           (z (rep-spec 128 0.0 nil))
+           (got (logmel-silence-run p st 0 z))
+           (want (mp/log 1.0e-10)))
+      (and (fx>= (f64-vec-len got) 40) (logmel-all got 0 want))))
+  ;; Fixed stereo room-IR taps (0, 1, 511, 1023) computed independently in Python (`math.exp`)
+  ;; so a miscompiled `mp/exp` cannot pass by sharing the library's own math routine.
+  (def- room-fixed-taps-ok ((vl f64-vec) (vr f64-vec)) -> bool
+    (and (fx= (f64-vec-len vl) 1024)
+         (fx= (f64-vec-len vr) 1024)
+         (f64< (fabs-spec (f64- (f64-vec-ref vl 0) 0.5)) 1e-9)
+         (f64< (fabs-spec (f64- (f64-vec-ref vr 0) 0.5)) 1e-9)
+         (f64< (fabs-spec (f64- (f64-vec-ref vl 1) 0.006516145717)) 1e-9)
+         (f64< (fabs-spec (f64- (f64-vec-ref vr 1) 0.022182566037)) 1e-9)
+         (f64< (fabs-spec (f64- (f64-vec-ref vl 511) -0.020940050189)) 1e-9)
+         (f64< (fabs-spec (f64- (f64-vec-ref vr 511) -0.029741196571)) 1e-9)
+         (f64< (fabs-spec (f64- (f64-vec-ref vl 1023) 0.032480515787)) 1e-9)
+         (f64< (fabs-spec (f64- (f64-vec-ref vr 1023) -0.032783800900)) 1e-9)))
+  ;; True when `a` and `b` are sample-by-sample equal (exact `f64=`, same length).
+  (def- vec-eq ((a f64-vec) (b f64-vec) (i i64)) -> bool
+    (if (fx>= i (f64-vec-len a))
+      (fx= (f64-vec-len a) (f64-vec-len b))
+      (and (f64= (f64-vec-ref a i) (f64-vec-ref b i))
+           (vec-eq a b (fx+ i 1)))))
+  ;; True when both channels of `got` match the `48,000 Hz` fallback vectors `(vl, vr)`.
+  (def- ir-pair-eq ((got (pair f64-vec f64-vec)) (vl f64-vec) (vr f64-vec)) -> bool
+    (and (fx= (f64-vec-len (car got)) 1024)
+         (fx= (f64-vec-len (cdr got)) 1024)
+         (vec-eq (car got) vl 0)
+         (vec-eq (cdr got) vr 0)))
+  ;; Synthetic room IR: independent fixed taps (0, 1, 511, 1023) and fail-closed edges.
+  ;; NaN, +Inf, 0, and negative sample rates must all fall back to `48,000 Hz` on both channels.
+  (def- check-room-ir () -> bool
+    (let* ((irs (nsp/make-synth-room-ir 1024 48000.0))
+           (vl (car irs))
+           (vr (cdr irs))
+           (nan (f64/ 0.0 0.0))
+           (pinf (f64/ 1.0 0.0))
+           (bad-nan (nsp/make-synth-room-ir 1024 nan))
+           (bad-inf (nsp/make-synth-room-ir 1024 pinf))
+           (bad-zero (nsp/make-synth-room-ir 1024 0.0))
+           (bad-neg (nsp/make-synth-room-ir 1024 -48000.0))
+           (bad0 (nsp/make-synth-room-ir 0 48000.0))
+           (badbig (nsp/make-synth-room-ir 33554433 48000.0)))
+      (and (room-fixed-taps-ok vl vr)
+           (ir-pair-eq bad-nan vl vr)
+           (ir-pair-eq bad-inf vl vr)
+           (ir-pair-eq bad-zero vl vr)
+           (ir-pair-eq bad-neg vl vr)
+           (fx= (f64-vec-len (car bad0)) 0)
+           (fx= (f64-vec-len (cdr bad0)) 0)
+           (fx= (f64-vec-len (car badbig)) 0)
+           (fx= (f64-vec-len (cdr badbig)) 0))))
+  ;; W4 convolution of an impulse is the room IR delayed by 128 samples.
+  ;; Accumulate BOTH output channels as lists (no affinity tricks needed here).
+  (def- conv-impulse-run ((p sc/Program) (st sc/SchedState) (b i64) (insail (list (list f64)))
+                           (accL (list (list f64))) (accR (list (list f64)))) -> (pair (list (list f64)) (list (list f64)))
+    (if (fx= b 9)
+      (cons (reverse accL) (reverse accR))
+      (let* ((o (sched-block p st insail 128))
+             (outs (sc/schedout-outs o)))
+        (conv-impulse-run p (sc/schedout-state o) (fx+ b 1) (list (rep-spec 128 0.0 nil) (rep-spec 128 0.0 nil))
+                          (cons (nth 0 outs) accL) (cons (nth 1 outs) accR)))))
+  ;; True when every sample in `blk` is within `1e-5` of `0.0` (single-precision).
+  (def- blk-zero ((blk (list f64))) -> bool
+    (or (null blk)
+        (and (f64< (fabs-spec (car blk)) 1.0e-5)
+             (blk-zero (cdr blk)))))
+  ;; True when `blk` matches `ir[i..]` within `1e-5` (single-precision, NOT `0.02`).
+  (def- blk-ir ((blk (list f64)) (ir f64-vec) (i i64)) -> bool
+    (or (null blk)
+        (and (f64< (fabs-spec (f64- (car blk) (f64-vec-ref ir i))) 1.0e-5)
+             (blk-ir (cdr blk) ir (fx+ i 1)))))
+  ;; True when left blocks match delayed IR and right blocks are all zero.
+  ;; `b0` is latency zeros, `b1..b8` are `IR[(b-1)*128..]`, right is always zero.
+  (def- conv-all ((ls (list (list f64))) (rs (list (list f64))) (ir f64-vec) (b i64)) -> bool
+    (cond
+      ((and (null ls) (null rs)) (fx= b 9))
+      ((or (null ls) (null rs)) nil)
+      ((fx= b 0) (and (fx= (len (car ls)) 128) (fx= (len (car rs)) 128)
+                      (blk-zero (car ls)) (blk-zero (car rs))
+                      (conv-all (cdr ls) (cdr rs) ir 1)))
+      (t (and (fx= (len (car ls)) 128) (fx= (len (car rs)) 128)
+              (blk-ir (car ls) ir (fx* (fx- b 1) 128)) (blk-zero (car rs))
+              (conv-all (cdr ls) (cdr rs) ir (fx+ b 1))))))
+  (def- check-conv-impulse-left () -> bool
+    (let* ((irs (nsp/make-synth-room-ir 1024 48000.0))
+           (p (nsp/w4-conv-reverb-program "spec_imp" (car irs) (cdr irs) 8 t))
+           (st (sched-start p 48000 nil))
+           (imp (cons 1.0 (rep-spec 127 0.0 nil)))
+           (got (conv-impulse-run p st 0 (list imp (rep-spec 128 0.0 nil)) nil nil)))
+      (conv-all (car got) (cdr got) (car irs) 0)))
   ;; Check guards and live parity independently of any one host tool.
   (def check-spectral () -> i64 (!io !fs !fs-ro !exec !try)
     (cond
@@ -289,6 +422,10 @@
       ((not (check-pool-surplus)) (print-err "[FAIL] spectral_oracle: pool error does not name the doubled job") 1)
       ((not (and (check-conv-impulse t) (check-conv-impulse nil))) 1)
       ((not (and (check-delta-dft t) (check-delta-dft nil))) 1)
+      ((not (check-stft-dc)) (print-err "[FAIL] spectral_oracle: STFT DC COLA failed") 1)
+      ((not (check-logmel-silence)) (print-err "[FAIL] spectral_oracle: log-mel silence law failed") 1)
+      ((not (check-room-ir)) (print-err "[FAIL] spectral_oracle: room IR envelope failed") 1)
+      ((not (check-conv-impulse-left)) (print-err "[FAIL] spectral_oracle: convolution impulse failed") 1)
       (t (sh/with-temp-dir "adsp_spec_oracle"
         (lambda ((dir str)) (spectral-cases (hosts "spectral_oracle_test" "bun") dir
           (list (list "W4 convolution" kw4/w4-conv-reverb-short 48000 9) (list "W5 Freeverb" kw4/w5-freeverb 48000 16)
