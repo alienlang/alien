@@ -1,8 +1,7 @@
 /**
- * Alien Mobile Media Web / Wasm32 SDK (razor-thin JS/Wasm32 boundary shim).
- * Enforces 0 host imports, exact 22/27/28 export allowlists with kind checks,
- * fixed exchange buffers, fresh memory views after Wasm calls,
- * fail-closed instance poisoning on traps or 0/-8 sentinels, and one new instance per call for a full heap.
+ * Alien Mobile Media Web / Wasm32 SDK (razor-thin JS/Wasm32 boundary shim). Enforces 0 host imports, exact
+ * 22/27/28 export allowlists with kind checks, fixed exchange buffers, fresh memory views after Wasm calls,
+ * fail-closed poisoning on traps or 0/-8 sentinels, and one new instance per call for a full heap.
  */
 
 export const AMM_OK = 0, AMM_ERR_INVALID_ARG = 1, AMM_ERR_UNSUPPORTED_FORMAT = 2;
@@ -13,13 +12,10 @@ export const AMM_PIX_GRAY8 = 1, AMM_PIX_RGB8 = 2, AMM_PIX_RGBA8 = 3;
 export const AMM_FMT_PNG = 1, AMM_FMT_WEBP_LL = 2, AMM_FMT_WEBP_VP8 = 3, AMM_FMT_JPEG = 4;
 export const AMM_FMT_GIF = 5, AMM_FMT_BMP = 6, AMM_FMT_WEBP_ANIM = 7;
 
-export const WASM_EXCHANGE_IN_BYTES = 16 * 1024 * 1024;
-export const WASM_EXCHANGE_OUT_BYTES = 16 * 1024 * 1024;
+export const WASM_EXCHANGE_IN_BYTES = 16 * 1024 * 1024, WASM_EXCHANGE_OUT_BYTES = 16 * 1024 * 1024;
 export const WASM_EXCHANGE_MAX_BYTES = 64 * 1024 * 1024;
 
-const U32_MAX = 0xffffffff;
-const HEAP_FULL = 'LispError: Out of memory:';
-const U60_MAX = (1n << 60n) - 1n;
+const U32_MAX = 0xffffffff, U60_MAX = (1n << 60n) - 1n, HEAP_FULL = 'LispError: Out of memory:';
 const textDecoder = new TextDecoder('utf-8');
 const typedProto = Object.getPrototypeOf(Uint8Array.prototype);
 const u8ByteLength = Object.getOwnPropertyDescriptor(typedProto, 'byteLength').get;
@@ -43,45 +39,35 @@ export const FULL_EXPORTS = Object.freeze([...FULL_W12_EXPORTS, 'amm_wasm_decode
 
 export class AlienMediaError extends Error {
   constructor(code, message) {
-    super(message || `AlienMediaError(${code})`);
-    this.name = 'AlienMediaError';
-    this.code = code;
+    super(message || `AlienMediaError(${code})`); this.name = 'AlienMediaError'; this.code = code;
   }
 }
 
 const fail = (code, msg) => { throw new AlienMediaError(code, msg); };
+const invalid = (msg) => fail(AMM_ERR_INVALID_ARG, msg);
 
 const checkCap = (n, cap, key = 'inCap') => n > cap ? fail(AMM_ERR_LIMIT_EXCEEDED, `amm: ${key} needs ${n} bytes (have ${cap})`) : n;
 const isErrCode = (rc) => Number.isInteger(rc) && rc < 0 && rc >= -AMM_ERR_PROFILE_DISABLED;
 
 function u8Len(data, label) {
   const n = u8Tag.call(data) === 'Uint8Array' ? u8ByteLength.call(data) : 0;
-  if (!n) fail(AMM_ERR_INVALID_ARG, `amm: ${label} must be non-empty Uint8Array`);
+  if (!n) invalid(`amm: ${label} must be non-empty Uint8Array`);
   return n;
 }
 
 function checkInt(val, min, max, name, asBig = false) {
   const num = typeof val === 'number', wide = max === U60_MAX;
-  if (!num && typeof val !== 'bigint') fail(AMM_ERR_INVALID_ARG, `amm: ${name} must be an integer${wide ? ' or bigint' : ''}`);
-  if ((num && !Number.isSafeInteger(val)) || val < min || val > max) {
-    fail(AMM_ERR_INVALID_ARG, `amm: ${name} out of range [${min}, ${wide ? '2^60-1' : max}]`);
-  }
+  if (!num && typeof val !== 'bigint') invalid(`amm: ${name} must be an integer${wide ? ' or bigint' : ''}`);
+  if ((num && !Number.isSafeInteger(val)) || val < min || val > max) invalid(`amm: ${name} out of range [${min}, ${wide ? '2^60-1' : max}]`);
   return asBig ? BigInt(val) : Number(val);
 }
 
-function checkBool(val, name) {
-  if (typeof val !== 'boolean') fail(AMM_ERR_INVALID_ARG, `amm: ${name} must be a boolean`);
-}
-
-function checkObject(val, name) {
-  if (val === null || typeof val !== 'object') fail(AMM_ERR_INVALID_ARG, `amm: ${name} must be an object`);
-}
+function checkBool(val, name) { if (typeof val !== 'boolean') invalid(`amm: ${name} must be a boolean`); }
+function checkObject(val, name) { if (val === null || typeof val !== 'object') invalid(`amm: ${name} must be an object`); }
 
 export function defaultWasmLimits() {
-  return {
-    maxWidth: 2048, maxHeight: 2048, maxPixels: 4_194_304, maxBytes: 16_777_216,
-    maxFrames: 16, maxInputBytes: 8_388_608, maxOutputBytes: 8_388_608, autoOrient: true,
-  };
+  return { maxWidth: 2048, maxHeight: 2048, maxPixels: 4_194_304, maxBytes: 16_777_216,
+    maxFrames: 16, maxInputBytes: 8_388_608, maxOutputBytes: 8_388_608, autoOrient: true };
 }
 
 export function encodeWireLimits(limits = {}) {
@@ -104,14 +90,13 @@ function matchesExports(exps, names) {
 
 function verifyExactExports(mod, expectedProfile) {
   if (expectedProfile !== undefined && expectedProfile !== 0 && expectedProfile !== 1) {
-    const got = typeof expectedProfile === 'number' ? expectedProfile : typeof expectedProfile;
-    fail(AMM_ERR_INVALID_ARG, `amm: expectedProfile must be 0 or 1 (got ${got})`);
+    invalid(`amm: expectedProfile must be 0 or 1 (got ${typeof expectedProfile === 'number' ? expectedProfile : typeof expectedProfile})`);
   }
   const exps = WebAssembly.Module.exports(mod);
   const isDec = matchesExports(exps, DECODE_EXPORTS), isFull = matchesExports(exps, FULL_EXPORTS) || matchesExports(exps, FULL_W12_EXPORTS);
   if (expectedProfile !== 1 && isDec) return 0;
   if (expectedProfile !== 0 && isFull) return 1;
-  fail(AMM_ERR_INVALID_ARG, `amm: wasm export allowlist mismatch (got ${exps.length} exports)`);
+  invalid(`amm: wasm export allowlist mismatch (got ${exps.length} exports)`);
 }
 
 export class AlienMediaWasm {
@@ -119,9 +104,8 @@ export class AlienMediaWasm {
     checkObject(options, 'options');
     const mod = wasmSource instanceof WebAssembly.Module ? wasmSource : new WebAssembly.Module(wasmSource);
     const n = WebAssembly.Module.imports(mod).length;
-    if (n !== 0) fail(AMM_ERR_INVALID_ARG, `wasm module has ${n} imports (expected 0)`);
-    this._profileLevel = verifyExactExports(mod, options.expectedProfile);
-    this._module = mod;
+    if (n !== 0) invalid(`wasm module has ${n} imports (expected 0)`);
+    this._profileLevel = verifyExactExports(mod, options.expectedProfile); this._module = mod;
     this._inCap = checkInt(options.inCap ?? WASM_EXCHANGE_IN_BYTES, 1, WASM_EXCHANGE_MAX_BYTES, 'inCap');
     this._outCap = checkInt(options.outCap ?? WASM_EXCHANGE_OUT_BYTES, 1, WASM_EXCHANGE_MAX_BYTES, 'outCap');
     this._trapped = this._disposed = this._used = false;
@@ -133,26 +117,20 @@ export class AlienMediaWasm {
     const e = new WebAssembly.Instance(this._module, {}).exports, initRc = Number(e.alien_lib_init());
     if (initRc !== 0) fail(AMM_ERR_TRAPPED, `alien_lib_init failed with ${initRc}`);
     const level = Number(e.amm_profile_level());
-    if (level !== this._profileLevel) {
-      fail(AMM_ERR_INVALID_ARG, `amm_profile_level (${level}) does not match export profile (${this._profileLevel})`);
-    }
-    const specs = [this._inCap, this._outCap, 56, 32, 512];
-    const ptrs = specs.map((n) => Number(e.alien_wasm_alloc(n)) >>> 0);
+    if (level !== this._profileLevel) invalid(`amm_profile_level (${level}) does not match export profile (${this._profileLevel})`);
+    const specs = [this._inCap, this._outCap, 56, 32, 512], ptrs = specs.map((n) => Number(e.alien_wasm_alloc(n)) >>> 0);
     if (ptrs.some((p) => !p)) fail(AMM_ERR_OOM, 'failed to allocate Wasm32 exchange buffers');
     if (!ptrs.every((p, i) => p + specs[i] <= e.memory.buffer.byteLength)) fail(AMM_ERR_TRAPPED, 'Wasm32 exchange buffers exceed linear memory');
-    [this._inPtr, this._outPtr, this._limPtr, this._metaPtr, this._errPtr] = ptrs;
-    this._exports = e;
+    [this._inPtr, this._outPtr, this._limPtr, this._metaPtr, this._errPtr] = ptrs; this._exports = e;
   }
 
   // Runs fn in a new instance on the staged input and first lets go of the full one.
   _renew(fn) {
     const input = this._sliceSpan(this._inPtr, this._inLen, 'input'), limits = this._sliceSpan(this._limPtr, 56, 'limits');
-    this._exports = null;
-    this._renewed = true;
+    this._exports = null; this._renewed = true;
     this._guard('new Wasm instance', () => this._open());
     if (this._disposed) { this.dispose(); this._ensureAlive(); }
-    this._writeSpan(this._inPtr, input.length, input, 'input');
-    this._writeSpan(this._limPtr, 56, limits, 'limits');
+    this._writeSpan(this._inPtr, input.length, input, 'input'); this._writeSpan(this._limPtr, 56, limits, 'limits');
     return this._guard('Wasm export', fn);
   }
 
@@ -180,11 +158,7 @@ export class AlienMediaWasm {
     }
   }
 
-  _poison(reason) {
-    this._trapped = true;
-    this.dispose();
-    fail(AMM_ERR_TRAPPED, reason);
-  }
+  _poison(reason) { this._trapped = true; this.dispose(); fail(AMM_ERR_TRAPPED, reason); }
 
   _guard(label, fn) {
     try { return fn(this._exports); }
@@ -202,9 +176,7 @@ export class AlienMediaWasm {
     return (i) => dv.getUint32(i * 4, true);
   }
 
-  _checkErrCode(rc) {
-    if (isErrCode(rc)) fail(-rc, this._readLastError());
-  }
+  _checkErrCode(rc) { if (isErrCode(rc)) fail(-rc, this._readLastError()); }
 
   _expect1(rc, label) {
     this._checkErrCode(rc);
@@ -217,9 +189,7 @@ export class AlienMediaWasm {
     if (elen === 0) return '';
     const cap = Math.min(elen, 512);
     const copied = Number(this._guard('amm_wasm_last_error_copy', (e) => e.amm_wasm_last_error_copy(this._errPtr, BigInt(cap))));
-    if (!Number.isInteger(copied) || copied <= 0 || copied > cap) {
-      this._poison(`amm: amm_wasm_last_error_copy returned ${copied} for ${elen} bytes`);
-    }
+    if (!Number.isInteger(copied) || copied <= 0 || copied > cap) this._poison(`amm: amm_wasm_last_error_copy returned ${copied} for ${elen} bytes`);
     return textDecoder.decode(this._sliceSpan(this._errPtr, copied, 'error'));
   }
 
@@ -234,32 +204,23 @@ export class AlienMediaWasm {
     return rc;
   }
 
-  _callExpect1(label, fn) {
-    this._expect1(Number(this._callGuarded(fn)), label);
-  }
-
-  _validateInput(data) {
-    return checkCap(u8Len(data, 'data'), this._inCap);
-  }
-
-  _sliceSpan(ptr, len, label) {
-    this._checkSpan(ptr, len, label);
-    return new Uint8Array(this._exports.memory.buffer, ptr, len).slice();
-  }
-
-  _writeSpan(ptr, len, src, label) {
-    this._checkSpan(ptr, len, label);
-    new Uint8Array(this._exports.memory.buffer, ptr, len).set(src);
-  }
+  _callExpect1(label, fn) { this._expect1(Number(this._callGuarded(fn)), label); }
+  _validateInput(data) { return checkCap(u8Len(data, 'data'), this._inCap); }
+  // Fresh view of a checked span, so growth or a replaced instance can never leave a stale buffer in use.
+  _span(ptr, len, label) { this._checkSpan(ptr, len, label); return new Uint8Array(this._exports.memory.buffer, ptr, len); }
+  _sliceSpan(ptr, len, label) { return this._span(ptr, len, label).slice(); }
+  _writeSpan(ptr, len, src, label) { this._span(ptr, len, label).set(src); }
 
   _stage(data, len, wireLim) {
     this._ensureAlive();
-    if (u8ByteLength.call(data) !== len) fail(AMM_ERR_INVALID_ARG, 'amm: input buffer mutated');
+    if (u8ByteLength.call(data) !== len) invalid('amm: input buffer mutated');
     this._writeSpan(this._inPtr, len, data, 'input');
     this._inLen = len; this._renewed = false;
     if (wireLim) this._writeSpan(this._limPtr, 56, wireLim, 'limits');
     return BigInt(len);
   }
+  _stageInput(data) { return this._stage(data, this._validateInput(data)); }
+  _fixedImage(label, fn) { this._callExpect1(label, fn); return this._unpackMetaImage(this._outPtr, this._outCap, 24, label); }
 
   // Asks for the size first, unless known; then a refused buffer still gets the decoder's own error.
   _callWithSizeRetry(label, metaBytes, needWord, invokeFn, size = 0,
@@ -303,7 +264,7 @@ export class AlienMediaWasm {
 
   exifOrientation(data) {
     this._ensureAlive();
-    const lenB = this._stage(data, this._validateInput(data));
+    const lenB = this._stageInput(data);
     const rc = Number(this._callGuarded((e) => e.amm_wasm_exif_orient(this._inPtr, lenB)));
     this._checkErrCode(rc);
     if (!Number.isInteger(rc) || rc < 1 || rc > 8) this._poison(`amm: exifOrientation returned out-of-range orientation ${rc}`);
@@ -313,9 +274,8 @@ export class AlienMediaWasm {
   decode(data, limits) {
     this._ensureAlive();
     const lenB = this._stage(data, this._validateInput(data), encodeWireLimits(limits));
-    this._callExpect1('decode', (e) =>
+    return this._fixedImage('decode', (e) =>
       e.amm_wasm_decode(this._inPtr, lenB, this._limPtr, this._outPtr, BigInt(this._outCap), this._metaPtr));
-    return this._unpackMetaImage(this._outPtr, this._outCap, 24, 'decode');
   }
 
   encode(pixels, width, height, pixelFormat, dstFormat, quality = 75, limits) {
@@ -326,10 +286,9 @@ export class AlienMediaWasm {
     const q = checkInt(quality, 0, 100, 'quality');
     checkCap(n, this._inCap);
     const lenB = this._stage(pixels, n, encodeWireLimits(limits));
-    this._callExpect1('encode', (e) => e.amm_wasm_encode(
+    return this._fixedImage('encode', (e) => e.amm_wasm_encode(
       this._inPtr, lenB, BigInt(w), BigInt(h), BigInt(pfmt), BigInt(dfmt), BigInt(q),
-      this._limPtr, this._outPtr, BigInt(this._outCap), this._metaPtr));
-    return this._unpackMetaImage(this._outPtr, this._outCap, 24, 'encode').pixels;
+      this._limPtr, this._outPtr, BigInt(this._outCap), this._metaPtr)).pixels;
   }
 
   cameraGrade(nv21, srcW, srcH, yStride, uvStride, dstW, dstH, presetId, frameSeed) {
@@ -340,8 +299,7 @@ export class AlienMediaWasm {
     const dw = checkInt(dstW, 1, 4096, 'dstW'), dh = checkInt(dstH, 1, 4096, 'dstH');
     const pid = checkInt(presetId, 0, 5, 'presetId'), fseed = checkInt(frameSeed, 0, 2147483647, 'frameSeed');
     checkCap(n, this._inCap);
-    const dstBytes = dw * dh * 4;
-    checkCap(dstBytes, this._outCap, 'outCap');
+    const dstBytes = dw * dh * 4; checkCap(dstBytes, this._outCap, 'outCap');
     const lenB = this._stage(nv21, n);
     this._callExpect1('cameraGrade', (e) => e.amm_wasm_camera_grade(
       this._inPtr, lenB, BigInt(sw), BigInt(sh), BigInt(ys), BigInt(uvs),
@@ -367,11 +325,9 @@ export class AlienMediaWasm {
 
   probe(data) {
     this._requireFull('probe');
-    const word = this._probe(this._stage(data, this._validateInput(data)));
-    return {
-      format: word(0), width: word(1), height: word(2), channels: word(3), bitDepth: word(4),
-      interlaced: word(5) !== 0, progressive: word(6) !== 0, orientation: word(7),
-    };
+    const word = this._probe(this._stageInput(data));
+    return { format: word(0), width: word(1), height: word(2), channels: word(3), bitDepth: word(4),
+      interlaced: word(5) !== 0, progressive: word(6) !== 0, orientation: word(7) };
   }
 
   decodeRegion(data, rx, ry, rw, rh) {
@@ -389,8 +345,7 @@ export class AlienMediaWasm {
     const n = this._validateInput(data);
     checkObject(options, 'options');
     const { autoOrient = true, preferEmbeddedPreview = false } = options;
-    checkBool(autoOrient, 'autoOrient');
-    checkBool(preferEmbeddedPreview, 'preferEmbeddedPreview');
+    checkBool(autoOrient, 'autoOrient'); checkBool(preferEmbeddedPreview, 'preferEmbeddedPreview');
     const mwB = checkInt(maxW, 1, 65535, 'maxW', true), mhB = checkInt(maxH, 1, 65535, 'maxH', true);
     const flags = BigInt(+autoOrient + (preferEmbeddedPreview ? 256 : 0));
     const lenB = this._stage(data, n);
@@ -403,25 +358,20 @@ export class AlienMediaWasm {
 
   extractMeta(data) {
     this._requireFull('extractMeta');
-    const lenB = this._stage(data, this._validateInput(data));
+    const lenB = this._stageInput(data);
     return this._callWithSizeRetry('extractMeta', 16, 3,
       (e, p, cap) => e.amm_wasm_extract_meta(this._inPtr, lenB, p, cap, this._metaPtr), 0,
       (ptr, cap) => {
         const word = this._metaReader(16, 'extractMeta lengths');
         const iccLen = word(0), exifLen = word(1), xmpLen = word(2), totalLen = word(3);
-        if (iccLen + exifLen + xmpLen !== totalLen || !(totalLen <= cap)) {
+        if (iccLen + exifLen + xmpLen !== totalLen || !(totalLen <= cap))
           this._poison(`amm: extractMeta inconsistent lengths (${iccLen}+${exifLen}+${xmpLen} vs ${totalLen})`);
-        }
         const sl = (off, n) => (n > 0 ? this._sliceSpan(ptr + off, n, 'extractMeta output') : null);
         const icc = sl(0, iccLen), exif = sl(iccLen, exifLen), xmp = sl(iccLen + exifLen, xmpLen);
-        return {
-          icc, exif, xmp, hasIcc: iccLen > 0, hasExif: exifLen > 0, hasXmp: xmpLen > 0,
-          totalBytes: totalLen, xmpText: xmp !== null ? textDecoder.decode(xmp) : null,
-        };
+        return { icc, exif, xmp, hasIcc: iccLen > 0, hasExif: exifLen > 0, hasXmp: xmpLen > 0,
+          totalBytes: totalLen, xmpText: xmp !== null ? textDecoder.decode(xmp) : null };
       });
   }
 
-  dispose() {
-    this._disposed = true; this._exports = this._module = null;
-  }
+  dispose() { this._disposed = true; this._exports = this._module = null; }
 }
