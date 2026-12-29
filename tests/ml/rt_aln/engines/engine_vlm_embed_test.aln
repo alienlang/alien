@@ -2330,7 +2330,11 @@
   (let*
     ((big (last-huge 1 4000)) (xs (repeat-int big 4000 nil)) (t0 (sys-time-ns)) (n (c/shape-count xs 1024))
      (t1 (sys-time-ns)))
-    (total (list (same "huge product" n 1025) (ok "a huge product stops at once" (fx< (fx- t1 t0) 500000000))))))
+    (total (list (same "huge product" n 1025) (ok "a huge product stops at once" (fx< (fx- t1 t0) 500000000))
+                 ;; 2^60 - 256 aligns to itself, and one byte more is the first refused count.
+                 (same "align256 exact limit"
+                       (list (c/align256 1152921504606846720) (c/align256 1152921504606846721))
+                       (list 1152921504606846720 -1))))))
 (def- last-huge ((n int) (digits i64)) -> int (if (fx= digits 0) n (last-huge (* n 10) (fx- digits 1))))
 (def- repeat-int ((x int) (n i64) (acc (list int))) -> (list int)
   (if (fx= n 0) acc (repeat-int x (fx- n 1) (cons x acc))))

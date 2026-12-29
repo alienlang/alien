@@ -14,12 +14,11 @@
   (import engine_recsys_e2e_config)
   (import engine_recsys_e2e_shard)
   (export checkpoint-tensors checkpoint-manifest checkpoint-encode checkpoint-decode checkpoint-total
-          state-valid? initial-state scale-of tensor-name tensor-dtype tensor-shape tensor-bytes tensor-at)
+          state-valid? initial-state scale-of tensor-name tensor-dtype tensor-bytes tensor-at)
 
   ;; A tensor is (name dtype shape bytes arena-offset). Shape keeps its real rank, which the manifest writes back out.
   (def tensor-name ((t list)) -> str (nth 0 t))
   (def tensor-dtype ((t list)) -> str (nth 1 t))
-  (def tensor-shape ((t list)) -> list (nth 2 t))
   (def tensor-bytes ((t list)) -> int (nth 3 t))
   (def tensor-at ((t list)) -> int (nth 4 t))
 

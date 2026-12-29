@@ -732,7 +732,6 @@
         (chk "mean negative allowed" (not (null (apply-spec d "{\"dense_mean\":-0.5}"))))
         (chk "std zero refused" (null (apply-spec d "{\"dense_std\":0}")))
         (chk "spec nul byte" (null (apply-spec d (cat "{\"dense\":1" (bytes-byte 0) "}"))))
-        (chk "spec too long" (not (spec-ok? (cat "{" (fold-l (lambda ((a any) (i any)) (cat a " ")) "" (range-l 0 8200)) "}"))))
         ;; exact float conversion against known binary32 words
         (chk "f32 0.01" (= (parse-f32-bits "0.01") 1008981770))
         (chk "f32 -0.125" (= (parse-f32-bits "-0.125") 3187671040))
@@ -749,6 +748,8 @@
         (chk "big endian first" (fx= (run-validation (cfg-with-steps d 0) nil) 1))
         (chk "graph needs one gpu" (fx= (run-validation (cfg-with-graph (cfg-with-gpus d (list 0 1)) t) t) 2))
         (chk "preflight order" (and (fx= (preflight 2 nil t) 4) (fx= (preflight 2 t nil) 3) (fx= (preflight 0 t t) 0)))
+        ;; A big-endian host reports itself first, even when the paths and the plan are also wrong.
+        (chk "preflight big endian beats paths and plan" (fx= (preflight 1 nil nil) 1))
         (chk "wide same path" (same-path? "a" "b" (list 9223372041148744192 9223372041148744193) (list 9223372041148744192 9223372041148744193)))
         (chk "wide different path" (not (same-path? "a" "b" (list 9223372041148744192 1) (list 9223372041148744192 9223372041148744193))))
         (chk "paths safe ok" (paths-safe? (cfg-with-out-json d "o") (map) nil))
@@ -1051,6 +1052,9 @@
         (chk "shard short fails" (fx= (code-of (run-mock-files (put (put (map) "/tmp/spec" "{\"dense\":2,\"tables\":2,\"pool\":2}") "/tmp/shard" (frame-of)) (list "x" "--steps=2" "--batch=2" "--spec=/tmp/spec" "--shard=/tmp/shard"))) 1))
         (chk "shard corrupt fails" (fx= (code-of (run-mock-files (put (put (map) "/tmp/spec" "{\"dense\":2,\"tables\":2,\"pool\":2}") "/tmp/shard" (put-u64 (frame-of) 64 999)) (list "x" "--steps=1" "--batch=2" "--spec=/tmp/spec" "--shard=/tmp/shard"))) 1))
         (chk "missing shard fails" (fx= (code-of (run-mock-files (put (map) "/tmp/spec" "{\"dense\":2,\"tables\":2,\"pool\":2}") (list "x" "--batch=2" "--spec=/tmp/spec" "--shard=/tmp/none"))) 1))
+        ;; The reader in recsys-main owns the only cap: an 8192-byte spec runs, and 8193 is a usage error.
+        (chk "8192 byte spec runs" (fx= (code-of (run-mock-files (put (map) "spec" (cat "{" (bytes-from-tvec (u8-vec-make 8190 32) 0 8190) "}")) (list "x" "--steps=1" "--spec=spec"))) 0))
+        (chk "8193 byte spec refused" (fx= (code-of (run-mock-files (put (map) "spec" (cat "{" (bytes-from-tvec (u8-vec-make 8191 32) 0 8191) "}")) (list "x" "--steps=1" "--spec=spec"))) 2))
         ))))
 
 ;; ------------------------------------------------------------------ golden oracle (from the C reference, as literals)
