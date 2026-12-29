@@ -1,0 +1,53 @@
+;;; tests/web/fuzz/fuzz_w8_hostile_common.aln -- fuzz_w8_hostile_common helper for tests/web/fuzz/fuzz_w8_hostile_test.aln.
+
+(module fuzz_w8_hostile_common
+  (export step rnd check bs rep flip noise has-p ok-p pick run-cases)
+
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 0. Seeded generator and checks
+  ;; ---------------------------------------------------------------------------
+
+  ;; One LCG step kept in 32 bits.
+  (def step ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+  ;; The k-th draw in 0..n-1 of case seed s.
+  (def rnd ((s i64) (k i64) (n i64)) -> i64 (if (fx<= n 1) 0 (fxmod (fxshr (step (step (fxxor s (fx* (fx+ k 1) 40503)))) 7) n)))
+
+  ;; Report the family and the exact reproduction seed on failure.
+  (def check ((label str) (seed i64) (ok bool)) -> i64 (if ok 1 (error (cat "FAIL: " label " at seed " (str seed)))))
+
+  ;; Bytes from a list of byte values.
+  (def bs ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (bs (cdr xs)))))
+
+  ;; s repeated n times.
+  (def rep ((s str) (n i64)) -> str (strbuf-to-str (rep-loop (strbuf-new (fx* (len s) (if (fx< n 0) 0 n))) s n)))
+
+  ;; Append s n times.
+  (def- rep-loop ((sb !strbuf) (s str) (n i64)) -> !strbuf (if (fx<= n 0) sb (rep-loop (strbuf-push-str! sb s) s (fx- n 1))))
+
+  ;; s with the bit (1 << b) of byte i flipped.
+  (def flip ((s str) (i i64) (b i64)) -> str
+    (if (fx= (len s) 0) s (let ((j (fxmod i (len s)))) (cat (sub s 0 j) (bytes-byte (fxxor (byte s j) (fxshl 1 (fxand b 7)))) (sub s (fx+ j 1) (len s))))))
+
+  ;; n pseudo-random bytes drawn from seed s over an alphabet.
+  (def noise ((s i64) (n i64) (alpha str)) -> str (noise-loop s 0 n alpha (strbuf-new n)))
+
+  ;; Loop of noise.
+  (def- noise-loop ((s i64) (i i64) (n i64) (alpha str) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (noise-loop s (fx+ i 1) n alpha (strbuf-push-byte! sb (byte alpha (rnd s (fx+ i 100) (len alpha)))))))
+
+  ;; True iff needle occurs in s.
+  (def has-p ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+  ;; True iff r is Ok.
+  (def (ok-p a b) ((r (res/Result a b))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Element i of xs (the last one when i is past the end).
+  (def (pick a) ((xs (list a)) (i i64)) -> a (if (or (fx<= i 0) (null (cdr xs))) (car xs) (pick (cdr xs) (fx- i 1))))
+
+  ;; Sum of a family loop: n cases of f from seed s.
+  (def run-cases ((f (fn (i64) i64)) (s i64) (n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc (run-cases f (step s) (fx- n 1) (fx+ acc (funcall f s)))))
+)

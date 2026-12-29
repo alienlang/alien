@@ -1,0 +1,56 @@
+;;; tests/web/fuzz/fuzz_w8_hostile_auth.aln -- fuzz_w8_hostile_auth helper for tests/web/fuzz/fuzz_w8_hostile_test.aln.
+
+(module fuzz_w8_hostile_auth
+  (export env-case frame-case oidc-case)
+
+  (import result :as res)
+  (import crypto :as crypto)
+  (import mvc.auth_core :as ac)
+  (import mvc.auth_mfa_core :as mf)
+  (import mvc.auth_oidc :as ao)
+  (import fuzz_w8_hostile_common :only (rnd check bs flip noise ok-p pick))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. mvc.auth_core, mvc.auth_mfa_core and mvc.auth_oidc
+  ;; ---------------------------------------------------------------------------
+
+  ;; One envelope case: tampered, truncated, re-headed or wrongly bound AW8E envelopes never open (4 checks).
+  (def env-case ((ks ac/AuthKeys) (s i64)) -> i64
+    (let* ((secret (noise s 20 (cat (bs (list 0 1 255)) "ab"))) (env (match (ac/auth-totp-seal ks 7 3 (noise s 12 "nonce") secret) ((res/Ok e) e) ((res/Err e) (error e))))
+           (n (len env)))
+      (fx+ (check "envelope opens untampered" s (equal (ac/auth-totp-open ks 7 3 env) (res/Ok (cons nil secret))))
+        (fx+ (check "tampered envelope never opens" s (not (ok-p (ac/auth-totp-open ks 7 3 (flip env (rnd s 1 n) (rnd s 2 8))))))
+          (fx+ (check "truncated envelope never opens" s (not (ok-p (ac/auth-totp-open ks 7 3 (sub env 0 (rnd s 3 n))))))
+            (check "wrong AAD (uid or generation) never opens" s (not (ok-p (ac/auth-totp-open ks (fx+ 7 (rnd s 4 2)) (fx+ 4 (rnd s 5 3)) env)))))))))
+
+  ;; One framing case: lp8 / lp16 clamp, lp-read stays in bounds, hostile shapes of codes and flows (5 checks).
+  (def frame-case ((s i64)) -> i64
+    (let* ((x (noise s (pick (list 0 1 255 256 300) (rnd s 1 5)) "ab")) (raw (noise s (rnd s 2 40) (cat (bs (list 0 1 2)) "ab")))
+           (code (noise s (rnd s 3 9) "0123456789a -")) (rc (noise s (rnd s 4 30) "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567abc-  0189!"))
+           (f (ao/make-oidcflow 'link 7 3 11 12 "tag" "state-0123456789abcdef" "nonce-0123456789abcdef" "verifier-0123456789abcdef0123456789abcdef" "google" "/home"))
+           (fe (ao/oidc-flow-encode f)))
+      (fx+ (check "lp8 clamps to 255 and lp16 round trips" s (and (fx<= (len (ac/lp8 x)) 256) (equal (ac/lp-read (ac/lp16 x) 0) (cons x (fx+ 2 (len x))))))
+        (fx+ (check "lp-read of hostile bytes stays in bounds" s (let ((r (ac/lp-read raw (rnd s 5 4)))) (or (null r) (fx<= (cdr r) (len raw)))))
+          (fx+ (check "TOTP code shape is exactly six digits" s (eq (mf/totp-code-shape-p code) (and (fx= (len code) 6) (ascii-digits-p code 0))))
+            (fx+ (check "recovery normalization yields 16 base32 characters or nil" s
+                   (let ((n (mf/rc-normalize rc))) (or (null n) (and (fx= (len n) 16) (b32-p n 0)))))
+              (check "mutated OIDC flow blobs decode to nil or exact version, intent and lp16 framing" s
+                (let* ((m (flip fe (rnd s 6 (len fe)) (rnd s 7 8))) (d (ao/oidc-flow-decode m)))
+                  (or (null d) (let ((e (ao/oidc-flow-encode d))) (and (equal (sub e 0 2) (sub m 0 2)) (equal (sub e 34 (len e)) (sub m 34 (len m))))))))))))))
+
+  ;; True iff s[i..] is ASCII digits.
+  (def- ascii-digits-p ((s str) (i i64)) -> bool (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (ascii-digits-p s (fx+ i 1)))))
+
+  ;; True iff s[i..] is base32 (A-Z, 2-7).
+  (def- b32-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (let ((b (byte s i))) (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 50) (fx<= b 55))) (b32-p s (fx+ i 1))))))
+
+  ;; One OIDC body case: hostile token responses, JWTs and JWKS documents stay total and typed (3 checks).
+  (def oidc-case ((s i64)) -> i64
+    (let* ((j (pick (list "{\"id_token\":\"a.b.c\"}" "{\"id_token\":1}" "[]" "{" "{\"id_token\":\"x\",\"id_token\":\"y\"}" "null" (noise s 30 "{}[]\":,a1")
+                          "{\"error\":\"invalid_grant\"}" "{\"id_token\":\"\"}") (rnd s 1 9)))
+           (tok (cat (crypto/base64url-nopad-encode (pick (list "{\"kid\":\"k1\"}" "{\"kid\":1}" "{}" "x" (noise s 10 "{\"k:}")) (rnd s 2 5))) (pick (list "." "" "..") (rnd s 3 3)) "e30.sig")))
+      (fx+ (check "token response: an id_token is a non-empty string" s (match (ao/oidc-token-id-token j) ((res/Ok t0) (fx> (len t0) 0)) ((res/Err _) t)))
+        (fx+ (check "hostile JWT header kid is a string or nil" s (let ((k (ao/oidc-token-kid tok))) (or (null k) (fx>= (len k) 0))))
+          (check "hostile JWKS never matches an absent kid" s (let ((d (ao/oidc-jwks-index j))) (or (null d) (not (ao/oidc-jwks-has-kid d "no-such-kid-0123")))))))))
+)

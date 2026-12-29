@@ -1,0 +1,75 @@
+;;; tests/web/fuzz/fuzz_w8_hostile_client.aln -- fuzz_w8_hostile_client helper for tests/web/fuzz/fuzz_w8_hostile_test.aln.
+
+(module fuzz_w8_hostile_client
+  (export ssrf-case header-case redirect-case)
+
+  (import result :as res)
+  (import web.webhook_core :as whc)
+  (import web.client_core :as cc)
+  (import fuzz_w8_hostile_common :only (rnd check bs noise ok-p pick))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. web.client_core
+  ;; ---------------------------------------------------------------------------
+
+  ;; A plan allowing https only on 443 (http stays refused), sensitive x-api-key.
+  (def- plan () -> cc/ClientPlan
+    (match (cc/client-cfg-validate (cc/make-clientcfg 3 2 100 2000 5000 8192 65536 4096 (list 443 8443) nil nil (list "x-api-key") 3 5000 2 2 8 8192 4 2 2 1000))
+      ((res/Ok p) p) ((res/Err e) (error e))))
+
+  ;; Hostile hosts: loopback, private, link-local, ULA, metadata, mapped IPv6 and decimal / hex / octal spellings.
+  (def- bad-hosts () -> (list str)
+    (list "127.0.0.1" "localhost" "2130706433" "0x7f000001" "0177.0.0.1" "127.1" "[::1]" "[::ffff:127.0.0.1]" "[::ffff:7f00:1]" "169.254.169.254"
+          "[::ffff:169.254.169.254]" "[fe80::1]" "[fc00::1]" "[fd12:3456::1]" "10.0.0.1" "192.168.1.1" "172.16.0.1" "0.0.0.0" "[::]" "100.64.0.1"
+          "user@127.0.0.1" "a.example@10.0.0.1" "0" "017700000001" "[0:0:0:0:0:ffff:7f00:1]" "[::ffff:0a00:0001]"
+          "[0::ffff:10.0.0.1]" "[::127.0.0.1]" "[64:ff9b::7f00:1]" "[2002:7f00:1::]" "[::0:ffff:127.0.0.1]"))
+
+  ;; A request to url with headers hs and body b.
+  (def- req ((m str) (url str) (hs (list (pair str str))) (b str)) -> cc/ClientReq (cc/make-clientreq m url hs b nil "s1" nil))
+
+  ;; Address the dial step validates for host h: a bracketed literal unwrapped, and localhost as its resolver answer.
+  (def- addr-of ((h str)) -> str
+    (cond ((equal h "localhost") "127.0.0.1")
+          ((and (fx> (len h) 1) (equal (sub h 0 1) "[")) (sub h 1 (fx- (len h) 1)))
+          (t h)))
+
+  ;; One SSRF case: a hostile host on any scheme, path and port is refused by the URL validator or, when the URL is
+  ;; well formed, by the address validator of the dial step; a hostile resolver answer poisons the whole set (2 checks).
+  (def ssrf-case ((s i64)) -> i64
+    (let* ((h (pick (bad-hosts) (rnd s 1 31))) (sch (pick (list "https://" "http://" "HTTPS://" "ftp://" "file://") (rnd s 2 5)))
+           (url (cat sch h (pick (list "" ":443" ":8443" ":0" ":65536") (rnd s 3 5)) "/" (noise s 6 "ab/%.?#")))
+           (ip (pick (list "127.0.0.1" "10.1.2.3" "169.254.169.254" "::1" "::ffff:10.0.0.1" "fe80::1" "fc00::2" "192.168.0.9" "0.0.0.0" "64:ff9b::7f00:1" "2002:7f00:1::") (rnd s 4 11))))
+      (fx+ (check (cat "SSRF literal refused: " url) s
+             (or (not (ok-p (cc/client-req-validate (plan) (req "GET" url nil "")))) (not (ok-p (cc/client-validate-ips (plan) (list (addr-of h)))))))
+        (check (cat "SSRF resolver answer refused: " ip) s (not (ok-p (cc/client-validate-ips (plan) (list "93.184.216.34" ip))))))))
+
+  ;; One header case: CR/LF/NUL injection and every forbidden framing header (case-folded) are refused (2 checks).
+  (def header-case ((s i64)) -> i64
+    (let* ((inj (cat (noise s 4 "ab") (pick (list "\r\n" "\n" "\r" (bs (list 0)) "\r\nX-Evil: 1") (rnd s 1 5)) (noise s 3 "cd")))
+           (fb (pick (list "Host" "Content-Length" "Transfer-Encoding" "TRANSFER-ENCODING" "transfer-encoding" "Connection" "TE" "Upgrade" "Trailer" "Traceparent" "Proxy-Authorization" "proxy-x")
+                     (rnd s 2 12))))
+      (fx+ (check "header value injection refused" s (not (ok-p (cc/client-req-validate (plan) (req "GET" "https://a.example/x" (list (cons (if (fx= (rnd s 3 2) 0) "X-A" inj) inj)) "")))))
+        (check (cat "forbidden header refused: " fb) s (not (ok-p (cc/client-req-validate (plan) (req "POST" "https://a.example/x" (list (cons fb "chunked")) "b"))))))))
+
+  ;; True iff no header name of hs is credential-bearing.
+  (def- no-cred-p ((hs (list (pair str str)))) -> bool
+    (or (null hs) (and (not (member (car (car hs)) (list "authorization" "cookie" "proxy-authorization" "x-api-key"))) (no-cred-p (cdr hs)))))
+
+  ;; One redirect case over a random method, body, status and Location: the single cross-origin invariant (1 check).
+  (def redirect-case ((s i64)) -> i64
+    (let* ((m (pick (list "GET" "HEAD" "OPTIONS" "POST" "PUT" "PATCH" "DELETE") (rnd s 1 7))) (body (if (fx= (rnd s 2 2) 0) "" "{\"a\":1}"))
+           (h0 (match (cc/client-req-validate (plan) (req m "https://a.example/start" (list (cons "Authorization" "Bearer t") (cons "Cookie" "c=1") (cons "X-Api-Key" "k") (cons "Accept" "*/*")) body))
+                 ((res/Ok h) h) ((res/Err _) (error "FAIL: base request"))))
+           (st (pick (list 301 302 303 307 308 300 200) (rnd s 3 7)))
+           (loc (pick (list "/next" "https://b.example/x" "http://a.example/x" "https://a.example:8443/y" "https://127.0.0.1/x" "//c.example/z" "https://a.example/ok, /two" "javascript:x" "") (rnd s 4 9)))
+           (hs (if (fx= (rnd s 5 5) 0) (list (cons "Location" loc) (cons "location" "/dup")) (list (cons "Location" loc)))))
+      (check (cat "redirect " m " " (str st) " -> " loc) s
+        (match (cc/client-redirect-next (plan) h0 st hs)
+          ((cc/RedirectFollow nx)
+           (let ((u (cc/clienthopreq-url nx)))
+             (and (not (equal (whc/webhookurl-scheme u) "http")) (fx<= (cc/clienthopreq-hops nx) 3)
+                  (or (not (cc/clienthopreq-cross-origin nx))
+                      (and (member (cc/clienthopreq-method nx) (list "GET" "HEAD" "OPTIONS")) (equal (cc/clienthopreq-body nx) "")
+                           (no-cred-p (cc/clienthopreq-headers nx)) (not (cc/clienthopreq-credentialed nx)))))))
+          (_ t)))))
+)

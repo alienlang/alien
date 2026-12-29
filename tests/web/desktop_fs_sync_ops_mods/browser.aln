@@ -1,0 +1,78 @@
+;;; tests/web/desktop_fs_sync_ops_mods/browser.aln -- desktop_fs_sync_ops_mods.browser builders for tests/web/desktop_fs_sync_e2e.aln.
+
+(module desktop_fs_sync_ops_mods.browser
+  (export op-browser)
+
+  (import web_bridge :as b)
+
+  ;; Real-browser Playwright Chromium persistence probe (IDB CAS + Web Lock + OPFS Worker).
+  (def op-browser ((root str)) -> (list any)
+    (let ((probe-mjs
+            (cat "import { IdbPersistBackend } from '/examples/alien_os/web_fs_persist.mjs';\n"
+                 "import { initDesktopUi } from '/examples/alien_os/desktop/web/desktop_core.mjs';\n"
+                 "await initDesktopUi(await (await fetch('/ui.wasm')).arrayBuffer());\n"
+                 "import { DesktopFsBridge } from '/examples/alien_os/desktop/web/desktop_fs_bridge.mjs';\n"
+                 "const U = '0123456789abcdef0123456789abcdef';\n"
+                 "const idb = () => new IdbPersistBackend({ dbName: 'aos-probe', storeName: 's', key: 'k', desktopMeta: true });\n"
+                 "window.__idbWrite = async () => { const be = idb();\n"
+                 "  const r0 = await be.save(new Uint8Array(64).fill(0x11), 1, { expectedWriteGen: 0, storeUuid: U, clearIntent: true });\n"
+                 "  const r = await be.beginWriteIntent({ expectedWriteGen: r0.writeGen, storeUuid: U, bootId: 1 });\n"
+                 "  let cas = ''; try { await be.save(new Uint8Array(64).fill(0x99), 2, { expectedWriteGen: 0, storeUuid: U, clearIntent: true }); } catch (e) { cas = String(e.message).slice(0, 7); }\n"
+                 "  const afterAbort = await be.loadCandidates();\n"
+                 "  const r2 = await be.save(new Uint8Array(64).fill(0x22), 2, { expectedWriteGen: r.writeGen, storeUuid: U, quarantined: false, clearIntent: false });\n"
+                 "  return { wg: r2.writeGen, cas, intentWg: r.writeGen, afterAbortWg: afterAbort.meta?.writeGen, afterAbortByte: afterAbort.candidates?.[0]?.bytes?.[0] }; };\n"
+                 "window.__idbRead = async () => { const lc = await idb().loadCandidates(); return { status: lc.status, wg: lc.meta?.writeGen, intent: lc.meta?.intentActive, firstByte: lc.candidates?.[0]?.bytes?.[0] }; };\n"
+                 "window.__holdLock = () => new Promise((res) => navigator.locks.request('alien-os-desktop-fs-writer', { ifAvailable: true }, (l) => { res(Boolean(l)); return new Promise(() => {}); }));\n"
+                 "window.__bridgeBusy = async () => { try { await new DesktopFsBridge({ execHostCtrl: () => ({ ok: false }) }, { backend: idb() }).restoreOrSeedPersist(1000); return 'resolved'; } catch (e) { return String(e.message); } };\n"
+                 "window.__opfsWorker = () => new Promise((res) => { const w = new Worker('/fsprobe_worker.mjs', { type: 'module' }); w.onmessage = (ev) => { res(ev.data); w.terminate(); }; w.onerror = (e) => res({ error: String(e.message) }); });\n"))
+          (probe-wkr
+            (cat "import { OpfsPersistBackend } from '/examples/alien_os/web_fs_persist.mjs';\n"
+                 "import { initDesktopUi } from '/examples/alien_os/desktop/web/desktop_core.mjs';\n"
+                 "await initDesktopUi(await (await fetch('/ui.wasm')).arrayBuffer());\n"
+                 "const U = '0123456789abcdef0123456789abcdef';\n"
+                 "(async () => { const out = {}; try {\n"
+                 "  const root = await navigator.storage.getDirectory();\n"
+                 "  for (const n of ['w.img.a', 'w.img.b', 'w.img.meta.a', 'w.img.meta.b']) { try { await root.removeEntry(n); } catch (_) {} }\n"
+                 "  const a = new OpfsPersistBackend('w.img', { desktopMeta: true });\n"
+                 "  let r = await a.save(new Uint8Array(4096).fill(1), 1, { expectedWriteGen: 0, storeUuid: U, clearIntent: true });\n"
+                 "  r = await a.save(new Uint8Array(4096).fill(2), 2, { expectedWriteGen: r.writeGen, storeUuid: U, clearIntent: true });\n"
+                 "  const b = new OpfsPersistBackend('w.img', { desktopMeta: true });\n"
+                 "  try { await b.loadCandidates(); out.busy = 'none'; } catch (e) { out.busy = String(e.message).slice(0, 8); }\n"
+                 "  const lc0 = await a.loadCandidates(); out.cands = lc0.candidates.length; out.active = a.getState().activeSlot;\n"
+                 "  await a.markQuarantined({ expectedWriteGen: r.writeGen, storeUuid: U, bootId: 2 }); await a.close();\n"
+                 "  const fh = await root.getFileHandle('w.img.' + out.active); const h = await fh.createSyncAccessHandle();\n"
+                 "  const buf = new Uint8Array(1); h.read(buf, { at: 40 }); buf[0] ^= 255; h.write(buf, { at: 40 }); h.flush(); h.close();\n"
+                 "  const c = new OpfsPersistBackend('w.img', { desktopMeta: true }); const lc = await c.loadCandidates(); await c.close();\n"
+                 "  Object.assign(out, { status: lc.status, left: lc.candidates.length, firstByte: lc.candidates[0]?.bytes[0], quarantined: lc.meta?.quarantined });\n"
+                 "} catch (e) { out.error = String(e && e.message); } postMessage(out); })();\n")))
+      (list
+        (b/s-mk "pw" "launch_chromium" (b/jmap (list (cons "repoRoot" root))))
+        (b/s-if2 (b/jnot (b/rp (list "pw" "available")))
+          (list (b/s-outs (list (cons "skipped" (b/jt)) (cons "reason" (b/rp (list "pw" "reason"))))))
+          (list
+            (b/s-mk "srv" "static_server" (b/jmap (list
+              (cons "rootDir" root)
+              (cons "routes" (b/jmap (list
+                (cons "/fsprobe.html" (b/jmap (list (cons "ct" "text/html; charset=utf-8") (cons "body" "<!doctype html><script type=\"module\" src=\"/fsprobe.mjs\"></script>"))))
+                (cons "/ui.wasm" (b/jmap (list (cons "ct" "application/wasm") (cons "body" (b/r "UI_BYTES")))))
+                (cons "/fsprobe.mjs" (b/jmap (list (cons "ct" "application/javascript") (cons "body" probe-mjs))))
+                (cons "/fsprobe_worker.mjs" (b/jmap (list (cons "ct" "application/javascript") (cons "body" probe-wkr))))))))))
+            (b/s-try-blk
+              (list
+                (b/s-call "ctx" (list "pw" "browser" "newContext") nil)
+                (b/s-call "p1" (list "ctx" "newPage") nil)
+                (b/s-call0 (list "p1" "goto") (list (b/jcat (list (b/rp (list "srv" "baseUrl")) "/fsprobe.html"))))
+                (b/s-call0 (list "p1" "waitForFunction") (list "typeof window.__idbWrite === 'function'"))
+                (b/s-call "w" (list "p1" "evaluate") (list "window.__idbWrite()"))
+                (b/s-call0 (list "p1" "reload") nil)
+                (b/s-call0 (list "p1" "waitForFunction") (list "typeof window.__idbRead === 'function'"))
+                (b/s-call "r" (list "p1" "evaluate") (list "window.__idbRead()"))
+                (b/s-call "held" (list "p1" "evaluate") (list "window.__holdLock()"))
+                (b/s-call "p2" (list "ctx" "newPage") nil)
+                (b/s-call0 (list "p2" "goto") (list (b/jcat (list (b/rp (list "srv" "baseUrl")) "/fsprobe.html"))))
+                (b/s-call0 (list "p2" "waitForFunction") (list "typeof window.__bridgeBusy === 'function'"))
+                (b/s-call "busy" (list "p2" "evaluate") (list "window.__bridgeBusy()"))
+                (b/s-call "o" (list "p1" "evaluate") (list "window.__opfsWorker()"))
+                (b/s-outs (list (cons "skipped" (b/jf)) (cons "w" (b/r "w")) (cons "r" (b/r "r")) (cons "held" (b/r "held")) (cons "busy" (b/r "busy")) (cons "o" (b/r "o")))))
+              "" nil (list (b/s-call0 (list "pw" "browser" "close") nil) (b/s-call0 (list "srv" "close") nil))))))))
+)

@@ -1,0 +1,95 @@
+;;; tests/web/desktop_fs_sync_ops_mods/common.aln -- desktop_fs_sync_ops_mods.common builders for tests/web/desktop_fs_sync_e2e.aln.
+
+(module desktop_fs_sync_ops_mods.common
+  (export build-fs-init k-now now-after dump-raw mk-bridge boot-live unlock-live mut-app mut-ctrl)
+
+  (import sh :as sh)
+  (import web_bridge :as b)
+
+  ;; Build shared init steps importing desktop host/fs/sync/ui/persist modules and reading Wasm bytes.
+  (def build-fs-init ((wasm-path str) (sync-path str) (sync-cid str) (dump-dir str) (ui-path str)) -> (list any)
+    (append (b/ui-init-steps ui-path)
+      (list
+        (b/s-imp "dh" "examples/alien_os/desktop/web/desktop_host.mjs")
+        (b/s-imp "dfb" "examples/alien_os/desktop/web/desktop_fs_bridge.mjs")
+        (b/s-imp "dfsb" "examples/alien_os/desktop/web/desktop_fs_sync_bridge.mjs")
+        (b/s-imp "dfl" "examples/alien_os/desktop/web/desktop_fs_lab_ui.mjs")
+        (b/s-imp "wfp" "examples/alien_os/web_fs_persist.mjs")
+        (b/s-let "TRUSTED" (b/jmap (list (cons "testTrustedGesture" (b/jt)))))
+        (b/s-let "syncCid" sync-cid)
+        (b/s-let "dumpDir" dump-dir))
+      (if (equal wasm-path "") (list (b/s-let "WASM_BYTES" (b/u8 0)))
+        (list (b/s-read "WASM_BYTES" wasm-path "bin")))
+      (if (equal sync-path "") (list (b/s-let "SYNC_BYTES" (b/u8 0)))
+        (list (b/s-read "SYNC_BYTES" sync-path "bin")))))
+
+  ;; Compute monotonic kernel timestamp kNow(k) into target var.
+  (def k-now ((as str) (k-var str)) -> (list any)
+    (list
+      (b/s-call "_ks" (list k-var "execHostCtrl") (list (b/jmap (list (cons "op" "host_status")))))
+      (b/s-call "_kn" (list "Math" "max")
+                (list (b/jcond (b/jand (list (b/r "_ks") (b/jeq (b/jtypeof (b/ropt (list "_ks" "now_ms"))) "number")))
+                        (b/rp (list "_ks" "now_ms")) 0)
+                      (b/rp (list k-var "_lastNowMs"))))
+      (b/s-let as (b/r "_kn"))))
+
+  ;; Compute nowAfter(k, delta) into target var.
+  (def now-after ((as str) (k-var str) (d i64)) -> (list any)
+    (append (k-now "_kna" k-var) (list (b/s-let as (b/jadd (b/r "_kna") d)))))
+
+  ;; Write raw buffer to dumpDir/name when dumpDir is non-empty.
+  (def dump-raw ((dump-dir str) (name str) (buf-expr any)) -> (list any)
+    (if (equal dump-dir "") nil
+      (list (b/s-write (sh/path-join dump-dir name) buf-expr))))
+
+  ;; Construct DesktopFsBridge with mock backend and TRUSTED gesture gate.
+  (def mk-bridge ((as str) (k-var str) (be-expr any) (extra (list any))) -> any
+    (b/s-new as (list "dfb" "DesktopFsBridge")
+             (list (b/r k-var)
+                   (b/jmap (append (list (cons "backend" be-expr) (cons "requireWebLock" (b/jf))
+                                         (cons "gestureCheck" (b/jfn (list "ev") nil (b/jeq (b/r "ev") (b/r "TRUSTED")))))
+                                   extra)))))
+
+  ;; Boot a live WasmDesktopKernel + DesktopHostShim, record bootLog, and bind files/inspector ports.
+  (def boot-live ((k-var str) (s-var str) (b-var str) (now-ms i64)) -> (list any)
+    (list
+      (b/s-call k-var (list "dh" "WasmDesktopKernel" "fromBytes") (list (b/r "WASM_BYTES")))
+      (b/s-new s-var (list "dh" "DesktopHostShim") (list (b/r k-var) (b/jmap (list (cons "framedRo" (b/jf)) (cons "fsMode" "live")))))
+      (b/s-set s-var "_nextHostNowMs"
+               (b/jfn (list "minMs")
+                 (list (b/s-call "_st" (list k-var "execHostCtrl") (list (b/jmap (list (cons "op" "host_status")))))
+                       (b/s-call "_kn" (list "Math" "max")
+                                 (list (b/jcond (b/jand (list (b/r "_st") (b/jeq (b/jtypeof (b/ropt (list "_st" "now_ms"))) "number")))
+                                         (b/rp (list "_st" "now_ms")) 0)
+                                       (b/rp (list k-var "_lastNowMs"))))
+                       (b/s-call "_m1" (list "Math" "max") (list (b/rp (list s-var "_lastHostNowMs")) (b/r "_kn")))
+                       (b/s-call "_nx" (list "Math" "max")
+                                 (list (b/jcond (b/jeq (b/jtypeof (b/r "minMs")) "number") (b/r "minMs") 0) (b/jadd (b/r "_m1") 1)))
+                       (b/s-set s-var "_lastHostNowMs" (b/r "_nx")))
+                 (b/r "_nx")))
+      (b/s-call b-var (list s-var "bootDesktop") (list 512 300 now-ms))
+      (b/s-push "bootLog" (b/jmap (list (cons "ok" (b/ropt (list b-var "ok")))
+                                        (cons "fs_mode" (b/ropt (list b-var "fs_mode")))
+                                        (cons "mount_phase" (b/ropt (list b-var "mount_phase"))))))
+      (b/s-call0 (list k-var "bindAppPort") (list "files" (b/jmap (list (cons "ep" "alien-files") (cons "inc" 1) (cons "dom" "alien-files") (cons "gen" 1)))))
+      (b/s-call0 (list k-var "bindAppPort") (list "inspector" (b/jmap (list (cons "ep" "sec-inspector") (cons "inc" 1) (cons "dom" "sec-inspector") (cons "gen" 1)))))))
+
+  ;; Unlock live DesktopHostShim and record lock_state into unlockLog.
+  (def unlock-live ((as str) (s-var str) (ms-expr any)) -> (list any)
+    (list
+      (b/s-call "_ul" (list s-var "unlockWithFixture") (list "alien-demo-unlock" ms-expr))
+      (b/s-let as (b/rp (list "_ul" "lock_state")))
+      (b/s-push "unlockLog" (b/r as))))
+
+  ;; Helper: run br.runMutatingOp(() => k.execAppFs(...).body).
+  (def mut-app ((as str) (br str) (k str) (port str) (rq any) (op str) (args any) (ms any)) -> any
+    (b/s-call as (list br "runMutatingOp")
+              (list (b/jfn nil
+                      (list (b/s-call "_r" (list k "execAppFs") (list port rq op args (b/jmap (list (cons "nowMs" ms))))))
+                      (b/rp (list "_r" "body"))))))
+
+  ;; Helper: run br.runMutatingOp(() => k.execHostCtrl(...)).
+  (def mut-ctrl ((as str) (br str) (k str) (cmd any)) -> any
+    (b/s-call as (list br "runMutatingOp")
+              (list (b/jfn nil (list (b/s-call "_r" (list k "execHostCtrl") (list cmd))) (b/r "_r")))))
+)
