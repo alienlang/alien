@@ -13,6 +13,11 @@
   (def- sw-bit? ((mask i64) (bit i64)) -> bool (not (fx= (fxand mask bit) 0)))
   ;; Return true when any bit in bits is set in mask, treating negative mask as all-bits.
   (def- sw-any? ((mask i64) (bits i64)) -> bool (or (fx< mask 0) (not (fx= (fxand mask bits) 0))))
+  ;; Append static text s and then app-name to sb. Callers split each section at its name
+  ;; positions, so no template scan runs and strbuf-push-str! is the only buffer push. The
+  ;; four sections with the most names stay as `cat`, which joins them faster at -Os.
+  (def- sw-put! ((app-name str) (s str) (sb !strbuf)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-str! sb s) app-name))
   ;; Static emitted Swift snippet sw-update-viewport-head.
   (def sw-update-viewport-head () -> str "  public func updateViewport(widthPt: Swift.Double, heightPt: Swift.Double, scale: Swift.Double = 2.0,
                              safeTop: Swift.Double = 0, safeBot: Swift.Double = 0,
@@ -275,45 +280,28 @@ public final class "
   }\n"
 )))
   ;; Store tree validation, snapshot memo, committed fields and commitTurn of the noop-update SwiftUI file.
-  (def- sw-noop-store-state ((app-name str) (rt str)) -> str
-    (cat
-      "
-  nonisolated fileprivate static func validateSupportedTree(_ vt: "
-      rt
-      "ValidatedViewTree) throws {
-    if !vt.screens.isEmpty { throw "
-      rt "AlienTrap(" rt
-      "AmStatus.errInvalid) }
+  (def- sw-noop-store-state! ((app-name str) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (sw-put! app-name "
+  nonisolated fileprivate static func validateSupportedTree(_ vt: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.ValidatedViewTree) throws {
+    if !vt.screens.isEmpty { throw " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AlienTrap(" sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AmStatus.errInvalid) }
     if let mr = vt.mainRoot { try validateSupportedVNode(mr) }
   }
 
-  nonisolated fileprivate static func makeAmstMemo(hooks: "
-      rt "KernelHooks, st: " rt
-      "AlienVal) -> _AmstMemo {
+  nonisolated fileprivate static func makeAmstMemo(hooks: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.KernelHooks, st: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AlienVal) -> _AmstMemo {
     let prof = hooks.profile; let caps = hooks.moduleCapMask & hooks.policyMask
     let sp = hooks.strPool; let desc = hooks.schemaDesc
     return _AmstMemo {
-      let dctx = "
-      rt
-      "ExecCtx(profile: prof, effectiveCapMask: caps, strPool: sp)
-      return (try? "
-      rt
-      "amstEncode(dctx, st, desc)) ?? []
+      let dctx = " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.ExecCtx(profile: prof, effectiveCapMask: caps, strPool: sp)
+      return (try? " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.amstEncode(dctx, st, desc)) ?? []
     }
   }
 
   private static var nextStoreInstance: Swift.UInt64 = 1
   private let _$observationRegistrar = Observation.ObservationRegistrar()
   public let storeInstanceId: Swift.UInt64
-  public var onEffects: (([("
-      rt "IssuedEffect, " app-name
-      "EffectReceipt?)]) -> Swift.Void)? = nil
-  private let hooks: "
-      rt
-      "KernelHooks
-  private var committedState: "
-      rt
-      "AlienVal = .nilVal
+  public var onEffects: (([(" sb)) ((sb !strbuf) (sw-put! app-name "Runtime.IssuedEffect, " sb)) ((sb !strbuf) (sw-put! app-name "EffectReceipt?)]) -> Swift.Void)? = nil
+  private let hooks: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.KernelHooks
+  private var committedState: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AlienVal = .nilVal
   private var committedStateWork: Swift.Int64 = 0
   private var liveListTotals: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
   private enum PendingVpOp {
@@ -327,12 +315,8 @@ public final class "
   private var fatalInitError: Swift.Int32 = 0
   private var queuedMigs: [([Swift.UInt8], (@MainActor (Swift.Int32) -> Swift.Void)?)] = []
   private var queuedVps: [PendingVpOp] = []
-  private var vp: "
-      rt
-      "ViewportState = {
-    var v = "
-      rt
-      "ViewportState()
+  private var vp: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.ViewportState = {
+    var v = " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.ViewportState()
     v.scale = 32; v.w = 6240; v.h = 13504; v.safeTop = 944; v.safeBot = 544
     return v
   }()
@@ -346,9 +330,7 @@ public final class "
   public var snapshot: RevisionSnapshot {
     get { _$observationRegistrar.access(self, keyPath: \\.snapshot); return _snapshot }
   }
-  private func commitTurn(_ st: "
-      rt
-      "AlienVal,
+  private func commitTurn(_ st: " sb))) (strbuf-push-str! sb "Runtime.AlienVal,
                           _ stWork: Swift.Int64,
                           _ lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)],
                           _ nextWId: Swift.UInt32,
@@ -363,8 +345,7 @@ public final class "
       self._snapshot = next
     }
   }
-"
-))
+")))
   ;; Store initializers with and without Foundation, and boot, which commits revision 1 or records the init error.
   (def- sw-noop-store-boot ((app-name str) (rt str)) -> str
     (cat
@@ -453,17 +434,14 @@ public final class "
 "
 ))
   ;; Store identity keys, prepared lazy-list rows and the arena-order walk that buildWire uses.
-  (def- sw-noop-wire-types ((rt str)) -> str
-    (cat
-      "  private struct _IdentKey: Swift.Hashable {
+  (def- sw-noop-wire-types! ((app-name str) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (sw-put! app-name "  private struct _IdentKey: Swift.Hashable {
     let kind: Swift.UInt8
     let effKey: Swift.Int64
     let listId: Swift.UInt32
   }
 
-  private static func identKey(_ vn: "
-      rt
-      "AlienVNode, _ effKey: Swift.Int64) -> _IdentKey {
+  private static func identKey(_ vn: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AlienVNode, _ effKey: Swift.Int64) -> _IdentKey {
     _IdentKey(kind: vn.kind, effKey: effKey, listId: vn.kind == 9 ? vn.listId : 0)
   }
 
@@ -475,20 +453,12 @@ public final class "
     let maxSc: Swift.Int64
     let jseq: Swift.UInt32
     let genBump: Swift.Bool
-    let rows: ["
-      rt
-      "AlienVNode]
+    let rows: [" sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AlienVNode]
   }
 
-  private static func collectArenaOrder(_ root: "
-      rt "LayNode, _ out: inout [" rt
-      "LayNode]) {
-    var slots: ["
-      rt
-      "LayNode] = [root]
-    func fill(_ node: "
-      rt
-      "LayNode) {
+  private static func collectArenaOrder(_ root: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.LayNode, _ out: inout [" sb)) ((sb !strbuf) (sw-put! app-name "Runtime.LayNode]) {
+    var slots: [" sb)) ((sb !strbuf) (sw-put! app-name "Runtime.LayNode] = [root]
+    func fill(_ node: " sb))) (strbuf-push-str! sb "Runtime.LayNode) {
       let base = slots.count
       for k in node.kids { slots.append(k) }
       for i in 0..<node.kids.count { fill(slots[base + i]) }
@@ -496,8 +466,7 @@ public final class "
     fill(root); out.append(contentsOf: slots)
   }
 
-"
-))
+")))
   ;; Head of Store.buildWire: root layout, lazy-list window math and row rendering before wire ids are assigned.
   (def- sw-noop-wire-lists ((rt str) (trap str)) -> str
     (cat
@@ -760,9 +729,8 @@ public final class "
 "
 ))
   ;; Store work queue drain, migration and reset API, and on-demand row rendering.
-  (def- sw-noop-queue-rows ((app-name str) (ams str)) -> str
-    (cat
-      "  private func drainQueuedWork() {
+  (def- sw-noop-queue-rows! ((app-name str) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (let* (((sb !strbuf) (sw-put! app-name "  private func drainQueuedWork() {
     if inTurn { return }
     inTurn = true
     defer { inTurn = false }
@@ -799,9 +767,7 @@ public final class "
   }
 
   public func migrateFromSnapshot(_ amst: [Swift.UInt8]) -> Swift.Int32 {
-    if inTurn { return "
-      ams
-      "errBusy }
+    if inTurn { return " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AmStatus.errBusy }
     inTurn = true
     let rc = applyMigrationNow(amst)
     inTurn = false
@@ -815,9 +781,7 @@ public final class "
   }
 
   public func resetStore() -> Swift.Int32 {
-    if inTurn { return "
-      ams
-      "errBusy }
+    if inTurn { return " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AmStatus.errBusy }
     inTurn = true
     let rc = applyResetNow()
     inTurn = false
@@ -825,29 +789,23 @@ public final class "
     return rc
   }
 
-  public func renderRow(listId: Swift.UInt32, rowIndex: Swift.UInt32) -> "
-      app-name
-      "Runtime.AlienVNode? {
+  public func renderRow(listId: Swift.UInt32, rowIndex: Swift.UInt32) -> " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AlienVNode? {
     guard mounted, fatalInitError == 0, let rfn = hooks.fnRenderRow,
           let meta = liveListTotals[listId], rowIndex < meta.0 else { return nil }
     let startMount = _snapshot.mountEpoch
     let wasInTurn = inTurn
     inTurn = true
-    let out: "
-      app-name
-      "Runtime.AlienVNode?
+    let out: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AlienVNode?
     do {
-      let ctx = "
-      app-name (sw-min-exec-ctx)
-      "      let rv = try rfn(ctx, committedState, Swift.Int64(listId), Swift.Int64(rowIndex))
+      let ctx = " sb))) sb))
+           ((sb !strbuf) (strbuf-push-str! sb (sw-min-exec-ctx)))
+           ((sb !strbuf) (sw-put! app-name "      let rv = try rfn(ctx, committedState, Swift.Int64(listId), Swift.Int64(rowIndex))
       if case .vnodeVal(_) = rv {
-        let vt = try "
-      app-name
-      "Runtime.validateViewTree(ctx, rv, true, vp.hasNonzeroInsets)
+        let vt = try " sb))
+           ((sb !strbuf) (sw-put! app-name "Runtime.validateViewTree(ctx, rv, true, vp.hasNonzeroInsets)
         try Self.validateSupportedTree(vt)
-        if let rmr = vt.mainRoot { _ = try "
-      app-name
-      "Runtime.layoutRoot(rmr, meta.2, meta.1, vp.scale) }
+        if let rmr = vt.mainRoot { _ = try " sb)))
+      (strbuf-push-str! sb "Runtime.layoutRoot(rmr, meta.2, meta.1, vp.scale) }
         out = vt.mainRoot
       } else { out = nil }
     } catch { out = nil }
@@ -857,22 +815,20 @@ public final class "
     return out
   }
 
-"
-))
+")))
   ;; Store host geometry, Q4 rounding, viewport updates and the inert timer and effect completions.
-  (def- sw-noop-viewport ((app-name str)) -> str
-    (cat
-      (sw-host-geometry)
-      "    queuedVps.append(.kb(kbPt))
+  (def- sw-noop-viewport! ((app-name str) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-str! sb (sw-host-geometry)))
+           ((sb !strbuf) (strbuf-push-str! sb "    queuedVps.append(.kb(kbPt))
     if !inTurn { drainQueuedWork() }
   }
 
   private static func roundQ4(_ pt: Swift.Double, _ lo: Swift.Int64, _ hi: Swift.Int64) -> Swift.Int32 {
     if !pt.isFinite { return Swift.Int32(lo) }
     let scaled = (pt * 16.0 + 0.5).rounded(.down)
-"
-      (sw-clamp-tail)
-      "  private func applyViewportNow(_ widthPt: Swift.Double, _ heightPt: Swift.Double, _ scale: Swift.Double,
+"))
+           ((sb !strbuf) (strbuf-push-str! sb (sw-clamp-tail)))
+           ((sb !strbuf) (let* (((sb !strbuf) (sw-put! app-name "  private func applyViewportNow(_ widthPt: Swift.Double, _ heightPt: Swift.Double, _ scale: Swift.Double,
                                 _ safeTop: Swift.Double, _ safeBot: Swift.Double,
                                 _ safeLeft: Swift.Double, _ safeRight: Swift.Double, _ kbBot: Swift.Double) {
     guard fatalInitError == 0 else { return }
@@ -891,16 +847,12 @@ public final class "
     var nextVp = vp
     nextVp.w = wQ4; nextVp.h = hQ4; nextVp.scale = scQ4; nextVp.safeTop = stQ4; nextVp.safeBot = sbQ4
     nextVp.safeLeft = slQ4; nextVp.safeRight = srQ4; nextVp.keyboardBot = kbQ4
-    if !mounted && nextViewEpoch >= "
-      app-name
-      "Runtime.rolloverLimit { return }
+    if !mounted && nextViewEpoch >= " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.rolloverLimit { return }
     do {
-      let ctx = "
-      app-name (sw-min-exec-ctx)
-      "      if hooks.profile != 0 { try ctx.chargeFuel(1); try ctx.chargeWork(10 + committedStateWork) }
-      let vt = try "
-      app-name
-      "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, committedState), false, nextVp.hasNonzeroInsets)
+      let ctx = " sb))) sb))
+           ((sb !strbuf) (strbuf-push-str! sb (sw-min-exec-ctx)))
+           ((sb !strbuf) (strbuf-push-str! (sw-put! app-name "      if hooks.profile != 0 { try ctx.chargeFuel(1); try ctx.chargeWork(10 + committedStateWork) }
+      let vt = try " sb) "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, committedState), false, nextVp.hasNonzeroInsets)
       try Self.validateSupportedTree(vt)
       let fullReset = !mounted
       var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
@@ -920,37 +872,28 @@ public final class "
     } catch { return }
   }
 
-"
-      (sw-update-viewport-head)
-      "    queuedVps.append(.full(widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight, kbBot))
+"))
+           ((sb !strbuf) (strbuf-push-str! sb (sw-update-viewport-head)))
+           ((sb !strbuf) (sw-put! app-name "    queuedVps.append(.full(widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight, kbBot))
     if !inTurn { drainQueuedWork() }
   }
 
-  public func fireTimer(receipt: "
-      app-name
-      "EffectReceipt) -> Swift.Bool { return false }
-  public func completeEffect(receipt: "
-      app-name
-      "EffectReceipt, status: Swift.Int32, payload: Swift.String) -> Swift.Bool { return false }
-}\n
-"
-))
+  public func fireTimer(receipt: " sb))
+           ((sb !strbuf) (sw-put! app-name "EffectReceipt) -> Swift.Bool { return false }
+  public func completeEffect(receipt: " sb)))
+      (strbuf-push-str! sb "EffectReceipt, status: Swift.Int32, payload: Swift.String) -> Swift.Bool { return false }
+}
+
+")))
   ;; RootView geometry reporting and body, plus its property and color lookup helpers.
-  (def- sw-noop-root-view ((app-name str)) -> str
-    (cat
-      "public struct "
-      app-name "RootView<Slot: " app-name
-      "NativeViewSlot>: View {
+  (def- sw-noop-root-view! ((app-name str) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (sw-put! app-name "public struct " sb)) ((sb !strbuf) (sw-put! app-name "RootView<Slot: " sb)) ((sb !strbuf) (sw-put! app-name "NativeViewSlot>: View {
   @Environment(\\.displayScale) private var displayScale
   @Environment(\\.layoutDirection) private var sysLayoutDir
-  public let store: "
-      app-name
-      "Store
+  public let store: " sb)) ((sb !strbuf) (sw-put! app-name "Store
   public let nativeSlot: Slot
 
-  public init(store: "
-      app-name
-      "Store, nativeSlot: Slot) {
+  public init(store: " sb)) ((sb !strbuf) (sw-put! app-name "Store, nativeSlot: Slot) {
     self.store = store; self.nativeSlot = nativeSlot
   }
 
@@ -982,15 +925,11 @@ public final class "
     }
   }
 
-  private static func i32Prop(_ vn: "
-      app-name
-      "Runtime.AlienVNode, _ pid: Swift.UInt16, _ dflt: Swift.Int32 = 0) -> Swift.Int32 {
+  private static func i32Prop(_ vn: " sb)) ((sb !strbuf) (sw-put! app-name "Runtime.AlienVNode, _ pid: Swift.UInt16, _ dflt: Swift.Int32 = 0) -> Swift.Int32 {
     for p in vn.props where !p.isStr && p.propId == pid { return p.i32Val }
     return dflt
   }
-  private static func strProp(_ vn: "
-      app-name
-      "Runtime.AlienVNode, _ pid: Swift.UInt16) -> Swift.String {
+  private static func strProp(_ vn: " sb))) (strbuf-push-str! sb "Runtime.AlienVNode, _ pid: Swift.UInt16) -> Swift.String {
     for p in vn.props where p.isStr && p.propId == pid {
       return p.strVal.map { Swift.String(decoding: $0.bytes, as: Swift.UTF8.self) } ?? \"\"
     }
@@ -1003,17 +942,14 @@ public final class "
                  blue: Swift.Double((u >> 8) & 0xFF) / 255.0,
                  opacity: Swift.Double(u & 0xFF) / 255.0)
   }
-"
-))
+")))
   ;; RootView.renderNode: box sizing, padding, background, transforms and accessibility of one vnode.
-  (def- sw-noop-render-node ((app-name str) (vm i64) (pm i64)) -> str
+  (def- sw-noop-render-node! ((app-name str) (vm i64) (pm i64) (sb !strbuf)) -> !strbuf
     (let ((has-txt (sw-bit? vm 16)) (has-bg (sw-any? pm 4194)) (has-tx (sw-any? pm 125829376))
           (has-a11y (sw-any? pm 8594128896)) (has-lay (sw-bit? vm 271)))
-      (cat
-        (if has-txt (swv/emit-swift-text-helpers "private" "") "")
-        (if has-a11y (swv/emit-swift-a11y-helper app-name "Self.i32Prop(vn, 22, 0)") "")
-        "  @MainActor private func renderNode(_ vn: " app-name
-        "Runtime.AlienVNode,
+      (let* (((sb !strbuf) (if has-txt (strbuf-push-str! sb (swv/emit-swift-text-helpers "private" "")) sb))
+             ((sb !strbuf) (if has-a11y (strbuf-push-str! sb (swv/emit-swift-a11y-helper app-name "Self.i32Prop(vn, 22, 0)")) sb))
+             ((sb !strbuf) (strbuf-push-str! (sw-put! app-name "  @MainActor private func renderNode(_ vn: " sb) "Runtime.AlienVNode,
                                        inFlexParent: Swift.Bool = false, inOverlayParent: Swift.Bool = false,
                                        parentVert: Swift.Bool = true, parentAlign: Swift.UInt8 = 3,
                                        tightW: Swift.Bool = false, tightH: Swift.Bool = false) -> AnyView {
@@ -1050,52 +986,76 @@ public final class "
           .frame(minWidth: wOpt == nil ? minWOpt : nil, maxWidth: wOpt == nil ? maxWOpt : nil,
                  minHeight: hOpt == nil ? minHOpt : nil, maxHeight: hOpt == nil ? maxHOpt : nil, alignment: fAlign)
           .frame(width: wOpt, height: hOpt, alignment: fAlign))
-"
-        (if has-bg "    let bg = Self.i32Prop(vn, 1, 0)
+"))
+             ((sb !strbuf) (if has-bg (strbuf-push-str! sb "    let bg = Self.i32Prop(vn, 1, 0)
     let rad = CGFloat(Self.i32Prop(vn, 5, 0)) / 16.0
-    let styled = AnyView(framed.background(bg != 0 ? Self.rgbaColor(bg) : Color.clear).clipShape(RoundedRectangle(cornerRadius: rad)))\n" "    let styled = framed\n")
-        (if has-tx "    let op = Self.i32Prop(vn, 8, 255); let scQ8 = Self.i32Prop(vn, 23, 256)
+    let styled = AnyView(framed.background(bg != 0 ? Self.rgbaColor(bg) : Color.clear).clipShape(RoundedRectangle(cornerRadius: rad)))
+") (strbuf-push-str! sb "    let styled = framed
+")))
+             ((sb !strbuf) (if has-tx (strbuf-push-str! sb "    let op = Self.i32Prop(vn, 8, 255); let scQ8 = Self.i32Prop(vn, 23, 256)
     let txQ4 = Self.i32Prop(vn, 24, 0); let tyQ4 = Self.i32Prop(vn, 25, 0); let rotQ4 = Self.i32Prop(vn, 26, 0)
     let txed: AnyView = (op < 255 || scQ8 != 256 || txQ4 != 0 || tyQ4 != 0 || rotQ4 != 0)
       ? AnyView(styled.opacity(Swift.Double(Swift.max(0, Swift.min(255, op))) / 255.0)
           .scaleEffect(CGFloat(scQ8 > 0 ? scQ8 : 256) / 256.0)
           .rotationEffect(.degrees(Swift.Double(rotQ4) / 16.0))
           .offset(x: CGFloat(txQ4) / 16.0, y: CGFloat(tyQ4) / 16.0))
-      : styled\n" "    let txed = styled\n")
-        (if has-a11y "    let out = AnyView(applyAccessibility(txed, vn: vn))\n" "    let out = txed\n")
-        (if has-lay (cat "    return AnyView(out.layoutValue(key: " app-name "FlexItemKey.self, value: " app-name "FlexItemMeta(kind: vn.kind, style: vn.style)))\n  }\n") "    return out\n  }\n")
-)))
-  ;; RootView.renderKind with one case per reachable vnode kind.
-  (def- sw-noop-render-kind ((app-name str) (vm i64) (mf nf/MirFeatures)) -> str
-    (let ((has-ovr (sw-bit? vm 9)) (has-v (sw-bit? vm 2)) (has-h (sw-bit? vm 4))
-          (has-cont (sw-bit? vm 15)) (has-flow (and (sw-bit? vm 6) (nf/mirfeatures-has-flow mf)))
-          (has-txt (sw-bit? vm 16)) (has-ll (sw-bit? vm 512)) (has-sp (sw-bit? vm 2048)))
-      (cat
-        "  @MainActor private func renderKind(_ vn: " app-name
-        "Runtime.AlienVNode, rtl: Swift.Bool,
-                                       tightW: Swift.Bool, tightH: Swift.Bool) -> AnyView {
-    switch vn.kind {
-"
-        (if has-cont (cat "    case 0, 1, 2, 3:
-      let kids: [" app-name "Runtime.AlienVNode] = vn.children.compactMap { if case .vnodeVal(let c) = $0 { return c }; return nil }
+      : styled
+") (strbuf-push-str! sb "    let txed = styled
+")))
+             ((sb !strbuf) (if has-a11y (strbuf-push-str! sb "    let out = AnyView(applyAccessibility(txed, vn: vn))
+") (strbuf-push-str! sb "    let out = txed
+"))))
+        (if has-lay (let* (((sb !strbuf) (sw-put! app-name "    return AnyView(out.layoutValue(key: " sb)) ((sb !strbuf) (sw-put! app-name "FlexItemKey.self, value: " sb))) (strbuf-push-str! sb "FlexItemMeta(kind: vn.kind, style: vn.style)))
+  }
+")) (strbuf-push-str! sb "    return out
+  }
+")))))
+  ;; Container cases 0..3 of renderKind: kids header, overlay/vertical/horizontal branches, default.
+  (def- sw-cont-part! ((app-name str) (has-ovr bool) (has-v bool) (has-h bool) (has-flow bool) (sb !strbuf)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-str! (sw-put! app-name "    case 0, 1, 2, 3:
+      let kids: [" sb) "Runtime.AlienVNode] = vn.children.compactMap { if case .vnodeVal(let c) = $0 { return c }; return nil }
       let sysRtl = (sysLayoutDir == .rightToLeft)
       let minIWQ4: Swift.Int64 = vn.style.minWQ4 > 0 ? Swift.max(0, Swift.Int64(vn.style.minWQ4) - Swift.Int64(vn.style.padLeftQ4) - Swift.Int64(vn.style.padRightQ4)) : 0
       let minIHQ4: Swift.Int64 = vn.style.minHQ4 > 0 ? Swift.max(0, Swift.Int64(vn.style.minHQ4) - Swift.Int64(vn.style.padTopQ4) - Swift.Int64(vn.style.padBottomQ4)) : 0
       let padRQ4: Swift.Int64 = Swift.Int64(vn.style.padRightQ4)
       switch vn.kind {
-" (if has-ovr (cat "      case 0, 3: return AnyView(" app-name "OverlayLayout(alignItems: vn.style.alignItems, tightW: tightW, tightH: tightH, rtl: rtl, sysRtl: sysRtl, minWQ4: minIWQ4, minHQ4: minIHQ4, padRightQ4: padRQ4) { ForEach(Swift.Array(kids.enumerated()), id: \\.offset) { _, cv in renderNode(cv, inOverlayParent: true, parentAlign: vn.style.alignItems, tightW: tightW, tightH: tightH) } })\n") "") (if has-v (cat "      case 1:
+"))
+           ((sb !strbuf) (if has-ovr (strbuf-push-str! (sw-put! app-name "      case 0, 3: return AnyView(" sb) "OverlayLayout(alignItems: vn.style.alignItems, tightW: tightW, tightH: tightH, rtl: rtl, sysRtl: sysRtl, minWQ4: minIWQ4, minHQ4: minIHQ4, padRightQ4: padRQ4) { ForEach(Swift.Array(kids.enumerated()), id: \\.offset) { _, cv in renderNode(cv, inOverlayParent: true, parentAlign: vn.style.alignItems, tightW: tightW, tightH: tightH) } })\n") sb))
+           ((sb !strbuf) (if has-v
+                            (let* (((v1 !strbuf) (strbuf-push-str! sb "      case 1:
         let vKids = ForEach(Swift.Array(kids.enumerated()), id: \\.offset) { _, cv in renderNode(cv, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems) }
-        return AnyView(" (if has-flow (cat "(((vn.style.layoutFlags & 3) == 1 || (vn.style.layoutFlags & 3) == 2) && vn.style.hQ4 >= 0) ? AnyView(" app-name "FlowLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4), alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: (vn.style.layoutFlags >> 2) & 7, reverseLines: (vn.style.layoutFlags & 3) == 2, tightMain: tightH, tightCross: tightW, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) { vKids }) : AnyView(") "") app-name "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4), alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) { vKids }" (if has-flow ")" "") ")\n") "") (if has-h (cat "      case 2:
+        return AnyView("))
+                                   ((v2 !strbuf) (if has-flow (strbuf-push-str! (sw-put! app-name "(((vn.style.layoutFlags & 3) == 1 || (vn.style.layoutFlags & 3) == 2) && vn.style.hQ4 >= 0) ? AnyView(" v1) "FlowLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4), alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: (vn.style.layoutFlags >> 2) & 7, reverseLines: (vn.style.layoutFlags & 3) == 2, tightMain: tightH, tightCross: tightW, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) { vKids }) : AnyView(") v1))
+                                   ((v3 !strbuf) (strbuf-push-str! (strbuf-push-str! v2 app-name) "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4), alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) { vKids }")))
+                              (strbuf-push-str! (if has-flow (strbuf-push-str! v3 ")") v3) ")\n"))
+                            sb))
+           ((sb !strbuf) (if has-h
+                            (let* (((h1 !strbuf) (strbuf-push-str! sb "      case 2:
         let hKids = ForEach(Swift.Array(kids.enumerated()), id: \\.offset) { _, cv in renderNode(cv, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems) }
-        return AnyView(" (if has-flow (cat "((vn.style.layoutFlags & 3) == 1 || (vn.style.layoutFlags & 3) == 2) ? AnyView(" app-name "FlowLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4), alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: (vn.style.layoutFlags >> 2) & 7, reverseLines: (vn.style.layoutFlags & 3) == 2, tightMain: tightW, tightCross: tightH, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) { hKids }) : AnyView(") "") app-name "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4), alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) { hKids }" (if has-flow ")" "") ")\n") "") "      default: return AnyView(ZStack(alignment: .topLeading) { ForEach(Swift.Array(kids.enumerated()), id: \\.offset) { _, cv in renderNode(cv) } })\n      }\n") "")
-        (if has-txt "    case 4:
+        return AnyView("))
+                                   ((h2 !strbuf) (if has-flow (strbuf-push-str! (sw-put! app-name "((vn.style.layoutFlags & 3) == 1 || (vn.style.layoutFlags & 3) == 2) ? AnyView(" h1) "FlowLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4), alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: (vn.style.layoutFlags >> 2) & 7, reverseLines: (vn.style.layoutFlags & 3) == 2, tightMain: tightW, tightCross: tightH, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) { hKids }) : AnyView(") h1))
+                                   ((h3 !strbuf) (strbuf-push-str! (strbuf-push-str! h2 app-name) "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4), alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) { hKids }")))
+                              (strbuf-push-str! (if has-flow (strbuf-push-str! h3 ")") h3) ")\n"))
+                            sb)))
+      (strbuf-push-str! sb "      default: return AnyView(ZStack(alignment: .topLeading) { ForEach(Swift.Array(kids.enumerated()), id: \\.offset) { _, cv in renderNode(cv) } })\n      }\n")))
+  ;; RootView.renderKind with one case per reachable vnode kind.
+  (def- sw-noop-render-kind! ((app-name str) (vm i64) (mf nf/MirFeatures) (sb !strbuf)) -> !strbuf
+    (let ((has-cont (sw-bit? vm 15)) (has-txt (sw-bit? vm 16)) (has-ll (sw-bit? vm 512))
+          (has-sp (sw-bit? vm 2048)) (has-ovr (sw-bit? vm 9)) (has-v (sw-bit? vm 2)) (has-h (sw-bit? vm 4))
+          (has-flow (and (sw-bit? vm 6) (nf/mirfeatures-has-flow mf))))
+      (let* (((sb !strbuf) (strbuf-push-str! (sw-put! app-name "  @MainActor private func renderKind(_ vn: " sb) "Runtime.AlienVNode, rtl: Swift.Bool,
+                                       tightW: Swift.Bool, tightH: Swift.Bool) -> AnyView {
+    switch vn.kind {
+"))
+             ((sb !strbuf) (if has-cont (sw-cont-part! app-name has-ovr has-v has-h has-flow sb) sb))
+             ((sb !strbuf) (if has-txt (strbuf-push-str! sb "    case 4:
       let ml = Self.i32Prop(vn, 14, 0)
       return AnyView(Text(Self.strProp(vn, 100))
         .font(.system(size: CGFloat(Self.i32Prop(vn, 3, 224)) / 16.0, weight: Self.fontWeight(Self.i32Prop(vn, 4, 400))))
         .foregroundStyle(Self.rgbaColor(Self.i32Prop(vn, 2, 0x000000FF)))
         .multilineTextAlignment(Self.textAlign(Self.i32Prop(vn, 15, 0)))
-        .lineLimit(ml > 0 ? Swift.Int(ml) : nil))\n" "")
-        (if has-ll (cat "    case 9:
+        .lineLimit(ml > 0 ? Swift.Int(ml) : nil))\n") sb))
+             ((sb !strbuf) (if has-ll (strbuf-push-str! (sw-put! app-name "    case 9:
       let itemPt = CGFloat(Swift.max(1, vn.lazyItemHQ4)) / 16.0
       let total = Swift.Int(Swift.max(0, vn.lazyTotal))
       let lid = vn.listId
@@ -1103,7 +1063,7 @@ public final class "
       return AnyView(ScrollView(.vertical) {
         LazyVStack(alignment: .leading, spacing: 0) {
           ForEach(0..<total, id: \\.self) { idx in
-            let rvid = " app-name "RowViewId(mountEpoch: me, listId: lid, rowIndex: Swift.UInt32(idx))
+            let rvid = " sb) "RowViewId(mountEpoch: me, listId: lid, rowIndex: Swift.UInt32(idx))
             Group {
               if let rvn = store.renderRow(listId: lid, rowIndex: Swift.UInt32(idx)) {
                 renderNode(rvn, tightW: true, tightH: true)
@@ -1113,39 +1073,60 @@ public final class "
             .id(rvid)
           }
         }
-      }.id(Swift.String(me) + \":\" + Swift.String(lid)))\n") "")
-        (if has-sp "    case 11: return AnyView(Spacer())\n" "")
-        "    default: return AnyView(Color.clear)\n    }\n  }\n}\n\n"
-)))
-  ;; Emit the complete ultra-lean pure-display noop-update SwiftUI Store + RootView, one helper call per section.
+      }.id(Swift.String(me) + \":\" + Swift.String(lid)))\n") sb))
+             ((sb !strbuf) (if has-sp (strbuf-push-str! sb "    case 11: return AnyView(Spacer())\n") sb)))
+        (strbuf-push-str! sb "    default: return AnyView(Color.clear)\n    }\n  }\n}\n\n"))))
+  ;; Emit the complete ultra-lean pure-display noop-update SwiftUI Store + RootView into one buffer.
   (def emit-swift-noop-ui ((app-name str) (mf nf/MirFeatures)) -> str
     (let* ((vm (nf/mirfeatures-vnode-mask mf)) (pm (nf/mirfeatures-prop-mask mf))
            (rt (cat app-name "Runtime.")) (ams (cat rt "AmStatus."))
+           (has-flow (nf/mirfeatures-has-flow mf))
+           ;; Room for the whole file, so the buffer never grows: fixed text for
+           ;; 16-char names plus the fitted per-chunk allowances (see fit notes).
+           (cap0 42630)
+           (cap1 (fx+ cap0 (if (sw-bit? vm 9) 5400 0)))
+           (cap2 (fx+ cap1 (if (sw-bit? vm 262) 10606 0)))
+           (cap3 (fx+ cap2 (if (and has-flow (sw-bit? vm 6)) 10075 0)))
+           (cap4 (fx+ cap3 (if (sw-bit? vm 1) 1306 0)))
+           (cap5 (fx+ cap4 (if (sw-bit? vm 2) 1929 0)))
+           (cap6 (fx+ cap5 (if (sw-bit? vm 4) 1910 0)))
+           (cap7 (fx+ cap6 (if (sw-bit? vm 8) 1307 0)))
+           (cap8 (fx+ cap7 (if (sw-bit? vm 16) 919 0)))
+           (cap9 (fx+ cap8 (if (sw-bit? vm 32) 1 0)))
+           (cap10 (fx+ cap9 (if (sw-bit? vm 64) 1 0)))
+           (cap11 (fx+ cap10 (if (sw-bit? vm 128) 2 0)))
+           (cap12 (fx+ cap11 (if (sw-bit? vm 256) 131 0)))
+           (cap13 (fx+ cap12 (if (sw-bit? vm 512) 877 0)))
+           (cap14 (fx+ cap13 (if (sw-bit? vm 1024) 3 0)))
+           (cap15 (fx+ cap14 (if (sw-bit? vm 2048) 41 0)))
+           (cap16 (fx+ cap15 (if (sw-bit? vm 4096) 3 0)))
+           (cap17 (fx+ cap16 (if (sw-any? pm 4194) 200 0)))
+           (cap18 (fx+ cap17 (if (sw-any? pm 125829376) 554 0)))
+           (cap19 (fx+ cap18 (if (sw-any? pm 8594128896) 1331 0)))
+           (cap (fx+ cap19 (if has-flow 956 0)))
            (trap (cat rt "AlienTrap(" ams)))
-      (cat
-        (emit-swift-shared-types app-name nil) (emit-swift-store-snap app-name) "\n"
-        (emit-swift-validate-vnode app-name mf)
-        (sw-noop-store-state app-name rt)
-        (sw-noop-store-boot app-name rt)
-        (sw-noop-wire-types rt)
-        (sw-noop-wire-lists rt trap)
-        (sw-noop-wire-nodes rt trap)
-        (sw-noop-migrate app-name ams)
-        (sw-noop-queue-rows app-name ams)
-        (sw-noop-viewport app-name)
-        (sw-noop-root-view app-name)
-        (sw-noop-render-node app-name vm pm)
-        (sw-noop-render-kind app-name vm mf)
-        (swv/emit-swift-layout-structs app-name mf) "extension " app-name "RootView where Slot == " app-name
-        "DefaultNativeSlot {
-  public init(store: "
-        app-name
-        "Store) {
-    self.store = store; self.nativeSlot = "
-        app-name
-        "DefaultNativeSlot()
+      (strbuf-to-str
+        (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new cap) (emit-swift-shared-types app-name nil)))
+               ((sb !strbuf) (strbuf-push-str! sb (emit-swift-store-snap app-name)))
+               ((sb !strbuf) (strbuf-push-str! sb "\n"))
+               ((sb !strbuf) (strbuf-push-str! sb (emit-swift-validate-vnode app-name mf)))
+               ((sb !strbuf) (sw-noop-store-state! app-name sb))
+               ((sb !strbuf) (strbuf-push-str! sb (sw-noop-store-boot app-name rt)))
+               ((sb !strbuf) (sw-noop-wire-types! app-name sb))
+               ((sb !strbuf) (strbuf-push-str! sb (sw-noop-wire-lists rt trap)))
+               ((sb !strbuf) (strbuf-push-str! sb (sw-noop-wire-nodes rt trap)))
+               ((sb !strbuf) (strbuf-push-str! sb (sw-noop-migrate app-name ams)))
+               ((sb !strbuf) (sw-noop-queue-rows! app-name sb))
+               ((sb !strbuf) (sw-noop-viewport! app-name sb))
+               ((sb !strbuf) (sw-noop-root-view! app-name sb))
+               ((sb !strbuf) (sw-noop-render-node! app-name vm pm sb))
+               ((sb !strbuf) (sw-noop-render-kind! app-name vm mf sb))
+               ((sb !strbuf) (strbuf-push-str! sb (swv/emit-swift-layout-structs app-name mf)))
+               ((sb !strbuf) (let* (((sb !strbuf) (sw-put! app-name "extension " sb)) ((sb !strbuf) (sw-put! app-name "RootView where Slot == " sb)) ((sb !strbuf) (sw-put! app-name "DefaultNativeSlot {
+  public init(store: " sb)) ((sb !strbuf) (sw-put! app-name "Store) {
+    self.store = store; self.nativeSlot = " sb))) (strbuf-push-str! sb "DefaultNativeSlot()
   }
 }
 #endif
-"
-))))
+"))))
+          sb)))))
