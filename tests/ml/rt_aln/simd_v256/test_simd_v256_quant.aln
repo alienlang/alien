@@ -1,0 +1,1412 @@
+;;; tests/ml/rt_aln/simd_v256/test_simd_v256_quant.aln -- v256 (AVX2 + FMA3 + F16C) Q4_0/Q8_0 dequant and BF16 kernels against integer oracles
+;;;
+;;; Compiles ext/ml/rt_aln/cpu/simd/v256/simd_v256_quant.als with --verify-ir at -O1, -O2 and -Os for x86-64-linux and
+;;; x86-64-none, links each object into shared libraries with ld (never cc/gcc, never embedded C), and loads them by
+;;; dlopen with [LOADED] markers. One library runs the AVX2 path, one runs the scalar path by calling v256_quant_init
+;;; with the ALIEN_NO_AVX2 switch set, so one process covers both. A temp-copy witness build (instrumented text plus
+;;; test-only atomics, built with --allow-static-mut) proves every wide path executes; the shipped source carries zero
+;;; statics. Every buffer it sizes exactly touches an inaccessible page, before and after, with dual-end PROT_NONE
+;;; guards plus PR_SET_DUMPABLE=0 and RLIMIT_CORE=0. Every expected value comes from the integer decoders below, which
+;;; read one code at a time from the format definition. Dequant and BF16 must match bit for bit on both paths.
+;;; Timings are printed, never asserted (unpinned shared host). ALIEN_V256_QUANT_BENCH=1 adds the output-checked 1T/8T benchmark.
+;;; With ALIEN_NO_AVX2 set to any non-empty value (1 or yes) or ALIEN_V256_ZERO_PROBE=1, the serial correctness cases and the
+;;; witness run skip the native library. The dispatch cases, the battery and the planted faults still run AVX2 code.
+;;; ALIEN_BIN names another compiler.
+;;; Build the kernel with: build/alien --alien-s --file ext/ml/rt_aln/cpu/simd/v256/simd_v256_quant.als --target x86-64-linux -O2 --allow-fp-simd --verify-ir --out-obj simd_v256_quant.o
+;;; Run this suite with: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/simd_v256/test_simd_v256_quant.aln --link-exe /tmp/v256tool --link-lib dl --link-lib pthread --link-lib m, then run /tmp/v256tool
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-feclearexcept "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-fesetexcept "fesetexcept" ((flags i32)) -> i32)
+(extern-c c-feenableexcept "feenableexcept" ((flags i32)) -> i32)
+(extern-c c-fedisableexcept "fedisableexcept" ((flags i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-prctl "prctl" ((opt i32) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((res i32) (lim c-ptr)) -> i32)
+(extern-c c-_exit "_exit" ((rc i32)) -> void)
+
+;; ---- Checks and memory ----
+
+;; Stops the suite at the first mismatch.
+(def- check ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "[CHECK-FAIL] v256 quant kernel mismatch: " label))))
+
+;; Calls f on each element of xs, threading an accumulator.
+(def- (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (f (car xs)) (each (cdr xs) f))))
+
+;; Bytes of one guarded region.
+(def- REGION-BYTES () -> i64 8388608)
+
+;; Page size of this host: sysconf(_SC_PAGESIZE), which is 30 on Linux.
+(def- page-bytes () -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((n (c-sysconf 30)))
+    (check (and (fx> n 0) (fx= (fxmod (REGION-BYTES) n) 0)) "page size")
+    n))
+
+;; Maps a zeroed region with an inaccessible page on both sides.
+(def- region () -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((page (page-bytes)) (p (c-mmap 0 (fx+ (REGION-BYTES) (fx* page 2)) 3 34 -1 0)))
+    (check (and (not (fx= p -1)) (fx= (c-mprotect p page 0) 0)
+                (fx= (c-mprotect (fx+ p (fx+ (REGION-BYTES) page)) page 0) 0)) "mmap")
+    (fx+ p page)))
+;; Unmaps a region.
+(def- unmap! ((r i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw) (c-munmap (fx- r (page-bytes)) (fx+ (REGION-BYTES) (fx* (page-bytes) 2))))
+;; Address of an n-byte buffer in region r that ends at the upper guard page, or starts at the lower one.
+(def- place ((r i64) (n i64) (low bool)) -> i64 (if low r (fx- (fx+ r (REGION-BYTES)) n)))
+
+;; Reads and writes f32 element i of p.
+(def- rf ((p i64) (i i64)) -> f64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw) (ffi-read-f32 p (fx* i 4)))
+(def- wf ((p i64) (i i64) (v f64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw) (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Bits of f32 element i of p.
+(def- rb ((p i64) (i i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw) (ffi-read-u32 p (fx* i 4)))
+;; The smaller of two counts.
+(def- fxmin2 ((a i64) (n i64)) -> i64 (if (fx< a n) a n))
+;; Next state of a 31-bit linear congruential generator, and 15 well mixed bits of a state.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+(def- r15 ((x i64)) -> i64 (fxshr x 16))
+
+;; ---- Kernels ----
+
+;; One loaded library: dequant entry points for both weight formats, the overlap check, init, the probe and, on the witnessed temp copy, the test-only wide-call mask.
+(struct Lib (handle i64) (dq4 i64) (dq8 i64) (overlap i64) (init i64) (has i64) (bfw i64) (bfn i64) (wide bool) (widecalls i64))
+
+;; One dequant call. al is the src byte length, cl the dst byte length.
+(struct DQ (q4 bool) (nblocks i64) (src i64) (al i64) (dst i64) (cl i64))
+;; One BF16 call. n is the element count; dst and src are addresses.
+(struct BF (narrow bool) (n i64) (dst i64) (src i64))
+;; One overlap layout: four addresses and four byte lengths.
+(struct OV (a int) (an int) (b int) (bn int))
+
+;; Runs a dequant.
+(def- dq-invoke ((l Lib) (c DQ)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (call-c-fn (c-fn (i64 c-ptr c-ptr) -> i64) (if (dq-q4 c) (lib-dq4 l) (lib-dq8 l))
+    (dq-nblocks c) (dq-dst c) (dq-src c)))
+;; Runs a BF16 conversion.
+(def- bf-invoke ((l Lib) (b BF)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (call-c-fn (c-fn (i64 c-ptr c-ptr) -> i64) (if (bf-narrow b) (lib-bfn l) (lib-bfw l))
+    (bf-n b) (bf-dst b) (bf-src b)))
+;; Runs the overlap check on addresses and byte lengths. All four words are unsigned,
+;; so wrapping spans through negative i64 printouts still cross as the same bits.
+(def- ov-invoke ((l Lib) (v OV)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (lib-overlap l)
+    (ov-a v) (ov-an v) (ov-b v) (ov-bn v)))
+;; Runs init with the off switch, or the feature probe.
+(def- init-invoke ((l Lib) (off i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (call-c-fn (c-fn (i64) -> i64) (lib-init l) off))
+(def- has-invoke ((l Lib)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (call-c-fn (c-fn () -> i64) (lib-has l)))
+;; Reset (1) or read (0) the witnessed temp-copy wide-call mask; 0 on unwitnessed libraries.
+(def- wide-invoke ((l Lib) (reset i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx= (lib-widecalls l) 0) 0
+    (call-c-fn (c-fn (i64) -> i64) (lib-widecalls l) reset)))
+;; ---- Scalar model of the block formats ----
+
+;; Bytes of one block.
+(def- block-bytes ((q4 bool)) -> i64 (if q4 18 34))
+(def- block-at ((w i64) (q4 bool) (b i64)) -> i64 (fx+ w (fx* b (block-bytes q4))))
+
+;; Weight p of the blocks at w, without its scale.
+(def- raw-weight ((w i64) (q4 bool) (p i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((q (fx+ (block-at w q4 (fx/ p 32)) 2)) (i (fxand p 31)))
+    (cond
+      ((not q4) (fx- (fxxor (ffi-read-u8 q i) 128) 128))
+      ((fx< i 16) (fx- (fxand (ffi-read-u8 q i) 15) 8))
+      (t (fx- (fxshr (ffi-read-u8 q (fx- i 16)) 4) 8)))))
+
+;; Scale bits of block b at w.
+(def- scale-bits ((w i64) (q4 bool) (b i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((p (block-at w q4 b)))
+    (fx+ (ffi-read-u8 p 0) (fxshl (ffi-read-u8 p 1) 8))))
+
+;; Exact f64 value of an f16 bit pattern. Subnormals and normals are exact in f64; infinities and NaNs keep their kind.
+(def- f16-to-f64 ((bits i64)) -> f64
+  (let* ((sign (if (fx>= bits 32768) -1.0 1.0))
+         (exp (fxand (fxshr bits 10) 31))
+         (frac (fxand bits 1023)))
+    (cond
+      ((fx= exp 31) (if (fx= frac 0) (f64* sign (f64/ 1.0 0.0)) (f64/ 0.0 0.0)))
+      ((fx= exp 0) (f64* sign (f64* (f64 frac) 5.9604644775390625e-8)))
+      (t (f64* sign (f64* (f64 (fx+ 1024 frac)) (f64/ (f64 (fxshl 1 exp)) 33554432.0)))))))
+
+;; Scale value of block b at w.
+(def- scale-of ((w i64) (q4 bool) (b i64)) -> f64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw) (f16-to-f64 (scale-bits w q4 b)))
+
+;; Expected f32 bits of dequant element i of block b. NaN matches any NaN.
+(def- dq-want ((w i64) (q4 bool) (b i64) (i i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((code (f64 (raw-weight w q4 (fx+ (fx* b 32) i))))
+         (scale (scale-of w q4 b))
+         (prod (f64* code scale)))
+    (cond
+      ((f64= prod prod) (f64->f32-bits prod))
+      (t 2143289344))))
+
+(def- nan-bits? ((b i64)) -> bool (fx> (fxand b 2147483647) 2139095040))
+
+;; ---- Inputs ----
+
+;; Bit pattern that fills outputs: a quiet NaN, so any use of it shows up.
+(def- CANARY () -> i64 2143363327)
+
+;; Writes n copies of the canary.
+(def- fill-canary! ((p i64) (i i64) (n i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0 (progn (ffi-write-i32 p (fx* i 4) (CANARY)) (fill-canary! p (fx+ i 1) n))))
+
+;; Fills nb blocks with pseudo-random weights and finite scales.
+(def- fill-blocks! ((p i64) (q4 bool) (nb i64) (i i64) (j i64) (x i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((bb (block-bytes q4)))
+    (cond
+      ((fx>= i nb) x)
+      ((fx< j bb) (progn (ffi-write-u8 p (fx+ (fx* i bb) j) (fxand (r15 x) 255))
+                         (fill-blocks! p q4 nb i (fx+ j 1) (lcg x))))
+      (t
+       (let* ((b (fx+ p (fx* i bb))) (r (r15 x)) (sign (fx* (fxand r 1) 32768))
+              (e (fx+ 10 (fxmod (fxshr r 1) 12))) (frac (fxand (fxshr r 4) 1023)))
+         (ffi-write-u16 b 0 (fx+ sign (fx+ (fx* e 1024) frac)))
+         (fill-blocks! p q4 nb (fx+ i 1) 0 (lcg x)))))))
+
+;; Text that names a dequant call.
+(def- dq-describe ((c DQ)) -> str
+  (cat "dequant " (if (dq-q4 c) "Q4_0" "Q8_0") " blocks=" (str (dq-nblocks c))))
+(def- bf-describe ((b BF)) -> str
+  (cat (if (bf-narrow b) "f32->bf16" "bf16->f32") " n=" (str (bf-n b))))
+
+;; Checks dequant outputs [0, nblocks * 32) bit for bit (any NaN for a NaN).
+(def- dq-compare ((c DQ) (i i64) (n i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0
+    (let* ((b (fx/ i 32)) (j (fxmod i 32)) (got (rb (dq-dst c) i)) (want (dq-want (dq-src c) (dq-q4 c) b j)))
+      (if (or (fx= got want) (and (nan-bits? got) (nan-bits? want))) 0
+        (check nil (cat (dq-describe c) " element " (str i) ": got bits " (str got) ", want " (str want))))
+      (dq-compare c (fx+ i 1) n))))
+
+;; f32 bits to bf16 by comparing the dropped half with its midpoint. NaN keeps its top payload bits, quieted.
+(def- brain-ref ((b i64)) -> i64
+  (let* ((hi (fxshr b 16)) (lo (fxand b 65535)))
+    (cond ((nan-bits? b) (fxor hi 64))
+          ((or (fx> lo 32768) (and (fx= lo 32768) (fx= (fxand hi 1) 1))) (fx+ hi 1))
+          (t hi))))
+
+;; Checks BF16 outputs against the integer reference.
+(def- bf-compare ((b BF) (i i64) (n i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0
+    (let* ((got (if (bf-narrow b) (ffi-read-u16 (bf-dst b) (fx* i 2)) (ffi-read-u32 (bf-dst b) (fx* i 4))))
+           (want (if (bf-narrow b) (brain-ref (ffi-read-u32 (bf-src b) (fx* i 4)))
+                     (fxshl (ffi-read-u16 (bf-src b) (fx* i 2)) 16))))
+      (if (fx= got want) 0
+        (check nil (cat (bf-describe b) " element " (str i) ": got " (str got) ", want " (str want))))
+      (bf-compare b (fx+ i 1) n))))
+
+;; The guarded regions of weights, BF16 sources and outputs.
+(struct Mem (w i64) (a i64) (c i64))
+
+;; Builds the inputs of one dequant shape in exact-size buffers.
+(def- dq-setup ((g Mem) (q4 bool) (nblocks i64) (seed i64) (low bool)) -> DQ (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((al (fx* nblocks (block-bytes q4))) (cl (fx* (fx* nblocks 32) 4))
+         (src (place (mem-w g) al low)) (dst (place (mem-c g) cl low)))
+    (fill-blocks! src q4 nblocks 0 0 (lcg seed))
+    (fill-canary! dst 0 (fx/ cl 4))
+    (make-DQ q4 nblocks src al dst cl)))
+
+;; Fills random source values at [i, n) of a BF16 conversion.
+(def- fill-random-bf! ((src i64) (narrow bool) (n i64) (i i64) (seed i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0
+    (progn
+      (if narrow (ffi-write-i32 src (fx* i 4) (fxand (lcg (fx+ seed i)) 4294967295))
+                 (ffi-write-u16 src (fx* i 2) (fxand (lcg (fx+ seed i)) 65535)))
+      (fill-random-bf! src narrow n (fx+ i 1) seed))))
+
+;; Builds the inputs of one BF16 shape in exact-size buffers.
+(def- bf-setup ((g Mem) (narrow bool) (n i64) (seed i64) (low bool)) -> BF (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((nw (fx* n 2)) (nf (fx* n 4))
+         (dst (place (mem-c g) (if narrow nw nf) low)) (src (place (mem-a g) (if narrow nf nw) low))
+         (i 0))
+    (fill-random-bf! src narrow n i seed)
+    (make-BF narrow n dst src)))
+
+;; Runs one dequant shape and checks every output element.
+(def- dq-case ((l Lib) (g Mem) (q4 bool) (nblocks i64) (seed i64) (low bool)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((x (dq-setup g q4 nblocks seed low)))
+    (check (fx= (dq-invoke l x) 0) (cat (dq-describe x) " status"))
+    (dq-compare x 0 (fx* nblocks 32))))
+
+;; Low byte of the canary word, used for byte-exact tail checks past the last
+;; full word: a shifted destination can leave 1 to 3 bytes past the last word
+;; that a word-only comparison would never look at.
+(def- CANARY-BYTE () -> i64 255)
+
+;; Fills bytes [i, n) of p with the canary byte.
+(def- fill-canary-bytes! ((p i64) (i i64) (n i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0 (progn (ffi-write-u8 p i (CANARY-BYTE)) (fill-canary-bytes! p (fx+ i 1) n))))
+
+;; True when bytes [i, n) of p still hold the canary byte.
+(def- untouched-bytes? ((p i64) (i i64) (n i64)) -> bool (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) (CANARY-BYTE)) (untouched-bytes? p (fx+ i 1) n))))
+
+;; Runs one BF16 shape and checks every output element. A low placement also checks the 64 bytes after dst.
+(def- bf-case ((l Lib) (g Mem) (narrow bool) (n i64) (seed i64) (low bool)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((b (bf-setup g narrow n seed low)) (end (fx+ (bf-dst b) (fx* n (if narrow 2 4)))))
+    (if low (fill-canary-bytes! end 0 64) 0)
+    (check (fx= (bf-invoke l b) 0) (cat (bf-describe b) " status"))
+    (check (or (not low) (untouched-bytes? end 0 64)) (cat (bf-describe b) " wrote past dst"))
+    (bf-compare b 0 n)))
+;; Every kernel with both pointers at odd addresses, 64 canary bytes after the output.
+(def- odd-cases ((l Lib) (g Mem) (n i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let ((dst (fx+ (mem-c g) 1)) (src (fx+ (mem-a g) 1)))
+    (each (list t nil)
+      (lambda ((q4 bool)) -> i64
+        (let ((x (make-DQ q4 n src (fx* n (block-bytes q4)) dst (fx* n 128))))
+          (fill-blocks! src q4 n 0 0 (fx+ n 31))
+          (fill-canary-bytes! dst 0 (fx+ (fx* n 128) 64))
+          (check (fx= (dq-invoke l x) 0) (cat (dq-describe x) " status at odd addresses"))
+          (check (untouched-bytes? dst (fx* n 128) (fx+ (fx* n 128) 64)) (cat (dq-describe x) " wrote past an odd dst"))
+          (dq-compare x 0 (fx* n 32)))))
+    (each (list t nil)
+      (lambda ((narrow bool)) -> i64
+        (let ((b (make-BF narrow n dst src)) (end (fx* n (if narrow 2 4))))
+          (fill-random-bf! src narrow n 0 (fx+ n 37))
+          (fill-canary-bytes! dst 0 (fx+ end 64))
+          (check (fx= (bf-invoke l b) 0) (cat (bf-describe b) " status at odd addresses"))
+          (check (untouched-bytes? dst end (fx+ end 64)) (cat (bf-describe b) " wrote past an odd dst"))
+          (bf-compare b 0 n))))
+    0))
+;; ---- Overlap ----
+
+;; Checks one layout (a an b bn) of byte ranges. Addresses are unmapped, so any access would crash.
+(def- ov-case ((l Lib) (want i64) (v (list int))) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((o (make-OV (nth 0 v) (nth 1 v) (nth 2 v) (nth 3 v))))
+    (check (fx= want (ov-invoke l o)) (cat "overlap check of " (str v) ", want " (str want)))))
+
+;; Every overlap layout: disjoint, touching, nested, partial both ways, empty, wraparound, huge and above 2^63.
+(def- overlap-cases ((l Lib)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (progn
+    ;; Disjoint and touching ends are apart.
+    (ov-case l 0 '(4096 256 8192 256))
+    (ov-case l 0 '(4096 256 4352 256))
+    (ov-case l 0 '(8192 256 4096 256))
+    (ov-case l 0 '(4352 256 4096 256))
+    (ov-case l 0 '(4096 0 4096 256))
+    (ov-case l 0 '(4096 256 4096 0))
+    (ov-case l 0 '(0 0 0 0))
+    ;; Partial overlap and containment, in both orders.
+    (ov-case l 1 '(4096 256 4351 256))
+    (ov-case l 1 '(4351 256 4096 256))
+    (ov-case l 1 '(4096 512 4200 16))
+    (ov-case l 1 '(4200 16 4096 512))
+    (ov-case l 1 '(4096 256 4096 256))
+    (ov-case l 1 '(4096 256 4096 1))
+    (ov-case l 1 '(4096 1 4096 256))
+    (ov-case l 1 '(4096 256 4095 512))
+    (ov-case l 1 '(4095 512 4096 256))
+    ;; Empty ranges never overlap, even at the top of the address space.
+    (ov-case l 0 '(1152921504606846975 0 4096 256))
+    (ov-case l 0 '(4096 256 1152921504606846975 0))
+    ;; A huge span from the top reaches back over everything below it too.
+    (ov-case l 1 '(0 576460752303423487 4096 256))
+    (ov-case l 1 '(4096 256 0 576460752303423487))
+    (ov-case l 1 '(4096 576460752303423487 576460700000000000 256))
+    (ov-case l 1 '(576460700000000000 256 4096 576460752303423487))
+    ;; Counts above 2^32, wild distances and negative-looking counts.
+    (ov-case l 0 '(0 4294967296 8589934592 16))
+    (ov-case l 1 '(0 4294967297 4294967296 16))
+    (ov-case l 1 '(0 8589934592 4294967296 16))
+    (ov-case l 1 '(4096 576460752303423487 140737488355072 16))
+    (ov-case l 1 '(140737488355328 256 140737488355072 576460752303423487))
+    ;; The last byte of a range is part of it.
+    (ov-case l 1 '(4096 256 4351 1))
+    (ov-case l 1 '(4351 1 4096 256))
+    (ov-case l 0 '(4096 256 4352 1))
+    (ov-case l 1 '(4096 256 4097 65535))
+    ;; High-address spans at the top of the signed range: an empty top range overlaps
+    ;; nothing, a two-byte span ending at the top is disjoint from low addresses, and a
+    ;; span that runs to the top shares its last byte.
+    (ov-case l 0 '(9223372036854775807 2 0 1))
+    (ov-case l 1 '(0 9223372036854775807 0 1))
+    (ov-case l 0 '(9223372036854775807 0 0 1))
+    (ov-case l 0 '(9223372036854775806 2 0 1))
+    (ov-case l 1 '(9223372036854775806 2 9223372036854775807 1))
+    (ov-case l 0 '(0 9223372036854775807 9223372036854775807 1))
+    ;; True 64-bit wraps: a near 2^64-1 with a length that runs past the top counts as
+    ;; overlapping, even though the wrapped end looks disjoint.
+    (ov-case l 1 '(-1 2 4096 256))
+    (ov-case l 1 '(4096 256 -1 2))
+    (ov-case l 1 '(-1 2 -1 2))
+    (ov-case l 1 '(-2 4 4096 256))
+    (ov-case l 1 '(4096 256 -2 4))
+    0))
+
+;; ---- Refused calls ----
+
+;; True when the len output elements at c still hold the canary. (len in f32 elements)
+(def- untouched? ((c i64) (i i64) (len i64)) -> bool (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (or (fx>= i len) (and (fx= (rb c i) (CANARY)) (untouched? c (fx+ i 1) len))))
+
+;; True when the edit names field f.
+(def- has-field ((e (list any)) (f sym)) -> bool
+  (cond
+    ((null e) nil)
+    ((eq (car e) f) t)
+    (t (has-field (cdr e) f))))
+
+;; The value paired with the next occurrence of f.
+(def- nth-field ((e (list any)) (f sym)) -> i64
+  (cond
+    ((null e) 0)
+    ((eq (car e) f) (cadr e))
+    (t (nth-field (cdr e) f))))
+
+;; Applies one (field value ...) edit to a dequant call.
+(def- apply-edits-dq ((c DQ) (e (list any))) -> DQ
+  (make-DQ (if (has-field e 'q4) (nth-field e 'q4) (dq-q4 c))
+           (if (has-field e 'nblocks) (nth-field e 'nblocks) (dq-nblocks c))
+           (if (has-field e 'src) (nth-field e 'src) (dq-src c))
+           (if (has-field e 'al) (nth-field e 'al) (dq-al c))
+           (if (has-field e 'dst) (nth-field e 'dst) (dq-dst c))
+           (if (has-field e 'cl) (nth-field e 'cl) (dq-cl c))))
+
+;; Safe canary bytes at p of a DQ call: p must sit in the dst or src region of the
+;; original call; the count never runs past that region's end. A null p has none.
+(def- dq-safe-bytes ((c DQ) (p i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((in-dst (and (fx>= p (dq-dst c)) (fx< p (fx+ (dq-dst c) (dq-cl c)))))
+         (in-src (and (fx>= p (dq-src c)) (fx< p (fx+ (dq-src c) (dq-al c)))))
+         (safe (cond (in-dst (fx- (fx+ (dq-dst c) (dq-cl c)) p))
+                     (in-src (fx- (fx+ (dq-src c) (dq-al c)) p))
+                     (t 0))))
+    (if (fx= p 0) 0 safe)))
+
+;; Safe canary words at p of a DQ call: p must sit in the dst or src region of the
+;; original call; the count never runs past that region's end. A null p has none.
+(def- dq-safe-words ((c DQ) (p i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (fx/ (dq-safe-bytes c p) 4))
+
+;; Places the canary at the ACTUAL passed dst of d2 (bounded to its region), so the
+;; untouched check below can prove no write went there. Full words plus the byte
+;; tail past the last word, so a destination one byte before the region end
+;; (for example src + 101 with 3 blocks) still proves one byte.
+(def- fill-canary-actual-dq ((c DQ) (d2 DQ) (n i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (not (fx= (dq-dst d2) (dq-dst c)))
+    (let* ((words (fxmin2 (dq-safe-words c (dq-dst d2)) n))
+           (total (fxmin2 (dq-safe-bytes c (dq-dst d2)) (fx* n 4))))
+      (progn (fill-canary! (dq-dst d2) 0 words) (fill-canary-bytes! (dq-dst d2) (fx* words 4) total)))
+    0))
+
+;; True when the ACTUAL passed dst of d2 still holds its canary (full words and
+;; the byte tail). A null dst proves itself: the kernel refuses it before any
+;; dereference.
+(def- untouched-case-dq ((c DQ) (d2 DQ) (n i64)) -> bool (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (cond
+    ((fx= (dq-dst d2) 0) t)
+    ((fx= (dq-dst d2) (dq-dst c)) (and (untouched? (dq-dst c) 0 n) (untouched-bytes? (dq-dst c) (fx* n 4) (fx* n 4))))
+    (t (let* ((words (fxmin2 (dq-safe-words c (dq-dst d2)) n))
+             (total (fxmin2 (dq-safe-bytes c (dq-dst d2)) (fx* n 4))))
+         (and (untouched? (dq-dst d2) 0 words) (untouched-bytes? (dq-dst d2) (fx* words 4) total))))))
+
+;; Requires dequant status want and an untouched dst for each field edit of c.
+(def- dq-edits ((l Lib) (c DQ) (want i64) (cases (list (list any)))) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (null cases) 0
+    (let* ((n (fx/ (dq-cl c) 4)) (e (car cases)))
+      (fill-canary! (dq-dst c) 0 n)
+      (let* ((d2 (apply-edits-dq c e)))
+        (fill-canary-actual-dq c d2 n)
+        (check (fx= (dq-invoke l d2) want)
+               (cat (dq-describe c) " status for " (str e)))
+        ;; Verify the ACTUAL passed dst, not the original one: an edit that moves
+        ;; dst into src must prove the moved destination stayed untouched too.
+        (check (untouched-case-dq c d2 n) (cat (dq-describe c) " wrote ACTUAL dst for " (str e))))
+      (dq-edits l c want (cdr cases)))))
+
+;; Applies one (field value ...) edit to a BF16 call.
+(def- apply-edits-bf ((b BF) (e (list any))) -> BF
+  (make-BF (if (has-field e 'narrow) (nth-field e 'narrow) (bf-narrow b))
+           (if (has-field e 'n) (nth-field e 'n) (bf-n b))
+           (if (has-field e 'dst) (nth-field e 'dst) (bf-dst b))
+           (if (has-field e 'src) (nth-field e 'src) (bf-src b))))
+
+;; Safe canary bytes at p of a BF call: p must sit in the dst or src region.
+(def- bf-safe-bytes ((b BF) (p i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((out (if (bf-narrow b) (fx* (bf-n b) 2) (fx* (bf-n b) 4)))
+         (in (if (bf-narrow b) (fx* (bf-n b) 4) (fx* (bf-n b) 2)))
+         (in-dst (and (fx>= p (bf-dst b)) (fx< p (fx+ (bf-dst b) out))))
+         (in-src (and (fx>= p (bf-src b)) (fx< p (fx+ (bf-src b) in))))
+         (safe (cond (in-dst (fx- (fx+ (bf-dst b) out) p))
+                     (in-src (fx- (fx+ (bf-src b) in) p))
+                     (t 0))))
+    (if (fx= p 0) 0 safe)))
+
+;; Safe canary words at p of a BF call: p must sit in the dst or src region.
+(def- bf-safe-words ((b BF) (p i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (fx/ (bf-safe-bytes b p) 4))
+
+;; Places the canary at the ACTUAL passed dst of b2 (full words plus the byte
+;; tail). The byte tail covers the narrow odd halfword and any 1 to 3 bytes
+;; past the last full word, so a destination such as src + 14 or src + 15 for
+;; n = 7 proves every byte the kernel could have written there.
+(def- fill-canary-actual-bf ((b BF) (b2 BF) (bytes i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (not (fx= (bf-dst b2) (bf-dst b)))
+    (let* ((words (fxmin2 (bf-safe-words b (bf-dst b2)) (fx/ bytes 4)))
+           (total (fxmin2 (bf-safe-bytes b (bf-dst b2)) bytes)))
+      (progn (fill-canary! (bf-dst b2) 0 words) (fill-canary-bytes! (bf-dst b2) (fx* words 4) total)))
+    0))
+
+;; True when the ACTUAL passed dst of b2 still holds its canary (full words and
+;; the byte tail).
+(def- untouched-bf-case ((b BF) (b2 BF) (bytes i64)) -> bool (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let ((p (bf-dst b2)))
+    (cond
+      ((fx= p 0) t)
+      ((fx= p (bf-dst b))
+       (let* ((words (fx/ bytes 4)))
+         (and (untouched? p 0 words) (untouched-bytes? p (fx* words 4) bytes))))
+      (t (let* ((words (fxmin2 (bf-safe-words b p) (fx/ bytes 4)))
+               (total (fxmin2 (bf-safe-bytes b p) bytes)))
+           (and (untouched? p 0 words) (untouched-bytes? p (fx* words 4) total)))))))
+
+;; Requires BF16 status want and an untouched dst for each field edit of b.
+;; Every word of dst is checked, not just word 0, so a write to dst[2] or any later
+;; word is caught; the remaining bytes past the last full word (including the
+;; narrow odd tail) get a byte check on the ACTUAL passed dst.
+(def- bf-edits ((l Lib) (b BF) (want i64) (cases (list (list any)))) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (null cases) 0
+    (let* ((bytes (if (bf-narrow b) (fx* (bf-n b) 2) (fx* (bf-n b) 4)))
+           (words (fx/ bytes 4))
+           (e (car cases)))
+      (fill-canary! (bf-dst b) 0 words)
+      (fill-canary-bytes! (bf-dst b) (fx* words 4) bytes)
+      (let* ((b2 (apply-edits-bf b e)))
+        (fill-canary-actual-bf b b2 bytes)
+        (check (fx= (bf-invoke l b2) want)
+               (cat (bf-describe b) " status for " (str e)))
+        (check (untouched-bf-case b b2 bytes) (cat (bf-describe b) " wrote ACTUAL dst for " (str e))))
+      (bf-edits l b want (cdr cases)))))
+
+;; Bad arguments that every kernel refuses, with the canary as proof of no write.
+;; Q4 dequant, Q8 dequant, BF16 narrowing plus BF16 widening get
+;; the same refusal battery, so a dropped overlap check in any one of them dies here,
+;; not on a valid case.
+;; Low placement leaves room after each buffer, so a dropped check writes inside the
+;; region and dies on the status and canary instead of on the guard page.
+(def- refusal-kernels ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((q (dq-setup g t 3 17 t)) (q8 (dq-setup g nil 3 19 t))
+         (b (bf-setup g t 7 23 t)) (bw (bf-setup g nil 7 29 t)))
+    ;; Negative and oversized dimensions, null pointers.
+    (dq-edits l q -1 '((nblocks -1) (nblocks -1152921504606846975) (nblocks 1073741825) (nblocks 1152921504606846975)
+                       (dst 0) (src 0) (nblocks 576460752303423487) (nblocks 576460752303423487)))
+    (dq-edits l q8 -1 '((nblocks -1) (nblocks -1152921504606846975) (nblocks 1073741825) (nblocks 1152921504606846975)
+                        (dst 0) (src 0) (nblocks 576460752303423487)))
+    (bf-edits l b -1 '((n -1) (n -1152921504606846975) (n 1073741825) (n 1152921504606846975) (dst 0) (src 0)))
+    (bf-edits l bw -1 '((n -1) (n -1152921504606846975) (n 1073741825) (n 1152921504606846975) (dst 0) (src 0)))
+    ;; Destination on an input by one byte or more, including the last byte.
+    (dq-edits l q -1 (list (list 'dst (dq-src q)) (list 'dst (fx- (fx+ (dq-src q) (dq-al q)) 1))
+                           (list 'src (fx- (fx+ (dq-dst q) (dq-cl q)) 1))))
+    ;; Misaligned destinations in the source: src + 1 leaves 101 bytes inside the
+    ;; region and src + 101 leaves exactly the last byte. Both must prove their
+    ;; bytes, not a vacuous zero-word check.
+    (dq-edits l q8 -1 (list (list 'dst (dq-src q8)) (list 'dst (fx- (fx+ (dq-src q8) (dq-al q8)) 1))
+                            (list 'src (fx- (fx+ (dq-dst q8) (dq-cl q8)) 1))
+                            (list 'dst (fx+ (dq-src q8) 1))))
+    (bf-edits l b -1 (list (list 'dst (bf-src b)) (list 'dst (fx+ (bf-src b) 13))))
+    ;; BF16 destination starting in the upper half of the source overlaps it too.
+    ;; n = 7 needs 14 bytes: src + 14 fills the source exactly, src + 15 leaves
+    ;; 13 bytes inside, src + 21 leaves 7 bytes inside and src + 27 leaves the
+    ;; last byte. Each proves its ACTUAL dst tail, not the original buffer.
+    (bf-edits l b -1 (list (list 'dst (fx+ (bf-src b) 14)) (list 'dst (fx+ (bf-src b) 15))
+                           (list 'dst (fx+ (bf-src b) 21)) (list 'dst (fx+ (bf-src b) 27))))
+    (bf-edits l bw -1 (list (list 'dst (bf-src bw)) (list 'dst (fx+ (bf-src bw) 13)) (list 'src (bf-dst bw))))
+    (bf-edits l bw -1 (list (list 'dst (fx+ (bf-src bw) 7))))
+    ;; A source that starts on the last destination byte: 7 values need 14 bytes when narrowed, 28 when widened.
+    (bf-edits l b -1 (list (list 'src (fx+ (bf-dst b) 13))))
+    (bf-edits l bw -1 (list (list 'src (fx+ (bf-dst bw) 27))))
+    ;; An empty product hides no bad argument.
+    (dq-edits l q -1 '((nblocks 0 dst 0) (nblocks 0 src 0) (nblocks -1)))
+    (dq-edits l q8 -1 '((nblocks 0 dst 0) (nblocks 0 src 0)))
+    (bf-edits l b -1 '((n 0 dst 0) (n 0 src 0) (n -1)))
+    (bf-edits l bw -1 '((n 0 dst 0) (n 0 src 0)))
+    ;; The untouched originals still work.
+    (check (fx= (dq-invoke l q) 0) "dequant after refusals")
+    (check (fx= (dq-invoke l q8) 0) "Q8 dequant after refusals")
+    (check (fx= (bf-invoke l b) 0) "bf16 after refusals")
+    (check (fx= (bf-invoke l bw) 0) "bf16 widen after refusals")
+    0))
+
+;; Empty work writes nothing and returns 0.
+(def- empty-cases ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((q (dq-setup g nil 3 29 nil)) (b (bf-setup g nil 7 31 nil)))
+    (let* ((z (make-DQ t 0 (dq-src q) 0 (dq-dst q) 0)))
+      (check (fx= (dq-invoke l z) 0) "dequant nblocks = 0 status")
+      (check (untouched? (dq-dst q) 0 (fx/ (dq-cl q) 4)) "dequant nblocks = 0 wrote nothing"))
+    (fill-canary! (bf-dst b) 0 7)
+    (each (list t nil)
+      (lambda ((narrow bool)) -> i64
+        (check (fx= (bf-invoke l (make-BF narrow 0 (bf-dst b) (bf-src b))) 0) "bf16 n = 0 status")
+        (check (untouched? (bf-dst b) 0 7) "bf16 n = 0 wrote nothing")))
+    0))
+;; ---- Sweeps ----
+
+;; Fills nb blocks: f(i, -1) is the scale pattern of block i, written low byte first, and f(i, j) its data byte j.
+(def- fill-pattern-blocks! ((p i64) (q4 bool) (nb i64) (f (fn (i64 i64) i64)) (i i64) (j i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((bb (block-bytes q4)))
+    (cond
+      ((fx>= i nb) 0)
+      ((fx< j bb) (progn (ffi-write-u8 p (fx+ (fx* i bb) j) (fxand (f i (fx- j 2)) 255))
+                         (fill-pattern-blocks! p q4 nb f i (fx+ j 1))))
+      (t (let* ((h (f i -1)))
+           (ffi-write-u16 (fx+ p (fx* i bb)) 0 (fxand h 65535))
+           (fill-pattern-blocks! p q4 nb f (fx+ i 1) 0))))))
+
+;; Checks c[i] = want(i) for i in [q, n).
+(def- dq-cells ((c i64) (w i64) (q4 bool) (n i64) (q i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= q n) 0
+    (let* ((got (rb c q)) (want (dq-want w q4 (fx/ q 32) (fxmod q 32))))
+      (if (or (fx= got want) (and (nan-bits? got) (nan-bits? want))) 0
+        (check nil (cat "scale battery element " (str q) ": got bits " (str got) ", want " (str want))))
+      (dq-cells c w q4 n (fx+ q 1)))))
+
+;; All 65536 binary16 scales as the scale of one dequant block, in both formats. Each block holds codes of both signs
+;; and the code 0, whose product with an infinite scale is NaN.
+(def- scale-cases ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((src (place (mem-w g) (fx* 65536 34) nil)) (dst (place (mem-c g) (fx* 65536 128) nil)))
+    (fill-blocks! src nil 65536 0 0 11)
+    (fill-pattern-blocks! src nil 65536 (lambda ((i i64) (j i64)) (if (fx= j -1) i (fx* j 17))) 0 0)
+    (let* ((q (make-DQ nil 65536 src (fx* 65536 34) dst (fx* 65536 128))))
+      (check (fx= (dq-invoke l q) 0) "Q8_0 scale battery status")
+      (dq-cells dst src nil (fx* 65536 32) 0))
+    (fill-blocks! src t 65536 0 0 11)
+    (fill-pattern-blocks! src t 65536 (lambda ((i i64) (j i64)) (if (fx= j -1) i (fx* j 17))) 0 0)
+    (let* ((q (make-DQ t 65536 src (fx* 65536 18) dst (fx* 65536 128))))
+      (check (fx= (dq-invoke l q) 0) "Q4_0 scale battery status")
+      (dq-cells dst src t (fx* 65536 32) 0))
+    0))
+
+;; Fills nb blocks with the data byte `fill` and the scale pattern `bits`.
+(def- same-blocks! ((w i64) (q4 bool) (bits i64) (fill i64) (nb i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx= nb 0) 0
+    (let* ((bb (block-bytes q4)))
+      (ffi-memset w fill bb)
+      (ffi-write-u16 w 0 bits)
+      (same-blocks! (fx+ w bb) q4 bits fill (fx- nb 1)))))
+
+;; ---- FP exceptions ----
+
+;; FE_ALL_EXCEPT on x86-64: INVALID, DIVBYZERO, OVERFLOW, UNDERFLOW and INEXACT.
+(def- FE-ALL () -> i64 61)
+
+;; Clears all flags, runs one dequant call on finite scales, and requires no flag.
+(def- fp-case-dq ((l Lib) (g Mem) (q4 bool) (nblocks i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((q (dq-setup g q4 nblocks 53 nil)))
+    (check (fx= (c-feclearexcept 63) 0) "feclearexcept")
+    (check (fx= (dq-invoke l q) 0) "fp dequant status")
+    (check (fx= (c-fetestexcept (FE-ALL)) 0) (cat "FP flags after " (dq-describe q)))
+    0))
+;; Reports a group of cases that held.
+(def- pass! ((name str) (what str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw) (progn (print (cat "[PASS] " name ": " what)) 0))
+
+;; The same for one BF16 conversion of n values.
+(def- fp-case-bf ((l Lib) (g Mem) (narrow bool) (n i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((b (bf-setup g narrow n 57 nil)))
+    (check (fx= (c-feclearexcept 63) 0) "feclearexcept")
+    (check (fx= (bf-invoke l b) 0) "fp bf16 status")
+    (check (fx= (c-fetestexcept (FE-ALL)) 0) (cat "FP flags after " (bf-describe b)))))
+
+;; Finite scales and conversions raise no flag.
+(def- fp-cases ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (progn
+    (fp-case-dq l g t 65) (fp-case-dq l g nil 65)
+    (fp-case-dq l g t 1) (fp-case-dq l g nil 1)
+    (fp-case-bf l g t 65) (fp-case-bf l g nil 65)
+    (fp-case-bf l g t 7) (fp-case-bf l g nil 7)
+    ;; Control: the read path sees a deliberately set flag. Under Valgrind emulation the
+    ;; set/test round trip may not preserve flags, so a miss there is noted, not fatal;
+    ;; native runs still prove the read path before trusting the kernel checks below.
+    (check (fx= (c-feclearexcept 63) 0) "feclearexcept")
+    (check (fx= (c-fesetexcept (FE-ALL)) 0) "fesetexcept")
+    (if (fx= (c-fetestexcept (FE-ALL)) 0) (print "[INFO] fetestexcept did not roundtrip (Valgrind emulation)") 0)
+    (check (fx= (c-feclearexcept 63) 0) "feclearexcept")
+    (check (fx= (c-fetestexcept (FE-ALL)) 0) "no FP flag after clear")
+    (pass! "FP exceptions" "finite dequants and BF16 conversions raise no flag, not even inexact")))
+
+;; ---- FP traps: large shapes and tiny subnormal scales ----
+
+;; Flags-clean run plus the same call with every FP trap enabled.
+(def- fp-trap-dq ((l Lib) (q DQ) (label str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (progn
+    (check (fx= (c-feclearexcept 63) 0) "feclearexcept")
+    (check (fx= (dq-invoke l q) 0) (cat label " status"))
+    (check (fx= (c-fetestexcept (FE-ALL)) 0) (cat label " raised flags"))
+    (check (fx= (c-feclearexcept 63) 0) "feclearexcept")
+    (check (fx>= (c-feenableexcept (FE-ALL)) 0) "feenableexcept")
+    (check (fx= (dq-invoke l q) 0) (cat label " trapped status"))
+    (let* ((flags (c-fetestexcept (FE-ALL))))
+      (check (fx>= (c-fedisableexcept (FE-ALL)) 0) "fedisableexcept")
+      (check (fx= flags 0) (cat label " trap flags")))
+    0))
+
+;; Live trap isolation: fork a child that enables every FP trap, runs one
+;; finite dequant that must not raise any, then exits; the parent checks fork != -1,
+;; waitpid == pid and a zero exit status, so a trap can never kill the suite.
+;; Under Valgrind emulation FP flags do not roundtrip, so the fork trap is
+;; skipped there with an informational note instead of a live trap.
+(def- fp-trap-fork ((l Lib) (q DQ) (label str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (progn
+    (c-feclearexcept 63)
+    (c-fesetexcept (FE-ALL))
+    (if (not (= (c-fetestexcept (FE-ALL)) (FE-ALL)))
+      (progn
+        (c-feclearexcept 63)
+        (print "[INFO] fork trap skipped under Valgrind emulation")
+        0)
+      (progn
+        (c-feclearexcept 63)
+        (let* ((st (c-malloc 4)) (pid (c-fork)))
+    (check (not (= pid -1)) "fork must not return -1")
+    (if (= pid 0)
+      (progn
+        (c-feclearexcept 63)
+        (c-feenableexcept (FE-ALL))
+        (let* ((rc (dq-invoke l q)))
+          (c-fedisableexcept (FE-ALL))
+          (c-_exit (if (= rc 0) 0 1)))
+        0)
+      (let* ((w (c-waitpid pid st 0)))
+        (check (= w pid) "waitpid must return the child pid")
+        (let* ((status (ffi-read-i32 st 0)))
+          (c-free st)
+          (check (= status 0) (cat label " fork child exit status"))
+          0))))))))
+
+;; One dequant shape with a uniform tiny scale in every block, checked exactly.
+(def- trap-dq-scale ((l Lib) (g Mem) (q4 bool) (scale i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((bb (block-bytes q4))
+         (src (place (mem-w g) (fx* 2 bb) nil)) (dst (place (mem-c g) 256 nil)))
+    (same-blocks! src q4 scale (if q4 153 1) 2)
+    (fill-canary! dst 0 64)
+    (let* ((q (make-DQ q4 2 src (fx* 2 bb) dst 256)))
+      (fp-trap-dq l q (cat (if q4 "Q4" "Q8") " tiny scale " (str scale)))
+      (dq-compare q 0 64))))
+
+;; Large dequant shapes and tiny subnormal scales raise no flags, even with traps on.
+(def- trap-cases ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (progn
+    (let* ((x (dq-setup g t 65 101 nil)))
+      (fp-trap-dq l x "Q4 dequant 65 blocks")
+      (dq-compare x 0 2080))
+    (let* ((x (dq-setup g nil 65 103 nil)))
+      (fp-trap-dq l x "Q8 dequant 65 blocks")
+      (dq-compare x 0 2080))
+    (let* ((x (dq-setup g t 1 109 nil)))
+      (fp-trap-dq l x "Q4 dequant 1 block")
+      (dq-compare x 0 32))
+    (let* ((x (dq-setup g t 65 101 nil)))
+      (fp-trap-fork l x "Q4 fork")
+      (check (fx= (dq-invoke l x) 0) "parent invoke after fork")
+      (dq-compare x 0 2080))
+    ;; Smallest subnormal, a mid subnormal, the largest subnormal and the smallest normal.
+    (each (list 1 2 511 1023 1024)
+      (lambda ((sc i64)) -> i64
+        (trap-dq-scale l g t sc)
+        0))
+    (each (list 1 1023)
+      (lambda ((sc i64)) -> i64
+        (trap-dq-scale l g nil sc)
+        0))
+    (pass! "FP traps" "large dequant shapes and tiny subnormal scales raise no flags with traps on")))
+;; ---- Sweeps over every size ----
+
+;; Every dequant block count 0..65, in both formats, at both guarded edges.
+(def- dq-sweep ((l Lib) (g Mem) (b i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx> b 65) 0
+    (progn
+      (each (list t nil)
+        (lambda ((low bool)) -> i64
+          (dq-case l g t b (fx+ b 41) low)
+          (dq-case l g nil b (fx+ b 43) low)))
+      (dq-sweep l g (fx+ b 1)))))
+
+;; Large odd tails for dequant and BF16 beyond the 0..65 sweep, at both guarded edges.
+(def- large-tails ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (progn
+    (each (list 127 128 129 257)
+      (lambda ((nb i64)) -> i64
+        (each (list t nil)
+          (lambda ((low bool)) -> i64
+            (dq-case l g t nb (fx+ nb 5) low)
+            (dq-case l g nil nb (fx+ nb 7) low)))))
+    (each (list 127 128 129 257)
+      (lambda ((n i64)) -> i64
+        (each (list t nil)
+          (lambda ((low bool)) -> i64
+            (bf-case l g t n (fx+ n 3) low)
+            (bf-case l g nil n (fx+ n 5) low)))))))
+
+;; Every BF16 count 0..65 in both directions, at both guarded edges.
+(def- bf-sweep ((l Lib) (g Mem) (n i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx> n 65) 0
+    (progn
+      (each (list t nil)
+        (lambda ((low bool)) -> i64
+          (bf-case l g t n (fx+ n 53) low)
+          (bf-case l g nil n (fx+ n 59) low)))
+      (bf-sweep l g (fx+ n 1)))))
+
+;; Fills sequential u16 patterns at [i, n).
+(def- fill-i! ((src i64) (n i64) (i i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0 (progn (ffi-write-u16 src (fx* i 2) i) (fill-i! src n (fx+ i 1)))))
+;; Fills RNE edge patterns at [i, n).
+(def- fill-edges! ((src i64) (edges (list i64)) (n i64) (i i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-i32 src (fx* i 4) (fxor (fxshl (fx/ i 6) 16) (nth (fxmod i 6) edges)))
+      (fill-edges! src edges n (fx+ i 1)))))
+
+;; All 65536 bf16 values widened, and RNE narrowing at every rounding edge.
+(def- bf16-exhaustive ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((src (place (mem-a g) 131072 nil)) (dst (place (mem-c g) 262144 nil)) (i 0))
+    (fill-i! src 65536 0)
+    (let* ((b (make-BF nil 65536 dst src)))
+      (check (fx= (bf-invoke l b) 0) "bf16->f32 exhaustive status")
+      (bf-compare b 0 65536)))
+  ;; Six halves at each rounding edge: the dropped half of each f32 is 0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF.
+  (let* ((src (place (mem-a g) (fx* 393216 4) nil)) (dst (place (mem-c g) (fx* 393216 2) nil)) (i 0)
+        (edges (list 0 1 32767 32768 32769 65535)))
+    (fill-edges! src edges 393216 0)
+    (let* ((b (make-BF t 393216 dst src)))
+      (check (fx= (bf-invoke l b) 0) "f32->bf16 exhaustive status")
+      (bf-compare b 0 393216)))
+  0)
+
+;; ---- Dispatch ----
+
+;; Elapsed nanoseconds for one BF16 call, best over reps.
+(def- time-bf ((l Lib) (b BF) (reps i64) (best i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx= reps 0) best
+    (let ((t0 (sys-time-ns)))
+      (check (fx= (bf-invoke l b) 0) (bf-describe b))
+      (time-bf l b (fx- reps 1) (let* ((ns (fx- (sys-time-ns) t0))) (if (fx< ns best) ns best))))))
+;; Elapsed nanoseconds for one dequant call, best over reps.
+(def- time-dq ((l Lib) (c DQ) (reps i64) (best i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx= reps 0) best
+    (let ((t0 (sys-time-ns)))
+      (check (fx= (dq-invoke l c) 0) (dq-describe c))
+      (time-dq l c (fx- reps 1) (let* ((ns (fx- (sys-time-ns) t0))) (if (fx< ns best) ns best))))))
+;; Text of v with one decimal.
+(def- fix1 ((v f64)) -> str
+  (let* ((c (f64->int (f64+ (f64* v 10.0) 0.5)))) (cat (str (fx/ c 10)) "." (str (fxmod c 10)))))
+
+;; Small-shape timing sample: printed, never asserted, so the default run has no wall-clock flakes.
+(def- time-small ((v Lib) (f Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((n 512))
+    (each (list 1 2 7)
+      (lambda ((nb i64)) -> i64
+        (let* ((q (dq-setup g t nb 67 nil))
+               (tv (time-dq v q n 1152921504606846975))
+               (tf (time-dq f q n 1152921504606846975)))
+          (print (cat "[BENCH-SMALL] dequant " (dq-describe q) " native " (str tv) " ns/call, forced "
+                      (str tf) " ns/call, ratio " (if (fx= tv 0) "inf" (fix1 (f64/ (f64 tf) (f64 tv)))) "x"))
+          0)))
+    (each (list 1 4 7 8)
+      (lambda ((nb i64)) -> i64
+        (let* ((b (bf-setup g nil nb 71 nil))
+               (tv (time-bf v b n 1152921504606846975))
+               (tf (time-bf f b n 1152921504606846975)))
+          (print (cat "[BENCH-SMALL] bf16 " (bf-describe b) " native " (str tv) " ns/call, forced "
+                      (str tf) " ns/call, ratio " (if (fx= tv 0) "inf" (fix1 (f64/ (f64 tf) (f64 tv)))) "x"))
+          0)))
+    0))
+;; Below the vector threshold the native library must reproduce the scalar one bit for bit.
+(def- dispatch-cases ((v Lib) (f Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((q (dq-setup g nil 1 61 nil)) (e (c-malloc (dq-cl q))) (h (c-malloc (dq-cl q))))
+    (check (fx= (dq-invoke v q) 0) "dispatch dequant status (native)")
+    (ffi-memcpy e (dq-dst q) (dq-cl q))
+    (check (fx= (dq-invoke f q) 0) "dispatch dequant status (forced)")
+    (ffi-memcpy h (dq-dst q) (dq-cl q))
+    (check (ffi-memeq e 0 h 0 (dq-cl q)) "scalar-sized dequant matches bit for bit")
+    (c-free e)
+    (c-free h))
+  (let* ((b (bf-setup g nil 7 71 nil)) (e (c-malloc 28)) (h (c-malloc 28)))
+    (check (fx= (bf-invoke v b) 0) "dispatch bf16 status (native)")
+    (ffi-memcpy e (bf-dst b) 28)
+    (check (fx= (bf-invoke f b) 0) "dispatch bf16 status (forced)")
+    (ffi-memcpy h (bf-dst b) 28)
+    (check (ffi-memeq e 0 h 0 28) "scalar-sized bf16 matches bit for bit")
+    (c-free e)
+    (c-free h))
+  ;; Timed sample on small shapes: printed, never asserted.
+  (time-small v f g)
+  (pass! "Dispatch" "sub-threshold shapes match scalar bit for bit; small-shape timings printed"))
+
+;; ---- Spawned children with bounded timeouts ----
+
+;; Runs a command with a wall-clock bound when timeout is available, returning (rc out err).
+(def- run-child ((tbin (? str)) (secs i64) (argv (list str))) -> (tuple i64 str str) (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (sh/exec-cmd (if (stringp tbin)
+                   (cons tbin (cons "--foreground" (cons "-k" (cons "10" (cons (str secs) argv)))))
+                   argv) ""))
+
+;; Runs a command that must succeed, stopping with its output when it fails.
+(def- must-run ((tbin (? str)) (secs i64) (argv (list str))) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((r (run-child tbin secs argv)))
+    (if (fx= (at r 0) 0) 0 (error (cat (str argv) " failed: " (at r 1) (at r 2))))))
+
+;; ---- Planted faults ----
+
+;; One mutant: the id, the exact search string in the kernel source, and the replacement.
+(struct Mut (id str) (search str) (repl str))
+
+;; Loads one shared library, resolves its exports and initializes it, forced scalar when force is true.
+(def- load-lib ((ld str) (path str) (force bool)) -> Lib (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((h (c-dlopen path 2)))
+    (check (not (= h 0)) (cat "load " path))
+    (print (cat "[LOADED] " path))
+    (let* ((entry (lambda ((name str)) -> i64 (let* ((f (c-dlsym h name))) (check (not (= f 0)) (cat "missing symbol " name)) f)))
+           ;; The witness symbols exist only on the temp-copy build; 0 means unwitnessed.
+           (widecalls (c-dlsym h "v256_quant_test_wide"))
+           (l (make-lib h (entry "v256_dequant_q4_0_f32") (entry "v256_dequant_q8_0_f32")
+                        (entry "v256_dequant_check_overlap") (entry "v256_quant_init")
+                        (entry "v256_quant_has_avx2_f16c") (entry "v256_quant_bf16_to_f32")
+                        (entry "v256_quant_f32_to_bf16_rne") nil widecalls)))
+      (init-invoke l (if force 1 0))
+      (make-lib h (lib-dq4 l) (lib-dq8 l) (lib-overlap l) (lib-init l) (lib-has l)
+                (lib-bfw l) (lib-bfn l) (cpu-avx2?) (lib-widecalls l)))))
+
+;; A failed-build mutant is a null library. The sentinel is both a value and a tag.
+(def- null-lib () -> Lib (make-Lib 0 0 0 0 0 0 0 0 nil 0))
+
+;; Links one mutant object (built at opt) into both path libraries, or returns two nulls on a failed build.
+;; Each mutant is built at both -O1 and -O2 by the caller, so every fault must die on both opts.
+(def- mutant-libs ((d str) (tbin (? str)) (alien str) (ld str) (m Mut) (src str) (opt str)) -> (pair Lib Lib) (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((patched (s/replace-all src (mut-search m) (mut-repl m)))
+         (tag (cat (mut-id m) opt))
+         (mpath (sh/path-join d (cat "mut-" tag ".als")))
+         ;; patched comes from replace-all of a Mut search string, which must exist
+         (obj (sh/path-join d (cat "mut-" tag ".o")))
+         (so-v (sh/path-join d (cat "mut-" tag "-v.so")))
+         (so-f (sh/path-join d (cat "mut-" tag "-f.so"))))
+    (if (equal patched src)
+      (check nil (cat "mutant " (mut-id m) " changed nothing (search not found)"))
+      (write-file mpath patched))
+    (let* ((build (run-child tbin 120
+                 (list alien "--alien-s" "--file" mpath "--target" "x86-64-linux" opt "--allow-fp-simd"
+                       "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify" "--out-obj" obj))))
+      (if (not (fx= (at build 0) 0))
+        (cons (null-lib) (null-lib))
+        (progn
+          (must-run tbin 60 (list ld "-shared" "--no-undefined" "-o" so-v obj))
+          (must-run tbin 60 (list ld "-shared" "--no-undefined" "-o" so-f obj))
+          (cons (load-lib ld so-v nil) (load-lib ld so-f t)))))))
+
+;; The small battery that exposes every mutant: 65-block dequants, BF16, extremes and refusals.
+;; Runs on both the scalar path (after init 1) and the vector path (after init 0) so scalar
+;; and vector mutants both die.
+(def- battery ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (progn
+    (check (fx= (init-invoke l 1) 0) "forced init must return 0")
+    (check (fx= (has-invoke l) 0) "forced init must disable the vector path")
+    (dq-case l g t 2 71 nil)
+    (dq-case l g nil 65 73 nil)
+    (bf-case l g t 65 79 nil)
+    (bf-case l g nil 65 83 nil)
+    (bf-case l g t 15 89 t)
+    (bf-case l g nil 15 97 t)
+    (overlap-cases l)
+    (refusal-kernels l g)
+    (empty-cases l g)
+    (fp-cases l g)
+    (trap-cases l g)
+    (check (fx= (init-invoke l 0) (if (lib-wide l) 1 0)) "native init must return the probe")
+    (check (fx= (has-invoke l) (if (lib-wide l) 1 0)) "native init must probe the CPU")
+    (dq-case l g t 2 71 nil)
+    (dq-case l g nil 65 73 nil)
+    (bf-case l g t 65 79 nil)
+    (bf-case l g nil 65 83 nil)
+    (bf-case l g t 15 89 t)
+    (bf-case l g nil 15 97 t)
+    (overlap-cases l)
+    (refusal-kernels l g)
+    (empty-cases l g)
+    (fp-cases l g)
+    (trap-cases l g)
+    0))
+
+;; Runs the battery on one mutant library. Returns 1 when the mutant is caught, 0 when it survives.
+(def- lib-caught ((l Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx= (lib-handle l) 0) 1
+    (let* ((r (xa-try (lambda () (battery l g)))))
+      (if (eq (at r 0) 'ok) 0 1))))
+
+;; Checks that one mutant dies on both -O1 and -O2: the build fails, or the battery
+;; rejects it on either path. Some faults change the same text in the scalar and
+;; the vector form at once.
+(def- mutant-caught ((d str) (tbin (? str)) (alien str) (ld str) (m Mut) (src str) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((libs1 (mutant-libs d tbin alien ld m src "-O1"))
+         (lv1 (car libs1))
+         (lf1 (cdr libs1)))
+    (if (fx= (lib-handle lv1) 0)
+      (progn (print (cat "[INFO] mutant " (mut-id m) " -O1 fails to build: caught")) (mutant-caught-o2 d tbin alien ld m src g))
+      (let* ((caught1 (or (fx= (lib-caught lv1 g) 1) (fx= (lib-caught lf1 g) 1))))
+        (c-dlclose (lib-handle lv1))
+        (c-dlclose (lib-handle lf1))
+        (if (not caught1)
+          (check nil (cat "mutant " (mut-id m) " NOT caught at -O1"))
+          (mutant-caught-o2 d tbin alien ld m src g))))))
+
+;; Second half of mutant-caught: the same checks at -O2.
+(def- mutant-caught-o2 ((d str) (tbin (? str)) (alien str) (ld str) (m Mut) (src str) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((libs (mutant-libs d tbin alien ld m src "-O2"))
+         (lv (car libs))
+         (lf (cdr libs)))
+    (if (fx= (lib-handle lv) 0)
+      (progn (print (cat "[INFO] mutant " (mut-id m) " -O2 fails to build: caught")) 1)
+      (let* ((caught (or (fx= (lib-caught lv g) 1) (fx= (lib-caught lf g) 1))))
+        (c-dlclose (lib-handle lv))
+        (c-dlclose (lib-handle lf))
+        (if caught
+          (progn (print (cat "[INFO] mutant " (mut-id m) " caught by cases at -O1 and -O2")) 1)
+          (check nil (cat "mutant " (mut-id m) " NOT caught at -O2")))))))
+
+;; Every planted fault: search and replacement in the kernel source.
+(def- mutants () -> (list Mut)
+  (list
+    (make-Mut "q4-bias" "(- nib 8)" "(- nib 7)")
+    (make-Mut "q4-nibswap" "(bit-and byte 15) (shr byte 4)" "(shr byte 4) (bit-and byte 15)")
+    (make-Mut "q4-half" "(if (< j 16) (bit-and byte 15) (shr byte 4))" "(if (<= j 16) (bit-and byte 15) (shr byte 4))")
+    (make-Mut "q8-sign" "(shr byte 7)" "(shr byte 6)")
+    (make-Mut "q8-flip" "(- byte (shl (shr byte 7) 8))" "(- byte (shl (shr byte 7) 9))")
+    (make-Mut "scale-hi" "(shl (load-u8 p (+ off 1)) 8)" "(shl (load-u8 p (+ off 1)) 4)")
+    (make-Mut "deq-mul" "(v256-mul-f32 (v256-loadu-f32 dst" "(v256-add-f32 (v256-loadu-f32 dst")
+    (make-Mut "cvt-bf16" "(v256-bf16x8->f32x8" "(v256-cvtph-f32")
+    (make-Mut "narrow-f16" "(f32->bf16-bits" "(f32->f16-bits")
+    (make-Mut "ov-empty" "(if (or (= an 0) (= bn 0)) (return 0))" "(if (or (= an 0) (= bn 0)) (return 1))")
+    (make-Mut "ov-wrap" "(u< (+ a (- an 1)) a)" "(u< a a)")
+    (make-Mut "ov-last" "(u< (- b a) an)" "(u<= (- b a) an)")
+    (make-Mut "scale-one" "(v256-set1-f32 scale)" "(v256-set1-f32 1.0)")
+    (make-Mut "dim-max" "(<= n 1073741824)" "(<= n 32)")
+    (make-Mut "init-off" "(cpu-features-init! off)" "(cpu-features-init! 0)")
+    (make-Mut "has-inv" "(if (cpu-has-avx2-fma) 1 0)" "(if (cpu-has-avx2-fma) 0 1)")
+    (make-Mut "q4-shr" "(shr byte 4)" "(shr byte 8)")
+    (make-Mut "deq-add" "(f32* (i64->f32" "(f32+ (i64->f32")
+    (make-Mut "dq-stride" "(* b 18)" "(* b 17)")
+    (make-Mut "init-ret" "(cpu-features-init! off)\n  (return (if (cpu-has-avx2-fma) 1 0))" "(cpu-features-init! off)\n  (return 0)")
+    (make-Mut "bf16-step" "(set! i (+ i 8))" "(set! i (+ i 16))")
+    (make-Mut "bf16-tail" "(<= i (- n 8))" "(<= i (- n 7))")
+    (make-Mut "ov-wrap-b" "(u< (+ b (- bn 1)) b)" "(u< b b)")
+    (make-Mut "dq8-overlap" "(= (call-leaf v256_dequant_check_overlap (ptr-addr dst) (* (* nblocks 32) 4) (ptr-addr src) (* nblocks 34)) 1)" "(= 0 1)")
+    (make-Mut "bfwide-overlap" "(= (call-leaf v256_dequant_check_overlap (ptr-addr dst) (* n 4) (ptr-addr src) (* n 2)) 1)" "(= 0 1)")
+    (make-Mut "bfnarrow-write" "(def v256_quant_f32_to_bf16_rne ((n i64) (dst (ptr u16 mut)) (src (ptr f32))) -> i64" "(def v256_quant_f32_to_bf16_rne ((n i64) (dst (ptr u16 mut)) (src (ptr f32))) -> i64\n  (ptr-put-u16! dst 0 0)")))
+;; ---- Build and run ----
+
+;; True when Linux lists the features that (cpu-has-avx2-fma) requires.
+(def- cpu-avx2? () -> bool (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((info (read-file "/proc/cpuinfo")))
+    (and (s/contains info " avx2") (s/contains info " f16c") (s/contains info " fma"))))
+
+;; True when ALIEN_NO_AVX2 holds any non-empty value (1 or yes disable the wide paths).
+(def- env-forced? () -> bool (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (not (equal (sh/getenv-or "ALIEN_NO_AVX2" "") "")))
+
+;; True when the zero-probe switch requests scalar-only execution.
+(def- env-zero-probe? () -> bool (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (equal (sh/getenv-or "ALIEN_V256_ZERO_PROBE" "") "1"))
+
+;; Harden guarded-region faults: no core dumps and no dumpable flag, so a PROT_NONE
+;; touch near the dual-end guards never leaves a core. Best effort on hosts without prctl.
+(def- harden-guards! () -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((lim (c-malloc 16)))
+    (ffi-write-i64 lim 0 0)
+    (ffi-write-i64 lim 8 0)
+    (c-setrlimit 4 lim)
+    (c-free lim)
+    (c-prctl 8 0 0 0 0)
+    0))
+
+;; Reports a group of cases that held. (alias defined here for the runners)
+(def- record! ((name str) (what str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw) (progn (print (cat "[PASS] " name ": " what)) 0))
+
+;; Runs every serial case on one library; the first mismatch stops the process with an error.
+(def- run-cases ((l Lib) (g Mem) (name str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (progn
+    (overlap-cases l)
+    (record! name "overlap: disjoint, touching, nested, partial, empty, wraparound, above 2^32")
+    (refusal-kernels l g)
+    (empty-cases l g)
+    (record! name "bad, short, oversized and overlapping arguments return -1 and leave outputs untouched")
+    (dq-sweep l g 0)
+    (bf-sweep l g 0)
+    (record! name "block counts 0..65 and BF16 counts 0..65 at both guarded edges, bit exact")
+    (large-tails l g)
+    (record! name "odd tails 127, 128, 129, 257 at both guarded edges")
+    (each (list 1 7 9 65) (lambda ((n i64)) -> i64 (odd-cases l g n)))
+    (record! name "both pointers at odd addresses")
+    (scale-cases l g)
+    (bf16-exhaustive l g)
+    (record! name "all 65536 binary16 scales and all 65536 bf16 values, with RNE midpoints")
+    (fp-cases l g)
+    (trap-cases l g)
+    (record! name "finite extremes, subnormal scales and trap cases with fork isolation")
+    0))
+
+;; Links one object into the named shared library.
+(def- link-so ((tbin (? str)) (ld str) (o str) (path str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (must-run tbin 60 (list ld "-shared" "--no-undefined" "-o" path o)))
+
+;; Builds one kernel object with --verify-ir and the standalone verifier, and checks it has no undefined symbols.
+(def- build-kernel ((tbin (? str)) (nm str) (alien str) (src str) (d str) (opt str) (tgt str)) -> str (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((o (cat d "/k-" tgt opt ".o")) (mir (cat d "/k-" tgt opt ".mir")))
+    (must-run tbin 180
+      (list alien "--alien-s" "--file" src "--target" tgt opt "--allow-fp-simd" "--verify-ir"
+            "--ir-verify-bin" "build/alien-ir-verify" "--out-obj" o "--emit-mir" mir))
+    (print (cat "[PASS] --verify-ir accepts the " tgt " " opt " object"))
+    (must-run tbin 60
+      (list "build/alien-ir-verify" "--target" tgt "--strict-unpriv" "--allow-fp-simd"
+            "--air-file" mir "--obj-file" o))
+    (print (cat "[PASS] alien-ir-verify --strict-unpriv accepts the " tgt " " opt " object"))
+    (check (equal "" (at (run-child tbin 60 (list nm "-u" o)) 1)) "bare object has no undefined symbols")
+    o))
+
+;; ---- Temp-copy witness (production ships zero statics) ----
+
+;; Marks inserted at the head of each actual wide leaf; each bit names one kernel.
+;; Each wide leaf sets its own bit: 1 and 2 for dequant, 16 and 32 for BF16.
+(def- instrument ((src str)) -> str
+  (let* ((s1 (s/replace-all src
+              "(def- q4-deq-fast-block ((dst (ptr f32 mut)) (boff i64) (src (ptr u8)) (off i64)) -> i64\n  (attrs avx2-fma)"
+              "(def- q4-deq-fast-block ((dst (ptr f32 mut)) (boff i64) (src (ptr u8)) (off i64)) -> i64\n  (attrs avx2-fma)\n  (static-atomic-store! test-wide-mask (bit-or (static-atomic-load test-wide-mask) 1))"))
+         (s2 (s/replace-all s1
+              "(def- q8-deq-fast-block ((dst (ptr f32 mut)) (boff i64) (src (ptr u8)) (off i64)) -> i64\n  (attrs avx2-fma)"
+              "(def- q8-deq-fast-block ((dst (ptr f32 mut)) (boff i64) (src (ptr u8)) (off i64)) -> i64\n  (attrs avx2-fma)\n  (static-atomic-store! test-wide-mask (bit-or (static-atomic-load test-wide-mask) 2))"))
+         (s3 (s/replace-all s2
+              "(def- q-bf16-wide-fast ((n i64) (dst (ptr f32 mut)) (src (ptr u16))) -> i64\n  (attrs avx2-fma)"
+              "(def- q-bf16-wide-fast ((n i64) (dst (ptr f32 mut)) (src (ptr u16))) -> i64\n  (attrs avx2-fma)\n  (static-atomic-store! test-wide-mask (bit-or (static-atomic-load test-wide-mask) 16))"))
+         (s4 (s/replace-all s3
+              "(def- q-bf16-narrow-fast ((n i64) (dst (ptr u16 mut)) (src (ptr f32))) -> i64\n  (attrs avx2-fma)"
+              "(def- q-bf16-narrow-fast ((n i64) (dst (ptr u16 mut)) (src (ptr f32))) -> i64\n  (attrs avx2-fma)\n  (static-atomic-store! test-wide-mask (bit-or (static-atomic-load test-wide-mask) 32))")))
+    (cat s4 "\n;; Test-only witnesses, removed with the temporary source.\n(static-i64 test-wide-mask 0 :atomic)\n;; Reset or read marks from executed vector loops.\n(def v256_quant_test_wide ((reset i64)) -> i64\n  (if (= reset 1) (static-atomic-store! test-wide-mask 0))\n  (return (static-atomic-load test-wide-mask)))\n")))
+
+;; Builds one witnessed object from the temp copy, with the extra --allow-static-mut.
+(def- build-witnessed ((tbin (? str)) (nm str) (alien str) (d str)) -> str (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((text (instrument (read-file "ext/ml/rt_aln/cpu/simd/v256/simd_v256_quant.als")))
+         (wsrc (cat d "/witness.als")) (o (cat d "/witness.o")) (mir (cat d "/witness.mir")))
+    (check (not (equal text (read-file "ext/ml/rt_aln/cpu/simd/v256/simd_v256_quant.als"))) "witness text changed")
+    (write-file wsrc text)
+    (must-run tbin 180
+      (list alien "--alien-s" "--file" wsrc "--target" "x86-64-linux" "-O2" "--allow-fp-simd"
+            "--allow-static-mut" "--verify-ir" "--ir-verify-bin" "build/alien-ir-verify"
+            "--out-obj" o "--emit-mir" mir))
+    (print "[PASS] witnessed temp copy --verify-ir accepts the object")
+    (must-run tbin 60
+      (list "build/alien-ir-verify" "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd"
+            "--allow-static-mut" "--air-file" mir "--obj-file" o))
+    (print "[PASS] witnessed temp copy alien-ir-verify accepts the object")
+    (check (equal "" (at (run-child tbin 60 (list nm "-u" o)) 1)) "witnessed object has no undefined symbols")
+    o))
+
+;; Proves every AVX2 + FMA3 + F16C path executes; skips cleanly without AVX2 or forced scalar.
+(def- witness-cases ((v Lib) (f Lib) (g Mem)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (cond
+    ((and (not (fx= (lib-widecalls v) 0)) (not (env-forced?)) (not (env-zero-probe?)) (cpu-avx2?))
+      (progn
+        (wide-invoke v 1)
+        (dq-case v g t 65 101 nil)
+        (check (fx= (fxand (wide-invoke v 0) 1) 1) "witness Q4 dequant bit 1")
+        (wide-invoke v 1)
+        (dq-case v g nil 65 103 nil)
+        (check (fx= (fxand (wide-invoke v 0) 2) 2) "witness Q8 dequant bit 2")
+        (wide-invoke v 1)
+        (bf-case v g nil 65 105 nil)
+        (check (fx= (fxand (wide-invoke v 0) 16) 16) "witness BF16 widen bit 16")
+        (wide-invoke v 1)
+        (bf-case v g t 65 107 nil)
+        (check (fx= (fxand (wide-invoke v 0) 32) 32) "witness BF16 narrow bit 32")
+        (wide-invoke v 1)
+        (dq-case v g t 1 109 nil)
+        (dq-case v g nil 1 109 nil)
+        (check (fx= (wide-invoke v 0) 0) "witness dequant of 1 block stays scalar")
+        (dq-case v g t 2 109 nil)
+        (dq-case v g nil 2 109 nil)
+        (check (fx= (wide-invoke v 0) 3) "witness dequant of 2 blocks is wide")
+        (wide-invoke v 1)
+        (bf-case v g t 7 111 nil)
+        (bf-case v g nil 7 111 nil)
+        (check (fx= (wide-invoke v 0) 0) "witness BF16 n = 7 stays scalar")
+        (bf-case v g t 8 111 nil)
+        (bf-case v g nil 8 111 nil)
+        (check (fx= (wide-invoke v 0) 48) "witness BF16 n = 8 is wide")
+        (wide-invoke f 1)
+        (dq-case f g t 65 113 nil)
+        (check (fx= (wide-invoke f 0) 0) "witness forced Q4 dequant stays scalar")
+        (wide-invoke f 1)
+        (bf-case f g nil 65 115 nil)
+        (check (fx= (wide-invoke f 0) 0) "witness forced BF16 stays scalar")
+        (pass! "Witness" "every dequant and BF16 wide path sets its own bit on AVX2 hardware; small and forced calls stay scalar")))
+    (t (progn (print "[SKIP] vector witness (this CPU lacks AVX2+FMA+F16C, ALIEN_NO_AVX2 is non-empty, or ALIEN_V256_ZERO_PROBE=1)") 0))))
+
+;; ---- Benchmark (opt-in, output-checked) ----
+
+;; Writes a call and its kernel library as i64 words, the form that crosses to a pool worker.
+(def- store-words! ((p i64) (i i64) (xs (list int))) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (null xs) p (progn (ffi-write-i64 p (fx* i 8) (car xs)) (store-words! p (fx+ i 1) (cdr xs)))))
+(def- word ((p int) (i i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw) (ffi-read-i64-fx p (fx* i 8)))
+
+;; Pool kernels. Each works on its slice disjointly; the descriptor at p holds the kernel entry point.
+(def- bench-dq-slice ((lo i64) (hi i64) (p int)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((rc (call-c-fn (c-fn (i64 c-ptr c-ptr) -> i64) (word p 0) (fx- hi lo)
+                       (fx+ (word p 2) (fx* lo 128))
+                       (fx+ (word p 1) (fx* lo (if (fx= (word p 3) 1) 18 34))))))
+    (if (fx= rc 0) 1 0)))
+(def- bench-bf-slice ((lo i64) (hi i64) (p int)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((n (fx- hi lo)) (narrow (fx= (word p 1) 1))
+        (rc (call-c-fn (c-fn (i64 c-ptr c-ptr) -> i64) (word p 0) n
+                       (fx+ (word p 2) (fx* lo (if narrow 2 4)))
+                       (fx+ (word p 3) (fx* lo (if narrow 4 2))))))
+    (if (fx= rc 0) 1 0)))
+
+;; One parallel-for over total slices with the given C callback, returning elapsed nanoseconds.
+(def- run-pool-c ((pool tp/CpuPool) (total i64) (cb int) (p i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let ((t0 (sys-time-ns))
+        (r (tp/cpu-parallel-for-c! pool total 4 cb p)))
+    (check (eq (car r) 'ok) "parallel bench dispatch")
+    (fx- (sys-time-ns) t0)))
+
+;; Runs a pool bench problem once, returning elapsed nanoseconds.
+(def- run-bench-8t ((pool tp/CpuPool) (kind i64) (total i64) (p i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (cond
+    ((fx= kind 0) (run-pool-c pool total (ffi-callback bench-dq-slice ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p))
+    (t (run-pool-c pool total (ffi-callback bench-bf-slice ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p))))
+
+;; Best of several runs of one arm.
+(def- best-of ((f (fn () i64)) (reps i64) (best i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx= reps 0) best
+    (let* ((ns (funcall f)))
+      (best-of f (fx- reps 1) (if (fx< ns best) ns best)))))
+
+;; One output-checked benchmark arm: verify native and forced, 1T and 8T, against the oracle, then time them.
+;; kind 0 is dequant, 2 is BF16 narrowing and 3 is BF16 widening. a holds weights (or bf16/f32 sources), c holds outputs.
+(def- bench-arm ((v Lib) (f Lib) (p8 tp/CpuPool) (label str) (bytes i64) (flops i64)
+                  (kind i64) (q4 bool) (n1 i64) (a i64) (c i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((narrow (fx= kind 2))
+         (call-1t (lambda ((l Lib)) -> i64
+                    (cond
+                      ((fx= kind 0) (dq-invoke l (make-DQ q4 n1 a (fx* n1 (block-bytes q4)) c (fx* n1 128))))
+                      (t (bf-invoke l (make-BF narrow n1 c a))))))
+         (check-arm (lambda ((l Lib)) -> i64
+                      (cond
+                        ((fx= kind 0) (dq-compare (make-DQ q4 n1 a (fx* n1 (block-bytes q4)) c (fx* n1 128)) 0 (fx* n1 32)))
+                        (t (bf-compare (make-BF narrow n1 c a) 0 n1)))))
+         (wipe (lambda () -> i64 (fill-canary! c 0 (cond ((fx= kind 0) (fx* n1 32)) (narrow (fx/ n1 2)) (t n1)))))
+         (time-1t (lambda ((l Lib)) -> i64
+                    (let ((t0 (sys-time-ns)))
+                      (funcall call-1t l)
+                      (fx- (sys-time-ns) t0))))
+         (words (lambda ((l Lib)) -> i64
+                  (let* ((p (c-malloc 64)))
+                    (cond
+                      ((fx= kind 0) (store-words! p 0 (list (if q4 (lib-dq4 l) (lib-dq8 l)) a c (if q4 1 0))))
+                      (t (store-words! p 0 (list (if narrow (lib-bfn l) (lib-bfw l)) (if narrow 1 0) c a))))
+                    p)))
+         (time-8t
+           (lambda ((l Lib)) -> i64
+             (let* ((p (words l))
+                    (ns (run-bench-8t p8 kind n1 p)))
+               (c-free p)
+               ns)))
+         (gbps (lambda ((ns i64)) -> str (if (fx= ns 0) "inf" (fix1 (f64/ (f64 bytes) (f64 ns))))))
+         (gfps (lambda ((ns i64)) -> str (if (fx= ns 0) "inf" (fix1 (f64/ (f64 flops) (f64 ns))))))
+         (ratio (lambda ((nv i64) (nf i64)) -> str (if (fx= nv 0) "inf" (fix1 (f64/ (f64 nf) (f64 nv)))))))
+    ;; Verify every arm against the oracle before timing, each on an output that holds only the canary.
+    (funcall wipe)
+    (check (fx= (funcall call-1t v) 0) (cat label " verify native 1T status"))
+    (funcall check-arm v)
+    (funcall wipe)
+    (check (fx= (funcall call-1t f) 0) (cat label " verify forced 1T status"))
+    (funcall check-arm f)
+    (funcall wipe)
+    (funcall time-8t v)
+    (funcall check-arm v)
+    (funcall wipe)
+    (funcall time-8t f)
+    (funcall check-arm f)
+    (let* ((nv1 (best-of (lambda () -> i64 (funcall time-1t v)) 7 1152921504606846975))
+           (nf1 (best-of (lambda () -> i64 (funcall time-1t f)) 7 1152921504606846975))
+           (nv8 (best-of (lambda () -> i64 (funcall time-8t v)) 7 1152921504606846975))
+           (nf8 (best-of (lambda () -> i64 (funcall time-8t f)) 7 1152921504606846975)))
+      (if (fx= flops 0)
+        (print (cat "[BENCH] " label " unpinned: native 1T " (gbps nv1) " GB/s; native 8T "
+                    (gbps nv8) " GB/s; forced 1T " (gbps nf1) " GB/s; forced 8T " (gbps nf8)
+                    " GB/s; ratio 1T " (ratio nv1 nf1) "x, 8T " (ratio nv8 nf8) "x"))
+        (print (cat "[BENCH] " label " unpinned: native 1T " (gbps nv1) " GB/s, " (gfps nv1) " GFLOP/s; native 8T "
+                    (gbps nv8) " GB/s, " (gfps nv8) " GFLOP/s; forced 1T " (gbps nf1) " GB/s, " (gfps nf1)
+                    " GFLOP/s; forced 8T " (gbps nf8) " GB/s, " (gfps nf8) " GFLOP/s; ratio 1T " (ratio nv1 nf1)
+                    "x, 8T " (ratio nv8 nf8) "x")))
+      0)))
+
+;; Fills random bf16 patterns at [i, n).
+(def- fill-bench-bf16! ((a i64) (n i64) (i i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0
+    (progn (ffi-write-u16 a (fx* i 2) (fxand (lcg (fx+ 7 i)) 65535)) (fill-bench-bf16! a n (fx+ i 1)))))
+;; Fills powers-of-two f32 patterns at [i, n).
+(def- fill-bench-f32! ((a i64) (n i64) (i i64)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 a (fx* i 4) (fx* (fx+ 100 (fxmod i 100)) 8388608)) (fill-bench-f32! a n (fx+ i 1)))))
+
+;; Every timing, on cache and DRAM sizes, for both formats.
+(def- bench-all ((v Lib) (f Lib)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((p8 (tp/cpu-pool-create 8)))
+    (print "[BENCH] best of several calls, each arm verified against the oracle first, unpinned shared host")
+    (each (list t nil)
+      (lambda ((q4 bool)) -> i64
+        (each (list (list 4096 "cache") (list 262144 "DRAM"))
+          (lambda ((s (list any))) -> i64
+            (let* ((nb (car s)) (tag (cadr s))
+                   (a (c-malloc (fx* nb (block-bytes q4)))) (c (c-malloc (fx* nb 128))))
+              (fill-blocks! a q4 nb 0 0 17)
+              (bench-arm v f p8 (cat "dequant " (if q4 "Q4_0" "Q8_0") " " (str nb) " (" tag ")")
+                         (fx+ (fx* nb (block-bytes q4)) (fx* nb 128)) (fx* nb 32) 0 q4 nb a c)
+              (c-free a) (c-free c)
+              0)))
+        0))
+    (each (list (list 65536 "cache") (list 4194304 "DRAM"))
+      (lambda ((s (list any))) -> i64
+        (let* ((n (car s)) (tag (cadr s))
+               (a (c-malloc (fx* n 2))) (c (c-malloc (fx* n 4))) (i 0))
+          (fill-bench-bf16! a n 0)
+          (bench-arm v f p8 (cat "bf16->f32 " (str n) " (" tag ")")
+                     (fx+ (fx* n 2) (fx* n 4)) 0 3 t n a c)
+          (c-free a) (c-free c)
+          0)))
+    (each (list (list 65536 "cache") (list 4194304 "DRAM"))
+      (lambda ((s (list any))) -> i64
+        (let* ((n (car s)) (tag (cadr s))
+               (a (c-malloc (fx* n 4))) (c (c-malloc (fx* n 2))) (i 0))
+          (fill-bench-f32! a n 0)
+          (bench-arm v f p8 (cat "f32->bf16 " (str n) " (" tag ")")
+                     (fx+ (fx* n 4) (fx* n 2)) 0 2 t n a c)
+          (c-free a) (c-free c)
+          0)))
+    (tp/cpu-pool-destroy! p8)
+    0))
+
+;; Counts how many of the planted faults are caught; pure fold with no mutation.
+(def- count-mutants ((d str) (tbin (? str)) (alien str) (ld str) (xs (list Mut)) (text str) (g Mem) (acc i64)) -> i64
+                  (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (if (null xs) acc
+    (count-mutants d tbin alien ld (cdr xs) text g (fx+ acc (mutant-caught d tbin alien ld (car xs) text g)))))
+
+;; Builds, checks and times the kernels in directory d.
+(def- run-suite ((tbin (? str)) (ld str) (nm str) (d str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((src "ext/ml/rt_aln/cpu/simd/v256/simd_v256_quant.als")
+         (g (make-mem (region) (region) (region)))
+         (forced (env-forced?))
+         (zero-probe (env-zero-probe?))
+         (host (and (cpu-avx2?) (not forced) (not zero-probe)))
+         (alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
+         (text0 (read-file src))
+         (o1 (build-kernel tbin nm alien src d "-O1" "x86-64-linux")) (o2 (build-kernel tbin nm alien src d "-O2" "x86-64-linux"))
+         (oS (build-kernel tbin nm alien src d "-Os" "x86-64-linux"))
+         (_n1 (build-kernel tbin nm alien src d "-O1" "x86-64-none")) (_n2 (build-kernel tbin nm alien src d "-O2" "x86-64-none"))
+         (_ns (build-kernel tbin nm alien src d "-Os" "x86-64-none")) (wo (build-witnessed tbin nm alien d)))
+    ;; The shipped source carries zero statics, atomics and wide-call counters.
+    (check (not (s/contains text0 "static-i64")) "shipped kernel has zero static-i64")
+    (check (not (s/contains text0 "static-atomic")) "shipped kernel has zero atomics")
+    (check (not (s/contains text0 "wide_calls")) "shipped kernel has zero wide-call counters")
+    (record! "Zero statics" "shipped source holds no static-i64, atomics or wide-call counters")
+    (harden-guards!)
+    ;; Link -O1, -O2 and -Os objects into shared libraries, native and forced copies.
+    (link-so tbin ld o1 (cat d "/v1.so"))
+    (link-so tbin ld o1 (cat d "/f1.so"))
+    (link-so tbin ld o2 (cat d "/v2.so"))
+    (link-so tbin ld o2 (cat d "/f2.so"))
+    (link-so tbin ld oS (cat d "/vS.so"))
+    (link-so tbin ld oS (cat d "/fS.so"))
+    (link-so tbin ld wo (cat d "/w.so"))
+    (link-so tbin ld wo (cat d "/wf.so"))
+    (let* ((v1 (load-lib ld (cat d "/v1.so") nil)) (f1 (load-lib ld (cat d "/f1.so") t))
+           (v2 (load-lib ld (cat d "/v2.so") nil)) (f2 (load-lib ld (cat d "/f2.so") t))
+           (vS (load-lib ld (cat d "/vS.so") nil)) (fS (load-lib ld (cat d "/fS.so") t))
+           (wv (load-lib ld (cat d "/w.so") nil)) (wf (load-lib ld (cat d "/wf.so") t)))
+      (check (fx= (init-invoke v2 0) (if (cpu-avx2?) 1 0)) "init reports the CPU probe")
+      (check (fx= (has-invoke v2) (if (cpu-avx2?) 1 0)) "AVX2+F16C is active exactly when the CPU has it")
+      (check (fx= (has-invoke f2) 0) "forced init selects the scalar path")
+      (check (fx= (init-invoke f2 1) 0) "init with off=1 returns 0 even on AVX2 hardware")
+      (check (fx= (has-invoke f2) 0) "init with off=1 keeps AVX2 disabled")
+      (record! "CPU check" "the probe and the forced switch select the path")
+      (check (or host forced zero-probe (not (cpu-avx2?))) "native dispatch live on AVX2 hardware unless ALIEN_NO_AVX2 is non-empty or ALIEN_V256_ZERO_PROBE=1")
+      (cond
+        (host (run-cases v2 g "AVX2 -O2") (run-cases v1 g "AVX2 -O1") (run-cases vS g "AVX2 -Os")
+               (witness-cases wv wf g))
+        (forced (print "[SKIP] native AVX2 path (ALIEN_NO_AVX2 is non-empty): serial run-cases run forced scalar only; dispatch-cases and the first battery still run the native AVX2 library; mutants still probe both paths") (witness-cases wv wf g))
+        (zero-probe (print "[SKIP] native AVX2 path (ALIEN_V256_ZERO_PROBE=1): serial run-cases run forced scalar only; dispatch-cases, the battery and mutants still run AVX2 code") (witness-cases wv wf g))
+        (t (print "[SKIP] AVX2+FMA+F16C path (this CPU lacks it)") (witness-cases wv wf g)))
+      (run-cases f2 g "scalar -O2")
+      (run-cases f1 g "scalar -O1")
+      (run-cases fS g "scalar -Os")
+      (dispatch-cases v2 f2 g)
+      ;; Baseline gate: the unmodified kernel must pass the full battery before any mutant runs.
+      (check (fx= (battery v2 g) 0) "unmodified battery native must pass before mutants")
+      (check (fx= (battery f2 g) 0) "unmodified battery forced must pass before mutants")
+      (record! "Baseline" "unmodified kernel passes full battery before mutants")
+      (init-invoke v2 0)
+      (init-invoke f2 1)
+      ;; No-op comment mutant must survive, proving the battery is not trivially failing.
+      (let* ((text (read-file src))
+             (noop (make-Mut "noop-comment" ";; ---- Dequant ----" ";; ---- Dequant ---- (noop)"))
+             (libs (mutant-libs d tbin alien ld noop text "-O2"))
+             (lv (car libs)) (lf (cdr libs))
+             (libs1 (mutant-libs d tbin alien ld noop text "-O1"))
+             (lv1 (car libs1)) (lf1 (cdr libs1)))
+        (check (not (fx= (lib-handle lv) 0)) "noop mutant must build at -O2")
+        (check (not (fx= (lib-handle lv1) 0)) "noop mutant must build at -O1")
+        (check (fx= (lib-caught lv g) 0) "noop mutant must survive on native path")
+        (check (fx= (lib-caught lf g) 0) "noop mutant must survive on forced path")
+        (check (fx= (lib-caught lv1 g) 0) "noop mutant must survive on native path at -O1")
+        (check (fx= (lib-caught lf1 g) 0) "noop mutant must survive on forced path at -O1")
+        (c-dlclose (lib-handle lv)) (c-dlclose (lib-handle lf))
+        (c-dlclose (lib-handle lv1)) (c-dlclose (lib-handle lf1))
+        (record! "Noop" "comment-only mutant survives at -O1 and -O2, battery is genuine"))
+      ;; Planted faults: every mutant must die on at least one path at both -O1 and -O2. Several change only the
+      ;; vector code, so a CPU that cannot run it skips them.
+      (if (cpu-avx2?)
+        (let* ((text (read-file src))
+               (caught (count-mutants d tbin alien ld (mutants) text g 0))
+               (total (len (mutants))))
+          (check (fx= caught total) (cat "every planted fault was caught: " (str caught) "/" (str total)))
+          (record! "Faults" (cat (str caught) " planted faults caught")))
+        (print "[SKIP] planted faults (this CPU lacks AVX2+FMA+F16C)"))
+      ;; Opt-in output-checked benchmark.
+      (if (equal (sh/getenv-or "ALIEN_V256_QUANT_BENCH" "") "1")
+        (bench-all v2 f2)
+        (print "[INFO] ALIEN_V256_QUANT_BENCH=1 runs the 1T/8T benchmark"))
+      (each (list v1 f1 v2 f2 vS fS wv wf) (lambda ((l Lib)) -> i64 (c-dlclose (lib-handle l))))
+      (unmap! (mem-w g)) (unmap! (mem-a g)) (unmap! (mem-c g))
+      (print "[ALL-PASS] simd_v256_quant: every case held on native and forced paths")
+      0)))
+
+;; Exact environment save/restore around the suite: the forced switch must not leak.
+(def- run-saved ((tbin (? str)) (ld str) (nm str) (d str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((was-present (not (= (c-getenv "ALIEN_NO_AVX2") 0)))
+         (was-value (sh/getenv-or "ALIEN_NO_AVX2" ""))
+         (rc (run-suite tbin ld nm d)))
+    (if was-present (c-setenv "ALIEN_NO_AVX2" was-value 1) (c-unsetenv "ALIEN_NO_AVX2"))
+    rc))
+
+;; Entry point.
+(def main () -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs-rw)
+  (let* ((ld (sh/which "ld")) (nm (sh/which "nm")) (tbin (sh/find-timeout)))
+    (cond
+      ((not (s/starts-with (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v256_quant: x86-64 Linux only") 0)
+      ((or (null ld) (null nm)) (print "[SKIP-SUITE] simd_v256_quant: ld or nm not found") 0)
+      (t (sh/with-temp-dir "v256quant" (lambda ((d str)) -> i64 (run-saved tbin ld nm d)))))))
