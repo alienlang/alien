@@ -1,6 +1,6 @@
 ;;; Checked XZ block decoder shared with compress.xz, plus parallel multi-core XZ v1 encoding and decoding over pmap-vec.
-;;; Parallel output is bit-exact with the sequential codec: every parallel failure is replayed sequentially, so only the
-;;; sequential codec ever names an error, and waves keep the extra RSS bounded.
+;;; Parallel output is bit-exact with the sequential codec: a decode failure is replayed sequentially, and an encode hands its
+;;; tail over where the output cap starts to matter, so only the sequential codec ever names an error. Waves bound extra RSS.
 (module compress.xz_par
   (export decode-block encode-par decode-par)
   (import compress.xz_encode :as enc)
@@ -86,19 +86,19 @@
       (let ((pt (vec-ref parts (fx- n 1))))
         (if (null pt) -1 (wave-size parts (fx- n 1) (fx+ acc (len (car pt))))))))
 
-  ;; Appends the payloads (or index records) of the first n parts onto dst in stream order without an intermediate copy.
-  (def- push-parts ((parts (vec Part)) (n i64) (records? bool) (dst !strbuf)) -> !strbuf
+  ;; Appends the payloads of the first n parts onto dst in stream order without an intermediate copy.
+  (def- push-parts ((parts (vec Part)) (n i64) (dst !strbuf)) -> !strbuf
     (if (fx= n 0) dst
       (let ((pt (vec-ref parts (fx- n 1))))
-        (if (null pt) dst (push-parts parts (fx- n 1) records? (strbuf-push-str! dst (if records? (cdr pt) (car pt))))))))
+        (if (null pt) dst (push-parts parts (fx- n 1) (strbuf-push-str! dst (car pt)))))))
 
-  ;; Encodes blocks idx..hi into (bytes . records) within cap.
+  ;; Encodes blocks idx..hi into (bytes . records), each within the stream's whole cap.
   (def- encode-range ((s str) (idx i64) (hi i64) (span i64) (dict i64) (check i64) (hdr str) (tab i64-vec) (cap i64)
                       (out !strbuf) (rec !strbuf)) -> Part
     (if (fx>= idx hi)
       (cons (strbuf-to-str out) (strbuf-to-str rec))
       (let* ((p (fx* idx span)) (q (b/min-size (fx+ p span) (len s))))
-        (match (with-arena (lze/encode-block s p q dict (fx- cap (strbuf-len out))))
+        (match (with-arena (lze/encode-block s p q dict cap))
           ((res/Err _) nil)
           ((res/Ok coded)
            (let* ((n (len coded))
@@ -107,36 +107,58 @@
              (encode-range s (fx+ idx 1) hi span dict check hdr tab cap (strbuf-push-str! o2 (w/checksum-range s p q check tab))
                            (w/append-vli (w/append-vli rec (fx+ (fx+ 12 n) (w/check-length check))) (fx- q p)))))))))
 
-  ;; Appends the padded index and stream footer to dst (identical to compress.xz_encode).
-  (def- finish ((check i64) (ledger str) (dst !strbuf)) -> str
-    (let* ((index (cat ledger (sub (bytes-u32 0) 0 (fxand (fx- 0 (len ledger)) 3))))
-           (footer (cat (bytes-u32 (fxshr (len index) 2)) (bytes-byte 0) (bytes-byte check))))
-      (strbuf-to-str (strbuf-push-str! dst (cat index (bytes-u32 (w/crc32 index)) (bytes-u32 (w/crc32 footer)) footer "YZ")))))
+  ;; True when an LZMA2 payload at s[p..], coded from left source bytes under a cap of at least room, is also what the encoder
+  ;; writes under room itself. Its choices depend on the room only when a chunk starts with less than min(left, 64 KiB) + 7.
+  (def- settled? ((s str) (p i64) (left i64) (room i64)) -> bool
+    (or (fx<= left 0)
+        (and (fx>= room (fx+ (b/min-size left 65536) 7))
+             (let* ((ctl (byte s p)) (lo (fx+ (fxor (fxshl (byte s (fx+ p 1)) 8) (byte s (fx+ p 2))) 1)) (raw? (fx< ctl 128))
+                    (n (if raw? lo (fx+ (fxshl (fxand ctl 31) 16) lo)))
+                    (size (if raw? (fx+ n 3) (fx+ (fxor (fxshl (byte s (fx+ p 3)) 8) (byte s (fx+ p 4))) 7))))
+               (settled? s (fx+ p size) (fx- left n) (fx- room size))))))
 
-  ;; Encodes blocks base..count in waves of wave blocks, trimming after each big wave; returns "" on failure or past cap.
-  (def- encode-waves ((s str) (base i64) (count i64) (span i64) (dict i64) (check i64) (hdr str) (tab i64-vec) (nc i64) (wave i64)
-                      (cap i64) (ledger !strbuf) (dst !strbuf)) -> str
-    (if (fx>= base count)
-      (if (fx> (fx+ (strbuf-len dst) (strbuf-len ledger)) cap) "" (finish check (strbuf-to-str ledger) dst))
-      (let* ((next (b/min-size (fx+ base wave) count))
-             (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> Part
+  ;; Walks a part's blocks from payload byte pp and record byte rp while the sequential encoder, holding dst-n and led-n bytes,
+  ;; would write them too. Returns where the walk stopped and the number of blocks it passed.
+  (def- settle ((pt (pair str str)) (pp i64) (rp i64) (k i64) (dst-n i64) (led-n i64) (ck i64) (cap i64)) -> (values i64 i64 i64)
+    (let ((rec (cdr pt)))
+      (if (fx>= rp (len rec)) (values pp rp k)
+        (let* ((u (w/vli rec rp (len rec))) (c (w/vli rec (w/vli-next u) (len rec))) (size (fxand (fx+ (w/vli-value u) 3) -4))
+               (rn (fx- (w/vli-next c) rp)))
+          (if (and (settled? (car pt) (fx+ pp 12) (w/vli-value c) (fx- (fx- cap dst-n) (fx+ (fx+ 28 led-n) ck)))
+                   (fx<= (fx+ (fx+ (fx+ dst-n size) (fxand (fx+ (fx+ led-n rn) 3) -4)) 16) cap))
+            (settle pt (fx+ pp size) (fx+ rp rn) (fx+ k 1) (fx+ dst-n size) (fx+ led-n rn) ck cap)
+            (values pp rp k))))))
+
+  ;; Encodes blocks base..count in waves of wave blocks, trimming after each big wave. The first block whose bytes could
+  ;; depend on the room left goes to the sequential encoder with everything after it, and so does the index at the end.
+  (def- encode-waves ((s str) (base i64) (count i64) (span i64) (prop i64) (check i64) (hdr str) (tab i64-vec) (nc i64) (wave i64)
+                      (cap i64) (parts (vec Part)) (i i64) (ledger !strbuf) (dst !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx> i 0)
+       (let ((pt (vec-ref parts (fx- i 1))))
+         (if (null pt) (enc/resume s (fx* base span) check prop span cap tab ledger dst)
+           (bind ((pp i64) (rp i64) (k i64)) (settle pt 0 0 0 (strbuf-len dst) (strbuf-len ledger) (w/check-length check) cap)
+             (let* (((l1 !strbuf) (strbuf-push-slice! ledger (cdr pt) 0 rp)) ((d1 !strbuf) (strbuf-push-slice! dst (car pt) 0 pp)))
+               (if (fx< rp (len (cdr pt))) (enc/resume s (fx* (fx+ base k) span) check prop span cap tab l1 d1)
+                 (encode-waves s (fx+ base k) count span prop check hdr tab nc wave cap (if (fx= i 1) (vec) parts) (fx- i 1) l1 d1)))))))
+      ((fx>= base count)
+       (enc/resume s (len s) check prop span cap tab ledger dst))
+      (t
+       (let* ((_ (if (and (fx> base 0) (fx>= (fx* wave span) 4194304)) (gc-trim!) 0))
+              (dict (lzc/dictionary-size prop))
+              (next (pmap-vec (lambda ((rg (pair i64 i64))) -> Part
                                 (encode-range s (car rg) (cdr rg) span dict check hdr tab cap (strbuf-new 64) (strbuf-new 16)))
-                              (wave-ranges base next nc)))
-             (size (wave-size parts (vec-len parts) 0)))
-        (if (or (fx< size 0) (fx> (fx+ size (strbuf-len dst)) cap)) ""
-          (let* (((l1 !strbuf) (push-parts parts (vec-len parts) t ledger)) ((d1 !strbuf) (push-parts parts (vec-len parts) nil dst))
-                 (_ (if (and (fx>= (fx* wave span) 4194304) (fx< next count)) (gc-trim!) 0)))
-            (encode-waves s next count span dict check hdr tab nc wave cap l1 d1))))))
+                              (wave-ranges base (b/min-size (fx+ base wave) count) nc))))
+         (encode-waves s base count span prop check hdr tab nc wave cap next (vec-len next) ledger dst)))))
 
-  ;; Encodes s as count blocks on up to threads workers. The caller's cap already excludes the index tail and a 64 KiB margin
-  ;; in which the sequential encoder's choices could differ.
-  (def- encode-blocks ((s str) (check i64) (prop i64) (span i64) (count i64) (cap i64) (threads i64)) -> str
+  ;; Encodes s as count blocks on up to threads workers.
+  (def- encode-blocks ((s str) (check i64) (prop i64) (span i64) (count i64) (cap i64) (threads i64)) -> (res/Result str str)
     (let* ((nc (b/min-size threads count)) (fit (fx/ 20971520 (fx+ span 786432)))
            ;; Two blocks per worker while tables and input stay within 24 MiB, else as many as fit in 20 MiB.
            (wave (cond ((fx<= (fx* nc (fx+ 786432 (fx* 2 span))) 25165824) (fx* 2 nc)) ((fx< fit 1) 1) (t (b/min-size fit nc))))
            (body (cat (bytes-u32 18939906) (bytes-u32 prop))) (flags (cat (bytes-byte 0) (bytes-byte check))))
-      (encode-waves s 0 count span (lzc/dictionary-size prop) check (cat body (bytes-u32 (w/crc32 body))) (w/check-table check)
-                    nc wave cap (w/append-vli (strbuf-push-byte! (strbuf-new 16) 0) count)
+      (encode-waves s 0 count span prop check (cat body (bytes-u32 (w/crc32 body))) (w/check-table check)
+                    nc wave cap (vec) 0 (w/append-vli (strbuf-push-byte! (strbuf-new 16) 0) count)
                     (strbuf-push-str! (strbuf-new 64) (cat (w/magic) flags (bytes-u32 (w/crc32 flags)))))))
 
   ;; Parallel XZ encoder with exact parity with compress.xz/xz-encode-opts, which also reports every invalid option.
@@ -148,8 +170,7 @@
              (fx< dict 0) (fx> dict (lim/codeclimits-max-dict-bytes options)) (fx< span 1)
              (fx> span (lim/codeclimits-max-block-bytes options)) (fx<= (len s) span) (fx<= cap 65561))
          (enc/encode s check prop span options))
-        (t (let ((r (encode-blocks s check prop span (fx/ (fx- (fx+ (len s) span) 1) span) (fx- cap 65561) (b/min-size threads 16))))
-             (if (fx> (len r) 0) (res/Ok r) (let ((_ (gc-trim!))) (enc/encode s check prop span options))))))))
+        (t (encode-blocks s check prop span (fx/ (fx- (fx+ (len s) span) 1) span) cap (b/min-size threads 16))))))
 
   ;; A decode job is (start, unpadded, uncompressed, check, working-set cost).
   (type Job (vec i64))
@@ -228,7 +249,7 @@
                               (wave-ranges base next nc)))
              (size (wave-size parts (vec-len parts) 0)))
         (if (fx< size 0) ""
-          (let* (((d1 !strbuf) (push-parts parts (vec-len parts) nil dst)) (acc (fx+ since size))
+          (let* (((d1 !strbuf) (push-parts parts (vec-len parts) dst)) (acc (fx+ since size))
                  (trim? (and (fx>= acc quota) (fx< next (vec-len jobs)))) (_ (if trim? (gc-trim!) 0)))
             (decode-waves s jobs tab next nc quota (if trim? 0 acc) d1))))))
 

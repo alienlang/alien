@@ -1,8 +1,11 @@
-;;; LZMA decoder parity: xz vectors for every length, repeat and distance class, plus crafted corrupt-range and boundary streams with exact results.
+;;; LZMA decoder parity: xz vectors for every length, repeat and distance class, plus crafted corrupt-range and boundary streams with exact results,
+;;; and the allocation bounds of empty streams and oversized dictionary claims, which the suite runner reads from --gc-stats.
 (import compress.xz :as xz)
+(import compress.xz_wire :as w)
 (import compress.lzma :as lz)
 (import crypto :as cr)
 (import compress.codec_limits :as lim)
+(import compress_bytes :as b)
 (import result :as res)
 
 ;; Fixed-seed xorshift32, the generator that produced the source of every vector.
@@ -197,6 +200,55 @@
                                          (lim/make-codeclimits 100000 67108864 100000))
                ((res/Err _) t) ((res/Ok d) (fx<= (len d) 100000)))
              (mutations-bounded? (fx+ n 1))))))
+
+;; A known-empty LZMA-Alone payload can be fully flushed without an explicit end marker.
+(def- empty-alone ((prop i64)) -> str
+  (cat (bytes-byte prop) (bytes-u32 4096) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-byte 0)))
+
+;; Repeatedly drains known-empty streams without allocating the range probabilities.
+(def- empty-alloc-loop ((plain str) (marked str) (left i64)) -> bool
+  (or (fx= left 0)
+      (and (equal (lz/lzma-decode (if (fx= (fxand left 1) 0) plain marked)) (res/Ok ""))
+           (empty-alloc-loop plain marked (fx- left 1)))))
+
+;; Called with GC stats to bound total allocations rather than just live heap.
+(def lzma-empty-alloc () -> str
+  (let* ((plain (empty-alone 94)) (marker (res/result-unwrap-or (cr/hex-decode "0083fffbffffc0000000") ""))
+         (marked (cat (sub plain 0 13) marker)))
+    (if (empty-alloc-loop plain marked 1024) "LZMA_EMPTY_ALLOC_OK" "invalid empty stream")))
+
+;; One LZMA2 chunk header that declares 2 MiB of output from five zero range bytes (property byte lc=3 lp=0 pb=2).
+(def- claim-chunk ((ctl i64)) -> str
+  (cat (bytes-byte ctl) (bytes-byte 255) (bytes-byte 255) (bytes-byte 0) (bytes-byte 4) (bytes-byte 93)
+       (b/repeat-byte 0 5)))
+
+;; Raw LZMA2 whose k chunk headers declare 2 MiB each: a dictionary reset first, then state and property resets.
+(def- claim-chunks ((k i64) (acc str)) -> str
+  (if (fx= k 0) (cat acc (bytes-byte 0)) (claim-chunks (fx- k 1) (cat acc (claim-chunk 223)))))
+
+;; An XZ stream whose one LZMA2 block (dictionary property 28, 64 MiB) declares 64 MiB in 32 chunk headers.
+(def- xz-dict-claim () -> str
+  (let* ((flags (cat (bytes-byte 0) (bytes-byte 0)))
+         (block (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 33) (bytes-byte 1) (bytes-byte 28) (b/repeat-byte 0 3))))
+    (cat (bytes-byte 253) "7zXZ" (bytes-byte 0) flags (bytes-u32 (w/crc32 flags)) block (bytes-u32 (w/crc32 block))
+         (claim-chunks 31 (claim-chunk 255)))))
+
+;; An LZMA-Alone header with a 64 MiB dictionary and the given 8-byte size field, then an invalid range payload.
+(def- alone-dict-claim ((size str)) -> str
+  (cat (bytes-byte 93) (bytes-u32 67108864) size (b/repeat-byte 0 5) (b/repeat-byte 255 8)))
+
+;; Every hostile dictionary claim must still fail; the loop repeats them so an eager window would be charged k times.
+(def- dict-claim-loop ((k i64)) -> bool
+  (or (fx= k 0)
+      (and (res/err-p (lz/lzma-decode (alone-dict-claim (cat (bytes-u32 4294967295) (bytes-u32 4294967295)))))
+           (res/err-p (lz/lzma-decode (alone-dict-claim (cat (bytes-u32 67108864) (bytes-u32 0)))))
+           (res/err-p (xz/xz-decode (xz-dict-claim)))
+           (res/err-p (lz/lzma2-decode (claim-chunks 31 (claim-chunk 255)) 28))
+           (dict-claim-loop (fx- k 1)))))
+
+;; Called with GC stats: history follows the decoded bytes, so tiny streams claiming a 64 MiB window stay small.
+(def lzma-dict-alloc () -> str
+  (if (dict-claim-loop 8) "LZMA_DICT_ALLOC_OK" "accepted an invalid dictionary claim"))
 
 ;; Runs every vector against one regenerated source.
 (def main () -> str

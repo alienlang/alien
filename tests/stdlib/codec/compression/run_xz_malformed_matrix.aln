@@ -80,27 +80,30 @@
     (and (fx> (len (check (list bin "--call" "main") marker)) 0)
          (fx> (len (check (list bin "--gc-size" "65536" "--call" "main") marker)) 0))))
 
-;; Compiles one optimizer profile into dir and returns its path.
-(def- build ((alien str) (dir str) (opt str) (name str)) -> str (!fs-ro !exec)
-  (let* ((bin (sh/path-join dir name))
-         (_b (check (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                          "--file" "tests/stdlib/codec/compression/xz_malformed_matrix_test.aln"
-                          "--bin" bin)
-                    nil)))
-    bin))
+;; Describes the build of one optimizer profile for sh/run-parallel.
+(def- job ((alien str) (opt str) (bin str)) -> (vec any)
+  (vec opt (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                 "--file" "tests/stdlib/codec/compression/xz_malformed_matrix_test.aln" "--bin" bin)
+       nil nil 300))
 
-;; Compiles and runs the three native profiles, using the -O2 build for
-;; the reference batch when the tool is present.
-(def- suite ((alien str) (dir str) (xz (? str))) -> bool (!fs !fs-ro !exec !try)
-  (let* ((b1 (build alien dir "-O1" "o1"))
-         (b2 (build alien dir "-O2" "o2"))
-         (bs (build alien dir "-Os" "os")))
-    (and (profile b1) (profile b2) (profile bs)
+;; Requires every parallel build to have succeeded.
+(def- builds-ok ((xs (list (tuple str i64 str str i64)))) -> bool
+  (or (null xs)
+      (let ((r (car xs)))
+        (if (fx= (at r 1) 0) (builds-ok (cdr xs))
+          (error (cat "xz malformed matrix build failed: " (at r 0) "\n" (at r 2) (at r 3)))))))
+
+;; Compiles the three native profiles in parallel and runs them, using the
+;; -O2 build for the reference batch when the tool is present.
+(def- suite ((alien str) (dir str) (xz (? str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((b1 (sh/path-join dir "o1")) (b2 (sh/path-join dir "o2")) (bs (sh/path-join dir "os")))
+    (and (builds-ok (sh/run-parallel 3 (list (job alien "-O1" b1) (job alien "-O2" b2) (job alien "-Os" bs))))
+         (profile b1) (profile b2) (profile bs)
          (if (null xz) t (reference b2 xz)))))
 
 ;; CLI entry point. A missing reference tool prints [SKIP] and downgrades
 ;; the verdict, rather than letting the native checks speak for it.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))) (xz (sh/which "xz")))
     (cond ((not (fx= (len args) 2)) (progn (print "usage: run_xz_malformed_matrix.aln ALIEN SCRATCH") 2))
           ((null (sh/which "timeout")) (progn (tk/skip-suite! "xz malformed matrix" "timeout not found") 0))

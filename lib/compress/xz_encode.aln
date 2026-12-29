@@ -1,6 +1,6 @@
 ;;; Writes bounded XZ streams with canonical block records and a verified footer layout.
 (module compress.xz_encode
-  (export encode)
+  (export encode resume)
   (import compress.xz_wire :as w)
   (import compress.lzma_encode :as lz)
   (import compress.lzma_chunks :as ch)
@@ -45,6 +45,11 @@
                       ((dst !strbuf) (strbuf-push-str! dst coded))
                       ((dst !strbuf) (strbuf-push-slice! dst (bytes-u32 0) 0 padded)))
                  (blocks s q plan ledger (strbuf-push-str! dst checksum))))))))))
+
+  ;; Continues a stream at source offset p after the caller has written its header and every earlier block to dst and their
+  ;; index records to ledger, exactly as blocks would have. At the end of s only the index and footer remain.
+  (def resume ((s str) (p i64) (check i64) (prop i64) (span i64) (cap i64) (tab i64-vec) (ledger !strbuf) (dst !strbuf)) -> (res/Result str str)
+    (blocks s p (make-plan (cat (bytes-byte 0) (bytes-byte check)) (block-header prop) (ch/dictionary-size prop) check span cap tab) ledger dst))
 
   ;; Selects a standard Check, an advertised LZMA2 dictionary property and an uncompressed block size.
   (def encode ((s str) (check i64) (prop i64) (span i64) (options lim/CodecLimits)) -> (res/Result str str)
