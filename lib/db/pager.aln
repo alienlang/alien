@@ -1143,9 +1143,9 @@
                   ((fx< rows 0) (pager-del (recount (op-end s1c)) key))
                   (t (op-end (wr (wr (log-change (gp/entry-remove s1c b pos) f (wx del) 4 key 0) (hx r1) 1) (hx rows) rows)))))))))))
   ;; Count the rows again and log the number: a row was found although there should be none, so the count was too low (see
-  ;; repair). Below 0, no open would take the next meta page.
+  ;; repair). Below 0, no open would take the next meta page. It reads the tree like a repair does, and finds an error in it.
   (def- recount ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (pager-scan-range st (PG-FIXMIN) (PG-FIXMAX) (PG-FIXMAX))) (n (rd s1 (hx scann))))
+    (let* (((s0 !i64-vec) (walk-new st)) (n (rd s0 (hx blo))) ((s1 !i64-vec) (wr* s0 (hx blo) 0 (hx bhi) 0 (hx bf) 0 (hx bpid) 0)))
       (if (or (errp s1) (fx< n 1)) (set-err s1 (PG-ERR-CORRUPT)) (op-end (wr (wal-rec (op-begin s1) (wx rowset) 5 0 n 0) (hx rows) n)))))
   ;; == 9. Range scan cursor ==
   ;; Inner scan loop over entry words e .. end-1 of one leaf: writes cnt/sum/done(1|0) into scann/r0/r1.
@@ -1379,18 +1379,22 @@
         (and (fx>= k lo) (or (fx< k hi) (fx= hi (PG-FIXMAX))) (or (fx= (fx+ i 1) n) (fx< k (PG-FIXMAX))) (keys-ok-p st eb (fx+ i 1) n (if (fx< k (PG-FIXMAX)) (fx+ k 1) k) hi)))))
   ;; Read the whole tree below page pid (level lv, keys lo .. hi) and compare it with itself: every page can be read, its
   ;; keys ascend within the bounds that its parent gives, all leaves are on one level, and the right siblings lead from
-  ;; leaf to leaf in the order of the tree. Else an error. It counts in registers that a repair doesn't use otherwise: blo
-  ;; the rows, bhi the right sibling of the last leaf seen (-1 before the first), bf the level of the leaves, bpid the
-  ;; highest LSN.
+  ;; leaf to leaf in the order of the tree. Else an error. It counts in the registers of the put hint,
+  ;; which walk-new sets: blo the rows, bhi the right sibling of the last leaf seen (-1 before the first), bf the level of
+  ;; the leaves, bpid the highest LSN. The call for lv below -9 never happens: it keeps a second copy of this function out
+  ;; of walk-kids.
   (def- walk ((st !i64-vec) (pid i64) (lv i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s0 !i64-vec) (if (fx> lv 31) (set-err st (PG-ERR-CORRUPT)) st)) ((s1 !i64-vec) (if (errp s0) (wr s0 (hx r2) -1) (fetch s0 pid 0))) (f (rd s1 (hx r2))))
+    (if (fx< lv -9) (walk st pid 0 lo hi) (let* (((s0 !i64-vec) (if (fx> lv 31) (set-err st (PG-ERR-CORRUPT)) st)) ((s1 !i64-vec) (if (errp s0) (wr s0 (hx r2) -1) (fetch s0 pid 0))) (f (rd s1 (hx r2))))
       (if (fx< f 0) s1
         (let* ((b (fb s1 f)) (n (rd s1 (fx+ b (px n)))) (eb (ebase s1 b)) (ty (ptype s1 b)) (lsn (rd s1 (fx+ b (px lsn)))) (mx (rd s1 (hx bpid)))
                ((s3 !i64-vec) (wr s1 (hx bpid) (if (fx> lsn mx) lsn mx))) (ok (keys-ok-p s3 eb 0 n lo hi)) (want (rd s3 (hx bhi))) (lvs (rd s3 (hx bf))) (right (rd s3 (fx+ b (px right)))) (rows (fx+ (rd s3 (hx blo)) n)))
           (cond ((or (not ok) (fx< ty 1) (fx> ty 2)) (set-err (unpin s3 f) (PG-ERR-CORRUPT)))
             ((fx= ty 1) (unpin (walk-kids s3 b eb -1 n lv lo hi) f))
             ((and (or (fx= want pid) (fx= want -1)) (or (fx= lvs lv) (fx= lvs 0))) (wr* (unpin s3 f) (hx blo) rows (hx bhi) right (hx bf) lv))
-            (t (set-err (unpin s3 f) (PG-ERR-CORRUPT))))))))
+            (t (set-err (unpin s3 f) (PG-ERR-CORRUPT)))))))))
+  ;; walk for the whole tree of st.
+  (def- walk-new ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (let ((root (rd st (hx root)))) (walk (wr* st (hx blo) 0 (hx bhi) -1 (hx bf) 0 (hx bpid) -1) root 1 (PG-FIXMIN) (PG-FIXMAX))))
   ;; walk for the children i .. n-1 of the inner page at b (entries at eb); -1 is its left child.
   (def- walk-kids ((st !i64-vec) (b i64) (eb i64) (i i64) (n i64) (lv i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
     (if (or (fx>= i n) (errp st)) st
@@ -1419,8 +1423,8 @@
   ;;   page may be the older one, but whoever changed the tree since would have left a newer page in it.
   ;; - ends before a page of the tree: then the good meta page is the older one, and the tree itself is the newest state. It
   ;;   was written as a whole before the bad page was, so the WAL may not change any page of it.
-  ;;   Buffered puts at the end of the WAL are in the tree already: only a flush of the buffer changes pages. Each has to be
-  ;;   in a leaf with a higher LSN.
+  ;;   Buffered puts that no flush followed can't be in that WAL: before a page is written, the WAL up to its LSN is on the
+  ;;   disk, and so is the mark of the flush that changed it.
   ;; Buffered puts are applied like in any other open, with LSNs that go on from the WAL, so that the next open can start
   ;; again if this one stops. The last step before the checkpoint raises the LSN by 2^32, when the WAL has no more to say. An
   ;; old page with a good checksum can still look right, if nothing newer names it. If the disk gives the newer page again
@@ -1430,7 +1434,7 @@
     (let* (((s0 !i64-vec) (meta-load (wr* (wb/dir-store (st-new cap) dir 0 (rx dpath)) (hx dirlen) (len dir) (hx dbfd) dbfd (hx walfd) wfd (hx ring) -1 (hx sync) sync)))
            ((s1 !i64-vec) (drop-blank (wr (replay-blocks (wr* s0 (hx recov) 1 (hx nowal) 1 (hx cknp) (PG-FIXMAX)) 0 wsz) (hx recov) 0) 0))
            (lsn (rd s1 (hx lsn))) (rows (rd s1 (hx rows))) (ht (rd s1 (hx height))) (np0 (rd s1 (hx npages))) (np (if (fx> fp np0) fp np0)) (root (rd s1 (hx root)))
-           ((s2 !i64-vec) (walk (wr* s1 (hx npages) np (hx blo) 0 (hx bhi) -1 (hx bf) 0 (hx bpid) -1) root 1 (PG-FIXMIN) (PG-FIXMAX)))
+           ((s2 !i64-vec) (walk-new (wr s1 (hx npages) np)))
            (e2 (rd s2 (hx err))) (n (rd s2 (hx blo))) (lv (rd s2 (hx bf))) (top (rd s2 (hx bpid)))
            (l (if (fx> top lsn) top lsn)) (ok (and (fx= (rd s2 (hx bhi)) 0) (if (fx> top lsn) (not (dirty-p s2 0)) (and (fx= n rows) (fx= lv ht)))))
            (up (if (and ok (fx= e2 0)) (parent-of dbfd 2 fp l root) 0)))
@@ -1438,16 +1442,8 @@
             ((and (not (fx= e2 0)) (not (fx= e2 (PG-ERR-CORRUPT)))) s2) ((or (not (fx= e2 0)) (not ok) (fx= up 1)) (wr s2 (hx err) (PG-ERR-CRC)))
             ((fx< up 0) (set-err s2 (PG-ERR-IO)))
             (t (let* (((s3 !i64-vec) (wr* s2 (hx lsn) l (hx flsn) l (hx rows) n (hx height) lv (hx mfall) 0 (hx nowal) 0 (hx blo) 0 (hx bhi) 0 (hx bf) 0 (hx bpid) 0))
-                      ((s4 !i64-vec) (if (fx> top lsn) (stage-applied s3) (stage-replay s3))) (l1 (rd s4 (hx lsn))) (l2 (if (fx< l1 576460752303423488) (fx+ l1 4294967296) l1)))
+                      ((s4 !i64-vec) (stage-replay s3 (fx> top lsn))) (l1 (rd s4 (hx lsn))) (l2 (if (fx< l1 576460752303423488) (fx+ l1 4294967296) l1)))
                  (if (errp s4) s4 (pager-checkpoint (wr* s4 (hx lsn) l2 (hx flsn) l2))))))))
-  ;; For a tree that is newer than the WAL: PG-ERR-CRC unless each buffered put that stage-replay would apply is in it.
-  (def- stage-applied ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let ((kl (wb/stage-scan-lsn (rd st (hx walfd)) (rd st (hx woff)) (rd st (hx ckpt)) (rd st (hx gen)))))
-      (if (null kl) (set-err st (PG-ERR-IO)) (applied-loop st (car kl) (cdr kl) 0 (i64-vec-len (car kl))))))
-  (def- applied-loop ((st !i64-vec) (ks i64-vec) (ls i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
-    (if (or (fx>= i n) (errp st)) st
-      (let* ((root (rd st (hx root))) ((s1 !i64-vec) (descend-get st root (i64-vec-ref ks i) 2 (PG-FIXMIN) (PG-FIXMAX))) (f (rd s1 (hx r2))))
-        (if (or (fx< f 0) (fx< (i64-vec-ref ls i) (rd s1 (fx+ (fb s1 f) (px lsn))))) (applied-loop s1 ks ls (fx+ i 1) n) (set-err s1 (PG-ERR-CRC))))))
   ;; st with what repair left in r, which has just written a checkpoint; or with its error, and for PG-ERR-CRC the bad meta
   ;; page in r0: 1 page 0, 2 page 1.
   (def- adopt ((st !i64-vec) (r &i64-vec)) -> !i64-vec
@@ -1466,12 +1462,13 @@
             (t (let* (((s2 !i64-vec) (replay-blocks (wr s1 (hx recov) 1) 0 wsz))
                       ((s3 !i64-vec) (drop-blank (wr s2 (hx recov) 0) 0))
                       ((s4 !i64-vec) (wr s3 (hx flsn) (rd s3 (hx lsn)))))
-                 (pager-checkpoint (stage-replay s4)))))))
+                 (pager-checkpoint (stage-replay s4 nil)))))))
   ;; Re-apply WAL write-buffer puts after last flush marker through batch path before recovery checkpoint.
-  (def- stage-replay ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+  ;; With old, for a tree that is newer than the WAL, there may be none: PG-ERR-CRC.
+  (def- stage-replay ((st !i64-vec) (old bool)) -> !i64-vec (!fs !fs-ro !try)
     (if (errp st) st
       (let ((kv (wb/stage-scan-gen (rd st (hx walfd)) (rd st (hx woff)) (rd st (hx ckpt)) (rd st (hx gen)))))
-        (cond ((null kv) (set-err st (PG-ERR-IO))) ((fx= (i64-vec-len (car kv)) 0) st)
+        (cond ((null kv) (set-err st (PG-ERR-IO))) ((fx= (i64-vec-len (car kv)) 0) st) (old (set-err st (PG-ERR-CRC)))
               (t (batch-loop st (car kv) (cdr kv) (wb/pager-batch-order (car kv)) 0 (i64-vec-len (car kv)) 0))))))
   ;; Format a fresh database: an empty root leaf at page 2, then two checkpoints write it and both meta slots.
   (def- format-new ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
