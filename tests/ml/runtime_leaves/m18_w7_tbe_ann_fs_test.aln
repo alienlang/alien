@@ -21,6 +21,7 @@
 ;;;           dispatcher cases against the production code. No test C remains beyond Gate 1's snippet.
 ;;;   Gate 4: runtime_build.aln w7-tbe-ann batch selector & live alien-ml-rt TBE+ANN RPC round-trip.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -367,12 +368,18 @@
         (str path)
         (keep-compiler (cdr names) tmp)))))
 
+;; "w7prod_X=X" for each driver symbol X.
+(def- second-names ((syms (list str))) -> (list str)
+  (if (null syms) nil (cons (cat "w7prod_" (car syms) "=" (car syms)) (second-names (cdr syms)))))
+
 ;; Compiles ext/ml/alien_ml_rt.c as it stands, at the given optimization, and exposes the driver's
-;; symbols in the object. The only rename is posix_memalign, which goes to the driver's stand-in so
+;; symbols in the object. See named-source of ml.cabi_harness for what the compiler drops. On macOS,
+;; where C has no aliases, it keeps every static function and objcopy renames. The only rename is posix_memalign, which goes to the driver's stand-in so
 ;; one fixture can fail a chosen allocation; every other call is the production one.
 (def- production-obj! ((cc str) (oc str) (tmp str) (target str) (opt (list str)) (out str)) -> str (!fs !fs-ro !exec)
   (let* ((raw (sh/path-join tmp (cat out ".raw.o"))) (path (sh/path-join tmp out))
-         (p (if (s/contains target "apple") "_" "")))
+         (mac (s/contains target "apple")) (p (if mac "_" "")) (named (sh/path-join tmp (cat out ".c"))))
+    (if mac nil (write-file named (ch/named-source "ext/ml/alien_ml_rt.c" (second-names (production-symbols)))))
     (step! (cat "compile production runtime for " out)
            (append (list cc "-std=c11")
                    (append opt
@@ -380,12 +387,14 @@
                                          "-Wno-unused-function" "-Werror" "-ffunction-sections"
                                          "-fdata-sections" "-Dposix_memalign=w7_test_posix_memalign"
                                          "-Iext/ml")
-                                   (append (list "-fkeep-static-functions" "-fkeep-inline-functions")
+                                   (append (if mac (list "-fkeep-static-functions" "-fkeep-inline-functions")
+                                             (list "-fno-eliminate-unused-debug-types" "-Dmain=w7_runtime_main"))
                                            (append (rb/cpu-leaf-defs)
-                                                   (list "-c" "ext/ml/alien_ml_rt.c" "-o" raw)))))))
+                                                   (list "-c" (if mac "ext/ml/alien_ml_rt.c" named) "-o" raw)))))))
     (step! (cat "expose production symbols in " out)
-           (append (list oc (cat "--globalize-symbol=" p "g_rt_ann") (cat "--localize-symbol=" p "main"))
-                   (append (expose-flags target (production-symbols)) (list raw path))))
+           (append (list oc (cat "--globalize-symbol=" p "g_rt_ann"))
+                   (append (if mac (cons (cat "--localize-symbol=" p "main") (expose-flags target (production-symbols))) nil)
+                           (list raw path))))
     path))
 
 ;; System constants the driver needs, by host. File descriptors go through Alien's own calls, so what
