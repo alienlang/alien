@@ -4,11 +4,13 @@
 
 (module sync_doc_checks.tables
   (export sdh-html-type6-open-p sdh-line-is-md-table-sep-p sdh-line-is-pipe-table-row-p
-          sdh-itbl-open-p sdh-check-readme-table-line)
+          sdh-itbl-open-p sdh-check-readme-table-line
+          sdh-lower-byte sdh-ascii-lower sdh-ci-match-at sdh-skip-byte-run
+          sdh-skip-htab sdh-fence-marker sdh-find-closing-backticks sdh-blank-line-p)
   (import str :as s)
 
   ;; Converts an ASCII uppercase letter byte to lowercase, leaving other bytes unchanged.
-  (def- sdh-lower-byte ((b i64)) -> i64
+  (def sdh-lower-byte ((b i64)) -> i64
     (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
 
   ;; Tail-recursively lowercases ASCII bytes in txt[i..n) into a reversed chunk list.
@@ -18,11 +20,11 @@
       (sdh-ascii-lower-loop txt (fx+ i 1) n (cons (bytes-byte (sdh-lower-byte (byte txt i))) acc))))
 
   ;; Returns an ASCII-lowercased copy of txt.
-  (def- sdh-ascii-lower ((txt str)) -> str
+  (def sdh-ascii-lower ((txt str)) -> str
     (sdh-ascii-lower-loop txt 0 (len txt) nil))
 
   ;; Tests whether hay[pos..pos+nlen) matches lowercase needle[0..nlen) ASCII case-insensitively.
-  (def- sdh-ci-match-at ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
+  (def sdh-ci-match-at ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
     (cond
       ((fx>= j nlen) t)
       ((fx= (sdh-lower-byte (byte hay (fx+ pos j))) (byte needle j))
@@ -30,14 +32,14 @@
       (t nil)))
 
   ;; Advances past consecutive bytes equal to ch in txt[i..n).
-  (def- sdh-skip-byte-run ((txt str) (i i64) (n i64) (ch i64)) -> i64
+  (def sdh-skip-byte-run ((txt str) (i i64) (n i64) (ch i64)) -> i64
     (cond
       ((fx>= i n) n)
       ((fx= (byte txt i) ch) (sdh-skip-byte-run txt (fx+ i 1) n ch))
       (t i)))
 
   ;; Advances past ASCII spaces and tabs in txt[i..n).
-  (def- sdh-skip-htab ((txt str) (i i64) (n i64)) -> i64
+  (def sdh-skip-htab ((txt str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
       (let ((b (byte txt i)))
@@ -46,7 +48,7 @@
           i))))
 
   ;; Detects a fenced code block delimiter (including indented fences inside list items) with 3+ backticks or tildes.
-  (def- sdh-fence-marker ((line str))
+  (def sdh-fence-marker ((line str))
     (let* ((n (len line))
            (i (sdh-skip-htab line 0 n)))
       (if (fx>= i n)
@@ -59,7 +61,7 @@
             nil)))))
 
   ;; Finds the closing backtick run of exact length run-len starting at i, returning end offset or -1.
-  (def- sdh-find-closing-backticks ((line str) (i i64) (n i64) (run-len i64)) -> i64
+  (def sdh-find-closing-backticks ((line str) (i i64) (n i64) (run-len i64)) -> i64
     (if (fx>= i n)
       -1
       (let ((hit (bytes-find-byte line i 96)))
@@ -71,7 +73,7 @@
               (sdh-find-closing-backticks line end n run-len)))))))
 
   ;; Tests whether line is a blank line (only spaces, tabs, or CR).
-  (def- sdh-blank-line-p ((line str) (i i64) (n i64)) -> bool
+  (def sdh-blank-line-p ((line str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((let ((b (byte line i))) (or (fx= b 32) (fx= b 9) (fx= b 13)))

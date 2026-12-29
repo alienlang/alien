@@ -28,28 +28,6 @@
 
   ;; Pure Core: Case-Insensitive & Byte-Level Scanning Helpers
 
-  ;; Converts an ASCII uppercase letter byte to lowercase, leaving other bytes unchanged.
-  (def- sdh-lower-byte ((b i64)) -> i64
-    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-
-  ;; Tail-recursively lowercases ASCII bytes in txt[i..n) into a reversed chunk list.
-  (def- sdh-ascii-lower-loop ((txt str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (sdh-ascii-lower-loop txt (fx+ i 1) n (cons (bytes-byte (sdh-lower-byte (byte txt i))) acc))))
-
-  ;; Returns an ASCII-lowercased copy of txt.
-  (def- sdh-ascii-lower ((txt str)) -> str
-    (sdh-ascii-lower-loop txt 0 (len txt) nil))
-
-  ;; Tests whether hay[pos..pos+nlen) matches lowercase needle[0..nlen) ASCII case-insensitively.
-  (def- sdh-ci-match-at ((hay str) (pos i64) (needle str) (j i64) (nlen i64)) -> bool
-    (cond
-      ((fx>= j nlen) t)
-      ((fx= (sdh-lower-byte (byte hay (fx+ pos j))) (byte needle j))
-       (sdh-ci-match-at hay pos needle (fx+ j 1) nlen))
-      (t nil)))
-
   ;; Scans hay[pos..limit] for a case-insensitive match of lowercase needle using first-byte filter.
   (def- sdh-ci-find-loop ((hay str) (pos i64) (limit i64) (needle str) (nlen i64) (b0 i64) (b0u i64)) -> i64
     (cond
@@ -58,12 +36,12 @@
        (let ((hit (bytes-find-byte hay pos b0)))
          (cond
            ((or (fx< hit 0) (fx> hit limit)) -1)
-           ((sdh-ci-match-at hay hit needle 1 nlen) hit)
+           ((sdt/sdh-ci-match-at hay hit needle 1 nlen) hit)
            (t (sdh-ci-find-loop hay (fx+ hit 1) limit needle nlen b0 b0u)))))
       (t
        (let ((b (byte hay pos)))
          (if (and (or (fx= b b0) (fx= b b0u))
-                  (sdh-ci-match-at hay pos needle 1 nlen))
+                  (sdt/sdh-ci-match-at hay pos needle 1 nlen))
            pos
            (sdh-ci-find-loop hay (fx+ pos 1) limit needle nlen b0 b0u))))))
 
@@ -83,22 +61,6 @@
   (def sdh-ci-contains ((hay str) (needle str)) -> bool
     (fx>= (sdh-ci-find-from hay 0 needle) 0))
 
-  ;; Advances past consecutive bytes equal to ch in txt[i..n).
-  (def- sdh-skip-byte-run ((txt str) (i i64) (n i64) (ch i64)) -> i64
-    (cond
-      ((fx>= i n) n)
-      ((fx= (byte txt i) ch) (sdh-skip-byte-run txt (fx+ i 1) n ch))
-      (t i)))
-
-  ;; Advances past ASCII spaces and tabs in txt[i..n).
-  (def- sdh-skip-htab ((txt str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte txt i)))
-        (if (or (fx= b 32) (fx= b 9))
-          (sdh-skip-htab txt (fx+ i 1) n)
-          i))))
-
   ;; Extracts the first whitespace-delimited info-string language token in lowercase.
   (def- sdh-fence-lang-loop ((info str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
@@ -106,12 +68,12 @@
       (let ((b (byte info i)))
         (if (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10))
           (bytes-concat (reverse acc))
-          (sdh-fence-lang-loop info (fx+ i 1) n (cons (bytes-byte (sdh-lower-byte b)) acc))))))
+          (sdh-fence-lang-loop info (fx+ i 1) n (cons (bytes-byte (sdt/sdh-lower-byte b)) acc))))))
 
   ;; Returns t when a fenced code block's info string indicates shell/make commands or an untagged snippet.
   (def- sdh-shell-fence-p ((info str)) -> bool
     (let* ((n (len info))
-           (i (sdh-skip-htab info 0 n))
+           (i (sdt/sdh-skip-htab info 0 n))
            (lang (sdh-fence-lang-loop info i n nil)))
       (or (equal lang "")
           (equal lang "sh")
@@ -122,23 +84,10 @@
           (equal lang "make")
           (equal lang "makefile"))))
 
-  ;; Detects a fenced code block delimiter (including indented fences inside list items) with 3+ backticks or tildes.
-  (def- sdh-fence-marker ((line str))
-    (let* ((n (len line))
-           (i (sdh-skip-htab line 0 n)))
-      (if (fx>= i n)
-        nil
-        (let ((c (byte line i)))
-          (if (or (fx= c 96) (fx= c 126))
-            (let* ((j (sdh-skip-byte-run line i n c))
-                   (run (fx- j i)))
-              (if (fx>= run 3) (vec c run (sub line j n)) nil))
-            nil)))))
-
   ;; Advances fence state across one line, returning #(is-delim-or-inside next-state in-shell-body).
   ;; State is nil outside a fence or #(fence-char fence-len shell-p) inside a fence.
   (def- sdh-step-fence ((line str) state) -> (vec any)
-    (let ((fm (sdh-fence-marker line)))
+    (let ((fm (sdt/sdh-fence-marker line)))
       (cond
         ((null state)
          (cond
@@ -156,18 +105,6 @@
 
   ;; Pure Core: Em-Dash, OSS IP, Stale Path & Orphan Doc Guards
 
-  ;; Finds the closing backtick run of exact length run-len starting at i, returning end offset or -1.
-  (def- sdh-find-closing-backticks ((line str) (i i64) (n i64) (run-len i64)) -> i64
-    (if (fx>= i n)
-      -1
-      (let ((hit (bytes-find-byte line i 96)))
-        (if (fx< hit 0)
-          -1
-          (let ((end (sdh-skip-byte-run line hit n 96)))
-            (if (fx= (fx- end hit) run-len)
-              end
-              (sdh-find-closing-backticks line end n run-len)))))))
-
   ;; Matches case-insensitive &mdash;, &#0*8212;, or &#x0*2014; starting at '&' offset i, returning end offset or -1.
   (def- sdh-mdash-entity-end ((line str) (i i64) (n i64)) -> i64
     (let ((semi (bytes-find-byte line (fx+ i 1) 59)))
@@ -176,16 +113,16 @@
         (let ((bstart (fx+ i 1))
               (blen (fx- semi (fx+ i 1))))
           (cond
-            ((and (fx= blen 5) (sdh-ci-match-at line bstart "mdash" 0 5))
+            ((and (fx= blen 5) (sdt/sdh-ci-match-at line bstart "mdash" 0 5))
              (fx+ semi 1))
             ((and (fx>= blen 2) (fx= (byte line bstart) 35))
              (let ((c1 (byte line (fx+ bstart 1))))
                (if (or (fx= c1 120) (fx= c1 88))
-                 (let ((p (sdh-skip-byte-run line (fx+ bstart 2) semi 48)))
-                   (if (and (fx= (fx- semi p) 4) (sdh-ci-match-at line p "2014" 0 4))
+                 (let ((p (sdt/sdh-skip-byte-run line (fx+ bstart 2) semi 48)))
+                   (if (and (fx= (fx- semi p) 4) (sdt/sdh-ci-match-at line p "2014" 0 4))
                      (fx+ semi 1)
                      -1))
-                 (let ((p (sdh-skip-byte-run line (fx+ bstart 1) semi 48)))
+                 (let ((p (sdt/sdh-skip-byte-run line (fx+ bstart 1) semi 48)))
                    (if (and (fx= (fx- semi p) 4) (string-eq-at line p "8212"))
                      (fx+ semi 1)
                      -1)))))
@@ -201,8 +138,8 @@
                 (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
            (sdh-line-prose-mdash-loop line (fx+ i 2) n))
           ((fx= b 96)
-           (let* ((end-run (sdh-skip-byte-run line i n 96))
-                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+           (let* ((end-run (sdt/sdh-skip-byte-run line i n 96))
+                  (close-bt (sdt/sdh-find-closing-backticks line end-run n (fx- end-run i))))
              (sdh-line-prose-mdash-loop line (if (fx>= close-bt 0) close-bt end-run) n)))
           ((and (fx= b 226)
                 (fx<= (fx+ i 3) n)
@@ -222,14 +159,6 @@
     (if (and (fx< i n) (sdh-hws-p (byte line i)))
       (sdh-skip-hws line (fx+ i 1) n)
       i))
-
-  ;; Tests whether line is a blank line (only spaces, tabs, or CR).
-  (def- sdh-blank-line-p ((line str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((b (byte line i))) (or (fx= b 32) (fx= b 9) (fx= b 13)))
-       (sdh-blank-line-p line (fx+ i 1) n))
-      (t nil)))
 
   ;; Advances past ASCII digits in line[i..n).
   (def- sdh-skip-digits ((line str) (i i64) (n i64)) -> i64
@@ -261,7 +190,7 @@
   ;; Tests whether line is a 4-space or tab indented non-list code block line.
   (def- sdh-indented-code-line-p ((line str)) -> bool
     (let ((n (len line)))
-      (if (or (fx= n 0) (sdh-blank-line-p line 0 n))
+      (if (or (fx= n 0) (sdt/sdh-blank-line-p line 0 n))
         nil
         (let ((is-ind (or (fx= (byte line 0) 9)
                           (and (fx>= n 4)
@@ -431,7 +360,7 @@
     (cond
       ((fx>= i n) (vec open-bt depth errs-rev))
       ((fx> open-bt 0)
-       (let ((close-bt (sdh-find-closing-backticks line i n open-bt)))
+       (let ((close-bt (sdt/sdh-find-closing-backticks line i n open-bt)))
          (if (fx>= close-bt 0)
            (sdh-garbled-links-loop doc-rel ln line close-bt n 0 depth errs-rev)
            (vec open-bt depth errs-rev))))
@@ -443,9 +372,9 @@
                    (or (fx= nx 92) (fx= nx 96) (fx= nx 91) (fx= nx 93) (fx= nx 60))))
             (sdh-garbled-links-loop doc-rel ln line (fx+ i 2) n 0 depth errs-rev))
            ((fx= b 96)
-            (let* ((end-run (sdh-skip-byte-run line i n 96))
+            (let* ((end-run (sdt/sdh-skip-byte-run line i n 96))
                    (run-len (fx- end-run i))
-                   (close-bt (sdh-find-closing-backticks line end-run n run-len)))
+                   (close-bt (sdt/sdh-find-closing-backticks line end-run n run-len)))
               (if (fx>= close-bt 0)
                 (sdh-garbled-links-loop doc-rel ln line close-bt n 0 depth errs-rev)
                 (vec run-len depth errs-rev))))
@@ -477,7 +406,7 @@
                                       (gl-bt i64) (gl-br i64) (errs-rev (list str))) -> (vec any)
     (let ((n (len vis-line)))
       (cond
-        ((or (sdh-blank-line-p vis-line 0 n) (sdh-heading-line-p vis-line))
+        ((or (sdt/sdh-blank-line-p vis-line 0 n) (sdh-heading-line-p vis-line))
          (vec 0 0 errs-rev))
         ((and (fx= gl-bt 0) (fx= gl-br 0) (sdh-indented-code-line-p vis-line))
          (vec 0 0 errs-rev))
@@ -527,11 +456,11 @@
   ;; Returns t when hit sits inside a non-file:// URL scheme (never suppressing PATH ':' or query/file:// entries; O(N) via floor).
   (def- sdh-preceded-by-http-url-p ((hay str) (hit i64) (floor i64)) -> bool
     (if (or (and (fx> hit 0) (let ((p (byte hay (fx- hit 1)))) (or (fx= p 58) (fx= p 61) (fx= p 63) (fx= p 38))))
-            (and (fx>= hit 7) (sdh-ci-match-at hay (fx- hit 7) "file://" 0 7))
-            (and (fx>= hit 16) (sdh-ci-match-at hay (fx- hit 16) "file://localhost" 0 16)))
+            (and (fx>= hit 7) (sdt/sdh-ci-match-at hay (fx- hit 7) "file://" 0 7))
+            (and (fx>= hit 16) (sdt/sdh-ci-match-at hay (fx- hit 16) "file://localhost" 0 16)))
       nil
       (let* ((ts (sdh-url-tok-start hay (fx- hit 1) floor))
-             (pfx (sdh-ascii-lower (sub hay ts hit)))
+             (pfx (sdt/sdh-ascii-lower (sub hay ts hit)))
              (sc (string-find pfx "://" 0)))
         (and (fx>= sc 0) (not (s/contains pfx "file://"))))))
 
@@ -542,7 +471,7 @@
         (if (or (sdh-home-delim-byte-p b) (fx= b 61) (fx= b 63) (fx= b 38)
                 (and (fx= b 58)
                      (or (and (fx< (fx+ i 1) n) (fx= (byte hay (fx+ i 1)) 47))
-                         (and (fx<= (fx+ i 8) n) (sdh-ci-match-at hay (fx+ i 1) "file://" 0 7)))))
+                         (and (fx<= (fx+ i 8) n) (sdt/sdh-ci-match-at hay (fx+ i 1) "file://" 0 7)))))
           i (sdh-url-seg-end hay (fx+ i 1) n)))))
 
   ;; Matches generic placeholder or web-route segments allowed under /home/, /Users/, /data/repos/, or /data/users/.
@@ -559,7 +488,7 @@
         (let ((s0 (fx+ hit plen)))
           (if (fx>= s0 n) nil
             (let* ((s1 (if (fx= (byte hay s0) 60) (sdh-home-angle-end hay (fx+ s0 1) n) (sdh-home-seg-end hay s0 n)))
-                   (lseg (if (fx> s1 s0) (sdh-ascii-lower (sub hay s0 s1)) "")))
+                   (lseg (if (fx> s1 s0) (sdt/sdh-ascii-lower (sub hay s0 s1)) "")))
               (cond
                 ((or (fx<= s1 s0) (and (fx> plen 6) (not (sdh-users-boundary-p hay hit))))
                  (sdh-has-local-pfx-leak-loop hay s0 floor n pfx plen))
@@ -588,8 +517,8 @@
     (if (fx= hit 0) t
       (let ((prev (byte hay (fx- hit 1))))
         (or (sdh-home-delim-byte-p prev) (fx= prev 61) (fx= prev 58)
-            (and (fx>= hit 7) (sdh-ci-match-at hay (fx- hit 7) "file://" 0 7))
-            (and (fx>= hit 16) (sdh-ci-match-at hay (fx- hit 16) "file://localhost" 0 16))
+            (and (fx>= hit 7) (sdt/sdh-ci-match-at hay (fx- hit 7) "file://" 0 7))
+            (and (fx>= hit 16) (sdt/sdh-ci-match-at hay (fx- hit 16) "file://localhost" 0 16))
             (sdh-flag-prefix-loop hay (fx- hit 1) 0)))))
 
   ;; Inspects every case-sensitive /Users/ occurrence in hay[pos..n) for macOS developer home-path leaks (strictly O(N) via floor).
@@ -599,7 +528,7 @@
         (let ((s0 (fx+ hit 7)))
           (if (fx>= s0 n) nil
             (let* ((s1 (if (fx= (byte hay s0) 60) (sdh-home-angle-end hay (fx+ s0 1) n) (sdh-home-seg-end hay s0 n)))
-                   (lseg (if (fx> s1 s0) (sdh-ascii-lower (sub hay s0 s1)) "")))
+                   (lseg (if (fx> s1 s0) (sdt/sdh-ascii-lower (sub hay s0 s1)) "")))
               (cond
                 ((or (fx<= s1 s0) (not (sdh-users-boundary-p hay hit))) (sdh-has-local-users-leak-loop hay s0 floor n))
                 ((sdh-preceded-by-http-url-p hay hit floor)
@@ -622,7 +551,7 @@
   (def- sdh-parse-extra-loop ((parts (list str)) (acc (list str))) -> (list str)
     (if (null parts)
       (reverse acc)
-      (let ((tok (sdh-ascii-lower (s/trim (car parts)))))
+      (let ((tok (sdt/sdh-ascii-lower (s/trim (car parts)))))
         (sdh-parse-extra-loop (cdr parts) (if (fx> (len tok) 0) (cons tok acc) acc)))))
 
   ;; Parses an optional comma-separated custom forbidden-token list into normalized lowercase entries.
@@ -793,8 +722,8 @@
   ;; Matches an HTML comment prefix "<!--" + optional spaces/tabs + case-insensitive "bench:", returning end offset or -1.
   (def- sdh-bench-prefix-end ((line str) (i i64) (n i64)) -> i64
     (if (and (fx<= (fx+ i 10) n) (string-eq-at line i "<!--"))
-      (let ((p (sdh-skip-htab line (fx+ i 4) n)))
-        (if (and (fx<= (fx+ p 6) n) (sdh-ci-match-at line p "bench:" 0 6))
+      (let ((p (sdt/sdh-skip-htab line (fx+ i 4) n)))
+        (if (and (fx<= (fx+ p 6) n) (sdt/sdh-ci-match-at line p "bench:" 0 6))
           (fx+ p 6)
           -1))
       -1))
@@ -852,8 +781,8 @@
                 (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
            (sdh-check-bench-markers-loop doc-rel ln line (fx+ i 2) n bench-open bench-seen errs-rev))
           ((fx= b 96)
-           (let* ((end-run (sdh-skip-byte-run line i n 96))
-                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+           (let* ((end-run (sdt/sdh-skip-byte-run line i n 96))
+                  (close-bt (sdt/sdh-find-closing-backticks line end-run n (fx- end-run i))))
              (sdh-check-bench-markers-loop doc-rel ln line
                (if (fx>= close-bt 0) close-bt end-run) n bench-open bench-seen errs-rev)))
           ((fx= b 60)
@@ -898,8 +827,8 @@
                 (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96))))
            (sdh-step-bench-line-loop line (fx+ i 2) n cur touched))
           ((fx= b 96)
-           (let* ((end-run (sdh-skip-byte-run line i n 96))
-                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+           (let* ((end-run (sdt/sdh-skip-byte-run line i n 96))
+                  (close-bt (sdt/sdh-find-closing-backticks line end-run n (fx- end-run i))))
              (sdh-step-bench-line-loop line (if (fx>= close-bt 0) close-bt end-run) n cur touched)))
           ((and (fx= b 60) (fx<= (fx+ i 11) n) (string-eq-at line i "<!-- BENCH:"))
            (let ((close (string-find line "-->" (fx+ i 11))))
@@ -956,7 +885,7 @@
   ;; Tests whether line is a Markdown reference-link definition ("[label]: url").
   (def- sdh-ref-link-def-p ((line str)) -> bool
     (let* ((n (len line))
-           (s (sdh-skip-htab line 0 n)))
+           (s (sdt/sdh-skip-htab line 0 n)))
       (if (or (fx> s 3) (fx>= s n) (not (fx= (byte line s) 91)))
         nil
         (let ((cl (sdh-skip-bracket-ref line (fx+ s 1) n)))
@@ -986,9 +915,9 @@
         nil
         (let* ((b0 (byte line i))
                (kw-len (cond
-                         ((and (fx= b0 87) (fx<= (fx+ i 4) n) (sdh-ci-match-at line i "wave" 0 4)) 4)
-                         ((and (fx= b0 80) (fx<= (fx+ i 5) n) (sdh-ci-match-at line i "phase" 0 5)) 5)
-                         ((and (fx= b0 67) (fx<= (fx+ i 5) n) (sdh-ci-match-at line i "cycle" 0 5)) 5)
+                         ((and (fx= b0 87) (fx<= (fx+ i 4) n) (sdt/sdh-ci-match-at line i "wave" 0 4)) 4)
+                         ((and (fx= b0 80) (fx<= (fx+ i 5) n) (sdt/sdh-ci-match-at line i "phase" 0 5)) 5)
+                         ((and (fx= b0 67) (fx<= (fx+ i 5) n) (sdt/sdh-ci-match-at line i "cycle" 0 5)) 5)
                          (t 0)))
                (after-kw (fx+ i kw-len)))
           (if (or (fx= kw-len 0) (fx>= after-kw n))
@@ -1020,8 +949,8 @@
                 (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96) (fx= nx 60))))
            (sdh-line-sprint-label-loop line (fx+ i 2) n))
           ((fx= b 96)
-           (let* ((end-run (sdh-skip-byte-run line i n 96))
-                  (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i))))
+           (let* ((end-run (sdt/sdh-skip-byte-run line i n 96))
+                  (close-bt (sdt/sdh-find-closing-backticks line end-run n (fx- end-run i))))
              (sdh-line-sprint-label-loop line (if (fx>= close-bt 0) close-bt end-run) n)))
           ((and (fx= b 93) (fx< (fx+ i 1) n) (fx= (byte line (fx+ i 1)) 40))
            (let ((cl (sdh-skip-paren-target line (fx+ i 2) n 1)))
@@ -1030,8 +959,8 @@
            (let ((cl (sdh-skip-bracket-ref line (fx+ i 2) n)))
              (sdh-line-sprint-label-loop line (if (fx>= cl 0) cl (fx+ i 2)) n)))
           ((and (or (fx= b 104) (fx= b 72))
-                (or (and (fx<= (fx+ i 7) n) (sdh-ci-match-at line i "http://" 0 7))
-                    (and (fx<= (fx+ i 8) n) (sdh-ci-match-at line i "https://" 0 8))))
+                (or (and (fx<= (fx+ i 7) n) (sdt/sdh-ci-match-at line i "http://" 0 7))
+                    (and (fx<= (fx+ i 8) n) (sdt/sdh-ci-match-at line i "https://" 0 8))))
            (sdh-line-sprint-label-loop line (sdh-skip-url-end line i n) n))
           ((fx= b 60)
            (let ((cl (sdh-skip-html-tag line i n)))
@@ -1124,8 +1053,8 @@
                  (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96) (fx= nx 60))))
             (sdh-strip-html-comments-loop line (fx+ i 2) n nil (cons (sub line i (fx+ i 2)) acc)))
            ((fx= b 96)
-            (let* ((end-run (sdh-skip-byte-run line i n 96))
-                   (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i)))
+            (let* ((end-run (sdt/sdh-skip-byte-run line i n 96))
+                   (close-bt (sdt/sdh-find-closing-backticks line end-run n (fx- end-run i)))
                    (nxt (if (fx>= close-bt 0) close-bt end-run)))
               (sdh-strip-html-comments-loop line nxt n nil (cons (sub line i nxt) acc))))
            ((and (fx= b 60) (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
@@ -1184,7 +1113,7 @@
              (next-comm (at cr 1))
              (line-html-blk (cond
                               ((or in-fence in-itbl) nil)
-                              ((sdh-blank-line-p line 0 (len line)) nil)
+                              ((sdt/sdh-blank-line-p line 0 (len line)) nil)
                               (in-html-blk t)
                               ((and (not in-comm) (sdt/sdh-html-type6-open-p line)) t)
                               (t nil)))
@@ -2239,8 +2168,8 @@
                  (let ((nx (byte line (fx+ i 1)))) (or (fx= nx 92) (fx= nx 96) (fx= nx 60))))
             (sdh-rendered-strip-line-loop line (fx+ i 2) n nil (cons (sub line i (fx+ i 2)) acc)))
            ((fx= b 96)
-            (let* ((end-run (sdh-skip-byte-run line i n 96))
-                   (close-bt (sdh-find-closing-backticks line end-run n (fx- end-run i)))
+            (let* ((end-run (sdt/sdh-skip-byte-run line i n 96))
+                   (close-bt (sdt/sdh-find-closing-backticks line end-run n (fx- end-run i)))
                    (nxt (if (fx>= close-bt 0) close-bt end-run)))
               (sdh-rendered-strip-line-loop line nxt n nil (cons (sub line i nxt) acc))))
            ((and (fx= b 60) (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
