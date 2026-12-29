@@ -13,7 +13,6 @@
     emit-pv-spectral-core
     pitch-shift-program)
 
-  (import ml.math_pure :as mp)
   (import common_util :as _cu)
   (import audio_rt.ir :as ir)
   (import audio_rt.nodes_macros :only (ir-builders ix-x f-x v-x i-x m-x stmts onto b-when b-if let-f let-v let-i let-m
@@ -283,12 +282,6 @@
 
   ;; ---- 2. Zero-Phase Peak-Locked STFT Phase-Vocoder (`NPitchShift`, section 4.2) ----
 
-  ;; Build periodic Hann window of length `1024` scaled by `gain`.
-  (def- pv-hann-vals ((i i64) (gain f64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= i 1024) (reverse acc)
-      (let ((w (f64* gain (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.2831853071795864769 (f64 i)) 1024.0)))))))
-        (pv-hann-vals (fx+ i 1) gain (cons (ev/VF (fe/f32-round w)) acc)))))
-
   ;; Bin spacing `two_pi_f32 / 1024.0` in f32.
   (def- pv-bin-step () -> f64 (fe/f32-div (fe/f32-of-bits (TWO-PI-F32-BITS)) 1024.0))
 
@@ -310,7 +303,7 @@
     (append
       (nfft/fft-compact-const-inits "pv" 1024)
       (list
-        (sc/make-constinit "pv_win" (pv-hann-vals 0 1.0 nil))
+        (sc/make-constinit "pv_win" (nfft/hann-values 1024 nil))
         (sc/make-constinit "pv_nom_adv" (pv-nom-adv-vals))
         (sc/make-constinit "pv_ramp" (list (ev/VF 0.0) (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0))))))
 

@@ -32,9 +32,6 @@
 
   (ir-builders)
 
-  ;; 2 * pi in f64.
-  (def- two-pi () -> f64 6.283185307179586476925286766559)
-
   ;; Smallest power of two >= n (at least p), rejecting n > 2^59 so shift cannot wrap 61-bit fixnums.
   (def- next-pow2 ((n i64) (p i64)) -> i64
     (cond
@@ -42,14 +39,6 @@
       ((fx>= p n) p)
       ((fx= p 1) (fxshl 1 (fx- 64 (i64-clz (fx- n 1)))))
       (t (next-pow2 n (fx* p 2)))))
-
-  ;; Build periodic Hann (`sqrt-p = nil`) or periodic sqrt-Hann (`sqrt-p = t`) window of length `n`.
-  (def- hann-vals ((i i64) (n i64) (sqrt-p bool) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= i n)
-      (reverse acc)
-      (let* ((w0 (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* (two-pi) (f64 i)) (f64 n))))))
-             (w (if sqrt-p (f64sqrt (if (f64< w0 0.0) 0.0 w0)) w0)))
-        (hann-vals (fx+ i 1) n sqrt-p (cons (ev/VF (fe/f32-round w)) acc)))))
 
   ;; ---- 1. STFT 50% overlap-add framing (`N` in {64..4096}, `hop = N/2`, latency = `N`) ----
 
@@ -67,7 +56,7 @@
                                    (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "stft"))
                              (fc/make-regions (ir/EF32) 16 (ir/KScratch) "stft"
                                               (list (cons "re" n) (cons "im" n) (cons "sp_re" n) (cons "sp_im" n))))))
-             (consts (append (nfft/fft-const-inits pfx n) (list (sc/make-constinit "win" (hann-vals 0 n t nil)))))
+             (consts (append (nfft/fft-const-inits pfx n) (list (sc/make-constinit "win" (nfft/hann-values n t)))))
              (blk-body (stmts
                          ;; Shift second half of `frame_in` down to first half, load new `hop` samples into second half.
                          (for "i" hop
@@ -304,26 +293,24 @@
              (bw (fx+ (fx- (cdr sp) (car sp)) 1)))
         (mel-max-bw data (fx+ m 1) n-mels n-bins (if (fx> bw best) bw best)))))
 
-  ;; Build `(start-bins-vals . banded-weights-vals)` for `n-mels` rows with fixed bandwidth `bw`.
-  (def- mel-pack-rows ((data f64-vec) (m i64) (n-mels i64) (n-bins i64) (bw i64)
-                       (sacc (list ev/Val)) (wacc (list ev/Val))) -> (pair (list ev/Val) (list ev/Val))
-    (if (fx>= m n-mels)
-      (cons (reverse sacc) (reverse wacc))
+  ;; Prepend `(start-bins-vals . banded-weights-vals)` of rows `0 .. m` with fixed bandwidth `bw` to `(sacc . wacc)`.
+  (def- mel-pack-rows ((data f64-vec) (m i64) (n-bins i64) (bw i64) (sacc (list ev/Val)) (wacc (list ev/Val)))
+      -> (pair (list ev/Val) (list ev/Val))
+    (if (fx< m 0)
+      (cons sacc wacc)
       (let* ((row-off (fx* m n-bins))
-             (sp (mel-row-span data row-off 0 n-bins -1 -1))
-             (b0 (car sp))
-             (b0-cl (if (fx> (fx+ b0 bw) n-bins) (if (fx> (fx- n-bins bw) 0) (fx- n-bins bw) 0) b0))
-             (wacc1 (mel-pack-one data row-off b0-cl 0 bw n-bins wacc)))
-        (mel-pack-rows data (fx+ m 1) n-mels n-bins bw (cons (ev/VI b0-cl) sacc) wacc1))))
+             (b0 (car (mel-row-span data row-off 0 n-bins -1 -1)))
+             (b0-cl (if (fx> (fx+ b0 bw) n-bins) (if (fx> (fx- n-bins bw) 0) (fx- n-bins bw) 0) b0)))
+        (mel-pack-rows data (fx- m 1) n-bins bw (cons (ev/VI b0-cl) sacc)
+                       (mel-pack-one data row-off b0-cl (fx- bw 1) n-bins wacc)))))
 
-  ;; Append `bw` weight entries starting at bin `b0` onto `wacc`.
-  (def- mel-pack-one ((data f64-vec) (row-off i64) (b0 i64) (k i64) (bw i64) (n-bins i64)
-                      (wacc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= k bw)
+  ;; Prepend the weights of bins `b0 .. b0 + k` to `wacc`.
+  (def- mel-pack-one ((data f64-vec) (row-off i64) (b0 i64) (k i64) (n-bins i64) (wacc (list ev/Val))) -> (list ev/Val)
+    (if (fx< k 0)
       wacc
       (let* ((bk (fx+ b0 k))
              (w (if (fx< bk n-bins) (f64-vec-ref data (fx+ row-off bk)) 0.0)))
-        (mel-pack-one data row-off b0 (fx+ k 1) bw n-bins (cons (ev/VF (fe/f32-round w)) wacc)))))
+        (mel-pack-one data row-off b0 (fx- k 1) n-bins (cons (ev/VF (fe/f32-round w)) wacc)))))
 
   ;; Pure IEEE-754 natural log `ln(max(x, 1e-10))` (`f32`, mantissa reduced to `[sqrt(0.5), sqrt(2)]` so `|f| <= 0.1716` and `f^9 / 9 < 1.5e-8`, < 1 ULP across the full positive domain including near 1.0) -> `"ln_y"`.
   (def- ln-f32 ((after (list ir/Stmt)) (fused bool) (x-e ir/Expr)) -> (list ir/Stmt)
@@ -355,7 +342,7 @@
                            ((res/Ok f) f)
                            ((res/Err m) (error (cat "audio_rt.nodes_spectral: " m)))))
                 (fb-data (dsx/dspframes-data fb)) (bw (mel-max-bw fb-data 0 n-mels n-bins 1))
-                (packed (mel-pack-rows fb-data 0 n-mels n-bins bw nil nil))
+                (packed (mel-pack-rows fb-data (fx- n-mels 1) n-bins bw nil nil))
                 (pfx (cat "lm" (str n-fft))) (shift-len (fx- n-fft hop)) (mel-cap (next-pow2 n-mels 1))
                 (regs (append (nfft/fft-const-regions pfx n-fft)
                               (list (ir/make-region "win" (ir/EF32) n-fft 16 (ir/KConst) "")
@@ -368,7 +355,7 @@
                                     (ir/make-region "im" (ir/EF32) n-fft 16 (ir/KScratch) "logmel")
                                     (ir/make-region "pwr" (ir/EF32) n-bins 16 (ir/KScratch) "logmel"))))
                 (consts (append (nfft/fft-const-inits pfx n-fft)
-                                (list (sc/make-constinit "win" (hann-vals 0 n-fft nil nil))
+                                (list (sc/make-constinit "win" (nfft/hann-values n-fft nil))
                                       (sc/make-constinit "mel_b0" (car packed))
                                       (sc/make-constinit "mel_w" (cdr packed)))))
                 (blk-body (stmts
