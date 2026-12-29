@@ -1,7 +1,7 @@
 ;;; tests/touch/c11/test_native_codegen_oracle.aln -- Multi-engine oracle for
 ;;; AlienTouch native Swift 6 + Kotlin codegen semantic parity (ATOB v2).
-;;; Compiled via build/alien --out-obj and linked with ../touch_test_abi.c,
-;;; ext/touch/core/am_*.c and, in an AOT build (-DAM_ORACLE_MODE_AOT), the
+;;; Compiled via build/alien --out-obj and linked with the shared test ABI objects,
+;;; ext/touch/core/am_*.c and, in an AOT build (oracle-aot), the
 ;;; generated app module. Bytecode mode is the build without that module.
 ;;;
 ;;; Engine-owned memory is never read with an Alien load, which a sanitizer
@@ -131,7 +131,7 @@
 (def- buf-free ((b int)) -> i64 !ffi (fc/xfree (ffi-read-ptr b 0)) (fc/xfree b))
 
 ;; The header constants the parity test compares with lib/touch/aot_native_common.aln.
-;; touch_test_abi.c asserts each row against the headers this program was linked with.
+;; The shared test ABI asserts each row against the headers this program was linked with.
 (def- print-constants () -> i64 !io
   (print (cat "AM_EFFECT_BUF_BYTES=" (str (abi-const "AM_EFFECT_BUF_BYTES"))))
   (print (cat "AM_TREE_SNAPSHOT_BYTES=" (str (abi-const "AM_TREE_SNAPSHOT_BYTES"))))

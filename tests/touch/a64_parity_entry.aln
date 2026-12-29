@@ -6,9 +6,8 @@
 ;;; script encodes the eight instructions that need the initial stack and writes them as an
 ;;; ELF64 relocatable object, the way the other freestanding AArch64 entries in the tree do.
 ;;;
-;;; The ABI rows the drivers use are checked by c11/touch_abi_check.aln, whose freestanding
-;;; mode compiles touch_test_abi.c with the freestanding defines and flags. Both AArch64
-;;; suites run that check before they link or run their binary, so no ABI claim lives here.
+;;; c11/touch_abi_check.aln checks the live ABI declarations with the freestanding defines
+;;; and flags. Both AArch64 suites run that check before linking or running their binary.
 ;;; This script never dumps or parses the headers, and it holds no C text in its strings.
 ;;; Usage: build/alien-run tests/touch/a64_parity_entry.aln OUT.o
 

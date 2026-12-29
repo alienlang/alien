@@ -13,6 +13,7 @@
 
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
+(import abi_objs :as abi)
 (import touch_aot_probe :as tp)
 (import touch.dev_server :as ds)
 (import touch.proto_ids :as p)
@@ -245,7 +246,7 @@
 
 ;; Compile the aggregated harness linking all AOT C modules and the core
 ;; C11 kernels with host -O2 -Wall -Wextra -Werror; returns 0 on success.
-(def- compile-harness ((cc str) (dir str) (bin str) (release bool)) -> i64 (!exec !io)
+(def- compile-harness ((cc str) (dir str) (bin str) (release bool)) -> i64 (!exec !io !fs !fs-ro)
   (let* ((rel-flag (if release (list "-DALIEN_TOUCH_RELEASE") nil))
          ;; Both modes must exercise the metered traps and the mangler-collision regression.
          (trap-cs (list (cat dir "/app_inftail.c") (cat dir "/app_fib.c")
@@ -273,15 +274,15 @@
                 obj core-o aot-o rl-o lay-o rec-o delta-o codec-o rt-o runtime-o vm-o (not release) t))
          (leaf-os (if release (list core-o aot-o lay-o rec-o codec-o rt-o runtime-o vm-o)
                     (append (list core-o aot-o rl-o lay-o rec-o delta-o codec-o rt-o runtime-o vm-o) (tp/reload-host-objs delta-o))))
-         (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                             (cat "-DAM_TEST_VTABLES=V(counter) V(pulse) V(spacer) V(edge) V(inftail) V(fib) V(stack) V(trap_abs) "
-                                  "V(trap_clamp) V(shadow) V(r15scope)")
-                             "-Iext/touch/core"
-                             obj "tests/touch/touch_test_abi.c")
-                       (append aot-cs-full
-                               (append rel-flag
-                                       (append (tp/core-srcs)
-                                               (append leaf-os (list "-o" bin))))))))
+         (modes (list "vtables" "vtable:counter" "vtable:pulse" "vtable:spacer" "vtable:edge" "vtable:inftail" "vtable:fib"
+                        "vtable:stack" "vtable:trap_abs" "vtable:trap_clamp" "vtable:shadow" "vtable:r15scope"))
+         (bridge (abi/objects (if release (cons "release" modes) modes) (abi/host-target) dir))
+         (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" obj)
+                       (append bridge
+                               (append aot-cs-full
+                                       (append rel-flag
+                                               (append (tp/core-srcs)
+                                                       (append leaf-os (list "-o" bin)))))))))
     (if (= rc0 0) (tp/shell argv) rc0)))
 
 ;; Run the compiled harness and assert it prints HARNESS_ALL_PASS on stdout.

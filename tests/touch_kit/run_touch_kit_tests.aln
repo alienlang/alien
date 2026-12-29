@@ -62,7 +62,7 @@
             (let* ((env (list (cons "TMPDIR" sdir)))
                    (opts (if (and (s/ends-with path "_lean_mutants_test.aln") (equal (sh/getenv "JOBS") "1"))
                            (list "--jobs" "1") nil))
-                   (cmd (append (list "build/alien-run" "--lib-dir" "lib" path) opts))
+                   (cmd (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" path) opts))
                    (job (vec path cmd env nil (suite-timeout path))))
               (build-aln-jobs (cdr suites) tmp (fx+ idx 1) (cons job acc) fails))))))))
 

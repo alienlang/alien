@@ -51,7 +51,7 @@
                                 (if (equal (at x 1) "")
                                   (append cc (list "-std=c11" (cat "-I" (sh/path-join src "ext/touch/core")) "-c"
                                                    (sh/path-join src (at x 0)) "-o" (funcall obj-of x)))
-                                  ;; tagged_sha256.als names the codec leaf by its signature symbol. Wasm32 has none.
+                                  ;; Wasm32 has no native leaf signature symbols.
                                   (let ((cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" target (at x 1) "--verify-ir"
                                                            "--file" (sh/path-join src (at x 0)) "--out-obj" (funcall obj-of x))
                                                      (if (equal target "wasm32-none") nil (list "--emit-leaf-sigs")))))

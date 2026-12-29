@@ -11,11 +11,11 @@
   (extern-c p-ns-now "am_t_posix_ns_now" () -> i64)
   (extern-c p-dial-rcvbuf "am_t_posix_dial" ((port u32) (n i32)) -> i32)
   (extern-c p-close "close" ((fd i32)) -> i32)
-  (extern-c p-errno "am_t_errno" () -> i32)
-  (extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+  (extern-c p-errno "am_t_posix_errno" () -> i32)
+  (extern-c p-ignore-sigpipe "am_t_posix_ignore_sigpipe" () -> i32)
   (extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
-  (extern-c c-read "read" ((fd i32) (b c-ptr) (n u64)) -> i64)
-  (extern-c c-write "write" ((fd i32) (b c-ptr) (n u64)) -> i64)
+  (extern-c c-read "am_t_posix_read" ((fd i32) (b c-ptr) (n u64)) -> i64)
+  (extern-c c-write "am_t_posix_write" ((fd i32) (b c-ptr) (n u64)) -> i64)
   (extern-c c-getentropy "getentropy" ((p c-ptr) (n u64)) -> i32)
   (extern-c c-strlen "strlen" ((p c-ptr)) -> i64)
   (extern-c c-time "time" ((out c-ptr)) -> i64)
@@ -37,13 +37,13 @@
     (>= (string-find hay needle 0) 0))
 
   ;; Libc calls of the harness. EINTR (4), WNOHANG (1), POLLIN (1), SIGPIPE (13), SIGKILL (9), SIGTERM (15) and SIG_IGN (1) have
-  ;; the same values on Linux and macOS. What differs between them stays in touch_test_abi.c.
+  ;; the same values on Linux and macOS. Platform-dependent socket values stay in abi_s/posix_*.als.
 
   ;; Dial with the platform's default receive buffer.
   (def p-dial ((port i64)) -> i64 !ffi (p-dial-rcvbuf port 0))
 
   ;; Leave a write to a closed pipe or socket to its return value.
-  (def p-ign-sigpipe () -> i64 !ffi (progn (c-signal 13 1) 0))
+  (def p-ign-sigpipe () -> i64 !ffi (p-ignore-sigpipe))
 
   (def p-sleep-ms ((ms i64)) -> i64 !ffi (progn (c-poll 0 0 ms) 0))
 
@@ -60,10 +60,10 @@
 
   ;; read(2) and write(2), started again when a signal interrupts them.
   (def p-read ((fd i64) (b int) (n i64)) -> i64 !ffi
-    (let ((g (c-read fd b n))) (if (and (fx< g 0) (fx= (p-errno) 4)) (p-read fd b n) g)))
+    (c-read fd b n))
 
   (def p-write ((fd i64) (b int) (n i64)) -> i64 !ffi
-    (let ((g (c-write fd b n))) (if (and (fx< g 0) (fx= (p-errno) 4)) (p-write fd b n) g)))
+    (c-write fd b n))
 
   ;; Point av[i..argc) at the NUL-terminated strings from p on, and av[argc] at nothing.
   (def- fill-argv ((av int) (p int) (i i64) (argc i64)) -> i64 !ffi

@@ -4,6 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (import ios_leaf_s_common :only (host-variant host-objs))
+  (import abi_objs :as abi)
   (import uikit_fix_b.mock_mutants :only (mutant-run-raw mutant-killed-p))
   (export gesture-wire-check)
 
@@ -53,10 +54,10 @@
            (inc (list (cat "-I" ios) (cat "-I" (sh/path-join root "ext/touch/core"))))
            (core (sh/path-join wd "gesture_wire_core.o"))
            (text (read-file (sh/path-join ios "am_ios_host.als")))
-           (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-r" "-nostdlib" "-DAM_TEST_WITH_IOS"
-                                         "-ffunction-sections" "-fdata-sections"
-                                         (sh/path-join root "tests/touch/touch_test_abi.c"))
-                                   inc srcs (list "-o" core)) ""))
+           (abi-objs (abi/objects (list "ios") (abi/host-target) wd))
+           (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-r" "-nostdlib"
+                                         "-ffunction-sections" "-fdata-sections")
+                                   inc srcs abi-objs (list "-o" core)) ""))
            (strip (if (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin")
                     "-Wl,-dead_strip" "-Wl,--gc-sections"))
            (objs (append (list strip core) (cdr (host-objs root wd t)) leaves))

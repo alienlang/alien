@@ -2,6 +2,7 @@
 
 (module wave2a_mods.fe_bc
   (import touch.layout_build :as layout-build)
+  (import abi_objs :as abi)
   (import touch.fe :as fe)
   (import touch.fe_emit :as fem)
   (import wave2a_mods.support)
@@ -15,7 +16,7 @@
                                            "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj)) ""))
 
   ;; Compile the Pure-Alien VM driver and Typed Alien-S leaves, then run.
-  (def- run-vm-driver ((dir str)) -> i64 (!io !exec)
+  (def- run-vm-driver ((dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((drv-o (cat dir "/wave2a_vm_driver.o"))
            (bin-path (cat dir "/verify_bc"))
            (core-o (cat dir "/am_core_leaf_s.o"))
@@ -32,6 +33,7 @@
            (tgt (cond ((>= (string-find os "Darwin" 0) 0) "aarch64-apple-darwin")
                       ((or (>= (string-find m "aarch64" 0) 0) (>= (string-find m "arm64" 0) 0)) "aarch64-linux")
                       (t "x86-64-linux")))
+           (bridge (abi/objects nil tgt dir))
            (drv-res (sys-exec (list "build/alien" "--target" tgt "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
                                     "--strict-types" "--caps" "ffi,io" "-O2"
                                     "--file" "tests/touch/unit/wave2a_vm_driver.aln" "--out-obj" drv-o) ""))
@@ -66,11 +68,11 @@
                            (= (car tf-res) 0) (= (car hf-res) 0) (= (car uf-res) 0))))
            (f3 (check "vm-driver-leaf-compile" (and (= (car vf-res) 0) (= (car rt-res) 0))))
            (cc-res (if (= (+ f1 f2 f3) 0)
-                     (sys-exec (list (find-cc) "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
-                                     drv-o "tests/touch/touch_test_abi.c"
-                                     "ext/touch/core/am_runtime.c"
+                     (sys-exec (append (list (find-cc) "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
+                                     drv-o)
+                                     (append bridge (list "ext/touch/core/am_runtime.c"
                                      core-o aot-o rl-o lay-o rec-o delta-o host-o auth-o codec-o rt-o runtime-o vm-o
-                                     "-lm" "-lpthread" "-o" bin-path) "")
+                                     "-lm" "-lpthread" "-o" bin-path))) "")
                      (list 1 "" "skip")))
            (f4 (check "vm-driver-link" (= (car cc-res) 0)))
            (run-res (if (= (car cc-res) 0) (sys-exec (list bin-path dir) "") (list 1 "" "skip")))

@@ -4,6 +4,7 @@
 
 (module parity.engines
   (import touch.layout_build :as layout-build)
+  (import abi_objs :as abi)
   (import touch.aot_native_common :as nc)
   (import touch.aot_c11 :as c11)
   (import touch.aot_arm64 :as arm64)
@@ -154,8 +155,9 @@
                   (append cc-base (list "-c" src "-o" out)))))
         (core-c-compile-jobs dir tag cc-base (cdr srcs) (fx+ idx 1) (cons j jobs) (cons out outs)))))
 
-  ;; Compile all 17 shared host oracle objects in one parallel pool, link oracle_ambc, and return (oracle_ambc . host-aot-objs).
-  (def build-host-oracles ((dir str)) -> (pair str (list str)) (!io !fs-ro !exec !actors !try)
+  ;; Compile shared host objects once, link oracle_ambc, and return (oracle_ambc . host-aot-objs).
+  ;; The test ABI gives the host target, so a Darwin host links Mach-O objects.
+  (def build-host-oracles ((dir str)) -> (pair str (list str)) (!io !fs !fs-ro !exec !actors !try)
     (let* ((tgt (core-host-target))
            (leaves (leaf-compile-jobs dir tgt (leaf-obj-specs) nil nil))
            (oracle-o (cat dir "/native_codegen_oracle_" tgt ".o"))
@@ -163,22 +165,19 @@
                        (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
                              "--file" "tests/touch/c11/test_native_codegen_oracle.aln" "--out-obj" oracle-o)))
            (cc-strict (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"))
-           (abi-ambc-o (cat dir "/touch_test_abi_ambc_" tgt ".o"))
-           (abi-aot-o (cat dir "/touch_test_abi_aot_" tgt ".o"))
-           (abi-ambc-j (sub-job "compile touch_test_abi AMBC"
-                         (append cc-strict (list "-DAM_ORACLE_MODE_AMBC" "-c" "tests/touch/touch_test_abi.c" "-o" abi-ambc-o))))
-           (abi-aot-j (sub-job "compile touch_test_abi AOT"
-                        (append cc-strict (list "-DAM_ORACLE_MODE_AOT" "-c" "tests/touch/touch_test_abi.c" "-o" abi-aot-o))))
+           (ambc (abi/objects (list "oracle-ambc") tgt dir))
+           (aot (abi/objects (list "oracle-aot") tgt dir))
            (core-cs (core-c-compile-jobs dir tgt cc-strict (oracle-core-srcs) 0 nil nil))
-           (_ (run-pool-ok (cons abi-ambc-j (cons abi-aot-j (cons oracle-j (append (car core-cs) (car leaves)))))))
+           (_ (run-pool-ok (cons oracle-j (append (car core-cs) (car leaves)))))
            (oracle-ambc (cat dir "/oracle_ambc"))
            (common-tail (append (cdr core-cs) (cdr leaves)))
-           (_ (run-ok (append (list "cc" "-O2" oracle-o abi-ambc-o) (append common-tail (list "-pthread" "-o" oracle-ambc)))
+           (_ (run-ok (append (list "cc" "-O2" oracle-o) (append ambc (append common-tail (list "-pthread" "-o" oracle-ambc))))
                       "compile AMBC oracle")))
-      (cons oracle-ambc (cons oracle-o (cons abi-aot-o common-tail)))))
+      (cons oracle-ambc (cons oracle-o (append aot common-tail)))))
 
-  ;; Compile all 16 shared aarch64-linux oracle objects in one parallel pool when ARM64 AOT parity is active.
-  (def build-arm64-aot-objs ((dir str) (acc str)) -> (list str) (!io !fs-ro !exec !actors !try)
+  ;; Compile the shared aarch64-linux objects when ARM64 AOT parity is active.
+  ;; The engine C files keep the flags they had; only the bridge moves to the helper.
+  (def build-arm64-aot-objs ((dir str) (acc str)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((tgt "aarch64-linux")
            (leaves (leaf-compile-jobs dir tgt (leaf-obj-specs) nil nil))
            (oracle-o (cat dir "/native_codegen_oracle_" tgt ".o"))
@@ -186,12 +185,10 @@
                        (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
                              "--file" "tests/touch/c11/test_native_codegen_oracle.aln" "--out-obj" oracle-o)))
            (cc-base (list acc "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"))
-           (abi-o (cat dir "/touch_test_abi_aot_" tgt ".o"))
-           (abi-j (sub-job "compile touch_test_abi ARM64"
-                    (append cc-base (list "-c" "tests/touch/touch_test_abi.c" "-o" abi-o))))
+           (bridge (abi/objects (list "oracle-aot") tgt dir))
            (core-cs (core-c-compile-jobs dir tgt cc-base (oracle-core-srcs) 0 nil nil)))
-      (run-pool-ok (cons abi-j (cons oracle-j (append (car core-cs) (car leaves)))))
-      (cons oracle-o (cons abi-o (append (cdr core-cs) (cdr leaves))))))
+      (run-pool-ok (cons oracle-j (append (car core-cs) (car leaves))))
+      (cons oracle-o (append bridge (cdr core-cs) (cdr leaves)))))
 
   ;; Emit AMBC, C11, Swift, Kotlin, and optional ARM64 sources/objects into <work-dir>/<label>, capturing any emit error.
   (def- prepare-one-app ((ctx ParityCtx) (label str) (app-name str) (src str) (script str)

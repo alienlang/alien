@@ -105,6 +105,7 @@
                     (vec "am_core_aot_leaf_s" "lib/touch/am_core_aot_leaf_s.aln" (list "-O2"))
                     (vec "am_anim_abi" "ext/touch/core/am_anim_abi.als" (list "--allow-fp-simd" "-O2"))
                     (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" (list "-Os"))
+                    (vec "am_native_service" "ext/touch/core/am_native_service.als" (list "-O2"))
                     (vec "am_ambp_stream" "ext/touch/core/am_ambp_stream.als" (list "-Os"))
                     (vec "am_rt_leaf_s" "ext/touch/core/am_rt_leaf_s.als" (list "-Os"))
                     (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.als" (list "-O2"))

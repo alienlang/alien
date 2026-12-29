@@ -3,6 +3,7 @@
 
 (module helpers.vm_value_checks
   (import sh :as sh)
+  (import abi_objs :as abi)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import helpers.vm_support :only (ok skip fail first-failing))
@@ -94,12 +95,9 @@
 
   ;; The same cases with the last am_vm.c: its core and headers from Git, and nothing else changed.
   (def- run-old ((root str) (old str) (wd str) (cc str) (htgt str) (drv str)) -> (tuple i64 str) (!io !exec !fs !fs-ro)
-    (let* ((abi (sh/path-join wd "values_old_abi.o"))
-           (bad (first-failing (list (list cc "-std=c11" "-O2" (cat "-I" (sh/path-join old "ext/touch/core")) "-c"
-                                           (sh/path-join root "tests/touch/touch_test_abi.c") "-o" abi))))
-           (objs (if (null bad) (build-core root old (sh/path-join wd "values_old") (list cc "-O2") htgt) nil)))
-      (if (null objs) (vec -1 (if (null bad) "no core" (at bad 1)))
-        (run-values wd cc (list "-O2") (cons drv (cons abi objs)) (sh/path-join wd "values_old_bin")))))
+    (let ((objs (build-core root old (sh/path-join wd "values_old") (list cc "-O2") htgt)))
+      (if (null objs) (vec -1 "no historical core")
+        (run-values wd cc (list "-O2") (append (list drv) (abi/objects nil htgt wd) objs) (sh/path-join wd "values_old_bin")))))
 
   ;; Every run and mutant; returns the skip count or -1. `sanitizer` is what san_probe found. build-core returns the
   ;; objects of am_runtime.c, then the VM leaf, the runtime leaf and the others.
@@ -108,15 +106,14 @@
     (let* ((all (build-core root root (sh/path-join wd "values_new") (list cc "-O2") htgt))
            (leaves (if (null all) nil (cdr all))) (has-san (eq (car sanitizer) 'ok)) (san-cc (if has-san (cdr sanitizer) cc))
            (san (append (list "-O1" "-g") (sp/sanitizer-flags 'asan-ubsan)))
-           (drv (sh/path-join wd "values.o")) (abi (sh/path-join wd "values_abi.o"))
+           (drv (sh/path-join wd "values.o")) (bridge (abi/objects nil htgt wd))
            (core (sh/path-join root "ext/touch/core")) (rt (sh/path-join core "am_runtime.c"))
            (cflags (list "-std=c11" (cat "-I" core)))
            (bad (first-failing
                   (list (list (sh/path-join root "build/alien") "--target" htgt "--lib-dir" (sh/path-join root "lib")
                               "--lib-dir" (sh/path-join root "tests/touch/c11") "--strict-types" "--caps" "ffi,io" "-O2"
-                              "--file" (sh/path-join root "tests/touch/leaf_s/helpers/vm_value_cases.aln") "--out-obj" drv)
-                        (cons cc (append cflags (list "-O2" "-c" (sh/path-join root "tests/touch/touch_test_abi.c") "-o" abi))))))
-           (base (list drv abi)) (plain (if (null all) base (cons (car all) base)))
+                              "--file" (sh/path-join root "tests/touch/leaf_s/helpers/vm_value_cases.aln") "--out-obj" drv))))
+           (base (cons drv bridge)) (plain (if (null all) base (cons (car all) base)))
            (r1 (if (null bad) (run-values wd cc (list "-O2") (append plain leaves) (sh/path-join wd "values")) (vec -1 (at bad 1))))
            (r2 (if (and (= (at r1 0) 0) has-san)
                  (run-values wd san-cc (append san cflags) (cons rt (append base leaves)) (sh/path-join wd "values_san")) r1))

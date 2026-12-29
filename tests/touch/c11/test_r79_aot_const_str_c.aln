@@ -1,6 +1,6 @@
 ;;; tests/touch/c11/test_r79_aot_const_str_c.aln -- Pure-Alien BugSwarm R79 AOT string-literal interning parity probe.
-;;; Compiled via build/alien --obj and linked with generated r79_str_loop.c + touch_test_abi.c
-;;; (-DAM_TEST_VTABLES=...) + ext/touch/core/am_*.c.
+;;; Compiled via build/alien --obj and linked with generated r79_str_loop.c + the shared test ABI objects
+;;; (vtables vtable:r79_str_loop) + ext/touch/core/am_*.c.
 
 (import touch_ffi_core :as fc)
 (import touch_vnode_helper :as vh)

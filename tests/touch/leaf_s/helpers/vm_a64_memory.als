@@ -1,5 +1,5 @@
-;;; What vm_value_cases.aln and the C core need from a C library and from touch_test_abi.c besides a64_process.als and
-;;; tagged_sha256.als, for the AArch64 program of vm_tagged_checks.aln, which links no libc.
+;;; The libc and test ABI stand-ins for the AArch64 program in vm_tagged_checks.aln.
+;;; This program links without libc and gets SHA-256 from the shared codec adapter.
 
 (static-i64 slots 0)
 (extern-object slab-compact "AM_SLAB_COMPACT" u8 :linker)

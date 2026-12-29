@@ -5,6 +5,7 @@
 
 (module helpers.vm_tagged_checks
   (import sh :as sh)
+  (import abi_objs :as abi)
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import helpers.vm_support :only (ok skip fail tier-dir first-failing))
@@ -42,7 +43,7 @@
           (if (equal bad "") (ok "AArch64 constructors and sorted insertion never test the sign of an address") (fail bad))))))
 
   ;; Build the driver and what stands in for a C library: their objects, or nil after a report.
-  (def- program ((root str) (dir str)) -> (list str) (!io !exec)
+  (def- program ((root str) (dir str)) -> (list str) (!io !exec !fs-ro)
     (let* ((alien (sh/path-join root "build/alien")) (drv (sh/path-join dir "driver.o"))
            (leaf (lambda ((src str) (obj str) (flags (list str))) -> (list str)
                    (append (list alien "--alien-s" "--hidden" "--target" "aarch64-linux" "--file" (sh/path-join root (cat "tests/touch/" src))
@@ -53,9 +54,9 @@
                               (sh/path-join root "tests/touch/leaf_s/helpers/vm_value_cases.aln") "--out-obj" drv)
                         (funcall leaf "leaf_s/pure_drivers/native/a64_process.als" "process.o" (list "--allow-syscall" "--verify-ir"))
                         (funcall leaf "leaf_s/helpers/vm_a64_memory.als" "memory.o"
-                                 (list "--allow-syscall" "--allow-static-mut" "--allow-extern-object" "AM_SLAB_COMPACT:1:1:linker" "--verify-ir"))
-                        (funcall leaf "c11/tagged_heap/tagged_sha256.als" "sha256.o" nil)))))
-      (if (null bad) (cons drv (map-list (lambda ((n str)) -> str (sh/path-join dir n)) (list "process.o" "memory.o" "sha256.o")))
+                                 (list "--allow-syscall" "--allow-static-mut" "--allow-extern-object" "AM_SLAB_COMPACT:1:1:linker" "--verify-ir"))))))
+      (if (null bad)
+        (append (list drv (sh/path-join dir "process.o") (sh/path-join dir "memory.o")) (abi/sha256-objects "aarch64-linux" dir))
         (progn (fail (cat "tagged driver:\n" (at bad 1))) nil))))
 
   ;; Link the program with a core and run it under qemu: "" when every digest agrees, else what went wrong.
