@@ -190,6 +190,7 @@
                       ((equal name "a64_smoke_state.als") (list "--allow-static-mut"))
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
                       ((equal name "adsp_aaudio_core_leaf_s.als") (aa-core-leaf-flags))
+                      ((equal name "adsp_aaudio_host_leaf_s.als") (list "--allow-extern-c"))
                       ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
                       ((equal name "adsp_coreaudio_host_leaf_s.als") (list "--allow-extern-c" "--allow-fp-simd"))
                       ((equal name "adsp_native_core_leaf_s.als") (list "--allow-fp-simd"))
@@ -252,7 +253,7 @@
     (total (list (emit-leaves root dir "aarch64-linux-android" (list "--android-api" "29") "android"
                               (append (gate-leaves)
                                       (list (smoke-leaf) (smoke-state) "ext/audio_rt/native/adsp_interpose_s.aln" (aaudio-core-leaf)
-                                            "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln")))
+                                            "ext/audio_rt/android/adsp_aaudio_host_leaf_s.als")))
                  (apple "aarch64-apple-darwin" "14.0" "macos")
                  (apple "aarch64-apple-ios" "17.0" "ios")
                  (apple "aarch64-apple-ios-sim" "17.0" "iossim")
@@ -577,11 +578,6 @@
         "adsp_s_ip_init_is_ready" "adsp_s_ip_depth_step" "adsp_s_ip_should_trap"
         "adsp_s_ip_open_needs_mode" "adsp_s_ip_fmt_violation"))
 
-;; Expected hidden policy ABI for the Android AAudio SDK adapter.
-(def- aaudio-host-leaf-expected-syms () -> (list str)
-  (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok" "adsp_s_aa_host_buffer_request"
-        "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))
-
 ;; Expected 14 hidden Typed Alien-S leaves in `tests/audio_rt/compiler/a64_smoke_s.aln`.
 (def- smoke-leaf-expected-syms () -> (list str)
   (list "adsp_s_smoke_fill" "adsp_s_smoke_plan" "adsp_s_smoke_hostile_fpcr" "adsp_s_smoke_hostile_fpsr"
@@ -817,7 +813,6 @@
                                          "-D_POSIX_C_SOURCE=200809L" (entry-flag nil))
                                    (audio-includes root dir) (gate-inputs root dir "android")
                                    (list (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
-                                         (sh/path-join root "ext/audio_rt/android/adsp_aaudio_host.c")
                                          (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o")
                                          (sh/path-join dir "adsp_aaudio_host_leaf_s_android.o"))
                                    (suffixed dir (kernel-names) "_android.o")
@@ -1367,7 +1362,6 @@
                                   (audit "adsp_shim_leaf_s" (shim-leaf-expected-syms))
                                   (audit "adsp_interpose_s" (interpose-leaf-expected-syms))
                                   (audit "a64_smoke_s" (smoke-leaf-expected-syms))
-                                  (audit "adsp_aaudio_host_leaf_s" (aaudio-host-leaf-expected-syms))
                                   (audit "adsp_native_core_leaf_s" (core-leaf-expected-syms)))))
              (r-ndk (check-android-ndk-link root work re))
              (r-par (refs-parity-selftest (read-file (sh/path-join work "refs_fused.txt"))))

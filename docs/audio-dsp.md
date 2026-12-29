@@ -379,14 +379,31 @@ brackets, so the C compiler only finds them on the include path you give it: a b
 beside the sources. Keep one output directory per build and the parallel case takes care of itself, since two
 builds never write the same header.
 
-For the Android SDK adapter, also build the host policy object and its header. Add the output directory to the
-include path when compiling `adsp_aaudio_host.c` and link the policy object with the adapter and `libaaudio`.
+The Android SDK adapter is one Typed Alien-S object without a C file. It calls the NDK's C functions, so it needs
+`--allow-extern-c`. Link it with the AAudio core and `libaaudio`. The object exports `adsp_aa_android_ops_init` and
+`adsp_aa_android_ops_destroy` with default visibility, as `adsp_aaudio.h` declares them. This adapter supports only
+64-bit Android (AArch64 and x86-64, API 29+); its LP64 operations table is not a 32-bit Android ABI.
 
 ```bash
-build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
-  --file ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln \
-  --out-obj <out>/adsp_aaudio_host_leaf_s.o --emit-header <out>/adsp_aaudio_host_leaf_s.h
+build/alien --alien-s --hidden --allow-extern-c -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
+  --file ext/audio_rt/android/adsp_aaudio_host_leaf_s.als --out-obj <out>/adsp_aaudio_host_leaf_s.o
 ```
+
+The host suite checks both SDK callback signatures independently and rejects a header that widens either callback's
+frame count or error code to 64 bits. It also opens 96,000 Hz and 44,100 Hz streams and accepts opaque builder and
+stream handles with bit 63 set. For a release or CI contract check, require the real NDK instead of an optional skip:
+
+```bash
+# Put the NDK's toolchains/llvm/prebuilt/linux-x86_64/bin on PATH first.
+build/alien-run --lib-dir lib --lib-dir tests/audio_rt \
+  tests/audio_rt/aaudio_host_leaf_s_test.aln --require-ndk
+# Equivalent strict mode, also inherited by the audio_rt runner's child suites:
+ALIEN_REQUIRE_NDK=1 build/alien-run --lib-dir lib --lib-dir tools/scripts \
+  tests/audio_rt/run_audio_rt_tests.aln --filter aaudio --fast
+```
+
+`--require-ndk` or `ALIEN_REQUIRE_NDK=1` fails with exit 1 if `aarch64-linux-android29-clang` is absent. Without
+strict mode, the suite reports that NDK check as `[SKIP]`, never as verified. The fake SDK contract still runs.
 
 Windows is the exception, because its shims still default to C copies of the leaves. A default `_WIN32` build
 compiles no leaf object and needs no generated header. The FIFO, gate, hot-swap rack, CLAP adapter and WASAPI shim each define

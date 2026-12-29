@@ -50,7 +50,7 @@
       (list r-link
         (audit-shim-leaf clang tmp (obj "adsp_shim_leaf_s.o"))
         (check-leaf-bins linked done tmp)
-        (audit-host-policy-vis (obj "adsp_aaudio_host_leaf_s.o") (obj "adsp_aaudio_duplex_leaf_s.o"))
+        (audit-host-policy-vis (obj "adsp_aaudio_duplex_leaf_s.o"))
         (check-shim linked alone "rt_interpose")
         (check-shim linked alone "ubsan_trap")
         (cond ((null vg) (skip "(valgrind): valgrind not found"))
