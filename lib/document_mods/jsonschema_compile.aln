@@ -314,13 +314,16 @@
   ;; Worklist item for iterative DFS subschema compilation so deep schemas up to 512 levels use O(1) call stack.
   (struct CompTask (v jp/JVal) (loc str) (base str) (via str) (depth i64))
 
+  ;; A queued reference target, retaining its id and the value already found for a pointer reference.
+  (struct RefTask (id i64) (loc str) (base str) (v (? jp/JVal)))
+
   ;; Read-only inputs shared across compiler state updates.
   (struct CCfg (docs (vec jp/JVal)) (names (vec str)) (ix Idx) (maxn i64))
 
   ;; Compiler state: shared inputs, node ids and nodes, inline and reference worklists, dialect, format assertion,
   ;; pattern cache, whether any $dynamicRef was compiled, and remaining DFA table bytes (4 MiB at the start).
   (struct CSt (cfg CCfg) (ids (map str i64)) (nodes (map i64 Node)) (sub (list CompTask))
-    (pend (list (pair str str))) (next i64) (draft i64) (fmt bool) (rxc (map str pd/Pat)) (dynref bool) (dfab i64))
+    (pend (list RefTask)) (next i64) (draft i64) (fmt bool) (rxc (map str pd/Pat)) (dynref bool) (dfab i64))
 
   ;; Keyword-compile context: the schema object, its location, base and nesting depth.
   (struct Cx (m (map str jp/JVal)) (loc str) (base str) (depth i64))
@@ -402,9 +405,12 @@
                 (cnode-one s1 (comptask-v t0) (comptask-loc t0) (comptask-base t0) (comptask-via t0) (comptask-depth t0))
             (if (null e) (drain-sub s2) (values s2 e)))))))
 
-  ;; Queues a document root or reference target in front of the inline DFS worklist.
+  ;; Compiles a document root or reference target, then drains its inline children in DFS order.
   (def- cnode ((st CSt) (v jp/JVal) (loc str) (base str) (via str)) -> (values CSt (? str))
-    (drain-sub (cst-with-sub st (cons (make-comptask v loc base via 0) (cst-sub st)))))
+    (bind ((s1 CSt) (e (? str))) (cnode-one st v loc base via 0)
+      (if (or (not (null e)) (null (cst-sub s1)))
+        (values s1 e)
+        (drain-sub s1))))
 
   ;; Vector of a newest-first list, in original order (avoids apply vec allocation for empty or single-item lists).
   (def- rvec ((xs (list Check))) -> (vec Check)
@@ -891,44 +897,47 @@
         (if (not (has (idx-res ix) u))
           (values -1 "" st (cat "unresolvable reference " (clip ref)))
           (let ((tloc (cat (get (idx-res ix) u) frag)))
-            (bind ((_v jp/JVal) (e (? str))) (loc-value st tloc)
+            (bind ((v jp/JVal) (e (? str))) (loc-value st tloc)
               (if (null e)
-                (target st tloc (if (has (idx-bases ix) tloc) (get (idx-bases ix) tloc) u) "")
+                (let ((indexed (get (idx-bases ix) tloc)))
+                  (target st tloc (if (null indexed) u indexed) "" v))
                 (values -1 "" st e)))))
-        (let ((key (cat u "#" frag)))
-          (if (not (has (idx-anch ix) key))
-            (values -1 "" st (cat "unresolvable anchor " (clip ref)))
-            (let ((tloc (get (idx-anch ix) key)))
-              (target st tloc (get (idx-bases ix) tloc) (if (has (idx-dyn ix) key) frag ""))))))))
+        (let ((key (cat u "#" frag)) (anchors (idx-anch ix)))
+          (let ((tloc (get anchors key)))
+            (if (null tloc)
+              (values -1 "" st (cat "unresolvable anchor " (clip ref)))
+              (target st tloc (get (idx-bases ix) tloc) (if (has (idx-dyn ix) key) frag "") nil)))))))
 
   ;; Allocates the target's id and queues it for compilation when it has not been compiled.
-  (def- target ((st CSt) (tloc str) (tbase str) (anchor str)) -> (values i64 str CSt (? str))
+  (def- target ((st CSt) (tloc str) (tbase str) (anchor str) (v (? jp/JVal))) -> (values i64 str CSt (? str))
     (bind ((id i64) (s1 CSt) (e (? str))) (alloc st tloc)
       (values id anchor
-              (if (or (not (null e)) (has (cst-nodes s1) id)) s1 (cst-with-pend s1 (cons (cons tloc tbase) (cst-pend s1))))
+              (if (or (not (null e)) (has (cst-nodes s1) id))
+                s1
+                (cst-with-pend s1 (cons (make-reftask id tloc tbase v) (cst-pend s1))))
               e)))
 
-  ;; Compiles queued reference targets until none remain.
+  ;; Compiles targets in queue order. Pointer targets already have a value; anchor-only targets still need a walk.
   (def- drain ((st CSt)) -> (values CSt (? str))
     (let ((p (cst-pend st)))
       (if (null p)
         (values st nil)
-        (let* ((loc (car (car p)))
-               (s1 (cst-with-pend st (cdr p))))
-          (if (and (has (cst-ids s1) loc) (has (cst-nodes s1) (get (cst-ids s1) loc)))
+        (let* ((task (car p)) (s1 (cst-with-pend st (cdr p))))
+          (if (has (cst-nodes s1) (reftask-id task))
             (drain s1)
-            (bind ((v jp/JVal) (e (? str))) (loc-value s1 loc)
-              (if (not (null e))
-                (values s1 e)
-                (bind ((s2 CSt) (e2 (? str))) (cnode s1 v loc (cdr (car p)) "$ref")
-                  (if (null e2) (drain s2) (values s2 e2))))))))))
+            (let ((loc (reftask-loc task)) (cached (reftask-v task)))
+              (bind ((v jp/JVal) (e (? str))) (if (null cached) (loc-value s1 loc) (values cached nil))
+                (if (not (null e))
+                  (values s1 e)
+                  (bind ((s2 CSt) (e2 (? str))) (cnode s1 v loc (reftask-base task) "$ref")
+                    (if (null e2) (drain s2) (values s2 e2)))))))))))
 
   ;; Queues every $dynamicAnchor location, returning the name-to-id map.
   (def- dyn-ids ((st CSt) (ks (list str)) (acc (map str i64))) -> (values (map str i64) CSt (? str))
     (if (null ks)
       (values acc st nil)
       (let* ((ix (ccfg-ix (cst-cfg st))) (loc (get (idx-dyn ix) (car ks))))
-        (bind ((id i64) (_anchor str) (s1 CSt) (e (? str))) (target st loc (get (idx-bases ix) loc) "")
+        (bind ((id i64) (_anchor str) (s1 CSt) (e (? str))) (target st loc (get (idx-bases ix) loc) "" nil)
           (if (null e) (dyn-ids s1 (cdr ks) (put acc (car ks) id)) (values acc s1 e))))))
 
   ;; ---------------------------------------------------------------------------
@@ -965,20 +974,34 @@
                    (st (make-cst cfg (map) (map) nil nil 0 draft fmt-assert (map) nil 4194304)))
               (compile-root st root base draft)))))))
 
-  ;; Compiles the root document, the reference targets and the dynamic anchors, then freezes the node table.
+  ;; Compiles the root and inline children. Without pending references or dynamic anchors the table is complete.
   (def- compile-root ((st CSt) (root jp/JVal) (base str) (draft i64)) -> (res/Result CSchema str)
     (bind ((s0 CSt) (e0 (? str))) (cnode st root "0#" base "")
-      (bind ((s1 CSt) (e1 (? str))) (if (null e0) (drain s0) (values s0 e0))
-        (bind ((dyn (map str i64)) (s2 CSt) (e2 (? str)))
-              (if (null e1) (dyn-ids s1 (map-keys (idx-dyn (ccfg-ix (cst-cfg s1)))) (map)) (values (map) s1 e1))
-          (bind ((s3 CSt) (e3 (? str))) (if (null e2) (drain s2) (values s2 e2))
-            (if (not (null e3))
-              (res/Err e3)
-              (let* ((rb (get (idx-bases (ccfg-ix (cst-cfg s3))) "0#"))
-                     (nt (cst-next s3))
-                     (ns (cst-nodes s3))
-                     (nv (if (fx<= nt 0) (vec) (fill-nodes ns 1 nt (vec-make nt (get ns 0))))))
-                (res/Ok (make-cschema nv 0 dyn (cst-dynref s3) draft rb)))))))))
+      (if (not (null e0))
+        (res/Err e0)
+        (let ((dyn (idx-dyn (ccfg-ix (cst-cfg s0)))))
+          (if (and (null (cst-pend s0)) (fx= (len dyn) 0))
+            (freeze-schema s0 (map) draft)
+            (compile-pending s0 dyn draft))))))
+
+  ;; Compiles ordinary reference targets before registering and compiling dynamic anchor targets.
+  (def- compile-pending ((st CSt) (anchors (map str str)) (draft i64)) -> (res/Result CSchema str)
+    (bind ((s1 CSt) (e1 (? str))) (drain st)
+      (if (not (null e1))
+        (res/Err e1)
+        (bind ((dyn (map str i64)) (s2 CSt) (e2 (? str))) (dyn-ids s1 (map-keys anchors) (map))
+          (if (not (null e2))
+            (res/Err e2)
+            (bind ((s3 CSt) (e3 (? str))) (drain s2)
+              (if (null e3) (freeze-schema s3 dyn draft) (res/Err e3))))))))
+
+  ;; Freezes the completed node table and retains the indexed base of the root.
+  (def- freeze-schema ((st CSt) (dyn (map str i64)) (draft i64)) -> (res/Result CSchema str)
+    (let* ((rb (get (idx-bases (ccfg-ix (cst-cfg st))) "0#"))
+           (nt (cst-next st))
+           (ns (cst-nodes st))
+           (nv (if (fx<= nt 0) (vec) (fill-nodes ns 1 nt (vec-make nt (get ns 0))))))
+      (res/Ok (make-cschema nv 0 dyn (cst-dynref st) draft rb))))
 
   ;; Fills nodes[i..n) directly into an exact-sized unique vector without apply vec.
   (def- fill-nodes ((nodes (map i64 Node)) (i i64) (n i64) (dst (!vec Node))) -> (vec Node)
