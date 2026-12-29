@@ -1,0 +1,123 @@
+;;; Runner: alien-run
+;;; tests/ml/rt_aln/cuda_awq_gptq_oracle/cuda_awq_gptq_oracle_test.aln
+;;; C-oracle differential parity for the AWQ GPTQ runtime core.
+;;; Rows named C are ground truth from the shipped C logic in ext/ml/rt_cuda_awq_gptq.h
+;;; and ext/ml/rt_common.h. Rows named Alien are deliberate Alien contracts documented in cuda_awq_gptq.aln.
+
+(import cuda_awq_plan :as p)
+(import cuda_awq_math :as m)
+(import cuda_awq_driver :as d)
+
+(def same! ((name str) (got any) (want any)) -> i64
+  (if (equal got want) 1 (error (cat "[FAIL] " name))))
+
+;; One operand with n elements of a dtype, addresses far apart.
+(def operand ((dtype int) (n int) (i int)) -> any
+  (let* ((size (cond ((< dtype 4) 4) ((= dtype 9) 1) (t 2)))
+         (addr (* 70368744177664 (+ i 1)))
+         (rt (d/make-rt nil (d/open-session (d/make-device t t nil 90 132) 7)))
+         (r (d/register-slot rt 1 dtype n (* n size) addr)))
+    (d/find-slot (d/rt-s (d/step-rt r)) 1)))
+
+;; An f32 GEMM of m rows, N 8 and K 128.
+(def gemm-ok? ((mm int)) -> bool
+  (not (null (p/plan-gemm (list (operand 0 (* mm 128) 0) (operand 3 256 1) (operand 0 8 2) (operand 9 8 3) nil nil (operand 0 (* mm 8) 5) nil nil (operand 0 mm 6)) (list 0 0 0 0 0 0 0 0 0 0) mm 8 128 0 1))))
+
+;; A KV write of one row, one query head and one KV head of size 64.
+(def qknorm-ok? ((eps f64)) -> bool
+  (not (null (p/plan-qknorm (list (operand 8 192 0) (operand 8 64 1) (operand 8 64 2) (operand 0 32 3) (operand 0 32 4) (operand 2 1 5) (operand 8 64 6) (operand 9 128 7) (operand 9 128 8) (operand 7 2 9) (operand 7 2 10)) (list 1 1 1 64 2) eps))))
+
+;; The raw string made of byte b followed by s, with space and tab included though the wire cannot deliver them.
+(def- bpre ((b i64) (s str)) -> str
+  (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new (+ 1 (len s))) b) s)))
+
+;; True when v is a genuine NaN, which is never equal to itself. A nil v gives nil, so same! fails with its name.
+(def- nanp ((v any)) -> bool (and (not (null v)) (not (f64= v v))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((a1 (same! "C arg-i32 edges" (list (p/arg-i32 "0") (p/arg-i32 "-1") (p/arg-i32 "2147483647") (p/arg-i32 "2147483648") (p/arg-i32 "-2147483648") (p/arg-i32 "-2147483649") (p/arg-i32 "+1") (p/arg-i32 "-0")) (list 0 -1 2147483647 nil -2147483648 nil nil 0)))
+         (a2 (same! "C arg-u64 edges" (list (p/arg-u64 "0") (p/arg-u64 "18446744073709551615") (p/arg-u64 "18446744073709551616")) (list 0 18446744073709551615 nil)))
+         (a3 (same! "C slot tokens" (list (p/parse-slot-token "7") (p/parse-slot-token "7+0") (p/parse-slot-token "0+1") (p/parse-slot-token "7+")) (list (list 7 0 nil) (list 7 0 t) nil nil)))
+         (a4 (same! "C projection window max" (p/parse-projection "a@0:18446744073709551609:0:1") (list "a" t 0 18446744073709551609 0 1)))
+         (a5 (same! "C projection window over" (p/parse-projection "a@0:18446744073709551610:0:1") nil))
+         (a6 (same! "C split policy edges" (list (p/split-policy 1 8 128 0) (p/split-policy 2 8 128 0) (p/split-policy 65 8 128 0) (p/split-policy 0 8 128 0) (p/split-policy 1 7 128 0)) (list 1 0 1 -1 -1)))
+         (a7 (same! "C packed words" (list (m/packed-words 8 128) (m/packed-words 16 128) (m/packed-words 24 384)) (list 256 256 1536)))
+         (b1 (same! "C epsilon decimal" (list (p/parse-eps "1e-6") (p/parse-eps "-.5") (p/parse-eps ".5") (p/parse-eps "5.")) (list 0.000001 -0.5 0.5 5.0)))
+         (b2 (same! "C epsilon empty zero" (p/parse-eps "") 0.0))
+         (b3 (same! "C epsilon leading space" (p/parse-eps "  1e-6") 0.000001))
+         (b4 (same! "C epsilon nan is genuine" (nanp (p/parse-eps "nan")) t))
+         (b5 (same! "C epsilon planner mismatch" (list (qknorm-ok? (p/parse-eps "nan"))
+                                                    (qknorm-ok? (p/parse-eps "inf")))
+                                      (list nil nil)))
+         (b5a (same! "C epsilon accepted and launches" (list (qknorm-ok? (p/parse-eps " 1e-6"))
+                                                         (qknorm-ok? (p/parse-eps "")))
+                                       (list t t)))
+         (b6 (same! "Alien epsilon hex refused" (p/parse-eps "0x1p-6") nil))
+         (b7 (same! "C epsilon nan words" (list (nanp (p/parse-eps "nan")) (nanp (p/parse-eps "NAN"))
+                                               (nanp (p/parse-eps "-nan")) (nanp (p/parse-eps "+nan"))
+                                               (nanp (p/parse-eps "nan()")) (nanp (p/parse-eps "nan(abc_123)"))
+                                               (nanp (p/parse-eps "-nan(1)"))) (list t t t t t t t)))
+         (b8 (same! "C epsilon infinity words" (list (p/parse-eps "-inf") (p/parse-eps "inf")
+                                                    (p/parse-eps "-infinity") (p/parse-eps "+infinity")
+                                                    (p/parse-eps "INF") (p/parse-eps "INFINITY")
+                                                    (p/parse-eps "-INF") (p/parse-eps "infinity"))
+                                             (list (f64 "-inf") (f64 "inf") (f64 "-inf") (f64 "inf")
+                                                   (f64 "inf") (f64 "inf") (f64 "-inf") (f64 "inf"))))
+         (b9 (same! "C epsilon refused words" (list (p/parse-eps "nan(a-b)") (p/parse-eps "nan(")
+                                                    (p/parse-eps "infx") (p/parse-eps "infinityx")
+                                                    (p/parse-eps "nanx") (p/parse-eps "1e-6x"))
+                                             (list nil nil nil nil nil nil)))
+         (b10 (same! "C epsilon leading space bytes" (list (p/parse-eps (bpre 9 "1e-6"))
+                                                          (p/parse-eps (bpre 10 "1e-6"))
+                                                          (p/parse-eps (bpre 11 "1e-6"))
+                                                          (p/parse-eps (bpre 12 "1e-6"))
+                                                          (p/parse-eps (bpre 13 "1e-6"))
+                                                          (p/parse-eps (bpre 32 "1e-6"))
+                                                          (p/parse-eps (bpre 11 "-1e-6"))
+                                                          (p/parse-eps (bpre 12 "+1e-6"))
+                                                          (p/parse-eps (bpre 13 " 1e-6")))
+                                              (list 0.000001 0.000001 0.000001 0.000001 0.000001 0.000001
+                                                    -0.000001 0.000001 0.000001)))
+         (b11 (same! "C epsilon other leading bytes" (list (p/parse-eps (bpre 8 "1e-6"))
+                                                          (p/parse-eps (bpre 14 "1e-6"))
+                                                          (p/parse-eps (bpre 28 "1e-6"))
+                                                          (p/parse-eps (bpre 29 "1e-6"))
+                                                          (p/parse-eps (bpre 30 "1e-6"))
+                                                          (p/parse-eps (bpre 31 "1e-6"))
+                                                          (p/parse-eps (bpre 133 "1e-6"))
+                                                          (p/parse-eps (bpre 160 "1e-6")))
+                                              (list nil nil nil nil nil nil nil nil)))
+         (b12 (same! "C epsilon space only refuses" (list (p/parse-eps "   ")
+                                                          (p/parse-eps (bpre 11 (bpre 12 ""))))
+                                             (list nil nil)))
+         (b13 (same! "C epsilon leading plus"
+                     (list (p/parse-eps "+1e-6") (p/parse-eps "+0.0")) (list 0.000001 0.0)))
+         (b14 (same! "C epsilon planner refuses nonfinite"
+                     (list (qknorm-ok? (p/parse-eps "nan")) (qknorm-ok? (p/parse-eps "-nan"))
+                           (qknorm-ok? (p/parse-eps "nan(1)")) (qknorm-ok? (p/parse-eps "-inf"))
+                           (qknorm-ok? (p/parse-eps "INF")) (qknorm-ok? (p/parse-eps ""))
+                           (qknorm-ok? (p/parse-eps " 1e-6")))
+                     (list nil nil nil nil nil t t)))
+         (b15 (same! "C epsilon nan signs are exact bits" (list (f64->bits (p/parse-eps "nan"))
+                                                           (f64->bits (p/parse-eps "-nan")))
+                                      (list 9221120237041090560 18444492273895866368)))
+         (b16 (same! "C epsilon first byte alone refused" (p/parse-eps "ixx") nil))
+         (b17 (same! "C epsilon payload open refused" (p/parse-eps "nan[1)") nil))
+         (b18 (same! "C epsilon payload upper accepted" (nanp (p/parse-eps "nan(ABC)")) t))
+         (b19 (same! "C epsilon byte 33 refused" (p/parse-eps (bpre 33 "1.0")) nil))
+         (b20 (same! "C epsilon minus zero keeps sign" (f64->bits (p/parse-eps "-0"))
+                            9223372036854775808))
+         (b21 (same! "C epsilon short prefixes refused" (list (p/parse-eps "i") (p/parse-eps "in")
+                                                          (p/parse-eps "n") (p/parse-eps "na")
+                                                          (p/parse-eps "infi"))
+                                             (list nil nil nil nil nil)))
+         (c1 (same! "C plan sizes" (list (p/plan-sizes 1 8 128 1) (p/plan-sizes 1048576 4294967288 128 1)) (list (list 1 1 1) (list 1 33554432 1048576))))
+         (c2 (same! "C f32 GEMM rows" (list (gemm-ok? 65535) (gemm-ok? 65536)) (list t nil)))
+         (c3 (same! "C f16 widening" (list (m/f16->f32-bits 31744) (m/f16->f32-bits 32256) (m/f16->f32-bits 0)) (list 2139095040 2143289344 0)))
+         (e1 (same! "Alien range end" (m/range-ok? 18446744073709551600 16) t))
+         (e2 (same! "Alien range over" (m/range-ok? 18446744073709551600 17) nil))
+         (total (+ a1 a2 a3 a4 a5 a6 a7 b1 b2 b3 b4 b5 b5a b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 b16 b17 b18
+                 b19 b20 b21 c1 c2 c3 e1 e2)))
+    (print (cat "cuda_awq_gptq_oracle: 34 checks in four groups"))
+    (print (cat "[PASS] cuda_awq_gptq_oracle_test: " (str total) " checks passed"))
+    0))

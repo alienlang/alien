@@ -266,7 +266,8 @@
                 '((7 0 nil) (7 0 t) nil nil nil nil))
       (fx+ (same! "integer tokens" (list (p/arg-i32 "-2147483648") (p/arg-i32 "2147483648") (p/arg-i32 "-") (p/arg-i32 "+1") (p/arg-u64 "18446744073709551615") (p/arg-u64 "18446744073709551616"))
                   '(-2147483648 nil nil nil 18446744073709551615 nil))
-        (same! "epsilon tokens" (list (p/parse-eps "1e-6") (p/parse-eps "-.5") (p/parse-eps "1e") (p/parse-eps ".") (p/parse-eps "1.2.3") (p/parse-eps "nan")) (list 0.000001 -0.5 nil nil nil nil))))))
+      (fx+ (same! "epsilon tokens" (list (p/parse-eps "1e-6") (p/parse-eps "-.5") (p/parse-eps "1e") (p/parse-eps ".") (p/parse-eps "1.2.3")) (list 0.000001 -0.5 nil nil nil))
+        (same! "epsilon nan is not itself" (not (f64= (p/parse-eps "nan") (p/parse-eps "nan"))) t))))))
 ;; The emitted module and the kernel table agree.
 (def module-checks () -> i64
   (let ((r (ptx/emit-awq-gptq-ptx-result)))
