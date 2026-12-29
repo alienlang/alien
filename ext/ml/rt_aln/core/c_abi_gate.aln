@@ -119,7 +119,7 @@
 ;;;          --link-lib pthread --link-lib m
 
 (module core.c_abi_gate
-  (export RtErr make-RtErr RtErr-p RtErr-code RtErr-msg ERR-OOM rt-ok rt-err rt-ok? rt-err-code rt-err-msg
+  (export RtErr make-RtErr RtErr-p RtErr-code RtErr-msg ERR-OOM rt-ok rt-err rt-ok?
           CabiTable make-cabitable cabitable-p cabitable-ptr cabitable-gen CabiEntry cabientry-p cabientry-status cabientry-slot cabientry-generation
           cabientry-session-id cabientry-handle cabientry-payload cabientry-backend cabientry-singleton
           cabientry-closed cabientry-poisoned cabientry-token cabientry-op
@@ -178,14 +178,6 @@
   ;; True for a success result.
   (def rt-ok? ((r (pair sym any))) -> bool
     (eq (car r) 'ok))
-
-  ;; Returns the wire code of an error, or "" for a success result.
-  (def rt-err-code ((r (pair sym any))) -> str
-    (if (rt-ok? r) "" (RtErr-code (cdr r))))
-
-  ;; Returns the message of an error, or "" for a success result.
-  (def rt-err-msg ((r (pair sym any))) -> str
-    (if (rt-ok? r) "" (RtErr-msg (cdr r))))
 
   ;; A context table: the address of its header page and the generation that header was on when this handle
   ;; was issued. The runtime owns one and threads it through every export. Reuse bumps the header generation,

@@ -558,7 +558,12 @@
                         (err? (dio/rt-ticket-pack 1 -1) "ERR_INVALID_ARG" "slot")
                         (fx= (dio/rt-ticket-counter 63) -1) (fx= (dio/rt-ticket-slot 0) -1)
                         (fx= (dio/rt-ticket-counter -64) -1))
-                 "tickets: a counter at 2^47 * 64 is spent, never wrapped or truncated")))
+                 "tickets: a counter at 2^47 * 64 is spent, never wrapped or truncated"))
+         (n (chk n (and (fx= (dio/rt-ticket-counter 576460752303423488) -1)
+                        (fx= (dio/rt-ticket-slot 576460752303423488) -1)
+                        (fx= (dio/rt-ticket-counter 576460752303423551) -1)
+                        (fx= (dio/rt-ticket-slot 576460752303423551) -1))
+                 "tickets: a word past the widest ticket is no ticket at all")))
     n))
 
 ;; True when a forked child opening its own session on the inherited pool asks for a ticket and is refused.
@@ -714,6 +719,10 @@
                                (cons 'ok 0))
                         (fx= (count-of counts 9) 0))
                  "drain: a quiet session polls nobody"))
+         (n (chk n (and (equal (dio/rt-async-drain! (session-io st) 86400000 (lambda (i) (progn (bump! counts 9) (cons 'ok t))))
+                               (cons 'ok 0))
+                        (fx= (count-of counts 9) 0))
+                 "drain: the exact day-long budget is allowed"))
          ;; A poll that forgets its own ticket and then calls it pending has still retired it.
          (_d (taken (dio/rt-ticket-take! (session-io st) 3 5 80)))
          (n (chk n (equal (dio/rt-async-drain! (session-io st) 1000
@@ -1118,6 +1127,8 @@
                         (err? (dio/rt-path-stat-at dirfd (repeat-byte 97 256 nil)) "ERR_INVALID_ARG" "plain file name")
                         (err? (dio/rt-path-stat-at -1 "ckpt.bin") "ERR_INVALID_ARG" "plain file name"))
                  "stamp: a name that could leave its directory is refused outright"))
+         (n (chk n (err? (dio/rt-path-stat-at dirfd (repeat-byte 97 255 nil)) "ERR_NOT_FOUND" "errno 2")
+                 "stamp: a plain name of exactly 255 bytes reaches the kernel"))
          ;; An empty file is a real version of a real file, and a stamp of zeros would lose it.
          (_e (and (write-bytes! (cat dir "/empty.bin") 65 0) (set-time! (cat dir "/empty.bin") 1700000002 5)))
          (empty (stamp-of (dio/rt-path-stat (cat dir "/empty.bin"))))

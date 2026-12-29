@@ -453,6 +453,8 @@
                    "ERR_UNSUPPORTED" "device_id")
     (failed-import c ledger "pinned host memory" (producer data 3 0) nil
                    "ERR_UNSUPPORTED" "device mismatch")
+    (failed-import c ledger "negative device id" (producer data 1 -1) nil
+                   "ERR_INVALID_ARG" "device id")
     (failed-import c ledger "unknown device type" (producer data 7 0) nil
                    "ERR_UNSUPPORTED" "device type")
     (chk c "no failed import registered anything"
@@ -914,10 +916,11 @@
                    (list "zero-size" 2 32 0 4 (list 0 3) (list 5 7) 0 nil nil)
                    (list "size1-neg-stride" 2 32 0 4 (list 1 4) (list -9 1) 0 nil nil)
                    (list "scalar" 2 32 0 4 nil nil 0 nil nil)
-                   (list "versioned-ro" 2 32 0 4 (list 2 2) nil 4 t t)))
+                   (list "versioned-ro" 2 32 0 4 (list 2 2) nil 4 t t)
+                   (list "rank-eight" 2 32 0 4 (list 1 1 1 1 1 1 1 4) nil 0 nil nil)))
     (chk c "every accepted descriptor retired without a fault"
          (and (= (o/dlownershipstats-live (stats ledger)) 0)
-              (= (o/dlownershipstats-total-retired (stats ledger)) 17)))
+              (= (o/dlownershipstats-total-retired (stats ledger)) 18)))
     ;; 11e9 f32 elements are 44 GB: above 32 GiB but below the 64 GiB slot ceiling, so this import must work.
     (let* ((ledger2 (ledger-new 1)) (spy2 (spy-new)) (p2 (producer data 1 0)))
       (ffi-write-i64 p2 128 11000000000)
@@ -927,6 +930,22 @@
       (must-ok "free 44 GB ledger" (o/dl-own-ledger-free! ledger2))
       (c-free spy2)
       (c-free p2))
+    (let ((p (producer data 1 0)))
+      (ffi-write-i64 p 128 17179869184)
+      (let ((res (import! ledger 0 p 1 nil)))
+        (chk c "exactly 64 GiB imports"
+             (and (o/rt-ok? res)
+                  (= (o/dlimportedtensor-nbytes (o/dlownimport-tensor (cdr res))) 68719476736)))
+        (must-ok "retire 64 GiB" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (lambda (x) t) (lambda (p n u) 0)))
+        (c-free p)))
+    (let ((p (producer-versioned data 1 0)))
+      (ffi-write-u64 p 24 2)
+      (let ((res (o/dl-own-import! ledger 0 p t 1 nil 0)))
+        (chk c "copied without read-only imports as writable"
+             (and (o/rt-ok? res)
+                  (not (o/dlimportedtensor-read-only (o/dlownimport-tensor (cdr res))))))
+        (must-ok "retire copied-only" (o/dl-own-retire! ledger 0 (live-gen ledger 0) (lambda (x) t) (lambda (p n u) 0)))
+        (c-free p)))
     (let ((p (producer-versioned data 1 0)))
       (ffi-write-u64 p 24 3)
       (let ((res (o/dl-own-import! ledger 0 p t 1 nil 0)))

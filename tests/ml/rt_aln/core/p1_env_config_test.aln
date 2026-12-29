@@ -383,6 +383,7 @@
         ("ALIEN_ML_CUDA_LIB" "/opt/libcuda.so "))
       (list (list "ALIEN_ML_CUDA_LIB" (cat "/opt/lib" (bytes-byte 0) ".so"))
             (list "ALIEN_ML_THREADS" (cat (bytes-byte 9) "4"))
+            (list "ALIEN_ML_CUDA_LIB" (cat "/opt/lib" (bytes-byte 127) ".so"))
             (list "ALIEN_ML_DETERMINISTIC" (cat "1" (bytes-byte 10)))
             (list "ALIEN_ML_CUDA_LIB" (cat "/" (s/repeat "a" 4096)))
             (list "ALIEN_ML_PATH_ROOTS" (s/repeat "/a:" 1400))
