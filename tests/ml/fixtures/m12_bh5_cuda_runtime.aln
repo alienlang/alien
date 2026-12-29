@@ -1,0 +1,685 @@
+;;; tests/ml/fixtures/m12_bh5_cuda_runtime.aln
+;;; The runtime side of m12_bh5_cuda_driver.aln: one session of ext/ml/alien_ml_rt_lib.c whose CUDA, NCCL and cuBLAS functions are
+;;; the callbacks below, with switches for their failures and counters for what they own. The library is compiled as it is, except
+;;; that its calls of dladdr and dlclose come here. A handle names no memory, and a device block is a heap block, so Memcheck sees one
+;;; that is lost or freed twice. A session gives out ordinary handles and device addresses, or ones whose top byte is the 0xb4 of an
+;;; ARM64 tag. Each kind shows a fault that the other hides: code that wants a tag, and code that cuts one.
+;;; C types: RtState RtCudaStreamsState RtPagedAttnState RtCudaGraph CudaPoolEntry RtDistGroup FfiCtxSlot RtSlot RtCudaSamplingCtx
+;;; C types: W4bSmpReq W4bSmpSlot RtDlPin RtCompiledPlan g_ffi_live_count
+;;; C fields: RtState is_cuda poisoned active_handles streams_state cu_pool cu_pool_len cgraphs colred_eager_ws colred_ev
+;;; C fields: RtState colred_ev_pending cublaslt dir_fd lock_fd is_inproc plans plan_async_maybe dl_zombies dlpack_pool_ev
+;;; C fields: RtState dlpack_pool_ev_pending dlpack_pool_stream dlpack_eager_stream dlpack_eager_active dlpack_saved_stream
+;;; C fields: RtState dlpack_stream_active cublas.n_ws cublas.ws[0].ptr cublas.loaded cublas.handle cublas.cublasSetStream_v2
+;;; C fields: RtState cublas.cublasDestroy_v2 cublas.cublasSetWorkspace_v2 cu.loaded cu.stream cu.is_capturing cu.is_mock cu.ctx
+;;; C fields: RtState cu.sampling cu.paged_attn cu.cap_rejoin_ev cu.nvfp4_aux_stream cu.half_mod cu.colred_mod
+;;; C fields: RtState cu.cuStreamSynchronize cu.cuStreamBeginCapture_v2 cu.cuStreamEndCapture cu.cuGraphInstantiateWithFlags
+;;; C fields: RtState cu.cuGraphDestroy cu.cuGraphExecDestroy cu.cuGraphLaunch cu.cuMemAlloc_v2 cu.cuMemFree_v2 cu.cuEventCreate
+;;; C fields: RtState cu.cuEventDestroy_v2 cu.cuEventRecord cu.cuEventSynchronize cu.cuMemcpyHtoDAsync_v2 cu.cuMemcpyHtoD_v2
+;;; C fields: RtState cu.cuLaunchKernel cu.cuModuleUnload cu.cuThreadExchangeStreamCaptureMode cu.cuStreamCreate cu.cuStreamWaitEvent
+;;; C fields: RtState cu.cuCtxSetCurrent cu.cuDevicePrimaryCtxRetain cu.cuDevicePrimaryCtxRelease
+;;; C fields: RtCudaStreamsState stream_used[1] streams[1] cuMemHostAlloc cuMemFreeHost active_sid meta_ring_idx meta_needs_drain
+;;; C fields: RtCudaStreamsState flat_buf meta_ready meta_in_flight[0] meta_in_flight[1] comm_stream has_comm_stream bucket_mod
+;;; C fields: RtCudaStreamsState pinned_meta[0] dev_meta[0]
+;;; C fields: RtPagedAttnState n_sws sws[0].ws sws[0].ws_bytes
+;;; C fields: RtCudaGraph n_pinned_pool pinned_pool
+;;; C fields: CudaPoolEntry dev_ptr
+;;; C fields: FfiCtxSlot in_use session_id handle st
+;;; C fields: RtDistGroup active is_nccl nccl_comm
+;;; C fields: g_nccl loaded ncclAllReduce
+;;; C fields: g_nccl_p2p cuStreamQuery cuEventQuery ncclCommAbort
+;;; C fields: RtSlot is_cuda dev_ptr dtype numel
+;;; C fields: W4bSmpReq p[0] p[1] p[2] f[0] slots
+;;; C fields: RtDlPin refs dev_ptr kind keep
+;;; C fields: RtDlCudaKeep dl
+;;; C fields: RtCublasLt lib handle destroy
+;;; C fields: RtCompiledPlan cg_async_ev cg_async_stream cg_async_pending cg_async_ev_recorded
+;;; C types: RtCublasLt
+;;; C constants: RT_CUDA_ERROR_NOT_READY RT_MAX_CGRAPHS RT_BUCKET_RING RT_FFI_OK RT_DLPIN_CUDA DT_F32 DT_I32
+;;; C globals: g_ffi_ctxs g_ffi_live_count g_dist_groups g_nccl g_nccl_p2p
+;;; C thread-locals: g_rt_teardown_deadline_ms
+;;; C functions: rt_streams_ensure rt_cgraph_shutdown_all_prepare rt_cgraph_shutdown_all rt_cuda_streams_shutdown
+;;; C functions: rt_cuda_destroy_event_safe rt_cuda_shutdown alien_ml_ffi_destroy dist_now_ms rt_cgraph_begin rt_cgraph_end
+;;; C functions: rt_cgraph_run rt_cgraph_free rt_cgraph_abort_capture rt_alloc_slot rt_free_slot_idx rt_cuda_streams_try_dispatch
+;;; C functions: rt_streams_ensure_meta_ring rt_streams_bucket_async rt_pa_ensure_ws rt_cuda_paged_attn_teardown rt_smp_req_init
+;;; C functions: rt_smp_pack_slot rt_smp_exec rt_handle_slot rt_streams_drain_all dlp_alloc_external_slot rt_dl_pin_unref
+;;; C functions: rt_cu_aux_fork rt_cu_aux_use rt_cu_aux_join
+
+(module m12_bh5_cuda_runtime
+  (import bridge_access :as b)
+  (import whitebox_kit :as w)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export bh5-new bh5-teardown bh5-complete bh5-free bh5-get bh5-set bh5-code bh5-msg bh5-call bh5-tensor bh5-workspace)
+
+  (extern-c raw-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c raw-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c raw-free "free" ((p c-ptr)) -> void)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+  (extern-c real-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; ---- State that the callbacks share: 64-bit cells, then the texts and the copy of the streams state ----
+
+  ;; Cells that the driver reads and sets by number (bh5-get, bh5-set). Work on the primary and on the side stream:
+  (def- primary-busy () -> i64 0)
+  (def- side-busy () -> i64 1)
+  ;; Failures to inject: sync of the side stream, destruction of a graph executable, event record, the fourth device block, large
+  ;; device blocks, a cuBLAS stream change, and a change of the capture mode.
+  (def- fail-side () -> i64 2)
+  (def- fail-exec () -> i64 3)
+  (def- fail-record () -> i64 4)
+  (def- fail-fourth () -> i64 5)
+  (def- fail-large () -> i64 6)
+  (def- fail-bind () -> i64 7)
+  (def- fail-mode () -> i64 8)
+  ;; Launches succeed and keep the comm stream busy; a pageable upload is in flight. The comm stream is busy when its cell is not 0:
+  ;; an abort turns 1 into -3, which a few polls bring to 0, and 2 stays.
+  (def- launch-ok () -> i64 9)
+  (def- pageable () -> i64 10)
+  (def- comm-busy () -> i64 11)
+  ;; Live device blocks, host blocks and events; destroyed executables, launches and communicator aborts.
+  (def- devs () -> i64 12)
+  (def- hosts () -> i64 13)
+  (def- events () -> i64 14)
+  (def- execs-gone () -> i64 15)
+  (def- launches () -> i64 16)
+  (def- aborts () -> i64 17)
+  ;; Blocking syncs, later those of the teardown alone, and its milliseconds.
+  (def- blocking () -> i64 33)
+  (def- millis () -> i64 34)
+  ;; What never finishes: a pool event (1), one for three polls (2), DL (3), PR (4) or the default stream (6).
+  (def- wedge () -> i64 38)
+  ;; What fails to synchronize: PR (1), AX (2), NV (3), the colred event (4), the wait of an aux join and AX (5) or DL (6).
+  (def- bad-sync () -> i64 39)
+  (def- blas-gone () -> i64 40)
+  (def- teardown-frees () -> i64 41)
+  (def- no-query () -> i64 42)
+  ;; During the teardown: unloaded modules, new device blocks, destroyed and closed cuBLASLt, DLPack deleters, and whether a sealed
+  ;; session still answers waits.
+  (def- unloads () -> i64 50)
+  (def- allocs () -> i64 51)
+  (def- lt-gone () -> i64 52)
+  (def- lt-closed () -> i64 53)
+  (def- deleters () -> i64 54)
+  (def- sealed () -> i64 55)
+  ;; Cells of this module alone: polls of the wedged event, device frees, a session that destroy freed, whether it was poisoned when it
+  ;; released its context, and how many pooled blocks a sealed session kept.
+  (def- polls () -> i64 60)
+  (def- frees () -> i64 61)
+  (def- dead () -> i64 62)
+  (def- was-poisoned () -> i64 63)
+  (def- held-pool () -> i64 64)
+  ;; Graphs and executables that exist.
+  (def- graphs () -> i64 65)
+  (def- execs () -> i64 66)
+  ;; Addresses: the host block being uploaded, the session, the exported block's pin, this module's cuMemFree and cuCtxSetCurrent, the
+  ;; replay event, five blocks of cuBLAS, colred, paged attention, a graph and the export, and four of the pool.
+  (def- upload () -> i64 70)
+  (def- session () -> i64 71)
+  (def- pin () -> i64 72)
+  (def- free-fn () -> i64 73)
+  (def- driver-fn () -> i64 74)
+  (def- held-event () -> i64 75)
+  (def- held () -> i64 76)
+  (def- pooled () -> i64 81)
+  ;; What the session adds to every handle and device address: 0 or the tag.
+  (def- tagging () -> i64 90)
+  ;; Bytes of the cells; behind them are 64 for the code, 256 for the message, and a library name.
+  (def- cells-end () -> i64 800)
+
+  ;; Reads, writes and counts up a cell.
+  (def- g ((c i64)) -> i64 !ffi (ffi-read-i64-fx (b/state) (fx* 8 c)))
+  (def- g! ((c i64) (v i64)) -> i64 !ffi (ffi-write-i64 (b/state) (fx* 8 c) v) 0)
+  (def- on? ((c i64)) -> bool !ffi (not (fx= (g c) 0)))
+  (def- add! ((c i64) (n i64)) -> i64 !ffi (g! c (fx+ (g c) n)))
+  ;; Reads and writes a cell that holds an address, which may use all 64 bits.
+  (def- ga ((c i64)) -> int !ffi (ffi-read-u64 (b/state) (fx* 8 c)))
+  (def- ga! ((c i64) (v int)) -> i64 !ffi (ffi-write-u64 (b/state) (fx* 8 c) v) 0)
+
+  ;; Error code and message of the last bh5-call.
+  (def bh5-code () -> int !ffi (+ (b/state) (cells-end)))
+  (def bh5-msg () -> int !ffi (+ (b/state) (fx+ (cells-end) 64)))
+
+  ;; The handle or device address with the low part x, and handle i.
+  (def- address ((x int)) -> int !ffi (+ (tag) x))
+  (def- handle ((i i64)) -> int !ffi (address (fx+ 65536 (fx* 256 i))))
+  (def- tag () -> int !ffi (ga (tagging)))
+  ;; Whether p has the tag of this session, or none when it has none. NULL is no address.
+  (def- handle? ((p int)) -> bool !ffi (and (> p (tag)) (< (- p (tag)) 72057594037927936)))
+
+  ;; Handles: the primary, side, comm, DLPack, aux and NVFP4 streams, and one graph, executable, cuBLAS, cuBLASLt and module. The comm
+  ;; stream's is also the communicator's and the context's, and the DLPack stream's the argument of a deleter.
+  (def- PR () -> int !ffi (handle 0))
+  (def- SI () -> int !ffi (handle 1))
+  (def- CM () -> int !ffi (handle 2))
+  (def- DL () -> int !ffi (handle 3))
+  (def- AX () -> int !ffi (handle 4))
+  (def- NV () -> int !ffi (handle 5))
+  (def- a-graph () -> int !ffi (handle 6))
+  (def- an-exec () -> int !ffi (handle 7))
+  (def- a-blas () -> int !ffi (handle 8))
+  (def- an-lt () -> int !ffi (handle 9))
+  (def- a-module () -> int !ffi (handle 10))
+
+  ;; CUDA's answer for work that has not finished.
+  (def- not-ready () -> i64 (!io !ffi) (b/k-small "RT_CUDA_ERROR_NOT_READY"))
+  ;; 1, an error, when ok is not true.
+  (def- fail-if ((bad bool)) -> i64 (if bad 1 0))
+  ;; A call that would block for three seconds.
+  (def- hang-if! ((stuck bool)) -> i64 !ffi (if stuck (c-usleep 3000000) 0))
+
+  ;; ---- Heap blocks behind device addresses ----
+
+  ;; Stores the device address of a new block of n bytes at out.
+  (def- give-block! ((out int) (n int)) -> i64 !ffi
+    (let ((p (raw-malloc n)))
+      (k/hook-chk! "heap block" (and (not (= p 0)) (< p 72057594037927936)))
+      (ffi-write-u64 out 0 (+ p (tag)))
+      0))
+  ;; Frees one. An address with another tag is an error, and Memcheck reports a block that is not allocated.
+  (def- free-block! ((p int)) -> i64 !ffi (k/hook-chk! "tag of a freed block" (handle? p)) (raw-free (- p (tag))) 0)
+
+  ;; ---- CUDA ----
+
+  ;; Finishes the work of stream s, unless its failure is injected.
+  (def- finish! ((s int)) -> i64 !ffi
+    (let ((bad (g (bad-sync))))
+      (cond
+        ((or (and (= s (PR)) (fx= bad 1)) (and (= s (AX)) (or (fx= bad 2) (fx= bad 5))) (and (= s (NV)) (fx= bad 3)) (and (= s (DL)) (fx= bad 6))) 1)
+        ((= s (PR)) (g! (primary-busy) 0))
+        ((= s (SI)) (if (on? (fail-side)) 1 (g! (side-busy) 0)))
+        ((= s (CM)) (ga! (upload) 0) (g! (comm-busy) 0))
+        ((= s 0) (g! (pageable) 0))
+        (t 0))))
+  ;; cuStreamSynchronize.
+  (def- on-sync ((s int)) -> i64 !ffi
+    (add! (blocking) 1)
+    (hang-if! (or (fx= (g (wedge)) 3) (fx= (g (wedge)) 4)))
+    (finish! s))
+  ;; cuStreamQuery.
+  (def- on-query ((s int)) -> i64 (!io !ffi)
+    (let ((stuck (g (wedge))) (left (g (comm-busy))))
+      (cond ((or (and (fx= stuck 3) (= s (DL))) (and (fx= stuck 4) (= s (PR))) (and (fx= stuck 6) (= s 0))) (not-ready))
+            ((and (= s (CM)) (not (fx= left 0)) (not (on? (launch-ok)))) (if (fx< left 0) (add! (comm-busy) 1) 0) (not-ready))
+            (t (finish! s)))))
+
+  ;; An event is a block of one byte, 165 until its destruction. Memcheck reports the use of a destroyed one, and so does the byte.
+  (def- event-chk! ((what str) (e int)) -> bool !ffi
+    (k/hook-chk! what (and (handle? e) (fx= (ffi-read-u8 (- e (tag)) 0) 165))))
+  ;; cuEventCreate, cuEventDestroy, cuEventRecord, cuEventSynchronize and cuEventQuery.
+  (def- on-event-create ((out int) (_flags i64)) -> i64 !ffi
+    (give-block! out 1)
+    (ffi-write-u8 (- (ffi-read-u64 out 0) (tag)) 0 165)
+    (add! (events) 1))
+  (def- on-event-destroy ((e int)) -> i64 !ffi
+    (event-chk! "destroyed event" e)
+    (ffi-write-u8 (- e (tag)) 0 0)
+    (free-block! e)
+    (add! (events) -1))
+  (def- on-record ((e int) (s int)) -> i64 !ffi
+    (event-chk! "recorded event" e)
+    (k/hook-chk! "an upload before a record on the comm stream" (or (not (= s (CM))) (not (= (ga (upload)) 0))))
+    (fail-if (on? (fail-record))))
+  (def- on-event-sync ((e int)) -> i64 !ffi
+    (event-chk! "synchronized event" e)
+    (add! (blocking) 1)
+    (hang-if! (fx= (g (wedge)) 1))
+    (fail-if (fx= (g (bad-sync)) 4)))
+  (def- on-event-query ((e int)) -> i64 (!io !ffi)
+    (event-chk! "queried event" e)
+    (let ((stuck (g (wedge))) (n (g (polls))))
+      (if (fx= stuck 2) (add! (polls) 1) 0)
+      (if (or (fx= stuck 1) (and (fx= stuck 2) (fx< n 3))) (not-ready) 0)))
+
+  ;; Graph capture, instantiation, replay and destruction.
+  (def- on-capture-mode ((_mode int)) -> i64 !ffi (fail-if (on? (fail-mode))))
+  (def- on-begin-capture ((_s int) (_mode i64)) -> i64 !ffi
+    (k/hook-chk! "no work before a capture" (not (or (on? (primary-busy)) (on? (side-busy))))) 0)
+  (def- on-end-capture ((_s int) (out int)) -> i64 !ffi (ffi-write-u64 out 0 (a-graph)) (add! (graphs) 1))
+  (def- on-instantiate ((out int) (graph int) (flags int)) -> i64 !ffi
+    (k/hook-chk! "instantiated graph" (and (= graph (a-graph)) (on? (graphs)) (= flags 0)))
+    (ffi-write-u64 out 0 (an-exec))
+    (add! (execs) 1))
+  (def- on-graph-destroy ((graph int)) -> i64 !ffi (k/hook-chk! "destroyed graph" (and (= graph (a-graph)) (on? (graphs)))) (add! (graphs) -1))
+  (def- on-exec-destroy ((e int)) -> i64 !ffi
+    (k/hook-chk! "idle executable to destroy" (and (= e (an-exec)) (on? (execs)) (not (on? (primary-busy))) (not (on? (side-busy)))))
+    (add! (execs-gone) 1)
+    (if (on? (fail-exec)) 1 (add! (execs) -1)))
+  (def- on-graph-launch ((e int) (s int)) -> i64 !ffi
+    (k/hook-chk! "launched executable" (and (= e (an-exec)) (on? (execs))))
+    (cond ((= s (PR)) (g! (primary-busy) 1)) ((= s (SI)) (g! (side-busy) 1)) (t 0)))
+
+  ;; cuMemAlloc and cuMemFree, and cuMemHostAlloc and cuMemFreeHost, whose blocks are plain memory.
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi
+    (if (or (and (on? (fail-fourth)) (fx= (g (devs)) 3)) (and (on? (fail-large)) (> n 1048576))) 2
+      (progn (give-block! out n) (add! (devs) 1) (add! (allocs) 1))))
+  (def- on-free ((p int)) -> i64 !ffi (free-block! p) (add! (devs) -1) (add! (frees) 1))
+  (def- on-host-alloc ((out int) (n int) (_flags i64)) -> i64 !ffi
+    (let ((p (raw-malloc n))) (k/hook-chk! "host block" (not (= p 0))) (ffi-write-u64 out 0 p) (add! (hosts) 1)))
+  (def- on-host-free ((p int)) -> i64 !ffi
+    (k/hook-chk! "no free during its upload" (not (= p (ga (upload))))) (raw-free p) (add! (hosts) -1))
+
+  ;; cuMemcpyHtoDAsync on the comm stream, one at a time, and cuMemcpyHtoD.
+  (def- on-upload ((_d int) (from int) (_n int) (s int)) -> i64 !ffi
+    (k/hook-chk! "one upload on the comm stream" (and (= (ga (upload)) 0) (= s (CM)))) (ga! (upload) from))
+  (def- on-pageable-upload ((_d int) (_from int) (_n int)) -> i64 !ffi
+    (k/hook-chk! "idle streams before a pageable upload" (not (or (on? (pageable)) (on? (comm-busy))))) (g! (pageable) 1))
+  ;; cuLaunchKernel.
+  (def- on-launch ((_f int) (_gx i64) (_gy i64) (_gz i64) (_bx i64) (_by i64) (_bz i64) (_shared i64) (_s int) (_args int) (_extra int)) -> i64 !ffi
+    (add! (launches) 1)
+    (if (not (on? (launch-ok))) 1
+      (progn (k/hook-chk! "no pageable upload at a launch" (not (on? (pageable)))) (g! (comm-busy) 1))))
+
+  ;; cuModuleUnload, cuStreamCreate, cuStreamWaitEvent and the context functions.
+  (def- on-unload ((m int)) -> i64 !ffi (k/hook-chk! "unloaded module" (= m (a-module))) (add! (unloads) 1))
+  (def- on-stream-create ((out int) (_flags i64)) -> i64 !ffi (ffi-write-u64 out 0 (AX)) 0)
+  (def- on-wait-event ((s int) (e int) (_flags i64)) -> i64 !ffi
+    (event-chk! "awaited event" e) (fail-if (and (fx= (g (bad-sync)) 5) (= s (PR)))))
+  (def- on-retain ((out int) (_dev i64)) -> i64 !ffi (ffi-write-u64 out 0 (CM)) 0)
+  (def- on-release ((_dev i64)) -> i64 (!io !ffi)
+    (if (on? (dead)) 0 (g! (was-poisoned) (k/low8 (b/fld (ga (session)) "RtState.poisoned")))))
+  (def- on-set-context ((_ctx int)) -> i64 0)
+
+  ;; ---- cuBLAS, cuBLASLt, NCCL, DLPack and the dynamic linker ----
+
+  (def- on-blas-stream ((h int) (_s int)) -> i64 !ffi (k/hook-chk! "cuBLAS handle" (= h (a-blas))) (if (on? (fail-bind)) 7 0))
+  (def- on-blas-destroy ((h int)) -> i64 !ffi
+    (k/hook-chk! "destroyed cuBLAS" (= h (a-blas))) (hang-if! (fx= (g (wedge)) 1)) (add! (blas-gone) 1))
+  (def- on-blas-workspace ((h int) (ws int) (_n int)) -> i64 !ffi (k/hook-chk! "cuBLAS workspace" (and (= h (a-blas)) (not (= ws 0)))) 0)
+  (def- on-lt-destroy ((h int)) -> i64 !ffi (k/hook-chk! "destroyed cuBLASLt" (= h (an-lt))) (add! (lt-gone) 1))
+  (def- on-comm-abort ((c int)) -> i64 !ffi
+    (k/hook-chk! "aborted communicator" (= c (CM))) (add! (aborts) 1) (if (fx= (g (comm-busy)) 1) (g! (comm-busy) -3) 0))
+  (def- on-allreduce ((_from int) (_to int) (_n int) (_type i64) (_op i64) (_c int) (_s int)) -> i64 0)
+  (def- on-delete ((p int)) -> i64 !ffi (k/hook-chk! "argument of a deleter" (= p (DL))) (add! (deleters) 1))
+
+  ;; dladdr as the library sees it: only cuCtxSetCurrent belongs to a driver library, for which libc.so.6 stands in. A sealed session's
+  ;; functions are the runtime's own.
+  (def- on-dladdr ((p int) (info int)) -> i64 !ffi
+    (ffi-write-u64 info 0 (+ (b/state) (fx+ (cells-end) 320)))
+    (if (= p (ga (driver-fn))) 1 0))
+  (export-c "bh5_dladdr" on-dladdr ((p c-ptr) (info c-ptr)) -> i32)
+  ;; dlclose as the library sees it.
+  (def- on-dlclose ((lib int)) -> i64 !ffi (if (= lib (an-lt)) (add! (lt-closed) 1) (real-dlclose lib)))
+  (export-c "bh5_dlclose" on-dlclose ((lib c-ptr)) -> i32)
+
+  ;; ---- The session ----
+
+  ;; Address of member nm of the session, or of the streams state.
+  (def- st-fld ((st int) (nm str)) -> int (!io !ffi) (b/fld st (cat "RtState." nm)))
+  (def- st! ((st int) (vs (list any))) -> int (!io !ffi) (w/fields! st "RtState" vs))
+  ;; Address of element i of an array member whose first element is nm, or of an array variable with elements of type ty.
+  (def- elem ((p int) (nm str) (i i64)) -> int (!io !ffi) (+ p (fx+ (b/k-small nm) (fx* i 8))))
+  (def- item ((p int) (ty str) (i i64)) -> int (!io !ffi) (+ p (fx* i (w/size ty))))
+
+  ;; The driver functions of a new session. cuMemFree is remembered, because sealing a session replaces it.
+  (def- driver-table () -> (list any) (!io !ffi)
+    (ga! (free-fn) (ffi-callback on-free ((p c-ptr)) -> i32))
+    (list
+      (list "cu.cuStreamSynchronize" (ffi-callback on-sync ((s c-ptr)) -> i32))
+      (list "cu.cuStreamBeginCapture_v2" (ffi-callback on-begin-capture ((s c-ptr) (mode i32)) -> i32))
+      (list "cu.cuStreamEndCapture" (ffi-callback on-end-capture ((s c-ptr) (out c-ptr)) -> i32))
+      (list "cu.cuGraphInstantiateWithFlags" (ffi-callback on-instantiate ((out c-ptr) (graph c-ptr) (flags u64)) -> i32))
+      (list "cu.cuGraphDestroy" (ffi-callback on-graph-destroy ((graph c-ptr)) -> i32))
+      (list "cu.cuGraphExecDestroy" (ffi-callback on-exec-destroy ((e c-ptr)) -> i32))
+      (list "cu.cuGraphLaunch" (ffi-callback on-graph-launch ((e c-ptr) (s c-ptr)) -> i32))
+      (list "cu.cuMemAlloc_v2" (ffi-callback on-alloc ((out c-ptr) (n u64)) -> i32))
+      (list "cu.cuMemFree_v2" (ga (free-fn)))
+      (list "cu.cuEventCreate" (ffi-callback on-event-create ((out c-ptr) (flags u32)) -> i32))
+      (list "cu.cuEventDestroy_v2" (ffi-callback on-event-destroy ((e c-ptr)) -> i32))
+      (list "cu.cuEventRecord" (ffi-callback on-record ((e c-ptr) (s c-ptr)) -> i32))
+      (list "cu.cuMemcpyHtoDAsync_v2" (ffi-callback on-upload ((d c-ptr) (from c-ptr) (n u64) (s c-ptr)) -> i32))
+      (list "cu.cuLaunchKernel"
+            (ffi-callback on-launch ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                                     (s c-ptr) (args c-ptr) (extra c-ptr)) -> i32))
+      (list "cu.cuModuleUnload" (ffi-callback on-unload ((m c-ptr)) -> i32)) (list "cu.half_mod" (a-module)) (list "cu.colred_mod" (a-module))))
+
+  ;; A session with the driver functions above and side stream 1, or 0. The table of names is at path. The session's handles and device
+  ;; addresses have an ARM64 tag when tagged is true, and are ordinary ones otherwise.
+  (def bh5-new ((path str) (tagged bool)) -> int (!io !ffi !fs-ro)
+    (b/bridge-load! path)
+    (b/state! (raw-calloc 1 (fx+ (fx+ (cells-end) 336) (w/size "RtCudaStreamsState"))))
+    (ffi-write-bytes (b/state) (fx+ (cells-end) 320) "libc.so.6")
+    (ga! (tagging) (if tagged 12970366926827028480 0))
+    (let ((st (raw-calloc 1 (w/size "RtState"))))
+      (if (= st 0) 0
+        (progn
+          (ga! (session) st)
+          (st! st (append (list (list "is_cuda" 1) (list "cu.loaded" 1) (list "cu.stream" (PR))) (driver-table)))
+          (let ((ss (w/call "rt_streams_ensure" (c-ptr c-ptr c-ptr u64) c-ptr st (bh5-code) (bh5-msg) 256)))
+            (if (= ss 0) (progn (raw-free st) 0)
+              (progn
+                (w/fields! ss "RtCudaStreamsState"
+                  (list (list "stream_used[1]" 1) (list "streams[1]" (SI))
+                        (list "cuMemHostAlloc" (ffi-callback on-host-alloc ((out c-ptr) (n u64) (flags u32)) -> i32))
+                        (list "cuMemFreeHost" (ffi-callback on-host-free ((p c-ptr)) -> i32))))
+                st)))))))
+
+  ;; Frees the session unless destroy did, and this module's own state.
+  (def bh5-free ((st int)) -> bool !ffi
+    (if (on? (dead)) nil (raw-free st))
+    (raw-free (b/state))
+    (b/bridge-unload!))
+
+  ;; Lets the communicator be aborted and its stream polled.
+  (def- open-queries! () -> int (!io !ffi)
+    (w/fields! (w/global "g_nccl_p2p") "g_nccl_p2p"
+      (list (list "cuStreamQuery" (ffi-callback on-query ((s c-ptr)) -> i32))
+            (list "ncclCommAbort" (ffi-callback on-comm-abort ((c c-ptr)) -> i32)))))
+  ;; Function for cuEventQuery.
+  (def- event-query () -> int !ffi (ffi-callback on-event-query ((e c-ptr)) -> i32))
+
+  ;; Copy of the streams state from before the teardown.
+  (def- held-streams () -> int !ffi (+ (b/state) (fx+ (cells-end) 336)))
+
+  ;; Device block of the last graph that owns one.
+  (def- graph-block ((st int)) -> int (!io !ffi)
+    (let ((best (k/zbuf 8)) (graphs (+ st (b/k-small "RtState.cgraphs"))))
+      (w/times (i 1 (b/k-small "RT_MAX_CGRAPHS"))
+        (let ((x (item graphs "RtCudaGraph" i)))
+          (if (= (b/fld x "RtCudaGraph.n_pinned_pool") 0) 0 (k/w! best 0 (b/fld (b/fld x "RtCudaGraph.pinned_pool") "CudaPoolEntry.dev_ptr")))))
+      (ffi-read-u64 best 0)))
+
+  ;; Remembers every block that a sealed session may keep, before a teardown. Returns how many pooled blocks it may keep in mode.
+  (def- remember! ((st int) (mode i64)) -> i64 (!io !ffi)
+    (let ((ss (st-fld st "streams_state")) (pa (st-fld st "cu.paged_attn")) (n (if (fx>= mode 2) (k/signed32 (st-fld st "cu_pool_len")) 0)))
+      (if (= ss 0) nil (k/copy! (held-streams) ss (w/size "RtCudaStreamsState")))
+      (k/chk! "at most four pooled blocks" (fx<= n 4))
+      (k/scope (ga! (fx+ (held) 3) (graph-block st)))
+      (ga! (held) (if (= (st-fld st "cublas.n_ws") 0) 0 (st-fld st "cublas.ws[0].ptr")))
+      (ga! (fx+ (held) 1) (st-fld st "colred_eager_ws"))
+      (ga! (fx+ (held) 2) (if (= pa 0) 0 (b/fld pa "RtPagedAttnState.sws[0].ws")))
+      (w/times (i 0 n)
+        (ga! (fx+ (pooled) i) (b/fld (item (+ st (b/k-small "RtState.cu_pool")) "CudaPoolEntry" i) "CudaPoolEntry.dev_ptr")))
+      n))
+
+  ;; Registers the session with the in-process API and destroys it there.
+  (def- destroy-session! ((st int)) -> i64 (!io !ffi)
+    (w/fields! (k/fill-byte! (w/global "g_ffi_ctxs") 0 (w/size "FfiCtxSlot")) "FfiCtxSlot"
+      (list (list "in_use" 1) (list "session_id" 1) (list "handle" (CM)) (list "st" st)))
+    (b/wr! (w/global "g_ffi_live_count") (w/size "g_ffi_live_count") 1)
+    (st! st (list (list "dir_fd" -1) (list "lock_fd" -1) (list "is_inproc" 1)))
+    (k/chk! "alien_ml_ffi_destroy" (fx= (w/call "alien_ml_ffi_destroy" (c-ptr) i32 (CM)) (b/k-small "RT_FFI_OK")))
+    (g! (dead) 1))
+
+  ;; Tears the session down in mode 0: graphs, then streams; 1: streams alone; 2: the whole CUDA session with its pool; 3: destroy.
+  (def- shut-down! ((st int) (mode i64)) -> i64 (!io !ffi)
+    (cond
+      ((fx= mode 3) (destroy-session! st))
+      ((fx= mode 2) (w/call "rt_cuda_shutdown" (c-ptr) void st) 0)
+      (t (if (fx= mode 1) nil
+           (progn (w/call "rt_cgraph_shutdown_all_prepare" (c-ptr) void st) (w/call "rt_cgraph_shutdown_all" (c-ptr) void st)))
+         (w/call "rt_cuda_streams_shutdown" (c-ptr) void st)
+         (w/call "rt_cuda_destroy_event_safe" (c-ptr c-ptr) void st (+ st (b/k-small "RtState.dlpack_pool_ev")))
+         0)))
+
+  ;; Whether both waits of a sealed session say that work is left.
+  (def- sealed-waits? ((st int)) -> bool (!io !ffi)
+    (and (fx= (call-c-fn (c-fn (c-ptr) -> i32) (st-fld st "cu.cuStreamSynchronize") (PR)) (not-ready))
+         (fx= (call-c-fn (c-fn (c-ptr) -> i32) (st-fld st "cu.cuEventSynchronize") (an-exec)) (not-ready))))
+
+  ;; After a teardown that left the session: its streams and deadline are gone. Frees the pool, which only session shutdown owns.
+  (def- settle! ((st int)) -> i64 (!io !ffi)
+    (g! (sealed) (if (and (on? (held-pool)) (sealed-waits? st)) 1 0))
+    (k/chk! "no streams state after a teardown" (= (st-fld st "streams_state") 0))
+    (k/chk! "no deadline after a teardown" (= (ffi-read-u64 (b/tls-addr "g_rt_teardown_deadline_ms") 0) 0))
+    (let ((e (st-fld st "cu.cap_rejoin_ev"))) (if (= e 0) nil (progn (on-event-destroy e) (st! st (list (list "cu.cap_rejoin_ev" 0))))))
+    (w/times (i 0 (k/signed32 (st-fld st "cu_pool_len")))
+      (on-free (b/fld (item (+ st (b/k-small "RtState.cu_pool")) "CudaPoolEntry" i) "CudaPoolEntry.dev_ptr")))
+    (st! st (list (list "cu_pool_len" 0)))
+    0)
+
+  ;; Runs a teardown (shut-down!) and measures it: time, blocking calls and freed device blocks.
+  (def bh5-teardown ((st int) (mode i64)) -> i64 (!io !ffi)
+    (if (or (not (= (ga (upload)) 0)) (on? (no-query))) nil (open-queries!))
+    (let* ((n (remember! st mode)) (blocked (g (blocking))) (freed (g (frees))) (start (w/call "dist_now_ms" () i64)))
+      (k/each (c (list (unloads) (allocs) (lt-gone) (lt-closed) (deleters) (sealed))) (g! c 0))
+      (shut-down! st mode)
+      (g! (millis) (fx- (w/call "dist_now_ms" () i64) start))
+      (add! (blocking) (fx- 0 blocked))
+      (g! (teardown-frees) (fx- (g (frees)) freed))
+      (if (on? (blas-gone)) (ga! (held) 0) 0)
+      (cond ((on? (dead)) (if (on? (teardown-frees)) 0 (g! (held-pool) n)))
+            (t (if (= (st-fld st "cu.cuMemFree_v2") (ga (free-fn))) 0 (g! (held-pool) n)) (settle! st)))))
+
+  ;; Finishes the upload of a sealed session and frees what it kept.
+  (def bh5-complete () -> i64 (!io !ffi)
+    (finish! (CM))
+    (free-ring! 0)
+    (let ((flat (b/fld (held-streams) "RtCudaStreamsState.flat_buf"))) (if (= flat 0) 0 (on-free flat)))
+    (k/times (i 0 5) (if (= (ga (fx+ (held) i)) 0) 0 (on-free (ga (fx+ (held) i)))))
+    (k/times (i 0 (g (held-pool))) (on-free (ga (fx+ (pooled) i))))
+    (if (= (ga (held-event)) 0) 0 (on-event-destroy (ga (held-event)))))
+  ;; Frees the ring slots from i on, up to the first empty one.
+  (def- free-ring! ((i i64)) -> i64 (!io !ffi)
+    (let ((host (if (fx= i (b/k-small "RT_BUCKET_RING")) 0 (ffi-read-u64 (elem (held-streams) "RtCudaStreamsState.pinned_meta[0]" i) 0))))
+      (if (= host 0) 0
+        (progn (on-host-free host) (on-free (ffi-read-u64 (elem (held-streams) "RtCudaStreamsState.dev_meta[0]" i) 0)) (free-ring! (fx+ i 1))))))
+
+  ;; ---- What the driver reads and sets ----
+
+  ;; Number k: a cell, or a fact of the session. Only the cells and its poison are left of a destroyed one.
+  (def bh5-get ((st int) (key i64)) -> i64 (!io !ffi)
+    (let ((num (lambda ((nm str)) -> i64 (small (st-fld st nm))))
+          (ss-num (lambda ((nm str)) -> i64 (small (b/fld (st-fld st "streams_state") (cat "RtCudaStreamsState." nm)))))
+          (yes (lambda ((ok bool)) -> i64 (if ok 1 0))))
+      (cond
+        ((or (fx< key 18) (fx>= key 50) (fx= key 33) (fx= key 34) (fx= key 40) (fx= key 41)) (g key))
+        ((on? (dead)) (if (fx= key 20) (g (was-poisoned)) 0))
+        (t (case key
+             ((18) (yes (not (= (ga (upload)) 0))))
+             ((19) (num "active_handles"))
+             ((20) (num "poisoned"))
+             ((21) (num "cu.is_capturing"))
+             ((22) (num "cu_pool_len"))
+             ((23) (let ((s (st-fld st "cu.stream"))) (cond ((= s (PR)) 2) ((= s (SI)) 1) (t 0))))
+             ((24) (ss-num "active_sid"))
+             ((25) (ss-num "meta_in_flight[0]"))
+             ((26) (ss-num "meta_in_flight[1]"))
+             ((27) (yes (= (b/fld (item (w/global "g_dist_groups") "RtDistGroup" 1) "RtDistGroup.nccl_comm") (CM))))
+             ((28) (b/k-small "RT_BUCKET_RING"))
+             ((30) (small (workspace-fld st "ws_bytes")))
+             ((31) (ss-num "meta_ring_idx"))
+             ((32) (ss-num "meta_needs_drain"))
+             ((35) (yes (not (= (b/fld (st-fld st "streams_state") "RtCudaStreamsState.flat_buf") 0))))
+             ((36) (ss-num "meta_ready"))
+             ((37) (num "dlpack_pool_ev_pending"))
+             (else (error (cat "bh5-get: no number " (str key)))))))))
+  ;; v, a count, as a fixnum.
+  (def- small ((v int)) -> i64 (if (fixnump v) v (error (cat "not a count: " (str v)))))
+  ;; Address of the first paged-attention workspace, or 0, and the same for its size.
+  (def bh5-workspace ((st int)) -> int (!io !ffi) (workspace-fld st "ws"))
+  (def- workspace-fld ((st int) (nm str)) -> int (!io !ffi)
+    (let ((pa (st-fld st "cu.paged_attn")))
+      (if (or (= pa 0) (= (b/fld pa "RtPagedAttnState.n_sws") 0)) 0 (b/fld pa (cat "RtPagedAttnState.sws[0]." nm)))))
+
+  ;; Sets number k.
+  (def bh5-set ((st int) (key i64) (v i64)) -> i64 (!io !ffi)
+    (cond ((or (fx< key 18) (fx= key (wedge)) (fx= key (bad-sync)) (fx= key (no-query))) (g! key v))
+          ((fx= key 20) (st! st (list (list "poisoned" v))) 0)
+          ((fx= key 43) (st! st (list (list "cu.is_mock" v))) 0)
+          (t (error (cat "bh5-set: no number " (str key))))))
+
+  ;; ---- What the driver calls ----
+
+  ;; Calls a function of the runtime that ends in the error code, the message and its size.
+  (defmacro checked-call (nm types ret &rest args) `(w/call ,nm (,@types c-ptr c-ptr u64) ,ret ,@args (bh5-code) (bh5-msg) 256))
+  ;; What such a function said in a C bool.
+  (def- truth ((r i64)) -> i64 (if (w/ok? r) 1 0))
+  ;; The streams state of the session.
+  (def- streams ((st int)) -> int (!io !ffi) (st-fld st "streams_state"))
+  ;; An unsigned handle that the runtime stores in a new cell, or 0 when f does not say 1.
+  (def- stored ((f (fn (int) bool (!io !ffi)))) -> int (!io !ffi) (k/scope (let ((out (k/zbuf 8))) (if (f out) (ffi-read-u64 out 0) 0))))
+
+  ;; STREAM_SET id.
+  (def- stream-set! ((st int) (id i64)) -> i64 (!io !ffi)
+    (k/scope
+      (let ((words (k/i64s (list (k/cstr "1") (k/cstr "1") (k/cstr "STREAM_SET") (k/cstr (str id))))))
+        (checked-call "rt_cuda_streams_try_dispatch" (c-ptr c-str c-ptr i32 c-ptr u64) i32 st "STREAM_SET" words 4 (k/buf 32) 32))))
+
+  ;; Gives the session the comm stream and group 1. mode 0, 2 and up: with the bucket kernels; 1, 2 and 4: with polls and aborts; 3 and
+  ;; up: without pinned memory, so that uploads are pageable.
+  (def- open-comm! ((st int) (mode i64)) -> i64 (!io !ffi)
+    (w/fields! (streams st) "RtCudaStreamsState" (list (list "comm_stream" (CM)) (list "has_comm_stream" 1)))
+    (w/fields! (item (w/global "g_dist_groups") "RtDistGroup" 1) "RtDistGroup" (list (list "active" 1) (list "is_nccl" 1) (list "nccl_comm" (CM))))
+    (w/fields! (w/global "g_nccl") "g_nccl" (list (list "loaded" 1)))
+    (if (fx= mode 1) nil (w/fields! (streams st) "RtCudaStreamsState" (list (list "bucket_mod" (a-module)))))
+    (if (or (fx= mode 1) (fx= mode 2) (fx= mode 4)) (open-queries!) nil)
+    (if (fx< mode 3) nil
+      (progn
+        (w/fields! (streams st) "RtCudaStreamsState" (list (list "cuMemHostAlloc" 0)))
+        (st! st (list (list "cu.cuMemcpyHtoD_v2" (ffi-callback on-pageable-upload ((d c-ptr) (from c-ptr) (n u64)) -> i32))))
+        (w/fields! (w/global "g_nccl") "g_nccl"
+          (list (list "ncclAllReduce"
+                      (ffi-callback on-allreduce ((from c-ptr) (to c-ptr) (n u64) (type i32) (op i32) (c c-ptr) (s c-ptr)) -> i32))))))
+    0)
+
+  ;; Sums the buckets of two tensors on the comm stream.
+  (def- bucket-sum! ((st int) (h0 int) (h1 int)) -> i64 (!io !ffi)
+    (k/scope
+      (truth (checked-call "rt_streams_bucket_async" (c-ptr i32 i32 c-str i32 i32 i32 c-ptr u8) u8 st 1 1 "sum" 0 0 2 (k/i64s (list h0 h1)) 0))))
+
+  ;; Makes sure of a paged-attention workspace of n bytes.
+  (def- paged-workspace! ((st int) (n int)) -> i64 (!io !ffi)
+    (if (= (st-fld st "cu.paged_attn") 0) (st! st (list (list "cu.paged_attn" (raw-calloc 1 (w/size "RtPagedAttnState"))))) 0)
+    (if (= (checked-call "rt_pa_ensure_ws" (c-ptr c-ptr u64) u64 st (st-fld st "cu.paged_attn") n) 0) 0 1))
+
+  ;; Asks for a repetition penalty over a history of n tokens.
+  (def- repetition-penalty! ((st int) (n int)) -> i64 (!io !ffi)
+    (k/scope
+      (let ((rq (w/new "W4bSmpReq")) (logits (w/new "RtSlot")) (history (w/new "RtSlot")))
+        (st! st (list (list "cu.sampling" (w/new "RtCudaSamplingCtx"))))
+        (w/fields! logits "RtSlot" (list (list "is_cuda" 1) (list "dev_ptr" (address 256)) (list "dtype" (b/k "DT_F32")) (list "numel" 16)))
+        (w/fields! history "RtSlot" (list (list "is_cuda" 1) (list "dev_ptr" (address 512)) (list "dtype" (b/k "DT_I32")) (list "numel" 2147483647)))
+        (w/call "rt_smp_req_init" (c-ptr u32) void rq 2)
+        (w/fields! rq "W4bSmpReq" (list (list "p[0]" 1) (list "p[1]" 16) (list "p[2]" n) (list "f[0]" 1.0)))
+        (let ((slots (+ rq (b/k-small "W4bSmpReq.slots"))))
+          (w/call "rt_smp_pack_slot" (c-ptr c-ptr) void slots logits)
+          (w/call "rt_smp_pack_slot" (c-ptr c-ptr) void (item slots "W4bSmpSlot" 1) history))
+        (let ((r (checked-call "rt_smp_exec" (c-ptr c-ptr) u8 st rq)))
+          (st! st (list (list "cu.sampling" 0)))
+          (truth r)))))
+
+  ;; Address of a new device block, stored at member nm of the session. Returns the status.
+  (def- alloc-at! ((st int) (nm str) (n i64)) -> i64 (!io !ffi) (on-alloc (+ st (b/k-small (cat "RtState." nm))) n))
+  (def- event-at! ((st int) (nm str)) -> i64 (!io !ffi) (on-event-create (+ st (b/k-small (cat "RtState." nm))) 0))
+
+  ;; Gives the session cuBLAS with one workspace.
+  (def- open-blas! ((st int)) -> i64 (!io !ffi)
+    (st! st (list (list "cublas.loaded" 1) (list "cublas.handle" (a-blas)) (list "cublas.n_ws" 1)
+                  (list "cublas.cublasSetStream_v2" (ffi-callback on-blas-stream ((h c-ptr) (s c-ptr)) -> i32))
+                  (list "cublas.cublasDestroy_v2" (ffi-callback on-blas-destroy ((h c-ptr)) -> i32))))
+    (alloc-at! st "cublas.ws[0].ptr" 64))
+  ;; A cuBLAS that takes the caller's workspaces, and a cuBLASLt handle.
+  (def- open-blas-lt! ((st int)) -> i64 (!io !ffi)
+    (let ((lt (raw-calloc 1 (w/size "RtCublasLt"))))
+      (w/fields! lt "RtCublasLt" (list (list "lib" (an-lt)) (list "handle" (an-lt))
+                                         (list "destroy" (ffi-callback on-lt-destroy ((h c-ptr)) -> i32))))
+      (st! st (list (list "cublaslt" lt)
+                    (list "cublas.cublasSetWorkspace_v2" (ffi-callback on-blas-workspace ((h c-ptr) (ws c-ptr) (n u64)) -> i32))))
+      0))
+
+  ;; Function for cuEventSynchronize.
+  (def- event-sync () -> int !ffi (ffi-callback on-event-sync ((e c-ptr)) -> i32))
+  ;; Eager DLPack work on DL (3), or a pool event that is stuck (1), ready after some polls (2) or cannot be polled (5).
+  (def- dlpack-work! ((st int) (mode i64)) -> i64 (!io !ffi)
+    (g! (wedge) mode)
+    (g! (polls) 0)
+    (st! st (list (list "cu.cuEventSynchronize" (event-sync))))
+    (w/fields! (w/global "g_nccl_p2p") "g_nccl_p2p" (list (list "cuEventQuery" (if (fx= mode 5) 0 (event-query)))))
+    (if (fx= mode 3) (st! st (list (list "dlpack_eager_stream" (DL)) (list "dlpack_eager_active" 1)))
+      (progn
+        (if (= (st-fld st "dlpack_pool_ev") 0) (event-at! st "dlpack_pool_ev") 0)
+        (st! st (list (list "dlpack_pool_stream" (SI)) (list "dlpack_pool_ev_pending" 1)))))
+    0)
+  ;; A column reduction with a pending event and a workspace, and the NVFP4 stream.
+  (def- column-reduction! ((st int)) -> i64 (!io !ffi)
+    (st! st (list (list "cu.cuEventSynchronize" (event-sync)) (list "cu.nvfp4_aux_stream" (NV)) (list "colred_ev_pending" 1)))
+    (event-at! st "colred_ev")
+    (alloc-at! st "colred_eager_ws" 64))
+
+  ;; Handle of an owned DLPack import, or 0.
+  (def- import-tensor! ((st int)) -> int (!io !ffi)
+    (stored (lambda ((out int)) -> bool
+              (fx= (w/call "dlp_alloc_external_slot" (c-ptr i32 i64 u8 c-ptr c-ptr c-ptr c-ptr c-ptr) i32 st (b/k-small "DT_F32") 4 1 0 (address 4096)
+                           (ffi-callback on-delete ((p c-ptr)) -> void) (DL) out)
+                   (b/k-small "RT_FFI_OK")))))
+  ;; Adopts a caller stream, NULL when null-new is 1, over the session's, which null-old makes NULL. One freed block has a live export.
+  (def- adopt-stream! ((st int) (null-new int) (null-old int)) -> i64 (!io !ffi)
+    (let ((pn (raw-calloc 1 (w/size "RtDlPin"))) (set-context (ffi-callback on-set-context ((ctx c-ptr)) -> i32)))
+      (ga! (driver-fn) set-context)
+      (ga! (pin) pn)
+      (w/fields! pn "RtDlPin" (list (list "refs" 2)))
+      (st! st (list (list "dlpack_saved_stream" (if (= null-old 0) (st-fld st "cu.stream") 0)) (list "cu.stream" (if (= null-new 0) (DL) 0))
+                    (list "dlpack_stream_active" 1) (list "cu.ctx" (CM)) (list "cu.cuCtxSetCurrent" set-context)
+                    (list "cu.cuDevicePrimaryCtxRetain" (ffi-callback on-retain ((out c-ptr) (dev i32)) -> i32))
+                    (list "cu.cuDevicePrimaryCtxRelease" (ffi-callback on-release ((dev i32)) -> i32)) (list "dl_zombies" pn)))
+      (on-alloc (+ pn (b/k-small "RtDlPin.dev_ptr")) 64)))
+  ;; Runs the export's deleter after destroy. 1 when a keepalive held the driver library for it. The block is this module's to free when
+  ;; the runtime did not.
+  (def- drop-export! () -> i64 (!io !ffi)
+    (let* ((pn (ga (pin))) (keep (b/fld pn "RtDlPin.keep")) (block (b/fld pn "RtDlPin.dev_ptr")) (freed (g (frees)))
+           (kept (and (= (b/fld pn "RtDlPin.kind") (b/k "RT_DLPIN_CUDA")) (not (= keep 0)) (not (= (b/fld keep "RtDlCudaKeep.dl") 0)))))
+      (w/call "rt_dl_pin_unref" (c-ptr) void pn)
+      (if (fx= (g (frees)) freed) (ga! (fx+ (held) 4) block) 0)
+      (if kept 1 0)))
+  ;; An async plan replay whose event never completes, though every stream polls idle.
+  (def- endless-replay! ((st int)) -> i64 (!io !ffi)
+    (let ((plan (raw-calloc 1 (w/size "RtCompiledPlan"))))
+      (on-event-create (+ (b/state) (fx* 8 (held-event))) 0)
+      (ffi-write-u64 (+ st (b/k-small "RtState.plans")) 8 plan)
+      (w/fields! plan "RtCompiledPlan" (list (list "cg_async_ev" (ga (held-event))) (list "cg_async_stream" (SI)) (list "cg_async_pending" 1)
+                                             (list "cg_async_ev_recorded" 1)))
+      (st! st (list (list "plan_async_maybe" 1) (list "cu.cuEventSynchronize" (event-sync))))
+      (w/fields! (w/global "g_nccl_p2p") "g_nccl_p2p" (list (list "cuEventQuery" (event-query))))
+      (g! (wedge) 1)))
+  ;; Forks to the aux stream, works there and joins: 1 when the join works, 0 when it does not, and -1 for any failure before it.
+  (def- aux-round-trip! ((st int)) -> i64 (!io !ffi)
+    (st! st (list (list "cu.cuStreamCreate" (ffi-callback on-stream-create ((out c-ptr) (flags u32)) -> i32))
+                  (list "cu.cuStreamWaitEvent" (ffi-callback on-wait-event ((s c-ptr) (e c-ptr) (flags u32)) -> i32))))
+    (if (and (w/ok? (checked-call "rt_cu_aux_fork" (c-ptr) u8 st)) (w/ok? (checked-call "rt_cu_aux_use" (c-ptr i32) u8 st 1))
+             (= (st-fld st "cu.stream") (AX)))
+      (truth (checked-call "rt_cu_aux_join" (c-ptr) u8 st)) -1))
+
+  ;; Makes the code and the message a pattern that no error has.
+  (def- clear-errors! () -> int !ffi (ffi-memset (bh5-code) 90 63) (ffi-memset (bh5-msg) 90 255))
+
+  ;; Handle of a new tensor of n floats, or of an owned DLPack import when n is 0. 0 when there is none.
+  (def bh5-tensor ((st int) (n i64)) -> int (!io !ffi)
+    (clear-errors!)
+    (if (fx= n 0) (import-tensor! st)
+      (stored (lambda ((out int)) -> bool
+                (fx> (w/call "rt_alloc_slot" (c-ptr i32 i64 c-ptr c-ptr u64) i32 st (b/k-small "DT_F32") n out (bh5-msg) 256) 0)))))
+
+  ;; Runs operation op on the session with arguments a and b.
+  (def bh5-call ((st int) (op i64) (a int) (b int)) -> i64 (!io !ffi)
+    (clear-errors!)
+    (case op
+      ((1) (truth (checked-call "rt_cgraph_begin" (c-ptr) u8 st)))
+      ((2) (checked-call "rt_cgraph_end" (c-ptr) i32 st))
+      ((3) (truth (checked-call "rt_cgraph_run" (c-ptr i32 u8 i32 u8) u8 st (k/signed32 a) 0 1 0)))
+      ((4) (truth (checked-call "rt_cgraph_free" (c-ptr i32) u8 st (k/signed32 a))))
+      ((5) (truth (w/call "rt_cgraph_abort_capture" (c-ptr) u8 st)))
+      ((6) (w/call "rt_alloc_slot" (c-ptr i32 i64 c-ptr c-ptr u64) i32 st (b/k-small "DT_F32") a 0 (bh5-msg) 256))
+      ((7) (w/call "rt_free_slot_idx" (c-ptr i32) void st (k/signed32 a)) 0)
+      ((8) (stream-set! st (k/signed32 a)))
+      ((9) (open-comm! st (k/signed32 a)))
+      ((10) (truth (checked-call "rt_streams_ensure_meta_ring" (c-ptr c-ptr) u8 st (streams st))))
+      ((11) (bucket-sum! st a b))
+      ((12) (finish! (CM)))
+      ((13) (paged-workspace! st a))
+      ((14) (w/call "rt_cuda_paged_attn_teardown" (c-ptr) void st) 0)
+      ((15) (repetition-penalty! st a))
+      ((16) (st! st (list (list "cu.cuThreadExchangeStreamCaptureMode" (ffi-callback on-capture-mode ((mode c-ptr)) -> i32)))) 0)
+      ((17) (w/call "rt_cgraph_shutdown_all" (c-ptr) void st) 0)
+      ((18) (open-blas! st))
+      ((20) (w/call "rt_free_slot_idx" (c-ptr i32) void st (w/call "rt_handle_slot" (u64) i32 a)) 0)
+      ((21) (dlpack-work! st (k/signed32 a)))
+      ((22) (truth (w/call "rt_streams_drain_all" (c-ptr u8) u8 st 0)))
+      ((23) (column-reduction! st))
+      ((24) (raw-free (streams st)) (st! st (list (list "streams_state" 0))) 0)
+      ((25) (aux-round-trip! st))
+      ((26) (st! st (list (list "cu.stream" (DL)))) 0)
+      ((27) (open-blas-lt! st))
+      ((28) (w/fields! (w/global "g_nccl_p2p") "g_nccl_p2p" (list (list "cuEventQuery" (if (= a 0) 0 (event-query))))) 0)
+      ((30) (adopt-stream! st a b))
+      ((31) (drop-export!))
+      ((32) (endless-replay! st))
+      (else (error (cat "bh5-call: no operation " (str op)))))))

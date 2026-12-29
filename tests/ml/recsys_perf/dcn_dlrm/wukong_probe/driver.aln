@@ -1,0 +1,184 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/wukong_probe/driver.aln
+;;; Launches four Wukong kernels straight through the CUDA driver library, with addresses and shapes that the runtime would refuse:
+;;; the forward kernel on slices that are only 2-byte aligned must agree with the aligned one bit for bit, and each guard must trap.
+;;; One mode is one process, because a trap ends its CUDA context.
+;;; Usage: driver <cuda | stand-in> <directory of the PTX files> <mode>
+;;; With "stand-in", stand_in.aln takes the place of the library, and the report says so and never claims a GPU result.
+
+(import str :as s)
+(import wukong_probe.stand_in :as stand-in)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-sinf "sinf" ((x f32)) -> f32)
+(extern-c c-cosf "cosf" ((x f32)) -> f32)
+
+;; ---- The driver library ----
+
+;; Its functions by name. RTLD_LAZY is 1 on every host that has the library.
+(def- open-cuda ((which str)) -> (map str int) !ffi
+  (if (equal which "stand-in") (progn (stand-in/open!) (stand-in/functions))
+    (let ((lib (c-dlopen "libcuda.so.1" 1)))
+      (k/chk! "dlopen of libcuda.so.1" (not (= lib 0)))
+      (look-up lib (list "cuInit" "cuDevicePrimaryCtxRetain" "cuCtxSetCurrent" "cuModuleLoadData" "cuModuleGetFunction" "cuMemAlloc_v2"
+                         "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuLaunchKernel" "cuCtxSynchronize") (map)))))
+(def- look-up ((lib int) (names (list str)) (acc (map str int))) -> (map str int) !ffi
+  (if (null names) acc
+    (let ((f (c-dlsym lib (car names)))) (k/chk! (car names) (not (= f 0))) (look-up lib (cdr names) (put acc (car names) f)))))
+
+;; Fails unless a call returned CUDA_SUCCESS.
+(def- ok! ((what str) (rc i64)) -> bool !ffi (k/chk! (cat what " failed: " (str rc)) (fx= rc 0)))
+;; The handle or address that f stores in a new cell, which holds a pattern before.
+(def- stored! ((what str) (f (fn (int) i64 !ffi))) -> int !ffi
+  (k/scope (let ((out (k/dirty 8 90))) (ok! what (f out)) (k/chk! (cat what " stored nothing") (not (k/filled? out 90 0 8))) (ffi-read-u64 out 0))))
+
+;; Makes the primary context of device 0 current.
+(def- open-context! ((cu (map str int))) -> bool !ffi
+  (ok! "cuInit" (call-c-fn (c-fn (u32) -> i32) (get cu "cuInit") 0))
+  (let ((ctx (stored! "cuDevicePrimaryCtxRetain"
+               (lambda ((out int)) -> i64 (call-c-fn (c-fn (c-ptr i32) -> i32) (get cu "cuDevicePrimaryCtxRetain") out 0)))))
+    (ok! "cuCtxSetCurrent" (call-c-fn (c-fn (c-ptr) -> i32) (get cu "cuCtxSetCurrent") ctx))))
+
+;; Kernel name of the PTX file at path.
+(def- kernel! ((cu (map str int)) (path str) (name str)) -> int (!ffi !fs-ro)
+  (let ((ptx (read-file path)))
+    (k/scope
+      (let* ((text (k/cstr ptx))
+             (m (stored! "cuModuleLoadData"
+                  (lambda ((out int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (get cu "cuModuleLoadData") out text)))))
+        (stored! (cat "cuModuleGetFunction of " name)
+          (lambda ((out int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (get cu "cuModuleGetFunction") out m name)))))))
+
+;; A device block of 2048 bytes, and copies of n bytes to and from the device.
+(def- block! ((cu (map str int))) -> int !ffi
+  (stored! "cuMemAlloc" (lambda ((out int)) -> i64 (call-c-fn (c-fn (c-ptr u64) -> i32) (get cu "cuMemAlloc_v2") out 2048))))
+(def- upload! ((cu (map str int)) (to int) (from int) (n i64)) -> bool !ffi
+  (ok! "cuMemcpyHtoD" (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (get cu "cuMemcpyHtoD_v2") to from n)))
+(def- download! ((cu (map str int)) (from int) (n i64)) -> int !ffi
+  (let ((to (k/dirty n 90)))
+    (ok! "cuMemcpyDtoH" (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (get cu "cuMemcpyDtoH_v2") to from n))
+    to))
+
+;; Launches gx blocks of bx threads. Every slice is an address and a length, each a parameter of 8 bytes, and the dims behind them
+;; have 4. Each parameter is a heap block of its size. Returns the status of the launch.
+(def- launch! ((cu (map str int)) (f int) (gx i64) (bx i64) (slices (list int)) (lengths (list int)) (dims (list i64))) -> i64 !ffi
+  (k/scope
+    (let ((params (k/i64s (append (slice-cells slices lengths) (dim-cells dims)))))
+      (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (get cu "cuLaunchKernel") f gx 1 1 bx 1 1 0 0 params 0))))
+(def- slice-cells ((slices (list int)) (lengths (list int))) -> (list int) !ffi
+  (if (null slices) nil (cons (k/i64s (list (car slices))) (cons (k/i64s (list (car lengths))) (slice-cells (cdr slices) (cdr lengths))))))
+(def- dim-cells ((dims (list i64))) -> (list int) !ffi (if (null dims) nil (cons (k/u32s (list (car dims))) (dim-cells (cdr dims)))))
+(def- sync ((cu (map str int))) -> i64 !ffi (call-c-fn (c-fn () -> i32) (get cu "cuCtxSynchronize")))
+
+;; ---- Numbers ----
+
+;; x as a float, which every step of the inputs is rounded to.
+(def- f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+;; Bits of a number as bf16, rounded to even, and the number of such bits.
+(def- bf16 ((x f64)) -> i64 (let ((u (f64->f32-bits x))) (fxshr (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 16)))
+(def- number ((bits i64)) -> f64 (f32-bits->f64 (fx* 65536 bits)))
+;; Element i of a bf16 array as a number.
+(def- bf ((p int) (i i64)) -> f64 !ffi (number (ffi-read-u16 p (fx* 2 i))))
+
+;; An array of n bf16 numbers: scale times the sine, or cosine, of step i + start in floats.
+(def- wave ((n i64) (sine bool) (scale f64) (step f64) (start f64)) -> int !ffi
+  (let ((p (k/buf (fx* 2 n))))
+    (k/times (i 0 n)
+      (let ((x (f32 (f64+ (f32 (f64* (f32 step) (f64 i))) (f32 start)))))
+        (ffi-write-u16 p (fx* 2 i) (bf16 (f64* (f32 scale) (if sine (c-sinf x) (c-cosf x)))))))
+    p))
+
+;; The sum of a[i + n da] b[j + n db] for n below count, in doubles.
+(def- dot ((a (fn (i64) f64 !ffi)) (b (fn (i64) f64 !ffi)) (n i64) (count i64) (acc f64)) -> f64 !ffi
+  (if (fx= n count) acc (dot a b (fx+ n 1) count (f64+ acc (f64* (a n) (b n))))))
+
+;; Compares n elements of the aligned and the unaligned result with (reference i): all finite, bit for bit the same, and close to
+;; the reference. Returns the largest error, or worst when that is larger.
+(def- compare! ((tag str) (aligned int) (shifted int) (reference (fn (i64) f64 !ffi)) (i i64) (n i64) (worst f64)) -> f64 !ffi
+  (if (fx= i n) worst
+    (let* ((v1 (bf aligned i)) (v2 (bf shifted i)) (r (reference i)) (at-i (cat tag "[" (str i) "]")) (e (k/magnitude (f64- v2 r))))
+      (k/chk! (cat at-i " is finite") (and (k/finite? v1) (and (k/finite? v2) (k/finite? r))))
+      (k/chk! (cat at-i " agrees with the aligned launch") (fx= (ffi-read-u16 aligned (fx* 2 i)) (ffi-read-u16 shifted (fx* 2 i))))
+      (compare! tag aligned shifted reference (fx+ i 1) n (if (f64> e worst) e worst)))))
+
+;; ---- Modes ----
+
+;; The forward kernel on batches of 2, 8 tokens of length 16, rank 8 and 8 compressed tokens: elements of X, Wy, Wc, Y, the compressed
+;; tokens and Z, and the shape.
+(def- lengths () -> (list int) (list 256 64 64 256 256 128))
+(def- fwd-dims () -> (list i64) (list 2 8 16 8 8))
+
+;; Runs it on the slices ps and returns its three results.
+(def- forward! ((cu (map str int)) (f int) (ps (list int)) (x int) (wy int) (wc int)) -> (list int) !ffi
+  (upload! cu (nth 0 ps) x 512)
+  (upload! cu (nth 1 ps) wy 128)
+  (upload! cu (nth 2 ps) wc 128)
+  (ok! "launch" (launch! cu f 2 128 ps (lengths) (fwd-dims)))
+  (ok! "cuCtxSynchronize" (sync cu))
+  (list (download! cu (nth 3 ps) 512) (download! cu (nth 4 ps) 512) (download! cu (nth 5 ps) 256)))
+
+;; Element i of w X for eight rows of weights, and of X Y^T, where Y = Wy X is rounded to bf16 first.
+(def- mixed ((w int) (x int) (i i64)) -> f64 !ffi
+  (let ((batch (fx/ i 128)) (row (fxmod (fx/ i 16) 8)) (col (fxmod i 16)))
+    (dot (lambda ((n i64)) -> f64 (bf w (fx+ (fx* 8 row) n))) (lambda ((n i64)) -> f64 (bf x (fx+ (fx* 16 (fx+ (fx* 8 batch) n)) col))) 0 8 0.0)))
+(def- interaction ((x int) (wy int) (i i64)) -> f64 !ffi
+  (let* ((batch (fx/ i 64)) (row (fx* 16 (fx+ (fx* 8 batch) (fxmod (fx/ i 8) 8)))) (col (fx* 16 (fx+ (fx* 8 batch) (fxmod i 8)))))
+    (dot (lambda ((n i64)) -> f64 (bf x (fx+ row n))) (lambda ((n i64)) -> f64 (number (bf16 (mixed wy x (fx+ col n))))) 0 16 0.0)))
+
+;; Slices that start 2 bytes into their blocks take the scalar path instead of 16-byte loads. Returns the largest error.
+(def- check-alignment! ((cu (map str int)) (f int) (ps (list int))) -> f64 !ffi
+  (let* ((x (wave 256 t 0.25 0.37 0.5)) (wy (wave 64 nil 0.3 0.51 0.2)) (wc (wave 64 t -0.28 0.43 0.8)) (a (forward! cu f ps x wy wc))
+         (b (forward! cu f (map-list (lambda ((p int)) -> int (+ p 2)) ps) x wy wc))
+         (e1 (compare! "Y" (nth 0 a) (nth 0 b) (lambda ((i i64)) -> f64 (mixed wy x i)) 0 256 0.0))
+         (e2 (compare! "LCB" (nth 1 a) (nth 1 b) (lambda ((i i64)) -> f64 (mixed wc x i)) 0 256 e1))
+         (e3 (compare! "Z" (nth 2 a) (nth 2 b) (lambda ((i i64)) -> f64 (interaction x wy i)) 0 128 e2)))
+    (k/chk! (cat "largest error " (str e3)) (f64< e3 2.5e-2))
+    e3))
+
+;; The traps by mode: PTX file, kernel, threads of a block, grid, how far the first slice is shifted, lengths, and 32-bit parameters. A
+;; length of 2^32 - 1 keeps the check of the slices from hiding the guard that is meant: a K + L that wraps to 1, and 2^32 - 2 tokens.
+(def- big () -> i64 4294967295)
+(def- trap-launch ((mode str)) -> (list any)
+  (cond
+    ((equal mode "trap-odd1") (list "tc_fwd" "wukong_fmb_lcb_fwd_tc_bf16" 128 2 1 (lengths) (fwd-dims)))
+    ((equal mode "trap-tc-fwd-kn-ovf") (list "tc_fwd" "wukong_fmb_lcb_fwd_tc_bf16" 128 1 0 (many (big) 6) (list 1 1 1 4294967281 16)))
+    ((equal mode "trap-tc-bwd-kn-ovf") (list "tc_bwd" "wukong_fmb_lcb_bwd_tc_bf16" 128 1 0 (many (big) 10) (list 1 1 1 4294967281 16 1)))
+    ((equal mode "trap-crl-bwd-bn-i32max")
+     (list "crl_bwd_f32" "wukong_concat_res_ln_bwd_t_f32" 256 1 0 (many (big) 12) (list 2147483647 1 1 1 1 0)))
+    ((equal mode "trap-bx128")
+     (list "crl_f32" "wukong_concat_res_ln_t_f32" 128 1 0 (list 64 64 128 32 32 128 4 4) (list 2 1 1 32 0 (f64->f32-bits 1.0e-5))))
+    (t (error (cat "unknown mode " mode)))))
+(def- many ((v i64) (n i64)) -> (list int) (if (fx= n 0) nil (cons v (many v (fx- n 1)))))
+
+;; The guard that the stand-in must see violated in each mode, and no other (launch-guards of stand_in.aln).
+(def- guard-of ((mode str)) -> i64
+  (cond ((equal mode "align-fallback") 0) ((equal mode "trap-odd1") 2) ((equal mode "trap-bx128") 1)
+        ((equal mode "trap-crl-bwd-bn-i32max") 16) (t 8)))
+
+;; Helpers for lists of addresses.
+(def- map-list ((f (fn (int) int)) (xs (list int))) -> (list int) (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+(def- first-n ((xs (list int)) (n i64)) -> (list int) (if (fx= n 0) nil (cons (car xs) (first-n (cdr xs) (fx- n 1)))))
+(def- blocks! ((cu (map str int)) (n i64)) -> (list int) !ffi (if (fx= n 0) nil (let ((p (block! cu))) (cons p (blocks! cu (fx- n 1))))))
+
+;; Runs one mode and reports it.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let* ((av (sys-argv)) (which (nth 1 av)) (dir (nth 2 av)) (mode (nth 3 av)) (parity (equal mode "align-fallback"))
+         (tr (trap-launch (if parity "trap-odd1" mode))))
+    (k/chk! "which library" (or (equal which "cuda") (equal which "stand-in")))
+    (k/scope
+      (let ((cu (open-cuda which)))
+        (open-context! cu)
+        (let* ((f (kernel! cu (cat dir "/" (str (nth 0 tr)) ".ptx") (str (nth 1 tr)))) (ps (blocks! cu 12)) (lens (nth 5 tr)) (n (len lens))
+               (slices (first-n (cons (+ (car ps) (nth 4 tr)) (cdr ps)) n))
+               (what (if parity
+                       (cat "+2B tc_fwd bf16 v4/u32->scalar fallback bit-exact & finite: max_err=" (str (check-alignment! cu f (first-n ps 6))))
+                       (let* ((rc (launch! cu f (nth 3 tr) (nth 2 tr) slices lens (nth 6 tr))) (src (sync cu)))
+                         (k/chk! (cat mode " expected launch=0 sync=719, got launch=" (str rc) " sync=" (str src)) (and (fx= rc 0) (fx= src 719)))
+                         (cat "driver " mode " trapped (launch=0 sync=719)")))))
+          (if (equal which "cuda") (print (cat "[OK] " what))
+            (progn
+              (k/chk! (cat "violated guards " (str (stand-in/guards))) (= (stand-in/guards) (guard-of mode)))
+              (print (cat "[STAND-IN, no GPU] " mode ": " (str (stand-in/calls)) " calls, digest " (str (stand-in/digest)))))))))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    0))

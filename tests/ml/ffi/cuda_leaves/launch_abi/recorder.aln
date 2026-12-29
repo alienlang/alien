@@ -1,0 +1,128 @@
+;;; tests/ml/ffi/cuda_leaves/launch_abi/recorder.aln
+;;; The CUDA functions of driver.aln. A plan lists the launches that must come, and each one is compared with it at once: its
+;;; function, grid, block, shared memory and stream, and every parameter at its size. A difference ends the process. Memsets are
+;;; recorded, and so are calls of the sm_100 kernels, whose dispatcher is a stand-in here.
+;;; C fields: W10Fa4TryIn mode p[0] b hq hkv sq sk d causal bshd scale_bits
+;;; C fields: RtState cu.flash.mod
+;;; C globals: RT_FLASH_TRAIN_FN
+;;; C constants: RT_FLASH_TRAIN_NFN
+
+(module launch_abi.recorder
+  (import bridge_access :as b)
+  (import whitebox_kit :as w)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export open! cell cell! at all-at plan! launch launched words? memsets? on-launch on-memset on-get-function expect-fa4!)
+
+  ;; Numbers that the callbacks share with the driver: launches so far, how many are planned and which one fails, its stream, memsets,
+  ;; the session, calls of the sm_100 dispatcher and its answer, and how far below its tagged value a handle is.
+  (def- names () -> (list sym) '(calls planned fail-at stream memsets session fa4-calls fa4-rc cut))
+  (def- index-of ((name sym) (xs (list sym)) (i i64)) -> i64
+    (cond ((null xs) (error (cat "recorder: no cell " (str name)))) ((eq (car xs) name) i) (t (index-of name (cdr xs) (fx+ i 1)))))
+  (def- cell-at ((name sym)) -> int !ffi (+ (b/state) (fx* 8 (index-of name (names) 0))))
+  ;; Reads and sets one. The stream and the session may use all 64 bits.
+  (def cell ((name sym)) -> int !ffi (ffi-read-u64 (cell-at name) 0))
+  (def cell! ((name sym) (v int)) -> bool !ffi (ffi-write-u64 (cell-at name) 0 v) t)
+  ;; Counts one up and returns the number before.
+  (def- count! ((name sym)) -> i64 !ffi (let ((n (ffi-read-i64-fx (cell-at name) 0))) (cell! name (fx+ n 1)) n))
+
+  ;; The handle or device address with these hexadecimal digits, counted from the base of open!, and a list of them.
+  (def at ((digits str)) -> int !ffi (- (w/tagged digits) (cell 'cut)))
+  (def all-at ((digits str)) -> (list int) !ffi (each-cut (w/all-tagged digits)))
+  (def- each-cut ((ps (list int))) -> (list int) !ffi (if (null ps) nil (cons (- (car ps) (cell 'cut)) (each-cut (cdr ps)))))
+
+  ;; Behind the cells: eight memsets of four words, the request that the sm_100 dispatcher must get, and the plan.
+  (def- memset-at ((i i64)) -> int !ffi (+ (b/state) (fx+ 72 (fx* 32 i))))
+  (def- fa4-at () -> int !ffi (+ (b/state) 328))
+  (def- row-at ((i i64)) -> int !ffi (+ (b/state) (fx+ 480 (fx* 176 i))))
+
+  ;; Makes the shared block, for handles and addresses that count from base. The scope around it frees it.
+  (def open! ((session int) (base int)) -> bool !ffi
+    (b/state! (k/zbuf 1024)) (cell! 'session session) (cell! 'cut (- (w/tagged "0") base)) t)
+
+  ;; One launch of a plan: the digits of its function and grid, block and shared memory, the mask of its 8-byte parameters in
+  ;; hexadecimal, and all parameters.
+  (def launch ((fn int) (gx i64) (gy i64) (bx i64) (shared i64) (wide str) (args (list int))) -> (list int)
+    (append (list fn gx gy bx shared (w/hex wide) (len args)) args))
+
+  ;; Stores the 64-bit words vs from word i on.
+  (def- put! ((p int) (i i64) (vs (list int))) -> bool !ffi (if (null vs) t (progn (k/w! p i (car vs)) (put! p (fx+ i 1) (cdr vs)))))
+  (def- put-rows! ((i i64) (rows (list (list int)))) -> i64 !ffi
+    (if (null rows) i (progn (put! (row-at i) 0 (car rows)) (put-rows! (fx+ i 1) (cdr rows)))))
+
+  ;; Starts over with this plan, whose launch number fail-at fails; -1 is none.
+  (def plan! ((rows (list (list int))) (fail-at i64)) -> bool !ffi
+    (k/chk! "three planned launches at most" (fx<= (len rows) 3))
+    (cell! 'planned (put-rows! 0 rows))
+    (cell! 'fail-at (fx+ fail-at 1))
+    (cell! 'calls 0) (cell! 'memsets 0) (cell! 'fa4-calls 0)
+    t)
+  ;; How many launches came since then.
+  (def launched () -> int !ffi (cell 'calls))
+
+  ;; Whether p holds the unsigned 64-bit words vs.
+  (def words? ((p int) (vs (list int))) -> bool !ffi (or (null vs) (and (= (ffi-read-u64 p 0) (car vs)) (words? (+ p 8) (cdr vs)))))
+
+  ;; Whether the memsets since then were exactly these: (address value count stream) each.
+  (def memsets? ((want (list (list int)))) -> bool !ffi (and (= (cell 'memsets) (len want)) (same-memsets? 0 want)))
+  (def- same-memsets? ((i i64) (want (list (list int)))) -> bool !ffi
+    (or (null want) (and (words? (memset-at i) (car want)) (same-memsets? (fx+ i 1) (cdr want)))))
+
+  ;; Compares parameters i to n - 1 with the plan.
+  (def- check-args! ((row int) (params int) (i i64) (n i64)) -> bool !ffi
+    (if (fx= i n) t
+      (let* ((p (ffi-read-u64 params (fx* 8 i))) (wide (fxand (fxshr (ffi-read-i64-fx row 40) i) 1))
+             (v (if (fx= wide 1) (ffi-read-u64 p 0) (ffi-read-u32 p 0)))
+             (want (ffi-read-u64 row (fx+ 56 (fx* 8 i)))))
+        (k/hook-chk! (cat "parameter " (str i) " of a launch is " (str v) ", not " (str want)) (= v want))
+        (check-args! row params (fx+ i 1) n))))
+  ;; cuLaunchKernel.
+  (def on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream int) (params int) (extra int)) -> i64 !ffi
+    (let* ((i (count! 'calls)) (row (row-at i)) (what (cat " of launch " (str i))))
+      (k/hook-chk! (cat "launch " (str i) " is planned") (< i (cell 'planned)))
+      (k/hook-chk! (cat "function" what) (= f (ffi-read-u64 row 0)))
+      (k/hook-chk! (cat "grid and block" what)
+        (and (= gx (ffi-read-u64 row 8)) (= gy (ffi-read-u64 row 16)) (fx= gz 1) (= bx (ffi-read-u64 row 24)) (fx= by 1) (fx= bz 1)))
+      (k/hook-chk! (cat "shared memory" what) (= shared (ffi-read-u64 row 32)))
+      (k/hook-chk! (cat "stream and options" what) (and (= stream (cell 'stream)) (= extra 0)))
+      (check-args! row params 0 (ffi-read-i64-fx row 48))
+      (if (= (cell 'fail-at) (fx+ i 1)) 1 0)))
+
+  ;; cuMemsetD32Async.
+  (def on-memset ((p int) (v i64) (n int) (stream int)) -> i64 !ffi
+    (let ((i (count! 'memsets)))
+      (k/hook-chk! "eight memsets at most" (fx< i 8))
+      (put! (memset-at i) 0 (list p v n stream))
+      0))
+
+  ;; cuModuleGetFunction: number i of the training kernels is function 0x100 + i from the base, and any other name or module fails.
+  (def on-get-function ((out int) (m int) (name int)) -> i64 (!io !ffi)
+    (let ((i (if (= m (b/fld (cell 'session) "RtState.cu.flash.mod")) (kernel-number (k/cstr-at name 256) 0) -1)))
+      (if (fx< i 0) 1 (progn (ffi-write-u64 out 0 (+ (at "100") i)) 0))))
+  (def- kernel-number ((name str) (i i64)) -> i64 (!io !ffi)
+    (cond ((fx= i (b/k-small "RT_FLASH_TRAIN_NFN")) -1)
+          ((equal name (k/cstr-at (ffi-read-u64 (b/addr "RT_FLASH_TRAIN_FN") (fx* 8 i)) 256)) i)
+          (t (kernel-number name (fx+ i 1)))))
+
+  ;; Sets the request that the sm_100 dispatcher must get, and its answer: 1 for a launch, 0 to decline and -1 for an error.
+  (def expect-fa4! ((ps (list int)) (shape (list int)) (scale int) (rc i64)) -> bool !ffi
+    (put! (fa4-at) 0 (append ps (append shape (list scale))))
+    (cell! 'fa4-rc (fx+ rc 1))
+    t)
+  ;; rt_fa4_sm100_try_dispatch, as rt_fa4_sm100_try_bf16_bwd calls it (mode 2).
+  (def- on-fa4 ((st int) (rq int) (code int) (msg int) (n int)) -> i64 (!io !ffi)
+    (let ((ps (+ rq (b/k-small "W10Fa4TryIn.p[0]"))) (rc (k/signed32 (- (cell 'fa4-rc) 1)))
+          (num (lambda ((nm str)) -> int (b/fld rq (cat "W10Fa4TryIn." nm)))))
+      (count! 'fa4-calls)
+      (k/hook-chk! "session and mode of an sm_100 request" (and (= st (cell 'session)) (= (num "mode") 2)))
+      (k/hook-chk! "addresses of an sm_100 request" (k/same-bytes? ps (fa4-at) 72))
+      (k/hook-chk! "shape and scale of an sm_100 request"
+        (words? (+ (fa4-at) 72)
+          (list (num "b") (num "hq") (num "hkv") (num "sq") (num "sk") (num "d") (num "causal") (num "bshd") (num "scale_bits"))))
+      (if (fx= rc -1)
+        (progn
+          (k/hook-chk! "room for the message" (>= n 32))
+          (k/copy! code (k/cstr "ERR_CUDA") 9)
+          (k/copy! msg (k/cstr "stand-in sm_100 error") 22))
+        0)
+      rc))
+  (export-c "launch_abi_fa4" on-fa4 ((st c-ptr) (rq c-ptr) (code c-ptr) (msg c-ptr) (n u64)) -> i32))

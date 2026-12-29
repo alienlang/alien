@@ -1,11 +1,14 @@
 ;;; tests/ml/w31_pure_drivers/whitebox_kit.aln
-;;; Access to the private state of the C runtime under test, by C name, for the m19 and m20 whitebox suites. Names resolve through
-;;; the bridge table that ml_rt_whitebox.aln writes for each suite; a missing one ends the process (bridge_access.aln).
+;;; Access to the private state of the C runtime under test, by C name. Names resolve through the bridge table of the suite; a missing
+;;; one ends the process (bridge_access.aln). The m19 and m20 whitebox suites use the first part, on a table that ml_rt_whitebox.aln
+;;; writes. The drivers that whitebox.aln builds use the second, on a table of the names in their headers; it also has handles that name
+;;; no memory.
 
 (module whitebox_kit
   (import str :as s)
   (import bridge_access :as ba)
-  (export open-table! k szof gaddr cfn rd wr! fget fgets fset! faddr wrong-fact owner-get owner-set! host-sym errno heap-bytes)
+  (export open-table! k szof gaddr cfn rd wr! fget fgets fset! faddr wrong-fact owner-get owner-set! host-sym errno heap-bytes
+          fn call size new fields! global hex tagged all-tagged handle handle? text ok? count-up times each-of each)
 
   (extern-c x-getenv "getenv" ((nm c-str)) -> c-ptr)
   (extern-c x-dlsym "dlsym" ((h c-ptr) (nm c-str)) -> c-ptr)
@@ -14,6 +17,7 @@
   (extern-c x-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
   (extern-c x-setvbuf "setvbuf" ((f c-ptr) (buf c-ptr) (mode i32) (n u64)) -> i32) ; mode 0 is _IOFBF everywhere
   (extern-c x-fflush "fflush" ((f c-ptr)) -> i32)
+  (extern-c x-keep "kit_push" ((p c-ptr) (n i64)) -> i64) ; of driver_state.als, which the drivers of whitebox.aln have
 
   ;; Loads the table that the runner names in WB_BRIDGE. It must run before the first lookup.
   (def open-table! () -> any (!io !ffi !fs-ro)
@@ -92,4 +96,72 @@
   (def- total ((x str) (i i64) (tag str) (nm str)) -> i64
     (let* ((e (string-find x tag i)) (key (cat " " nm "=\"")) (a (if (fx< e 0) -1 (string-find x key e))) (b (fx+ a (len key)))
            (z (if (fx< a 0) -1 (string-find x "\"" b))) (v (if (fx< z 0) nil (s/parse-int-strict (sub x b z)))))
-      (if (null v) (error (cat "malloc_info report has no " nm " of " tag)) v))))
+      (if (null v) (error (cat "malloc_info report has no " nm " of " tag)) v)))
+
+  ;; ---- For the drivers of whitebox.aln ----
+
+  ;; Address of a private function.
+  (def fn ((nm str)) -> int (!io !ffi) (ba/k (cat "fn:" nm)))
+
+  ;; (call "name" (parameter-type ...) result-type argument ...): calls a private function. A C bool is a u8.
+  (defmacro call (nm types ret &rest args) `(call-c-fn (c-fn ,types -> ,ret) (fn ,nm) ,@args))
+
+  ;; Bytes of a type or variable.
+  (def size ((nm str)) -> i64 (!io !ffi) (ba/k-small (cat "sizeof(" nm ")")))
+
+  ;; A zeroed record of exactly the size of a type, which the scope of driver_kit.aln that made it frees.
+  (def new ((ty str)) -> int (!io !ffi)
+    (let* ((n (size ty)) (p (x-calloc 1 n)))
+      (if (or (= p 0) (fx< (x-keep p n) 0)) (error "whitebox_kit: out of memory or blocks") p)))
+
+  ;; Address of a variable.
+  (def global ((nm str)) -> int (!io !ffi) (ba/addr nm))
+
+  ;; Bits of v as a member of w bytes: a float for 4, a double for 8.
+  (def- bits ((v any) (w i64)) -> int
+    (cond ((null v) 0) ((eq v t) 1) ((not (f64p v)) v) ((fx= w 4) (f64->f32-bits v)) (t (f64->bits v))))
+
+  ;; Stores each (member value) of vs in the record at p, whose type or variable is root, and returns p.
+  (def fields! ((p int) (root str) (vs (list any))) -> int (!io !ffi)
+    (if (null vs) p
+      (let ((nm (cat root "." (car (car vs)))))
+        (ba/fld! p nm (bits (cadr (car vs)) (ba/k-small (cat nm "#"))))
+        (fields! p root (cdr vs)))))
+
+  ;; The number with these hexadecimal digits, which may use all 64 bits.
+  (def hex ((digits str)) -> int (hex-from digits 0 0))
+  (def- hex-from ((digits str) (i i64) (acc int)) -> int
+    (if (fx= i (len digits)) acc
+      (let ((d (string-find "0123456789abcdef" (sub digits i (fx+ i 1)) 0)))
+        (if (fx< d 0) (error (cat "not hexadecimal: " digits)) (hex-from digits (fx+ i 1) (+ (* 16 acc) d))))))
+
+  ;; The handle or device address with these low digits and the top byte of an ARM64 tag, and a list of them. They name no memory.
+  (def tagged ((digits str)) -> int (+ (hex "b400000000000000") (hex digits)))
+  (def all-tagged ((digits str)) -> (list int) (tag-each (s/split-ws digits)))
+  (def- tag-each ((xs (list str))) -> (list int) (if (null xs) nil (cons (tagged (car xs)) (tag-each (cdr xs)))))
+
+  ;; Handle or device address i. Its top byte is an ARM64 tag, so losing a bit of it on the way shows, and it names no memory.
+  (def handle ((i i64)) -> int (+ 12970366926827094016 (fx* 256 i)))
+  ;; True for an address with exactly that tag.
+  (def handle? ((p int)) -> bool (= (/ p 72057594037927936) 180))
+
+  ;; The C string in the n bytes at p. One without an end is an error.
+  (def text ((p int) (n i64)) -> str !ffi
+    (let* ((all (ffi-read-str p n)) (z (string-find all (bytes-byte 0) 0)))
+      (if (fx< z 0) (error (cat "no NUL in " (str n) " bytes of text")) (sub all 0 z))))
+
+  ;; What a C function that returns _Bool said: only the low byte of its word counts.
+  (def ok? ((r i64)) -> bool (not (fx= (fxand r 255) 0)))
+
+  ;; The loops of driver_kit.aln for bodies that look up names, which may print.
+  (def count-up ((f (fn (i64) any (!io !ffi))) (i i64) (n i64)) -> bool (!io !ffi)
+    (if (fx>= i n) t (progn (f i) (count-up f (fx+ i 1) n))))
+  ;; (times (i from to) body ...): runs the body for i from one number up to, but not including, another.
+  (defmacro times (bind &rest body)
+    `(count-up (lambda ((,(car bind) i64)) -> any ,@body) ,(car (cdr bind)) ,(car (cdr (cdr bind)))))
+  ;; Calls f on each of xs in order.
+  (def each-of ((f (fn (any) any (!io !ffi))) (xs (list any))) -> bool (!io !ffi)
+    (if (null xs) t (progn (f (car xs)) (each-of f (cdr xs)))))
+  ;; (each (x xs) body ...): runs the body for every element of xs.
+  (defmacro each (bind &rest body)
+    `(each-of (lambda (,(car bind)) ,@body) ,(car (cdr bind)))))

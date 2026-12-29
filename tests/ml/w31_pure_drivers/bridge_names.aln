@@ -1,10 +1,14 @@
 ;;; tests/ml/w31_pure_drivers/bridge_names.aln
 ;;; The C names that each whitebox suite looks up through bridge_table.aln. A name that the image does not define fails the build
-;;; of the table, so a renamed field or function is reported before any suite runs.
+;;; of the table, so a renamed field or function is reported before any suite runs. A driver that whitebox.aln builds lists its
+;;; names in its own header or in those of its modules instead, on lines such as ";;; C fields: RtState cu.stream poisoned" (see
+;;; header-key).
 
 (module bridge_names
   (import m19_names :only (m19-keys m19-fields))
   (import m20_names :only (m20-keys m20-fields))
+  (import sh :as sh)
+  (import str :as s)
   (export names-of)
 
   ;; Macros and enumerators the m21 suites use.
@@ -557,9 +561,35 @@
   (def- paths ((rows (list (list str)))) -> (list str)
     (if (null rows) nil (append (wrap (cat (car (car rows)) ".") (cdr (car rows)) "") (paths (cdr rows)))))
 
-  ;; Keys of table nm: "NAME" for a constant, "root.path" for a field, "sizeof(X)", "&global", "fn:function", "tls:variable".
-  (def names-of ((nm str)) -> (list str)
+  ;; What a word x of a header line of this kind is called in the table. "C fields:" is followed by the type or variable that has them.
+  (def- header-key ((kind str) (x str)) -> str
+    (cond ((equal kind "constants:") x) ((equal kind "types:") (cat "sizeof(" x ")")) ((equal kind "globals:") (cat "&" x))
+          ((equal kind "functions:") (cat "fn:" x)) ((equal kind "thread-locals:") (cat "tls:" x))
+          (t (error (cat "unknown kind of C names: " kind)))))
+  ;; The names xs of one such line that acc lacks, added to it.
+  (def- header-keys ((kind str) (xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (let ((key (header-key kind (car xs)))) (header-keys kind (cdr xs) (if (member key acc) acc (cons key acc))))))
+  ;; Adds the names that the header lines ls list.
+  (def- header-names ((ls (list str)) (acc (list str))) -> (list str)
+    (let ((ws (if (and ls (s/starts-with (car ls) ";;; C ") (s/contains (car ls) ": ")) (cddr (s/split-ws (car ls))) nil)))
+      (cond ((null ls) acc)
+            ((null ws) (header-names (cdr ls) acc))
+            ((equal (car ws) "fields:") (header-names (cdr ls) (header-keys "constants:" (wrap (cat (cadr ws) ".") (cddr ws) "") acc)))
+            (t (header-names (cdr ls) (header-keys (car ws) (cdr ws) acc))))))
+
+  ;; Adds the names of each module that the lines ls import and that lies in dir, or in a directory beside it by its dotted name.
+  (def- module-names ((dir str) (ls (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null ls) acc
+      (let* ((ln (car ls)) (nm (if (s/starts-with ln "(import ") (s/replace-all (cadr (s/split-ws (s/replace-all ln ")" " "))) "." "/") ""))
+             (near (sh/path-join dir (cat nm ".aln"))) (path (if (s/contains nm "/") (sh/path-join (sh/dirname dir) (cat nm ".aln")) near)))
+        (module-names dir (cdr ls) (if (and (not (equal nm "")) (sh/file-p path)) (header-names (s/split-lines (read-file path)) acc) acc)))))
+
+  ;; Keys of table nm, or those that the header of driver nm, a file, and its modules list: "NAME" for a constant, "root.path" for a
+  ;; field, "sizeof(X)", "&global", "fn:function", "tls:variable".
+  (def names-of ((nm str)) -> (list str) !fs-ro
     (cond
+      ((s/ends-with nm ".aln") (let ((ls (s/split-lines (read-file nm)))) (module-names (sh/dirname nm) ls (header-names ls nil))))
       ((equal nm "m21")
        (append (m21-consts) (wrap "&" (append (m21-addrs) (m21-hook-words)) "")
                (wrap "sizeof(" (append (m21-sizes) (m21-hook-words)) ")") (wrap "fn:" (append (m21-fns) (m21-hook-fns)) "")

@@ -1,0 +1,100 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/w31_pure_drivers/whitebox.aln
+;;; Builds a program in which an Alien driver calls the private functions of a C source as it is, with no C of its own. The driver
+;;; reaches them, and the fields, constants and variables that its header lists, by name through bridge_access.aln.
+;;;
+;;;   whitebox.aln compile SOURCE OBJECT [--whole] [--divert FUNCTION=STAND-IN] COMPILER [FLAG...]
+;;;   whitebox.aln link DRIVER DIR OBJECT PROGRAM COMPILER [OBJECT-OR-FLAG...]
+;;;
+;;; compile writes OBJECT with its debug information, and its macros to OBJECT.macros. --whole keeps every static function, and
+;;; its C calling convention, for a driver to call. --divert makes the source's own calls of a static function go to a global one.
+;;; link compiles the driver, and the Typed Alien-S file of the same name when there is one, into DIR unless they are there. It
+;;; writes PROGRAM and its table PROGRAM.bridge, which the program gets as its first argument. Both commands take the whole output
+;;; of a leaf builder: compile skips its objects, and link its -D and -I flags. A step that fails is an error.
+;;; On Darwin, whose linker leaves the debug information behind, the table reads it from OBJECT.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+
+;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+(def- must! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Directory of the bridge, and that of the kit whose state the drivers keep.
+(def- here () -> str "tests/ml/w31_pure_drivers")
+(def- kits () -> str "tests/ml/runtime_leaves")
+
+;; The words of xs that a compile command (link false) or a link command takes.
+(def- words-for ((link bool) (xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((if link (or (s/starts-with (car xs) "-D") (s/starts-with (car xs) "-I")) (s/ends-with (car xs) ".o")) (words-for link (cdr xs)))
+        (t (cons (car xs) (words-for link (cdr xs))))))
+
+;; Flags that keep every static function of a source for the driver. Clang only does so without its optimizer.
+(def- whole-flags ((cc str)) -> (list str) !exec
+  (if (s/contains (must! "compiler version" (list cc "--version")) "clang") (ch/clang-emit-all-decls-flags (list cc) nil)
+    (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-toplevel-reorder" "-fno-var-tracking" "-Wno-maybe-uninitialized")))
+
+;; Compiles through assembly text, where each call of function from gets the target to. An assembler would bind them to the
+;; function in the same file for good.
+(def- compile-diverted! ((cmd (list str)) (obj str) (from str) (to str)) -> str (!fs-ro !exec !try)
+  (let ((asm (cat obj ".s")) (edited (cat obj ".diverted.s")))
+    (must! "compile to assembly" (append cmd (list "-S" "-o" asm)))
+    (must! "divert calls"
+      (list "/bin/sh" "-c" "sed -E \"$1\" \"$2\" > \"$3\" && ! cmp -s \"$2\" \"$3\"" "sh"
+            (cat "s/^([[:space:]]*(call|callq|bl)[[:space:]]+_?)" from "(@PLT)?[[:space:]]*$/\\1" to "\\3/") asm edited))
+    (must! "assemble" (list (car cmd) "-c" "-x" "assembler" edited "-o" obj))
+    (sh/rm-rf asm)
+    (sh/rm-rf edited)
+    obj))
+
+;; The compile command. from and to are "" when nothing is diverted.
+(def- compile! ((src str) (obj str) (whole bool) (from str) (to str) (cc str) (flags (list str))) -> i64 (!fs !fs-ro !exec !try)
+  (let ((cmd (append (list cc) flags (if whole (whole-flags cc) nil) (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" src))))
+    (write-file (cat obj ".macros") (must! "list macros" (append (list cc) flags (list "-E" "-dM" src))))
+    (if (equal from "") (must! (cat "compile " src) (append cmd (list "-c" "-o" obj))) (compile-diverted! cmd obj from to))
+    0))
+
+;; Reads the options of the compile command.
+(def- compile-args! ((src str) (obj str) (av (list str)) (whole bool) (from str) (to str)) -> i64 (!fs !fs-ro !exec !try)
+  (cond ((equal (car av) "--whole") (compile-args! src obj (cdr av) t from to))
+        ((equal (car av) "--divert")
+         (let ((names (s/split-char (cadr av) 61))) (compile-args! src obj (cddr av) whole (nth 0 names) (nth 1 names))))
+        (t (compile! src obj whole from to (car av) (words-for nil (cdr av))))))
+
+;; Compiles an Alien file into dir unless its object is there, with the machine code verified. Returns the object.
+(def- alien! ((dir str) (src str) (flags (list str))) -> str (!fs-ro !exec !try)
+  (let ((obj (sh/path-join dir (cat (sh/basename src) ".o"))))
+    (if (sh/file-p obj) nil
+      (must! (cat "compile " src)
+        (append (list (or (ch/find-tool "ALIEN_BIN" "build/alien" "alien") "alien") "--target" (ch/host-target) "-O2" "--verify-ir")
+                flags (list "--file" src "--out-obj" obj))))
+    obj))
+;; The same for a Typed Alien-S file.
+(def- leaf! ((dir str) (src str)) -> str (!fs-ro !exec !try)
+  (alien! dir src (list "--alien-s" "--allow-static-mut" "--allow-fp-simd")))
+
+;; The link command.
+(def- link! ((driver str) (dir str) (obj str) (exe str) (cc str) (link (list str))) -> i64 (!fs-ro !exec !try)
+  (let* ((own (cat (sub driver 0 (fx- (len driver) 4)) ".als"))
+         (main (alien! dir driver (list "--lib-dir" "lib" "--lib-dir" (here) "--lib-dir" (kits) "--lib-dir" (sh/dirname (sh/dirname driver)))))
+         (leaves (list (leaf! dir (sh/path-join (here) "c_bridge.als")) (leaf! dir (sh/path-join (kits) "w18_pure_drivers/driver_state.als")))))
+    (must! (cat "link " exe)
+      (append (list cc main) (if (sh/file-p own) (list (leaf! dir own)) nil) leaves (list obj) (words-for t link)
+              (list "-o" exe "-pthread" "-ldl" "-lm")))
+    (must! (cat "table of " exe)
+      (list (or (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run") "alien-run") "--lib-dir" "lib" "--lib-dir" (here)
+            (sh/path-join (here) "bridge_table.aln") driver exe
+            (if (s/contains (ch/host-target) "darwin") obj exe) (cat obj ".macros") (cat exe ".bridge")))
+    0))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv))) (verb (if (null av) "" (car av))) (n (len av)))
+    (cond ((and (equal verb "compile") (fx>= n 4)) (compile-args! (nth 1 av) (nth 2 av) (cdr (cddr av)) nil "" ""))
+          ((and (equal verb "link") (fx>= n 6)) (link! (nth 1 av) (nth 2 av) (nth 3 av) (nth 4 av) (nth 5 av) (cddr (cddr (cddr av)))))
+          (t (print-err "usage: whitebox.aln compile SOURCE OBJECT [OPTION...] COMPILER [FLAG...]")
+             (print-err "       whitebox.aln link DRIVER DIR OBJECT PROGRAM COMPILER [LINK...]")
+             2))))

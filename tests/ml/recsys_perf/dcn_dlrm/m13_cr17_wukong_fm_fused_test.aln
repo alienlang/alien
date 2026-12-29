@@ -7,6 +7,7 @@
 ;;;   * ptxas -v: all 30 active forward + backward kernel variants across 10 active kernel families
 ;;;     have 0 stack, 0 spill, and 0 warnings across sm_80 / sm_86 / sm_90 / sm_100 (using native
 ;;;     sm_90 emit for sm_90 and sm_100).
+;;;   * wukong_probe/driver.aln, the direct CUDA driver probe of Gate 2, on a stand-in for the library.
 ;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * Independent pure-Alien CPU FP64 Wukong-FM tolerance-based forward + backward parity (x_out,
 ;;;     dx, dw_y, dw_c, dw_proj, dw_fmb, db_fmb, dw_out, db_out) across odd, aligned, multi-tile TC
@@ -25,6 +26,8 @@
 (import ml.cuda_wukong_tc :as wktc)
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
+(import ml.cabi_harness :as ch)
 (import ml_common_helpers :as mh)
 (import ml_recsys_perf_common_pure_helpers :only (gen-f32))
 (import ml_recsys_perf_pure_helpers :only (p-refs))
@@ -936,133 +939,65 @@
   (print "[PASS] Gate 2c: live 719 trap guards across all 10 active kernel families (incl. BF16 TC SMEM-cap, gy=2/gz=2/upper-grid)")
   t)
 
-;; Header & CUDA driver loader helpers for standalone Gate 2d probe C program.
-(def- driver-probe-c-head () -> (list str)
-  (list
-    "#include <dlfcn.h>"
-    "#include <math.h>"
-    "#include <stdint.h>"
-    "#include <stdio.h>"
-    "#include <stdlib.h>"
-    "#include <string.h>"
-    "typedef int (*cu_init_t)(unsigned); typedef int (*cu_ret_t)(void**, int); typedef int (*cu_set_t)(void*);"
-    "typedef int (*cu_load_t)(void**, const void*); typedef int (*cu_fn_t)(void**, void*, const char*);"
-    "typedef int (*cu_alloc_t)(uint64_t*, size_t); typedef int (*cu_h2d_t)(uint64_t, const void*, size_t);"
-    "typedef int (*cu_d2h_t)(void*, uint64_t, size_t); typedef int (*cu_sync_t)(void);"
-    "typedef int (*cu_launch_t)(void*, unsigned,unsigned,unsigned, unsigned,unsigned,unsigned, unsigned, void*, void**, void**);"
-    "static uint16_t f2bf(float x){ uint32_t u; memcpy(&u,&x,4); return (uint16_t)((u + 0x7FFFu + ((u>>16)&1u)) >> 16); }"
-    "static float bf2f(uint16_t h){ uint32_t u = ((uint32_t)h)<<16; float f; memcpy(&f,&u,4); return f; }"
-    "static char *slurp(const char *p){ FILE *f=fopen(p,\"rb\"); if(!f) return NULL;"
-    "  fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);"
-    "  char *b=(char*)malloc((size_t)n+1); if(fread(b,1,(size_t)n,f)!=(size_t)n){fclose(f);free(b);return NULL;}"
-    "  b[n]=0; fclose(f); return b; }"
-    "static int chk_vec(const char *tag, const uint16_t *a, const uint16_t *b, const double *ref, int n, double *me){"
-    "  for(int i=0;i<n;i++){"
-    "    double v1=(double)bf2f(a[i]), v2=(double)bf2f(b[i]), r=ref[i];"
-    "    if(!isfinite(v1)||!isfinite(v2)||!isfinite(r)){fprintf(stderr,\"%s nonfinite at %d: %g %g %g\\n\",tag,i,v1,v2,r); return 1;}"
-    "    if(a[i]!=b[i]){fprintf(stderr,\"%s align vs +2B bit mismatch at %d: 0x%04x vs 0x%04x\\n\",tag,i,a[i],b[i]); return 1;}"
-    "    double e=fabs(v2-r); if(e>*me) *me=e;"
-    "  }"
-    "  return 0;"
-    "}"
-    "static int expect_719(const char *mode, int rc, int src){"
-    "  if(rc != 0 || src != 719){fprintf(stderr,\"%s expected launch=0 sync=719, got launch=%d sync=%d\\n\",mode,rc,src); return 1;}"
-    "  printf(\"[OK] driver %s trapped (launch=0 sync=719)\\n\", mode); return 0;"
-    "}"))
+;; Directory of the direct CUDA driver probe.
+(def- probe-dir () -> str "tests/ml/recsys_perf/dcn_dlrm/wukong_probe")
 
-;; Standalone C CUDA driver probe source:
-;; - align-fallback: wukong_fmb_lcb_fwd_tc_bf16 (D=16, 16B-aligned v4.u32 load + u32 store vs +2B scalar b16 fallback, NaN/Inf-checked)
-;; - trap-odd1, trap-bx128, trap-crl-bwd-bn-i32max, trap-tc-fwd-kn-ovf, trap-tc-bwd-kn-ovf: exact launch=0 sync=719
-;;   with len=4294967295ULL so each overflow guard is isolated from slice-length / product / SMEM checks.
-(def- driver-probe-c () -> str
-  (string-join
-    (append
-      (driver-probe-c-head)
-      (list
-        "int main(int argc, char **argv){"
-        "  if(argc<3) return 2; const char *dir=argv[1], *mode=argv[2];"
-        "  void *lib=dlopen(\"libcuda.so.1\", RTLD_LAZY); if(!lib){fprintf(stderr,\"dlopen failed\\n\"); return 1;}"
-        "  cu_init_t cuInit=(cu_init_t)dlsym(lib,\"cuInit\"); cu_ret_t cuRet=(cu_ret_t)dlsym(lib,\"cuDevicePrimaryCtxRetain\");"
-        "  cu_set_t cuSet=(cu_set_t)dlsym(lib,\"cuCtxSetCurrent\"); cu_load_t cuLoad=(cu_load_t)dlsym(lib,\"cuModuleLoadData\");"
-        "  cu_fn_t cuFn=(cu_fn_t)dlsym(lib,\"cuModuleGetFunction\"); cu_alloc_t cuAlloc=(cu_alloc_t)dlsym(lib,\"cuMemAlloc_v2\");"
-        "  cu_h2d_t cuH2D=(cu_h2d_t)dlsym(lib,\"cuMemcpyHtoD_v2\"); cu_d2h_t cuD2H=(cu_d2h_t)dlsym(lib,\"cuMemcpyDtoH_v2\");"
-        "  cu_launch_t cuLaunch=(cu_launch_t)dlsym(lib,\"cuLaunchKernel\"); cu_sync_t cuSync=(cu_sync_t)dlsym(lib,\"cuCtxSynchronize\");"
-        "  void *ctx=NULL; if(cuInit(0)||cuRet(&ctx,0)||cuSet(ctx)){fprintf(stderr,\"cuCtx failed\\n\"); return 1;}"
-        "  char path[512]; const char *fnm=NULL;"
-        "  if(!strcmp(mode,\"align-fallback\")||!strcmp(mode,\"trap-odd1\")||!strcmp(mode,\"trap-tc-fwd-kn-ovf\")){"
-        "    snprintf(path,sizeof(path),\"%s/tc_fwd.ptx\",dir); fnm=\"wukong_fmb_lcb_fwd_tc_bf16\";"
-        "  } else if(!strcmp(mode,\"trap-tc-bwd-kn-ovf\")){"
-        "    snprintf(path,sizeof(path),\"%s/tc_bwd.ptx\",dir); fnm=\"wukong_fmb_lcb_bwd_tc_bf16\";"
-        "  } else if(!strcmp(mode,\"trap-crl-bwd-bn-i32max\")){"
-        "    snprintf(path,sizeof(path),\"%s/crl_bwd_f32.ptx\",dir); fnm=\"wukong_concat_res_ln_bwd_t_f32\";"
-        "  } else if(!strcmp(mode,\"trap-bx128\")){"
-        "    snprintf(path,sizeof(path),\"%s/crl_f32.ptx\",dir); fnm=\"wukong_concat_res_ln_t_f32\";"
-        "  } else { fprintf(stderr,\"unknown mode %s\\n\",mode); return 2; }"
-        "  char *ptx=slurp(path); if(!ptx){fprintf(stderr,\"open %s failed\\n\",path); return 1;}"
-        "  void *mod=NULL, *fn=NULL; if(cuLoad(&mod,ptx)||cuFn(&fn,mod,fnm)){fprintf(stderr,\"load %s failed\\n\",fnm); return 1;}"
-        "  free(ptx);"
-        "  uint64_t p[12]={0}; for(int i=0;i<12;i++) if(cuAlloc(&p[i], 2048)) return 1;"
-        "  if(!strcmp(mode,\"align-fallback\")){"
-        "    uint32_t B=2, N=8, D=16, K=8, Nl=8;"
-        "    uint64_t lx=256, lwy=64, lwc=64, ly=256, ll=256, lz=128;"
-        "    uint16_t hx[256], hwy[64], hwc[64], hy1[256], hl1[256], hz1[128], hy2[256], hl2[256], hz2[128];"
-        "    for(int i=0;i<256;i++) hx[i]=f2bf(0.25f*sinf(0.37f*(float)i+0.5f));"
-        "    for(int i=0;i<64;i++){ hwy[i]=f2bf(0.3f*cosf(0.51f*(float)i+0.2f)); hwc[i]=f2bf(-0.28f*sinf(0.43f*(float)i+0.8f)); }"
-        "    cuH2D(p[0],hx,sizeof(hx)); cuH2D(p[1],hwy,sizeof(hwy)); cuH2D(p[2],hwc,sizeof(hwc));"
-        "    void *a1[17]={&p[0],&lx,&p[1],&lwy,&p[2],&lwc,&p[3],&ly,&p[4],&ll,&p[5],&lz,&B,&N,&D,&K,&Nl};"
-        "    if(cuLaunch(fn,B,1,1,128,1,1,0,NULL,a1,NULL)||cuSync()){fprintf(stderr,\"aligned tc_fwd failed\\n\"); return 1;}"
-        "    cuD2H(hy1,p[3],sizeof(hy1)); cuD2H(hl1,p[4],sizeof(hl1)); cuD2H(hz1,p[5],sizeof(hz1));"
-        "    uint64_t q0=p[0]+2, q1=p[1]+2, q2=p[2]+2, q3=p[3]+2, q4=p[4]+2, q5=p[5]+2;"
-        "    cuH2D(q0,hx,sizeof(hx)); cuH2D(q1,hwy,sizeof(hwy)); cuH2D(q2,hwc,sizeof(hwc));"
-        "    void *a2[17]={&q0,&lx,&q1,&lwy,&q2,&lwc,&q3,&ly,&q4,&ll,&q5,&lz,&B,&N,&D,&K,&Nl};"
-        "    if(cuLaunch(fn,B,1,1,128,1,1,0,NULL,a2,NULL)||cuSync()){fprintf(stderr,\"+2B tc_fwd fallback failed\\n\"); return 1;}"
-        "    cuD2H(hy2,q3,sizeof(hy2)); cuD2H(hl2,q4,sizeof(hl2)); cuD2H(hz2,q5,sizeof(hz2));"
-        "    double ry[256], rl[256], rz[128], me=0.0;"
-        "    for(uint32_t b=0;b<B;b++){"
-        "      for(uint32_t k=0;k<K;k++) for(uint32_t d=0;d<D;d++){"
-        "        double s=0.0; for(uint32_t n=0;n<N;n++) s+=(double)bf2f(hwy[k*N+n])*(double)bf2f(hx[(b*N+n)*D+d]);"
-        "        ry[(b*K+k)*D+d]=s;"
-        "      }"
-        "      for(uint32_t c=0;c<Nl;c++) for(uint32_t d=0;d<D;d++){"
-        "        double s=0.0; for(uint32_t n=0;n<N;n++) s+=(double)bf2f(hwc[c*N+n])*(double)bf2f(hx[(b*N+n)*D+d]);"
-        "        rl[(b*Nl+c)*D+d]=s;"
-        "      }"
-        "      for(uint32_t n=0;n<N;n++) for(uint32_t k=0;k<K;k++){"
-        "        double s=0.0; for(uint32_t d=0;d<D;d++) s+=(double)bf2f(hx[(b*N+n)*D+d])*(double)bf2f(f2bf((float)ry[(b*K+k)*D+d]));"
-        "        rz[(b*N+n)*K+k]=s;"
-        "      }"
-        "    }"
-        "    if(chk_vec(\"Y\",hy1,hy2,ry,256,&me)||chk_vec(\"LCB\",hl1,hl2,rl,256,&me)||chk_vec(\"Z\",hz1,hz2,rz,128,&me)) return 1;"
-        "    if(!(me < 2.5e-2)){fprintf(stderr,\"tc_fwd fallback parity fail me=%g\\n\",me); return 1;}"
-        "    printf(\"[OK] +2B tc_fwd bf16 v4/u32->scalar fallback bit-exact & finite: max_err=%.4g\\n\", me); return 0;"
-        "  }"
-        "  uint64_t big=4294967295ULL;"
-        "  if(!strcmp(mode,\"trap-odd1\")){"
-        "    uint32_t B=2,N=8,D=16,K=8,Nl=8; uint64_t q0=p[0]+1, lx=256,lwy=64,lwc=64,ly=256,ll=256,lz=128;"
-        "    void *a[17]={&q0,&lx,&p[1],&lwy,&p[2],&lwc,&p[3],&ly,&p[4],&ll,&p[5],&lz,&B,&N,&D,&K,&Nl};"
-        "    int rc=cuLaunch(fn,B,1,1,128,1,1,0,NULL,a,NULL); return expect_719(mode,rc,cuSync());"
-        "  }"
-        "  if(!strcmp(mode,\"trap-tc-fwd-kn-ovf\")){"
-        "    uint32_t B=1,N=1,D=1,K=4294967281u,Nl=16u;"
-        "    void *a[17]={&p[0],&big,&p[1],&big,&p[2],&big,&p[3],&big,&p[4],&big,&p[5],&big,&B,&N,&D,&K,&Nl};"
-        "    int rc=cuLaunch(fn,1,1,1,128,1,1,0,NULL,a,NULL); return expect_719(mode,rc,cuSync());"
-        "  }"
-        "  if(!strcmp(mode,\"trap-tc-bwd-kn-ovf\")){"
-        "    uint32_t B=1,N=1,D=1,K=4294967281u,Nl=16u,S=1;"
-        "    void *a[26]={&p[0],&big,&p[1],&big,&p[2],&big,&p[3],&big,&p[4],&big,&p[5],&big,&p[6],&big,&p[7],&big,&p[8],&big,&p[9],&big,&B,&N,&D,&K,&Nl,&S};"
-        "    int rc=cuLaunch(fn,1,1,1,128,1,1,0,NULL,a,NULL); return expect_719(mode,rc,cuSync());"
-        "  }"
-        "  if(!strcmp(mode,\"trap-crl-bwd-bn-i32max\")){"
-        "    uint32_t B=2147483647u,Nf=1,Nl=1,D=1,S=1,lt=0;"
-        "    void *a[30]={&p[0],&big,&p[1],&big,&p[2],&big,&p[3],&big,&p[4],&big,&p[5],&big,&p[6],&big,&p[7],&big,&p[8],&big,&p[9],&big,&p[10],&big,&p[11],&big,&B,&Nf,&Nl,&D,&S,&lt};"
-        "    int rc=cuLaunch(fn,1,1,1,256,1,1,0,NULL,a,NULL); return expect_719(mode,rc,cuSync());"
-        "  }"
-        "  uint32_t B=2,Nf=1,Nl=1,D=32,lt=0; float eps=1e-5f;"
-        "  uint64_t l_f=64,l_l=64,l_r=128,l_d=32,l_m=4;"
-        "  void *ab[22]={&p[0],&l_f,&p[1],&l_l,&p[2],&l_r,&p[3],&l_d,&p[4],&l_d,&p[5],&l_r,&p[6],&l_m,&p[7],&l_m,&B,&Nf,&Nl,&D,&lt,&eps};"
-        "  int rc=cuLaunch(fn,1,1,1,128,1,1,0,NULL,ab,NULL); return expect_719(mode,rc,cuSync());"
-        "}"))
-    "\n"))
+;; Runs a build step of the probe.
+(def- build-step! ((what str) (argv (list str))) -> bool !exec
+  (let ((r (sh/exec-cmd argv ""))) (check (cat what ": " (at r 1) (at r 2)) (fx= (at r 0) 0))))
+
+;; Writes the PTX files of the probe to dir, compiles wukong_probe/driver.aln for this host and links it with cc. Returns the program.
+(def- build-probe! ((dir str) (cc str)) -> str (!io !fs !exec !try)
+  (let ((alien (list "build/alien" "--target" (ch/host-target) "-O2" "--verify-ir")) (drv-o (sh/path-join dir "wukong_probe.o"))
+        (state-o (sh/path-join dir "driver_state.o")) (bin (sh/path-join dir "wukong_probe")))
+    (write-file (sh/path-join dir "tc_fwd.ptx") (wktc/wukong-fmb-lcb-fwd-tc-bf16-ptx))
+    (write-file (sh/path-join dir "tc_bwd.ptx") (wktc/wukong-fmb-lcb-bwd-tc-bf16-ptx))
+    (write-file (sh/path-join dir "crl_bwd_f32.ptx") (wktc/wukong-concat-res-ln-bwd-t-ptx 'f32))
+    (write-file (sh/path-join dir "crl_f32.ptx") (wktc/wukong-concat-res-ln-t-ptx 'f32))
+    (build-step! "compile wukong_probe/driver.aln"
+      (append alien (list "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" (sh/dirname (probe-dir))
+                          "--file" (cat (probe-dir) "/driver.aln") "--out-obj" drv-o)))
+    (build-step! "compile driver_state.als"
+      (append alien (list "--alien-s" "--allow-static-mut" "--allow-fp-simd"
+                          "--file" "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" "--out-obj" state-o)))
+    (build-step! "link wukong_probe" (list cc drv-o state-o "-o" bin "-ldl" "-lm" "-pthread"))
+    bin))
+
+;; Each mode of the probe with the number of CUDA calls that it makes and their digest, which covers every handle, address, size and
+;; parameter.
+(def- probe-modes () -> (list (list str))
+  '(("align-fallback" "33 calls, digest 437745770") ("trap-odd1" "19 calls, digest 592107834") ("trap-bx128" "19 calls, digest 3115168684")
+    ("trap-crl-bwd-bn-i32max" "19 calls, digest 1822914760") ("trap-tc-fwd-kn-ovf" "19 calls, digest 1023107359")
+    ("trap-tc-bwd-kn-ovf" "19 calls, digest 1515316527")))
+
+;; Runs the command prefix argv on every mode with the stand-in for CUDA, whose report is pinned.
+(def- run-stand-in! ((argv (list str)) (dir str) (modes (list (list str)))) -> bool !exec
+  (if (null modes) t
+    (let* ((mode (car (car modes))) (r (sh/exec-cmd (append argv (list "stand-in" dir mode)) "")) (want (cat "[STAND-IN, no GPU] " mode ": " (cadr (car modes)))))
+      (check (cat "probe " mode " on the stand-in (rc=" (str (at r 0)) "): " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)))
+      (run-stand-in! argv dir (cdr modes)))))
+
+;; Gate 1d: the probe's own calls and checks on a stand-in for CUDA, natively and under Memcheck. This says nothing about a GPU.
+(def- gate1d-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (sh/which "cc")) (vg (sh/which "valgrind")))
+    (if (null cc)
+      (progn (print "[SKIP] Gate 1d: cc not found for the CUDA driver probe") t)
+      (let ((bin (build-probe! dir (str cc))))
+        (run-stand-in! (list bin) dir (probe-modes))
+        (if (null vg) (print "[SKIP] Gate 1d Memcheck: valgrind not found")
+          (run-stand-in!
+            (vgs/valgrind-argv (str vg) dir
+              (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" bin))
+            dir (probe-modes)))
+        (print "[PASS] Gate 1d: CUDA driver probe on a stand-in library, no GPU (6 modes, pinned calls)")
+        t))))
+
+;; Runs mode after mode of the probe on the GPU.
+(def- run-probe! ((bin str) (dir str) (modes (list (list str)))) -> bool !exec
+  (if (null modes) t
+    (let* ((mode (car (car modes))) (r (sh/exec-cmd (list bin "cuda" dir mode) "")))
+      (check (cat "driver " mode ": " (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[OK] ")))
+      (run-probe! bin dir (cdr modes)))))
 
 ;; Runs direct CUDA driver probes in a private temp dir:
 ;; - +2B misaligned bf16 TC fwd v4.u32/u32->scalar fallback bit-exact & finite FP64 parity
@@ -1072,27 +1007,8 @@
   (let ((cc (sh/which "cc")))
     (if (null cc)
       (progn (print "[SKIP] Gate 2d: cc not found for direct CUDA driver probes") t)
-      (let* ((_w1 (write-file (sh/path-join dir "tc_fwd.ptx") (wktc/wukong-fmb-lcb-fwd-tc-bf16-ptx)))
-             (_w2 (write-file (sh/path-join dir "tc_bwd.ptx") (wktc/wukong-fmb-lcb-bwd-tc-bf16-ptx)))
-             (_w3 (write-file (sh/path-join dir "crl_bwd_f32.ptx") (wktc/wukong-concat-res-ln-bwd-t-ptx 'f32)))
-             (_w4 (write-file (sh/path-join dir "crl_f32.ptx") (wktc/wukong-concat-res-ln-t-ptx 'f32)))
-             (src (sh/path-join dir "wk_drv_probe.c"))
-             (bin (sh/path-join dir "wk_drv_probe"))
-             (_wc (write-file src (driver-probe-c)))
-             (rc (sh/exec-cmd (list cc "-O2" src "-o" bin "-ldl" "-lm") ""))
-             (_cb (check (cat "compile wk_drv_probe: " (at rc 2)) (fx= (at rc 0) 0)))
-             (r1 (sh/exec-cmd (list bin dir "align-fallback") ""))
-             (_c1 (check (cat "driver align-fallback: " (at r1 2)) (fx= (at r1 0) 0)))
-             (r2 (sh/exec-cmd (list bin dir "trap-odd1") ""))
-             (_c2 (check (cat "driver trap-odd1: " (at r2 2)) (fx= (at r2 0) 0)))
-             (r3 (sh/exec-cmd (list bin dir "trap-bx128") ""))
-             (_c3 (check (cat "driver trap-bx128: " (at r3 2)) (fx= (at r3 0) 0)))
-             (r4 (sh/exec-cmd (list bin dir "trap-crl-bwd-bn-i32max") ""))
-             (_c4 (check (cat "driver trap-crl-bwd-bn-i32max: " (at r4 2)) (fx= (at r4 0) 0)))
-             (r5 (sh/exec-cmd (list bin dir "trap-tc-fwd-kn-ovf") ""))
-             (_c5 (check (cat "driver trap-tc-fwd-kn-ovf: " (at r5 2)) (fx= (at r5 0) 0)))
-             (r6 (sh/exec-cmd (list bin dir "trap-tc-bwd-kn-ovf") ""))
-             (_c6 (check (cat "driver trap-tc-bwd-kn-ovf: " (at r6 2)) (fx= (at r6 0) 0))))
+      (progn
+        (run-probe! (build-probe! dir (str cc)) dir (probe-modes))
         (print "[PASS] Gate 2d: direct CUDA driver probes (+2B tc_fwd v4/u32->scalar bit-exact & finite parity; exact 719 on +1B odd, blockDim=128, isolated B*N>INT32_MAX & K+Nlcb wrap)")
         t))))
 
@@ -1156,7 +1072,8 @@
   (let* ((dir (sh/mktemp-dir "alien-cr17-w2"))
          (_g1a (gate1a-caps!))
          (_g1b (gate1b-fail-closed!))
-         (_g1c (gate1c-ptxas! dir)))
+         (_g1c (gate1c-ptxas! dir))
+         (_g1d (gate1d-probe! dir)))
     (if (and (mh/cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
       (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
       (let* ((bin (mh/daemon-bin))
