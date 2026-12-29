@@ -1,5 +1,5 @@
 ;;; Differential host driver for the media gate, with a sequential Alien model of its public contract.
-;;; The model shares only the deterministic callbacks with the C/Alien-S implementation.
+;;; The model shares only the deterministic callbacks with the Alien-S implementation.
 
 (import bridges.core_guard_words :only (arm-guards guards-watch?))
 (import studio.os_media_gate_parity_fixture :only (World-base check guards new-world))
@@ -24,7 +24,7 @@
 (extern-c process "adsp_os_media_consume_and_process" ((ring c-ptr) (tuple c-ptr) (now u64) (blk u64) (far c-ptr) (cap u32)
   (spk c-ptr) (snd c-ptr) (n c-ptr) (kern c-ptr) (slab c-ptr) (hook c-ptr) (ctx c-ptr)) -> i32)
 
-;; Link this Alien entrypoint against the actual C wrapper and verified leaf objects.
+;; Link this Alien entrypoint against the verified leaf object.
 (def main () -> i64 (!ffi !io)
   (let* ((a (new-world)) (b (new-world)) (counter (alloc-cell 1 16)) (sc (make-scenario a b counter)))
     (check (not (= counter 0)) "allocate counters" 0)

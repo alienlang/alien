@@ -25,7 +25,7 @@
 (import audio_rt_ref_helpers :only (noise-list f64v start near-abs played))
 (import audio_rt_test_helpers :only (fabs hex32))
 (import audio_rt_host_helpers :only (repo-root find-qemu))
-(import bridges.leaf_suite_helpers :only (need! unwrap first-tool alien-s-cmd driver-cmd c-cmd map-l fold-l first-p all-p each range-l))
+(import bridges.leaf_suite_helpers :only (need! unwrap first-tool alien-s-cmd driver-cmd map-l fold-l first-p all-p each range-l))
 
 ;; Abort with a diagnostic when `ok` is false.
 (def- need ((ok bool) (msg str)) -> i64 (need! ok (cat "cross_pillar_test: " msg)))
@@ -112,7 +112,7 @@
            (print (cat "  [OK] " label ": zero __atomic_* libcalls")) 0)
     0))
 
-;; Every function of adsp_os_media_gate.h, sorted: nine leaves and the two that adsp_os_media_gate.c defines.
+;; Every function of adsp_os_media_gate.h, sorted. The leaf object defines all of them.
 (def- gate-api () -> (list str)
   (list "adsp_os_media_consume_and_process" "adsp_os_media_permit_init" "adsp_os_media_permit_publish"
         "adsp_os_media_permit_read_snapshot" "adsp_os_media_permit_read_valid" "adsp_os_media_ring_consume"
@@ -157,12 +157,11 @@
     (if (equal od "") (progn (print skip) 0)
       (check (must "AArch64 objdump" (list od "-d" obj))))))
 
-;; Compile the gate leaves, which own every public function without a callback, and audit the object.
+;; Compile the gate leaves, which are the whole gate, and audit the object.
 (def- compile-gate-leaf-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
   (must (cat "compile the gate leaves (" tgt ")")
-        (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--emit-leaf-sigs") tgt
-                     (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.als") out-obj
-                     (list "--emit-header" (sh/path-join (sh/dirname out-obj) "adsp_os_media_gate_leaf_s.h"))))
+        (alien-s-cmd root (list "--hidden" "--allow-extern-c" "--allow-fp-simd" "-O2" "--verify-ir" "--emit-leaf-sigs") tgt
+                     (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.als") out-obj nil))
   (audit-und (cat "gate leaves (" tgt ")") out-obj (cat "  [SKIP] gate leaves " tgt " UND audit: nm not found"))
   (audit-no-atomic-libcalls (cat "gate leaves " tgt) out-obj)
   (if (equal tgt "aarch64-linux")
@@ -202,20 +201,15 @@
             (cat "x64 gate driver failed rc=" (str (at rr 0)) " err=" (at rr 1) (at rr 2)))
       (sub (at rr 1) 0 (fx- (len (at rr 1)) (len mark))))))
 
-;; Test 1: the C11 gate and audits, the x86-64 harness, and 10-block Wasm carry-over parity.
+;; Test 1: the gate and its audits, the x86-64 harness, and 10-block Wasm carry-over parity.
 (def- test-os-media-c11-and-carryover ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((cc (first-tool (list "cc" "gcc" "clang")))
          (root (repo-root))
-         (gate-o (cat tmp "/adsp_os_media_gate_x64.o"))
          (leaf-o (cat tmp "/adsp_os_media_gate_leaf_x64.o"))
          (_leaf (compile-gate-leaf-obj root "x86-64-linux" leaf-o))
          (p-vc-u (omb/os-media-voice-capture-program nil)))
-    (need (not (null cc)) "C11 compiler required for adsp_os_media_gate test")
-    (must "compile gate x64"
-          (c-cmd (or cc "cc") (list "-O2" "-fPIC" "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
-                                    "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c") "-o" gate-o)))
-    (audit-no-atomic-libcalls "adsp_os_media_gate x86-64" gate-o)
-    (audit-gate-dso (or cc "cc") (list gate-o leaf-o) (cat tmp "/libadsp_gate.so"))
+    (need (not (null cc)) "C compiler required to link the gate and its C11 kernels")
+    (audit-gate-dso (or cc "cc") (list leaf-o) (cat tmp "/libadsp_gate.so"))
     (let* ((kernels (map-l (lambda ((d (pair str sc/Program))) -> str
                              (let ((c (cat tmp "/adsp_os_media_" (car d) ".c")) (o (cat tmp "/adsp_os_media_" (car d) ".o")))
                                (write-file c (unwrap-str (cat "emit-c11 " (car d)) (c11/emit-c11 (cdr d))))
@@ -224,7 +218,7 @@
                                            (sh/path-join root "ext/audio_rt") "-c" c "-o" o))
                                o))
                            (list (cons "mixer" (omb/os-media-mixer-program nil)) (cons "voice_cap" p-vc-u))))
-           (c11-out (run-gate-driver (or cc "cc") root tmp (append (list gate-o leaf-o) kernels)))
+           (c11-out (run-gate-driver (or cc "cc") root tmp (cons leaf-o kernels)))
            (wasm (unwrap-str "emit-wasm vc" (ew/emit-wasm p-vc-u nil))))
       (need (fx= (len (s/split-lines (s/trim c11-out))) 10) "gate driver must print ten voice-capture lines")
       (need (null (wa/audit-wasm p-vc-u nil wasm)) "wasm_audit vc failed")
@@ -236,22 +230,8 @@
                 (cat "10-block 960-frame carry-over parity mismatch!\nC11:\n" c11-out "\nWasm:\n" out))
           (print "  [OK] 10-block 960-frame carry-over parity (C11 unfused == Wasm32 SIMD128 Node, 0-ULP)"))
         (print "  [SKIP] 10-block Wasm32 carry-over Node run: node not found")))
-    (print "[PASS] Test 1: AlienOS C11 gate (4-slot drop, 4 revocation windows, x86-64 litmus, 10-blk carryover)")
+    (print "[PASS] Test 1: AlienOS gate (4-slot drop, 4 revocation windows, x86-64 litmus, 10-blk carryover)")
     0))
-
-;; The AArch64 C callback boundary, or nil with its skip when no cross compiler exists.
-(def- compile-a64-gate ((root str) (tmp str)) -> (list str) (!io !fs-ro !exec)
-  (let ((cc (if-some (clang (sh/which "clang")) (list clang "--target=aarch64-linux-gnu")
-              (if-some (gcc (sh/which "aarch64-linux-gnu-gcc")) (list gcc) nil))))
-    (if (null cc)
-      (progn (print "  [SKIP] Test 2 AArch64 C gate compile: clang and aarch64-linux-gnu-gcc not found") nil)
-      (let ((obj (cat tmp "/adsp_os_media_gate_a64.o")))
-        (must "compile a64 gate"
-              (append cc (list "-ffreestanding" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-I" (sh/path-join root "ext/audio_rt/native") "-I" tmp
-                               "-c" (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate.c") "-o" obj)))
-        (audit-no-atomic-libcalls "adsp_os_media_gate AArch64" obj)
-        (list obj)))))
 
 ;; Test 2: AArch64 audits and the concurrent seqlock litmus, linked by Alien so it needs only qemu.
 (def- test-a64-seqlock-litmus ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
@@ -262,7 +242,7 @@
     (write-file elf (unwrap-str "link a64 litmus"
                                 (oe/link-elf64-exec (cons (entry/entry-object)
                                                           (map-l (lambda ((f str)) -> str (read-file f))
-                                                                 (append (compile-a64-gate root tmp) (list leaf-o lit-o)))) "_start")))
+                                                                 (list leaf-o lit-o))) "_start")))
     (must "chmod a64 litmus" (list "chmod" "+x" elf))
     (if-some (qemu (find-qemu))
       (let* ((r (sh/exec-timeout 120 nil (list qemu elf) "")) (rc (at r 0)))
