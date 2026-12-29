@@ -36,6 +36,7 @@
 (import ml.ptx_interp :as pti)
 (import ml.simt_sim :as sim)
 (import ml.plan_swish_ln :as sln)
+(import ml_gpu_daemon_launcher :only (mock-launcher!))
 (import ml_gpu_test_helpers :only (assert-eq assert-err assert-true det-f32 info-field ok! pvec-fill-n))
 (import ml_gpu_bin_codec_pure_helpers :only (f32-bit-diffs))
 (import ml_gpu_pure_helpers :only (const-list count-eq count-occ drop-n f32-to-list f64-abs has? prod-i64 take-k))
@@ -213,65 +214,36 @@
                                "--out-dir" tmpdir "--leaf" leaf) "")))
     (assert-true (cat "build " leaf ".o: " (at r0 2)) (fx= (at r0 0) 0))))
 
-;; Compiles mock_libcuda.so, mock_libcublas.so, and a launcher binary with given env settings and wrapped
-;; mock_libcuda.so logging cuMemAlloc_v2_res (ptr, bytes), cuMemsetD8Async_args (dst, val, count), and cuLaunchKernel_fn.
+;; Line NAME=VALUE for an environment, or none for an empty value.
+(def- env-line ((name str) (value str)) -> (list str) (if (equal value "") nil (list (cat name "=" value))))
+
+;; Builds mock_libcuda.so, mock_libcublas.so, and a launcher with given env settings. mock_libcuda.so also logs
+;; cuMemAlloc_v2_res (ptr, bytes), cuMemsetD8Async_args (dst, val, count), and cuLaunchKernel_fn: see
+;; tests/ml/c_runtime_drivers/logging_cuda.als.
 (def- build-mock-launcher-full! ((tmpdir str) (name str) (rt-bin str) (cgraph str) (cuda-arena str)
                                  (arena-max str) (cuda-log str) (fail-nth str) (det str))
   -> str (!io !fs !fs-ro !exec !try)
   (let* ((cc-opt (sh/which "cc")) (cc (if (stringp cc-opt) cc-opt "cc"))
          (cu-so (sh/path-join tmpdir "mock_libcuda.so"))
-         (cu-w (sh/path-join tmpdir "mock_libcuda_wrap.c"))
-         (cu-o (sh/path-join tmpdir "mock_libcuda_fs.o"))
          (bl-so (sh/path-join tmpdir "mock_libcublas.so"))
          (bl-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
          (_b1 (if (sh/file-p cu-so) t
                 (let* ((_c0 (build-mock-leaf! tmpdir "mock_libcuda_fs"))
-                       (wsrc (cat "#define cuMemAlloc_v2 m39_base_cuMemAlloc_v2\n"
-                                  "#define cuMemsetD8Async m39_base_cuMemsetD8Async\n"
-                                  "#define cuLaunchKernel m39_base_cuLaunchKernel\n"
-                                  "#include \"mock_libcuda.c\"\n"
-                                  "#include <stdio.h>\n"
-                                  "#undef cuMemAlloc_v2\n#undef cuMemsetD8Async\n#undef cuLaunchKernel\n"
-                                  "CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {\n"
-                                  "  CUresult r = m39_base_cuMemAlloc_v2(dptr, bytesize);\n"
-                                  "  if (r == CUDA_SUCCESS && dptr) {\n"
-                                  "    char b[128]; snprintf(b, sizeof(b), \"cuMemAlloc_v2_res %llu %zu\", (unsigned long long)*dptr, bytesize);\n"
-                                  "    mock_log_call(b);\n  }\n  return r;\n}\n"
-                                  "CUresult cuMemsetD8Async(CUdeviceptr dst, unsigned char uc, size_t N, CUstream s) {\n"
-                                  "  char b[128]; snprintf(b, sizeof(b), \"cuMemsetD8Async_args %llu %u %zu\", (unsigned long long)dst, (unsigned)uc, N);\n"
-                                  "  mock_log_call(b);\n  return m39_base_cuMemsetD8Async(dst, uc, N, s);\n}\n"
-                                  "CUresult cuLaunchKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,\n"
-                                  "                        unsigned int bx, unsigned int by, unsigned int bz,\n"
-                                  "                        unsigned int smem, CUstream s, void **kp, void **ex) {\n"
-                                  "  if (f) { char b[192]; snprintf(b, sizeof(b), \"cuLaunchKernel_fn %s\", f->name); mock_log_call(b); }\n"
-                                  "  return m39_base_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, smem, s, kp, ex);\n}\n"))
-                       (_ww (sh/write-atomic cu-w wsrc 384))
-                       (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
-                                             "-o" cu-so cu-w cu-o "-ldl" "-lm") "")))
-                  (assert-true (cat "build mock_libcuda.so: " (at r 2)) (fx= (at r 0) 0)))))
+                       (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/llm"
+                                             "--lib-dir" "tests/ml/ffi/cuda_leaves"
+                                             "tests/ml/c_runtime_drivers/build_logging_cuda.aln" tmpdir cc cu-so) "")))
+                  (assert-true (cat "build mock_libcuda.so: " (at r 1) (at r 2)) (fx= (at r 0) 0)))))
          (_b2 (if (sh/file-p bl-so) t
                 (let* ((_c0 (build-mock-leaf! tmpdir "mock_libcublas_fs"))
                        (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
                                              "-o" bl-so "ext/ml/mock_libcublas.c" bl-o "-lm") "")))
-                  (assert-true (cat "build mock_libcublas.so: " (at r 2)) (fx= (at r 0) 0)))))
-         (c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n#include <stdlib.h>\n#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n  (void)argc;\n"
-                   "  setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "  setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu-so "\", 1);\n"
-                   "  setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl-so "\", 1);\n"
-                   "  setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"" cgraph "\", 1);\n"
-                   "  setenv(\"ALIEN_ML_PLAN_CUDA_ARENA\", \"" cuda-arena "\", 1);\n"
-                   (if (equal arena-max "") "" (cat "  setenv(\"ALIEN_ML_PLAN_CUDA_ARENA_MAX_BYTES\", \"" arena-max "\", 1);\n"))
-                   (if (equal cuda-log "") "" (cat "  setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" cuda-log "\", 1);\n"))
-                   (if (equal fail-nth "") "" (cat "  setenv(\"ALIEN_ML_MOCK_CUDA_FAIL_ALLOC_NTH\", \"" fail-nth "\", 1);\n"))
-                   (if (equal det "") "" (cat "  setenv(\"ALIEN_ML_DETERMINISTIC\", \"" det "\", 1);\n"))
-                   "  argv[0] = \"" rt-bin "\";\n  execv(\"" rt-bin "\", argv);\n  return 127;\n}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (r3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build launcher: " (at r3 2)) (fx= (at r3 0) 0))
-    bin-path))
+                  (assert-true (cat "build mock_libcublas.so: " (at r 2)) (fx= (at r 0) 0))))))
+    (mock-launcher! tmpdir name rt-bin cu-so bl-so
+      (append (list (cat "ALIEN_ML_PLAN_CGRAPH=" cgraph) (cat "ALIEN_ML_PLAN_CUDA_ARENA=" cuda-arena))
+              (append (env-line "ALIEN_ML_PLAN_CUDA_ARENA_MAX_BYTES" arena-max)
+                      (append (env-line "ALIEN_ML_MOCK_CUDA_LOG" cuda-log)
+                              (append (env-line "ALIEN_ML_MOCK_CUDA_FAIL_ALLOC_NTH" fail-nth)
+                                      (env-line "ALIEN_ML_DETERMINISTIC" det))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 1: POP_ADAMW_AMP_MULTI (ADAMW_AMP_MULTI_STEP)

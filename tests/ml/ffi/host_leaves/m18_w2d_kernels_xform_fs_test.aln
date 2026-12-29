@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w2d_kernels_xform_fs_test.aln
 ;;; Direct Pure-Alien C-ABI, parity, adversarial edge-case, nm -u / .so symbol-leak,
-;;; and Clang UBSan host-integration suite for Wave 2D freestanding Typed Alien-S leaves:
+;;; and UBSan host-integration suite for Wave 2D freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_kernels_leaves.aln (ck_as_*)
 ;;;   - ext/ml/kernels/rt_core_mods/rt_cuda_xform_leaves.aln (xf_as_*)
 
@@ -9,6 +9,7 @@
 (import fs_safe :as fss)
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rtbuild)
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_pure_helpers :only (syms->map))
@@ -403,144 +404,46 @@
       "(def main () -> i64 (!io !ffi) (test-ck!) (test-xf!) (test-hostile!) (print \"W2D_DIRECT_CABI_OK\") 0)")
     "\n"))
 
-;; C11 Clang UBSan host-integration & parity harness exercising real runtime functions
-;; under -fsanitize=undefined -fsanitize-trap=undefined.
-(def- ubsan-harness-src () -> str
-  (string-join
-    (list
-      "#define main rt_daemon_main"
-      "#include \"ext/ml/alien_ml_rt.c\""
-      "#undef main"
-      "#include <assert.h>"
-      "int main(void) {"
-      "  /* 1. Align / grid / sanitize / dlopen_is_absent / join_path / glibc / pool_mb / smem_opt parity */"
-      "  assert(rt_cuda_align_alloc(0) == 256 && rt_cuda_align_alloc(257) == 512 && rt_cuda_align_alloc(1048577) == 1048832);"
-      "  assert(rt_cuda_grid_1d(0, 256) == 1 && rt_cuda_grid_1d(257, 256) == 2 && rt_cuda_grid_1d_capped(1000000000ULL, 256) == 131072);"
-      "  char buf[64]; rt_cuda_sanitize_name(buf, sizeof(buf), \"H100 = SXM\\t5\"); assert(strcmp(buf, \"H100___SXM_5\") == 0);"
-      "  rt_cuda_sanitize_name(buf, sizeof(buf), \"\"); assert(strcmp(buf, \"cuda_device\") == 0);"
-      "  assert(rt_cuda_dlopen_is_absent(\"libcuda.so.1: cannot open shared object file: No such file or directory\"));"
-      "  assert(rt_cuda_dlopen_is_absent(\"Error loading shared library libcuda.so.1: No such file or directory\"));"
-      "  assert(!rt_cuda_dlopen_is_absent(\"libcuda.so.1: permission denied\"));"
-      "  assert(rt_cuda_join_path(buf, sizeof(buf), \"/usr/lib///\", 11, \"libcuda.so.1\") && strcmp(buf, \"/usr/lib/libcuda.so.1\") == 0);"
-      "  assert(rt_cuda_join_path(buf, sizeof(buf), \"\", 0, \"libcuda.so.1\") && strcmp(buf, \"./libcuda.so.1\") == 0);"
-      "  uint64_t mb = 0; assert(rt_cu_pool_parse_mb(\"4096\", &mb) && mb == 4096 && !rt_cu_pool_parse_mb(\"16777217\", &mb));"
-      "  uint32_t sm = 0; assert(rt_parse_smem_opt(\"smem=98304\", &sm) && sm == 98304u && !rt_parse_smem_opt(\"smem=-1\", &sm));"
-      "  /* 2. PTX entry param counting with comments and escaped strings */"
-      "  const char *ptx = \"// .entry fake(.param .u64 x)\\n.file 1 \\\"\\\\\\\".entry k()\\\"\\n/* .param .u32 z */\\n.visible .entry k(.param .u64 a, /* c */ .param .u32 b, .param .f32 c) { ret; }\";"
-      "  assert(rt_ptx_entry_param_count(ptx, \"k\") == 3 && rt_ptx_entry_param_count(ptx, \"fake\") == -1);"
-      "  /* 3. Kernel hash table insert/find/remove/rehash/free_rebuild parity */"
-      "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
-      "  for (int i = 1; i <= 20; ++i) {"
-      "    RtKernel *k = &st->kernels[i]; k->in_use = true; k->id = i; k->is_ptx = (i & 1) != 0;"
-      "    snprintf(k->name, sizeof(k->name), \"kern_%d\", i);"
-      "    memset(k->code_sha, 'a' + (i % 16), 64); k->code_sha[64] = 0;"
-      "    k->bx = (uint32_t)(32 * i); k->by = 1; k->bz = 1; k->smem_bytes = (uint32_t)(i * 16);"
-      "    rt_kernel_ht_insert(st, i);"
-      "  }"
-      "  for (int i = 1; i <= 20; ++i) {"
-      "    RtKernel *k = &st->kernels[i];"
-      "    assert(rt_kernel_ht_find(st, 0ULL, k->is_ptx, k->name, k->bx, k->by, k->bz, k->smem_bytes, 0, NULL, k->code_sha) == i);"
-      "  }"
-      "  rt_kernel_ht_remove(st, 7); st->kernels[7].in_use = false;"
-      "  rt_kernel_free_rebuild(st); assert(st->kernel_count == 19 && st->kernel_bump == 20 && st->kernel_free_top == 1 && st->kernel_free_stack[0] == 7);"
-      "  rt_kernel_ht_rehash(st); assert(st->kernel_ht_used == 19);"
-      "  assert(rt_kernel_ht_find(st, 0ULL, st->kernels[12].is_ptx, st->kernels[12].name, st->kernels[12].bx, 1, 1, st->kernels[12].smem_bytes, 0, NULL, st->kernels[12].code_sha) == 12);"
-      "  /* 4. u32 magic division bit-exact parity across divisors 2..512 + 2^31 */"
-      "  int64_t divs[6] = {2, 3, 7, 13, 255, (1LL << 31)};"
-      "  for (int di = 0; di < 6; ++di) {"
-      "    CkStridedPlan sp; memset(&sp, 0, sizeof(sp));"
-      "    sp.mode = 1; sp.rank = 2; sp.src_numel = 1LL << 40; sp.out_numel = 1LL << 40;"
-      "    sp.dims[0] = divs[di]; sp.dims[1] = 16; sp.ist[0] = 32; sp.ist[1] = 1; sp.ost[0] = 48; sp.ost[1] = 1;"
-      "    assert(ck_as_plan_strided_copy((uint8_t *)&sp, (int64_t)sizeof(sp)) == 0 && sp.fast_path == 2);"
-      "    uint32_t dv = sp.d32[0], m = sp.mult32[0], sh2 = sp.sh2_32[0];"
-      "    uint32_t samples[6] = {0u, 1u, 7u, 1000003u, 0x7fffffffu, 0xffffffffu};"
-      "    for (int si = 0; si < 6; ++si) {"
-      "      uint32_t n = samples[si];"
-      "      uint32_t t1 = (uint32_t)(((uint64_t)m * (uint64_t)n) >> 32);"
-      "      uint32_t q = (t1 + ((n - t1) >> 1)) >> sh2;"
-      "      assert(q == n / dv);"
-      "    }"
-      "  }"
-      "  /* 5. All 34 XFORM verbs + 3 CUDA aliases match exact non-zero IDs */"
-      "  static const char *const k_verbs[] = {"
-      "    \"CUDA_BF16_GEMV\", \"XFORM_BF16_GEMV\", \"XFORM_RMSNORM_FWD\", \"CUDA_RMS_NORM_RESIDUAL\","
-      "    \"XFORM_RESIDUAL_RMSNORM_FWD\", \"XFORM_LAYERNORM_FWD\", \"XFORM_RMSNORM_BWD\", \"XFORM_SOFTMAX_FWD\","
-      "    \"XFORM_SOFTMAX_BWD\", \"XFORM_XENT_FWD_BWD\", \"XFORM_BIAS_ACT\", \"XFORM_GELU_FWD\", \"XFORM_ACT_BWD\","
-      "    \"XFORM_GELU_BWD\", \"CUDA_BF16_GATE_UP_SWIGLU\", \"XFORM_SWIGLU_FWD\", \"XFORM_SWIGLU_BWD\","
-      "    \"XFORM_ROPE_FWD\", \"XFORM_ROPE_BWD\", \"XFORM_KV_APPEND\", \"XFORM_DECODE_ATTN\", \"XFORM_EMBED_FWD\","
-      "    \"XFORM_EMBED_BWD\", \"XFORM_POS_ADVANCE\", \"XFORM_POS_SET\", \"XFORM_OPT_BEGIN\", \"XFORM_GRAD_SUMSQ\","
-      "    \"XFORM_ADAMW\", \"XFORM_CAST\", \"XFORM_ARGMAX\", \"XFORM_ZERO\", \"XFORM_GEMM\", \"XFORM_GEMM_SWIGLU\","
-      "    \"XFORM_ROPE_QKV_BSHD\", \"XFORM_STATIC_WEIGHTS\", \"XFORM_ATTN_FWD\", \"XFORM_ATTN_BWD\" };"
-      "  for (size_t vi = 0; vi < sizeof(k_verbs)/sizeof(k_verbs[0]); ++vi)"
-      "    assert(xf_as_match_verb((const uint8_t *)k_verbs[vi], (int64_t)strlen(k_verbs[vi])) > 0);"
-      "  assert(xf_as_match_verb((const uint8_t *)\"NOPE\", 4) == 0);"
-      "  /* 6. rt_xf_int, rt_xf_norm_geom, rt_xf_ew_grid, rt_cuda_xform_try_dispatch error-path check */"
-      "  int iv = 0; assert(rt_xf_int(\"1024\", 1, XF_MAX_DIM, &iv) && iv == 1024 && !rt_xf_int(\"0\", 1, 10, &iv));"
-      "  unsigned tpr = 0, rpb = 0, gx = 0, gy = 0;"
-      "  assert(rt_xf_norm_geom(4096, 512, &tpr, &rpb) && tpr == 512 && rpb == 1);"
-      "  st->cu.xform_sm_count = 108; rt_xf_ew_grid(st, 100, 256, &gx, &gy); assert(gx == 2 && gy == 100);"
-      "  char pay[64], ec[64], eb[256]; char *bad_toks[4] = {\"1\", \"0\", \"XFORM_ZERO\", \"0\"};"
-      "  assert(rt_cuda_xform_try_dispatch(st, \"XFORM_ZERO\", bad_toks, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 && strcmp(ec, \"ERR_PARSE\") == 0);"
-      "  free(st);"
-      "  printf(\"W2D_UBSAN_HOST_OK\\n\"); return 0;"
-      "}")
-    "\n"))
+;; Flags and leaf objects of the runtime overlays that names select, in order.
+(def- overlay-flags! ((tmp str) (names (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (if (null names)
+    nil
+    (let ((r (rtbuild/emit-ptx-overlays-into "." tmp (car names))))
+      (chk! (cat "build " (car names) " leaves for UBSan host: " (str (cdr r))) (eq (car r) 'ok))
+      (append (cdr r) (overlay-flags! tmp (cdr names))))))
 
-;; Compiles and runs the Clang UBSan host-integration harness when clang is available.
-(def- run-ubsan-host! ((tmp str) (ck-o str) (xf-o str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((clang (sh/which "clang")))
-    (if (null clang)
-      (progn (print "[SKIP] Clang UBSan host-integration check: clang not found") t)
-      (let* ((w2g-r (rtbuild/emit-ptx-overlays-into "." tmp "w2g"))
-             (w2b1-r (rtbuild/emit-ptx-overlays-into "." tmp "w2b1"))
-             (w5a-r (rtbuild/emit-ptx-overlays-into "." tmp "w5a"))
-             (w3-r (rtbuild/emit-ptx-overlays-into "." tmp "w3"))
-             (w1b-r (rtbuild/emit-ptx-overlays-into "." tmp "w1b"))
-             (w7a-r (rtbuild/emit-ptx-overlays-into "." tmp "w7a"))
-             (w7b-r (rtbuild/emit-ptx-overlays-into "." tmp "w7b"))
-             (w7c-r (rtbuild/emit-ptx-overlays-into "." tmp "w7c"))
-             (w9b-r (rtbuild/emit-ptx-overlays-into "." tmp "w9b"))
-             (w9a-r (rtbuild/emit-ptx-overlays-into "." tmp "w9a"))
-             (w6p-r (rtbuild/emit-ptx-overlays-into "." tmp "w6-plan"))
-             (w7cf-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-cpufused"))
-             (w7co-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-cuda-ops"))
-             (w7rt-r (rtbuild/emit-ptx-overlays-into "." tmp "w7rt"))
-             (w7ta-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-tbe-ann"))
-             (w9c-r (rtbuild/emit-ptx-overlays-into "." tmp "w9c"))
-             (w8b-r (rtbuild/emit-ptx-overlays-into "." tmp "w8b-cuda-core"))
-             (w8a-r (rtbuild/emit-ptx-overlays-into "." tmp "w8a-cublas"))
-             (w8c-r (rtbuild/emit-ptx-overlays-into "." tmp "w8c-dist"))
-             (c9e-r (rtbuild/emit-ptx-overlays-into "." tmp "c9e"))
-             (w9d-r (rtbuild/emit-ptx-overlays-into "." tmp "dist-llm"))
-             (w8f-r (rtbuild/emit-ptx-overlays-into "." tmp "w8f"))
-             (w8e-r (rtbuild/emit-ptx-overlays-into "." tmp "w8e-io-ckpt"))
-             (w7dl-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-dlpack-feat"))
-             (w10-r (rtbuild/emit-ptx-overlays-into "." tmp "w10-hopper-flash"))
-             (c7b-r (rtbuild/emit-ptx-overlays-into "." tmp "c7b-interact"))
-             (w8d-r (rtbuild/emit-ptx-overlays-into "." tmp "w8d-nccl-tp-ep"))
-             (w10a-r (rtbuild/emit-ptx-overlays-into "." tmp "w10a-plan-p2"))
-             (w10b-r (rtbuild/emit-ptx-overlays-into "." tmp "w10b-path-cluster"))
-             (w11-r (rtbuild/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph"))
-             (w10c-r (rtbuild/emit-ptx-overlays-into "." tmp "w10c-cuda-attn-opt"))
-             (w10d-r (rtbuild/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg"))
-             (c7a-r (rtbuild/emit-ptx-overlays-into "." tmp "c7a"))
-             (c8b-r (rtbuild/emit-ptx-overlays-into "." tmp "c8b"))
-             (_wg (chk! (cat "build W2G/W2B1/W5A/W3/W1B/W7A/W7B/W7C/W9B/W9A/W6-Plan/W7CF/W7CO/W7RT/W7TBEANN/W9C/W8B/W8A/W8C/C9E/W9D/W8F/W8E/W7DL/W10/C7B/W8D/W11/W10A/W10B/W10C/W10D/C7A/C8B leaves for UBSan host: " (str (cdr w2g-r)))
-                        (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7b-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w9b-r) 'ok) (eq (car w9a-r) 'ok) (eq (car w6p-r) 'ok) (eq (car w7cf-r) 'ok) (eq (car w7co-r) 'ok) (eq (car w7rt-r) 'ok) (eq (car w7ta-r) 'ok) (eq (car w9c-r) 'ok) (eq (car w8b-r) 'ok) (eq (car w8a-r) 'ok) (eq (car w8c-r) 'ok) (eq (car c9e-r) 'ok) (eq (car w9d-r) 'ok) (eq (car w8f-r) 'ok) (eq (car w8e-r) 'ok) (eq (car w7dl-r) 'ok) (eq (car w10-r) 'ok) (eq (car c7b-r) 'ok) (eq (car w8d-r) 'ok) (eq (car w11-r) 'ok) (eq (car w10a-r) 'ok) (eq (car w10b-r) 'ok) (eq (car w10c-r) 'ok) (eq (car w10d-r) 'ok) (eq (car c7a-r) 'ok) (eq (car c8b-r) 'ok))))
-             (w2g-flags (append (cdr w2g-r) (append (cdr w2b1-r) (append (cdr w5a-r) (append (cdr w3-r) (append (cdr w1b-r) (append (cdr w7a-r) (append (cdr w7b-r) (append (cdr w7c-r) (append (cdr w9b-r) (append (cdr w9a-r) (append (cdr w6p-r) (append (cdr w7cf-r) (append (cdr w7co-r) (append (cdr w7rt-r) (append (cdr w7ta-r) (append (cdr w9c-r) (append (cdr w8b-r) (append (cdr w8a-r) (append (cdr w8c-r) (cdr c9e-r) (append (cdr w9d-r) (append (cdr w8f-r) (append (cdr w8e-r) (append (cdr w7dl-r) (append (cdr w10-r) (append (cdr c7b-r) (append (cdr w8d-r) (cdr w11-r) (cdr w10a-r) (cdr w10b-r) (cdr w10c-r) (cdr w10d-r) (cdr c7a-r) (cdr c8b-r))))))))))))))))))))))))))))
-             (csrc (sh/path-join tmp "w2d_ubsan.c"))
-             (exe (sh/path-join tmp "w2d_ubsan"))
-             (_w (write-file csrc (ubsan-harness-src)))
-             (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                            "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                            "-DALIEN_ML_HAVE_W2D_LEAVES" "-I." "-Iext/ml" csrc ck-o xf-o)
-                                      (append w2g-flags (list "-o" exe "-pthread" "-ldl" "-lm"))) "")))
-        (chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
-        (let ((rr (sh/exec-cmd (list exe) "")))
-          (chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
-                (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2D_UBSAN_HOST_OK")))
-          (print "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host-integration + parity")
-          t)))))
+;; The flags in xs that are no object files.
+(def- drop-dot-o ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((s/ends-with (car xs) ".o") (drop-dot-o (cdr xs)))
+    (t (cons (car xs) (drop-dot-o (cdr xs))))))
+
+;; Host-integration & parity checks of real runtime functions, compiled so that undefined behaviour traps, with Clang or else
+;; GCC. The checks are pure Alien: tests/ml/c_runtime_drivers/kernel_xform_driver.aln. They also run under Valgrind.
+(def- run-ubsan-host! ((tmp str) (ck-o str) (xf-o str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (ch/ubsan-cc-command)))
+    (if (null cc)
+      (progn (print "[SKIP] UBSan host-integration check: no C compiler") t)
+      (let* ((ov (overlay-flags! tmp '("w2g" "w2b1" "w5a" "w3" "w1b" "w7a" "w7b" "w7c" "w9b" "w9a" "w6-plan" "w7-cpufused"
+                                       "w7-cuda-ops" "w7rt" "w7-tbe-ann" "w9c" "w8b-cuda-core" "w8a-cublas" "w8c-dist" "c9e"
+                                       "dist-llm" "w8f" "w8e-io-ckpt" "w7-dlpack-feat" "w10-hopper-flash" "c7b-interact"
+                                       "w8d-nccl-tp-ep" "w11-cuda-dist-graph" "w10a-plan-p2" "w10b-path-cluster"
+                                       "w10c-cuda-attn-opt" "w10d-shampoo-cg" "c7a" "c8b")))
+             (r (sh/exec-cmd
+                  (append (list (find-tool "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi/cuda_leaves"
+                                "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/c_runtime_drivers/run_driver.aln" tmp
+                                "tests/ml/c_runtime_drivers/kernel_xform_driver.aln" "ext/ml/alien_ml_rt.c")
+                    (append cc
+                      (append (list "--flags" "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                    "-Wno-unused-function" "-Dmain=rt_daemon_main" "-DALIEN_ML_HAVE_W2D_LEAVES" "-I." "-Iext/ml")
+                        (append (ch/ubsan-trap-flags)
+                          (append (drop-dot-o ov) (append (list "--link" ck-o xf-o) (append (pick-dot-o ov nil) (list "--args")))))))) "")))
+        (print (s/rstrip-nl (at r 1)))
+        (chk! (cat "UBSan host driver failed: " (at r 2))
+              (and (fx= (at r 0) 0) (s/contains (at r 1) "PASS kernel_xform_driver: ")))
+        (print (cat "[OK] UBSan-trapping host-integration + parity (" (sh/basename (car cc)) ")"))
+        t))))
 
 ;; Extracts .o object paths from a flag list.
 (def- pick-dot-o ((xs (list str)) (acc (list str))) -> (list str)
@@ -1016,7 +919,7 @@
              (tbin (sh/path-join tmp "tool_bin"))
              (_m1 (sh/mkdir-p fsrc)) (_m2 (sh/mkdir-p fbld)) (_m3 (sh/mkdir-p tbin))
              (_m4 (stage-lib-inputs! frep (rtbuild/rt-lib-inputs nil)))
-             (_w0 (write-file (sh/path-join fsrc "alien_ml_rt.c") "int main(void){return 0;}\n"))
+             (_w0 (write-file (sh/path-join fsrc "alien_ml_rt.c") "runtime-v1\n"))
              (_w1 (write-file (sh/path-join tbin "alien") "#!/bin/sh\nexit 0\n"))
              (_w2 (write-file (sh/path-join tbin "alien-compiler") "comp-v1\n"))
              (_w3 (write-file (sh/path-join tbin "alien-ir-verify") "ver-v1\n"))
@@ -1046,7 +949,7 @@
       (print "[OK] Plain-C standalone --backend cpu boot + space-in-dir + symlink/0645 compiler/verifier hash + fail-closed")
       t)))
 
-;; Main entrypoint: builds & audits both leaves, runs direct Pure-Alien C-ABI driver and Clang UBSan host test.
+;; Main entrypoint: builds & audits both leaves, runs direct Pure-Alien C-ABI driver and UBSan host test.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m18_w2d_fs_"))
          (_chk (chk! "mktemp-dir failed" (stringp tmp)))

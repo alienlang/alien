@@ -1,0 +1,145 @@
+;;; Checks the static functions of ext/ml/rt_cuda_kernels.h and ext/ml/rt_cuda_xform_ops.h in the real runtime: sizes, texts,
+;;; PTX parameters, the table of kernels, division by a multiplier, and the verbs. The runtime traps on undefined behaviour.
+;;; tests/ml/ffi/host_leaves/m18_w2d_kernels_xform_fs_test.aln runs it with run_driver.aln.
+;;; C aliases: rt_cuda_align_alloc rt_cuda_grid_1d rt_cuda_grid_1d_capped rt_cuda_sanitize_name rt_cuda_dlopen_is_absent
+;;; C aliases: rt_cuda_join_path rt_cu_pool_parse_mb rt_parse_smem_opt rt_ptx_entry_param_count rt_kernel_ht_insert
+;;; C aliases: rt_kernel_ht_find rt_kernel_ht_remove rt_kernel_ht_rehash rt_kernel_free_rebuild rt_xf_int rt_xf_norm_geom
+;;; C aliases: rt_xf_ew_grid rt_cuda_xform_try_dispatch
+;;; C facts: RtState RtState.kernels[0] RtState.kernel_count RtState.kernel_bump RtState.kernel_free_top XF_MAX_DIM
+;;; C facts: RtState.kernel_free_stack[0] RtState.kernel_ht_used RtState.cu.xform_sm_count
+;;; C facts: RtKernel.in_use RtKernel.id RtKernel.is_ptx RtKernel.name RtKernel.code_sha RtKernel.bx RtKernel.by RtKernel.bz
+;;; C facts: RtKernel.smem_bytes CkStridedPlan CkStridedPlan.mode CkStridedPlan.rank CkStridedPlan.src_numel
+;;; C facts: CkStridedPlan.out_numel CkStridedPlan.dims[0] CkStridedPlan.ist[0] CkStridedPlan.ost[0] CkStridedPlan.fast_path
+;;; C facts: CkStridedPlan.d32 CkStridedPlan.mult32 CkStridedPlan.sh2_32
+
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.runtime_calls :as rc)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c align-alloc "c_rt_cuda_align_alloc" ((n u64)) -> u64)
+(extern-c grid-1d "c_rt_cuda_grid_1d" ((items u64) (block u32)) -> u32)
+(extern-c grid-1d-capped "c_rt_cuda_grid_1d_capped" ((items u64) (block u32)) -> u32)
+(extern-c sanitize-name "c_rt_cuda_sanitize_name" ((out c-ptr) (n u64) (name c-ptr)) -> void)
+(extern-c absent "c_rt_cuda_dlopen_is_absent" ((message c-ptr)) -> bool)
+(extern-c join-path "c_rt_cuda_join_path" ((out c-ptr) (n u64) (dir c-ptr) (dir-len u64) (rel c-ptr)) -> bool)
+(extern-c parse-mb "c_rt_cu_pool_parse_mb" ((text c-ptr) (out c-ptr)) -> bool)
+(extern-c parse-smem "c_rt_parse_smem_opt" ((text c-ptr) (out c-ptr)) -> bool)
+(extern-c param-count "c_rt_ptx_entry_param_count" ((ptx c-ptr) (name c-ptr)) -> i32)
+(extern-c ht-insert "c_rt_kernel_ht_insert" ((st c-ptr) (slot i32)) -> void)
+(extern-c ht-find "c_rt_kernel_ht_find"
+  ((st c-ptr) (hash u64) (ptx bool) (name c-ptr) (bx u32) (by u32) (bz u32) (smem u32) (n i32) (aliases c-ptr) (sha c-ptr)) -> i32)
+(extern-c ht-remove "c_rt_kernel_ht_remove" ((st c-ptr) (slot i32)) -> void)
+(extern-c ht-rehash "c_rt_kernel_ht_rehash" ((st c-ptr)) -> void)
+(extern-c free-rebuild "c_rt_kernel_free_rebuild" ((st c-ptr)) -> void)
+(extern-c plan-strided "ck_as_plan_strided_copy" ((plan c-ptr) (n i64)) -> i64)
+(extern-c match-verb "xf_as_match_verb" ((text c-ptr) (n i64)) -> i64)
+(extern-c xf-int "c_rt_xf_int" ((text c-ptr) (lo i32) (hi i32) (out c-ptr)) -> bool)
+(extern-c norm-geom "c_rt_xf_norm_geom" ((d i32) (m i32) (threads c-ptr) (rows c-ptr)) -> bool)
+(extern-c ew-grid "c_rt_xf_ew_grid" ((st c-ptr) (m i32) (n i32) (gx c-ptr) (gy c-ptr)) -> void)
+(extern-c xform-dispatch "c_rt_cuda_xform_try_dispatch"
+  ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (reply c-ptr) (reply-size u64) (code c-ptr) (msg c-ptr) (msg-size u64)) -> i32)
+
+;; A text in a block of its own, so that Valgrind sees a read past its end.
+(def- z ((text str)) -> int !ffi (k/cstr text))
+
+;; Whether p holds exactly the text want and its terminator.
+(def- text? ((p int) (want str)) -> bool !ffi
+  (and (<= (+ (len want) 1) (k/size p)) (k/same-bytes? p (k/cstr want) (fx+ (len want) 1))))
+
+;; Whether the text at p has bytes and ends inside its block.
+(def- ends? ((p int) (i i64)) -> bool !ffi
+  (and (< i (k/size p)) (if (fx= (ffi-read-u8 p i) 0) (fx> i 0) (ends? p (fx+ i 1)))))
+
+;; Sizes, device names, loader messages, paths and options. Every result starts as bytes of fill.
+(def- check-texts ((fill i64)) -> bool !ffi
+  (let ((buf (k/dirty 64 fill)) (mb (k/dirty 8 fill)) (smem (k/dirty 4 fill)))
+    (x/want! ((align-alloc 0) 256) ((align-alloc 257) 512) ((align-alloc 1048577) 1048832)
+             ((grid-1d 0 256) 1) ((grid-1d 257 256) 2) ((grid-1d-capped 1000000000 256) 131072)
+             ((progn (sanitize-name buf 64 (z "H100 = SXM\t5")) (text? buf "H100___SXM_5")) t)
+             ((progn (sanitize-name buf 64 (z "")) (text? buf "cuda_device")) t)
+             ((absent (z "libcuda.so.1: cannot open shared object file: No such file or directory")) t)
+             ((absent (z "Error loading shared library libcuda.so.1: No such file or directory")) t)
+             ((absent (z "libcuda.so.1: permission denied")) nil)
+             ((join-path buf 64 (z "/usr/lib///") 11 (z "libcuda.so.1")) t) ((text? buf "/usr/lib/libcuda.so.1") t)
+             ((join-path buf 64 (z "") 0 (z "libcuda.so.1")) t) ((text? buf "./libcuda.so.1") t)
+             ((parse-mb (z "4096") mb) t) ((ffi-read-u64 mb 0) 4096) ((parse-mb (z "16777217") mb) nil)
+             ((parse-smem (z "smem=98304") smem) t) ((k/w32 smem 0) 98304) ((parse-smem (z "smem=-1") smem) nil))))
+
+;; Entries inside comments and strings do not count, and neither do parameters there.
+(def- check-ptx () -> bool !ffi
+  (let ((ptx (z (cat "// .entry fake(.param .u64 x)\n.file 1 \"\\\".entry k()\"\n/* .param .u32 z */\n"
+                     ".visible .entry k(.param .u64 a, /* c */ .param .u32 b, .param .f32 c) { ret; }"))))
+    (x/want! ((param-count ptx (z "k")) 3) ((param-count ptx (z "fake")) -1))))
+
+;; Kernel slot i of a session, and the slot that the table finds for the kernel in it.
+(def- kernel ((st int) (i i64)) -> int !ffi (c/elem st "RtState.kernels" i))
+(def- found ((st int) (i i64)) -> i64 !ffi
+  (let* ((p (kernel st i)) (n (lambda ((nm str)) -> i64 (k/w32 (c/addr p (cat "RtKernel." nm)) 0))))
+    (ht-find st 0 (= (c/get p "RtKernel.is_ptx") 1) (c/addr p "RtKernel.name") (n "bx") (n "by") (n "bz") (n "smem_bytes") 0 0
+             (c/addr p "RtKernel.code_sha"))))
+
+;; Fills 20 slots, finds each, and removes one of them.
+(def- check-kernels ((st int)) -> bool !ffi
+  (k/times (i 1 21)
+    (let ((p (kernel st i)) (name (cat "kern_" (str i))))
+      (c/fields! p "RtKernel" ("in_use" 1) ("id" i) ("is_ptx" (fxand i 1)) ("bx" (fx* 32 i)) ("by" 1) ("bz" 1)
+        ("smem_bytes" (fx* 16 i)))
+      (k/copy! (c/addr p "RtKernel.name") (k/cstr name) (fx+ (len name) 1))
+      (k/fill-byte! (c/addr p "RtKernel.code_sha") (fx+ 97 (fxmod i 16)) 64)
+      (ht-insert st i)))
+  (k/times (i 1 21) (x/same! (cat "slot of kernel " (str i)) (found st i) i))
+  (ht-remove st 7)
+  (c/put! (kernel st 7) "RtKernel.in_use" 0)
+  (free-rebuild st)
+  (x/want! ((c/get st "RtState.kernel_count") 19) ((c/get st "RtState.kernel_bump") 20) ((c/get st "RtState.kernel_free_top") 1)
+           ((c/get st "RtState.kernel_free_stack[0]") 7) ((progn (ht-rehash st) (c/get st "RtState.kernel_ht_used")) 19)
+           ((found st 12) 12)))
+
+;; The multiplier of a strided copy divides every 32-bit index exactly.
+(def- check-division ((divisor i64)) -> bool !ffi
+  (let ((plan (c/new "CkStridedPlan")) (numel 1099511627776))
+    (c/fields! plan "CkStridedPlan" ("mode" 1) ("rank" 2) ("src_numel" numel) ("out_numel" numel))
+    (k/copy! (c/addr plan "CkStridedPlan.dims[0]") (k/i64s (list divisor 16)) 16)
+    (k/copy! (c/addr plan "CkStridedPlan.ist[0]") (k/i64s '(32 1)) 16)
+    (k/copy! (c/addr plan "CkStridedPlan.ost[0]") (k/i64s '(48 1)) 16)
+    (x/want! ((plan-strided plan (c/size "CkStridedPlan")) 0) ((c/get plan "CkStridedPlan.fast_path") 2))
+    (let ((d (k/w32 (c/addr plan "CkStridedPlan.d32") 0)) (m (k/w32 (c/addr plan "CkStridedPlan.mult32") 0))
+          (shift (k/w32 (c/addr plan "CkStridedPlan.sh2_32") 0)))
+      (k/each (n '(0 1 7 1000003 2147483647 4294967295))
+        (let ((t1 (k/low32 (/ (* m n) 4294967296))))
+          (x/same! (cat (str n) " / " (str d)) (fxshr (fx+ t1 (fxshr (fx- n t1) 1)) shift) (fx/ n d)))))))
+
+;; Every verb and alias of the XFORM family.
+(def- verbs () -> (list str)
+  '("CUDA_BF16_GEMV" "XFORM_BF16_GEMV" "XFORM_RMSNORM_FWD" "CUDA_RMS_NORM_RESIDUAL" "XFORM_RESIDUAL_RMSNORM_FWD"
+    "XFORM_LAYERNORM_FWD" "XFORM_RMSNORM_BWD" "XFORM_SOFTMAX_FWD" "XFORM_SOFTMAX_BWD" "XFORM_XENT_FWD_BWD" "XFORM_BIAS_ACT"
+    "XFORM_GELU_FWD" "XFORM_ACT_BWD" "XFORM_GELU_BWD" "CUDA_BF16_GATE_UP_SWIGLU" "XFORM_SWIGLU_FWD" "XFORM_SWIGLU_BWD"
+    "XFORM_ROPE_FWD" "XFORM_ROPE_BWD" "XFORM_KV_APPEND" "XFORM_DECODE_ATTN" "XFORM_EMBED_FWD" "XFORM_EMBED_BWD"
+    "XFORM_POS_ADVANCE" "XFORM_POS_SET" "XFORM_OPT_BEGIN" "XFORM_GRAD_SUMSQ" "XFORM_ADAMW" "XFORM_CAST" "XFORM_ARGMAX"
+    "XFORM_ZERO" "XFORM_GEMM" "XFORM_GEMM_SWIGLU" "XFORM_ROPE_QKV_BSHD" "XFORM_STATIC_WEIGHTS" "XFORM_ATTN_FWD" "XFORM_ATTN_BWD"))
+
+;; Numbers, grids and a request with a bad count of words. Every result starts as bytes of fill.
+(def- check-xform ((st int) (fill i64)) -> bool !ffi
+  (let ((v (k/dirty 4 fill)) (a (k/dirty 4 fill)) (b (k/dirty 4 fill)) (reply (k/dirty 64 fill)) (code (k/dirty 64 fill))
+        (msg (k/dirty 256 fill)))
+    (k/each (verb (verbs)) (k/chk! (cat "a number for " verb) (> (match-verb (k/bytes-of verb) (len verb)) 0)))
+    (c/put! st "RtState.cu.xform_sm_count" 108)
+    (x/want! ((match-verb (k/bytes-of "NOPE") 4) 0)
+             ((xf-int (z "1024") 1 (c/const "XF_MAX_DIM") v) t) ((k/i32-at v 0) 1024) ((xf-int (z "0") 1 10 v) nil)
+             ((norm-geom 4096 512 a b) t) ((k/w32 a 0) 512) ((k/w32 b 0) 1)
+             ((progn (ew-grid st 100 256 a b) (k/w32 a 0)) 2) ((k/w32 b 0) 100)
+             ((xform-dispatch st (z "XFORM_ZERO") (rc/argv '("1" "0" "XFORM_ZERO" "0")) 4 reply 64 code msg 256) -1)
+             ((text? code "ERR_PARSE") t) ((text? reply "") t) ((ends? msg 0) t))))
+
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (check-ptx)
+    (k/each (divisor '(2 3 7 13 255 2147483648)) (check-division divisor))
+    (let ((st (c/new "RtState")))
+      (check-kernels st)
+      (k/each (fill '(165 218)) (check-texts fill) (check-xform st fill))))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat "PASS kernel_xform_driver: " (str (k/checks)) " checks"))
+  0)

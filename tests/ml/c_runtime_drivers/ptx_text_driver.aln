@@ -1,0 +1,23 @@
+;;; Writes the built-in PTX modules RT_CUDA_HALF_PTX and RT_CUDA_RECSYS_PTX of ext/ml/alien_ml_rt.c to the two files that the
+;;; arguments name. tests/ml/gpu/m9_cgraph_ptx_audit_test.aln runs it with run_driver.aln.
+;;; C aliases: RT_CUDA_HALF_PTX RT_CUDA_RECSYS_PTX
+;;; C facts: RT_CUDA_HALF_PTX RT_CUDA_RECSYS_PTX
+
+(import cuda_graph_drivers.c_fields :as c)
+(import w18_pure_drivers.driver_kit :as k)
+
+;; The text of character array nm, which ends at the last byte of the array and not before.
+(def- text ((nm str)) -> str !ffi
+  (let* ((n (fx- (c/size nm) 1)) (p (c/global nm)) (s (ffi-read-str p n)))
+    (k/chk! (cat nm " has a text") (fx> n 0))
+    (k/chk! (cat nm " ends with its array") (and (fx= (ffi-read-u8 p n) 0) (fx< (string-find s (bytes-byte 0) 0) 0)))
+    s))
+
+(def main () -> i64 (!io !ffi !fs !fs-ro)
+  (let ((av (sys-argv)))
+    (k/scope
+      (c/load-facts! (nth 1 av))
+      (write-file (nth 2 av) (text "RT_CUDA_HALF_PTX"))
+      (write-file (nth 3 av) (text "RT_CUDA_RECSYS_PTX")))
+    (print "PASS ptx_text_driver")
+    0))

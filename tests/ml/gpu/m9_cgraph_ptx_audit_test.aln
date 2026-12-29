@@ -16,6 +16,7 @@
 (import ml.exec_rt :as xrt)
 (import ml.cuda_graph :as cg)
 (import ml_gpu_test_helpers :only (assert-eq))
+(import ml_gpu_daemon_launcher :only (mock-launcher!))
 (import ml_gpu_pure_helpers :only (count-sub))
 
 ;; ---------------------------------------------------------------------------
@@ -90,37 +91,11 @@
     (assert-true (cat "build " src ": " (at r 2)) (fx= (at r 0) 0))
     out-path))
 
-;; Renders one setenv call per (name . value) pair in envs, for the launcher below.
-(def- setenv-lines ((envs (list any)) (acc str)) -> str
-  (if (null envs)
-    acc
-    (setenv-lines (cdr envs) (cat acc "    setenv(\"" (car (car envs)) "\", \"" (cdr (car envs)) "\", 1);\n"))))
-
-;; Compiles a zero-shell execv wrapper that points rt-bin at the mock CUDA and cuBLAS libraries
-;; and sets each (name . value) pair of envs, such as ALIEN_ML_PLAN_CGRAPH (PLAN_RUN's own CUDA
-;; Graph capture), ALIEN_ML_MOCK_CUDA_LOG or a mock fault knob.
-(def- build-launcher! ((tmpdir str) (name str) (rt-bin str) (cuda-so str) (cublas-so str) (envs (list any)))
+;; Builds a launcher that points rt-bin at the mock CUDA and cuBLAS libraries and sets each NAME=VALUE of envs, such as
+;; ALIEN_ML_PLAN_CGRAPH (PLAN_RUN's own CUDA Graph capture), ALIEN_ML_MOCK_CUDA_LOG or a mock fault knob.
+(def- build-launcher! ((tmpdir str) (name str) (rt-bin str) (cuda-so str) (cublas-so str) (envs (list str)))
   -> str (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
-                   (setenv-lines envs "")
-                   "    unsetenv(\"ALIEN_ML_NO_CUBLAS\");\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (r (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build launcher " name ": " (at r 2)) (fx= (at r 0) 0))
-    bin-path))
+  (mock-launcher! tmpdir name rt-bin cuda-so cublas-so (append envs (list "ALIEN_ML_NO_CUBLAS"))))
 
 ;; Builds the daemon (ASan+UBSan when a sanitizer toolchain works) and returns
 ;; (launcher plan-cgraph-launcher sanitized-p rt-bin cuda-so cublas-so); only the second launcher
@@ -139,9 +114,9 @@
                    (let* ((plain-bin (sh/path-join tmpdir "alien-ml-rt"))
                           (_p (print (cat "[SKIP] ASan/UBSan daemon (using a plain build): " (str (cdr ra))))))
                      (assert-ok "build plain alien-ml-rt" (rt/rt-build-daemon plain-bin nil))))))
-    (list (build-launcher! tmpdir "mock_launcher" rt-bin cuda-so cublas-so (list (cons "ALIEN_ML_PLAN_CGRAPH" "0")))
+    (list (build-launcher! tmpdir "mock_launcher" rt-bin cuda-so cublas-so (list "ALIEN_ML_PLAN_CGRAPH=0"))
           (build-launcher! tmpdir "mock_launcher_plan_cgraph" rt-bin cuda-so cublas-so
-                           (list (cons "ALIEN_ML_PLAN_CGRAPH" "1")))
+                           (list "ALIEN_ML_PLAN_CGRAPH=1"))
           san rt-bin cuda-so cublas-so)))
 
 ;; Stops sess and, for sanitized daemons, requires a clean exit (no ASan/UBSan/LSan report).
@@ -673,15 +648,15 @@
          (log-node (sh/path-join tmpdir "mock_cuda_node.log"))
          (log-input (sh/path-join tmpdir "mock_cuda_input.log"))
          (l-fill (build-launcher! tmpdir "mock_launcher_fill_log" rt-bin cuda-so cublas-so
-                                  (list (cons "ALIEN_ML_PLAN_CGRAPH" "1") (cons "ALIEN_ML_MOCK_CUDA_LOG" log-fill))))
+                                  (list "ALIEN_ML_PLAN_CGRAPH=1" (cat "ALIEN_ML_MOCK_CUDA_LOG=" log-fill))))
          (l-node (build-launcher! tmpdir "mock_launcher_node_fail" rt-bin cuda-so cublas-so
-                                  (list (cons "ALIEN_ML_PLAN_CGRAPH" "1") (cons "ALIEN_ML_MOCK_CUDA_LOG" log-node)
-                                        (cons "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE" "1"))))
+                                  (list "ALIEN_ML_PLAN_CGRAPH=1" (cat "ALIEN_ML_MOCK_CUDA_LOG=" log-node)
+                                        "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE=1")))
          (l-input (build-launcher! tmpdir "mock_launcher_input_fail" rt-bin cuda-so cublas-so
-                                   (list (cons "ALIEN_ML_PLAN_CGRAPH" "1") (cons "ALIEN_ML_MOCK_CUDA_LOG" log-input)
-                                         (cons "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE" "1")
-                                         (cons "ASAN_OPTIONS" "max_free_fill_size=1048576")
-                                         (cons "MALLOC_PERTURB_" "85")))))
+                                   (list "ALIEN_ML_PLAN_CGRAPH=1" (cat "ALIEN_ML_MOCK_CUDA_LOG=" log-input)
+                                         "ALIEN_ML_MOCK_CUDA_FAIL_CAPTURE_NODE=1"
+                                         "ASAN_OPTIONS=max_free_fill_size=1048576"
+                                         "MALLOC_PERTURB_=85"))))
     (plan-capture-pool-full-case! l-fill log-fill "FILL f64 100 1.5" 'f64 1.5 0 san)
     (plan-capture-pool-full-case! l-node log-node "FILL f32 100 0x40000000" 'f32 2.0 1 san)
     (plan-capture-input-rerun-case! l-input log-input san)))
@@ -691,8 +666,8 @@
 ;; reported instead of rerunning the plan eagerly; the next run's failed replay falls back to eager.
 (def- test-plan-capture-post-failure! ((tmpdir str) (env (list any)) (san bool)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((launcher (build-launcher! tmpdir "mock_launcher_dtod_fail" (nth 3 env) (nth 4 env) (nth 5 env)
-                                    (list (cons "ALIEN_ML_PLAN_CGRAPH" "1")
-                                          (cons "ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC" "1"))))
+                                    (list "ALIEN_ML_PLAN_CGRAPH=1"
+                                          "ALIEN_ML_MOCK_CUDA_FAIL_DTOD_ASYNC=1")))
          (sess (assert-ok "start post-capture failure" (rt/rt-start launcher "cuda")))
          (pid (assert-ok "plan create" (rt/rt-plan-create sess 0 (list 0) (list "FILL f32 4 0x40400000"))))
          (live0 (info-int sess "active_handles")))
@@ -884,42 +859,32 @@
 ;; Gate 5: built-in PTX modules (64-bit indexing, single rounding, adagrad barrier, ptxas)
 ;; ---------------------------------------------------------------------------
 
-;; Dumps RT_CUDA_HALF_PTX and RT_CUDA_RECSYS_PTX through a C harness built against alien_ml_rt.c.
+;; The words of xs that are object files, or the others.
+(def- objects ((xs (list str)) (wanted bool)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (strx/ends-with (car xs) ".o") wanted) (cons (car xs) (objects (cdr xs) wanted)))
+    (t (objects (cdr xs) wanted))))
+
+;; Dumps RT_CUDA_HALF_PTX and RT_CUDA_RECSYS_PTX of alien_ml_rt.c with tests/ml/c_runtime_drivers/ptx_text_driver.aln.
 (def- dump-builtin-ptx! ((tmpdir str)) -> (pair str str) (!fs !fs-ro !exec !try)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (pdir (sh/realpath tmpdir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (assert-true (cat "emit PTX overlays: " (at ov 2)) (fx= (at ov 0) 0)))
-         (c-path (sh/path-join pdir "dump_ptx.c"))
-         (bin (sh/path-join pdir "dump_ptx"))
          (half-path (sh/path-join pdir "half.ptx"))
          (recsys-path (sh/path-join pdir "recsys.ptx"))
-         (src (cat "#define main alien_ml_rt_main\n"
-                   "#include \"alien_ml_rt.c\"\n"
-                   "#undef main\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    if (argc != 3) return 2;\n"
-                   "    FILE *f = fopen(argv[1], \"w\");\n"
-                   "    if (!f) return 3;\n"
-                   "    fputs(RT_CUDA_HALF_PTX, f);\n"
-                   "    fclose(f);\n"
-                   "    f = fopen(argv[2], \"w\");\n"
-                   "    if (!f) return 3;\n"
-                   "    fputs(RT_CUDA_RECSYS_PTX, f);\n"
-                   "    fclose(f);\n"
-                   "    return 0;\n"
-                   "}\n"))
-         (_w (sh/write-atomic c-path src 384))
          (w2r (rb/emit-ptx-overlays-into "." pdir "w2+w4"))
          (_w2 (assert-true (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
-         (w2f (cdr w2r))
-         (rc (sh/exec-cmd (append (list "cc" "-std=c11" "-O0" "-w" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                        (cat "-I" pdir) "-Iext/ml" c-path)
-                                  w2f (list "-o" bin "-pthread" "-ldl" "-lm")) ""))
-         (_c (assert-true (cat "build PTX dump harness: " (at rc 2)) (fx= (at rc 0) 0)))
-         (rr (sh/exec-cmd (list bin half-path recsys-path) "")))
-    (assert-true "run PTX dump harness" (fx= (at rr 0) 0))
+         (rr (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi/cuda_leaves"
+                                        "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/c_runtime_drivers/run_driver.aln" pdir
+                                        "tests/ml/c_runtime_drivers/ptx_text_driver.aln" "ext/ml/alien_ml_rt.c" "cc" "--flags"
+                                        "-std=c11" "-w" "-DALIEN_ML_HAVE_GENERATED_PTX" "-Dmain=alien_ml_rt_main"
+                                        (cat "-I" pdir) "-Iext/ml")
+                                  (append (objects (cdr w2r) nil)
+                                          (append (cons "--link" (objects (cdr w2r) t)) (list "--args" half-path recsys-path)))) "")))
+    (assert-true (cat "dump built-in PTX: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0))
     (cons (read-file half-path) (read-file recsys-path))))
 
 ;; Returns an executable ptxas path from ALIEN_ML_PTXAS, PATH, or well-known CUDA installs, or nil.

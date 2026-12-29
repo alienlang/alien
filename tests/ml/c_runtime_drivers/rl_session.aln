@@ -1,0 +1,148 @@
+;;; A session of the runtime for the verbs of ext/ml/rt_cuda_rl.h, on a fake CUDA driver whose functions are Alien callbacks.
+;;; Device addresses and handles start with the tag of the session, 0 or the 0xb4 of tagged ARM64 addresses. A call with a
+;;; wrong tag, a dead module or a foreign kernel is refused and counted. Every call, refused or not, gets a row in a log.
+
+(module c_runtime_drivers.rl_session
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.runtime_calls :as rc)
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export start-log! log-rows digest refusals ptx fn-name new-session! free-session! set-arch! set-launch! set-capturing! set-slot!
+          has-context? reset-stats! loads unloads launches grid block run-line)
+
+  (extern-c try-dispatch "c_rt_cuda_rl_try_dispatch"
+    ((st c-ptr) (verb c-ptr) (toks c-ptr) (n i32) (code c-ptr) (msg c-ptr) (size u64)) -> i32)
+  (extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+
+  ;; Tally 1 has the top byte of addresses, 2 the byte that fills reply buffers, 3 the log and 4 its number of rows. 5 is the number of the live
+  ;; module or 0, and 6 counts modules. 7 to 12 are the numbers below.
+  (def refusals () -> int !ffi (k/tally 7))
+  (def loads () -> int !ffi (k/tally 8))
+  (def unloads () -> int !ffi (k/tally 9))
+  (def launches () -> int !ffi (k/tally 10))
+  ;; Width of the last launch in blocks, and of its blocks in threads.
+  (def grid () -> int !ffi (k/tally 11))
+  (def block () -> int !ffi (k/tally 12))
+  (def reset-stats! () -> bool !ffi (k/each (i '(8 9 10 11 12)) (k/tally! i 0)))
+  (def- count! ((i i64)) -> int !ffi (k/tally! i (+ 1 (k/tally i))))
+
+  ;; Starts an empty log for sessions with this top byte in their addresses.
+  (def start-log! ((top-byte i64) (fill i64)) -> bool !ffi
+    (k/tally! 1 top-byte)
+    (k/tally! 2 fill)
+    (k/tally! 3 (k/zbuf (fx* 32 (rows-max))))
+    (k/each (i '(4 5 6 7)) (k/tally! i 0))
+    (reset-stats!))
+  (def- rows-max () -> i64 256)
+
+  ;; Logs a call: its kind and three numbers.
+  (def- log! ((kind i64) (x int) (y int) (z int)) -> bool !ffi
+    (let* ((i (k/signed32 (k/tally 4))) (p (+ (k/tally 3) (fx* 32 i))))
+      (k/hook-chk! "room in the log" (fx< i (rows-max)))
+      (k/w! p 0 kind) (k/w! p 1 x) (k/w! p 2 y) (k/w! p 3 z)
+      (count! 4)
+      t))
+  (def log-rows () -> (list any) !ffi
+    (k/listing (lambda ((i i64)) -> any (k/listing (lambda ((j i64)) -> any (ffi-read-u64 (k/tally 3) (fx+ (fx* 32 i) (fx* 8 j)))) 4))
+               (k/signed32 (k/tally 4))))
+
+  ;; One number for all the numbers of a log.
+  (def digest ((rows (list any))) -> i64 (fold-row rows 7))
+  (def- fold-row ((x any) (acc i64)) -> i64
+    (cond ((null x) acc) ((pairp x) (fold-row (cdr x) (fold-row (car x) acc)))
+          (t (mod (+ (* acc 1000003) x) 281474976710597))))
+
+  ;; What an address or a handle has above its low 56 bits.
+  (def- tag () -> int !ffi (* (k/tally 1) 72057594037927936))
+  ;; An address or handle without its tag, or 0 when it has another one.
+  (def- untagged ((p int)) -> int !ffi (let ((v (- p (tag)))) (if (and (> v 0) (< v 72057594037927936)) v 0)))
+  ;; Answers a call with rc, which counts as a refusal unless ok.
+  (def- answer ((ok bool) (rc i64)) -> i64 !ffi (if ok 0 (progn (count! 7) rc)))
+
+  ;; Module n is 65536 n, and its kernel i is 256 (i + 1) above it.
+  (def- module-at ((n int)) -> int (* 65536 n))
+  (def- live-module? ((m int)) -> bool !ffi (and (> (k/tally 5) 0) (= m (module-at (k/tally 5)))))
+
+  (def- on-load ((out int) (image int) (n int) (options int) (values int)) -> i64 !ffi
+    (let* ((id (count! 6)) (ok (and (= (k/tally 5) 0) (= image (ptx)) (= n 0) (= options 0) (= values 0))))
+      (log! 1 id 0 0)
+      (count! 8)
+      (if ok (progn (k/tally! 5 id) (k/w! out 0 (+ (tag) (module-at id)))) nil)
+      (answer ok 1)))
+  (def- on-unload ((m int)) -> i64 !ffi
+    (let ((ok (live-module? (untagged m))))
+      (log! 2 (untagged m) 0 0)
+      (count! 9)
+      (if ok (k/tally! 5 0) nil)
+      (answer ok 400)))
+  ;; An unknown name is an ordinary answer, as in CUDA.
+  (def- on-function ((out int) (m int) (name int)) -> i64 !ffi
+    (let ((i (fn-index (k/cstr-at name 128) 0)) (ok (live-module? (untagged m))))
+      (log! 3 (untagged m) (fx+ i 1) 0)
+      (cond ((not ok) (answer nil 400)) ((fx< i 0) 500)
+            (t (k/w! out 0 (+ m (fx* 256 (fx+ i 1)))) 0))))
+  ;; Every kernel here takes a device address first.
+  (def- on-launch ((f int) (gx int) (gy int) (gz int) (bx int) (by int) (bz int) (shared int) (_stream int) (args int) (extra int))
+      -> i64 !ffi
+    (let* ((h (untagged f)) (i (mod h 65536)) (first (if (= args 0) 0 (untagged (ffi-read-u64 (ffi-read-ptr args 0) 0))))
+           (ok (and (live-module? (- h i)) (= (mod i 256) 0) (> i 0) (<= i (* 256 (c/const "RL_FN_COUNT"))) (> first 0)
+                    (= gy 1) (= gz 1) (= by 1) (= bz 1) (= shared 0) (= extra 0))))
+      (log! 4 h (+ (* 65536 gx) bx) first)
+      (if ok (progn (count! 10) (k/tally! 11 gx) (k/tally! 12 bx)) nil)
+      (answer ok 1)))
+
+  (def- launch-callback () -> int !ffi
+    (ffi-callback on-launch ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32) (stream c-ptr)
+                             (args c-ptr) (extra c-ptr)) -> i32))
+
+  ;; The PTX text of the runtime, the name of its kernel i, and the number of the kernel with a name, or -1.
+  (def ptx () -> int !ffi (c/global "RT_CUDA_RL_PTX"))
+  (def fn-name ((i i64)) -> str !ffi (k/cstr-at (ffi-read-ptr (c/global "RT_RL_FN_NAMES") (fx* 8 i)) 128))
+  (def- fn-index ((name str) (i i64)) -> i64 !ffi
+    (cond ((fx>= i (c/const "RL_FN_COUNT")) -1) ((equal (fn-name i) name) i) (t (fn-index name (fx+ i 1)))))
+
+  ;; A session on a loaded driver for sm_80.
+  (def new-session! () -> int !ffi
+    (let ((st (k/given (c/size "RtState"))))
+      (set-arch! st "sm_80")
+      (set-launch! st t)
+      (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1) ("cu.is_mock" 0)
+        ("cu.cuModuleLoadDataEx" (ffi-callback on-load ((out c-ptr) (image c-ptr) (n u32) (options c-ptr) (values c-ptr)) -> i32))
+        ("cu.cuModuleUnload" (ffi-callback on-unload ((m c-ptr)) -> i32))
+        ("cu.cuModuleGetFunction" (ffi-callback on-function ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32)))))
+  ;; Lets the verbs release their module, and frees the session.
+  (def free-session! ((st int)) -> i64 !ffi
+    (let ((teardown (c/get st "RtState.cu.rl_teardown")))
+      (if (= teardown 0) nil (call-c-fn (c-fn (c-ptr) -> void) teardown st))
+      (k/take-back! st)))
+  (def set-arch! ((st int) (name str)) -> int !ffi
+    (k/chk! "the name fits" (fx< (len name) (c/size "RtState.sm_arch")))
+    (k/copy! (c/addr st "RtState.sm_arch") (k/cstr name) (fx+ (len name) 1)))
+  (def set-launch! ((st int) (present bool)) -> i64 !ffi (c/put! st "RtState.cu.cuLaunchKernel" (if present (launch-callback) 0)))
+  (def set-capturing! ((st int) (on bool)) -> i64 !ffi (c/put! st "RtState.cu.is_capturing" (if on 1 0)))
+  (def has-context? ((st int)) -> bool !ffi
+    (and (not (= (c/get st "RtState.cu.rl_ctx") 0)) (not (= (c/get st "RtState.cu.rl_teardown") 0))))
+
+  ;; Puts a tensor at a device address into a slot. Gives its handle, or 0 for a slot that does not exist.
+  (def set-slot! ((st int) (slot i64) (dtype i64) (numel i64) (address int)) -> int !ffi
+    (if (or (fx<= slot 0) (fx>= slot (c/const "RT_MAX_SLOTS"))) 0
+      (progn
+        (c/fields! (c/elem st "RtState.slots" slot) "RtSlot" ("in_use" 1) ("gen" 1) ("dtype" dtype) ("numel" numel) ("is_cuda" 1)
+          ("dev_ptr" (+ (tag) address)))
+        (make-handle slot 1))))
+
+  ;; Dispatches a request line. Gives what the runtime returned and its error code. A line of 1024 bytes or more and one of more
+  ;; than 64 words are not sent, and give -2. A failed request ends both texts inside their buffers; any other leaves them alone.
+  (def run-line ((st int) (line str)) -> (pair i64 str) !ffi
+    (let* ((words (s/split-ws line)) (n (len words)))
+      (if (or (fx>= (len line) 1024) (fx> n 64)) (cons -2 "")
+        (k/scope
+          (let* ((fill (k/signed32 (k/tally 2))) (code (k/dirty 32 fill)) (msg (k/dirty 256 fill))
+                 (rc (try-dispatch st (k/cstr (if (fx> n 2) (nth 2 words) "")) (rc/argv words) n code msg 256)))
+            (if (fx= rc -1)
+              (k/chk! (cat "error texts of " line) (and (text? code 0 32) (text? msg 0 256)))
+              (k/chk! (cat "no error texts of " line) (and (k/filled? code fill 0 32) (k/filled? msg fill 0 256))))
+            (cons rc (if (fx= rc -1) (k/cstr-at code 32) "")))))))
+  ;; Whether a text of printable characters, and at least one, ends before byte n of p.
+  (def- text? ((p int) (i i64) (n i64)) -> bool !ffi
+    (and (fx< i n) (let ((b (ffi-read-u8 p i))) (if (fx= b 0) (fx> i 0) (and (fx>= b 32) (fx< b 127) (text? p (fx+ i 1) n)))))))
