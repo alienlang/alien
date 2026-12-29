@@ -28,7 +28,7 @@
           TtsSampling make-ttssampling ttssampling-temp ttssampling-seed
           TtsEngine ttsengine-model ttsengine-batch ttsengine-b ttsengine-gid ttsengine-max-frames
           tts-engine-new! tts-engine-free! tts-buf
-          tts-prefill! tts-frame-eager! tts-run-frames! tts-generate! tts-frame-counts!
+          tts-prefill! tts-run-frames! tts-generate! tts-frame-counts!
           tts-cp-pass! tts-talker-step! tts-decode! tts-decode-ops! tts-save-wav! tts-resample-16k!
           tts-x! tts-call! tts-alloc! tts-zalloc! tts-free-all! tts-set-i32! tts-download-i32 tts-vram-used!)
   (import internal_util :as _iu)
@@ -923,10 +923,6 @@
   ;; Code-predictor passes p..15.
   (def- emit-cp-passes! ((sess rt/RtSession) (e TtsEngine) (p i64)) -> bool (!io !net !try)
     (if (fx> p 15) t (let ((_c (tts-cp-pass! sess e p t))) (emit-cp-passes! sess e (fx+ p 1)))))
-
-  ;; Runs one frame eagerly (no graph).
-  (def tts-frame-eager! ((sess rt/RtSession) (e TtsEngine)) -> bool (!io !net !try)
-    (emit-frame! sess e))
 
   ;; Runs n frames (graph replay when captured) with an optional final sync.
   (def tts-run-frames! ((sess rt/RtSession) (e TtsEngine) (n i64) (do-sync bool)) -> bool (!io !net !try)

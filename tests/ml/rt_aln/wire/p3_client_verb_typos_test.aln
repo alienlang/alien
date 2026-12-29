@@ -7,6 +7,8 @@
 ;;;   2. The VRAM readers send one INFO and return total - free, or 0 when either count is missing or unusable.
 ;;;   3. Tiled flat search sends exact commands, makes tile ids global, fills the merge slots a short tile leaves empty,
 ;;;      and refuses ids or replies that would give wrong neighbours. Its id transfers do not grow with the query count.
+;;;   4. The Llama 3, Whisper and TTS clients pass payloads on and refuse replies with another id or an error; TTS sends
+;;;      long i32 lists in parts of 16 values.
 ;;; No device: the commands go to an in-process stand-in for the runtime.
 ;;;
 ;;; Usage (from the repo root): alien-run --lib-dir lib tests/ml/rt_aln/wire/p3_client_verb_typos_test.aln
@@ -15,6 +17,7 @@
 (import str :as s)
 (import ml.gpu_rag_serve :as rag)
 (import ml.ml_run_util :as mru)
+(import ml.llama3_serve :as l3)
 (import ml.qwen3_tts_serve :as tts)
 (import ml.runtime :as rt)
 (import ml.whisper_serve :as wh)
@@ -121,8 +124,13 @@
       (let* ((line (s/rstrip-nl (at rl 1))) (toks (s/split-ws line)) (rid (nth 1 toks)) (verb (nth 2 toks))
              (cmd (sub line (fx+ 4 (len rid)) (len line))) (new (creates? verb)))
         (unix-write-bounded fd
-          (if (equal verb "SHM_INIT") (cat "ERR " rid " shm_disabled\n")
-            (let ((p (reply cmd verb info h ids))) (cat "OK " rid (if (equal p "") "" " ") p "\n")))
+          (cond
+            ((equal verb "SHM_INIT") (cat "ERR " rid " shm_disabled\n"))
+            ((equal cmd "INFO suffix") (cat "OK " rid "x payload\n"))
+            ((equal cmd "INFO rejected") (cat "ERR " rid " 0 ERR_INVALID_ARG rejected\n"))
+            ((equal cmd "ALLOC invalid 0") (cat "OK " rid " junk\n"))
+            (t (let ((p (reply cmd verb info h ids)))
+                 (cat "OK " rid (if (equal p "") "" " ") p "\n"))))
           10000)
         (serve fd info (if (equal verb "DOWNLOAD_INLINE") (cdr ids) ids) (if new (fx+ h 1) h)
                (cons (if new (cat cmd " -> " (str h)) cmd) log) parent)))))
@@ -153,6 +161,35 @@
              (log (recv)))
         (xa-try (lambda () (unix-close lfd)))
         (if (eq (at r 0) 'ok) (cons (at r 1) (body-log log nil nil)) (error (str (at r 1))))))))
+
+;; Exercise the public RPC bridges against empty, framed, mismatched and rejected replies.
+(def- check-bridge-replies! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (each '((llama3 "SYNC" ok "") (llama3 "INFO" ok "payload") (llama3 "INFO suffix" err "payload")
+          (llama3 "INFO rejected" err "ERR_INVALID_ARG")
+          (whisper "SYNC" ok "") (whisper "INFO" ok "payload") (whisper "INFO suffix" err "payload")
+          (whisper "INFO rejected" err "ERR_INVALID_ARG")
+          (tts "SYNC" ok "") (tts "INFO" ok "payload") (tts "INFO suffix" err "payload")
+          (tts "INFO rejected" err "ERR_INVALID_ARG"))
+    (lambda ((row any)) -> any
+      (let* ((client (car row)) (cmd (nth 1 row))
+             (r (with-runtime! "payload" nil (lambda ((sess rt/RtSession)) -> any
+                  (cond ((eq client 'llama3) (l3/l3-x! sess cmd))
+                        ((eq client 'whisper) (wh/wh-x! sess cmd)) (t (tts/tts-x! sess cmd))))))
+             (got (car r)))
+        (check (cat (str client) ": " cmd ": " (format-sexp got))
+          (and (eq (car got) (nth 2 row))
+               (if (eq (car got) 'ok) (equal (cdr got) (nth 3 row)) (s/contains (cdr got) (nth 3 row)))))
+        (check "one bridge command" (equal (cdr r) (list cmd))))))
+  (let ((r (with-runtime! "" nil (lambda ((sess rt/RtSession)) -> any
+             (xa-try (lambda () (tts/tts-alloc! sess "invalid" 0)))))))
+    (check "TTS rejects a malformed allocation handle"
+      (and (eq (at (car r) 0) 'err) (s/contains (str (at (car r) 1)) "ALLOC returned no handle"))))
+  (let ((r (with-runtime! "" nil (lambda ((sess rt/RtSession)) -> any
+             (tts/tts-set-i32! sess 7 3 '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))))))
+    (check "TTS advances by a full chunk before the one-value tail"
+      (equal (cdr r) '("TTS_SET_I32 7 3 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15" "TTS_SET_I32 7 19 16"))))
+  (print "[PASS] serving bridges preserve replies, reject malformed replies and advance TTS chunks")
+  t)
 
 ;;; ---- 2. VRAM in use ----
 
@@ -275,6 +312,9 @@
              (log (search-err! label (cat "K=" (str k) " is not in 1..min(N, 128) for N=" (str n)) n tile 1 k nil)))
         (check (cat label ": nothing sent") (equal log '("EPOCH_PUSH" "EPOCH_POP 0"))))))
   (search-ok! "K=N in two tiles" 4 2 1 4 '((1 0) (0 1)))
+  (let ((log (search-ok! "tile size 0" 1048577 0 1 1 '((0) (0)))))
+    (check (cat "tile size 0 means 1048576 rows: " (format-sexp log)) (equal (only log "ANN_TOPK_F32")
+      '("ANN_TOPK_F32 101 105 106 102 103 1 1048576 1" "ANN_TOPK_F32 101 105 106 102 103 1 1 1"))))
   (search-ok! "K=N in one tile" 4 4 1 4 nil)
   (search-ok! "K=128 in one tile" 300 300 1 128 nil)
   (print "[PASS] K outside 1..min(N, 128) is refused for every tile size")
@@ -317,6 +357,7 @@
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
   (check-sources!)
+  (check-bridge-replies!)
   (check-vram-all!)
   (check-tiles!)
   (check-short-tiles!)

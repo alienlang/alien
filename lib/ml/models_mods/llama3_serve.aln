@@ -34,7 +34,7 @@
           l3config-head-dim l3config-ffn l3config-vocab l3config-theta l3config-eps
           L3RopeScaling make-l3ropescaling l3ropescaling-factor l3ropescaling-low-freq
           l3ropescaling-high-freq l3ropescaling-orig-max-pos l3-rope-scaling-31
-          l3-config-8b l3-config-scaled l3-parse-config-json l3-config-tie-embeddings l3-select-lm-head-name
+          l3-config-scaled l3-parse-config-json l3-config-tie-embeddings l3-select-lm-head-name
           l3-param-names l3-param-count
           L3Sampling make-l3sampling l3-greedy
           l3-x! l3-call! l3-alloc! l3-zalloc! l3-free-all! l3-result l3-epoch-end! l3-set-ctx!
@@ -44,7 +44,7 @@
           L3Engine l3engine-model l3engine-max-batch l3engine-max-ctx l3engine-gid l3engine-logits
           l3engine-kv-bytes l3engine-kv-dtype
           l3-engine-new! l3-engine-new-kv! l3-engine-free!
-          l3-prefill! l3-decode-step! l3-decode-eager! l3-set-tokens! l3-admit! l3-release! l3-sched-init l3-publish! l3-admit-logits! l3-step-sched!
+          l3-prefill! l3-decode-step! l3-set-tokens! l3-admit! l3-release! l3-sched-init l3-publish! l3-admit-logits! l3-step-sched!
           l3-export-w4-codes!
           l3-generate! l3-generate-batch!
           l3-download-logits l3-gemm! l3-step-weight-bytes l3-step-weight-bytes-kv)
@@ -74,10 +74,6 @@
   ;; Standard Llama-3.1/3.3 RoPE scaling (factor=8, low=1, high=4, orig_max_pos=8192).
   (def l3-rope-scaling-31 () -> L3RopeScaling
     (make-l3ropescaling 8.0 1.0 4.0 8192))
-
-  ;; Llama-3 8B: 32 layers, 4096 wide, 32 query / 8 KV heads of 128, FFN 14336, vocab 128256.
-  (def l3-config-8b () -> L3Config
-    (make-l3config 32 4096 32 8 128 14336 128256 500000.0 0.00001))
 
   ;; Llama-3 8B widths with a reduced layer count (parity and smoke tests).
   (def l3-config-scaled ((n-layers i64)) -> L3Config
@@ -774,11 +770,6 @@
   ;; Overwrites the per-slot context lengths in place so a speculative draft can roll back rejected tokens.
   (def l3-set-ctx! ((sess rt/RtSession) (e L3Engine) (ctxs (list i64))) -> bool (!io !fs !net !try)
     (update-i32! sess (l3engine-ctx e) ctxs))
-
-  ;; One eager (uncaptured) decode step regardless of the engine graph (parity checks).
-  (def l3-decode-eager! ((sess rt/RtSession) (e L3Engine)) -> (list i64) (!io !fs-ro !net !try)
-    (decode-step-ops! sess e)
-    (download-i32! sess (l3engine-tok e) (l3engine-max-batch e)))
 
   ;; Downloads f32 logits [M, V] of the last decode step (or prefill when given that slot).
   (def l3-download-logits ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)
