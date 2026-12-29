@@ -1,0 +1,129 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare 44 Myers diff rows and 45 Markdown inline rows byte-for-byte with
+;;; expected values from an independent Python program at -O1 and -O2 on Linux
+;;; and Win64.
+;;;
+;;; Rules held by rows:
+;;; - split-kept-a: with disjoint tokens, zero work is accepted and negative work is refused.
+;;; - valid-dims?: the distinct-token count can equal the combined token count but cannot exceed it.
+;;; - gnu-marks: the left region start can equal its end but cannot exceed it.
+;;; - gnu-marks: the right region start can equal its end but cannot exceed it.
+;;; - drop-bt-before: only runs starting strictly before the cutoff are dropped.
+;;; - replace-lf-with-space: LF maps to ASCII space and adjacent byte values pass through.
+;;;
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Name the suite for the harness and fixture lookup.
+(def- suite-name () -> str "win64_diff_myers_markdown_inline_parity")
+
+;; Read the fixed reference for each program, preserving the final newline.
+(def- references ((dir str)) -> (map str str) (!fs-ro !try)
+  (map "diff_myers" (sh/read-file-or (cat dir "/diff_myers.expected") "")
+       "markdown_inline" (sh/read-file-or (cat dir "/markdown_inline.expected") "")))
+
+;; Damage the first two rows while preserving the completion marker.
+(def- row-tampering-refused? ((out str)) -> bool !io
+  (let* ((first-end (fx+ (string-find out "\n" 0) 1))
+         (second-end (fx+ (string-find out "\n" first-end) 1))
+         (first (sub out 0 first-end))
+         (second (sub out first-end second-end))
+         (rest (sub out second-end (len out))))
+    (and (not (h/same? out (cat second rest)))
+         (not (h/same? out (cat first first second rest)))
+         (not (h/same? out (cat second first rest)))
+         (not (h/same? out (cat first "wrong-row|0\n" rest))))))
+
+;; Use the golden bytes as the control, including the mandatory completion line.
+(def- check-references ((st (list i64)) (names (list str)) (want (map str str))) -> (list i64) !io
+  (if (null names) st
+    (let* ((name (car names)) (out (get-or want name ""))
+           (passed (and (h/tampering-refused? out) (row-tampering-refused? out))))
+      (check-references (tally3-check st (cat name " rejects damaged transcripts") passed) (cdr names) want))))
+
+;; Extract imports case-insensitively while preserving duplicates.
+(def- imports ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len dlls)) (s/sort-strings acc)
+    (imports dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Check the exact DLL set before running the linked binaries.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (imports (pe/pefile-imports f) 0 nil)))
+       (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+           (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Apply the same import check at each Windows optimization level.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok)
+                  env (cdr bs)))))
+
+;; Give the first Windows process extra time to initialize the private prefix.
+(def- win-job ((env h/Env) (tools h/Tools) (b h/Build) (secs i64)) -> h/Job !exec
+  (vec (h/wine-vars env tools) secs (h/file-of env b ".run")
+       (list (h/tools-runner tools) (h/file-of env b ".exe"))))
+
+;; Queue the remaining Windows executables after prefix initialization.
+(def- win-jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job) !exec
+  (if (null bs) nil (cons (win-job env tools (car bs) 120) (win-jobs env tools (cdr bs)))))
+
+;; Require a clean exit and the complete oracle transcript for each executable.
+(def- check-windows ((st (list i64)) (bs (list h/Build)) (runs (list h/Run)) (want (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car runs))
+           (ok (if (and (fx= (at r 0) 0) (equal (at r 2) ""))
+                   (h/same? (get-or want (h/title b) "") (at r 1))
+                   (progn (print (cat "    rc=" (str (at r 0)) " " (at r 2))) nil))))
+      (check-windows (tally3-check st (cat (h/label b) " prints the same bytes") ok)
+                     (cdr bs) (cdr runs) want))))
+
+;; Link, check imports, and initialize Wine before starting parallel runs.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (want (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((linked (if (equal (h/tools-no-linker tools) "")
+                  (check-dlls (h/link-all st env bs tools) env bs) st))
+        (missing (h/missing tools)))
+    (cond
+      ((fx> (nth 1 linked) 0) linked)
+      ((not (equal missing "")) (tally3-skip linked "running Win64 fixtures" missing))
+      (t (let* ((first (h/run-files env 1 (list (win-job env tools (car bs) 300))))
+                (next (check-windows linked (list (car bs)) first want)))
+           (if (fx> (nth 1 next) 0) next
+             (let ((jobs (win-jobs env tools (cdr bs))))
+               (check-windows next (cdr bs) (h/run-files env (h/compilers) jobs) want))))))))
+
+;; Compare each of the eight transcripts directly with its oracle output.
+(def- suite ((g h/Guard) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat "tests/multi_target/fixtures/" (suite-name)))
+         (want (references dir))
+         (prefix (h/guard-prefix g))
+         (env (h/make-env "" (h/guard-dir g) (if (equal prefix "") (h/absolute (sh/getenv-or "WINEPREFIX" "")) prefix)
+                (not (equal prefix "")) (fx+ (sys-wall-seconds) 500)))
+         (names (list "diff_myers" "markdown_inline"))
+         (linux (append (h/builds names "-O1" nil) (h/builds names "-O2" nil)))
+         (win (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (builds (append linux win))
+         (refs (check-references (list 0 0 0) names want)))
+    (if (fx> (nth 1 refs) 0) refs
+      (let ((built (h/check-compiled refs env builds (h/compile-all env dir builds))))
+        (if (fx> (nth 1 built) 0) built
+          (let ((native (h/check-outputs built env linux nil nil want)))
+            (if (fx> (nth 1 native) 0) native (windows native env tools win want))))))))
+
+;; Preflight the tools and let the supervisor own process cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (tools (h/find-tools)) (strict (h/strict? args))
+         (code (h/refuse (suite-name) args "" tools strict)))
+    (if (fx>= code 0) code
+      (h/guarded-main (suite-name) 520 (h/own-server tools)
+        (lambda ((g h/Guard)) -> i64 (h/finish (suite-name) strict (suite g tools)))))))

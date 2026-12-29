@@ -1,0 +1,98 @@
+(import text.diff_myers :as d)
+
+;; Print every integer, including the distinct-token count in an intern table.
+(def- id-text ((v i32-vec) (i i64)) -> str
+  (if (fx>= i (len v)) ""
+    (cat (if (fx= i 0) "" ",") (str (i32-vec-ref v i)) (id-text v (fx+ i 1)))))
+
+;; Print the complete mark vector, including its guards and status.
+(def- mark-text ((v u8-vec) (i i64)) -> str
+  (if (fx>= i (u8-vec-len v)) ""
+    (cat (if (fx= i 0) "" ",") (str (u8-vec-ref v i)) (mark-text v (fx+ i 1)))))
+
+;; Print a row named for the input that produced it.
+(def- marks ((name str) (v u8-vec)) -> nil !io
+  (print (cat name "|" (mark-text v 0))))
+
+;; Build distinct tokens without a large literal fixture.
+(def- tokens ((v (vec str)) (i i64) (n i64)) -> (vec str)
+  (if (fx>= i n) v (tokens (vec-push v (cat "token-" (str i))) (fx+ i 1) n)))
+
+;; Exercise interning with separated equal strings and dynamically generated tokens.
+(def- intern-rows () -> nil !io
+  (progn
+    (print (cat "intern-empty|" (id-text (d/intern-all (vec) (vec)) 0)))
+    (print (cat "intern-mixed|" (id-text (d/intern-all (vec "" "pear" "apple" "pear" "Apple")
+                                                      (vec "apple" "banana" "" "banana" "pear")) 0)))
+    (let ((a (vec "abc" "abcd" "abcdef" "abcdefg" "abcdefghijklmn" "abcdefghijklmno"
+                  "abcdefghijklmnopqrstuvwxyz12" "abcdefghijklmnopqrstuvwxyz123"))
+          (b (vec "abcdefghijklmnopqrstuvwxyz12" "abcdefghijklmnopqrstuvwxyz123" "abcdefg" "abc")))
+      (print (cat "intern-lengths|" (id-text (d/intern-all a b) 0))))
+    (let ((a (tokens (vec) 0 150))
+          (b (vec "token-149" "token-31" "missing" "token-0")))
+      (print (cat "intern-growth|" (id-text (d/intern-all a b) 0))))))
+
+;; Compare three strategies where the unchanged subsequence identifies a unique edit script.
+(def- edit ((name str) (a (vec str)) (b (vec str))) -> nil !io
+  (let* ((na (len a)) (nb (len b)) (ids (d/intern-all a b))
+         (box (d/make-dbox 0 na 0 nb)))
+    (progn
+      (marks (cat name "-myers") (d/myers-marks 71 193 ids na nb))
+      (marks (cat name "-patience") (d/patience-marks 71 193 ids na nb))
+      (marks (cat name "-gnu") (d/gnu-marks 71 193 ids na nb box)))))
+
+;; Test the work and count boundaries with distinct dimensions and an unrelated distance cap.
+(def- boundary-rows () -> nil !io
+  (let* ((a (vec "red" "pink"))
+         (b (vec "cyan" "blue" "teal"))
+         (na (len a))
+         (nb (len b))
+         (n (fx+ na nb))
+         (ids (d/intern-all a b)))
+    (progn
+      (marks "work-plus" (d/myers-marks 71 1 ids na nb))
+      (marks "work-zero" (d/myers-marks 71 0 ids na nb))
+      (marks "work-minus" (d/myers-marks 71 -1 ids na nb))
+      (marks "count-equal" (d/myers-marks 71 193 ids na nb))
+      (marks "count-over" (d/myers-marks 71 193 (i32-vec-set ids n (fx+ n 1)) na nb))
+      (marks "short-layout" (d/myers-marks 71 193 (i32-vec-make n 0) na nb))
+      (marks "region-x-reversed" (d/gnu-marks 71 193 ids na nb (d/make-dbox 2 1 1 3)))
+      (marks "region-x-empty" (d/gnu-marks 71 193 ids na nb (d/make-dbox 1 1 1 3)))
+      (marks "region-y-reversed" (d/gnu-marks 71 193 ids na nb (d/make-dbox 1 2 2 1)))
+      (marks "region-y-empty" (d/gnu-marks 71 193 ids na nb (d/make-dbox 1 2 1 1))))))
+
+;; Print each coordinate of the region chosen after trimming common ends.
+(def- region ((name str) (a (vec str)) (b (vec str)) (horizon i64)) -> nil !io
+  (let ((r (d/gnu-region a b (d/intern-all a b) horizon)))
+    (print (cat name "|" (str (d/dbox-x0 r)) "," (str (d/dbox-x1 r)) "," (str (d/dbox-y0 r)) "," (str (d/dbox-y1 r))))))
+
+;; Use a nonempty changed run and two distinct bytes past the mark buffer.
+(def- shift-row ((name str) (a (vec str)) (b (vec str)) (guard i64)) -> nil !io
+  (let* ((na (len a)) (nb (len b)) (n (fx+ na nb))
+         ((v !u8-vec) (u8-vec-make (fx+ n 7) 0))
+         ((v !u8-vec) (u8-vec-set v 2 1))
+         ((v !u8-vec) (u8-vec-set v (fx+ n 5) 201))
+         ((v !u8-vec) (u8-vec-set v (fx+ n 6) 237)))
+    (marks name (d/shift-all (d/intern-all a b) na (d/make-dbox 0 na 0 (fx+ nb guard)) v))))
+
+;; Emit the diff transcript in a fixed order.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (intern-rows)
+    (edit "empty" (vec) (vec))
+    (edit "insert-only" (vec) (vec "oak" "ash"))
+    (edit "delete-only" (vec "oak" "ash") (vec))
+    (edit "equal" (vec "oak" "ash" "oak") (vec "oak" "ash" "oak"))
+    (edit "replace" (vec "lead" "before" "tail") (vec "lead" "after" "tail"))
+    (edit "anchor" (vec "lead" "a" "middle" "b" "tail") (vec "lead" "middle" "x" "tail"))
+    (edit "move-as-insert" (vec "a" "b" "c") (vec "x" "a" "b" "c" "y"))
+    (edit "repeat" (vec "a" "b" "a" "z") (vec "a" "b" "q" "a" "z"))
+    (boundary-rows)
+    (region "suffix-zero" (vec "a\n" "left\n" "s1\n" "s2\n") (vec "a\n" "right\n" "x\n" "s1\n" "s2\n") 0)
+    (region "suffix-one" (vec "a\n" "left\n" "s1\n" "s2\n") (vec "a\n" "right\n" "x\n" "s1\n" "s2\n") 1)
+    (region "suffix-short" (vec "s1\n" "s2\n") (vec "x\n" "s1\n" "s2\n") 0)
+    (region "suffix-newline" (vec "a\n" "same\n") (vec "b\n" "same") 0)
+    (shift-row "shift-accept" (vec "head" "r" "r" "tail") (vec "head" "r" "tail") 0)
+    (shift-row "shift-refuse" (vec "head" "r" "r" "tail") (vec "head" "r" "tail") 1)
+    (print "complete")
+    0))
