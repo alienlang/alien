@@ -150,11 +150,9 @@ static inline uint16_t am_rd_u16(const uint8_t *p) { uint16_t v; __builtin_memcp
 static inline uint32_t am_rd_u32(const uint8_t *p) { uint32_t v; __builtin_memcpy(&v, p, 4); return v; }
 static inline uint64_t am_rd_u64(const uint8_t *p) { uint64_t v; __builtin_memcpy(&v, p, 8); return v; }
 static inline int32_t  am_rd_i32(const uint8_t *p) { int32_t  v; __builtin_memcpy(&v, p, 4); return v; }
-static inline int64_t  am_rd_i64(const uint8_t *p) { int64_t  v; __builtin_memcpy(&v, p, 8); return v; }
 static inline void am_wr_u32(uint8_t *p, uint32_t v) { __builtin_memcpy(p, &v, 4); }
 static inline void am_wr_u64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, 8); }
 static inline void am_wr_i32(uint8_t *p, int32_t  v) { __builtin_memcpy(p, &v, 4); }
-static inline void am_wr_i64(uint8_t *p, int64_t  v) { __builtin_memcpy(p, &v, 8); }
 #else
 static inline uint16_t am_rd_u16(const uint8_t *p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -175,10 +173,6 @@ static inline int32_t am_rd_i32(const uint8_t *p) {
     return am_u32_to_i32(am_rd_u32(p));
 }
 
-static inline int64_t am_rd_i64(const uint8_t *p) {
-    return am_u64_to_i64(am_rd_u64(p));
-}
-
 static inline void am_wr_u32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
     p[1] = (uint8_t)((v >> 8) & 0xFFU);
@@ -195,9 +189,6 @@ static inline void am_wr_i32(uint8_t *p, int32_t v) {
     am_wr_u32(p, (uint32_t)v);
 }
 
-static inline void am_wr_i64(uint8_t *p, int64_t v) {
-    am_wr_u64(p, (uint64_t)v);
-}
 #endif
 
 /* ========================================================================= */
@@ -211,16 +202,6 @@ static inline bool am_utf8_valid(const uint8_t *s, size_t len) {
     return am_codec_s_utf8(s, (int64_t)len) != 0;
 }
 
-static inline size_t am_utf8_codepoints(const uint8_t *s, size_t len) {
-    size_t count = 0;
-    for (size_t i = 0; i < len; ++i) {
-        if ((s[i] & 0xC0U) != 0x80U) {
-            count += 1;
-        }
-    }
-    return count;
-}
-
 /* ========================================================================= */
 /* Normative I_MOB (signed 59-bit) checked arithmetic (zero C11 UB)          */
 /* ========================================================================= */
@@ -230,22 +211,6 @@ static inline size_t am_utf8_codepoints(const uint8_t *s, size_t len) {
 
 static inline bool am_i_mob_in_range(int64_t x) {
     return x >= AM_I_MOB_MIN && x <= AM_I_MOB_MAX;
-}
-
-static inline bool am_mob_add(int64_t a, int64_t b, int64_t *out) {
-    if (!am_i_mob_in_range(a) || !am_i_mob_in_range(b)) return false;
-    int64_t r = a + b; /* |a|+|b| <= 2^59 << INT64_MAX: zero signed overflow UB */
-    if (!am_i_mob_in_range(r)) return false;
-    *out = r;
-    return true;
-}
-
-static inline bool am_mob_sub(int64_t a, int64_t b, int64_t *out) {
-    if (!am_i_mob_in_range(a) || !am_i_mob_in_range(b)) return false;
-    int64_t r = a - b; /* |a|+|b| <= 2^59 << INT64_MAX: zero signed overflow UB */
-    if (!am_i_mob_in_range(r)) return false;
-    *out = r;
-    return true;
 }
 
 static inline uint64_t am_abs_u64(int64_t x) {
@@ -325,38 +290,19 @@ static inline int64_t am_clamp_i64(int64_t x, int64_t lo, int64_t hi) {
 }
 
 /* ========================================================================= */
-/* Freestanding SHA-256 and HMAC-SHA256 (FIPS 180-4 / RFC 2104)              */
+/* Freestanding SHA-256 (FIPS 180-4)                                        */
 /* ========================================================================= */
 
 #pragma GCC visibility push(hidden)
 int64_t am_codec_s_sha256(const uint8_t *msg_base, int64_t msg_len, const uint8_t *prefix_base, int64_t prefix_len,
                           uint8_t *out_base, int64_t out_len, uint8_t *work_base, int64_t work_len,
                           uint8_t *tail_base, int64_t tail_len);
-int64_t am_reload_s_hmac_pad(uint8_t *pad_base, int64_t pad_len, int64_t outer);
-int64_t am_reload_s_hmac_wipe(uint8_t *pad_base, int64_t pad_len, uint8_t *inner_base, int64_t inner_len,
-                              uint8_t *work_base, int64_t work_len, uint8_t *tail_base, int64_t tail_len);
 #pragma GCC visibility pop
 
 static inline void am_sha256(const uint8_t *data, size_t n, uint8_t out[32]) {
     uint8_t work[288];
     if (am_codec_s_sha256(data, n, NULL, 0, out, 32, work, 288, NULL, 0)) __builtin_trap();
 }
-
-#ifndef ALIEN_TOUCH_RELEASE
-/* Refuses before it reads the key. */
-static inline void am_hmac_sha256(const uint8_t *key, size_t key_len,
-                                  const uint8_t *msg, size_t msg_len, uint8_t out[32]) {
-    uint8_t pad[64] = {0}, inner[32], work[288];
-    bool bad = !out || (!key && key_len) || (!msg && msg_len) || ((uint64_t)key_len | msg_len) >> 59;
-    if (!bad && key && key_len <= 64) am_memcpy(pad, key, key_len);
-    bad = bad || (key_len > 64 && am_codec_s_sha256(key, key_len, NULL, 0, pad, 32, work, 288, NULL, 0));
-    am_reload_s_hmac_pad(pad, 64, 0);
-    bad = bad || am_codec_s_sha256(msg, msg_len, pad, 64, inner, 32, work, 288, NULL, 0);
-    am_reload_s_hmac_pad(pad, 64, 1);
-    bad = bad || am_codec_s_sha256(inner, 32, pad, 64, out, 32, work, 288, NULL, 0);
-    if (am_reload_s_hmac_wipe(pad, 64, inner, 32, work, 288, NULL, 0) | bad) __builtin_trap();
-}
-#endif
 
 #ifdef __cplusplus
 }
