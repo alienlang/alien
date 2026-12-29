@@ -14,6 +14,7 @@
 ;;;   Gate 5: Comment/string-aware balanced paren-depth def/def- <= 150 LOC & file <= 1,500 LOC
 ;;; Every build artifact goes to a private $TMPDIR directory, never into ext/ml/build.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
@@ -79,11 +80,6 @@
 ;; =========================================================================
 ;; Shared host and build helpers
 ;; =========================================================================
-
-;; Use the ARM CPU flag on both Linux and Darwin.
-(def- native-flag () -> str !exec
-  (let* ((r (sh/exec-cmd (list "uname" "-m") "")) (arch (s/trim (at r 1))))
-    (if (or (equal arch "arm64") (equal arch "aarch64")) "-mcpu=native" "-march=native")))
 
 ;; The production batch builder selects the host ISA and object format independently.
 ;; Link those exact objects, not the fixed cross-target fixtures used for mutation tests.
@@ -213,19 +209,20 @@
          (n-mm (ov/run-macho64-mutants! (read-file ma) (expected-mod-a)))
          (want (all-expected-w10a))
          (l-cc (or (sh/which "clang") cc))
-         (native (native-flag))
+         (native (ch/clang-native-flags (list l-cc)))
+         (nat-tag (car native))
          (o1 (sh/path-join tmp "rt_o2.o")) (o2 (sh/path-join tmp "rt_nat.o"))
          (o3 (sh/path-join tmp "lib_o2.o")) (o4 (sh/path-join tmp "lib_nat.o"))
          (_tp (check-parallel-ok!
                 (sh/run-parallel 4
                   (list (tu-job "rt-O2" l-cc "ext/ml/alien_ml_rt.c" o1 (list "-O2") defs)
-                        (tu-job "rt-native" l-cc "ext/ml/alien_ml_rt.c" o2 (list "-O2" native) defs)
+                        (tu-job "rt-native" l-cc "ext/ml/alien_ml_rt.c" o2 (cons "-O2" native) defs)
                         (tu-job "lib-O2" l-cc "ext/ml/alien_ml_rt_lib.c" o3 (list "-O2") defs)
-                        (tu-job "lib-native" l-cc "ext/ml/alien_ml_rt_lib.c" o4 (list "-O2" native) defs)))))
+                        (tu-job "lib-native" l-cc "ext/ml/alien_ml_rt_lib.c" o4 (cons "-O2" native) defs)))))
          (_l1 (check-obj-liveness! o1 want "alien_ml_rt.c -O2" t))
-         (_l2 (check-obj-liveness! o2 want (cat "alien_ml_rt.c -O2 " native) nil))
+         (_l2 (check-obj-liveness! o2 want (cat "alien_ml_rt.c -O2 " nat-tag) nil))
          (_l3 (check-obj-liveness! o3 want "alien_ml_rt_lib.c -O2" nil))
-         (_l4 (check-obj-liveness! o4 want (cat "alien_ml_rt_lib.c -O2 " native) nil))
+         (_l4 (check-obj-liveness! o4 want (cat "alien_ml_rt_lib.c -O2 " nat-tag) nil))
          ;; Archive the host batch outputs, not the fixed-architecture mutation fixtures.
          (w10a-a (sh/path-join tmp "libw10a_leaves.a"))
          (ra (sh/exec-cmd (list "ar" "rcs" w10a-a
@@ -255,7 +252,7 @@
                  (progn (print (cat "[SKIP] Gate 2: " repo-so " not built; fresh probe library checked only")) t))))
     (print (cat "[PASS] Gate 2: ELF64+Mach-O64 exact manifests (4+11+7=22 per format), "
                 (str n-em) " ELF64 + " (str n-mm) " Mach-O64 = " (str (fx+ n-em n-mm))
-                " mutants killed, 22/22 live per TU (-O2 and -O2 " native "), 0 exported leaks"))
+                " mutants killed, 22/22 live per TU (-O2 and -O2 " nat-tag "), 0 exported leaks"))
     w10a-a))
 
 

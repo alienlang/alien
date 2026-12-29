@@ -7,6 +7,7 @@
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_qdecode_leaves.aln (qd_as_*)
 ;;;   - ext/ml/kernels/rt_cuda_mods/rt_qdecode_loop_leaves.aln (qdl_as_*)
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import ml_ffi_test_helpers :only (collect-nm-syms find-leaked-sym find-tool))
@@ -445,10 +446,12 @@
       (let* ((csrc (sh/path-join tmp "w2b_ubsan.c"))
              (exe (sh/path-join tmp "w2b_ubsan"))
              (_w (write-file csrc (ubsan-harness-src)))
-             (cr (sh/exec-cmd (list (str clang) "-std=c11" "-O1" "-g" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                    "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                    "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-I." "-Iext/ml"
-                                    csrc qd-o qdl-o "-o" exe "-pthread" "-ldl" "-lm") "")))
+             (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g")
+                                      (append (ch/clang-native-flags (list (str clang)))
+                                              (list "-ffp-contract=off" "-fno-fast-math"
+                                                    "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                                    "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-I." "-Iext/ml"
+                                                    csrc qd-o qdl-o "-o" exe "-pthread" "-ldl" "-lm"))) "")))
         (chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
         (let ((rr (sh/exec-cmd (list exe) "")))
           (chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
