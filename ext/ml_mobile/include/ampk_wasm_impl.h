@@ -97,15 +97,7 @@ AMPK_WASM_INLINE void w_q6k_unpack4(v128_t ql0, v128_t ql1, v128_t qh0, v128_t *
 static inline v128_t w_dot16_s8(v128_t acc, v128_t a, v128_t b) {
     return W_IA(acc, W_IA(wasm_i32x4_extadd_pairwise_i16x8(wasm_i16x8_extmul_low_i8x16(a, b)), wasm_i32x4_extadd_pairwise_i16x8(wasm_i16x8_extmul_high_i8x16(a, b))));
 }
-/* A8 quantization is in ampk_wasm_fp_s.als. This dot stays in C: a Typed Alien-S leaf only matches its speed in V8 and
- * is about 350 bytes larger. */
-float ampk_dot_f32_wasm(const float *x, const float *y, size_t n) {
-    v128_t p03 = W_F32(0.0f), p47 = p03; size_t e = 0u;
-    for (; e + 8u <= n; e += 8u) { p03 = W_FA(p03, wasm_f32x4_mul(W_LD(x + e), W_LD(y + e))); p47 = W_FA(p47, wasm_f32x4_mul(W_LD(x + e + 4u), W_LD(y + e + 4u))); }
-    float p[8]; W_ST(p, p03); W_ST(p + 4, p47);
-    for (size_t j = 0u; e < n; e++, j++) p[j] += x[e] * y[e];
-    return ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
-}
+/* A8 quantization and the f32 dot are in ampk_wasm_fp_s.als. */
 AMPK_WASM_MINSIZE float ampk_dot_q8_0_a8_32_wasm(const uint8_t *w, const uint8_t *a, size_t nb) {
     float acc[2] = {0.0f, 0.0f};
     for (size_t b = 0u; b < nb; b++) {
