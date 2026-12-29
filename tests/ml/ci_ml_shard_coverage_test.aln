@@ -746,6 +746,8 @@
     ((fx= (count-str-in actual (car planned) 0) 1) (all-count-one-p (cdr planned) actual))
     (t nil)))
 
+
+
 ;; Run the REAL `make test-ml-<dom>` target twice (all-pass and one-failing job) via ALIEN_ML_DOMAIN_DRYRUN_MODE,
 ;; pinning MAKE and clearing MAKEFLAGS / ML_DOMAIN_TEST_JOBS (H1 + H2 + H3 + M2).
 ;; Dry-run NEVER exits 0: pass must exit non-zero with `DRYRUN-OK <dom> <N>` and 1-to-1 [PASS] results;
@@ -804,7 +806,7 @@
         t))))
 
 ;; Authoritative complete ordered bijective JOB lines (pool, name, argc, AND per-arg length:value) for
-;; train (7), serve (18 = 16 par + 2 solo), and vulkan (4) (H1 + H2).
+;; train (7), serve (18 parallel), and vulkan (4) (H1 + H2).
 (def- expected-train-job-lines ((mk str)) -> (list str)
   (list
     (exp-ar-job "par" "train-gate_a_parity_test"
@@ -827,24 +829,12 @@
                         "ALIEN_IR_VERIFY=\"$PWD/build/alien-ir-verify\" arena-layout test-pure-aln")
                    "_" mk))))
 
-;; Authoritative complete ordered bijective JOB lines for test-ml-serve (16 parallel + 2 solo) (L5).
+;; Authoritative complete ordered bijective JOB lines for test-ml-serve (18 parallel) (L5).
 (def- expected-serve-job-lines ((mk str)) -> (list str)
   (list
     (exp-ar-job "par" "bench_fsm_structured_test"
                 (list "lib" "bench/ml/serve" "tests/ml/serve")
                 "tests/ml/serve/bench_fsm_structured_test.aln")
-    (exp-ar-job "par" "embed-bench_online_http_test"
-                (list "lib" "bench/ml/embed" "tests/ml/embed")
-                "tests/ml/embed/bench_online_http_test.aln")
-    (exp-ar-job "par" "bench_spec_decode_test"
-                (list "lib" "bench/ml/serve" "tests/ml/serve")
-                "tests/ml/serve/bench_spec_decode_test.aln")
-    (exp-ar-job "par" "vlm-run_a100_abba_test"
-                (list "lib" "bench/ml/vlm" "tests/ml/vlm")
-                "tests/ml/vlm/run_a100_abba_test.aln")
-    (exp-ar-job "par" "bench_radix_multiturn_test"
-                (list "lib" "bench/ml/serve" "tests/ml/serve")
-                "tests/ml/serve/bench_radix_multiturn_test.aln")
     (exp-job "par" "serve-host-gate-a-and-probe"
              (list "/bin/sh" "-c"
                    (cat "set -eu; bdir=$(mktemp -d build/.ml-serve-test.XXXXXX); "
@@ -856,6 +846,24 @@
                         "build/alien-run --lib-dir lib --lib-dir bench/ml/serve "
                         "tests/ml/serve/probe_spec_tiebreak_test.aln")
                    "_" mk))
+    (exp-ar-job "par" "bench_spec_decode_test"
+                (list "lib" "bench/ml/serve" "tests/ml/serve")
+                "tests/ml/serve/bench_spec_decode_test.aln")
+    (exp-ar-job "par" "embed-bench_online_http_test"
+                (list "lib" "bench/ml/embed" "tests/ml/embed")
+                "tests/ml/embed/bench_online_http_test.aln")
+    (exp-ar-job "par" "vlm-run_a100_abba_test"
+                (list "lib" "bench/ml/vlm" "tests/ml/vlm")
+                "tests/ml/vlm/run_a100_abba_test.aln")
+    (exp-ar-job "par" "gate_a_http_process_test"
+                (list "lib") "tests/ml/serve_scale/gate_a_http_process_test.aln")
+    (exp-ar-job "par" "bench_radix_multiturn_test"
+                (list "lib" "bench/ml/serve" "tests/ml/serve")
+                "tests/ml/serve/bench_radix_multiturn_test.aln")
+    (exp-job "par" "alien_serve_e2e_test"
+             (list "/bin/sh" "-c" "exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; exec \"$@\""
+                   "_" "build/alien" "--acr" "-O2" "--lib-dir" "lib"
+                   "--file" "tests/ml/llm/alien_serve_e2e_test.aln" "--run" "main"))
     (exp-ar-job "par" "gen_corpora_test"
                 (list "lib" "bench/ml/embed" "tests/ml/embed")
                 "tests/ml/embed/gen_corpora_test.aln")
@@ -886,13 +894,7 @@
                 "tests/ml/embed/gate_a_parity_test.aln")
     (exp-ar-job "par" "m18_wave5_dlpack_fs_test"
                 (list "lib" "tests/ml/ffi")
-                "tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln")
-    (exp-ar-job "solo" "gate_a_http_process_test"
-                (list "lib") "tests/ml/serve_scale/gate_a_http_process_test.aln")
-    (exp-job "solo" "alien_serve_e2e_test"
-             (list "/bin/sh" "-c" "exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; exec \"$@\""
-                   "_" "build/alien" "--acr" "-O2" "--lib-dir" "lib"
-                   "--file" "tests/ml/llm/alien_serve_e2e_test.aln" "--run" "main"))))
+                "tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln")))
 
 ;; Authoritative complete ordered bijective JOB lines for test-ml-vulkan (4 parallel) (L5).
 (def- expected-vulkan-job-lines () -> (list str)

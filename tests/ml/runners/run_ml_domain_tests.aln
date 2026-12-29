@@ -214,9 +214,9 @@
         (cons 1 (ar-job repo tmp-root idx "m18_wave5_dlpack_fs_test" libs script
                         (list (cons "CC" cc) (cons "ALIEN_ML_RT_SKIP_LIVE" "1")) tlim))))))
 
-;; Build all parallelizable test-ml-serve jobs in LPT order (16 parallel jobs covering 17 Makefile checks;
-;; alien_serve_e2e_test and gate_a_http_process_test run solo via serve-solo-jobs so their CPU/deadline
-;; timing controls have uncontended cores).
+;; Longest-first order minimizes makespan; each job keeps an isolated TMPDIR and process.
+;; Each serve job sets ALIEN_POOL_MAX_WORKERS=1 for both compiler and test processes
+;; (4 jobs x 1 = 4 worker threads on 4-vCPU CI), except embed-tok with 4 (below).
 ;; Returns (runner-skip-count . jobs) where runner-skip-count counts exact skipped checks (4 on Darwin + dlpack).
 (def- serve-jobs ((repo str) (tmp-root str) (dar bool) (cbr str) (cc str)
                   (cci str) (rtd str) (mk-argv (list str)) (tlim (? i64)))
@@ -233,17 +233,18 @@
          (tok-sh (cat "set -eu; bdir=$(mktemp -d build/.embed-tok-test.XXXXXX); "
                       "trap 'rm -rf -- \"$bdir\"' EXIT; "
                       "\"$@\" -C ext/ml/embed HOST_BUILD=\"../../../$bdir\" test-tok"))
-         (j-heavy
-           (list
-             (ar-job repo tmp-root 0 "bench_fsm_structured_test"
-                     (list "lib" "bench/ml/serve" "tests/ml/serve")
-                     "tests/ml/serve/bench_fsm_structured_test.aln" nil tlim)
-             (ar-job repo tmp-root 1 "embed-bench_online_http_test"
-                     (list "lib" "bench/ml/embed" "tests/ml/embed")
-                     "tests/ml/embed/bench_online_http_test.aln" nil tlim)
-             (ar-job repo tmp-root 2 "bench_spec_decode_test"
-                     (list "lib" "bench/ml/serve" "tests/ml/serve")
-                     "tests/ml/serve/bench_spec_decode_test.aln" nil tlim)))
+         (pool-env (list (cons "ALIEN_POOL_MAX_WORKERS" "1") (cons "ALIEN_PAR_WORKERS" "1")))
+         (j-fsm (ar-job repo tmp-root 0 "bench_fsm_structured_test"
+                        (list "lib" "bench/ml/serve" "tests/ml/serve")
+                        "tests/ml/serve/bench_fsm_structured_test.aln" pool-env tlim))
+         (j-host (make-job repo tmp-root 6 "serve-host-gate-a-and-probe"
+                           (append (list "/bin/sh" "-c" host-sh "_") mk-argv) pool-env tlim))
+         (j-spec (ar-job repo tmp-root 2 "bench_spec_decode_test"
+                         (list "lib" "bench/ml/serve" "tests/ml/serve")
+                         "tests/ml/serve/bench_spec_decode_test.aln" pool-env tlim))
+         (j-embed (ar-job repo tmp-root 1 "embed-bench_online_http_test"
+                          (list "lib" "bench/ml/embed" "tests/ml/embed")
+                          "tests/ml/embed/bench_online_http_test.aln" pool-env tlim))
          (j-vlm-abba
            (if dar
              (progn
@@ -253,64 +254,56 @@
              (list
                (ar-job repo tmp-root 4 "vlm-run_a100_abba_test"
                        (list "lib" "bench/ml/vlm" "tests/ml/vlm")
-                       "tests/ml/vlm/run_a100_abba_test.aln" nil tlim))))
-         (j-mid
-           (list
-             (ar-job repo tmp-root 5 "bench_radix_multiturn_test"
-                     (list "lib" "bench/ml/serve" "tests/ml/serve")
-                     "tests/ml/serve/bench_radix_multiturn_test.aln" nil tlim)
-             (make-job repo tmp-root 6 "serve-host-gate-a-and-probe"
-                       (append (list "/bin/sh" "-c" host-sh "_") mk-argv) nil tlim)
-             (ar-job repo tmp-root 8 "gen_corpora_test"
-                     (list "lib" "bench/ml/embed" "tests/ml/embed")
-                     "tests/ml/embed/gen_corpora_test.aln" nil tlim)
-             (ar-job repo tmp-root 9 "bench_harness_test"
-                     (list "lib" "bench/ml/serve" "tests/ml/serve")
-                     "tests/ml/serve/bench_harness_test.aln" nil tlim)
-             (ar-job repo tmp-root 10 "calibrate_ar_cutoff_test"
-                     (list "lib" "bench/ml/serve_scale" "tests/ml/serve_scale")
-                     "tests/ml/serve_scale/calibrate_ar_cutoff_test.aln" nil tlim)
-             (ar-job repo tmp-root 11 "verify_invariants_test"
-                     (list "lib" "bench/ml/serve" "tests/ml/serve")
-                     "tests/ml/serve/verify_invariants_test.aln" nil tlim)
-             (ar-job repo tmp-root 12 "gate_a_engine_test" (list "lib")
-                     "tests/ml/serve_scale/gate_a_engine_test.aln" nil tlim)))
+                       "tests/ml/vlm/run_a100_abba_test.aln" pool-env tlim))))
+         (j-gate (ar-job repo tmp-root 3 "gate_a_http_process_test" (list "lib")
+                         "tests/ml/serve_scale/gate_a_http_process_test.aln" pool-env tlim))
+         (j-radix (ar-job repo tmp-root 5 "bench_radix_multiturn_test"
+                          (list "lib" "bench/ml/serve" "tests/ml/serve")
+                          "tests/ml/serve/bench_radix_multiturn_test.aln" pool-env tlim))
+         (j-e2e (make-job repo tmp-root 7 "alien_serve_e2e_test"
+                          (list "/bin/sh" "-c" (close-extra-fds-sh) "_" "build/alien" "--acr" "-O2" "--lib-dir"
+                                "lib" "--file" "tests/ml/llm/alien_serve_e2e_test.aln" "--run" "main")
+                          pool-env tlim))
+         (j-gen (ar-job repo tmp-root 8 "gen_corpora_test"
+                        (list "lib" "bench/ml/embed" "tests/ml/embed")
+                        "tests/ml/embed/gen_corpora_test.aln" pool-env tlim))
+         (j-harness (ar-job repo tmp-root 9 "bench_harness_test"
+                            (list "lib" "bench/ml/serve" "tests/ml/serve")
+                            "tests/ml/serve/bench_harness_test.aln" pool-env tlim))
+         (j-calib (ar-job repo tmp-root 10 "calibrate_ar_cutoff_test"
+                          (list "lib" "bench/ml/serve_scale" "tests/ml/serve_scale")
+                          "tests/ml/serve_scale/calibrate_ar_cutoff_test.aln" pool-env tlim))
+         (j-verify (ar-job repo tmp-root 11 "verify_invariants_test"
+                           (list "lib" "bench/ml/serve" "tests/ml/serve")
+                           "tests/ml/serve/verify_invariants_test.aln" pool-env tlim))
+         (j-gate-engine (ar-job repo tmp-root 12 "gate_a_engine_test" (list "lib")
+                                "tests/ml/serve_scale/gate_a_engine_test.aln" pool-env tlim))
          (j-vlm-par
            (if dar
              nil
              (list
                (ar-job repo tmp-root 14 "vlm-verify_parity_test"
                        (list "lib" "bench/ml/vlm" "tests/ml/vlm")
-                       "tests/ml/vlm/verify_parity_test.aln" nil tlim))))
+                       "tests/ml/vlm/verify_parity_test.aln" pool-env tlim))))
          (j-m15
            (ar-job repo tmp-root 15 "m15_wave3_fs_leaves_test" (list "lib")
-                   "tests/ml/core/m15_wave3_fs_leaves_test.aln" nil tlim))
+                   "tests/ml/core/m15_wave3_fs_leaves_test.aln" pool-env tlim))
          (j-tok
            (if dar
              (progn (print "[SKIP] test-ml-serve: the embedding tokenizer test needs Linux") nil)
              (list (make-job repo tmp-root 16 "embed-tok"
-                             (append (list "/bin/sh" "-c" tok-sh "_") mk-argv) nil tlim))))
+                             (append (list "/bin/sh" "-c" tok-sh "_") mk-argv)
+                             (list (cons "ALIEN_POOL_MAX_WORKERS" "4") (cons "ALIEN_PAR_WORKERS" "4")) tlim))))
          (j-egate
            (if dar
              (progn (print "[SKIP] test-ml-serve: Gate A of AlienEmbed needs Linux") nil)
              (list (ar-job repo tmp-root 17 "embed-gate_a_parity_test"
                            (list "lib" "bench/ml/diffusion" "bench/ml/embed" "tests/ml/embed")
-                           "tests/ml/embed/gate_a_parity_test.aln" nil tlim))))
+                           "tests/ml/embed/gate_a_parity_test.aln" pool-env tlim))))
          (dlp (dlpack-job repo tmp-root 18 dar cbr cc cci rtd "test-ml-serve" tlim))
+         (j-dlp (let ((j (cdr dlp))) (vec (at j 0) (at j 1) (append (at j 2) pool-env) (at j 3) (at j 4) (at j 5) (at j 6))))
          (rsk (fx+ (if dar 4 0) (car dlp))))
-    (cons rsk (append j-heavy j-vlm-abba j-mid j-vlm-par (list j-m15) j-tok j-egate (list (cdr dlp))))))
-
-;; Build serve jobs that require uncontended CPU (alien_serve_e2e_test has a 15-CPU-tick/400ms control;
-;; gate_a_http_process_test checks 1080..1500ms stall-escalation deadlines).
-(def- serve-solo-jobs ((repo str) (tmp-root str) (tlim (? i64)))
-    -> (list JobSpec) !fs
-  (list
-    (ar-job repo tmp-root 3 "gate_a_http_process_test" (list "lib")
-            "tests/ml/serve_scale/gate_a_http_process_test.aln" nil tlim)
-    (make-job repo tmp-root 7 "alien_serve_e2e_test"
-              (list "/bin/sh" "-c" (close-extra-fds-sh) "_" "build/alien" "--acr" "-O2" "--lib-dir"
-                    "lib" "--file" "tests/ml/llm/alien_serve_e2e_test.aln" "--run" "main")
-              nil tlim)))
+    (cons rsk (append (list j-fsm) (list j-host) (list j-spec) (list j-embed) j-vlm-abba (list j-gate) (list j-radix) (list j-e2e) (list j-gen) (list j-harness) (list j-calib) (list j-verify) (list j-gate-engine) j-vlm-par (list j-m15) j-tok j-egate (list j-dlp)))))
 
 ;; Build all 7 independent test-ml-train jobs in LPT order (after ext/ml cpu-leaves pre-build).
 (def- train-jobs ((repo str) (tmp-root str) (mk-argv (list str)) (tlim (? i64)))
@@ -911,7 +904,7 @@
                  ((equal dom "serve") (serve-jobs repo abs-tmp dar cbr cc cci rtd mk-argv tlim))
                  ((equal dom "train") (train-jobs repo abs-tmp mk-argv tlim))
                  (t (vulkan-jobs repo abs-tmp dar cbr cc cci rtd tlim))))
-           (solo (if (equal dom "serve") (serve-solo-jobs repo abs-tmp tlim) nil)))
+           (solo nil))
       (vec (car sj) (cdr sj) solo))))
 
 ;; Format an argv list bijectively as `<argc> <len0>:<arg0> <len1>:<arg1> ...` so splitting or merging
@@ -947,6 +940,8 @@
            (av (list "/bin/sh" "-c" cmd))
            (j2 (vec nm av (at j 2) (at j 3) (at j 4) (at j 5) (at j 6))))
       (stub-jobs-for-dryrun (cdr jobs) fail-name (or matched is-fail) (cons j2 acc)))))
+
+
 
 ;; Execute (or list when list-only) all jobs for dom inside an existing absolute temp root.
 ;; Passes tlim=nil so checks keep their own internal timeouts (matching the original serial Makefile and
@@ -987,9 +982,9 @@
            (print-err (cat "[FAIL] test-ml-" dom ": dryrun fail target not in plan: " fail-nm))
            2)
           (t
-           (let* ((t0 (sys-time-ns))
-                  (all-planned (append jobs solo))
+           (let* ((all-planned (append jobs solo))
                   (tot-jobs (len all-planned))
+                  (t0 (sys-time-ns))
                   (_h (say-line! (cat "=== Running " (str tot-jobs) " test-ml-" dom
                                       " jobs (jobs=" (str width)
                                       (if (null run-solo) "" (cat ", " (str (len run-solo)) " solo"))
