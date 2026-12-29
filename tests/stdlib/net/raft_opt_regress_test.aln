@@ -615,6 +615,61 @@
          (raw (rl/make-raftlog 7 1 "snapshot" ps (rl/raftlog-entries lg) (rl/raftlog-count lg))))
     (and (catch-up-parity-p lg cfg) (catch-up-parity-p raw cfg))))
 
+;; Step once when the caller only needs the next node.
+(def- tick-test-step ((n rf/RaftNode) (input rf/RaftInput)) -> rf/RaftNode
+  (bind ((n2 rf/RaftNode) (_o (list rl/RaftRpc)) (_r (list rf/ReadyItem)) (_p (list rf/PersistAction)))
+    (rf/raft-step n input)
+    n2))
+
+;; A tick must preserve a commit index advanced in packed storage and invalidate an idle follower's timer shortcut.
+(def- test-tick-follower-delta () -> bool
+  (let* ((ps (list 1 2 3))
+         (cfg (rf/make-raftconfig 10 10 3 64 nil nil (rl/raft-default-limits)))
+         (lg (propose-u16-range (rl/raft-log-empty ps) 1 1 5))
+         (n (match (rf/raft-restart (rl/make-persistentstate 2 1 0 lg) cfg 17)
+              ((r/Ok x) x) (_ (error "restart tick follower"))))
+         (h (rl/make-appendreq 1 1 5 1 4 10 nil))
+         (e6 (rl/make-logentry 1 6 (rl/EntryNormal) (mk-cmd16 6)))
+         (e7 (rl/make-logentry 1 7 (rl/EntryNormal) (mk-cmd16 7)))
+         (a6 (rl/make-appendreq 1 1 5 1 5 11 (list e6)))
+         (a7 (rl/make-appendreq 1 1 6 1 6 12 (list e7)))
+         (n1 (tick-test-step n (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq h)))))
+         (n2 (tick-test-step n1 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq a6)))))
+         (n3 (tick-test-step n2 (rf/InTick))))
+    (bind ((n4 rf/RaftNode) (out (list rl/RaftRpc)) (ready (list rf/ReadyItem)) (pers (list rf/PersistAction)))
+      (rf/raft-step n3 (rf/InRpc (rl/make-raftrpc 1 2 (rl/BodyAppendReq a7))))
+      (and (fx= (rf/raftnode-election-elapsed n3) 1) (fx= (rf/raftnode-commit-index n3) 5)
+           (fx= (rf/raftnode-election-elapsed n4) 0) (not (fx= (rf/raftnode-rng n4) (rf/raftnode-rng n3)))
+           (fx= (rf/raftnode-commit-index n4) 6)
+           (equal out (list (rl/make-raftrpc 2 1 (rl/BodyAppendResp (rl/make-appendresp 1 t 7 0 0 12)))))
+           (equal pers (list (rf/PersistAppend (list e7))))
+           (ready-range-p ready (rf/raftnode-log n4) 6 6)))))
+
+;; A passed quorum window clears activity but not packed match/next indexes; a new ack must count in the next window.
+(def- test-tick-quorum-window () -> bool
+  (let* ((cfg (rf/make-raftconfig 3 3 2 64 nil t (rl/raft-default-limits)))
+         (n (match (rf/raft-new 1 (list 1 2 3) cfg 17) ((r/Ok x) x) (_ (error "new tick leader"))))
+         (c (tick-test-step n (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 0 2))))))
+         (l (deliver-votes-to c 1 (list 2) 1))
+         (n0 (feed-acks l (list (cons 2 1) (cons 3 1)) 1))
+         (n1 (propose-k n0 1))
+         (n2 (feed-acks n1 (list (cons 2 2)) 1))
+         (n3 (tick-test-step n2 (rf/InTick)))
+         (n4 (tick-test-step (tick-test-step n3 (rf/InTick)) (rf/InTick)))
+         (with-read (tick-test-step (queue-read n3 41) (rf/InTick)))
+         (n5 (feed-acks n4 (list (cons 3 2)) 1))
+         (n6 (tick-test-step (tick-test-step (tick-test-step n5 (rf/InTick)) (rf/InTick)) (rf/InTick)))
+         (n7 (tick-test-step (tick-test-step (tick-test-step n6 (rf/InTick)) (rf/InTick)) (rf/InTick))))
+    (and (equal (rf/raftnode-recent-active n3) (list 2 3))
+         (rf/raft-is-leader-p n4) (null (rf/raftnode-recent-active n4)) (fx= (rf/raftnode-quorum-elapsed n4) 0)
+         (fx= (rf/raftnode-commit-index n4) 2)
+         (fx= (get (rf/raftnode-match-index n4) 2) 2) (fx= (get (rf/raftnode-match-index n4) 3) 1)
+         (fx= (get (rf/raftnode-next-index n4) 2) 3) (fx= (get (rf/raftnode-next-index n4) 3) 2)
+         (fx= (rf/raftnode-pending-read-count with-read) 1)
+         (fx= (get (rf/raftnode-match-index with-read) 3) 1)
+         (equal (rf/raftnode-recent-active n5) (list 3)) (rf/raft-is-leader-p n6)
+         (not (rf/raft-is-leader-p n7)) (fx= (rf/raftnode-current-term n7) 1))))
+
 ;; Raise on any failure so the standalone WASI runner fails closed.
 (def main () -> str
   (cond
@@ -629,4 +684,6 @@
     ((not (test-tail-byte-stop)) (error "FAIL: tail slice skipped an oversized entry"))
     ((not (test-rejected-reads-fifo)) (error "FAIL: rejected read FIFO order"))
     ((not (test-commit-catch-up)) (error "FAIL: commit catch-up parity"))
+    ((not (test-tick-follower-delta)) (error "FAIL: tick follower commit delta and timer reset"))
+    ((not (test-tick-quorum-window)) (error "FAIL: tick quorum window and peer indexes"))
     (t "RAFT_OPT_REGRESS_OK ALL_TESTS_PASSED")))

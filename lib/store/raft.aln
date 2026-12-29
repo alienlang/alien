@@ -1635,6 +1635,14 @@
                       (t (peer-match-idx n m1 pid)))))
         (remap-node-vec n m1 is-next? pids2 tid add-val (fx+ i 1) k2 (i64-vec-set out i v)))))
 
+  ;; Reuse the packed fields unaffected by a tick, but materialize the old indexes in cold storage.
+  (def- node-tick ((n RaftNode) (tm RaftTimers) (hp i64)) -> RaftNode
+    (let ((c (raftnode-cold n)))
+      (make-raftnode hp (raftnode-term n) (raftnode-last-index n) (raftnode-next-rpc-seq n) (raftnode-log-store n)
+                     (make-raftcold (raftcold-meta c) tm (raftcold-next-vec c) (raftcold-match-vec c)
+                                    (raftnode-commit-index n) (raftnode-na n) (raftnode-nb n)
+                                    (raftnode-ma n) (raftnode-mb n)))))
+
   ;; Advance logical clock on a Leader: CheckQuorum (O(1) popcnt fast path), transfer expiry, and periodic heartbeats.
   (def- step-leader-tick ((n RaftNode)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
     (let* ((m (raftnode-meta n)) (tm (raftnode-timers n)) (cfg (raftmeta-cfg m))
@@ -1659,7 +1667,10 @@
                                      (if due? 0 (rafttimers-active-mask tm))
                                      (rafttimers-reads-front tm) (rafttimers-reads-back tm)
                                      (rafttimers-reads-count tm) (rafttimers-read-ack-seq tm) (rafttimers-rng tm)))
-               (n1 (node-update n m1 tm1 (raftnode-log n) (raftnode-commit-index n) (raftnode-next-rpc-seq n))))
+               (n1 (if (eq m1 m)
+                     ;; A leader tick sets el==0 and clears peer-active bits if the quorum window expired.
+                     (node-tick n tm1 (fxor (if due? (fxand (raftnode-hp n) -49) (raftnode-hp n)) 4))
+                     (node-update n m1 tm1 (raftnode-log n) (raftnode-commit-index n) (raftnode-next-rpc-seq n)))))
           (if hb-fire?
             (bind ((n2 RaftNode) (rpcs (list rl/RaftRpc)) (_seq i64)) (broadcast-append n1)
               (values n2 rpcs nil nil))
@@ -1668,25 +1679,20 @@
   ;; Advance logical clock by 1 tick for any role.
   (def- handle-tick ((n RaftNode)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
     (let ((m (raftnode-meta n)))
-      (cond
-        ((match (raftmeta-role m) ((RoleLeader) t) (_ nil))
-         (step-leader-tick n))
-        ((fx< (raftmeta-self-slot m) 0)
-         ;; A non-member never campaigns, but its clock must still age (capped at its timeout): a frozen clock
-         ;; keeps a dead leader's lease alive forever, so a lagging new member would refuse every Pre-Vote.
-         (let ((tm (raftnode-timers n)))
-           (if (fx>= (rafttimers-election-elapsed tm) (rafttimers-election-timeout tm))
-             (values n nil nil nil)
-             (values (node-set-timers n (rafttimers-with-election-elapsed tm (fx+ (rafttimers-election-elapsed tm) 1)))
-                     nil nil nil))))
-        (t
-         (let* ((tm (raftnode-timers n))
-                (el (fx+ (rafttimers-election-elapsed tm) 1)))
-           (if (fx>= el (rafttimers-election-timeout tm))
-             (if (raftconfig-pre-vote (raftmeta-cfg m))
-               (start-pre-vote n)
-               (start-election n))
-             (values (node-set-timers n (rafttimers-with-election-elapsed tm el)) nil nil nil)))))))
+      (if (raft-is-leader-p n)
+        (step-leader-tick n)
+        (let* ((tm (raftnode-timers n)) (old-el (rafttimers-election-elapsed tm)) (el (fx+ old-el 1))
+               (to (rafttimers-election-timeout tm)) (member? (fx>= (raftmeta-self-slot m) 0)))
+          (cond
+            ;; A non-member never campaigns, but must age its clock up to its timeout so its lease expires.
+            ((and (not member?) (fx>= old-el to)) (values n nil nil nil))
+            ((and member? (fx>= el to))
+             (if (raftconfig-pre-vote (raftmeta-cfg m)) (start-pre-vote n) (start-election n)))
+            (t
+             ;; el is now positive: clear el==0, the fast follower flag, and both commit delta bits.
+             (values (node-tick n (rafttimers-with-election-elapsed tm el)
+                                (fxand (raftnode-hp n) (fxxor -1 288230376151711940)))
+                     nil nil nil)))))))
 
   ;; General/cold client proposal handler (1-node, non-3-node, lagging followers, or rejected proposals).
   (def- handle-propose-slow ((n RaftNode) (data str)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
