@@ -13,19 +13,26 @@
   (if (= op 0)
     (let ((off i64 0))
       (if (u<= arg 1) (return -1))
+      ;; The table is exactly 1024 bytes, so this unsigned bound covers every 16-byte slot.
+      ;; The first line rejects any slice whose length is not exactly 1024, hence (u<= off 1008)
+      ;; proves every access inside [0, 1024). A shorter slice returns 0 at once.
       (while (u<= off 1008)
-        (let ((g i64 (load-u32 slots (+ off 8))))
-          (if (and (= (load-u64 slots off) 0) (= (load-u32 slots (+ off 12)) 0) (< g 16777215))
-            (progn
-              (put-u64! slots off arg)
-              (put-u32! slots (+ off 8) (+ g 1))
-              (return (bit-or (shl (+ g 1) 7) (+ (shr off 4) 1))))))
+        (if (and (= (load-u64 slots off) 0) (= (load-u32 slots (+ off 12)) 0))
+          (let ((g i64 (load-u32 slots (+ off 8))))
+            (if (< g 16777215)
+              (progn
+                (put-u64! slots off arg)
+                (put-u32! slots (+ off 8) (+ g 1))
+                (return (bit-or (shl (+ g 1) 7) (+ (shr off 4) 1)))))))
         (set! off (+ off 16)))
       (return -3)))
   ;; Acquire (1), close (2), release (3). Reject high bits before decoding the generation.
   (let ((idx i64 (- (bit-and arg 127) 1)) (gen i64 (shr arg 7)))
-    (if (or (u>= idx 64) (= gen 0) (> gen 16777215) (u> op 3)) (return 0))
+    ;; Keep the unsigned slot proof on its own branch before generation checks can form a conditional compare.
+    (if (u>= idx 64) (return 0))
+    (if (or (= gen 0) (> gen 16777215) (u> op 3)) (return 0))
     (let ((off i64 (shl idx 4)))
+      ;; Same admitted table as above: (u<= off 1008) with idx < 64 proves [off, off+16) inside [0, 1024).
       (if (u<= off 1008)
         (let ((model i64 (load-u64 slots off)) (busy i64 (load-u32 slots (+ off 12))))
           (if (or (= model 0) (!= gen (load-u32 slots (+ off 8))) (!= busy (if (= op 3) 1 0)))

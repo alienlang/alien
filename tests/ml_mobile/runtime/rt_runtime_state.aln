@@ -1551,6 +1551,11 @@
 (def- e3-check-step ((ok bool) (msg str)) -> bool (!io)
   (if ok t (progn (print-err (cat "[FAIL] e3-host-leaves: " msg)) nil)))
 
+;; Fill all 64 FFI slots; the 65th allocation must fail.
+(def- ffi-fill-64 ((slots int) (i i64)) -> bool (!ffi)
+  (if (fx>= i 64) (fx= (c-e3-slot-op slots 1536 8192 0) 0)
+    (and (fx= (c-e3-slot-op slots 1536 (fx+ 4096 i) 0) (fx+ 129 i)) (ffi-fill-64 slots (fx+ i 1)))))
+
 (def- check-e3-slot-and-err () -> bool (!io !ffi)
   (let* ((slots (fc/xalloc 48)))
     (if (= slots 0)
@@ -1563,6 +1568,7 @@
                                        (= (c-e3-slot-op slots 48 h1 1) 3)
                                        (= (c-e3-slot-op slots 48 h1 2) 3)
                                        (= (c-e3-slot-op slots 48 0 1) 1) (= (c-e3-slot-op slots 48 -127 1) 1)
+                                       (= (c-e3-slot-op slots 48 128 1) 1) (= (c-e3-slot-op slots 48 128 2) 1)
                                        (= (c-e3-slot-op slots 48 1 1) 1) (= (c-e3-slot-op slots 48 131 2) 1))
                                   "slot alloc/acquire/busy/invalid"))
                (_ (ffi-write-i32 slots 12 0))
@@ -1592,7 +1598,14 @@
                                                (fx= (native/last-err-byte 21) -1)
                                                (fx= (native/last-err-byte -1) -1))
                                           "O(1) ffi_last_err cache"))))
-          (fc/xfree slots) k4)))))
+          (fc/xfree slots)
+          (let ((big (fc/xalloc 1536)))
+            (if (= big 0) (e3-check-step nil "slot-64 alloc failed")
+              (progn
+                (ffi-memset big 0 1536)
+                (let ((k5 (and k4 (e3-check-step (ffi-fill-64 big 0) "slot 64 filled"))))
+                  (fc/xfree big)
+                  k5)))))))))
 
 ;; mem_is_zero over buf[off..off+n) with byte k set, for each k up to n: only a byte past the end may be ignored.
 (def- mem-zero-each-p ((buf int) (off i64) (n i64) (k i64)) -> bool !ffi

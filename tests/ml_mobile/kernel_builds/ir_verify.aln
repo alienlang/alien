@@ -1,0 +1,83 @@
+;;; Verify handle and Metal qualification guards at every optimization level, without an external toolchain.
+(module kernel_builds.ir_verify
+  (export run-guard-ir)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; The FFI builder maps hosted x86-64 to the bare ELF ABI so its pause hint is authorized.
+  (def- verify-one ((dir str) (target str) (opt str) (ffi bool)) -> i64 (!io !exec)
+    (let* ((name (if ffi "ffi" "jni"))
+           (out (cat dir "/ir-" name "-" target "-" opt ".o"))
+           (cmd (if ffi
+                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" target out opt)
+                  (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "--allow-static-mut"
+                        "--target" target opt "--file" "ext/ml_mobile/ampk_jni_s.als" "--out-obj" out)))
+           (r (sh/exec-cmd cmd "")))
+      (if (fx= (at r 0) 0)
+        (progn (print (cat "[PASS] handle guard IR " name " " target " " opt)) 0)
+        (progn (print-err (cat "[FAIL] handle guard IR " name " " target " " opt ": " (at r 1) (at r 2))) 1))))
+
+  ;; Every target/level runs both complete leaves, including the JNI static-table call context.
+  (def- verify-opts ((dir str) (target str) (opts (list str))) -> i64 (!io !exec)
+    (if (null opts) 0
+      (fx+ (fx+ (verify-one dir target (car opts) nil) (verify-one dir target (car opts) t))
+           (verify-opts dir target (cdr opts)))))
+
+  ;; Iterate the hosted and freestanding ELF targets; these native handle leaves do not support Wasm.
+  (def- verify-targets ((dir str) (targets (list str))) -> i64 (!io !exec)
+    (if (null targets) 0
+      (fx+ (verify-opts dir (car targets) (list "-O1" "-O2" "-Os"))
+           (verify-targets dir (cdr targets)))))
+
+  ;; Exercise the helper through a local-buffer caller: the standalone leaf alone misses the write-span hazard.
+  (def- metal-caller () -> str
+    (cat "\n(def guard_argmax ((lg (slice u8 mut)) (c i64) (mode i64)) -> i64\n"
+         "  (local-buf want 16)\n"
+         "  (if (= (call-leaf ampk_mtl_e3_prep_argmax_probe lg want c mode) 0) (return 0))\n"
+         "  (return (load-u32 want 0)))\n"))
+
+  ;; Compile a complete qualification call context at one level, including Wasm's native object verifier.
+  (def- verify-metal ((dir str) (src str) (kind str) (target str) (opt str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "--target" target opt
+                               "--file" src "--out-obj" (cat dir "/ir-metal-" kind "-" target "-" opt ".o")) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print (cat "[PASS] qualification guard IR " kind " " target " " opt)) 0)
+        (progn (print-err (cat "[FAIL] qualification guard IR " kind " " target " " opt ": " (at r 1) (at r 2))) 1))))
+
+  ;; The fixed span must verify at all three levels on every supported target.
+  (def- metal-opts ((dir str) (src str) (kind str) (target str) (opts (list str))) -> i64 (!io !exec)
+    (if (null opts) 0
+      (fx+ (verify-metal dir src kind target (car opts)) (metal-opts dir src kind target (cdr opts)))))
+
+  ;; The portable qualification helpers have no platform imports.
+  (def- metal-targets ((dir str) (src str) (kind str) (targets (list str))) -> i64 (!io !exec)
+    (if (null targets) 0
+      (fx+ (metal-opts dir src kind (car targets) (list "-O1" "-O2" "-Os"))
+           (metal-targets dir src kind (cdr targets)))))
+
+  ;; Prove that this call-context test catches the old signed bound, not merely a standalone compile error.
+  (def- metal-canary ((dir str) (unit str) (kind str)) -> i64 (!io !fs !exec)
+    (let* ((guard "(while (and (< i dim) (u<= off 252) (<= (+ off 4) (len lg)))")
+           (old "(while (and (< i dim) (>= off 0) (< off 256) (<= (+ off 4) (len lg)))")
+           (mutant (s/replace-all unit guard old))
+           (src (cat dir "/ir-metal-canary-" kind ".als")))
+      (if (equal unit mutant) (error "qualification guard canary: source guard not found"))
+      (write-file src mutant)
+      (let ((r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "--target" "x86-64-linux"
+                                 "-O1" "--file" src "--out-obj" (cat dir "/ir-metal-canary-" kind ".o")) "")))
+        (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "unbounded-write param of xfn:ampk_mtl_e3_prep_argmax_probe"))
+          (progn (print (cat "[PASS] qualification guard IR " kind " rejects old signed-bound canary")) 0)
+          (progn (print-err (cat "[FAIL] qualification guard IR " kind " canary: " (at r 1) (at r 2))) 1)))))
+
+  ;; Fail closed on any compiler error; the domain runner's builds suite always executes this fast check.
+  (def run-guard-ir ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (cat dir "/ir-metal.als"))
+           (unit (cat (read-file "ext/ml_mobile/metal/ampk_metal_helpers.als") (metal-caller)))
+           (asrc (cat dir "/ir-metal-apple.als"))
+           (aunit (cat (read-file "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als") (metal-caller))))
+      (write-file src unit)
+      (write-file asrc aunit)
+      (fx+ (verify-targets dir (list "x86-64-linux" "aarch64-linux" "aarch64-linux-android" "x86-64-none" "aarch64-none"))
+           (fx+ (metal-targets dir src "helpers" (list "x86-64-linux" "aarch64-linux" "x86-64-none" "aarch64-none" "wasm32-none"))
+                (fx+ (metal-targets dir asrc "apple" (list "x86-64-linux" "aarch64-linux" "x86-64-none" "aarch64-none" "wasm32-none"))
+                     (fx+ (metal-canary dir unit "helpers") (metal-canary dir aunit "apple"))))))))

@@ -1014,6 +1014,7 @@
                           (fx= (ma/e3-c2-mul qe 120 2147483648) 1)
                           (fx= (ma/e3-prep-am lg 256 am 16 0 1) 1)
                           (fx= (ffi-read-u32 am 0) 64) (fx= (ffi-read-u32 am 8) 33)
+                          (fx= (ffi-read-u32 lg 0) 71362) (fx= (ffi-read-u32 lg 132) 142724) (fx= (ffi-read-u32 lg 252) 3212836864)
                           (fx= (ma/e3-prep-am lg 256 am 16 2 0) 1) (fx= (ffi-read-u32 am 8) 0)
                           (check-e3-fill-probes ib ou)
                           (check-e4-metal-probes ib ou dsc exp)
