@@ -1,0 +1,711 @@
+;;; ext/ml/rt_aln/cuda_recsys/cuda_recsys_ops.aln -- Kernel verbs of the CUDA RecSys runtime: the HSTU shared-prefix
+;;; ranker. The remaining families belong to their dedicated sibling modules and return nil here.
+;;;
+;;; The ANN family (17 ANN_* verbs) is owned by ext/ml/rt_aln/cuda_ann_ops/ann_gpu_runtime.aln and is not known here, so
+;;; the lean module (29 verbs) gives those request lines up. The 16 BF16 verbs of cuda_recsys_ext (from TBE_FWD_BF16 to
+;;; UNPACK_SHARDED_BF16 in cuda_recsys_ext_kernels) are likewise unknown here and return nil. The lean table is HSTU (15)
+;;; in this half and the core verbs (14) in cuda_recsys_ops2.aln.
+;;;
+;;; Each dispatcher takes the session, the verb and the argument tokens after the verb. It returns nil for a verb of another
+;;; family, (ok . payload), or (err . RtErr) with the code and message of the C runtime. A verb is checked and planned from
+;;; its parsed arguments alone, and only a plan without errors reaches the driver. cuda_recsys_core.aln holds the driver
+;;; contract, the token parsers, the module loader and the launch gate, and the unified buffer ownership (owner = stream of
+;;; the last using verb) lives there too, for the module.
+
+(module cuda_recsys_ops
+  (import cuda_recsys_core)
+  (export contract-of hstup-verb-names hstup-dispatch hstup-kernels
+          slot-at field-of all? sptrs planned raw-slot
+          cat-lists iparms)
+
+  ;; Integer argument i, or 0 when the verb carries fewer integers.
+  (def int-at ((ints any) (i i64)) -> any (nth-or ints i 0))
+
+  ;; Tensor argument i, or nil when the verb carries fewer tensors.
+  (def slot-at ((slots any) (i i64)) -> any (nth-or slots i nil))
+
+  ;; Plan field by symbol, defaulting to 0 for fields a verb never sets.
+  (def field-of ((plan any) (k any)) -> any (get-or plan k 0))
+
+  ;; True when every boolean in the list holds.
+  (def all? ((xs any)) -> bool (or (null xs) (and (car xs) (all? (cdr xs)) t)))
+
+  ;; Pointer parameters for tensor indices, in order.
+  (def sptrs ((slots any) (idx any)) -> any
+    (map-list (lambda (i) (p-ptr (t-ptr (slot-at slots i)))) idx))
+
+  ;; Unsigned 32-bit parameters for integer indices, in order.
+  (def- uparms ((ints any) (idx any)) -> any
+    (map-list (lambda (i) (p-u32 (int-at ints i))) idx))
+
+  ;; Builds a plan result: a return code paired with a plan map.
+  (def planned ((rc i64) (plan any)) -> any (cons rc plan))
+
+  ;; A failed plan with no fields worth keeping.
+  (def plan-err ((rc i64)) -> any (cons rc (map)))
+
+  ;; Finds a verb contract by name, or nil.
+  (def contract-of ((cs any) (verb str)) -> any
+    (cond
+      ((null cs) nil)
+      ((equal (car (car cs)) verb) (car cs))
+      (t (contract-of (cdr cs) verb))))
+
+  ;; Larger of two integers.
+  (def max2 ((a any) (b any)) -> any (if (> a b) a b))
+
+  ;; Every HSTU prefix verb, in op order.
+  (def hstup-verb-names () -> any
+    (list "HSTUP_PREPARE" "HSTUP_LAYERNORM" "HSTUP_BIAS_SILU_SPLIT_UVQK"
+          "HSTUP_PREFIX_ATTN" "HSTUP_CAND_ATTN" "HSTUP_POST_LN_GATE"
+          "HSTUP_RES_BIAS" "HSTUP_SCORE_HEAD" "HSTUP_TOPK_MERGE_512"
+          "HSTUP_TOPK_1D_F32" "HSTUP_GATHER_TBE_CSR" "HSTUP_PRERANK_CONCAT"
+          "HSTUP_BIAS_SILU_F32" "HSTUP_GATHER_CAND_EMB" "HSTUP_COPY_RANGE"))
+
+  ;; HSTU contracts: name, op, argument count, kinds, trailing dtype count.
+  (def- hstup-contracts () -> any
+    (list
+      (list "HSTUP_PREPARE" 0 0 nil 0)
+      (list "HSTUP_LAYERNORM" 1 8 (list 'slot 'slot 'slot 'slot 'int 'int 'float) 1)
+      (list "HSTUP_BIAS_SILU_SPLIT_UVQK" 2 10
+            (list 'slot 'slot 'slot 'slot 'slot 'slot 'int 'int 'int) 1)
+      (list "HSTUP_PREFIX_ATTN" 3 14
+            (list 'slot 'slot 'slot 'slot 'slot 'slot 'slot
+                  'int 'int 'int 'int 'int 'float) 1)
+      (list "HSTUP_CAND_ATTN" 4 20
+            (list 'slot 'slot 'slot 'slot 'slot 'slot 'slot 'slot 'slot 'slot
+                  'int 'int 'int 'int 'int 'int 'int 'float 'int2) 1)
+      (list "HSTUP_POST_LN_GATE" 5 10
+            (list 'slot 'slot 'slot 'slot 'slot 'int 'int 'int 'float) 1)
+      (list "HSTUP_RES_BIAS" 6 7 (list 'slot 'slot 'slot 'slot 'int 'int) 1)
+      (list "HSTUP_SCORE_HEAD" 7 9
+            (list 'slot 'slot 'slot 'opt 'slot 'int 'int 'float) 1)
+      (list "HSTUP_TOPK_MERGE_512" 8 7 (list 'slot 'slot 'slot 'slot 'int 'int 'int) 0)
+      (list "HSTUP_TOPK_1D_F32" 9 5 (list 'slot 'slot 'slot 'int 'int) 0)
+      (list "HSTUP_GATHER_TBE_CSR" 10 8
+            (list 'slot 'slot 'slot 'slot 'int 'int 'int 'int) 0)
+      (list "HSTUP_PRERANK_CONCAT" 11 9
+            (list 'slot 'slot 'slot 'slot 'slot 'int 'int 'int 'int) 0)
+      (list "HSTUP_BIAS_SILU_F32" 12 5 (list 'slot 'slot 'slot 'int 'int) 0)
+      (list "HSTUP_GATHER_CAND_EMB" 13 10
+            (list 'slot 'slot 'slot 'slot 'slot 'int 'int 'int) 2)
+      (list "HSTUP_COPY_RANGE" 14 5 (list 'slot 'u64 'slot 'u64 'u64) 0)))
+
+  ;; HSTU kernel entry names in module order.
+  (def hstup-kernels () -> any
+    (list "hstup_layernorm_f32" "hstup_layernorm_bf16" "hstup_uvqk_split_f32"
+          "hstup_uvqk_split_bf16" "hstup_prefix_silu_attn_f32"
+          "hstup_prefix_silu_attn_bf16_d64" "hstup_cand_silu_attn_bf16_d64"
+          "hstup_cand_silu_attn_bf16_d64_bc128" "hstup_cand_silu_attn_f32"
+          "hstup_cand_reduce_f32" "hstup_cand_reduce_bf16"
+          "hstup_post_ln_gate_f32" "hstup_post_ln_gate_bf16"
+          "hstup_res_bias_f32" "hstup_res_bias_bf16" "hstup_score_head_f32"
+          "hstup_score_head_bf16" "hstup_topk_merge_512_f32"
+          "hstup_topk_1d_f32" "hstup_gather_tbe_csr" "hstup_prerank_concat_f32"
+          "hstup_bias_silu_f32" "hstup_gather_cand_emb_f32_f32"
+          "hstup_gather_cand_emb_bf16_bf16" "hstup_gather_cand_emb_bf16_f32"
+          "hstup_gather_cand_emb_f32_bf16"))
+
+  ;; True when f32 bits are strictly positive and finite.
+  (def- f32-pos? ((b any)) -> bool (and (> b 0) (< b 2139095040)))
+
+  ;; True when a tensor is present with the dtype and at least need elements.
+  (def- fits? ((a any) (dt any) (need any)) -> bool
+    (and (>= need 0)
+      (t-present? a)
+      (= (t-dtype a) dt)
+      (>= (t-numel a) 0)
+      (>= (t-numel a) need)))
+
+  ;; Checks tensor specs of the form (index dtype need).
+  (def- fits-all? ((slots any) (specs any)) -> bool
+    (all? (map-list (lambda (q) (fits? (slot-at slots (car q)) (nth 1 q) (nth 2 q))) specs)))
+
+  ;; HSTU overlap: byte ranges intersect, with empty ranges counting as one
+  ;; byte and null pointers never overlapping. Slot identity alone is fine,
+  ;; which is what lets the residual ops run in place.
+  (def- h-overlap? ((a any) (b any)) -> bool
+    (cond
+      ((or (not (t-present? a)) (not (t-present? b))) nil)
+      ((or (= (t-ptr a) 0) (= (t-ptr b) 0)) nil)
+      (t (let ((al (if (= (t-nbytes a) 0) 1 (t-nbytes a)))
+               (bl (if (= (t-nbytes b) 0) 1 (t-nbytes b))))
+           (if (<= (t-ptr a) (t-ptr b))
+             (< (- (t-ptr b) (t-ptr a)) al)
+             (< (- (t-ptr a) (t-ptr b)) bl))))))
+
+  ;; True when no output index overlaps another output or an input.
+  (def- h-no-alias? ((slots any) (outs any) (ins any)) -> bool
+    (and (h-pairs? slots outs outs t) (h-pairs? slots outs ins nil)))
+
+  ;; Checks index pairs under HSTU overlap rules.
+  (def- h-pairs? ((slots any) (xs any) (ys any) (skip-eq bool)) -> bool
+    (or (null xs)
+        (and (all? (map-list (lambda (j)
+                               (or (and skip-eq (= (car xs) j))
+                                   (not (h-overlap? (slot-at slots (car xs)) (slot-at slots j)))))
+                             ys))
+             (h-pairs? slots (cdr xs) ys skip-eq))))
+
+  ;; A one-kernel HSTU plan map.
+  (def- h-plan ((fn any) (gx any) (gy any) (gz any) (bx any) (smem any)) -> any
+    (planned 0 (map 'fn fn 'gx gx 'gy gy 'gz gz 'bx bx 'smem smem)))
+
+  ;; Plans layernorm, the UVQK split, and prefix and candidate attention.
+  (def- hstup-plan-attn ((op i64) (slots any) (ints any) (f0 any) (dt any)) -> any
+    (cond
+      ((= op 1) (hstup-plan-ln slots ints f0 dt))
+      ((= op 2) (hstup-plan-uvqk slots ints dt))
+      ((= op 3) (hstup-plan-prefix slots ints f0 dt))
+      (t (hstup-plan-cand slots ints f0 dt))))
+
+  ;; Plans HSTUP_LAYERNORM.
+  (def- hstup-plan-ln ((slots any) (ints any) (f0 any) (dt any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1)))
+      (cond
+        ((or (< p0 1) (> p0 65535) (< p1 1) (> p1 8192) (not (f32-pos? f0)))
+         (plan-err -1))
+        (t (let ((md (mul-ok p0 p1)))
+             (cond
+               ((or (< md 0) (not (fits-all? slots (list (list 0 dt md) (list 3 dt md)
+                                                         (list 1 0 p1) (list 2 0 p1)))))
+                (plan-err -2))
+               ((not (h-no-alias? slots (list 3) (list 0 1 2))) (plan-err -3))
+               (t (h-plan (if (= dt 8) 1 0) p0 1 1 128 0))))))))
+
+  ;; Plans HSTUP_BIAS_SILU_SPLIT_UVQK.
+  (def- hstup-plan-uvqk ((slots any) (ints any) (dt any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1))
+          (p2 (int-at ints 2)))
+      (cond
+        ((or (< p0 1) (< p1 1) (> p1 128) (< p2 1) (> p2 128)) (plan-err -1))
+        (t (let* ((d (mul-ok p1 p2))
+                  (md (if (>= d 0) (mul-ok p0 d) -1))
+                  (md4 (if (>= md 0) (mul-ok md 4) -1)))
+             (cond
+               ((or (< md4 0)
+                    (not (fits-all? slots (list (list 0 dt md4) (list 1 0 (* d 4))
+                                                (list 2 dt md) (list 3 dt md)
+                                                (list 4 dt md) (list 5 dt md)))))
+                (plan-err -2))
+               ((not (h-no-alias? slots (list 2 3 4 5) (list 0 1))) (plan-err -3))
+               ((> (ceil-div md 256) (u32-max)) (plan-err -4))
+               (t (h-plan (if (= dt 8) 3 2) (ceil-div md 256) 1 1 256 0))))))))
+
+  ;; Plans HSTUP_PREFIX_ATTN, with the bf16 Tensor Core head-size rule.
+  (def- hstup-plan-prefix ((slots any) (ints any) (f0 any) (dt any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1))
+          (p2 (int-at ints 2))
+          (p3 (int-at ints 3))
+          (p4 (int-at ints 4)))
+      (cond
+        ((or (< p0 1)
+           (> p0 65536)
+           (< p1 1)
+           (> p1 64)
+           (< p2 1)
+           (> p2 128)
+           (< p3 1)
+           (< p4 1)
+           (not (f32-pos? f0)))
+         (plan-err -1))
+        ((and (= dt 8) (not (= p2 64))) (plan-err -5))
+        (t
+         (let ((qn (mul3-ok p1 p0 p2))
+               (bpn (mul-ok p1 p3))
+               (btn (mul-ok p1 p4)))
+           (cond
+             ((or (< qn 0)
+                (< bpn 0)
+                (< btn 0)
+                (not (fits-all? slots (list (list 0 dt qn) (list 1 dt qn)
+                                            (list 2 dt qn) (list 6 dt qn)
+                                            (list 3 2 p0) (list 4 0 bpn)
+                                            (list 5 0 btn)))))
+              (plan-err -2))
+             ((not (h-no-alias? slots (list 6) (list 0 1 2 3 4 5))) (plan-err -3))
+             ((= dt 8) (h-plan 5 (ceil-div p0 64) p1 1 128 37632))
+             (t (h-plan 4 (ceil-div p0 8) p1 1 256 (* (+ (* p2 64) 32) 4)))))))))
+
+  ;; Plans HSTUP_CAND_ATTN, including split-K and the wide candidate tile.
+  (def- hstup-plan-cand ((slots any) (ints any) (f0 any) (dt any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1))
+          (p2 (int-at ints 2))
+          (p3 (int-at ints 3))
+          (p4 (int-at ints 4))
+          (p5 (int-at ints 5))
+          (p7 (int-at ints 7)))
+      (cond
+        ((or (< p0 1)
+           (> p0 4096)
+           (< p1 1)
+           (> p1 65536)
+           (< p2 1)
+           (> p2 64)
+           (< p3 1)
+           (> p3 128)
+           (< p4 1)
+           (< p5 1)
+           (not (f32-pos? f0))
+           (< p7 1)
+           (> p7 32))
+         (plan-err -1))
+        ((and (= dt 8) (not (= p3 64))) (plan-err -5))
+        (t
+         (let* ((cn (mul3-ok p2 p0 p3))
+                (hn (mul3-ok p2 p1 p3))
+                (pn (if (>= cn 0) (mul-ok p7 cn) -1))
+                (bpn (mul-ok p2 p4))
+                (btn (mul-ok p2 p5)))
+           (cond
+             ((or (< hn 0)
+                (< pn 0)
+                (< bpn 0)
+                (< btn 0)
+                (not (fits-all? slots
+                       (list (list 0 dt cn) (list 1 dt cn) (list 2 dt cn)
+                             (list 3 dt hn) (list 4 dt hn) (list 5 2 p1)
+                             (list 6 0 bpn) (list 7 0 btn) (list 8 0 pn)
+                             (list 9 dt cn)))))
+             (plan-err -2))
+           ((not (h-no-alias? slots (list 8 9) (list 0 1 2 3 4 5 6 7)))
+            (plan-err -3))
+           ((= dt 8)
+            (let ((bc (>= p0 96)))
+              (planned 0 (map 'fn (if bc 7 6) 'fn2 10
+                              'gx (if bc (ceil-div p0 128) (ceil-div p0 64))
+                              'gy p2 'gz p7 'bx (if bc 256 128) 'smem 37376))))
+           (t (planned 0 (map 'fn 8 'fn2 9 'gx (ceil-div p0 8) 'gy p2
+                              'gz p7 'bx 256
+                              'smem (* (+ (* p3 64) 32) 4))))))))))
+
+  ;; Plans the post-attention, score-head, and top-K ops.
+  (def- hstup-plan-mid ((op i64) (slots any) (ints any) (f0 any) (dt any)) -> any
+    (cond
+      ((= op 5) (hstup-plan-post slots ints f0 dt))
+      ((= op 6) (hstup-plan-res slots ints dt))
+      ((= op 7) (hstup-plan-head slots ints dt))
+      ((= op 8) (hstup-plan-merge slots ints))
+      (t (hstup-plan-topk1d slots ints))))
+
+  ;; Plans HSTUP_POST_LN_GATE.
+  (def- hstup-plan-post ((slots any) (ints any) (f0 any) (dt any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1))
+          (p2 (int-at ints 2)))
+      (cond
+        ((or (< p0 1)
+           (> p0 65535)
+           (< p1 1)
+           (> p1 128)
+           (< p2 1)
+           (> p2 128)
+           (not (f32-pos? f0)))
+         (plan-err -1))
+        (t (let* ((d (mul-ok p1 p2)) (md (if (>= d 0) (mul-ok p0 d) -1)))
+             (cond
+               ((or (< md 0)
+                    (not (fits-all? slots (list (list 0 dt md) (list 1 dt md)
+                                                (list 4 dt md) (list 2 0 d)
+                                                (list 3 0 d)))))
+                (plan-err -2))
+               ((not (h-no-alias? slots (list 4) (list 0 1 2 3))) (plan-err -3))
+               (t (h-plan (if (= dt 8) 12 11) p0 1 1 128 0))))))))
+
+  ;; Plans HSTUP_RES_BIAS, which may write back over its first input.
+  (def- hstup-plan-res ((slots any) (ints any) (dt any)) -> any
+    (let ((p0 (int-at ints 0)) (p1 (int-at ints 1)))
+      (cond
+        ((or (< p0 1) (< p1 1)) (plan-err -1))
+        (t (let ((md (mul-ok p0 p1)))
+             (cond
+               ((or (< md 0)
+                    (not (fits-all? slots (list (list 0 dt md) (list 1 dt md)
+                                                (list 3 dt md) (list 2 0 p1)))))
+                (plan-err -2))
+               ((not (h-no-alias? slots (list 3) (list 1 2))) (plan-err -3))
+               ((and (not (= (t-handle (slot-at slots 3)) (t-handle (slot-at slots 0))))
+                     (h-overlap? (slot-at slots 3) (slot-at slots 0))) (plan-err -3))
+               ((> (ceil-div md 256) (u32-max)) (plan-err -4))
+               (t (h-plan (if (= dt 8) 14 13) (ceil-div md 256) 1 1 256 0))))))))
+
+  ;; Plans HSTUP_SCORE_HEAD with an optional pre-score tensor.
+  (def- hstup-plan-head ((slots any) (ints any) (dt any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1)))
+      (cond
+        ((or (< p0 1) (> p0 65535) (< p1 1) (> p1 8192)) (plan-err -1))
+        (t
+         (let ((cd (mul-ok p0 p1)))
+           (cond
+             ((or (< cd 0)
+                (not (fits-all? slots (list (list 0 dt cd) (list 1 0 p1)
+                                            (list 2 0 1) (list 4 0 p0))))
+                (and (t-present? (slot-at slots 3))
+                     (not (fits? (slot-at slots 3) 0 p0))))
+              (plan-err -2))
+             ((not (h-no-alias? slots (list 4) (list 0 1 2 3))) (plan-err -3))
+             (t (h-plan (if (= dt 8) 16 15) p0 1 1 128 0))))))))
+
+  ;; Plans HSTUP_TOPK_MERGE_512.
+  (def- hstup-plan-merge ((slots any) (ints any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1))
+          (p2 (int-at ints 2)))
+      (cond
+        ((or (< p0 1) (> p0 65535) (< p1 1) (< p2 1) (> p2 512) (> p2 p1))
+         (plan-err -1))
+        (t
+         (let ((qm (mul-ok p0 p1))
+               (qk (mul-ok p0 p2)))
+           (cond
+             ((or (< qm 0)
+                (< qk 0)
+                (not (fits-all? slots (list (list 0 0 qm) (list 1 2 qm)
+                                            (list 2 0 qk) (list 3 2 qk)))))
+              (plan-err -2))
+             ((not (h-no-alias? slots (list 2 3) (list 0 1))) (plan-err -3))
+             (t (h-plan 17 p0 1 1 256 0))))))))
+
+  ;; Plans HSTUP_TOPK_1D_F32.
+  (def- hstup-plan-topk1d ((slots any) (ints any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1)))
+      (cond
+        ((or (< p0 1) (< p1 1) (> p1 512) (> p1 p0)) (plan-err -1))
+        ((not (fits-all? slots (list (list 0 0 p0) (list 1 0 p1) (list 2 2 p1))))
+         (plan-err -2))
+        ((not (h-no-alias? slots (list 1 2) (list 0))) (plan-err -3))
+        (t (h-plan 18 1 1 1 256 0)))))
+
+  ;; Plans the pipeline glue ops and the checked range copy.
+  (def- hstup-plan-pipe ((op i64) (slots any) (ints any) (dt any) (dt1 any)) -> any
+    (cond
+      ((= op 10) (hstup-plan-csr slots ints))
+      ((= op 11) (hstup-plan-concat slots ints))
+      ((= op 12) (hstup-plan-silu slots ints))
+      ((= op 13) (hstup-plan-emb slots ints dt dt1))
+      (t (hstup-plan-copy slots ints))))
+
+  ;; Plans HSTUP_GATHER_TBE_CSR.
+  (def- hstup-plan-csr ((slots any) (ints any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1))
+          (p2 (int-at ints 2))
+          (p3 (int-at ints 3)))
+      (cond
+        ((or (< p0 1) (< p1 1) (< p2 1) (< p3 1)) (plan-err -1))
+        (t
+         (let* ((bags (mul-ok p0 p1))
+                (tidx (if (>= bags 0) (mul-ok bags p2) -1))
+                (spn (mul3-ok p3 p1 p2)))
+           (cond
+             ((or (< tidx 0)
+                (< spn 0)
+                (not (fits-all? slots (list (list 0 2 p0) (list 1 2 spn)
+                                            (list 2 4 tidx)
+                                            (list 3 4 (+ bags 1))))))
+              (plan-err -2))
+             ((not (h-no-alias? slots (list 2 3) (list 0 1))) (plan-err -3))
+             ((> (ceil-div (max2 tidx (+ bags 1)) 256) (u32-max)) (plan-err -4))
+             (t (h-plan 19 (ceil-div (max2 tidx (+ bags 1)) 256) 1 1 256 0))))))))
+
+  ;; Plans HSTUP_PRERANK_CONCAT.
+  (def- hstup-plan-concat ((slots any) (ints any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1))
+          (p2 (int-at ints 2))
+          (p3 (int-at ints 3)))
+      (cond
+        ((or (< p0 1) (< p1 1) (< p2 1) (< p3 1)) (plan-err -1))
+        (t
+         (let* ((idn (mul-ok p3 p1))
+                (tbn (mul-ok p0 p2))
+                (outn (mul-ok p0 (+ 1 (+ p1 p2)))))
+           (cond
+             ((or (< idn 0)
+                (< tbn 0)
+                (< outn 0)
+                (not (fits-all? slots (list (list 0 2 p0) (list 1 0 p0)
+                                            (list 2 0 idn) (list 3 0 tbn)
+                                            (list 4 0 outn)))))
+              (plan-err -2))
+             ((not (h-no-alias? slots (list 4) (list 0 1 2 3))) (plan-err -3))
+             ((> (ceil-div outn 256) (u32-max)) (plan-err -4))
+             (t (h-plan 20 (ceil-div outn 256) 1 1 256 0))))))))
+
+  ;; Plans HSTUP_BIAS_SILU_F32, which may run in place.
+  (def- hstup-plan-silu ((slots any) (ints any)) -> any
+    (let ((p0 (int-at ints 0)) (p1 (int-at ints 1)))
+      (cond
+        ((or (< p0 1) (< p1 1)) (plan-err -1))
+        (t (let ((md (mul-ok p0 p1)))
+             (cond
+               ((or (< md 0)
+                    (not (fits-all? slots (list (list 0 0 md) (list 1 0 p1)
+                                                (list 2 0 md)))))
+                (plan-err -2))
+               ((not (h-no-alias? slots (list 2) (list 1))) (plan-err -3))
+               ((and (not (= (t-handle (slot-at slots 2)) (t-handle (slot-at slots 0))))
+                     (h-overlap? (slot-at slots 2) (slot-at slots 0))) (plan-err -3))
+               ((> (ceil-div md 256) (u32-max)) (plan-err -4))
+               (t (h-plan 21 (ceil-div md 256) 1 1 256 0))))))))
+
+  ;; Plans HSTUP_GATHER_CAND_EMB across all four dtype pairings.
+  (def- hstup-plan-emb ((slots any) (ints any) (idt any) (odt any)) -> any
+    (let ((p0 (int-at ints 0))
+          (p1 (int-at ints 1))
+          (p2 (int-at ints 2)))
+      (cond
+        ((or (< p0 1) (< p1 1) (< p2 1)) (plan-err -1))
+        (t
+         (let ((inn (mul-ok p2 p1))
+               (outn (mul-ok p0 p1)))
+           (cond
+             ((or (< inn 0)
+                (< outn 0)
+                (not (fits-all? slots (list (list 0 2 p0) (list 1 2 p0)
+                                            (list 2 idt inn) (list 3 2 p0)
+                                            (list 4 odt outn)))))
+              (plan-err -2))
+             ((not (h-no-alias? slots (list 3 4) (list 0 1 2))) (plan-err -3))
+             ((> (ceil-div outn 256) (u32-max)) (plan-err -4))
+             (t (planned 0 (map 'fn (cond
+                                      ((and (= idt 8) (= odt 8)) 23)
+                                      ((and (= idt 8) (= odt 0)) 24)
+                                      ((and (= idt 0) (= odt 8)) 25)
+                                      (t 22))
+                                'gx (ceil-div outn 256) 'gy 1 'gz 1 'bx 256
+                                'aux0 (if (> (t-numel (slot-at slots 0)) (u32-max))
+                                        (u32-max) (t-numel (slot-at slots 0))))))))))))
+
+  ;; Plans HSTUP_COPY_RANGE. A copy onto itself returns code 1, a valid
+  ;; no-op; partially overlapping ranges are rejected.
+  (def- hstup-plan-copy ((slots any) (ints any)) -> any
+    (let* ((src (slot-at slots 0))
+           (dst (slot-at slots 1))
+           (soff (int-at ints 0))
+           (doff (int-at ints 1))
+           (cnt (int-at ints 2))
+           (esz (t-esz src))
+           (sn (t-numel src))
+           (dn (t-numel dst)))
+      (cond
+        ((or (not (t-present? src))
+           (not (t-present? dst))
+           (= cnt 0)
+           (not (= (t-dtype src) (t-dtype dst)))
+           (= esz 0))
+         (plan-err -1))
+        ((or (< sn 0)
+           (< dn 0)
+           (> soff sn)
+           (> cnt (- sn soff))
+           (> doff dn)
+           (> cnt (- dn doff)))
+         (plan-err -2))
+        ((or (>= (* soff esz) 18446744073709551616)
+           (>= (* doff esz) 18446744073709551616)
+           (>= (* cnt esz) 18446744073709551616))
+         (plan-err -2))
+        (t (let* ((sp (+ (t-ptr src) (* soff esz)))
+                  (dp (+ (t-ptr dst) (* doff esz)))
+                  (nb (* cnt esz)))
+             (cond
+               ((or (>= sp 18446744073709551616) (>= dp 18446744073709551616))
+                (plan-err -2))
+               ((= sp dp) (planned 1 (map)))
+               ((if (<= sp dp) (< (- dp sp) nb) (< (- sp dp) nb)) (plan-err -3))
+               (t (planned 0 (map 'src sp 'dst dp 'bytes nb)))))))))
+
+  ;; Attention scale 1/sqrt(dh), rounded the way float arithmetic rounds it.
+  (def- inv-sqrt-f32 ((dh any)) -> any
+    (let* ((x (f32-bits->f64 (f64->f32-bits (f64 dh))))
+           (s (f32-bits->f64 (f64->f32-bits (f64sqrt x)))))
+      (f32-bits->f64 (f64->f32-bits (/ 1.0 s)))))
+
+  ;; One HSTU launch step, with the kernel index kept for error text.
+  (def- h-step ((fns any) (idx any) (gx any) (gy any) (gz any) (bx any)
+                (smem any) (params any)) -> any
+    (append (step-launch (assoc-or fns (nth idx (hstup-kernels)) nil)
+                         gx gy gz bx smem params)
+            (list idx)))
+
+  ;; One planned HSTU launch as a singleton step list.
+  (def- hstup-one ((fns any) (plan any) (params any)) -> any
+    (list (h-step fns (field-of plan 'fn) (field-of plan 'gx) (field-of plan 'gy)
+                  (field-of plan 'gz) (field-of plan 'bx) (field-of plan 'smem) params)))
+
+  ;; Builds the driver steps for a planned HSTU op.
+  (def- hstup-steps ((fns any) (op i64) (slots any) (ints any) (f0 any)
+                     (dt any) (plan any)) -> any
+    (let ((bf (= dt 8)))
+      (cond
+        ((= op 1) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3))
+                                       (append (uparms ints (list 0 1))
+                                               (list (p-f32bits f0))))))
+        ((= op 2) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3 4 5))
+                                       (uparms ints (list 0 1 2)))))
+        ((= op 3) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3 4 5 6))
+                            (append (uparms ints (if bf (list 0 1 3 4) (list 0 1 2 3 4)))
+                                    (list (p-f32 (inv-sqrt-f32 (int-at ints 2)))
+                                          (p-f32bits f0))))))
+        ((= op 4) (hstup-cand-steps fns slots ints f0 bf plan))
+        ((= op 5) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3 4))
+                                       (append (uparms ints (list 0 1 2))
+                                               (list (p-f32bits f0))))))
+        ((= op 6) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3))
+                                       (uparms ints (list 0 1)))))
+        ((= op 7) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3 4))
+                                       (append (uparms ints (list 0 1))
+                                               (list (p-f32bits f0))))))
+        ((= op 8) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3))
+                                       (uparms ints (list 0 1 2)))))
+        ((= op 9) (hstup-one fns plan (append (sptrs slots (list 0 1 2))
+                                       (uparms ints (list 0 1)))))
+        ((= op 10) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3))
+                                        (uparms ints (list 0 1 2 3)))))
+        ((= op 11) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3 4))
+                                        (uparms ints (list 0 1 2 3)))))
+        ((= op 12) (hstup-one fns plan (append (sptrs slots (list 0 1 2))
+                                        (uparms ints (list 0 1)))))
+        ((= op 13) (hstup-one fns plan (append (sptrs slots (list 0 1 2 3 4))
+                                        (append (uparms ints (list 0 1 2))
+                                                (list (p-u32 (field-of plan 'aux0)))))))
+        (t (list (list 'memcpy-d2d (field-of plan 'dst) (field-of plan 'src) (field-of plan 'bytes)))))))
+
+  ;; Candidate attention steps: split-K attention, then the reduce kernel
+  ;; on one 32-thread block per candidate and head.
+  (def- hstup-cand-steps ((fns any) (slots any) (ints any) (f0 any) (bf bool)
+                          (plan any)) -> any
+    (let ((isd (inv-sqrt-f32 (int-at ints 3))))
+      (list (h-step fns (field-of plan 'fn) (field-of plan 'gx) (field-of plan 'gy) (field-of plan 'gz)
+                    (field-of plan 'bx) (field-of plan 'smem)
+                    (append (sptrs slots (list 0 3 4 5 6 7 8))
+                            (append (uparms ints (if bf (list 0 1 2 4 5)
+                                                   (list 0 1 2 3 4 5)))
+                                    (list (p-i32 (int-at ints 6)) (p-f32 isd)
+                                          (p-u32 (int-at ints 7))))))
+            (h-step fns (field-of plan 'fn2) (int-at ints 0) (int-at ints 2) 1 32 0
+                    (append (sptrs slots (list 8 0 1 2 6 7 9))
+                            (append (uparms ints (list 0 2 3 4 5 7))
+                                    (list (p-f32 isd) (p-f32bits f0))))))))
+
+  ;; Loads the HSTU module once.
+  (def- (hstup-ensure rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e
+    (let* ((r (module-fns st "hstup" (hstup-kernels))) (e (ivalue r)))
+      (if (ok? r)
+        r
+        (case (car e)
+          (capture (fail "ERR_INVALID_ARG" "HSTUP_PREPARE must be called before CUDA Graph capture"))
+          (no-ptx (fail "ERR_NO_CUDA" "hstu_prefix built without generated PTX overlay"))
+          (load (fail "ERR_CUDA" (cat "cuModuleLoadDataEx(RT_HSTUP_PTX) failed (" (str (nth 1 e)) ")")))
+          (else (fail "ERR_CUDA" (cat "cuModuleGetFunction(" (nth 2 e) ") failed (" (str (nth 1 e)) ")")))))))
+
+  ;; Device support error shared by the HSTU capture and run paths.
+  (def- (hstup-supported rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e
+    (if (l3-supported? st)
+      (ok nil)
+      (fail "ERR_UNSUPPORTED" "HSTUP kernels require an sm_80+ NVIDIA CUDA device")))
+
+  ;; Parses a trailing HSTU dtype token: only f32 and bf16 are accepted.
+  (def- hstup-dt ((s str)) -> any
+    (cond ((equal s "f32") 0) ((equal s "bf16") 8) (t nil)))
+
+  ;; Dispatches HSTUP_* verbs, pinning tensors first during graph capture.
+  (def (hstup-dispatch rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (if (not (str-prefix? verb "HSTUP_"))
+      nil
+      (let* ((c (contract-of (hstup-contracts) verb))
+             (pin
+               (if (and (capturing? st) c (= (list-len args) (nth 2 c)))
+                 (let ((sup (hstup-supported st)))
+                   (if (and (ok? sup) (not (= (nth 1 c) 0)))
+                     (pin-capture! st args)
+                     sup))
+                 (ok nil))))
+        (if (not (ok? pin)) pin (hstup-op st verb args c)))))
+
+  ;; Validates and runs one HSTU verb after any capture pinning.
+  (def- (hstup-op rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any) (c any)) -> any !e
+    (cond
+      ((not c) (fail "ERR_PARSE" "unknown HSTUP verb"))
+      ((not (= (list-len args) (nth 2 c)))
+       (fail "ERR_PARSE" (cat verb " expects " (str (nth 2 c)) " arguments")))
+      ((and (not (capturing? st)) (not (ok? (hstup-supported st))))
+       (hstup-supported st))
+      ((= (nth 1 c) 0)
+       (let ((r (hstup-ensure st))) (if (ok? r) (ok "") r)))
+      (t (hstup-run st verb args c))))
+
+  ;; Parses arguments and trailing dtypes, then plans the verb.
+  (def- (hstup-run rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any) (c any)) -> any !e
+    (let* ((op (nth 1 c)) (nargs (nth 2 c)) (aux (nth 4 c))
+           (pr (parse-vf-args st 'hstup args (nth 3 c)))
+           (dt0 (if (> aux 0) (hstup-dt (nth-or args (- nargs aux) "")) 0))
+           (dt1 (if (= aux 2) (hstup-dt (nth-or args (- nargs 1) "")) 0)))
+      (cond
+        ((not (ok? pr))
+         (fail "ERR_INVALID_ARG"
+               (cat verb (cond
+                           ((= op 14) ": invalid args")
+                           ((eq (ivalue pr) 'slot) ": invalid slot arg")
+                           ((eq (ivalue pr) 'int) ": invalid int arg")
+                           ((eq (ivalue pr) 'int2) ": invalid split_k")
+                           (t ": invalid float arg")))))
+        ((and (> aux 0) (not dt0)) (fail "ERR_INVALID_ARG" (cat verb ": invalid dtype")))
+        ((and (= aux 2) (not dt1))
+         (fail "ERR_INVALID_ARG" (cat verb ": invalid out_dtype")))
+        (t (hstup-submit st verb op (ivalue pr) dt0 dt1)))))
+
+  ;; Plans parsed HSTU arguments and submits the launches or the copy.
+  (def- (hstup-submit rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (op i64) (parsed any) (dt any)
+                      (dt1 any)) -> any !e
+    (let* ((slots (car parsed)) (ints (nth 1 parsed))
+           (f0 (nth-or (nth 2 parsed) 0 0))
+           (r (cond
+                ((<= op 4) (hstup-plan-attn op slots ints f0 dt))
+                ((<= op 9) (hstup-plan-mid op slots ints f0 dt))
+                (t (hstup-plan-pipe op slots ints dt dt1))))
+           (rc (car r)) (plan (cdr r)))
+      (cond
+        ((< rc 0)
+         (fail "ERR_INVALID_ARG"
+               (cat verb ": "
+                    (nth-or (list "ok" "invalid args" "slot dtype/size/bounds mismatch"
+                                  "output aliasing/overlap not allowed" "grid overflow"
+                                  "bf16 Tensor Core path requires dh == 64")
+                            (if (>= rc -5) (- 0 rc) 1) "invalid args"))))
+        ((and (= op 14) (= rc 1)) (ok ""))
+        (t (let ((mr (if (= op 14) (ok nil) (hstup-ensure st))))
+             (if (not (ok? mr))
+               mr
+               (let ((sr (run-steps st (hstup-steps (ivalue mr) op slots ints f0 dt plan) nil)))
+                 (cond
+                   ((= (car sr) 0) (ok ""))
+                   ((= op 14)
+                    (fail "ERR_CUDA" (cat "HSTUP_COPY_RANGE: cuMemcpyDtoDAsync_v2 failed ("
+                                          (str (car sr)) ")")))
+                   (t (fail "ERR_CUDA"
+                            (cat "cuLaunchKernel("
+                                 (nth (nth 8 (cdr sr)) (hstup-kernels))
+                                 ") failed (" (str (car sr)) ")")))))))))))
+
+  ;; Signed 32-bit parameters for integer indices.
+  (def iparms ((ints any) (idx any)) -> any
+    (map-list (lambda (i) (p-i32 (int-at ints i))) idx))
+
+  ;; Concatenates any number of parameter lists.
+  (def cat-lists ((xs any)) -> any (fold-list append nil xs))
+
+  ;; Tensor argument of a slot, absent for nil.
+  (def targ-of ((s any)) -> any (if (null s) (make-targ nil 0 0) (make-targ s 0 (tensorslot-nbytes s))))
+
+  ;; Tensor argument of a token. A bad, null or stale handle is an absent tensor, which the planner refuses.
+  (def (raw-slot rt !e :where (RecSysDriver rt !e)) ((st rt) (tok str)) -> any !e (raw-handle st (parse-u64 tok)))
+  (def (raw-handle rt !e :where (RecSysDriver rt !e)) ((st rt) (h any)) -> any !e (targ-of (rt-tensor-get st h)))
+)

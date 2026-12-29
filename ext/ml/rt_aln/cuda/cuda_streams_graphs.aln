@@ -73,7 +73,7 @@
     (and (handle-p p) (> n 0) (<= (+ p n) 18446744073709551616)))
   ;; Fatal CUresults, not peer-already-enabled (704) or unregistered-host (713).
   (def cuda-fatal-error-p ((rc int)) -> bool
-    (or (= rc 3) (= rc 4) (= rc 46) (= rc 201) (= rc 214) (= rc 700)
+    (or (= rc 3) (= rc 4) (= rc 46) (= rc 201) (= rc 214) (= rc 700) (= rc 702)
         (= rc 709) (= rc 710) (= rc 714) (= rc 715) (= rc 716) (= rc 717) (= rc 718) (= rc 719)
         (= rc 803) (= rc 810) (= rc 911)))
   ;; The adapter supplies a real nonzero default stream, not CUDA's null sentinel.

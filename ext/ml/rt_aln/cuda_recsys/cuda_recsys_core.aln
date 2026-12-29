@@ -1,0 +1,682 @@
+;;; ext/ml/rt_aln/cuda_recsys/cuda_recsys_core.aln -- Contract between the CUDA RecSys modules and the runtime core.
+;;;
+;;; The session st is a value of any type that implements the trait RecSysDriver. The driver is a trait instance and not a
+;;; table of closures: the compiler rejects the dynamic calls inside the PTX emitters in any program that stores a closure
+;;; with effects, and the core links these modules and the emitters into one binary. The instance decides the effects, so a
+;;; mock can use actors while the real driver uses FFI.
+;;;
+;;; Results are (ok . value) or (err . RtErr). Codes and messages keep the spelling of the C runtime. Handles, addresses,
+;;; sizes and counts are exact integers of any size: a product is computed first and compared with its limit afterwards, so
+;;; no check can pass because a value wrapped. 0 is a null address and never a live handle. Alien treats 0 as true, so every
+;;; test on such a value compares it with 0.
+;;;
+;;; recsys-op runs one operation, (recsys-op st group op args). The groups are:
+;;;
+;;;   session  has (group op) -> bool: the driver implements the operation. The rest are facts without arguments, nil when
+;;;            unset: is-cuda loaded mock sm-arch device-id stream deterministic capturing capture-stuck poisoned cu-ctx
+;;;            cu-dl-handle handle-seed cublas-loaded comm-stream. stream-live (stream) -> bool. poison,
+;;;            count-launch and count-cublas act and return anything.
+;;;   tensor   get (handle) -> TensorSlot or nil    meta (handle) -> map with alloc-bytes, in-use, mmap, readonly, kv-pool
+;;;            alloc (dtype elements zeroed) -> (ok . TensorSlot) or (err . RtErr)    free (handle)
+;;;   host     alloc (bytes) -> address or 0    free (address)
+;;;   state    get (key) -> value or nil    put (key value): plain data the core keeps for the session
+;;;   ptx      text (module) -> PTX text, or nil in a build without kernels. cuda-recsys-ptx of cuda_recsys.aln answers it.
+;;;   cu       the CUDA driver. An operation returns its CUresult, or (rc . value) when it also yields a handle or bytes.
+;;;            alloc-dev (bytes) -> (address . token), and free-dev takes that pair back.
+;;;   cublas                the GEMM service of the core
+;;;   graph runtime         services of the core: graph capture and COPY_INTO
+;;;
+;;; Kernel parameters are (tag value) in PTX order, with the tags ptr i32 u32 i64 u64 f32 and struct256, a 256-byte struct
+;;; of params.
+;;;
+;;; Buffer ownership is unified here and used by every family. owner-drain! drains the stream of the last using verb as the
+;;; owner of a buffer, only using verbs take over the fence, a failed drain poisons the session and skips the free, and
+;;; teardown drains every tracked stream, the current stream and stream 0, tolerating CU_ERROR_INVALID_CONTEXT (400). A
+;;; stuck capture or a poisoned session skips the wait and the unload. A fatal CUDA error from a launch, memset or copy
+;;; poisons the session at once, by the canonical predicate of cuda_streams_graphs. Float tokens are narrowed as C strtod
+;;; to (float): parsed as binary64 then rounded once to binary32. The remaining families belong to their dedicated
+;;; sibling modules, and the 16 BF16 verbs to cuda_recsys_ext.
+;;;
+;;; The dispatcher gate (cu! and friends) rejects null or unknown handles, addresses outside every tensor, double frees, and
+;;; launches whose entry, parameters, block or shared memory differ from the PTX that the emitters really produce, and it
+;;; refuses all allocation, free and module load during a capture. The module loader binds one PTX module and its entries,
+;;; and owner-drain! waits for the owner before a buffer is reused, freed or moved.
+
+(module cuda_recsys_core
+  (import cuda_streams_graphs :as cg)
+  (export RecSysDriver recsys-op RtErr make-rterr rterr-p rterr-code rterr-msg
+          make-tensorslot tensorslot-nbytes
+          tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr
+          make-targ targ-slot
+          dtype-size ok err fail ok? ivalue i64-max u32-max
+          nth-or list-len take-n drop-n map-list filter-list fold-list range-list assoc-or
+          str-prefix? parse-u64 parse-i64 parse-int parse-f32-bits parse-f32-loose
+          f32-finite-bits? f32v flt fgt fge ceil-div mul-ok mul3-ok align-up pow2
+          live? span-ok? rc-of driver session-fact cu! owner-drain! graph! rt-is-cuda rt-stream rt-poisoned? rt-poison!
+          rt-tensor-get capturing? capture-blocked? count-launch!
+          l3-supported? module-fns drop-module! launch-ptx! run-steps step-launch fatal-rc? track-stream! drain-all!
+          t-present? t-dtype t-numel t-ptr t-nbytes t-esz t-handle
+          p-ptr p-i32 p-u32 p-u64 p-f32 p-f32bits parse-vf-args pin-capture!)
+
+  ;; ------------------------------------------------------------------ driver and records
+
+  ;; The runtime core as these modules see it. The header lists the groups and operations.
+  (trait (RecSysDriver rt !e)
+    (recsys-op ((st rt) (group sym) (op sym) (args any)) -> any !e))
+
+  ;; One wire error: the code and the message the client reads.
+  (struct RtErr (code str) (msg str))
+
+  ;; A live tensor: handle, dtype code, elements, bytes, whether it is on the device, and its host and device addresses.
+  (struct TensorSlot
+    (handle int) (dtype i64) (numel int) (nbytes int) (is-cuda bool) (host-ptr int) (dev-ptr int))
+
+  ;; One parsed tensor argument. A nil slot is an absent tensor, off counts elements, alloc is the size of the allocation.
+  (struct TArg (slot any) (off int) (alloc int))
+
+  ;; Bytes per element of a wire dtype code (f32 f64 i32 u32 i64 u64 bool f16 bf16 u8), or 0 for an unknown code.
+  (def dtype-size ((dt i64)) -> i64
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((7 8) 2) ((6 9) 1) (else 0)))
+
+  ;; ------------------------------------------------------------------ results
+
+  ;; Successful result.
+  (def ok ((v any)) -> any (cons 'ok v))
+  ;; Failed result from an RtErr.
+  (def err ((e any)) -> any (cons 'err e))
+  ;; Failed result from a code and a message.
+  (def fail ((code str) (msg str)) -> any (cons 'err (make-rterr code msg)))
+  ;; True for a successful result.
+  (def ok? ((r any)) -> bool (and (pairp r) (eq (car r) 'ok)))
+  ;; Payload of a result.
+  (def ivalue ((r any)) -> any (cdr r))
+
+  ;; ------------------------------------------------------------------ integers and lists
+
+  ;; Bounds of the C integer types.
+  (def i64-min () -> int -9223372036854775808)
+  (def i64-max () -> int 9223372036854775807)
+  (def u32-max () -> int 4294967295)
+  (def u64-max () -> int 18446744073709551615)
+
+  ;; Element i of xs, or d when i is out of range.
+  (def nth-or ((xs any) (i int) (d any)) -> any
+    (cond ((or (< i 0) (null xs)) d) ((= i 0) (car xs)) (t (nth-or (cdr xs) (- i 1) d))))
+  ;; Length of a list.
+  (def list-len ((xs any)) -> i64 (len-from xs 0))
+  (def- len-from ((xs any) (n i64)) -> i64 (if (null xs) n (len-from (cdr xs) (fx+ n 1))))
+  ;; The first n elements of xs.
+  (def take-n ((xs any) (n int)) -> any (take-from xs n nil))
+  (def- take-from ((xs any) (n int) (acc any)) -> any
+    (if (or (<= n 0) (null xs)) (reverse acc) (take-from (cdr xs) (- n 1) (cons (car xs) acc))))
+  ;; xs without its first n elements.
+  (def drop-n ((xs any) (n int)) -> any (if (or (<= n 0) (null xs)) xs (drop-n (cdr xs) (- n 1))))
+  ;; (f x) for every x, in order and in constant stack space.
+  (def (map-list !e) ((f (fn (any) any !e)) (xs any)) -> any !e (map-from f xs nil))
+  (def- (map-from !e) ((f (fn (any) any !e)) (xs any) (acc any)) -> any !e
+    (if (null xs) (reverse acc) (map-from f (cdr xs) (cons (funcall f (car xs)) acc))))
+  ;; The elements that satisfy f.
+  (def (filter-list !e) ((f (fn (any) any !e)) (xs any)) -> any !e (filter-from f xs nil))
+  (def- (filter-from !e) ((f (fn (any) any !e)) (xs any) (acc any)) -> any !e
+    (if (null xs) (reverse acc) (filter-from f (cdr xs) (if (funcall f (car xs)) (cons (car xs) acc) acc))))
+  ;; Left fold.
+  (def (fold-list !e) ((f (fn (any any) any !e)) (acc any) (xs any)) -> any !e
+    (if (null xs) acc (fold-list f (funcall f acc (car xs)) (cdr xs))))
+  ;; lo, lo + 1, .., hi - 1.
+  (def range-list ((lo int) (hi int)) -> any (range-from lo (- hi 1) nil))
+  (def- range-from ((lo int) (i int) (acc any)) -> any (if (< i lo) acc (range-from lo (- i 1) (cons i acc))))
+  ;; Value of key k in an association list, or d.
+  (def assoc-or ((xs any) (k any) (d any)) -> any
+    (cond ((null xs) d) ((equal (car (car xs)) k) (cdr (car xs))) (t (assoc-or (cdr xs) k d))))
+  ;; True when s starts with p.
+  (def str-prefix? ((s str) (p str)) -> bool (and (>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+  ;; Strings with sep between them.
+
+  ;; Quotient rounded up for b > 0, and 0 for a divisor of 0 or less.
+  (def ceil-div ((a any) (b any)) -> any (if (<= b 0) 0 (/ (+ a (- b 1)) b)))
+  ;; Product of sizes, or -1 for a negative factor or a product past int64.
+  (def mul-ok ((a any) (b any)) -> any (if (or (< a 0) (< b 0)) -1 (let ((p (* a b))) (if (> p (i64-max)) -1 p))))
+  ;; Product of three sizes under the same rule, which also bounds the first partial product.
+  (def mul3-ok ((a any) (b any) (c any)) -> any (let ((ab (mul-ok a b))) (if (or (< ab 0) (< c 0)) -1 (mul-ok ab c))))
+  ;; Smallest multiple of a that covers n.
+  (def align-up ((n any) (a any)) -> any (* (ceil-div n a) a))
+  ;; 2^n for n >= 0.
+  (def pow2 ((n any)) -> any (int-pow 2 n))
+  ;; b^n for n >= 0.
+  (def- int-pow ((b any) (n any)) -> any
+    (cond ((<= n 0) 1) ((= (mod n 2) 0) (int-pow (* b b) (/ n 2))) (t (* b (int-pow b (- n 1))))))
+  ;; Low 32 bits of an integer.
+  ;; True for an integer above 0: a live handle, address or size.
+  (def live? ((v any)) -> bool (and (integerp v) (> v 0)))
+  ;; True when n bytes at address p are not empty, start above 0 and end inside the 64-bit address space.
+  (def span-ok? ((p any) (n any)) -> bool (and (live? p) (live? n) (<= (+ p n) 18446744073709551616)))
+
+  ;; ------------------------------------------------------------------ wire tokens
+
+  ;; True for the digit byte of a base up to 16; hex-val gives its value, or -1.
+  (def- hex-val ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          (t -1)))
+  ;; Decimal digits of s from i to its end added to v, or nil for another byte or a value above lim. A value above lim stops
+  ;; the scan, so a long token stays cheap.
+  (def- digits ((s str) (i i64) (v int) (lim int)) -> any
+    (if (fx>= i (len s))
+      v
+      (let* ((c (byte s i)) (w (if (and (fx>= c 48) (fx<= c 57)) (+ (* v 10) (fx- c 48)) -1)))
+        (if (or (< w 0) (> w lim)) nil (digits s (fx+ i 1) w lim)))))
+  ;; Unsigned 64-bit decimal without sign, or nil.
+  (def parse-u64 ((s str)) -> any (if (fx= (len s) 0) nil (digits s 0 0 (u64-max))))
+  ;; Signed 64-bit decimal with an optional minus sign, or nil.
+  (def parse-i64 ((s str)) -> any
+    (cond ((fx= (len s) 0) nil)
+          ((not (fx= (byte s 0) 45)) (digits s 0 0 (i64-max)))
+          ((fx= (len s) 1) nil)
+          (t (let ((v (digits s 1 0 9223372036854775808))) (if (null v) nil (- 0 v))))))
+  ;; Signed decimal that fits a C int, or nil.
+  (def parse-int ((s str)) -> any
+    (let ((v (parse-i64 s))) (if (or (null v) (< v -2147483648) (> v 2147483647)) nil v)))
+
+  ;; First index from i on whose byte is not a decimal digit.
+  (def- digits-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-end s (fx+ i 1)) i))
+  ;; End of the exponent that starts at i with byte e of either case, i when there is none, -1 when it is cut short.
+  (def- exponent-end ((s str) (i i64) (e i64)) -> i64
+    (if (or (fx>= i (len s)) (not (fx= (fxor (byte s i) 32) e)))
+      i
+      (let* ((j (fx+ i 1)) (k (if (and (fx< j (len s)) (or (fx= (byte s j) 43) (fx= (byte s j) 45))) (fx+ j 1) j))
+             (z (digits-end s k)))
+        (if (fx= z k) -1 z))))
+  ;; Signed exponent digits of s from i to z, held at 10^15: no token is long enough to bring a larger one back in range.
+  (def- exponent-value ((s str) (i i64) (z i64) (acc i64)) -> i64
+    (cond ((fx>= i z) acc)
+          ((fx= (byte s i) 45) (fx- 0 (exponent-value s (fx+ i 1) z 0)))
+          ((fx= (byte s i) 43) (exponent-value s (fx+ i 1) z 0))
+          (t (exponent-value s (fx+ i 1) z
+                             (if (fx> acc 99999999999999) 1000000000000000 (fx+ (fx* 10 acc) (fx- (byte s i) 48)))))))
+  ;; One pass over the digits and the point of a float from i on: (end, digits seen, value v of the significant digits kept,
+  ;; their number, power of the base that scales v). Leading zeros are dropped. Digits after the first cap significant ones
+  ;; only move the power, and one that is not 0 appends a single digit 1, which keeps v on the right side of every rounding
+  ;; boundary. So the time is linear in the token and v stays small.
+  (def- float-scan ((s str) (i i64) (base i64) (cap i64) (dot bool) (nd i64) (v int) (kept i64) (e i64) (sticky bool)) -> any
+    (let* ((c (if (fx< i (len s)) (byte s i) -1)) (h (hex-val c)) (d (if (fx< h base) h -1)) (j (fx+ i 1))
+           (up (if dot (fx- e 1) e)))
+      (cond ((and (fx= c 46) (not dot)) (float-scan s j base cap t nd v kept e sticky))
+            ((fx< d 0) (if sticky (list i nd (+ (* v base) 1) (fx+ kept 1) (fx- e 1)) (list i nd v kept e)))
+            ((and (fx= kept 0) (fx= d 0)) (float-scan s j base cap dot (fx+ nd 1) v kept up sticky))
+            ((fx< kept cap) (float-scan s j base cap dot (fx+ nd 1) (+ (* v base) d) (fx+ kept 1) up sticky))
+            (t (float-scan s j base cap dot (fx+ nd 1) v kept (if dot e (fx+ e 1)) (or sticky (not (fx= d 0))))))))
+  ;; Number of bits of v >= 0.
+  (def- bit-length ((v int) (n i64)) -> i64
+    (cond ((= v 0) n) ((>= v 4294967296) (bit-length (/ v 4294967296) (fx+ n 32))) (t (bit-length (/ v 2) (fx+ n 1)))))
+  ;; Bits of num / den rounded once to binary32, ties to even. The unit of the last place is 2^s, at least 2^-149, so a
+  ;; subnormal result is rounded where its bits end. 2139095040 is infinity.
+  (def- ratio-f32 ((num int) (den int)) -> int
+    (let* ((s0 (- (- (bit-length num 0) (bit-length den 0)) 24))
+           (s1 (if (>= (* num (pow2 (- 0 (+ s0 24)))) (* den (pow2 (+ s0 24)))) (+ s0 1) s0)) (s (if (< s1 -149) -149 s1))
+           (n (* num (pow2 (- 0 s)))) (d (* den (pow2 s))) (q (/ n d)) (r2 (* 2 (- n (* q d))))
+           (m (if (or (> r2 d) (and (= r2 d) (= (mod q 2) 1))) (+ q 1) q)) (bits (+ (* (+ s 149) 8388608) m)))
+      (if (>= bits 2139095040) 2139095040 bits)))
+  ;; Bits of digits * base^e with its magnitude checked first, so that no power gets large. top bounds the value from above
+  ;; and lo from below as powers of the base.
+  (def- scaled-f32 ((v int) (kept i64) (base i64) (e int) (hi i64) (lo i64)) -> int
+    (let ((top (+ e kept)))
+      (cond ((or (= v 0) (< top lo)) 0)
+            ((> top hi) 2139095040)
+            (t (ratio-f32 (* v (int-pow base e)) (int-pow base (- 0 e)))))))
+  ;; Bits of a decimal or hexadecimal float token without its sign, or nil when it is malformed. 800 decimal digits decide
+  ;; every rounding, because the midpoint of two binary32 neighbours has far fewer. 40 hexadecimal digits do as well.
+  (def- magnitude-f32 ((s str) (i i64)) -> any
+    (let* ((hex (and (fx< (fx+ i 1) (len s)) (fx= (byte s i) 48) (fx= (fxor (byte s (fx+ i 1)) 32) 120)))
+           (r (if hex (float-scan s (fx+ i 2) 16 40 nil 0 0 0 0 nil) (float-scan s i 10 800 nil 0 0 0 0 nil)))
+           (p (nth 0 r)) (z (exponent-end s p (if hex 112 101))))
+      (if (or (fx= (nth 1 r) 0) (fx< z (len s)))
+        nil
+        (let ((x (if (fx= z p) 0 (exponent-value s (fx+ p 1) z 0))))
+          (if hex
+            (hex-f32-bits (nth 2 r) (+ x (* 4 (nth 4 r))))
+            (scaled-f32 (nth 2 r) (nth 3 r) 10 (+ x (nth 4 r)) 60 -60))))))
+  ;; Bits of a hexadecimal magnitude v * 2^e narrowed as C strtod to (float): parsed as binary64 then rounded once to
+  ;; binary32. The effective exponent is the mantissa bit length plus e, so leading zeros and extra digits count. A
+  ;; magnitude far beyond the binary64 range is infinity at once, far below it zero, before any power of two is built.
+  (def- hex-f32-bits ((v int) (e int)) -> int
+    (if (= v 0)
+      0
+      (let* ((bl (bit-length v 0)) (exp2 (+ (- bl 1) e)))
+        (cond ((> exp2 1024) 2139095040)
+              ((< exp2 -1100) 0)
+              (t (let* ((shift (- bl 53))
+                        (m53 (if (<= shift 0)
+                               (* v (pow2 (- 0 shift)))
+                               (let* ((qq (/ v (pow2 shift))) (rem (- v (* qq (pow2 shift)))) (half (pow2 (- shift 1))))
+                                 (if (or (> rem half) (and (= rem half) (= (mod qq 2) 1))) (+ qq 1) qq))))
+                        (m (if (= m53 (pow2 53)) (pow2 52) m53)) (ex (if (= m53 (pow2 53)) (+ exp2 1) exp2))
+                        (val (if (>= (- ex 52) 0)
+                               (f64* (f64 m) (f64 (pow2 (- ex 52))))
+                               (/ (f64 m) (f64 (pow2 (- 52 ex)))))))
+                   (f64->f32-bits val)))))))
+  ;; ASCII lowercase copy of a short token.
+  (def- lower ((s str) (i i64) (acc str)) -> str
+    (if (fx>= i (len s))
+      acc
+      (let ((b (byte s i))) (lower s (fx+ i 1) (cat acc (bytes-byte (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))))))
+  ;; Bits of a float token narrowed as C strtod to (float): parsed as binary64 then rounded once to binary32, with the
+  ;; spellings of infinity and NaN that strtod takes, or nil. Hexadecimal forms take the same path: C parses 0x...p...
+  ;; as binary64 first and then narrows, so a hex value just below 1.0 rounds to 1.0f. Verbs that report a value outside
+  ;; the finite range with a message of their own use this parser.
+  (def parse-f32-loose ((s str)) -> any
+    (let* ((n (len s)) (neg (and (fx> n 0) (fx= (byte s 0) 45))) (i (if (or neg (and (fx> n 0) (fx= (byte s 0) 43))) 1 0))
+           (m (magnitude-f32 s i)) (low (if (and (null m) (fx< n 12)) (lower (sub s i n) 0 "") ""))
+           (hex (and (fx< (fx+ i 1) n) (fx= (byte s i) 48) (fx= (fxor (byte s (fx+ i 1)) 32) 120)))
+           (b (cond ((not (null m)) m)
+                    ((or (equal low "inf") (equal low "infinity")) 2139095040)
+                    ((equal low "nan") 2143289344)
+                    (t nil))))
+      (cond ((null b) nil)
+            ((and (not (or (equal low "inf") (equal low "infinity") (equal low "nan"))) (not hex))
+             (f64->f32-bits (f64 s)))
+            (neg (+ b 2147483648))
+            (t b))))
+  ;; Bits of a token that is finite in binary32, or nil.
+  (def parse-f32-bits ((s str)) -> any
+    (let ((b (parse-f32-loose s))) (if (or (null b) (not (f32-finite-bits? b))) nil b)))
+  ;; True when f32 bits encode a finite value: the exponent bits 0x7f800000 are not all set.
+  (def f32-finite-bits? ((b int)) -> bool (< (u64-and b 2139095040) 2139095040))
+  ;; Value of f32 bits.
+  (def f32v ((b any)) -> any (f32-bits->f64 b))
+  ;; Float comparisons for planning values without a static type.
+  (def flt ((a any) (b any)) -> bool (f64< a b))
+  (def fgt ((a any) (b any)) -> bool (f64< b a))
+  (def fge ((a any) (b any)) -> bool (or (f64< b a) (f64= a b)))
+
+  ;; ------------------------------------------------------------------ driver calls
+
+  ;; Runs one driver operation.
+  (def (driver rt !e :where (RecSysDriver rt !e)) ((st rt) (group sym) (op sym) (args any)) -> any !e (recsys-op st group op args))
+  ;; True when the driver implements an operation.
+  (def (op? rt !e :where (RecSysDriver rt !e)) ((st rt) (group sym) (op sym)) -> bool !e
+    (if (recsys-op st 'session 'has (list group op)) t nil))
+  ;; A fact of the session, or d when it is unset.
+  (def (session-fact rt !e :where (RecSysDriver rt !e)) ((st rt) (name sym) (d any)) -> any !e
+    (let ((v (recsys-op st 'session name nil))) (if (null v) d v)))
+  ;; True when the session runs on CUDA.
+  (def (rt-is-cuda rt !e :where (RecSysDriver rt !e)) ((st rt)) -> bool !e (if (recsys-op st 'session 'is-cuda nil) t nil))
+  ;; Current CUDA stream. 0 is the default stream of the context.
+  (def (rt-stream rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e (session-fact st 'stream 0))
+  ;; True after a fault left device memory in an unknown state.
+  (def (rt-poisoned? rt !e :where (RecSysDriver rt !e)) ((st rt)) -> bool !e (if (recsys-op st 'session 'poisoned nil) t nil))
+  ;; Refuses all further work of the session.
+  (def (rt-poison! rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e (recsys-op st 'session 'poison nil))
+  ;; True while the current stream records a CUDA graph.
+  (def (capturing? rt !e :where (RecSysDriver rt !e)) ((st rt)) -> bool !e (if (recsys-op st 'session 'capturing nil) t nil))
+  ;; True while a capture, open or stuck, forbids the release of device objects.
+  (def (capture-blocked? rt !e :where (RecSysDriver rt !e)) ((st rt)) -> bool !e
+    (or (capturing? st) (if (recsys-op st 'session 'capture-stuck nil) t nil)))
+  ;; Counts one kernel launch.
+  (def (count-launch! rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e (recsys-op st 'session 'count-launch nil))
+  ;; Live tensor of a handle, or nil. The null handle never reaches the driver.
+  (def (rt-tensor-get rt !e :where (RecSysDriver rt !e)) ((st rt) (h any)) -> any !e
+    (if (live? h) (recsys-op st 'tensor 'get (list h)) nil))
+  ;; Field k of the metadata of a tensor, or d.
+  (def (rt-tensor-meta rt !e :where (RecSysDriver rt !e)) ((st rt) (h any) (k any) (d any)) -> any !e
+    (let ((m (if (live? h) (recsys-op st 'tensor 'meta (list h)) nil))) (if (mapp m) (get-or m k d) d)))
+  ;; Session value of a key, or d.
+  (def (st-get rt !e :where (RecSysDriver rt !e)) ((st rt) (k any) (d any)) -> any !e
+    (let ((v (recsys-op st 'state 'get (list k)))) (if (null v) d v)))
+  ;; Stores a session value.
+  (def (st-put! rt !e :where (RecSysDriver rt !e)) ((st rt) (k any) (v any)) -> any !e (recsys-op st 'state 'put (list k v)))
+  ;; Runs a graph service.
+  (def (graph! rt !e :where (RecSysDriver rt !e)) ((st rt) (op sym) (args any)) -> any !e (recsys-op st 'graph op args))
+
+  ;; Result code of a driver reply.
+  (def rc-of ((r any)) -> any (if (pairp r) (car r) r))
+
+  ;; Runs a CUDA driver operation. A refused call returns what the driver would report and never reaches it, and a call that
+  ;; creates an object fails unless the object is live.
+  (def (cu! rt !e :where (RecSysDriver rt !e)) ((st rt) (op sym) (args any)) -> any !e
+    (let ((no (cu-refusal op args)))
+      (if (null no) (cu-created op (recsys-op st 'cu op args)) (cu-created op no))))
+  ;; Waits for the work of the current stream. False after a failure, which poisons the session: the device may still use
+  ;; memory that the caller is about to free or reuse.
+  (def (sync! rt !e :where (RecSysDriver rt !e)) ((st rt)) -> bool !e
+    (if (equal (rc-of (recsys-op st 'cu 'sync nil)) 0) t (progn (rt-poison! st) nil)))
+
+  ;; Waits for a buffer's owning stream before that buffer is reused or freed. Only a verb that uses a
+  ;; buffer may take over its fence, so the owner is the stream of the last using verb. A destroyed stream
+  ;; is not drained: its queued work stays pending until a context sync, so only ctx-synchronize can fence
+  ;; it. A current stream sync waits for the current stream only, so it counts solely when the owner is
+  ;; that same live stream; otherwise an exact sync is required and the session is poisoned when none is
+  ;; offered. The drain runs at teardown and at explicit caller fences; cross-stream synchronization
+  ;; between verbs stays with the caller.
+  (def (owner-drain! rt !e :where (RecSysDriver rt !e)) ((st rt) (owner any)) -> bool !e
+    (cond
+      ((rt-poisoned? st) nil)
+      ((null owner) t)
+      ((equal owner (rt-stream st))
+       (if (= owner 0)
+           (if (op? st 'cu 'ctx-synchronize)
+               (if (= (rc-of (cu! st 'ctx-synchronize nil)) 0) t (progn (rt-poison! st) nil))
+               (sync! st))
+           t))
+      ((equal owner 0)
+       (if (op? st 'cu 'ctx-synchronize)
+           (if (= (rc-of (cu! st 'ctx-synchronize nil)) 0) t (progn (rt-poison! st) nil))
+           (progn (rt-poison! st) nil)))
+      ((not (stream-live? st owner))
+       (if (op? st 'cu 'ctx-synchronize)
+           (if (= (rc-of (cu! st 'ctx-synchronize nil)) 0) t (progn (rt-poison! st) nil))
+           (progn (rt-poison! st) nil)))
+      ((op? st 'cu 'stream-synchronize)
+       (let ((rc (rc-of (cu! st 'stream-synchronize (list owner)))))
+         (cond ((= rc 0) t)
+               ((and (= rc 400) (not (stream-live? st owner)))
+                (if (op? st 'cu 'ctx-synchronize)
+                    (if (= (rc-of (cu! st 'ctx-synchronize nil)) 0) t (progn (rt-poison! st) nil))
+                    (progn (rt-poison! st) nil)))
+               (t (progn (rt-poison! st) nil)))))
+      ((op? st 'cu 'ctx-synchronize)
+       (if (= (rc-of (cu! st 'ctx-synchronize nil)) 0) t (progn (rt-poison! st) nil)))
+      (t (progn (rt-poison! st) nil))))
+  ;; True for a fatal CUDA error: the device may be corrupt, so the session is poisoned at once. The canonical predicate of
+  ;; cuda_streams_graphs decides; recoverable codes such as 701 and 900 do not poison. This wrapper only guards the type.
+  (def fatal-rc? ((rc any)) -> bool (and (integerp rc) (cg/cuda-fatal-error-p rc)))
+  ;; Records a stream that ran device work, so teardown can drain it before unloading a module. Stream 0 counts: work on
+  ;; the default stream still needs a context sync before its module is released.
+  (def (track-stream! rt !e :where (RecSysDriver rt !e)) ((st rt) (s any)) -> any !e
+    (let ((ls (st-get st (list 'streams) nil)))
+      (if (or (null s) (not (null (member s ls)))) nil (st-put! st (list 'streams) (cons s ls)))))
+  ;; Drains every used stream in order: the tracked ones, then the current stream, then stream 0. The first failed drain
+  ;; poisons and stops the sweep, and the caller must then skip the unload.
+  (def (drain-all! rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e
+    (drain-streams st (drain-list st (st-get st (list 'streams) nil))))
+  ;; Tracked streams plus the current stream and stream 0, each once, in that order.
+  (def- (drain-list rt !e :where (RecSysDriver rt !e)) ((st rt) (ls any)) -> any !e
+    (drain-push (drain-push ls (rt-stream st)) 0))
+  ;; Appends s to ls when it is missing, ignoring a missing stream.
+  (def- drain-push ((ls any) (s any)) -> any
+    (if (or (null s) (not (null (member s ls)))) ls (append ls (list s))))
+  (def- (drain-streams rt !e :where (RecSysDriver rt !e)) ((st rt) (ls any)) -> any !e
+    (cond ((null ls) t)
+          ((rt-poisoned? st) nil)
+          (t (if (owner-drain! st (car ls)) (drain-streams st (cdr ls)) nil))))
+  ;; Why the driver must not see a call, as its result code, or nil. 0 skips the release of a null object, 1 is
+  ;; CUDA_ERROR_INVALID_VALUE and 400 CUDA_ERROR_INVALID_HANDLE.
+  (def- cu-refusal ((op sym) (a any)) -> any
+    (case op
+      ((mem-free mem-free-host free-quiesced free-dev module-unload event-destroy stream-destroy graph-destroy graph-exec-destroy)
+       (if (live? (car a)) nil 0))
+      ((event-record event-query event-synchronize module-get-function graph-launch graph-instantiate) (if (live? (car a)) nil 400))
+      (stream-wait-event (if (live? (nth 1 a)) nil 400))
+      (stream-synchronize (if (live? (car a)) nil 400))
+      ((mem-alloc mem-alloc-cap-safe mem-host-alloc alloc-dev) (if (and (live? (car a)) (<= (car a) (u64-max))) nil 1))
+      (memset-d32-async (if (span-ok? (nth 0 a) (* (nth 2 a) 4)) nil 1))
+      ((memcpy-d2d-async memcpy-h2d-async memcpy-d2h-async)
+       (if (and (span-ok? (nth 0 a) (nth 2 a)) (span-ok? (nth 1 a) (nth 2 a))) nil 1))
+      (memcpy-h2d-bytes (if (span-ok? (nth 0 a) (len (nth 1 a))) nil 1))
+      (memcpy-d2h-bytes (if (span-ok? (nth 0 a) (nth 1 a)) nil 1))
+      (launch-kernel (launch-refusal a))
+      (else nil)))
+  ;; The same for a launch (fn gx gy gz bx by bz shared stream params): the entry must be live, the grid within the limits of
+  ;; CUDA, the block at most 1024 threads, and every parameter must fit its type.
+  (def- launch-refusal ((a any)) -> any
+    (cond ((not (and (pairp (car a)) (live? (nth-or (car a) 2 0)))) 400)
+          ((not (and (within? (nth 1 a) 1 2147483647) (within? (nth 2 a) 1 65535) (within? (nth 3 a) 1 65535)
+                     (within? (nth 4 a) 1 1024) (within? (nth 5 a) 1 1024) (within? (nth 6 a) 1 64)
+                     (<= (* (nth 4 a) (nth 5 a) (nth 6 a)) 1024) (within? (nth 7 a) 0 232448) (params-ok? (nth 9 a))))
+           1)
+          (t nil)))
+  ;; True for lo <= v <= hi.
+  (def- within? ((v any) (lo int) (hi int)) -> bool (and (integerp v) (>= v lo) (<= v hi)))
+  ;; True when every parameter fits the type of its tag, so that nothing is narrowed on the way to the kernel.
+  (def- params-ok? ((ps any)) -> bool
+    (or (null ps)
+        (let ((v (nth 1 (car ps))))
+          (and (case (car (car ps))
+                 ((ptr u64) (within? v 0 (u64-max)))
+                 (i64 (within? v (i64-min) (i64-max)))
+                 (u32 (within? v 0 (u32-max)))
+                 (i32 (within? v -2147483648 2147483647))
+                 (f32 (f64p v))
+                 (struct256 (and (stringp v) (= (len v) 256)))
+                 (else nil))
+               (params-ok? (cdr ps))))))
+  ;; Reply of an operation that creates an object as (rc . object), where the object is 0 after a failure. Success without a
+  ;; live object counts as CUDA_ERROR_UNKNOWN. Other replies pass through.
+  (def- cu-created ((op sym) (r any)) -> any
+    (case op
+      ((mem-alloc mem-alloc-cap-safe mem-host-alloc stream-create event-create module-load-data-ex module-get-function
+        graph-instantiate stream-end-capture primary-ctx-retain)
+       (let ((rc (rc-of r)) (v (if (pairp r) (cdr r) 0)))
+         (cond ((not (= rc 0)) (cons rc 0)) ((live? v) r) (t (cons 999 0)))))
+      (alloc-dev (if (and (pairp r) (live? (car r))) r (cons 0 nil)))
+      (else r)))
+
+  ;; True on a physical CUDA device of architecture 80 or newer.
+  (def (l3-supported? rt !e :where (RecSysDriver rt !e)) ((st rt)) -> bool !e
+    (let* ((arch (session-fact st 'sm-arch "")) (n (len arch)) (z (if (str-prefix? arch "sm_") (digits-end arch 3) 3)))
+      (and (rt-is-cuda st)
+           (if (session-fact st 'loaded nil) t nil)
+           (null (session-fact st 'mock nil))
+           (> z 3)
+           (<= n 16)
+           (>= (parse-u64 (sub arch 3 z)) 80))))
+
+  ;; ------------------------------------------------------------------ modules and launches
+
+  ;; PTX text of a module key, or nil in a build without kernels.
+  (def (ptx-text rt !e :where (RecSysDriver rt !e)) ((st rt) (key str)) -> any !e
+    (let ((s (recsys-op st 'ptx 'text (list key)))) (if (and (stringp s) (> (len s) 0)) s nil)))
+  ;; Loaded module of a key as (handle . entries), or nil.
+  (def (module-of rt !e :where (RecSysDriver rt !e)) ((st rt) (key str)) -> any !e (st-get st (list 'mod key) nil))
+  ;; Loads module key once and binds its entries. Returns (ok . entries), an association list from name to (key name
+  ;; function), or (err kind rc name) with kind no-ptx, load or fn. A capture never loads a module: kind capture.
+  (def (module-fns rt !e :where (RecSysDriver rt !e)) ((st rt) (key str) (names any)) -> any !e
+    (let ((have (module-of st key)))
+      (cond
+        (have (ok (cdr have)))
+        ((capturing? st) (cons 'err (list 'capture 0 "")))
+        (t (let ((ptx (ptx-text st key)))
+             (if (null ptx)
+               (cons 'err (list 'no-ptx 0 ""))
+               (let ((r (cu! st 'module-load-data-ex (list ptx))))
+                 (if (= (car r) 0) (bind-fns st key (cdr r) names nil)
+                   (progn (if (fatal-rc? (car r)) (rt-poison! st) nil) (cons 'err (list 'load (car r) "")))))))))))
+  ;; Binds the entries in order. A missing one unloads the module again. A fatal failure poisons and skips the unload,
+  ;; and a fatal unload after a recoverable failure also poisons, so a later launch cannot succeed.
+  (def- (bind-fns rt !e :where (RecSysDriver rt !e)) ((st rt) (key str) (mod any) (names any) (acc any)) -> any !e
+    (if (null names)
+      (let ((fns (reverse acc)))
+        (st-put! st (list 'mod key) (cons mod fns))
+        (ok fns))
+      (let ((r (cu! st 'module-get-function (list mod (car names)))))
+        (cond
+          ((= (car r) 0)
+           (bind-fns st key mod (cdr names) (cons (cons (car names) (list key (car names) (cdr r))) acc)))
+          ((fatal-rc? (car r))
+           (progn (rt-poison! st) (cons 'err (list 'fn (car r) (car names)))))
+          (t
+           (progn (let ((rc (rc-of (cu! st 'module-unload (list mod)))))
+                    (if (fatal-rc? rc) (rt-poison! st) nil))
+                  (cons 'err (list 'fn (car r) (car names)))))))))
+  ;; Forgets a module. It is unloaded when unload holds, and left to the graph layer while a capture blocks that. A
+  ;; fatal unload poisons, and a poisoned session attempts no second unload.
+  (def (drop-module! rt !e :where (RecSysDriver rt !e)) ((st rt) (key str) (unload bool)) -> any !e
+    (let ((mod (module-of st key)))
+      (cond ((null mod) nil)
+            (unload
+             (if (rt-poisoned? st)
+                 nil
+                 (let ((rc (rc-of (cu! st 'module-unload (list (car mod))))))
+                   (if (fatal-rc? rc) (rt-poison! st) nil))))
+            ((capture-blocked? st) (graph! st 'defer-stuck (list (car mod))))
+            (t nil))
+      (st-put! st (list 'mod key) nil)))
+
+  ;; Launches a bound entry on a stream and returns the result code. A fatal error poisons the session, and a
+  ;; successful launch records its stream for the teardown drain.
+  (def (launch-ptx! rt !e :where (RecSysDriver rt !e)) ((st rt) (fn any) (gx any) (gy any) (gz any) (bx any) (by any) (bz any)
+                                                      (smem any) (stream any) (args any)) -> any !e
+    (let ((rc (rc-of (cu! st 'launch-kernel (list fn gx gy gz bx by bz smem stream args)))))
+      (cond ((fatal-rc? rc) (progn (rt-poison! st) rc))
+            ((= rc 0) (progn (track-stream! st stream) rc))
+            (t rc))))
+  ;; One queued launch for run-steps.
+  (def step-launch ((fn any) (gx any) (gy any) (gz any) (bx any) (smem any) (params any)) -> any
+    (list 'launch fn gx gy gz bx smem params))
+  ;; Runs queued steps in order on the current stream. Returns (0 . nil), or (rc . step) for the first step that failed.
+  (def (run-steps rt !e :where (RecSysDriver rt !e)) ((st rt) (steps any) (count bool)) -> any !e
+    (run-steps-on st steps count (rt-stream st)))
+  (def- (run-steps-on rt !e :where (RecSysDriver rt !e)) ((st rt) (steps any) (count bool) (stream any)) -> any !e
+    (if (null steps)
+      (cons 0 nil)
+      (let* ((q (car steps))
+             (rc (case (car q)
+                   (launch (launch-ptx! st (nth 1 q) (nth 2 q) (nth 3 q) (nth 4 q) (nth 5 q) 1 1 (nth 6 q) stream (nth 7 q)))
+                   (memset-d32 (rc-of (cu! st 'memset-d32-async (list (nth 1 q) (nth 2 q) (nth 3 q) stream))))
+                   (memcpy-d2d (rc-of (cu! st 'memcpy-d2d-async (list (nth 1 q) (nth 2 q) (nth 3 q) stream))))
+                   (else 1))))
+        (if (and count (= rc 0) (eq (car q) 'launch)) (count-launch! st) nil)
+        (cond ((fatal-rc? rc) (progn (rt-poison! st) (cons rc q)))
+              ((= rc 0) (progn (if (not (eq (car q) 'launch)) (track-stream! st stream) nil) (run-steps-on st (cdr steps) count stream)))
+              (t (cons rc q))))))
+
+  ;; ------------------------------------------------------------------ tensor arguments
+
+  ;; True when a tensor argument is present.
+  (def t-present? ((a any)) -> bool
+    (and a (targ-slot a) t))
+
+  ;; Dtype of a tensor argument, 0 when absent as in a zeroed request.
+  (def t-dtype ((a any)) -> i64 (if (t-present? a) (tensorslot-dtype (targ-slot a)) 0))
+
+  ;; Element count of a tensor argument, 0 when absent.
+  (def t-numel ((a any)) -> any (if (t-present? a) (tensorslot-numel (targ-slot a)) 0))
+
+  ;; Device pointer of a tensor argument, 0 when absent.
+  (def t-ptr ((a any)) -> any (if (t-present? a) (tensorslot-dev-ptr (targ-slot a)) 0))
+
+  ;; Byte count of a tensor argument, 0 when absent.
+  (def t-nbytes ((a any)) -> any (if (t-present? a) (tensorslot-nbytes (targ-slot a)) 0))
+
+  ;; Element size of a tensor argument.
+  (def t-esz ((a any)) -> i64 (dtype-size (t-dtype a)))
+
+  ;; Opaque handle of a tensor argument, 0 when absent.
+  (def t-handle ((a any)) -> any (if (t-present? a) (tensorslot-handle (targ-slot a)) 0))
+
+  ;; Allocated bytes behind a tensor argument.
+  (def- t-alloc ((a any)) -> any (if a (targ-alloc a) 0))
+
+  ;; Larger of two exact integers.
+  (def- max-of ((a any) (b any)) -> any (if (> a b) a b))
+
+  ;; Builds a pointer kernel parameter.
+  (def p-ptr ((v any)) -> any (list 'ptr v))
+
+  ;; Builds a signed 32-bit kernel parameter.
+  (def p-i32 ((v any)) -> any (list 'i32 v))
+
+  ;; Builds an unsigned 32-bit kernel parameter.
+  (def p-u32 ((v any)) -> any (list 'u32 v))
+
+  ;; Builds an unsigned 64-bit kernel parameter.
+  (def p-u64 ((v any)) -> any (list 'u64 v))
+
+  ;; Builds a float kernel parameter from an f64 value.
+  (def p-f32 ((v any)) -> any (list 'f32 v))
+
+  ;; Builds a float kernel parameter from exact f32 bits.
+  (def p-f32bits ((b any)) -> any (list 'f32 (f32-bits->f64 b)))
+
+  ;; Allocated bytes behind a tensor, its own size when the core does not say.
+  (def- (alloc-of rt !e :where (RecSysDriver rt !e)) ((st rt) (h any) (slot any)) -> any !e (rt-tensor-meta st h 'alloc-bytes (tensorslot-nbytes slot)))
+
+  ;; False when the core says that a tensor is not in use.
+  (def- (in-use? rt !e :where (RecSysDriver rt !e)) ((st rt) (h any)) -> bool !e (if (rt-tensor-meta st h 'in-use t) t nil))
+
+  ;; Parses one tensor token under a family's slot rules. Returns a TArg,
+  ;; the symbol 'absent for an optional empty slot, or nil when invalid.
+  ;; Family 'hstup accepts "none"; other
+  ;; families take a bare live CUDA handle.
+  (def- (slot-arg rt !e :where (RecSysDriver rt !e)) ((st rt) (family any) (tok str) (kind any)) -> any !e
+    (cond
+      ((and (eq family 'hstup) (eq kind 'opt) (equal tok "none")) 'absent)
+      (t
+       (let ((h (parse-u64 tok)))
+         (cond
+           ((not h) nil)
+           ((= h 0) (if (eq kind 'opt) 'absent nil))
+           (t
+            (let ((s (rt-tensor-get st h)))
+              (if (and s
+                    (tensorslot-is-cuda s)
+                    (not (= (tensorslot-dev-ptr s) 0))
+                    (>= (tensorslot-numel s) 0)
+                    (or (not (eq family 'hstup)) (in-use? st h)))
+                (make-targ s 0 (alloc-of st h s))
+                nil))))))))
+
+  ;; Parses verb arguments in kind order into slots, integers, and floats.
+  ;; Returns (cons 'ok (list slots ints float-bits)), or (cons 'err kind)
+  ;; for the first bad argument, as the C parser reports it.
+  (def (parse-vf-args rt !e :where (RecSysDriver rt !e)) ((st rt) (family any) (toks any) (kinds any)) -> any !e
+    (vf-loop st family toks kinds nil nil nil))
+
+  ;; Walks argument kinds and tokens together, accumulating each class.
+  (def- (vf-loop rt !e :where (RecSysDriver rt !e)) ((st rt) (family any) (toks any) (kinds any) (slots any)
+                 (ints any) (floats any)) -> any !e
+    (if (null kinds)
+      (ok (list (reverse slots) (reverse ints) (reverse floats)))
+      (let* ((kind (car kinds))
+             (tok (car toks)))
+        (cond
+          ((or (eq kind 'slot) (eq kind 'opt) (eq kind 'off))
+           (let ((a (slot-arg st family tok kind)))
+             (if a
+               (vf-loop st family (cdr toks) (cdr kinds)
+                        (cons (if (eq a 'absent) (make-targ nil 0 0) a) slots)
+                        ints floats)
+               (cons 'err 'slot))))
+          ((or (eq kind 'int) (eq kind 'int2))
+           (let ((v (parse-int tok)))
+             (if v (vf-loop st family (cdr toks) (cdr kinds) slots (cons v ints) floats)
+               (cons 'err kind))))
+          ((eq kind 'i64)
+           (let ((v (parse-i64 tok)))
+             (if v (vf-loop st family (cdr toks) (cdr kinds) slots (cons v ints) floats)
+               (cons 'err kind))))
+          ((eq kind 'u64)
+           (let ((v (parse-u64 tok)))
+             (if v (vf-loop st family (cdr toks) (cdr kinds) slots (cons v ints) floats)
+               (cons 'err kind))))
+          (t (let ((v (parse-f32-bits tok)))
+               (if v (vf-loop st family (cdr toks) (cdr kinds) slots ints (cons v floats))
+                 (cons 'err kind))))))))
+
+  ;; Pins up to 32 tensors a captured verb names, through the graph layer. An unknown reply fails closed: the copy is
+  ;; refused, the graph is marked failed, and an error is returned.
+  (def (pin-capture! rt !e :where (RecSysDriver rt !e)) ((st rt) (toks any)) -> any !e
+    (let ((hs (pin-handles st toks nil)))
+      (if (null hs)
+        (ok nil)
+        (let ((r (graph! st 'capture-slots (list hs))))
+          (if (and (pairp r) (or (eq (car r) 'ok) (eq (car r) 'err)))
+            r
+            (progn (graph! st 'mark-failed nil) (fail "ERR_CUDA" "capture-slots returned an unknown status")))))))
+
+  ;; Collects live handles from argument tokens, at most 32.
+  (def- (pin-handles rt !e :where (RecSysDriver rt !e)) ((st rt) (toks any) (acc any)) -> any !e
+    (cond
+      ((or (null toks) (>= (list-len acc) 32)) (reverse acc))
+      (t
+       (let ((h (parse-u64 (car toks))))
+         (pin-handles st
+           (cdr toks)
+           (if (and h (> h 0) (rt-tensor-get st h))
+             (cons h acc)
+             acc))))))
+
+  ;; True for the current stream and for one that is still open.
+  (def (stream-live? rt !e :where (RecSysDriver rt !e)) ((st rt) (s any)) -> bool !e
+    (or (equal s (rt-stream st)) (if (recsys-op st 'session 'stream-live (list s)) t nil))))

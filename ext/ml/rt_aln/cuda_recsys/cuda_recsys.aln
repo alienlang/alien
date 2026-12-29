@@ -1,0 +1,145 @@
+;;; ext/ml/rt_aln/cuda_recsys/cuda_recsys.aln -- RecSys verbs of the Pure-Alien CUDA runtime (lean scope).
+;;;
+;;; This is the entry point: the verb table, the PTX modules, the dispatcher and the session hooks. cuda_recsys_ops.aln has
+;;; the HSTU kernel verbs, cuda_recsys_ops2.aln the core RecSys verbs, and cuda_recsys_core.aln documents the contract
+;;; with the core. The end-to-end trainer lives in its own engine PR.
+;;;
+;;; Ownership. The table lists the 29 verbs whose request line belongs to this module, and
+;;; cuda-recsys-register-tags! adds exactly those: the 15 HSTU verbs from cuda_recsys_ops.aln and the 14 core verbs
+;;; from cuda_recsys_ops2.aln. The remaining families belong to their dedicated sibling modules; this module returns
+;;; nil for their request lines. Graph capture verbs (CGRAPH_BEGIN, CGRAPH_END, CGRAPH_RUN,
+;;; CGRAPH_RUN_MANY, CGRAPH_FREE) belong to ext/ml/rt_aln/cuda/cuda_streams_graphs_wire.aln. This module does not register
+;;; them and cuda-recsys-try-dispatch returns nil for their request lines.
+;;; Two families of the earlier combined module were given to their dedicated sibling modules, so this module no longer
+;;; knows them (cuda-recsys-try-dispatch returns nil for their verbs, and the core routes them to the sibling):
+;;;   ANN_* (17 verbs)    belong to ext/ml/rt_aln/cuda_ann_ops/ann_gpu_runtime.aln,
+;;;   HYBRID_TBE_* (10)   to ext/ml/rt_aln/cuda_hybrid_tbe/.
+;;; Five more spellings that the C headers mention have another owner:
+;;;   TBE_FWD, TBE_BWD_ADAGRAD  belong to the compute verbs of cuda_core_vision, which allocate their results. The forms with
+;;;     11 and 22 arguments write into tensors of the caller. cuda-recsys-try-dispatch still answers them, because the core
+;;;     sends them here from EXT_MULTI and when cuda_core_vision declines the 22 arguments.
+;;;   The 16 BF16 verbs of cuda_recsys_ext (TBE_FWD_BF16 to UNPACK_SHARDED_BF16 in cuda_recsys_ext_kernels) belong to
+;;;     cuda_recsys_ext, and this module does not know them.
+;;;
+;;; Buffer ownership is the unified one of R4 and it is kept whole: the owner of a buffer is the stream of the last using
+;;; verb, only using verbs take over the fence, failed owner drains poison the session and skip the free, teardown drains all
+;;; held streams, the current stream and stream 0, tolerates CU_ERROR_INVALID_CONTEXT (400), and a stuck capture or a
+;;; poisoned session skips the wait and the unload. The contract and owner-drain! live in cuda_recsys_core.aln.
+;;;
+;;; Two rules are stricter than the C runtime. A poisoned session refuses every verb, those that only release memory too. And
+;;; an error of any verb during a capture fails the graph, because the graph may hold a part of the verb.
+
+(module cuda_recsys
+  (import cuda_recsys_core)
+  (import cuda_recsys_ops)
+  (import cuda_recsys_ops2)
+  (import emit_hstu_prefix :as p-hstup)
+  (import emit_recsys :as p-rec)
+  (import emit_p1b_util :as p-util)
+  (export cuda-recsys-verb-names cuda-recsys-verb-owner cuda-recsys-register-tags!
+          cuda-recsys-try-dispatch cuda-recsys-ptx-keys cuda-recsys-ptx cuda-recsys-kernel-names cuda-recsys-prepare-capture!
+          cuda-recsys-teardown!)
+
+  ;; ------------------------------------------------------------------ verb table
+
+  ;; The verbs of this module in the dispatch order of the C runtime.
+  (def cuda-recsys-verb-names () -> (list str)
+    (cat-lists (list (hstup-verb-names) (recsys-verb-names))))
+  ;; Verbs that this module answers although their request line belongs to another module, with that module.
+  (def cuda-recsys-shared-verbs () -> (list (pair str sym))
+    (list (cons "TBE_FWD" 'cuda-core-vision) (cons "TBE_BWD_ADAGRAD" 'cuda-core-vision)))
+  ;; recsys for a verb that this module owns, else nil.
+  (def cuda-recsys-verb-owner ((verb str)) -> any (if (null (member verb (cuda-recsys-verb-names))) nil 'recsys))
+  ;; Dispatch tag of this module in the verb map of the core. The other CUDA modules use 101 to 106.
+  (def cuda-recsys-tag () -> i64 107)
+  ;; Adds the owned verbs to a verb map as integer tags. The result is (ok . map), or (err . message) without a map when a
+  ;; verb already has an entry, so that the core cannot start with a verb that reaches the wrong module. No handler is
+  ;; stored: a stored closure with effects would keep the core from linking the PTX emitters.
+  (def cuda-recsys-register-tags! ((reg (map str any))) -> (pair sym any) (add-tags reg (cuda-recsys-verb-names)))
+  ;; Adds the remaining names, or refuses the first one that is taken.
+  (def- add-tags ((reg (map str any)) (names (list str))) -> (pair sym any)
+    (cond ((null names) (cons 'ok reg))
+          ((has reg (car names))
+           (cons 'err (cat "duplicate verb " (car names) ": tag " (str (cuda-recsys-tag)) " and entry "
+                           (format-sexp (get reg (car names))))))
+          (t (add-tags (put reg (car names) (cuda-recsys-tag)) (cdr names)))))
+
+  ;; ------------------------------------------------------------------ PTX
+
+  ;; Every module key that the driver may be asked for.
+  (def cuda-recsys-ptx-keys () -> (list str)
+    (list "hstup" "recsys"))
+  ;; PTX text of a module key, or nil for an unknown one. The recsys image joins the scalar kernels and the ones for 64
+  ;; columns, which come with a header of their own.
+  (def cuda-recsys-ptx ((key str)) -> any
+    (case key
+      ("hstup" (p-hstup/emit-hstu-prefix-ptx))
+      ("recsys" (cat (p-rec/emit-recsys-ptx) (p-util/strip-ptx-preamble (p-rec/emit-tbe-d64-ptx))))
+      (else nil)))
+  ;; Entries that this module binds in a PTX module, in order.
+  (def cuda-recsys-kernel-names ((key str)) -> (list str)
+    (case key
+      ("hstup" (hstup-kernels))
+      ("recsys" (recsys-kernels))
+      (else nil)))
+
+  ;; ------------------------------------------------------------------ dispatch
+
+  ;; Family that answers a verb, or nil. Unknown names behind HSTU_ get a parse error from their family, as in the C runtime.
+  ;; Stripped families are owned by their sibling modules, so this table returns nil for them.
+  (def- family-of ((verb str)) -> any
+    (cond
+      ((str-prefix? verb "HSTUP_") 'hstup)
+      ((or (not (null (member verb (recsys-verb-names)))) (not (null (assoc verb (cuda-recsys-shared-verbs))))) 'recsys)
+      (t nil)))
+  ;; Runs a verb of a family.
+  (def- (run-family rt !e :where (RecSysDriver rt !e)) ((st rt) (family any) (verb str) (args any)) -> any !e
+    (case family
+      (hstup (hstup-dispatch st verb args))
+      (recsys (recsys-dispatch st verb args))
+      (else nil)))
+  ;; Dispatches one verb with its argument tokens. Returns nil for a verb of another module, (ok . payload) or (err . RtErr).
+  ;; A poisoned session refuses the verb before its arguments are read and before any other driver call. A verb that fails and
+  ;; poisons the session reports that code, and a verb that fails during a capture fails the graph.
+  (def (cuda-recsys-try-dispatch rt !e :where (RecSysDriver rt !e)) ((st rt) (verb str) (args any)) -> any !e
+    (let ((family (family-of verb)))
+      (cond
+        ((null family) nil)
+        ((rt-poisoned? st) (fail "ERR_SESSION_POISONED" "session is poisoned"))
+        (t (let ((r (checked-reply (run-family st family verb args))))
+             (if (ok? r)
+               r
+               (progn
+                 (if (capturing? st) (graph! st 'mark-failed nil) nil)
+                 (if (rt-poisoned? st) (fail "ERR_SESSION_POISONED" (rterr-msg (cdr r))) r))))))))
+
+  ;; A reply is (ok . payload) or (err . RtErr). A service that the driver lacks answers with a result code, which becomes an
+  ;; error here.
+  (def- checked-reply ((r any)) -> any
+    (cond ((ok? r) r)
+          ((and (pairp r) (rterr-p (cdr r))) r)
+          (t (fail "ERR_INTERNAL" "the runtime core does not provide this service"))))
+
+  ;; ------------------------------------------------------------------ session hooks
+
+  ;; Loads what a capture may not load: the RecSys kernels. The core calls it before each capture. A refused load shows at
+  ;; the first verb that needs it.
+  (def (cuda-recsys-prepare-capture! rt !e :where (RecSysDriver rt !e)) ((st rt)) -> any !e
+    (if (or (not (rt-is-cuda st)) (rt-poisoned? st) (capturing? st))
+      nil
+      (progn (recsys-prepare-capture! st) nil)))
+
+  ;; Releases everything this module holds in a session. With child set, after a fork, only files are closed. Every used
+  ;; stream is drained before a module is unloaded; a failed drain poisons and the unload is skipped. A stuck capture or a
+  ;; poisoned session never waits on a stream first: the wait and the unload are both skipped.
+  (def (cuda-recsys-teardown! rt !e :where (RecSysDriver rt !e)) ((st rt) (child bool)) -> any !e
+    (cond
+      (child nil)
+      ((or (capture-blocked? st) (rt-poisoned? st))
+       (progn (drop-module! st "hstup" nil) (drop-module! st "recsys" nil)))
+      (t
+       (let* ((_ (drain-all! st))
+              (clean (and (session-fact st 'loaded nil) (not (rt-poisoned? st)) (not (capture-blocked? st)) t)))
+         (drop-module! st "hstup" clean)
+         (drop-module! st "recsys" clean))))
+    nil))

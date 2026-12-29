@@ -1047,7 +1047,7 @@
   (+ (stream-checks) (borrowed-checks) (limit-checks) (event-checks) (graph-checks)
      (termination-checks) (capture-error-checks) (isolation-checks) (failed-cleanup-checks)
      (pointer-checks) (index-checks) (buffer-scale-checks)
-     (fatal-checks '(3 4 46 201 214 700 709 710 714 715 716 717 718 719 803 810 911) 0)
+     (fatal-checks '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911) 0)
      (recoverable-checks) (drain-checks) (external-checks) (pin-checks) (stuck-checks) (driver-contract-checks)
      (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks)))
 
