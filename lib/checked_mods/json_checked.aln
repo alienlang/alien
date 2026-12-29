@@ -1,0 +1,669 @@
+;;; Pure RFC 8259 strict JSON wire validator and canonical checked string emitter
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; Pure `&u8-vec` / `!u8-vec` / `!i64-vec` primitives with strictly
+;;; self-tail-recursive O(n) single-pass traversal (O(1) native call stack across x86-64,
+;;; AArch64, and Wasm32 `--wasm-no-tail-call`, zero GC allocations on steady-state reuse
+;;; via `json-validate-into` and `json-validate-with-stack`). The bounded wire helpers
+;;; (`get-u8`, `put-u8`, `put-i64`, `utf8-step`, `hex-val`, `hex4`) are
+;;; written in guarded Lean-extractable style, but the full validator and emitter are
+;;; not Lean-extracted (alien-lean refuses `vm-loop`/`json-validate-into` due to
+;;; unguarded vector reads and `json-stack-new` due to its length), so no
+;;; extraction is claimed here.
+;;;
+;;; The validator enforces the strict RFC 8259 grammar on `buf[pos..end)`:
+;;; - whitespace only `0x20`, `0x09`, `0x0A`, `0x0D` between tokens (vertical tab,
+;;;   form feed, NBSP and comments are rejected as unexpected bytes);
+;;; - strings reject unescaped control bytes `0x00..0x1F`, invalid escapes, bad
+;;;   `\uXXXX` hex digits, lone high or low UTF-16 surrogates, and invalid RFC 3629
+;;;   UTF-8 (overlongs, surrogates, invalid continuations, codepoints above U+10FFFF);
+;;; - numbers reject a leading `+`, leading zeros, a trailing or leading decimal
+;;;   dot, missing exponent digits, and the literals `NaN` and `Infinity`;
+;;; - literals are exactly `true`, `false` and `null`;
+;;; - arrays and objects are parsed with an iterative explicit stack, rejecting
+;;;   trailing commas, missing colons or commas, non-string object keys, trailing
+;;;   tokens after the root value, and empty input.
+;;; A leading UTF-8 BOM (`EF BB BF`) is rejected with `-8`; `json-bom?` reports it
+;;; without consuming. Duplicate object names are accepted (the validator only
+;;; checks syntax and never resolves duplicates). Numbers are checked lexically
+;;; only: numeric conversion limits such as the 4300-digit integer cap and the
+;;; finite `f64` range in `lib/json.aln` are not enforced here and stay with the
+;;; caller; `max-number-len` is only a raw token-length cap and does not enforce
+;;; a finite `f64` value.
+;;;
+;;; Limits (fails closed, strict inequalities are part of the contract):
+;;; - `max-depth` in `0..1024`: maximum container nesting, counting empty
+;;;   containers; `0` allows only scalar roots.
+;;; - `max-values` >= 1: number of JSON values (root, array elements and object
+;;;   member values; object key strings are not counted).
+;;; - `max-string-len` >= 0: maximum raw content bytes between the quotes of any
+;;;   string or key, including escape sequence bytes.
+;;; - `max-number-len` >= 1: maximum raw bytes of any number token.
+;;;
+;;; Error codes (-1..-9):
+;;; -1 invalid bounds, limits, or undersized stack
+;;; -2 empty input, or EOF while expecting a value, separator, key, colon, or close
+;;; -3 unexpected byte (invalid value start, vertical tab, form feed, NBSP, comment in value-start position)
+;;; -4 max nesting depth exceeded
+;;; -5 max value budget exceeded
+;;; -6 max string or number length exceeded
+;;; -7 invalid string (unescaped control, invalid escape, bad `\u` hex, lone
+;;;    surrogate, invalid UTF-8, or unterminated string)
+;;; -8 invalid number, literal, or leading UTF-8 BOM
+;;; -9 structural error or trailing tokens (missing comma or colon, trailing
+;;;    comma, non-string key, wrong close bracket, tokens after the root value;
+;;;    vertical tab, form feed, NBSP, or comment after a value returns `-9` here,
+;;;    not `-3`, because whitespace skipping stops at them and the structural
+;;;    check fails)
+;;; The canonical emitter escapes `"` `\` and the five short escapes
+;;; (`\b`, `\f`, `\n`, `\r`, `\t`), writes other control bytes as `\u00xx` with
+;;; lowercase hex, and copies valid non-ASCII UTF-8 raw, byte-identical to
+;;; `json/quote-str` for valid UTF-8 input. Invalid UTF-8 in the emitter source
+;;; fails closed (unlike the lossy Latin-1 fallback in `json/quote-str`).
+;;; `json-emit-str-checked` validates fully before writing and returns its
+;;; destination unchanged on any error.
+;;; This module exists alongside `json_scan/json-valid-p` (a `str`-based
+;;; predicate) and `jwt-validate-json-object` (a JWT-scoped object check) as a
+;;; standalone zero-GC `--caps none` wire validator plus affine `-into` string
+;;; emitter with exact error-code reporting on `&u8-vec` / `!u8-vec`.
+;;;
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module json_checked
+  (export json-utf8-valid-span? json-bom? json-stack-len json-stack-new json-stack-rc
+          json-validate-into json-validate-with-stack json-validate json-valid? json-validate-checked
+          json-str-wire-size json-emit-str-check json-emit-str-checked json-err-msg)
+  (import result :as res)
+
+  ;; ==========================================================================
+  ;; 1. Bounded Wire Primitives (overflow-free, Lean-extractable)
+  ;; ==========================================================================
+
+  ;; Safe single-byte load from borrowed `&u8-vec` preserving static bounds for Lean extraction.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Safe single-byte store into affine `!u8-vec` preserving static bounds for Lean extraction.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Safe `i64-vec` store into affine `!i64-vec` preserving static bounds for Lean extraction.
+  (def- put-i64 ((stk !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len stk))) (i64-vec-set stk i v) stk))
+
+  ;; ==========================================================================
+  ;; 2. Strict RFC 3629 UTF-8 Validator (Zero-Alloc)
+  ;; ==========================================================================
+
+  ;; True when `buf[i]` is in-bounds of `buf[0..end)` and lies in `[lo, hi]`.
+  (def- utf8-cont? ((buf &u8-vec) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+    (if (and (>= i 0) (< i end) (< i (u8-vec-len buf)))
+      (let ((b (u8-vec-ref buf i)))
+        (and (>= b lo) (<= b hi)))
+      nil))
+
+  ;; Return valid RFC 3629 UTF-8 codepoint byte width (`1..4`) at `buf[i..end)`, or `0` on invalid/truncated UTF-8.
+  (def- utf8-step ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (if (or (< i 0) (>= i end) (>= i (u8-vec-len buf)))
+      0
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((< b 128) 1)
+          ((< b 194) 0)
+          ((< b 224)
+           (if (and (<= (+ i 2) end) (utf8-cont? buf (+ i 1) end 128 191)) 2 0))
+          ((< b 240)
+           (if (and (<= (+ i 3) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 224) 160 128) (if (= b 237) 159 191))
+                    (utf8-cont? buf (+ i 2) end 128 191))
+             3
+             0))
+          ((< b 245)
+           (if (and (<= (+ i 4) end)
+                    (utf8-cont? buf (+ i 1) end (if (= b 240) 144 128) (if (= b 244) 143 191))
+                    (utf8-cont? buf (+ i 2) end 128 191)
+                    (utf8-cont? buf (+ i 3) end 128 191))
+             4
+             0))
+          (t 0)))))
+
+  ;; Tail-recursive RFC 3629 UTF-8 validator over `buf[i..end)`.
+  (def- utf8-loop ((buf &u8-vec) (i i64) (end i64) (rem i64)) -> bool
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) (= i end))
+      ((<= rem 0) nil)
+      (t
+       (let ((st (utf8-step buf i end)))
+         (if (and (> st 0) (<= st (- end i)))
+           (utf8-loop buf (+ i st) end (- rem 1))
+           nil)))))
+
+  ;; True when `buf[pos..end)` is well-formed strict RFC 3629 UTF-8 (rejects overlongs, surrogates, >U+10FFFF).
+  (def json-utf8-valid-span? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (if (or (< pos 0) (< end 0) (> pos end) (> end (u8-vec-len buf)))
+      nil
+      (utf8-loop buf pos end (- end pos))))
+
+  ;; True when `buf[pos..end)` begins with the 3-byte UTF-8 BOM `EF BB BF`.
+  (def json-bom? ((buf &u8-vec) (pos i64) (end i64)) -> bool
+    (and (>= pos 0) (>= (- end pos) 3)
+         (= (get-u8 buf pos) 239)
+         (= (get-u8 buf (+ pos 1)) 187)
+         (= (get-u8 buf (+ pos 2)) 191)))
+
+  ;; ==========================================================================
+  ;; 3. Whitespace and `\uXXXX` Helpers
+  ;; ==========================================================================
+
+  ;; Tail-recursive skip over RFC 8259 whitespace (`0x20`, `0x09`, `0x0A`, `0x0D` only) from `p`.
+  (def- skip-ws-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) p)
+      ((<= rem 0) p)
+      (t
+       (let ((b (get-u8 buf p)))
+         (if (or (= b 32) (= b 9) (= b 10) (= b 13))
+           (skip-ws-loop buf (fx+ p 1) end (fx- rem 1))
+           p)))))
+
+  ;; Advance past RFC 8259 whitespace starting at `p`, never past `end`.
+  (def- skip-ws ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (skip-ws-loop buf p end (if (> (fx- end p) 0) (fx- end p) 0)))
+
+  ;; Hex value (`0..15`) of ASCII byte `b`, or `-1` on a non-hex byte.
+  (def- hex-val ((b i64)) -> i64
+    (cond
+      ((and (>= b 48) (<= b 57)) (- b 48))
+      ((and (>= b 65) (<= b 70)) (- b 55))
+      ((and (>= b 97) (<= b 102)) (- b 87))
+      (t -1)))
+
+  ;; Decode four hex digits at `buf[p..p+4)`, or `-1` on truncation or a non-hex digit.
+  (def- hex4 ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (if (> (+ p 4) end)
+      -1
+      (let* ((h0 (hex-val (get-u8 buf p)))
+             (h1 (hex-val (get-u8 buf (+ p 1))))
+             (h2 (hex-val (get-u8 buf (+ p 2))))
+             (h3 (hex-val (get-u8 buf (+ p 3)))))
+        (if (or (< h0 0) (< h1 0) (< h2 0) (< h3 0))
+          -1
+          (+ (* (+ (* (+ (* h0 16) h1) 16) h2) 16) h3)))))
+
+  ;; ==========================================================================
+  ;; 4. String Scanner (escapes, surrogate pairs, UTF-8, length budget)
+  ;; ==========================================================================
+
+  ;; Single self-tail-recursive string body scanner from content index `i`; returns index past the closing quote or error `-6`/`-7`.
+  ;; This is the ONLY recursion on the string path: the escape handling below was inlined
+  ;; (former `str-esc`) so every hot loop is direct self-recursion and Wasm `--wasm-no-tail-call`
+  ;; uses O(1) stack. High surrogates must be immediately followed by a low-surrogate
+  ;; `\uDC00..\uDFFF` escape; lone surrogates fail closed with `-7`.
+  (def- str-loop ((buf &u8-vec) (i i64) (end i64) (start i64) (max-len i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) -7)
+      ((<= rem 0) -7)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((= b 34)
+            (if (> (- i start) max-len) -6 (+ i 1)))
+           ((< b 32) -7)
+           ((= b 92)
+            (cond
+              ((> (+ i 1) (- end 1)) -7)
+              (t
+               (let ((e (get-u8 buf (+ i 1))))
+                 (cond
+                   ((or (= e 34) (= e 92) (= e 47) (= e 98) (= e 102) (= e 110) (= e 114) (= e 116))
+                    (str-loop buf (+ i 2) end start max-len (- rem 1)))
+                   ((not (= e 117)) -7)
+                   (t
+                    (let ((u1 (hex4 buf (+ i 2) end)))
+                      (cond
+                        ((< u1 0) -7)
+                        ((and (>= u1 55296) (<= u1 56319))
+                         ;; High surrogate: next six bytes must be `\u` plus a low-surrogate hex4.
+                         (if (or (> (+ i 12) end)
+                                 (not (= (get-u8 buf (+ i 6)) 92))
+                                 (not (= (get-u8 buf (+ i 7)) 117)))
+                           -7
+                           (let ((u2 (hex4 buf (+ i 8) end)))
+                             (if (and (>= u2 56320) (<= u2 57343))
+                               (str-loop buf (+ i 12) end start max-len (- rem 1))
+                               -7))))
+                        ((and (>= u1 56320) (<= u1 57343)) -7)
+                        (t (str-loop buf (+ i 6) end start max-len (- rem 1)))))))))))
+           ((< b 128) (str-loop buf (+ i 1) end start max-len (- rem 1)))
+           (t
+            (let ((w (utf8-step buf i end)))
+              (if (<= w 0)
+                -7
+                (str-loop buf (+ i w) end start max-len (- rem 1))))))))))
+
+  ;; Validate the quoted string at `buf[pos..end)`; returns index past the closing quote or error `-6`/`-7`.
+  (def- scan-string ((buf &u8-vec) (pos i64) (end i64) (max-len i64)) -> i64
+    (str-loop buf (+ pos 1) end (+ pos 1) max-len (+ (- end pos) 2)))
+
+  ;; ==========================================================================
+  ;; 5. Number Scanner (strict RFC 8259 lexical grammar, length budget)
+  ;; ==========================================================================
+
+  ;; Tail-recursive advance over ASCII digits `[0-9]` starting at `p`.
+  (def- digits-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) p)
+      ((<= rem 0) p)
+      (t
+       (let ((b (get-u8 buf p)))
+         (if (and (>= b 48) (<= b 57))
+           (digits-loop buf (+ p 1) end (- rem 1))
+           p)))))
+
+  ;; True when `buf[p]` holds an ASCII digit.
+  (def- digit-at? ((buf &u8-vec) (p i64) (end i64)) -> bool
+    (let ((b (get-u8 buf p)))
+      (and (< p end) (>= b 48) (<= b 57))))
+
+  ;; Finish a number starting at `pos` after its integer part ends at `p`: optional fraction and exponent,
+  ;; returning index past the token or error `-6` (too long) / `-8` (grammar).
+  (def- scan-num-tail ((buf &u8-vec) (pos i64) (p i64) (end i64) (max-len i64)) -> i64
+    (let* ((p1 (if (and (< p end) (= (get-u8 buf p) 46))
+                 (let ((q (+ p 1)))
+                   (if (digit-at? buf q end)
+                     (digits-loop buf q end (- end q))
+                     -8))
+                 p))
+      ;; Use a sentinel-safe second phase: on `-8` from the fraction, propagate at once.
+      (p2 (if (< p1 0) -8 p1))
+      (p3 (if (or (< p2 0) (>= p2 end) (not (or (= (get-u8 buf p2) 101) (= (get-u8 buf p2) 69))))
+              p2
+              (let* ((q (+ p2 1))
+                     (q1 (if (and (< q end) (or (= (get-u8 buf q) 43) (= (get-u8 buf q) 45)))
+                           (+ q 1)
+                           q)))
+                (if (digit-at? buf q1 end)
+                  (digits-loop buf q1 end (- end q1))
+                  -8))))
+      (p4 (if (< p3 0) -8 p3)))
+    (cond
+      ((< p4 0) -8)
+      ((> (- p4 pos) max-len) -6)
+      (t p4))))
+
+  ;; Validate the strict RFC 8259 number at `buf[pos..end)` (leading `-` or digit); returns index past it or error `-6`/`-8`.
+  (def- scan-number ((buf &u8-vec) (pos i64) (end i64) (max-len i64)) -> i64
+    (let ((p0 (if (and (< pos end) (= (get-u8 buf pos) 45)) (+ pos 1) pos)))
+      (cond
+        ((>= p0 end) -8)
+        ((= (get-u8 buf p0) 48)
+         ;; Leading zero: a following digit is a leading-zero error.
+         (if (digit-at? buf (+ p0 1) end)
+           -8
+           (scan-num-tail buf pos (+ p0 1) end max-len)))
+        ((and (>= (get-u8 buf p0) 49) (<= (get-u8 buf p0) 57))
+         (let ((p1 (digits-loop buf (+ p0 1) end (- end (+ p0 1)))))
+           (scan-num-tail buf pos p1 end max-len)))
+        (t -8))))
+
+  ;; ==========================================================================
+  ;; 6. Literal Helpers (exact `true`, `false`, `null`)
+  ;; ==========================================================================
+
+  ;; True when `buf[pos..pos+4)` holds exact bytes `(a, b, c, d)`.
+  (def- lit4? ((buf &u8-vec) (pos i64) (end i64) (a i64) (b i64) (c i64) (d i64)) -> bool
+    (and (<= (+ pos 4) end)
+         (= (get-u8 buf pos) a)
+         (= (get-u8 buf (+ pos 1)) b)
+         (= (get-u8 buf (+ pos 2)) c)
+         (= (get-u8 buf (+ pos 3)) d)))
+
+  ;; True when `buf[pos..pos+5)` holds exact bytes `(a, b, c, d, e)`.
+  (def- lit5? ((buf &u8-vec) (pos i64) (end i64) (a i64) (b i64) (c i64) (d i64) (e i64)) -> bool
+    (and (<= (+ pos 5) end)
+         (= (get-u8 buf pos) a)
+         (= (get-u8 buf (+ pos 1)) b)
+         (= (get-u8 buf (+ pos 2)) c)
+         (= (get-u8 buf (+ pos 3)) d)
+         (= (get-u8 buf (+ pos 4)) e)))
+
+  ;; ==========================================================================
+  ;; 7. Iterative O(1)-Stack Zero-Alloc Validator & Reusable Stack API
+  ;; ==========================================================================
+  ;; Stack layout (`!i64-vec`, length >= `max-depth + 1`):
+  ;;   stk[0]: return code (`next-pos >= 0` or negative error `-1..-9`) on exit;
+  ;;   stk[1..sp]: container kinds at nesting depths `1..sp` (`0` array, `1` object);
+  ;;           every frame slot `1..len-1` is zeroed on exit (both success and error).
+  ;; Phases: `0` expect value, `1` after value, `2` expect object key or `}`,
+  ;;         `3` expect object key (after a comma; `}` there is a trailing comma).
+
+  ;; Exact `!i64-vec` stack length required for `max-depth` (`0..1024`), or `-1` if out of range.
+  (def json-stack-len ((max-depth i64)) -> i64
+    (if (and (>= max-depth 0) (<= max-depth 1024)) (+ max-depth 1) -1))
+
+  ;; Allocate a zeroed reusable `!i64-vec` stack of length `max-depth + 1` (or length `0` if invalid).
+  (def json-stack-new ((max-depth i64)) -> !i64-vec
+    (let ((n (json-stack-len max-depth)))
+      (if (>= n 1) (i64-vec-make n 0) (i64-vec-make 0 0))))
+
+  ;; Read result / error code stored in `stk[0]` without consuming `stk` (`-1` if empty).
+  (def json-stack-rc ((stk &i64-vec)) -> i64
+    (if (>= (i64-vec-len stk) 1) (i64-vec-ref stk 0) -1))
+
+  ;; Zero active stack slots `stk[1..sp]` on error exit to preserve the cleanliness invariant.
+  (def- clear-top ((stk !i64-vec) (sp i64)) -> !i64-vec
+    (requires (>= sp 0))
+    (decreases sp)
+    (if (<= sp 0)
+      stk
+      (clear-top (put-i64 stk sp 0) (- sp 1))))
+
+  ;; Clean active stack slots `1..sp` and store negative error `code` in `stk[0]`.
+  (def- fail-clean ((stk !i64-vec) (sp i64) (code i64)) -> !i64-vec
+    (put-i64 (clear-top stk (if (> sp 0) sp 0)) 0 code))
+
+  ;; Zero every frame slot `stk[i..]` on entry/exit paths without a live depth.
+  (def- clear-frames-loop ((stk !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (>= i (i64-vec-len stk)))
+      stk
+      (clear-frames-loop (put-i64 stk i 0) (+ i 1) (- rem 1))))
+
+  ;; Clean every frame slot and store `code` in `stk[0]` (bad-args and BOM entry paths).
+  (def- fail-all ((stk !i64-vec) (code i64)) -> !i64-vec
+    (let ((n (i64-vec-len stk)))
+      (put-i64 (clear-frames-loop stk 1 (if (>= n 1) (- n 1) 0)) 0 code)))
+
+  ;; Parse one object key string plus `:`, starting at the quote index `p`; returns index after the colon or error.
+  (def- scan-key-colon ((buf &u8-vec) (p i64) (end i64) (max-str-len i64)) -> i64
+    (let ((kn (scan-string buf p end max-str-len)))
+      (if (< kn 0)
+        kn
+        (let ((cp (skip-ws buf kn end)))
+          (cond
+            ((>= cp end) -2)
+            ((not (= (get-u8 buf cp) 58)) -9)
+            (t (+ cp 1)))))))
+
+  ;; Single self-tail-recursive single-pass O(n) validator loop (`O(1)` native call stack, 0 allocs).
+  ;; The scalar dispatch below was inlined (former `vm-step-value`) so every hot loop is
+  ;; direct self-recursion and Wasm `--wasm-no-tail-call` uses O(1) stack; container
+  ;; open/close and separators live in the same function. Stack reads use direct
+  ;; `i64-vec-ref` (`sp` is provably in-bounds) instead of a bounds wrapper.
+  (def- vm-loop ((buf &u8-vec) (pos i64) (end i64) (sp i64) (phase i64) (values i64)
+                 (max-depth i64) (max-values i64) (max-str-len i64) (max-num-len i64)
+                 (stk !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) (fail-clean stk sp -2))
+      ((= phase 1)
+       (let ((p (skip-ws buf pos end)))
+         (cond
+           ((<= sp 0) (if (= p end) (put-i64 stk 0 end) (fail-clean stk sp -9)))
+           ((>= p end) (fail-clean stk sp -2))
+           (t
+            (let* ((b (get-u8 buf p))
+                   (top (i64-vec-ref stk sp)))
+              (cond
+                ((and (= top 0) (= b 93))
+                 (vm-loop buf (+ p 1) end (- sp 1) 1 values max-depth max-values max-str-len max-num-len
+                          (put-i64 stk sp 0) (- rem 1)))
+                ((and (= top 0) (= b 44))
+                 (vm-loop buf (+ p 1) end sp 0 values max-depth max-values max-str-len max-num-len stk (- rem 1)))
+                ((and (= top 1) (= b 125))
+                 (vm-loop buf (+ p 1) end (- sp 1) 1 values max-depth max-values max-str-len max-num-len
+                          (put-i64 stk sp 0) (- rem 1)))
+                ((and (= top 1) (= b 44))
+                 (vm-loop buf (+ p 1) end sp 3 values max-depth max-values max-str-len max-num-len stk (- rem 1)))
+                (t (fail-clean stk sp -9))))))))
+      ((= phase 2)
+       (let ((p (skip-ws buf pos end)))
+         (cond
+           ((>= p end) (fail-clean stk sp -2))
+           ((= (get-u8 buf p) 125)
+            (vm-loop buf (+ p 1) end (- sp 1) 1 values max-depth max-values max-str-len max-num-len
+                     (put-i64 stk sp 0) (- rem 1)))
+           ((not (= (get-u8 buf p) 34)) (fail-clean stk sp -9))
+           (t
+            (let ((kn (scan-key-colon buf p end max-str-len)))
+              (if (< kn 0)
+                (fail-clean stk sp kn)
+                (vm-loop buf kn end sp 0 values max-depth max-values max-str-len max-num-len stk (- rem 1))))))))
+      ((= phase 3)
+       (let ((p (skip-ws buf pos end)))
+         (cond
+           ((>= p end) (fail-clean stk sp -2))
+           ((not (= (get-u8 buf p) 34)) (fail-clean stk sp -9))
+           (t
+            (let ((kn (scan-key-colon buf p end max-str-len)))
+              (if (< kn 0)
+                (fail-clean stk sp kn)
+                (vm-loop buf kn end sp 0 values max-depth max-values max-str-len max-num-len stk (- rem 1))))))))
+      (t
+       ;; Phase 0: expect value (root, array element, or object member value).
+       (let ((p (skip-ws buf pos end)))
+         (cond
+           ((>= p end) (fail-clean stk sp -2))
+           ((or (= (get-u8 buf p) 91) (= (get-u8 buf p) 123))
+            (cond
+              ((> (+ values 1) max-values) (fail-clean stk sp -5))
+              ((> (+ sp 1) max-depth) (fail-clean stk sp -4))
+              (t
+               (let* ((open (get-u8 buf p))
+                      (close (if (= open 91) 93 125))
+                      (q (skip-ws buf (+ p 1) end)))
+                 (cond
+                   ((>= q end) (fail-clean stk sp -2))
+                   ((= (get-u8 buf q) close)
+                    (vm-loop buf (+ q 1) end sp 1 (+ values 1) max-depth max-values max-str-len max-num-len stk (- rem 1)))
+                   ((= open 91)
+                    (vm-loop buf q end (+ sp 1) 0 (+ values 1) max-depth max-values max-str-len max-num-len
+                             (put-i64 stk (+ sp 1) 0) (- rem 1)))
+                   (t
+                    (vm-loop buf q end (+ sp 1) 2 (+ values 1) max-depth max-values max-str-len max-num-len
+                             (put-i64 stk (+ sp 1) 1) (- rem 1))))))))
+           ((or (= (get-u8 buf p) 93) (= (get-u8 buf p) 125)) (fail-clean stk sp -9))
+           ((> (+ values 1) max-values) (fail-clean stk sp -5))
+           (t
+            (let ((b (get-u8 buf p)))
+              (cond
+                ((= b 34)
+                 (let ((npos (scan-string buf p end max-str-len)))
+                   (if (< npos 0)
+                     (fail-clean stk sp npos)
+                     (vm-loop buf npos end sp 1 (+ values 1) max-depth max-values max-str-len max-num-len stk (- rem 1)))))
+                ((or (= b 116) (= b 102) (= b 110))
+                 (cond
+                   ((and (= b 116) (lit4? buf p end 116 114 117 101))
+                    (vm-loop buf (+ p 4) end sp 1 (+ values 1) max-depth max-values max-str-len max-num-len stk (- rem 1)))
+                   ((and (= b 102) (lit5? buf p end 102 97 108 115 101))
+                    (vm-loop buf (+ p 5) end sp 1 (+ values 1) max-depth max-values max-str-len max-num-len stk (- rem 1)))
+                   ((and (= b 110) (lit4? buf p end 110 117 108 108))
+                    (vm-loop buf (+ p 4) end sp 1 (+ values 1) max-depth max-values max-str-len max-num-len stk (- rem 1)))
+                   (t (fail-clean stk sp -8))))
+                ((or (= b 45) (and (>= b 48) (<= b 57)))
+                 (let ((npos (scan-number buf p end max-num-len)))
+                   (if (< npos 0)
+                     (fail-clean stk sp npos)
+                     (vm-loop buf npos end sp 1 (+ values 1) max-depth max-values max-str-len max-num-len stk (- rem 1)))))
+                (t (fail-clean stk sp -3))))))))))
+
+  ;; Ownership-preserving zero-alloc validator reusing caller `stk` (`len >= max-depth + 1`);
+  ;; writes `next-pos` (`== end` on success) or error `-1..-9` into `stk[0]` and leaves `stk[1..]`
+  ;; zeroed on both success and error (entry pre-zeroes every frame slot, closed frames are
+  ;; zeroed on pop, and errors clean the active prefix). The step budget `4*(end-pos)+32`
+  ;; strictly exceeds the true worst-case steps per byte so it can never fire on valid input.
+  (def json-validate-into ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                          (max-values i64) (max-str-len i64) (max-num-len i64) (stk !i64-vec)) -> !i64-vec
+    (let ((blen (u8-vec-len buf))
+          (need (json-stack-len max-depth)))
+      (cond
+        ((or (< pos 0) (< end pos) (> end blen)
+             (< need 1) (< (i64-vec-len stk) need)
+             (<= max-values 0) (< max-str-len 0) (< max-num-len 1))
+         (fail-all stk -1))
+        ((json-bom? buf pos end) (fail-all stk -8))
+        (t
+         (let* ((n (i64-vec-len stk))
+                ((stk0 !i64-vec) (clear-frames-loop stk 1 (- n 1))))
+           (vm-loop buf pos end 0 0 0 max-depth max-values max-str-len max-num-len stk0 (+ (* 4 (- end pos)) 32)))))))
+
+  ;; Zero-alloc validator consuming caller `stk`; returns `next-pos` (`== end` on success) or error `-1..-9`.
+  (def json-validate-with-stack ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                                 (max-values i64) (max-str-len i64) (max-num-len i64) (stk !i64-vec)) -> i64
+    (if (< (i64-vec-len stk) 1)
+      -1
+      (let (((stk1 !i64-vec) (json-validate-into buf pos end max-depth max-values max-str-len max-num-len stk)))
+        (json-stack-rc stk1))))
+
+  ;; Validate exactly one JSON document in `buf[pos..end)`; returns `end` on success or error `-1..-9`.
+  (def json-validate ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                      (max-values i64) (max-str-len i64) (max-num-len i64)) -> i64
+    (let ((need (json-stack-len max-depth)))
+      (if (< need 1)
+        -1
+        (json-validate-with-stack buf pos end max-depth max-values max-str-len max-num-len (json-stack-new max-depth)))))
+
+  ;; Fail-closed boolean predicate requiring exact consumption of `buf[pos..end)`.
+  (def json-valid? ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                    (max-values i64) (max-str-len i64) (max-num-len i64)) -> bool
+    (let ((blen (u8-vec-len buf)))
+      (and (>= pos 0) (>= end pos) (<= end blen)
+           (= (json-validate buf pos end max-depth max-values max-str-len max-num-len) end))))
+
+  ;; Human-readable diagnostic for a `json-validate` result code.
+  (def json-err-msg ((code i64)) -> str
+    (case code
+      (-1 "json_checked: invalid bounds, limits, or stack size")
+      (-2 "json_checked: empty input or unexpected EOF")
+      (-3 "json_checked: unexpected byte (invalid value start or forbidden whitespace)")
+      (-4 "json_checked: max nesting depth exceeded")
+      (-5 "json_checked: max value budget exceeded")
+      (-6 "json_checked: max string or number length exceeded")
+      (-7 "json_checked: invalid string (control, escape, hex, surrogate, or UTF-8)")
+      (-8 "json_checked: invalid number, literal, or leading BOM")
+      (-9 "json_checked: structural error or trailing tokens")
+      (else "json_checked: unknown validation error")))
+
+  ;; Result-returning wrapper over `json-validate` with human-readable error diagnostics.
+  (def json-validate-checked ((buf &u8-vec) (pos i64) (end i64) (max-depth i64)
+                              (max-values i64) (max-str-len i64) (max-num-len i64)) -> (res/Result i64 str)
+    (let ((r (json-validate buf pos end max-depth max-values max-str-len max-num-len)))
+      (if (>= r 0)
+        (res/Ok r)
+        (res/Err (json-err-msg r)))))
+
+  ;; ==========================================================================
+  ;; 8. Canonical Checked String Emitter (`!u8-vec`)
+  ;; ==========================================================================
+
+  ;; Exact canonical escape width of ASCII byte `b` (`1` plain, `2` short escape, `6` `\u00xx`).
+  (def- wire-ascii-w ((b i64)) -> i64
+    (cond
+      ((or (= b 34) (= b 92) (= b 8) (= b 9) (= b 10) (= b 12) (= b 13)) 2)
+      ((< b 32) 6)
+      (t 1)))
+
+  ;; Tail-recursive canonical wire size of string body `buf[i..end)` (without quotes), or `-1` on invalid UTF-8.
+  (def- wire-size-loop ((buf &u8-vec) (i i64) (end i64) (acc i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) acc)
+      ((<= rem 0) -1)
+      (t
+       (let ((b (get-u8 buf i)))
+         (cond
+           ((< b 128) (wire-size-loop buf (+ i 1) end (+ acc (wire-ascii-w b)) (- rem 1)))
+           (t
+            (let ((w (utf8-step buf i end)))
+              (if (<= w 0)
+                -1
+                (wire-size-loop buf (+ i w) end (+ acc w) (- rem 1))))))))))
+
+  ;; Exact canonical quoted wire byte length (including both quotes) of `src[sp..sp+slen)`, or `-1` on invalid args/UTF-8.
+  (def json-str-wire-size ((src &u8-vec) (sp i64) (slen i64)) -> i64
+    (if (or (< slen 0) (< sp 0) (> sp (u8-vec-len src)) (> slen (- (u8-vec-len src) sp)))
+      -1
+      (let ((w (wire-size-loop src sp (+ sp slen) 0 slen)))
+        (if (< w 0) -1 (+ w 2)))))
+
+  ;; Preflight for a checked emit into a destination of length `dst-len` at `wp`:
+  ;; `0` ok, `-1` invalid args or UTF-8, `-12` destination too small.
+  (def json-emit-str-check ((dst-len i64) (wp i64) (src &u8-vec) (sp i64) (slen i64)) -> i64
+    (let ((sz (json-str-wire-size src sp slen)))
+      (cond
+        ((< sz 0) -1)
+        ((or (< dst-len 0) (< wp 0) (> wp dst-len) (> sz (- dst-len wp))) -12)
+        (t 0))))
+
+  ;; Lowercase hex digit byte (`48..57`, `97..102`) of nibble `v` (`0..15`).
+  (def- hex-byte ((v i64)) -> i64
+    (if (< v 10) (+ 48 v) (+ 87 v)))
+
+  ;; Write the canonical escape of ASCII byte `b` at `wp` (width `2` or `6`).
+  (def- put-esc ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (cond
+      ((= b 34) (put-u8 (put-u8 out wp 92) (+ wp 1) 34))
+      ((= b 92) (put-u8 (put-u8 out wp 92) (+ wp 1) 92))
+      ((= b 8) (put-u8 (put-u8 out wp 92) (+ wp 1) 98))
+      ((= b 9) (put-u8 (put-u8 out wp 92) (+ wp 1) 116))
+      ((= b 10) (put-u8 (put-u8 out wp 92) (+ wp 1) 110))
+      ((= b 12) (put-u8 (put-u8 out wp 92) (+ wp 1) 102))
+      ((= b 13) (put-u8 (put-u8 out wp 92) (+ wp 1) 114))
+      (t
+       (let* (((o0 !u8-vec) (put-u8 out wp 92))
+              ((o1 !u8-vec) (put-u8 o0 (+ wp 1) 117))
+              ((o2 !u8-vec) (put-u8 o1 (+ wp 2) 48))
+              ((o3 !u8-vec) (put-u8 o2 (+ wp 3) 48))
+              ((o4 !u8-vec) (put-u8 o3 (+ wp 4) (hex-byte (/ b 16)))))
+         (put-u8 o4 (+ wp 5) (hex-byte (mod b 16)))))))
+
+  ;; Copy `w` raw bytes from `src[i..i+w)` into `out[wp..wp+w)`.
+  (def- copy-raw ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (w i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (<= rem 0) (<= w 0))
+      out
+      (copy-raw (put-u8 out wp (get-u8 src i)) (+ wp 1) src (+ i 1) (- w 1) (- rem 1))))
+
+  ;; Tail-recursive canonical string body emitter over `src[i..end)` into `out` at `wp` (size pre-checked).
+  (def- emit-loop ((out !u8-vec) (wp i64) (src &u8-vec) (i i64) (end i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= i end) out)
+      ((<= rem 0) out)
+      (t
+       (let ((b (get-u8 src i)))
+         (cond
+           ((< b 128)
+            (if (= (wire-ascii-w b) 1)
+              (emit-loop (put-u8 out wp b) (+ wp 1) src (+ i 1) end (- rem 1))
+              (emit-loop (put-esc out wp b) (+ wp (wire-ascii-w b)) src (+ i 1) end (- rem 1))))
+           (t
+            (let ((w (utf8-step src i end)))
+              (if (<= w 0)
+                out
+                (emit-loop (copy-raw out wp src i w w) (+ wp w) src (+ i w) end (- rem 1))))))))))
+
+  ;; Emit the canonical quoted JSON string for `src[sp..sp+slen)` into `!u8-vec` `out` at `wp`;
+  ;; validates fully before writing and returns `out` completely unchanged on any error.
+  (def json-emit-str-checked ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64)) -> !u8-vec
+    (if (not (= (json-emit-str-check (u8-vec-len out) wp src sp slen) 0))
+      out
+      (let* ((sz (json-str-wire-size src sp slen))
+             ((o1 !u8-vec) (put-u8 out wp 34))
+             ((o2 !u8-vec) (emit-loop o1 (+ wp 1) src sp (+ sp slen) slen)))
+        (put-u8 o2 (+ wp (- sz 1)) 34)))))

@@ -1,0 +1,676 @@
+;;; tests/stdlib/checked/json_checked_test.aln -- RFC 8259 strict checked validator
+;;; and canonical checked string emitter conformance: boundary values, hostile
+;;; inputs, lone-surrogate and valid-surrogate-pair rules, emitter canaries,
+;;; zero-alloc stack reuse, and parity with `lib/json.aln` (`--caps none
+;;; --strict-types --fail-on-opt-fallback`).
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+
+(import json :as jref)
+(import result :as res)
+(import json_checked :as jc)
+
+;; Copy bytes of string `s` into a fresh `!u8-vec`.
+(def- str->u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) out (str->u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
+
+(def- str->u8 ((s str)) -> !u8-vec
+  (str->u8-loop (u8-vec-make (len s) 0) s 0 (len s)))
+
+;; Convert `v[i..i+n)` to an exact byte string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+(def- u8->str ((v &u8-vec)) -> str
+  (u8->str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; Build a `u8-vec` from a list of byte values.
+(def- u8-list-loop ((out !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (fx+ i 1) (cdr xs))))
+
+(def- u8-of ((xs (list i64))) -> u8-vec
+  (u8-list-loop (u8-vec-make (length xs) 0) 0 xs))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((not (fx= (u8-vec-ref v lo) b)) nil)
+    (t (all-byte? v (fx+ lo 1) hi b))))
+
+;; True iff every slot in `v[i..n)` equals `val`.
+(def- all-i64-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (i64-vec-ref v i) val)) nil)
+    (t (all-i64-eq? v (fx+ i 1) n val))))
+
+;; Assert `got == want`, failing loudly with the test name on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert a boolean predicate, failing loudly on false.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Validate byte string `s` with generous limits, returning the `json-validate` code.
+(def- val-str ((s str)) -> i64
+  (let ((b (str->u8 s)))
+    (jc/json-validate b 0 (len s) 128 100000 1000000 4300)))
+
+;; Validate `u8-vec` `b` with explicit limits, returning the `json-validate` code.
+(def- val-u8 ((b &u8-vec) (d i64) (v i64) (sl i64) (nl i64)) -> i64
+  (jc/json-validate b 0 (u8-vec-len b) d v sl nl))
+
+;; Push `n` copies of string `t` into `sb` and freeze to a string.
+(def- rep-loop ((sb !strbuf) (t str) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (rep-loop (strbuf-push-str! sb t) t (fx- n 1))))
+
+(def- rep-str ((t str) (n i64)) -> str
+  (strbuf-to-str (rep-loop (strbuf-new 8) t n)))
+
+;; Build a nested array document of depth `k`: `[` * k + `1` + `]` * k.
+(def- nest-str ((k i64)) -> str
+  (cat (rep-str "[" k) "1" (rep-str "]" k)))
+
+;; True iff `v[off..off+n)` equals `want[0..n)` byte for byte.
+(def- u8-slice-eq? ((v &u8-vec) (off i64) (want &u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref v (fx+ off i)) (u8-vec-ref want i))) nil)
+    (t (u8-slice-eq? v off want (fx+ i 1) n))))
+
+;; Copy `src[soff+i..soff+n)` into `dst[doff+i..doff+n)`.
+(def- clone-into-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (clone-into-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; 1. Valid scalars, containers, and whitespace are accepted with exact end positions.
+(def- test-basics-valid () -> i64
+  (fx+ (check-eq "scalar-int" (val-str "1") 1)
+    (fx+ (check-eq "scalar-neg" (val-str "-42") 3)
+      (fx+ (check-eq "scalar-str" (val-str "\"hi\"") 4)
+        (fx+ (check-eq "scalar-true" (val-str "true") 4)
+          (fx+ (check-eq "scalar-false" (val-str "false") 5)
+            (fx+ (check-eq "scalar-null" (val-str "null") 4)
+              (fx+ (check-eq "empty-arr" (val-str "[]") 2)
+                (fx+ (check-eq "empty-obj" (val-str "{}") 2)
+                  (fx+ (check-eq "nested" (val-str "[1,2,{\"a\":[true,null]}]") 23)
+                    (fx+ (check-eq "ws-tab-nl-cr" (val-str "\t [\r\n 1 ,\n 2 ] \n") 16)
+                      (fx+ (check-eq "dup-keys-ok" (val-str "{\"a\":1,\"a\":2}") 13)
+                        (check-true "validp-doc" (jc/json-valid? (str->u8 "[1,2]") 0 5 32 1000 1000 100))))))))))))))
+
+;; 2. Whitespace is exactly `0x20`, `0x09`, `0x0A`, `0x0D`: VT, FF, NBSP and comments fail closed.
+(def- test-whitespace-rejects () -> i64
+  (let* ((vt-before (u8-of (list 11 49)))
+         (ff-in (u8-of (list 91 49 12 93)))
+         (nbsp-between (u8-of (list 49 194 160)))
+         (nbsp-in-str (u8-of (list 34 194 160 34)))
+         (nl-in-str (u8-of (list 34 10 34))))
+    (fx+ (check-eq "vt-before" (val-u8 vt-before 32 1000 1000 100) -3)
+      (fx+ (check-eq "ff-in-arr" (val-u8 ff-in 32 1000 1000 100) -9)
+        (fx+ (check-eq "nbsp-between" (val-u8 nbsp-between 32 1000 1000 100) -9)
+          (fx+ (check-eq "nbsp-in-str-ok" (val-u8 nbsp-in-str 32 1000 1000 100) 4)
+            (fx+ (check-eq "nl-in-str" (val-u8 nl-in-str 32 1000 1000 100) -7)
+              (fx+ (check-eq "comment-block" (val-str "/*x*/1") -3)
+                (fx+ (check-eq "comment-line" (val-str "//x\n1") -3)
+                  (check-eq "comment-mid" (val-str "[1/*x*/]") -9))))))))))
+
+;; 3. String guards: unescaped controls, invalid escapes, bad hex, lone surrogates, UTF-8 spans.
+(def- ctrl-doc ((b i64)) -> u8-vec
+  (u8-of (list 34 b 34)))
+
+(def- check-ctrl-loop ((b i64)) -> i64
+  (if (fx>= b 32)
+    0
+    (fx+ (check-eq (cat "ctrl-" (str b)) (val-u8 (ctrl-doc b) 32 1000 1000 100) -7)
+      (check-ctrl-loop (fx+ b 1)))))
+
+(def- test-string-guards () -> i64
+  (fx+ (check-ctrl-loop 0)
+    (fx+ (check-eq "esc-quote" (val-str "\"a\\\"b\"") 6)
+      (fx+ (check-eq "esc-slash" (val-str "\"a\\/b\"") 6)
+        (fx+ (check-eq "esc-u-ok" (val-str "\"\\u0041\"") 8)
+          (fx+ (check-eq "esc-u-upper-hex" (val-str "\"\\u00FF\"") 8)
+            (fx+ (check-eq "esc-bad-x" (val-str "\"\\x\"") -7)
+              (fx+ (check-eq "esc-bad-a" (val-str "\"\\a\"") -7)
+                (fx+ (check-eq "esc-bad-quote" (val-str "\"\\'\"") -7)
+                  (fx+ (check-eq "esc-u-short" (val-str "\"\\u041\"") -7)
+                    (fx+ (check-eq "esc-u-nonhex" (val-str "\"\\uZZZZ\"") -7)
+                      (fx+ (check-eq "esc-U-bad" (val-str "\"\\U0041\"") -7)
+                        (fx+ (check-eq "unterminated" (val-str "\"abc") -7)
+                          (check-eq "unterminated-esc" (val-str "\"ab\\") -7))))))))))))))
+
+;; Lone versus paired UTF-16 surrogates (fail closed on any lone surrogate).
+(def- test-surrogates () -> i64
+  (fx+ (check-eq "pair-emoji" (val-str "\"\\uD83D\\uDE00\"") 14)
+    (fx+ (check-eq "pair-lo" (val-str "\"\\uD800\\uDC00\"") 14)
+      (fx+ (check-eq "pair-hi" (val-str "\"\\uDBFF\\uDFFF\"") 14)
+        (fx+ (check-eq "bmp-d7ff" (val-str "\"\\uD7FF\"") 8)
+          (fx+ (check-eq "bmp-e000" (val-str "\"\\uE000\"") 8)
+            (fx+ (check-eq "lone-high" (val-str "\"\\uD800\"") -7)
+              (fx+ (check-eq "lone-high-bmp" (val-str "\"\\uD800\\u0041\"") -7)
+                (fx+ (check-eq "lone-high-high" (val-str "\"\\uD800\\uD800\"") -7)
+                  (fx+ (check-eq "lone-high-text" (val-str "\"\\uD800x\"") -7)
+                    (fx+ (check-eq "lone-low" (val-str "\"\\uDC00\"") -7)
+                      (fx+ (check-eq "lone-low-hi" (val-str "\"\\uDFFF\"") -7)
+                        (fx+ (check-eq "low-then-high" (val-str "\"\\uDC00\\uD800\"") -7)
+                          (check-eq "raw-bom-in-str-ok"
+                            (val-u8 (u8-of (list 34 239 187 191 34)) 32 1000 1000 100) 5))))))))))))))
+
+;; Raw UTF-8 spans: valid 2/3/4-byte forms pass; overlongs, surrogates, >U+10FFFF, bad continuations fail.
+(def- test-utf8-spans () -> i64
+  (fx+ (check-true "utf8-2byte" (jc/json-utf8-valid-span? (u8-of (list 195 169)) 0 2))
+    (fx+ (check-true "utf8-3byte" (jc/json-utf8-valid-span? (u8-of (list 226 130 172)) 0 3))
+      (fx+ (check-true "utf8-4byte" (jc/json-utf8-valid-span? (u8-of (list 240 159 152 128)) 0 4))
+        (fx+ (check-true "utf8-max" (jc/json-utf8-valid-span? (u8-of (list 244 143 191 191)) 0 4))
+          (fx+ (check-true "overlong-c0" (not (jc/json-utf8-valid-span? (u8-of (list 192 175)) 0 2)))
+            (fx+ (check-true "overlong-e0" (not (jc/json-utf8-valid-span? (u8-of (list 224 128 175)) 0 3)))
+              (fx+ (check-true "utf8-surrogate" (not (jc/json-utf8-valid-span? (u8-of (list 237 160 128)) 0 3)))
+                (fx+ (check-true "over-10ffff" (not (jc/json-utf8-valid-span? (u8-of (list 244 144 128 128)) 0 4)))
+                  (fx+ (check-true "bad-cont" (not (jc/json-utf8-valid-span? (u8-of (list 195 65)) 0 2)))
+                    (fx+ (check-true "lead-f5" (not (jc/json-utf8-valid-span? (u8-of (list 245 128 128 128)) 0 4)))
+                      (fx+ (check-eq "raw-invalid-str" (val-u8 (u8-of (list 34 192 175 34)) 32 1000 1000 100) -7)
+                        (check-true "bom-detect"
+                          (jc/json-bom? (u8-of (list 239 187 191 49)) 0 4))))))))))))))
+
+;; 4. Number lexical guards (leading `+`, leading zeros, dots, missing exponent, NaN/Infinity).
+(def- test-number-guards () -> i64
+  (fx+ (check-eq "num-zero" (val-str "0") 1)
+    (fx+ (check-eq "num-neg-zero" (val-str "-0") 2)
+      (fx+ (check-eq "num-frac" (val-str "0.5") 3)
+        (fx+ (check-eq "num-full" (val-str "-123.456e+789") 13)
+          (fx+ (check-eq "num-e-cap" (val-str "1E2") 3)
+            (fx+ (check-eq "num-plus" (val-str "+1") -3)
+              (fx+ (check-eq "num-lead-zero" (val-str "01") -8)
+                (fx+ (check-eq "num-lead-zero-neg" (val-str "-01") -8)
+                  (fx+ (check-eq "num-double-zero" (val-str "00") -8)
+                    (fx+ (check-eq "num-trail-dot" (val-str "1.") -8)
+                      (fx+ (check-eq "num-lead-dot" (val-str ".5") -3)
+                        (fx+ (check-eq "num-exp-empty" (val-str "1e") -8)
+                          (fx+ (check-eq "num-exp-sign" (val-str "1e+") -8)
+                            (fx+ (check-eq "num-exp-minus" (val-str "1e-") -8)
+                              (fx+ (check-eq "num-dash" (val-str "-") -8)
+                                (fx+ (check-eq "num-nan" (val-str "NaN") -3)
+                                  (fx+ (check-eq "num-inf" (val-str "Infinity") -3)
+                                    (fx+ (check-eq "num-neg-inf" (val-str "-Infinity") -8)
+                                      (fx+ (check-eq "num-hex" (val-str "0x10") -9)
+                                        (check-eq "num-junk" (val-str "1a") -9)))))))))))))))))))))
+
+;; 5. Literals, empty input, BOM, and trailing tokens.
+(def- test-literals-and-trail () -> i64
+  (fx+ (check-eq "lit-True" (val-str "True") -3)
+    (fx+ (check-eq "lit-TRUE" (val-str "TRUE") -3)
+      (fx+ (check-eq "lit-fals" (val-str "fals") -8)
+        (fx+ (check-eq "lit-nul" (val-str "nul") -8)
+          (fx+ (check-eq "lit-tru" (val-str "tru") -8)
+            (fx+ (check-eq "lit-truex" (val-str "truex") -9)
+              (fx+ (check-eq "lit-nullx" (val-str "nullx") -9)
+                (fx+ (check-eq "lit-false-x" (val-str "[falsex]") -9)
+                  (fx+ (check-eq "empty" (val-str "") -2)
+                    (fx+ (check-eq "ws-only" (val-str "  \t\n ") -2)
+                      (fx+ (check-eq "trail-num" (val-str "1 2") -9)
+                        (fx+ (check-eq "trail-docs" (val-str "[] []") -9)
+                          (fx+ (check-eq "bom-root"
+                            (val-u8 (u8-of (list 239 187 191 49)) 32 1000 1000 100) -8)
+                            (check-true "bom-validp-false"
+                              (not (jc/json-valid? (u8-of (list 239 187 191 49)) 0 4 32 1000 1000 100)))))))))))))))))
+
+;; 6. Structural guards: trailing commas, missing separators, non-string keys, wrong brackets.
+(def- test-structure-guards () -> i64
+  (fx+ (check-eq "trail-comma-arr" (val-str "[1,]") -9)
+    (fx+ (check-eq "lead-comma-arr" (val-str "[,1]") -3)
+      (fx+ (check-eq "trail-comma-obj" (val-str "{\"a\":1,}") -9)
+        (fx+ (check-eq "double-comma" (val-str "{\"a\":1,,\"b\":2}") -9)
+          (fx+ (check-eq "missing-colon" (val-str "{\"a\" 1}") -9)
+            (fx+ (check-eq "missing-comma-arr" (val-str "[1 2]") -9)
+              (fx+ (check-eq "missing-comma-obj" (val-str "{\"a\":1 \"b\":2}") -9)
+                (fx+ (check-eq "nonstring-key" (val-str "{1:2}") -9)
+                  (fx+ (check-eq "true-key" (val-str "{true:1}") -9)
+                    (fx+ (check-eq "wrong-close1" (val-str "[1}") -9)
+                      (fx+ (check-eq "wrong-close2" (val-str "{\"a\":1]") -9)
+                        (fx+ (check-eq "unterminated-arr" (val-str "[1") -2)
+                          (fx+ (check-eq "unterminated-obj" (val-str "{\"a\":1") -2)
+                            (fx+ (check-eq "open-only" (val-str "[") -2)
+                              (check-eq "open-obj-only" (val-str "{") -2))))))))))))))))
+
+;; 7. Caller budgets: depth, values, string length, number length, bad args, dirty stacks, MAX_FIXNUM.
+(def- test-limits () -> i64
+  (let ((nest3 (nest-str 3)))
+    (fx+ (check-eq "depth0-scalar" (val-u8 (str->u8 "1") 0 10 10 10) 1)
+      (fx+ (check-eq "depth0-empty" (val-u8 (str->u8 "[]") 0 10 10 10) -4)
+        (fx+ (check-eq "depth-ok" (val-u8 (str->u8 nest3) 3 100 100 100) 7)
+          (fx+ (check-eq "depth-over" (val-u8 (str->u8 nest3) 2 100 100 100) -4)
+            (fx+ (check-eq "values-ok" (val-u8 (str->u8 "[1,2,3]") 8 4 100 100) 7)
+              (fx+ (check-eq "values-over" (val-u8 (str->u8 "[1,2,3]") 8 3 100 100) -5)
+                (fx+ (check-eq "values-obj" (val-u8 (str->u8 "{\"a\":1}") 8 2 100 100) 7)
+                  (fx+ (check-eq "values-obj-over" (val-u8 (str->u8 "{\"a\":1}") 8 1 100 100) -5)
+                    (fx+ (check-eq " strlen-ok" (val-u8 (str->u8 "\"ab\"") 8 10 2 100) 4)
+                      (fx+ (check-eq "strlen-over" (val-u8 (str->u8 "\"ab\"") 8 10 1 100) -6)
+                        (fx+ (check-eq "strlen-key" (val-u8 (str->u8 "{\"abc\":1}") 8 10 2 100) -6)
+                          (fx+ (check-eq "numlen-ok" (val-u8 (str->u8 "123") 8 10 100 3) 3)
+                            (fx+ (check-eq "numlen-over" (val-u8 (str->u8 "123") 8 10 100 2) -6)
+                              (fx+ (check-eq "bad-depth" (jc/json-stack-len -1) -1)
+                                (fx+ (check-eq "bad-depth-big" (jc/json-stack-len 1025) -1)
+                                  (check-eq "stack-len" (jc/json-stack-len 4) 5))))))))))))))))))
+
+(def- test-bad-args-and-maxfixnum () -> i64
+  (let* ((b (str->u8 "1"))
+         (maxfx 1152921504606846975)
+         ((dirty !i64-vec) (jc/json-validate-into b -1 1 4 10 10 10 (i64-vec-make 6 777)))
+         ((short0 !i64-vec) (jc/json-validate-into b 0 1 4 10 10 10 (i64-vec-make 0 777)))
+         ((short2 !i64-vec) (jc/json-validate-into b 0 1 4 10 10 10 (i64-vec-make 2 777))))
+    (fx+ (check-eq "pos-neg" (jc/json-stack-rc dirty) -1)
+      (fx+ (check-true "dirty-cleared" (all-i64-eq? dirty 1 6 0))
+        (fx+ (check-eq "short0-rc" (jc/json-stack-rc short0) -1)
+          (fx+ (check-eq "short2-rc" (jc/json-stack-rc short2) -1)
+            (fx+ (check-eq "end-rev" (jc/json-validate b 1 0 4 10 10 10) -1)
+              (fx+ (check-eq "end-oob" (jc/json-validate b 0 2 4 10 10 10) -1)
+                (fx+ (check-eq "values-zero" (jc/json-validate b 0 1 4 0 10 10) -1)
+                  (fx+ (check-eq "strlen-neg" (jc/json-validate b 0 1 4 10 -1 10) -1)
+                    (fx+ (check-eq "numlen-zero" (jc/json-validate b 0 1 4 10 10 0) -1)
+                      (fx+ (check-eq "maxfix-values" (jc/json-validate b 0 1 8 maxfx maxfx maxfx) 1)
+                        (check-true "errmsg" (fx> (len (jc/json-err-msg -9)) 10))))))))))))))
+
+;; Validate the checked Result wrapper for one valid and one invalid document.
+(def- test-checked-wrapper () -> i64
+  (let* ((ok (jc/json-validate-checked (str->u8 "[1]") 0 3 8 100 100 100))
+         (bad (jc/json-validate-checked (str->u8 "[") 0 1 8 100 100 100))
+         (msg-ok (fx> (len (jc/json-err-msg 0)) 0))
+         (msg-bad (fx> (len (jc/json-err-msg -99)) 0)))
+    (fx+ (check-true "checked-ok-len" (fx> (len (jc/json-err-msg -1)) 0))
+      (fx+ (check-true "checked-msg-ok" msg-ok)
+        (fx+ (check-true "checked-msg-fallback" msg-bad)
+          (check-true "checked-valid-doc" (fx= (jc/json-validate (str->u8 "[1]") 0 3 8 100 100 100) 3)))))))
+
+;; 8. Canonical emitter: exact sizes, byte-exact escapes, canaries, fail-closed invalid UTF-8.
+(def- emit-into-check ((src u8-vec) (wp i64) (dst !u8-vec)) -> i64
+  (jc/json-emit-str-check (u8-vec-len dst) wp src 0 (u8-vec-len src)))
+
+(def- test-emitter-sizes () -> i64
+  (let ((empty (str->u8 ""))
+        (plain (str->u8 "abc"))
+        (esc (u8-of (list 34 92 1 31 8 9 10 12 13 47 127)))
+        (bad-utf8 (u8-of (list 195 65)))
+        (raw-e (u8-of (list 195 169))))
+    (fx+ (check-eq "size-empty" (jc/json-str-wire-size empty 0 0) 2)
+      (fx+ (check-eq "size-plain" (jc/json-str-wire-size plain 0 3) 5)
+        (fx+ (check-eq "size-esc" (jc/json-str-wire-size esc 0 (u8-vec-len esc)) 30)
+          (fx+ (check-eq "size-raw-e" (jc/json-str-wire-size raw-e 0 2) 4)
+            (fx+ (check-eq "size-bad-utf8" (jc/json-str-wire-size bad-utf8 0 2) -1)
+              (fx+ (check-eq "size-bad-span" (jc/json-str-wire-size plain 0 4) -1)
+                (fx+ (check-eq "check-ok" (emit-into-check plain 5 (u8-vec-make 10 0)) 0)
+                  (fx+ (check-eq "check-small" (emit-into-check plain 5 (u8-vec-make 9 0)) -12)
+                    (check-eq "check-bad" (emit-into-check bad-utf8 0 (u8-vec-make 10 0)) -1)))))))))))
+
+;; Byte-exact emitter output for one escape-heavy source.
+(def- test-emitter-bytes () -> i64
+  (let* ((src (u8-of (list 97 34 92 1 31 8 9 10 12 13 47 127 195 169)))
+         (want (u8-of (list 34 97 92 34 92 92 92 117 48 48 48 49 92 117 48 48 49 102
+                      92 98 92 116 92 110 92 102 92 114 47 127 195 169 34)))
+         (sz (jc/json-str-wire-size src 0 (u8-vec-len src)))
+         ((dst !u8-vec) (jc/json-emit-str-checked (u8-vec-make 40 170) 3 src 0 (u8-vec-len src))))
+    (fx+ (check-eq "esc-heavy-size" sz 33)
+      (fx+ (check-true "canary-pre" (all-byte? dst 0 3 170))
+        (fx+ (check-true "canary-post" (all-byte? dst (fx+ 3 sz) 40 170))
+          (check-true "emitted-bytes-exact" (u8-slice-eq? dst 3 want 0 33)))))))
+
+;; Emitter parity with `jref/quote-str` for valid UTF-8 sources (controls, quotes, DEL, raw non-ASCII).
+(def- check-quote-parity ((src u8-vec)) -> i64
+  (let* ((s (u8->str src))
+         (sz (jc/json-str-wire-size src 0 (u8-vec-len src)))
+         ((dst !u8-vec) (jc/json-emit-str-checked (u8-vec-make (fx+ sz 4) 170) 2 src 0 (u8-vec-len src)))
+         (want (str->u8 (jref/quote-str s))))
+    (if (or (fx< sz 0) (not (fx= sz (len (jref/quote-str s)))) (not (u8-slice-eq? dst 2 want 0 (u8-vec-len want))))
+      (error (cat "FAIL quote-parity: src-len=" (str (len s)) " sz=" (str sz)))
+      0)))
+
+(def- test-emitter-parity () -> i64
+  (fx+ (check-quote-parity (str->u8 ""))
+    (fx+ (check-quote-parity (str->u8 "plain ascii"))
+      (fx+ (check-quote-parity (u8-of (list 113 34 98 92 115 47 120)))
+        (fx+ (check-quote-parity (u8-of (list 97 8 98 9 99 10 100 12 101 13 102)))
+          (check-quote-parity (u8-of (list 104 195 169 240 159 152 128 127))))))))
+
+;; Emitter fails closed: undersized or invalid destinations come back completely untouched.
+(def- test-emitter-canary-fail () -> i64
+  (let* ((src (str->u8 "hello"))
+         (bad (u8-of (list 237 160 128)))
+         ((small !u8-vec) (jc/json-emit-str-checked (u8-vec-make 4 170) 0 src 0 5))
+         ((bad-dst !u8-vec) (jc/json-emit-str-checked (u8-vec-make 20 170) 2 bad 0 3)))
+    (fx+ (check-true "small-untouched" (all-byte? small 0 4 170))
+      (fx+ (check-true "bad-untouched" (all-byte? bad-dst 0 20 170))
+        (check-eq "bad-check" (emit-into-check bad 0 (u8-vec-make 20 0)) -1)))))
+
+;; Emitted strings re-validate exactly, and number-like text stays a string on the wire.
+(def- test-emitter-revalidate () -> i64
+  (let* ((src (str->u8 "a\"b\\c"))
+         (sz (jc/json-str-wire-size src 0 5))
+         ((dst !u8-vec) (jc/json-emit-str-checked (u8-vec-make sz 0) 0 src 0 5))
+         (rc (jc/json-validate dst 0 sz 8 100 100 100))
+         ((numdst !u8-vec) (jc/json-emit-str-checked (u8-vec-make 7 0) 0 (str->u8 "1e999") 0 5)))
+    (fx+ (check-eq "revalidate" rc sz)
+      (fx+ (check-eq "num-as-str" (jc/json-validate numdst 0 7 8 100 100 100) 7)
+        (check-eq "lexical-1e999-valid-wire" (val-str "1e999") 5)))))
+
+;; 9. Parity with `jref/parse`: valid and invalid corpus must agree (conversion-limit docs excluded by design).
+(def- check-parity ((s str)) -> i64
+  (let* ((parsed (jref/parse s))
+        (ok-parse (car parsed)))
+    (if (not (equal (jc/json-valid? (str->u8 s) 0 (len s) 128 100000 1000000 4300) ok-parse))
+      (error (cat "FAIL parity: doc=" s " jref-ok=" (str ok-parse)))
+      0)))
+
+(def- test-parity () -> i64
+  (fx+ (check-parity "null")
+    (fx+ (check-parity "[1,2,3]")
+      (fx+ (check-parity "{\"a\":[1,{\"b\":\"x\"}]}")
+        (fx+ (check-parity "\"hi\"")
+          (fx+ (check-parity "-0.5e10")
+            (fx+ (check-parity "{invalid}")
+              (fx+ (check-parity "[1,]")
+                (fx+ (check-parity "01")
+                  (fx+ (check-parity "\"\\uD800\"")
+                    (fx+ (check-parity "1 2")
+                      (check-parity "\"\\uD83D\\uDE00\""))))))))))))
+
+;; 10. Steady-state stack and destination reuse.
+(def- reuse-loop ((buf &u8-vec) (stk !i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx<= i 0)
+    acc
+    (let* (((s1 !i64-vec) (jc/json-validate-into buf 0 (u8-vec-len buf) 8 100 100 100 stk))
+           (acc1 (fx+ acc (jc/json-stack-rc s1))))
+      (reuse-loop buf s1 (fx- i 1) acc1))))
+
+(def- test-reuse () -> i64
+  (let* ((buf (str->u8 "[1,2,{\"a\":\"b\"}]"))
+        ((stk !i64-vec) (jc/json-stack-new 8)))
+    (fx+ (check-eq "reuse-sum" (reuse-loop buf stk 500 0) 7500)
+      (check-true "reuse-clean" (all-i64-eq?
+        (jc/json-validate-into buf 0 (u8-vec-len buf) 8 100 100 100 (jc/json-stack-new 8)) 1 9 0)))))
+
+;; 11. Flat array of `n` ones: `[1,1,...]` with `n` elements.
+(def- ones-arr ((n i64)) -> str
+  (cat "[" (rep-str "1," (fx- n 1)) "1]"))
+
+;; 9x9 digit grid: 9 inner arrays of 9 ones each inside one outer array.
+(def- grid9x9 () -> str
+  (let ((inner (cat "[" (rep-str "1," 8) "1]")))
+    (cat "[" (rep-str (cat inner ",") 8) inner "]")))
+
+;; 500-element one-hot vector: 249 zeros, a single `1`, then 250 zeros.
+(def- onehot500 () -> str
+  (cat "[" (rep-str "0," 249) "1" (rep-str ",0" 250) "]"))
+
+;; 11. Step-budget regression: large flat arrays must never hit the internal step cap.
+(def- test-h1-budget () -> i64
+  (let* ((a8 (ones-arr 8))
+         (a200 (ones-arr 200))
+         (a1000 (ones-arr 1000))
+         (g (grid9x9))
+         (oh (onehot500)))
+    (fx+ (check-eq "h1-ones8" (val-str a8) (len a8))
+      (fx+ (check-eq "h1-ones8-len" (len a8) 17)
+        (fx+ (check-eq "h1-ones200" (val-str a200) (len a200))
+          (fx+ (check-eq "h1-ones1000" (val-str a1000) (len a1000))
+            (fx+ (check-eq "h1-grid9x9" (val-str g) (len g))
+              (check-eq "h1-onehot500" (val-str oh) (len oh)))))))))
+
+;; 12. True constant-stack scale checks: 1,000 numbers and 500 escaped newlines.
+(def- test-h2-scale () -> i64
+  (let* ((a1000 (ones-arr 1000))
+         (esc (cat "\"" (rep-str "\\n" 500) "\"")))
+    (fx+ (check-eq "h2-arr1000" (val-str a1000) (len a1000))
+      (check-eq "h2-esc500" (val-str esc) (len esc)))))
+
+;; 13. Non-zero `pos` and inner `end` slices are honored exactly.
+(def- test-slices () -> i64
+  (let* ((b (str->u8 "xx[1,2]yy"))
+         (b2 (str->u8 "  [1,2]  "))
+         (b3 (str->u8 "[1,2]"))
+         (b4 (str->u8 "aaa{\"a\":1}zzz")))
+    (fx+ (check-eq "slice-inner" (jc/json-validate b 2 7 32 1000 1000 100) 7)
+      (fx+ (check-eq "slice-trunc" (jc/json-validate b 2 6 32 1000 1000 100) -2)
+        (fx+ (check-eq "slice-ws" (jc/json-validate b2 2 7 32 1000 1000 100) 7)
+          (fx+ (check-eq "slice-exact" (jc/json-validate b3 0 5 32 1000 1000 100) 5)
+            (fx+ (check-eq "slice-obj" (jc/json-validate b4 3 10 32 1000 1000 100) 10)
+              (check-true "slice-validp" (jc/json-valid? b 2 7 32 1000 1000 100)))))))))
+
+;; 14. Emitter honors a non-zero source offset (`sp`) and window (`slen`).
+(def- test-emitter-offset () -> i64
+  (let* ((src (str->u8 "XXabcYY"))
+         (sz (jc/json-str-wire-size src 2 3))
+         ((dst !u8-vec) (jc/json-emit-str-checked (u8-vec-make 10 170) 2 src 2 3))
+         (want (str->u8 "\"abc\""))
+         (bad-src (u8-of (list 65 195 65 66)))
+         (bad-sz (jc/json-str-wire-size bad-src 1 2))
+         ((bad-dst !u8-vec) (jc/json-emit-str-checked (u8-vec-make 10 170) 0 bad-src 1 2)))
+    (fx+ (check-eq "emit-off-size" sz 5)
+      (fx+ (check-true "emit-off-bytes" (u8-slice-eq? dst 2 want 0 5))
+        (fx+ (check-true "emit-off-canary" (all-byte? dst 0 2 170))
+          (fx+ (check-eq "emit-off-badsize" bad-sz -1)
+            (check-true "emit-off-bad-untouched" (all-byte? bad-dst 0 10 170))))))))
+
+;; 15. Literal edges (`nul`/`tru`/`fals` plus one junk byte) and invalid hex digits.
+(def- test-literal-hex () -> i64
+  (fx+ (check-eq "nulZ" (val-str "nulZ") -8)
+    (fx+ (check-eq "nullZ" (val-str "nullZ") -9)
+      (fx+ (check-eq "truZ" (val-str "truZ") -8)
+        (fx+ (check-eq "trueZ" (val-str "trueZ") -9)
+          (fx+ (check-eq "falsZ" (val-str "falsZ") -8)
+            (fx+ (check-eq "falseZ" (val-str "falseZ") -9)
+              (fx+ (check-eq "hex-g" (val-str "\"\\u00g0\"") -7)
+                (fx+ (check-eq "hex-G" (val-str "\"\\u00G0\"") -7)
+                  (fx+ (check-eq "hex-slash" (val-str "\"\\u00/0\"") -7)
+                    (fx+ (check-eq "hex-colon" (val-str "\"\\u00:0\"") -7)
+                      (fx+ (check-eq "hex-g0" (val-str "\"\\ug000\"") -7)
+                        (check-eq "hex-0g" (val-str "\"\\u000g\"") -7)))))))))))))
+
+;; 16. Vertical tab, form feed and block comments after a value return structural `-9`.
+(def- test-vt-comment-after () -> i64
+  (let* ((vt (u8-of (list 91 49 11 93)))
+         (ff (u8-of (list 91 49 12 93)))
+         (root-vt (u8-of (list 49 11)))
+         (root-ff (u8-of (list 49 12))))
+    (fx+ (check-eq "vt-after-arr" (val-u8 vt 32 1000 1000 100) -9)
+      (fx+ (check-eq "ff-after-arr" (val-u8 ff 32 1000 1000 100) -9)
+        (fx+ (check-eq "vt-after-root" (val-u8 root-vt 32 1000 1000 100) -9)
+          (check-eq "ff-after-root" (val-u8 root-ff 32 1000 1000 100) -9))))))
+
+;; 17. Stack must be at least `max-depth+1` slots; one short is a bad-args failure.
+(def- test-stack-short () -> i64
+  (let* ((b (str->u8 "[1]"))
+         ((exact !i64-vec) (jc/json-validate-into b 0 3 4 100 100 100 (i64-vec-make 5 0)))
+         ((short !i64-vec) (jc/json-validate-into b 0 3 4 100 100 100 (i64-vec-make 4 0)))
+         ((short0 !i64-vec) (jc/json-validate-into b 0 3 4 100 100 100 (i64-vec-make 0 0))))
+    (fx+ (check-eq "stack-exact" (jc/json-stack-rc exact) 3)
+      (fx+ (check-eq "stack-short1" (jc/json-stack-rc short) -1)
+        (check-eq "stack-short0" (jc/json-stack-rc short0) -1)))))
+
+;; 18. Depth 1024 exact boundary: 1024 nested arrays pass, 1025 fail with `-4`.
+(def- test-depth-1024 () -> i64
+  (let* ((n1024 (nest-str 1024))
+         (n1025 (nest-str 1025)))
+    (fx+ (check-eq "depth1024-ok" (val-u8 (str->u8 n1024) 1024 10000 100 100) (len n1024))
+      (fx+ (check-eq "depth1025-over" (val-u8 (str->u8 n1025) 1024 10000 100 100) -4)
+        (check-eq "stacklen-1024" (jc/json-stack-len 1024) 1025)))))
+
+;; 19. Empty containers count as values (root counts, key strings do not).
+(def- test-empty-count () -> i64
+  (fx+ (check-eq "empty-arr-ok" (val-u8 (str->u8 "[[]]") 8 2 100 100) 4)
+    (fx+ (check-eq "empty-arr-over" (val-u8 (str->u8 "[[]]") 8 1 100 100) -5)
+      (fx+ (check-eq "empty-obj-ok" (val-u8 (str->u8 "[{}]") 8 2 100 100) 4)
+        (fx+ (check-eq "empty-mix-ok" (val-u8 (str->u8 "[[],{}]") 8 3 100 100) 7)
+          (fx+ (check-eq "empty-top-ok" (val-u8 (str->u8 "[]") 8 1 100 100) 2)
+            (check-eq "empty-key-ok" (val-u8 (str->u8 "{\"a\":[]}") 8 2 100 100) 8)))))))
+
+;; 20. `json-validate-checked` returns `Ok` on valid input and `Err` on invalid input.
+(def- test-checked-result () -> i64
+  (let* ((ok (jc/json-validate-checked (str->u8 "[1]") 0 3 8 100 100 100))
+         (bad (jc/json-validate-checked (str->u8 "[") 0 1 8 100 100 100))
+         (ok-len (if (res/ok-p ok) (res/ok-val ok) -1))
+         (bad-len (if (res/err-p bad) (len (res/err-err bad)) -1)))
+    (fx+ (check-true "checked-is-ok" (res/ok-p ok))
+      (fx+ (check-eq "checked-ok-val" ok-len 3)
+        (fx+ (check-true "checked-is-err" (res/err-p bad))
+          (check-true "checked-err-nonempty" (fx> bad-len 0)))))))
+
+;; 21. A `777`-prefilled stack is fully zeroed on both success and error exits.
+(def- test-stack-777 () -> i64
+  (let* ((ok-buf (str->u8 "[1,2,{\"a\":[3]}]"))
+         (err-buf (str->u8 "[1,"))
+         ((ok-stk !i64-vec) (jc/json-validate-into ok-buf 0 (len "[1,2,{\"a\":[3]}]") 8 100 100 100 (i64-vec-make 9 777)))
+         ((err-stk !i64-vec) (jc/json-validate-into err-buf 0 (len "[1,") 8 100 100 100 (i64-vec-make 9 777)))
+         ((scr !i64-vec) (jc/json-validate-into ok-buf 0 (len "[1,2,{\"a\":[3]}]") 8 100 100 100 (jc/json-stack-new 8))))
+    (fx+ (check-eq "s777-ok-rc" (jc/json-stack-rc ok-stk) (len "[1,2,{\"a\":[3]}]"))
+      (fx+ (check-true "s777-ok-clean" (all-i64-eq? ok-stk 1 9 0))
+        (fx+ (check-true "s777-err-negative" (fx< (jc/json-stack-rc err-stk) 0))
+          (fx+ (check-true "s777-err-clean" (all-i64-eq? err-stk 1 9 0))
+            (check-true "s777-scr-clean" (all-i64-eq? scr 1 9 0))))))))
+
+;; 22. Empty containers count as values: `[[],[]]` needs 3 values, so `max-values = 2` fails with `-5`.
+(def- test-fault-empty-count () -> i64
+  (check-eq "empty-count-over" (val-u8 (str->u8 "[[],[]]") 8 2 100 100) -5))
+
+;; 23. Scalar value counting: two identical scalars in one array need 3 values, so `max-values = 2` fails with `-5`.
+(def- test-fault-scalar-count () -> i64
+  (fx+ (check-eq "empty-str-count" (val-u8 (str->u8 "[\"\",\"\"]") 8 2 100 100) -5)
+    (fx+ (check-eq "true-count" (val-u8 (str->u8 "[true,true]") 8 2 100 100) -5)
+      (fx+ (check-eq "false-count" (val-u8 (str->u8 "[false,false]") 8 2 100 100) -5)
+        (check-eq "null-count" (val-u8 (str->u8 "[null,null]") 8 2 100 100) -5)))))
+
+;; 24. Writer offset: a source window starting at `sp` must size and emit only that window.
+(def- test-fault-writer-offset () -> i64
+  (let* ((src (str->u8 "\n\nabc"))
+         (sz (jc/json-str-wire-size src 2 3))
+         ((dst !u8-vec) (jc/json-emit-str-checked (u8-vec-make 10 170) 2 src 2 3))
+         (want (str->u8 "\"abc\"")))
+    (fx+ (check-eq "offset-size" sz 5)
+      (fx+ (check-true "offset-bytes" (u8-slice-eq? dst 2 want 0 5))
+        (fx+ (check-true "offset-canary-pre" (all-byte? dst 0 2 170))
+          (check-true "offset-canary-post" (all-byte? dst 7 10 170)))))))
+
+;; 25. An error inside an object clears every stack frame slot, including slot 1.
+(def- test-fault-stack-obj () -> i64
+  (let* ((b (str->u8 "{\"a\":"))
+         ((stk !i64-vec) (jc/json-validate-into b 0 5 8 100 100 100 (i64-vec-make 9 777))))
+    (fx+ (check-eq "obj-err-rc" (jc/json-stack-rc stk) -2)
+      (check-true "obj-err-clean" (all-i64-eq? stk 1 9 0)))))
+
+;; 26. A bad hex digit in any of the four `\u` positions fails with `-7`.
+(def- test-fault-hex-positions () -> i64
+  (fx+ (check-eq "hex-pos4" (val-str "\"\\u004g\"") -7)
+    (fx+ (check-eq "hex-pos1" (val-str "\"\\ug041\"") -7)
+      (fx+ (check-eq "hex-pos2" (val-str "\"\\u0g41\"") -7)
+        (check-eq "hex-pos3" (val-str "\"\\u00g1\"") -7)))))
+
+;; 27. Short escapes for `b`, `f`, `r`, `t` are valid; `v` and a bare `X` after a high surrogate fail with `-7`.
+(def- test-fault-escapes () -> i64
+  (fx+ (check-eq "esc-b" (val-str "\"\\b\"") 4)
+    (fx+ (check-eq "esc-f" (val-str "\"\\f\"") 4)
+      (fx+ (check-eq "esc-r" (val-str "\"\\r\"") 4)
+        (fx+ (check-eq "esc-t" (val-str "\"\\t\"") 4)
+          (fx+ (check-eq "esc-v-bad" (val-str "\"\\v\"") -7)
+            (check-eq "high-x-bad" (val-str "\"\\ud83dXude00\"") -7)))))))
+
+;; 28. The byte right after a short escape is scanned exactly: a closing quote succeeds, a NUL byte fails with `-7`.
+(def- test-fault-short-escape-step () -> i64
+  (let* ((nul-doc (u8-of (list 34 92 110 0 34))))
+    (fx+ (check-eq "short-esc-end" (val-str "\"\\n\"") 4)
+      (check-eq "short-esc-nul" (val-u8 nul-doc 32 1000 1000 100) -7))))
+
+;; 29. A raw `0x80` byte in a string, the top of the low-surrogate range, and EOF after a comma or open bracket.
+(def- test-fault-raw-surrogate-eof () -> i64
+  (let* ((raw80 (u8-of (list 34 128 34))))
+    (fx+ (check-eq "raw-80" (val-u8 raw80 32 1000 1000 100) -7)
+      (fx+ (check-eq "low-top-ok" (val-str "\"\\ud83d\\udfff\"") 14)
+        (fx+ (check-eq "low-top-bad" (val-str "\"\\ud83d\\ue000\"") -7)
+          (fx+ (check-eq "eof-comma" (val-str "[1,") -2)
+            (check-eq "eof-open" (val-str "[") -2)))))))
+
+;; 30. Unchecked hex digits in positions two and three still fail with `-7`.
+(def- test-fault-hex-unchecked () -> i64
+  (fx+ (check-eq "hex-2nd-g" (val-str "\"\\u1g41\"") -7)
+    (check-eq "hex-3rd-g" (val-str "\"\\u01g1\"") -7)))
+
+;; 31. A backslash plus `X` after a high surrogate is not a low surrogate and fails with `-7`.
+(def- test-fault-surrogate-u-check () -> i64
+  (check-eq "high-backslash-x"
+    (val-u8 (u8-of (list 34 92 117 100 56 51 100 92 88 100 101 48 48 34)) 32 1000 1000 100)
+    -7))
+
+;; 32. EOF after a comma in an object fails with `-2`.
+(def- test-fault-obj-comma-eof () -> i64
+  (check-eq "obj-comma-eof" (val-str "{\"a\":1,") -2))
+
+;; 33. A slice ending right after an opening bracket fails with `-2`.
+(def- test-fault-open-end () -> i64
+  (check-eq "open-end" (jc/json-validate (str->u8 "[]") 0 1 32 1000 1000 100) -2))
+
+;; 34. Entry clearing reaches slot one for scalar and open-bracket inputs.
+(def- test-fault-clear-slot1 () -> i64
+  (let* ((one (str->u8 "1"))
+         (open (str->u8 "{"))
+         ((one-stk !i64-vec) (jc/json-validate-into one 0 1 4 100 100 100 (i64-vec-make 5 777)))
+         ((open-stk !i64-vec) (jc/json-validate-into open 0 1 4 100 100 100 (i64-vec-make 5 777))))
+    (fx+ (check-eq "clear-one-rc" (jc/json-stack-rc one-stk) 1)
+      (fx+ (check-eq "clear-one-slot1" (i64-vec-ref one-stk 1) 0)
+        (fx+ (check-eq "clear-open-rc" (jc/json-stack-rc open-stk) -2)
+          (check-eq "clear-open-slot1" (i64-vec-ref open-stk 1) 0))))))
+
+;; 35. Truncated literals, a tight string budget, and an unterminated key.
+(def- test-fault-optional-edges () -> i64
+  (fx+ (check-eq "true-trunc" (jc/json-validate (str->u8 "true") 0 3 32 1000 1000 100) -8)
+    (fx+ (check-eq "false-trunc" (jc/json-validate (str->u8 "false") 0 4 32 1000 1000 100) -8)
+      (fx+ (check-eq "strlen-obj-key" (val-u8 (str->u8 "{\"a\":1,\"bb\":1}") 8 100 1 100) -6)
+        (check-eq "unterminated-key" (val-str "{\"a\":1,\"") -7)))))
+
+;; Run the full conformance suite.
+(def main () -> str
+  (let ((fails (fx+ (test-basics-valid)
+                  (fx+ (test-whitespace-rejects)
+                    (fx+ (test-string-guards)
+                      (fx+ (test-surrogates)
+                        (fx+ (test-utf8-spans)
+                          (fx+ (test-number-guards)
+                            (fx+ (test-literals-and-trail)
+                              (fx+ (test-structure-guards)
+                                (fx+ (test-limits)
+                                  (fx+ (test-bad-args-and-maxfixnum)
+                                    (fx+ (test-checked-wrapper)
+                                      (fx+ (test-emitter-sizes)
+                                        (fx+ (test-emitter-bytes)
+                                          (fx+ (test-emitter-parity)
+                                            (fx+ (test-emitter-canary-fail)
+                                              (fx+ (test-emitter-revalidate)
+                                                (fx+ (test-parity)
+                                                  (fx+ (test-reuse)
+                                                    (fx+ (test-h1-budget)
+                                                      (fx+ (test-h2-scale)
+                                                        (fx+ (test-slices)
+                                                          (fx+ (test-emitter-offset)
+                                                            (fx+ (test-literal-hex)
+                                                              (fx+ (test-vt-comment-after)
+                                                                (fx+ (test-stack-short)
+                                                                  (fx+ (test-depth-1024)
+                                                                    (fx+ (test-empty-count)
+                                                                      (fx+ (test-checked-result)
+                                                                        (fx+ (test-stack-777)
+                                                                  (fx+ (test-fault-empty-count)
+                                                                    (fx+ (test-fault-scalar-count)
+                                                                      (fx+ (test-fault-writer-offset)
+                                                                        (fx+ (test-fault-stack-obj)
+                                                                          (fx+ (test-fault-hex-positions)
+                                                                            (fx+ (test-fault-escapes)
+                                                                              (fx+ (test-fault-short-escape-step)
+                                                                                (fx+ (test-fault-raw-surrogate-eof)
+                                                                                  (fx+ (test-fault-hex-unchecked)
+                                                                                    (fx+ (test-fault-surrogate-u-check)
+                                                                                      (fx+ (test-fault-obj-comma-eof)
+                                                                                        (fx+ (test-fault-open-end)
+                                                                                          (fx+ (test-fault-clear-slot1)
+                                                                                            (test-fault-optional-edges)))))))))))))))))))))))))))))))))))))))))))))
+    (if (fx= fails 0)
+      "JSON_CHECKED_OK ALL_TESTS_PASSED"
+      (error (cat "json_checked_test failed: " (str fails) " failures")))))
