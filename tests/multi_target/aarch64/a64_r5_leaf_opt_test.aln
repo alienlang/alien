@@ -151,8 +151,11 @@
                "(((lbl \"f\") (cmp-r 0 1) (cset 9 \"hi\") (cbz 9 \".L1\") (mov-rr 5 16) (mov-rr 16 5) (mov-rr 10 2) (mov-rr 0 10) (movz 16 0 0) (stp-off 16 16 29 -14) (movz 16 0 0) (subs-r 1 16 0) (movz 16 1 0) (lbl \".L1\") (ret)))"))
          (p2 (comp-call comp "xa-be-a64-peep-post"
                "(((lbl \"f\") (cmp-r 0 1) (cset 9 \"hi\") (cbz 9 \".L1\") (lbl \".L1\") (mov-rr 0 9) (ret)))"))
-         ;; Multi-csel & cset+csel -> csinc via xa-be-a64-pp-try-cset-gap
+         ;; Multi-csel & cset+csel -> csinc via xa-be-a64-pp-try-cset-gap. The cset goes when its register is dead at the
+         ;; return (x9) and stays when it is callee-saved (x23), because an earlier pass may have dropped the reload.
          (s1 (comp-call comp "xa-be-a64-pp-try-cset-gap"
+               "((cset 9 \"cs\") ((cmp-i 9 0) (csel 24 0 2 \"ne\") (csel 25 2 0 \"ne\") (ret)) () () ((\".L0\" . t)) nil t nil)"))
+         (s3 (comp-call comp "xa-be-a64-pp-try-cset-gap"
                "((cset 23 \"cs\") ((cmp-i 23 0) (csel 24 0 2 \"ne\") (csel 25 2 0 \"ne\") (ret)) () () ((\".L0\" . t)) nil t nil)"))
          (s2 (comp-call comp "xa-be-a64-pp-try-cset-gap"
                "((cset 0 \"eq\") ((csel 0 0 1 \"eq\") (ret)) () () ((\".L0\" . t)) nil t nil)")))
@@ -181,6 +184,8 @@
     (must (s/contains p2 "(cset 9 \"hi\")") (cat "peep-post live cset negative failed: " p2))
     (must (and (s/contains s1 "(csel 24 0 2 \"cs\")") (s/contains s1 "(csel 25 2 0 \"cs\")") (not (s/contains s1 "(cset")))
       (cat "pp-try-cset-gap multi-csel failed: " s1))
+    (must (and (s/contains s3 "(cset 23 \"cs\")") (s/contains s3 "(csel 24 0 2 \"cs\")") (s/contains s3 "(csel 25 2 0 \"cs\")"))
+      (cat "pp-try-cset-gap callee-saved cset negative failed: " s3))
     (must (s/contains s2 "(csinc 0 1 31 \"ne\")") (cat "pp-try-cset-gap cset+csel -> csinc failed: " s2))
     (print "[PASS] Part 1B: MIR pins (unaligned 4x, gap-1 aliasing, fp-only, rel32-lbl, q-pair, cset/mov/mov0)")))
 

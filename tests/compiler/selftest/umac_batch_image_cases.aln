@@ -164,8 +164,49 @@
     (umbi-check (not (null host)) "nth past the end left the host walker")
     (umbi-check (equal host (nth 0 (cdr sb))) "nth past the end differs between the host walker and the sandbox")))
 
+;; `(def umbi-big-<n> () (list <call> ... <call>))` with `calls` calls of a macro that builds a 4 MiB string by doubling 8 bytes
+;; 19 times, which costs 8 MiB of accounted allocation, prepended to `acc` for each `n` down to 1.
+(def- umbi-big-forms (n calls acc)
+  (if (<= n 0)
+    acc
+    (umbi-big-forms (- n 1) calls
+      (cons (list 'def (sym (cat "umbi-big-" (str n))) nil (cons 'list (umbi-repeat calls '(umbi-big 1) nil))) acc))))
+
+;; `n` copies of `x` onto `acc`.
+(def- umbi-repeat (n x acc) (if (<= n 0) acc (umbi-repeat (- n 1) x (cons x acc))))
+
+;; A program of `bigs` forms with `calls` big macro calls each, and `small` forms `(def g<i> () (umbi-id <i>))`.
+(def- umbi-mem-forms (bigs calls small)
+  (append
+    '((def umbi-dbl (s n) (if (fx<= n 0) s (umbi-dbl (bytes-concat (list s s)) (fx- n 1))))
+      (defmacro umbi-big (k) (list '+ k (len (umbi-dbl "12345678" 19))))
+      (defmacro umbi-id (x) x))
+    (umbi-big-forms bigs calls (umbi-small-forms small nil))))
+
+;; `n` forms with one macro call that allocates almost nothing.
+(def- umbi-small-forms (n acc)
+  (if (<= n 0) acc (umbi-small-forms (- n 1) (cons (list 'def (sym (cat "umbi-g" (str n))) nil (list 'umbi-id n)) acc))))
+
+;; True when the in-process compiler refuses `forms` with the sandbox's memory error.
+(def- umbi-oom-p (forms) (!jit !try)
+  (let ((r (umbi-wave forms)))
+    (and (null (car r)) (stringp (cdr r)) (>= (string-find (cdr r) "Sandbox memory limit exceeded" 0) 0))))
+
+;; One form may allocate the sandbox's 64 MiB, on the direct host path too, and small forms beside it add nothing to that.
+;; A whole wave may allocate 256 MiB there, whatever its number of forms; past that it runs in the sandbox, whose batches
+;; expand it all the same.
+(def- umbi-mem-caps () (!jit !try)
+  (umbi-check (umbi-oom-p (umbi-mem-forms 1 12 10)) "a form of 96 MiB beside 10 small forms was not refused")
+  (umbi-check (umbi-oom-p (umbi-mem-forms 1 12 2048)) "a form of 96 MiB beside 2048 small forms was not refused")
+  (umbi-check (null (umbi-host (umbi-mem-forms 1 12 2048))) "a form of 96 MiB stayed on the host path")
+  (umbi-check (not (null (umbi-host (umbi-mem-forms 3 6 10)))) "a wave of 144 MiB in forms of 48 MiB left the host path")
+  (umbi-check (null (umbi-host (umbi-mem-forms 6 6 2048))) "a wave of 288 MiB in 2054 forms stayed on the host path")
+  (let ((r (umbi-wave (umbi-mem-forms 6 6 10))))
+    (umbi-check (car r) (cat "a wave of 288 MiB failed in the sandbox: " (str (cdr r))))))
+
 ;; Exercise two and three batches, exact bytes, hygiene, warm fuel/OOM enforcement, descriptor authentication,
-;; in-process waves and host `nth` parity.
+;; in-process waves, host `nth` parity and the memory caps of the host path.
 (def umac-batch-image-selftest () (!jit !io !fs !try)
-  (let ((_a (umbi-case 520)) (_b (umbi-case 1100)) (_c (umbi-limits)) (_d (umbi-isolation)) (_e (umbi-in-process)) (_f (umbi-nth-end)))
-    (print "[PASS] macro image reuse: 520/1100 defs, exact ELFs, hygiene, fuel, memory, isolation, in-process waves and host nth") 0))
+  (let ((_a (umbi-case 520)) (_b (umbi-case 1100)) (_c (umbi-limits)) (_d (umbi-isolation)) (_e (umbi-in-process)) (_f (umbi-nth-end))
+        (_g (umbi-mem-caps)))
+    (print "[PASS] macro image reuse: 520/1100 defs, exact ELFs, hygiene, fuel, memory, isolation, in-process waves, host nth and host memory caps") 0))

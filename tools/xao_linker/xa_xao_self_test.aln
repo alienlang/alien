@@ -1928,6 +1928,20 @@
        "l51-warm self-test: XIF1 synthesis declined valid module names")
       (t nil))))
 
+;; ELF64 image blocks: empty parts vanish, order and bytes stay, no block of several parts passes 32 MiB, and a part that
+;; is a block of its own is not copied, so a part past the string limit behind an empty one can't fail in `bytes-concat`.
+(def xal-st-image-blocks () -> (? str)
+  (let* ((a (xal-zeros 17825792)) (b (cat "b" (xal-zeros 17825792)))
+         (js (xal-join-blocks (list "" a "" b "c" "") nil 0 nil))
+         (one (xal-join-blocks (list "" "" a) nil 0 nil)))
+    (cond
+      ((not (and (fx= (xal-list-len js) 2) (eq (car js) a) (equal (nth 1 js) (cat b "c"))))
+       "image blocks self-test: parts were joined wrongly")
+      ((not (and (fx= (xal-list-len one) 1) (eq (car one) a))) "image blocks self-test: one part behind empty parts was copied")
+      ((not (and (equal (xal-join-blocks nil nil 0 nil) (list "")) (equal (xal-join-blocks (list "" "") nil 0 nil) (list ""))))
+       "image blocks self-test: an empty image must be one empty block")
+      (t nil))))
+
 ;; Open descriptors of this process.
 (def- xal-st-fd-count () -> i64 (!fs-ro !try)
   (let ((r (xa-try (lambda () (sys-readdir "/proc/self/fd"))))) (if (eq (at r 0) 'ok) (xal-list-len (at r 1)) -1)))
