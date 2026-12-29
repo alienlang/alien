@@ -56,9 +56,7 @@ public final class AlienDBSerialExecutor: SerialExecutor, @unchecked Sendable {
             }
             #endif
             while let batch = nextBatch() {
-                for item in batch {
-                    runItem(item)
-                }
+                batch.forEach { runItem($0) }
             }
         }
 
