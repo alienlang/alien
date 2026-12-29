@@ -323,36 +323,40 @@
   (if (null rows) nil
     (cons (mutant-link-spec root dir group (car (car rows))) (mutant-link-specs root dir group (cdr rows)))))
 
-;; Link the real teardown C from `header` with the pthread driver. `flags` pick the optimizer and sanitizer, and TSan
-;; needs the driver's atomics built for it. The header object exports its inline functions, for the driver to call.
-(def- build-teardown ((root str) (dir str) (cc str) (flags (list str)) (atomics str) (header str)) -> bool (!io !exec)
+;; Link the real teardown C from `header` with the pthread driver. `flags` pick the optimizer and sanitizer, and `leaves`
+;; names the core leaf and the driver's atomics. TSan needs both built for it, because the core leaf holds the gate
+;; wait whose acquire orders a finished callback before the free. The header object exports its inline functions.
+(def- build-teardown ((root str) (dir str) (cc str) (flags (list str)) (leaves (list str)) (header str)) -> bool (!io !exec)
   (let* ((audio (sh/path-join root "ext/audio_rt"))
          (cmd (append (c-cmd cc flags)
                       (list "-g" "-Dcalloc=auv3_busy_calloc" "-Dfree=auv3_busy_free" "-Dposix_memalign=auv3_busy_memalign"
                             "-I" dir "-I" audio "-I" (sh/path-join audio "apple")))))
     (and (ok (append cmd (list "-Dstatic=" "-Dinline=" "-x" "c" "-c" header "-o" (sh/path-join dir "teardown_life.o"))))
          (ok (append cmd (list (sh/path-join audio "apple/adsp_auv3_render_c.c") (sh/path-join audio "native/adsp_gate.c"))
-                     (in-dir dir (list "teardown_life.o" "teardown.o" "teardown_main.o" "transfer.o" "machine.o" "native.o" "core.o" atomics))
+                     (in-dir dir (append (list "teardown_life.o" "teardown.o" "teardown_main.o" "transfer.o" "machine.o" "native.o") leaves))
                      (list "-pthread" "-lm" "-o" (sh/path-join dir "teardown")))))))
 
-;; Run the teardown cases. An empty `want` asks for a clean pass. Otherwise the run must fail and say `want`.
+;; Run the teardown cases. An empty `want` asks for a clean pass. Otherwise the run must fail and say `want`, and a
+;; timeout (124) never counts, even if the expected text appeared before the hang.
 (def- run-teardown ((dir str) (tag str) (env (list str)) (want str)) -> bool (!io !exec)
   (let* ((r (sh/exec-timeout 60 nil (append (list "env" "-u" "ASAN_OPTIONS" "-u" "TSAN_OPTIONS" "-u" "AUV3_BUSY_UNCHECKED")
                                             env (list (sh/path-join dir "teardown"))) ""))
          (out (cat (at r 1) (at r 2))))
     (if (if (equal want "") (and (fx= (at r 0) 0) (equal out "AUv3 teardown ok\n"))
-          (and (not (fx= (at r 0) 0)) (s/contains out want)))
+          (and (not (fx= (at r 0) 0)) (not (fx= (at r 0) 124)) (s/contains out want)))
       (progn (print (cat "[OK] AUv3 teardown " tag (if (equal want "") "" (cat ": " want)))) t)
       (bad (cat "[FAIL] AUv3 teardown " tag " returned " (str (at r 0)) "\n" out)))))
 
 ;; The unsafe ways to destroy an adapter: name, production text, replacement, the case that must fail, and what
-;; AddressSanitizer reports with the block checks off, or "" when it has nothing to report.
+;; AddressSanitizer reports with the block checks off, or "" when no instrumented code has to touch the fault. The
+;; retired list is walked only by the uninstrumented Alien-S leaf and gate step, so a stale link leaves ASan silent
+;; while the driver drains a freed context forever. A wrong return value is plain behavior too.
 (def- teardown-mutations () -> (list (vec str))
   (list (vec "busy context freed" "if (adsp_gate_close_and_wait(&ctx->gate, 0u) == 1) {" "if (ctx) {" "busy destroy step 2" "heap-use-after-free")
         (vec "idle context leaks" "adsp_auv3_ctx_release(ctx);\n      free(ctx);\n    } else" "free(ctx);\n    } else" "late return step 5" "leaked in")
         (vec "busy context forgotten" "if (busy) ad->retired_list = busy;" "(void)busy;" "busy destroy step 2" "heap-use-after-free")
         (vec "slab freed twice" "  adsp_s_auv3_ctx_clear((uint8_t *)ctx, sizeof(*ctx));\n" "" "busy destroy between idle contexts step 2" "double-free")
-        (vec "stale retired link" "      ctx->retired_next = busy;\n" "" "busy destroy between idle contexts step 2" "heap-use-after-free")
+        (vec "stale retired link" "      ctx->retired_next = busy;\n" "" "busy destroy between idle contexts step 2" "")
         (vec "timed-out wait frees" "ad->quiesce_timeout_ns) == 1)" "ad->quiesce_timeout_ns) >= 0)" "late return step 2" "heap-use-after-free")
         (vec "busy adapter freed" "  if (ad->retired_list) return 1;\n" "" "busy release step 2" "heap-use-after-free")
         (vec "idle adapter leaks" "  free(ad);\n" "" "idle release step 2" "leaked in")
@@ -363,17 +367,26 @@
   (vec "unordered gate look" "adsp_gate_close_and_wait(&ctx->gate, 0u) == 1" "!(__atomic_load_n(&ctx->gate.word, __ATOMIC_RELAXED) & ADSP_GATE_B)"))
 
 ;; Build with one fault in a header copy and require `want` from the run.
-(def- kill-teardown ((root str) (dir str) (cc str) (flags (list str)) (atomics str) (env (list str)) (tag str) (fault (vec str)) (want str)) -> bool (!io !fs !fs-ro !exec)
+(def- kill-teardown ((root str) (dir str) (cc str) (flags (list str)) (leaves (list str)) (env (list str)) (tag str) (fault (vec str)) (want str)) -> bool (!io !fs !fs-ro !exec)
   (let ((path (sh/path-join dir "auv3_mutant.h")))
     (if-some (changed (plant-once (read-file (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h")) (at fault 1) (at fault 2)))
       (progn (write-file path changed)
-             (and (build-teardown root dir cc flags atomics path) (run-teardown dir (cat tag "mutant " (at fault 0)) env want)))
+             (and (build-teardown root dir cc flags leaves path) (run-teardown dir (cat tag "mutant " (at fault 0)) env want)))
       (bad (cat "[FAIL] AUv3 teardown mutant anchor " (at fault 0))))))
 
+;; Kill one fault in the AddressSanitizer build. A fault ASan can see runs with the block checks off, so the faulty
+;; access itself must report. The rest keep those checks on and must fail the same step they fail at -O2, which
+;; catches the stale retired link before anything follows it instead of masking or skipping the fault.
+(def- kill-asan-teardown ((root str) (dir str) (cc str) (flags (list str)) (leaves (list str)) (env (list str)) (m (vec str)))
+    -> bool (!io !fs !fs-ro !exec)
+  (if (equal (at m 4) "")
+    (kill-teardown root dir cc flags leaves nil "asan_ubsan " m (cat "AUv3 teardown mismatch at case " (at m 3)))
+    (kill-teardown root dir cc flags leaves env "asan_ubsan " m (at m 4))))
+
 ;; Repeat the teardown under one sanitizer, then let `kills` turn its reports on the faults it can see.
-(def- sanitize-teardown ((root str) (dir str) (cc str) (tag str) (flags (list str)) (atomics str) (kills (fn () bool (!io !fs !fs-ro !exec)))) -> bool (!io !fs !fs-ro !exec)
+(def- sanitize-teardown ((root str) (dir str) (cc str) (tag str) (flags (list str)) (leaves (list str)) (kills (fn () bool (!io !fs !fs-ro !exec)))) -> bool (!io !fs !fs-ro !exec)
   (if (probe-sanitizer cc dir tag flags (sh/path-join dir "san_main.o"))
-    (and (build-teardown root dir cc flags atomics (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))
+    (and (build-teardown root dir cc flags leaves (sh/path-join root "ext/audio_rt/apple/adsp_auv3.h"))
          (run-teardown dir tag nil "") (kills))
     (progn (print (cat "[SKIP] AUv3 teardown (" tag "): sanitizer runtime unavailable")) t)))
 
@@ -391,25 +404,27 @@
                                     (sh/path-join dir obj) nil))))
          (asan (list "-O1" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
          (tsan (list "-O1" "-fsanitize=thread")) (env (list "AUV3_BUSY_UNCHECKED=1"))
+         (plain (list "core.o" "atomic.o")) (raced (list "core_tsan.o" "atomic_tsan.o"))
          (named (or (sh/getenv "ALIEN_SANITIZER_CC") "")) (clang (if (equal named "") (find-tool "clang") named)))
     (write-file entry "(extern-c run \"auv3_busy_run\" () -> i32)\n(def main () -> i64 !ffi (run))\n")
     (and (hosted (sh/path-join tests "apple/auv3_busy_destroy.aln") "teardown.o" (list "--lib" "--lib-prefix" "auv3_teardown_" "--caps" "ffi,io"))
          (hosted entry "teardown_main.o" (list "--caps" "ffi"))
          (atomic "atomic.o" nil)
          (atomic "atomic_tsan.o" (list "--tsan-atomics"))
-         (build-teardown root dir "cc" (list "-O2") "atomic.o" header)
+         (ok (alien-s-cmd root (list "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--tsan-atomics") target
+                          (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als") (sh/path-join dir "core_tsan.o") nil))
+         (build-teardown root dir "cc" (list "-O2") plain header)
          (run-teardown dir "6 cases" nil "")
          (all-p (lambda ((m (vec str))) -> bool
-                  (kill-teardown root dir "cc" (list "-O2") "atomic.o" nil "" m (cat "AUv3 teardown mismatch at case " (at m 3)))) (teardown-mutations))
+                  (kill-teardown root dir "cc" (list "-O2") plain nil "" m (cat "AUv3 teardown mismatch at case " (at m 3)))) (teardown-mutations))
          (cond ((not (s/ends-with target "-linux")) (print "[SKIP] AUv3 teardown sanitizers: LeakSanitizer needs Linux") t)
                ((null clang) (print "[SKIP] AUv3 teardown sanitizers: clang not found") t)
                ((null (compile-sanitizer-main root target (sh/path-join dir "san_main.o"))) nil)
-               (t (and (sanitize-teardown root dir clang "asan_ubsan" asan "atomic.o"
+               (t (and (sanitize-teardown root dir clang "asan_ubsan" asan plain
                          (lambda () -> bool
-                           (all-p (lambda ((m (vec str))) -> bool
-                                    (or (equal (at m 4) "") (kill-teardown root dir clang asan "atomic.o" env "asan_ubsan " m (at m 4)))) (teardown-mutations))))
-                       (sanitize-teardown root dir clang "tsan" tsan "atomic_tsan.o"
-                         (lambda () -> bool (kill-teardown root dir clang tsan "atomic_tsan.o" env "tsan " (unordered-look) "data race")))))))))
+                           (all-p (lambda ((m (vec str))) -> bool (kill-asan-teardown root dir clang asan plain env m)) (teardown-mutations))))
+                       (sanitize-teardown root dir clang "tsan" tsan raced
+                         (lambda () -> bool (kill-teardown root dir clang tsan raced env "tsan " (unordered-look) "data race")))))))))
 
 ;; Audit both leaf modules for every target, retaining the host objects for linking.
 (def- build-pair-specs ((root str) (dir str) (target str) (transfer str) (machine str) (suffix str) (canon str))
