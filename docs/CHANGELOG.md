@@ -541,6 +541,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   therefore accepts them in a function whose calls pass arguments on the stack. Inlining on x86-64 skips a caller that
   would still make a call. An unguarded call to an `(attrs avx2-fma)` or `(attrs avx512)` leaf is refused before it can
   be inlined.
+- `--verify-ir` accepts vector loads and stores through a `field-slice` (16, 32 or 64 bytes), and still rejects one that
+  leaves the field by a byte or writes a read-only object. It used to know only the element's width, so such loops failed
+  in the function itself, and since the change above also when `-O2` inlined the helper that had them. Read-only loops
+  over struct arrays now keep the bounds checks that the verifier needs, instead of failing at `-O2`.
 - **Windows ACR reads across many sockets:** A new parity suite,
   [`win64_multi_socket_parity_test.aln`](../tests/multi_target/win64_parity_core/win64_multi_socket_parity_test.aln), checks one
   actor that holds up to 80 sockets while data and stream ends arrive on those it is not waiting on. Reads that timed out

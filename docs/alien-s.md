@@ -1154,7 +1154,9 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
       function, and at most `1024` cloned instructions per function; loops exceeding these limits or whose
       exit SSA cannot be repaired remain untouched, as do all loops of a function that indexes with a variable a
       `local-buf` of its own or one passed by an internal caller, because `--verify-ir` proves such an access from the
-      check next to it. Invariant guards that dominate the loop latch and all
+      check next to it. For the same reason a loop over a `static-buf`, a struct array (`field-at`, `field-slice`), or a
+      byte slice next to one keeps its checks when its test looks ahead (`(<= (+ i 4) n)`) or its step is above 1.
+      Invariant guards that dominate the loop latch and all
       loop exits may be hoisted even when a loop has early `break`/`return` exits, while guards that do not
       dominate the latch and required exits (including conditional accesses) remain in-loop. Loops that
       bounds-check a value that may be a 64-bit memory load, received directly or through an internal call,
@@ -1468,7 +1470,8 @@ Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers 
     `(field-slice name S f src off)` (for `u8`, and `f32`/`f64` with `--allow-fp-simd`) work on both byte
     slices and non-null `(ptr S [mut])` parameters, enforcing independent index (`0 <= idx < N`) and
     whole-array extent (`0 <= off <= len - (offsetof(S, f) + N * stride)`) checks, compile-time constant OOB
-    rejection, and whole-struct element rejection.
+    rejection, and whole-struct element rejection. `--verify-ir` accepts `v128`, `v256` and `v512` accesses of a
+    `field-slice` whose bytes all lie in the field.
   - Cross-module ABI companions `xa_leafsig_<sym>_<h16>` include length-prefixed linear SHA-256 structural
     layout digests for `(ptr S [mut])` parameters while leaving non-struct signatures byte-identical.
   - `(const-ptr-table Name (ref ...) [:export])` builds read-only relocated pointer tables on x86-64 and

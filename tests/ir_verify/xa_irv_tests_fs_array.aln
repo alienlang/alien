@@ -4,6 +4,7 @@
 ;;;   2. A module is only analyzed as far as its struct-array functions reach, a long chain of helpers still verifies, and only the
 ;;;      entries that callers make count as calling contexts.
 ;;;   3. The bound searches find what a direct one finds, never more than a witness allows, in a bounded number of steps.
+;;;   4. A `field-slice` row admits vector accesses exactly when all their bytes lie in the field.
 ;;; Dump texts spell double quotes as `'`.
 
 ;;; ---- 1. Bounds That Outlive Their Register ----
@@ -189,6 +190,28 @@
 (def- xaj-work () -> vec
   (let ((cx (xaj-pairs 1 1 24 (xad-index (vec (map) (map) nil (map) (xaj-ring 1 24 nil) (map) (map) 0))))) (vec (map-len (at cx 2)) (map-len (at cx 3)) (at cx 4))))
 
+;;; ---- 4. Access Widths of Array Rows ----
+
+;; Match each access of a width in `ws` at offsets `lo` to `lo + sp`, for all `lo`, against row `r` alone. A `field-slice` row
+;; must admit exactly those whose width is a power of two from the element's to 64 and whose bytes all lie in the field, for loads
+;; and stores alike. Any other row admits none of these widths.
+(def- xaj-wide ((r vec) ws (lo i64) (sp i64)) -> str
+  (let ((end (+ (at r 1) (* (at r 2) (at r 3)))))
+    (cond
+      ((null ws) "")
+      ((fx> lo (fx+ end 1)) (xaj-wide r (cdr ws) 0 sp))
+      (t (let* ((w (car ws)) (hi (fx+ lo sp)) (ix (xav-arr-index-aa (list r)))
+                (want (and (fx= (at r 5) 2) (case w ((1 2 4 8 16 32 64) t) (else nil)) (fx>= w (at r 3)) (fx>= lo (at r 1)) (fx<= (fx+ hi w) end)))
+                (m (lambda ((wr str) (room i64)) -> bool (xav-arr-match-aa ix (cat "slice:" (str w) ":" wr) lo hi w 0 room nil))))
+           (if (and (eq (funcall m "0" end) want) (eq (funcall m "1" end) want) (not (funcall m "1" (fx- end 1)))) (xaj-wide r ws (fx+ lo 1) sp)
+             (cat "array row " (format-sexp r) " with a " (str w) "-byte access at " (str lo) " to " (str hi))))))))
+(def- xaj-wides (rs) -> str
+  (if (null rs) ""
+    (let* ((r (car rs)) (ws (if (fx= (at r 5) 2) '(1 2 3 4 8 12 16 24 32 48 64 80 128) '(16 32 64))) (a (xaj-wide r ws 0 0)) (b (xaj-wide r ws 0 5)))
+      (cond ((not (equal a "")) a) ((not (equal b "")) b) (t (xaj-wides (cdr rs)))))))
+(def- xaj-rows () -> (list (vec any))
+  (list (vec "slice" 8 100 1 1 2) (vec "slice" 24 20 4 4 2) (vec "slice" 0 9 8 8 2) (vec "slice" 16 3 4 4 2) (vec "slice" 24 20 4 4 0) (vec "slice" 24 20 4 4 1)))
+
 ;;; ---- Driver ----
 
 (def- xaj-cases ((cs (list (vec any))) (n i64)) -> (pair bool str)
@@ -198,11 +221,12 @@
         (cons nil (cat "fs-array self-test " (at c 0) " expected '" want "', got '" got "'"))))))
 ;; Run the tests above and a small sample of the fuzzer.
 (def xaj-selftest () -> (pair bool str)
-  (let* ((r (xaj-cases (append (append (xaj-kept (xaj-mids) nil) (append (append (xaj-lost) (xaj-back)) (list (xaj-deep "deep-helpers" 200 8 "") (xaj-deep "deep-helpers-past-end" 200 9 (xaj-oob))))) (append (xaj-counts) (xaj-names '("#contexts" "#depth") nil))) 0)) (g (xaj-reached)) (b (xaj-states 1 150)) (w (xaj-work)))
+  (let* ((r (xaj-cases (append (append (xaj-kept (xaj-mids) nil) (append (append (xaj-lost) (xaj-back)) (list (xaj-deep "deep-helpers" 200 8 "") (xaj-deep "deep-helpers-past-end" 200 9 (xaj-oob))))) (append (xaj-counts) (xaj-names '("#contexts" "#depth") nil))) 0)) (g (xaj-reached)) (b (xaj-states 1 150)) (v (xaj-wides (xaj-rows))) (w (xaj-work)))
     (cond
       ((not (car r)) r)
       ((not (equal g " xfn:f xfn:h")) (cons nil (cat "fs-array self-test: verifying xfn:f analyzed" g)))
       ((not (equal b "")) (cons nil b))
+      ((not (equal v "")) (cons nil (cat "fs-array self-test: " v)))
       ((not (and (fx= (at w 0) 600) (fx> (at w 1) 0) (fx<= (at w 1) 600) (fx= (at w 2) (fx+ (at w 0) (at w 1)))))
        (cons nil (cat "fs-array self-test: 552 bounds took " (str (at w 2)) " searches for " (str (at w 0)) " and " (str (at w 1)) " entries")))
       (t (let ((z (xaz-cli "1:2000"))) (cons (car z) (cat (cdr r) " bound-searches=" (str (at w 2)) "; " (cdr z))))))))
