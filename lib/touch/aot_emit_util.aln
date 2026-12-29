@@ -2,7 +2,7 @@
 ;;; Swift and Kotlin native AOT code generators.
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 (module touch.aot_emit_util
-  (export swift-to-q4 swift-scroll-mount-ext swift-scroll-jump-core
+  (export swift-scroll-mount-ext swift-scroll-jump-core
           swift-enqueue-tail swift-simple-dispatch kt-scroll-mount-pair
           kt-scroll-jump-methods kt-slide-spec rt-binop-call rt-strop-call rt-prim-call
           native-struct-tag take-strs kt-opt-params kt-opt-args spaces hex-digits)
@@ -98,15 +98,6 @@
   ;; Format optional nativeSlot/imageLoader call arguments for Compose helpers.
   (def kt-opt-args ((has-nat bool) (has-img bool)) -> str
     (cat (if has-nat ", nativeSlot" "") (if has-img ", imageLoader" "")))
-
-  ;; Emit the SwiftUI Layout toQ4 helper (1-line or 2-line guard form).
-  (def swift-to-q4 ((compact bool)) -> str
-    (cat "  private static func toQ4(_ pt: CGFloat) -> Swift.Int64 {\n"
-         (if compact
-           "    let d = Swift.Double(pt); guard d.isFinite && d > 0 else { return 0 }\n"
-           "    let d = Swift.Double(pt)\n    guard d.isFinite && d > 0 else { return 0 }\n")
-         "    let s = Foundation.floor(d * 16.0 + 0.5)\n"
-         "    return (!s.isFinite || s >= 536870911.0) ? 536870911 : Swift.Int64(s)\n  }\n"))
 
   ;; Emit parameterized Swift Store mount/jump tracking extension for Lazy or ScrollView.
   (def swift-scroll-mount-ext ((app-name str) (kind-name str) (id-var str) (short str)
