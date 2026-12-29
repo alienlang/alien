@@ -260,6 +260,8 @@
   (def- and3 ((a i64) (b i64)) -> i64 (cond ((or (fx= a 0) (fx= b 0)) 0) ((and (fx= a 1) (fx= b 1)) 1) (t -1)))
   ;; Kleene OR over three-valued results.
   (def- or3 ((a i64) (b i64)) -> i64 (cond ((or (fx= a 1) (fx= b 1)) 1) ((and (fx= a 0) (fx= b 0)) 0) (t -1)))
+  ;; Kleene NOT over a three-valued result.
+  (def- not3 ((a i64)) -> i64 (if (fx< a 0) -1 (fx- 1 a)))
   ;; Evaluate one simple leaf AqlPred over row: 1 true, 0 false, -1 unknown, or -2 for compound/AqlIn nodes.
   (def- pred-eval-leaf ((p AqlPred) (row (vec dbt/DbVal))) -> i64
     (match p ((AqlTrue) 1) ((AqlEq c v) (cmp3 (col-at row c) v 0)) ((AqlNe c v) (cmp3 (col-at row c) v 1))
@@ -301,18 +303,18 @@
                ((AqlAnd a b) (pred-eval-loop (cons 0 (cons 0 (cons 1 rops))) (cons a (cons b rps)) vals row in-sets in-id))
                ((AqlOr a b) (pred-eval-loop (cons 0 (cons 0 (cons 2 rops))) (cons a (cons b rps)) vals row in-sets in-id))
                ((AqlNot a) (pred-eval-loop (cons 0 (cons 3 rops)) (cons a rps) vals row in-sets in-id))
-               ((AqlIn c vs)
-                (let* ((pr (if (null in-sets) nil (get in-sets in-id)))
-                       (r (if (null pr) (in3 (col-at row c) vs nil) (in3-prep (col-at row c) (car pr) (cdr pr)))))
-                  (pred-eval-loop rops rps (cons r vals) row in-sets (fx+ in-id 1))))
-               (_ (pred-eval-loop rops rps (cons (pred-eval-leaf p row) vals) row in-sets in-id)))))
-          ((fx= op 1)
-           (pred-eval-loop rops ps (cons (and3 (car (cdr vals)) (car vals)) (cdr (cdr vals))) row in-sets in-id))
-          ((fx= op 2)
-           (pred-eval-loop rops ps (cons (or3 (car (cdr vals)) (car vals)) (cdr (cdr vals))) row in-sets in-id))
+               (_
+                (bind (r id) (match p
+                               ((AqlIn c vs)
+                                (let ((pr (if (null in-sets) nil (get in-sets in-id))) (x (col-at row c)))
+                                  (values (if (null pr) (in3 x vs nil) (in3-prep x (car pr) (cdr pr))) (fx+ in-id 1))))
+                               (_ (values (pred-eval-leaf p row) in-id)))
+                  (pred-eval-loop rops rps (cons r vals) row in-sets id))))))
           (t
-           (let ((r (car vals)))
-             (pred-eval-loop rops ps (cons (if (fx< r 0) -1 (fx- 1 r)) (cdr vals)) row in-sets in-id)))))))
+           (let* ((y (car vals)) (rest (cdr vals)) (not-p (fx= op 3)))
+             (pred-eval-loop rops ps
+               (cons (cond (not-p (not3 y)) ((fx= op 1) (and3 (car rest) y)) (t (or3 (car rest) y))) (if not-p rest (cdr rest)))
+               row in-sets in-id)))))))
 
   ;; Zero-alloc Kleene 3VL evaluator with short-circuiting for bounded depth <= 32, handing off to O(1)-stack worklist above 32.
   (def- eval-pred-fast ((p AqlPred) (row (vec dbt/DbVal)) (depth i64)) -> i64
@@ -324,7 +326,7 @@
          (match p
            ((AqlAnd a b) (let ((ra (eval-pred-fast a row (fx+ depth 1)))) (if (fx= ra 0) 0 (and3 ra (eval-pred-fast b row (fx+ depth 1))))))
            ((AqlOr a b) (let ((ra (eval-pred-fast a row (fx+ depth 1)))) (if (fx= ra 1) 1 (or3 ra (eval-pred-fast b row (fx+ depth 1))))))
-           ((AqlNot a) (let ((ra (eval-pred-fast a row (fx+ depth 1)))) (if (fx< ra 0) -1 (fx- 1 ra))))
+           ((AqlNot a) (not3 (eval-pred-fast a row (fx+ depth 1))))
            ((AqlIn c vs) (in3 (col-at row c) vs nil))
            (_ -1))))))
 
