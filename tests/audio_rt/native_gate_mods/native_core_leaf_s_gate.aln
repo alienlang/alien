@@ -1,14 +1,14 @@
 ;;; Public gate ABI, symbol visibility, memory orders and direct-call faults for native_core_leaf_s_test.
 
-(module native.gate.native_core_leaf_s_gate
+(module native_gate_mods.native_core_leaf_s_gate
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
   (import bridges.leaf_suite_helpers :only (all-p map-l plant! need!))
   (import native.native_core_leaf_s_host :only (ok compile-leaf compile-driver run-driver))
   (import native.native_core_leaf_s_driver_state :only (driver-common))
-  (import native.gate.native_core_leaf_s_fallback :only (check-fallback))
-  (import native.gate.native_core_leaf_s_contention :only (check-contention check-atomic-retries))
+  (import native_gate_mods.native_core_leaf_s_fallback :only (check-fallback))
+  (import native_gate_mods.native_core_leaf_s_contention :only (check-contention check-atomic-retries))
   (export public-syms check-gate)
 
   ;; Exactly these public C APIs belong to the core object, even when compiled with --hidden.

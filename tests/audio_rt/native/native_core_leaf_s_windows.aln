@@ -5,7 +5,7 @@
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
   (import native.native_core_leaf_s_host :only (ok run-driver))
-  (import native.gate.native_core_leaf_s_fallback :only (compile-fallback))
+  (import native_gate_mods.native_core_leaf_s_fallback :only (compile-fallback))
   (export check-windows)
 
   ;; Select the Windows leaf configuration without changing the headers' inline linkage.

@@ -1,6 +1,6 @@
 ;;; Real producer contention and deterministic telemetry CAS interference.
 
-(module native.gate.native_core_leaf_s_contention
+(module native_gate_mods.native_core_leaf_s_contention
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))

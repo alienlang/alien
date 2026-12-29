@@ -55,7 +55,7 @@
           (leaf core "adsp_native_core_leaf_s_tsan" (list fp "--tsan-atomics"))
           (leaf rack "adsp_swap_rack_leaf_s" rack-flags)
           (leaf rack "adsp_swap_rack_leaf_s_tsan" (cons "--tsan-atomics" rack-flags))
-          (leaf "tests/audio_rt/native/rack/rack_scope_s.als" "rack_scope_s" (list "--allow-extern-c"))
+          (leaf "tests/audio_rt/rack_scope_mods/rack_scope_s.als" "rack_scope_s" (list "--allow-extern-c"))
           (driver "bridges/native_host_policy_driver.aln" "host_policy_unit.o"))
         (if glibc (list (driver "android/oboe_lazy_driver.aln" "oboe-lazy.o")) nil)
         (list

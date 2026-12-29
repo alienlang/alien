@@ -13,7 +13,7 @@
 (import native.native_core_leaf_s_abi :only (check-abi))
 (import native.native_core_leaf_s_rack :only (rack-obj fallback-obj build-rack build-fallback check-mingw check-cases check-trace))
 (import native.native_core_leaf_s_windows :only (check-windows))
-(import native.gate.native_core_leaf_s_gate :only (check-gate))
+(import native_gate_mods.native_core_leaf_s_gate :only (check-gate))
 
 ;; Host target for the object the harness links, or "" when this host can't run one.
 (def- host-target () -> str !exec
