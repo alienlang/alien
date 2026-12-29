@@ -1294,7 +1294,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ## 6. Database (AlienDB)
 
-**AlienDB ([`lib/db/`](lib/db/), 64 top-level modules: 27 core/lite + 37 opt-in)** scales from a **32.6 KiB** gzipped embedded Wasm library (`10.08x` smaller than `sql.js`; `82.3 KiB` full multimodal) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB ([`lib/db/`](lib/db/), 64 top-level modules: 27 core/lite + 37 opt-in)** scales from a **32.6 KiB** gzipped embedded Wasm library (`10.08x` smaller than `sql.js`; `82.3 KiB` full multimodal) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and Raft. **The cluster modes can lose acknowledged writes today, also with one replica per shard** ([known problems](docs/db.md#known-problems-acknowledged-writes-can-be-lost)).
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/internals/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
@@ -1337,7 +1337,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - Cost-based `aql_opt` query optimizer, copy-on-write `branch` forks with time travel, and online vacuum (**78.7%** smaller after 80% deletes)
   - Live Zero-ETL HTAP into AlienDW (**1.46 ms** E2E for 100 mutations, **202.8x** faster than full stock rebuild / **85.5x** faster than dict rebuild)
   - Encrypted backups via ChaCha20-Poly1305 or AES-256-GCM-SIV (**~150 MB/s**, 1 MiB local probe without an external baseline)
-  - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN indexing, and exactly-once change streams (**51.7k events/s**)
+  - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN indexing, and change streams (**32.8k events/s**)
 - **Built for anything from mobile apps to web-scale services:**
   - **Mobile & browser core (27-module lite profile, crash-safe Wasm WAL):**
     - **32.6 KiB** gzipped `wasm32` (`33,387 B`, `10.08x` smaller than `sql.js`, `1.0 MiB` startup, zero JS glue; **82.3 KiB** full multimodal)
@@ -1351,7 +1351,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
       - [ADMS v2 with 100k rows](bench/db_mobile/results_r2_mmap.json): **0.597 ms** warm open. Warm first queries and evicted open still trail SQLite3 (Active WIP).
       - [ADMH v1](bench/db_mobile/results_r2_vector.json) certified SIMD approximate search: **0.097 ms** p50 at `99.2%` Recall@10. See [exact vs approximate results](docs/db-mobile.md).
   - **Opt-in extensions:** **37** modular extensions (Wasm WAL, online vacuum, HTAP deltas, encrypted backups, distributed joins, change streams, and AI memory)
-  - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**2.8k-3.4k q/s** on 8 shards; **52.5k TPS** keep-alive mTLS async pool)
+  - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**2.8k-3.4k q/s** on 8 shards; **52.5k TPS** keep-alive mTLS async pool on one server); [acknowledged writes can be lost](docs/db.md#known-problems-acknowledged-writes-can-be-lost)
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service and an offline-first Wasm ledger for Node and Bun, both run in CI.
 
 <p align="center">
