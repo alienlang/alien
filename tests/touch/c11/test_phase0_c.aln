@@ -300,9 +300,16 @@
 ;; allowed); the real C helpers clear only the pad bytes and keep their exact cases in check-c-arena-padding.
 ;; The AArch64 differential program in r80_m4_mods now links Typed Alien-S allocators of its own.
 (def- check-arena-padding ((m int) (a int) (k i64)) -> i64 (!io !ffi)
-  (if (fx>= k 36) 0
-    (let* ((n (fxshr k 1)) (full (fx= (fxand k 1) 1)) (total (fx+ 8 (fxand (fx+ n 7) -8)))
-           (akept (if full 0 (if (fx= (fxand n 7) 0) n (fx- total 16)))))
+  (if (fx>= k 36)
+    0
+    (let* ((n (fxshr k 1))
+           (full (fx= (fxand k 1) 1))
+           (total (fx+ 8 (fxand (fx+ n 7) -8)))
+           (akept
+             (cond
+               (full 0)
+               ((fx= (fxand n 7) 0) n)
+               (t (fx- total 16)))))
       ;; The struct comes from zeroed calloc memory, so poison it first: the field-by-field init check must prove
       ;; am_arena_init writes every field rather than inherit zeros.
       (ffi-memset a 165 32)
@@ -488,6 +495,7 @@
   (if (= id 65536) 0
     (progn
       (need! (= (p0 "am_prop_i32_default" id) (p/am-prop-i32-default id)) (cat "property default " (str id)))
+      (need! (= (c-prop-def id) (p/am-prop-i32-default id)) (cat "property default C " (str id)))
       (check-prop-defaults (+ id 1)))))
 
 ;; Verify protocol profile admission matrices and UI_V1 constants.
