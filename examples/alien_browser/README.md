@@ -62,7 +62,7 @@ Native mobile AOT (`examples/alien_browser/mobile/`, `--release --aot-only --a11
 ## 1. Native CLI (`browser_cli.aln`)
 
 ```sh
-build/alien --lib-dir lib -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli
+build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli
 /tmp/ab_cli --call main
 ```
 

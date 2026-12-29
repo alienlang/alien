@@ -11,7 +11,7 @@
 ;;;   --find <query>        Run O(N) bounded Find-in-Page and print match locations/snippets
 ;;;   --reader              Extract clean zero-cap Reader Mode `.aml` with word count & read time
 ;;;   --allow-tier2-preview Opt-in inert preview for Tier-2 HTML (zero network, zero auto-fetch, zero JS)
-;;; Build & run: build/alien --lib-dir lib -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli && /tmp/ab_cli --call main
+;;; Build & run: build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --file examples/alien_browser/browser_cli.aln --bin /tmp/ab_cli && /tmp/ab_cli --call main
 
 (import result :as res)
 (import browser.verify_sec :as vs)
@@ -29,6 +29,7 @@
 (import browser.net_cache :as nc)
 (import browser.a11y :as a11y)
 (import browser.reader :as rdr)
+(import browser_tier2_preview :as t2p)
 
 (def sample-aml () -> str
   "(aml 1
@@ -113,72 +114,6 @@
               nil)))
     0))
 
-;; Internal heap frame for iterative O(1)-stack Tier-2 preview AST neutralization.
-(struct T2Frame
-  (orig ast/AmlNode)
-  (kind i64)
-  (txt str)
-  (rest (list ast/AmlNode))
-  (parent-acc (list ast/AmlNode)))
-
-;; Copy an AmlNode replacing kind and text while keeping flags, styles, action, aux fields, and props.
-(def- t2-mk-node ((orig ast/AmlNode) (k i64) (txt str) (kids (list ast/AmlNode))) -> ast/AmlNode
-  (ast/make-amlnode k (ast/amlnode-flags orig) (ast/amlnode-style-id orig) (ast/amlnode-action-id orig)
-    txt (ast/amlnode-aux-a orig) (ast/amlnode-aux-b orig) (ast/amlnode-props orig) kids))
-
-;; Sanitize one node for opt-in inert Tier-2 preview; leaves NK-SVG intact so sec_validate still checks it.
-(def- t2-sanitize-head ((nd ast/AmlNode) (orig-u u/Origin) (upol u/UrlPolicy) (img-origs (list str))) -> (pair i64 str)
-  (let ((k (ast/amlnode-kind nd)) (txt (ast/amlnode-text nd)))
-    (cond
-      ((fx= k (ast/NK-LINK))
-       (match (u/sec-url-parse txt upol)
-         ((res/Ok su)
-          (if (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS))
-            (cons k txt)
-            (cons (ast/NK-SPAN) "")))
-         ((res/Err _) (cons (ast/NK-SPAN) ""))))
-      ((fx= k (ast/NK-IMG))
-       (match (u/sec-url-parse txt upol)
-         ((res/Err _) (cons (ast/NK-BOX) ""))
-         ((res/Ok su)
-          (match (u/sec-url-check-subresource orig-u su upol)
-            ((res/Err _) (cons (ast/NK-BOX) ""))
-            ((res/Ok _)
-             (if (or (fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
-                     (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) img-origs))
-               (cons k txt)
-               (cons (ast/NK-BOX) "")))))))
-      (t (cons k txt)))))
-
-;; Iteratively rewrite lowered Tier-2 HTML AST nodes in O(1) stack for inert local preview.
-(def- t2-walk-iter ((cs (list ast/AmlNode)) (orig-u u/Origin) (upol u/UrlPolicy) (img-origs (list str))
-                    (acc (list ast/AmlNode)) (stk (list T2Frame))) -> (list ast/AmlNode)
-  (if (null cs)
-    (if (null stk)
-      (reverse acc)
-      (let* ((fr (car stk))
-             (built (t2-mk-node (t2frame-orig fr) (t2frame-kind fr) (t2frame-txt fr) (reverse acc))))
-        (t2-walk-iter (t2frame-rest fr) orig-u upol img-origs (cons built (t2frame-parent-acc fr)) (cdr stk))))
-    (let* ((nd (car cs))
-           (rst (cdr cs))
-           (kt (t2-sanitize-head nd orig-u upol img-origs))
-           (kids (ast/amlnode-children nd)))
-      (if (null kids)
-        (t2-walk-iter rst orig-u upol img-origs (cons (t2-mk-node nd (car kt) (cdr kt) nil) acc) stk)
-        (t2-walk-iter kids orig-u upol img-origs nil (cons (make-t2frame nd (car kt) (cdr kt) rst acc) stk))))))
-
-;; Neutralize relative/non-HTTPS links and unapproved image refs on an opted-in Tier-2 preview copy.
-(def- tier2-preview-doc ((doc ast/AmlDoc) (orig-u u/Origin) (apol sv/AuditPolicy)) -> ast/AmlDoc
-  (let* ((upol (sv/auditpolicy-url-policy apol))
-         (img-origs (match (sv/resolve-origin-list (ast/capmanifest-img-origins (ast/amldoc-caps doc))
-                             (u/origin-to-str orig-u) upol)
-                      ((res/Ok xs) xs)
-                      ((res/Err _) nil)))
-         (rlist (t2-walk-iter (list (ast/amldoc-root doc)) orig-u upol img-origs nil nil))
-         (new-root (if (null rlist) (ast/amldoc-root doc) (car rlist))))
-    (ast/make-amldoc (ast/amldoc-version doc) (ast/amldoc-meta doc) (ast/amldoc-caps doc)
-      (ast/amldoc-styles doc) new-root (ast/amldoc-actn doc) (ast/amldoc-declared-tier doc))))
-
 (def main () -> i64 (!io !fs-ro !fs-rw)
   (let* ((args (sys-argv))
          (in-file (arg-val args "--file" ""))
@@ -217,7 +152,7 @@
             ((res/Err e) (progn (print (cat "[ERR] legacy lower: " e "\n")) 1))
             ((res/Ok doc)
              (let* ((apol (sv/audit-default-policy))
-                    (enc-doc (if allow-t2? (tier2-preview-doc doc orig apol) doc))
+                    (enc-doc (if allow-t2? (t2p/tier2-preview-doc doc orig apol) doc))
                     (enc-tier (if allow-t2? 2 0)))
                (match (ab/aml-encode-bin enc-doc enc-tier)
                  ((res/Err e) (progn (print (cat "[ERR] legacy amlb: " e "\n")) 1))

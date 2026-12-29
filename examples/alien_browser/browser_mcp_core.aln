@@ -31,6 +31,7 @@
   (import browser.reader :as rdr)
   (import browser.devtools :as dt)
   (import browser.web_engine :as we)
+  (import browser_tier2_preview :as t2p)
 
   ;; Typed validated request for one read-only AlienBrowser MCP tool call.
   (struct ToolReq
@@ -52,14 +53,6 @@
   (struct ToolResp
     (ok bool)
     (text str))
-
-  ;; Internal heap frame for iterative O(1)-stack Tier-2 preview AST neutralization.
-  (struct T2Frame
-    (orig ast/AmlNode)
-    (kind i64)
-    (txt str)
-    (rest (list ast/AmlNode))
-    (parent-acc (list ast/AmlNode)))
 
   ;; Canonical MCP server name reported in initialize and server/discover.
   (def mcp-server-name () -> str "alien-browser-mcp")
@@ -189,64 +182,9 @@
     (encode-raw-result id
       (cat "{\"content\":[{\"type\":\"text\",\"text\":" (json/quote-str text) "}],\"isError\":" (jb is-err) "}")))
 
-  ;; Copy an AmlNode replacing kind and text while keeping flags, styles, action, aux fields, and props.
-  (def- t2-mk-node ((orig ast/AmlNode) (k i64) (txt str) (kids (list ast/AmlNode))) -> ast/AmlNode
-    (ast/make-amlnode k (ast/amlnode-flags orig) (ast/amlnode-style-id orig) (ast/amlnode-action-id orig)
-      txt (ast/amlnode-aux-a orig) (ast/amlnode-aux-b orig) (ast/amlnode-props orig) kids))
-
-  ;; Decide safe preview (kind, text) for one AST node; non-HTTPS links become NK-SPAN and unapproved imgs become NK-BOX.
-  ;; Leaves NK-SVG and all other nodes intact so sec_validate still rejects SVG external refs and privileged caps.
-  (def- t2-sanitize-head ((nd ast/AmlNode) (orig-u u/Origin) (upol u/UrlPolicy) (img-origs (list str))) -> (pair i64 str)
-    (let ((k (ast/amlnode-kind nd)) (txt (ast/amlnode-text nd)))
-      (cond
-        ((fx= k (ast/NK-LINK))
-         (match (u/sec-url-parse txt upol)
-           ((res/Ok su)
-            (if (fx= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS))
-              (cons k txt)
-              (cons (ast/NK-SPAN) "")))
-           ((res/Err _) (cons (ast/NK-SPAN) ""))))
-        ((fx= k (ast/NK-IMG))
-         (match (u/sec-url-parse txt upol)
-           ((res/Err _) (cons (ast/NK-BOX) ""))
-           ((res/Ok su)
-            (match (u/sec-url-check-subresource orig-u su upol)
-              ((res/Err _) (cons (ast/NK-BOX) ""))
-              ((res/Ok _)
-               (if (or (fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG))
-                       (sv/origin-in-list? (u/origin-to-str (u/safeurl-origin su)) img-origs))
-                 (cons k txt)
-                 (cons (ast/NK-BOX) "")))))))
-        (t (cons k txt)))))
-
-  ;; Iteratively rewrite AST nodes in O(1) stack for inert Tier-2 local HTML preview.
-  (def- t2-walk-iter ((cs (list ast/AmlNode)) (orig-u u/Origin) (upol u/UrlPolicy) (img-origs (list str))
-                      (acc (list ast/AmlNode)) (stk (list T2Frame))) -> (list ast/AmlNode)
-    (if (null cs)
-      (if (null stk)
-        (reverse acc)
-        (let* ((fr (car stk))
-               (built (t2-mk-node (t2frame-orig fr) (t2frame-kind fr) (t2frame-txt fr) (reverse acc))))
-          (t2-walk-iter (t2frame-rest fr) orig-u upol img-origs (cons built (t2frame-parent-acc fr)) (cdr stk))))
-      (let* ((nd (car cs))
-             (rst (cdr cs))
-             (kt (t2-sanitize-head nd orig-u upol img-origs))
-             (kids (ast/amlnode-children nd)))
-        (if (null kids)
-          (t2-walk-iter rst orig-u upol img-origs (cons (t2-mk-node nd (car kt) (cdr kt) nil) acc) stk)
-          (t2-walk-iter kids orig-u upol img-origs nil (cons (make-t2frame nd (car kt) (cdr kt) rst acc) stk))))))
-
   ;; Neutralize unparseable/non-HTTPS links and unapproved image refs in a Tier-2 preview copy without bypassing aml-sec-audit.
   (def mcp-tier2-preview-doc ((doc ast/AmlDoc) (orig-u u/Origin) (apol sv/AuditPolicy)) -> ast/AmlDoc
-    (let* ((upol (sv/auditpolicy-url-policy apol))
-           (img-origs (match (sv/resolve-origin-list (ast/capmanifest-img-origins (ast/amldoc-caps doc))
-                               (u/origin-to-str orig-u) upol)
-                        ((res/Ok xs) xs)
-                        ((res/Err _) nil)))
-           (rlist (t2-walk-iter (list (ast/amldoc-root doc)) orig-u upol img-origs nil nil))
-           (new-root (if (null rlist) (ast/amldoc-root doc) (car rlist))))
-      (ast/make-amldoc (ast/amldoc-version doc) (ast/amldoc-meta doc) (ast/amldoc-caps doc)
-        (ast/amldoc-styles doc) new-root (ast/amldoc-actn doc) (ast/amldoc-declared-tier doc))))
+    (t2p/tier2-preview-doc doc orig-u apol))
 
   ;; Fixed HTTPS origin used for offline local document validation and rendering.
   (def- local-origin () -> u/Origin
@@ -543,7 +481,7 @@
 
   ;; Static JSON string encoding common tool input schema properties.
   (def- common-props-json ((with-query bool) (with-max-out bool)) -> str
-    (cat "\"path\":{\"type\":\"string\",\"description\":\"Local file path (no '..' traversal)\"},"
+    (cat "\"path\":{\"type\":\"string\",\"description\":\"Local file path inside --root (no '..' traversal or symlinks)\"},"
          "\"mode\":{\"type\":\"string\",\"enum\":[\"aml\",\"amlb\",\"legacy\",\"pdf\"]},"
          "\"theme\":{\"type\":\"string\",\"enum\":[\"dark\",\"light\"]},"
          "\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1920},"

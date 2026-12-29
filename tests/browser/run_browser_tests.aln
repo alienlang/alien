@@ -970,6 +970,30 @@
        (cat "mkdir -p " shared " && ./build/alien --target wasm32-web -O1 " flags
             "--lib-dir lib --file " file " --out-obj " shared "/" out) nil))
 
+;; Live shell smoke proving compiled browser_mcp enforces --root canonical confinement and rejects escapes.
+(def- mcp-root-smoke-cmd ((d str)) -> str
+  (cat "mr=" d "/mcp_root; me=" d "/mcp_root-evil; mkdir -p \"$mr\" \"$me\" && "
+       "printf '(aml 1 (head (title \"Ok\") (caps none)) (view (page (h1 \"InRoot\"))))\\n' > \"$mr/page.aml\" && "
+       "printf '(aml 1 (head (title \"Evil\") (caps none)) (view (page (h1 \"Prefix\"))))\\n' > \"$me/secret.aml\" && "
+       "printf '(aml 1 (head (title \"Out\") (caps none)) (view (page (h1 \"Out\"))))\\n' > \"" d "/outside.aml\" && "
+       "ln -s \"" d "\" \"$mr/dirlink\" && ln -s \"" d "/outside.aml\" \"$mr/esc.aml\" && ln -s \"$mr/page.aml\" \"$mr/intra.aml\" && "
+       d "/ab_mcp --help >/dev/null 2>&1 && "
+       "( " d "/ab_mcp </dev/null >/dev/null 2>&1; [ \"$?\" -ne 0 ] ) && "
+       "( " d "/ab_mcp --root \"" d "/missing\" </dev/null >/dev/null 2>&1; [ \"$?\" -ne 0 ] ) && "
+       "( " d "/ab_mcp --root / </dev/null >/dev/null 2>&1; [ \"$?\" -ne 0 ] ) && "
+       "chk_mcp() { out=$(printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"%s\"}}}\\n' \"$1\" | "
+       d "/ab_mcp --root \"$mr\"); printf '%s\\n' \"$out\" | grep -qF \"$2\" || { echo \"FAIL mcp path=$1 got=$out\" >&2; exit 1; }; } && "
+       "chk_mcp '/etc/passwd' '\"isError\":true' && "
+       "chk_mcp \"" d "/outside.aml\" '\"isError\":true' && "
+       "chk_mcp \"$me/secret.aml\" '\"isError\":true' && "
+       "chk_mcp '../outside.aml' '\"isError\":true' && "
+       "chk_mcp \"$mr/dirlink/outside.aml\" '\"isError\":true' && "
+       "chk_mcp \"$mr/esc.aml\" '\"isError\":true' && "
+       "chk_mcp \"$mr/intra.aml\" '\"isError\":true' && "
+       "chk_mcp \"$mr\" '\"isError\":true' && "
+       "chk_mcp \"$mr/page.aml\" '\"isError\":false' && "
+       "chk_mcp 'page.aml' '\"isError\":false'"))
+
 ;; Gate 4's jobs. The gate was nearly half the serial suite on its own, mostly because each suite compiles in two
 ;; modes one after another, so it splits by suite while every compile and every check stays where it was.
 (def- gate4-jobs ((tmp str)) -> (list Job)
@@ -1007,6 +1031,14 @@
       (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_r106.aln" "tr106" "--call main" "")))
     (job-in tmp 19 "g04-modcap" (lambda ((d str)) -> str
       (bin-cmd d "--lib-dir lib -O2 --strict-types " "tests/browser/test_browser_modcap_data_regress.aln" "tmodcap" "--call main" "")))
+    (job-in tmp 16 "g04-mcp" (lambda ((d str)) -> str
+      (cat (two-opt-cmd d "--lib-dir examples/alien_browser " "--strict-types "
+                        "tests/browser/js/test_browser_mcp.aln" "tmcp")
+           " && ./build/alien --check-only --caps none --strict-types --lib-dir lib --lib-dir examples/alien_browser --file examples/alien_browser/browser_mcp_core.aln >/dev/null"
+           " && ./build/alien --check-only --caps none --strict-types --lib-dir lib --lib-dir examples/alien_browser --file examples/alien_browser/browser_tier2_preview.aln >/dev/null"
+           " && ./build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --strict-types --file examples/alien_browser/browser_mcp.aln --bin " d "/ab_mcp"
+           " && ./build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --file examples/alien_browser/browser_cli.aln --bin " d "/ab_cli >/dev/null"
+           " && " (mcp-root-smoke-cmd d))))
     (job-in tmp 9 "g04-touch-bridge" (lambda ((d str)) -> str
       (cat (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_touch_bridge.aln" "ttb" "--call main" "ALL_TESTS_PASSED")
            " && "
