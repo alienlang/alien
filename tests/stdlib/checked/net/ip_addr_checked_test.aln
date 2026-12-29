@@ -1,0 +1,720 @@
+;;; Zero-GC RFC 4291 / RFC 5952 / RFC 6874 address conformance, hostile bytes,
+;;; twelve-slot reuse, exact-fit emission, allocation and stack probes.
+;;; Pure tests: --caps none --strict-types; also --check-contracts at -O1/-O2.
+(import ip_addr_checked :as ip)
+
+;; Fail loudly on an integer mismatch.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "IP_ASSERT " name " got=" (str got) " want=" (str want)))))
+;; Fail loudly on a false invariant.
+(def- yes! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "IP_ASSERT " name))))
+;; Copy string bytes into a fresh vector in reverse index order.
+(def- bytes-loop ((s str) (i i64) (v !u8-vec)) -> !u8-vec
+  (if (< i 0) v (bytes-loop s (- i 1) (u8-vec-set v i (byte s i)))))
+;; Single byte as a one-character string for hostile zone bytes.
+(def- chr ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+;; Allocate a test input once, outside production scans and hot loops.
+(def- bytes ((s str)) -> u8-vec
+  (bytes-loop s (- (len s) 1) (u8-vec-make (len s) 0)))
+;; Check every byte of a canary span.
+(def- canary? ((v &u8-vec) (s i64) (e i64) (b i64)) -> bool
+  (if (>= s e) t (and (= (u8-vec-ref v s) b) (canary? v (+ s 1) e b))))
+;; Check every metadata slot of a span.
+(def- slots? ((v &i64-vec) (s i64) (e i64) (b i64)) -> bool
+  (if (>= s e) t (and (= (i64-vec-ref v s) b) (slots? v (+ s 1) e b))))
+;; Compare emitted bytes against an expected string.
+(def- wire? ((v &u8-vec) (wp i64) (s str) (i i64)) -> bool
+  (if (>= i (len s)) t
+    (and (= (u8-vec-ref v (+ wp i)) (byte s i)) (wire? v wp s (+ i 1)))))
+;; Check big-endian 4-byte encoding of w0 at wp.
+(def- v4-bytes-ok? ((v &u8-vec) (wp i64) (w0 i64)) -> bool
+  (and (= (u8-vec-ref v wp) (/ w0 16777216))
+       (= (u8-vec-ref v (+ wp 1)) (mod (/ w0 65536) 256))
+       (= (u8-vec-ref v (+ wp 2)) (mod (/ w0 256) 256))
+       (= (u8-vec-ref v (+ wp 3)) (mod w0 256))))
+;; Check one big-endian word at wp.
+(def- word-ok? ((v &u8-vec) (wp i64) (w i64)) -> bool
+  (and (= (u8-vec-ref v wp) (/ w 16777216))
+       (= (u8-vec-ref v (+ wp 1)) (mod (/ w 65536) 256))
+       (= (u8-vec-ref v (+ wp 2)) (mod (/ w 256) 256))
+       (= (u8-vec-ref v (+ wp 3)) (mod w 256))))
+;; Check big-endian 16 bytes of w0..w3 at wp.
+(def- v6-bytes-ok? ((v &u8-vec) (wp i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> bool
+  (and (word-ok? v wp w0) (word-ok? v (+ wp 4) w1)
+       (word-ok? v (+ wp 8) w2) (word-ok? v (+ wp 12) w3)))
+
+;; Verify all twelve successful slots at nonzero source offset.
+(def- success-meta ((m &i64-vec) (n i64) (ver i64) (w0 i64) (w1 i64)
+                    (w2 i64) (w3 i64) (flags i64) (zs i64) (zl i64)
+                    (hz i64) (clen i64)) -> i64
+  (progn
+    (eq! "meta rc" (ip/ip-meta-rc m) 0)
+    (eq! "meta off" (i64-vec-ref m 1) (+ 4 n))
+    (eq! "version" (ip/ip-version m) ver)
+    (eq! "w0" (i64-vec-ref m 3) w0)
+    (eq! "w1" (i64-vec-ref m 4) w1)
+    (eq! "w2" (i64-vec-ref m 5) w2)
+    (eq! "w3" (i64-vec-ref m 6) w3)
+    (eq! "flags" (ip/ip-flags m) flags)
+    (eq! "zone-start" (ip/zone-start m) (if (= hz 1) (+ 4 zs) -1))
+    (eq! "zone-len" (ip/zone-len m) zl)
+    (eq! "has-zone-raw" (i64-vec-ref m 10) hz)
+    (eq! "canon-len" (i64-vec-ref m 11) clen)
+    (yes! "meta extension untouched" (slots? m 12 14 171))
+    0))
+
+;; Validate and emit a successful case with nonzero sp/wp and exact fit.
+(def- accept ((s str) (expected str) (flags-in i64) (ver i64)
+              (w0 i64) (w1 i64) (w2 i64) (w3 i64) (flags i64)
+              (zoff i64) (zlen i64) (hz i64) (clen i64)) -> i64
+  (let* ((src (bytes (cat "ZZZZ" s "XX"))) (end (+ 4 (len s)))
+         ((m !i64-vec) (ip/ip-validate-into src 4 end flags-in (i64-vec-make 14 171)))
+         ((out !u8-vec) (ip/ip-emit-into (u8-vec-make (+ 3 (len expected)) 170) 3 src 4 end flags-in))
+         ((bin !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 24 170) 4 src 4 end flags-in)))
+    (progn
+      (eq! s (ip/ip-validate src 4 end flags-in) 0)
+      (yes! "valid predicate" (ip/ip-valid? src 4 end flags-in))
+      (eq! "wire size" (ip/ip-wire-size src 4 end flags-in) (len expected))
+      (success-meta m (len s) ver w0 w1 w2 w3 flags zoff zlen hz clen)
+      (yes! "exact canonical bytes" (wire? out 3 expected 0))
+      (yes! "output prefix" (canary? out 0 3 170))
+      (yes! "source prefix" (wire? src 0 "ZZZZ" 0))
+      (yes! "source suffix" (wire? src end "XX" 0))
+      (yes! "equal self" (ip/ip-equal? src 4 end src 4 end flags-in))
+      (let (((small !u8-vec) (ip/ip-emit-into (u8-vec-make (+ 2 (len expected)) 170) 3 src 4 end flags-in)))
+        (yes! "one byte short untouched" (canary? small 0 (u8-vec-len small) 170)))
+      (let (((wide !u8-vec) (ip/ip-emit-into (u8-vec-make (+ 6 (len expected)) 170) 3 src 4 end flags-in)))
+        (progn (yes! "wide bytes" (wire? wide 3 expected 0))
+               (yes! "wide suffix" (canary? wide (+ 3 (len expected)) (u8-vec-len wide) 170))))
+      (if (= ver 4)
+        (yes! "v4 bytes" (v4-bytes-ok? bin 4 w0))
+        (yes! "v6 bytes" (v6-bytes-ok? bin 4 w0 w1 w2 w3)))
+      0)))
+
+;; Every error tests absolute offset, full reset, safe reuse, canaries,
+;; untouched destination at nonzero wp, and suffix invariance behind end.
+(def- refuse ((s str) (flags-in i64) (rc i64) (off i64)) -> i64
+  (let* ((src (bytes (cat "ZZZZ" s "XX"))) (end (+ 4 (len s)))
+         (good (bytes "ZZZZ8.8.8.8XX"))
+         ((m0 !i64-vec) (ip/ip-validate-into good 4 11 0 (i64-vec-make 14 171)))
+         ((m !i64-vec) (ip/ip-validate-into src 4 end flags-in m0))
+         ((out !u8-vec) (ip/ip-emit-into (u8-vec-make 320 170) 7 src 4 end flags-in))
+         ((bin !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 32 170) 5 src 4 end flags-in)))
+    (progn
+      (eq! s (ip/ip-validate src 4 end flags-in) rc)
+      (yes! "invalid predicate" (not (ip/ip-valid? src 4 end flags-in)))
+      (eq! "size refuses" (ip/ip-wire-size src 4 end flags-in) rc)
+      (eq! "refusal meta rc" (ip/ip-meta-rc m) rc)
+      (eq! (cat "absolute first failure: " s) (i64-vec-ref m 1) (+ 4 off))
+      (yes! "failure resets spans" (slots? m 2 12 -1))
+      (yes! "failure extension" (slots? m 12 14 171))
+      (yes! "failure output untouched" (canary? out 0 320 170))
+      (yes! "failure bytes untouched" (canary? bin 0 32 170))
+      (yes! "failure source prefix" (wire? src 0 "ZZZZ" 0))
+      (yes! "failure source suffix" (wire? src end "XX" 0))
+      (yes! "equal refuses" (not (ip/ip-equal? src 4 end good 4 11 flags-in)))
+      (let* ((src2 (bytes (cat "ZZZZ" s "ZZZZ")))
+             (end2 (+ 4 (len s))))
+        (progn
+          (eq! "suffix invariance rc" (ip/ip-validate src2 4 end2 flags-in) rc)
+          (let (((m2 !i64-vec) (ip/ip-validate-into src2 4 end2 flags-in (i64-vec-make 12 -1))))
+            (eq! "suffix invariance off" (i64-vec-ref m2 1) (+ 4 off)))))
+      (let (((again !i64-vec) (ip/ip-validate-into good 4 11 0 m)))
+        (progn
+          (eq! "reuse rc" (ip/ip-meta-rc again) 0)
+          (eq! "reuse ver" (ip/ip-version again) 4)))
+      0)))
+
+;; Strict dotted quads, no leading zeros, exact three dots.
+(def test-v4 () -> i64
+  (progn
+    (accept "0.0.0.0" "0.0.0.0" 0 4 0 0 0 0 6 -1 0 0 7)
+    (accept "127.0.0.1" "127.0.0.1" 0 4 2130706433 0 0 0 5 -1 0 0 9)
+    (accept "10.0.0.1" "10.0.0.1" 0 4 167772161 0 0 0 4 -1 0 0 8)
+    (accept "192.168.1.1" "192.168.1.1" 0 4 3232235777 0 0 0 4 -1 0 0 11)
+    (accept "255.255.255.255" "255.255.255.255" 0 4 4294967295 0 0 0 4 -1 0 0 15)
+    (accept "8.8.8.8" "8.8.8.8" 0 4 134744072 0 0 0 64 -1 0 0 7)
+    (accept "1.2.3.4" "1.2.3.4" 0 4 16909060 0 0 0 64 -1 0 0 7)
+    (accept "192.0.2.1" "192.0.2.1" 0 4 3221225985 0 0 0 132 -1 0 0 9)
+    (refuse "01.2.3.4" 0 -4 1)
+    (refuse "1.02.3.4" 0 -4 3)
+    (refuse "256.0.0.1" 0 -4 0)
+    (refuse "1.2.3" 0 -5 5)
+    (refuse "1.2.3.4.5" 0 -5 7)
+    (refuse "1..2.3" 0 -5 2)
+    (refuse ".1.2.3" 0 -5 0)
+    (refuse "1.2.3." 0 -5 6)
+    (refuse "1.2.3.4 " 0 -3 7)
+    (refuse " 1.2.3.4" 0 -3 0)
+    (refuse "1.2.3.4/24" 0 -3 7)
+    (refuse "" 0 -2 0)
+    0))
+
+;; Strict IPv6, compression, embedded dotted quad only as final groups.
+(def test-v6 () -> i64
+  (progn
+    (accept "::" "::" 0 6 0 0 0 0 6 -1 0 0 2)
+    (accept "::1" "::1" 0 6 0 0 0 1 5 -1 0 0 3)
+    (accept "2001:db8::1" "2001:db8::1" 0 6 536939960 0 0 1 132 -1 0 0 11)
+    (accept "2001:DB8::ABCD" "2001:db8::abcd" 0 6 536939960 0 0 43981 132 -1 0 0 14)
+    (accept "FE80::1" "fe80::1" 0 6 4269801472 0 0 1 12 -1 0 0 7)
+    (accept "ff02::1" "ff02::1" 0 6 4278321152 0 0 1 80 -1 0 0 7)
+    (accept "fc00::1" "fc00::1" 0 6 4227858432 0 0 1 4 -1 0 0 7)
+    (accept "::ffff:192.0.2.128" "::ffff:192.0.2.128" 0 6 0 0 65535 3221226112 164 -1 0 0 18)
+    (accept "::ffff:8.8.8.8" "::ffff:8.8.8.8" 0 6 0 0 65535 134744072 96 -1 0 0 14)
+    (accept "1:2:3:4:5:6:192.0.2.1" "1:2:3:4:5:6:c000:201" 0 6 65538 196612 327686 3221225985 64 -1 0 0 20)
+    (refuse "1::2::3" 0 -7 4)
+    (refuse "12345::" 0 -6 4)
+    (refuse "1:2:3:4:5:192.0.2.1" 0 -8 19)
+    (refuse "192.0.2.1::" 0 -3 9)
+    (refuse ":::" 0 -7 2)
+    (refuse ":1:2:3:4:5:6:7" 0 -7 0)
+    (refuse "1:2:3:4:5:6:7:" 0 -7 13)
+    (refuse "1:2:3:4:5:6:7:8:9" 0 -7 15)
+    (refuse "1:2:3:4:5:6:7:8::" 0 -7 15)
+    (accept "1:2:3:4:5:6:7::" "1:2:3:4:5:6:7:0" 0 6 65538 196612 327686 458752 64 -1 0 0 15)
+    (refuse "gggg::" 0 -6 0)
+    0))
+
+;; RFC 5952 section 4 tie breaking, single zero never compressed.
+(def test-5952 () -> i64
+  (progn
+    (accept "2001:db8:0:0:1:0:0:1" "2001:db8::1:0:0:1" 0 6 536939960 0 65536 1 132 -1 0 0 17)
+    (accept "2001:db8:0:1:1:1:1:1" "2001:db8:0:1:1:1:1:1" 0 6 536939960 1 65537 65537 132 -1 0 0 20)
+    (accept "0:0:0:0:0:0:0:1" "::1" 0 6 0 0 0 1 5 -1 0 0 3)
+    (accept "0:0:0:0:0:0:0:0" "::" 0 6 0 0 0 0 6 -1 0 0 2)
+    (accept "2001:0db8:0000:0000:0000:0000:0000:0001" "2001:db8::1" 0 6 536939960 0 0 1 132 -1 0 0 11)
+    (accept "1:0:0:4::8" "1:0:0:4::8" 0 6 65536 4 0 8 64 -1 0 0 10)
+    0))
+
+;; RFC 6874 zone identifiers behind FLAG-ALLOW-ZONE only.
+(def test-zone () -> i64
+  (progn
+    (accept "fe80::1%eth0" "fe80::1%eth0" 1 6 4269801472 0 0 1 268 8 4 1 12)
+    (accept "fe80::1%0" "fe80::1%0" 1 6 4269801472 0 0 1 268 8 1 1 9)
+    (accept "fe80::1%a-b.c_d~e" "fe80::1%a-b.c_d~e" 1 6 4269801472 0 0 1 268 8 9 1 17)
+    (refuse "fe80::1%eth0" 0 -3 7)
+    (refuse "1.2.3.4%eth0" 1 -9 7)
+    (refuse "fe80::1%" 1 -9 8)
+    (refuse "fe80::1%eth/0" 1 -9 11)
+    (refuse "fe80::1%a%b" 1 -9 9)
+    (refuse "fe80::1%%" 1 -9 8)
+    (refuse "%eth0" 1 -2 0)
+    0))
+
+;; IANA IPv4 special prefixes, each with exact flags and wire words.
+(def test-special-v4 () -> i64
+  (progn
+    (accept "0.0.0.1" "0.0.0.1" 0 4 1 0 0 0 4 -1 0 0 7)
+    (accept "1.0.0.0" "1.0.0.0" 0 4 16777216 0 0 0 64 -1 0 0 7)
+    (accept "127.1.2.3" "127.1.2.3" 0 4 2130772483 0 0 0 5 -1 0 0 9)
+    (accept "128.0.0.1" "128.0.0.1" 0 4 2147483649 0 0 0 64 -1 0 0 9)
+    (accept "169.254.0.1" "169.254.0.1" 0 4 2851995649 0 0 0 12 -1 0 0 11)
+    (accept "169.255.0.1" "169.255.0.1" 0 4 2852061185 0 0 0 64 -1 0 0 11)
+    (accept "172.16.0.1" "172.16.0.1" 0 4 2886729729 0 0 0 4 -1 0 0 10)
+    (accept "172.31.255.255" "172.31.255.255" 0 4 2887778303 0 0 0 4 -1 0 0 14)
+    (accept "172.32.0.1" "172.32.0.1" 0 4 2887778305 0 0 0 64 -1 0 0 10)
+    (accept "172.15.0.1" "172.15.0.1" 0 4 2886664193 0 0 0 64 -1 0 0 10)
+    (accept "192.0.0.9" "192.0.0.9" 0 4 3221225481 0 0 0 64 -1 0 0 9)
+    (accept "192.0.0.10" "192.0.0.10" 0 4 3221225482 0 0 0 64 -1 0 0 10)
+    (accept "192.0.0.8" "192.0.0.8" 0 4 3221225480 0 0 0 4 -1 0 0 9)
+    (accept "192.0.0.11" "192.0.0.11" 0 4 3221225483 0 0 0 4 -1 0 0 10)
+    (accept "192.0.1.1" "192.0.1.1" 0 4 3221225729 0 0 0 64 -1 0 0 9)
+    (accept "192.0.3.1" "192.0.3.1" 0 4 3221226241 0 0 0 64 -1 0 0 9)
+    (accept "192.168.0.1" "192.168.0.1" 0 4 3232235521 0 0 0 4 -1 0 0 11)
+    (accept "192.169.0.1" "192.169.0.1" 0 4 3232301057 0 0 0 64 -1 0 0 11)
+    (accept "198.18.0.1" "198.18.0.1" 0 4 3323068417 0 0 0 4 -1 0 0 10)
+    (accept "198.19.255.255" "198.19.255.255" 0 4 3323199487 0 0 0 4 -1 0 0 14)
+    (accept "198.20.0.1" "198.20.0.1" 0 4 3323199489 0 0 0 64 -1 0 0 10)
+    (accept "198.17.0.1" "198.17.0.1" 0 4 3323002881 0 0 0 64 -1 0 0 10)
+    (accept "198.51.100.1" "198.51.100.1" 0 4 3325256705 0 0 0 132 -1 0 0 12)
+    (accept "198.51.101.1" "198.51.101.1" 0 4 3325256961 0 0 0 64 -1 0 0 12)
+    (accept "203.0.113.1" "203.0.113.1" 0 4 3405803777 0 0 0 132 -1 0 0 11)
+    (accept "203.0.114.1" "203.0.114.1" 0 4 3405804033 0 0 0 64 -1 0 0 11)
+    (accept "240.0.0.1" "240.0.0.1" 0 4 4026531841 0 0 0 4 -1 0 0 9)
+    (accept "239.255.255.255" "239.255.255.255" 0 4 4026531839 0 0 0 80 -1 0 0 15)
+    (accept "224.0.0.1" "224.0.0.1" 0 4 3758096385 0 0 0 80 -1 0 0 9)
+    (accept "223.255.255.255" "223.255.255.255" 0 4 3758096383 0 0 0 64 -1 0 0 15)
+    (accept "100.64.0.1" "100.64.0.1" 0 4 1681915905 0 0 0 0 -1 0 0 10)
+    (accept "100.127.255.255" "100.127.255.255" 0 4 1686110207 0 0 0 0 -1 0 0 15)
+    (accept "100.63.255.255" "100.63.255.255" 0 4 1681915903 0 0 0 64 -1 0 0 14)
+    (accept "100.128.0.1" "100.128.0.1" 0 4 1686110209 0 0 0 64 -1 0 0 11)
+    (accept "198.171.76.1" "198.171.76.1" 0 4 3333114881 0 0 0 64 -1 0 0 12)
+    (accept "192.88.99.0" "192.88.99.0" 0 4 3227017984 0 0 0 4 -1 0 0 11)
+    (accept "192.88.99.1" "192.88.99.1" 0 4 3227017985 0 0 0 4 -1 0 0 11)
+    (accept "192.88.99.2" "192.88.99.2" 0 4 3227017986 0 0 0 4 -1 0 0 11)
+    (accept "192.88.99.3" "192.88.99.3" 0 4 3227017987 0 0 0 4 -1 0 0 11)
+    (accept "192.88.99.127" "192.88.99.127" 0 4 3227018111 0 0 0 4 -1 0 0 13)
+    (accept "192.88.99.128" "192.88.99.128" 0 4 3227018112 0 0 0 4 -1 0 0 13)
+    (accept "192.88.99.255" "192.88.99.255" 0 4 3227018239 0 0 0 4 -1 0 0 13)
+    (accept "192.88.98.255" "192.88.98.255" 0 4 3227017983 0 0 0 64 -1 0 0 13)
+    (accept "192.88.100.0" "192.88.100.0" 0 4 3227018240 0 0 0 64 -1 0 0 12)
+    (accept "192.31.196.1" "192.31.196.1" 0 4 3223307265 0 0 0 64 -1 0 0 12)
+    (accept "192.52.193.1" "192.52.193.1" 0 4 3224682753 0 0 0 64 -1 0 0 12)
+    (accept "192.175.48.1" "192.175.48.1" 0 4 3232706561 0 0 0 64 -1 0 0 12)
+    0))
+
+;; IANA IPv6 special prefixes plus mapped and 6to4 embedded classes.
+(def test-special-v6 () -> i64
+  (progn
+    (accept "64:ff9b:1::1" "64:ff9b:1::1" 0 6 6619035 65536 0 1 4 -1 0 0 12)
+    (accept "64:ff9b:1:ffff::1" "64:ff9b:1:ffff::1" 0 6 6619035 131071 0 1 4 -1 0 0 17)
+    (accept "64:ff9b::1" "64:ff9b::1" 0 6 6619035 0 0 1 64 -1 0 0 10)
+    (accept "100::1" "100::1" 0 6 16777216 0 0 1 4 -1 0 0 6)
+    (accept "100::ffff:ffff:ffff:ffff" "100::ffff:ffff:ffff:ffff" 0 6 16777216 0 4294967295 4294967295 4 -1 0 0 24)
+    (accept "100:0:0:1::1" "100:0:0:1::1" 0 6 16777216 1 0 1 4 -1 0 0 12)
+    (accept "100:0:0:1::" "100:0:0:1::" 0 6 16777216 1 0 0 4 -1 0 0 11)
+    (accept "100:0:0:1:ffff:ffff:ffff:ffff" "100::1:ffff:ffff:ffff:ffff" 0 6 16777216 1 4294967295 4294967295 4 -1 0 0 26)
+    (accept "100:0:0:2::1" "100:0:0:2::1" 0 6 16777216 2 0 1 64 -1 0 0 12)
+    (accept "2001::1" "2001::1" 0 6 536936448 0 0 1 4 -1 0 0 7)
+    (accept "2001:1::1" "2001:1::1" 0 6 536936449 0 0 1 64 -1 0 0 9)
+    (accept "2001:1::2" "2001:1::2" 0 6 536936449 0 0 2 64 -1 0 0 9)
+    (accept "2001:1::3" "2001:1::3" 0 6 536936449 0 0 3 64 -1 0 0 9)
+    (accept "5f00::" "5f00::" 0 6 1593835520 0 0 0 4 -1 0 0 6)
+    (accept "5f00::1" "5f00::1" 0 6 1593835520 0 0 1 4 -1 0 0 7)
+    (accept "5f00:8000::1" "5f00:8000::1" 0 6 1593868288 0 0 1 4 -1 0 0 12)
+    (accept "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff" "5f00:ffff:ffff:ffff:ffff:ffff:ffff:ffff" 0 6 1593901055 4294967295 4294967295 4294967295 4 -1 0 0 39)
+    (accept "5f01::1" "5f01::1" 0 6 1593901056 0 0 1 64 -1 0 0 7)
+    (accept "5eff::1" "5eff::1" 0 6 1593769984 0 0 1 64 -1 0 0 7)
+    (accept "2001:3::1" "2001:3::1" 0 6 536936451 0 0 1 64 -1 0 0 9)
+    (accept "2001:4:112::1" "2001:4:112::1" 0 6 536936452 17956864 0 1 64 -1 0 0 13)
+    (accept "2001:20::1" "2001:20::1" 0 6 536936480 0 0 1 64 -1 0 0 10)
+    (accept "2001:30::1" "2001:30::1" 0 6 536936496 0 0 1 64 -1 0 0 10)
+    (accept "2001:2::1" "2001:2::1" 0 6 536936450 0 0 1 4 -1 0 0 9)
+    (accept "2001:10::1" "2001:10::1" 0 6 536936464 0 0 1 4 -1 0 0 10)
+    (accept "3fff::1" "3fff::1" 0 6 1073676288 0 0 1 132 -1 0 0 7)
+    (accept "3fff:fff::1" "3fff:fff::1" 0 6 1073680383 0 0 1 132 -1 0 0 11)
+    (accept "3fff:1000::1" "3fff:1000::1" 0 6 1073680384 0 0 1 64 -1 0 0 12)
+    (accept "2002:808:808::1" "2002:808:808::1" 0 6 537004040 134742016 0 1 4 -1 0 0 15)
+    (accept "2002:a00:1::1" "2002:a00:1::1" 0 6 537004544 65536 0 1 4 -1 0 0 13)
+    (accept "2002:7f00:1::1" "2002:7f00:1::1" 0 6 537034496 65536 0 1 5 -1 0 0 14)
+    (accept "2002:a9fe:1::1" "2002:a9fe:1::1" 0 6 537045502 65536 0 1 12 -1 0 0 14)
+    (accept "2002:c0a8:101::1" "2002:c0a8:101::1" 0 6 537051304 16842752 0 1 4 -1 0 0 16)
+    (accept "2002::1" "2002::1" 0 6 537001984 0 0 1 6 -1 0 0 7)
+    (accept "2002:ffff:ffff::1" "2002:ffff:ffff::1" 0 6 537067519 4294901760 0 1 4 -1 0 0 17)
+    (accept "2002:c000:201::1" "2002:c000:201::1" 0 6 537051136 33619968 0 1 132 -1 0 0 16)
+    (accept "2002:e000:1::1" "2002:e000:1::1" 0 6 537059328 65536 0 1 20 -1 0 0 14)
+    (accept "fd00::1" "fd00::1" 0 6 4244635648 0 0 1 4 -1 0 0 7)
+    (accept "fec0::1" "fec0::1" 0 6 4273995776 0 0 1 64 -1 0 0 7)
+    (accept "2001:4860:4860::8888" "2001:4860:4860::8888" 0 6 536954976 1214251008 0 34952 64 -1 0 0 20)
+    (accept "2620:4f:8000::1" "2620:4f:8000::1" 0 6 639631439 2147483648 0 1 64 -1 0 0 15)
+    (accept "::ffff:8.8.8.8" "::ffff:8.8.8.8" 0 6 0 0 65535 134744072 96 -1 0 0 14)
+    (accept "::ffff:10.0.0.1" "::ffff:10.0.0.1" 0 6 0 0 65535 167772161 36 -1 0 0 15)
+    (accept "::ffff:127.0.0.1" "::ffff:127.0.0.1" 0 6 0 0 65535 2130706433 37 -1 0 0 16)
+    (accept "::ffff:192.88.99.2" "::ffff:192.88.99.2" 0 6 0 0 65535 3227017986 36 -1 0 0 18)
+    (accept "::ffff:192.88.99.1" "::ffff:192.88.99.1" 0 6 0 0 65535 3227017985 36 -1 0 0 18)
+    (accept "::ffff:192.88.99.255" "::ffff:192.88.99.255" 0 6 0 0 65535 3227018239 36 -1 0 0 20)
+    (accept "::ffff:192.88.98.1" "::ffff:192.88.98.1" 0 6 0 0 65535 3227017729 96 -1 0 0 18)
+    (accept "::192.0.2.1" "::c000:201" 0 6 0 0 0 3221225985 64 -1 0 0 10)
+    (accept "2001:1::4" "2001:1::4" 0 6 536936449 0 0 4 4 -1 0 0 9)
+    (accept "2001:1::0" "2001:1::" 0 6 536936449 0 0 0 4 -1 0 0 8)
+    (accept "2001:1:1::1" "2001:1:1::1" 0 6 536936449 65536 0 1 4 -1 0 0 11)
+    (accept "2001:0::1" "2001::1" 0 6 536936448 0 0 1 4 -1 0 0 7)
+    (accept "2001:db8::1" "2001:db8::1" 0 6 536939960 0 0 1 132 -1 0 0 11)
+    (accept "2001:db9::1" "2001:db9::1" 0 6 536939961 0 0 1 64 -1 0 0 11)
+    (accept "2001::1" "2001::1" 0 6 536936448 0 0 1 4 -1 0 0 7)
+    (accept "2001:4:113::1" "2001:4:113::1" 0 6 536936452 18022400 0 1 4 -1 0 0 13)
+    (accept "2001:3:0:1::1" "2001:3:0:1::1" 0 6 536936451 1 0 1 64 -1 0 0 13)
+    0))
+
+;; Left-to-right first failure with percent, plus grammar edges.
+(def test-left-right () -> i64
+  (progn
+    (refuse "gggg::1%eth0" 0 -6 0)
+    (refuse "gggg::1%eth0" 1 -6 0)
+    (refuse "999.1.1.1%x" 0 -4 0)
+    (refuse "999.1.1.1%x" 1 -4 0)
+    (refuse ":::%x" 0 -7 2)
+    (refuse ":::%x" 1 -7 2)
+    (refuse "1.2.3.4%eth0" 0 -3 7)
+    (refuse "%eth0" 0 -2 0)
+    (refuse "1::2::3%eth0" 0 -7 4)
+    (refuse "01.2.3.4%eth0" 0 -4 1)
+    (refuse "12345::%eth0" 0 -6 4)
+    (refuse "1:2:3:4:5:6:7" 0 -7 13)
+    (refuse "1:2:3:4:5:6:7:8x" 0 -6 15)
+    (refuse "1:2:3:4:5:6:7:192.0.2.1" 0 -8 14)
+    (refuse "fe80::1%a b" 1 -9 9)
+    (refuse "fe80::1%a@b" 1 -9 9)
+    (refuse "1.2.3.256" 0 -4 6)
+    (refuse "1.2.3.04" 0 -4 7)
+    (refuse "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" 0 -7 39)
+    (refuse "::ffff:999.1.1.1" 0 -8 7)
+    0))
+
+;; Classifications, equality, bytes and canonical sizes.
+(def test-class () -> i64
+  (let* ((v4 (bytes "ZZZZ127.0.0.1XX"))
+         ((m4 !i64-vec) (ip/ip-validate-into v4 4 13 0 (i64-vec-make 14 171)))
+         (v6 (bytes "ZZZZ::1XX"))
+         ((m6 !i64-vec) (ip/ip-validate-into v6 4 7 0 (i64-vec-make 14 171)))
+         (vz (bytes "ZZZZfe80::1%eth0XX"))
+         ((mz !i64-vec) (ip/ip-validate-into vz 4 16 1 (i64-vec-make 14 171))))
+    (progn
+      (yes! "v4 loopback" (ip/is-loopback m4))
+      (yes! "v4 private" (ip/is-private m4))
+      (yes! "v4 not global" (not (ip/is-global m4)))
+      (yes! "v4 not unspecified" (not (ip/is-unspecified m4)))
+      (yes! "v4 not link" (not (ip/is-link-local m4)))
+      (yes! "v4 not multi" (not (ip/is-multicast m4)))
+      (yes! "v4 not mapped" (not (ip/is-v4-mapped m4)))
+      (yes! "v4 not doc" (not (ip/is-doc m4)))
+      (yes! "v6 loopback" (ip/is-loopback m6))
+      (yes! "v6 private" (ip/is-private m6))
+      (yes! "v6 not global" (not (ip/is-global m6)))
+      (yes! "zone present" (ip/has-zone mz))
+      (yes! "zone alias" (ip/ip-has-zone mz))
+      (eq! "zone start" (ip/zone-start mz) 12)
+      (eq! "zone start alias" (ip/ip-zone-start mz) 12)
+      (eq! "zone len" (ip/zone-len mz) 4)
+      (eq! "zone len alias" (ip/ip-zone-len mz) 4)
+      (yes! "zone global false" (not (ip/is-global mz)))
+      (yes! "equal same" (ip/ip-equal? v4 4 13 v4 4 13 0))
+      (yes! "equal spelling" (ip/ip-equal? (bytes "2001:0db8::0001") 0 15 (bytes "2001:db8::1") 0 11 0))
+      (yes! "not equal v4 mapped" (not (ip/ip-equal? (bytes "192.0.2.1") 0 9 (bytes "::ffff:192.0.2.1") 0 15 0)))
+      (yes! "not equal zone" (not (ip/ip-equal? vz 4 16 (bytes "fe80::1%eth1") 0 12 1)))
+      (eq! "err msg len" (len (ip/ip-err-msg -4)) (len "invalid IPv4 octet"))
+      0)))
+
+;; Slices ending exactly at the buffer end (no suffix) and starting at zero.
+(def test-edges () -> i64
+  (let* ((a (bytes "8.8.8.8")) ((m !i64-vec) (ip/ip-validate-into a 0 7 0 (i64-vec-make 12 -1)))
+         (b (bytes "::1")) ((n !i64-vec) (ip/ip-validate-into b 0 3 0 (i64-vec-make 12 -1)))
+         ((o !u8-vec) (ip/ip-emit-into (u8-vec-make 3 0) 0 b 0 3 0)))
+    (progn
+      (eq! "edge v4 rc" (ip/ip-meta-rc m) 0)
+      (eq! "edge v4 ver" (ip/ip-version m) 4)
+      (eq! "edge v6 rc" (ip/ip-meta-rc n) 0)
+      (yes! "edge emit" (= (u8-vec-ref o 0) 58))
+      0)))
+
+;; Bad bounds never enter scanners or stores, even with i64 extrema.
+(def- bad-bounds ((sp i64) (end i64) (flags i64) (wp i64)) -> i64
+  (let* ((src (bytes "ZZZZ8.8.8.8XX"))
+         ((m !i64-vec) (ip/ip-validate-into src sp end flags (i64-vec-make 14 171)))
+         ((out !u8-vec) (ip/ip-emit-into (u8-vec-make 32 170) wp src sp end flags))
+         ((bin !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 32 170) wp src sp end flags)))
+    (progn
+      (eq! "bad bounds scalar" (ip/ip-validate src sp end flags) -1)
+      (yes! "bad bounds predicate" (not (ip/ip-valid? src sp end flags)))
+      (eq! "bad bounds size" (ip/ip-wire-size src sp end flags) -1)
+      (eq! "bad bounds meta rc" (ip/ip-meta-rc m) -1)
+      (yes! "bad bounds reset" (slots? m 0 12 -1))
+      (yes! "bad bounds extension" (slots? m 12 14 171))
+      (yes! "bad bounds output" (canary? out 0 32 170))
+      (yes! "bad bounds bytes" (canary? bin 0 32 170))
+      0)))
+;; All short meta lengths leave the vector fully untouched.
+(def- short-meta-loop ((n i64)) -> i64
+  (if (>= n 12) 0
+    (let* ((src (bytes "8.8.8.8"))
+           ((m !i64-vec) (ip/ip-validate-into src 0 7 0 (i64-vec-make n 171))))
+      (progn (eq! "short rc" (ip/ip-meta-rc m) -1)
+             (yes! "short untouched" (slots? m 0 n 171))
+             (short-meta-loop (+ n 1))))))
+;; Negative and extreme write offsets leave output untouched.
+(def- bad-wp ((wp i64)) -> i64
+  (let* ((src (bytes "ZZZZ8.8.8.8XX"))
+         ((out !u8-vec) (ip/ip-emit-into (u8-vec-make 32 170) wp src 4 11 0))
+         ((bin !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 32 170) wp src 4 11 0)))
+    (progn
+      (yes! "write bounds emit" (canary? out 0 32 170))
+      (yes! "write bounds bytes" (canary? bin 0 32 170))
+      0)))
+;; Extreme 64-bit metadata slots fail closed without boxing.
+(def test-extreme () -> i64
+  (let* ((mx 9223372036854775807) (mn -9223372036854775808)
+         (big 1152921504606846976)
+         ((c !i64-vec)
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 0) 7 mx) 2 4)))
+    (progn
+      (eq! "corrupt flags version" (ip/ip-version c) 4)
+      (eq! "corrupt flags" (ip/ip-flags c) -1)
+      (yes! "corrupt loopback" (not (ip/is-loopback c)))
+      (yes! "corrupt zone" (not (ip/has-zone c)))
+      (eq! "corrupt zone start" (ip/zone-start c) -1)
+      (eq! "corrupt zone len" (ip/zone-len c) 0)
+      (let (((d !i64-vec)
+             (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 mn) 1 0)))
+        (eq! "min rc" (ip/ip-meta-rc d) -1))
+      (let (((e !i64-vec)
+             (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 big) 1 0)))
+        (eq! "big rc" (ip/ip-meta-rc e) -1))
+      (let (((g !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 0) 10 0)))
+        (eq! "gated no-zone len" (ip/zone-len (i64-vec-set g 9 123)) 0))
+      (let (((g !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 0) 10 0)))
+        (eq! "gated no-zone start" (ip/zone-start g) -1))
+      (let (((h !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 0) 10 1)))
+        (eq! "gated zone len" (ip/zone-len (i64-vec-set h 9 5)) 5))
+      (let (((k !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 0) 10 2)))
+        (eq! "gated bad hz len" (ip/zone-len k) -1))
+      0)))
+;; Caller bounds, flags, short vectors and write offsets.
+(def test-caller () -> i64
+  (progn
+    (eq! "zone flag" (ip/FLAG-ALLOW-ZONE) 1)
+    (bad-bounds -1 11 0 7) (bad-bounds 4 14 0 7) (bad-bounds 11 4 0 7)
+    (bad-bounds 4 -1 0 7) (bad-bounds 4 11 -1 7) (bad-bounds 4 11 2 7)
+    (bad-bounds -1152921504606846976 11 0 7)
+    (bad-bounds 4 1152921504606846975 0 7)
+    (bad-bounds 1152921504606846975 1152921504606846975 0 7)
+    (bad-bounds 4 11 1152921504606846975 7)
+    (bad-wp -1) (bad-wp 33) (bad-wp 32)
+    (bad-wp -1152921504606846976) (bad-wp 1152921504606846975)
+    (short-meta-loop 0)
+    (test-extreme)
+    0))
+
+;; Embedded dotted-quad tail limits: no-DC needs exactly six hextets and
+;; double-colon allows at most five hextets before the tail. Both sides of
+;; every boundary are pinned so off-by-one and narrowing mutants die.
+(def test-embedded () -> i64
+  (progn
+    (accept "1::c000:201" "1::c000:201" 0 6 65536 0 0 3221225985 64 -1 0 0 11)
+    (accept "::192.0.2.1" "::c000:201" 0 6 0 0 0 3221225985 64 -1 0 0 10)
+    (accept "1::192.0.2.1" "1::c000:201" 0 6 65536 0 0 3221225985 64 -1 0 0 11)
+    (accept "1:2::192.0.2.1" "1:2::c000:201" 0 6 65538 0 0 3221225985 64 -1 0 0 13)
+    (accept "1:2:3::192.0.2.1" "1:2:3::c000:201" 0 6 65538 196608 0 3221225985 64 -1 0 0 15)
+    (accept "1:2:3:4::192.0.2.1" "1:2:3:4::c000:201" 0 6 65538 196612 0 3221225985 64 -1 0 0 17)
+    (accept "1:2:3:4:5::192.0.2.1" "1:2:3:4:5:0:c000:201" 0 6 65538 196612 327680 3221225985 64 -1 0 0 20)
+    (accept "1::1:2:192.0.2.1" "1::1:2:c000:201" 0 6 65536 0 65538 3221225985 64 -1 0 0 15)
+    (accept "1::1:2:3:192.0.2.1" "1::1:2:3:c000:201" 0 6 65536 1 131075 3221225985 64 -1 0 0 17)
+    (accept "1::1:2:3:4:192.0.2.1" "1:0:1:2:3:4:c000:201" 0 6 65536 65538 196612 3221225985 64 -1 0 0 20)
+    (accept "1:2:3:4:5:6:192.0.2.1" "1:2:3:4:5:6:c000:201" 0 6 65538 196612 327686 3221225985 64 -1 0 0 20)
+    (refuse "1:2:3:4:5:192.0.2.1" 0 -8 19)
+    (refuse "1:2:3:4:5:6:7:192.0.2.1" 0 -8 14)
+    (refuse "1:2:3:4:5:6::192.0.2.1" 0 -8 13)
+    (refuse "1:2:3:4::1:2:192.0.2.1" 0 -8 13)
+    (refuse "1::1:2:3:4:5:192.0.2.1" 0 -8 13)
+    (refuse "::192.0.2.256" 0 -8 10)
+    (refuse "1::192.0.2.01" 0 -8 12)
+    0))
+
+;; Test zone byte predicate mirroring RFC 6874 unreserved set.
+(def- zone-ok? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122)) (fx= b 45) (fx= b 46)
+      (fx= b 95) (fx= b 126)))
+;; One zone byte at every position: single, middle and trailing.
+(def- zone-one ((b i64)) -> i64
+  (if (zone-ok? b)
+    (progn
+      (accept (cat "fe80::1%" (chr b)) (cat "fe80::1%" (chr b)) 1 6 4269801472 0 0 1 268 8 1 1 9)
+      (accept (cat "fe80::1%a" (chr b) "b") (cat "fe80::1%a" (chr b) "b") 1 6 4269801472 0 0 1 268 8 3 1 11)
+      (accept (cat "fe80::1%ab" (chr b)) (cat "fe80::1%ab" (chr b)) 1 6 4269801472 0 0 1 268 8 3 1 11))
+    (progn
+      (refuse (cat "fe80::1%" (chr b)) 1 -9 8)
+      (refuse (cat "fe80::1%a" (chr b) "b") 1 -9 9)
+      (refuse (cat "fe80::1%ab" (chr b)) 1 -9 10))))
+;; Sweep every byte 0..255 so any single-byte widening or narrowing dies.
+(def- zone-sweep ((b i64)) -> i64
+  (if (>= b 256) 0 (progn (zone-one b) (zone-sweep (+ b 1)))))
+;; Zone boundaries: empty, long, second percent and hostile controls.
+(def test-zone-bytes () -> i64
+  (progn
+    (zone-sweep 0)
+    (accept "fe80::1%abcdefghijklmnopqrstuvwxyzABCD" "fe80::1%abcdefghijklmnopqrstuvwxyzABCD" 1 6 4269801472 0 0 1 268 8 30 1 38)
+    (accept "fe80::1%abcdefghij0123456789-._~" "fe80::1%abcdefghij0123456789-._~" 1 6 4269801472 0 0 1 268 8 24 1 32)
+    (refuse "fe80::1%" 1 -9 8)
+    (refuse "fe80::1%%" 1 -9 8)
+    (refuse "fe80::1%a%b" 1 -9 9)
+    (refuse "1.2.3.4%eth0" 1 -9 7)
+    (refuse "fe80::1%eth/0" 1 -9 11)
+    0))
+
+;; Prefix narrowing sentinels: both halves of every /16 and /24 so a /17
+;; or /25 mask mutant misclassifies exactly one half and fails loudly.
+(def test-prefix-narrowing () -> i64
+  (progn
+    (accept "169.254.127.255" "169.254.127.255" 0 4 2852028415 0 0 0 12 -1 0 0 15)
+    (accept "169.254.128.0" "169.254.128.0" 0 4 2852028416 0 0 0 12 -1 0 0 13)
+    (accept "192.168.127.255" "192.168.127.255" 0 4 3232268287 0 0 0 4 -1 0 0 15)
+    (accept "192.168.128.0" "192.168.128.0" 0 4 3232268288 0 0 0 4 -1 0 0 13)
+    (accept "5f00:7fff::1" "5f00:7fff::1" 0 6 1593868287 0 0 1 4 -1 0 0 12)
+    (accept "2002:7fff::1" "2002:7fff::1" 0 6 537034751 0 0 1 5 -1 0 0 12)
+    (accept "2002:8000::1" "2002:8000::1" 0 6 537034752 0 0 1 4 -1 0 0 12)
+    (accept "192.0.2.127" "192.0.2.127" 0 4 3221226111 0 0 0 132 -1 0 0 11)
+    (accept "192.0.2.128" "192.0.2.128" 0 4 3221226112 0 0 0 132 -1 0 0 11)
+    (accept "198.51.100.127" "198.51.100.127" 0 4 3325256831 0 0 0 132 -1 0 0 14)
+    (accept "198.51.100.128" "198.51.100.128" 0 4 3325256832 0 0 0 132 -1 0 0 14)
+    (accept "203.0.113.127" "203.0.113.127" 0 4 3405803903 0 0 0 132 -1 0 0 13)
+    (accept "203.0.113.128" "203.0.113.128" 0 4 3405803904 0 0 0 132 -1 0 0 13)
+    (accept "192.0.0.127" "192.0.0.127" 0 4 3221225599 0 0 0 4 -1 0 0 11)
+    (accept "192.0.0.128" "192.0.0.128" 0 4 3221225600 0 0 0 4 -1 0 0 11)
+    (accept "192.31.196.127" "192.31.196.127" 0 4 3223307391 0 0 0 64 -1 0 0 14)
+    (accept "192.31.196.128" "192.31.196.128" 0 4 3223307392 0 0 0 64 -1 0 0 14)
+    (accept "192.52.193.128" "192.52.193.128" 0 4 3224682880 0 0 0 64 -1 0 0 14)
+    (accept "192.175.48.128" "192.175.48.128" 0 4 3232706688 0 0 0 64 -1 0 0 14)
+    (accept "192.88.99.127" "192.88.99.127" 0 4 3227018111 0 0 0 4 -1 0 0 13)
+    (accept "192.88.99.128" "192.88.99.128" 0 4 3227018112 0 0 0 4 -1 0 0 13)
+    0))
+
+;; Mapped addresses with zones: exact canonical bytes, exact-fit capacity
+;; and NUL bordering. A one-byte short buffer must stay 170-filled.
+(def- mapped-fit ((s str) (expected str) (flags i64) (w3 i64)
+                  (want i64) (zl i64) (clen i64)) -> i64
+  (let* ((src (bytes s)) (n (u8-vec-len src))
+         ((m !i64-vec) (ip/ip-validate-into src 0 n flags (i64-vec-make 12 -1)))
+         ((exact !u8-vec) (ip/ip-emit-into (u8-vec-make clen 170) 0 src 0 n flags))
+         ((short !u8-vec) (ip/ip-emit-into (u8-vec-make (- clen 1) 170) 0 src 0 n flags))
+         ((bin !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 16 170) 0 src 0 n flags)))
+    (progn
+      (eq! "mapped flags" (ip/ip-flags m) want)
+      (eq! "mapped zone len" (ip/zone-len m) zl)
+      (eq! "mapped wire size" (ip/ip-wire-size src 0 n flags) clen)
+      (yes! "mapped exact bytes" (wire? exact 0 expected 0))
+      (yes! "mapped short untouched" (canary? short 0 (- clen 1) 170))
+      (yes! "mapped bin w3" (= (u8-vec-ref bin 12) (/ w3 16777216)))
+      0)))
+;; NUL and control bytes bordering a mapped zone must refuse with -9 and
+;; every emitter must leave its destination untouched.
+(def test-mapped-zone () -> i64
+  (let* ((ok (bytes "::ffff:8.8.8.8%eth0"))
+         (bad0 (bytes (cat "::ffff:8.8.8.8%" (chr 0))))
+          (bad1 (bytes (cat "::ffff:8.8.8.8%a" (chr 0) "b")))
+          (bad2 (bytes (cat "::ffff:8.8.8.8%ab" (chr 0))))
+          (badc (bytes (cat "::ffff:8.8.8.8%" (chr 31))))
+          (badd (bytes (cat "::ffff:8.8.8.8%" (chr 127))))
+          (badh (bytes (cat "::ffff:8.8.8.8%" (chr 128))))
+         ((out !u8-vec) (u8-vec-make 64 170)))
+    (progn
+      (mapped-fit "::ffff:8.8.8.8%eth0" "::ffff:8.8.8.8%eth0" 1 134744072 352 4 19)
+      (mapped-fit "::ffff:10.0.0.1%eth0" "::ffff:10.0.0.1%eth0" 1 167772161 292 4 20)
+      (mapped-fit "::ffff:192.88.99.2%eth0" "::ffff:192.88.99.2%eth0" 1 3227017986 292 4 23)
+      (eq! "mapped nul start" (ip/ip-validate bad0 0 (u8-vec-len bad0) 1) -9)
+      (eq! "mapped nul mid" (ip/ip-validate bad1 0 (u8-vec-len bad1) 1) -9)
+      (eq! "mapped nul end" (ip/ip-validate bad2 0 (u8-vec-len bad2) 1) -9)
+      (eq! "mapped ctl" (ip/ip-validate badc 0 (u8-vec-len badc) 1) -9)
+      (eq! "mapped del" (ip/ip-validate badd 0 (u8-vec-len badd) 1) -9)
+      (eq! "mapped hi" (ip/ip-validate badh 0 (u8-vec-len badh) 1) -9)
+      (let (((o1 !u8-vec) (ip/ip-emit-into out 0 bad0 0 (u8-vec-len bad0) 1)))
+        (yes! "mapped nul emit untouched" (canary? o1 0 64 170)))
+      (eq! "mapped ok rc" (ip/ip-validate ok 0 (u8-vec-len ok) 1) 0)
+      0)))
+
+;; Exact 4-byte IPv4 binary buffers: fit writes every byte, one short and
+;; every refusal leave the canary untouched. Also checks nonzero wp.
+(def- exact4 ((s str) (w0 i64)) -> i64
+  (let* ((src (bytes s)) (n (u8-vec-len src))
+         ((fit !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 4 170) 0 src 0 n 0))
+         ((short !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 3 170) 0 src 0 n 0))
+         ((at1 !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 5 170) 1 src 0 n 0))
+         ((short1 !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 4 170) 1 src 0 n 0))
+         (bad (bytes "999.1.1.1"))
+          ((eout !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 4 170) 0 bad 0 9 0)))
+    (progn
+      (yes! "exact fit bytes" (v4-bytes-ok? fit 0 w0))
+      (yes! "one short untouched" (canary? short 0 3 170))
+      (yes! "at1 bytes" (v4-bytes-ok? at1 1 w0))
+      (yes! "at1 prefix" (= (u8-vec-ref at1 0) 170))
+      (yes! "at1 short untouched" (canary? short1 0 4 170))
+      (yes! "error exact untouched" (canary? eout 0 4 170))
+      0)))
+;; Exact bytes for representative IPv4 words including boundaries.
+(def test-v4-exact () -> i64
+  (progn
+    (exact4 "0.0.0.0" 0)
+    (exact4 "255.255.255.255" 4294967295)
+    (exact4 "192.88.99.2" 3227017986)
+    (exact4 "100.64.0.1" 1681915905)
+    (exact4 "192.0.2.128" 3221226112)
+    0))
+
+;; Reuse both affine buffers; scalar calls share the hot loop.
+(def- gc-spin ((v4 &u8-vec) (v6 &u8-vec) (bad &u8-vec) (vz &u8-vec)
+               (m !i64-vec) (out !u8-vec) (bin !u8-vec) (n i64)) -> i64
+  (if (= n 0) (ip/ip-meta-rc m)
+    (let* ((r (ip/ip-validate v4 0 (u8-vec-len v4) 0))
+           (q (ip/ip-wire-size v6 0 (u8-vec-len v6) 0))
+           (v (ip/ip-valid? vz 0 (u8-vec-len vz) 1))
+           ((m0 !i64-vec) (ip/ip-validate-into bad 0 (u8-vec-len bad) 0 m))
+           (br (ip/ip-meta-rc m0))
+           ((m1 !i64-vec) (ip/ip-validate-into v4 0 (u8-vec-len v4) 0 m0))
+           ((o0 !u8-vec) (ip/ip-emit-into out 0 v4 0 (u8-vec-len v4) 0))
+           ((o1 !u8-vec) (ip/ip-emit-into o0 0 bad 0 (u8-vec-len bad) 0))
+           ((b0 !u8-vec) (ip/ip-to-bytes-into bin 0 v6 0 (u8-vec-len v6) 0))
+           (e (ip/ip-equal? v4 0 (u8-vec-len v4) v4 0 (u8-vec-len v4) 0)))
+      (if (and (= r 0) (> q 0) v (= br -4) (= (u8-vec-ref o1 0) 56)
+               (= (i64-vec-ref m1 2) 4) (= (u8-vec-ref b0 0) 32) e)
+        (gc-spin v4 v6 bad vz m1 o1 b0 (- n 1))
+        -99))))
+;; Single exported reuse probe; short and long runs must allocate equally.
+(def gc-probe ((n i64)) -> i64
+  (let* ((v4 (bytes "8.8.8.8")) (v6 (bytes "2001:db8::1"))
+         (bad (bytes "01.2.3.4")) (vz (bytes "fe80::1%eth0"))
+         ((m !i64-vec) (ip/ip-validate-into v4 0 7 0 (ip/ip-meta-new)))
+         ((out !u8-vec) (u8-vec-make 32 170))
+         ((bin !u8-vec) (u8-vec-make 32 170)))
+    (gc-spin v4 v6 bad vz m out bin n)))
+
+;; Constant-stack stress over the longest inputs, reusing all vectors.
+(def- stress ((n i64) (v4 &u8-vec) (v6 &u8-vec) (vz &u8-vec)
+              (m !i64-vec) (o !u8-vec) (b !u8-vec) (acc i64)) -> i64
+  (if (<= n 0) acc
+    (let* (((m1 !i64-vec) (ip/ip-validate-into v4 0 15 0 m))
+           (a (i64-vec-ref m1 7))
+           ((m2 !i64-vec) (ip/ip-validate-into v6 0 45 0 m1))
+           (c (i64-vec-ref m2 7))
+           ((m3 !i64-vec) (ip/ip-validate-into vz 0 12 1 m2))
+           (d (i64-vec-ref m3 7))
+           ((o1 !u8-vec) (ip/ip-emit-into o 0 v6 0 45 0))
+           (e (u8-vec-ref o1 0))
+           ((b1 !u8-vec) (ip/ip-to-bytes-into b 0 v6 0 45 0))
+           (f (u8-vec-ref b1 0)))
+      (stress (- n 1) v4 v6 vz m3 o1 b1 (+ acc (+ (+ a c) (+ (+ d e) f)))))))
+;; 5,000 rounds for compact Wasm32 on a small stack.
+(def stack-rounds ((n i64)) -> i64
+  (stress n (bytes "255.255.255.255") (bytes "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255")
+          (bytes "fe80::1%eth0") (ip/ip-meta-new) (u8-vec-make 48 0) (u8-vec-make 16 0) 0))
+
+;; Early refusals on a 1 MiB window; must not read it all. The timed
+;; --caps io gate in ip_addr_checked_time_test.aln times 10000 rounds.
+(def- refuse-big ((n i64) (big &u8-vec) (m !i64-vec) (o !u8-vec) (acc i64)) -> i64
+  (if (<= n 0) acc
+    (let* (((m1 !i64-vec) (ip/ip-validate-into big 0 1048576 0 m))
+           (a (i64-vec-ref m1 0))
+           ((o1 !u8-vec) (ip/ip-emit-into o 0 big 0 1048576 0))
+           (z (u8-vec-ref o1 0)))
+      (refuse-big (- n 1) big m1 o1 (+ acc (+ a z))))))
+;; Early-refusal status gate exercised by the runner at many rounds.
+(def early-probe ((n i64)) -> str
+  (if (and (= (refuse-big n (u8-vec-make 1048576 97) (ip/ip-meta-new) (u8-vec-make 48 0) 0) (* n -6))
+           (= (refuse-big n (u8-vec-make 1048576 49) (ip/ip-meta-new) (u8-vec-make 48 0) 0) (* n -4)))
+    "IP_EARLY_OK" (error "early refusal status")))
+
+;; FNV-1a style mixing masked to 29 bits so fx* stays in fixnum range.
+;; The digest covers every metadata slot plus every emitted and binary byte,
+;; so swapped or canceling errors cannot collide the way a sum could.
+(def- mix ((h i64) (v i64)) -> i64
+  (fxand (fx+ (fx* h 16777619) (fx+ v 19)) 536870911))
+;; Mix one metadata vector slot by slot.
+(def- mix-vec ((m &i64-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (mix-vec m (fx+ i 1) n (mix h (i64-vec-ref m i)))))
+;; Mix one byte vector byte by byte.
+(def- mix-bytes ((b &u8-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (mix-bytes b (fx+ i 1) n (mix h (u8-vec-ref b i)))))
+;; One deterministic trial mixing every output slot and byte.
+(def- trial ((i i64) (h i64)) -> i64
+  (let* ((kind (byte "0123456789abcdef:.%gZ " (mod i 22)))
+         (s (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (byte "118:f" (mod i 4))) kind)))
+         (v (bytes s)) (fl (mod i 2))
+         ((m !i64-vec) (ip/ip-validate-into v 0 (u8-vec-len v) fl (i64-vec-make 12 -7)))
+         (rc (i64-vec-ref m 0)) (sz (ip/ip-wire-size v 0 (u8-vec-len v) fl))
+         ((out !u8-vec) (ip/ip-emit-into (u8-vec-make 48 170) 2 v 0 (u8-vec-len v) fl))
+         ((bin !u8-vec) (ip/ip-to-bytes-into (u8-vec-make 24 171) 3 v 0 (u8-vec-len v) fl))
+         (eq (if (ip/ip-equal? v 0 (u8-vec-len v) v 0 (u8-vec-len v) fl) 1 0)))
+    (mix-bytes bin 0 24 (mix-bytes out 0 48 (mix-vec m 0 12 (mix (mix (mix h rc) sz) eq))))))
+;; Digest of trials [i..n) starting from the FNV offset.
+(def- digest-loop ((i i64) (n i64) (h i64)) -> i64
+  (if (>= i n) h (digest-loop (+ i 1) n (trial i h))))
+;; Pinned oracle digest; any grammar change must update the pin deliberately.
+(def digest ((i i64) (n i64)) -> i64 (digest-loop i n 18652613))
+
+;; Execute every table, the digest, the stack rounds and probes.
+(def main () -> str
+  (progn (test-v4) (test-v6) (test-5952) (test-zone) (test-special-v4) (test-special-v6) (test-left-right) (test-class) (test-edges) (test-caller)
+         (test-embedded) (test-zone-bytes) (test-prefix-narrowing) (test-mapped-zone) (test-v4-exact)
+         (eq! "stack rounds" (stack-rounds 5000) 3545000) (early-probe 10000) (gc-probe 100)
+         (eq! "digest pin" (digest 0 20000) 434398766))
+  "IP_ADDR_CHECKED_OK ALL_TESTS_PASSED")

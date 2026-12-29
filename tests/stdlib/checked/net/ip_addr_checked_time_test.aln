@@ -1,0 +1,25 @@
+;;; Timed early-refusal gate for ip_addr_checked (--strict-types --caps io).
+;;; Each 1 MiB buffer is invalid inside the bounded address window, so a
+;;; bounded scan refuses in microseconds while a full scan walks 1 MiB.
+;;; The gate times 10000 calls on the invalid-at-byte-0 buffer and requires
+;;; the batch to finish within 25 ms. The pure suite is ip_addr_checked_test.aln.
+(import ip_addr_checked :as ip)
+
+;; Reuse one metadata vector while validating the whole span per iteration.
+(def- spin ((v &u8-vec) (n i64) (m !i64-vec)) -> !i64-vec
+  (if (fx= n 0) m (spin v (fx- n 1) (ip/ip-validate-into v 0 1048576 0 m))))
+
+;; Timed gate for early refusal on 1 MiB hostile spans.
+(def main () -> str !io
+  (let* ((bang (u8-vec-make 1048576 33)) (a (u8-vec-make 1048576 97))
+         (one (u8-vec-make 1048576 49)) ((warm !i64-vec) (spin bang 100 (ip/ip-meta-new)))
+         ((wa !i64-vec) (spin a 10 (ip/ip-meta-new)))
+         ((wo !i64-vec) (spin one 10 (ip/ip-meta-new)))
+         (t0 (sys-time-ns)) ((mb !i64-vec) (spin bang 10000 warm)) (t1 (sys-time-ns))
+         (ns (fx- t1 t0)))
+    (if (and (fx= (ip/ip-meta-rc mb) -3) (fx= (i64-vec-ref mb 1) 0)
+             (fx= (ip/ip-meta-rc wa) -6) (fx= (i64-vec-ref wa 1) 4)
+             (fx= (ip/ip-meta-rc wo) -4) (fx= (i64-vec-ref wo 1) 3)
+             (fx> ns 0) (fx< ns 25000000))
+      "IP_ADDR_CHECKED_TIME_OK"
+      (error (cat "IP_TIME got rc=" (str (ip/ip-meta-rc mb)) " off=" (str (i64-vec-ref mb 1)) " ns=" (str ns))))))
