@@ -417,6 +417,54 @@
          (ok-b (and (pairp lr2) (eq (car lr2) 'err) (s/contains (str (cdr lr2)) "symlink"))))
     (and ok-a ok-b (fx= (active-handles! sess) 0))))
 
+;; Alien's name for the host. An unknown host is an error.
+(def- host-target () -> str !exec
+  (let* ((r (sh/exec-cmd (list "uname" "-sm") "")) (host (s/trim (at r 1))))
+    (cond ((equal host "Linux x86_64") "x86-64-linux")
+          ((equal host "Linux aarch64") "aarch64-linux")
+          ((equal host "Darwin arm64") "aarch64-apple-darwin")
+          (t (error (cat "no Alien target for host '" host "'"))))))
+
+;; True when c is one byte of ASCII whitespace (space, tab, LF, VT, FF, CR).
+(def- ws-byte-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 11) (fx= c 12) (fx= c 13)))
+
+;; Tail-recursively scans bytes of s from index i for LF or CR.
+(def- has-nl-or-cr ((s str) (i i64)) -> bool
+  (cond ((fx>= i (len s)) nil)
+        ((or (fx= (at s i) 10) (fx= (at s i) 13)) t)
+        (t (has-nl-or-cr s (fx+ i 1)))))
+
+;; env_launcher.aln trims whitespace and splits lines, so a daemon path that is empty, starts or ends with ASCII
+;; whitespace, or carries LF/CR cannot round-trip through the line-based sidecar and is refused instead.
+(def- sidecar-path-safe-p ((s str)) -> bool
+  (and (fx> (len s) 0)
+       (not (ws-byte-p (at s 0)))
+       (not (ws-byte-p (at s (fx- (len s) 1))))
+       (not (has-nl-or-cr s 0))))
+
+;; Tail-recursively checks that every env line is non-empty and LF/CR-free, so it survives one sidecar line intact.
+(def- env-lines-safe-p ((ev (list str))) -> bool
+  (if (null ev) t
+      (and (fx> (len (car ev)) 0)
+           (not (has-nl-or-cr (car ev) 0))
+           (not (ws-byte-p (at (car ev) (fx- (len (car ev)) 1))))
+           (env-lines-safe-p (cdr ev)))))
+
+;; Builds the program tmpdir/name, which starts rt-bin after the changes in env: NAME=VALUE sets a variable and NAME alone
+;; removes it. The compiler runs via env -u SHELLOPTS -u BASHOPTS because its cc probe goes through /bin/sh, which an
+;; inherited SHELLOPTS=noexec would silence.
+(def- build-launcher! ((tmpdir str) (name str) (rt-bin str) (env (list str))) -> (? str) (!io !fs !fs-ro !exec !try)
+  (if (not (and (sidecar-path-safe-p rt-bin) (env-lines-safe-p env)))
+    (progn (print "[FAIL] B12: unsupported whitespace/newline in daemon path or env") nil)
+    (let* ((bin-path (sh/path-join tmpdir name))
+           (_wr (sh/write-atomic (cat bin-path ".env") (string-join (cons rt-bin env) "\n") 384))
+           (res (sh/exec-cmd (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                                   (if (sh/exec-p "build/alien") "build/alien" "alien") "--target" (host-target) "--lib-dir" "lib"
+                                   "-O2" "--verify-ir" "--file" "tests/ml/core/w23_pure_drivers/env_launcher.aln"
+                                   "--link-exe" bin-path) "")))
+      (if (and _wr (fx= (at res 0) 0)) bin-path nil))))
+
 ;; B12: rt_dist_all_to_all and rt_dist_all_to_all_v must reject CUDA Graph capture without poisoning the session.
 (def- test-b12-dist-a2a-capture-reject! ((rt-bin str) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((cuda-so (sh/path-join tmpdir "mock_cuda_b12.so"))
@@ -433,24 +481,12 @@
                (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" cublas-so
                                   "ext/ml/mock_libcublas.c" (sh/path-join tmpdir "mock_libcublas_fs.o")) "")
                b2f))
-         (launcher-c (sh/path-join tmpdir "b12_launcher.c"))
-         (launcher-bin (sh/path-join tmpdir "b12_launcher"))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "  (void)argc;\n"
-                   "  setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "  setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
-                   "  setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
-                   "  setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"0\", 1);\n"
-                   "  argv[0] = \"" rt-bin "\";\n"
-                   "  execv(\"" rt-bin "\", argv);\n"
-                   "  return 127;\n"
-                   "}\n"))
-         (_w (sh/write-atomic launcher-c src 384))
-         (b3 (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-o" launcher-bin launcher-c) "")))
-    (if (not (and (fx= (at b1 0) 0) (fx= (at b2 0) 0) (fx= (at b3 0) 0)))
+         (launcher-bin (build-launcher! tmpdir "b12_launcher" rt-bin
+                                         (list "ALIEN_ML_ALLOW_MOCK=1"
+                                               (cat "ALIEN_ML_CUDA_LIB=" cuda-so)
+                                               (cat "ALIEN_ML_CUBLAS_LIB=" cublas-so)
+                                               "ALIEN_ML_PLAN_CGRAPH=0"))))
+    (if (not (and (fx= (at b1 0) 0) (fx= (at b2 0) 0) (not (null launcher-bin))))
       nil
       (let ((sr (rt/rt-start launcher-bin "cuda")))
         (if (eq (car sr) 'err)
