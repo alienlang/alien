@@ -132,7 +132,7 @@
 (def- refused-entry ((key str) (sigs (map str any)) (es (list any)) (limit int) (refused (list any))) -> any
   (cond ((null es) nil)
         ((not (has sigs (nth 0 (car es)))) (broken "no PTX entry" (list key (car es))))
-        ((and (c/smem-opt-in? (nth 1 (car es))) (or (> (nth 1 (car es)) limit) (not (null (member (nth 0 (car es)) refused))))) (nth 0 (car es)))
+        ((and (c/smem-opt-in? (nth 1 (car es)) (kernel-static (get sigs (nth 0 (car es))))) (or (> (nth 1 (car es)) limit) (not (null (member (nth 0 (car es)) refused))))) (nth 0 (car es)))
         (t (refused-entry key sigs (cdr es) limit refused))))
 ;; Refuses a block of bx by bz threads that the PTX rules out. A .maxntid limits the product of the extents; a .reqntid gives
 ;; each extent.
@@ -150,7 +150,7 @@
               (< (nth 3 g) 1) (< (nth 4 g) 1) (< (nth 5 g) 1) (> (* (nth 3 g) (nth 4 g) (nth 5 g)) 1024))
         (broken "launch geometry" (list entry g)) nil)
       (check-block entry k (nth 3 g) (nth 4 g) (nth 5 g))
-      (if (or (< smem 0) (> smem (if (c/smem-opt-in? (nth 1 e)) (nth 1 e) (- 49152 (kernel-static k)))))
+      (if (or (< smem 0) (> smem (if (c/smem-opt-in? (nth 1 e) (kernel-static k)) (nth 1 e) (- 49152 (kernel-static k)))))
         (broken "shared memory above the limit of the kernel" (list entry smem 'static (kernel-static k) 'attribute (nth 1 e))) nil)
       (cons (car r) (note (cdr r) (string-join (cons "L" (cons entry (append (strs g) (param-text w entry (kernel-letters k) params 0)))) " "))))))
 ;; Texts of integers.
@@ -1484,7 +1484,7 @@
          (r (attempt m (session-of m 90) "FLASH_ATTN_IEEE_FWD @faq @fak @fav @fao @false @fan 1 2 2 64 64 64 0.3 0")))
     (expect (cat "block limits " new) (if (equal want "OK") (equal r "OK") (>= (string-find r want 0) 0)) r)))
 ;; Reply of the mock to a launch of flash_fwd_f32_d64, loaded for n bytes of shared memory, with n bytes. The kernel has 4 static
-;; bytes, so up to 49148 it needs no attribute.
+;; bytes, so up to 49148 it needs no attribute while 49149 already needs it.
 (def- launch-with ((sigs (map str any)) (n int)) -> str (!actors !try)
   (let* ((m (start (world-of sigs 90))) (z (list 'ptr 0)) (u (list 'u32 1)) (_l (ask m (list 'load! "flash" (list (list "flash_fwd_f32_d64" n)))))
          (r (ask m (list 'launch! "flash" "flash_fwd_f32_d64" 1 1 1 256 1 1 n (append (list z z z z z u u u u) (list (list 'f32 1.0) u z u))))))
@@ -1492,7 +1492,7 @@
 (def- check-static ((sigs (map str any))) -> i64 (!io !actors !try)
   (let ((r1 (launch-with sigs 49148)) (r2 (launch-with sigs 49149)) (r3 (launch-with sigs 49152)))
     (+ (expect "static and dynamic shared memory up to the default" (equal r1 "0") r1)
-       (+ (expect "static and dynamic shared memory above the default" (>= (string-find r2 "above the limit" 0) 0) r2)
+       (+ (expect "static and dynamic shared memory above the default needs the attribute" (equal r2 "0") r2)
           (expect "shared memory with the attribute" (equal r3 "0") r3)))))
 (def- check-directives ((sigs (map str any))) -> i64 (!io !actors !try)
   (let (((k Kernel) (get (get sigs "flash") "flash_ieee_fwd_f32_d64")) ((d Kernel) (get (get sigs "flash") "flash_fwd_f32_d64"))
@@ -1601,7 +1601,7 @@
     (lambda (dir)
       (let* ((src (cat dir "/driver.aln")) (exe (cat dir "/driver")) (_w (write-file src (foreign-program)))
              (b (sh/exec-cmd (list "build/alien" "-O2" "--caps" "all" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir"
-                                   "ext/ml/rt_aln/cuda_attn" "--file" src "--link-exe" exe) ""))
+                                   "ext/ml/rt_aln/cuda_attn" "--lib-dir" "ext/ml/rt_aln/cuda" "--file" src "--link-exe" exe) ""))
              (r (if (= (vec-ref b 0) 0) (sh/exec-cmd (list exe) "") b)))
         (expect "a driver with foreign calls" (equal (vec-ref r 1) "(ok . \"\")\n(ok . \"\")\n(ok . \"\")\n(13 1 5 7 0)\nunlike the C library: 0\n") (list (vec-ref r 1) (vec-ref r 2)))))))
 

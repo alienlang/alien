@@ -1,0 +1,1779 @@
+;;; tests/ml/rt_aln/cuda_launch_policy/cuda_launch_policy_test.aln -- The one CUDA launch policy, checked at its boundaries.
+;;;
+;;; Synthetic modules carry most of the boundary work, because a boundary is easier to read when the kernel has
+;;; no body to speak of. The live checks then do what synthetic text cannot. They send the PTX of the shipped
+;;; modules and every cuda_ptx_catalog key through (the catalog covers ext/ml/kernels, and a directory scan
+;;; over ext/ml and lib/ml fails when a new emitter file appears uncovered), through the parser, the device
+;;; check and a launch of every kernel, since a policy that refuses a shipped kernel is worse than none.
+;;; The parser is scoped to what those emitters write, so a form only nvcc
+;;; writes is neither accepted nor silently passed. A strict mock driver refuses a load
+;;; under capture, an attribute for an entry nobody requested, a launch of a module that is not resident or with
+;;; more memory than its load prepared, a launch whose module belongs to another session, and a verb delivered
+;;; to a family that does not own it, so a policy bug stops the test rather than passing quietly. Fault injection
+;;; mutates module text, entry tables, attributes,
+;;; geometry and driver replies one fault at a time, and every mutation has to be caught.
+;;;
+;;; The scaling checks use inputs so large that a quadratic walk needs seconds where the linear one needs
+;;; milliseconds, so their bound can stay generous enough for a busy machine.
+;;;
+;;; Run from the repository root through tests/ml/run_ml_tests.aln rt_aln, which discovers this file.
+
+(import cuda_launch_policy :as p)
+(import emit_flash_attn_fwd :as fwd)
+(import ptx_emit_cabi :as cg)
+(import ml.gpu_ir :as ir)
+(import ptx_emit_sm90a :as pe90)
+(import ml.cuda_recsys_sparse_emb :as rse)
+(import emit_flash_attn :as fa)
+(import emit_nvfp4 :as nvfp4)
+(import emit_qwen3_vl_tp8 :as q3vl)
+(import emit_bulk_io :as bio)
+(import emit_flash_fa4_sm100 :as fa4)
+(import emit_flash_fa4_cg2_sm100 :as fa4cg2)
+(import hopper_soc :as hsoc)
+(import emit_sm90a_wgmma :as wgmma)
+(import ml.h100_b1_kvq :as kvq)
+(import h100_b2_moe :as b2moe)
+(import emit_dist_oneshot :as os)
+(import emit_xform_ops :as xfo)
+(import emit_sparse24 :as sp24)
+(import emit_cublaslt_fp4 :as fp4)
+(import emit_quant_w4_turbo :as w4)
+(import emit_hstu_prefix :as hstu)
+(import ml.ptx_verify_o2 :as v2)
+(import cuda_ptx_catalog :as cc)
+(import ml.cuda_recsys_hstu :as hstue)
+(import ml.cuda_recsys_mmoe :as mmoe)
+(import ml.cuda_listwise_attn :as lwa)
+(import ml.cuda_jagged_hstu_gate :as hg)
+(import ml.cuda_ln_warp :as lnw)
+(import dw_gpu_engine_ptx_all :as dw)
+(import cuda_attn_ctx :as c)
+(import ml.cuda_ln_bwd_warp :as lnbw)
+(import str :as s)
+
+;; ---- checks ----
+
+;; Stops the test unless ok holds.
+(def- must ((ok any) (msg str)) -> bool (if ok t (error (cat "cuda_launch_policy_test FAIL: " msg))))
+
+;; Stops the test unless got equals want, and returns 1 for the count.
+(def- same ((name str) (got any) (want any)) -> i64
+  (progn (must (equal got want) (cat name "\n  got  " (format-sexp got) "\n  want " (format-sexp want))) 1))
+
+;; Sum of the counts.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;; The error code of a result, or the result itself when it succeeded.
+(def- code ((r any)) -> any (if (and (pairp r) (eq (car r) 'err)) (car (cdr r)) r))
+
+;; Checks that a result refuses with a code.
+(def- refuses ((name str) (r any) (want str)) -> i64 (same name (code r) want))
+
+;; Checks that a result refuses with a code and a message that contains text.
+(def- says ((name str) (r any) (want str) (text str)) -> i64
+  (progn (refuses name r want)
+         (must (fx>= (string-find (cdr (cdr r)) text 0) 0) (cat name " says " (cdr (cdr r)) ", not " text)) 1))
+
+;; Checks that a result succeeds.
+(def- accepts ((name str) (r any)) -> i64 (same name (car r) 'ok))
+
+;; ---- synthetic PTX ----
+
+;; A dotted directive, assembled so the fixtures never read as a stored PTX payload.
+(def- d ((s str)) -> str (cat "." s))
+
+;; Parameter declarations p0 and onward.
+(def- params-of ((i i64) (n i64) (acc any)) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) ", ")
+    (params-of (fx+ i 1) n (cons (cat (d "param") " " (d "u64") " p" (str i)) acc))))
+
+;; One kernel with the parameter count, header directives and body a check needs.
+(def- kernel ((name str) (n i64) (header str) (body str)) -> str
+  (cat (d "visible") " " (d "entry") " " name "(" (params-of 0 n nil) ")\n" header "\n{\n" body "\n}\n"))
+
+;; The PTX version a synthetic target needs at minimum, matching the policy table.
+(def- min-version ((target str)) -> str
+  (cond ((equal target "sm_50") "4.0") ((equal target "sm_52") "4.1") ((equal target "sm_53") "4.2")
+        ((equal target "sm_60") "5.0") ((equal target "sm_61") "5.0") ((equal target "sm_62") "5.0")
+        ((equal target "sm_70") "6.0") ((equal target "sm_72") "6.1") ((equal target "sm_75") "6.3")
+        ((equal target "sm_86") "7.1") ((equal target "sm_89") "7.8") ((equal target "sm_90") "7.8")
+        ((equal target "sm_87") "7.4") ((equal target "sm_90a") "8.0") ((equal target "sm_100f") "8.8") ((equal target "sm_103") "8.8")
+        ((equal target "sm_103f") "8.8") ((equal target "sm_120") "8.7") ((equal target "sm_120a") "8.7")
+        ((equal target "sm_120f") "8.8") (t "7.0")))
+
+;; A module around entry text, with whatever module declarations a check needs in front of the kernels.
+(def- ptx-module ((target str) (pre str) (entries str)) -> str
+  (cat (d "version") " " (min-version target) "\n" (d "target") " " target "\n" (d "address_size") " 64\n" pre
+       entries))
+
+;; Dynamic shared memory for a module.
+(def- dyn () -> str (cat (d "extern") " " (d "shared") " " (d "align") " 16 " (d "b8") " dyn_smem[];\n"))
+
+;; A static shared declaration of bytes, aligned as given.
+(def- shared ((name str) (align i64) (bytes i64)) -> str
+  (cat (d "shared") " " (d "align") " " (str align) " " (d "b8") " " name "[" (str bytes) "];\n"))
+
+;; The module most checks share: a bounded kernel with a flag, an exact-shape kernel, and a bare one.
+(def- base () -> str
+  (ptx-module "sm_80" (dyn)
+          (cat (kernel "alpha" 2 (cat (d "maxntid") " 256, 1, 1\n" (d "minnctapersm") " 2") (shared "flag" 4 4))
+               (kernel "beta" 1 (cat (d "reqntid") " 128, 2, 1\n" (d "maxnreg") " 128") "")
+               (kernel "bare" 0 "" ""))))
+
+;; The manifest of text a check expects the parser to accept.
+(def- manifest ((s str)) -> any
+  (let ((r (p/parse-ptx-manifest s)))
+    (progn (must (eq (car r) 'ok) (cat "parser refused a good module: " (format-sexp r))) (cdr r))))
+
+;; Launch geometry in the order the driver takes it.
+(def- go ((m any) (arch any) (entry str) (geom any)) -> any (p/validate-cuda-geometry m arch entry geom))
+
+;; ---- the strict mock driver ----
+
+;; The state of the mock runtime.
+(struct World (m map))
+
+;; Reads key k.
+(def- wg ((w World) (k sym)) -> any (get (world-m w) k))
+
+;; Writes key k.
+(def- wp ((w World) (k sym) (v any)) -> World (make-world (put (world-m w) k v)))
+
+;; Logs a driver call, refusing any call on a poisoned session.
+(def- step ((w World) (op sym) (a list)) -> World
+  (progn (must (not (wg w 'poisoned)) (cat "call on a poisoned session: " (str op)))
+         (wp w 'log (cons (cons op a) (wg w 'log)))))
+
+;; True when a plan requested an entry.
+(def- requested-p ((rows any) (name str)) -> bool (not (null (assoc name rows))))
+
+;; Pure implementation of the driver interface. Fault keys in the state make one call fail or poison the
+;; session, which is how the load path meets a driver that does not cooperate.
+(impl (p/LaunchPolicyDriver World)
+  (def lp-poisoned-p ((w World)) -> bool (wg w 'poisoned))
+  (def lp-capturing-p ((w World)) -> bool (wg w 'capturing))
+  (def lp-next-generation ((w World)) -> any (fx+ (or (wg w 'generation) 0) 1))
+  (def lp-resident-generation ((w World) (key str)) -> any
+    (let ((held (assoc key (wg w 'loaded)))) (if held (p/moduleplan-generation (cdr held)) nil)))
+  (def lp-session ((w World)) -> any (wg w 'session))
+  (def lp-load-module! ((w World) (key str) (ptx str) (plan p/ModulePlan)) -> (pair int World)
+    (let ((n (step w 'load (list key (p/moduleplan-entries plan)))))
+      (progn
+        (must (not (wg w 'capturing)) "module load under capture")
+        (must (equal key (p/moduleplan-key plan)) "plan and load keys differ")
+        (must (fx> (len ptx) 0) "empty PTX reached the driver")
+        (must (not (assoc key (wg w 'loaded))) "module loaded twice")
+        (cons (or (wg n 'load-rc) 0)
+              (wp (wp (wp n 'loaded (cons (cons key plan) (wg n 'loaded)))
+                       'generation (or (p/moduleplan-generation plan) (wg n 'generation)))
+                  'poisoned (wg n 'poison-load))))))
+  (def lp-static-smem ((w World) (key str) (entry str)) -> (pair (pair int int) World)
+    (let* ((n (step w 'static (list key entry))) (held (assoc key (wg w 'loaded))))
+      (progn
+        (must held "static query for a module that is not resident")
+        (must (requested-p (p/moduleplan-entries (cdr held)) entry) "static query for an unrequested entry")
+        (cons (cons (if (equal (wg n 'fail-static) entry) 701 (or (wg n 'static-rc) 0))
+                    (or (get (wg n 'statics) entry) 0))
+              (wp n 'poisoned (wg n 'poison-static))))))
+  (def lp-set-func-attr! ((w World) (key str) (entry str) (attr int) (value int)) -> (pair int World)
+    (let* ((n (step w 'attr (list key entry attr value))) (held (assoc key (wg w 'loaded))))
+      (progn
+        (must held "attribute for a module that is not resident")
+        (must (requested-p (p/moduleplan-entries (cdr held)) entry) "attribute for an unrequested entry")
+        (must (or (= attr 8) (= attr 9)) "a read-only or unknown attribute reached the driver")
+        (must (if (= attr 8) (and (>= value 0) (<= value 232448)) (and (>= value -1) (<= value 100)))
+              "an out-of-range attribute value reached the driver")
+        (cons (if (equal (wg n 'fail-attr) (list entry attr)) 701 0)
+              (wp n 'poisoned (wg n 'poison-attr))))))
+  (def lp-unload-module! ((w World) (key str)) -> World
+    (progn (must (assoc key (wg w 'loaded)) "unload of a module that is not resident")
+           (wp (step w 'unload (list key)) 'loaded (drop-key (wg w 'loaded) key))))
+  (def lp-launch! ((w World) (key str) (plan p/LaunchPlan) (params any)) -> (pair int World)
+    (let* ((n (step w 'launch (list key (p/launchplan-entry plan) (length params))))
+           (held (assoc key (wg w 'loaded))))
+      (progn
+        (must held "launch of a module that is not resident")
+        (must (requested-p (p/moduleplan-entries (cdr held)) (p/launchplan-entry plan))
+              "launch of an unrequested entry")
+        (must (<= (p/launchplan-smem plan)
+                  (nth 1 (assoc (p/launchplan-entry plan) (p/moduleplan-entries (cdr held)))))
+              "launch past the limit of its load")
+        (must (and (>= (p/launchplan-gx plan) 1) (<= (p/launchplan-threads plan) 1024)
+                   (<= (+ (p/launchplan-smem plan) (p/launchplan-static-smem plan)) 232448))
+              "an impossible launch reached the driver")
+        (cons (or (wg n 'launch-rc) 0) (wp n 'poisoned (wg n 'poison-launch)))))))
+
+
+;; A table without a key.
+(def- drop-key ((xs any) (key str)) -> any
+  (cond ((null xs) nil) ((equal (car (car xs)) key) (cdr xs)) (t (cons (car xs) (drop-key (cdr xs) key)))))
+
+;; A fresh session. The session cell is minted here, one cell per session, and the launch compares it by
+;; identity, as the driver would a context handle. The driver reports 4 static bytes for alpha, as the shared
+;; fixture declares, and zero for every other entry unless a check plants its own map.
+(def- world () -> World (make-world (map 'log nil 'loaded nil 'generation 0 'session (cons 0 nil) 'statics (map "alpha" 4))))
+;; A fresh session whose driver reports the emitted FlashAttention static bytes.
+(def- flash-world () -> World (wp (world) 'statics (map "flash_fwd_f32_d64" 4 "flash_fwd_bf16_d128" 49152)))
+
+;; The whole driver log in call order.
+(def- steps ((w World)) -> any (reverse (wg w 'log)))
+
+;; ---- architectures, shared memory and attributes ----
+
+;; The caps of an architecture as one list a check can compare at a glance.
+(def- caps ((arch any)) -> any
+  (let ((a (p/cuda-arch-of arch)))
+    (list (p/cudaarch-name a) (p/cudaarch-code a) (p/cudaarch-smem-block a) (p/cudaarch-smem-sm a)
+          (p/cudaarch-ctas-sm a) (p/cudaarch-warps-sm a))))
+
+;; Every spelling of a device, and the exact ceiling each one carries.
+(def- t-arch () -> i64
+  (total (list (same "sm_80 caps" (caps 'sm_80) '(sm_80 80 166912 167936 32 64))
+               (same "sm_86 caps" (caps "sm_86") '(sm_86 86 101376 102400 16 48))
+               (same "sm_89 caps" (caps 89) '(sm_89 89 101376 102400 24 48))
+               (same "sm_90 caps" (caps 90) '(sm_90 90 232448 233472 32 64))
+               (same "an H100 named by its PTX target" (caps 'sm_90a) (caps 90))
+               (same "sm_100 caps" (caps 100) '(sm_100 100 232448 233472 32 64))
+               (same "a family target names the device too" (caps "sm_100f") (caps 100))
+               (same "sm_103 caps" (caps 'sm_103) '(sm_103 103 232448 233472 32 64))
+               (same "sm_120 caps" (caps 120) '(sm_120 120 101376 102400 24 48))
+               (same "arch names" (p/cuda-arch-names) '(sm_80 sm_86 sm_89 sm_90 sm_100 sm_103 sm_120))
+               (same "default limit" (p/cuda-smem-default-limit) 49152)
+               (same "an old device has no borrowed limits" (p/cuda-arch-of 'sm_75) nil)
+               (same "a missing underscore names no device" (p/cuda-arch-of "sm80") nil)
+               (same "an unknown number names no device" (p/cuda-arch-of 91) nil)
+               (same "a float names no device" (p/cuda-arch-of 8.0) nil)
+               (same "nil names no device" (p/cuda-arch-of nil) nil)
+               (same "a known arch round-trips" (caps (p/cuda-arch-of 'sm_89)) (caps 'sm_89)))))
+
+;; Which of the seven devices run a target, as their driver numbers.
+(def- runs-on ((target str) (xs any)) -> any
+  (cond ((null xs) nil) ((p/cuda-target-runs-on-p target (car xs)) (cons (car xs) (runs-on target (cdr xs))))
+        (t (runs-on target (cdr xs)))))
+
+;; One check per target row against the devices it has to run on.
+(def- target-cases ((xs any)) -> any
+  (if (null xs)
+    nil
+    (cons (same (cat "devices of " (car (car xs))) (runs-on (car (car xs)) '(80 86 89 90 100 103 120))
+                (nth 1 (car xs)))
+          (target-cases (cdr xs)))))
+
+;; The whole target table. Plain code carries forward, an "a" target stays on its device number, and an "f"
+;; target stays inside its device family.
+(def- t-targets () -> i64
+  (total
+    (append
+      (target-cases
+        '(( "sm_50" (80 86 89 90 100 103 120)) ("sm_52" (80 86 89 90 100 103 120)) ("sm_53" (80 86 89 90 100 103 120)) ("sm_60" (80 86 89 90 100 103 120)) ("sm_61" (80 86 89 90 100 103 120)) ("sm_62" (80 86 89 90 100 103 120)) ("sm_70" (80 86 89 90 100 103 120)) ("sm_72" (80 86 89 90 100 103 120))
+          ("sm_75" (80 86 89 90 100 103 120))
+          ("sm_80" (80 86 89 90 100 103 120)) ("sm_86" (86 89 90 100 103 120)) ("sm_87" (89 90 100 103 120)) ("sm_89" (89 90 100 103 120))
+          ("sm_90" (90 100 103 120)) ("sm_90a" (90)) ("sm_100" (100 103 120)) ("sm_100a" (100))
+          ("sm_100f" (100 103))
+          ("sm_103" (103 120)) ("sm_103a" (103)) ("sm_103f" (103)) ("sm_120" (120)) ("sm_120a" (120))
+          ("sm_120f" (120)) ("sm80" nil) ("sm_80a" nil) ("sm_85" nil)))
+      (list (same "twenty-four targets" (length (p/cuda-ptx-targets)) 24)
+            (same "a suffixed device name works as well" (p/cuda-target-runs-on-p "sm_90a" 'sm_90a) t)
+            (same "a target needs a device" (p/cuda-target-runs-on-p "sm_80" 'sm_75) nil)))))
+
+;; The opt-in boundary on both sides, including the emitted flash case.
+(def- t-opt-in () -> i64
+  (total (list (same "no shared memory" (p/cuda-smem-opt-in-p 0 0) nil)
+               (same "static alone at the limit" (p/cuda-smem-opt-in-p 0 49152) nil)
+               (same "just under together" (p/cuda-smem-opt-in-p 49147 4) nil)
+               (same "exactly the limit together" (p/cuda-smem-opt-in-p 49148 4) nil)
+               (same "one byte past together" (p/cuda-smem-opt-in-p 49149 4) t)
+               (same "flash_fwd_f32_d64" (p/cuda-smem-opt-in-p 49152 4) t)
+               (same "a full dynamic limit alone needs no raise" (p/cuda-smem-opt-in-p 49152 0) nil)
+               (same "one dynamic byte short" (p/cuda-smem-opt-in-p 49151 0) nil)
+               (same "large dynamic" (p/cuda-smem-opt-in-p 232448 0) t)
+               (same "negative dynamic is not a yes" (p/cuda-smem-opt-in-p -1 99999) nil)
+               (same "a float is not a yes" (p/cuda-smem-opt-in-p 49152.0 4) nil))))
+
+;; The whole attribute table, every family spelling, and the ranges a set request has to stay inside.
+(def- t-attrs () -> i64
+  (total
+    (append
+      (attr-rows-check (p/cuda-func-attr-rows) 0)
+      (list (same "quant carveout" (p/normalize-cuda-func-attr "carveout" 75 'sm_80)
+                  '(ok . (9 "preferred-shared-memory-carveout" 75)))
+            (same "quant dynamic" (p/normalize-cuda-func-attr "max-dynamic-shared" 50688 'sm_89)
+                  '(ok . (8 "max-dynamic-shared-size-bytes" 50688)))
+            (same "enum carveout" (p/normalize-cuda-func-attr 9 100 90)
+                  '(ok . (9 "preferred-shared-memory-carveout" 100)))
+            (same "enum dynamic" (p/normalize-cuda-func-attr 8 0 'sm_80)
+                  '(ok . (8 "max-dynamic-shared-size-bytes" 0)))
+            (same "symbol key" (car (cdr (p/normalize-cuda-func-attr 'carveout 0 'sm_80))) 9)
+            (same "driver constant"
+                  (p/cuda-func-attr-enum "CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES") 8)
+            (same "carveout constant"
+                  (p/cuda-func-attr-enum "CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT") 9)
+            (same "canonical name" (p/cuda-func-attr-name 1) "shared-size-bytes")
+            (accepts "sm_80 ceiling" (p/normalize-cuda-func-attr 8 166912 'sm_80))
+            (accepts "sm_86 ceiling" (p/normalize-cuda-func-attr 8 101376 'sm_86))
+            (accepts "sm_100 ceiling" (p/normalize-cuda-func-attr 8 232448 'sm_100))
+            (refuses "past sm_80" (p/normalize-cuda-func-attr 8 166913 'sm_80) "ERR_ATTR")
+            (refuses "the multiprocessor total is not a block ceiling"
+                     (p/normalize-cuda-func-attr 8 167936 'sm_80) "ERR_ATTR")
+            (refuses "past sm_86" (p/normalize-cuda-func-attr 8 101377 'sm_86) "ERR_ATTR")
+            (refuses "past sm_89" (p/normalize-cuda-func-attr 8 101377 'sm_89) "ERR_ATTR")
+            (refuses "past sm_90" (p/normalize-cuda-func-attr 8 232449 'sm_90) "ERR_ATTR")
+            (refuses "negative shared memory" (p/normalize-cuda-func-attr 8 -1 'sm_80) "ERR_ATTR")
+            (refuses "carveout past a percentage" (p/normalize-cuda-func-attr 9 101 'sm_80) "ERR_ATTR")
+            (accepts "carveout -1 is the driver default" (p/normalize-cuda-func-attr 9 -1 'sm_80))
+            (refuses "unknown enum" (p/normalize-cuda-func-attr 10 1 'sm_80) "ERR_ATTR")
+            (refuses "negative enum" (p/normalize-cuda-func-attr -1 1 'sm_80) "ERR_ATTR")
+            (refuses "unknown name" (p/normalize-cuda-func-attr "cluster-size" 1 'sm_80) "ERR_ATTR")
+            (refuses "read-only register count" (p/normalize-cuda-func-attr 4 32 'sm_80) "ERR_ATTR")
+            (refuses "read-only static size" (p/normalize-cuda-func-attr "static-shared" 4 'sm_80) "ERR_ATTR")
+            (refuses "float value" (p/normalize-cuda-func-attr 9 75.0 'sm_80) "ERR_ATTR")
+            (refuses "unknown device" (p/normalize-cuda-func-attr 9 75 'sm_75) "ERR_ARCH")
+            (same "unknown keys have no enum" (p/cuda-func-attr-enum "nope") nil)))))
+
+;; Each table row carries its enum in order, answers to its canonical name, and only the last two are settable.
+(def- attr-rows-check ((xs any) (i i64)) -> any
+  (if (null xs)
+    (list (same "ten driver attributes" i 10))
+    (cons (total (list (same "enum order" (car (car xs)) i)
+                       (same "canonical spelling" (p/cuda-func-attr-enum (nth 1 (car xs))) i)
+                       (same "settable only at the end" (nth 2 (car xs)) (if (fx>= i 8) t nil))))
+          (attr-rows-check (cdr xs) (fx+ i 1)))))
+
+;; ---- the parser ----
+
+;; A kernel as one list of everything the manifest recorded.
+(def- entry-of ((m any) (name str)) -> any
+  (let ((e (p/manifest-entry m name)))
+    (list (p/ptxentry-name e) (p/ptxentry-params e) (p/ptxentry-maxntid e) (p/ptxentry-reqntid e)
+          (p/ptxentry-minncta e) (p/ptxentry-maxnreg e))))
+
+;; Directives, declarations, comments and the shapes real emitters produce.
+(def- t-parser () -> i64
+  (let* ((m (manifest (base)))
+         (odd (manifest
+                (ptx-module "sm_90a"
+                        (cat (dyn) (shared "module_tile" 16 32) "// " (d "entry") " ghost() {}\n"
+                             "/* " (d "target") " sm_75 " (shared "ghost" 4 4096) " */\n")
+                        (cat (kernel "gamma" 3
+                                     (cat (d "maxntid") " 128\n" (d "noreturn"))
+                                     (cat (d "shared") " " (d "align") " 4 " (d "b8") " a[4], b[8];\n"
+                                          (d "shared") " " (d "v4") " " (d "f32") " rows[2];\n"
+                                          (d "shared") " " (d "u32") " one;\n"
+                                          "st" (d "shared") (d "u32") " [a], 1;\n"))
+                             (kernel "delta" 0 (cat (d "reqntid") " 32, 4") "")))))
+         (bare (manifest (ptx-module "sm_86" "" (kernel "plain" 1 "" (shared "tile" 128 128))))))
+    (total (list (same "target" (p/ptxmanifest-target m) "sm_80")
+                 (same "version" (p/ptxmanifest-version m) "7.0")
+                 (same "byte count" (p/ptxmanifest-bytes m) (len (base)))
+                 (same "entry order" (p/manifest-entry-names m) '("alpha" "beta" "bare"))
+                 (same "alpha" (entry-of m "alpha") '("alpha" 2 (256 1 1) nil 2 nil))
+                 (same "beta" (entry-of m "beta") '("beta" 1 nil (128 2 1) nil 128))
+                 (same "bare" (entry-of m "bare") '("bare" 0 nil nil nil nil))
+                 (same "a missing entry" (p/manifest-entry m "gamma") nil)
+                 (same "a non-string entry" (p/manifest-entry m 3) nil)
+                 (same "comments define nothing" (p/manifest-entry-names odd) '("gamma" "delta"))
+                 (same "shared text is skipped" (entry-of odd "gamma") '("gamma" 3 (128 1 1) nil nil nil))
+                 (same "sibling kernels stay independent" (entry-of odd "delta")
+                       '("delta" 0 nil (32 4 1) nil nil))
+                 (same "accelerated target" (p/ptxmanifest-target odd) "sm_90a")
+                 (same "body text is skipped" (entry-of bare "plain") '("plain" 1 nil nil nil nil))
+                 (accepts "plain PTX carries forward" (p/check-ptx-manifest m 'sm_100))
+                 (accepts "accelerated PTX on its device" (p/check-ptx-manifest odd 'sm_90a))
+                 (accepts "accelerated PTX on the number the driver reports" (p/check-ptx-manifest odd 90))
+                 (refuses "accelerated PTX elsewhere" (p/check-ptx-manifest odd 'sm_100) "ERR_ARCH")
+                 (refuses "newer PTX on an older device" (p/check-ptx-manifest odd 'sm_89) "ERR_ARCH")
+                 (refuses "empty text" (p/parse-ptx-manifest "") "ERR_PTX")
+                 (refuses "not text" (p/parse-ptx-manifest 42) "ERR_PTX")
+                 (refuses "no kernels" (p/parse-ptx-manifest (ptx-module "sm_80" (dyn) "")) "ERR_PTX")))))
+
+;; Bodies are skipped, so a repeated shared name, a nested block or a nested entry line never stops the
+;; reader. Only unbalanced braces refuse, because the reader must still find the real body end.
+(def- t-scopes () -> i64
+  (let* ((m (manifest
+              (ptx-module "sm_80" (cat (dyn) (shared "common" 16 64))
+                      (cat (kernel "outer" 0 "" "") (kernel "hides" 0 "" (shared "dyn_smem" 8 32))
+                           (kernel "same_name" 0 "" (shared "dyn_smem" 8 48))
+                           (kernel "nested" 0 ""
+                                   (cat (shared "tile" 4 4) "{\n" (shared "tile" 4 8) (shared "dyn_smem" 4 4)
+                                        "}\n{\n"
+                                        (shared "tile" 4 16) "}\n"))
+                           (kernel "own" 0 "" (cat (d "extern") " " (d "shared") " " (d "b8") " mine[][4];\n"
+                                                   (shared "dyn_smem" 8 8)))))))
+         (twice (lambda ((pre str) (body str)) -> any
+                  (p/parse-ptx-manifest (ptx-module "sm_80" pre (kernel "k" 0 "" body))))))
+    (total (list (same "a repeated name parses" (car (twice (cat (shared "x" 4 4) (shared "x" 4 4)) "")) 'ok)
+                 (same "each entry parses" (p/manifest-entry-names m) '("outer" "hides" "same_name" "nested" "own"))
+                 (accepts "body text launches" (go m 80 "hides" '(1 1 1 32 1 1 0)))
+                 (says "a brace nobody opened" (p/parse-ptx-manifest (cat (base) "}")) "ERR_PTX" "never opened")
+                 (says "a brace nobody closed" (p/parse-ptx-manifest (cat (base) "{")) "ERR_PTX" "open brace")
+                 (same "a kernel inside a kernel body is skipped" (car (twice "" (kernel "inner" 0 "" ""))) 'ok)))))
+
+;; Parameter bytes of a kernel whose body holds the given text: the body is skipped, so the bytes come from
+;; the header alone, and an empty body still parses.
+(def- body-params ((body str)) -> any
+  (p/ptxentry-params (p/manifest-entry (manifest (ptx-module "sm_80" "" (kernel "k" 2 "" body))) "k")))
+
+;; Parameter bytes of a kernel with a raw parameter list.
+(def- raw-params ((params str)) -> any
+  (let ((m (manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k(" params ") {\n}\n")))))
+    (list (p/ptxentry-params (p/manifest-entry m "k")) (p/ptxentry-param-bytes (p/manifest-entry m "k")))))
+
+;; Parameter widths at the value that tells the right reading from the nearest wrong one: .s64, .f64 and .v4.
+;; The vector width multiplies the element size, and the alignment rounds each parameter up.
+(def- t-shapes () -> i64
+  (let ((params (lambda ((n i64)) -> any
+                  (p/plan-cuda-module "m" (ptx-module "sm_80" "" (kernel "k" n "" "")) 80 '(("k" 0)) nil))))
+    (total (list (same ".s64 is eight bytes" (raw-params (cat (d "param") " " (d "s64") " x")) '(1 8))
+                 (same ".f64 is eight bytes" (raw-params (cat (d "param") " " (d "f64") " x")) '(1 8))
+                 (same ".v4 .f32 is sixteen bytes" (raw-params (cat (d "param") " " (d "v4") " " (d "f32") " x")) '(1 16))
+                 (same ".v2 .s64 is sixteen bytes" (raw-params (cat (d "param") " " (d "v2") " " (d "s64") " x")) '(1 16))
+                 (same ".v4 .s64 is thirty two bytes" (raw-params (cat (d "param") " " (d "v4") " " (d "s64") " x")) '(1 32))
+                 (same ".u8 stays one byte" (raw-params (cat (d "param") " " (d "u8") " x")) '(1 1))
+                 (same ".f16 is two bytes" (raw-params (cat (d "param") " " (d "f16") " x")) '(1 2))
+                 (same ".b128 is sixteen bytes" (raw-params (cat (d "param") " " (d "b128") " x")) '(1 16))
+                 (same ".align only pads its own parameter"
+                       (raw-params (cat (d "param") " " (d "align") " 16 " (d "u8") " a, " (d "param") " " (d "u8") " b")) '(2 2))
+                 (says ".align zero refuses" (p/parse-ptx-manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "align") " 0 " (d "u64") " x) {\n}\n"))) "ERR_PTX"
+                       "alignment")
+                 (says "a parameter with no type refuses" (p/parse-ptx-manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k(" (d "param") " x) {\n}\n"))) "ERR_PTX" "no type")
+                 (says "junk without a marker refuses" (p/parse-ptx-manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k(x) {\n}\n"))) "ERR_PTX" "junk")
+                 (accepts "256 parameters" (params 256))
+                 (accepts "257 parameters with no count cap" (params 257))
+                 (accepts "4095 parameters within the byte limit" (params 4095))
+                 (same "32764 parameter bytes fit sm_80"
+                       (p/ptxentry-param-bytes (p/manifest-entry (manifest (ptx-module "sm_80" "" (kernel "k" 4095 "" ""))) "k")) 32760)
+                 (accepts "32764 bytes of .b8 fit" (p/check-ptx-manifest (manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "b8") " a[32764]) {\n}\n"))) 80))
+                 (refuses "32765 bytes of .b8 past the limit" (p/check-ptx-manifest (manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "b8") " a[32765]) {\n}\n"))) 80) "ERR_PTX")
+                 (refuses "4097 bytes of .b8 past the sm_50 limit" (p/check-ptx-manifest (manifest (ptx-module "sm_50" "" (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "b8") " a[4097]) {\n}\n"))) 80) "ERR_PTX")
+                 (accepts "4097 bytes of .b8 fit the sm_70 limit" (p/check-ptx-manifest (manifest (ptx-module "sm_70" "" (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "b8") " a[4097]) {\n}\n"))) 80))))))
+
+;; The whole refusal of a module whose body or header holds the given text.
+(def- header-result ((target str) (header str)) -> any
+  (p/parse-ptx-manifest (ptx-module target "" (kernel "k" 0 header ""))))
+
+;; Directives between the parameters and the body, and what a cluster means for the grid.
+(def- t-headers () -> i64
+  (let* ((cl (manifest (ptx-module "sm_90a" "" (cat (kernel "pair" 0 (cat (d "reqnctapercluster") " 2, 1, 1") "")
+                                                    (kernel "box" 0 (cat (d "reqnctapercluster") " 2, 2, 2") "")
+                                                    (kernel "one" 0 (cat (d "maxclusterrank") " 1") "")
+                                                    (kernel "loop" 0
+                                                            (cat (d "pragma") " \"nounroll\", \"x\";\n"
+                                                                 (d "maxntid") " 64")
+                                                            "")))))
+         (checked (lambda ((target str) (header str)) -> any
+                    (let ((r (header-result target header)))
+                      (if (eq (car r) 'ok) (p/check-ptx-manifest (cdr r) (if (equal target "sm_80") 80 90)) r)))))
+    (total (list (same "a required cluster" (p/ptxentry-reqcluster (p/manifest-entry cl "pair")) '(2 1 1))
+                 (same "a cluster cap" (p/ptxentry-maxcluster (p/manifest-entry cl "one")) 1)
+                 (same "a pragma does not end the header" (p/ptxentry-maxntid (p/manifest-entry cl "loop"))
+                       '(64 1 1))
+                 (accepts "the module loads on an H100" (p/check-ptx-manifest cl 90))
+                 (accepts "a grid of whole clusters" (go cl 90 "pair" '(6 1 1 32 1 1 0)))
+                 (says "a grid that splits a cluster" (go cl 90 "pair" '(5 1 1 32 1 1 0)) "ERR_LAUNCH"
+                       "does not divide")
+                 (accepts "a box of whole clusters" (go cl 90 "box" '(2 4 6 32 1 1 0)))
+                 (refuses "a box split in x" (go cl 90 "box" '(3 4 6 32 1 1 0)) "ERR_LAUNCH")
+                 (refuses "a box split in y" (go cl 90 "box" '(2 3 6 32 1 1 0)) "ERR_LAUNCH")
+                 (refuses "a box split in z" (go cl 90 "box" '(2 4 5 32 1 1 0)) "ERR_LAUNCH")
+                 (accepts "a cap leaves the grid alone" (go cl 90 "one" '(5 3 1 32 1 1 0)))
+                 (says "clusters before Hopper" (checked "sm_80" (cat (d "reqnctapercluster") " 2")) "ERR_PTX"
+                       "does not have")
+                 (says "a cluster cap before Hopper" (checked "sm_80" (cat (d "maxclusterrank") " 2")) "ERR_PTX"
+                       "does not have")
+                 (accepts "eight blocks in a cluster" (checked "sm_90a" (cat (d "reqnctapercluster") " 2, 2, 2")))
+                 (says "sixteen blocks need a non-portable opt-in"
+                       (checked "sm_90a" (cat (d "reqnctapercluster") " 16, 1, 1")) "ERR_PTX"
+                       "NON_PORTABLE_CLUSTER_SIZE_ALLOWED")
+                 (says "nine blocks need a non-portable opt-in"
+                       (checked "sm_90a" (cat (d "reqnctapercluster") " 9, 1, 1")) "ERR_PTX"
+                       "NON_PORTABLE_CLUSTER_SIZE_ALLOWED")
+                 (says "nine blocks as 3 by 3 need a non-portable opt-in"
+                       (checked "sm_90a" (cat (d "reqnctapercluster") " 3, 3, 1")) "ERR_PTX"
+                       "NON_PORTABLE_CLUSTER_SIZE_ALLOWED")
+                 (refuses "seventeen" (checked "sm_90a" (cat (d "reqnctapercluster") " 17")) "ERR_PTX")
+                 (refuses "a cluster of none" (checked "sm_90a" (cat (d "reqnctapercluster") " 0")) "ERR_PTX")
+                 (refuses "a cluster cap of none" (checked "sm_90a" (cat (d "maxclusterrank") " 0")) "ERR_PTX")
+                 (says "four blocks past a cap of two"
+                       (checked "sm_90a"
+                                (cat (d "reqnctapercluster") " 4, 1, 1\n" (d "maxclusterrank") " 2"))
+                       "ERR_PTX"
+                       "past its maxclusterrank")
+                 (accepts "four blocks under a cap of four"
+                          (checked "sm_90a"
+                                   (cat (d "reqnctapercluster") " 4, 1, 1\n" (d "maxclusterrank") " 4")))
+                 (says "explicit cluster refuses" (checked "sm_90a"
+                                   (cat (d "explicitcluster") "\n" (d "reqnctapercluster") " 2, 1, 1")) "ERR_PTX"
+                       "explicitcluster")
+                 (refuses "an absurd cluster cap"
+                          (checked "sm_90a" (cat (d "maxclusterrank") " 2147483647")) "ERR_PTX")
+                 (says "a pragma without its semicolon" (header-result "sm_80" (cat (d "pragma") " \"nounroll\""))
+                       "ERR_PTX"
+                       "malformed .pragma")
+                 (says "a pragma without a string" (header-result "sm_80" (cat (d "pragma") " nounroll;")) "ERR_PTX"
+                       "malformed .pragma")))))
+
+;; Messages name what is wrong, and text the parser did not understand never passes in silence.
+(def- t-messages () -> i64
+  (let* ((b (base)))
+    (total (list (accepts "shared text is skipped" (p/parse-ptx-manifest (mutate b "flag[4]" "flag[4096]")))
+                 (accepts "a hex directive value" (p/parse-ptx-manifest (mutate b "256, 1, 1" "0x100")))
+                 (says "a target without its underscore" (p/parse-ptx-manifest (mutate b "sm_80" "sm80")) "ERR_PTX"
+                       "target sm80 is not")
+                 (says "text after the target" (p/parse-ptx-manifest (mutate b "sm_80" "sm_80 stray")) "ERR_PTX"
+                       "unexpected text stray")
+                 (says "text after the version" (p/parse-ptx-manifest (mutate b "7.0" "7.0 stray")) "ERR_PTX"
+                       "unexpected text stray")
+                 (says "text after the address size" (p/parse-ptx-manifest (mutate b " 64" " 64 32")) "ERR_PTX"
+                       "unexpected text 32")
+                 (says "two versions in one directive" (p/parse-ptx-manifest (mutate b "7.0" "7.0, 7.1")) "ERR_PTX"
+                       "takes one value")
+                 (says "an unknown target option" (p/parse-ptx-manifest (mutate b "sm_80" "sm_80, fast")) "ERR_PTX"
+                       "option fast is unknown")
+                 (accepts "a known target option"
+                          (p/parse-ptx-manifest (mutate b "sm_80" "sm_80, texmode_independent, debug")))
+                 (says "a missing value" (p/parse-ptx-manifest (mutate b "7.0" ";")) "ERR_PTX" "misses a value")
+                 (says "text before a body" (p/parse-ptx-manifest (mutate b "{\n" "surprise {\n")) "ERR_PTX"
+                       "before its body: surprise")))))
+
+;; ---- launch geometry ----
+
+;; A plan as one readable list.
+(def- plan-of ((r any)) -> any
+  (let ((x (cdr r)))
+    (list (p/launchplan-entry x) (p/launchplan-arch x) (p/launchplan-gx x) (p/launchplan-gy x)
+          (p/launchplan-gz x) (p/launchplan-bx x) (p/launchplan-by x) (p/launchplan-bz x) (p/launchplan-smem x)
+          (p/launchplan-static-smem x) (p/launchplan-opt-in x) (p/launchplan-attrs x) (p/launchplan-blocks x)
+          (p/launchplan-threads x))))
+
+;; Every hardware edge from both sides, then the directives of the kernel itself.
+(def- t-geometry () -> i64
+  (let* ((m (manifest (base)))
+         (no-dyn (manifest (ptx-module "sm_80" "" (kernel "plain" 1 "" (shared "tile" 16 128)))))
+         (cases
+           (list
+             (list "gx at the ceiling" (go m 'sm_80 "bare" '(2147483647 1 1 32 1 1 0)) 'ok)
+             (list "gx past a C int" (go m 'sm_80 "bare" '(2147483648 1 1 32 1 1 0)) 'err)
+             (list "gx far past 64 bits" (go m 'sm_80 "bare" '(999999999999999999999999999999 1 1 32 1 1 0)) 'err)
+             (list "gx zero" (go m 'sm_80 "bare" '(0 1 1 32 1 1 0)) 'err)
+             (list "gx negative" (go m 'sm_80 "bare" '(-1 1 1 32 1 1 0)) 'err)
+             (list "gy at the ceiling" (go m 'sm_80 "bare" '(1 65535 65535 32 1 1 0)) 'ok)
+             (list "gy zero" (go m 'sm_80 "bare" '(1 0 1 32 1 1 0)) 'err)
+             (list "gz zero" (go m 'sm_80 "bare" '(1 1 0 32 1 1 0)) 'err)
+             (list "by zero" (go m 'sm_80 "bare" '(1 1 1 32 0 1 0)) 'err)
+             (list "bz zero" (go m 'sm_80 "bare" '(1 1 1 32 1 0 0)) 'err)
+             (list "gy past the ceiling" (go m 'sm_80 "bare" '(1 65536 1 32 1 1 0)) 'err)
+             (list "gz past the ceiling" (go m 'sm_80 "bare" '(1 1 65536 32 1 1 0)) 'err)
+             (list "1024 threads in x" (go m 'sm_80 "bare" '(1 1 1 1024 1 1 0)) 'ok)
+             (list "1024 threads in y" (go m 'sm_80 "bare" '(1 1 1 1 1024 1 0)) 'ok)
+             (list "64 deep" (go m 'sm_80 "bare" '(1 1 1 16 1 64 0)) 'ok)
+             (list "bx past the ceiling" (go m 'sm_80 "bare" '(1 1 1 5 5 41 0)) 'err)
+             (list "by past the ceiling" (go m 'sm_80 "bare" '(1 1 1 1 1025 1 0)) 'err)
+             (list "bz past the ceiling" (go m 'sm_80 "bare" '(1 1 1 1 1 65 0)) 'err)
+             (list "threads past a block" (go m 'sm_80 "bare" '(1 1 1 512 3 1 0)) 'err)
+             (list "a float dimension" (go m 'sm_80 "bare" '(1 1 1 32.0 1 1 0)) 'err)
+             (list "a string dimension" (go m 'sm_80 "bare" '(1 1 1 "32" 1 1 0)) 'err)
+             (list "a whole block of shared memory" (go m 'sm_90 "bare" '(1 1 1 32 1 1 232448)) 'ok)
+             (list "shared memory past the block" (go m 'sm_90 "bare" '(1 1 1 32 1 1 232449)) 'err)
+             (list "negative shared memory" (go m 'sm_80 "bare" '(1 1 1 32 1 1 -1)) 'err)
+             (list "maxntid exactly" (go m 'sm_80 "alpha" '(4 2 1 256 1 1 1024)) 'ok)
+             (list "past maxntid in x" (go m 'sm_80 "alpha" '(1 1 1 257 1 1 0)) 'err)
+             (list "maxntid caps the product, not y" (go m 'sm_80 "alpha" '(1 1 1 128 2 1 0)) 'ok)
+             (list "maxntid caps the product, not z" (go m 'sm_80 "alpha" '(1 1 1 8 4 8 0)) 'ok)
+             (list "a product past maxntid" (go m 'sm_80 "alpha" '(1 1 1 86 3 1 0)) 'err)
+             (list "maxntid leaves room below" (go m 'sm_80 "alpha" '(1 1 1 32 1 1 0)) 'ok)
+             (list "reqntid exactly" (go m 'sm_80 "beta" '(1 1 1 128 2 1 0)) 'ok)
+             (list "reqntid total but not shape" (go m 'sm_80 "beta" '(1 1 1 256 1 1 0)) 'err)
+             (list "reqntid in another order" (go m 'sm_80 "beta" '(1 1 1 2 128 1 0)) 'err)
+             (list "reqntid is no upper bound" (go m 'sm_80 "beta" '(1 1 1 64 2 1 0)) 'err)
+             (list "dynamic bytes nobody declared" (go no-dyn 'sm_80 "plain" '(1 1 1 32 1 1 16)) 'ok)
+             (list "static only" (go no-dyn 'sm_80 "plain" '(1 1 1 32 1 1 0)) 'ok)
+             ;; A kernel that declares past a block fails through the geometry path too, not only the table.
+             (list "dynamic past a block through geometry"
+                   (go (manifest (static-module 49156)) 80 "k" '(1 1 1 32 1 1 166913)) 'err))))
+    (total
+      (append (geometry-cases cases)
+              (list (same "a full plan" (plan-of (go m 'sm_80 "alpha" '(4 2 3 256 1 1 49152)))
+                          '("alpha" sm_80 4 2 3 256 1 1 49152 0 nil nil 24 256))
+                    (same "explicit arguments agree"
+                          (plan-of (p/validate-cuda-launch m 'sm_80 "alpha" 4 2 3 256 1 1 49152))
+                          (plan-of (go m 'sm_80 "alpha" '(4 2 3 256 1 1 49152))))
+                    (same "no opt-in, no attributes"
+                          (p/launchplan-attrs (cdr (go m 'sm_80 "alpha" '(1 1 1 32 1 1 49148)))) nil)
+                    (refuses "unknown entry" (go m 'sm_80 "gamma" '(1 1 1 32 1 1 0)) "ERR_PTX")
+                    (refuses "short geometry" (go m 'sm_80 "alpha" '(1 1 1 32 1 1)) "ERR_LAUNCH")
+                    (refuses "geometry that is not a list" (go m 'sm_80 "alpha" 7) "ERR_LAUNCH")
+                    (refuses "an improper geometry" (go m 'sm_80 "alpha" '(1 1 1 32 1 1 . 0)) "ERR_LAUNCH")
+                    (refuses "unknown device" (go m 'sm_75 "alpha" '(1 1 1 32 1 1 0)) "ERR_ARCH")
+                    (says "a module for a newer device"
+                          (go (manifest (mutate (mutate (base) "sm_80" "sm_90") "7.0" "7.8")) 80 "alpha" '(1 1 1 32 1 1 0))
+                          "ERR_ARCH" "sm_90 does not run on sm_80")
+                    (says "an accelerated module on the next device"
+                          (go (manifest (mutate (mutate (base) "sm_80" "sm_90a") "7.0" "8.0")) 100 "alpha" '(1 1 1 32 1 1 0))
+                          "ERR_ARCH" "sm_90a does not run on sm_100"))))))
+
+;; Each geometry case against its expected head.
+(def- geometry-cases ((xs any)) -> any
+  (if (null xs)
+    nil
+    (cons (same (car (car xs)) (car (nth 1 (car xs))) (nth 2 (car xs))) (geometry-cases (cdr xs)))))
+
+;; .minnctapersm guides the compiler, so no value of it may stop a module or a launch, however many blocks,
+;; threads or bytes the hint would need to come true.
+(def- t-hints () -> i64
+  (let* ((m (manifest (ptx-module "sm_86" (dyn)
+                              (cat (kernel "many" 0 (cat (d "minnctapersm") " 16") "")
+                                   (kernel "two" 0 (cat (d "minnctapersm") " 2") (shared "flag" 4 4))
+                                   (kernel "wild" 0 (cat (d "minnctapersm") " 33\n" (d "reqntid") " 1024") "")
+                                   (kernel "none" 0 (cat (d "minnctapersm") " 0") ""))))))
+    (total (list (same "the hint is recorded" (p/ptxentry-minncta (p/manifest-entry m "many")) 16)
+                 (accepts "a hint past the device loads" (p/check-ptx-manifest m 'sm_86))
+                 (accepts "more threads than the hint has warps for" (go m 'sm_86 "many" '(1 1 1 1024 1 1 0)))
+                 (accepts "more bytes than the hint has room for" (go m 'sm_86 "two" '(1 1 1 32 1 1 101372)))
+                 (refuses "the block limit still holds" (go m 'sm_86 "two" '(1 1 1 32 1 1 101377)) "ERR_LAUNCH")
+                 (accepts "a hint past the device launches" (go m 'sm_86 "wild" '(1 1 1 1024 1 1 0)))
+                 (accepts "a hint of none launches" (go m 'sm_86 "none" '(1 1 1 32 1 1 0)))))))
+
+;; ---- module tables and the driver ----
+
+;; A module with one kernel. Static bytes come from the driver, so the text carries none.
+(def- static-module ((bytes i64)) -> str (ptx-module "sm_80" "" (kernel "k" 0 "" "")))
+
+;; The entry tables families actually write, in their own attribute spellings.
+(def- t-module-plan () -> i64
+  (let* ((quant (p/plan-cuda-module "nvfp4" (base) 'sm_80 '(("alpha" 50688) ("beta" 0))
+                                     '(("alpha" "max-dynamic-shared" 50688) ("alpha" "carveout" 75))))
+         (enums (p/plan-cuda-module "llm" (base) 'sm_80 '(("alpha" 50688) ("beta" 0))
+                                     '(("alpha" 8 50688) ("alpha" 9 75))))
+         (forgotten (p/plan-cuda-module "flash" (base) 'sm_80 '(("alpha" 49152)) nil))
+         (twice (p/plan-cuda-module "twice" (base) 'sm_80 '(("alpha" 49152))
+                                     '(("alpha" "carveout" 100) ("alpha" 9 100 t)))))
+    (total
+      (list (same "quant spellings" (p/moduleplan-attrs (cdr quant))
+                  '(("alpha" 8 50688 t) ("alpha" 9 75 nil)))
+            (same "enums plan identically" (p/moduleplan-attrs (cdr enums)) (p/moduleplan-attrs (cdr quant)))
+            (same "entry rows before the load carry no static yet"
+                  (p/moduleplan-entries (cdr quant))
+                  '(("alpha" 50688 nil nil) ("beta" 0 nil nil)))
+            (same "a forgotten opt-in waits for the load" (p/moduleplan-attrs (cdr forgotten)) nil)
+            (same "one attribute in two spellings folds" (p/moduleplan-attrs (cdr twice))
+                  '(("alpha" 9 100 t)))
+            (same "plan key and device"
+                  (list (p/moduleplan-key (cdr quant)) (p/moduleplan-arch (cdr quant))) '("nvfp4" sm_80))
+            (same "the plan keeps its manifest"
+                  (p/manifest-entry-names (p/moduleplan-manifest (cdr quant))) '("alpha" "beta" "bare"))
+            (same "a plan is not a load" (p/moduleplan-loaded (cdr quant)) nil)
+            (same "a large static kernel asks for the carveout alone"
+                  (p/moduleplan-attrs
+                    (cdr (car (p/load-cuda-module! (wp (world) 'statics (map "k" 48640)) "s" (static-module 48640) 80 '(("k" 0)) nil))))
+                  '(("k" 9 100 nil)))
+            (same "a kernel just below that does not"
+                  (p/moduleplan-attrs
+                    (cdr (car (p/load-cuda-module! (wp (world) 'statics (map "k" 48639)) "s" (static-module 48639) 80 '(("k" 0)) nil)))) nil)
+            (same "a caller's own carveout wins"
+                  (p/moduleplan-attrs
+                    (cdr (car (p/load-cuda-module! (wp (world) 'statics (map "k" 48640)) "s" (static-module 48640) 80 '(("k" 0)) '(("k" 9 75))))))
+                  '(("k" 9 75 nil)))
+            (refuses "a limit that disagrees with the table"
+                     (p/plan-cuda-module "m" (base) 'sm_80 '(("alpha" 50688)) '(("alpha" 8 49152))) "ERR_ATTR")
+            (same "a caller's explicit required limit stands"
+                  (p/moduleplan-attrs (cdr (p/plan-cuda-module "s" (base) 'sm_80 '(("beta" 0)) '(("beta" 8 0 t)))))
+                  '(("beta" 8 0 t)))
+            (same "a caller's optional limit stays optional"
+                  (p/moduleplan-attrs (cdr (p/plan-cuda-module "s" (base) 'sm_80 '(("beta" 16)) '(("beta" 8 16 nil)))))
+                  '(("beta" 8 16 nil)))
+            (refuses "two carveouts"
+                     (p/plan-cuda-module "m" (base) 'sm_80 '(("alpha" 0))
+                                         '(("alpha" "carveout" 75) ("alpha" 9 100)))
+                     "ERR_ATTR")
+            (refuses "an attribute for an unrequested entry"
+                     (p/plan-cuda-module "m" (base) 'sm_80 '(("alpha" 0)) '(("beta" 9 75))) "ERR_ATTR")
+            (refuses "an entry twice"
+                     (p/plan-cuda-module "m" (base) 'sm_80 '(("alpha" 0) ("alpha" 0)) nil) "ERR_PTX")
+            (refuses "an entry that does not exist"
+                     (p/plan-cuda-module "m" (base) 'sm_80 '(("gamma" 0)) nil) "ERR_PTX")
+            (refuses "no entries at all" (p/plan-cuda-module "m" (base) 'sm_80 nil nil) "ERR_PTX")
+            (refuses "a key with a space" (p/plan-cuda-module "my module" (base) 'sm_80 '(("alpha" 0)) nil)
+                     "ERR_PTX")
+            (refuses "a required flag that is neither"
+                     (p/plan-cuda-module "m" (base) 'sm_80 '(("alpha" 0)) '(("alpha" 9 75 1))) "ERR_ATTR")
+            (refuses "shared memory past the device"
+                     (p/plan-cuda-module "m" (base) 'sm_86 '(("bare" 101377)) nil) "ERR_LAUNCH")))))
+
+;; Loads the shared module into a session, with whatever fault the caller planted first.
+(def- load-base ((w World)) -> (pair any World)
+  (p/load-cuda-module! w "base" (base) 'sm_80 '(("alpha" 49152) ("beta" 0)) nil))
+
+;; Launches alpha of the shared module with two parameters.
+(def- launch-alpha ((w World) (plan any) (arch any) (geom any)) -> (pair any World)
+  (p/launch-cuda-kernel! w plan arch "alpha" geom '(11 22)))
+
+;; Call order, rollback, capture and poison of a load.
+(def- t-driver () -> i64
+  (let* ((good (load-base (world))) (capture (load-base (wp (world) 'capturing t)))
+         (poisoned (load-base (wp (world) 'poisoned t)))
+         (bad-table (p/load-cuda-module! (world) "base" (base) 'sm_80 '(("gamma" 0)) nil))
+         (bad-key (p/load-cuda-module! (world) "my module" (base) 'sm_80 '(("alpha" 0)) nil))
+         (bad-device (p/load-cuda-module! (world) "base" (mutate (mutate (base) "sm_80" "sm_90") "7.0" "7.8") 'sm_80 '(("alpha" 0)) nil))
+         (refused (load-base (wp (world) 'fail-attr '("alpha" 8))))
+         (hint (load-base (wp (world) 'fail-attr '("alpha" 9))))
+         (opt-then-later (p/load-cuda-module! (wp (world) 'fail-attr '("alpha" 9)) "base" (base) 'sm_80 '(("alpha" 49152) ("beta" 0)) '(("beta" 9 75))))
+         (req-then-later (p/load-cuda-module! (wp (world) 'fail-attr '("alpha" 8)) "base" (base) 'sm_80 '(("alpha" 49152) ("beta" 0)) '(("beta" 9 75))))
+         (load-rc (load-base (wp (world) 'load-rc 209))))
+    (total
+      (list (accepts "a good load" (car good))
+            (same "a load marks its plan" (p/moduleplan-loaded (cdr (car good))) t)
+            (same "load call order" (steps (cdr good))
+                  '((load "base" (("alpha" 49152 nil nil) ("beta" 0 nil nil))) (static "base" "alpha")
+                    (static "base" "beta") (attr "base" "alpha" 8 49152) (attr "base" "alpha" 9 100)))
+            (refuses "capture stops a load" (car capture) "ERR_CAPTURE")
+            (same "capture called no driver" (wg (cdr capture) 'log) nil)
+            (refuses "poison stops a load" (car poisoned) "ERR_SESSION_POISONED")
+            (same "poison called no driver" (wg (cdr poisoned) 'log) nil)
+            (refuses "a bad table" (car bad-table) "ERR_PTX")
+            (same "a bad table called no driver" (wg (cdr bad-table) 'log) nil)
+            (says "a bad key" (car bad-key) "ERR_PTX" "module key my module")
+            (same "a bad key called no driver" (wg (cdr bad-key) 'log) nil)
+            (refuses "a module for another device" (car bad-device) "ERR_ARCH")
+            (same "a foreign module called no driver" (wg (cdr bad-device) 'log) nil)
+            (refuses "a refused opt-in" (car refused) "ERR_CUDA")
+            (same "the module rolled back" (wg (cdr refused) 'loaded) nil)
+            (same "rollback came last" (car (reverse (steps (cdr refused)))) '(unload "base"))
+            (accepts "a refused carveout hint still loads" (car hint))
+            (accepts "a refused optional keeps the loop going" (car opt-then-later))
+            (same "the later attribute still ran"
+                  (member '(attr "base" "beta" 9 75) (steps (cdr opt-then-later))) '((attr "base" "beta" 9 75)))
+            (refuses "a refused required ends the loop" (car req-then-later) "ERR_CUDA")
+            (same "the later attribute never ran" (member '(attr "base" "beta" 9 75) (steps (cdr req-then-later))) nil)
+            (says "the driver refused the module" (car load-rc) "ERR_CUDA" "209")))))
+
+;; Checks that a launch refuses with a code and text and that the driver saw nothing after the load.
+(def- quiet ((name str) (loaded World) (r any) (want str) (text str)) -> i64
+  (fx+ (says name (car r) want text) (same (cat name " called no driver") (wg (cdr r) 'log) (wg loaded 'log))))
+
+;; A launch belongs to the module its plan came from: the same device, a requested entry and no more memory than
+;; the load prepared, during a capture as well. Driver failures and poison come back as errors.
+(def- t-launch () -> i64
+  (let* ((good (load-base (world))) (w (cdr good)) (plan (cdr (car good))) (full '(2 1 1 256 1 1 49152))
+         (cap (wp w 'capturing t)) (ran (launch-alpha w plan 'sm_80 full))
+         (recorded (launch-alpha cap plan 80 full))
+         (failed (launch-alpha (wp w 'launch-rc 1) plan 'sm_80 full))
+         (soured (launch-alpha (wp w 'poison-launch t) plan 'sm_80 full))
+         (both (launch-alpha (wp (wp w 'poison-launch t) 'launch-rc 1) plan 'sm_80 full))
+         (small (p/load-cuda-module! (world) "base" (base) 80 '(("alpha" 1024)) nil))
+         (unloaded (cdr (p/plan-cuda-module "base" (base) 80 '(("alpha" 60000)) nil))))
+    (total
+      (list (accepts "a good launch" (car ran))
+            (same "a launch returns its plan" (p/launchplan-smem (cdr (car ran))) 49152)
+            (same "the launch ran last" (car (wg (cdr ran) 'log)) '(launch "base" "alpha" 2))
+            (accepts "a capture records a launch" (car recorded))
+            (quiet "60000 bytes under a limit of 49152, in a capture" cap
+                   (launch-alpha cap plan 'sm_80 '(2 1 1 256 1 1 60000)) "ERR_LAUNCH" "a limit of 49152")
+            (quiet "one byte past the limit" w (launch-alpha w plan 'sm_80 '(2 1 1 256 1 1 49153)) "ERR_LAUNCH"
+                   "49153")
+            (accepts "a small plan at its limit"
+                     (car (launch-alpha (cdr small) (cdr (car small)) 80 '(1 1 1 32 1 1 1024))))
+            (quiet "a small plan past its limit" (cdr small)
+                   (launch-alpha (cdr small) (cdr (car small)) 80 '(1 1 1 32 1 1 1025))
+                   "ERR_LAUNCH" "a limit of 1024")
+            (quiet "an entry the load did not request" w
+                   (p/launch-cuda-kernel! w plan 'sm_80 "bare" '(1 1 1 32 1 1 0) nil)
+                   "ERR_LAUNCH" "without a request")
+            (quiet "an entry the module does not have" w
+                   (p/launch-cuda-kernel! w plan 'sm_80 "gamma" '(1 1 1 32 1 1 0) nil) "ERR_PTX" "no entry gamma")
+            (quiet "another device" w (launch-alpha w plan 'sm_86 '(1 1 1 32 1 1 0)) "ERR_ARCH"
+                   "loaded for sm_80, not for sm_86")
+            (quiet "an unknown device" w (launch-alpha w plan 'sm_75 '(1 1 1 32 1 1 0)) "ERR_ARCH" "sm_75")
+            (quiet "a plan nobody loaded" w (launch-alpha w unloaded 80 '(1 1 1 32 1 1 60000)) "ERR_LAUNCH"
+                   "load-cuda-module!")
+            (quiet "a manifest in place of a plan" w
+                   (launch-alpha w (p/moduleplan-manifest plan) 80 '(1 1 1 32 1 1 0))
+                   "ERR_LAUNCH" "load-cuda-module!")
+            (quiet "gy zero" w (launch-alpha w plan 'sm_80 '(1 0 1 32 1 1 0)) "ERR_LAUNCH" "grid")
+            (quiet "gz zero" w (launch-alpha w plan 'sm_80 '(1 1 0 32 1 1 0)) "ERR_LAUNCH" "grid")
+            (quiet "too few parameters" w (p/launch-cuda-kernel! w plan 'sm_80 "alpha" '(1 1 1 32 1 1 0) '(11))
+                   "ERR_LAUNCH"
+                   "declares 2 parameters, and the launch gave 1")
+            (quiet "parameters that are no list" w
+                   (p/launch-cuda-kernel! w plan 'sm_80 "alpha" '(1 1 1 32 1 1 0) 11)
+                   "ERR_LAUNCH" "not a list")
+            (says "a launch the driver refused" (car failed) "ERR_CUDA" "cuLaunchKernel(alpha) failed: 1")
+            (says "a launch that poisoned the session" (car soured) "ERR_SESSION_POISONED" "poisoned")
+            (says "a refused launch that poisoned the session" (car both) "ERR_SESSION_POISONED" "poisoned")
+            (same "both reached the driver once" (list (length (steps (cdr failed))) (length (steps (cdr soured))))
+                  '(6 6))
+            (quiet "a poisoned session" w (launch-alpha (wp w 'poisoned t) plan 'sm_80 full) "ERR_SESSION_POISONED"
+                   "poisoned")))))
+
+;; Generated parameter names, so a launch can give one value per declared parameter.
+(def- verbs-of ((prefix str) (i i64) (n i64) (acc any)) -> any
+  (if (fx>= i n) (reverse acc) (verbs-of prefix (fx+ i 1) n (cons (cat prefix (str i)) acc))))
+
+;; The wired caller: cuda_attn_ctx now asks cuda_launch_policy whether the opt-in is needed.
+(def- t-wired () -> i64
+  (total (list (same "49152 dynamic beside 4 static opts in" (c/smem-opt-in? 49152 4) t)
+               (same "49148 beside 4 does not" (c/smem-opt-in? 49148 4) nil)
+               (same "49149 beside 4 does" (c/smem-opt-in? 49149 4) t)
+               (same "plain 49152 alone does not" (c/smem-opt-in? 49152 0) nil)
+               (same "the default limit is shared" (p/cuda-smem-default-limit) 49152))))
+
+;; ---- the live FlashAttention module ----
+
+;; Dynamic bytes the attention family launches each forward kernel with, as its own table states them.
+(def- flash-rows () -> any
+  '(("flash_ieee_fwd_f32_d64" 68608) ("flash_train_fwd_bf16_d64" 40960) ("flash_train_fwd_bf16_d128" 81920)
+    ("flash_train_fwd_bf16_bshd_d64" 40960) ("flash_train_fwd_bf16_bshd_d128" 81920)
+    ("flash_fwd_f32_d32" 28672) ("flash_fwd_f32_d64" 49152) ("flash_fwd_f32_d128" 81920)
+    ("flash_fwd_bf16_d32" 0) ("flash_fwd_bf16_d64" 0) ("flash_fwd_bf16_d128" 0)))
+
+;; The emitted module parsed, planned, loaded and launched. This is the check the module exists for.
+(def- t-live ((ptx str)) -> i64
+  (let* ((m (manifest ptx)) (d64 (p/manifest-entry m "flash_fwd_f32_d64"))
+         (plan (p/plan-cuda-module "flash" ptx 'sm_80 (flash-rows) nil))
+         (w (p/load-cuda-module! (flash-world) "flash" ptx 'sm_80 (flash-rows) nil))
+         (launched (p/launch-cuda-kernel! (cdr w) (cdr (car w)) 'sm_80 "flash_fwd_f32_d64"
+                                           '(8 16 1 256 1 1 49152) (verbs-of "p" 0 13 nil)))
+         (small (p/load-cuda-module! (flash-world) "flash" ptx 86 (flash-rows) nil))
+         (d128 (p/launch-cuda-kernel! (cdr small) (cdr (car small)) 86 "flash_fwd_f32_d128"
+                                       '(8 16 1 128 1 1 81920) (verbs-of "p" 0 13 nil))))
+    (total
+      (list (same "eleven forward kernels" (length (p/manifest-entry-names m)) 11)
+            (same "the emitted target" (p/ptxmanifest-target m) "sm_80")
+            (same "flash_fwd_f32_d64 as emitted" (entry-of m "flash_fwd_f32_d64")
+                  '("flash_fwd_f32_d64" 13 (256 1 1) nil 2 nil))
+            (same "49152 dynamic beside 4 static opts in"
+                  (p/cuda-smem-opt-in-p 49152 4) t)
+            (same "the old rule would have missed it" (> 49152 (p/cuda-smem-default-limit)) nil)
+            (same "the file is the real emitter output" (fx> (len ptx) 1000000) t)
+            (accepts "the whole forward table plans" plan)
+            (same "which kernels opt in" (opt-in-names (p/moduleplan-entries (cdr (car w))))
+                  '("flash_ieee_fwd_f32_d64" "flash_train_fwd_bf16_d128" "flash_train_fwd_bf16_bshd_d128"
+                    "flash_fwd_f32_d64" "flash_fwd_f32_d128"))
+            (same "the d64 attributes the load sets"
+                  (attrs-for (p/moduleplan-attrs (cdr (car w))) "flash_fwd_f32_d64")
+                  '(("flash_fwd_f32_d64" 8 49152 t) ("flash_fwd_f32_d64" 9 100 nil)))
+            (accepts "the module loads" (car w))
+            (accepts "and the kernel launches" (car launched))
+            (same "one load, eleven static queries, eleven attributes, one launch"
+                  (length (steps (cdr launched))) 24)
+            (same "the static tile asks for a carveout"
+                  (attrs-for (p/moduleplan-attrs (cdr (car w))) "flash_fwd_bf16_d128")
+                  '(("flash_fwd_bf16_d128" 9 100 nil)))
+            (accepts "the whole table loads on sm_86" (car small))
+            (accepts "flash_fwd_f32_d128 launches there with 81920 bytes" (car d128))
+            (same "81920 dynamic bytes of 101376"
+                  (list (p/launchplan-smem (cdr (car d128))) (p/launchplan-static-smem (cdr (car d128))))
+                  '(81920 0))
+            (refuses "a block past the emitted maxntid"
+                     (go m 'sm_80 "flash_fwd_f32_d64" '(1 1 1 512 1 1 49152)) "ERR_LAUNCH")
+            (accepts "shared memory the residency hint has no room for"
+                     (go m 'sm_80 "flash_fwd_f32_d64" '(1 1 1 256 1 1 90000)))
+            (refuses "an entry the emitter does not define"
+                     (p/plan-cuda-module "flash" ptx 'sm_80 '(("flash_fwd_f32_d256" 0)) nil) "ERR_PTX")))))
+
+;; Entries of a plan that need the driver to raise the limit.
+(def- opt-in-names ((xs any)) -> any
+  (cond ((null xs) nil) ((nth 3 (car xs)) (cons (car (car xs)) (opt-in-names (cdr xs))))
+        (t (opt-in-names (cdr xs)))))
+
+;; Attributes of a plan for one entry.
+(def- attrs-for ((xs any) (name str)) -> any
+  (cond ((null xs) nil) ((equal (car (car xs)) name) (cons (car xs) (attrs-for (cdr xs) name)))
+        (t (attrs-for (cdr xs) name))))
+
+;; ---- every shipped emitter family ----
+
+;; The sm_90a kernel with a cluster directive that the Hopper emitter writes for the given cluster size.
+(def- cluster-module ((blocks i64)) -> str
+  (let ((r (pe90/emit-ptx-sm90a-module
+             (ir/make-girkernel "cluster_sync" nil 128 1 1 nil nil nil
+                                (list (ir/s-sm90a-hints 1 blocks) (ir/s-cluster-arrive) (ir/s-cluster-wait)))
+             'sm_90a nil)))
+    (progn (must (eq (car r) 'ok) (cat "the Hopper emitter refused: " (format-sexp r))) (cdr r))))
+
+;; Live modules as (name ptx target devices). The devices are driver numbers, and the first one also has to
+;; launch every kernel. The list covers each target the repository emits and the odd shapes: the NVFP4 names
+;; that repeat per scope, several dynamic declarations in one module, .func bodies, .maxnreg and clusters.
+(def- shipped () -> any
+  (list (list "emit_flash_attn" (fa/emit-flash-attn-ptx) "sm_80" '(80 86 89 90 100 103 120))
+        (list "emit_flash_attn splitk" (fa/emit-flash-splitk-ptx) "sm_80" '(80 90))
+        (list "emit_flash_attn gqa8" (fa/emit-flash-tc-gqa8-ptx) "sm_80" '(80 90))
+        (list "emit_nvfp4" (nvfp4/emit-nvfp4-ptx) "sm_80" '(80 90 100))
+        (list "emit_qwen3_vl_tp8" (q3vl/emit-qwen3-vl-tp8-ptx) "sm_80" '(80 90))
+        (list "emit_bulk_io" (bio/emit-bulk-io-ptx) "sm_50" '(80 90 120))
+        (list "emit_flash_fa4_sm100" (fa4/emit-flash-fa4-sm100-ptx) "sm_100f" '(100 103))
+        (list "emit_flash_fa4_cg2_sm100" (fa4cg2/emit-flash-fa4-cg2-sm100-ptx) "sm_100f" '(100 103))
+        (list "hopper_soc rmsnorm" (hsoc/hopper-soc-rms-ptx) "sm_90a" '(90))
+        (list "hopper_soc" (hsoc/hopper-soc-sm90a-ptx) "sm_90a" '(90))
+        (list "emit_sm90a_wgmma" (wgmma/emit-sm90a-wgmma-ptx) "sm_90a" '(90))
+        (list "emit_sm90a_wgmma sm_89" (wgmma/emit-sm89-wgmma-fb-ptx) "sm_89" '(89 90))
+        (list "emit_sm90a_wgmma sm_80" (wgmma/emit-sm80-wgmma-fb-ptx) "sm_80" '(80 90))
+        (list "h100_b1_kvq" (kvq/h100-b1-kvq-ptx) "sm_90a" '(90))
+        (list "h100_b2_moe" (b2moe/h100-b2-moe-ptx) "sm_90a" '(90))
+        (list "emit_dist_oneshot" (os/emit-dist-oneshot-ptx) "sm_90" '(90 100))
+        (list "emit_xform_ops" (xfo/emit-xform-ops-ptx) "sm_80" '(80 90))
+        (list "emit_sparse24" (sp24/emit-sparse24-ptx) "sm_80" '(80 90))
+        (list "emit_cublaslt_fp4" (fp4/emit-cublaslt-fp4-ptx) "sm_80" '(80 100))
+        (list "emit_quant_w4_turbo" (w4/emit-w4-turbo-ptx) "sm_80" '(80 90))
+        (list "emit_hstu_prefix" (hstu/emit-hstu-prefix-ptx) "sm_80" '(80 90))
+        (list "recsys hstu-fwd" (hstue/hstu-fwd-ptx 'bf16 64) "sm_80" '(80 90))
+        (list "recsys hstu-bwd-dq" (hstue/hstu-bwd-dq-ptx 'bf16 64) "sm_80" '(80 90))
+        (list "recsys hstu-bwd-dkv" (hstue/hstu-bwd-dkv-ptx 'bf16 64) "sm_80" '(80 90))
+        (list "recsys hstu-gate" (hg/hstu-gate-ptx-module 'bf16 128 'sm_80) "sm_80" '(80 90))
+        (list "recsys rmmoe-fwd" (mmoe/rmmoe-fwd-ptx 'bf16) "sm_80" '(80 90))
+        (list "recsys rmmoe-bwd" (mmoe/rmmoe-bwd-ptx 'bf16) "sm_80" '(80 90))
+        (list "recsys rmmoe-tc-fwd" (mmoe/rmmoe-tc-fwd-ptx 'bf16) "sm_80" '(80 90))
+        (list "recsys lw-tc-fwd" (lwa/lw-attn-fwd-ptx 'bf16 'none 64) "sm_80" '(80 90))
+        (list "recsys lw-tc-bwd-dq" (lwa/lw-attn-bwd-dq-ptx 'bf16 'none 64) "sm_80" '(80 90))
+        (list "recsys lw-tc-bwd-dkv" (lwa/lw-attn-bwd-dkv-ptx 'bf16 'none 64) "sm_80" '(80 90))
+        (list "recsys ln-bwd-pk-s1" (lnbw/ln-bwd-pk-s1-module 'bf16 256 nil) "sm_80" '(80 90))
+        (list "recsys ln-pk-warp" (lnw/ln-pk-warp-module 'bf16 256) "sm_80" '(80 90))
+        (list "recsys ln-pk" (lnw/ln-pk-module 'bf16 256) "sm_80" '(80 90))
+        (list "sparse embedding sm_90" (rse/rse-fwd-ptx-for "sm_90" 'bf16 'sum 64) "sm_90" '(90 100))
+        (list "sparse embedding sm_100" (rse/rse-fwd-ptx-for "sm_100" 'f32 'sum 64) "sm_100" '(100 103 120))
+        (list "sparse embedding sm_120" (rse/rse-fwd-ptx-for "sm_120" 'f32 'mean 64) "sm_120" '(120))
+        (list "ptx_emit_sm90a pair" (cluster-module 2) "sm_90a" '(90))
+        (list "ptx_emit_sm90a single" (cluster-module 1) "sm_90a" '(90))))
+
+;; How often a needle occurs, which counts kernels without the parser under test.
+(def- occurrences ((s str) (needle str) (i i64) (n i64)) -> i64
+  (let ((k (string-find s needle i))) (if (fx< k 0) n (occurrences s needle (fx+ k (len needle)) (fx+ n 1)))))
+
+;; Every kernel of a module launches with the largest block its own directives name.
+(def- launch-all ((name str) (m any) (arch any) (xs any)) -> i64
+  (if (null xs)
+    0
+    (let* ((e (car xs)) (block (or (p/ptxentry-reqntid e) (p/ptxentry-maxntid e) '(32 1 1)))
+           (r (go m arch (p/ptxentry-name e) (append '(16 1 1) (append block '(0))))))
+      (progn (must (eq (car r) 'ok) (cat name " refused a shipped kernel: " (format-sexp r)))
+             (fx+ 1 (launch-all name m arch (cdr xs)))))))
+
+;; A module loads on each device it was built for.
+(def- loads-on ((name str) (m any) (xs any)) -> i64
+  (if (null xs)
+    0
+    (let ((r (p/check-ptx-manifest m (car xs))))
+      (progn (must (eq (car r) 'ok) (cat name " refused on " (str (car xs)) ": " (format-sexp r)))
+             (fx+ 1 (loads-on name m (cdr xs)))))))
+
+;; All live modules, as (checks modules kernels).
+(def- emitters-loop ((xs any) (checks i64) (modules i64) (kernels i64)) -> any
+  (if (null xs)
+    (list checks modules kernels)
+    (let* ((row (car xs)) (name (car row)) (ptx (nth 1 row)) (m (manifest ptx)) (devices (nth 3 row))
+           (count (occurrences ptx (cat (d "visible") " " (d "entry") " ") 0 0)))
+      (emitters-loop (cdr xs)
+                     (total (list checks (same (cat name " target") (p/ptxmanifest-target m) (nth 2 row))
+                                  (same (cat name " kernels") (length (p/manifest-entry-names m)) count)
+                                  (loads-on name m devices)
+                                  (launch-all name m (car devices) (p/ptxmanifest-entries m))))
+                     (fx+ modules 1) (fx+ kernels count)))))
+
+;; Devices a target runs on, for catalog modules that carry no device list of their own.
+(def- fitting-archs ((target str)) -> any (fitting-filter '(80 86 89 90 100 103 120) target))
+
+;; One entry of that list.
+(def- fitting-filter ((xs any) (target str)) -> any
+  (cond ((null xs) nil) ((p/cuda-target-runs-on-p target (car xs)) (cons (car xs) (fitting-filter (cdr xs) target)))
+        (t (fitting-filter (cdr xs) target))))
+
+;; One catalog key: it must emit, parse, load on its devices and launch every kernel it defines.
+(def- emit-catalog ((key str) (checks i64) (modules i64) (kernels i64)) -> any
+  (let* ((r (cc/ptx-catalog-emit key)) (m (manifest (cdr r))) (target (p/ptxmanifest-target m))
+         (devices (fitting-archs target)) (count (occurrences (cdr r) (cat (d "visible") " " (d "entry") " ") 0 0)))
+    (list (fx+ checks (total (list (same (cat key " kernel count") (length (p/manifest-entry-names m)) count)
+                                   (loads-on key m devices)
+                                   (launch-all key m (car devices) (p/ptxmanifest-entries m)))))
+          (fx+ modules 1) (fx+ kernels count))))
+
+;; Catalog keys in order, over the same accounting as the shipped rows.
+(def- catalog-loop ((keys any) (acc any)) -> any
+  (if (null keys)
+    acc
+    (let ((row (emit-catalog (car keys) (car acc) (nth 1 acc) (nth 2 acc))))
+      (catalog-loop (cdr keys) row))))
+
+;; No shipped kernel may be refused.
+(def- t-emitters () -> any (catalog-loop (cc/ptx-catalog-keys) (emitters-loop (shipped) 0 0 0)))
+
+;; Launches the runtime really makes, with the geometry and the limits its own headers use.
+(def- t-real-launches () -> i64
+  (let* ((q (manifest (q3vl/emit-qwen3-vl-tp8-ptx))) (nv (manifest (nvfp4/emit-nvfp4-ptx)))
+         (pair (manifest (cluster-module 2)))
+         (plan (p/plan-cuda-module "nvfp4" (nvfp4/emit-nvfp4-ptx) 80
+                                   '(("g4_attn_prefill_d256_bf16" 50688) ("g4_attn_prefill_d512_bf16" 74752)
+                                     ("g4_rmsnorm_bf16" 0))
+                                   nil)))
+    (total (list (same "the transpose kernel as emitted"
+                       (p/ptxentry-maxntid (p/manifest-entry q "q3vl_transpose_b16")) '(256 1 1))
+                 (accepts "q3vl_transpose_b16 launches 32 by 8" (go q 80 "q3vl_transpose_b16" '(40 30 1 32 8 1 0)))
+                 (refuses "but not 32 by 9" (go q 80 "q3vl_transpose_b16" '(40 30 1 32 9 1 0)) "ERR_LAUNCH")
+                 (accepts "the NVFP4 table plans" plan)
+                 (same "norm kernels parse" (null (p/manifest-entry nv "g4_rmsnorm_bf16")) nil)
+                 (same "prefill parses" (null (p/manifest-entry nv "g4_attn_prefill_d256_bf16")) nil)
+                 (accepts "the norm launches as the runtime does it"
+                          (go nv 80 "g4_rmsnorm_bf16" '(7 1 1 256 1 1 0)))
+                 (same "the emitter's own cluster size"
+                       (p/ptxentry-reqcluster (p/manifest-entry pair "cluster_sync")) '(2 1 1))
+                 (same "and its cluster cap"
+                       (p/ptxentry-maxcluster (p/manifest-entry (manifest (cluster-module 1)) "cluster_sync")) 1)
+                 (refuses "half a cluster" (go pair 90 "cluster_sync" '(3 1 1 128 1 1 0)) "ERR_LAUNCH")))))
+
+;; ---- discovery ----
+
+;; The text of a repository file, or the test stops.
+(def- read-text ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (progn (must (eq (at r 0) 'ok) (cat "cannot read " path)) (at r 1))))
+
+;; Stems a file imports, from its "(import name :as" lines, as a list. Comment lines never count.
+(def- import-stems ((text str)) -> any (import-stems-from (code-lines-p text) 0 nil))
+;; Text without comment lines, joined so an import in a comment cannot pose as coverage.
+(def- code-lines-p ((text str)) -> str (import-join-lines (s/split-lines text) ""))
+;; One line at a time.
+(def- import-join-lines ((lines any) (acc str)) -> str
+  (cond ((null lines) acc)
+        ((s/starts-with (s/trim (car lines)) ";") (import-join-lines (cdr lines) acc))
+        (t (import-join-lines (cdr lines) (cat acc (car lines) "\n")))))
+
+;; Stems from i onward.
+(def- import-stems-from ((text str) (i i64) (acc any)) -> any
+  (let ((k (string-find text "(import " i)))
+    (if (fx< k 0) (reverse acc) (import-stems-from text (fx+ k 8) (cons (import-stem-at text (fx+ k 8)) acc)))))
+
+;; The stem at i, without a leading ml., matching the file the module lives in.
+(def- import-stem-at ((text str) (i i64)) -> str
+  (let ((tok (sub text i (import-stem-end text i (len text)))))
+    (if (s/starts-with tok "ml.") (sub tok 3 (len tok)) tok)))
+
+;; End of the stem that starts at i.
+(def- import-stem-end ((text str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (let ((b (byte text i))) (or (fx= b 32) (fx= b 9) (fx= b 41) (fx= b 10))))
+    i
+    (import-stem-end text (fx+ i 1) n)))
+
+;; True when one line defines a -ptx function, including -ptx-str and new-module spellings.
+(def- emitter-line-p ((line str)) -> bool
+  (let ((lt (s/trim line)))
+    (and (s/starts-with lt "(def ")
+         (or (s/contains lt "-ptx") (s/contains lt "ptx-str") (s/contains lt "new-module")))))
+
+;; True when a file text defines a PTX emitter: a -ptx definition plus a .visible entry marker in code.
+(def- emitter-text-p ((text str)) -> bool
+  (and (emitter-lines-p (s/split-lines text)) (s/contains (code-lines-p text) ".visible")))
+
+;; One line at a time.
+(def- emitter-lines-p ((lines any)) -> bool
+  (cond ((null lines) nil) ((emitter-line-p (car lines)) t) (t (emitter-lines-p (cdr lines)))))
+
+;; Every .aln path under the emitter roots, depth-first from the repository root.
+(def- inventory-all ((roots any)) -> any (!fs-ro !try)
+  (inventory-into roots nil))
+
+;; The pending paths into found.
+(def- inventory-into ((pending any) (acc any)) -> any (!fs-ro !try)
+  (if (null pending)
+    acc
+    (let* ((path (car pending)) (st (sys-lstat path)))
+      (if (null st) (error (cat "cannot read " path))
+        (let ((mode (fxand (nth 2 st) 61440)))
+          (cond ((fx= mode 32768) (inventory-into (cdr pending) (if (s/ends-with path ".aln") (cons path acc) acc)))
+                ((fx= mode 16384)
+                 (if (or (s/ends-with path "/cpu") (s/ends-with path "/io"))
+                   (inventory-into (cdr pending) acc)
+                   (let ((ents (sys-readdir-result path)))
+                     (if (integerp ents) (error (cat "cannot list " path))
+                         (inventory-into (append (children-of path ents) (cdr pending)) acc)))))
+                (t (error (cat "cannot inventory " path)))))))))
+
+;; The paths of a directory listing, without its dot entries.
+(def- children-of ((dir str) (ents any)) -> any
+  (cond ((null ents) nil)
+        ((or (equal (car ents) ".") (equal (car ents) "..")) (children-of dir (cdr ents)))
+        (t (cons (cat dir "/" (car ents)) (children-of dir (cdr ents))))))
+
+;; The file stem of a path.
+(def- stem-of ((path str)) -> str
+  (let ((b (sub path (fx+ (stem-slash path 0 (len path)) 1) (len path)))) (sub b 0 (fx- (len b) 4))))
+
+;; Index of the last slash in path, or -1.
+(def- stem-slash ((path str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    -1
+    (let ((r (stem-slash path (fx+ i 1) n)))
+      (cond
+        ((fx>= r 0) r)
+        ((fx= (byte path i) 47) i)
+        (t -1)))))
+
+;; True when a covered stem equals the stem of path (by structure, not identity).
+(def- covered-p ((path str) (xs any)) -> bool
+  (cond ((null xs) nil) ((equal (stem-of path) (car xs)) t) (t (covered-p path (cdr xs)))))
+
+;; Every file whose path no build registry names.
+(def- filter-p ((paths any) (texts any)) -> any
+  (cond ((null paths) nil)
+        ((named-p texts (car paths)) (filter-p (cdr paths) texts))
+        (t (cons (car paths) (filter-p (cdr paths) texts)))))
+
+(def- named-p ((texts any) (path str)) -> bool
+  (cond ((null texts) nil)
+        ((s/contains (car texts) path) t)
+        (t (named-p (cdr texts) path))))
+
+;; The texts of every file that mentions emitters by path.
+(def- registry-texts ((paths any) (acc any)) -> any (!fs-ro !try)
+  (if (null paths)
+    acc
+    (registry-texts (cdr paths) (cons (read-text (car paths)) acc))))
+
+;; Covered files pass; every uncovered file that defines an emitter stops the test.
+(def- discovery-pass ((files any) (covered any)) -> i64 (!fs-ro !try !dyn)
+  (if (null files)
+    0
+    (let* ((path (car files)))
+      (if (or (covered-p path covered) (not (emitter-text-p (read-text path))))
+        (fx+ 1 (discovery-pass (cdr files) covered))
+        (error (cat "PTX emitter is not covered: " path))))))
+
+;; The directory gate: a new emitter file under ext/ml or lib/ml fails unless its stem is covered.
+;; The gate sweeps all of ext/ml and lib/ml, so a new emitter family cannot hide outside the old roots.
+(def- t-discovery () -> any (!fs-ro !try !dyn)
+  (let* ((consumers (inventory-all (list "ext/ml/rt_aln")))
+         (testers (inventory-all (list "tests/ml")))
+         (libconsumers (inventory-all (list "lib/ml" "ext/ml" "ext/ml/fsm")))
+         (seed (import-stems-of (append (cons "tests/ml/rt_aln/cuda_launch_policy/cuda_launch_policy_test.aln" testers)
+                                        (append consumers libconsumers))))
+         (files (inventory-all (list "ext/ml" "lib/ml")))
+         (texts (registry-texts (append consumers (cons "ext/ml/kernels/build_fs_leaf_obj.aln" nil)) nil)))
+    (discovery-pass (filter-p files texts) (orbit-coverage files seed 12))))
+
+;; One import hop: stems imported by inventoried files that are already covered.
+(def- orbit-pass ((files any) (covered any)) -> any (!fs-ro !try)
+  (orbit-pass-into files covered covered))
+
+(def- orbit-pass-into ((files any) (covered any) (widen any)) -> any (!fs-ro !try)
+  (cond
+    ((null files) widen)
+    ((covered-less (stem-of (car files)) widen)
+     (orbit-pass-into (cdr files) covered (dedupe (append (import-stems (read-text (car files))) widen))))
+    (t (orbit-pass-into (cdr files) covered widen))))
+
+;; Fixpoint of import hops over the inventory.
+(def- orbit-coverage ((files any) (covered any) (rounds i64)) -> any (!fs-ro !try)
+  (let ((next (orbit-pass files covered)))
+    (if (or (fx<= rounds 0) (fx= (length next) (length covered)))
+      next
+      (orbit-coverage files next (fx- rounds 1)))))
+
+;; Every distinct stem the files import.
+(def- import-stems-of ((paths any)) -> any (!fs-ro !try)
+  (import-stems-of-into paths nil))
+
+(def- import-stems-of-into ((paths any) (acc any)) -> any (!fs-ro !try)
+  (if (null paths)
+    acc
+    (import-stems-of-into (cdr paths) (dedupe (append (import-stems (read-text (car paths))) acc)))))
+
+;; The list without its duplicates (by structure).
+(def- dedupe ((xs any)) -> any (dedupe-from xs nil))
+
+(def- dedupe-from ((xs any) (acc any)) -> any
+  (cond
+    ((null xs) (reverse acc))
+    ((covered-less (car xs) acc) (dedupe-from (cdr xs) acc))
+    (t (dedupe-from (cdr xs) (cons (car xs) acc)))))
+
+(def- covered-less ((s str) (xs any)) -> bool
+  (cond ((null xs) nil) ((equal s (car xs)) t) (t (covered-less s (cdr xs)))))
+
+;; ---- scaling ----
+
+;; n numbered lines in one string.
+(def- lines-of ((f (fn (i64) str)) (n i64) (acc any)) -> str
+  (if (fx<= n 0) (string-join acc "") (lines-of f (fx- n 1) (cons (funcall f n) acc))))
+
+;; Kernel requests or attributes for k1 and onward.
+(def- rows-of ((f (fn (str) any)) (n i64) (acc any)) -> any
+  (if (fx<= n 0) acc (rows-of f (fx- n 1) (cons (funcall f (cat "k" (str n))) acc))))
+
+;; Best of three runs in milliseconds. Every run has to succeed, and the best one has to beat a bound that a
+;; quadratic walk over the same input misses by far, so one slow moment of the machine does not fail the test.
+(def- timed ((name str) (f (fn () any)) (runs i64) (best int)) -> str !io
+  (if (fx<= runs 0)
+    (progn (must (< best 1000000000) (cat name " took " (str (/ best 1000000)) " ms, which is not linear"))
+           (cat name " " (str (/ best 1000000)) " ms"))
+    (let* ((t0 (sys-time-ns)) (r (funcall f)) (spent (- (sys-time-ns) t0)))
+      (progn (must (eq (car r) 'ok) (cat name " failed: " (format-sexp r)))
+             (timed name f (fx- runs 1) (if (< spent best) spent best))))))
+
+;; Linear-time checks, now without the registry the policy no longer carries.
+;; Each input that once cost time by the square of its size, now large enough that it would show.
+(def- t-scale () -> any !io
+  (let* ((n 20000)
+         (comments (ptx-module "sm_80" (lines-of (lambda ((i i64)) -> str (cat "// comment " (str i) "\n")) 200000
+                                                 nil)
+                           (kernel "k" 0 "" "")))
+         (mixed (ptx-module "sm_80" (lines-of (lambda ((i i64)) -> str "/* c */ // \"x\"\n") 100000 nil)
+                        (kernel "k" 0 "" (lines-of (lambda ((i i64)) -> str "  add.u32 %r1, %r2, %r3;\n")
+                                                   100000 nil))))
+         (shares (lambda ((pre str)) -> str
+                         (lines-of (lambda ((i i64)) -> str (shared (cat pre (str i)) 1 1)) n nil)))
+         (body (repeat "  add.u32 %r1, %r2, %r3;\n" 16 ""))
+         (wide (ptx-module "sm_80" (cat (dyn) (funcall shares "m")) (kernel "k" 0 "" body)))
+         (deep (ptx-module "sm_80" (dyn) (kernel "k" 0 "" (cat body (funcall shares "s")))))
+         (entries (ptx-module "sm_80" (dyn)
+                          (lines-of (lambda ((i i64)) -> str
+                                            (kernel (cat "k" (str i)) 0 (cat (d "maxntid") " 256") body)) n nil)))
+         (small-wide (ptx-module "sm_80"
+                         (cat (dyn) (lines-of (lambda ((i i64)) -> str (shared (cat "m" (str i)) 1 1)) 1000 nil))
+                         (lines-of (lambda ((i i64)) -> str
+                                           (kernel (cat "k" (str i)) 0 (cat (d "maxntid") " 256") body)) 1000 nil)))
+         (requests (rows-of (lambda ((k str)) -> any (list k 1024)) n nil))
+         (attrs (rows-of (lambda ((k str)) -> any (list k 9 75)) n nil)))
+    (list (timed "200000 comment lines" (lambda () -> any (p/parse-ptx-manifest comments)) 3 999999999999)
+          (timed "100000 mixed comments and strings" (lambda () -> any (p/parse-ptx-manifest mixed)) 3 999999999999)
+          (timed "20000 module declarations" (lambda () -> any (p/parse-ptx-manifest wide)) 3 999999999999)
+          (timed "20000 kernel declarations" (lambda () -> any (p/parse-ptx-manifest deep)) 3 999999999999)
+          (timed "20000 entries" (lambda () -> any (p/parse-ptx-manifest entries)) 3 999999999999)
+          (timed "1000 module declarations with 1000 kernels"
+                 (lambda () -> any (p/parse-ptx-manifest small-wide)) 3 999999999999)
+          (timed "20000 planned entries with attributes"
+                 (lambda () -> any (p/plan-cuda-module "big" entries 80 requests attrs)) 3 999999999999))))
+
+;; ---- fault injection ----
+
+;; Text with its first occurrence of a needle replaced. A needle that is not there stops the test, since a
+;; mutation that changed nothing would prove nothing.
+(def- mutate ((s str) (from str) (to str)) -> str
+  (let ((k (string-find s from 0)))
+    (progn (must (fx>= k 0) (cat "mutation target is missing: " from))
+           (must (not (equal from to)) (cat "mutation changes nothing: " from))
+           (cat (sub s 0 k) to (sub s (fx+ k (len from)) (len s))))))
+
+;; Each planted fault, named, with the result it produced. Module text goes through the whole load plan, so a
+;; directive in a kernel nobody requested still has to be sane before the driver compiles the module.
+(def- fault-cases () -> any
+  (let* ((b (base))
+         (plan (lambda ((s str)) -> any
+                 (p/plan-cuda-module "m" s 'sm_80 '(("alpha" 1024) ("beta" 0)) nil))))
+    (append
+      (fault-rows plan
+        (list (list "version removed" (mutate b (d "version") (d "versio")))
+              (list "version without a point" (mutate b "7.0" "7"))
+              (list "version with two points" (mutate b "7.0" "7.0.1"))
+              (list "version repeated" (cat (d "version") " 7.0\n" b))
+              (list "target removed" (mutate b (d "target") (d "targ")))
+              (list "target repeated" (cat b (d "target") " sm_80\n"))
+              (list "target nobody makes" (mutate b "sm_80" "sm_85"))
+              (list "target without its underscore" (mutate b "sm_80" "sm80"))
+              (list "target newer than the device" (mutate b "sm_80" "sm_90"))
+              (list "kernel defined twice" (mutate b "beta" "alpha"))
+              (list "kernel without a name" (mutate b "alpha(" "("))
+              (list "unclosed parameters" (mutate b "p1)\n" "p1\n"))
+              (list "declaration without a body"
+                    (mutate b (cat (d "minnctapersm") " 2\n{") (cat (d "minnctapersm") " 2;")))
+              (list "unclosed body" (sub b 0 (fx- (len b) 2)))
+              (list "a cluster of four values"
+                    (mutate b (d "minnctapersm") (cat (d "reqnctapercluster") " 2, 2, 2, 2\n" (d "minnctapersm"))))
+              (list "cluster before Hopper"
+                    (mutate b (d "minnctapersm") (cat (d "reqnctapercluster") " 2, 1, 1\n" (d "minnctapersm"))))
+              (list "maxntid repeated" (mutate b (d "minnctapersm")
+                                               (cat (d "maxntid") " 128\n" (d "minnctapersm"))))
+              (list "maxntid zero" (mutate b "256, 1, 1" "0, 1, 1"))
+              (list "maxntid past a block" (mutate b "256, 1, 1" "1025, 1, 1"))
+              (list "maxntid product past a block" (mutate b "256, 1, 1" "512, 3, 1"))
+              (list "maxntid too deep" (mutate b "256, 1, 1" "16, 1, 65"))
+              (list "maxntid with four values" (mutate b "256, 1, 1" "256, 1, 1, 1"))
+              (list "maxntid negative" (mutate b "256, 1, 1" "-256, 1, 1"))
+              (list "maxntid with bad hex" (mutate b "256, 1, 1" "0xZZ, 1, 1"))
+              (list "maxntid past a C int" (mutate b "256, 1, 1" "2147483648, 1, 1"))
+              (list "maxntid of a hundred digits" (mutate b "256" (repeat "9" 100 "")))
+              (list "reqntid past maxntid"
+                    (mutate b (d "minnctapersm") (cat (d "reqntid") " 512, 1, 1\n" (d "minnctapersm"))))
+              (list "reqntid zero" (mutate b "128, 2, 1" "0, 2, 1"))
+              (list "reqntid too deep" (mutate b "128, 2, 1" "1, 1, 65"))
+              (list "reqntid product past a block" (mutate b "128, 2, 1" "512, 3, 1"))
+              (list "minnctapersm with two values"
+                    (mutate b (cat (d "minnctapersm") " 2") (cat (d "minnctapersm") " 2, 2")))
+              (list "maxnreg zero" (mutate b (cat (d "maxnreg") " 128") (cat (d "maxnreg") " 0")))
+              (list "maxnreg past the register file"
+                    (mutate b (cat (d "maxnreg") " 128") (cat (d "maxnreg") " 256")))
+              (list "explicit cluster in a header" (mutate b (cat (d "minnctapersm") " 2") (cat (d "minnctapersm") " 2\n" (d "explicitcluster"))))
+              (list "parameter align zero"
+                    (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " alpha(" (d "param") " " (d "align") " 0 " (d "u64") " x) {\n}\n")))
+              (list "parameter with no type"
+                    (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " alpha(x) {\n}\n")))
+              (list "garbage after the last kernel" (cat b "garbage tokens\n"))
+              (list "unterminated comment" (cat b "/* never ends"))
+              (list "a 32-bit address space"
+                    (mutate b (cat (d "address_size") " 64") (cat (d "address_size") " 32")))
+              (list "unterminated string" (cat b "\"never ends\n"))
+              (list "kernel renamed under the table" (mutate b "alpha(" "alpha2("))
+              (list "future version" (mutate b "7.0" "99.9"))
+              (list "version minor below" (mutate b "7.0" "6.9"))
+              (list "garbage between kernels"
+                    (ptx-module "sm_80" (cat (dyn) "garbage tokens\n") (kernel "alpha" 0 "" "")))
+              (list "parameter bytes past the limit"
+                    (ptx-module "sm_80" (dyn) (cat (kernel "alpha" 5000 "" "") (kernel "beta" 0 "" ""))))
+              (list "text before a body" (mutate b "{\n" "surprise {\n"))))
+      (append (table-faults b) (call-faults)))))
+
+;; A repeated piece of text.
+(def- repeat ((s str) (n i64) (acc str)) -> str (if (fx<= n 0) acc (repeat s (fx- n 1) (cat acc s))))
+
+;; Fault rows through one planning call.
+(def- fault-rows ((plan (fn (str) any)) (xs any)) -> any
+  (if (null xs) nil (cons (list (car (car xs)) (plan (nth 1 (car xs)))) (fault-rows plan (cdr xs)))))
+
+;; Faults in calls and parameter shapes, where the whole load must refuse.
+(def- call-faults () -> any
+  (let* ((dim2 (ptx-module "sm_80" ""
+                          (cat (d "visible") " " (d "entry") " alpha(" (d "param") " " (d "b32") " a[2][9000]) {\n}\n")))
+         (cls (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " alpha()\n" (d "explicitcluster") "\n{\n}\n"))))
+    (list (list "a second dimension uncounted"
+                (p/plan-cuda-module "m" dim2 'sm_80 '(("alpha" 0)) nil))
+          (list "explicit cluster is unsupported"
+                (p/plan-cuda-module "m" cls 'sm_80 '(("alpha" 0)) nil)))))
+
+;; Faults in the tables and in the driver, where the module text itself is fine.
+(def- table-faults ((b str)) -> any
+  (let* ((m (manifest b)))
+    (list (list "dynamic plus static past the block"
+                (car (p/load-cuda-module! (world) "m" b 'sm_80 '(("alpha" 166912)) nil)))
+          (list "carveout past a percentage"
+                (p/plan-cuda-module "m" b 'sm_80 '(("alpha" 0)) '(("alpha" "carveout" 101))))
+          (list "unknown attribute spelling"
+                (p/plan-cuda-module "m" b 'sm_80 '(("alpha" 0)) '(("alpha" "smem" 1))))
+          (list "read-only attribute in a table"
+                (p/plan-cuda-module "m" b 'sm_80 '(("alpha" 0)) '(("alpha" 4 32))))
+          (list "entry request without bytes" (p/plan-cuda-module "m" b 'sm_80 '(("alpha")) nil))
+          (list "entry request with static bytes" (p/plan-cuda-module "m" b 'sm_80 '(("alpha" 0 0)) nil))
+          (list "bytes as a string" (p/plan-cuda-module "m" b 'sm_80 '(("alpha" "1024")) nil))
+          (list "geometry with static bytes" (go m 'sm_80 "alpha" '(1 1 1 32 1 1 0 0)))
+          (list "driver refused the static query"
+                (car (p/load-cuda-module! (wp (world) 'fail-static "alpha") "m" b 'sm_80 '(("alpha" 0)) nil)))
+          (list "grid past a C int" (go m 'sm_80 "alpha" '(2147483648 1 1 32 1 1 0)))
+          (list "block past maxntid" (go m 'sm_80 "alpha" '(1 1 1 512 1 1 0)))
+          (list "driver refused the opt-in"
+                (car (p/load-cuda-module! (wp (world) 'fail-attr '("alpha" 8)) "m" b 'sm_80 '(("alpha" 49152))
+                                          nil)))
+          (list "driver refused the module"
+                (car (p/load-cuda-module! (wp (world) 'load-rc 209) "m" b 'sm_80 '(("alpha" 0)) nil)))
+          (list "load under capture"
+                (car (p/load-cuda-module! (wp (world) 'capturing t) "m" b 'sm_80 '(("alpha" 0)) nil)))
+          (list "session poisoned by the load"
+                (car (p/load-cuda-module! (wp (world) 'poison-load t) "m" b 'sm_80 '(("alpha" 49152)) nil)))
+          (list "session poisoned by an attribute"
+                (car (p/load-cuda-module! (wp (world) 'poison-attr t) "m" b 'sm_80 '(("alpha" 49152)) nil))))))
+
+;; Every fault has to refuse, and the count has to stay honest.
+(def- t-faults () -> i64
+  (let ((xs (fault-cases)))
+    (progn (must (fx>= (length xs) 40) "fault injection lost cases") (faults-check xs))))
+
+;; Faults checked one at a time, so a failure names the mutation that slipped through.
+(def- faults-check ((xs any)) -> i64
+  (if (null xs)
+    0
+    (fx+ (progn (must (eq (car (nth 1 (car xs))) 'err)
+                      (cat "mutation was not caught: " (car (car xs)) " gave " (format-sexp (nth 1 (car xs)))))
+                1)
+         (faults-check (cdr xs)))))
+
+;; ---- strictness of the mock ----
+
+;; Runs f, which must stop with an error that contains text.
+(def- stops ((text str) (f (fn () any))) -> i64 (!try !dyn)
+  (let ((r (xa-try f)))
+    (progn (must (and (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) text 0) 0))
+                 (cat "the mock accepted: " text)) 1)))
+
+;; Driver strictness below.
+
+;; The mock refuses what the checks above rely on it to refuse.
+(def- t-strict () -> i64 (!try !dyn)
+  (let* ((plan (cdr (p/plan-cuda-module "base" (base) 'sm_80 '(("alpha" 49152)) '(("alpha" 8 49152)))))
+         (m (p/moduleplan-manifest plan))
+         (launch (cdr (go m 'sm_80 "alpha" '(1 1 1 32 1 1 0)))))
+    (total (list (stops "poisoned session"
+                        (lambda () (p/lp-load-module! (wp (world) 'poisoned t) "base" (base) plan)))
+                 (stops "under capture"
+                        (lambda () (p/lp-load-module! (wp (world) 'capturing t) "base" (base) plan)))
+                 (stops "not resident"
+                        (lambda () (p/lp-set-func-attr! (world) "base" "alpha" (nth 1 (car (p/moduleplan-attrs plan)))
+                                                        (nth 2 (car (p/moduleplan-attrs plan))))))
+                 (stops "not resident" (lambda () (p/lp-unload-module! (world) "base")))
+                 (stops "not resident" (lambda () (p/lp-launch! (world) "base" launch nil)))))))
+
+;; A stale launch plan after an unload and a reload under the same key, with a different kernel shape.
+(def- t-stale () -> i64
+  (let* ((first (load-base (world))) (w0 (cdr first)) (old-plan (cdr (car first)))
+         (unloaded (p/lp-unload-module! w0 "base"))
+         (second (p/load-cuda-module! unloaded "base"
+                     (ptx-module "sm_80" (dyn) (kernel "alpha" 3 (cat (d "maxntid") " 32") ""))
+                     80 '(("alpha" 0)) nil))
+         (stale (launch-alpha (cdr second) old-plan 80 '(1 1 1 32 1 1 0)))
+         (again (launch-alpha w0 old-plan 80 '(1 1 1 32 1 1 0))))
+    (total (list (same "the first load generation" (p/moduleplan-generation old-plan) 1)
+                 (same "the reload generation" (p/moduleplan-generation (cdr (car second))) 2)
+                 (same "a fresh launchplan carries its load"
+                       (p/launchplan-generation (cdr (car again))) 1)
+                 (quiet "a plan from before the reload" (cdr second) stale "ERR_LAUNCH" "stale")
+                 (quiet "a launch after an unload" unloaded
+                        (launch-alpha unloaded old-plan 80 '(1 1 1 32 1 1 0))
+                        "ERR_LAUNCH" "stale")))))
+
+;; A backslash at end of line leaves its string unterminated instead of swallowing later lines.
+(def- t-backslash () -> i64
+  (let* ((broken (ptx-module "sm_80" ""
+                   (cat (d "visible") " " (d "entry") " k()\n" (d "pragma") " \"text\\\n" (d "shared") " "
+                        (d "align") " 4 " (d "b8") " x[49156]; \";\n{\n}\n")))
+         (m (p/parse-ptx-manifest broken)))
+    (total (list (says "a string a backslash leaves open" m "ERR_PTX" "unterminated")))))
+
+;; Shared declarations are skipped: fixed and open externs both parse, and a standalone launch checks dynamic
+;; bytes alone. Driver static bytes are checked through the loaded module below.
+(def- t-shared-skip () -> i64
+  (let* ((fixed (manifest (ptx-module "sm_80"
+                           (cat (d "extern") " " (d "shared") " " (d "b8") " buf[4096];\n")
+                           (kernel "k" 0 "" ""))))
+         (open (manifest (ptx-module "sm_80" (dyn) (kernel "k" 0 "" "")))))
+    (total (list (same "a fixed extern parses" (entry-of fixed "k") '("k" 0 nil nil nil nil))
+                 (same "an open extern parses" (entry-of open "k") '("k" 0 nil nil nil nil))
+                 (accepts "a fixed extern launches on dynamic alone" (go fixed 80 "k" '(1 1 1 32 1 1 16)))
+                 (accepts "an open extern launches with no static" (go open 80 "k" '(1 1 1 32 1 1 16)))))))
+
+;; A .func with register parameters, and shared text inside it, is skipped instead of refused.
+(def- t-funcskip () -> i64
+  (let* ((m (manifest (ptx-module "sm_80"
+                        (cat (d "func") " (.reg .f32 rv) dw_load_vec_elem_f32(.reg .u64 base, .reg .u64 idx, .reg .u32 dt)\n{\n" (shared "a" 1 32768) "}\n"
+                             (d "func") " f2() {\n" (shared "b" 1 32768) "}\n")
+                        (kernel "k" 0 "" ""))))
+         (proto (cat (d "func") " f();\n" (d "func") " f() {\n" (shared "buf" 1 16384) "}\n"
+                     (cat (d "visible") " " (d "entry") " k() {\ncall f();\n}\n"))))
+    (total (list (same "register funcs are skipped" (p/manifest-entry-names m) '("k"))
+                 (accepts "an unrelated kernel still loads" (p/check-ptx-manifest m 80))
+                 (accepts "a prototype then its definition" (p/parse-ptx-manifest (ptx-module "sm_80" proto "")))
+                 (accepts "two definitions are also skipped" (p/parse-ptx-manifest (ptx-module "sm_80" (cat (d "func") " f() {\n}\n" (d "func") " f() {\n}\n" (kernel "k" 0 "" "")) "")))))))
+
+;; Garbage after the last kernel and braces in a signature refuse; directives inside a body are skipped.
+(def- t-misplaced () -> i64
+  (let* ((b (base))
+         (body (ptx-module "sm_80" "" (kernel "k" 0 "" (cat (d "version") " 7.0\n" (shared "x" 4 4)))))
+         (brace (ptx-module "sm_80" ""
+                   (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "u64") " p0 {) {\n}\n")))
+         (shared-in-params (ptx-module "sm_80" ""
+                             (cat (d "visible") " " (d "entry") " k(" (d "shared") " " (d "b8") " x[4]) {\n}\n"))))
+    (total (list (says "garbage after the last kernel" (p/parse-ptx-manifest (cat b "garbage tokens\n"))
+                       "ERR_PTX" "after its last kernel")
+                 (accepts "a version inside a body is skipped" (p/parse-ptx-manifest body))
+                 (says "a brace in a parameter list" (p/parse-ptx-manifest brace) "ERR_PTX" "parameter list")
+                 (says "a shared declaration in a parameter list"
+                       (p/parse-ptx-manifest shared-in-params) "ERR_PTX" "parameter list")))))
+
+;; The PTX version must satisfy its target, and one target directive must not carry two targets.
+(def- t-version () -> i64
+  (let* ((low (mutate (ptx-module "sm_100f" (dyn) (kernel "k" 0 "" "")) "8.8" "0.0"))
+         (low90a (mutate (ptx-module "sm_90a" (dyn) (kernel "k" 0 "" "")) "8.0" "7.0"))
+         (two (mutate (base) "sm_80" "sm_80, sm_90"))
+         (below (p/parse-ptx-manifest (cat (d "version") " 6.9\n" (d "target") " sm_80\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (below90a (p/parse-ptx-manifest (cat (d "version") " 7.9\n" (d "target") " sm_90a\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (below52 (p/parse-ptx-manifest (cat (d "version") " 4.0\n" (d "target") " sm_52\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (at (p/parse-ptx-manifest (cat (d "version") " 7.0\n" (d "target") " sm_80\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (below100f (p/parse-ptx-manifest (cat (d "version") " 8.7\n" (d "target") " sm_100f\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (below120f (p/parse-ptx-manifest (cat (d "version") " 8.7\n" (d "target") " sm_120f\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (at120f (p/parse-ptx-manifest (cat (d "version") " 8.8\n" (d "target") " sm_120f\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (at100f (p/parse-ptx-manifest (cat (d "version") " 8.8\n" (d "target") " sm_100f\n" (d "address_size") " 64\n" (kernel "k" 0 "" "")))))
+    (total (list (says "version 0.0 on sm_100f" (p/parse-ptx-manifest low) "ERR_PTX" "minimum")
+                 (says "version 7.0 on sm_90a" (p/parse-ptx-manifest low90a) "ERR_PTX" "minimum")
+                 (says "two targets in one directive" (p/parse-ptx-manifest two) "ERR_PTX" "unknown")
+                 (says "a lowered minimum refuses below it" below "ERR_PTX" "minimum")
+                 (says "a lowered sm_90a minimum refuses below it" below90a "ERR_PTX" "minimum")
+                 (says "a lowered sm_52 minimum refuses below it" below52 "ERR_PTX" "minimum")
+                 (says "version 8.7 on sm_100f" below100f "ERR_PTX" "minimum")
+                 (says "version 8.7 on sm_120f" below120f "ERR_PTX" "minimum")
+                 (accepts "a module at the minimum loads" at)
+                 (accepts "version 8.8 on sm_120f" at120f)
+                 (accepts "a module at the sm_100f minimum loads" at100f)))))
+
+;; dw_gpu_engine_ptx_all defines register-parameter .func helpers in all three modules and must load cleanly.
+(def- t-dw () -> i64
+  (let* ((m1 (manifest (dw/dw-mod1-ptx-str "sm_80"))) (m2 (manifest (dw/dw-mod2-ptx-str "sm_80")))
+         (m3 (manifest (dw/dw-mod3-ptx-str "sm_80")))
+         (n1 (length (p/manifest-entry-names m1))) (n2 (length (p/manifest-entry-names m2)))
+         (n3 (length (p/manifest-entry-names m3))))
+    (total (list (same "mod1 kernel count" n1 17)
+                 (same "mod2 kernel count" n2 13)
+                 (same "mod3 kernel count" n3 8)
+                 (accepts "mod1 on sm_80" (p/check-ptx-manifest m1 80))
+                 (accepts "mod2 on sm_80" (p/check-ptx-manifest m2 80))
+                 (accepts "mod3 on sm_80" (p/check-ptx-manifest m3 80))
+                 (accepts "mod1 on sm_90" (p/check-ptx-manifest (manifest (dw/dw-mod1-ptx-str "sm_90a")) 90))))))
+
+;; When the driver bytes require the opt-in the attribute is mandatory, even when spelled optional.
+(def- t-mandatory () -> i64
+  (let* ((b (base))
+         (flex (p/plan-cuda-module "m" b 'sm_80 '(("alpha" 49152)) '(("alpha" 8 49152 nil))))
+         (strict (p/plan-cuda-module "m" b 'sm_80 '(("alpha" 49152)) nil))
+         (flex-load (p/load-cuda-module! (world) "m" b 'sm_80 '(("alpha" 49152)) '(("alpha" 8 49152 nil))))
+         (strict-load (p/load-cuda-module! (world) "m" b 'sm_80 '(("alpha" 49152)) nil)))
+    (total (list (same "an optional spelling waits for the load" (p/moduleplan-attrs (cdr flex)) '(("alpha" 8 49152 nil)))
+                 (same "absence waits for the load" (p/moduleplan-attrs (cdr strict)) nil)
+                 (same "an optional spelling is upgraded" (p/moduleplan-attrs (cdr (car flex-load))) '(("alpha" 8 49152 t) ("alpha" 9 100 nil)))
+                 (same "absence plans the same" (p/moduleplan-attrs (cdr (car strict-load))) '(("alpha" 8 49152 t) ("alpha" 9 100 nil)))
+                 (same "a required spelling stands" (p/moduleplan-attrs (cdr (car (p/load-cuda-module! (world) "m" b 'sm_80 '(("alpha" 49152)) '(("alpha" 8 49152 t)))))) '(("alpha" 8 49152 t) ("alpha" 9 100 nil)))
+                 (refuses "a refused mandatory attribute fails the load"
+                          (car (p/load-cuda-module! (wp (world) 'fail-attr '("alpha" 8)) "m" b 'sm_80 '(("alpha" 49152)) nil)) "ERR_CUDA")
+                 (accepts "a refused optional carveout still loads"
+                          (car (p/load-cuda-module! (wp (world) 'fail-attr '("alpha" 9)) "m" b 'sm_80 '(("alpha" 49152)) nil)))))))
+
+;; Driver static bytes: the load asks after the module loads and before any opt-in attribute, stores the
+;; bytes in the module plan, and the launch reads them from there. A missed query unloads and refuses.
+(def- t-driver-static () -> i64
+  (let* ((b (base))
+         (with4 (load-base (world)))
+         (with0 (p/load-cuda-module! (wp (world) 'statics (map "alpha" 0)) "base" (base) 'sm_80 '(("alpha" 49152) ("beta" 0)) nil))
+         (over (p/load-cuda-module! (world) "base" (base) 'sm_80 '(("alpha" 166912)) nil))
+         (failed (load-base (wp (world) 'fail-static "alpha")))
+         (rc-failed (p/load-cuda-module! (wp (world) 'static-rc 209) "base" (base) 'sm_80 '(("alpha" 0)) nil))
+         (negative (p/load-cuda-module! (wp (world) 'statics (map "alpha" -1)) "base" (base) 'sm_80 '(("alpha" 0)) nil))
+         (poisoned (load-base (wp (world) 'poison-static t)))
+         (plan4 (cdr (car with4))) (w4 (cdr with4))
+         (ok-launch (launch-alpha w4 plan4 'sm_80 '(2 1 1 256 1 1 49152)))
+         (bypass (p/launch-cuda-kernel! w4 plan4 'sm_80 "alpha" '(2 1 1 256 1 1 49152 0) '(11 22))))
+    (total (list (same "driver 4 with 49152 opts in" (p/moduleplan-entries plan4)
+                       '(("alpha" 49152 4 t) ("beta" 0 0 nil)))
+                 (same "driver 0 with 49152 does not" (p/moduleplan-entries (cdr (car with0)))
+                       '(("alpha" 49152 0 nil) ("beta" 0 0 nil)))
+                 (same "driver 0 sets no opt-in" (p/moduleplan-attrs (cdr (car with0))) nil)
+                 (same "driver 4 sets the opt-in" (p/moduleplan-attrs plan4)
+                       '(("alpha" 8 49152 t) ("alpha" 9 100 nil)))
+                 (says "driver 4 past the block cap refuses" (car over) "ERR_LAUNCH" "4 static")
+                 (same "the over-cap module rolled back" (wg (cdr over) 'loaded) nil)
+                 (says "a failed static query refuses" (car failed) "ERR_CUDA" "cuFuncGetAttribute(alpha")
+                 (same "a failed query leaves no module" (wg (cdr failed) 'loaded) nil)
+                 (refuses "a negative static count is refused" (car negative) "ERR_LAUNCH")
+                 (same "a negative count leaves no module" (wg (cdr negative) 'loaded) nil)
+                 (same "a failed query unloaded last" (car (reverse (steps (cdr failed)))) '(unload "base"))
+                 (says "a failed query names its code" (car rc-failed) "ERR_CUDA" "209")
+                 (refuses "a poisoned query poisons" (car poisoned) "ERR_SESSION_POISONED")
+                 (accepts "the stored static launches" (car ok-launch))
+                 (same "the launch keeps the driver static" (p/launchplan-static-smem (cdr (car ok-launch))) 4)
+                 (same "the launch keeps the opt-in" (p/launchplan-opt-in (cdr (car ok-launch))) t)
+                 (refuses "a guessed static cannot bypass" (car bypass) "ERR_LAUNCH")))))
+
+;; A nil session identity refuses both load and launch instead of staging a stale plan.
+(def- t-no-session () -> i64
+  (let* ((b (base)) (plan (cdr (p/plan-cuda-module "base" b 'sm_80 '(("alpha" 49152)) nil)))
+         (load (p/load-cuda-module! (wp (world) 'session nil) "base" b 'sm_80 '(("alpha" 49152)) nil)))
+    (total (list (refuses "a nil session refuses the load" (car load) "ERR_LAUNCH")
+                 (same "a nil session loaded nothing" (wg (cdr load) 'log) nil)
+                 (refuses "a nil session refuses the launch"
+                          (car (p/launch-cuda-kernel! (wp (world) 'session nil) plan 'sm_80 "alpha" '(1 1 1 32 1 1 0) '(11 22))) "ERR_LAUNCH")))))
+
+;; R3: version spellings, pointer parameters, byte limits and glued qualifiers.
+(def- t-r3 () -> i64
+  (let* ((v700 (p/parse-ptx-manifest (cat (d "version") " 7.00\n" (d "target") " sm_80\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (v070 (p/parse-ptx-manifest (cat (d "version") " 07.0\n" (d "target") " sm_80\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (vbig (p/parse-ptx-manifest (cat (d "version") " 7.2147483648\n" (d "target") " sm_80\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (v99 (p/parse-ptx-manifest (cat (d "version") " 99.9\n" (d "target") " sm_80\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (v40 (p/parse-ptx-manifest (cat (d "version") " 4.0\n" (d "target") " sm_50\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))))
+         (ptr (p/parse-ptx-manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "ptr") " " (d "shared") " " (d "align") " 16 " (d "u8") " foo) {\n}\n")))))
+    (total (list (accepts "7.00 parses" v700)
+                 (accepts "07.0 parses" v070)
+                 (refuses "7.2147483648 is a clean refusal" vbig "ERR_PTX")
+                 (refuses "99.9 is a clean refusal" v99 "ERR_PTX")
+                 (accepts "4.0 on sm_50" v40)
+                 (refuses "3.9 on sm_50" (p/parse-ptx-manifest (cat (d "version") " 3.9\n" (d "target") " sm_50\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))) "ERR_PTX")
+                 (refuses "7.0 on sm_86 needs 7.1" (p/parse-ptx-manifest (cat (d "version") " 7.0\n" (d "target") " sm_86\n" (d "address_size") " 64\n" (kernel "k" 0 "" ""))) "ERR_PTX")
+                 (accepts "a pointer parameter" ptr)
+                 (same "pointer parameter count" (p/ptxentry-params (p/manifest-entry (cdr ptr) "k")) 1)
+                 (same "pointer parameter bytes" (p/ptxentry-param-bytes (p/manifest-entry (cdr ptr) "k")) 8)
+                 (same "a u32 pointer is four bytes"
+                       (raw-params (cat (d "param") " " (d "u32") " " (d "ptr") " " (d "global") " " (d "align") " 16 p")) '(1 4))
+                 (same "a u64 pointer is eight bytes"
+                       (raw-params (cat (d "param") " " (d "u64") " " (d "ptr") " " (d "global") " " (d "align") " 16 p")) '(1 8))
+                 (same "a trailing align after ptr belongs to pointee memory"
+                       (raw-params (cat (d "param") " " (d "b8") " a, "
+                                          (d "param") " " (d "u64") " " (d "ptr") " " (d "global") " " (d "align") " 16 p")) '(2 16))
+                 (same "a leading align before ptr pads like a scalar"
+                       (raw-params (cat (d "param") " " (d "b8") " a, "
+                                          (d "param") " " (d "align") " 16 " (d "u64") " " (d "ptr") " " (d "global") " p")) '(2 24))
+                 (same "a leading align below the natural one changes nothing"
+                       (raw-params (cat (d "param") " " (d "b8") " a, " (d "param") " " (d "align") " 1 " (d "u64") " p")) '(2 16))
+                 (same "a leading align below the natural one changes nothing with ptr"
+                       (raw-params (cat (d "param") " " (d "b8") " a, "
+                                          (d "param") " " (d "align") " 1 " (d "u64") " " (d "ptr") " " (d "global") " p")) '(2 16))
+                 (accepts "module directives between kernels"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" ""
+                            (cat (kernel "a" 0 "" "") (d "global") " " (d "b32") " g[4];\n"
+                                 (kernel "b" 0 "" "") (d "const") " " (d "b8") " c[8];\n"
+                                 (d "file") " \"x.ptx\";\n" (d "loc") " 0, 0, 0;\n"
+                                 (d "section") " " (d "text") ";\n" (d "pragma") " \"unroll\";\n"
+                                 (d "tex") " " (d "b64") " t;\n"
+                                 (d "surf") " " (d "b64") " s;\n" (d "samplerref") " " (d "b64") " u;\n"))))
+                 (refuses "garbage between kernels"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (cat (kernel "a" 0 "" "") "garbage tokens\n" (kernel "b" 0 "" "")))) "ERR_PTX")
+                 (refuses "garbage before kernels"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "garbage tokens\n" (kernel "a" 0 "" ""))) "ERR_PTX")
+                 (accepts "a maxntid inside a body is skipped"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 "" (cat (d "maxntid") " 256\n")))))
+                 (accepts "a pragma inside a body, as emitters write it"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 "" (cat (d "pragma") " \"nounroll\";\n" (shared "x" 4 16))))))
+                 (accepts "a target inside a body is skipped"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 "" (cat (d "target") " sm_80\n")))))
+                 (accepts "maxnctapersm in a header"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 (cat (d "maxnctapersm") " 16") ""))))
+                 (same "maxnctapersm is kept"
+                       (p/ptxentry-maxncta (p/manifest-entry (cdr (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 (cat (d "maxnctapersm") " 16") "")))) "k")) 16)
+                 (accepts "glued extern shared" (p/parse-ptx-manifest (ptx-module "sm_80" (cat (d "extern") (d "shared") " " (d "align") " 16 " (d "b8") " dyn[];\n") (kernel "k" 0 "" ""))))
+                 (accepts "glued weak shared" (p/parse-ptx-manifest (ptx-module "sm_80" (cat (d "weak") (d "shared") " " (d "align") " 8 " (d "b8") " w[4];\n") (kernel "k" 0 "" ""))))
+                 (accepts "dynamic bytes without a declaration"
+                          (go (cdr (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 "" "")))) 'sm_80 "k" '(1 1 1 32 1 1 16)))
+                 (accepts "cluster rank 16 on Hopper"
+                          (p/check-ptx-manifest (cdr (p/parse-ptx-manifest (ptx-module "sm_90a" "" (kernel "k" 0 (cat (d "maxclusterrank") " 16") "")))) 90))
+                 (refuses "cluster rank 17 on Hopper"
+                          (p/check-ptx-manifest (cdr (p/parse-ptx-manifest (ptx-module "sm_90a" "" (kernel "k" 0 (cat (d "maxclusterrank") " 17") "")))) 90) "ERR_PTX")
+                 (refuses "cluster rank 100 on Hopper"
+                          (p/check-ptx-manifest (cdr (p/parse-ptx-manifest (ptx-module "sm_90a" "" (kernel "k" 0 (cat (d "maxclusterrank") " 100") "")))) 90) "ERR_PTX")
+                 (accepts "header directives in a body are skipped"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 ""
+                            (cat (d "reqntid") " 32\n")))))
+                 (accepts "explicitcluster in a body is skipped"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 ""
+                            (cat (d "explicitcluster") "\n")))))
+                 (accepts "blocksareclusters in a body is skipped"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 ""
+                            (cat (d "blocksareclusters") "\n")))))
+                 (accepts "pointer parameters in every state space"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k("
+                            (d "param") " " (d "ptr") " " (d "global") " " (d "b32") " a, "
+                            (d "param") " " (d "ptr") " " (d "const") " " (d "b8") " b, "
+                            (d "param") " " (d "ptr") " " (d "local") " " (d "align") " 8 " (d "u64") " c) {\n}\n"))))
+                 (refuses "one 65536-byte parameter"
+                          (p/plan-cuda-module "m" (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "b8") " a[65536]) {\n}\n")) 'sm_80 '(("k" 0)) nil) "ERR_PTX")))))
+
+;; A plan of one session can never launch in another, even at the same generation under the same key.
+(def- t-sessions () -> i64
+  (let* ((wa (load-base (world))) (wb (load-base (world))) (pa (cdr (car wa)))
+         (cross (launch-alpha (cdr wb) pa 80 '(1 1 1 32 1 1 0)))
+         (own (launch-alpha (cdr wa) pa 80 '(1 1 1 32 1 1 0))))
+    (total (list (same "both sessions load at generation 1"
+                       (list (p/moduleplan-generation (cdr (car wa))) (p/moduleplan-generation (cdr (car wb)))) '(1 1))
+                 (accepts "a launch in its own session" (car own))
+                 (quiet "a plan of session A in session B" (cdr wb) cross "ERR_LAUNCH" "another session")))))
+
+;; A .file or .loc line is skipped without a closing semicolon.
+(def- t-fileloc () -> i64
+  (let* ((m (manifest (ptx-module "sm_80" (cat (d "file") " 1 \"a.cu\"\n")
+                            (cat (d "visible") " " (d "entry") " k() {\n" (shared "flag" 1 32768) "}\n"))))
+         (loc (ptx-module "sm_80" (cat (d "loc") " 3, 2, 0\n") (kernel "k" 0 "" "")))
+         (loc-free (ptx-module "sm_80" (cat (d "loc") " 3 2 0\n") (kernel "k" 0 "" ""))))
+    (total (list (same "a .file line names no kernel" (p/manifest-entry-names m) '("k"))
+                 (accepts "a .loc line without a semicolon" (p/parse-ptx-manifest loc))
+                 (accepts "a .loc line without commas" (p/parse-ptx-manifest loc-free))
+                 (refuses "a .file line without a name" (p/parse-ptx-manifest (ptx-module "sm_80" (cat (d "file") "\n") (kernel "k" 0 "" ""))) "ERR_PTX")))))
+
+;; Parameter bytes with alignment padding and every dimension, and junk that is no parameter.
+(def- t-params () -> i64
+  (let* ((two-dim (manifest (ptx-module "sm_80" ""
+                           (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "b32") " a[2][3]) {\n}\n"))))
+         (pad (manifest (ptx-module "sm_80" ""
+                           (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "b32") " a, "
+                                (d "param") " " (d "b64") " b) {\n}\n")))))
+    (total (list (same "both dimensions count" (p/ptxentry-param-bytes (p/manifest-entry two-dim "k")) 24)
+                 (same "an 8-aligned parameter pads past 4 bytes" (p/ptxentry-param-bytes (p/manifest-entry pad "k")) 16)
+                 (refuses "a second dimension past the limit"
+                          (p/plan-cuda-module "m" (ptx-module "sm_80" ""
+                           (cat (d "visible") " " (d "entry") " k(" (d "param") " " (d "b32") " a[2][9000]) {\n}\n"))
+                           'sm_80 '(("k" 0)) nil) "ERR_PTX")
+                 (refuses "padding past the limit"
+                          (p/plan-cuda-module "m" (ptx-module "sm_80" "" (kernel "k" 4096 "" "")) 'sm_80 '(("k" 0)) nil) "ERR_PTX")
+                 (refuses "junk in a parameter list"
+                          (p/parse-ptx-manifest (ptx-module "sm_80" ""
+                           (cat (d "visible") " " (d "entry") " k(42) {\n}\n"))) "ERR_PTX")
+                 (refuses "a NUL byte in a comment" (p/parse-ptx-manifest (cat (ptx-module "sm_80" "" (kernel "k" 0 "" "")) "// x" (bytes-byte 0) "y\n")) "ERR_PTX")))))
+
+;; The minimum version of every shared target but sm_100f matches ml.ptx_verify_o2, and refusal sits below it.
+(def- t-shared-table () -> i64
+  (shared-rows '((sm_80 70) (sm_86 71) (sm_89 78) (sm_90 78) (sm_90a 80) (sm_100 86) (sm_100a 86)
+                 (sm_103 88) (sm_103a 88) (sm_120 87)) 0))
+
+;; One shared target: the verifier's code, a module at it, and a module below it.
+(def- shared-rows ((xs any) (n i64)) -> i64
+  (if (null xs)
+    n
+    (let* ((sym (car (car xs))) (code (nth 1 (car xs))) (name (str sym))
+           (at (cat (str (fx/ code 10)) "." (str (fxmod code 10))))
+           (below (cat (str (fx/ (fx- code 1) 10)) "." (str (fxmod (fx- code 1) 10))))
+           (mk (lambda ((ver str)) -> str
+                 (cat (d "version") " " ver "\n" (d "target") " " name "\n" (d "address_size") " 64\n" (kernel "k" 0 "" "")))))
+      (shared-rows (cdr xs)
+                   (fx+ n (total (list (same (cat "the verifier names " name) (car (v2/target-info sym)) code)
+                                       (accepts (cat "a module at the minimum of " name) (p/parse-ptx-manifest (mk at)))
+                                       (refuses (cat "a module below the minimum of " name) (p/parse-ptx-manifest (mk below)) "ERR_PTX"))))))))
+
+;; Adversarial tokenizer torture: strings, comments, glyphs, counts and policy edges.
+(def- t-torture () -> i64
+  (total
+   (list
+    (accepts "quoted line comment decoy" (p/parse-ptx-manifest (ptx-module "sm_80"
+      (cat (d "file") " \"a // .shared fake[999] b\";\n")
+      (kernel "k" 0 "" (shared "a" 1 8)))))
+    (accepts "quoted block comment decoy" (p/parse-ptx-manifest (ptx-module "sm_80"
+      (cat (d "file") " \"a /* .shared fake[999] */ b\";\n")
+      (kernel "k" 0 "" (shared "a" 1 8)))))
+    (accepts "decoy directives in comments" (p/parse-ptx-manifest (ptx-module "sm_80"
+      (cat "// .shared fake[999]\n/* .shared fake[999] */\n")
+      (kernel "k" 0 "" (shared "a" 1 8)))))
+    (same "comment decoys name no kernel" (p/manifest-entry-names (manifest
+      (ptx-module "sm_80" (cat "// .shared fake[999]\n") (kernel "k" 0 "" (shared "a" 1 8))))) '("k"))
+    (accepts "multi-line reqntid" (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0
+      (cat (d "reqntid") "\n 256,\n 1,\n 1\n") ""))))
+    (same "multi-line reqntid values" (p/ptxentry-reqntid (p/manifest-entry (manifest (ptx-module "sm_80" "" (kernel "k" 0
+      (cat (d "reqntid") "\n 256,\n 1,\n 1\n") ""))) "k")) '(256 1 1))
+    (accepts "func before kernel is skipped" (p/parse-ptx-manifest (ptx-module "sm_80"
+      (cat (d "func") " f() {\n" (shared "a" 1 32768) "}\n") (kernel "k" 0 "" ""))))
+    (accepts "shared sizes in bodies are skipped" (p/parse-ptx-manifest (ptx-module "sm_80" ""
+      (cat (d "visible") " " (d "entry") " k() {\n" (cat (d "shared") " " (d "b8") " x[0x10];\n")
+           (cat (d "shared") " " (d "b8") " y[010];\n") "}\n"))))
+    (refuses "unclosed block comment" (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 "" "/* oops\n"))) "ERR_PTX")
+    (refuses "unclosed string" (p/parse-ptx-manifest (ptx-module "sm_80" (cat (d "file") " \"oops\n") (kernel "k" 0 "" ""))) "ERR_PTX")
+    (refuses "zero grid" (go (manifest (ptx-module "sm_80" "" (kernel "k" 0 "" ""))) 'sm_80 "k" '(0 1 1 256 1 1 0)) "ERR_LAUNCH")
+    (refuses "zero block" (go (manifest (ptx-module "sm_80" "" (kernel "k" 0 "" ""))) 'sm_80 "k" '(1 1 1 0 1 1 0)) "ERR_LAUNCH")
+    (refuses "oversize grid" (go (manifest (ptx-module "sm_80" "" (kernel "k" 0 "" ""))) 'sm_80 "k" '(2147483648 1 1 256 1 1 0)) "ERR_LAUNCH")
+    (refuses "dynamic over the device limit" (go (manifest (ptx-module "sm_80" "" (kernel "k" 0 "" ""))) 'sm_80 "k" '(1 1 1 256 1 1 170000)) "ERR_LAUNCH")
+    (refuses "one thread over the limit" (go (manifest (ptx-module "sm_80" "" (kernel "k" 0 "" ""))) 'sm_80 "k" '(1 1 1 5 5 41 0)) "ERR_LAUNCH")
+    (accepts "hex header values" (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0
+      (cat (d "maxntid") " 0x100, 1, 1\n" (d "minnctapersm") " 010\n") ""))))
+    (accepts "tabs and blank lines" (p/parse-ptx-manifest (ptx-module "sm_80" "\n\n"
+      (cat (d "visible") "\t" (d "entry") "\tk()\n{\n" (shared "a" 1 8) "}\n"))))
+    (accepts "nested braces count once" (p/parse-ptx-manifest (ptx-module "sm_80" "" (kernel "k" 0 ""
+      (cat "{\n" (shared "a" 1 8) "}\n")))))
+    (accepts "pointer shared parameter is not a declaration" (p/parse-ptx-manifest (ptx-module "sm_80" "" (cat (d "visible") " " (d "entry") " k("
+      (d "param") " " (d "ptr") " " (d "shared") " " (d "f32") " p) {\n" (shared "a" 1 8) "}\n"))))
+    (same "three parameters counted" (p/ptxentry-params (p/manifest-entry (manifest (ptx-module "sm_80" "" (kernel "k" 3 "" ""))) "k")) 3)
+    (refuses "bz 65" (go (manifest (ptx-module "sm_80" "" (kernel "k" 0 "" ""))) 'sm_80 "k" '(1 1 1 1 1 65 0)) "ERR_LAUNCH")
+    (accepts "max grid x" (go (manifest (ptx-module "sm_80" "" (kernel "k" 0 "" ""))) 'sm_80 "k" '(2147483647 1 1 256 1 1 0)))
+    (accepts "low block z" (go (manifest (ptx-module "sm_80" "" (kernel "k" 0 "" ""))) 'sm_80 "k" '(1 1 1 1 1 64 0)))
+    )))
+
+;; Runs every group of checks.
+(def xa-cli-main () (!io !try !dyn !fs-ro)
+  (let* ((ptx (cdr (cg/emit-cabi-module 'sm_80 (fwd/emit-all-fwd-kernels)))) (faults (t-faults))
+         (live (t-emitters)) (times (t-scale)) (disc (t-discovery))
+         (n (total (list (t-arch) (t-targets) (t-opt-in) (t-attrs) (t-parser) (t-scopes) (t-shapes) (t-headers)
+                         (t-messages) (t-geometry) (t-hints) (t-module-plan) (t-driver) (t-launch) (t-wired)
+                         (t-live ptx) (t-real-launches) (car live) (length times) faults (t-strict)
+                         (t-stale) (t-backslash) (t-shared-skip) (t-funcskip) (t-misplaced) (t-version) (t-r3)
+                         (t-sessions) (t-fileloc) (t-params) (t-shared-table)
+                         (t-torture) (t-dw) (t-mandatory) (t-no-session) (t-driver-static)))))
+    (progn (print (cat "PASS cuda_launch_policy_test: " (str n) " checks, " (str faults) " mutations caught, "
+                       (str (nth 1 live)) " emitted modules with " (str
+                                                                     (nth 2
+                                                                       live)) " kernels and no refusal, "
+                       (str disc) " files inventoried by the directory scan, scaling "
+                       (string-join times ", ")))
+           t)))
