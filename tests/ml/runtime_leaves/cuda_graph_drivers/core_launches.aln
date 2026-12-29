@@ -1,0 +1,198 @@
+;;; Kernel launches of ext/ml/rt_cuda_kernels.h: what the inline C code packs for a launch against what the leaf packs, and
+;;; the exact code and message of every refusal.
+
+(module cuda_graph_drivers.core_launches
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.core_calls :as cc)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-load check-packing check-refusals check-launch-texts check-copy-texts)
+
+  (extern-c load-kernel "c_rt_kernel_load"
+    ((st c-ptr) (ptx bool) (name c-str) (bx u32) (by u32) (bz u32) (smem u32) (dynamic u32) (naliases i32) (aliases c-ptr)
+     (text c-str) (n u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c launch "c_rt_kernel_launch"
+    ((st c-ptr) (id i32) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (dynamic u32) (checked bool) (sync bool)
+     (plan bool) (n i32) (args c-ptr) (slots c-ptr) (flag c-ptr) (submitted c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c copy-strided "c_rt_cuda_half_copy_strided"
+    ((st c-ptr) (from c-ptr) (rank i32) (from-off i64) (shape c-ptr) (from-steps c-ptr) (n i64) (to-off i64) (to-steps c-ptr)
+     (out c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c budget "c_rt_pool_cpu_budget" ((pool c-ptr)) -> i32)
+  (extern-c readonly? "c_rt_slot_is_readonly" ((slot c-ptr)) -> bool)
+  (extern-c inline-prep "c_rt_ck_launch_prep_inline"
+    ((st c-ptr) (kernel c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (dynamic u32) (checked bool) (plan bool)
+     (n i32) (args c-ptr) (slots c-ptr) (header c-ptr) (rows c-ptr)) -> i64)
+  (extern-c inline-pack "c_rt_ck_ptx_pack_inline"
+    ((n i32) (args c-ptr) (slots c-ptr) (params c-ptr) (addresses c-ptr) (lengths c-ptr)) -> i64)
+  (extern-c leaf-prep "w8b_ck_launch_prep"
+    ((args c-ptr) (al i64) (slots c-ptr) (sl i64) (out0 c-ptr) (l0 i64) (out1 c-ptr) (l1 i64) (out2 c-ptr) (l2 i64) (io c-ptr)
+     (iol i64)) -> i64)
+  (extern-c launch-text "ck_as_launch_err"
+    ((header c-ptr) (hl i64) (name c-str) (nl i64) (id i64) (code c-ptr) (cl i64) (msg c-ptr) (ml i64)) -> i64)
+  (extern-c copy-text "ck_as_strided_err" ((mode i64) (rc i64) (code c-ptr) (cl i64) (msg c-ptr) (ml i64)) -> i64)
+
+  ;; Most arguments of a kernel.
+  (def- most () -> i64 !ffi (c/const "RT_MAX_KERNEL_ARGS"))
+  ;; 0 or 1 for the C bool b.
+  (def- bit ((b bool)) -> i64 (if b 1 0))
+
+  ;; A kernel that claims an alias but has no list of them is refused.
+  (def check-load ((st int)) -> bool !ffi
+    (let ((got (cc/told (lambda ((code int) (msg int)) -> any (load-kernel st nil "k" 1 1 1 0 0 1 0 "" 0 code msg 256)))))
+      (x/want! ((nth 0 got) -1) ((nth 1 got) "ERR_INVALID"))))
+
+  ;; ---- Packing ----
+
+  ;; A block with n arguments and one with their slots: a read-only CUDA block first, a CPU block last, and 64-bit numbers
+  ;; in between, which have no slot.
+  (def- arguments ((n i64)) -> (pair int int) !ffi
+    (let ((args (k/zbuf (fx* (most) (c/size "AlienArg")))) (slots (k/zbuf (fx* 8 (most)))) (gpu (c/new "RtSlot"))
+          (cpu (c/new "RtSlot")))
+      (c/fields! cpu "RtSlot" ("in_use" 1) ("nbytes" 4096) ("host_ptr" (cc/handle (x/hx "12340000"))))
+      (c/fields! gpu "RtSlot" ("in_use" 1) ("is_cuda" 1) ("is_readonly" 1) ("nbytes" 8192)
+        ("dev_ptr" (cc/handle (x/hx "deadbeef00"))))
+      (k/times (i 0 n)
+        (let ((arg (c/item args "AlienArg" i)) (edge (or (fx= i 0) (fx= i (fx- n 1)))))
+          (if edge (k/w! slots i (if (fx= i 0) gpu cpu)) nil)
+          (if edge (c/fields! arg "AlienArg" ("kind" (if (fx= i 0) 1 2)) ("ptr" (cc/handle (fx+ (x/hx "50000") (fx* 64 i))))
+                     ("len" (fx+ 100 i)))
+            (ffi-write-u64 (c/addr arg "AlienArg.val") 0 (fx+ (x/hx "1000") i)))))
+      (cons args slots)))
+
+  ;; What the leaf reads instead of the n slots, four words each: flags, bytes, address and slot. Packing for PTX takes the
+  ;; device address of every slot, and a launch the host address of a CPU one.
+  (def- snapshots ((slots int) (n i64) (ptx bool)) -> int !ffi
+    (let ((p (k/zbuf (fx* 32 (most)))))
+      (k/times (i 0 (if (= slots 0) 0 n))
+        (let ((slot (ffi-read-ptr slots (fx* 8 i))))
+          (if (= slot 0) nil
+            (let ((gpu (c/get slot "RtSlot.is_cuda")))
+              (k/w! p (fx* 4 i) (+ 8 (+ (c/get slot "RtSlot.in_use") (+ (* 2 gpu) (fx* 4 (bit (readonly? slot)))))))
+              (k/w! p (fx+ 1 (fx* 4 i)) (c/get slot "RtSlot.nbytes"))
+              (k/w! p (fx+ 2 (fx* 4 i)) (c/get slot (if (or ptx (= gpu 1)) "RtSlot.dev_ptr" "RtSlot.host_ptr")))
+              (k/w! p (fx+ 3 (fx* 4 i)) slot)))))
+      p))
+
+  ;; The header and the rows of a launch of n arguments on grid 4 2 1 with blocks of 128 2 1 and 1,024 dynamic bytes.
+  (def- check-prep ((st int) (kernel int) (args int) (slots int) (n i64) (checked bool)) -> bool !ffi
+    (let* ((hl (c/size "CkLaunchPlan")) (row (c/size "CkLaunchArg")) (rl (fx* row (most))) (with (not (= slots 0)))
+           (header (k/dirty hl 165)) (rows (k/dirty rl 165)) (leaf-header (k/dirty hl 218)) (leaf-rows (k/dirty rl 218))
+           (io (k/i64s (list 0 1 (bit (and (= (c/get st "RtState.is_cuda") 1) (= (c/get st "RtState.cu.loaded") 1)))
+                             (c/get st "RtState.cu.is_capturing") (bit checked) (bit with) (budget (c/addr st "RtState.pool"))
+                             4 2 1 128 2 1 n (x/word64 (bit with) 1024)))))
+      (x/want! ((inline-prep st kernel 4 2 1 128 2 1 1024 checked with n args slots header rows) (fx* n row))
+               ((leaf-prep args (fx* n (c/size "AlienArg")) (snapshots slots n nil) (if with (fx* 32 n) 0) kernel
+                           (c/size "RtKernel") leaf-header hl leaf-rows rl io 120) (fx* n row))
+               ((k/same-bytes? header leaf-header hl) t) ((k/same-bytes? rows leaf-rows (fx* n row)) t))))
+
+  ;; Where parameter pointer p leads: into the addresses, into the lengths, or to p itself.
+  (def- place ((p int) (addresses int) (lengths int)) -> (pair i64 int) !ffi
+    (let ((bytes (fx* 8 (most))))
+      (cond ((and (>= p addresses) (< p (+ addresses bytes))) (cons 1 (- p addresses)))
+            ((and (>= p lengths) (< p (+ lengths bytes))) (cons 2 (- p lengths)))
+            (t (cons 0 p)))))
+
+  ;; The parameter pointers of n arguments, with the addresses and lengths that they lead to.
+  (def- check-pack ((args int) (slots int) (n i64)) -> bool !ffi
+    (let* ((bytes (fx* 8 (most))) (pl (fx+ (fx* 2 bytes) 8)) (params (k/dirty pl 165)) (leaf-params (k/dirty pl 218))
+           (addresses (cc/dirt bytes)) (lengths (cc/dirt bytes)) (leaf-addresses (cc/dirt bytes)) (leaf-lengths (cc/dirt bytes))
+           (io (k/zbuf 120)) (count (inline-pack n args slots params addresses lengths)))
+      (k/each (row (list (cons 0 1) (cons 1 n) (cons 2 leaf-addresses) (cons 3 leaf-lengths) (cons 4 (c/addr args "AlienArg.val"))))
+        (k/w! io (car row) (cdr row)))
+      (x/want! ((leaf-prep args (fx* n (c/size "AlienArg")) (snapshots slots n t) (if (= slots 0) 0 (fx* 32 n)) leaf-params pl
+                           leaf-addresses bytes leaf-lengths bytes io 120) count)
+               ((k/same-bytes? addresses leaf-addresses (fx* 8 n)) t) ((k/same-bytes? lengths leaf-lengths (fx* 8 n)) t))
+      (k/times (j 0 count)
+        (x/same! (cat "parameter " (str j)) (place (ffi-read-ptr params (fx* 8 j)) addresses lengths)
+                 (place (ffi-read-ptr leaf-params (fx* 8 j)) leaf-addresses leaf-lengths)))))
+
+  ;; Launches of up to 64 arguments of a C11 and a PTX kernel, with and without slots.
+  (def check-packing ((st int)) -> bool !ffi
+    (let ((kernel (c/new "RtKernel")))
+      (c/fields! kernel "RtKernel" ("in_use" 1) ("bx" 128) ("by" 2) ("bz" 1) ("cpu_nargs" 17) ("ptx_nparams" 19) ("naliases" 2))
+      (k/each (n '(0 1 4 8 16 17 64))
+        (k/each (ptx '(0 1))
+          (c/put! kernel "RtKernel.is_ptx" ptx)
+          (k/each (with '(0 1))
+            (k/scope
+              (let* ((both (arguments n)) (slots (if (fx= with 1) (cdr both) 0)))
+                (check-prep st kernel (car both) slots n (fx= ptx 1))
+                (check-pack (car both) slots n))))))))
+
+  ;; ---- Refusals ----
+
+  ;; Result of a launch of n arguments on a grid of gx blocks, whether it was submitted, the error flag, code and message.
+  (def- refused ((st int) (id i64) (gx i64) (n i64) (args int)) -> (list any) !ffi
+    (let* ((flag (k/u32s '(7))) (submitted (k/dirty 1 1))
+           (got (cc/told (lambda ((code int) (msg int)) -> any
+                           (launch st id gx 1 1 1 1 1 0 nil nil nil n args 0 flag submitted code msg 256)))))
+      (append (list (car got) (ffi-read-u8 submitted 0) (k/w32 flag 0)) (cdr got))))
+
+  ;; Unknown kernels and bad argument tables fail before any launch, also without a buffer for the message. So does a copy
+  ;; from a slot that is no CUDA block.
+  (def check-refusals ((st int)) -> bool !ffi
+    (let ((kernel (c/elem st "RtState.kernels" 1)) (args (c/new "AlienArg")) (none (c/new "RtSlot")) (one (k/i64s '(1)))
+          (out (k/zbuf 8))
+          (bad-count '(nil 0 0 "ERR_INVALID" "invalid nargs")))
+      (c/fields! kernel "RtKernel" ("in_use" 1) ("bx" 1) ("by" 1) ("bz" 1) ("cpu_nargs" -1))
+      (x/want! ((refused st 0 1 0 0) '(nil 0 0 "ERR_INVALID" "invalid kernel id 0")) ((refused st 1 1 -1 args) bad-count)
+               ((refused st 1 1 (fx+ (most) 1) args) bad-count) ((refused st 1 1 1 0) bad-count)
+               ((refused st 1 0 -1 args) '(nil 0 0 "ERR_INVALID" "invalid grid/block dimensions")))
+      (c/put! kernel "RtKernel.in_use" 0)
+      (x/want! ((launch st 0 1 1 1 1 1 1 0 nil nil nil 0 0 0 (k/u32s '(7)) (cc/dirt 1) (cc/dirt 64) 0 256) nil)
+               ((cc/told (lambda ((code int) (_msg int)) -> any (copy-strided st none 1 0 one one 1 0 one out code 0 256)))
+                '(nil "ERR_INVALID_ARG" "ERR_STALE"))
+               ((cc/told (lambda ((code int) (msg int)) -> any (copy-strided st none 0 0 one one 1 0 one out code msg 256)))
+                '(nil "ERR_INVALID_ARG" "CUDA half copy_strided requires bf16/f16 CUDA slot")))))
+
+  ;; Code and message of each launch refusal from 1 on, for kernel demo with id -7.
+  (def- launch-texts () -> (list (list str))
+    '(("ERR_INVALID" "invalid kernel id -7") ("ERR_INVALID" "invalid grid/block dimensions") ("ERR_INVALID" "invalid nargs")
+      ("ERR_INVALID_ARG" "kernel demo takes 4 args, launch supplied 3")
+      ("ERR_INVALID_ARG" "kernel demo declares 8 PTX params, launch supplied 7 (checked)")
+      ("ERR_INVALID_ARG" "invalid slice slot for arg 2") ("ERR_INVALID_ARG" "backend mismatch between kernel and arg 2")
+      ("ERR_INVALID_ARG" "cannot pass read-only mmap slot as writable slice (arg 2)")
+      ("ERR_ALIAS_VIOLATION" "aliasing violation between args 2 and 5") ("ERR_NO_CUDA" "CUDA not initialized")
+      ("ERR_CAPTURE" "checked kernel launches cannot be CUDA-Graph captured")
+      ("ERR_UNSUPPORTED" "dynamic smem=65536 requires PTX kernel")
+      ("ERR_INVALID_ARG" "grid block count overflow or exceeds limit")))
+
+  ;; Result, code and message of launch refusal rc, whose numbers are in header, for kernel demo.
+  (def- launch-refusal ((header int) (rc i64) (id i64)) -> (list any) !ffi
+    (c/put! header "CkLaunchPlan.err_code" rc)
+    (cc/told (lambda ((code int) (msg int)) -> any (launch-text header (c/size "CkLaunchPlan") "demo" 5 id code 64 msg 256))))
+
+  ;; The texts of launch refusals 1 to 13, and of an unchecked launch with a wrong number of PTX parameters.
+  (def check-launch-texts () -> bool !ffi
+    (let ((header (c/new "CkLaunchPlan")))
+      (k/each (row '((4 1) (16 65536) (17 3) (18 4) (19 8)))
+        (k/w! (c/elem header "CkLaunchPlan.input" (nth 0 row)) 0 (nth 1 row)))
+      (c/fields! header "CkLaunchPlan" ("err_i" 2) ("err_j" 5) ("supplied" 7))
+      (k/times (i 0 13)
+        (x/same! (cat "launch refusal " (str (fx+ i 1))) (launch-refusal header (fx+ i 1) -7) (cons (fx+ i 1) (nth i (launch-texts)))))
+      (k/w! (c/elem header "CkLaunchPlan.input" 4) 0 0)
+      (k/chk! "unchecked launch" (s/contains (str (nth 2 (launch-refusal header 5 1))) "(unchecked)"))))
+
+  ;; Messages of refusals -1 and 1 to 6 of a strided copy, for halves and for floats.
+  (def- copy-texts () -> (list (list str))
+    '(("bad CUDA half copy_strided rank/numel" "bad CUDA half copy_strided rank/numel" "negative dim in copy_strided"
+       "copy_strided numel overflow" "copy_strided shape exceeds out_numel" "copy_strided stride overflow"
+       "copy_strided index out of bounds")
+      ("bad CUDA_COPY_STRIDED_F32 args" "bad CUDA_COPY_STRIDED_F32 args" "negative dim in CUDA_COPY_STRIDED_F32"
+       "CUDA_COPY_STRIDED_F32 overflow" "CUDA_COPY_STRIDED_F32 overflow" "CUDA_COPY_STRIDED_F32 stride overflow"
+       "CUDA_COPY_STRIDED_F32 index out of bounds")))
+
+  ;; Result, code and message of refusal rc of a strided copy: mode 0 is for halves and 1 for floats.
+  (def- copy-refusal ((mode i64) (rc i64)) -> (list any) !ffi
+    (cc/told (lambda ((code int) (msg int)) -> any (copy-text mode rc code 64 msg 256))))
+
+  ;; The texts of refused strided copies. The first refusals that count as out of bounds are 4 for halves and 5 for floats.
+  (def check-copy-texts () -> bool !ffi
+    (k/times (mode 0 2)
+      (k/times (i 0 7)
+        (let ((rc (if (fx= i 0) -1 i)))
+          (x/same! (cat "copy refusal " (str rc) " of mode " (str mode)) (copy-refusal mode rc)
+                   (list rc (if (fx>= rc (fx+ 4 mode)) "ERR_BOUNDS" "ERR_INVALID_ARG") (nth i (nth mode (copy-texts))))))))
+    (let ((got (copy-refusal 0 -2)))
+      (x/want! ((nth 0 got) -2) ((nth 2 got) "CUDA half copy_strided requires bf16/f16 CUDA slot")))))

@@ -1,0 +1,36 @@
+;;; Calls a compiled C11 kernel that loads four floats at once from slice x and stores the first in slice y. The load needs
+;;; a base address that is a multiple of 16: one that is 4 bytes off must set the error flag and load zeros instead.
+;;; C types: AlienArg
+;;; C fields: AlienArg kind dtype ptr len val
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+
+(extern-c kernel-block "alien_kernel_block"
+  ((bx u32) (by u32) (bz u32) (gx u32) (gy u32) (gz u32) (args c-ptr) (n i32) (flag c-ptr)) -> void)
+
+;; Runs block 0 of a grid of one on n floats at p. y starts with bytes fill, of which only the first float may change.
+;; Gives the error flag and the bits of that float.
+(def- run-block ((p int) (n i64) (fill i64)) -> (list i64) !ffi
+  (let ((args (k/zbuf (fx* 2 (c/size "AlienArg")))) (y (k/dirty 16 fill)) (flag (k/u32s '(0))))
+    (c/fields! args "AlienArg" ("ptr" p) ("len" n))
+    (c/fields! (c/item args "AlienArg" 1) "AlienArg" ("ptr" y) ("len" 4))
+    (kernel-block 0 0 0 1 1 1 args 2 flag)
+    (k/chk! "the rest of y keeps its bytes" (k/filled? y fill 4 16))
+    (list (k/w32 flag 0) (k/w32 y 0))))
+
+;; The aligned base loads 1.0 without an error. The same block from its second float on gives 0 and an error, both from every
+;; single call.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (let ((floats (k/f32s '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))))
+      (k/chk! "malloc aligns to 16 bytes" (= (mod floats 16) 0))
+      (x/want! ((run-block floats 8 165) (list 0 (x/bits32 1.0))))
+      (k/each (fill '(218 165))
+        (let ((got (run-block (+ floats 4) 7 fill))) (x/want! ((nth 1 got) 0) ((fx= (nth 0 got) 0) nil))))))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS kernel_base_driver")
+  0)

@@ -1,0 +1,55 @@
+;;; Drives the static functions of the CUDA kernel, stream and graph headers in the real runtime against fake CUDA and NCCL
+;;; functions that are Alien callbacks. No CUDA library is involved.
+;;; C types: RtState RtSlot RtKernel AlienArg CkLaunchPlan CkLaunchArg RtDistGroup
+;;; C fields: RtState is_cuda streams_state kernels[0] pool cu.loaded cu.is_mock cu.stream cu.is_capturing cu.cap_origin_sid
+;;; C fields: RtState cu.cuStreamCreate cu.cuStreamSynchronize cu.cuEventCreate cu.cuEventRecord cu.cuStreamWaitEvent
+;;; C fields: RtState cu.cuStreamBeginCapture_v2 cu.cuStreamEndCapture cu.cuGraphInstantiateWithFlags cu.cuGraphLaunch
+;;; C fields: RtState cu.cuGraphExecDestroy cu.cuGraphDestroy
+;;; C fields: RtCudaStreamsState cuStreamWaitEvent comm_seq lanes[0] event_used[0] events[0]
+;;; C fields: RtCommLane seq
+;;; C fields: RtDistGroup active is_nccl world_size nccl_comm
+;;; C fields: RtNcclApi loaded ncclAllReduce
+;;; C fields: RtSlot in_use is_cuda is_readonly nbytes host_ptr dev_ptr
+;;; C fields: RtKernel in_use is_ptx bx by bz cpu_nargs ptx_nparams naliases
+;;; C fields: AlienArg kind ptr len val
+;;; C fields: CkLaunchPlan input[0] err_code err_i err_j supplied
+;;; C constants: DT_F32 ncclFloat32 ncclSum
+;;; C macros: RT_CU_CARVEOUT_MIN_SMEM_BYTES RT_MAX_KERNEL_ARGS
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.core_calls :as cc)
+(import cuda_graph_drivers.core_launches :as launches)
+(import cuda_graph_drivers.core_streams :as streams)
+(import cuda_graph_drivers.expect :as x)
+
+;; Every check on a new session, whose stream state the runtime makes and the driver frees.
+(def- check-session ((tagged i64)) -> bool !ffi
+  (k/scope
+    (cc/tagged-pass! tagged)
+    (x/want! ((k/tally! 21 (cc/handle 0)) (cc/handle 0)) ((k/address 21) (cc/handle 0)))
+    (let ((st (c/new "RtState")))
+      (streams/install! st)
+      (streams/check-verbs st)
+      (streams/check-tokens st)
+      (streams/check-capture st)
+      (streams/check-lanes st)
+      (launches/check-load st)
+      (launches/check-packing st)
+      (launches/check-refusals st)
+      (launches/check-launch-texts)
+      (launches/check-copy-texts)
+      (k/take-back! (c/get st "RtState.streams_state"))
+      t)))
+
+;; One session with ordinary handles and one with tagged ones.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (x/want! ((c/const "RT_CU_CARVEOUT_MIN_SMEM_BYTES") 48640))
+    (check-session 0)
+    (check-session 1))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS core_header_driver")
+  0)

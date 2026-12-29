@@ -27,6 +27,7 @@
 (import str :as s)
 (import sh :as sh)
 (import ml.num :as num)
+(import ml.cabi_harness :as ch)
 (import ml.bin_codec :as bc)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
@@ -775,10 +776,23 @@
     (if (not (eq (car pr) 'ok)) t
       (assert-true (cat label ":must-reject") (not (eq (car (gv/verify-kernel (cdr pr))) 'ok))))))
 
-;; Compiles and runs a live C11 harness proving a +4B displaced base pointer with vi=0 flags _err_flag=1.
+;; Contents of the C string array nm in the header text src, whose lines hold one literal each.
+(def- c-string-array ((src str) (nm str)) -> str
+  (let* ((mark (cat " " nm "[] =\n")) (at (string-find src mark 0)) (end (string-find src ";\n" at)))
+    (assert-true (cat "c-array:" nm) (and (fx>= at 0) (fx> end at)))
+    (string-join (lmap (lambda ((ln str)) -> str (c-literal (s/trim ln))) (s/split-lines (sub src (fx+ at (len mark)) end))) "")))
+
+;; Value of one C string literal. An escape other than \n and \" is an error.
+(def- c-literal ((lit str)) -> str
+  (let* ((n (len lit)) (quoted (and (fx>= n 2) (fx= (byte lit 0) 34) (fx= (byte lit (fx- n 1)) 34)))
+         (raw (if quoted (sub lit 1 (fx- n 1)) (error (cat "FAIL [c-literal]: " lit))))
+         (txt (s/replace-all (s/replace-all raw "\\n" "\n") "\\\"" "\"")))
+    (if (s/contains txt "\\") (error (cat "FAIL [c-literal] escape: " lit)) txt)))
+
+;; Compiles a kernel behind the runtime's own prologue and calls it from Alien: a base address of +4B sets the error flag.
 (def- check-c11-displaced-base! () -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc-opt (sh/which "cc")))
-    (if (not (stringp cc-opt))
+  (let ((cc (sh/which "cc")))
+    (if (not (stringp cc))
       (progn (print "  [SKIP] T4 (C11 +4B displaced-base trap): cc not found in PATH\n") t)
       (let* ((k (kern "c11_disp"
                   '(def-kernel c11_disp ((x (slice f32 global)) (y (slice f32 global mut))) (:block (32 1 1) :checked nil)
@@ -786,29 +800,21 @@
                        (let ((a f32 0.0) (b f32 0.0) (c f32 0.0) (d f32 0.0))
                          (load-v4! x (cast i64 0) a b c d)
                          (put! y (cast i64 0) a))))))
-             (body (assert-ok "c11_disp:emit" (cpu/emit-c11 k)))
+             (kernel-c (cat (c-string-array (read-file "ext/ml/rt_common.h") "ALIEN_KERNEL_PROLOGUE")
+                            (assert-ok "c11_disp:emit" (cpu/emit-c11 k))))
              (tmpdir (sh/mktemp-dir "m39-w4a-c11"))
-             (cpath (sh/path-join tmpdir "disp.c")) (epath (sh/path-join tmpdir "disp"))
-             (hdr (cat "#include <stdint.h>\n#include <stdalign.h>\n#include <string.h>\n#include <stdatomic.h>\n"
-                       "#include <math.h>\n"
-                       "typedef struct { int32_t kind; int32_t dtype; void *ptr; int64_t len; union { float f32; double f64; int32_t i32; uint32_t u32; int64_t i64; uint64_t u64; uint16_t u16; uint8_t b; } val; } AlienArg;\n"
-                       "static inline uint32_t alien_f32_to_u32(float x){uint32_t u;memcpy(&u,&x,4);return u;}\n"
-                       "static inline float alien_u32_to_f32(uint32_t u){float x;memcpy(&x,&u,4);return x;}\n"))
-             (drv (cat "\nint main(void) {\n"
-                       "  _Alignas(16) float xbuf[8] = {1,2,3,4,5,6,7,8}; float ybuf[4] = {0};\n"
-                       "  AlienArg a1[2] = {{0,0,xbuf,8,{0}},{0,0,ybuf,4,{0}}};\n"
-                       "  _Atomic uint32_t e1 = 0u; alien_kernel_block(0,0,0,1,1,1,a1,2,&e1);\n"
-                       "  if (e1 != 0u || ybuf[0] != 1.0f) return 10;\n"
-                       "  AlienArg a2[2] = {{0,0,xbuf + 1,7,{0}},{0,0,ybuf,4,{0}}};\n"
-                       "  _Atomic uint32_t e2 = 0u; alien_kernel_block(0,0,0,1,1,1,a2,2,&e2);\n"
-                       "  if (e2 == 0u || ybuf[0] != 0.0f) return 20;\n"
-                       "  return 0;\n}\n"))
-             (_w (write-file cpath (cat hdr body drv)))
-             (rc (sh/exec-cmd (list cc-opt "-std=c11" "-O2" "-o" epath cpath "-lm") ""))
-             (_okc (assert-true (cat "c11_disp:cc: " (at rc 2)) (fx= (at rc 0) 0)))
-             (rr (sh/exec-cmd (list epath) ""))
+             (cpath (sh/path-join tmpdir "disp.c"))
+             (_w (write-file cpath kernel-c))
+             (memcheck (stringp (sh/which "valgrind")))
+             (_sk (if memcheck nil (print "  [SKIP] T4 (C11 +4B displaced-base trap under Memcheck): valgrind not found\n")))
+             (arun (or (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run") (error "FAIL [c11_disp]: alien-run not found")))
+             (rr (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                                    "--lib-dir" "tests/ml/w31_pure_drivers"
+                                    "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln" tmpdir "kernel_base_driver"
+                                    "c11" (if memcheck "memcheck" "run") (str cc)
+                                    "-std=c11" "-O2" "-include" cpath "--link") ""))
              (_rm (sh/rm-rf tmpdir)))
-        (assert-true (cat "c11_disp:run rc=" (str (at rr 0))) (fx= (at rr 0) 0))))))
+        (assert-true (cat "c11_disp:run rc=" (str (at rr 0)) " " (at rr 1) (at rr 2)) (fx= (at rr 0) 0))))))
 
 ;; Verifies checked-mode (incl. emit-c11), v1 & sm_90a :alias, uniformity, forged sm_90a/v2, ptx_interp alias, C11 shfl.
 (def- test-verifier-and-c11-hardening () -> bool

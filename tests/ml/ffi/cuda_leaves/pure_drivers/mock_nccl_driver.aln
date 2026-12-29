@@ -1,0 +1,49 @@
+;;; Calls mock_libnccl.so the way a program does. "send" makes a communicator and sends four bytes. "aligned" and "misaligned"
+;;; ask for the asynchronous error with an output cell on, or one byte off, a multiple of 4. The second is undefined behavior
+;;; in C, so a library built with trapping UBSan must end the process there.
+
+(import native_buffers :as n)
+(import str :as s)
+
+(extern-c unique-id "ncclGetUniqueId" ((id c-ptr)) -> i32)
+;; The unique ID goes by value: x86-64 passes its 16 words on the stack and the rank in a2, and AArch64 passes its address in
+;; a2 and the rank in a3, on Linux and on Darwin. Each ignores what the other one needs.
+(extern-c init-rank "ncclCommInitRank"
+  ((comm c-ptr) (ranks i32) (a2 c-ptr) (a3 i64) (a4 i64) (a5 i64) (w0 u64) (w1 u64) (w2 u64) (w3 u64) (w4 u64) (w5 u64) (w6 u64)
+   (w7 u64) (w8 u64) (w9 u64) (w10 u64) (w11 u64) (w12 u64) (w13 u64) (w14 u64) (w15 u64)) -> i32)
+(extern-c send "ncclSend" ((data c-ptr) (count u64) (dtype i32) (peer i32) (comm c-ptr) (stream c-ptr)) -> i32)
+(extern-c destroy "ncclCommDestroy" ((comm c-ptr)) -> i32)
+(extern-c async-error "ncclCommGetAsyncError" ((comm c-ptr) (result c-ptr)) -> i32)
+
+;; A block of size bytes v.
+(def- filled ((size i64) (v i64)) -> int !ffi (let ((p (n/buffer size))) (ffi-memset p v size) p))
+
+;; Rank 0 of 2 sends ab cd ef 01 to rank 1.
+(def- send-four-bytes! ((aarch64 bool)) -> bool (!io !ffi)
+  (let ((id (filled 128 165)) (cell (filled 8 218)) (data (n/buffer 4)))
+    (n/check! (fx= (unique-id id) 0) "ncclGetUniqueId")
+    (let ((w (lambda ((i i64)) -> int (ffi-read-u64 id (fx* 8 i)))))
+      (n/check! (fx= (init-rank cell 2 (if aarch64 id 0) 0 0 0 (w 0) (w 1) (w 2) (w 3) (w 4) (w 5) (w 6) (w 7) (w 8) (w 9) (w 10)
+                                (w 11) (w 12) (w 13) (w 14) (w 15)) 0) "ncclCommInitRank"))
+    (let ((comm (ffi-read-ptr cell 0)))
+      (n/check! (and (not (= comm 0)) (fx= (ffi-read-i32 comm 0) 2) (fx= (ffi-read-i32 comm 4) 0)) "communicator of rank 0 of 2")
+      (ffi-write-bytes data 4 (bytes-concat (list (bytes-byte 171) (bytes-byte 205) (bytes-byte 239) (bytes-byte 1))))
+      (n/check! (fx= (send data 4 0 1 comm 0) 0) "ncclSend")
+      (n/check! (fx= (destroy comm) 0) "ncclCommDestroy"))
+    (n/native-free id) (n/native-free cell) (n/native-free data)))
+
+;; Reads the error of no communicator into a cell off bytes into a block. The answer is 0, for success.
+(def- read-error! ((off i64)) -> bool (!io !ffi)
+  (let ((p (filled 8 165)))
+    (n/check! (and (fx= (async-error 0 (+ p off)) 0) (fx= (ffi-read-i32 p off) 0)) "ncclCommGetAsyncError")
+    (n/check! (and (fx= (ffi-read-u8 p (if (fx= off 0) 5 0)) 165) (fx= (ffi-read-u8 p (fx+ off 4)) 165)) "bytes around the answer")
+    (n/native-free p)))
+
+;; Usage: mock_nccl_driver TARGET send|aligned|misaligned.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (let ((mode (nth 2 (sys-argv))))
+    (cond ((equal mode "send") (send-four-bytes! (s/starts-with (nth 1 (sys-argv)) "aarch64-")))
+          ((equal mode "aligned") (read-error! 0))
+          (t (read-error! 1)))
+    (print (cat "MOCK_NCCL_" mode))
+    0))

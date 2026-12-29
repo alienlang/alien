@@ -10,6 +10,8 @@
 ;;;   * Auto-dispatch & fail-closed checks (sm_90a WGMMA strictly sm==90; sm_89 HW FP8 for sm>=89).
 ;;;   * ptxas -v: all 14 sm_90a kernels (-arch=sm_90a) + FP8 quant/dequant (-arch=sm_80/89/90a/100)
 ;;;     have 0 stack, 0 spill, and 0 warnings ([SKIP] when ptxas unavailable).
+;;;   * Alignment probe on a CUDA stand-in: pure_drivers/align_probe_driver.aln makes exactly the driver calls that the C program
+;;;     before it made, with ordinary and with tagged (0xb4) handles, also under Memcheck. No kernel runs here.
 ;;; Gate 2 (live CUDA; [SKIP] when CUDA unavailable unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * Bit-exact 0-byte-diff FP64 OCP E4M3FN parity for recsys-fp8-quant & recsys-fp8-dequant across
 ;;;     regular and odd shapes, 0.0/-0.0, subnormals, 448.0 clamp, NaN, Inf, and all-zero rows.
@@ -27,6 +29,9 @@
 (import ml.cuda_recsys_sm90a :as s90)
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
+(import pure_drivers.cuda_oracle_runner :as drv)
+(import valgrind_support :as vgs)
 (import ml_common_helpers :only (count-sub fails-p fill-f32! strip-comments))
 (import ml_recsys_perf_math_pure_helpers :only (my-sqrt rel-l2))
 (import ml_recsys_perf_pure_helpers :only (dot-f64 nan-p pow2-f64 ref-dcn))
@@ -598,111 +603,167 @@
     (rt/rt-stop sess)
     (if (eq (at res 0) 'ok) t (error (str (at res 1))))))
 
-;; C source for private-temp-dir CUDA driver-API alignment, 719 trap, & quant+dequant sanitizer probe.
-(def- align-probe-c () -> str
-  (string-join
-    (list
-      "#include <dlfcn.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "typedef int (*cu_init_t)(unsigned int);"
-      "typedef int (*cu_dev_get_t)(int*, int);"
-      "typedef int (*cu_ctx_create_t)(void**, unsigned int, int);"
-      "typedef int (*cu_mod_load_t)(void**, const void*);"
-      "typedef int (*cu_mod_fn_t)(void**, void*, const char*);"
-      "typedef int (*cu_alloc_t)(uint64_t*, size_t);"
-      "typedef int (*cu_free_t)(uint64_t);"
-      "typedef int (*cu_h2d_t)(uint64_t, const void*, size_t);"
-      "typedef int (*cu_launch_t)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);"
-      "typedef int (*cu_sync_t)(void);"
-      "static char* read_all(const char* p) {"
-      "  FILE* f = fopen(p, \"rb\"); if (!f) return 0;"
-      "  fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);"
-      "  char* b = (char*)malloc((size_t)sz + 1); if (!b) { fclose(f); return 0; }"
-      "  if (fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); fclose(f); return 0; }"
-      "  b[sz] = 0; fclose(f); return b;"
-      "}"
-      "int main(int argc, char** argv) {"
-      "  if (argc < 4) return 2;"
-      "  void* lib = dlopen(\"libcuda.so.1\", RTLD_LAZY);"
-      "  if (!lib) return 3;"
-      "  cu_init_t ci = (cu_init_t)dlsym(lib, \"cuInit\");"
-      "  cu_dev_get_t cd = (cu_dev_get_t)dlsym(lib, \"cuDeviceGet\");"
-      "  cu_ctx_create_t cc = (cu_ctx_create_t)dlsym(lib, \"cuCtxCreate_v2\");"
-      "  cu_mod_load_t ml = (cu_mod_load_t)dlsym(lib, \"cuModuleLoadData\");"
-      "  cu_mod_fn_t mf = (cu_mod_fn_t)dlsym(lib, \"cuModuleGetFunction\");"
-      "  cu_alloc_t al = (cu_alloc_t)dlsym(lib, \"cuMemAlloc_v2\");"
-      "  cu_free_t fr = (cu_free_t)dlsym(lib, \"cuMemFree_v2\");"
-      "  cu_h2d_t h2d = (cu_h2d_t)dlsym(lib, \"cuMemcpyHtoD_v2\");"
-      "  cu_launch_t ln = (cu_launch_t)dlsym(lib, \"cuLaunchKernel\");"
-      "  cu_sync_t sy = (cu_sync_t)dlsym(lib, \"cuCtxSynchronize\");"
-      "  int dev = 0; void* ctx = 0; void* mod = 0; void* fn = 0;"
-      "  if (ci(0) || cd(&dev, 0) || cc(&ctx, 0, dev)) return 4;"
-      "  char* buf = read_all(argv[1]); if (!buf) return 5;"
-      "  if (ml(&mod, buf) || mf(&fn, mod, argv[2])) return 8;"
-      "  int mode = atoi(argv[3]);"
-      "  if (mode == 99) {"
-      "    if (argc < 6) return 2;"
-      "    void* mod2 = 0; void* fn2 = 0;"
-      "    char* buf2 = read_all(argv[4]); if (!buf2) return 5;"
-      "    if (ml(&mod2, buf2) || mf(&fn2, mod2, argv[5])) return 8;"
-      "    unsigned ms[3] = {2, 128, 17}, ks[3] = {8, 256, 131};"
-      "    for (int s = 0; s < 3; s++) {"
-      "      unsigned m = ms[s], k = ks[s]; uint64_t n = (uint64_t)m * (uint64_t)k;"
-      "      uint64_t dx=0, dq=0, dsc=0, dout=0;"
-      "      al(&dx, n * 4 + 16); al(&dq, n + 16); al(&dsc, m * 4 + 16); al(&dout, n * 4 + 16);"
-      "      float* hx = (float*)malloc((size_t)(n * 4));"
-      "      for (uint64_t i = 0; i < n; i++) hx[i] = (float)((int)(i % 37) - 18) * 0.25f;"
-      "      h2d(dx, hx, (size_t)(n * 4)); free(hx);"
-      "      uint64_t lsc = (uint64_t)m;"
-      "      void* qa[] = {&dx,&n,&dq,&n,&dsc,&lsc,&m,&k};"
-      "      void* da[] = {&dq,&n,&dsc,&lsc,&dout,&n,&m,&k};"
-      "      int rc = ln(fn, m,1,1, 128,1,1, 0, 0, qa, 0); if (rc == 0) rc = sy();"
-      "      if (rc == 0) rc = ln(fn2, m,1,1, 128,1,1, 0, 0, da, 0); if (rc == 0) rc = sy();"
-      "      fr(dx); fr(dq); fr(dsc); fr(dout);"
-      "      if (rc != 0) { free(buf); free(buf2); return 12; }"
-      "    }"
-      "    free(buf); free(buf2); return 0;"
-      "  }"
-      "  uint64_t dx=0, dq=0, dsc=0; al(&dx, 1024); al(&dq, 1024); al(&dsc, 256);"
-      "  float hx[32]; for (int i=0;i<32;i++) hx[i]=(float)(i-16);"
-      "  h2d(dx, hx, sizeof(hx));"
-      "  uint64_t px = dx + (mode == 0 ? 4 : mode); uint64_t lx = 16;"
-      "  uint64_t pq = dq + (mode == 0 ? 2 : 0); uint64_t lq = 16;"
-      "  uint64_t psc = dsc + (mode == 0 ? 4 : 0); uint64_t lsc = 2;"
-      "  unsigned m = 2, k = 8;"
-      "  void* args[] = {&px,&lx,&pq,&lq,&psc,&lsc,&m,&k};"
-      "  int rc = ln(fn, 2,1,1, 128,1,1, 0, 0, args, 0);"
-      "  if (rc == 0) rc = sy();"
-      "  fr(dx); fr(dq); fr(dsc); free(buf);"
-      "  if (mode == 0) return rc == 0 ? 0 : 10;"
-      "  return rc != 0 ? 0 : 11;"
-      "}")
-    "\n"))
+;; Writes the FP8 kernels for target to dir and builds the alignment probe there, once. Returns the program.
+(def- build-align-probe! ((dir str) (target str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/path-join dir "align_probe")))
+    (write-file (sh/path-join dir "fp8_quant.ptx") (s90/recsys-fp8-quant-ptx target))
+    (write-file (sh/path-join dir "fp8_dequant.ptx") (s90/recsys-fp8-dequant-ptx target))
+    (if (sh/exec-p bin) nil (drv/build-driver! "tests/ml/recsys_perf/pure_drivers/align_probe_driver.aln" bin))
+    bin))
 
-;; Runs private-temp-dir alignment probe (+4B f32 / +2B u8 passes; +2B/+1B f32 trap 719).
+;; Command line of the probe bin in one mode; 99 launches both kernels on 3 shapes.
+(def- align-probe-argv ((bin str) (dir str) (target str) (mode str)) -> (list str)
+  (append (list bin (sh/path-join dir "fp8_quant.ptx") (s90/recsys-fp8-quant-name target) mode)
+          (if (equal mode "99") (list (sh/path-join dir "fp8_dequant.ptx") (s90/recsys-fp8-dequant-name target)) nil)))
+
+;; True when a C compiler is there to link the probe.
+(def- have-cc-p () -> bool !exec (or (stringp (sh/which "gcc")) (stringp (sh/which "cc"))))
+
+;; What the C version of the probe left on the stand-in: SHA-256 of the lines with every call, its values and its status.
+(def- align-traces () -> (list (list str))
+  '(("0" "e42d68f2a3a12bafaa3a395050bcf51b31b36efbd04ae4470ae805d454535eaf")
+    ("2" "721d47d2603599500d2ba225bc520d5d00daa83f0a9c9d2140bb1b93f955483c")
+    ("1" "ef36b6eb9501ca19d21d7af9f68e67b0158e712d8ec6bc1e17578370e802b9c4")
+    ("99" "ba6bea057daf9e5ef2b597f8b430bb41153f1f82f494bb282df0dade907bcc7e")))
+
+;; A trace with tagged handles as it would be with ordinary ones.
+(def- untagged ((trace str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all trace " b400000000" " b4:") " b4:00" " b4:") " b4:0" " b4:") " b4:" " "))
+
+;; Runs argv on the stand-in in dir, which must load with every symbol bound. Gives the status, the output and the trace.
+(def- standin-result! ((dir str) (tagged bool) (argv (list str))) -> any !exec
+  (sh/exec-env (append (list (cons "LD_LIBRARY_PATH" dir) (cons "DYLD_LIBRARY_PATH" dir) (cons "LD_BIND_NOW" "1"))
+                       (if tagged (list (cons "STANDIN_TAG" "1")) nil)) argv ""))
+;; The same for a run that must succeed. Returns its output and its trace.
+(def- run-on-standin! ((what str) (dir str) (tagged bool) (argv (list str))) -> (pair str str) (!io !exec)
+  (let ((r (standin-result! dir tagged argv)))
+    (check (cat what " on the CUDA stand-in: rc=" (str (at r 0)) " " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (cons (at r 1) (at r 2))))
+
+;; Runs every mode with ordinary or tagged handles, behind the command line vg, and compares the calls with those of the C version.
+(def- check-standin-traces! ((bin str) (dir str) (standin str) (vg (list str)) (tagged bool) (rows (list (list str)))) -> bool (!io !exec)
+  (if (null rows) t
+    (let* ((mode (car (car rows))) (what (cat "align_probe mode " mode (if tagged " tagged" "")))
+           (out (run-on-standin! what standin tagged (append vg (align-probe-argv bin dir "sm_80" mode)))) (trace (cdr out)))
+      (check (cat what ": first device address in " trace)
+             (s/contains trace (if tagged " b400000000010000 -> 0\n" " 10000 -> 0\n")))
+      (check (cat what ": calls differ from those of the C version:\n" trace)
+             (equal (s/bytes-to-hex (sha256 (if tagged (untagged trace) trace))) (nth 1 (car rows))))
+      (check (cat what ": " (car out))
+             (s/contains (car out) (cond ((equal mode "99") "round trips done") ((equal mode "0") "offset 4 status 0")
+                                         (t (cat "offset " mode " status 719")))))
+      (check-standin-traces! bin dir standin vg tagged (cdr rows)))))
+
+;; The functions of libcuda that pure_drivers/align_libcuda.als has.
+(def- standin-names () -> (list str)
+  '("cuInit" "cuDeviceGet" "cuCtxCreate_v2" "cuCtxDestroy_v2" "cuCtxSynchronize" "cuModuleLoadData" "cuModuleGetFunction"
+    "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuLaunchKernel"))
+;; The symbol of function nm in the object of that file, where the compiler wrote it in lower case.
+(def- standin-symbol ((nm str)) -> str (cat "standin_" (string-downcase nm)))
+
+;; f on each of names.
+(def- options ((f (fn (str) str)) (names (list str))) -> (list str)
+  (if (null names) nil (cons (f (car names)) (options f (cdr names)))))
+
+;; Runs argv, which must succeed, and returns its output.
+(def- step! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (check (cat what ": " (at r 1) (at r 2)) (fx= (at r 0) 0)) (at r 1)))
+
+;; Compiles the stand-in for target in dir with its machine code verified. Returns the object.
+(def- standin-object! ((dir str) (target str)) -> str !exec
+  (let ((obj (sh/path-join dir (cat "align_libcuda-" target ".o"))))
+    (step! (cat "compile align_libcuda.als for " target)
+           (list "build/alien" "--target" target "-O2" "--verify-ir" "--allow-static-mut" "--allow-extern-leaf"
+                 "getenv:2:gpr:0:b1,write:3:gpr:0:b2" "--file" "tests/ml/recsys_perf/pure_drivers/align_libcuda.als" "--out-obj" obj))
+    obj))
+
+;; The signature symbols that obj lacks. Only an Alien-S module defines one, and these belong to C functions.
+(def- signatures ((obj str)) -> (list str) !exec (signature-words (s/split-ws (step! "nm" (list "nm" "-u" obj)))))
+(def- signature-words ((words (list str))) -> (list str)
+  (cond ((null words) nil) ((s/contains (car words) "xa_leafsig_") (cons (car words) (signature-words (cdr words))))
+        (t (signature-words (cdr words)))))
+
+;; Links the stand-in so for this host, where its functions have the names of libcuda and no symbol is left without a value.
+;; The linker of Darwin gives the names itself, because objcopy may be missing there.
+(def- link-standin! ((dir str) (cc str) (target str) (so str)) -> bool (!fs-ro !exec !try)
+  (let ((obj (standin-object! dir target)) (named (sh/path-join dir "named.o")) (public (sh/path-join dir "public.o"))
+        (objcopy (ch/compiler-command "OBJCOPY" (list "objcopy" "llvm-objcopy"))))
+    (if (s/ends-with target "-darwin")
+      (step! "link the CUDA stand-in"
+        (append (list cc "-shared" obj "-o" so)
+                (append (options (lambda ((nm str)) -> str (cat "-Wl,-alias,_" (standin-symbol nm) ",_" nm)) (standin-names))
+                        (options (lambda ((nm str)) -> str (cat "-Wl,-alias,_" (standin-symbol "cuInit") "," nm)) (signatures obj)))))
+      (progn
+        (check "objcopy not found" (not (null objcopy)))
+        (step! "name the functions"
+          (append objcopy (options (lambda ((nm str)) -> str (cat "--redefine-sym=" (standin-symbol nm) "=" nm)) (standin-names))
+                  (list obj named)))
+        (step! "export the functions"
+          (append objcopy (options (lambda ((nm str)) -> str (cat "--globalize-symbol=" nm)) (standin-names)) (list named public)))
+        (step! "link the CUDA stand-in"
+          (append (list cc "-shared" public "-Wl,-z,defs" "-o" so)
+                  (options (lambda ((nm str)) -> str (cat "-Wl,--defsym=" nm "=0")) (signatures public))))))
+    (check "the CUDA stand-in has no undefined signature symbol" (null (signatures so)))))
+
+;; Value of the hexadecimal number digits, on top of acc.
+(def- hex-value ((digits str) (i i64) (acc i64)) -> i64
+  (if (fx= i (len digits)) acc
+    (let ((c (byte digits i))) (hex-value digits (fx+ i 1) (fx+ (fx* 16 acc) (if (fx< c 58) (fx- c 48) (fx- c 87)))))))
+
+;; Address of symbol name in words, the output of nm, where Darwin puts an underscore in front.
+(def- symbol-address ((words (list str)) (name str)) -> i64
+  (cond ((null (cddr words)) (error (cat "FAIL: the CUDA stand-in has no symbol " name)))
+        ((or (equal (nth 2 words) name) (equal (nth 2 words) (cat "_" name))) (hex-value (car words) 0 0))
+        (t (symbol-address (cdr words) name))))
+
+;; Where the stand-in so keeps its state: from the word after the trace line to the end of the 256-byte block table. Gives the
+;; distance from cuInit and the number of bytes.
+(def- state-range ((so str)) -> (list str) !exec
+  (let* ((words (s/split-ws (step! "nm" (list "nm" so)))) (from (fx+ 8 (symbol-address words "line-end"))))
+    (list (str (fx- from (symbol-address words "cuInit"))) (str (fx- (fx+ 256 (symbol-address words "block-table")) from)))))
+
+;; Checks the host code of the alignment probe on pure_drivers/align_libcuda.als, which needs no GPU and runs no kernel.
+(def- gate1d-align-standin! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (not (have-cc-p))
+    (progn (print "[SKIP] Gate 1d: gcc/cc not found") t)
+    (let* ((bin (build-align-probe! dir "sm_80")) (standin (sh/path-join dir "standin"))
+           (_m (sh/mkdir-p standin)) (cc (or (sh/which "gcc") (sh/which "cc"))) (vg-bin (sh/which "valgrind"))
+           (_x (standin-object! dir "x86-64-linux")) (_a (standin-object! dir "aarch64-linux"))
+           (so (sh/path-join standin "libcuda.so.1")) (_l (link-standin! dir (str cc) (ch/host-target) so))
+           (vg (if (stringp vg-bin)
+                 (vgs/valgrind-argv (str vg-bin) dir (list "--quiet" "--error-exitcode=99" "--leak-check=full"
+                                                           "--errors-for-leak-kinds=all"))
+                 nil))
+           (bad-mode (standin-result! standin nil (align-probe-argv bin dir "sm_80" "4")))
+           (self-test (append (list bin "--standin-self-test" (sh/path-join dir "fp8_quant.ptx") (s90/recsys-fp8-quant-name "sm_80"))
+                              (state-range so)))
+           (pass! (lambda ((tagged bool)) -> bool
+                    (progn
+                      (check "stand-in self-test marker"
+                             (s/contains (car (run-on-standin! "self-test" standin tagged (append vg self-test)))
+                                         "ALIGN_STANDIN_SELF_TEST_OK"))
+                      (check-standin-traces! bin dir standin vg tagged (align-traces))))))
+      (pass! nil)
+      (pass! t)
+      (check "align_probe refuses mode 4" (and (not (fx= (at bad-mode 0) 0))
+                                               (s/contains (cat (at bad-mode 1) (at bad-mode 2)) "unknown mode 4")))
+      (if (null vg) (print "[SKIP] Gate 1d under Memcheck: valgrind not found") nil)
+      (print (cat "[PASS] Gate 1d: alignment probe makes the calls of the C version on a CUDA stand-in"
+                  (if (null vg) "" " under Memcheck") ", no GPU involved"))
+      t)))
+
+;; Runs the alignment probe on the GPU (+4B f32 / +2B u8 passes; +2B/+1B f32 trap 719).
 (def- check-align-probe! ((dir str) (target str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc (let ((g (sh/which "gcc"))) (if (not (null g)) g (sh/which "cc")))))
-    (if (null cc)
-      (progn (print "[SKIP] Gate 2 align probe: gcc/cc not found") t)
-      (let* ((c-p (sh/path-join dir "align_probe.c"))
-             (bin (sh/path-join dir "align_probe"))
-             (ptx-q (sh/path-join dir "fp8_quant.ptx"))
-             (ptx-d (sh/path-join dir "fp8_dequant.ptx"))
-             (nm-q (s90/recsys-fp8-quant-name target))
-             (_wc (write-file c-p (align-probe-c)))
-             (_wq (write-file ptx-q (s90/recsys-fp8-quant-ptx target)))
-             (_wd (write-file ptx-d (s90/recsys-fp8-dequant-ptx target)))
-             (rc (sh/exec-cmd (list cc "-O2" c-p "-ldl" "-o" bin) ""))
-             (_cb (check (cat "compile align_probe failed: " (at rc 2)) (fx= (at rc 0) 0)))
-             (r0 (sh/exec-cmd (list bin ptx-q nm-q "0") ""))
-             (r2 (sh/exec-cmd (list bin ptx-q nm-q "2") ""))
-             (r1 (sh/exec-cmd (list bin ptx-q nm-q "1") "")))
-        (check (cat "align_probe +4B f32 / +2B u8 fallback failed: " (at r0 2)) (fx= (at r0 0) 0))
-        (check (cat "align_probe +2B f32 must trap 719: " (at r2 2)) (fx= (at r2 0) 0))
-        (check (cat "align_probe +1B f32 must trap 719: " (at r1 2)) (fx= (at r1 0) 0))
-        t))))
+  (if (not (have-cc-p))
+    (progn (print "[SKIP] Gate 2 align probe: gcc/cc not found") t)
+    (let* ((bin (build-align-probe! dir target))
+           (r0 (sh/exec-cmd (align-probe-argv bin dir target "0") ""))
+           (r2 (sh/exec-cmd (align-probe-argv bin dir target "2") ""))
+           (r1 (sh/exec-cmd (align-probe-argv bin dir target "1") "")))
+      (check (cat "align_probe +4B f32 / +2B u8 fallback failed: " (at r0 2)) (fx= (at r0 0) 0))
+      (check (cat "align_probe +2B f32 must trap 719: " (at r2 2)) (fx= (at r2 0) 0))
+      (check (cat "align_probe +1B f32 must trap 719: " (at r1 2)) (fx= (at r1 0) 0))
+      t)))
 
 ;; Runs compute-sanitizer (memcheck/racecheck/initcheck) over BOTH quant and dequant at 3 shapes.
 (def- gate3-sanitize! ((dir str) (target str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -715,17 +776,10 @@
                      (t ""))))
       (if (equal cs "")
         (progn (print "[SKIP] Gate 3: compute-sanitizer not found") t)
-        (let* ((bin (sh/path-join dir "align_probe"))
-               (ptx-q (sh/path-join dir "fp8_quant.ptx"))
-               (ptx-d (sh/path-join dir "fp8_dequant.ptx"))
-               (nm-q (s90/recsys-fp8-quant-name target))
-               (nm-d (s90/recsys-fp8-dequant-name target))
-               (rm (sh/exec-cmd (list cs "--tool" "memcheck" "--error-exitcode" "99"
-                                      bin ptx-q nm-q "99" ptx-d nm-d) ""))
-               (rr (sh/exec-cmd (list cs "--tool" "racecheck" "--error-exitcode" "99"
-                                      bin ptx-q nm-q "99" ptx-d nm-d) ""))
-               (ri (sh/exec-cmd (list cs "--tool" "initcheck" "--error-exitcode" "99"
-                                      bin ptx-q nm-q "99" ptx-d nm-d) "")))
+        (let* ((argv (align-probe-argv (sh/path-join dir "align_probe") dir target "99"))
+               (rm (sh/exec-cmd (append (list cs "--tool" "memcheck" "--error-exitcode" "99") argv) ""))
+               (rr (sh/exec-cmd (append (list cs "--tool" "racecheck" "--error-exitcode" "99") argv) ""))
+               (ri (sh/exec-cmd (append (list cs "--tool" "initcheck" "--error-exitcode" "99") argv) "")))
           (check (cat "memcheck failed: " (at rm 1) (at rm 2)) (fx= (at rm 0) 0))
           (check (cat "racecheck failed: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0))
           (check (cat "initcheck failed: " (at ri 1) (at ri 2)) (fx= (at ri 0) 0))
@@ -1119,6 +1173,7 @@
                   (gate1-layout-bijection!)
                   (gate1b-audit!)
                   (gate1c-ptxas! dir)
+                  (gate1d-align-standin! dir)
                   (gate2-gpu! dir)
                   0))))
     (sh/rm-rf dir)
