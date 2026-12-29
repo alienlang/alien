@@ -42,6 +42,8 @@
       (expect "DLPack declaration present" t (not (null (member "alien_ml_dlpack_load_ptx" names))))
       (expect "DW declaration present" t (not (null (member "rt_dw_stream_destroy" names))))
       (expect "header scanner" '("alien_ml_real") (unwrap-exports lex))
+      (expect "tab separated declaration" '("alien_ml_x")
+              (unwrap-exports (gate/header-exports (cat "RT_FFI_API" (bytes-byte 9) "int alien_ml_x(void);") "alien_ml_")))
       (expect "unterminated block comment rejected" t (r/err-p (gate/header-exports "/*" "alien_ml_")))
       (expect "incomplete prototype rejected" t (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_bad(void)" "alien_ml_")))
       (expect "duplicate declaration rejected" t
@@ -234,6 +236,7 @@
         (vec "big-endian rejected" 5 (bytes-byte 2) '("candidate is not ELFDATA2LSB"))
         (vec "wrong ELF machine rejected" 18 (elf-half foreign) '("candidate ELF machine does not match the host"))
         (vec "ET_EXEC rejected" 16 (elf-half 2) '("candidate is not ET_DYN"))
+        (vec "129 program headers rejected" 56 (elf-half 129) '("invalid ELF64 program header layout"))
         (vec "PIE with interpreter rejected" stack (bytes-u32 3) '("candidate has PT_INTERP (PIE, not a shared library)"))
         (vec "PIE dynamic flag rejected" (fx+ (find-tag image 1879048187 dyn) 8) (bytes-u64 134217736)
              '("DT_FLAGS_1 marks a PIE, not a shared library"))
