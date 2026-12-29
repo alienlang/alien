@@ -46,8 +46,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   It refuses arguments that the kernel would silently misread, such as a descriptor beyond 32 bits or a path with a zero
   byte, and closes the descriptors of a message that arrives cut off. The tests run static programs on x86-64 and in
   `qemu-aarch64`.
-- Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. The reconcile suite
-  compares the remaining C audit records field for field against the leaf on 64-bit targets and Wasm32.
+- Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. `ext/touch/core/am_ambp_stream.h`,
+  which only tests included, is gone. The reconcile suite compares the gate's records field for field with those of
+  `am_layouts.als` on 64-bit targets and Wasm32, and the layout test pins every offset and size as a number.
 
 - **Pure Alien host verbs and DLPack export:** The ML runtime has its 18 core tensor verbs
   ([`core_verbs`](../ext/ml/rt_aln/wire/core_verbs.aln)) and 27 elementwise, reduction, norm and matmul verbs

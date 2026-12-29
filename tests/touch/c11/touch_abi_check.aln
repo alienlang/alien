@@ -82,11 +82,24 @@
 (def- run-cc ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
   (cc-exec cc flags (if mutant (list "-x" "c" "-") (list (abi-source))) (or mutant "")))
 
+;; Write am_layouts.h, the compiler's header for the records of am_layouts.als, and return its folder. No other C header
+;; declares the two AMBS records.
+(def- ambs-header ((dir str)) -> str (!exec !fs !fs-ro)
+  (let* ((h (cat dir "/am_layouts.h")) (src (cat dir "/am_layouts.als")))
+    (write-file src (cat (read-file "ext/touch/core/am_layouts.als") "\n(def layout_probe () -> i64 (return (sizeof AmApp)))\n"))
+    (let ((r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "--emit-struct-defs" "--emit-header" h
+                                "--file" src "--out-obj" (cat dir "/am_layouts.o")) "")))
+      (if (fx= (at r 0) 0) dir (error (cat "touch_abi_check: am_layouts.als: " (at r 2)))))))
+
+;; Find that header in `ambs`, and give the two AMBS records their C names. The compiler emits names in lower case.
+(def- ambs-flags ((ambs str)) -> (list str)
+  (list "-Damambpstreamreader=AmAmbpStreamReader" "-Damambshostgate=AmAmbsHostGate" "-I" ambs))
+
 ;; Flags for the full build and for the standalone Phase 0 helper build.
-(def- full () -> (list str)
-  (list "-DAM_TEST_WITH_IOS" "-DAM_IOS_ABI_ASSERTS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_POSIX"))
-(def- full-a64 () -> (list str)
-  (list "-DAM_TEST_WITH_IOS" "-DAM_IOS_ABI_ASSERTS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX"))
+(def- full ((ambs str)) -> (list str)
+  (append (ambs-flags ambs) (list "-DAM_TEST_WITH_IOS" "-DAM_IOS_ABI_ASSERTS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_PTHREAD" "-DAM_TEST_WITH_POSIX")))
+(def- full-a64 ((ambs str)) -> (list str)
+  (append (ambs-flags ambs) (list "-DAM_TEST_WITH_IOS" "-DAM_IOS_ABI_ASSERTS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX")))
 (def- phase0 () -> (list str) (list "-DAM_TEST_ONLY_PHASE0"))
 ;; Reject tool basenames that are not a C compiler driver.
 (def- bad-c-driver-name? ((path str)) -> bool
@@ -123,8 +136,8 @@
                (let ((r (run-cc cc (append build flags (list "-DAM_TEST_ABI_FACTS" "-E" "-P")) mutant)))
                  (if (fx= (at r 0) 0) (at r 1) "")))))
     (vec (run fb) (run (phase0)))))
-(def- active ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
-  (active-with cc (full) flags mutant))
+(def- active ((cc str) (ambs str) (flags (list str)) (mutant (? str))) -> any !exec
+  (active-with cc (full ambs) flags mutant))
 
 ;; Report the diagnostics of one check and return its failure count.
 (def- report ((what str) (xs (list any))) -> i64 !io
@@ -133,23 +146,23 @@
 (def- diagnostics ((r any)) -> (list any) (if (fx= (at r 0) 0) nil (list (at r 2))))
 
 ;; Verify every mode against the same fact table, then compile the real assertions in both builds.
-(def- check-modes ((cc str) (ms (list any)) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !exec)
+(def- check-modes ((cc str) (ambs str) (ms (list any)) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !exec)
   (if (null ms)
     bad
     (let* ((m (car ms)) (what (cat " (" cc ", " (car m) ")")) (flags (cddr m)))
-      (check-modes cc (cdr ms) fs only-facts
+      (check-modes cc ambs (cdr ms) fs only-facts
         (+ bad
            (report (cat "the " (str (len fs)) " facts of the Touch ABI table are asserted where they apply" what)
-             (misplaced fs (nth 1 m) (active cc flags nil)))
+             (misplaced fs (nth 1 m) (active cc ambs flags nil)))
            (if only-facts
              0
              (report (cat "the Touch ABI assertions hold" what)
-               (append (diagnostics (compile cc (append (full) flags) nil))
+               (append (diagnostics (compile cc (append (full ambs) flags) nil))
                        (diagnostics (compile cc (append (phase0) flags) nil))))))))))
 
 ;; Missing predefined macros for the freestanding mode, matched as whole lines in -dM -E output.
-(def- free-missing ((cc str) (flags (list str)) (needs (list any))) -> (list any) !exec
-  (let ((r (run-cc cc (append (full-a64) flags (list "-dM" "-E")) nil)))
+(def- free-missing ((cc str) (ambs str) (flags (list str)) (needs (list any))) -> (list any) !exec
+  (let ((r (run-cc cc (append (full-a64 ambs) flags (list "-dM" "-E")) nil)))
     (if (not (fx= (at r 0) 0)) (list (at r 2))
       (let ((lines (s/split-lines (at r 1))))
         (each-of (lambda ((p any)) -> (list any)
@@ -213,7 +226,7 @@
        (assert-line? (s/split-lines (at r 2)) (cat ": " label) (cat ": \"" label "\""))))
 
 ;; The freestanding build the parity drivers link: clang targets AArch64 (stub shadows on Linux, -arch arm64 on macOS), gcc the host.
-(def- check-freestanding ((cc str) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- check-freestanding ((cc str) (ambs str) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((clang (is-clang? cc))
          (un (if clang (sh/exec-cmd (list "uname" "-s") "") (vec 0 "" "")))
          (darwin (and clang (if (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")
@@ -235,16 +248,16 @@
                                (write-file (cat dir "/bits/wordsize.h") "") (write-file (cat dir "/gnu/stubs.h") "")
                                (append base (append (list "-isystem" dir "-D__WORDSIZE=64") ma))))))
           (+ bad (report (cat "the " (str (len fs)) " facts of the Touch ABI table are asserted where they apply" what)
-                   (misplaced fs 2 (active-with cc (full-a64) flags nil)))
-             (report (cat "the freestanding mode is proved by predefined macros" what) (free-missing cc flags needs))
+                   (misplaced fs 2 (active-with cc (full-a64 ambs) flags nil)))
+             (report (cat "the freestanding mode is proved by predefined macros" what) (free-missing cc ambs flags needs))
              (if only-facts 0
                (+ (if clang (report (cat "am_runtime.h, am_aot_rt.h and the headers they include read the same as in a build without a C library" what)
                               (free-header-diff cc flags base)) 0)
                   (report (cat "the Touch ABI assertions hold" what)
-                    (append (diagnostics (compile cc (append (full-a64) flags) nil))
+                    (append (diagnostics (compile cc (append (full-a64 ambs) flags) nil))
                             (diagnostics (compile cc (append (phase0) flags) nil))))
                   (let* ((d (car (drifts))) (dl (nth 3 d))
-                         (r (compile cc (append (full-a64) flags) (changed (read-file (abi-source)) (nth 1 d) (nth 2 d)))))
+                         (r (compile cc (append (full-a64 ambs) flags) (changed (read-file (abi-source)) (nth 1 d) (nth 2 d)))))
                     (report (cat "a drifted assertion is rejected" what)
                       (if (assert-failed? r dl) nil (list dl))))))))))))
 
@@ -280,6 +293,9 @@
     (nil "const AmPatchEnvelope *, bool *)" "const AmPatchEnvelope *, i32 *)" "am_ios_host_apply_patch")
     (nil "set_prop_i32, 64, i32 (*)(void *, u32, u16, i32)" "set_prop_i32, 64, i32 (*)(void *, u32, u32, i32)"
      "AMUIKitOps.set_prop_i32")
+    (nil "applied_seq, 56, u32" "applied_seq, 56, i32" "AmAmbsHostGate.applied_seq")
+    (nil "has_inflight, 69" "has_inflight, 68" "AmAmbsHostGate.has_inflight")
+    (nil "S(AmAmbpStreamReader, 40)" "S(AmAmbpStreamReader, 36)" "sizeof AmAmbpStreamReader")
     (nil "S(AmIosIndexEntry, 8)" "S(AmIosIndexEntry, 9)" "sizeof AmIosIndexEntry" ios-pins)
     (nil "AmBpOp, h, 40, i32" "AmBpOp, h, 36, i32" "AmBpOp.h" ios-pins)
     (nil "AmBpOp, w, 36, i32" "AmBpOp, w, 36, u32" "AmBpOp.w" ios-pins)
@@ -301,12 +317,12 @@
       (or (and (s/contains line ": error: static assertion failed") (s/contains line label))
           (assert-contains? (cdr lines) label)))))
 ;; Return the labels of mutations the compiler missed or rejected for the wrong reason.
-(def- accepted ((cc str) (ds (list any)) (source str)) -> (list any) (!exec !fs-ro)
+(def- accepted ((cc str) (ambs str) (ds (list any)) (source str)) -> (list any) (!exec !fs-ro)
   (if (null ds)
     nil
     (let* ((d (car ds)) (flags (car d)) (label (nth 3 d))
-           (r (compile cc (if (equal flags (phase0)) flags (append (full) flags)) (drift-source source d)))
-           (rest (accepted cc (cdr ds) source)))
+           (r (compile cc (if (equal flags (phase0)) flags (append (full ambs) flags)) (drift-source source d)))
+           (rest (accepted cc ambs (cdr ds) source)))
       (if (and (not (fx= (at r 0) 0)) (assert-contains? (s/split-lines (at r 2)) label)) rest (cons label rest)))))
 
 ;; Look up the table row used by a negative control, and optionally change its condition.
@@ -326,12 +342,12 @@
           (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "no row am_ios_host_tape_stopp")))))))
 
 ;; Check that table, preprocessor and macro faults fail closed, including omissions in the iOS smoke rows.
-(def- missed-faults ((cc str) (tb any) (source str)) -> (list any) (!exec !fs !fs-ro !try)
-  (let* ((dev (active cc nil nil)) (release (active cc (list "-DALIEN_TOUCH_RELEASE") nil))
+(def- missed-faults ((cc str) (ambs str) (tb any) (source str)) -> (list any) (!exec !fs !fs-ro !try)
+  (let* ((dev (active cc ambs nil nil)) (release (active cc ambs (list "-DALIEN_TOUCH_RELEASE") nil))
          (diff (named "am_ios_host_hot_reload_diff" (nth 2 tb))) (start (named "am_ios_host_tape_start" (nth 2 tb)))
          (focused "C(AM_PROP_FOCUSED, 32)") (len-assert "M(AmPw, len, 12, u32)")
          (without (lambda ((row any) (old str) (new str)) -> (list any)
-                    (misplaced (list row) 0 (active cc nil (changed source old new))))))
+                    (misplaced (list row) 0 (active cc ambs nil (changed source old new))))))
     (each-of (lambda ((x any)) -> (list any) (if (cdr x) nil (list (car x))))
       (list (cons "offset" (misplaced (struct-facts '("AmArena" nil 32 ("used" 8 size))) 0 dev))
             (cons "misspelled name" (misplaced (list (fn-fact (cons "am_ios_host_hot_reload_dif" (cdr diff)))) 0 dev))
@@ -342,7 +358,7 @@
                 "C(AM_SHEET_TOP_MARGIN_Q4, 864) C(AM_ERR_BUSY, -21)"))
             (cons "failed preprocessing"
               (misplaced (list (const-fact (named "AM_PROP_FOCUSED" (nth 1 tb)))) 0
-                (active cc (list "-include" "/dev/null/no-header") nil)))
+                (active cc ambs (list "-include" "/dev/null/no-header") nil)))
             (cons "dropped AM_T_FN line" (without (fn-fact diff) "AM_T_FN(am_ios_host_hot_reload_diff," "//"))
             (cons "dropped AmPw.len" (without (fact nil "M" '("AmPw" "len" "12" "u32")) len-assert ""))
             (cons "unasserted member, constant and function"
@@ -364,15 +380,15 @@
             (cons "function that a release build leaves out" (= (built-fn "am_x" 0 3 1) 0))))))
 
 ;; Run the comparison and, unless --facts was requested, the compiler and fault controls.
-(def- check-ccs ((ccs (list str)) (fs (list any)) (source str) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- check-ccs ((ccs (list str)) (ambs str) (fs (list any)) (source str) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (if (null ccs)
     bad
     (let ((cc (car ccs)))
-      (check-ccs (cdr ccs) fs source only-facts
+      (check-ccs (cdr ccs) ambs fs source only-facts
         (+ bad (if (null fs) (report "the Touch ABI table is not empty" (list (cat "fact count is " (str (len fs))))) 0)
-           (check-modes cc (modes) fs only-facts 0) (check-freestanding cc fs only-facts 0)
+           (check-modes cc ambs (modes) fs only-facts 0) (check-freestanding cc ambs fs only-facts 0)
            (if only-facts 0
-             (report (cat (str (len (drifts))) " drifted assertions are rejected (" cc ")") (accepted cc (drifts) source))))))))
+             (report (cat (str (len (drifts))) " drifted assertions are rejected (" cc ")") (accepted cc ambs (drifts) source))))))))
 
 ;; Exit nonzero if any declaration, compiled assertion, or negative control fails.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -380,9 +396,11 @@
          (ccs (if only-facts (cdr args) args)))
     (if (null ccs)
       (progn (print-err "usage: touch_abi_check.aln [--facts] <cc> ...") 2)
-      (let* ((tb (abi-table)) (source (if only-facts "" (read-file (abi-source))))
-             (bad (+ (check-ccs ccs (facts tb) source only-facts 0)
-                     (if only-facts 0
-                       (report "faults in the table, assertions, build conditions and function names are reported"
-                         (missed-faults (car ccs) tb source))))))
-        (if (fx= bad 0) 0 1)))))
+      (sh/with-temp-dir "touch-abi-ambs"
+        (lambda ((dir str)) -> i64
+          (let* ((ambs (ambs-header dir)) (tb (abi-table)) (source (if only-facts "" (read-file (abi-source))))
+                 (bad (+ (check-ccs ccs ambs (facts tb) source only-facts 0)
+                         (if only-facts 0
+                           (report "faults in the table, assertions, build conditions and function names are reported"
+                             (missed-faults (car ccs) ambs tb source))))))
+            (if (fx= bad 0) 0 1)))))))

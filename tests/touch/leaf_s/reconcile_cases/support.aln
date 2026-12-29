@@ -5,7 +5,7 @@
   (import sh :as sh)
   (import str :as s)
   (import leaf_obj_audit :as oa)
-  (export source stream-source run flags triple records stream-records codec gc-flag stream skip linker)
+  (export source stream-source run flags triple records host-path host-header stream-records codec gc-flag stream skip linker)
 
   ;; Production paths and object naming follow the shared audit's convention.
   (def source () -> str "ext/touch/core/am_reconcile_leaf_s.als")
@@ -41,11 +41,22 @@
                      "-ferror-limit=0" "-DALIEN_TOUCH_RELEASE" "-DAM_LAYOUT_PINS" "-ffreestanding" "-fsyntax-only"
                      (cat "-I" core) "-include" h "-Xclang" "-fdump-record-layouts" (cat core "/am_runtime.c"))))
 
-  ;; The ABI-only C stream header contains unused tagged records: ask Clang to lay out both sides completely.
-  (def stream-records ((cc (list str)) (tgt str) (core str) (h str)) -> (list str)
+  ;; The compiler's header for the records of am_layouts.als in `core`, through which the web host uses the stream's gate.
+  (def host-path ((dir str) (tgt str)) -> str (cat dir "/am_layouts_" tgt ".h"))
+  (def host-header ((core str) (dir str) (tgt str)) -> str (!exec !fs !fs-ro)
+    (let* ((h (host-path dir tgt)) (src (cat h ".als")))
+      (write-file src (cat (read-file (cat core "/am_layouts.als")) "\n(def layout_probe () -> i64 (return (sizeof AmApp)))\n"))
+      (run (list "build/alien" "--alien-s" "--hidden" "--target" tgt "--emit-struct-defs" "--emit-header" h
+                 "--file" src "--out-obj" (cat h ".o")) 0)
+      h))
+
+  ;; Both headers contain unused tagged records: ask Clang to lay out both sides completely. The compiler emits record names
+  ;; in lower case, so restore those of the host's two AMBS records.
+  (def stream-records ((cc (list str)) (tgt str) (host str) (h str)) -> (list str)
     (append cc (list (cat "--target=" (triple tgt)) "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
+                     "-Damambpstreamreader=AmAmbpStreamReader" "-Damambshostgate=AmAmbsHostGate" "-Dabi_pad=_pad"
                      "-ffreestanding" "-fsyntax-only" "-include" h "-Xclang" "-fdump-record-layouts-complete"
-                     "-x" "c" (cat core "/am_ambp_stream.h"))))
+                     "-x" "c" host)))
 
   ;; Native and cross fixtures link the exact stream object already produced by the audit.
   (def stream ((dir str) (target str)) -> str (cat dir "/am_ambp_stream_" target ".o"))
