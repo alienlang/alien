@@ -52,14 +52,14 @@
           (t (f64* x (powi x (- n 1))))))
   ;; C validates the F32 fields and their rounded lr * decay product.
   (def sparse-options-valid? ((o Options)) -> bool
-    (and (finite? (f32 (Options-lr o))) (f64>= (Options-lr o) 0.0)
+    (and (finite? (f32 (Options-lr o))) (f64>= (f32 (Options-lr o)) 0.0)
          (finite? (f32 (Options-eps o))) (f64> (f32 (Options-eps o)) 0.0)
-         (finite? (f32 (Options-decay o))) (f64>= (Options-decay o) 0.0)
+         (finite? (f32 (Options-decay o))) (f64>= (f32 (Options-decay o)) 0.0)
          (finite? (f32 (f64* (f32 (Options-lr o)) (f32 (Options-decay o)))))))
   ;; Only Adam permits cumulative beta2 == 1 in its public option frame.
   (def- betas-valid? ((o Options) (adam bool)) -> bool
-    (and (f64>= (Options-beta1 o) 0.0) (f64< (f32 (Options-beta1 o)) 1.0)
-         (f64>= (Options-beta2 o) 0.0)
+    (and (f64>= (f32 (Options-beta1 o)) 0.0) (f64< (f32 (Options-beta1 o)) 1.0)
+         (f64>= (f32 (Options-beta2 o)) 0.0)
          (or (f64< (f32 (Options-beta2 o)) 1.0)
              (and adam (f64= (f32 (Options-beta2 o)) 1.0)))))
   ;; Graft and root iteration metadata are specific to Shampoo.
@@ -73,11 +73,12 @@
          (> (Adam-step a) 0) (< (Adam-step a) 18446744073709551616)
          (>= (Adam-flags a) 0) (<= (Adam-flags a) 1)
          (finite? (f32 (Adam-scale a))) (finite? (f32 (Adam-gamma1 a))) (finite? (f32 (Adam-gamma2 a)))
-         (f64>= (Adam-scale a) 0.0) (f64>= (Adam-gamma1 a) 0.0) (f64>= (Adam-gamma2 a) 0.0)))
+         (f64>= (f32 (Adam-scale a)) 0.0) (f64>= (f32 (Adam-gamma1 a)) 0.0)
+         (f64>= (f32 (Adam-gamma2 a)) 0.0)))
   ;; Exact int addition must not wrap at the signed boundary or at 2^64.
   (def span? ((address int) (nbytes int)) -> bool
     (and (> address 0) (< address 18446744073709551616) (>= nbytes 0)
-         (<= (+ address nbytes) 18446744073709551616)))
+         (< (+ address nbytes) 18446744073709551616)))
   ;; Adjacent half-open spans are disjoint; zero-length optional spans never alias.
   (def disjoint? ((a int) (na int) (b int) (nb int)) -> bool
     (or (= na 0) (= nb 0) (<= (+ a na) b) (<= (+ b nb) a)))
@@ -92,7 +93,9 @@
                    (and mutable (not (= (bit-and flags 16) 0)))) -9)
               ((or (< (Tensor-dtype x) 0) (> (Tensor-dtype x) 4)) -8)
               ((or (< (Tensor-count x) 0) (not (= (Tensor-bytes x) (* (Tensor-count x) esz)))
-                   (not (span? (Tensor-address x) (Tensor-bytes x))) (not (= (mod (Tensor-address x) esz) 0))
+                   (< (Tensor-address x) 0) (>= (Tensor-address x) 18446744073709551616)
+                   (and (> (Tensor-bytes x) 0) (not (span? (Tensor-address x) (Tensor-bytes x))))
+                   (and (> (Tensor-bytes x) 0) (not (= (mod (Tensor-address x) esz) 0)))
                    (and (not gpu) (not (= (vec-len (Tensor-values x)) (Tensor-count x))))) -1)
               (t 0)))))
   ;; Registration reuses the same checks as optimizer entry.
@@ -101,7 +104,7 @@
   ;; State rows and GEMM scratch use the native 64-element pitch alignment.
   (def pitch ((n int)) -> int (* 64 (/ (+ n 63) 64)))
   ;; Native kernels use 256 threads and ceil(count / 256) blocks.
-  (def grid ((n int)) -> int (/ (+ n 255) 256))
+  (def grid ((n int)) -> int (/ (+ (u64-and n 4294967295) 255) 256))
   ;; Return L end, R end, m end and v end byte offsets (8-byte factors, 4-byte moments).
   (def block-layout ((nr int) (nc int)) -> (vec int)
     (let* ((l (* 8 (pitch (* nr nr)))) (r (+ l (* 8 (pitch (* nc nc)))))
@@ -225,12 +228,13 @@
                1.0 0.0 0.0 step 0))
   ;; All twelve F32 Adam launch constants match the native 48-byte parameter block.
   (def encode-adam-constants ((a Adam)) -> str
-    (let* ((o (Adam-options a)) (b1 (Options-beta1 o)) (b2 (Options-beta2 o))
+    (let* ((o (Adam-options a)) (b1 (f32 (Options-beta1 o))) (b2 (f32 (Options-beta2 o)))
            (bc1 (f32 (f64- 1.0 (powi b1 (Adam-step a)))))
            (bc2 (if (or (= (Options-graft o) 1) (f64= b2 1.0)) 1.0 (f32 (f64- 1.0 (powi b2 (Adam-step a)))))))
       (cat (wire-f32 b1) (wire-f32 b2) (wire-f32 (f64- 1.0 b1))
            (wire-f32 (if (f64= b2 1.0) 1.0 (f64- 1.0 b2))) (wire-f32 bc1) (wire-f32 bc2)
-           (wire-f32 (Options-lr o)) (wire-f32 (Options-eps o)) (wire-f32 (f64* (Options-lr o) (Options-decay o)))
+           (wire-f32 (Options-lr o)) (wire-f32 (Options-eps o))
+           (wire-f32 (f64* (f32 (Options-lr o)) (f32 (Options-decay o))))
            (wire-f32 (Adam-scale a)) (wire-f32 (Adam-gamma1 a)) (wire-f32 (Adam-gamma2 a)))))
   ;; Static verb registration stores only numeric tags, never executable closures.
   (def verb-tag-register! ((tags (map sym int)) (verb sym) (tag int)) -> (map sym int)

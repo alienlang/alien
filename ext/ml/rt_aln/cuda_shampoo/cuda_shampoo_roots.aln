@@ -78,11 +78,11 @@
   ;; Validate common dimensions and damping before any decomposition work.
   (def- valid? ((a (vec f64)) (n int) (p int) (limit int) (eps f64)) -> bool
     (and (> n 0) (<= n 1024) (= (vec-len a) (* n n)) (or (= p 2) (= p 4))
-         (>= limit 0) (<= limit 64) (c/finite? eps) (c/f64>= eps 0.0)))
+         (>= limit 0) (<= limit 64) (c/finite? (c/f32 eps)) (c/f64>= (c/f32 eps) 0.0)))
   ;; A Jacobi sweep budget uses iterations times n^2 rotations, bounded by public limits.
   (def spectral-root ((a (vec f64)) (n int) (p int) (limit int) (eps f64)) -> m/Root
     (if (and (fixnump n) (valid? a n p limit eps))
-      (jacobi (m/pack-f64 (damp a n eps 0 nil)) (m/pack-f64 (m/identity n)) n p 0
+      (jacobi (m/pack-f64 (damp a n (c/f32 eps) 0 nil)) (m/pack-f64 (m/identity n)) n p 0
               (* n n (if (= limit 0) 64 limit)))
       (m/make-Root -1 (vec) 0)))
   ;; Cholesky dot products use previously completed lower-triangular entries only.
@@ -99,7 +99,7 @@
   ;; Cholesky verifies damped positive definiteness, then Newton computes the matrix function.
   (def cholesky-damped ((a (vec f64)) (n int) (p int) (limit int) (eps f64)) -> m/Root
     (if (not (valid? a n p limit eps)) (m/make-Root -1 (vec) 0)
-      (let ((l (chol (damp a n eps 0 nil) (m/zeros (* n n)) n 0 0)))
+      (let ((l (chol (damp a n (c/f32 eps) 0 nil) (m/zeros (* n n)) n 0 0)))
         (if (= (vec-len l) 0) (m/make-Root -5 (vec) 0) (m/inverse-root a n p limit eps)))))
   ;; Static method tags have no dynamic callbacks or effectful closure fields.
   (def matrix-root ((a (vec f64)) (n int) (p int) (limit int) (eps f64) (method sym)) -> m/Root

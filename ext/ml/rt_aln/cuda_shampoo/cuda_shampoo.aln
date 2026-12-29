@@ -389,7 +389,7 @@
       (if (not (= (Out-code read) 0)) read
         (let* ((norms (Out-value read)) (rate (m/graft-rate (at norms 0) (at norms 1) (c/Options-lr o) (c/Options-eps o))))
           (if (not (c/finite? rate)) (make-Out (Out-session read) (Out-driver read) -5 nil)
-            (gpu-tile read weight pre nr nc stride 1 rate (f64* -1.0 (c/f32 (f64* (c/Options-lr o) (c/Options-decay o))))))))))
+            (gpu-tile read weight pre nr nc stride 1 rate (f64* -1.0 (c/f32 (f64* (c/f32 (c/Options-lr o)) (c/f32 (c/Options-decay o)))))))))))
   ;; Follow the C block address planner: six F32 and eight F64 scratch lanes per pitch.
   (def- (gpu-block d !e :where (CudaDriver d !e))
         ((out (Out d)) (state State) (block c/Block) (wp int) (gp int) (a c/Adam)) -> (Out d) !e
@@ -400,7 +400,7 @@
            (li (+ sc slot)) (ri (+ sc (* 2 slot))) (tmp (+ sc (* 3 slot))) (pre (+ sc (* 4 slot)))
            (graft (+ sc (* 5 slot))) (wide (+ sc (* 6 slot))) (root (+ sc (* 8 slot)))
            (sums (+ (session-get (Out-session out) "reduce" 0) 8192))
-           (o (c/Adam-options a)) (b2 (c/Options-beta2 o)) (c2 (c/f32 (f64- 1.0 b2)))
+           (o (c/Adam-options a)) (b2 (c/f32 (c/Options-beta2 o))) (c2 (if (f64= b2 1.0) 1.0 (c/f32 (f64- 1.0 b2))))
            (g (gpu-tile out (+ gp offset) sc nr nc stride 0 0.0 0.0))
            (gd (gpu-tile g sc wide nr nc nc 2 0.0 0.0))
            (left (gpu-gemm gd nr nr nc 0 1 wide wide l c2 b2 1))
@@ -421,8 +421,8 @@
       (and (c/options-valid? o) (> period 0) (< (State-step state) 18446744073709551615)
            (or (= (State-step state) 0)
                (and (not (null old))
-                    (f64= (c/Options-beta1 o) (c/Options-beta1 old))
-                    (f64= (c/Options-beta2 o) (c/Options-beta2 old))
+                    (f64= (c/f32 (c/Options-beta1 o)) (c/f32 (c/Options-beta1 old)))
+                    (f64= (c/f32 (c/Options-beta2 o)) (c/f32 (c/Options-beta2 old)))
                     (= (c/Options-graft o) (c/Options-graft old)))))))
   ;; The wire options are decoded only after owner and poison validation.
   (def (step d !e :where (CudaDriver d !e)) ((s Session) (driver d) (owner int) (h any) (wh any) (gh any) (wire any) (period any)) -> (Out d) !e
