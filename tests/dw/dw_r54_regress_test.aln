@@ -2175,9 +2175,68 @@
     (and (equal (funcall out "\"") "\"\"\"\"\n") (equal (funcall out "\"\"\"") "\"\"\"\"\"\"\"\"\n")
          (equal (funcall out "\"\"a\"\"\"bc\"") "\"\"\"\"\"a\"\"\"\"\"\"bc\"\"\"\n") (equal (funcall out "a\"\"b") "\"a\"\"\"\"b\"\n"))))
 
+;; Exhaustively verify all 256 single-byte CSV bool cells (0..255) match exact values or TypeError messages.
+(def- csv-bool-byte-loop ((sc s/DwSchema) (b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* ((raw (bytes-byte b))
+           (cell (cond ((fx= b 34) "\"\"\"\"") ((or (fx= b 10) (fx= b 13) (fx= b 44)) (cat "\"" raw "\"")) (t raw)))
+           (got (match (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc (cat cell "\n") nil 44)
+                  ((res/Ok tbl) (th/rows-str (re/dw-table->rows tbl) ""))
+                  ((res/Err e) (s/dw-err-msg e))))
+           (want (cond
+                   ((or (fx= b 49) (fx= b 84) (fx= b 116)) "[true]")
+                   ((or (fx= b 48) (fx= b 70) (fx= b 102)) "[false]")
+                   (t (cat "type-error: invalid bool: " raw)))))
+      (and (equal got want) (csv-bool-byte-loop sc (fx+ b 1))))))
+
+;; Build n rows cycling through 0, 1, t, T, f, F as newline-delimited CSV text.
+(def- csv-bool-chunk-str ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((tok (case (fxmod i 6) (0 "0\n") (1 "1\n") (2 "t\n") (3 "T\n") (4 "f\n") (else "F\n"))))
+      (csv-bool-chunk-str (fx+ i 1) n (cons tok acc)))))
+
+;; Verify every row from index i onward matches the expected 0/1/t/T/f/F bool sequence.
+(def- csv-bool-rows-ok ((rows (list (pvec s/DwVal))) (i i64)) -> bool
+  (if (null rows)
+    t
+    (let* ((m (fxmod i 6)) (want (or (fx= m 1) (fx= m 2) (fx= m 3))))
+      (and (equal (pvec-ref (car rows) 0) (s/DwValBool want)) (csv-bool-rows-ok (cdr rows) (fx+ i 1))))))
+
+;; Check parsing n single-byte bool rows across chunk boundaries preserves row count and every cell value.
+(def- csv-bool-chunk-ok ((sc s/DwSchema) (n i64)) -> bool
+  (let* ((txt (csv-bool-chunk-str 0 n nil))
+         (tb (s/dw-sbbf-make-table)))
+    (match (csv/dw-csv-parse-table tb sc txt nil 44)
+      ((res/Err _) nil)
+      ((res/Ok tbl)
+       (and (fx= (c/dwtable-total-rows tbl) n)
+            (let ((rows (re/dw-table->rows tbl)))
+              (and (fx= (length rows) n) (csv-bool-rows-ok rows 0))))))))
+
+;; Single-byte bool cells (0, 1, t, T, f, F) unquoted and quoted, exhaustive 0..255 check, NULL/empty, and chunk boundaries.
+(def- csv-bool-single-byte () -> bool
+  (let* ((sc-nn (mk-1col-schema "b" "c" (s/DwBool) nil))
+         (sc-nl (mk-1col-schema "b" "c" (s/DwBool) t))
+         (out (lambda ((sc s/DwSchema) (txt str)) -> str
+                (match (csv/dw-csv-parse-table (s/dw-sbbf-make-table) sc txt nil 44)
+                  ((res/Err e) (s/dw-err-msg e))
+                  ((res/Ok tbl) (th/rows-str (re/dw-table->rows tbl) ""))))))
+    (and (csv-bool-byte-loop sc-nn 0)
+         (equal (funcall out sc-nn "1\n0\nt\nT\nf\nF\n\"1\"\n\"0\"\n\"t\"\n\"T\"\n\"f\"\n\"F\"\ntrue\nTrUe\nFALSE\nFaLsE\n")
+                "[true][false][true][true][false][false][true][false][true][true][false][false][true][true][false][false]")
+         (equal (funcall out sc-nl "\nNULL\n\\N\n1\n0\nt\nT\nf\nF\n")
+                "[NULL][NULL][NULL][true][false][true][true][false][false]")
+         (equal (funcall out sc-nn "\n") "type-error: invalid bool: ")
+         (equal (funcall out sc-nn "1\n0\n2\n") "type-error: invalid bool: 2")
+         (csv-bool-chunk-ok sc-nl 2047)
+         (csv-bool-chunk-ok sc-nl 2048)
+         (csv-bool-chunk-ok sc-nl 2049))))
+
 (def main () -> str
   (if (and (absent-bitmap-scan-pins) (validity-count-pin) (single-column-group-pin) (residual-join-pins) (residual-semi-budget-pin)
-           (csv-columnar-parity (list 0 1 55 56 57 2047 2048 2049 2900 4100 66000)) (csv-error-order) (csv-digit-delims) (csv-quote-runs) (csv-dec-forms)
+           (csv-columnar-parity (list 0 1 55 56 57 2047 2048 2049 2900 4100 66000)) (csv-error-order) (csv-digit-delims) (csv-quote-runs) (csv-dec-forms) (csv-bool-single-byte)
            (binder) (string-literals) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
            (cd-and-agg-fast-paths) (r615-agg-strdict-regress) (r615-ext-semi-join-regress)
            (r739-db-dw-audit-regress) (r790-dw-oob-wasm-regress) (r850-dw-plan-render-stack-regress)
