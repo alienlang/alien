@@ -1,0 +1,271 @@
+;;; Print scanner counts, committed token lists and rebuilt scanner states.
+(import doc.markdown_toks :as mt)
+(import str :as s)
+
+;; Print one named result.
+(def- row ((name str) (text str)) -> nil !io (print (cat name "=" text)))
+
+;; Serialize a flag as one digit.
+(def- flag ((b bool)) -> str (if b "1" "0"))
+
+;; Show a token kind with each of its fields.
+(def- token ((tk mt/InlineTok)) -> str
+  (match tk
+    ((mt/ITokText x) (cat "text<" x ">"))
+    ((mt/ITokCode x) (cat "code<" x ">"))
+    ((mt/ITokHardBreak) "hard")
+    ((mt/ITokSoftBreak) "soft")
+    ((mt/ITokDelim ch orig open close) (cat "delim<" (str ch) "," (str orig) "," (flag open) "," (flag close) ">"))
+    ((mt/ITokLinkOpen url title) (cat "link<" url "," title ">"))
+    ((mt/ITokLinkClose) "close")
+    ((mt/ITokImgOpen url title) (cat "image<" url "," title ">"))
+    ((mt/ITokSimpleLink url title label) (cat "simple<" url "," title "," label ">"))))
+
+;; Show tokens in list order.
+(def- tokens ((toks (list mt/InlineTok))) -> str
+  (if (null toks) "." (cat (token (car toks)) " " (tokens (cdr toks)))))
+
+;; Show each field of the open brackets in list order.
+(def- brackets ((brks (list mt/BrkEntry))) -> str
+  (if (null brks) "."
+    (let ((e (car brks)))
+      (cat (str (mt/brkentry-tok-idx e)) "/" (str (mt/brkentry-raw-start e)) "/" (flag (mt/brkentry-is-image e)) "/"
+           (str (mt/brkentry-id e)) " " (brackets (cdr brks))))))
+
+;; Count spaces before i, starting from a nonzero count.
+(def- spaces ((name str) (src str) (lo i64) (i i64)) -> nil !io
+  (row name (str (mt/trail-sp src lo i 40))))
+
+;; Place the start bound and other whitespace beside the counted run.
+(def- space-rows () -> nil !io
+  (spaces "spaces-none" "ab" 0 2)
+  (spaces "spaces-one" "ab c" 0 3)
+  (spaces "spaces-three" "ab   c" 0 5)
+  (spaces "spaces-tab" "a\t c" 0 3)
+  (spaces "spaces-bang" "a! c" 0 3)
+  (spaces "spaces-from-start" "  c" 0 2)
+  (spaces "spaces-from-bound" "a    c" 2 5)
+  (spaces "spaces-empty" "a  c" 3 3))
+
+;; Test one closing bracket at offset q, with n as the readable end.
+(def- closer ((name str) (src str) (q i64) (n i64) (refs bool)) -> nil !io
+  (row name (flag (mt/closer-p src q n refs))))
+
+;; Put an opener, filler and a closing bracket at a chosen distance.
+(def- distant ((lead str) (fill i64)) -> str (cat lead "[" (s/repeat "x" fill) "] z"))
+
+;; Separate direct closers, the readable end, references, escapes and distance.
+(def- closer-rows () -> nil !io
+  (closer "closer-paren" "a](u)" 1 5 nil)
+  (closer "closer-bracket" "a][r]" 1 5 nil)
+  (closer "closer-quote" "a]'u)" 1 5 t)
+  (closer "closer-right-paren" "a])u)" 1 5 t)
+  (closer "closer-letter-z" "a]Zu)" 1 5 t)
+  (closer "closer-backslash" "a]\\u)" 1 5 t)
+  (closer "closer-before-end" "a](" 1 3 nil)
+  (closer "closer-at-end" "a](" 1 2 nil)
+  (closer "closer-no-refs" "[a] z" 2 5 nil)
+  (closer "closer-refs" "[a] z" 2 5 t)
+  (closer "closer-refs-empty" "[] z" 1 4 t)
+  (closer "closer-refs-first-byte" "] z" 0 3 t)
+  (closer "closer-refs-no-open" "abc] z" 3 6 t)
+  (closer "closer-refs-blocked" "[a]b] z" 4 7 t)
+  (closer "closer-refs-escape-1" "[a\\]b] z" 5 8 t)
+  (closer "closer-refs-escape-2" "[a\\\\]b] z" 6 9 t)
+  (closer "closer-refs-escape-3" "[a\\\\\\]b] z" 7 10 t)
+  (closer "closer-refs-999" (distant "ab" 998) 1001 1004 t)
+  (closer "closer-refs-1000" (distant "a" 999) 1001 1004 t)
+  (closer "closer-refs-1001" (distant "" 1000) 1001 1004 t))
+
+;; Count from the first closing bracket at q.
+(def- count ((name str) (src str) (q i64) (n i64) (refs bool)) -> nil !io
+  (let ((got (mt/count-closers src q n refs 100 200)))
+    (row name (cat (str (car got)) "," (str (cdr got))))))
+
+;; Count link closers apart from unescaped and escaped closing brackets.
+(def- count-rows () -> nil !io
+  (count "count-none" "abc" -1 3 t)
+  (count "count-at-zero" "](u) ] x" 0 8 nil)
+  (count "count-mixed" "[a](u) ] b][c]" 2 14 nil)
+  (count "count-refs" "[a] b] [c]" 2 10 t)
+  (count "count-adjacent" "]]](" 0 4 nil)
+  (count "count-escape-0" "ab](u)" 2 6 nil)
+  (count "count-after-upper" "aQ](u)" 2 6 nil)
+  (count "count-escape-1" "a\\](u)" 2 6 nil)
+  (count "count-escape-2" "\\\\](u)" 2 6 nil)
+  (count "count-escape-3" "\\\\\\](u)" 3 7 nil)
+  (count "count-short-end" "](u) ](v)" 0 5 nil)
+  (count "count-exact-end" "](u) ](v)" 0 6 nil))
+
+;; Give the newest bracket each kind of index.
+(def- pending-rows () -> nil !io
+  (row "pending-none" (flag (mt/pending-p nil)))
+  (row "pending-minus-1" (flag (mt/pending-p (list (mt/make-brkentry -1 3 nil 5)))))
+  (row "pending-zero" (flag (mt/pending-p (list (mt/make-brkentry 0 3 nil 5)))))
+  (row "pending-newest" (flag (mt/pending-p (list (mt/make-brkentry 4 3 nil 5) (mt/make-brkentry -2 3 nil 5)))))
+  (row "text-full" (token (mt/text-tok "abcdef" 0 6)))
+  (row "text-head" (token (mt/text-tok "abcdef" 0 5)))
+  (row "text-tail" (token (mt/text-tok "abcdef" 1 6)))
+  (row "text-middle" (token (mt/text-tok "abcdef" 2 4)))
+  (row "text-empty" (token (mt/text-tok "abcdef" 3 3))))
+
+;; Two tokens already committed, newest first.
+(def- before () -> (list mt/InlineTok)
+  (list (mt/ITokDelim 42 2 t nil) (mt/ITokCode "k")))
+
+;; Show the tokens, their count and the remaining brackets.
+(def- commit ((name str) (src str) (base i64) (end i64) (brks (list mt/BrkEntry))) -> nil !io
+  (bind (toks n rest) (mt/pend-commit (before) 2 src base end brks)
+    (row name (cat (tokens toks) " " (str n) " " (brackets rest)))))
+
+;; Commit pending text around link and image markers.
+(def- commit-rows () -> nil !io
+  (commit "commit-plain" "abcdef" 1 5 nil)
+  (commit "commit-empty" "abcdef" 3 3 nil)
+  (commit "commit-one-byte" "abcdef" 3 4 nil)
+  (commit "commit-link" "ab[cd" 0 5 (list (mt/make-brkentry -3 73 nil 83)))
+  (commit "commit-link-first" "[cd" 0 3 (list (mt/make-brkentry -1 71 nil 81)))
+  (commit "commit-link-last" "ab[" 0 3 (list (mt/make-brkentry -3 73 nil 83)))
+  (commit "commit-image" "ab![cd" 0 6 (list (mt/make-brkentry -3 74 t 84)))
+  (commit "commit-image-last" "ab![" 0 4 (list (mt/make-brkentry -3 74 t 84)))
+  (commit "commit-base" "zzzab[cdyy" 3 8 (list (mt/make-brkentry -3 73 nil 83)))
+  (commit "commit-many" "a[b![c[" 0 7
+          (list (mt/make-brkentry -7 77 nil 87) (mt/make-brkentry -4 75 t 85) (mt/make-brkentry -2 72 nil 82)
+                (mt/make-brkentry 1 61 t 51) (mt/make-brkentry 0 60 nil 50)))
+  (commit "commit-older-pending" "a[bc" 0 4
+          (list (mt/make-brkentry -2 72 nil 82) (mt/make-brkentry 0 60 nil 50) (mt/make-brkentry -9 79 nil 89))))
+
+;; Show the patched opener slots from zero through three.
+(def- patches-at ((ps (map i64 mt/InlineTok)) (i i64)) -> str
+  (if (fx> i 3) "."
+    (cat (if (has ps i) (cat (str i) ":" (token (get-or ps i (mt/ITokHardBreak))) " ") "") (patches-at ps (fx+ i 1)))))
+
+;; Tell a missing patch map apart from one that holds patches.
+(def- patches ((ps (? (map i64 mt/InlineTok)))) -> str (if (null ps) "none" (patches-at ps 0)))
+
+;; Close one bracket and show the four results.
+(def- close ((name str) (old (? (map i64 mt/InlineTok))) (src str) (base i64) (end i64) (brk mt/BrkEntry) (rest (list mt/BrkEntry))) -> nil !io
+  (bind (toks n ps left) (mt/close-commit (before) 2 old src base end brk rest "/u" "ti")
+    (row name (cat (tokens toks) " " (str n) " " (patches ps) " " (brackets left)))))
+
+;; An earlier patch, which later patches must keep.
+(def- patched () -> (map i64 mt/InlineTok) (put (map) 3 (mt/ITokLinkOpen "/old" "")))
+
+;; Close committed and pending brackets with and without surrounding text.
+(def- close-rows () -> nil !io
+  (close "close-committed-link" nil "abcd" 1 3 (mt/make-brkentry 0 60 nil 50) (list (mt/make-brkentry 1 61 t 51)))
+  (close "close-committed-image" (patched) "abcd" 1 3 (mt/make-brkentry 1 61 t 51) nil)
+  (close "close-committed-empty" (patched) "abcd" 2 2 (mt/make-brkentry 0 60 nil 50) nil)
+  (close "close-committed-one-byte" nil "abcd" 2 3 (mt/make-brkentry 0 60 nil 50) nil)
+  (close "close-link" nil "ab[cd" 0 5 (mt/make-brkentry -3 73 nil 83) (list (mt/make-brkentry 0 60 nil 50)))
+  (close "close-link-first" (patched) "[cd" 0 3 (mt/make-brkentry -1 71 nil 81) nil)
+  (close "close-link-second" nil "a[cd" 0 4 (mt/make-brkentry -2 71 nil 81) nil)
+  (close "close-link-empty" nil "ab[" 0 3 (mt/make-brkentry -3 73 nil 83) nil)
+  (close "close-link-one-byte" nil "ab[c" 0 4 (mt/make-brkentry -3 73 nil 83) nil)
+  (close "close-image" nil "ab![cd" 0 6 (mt/make-brkentry -3 74 t 84) nil)
+  (close "close-image-empty" nil "ab![" 0 4 (mt/make-brkentry -3 74 t 84) nil)
+  (close "close-base" nil "zzzab[cdyy" 3 8 (mt/make-brkentry -3 73 nil 83) nil)
+  (close "close-nested" nil "a[b![cd" 0 7 (mt/make-brkentry -4 75 t 85)
+         (list (mt/make-brkentry -2 72 nil 82) (mt/make-brkentry 1 61 t 51))))
+
+;; Show a forward token list for one count and patch map.
+(def- apply-row ((name str) (toks (list mt/InlineTok)) (n i64) (ps (? (map i64 mt/InlineTok)))) -> nil !io
+  (row name (tokens (mt/rev-apply-toks toks n ps))))
+
+;; Three distinct tokens, newest first.
+(def- three () -> (list mt/InlineTok) (list (mt/ITokText "c") (mt/ITokText "b") (mt/ITokText "a")))
+
+;; Replace the first, middle and last placeholders.
+(def- apply-rows () -> nil !io
+  (apply-row "apply-none" (three) 3 nil)
+  (apply-row "apply-empty" nil 0 nil)
+  (apply-row "apply-first" (three) 3 (put (map) 0 (mt/ITokLinkOpen "/first" "x")))
+  (apply-row "apply-middle" (three) 3 (put (map) 1 (mt/ITokImgOpen "/middle" "y")))
+  (apply-row "apply-last" (three) 3 (put (map) 2 (mt/ITokLinkOpen "/last" "z")))
+  (apply-row "apply-two" (three) 3 (put (put (map) 0 (mt/ITokLinkOpen "/first" "x")) 2 (mt/ITokImgOpen "/last" "z")))
+  (apply-row "apply-outside" (three) 3 (put (put (map) -1 (mt/ITokLinkOpen "/low" "x")) 3 (mt/ITokImgOpen "/high" "z")))
+  (apply-row "apply-kinds"
+             (list (mt/ITokLinkClose) (mt/ITokSimpleLink "/s" "t" "l") (mt/ITokSoftBreak) (mt/ITokHardBreak) (mt/ITokDelim 95 3 nil t) (mt/ITokCode "q"))
+             6 nil))
+
+;; Keep the newest k of three brackets.
+(def- drop-row ((name str) (k i64)) -> nil !io
+  (row name (brackets (mt/drop-dead-brks (list (mt/make-brkentry 7 17 nil 27) (mt/make-brkentry 5 15 t 25) (mt/make-brkentry 3 13 nil 23)) k nil))))
+
+;; Move the retained count over the list length.
+(def- drop-rows () -> nil !io
+  (drop-row "drop-minus-1" -1)
+  (drop-row "drop-0" 0)
+  (drop-row "drop-1" 1)
+  (drop-row "drop-2" 2)
+  (drop-row "drop-3" 3)
+  (drop-row "drop-4" 4))
+
+;; Show the scanner arguments in call order.
+(def- state ((s str) (pos i64) (n i64) (bt-map i64) (last-rp i64) (last-gt i64) (refs i64) (toks i64) (tlen i64) (patches i64)
+             (brks i64) (next-id i64) (deact-up-to i64) (dcnt i64) (has-open i64) (last-rk i64) (last-rv i64) (rb-left i64)
+             (lk-left i64) (bdepth i64) (last-sp i64) (plo i64) (phi i64) (pend !strbuf) (tok (? mt/InlineTok))) -> str
+  (cat (string-join (map-str (list pos n bt-map last-rp last-gt refs toks tlen patches brks next-id deact-up-to dcnt has-open last-rk
+                                   last-rv rb-left lk-left bdepth last-sp plo phi) nil) ",")
+       " pend<" (strbuf-to-str pend) "> " (if (null tok) "none" (token tok)) " " (str (len s))))
+
+;; Turn integers into text in order.
+(def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
+
+;; Bind the scanner variables to distinct values around one rebuilt call.
+(defmacro with-state (src lo hi held &rest overrides)
+  `(let* ((s ,src) (pos 101) (n 102) (bt-map 103) (last-rp 104) (last-gt 105) (refs 106) (toks 107) (tlen 108) (patches 109)
+          (brks 110) (next-id 111) (deact-up-to 112) (dcnt 113) (has-open 114) (last-rk 115) (last-rv 116) (rb-left 117)
+          (lk-left 118) (bdepth 119) (last-sp 120) (plo ,lo) (phi ,hi) (tok (mt/ITokText "stale"))
+          ((pend !strbuf) (strbuf-push-str! (strbuf-new 0) ,held)))
+     (mt/scan-next-of state ,@overrides)))
+
+;; Move a slice relative to the pending range.
+(def- slice ((name str) (src str) (lo i64) (hi i64) (a i64) (b i64)) -> nil !io
+  (row name (with-state src lo hi "held:" (pos b) (slice a b))))
+
+;; Append literal text after the pending range.
+(def- literal ((name str) (lo i64) (hi i64) (text str)) -> nil !io
+  (row name (with-state "abcdefgh" lo hi "held:" (text text))))
+
+;; Show arguments in the order of a rebuilt call.
+(def- triple ((a i64) (b i64) (c i64)) -> str (cat (str a) "," (str b) "," (str c)))
+
+;; Override zero, one, several or special scanner arguments.
+(def- state-rows () -> nil !io
+  (row "rebuild-none" (mt/rebuild triple nil (a 11) (b 12) (c 13)))
+  (row "rebuild-first" (mt/rebuild triple ((a 21)) (a 11) (b 12) (c 13)))
+  (row "rebuild-last" (mt/rebuild triple ((c 23)) (a 11) (b 12) (c 13)))
+  (row "rebuild-two" (mt/rebuild triple ((c 23) (a 21)) (a 11) (b 12) (c 13)))
+  (row "state-same" (with-state "abcdefgh" 2 4 "held:"))
+  (row "state-plain" (with-state "abcdefgh" 2 4 "held:" (pos 201) (tlen 208) (bdepth 219)))
+  (row "state-push" (with-state "abcdefgh" 2 4 "held:" (push (mt/ITokCode "new")) (pos 201)))
+  (slice "slice-extend" "abcdefgh" 2 4 4 6)
+  (slice "slice-gap" "abcdefgh" 2 4 5 7)
+  (slice "slice-back" "abcdefgh" 2 4 3 6)
+  (slice "slice-one-pending" "abcdefgh" 3 4 4 6)
+  (slice "slice-none-pending" "abcdefgh" 4 4 4 6)
+  (slice "slice-none-elsewhere" "abcdefgh" 1 1 4 6)
+  (slice "slice-spaces" "abcd   h" 2 4 4 7)
+  (slice "slice-only-spaces" "ab     h" 2 4 4 7)
+  (slice "slice-one-space" "abcde fh" 2 4 4 6)
+  (slice "slice-bang" "abcdef!h" 2 4 4 7)
+  (slice "slice-inner-space" "abcde fh" 2 4 4 7)
+  (literal "text-after" 2 4 "xy")
+  (literal "text-spaces" 2 4 "x  ")
+  (literal "text-none-pending" 4 4 " "))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (space-rows)
+  (closer-rows)
+  (count-rows)
+  (pending-rows)
+  (commit-rows)
+  (close-rows)
+  (apply-rows)
+  (drop-rows)
+  (state-rows)
+  (print "complete")
+  0)

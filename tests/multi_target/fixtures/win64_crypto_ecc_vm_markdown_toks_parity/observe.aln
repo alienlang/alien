@@ -1,0 +1,16 @@
+(module observe
+  (export row digest)
+
+  ;; Print the text of a call, or the complete message of its refusal.
+  (def row ((name str) (f (fn () str))) -> nil (!io !try)
+    (let ((r (xa-try f)))
+      (print (cat name "=" (if (eq (at r 0) 'ok) "ok:" "err:") (at r 1)))))
+
+  ;; Fold the bytes in order, so that a moved byte changes the result.
+  (def- fold ((text str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len text)) acc
+      (fold text (fx+ i 1) (fxmod (fx+ (fx* acc 257) (fx+ (byte text i) 1)) 1000000007))))
+
+  ;; Show the size and an order-sensitive checksum of a long string.
+  (def digest ((text str)) -> str
+    (cat (str (len text)) ":" (str (fold text 0 7)))))

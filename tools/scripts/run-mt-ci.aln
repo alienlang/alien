@@ -240,6 +240,7 @@
     "win64_aes_ct_hpke_parity_test.aln"
     "win64_dns_fast_parity_test.aln"
     "win64_unicode_case_jmespath_parity_test.aln"
+    "win64_crypto_ecc_vm_markdown_toks_parity_test.aln"
     "win64_pdf_checked_protobuf_fast_parity_test.aln"
     "win64_yaml_scalar_html5_tok_parity_test.aln"
     "win64_bmp_geom_png_geom_parity_test.aln"
