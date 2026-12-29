@@ -168,9 +168,83 @@
   (let ((s (start (nvad/w7-vad-program 8000 0 t) 8000)))
     (and (reset-cache-ok s "n" (list 378 1064 493 582 688 593 474 697 475 688 421 455) 1)
          (reset-cache-ok s "s" (list 555 505 567 524 585 1231 509 828 492 1540 1079 850) 10))))
+;; Put the only nonzero PCM pair at the end, so all all-pass histories are zero on arrival.
+(def- vad-last-pair ((p sc/Program) (s sc/SchedState)) -> sc/SchedOut
+  (mono p s (append (rep-f 78 0.0 nil) (list 0.5 -0.5)) 80))
+
+;; Check the two all-pass branches and the signed high/low split on the last pair.
+(def- t-vad-filter-routing () -> bool
+  (let* ((p (nvad/w7-vad-program 8000 0 t))
+         (o (vad-last-pair p (start p 8000)))
+         (s (sc/schedout-state o))
+         (f (region s "vad_feat")))
+    ;; The signed branch outputs are 5243 and -1393. Their difference and sum are 6636 and 3850.
+    ;; Only the odd phase contributes at the next levels, producing 564 and 327, then 27 and 2.
+    ;; Floor(2 * 6631 / 16384) is zero on entry to the final high-pass.
+    (and (fx= (sc/schedout-status o) 0)
+         (f64= (f64-vec-ref (region s "vad_hp120") 39) 6636.0)
+         (f64= (f64-vec-ref (region s "vad_lp120") 39) 3850.0)
+         (f64= (f64-vec-ref (region s "vad_hp60") 19) -327.0)
+         (f64= (f64-vec-ref (region s "vad_lp60") 19) 327.0)
+         (f64= (f64-vec-ref (region s "vad_hp120") 9) -27.0)
+         (f64= (f64-vec-ref (region s "vad_lp120") 9) 27.0)
+         (f64= (f64-vec-ref (region s "vad_hp60") 4) -2.0)
+         (f64= (f64-vec-ref (region s "vad_lp60") 4) 2.0)
+         (f64= (f64-vec-ref (region s "vad_hp") 0) 2.0)
+         (f64= (f64-vec-ref (region s "vad_hp") 2) 0.0)
+         (f64= (f64-vec-ref f 0) 368.0)
+         (f64> (f64-vec-ref f 3) (f64-vec-ref f 2))
+         (f64> (f64-vec-ref f 4) (f64-vec-ref f 3))
+         (f64= (f64-vec-ref f 4) (f64-vec-ref f 5)))))
+
+;; In band zero the fixture's feature is 368. The other bands activate GMM adaptation.
+(def- vad-minimum-state ((p sc/Program) (frames i64) (mean i64) (age i64) (third i64)) -> sc/SchedState
+  (let* ((s (start p 8000))
+         (s (poke-ints s "vad_meta" 0 (list frames)))
+         (s (poke-ints s "vad_mv" 0 (list mean)))
+         (s (poke-ints s "vad_idx" 0 (list 7 age 9 10 11)))
+         (s (poke-ints s "vad_low" 0 (list 100 200 third 400 500 600 700 800
+                                           900 1000 1100 1200 1300 1400 1500 1600))))
+    (sc/schedout-state (vad-last-pair p s))))
+
+;; The age-100 entry expires before insertion. Equal features retain the older entry first.
+(def- t-vad-minimum-tracker () -> bool
+  (let* ((p (nvad/w7-vad-program 8000 0 t))
+         (aged (vad-minimum-state p 999 1000 100 300))
+         (tied (vad-minimum-state p 1000 100 99 368))
+         (lo (region aged "vad_low")) (ages (region aged "vad_idx"))
+         (tlo (region tied "vad_low")) (ta (region tied "vad_idx")))
+    (and (f64= (f64-vec-ref lo 0) 100.0) (f64= (f64-vec-ref lo 1) 300.0)
+         (f64= (f64-vec-ref lo 2) 368.0) (f64= (f64-vec-ref lo 3) 400.0)
+         (f64= (f64-vec-ref lo 15) 1600.0)
+         (f64= (f64-vec-ref ages 0) 8.0) (f64= (f64-vec-ref ages 2) 1.0)
+         (f64= (f64-vec-ref ages 3) 11.0)
+         (f64= (f64-vec-ref tlo 1) 200.0) (f64= (f64-vec-ref ta 1) 100.0)
+         (f64= (f64-vec-ref tlo 2) 368.0) (f64= (f64-vec-ref ta 2) 10.0)
+         (f64= (f64-vec-ref tlo 3) 368.0) (f64= (f64-vec-ref ta 3) 1.0)
+         (f64= (f64-vec-ref tlo 15) 1500.0)
+         (f64= (f64-vec-ref (region aged "vad_meta") 0) 1000.0)
+         (f64= (f64-vec-ref (region tied "vad_meta") 0) 1000.0)
+         ;; Rounded 20% old + 80% median on descent, 99% old + 1% median on ascent.
+         (f64= (f64-vec-ref (region aged "vad_mv") 0) 494.0)
+         (f64= (f64-vec-ref (region tied "vad_mv") 0) 103.0))))
+
+;; Startup uses the prior at frame zero and the minimum before switching to the third order statistic.
+(def- t-vad-minimum-startup () -> bool
+  (let* ((p (nvad/w7-vad-program 8000 0 t))
+         (a (vad-minimum-state p 0 100 99 300))
+         (b (vad-minimum-state p 2 100 99 300))
+         (c (vad-minimum-state p 3 100 99 300)))
+    (and (f64= (f64-vec-ref (region a "vad_mv") 0) 1600.0)
+         (f64= (f64-vec-ref (region b "vad_mv") 0) 100.0)
+         (f64= (f64-vec-ref (region c "vad_mv") 0) 102.0))))
+
 ;; Main entry point.
 (def main () -> i64
   (cond
+    ((not (t-vad-filter-routing)) (error "[FAIL] VAD filterbank phase and routing"))
+    ((not (t-vad-minimum-tracker)) (error "[FAIL] VAD minimum tracker aging and insertion"))
+    ((not (t-vad-minimum-startup)) (error "[FAIL] VAD minimum tracker startup"))
     ((not (t-vad-downsampling)) (error "[FAIL] VAD Q13 downsampling and state"))
     ((not (t-vad-hangover-transition)) (error "[FAIL] VAD voiced hangover transition"))
     ((not (t-vad-reset-cache)) (error "[FAIL] VAD reset Gaussian reciprocals"))

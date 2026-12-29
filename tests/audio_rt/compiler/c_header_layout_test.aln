@@ -418,6 +418,43 @@
     (layout/assert-variable-type probe "abi_probe_first" "int (*)(int)")
     (layout/assert-variable-type probe "abi_probe_second" "double (*)(float)")))
 
+;; Check LP64 offsets by field name, including the padding before pointer and double fields.
+(def- chl-check-offsets (object (name str) (fields (list (pair str i64)))) -> bool
+  (if (null fields) t
+    (progn
+      (layout/assert-field-offset object name (car (car fields)) (cdr (car fields)))
+      (chl-check-offsets object name (cdr fields)))))
+
+;; Pin the public event and metadata layouts using the widths and alignment of their declared ABI types.
+(def- chl-check-public-abi ((cc str) (root str) (dir str)) -> bool !exec
+  (let* ((header (chl-sh/path-join root "ext/audio_rt/adsp_abi.h"))
+         (obj (chl-sh/path-join dir "public-abi.o"))
+         (_ (layout/compile-object cc header obj '("-x" "c" "-fno-eliminate-unused-debug-types")))
+         (abi (layout/read-layouts obj)))
+    ;; Two 16-bit fields followed by three 32-bit fields occupy 16 bytes before the double.
+    (chl-check-offsets abi "adsp_event" '(("kind" . 0) ("flags" . 2) ("target" . 4)
+                                         ("when" . 8) ("group" . 12) ("value" . 16)))
+    (layout/assert-field-type abi "adsp_event" "kind" "unsigned short")
+    (layout/assert-field-type abi "adsp_event" "flags" "unsigned short")
+    (layout/assert-field-type abi "adsp_event" "target" "unsigned int")
+    (layout/assert-field-type abi "adsp_event" "when" "unsigned int")
+    (layout/assert-field-type abi "adsp_event" "group" "unsigned int")
+    (layout/assert-field-type abi "adsp_event" "value" "double")
+    ;; The slot id has four padding bytes before the name pointer, then three consecutive doubles.
+    (layout/assert-struct-size abi "adsp_param_desc" 40)
+    (chl-check-offsets abi "adsp_param_desc" '(("id" . 0) ("name" . 8) ("min_val" . 16)
+                                              ("max_val" . 24) ("default_val" . 32)))
+    (layout/assert-field-type abi "adsp_param_desc" "name" "const char *")
+    ;; Both 32-bit words before pointer groups require four padding bytes on LP64.
+    (layout/assert-struct-size abi "adsp_plugin_desc" 56)
+    (chl-check-offsets abi "adsp_plugin_desc" '(("abi_version" . 0) ("id" . 8) ("name" . 16)
+                                               ("param_count" . 24) ("params" . 32)
+                                               ("note_map" . 40) ("state_version" . 48)))
+    (layout/assert-field-type abi "adsp_plugin_desc" "param_count" "unsigned int")
+    (layout/assert-field-type abi "adsp_plugin_desc" "state_version" "unsigned int")
+    (layout/assert-field-type abi "adsp_plugin_desc" "params" "const struct adsp_param_desc *")
+    (layout/assert-field-type abi "adsp_plugin_desc" "note_map" "const struct adsp_note_map *")))
+
 ;; Pin real audio records, including a nested callback and an array of inline structs.
 (def- chl-check-audio ((cc str) (root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (chl-generate-headers root dir
@@ -455,6 +492,7 @@
     (layout/assert-field-type rack "adsp_swap_rack" "slots" "struct adsp_swap_slot[2]")
     (print (cat "c_header_layout swap rack (" producer "): leaf matches the C headers, "
                 (str (check-rack-abi cc root dir)) " planted declaration faults refused"))
+    (chl-check-public-abi cc root dir)
     (chl-check-dwarf-fixtures cc dir)
     (chl-check-packed-bitfield cc dir producer)
     (chl-check-bit-offset-forms cc dir)
