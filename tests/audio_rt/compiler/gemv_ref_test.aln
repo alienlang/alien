@@ -7,7 +7,14 @@
 ;;; 4. On A64, values handed from one step to the next take only registers that no loop needs.
 ;;; 5. Shared fft helpers: store offsets, fmac operand order (`c - a*b` and `c + a*b`),
 ;;;    lane pairing, and guarded fallback are pinned by exact structure.
-;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+;;; 6. Native GEMV loop operands for odd (11) and even (12) trip counts, as structural disassembly window checks:
+;;;    loop adds, lea pointer starts, `.rdata` relocation constants for the initial accumulator values
+;;;    (1.0 in the low pair register, -2.0 in the high), unpack source ModRM, and A64 weight/vector starts
+;;;    with index setup. Searches assume the current relative order between paired instructions.
+;;;    This structural test does NOT check full execution of the emitted loop, the x86-64 odd-n FMA body,
+;;;    counter init, post-setup pointer tweaks, A64 madd/shift operands, or accumulator clobber before pack.
+;;;    main returns 0 when every group passes, else the 1-based index of the first failing group; helpers fail
+;;;    closed (empty code, missing offset, false `req`) instead of throwing so earlier groups still report.
 
 (import result :as res)
 (import audio_rt.ir :as ir)
@@ -22,7 +29,8 @@
 (import audio_rt.a64_enc :as ae)
 (import audio_rt.a64_obj_dec :as ao)
 (import audio_rt.emit_a64 :as ea)
-(import audio_rt_test_helpers :only (first-fail))
+(import audio_rt_test_helpers :only (first-fail u32-at))
+(import compiler.check_helpers :only (bool-cases fields=))
 
 (def- v4 () -> ir/Ty (ir/TF32x4))
 (def- region ((nm str) (n i64) (k ir/RKind) (own str)) -> ir/Region (ir/make-region nm (ir/EF32) n 16 k own))
@@ -32,7 +40,7 @@
 (def- mac ((a str) (off i64)) -> ir/Stmt (ir/SSet a (ir/XFma (v4) (ir/XVar "x") (ir/XLoad (v4) "w" (ir/IAdd (ir/IMulc 8 (ir/IVar "k")) (ir/IConst off))) (ir/XVar a))))
 ;; Eight rows times n columns, summed to one output. The vector is the state region st; the input goes to its first place.
 (def- gemv-body ((n i64)) -> (list ir/Stmt)
-  (list (ir/SStore (ir/TF32) "st" (ir/IConst 0) (fc/safe-f (ir/XIn 0))) (ir/SLet "a" (v4) (fc/kf32x4 0.0)) (ir/SLet "b" (v4) (fc/kf32x4 0.0))
+  (list (ir/SStore (ir/TF32) "st" (ir/IConst 0) (fc/safe-f (ir/XIn 0))) (ir/SLet "a" (v4) (fc/kf32x4 1.0)) (ir/SLet "b" (v4) (fc/kf32x4 -2.0))
         (ir/SFor "k" n (list (ir/SLet "x" (v4) (ir/XSplat (v4) (ir/XLoad (ir/TF32) "st" (ir/IVar "k")))) (mac "a" 0) (mac "b" 4)))
         (ir/SOut 0 (ir/XHAdd (v4) (ir/XFBin (ir/FAdd) (v4) (ir/XVar "a") (ir/XVar "b"))))))
 (def- one-step ((nm str) (g i64) (rs (list ir/Region)) (bks (list sc/BankSpec)) (body (list ir/Stmt))) -> sc/Program
@@ -46,18 +54,21 @@
   (let ((m (fx* 8 n)))
     (one-step "gemvxf" (fx+ m 1) (list (region "w" m (ir/KBank) "") (region "wt" m (ir/KBank) "") (region "wp" m (ir/KBank) "") (region "ws" m (ir/KStage) "") (region "st" n (ir/KState) "n0") (region "su" n (ir/KState) "n0"))
       (list (sc/make-bankspec 0 "bk" "w" "wt" "wp" "ws" m m nil 10.0 0.001 nil (upto 0 m) (zeros m) (list "st" "su") 4 0)) body)))
+;; Missing region reads as -1 so placement checks fail as `nil` instead of throwing before `main` reports.
 (def- off-of ((p sc/Program) (rn str)) -> i64
   (if-some (q (lay/layout-find (sc/program-layout p) rn))
     (lay/placed-offset q)
-    (error rn)))
+    -1))
 
 ;; Instructions of the block function.
-(def- sym-at ((ss (list cd/CoffDecSym)) (nm str)) -> i64 (cond ((null ss) (error nm)) ((equal (cd/coffdecsym-name (car ss)) nm) (cd/coffdecsym-val (car ss))) (t (sym-at (cdr ss) nm))))
-(def- end-of ((rs (list cd/CoffPdataRec)) (lo i64)) -> i64 (cond ((null rs) (error "no record")) ((fx= (cd/coffpdatarec-begin (car rs)) lo) (cd/coffpdatarec-end (car rs))) (t (end-of (cdr rs) lo))))
+(def- sym-at ((ss (list cd/CoffDecSym)) (nm str)) -> i64 (cond ((null ss) -1) ((equal (cd/coffdecsym-name (car ss)) nm) (cd/coffdecsym-val (car ss))) (t (sym-at (cdr ss) nm))))
+(def- end-of ((rs (list cd/CoffPdataRec)) (lo i64)) -> i64 (cond ((null rs) -1) ((fx= (cd/coffpdatarec-begin (car rs)) lo) (cd/coffpdatarec-end (car rs))) (t (end-of (cdr rs) lo))))
 (def- code ((p sc/Program)) -> (list dec/DecInsn)
-  (match (ex64/emit-x64-coff p) ((res/Err m) (error m))
-    ((res/Ok bs) (match (cd/decode-x64-coff bs) ((res/Err m) (error m))
-      ((res/Ok o) (let ((lo (sym-at (cd/coffdecobj-syms o) (cat (ir/kernel-name (sc/program-kernel p)) "_process")))) (match (dec/decode-span (cd/coffdecobj-text o) lo (end-of (cd/coffdecobj-pdata-recs o) lo) (dec/MODE-DIRECT)) ((res/Err m) (error m)) ((res/Ok i) i))))))))
+  (match (ex64/emit-x64-coff p) ((res/Err _) nil)
+    ((res/Ok bs) (match (cd/decode-x64-coff bs) ((res/Err _) nil)
+      ((res/Ok o) (let ((lo (sym-at (cd/coffdecobj-syms o) (cat (ir/kernel-name (sc/program-kernel p)) "_process"))))
+        (if (fx< lo 0) nil
+          (match (dec/decode-span (cd/coffdecobj-text o) lo (end-of (cd/coffdecobj-pdata-recs o) lo) (dec/MODE-DIRECT)) ((res/Err _) nil) ((res/Ok i) i)))))))))
 (def- how-many ((is (list dec/DecInsn)) (p (fn (dec/DecInsn) bool)) (n i64)) -> i64 (if (null is) n (how-many (cdr is) p (if (funcall p (car is)) (fx+ n 1) n))))
 
 ;; ---- 1. Columns ----
@@ -105,8 +116,13 @@
     (match (at is i)
       ((ad/AIAddSubImm _ 0 _ rd rn k sh) (if (fx> sh 0) (added is (fx+ i 1) rd (fxshl k 12) o n) (added is (fx+ i 1) -1 0 o (if (fx= o (fx+ k (if (fx= rn hi-r) hi 0))) (fx+ n 1) n))))
       (_ (added is (fx+ i 1) -1 0 o n)))))
-(def- a64-code ((p sc/Program)) -> (vec ad/A64Insn)
-  (match (ea/emit-a64-elf p) ((res/Err m) (error m)) ((res/Ok bs) (match (ao/decode-elf64-reloc bs) ((res/Err m) (error m)) ((res/Ok o) (ad/decode-a64-text (ao/decobj-text o)))))))
+(def- a64-text ((p sc/Program)) -> str
+  (match (ea/emit-a64-elf p)
+    ((res/Err _) "")
+    ((res/Ok bs) (match (ao/decode-elf64-reloc bs)
+      ((res/Err _) "")
+      ((res/Ok o) (ao/decobj-text o))))))
+(def- a64-code ((p sc/Program)) -> (vec ad/A64Insn) (ad/decode-a64-text (a64-text p)))
 (def- a64-to ((p sc/Program) (rn str)) -> i64
   (added (a64-code p) 0 -1 0 (off-of p rn) 0))
 
@@ -169,10 +185,248 @@
          (equal (fc/fmac t (ir/TF32) nil a b c)
            (ir/XFma (ir/TF32) a b c)))))
 
+;; ---- 6. GEMV operands ----
+
+;; Failure as a boolean so `main` (via `first-fail`) returns the 1-based group index instead of throwing.
+;; `msg` is kept to name each case; it does not abort this pure suite (no `!try` under `--caps none`).
+(def- req ((ok bool) (msg str)) -> bool
+  (if ok t nil))
+
+;; Start the x86-64 check at the instruction that combines the two four-lane accumulators.
+(def- x64-pair-start ((is (list dec/DecInsn))) -> (list dec/DecInsn)
+  (cond ((null is) nil)
+        ((and (fx= (dec/decinsn-op (car is)) (dec/OP-VSHUF))
+              (fx= (dec/decinsn-subop (car is)) 24)
+              (not (dec/decinsn-has-mem (car is)))) is)
+        (t (x64-pair-start (cdr is)))))
+
+;; A scalar broadcast followed by a packed FMA, with displacements from the IR's
+;; column-major matrix: 4 bytes per input sample and 8 * 4 bytes per weight column.
+(def- x64-column ((load dec/DecInsn) (mul dec/DecInsn) (acc i64) (col i64)) -> bool
+  (and (dec/decinsn-has-mem load) (dec/decinsn-has-mem mul)
+       (not (dec/decinsn-mem-write load)) (not (dec/decinsn-mem-write mul))
+       (fields=
+         ((dec/decinsn-op load) (dec/OP-VSHUF)) ((dec/decinsn-subop load) 24)
+         ((dec/decinsn-width load) 4) ((dec/decinsn-mem-base load) 0)
+         ((dec/decinsn-mem-idx load) -1) ((dec/decinsn-mem-disp load) (fx* col 4))
+         ;; VFMADD231PS adds the product to the destination accumulator.
+         ((dec/decinsn-op mul) (dec/OP-VFMA)) ((dec/decinsn-subop mul) 184)
+         ((dec/decinsn-width mul) 32) ((dec/decinsn-mem-base mul) 1)
+         ((dec/decinsn-mem-idx mul) -1) ((dec/decinsn-mem-disp mul) (fx* col 32))
+         ((dec/decinsn-dst mul) acc) ((dec/decinsn-src1 mul) (dec/decinsn-dst load)))))
+
+(def- t-x64-gemv-operands () -> bool
+  (let ((is (x64-pair-start (code (plain 12)))))
+    (and (req (fx>= (len is) 11) "x86-64 paired loop and unpack are present")
+         (let* ((pack (car is)) (lo (dec/decinsn-dst pack)) (hi (dec/decinsn-src2 pack))
+                (xstep (nth 5 is)) (wstep (nth 6 is)) (unpack (nth 10 is)))
+           (bool-cases req
+             ((and (fx= (dec/decinsn-imm pack) 1) (fx= (dec/decinsn-src1 pack) lo) (not (fx= lo hi)))
+              "x86-64 pack inserts the second accumulator in the high half")
+             ((x64-column (nth 1 is) (nth 2 is) lo 0) "x86-64 first column broadcast and fused accumulation")
+             ((x64-column (nth 3 is) (nth 4 is) lo 1) "x86-64 second column broadcast and fused accumulation")
+             ((and (is-add xstep 0) (fx= (dec/decinsn-imm xstep) 8)) "x86-64 advances two input samples")
+             ((and (is-add wstep 1) (fx= (dec/decinsn-imm wstep) 64)) "x86-64 advances two weight columns")
+             ((fields= ((dec/decinsn-op unpack) (dec/OP-VSHUF)) ((dec/decinsn-subop unpack) 25)
+                       ((dec/decinsn-imm unpack) 1) ((dec/decinsn-dst unpack) hi))
+              "x86-64 unpacks the high half into the second accumulator"))))))
+
+;; ---- GEMV loop semantics (odd/even, starts, pack/unpack, init values) ----
+;; All searches are window-based and assume the current relative order between paired instructions; only the unpack ModRM offset assumes 3-byte VEX.
+
+;; Raw `.text` of `p` (`""` on emit/decode failure so checks read as false).
+(def- x64-text-of ((p sc/Program)) -> str
+  (match (ex64/emit-x64-coff p) ((res/Err _) "")
+    ((res/Ok bs) (match (cd/decode-x64-coff bs) ((res/Err _) "")
+      ((res/Ok o) (cd/coffdecobj-text o))))))
+
+;; `.rdata` constants of `p` (`""` on failure).
+(def- x64-rdata-of ((p sc/Program)) -> str
+  (match (ex64/emit-x64-coff p) ((res/Err _) "")
+    ((res/Ok bs) (match (cd/decode-x64-coff bs) ((res/Err _) "")
+      ((res/Ok o) (cd/coffdecobj-rdata o))))))
+
+;; Text relocations of `p` (empty on failure).
+(def- x64-rels-of ((p sc/Program)) -> (list cd/CoffDecRel)
+  (match (ex64/emit-x64-coff p) ((res/Err _) nil)
+    ((res/Ok bs) (match (cd/decode-x64-coff bs) ((res/Err _) nil)
+      ((res/Ok o) (cd/coffdecobj-text-rels o))))))
+
+;; First unpack suffix (op VSHUF sub 25) in `is`, else `nil`.
+(def- x64-unpack-tail ((is (list dec/DecInsn))) -> (list dec/DecInsn)
+  (cond ((null is) nil)
+        ((and (fx= (dec/decinsn-op (car is)) (dec/OP-VSHUF))
+              (fx= (dec/decinsn-subop (car is)) 25)) is)
+        (t (x64-unpack-tail (cdr is)))))
+
+;; Immediate of the first `add r,imm` before offset `stop`, else `-1`.
+(def- x64-add-before ((is (list dec/DecInsn)) (r i64) (stop i64)) -> i64
+  (cond ((null is) -1)
+        ((fx>= (dec/decinsn-off (car is)) stop) -1)
+        ((is-add (car is) r) (dec/decinsn-imm (car is)))
+        (t (x64-add-before (cdr is) r stop))))
+
+;; Displacement of the last `lea dst,[base+disp]` with `off < stop`, else `-1`.
+(def- x64-lea-before ((is (list dec/DecInsn)) (dst i64) (base i64) (stop i64) (acc i64)) -> i64
+  (cond ((null is) acc)
+        ((fx>= (dec/decinsn-off (car is)) stop) acc)
+        ((and (fx= (dec/decinsn-op (car is)) (dec/OP-LEA))
+              (fx= (dec/decinsn-dst (car is)) dst)
+              (fx= (dec/decinsn-mem-base (car is)) base))
+         (x64-lea-before (cdr is) dst base stop (dec/decinsn-mem-disp (car is))))
+        (t (x64-lea-before (cdr is) dst base stop acc))))
+
+;; f32 bits from `.rdata` for a relocation whose `vaddr` lies in `[lo,hi)`, else `-1`.
+(def- rel-bits ((rs (list cd/CoffDecRel)) (rdata str) (lo i64) (hi i64)) -> i64
+  (cond ((null rs) -1)
+        ((and (fx>= (cd/coffdecrel-vaddr (car rs)) lo)
+              (fx< (cd/coffdecrel-vaddr (car rs)) hi))
+         (let ((sv (cd/coffdecrel-sym-val (car rs))))
+           (if (and (fx>= sv 0) (fx< (fx+ sv 4) (len rdata))) (u32-at rdata sv) -1)))
+        (t (rel-bits (cdr rs) rdata lo hi))))
+
+;; Constant bits loaded into `dst` by a 128-bit RIP `vmovups` before `stop`, else `-1`.
+(def- init-bits ((is (list dec/DecInsn)) (rels (list cd/CoffDecRel)) (rdata str) (stop i64) (dst i64)) -> i64
+  (cond ((null is) -1)
+        ((fx>= (dec/decinsn-off (car is)) stop) -1)
+        ((and (fx= (dec/decinsn-op (car is)) (dec/OP-VMOV))
+              (fx= (dec/decinsn-width (car is)) 16)
+              (fx= (dec/decinsn-mem-base (car is)) -2)
+              (fx= (dec/decinsn-dst (car is)) dst))
+         (rel-bits rels rdata (dec/decinsn-off (car is))
+           (fx+ (dec/decinsn-off (car is)) (dec/decinsn-len (car is)))))
+        (t (init-bits (cdr is) rels rdata stop dst))))
+
+;; ModRM byte of a 3-byte-VEX instruction at `off` (`C4` prefix, opcode, ModRM).
+(def- vex-modrm ((text str) (i dec/DecInsn)) -> i64
+  (byte text (fx+ (dec/decinsn-off i) 4)))
+
+;; One GEMV program (`n` columns) end to end: pack, steps, unpack source, starts, init values.
+(def- t-x64-gemv-one ((n i64) (xs i64) (ws i64)) -> bool
+  (let* ((p (plain n)) (all (code p)) (is (x64-pair-start all))
+         (tail (x64-unpack-tail is))
+         (stop (if (null tail) -1 (dec/decinsn-off (car tail)))))
+    (and (req (and (fx>= (len is) 2) (not (null tail))) "x86-64 GEMV pack and unpack are present")
+         (let* ((pack (car is)) (lo (dec/decinsn-dst pack)) (hi (dec/decinsn-src2 pack))
+                (text (x64-text-of p)) (rels (x64-rels-of p)) (rdata (x64-rdata-of p))
+                (packoff (dec/decinsn-off pack))
+                (want-modrm (fx+ 192 (fx+ (fxshl lo 3) hi)))
+                (wlea (x64-lea-before all 1 3 packoff -1)) (woff (off-of p "w"))
+                (slea (x64-lea-before all 0 3 packoff -1)) (soff (off-of p "st")))
+           (bool-cases req
+             ((fx= (x64-add-before is 0 stop) xs) "x86-64 advances the right number of input samples")
+             ((fx= (x64-add-before is 1 stop) ws) "x86-64 advances the right weight stride")
+             ((and (fx>= wlea 0) (fx>= woff 0) (fx= wlea woff)) "x86-64 weight pointer starts at the matrix")
+             ((and (fx>= slea 0) (fx>= soff 0) (fx= slea soff)) "x86-64 vector pointer starts at the state")
+             ((fx= (init-bits all rels rdata packoff lo) 1065353216) "x86-64 low accumulator starts at 1.0")
+             ((fx= (init-bits all rels rdata packoff hi) 3221225472) "x86-64 high accumulator starts at -2.0")
+             ((and (fx= (fxand (vex-modrm text (car tail)) 192) 192)
+                   (fx= (vex-modrm text (car tail)) want-modrm))
+              "x86-64 unpack reads the packed low register"))))))
+(def- arm-source-load ((is (vec ad/A64Insn)) (i i64)) -> i64
+  (if (fx>= i (len is)) -1
+    (match (at is i)
+      ((ad/AILdrStrReg t t _ 0 0 17)
+       (match (at is (fx- i 3))
+         ((ad/AIAddSubImm 0 1 1 31 2 _ 0) i)
+         (_ (arm-source-load is (fx+ i 1)))))
+      (_ (arm-source-load is (fx+ i 1))))))
+
+;; The decoder exposes the destination of NEON arithmetic. Read the source
+;; fields straight from the ARMv8-A encoding to check DUP and FMLA operands too.
+;; DUP .4s has base word 0x4e040400 for v0.s[0]; the lane occupies bits 20:19.
+(def- arm-dup-word ((dst i64) (lane i64)) -> i64
+  (fxor 1308886016 (fxor (fxshl lane 19) dst)))
+
+;; FMLA .4s has base word 0x4e20cc00; return its destination or -1.
+(def- arm-weight-fmla ((text str) (is (vec ad/A64Insn)) (i i64) (off i64) (sample i64) (weight i64)) -> i64
+  (match (at is i)
+    ((ad/AILdrStrImm t t 16 rt 16 disp)
+     (let ((w (u32-at text (fx* 4 (fx+ i 1)))))
+       (if (and (fx= rt weight) (fx= disp off)
+                (fx= (fxand w 4294967264) (fxor 1310772224 (fxor (fxshl sample 16) (fxshl weight 5)))))
+         (fxand w 31) -1)))
+    (_ -1)))
+
+;; Window searches around the A64 GEMV loop (assume the current relative order between paired instructions).
+;; `add xd,x19,#imm` for `rd` in `[lo,hi)`, else `-1`.
+(def- a64-add-imm-in ((is (vec ad/A64Insn)) (i i64) (end i64) (rd i64)) -> i64
+  (if (fx>= i end) -1
+    (match (at is i)
+      ((ad/AIAddSubImm _ 0 0 r1 19 imm 0) (if (fx= r1 rd) imm (a64-add-imm-in is (fx+ i 1) end rd)))
+      (_ (a64-add-imm-in is (fx+ i 1) end rd)))))
+
+;; `mov w2,#imm` in `[lo,hi)`, else `-1`.
+(def- a64-mov-w2-in ((is (vec ad/A64Insn)) (i i64) (end i64)) -> i64
+  (if (fx>= i end) -1
+    (match (at is i)
+      ((ad/AIMovImm _ _ 2 imm _) imm)
+      (_ (a64-mov-w2-in is (fx+ i 1) end)))))
+
+;; True when `mul w17,w{n},w{m}` appears in `[lo,hi)`.
+(def- a64-has-mul ((is (vec ad/A64Insn)) (i i64) (end i64) (rn i64) (rm i64)) -> bool
+  (if (fx>= i end) nil
+    (match (at is i)
+      ((ad/AIMulAcc _ _ 17 r1 r2 _) (if (and (fx= r1 rn) (fx= r2 rm)) t (a64-has-mul is (fx+ i 1) end rn rm)))
+      (_ (a64-has-mul is (fx+ i 1) end rn rm)))))
+
+;; True when `add x16,x{rn},x{rm}` appears in `[lo,hi)`.
+(def- a64-has-add-reg ((is (vec ad/A64Insn)) (i i64) (end i64) (rn i64) (rm i64)) -> bool
+  (if (fx>= i end) nil
+    (match (at is i)
+      ((ad/AIAddSubReg _ _ _ 16 r1 r2 _) (if (and (fx= r1 rn) (fx= r2 rm)) t (a64-has-add-reg is (fx+ i 1) end rn rm)))
+      (_ (a64-has-add-reg is (fx+ i 1) end rn rm)))))
+
+(def- t-arm-gemv-operands ((n i64) (cols i64)) -> bool
+  (let* ((p (plain n)) (text (a64-text p)) (is (ad/decode-a64-text text)) (i (arm-source-load is 4))
+         (pair (fx= cols 2)) (width (fx* cols 4)) (shift (if pair 3 2))
+         (sample (if pair 1 0)) (weight (if pair 2 1))
+         (woff (off-of p "w")) (soff (off-of p "st")))
+    (and (req (and (fx>= i 6) (fx< (fx+ i (if pair 15 9)) (len is))) "AArch64 GEMV loop is present")
+         (let ((lo (arm-weight-fmla text is (fx+ i 4) 0 sample weight))
+               (hi (arm-weight-fmla text is (fx+ i 6) 16 sample weight))
+               (latch (fx+ i (if pair 14 8)))
+               (wadd (a64-add-imm-in is (if (fx< i 14) 0 (fx- i 14)) i 1))
+               (sadd (a64-add-imm-in is (if (fx< i 14) 0 (fx- i 14)) i 0)))
+           (bool-cases req
+             ((equal (at is (fx- i 3)) (ad/AIAddSubImm 0 1 1 31 2 (fx/ n cols) 0))
+              (cat "AArch64 GEMV iteration count for " (str n) " columns"))
+             ((and (equal (at is (fx- i 2)) (ad/AIBCond 10 (fx+ (fx- latch i) 4)))
+                   (equal (at is latch) (ad/AIAddSubImm 0 0 0 2 2 1 0))
+                   (equal (at is (fx+ latch 1)) (ad/AIB (fx- i (fx+ latch 4)))))
+              "AArch64 loop exits on the trip limit and advances the counter once per iteration")
+             ((equal (at is (fx- i 1)) (ad/AIBitfield 1 nil 17 2 (fx- 64 shift) (fx- 63 shift)))
+              "AArch64 scales the input index by the bytes read per iteration")
+             ((equal (at is i) (ad/AILdrStrReg t t width 0 0 17)) "AArch64 reads the input columns")
+             ((equal (at is (fx- i (if pair 5 4))) (ad/AIMovImm 0 0 3 (fx* 32 cols) 0))
+              "AArch64 scales the column offset by the weight bytes per iteration")
+             ((and (fx>= wadd 0) (fx>= woff 0) (fx= wadd woff))
+              "AArch64 weight pointer starts at the matrix")
+             ((and (fx>= sadd 0) (fx>= soff 0) (fx= sadd soff))
+              "AArch64 vector pointer starts at the state")
+             ((fx= (a64-mov-w2-in is (if (fx< i 14) 0 (fx- i 14)) i) 0)
+              "AArch64 counter starts at zero")
+             ((a64-has-mul is i (fx+ i 8) 2 3) "AArch64 multiplies the counter by the stride")
+             ((a64-has-add-reg is i (fx+ i 8) 1 17) "AArch64 adds the scaled index to the weight base")
+             ((fx= (u32-at text (fx* 4 (fx+ i 1))) (arm-dup-word sample 0))
+              "AArch64 broadcasts the first input lane")
+             ((and (fx>= lo 0) (fx>= hi 0) (not (fx= lo hi))) "AArch64 first column multiplies both weight halves by the input")
+             ((or (not pair)
+                  (and
+                    (req (fx= (u32-at text (fx* 4 (fx+ i 8))) (arm-dup-word sample 1)) "AArch64 broadcasts the second input lane")
+                    (req (and (equal (at is (fx- i 4)) (ad/AIMovImm 0 0 8 32 0))
+                              (equal (at is (fx+ i 9)) (ad/AIAddSubReg 1 0 0 16 16 8 0)))
+                         "AArch64 second column is 32 weight bytes after the first")
+                    (req (and (fx= (arm-weight-fmla text is (fx+ i 10) 0 sample weight) lo)
+                              (fx= (arm-weight-fmla text is (fx+ i 12) 16 sample weight) hi))
+                         "AArch64 second column updates the same two accumulators")))
+              "AArch64 second column"))))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (let ((p (fading 12)) (q (idle 12)))
     ;; On A64 the code that copies the sets addresses them too. The loop adds as many addresses of the set in use as it takes without a bank, and
     ;; as many of the next set.
     (first-fail (list (t-columns) (let ((arm (a64-to (plain 12) "w")))
-                        (and (equal (sets-of p 12) (list 1 2)) (fx> arm 0) (fx= (fx- (a64-to p "w") (a64-to q "w")) arm) (fx= (fx- (a64-to p "wt") (a64-to q "wt")) arm))) (and (fx= (lanes 32) 4) (fx= (lanes 16) 0)) (in-registers (list 4 12 20)) (t-helpers)) 1)))
+                        (and (equal (sets-of p 12) (list 1 2)) (fx> arm 0) (fx= (fx- (a64-to p "w") (a64-to q "w")) arm) (fx= (fx- (a64-to p "wt") (a64-to q "wt")) arm))) (and (fx= (lanes 32) 4) (fx= (lanes 16) 0)) (in-registers (list 4 12 20)) (t-helpers)
+                      (and (t-x64-gemv-operands) (t-x64-gemv-one 11 4 32) (t-x64-gemv-one 12 8 64)) (t-arm-gemv-operands 11 1) (t-arm-gemv-operands 12 2)) 1)))
