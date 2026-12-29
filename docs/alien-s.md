@@ -325,7 +325,7 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
 - **Opt-in whole-entry bounded recursion (`--allow-bounded-recursion`, `--max-stack-bytes <B>`):**
   - Without `--allow-bounded-recursion`, direct and mutual recursion cycles are rejected statically within each module.
   - With `--allow-bounded-recursion`, cyclic call-graph SCCs are accepted only when every SCC member is a non-exported `def-` carrying `(attrs (max-depth N))` (`1 <= N <= 64`, never combined with `isr`), takes a trailing immutable unshadowed `i64`/`u64` depth parameter (`<= 15` user ABI words), increments exact `(+ depth 1)` on every intra-SCC edge (verified on both source AST and lowered SSA AIR-L), enters through a single entry symbol initialized with literal `0`, never escapes via `leaf-addr`, and satisfies the whole-entry worst-case stack budget `(N + 2) * max_scc_frame + caller_prefix + downstream <= --max-stack-bytes` (default `65536`, charging `N + 2` activations to cover depths `0..N` plus the trapping activation at `N + 1`, over-alignment padding, and x86-64 external trap-call return addresses).
-  - On `wasm32-none`, bounded recursion also certifies both activation depth and linear shadow-stack bytes and restores `__stack_pointer` cleanly before every Alien-emitted trap (bounds, depth, narrowing, wraparound, and division by zero), so caught Alien traps leak zero shadow-stack bytes. Raw caller-supplied `(ptr ...)` addresses pointing outside Wasm linear memory trap directly inside the Wasm engine per the caller pointer contract without running Alien trap epilogues.
+  - On `wasm32-none`, bounded recursion also certifies both activation depth and linear shadow-stack bytes and restores `__stack_pointer` cleanly before every Alien-emitted trap (bounds, depth, narrowing, wraparound, and division by zero), so caught Alien traps leak zero shadow-stack bytes. A private `def-` leaf with a `local-buf` whose address is placed in a `const-ptr-table` gets the same `sp-unwind` entry wrapper as an exported leaf (named by `reloc.DATA` and the Elem segment), keeping the root exact for traps through the table slot. Raw caller-supplied `(ptr ...)` addresses pointing outside Wasm linear memory trap directly inside the Wasm engine per the caller pointer contract without running Alien trap epilogues.
   - Note on `local-buf` across recursive calls: a `local-buf` pointer may remain live in a callee-saved register across a `call-leaf` (including recursive calls) when the callee does not read or escape that callee-saved register before overwriting it and every indexed access to the `local-buf` is proven disjoint from spilled callee-saved registers and depth slots; otherwise read any needed bytes into scalar locals before the call.
 - **Cross-module external leaf declaration (`--out-obj` only):**
   - Direct form: `(extern-leaf name ((p1 ty1) ...) -> ret-ty)` declares an external Typed Alien-S leaf whose
@@ -1671,7 +1671,19 @@ Typed Alien-S is designed so that host runtime, driver, GPU-plan, and mobile-bri
     AArch64 ELF targets (`.rodata.ptrs` freestanding, `.data.rel.ro` hosted PIE with zero `TEXTREL`,
     `R_X86_64_64` / `R_AARCH64_ABS64` relocations, and zero-relocation resolved VAs in standalone `--out-elf`),
     supporting `null`/integers, `(isr-addr f)`, `(leaf-addr f)`, `(static-addr s [off])`, `(const-addr t)`,
-    `(blob-addr b)`, `(blob-end b)`, `(link-addr s [off])`, and `(leaf-offset f g [addend])`.
+    `(blob-addr b)`, `(blob-end b)`, `(link-addr s [off])`, and `(leaf-offset f g [addend])`. On `wasm32-none`,
+    the supported entry kinds are `null`/integers, `(leaf-addr f)`, `(static-addr s [off])`, and `(const-addr t)`;
+    entries lower to 8-byte `.rodata.ptrs.*` slots holding `R_WASM_TABLE_INDEX_I32` (`leaf-addr`) or
+    `R_WASM_MEMORY_ADDR_I32` (`static-addr`/`const-addr`) `reloc.DATA` relocations, and the indirect-table
+    entries are declared in a single active Elem segment at offset 1 over the imported
+    `env.__indirect_function_table` (slot 0 stays null; the table minimum is at least 1 plus the total
+    item count, `ref.null` included). After `wasm-ld`, C or Alien callers load a function pointer from the
+    table and dispatch through `call_indirect`. A table call through the entry wrapper costs about 7.4 ns
+    versus about 4.2 ns for an unwrapped direct table entry; without `--allow-bounded-recursion` a caught
+    trap through a table slot restores `__stack_pointer` only through the linked module's own handlers,
+    so a raw unwrapped frame can leave the stack pointer moved. Under `--allow-bounded-recursion`, a private `def-` leaf
+    with a `local-buf` that a table addresses gets the same `sp-unwind` entry wrapper as an exported leaf,
+    with the wrapper's function index in the Elem and `reloc.DATA`.
   - `(extern-object name ["sym"] T [:count N] [:align A] [mut] [:linker])`, `(link-addr name)`, and
     `(link-range name lo hi [mut])` (trapping if `hi < lo` unsigned) import externally defined objects and
     linker-script spans on x86-64 and AArch64 ELF `--out-obj` builds. Every symbol must be explicitly
@@ -1731,5 +1743,6 @@ Typed Alien-S is designed so that host runtime, driver, GPU-plan, and mobile-bri
   - `v256` and `v512` outside x86-64 ELF, or as parameters and returns. `v256` has no gathers, masked loads or lane permutes yet, and
     `v512` no compares, permutes, gathers, shifts or other lane-width conversions (see [`v512`](#x86-64-v512-simd-avx-512-vnni-and-bf16)).
   - `v128` lane division, lane compares and selects, integer lane adds and shifts, and a free cast between lane types.
-  - `const-ptr-table` and `extern-object` on Mach-O (`aarch64-apple-*`), Windows, and `wasm32-none` targets (rejected fail-closed).
+  - `const-ptr-table` (other than the `wasm32-none` subset above) and `extern-object` on Mach-O (`aarch64-apple-*`),
+    Windows, and `wasm32-none` extern-object targets (rejected fail-closed).
     [Windows](#windows-x64-objects) also rejects struct pointers, `:borrowed`, and checked array access.

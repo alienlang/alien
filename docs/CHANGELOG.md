@@ -396,6 +396,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   compiler no longer verifies, allocates and emits helpers that no macro can reach, such as the unused accessors of a
   struct. It also finds macro names by length first. The AlienPic touch app at `-O2` takes 10% fewer instructions.
 
+- **`(const-ptr-table ...)` works on `wasm32-none`:** function-pointer dispatch tables (such as `ampk_tier_wasm*`)
+  now lower through `R_WASM_TABLE_INDEX_I32` entries in `reloc.DATA` plus an active Elem segment on the imported
+  `env.__indirect_function_table`, with `R_WASM_MEMORY_ADDR_I32` entries for `static-addr`/`const-addr` targets.
+  C or Alien callers load a function pointer from the table and dispatch through `call_indirect` after `wasm-ld`.
+  The freestanding verifier accepts valid tables and refuses forged, out-of-bounds, wrong-kind, or non-const table
+  entries. Entry kinds with no Wasm32 lowering (`isr-addr`, `leaf-offset`, `blob-addr`/`blob-end`, `link-addr`)
+  stay rejected fail-closed.
 - **Large native libraries compile in 6% to 17% less memory:** for an object with 1,024 or more functions, the compiler now
   collects its heap once between optimization and code generation, when little of it is live. Before, the heap could fill
   up just before exit, and the copying collection then held two large heaps at once, about 100 MiB more. On one worker, the

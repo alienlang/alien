@@ -184,7 +184,6 @@
   (let* ((raw (bytes-concat (list (str total-size) ":" (str al) ":" canon-ty ":" (str cnt) (if mut-p ":mut" ":ro"))))
          (h (sub (xa-xif-sha256-hex raw) 0 16)))
     (cat "xa_dsig_" (cat sym (cat "_" h)))))
-
 ;; Parse `(static-buf name size [:align N] [:section "s"] [:mut] [:export])` OR typed
 ;; `(static-buf name T [:count N] [:align A] [:section "s"] [:mut] [:export])` (for struct/typed zero-fill statics with `xa_dsig_*`).
 (def- xa-fs-s3-parse-buf (f idx stbl ptr-bytes)
@@ -218,7 +217,6 @@
                (sec (if xs-p (xa-fs-s3-check-section (get om ":section") '(".bss." ".alien.") nm) ".bss"))
                (cty (xa-fs-p3-canon-ftype sz-or-ty stbl)))
           (xa-fs-s3-mk 'buf nm sec size al 'u8 nil (xa-fs-s3-vis om) nil nil size xs-p idx (list cty cnt t) (has om ":mut")))))))
-
 ;; Parse trailing static/extern-object options where `:align`, `:section`, and `:count` take values.
 (def- xa-fs-s3-parse-opts-cnt (xs allowed m)
   (if (null xs)
@@ -232,7 +230,6 @@
           (error (cat "Alien-S: missing value for option " ks))
           (xa-fs-s3-parse-opts-cnt (cdr (cdr xs)) allowed (put m ks (car (cdr xs)))))
         (xa-fs-s3-parse-opts-cnt (cdr xs) allowed (put m ks t))))))
-
 ;; Parse a static array type and validate its byte size before serializing any initializer.
 (def- xa-fs-s3-static-array (ty nm)
   (if (not (and (xa-air-rt-s-form-p ty 3) (eq (car ty) 'array)
@@ -243,7 +240,6 @@
       (if (and (>= n 1) (<= (* n w) 4194304))
         (list ety w (* n w) n)
         (error (cat "Alien-S: static-data " nm " byte size must be in 1..4194304"))))))
-
 ;; Parse static-data with legacy mutable arrays and explicit :ro arrays or C-layout aggregates.
 (def- xa-fs-s3-parse-data (f idx allow-fp)
   (if (or (not (xa-air-proper-list-p f)) (fx< (xa-list-len f) 4))
@@ -271,7 +267,6 @@
                       (xs-p (xa-fs-s3-check-section (get om ":section") '(".data." ".alien.") nm)) (t ".data"))))
       (vec 'data nm (cat "xsd_" nm) sec sz al (if cs 'u8 (car ar)) (nth 1 ser) (not ro)
         (xa-fs-s3-vis om) nil nil n nm xs-p idx nil (has om ":mut") rel))))
-
 ;; Parse `(static-i64|static-u32|static-u16|static-u8 name init [:align N] [:atomic] [:tls] [:export])`.
 (def- xa-fs-s3-parse-word (f idx)
   (if (or (not (xa-air-proper-list-p f)) (fx< (xa-list-len f) 3))
@@ -300,15 +295,12 @@
            (sec (cond ((and tls-p zero-p) ".tbss") (tls-p ".tdata") (zero-p ".bss") (t ".data"))))
       (xa-fs-s3-mk kind nm sec w al kind (if zero-p nil (xa-fs-s3-le init w nil))
         (xa-fs-s3-vis om) (has om ":atomic") tls-p 1 nil idx nil t))))
-
 ;; True when module form `f` is a static storage declaration.
 (def xa-fs-s3-decl-p (f)
   (and (pairp f) (xa-air-rt-in-list-p (car f) '(static-buf static-data static-i64 static-u32 static-u16 static-u8))))
-
 ;; True when `forms` declares any static storage.
 (def xa-fs-s3-has-statics-p (forms)
   (cond ((null forms) nil) ((xa-fs-s3-decl-p (car forms)) t) (t (xa-fs-s3-has-statics-p (cdr forms)))))
-
 ;; Parse every static declaration in `forms` into `(cons ordered-records name->record-map)`, rejecting duplicates.
 (def- xa-fs-s3-collect (forms idx stbl ptr-bytes allow-fp acc m)
   (if (null forms)
@@ -323,14 +315,12 @@
           (if (has m nm)
             (error (cat "Alien-S: duplicate static declaration " nm))
             (xa-fs-s3-collect (cdr forms) (fx+ idx 1) stbl ptr-bytes allow-fp (cons r acc) (put m nm r))))))))
-
 ;;; ============================================================================
 ;;; 2. Capability gates, collision checks, and the static context
 ;;; ============================================================================
 ;;; Static context `sctx` (vector): 0 ordered records  1 name->record map  2 wasm-p  3 allow-wasm-grow
 ;;;   4 has-statics  5 object kind ('elf 'macho 'wasm)  6 module --hidden (leaves only)  7 isa  8 allow-tls
 ;;;   9 wasm32 source mentions `wasm-heap-base`
-
 ;; Index local names of `def`/`def-`, `const-table`, `const-bytes`, `const-cstr`, and `struct-layout` forms.
 (def- xa-fs-s3-taken-names (forms m)
   (if (null forms)
@@ -344,7 +334,6 @@
            (let* ((r (cdr f)) (r1 (if (and (symbolp (car r)) (equal (symbol-to-string (car r)) ":packed")) (cdr r) r)))
              (if (and (pairp r1) (symbolp (car r1))) (put m (symbol-to-string (car r1)) t) m)))
           (t m))))))
-
 ;; Index local names of read-only constant forms (`const-table`, `const-bytes`, `const-cstr`).
 (def- xa-fs-s3-const-names (forms m)
   (if (null forms)
@@ -354,7 +343,6 @@
         (if (and (pairp f) (xa-air-rt-in-list-p (car f) '(const-table const-bytes const-cstr)) (pairp (cdr f)) (symbolp (nth 1 f)))
           (put m (symbol-to-string (nth 1 f)) t)
           m)))))
-
 ;; Index emitted (ELF/Mach-O/Wasm) leaf symbol names from freestanding leaf metadata.
 (def- xa-fs-s3-leaf-emits (leaves m)
   (if (null leaves) m (xa-fs-s3-leaf-emits (cdr leaves) (put m (nth 1 (car leaves)) t))))
@@ -1289,10 +1277,6 @@
                 (t (cons (fx+ (car p) (fx* 4 (xa-fs-s3-tls-cnt ir ts 0))) (xa-fs-s3-tls-ins ir ts nil nil))))
               acc)))))
 
-;; Extend Wasm32 `.rodata` entries with static segments `(label align raw seg-name flags emit-name)`: local statics are
-;; `WASM_SYM_BINDING_LOCAL` (2), `:export` statics `WASM_SYM_VISIBILITY_HIDDEN` (4).
-(def xa-fs-s3-wasm-ro-raw (ro-raw sctx)
-  (if (not (xa-fs-s3-has-p sctx)) ro-raw (xa-append-fast ro-raw (xa-fs-s3-wasm-ents (vec-ref sctx 0) nil))))
 ;; Build one Wasm32 segment entry per static record.
 (def- xa-fs-s3-wasm-ents (rs acc)
   (if (null rs) (reverse acc)
@@ -1661,9 +1645,9 @@
 ;; Count halvings of `a` down to 1.
 (def- xa-fs-wasm-p2align-loop (a k) (if (fx<= a 1) k (xa-fs-wasm-p2align-loop (fxshr a 1) (fx+ k 1))))
 
-;; Plan per-entry `.rodata.<sym>` segments from `(list (sym align raw [seg-name flags name]) ...)` (module statics
-;; add `.data.`/`.bss.` segment names, symbol flags, and emitted names).
-;; Returns `(list segs-fwd ro-map total-vaddr)` where each seg is `(list sym align p2a raw vaddr idx seg-name flags name)`.
+;; Plan per-entry `.rodata.<sym>` segments from `(list (sym align raw [seg-name flags name desc]) ...)` (module
+;; statics add `.data.`/`.bss.` segment names, symbol flags, and emitted names; pointer tables add entry descriptors).
+;; Returns `(list segs-fwd ro-map total-vaddr)` where each seg is `(list sym align p2a raw vaddr idx seg-name flags name desc)`.
 (def xa-fs-wasm-plan-ro (entries idx vaddr acc rm)
   (if (null entries)
     (list (reverse acc) rm vaddr)
@@ -1671,7 +1655,8 @@
            (v (xa-air-rt-s-align-up vaddr al))
            (p2a (xa-fs-wasm-p2align al))
            (ext-p (fx> (xa-list-len e) 3))
-           (seg (list sym al p2a raw v idx (if ext-p (nth 3 e) (cat ".rodata." sym)) (if ext-p (nth 4 e) 2) (if ext-p (nth 5 e) sym))))
+           (seg (list sym al p2a raw v idx (if ext-p (nth 3 e) (cat ".rodata." sym)) (if ext-p (nth 4 e) 2) (if ext-p (nth 5 e) sym)
+                        (if (fx> (xa-list-len e) 6) (nth 6 e) nil))))
       (xa-fs-wasm-plan-ro (cdr entries) (fx+ idx 1) (fx+ v (len raw))
         (cons seg acc) (put rm sym (list idx v (len raw) sym))))))
 
@@ -2100,8 +2085,7 @@
          (r (xa-fs-s3-collect-pts-loop forms rm eom lf-m ctbl pt-names out-elf-p sym-pfx
               (xa-fs-s3-taken-names forms (map)) (xa-fs-s3-eom-emits eom (xa-fs-s3-leaf-emits leaves (map))) nil (map))))
     (cond
-      ((and (eq okind 'wasm) (pairp (car r)))
-       (error "freestanding: const-ptr-table is only supported on x86-64 and aarch64 (not wasm32-none)"))
+      ((and (eq okind 'wasm) (pairp (car r))) (xa-fs-s3-wasm-pt-ck (car r)) r)
       ((and (eq okind 'macho) (pairp (car r)))
        (error "freestanding: const-ptr-table is not supported on Mach-O targets"))
       ((and (stringp (vec-ref cfg 6)) (pairp (car r)))

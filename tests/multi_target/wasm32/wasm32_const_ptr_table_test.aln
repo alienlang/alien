@@ -1,0 +1,1330 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; `(const-ptr-table ...)` on `wasm32-none`: function-pointer dispatch tables (such as `ampk_tier_wasm*`) are
+;;; lowered through `R_WASM_TABLE_INDEX_I32` entries in `reloc.DATA` plus an active Elem segment over the imported
+;;; `env.__indirect_function_table`, and `R_WASM_MEMORY_ADDR_I32` entries for `static-addr`/`const-addr` targets.
+;;; Every profile runs at -O1, -O2 and -Os against a C driver that dispatches through the table with
+;;; `call_indirect` live under Node. The object-level checks below run with or without `wasm-ld`: they require
+;;; exact `reloc.DATA` counts, per-slot target symbols, addends, alignment and zero placeholders, and every
+;;; planted mutant (or forged byte) turns the suite RED. `H1` covers the bounded-recursion wrapper case.
+;;; Usage: ./build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/wasm32/wasm32_const_ptr_table_test.aln
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (find-in-safe-dirs no-skip-strict-mode-p))
+
+;; Paired Alien-S leaves plus a read-only constant table, a mutable static, and one dispatch table covering every
+;; relocatable entry kind (`leaf-addr`, `null`, `const-addr`, integer immediate, `static-addr`, `static-addr` offset).
+(def fixture () -> str
+  (cat "(const-table BIAS (array u8 4) (1 2 3 4))\n"
+       "(static-i64 counter 41)\n"
+       "(def f ((x i64)) -> i64 (return (+ x 10)))\n"
+       "(def g ((x i64)) -> i64 (return (* x 3)))\n"
+       "(const-ptr-table dispatch ((leaf-addr f) (leaf-addr g) null (const-addr BIAS) 42 (static-addr counter) (static-addr counter 4)) :export)\n"
+       "(def get ((i i64)) -> i64 (return (table-ref dispatch (bit-and i 7))))\n"))
+
+;; A C driver that loads a slot of the exported `dispatch` array and dispatches through it (a C function pointer is
+;; a table index on Wasm32), plus a raw slot probe exposing the relocated words themselves (freestanding: no headers).
+(def harness () -> str
+  (cat "typedef int i32; typedef long long i64; typedef unsigned int u32;\n"
+       "extern i64 dispatch[];\n"
+       "typedef i64 (*fp)(i64);\n"
+       "i64 c_drive(i32 i) { fp p = (fp)(u32)dispatch[i]; return p(7); }\n"
+       "i64 c_probe(i32 i) { return dispatch[i]; }\n"))
+
+;; Read one unsigned LEB128 from `b` starting at `p`, returning `(cons value next)`.
+(def- read-uleb ((b str) (p i64) (e i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (if (fx>= p e) (cons -1 p)
+    (let ((x (byte b p)))
+      (if (fx< x 128) (cons (fxand x 127) (fx+ p 1))
+        (let ((r (read-uleb b (fx+ p 1) e)))
+          (if (fx< (car r) 0) r (cons (fx+ (fxand x 127) (fx* (car r) 128)) (cdr r))))))))
+
+;; Read one signed LEB128 from `b` starting at `p`, returning `(cons value next)`.
+(def- read-sleb ((b str) (p i64) (sh i64) (e i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (if (fx>= p e) (cons -1 p)
+    (let ((x (byte b p)))
+      (if (fx< x 128)
+        (cons (fxshl (fxand x 127) sh) (fx+ p 1))
+        (let ((r (read-sleb b (fx+ p 1) (fx+ sh 7) e)))
+          (cons (fxor (fxshl (fxand x 127) sh) (car r)) (cdr r)))))))
+
+;; Read one signed LEB128 with sign extension at `p`.
+(def- read-sleb-sig ((b str) (p i64) (e i64)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((r (read-sleb b p 0 e)))
+    (cons (if (fx= (fxand (byte b (fx- (cdr r) 1)) 64) 0) (car r) (fx- (car r) (fxshl 1 (fx* 7 (fx- (cdr r) p))))) (cdr r))))
+
+;; Fold one `reloc.DATA` entry into `(vec ty-pos ty off-pos off sym-pos sym add-pos add)`, records not type 3/4/5 keep addend nil.
+(def- data-ents-loop ((b str) (p i64) (n i64) (acc list)) -> list (!io !fs !fs-ro !exec)
+  (if (fx<= n 0) acc
+    (let* ((ty (read-uleb b p (len b))) (or (read-uleb b (cdr ty) (len b))) (sr (read-uleb b (cdr or) (len b)))
+           (has-add (or (fx= (car ty) 3) (fx= (car ty) 4) (fx= (car ty) 5)))
+           (ar (if has-add (read-sleb-sig b (cdr sr) (len b)) (cons nil (cdr sr))))
+           (next (if has-add (cdr ar) (cdr sr)))
+           (ent (vec (cdr ty) (car ty) (cdr or) (car or) (cdr sr) (car sr) (if has-add (cdr sr) -1) (if has-add (car ar) -1))))
+      (data-ents-loop b next (fx- n 1) (cons ent acc)))))
+
+;; Locate the `reloc.DATA` custom section before the trailing `target_features`, or error on absence.
+(def- find-reloc-data ((b str) (p i64) (n i64)) -> list (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error "reloc.DATA custom section not found")
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p0 (cdr sr)) (p1 (fx+ p0 (car sr))))
+      (cond
+        ((fx> p1 n) (error "truncated wasm section"))
+        ((not (fx= sid 0)) (find-reloc-data b p1 n))
+        (t (let* ((nr (read-uleb b p0 n)) (ns (cdr nr)) (ne (fx+ ns (car nr))) (nm (sub b ns ne)))
+          (if (not (equal nm "reloc.DATA")) (find-reloc-data b p1 n)
+            (let* ((sr2 (read-uleb b ne n)) (cr (read-uleb b (cdr sr2) n)))
+              (data-ents-loop b (cdr cr) (car cr) nil)))))))))
+
+;; Locate the `linking` custom section payload, returning `(vec payload-pos payload-end)`.
+(def- find-linking ((b str) (p i64) (n i64)) -> vec (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error "linking custom section not found")
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p0 (cdr sr)) (p1 (fx+ p0 (car sr))))
+      (cond
+        ((fx> p1 n) (error "truncated wasm section"))
+        ((not (fx= sid 0)) (find-linking b p1 n))
+        (t (let* ((nr (read-uleb b p0 n)) (ns (cdr nr)) (ne (fx+ ns (car nr))) (nm (sub b ns ne)))
+          (if (not (equal nm "linking")) (find-linking b p1 n) (vec p0 p1))))))))
+
+;; Walk `linking` subsections, returning a list of `(vec id pos end)` records.
+;; Offset of the first `linking` subsection (past the custom name and the version uLEB).
+(def- link-subsecs-start ((b str) (p i64) (e i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((nr (read-uleb b p e))
+         (vr (read-uleb b (fx+ (cdr nr) (car nr)) e)))
+    (cdr vr)))
+
+(def- link-subsecs ((b str) (p i64) (e i64) (acc list)) -> list (!io !fs !fs-ro !exec)
+  (if (fx>= p e) (reverse acc)
+    (let* ((id (byte b p)) (sr (read-uleb b (fx+ p 1) e)) (q (cdr sr)) (se (fx+ q (car sr))))
+      (link-subsecs b se e (cons (vec id q se) acc)))))
+
+;; Read one `WASM_SYMBOL_TABLE` entry at `p`: `(vec kind flags name idx seg off size next)`.
+(def- read-sym ((b str) (p i64) (e i64)) -> any (!io !fs !fs-ro !exec)
+  (let* ((kind (byte b p)) (fr (read-uleb b (fx+ p 1) e)) (fl (car fr)) (q (cdr fr))
+         (undef (fx= (fxand fl 16) 16)))
+    (cond
+      ((or (fx= kind 0) (fx= kind 2) (fx= kind 5))
+       (let* ((ir (read-uleb b q e))
+              (nm-r (if (or (not undef) (not (fx= (fxand fl 64) 0))) (read-name b (cdr ir) e) (cons nil (cdr ir)))))
+         (vec kind fl (car nm-r) (car ir) -1 0 0 (cdr nm-r))))
+      ((fx= kind 1)
+       (let ((nr (read-name b q e)))
+         (if undef
+           (vec kind fl (car nr) -1 -1 0 0 (cdr nr))
+           (let* ((sr (read-uleb b (cdr nr) e)) (orr (read-uleb b (cdr sr) e)) (zr (read-uleb b (cdr orr) e)))
+             (vec kind fl (car nr) -1 (car sr) (car orr) (car zr) (cdr zr))))))
+      ((fx= kind 3) (let ((ir (read-uleb b q e))) (vec kind fl nil (car ir) -1 0 0 (cdr ir)))
+      (t (error "unsupported symbol kind"))))))
+
+;; Read a module name at `p`: `(cons string next)`.
+(def- read-name ((b str) (p i64) (e i64)) -> any (!io !fs !fs-ro !exec)
+  (let ((r (read-uleb b p e)))
+    (cons (sub b (cdr r) (fx+ (cdr r) (car r))) (fx+ (cdr r) (car r)))))
+
+;; Decode `n` symbol entries into a list of entries.
+(def- syms-loop ((b str) (p i64) (e i64) (n i64) (acc list)) -> list (!io !fs !fs-ro !exec)
+  (if (fx<= n 0) (reverse acc)
+    (let ((sy (read-sym b p e)))
+      (syms-loop b (at sy 7) e (fx- n 1) (cons sy acc)))))
+
+;; Symbol-table position -> entry map facts: index of first entry whose name is `nm`, or -1.
+(def- sym-find ((syms list) (nm str) (i i64)) -> i64 (!io !fs !fs-ro !exec)
+  (cond
+    ((null syms) -1)
+    ((equal (at (car syms) 2) nm) i)
+    (t (sym-find (cdr syms) nm (fx+ i 1)))))
+
+;; Locate the DATA section (id 11) payload; returns `(vec payload-pos end)` relative to module `b`.
+(def- find-data-sec ((b str) (p i64) (n i64)) -> vec (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error "DATA section not found")
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p0 (cdr sr)) (p1 (fx+ p0 (car sr))))
+      (if (fx= sid 11) (vec p0 p1) (find-data-sec b p1 n)))))
+
+;; Decode `n` data segments into `(vec flags start end)` records (payload-relative init byte offsets).
+(def- datas-loop ((b str) (p i64) (e i64) (n i64) (p0 i64) (acc list)) -> list (!io !fs !fs-ro !exec)
+  (if (fx<= n 0) (reverse acc)
+    (let* ((fr (read-uleb b p e)) (fl (car fr))
+           (mr (if (fx= fl 2) (read-uleb b (cdr fr) e) (cons 0 (cdr fr))))
+           (op (byte b (cdr mr)))
+           (ce (read-sleb-sig b (fx+ (cdr mr) 1) e)) (en (byte b (cdr ce)))
+           (lr (read-uleb b (fx+ (cdr ce) 1) e)) (q (cdr lr)) (de (fx+ q (car lr))))
+      (cond
+        ((not (fx= en 11)) (error "bad data segment offset expr"))
+        ((fx> de e) (error "data segment overruns the data section"))
+        (t (datas-loop b de e (fx- n 1) p0 (cons (vec fl (fx- q p0) (fx- de p0)) acc)))))))
+
+;; Locate the Elem section (id 9) payload.
+(def- find-elem-sec ((b str) (p i64) (n i64)) -> vec (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error "Elem section not found")
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p0 (cdr sr)) (p1 (fx+ p0 (car sr))))
+      (if (fx= sid 9) (vec p0 p1) (find-elem-sec b p1 n)))))
+
+;; Decode the single active Elem segment: `(vec flags offset count first-fidx-pos fidxs)`.
+(def- read-elem ((b str) (p i64) (e i64)) -> vec (!io !fs !fs-ro !exec)
+  (let* ((nr (read-uleb b p e))
+         (assert-n (if (fx= (car nr) 1) t (error "expected exactly one Elem segment")))
+         (fl (byte b (cdr nr)))
+         (assert-fl (if (fx= fl 0) t (error "expected active Elem segment with flags 0")))
+         (op (byte b (fx+ (cdr nr) 1)))
+         (or (read-sleb-sig b (fx+ (cdr nr) 2) e))
+         (en (byte b (cdr or)))
+         (cr (read-uleb b (fx+ (cdr or) 1) e)))
+    (vec fl (car or) (car cr) (cdr cr) (elem-fidxs b (cdr cr) e (car cr) nil))))
+
+;; Decode `n` Elem item function indices.
+(def- elem-fidxs ((b str) (p i64) (e i64) (n i64) (acc list)) -> list (!io !fs !fs-ro !exec)
+  (if (fx<= n 0) (reverse acc)
+    (let ((r (read-uleb b p e)))
+      (elem-fidxs b (cdr r) e (fx- n 1) (cons (car r) acc)))))
+
+;; Splice one byte of `b` at absolute position `pos`, returning the patched bytes.
+(def- patch-byte ((b str) (pos i64) (v i64)) -> str (!io !fs !fs-ro !exec)
+  (cat (sub b 0 pos) (bytes-byte v) (sub b (fx+ pos 1) (len b))))
+
+;; First DATA relocation whose type is `ty`, or error on absence.
+(def- find-data-ent ((ents list) (ty i64)) -> any (!io !fs !fs-ro !exec)
+  (cond
+    ((null ents) (error (cat "no reloc.DATA entry of type " (str ty))))
+    ((fx= (at (car ents) 1) ty) (car ents))
+    (t (find-data-ent (cdr ents) ty))))
+
+;; First `reloc.DATA` entry at a given segment-relative slot (`(off - seg-start) / 8`), or nil.
+(def- find-slot-ent ((ents list) (seg-start i64) (slot i64)) -> any (!io !fs !fs-ro !exec)
+  (cond
+    ((null ents) nil)
+    ((fx= (fx/ (fx- (at (car ents) 3) seg-start) 8) slot) (car ents))
+    (t (find-slot-ent (cdr ents) seg-start slot))))
+
+;; True when the 8 placeholder bytes at absolute position `pos` are all zero.
+(def- slot-zero-p ((b str) (pos i64) (k i64)) -> bool (!io !fs !fs-ro !exec)
+  (if (fx>= k 8) t
+    (and (fx= (byte b (fx+ pos k)) 0) (slot-zero-p b pos (fx+ k 1)))))
+
+;; Expect-map for the `dispatch` table (slot, reloc type, symbol name, addend).
+(def- dispatch-expect () -> list (!io !fs !fs-ro !exec)
+  '((0 2 "f" 0) (1 2 "g" 0) (3 5 "xbx_dr_fs_u_0" 0) (5 5 "counter" 0) (6 5 "counter" 4)))
+
+;; Object-level binary checks on `b`: exact reloc counts, per-slot layout, and no high-word bits.
+(def- check-object ((b str) (elem-p bool)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ents (find-reloc-data b 8 (len b)))
+         (lk (find-linking b 8 (len b)))
+         (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+         (symtab-sub (subs-find subs 8))
+         (cr (read-uleb b (at symtab-sub 1) (at symtab-sub 2)))
+         (syms (syms-loop b (cdr cr) (at symtab-sub 2) (car cr) nil))
+         (ds (find-data-sec b 8 (len b)))
+         (count-r (read-uleb b (at ds 0) (at ds 1)))
+         (segs (datas-loop b (cdr count-r) (at ds 1) (car count-r) (at ds 0) nil))
+         (seg-start (ptr-seg-start syms segs))
+         (n2 (count-ty ents 2)) (n5 (count-ty ents 5))
+         (elem (find-elem-sec b 8 (len b))))
+    (cond
+      ((not (fx= n2 2)) (error (cat "expected exactly 2 R_WASM_TABLE_INDEX_I32 entries, found " (str n2))))
+      ((not (fx= n5 3)) (error (cat "expected exactly 3 R_WASM_MEMORY_ADDR_I32 entries, found " (str n5))))
+      ((not (fx= (at (read-elem b (at elem 0) (at elem 1)) 1) 1)) (error "Elem offset must be 1 (slot 0 is null)"))
+      ((not (elem-agree-p syms ents (read-elem b (at elem 0) (at elem 1)) seg-start)) (error "Elem function list disagrees with reloc.DATA targets"))
+      (t (check-slots2 syms ents seg-start (dispatch-expect) b (at ds 0))))))
+
+;; Find the `linking` subsection record with id `id`.
+(def- subs-find ((subs list) (id i64)) -> vec (!io !fs !fs-ro !exec)
+  (cond
+    ((null subs) (error (cat "linking subsection " (str id) " not found")))
+    ((fx= (at (car subs) 0) id) (car subs))
+    (t (subs-find (cdr subs) id))))
+
+;; Displacement of the `.rodata.ptrs.*` segment start (payload-relative), found by the `dispatch` symbol's segment.
+(def- ptr-seg-start ((syms list) (segs list)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((i (sym-find syms "dispatch" 0)))
+    (if (fx< i 0) (error "dispatch symbol not found")
+      (at (at segs (at (at syms i) 4)) 1))))
+
+;; Number of DATA entries of type `ty`.
+(def- count-ty ((ents list) (ty i64)) -> i64 (!io !fs !fs-ro !exec)
+  (cond
+    ((null ents) 0)
+    ((fx= (at (car ents) 1) ty) (fx+ 1 (count-ty (cdr ents) ty)))
+    (t (count-ty (cdr ents) ty))))
+
+;; Deduplicate a function index list in first-use order (a leaf repeated across table slots binds every
+;; duplicate slot to that leaf's single canonical Elem entry).
+(def- dedup-fns ((xs list) (acc list)) -> list (!io !fs !fs-ro !exec)
+  (cond
+    ((null xs) (reverse acc))
+    ((member-fn (car xs) acc) (dedup-fns (cdr xs) acc))
+    (t (dedup-fns (cdr xs) (cons (car xs) acc)))))
+
+;; True when every Elem function index appears among the type-2 reloc targets (as sets with equal length,
+;; comparing per unique function so duplicate table slots do not count twice).
+(def- elem-agree-p ((syms list) (ents list) (elem vec) (seg-start i64)) -> bool (!io !fs !fs-ro !exec)
+  (let ((fs (dedup-fns (at elem 4) nil)) (ts (dedup-fns (collect-t2 syms ents seg-start nil) nil)))
+    (and (fx= (len fs) (len ts)) (fns-cover-p fs ts) (fns-cover-p ts fs))))
+
+;; True when `xs` equals `ys` elementwise in order (Elem first-use order check).
+(def- fns-eq-order-p ((xs list) (ys list)) -> bool (!io !fs !fs-ro !exec)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    ((fx= (car xs) (car ys)) (fns-eq-order-p (cdr xs) (cdr ys)))
+    (t nil)))
+
+;; Function indices of all type-2 entries (via symbol `idx` of each target).
+(def- collect-t2 ((syms list) (ents list) (seg-start i64) (acc list)) -> list (!io !fs !fs-ro !exec)
+  (cond
+    ((null ents) acc)
+    ((fx= (at (car ents) 1) 2) (collect-t2 syms (cdr ents) seg-start (cons (at (at syms (at (car ents) 5)) 3) acc)))
+    (t (collect-t2 syms (cdr ents) seg-start acc))))
+
+;; True when every element of `ys` appears in `xs`.
+(def- fns-cover-p ((xs list) (ys list)) -> bool (!io !fs !fs-ro !exec)
+  (cond
+    ((null ys) t)
+    ((member-fn (car ys) xs) (fns-cover-p xs (cdr ys)))
+    (t nil)))
+
+;; True when `x` in `xs`.
+(def- member-fn ((x i64) (xs list)) -> bool (!io !fs !fs-ro !exec)
+  (cond
+    ((null xs) nil)
+    ((fx= (car xs) x) t)
+    (t (member-fn x (cdr xs)))))
+
+;; `check-slots` specialized over the module bytes `b0` and DATA payload start `d0`.
+(def- check-slots2 ((syms list) (ents list) (seg-start i64) (slots list) (b0 str) (d0 i64)) -> str (!io !fs !fs-ro !exec)
+  (if (null slots) "[PASS] object reloc.DATA layout: counts, symbols, addends, alignment, placeholders exact"
+    (let* ((sl (car slots)) (slot (at sl 0)) (ty (at sl 1)) (sym-nm (at sl 2)) (add (at sl 3))
+           (ent (find-slot-ent ents seg-start slot)))
+      (cond
+        ((null ent) (error (cat "slot " (str slot) " has no reloc.DATA entry")))
+        ((not (fx= (at ent 1) ty)) (error (cat "slot " (str slot) " has reloc type " (str (at ent 1)) ", expected " (str ty))))
+        ((not (equal (at (at syms (at ent 5)) 2) sym-nm)) (error (cat "slot " (str slot) " names symbol " (str (at (at syms (at ent 5)) 2)) ", expected " sym-nm)))
+        ((not (fx= (if (fx= ty 5) (at ent 7) 0) add)) (error (cat "slot " (str slot) " has addend " (str (if (fx= ty 5) (at ent 7) 0)) ", expected " (str add))))
+        ((not (fx= (fxand (fx- (at ent 3) seg-start) 7) 0)) (error (cat "slot " (str slot) " is not 8-byte aligned")))
+        ((not (slot-zero-p b0 (fx+ d0 (at ent 3)) 0)) (error (cat "slot " (str slot) " has non-zero placeholder bytes")))
+        (t (check-slots2 syms ents seg-start (cdr slots) b0 d0))))))
+
+;; Run one verifier invocation, or error with both streams.
+(def- run-irv ((irv str) (obj str) (extra list)) -> str (!io !fs !fs-ro !exec)
+  (let ((v (sh/exec-cmd (append (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" obj
+                                 "--wasm-kind" "obj" "--allow-const-ptr-table" "--allow-static-mut") extra) "")))
+    (if (fx= (at v 0) 0) (at v 1) (error (cat "alien-ir-verify: " (at v 1) (at v 2))))))
+
+;; Run the verifier expecting failure with exactly the given error substring, or error with both streams.
+;; Every forged case in this suite asserts the specific single-property message, never a generic failure.
+(def- expect-irv-fail ((irv str) (fp str) (extra list) (what str) (sub str)) -> str (!io !fs !fs-ro !exec)
+  (let ((v (sh/exec-cmd (append (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" fp
+                                 "--wasm-kind" "obj") extra) "")))
+    (if (and (not (fx= (at v 0) 0)) (s/contains (cat (at v 1) (at v 2)) sub))
+      (cat "[PASS] " what " refused by alien-ir-verify (" sub ")")
+      (error (cat what " was not refused with the expected message: " (at v 1) (at v 2) (str (at v 0)))))))
+
+;; One forged `reloc.DATA` byte must be refused by the independent verifier, with exactly the expected
+;; single-property error substring (M3: each forge differs from the valid object in only one property).
+(def- forge-check ((dir str) (irv str) (b str) (kind str) (extra list)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ents (find-reloc-data b 8 (len b)))
+         (t2 (find-data-ent ents 2))
+         (t5 (find-data-ent ents 5))
+         (t5ents ents)
+         (lk (find-linking b 8 (len b)))
+         (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+         (symtab-sub (subs-find subs 8))
+         (cr (read-uleb b (at symtab-sub 1) (at symtab-sub 2)))
+         (syms (syms-loop b (cdr cr) (at symtab-sub 2) (car cr) nil))
+         (ds (find-data-sec b 8 (len b)))
+         (count-r (read-uleb b (at ds 0) (at ds 1)))
+         (segs (datas-loop b (cdr count-r) (at ds 1) (car count-r) (at ds 0) nil))
+         (seg-start (ptr-seg-start syms segs))
+         (elem (find-elem-sec b 8 (len b)))
+         (er (read-elem b (at elem 0) (at elem 1)))
+         (fp (cat dir "/forge-" kind ".o"))
+         (fb (cond
+               ((equal kind "bad-type") (patch-byte b (fx- (at t2 0) 1) 0))
+               ((equal kind "wrong-kind") (patch-byte b (fx- (at t2 4) 1) (at t5 5)))
+               ((equal kind "oob") (patch-byte b (fx- (at (find-data-ent ents 5) 2) 1) (fx+ (at (car (reverse segs)) 2) 8)))
+               ((equal kind "unaligned") (patch-byte b (fx- (at t2 2) 1) (fx+ (at t2 3) 1)))
+               ((equal kind "high-word") (patch-byte b (fx+ (fx+ (at ds 0) (at t2 3)) 4) 1))
+               ((equal kind "addend-past") (patch-byte b (at (find-bias-ent t5ents syms) 6) 5))
+               ((equal kind "elem-mismatch") (patch-byte b (at er 3) (byte b (fx+ (at er 3) 1))))
+               ((equal kind "writable") (patch-byte b (fx- (at (find-last-ent ents 2 nil) 2) 1) (at (at segs 1) 1)))
+               (t (error (cat "unknown forge kind " kind))))))
+    (write-file fp fb)
+    (expect-irv-fail irv fp (append (list "--allow-const-ptr-table" "--allow-static-mut") extra)
+      (cat "forged reloc.DATA (" kind ")") (forge-substr kind))))
+
+;; The exact verifier substring each single-property `reloc.DATA` forge in `forge-check` must produce.
+(def- forge-substr ((kind str)) -> str
+  (cond
+    ((equal kind "bad-type") "is not permitted in reloc.DATA")
+    ((equal kind "wrong-kind") "references a symbol of the wrong kind")
+    ((equal kind "oob") "is not inside a data segment's init bytes")
+    ((equal kind "unaligned") "is not 8-byte slot-aligned")
+    ((equal kind "high-word") "has non-zero placeholder bytes")
+    ((equal kind "addend-past") "is past the end of data symbol")
+    ((equal kind "elem-mismatch") "element function list disagrees with reloc.DATA table-index targets")
+    ((equal kind "writable") "R_WASM_TABLE_INDEX_I32 requires --allow-extern-c")
+    (t (error (cat "unknown forge kind " kind)))))
+
+;; Last (in file order) `reloc.DATA` entry of type `ty`, or error on absence (`ents` is reversed, so the
+;; last match in list order is the first entry in the section).
+(def- find-last-ent ((ents list) (ty i64) (acc any)) -> any (!io !fs !fs-ro !exec)
+  (cond
+    ((null ents) (if (null acc) (error (cat "no reloc.DATA entry of type " (str ty))) acc))
+    ((fx= (at (car ents) 1) ty) (find-last-ent (cdr ents) ty (car ents)))
+    (t (find-last-ent (cdr ents) ty acc))))
+
+;; First `reloc.DATA` entry of type 5 targeting the `xbx_dr_fs_u_0` BIAS symbol, or error on absence.
+(def- find-bias-ent ((ents list) (syms list)) -> any
+  (cond
+    ((null ents) (error "no type-5 entry targeting the BIAS symbol"))
+    ((and (fx= (at (car ents) 1) 5) (equal (at (at syms (at (car ents) 5)) 2) "xbx_dr_fs_u_0")) (car ents))
+    (t (find-bias-ent (cdr ents) syms))))
+
+;; `find` the first absolute position of byte string `pat` in `b`, or -1 when absent.
+(def- find-str-pos ((b str) (pat str) (i i64)) -> i64 (!io !fs !fs-ro !exec)
+  (cond
+    ((fx> (fx+ i (len pat)) (len b)) -1)
+    ((equal (sub b i (fx+ i (len pat))) pat) i)
+    (t (find-str-pos b pat (fx+ i 1)))))
+
+;; Compile the fixture at one profile with in-compile `--verify-ir`, then verify the object independently.
+(def- build-case ((dir str) (opt str) (irv str)) -> str (!io !fs !fs-ro !exec)
+  (let ((obj (cat dir "/full" opt ".o")))
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" opt "--allow-static-mut"
+                                 "--verify-ir" "--file" (cat dir "/full.als") "--out-obj" obj) "")))
+      (if (not (fx= (at r 0) 0)) (error (cat "alien compile " opt ": " (at r 1) (at r 2)))))
+    (run-irv irv obj nil)
+    obj))
+
+;; Link one compiled object with the C driver and run its dispatch under Node.
+(def- link-and-run ((dir str) (opt str) (obj str) (clang str) (ld str) (node str)) -> str (!fs !fs-ro !exec)
+  (let ((wasm (cat dir "/full" opt ".wasm"))
+        (co (cat dir "/drive.o")))
+    (let ((cc (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-nostdlib" "-ffreestanding" "-c" (cat dir "/drive.c") "-o" co) "")))
+      (if (not (fx= (at cc 0) 0)) (error (cat "clang " opt ": " (at cc 1) (at cc 2)))))
+    (let ((ll (sh/exec-cmd (list ld "--no-entry" "--stack-first" "--export=c_drive" "--export=c_probe"
+                                 "--export=get" obj co "-o" wasm) "")))
+      (if (fx= (at ll 0) 0)
+        (let ((r (sh/exec-cmd (list node (cat dir "/check.cjs") wasm) "")))
+          (if (fx= (at r 0) 0) (at r 1) (error (cat "node " opt ": " (at r 1) (at r 2)))))
+        (error (cat "wasm-ld " opt ": " (at ll 1) (at ll 2)))))))
+
+;; `H1` fixture: exported leaf with a `local-buf` (bounded recursion wrapper split) addressed by a pointer table.
+(def fixture-h1 () -> str
+  (cat "(def outer ((x i64)) -> i64\n"
+       "  (local-buf tmp 32)\n"
+       "  (put-u64! tmp 0 x)\n"
+       "  (if (= x 999) (return (load-u64 tmp 9999)))\n"
+       "  (return (+ (load-u64 tmp 0) 1)))\n"
+       "(const-ptr-table tab ((leaf-addr outer)) :export)\n"))
+
+;; `H1` C driver: dispatch through `tab[0]` plus a raw slot probe.
+(def harness-h1 () -> str
+  (cat "typedef int i32; typedef long long i64; typedef unsigned int u32;\n"
+       "extern i64 tab[];\n"
+       "typedef i64 (*fp)(i64);\n"
+       "i64 c_drive(i32 i, i64 x) { fp p = (fp)(u32)tab[i]; return p(x); }\n"
+       "i64 c_probe(i32 i) { return tab[i]; }\n"))
+
+;; Build the `H1` object with `--allow-bounded-recursion`, verify it, and require the
+;; `reloc.DATA` target to be the public wrapper `outer` (never `__xa_priv_outer`).
+(def- build-h1 ((dir str) (irv str)) -> str (!io !fs !fs-ro !exec)
+  (let ((obj (cat dir "/h1.o")))
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-O1" "--allow-static-mut"
+                                 "--allow-bounded-recursion" "--max-stack-bytes" "4096"
+                                 "--verify-ir" "--file" (cat dir "/h1.als") "--out-obj" obj) "")))
+      (if (not (fx= (at r 0) 0)) (error (cat "alien compile h1: " (at r 1) (at r 2)))))
+    (run-irv irv obj (list "--allow-bounded-recursion" "--max-stack-bytes" "4096"))
+    (let* ((b (read-file obj))
+           (ents (find-reloc-data b 8 (len b)))
+           (t2 (find-data-ent ents 2))
+           (lk (find-linking b 8 (len b)))
+           (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+           (symtab-sub (subs-find subs 8))
+           (cr (read-uleb b (at symtab-sub 1) (at symtab-sub 2)))
+           (syms (syms-loop b (cdr cr) (at symtab-sub 2) (car cr) nil))
+           (nm (at (at syms (at t2 5)) 2)))
+      (cond
+        ((not (equal nm "outer")) (error (cat "H1: reloc.DATA targets " nm ", expected the public wrapper outer")))
+        (t (progn (print "[PASS] H1 reloc.DATA targets the public wrapper outer") obj))))))
+
+;; Link the `H1` object and prove dispatch plus trap recovery preserving `__stack_pointer`.
+(def- h1-link-run ((dir str) (obj str) (clang str) (ld str) (node str)) -> str (!fs !fs-ro !exec)
+  (let ((wasm (cat dir "/h1.wasm")) (co (cat dir "/h1drive.o")))
+    (let ((cc (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-nostdlib" "-ffreestanding" "-c" (cat dir "/h1drive.c") "-o" co) "")))
+      (if (not (fx= (at cc 0) 0)) (error (cat "clang h1: " (at cc 1) (at cc 2)))))
+    (let ((ll (sh/exec-cmd (list ld "--no-entry" "--stack-first" "--export=c_drive" "--export=c_probe"
+                                 "--export=outer" "--export=__stack_pointer" obj co "-o" wasm) "")))
+      (if (fx= (at ll 0) 0)
+        (let ((r (sh/exec-cmd (list node (cat dir "/h1check.cjs") wasm) "")))
+          (if (fx= (at r 0) 0) (at r 1) (error (cat "node h1: " (at r 1) (at r 2)))))
+        (error (cat "wasm-ld h1: " (at ll 1) (at ll 2)))))))
+
+;; Tableless forged-module proof for `M1`: a leaf renamed to the reserved `rt_*` namespace must be refused under
+;; the same narrow `--allow-const-ptr-table` policy used for const-ptr-table modules.
+(def- m1-rt-evil-check ((dir str) (irv str)) -> str (!io !fs !fs-ro !exec)
+  (let ((obj (cat dir "/m1.o")) (fp (cat dir "/m1-forge.o")))
+    (write-file (cat dir "/m1.als") "(def rx_evil1 ((x i64)) -> i64 (return x))\n")
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-O1"
+                                 "--file" (cat dir "/m1.als") "--out-obj" obj) "")))
+      (if (not (fx= (at r 0) 0)) (error (cat "alien compile m1: " (at r 1) (at r 2)))))
+    (let* ((b (read-file obj))
+           (pos (find-str-pos b "rx_evil1" 0)))
+      (if (fx< pos 0) (error "m1: tableless fixture symbol not found")
+        (let ((fb (patch-byte b (fx+ pos 1) 116)))
+          (write-file fp fb)
+          (expect-irv-fail irv fp (list "--allow-const-ptr-table")
+            "M1: tableless forged rt_evil refused" "object defines reserved symbol"))))))
+
+;; `H1` duplicate-leaf fixture: (a) `f` repeated twice in one table, (b) `f`/`g` shared across two tables.
+(def fixture-dup () -> str
+  (cat "(def f ((x i64)) -> i64 (return (+ x 10)))\n"
+       "(def g ((x i64)) -> i64 (return (* x 3)))\n"
+       "(const-ptr-table tab1 ((leaf-addr f) (leaf-addr g) (leaf-addr f)) :export)\n"
+       "(const-ptr-table tab2 ((leaf-addr g) (leaf-addr f)) :export)\n"))
+
+;; `H1` C driver: dispatch through `tab1`/`tab2` plus raw slot probes (duplicate slots must read the
+;; same canonical table index, so `tab1[0] == tab1[2] != tab1[1]`).
+(def harness-dup () -> str
+  (cat "typedef int i32; typedef long long i64; typedef unsigned int u32;\n"
+       "extern i64 tab1[]; extern i64 tab2[];\n"
+       "typedef i64 (*fp)(i64);\n"
+       "i64 c_drive1(i32 i) { fp p = (fp)(u32)tab1[i]; return p(7); }\n"
+       "i64 c_drive2(i32 i) { fp p = (fp)(u32)tab2[i]; return p(7); }\n"
+       "i64 c_probe1(i32 i) { return tab1[i]; }\n"))
+
+;; Locate the Elem section including its header: `(vec sid-pos payload-pos payload-end)`.
+(def- find-elem-full ((b str) (p i64) (n i64)) -> vec (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error "Elem section not found")
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p0 (cdr sr)) (p1 (fx+ p0 (car sr))))
+      (if (fx= sid 9) (vec p p0 p1) (find-elem-full b p1 n)))))
+
+;; Displacement of a named table's `.rodata.ptrs.*` segment start (payload-relative).
+(def- ptr-seg-start-nm ((syms list) (segs list) (nm str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((i (sym-find syms nm 0)))
+    (if (fx< i 0) (error (cat "table symbol not found: " nm))
+      (at (at segs (at (at syms i) 4)) 1))))
+
+;; Object-level `H1` checks on `b`: exactly 5 type-2 entries (one per slot, duplicates included), per-slot
+;; symbols for both tables, and Elem listing each unique function once in first-use order (`f` then `g`).
+(def- check-dup-object ((b str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ents (find-reloc-data b 8 (len b)))
+         (lk (find-linking b 8 (len b)))
+         (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+         (symtab-sub (subs-find subs 8))
+         (cr (read-uleb b (at symtab-sub 1) (at symtab-sub 2)))
+         (syms (syms-loop b (cdr cr) (at symtab-sub 2) (car cr) nil))
+         (ds (find-data-sec b 8 (len b)))
+         (count-r (read-uleb b (at ds 0) (at ds 1)))
+         (segs (datas-loop b (cdr count-r) (at ds 1) (car count-r) (at ds 0) nil))
+         (s1 (ptr-seg-start-nm syms segs "tab1"))
+         (s2 (ptr-seg-start-nm syms segs "tab2"))
+         (n2 (count-ty ents 2))
+         (elem (find-elem-sec b 8 (len b)))
+         (er (read-elem b (at elem 0) (at elem 1)))
+         (fidx (at (at syms (sym-find syms "f" 0)) 3))
+         (gidx (at (at syms (sym-find syms "g" 0)) 3)))
+    (cond
+      ((not (fx= n2 5)) (error (cat "H1 dup: expected exactly 5 R_WASM_TABLE_INDEX_I32 entries, found " (str n2))))
+      ((not (fns-eq-order-p (at er 4) (list fidx gidx)))
+       (error (cat "H1 dup: Elem entries must be unique in first-use order [f g], found " (str (at er 4)))))
+      ((not (elem-agree-p syms ents er s1)) (error "H1 dup: Elem function list disagrees with reloc.DATA targets"))
+      (t (progn
+           (check-slots2 syms ents s1 '((0 2 "f" 0) (1 2 "g" 0) (2 2 "f" 0)) b (at ds 0))
+           (check-slots2 syms ents s2 '((0 2 "g" 0) (1 2 "f" 0)) b (at ds 0))
+           "[PASS] H1 duplicate leaf: unique Elem entries in first-use order, duplicate slots bound to the canonical index")))))
+
+;; Build the `H1` duplicate-leaf object and verify it (the verifier must accept duplicate slots).
+(def- build-dup ((dir str) (irv str)) -> str (!io !fs !fs-ro !exec)
+  (let ((obj (cat dir "/dup.o")))
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-O1"
+                                 "--verify-ir" "--file" (cat dir "/dup.als") "--out-obj" obj) "")))
+      (if (not (fx= (at r 0) 0)) (error (cat "alien compile H1 dup: " (at r 1) (at r 2)))))
+    (run-irv irv obj nil)
+    obj))
+
+;; Link the `H1` duplicate-leaf object and prove dispatch plus canonical duplicate slot indices.
+(def- dup-link-run ((dir str) (obj str) (clang str) (ld str) (node str)) -> str (!fs !fs-ro !exec)
+  (let ((wasm (cat dir "/dup.wasm")) (co (cat dir "/dupdrive.o")))
+    (let ((cc (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-nostdlib" "-ffreestanding" "-c" (cat dir "/dupdrive.c") "-o" co) "")))
+      (if (not (fx= (at cc 0) 0)) (error (cat "clang H1 dup: " (at cc 1) (at cc 2)))))
+    (let ((ll (sh/exec-cmd (list ld "--no-entry" "--stack-first" "--export=c_drive1" "--export=c_drive2" "--export=c_probe1" obj co "-o" wasm) "")))
+      (if (fx= (at ll 0) 0)
+        (let ((r (sh/exec-cmd (list node (cat dir "/dupcheck.cjs") wasm) "")))
+          (if (fx= (at r 0) 0) (at r 1) (error (cat "node H1 dup: " (at r 1) (at r 2)))))
+        (error (cat "wasm-ld H1 dup: " (at ll 1) (at ll 2)))))))
+
+;; Negative `H1` proof: forbidding a duplicate slot to name the wrong leaf turns the verifier RED
+;; (patch one Elem function index onto the other leaf's index in the duplicate-leaf object).
+(def- dup-forge-check ((dir str) (irv str) (b str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((elem (find-elem-sec b 8 (len b)))
+         (er (read-elem b (at elem 0) (at elem 1)))
+         (fp (cat dir "/dup-forge.o"))
+         (fb (patch-byte b (at er 3) (byte b (fx+ (at er 3) 1)))))
+    (write-file fp fb)
+    (expect-irv-fail irv fp (list "--allow-const-ptr-table")
+      "H1 negative: forged duplicate-leaf Elem mismatch" "disagrees with reloc.DATA table-index targets")))
+
+;; `H2` fixture: private (`def-`) leaf with a `local-buf` calling a table leaf under bounded recursion.
+(def fixture-h2 () -> str
+  (cat "(def leaf ((x i64)) -> i64 (return (+ x 1)))\n"
+       "(def- wrap ((x i64)) -> i64\n"
+       "  (local-buf tmp 32)\n"
+       "  (put-u64! tmp 0 x)\n"
+       "  (if (= x 999) (return (load-u64 tmp 9999)))\n"
+       "  (let ((y i64 (load-u64 tmp 0)))\n"
+       "    (let ((z i64 (call-leaf leaf y)))\n"
+       "      (return z))))\n"
+       "(const-ptr-table tab ((leaf-addr wrap) (leaf-addr leaf)) :export)\n"))
+
+;; `H2` C driver: dispatch through `tab` plus a raw slot probe.
+(def harness-h2 () -> str
+  (cat "typedef int i32; typedef long long i64; typedef unsigned int u32;\n"
+       "extern i64 tab[];\n"
+       "typedef i64 (*fp)(i64);\n"
+       "i64 c_drive(i32 i, i64 x) { fp p = (fp)(u32)tab[i]; return p(x); }\n"
+       "i64 c_probe(i32 i) { return tab[i]; }\n"))
+
+;; Build the `H2` object with `--allow-bounded-recursion`, verify it, and require the private wrapper
+;; `wrap` to keep its stack frame on relational dispatch (slots name `wrap` and the wrapper `leaf`).
+(def- build-h2 ((dir str) (irv str)) -> str (!io !fs !fs-ro !exec)
+  (let ((obj (cat dir "/h2.o")))
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-O1"
+                                 "--allow-bounded-recursion" "--max-stack-bytes" "4096"
+                                 "--verify-ir" "--file" (cat dir "/h2.als") "--out-obj" obj) "")))
+      (if (not (fx= (at r 0) 0)) (error (cat "alien compile H2: " (at r 1) (at r 2)))))
+    (run-irv irv obj (list "--allow-bounded-recursion" "--max-stack-bytes" "4096"))
+    obj))
+
+;; Link the `H2` object and prove private-wrapper dispatch plus trap recovery preserving `__stack_pointer`.
+(def- h2-link-run ((dir str) (obj str) (clang str) (ld str) (node str)) -> str (!fs !fs-ro !exec)
+  (let ((wasm (cat dir "/h2.wasm")) (co (cat dir "/h2drive.o")))
+    (let ((cc (sh/exec-cmd (list clang "--target=wasm32" "-O2" "-nostdlib" "-ffreestanding" "-c" (cat dir "/h2drive.c") "-o" co) "")))
+      (if (not (fx= (at cc 0) 0)) (error (cat "clang H2: " (at cc 1) (at cc 2)))))
+    (let ((ll (sh/exec-cmd (list ld "--no-entry" "--stack-first" "--export=c_drive" "--export=c_probe" "--export=__stack_pointer" obj co "-o" wasm) "")))
+      (if (fx= (at ll 0) 0)
+        (let ((r (sh/exec-cmd (list node (cat dir "/h2check.cjs") wasm) "")))
+          (if (fx= (at r 0) 0) (at r 1) (error (cat "node H2: " (at r 1) (at r 2)))))
+        (error (cat "wasm-ld H2: " (at ll 1) (at ll 2)))))))
+
+;; `H1` forged-table proof on the H2 nested-trap object: a table slot that addresses the raw body
+;; `__xa_priv_priv_f` instead of the `sp-unwind` wrapper (whose own slot is kept) must be refused: the
+;; raw body is reachable as a table entry point but is not a wrapper, so 20 caught traps through it leak
+;; the 4000-byte frame each time.
+(def- h1-forge-table-check ((dir str) (irv str) (b str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((elem (find-elem-sec b 8 (len b)))
+         (er (read-elem b (at elem 0) (at elem 1)))
+         (ents (find-reloc-data b 8 (len b)))
+         (lk (find-linking b 8 (len b)))
+         (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+         (symtab-sub (subs-find subs 8))
+         (cr (read-uleb b (at symtab-sub 1) (at symtab-sub 2)))
+         (syms (syms-loop b (cdr cr) (at symtab-sub 2) (car cr) nil))
+         (raw-sym (sym-find syms "__xa_priv_priv_f" 0))
+         (raw-fidx (at (at syms raw-sym) 3))
+         ;; Slot 1 of the Elem segment (and its matching `reloc.DATA` entry) addresses the public
+         ;; leaf; retarget it to the raw body while slot 0 keeps the wrapper.
+         (t2 (find-data-ent ents 2))
+         (fp (cat dir "/h1-forge-table.o"))
+         (fb (patch-byte (patch-byte b (fx+ (at er 3) 1) raw-fidx) (fx- (at t2 4) 1) raw-sym)))
+    (write-file fp fb)
+    (expect-irv-fail irv fp (list "--allow-const-ptr-table" "--allow-static-mut" "--allow-bounded-recursion" "--max-stack-bytes" "8192")
+      "H1 forged table slot addressing the raw body instead of the wrapper"
+      "externally callable function (exported or table-addressed) reaching trapping callee under committed-frame ancestor must be an sp-unwind wrapper")))
+
+;; A C function-pointer table (freestanding driver loads a slot and calls through it).
+(def fixture-cl-ctbl () -> str
+  (cat "typedef long long i64;\n"
+       "static i64 one(i64 x){return x+1;}\n"
+       "static i64 two(i64 x){return x*3;}\n"
+       "i64 (*tab[2])(i64) = { one, two };\n"
+       "i64 drv(int i, i64 x){ return tab[i](x); }\n"))
+
+;; A C++ vtable object (vtable in `.rodata`, the `D` object in `.data`).
+(def fixture-cl-vt () -> str
+  (cat "typedef long long i64;\n"
+       "struct B { virtual i64 f(i64 x){ return x+1; } virtual ~B(){} };\n"
+       "struct D : B { i64 f(i64 x) override { return x*3; } };\n"
+       "D d;\n"
+       "i64 callit(int k, i64 x){ return d.f(x); }\n"))
+
+;; Small byte-oriented scrubber for the C++ vtable object, written to a fixture script and run
+;; under python3: clang emits vtable/COMDAT bytes the verifier forbids by design (weak bindings and
+;; the `RODATA` linking subsection it predates). String splicing cannot express the invalid UTF-8
+;; in such objects, so the surgery is byte-exact on purpose.
+(def scrub-vt-py () -> str
+  (cat "import sys\n"
+       "b=bytearray(open(sys.argv[1],'rb').read())\n"
+       "def u(p):\n"
+       "    v=0;s=0\n"
+       "    while True:\n"
+       "        x=b[p];p+=1;v|=(x&127)<<s;s+=7\n"
+       "        if x<128: return v,p\n"
+       "def e(v):\n"
+       "    o=b''\n"
+       "    while True:\n"
+       "        c=v&127;v>>=7\n"
+       "        if v: o+=bytes([c|128])\n"
+       "        else: o+=bytes([c]);return o\n"
+       "p=8;lk=None\n"
+       "while p<len(b):\n"
+       "    sid=b[p];sz,q=u(p+1)\n"
+       "    if sid==0:\n"
+       "        nl,q2=u(q);nm=bytes(b[q2:q2+nl]).decode()\n"
+       "        if nm=='linking': lk=(p,q+sz,q2)\n"
+       "    p=q+sz\n"
+       "ss,le,np=lk;v,q3=u(np+7);subs=[];qq=q3\n"
+       "while qq<le:\n"
+       "    sub=b[qq];sl,r=u(qq+1);subs.append((sub,qq,r+sl));qq=r+sl\n"
+       "keep=[s for s in subs if s[0] in (5,8)]\n"
+       "payload=e(7)+b'linking'+e(2)+b''.join(bytes(b[s[1]:s[2]]) for s in keep)\n"
+       "sec=bytes([0])+e(len(payload))+payload\n"
+       "b=b[:ss]+bytearray(sec)+b[le:]\n"
+       "p=8\n"
+       "while p<len(b):\n"
+       "    sid=b[p];sz,q=u(p+1)\n"
+       "    if sid==0:\n"
+       "        nl,q2=u(q);nm=bytes(b[q2:q2+nl]).decode()\n"
+       "        if nm=='linking':\n"
+       "            v,q3=u(q2+nl);qq=q3\n"
+       "            while qq<q+sz:\n"
+       "                sub=b[qq];sl,r=u(qq+1)\n"
+       "                if sub==8:\n"
+       "                    cnt,pp=u(r)\n"
+       "                    for i in range(cnt):\n"
+       "                        kind=b[pp];fl,pp2=u(pp+1);b[pp+1]=fl&254\n"
+       "                        if kind in (0,2,5):\n"
+       "                            idx,pp3=u(pp2)\n"
+       "                            if fl&16: pp=pp3\n"
+       "                            else:\n"
+       "                                nl2,pp4=u(pp3);pp=pp4+nl2\n"
+       "                        elif kind==1:\n"
+       "                            nl2,pp4=u(pp2);q2=pp4+nl2\n"
+       "                            if fl&16: pp=q2\n"
+       "                            else:\n"
+       "                                _,q2=u(q2);_,q2=u(q2);_,q2=u(q2);pp=q2\n"
+       "                        elif kind==3:\n"
+       "                            idx,pp3=u(pp2);pp=pp3\n"
+       "                        else: raise SystemExit(10)\n"
+       "                qq=r+sl\n"
+       "    p=q+sz\n"
+       "open(sys.argv[1],'wb').write(b)\n"))
+
+;; Run the `scrub-vt-py` script over the C++ vtable object `obj` in place.
+(def- scrub-vt ((py str) (scr str) (obj str)) -> str (!io !fs !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list py scr obj) "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "scrub-vt: " (at r 1) (at r 2))))))
+
+;; One standalone verifier invocation with an arbitrary baseline flag set, or error with both streams.
+(def- run-irv-flags ((irv str) (obj str) (extra list)) -> str (!io !fs !fs-ro !exec)
+  (let ((v (sh/exec-cmd (append (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" obj "--wasm-kind" "obj") extra) "")))
+    (if (fx= (at v 0) 0) (at v 1) (error (cat "alien-ir-verify: " (at v 1) (at v 2))))))
+
+;; `M5a` monotonicity: clang C function-pointer tables and C++ vtables pass under `--allow-extern-c`
+;; alone exactly as on main (no new audit without the flag); adding `--allow-const-ptr-table` refuses them
+;; as mixed (pure Alien only), exactly as for compiler-emitted tables.
+(def- clang-invar-check ((dir str) (irv str) (clang any) (clcxx any) (py any)) -> str (!io !fs !fs-ro !exec)
+  (let ((ct (cat dir "/ctbl.o")) (vt (cat dir "/vt.o")))
+    (let ((r1 (sh/exec-cmd (list clang "--target=wasm32" "-O1" "-nostdlib" "-c" (cat dir "/ctbl.c") "-o" ct) "")))
+      (if (not (fx= (at r1 0) 0)) (error (cat "clang ctbl: " (at r1 1) (at r1 2)))))
+    (let ((r2 (sh/exec-cmd (list clcxx "--target=wasm32" "-O1" "-nostdlib" "-fno-exceptions" "-fno-rtti" "-c" (cat dir "/vt.cpp") "-o" vt) "")))
+      (if (not (fx= (at r2 0) 0)) (error (cat "clang++ vt: " (at r2 1) (at r2 2)))))
+    (write-file (cat dir "/scrub-vt.py") (scrub-vt-py))
+    (let ((_scrub (scrub-vt py (cat dir "/scrub-vt.py") vt))) 0)
+    (cat (run-irv-flags irv ct (list "--allow-extern-c" "none" "--allow-static-mut"))
+         (expect-irv-fail irv ct
+           (list "--allow-extern-c" "none" "--allow-static-mut" "--allow-const-ptr-table")
+           "M5a: clang C table with --allow-const-ptr-table is refused as mixed"
+           "--allow-const-ptr-table is for pure Alien modules only")
+         (run-irv-flags irv vt (list "--allow-extern-c" "_ZdlPvm:i32,i32->()" "--allow-static-mut"))
+         (expect-irv-fail irv vt
+           (list "--allow-extern-c" "_ZdlPvm:i32,i32->()" "--allow-static-mut" "--allow-const-ptr-table")
+           "M5a: C++ vtable with --allow-const-ptr-table is refused as mixed"
+           "--allow-const-ptr-table is for pure Alien modules only")
+         "[PASS] M5a: clang C function-pointer table and C++ vtable pass without --allow-const-ptr-table and are refused with it (pure Alien only)")))
+
+;; `M5b` driver: a raw table probe plus a direct call to the public wrapper, with no `call_indirect`
+;; (an opaque edge under the stack budget, unrelated to const pointer tables).
+(def harness-h2n-linked () -> str
+  (cat "typedef long long i64; extern i64 tab[];\n"
+       "extern i64 pub_f(i64);\n"
+       "__attribute__((export_name(\"probe\"))) i64 probe(int k){ return tab[k]; }\n"
+       "__attribute__((export_name(\"direct\"))) i64 direct(i64 x){ return pub_f(x); }\n"))
+
+;; Link the H2 nested-trap object with the `M5b` driver and verify the linked module: mixing
+;; `--allow-const-ptr-table` with `--allow-extern-c` is refused exactly as for objects (M2 consistency;
+;; the table policy fires before the wrapper rule, with the pure-Alien-only diagnostic).
+(def- h2n-linked-check ((dir str) (irv str) (obj str) (clang str) (ld str)) -> str (!fs !fs-ro !exec)
+  (let ((wasm (cat dir "/h2n-linked.wasm")) (co (cat dir "/h2nlinkeddrive.o")))
+    (let ((cc (sh/exec-cmd (list clang "--target=wasm32" "-O1" "-nostdlib" "-c" (cat dir "/h2nlinkeddrive.c") "-o" co) "")))
+      (if (not (fx= (at cc 0) 0)) (error (cat "clang h2n linked: " (at cc 1) (at cc 2)))))
+    (let ((ll (sh/exec-cmd (list ld "--no-entry" obj co "-o" wasm) "")))
+      (if (fx= (at ll 0) 0)
+        (let ((v (sh/exec-cmd (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" wasm "--wasm-kind" "linked" "--allow-bounded-recursion" "--max-stack-bytes" "8192" "--allow-const-ptr-table" "--allow-extern-c" "none" "--allow-static-mut") "")))
+          (if (and (not (fx= (at v 0) 0)) (s/contains (cat (at v 1) (at v 2)) "is for pure Alien modules only"))
+            (cat "[PASS] M5b: h2n linked mixed const-ptr-table + extern-c refused by alien-ir-verify (is for pure Alien modules only)")
+            (error (cat "alien-ir-verify linked h2n was not refused with the expected mixed-module message: " (at v 1) (at v 2) (str (at v 0))))))
+        (error (cat "wasm-ld h2n linked: " (at ll 1) (at ll 2)))))))
+
+;; `H2` nested-trap fixture (reviewer repro `1503686411733324`): private (`def-`) leaf `priv_f` with a
+;; `local-buf` stack frame calling private `inner`, whose out-of-range read traps. Caught traps through
+;; `priv_f`'s table slot must keep `__stack_pointer` exact and overwrite 0 guard bytes at every profile.
+(def fixture-h2n () -> str
+  (cat "(static-buf guard 60000 :export)\n"
+       "(def- inner ((i i64)) -> i64 (local-buf b 32) (put-u8! b 0 7) (return (at b i)))\n"
+       "(def- priv_f ((i i64)) -> i64 (local-buf tmp 4000) (put-u8! tmp 0 7) (return (+ (at tmp 0) (call-leaf inner i))))\n"
+       "(def pub_f ((i i64)) -> i64 (local-buf tmp 4000) (put-u8! tmp 0 7) (return (+ (at tmp 0) (call-leaf inner i))))\n"
+       "(const-ptr-table tab ((leaf-addr priv_f) (leaf-addr pub_f)) :export)\n"))
+
+;; `H2` nested-trap C driver: table dispatch plus a guard overwrite probe.
+(def harness-h2n () -> str
+  (cat "typedef long long i64; extern i64 tab[]; typedef i64(*fp)(i64);\n"
+       "extern i64 pub_f(i64); extern unsigned char guard[60000];\n"
+       "__attribute__((export_name(\"via\"))) i64 via(int k, i64 x){ return ((fp)(unsigned)tab[k])(x);}\n"
+       "__attribute__((export_name(\"direct\"))) i64 direct(i64 x){ return pub_f(x);}\n"
+       "__attribute__((export_name(\"nz\"))) int nz(void){int n=0;for(int i=0;i<60000;i++)n+=guard[i]!=0;return n;}\n"))
+
+;; Build the nested-trap object at one profile with `--allow-bounded-recursion` and verify it.
+(def- build-h2n ((dir str) (opt str) (irv str)) -> str (!io !fs !fs-ro !exec)
+  (let ((obj (cat dir "/h2n" opt ".o")))
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" opt "--allow-static-mut"
+                                 "--allow-bounded-recursion" "--max-stack-bytes" "8192"
+                                 "--verify-ir" "--file" (cat dir "/h2n.als") "--out-obj" obj) "")))
+      (if (not (fx= (at r 0) 0)) (error (cat "alien compile H2 nested " opt ": " (at r 1) (at r 2)))))
+    (run-irv irv obj (list "--allow-bounded-recursion" "--max-stack-bytes" "8192"))
+    obj))
+
+;; Link the nested-trap object and run the 20-caught-traps loop: `__stack_pointer` and the guard must be exact.
+(def- h2n-link-run ((dir str) (opt str) (obj str) (clang str) (ld str) (node str)) -> str (!fs !fs-ro !exec)
+  (let ((wasm (cat dir "/h2n" opt ".wasm")) (co (cat dir "/h2ndrive.o")))
+    (let ((cc (sh/exec-cmd (list clang "--target=wasm32" "-O1" "-nostdlib" "-c" (cat dir "/h2ndrive.c") "-o" co) "")))
+      (if (not (fx= (at cc 0) 0)) (error (cat "clang H2 nested " opt ": " (at cc 1) (at cc 2)))))
+    (let ((ll (sh/exec-cmd (list ld "--no-entry" "--export=__stack_pointer" obj co "-o" wasm) "")))
+      (if (fx= (at ll 0) 0)
+        (let ((r (sh/exec-cmd (list node (cat dir "/h2ncheck.cjs") wasm) "")))
+          (if (fx= (at r 0) 0) (at r 1) (error (cat "node H2 nested " opt ": " (at r 1) (at r 2)))))
+        (error (cat "wasm-ld H2 nested " opt ": " (at ll 1) (at ll 2)))))))
+
+;; `M3` positive proof: a `reloc.DATA` addend exactly at the end of a defined data symbol is accepted
+;; (the front end allows `[0 .. size]`, so `(static-addr arena 64)` for a 64-byte object compiles), while
+;; `size + 1` is refused by the `addend-past` forge.
+(def- addend-size-check ((dir str) (irv str) (b str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ents (find-reloc-data b 8 (len b)))
+         (lk (find-linking b 8 (len b)))
+         (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+         (symtab-sub (subs-find subs 8))
+         (cr (read-uleb b (at symtab-sub 1) (at symtab-sub 2)))
+         (syms (syms-loop b (cdr cr) (at symtab-sub 2) (car cr) nil))
+         (fp (cat dir "/addend-size.o"))
+         (fb (patch-byte b (at (find-bias-ent ents syms) 6) 4)))
+    (write-file fp fb)
+    (run-irv irv fp nil)))
+
+;; Replace the whole Elem section of `b` (at `(p .. p1)`) with one active segment holding `sg` items.
+(def- m4-elem-swap ((b str) (p i64) (p1 i64) (sg str)) -> str (!io !fs !fs-ro !exec)
+  (cat (sub b 0 p) (bytes-byte 9) (bytes-byte (fx+ 1 (len sg))) (bytes-byte 1) sg (sub b p1 (len b))))
+
+;; Excise the `reloc.DATA` custom section of `b` (trailing section: no later section index shifts).
+(def- m4-excise-reloc ((b str)) -> str (!io !fs !fs-ro !exec)
+  (let ((rf (find-custom-full b 8 (len b) "reloc.DATA")))
+    (cat (sub b 0 (at rf 0)) (sub b (at rf 2) (len b)))))
+
+;; Patch the imported indirect table's minimum (after the name, kind, elemtype and flags bytes).
+(def- m4-min-swap ((b str) (v i64)) -> str (!io !fs !fs-ro !exec)
+  (patch-byte b (fx+ (find-str-pos b "__indirect_function_table" 0) 28) v))
+
+;; Re-encode every type-5 entry of `ents` (walked in reverse, so prepending yields file order) as
+;; `ty | off | sym | addend` LEB bytes; all fields of the fixture fit one byte each.
+(def- enc-t5-entries ((ents list) (acc str)) -> str (!io !fs !fs-ro !exec)
+  (if (null ents) acc
+    (let ((e (car ents)))
+      (enc-t5-entries (cdr ents)
+        (if (fx= (at e 1) 5)
+          (cat (bytes-byte 5) (bytes-byte (at e 3)) (bytes-byte (at e 5)) (bytes-byte (at e 7)) acc)
+          acc)))))
+
+;; `M4` reviewer forged objects: every one flips exactly one const pointer-table invariant and must be
+;; refused with that rule's exact message. All five were accepted by the R4 verifier, which returned
+;; early whenever an Elem segment held no function indices (empty / `ref.null`-only segments).
+(def- forge-m4 ((dir str) (irv str) (b str)) -> list (!io !fs !fs-ro !exec)
+  (let* ((ef (find-elem-full b 8 (len b)))
+         (p (at ef 0)) (p1 (at ef 2))
+         (seg-empty (cat (bytes-byte 0) (bytes-byte 65) (bytes-byte 127) (bytes-byte 11) (bytes-byte 0)))
+         (seg-null1-neg (cat (bytes-byte 4) (bytes-byte 65) (bytes-byte 127) (bytes-byte 11) (bytes-byte 1)
+                             (bytes-byte 208) (bytes-byte 112) (bytes-byte 11)))
+         (seg-null1-ok (cat (bytes-byte 4) (bytes-byte 65) (bytes-byte 1) (bytes-byte 11) (bytes-byte 1)
+                            (bytes-byte 208) (bytes-byte 112) (bytes-byte 11)))
+         (seg-null4-99 (cat (bytes-byte 4) (bytes-byte 65) (bytes-byte 227) (bytes-byte 0) (bytes-byte 11) (bytes-byte 4)
+                            (bytes-byte 208) (bytes-byte 112) (bytes-byte 11) (bytes-byte 208) (bytes-byte 112) (bytes-byte 11)
+                            (bytes-byte 208) (bytes-byte 112) (bytes-byte 11) (bytes-byte 208) (bytes-byte 112) (bytes-byte 11)))
+         (pa (cat dir "/m4-empty-neg.o")) (pb (cat dir "/m4-null-neg.o"))
+         (pc (cat dir "/m4-null-1-tabmin1.o")) (pd (cat dir "/m4-null-99-tabmin3.o"))
+         (pe (cat dir "/m4-noelem-nont2.o"))
+         (fb-raw (cat (sub b 0 p) (sub b p1 (len b))))
+         (rc (find-custom-full fb-raw 8 (len fb-raw) "reloc.CODE"))
+         (rd0 (find-custom-full fb-raw 8 (len fb-raw) "reloc.DATA"))
+         (fb (patch-byte (patch-byte fb-raw (fx+ (at rc 1) 11) 4) (fx+ (at rd0 1) 11) 5))
+         (ents5 (find-reloc-data fb 8 (len fb)))
+         (rf (find-custom-full fb 8 (len fb) "reloc.DATA"))
+         (secidx (sub fb (fx+ (at rf 1) 11) (fx+ (at rf 1) 12)))
+         (payload (cat (bytes-byte 10) "reloc.DATA" secidx (bytes-byte (count-ty ents5 5)) (enc-t5-entries ents5 "")))
+         (sec (cat (bytes-byte 0) (bytes-byte (len payload)) payload))
+         (fc (cat (sub fb 0 (at rf 0)) sec (sub fb (at rf 2) (len fb)))))
+    (write-file pa (m4-excise-reloc (m4-elem-swap b p p1 seg-empty)))
+    (write-file pb (m4-excise-reloc (m4-elem-swap b p p1 seg-null1-neg)))
+    (write-file pc (m4-excise-reloc (m4-elem-swap (m4-min-swap b 1) p p1 seg-null1-ok)))
+    (write-file pd (m4-excise-reloc (m4-elem-swap (m4-min-swap b 3) p p1 seg-null4-99)))
+    (write-file pe fc)
+    (list (expect-irv-fail irv pa (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M4: empty Elem segment at offset -1" "element segment offset -1 must be 1")
+          (expect-irv-fail irv pb (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M4: ref.null-only Elem segment at offset -1" "element segment offset -1 must be 1")
+          (expect-irv-fail irv pc (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M4: ref.null-only Elem segment at offset 1 with table minimum 1" "is below 1 + element item count")
+          (expect-irv-fail irv pd (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M4: four ref.null items at offset 99 with table minimum 3" "element segment offset 99 must be 1")
+          (expect-irv-fail irv pe (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M4: imported table, no Elem, reloc.DATA holding only non-type-2 entries"
+            "requires R_WASM_TABLE_INDEX_I32 entries in reloc.DATA"))))
+
+;; `M1` negative proof: the (valid, `--allow-const-ptr-table`-verified) main object must be refused
+;; when `--allow-const-ptr-table` is omitted (no `.rodata.ptrs.*` without the explicit opt-in).
+(def- m1-nocpt-check ((dir str) (irv str) (obj str)) -> str (!io !fs !fs-ro !exec)
+  (expect-irv-fail irv obj (list "--allow-static-mut") "M1: pointer-table object without --allow-const-ptr-table"
+    "env.__indirect_function_table import requires --allow-extern-c or --allow-const-ptr-table"))
+
+;; `H1` regression: an ordinary C callback object (a table import for the indirect call plus a data
+;; segment) stays accepted under `--allow-extern-c` alone, exactly as on main.
+(def- h1-c-callback-check ((dir str) (irv str) (clang str)) -> str (!io !fs !fs-ro !exec)
+  (let ((src (cat dir "/h1cb.c")) (obj (cat dir "/h1cb.o")))
+    (write-file src "int g=3; int apply(int(*f)(int),int x){return f(x)+g;}\n")
+    (let ((cc (sh/exec-cmd (list clang "--target=wasm32" "-O1" "-nostdlib" "-c" src "-o" obj) "")))
+      (if (not (fx= (at cc 0) 0)) (error (cat "clang h1cb: " (at cc 1) (at cc 2)))))
+    (let ((v (sh/exec-cmd (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" obj
+                                "--wasm-kind" "obj" "--allow-extern-c" "none" "--allow-static-mut") "")))
+      (if (fx= (at v 0) 0) (cat "[PASS] H1: ordinary C callback object passes under --allow-extern-c alone (" (at v 1) ")")
+        (error (cat "H1: ordinary C callback object refused under --allow-extern-c alone: " (at v 1) (at v 2)))))))
+
+;; `M3`: mixing `(const-ptr-table ...)` with `(extern-c ...)` is refused at compile time; removing the
+;; compiler's mixed-module check turns this row red.
+(def- mixed-compile-check ((dir str)) -> str (!io !fs !fs-ro !exec)
+  (let ((fp (cat dir "/mixed.als")) (op (cat dir "/mixed.o")))
+    (write-file fp (cat "(extern-c c_f ((x i64)) -> i64)\n"
+                        "(def f ((x i64)) -> i64 (return (+ x 1)))\n"
+                        "(const-ptr-table tab ((leaf-addr f)) :export)\n"
+                        "(def g ((x i64)) -> i64 (return (c_f x)))\n"))
+    (let ((r (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-O1"
+                                 "--allow-extern-c" "--file" fp "--out-obj" op) "")))
+      (if (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "is for pure Alien modules only"))
+        "[PASS] M3: mixed const-ptr-table + extern-c refused at compile time (is for pure Alien modules only)"
+        (error (cat "M3: mixed const-ptr-table + extern-c was not refused with the expected message: " (at r 1) (at r 2) (str (at r 0))))))))
+
+;; Absolute position just past a symbol name at `p`.
+(def- read-name-skip ((b str) (p i64) (e i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((r (read-uleb b p e))) (fx+ (cdr r) (car r))))
+
+;; Absolute position just past one `WASM_SYMBOL_TABLE` entry starting at `p` (`kind`/`fl` already read).
+(def- sym-skip ((b str) (p i64) (e i64) (kind i64) (fl i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((undef (fx= (fxand fl 16) 16)))
+    (cond
+      ((or (fx= kind 0) (fx= kind 2) (fx= kind 5))
+       (let* ((ir (read-uleb b p e))
+              (nx (if (or (not undef) (not (fx= (fxand fl 64) 0))) (read-name-skip b (cdr ir) e) (cdr ir))))
+         nx))
+      ((fx= kind 1)
+       (let ((nx (read-name-skip b p e)))
+         (if undef nx
+           (let* ((sr (read-uleb b nx e)) (orr (read-uleb b (cdr sr) e)) (zr (read-uleb b (cdr orr) e)))
+             (cdr zr)))))
+      ((fx= kind 3) (cdr (read-uleb b p e)))
+      (t (error "unsupported symbol kind")))))
+
+;; Scan `n` symbol entries from `p` for the first table symbol, returning its flags position.
+(def- table-flags-loop ((b str) (p i64) (e i64) (n i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (fx<= n 0) (error "no table symbol in WASM_SYMBOL_TABLE")
+    (let* ((kind (byte b p)) (fr (read-uleb b (fx+ p 1) e)) (fl (car fr)) (q (cdr fr)))
+      (if (fx= kind 5) (fx+ p 1)
+        (table-flags-loop b (sym-skip b q e kind fl) e (fx- n 1))))))
+
+;; Absolute position of the flags byte of the first kind-5 (table) symbol entry, or error.
+(def- find-table-sym-flags ((b str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((lk (find-linking b 8 (len b)))
+         (subs (link-subsecs b (link-subsecs-start b (at lk 0) (at lk 1)) (at lk 1) nil))
+         (symtab-sub (subs-find subs 8))
+         (cr (read-uleb b (at symtab-sub 1) (at symtab-sub 2))))
+    (table-flags-loop b (cdr cr) (at symtab-sub 2) (car cr))))
+
+;; Walk linking subsections from `p` to `e`, returning `(vec id id-pos size-pos payload-pos payload-end)` records.
+(def- link-subsecs-full ((b str) (p i64) (e i64) (acc list)) -> list (!io !fs !fs-ro !exec)
+  (if (fx>= p e) (reverse acc)
+    (let* ((id (byte b p)) (sr (read-uleb b (fx+ p 1) e)) (q (cdr sr)) (se (fx+ q (car sr))))
+      (link-subsecs-full b se e (cons (vec id p (fx+ p 1) q se) acc)))))
+
+;; First full subsection record in `subs` with id `id`, or error.
+(def- subs-find-full ((subs list) (id i64)) -> vec (!io !fs !fs-ro !exec)
+  (cond
+    ((null subs) (error "linking subsection not found"))
+    ((fx= (at (car subs) 0) id) (car subs))
+    (t (subs-find-full (cdr subs) id))))
+
+;; Forge a table symbol without `WASM_SYM_NO_STRIP`: drop the second flags byte (`90 01` -> `10`)
+;; and decrement the two enclosing sizes (linking section, symbol-table subsection), each a same-length
+;; low-byte patch (a 2-byte no-`NO_STRIP` value cannot exist: every 128..255 value keeps bit `0x80`, and
+;; anything wider is refused as TLS/absolute or unknown flags before the table check; the suite errors
+;; loudly on a 128-boundary size). Only the stripped bit differs semantically from the valid object.
+(def- nostrip-forge ((b str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((lk (find-custom-full b 8 (len b) "linking"))
+         (lsize-pos (fx+ (at lk 0) 1))
+         (lsize (car (read-uleb b lsize-pos (len b))))
+         (subs (link-subsecs-full b (link-subsecs-start b (at lk 1) (at lk 2)) (at lk 2) nil))
+         (st (subs-find-full subs 8))
+         (ssize-pos (at st 2))
+         (ssize (car (read-uleb b ssize-pos (len b))))
+         (fpos (find-table-sym-flags b)))
+    (if (not (and (fx= (byte b fpos) 144) (fx= (byte b (fx+ fpos 1)) 1)))
+      (error "L2: table symbol flags layout changed (expected ULEB 144)"))
+    (if (or (fx= (fxand lsize 127) 0) (fx= (fxand ssize 127) 0))
+      (error "L2: enclosing size on a 128 boundary (cannot forge same-length)"))
+    (let* ((b1 (patch-byte b lsize-pos (fx- (byte b lsize-pos) 1)))
+           (b2 (patch-byte b1 ssize-pos (fx- (byte b1 ssize-pos) 1))))
+      (cat (sub b2 0 fpos) (bytes-byte 16) (sub b2 (fx+ fpos 2) (len b2))))))
+
+;; `L2`: a table symbol without `WASM_SYM_NO_STRIP` must be refused under `--allow-const-ptr-table`.
+(def- nostrip-check ((dir str) (irv str) (b str)) -> str (!io !fs !fs-ro !exec)
+  (let ((fp (cat dir "/nostrip.o")))
+    (write-file fp (nostrip-forge b))
+    (expect-irv-fail irv fp (list "--allow-const-ptr-table" "--allow-static-mut")
+      "L2: table symbol without NO_STRIP" "WASM_SYM_NO_STRIP")))
+
+;; Verify a linked module under the const-ptr-table policy, or error with both streams.
+(def- run-irv-linked ((irv str) (obj str) (extra list)) -> str (!io !fs !fs-ro !exec)
+  (let ((v (sh/exec-cmd (append (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" obj
+                                 "--wasm-kind" "linked" "--allow-const-ptr-table" "--allow-static-mut") extra) "")))
+    (if (fx= (at v 0) 0) (at v 1) (error (cat "alien-ir-verify linked: " (at v 1) (at v 2))))))
+
+;; Expect a linked module to fail verification with exactly the given error substring.
+(def- expect-irv-fail-linked ((irv str) (fp str) (extra list) (what str) (sub str)) -> str (!io !fs !fs-ro !exec)
+  (let ((v (sh/exec-cmd (append (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" fp
+                                 "--wasm-kind" "linked") extra) "")))
+    (if (and (not (fx= (at v 0) 0)) (s/contains (cat (at v 1) (at v 2)) sub))
+      (cat "[PASS] " what " refused by alien-ir-verify (" sub ")")
+      (error (cat what " was not refused with the expected message: " (at v 1) (at v 2) (str (at v 0)))))))
+
+;; Absolute position of the offset byte of the single active Elem segment in a linked module.
+(def- linked-elem-off-pos ((b str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((es (find-elem-sec b 8 (len b)))
+         (nr (read-uleb b (at es 0) (at es 1)))
+         (fl-pos (cdr nr)))
+    (if (not (fx= (car nr) 1)) (error "linked module: expected exactly one Elem segment"))
+    (if (not (fx= (byte b fl-pos) 0)) (error "linked module: expected active Elem flags 0"))
+    (if (not (fx= (byte b (fx+ fl-pos 1)) 65)) (error "linked module: expected i32.const Elem offset"))
+    (if (not (fx= (byte b (fx+ fl-pos 2)) 1)) (error "linked module: expected Elem offset 1"))
+    (fx+ fl-pos 2)))
+
+;; Locate the Table section (id 4) including its header: `(vec sid-pos payload-pos payload-end)`.
+(def- find-table-full ((b str) (p i64) (n i64)) -> vec (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error "Table section not found")
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p0 (cdr sr)) (p1 (fx+ p0 (car sr))))
+      (if (fx= sid 4) (vec p p0 p1) (find-table-full b p1 n)))))
+
+;; Absolute position of the table-minimum byte of the single defined table in a linked module.
+(def- linked-table-min-pos ((b str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tf (find-table-full b 8 (len b)))
+         (p0 (at tf 1)) (p1 (at tf 2))
+         (cr (read-uleb b p0 p1))
+         (q (cdr cr)))
+    (if (not (fx= (car cr) 1)) (error "linked module: expected exactly one table"))
+    (if (not (fx= (byte b q) 112)) (error "linked module: expected funcref table"))
+    (fx+ q 2)))
+
+;; `M1`: whitespace-tolerant `--verify-ir` opt-in: a `(const-ptr-table ...)` form with a space or a
+;; newline after `(` must still get the automatic `--allow-const-ptr-table` flag (parsed heads, never
+;; raw-text substring search). Both spellings compile with `--verify-ir` alone.
+(def- cpt-ws-check ((dir str)) -> str (!io !fs !fs-ro !exec)
+  (let ((fp1 (cat dir "/ws-sp.als")) (op1 (cat dir "/ws-sp.o"))
+        (fp2 (cat dir "/ws-nl.als")) (op2 (cat dir "/ws-nl.o")))
+    (write-file fp1 (cat "(def f ((x i64)) -> i64 (return (+ x 1)))\n"
+                         "( const-ptr-table tab ((leaf-addr f)) :export)\n"
+                         "(def g ((x i64)) -> i64 (return (table-ref tab 0)))\n"))
+    (write-file fp2 (cat "(def f ((x i64)) -> i64 (return (+ x 1)))\n"
+                         "(\nconst-ptr-table tab ((leaf-addr f)) :export)\n"
+                         "(def g ((x i64)) -> i64 (return (table-ref tab 0)))\n"))
+    (let ((r1 (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-O1" "--allow-static-mut"
+                                  "--verify-ir" "--file" fp1 "--out-obj" op1) "")))
+      (if (not (fx= (at r1 0) 0)) (error (cat "M1 whitespace: '( const-ptr-table' refused with --verify-ir alone: " (at r1 1) (at r1 2)))))
+    (let ((r2 (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" "wasm32-none" "-O1" "--allow-static-mut"
+                                  "--verify-ir" "--file" fp2 "--out-obj" op2) "")))
+      (if (not (fx= (at r2 0) 0)) (error (cat "M1 whitespace: '(\\nconst-ptr-table' refused with --verify-ir alone: " (at r2 1) (at r2 2)))))
+    "[PASS] M1: '( const-ptr-table' and '(\\nconst-ptr-table' verify with --verify-ir alone"))
+
+;; `M1`/`M2` linked-module proofs: the valid linked table verifies under `--allow-const-ptr-table`
+;; alone (exactly the object policy), a forged Elem offset is refused, and mixing `--allow-extern-c`
+;; is refused with the pure-Alien-only diagnostic, plus four permanent linked forgeries: a second Elem
+;; segment, a table minimum too small, a missing Elem section, and a passive Elem segment. The object
+;; links alone with `--no-gc-sections` so the table and Elem survive without a C driver (whose
+;; `call_indirect` would need `--allow-extern-c`); a pure-module link with `--gc-sections` may drop an
+;; unreferenced table/Elem, so the stranded-table check keeps the explicit `--no-gc-sections` link.
+(def- linked-pt-check ((dir str) (irv str) (obj str) (ld str)) -> list (!io !fs !fs-ro !exec)
+  (let ((wasm (cat dir "/linked-pt.wasm")))
+    (let ((ll (sh/exec-cmd (list ld "--no-entry" "--no-gc-sections" obj "-o" wasm) "")))
+      (if (not (fx= (at ll 0) 0)) (error (cat "wasm-ld linked-pt: " (at ll 1) (at ll 2)))))
+    (let* ((ok (run-irv-linked irv wasm nil))
+           (lb (read-file wasm))
+           (fp (cat dir "/linked-pt-off0.wasm"))
+           (fb (patch-byte lb (linked-elem-off-pos lb) 0))
+           (ef (find-elem-full lb 8 (len lb)))
+           (ep (at ef 0)) (ep0 (at ef 1)) (ep1 (at ef 2))
+           (ecr (read-uleb lb ep0 ep1))
+           (seg-start (cdr ecr))
+           (seg (sub lb seg-start ep1))
+           (seglen (fx- ep1 seg-start))
+           (esz (fx- ep1 ep0))
+           (min-pos (linked-table-min-pos lb))
+           (orig-min (byte lb min-pos)))
+      (if (not (fx= (car ecr) 1)) (error "linked module: expected exactly one Elem segment for forges"))
+      (if (not (fx= esz (fx+ seglen 1))) (error "linked Elem size layout changed"))
+      (if (or (not (fx= (byte lb seg-start) 0)) (not (fx= (byte lb (fx+ seg-start 1)) 65))
+               (not (fx= (byte lb (fx+ seg-start 2)) 1)) (not (fx= (byte lb (fx+ seg-start 3)) 11)))
+        (error "linked Elem offset-expr layout changed (expected 0 65 1 11)"))
+      (if (not (and (fx> orig-min 1) (fx< orig-min 128))) (error "linked table minimum layout changed (expected single-byte min > 1)"))
+      (let* ((two-payload (cat (bytes-byte 2) seg seg))
+             (two-size (len two-payload))
+             (pass-rest (sub seg 4 (len seg)))
+             (pass-seg (cat (bytes-byte 1) (bytes-byte 0) pass-rest))
+             (pass-payload (cat (bytes-byte 1) pass-seg))
+             (pass-size (len pass-payload))
+             (fp-two (cat dir "/linked-pt-twoelem.wasm"))
+             (fp-min (cat dir "/linked-pt-tabmin1.wasm"))
+             (fp-noelem (cat dir "/linked-pt-noelem.wasm"))
+             (fp-pass (cat dir "/linked-pt-passive.wasm")))
+        (if (or (not (fx= (fx- ep0 (fx+ ep 1)) 1)) (fx>= esz 128) (fx>= two-size 128) (fx>= pass-size 128))
+          (error "linked Elem section size needs multi-byte ULEB (forge needs update)"))
+        (write-file fp fb)
+        (write-file fp-two (cat (sub lb 0 ep) (bytes-byte 9) (bytes-byte two-size) two-payload (sub lb ep1 (len lb))))
+        (write-file fp-min (patch-byte lb min-pos 1))
+        (write-file fp-noelem (cat (sub lb 0 ep) (sub lb ep1 (len lb))))
+        (write-file fp-pass (cat (sub lb 0 ep) (bytes-byte 9) (bytes-byte pass-size) pass-payload (sub lb ep1 (len lb))))
+        (list (cat "[PASS] M2: pure-Alien linked const-ptr-table verifies under --allow-const-ptr-table (" ok ")")
+          (expect-irv-fail-linked irv fp (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M1: linked const-ptr-table with Elem offset 0" "element segment offset 0 must be 1")
+          (expect-irv-fail-linked irv wasm (list "--allow-const-ptr-table" "--allow-extern-c" "none" "--allow-static-mut")
+            "M2: linked mixed const-ptr-table + extern-c" "is for pure Alien modules only")
+          (expect-irv-fail-linked irv fp-two (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M2: linked second Elem segment" "second element segment (segment count 2)")
+          (expect-irv-fail-linked irv fp-min (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M2: linked table minimum too small" "is below 1 + element item count")
+          (expect-irv-fail-linked irv fp-noelem (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M2: linked missing Elem section" "without any element segment is not a verifiable const pointer-table")
+          (expect-irv-fail-linked irv fp-pass (list "--allow-const-ptr-table" "--allow-static-mut")
+            "M2: linked passive Elem segment" "passive or declarative element segment"))))))
+
+;; Locate one custom section by name: `(vec header-pos payload-pos payload-end)`.
+(def- find-custom-full ((b str) (p i64) (n i64) (nm str)) -> vec (!io !fs !fs-ro !exec)
+  (if (fx>= p n) (error (cat "custom section " nm " not found"))
+    (let* ((sid (byte b p)) (sr (read-uleb b (fx+ p 1) n)) (p0 (cdr sr)) (p1 (fx+ p0 (car sr))))
+      (if (fx= sid 0)
+        (let* ((nr (read-uleb b p0 n)) (nlen (car nr)))
+          (if (equal (sub b (cdr nr) (fx+ (cdr nr) nlen)) nm) (vec p p0 p1) (find-custom-full b p1 n nm)))
+        (find-custom-full b p1 n nm)))))
+
+;; `M2` forged-object proofs on the valid main object, each differing from it in a single property:
+;; missing `reloc.DATA`, missing the Elem section, a second active Elem segment at offset -1,
+;; a passive Elem segment beside the active one, `ref.null` items past the table minimum, and a table
+;; import with neither Elem nor `reloc.DATA`. Each must be rejected with its exact verifier message.
+(def- forge-m2 ((dir str) (irv str) (b str)) -> list (!io !fs !fs-ro !exec)
+  (let* ((rp (find-str-pos b "reloc.DATA" 0))
+         (fa (patch-byte b rp 88))
+         (ef (find-elem-full b 8 (len b)))
+         (p (at ef 0)) (p0 (at ef 1)) (p1 (at ef 2))
+         (seg (sub b (fx+ p0 1) p1))
+         (fidx (byte b (fx+ (fx+ p0 1) 4)))
+         (seg-neg (patch-byte seg 2 127))
+         (seg-pass (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 1) (bytes-byte fidx)))
+         (seg-null (cat (bytes-byte 4) (bytes-byte 65) (bytes-byte 1) (bytes-byte 11) (bytes-byte 4)
+                        (bytes-byte 210) (bytes-byte fidx) (bytes-byte 11)
+                        (bytes-byte 208) (bytes-byte 112) (bytes-byte 11)
+                        (bytes-byte 208) (bytes-byte 112) (bytes-byte 11)
+                        (bytes-byte 208) (bytes-byte 112) (bytes-byte 11)))
+         (seglen (fx- p1 (fx+ p0 1)))
+         (nsize (fx+ 1 (fx+ seglen seglen)))
+         (fb-raw (cat (sub b 0 p) (sub b p1 (len b))))
+         ;; Excising the Elem section renumbers later sections: patch the `reloc.CODE` target id (10 -> 9)
+         ;; so the forge differs from the valid object in only the missing Elem segment.
+         (rc (find-custom-full fb-raw 8 (len fb-raw) "reloc.CODE"))
+         (rd (find-custom-full fb-raw 8 (len fb-raw) "reloc.DATA"))
+         (fb (patch-byte (patch-byte fb-raw (fx+ (at rc 1) 11) 4) (fx+ (at rd 1) 11) 5))
+         (fc (cat (sub b 0 p) (bytes-byte 9) (bytes-byte nsize) (bytes-byte 2) seg seg-neg (sub b p1 (len b))))
+         (fc-pass (cat (sub b 0 p) (bytes-byte 9) (bytes-byte (fx+ (fx+ seglen 1) 4)) (bytes-byte 2) seg seg-pass (sub b p1 (len b))))
+         (fc-null (cat (sub b 0 p) (bytes-byte 9) (bytes-byte (fx+ 1 (len seg-null))) (bytes-byte 1) seg-null (sub b p1 (len b))))
+         (rf (find-custom-full fb 8 (len fb) "reloc.DATA"))
+         (fd (cat (sub fb 0 (at rf 0)) (sub fb (at rf 2) (len fb))))
+         (pa (cat dir "/m2-noreloc.o")) (pb (cat dir "/m2-noelem.o")) (pc (cat dir "/m2-twoelem-neg.o"))
+         (pd (cat dir "/m2-passive.o")) (pe (cat dir "/m2-refnull.o")) (pf (cat dir "/m2-baretable.o")))
+    (write-file pa fa)
+    (write-file pb fb)
+    (write-file pc fc)
+    (write-file pd fc-pass)
+    (write-file pe fc-null)
+    (write-file pf fd)
+    (list (expect-irv-fail irv pa (list "--allow-const-ptr-table" "--allow-static-mut") "M2: missing reloc.DATA"
+            "missing reloc.DATA for const pointer-table element entries")
+          (expect-irv-fail irv pb (list "--allow-const-ptr-table" "--allow-static-mut") "M2: missing Elem section"
+            "missing Elem section for const pointer-table reloc.DATA table-index entries")
+          (expect-irv-fail irv pc (list "--allow-const-ptr-table" "--allow-static-mut") "M2: second Elem segment at offset -1"
+            "second element segment (segment count 2)")
+          (expect-irv-fail irv pd (list "--allow-const-ptr-table" "--allow-static-mut") "M2: passive Elem segment beside the active one"
+            "passive or declarative element segment")
+          (expect-irv-fail irv pe (list "--allow-const-ptr-table" "--allow-static-mut") "M2: ref.null items past the table minimum"
+            "is below 1 + element item count")
+          (expect-irv-fail irv pf (list "--allow-const-ptr-table" "--allow-static-mut") "M2: table import without Elem or reloc.DATA"
+            "without any element segment or reloc.DATA"))))
+
+;; Run the whole suite over one temporary directory at every profile.
+(def- suite ((dir str) (clang any) (ld any) (node any) (irv str)) -> i64 (!io !fs !fs-ro !exec)
+  (write-file (cat dir "/full.als") (fixture))
+  (write-file (cat dir "/drive.c") (harness))
+  (write-file (cat dir "/check.cjs")
+    (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+         "const mem = new WebAssembly.Memory({initial:1});\n"
+         "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {env:{__linear_memory:mem}}).exports;\n"
+         "const eq = (name, args, want) => assert.equal(e[name](...args), want, name);\n"
+         "eq('c_drive', [0], 17n);\n"
+         "eq('c_drive', [1], 21n);\n"
+         "eq('c_probe', [2], 0n);\n"
+         "eq('c_probe', [4], 42n);\n"
+         "assert.notEqual(e.c_probe(3), 0n, 'const-addr must name the BIAS storage');\n"
+         "assert.notEqual(e.c_probe(5), 0n, 'static-addr must name the counter storage');\n"
+         "assert.equal(e.c_probe(6), e.c_probe(5)+4n, 'static-addr offset');\n"
+         "assert.equal(e.get(4n), 42n, 'get');\n"
+         "process.stdout.write('[PASS] call_indirect dispatch');\n"))
+  (write-file (cat dir "/dup.als") (fixture-dup))
+  (write-file (cat dir "/dupdrive.c") (harness-dup))
+  (write-file (cat dir "/dupcheck.cjs")
+    (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+         "const mem = new WebAssembly.Memory({initial:1});\n"
+         "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {env:{__linear_memory:mem}}).exports;\n"
+         "assert.equal(e.c_drive1(0), 17n, 'tab1[0] = f');\n"
+         "assert.equal(e.c_drive1(1), 21n, 'tab1[1] = g');\n"
+         "assert.equal(e.c_drive1(2), 17n, 'tab1[2] = f (duplicate slot)');\n"
+         "assert.equal(e.c_drive2(0), 21n, 'tab2[0] = g');\n"
+         "assert.equal(e.c_drive2(1), 17n, 'tab2[1] = f');\n"
+         "assert.equal(e.c_probe1(0), e.c_probe1(2), 'duplicate slots share the canonical table index');\n"
+         "assert.notEqual(e.c_probe1(0), e.c_probe1(1), 'distinct leaves have distinct indices');\n"
+         "process.stdout.write('[PASS] H1 duplicate-leaf dispatch + canonical indices');\n"))
+  (write-file (cat dir "/h2.als") (fixture-h2))
+  (write-file (cat dir "/h2drive.c") (harness-h2))
+  (write-file (cat dir "/h2check.cjs")
+    (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+         "const mem = new WebAssembly.Memory({initial:1});\n"
+         "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {env:{__linear_memory:mem}}).exports;\n"
+         "assert.equal(e.c_drive(0, 7n), 8n, 'private wrapper dispatch');\n"
+         "assert.equal(e.c_drive(1, 7n), 8n, 'table leaf dispatch');\n"
+         "const sp0 = e.__stack_pointer.value;\n"
+         "assert.throws(() => e.c_drive(0, 999n), WebAssembly.RuntimeError, 'trap in private wrapper');\n"
+         "assert.equal(e.__stack_pointer.value, sp0, 'stack pointer preserved after trap in private wrapper');\n"
+         "assert.equal(e.c_drive(0, 7n), 8n, 'private wrapper after trap');\n"
+         "process.stdout.write('[PASS] H2 private wrapper dispatch + trap recovery preserves __stack_pointer');\n"))
+  (write-file (cat dir "/h2n.als") (fixture-h2n))
+  (write-file (cat dir "/h2ndrive.c") (harness-h2n))
+  (write-file (cat dir "/h2ncheck.cjs")
+    (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+         "const mk=()=>new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),{}).exports;\n"
+         "const T={'table, private leaf':(e,x)=>e.via(0,x),'table, public leaf':(e,x)=>e.via(1,x),'direct call, public leaf':(e,x)=>e.direct(x)};\n"
+         "for(const n in T){const e=mk();const s=e.__stack_pointer.value;let k=0;for(let i=0;i<20;i++)try{T[n](e,5000n)}catch(z){k++}\n"
+         "let ok;try{ok=T[n](e,0n)}catch(z){ok='TRAP '+z.message}\n"
+         "assert.equal(k,20,n+' traps');assert.equal(e.__stack_pointer.value,s,n+' stack pointer preserved');assert.equal(e.nz(),0,n+' guard bytes overwritten');assert.equal(ok,14n,n+' valid call')}\n"
+         "process.stdout.write('[PASS] H2 nested-trap: via priv_f/pub_f table slots + direct, 20 caught traps, sp and guard exact');\n"))
+  (write-file (cat dir "/ctbl.c") (fixture-cl-ctbl))
+  (write-file (cat dir "/vt.cpp") (fixture-cl-vt))
+  (write-file (cat dir "/h2nlinkeddrive.c") (harness-h2n-linked))
+  (write-file (cat dir "/h1.als") (fixture-h1))
+  (write-file (cat dir "/h1drive.c") (harness-h1))
+  (write-file (cat dir "/h1check.cjs")
+    (cat "const assert = require('node:assert/strict'), fs = require('node:fs');\n"
+         "const mem = new WebAssembly.Memory({initial:1});\n"
+         "const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {env:{__linear_memory:mem}}).exports;\n"
+         "assert.equal(e.c_drive(0, 7n), 8n, 'drive through public wrapper');\n"
+         "const sp0 = e.__stack_pointer.value;\n"
+         "assert.throws(() => e.c_drive(0, 999n), WebAssembly.RuntimeError, 'trap');\n"
+         "assert.equal(e.__stack_pointer.value, sp0, 'stack pointer preserved after trap');\n"
+         "assert.equal(e.c_drive(0, 7n), 8n, 'drive after trap');\n"
+         "process.stdout.write('[PASS] H1 wrapper dispatch + trap recovery preserves __stack_pointer');\n"))
+  (let* ((o1 (build-case dir "-O1" irv))
+         (o2 (build-case dir "-O2" irv))
+         (os (build-case dir "-Os" irv)))
+    (print (check-object (read-file o1) nil))
+    (print (check-object (read-file o2) nil))
+    (print (check-object (read-file os) nil))
+    (print (m1-rt-evil-check dir irv))
+    (print (m1-nocpt-check dir irv o1))
+    (print (mixed-compile-check dir))
+    (print (cpt-ws-check dir))
+    (let ((b (read-file o1)))
+      (print (forge-check dir irv b "bad-type" nil))
+      (print (forge-check dir irv b "wrong-kind" nil))
+      (print (forge-check dir irv b "oob" nil))
+      (print (forge-check dir irv b "unaligned" nil))
+      (print (forge-check dir irv b "high-word" nil))
+      (print (forge-check dir irv b "addend-past" nil))
+      (print (addend-size-check dir irv b))
+      (print (forge-check dir irv b "elem-mismatch" nil))
+      (print (forge-check dir irv b "writable" nil))
+      (print (nostrip-check dir irv b))
+      (let ((m2 (forge-m2 dir irv b)))
+        (print (at m2 0))
+        (print (at m2 1))
+        (print (at m2 2))
+        (print (at m2 3))
+        (print (at m2 4))
+        (print (at m2 5)))
+      (let ((m4 (forge-m4 dir irv b)))
+        (print (at m4 0))
+        (print (at m4 1))
+        (print (at m4 2))
+        (print (at m4 3))
+        (print (at m4 4))))
+    (let ((dup (build-dup dir irv)) (h2 (build-h2 dir irv)))
+      (print (check-dup-object (read-file dup)))
+      (print (dup-forge-check dir irv (read-file dup))))
+    (build-h1 dir irv)
+    (let ((h2n-o (build-h2n dir "-O1" irv)))
+      (print (h1-forge-table-check dir irv (read-file h2n-o)))
+      (if (and clang (not (equal ld "")))
+        (progn
+          (print (h2n-linked-check dir irv h2n-o clang ld))
+          (print (if (and (not (equal (sh/which "clang++") "")) (not (equal (sh/which "python3") "")))
+                   (clang-invar-check dir irv clang (sh/which "clang++") (sh/which "python3"))
+                   "[SKIP] clang++/python3 required for the C++ vtable monotonicity check")))
+        (print (cat "[SKIP] M5a/M5b clang-object and linked checks: clang/wasm-ld required"))))
+    (if (not (equal clang ""))
+      (print (h1-c-callback-check dir irv clang))
+      (print "[SKIP] H1 C-callback regression: clang required"))
+    (if (and clang (not (equal ld "")))
+        (progn
+          (print (link-and-run dir "-O1" o1 clang ld node))
+          (print (link-and-run dir "-O2" o2 clang ld node))
+          (print (link-and-run dir "-Os" os clang ld node))
+          (print (h1-link-run dir (cat dir "/h1.o") clang ld node))
+          (print (dup-link-run dir (cat dir "/dup.o") clang ld node))
+          (print (h2-link-run dir (cat dir "/h2.o") clang ld node))
+          (print (h2n-link-run dir "-O1" (build-h2n dir "-O1" irv) clang ld node))
+          (print (h2n-link-run dir "-O2" (build-h2n dir "-O2" irv) clang ld node))
+          (print (h2n-link-run dir "-Os" (build-h2n dir "-Os" irv) clang ld node))
+          (let ((lk (linked-pt-check dir irv o1 ld)))
+            (print (at lk 0))
+            (print (at lk 1))
+            (print (at lk 2))
+            (print (at lk 3))
+            (print (at lk 4))
+            (print (at lk 5))
+            (print (at lk 6))))
+        (print (cat "[SKIP] wasm32 const-ptr-table link checks: wasm-ld required"))))
+  0)
+
+;; Homebrew keeps LLD in kegs that are not on the default PATH.
+(def- ld-dirs () -> (list str) (!io !fs !fs-ro !exec)
+  '("/opt/homebrew/opt/lld/bin" "/usr/local/opt/lld/bin" "/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin"))
+
+;; Run under the regular multi-target runner. Object-level checks always run; linking needs the toolchain.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((node (sh/which "node")) (clang (sh/which "clang")) (env (sh/getenv "WASM_LD"))
+         (ld (if (and (stringp env) (> (len env) 0) (sh/safe-exe-p env)) env (or (sh/which "wasm-ld") (find-in-safe-dirs "wasm-ld" (ld-dirs))))))
+    (if (and node clang (not (equal ld "")))
+      (sh/with-temp-dir "wasm32-const-ptr-table" (lambda ((dir str)) (suite dir clang ld node "./build/alien-ir-verify")))
+      (sh/with-temp-dir "wasm32-const-ptr-table" (lambda ((dir str)) (suite dir "" "" node "./build/alien-ir-verify"))))))

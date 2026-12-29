@@ -104,9 +104,10 @@
         (xa-fs-wasm-lget-pub ta)
         (xa-obj-wasm-op 167)))))
 
-;; Rewrite leaf descriptor `lf` to a private internal body symbol (`__xa_priv_<emit>`) for `sp-unwind` wrapper dispatch.
-(def- xa-be-wasm-p3-priv-leaf (lf)
-  (list (nth 0 lf) (cat "__xa_priv_" (nth 1 lf)) (nth 2 lf) (nth 3 lf) (nth 4 lf) t (nth 6 lf)))
+;; Copy leaf descriptor `lf` with a replacement emitted symbol (the private body `__xa_priv_<emit>` or the
+;; `sp-unwind` entry wrapper's local `__xa_wrap_<raw>`), preserving its ABI descriptor.
+(def- xa-be-wasm-p3-renamed-leaf (lf emit)
+  (list (nth 0 lf) emit (nth 2 lf) (nth 3 lf) (nth 4 lf) t (nth 6 lf)))
 
 ;; Push `local.get 0 .. local.get (np-1)` onto reversed byte/token accumulator `acc`.
 (def- xa-be-wasm-p3-push-params (k np acc)
@@ -114,9 +115,8 @@
     acc
     (xa-be-wasm-p3-push-params (fx+ k 1) np (xa-obj-wasm-uleb k (cons 32 acc)))))
 
-;; Build one exported Wasm32 `sp-unwind` wrapper body for private leaf index `idx` with `np` Wasm params:
-;; saves previous `__xa_sp_root` into local `np`, unconditionally sets `__xa_sp_root = __stack_pointer`,
-;; calls private body `idx`, and unconditionally restores `__xa_sp_root = old_root` on normal return.
+;; Wrapper body for private leaf `idx` (with `np` Wasm params): save old root, set root = stack pointer,
+;; call the body, restore the old root on normal return.
 (def- xa-be-wasm-p3-mk-wrap-body (idx np)
   (let ((toks-rev
           (->> nil
@@ -130,24 +130,24 @@
             (xa-obj-wasm-op 36) (cons '(r-sp-root)))))
     (list (list 127) (reverse toks-rev) nil)))
 
-;; Wrap exported leaves in an `sp-unwind` module so internal calls target private bodies (`0..n0-1`) while
-;; every exported entry unconditionally saves/sets/restores `__xa_sp_root` (preventing stale root corruption
-;; after engine traps or re-entrant C->JS->Wasm calls). Returns `(cons all-leaves all-bodies)`.
-(def- xa-be-wasm-p3-wrap-loop (ls idx allow-fp priv-rev wrap-l-rev wrap-b-rev)
+
+
+;; Wrap exported (and `wset` private) leaves so calls target private bodies and every entry restores `__xa_sp_root`.
+(def- xa-be-wasm-p3-wrap-loop (ls idx allow-fp wset priv-rev wrap-l-rev wrap-b-rev)
   (if (null ls)
     (cons (xa-append-fast (reverse priv-rev) (reverse wrap-l-rev)) (reverse wrap-b-rev))
     (let ((lf (car ls)))
-      (if (nth 5 lf)
-        (xa-be-wasm-p3-wrap-loop (cdr ls) (fx+ idx 1) allow-fp (cons lf priv-rev) wrap-l-rev wrap-b-rev)
-        (let ((np (xa-list-len (xa-fs-wasm-abi-vts-pub (nth 2 lf) allow-fp nil))))
-          (xa-be-wasm-p3-wrap-loop (cdr ls) (fx+ idx 1) allow-fp
-            (cons (xa-be-wasm-p3-priv-leaf lf) priv-rev)
-            (cons lf wrap-l-rev)
+      (if (and (nth 5 lf) (not (has wset (nth 0 lf))))
+        (xa-be-wasm-p3-wrap-loop (cdr ls) (fx+ idx 1) allow-fp wset (cons lf priv-rev) wrap-l-rev wrap-b-rev)
+        (let ((np (xa-list-len (xa-fs-wasm-abi-vts-pub (nth 2 lf) allow-fp nil)))
+              (wl (if (nth 5 lf) (xa-be-wasm-p3-renamed-leaf lf (cat "__xa_wrap_" (nth 0 lf))) lf)))
+          (xa-be-wasm-p3-wrap-loop (cdr ls) (fx+ idx 1) allow-fp wset
+            (cons (xa-be-wasm-p3-renamed-leaf lf (cat "__xa_priv_" (nth 1 lf))) priv-rev)
+            (cons wl wrap-l-rev)
             (cons (xa-be-wasm-p3-mk-wrap-body idx np) wrap-b-rev)))))))
 
-(def xa-be-wasm-p3-wrap-exports (leaves bodies allow-fp)
-  (let ((r (xa-be-wasm-p3-wrap-loop leaves 0 allow-fp nil nil nil)))
-    (cons (car r) (xa-append-fast bodies (cdr r)))))
+(def xa-be-wasm-p3-wrap-exports (leaves bodies allow-fp wset)
+  (let ((r (xa-be-wasm-p3-wrap-loop leaves 0 allow-fp (if (mapp wset) wset (map)) nil nil nil))) (cons (car r) (xa-append-fast bodies (cdr r)))))
 
 ;; Emit Wasm32 void, single- or multi-value `ret` with `commit-sp` stack restoration (`targs` = 0 to 2 operands of valtypes `rvts`).
 (def xa-be-wasm-p3-emit-ret (targs rvts fx acc)

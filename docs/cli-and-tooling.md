@@ -2305,7 +2305,7 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
     or `extern-leaf` is active; regular freestanding objects without it pay +0 bytes and +0 companion symbols;
     definers built without it produce an undefined `xa_leafsig_*` error; pass `-Wl,-z,defs` when linking ELF
     `-shared` DSOs).
-  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-syscall] [--allow-static-mut] [--allow-tls] [--tls-model local-exec] [--android-api N] [--tsan-atomics] [--obj-file <staged.o>] [--allow-extern-leaf <sym:ngpr:gpr|fp:nfp,...>] [--allow-extern-c [--extern-c-scalar <c_sym>]... [--extern-c-fp <sym>]... [--extern-c-fp-args <sym[@k]=mask[:nstack[:nreg]][:i|:n][:v]|@fn=m:r:nstack>]...]` over the staged MIR dump on native targets (`--extern-c-scalar` for `void`/`i64`/`u64`/`i32`/`u32` `extern-c` returns, `--extern-c-fp` for `f32`/`f64` `extern-c`/`extern-leaf` returns, and `--extern-c-fp-args` for order-independent 8-bit FP arg register masks, `:i`/`:n` return-kind tags, FP return bits, and exact outgoing stack-argument word counts derived from the source snapshot); on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--allow-static-mut] [--allow-wasm-grow] [--allow-wasm-atomics] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication; with `--out-obj` on native targets the staged object is checked against the verified MIR before it is published.
+  - **`--ir-verify-bin <path>`:** Override path to `alien-ir-verify` invoked by `--verify-ir` (`--target <target> --strict-unpriv [--allow-priv-isa] [--allow-fp-simd] [--allow-crc32] [--allow-syscall] [--allow-static-mut] [--allow-tls] [--tls-model local-exec] [--android-api N] [--tsan-atomics] [--obj-file <staged.o>] [--allow-extern-leaf <sym:ngpr:gpr|fp:nfp,...>] [--allow-extern-c [--extern-c-scalar <c_sym>]... [--extern-c-fp <sym>]... [--extern-c-fp-args <sym[@k]=mask[:nstack[:nreg]][:i|:n][:v]|@fn=m:r:nstack>]...]` over the staged MIR dump on native targets (`--extern-c-scalar` for `void`/`i64`/`u64`/`i32`/`u32` `extern-c` returns, `--extern-c-fp` for `f32`/`f64` `extern-c`/`extern-leaf` returns, and `--extern-c-fp-args` for order-independent 8-bit FP arg register masks, `:i`/`:n` return-kind tags, FP return bits, and exact outgoing stack-argument word counts derived from the source snapshot); on `wasm32-none`, `--target wasm32-none --strict-unpriv --verify-wasm-fs <staged.o> --wasm-kind obj [--allow-fp-simd] [--allow-static-mut] [--allow-wasm-grow] [--allow-wasm-atomics] [--allow-const-ptr-table] [--wasm-trap-import <sym>]` over the staged object, see [Freestanding Wasm32 verification](#freestanding-wasm32-verification)) prior to atomic output publication; with `--out-obj` on native targets the staged object is checked against the verified MIR before it is published.
 - **Direct Lean 4 extraction passthrough (`build/alien --lean --alien-s`):**
   - Accepts `--out <path>` only (rejecting `--lean-out`, `--render-out`, `--opt`, `--no-typecheck`, `--strict-types`, and hosted `--target` triples). Passing `--target x86-64-none` or `--target aarch64-none` automatically forwards `--isa-oracle x86-64` or `--isa-oracle aarch64` (rejecting conflicting pairs).
   - **`--source <file[:d1,d2,...]>`:** Repeatable multi-source input (mutually exclusive with `--file` and `--quoted-def`).
@@ -3128,7 +3128,11 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   subject to the memory limits above,
   a single mutable `i32` `env.__stack_pointer` in relocatable objects only, since a linked module must
   define its own global-0 stack pointer and importing it is rejected, and one
-  `env.__indirect_function_table` `funcref` only under `--allow-extern-c`) are separate from foreign
+  `env.__indirect_function_table` `funcref` only under `--allow-extern-c` or the narrow
+  `--allow-const-ptr-table` opt-in, which admits exactly the compiler-emitted const-ptr-table machinery:
+  the table import, one active Element segment at offset 1 over dedicated 8-byte `.rodata.ptrs.*` slots
+  whose `reloc.DATA` entries are `R_WASM_TABLE_INDEX_I32` (`leaf-addr`) or `R_WASM_MEMORY_ADDR_I32`
+  (`static-addr`/`const-addr`), and a table minimum covering every item) are separate from foreign
   function imports, which must match `--allow-extern-c <[mod.]sym:params->results,...>` by module, name,
   kind, and full signature, compared structurally (e.g. `puts:i32->i32,f:()->()`; scalar `i32|i64|f32|f64`
   only, no whitespace, balanced optional parentheses per side; `none` grants the capability with an empty
@@ -3143,8 +3147,13 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   need `--allow-extern-c`; `table.set`, `table.grow`, `table.fill`, `table.copy`, `table.init`, and
   `elem.drop` are always rejected, as are exported tables, `start` functions, `WASM_INIT_FUNCS`,
   64-bit memories, a second memory or table, and exception handling. Element segments require
-  `--allow-extern-c`. A table section additionally needs a linked module and `--allow-extern-c` (objects
-  import `env.__indirect_function_table`). `memory.init` and `data.drop` are rejected in relocatable
+  `--allow-extern-c` or `--allow-const-ptr-table`; the latter still refuses `call_indirect`,
+  `return_call_indirect`, `table.get`, and `ref.*`, plus any passive/declarative or second Element segment,
+  an offset other than 1, a table minimum below 1 plus the total item count (`ref.null` included), or a
+  table import with no Element/`reloc.DATA` entries. A table section additionally needs a linked module
+  and `--allow-extern-c` or `--allow-const-ptr-table` (objects import `env.__indirect_function_table`; a pure-Alien
+  linked table keeps the single active Elem at offset 1, linked with `--no-gc-sections` so the table survives
+  without a C driver). `memory.init` and `data.drop` are rejected in relocatable
   objects, since `wasm-ld` cannot relocate their data segment indices, and allowed only in linked modules,
   where the indices are final and checked against DataCount. `memory.grow` needs `--allow-wasm-grow`,
   FP/SIMD opcodes and valtypes, `i32.popcnt`, and `i64.popcnt` need `--allow-fp-simd`, relaxed SIMD also
