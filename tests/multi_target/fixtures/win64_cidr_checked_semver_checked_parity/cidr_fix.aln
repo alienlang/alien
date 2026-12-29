@@ -1,0 +1,326 @@
+;;; CIDR validator and canonical emitter parity probe.
+;;; Covers cidr_checked validation, limits, and RFC 5952 emission.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import cidr_checked :as cc)
+(import str :as s)
+
+;; Bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Hex of raw bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; FNV-1a 32-bit step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of raw string bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; True iff all bytes in `v[i..end)` equal `val`.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) end val))))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Copy `n` bytes from `src` to `dst`.
+(def- copy-u8 ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (copy-u8 (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Build buffer with 0x5a sentinels around `txt`.
+(def- wrapped ((txt str) (pre i64) (suf i64)) -> !u8-vec
+  (let* ((d (u8 txt))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (u8-vec-make (fx+ (fx+ pre n) suf) 90)))
+    (copy-u8 v pre d 0 0 n)))
+
+;; Validate `txt` with dirty meta, printing all 12 slots plus input digest.
+(def- cidr-case ((txt str) (flags i64)) -> str
+  (let* ((v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 12 777))
+         ((m2 !i64-vec) (cc/cidr-validate-into v 0 (u8-vec-len v) flags m)))
+    (cat (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (i64-vec-ref m2 10)) ":" (str (i64-vec-ref m2 11)) ":" (str (fnv-str txt)))))
+
+;; Validate `txt` wrapped at nonzero start, printing all 12 slots plus digest.
+(def- cidr-case-sp ((txt str) (flags i64) (pre i64)) -> str
+  (let* ((v (wrapped txt pre 4))
+         (n (len txt))
+         ((m !i64-vec) (i64-vec-make 12 777))
+         ((m2 !i64-vec) (cc/cidr-validate-into v pre (fx+ pre n) flags m)))
+    (cat (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (i64-vec-ref m2 10)) ":" (str (i64-vec-ref m2 11)) ":" (str (fnv-str txt)))))
+
+;; Validate bare IP `txt` with dirty meta, printing all 12 slots plus digest.
+(def- ip-case ((txt str) (flags i64)) -> str
+  (let* ((v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 12 777))
+         ((m2 !i64-vec) (cc/ip-validate-into v 0 (u8-vec-len v) flags m)))
+    (cat (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (i64-vec-ref m2 10)) ":" (str (i64-vec-ref m2 11)) ":" (str (fnv-str txt)))))
+
+;; Validate bare IP `txt` wrapped at nonzero start, printing slots plus digest.
+(def- ip-case-sp ((txt str) (flags i64) (pre i64)) -> str
+  (let* ((v (wrapped txt pre 4))
+         (n (len txt))
+         ((m !i64-vec) (i64-vec-make 12 777))
+         ((m2 !i64-vec) (cc/ip-validate-into v pre (fx+ pre n) flags m)))
+    (cat (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (i64-vec-ref m2 10)) ":" (str (i64-vec-ref m2 11)) ":" (str (fnv-str txt)))))
+
+;; Validate with explicit start and end (bounds probes), printing slots plus digest.
+(def- cidr-bounds ((txt str) (st i64) (en i64) (flags i64)) -> str
+  (let* ((v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 12 777))
+         ((m2 !i64-vec) (cc/cidr-validate-into v st en flags m)))
+    (cat (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (i64-vec-ref m2 10)) ":" (str (i64-vec-ref m2 11)) ":" (str (fnv-str txt)))))
+
+;; Emit canonical form at `wp` with dirty guards, returning size, hex, digest, guard.
+(def- emit-canon-wp ((txt str) (flags i64) (wp i64) (extra i64)) -> str
+  (let* ((srcd (u8 txt))
+         (n (u8-vec-len srcd))
+         ((src !u8-vec) (wrapped txt 3 4))
+         (sp 3)
+         (ep (fx+ 3 n))
+         (sz (cc/cidr-canonical-wire-size src sp ep flags)))
+    (cond
+      ((fx< sz 0)
+       (let* (((dst !u8-vec) (u8-vec-make (fx+ wp 16) 90))
+              ((d2 !u8-vec) (cc/cidr-emit-canonical-into dst wp src sp ep flags))
+              (unt (all-u8-eq? d2 0 (fx+ wp 16) 90)))
+         (cat (str sz) ":" (if unt "untouched" "touched"))))
+      ((fx< extra 0)
+       (let* (((dst !u8-vec) (u8-vec-make (fx+ (fx+ wp sz) extra) 90))
+              ((d2 !u8-vec) (cc/cidr-emit-canonical-into dst wp src sp ep flags))
+              (tot (fx+ (fx+ wp sz) extra))
+              (unt (all-u8-eq? d2 0 tot 90)))
+         (cat (str sz) ":" (if unt "untouched" "touched"))))
+      (t
+       (let* ((cap (fx+ sz extra))
+              (tot (fx+ wp cap))
+              ((dst !u8-vec) (u8-vec-make tot 90))
+              ((d2 !u8-vec) (cc/cidr-emit-canonical-into dst wp src sp ep flags))
+              (pre-ok (all-u8-eq? d2 0 wp 90))
+              (post-ok (all-u8-eq? d2 (fx+ wp sz) tot 90))
+              (guard-ok (and pre-ok post-ok))
+              (body (bytes-from-tvec d2 wp sz)))
+         (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if guard-ok "guard-ok" "guard-bad")))))))
+
+;; Emit network form at `wp` with dirty guards, returning size, hex, digest, guard.
+(def- emit-net-wp ((txt str) (flags i64) (wp i64) (extra i64)) -> str
+  (let* ((srcd (u8 txt))
+         (n (u8-vec-len srcd))
+         ((src !u8-vec) (wrapped txt 3 4))
+         (sp 3)
+         (ep (fx+ 3 n))
+         (sz (cc/cidr-network-wire-size src sp ep flags)))
+    (cond
+      ((fx< sz 0)
+       (let* (((dst !u8-vec) (u8-vec-make (fx+ wp 16) 90))
+              ((d2 !u8-vec) (cc/cidr-emit-network-into dst wp src sp ep flags))
+              (unt (all-u8-eq? d2 0 (fx+ wp 16) 90)))
+         (cat (str sz) ":" (if unt "untouched" "touched"))))
+      ((fx< extra 0)
+       (let* (((dst !u8-vec) (u8-vec-make (fx+ (fx+ wp sz) extra) 90))
+              ((d2 !u8-vec) (cc/cidr-emit-network-into dst wp src sp ep flags))
+              (tot (fx+ (fx+ wp sz) extra))
+              (unt (all-u8-eq? d2 0 tot 90)))
+         (cat (str sz) ":" (if unt "untouched" "touched"))))
+      (t
+       (let* ((cap (fx+ sz extra))
+              (tot (fx+ wp cap))
+              ((dst !u8-vec) (u8-vec-make tot 90))
+              ((d2 !u8-vec) (cc/cidr-emit-network-into dst wp src sp ep flags))
+              (pre-ok (all-u8-eq? d2 0 wp 90))
+              (post-ok (all-u8-eq? d2 (fx+ wp sz) tot 90))
+              (guard-ok (and pre-ok post-ok))
+              (body (bytes-from-tvec d2 wp sz)))
+         (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if guard-ok "guard-ok" "guard-bad")))))))
+
+;; Straight dereference host bits for true and false meta checks.
+(def- host-bits-case ((txt str) (flags i64)) -> str
+  (let* ((v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 12 777))
+         ((m2 !i64-vec) (cc/cidr-validate-into v 0 (u8-vec-len v) flags m)))
+    (if (cc/cidr-meta-host-bits? m2) "1" "0")))
+
+;; Read meta status for a valid span, printing the rc value.
+(def- meta-rc-ok () -> str
+  (let* ((v (u8 "192.168.1.0/24"))
+         ((m !i64-vec) (i64-vec-make 12 777))
+         ((m2 !i64-vec) (cc/cidr-validate-into v 0 (u8-vec-len v) 0 m)))
+    (str (cc/cidr-meta-rc m2))))
+
+;; Read meta status for a refused span, printing the rc value.
+(def- meta-rc-err () -> str
+  (let* ((v (u8 "192.168.1.0/33"))
+         ((m !i64-vec) (i64-vec-make 12 777))
+         ((m2 !i64-vec) (cc/cidr-validate-into v 0 (u8-vec-len v) 0 m)))
+    (str (cc/cidr-meta-rc m2))))
+
+;; Short 11-slot meta case, printing length and all 11 cleared slots plus digest.
+(def- short-meta-11 ((txt str) (flags i64)) -> str
+  (let* ((v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 11 777))
+         ((m2 !i64-vec) (cc/cidr-validate-into v 0 (u8-vec-len v) flags m)))
+    (cat (str (i64-vec-len m2)) ":" (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (i64-vec-ref m2 10)) ":" (str (fnv-str txt)))))
+
+;; Short 1-slot meta case, printing length and the single cleared slot plus digest.
+(def- short-meta-1 ((txt str) (flags i64)) -> str
+  (let* ((v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 1 777))
+         ((m2 !i64-vec) (cc/cidr-validate-into v 0 (u8-vec-len v) flags m)))
+    (cat (str (i64-vec-len m2)) ":" (str (i64-vec-ref m2 0)) ":" (str (fnv-str txt)))))
+
+;; Main probe printing every row.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "cidr.flag.none" (str (cc/FLAG-NONE)))
+    (emit "cidr.flag.allow" (str (cc/FLAG-ALLOW-HOST-BITS)))
+    (emit "cidr.flag.v4only" (str (cc/FLAG-IPV4-ONLY)))
+    (emit "cidr.flag.v6only" (str (cc/FLAG-IPV6-ONLY)))
+    (emit "cidr.flag.require" (str (cc/FLAG-REQUIRE-PREFIX)))
+    (emit "cidr.meta.len" (str (i64-vec-len (cc/cidr-meta-new))))
+    (emit "cidr.meta.rc-new" (str (cc/cidr-meta-rc (cc/cidr-meta-new))))
+    (emit "cidr.meta.host-new" (if (cc/cidr-meta-host-bits? (cc/cidr-meta-new)) "1" "0"))
+    (emit "cidr.err.zero" (cc/cidr-err-msg 0))
+    (emit "cidr.err.neg1" (cc/cidr-err-msg -1))
+    (emit "cidr.err.neg2" (cc/cidr-err-msg -2))
+    (emit "cidr.err.neg3" (cc/cidr-err-msg -3))
+    (emit "cidr.err.neg4" (cc/cidr-err-msg -4))
+    (emit "cidr.err.neg5" (cc/cidr-err-msg -5))
+    (emit "cidr.err.neg6" (cc/cidr-err-msg -6))
+    (emit "cidr.err.neg7" (cc/cidr-err-msg -7))
+    (emit "cidr.err.neg8" (cc/cidr-err-msg -8))
+    (emit "cidr.err.neg9" (cc/cidr-err-msg -9))
+    (emit "cidr.err.neg10" (cc/cidr-err-msg -10))
+    (emit "cidr.err.neg11" (cc/cidr-err-msg -11))
+    (emit "cidr.err.unknown" (cc/cidr-err-msg -12))
+    (emit "cidr.v4.bare" (cidr-case "192.168.1.0" 0))
+    (emit "cidr.v4.net24" (cidr-case "192.168.1.0/24" 0))
+    (emit "cidr.v4.host.allow" (cidr-case "192.168.1.1/24" 1))
+    (emit "cidr.v4.host.refuse" (cidr-case "192.168.1.1/24" 0))
+    (emit "cidr.v6.host.allow" (cidr-case "2001:db8::1/32" 1))
+    (emit "cidr.v6.host.refuse" (cidr-case "2001:db8::1/32" 0))
+    (emit "cidr.v4.pfx0" (cidr-case "0.0.0.0/0" 0))
+    (emit "cidr.v4.pfx32" (cidr-case "192.168.1.1/32" 0))
+    (emit "cidr.v4.pfx32net" (cidr-case "192.168.1.0/32" 0))
+    (emit "cidr.v4.pfx33" (cidr-case "192.168.1.0/33" 0))
+    (emit "cidr.v4.oct255" (cidr-case "192.168.1.255" 0))
+    (emit "cidr.v4.oct256" (cidr-case "192.168.1.256" 0))
+    (emit "cidr.v4.leadzero" (cidr-case "192.168.001.1" 0))
+    (emit "cidr.v4.no-leadzero-ok" (cidr-case "192.168.1.1" 0))
+    (emit "cidr.v4.oct4dig" (cidr-case "192.168.1.1234" 0))
+    (emit "cidr.v4.5oct" (cidr-case "192.168.1.1.1" 0))
+    (emit "cidr.v4.3oct" (cidr-case "192.168.1" 0))
+    (emit "cidr.v4.trail-dot" (cidr-case "192.168.1.1." 0))
+    (emit "cidr.v4.dbl-dot" (cidr-case "192.168..1" 0))
+    (emit "cidr.v4.v6only" (cidr-case "192.168.1.0/24" 4))
+    (emit "cidr.v6.v4only" (cidr-case "::1" 2))
+    (emit "cidr.v4.require-ok" (cidr-case "192.168.1.0/24" 8))
+    (emit "cidr.v4.require-miss" (cidr-case "192.168.1.0" 8))
+    (emit "cidr.v4.flags16" (cidr-case "192.168.1.0/24" 16))
+    (emit "cidr.v4.flags-neg1" (cidr-case "192.168.1.0/24" -1))
+    (emit "cidr.v4.flags-conflict" (cidr-case "192.168.1.0/24" 6))
+    (emit "cidr.v4.flags-ok" (cidr-case "192.168.1.0/24" 3))
+    (emit "cidr.v4.pfx-leadzero" (cidr-case "192.168.1.0/01" 0))
+    (emit "cidr.v4.pfx-empty" (cidr-case "192.168.1.0/" 0))
+    (emit "cidr.v4.pfx-nondigit" (cidr-case "192.168.1.0/24g" 0))
+    (emit "cidr.v4.pfx-4dig" (cidr-case "192.168.1.0/1000" 0))
+    (emit "cidr.v4.pfx-second" (cidr-case "192.168.1.0/24/1" 0))
+    (emit "cidr.v4.slash-start" (cidr-case "/24" 0))
+    (emit "cidr.v4.sp5" (cidr-case-sp "192.168.1.0/24" 0 5))
+    (emit "cidr.v4.sp5-err" (cidr-case-sp "192.168.1.0/33" 0 5))
+    (emit "cidr.v4.bounds-ok" (cidr-bounds "192.168.1.0/24" 0 (len "192.168.1.0/24") 0))
+    (emit "cidr.v4.bounds-oob" (cidr-bounds "192.168.1.0/24" 0 (fx+ (len "192.168.1.0/24") 1) 0))
+    (emit "cidr.v4.bounds-neg" (cidr-bounds "192.168.1.0/24" -1 (fx- (len "192.168.1.0/24") 1) 0))
+    (emit "cidr.v4.bounds-rev" (cidr-bounds "192.168.1.0/24" 5 3 0))
+    (emit "cidr.v4.pfx-str" (str (let ((v (u8 "192.168.1.0/24"))) (cc/cidr-validate v 0 (u8-vec-len v) 0))))
+    (emit "cidr.v4.pfx33-str" (str (let ((v (u8 "192.168.1.0/33"))) (cc/cidr-validate v 0 (u8-vec-len v) 0))))
+    (emit "cidr.v4.valid-yes" (if (cc/cidr-valid? (u8 "192.168.1.0/24") 0 (len "192.168.1.0/24") 0) "1" "0"))
+    (emit "cidr.v4.valid-no" (if (cc/cidr-valid? (u8 "192.168.1.0/33") 0 (len "192.168.1.0/33") 0) "1" "0"))
+    (emit "cidr.v6.loopback" (cidr-case "::1" 0))
+    (emit "cidr.v6.zeros" (cidr-case "::" 0))
+    (emit "cidr.v6.pfx32" (cidr-case "2001:db8::/32" 0))
+    (emit "cidr.v6.pfx128" (cidr-case "2001:db8::1/128" 0))
+    (emit "cidr.v6.pfx129" (cidr-case "::/129" 0))
+    (emit "cidr.v6.pfx0" (cidr-case "::/0" 0))
+    (emit "cidr.v6.full" (cidr-case "2001:0db8:0000:0000:0000:ff00:0042:8329" 0))
+    (emit "cidr.v6.single-zero" (cidr-case "2001:db8:0:1:1:1:1:1" 0))
+    (emit "cidr.v6.dbl-dbl" (cidr-case "2001::db8::1" 0))
+    (emit "cidr.v6.triple" (cidr-case "2001:::db8" 0))
+    (emit "cidr.v6.lead-colon" (cidr-case ":2001:db8::1" 0))
+    (emit "cidr.v6.trail-colon" (cidr-case "2001:db8::1:" 0))
+    (emit "cidr.v6.9groups" (cidr-case "1:2:3:4:5:6:7:8:9" 0))
+    (emit "cidr.v6.5dig" (cidr-case "2001:db8::12345" 0))
+    (emit "cidr.v6.nonhex" (cidr-case "2001:db8::gggg" 0))
+    (emit "cidr.v6.percent" (cidr-case "2001:db8::1%" 0))
+    (emit "cidr.v6.mapped" (cidr-case "::ffff:192.0.2.128" 0))
+    (emit "cidr.v6.mapped-pfx" (cidr-case "::ffff:192.0.2.0/120" 0))
+    (emit "cidr.v6.upper" (cidr-case "2001:DB8::1" 0))
+    (emit "cidr.ip.v4" (ip-case "192.168.1.0" 0))
+    (emit "cidr.ip.v4-cidr" (ip-case "192.168.1.0/24" 0))
+    (emit "cidr.ip.v6" (ip-case "::1" 0))
+    (emit "cidr.ip.require" (ip-case "192.168.1.0" 8))
+    (emit "cidr.ip.v4only-ok" (ip-case "192.168.1.0" 2))
+    (emit "cidr.ip.v6only-ref" (ip-case "192.168.1.0" 4))
+    (emit "cidr.ip.sp3" (ip-case-sp "192.168.1.0" 0 3))
+    (emit "cidr.ip.valid-yes" (if (cc/ip-valid? (u8 "192.168.1.0") 0 (len "192.168.1.0") 0) "1" "0"))
+    (emit "cidr.ip.valid-no" (if (cc/ip-valid? (u8 "192.168.1.0/24") 0 (len "192.168.1.0/24") 0) "1" "0"))
+    (emit "cidr.size.v4" (str (cc/cidr-canonical-wire-size (u8 "192.168.1.0/24") 0 (len "192.168.1.0/24") 0)))
+    (emit "cidr.size.v4-net" (str (cc/cidr-network-wire-size (u8 "192.168.1.1/24") 0 (len "192.168.1.1/24") 1)))
+    (emit "cidr.size.v6" (str (cc/cidr-canonical-wire-size (u8 "2001:DB8::1") 0 (len "2001:DB8::1") 0)))
+    (emit "cidr.size.pfx33" (str (cc/cidr-canonical-wire-size (u8 "192.168.1.0/33") 0 (len "192.168.1.0/33") 0)))
+    (emit "cidr.size.pfx129" (str (cc/cidr-network-wire-size (u8 "::/129") 0 (len "::/129") 0)))
+    (emit "cidr.enc.v4" (emit-canon-wp "192.168.1.0/24" 0 0 4))
+    (emit "cidr.enc.v4-wp5" (emit-canon-wp "192.168.1.0/24" 0 5 0))
+    (emit "cidr.enc.v4-short" (emit-canon-wp "192.168.1.0/24" 0 0 -1))
+    (emit "cidr.enc.v4-wp5-short" (emit-canon-wp "192.168.1.0/24" 0 5 -1))
+    (emit "cidr.enc.v4-invalid" (emit-canon-wp "192.168.1.0/33" 0 0 4))
+    (emit "cidr.enc.v6-lower" (emit-canon-wp "2001:DB8::1" 0 0 4))
+    (emit "cidr.enc.v6-wp5" (emit-canon-wp "2001:db8::1" 0 5 0))
+    (emit "cidr.enc.v6-short" (emit-canon-wp "2001:db8::1" 0 0 -1))
+    (emit "cidr.enc.v6-wp5-short" (emit-canon-wp "2001:db8::1" 0 5 -1))
+    (emit "cidr.enc.v6-mapped" (emit-canon-wp "::ffff:192.0.2.128" 0 5 0))
+    (emit "cidr.enc.v6-singlezero" (emit-canon-wp "2001:db8:0:1:1:1:1:1" 0 0 4))
+    (emit "cidr.enc.v6-full" (emit-canon-wp "2001:0db8:0000:0000:0000:ff00:0042:8329" 0 0 4))
+    (emit "cidr.net.v4-mask" (emit-net-wp "192.168.1.1/24" 1 0 4))
+    (emit "cidr.net.v4-wp5" (emit-net-wp "192.168.1.1/24" 1 5 0))
+    (emit "cidr.net.v4-short" (emit-net-wp "192.168.1.1/24" 1 0 -1))
+    (emit "cidr.net.v4-wp5-short" (emit-net-wp "192.168.1.1/24" 1 5 -1))
+    (emit "cidr.net.v6-mask" (emit-net-wp "2001:db8::1/32" 1 0 4))
+    (emit "cidr.net.v6-wp5" (emit-net-wp "2001:db8::1/32" 1 5 0))
+    (emit "cidr.net.v6-short" (emit-net-wp "2001:db8::1/32" 1 0 -1))
+    (emit "cidr.net.v6-wp5-short" (emit-net-wp "2001:db8::1/32" 1 5 -1))
+    (emit "cidr.net.invalid" (emit-net-wp "192.168.1.0/33" 0 0 4))
+    (emit "cidr.short.m11" (short-meta-11 "192.168.1.0/24" 0))
+    (emit "cidr.short.m1" (short-meta-1 "192.168.1.0/24" 0))
+    (emit "cidr.meta.rc-ok" (meta-rc-ok))
+    (emit "cidr.meta.rc-err" (meta-rc-err))
+    (emit "cidr.meta.host-yes" (host-bits-case "192.168.1.1/24" 1))
+    (emit "cidr.meta.host-no" (host-bits-case "192.168.1.0/24" 0))
+    (emit "cidr.meta.host-yes-v6" (host-bits-case "2001:db8::1/32" 1))
+    (emit "cidr.meta.host-no-v6" (host-bits-case "2001:db8::/32" 0))
+    (emit "cidr.v4.first-oct-256" (cidr-case "256.0.0.0" 0))
+    (emit "cidr.v4.double-zero" (cidr-case "00.0.0.0" 0))
+    (emit "cidr.v4.broadcast" (cidr-case "255.255.255.255" 0))
+    (emit "cidr.v6.pfx64" (cidr-case "2001:db8::/64" 0))
+    (emit "cidr.v6.eight-groups" (cidr-case "1:2:3:4:5:6:7:8" 0))
+    (emit "cidr.v6.dc-tight" (cidr-case "::1:2:3:4:5:6:7" 0))
+    (emit "cidr.v6.compat" (cidr-case "::1.2.3.4" 0))
+    (emit "cidr.v6.emb-bad" (cidr-case "::ffff:256.0.0.1" 0))
+    (emit "cidr.v6.emb-7grp" (cidr-case "1:2:3:4:5:6:7:1.2.3.4" 0))
+    (emit "cidr.v6.sp5" (cidr-case-sp "2001:db8::1" 0 5))
+    (emit "cidr.bounds-empty" (cidr-bounds "" 0 0 0))
+    (emit "cidr.enc.v6-pfx64" (emit-canon-wp "2001:DB8::/64" 0 0 4))
+    (print "complete")
+    0))

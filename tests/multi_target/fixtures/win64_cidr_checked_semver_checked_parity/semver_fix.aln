@@ -1,0 +1,255 @@
+;;; SemVer validator and comparator parity probe.
+;;; Covers semver_checked validation, precedence, and emission.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+(import semver_checked :as sv)
+(import str :as s)
+
+;; Bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Hex of raw bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; FNV-1a 32-bit step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of raw string bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; True iff all bytes in `v[i..end)` equal `val`.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) end val))))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; Copy `n` bytes from `src` to `dst`.
+(def- copy-u8 ((dst !u8-vec) (doff i64) (src &u8-vec) (soff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst (copy-u8 (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
+
+;; Build buffer with 0x5a sentinels around `txt`.
+(def- wrapped ((txt str) (pre i64) (suf i64)) -> !u8-vec
+  (let* ((d (u8 txt))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (u8-vec-make (fx+ (fx+ pre n) suf) 90)))
+    (copy-u8 v pre d 0 0 n)))
+
+;; Validate `txt` with dirty meta, printing all 10 slots plus digest.
+(def- sv-case ((txt str)) -> str
+  (let* ((v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sv/semver-validate-into v 0 (u8-vec-len v) m)))
+    (cat (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (fnv-str txt)))))
+
+;; Validate `txt` wrapped at nonzero start, printing slots plus digest.
+(def- sv-case-sp ((txt str) (pre i64)) -> str
+  (let* ((v (wrapped txt pre 4))
+         (n (len txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sv/semver-validate-into v pre (fx+ pre n) m)))
+    (cat (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (fnv-str txt)))))
+
+;; Validate with explicit start and end (bounds probes), printing slots plus digest.
+(def- sv-bounds ((txt str) (st i64) (en i64)) -> str
+  (let* ((v (u8 txt))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sv/semver-validate-into v st en m)))
+    (cat (str (i64-vec-ref m2 0)) ":" (str (i64-vec-ref m2 1)) ":" (str (i64-vec-ref m2 2)) ":" (str (i64-vec-ref m2 3)) ":" (str (i64-vec-ref m2 4)) ":" (str (i64-vec-ref m2 5)) ":" (str (i64-vec-ref m2 6)) ":" (str (i64-vec-ref m2 7)) ":" (str (i64-vec-ref m2 8)) ":" (str (i64-vec-ref m2 9)) ":" (str (fnv-str txt)))))
+
+;; Emit at `wp` with dirty guards, returning size, hex, digest, guard.
+(def- emit-wp ((txt str) (wp i64) (extra i64)) -> str
+  (let* ((srcd (u8 txt))
+         (n (u8-vec-len srcd))
+         ((src !u8-vec) (wrapped txt 3 4))
+         (sp 3)
+         (ep (fx+ 3 n))
+         (sz (sv/semver-wire-size src sp ep)))
+    (cond
+      ((fx< sz 0)
+       (let* (((dst !u8-vec) (u8-vec-make (fx+ wp 16) 90))
+              ((d2 !u8-vec) (sv/semver-emit-into src sp ep dst wp))
+              (unt (all-u8-eq? d2 0 (fx+ wp 16) 90)))
+         (cat (str sz) ":" (if unt "untouched" "touched"))))
+      ((fx< extra 0)
+       (let* (((dst !u8-vec) (u8-vec-make (fx+ (fx+ wp sz) extra) 90))
+              ((d2 !u8-vec) (sv/semver-emit-into src sp ep dst wp))
+              (tot (fx+ (fx+ wp sz) extra))
+              (unt (all-u8-eq? d2 0 tot 90)))
+         (cat (str sz) ":" (if unt "untouched" "touched"))))
+      (t
+       (let* ((cap (fx+ sz extra))
+              (tot (fx+ wp cap))
+              ((dst !u8-vec) (u8-vec-make tot 90))
+              ((d2 !u8-vec) (sv/semver-emit-into src sp ep dst wp))
+              (pre-ok (all-u8-eq? d2 0 wp 90))
+              (post-ok (all-u8-eq? d2 (fx+ wp sz) tot 90))
+              (guard-ok (and pre-ok post-ok))
+              (body (bytes-from-tvec d2 wp sz)))
+         (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if guard-ok "guard-ok" "guard-bad")))))))
+
+;; Scan emitted bytes once, returning digest of body plus guard marker.
+(def- emitm-scan-loop ((v &u8-vec) (i i64) (n i64) (tot i64) (h i64) (guard bool)) -> str
+  (cond
+    ((fx>= i tot) (cat (str h) ":" (if guard "guard-ok" "guard-bad")))
+    ((fx< i n)
+     (emitm-scan-loop v (fx+ i 1) n tot (fnv-step h (u8-vec-ref v i)) guard))
+    (t
+     (emitm-scan-loop v (fx+ i 1) n tot h (and guard (fx= (u8-vec-ref v i) 90))))))
+
+;; Emit with caller meta at wp 0, returning digest plus guard marker.
+(def- emitm-case ((txt str)) -> str
+  (let* ((src (u8 txt))
+         ((d2 !u8-vec) (sv/semver-emit-with-meta-into src 0 (len txt) (u8-vec-make (fx+ (len txt) 4) 90) 0 (sv/semver-meta-new))))
+    (emitm-scan-loop d2 0 (len txt) (fx+ (len txt) 4) 2166136261 t)))
+
+;; Read meta status for a valid span, printing the rc value.
+(def- meta-rc-ok () -> str
+  (let* ((v (u8 "1.0.0"))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sv/semver-validate-into v 0 (u8-vec-len v) m)))
+    (str (sv/semver-meta-rc m2))))
+
+;; Read meta status for a refused span, printing the rc value.
+(def- meta-rc-err () -> str
+  (let* ((v (u8 "01.0.0"))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (sv/semver-validate-into v 0 (u8-vec-len v) m)))
+    (str (sv/semver-meta-rc m2))))
+
+;; Main probe printing every row.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (emit "semver.meta.len" (str (i64-vec-len (sv/semver-meta-new))))
+    (emit "semver.meta.rc-new" (str (sv/semver-meta-rc (sv/semver-meta-new))))
+    (emit "semver.span.ok" (if (sv/semver-span-valid? (u8 "1.0.0") 0 (len "1.0.0")) "1" "0"))
+    (emit "semver.span.empty" (if (sv/semver-span-valid? (u8 "1.0.0") (len "1.0.0") (len "1.0.0")) "1" "0"))
+    (emit "semver.span.neg" (if (sv/semver-span-valid? (u8 "1.0.0") -1 -1) "1" "0"))
+    (emit "semver.span.oob" (if (sv/semver-span-valid? (u8 "1.0.0") 0 (fx+ (len "1.0.0") 1)) "1" "0"))
+    (emit "semver.span.rev" (if (sv/semver-span-valid? (u8 "1.0.0") 3 2) "1" "0"))
+    (emit "semver.span.neg1" (if (sv/semver-span-valid? (u8 "1.0.0") -1 (len "1.0.0")) "1" "0"))
+    (emit "semver.span.neg-end" (if (sv/semver-span-valid? (u8 "1.0.0") 0 -1) "1" "0"))
+    (emit "semver.err.neg1" (sv/semver-err-msg -1))
+    (emit "semver.err.neg2" (sv/semver-err-msg -2))
+    (emit "semver.err.neg3" (sv/semver-err-msg -3))
+    (emit "semver.err.neg4" (sv/semver-err-msg -4))
+    (emit "semver.err.neg5" (sv/semver-err-msg -5))
+    (emit "semver.err.neg12" (sv/semver-err-msg -12))
+    (emit "semver.err.unknown" (sv/semver-err-msg 0))
+    (emit "semver.bare" (sv-case "1.0.0"))
+    (emit "semver.bare-abc" (sv-case "1.2.3"))
+    (emit "semver.bare-zero" (sv-case "0.0.0"))
+    (emit "semver.bare-multi" (sv-case "10.20.30"))
+    (emit "semver.core-max" (sv-case "1152921504606846975.0.0"))
+    (emit "semver.core-maxplus" (sv-case "1152921504606846976.0.0"))
+    (emit "semver.core-minor-max" (sv-case "0.1152921504606846975.0"))
+    (emit "semver.core-minor-over" (sv-case "0.1152921504606846976.0"))
+    (emit "semver.core-patch-max" (sv-case "0.0.1152921504606846975"))
+    (emit "semver.core-patch-over" (sv-case "0.0.1152921504606846976"))
+    (emit "semver.core-leadzero" (sv-case "01.0.0"))
+    (emit "semver.core-minor-leadzero" (sv-case "1.02.3"))
+    (emit "semver.core-patch-leadzero" (sv-case "1.2.03"))
+    (emit "semver.core-21dig" (sv-case "123456789012345678901.0.0"))
+    (emit "semver.core-20nine" (sv-case "99999999999999999999.0.0"))
+    (emit "semver.core-empty" (sv-case ""))
+    (emit "semver.core-one" (sv-case "1"))
+    (emit "semver.core-two" (sv-case "1.0"))
+    (emit "semver.core-dbl-dot" (sv-case "1..0"))
+    (emit "semver.core-trail-dot" (sv-case "1.0.0."))
+    (emit "semver.core-lead-dot" (sv-case ".1.0"))
+    (emit "semver.core-garbage" (sv-case "1.0.0!"))
+    (emit "semver.core-space" (sv-case "1.0.0 "))
+    (emit "semver.pre-alpha" (sv-case "1.0.0-alpha"))
+    (emit "semver.pre-alpha1" (sv-case "1.0.0-alpha.1"))
+    (emit "semver.pre-zero" (sv-case "1.0.0-0"))
+    (emit "semver.pre-00" (sv-case "1.0.0-00"))
+    (emit "semver.pre-01" (sv-case "1.0.0-01"))
+    (emit "semver.pre-01a" (sv-case "1.0.0-01a"))
+    (emit "semver.pre-0a" (sv-case "1.0.0-0a"))
+    (emit "semver.pre-01-dot" (sv-case "1.0.0-01.a"))
+    (emit "semver.pre-01-build" (sv-case "1.0.0-01+b"))
+    (emit "semver.pre-empty-build" (sv-case "1.0.0-+b"))
+    (emit "semver.pre-empty" (sv-case "1.0.0-"))
+    (emit "semver.pre-dbl-dot" (sv-case "1.0.0-alpha..beta"))
+    (emit "semver.build" (sv-case "1.0.0+build"))
+    (emit "semver.build-leadzero" (sv-case "1.0.0+01"))
+    (emit "semver.build-empty" (sv-case "1.0.0+"))
+    (emit "semver.build-empty-id" (sv-case "1.0.0+a..b"))
+    (emit "semver.pre-build" (sv-case "1.0.0-alpha+001"))
+    (emit "semver.pre-underscore" (sv-case "1.0.0-alpha_beta"))
+    (emit "semver.build-bang" (sv-case "1.0.0+meta!"))
+    (emit "semver.sp4" (sv-case-sp "1.0.0-alpha" 4))
+    (emit "semver.sp4-err" (sv-case-sp "01.0.0" 4))
+    (emit "semver.bounds-ok" (sv-bounds "1.0.0" 0 (len "1.0.0")))
+    (emit "semver.bounds-oob" (sv-bounds "1.0.0" 0 (fx+ (len "1.0.0") 1)))
+    (emit "semver.bounds-neg" (sv-bounds "1.0.0" -1 -1))
+    (emit "semver.bounds-rev" (sv-bounds "1.0.0" 3 2))
+    (emit "semver.validate-yes" (str (let ((v (u8 "1.0.0"))) (sv/semver-validate v 0 (u8-vec-len v)))))
+    (emit "semver.validate-no" (str (let ((v (u8 "01.0.0"))) (sv/semver-validate v 0 (u8-vec-len v)))))
+    (emit "semver.valid-yes" (if (sv/semver-valid? (u8 "1.0.0") 0 (len "1.0.0")) "1" "0"))
+    (emit "semver.valid-no" (if (sv/semver-valid? (u8 "01.0.0") 0 (len "01.0.0")) "1" "0"))
+    (emit "semver.cmp.major-lt" (str (let ((a (u8 "1.0.0")) (b (u8 "2.0.0"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.major-gt" (str (let ((a (u8 "2.0.0")) (b (u8 "1.0.0"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.eq" (str (let ((a (u8 "1.0.0")) (b (u8 "1.0.0"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.patch-lt" (str (let ((a (u8 "1.0.0")) (b (u8 "1.0.1"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-lt" (str (let ((a (u8 "1.0.0-alpha")) (b (u8 "1.0.0"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-short" (str (let ((a (u8 "1.0.0-alpha")) (b (u8 "1.0.0-alpha.1"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-num-alpha" (str (let ((a (u8 "1.0.0-alpha.1")) (b (u8 "1.0.0-alpha.beta"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-lex" (str (let ((a (u8 "1.0.0-alpha.beta")) (b (u8 "1.0.0-beta"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-beta-short" (str (let ((a (u8 "1.0.0-beta")) (b (u8 "1.0.0-beta.2"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-num" (str (let ((a (u8 "1.0.0-beta.2")) (b (u8 "1.0.0-beta.11"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-rc" (str (let ((a (u8 "1.0.0-beta.11")) (b (u8 "1.0.0-rc.1"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-rc-rel" (str (let ((a (u8 "1.0.0-rc.1")) (b (u8 "1.0.0"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.build-ignored" (str (let ((a (u8 "1.0.0+a")) (b (u8 "1.0.0+b"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.build-prec" (str (let ((a (u8 "1.0.0-alpha+a")) (b (u8 "1.0.0-alpha+b"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.build-one" (str (let ((a (u8 "1.0.0+a")) (b (u8 "1.0.0"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.build-one-rev" (str (let ((a (u8 "1.0.0")) (b (u8 "1.0.0+a"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.num-len" (str (let ((a (u8 "1.0.0-2")) (b (u8 "1.0.0-10"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.num-alpha" (str (let ((a (u8 "1.0.0-1")) (b (u8 "1.0.0-a"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.invalid" (str (let ((a (u8 "1.0.0")) (b (u8 "BAD"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmpm.lt" (str (let ((a (u8 "1.0.0")) (b (u8 "2.0.0"))) (sv/semver-compare-with-meta a 0 (u8-vec-len a) (sv/semver-meta-new) b 0 (u8-vec-len b) (sv/semver-meta-new)))))
+    (emit "semver.cmpm.invalid" (str (let ((a (u8 "1.0.0")) (b (u8 "BAD"))) (sv/semver-compare-with-meta a 0 (u8-vec-len a) (sv/semver-meta-new) b 0 (u8-vec-len b) (sv/semver-meta-new)))))
+    (emit "semver.size.ok" (str (sv/semver-wire-size (u8 "1.0.0-alpha") 0 (len "1.0.0-alpha"))))
+    (emit "semver.size.bad" (str (sv/semver-wire-size (u8 "1.0") 0 (len "1.0"))))
+    (emit "semver.check.ok" (str (sv/semver-emit-check (u8 "1.0.0") 0 (len "1.0.0") (len "1.0.0") 0)))
+    (emit "semver.check.small" (str (sv/semver-emit-check (u8 "1.0.0") 0 (len "1.0.0") (fx- (len "1.0.0") 1) 0)))
+    (emit "semver.check.wp-ok" (str (sv/semver-emit-check (u8 "1.0.0") 0 (len "1.0.0") (fx+ 17 (len "1.0.0")) 17)))
+    (emit "semver.check.wp-small" (str (sv/semver-emit-check (u8 "1.0.0") 0 (len "1.0.0") (fx- (fx+ 17 (len "1.0.0")) 1) 17)))
+    (emit "semver.checkm.ok" (str (sv/semver-emit-check-with-meta (u8 "1.0.0") 0 (len "1.0.0") (len "1.0.0") 0 (sv/semver-meta-new))))
+    (emit "semver.checkm.small" (str (sv/semver-emit-check-with-meta (u8 "1.0.0") 0 (len "1.0.0") (fx- (len "1.0.0") 1) 0 (sv/semver-meta-new))))
+    (emit "semver.enc.bare" (emit-wp "1.0.0" 0 4))
+    (emit "semver.enc.bare-wp5" (emit-wp "1.0.0" 5 0))
+    (emit "semver.enc.bare-short" (emit-wp "1.0.0" 0 -1))
+    (emit "semver.enc.pre-build" (emit-wp "1.0.0-alpha+001" 0 4))
+    (emit "semver.enc.pre-build-wp5" (emit-wp "1.0.0-alpha+001" 5 0))
+    (emit "semver.enc.pre-build-short" (emit-wp "1.0.0-alpha+001" 0 -1))
+    (emit "semver.enc.invalid" (emit-wp "01.0.0" 0 4))
+    (emit "semver.emitm.bare" (emitm-case "1.0.0"))
+    (emit "semver.meta.rc-ok" (meta-rc-ok))
+    (emit "semver.meta.rc-err" (meta-rc-err))
+    (emit "semver.invalid-slash" (sv-case "1.0.0-a/b"))
+    (emit "semver.invalid-colon" (sv-case "1.0.0-a:b"))
+    (emit "semver.invalid-at" (sv-case "1.0.0-a@b"))
+    (emit "semver.invalid-backtick" (sv-case "1.0.0-a`b"))
+    (emit "semver.invalid-brace" (sv-case "1.0.0-a{b"))
+    (emit "semver.pre-hyphen" (sv-case "1.0.0-a-b"))
+    (emit "semver.pre-huge" (sv-case "1.0.0-999999999999999999999"))
+    (emit "semver.cmp.zero" (str (let ((a (u8 "0.0.0")) (b (u8 "0.0.1"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.minor" (str (let ((a (u8 "0.1.0")) (b (u8 "0.0.99"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.lex-num" (str (let ((a (u8 "1.0.0-alpha2")) (b (u8 "1.0.0-alpha10"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.cmp.pre-huge" (str (let ((a (u8 "1.0.0-999999999999999999999")) (b (u8 "1.0.0-2"))) (sv/semver-compare a 0 (u8-vec-len a) b 0 (u8-vec-len b)))))
+    (emit "semver.bounds-empty" (sv-bounds "" 0 0))
+    (print "complete")
+    0))
