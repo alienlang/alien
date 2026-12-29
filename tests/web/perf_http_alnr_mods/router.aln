@@ -1,0 +1,154 @@
+;;; perf_http_alnr regression helpers: router.
+
+(module perf_http_alnr_mods.router
+  (export test-router-canonical test-router-static-leaf-param test-fast-root-routes)
+  (import result :as res)
+  (import web.router :as wr)
+  (import web.types :as wt)
+  (import perf_http_alnr_mods.wire :only (check))
+
+  ;; Route outcome as a comparable string: hit id and params, 404, or 405 with Allow.
+  (def- route-str ((o wr/RouteOutcome)) -> str
+    (match o
+      ((wr/RouteHit m) (cat "hit " (str (wr/routematch-id m)) (str (len (wr/routematch-params m)))))
+      ((wr/RouteNotFound) "404")
+      ((wr/RouteMethodNotAllowed a) (cat "405 " a))))
+
+  ;; Format captured route params in order ("k=v,...") to verify rev-params-vec-push ordering.
+  (def- params-str ((ps (vec (pair str str))) (i i64) (acc str)) -> str
+    (if (fx>= i (len ps))
+      acc
+      (let ((kv (at ps i)))
+        (params-str ps (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (car kv) "=" (cdr kv))))))
+
+  ;; Match outcome returning "<id>:<k=v,...>" on hit or "404"/"405" otherwise.
+  (def- route-detail ((o wr/RouteOutcome)) -> str
+    (match o
+      ((wr/RouteHit m) (cat (str (wr/routematch-id m)) ":" (params-str (wr/routematch-params m) 0 "")))
+      ((wr/RouteNotFound) "404")
+      ((wr/RouteMethodNotAllowed a) (cat "405 " a))))
+
+  ;; Hits imply canonical paths now that the trie checks segments on the way down: non-canonical spellings stay 404.
+  (def test-router-canonical () -> bool !dyn
+    (match (wr/router-build
+             (list (wr/make-routespec "GET" "/a//b" 1) (wr/make-routespec "GET" "/u/:id<i64>" 2)
+                   (wr/make-routespec "GET" "/files/*rest" 3) (wr/make-routespec "POST" "/p/:x" 4)
+                   (wr/make-routespec "GET" "/s/:name" 5) (wr/make-routespec "GET" "/" 6)
+                   (wr/make-routespec "GET" "/p2/:x/q/:y" 7)
+                   (wr/make-routespec "GET" "/p3/:x/q/:y/r/:z" 8)
+                   (wr/make-routespec "GET" "/p4/:x/q/:y/r/:z/s/:w" 9)
+                   (wr/make-routespec "GET" "/deep/:id/leaf" 10)
+                   (wr/make-routespec "GET" "/deep/*rest" 11)
+                   (wr/make-routespec "GET" "/onlydeep/:id/leaf" 12)))
+      ((res/Err _) (error "router build"))
+      ((res/Ok r)
+       (let ((rt (lambda ((m str) (p str)) -> str (route-str (wr/router-match-with-head r m p))))
+             (rd (lambda ((m str) (p str)) -> str (route-detail (wr/router-match-with-head r m p)))))
+         (check "static non-canonical pattern" (equal (funcall rt "GET" "/a//b") "404"))
+         (check "param hit" (equal (funcall rt "GET" "/u/12") "hit 21"))
+         (check "param trailing slash" (equal (funcall rt "GET" "/u/12/") "404"))
+         (check "param empty segment" (equal (funcall rt "GET" "//u/12") "404"))
+         (check "str param dot" (equal (funcall rt "GET" "/s/.") "404"))
+         (check "str param dotdot" (equal (funcall rt "GET" "/s/..") "404"))
+         (check "str param dot prefix" (equal (funcall rt "GET" "/s/.x") "hit 51"))
+         (check "wildcard hit" (equal (funcall rt "GET" "/files/x/y") "hit 31"))
+         (check "wildcard dotdot" (equal (funcall rt "GET" "/files/x/../y") "404"))
+         (check "wildcard empty" (equal (funcall rt "GET" "/files/x//y") "404"))
+         (check "wildcard trailing" (equal (funcall rt "GET" "/files/x/") "404"))
+         (check "root" (equal (funcall rt "GET" "/") "hit 60"))
+         (check "empty path" (equal (funcall rt "GET" "") "404"))
+         (check "relative path" (equal (funcall rt "GET" "u/12") "404"))
+         (check "405 canonical" (equal (funcall rt "GET" "/p/1") "405 POST"))
+         (check "405 needs canonical" (equal (funcall rt "GET" "/p/1/") "404"))
+         (check "405 dot" (equal (funcall rt "GET" "/p/.") "404"))
+         (check "HEAD fallback" (equal (funcall rt "HEAD" "/u/7") "hit 21"))
+         (check "HEAD non-canonical" (equal (funcall rt "HEAD" "/u/7/") "404"))
+         (check "terminal param 1 capture order" (equal (funcall rd "GET" "/u/42") "2:id=42"))
+         (check "terminal param 2 captures order" (equal (funcall rd "GET" "/p2/aa/q/bb") "7:x=aa,y=bb"))
+         (check "terminal param 3 captures order" (equal (funcall rd "GET" "/p3/1/q/2/r/3") "8:x=1,y=2,z=3"))
+         (check "terminal param 4 captures order" (equal (funcall rd "GET" "/p4/1/q/2/r/3/s/4") "9:x=1,y=2,z=3,w=4"))
+         (check "terminal param no-handler falls back to wildcard" (equal (funcall rd "GET" "/deep/42") "11:rest=42"))
+         (check "terminal static after param" (equal (funcall rd "GET" "/deep/42/leaf") "10:id=42"))
+         (check "terminal param no-handler 404" (equal (funcall rd "GET" "/onlydeep/42") "404"))))))
+
+  ;; Exercise the 1-hop static-then-leaf-param fast path (/prefix/:param) and sibling static > param precedence.
+  (def test-router-static-leaf-param () -> bool !dyn
+    (match (wr/router-build
+             (list (wr/make-routespec "GET" "/kv/:id<i64>" 20)
+                   (wr/make-routespec "GET" "/posts/new" 21)
+                   (wr/make-routespec "GET" "/posts/:id" 22)
+                   (wr/make-routespec "GET" "/blog/featured/:slug" 23)
+                   (wr/make-routespec "GET" "/blog/:id" 24)))
+      ((res/Err _) (error "router build leaf-param"))
+      ((res/Ok r)
+       (let ((rd (lambda ((m str) (p str)) -> str (route-detail (wr/router-match-with-head r m p)))))
+         (check "leaf-param i64 hit" (equal (funcall rd "GET" "/kv/1234") "20:id=1234"))
+         (check "leaf-param i64 non-int 404" (equal (funcall rd "GET" "/kv/notanint") "404"))
+         (check "leaf-param dot 404" (equal (funcall rd "GET" "/kv/.") "404"))
+         (check "leaf-param dotdot 404" (equal (funcall rd "GET" "/kv/..") "404"))
+         (check "leaf-param trailing slash 404" (equal (funcall rd "GET" "/kv/") "404"))
+         (check "leaf-param extra segment 404" (equal (funcall rd "GET" "/kv/12/extra") "404"))
+         (check "exact static beats leaf-param" (equal (funcall rd "GET" "/posts/new") "21:"))
+         (check "leaf-param str hit" (equal (funcall rd "GET" "/posts/42") "22:id=42"))
+         (check "sibling static subtree beats param" (equal (funcall rd "GET" "/blog/featured/hello") "23:slug=hello"))
+         (check "param alongside sibling static" (equal (funcall rd "GET" "/blog/99") "24:id=99"))))))
+
+  ;; Pin FastRootRoute shape-1 (/<lit>/:p0) and shape-2 (/<lit>/:p0/<lit1>/:p1) edge cases:
+  ;; valid matches, non-i64/19-digit rejection, dot segments, extra segments, colliding first bytes, and 405 Allow.
+  (def test-fast-root-routes () -> bool
+    (let* ((r (match (wr/router-build
+                       (list (wr/make-routespec "GET" "/accounts/:id<i64>/posts/:slug<str>" 1)
+                             (wr/make-routespec "GET" "/kv/:id<i64>" 2)
+                             (wr/make-routespec "POST" "/kv/:id<i64>" 3)))
+                ((res/Ok x) x) ((res/Err e) (error (str e)))))
+           (rc (match (wr/router-build
+                        (list (wr/make-routespec "GET" "/accounts/:id<i64>" 10)
+                              (wr/make-routespec "GET" "/albums/:id<str>" 11)))
+                 ((res/Ok x) x) ((res/Err e) (error (str e))))))
+      (check "fast-root shape2 hit"
+        (match (wr/router-match-with-head r "GET" "/accounts/42/posts/hello-world")
+          ((wr/RouteHit m) (and (fx= (wr/routematch-id m) 1)
+                                (equal (cdr (at (wr/routematch-params m) 0)) "42")
+                                (equal (cdr (at (wr/routematch-params m) 1)) "hello-world")))
+          (_ nil)))
+      (check "fast-root shape1 hit"
+        (match (wr/router-match-with-head r "GET" "/kv/9876")
+          ((wr/RouteHit m) (and (fx= (wr/routematch-id m) 2)
+                                (equal (cdr (at (wr/routematch-params m) 0)) "9876")))
+          (_ nil)))
+      (check "fast-root shape2 non-i64 -> 404"
+        (and (match (wr/router-match-with-head r "GET" "/accounts/abc/posts/x") ((wr/RouteNotFound) t) (_ nil))
+             (match (wr/router-match-with-head r "GET" "/accounts//posts/x") ((wr/RouteNotFound) t) (_ nil))
+             (match (wr/router-match-with-head r "GET" "/accounts/1234567890123456789/posts/x") ((wr/RouteNotFound) t) (_ nil))
+             (match (wr/router-match-with-head r "GET" "/accounts/123456789012345678/posts/x")
+               ((wr/RouteHit m) (and (fx= (wr/routematch-id m) 1)
+                                     (equal (cdr (at (wr/routematch-params m) 0)) "123456789012345678")))
+               (_ nil))))
+      (check "fast-root shape2 dot -> 404"
+        (and (match (wr/router-match-with-head r "GET" "/accounts/42/posts/.") ((wr/RouteNotFound) t) (_ nil))
+             (match (wr/router-match-with-head r "GET" "/accounts/42/posts/..") ((wr/RouteNotFound) t) (_ nil))))
+      (check "fast-root shape2 extra seg -> 404"
+        (match (wr/router-match-with-head r "GET" "/accounts/42/posts/a/b") ((wr/RouteNotFound) t) (_ nil)))
+      (check "fast-root shape1 19-digit -> 404"
+        (match (wr/router-match-with-head r "GET" "/kv/1234567890123456789") ((wr/RouteNotFound) t) (_ nil)))
+      (check "fast-root 405 allow"
+        (match (wr/router-match-with-head r "DELETE" "/kv/7")
+          ((wr/RouteMethodNotAllowed a) (and (fx>= (string-find a "GET" 0) 0) (fx>= (string-find a "POST" 0) 0)))
+          (_ nil)))
+      (check "fast-root colliding first byte fallback"
+        (and (match (wr/router-match-with-head rc "GET" "/accounts/5") ((wr/RouteHit m) (fx= (wr/routematch-id m) 10)) (_ nil))
+             (match (wr/router-match-with-head rc "GET" "/albums/pic") ((wr/RouteHit m) (fx= (wr/routematch-id m) 11)) (_ nil))))
+      (let ((rdot (match (wr/router-build
+                           (list (wr/make-routespec "GET" "/./:id<i64>" 20)
+                                 (wr/make-routespec "GET" "/accounts/:id<i64>/../:slug<str>" 21)))
+                    ((res/Ok x) x) ((res/Err e) (error (str e))))))
+        (check "fast-root rejects static dot literals"
+          (and (match (wr/router-match-with-head rdot "GET" "/./7") ((wr/RouteNotFound) t) (_ nil))
+               (match (wr/router-match-with-head rdot "GET" "/accounts/7/../post") ((wr/RouteNotFound) t) (_ nil)))))
+      (let ((qreq (wt/make-webreq (wt/ProtoH1) "GET" "/" "a=b=c&x=1" "" nil #() (wt/ReqEmpty) "" "" 0 ""))
+            (qreq2 (wt/make-webreq (wt/ProtoH1) "GET" "/" "a&b=c" "" nil #() (wt/ReqEmpty) "" "" 0 "")))
+        (check "req-query-get delimiter keys stay nil"
+          (and (null (wt/req-query-get qreq "a=b"))
+               (equal (wt/req-query-get qreq "a") "b=c")
+               (null (wt/req-query-get qreq2 "a&b")))))))
+)

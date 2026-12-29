@@ -1,0 +1,38 @@
+;;; w7_cache_ratelimit_acr regression helpers: common.
+
+(module w7_cache_ratelimit_acr_mods.common
+  (export chk sleep-ms repeat-byte stat-get raw-http salt32)
+  (import acr_net :as net)
+
+  ;; Assert ok with diagnostic label.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Sleep ms milliseconds using recv-match :after.
+  (def sleep-ms ((ms i64)) -> bool !actors
+    (recv-match ((:after ms) t)))
+
+  ;; Build a deterministic ASCII string of length n filled with byte ch.
+  (def repeat-byte ((n i64) (ch i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (repeat-byte (fx- n 1) ch (cons (bytes-byte ch) acc))))
+
+  ;; Look up integer stat value by key symbol from an association list.
+  (def stat-get ((kvs (list (pair sym i64))) (k sym)) -> i64
+    (cond
+      ((null kvs) -1)
+      ((eq (car (car kvs)) k) (cdr (car kvs)))
+      (t (stat-get (cdr kvs) k))))
+
+  ;; Send raw HTTP/1.1 request over loopback TCP to 127.0.0.1:port and read full response prefix.
+  (def raw-http ((port i64) (wire str)) -> str !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (if (null fd)
+        ""
+        (let* ((_w (net/acr-tcp-write-opt fd wire 2000))
+               (r (net/acr-tcp-read-opt fd 8192 2000))
+               (_c (net/acr-tcp-close fd)))
+          (if (null r) "" r)))))
+
+  ;; Shared 32-byte test key material.
+  (def salt32 () -> str "0123456789abcdef0123456789abcdef")
+)

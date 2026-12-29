@@ -116,7 +116,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/h3_server_test.aln --run xa-cli-main`
 - **[`perf_http_alnr_test`](../../tests/web/server/perf_http_alnr_test.aln)**
   - **Covers:** Buffered HTTP/1.1 and ALNR v1 response ordering over loopback
-  - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/perf_http_alnr_test.aln --run main`
+  - **Command:** `./build/alien --acr --strict-types --lib-dir lib --lib-dir tests/web --file tests/web/server/perf_http_alnr_test.aln --run main`
 - **[`tls_perf_test`](../../tests/web/tls_perf_test.aln)**
   - **Covers:** TLS request dispatch and single-owner shutdown
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/tls_perf_test.aln --out-elf tls-perf && ./tls-perf`

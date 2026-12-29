@@ -1,0 +1,122 @@
+;;; w7_cache_ratelimit_acr regression helpers: refs.
+
+(module w7_cache_ratelimit_acr_mods.refs
+  (export run-equal-ref-rl-waves test-m4-flood-refs-and-bind-deadline)
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.cache_core :as cc)
+  (import web.cache :as wc)
+  (import web.ratelimit_core :as rlc)
+  (import web.ratelimit :as wrl)
+  (import w7_cache_ratelimit_acr_mods.common :only (chk sleep-ms repeat-byte stat-get salt32))
+  (import w7_cache_ratelimit_acr_mods.purge :only (put-many))
+
+  ;; Spawn n flood callers sending 512 B puts to h while shard 0 is stalled.
+  (def- spawn-flood-callers ((h wc/CacheHandle) (payload str) (i i64) (n i64)) -> bool (!io !actors !try)
+    (if (fx>= i n)
+      t
+      (let ((k (cc/make-cachekey "t" "fl" (cat "f" (str i)))))
+        (spawn (lambda () (wc/cache-put! h k payload 60000 nil) t) nil)
+        (spawn-flood-callers h payload (fx+ i 1) n))))
+
+  ;; Spawn n callers using the EXACT SAME forced ref to read distinct keys key-0..key-(n-1).
+  (def- spawn-equal-ref-cache-callers ((h wc/CacheHandle) (done (pid bool)) (i i64) (n i64)) -> bool (!io !actors !try)
+    (if (fx>= i n)
+      t
+      (let ((k (cc/make-cachekey "ten" "eqr" (cat "key-" (str i))))
+            (want (cat "val-" (str i))))
+        (spawn (lambda ()
+                 (let ((ok (match (wc/cache-test-get-with-ref! h k 777777)
+                             ((wc/CacheGetHit v) (equal v want))
+                             (_ nil))))
+                   (xa-try (lambda () -> bool (progn (send done ok) t)))
+                   t))
+               nil)
+        (spawn-equal-ref-cache-callers h done (fx+ i 1) n))))
+
+  ;; Spawn n concurrent rate-limiter callers using the EXACT SAME forced ref 888888.
+  (def- spawn-equal-ref-rl-callers ((h wrl/RateLimitHandle) (done (pid bool)) (i i64) (n i64)) -> bool (!io !actors !try)
+    (if (fx>= i n)
+      t
+      (let ((rk (match (rlc/rate-key-make (rlc/KeyPrincipal) "" (cat "r:eqref-" (str i)) "princ_pol")
+                  ((res/Ok x) x) (_ (error "rkeq")))))
+        (spawn (lambda ()
+                 (let ((ok (match (wrl/rl-test-check-with-ref! h (wrl/RlStagePrincipal) rk 888888)
+                             ((wrl/RateOk d _) (rlc/gcradecision-allowed d))
+                             ((wrl/RateUnavailable) nil))))
+                   (xa-try (lambda () -> bool (progn (send done ok) t)))
+                   t))
+               nil)
+        (spawn-equal-ref-rl-callers h done (fx+ i 1) n))))
+
+  ;; Run waves of 2 simultaneous equal-ref rate-limiter callers (matching slots=2 so both bind concurrently).
+  (def run-equal-ref-rl-waves ((h wrl/RateLimitHandle) (done (pid bool)) (w i64) (waves i64)) -> bool (!io !actors !try)
+    (if (fx>= w waves)
+      t
+      (progn
+        (spawn-equal-ref-rl-callers h done (fx* w 2) (fx+ (fx* w 2) 2))
+        (and (collect-bools 2 t) (run-equal-ref-rl-waves h done (fx+ w 1) waves)))))
+
+  ;; Run waves of 4 simultaneous equal-ref cache callers (matching k-slots=4 so all 4 bind concurrently).
+  (def- run-equal-ref-cache-waves ((h wc/CacheHandle) (done (pid bool)) (w i64) (waves i64)) -> bool (!io !actors !try)
+    (if (fx>= w waves)
+      t
+      (progn
+        (spawn-equal-ref-cache-callers h done (fx* w 4) (fx+ (fx* w 4) 4))
+        (and (collect-bools 4 t) (run-equal-ref-cache-waves h done (fx+ w 1) waves)))))
+
+  ;; Collect n boolean worker verdicts with a 2 s timeout.
+  (def- collect-bools ((n i64) (ok bool)) -> bool !actors
+    (if (fx<= n 0)
+      ok
+      (recv-match
+        (b :when (or (eq b t) (null b)) (collect-bools (fx- n 1) (and ok b)))
+        ((:after 2000) nil))))
+
+  ;; M4 ACR: stalled-shard ticket flood (measured mbox & bytes), forced equal refs, idle/late callers & bind deadline.
+  (def test-m4-flood-refs-and-bind-deadline () -> bool (!io !actors !fs-ro !try)
+    (let* ((cfg (cc/make-cachecfg 256 131072 1024 128 10 128 1000 60000 256))
+           (k-slots 4)
+           (max-inf 131072)
+           (sh (wc/make-cacheshellcfg k-slots 80 max-inf nil 500 512))
+           (h (match (wc/cache-start cfg sh 1 (salt32)) ((res/Ok x) x) ((res/Err e) (error e))))
+           ;; 1. Stalled-shard ticket flood from 120 short-lived callers: measure shard mbox depth & queued bytes!
+           (payload (repeat-byte 512 122 nil))
+           (_st (wc/cache-test-stall-shard! h 0 70))
+           (_fl (spawn-flood-callers h payload 0 120))
+           (_sl1 (sleep-ms 180))
+           (fstats (match (wc/cache-test-shard-flood-stats h 0) ((res/Ok p) p) ((res/Err e) (error e))))
+           (pmbox (car fstats))
+           (pbytes (cdr fstats))
+           ;; 2. Forced equal refs across 4 simultaneous callers x 3 waves (matching k-slots=4): every caller gets its own value!
+           (eq-pop (put-many h "eqr" 0 12))
+           ((me-b (pid bool)) (self))
+           (eq-all-ok (run-equal-ref-cache-waves h me-b 0 3))
+           ;; 3. Idle caller (acquires bind, NEVER calls) -> slot returns to pool after bind deadline (80 ms)!
+           (b-idle1 (wc/cache-test-idle-bind! h 9001))
+           (b-idle2 (wc/cache-test-idle-bind! h 9002))
+           (b-idle3 (wc/cache-test-idle-bind! h 9003))
+           (b-idle4 (wc/cache-test-idle-bind! h 9004))
+           (_sl2 (sleep-ms 160))
+           (gs-after-idle (match (wc/cache-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+           ;; 4. Late ScCall after bind deadline receives CallerStale and leaves next bind healthy!
+           (late-stale (wc/cache-test-late-call! h (cc/make-cachekey "ten" "eqr" "key-0") 140))
+           (post-late-ok (match (wc/cache-get! h (cc/make-cachekey "ten" "eqr" "key-0"))
+                           ((wc/CacheGetHit v) (equal v "val-0"))
+                           (_ nil)))
+           (_sl3 (sleep-ms 30))
+           (gs-end (match (wc/cache-test-gate-stats h) ((res/Ok kvs) kvs) ((res/Err e) (error e))))
+           (stopped (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))))
+      (and (chk "flood-mbox-bounded" (and (fx>= pmbox 1) (fx<= pmbox (fx+ k-slots 1088))))
+           (chk "flood-bytes-bounded" (and (fx>= pbytes 1) (fx<= pbytes max-inf)))
+           (chk "eqref-pop-ok" eq-pop)
+           (chk "eqref-12-callers-isolated" eq-all-ok)
+           (chk "idle-4-binds-issued" (and (fx> b-idle1 0) (fx> b-idle2 b-idle1)
+                                           (fx> b-idle3 b-idle2) (fx> b-idle4 b-idle3)))
+           (chk "idle-pool-recovered-all-4" (and (fx= (stat-get gs-after-idle 'free-pool) k-slots)
+                                                 (fx= (stat-get gs-after-idle 'active-binds) 0)))
+           (chk "late-call-answered-stale" late-stale)
+           (chk "post-late-bind-healthy" post-late-ok)
+           (chk "l6-active-binds-zero" (fx= (stat-get gs-end 'active-binds) 0))
+           (chk "m4-stopped" stopped))))
+)

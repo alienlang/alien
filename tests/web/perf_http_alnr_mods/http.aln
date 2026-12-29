@@ -1,0 +1,141 @@
+;;; perf_http_alnr regression helpers: http.
+
+(module perf_http_alnr_mods.http
+  (export ka-seq-loop test-http)
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.server :as srv)
+  (import web.types :as wt)
+  (import perf_http_alnr_mods.wire :only (connect send-wire expect-wire expect-closed doubled response))
+
+  ;; Echo the path and body so request order and byte boundaries are visible on the wire.
+  (def- echo-http ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (let ((path (wt/webreq-path req)))
+      (cond
+        ((equal path "/bad-response")
+         (wt/resp-with-header (wt/resp-text 200 "not sent") "x-test" (bytes-byte 127)))
+        ((equal path "/crash") (error "HTTP handler crash"))
+        ((equal path "/inline") (wt/resp-text 200 (doubled "abcd" 12)))
+        ((equal path "/large") (wt/resp-text 200 (doubled "abcd" 13)))
+        ((equal path "/empty") (wt/resp-empty 204))
+        ((equal path "/asset") (wt/resp-asset-id 200 "not-registered"))
+        ((equal path "/overrides")
+         (wt/resp-with-header (wt/resp-with-header (wt/resp-text 200 path) "CONTENT-LENGTH" "1")
+           "X-Content-Type-Options" "ignored"))
+        (t (wt/resp-text 200 (cat path (match (wt/webreq-body req) ((wt/ReqBytes b) b) (_ ""))))))))
+
+  ;; Build batches with distinct paths, keeping the connection open throughout.
+  (def- http-batch ((i i64) (n i64) (req str) (out str)) -> (pair str str)
+    (if (fx= i n)
+      (cons req out)
+      (let ((path (cat "/" (str i))))
+        (http-batch (fx+ i 1) n
+          (cat req "GET " path " HTTP/1.1\r\nHost: localhost\r\n\r\n")
+          (cat out (response 200 path t nil))))))
+
+  ;; Last buffered reply must flush even though the client is still connected.
+  (def- test-http-batch ((port i64) (n i64)) -> bool !io
+    (let* ((p (http-batch 0 n "" ""))
+           (fd (connect port)))
+      (send-wire fd (car p))
+      (expect-wire fd (cdr p) (cat "HTTP batch of " (str n)))
+      (net/acr-tcp-close fd)))
+
+  ;; A terminal request must not discard an earlier reply or execute a later request.
+  (def- test-http-terminal ((port i64) (terminal str) (status i64) (body str)) -> bool !io
+    (let ((fd (connect port)))
+      (send-wire fd (cat "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        terminal "GET /never HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+      (expect-wire fd (cat (response 200 "/first" t nil) (response status body nil nil)) "HTTP terminal ordering")
+      (expect-closed fd)))
+
+  ;; A handler error must not discard the completed reply already in the same pipeline.
+  (def- test-http-crash ((port i64)) -> bool !io
+    (let ((fd (connect port)))
+      (send-wire fd "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /crash HTTP/1.1\r\nHost: localhost\r\n\r\n")
+      (expect-wire fd (response 200 "/first" t nil) "HTTP first response before handler crash")
+      (expect-closed fd)))
+
+  ;; Wait for both pending output and the interim reply before sending the split body and next request.
+  (def- test-http-continue ((port i64)) -> bool !io
+    (let ((fd (connect port)))
+      (send-wire fd (cat "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        "POST /echo/ HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\na"))
+      (expect-wire fd (cat (response 200 "/first" t nil) "HTTP/1.1 100 Continue\r\n\r\n") "HTTP interim ordering")
+      (send-wire fd "bcGET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+      (expect-wire fd (cat (response 200 "/echo/abc" t nil) (response 200 "/last" nil nil)) "HTTP split body ordering")
+      (expect-closed fd)))
+
+  ;; An incomplete head at a nonzero cursor must not hold up a buffered reply.
+  (def- test-http-head-split ((port i64)) -> bool !io
+    (let ((fd (connect port)))
+      (send-wire fd "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r")
+      (expect-wire fd (response 200 "/first" t nil) "HTTP flush before partial head")
+      (send-wire fd "\n")
+      (expect-wire fd (response 200 "/last" nil nil) "HTTP split delimiter")
+      (expect-closed fd)))
+
+  ;; Check framing across a large-body write, bodyless status, HEAD, and caller header overrides.
+  (def- test-http-bypass ((port i64)) -> bool !io
+    (let ((fd (connect port)))
+      (send-wire fd (cat "GET /overrides HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        "GET /inline HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        "GET /empty HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                        "HEAD /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+      (expect-wire fd (cat (response 200 "/overrides" t nil) (response 200 (doubled "abcd" 12) t nil)
+                        (response 200 (doubled "abcd" 13) t nil)
+                        "HTTP/1.1 204 No Content\r\nx-content-type-options: nosniff\r\nconnection: keep-alive\r\n\r\n"
+                        (response 200 "/last" nil t)) "HTTP bypass framing and order")
+      (expect-closed fd)))
+
+  ;; Repeated sequential keep-alive requests exercising the 1-copy ka-cl-tail fast path (lengths 1..127 and 128),
+  ;; dynamic-URL req-memo miss hysteresis (>= 4 misses), 1-packet zero-Result-box read, and split keep-alive fallback.
+  (def ka-seq-loop ((fd i64) (paths (list str))) -> bool !io
+    (if (null paths)
+      t
+      (let ((p (car paths)))
+        (send-wire fd (cat "GET " p " HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+        (expect-wire fd (response 200 p t nil) (cat "HTTP sequential KA " p))
+        (ka-seq-loop fd (cdr paths)))))
+
+  ;; Exercise sequential non-pipelined keep-alive paths across req-memo hits, dynamic misses (>= 4), ka-cl-tail
+  ;; boundaries (1, 127, 128), and a split 2-packet keep-alive request after since-ms > 0.
+  (def- test-http-ka-fast-paths ((port i64)) -> bool !io
+    (let* ((p127 (cat "/" (sub (doubled "abcdefgh" 4) 0 126)))
+           (p128 (cat "/" (sub (doubled "abcdefgh" 4) 0 127)))
+           (fd (connect port)))
+      ;; Repeated identical request (req-memo hit), then 8 distinct dynamic requests (exceeds 4-miss hysteresis + 1/127/128).
+      (ka-seq-loop fd (list "/" "/" "/a" "/bb" "/ccc" "/dddd" "/eeeee" "/ffffff" p127 p128 "/after"))
+      ;; Split 2-packet request on the same established keep-alive connection (exercises read-head-chunks fallback).
+      (send-wire fd "GET /split-ka HTTP/1.1\r\nHost: ")
+      (send-wire fd "localhost\r\nConnection: close\r\n\r\n")
+      (expect-wire fd (response 200 "/split-ka" nil nil) "HTTP split keep-alive fallback")
+      (expect-closed fd)))
+
+  ;; Run persistent and terminal HTTP cases against a real ACR listener.
+  (def test-http () -> bool (!io !fs-ro !actors)
+    (match (srv/web-server-start 0 echo-http)
+      ((res/Err e) (error e))
+      ((res/Ok server)
+       (let ((p (srv/web-server-port server)))
+         (test-http-batch p 2)
+         (test-http-batch p 8)
+         (test-http-batch p 16)
+         (test-http-batch p 90)
+         (test-http-ka-fast-paths p)
+         (test-http-terminal p "GET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" 200 "/last")
+         (test-http-terminal p (cat "GET /invalid HTTP/1.1\r\nHost: localhost\r\nX-Test: " (bytes-byte 127) "\r\n\r\n") 400 "Bad Request")
+         (test-http-terminal p "GET /bad-response HTTP/1.1\r\nHost: localhost\r\n\r\n" 500 "Internal Server Error")
+         (test-http-terminal p "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n" 411 "Length Required")
+         (test-http-crash p)
+         (test-http-terminal p "GET /asset HTTP/1.1\r\nHost: localhost\r\n\r\n" 404 "Asset Not Found")
+         (test-http-continue p)
+         (test-http-head-split p)
+         (test-http-bypass p)
+         (let ((fd (connect p)))
+           (send-wire fd "GET /before-stop HTTP/1.1\r\nHost: localhost\r\n\r\n")
+           (expect-wire fd (response 200 "/before-stop" t nil) "HTTP worker established before stop")
+           (srv/web-server-stop server)
+           (expect-closed fd))))))
+)

@@ -1,0 +1,100 @@
+;;; perf_http_alnr regression helpers: alnr.
+
+(module perf_http_alnr_mods.alnr
+  (export test-alnr)
+  (import result :as res)
+  (import web.aln_rpc :as alnr)
+  (import web.rpc_dsl :as rpc)
+  (import web.rpc_net :as rnet)
+  (import web.types :as wt)
+  (import perf_http_alnr_mods.wire :only (connect send-wire expect-wire expect-closed))
+
+  ;; Encode canonical frames through the public codec as a wire equality oracle.
+  (def- frame ((kind i64) (flags i64) (sid i64) (body str)) -> str
+    (match (alnr/alnr-encode-frame (alnr/make-alnrframe kind flags sid body) (alnr/ALNR-DEFAULT-MAX-FRAME))
+      ((res/Err e) (error e))
+      ((res/Ok wire) wire)))
+
+  ;; Wrap a unary echo request, setting HAS_DEADLINE consistently with the payload.
+  (def- (request-frame-dl !e) ((svc (rpc/RpcService !e)) (sid i64) (body str) (dl i64)) -> str
+    (let ((has-dl (fx> dl 0)))
+      (match (alnr/alnr-encode-req-open (alnr/make-alnrreqopen (rpc/rpcservice-id svc) 1
+                                        (rpc/rpcservice-schema-hash svc) dl 1 65536 nil body) has-dl)
+        ((res/Err e) (error e))
+        ((res/Ok pl) (frame (alnr/ALNR-K-REQ-OPEN)
+                       (if has-dl (fxor (alnr/ALNR-F-FIN) (alnr/ALNR-F-HAS-DEADLINE)) (alnr/ALNR-F-FIN)) sid pl)))))
+
+  ;; Use the default deadline for ordinary requests, exercising the fast decoder.
+  (def- (request-frame !e) ((svc (rpc/RpcService !e)) (sid i64) (body str)) -> str
+    (request-frame-dl svc sid body 0))
+
+  ;; Generate the exact unary echo response, including credits and FIN.
+  (def- ok-frame ((sid i64) (body str)) -> str
+    (match (alnr/alnr-encode-resp-ok (alnr/make-alnrrespok 1 65536 nil body))
+      ((res/Err e) (error e))
+      ((res/Ok pl) (frame (alnr/ALNR-K-RESP-OK) (alnr/ALNR-F-FIN) sid pl))))
+
+  ;; Generate an expected terminal protocol failure, including the last accepted stream ID.
+  (def- goaway ((sid i64) (code i64) (msg str)) -> str
+    (match (alnr/alnr-encode-goaway sid code msg)
+      ((res/Err e) (error e))
+      ((res/Ok pl) (frame (alnr/ALNR-K-GOAWAY) 0 0 pl))))
+
+  ;; Interleave requests and control frames, then split the next header at every byte offset.
+  (def- (test-alnr-split !e) ((port i64) (svc (rpc/RpcService !e)) (split i64)) -> bool !io
+    (if (fx>= split 16)
+      t
+      (let* ((fd (connect port))
+             (ping (frame (alnr/ALNR-K-PING) 0 0 "12345678"))
+             (pong (frame (alnr/ALNR-K-PONG) 0 0 "12345678"))
+             (third (request-frame svc 5 "three")))
+        (send-wire fd (cat (request-frame svc 1 "one") ping (request-frame svc 3 "two") (sub third 0 split)))
+        (expect-wire fd (cat (ok-frame 1 "one") pong (ok-frame 3 "two")) "ALNR drain before partial header")
+        (send-wire fd (sub third split 17))
+        (send-wire fd (cat (sub third 17 (len third)) (goaway 0 0 "bye")))
+        (expect-wire fd (ok-frame 5 "three") "ALNR split frame before graceful GOAWAY")
+        (expect-closed fd)
+        (test-alnr-split port svc (fx+ split 1)))))
+
+  ;; Drain successful responses before terminating on an oversized or unsupported frame.
+  (def- (test-alnr-terminal !e) ((port i64) (svc (rpc/RpcService !e)) (terminal str) (code i64) (msg str)) -> bool !io
+    (let ((fd (connect port)))
+      (send-wire fd (cat (request-frame svc 1 "accepted") terminal (request-frame svc 3 "ignored")))
+      (expect-wire fd (cat (ok-frame 1 "accepted") (goaway 1 code msg)) "ALNR terminal ordering")
+      (expect-closed fd)))
+
+  ;; Test both REQ_OPEN decoders by varying the deadline field of the crashing second call.
+  (def- (test-alnr-crash !e) ((port i64) (svc (rpc/RpcService !e)) (dl i64)) -> bool !io
+    (let ((fd (connect port)))
+      (send-wire fd (cat (request-frame svc 1 "first") (request-frame-dl svc 3 "crash" dl)))
+      (expect-wire fd (ok-frame 1 "first") "ALNR first response before handler crash")
+      (expect-closed fd)))
+
+  ;; Exercise ordered multiplexed unary replies and verify unsupported streaming frames fail closed.
+  (def test-alnr () -> bool (!io !fs-ro !actors)
+    (match (rpc/rpc-service-build "alien.test.v1" "Echo"
+             (list (rpc/make-rpcmethod 1 "echo" (rpc/RpcUnary) (rpc/AuthRead) 2000 t
+                     (lambda ((body str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr)
+                       (if (equal body "crash") (error "ALNR handler crash") (res/Ok body))))))
+      ((res/Err e) (error e))
+      ((res/Ok svc)
+       (match (rnet/alnr-server-start 0 1 svc)
+         ((res/Err e) (error e))
+         ((res/Ok server)
+          (let* ((port (rnet/alnr-server-port server))
+                 (ping (frame (alnr/ALNR-K-PING) 0 0 "12345678"))
+                 (oversized (cat (sub ping 0 12) (bytes-u32 (fx+ (alnr/ALNR-DEFAULT-MAX-FRAME) 1)))))
+            (test-alnr-split port svc 1)
+            (test-alnr-crash port svc 0)
+            (test-alnr-crash port svc 1000)
+            (test-alnr-terminal port svc oversized (wt/RPC-INVALID-ARGUMENT) "invalid frame")
+            (test-alnr-terminal port svc (frame (alnr/ALNR-K-STREAM-DATA) 1 1 (alnr/alnr-encode-stream-data "data"))
+              (wt/RPC-UNIMPLEMENTED) "unsupported frame kind")
+            (test-alnr-terminal port svc (frame (alnr/ALNR-K-CANCEL) 0 1 "")
+              (wt/RPC-UNIMPLEMENTED) "unsupported frame kind")
+            (let ((fd (connect port)))
+              (send-wire fd ping)
+              (expect-wire fd (frame (alnr/ALNR-K-PONG) 0 0 "12345678") "ALNR worker established before stop")
+              (rnet/alnr-server-stop server)
+              (expect-closed fd))))))))
+)

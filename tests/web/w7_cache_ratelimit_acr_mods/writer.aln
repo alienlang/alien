@@ -1,0 +1,47 @@
+;;; w7_cache_ratelimit_acr regression helpers: writer.
+
+(module w7_cache_ratelimit_acr_mods.writer
+  (export mock-writer-loop mock-l2-writer-loop)
+  (import web.cache :as wc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Persistence Attach Protocol, Mock Writer & 50 ms Monotonic Writer Probe
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mock persistence writer: honors PersistWriterStart, acks or holds puts/dels/purges according to hold-p.
+  (def mock-writer-loop ((gref wc/CacheGateRef) (tok i64) (sid i64) (hold-p bool)) -> bool (!actors !try)
+    (let (((me (pid wc/CachePersistMsg)) (self)))
+      (recv-match
+        ((wc/PersistStop) t)
+        ((wc/PersistWriterStart t1 reply-to)
+         (if (fx= t1 tok) (wc/cache-writer-reply-started! reply-to gref tok sid me) nil)
+         (mock-writer-loop gref tok sid hold-p))
+        ((wc/PersistPut seq _k _t _v _ttl sh)
+         (if (not hold-p) (wc/cache-persist-reply-done! sh seq) nil)
+         (mock-writer-loop gref tok sid hold-p))
+        ((wc/PersistDel seq _k sh)
+         (if (not hold-p) (wc/cache-persist-reply-done! sh seq) nil)
+         (mock-writer-loop gref tok sid hold-p))
+        ((wc/PersistPurge seq _t sh)
+         (if (not hold-p) (wc/cache-persist-reply-done! sh seq) nil)
+         (mock-writer-loop gref tok sid hold-p)))))
+
+  ;; Mock persistence writer that also emits a stale PersistFailed for unknown seq=99999 (L2 regression).
+  (def mock-l2-writer-loop ((gref wc/CacheGateRef) (tok i64) (sid i64)) -> bool (!actors !try)
+    (let (((me (pid wc/CachePersistMsg)) (self)))
+      (recv-match
+        ((wc/PersistStop) t)
+        ((wc/PersistWriterStart t1 reply-to)
+         (if (fx= t1 tok) (wc/cache-writer-reply-started! reply-to gref tok sid me) nil)
+         (mock-l2-writer-loop gref tok sid))
+        ((wc/PersistPut seq _k _t _v _ttl sh)
+         (wc/cache-persist-reply-failed! sh 99999)
+         (wc/cache-persist-reply-done! sh seq)
+         (mock-l2-writer-loop gref tok sid))
+        ((wc/PersistDel seq _k sh)
+         (wc/cache-persist-reply-done! sh seq)
+         (mock-l2-writer-loop gref tok sid))
+        ((wc/PersistPurge seq _t sh)
+         (wc/cache-persist-reply-done! sh seq)
+         (mock-l2-writer-loop gref tok sid)))))
+)
