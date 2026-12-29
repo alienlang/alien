@@ -1069,22 +1069,37 @@
       (let (((v !f64-vec) (f64-vec-set v i (f64 (fx- (fxand i 15) 8)))))
         (q4-table (f64-vec-set v (fx+ i 256) (f64 (fx- (fxshr i 4) 8))) (fx+ i 1)))))
 
+  ;; The accessors of the GGML formats again, for addresses from 2^60 on, which an i64 cannot hold. AArch64 heap addresses
+  ;; are that high when they have a tag in the top byte. Such an address costs a check per access, hence the two sets.
+  (def- q8-0-weight-tagged ((q int) (b i64) (k i64)) -> f64 !ffi
+    (f64 (fx- (fxxor (ffi-read-u8 q (fx+ (fx* b 34) (fx+ k 2))) 128) 128)))
+  ;; As q4-0-weight.
+  (def- q4-0-weight-tagged ((q int) (b i64) (k i64)) -> f64 !ffi
+    (if (fx< k 16)
+      (f64 (fx- (fxand (ffi-read-u8 q (fx+ (fx* b 18) (fx+ k 2))) 15) 8))
+      (f64 (fx- (fxshr (ffi-read-u8 q (fx+ (fx* b 18) (fx- k 14))) 4) 8))))
+  ;; As q8-0-scale, q4-0-scale and x32@.
+  (def- q8-0-scale-tagged ((q int) (b i64)) -> f64 !ffi (f16-bits->f32 (ffi-read-u16 q (fx* b 34))))
+  (def- q4-0-scale-tagged ((q int) (b i64)) -> f64 !ffi (f16-bits->f32 (ffi-read-u16 q (fx* b 18))))
+  (def- x32-tagged@ ((x int) (b i64) (k i64)) -> f64 !ffi (ffi-read-f32 x (fx+ (fx* b 128) (fx* k 4))))
+
   ;; Defines (name q scales x n) -> f64 = sum over blocks of scale * (weights . x). Each full block runs 32 constant
   ;; lanes in eight interleaved sums, so address checks happen once per call. A partial last block uses its leading
-  ;; weights in order. Rows of at least least elements read their weights, which are exact either way, from a table.
-  (defmacro def-quant-dot (name scale weight slot table lanes least)
+  ;; weights in order. `at` is the type of the addresses and x@ reads x. Rows of at least least elements read their
+  ;; weights, which are exact either way, from a table. A nil slot leaves the table out.
+  (defmacro def-quant-dot (name at scale weight x@ slot table lanes least)
     (let* ((partial (sym (cat (str name) "-partial")))
            (blocks (sym (cat (str name) "-blocks")))
            (looked (sym (cat (str name) "-looked")))
            (direct (lambda (k) `(,weight q b ,k)))
            (lookup (lambda (k) `(f64-vec-ref tab (,slot q b ,k))))
            (sum4 (lambda (term k)
-                   `(f64-fma ,(term (fx+ k 24)) (x32@ x b ,(fx+ k 24))
-                             (f64-fma ,(term (fx+ k 16)) (x32@ x b ,(fx+ k 16))
-                                      (f64-fma ,(term (fx+ k 8)) (x32@ x b ,(fx+ k 8))
-                                               (f64* ,(term k) (x32@ x b ,k)))))))
+                   `(f64-fma ,(term (fx+ k 24)) (,x@ x b ,(fx+ k 24))
+                             (f64-fma ,(term (fx+ k 16)) (,x@ x b ,(fx+ k 16))
+                                      (f64-fma ,(term (fx+ k 8)) (,x@ x b ,(fx+ k 8))
+                                               (f64* ,(term k) (,x@ x b ,k)))))))
            (loop (lambda (fname extra term)
-                   `(def- ,fname (,@(if extra '((tab &f64-vec)) nil) (q i64) (scales i64) (x i64) (b i64) (e i64) (acc f64))
+                   `(def- ,fname (,@(if extra '((tab &f64-vec)) nil) (q ,at) (scales ,at) (x ,at) (b i64) (e i64) (acc f64))
                         -> f64 !ffi
                       (if (fx>= b e) acc
                         (let* ((s0 (f64+ ,(sum4 term 0) ,(sum4 term 1))) (s1 (f64+ ,(sum4 term 2) ,(sum4 term 3)))
@@ -1092,33 +1107,38 @@
                           (,fname ,@(if extra '(tab) nil) q scales x (fx+ b 1) e
                                   (f64-fma (,scale scales b) (f64+ (f64+ s0 s1) (f64+ s2 s3)) acc))))))))
       `(progn
-         (def- ,partial ((q i64) (x i64) (b i64) (k i64) (n i64) (s f64)) -> f64 !ffi
+         (def- ,partial ((q ,at) (x ,at) (b i64) (k i64) (n i64) (s f64)) -> f64 !ffi
            (if (fx>= k n) s
-             (,partial q x b (fx+ k 1) n (f64-fma (,weight q b k) (x32@ x b k) s))))
+             (,partial q x b (fx+ k 1) n (f64-fma (,weight q b k) (,x@ x b k) s))))
          ,(loop blocks nil direct)
-         ,(loop looked t lookup)
-         (def- ,name ((q i64) (scales i64) (x i64) (n i64)) -> f64 !ffi
+         ,@(if slot (list (loop looked t lookup)) nil)
+         (def- ,name ((q ,at) (scales ,at) (x ,at) (n i64)) -> f64 !ffi
            (if (fx<= n 0) 0.0
              (let* ((e (fxshr n 5)) (left (fxand n 31))
-                    (acc (if (and (fx>= n ,least) (heap-open?))
-                           (with-arena (,looked (,table (f64-vec-make ,lanes 0.0) 0) q scales x 0 e 0.0))
-                           (,blocks q scales x 0 e 0.0))))
+                    (acc ,(if slot
+                            `(if (and (fx>= n ,least) (heap-open?))
+                               (with-arena (,looked (,table (f64-vec-make ,lanes 0.0) 0) q scales x 0 e 0.0))
+                               (,blocks q scales x 0 e 0.0))
+                            `(,blocks q scales x 0 e 0.0))))
                (if (fx= left 0) acc
                  (f64-fma (,scale scales e) (,partial q x e 0 left 0.0) acc))))))))
 
-  ;; Block loops of the three weight formats.
-  (def-quant-dot q8-0-dot q8-0-scale q8-0-weight q8-0-slot q8-table 256 1024)
-  (def-quant-dot q4-0-dot q4-0-scale q4-0-weight q4-0-slot q4-table 512 1024)
-  (def-quant-dot q4-g32-dot q4-g32-scale q4-g32-weight q4-g32-slot q4-table 512 1024)
+  ;; Block loops of the three weight formats, and of the GGML formats at tagged addresses, which use no table.
+  (def-quant-dot q8-0-dot i64 q8-0-scale q8-0-weight x32@ q8-0-slot q8-table 256 1024)
+  (def-quant-dot q4-0-dot i64 q4-0-scale q4-0-weight x32@ q4-0-slot q4-table 512 1024)
+  (def-quant-dot q4-g32-dot i64 q4-g32-scale q4-g32-weight x32@ q4-g32-slot q4-table 512 1024)
+  (def-quant-dot q8-0-dot-tagged int q8-0-scale-tagged q8-0-weight-tagged x32-tagged@ nil nil 0 0)
+  (def-quant-dot q4-0-dot-tagged int q4-0-scale-tagged q4-0-weight-tagged x32-tagged@ nil nil 0 0)
 
   ;; Dot product of a GGML Q8_0 row (34-byte blocks: f16 scale, 32 int8 weights) with n f32 values. If n is not a
-  ;; multiple of 32, only the leading weights of the last block are used.
-  (def simd-q8-0-dot-f32 ((q i64) (x i64) (n i64)) -> f64 !ffi
-    (q8-0-dot q q x n))
+  ;; multiple of 32, only the leading weights of the last block are used. Addresses can have a tag in the top byte, which
+  ;; does not change the result.
+  (def simd-q8-0-dot-f32 ((q int) (x int) (n i64)) -> f64 !ffi
+    (if (and (fixnump q) (fixnump x)) (q8-0-dot q q x n) (q8-0-dot-tagged q q x n)))
   ;; Dot product of a GGML Q4_0 row (18-byte blocks: f16 scale, 16 bytes of weights biased by 8) with n f32 values. A
-  ;; partial last block works as in simd-q8-0-dot-f32.
-  (def simd-q4-0-dot-f32 ((q i64) (x i64) (n i64)) -> f64 !ffi
-    (q4-0-dot q q x n))
+  ;; partial last block and tagged addresses work as in simd-q8-0-dot-f32.
+  (def simd-q4-0-dot-f32 ((q int) (x int) (n i64)) -> f64 !ffi
+    (if (and (fixnump q) (fixnump x)) (q4-0-dot q q x n) (q4-0-dot-tagged q q x n)))
   ;; Dot product of a groupwise Q4_G32 row with n f32 values: 16 weight bytes per 32-element group at q, biased by 8,
   ;; and one f32 scale per group at scales.
   (def simd-q4-g32-dot-f32 ((q i64) (scales i64) (x i64) (n i64)) -> f64 !ffi

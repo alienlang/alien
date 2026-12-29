@@ -1,0 +1,845 @@
+;;; tests/ml/rt_aln/parity/test_fast_lowbit_q4_perf.aln -- Q4_0 and Q8_0 verbs of cpu.fast_lowbit_gemm
+;;;
+;;; Every result comes through a verb, by registry or by static tag, and is compared with a scalar model that reads one
+;;; weight at a time from the GGML block definition. The same verbs run in five ways:
+;;;   before, before 8T   the portable block dot products, which is what the runtime uses without the v128 leaves
+;;;   after, after 8T     the leaves of ext/ml/rt_aln/cpu/q4_simd_fast.als
+;;;   static              dispatch-tag, which cpu.static_dispatch calls; it must give the bits of the registry
+;;; The leaves are freestanding, so the suite compiles them with the compiler under test, links a shared object with the
+;;; host C compiler and names it in ALIEN_ML_QSIMD_LIB. Without that source file, a C compiler or a CPU that runs the
+;;; leaves, the suite prints [SKIP] and checks the portable path alone. All the while the process exports impostors: four
+;;; functions with the names of the leaves that report success and compute nothing. No verb may ever call one. More
+;;; stand-ins, all in Alien-S, show that a library cannot pass off the leaves of one that it needs, that a session looks
+;;; once when eight threads ask at the same time, and that a poisoned session does not look at all. A second
+;;; process hides SSSE3 with a glibc tunable, and must then leave the installed leaves alone.
+;;;
+;;; --bench adds timings after the checks. They are printed, never asserted: the host is shared and the process is not
+;;; pinned. ALIEN_BIN names another compiler than build/alien.
+;;;
+;;; --serial runs the same checks without worker threads, passes the leaves in by address and closes their library. It is
+;;; the mode for Valgrind with --leak-check=full --show-leak-kinds=all: a pool keeps its state words for the life of the
+;;; process, the C library keeps the thread storage of exited workers, and an installed library stays open on purpose. None
+;;; of them is a verb's leak.
+
+(import cpu.fast_lowbit_gemm :as fast)
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-chdir "chdir" ((path c-str)) -> i32)
+(extern-c c-fegetround "fegetround" () -> i32)
+(extern-c c-usleep "usleep" ((us u32)) -> i32)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+
+;; Stops the suite at the first mismatch.
+(def- check ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "GGML verb mismatch: " label))))
+
+;; Unwraps a runtime result, keeping its error code in the failure text.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Error code of a result, or "ok".
+(def- code-of ((r (pair sym any))) -> str (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))))
+
+;; Allocates a zeroed host tensor.
+(def- tensor ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (need (rt/rt-tensor-alloc! st dt shape nil) "allocate"))
+
+;; Handle text for verb arguments, and host pointer.
+(def- h ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+(def- p ((x rt/TensorSlot)) -> i64 (rt/tensorslot-host-ptr x))
+
+;; Calls f on each element of xs.
+(def- (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (f (car xs)) (each (cdr xs) f))))
+
+;; Frees tensors.
+(def- free-all! ((st rt/RtState) (xs (list rt/TensorSlot))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (need (rt/rt-tensor-free! st (rt/tensorslot-handle (car xs))) "free") (free-all! st (cdr xs)))))
+
+;; ---- Scalar model ----
+
+;; Bytes of one block, and of a row of k weights.
+(def- block-bytes ((q4 bool)) -> i64 (if q4 18 34))
+(def- row-bytes ((q4 bool) (k i64)) -> i64 (fx* (fx/ (fx+ k 31) 32) (block-bytes q4)))
+
+;; Value of weight j of the row at w: the block's binary16 scale times a biased nibble or a signed byte.
+(def- weight ((q4 bool) (w i64) (j i64)) -> f64 !ffi
+  (let* ((b (fx+ w (fx* (fx/ j 32) (block-bytes q4)))) (i (fxmod j 32))
+         (v (cond
+              ((not q4) (let ((x (ffi-read-u8 b (fx+ 2 i)))) (if (fx> x 127) (fx- x 256) x)))
+              ((fx< i 16) (fx- (fxmod (ffi-read-u8 b (fx+ 2 i)) 16) 8))
+              (t (fx- (fx/ (ffi-read-u8 b (fx- i 14)) 16) 8)))))
+    (f64* (f16-bits->f32 (ffi-read-u16 b 0)) (f64 v))))
+
+;; Absolute value.
+(def- fabs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+
+;; Stores the in-order f64 sum of the k terms at out[0] and the sum of their absolute values at out[8].
+(def- model-cell! ((q4 bool) (a i64) (w i64) (j i64) (k i64) (sum f64) (mag f64) (out i64)) -> i64 !ffi
+  (if (fx= j k) (progn (ffi-write-f64 out 0 sum) (ffi-write-f64 out 8 mag) 0)
+    (let ((v (f64* (ffi-read-f32 a (fx* j 4)) (weight q4 w j))))
+      (model-cell! q4 a w (fx+ j 1) k (f64+ sum v) (f64+ mag (fabs v)) out))))
+
+;; Fills cells [i, m * n) of the model.
+(def- model! ((q4 bool) (n i64) (k i64) (a i64) (w i64) (out i64) (i i64) (cells i64)) -> i64 !ffi
+  (if (fx= i cells) 0
+    (progn
+      (model-cell! q4 (fx+ a (fx* (fx* (fx/ i n) k) 4)) (fx+ w (fx* (fxmod i n) (row-bytes q4 k))) 0 k 0.0 0.0 (fx+ out (fx* i 16)))
+      (model! q4 n k a w out (fx+ i 1) cells))))
+
+;; ---- Inputs ----
+
+;; Next state of a 31-bit linear congruential generator, and 15 well mixed bits of a state.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+(def- r15 ((x i64)) -> i64 (fxshr x 16))
+
+;; Fills f32 values: multiples of 0.5 in [-4, 4) when exact, else values that use the whole mantissa.
+(def- fill-f32! ((d i64) (exact bool) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn
+      (ffi-write-f32 d (fx* i 4)
+        (if exact (f64* 0.5 (f64 (fx- (fxand (r15 x) 15) 8))) (f64/ (f64 (fx- (r15 x) 16384)) 4099.0)))
+      (fill-f32! d exact (fx+ i 1) n (lcg x)))))
+
+;; Fills blocks with random weight bytes. Exact scales are plus or minus 0.5, 1 or 2; others are any binary16 value of
+;; magnitude below 2, subnormals included.
+(def- fill-blocks! ((d i64) (q4 bool) (exact bool) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((r (r15 x)))
+      (cond
+        ((fx= (fxmod i (block-bytes q4)) 0)
+         (progn
+           (ffi-write-u16 d i (fx+ (fx* (fxand r 1) 32768) (if exact (fx* (fx+ 14 (fxmod (fxshr r 1) 3)) 1024) (fxshr r 1))))
+           (fill-blocks! d q4 exact (fx+ i 2) n (lcg x))))
+        (t (progn (ffi-write-u8 d i (fxand r 255)) (fill-blocks! d q4 exact (fx+ i 1) n (lcg x))))))))
+
+;; ---- Parity ----
+
+;; One way to run the verbs: its label, its registry, or nil for the static tags, and its state. With `like` it must
+;; reproduce the bits of the latest way without, which has the same kernels on one thread. Otherwise the model decides.
+(struct Way (label str) (reg (? rt/VerbRegistry)) (st rt/RtState) (like bool))
+
+;; Calls a verb one way.
+(def- call-verb ((w Way) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (let ((reg (way-reg w)))
+    (if (null reg) (fast/dispatch-tag (way-st w) (fast/verb-tag verb) args) (rt/verb-dispatch reg (way-st w) verb args))))
+
+;; One problem: m = 0 marks a GEMV.
+(struct Case (q4 bool) (m i64) (n i64) (k i64) (exact bool))
+
+;; Text that names a problem, and the verb that computes it.
+(def- describe ((c Case)) -> str
+  (cat (if (case-q4 c) "Q4_0 " "Q8_0 ") (if (fx= (case-m c) 0) "GEMV " (cat "GEMM " (str (case-m c)) "x")) (str (case-n c)) "x"
+       (str (case-k c)) (if (case-exact c) " exact" " rounded")))
+(def- verb-of ((c Case)) -> str
+  (cat (if (case-q4 c) "QUANT_Q4_0_" "QUANT_Q8_0_") (if (fx= (case-m c) 0) "GEMV_FAST" "GEMM_FAST")))
+
+;; Copies an operand into another state, since handles belong to one session.
+(def- copy-in ((st rt/RtState) (x rt/TensorSlot)) -> rt/TensorSlot !ffi
+  (let ((d (tensor st (rt/tensorslot-dtype x) (rt/tensorslot-shape x))))
+    (rt/rt-memcpy (p d) (p x) (rt/tensorslot-nbytes x))
+    d))
+
+;; Runs a problem one way into a y that starts out as NaN, and copies the result to out.
+(def- run-way! ((w Way) (c Case) (a rt/TensorSlot) (q rt/TensorSlot) (out i64)) -> i64 (!ffi !dyn)
+  (let* ((st (way-st w)) (m (case-m c)) (n (case-n c)) (k (case-k c)) (gemv (fx= m 0)) (a2 (copy-in st a)) (q2 (copy-in st q))
+         (y (tensor st (rt/DT-F32) (if gemv (list n) (list m n)))) (label (cat (way-label w) " " (describe c))))
+    (rt/rt-memset (p y) 255 (rt/tensorslot-nbytes y))
+    (check (equal 0 (need (call-verb w (verb-of c)
+                            (if gemv (list (h q2) (h a2) (h y) (str n) (str k))
+                              (list (h a2) (h q2) (h y) (str m) (str n) (str k)))) label))
+           (cat label " result"))
+    (check (and (ffi-memeq (p a) 0 (p a2) 0 (rt/tensorslot-nbytes a)) (ffi-memeq (p q) 0 (p q2) 0 (rt/tensorslot-nbytes q)))
+           (cat label " changed an operand"))
+    (rt/rt-memcpy out (p y) (rt/tensorslot-nbytes y))
+    (free-all! st (list a2 q2 y))))
+
+;; Requires each cell to equal the model, or for rounded inputs to lie within 2^-21 of the sum of absolute terms. Random
+;; rounding errors mostly cancel, so this is far tighter than the guaranteed bound, which error-bound checks.
+(def- compare! ((label str) (exact bool) (got i64) (want i64) (i i64) (cells i64)) -> i64 !ffi
+  (if (fx= i cells) 0
+    (let* ((g (ffi-read-f32 got (fx* i 4))) (w (ffi-read-f64 want (fx* i 16))) (d (fabs (f64- g w)))
+           (tol (if exact 0.0 (f64* 0.000000476837158203125 (ffi-read-f64 want (fx+ (fx* i 16) 8))))))
+      (check (or (f64< d tol) (f64= d tol)) (cat label " cell " (str i) ": got " (f64->str g) ", want " (f64->str w)))
+      (compare! label exact got want (fx+ i 1) cells))))
+
+;; Runs a problem every way. prev holds the result of the latest one-thread way.
+(def- run-ways! ((ways (list Way)) (c Case) (a rt/TensorSlot) (q rt/TensorSlot) (want i64) (prev i64) (got i64)) -> i64 (!ffi !dyn)
+  (if (null ways) 0
+    (let* ((w (car ways)) (cells (fx* (if (fx= (case-m c) 0) 1 (case-m c)) (case-n c))) (label (cat (way-label w) " " (describe c))))
+      (run-way! w c a q (if (way-like w) got prev))
+      (if (way-like w)
+        (check (ffi-memeq prev 0 got 0 (fx* cells 4)) (cat label " differs from one thread"))
+        (compare! label (case-exact c) prev want 0 cells))
+      (run-ways! (cdr ways) c a q want prev got))))
+
+;; Builds one problem and runs it every way. Weights alternate between the flat and the [N, row bytes] shape.
+(def- run-case ((ways (list Way)) (c Case)) -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1)) (q4 (case-q4 c)) (m (if (fx= (case-m c) 0) 1 (case-m c))) (n (case-n c)) (k (case-k c)) (cells (fx* m n))
+         (seed (fx+ (fx* m 7919) (fx+ (fx* n 104729) k))) (rb (row-bytes q4 k))
+         (a (tensor st (rt/DT-F32) (if (fx= (case-m c) 0) (list k) (list m k))))
+         (q (tensor st (rt/DT-U8) (if (fx= (fxand n 1) 0) (list n rb) (list (fx* n rb)))))
+         (want (tensor st (rt/DT-F64) (list cells 2))) (prev (tensor st (rt/DT-F32)
+         (list cells))) (got (tensor st (rt/DT-F32) (list cells))))
+    (fill-f32! (p a) (case-exact c) 0 (fx* m k) (lcg seed))
+    (fill-blocks! (p q) q4 (case-exact c) 0 (fx* n rb) (lcg (fx+ seed 1)))
+    (model! q4 n k (p a) (p q) (p want) 0 cells)
+    (run-ways! ways c a q (p want) (p prev) (p got))
+    (rt/rt-state-destroy! st)))
+
+;; Both formats of each (m n k), with exact and rounded operands. Returns the number of problems.
+(def- run-shapes ((ways (list Way)) (shapes (list (list i64))) (count i64)) -> i64 (!ffi !dyn)
+  (if (null shapes) count
+    (let* ((d (car shapes)) (go (lambda ((q4 bool) (exact bool)) (run-case ways (make-case q4 (car d) (cadr d) (nth 2 d) exact)))))
+      (go t t) (go t nil) (go nil t) (go nil nil)
+      (run-shapes ways (cdr shapes) (fx+ count 4)))))
+
+;; Units, partial blocks and tiles, both sides of the leaf's 128-row and 512-depth blocks, and the smallest products that
+;; run on a leaf: more than 96 terms in whole blocks, or 256 in partial ones.
+(def- SMALL () -> (list (list i64))
+  '((1 1 1) (1 4 32) (2 4 31) (3 5 33) (1 7 100) (4 8 64) (0 1 1) (0 2 32) (0 3 31)))
+(def- ODD () -> (list (list i64))
+  '((5 3 65) (7 11 547) (13 9 97) (129 6 63) (3 131 40) (1 9 31) (29 9 1) (0 4 32) (0 9 31) (0 129 2) (0 5 97) (0 9 129) (0 17 4129)))
+;; Large enough for eight chunks: cut by columns, by rows (one short panel) and by GEMV outputs.
+(def- LARGE () -> (list (list i64)) '((64 96 1024) (129 37 513) (400 3 600) (257 5 1030) (0 1001 2049) (0 4096 97)))
+
+;; An infinite scale reaches every cell of its column and no other cell.
+(def- infinite-scale ((w Way) (q4 bool)) -> i64 (!ffi !dyn)
+  (let* ((st (way-st w)) (rb (row-bytes q4 40)) (a (tensor st (rt/DT-F32) (list 3 40))) (q (tensor st (rt/DT-U8) (list 5 rb)))
+         (y (tensor st (rt/DT-F32) (list 3 5))))
+    (fill-f32! (p a) t 0 120 7)
+    (fill-blocks! (p q) q4 t 0 (fx* 5 rb) 9)
+    (ffi-write-u16 (p q) (fx* 2 rb) 31744)
+    (need (call-verb w (verb-of (make-case q4 3 5 40 t))
+    (list (h a) (h q) (h y) "3" "5" "40")) "infinite scale")
+    (infinite-cells (p y) (way-label w) 0)
+    (free-all! st (list a q y))))
+(def- infinite-cells ((y i64) (label str) (i i64)) -> i64 !ffi
+  (if (fx= i 15) 0
+    (let* ((v (ffi-read-f32 y (fx* i 4))) (finite (f64= (f64- v v) 0.0)))
+      (check (if (fx= (fxmod i 5) 2) (not finite) finite) (cat label " infinite scale, cell " (str i)))
+      (infinite-cells y label (fx+ i 1)))))
+
+;; ---- Refused calls ----
+
+;; Requires the code from each (verb code arg ...) call and a y that still holds its fill.
+(def- refuse! ((w Way) (y rt/TensorSlot) (calls (list (list str)))) -> i64 (!ffi !dyn)
+  (if (null calls) 0
+    (let* ((c (car calls)) (got (code-of (call-verb w (car c) (cddr c)))))
+      (check (equal got (cadr c)) (cat (way-label w) " " (str c) " gave " got))
+      (check (fx= (ffi-read-u32 (p y) 0) 4294967295) (cat (way-label w) " " (str c) " wrote y"))
+      (refuse! w y (cdr calls)))))
+
+;; Bad arguments of the four verbs, K-quant tensors, and a poisoned state. Refused calls allocate nothing.
+(def- refusals ((w Way)) -> i64 (!ffi !dyn)
+  (let* ((st (way-st w)) (f32 (rt/DT-F32)) (u8 (rt/DT-U8)) (a (tensor st f32 (list 2 256)))
+         (x (tensor st f32 (list 256))) (y (tensor st f32 (list 2 2)))
+         (v (tensor st f32 (list 2))) (q4 (tensor st u8 (list 288))) (q8 (tensor st u8 (list 2 272))) (q2k (tensor st u8 (list 168)))
+         (q3k (tensor st u8 (list 220))) (one-row (tensor st u8 (list 144)))
+         (odd-size (tensor st u8 (list 290))) (a0 (tensor st f32 (list 0 256))) (y0 (tensor st f32 (list 0 2))) (yn0 (tensor st f32 (list 2 0)))
+         (w0 (tensor st u8 (list 0))) (v0 (tensor st f32 (list 0))) (turned (tensor st u8 (list 272 2))) (next (fx+ 1 (rt/tensorslot-handle turned)))
+         (g4 "QUANT_Q4_0_GEMM_FAST") (g8 "QUANT_Q8_0_GEMM_FAST") (v4 "QUANT_Q4_0_GEMV_FAST") (v8 "QUANT_Q8_0_GEMV_FAST")
+         (ia "ERR_INVALID_ARG") (sh "ERR_SHAPE"))
+    (rt/rt-memset (p y) 255 16)
+    (rt/rt-memset (p v) 255 8)
+    (refuse! w y
+      (list (list g4 ia) (list g4 ia (h a) (h q4) (h y) "2" "2") (list g4 ia (h a) (h q4) (h y) "2" "2" "256" "0")
+            (list g4 ia (h a) (h q4) (h y) "2" "2" "k")
+            (list g8 sh (h a) (h q8) (h y) "2" "-2" "256") (list g4 sh (h a) (h q4) (h y) "2" "2" "0") (list g4 sh (h a) (h q4) (h y) "2" "2" "-1")
+            (list g4 "ERR_NOT_FOUND" "999999" (h q4) (h y) "2" "2" "256") (list g4 "ERR_DTYPE" (h q4) (h q4) (h y) "2" "2" "256")
+            (list g4 "ERR_DTYPE" (h a) (h a) (h y) "2" "2" "256") (list g4 "ERR_DTYPE" (h a) (h q4) (h q8) "2" "2" "256")
+            (list g4 sh (h x) (h q4) (h y) "2" "2" "256") (list g4 sh (h a) (h q4) (h v) "2" "2" "256")
+            ;; Weights of the other format, of the wrong size or transposed.
+            (list g4 sh (h a) (h q8) (h y) "2" "2" "256") (list g8 sh (h a) (h q4) (h y) "2" "2" "256")
+            (list g8 sh (h a) (h turned) (h y) "2" "2" "256")
+            (list g4 sh (h a) (h one-row) (h y) "2" "2" "256") (list g4 sh (h a) (h odd-size) (h y) "2" "2" "256")
+            (list g4 sh (h a) (h q4) (h y) "2" "1" "256") (list g4 sh (h a) (h q4) (h y) "2" "2" "1152921504606846975")
+            ;; Q2_K and Q3_K blocks have other sizes, and no K-quant has a verb.
+            (list g4 sh (h a) (h q2k) (h y) "2" "2" "256") (list g4 sh (h a) (h q3k) (h y) "2" "2" "256")
+            (list "QUANT_Q4_K_GEMM_FAST" "ERR_UNKNOWN_VERB" (h a) (h q4) (h y) "2" "2" "256")
+            (list "QUANT_Q2_K_GEMM_FAST" "ERR_UNKNOWN_VERB" (h a) (h q2k) (h y) "2" "2" "256")
+            (list "QUANT_Q3_K_GEMM_FAST" "ERR_UNKNOWN_VERB" (h a) (h q3k) (h y) "2" "2" "256")))
+    ;; M or N of 0 with operands of exactly those shapes, so that only the check of the dimensions can refuse them. An
+    ;; empty tensor has 64 bytes behind it, enough for the word that refuse! reads.
+    (rt/rt-memset (p y0) 255 4) (rt/rt-memset (p yn0) 255 4) (rt/rt-memset (p v0) 255 4)
+    (refuse! w y0 (list (list g4 sh (h a0) (h q4) (h y0) "0" "2" "256") (list g8 sh (h a0) (h q8) (h y0) "0" "2" "256")))
+    (refuse! w yn0 (list (list g4 sh (h a) (h w0) (h yn0) "2" "0" "256") (list g8 sh (h a) (h w0) (h yn0) "2" "0" "256")))
+    (refuse! w v0 (list (list v4 sh (h w0) (h x) (h v0) "0" "256") (list v8 sh (h w0) (h x) (h v0) "0" "256")))
+    (refuse! w v
+      (list (list v4 ia) (list v4 ia (h q4) (h x) (h v) "2") (list v8 sh (h q8) (h x) (h v) "2" "1152921504606846975")
+            (list v8 sh (h q8) (h x) (h v) "2" "0")
+            (list v4 sh (h q8) (h x) (h v) "2" "256") (list v4 sh (h q4) (h a) (h v) "2" "256")
+            (list v4 sh (h q4) (h x) (h y) "2" "256")
+            (list v4 "ERR_DTYPE" (h x) (h x) (h v) "2" "256") (list v4 "ERR_DTYPE" (h q4) (h q4) (h v) "2" "256")))
+    ;; A y that is also an operand: a 2 x 2 product of a 2 x 2 a, and x = y with N = K.
+    (refuse! w y (list (list g4 ia (h y) (h (tensor st u8 (list 36))) (h y) "2" "2" "2")))
+    (refuse! w v (list (list v8 ia (h (tensor st u8 (list 68))) (h v) (h v) "2" "2")))
+    (check (fx= (rt/tensorslot-handle (tensor st u8 (list 1))) (fx+ next 2)) "refused calls allocate no tensor")
+    (ffi-write-i64 (rt/rtstate-raw st) 32 4)
+    (refuse! w y (list (list g4 "ERR_SESSION_POISONED" (h a) (h q4) (h y) "2" "2" "256") (list v8 "ERR_SESSION_POISONED")))
+    (ffi-write-i64 (rt/rtstate-raw st) 32 0)
+    0))
+
+;; ---- Error bound ----
+
+;; Guaranteed error of a cell of depth k whose absolute terms add up to s, as cpu.fast_lowbit_gemm states it.
+(def- bound ((k i64) (s f64)) -> f64
+  (let* ((lane (fx/ (fx+ k 3) 4)) (r (f64* (f64 (fx+ (fx+ (if (fx< lane 128) lane 128) (fx/ (fx+ k 511) 512)) 10)) 0.000000059604644775390625)))
+    (f64+ (f64/ (f64* s r) (f64- 1.0 r)) (f64* (f64 k) 0.00000000000000000000000000000000000000000000140129846432481707))))
+
+;; Writes the worst operand for f32 lanes over n values: ones in the first four, then 2^-24 in the first four of every
+;; `step`, and 0 between. A lane that holds 1 loses each 2^-24 to round-to-even.
+(def- fill-worst! ((d i64) (step i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (ffi-write-f32 d (fx* i 4) (cond ((fx< i 4) 1.0) ((fx< (fxmod i step) 4) 0.000000059604644775390625) (t 0.0)))
+           (fill-worst! d step (fx+ i 1) n))))
+
+;; Fills n blocks with weights of 1 and scales of 1.
+(def- fill-one-blocks! ((d i64) (q4 bool) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0
+    (progn (rt/rt-memset d (if q4 153 1) (block-bytes q4)) (ffi-write-u16 d 0 15360) (fill-one-blocks! (fx+ d (block-bytes q4)) q4 (fx- n 1)))))
+
+;; True for a way that runs the leaves: "after" by its label, and the static way when its session has them.
+(def- on-leaves? ((w Way)) -> bool !ffi
+  (or (s/starts-with (way-label w) "after") (and (null (way-reg w)) (complete? (fast/session-ggml-leaves (way-st w))))))
+
+;; The worst operand at depth k in one format and product, seven cells. The error must stay within the bound, and on the
+;; leaves it must also be nearly what the bound allows for one lane: a claim that does not grow with K fails here.
+(def- worst-case ((w Way) (q4 bool) (gemv bool) (k i64)) -> i64 (!ffi !dyn)
+  (let* ((st (way-st w)) (n 7) (c (make-case q4 (if gemv 0 1) n k nil)) (a (tensor st (rt/DT-F32) (if gemv (list k) (list 1 k))))
+         (q (tensor st (rt/DT-U8) (list n (row-bytes q4 k)))) (y (tensor st (rt/DT-F32) (if gemv (list n) (list 1 n))))
+         (want (tensor st (rt/DT-F64) (list n 2))) (step (if gemv 32 4)) (adds (fx- (fx/ k step) 1)) (label (cat (way-label w) " worst " (describe c))))
+    (fill-worst! (p a) step 0 k)
+    (fill-one-blocks! (p q) q4 (fx* n (fx/ (fx+ k 31) 32)))
+    (model! q4 n k (p a) (p q) (p want) 0 n)
+    (need (call-verb w (verb-of c) (if gemv (list (h q) (h a) (h y) "7" (str k)) (list (h a) (h q) (h y) "1" "7" (str k)))) label)
+    (let ((e (fabs (f64- (ffi-read-f32 (p y) 24) (ffi-read-f64 (p want) 96)))) (s (ffi-read-f64 (p want) 104)))
+      (check (f64< e (bound k s)) (cat label ": error " (f64->str e) " is above the bound " (f64->str (bound k s))))
+      (if (on-leaves? w)
+        (check (not (f64< e (f64* (f64* s 0.000000059) (f64 (if (fx< adds 127) adds 127))))) (cat label ": error " (f64->str e) " is below that of an f32 lane"))
+        (check (not (f64> e (f64* s 0.00000006))) (cat label ": the portable path rounds more than once"))))
+    (free-all! st (list a q y want))))
+
+;; Two terms of 2 * FLT_MAX that cancel. The sum of absolute terms is beyond the bound's range, so a GEMM on the leaves gives
+;; NaN, like any f32 accumulation. The f64 sums of the portable path and of a GEMV give 0.
+(def- cancel-case ((w Way) (q4 bool) (gemv bool)) -> i64 (!ffi !dyn)
+  (let* ((st (way-st w)) (c (make-case q4 (if gemv 0 1) 7 32 nil)) (a (tensor st (rt/DT-F32) (if gemv (list 32) (list 1 32))))
+         (q (tensor st (rt/DT-U8) (list 7 (row-bytes q4 32)))) (y (tensor st (rt/DT-F32) (if gemv (list 7) (list 1 7)))) (label (cat (way-label w) " cancel " (describe c))))
+    (ffi-write-u16 (p a) 0 65535) (ffi-write-u16 (p a) 2 32639) (ffi-write-u16 (p a) 4 65535) (ffi-write-u16 (p a) 6 65407)
+    (fill-one-blocks! (p q) q4 7)
+    (each-block-scale! (p q) q4 7)
+    (need (call-verb w (verb-of c) (if gemv (list (h q) (h a) (h y) "7" "32") (list (h a) (h q) (h y) "1" "7" "32"))) label)
+    (let* ((v (ffi-read-f32 (p y) 0)) (nan (not (f64= v v))))
+      (check (if (and (on-leaves? w) (not gemv)) nan (f64= v 0.0)) (cat label " gave " (f64->str v))))
+    (free-all! st (list a q y))))
+;; Sets the scale of n blocks to 2.
+(def- each-block-scale! ((d i64) (q4 bool) (n i64)) -> i64 !ffi
+  (if (fx= n 0) 0 (progn (ffi-write-u16 d 0 16384) (each-block-scale! (fx+ d (block-bytes q4)) q4 (fx- n 1)))))
+
+;; The stated accuracy of one way: the bound at depths around the lane and slab limits, and the overflow of f32 sums.
+(def- error-bound ((w Way)) -> i64 (!ffi !dyn)
+  (each '((t nil) (t t) (nil nil) (nil t))
+    (lambda ((kind (list bool)))
+      (each '(32 64 128 512 513 1024 4096 4097 16384) (lambda ((k i64)) (worst-case w (car kind) (cadr kind) k)))
+      (cancel-case w (car kind) (cadr kind)))))
+
+;; ---- Rounding mode and thread counts ----
+
+;; Pool kernel that succeeds on a thread that rounds to nearest even, FE_TONEAREST, which is 0 on x86-64 and AArch64.
+(def- rounds-to-nearest ((_lo i64) (_hi i64) (_ctx int)) -> i64 !ffi (if (fx= (c-fegetround) 0) 1 0))
+
+;; One raw product with a session of its own of `threads` threads.
+(def- raw-on ((threads i64) (pool tp/CpuPool) (leaves fast/GgmlLeaves) (c Case) (a i64) (q i64) (y i64)) -> i64 (!actors !ffi !try !dyn)
+  (let ((st (rt/rt-state-new threads)) (m (case-m c)) (n (case-n c)) (k (case-k c)))
+    (need (if (fx= m 0) (fast/mt-ggml-gemv! st pool leaves (case-q4 c) n k q a y) (fast/mt-ggml-gemm! st pool leaves (case-q4 c) m n k a q y)) "raw product")
+    (rt/rt-state-destroy! st)))
+
+;; Requires 2, 7 and 8 threads to give the bits of one.
+(def- thread-parity ((pool tp/CpuPool) (leaves fast/GgmlLeaves) (c Case)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((m (if (fx= (case-m c) 0) 1 (case-m c))) (n (case-n c)) (k (case-k c)) (bytes (fx* (fx* m n) 4)) (st (rt/rt-state-new 1)) (rows (fx* n (row-bytes (case-q4 c) k)))
+         (a (p (tensor st (rt/DT-F32) (list m k)))) (q (p (tensor st (rt/DT-U8) (list rows)))) (one (p (tensor st (rt/DT-U8) (list bytes)))) (many (p (tensor st (rt/DT-U8) (list bytes)))))
+    (fill-f32! a nil 0 (fx* m k) 21)
+    (fill-blocks! q (case-q4 c) nil 0 rows 23)
+    (raw-on 1 pool leaves c a q one)
+    (each '(2 7 8)
+      (lambda ((threads i64))
+        (rt/rt-memset many 255 bytes)
+        (raw-on threads pool leaves c a q many)
+        (check (ffi-memeq one 0 many 0 bytes) (cat (str threads) " threads change the bits of " (describe c)))))
+    (rt/rt-state-destroy! st)))
+
+;; Parity needs FE_TONEAREST on the caller and on every worker, so that is checked first.
+(def- rounding-and-threads ((pool tp/CpuPool) (leaves fast/GgmlLeaves)) -> i64 (!actors !ffi !try !dyn)
+  (check (fx= (c-fegetround) 0) "the caller rounds to nearest even")
+  (need (tp/cpu-parallel-for-c! pool 64 1 (ffi-callback rounds-to-nearest ((lo i64) (hi i64) (ctx c-ptr)) -> i64) 0) "a worker in another rounding mode")
+  ;; Cut by columns, by rows, and by GEMV outputs, with depths past one slab and in partial blocks.
+  (each (list leaves (fast/portable-ggml-leaves))
+    (lambda ((l fast/GgmlLeaves))
+      (each '((64 97 1030) (130 5 545) (0 1001 2049))
+        (lambda ((d (list i64)))
+          (thread-parity pool l (make-case t (car d) (cadr d) (nth 2 d) nil))
+          (thread-parity pool l (make-case nil (car d) (cadr d) (nth 2 d) nil)))))))
+
+;; ---- Exported kernels ----
+
+;; Stands in for a leaf that refuses its operands.
+(def- refusing-leaf ((_m i64)) -> i64 -1)
+
+;; Sizes that no memory can hold, K = 0 and a refusing leaf, on one thread and on the pool.
+(def- kernel-cases ((st rt/RtState) (pool tp/CpuPool) (leaves fast/GgmlLeaves)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((top 1152921504606846975) (y (tensor st (rt/DT-F32) (list 64 64))) (a (p (tensor st (rt/DT-F32) (list 64 1024))))
+         (q (p (tensor st (rt/DT-U8)
+         (list 64 1088)))) (bad (ffi-callback refusing-leaf ((m i64)) -> i64)) (no (fast/make-ggmlleaves bad bad bad bad))
+         (want (lambda ((label str) (code str) (r (pair sym any))) (check (equal (code-of r) code) (cat label " gave " (code-of r)))))
+         (huge (lambda ((label str) (m i64) (n i64) (k i64))
+                 (progn
+                   (want label "ERR_INVALID_ARG" (fast/fast-ggml-gemm! st leaves t m n k 0 0 0))
+                   (want label "ERR_INVALID_ARG" (fast/mt-ggml-gemm! st pool leaves nil m n k 0 0 0))))))
+    (huge "m = -1" -1 1 1) (huge "n = -1" 1 -1 1) (huge "k = -1" 1 1 -1) (huge "y too large" (fxshl 1 58) 4 1) (huge "k too large" 1 1 top)
+    (huge "a wraps" 4 1 (fxshl 1 59)) (huge "y too large, k = 0" top top 0) (huge "weight blocks too large" 1 (fxshl 1 52) 1)
+    (want "GEMV n = -1" "ERR_INVALID_ARG" (fast/fast-ggml-gemv! st leaves t -1 1 0 0 0))
+    (want "GEMV weights too large" "ERR_INVALID_ARG" (fast/mt-ggml-gemv! st pool leaves nil (fxshl 1 40) (fxshl 1 40) 0 0 0))
+    (huge "k too large, n = 0" 1 0 top) (huge "k = 2^30 + 1, m = 0" 0 1 1073741825)
+    (want "empty GEMM" "ok" (fast/mt-ggml-gemm! st pool leaves t 0 0 1073741824 0 0 0))
+    (want "y inside a, on the pool" "ERR_INVALID_ARG" (fast/mt-ggml-gemm! st pool leaves t 64 64 1024 a q (fx+ a 262140)))
+    (want "y inside w, on the pool" "ERR_INVALID_ARG" (fast/mt-ggml-gemv! st pool leaves t 64 1024 q a (fx+ q 36860)))
+    (rt/rt-memset (p y) 255 16384)
+    (want "GEMM k = 0" "ok" (fast/mt-ggml-gemm! st pool leaves t 64 32 0 0 0 (p y)))
+    (check (and (fx= (ffi-read-u32 (p y) 0) 0) (fx= (ffi-read-u32 (p y) 8188) 0) (fx= (ffi-read-u32 (p y) 8192) 4294967295)) "k = 0 clears y alone")
+    (want "refusing leaf" "ERR_WORKER" (fast/fast-ggml-gemm! st no t 64 64 1024 a q (p y)))
+    (want "refusing leaf, GEMV" "ERR_WORKER" (fast/fast-ggml-gemv! st no nil 64 1024 q a (p y)))
+    (want "refusing leaf on the pool" "ERR_WORKER" (fast/mt-ggml-gemm! st pool no nil 64 64 1024 a q (p y)))
+    (want "after a refusal" "ok" (fast/mt-ggml-gemm! st pool leaves nil 64 64 1024 a q (p y)))))
+
+;; Repeats a product on a pool that another thread also uses, with a state of its own, against known bits.
+(def- repeat-gemm! ((st rt/RtState) (pool tp/CpuPool) (leaves fast/GgmlLeaves) (a i64) (q i64) (y i64) (want i64) (i i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= i 0) 0
+    (progn
+      (rt/rt-memset y 255 16384)
+      (need (fast/mt-ggml-gemm! st pool leaves t 64 64 1024 a q y) "shared pool")
+      (check (ffi-memeq y 0 want 0 16384) "shared pool result")
+      (repeat-gemm! st pool leaves a q y want (fx- i 1)))))
+
+;; Two threads share one pool. Whoever finds the workers busy computes alone, and both get the bits of one thread.
+(def- shared-pool ((st rt/RtState) (pool tp/CpuPool) (leaves fast/GgmlLeaves)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((a (p (tensor st (rt/DT-F32) (list 64 1024)))) (q (p (tensor st (rt/DT-U8)
+  (list 64 576)))) (want (p (tensor st (rt/DT-F32) (list 64 64)))))
+    (fill-f32! a nil 0 65536 3)
+    (fill-blocks! q t nil 0 36864 5)
+    (need (fast/fast-ggml-gemm! st leaves t 64 64 1024 a q want) "one thread")
+    (need (tp/cpu-parallel-for! pool 2 1
+            (lambda ((_lo i64) (_hi i64))
+              (let* ((mine (rt/rt-state-new 8)) (y (p (tensor mine (rt/DT-F32) (list 64 64)))))
+                (repeat-gemm! mine pool leaves a q y want 6)
+                (rt/rt-state-destroy! mine)))) "two threads")
+    0))
+
+;; ---- Leaves ----
+
+;; First C compiler on PATH.
+(def- find-cc ((names (list str))) -> (? str) (!fs-ro !exec)
+  (if (null names) nil (or (sh/which (car names)) (find-cc (cdr names)))))
+
+;; Runs a command and stops with its output when it fails.
+(def- run! ((argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) 0 (error (cat (str argv) " failed: " (at r 1) (at r 2))))))
+
+;; Compiles the Alien-S file src for this host and links it with extra linker arguments into d/name.so. Returns its path.
+(def- build-so ((d str) (name str) (src str) (cc str) (extra (list str))) -> str (!ffi !exec !fs-ro)
+  (let ((o (cat d "/" name ".o")) (so (cat d "/" name ".so")))
+    (run! (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--file" src "--target" (ch/host-target) "-O2" "--allow-fp-simd" "--out-obj" o))
+    (run! (append (list cc "-shared" "-o" so o) extra))
+    so))
+
+;; Alien-S source of four impostors that report success and compute nothing, and of an ABI function that returns abi, or
+;; none for 0. Without `all` the Q8_0 GEMV is missing.
+(def- impostor ((abi i64) (all bool)) -> str
+  (let ((leaf (lambda ((name str)) -> str (cat "(def " name " ((_x i64)) -> i64 (return 0))\n"))))
+    (cat (leaf "qsimd_q4_0_gemm") (leaf "qsimd_q8_0_gemm") (leaf "qsimd_q4_0_gemv") (if all (leaf "qsimd_q8_0_gemv") "")
+         (if (fx= abi 0) "" (cat "(def qsimd_q4_simd_fast_abi () -> i64 (return " (str abi) "))\n")))))
+
+;; Builds impostors into d/name.so.
+(def- build-impostor ((d str) (name str) (cc str) (abi i64) (all bool) (extra (list str))) -> str (!ffi !exec !fs-ro !fs)
+  (let ((src (cat d "/" name ".als")))
+    (write-file src (impostor abi all))
+    (build-so d name src cc extra)))
+
+;; Builds a library that has none of the five symbols but needs `so`, where dlsym finds them all.
+(def- build-wrapper ((d str) (cc str) (so str)) -> str (!ffi !exec !fs-ro !fs)
+  (let ((src (cat d "/wrapper.als")))
+    (write-file src "(def qsimd_unrelated ((x i64)) -> i64 (return x))\n")
+    (let* ((path (build-so d "wrapper" src cc (list "-Wl,--no-as-needed" so))) (lib (c-dlopen path 2)))
+      (check (complete? (leaves-in lib)) "dlsym finds the leaves through the wrapper")
+      (c-dlclose lib)
+      path)))
+
+;; True when leaves are all present, or all absent. A mixture stops the suite.
+(def- complete? ((l fast/GgmlLeaves)) -> bool
+  (let* ((xs (list (fast/ggmlleaves-gemm4 l) (fast/ggmlleaves-gemm8 l) (fast/ggmlleaves-gemv4 l) (fast/ggmlleaves-gemv8 l)))
+         (n (zeros xs 0)))
+    (check (or (fx= n 0) (fx= n 4)) "leaves are all present or all absent")
+    (fx= n 0)))
+;; Counts zeros.
+(def- zeros ((xs (list int)) (n i64)) -> i64 (if (null xs) n (zeros (cdr xs) (if (= (car xs) 0) (fx+ n 1) n))))
+
+;; Leaves of one opened object.
+(def- leaves-in ((lib int)) -> fast/GgmlLeaves !ffi
+  (fast/make-ggmlleaves (c-dlsym lib "qsimd_q4_0_gemm") (c-dlsym lib "qsimd_q8_0_gemm")
+                        (c-dlsym lib "qsimd_q4_0_gemv") (c-dlsym lib "qsimd_q8_0_gemv")))
+
+;; Leaves that a new session finds when ALIEN_ML_QSIMD_LIB is path.
+(def- found-at ((path str)) -> bool !ffi
+  (c-setenv "ALIEN_ML_QSIMD_LIB" path 1)
+  (let* ((st (rt/rt-state-new 1)) (found (complete? (fast/session-ggml-leaves st))))
+    (rt/rt-state-destroy! st)
+    (c-unsetenv "ALIEN_ML_QSIMD_LIB")
+    found))
+
+;; Requires a new session to refuse the file at path, and the file to be closed again.
+(def- refused-at ((path str) (why str)) -> i64 !ffi
+  (check (not (found-at path)) (cat "leaves came out of " why))
+  (check (not (complete? (fast/open-ggml-leaves path))) (cat "open-ggml-leaves accepted " why))
+  ;; RTLD_NOW and RTLD_NOLOAD. An empty path would name this program.
+  (check (or (equal path "") (= (c-dlopen path 6) 0)) (cat why " stays open")))
+
+;; Files that are not the leaves: impostors with no, another or the right ABI number, impostors that borrow the ABI function
+;; of the real library `so` through a dependency, and paths that lead to no library. A fake with the right number is
+;; caught only by the leaf it lacks.
+(def- refused-files ((d str) (cc str) (so str)) -> i64 (!ffi !exec !fs-ro !fs)
+  (let ((abi 366256758521331713) (cwd (sys-getcwd)))
+    (refused-at (build-impostor d "bare" cc 0 t nil) "a library without an ABI number")
+    (refused-at (build-impostor d "older" cc (fx- abi 1) t nil) "a library with an older ABI number")
+    (refused-at (build-impostor d "newer" cc (fx+ abi 1) t nil) "a library with a newer ABI number")
+    (refused-at (build-impostor d "partial" cc abi nil nil) "a library that lacks a leaf")
+    (refused-at (build-impostor d "borrower" cc 0 t (list "-Wl,--no-as-needed" so)) "a library that borrows the ABI number")
+    (refused-at (build-impostor d "completer" cc abi nil (list "-Wl,--no-as-needed" so)) "a library that borrows a leaf")
+    (refused-at (build-wrapper d cc so) "a library that needs the real one and has no leaf itself")
+    (refused-at (cat d "/missing.so") "a missing file")
+    (refused-at d "a directory")
+    (refused-at (cat d "/bare.als") "a text file")
+    (refused-at "" "an empty path")
+    ;; The real library by a relative path, which dlopen itself would accept. It may already be open for a good reason.
+    (check (fx= (c-chdir d) 0) "enter the temporary directory")
+    (let ((relative (or (found-at "./libq.so") (found-at "libq.so"))))
+      (check (fx= (c-chdir cwd) 0) "return")
+      (check (not relative) "a relative path was accepted"))))
+
+;; A session looks once: it keeps what it found when the variable changes, in both directions, and only a new session sees
+;; the change. The library stays open without any help from this suite.
+(def- installed-once ((so str)) -> i64 !ffi
+  (let* ((none (rt/rt-state-new 1)) (_ (check (not (complete? (fast/session-ggml-leaves none))) "leaves without ALIEN_ML_QSIMD_LIB"))
+         (_ (c-setenv "ALIEN_ML_QSIMD_LIB" so 1)) (some (rt/rt-state-new 1)) (first (fast/session-ggml-leaves some)))
+    (check (complete? first) "a session finds the installed leaves")
+    (check (not (complete? (fast/session-ggml-leaves none))) "a session looked twice")
+    ;; A link names the same file.
+    (check (and (fx= (c-symlink so (cat so ".link")) 0) (equal (fast/open-ggml-leaves (cat so ".link")) first)) "the leaves through a link")
+    (c-setenv "ALIEN_ML_QSIMD_LIB" "/nonexistent/q.so" 1)
+    (check (equal (fast/session-ggml-leaves some) first) "a session lost its leaves")
+    (check (not (found-at "/nonexistent/q.so")) "a new session kept the old path")
+    (rt/rt-state-destroy! none)
+    (rt/rt-state-destroy! some)
+    (check (equal (fast/open-ggml-leaves so) first) "opening the library again moved the leaves")
+    (let ((lib (c-dlopen so 6)))
+      (check (not (= lib 0)) "an accepted library was closed")
+      (c-dlclose lib)
+      (check (= (c-dlsym lib "qsimd_q4_0_gemm") (fast/ggmlleaves-gemm4 first)) "the leaves dangle"))))
+
+;; Words 17 to 21 of a session's header, where it keeps its lookup.
+(def- kept-words ((st rt/RtState) (i i64)) -> (list int) !ffi
+  (if (fx= i 22) nil (cons (ffi-read-ptr (rt/rtstate-raw st) (fx* i 8)) (kept-words st (fx+ i 1)))))
+
+;; A poisoned session is refused before anything is loaded or kept, also through the exported tag dispatch, which has no
+;; check of its own in front. So is a CUDA session. The library must not be open yet.
+(def- unusable-sessions ((so str)) -> i64 (!ffi !dyn)
+  (c-setenv "ALIEN_ML_QSIMD_LIB" so 1)
+  (each '((4 "ERR_SESSION_POISONED") (1 "ERR_NO_CUDA"))
+    (lambda ((c (list any)))
+      (each '("QUANT_Q4_0_GEMM_FAST" "QUANT_Q8_0_GEMM_FAST" "QUANT_Q4_0_GEMV_FAST" "QUANT_Q8_0_GEMV_FAST")
+        (lambda ((verb str))
+          (let ((st (rt/rt-state-new 1)))
+            (ffi-write-i64 (rt/rtstate-raw st) 32 (car c))
+            (check (equal (code-of (fast/dispatch-tag st (fast/verb-tag verb) nil)) (cadr c)) (cat verb " by tag, not " (cadr c)))
+            (check (not (complete? (fast/session-ggml-leaves st))) (cat (cadr c) " session has leaves"))
+            (check (= (c-dlopen so 6) 0) (cat verb " loaded the library before " (cadr c)))
+            (check (equal (kept-words st 17) '(0 0 0 0 0)) (cat verb " wrote the session before " (cadr c)))
+            (ffi-write-i64 (rt/rtstate-raw st) 32 0)
+            (rt/rt-state-destroy! st))))))
+  (c-unsetenv "ALIEN_ML_QSIMD_LIB"))
+
+;; ---- Concurrent first use ----
+
+;; Alien-S source of four impostors with the right ABI number, whose ABI function adds 1 to the word at `gate` and
+;; returns only when the next word is not 0. The gate is memory of this process, so the library needs no data.
+(def- gated ((gate int)) -> str
+  (cat (impostor 0 t)
+       "(def- words ((p i64)) -> (values (ptr u32 mut) (ptr u8 mut)) (return (values p p)))\n"
+       "(def qsimd_q4_simd_fast_abi () -> i64\n"
+       "  (let-mv ((w (ptr u32 mut)) (b (ptr u8 mut))) (call-leaf words " (str gate) ")\n"
+       "    (atomic-xadd-u32! w 0 1)\n"
+       "    (let ((open i64 0)) (while (= open 0) (set! open (atomic-load-acq-u32 w 1)))))\n"
+       "  (return 366256758521331713))\n"))
+
+;; Waits until all eight flags at p are set, for at most about 20 seconds.
+(def- await-all! ((p i64) (i i64) (tries i64)) -> i64 !ffi
+  (cond ((or (fx= i 8) (fx= tries 0)) 0)
+        ((= (ffi-atomic-load-acq-i64 p (fx* i 8)) 1) (await-all! p (fx+ i 1) tries))
+        (t (c-usleep 1000) (await-all! p i (fx- tries 1)))))
+
+;; Part i of nine that run at once on the gate at mem. Part 0 is the keeper: once the others are on their way it waits for a
+;; fifth of a second, which is time to look if they can, notes the number of lookups at byte 8 and the addresses kept so far
+;; at 16, and opens the gate. The others set flag i at 64 and ask the session for its leaves, which go to 64 * i + 128.
+(def- first-use-part ((mem i64) (st rt/RtState) (i i64)) -> i64 !ffi
+  (if (fx= i 0)
+    (progn
+      (await-all! (fx+ mem 64) 0 20000)
+      (c-usleep 200000)
+      (ffi-write-i64 mem 8 (ffi-atomic-load-acq-u32 mem 0))
+      (put-words! mem 16 (kept-words st 18))
+      (ffi-atomic-store-rel-u32! mem 4 1)
+      0)
+    (progn
+      (ffi-atomic-store-rel-i64! mem (fx+ 56 (fx* i 8)) 1)
+      (put-words! mem (fx+ 128 (fx* i 64)) (address-list (fast/session-ggml-leaves st))))))
+;; Writes addresses from byte `at` of mem on.
+(def- put-words! ((mem i64) (at i64) (xs (list int))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-ptr mem at (car xs)) (put-words! mem (fx+ at 8) (cdr xs)))))
+;; Four addresses from byte `at` of mem on, and those of leaves.
+(def- four-words ((mem i64) (at i64)) -> (list int) !ffi
+  (list (ffi-read-ptr mem at) (ffi-read-ptr mem (fx+ at 8)) (ffi-read-ptr mem (fx+ at 16)) (ffi-read-ptr mem (fx+ at 24))))
+(def- address-list ((l fast/GgmlLeaves)) -> (list int)
+  (list (fast/ggmlleaves-gemm4 l) (fast/ggmlleaves-gemm8 l) (fast/ggmlleaves-gemv4 l) (fast/ggmlleaves-gemv8 l)))
+
+;; Eight threads make the first call of one session. One of them is held inside the library's ABI function while the others
+;; ask too. Exactly one may look, nobody may have an answer before it is there, and all must get the same one.
+(def- concurrent-first-use ((d str) (cc str)) -> i64 (!actors !ffi !try !exec !fs-ro !fs !dyn)
+  (let* ((pool (tp/cpu-pool-create 9)) (st (rt/rt-state-new 1)) (mem (p (tensor st (rt/DT-U8) (list 1024)))) (src (cat d "/gated.als")))
+    (write-file src (gated mem))
+    (let ((so (build-so d "gated" src cc nil)))
+      (c-setenv "ALIEN_ML_QSIMD_LIB" so 1)
+      (need (tp/cpu-parallel-for! pool 9 1
+              (lambda ((lo i64) (hi i64)) (check (fx= hi (fx+ lo 1)) "one part per thread") (first-use-part mem st lo))) "nine threads")
+      (check (fx= (ffi-read-i64-fx mem 8) 1) (cat (str (ffi-read-i64-fx mem 8)) " threads looked at the same time"))
+      (check (equal (four-words mem 16) '(0 0 0 0)) "addresses before the end of the lookup")
+      (let ((l (fast/session-ggml-leaves st)) (lib (c-dlopen so 6)))
+        (check (and (not (= lib 0)) (equal l (leaves-in lib))) "the leaves of the session")
+        (check (fx= (ffi-atomic-load-acq-u32 mem 0) 1) "the session looked again")
+        (each '(1 2 3 4 5 6 7 8)
+          (lambda ((i i64)) (check (equal (four-words mem (fx+ 128 (fx* i 64))) (address-list l)) (cat "thread " (str i) " got other leaves"))))
+        ;; A mark that a fork left behind, here of process 1 or 2, makes a session look again and not wait forever.
+        (ffi-write-i64 (rt/rtstate-raw st) 136 (if (fx= (c-getpid) 1) 3 2))
+        (check (equal (fast/session-ggml-leaves st) l) "leaves after a fork during the lookup")
+        (check (and (fx= (ffi-atomic-load-acq-u32 mem 0) 2) (= (car (kept-words st 17)) 1)) "one more lookup after a fork")
+        ;; The reference of this block and those of the two lookups are all there are.
+        (c-dlclose lib) (c-dlclose lib) (c-dlclose lib)
+        (check (= (c-dlopen so 6) 0) "a lookup opened the library twice"))
+      (c-unsetenv "ALIEN_ML_QSIMD_LIB")
+      (tp/cpu-pool-destroy! pool)
+      (rt/rt-state-destroy! st))))
+
+;; ---- Timing ----
+
+;; Text of v with two decimals.
+(def- fix2 ((v f64)) -> str
+  (let ((c (f64->int (f64+ (f64* v 100.0) 0.5)))) (cat (str (fx/ c 100)) "." (s/pad-left (str (fxmod c 100)) 2 "0"))))
+
+;; Times one call of each way in turn, reps times, so drift on a shared host hits every way. Returns the samples of
+;; each way.
+(def- sample ((calls (list (fn () any (!ffi !dyn)))) (reps i64) (acc (list (list i64)))) -> (list (list i64)) (!ffi !dyn !io)
+  (if (fx= reps 0) acc (sample calls (fx- reps 1) (sample-round calls acc))))
+(def- sample-round ((calls (list (fn () any (!ffi !dyn)))) (acc (list (list i64)))) -> (list (list i64)) (!ffi !dyn !io)
+  (if (null calls) nil
+    (let* ((t0 (sys-time-ns)) (_ ((car calls))) (ns (fx- (sys-time-ns) t0)))
+      (cons (cons ns (car acc)) (sample-round (cdr calls) (cdr acc))))))
+
+;; Calls a verb reps times.
+(def- repeat-verb ((w Way) (verb str) (args (list str)) (reps i64)) -> i64 (!ffi !dyn)
+  (if (fx= reps 0) 0 (progn (need (call-verb w verb args) "bench") (repeat-verb w verb args (fx- reps 1)))))
+
+;; reps calls of the problem's verb on operands made in the way's own state.
+(def- bench-call ((w Way) (c Case) (reps i64)) -> (fn () any (!ffi !dyn)) (!ffi !dyn)
+  (let* ((st (way-st w)) (m (case-m c)) (n (case-n c)) (k (case-k c)) (gemv (fx= m 0)) (rb (row-bytes (case-q4 c) k))
+         (a (tensor st (rt/DT-F32) (if gemv (list k) (list m k)))) (q (tensor st (rt/DT-U8) (list n rb)))
+         (y (tensor st (rt/DT-F32) (if gemv (list n) (list m n))))
+         (args (if gemv (list (h q) (h a) (h y) (str n) (str k)) (list (h a) (h q) (h y) (str m) (str n) (str k)))))
+    (fill-f32! (p a) nil 0 (fx* (if gemv 1 m) k) 11)
+    (fill-blocks! (p q) (case-q4 c) t 0 (fx* n rb) 13)
+    (lambda () (repeat-verb w (verb-of c) args reps))))
+
+;; Prints the best and median rate of each way for one problem; ways come as before, before 8T, after, after 8T. Small
+;; problems need many calls per sample.
+(def- bench ((ways (list Way)) (c Case) (reps i64)) -> i64 (!ffi !dyn !io)
+  (let* ((calls (map-calls ways c reps)) (_warm (sample calls 2 (list nil nil nil nil))) (r (sample calls 15 (list nil nil nil nil)))
+         (ops (f64* 2.0 (f64 (fx* reps (fx* (fx* (if (fx= (case-m c) 0) 1 (case-m c)) (case-n c)) (case-k c))))))
+         (rate (lambda ((way i64) (i i64)) -> f64 (f64/ ops (f64 (nth i (s/sort-i64s (nth way r)))))))
+         (row (lambda ((label str) (b i64) (a i64))
+                (print (cat "[BENCH] " (verb-of c) " " (if (fx= (case-m c) 0) "" (cat (str (case-m c)) "x")) (str (case-n c)) "x" (str (case-k c)) " " label
+                            ": before " (fix2 (rate b 0)) ", after " (fix2 (rate a 0)) " GFLOP/s, " (fix2 (f64/ (rate a 0) (rate b 0)))
+                            "x (medians " (fix2 (rate b 7)) ", " (fix2 (rate a 7)) ", " (fix2 (f64/ (rate a 7) (rate b 7))) "x)")))))
+    (row "1T" 0 2)
+    (row "8T" 1 3)
+    0))
+(def- map-calls ((ways (list Way)) (c Case) (reps i64)) -> (list (fn () any (!ffi !dyn))) (!ffi !dyn)
+  (if (null ways) nil (cons (bench-call (car ways) c reps) (map-calls (cdr ways) c reps))))
+
+;; Narrow problems, (m n k reps) with m = 0 for a GEMV, in both formats.
+(def- bench-narrow ((ways (list Way)) (shapes (list (list i64)))) -> i64 (!ffi !dyn !io)
+  (if (null shapes) 0
+    (let ((d (car shapes)))
+      (bench ways (make-case t (car d) (cadr d) (nth 2 d) nil) (nth 3 d))
+      (bench ways (make-case nil (car d) (cadr d) (nth 2 d) nil) (nth 3 d))
+      (bench-narrow ways (cdr shapes)))))
+
+;; ---- CPU check ----
+
+;; Whether this CPU runs the leaves by /proc/cpuinfo, which ggml-leaf-cpu? must confirm: DotProd on AArch64 and SSSE3 on
+;; x86-64, where the answer is also no without glibc's CPUID table.
+(def- leaf-cpu () -> bool (!ffi !exec !fs-ro)
+  (let ((want (if (s/starts-with (ch/host-target) "aarch64") (s/contains (read-file "/proc/cpuinfo") " asimddp")
+                  (and (not (= 0 (c-dlsym 0 "__x86_get_cpuid_feature_leaf")))
+                       (s/contains (read-file "/proc/cpuinfo") " ssse3")))))
+    (check (if (fast/ggml-leaf-cpu?) want (not want)) "ggml-leaf-cpu? agrees with /proc/cpuinfo")
+    want))
+
+;; Whether glibc's CPUID table still lists SSSE3 as usable: ECX of leaf 1 in the second half of the entry, bit 9. Read
+;; here, not asked of ggml-leaf-cpu?, so that a gate that always says yes fails.
+(def- lists-ssse3? () -> bool !ffi
+  (let ((entry (call-c-fn (c-fn (i32) -> c-ptr) (c-dlsym 0 "__x86_get_cpuid_feature_leaf") 0)))
+    (fx= (fxmod (fx/ (ffi-read-u32 entry 24) 512) 2) 1)))
+
+;; The second process: glibc hides SSSE3, so no session may use the leaves, although ALIEN_ML_QSIMD_LIB names them. Prints
+;; what it saw.
+(def- masked-child () -> i64 (!ffi !io !exec)
+  (if (lists-ssse3?) (progn (print "MASK_IGNORED") 0)
+    (let ((lib (c-dlopen (sh/getenv-or "ALIEN_ML_QSIMD_LIB" "") 2)) (st (rt/rt-state-new 1)))
+      (check (not (= 0 (c-dlsym lib "qsimd_q4_0_gemm"))) "the masked process can open the leaves")
+      (check (not (complete? (fast/session-ggml-leaves st))) "a CPU without SSSE3 got the leaves")
+      (rt/rt-state-destroy! st)
+      (print "MASK_OBEYED")
+      0)))
+
+;; Runs this program again without SSSE3. The AArch64 bit is checked by value in test_cpu_fast_lowbit_gemm.aln.
+(def- masked-cpu ((so str)) -> i64 (!ffi !io !exec)
+  (if (s/starts-with (ch/host-target) "aarch64") 0
+    (let* ((r (sh/exec-env (list (cons "GLIBC_TUNABLES" "glibc.cpu.hwcaps=-SSSE3") (cons "ALIEN_ML_QSIMD_LIB" so))
+                           (list (cat "/proc/" (str (c-getpid)) "/exe") "--masked") ""))
+           (out (at r 1)))
+      (check (fx= (at r 0) 0) (cat "masked process: " out (at r 2)))
+      (print (if (s/contains out "MASK_OBEYED") "[PASS] without SSSE3 the verbs leave installed leaves alone"
+               "[SKIP] SSSE3 check: this glibc cannot hide SSSE3"))
+      0)))
+
+;; ---- Main ----
+
+;; Source of the leaves.
+(def- LEAVES () -> str "ext/ml/rt_aln/cpu/q4_simd_fast.als")
+
+;; Applies f to each way.
+(def- each-way ((ways (list Way)) (f (fn (Way) any (!ffi !dyn)))) -> i64 (!ffi !dyn)
+  (if (null ways) 0 (progn (f (car ways)) (each-way (cdr ways) f))))
+
+;; Every check for the given ways, and for the exported kernels with `leaves`.
+(def- run-checks ((ways (list Way)) (pool tp/CpuPool) (leaves fast/GgmlLeaves)) -> i64 (!actors !ffi !try !dyn !io)
+  (let ((st (rt/rt-state-new 8)) (threads (fx> (tp/cpu-pool-threads pool) 1)))
+    (print (cat "[PASS] " (str (run-shapes ways (SMALL) 0)) " small problems match the scalar model"))
+    (print (cat "[PASS] " (str (run-shapes ways (ODD) 0)) " odd problems match the scalar model"))
+    (print (cat "[PASS] " (str (run-shapes ways (LARGE) 0)) " large problems match it" (if threads ", and eight threads give the bits of one" "")))
+    (each-way ways (lambda ((w Way)) (progn (infinite-scale w t) (infinite-scale w nil))))
+    (print "[PASS] an infinite scale stays in its column")
+    (each-way ways error-bound)
+    (print "[PASS] errors stay within the bound that grows with K, and f32 sums overflow only where they are said to")
+    (each-way ways refusals)
+    (print "[PASS] refused calls return their error codes and leave y alone, K-quants included")
+    (kernel-cases st pool leaves)
+    (shared-pool st pool leaves)
+    (print (cat "[PASS] impossible sizes, K = 0 and a refusing leaf" (if threads ", and two threads on one pool" "")))
+    (if threads
+      (progn (rounding-and-threads pool leaves)
+             (print "[PASS] caller and workers round to nearest even, and 1, 2, 7 and 8 threads give the same bits"))
+      0)
+    (rt/rt-state-destroy! st)))
+
+;; Builds the leaves in d, or explains why this host cannot and returns "".
+(def- try-build ((d str) (cc (? str))) -> str (!ffi !io !exec !fs-ro)
+  (let ((src (LEAVES)) (skip (lambda ((why str)) (progn (print (cat "[SKIP] v128 GGML leaves: " why)) ""))))
+    (cond
+      ((not (leaf-cpu)) (skip "no SSSE3 or DotProd, or no CPUID table in the C library"))
+      ((not (sh/file-p src)) (skip (cat src " not found")))
+      ((null cc) (skip "cc not found"))
+      (t (build-so d "libq" src cc nil)))))
+
+;; A one-thread way with the default registration, and an eight-thread way with the given leaves unless serial.
+(def- ways-with ((label str) (serial bool) (reg rt/VerbRegistry) (pool tp/CpuPool) (leaves fast/GgmlLeaves)) -> (list Way) (!actors !ffi !try !dyn)
+  (cons (make-way label reg (rt/rt-state-new 1) nil)
+        (if serial nil
+          (list (make-way (cat label " 8T") (fast/register-fast-lowbit-gemm-verbs-on! (rt/verb-registry-new) pool leaves) (rt/rt-state-new 8) t)))))
+
+;; Requires a way's session to have looked for leaves by now, with the given outcome.
+(def- settled ((ways (list Way)) (want bool)) -> i64 !ffi
+  (if (null ways) 0
+    (progn (check (eq (complete? (fast/session-ggml-leaves (way-st (car ways)))) want) (cat (way-label (car ways)) " has the wrong leaves"))
+           (settled (cdr ways) want))))
+
+;; Runs the portable path alone when the leaves cannot be built, else both paths, then the timings on request. Files go to
+;; d. With `serial` the leaves are passed in, and nothing is installed.
+(def- run-suite ((serial bool) (d str)) -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs)
+  (let* ((pool (tp/cpu-pool-create (if serial 1 8))) (none (fast/portable-ggml-leaves)) (cc (find-cc '("cc" "gcc" "clang"))) (_ (c-unsetenv "ALIEN_ML_QSIMD_LIB"))
+         ;; RTLD_NOW and RTLD_GLOBAL: from here on a lookup by name in the process finds impostors. Such a lookup makes the
+         ;; C library keep the object, which Valgrind would report, so the serial mode has none.
+         (fake (if (or serial (null cc)) 0 (c-dlopen (build-impostor d "global" cc 366256758521331713 t nil) 258)))
+         (_ (check (or (= fake 0) (= (c-dlsym 0 "qsimd_q4_0_gemm") (c-dlsym fake "qsimd_q4_0_gemm"))) "the process exports impostors"))
+         (static-way (lambda () (list (make-way "static" nil (rt/rt-state-new 1) t))))
+         (before (ways-with "before" serial (fast/register-fast-lowbit-gemm-verbs! (rt/verb-registry-new)) pool none)) (_ (settled before nil))
+         (so (try-build d cc)) (found (not (equal so ""))) (shared (and found (not serial))))
+    (if found (refused-files d (if (null cc) "cc" cc) so) 0)
+    (if found (unusable-sessions so) 0)
+    (if shared (progn (concurrent-first-use d (if (null cc) "cc" cc)) (installed-once so)) 0)
+    (if found (print (cat "[PASS] leaves come only out of our own library: impostors, wrappers, other ABI numbers and bad paths are refused, and poisoned sessions load nothing"
+                          (if shared "; one lookup per session, also for eight threads at once, and the library stays open" ""))) 0)
+    (if shared (c-setenv "ALIEN_ML_QSIMD_LIB" so 1) 0)
+    (let* ((lib (if (and found serial) (c-dlopen so 2) 0))
+           (leaves (cond ((not found) none) (serial (leaves-in lib)) (t (fast/open-ggml-leaves so))))
+           (after (if (not found) nil
+                    (ways-with "after" serial
+                      (if serial (fast/register-fast-lowbit-gemm-verbs-on! (rt/verb-registry-new) pool leaves)
+                        (fast/register-fast-lowbit-gemm-verbs! (rt/verb-registry-new))) pool leaves)))
+           (static (static-way))
+           ;; The static tags use the leaves of their session, so they follow the way that has the same ones.
+           (ways (if shared (append before (append after static)) (append before (append static after)))))
+      (check (or (not found) (complete? leaves)) "the suite has leaves to test")
+      (settled static shared)
+      (if shared (settled after t) 0)
+      (settled before nil)
+      (run-checks ways pool leaves)
+      (if shared (masked-cpu so) 0)
+      (if (and shared (member "--bench" (sys-argv)))
+        (let ((four (append before after)))
+          (print "[BENCH] best of 15 interleaved samples, unpinned shared host; before is the same verb on the portable path")
+          (bench four (make-case t 512 512 512 nil) 1) (bench four (make-case nil 512 512 512 nil) 1)
+          (bench four (make-case t 0 4096 4096 nil) 1) (bench four (make-case nil 0 4096 4096 nil) 1)
+          (bench-narrow four '((1 1 32 2000) (1 4 32 2000) (2 4 64 2000) (4 8 64 1000) (1 64 256 200) (16 16 256 100)
+                               (0 1 32 2000) (0 8 64 2000) (0 64 256 200) (0 256 1024 20))))
+        0)
+      (each-way ways (lambda ((w Way)) (rt/rt-state-destroy! (way-st w))))
+      (tp/cpu-pool-destroy! pool)
+      (if (= lib 0) 0 (check (fx= (c-dlclose lib) 0) "close the leaves"))
+      (if (= fake 0) 0 (check (fx= (c-dlclose fake) 0) "close the impostors"))
+      (print "FAST_LOWBIT_Q4_ALL_PASSED")
+      0)))
+
+;; Runs the suite, or the part of it that belongs to the second process.
+(def main () -> i64 (!actors !ffi !try !dyn !io !exec !fs-ro !fs)
+  (if (member "--masked" (sys-argv)) (masked-child)
+    (sh/with-temp-dir-in "/tmp" "ggml_leaves" (lambda ((d str)) (run-suite (if (member "--serial" (sys-argv)) t nil) d)))))

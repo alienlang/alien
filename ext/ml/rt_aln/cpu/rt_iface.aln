@@ -170,7 +170,9 @@
   ;;   +96 free_head, +104 hwm, +112 handle_end, +120 buffer pool (0 until a buffer is kept),
   ;;   +128 host cap, 0 for none: a request of 1 MiB or more is refused if it and all kept buffers of the
   ;;     process exceed this many bytes. Nothing here sets it; tests do, to refuse memory deterministically,
-  ;;   +136..+183 free for this module,
+  ;;   +136..+175 cpu.fast_lowbit_gemm: 1 once it has looked for its v128 leaves, the process id plus 1 while it does,
+  ;;     then their four addresses,
+  ;;   +176 free for this module,
   ;;   +184 dyn_emb root (FFI handle or 0), owned by the state and freed by rt-state-destroy!,
   ;;   +192..+511 sibling IO anchors, which io-teardown-all! releases before the destroy:
   ;;     +192 io.dlpack ledger, +200 io.shm ledger, +336 io.register ledger, others unassigned

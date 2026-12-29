@@ -9,6 +9,34 @@
 ;;;     Arguments and scale layouts as FP8_GEMM_CPU (E4M3FN, scalar or block-128). The bf16 output is not offered.
 ;;;   QUANT_W8A8_GEMM_FAST a w sa sw y M N K -> 0
 ;;;     Arguments as QUANT_W8A8_GEMM; writes the caller's f32 y[M,N].
+;;;   QUANT_Q4_0_GEMM_FAST a w y M N K -> 0     QUANT_Q8_0_GEMM_FAST a w y M N K -> 0
+;;;     y[M,N] = a[M,K] * w[N,K]^T for f32 a and GGML weight rows w, into the caller's f32 y.
+;;;   QUANT_Q4_0_GEMV_FAST w x y N K -> 0       QUANT_Q8_0_GEMV_FAST w x y N K -> 0
+;;;     y[N] = w[N,K] * x[K], with the same operands.
+;;;
+;;; GGML weights are u8 tensors, flat as GGUF_LOAD returns them or [N, row bytes]. A row is ceil(K / 32) blocks, each a
+;;; binary16 scale and 32 weights: 18 bytes for Q4_0 and 34 for Q8_0. Weights past K in the last block are ignored. Other
+;;; GGML types have no verb here: load them with GGUF_LOAD_DEQUANT_F32 and use an f32 GEMM. Q4_K weights take as many
+;;; bytes as Q4_0 weights, so no check here can tell them apart: pick the verb by the GGUF type of the tensor.
+;;;
+;;; M and N of a verb are at least 1 and K is in [0, 2^30]. K = 0 is an empty product: a is [M, 0], w is [N, 0] or [0], x
+;;; is [0], and y becomes zero.
+;;;
+;;; The GGML verbs run the v128 leaves of cpu/q4_simd_fast.als when they are installed and the CPU can run them, and the
+;;; portable block dot products of cpu.simd_kernels otherwise. Very small products always take the portable path, which is
+;;; faster there. The leaves are a freestanding object that this module cannot import. A host that has them linked into a
+;;; shared object gives its absolute path in ALIEN_ML_QSIMD_LIB, or passes leaves to register-fast-lowbit-gemm-verbs-on!.
+;;; Leaves come only out of that file, never out of a library that it needs or whatever else the process exports under
+;;; their names, and only if it has the ABI number of this module (see open-ggml-leaves). A session looks once, however
+;;; many threads ask first, and keeps the answer. A poisoned or CUDA session never looks. The file stays open until the
+;;; process exits, so no address dangles.
+;;;
+;;; A leaf refuses overlapping buffers, but it sees only its own chunk and the portable path checks nothing, so check-ggml
+;;; compares the whole byte ranges before either path starts. A y that overlaps an operand, or any buffer in the runtime
+;;; workspace, gives ERR_INVALID_ARG with nothing written, and so does a borrowed y in a verb. Operands may be borrowed,
+;;; as mapped weights are, and may overlap each other. Every argument is checked for empty products too. The GGML kernels
+;;; take any 64-bit user address, also one with a tag in its top byte, as Android heap pointers have. TensorSlot has no
+;;; room for such an address, so rt_iface refuses the tensor before a verb can see it.
 ;;;
 ;;; Numerics: the kernel sums in f64 and rounds once per depth slab.
 ;;;   - W8A8 matches its reference bit for bit: a slab of 1024 products is at most 2^24, so it is exact in f32, and
@@ -17,18 +45,47 @@
 ;;;     rounds every product and sum to f32, so it can differ in the last bits and can overflow earlier.
 ;;;   - Block-scaled FP8 rounds each 128-deep partial to f32 before scaling it, as the scales change per block. The
 ;;;     result is exact while the partials fit 24 bits.
-;;; NaN and infinity propagate; NaN payloads are not specified.
+;;;   - The portable GGML path sums in f64 and rounds once. The v128 leaves sum in f32 and round at every step, so their
+;;;     error grows with K. With S the sum of |a * w| over the K terms of a cell, u = 2^-24 and
+;;;         r = min(ceil(K / 4), 128) + ceil(K / 512) + 10
+;;;     the error of a cell is at most S * r * u / (1 - r * u) + K * 2^-149 on either path, while S is at most 2^127. That
+;;;     is about 2^-20 of S for K = 32 and 2^-17 for K = 512, and more after heavy cancellation when measured against the
+;;;     result. Four lanes of up to 128 additions, one addition per depth slab of 512, and the products, scales and lane
+;;;     sums give r.
+;;;   - Above that S, a GEMM on the leaves behaves as any f32 accumulation: partial sums can overflow, so finite operands
+;;;     can give an infinity, or a NaN as in FLT_MAX * 2 - FLT_MAX * 2, where the f64 sum of the portable path is finite. A
+;;;     GEMV row whose sum could come near the f32 limit runs in f64 on the leaves too, and is not affected.
+;;;   - With finite operands and S at most 2^127 in every cell, a GGML product raises no FE_INVALID, FE_OVERFLOW or
+;;;     FE_DIVBYZERO on either path, so it also runs where those trap.
+;;;   - The GGML results do not depend on the thread count, bit for bit, as long as the caller and the pool threads round to
+;;;     nearest even (FE_TONEAREST) and keep subnormals, which is how a process starts. The kernels neither set nor check
+;;;     the mode, and a pool thread does not follow a caller that changes it later. In another mode there is no error bound
+;;;     and no parity.
+;;; NaN and infinity in an operand propagate; NaN payloads are not specified.
 ;;;
 ;;; The exported kernels take raw addresses. A negative dimension, or operands that could not exist in memory, give
 ;;; ERR_INVALID_ARG before anything is read, written or allocated.
 
 (module cpu.fast_lowbit_gemm
   (export fast-bf16-gemm! fast-fp8-e4m3-gemm! fast-w8a8-gemm! lowbit-gemm-check register-fast-lowbit-gemm-verbs!
-          verb-tag tag-name dispatch-tag)
+          verb-tag tag-name dispatch-tag
+          GgmlLeaves make-ggmlleaves ggmlleaves-gemm4 ggmlleaves-gemm8 ggmlleaves-gemv4 ggmlleaves-gemv8
+          portable-ggml-leaves open-ggml-leaves session-ggml-leaves ggml-leaf-cpu? a64-hwcap-dotprod?
+          fast-ggml-gemm! fast-ggml-gemv! mt-ggml-gemm! mt-ggml-gemv! register-fast-lowbit-gemm-verbs-on!)
   (import cpu.rt_iface :as rt)
   (import cpu.simd_kernels :as sk)
   (import cpu.fp8 :as fp8)
+  (import cpu.thread_pool :as tp)
   (import macros :as m)
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((handle c-ptr)) -> i32)
+  (extern-c c-dladdr "dladdr" ((address c-ptr) (info c-ptr)) -> i32)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-getauxval "getauxval" ((tag u64)) -> u64)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-sched-yield "sched_yield" () -> i32)
 
   ;; ---- Blocking and workspace ----
 
@@ -311,6 +368,296 @@
                 (m/let-ok ((_dots (kernel-result (direct-gemm g 1.0 0 0))))
                   (rt/ok-val (scale-rows y sa sw 0 m n))))))))))
 
+  ;; ---- GGML Q4_0 and Q8_0 weights ----
+
+  ;; C-ABI addresses of the v128 leaves of cpu/q4_simd_fast.als. An address of 0 selects the portable path. Addresses are
+  ;; ints here and below: an i64 ends at 2^60, and a tagged AArch64 address is higher.
+  (struct GgmlLeaves (gemm4 int) (gemm8 int) (gemv4 int) (gemv8 int))
+
+  ;; No leaves: every product takes the portable path.
+  (def portable-ggml-leaves () -> GgmlLeaves (make-ggmlleaves 0 0 0 0))
+
+  ;; True when bit 20 of an AArch64 AT_HWCAP word is set, which is ASIMDDP. The word can use all 64 bits.
+  (def a64-hwcap-dotprod? ((hwcap int)) -> bool (= (mod (/ hwcap 1048576) 2) 1))
+
+  ;; True when this CPU runs the leaves, which do not check that. x86-64 needs SSSE3: bit 9 of ECX in CPUID leaf 1, which
+  ;; glibc 2.33 and later keep in memory, at byte 24 of index 0. Without that table the answer is no. On AArch64, which
+  ;; AT_PLATFORM (15) names, it is no without DotProd in AT_HWCAP (16): an object built with --a64-dotprod may use it.
+  (def ggml-leaf-cpu? () -> bool !ffi
+    (let ((leaf (c-dlsym 0 "__x86_get_cpuid_feature_leaf")))
+      (if (= leaf 0)
+        (and (equal (ffi-read-cstr (c-getauxval 15) 32) "aarch64") (a64-hwcap-dotprod? (c-getauxval 16)))
+        (fx= (fxand (ffi-read-u32 (call-c-fn (c-fn (i32) -> c-ptr) leaf 0) 24) 512) 512))))
+
+  ;; What qsimd_q4_simd_fast_abi returns: "QSIMD" in ASCII, then a 20-bit version of the exported signatures, the
+  ;; workspace size and the numerics. cpu/q4_simd_fast.als has the same number; change both together.
+  (def- LEAF-ABI () -> i64 366256758521331713)
+
+  ;; Load address of the object that holds a symbol, or 0.
+  (def- object-of ((address int)) -> int !ffi
+    (let ((info (ffi-alloc-buf 32)))
+      (unwind-protect (if (fx= (c-dladdr address info) 0) 0 (ffi-read-ptr info 8))
+        (ffi-free-buf info 32))))
+
+  ;; Load address of the file that an open handle stands for, or 0. dlinfo gives the loader's own record of the handle
+  ;; (RTLD_DI_LINKMAP is 2), whose third word is the address of the file's dynamic section. A comparison of path names
+  ;; would miss links and files that were replaced. A C library without dlinfo gives 0, and then no file is accepted.
+  (def- file-of ((lib int)) -> int !ffi
+    (let ((dlinfo (c-dlsym 0 "dlinfo")) (out (ffi-alloc-buf 8)))
+      (unwind-protect
+        (if (or (= dlinfo 0) (not (fx= (call-c-fn (c-fn (c-ptr i32 c-ptr) -> i32) dlinfo lib 2 out) 0))) 0
+          (object-of (ffi-read-ptr (ffi-read-ptr out 0) 16)))
+        (ffi-free-buf out 8))))
+
+  ;; True when every symbol lies in the object loaded at `base`. dlsym also searches the libraries that a file needs.
+  (def- all-in? ((symbols (list int)) (base int)) -> bool !ffi
+    (or (null symbols)
+        (and (not (= (car symbols) 0)) (= (object-of (car symbols)) base) (all-in? (cdr symbols) base))))
+
+  ;; The leaves of an open library, or none. The ABI number is asked for only once all five symbols are known to be in the
+  ;; opened file itself, and the leaves count only if it is right.
+  (def- leaves-of ((lib int)) -> GgmlLeaves !ffi
+    (let ((base (file-of lib)) (abi (c-dlsym lib "qsimd_q4_simd_fast_abi")) (g4 (c-dlsym lib "qsimd_q4_0_gemm")) (g8 (c-dlsym lib "qsimd_q8_0_gemm"))
+          (v4 (c-dlsym lib "qsimd_q4_0_gemv")) (v8 (c-dlsym lib "qsimd_q8_0_gemv")))
+      (if (and (not (= base 0)) (all-in? (list abi g4 g8 v4 v8) base) (= (call-c-fn (c-fn () -> i64) abi) (LEAF-ABI)))
+        (make-ggmlleaves g4 g8 v4 v8)
+        (portable-ggml-leaves))))
+
+  ;; Leaves of the shared object at an absolute path. None when the path is relative, the file is missing or is another
+  ;; library, its ABI number is not ours, a leaf is missing or comes from elsewhere, or the CPU cannot run them. The path
+  ;; names code to run, so it needs the trust of LD_LIBRARY_PATH: opening a file runs its constructors, and those of the
+  ;; libraries it needs, before anything here can refuse it. An accepted library is never closed: the addresses stay valid
+  ;; for the life of the process, and opening it again returns the same ones.
+  (def open-ggml-leaves ((path str)) -> GgmlLeaves !ffi
+    (let ((lib (if (and (fx> (len path) 0) (fx= (byte path 0) 47) (ggml-leaf-cpu?)) (c-dlopen path 2) 0)))
+      (if (= lib 0) (portable-ggml-leaves)
+        (let ((leaves (leaves-of lib)))
+          (if (= (ggmlleaves-gemm4 leaves) 0) (c-dlclose lib) 0)
+          leaves))))
+
+  ;; Reads word i of a block or of the runtime state header.
+  (def- word@ ((block int) (i i64)) -> i64 !ffi (ffi-read-i64-fx block (fx* i 8)))
+  ;; Reads address i of a block or of the runtime state header.
+  (def- ptr@ ((block int) (i i64)) -> int !ffi (ffi-read-ptr block (fx* i 8)))
+
+  ;; Leaves of the library that ALIEN_ML_QSIMD_LIB names, or none.
+  (def- named-leaves () -> GgmlLeaves !ffi
+    (let* ((env (c-getenv "ALIEN_ML_QSIMD_LIB")) (path (if (= env 0) nil (ffi-read-cstr env 1048576))))
+      (if (null path) (portable-ggml-leaves) (open-ggml-leaves path))))
+
+  ;; Waits until header words 18 to 21 hold the leaves of the session, which the first caller finds. Word 17 is 0 before
+  ;; that, `me` while a thread of this process looks, and 1 from then on. The acquire load that reads 1 makes the
+  ;; addresses visible. A mark of another process is left from before a fork, and its thread does not exist here, so the
+  ;; lookup starts again.
+  (def- settle-leaves! ((header int) (me i64)) -> i64 !ffi
+    (let ((mark (ffi-atomic-load-acq-i64 header 136)))
+      (cond
+        ((= mark 1) 0)
+        ((= mark me) (progn (c-sched-yield) (settle-leaves! header me)))
+        ((= (ffi-atomic-cas-i64! header 136 mark me) mark) (find-leaves! header me))
+        (t (settle-leaves! header me)))))
+
+  ;; Finds the leaves and publishes them with a release store. If the lookup raises, the next caller looks.
+  (def- find-leaves! ((header int) (me i64)) -> i64 !ffi
+    (unwind-protect
+      (let ((l (named-leaves)))
+        (put-ptrs! header 18 (list (ggmlleaves-gemm4 l) (ggmlleaves-gemm8 l) (ggmlleaves-gemv4 l) (ggmlleaves-gemv8 l)))
+        (ffi-atomic-store-rel-i64! header 136 1)
+        0)
+      (ffi-atomic-cas-i64! header 136 me 0)))
+
+  ;; Leaves of a session. The first call finds them and keeps them in header words 17 to 21, which rt_iface assigns to
+  ;; this module; calls at the same time wait for it, and later ones only read. A session that no GGML product may use,
+  ;; poisoned or CUDA, has none, and nothing is loaded or written for it.
+  (def session-ggml-leaves ((st rt/RtState)) -> GgmlLeaves !ffi
+    (if (or (rt/rt-poisoned? st) (rt/rt-is-cuda st)) (portable-ggml-leaves)
+      (let ((header (rt/rtstate-raw st)))
+        ;; A process id is at least 1, so its mark is neither 0 nor 1.
+        (if (= (ffi-atomic-load-acq-i64 header 136) 1) 0 (settle-leaves! header (fx+ (c-getpid) 1)))
+        (make-ggmlleaves (ptr@ header 18) (ptr@ header 19) (ptr@ header 20) (ptr@ header 21)))))
+
+  ;; Writes nonnegative words, addresses among them, from word i of a block on.
+  (def- put-ptrs! ((block int) (i i64) (words (list int))) -> i64 !ffi
+    (if (null words) 0
+      (progn (ffi-write-ptr block (fx* i 8) (car words)) (put-ptrs! block (fx+ i 1) (cdr words)))))
+
+  ;; Bytes of scratch that one running leaf needs.
+  (def- LEAF-WS () -> i64 21824)
+  ;; Bytes of the word block that precedes the scratch areas.
+  (def- BLOCK-BYTES () -> i64 128)
+  ;; Least estimated work per chunk in picoseconds, so that handing a chunk to a parked worker pays off.
+  (def- CHUNK-PS () -> i64 30000000)
+
+  ;; Bytes in one weight row of k values.
+  (def- ggml-row-bytes ((q4 bool) (k i64)) -> i64
+    (fx* (fx+ (fxshr k 5) (if (fx= (fxand k 31) 0) 0 1)) (if q4 18 34)))
+
+  ;; One GGML product. y is m x n; a GEMV has m = 1. `leaf` is the address of the v128 leaf, or 0.
+  (struct Ggml (gemv bool) (q4 bool) (m i64) (n i64) (k i64) (a int) (w int) (y int) (leaf int))
+
+  ;; Portable cells [j, c1) of rows [i, r1), one block dot product each; every row starts at column c0.
+  (def- portable-cells! ((g Ggml) (i i64) (r1 i64) (c0 i64) (j i64) (c1 i64)) -> i64 !ffi
+    (cond
+      ((fx>= i r1) 1)
+      ((fx>= j c1) (portable-cells! g (fx+ i 1) r1 c0 c0 c1))
+      (t
+       (let* ((k (ggml-k g)) (q4 (ggml-q4 g)) (row (+ (ggml-w g) (fx* j (ggml-row-bytes q4 k)))) (x (+ (ggml-a g) (fx* (fx* i k) 4))))
+         (ffi-write-f32 (ggml-y g) (fx* (fx+ (fx* i (ggml-n g)) j) 4)
+           (if q4 (sk/simd-q4-0-dot-f32 row x k) (sk/simd-q8-0-dot-f32 row x k)))
+         (portable-cells! g i r1 c0 (fx+ j 1) c1)))))
+
+  ;; Computes rows [r0, r1) and columns [c0, c1) of y with the scratch area ws. Returns 1, or 0 when the leaf refuses.
+  (def- ggml-tile! ((g Ggml) (r0 i64) (r1 i64) (c0 i64) (c1 i64) (ws int)) -> i64 !ffi
+    (let* ((n (ggml-n g)) (k (ggml-k g)) (rows (fx- r1 r0)) (cols (fx- c1 c0)) (rw (ggml-row-bytes (ggml-q4 g) k))
+           (a (+ (ggml-a g) (fx* (fx* r0 k) 4))) (al (fx* (fx* rows k) 4)) (w (+ (ggml-w g) (fx* c0 rw))) (wl (fx* cols rw))
+           (y (+ (ggml-y g) (fx* (fx+ (fx* r0 n) c0) 4))) (yl (fx* (fx+ (fx* (fx- rows 1) n) cols) 4)) (leaf (ggml-leaf g)))
+      (cond
+        ((= leaf 0) (portable-cells! g r0 r1 c0 c0 c1))
+        ((fx= 0 (if (ggml-gemv g)
+                  (call-c-fn (c-fn (i64 i64 c-ptr i64 i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+                    leaf cols k w wl 0 a al y yl ws (LEAF-WS))
+                  (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64) -> i64)
+                    leaf rows cols k a al k w wl 0 y yl n ws (LEAF-WS))))
+         1)
+        (t 0))))
+
+  ;; First row or column of chunk c; size bounds the last unit, which can be short.
+  (def- chunk-edge ((block int) (size i64) (c i64)) -> i64 !ffi
+    (fxmin2 size (fx* (word@ block 10) (tp/cpu-chunk-lo (word@ block 11) (word@ block 12) c))))
+
+  ;; Pool kernel: chunks [lo, hi) of a block as one tile. A busy pool passes every chunk at once. A block (see cut-ggml)
+  ;; is a product as words that a parked worker can read, followed by how it is cut: item u covers `unit` columns when word
+  ;; 9 is 1, else `unit` rows. Chunk c has the scratch area c, so no two running chunks share one.
+  (def- ggml-chunk ((lo i64) (hi i64) (block int)) -> i64 !ffi
+    (let* ((m (word@ block 2)) (n (word@ block 3)) (ws (+ (ptr@ block 13) (fx* lo (LEAF-WS))))
+           (g (make-ggml (fx= (word@ block 0) 1) (fx= (word@ block 1) 1) m n (word@ block 4) (ptr@ block 5)
+                         (ptr@ block 6) (ptr@ block 7) (ptr@ block 8))))
+      (if (fx= (word@ block 9) 1)
+        (ggml-tile! g 0 m (chunk-edge block n lo) (chunk-edge block n hi) ws)
+        (ggml-tile! g (chunk-edge block m lo) (chunk-edge block m hi) 0 n ws))))
+
+  ;; Units per chunk when a unit takes x * y steps of ps picoseconds. Dividing in turn cannot overflow.
+  (def- grain-for ((ps i64) (x i64) (y i64)) -> i64
+    (fx+ 1 (fx/ (fx/ (fx/ (CHUNK-PS) ps) x) y)))
+
+  ;; The leaf that runs a nonempty product, or 0. A leaf call costs more than it saves on at most 96 terms, or 256 when
+  ;; rows end inside a block, which a leaf pads and the portable path does not. Such products take the portable path. Only
+  ;; the shape decides, never the thread count. No factor is above the limit when they are multiplied.
+  (def- leaf-for ((g Ggml)) -> int
+    (let* ((cells (fx* (ggml-m g) (ggml-n g))) (k (ggml-k g)) (few (if (fx= (fxand k 31) 0) 96 256)))
+      (if (and (fx<= cells few) (fx<= k few) (fx<= (fx* cells k) few)) 0 (ggml-leaf g))))
+
+  ;; Cuts a nonempty product for at most `width` threads and returns its word block. Columns are cut in the leaf's panels
+  ;; of four, so that no weight is unpacked twice; a short y is cut in row pairs instead. The block and one scratch area
+  ;; per chunk live in the runtime workspace, which the state owns and frees. It is reused, and grows only when a call
+  ;; needs more than any before it. That covers scratch memory alone: Alien's heap and pool messages still allocate.
+  (def- cut-ggml ((st rt/RtState) (width i64) (g Ggml)) -> (pair sym any) !ffi
+    (let* ((m (ggml-m g)) (n (ggml-n g)) (k (ggml-k g)) (gemv (ggml-gemv g)) (leaf (leaf-for g)) (fast (not (= leaf 0)))
+           (panels (fxshr (fx+ n 3) 2)) (pairs (fxshr (fx+ m 1) 1))
+           (cols (or gemv (fx>= panels width) (fx>= panels pairs)))
+           (unit (cond (gemv 1) (cols 4) (t 2))) (units (cond (gemv n) (cols panels) (t pairs)))
+           (chunks (tp/cpu-chunk-count width units (grain-for (fx* unit (cond ((not fast) 1500) (gemv 180) (t 60))) (if cols m n) k))))
+      (m/let-ok ((block (rt/rt-host-ws! st (fx+ (BLOCK-BYTES) (if fast (fx* chunks (LEAF-WS)) 0)))))
+        (put-ptrs! block 0 (list (if gemv 1 0) (if (ggml-q4 g) 1 0) m n k (ggml-a g) (ggml-w g) (ggml-y g) leaf
+                                 (if cols 1 0) unit units chunks (+ block (BLOCK-BYTES))))
+        (rt/ok-val block))))
+
+  ;; Largest dimension that the leaves accept. The portable path has the same limit, so both refuse the same calls.
+  (def- MAX-DIM () -> i64 1073741824)
+
+  ;; True when a dimension is in [0, 2^30].
+  (def- dim-ok? ((d i64)) -> bool (and (fx>= d 0) (fx<= d (MAX-DIM))))
+
+  ;; An address without its top byte. AArch64 ignores that byte, so two addresses that differ only there are the same
+  ;; memory, and no x86-64 user address has one.
+  (def- untagged ((p int)) -> i64 (mod p (MAX-BYTES)))
+
+  ;; True when n bytes can start at p and end below 2^56. Only an empty buffer has no address.
+  (def- placed? ((p int) (n i64)) -> bool
+    (or (fx= n 0)
+        (and (> p 0) (< p 18446744073709551616) (fx> (untagged p) 0) (fx<= n (fx- (MAX-BYTES) (untagged p))))))
+
+  ;; True when the pn bytes at p and the qn bytes at q share none, whatever their tags.
+  (def- apart? ((p int) (pn i64) (q int) (qn i64)) -> bool
+    (or (fx= pn 0) (fx= qn 0)
+        (let ((d (fx- (untagged q) (untagged p)))) (if (fx> d 0) (fx>= d pn) (fx>= (fx- 0 d) qn)))))
+
+  ;; Checks the session, sizes and byte ranges of a product before anything is read, written or allocated, whether or not
+  ;; it has terms. Buffers are compared with the workspace as it is now (header words 6 and 7): cut-ggml reuses it, or
+  ;; frees it for a new block, which no live buffer can overlap.
+  (def- check-ggml ((st rt/RtState) (g Ggml)) -> (pair sym any) !ffi
+    (let* ((m (ggml-m g)) (n (ggml-n g)) (k (ggml-k g)) (sizes (and (dim-ok? m) (dim-ok? n) (dim-ok? k)))
+           (row (if sizes (ggml-row-bytes (ggml-q4 g) k) 0)))
+      (cond
+        ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned"))
+        ((not (and sizes (bytes-fit? (list m k 4)) (bytes-fit? (list n row)) (bytes-fit? (list m n 4))))
+         (rt/err-val "ERR_INVALID_ARG" "GGML product dimensions are negative or too large"))
+        (t
+         (let ((a (ggml-a g)) (al (fx* (fx* m k) 4)) (w (ggml-w g)) (wl (fx* n row)) (y (ggml-y g)) (yl (fx* (fx* m n) 4))
+               (ws (ptr@ (rt/rtstate-raw st) 6)) (wsl (word@ (rt/rtstate-raw st) 7)))
+           (cond
+             ((not (and (placed? a al) (placed? w wl) (placed? y yl)))
+              (rt/err-val "ERR_INVALID_ARG" "a GGML operand has no storage"))
+             ((not (and (apart? y yl a al) (apart? y yl w wl)))
+              (rt/err-val "ERR_INVALID_ARG" "quantization output aliases another operand"))
+             ((not (and (apart? ws wsl a al) (apart? ws wsl w wl) (apart? ws wsl y yl)))
+              (rt/err-val "ERR_INVALID_ARG" "a GGML operand overlaps the runtime workspace"))
+             (t (rt/ok-val 0))))))))
+
+  ;; Checks a product. Returns its word block, or 0 when the product has no terms and y is already clear.
+  (def- plan-ggml ((st rt/RtState) (width i64) (g Ggml)) -> (pair sym any) !ffi
+    (m/let-ok ((_ok (check-ggml st g)))
+      (if (no-terms? (ggml-m g) (ggml-n g) (ggml-k g))
+        (progn (clear! (ggml-y g) (fx* (fx* (ggml-m g) (ggml-n g)) 4)) (rt/ok-val 0))
+        (cut-ggml st width g))))
+
+  ;; Zeroes n bytes at p.
+  (def- clear! ((p int) (n i64)) -> i64 !ffi (progn (if (fx= n 0) nil (ffi-memset p 0 n)) 0))
+
+  ;; Runs every chunk of a planned block on the calling thread. The code of a refusal is the pool's code.
+  (def- run-block ((block int)) -> (pair sym any) !ffi
+    (if (or (= block 0) (fx= (ggml-chunk 0 (word@ block 12) block) 1)) (rt/ok-val 0)
+      (rt/err-val "ERR_WORKER" "GGML kernel refused its operands")))
+
+  ;; Runs a product on the calling thread.
+  (def- ggml-here ((st rt/RtState) (g Ggml)) -> (pair sym any) !ffi
+    (m/let-ok ((block (plan-ggml st 1 g))) (run-block block)))
+
+  ;; Runs a product on at most the runtime's thread count of pool threads.
+  (def- ggml-on ((st rt/RtState) (pool tp/CpuPool) (g Ggml)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (m/let-ok ((block (plan-ggml st (fxmin2 (rt/rt-num-threads st) (tp/cpu-pool-threads pool)) g)))
+      (if (or (= block 0) (fx< (word@ block 12) 2)) (run-block block)
+        (m/let-ok ((_ran (tp/cpu-parallel-for-c! pool (word@ block 12) 1
+                           (ffi-callback ggml-chunk ((lo i64) (hi i64) (block c-ptr)) -> i64) block)))
+          (rt/ok-val 0)))))
+
+  ;; The two products as descriptions, with the leaf for their format.
+  (def- gemm-of ((leaves GgmlLeaves) (q4 bool) (m i64) (n i64) (k i64) (a int) (w int) (y int)) -> Ggml
+    (make-ggml nil q4 m n k a w y (if q4 (ggmlleaves-gemm4 leaves) (ggmlleaves-gemm8 leaves))))
+  (def- gemv-of ((leaves GgmlLeaves) (q4 bool) (n i64) (k i64) (w int) (x int) (y int)) -> Ggml
+    (make-ggml t q4 1 n k x w y (if q4 (ggmlleaves-gemv4 leaves) (ggmlleaves-gemv8 leaves))))
+
+  ;; f32 y[m,n] = a[m,k] * w[n,k]^T over dense f32 rows a and contiguous Q4_0 (q4) or Q8_0 weight rows w, on the calling
+  ;; thread. Dimensions are at most 2^30 and K = 0 stores zeros. check-ggml lists the calls that are refused.
+  (def fast-ggml-gemm! ((st rt/RtState) (leaves GgmlLeaves) (q4 bool) (m i64) (n i64) (k i64) (a int) (w int) (y int))
+      -> (pair sym any) !ffi
+    (ggml-here st (gemm-of leaves q4 m n k a w y)))
+
+  ;; fast-ggml-gemm! on at most the runtime's thread count of `pool`, with the same bits.
+  (def mt-ggml-gemm! ((st rt/RtState) (pool tp/CpuPool) (leaves GgmlLeaves) (q4 bool) (m i64) (n i64) (k i64)
+                      (a int) (w int) (y int)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (ggml-on st pool (gemm-of leaves q4 m n k a w y)))
+
+  ;; f32 y[n] = w[n,k] * x[k] with the weights and limits of fast-ggml-gemm!, on the calling thread.
+  (def fast-ggml-gemv! ((st rt/RtState) (leaves GgmlLeaves) (q4 bool) (n i64) (k i64) (w int) (x int) (y int))
+      -> (pair sym any) !ffi
+    (ggml-here st (gemv-of leaves q4 n k w x y)))
+
+  ;; fast-ggml-gemv! on at most the runtime's thread count of `pool`, with the same bits.
+  (def mt-ggml-gemv! ((st rt/RtState) (pool tp/CpuPool) (leaves GgmlLeaves) (q4 bool) (n i64) (k i64)
+                      (w int) (x int) (y int)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (ggml-on st pool (gemv-of leaves q4 n k w x y)))
+
   ;; ---- Verb arguments ----
 
   ;; Builds the usual argument error.
@@ -324,22 +671,31 @@
       ((not arity-ok) (invalid "wrong number of fast low-bit GEMM arguments"))
       (t (rt/ok-val 0))))
 
-  ;; Resolves argument i to a host tensor of the given dtype.
-  (def- host-tensor ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64)) -> (pair sym any) !ffi
+  ;; Resolves argument i to a host tensor of the given dtype. With empty-ok an empty tensor may lack storage, as an
+  ;; imported view of one does.
+  (def- resolve-tensor ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64) (empty-ok bool)) -> (pair sym any) !ffi
     (m/let-ok ((x (rt/arg-tensor st args i name)))
       (cond
         ((rt/tensorslot-is-cuda x) (rt/err-val "ERR_NO_CUDA" (cat name " must be a host tensor")))
-        ((fx= (rt/tensorslot-host-ptr x) 0) (invalid (cat name " has no host storage")))
+        ((and (fx= (rt/tensorslot-host-ptr x) 0) (not (and empty-ok (fx= (rt/tensorslot-numel x) 0)))) (invalid (cat name " has no host storage")))
         ((not (fx= (rt/tensorslot-dtype x) dt))
          (rt/err-val "ERR_DTYPE" (cat name " must have dtype " (rt/dtype-to-str dt))))
         (t (rt/ok-val x)))))
 
-  ;; Resolves argument i to the data pointer of a tensor with an exact shape.
-  (def- shaped-ptr ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64) (shape (list i64))) -> (pair sym any) !ffi
-    (m/let-ok ((x (host-tensor st args i name dt)))
+  ;; Resolves argument i to a host tensor of the given dtype that has storage.
+  (def- host-tensor ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64)) -> (pair sym any) !ffi
+    (resolve-tensor st args i name dt nil))
+
+  ;; The data pointer of a resolved tensor with an exact shape.
+  (def- exact-ptr ((found (pair sym any)) (name str) (shape (list i64))) -> (pair sym any)
+    (m/let-ok ((x found))
       (if (equal (rt/tensorslot-shape x) shape)
         (rt/ok-val (rt/tensorslot-host-ptr x))
         (rt/err-val "ERR_SHAPE" (cat "wrong shape for " name)))))
+
+  ;; Resolves argument i to the data pointer of a tensor with an exact shape.
+  (def- shaped-ptr ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64) (shape (list i64))) -> (pair sym any) !ffi
+    (exact-ptr (host-tensor st args i name dt) name shape))
 
   ;; Optional 0 or 1 argument; absent means 0.
   (def- flag-at ((args (list str)) (i i64) (name str)) -> (pair sym any)
@@ -425,12 +781,64 @@
         ((not (and (scales-ok? sa 0 rows t) (scales-ok? sw 0 n t))) (invalid "invalid W8A8 scale"))
         (t (fast-w8a8-gemm! st rows n k a w sa sw y)))))
 
+  ;; Checks the dimensions of a GGML verb. M and N are positive; K may be 0, and is checked before a row size depends on it.
+  (def- ggml-dims ((m i64) (n i64) (k i64)) -> (pair sym any)
+    (if (and (fx> m 0) (fx> n 0) (dim-ok? k)) (rt/ok-val 0)
+      (rt/err-val "ERR_SHAPE" "GGML products need M and N of at least 1 and K in [0, 2^30]")))
+
+  ;; Resolves argument i to the data pointer of n GGML weight rows, stored flat or as [n, row bytes]. Rows of no weights
+  ;; have no bytes, so a flat tensor of them is empty and cannot confirm n.
+  (def- ggml-ptr ((st rt/RtState) (args (list str)) (i i64) (q4 bool) (n i64) (k i64)) -> (pair sym any) !ffi
+    (m/let-ok ((x (resolve-tensor st args i "w" (rt/DT-U8) t)))
+      (let ((row (ggml-row-bytes q4 k)) (shape (rt/tensorslot-shape x)))
+        (if (or (equal shape (list n row))
+                (and (fx= (length shape) 1)
+                     (if (fx= row 0) (fx= (car shape) 0) (and (fx= (fxmod (car shape) row) 0) (fx= (fx/ (car shape) row) n)))))
+          (rt/ok-val (rt/tensorslot-host-ptr x))
+          (rt/err-val "ERR_SHAPE" "w does not hold N rows of K GGML weights")))))
+
+  ;; Resolves argument i to the data pointer of an f32 output y. Borrowed storage belongs to someone else and can be
+  ;; read-only, so no GGML verb writes it.
+  (def- output-ptr ((st rt/RtState) (args (list str)) (i i64) (shape (list i64))) -> (pair sym any) !ffi
+    (m/let-ok ((x (host-tensor st args i "y" (rt/DT-F32))))
+      (if (rt/rt-tensor-borrowed? st (rt/tensorslot-handle x)) (invalid "y must not be a borrowed tensor")
+        (shaped-ptr st args i "y" (rt/DT-F32) shape))))
+
+  ;; Validates the operands of a GGML GEMM verb and describes the product.
+  (def- gemm-args ((leaves GgmlLeaves) (q4 bool) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_call (check-call st (fx= (length args) 6)))
+               (rows (rt/arg-i64 args 3 "M")) (n (rt/arg-i64 args 4 "N")) (k (rt/arg-i64 args 5 "K"))
+               (_dims (ggml-dims rows n k))
+               (a (exact-ptr (resolve-tensor st args 0 "a" (rt/DT-F32) t) "a" (list rows k)))
+               (w (ggml-ptr st args 1 q4 n k))
+               (y (output-ptr st args 2 (list rows n))))
+      (rt/ok-val (gemm-of leaves q4 rows n k a w y))))
+
+  ;; Validates the operands of a GGML GEMV verb and describes the product.
+  (def- gemv-args ((leaves GgmlLeaves) (q4 bool) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_call (check-call st (fx= (length args) 5)))
+               (n (rt/arg-i64 args 3 "N")) (k (rt/arg-i64 args 4 "K"))
+               (_dims (ggml-dims 1 n k))
+               (w (ggml-ptr st args 0 q4 n k))
+               (x (exact-ptr (resolve-tensor st args 1 "x" (rt/DT-F32) t) "x" (list k)))
+               (y (output-ptr st args 2 (list n))))
+      (rt/ok-val (gemv-of leaves q4 n k w x y))))
+
+  ;; Runs a GGML verb on the calling thread with the leaves of its session.
+  (def- run-linked ((st rt/RtState) (args (list str)) (q4 bool) (gemv bool)) -> (pair sym any) !ffi
+    (let ((leaves (session-ggml-leaves st)))
+      (m/let-ok ((g (if gemv (gemv-args leaves q4 st args) (gemm-args leaves q4 st args)))) (ggml-here st g))))
+
   ;; Exact fast GEMM tags and their direct calls.
   (defmacro verbs (mode key st args)
     `(rt/cpu-verb-case 2 ,mode ,key
        ("CPU_BF16_GEMM_FAST" (h-bf16 ,st ,args))
        ("FP8_GEMM_CPU_FAST" (h-fp8 ,st ,args))
-       ("QUANT_W8A8_GEMM_FAST" (h-w8a8 ,st ,args))))
+       ("QUANT_W8A8_GEMM_FAST" (h-w8a8 ,st ,args))
+       ("QUANT_Q4_0_GEMM_FAST" (run-linked ,st ,args t nil))
+       ("QUANT_Q8_0_GEMM_FAST" (run-linked ,st ,args nil nil))
+       ("QUANT_Q4_0_GEMV_FAST" (run-linked ,st ,args t t))
+       ("QUANT_Q8_0_GEMV_FAST" (run-linked ,st ,args nil t))))
 
   ;; Resolve an exact fast GEMM name, or 0 when not owned here.
   (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
@@ -442,8 +850,31 @@
   (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
     (verbs dispatch tag st args))
 
-  ;; Adds the three verbs next to their reference versions; the registry is persistent, so use the returned value.
-  (def register-fast-lowbit-gemm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+  ;; Adds the verbs that never use a pool.
+  (def- register-serial ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
     (let* ((reg (rt/verb-register! reg "CPU_BF16_GEMM_FAST" h-bf16))
            (reg (rt/verb-register! reg "FP8_GEMM_CPU_FAST" h-fp8)))
-      (rt/verb-register! reg "QUANT_W8A8_GEMM_FAST" h-w8a8))))
+      (rt/verb-register! reg "QUANT_W8A8_GEMM_FAST" h-w8a8)))
+
+  ;; Adds all seven verbs, with the leaves of the session that calls one; every verb runs on the calling thread. The
+  ;; registry is persistent, so use the returned value.
+  (def register-fast-lowbit-gemm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((verb (lambda ((q4 bool) (gemv bool))
+                   (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (run-linked st args q4 gemv))))
+           (reg (rt/verb-register! (register-serial reg) "QUANT_Q4_0_GEMM_FAST" (verb t nil)))
+           (reg (rt/verb-register! reg "QUANT_Q8_0_GEMM_FAST" (verb nil nil)))
+           (reg (rt/verb-register! reg "QUANT_Q4_0_GEMV_FAST" (verb t t))))
+      (rt/verb-register! reg "QUANT_Q8_0_GEMV_FAST" (verb nil t))))
+
+  ;; Adds the same verbs with the given leaves, which are used as they are: ask ggml-leaf-cpu? before passing any. Runs
+  ;; the GGML ones on `pool`, which must stay open while they are in use. A call takes at most the runtime's thread count,
+  ;; so CPU_SET_THREADS applies up to the pool width.
+  (def register-fast-lowbit-gemm-verbs-on! ((reg rt/VerbRegistry) (pool tp/CpuPool) (leaves GgmlLeaves))
+      -> rt/VerbRegistry (!actors !ffi !try !dyn)
+    (let* ((verb (lambda ((parse any) (q4 bool))
+                   (lambda ((st rt/RtState) (args (list str))) -> (pair sym any)
+                     (m/let-ok ((g (parse leaves q4 st args))) (ggml-on st pool g)))))
+           (reg (rt/verb-register! (register-serial reg) "QUANT_Q4_0_GEMM_FAST" (verb gemm-args t)))
+           (reg (rt/verb-register! reg "QUANT_Q8_0_GEMM_FAST" (verb gemm-args nil)))
+           (reg (rt/verb-register! reg "QUANT_Q4_0_GEMV_FAST" (verb gemv-args t))))
+      (rt/verb-register! reg "QUANT_Q8_0_GEMV_FAST" (verb gemv-args nil)))))
