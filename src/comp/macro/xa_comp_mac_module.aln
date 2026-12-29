@@ -188,8 +188,8 @@
     (cons (car hdr) (xa-mod-rw-hdr-tcons (cdr hdr) env nil))
     hdr))
 
-;; Rewrites a `def`/`defun` form: qualifies its name, marks non-exported module defs `defun-local`, and
-;; qualifies signature/body.
+;; Qualify a definition and its signature/body, retaining private heads for whole-program optimization.
+;; XAO/interface entrypoints expose explicit exports before this rewrite, without changing uncached roots.
 (def- xa-mod-rw-def-form (f env)
   (let* ((curmod (nth 0 env))
          (hn (string-downcase (str (car f))))
@@ -932,6 +932,32 @@
          (ex (xa-mod-extract-metas-loop forms modmap nil nil))
          (privmap (xa-mod-build-privmap-loop (cdr ex) modmap nil)))
     (cons (car ex) privmap)))
+
+;; Expose only explicitly exported module functions at XAO/interface boundaries. The normal whole-program
+;; frontend never calls this adapter, so private-headed exports retain closed-world optimization and roots.
+(def xa-mod-xao-public (forms ifm)
+  (if (null (xa-mod-has-forms-p forms)) forms
+    (xa-mod-xao-public-loop forms (xa-mod-ifm-mods (car (xa-mod-unit-iface forms ifm)) nil) nil nil)))
+
+;; Rewrite module bodies using the same normalized export maps as module visibility checks (wildcards included).
+(def- xa-mod-xao-public-loop (forms mods exps acc)
+  (if (null forms) (reverse acc)
+    (let* ((f (car forms))
+           (hn (if (and (pairp f) (symbolp (car f))) (string-downcase (str (car f))) ""))
+           (nf (cond
+                 ((and (equal hn "module") (pairp (cdr f)))
+                  (let* ((hit (xa-avl-get (string-downcase (str (nth 1 f))) mods))
+                         (em (if hit (nth 0 (cdr hit)) nil)))
+                    (cons (car f) (cons (nth 1 f) (xa-mod-xao-public-body (cdr (cdr f)) mods em)))))
+                 ((and exps (xa-str-in hn "def-" "defun-local")
+                       (xa-sb-has-p (xa-tr-def-name f) exps))
+                  (cons 'defun (cdr f)))
+                 (t f))))
+      (xa-mod-xao-public-loop (cdr forms) mods exps (cons nf acc)))))
+
+;; Separate module-body recursion from the tail-recursive list walk for Stage-0 compatibility.
+(def- xa-mod-xao-public-body (forms mods exps)
+  (xa-mod-xao-public-loop forms mods exps nil))
 
 ;; Rewrites generated `defun`/`def` forms that `xa-mod-priv-hit` finds private in `privmap` to `defun-local` so private
 ;; module struct/data helpers, impl helpers of private traits and specializations of private generics stay unexported.

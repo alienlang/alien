@@ -91,19 +91,18 @@
         (values (put defuns name pc) ldefuns (cons (cons name pc) top-ord) (put (put mst 9 uq1) 11 cp1)))
       (values defuns (put ldefuns name pc) top-ord mst))))
 
-;; Qualify module-local definitions as '<mod>/<name>' and promote exported defs to public signatures.
+;; Qualify module definitions and let explicit exports override either public or private source heads.
 (def xal-finalize-mod-defs-loop ((cur-mod str) (mexp xal-StrSet) (mdefs xal-VecList) (defuns xal-IntMap) (ldefuns xal-IntMap) (top-ord (list xal-StrIntPair)) (uniqs xal-IntMap) (caps xal-IntMap))
   (if (null mdefs)
     (values defuns ldefuns top-ord uniqs caps)
     (let* ((ent (car mdefs))
-           (kind (at ent 0))
            (raw (at ent 1))
            (ar (at ent 2))
            (umask (at ent 3))
            (cmask (at ent 4))
            (mangled (cat cur-mod "/" raw))
            (is-exp (or (has mexp raw) (has mexp "*") (has mexp ":all"))))
-      (if (and (fx= kind 1) is-exp)
+      (if is-exp
         (xal-finalize-mod-defs-loop
           cur-mod mexp (cdr mdefs)
           (put defuns mangled ar) ldefuns (cons (cons mangled ar) top-ord)
@@ -600,7 +599,7 @@
 ;;; 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
 ;;; 11:bor-bin (Wave-T18 exported `&` borrow masks)
 ;; Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
-(def xal-sig-scanner-ver () -> str "xsg8-scan-v10")
+(def xal-sig-scanner-ver () -> str "xsg8-scan-v11")
 
 ;; Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 (def xal-sig-entry-hash ((src-hash16 str)) -> str

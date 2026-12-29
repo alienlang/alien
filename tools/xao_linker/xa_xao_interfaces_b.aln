@@ -197,7 +197,7 @@
               (let ((tok (string-downcase (sub s i e))))
                 (cond
                   ((xal-iface-head-kw-p tok) t)
-                  ((or (equal tok "def") (equal tok "defun"))
+                  ((or (equal tok "def") (equal tok "defun") (equal tok "def-") (equal tok "defun-local"))
                    (xal-unit-may-have-iface-loop s e n depth 2))
                   (t (xal-unit-may-have-iface-loop s e n depth 0)))))
              ((fx= hst 2)
@@ -310,8 +310,20 @@
             (if (fx> bdepth 0)
               (values nil t)
               (xal-iface-hdr-loop s e n depth bdepth 3 t (xal-xif-push-tok (xal-xif-push-tok acc "(") tok))))
-           ((or (equal tok "def") (equal tok "defun"))
-            (xal-iface-hdr-loop s e n depth bdepth 4 may-if (xal-xif-push-tok (xal-xif-push-tok acc "(") "def")))
+           ((or (equal tok "def") (equal tok "defun") (equal tok "def-") (equal tok "defun-local"))
+            ;; Export lists govern module members; top-level heads govern visibility.
+            (xal-iface-hdr-loop s
+              e
+              n
+              depth
+              bdepth
+              4
+              may-if
+              (xal-xif-push-tok (xal-xif-push-tok acc "(")
+                (cond
+                  ((fx> bdepth 0) "def")
+                  ((or (equal tok "def-") (equal tok "defun-local")) "def-")
+                  (t "def")))))
            (t
             (xal-iface-hdr-loop s e n depth bdepth 0 may-if acc)))))
       ((fx= mode 2)
@@ -357,7 +369,7 @@
       (t
        (xal-iface-hdr-loop s e n depth bdepth 0 may-if acc)))))
 
-;; Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/type/module/export/import + def/defun headers & caps),
+;; Single-pass conservative scanner hashing XIF-relevant forms and all function headers (private heads may be exported),
 ;; skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
 ;; A bare `&rest` parameter marker counts as interface, even with no typed parameter and no return type: the
 ;; marker is what tells a dependent unit to pack its call sites, so a unit that gains or loses one must

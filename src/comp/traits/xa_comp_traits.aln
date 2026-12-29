@@ -2140,7 +2140,7 @@
     ((and (pairp (car forms)) (symbolp (car (car forms))) (pairp (cdr (car forms))))
      (let ((hn (string-downcase (str (car (car forms))))))
        (cond
-         ((and (xa-str-in hn "def" "defun") (xa-tr-cparam-hdr-p (nth 1 (car forms)))) t)
+         ((and (xa-str-in hn "def" "defun" "def-" "defun-local") (xa-tr-cparam-hdr-p (nth 1 (car forms)))) t)
          ((xa-trxu-maybe-form-p hn (car forms)) t)
          ((and (equal hn "module") (xa-asm-proper-list-p (car forms)))
           (xa-tgx-maybe-p (xa-append-fast (cdr (cdr (car forms))) (cdr forms))))

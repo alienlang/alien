@@ -1,0 +1,256 @@
+;; regress: modes=o1,noa64
+;; Explicit module exports override private definition heads in every frontend. Exercise
+;; real separate files, typed and generic functions, macros, aliases and generated helpers;
+;; unlisted names and top-level private functions must still be inaccessible.
+
+;; Execute a bounded child and retain its exit status, stdout and stderr separately.
+(def- xp-run (argv) !exec
+  (sys-exec (append (list "/usr/bin/timeout" "180") argv) ""))
+
+;; Find the start of the final result line, skipping the CLI's build status lines.
+(def- xp-line-start (s i)
+  (if (or (< i 0) (= (at s i) 10)) (+ i 1) (xp-line-start s (- i 1))))
+
+;; Keep the final newline-terminated result, not variable build paths or timings.
+(def- xp-output (s)
+  (if (< (len s) 2) s (sub s (xp-line-start s (- (len s) 2)) (len s))))
+
+;; Require success and exact result stdout, reporting full diagnostics on failure.
+(def- xp-expect (argv want label) !exec
+  (let ((r (xp-run argv)))
+    (if (and (= (car r) 0) (equal (xp-output (cadr r)) want))
+      (cat (cadr r) (nth 2 r))
+      (error (cat label ": " (str r))))))
+
+;; CLI arguments always bypass the executable/macro cache, not the requested XAO cache.
+(def- xp-cli (d file flags)
+  (append (list "./build/alien" "-O2" "--no-cache" "--lib-dir" "lib" "--lib-dir" d
+                "--file" file "--run" "main") flags))
+
+;; Snapshot object names and nanosecond mtimes; the CLI hides alien-link's hit summary.
+(def- xp-cache-state (cache) !exec
+  (let ((r (xp-run (list "/bin/sh" "-c" "find \"$1\" -name '*.xao*' -type f -printf '%f %T@\\n' | sort" "_" cache))))
+    (if (and (= (car r) 0) (> (len (cadr r)) 0)) (cadr r) (error "no cached objects"))))
+
+;; A warm run must leave every cached object unchanged, not silently rebuild it.
+(def- xp-warm (d file flags cache want label) !exec
+  (let ((before (xp-cache-state cache)))
+    (xp-expect (xp-cli d file flags) want label)
+    (if (equal before (xp-cache-state cache)) t (error (cat label ": objects were rebuilt")))))
+
+;; Compare uncached, cold/warm XAO and cold/warm automatic XAO with the evaluator.
+(def- xp-modes (d file want) (!fs !exec)
+  (let ((flags (list "--xao-cache" (cat d "/cache") "--workers" "2")))
+    (xp-expect (xp-cli d file nil) want "uncached")
+    (xp-expect (xp-cli d file flags) want "cold XAO")
+    (xp-warm d file flags (cat d "/cache") want "warm XAO")
+    (xp-expect (xp-cli d file (list "--auto-xao" "--workers" "2")) want "cold auto-XAO")
+    (xp-warm d file (list "--auto-xao" "--workers" "2") (cat d "/.alien_xao_cache") want "warm auto-XAO")
+    (write-file (cat d "/eval.aln") (cat (read-file (cat d "/zz_a.aln")) (read-file file)))
+    (xp-expect (list "./build/alien-eval" "--eval-file" (cat d "/eval.aln") "--call" "main") want "evaluator")))
+
+;; A non-exported module helper is refused in uncached, cached and evaluator modes.
+(def- xp-private (d file) (!fs !exec)
+  (write-file file "(import zz_a :as a)\n(def main () (a/hidden 4))\n")
+  (write-file (cat d "/eval.aln") (cat (read-file (cat d "/zz_a.aln")) (read-file file)))
+  (let ((commands (list (xp-cli d file nil)
+                       (xp-cli d file (list "--xao-cache" (cat d "/private-cache") "--workers" "2"))
+                       (list "./build/alien-eval" "--eval-file" (cat d "/eval.aln") "--call" "main"))))
+    (xp-refuse commands)))
+
+;; Every command must fail with the visibility diagnostic, never just fail to execute.
+(def- xp-refuse (commands) !exec
+  (if (null commands) t
+    (let* ((r (xp-run (car commands))) (text (cat (cadr r) (nth 2 r))))
+      (if (and (not (= (car r) 0)) (>= (string-find text "not exported" 0) 0))
+        (xp-refuse (cdr commands))
+        (error (cat "private export accepted or wrong failure: " (str r)))))))
+
+;; Outside a module, a sibling unit cannot call a private top-level definition.
+(def- xp-top-private (d) (!fs !exec)
+  (write-file (cat d "/top.aln") "(def- secret (x) x)\n")
+  (write-file (cat d "/caller.aln") "(def main () (secret 4))\n")
+  (write-file (cat d "/manifest") (cat d "/top.aln\n" d "/caller.aln\n"))
+  (let* ((r (xp-run (list "./build/alien-link" "--compiler" "./build/alien-compiler"
+                        "--manifest" (cat d "/manifest") "--out-elf" (cat d "/out")
+                        "--cache-dir" (cat d "/top-cache") "--workers" "2")))
+         (text (cat (cadr r) (nth 2 r))))
+    (if (and (not (= (car r) 0)) (>= (string-find text "Unbound variable: secret" 0) 0))
+      t (error (cat "top-level privacy changed: " (str r))))))
+
+;; Replace one exact source token when constructing a pre-change scanner fixture.
+(def- xp-replace (s old new)
+  (let ((i (string-find s old 0)))
+    (if (< i 0) (error (cat "missing fixture token: " old))
+      (cat (sub s 0 i) new (sub s (+ i (len old)) (len s))))))
+
+;; Provider-only edits must invalidate the caller's return uniqueness and borrow contracts.
+(def- xp-provider-edits (d file) (!fs !exec)
+  (let ((flags (list "--auto-xao" "--workers" "2")))
+    (write-file (cat d "/zz_a.aln")
+      "(module zz_a (export f) (def- f ((k (vec i64))) -> (!vec i64) (vec 1 2 3)))\n")
+    (write-file file
+      "(import zz_a :as a) (def main () (let* ((k (vec 1 2 3)) (v (a/f k)) (w (put v 0 99))) (list (at w 0) (at k 0))))\n")
+    (xp-expect (xp-cli d file flags) "(99 1)\n" "unique return initial")
+    (write-file (cat d "/zz_a.aln")
+      "(module zz_a (export f) (def- f ((k (vec i64))) -> (vec i64) k))\n")
+    (xp-expect (xp-cli d file flags) "(99 1)\n" "unique return provider edit")
+    (write-file (cat d "/zz_b.aln")
+      "(module zz_b (export rd) (def- rd ((v &vec)) -> i64 (len v)))\n")
+    (write-file file "(import zz_b :as b) (def main () (b/rd (vec 1 2 3)))\n")
+    (xp-expect (xp-cli d file flags) "3\n" "borrow initial")
+    (write-file (cat d "/zz_b.aln")
+      "(module zz_b (export rd) (def- rd ((v !vec)) -> i64 (len v)))\n")
+    (xp-expect (xp-cli d file flags) "3\n" "borrow provider edit")))
+
+;; Constrained private-headed exports publish templates only at the cross-unit boundary.
+(def- xp-constrained (d file) (!fs !exec)
+  (write-file (cat d "/zz_a.aln")
+    (cat "(module zz_a (export Sz gsz) (trait (Sz a) (sz ((x a)) -> i64))\n"
+         "(impl (Sz i64) (def sz ((x i64)) -> i64 x))\n"
+         "(def- (gsz (a Sz)) ((x a)) -> i64 (sz x)))\n"))
+  (write-file file "(import zz_a :as a) (def main () (a/gsz 7))\n")
+  (xp-modes d file "7\n"))
+
+;; Build the old v10 scanner semantics, then reuse its authenticated on-disk cache with the current linker.
+;; The provider source never changes: only the caller starts using its explicitly exported def-.
+(def- xp-stale-v10 (d) (!fs !exec)
+  (let* ((src (read-file "build/xa_xao_linker_all.aln"))
+         (old (xp-replace (xp-replace src "(def xal-sig-scanner-ver () -> str \"xsg8-scan-v11\")"
+                "(def xal-sig-scanner-ver () -> str \"xsg8-scan-v10\")")
+                "(if is-exp\n" "(if (and (fx= (at ent 0) 1) is-exp)\n"))
+         (sp (cat d "/old-link.aln")) (bin (cat d "/old-link"))
+         (provider (cat d "/stale_a.aln")) (caller (cat d "/stale_p.aln"))
+         (manifest (cat d "/stale.manifest")) (cache (cat d "/stale-cache"))
+         (out (cat d "/stale-out")))
+    (write-file sp old)
+    (let ((r (xp-run (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                           "--aln-file-arg" sp "--out-elf" bin))))
+      (if (= (car r) 0) t (error (cat "old scanner build: " (str r)))))
+    (write-file provider "(module stale_a (export f) (def- f (x) (+ x 1)))\n")
+    (write-file caller "(def main () 5)\n")
+    (write-file manifest (cat provider "\n" caller "\n"))
+    (let* ((args (list "--manifest" manifest "--compiler" "./build/alien-compiler"
+                      "--out-elf" out "--cache-dir" cache "--workers" "2"))
+           (r (xp-run (cons bin args))))
+      (if (= (car r) 0) t (error (cat "v10 cache seed: " (str r))))
+      (write-file caller "(import stale_a :as a) (def main () (a/f 4))\n")
+      (let ((r2 (xp-run (cons "./build/alien-link" args))))
+        (if (= (car r2) 0) t (error (cat "stale v10 rescan: " (str r2)))))
+      (xp-expect (list out "--call" "main") "5\n" "stale v10 result"))))
+
+;; Compile probes against the actual assembled production definitions, not copies of their logic.
+(def- xp-probe (d name assembly body want) (!fs !exec)
+  (let ((src (cat d "/" name ".aln")) (bin (cat d "/" name)))
+    (let ((text (read-file assembly)))
+      (write-file src (cat (if (equal assembly "build/xa_xao_linker_all.aln")
+                            (xp-replace text "\n(def xa-cli-main " "\n(def xp-unused-cli-main ") text)
+                          "\n" body "\n")))
+    (let ((r (xp-run (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                          "--aln-file-arg" src "--out-elf" bin))))
+      (if (= (car r) 0) t (error (cat name " build: " (str r)))))
+    (xp-expect (list bin "--call" "main") want name)))
+
+;; Each changed cheap gate has an isolated witness that fails if that line alone is reverted.
+(def- xp-discriminators (d) (!fs !exec)
+  (xp-probe d "trait-probe" "build/xa_compiler_all.aln"
+    "(def main () (list (xa-tgx-maybe-p '((def- (gsz (a Sz)) ((x a)) -> i64 (sz x)))) (xa-tgx-maybe-p '((defun-local (gsz (a Sz)) ((x a)) -> i64 (sz x))))))"
+    "(t t)\n")
+  (xp-probe d "link-probe" "build/xa_xao_linker_all.aln"
+    (cat "(def main () (list (get (xal-t18c-mod-bor \"m\" (map \"f\" t) (list (vec 0 \"f\" 1 0 0 1)) (map)) \"m/f\")"
+         " (xal-unit-may-have-iface-p \"(def- f () -> i64 1)\")"
+         " (xal-unit-may-have-iface-p \"(defun-local f () -> i64 1)\")))")
+    "(1 t t)\n"))
+
+;; Require the semantic uniqueness diagnostic, not a failed command or an unrelated error.
+(def- xp-unique-refuse (args label) !exec
+  (let* ((r (xp-run args)) (text (cat (cadr r) (nth 2 r))))
+    (if (and (not (= (car r) 0)) (>= (string-find (string-downcase text) "uniqu" 0) 0))
+      t (error (cat label ": " (str r))))))
+
+;; Four files: hiding a unique-return provider must invalidate a caller that now binds a shared return.
+(def- xp-top-flip (d) (!fs !exec)
+  (let* ((a (cat d "/zz_a.aln"))
+         (b (cat d "/zz_b.aln"))
+         (p (cat d "/p.aln"))
+         (manifest (cat d "/flip.manifest"))
+         (out (cat d "/flip-out"))
+         (cache (cat d "/flip-cache"))
+         (args (list "./build/alien-link" "--compiler" "./build/alien-compiler"
+                     "--manifest" manifest "--out-elf" out "--cache-dir" cache "--workers" "2")))
+    (write-file a "(def f ((k (vec i64))) -> (!vec i64) (vec 1 2 3)) (def aa () -> i64 (len (f (vec 1))))\n")
+    (write-file b "(def g () -> i64 1)\n")
+    (write-file p "(def bang ((v (!vec i64))) -> i64 (let ((w (put v 0 99))) (at w 0))) (def main () (let* ((k (vec 1 2 3)) (r (bang (f k)))) (list r (at k 0))))\n")
+    (write-file manifest (cat a "\n" b "\n" p "\n"))
+    ;; The exact provider's published-name key must change independently of other cache defenses.
+    (xp-probe d "flip-key-probe" "build/xa_xao_linker_all.aln"
+      (cat "(def xp-key (s) (bind (h m) (xal-iface-header-key s \"fallback\") h))\n"
+           "(def main () (not (equal (xp-key (car '" (str (list (read-file a))) ")) (xp-key (car '"
+           (str (list (xp-replace (read-file a) "(def f " "(def- f "))) ")))))")
+      "t\n")
+    (let ((r (xp-run args)))
+      (if (= (car r) 0) t (error (cat "flip v1 build: " (str r)))))
+    (xp-expect (list out "--call" "main") "(99 1)\n" "flip v1")
+    (write-file a "(def- f ((k (vec i64))) -> (!vec i64) (vec 1 2 3)) (def aa () -> i64 (len (f (vec 1))))\n")
+    (write-file b "(def g () -> i64 1) (def f ((k (vec i64))) -> (vec i64) k)\n")
+    (let ((r (xp-run args)))
+      (cond
+        ((= (car r) 0)
+         (error (cat "flip warm v2 accepted: " (str (xp-run (list out "--call" "main"))))))
+        ((>= (string-find (string-downcase (cat (cadr r) (nth 2 r))) "uniqu" 0) 0)
+         t)
+        (t (error (cat "flip warm v2: " (str r))))))
+    (let ((r (xp-run (list "/bin/rm" "-rf" "--" cache))))
+      (if (= (car r) 0) t (error "flip cache removal failed")))
+    (xp-unique-refuse args "flip cold v2")
+    (write-file (cat d "/flip-main.aln") (cat (read-file a) (read-file b) (read-file p)))
+    (xp-unique-refuse (xp-cli d (cat d "/flip-main.aln") nil) "flip whole-program v2")))
+
+;; Raster is a real library client of explicitly exported private-headed functions.
+(def- xp-raster (d) !exec
+  (let* ((file "tests/stdlib/media/raster_test.aln")
+         (flags (list "--xao-cache" (cat d "/raster-cache") "--workers" "4"))
+         (plain (xp-run (xp-cli d file nil)))
+         (want (xp-output (cadr plain))))
+    (if (and (= (car plain) 0) (>= (string-find want "ALL_TESTS_PASSED" 0) 0))
+      t (error (cat "uncached raster: " (str plain))))
+    (xp-expect (xp-cli d file flags) want "cold raster XAO")
+    (xp-warm d file flags (cat d "/raster-cache") want "warm raster XAO")))
+
+;; Build providers and clients in a private directory and exercise every public name.
+(def- xp-body (d) (!fs !exec)
+  (let ((file (cat d "/p.aln")))
+    (write-file (cat d "/zz_a.aln")
+      (cat "(module zz_a (export f old id plus-one Number Box make-box box-val)\n"
+           " (type Number i64) (struct Box (val Number))\n"
+           " (def- hidden (x) (+ x 1))\n"
+           " (def- f ((x Number)) -> Number (hidden x))\n"
+           " (defun-local old ((x i64)) -> i64 (+ x 2))\n"
+           " (def- (id a) ((x a)) -> a x)\n"
+           " (defmacro plus-one (x) `(+ ,x 1)))\n"))
+    (write-file file
+      (cat "(import zz_a :as a)\n"
+           "(def main () (list (a/f 4) (a/old 4) (a/id 7) (a/plus-one 7) (a/box-val (a/make-box 9))))\n"))
+    (xp-modes d file "(5 6 7 8 9)\n")
+    ;; The minimal reported failure is pinned independently of macro/type use.
+    (write-file (cat d "/zz_a.aln") "(module zz_a (export f) (def- hidden (x) x) (def- f (x) (+ x 1)))\n")
+    (write-file file "(import zz_a :as a)\n(def main () (a/f 4))\n")
+    (xp-modes d file "5\n")
+    (xp-private d file)
+    (xp-top-private d)
+    (xp-top-flip d)
+    (xp-discriminators d)
+    (xp-provider-edits d file)
+    (xp-constrained d file)
+    (xp-stale-v10 d)
+    (xp-raster d)
+    5))
+
+;; Scope all generated sources and caches to scratch, removing them on either outcome.
+(def main () (!fs !exec !try)
+  (let* ((mk (xp-run (list "/bin/sh" "-c" "mktemp -d \"${TMPDIR:-/tmp}/xao-export.XXXXXXXX\"")))
+         (out (cadr mk)) (d (if (> (len out) 1) (sub out 0 (- (len out) 1)) "")))
+    (if (or (not (= (car mk) 0)) (= (len d) 0)) (error "mktemp failed")
+      (let ((r (xa-try (lambda () (xp-body d)))))
+        (sys-exec (list "/bin/rm" "-rf" "--" d) "")
+        (if (eq (at r 0) 'ok) (at r 1) (error (at r 1)))))))

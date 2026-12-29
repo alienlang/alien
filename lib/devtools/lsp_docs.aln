@@ -11,7 +11,7 @@
   ;; until the shell supplies docs/api-reference.md.
   (def core-table () -> str
     "def|(def name (params...) [-> T] [!caps...] body...)||Top-level public function, pure unless it declares effects.
-def-|(def- name (params...) [-> T] [!caps...] body...)||Module-private helper (closed-world guard elision, unboxed f64 calls, -O2 BCE).
+def-|(def- name (params...) [-> T] [!caps...] body...)||Private helper by default; explicit module exports expose its API without changing whole-program closed-world optimization.
 defun|(defun name (params...) body...)||Long-form alias of def.
 defun-local|(defun-local name (params...) body...)||Long-form alias of def-.
 defmacro|(defmacro name (params...) body...)||Staged hygienic macro, expanded in a capability-free sandbox.
