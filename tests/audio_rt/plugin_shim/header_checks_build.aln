@@ -1,0 +1,72 @@
+;;; Shared helpers for header_checks.aln.
+(module plugin_shim.header_checks_build
+  (export c-flags fill-constants header-constants header-flags kernels publish-entry run-ok vtable-symbols)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool c-callee-args))
+  (import bridges.c_header_layout :as dwarf)
+  (import bridges.core_header_pins :as pins)
+  (import bridges.leaf_suite_helpers :only (map-l))
+
+  ;; Elements of `xs` that satisfy `f`.
+  (def- keep ((f (fn (str) bool)) (xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((f (car xs)) (cons (car xs) (keep f (cdr xs)))) (t (keep f (cdr xs)))))
+
+  ;; The kernels in the CLAP plugin, by the prefix of their C functions, in the order of their vtables.
+  (def kernels () -> (list str) (list "adsp_w1_biquad8" "adsp_w3_synth64" "adsp_w5_freeverb"))
+
+  ;; Every function the plugin's vtables point to, in table order.
+  (def vtable-symbols () -> (list str)
+    (apply append (map-l (lambda ((k str)) -> (list str) (map-l (lambda ((slot str)) -> str (cat k "_" slot)) (pins/kernel-slots)))
+                         (kernels))))
+
+  ;; Run a build step and print its output when it fails.
+  (def run-ok ((what str) (cmd (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd cmd "")))
+      (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] " what ":\n" (at r 1) (at r 2))) nil))))
+
+  ;; What the plugin's source names from the C headers, with the values the headers have now. A C plugin would include
+  ;; them, so no value is written down here or in the plugin. CLAP_VERSION_WORD is the first 8 bytes of a clap_version_t.
+  (def header-constants ((clang str) (root str) (tmp str)) -> (list (pair str str)) !exec
+    (let* ((macros (dwarf/read-defines clang "/dev/null" "" (append (c-flags root tmp) (list "-include" "clap/adsp_clap_adapter.h"))))
+           (number (lambda ((name str)) -> pair (cons name (str (pins/macro-flags macros name))))))
+      (list (cons "CLAP_PLUGIN_FACTORY_ID" (string-macro macros "CLAP_PLUGIN_FACTORY_ID"))
+            (cons "CLAP_VERSION_WORD" (str (+ (dwarf/macro-value macros "CLAP_VERSION_MAJOR")
+                                              (* 4294967296 (dwarf/macro-value macros "CLAP_VERSION_MINOR")))))
+            (funcall number "CLAP_VERSION_REV") (funcall number "ADSP_ABI_VERSION_V1") (funcall number "ADSP_PARAM_NONE")
+            (funcall number "ADSP_PITCH_DT_NORM"))))
+
+  ;; The text of a macro that is one plain string literal, which C and Alien spell alike.
+  (def- string-macro ((macros (map str str)) (name str)) -> str
+    (let* ((text (map-get-or macros name "")) (parts (s/split-char text "\"")))
+      (if (and (fx= (len parts) 3) (s/starts-with text "\"") (s/ends-with text "\"") (not (s/contains text "\\"))) text
+        (error (cat "C macro " name " isn't a plain string: " text)))))
+
+  ;; Put every constant in place of its name.
+  (def fill-constants ((text str) (constants (list (pair str str)))) -> str
+    (if (null constants) text
+      (fill-constants (s/replace-all text (car (car constants)) (cdr (car constants))) (cdr constants))))
+
+  ;; An exported Alien-S object is always hidden, and a linker alias of a hidden symbol is hidden too. Add a public
+  ;; symbol at the same address instead, `clap_entry`, which is the name a CLAP host looks up.
+  (def publish-entry ((tmp str) (obj str)) -> (? (list str)) (!io !fs-ro !exec)
+    (let ((nm (find-tool "nm")) (objcopy (or (find-tool "objcopy") (find-tool "llvm-objcopy"))) (out (sh/path-join tmp "clap_plugin.o")))
+      (if (or (null nm) (null objcopy))
+        (progn (print-err "[FAIL] plugin_shim_test: the CLAP plugin needs nm and objcopy") nil)
+        (let* ((rows (keep (lambda ((l str)) -> bool (s/ends-with l " ps_clap_entry"))
+                           (s/split-lines (at (sh/exec-cmd (list nm obj) "") 1))))
+               (addr (if (null rows) "missing" (car (s/split-ws (car rows))))))
+          (if (run-ok "publish clap_entry"
+                      (list objcopy "--add-symbol" (cat "clap_entry=.data.rel.ro:0x" addr ",global,object") obj out))
+            (cons out (c-callee-args out (list "adsp_clap_plugin_create")))
+            nil)))))
+
+  ;; Preprocessor and warning flags for the public headers.
+  (def c-flags ((root str) (tmp str)) -> (list str)
+    (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)))
+
+  ;; Include every public header in an otherwise empty unit, and export their static inlines.
+  (def header-flags ((root str) (tmp str)) -> (list str)
+    (append (c-flags root tmp)
+            (list "-Dstatic=" "-Dinline=" "-include" "clap/adsp_clap_adapter.h" "-include" "apple/adsp_auv3.h"
+                  "-include" "windows/adsp_wasapi.h" "-x" "c"))))

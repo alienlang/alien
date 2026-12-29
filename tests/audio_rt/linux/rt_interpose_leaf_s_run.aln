@@ -1,0 +1,62 @@
+;;; Shared helpers for rt_interpose_leaf_s_test.aln.
+(module linux.rt_interpose_leaf_s_run
+  (export run-in-tmp)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_suite_helpers :only (count-text first-missing each))
+  (import linux.rt_interpose_leaf_s_core :only (assert-true audit-obj check-run compile-driver compile-leaf leaf-syms run-oracle-obj))
+  (import linux.rt_interpose_leaf_s_faults :only (check-preload run-mutants))
+
+  ;; The only layout constants the generated arena header may carry, since each one gets pinned in C.
+  (def- arena-layout () -> (list str)
+    (list "block_t_SIZEOF 32" "block_t_OFF_size 0" "block_t_OFF_payload 16" "cursor_t_SIZEOF 8" "cursor_t_OFF_used 0"
+          "gate_t_SIZEOF 8" "gate_t_OFF_state 0" "report_t_SIZEOF 64" "report_t_OFF_prefix 0" "report_t_OFF_name 20"
+          "report_t_OFF_suffix 34"))
+
+  ;; Export fread_unlocked from the probe executable so the preload's PLT can bind to it.
+  (def- check-wrappers ((root str) (cc str) (tdir str) (target str) (leaf str) (driver str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
+           (arena (sh/path-join tdir "adsp_interpose_s.o"))
+           (rs (compile-leaf root (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln") arena target
+                             (sh/path-join tdir "adsp_interpose_s.h")))
+           (bin (sh/path-join tdir "wrapper_probe")))
+      (check-run rs "compile interposer arena leaves")
+      (let ((hdr (read-file (sh/path-join tdir "adsp_interpose_s.h"))))
+        (assert-true (and (equal (first-missing hdr (arena-layout) "#define adsp_ip_" "\n") "")
+                          (fx= (count-text hdr "#define adsp_ip_") 11))
+                     "generated arena header doesn't match the pinned block, cursor, gate and report layouts"))
+      (check-run (sh/exec-cmd (list cc "-rdynamic" "-Wl,--defsym,fread_unlocked=ip_probe_unlocked" driver leaf "-ldl" "-o" bin) "")
+                 "link wrapper probe")
+      (let ((killed (check-preload cc tdir src (list (cat "-I" tdir) arena leaf))))
+        (assert-true (fx= killed 6) "expected all six wrapper faults")
+        (print (cat "[OK] rt_interpose_leaf_s_test: preload regression exited 0 with OK read=4; " (str killed) " C wrapper faults killed"))
+        0)))
+
+  ;; Compile and audit both targets, then run parity and the mutants inside temp directory tdir.
+  (def run-in-tmp ((root str) (cc str) (target str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln"))
+           (obj (sh/path-join tdir "adsp_rt_interpose_leaf_s.o"))
+           (a64-o (sh/path-join tdir "adsp_rt_interpose_leaf_s_a64.o"))
+           (hdr (sh/path-join tdir "adsp_rt_interpose_leaf_s.h"))
+           (x64-o (sh/path-join tdir "adsp_rt_interpose_leaf_s_x64.o")))
+      (progn
+        (each (lambda ((d (vec str))) -> bool
+                (progn (check-run (compile-leaf root src (at d 0) (at d 1) (at d 2))
+                                  (cat "compile dispatch leaves (" (at d 1) ")")) t))
+              (list (vec obj target hdr) (vec a64-o "aarch64-linux" "") (vec x64-o "x86-64-linux" "")))
+        (let ((hdr-txt (read-file hdr)))
+          (assert-true (and (equal (first-missing hdr-txt (leaf-syms) "int64_t " "(") "")
+                            (fx= (count-text hdr-txt "int64_t adsp_rt_ip_") 10))
+                       "generated header doesn't declare exactly the 10 dispatch leaves"))
+        (audit-obj x64-o "x86-64")
+        (audit-obj a64-o "AArch64")
+        (let* ((driver (compile-driver root tdir target))
+               (rr (run-oracle-obj cc tdir driver "oracle_leaf" obj)))
+          (assert-true (and (fx= (at rr 0) 0) (equal (at rr 1) "cases=14124\n"))
+                       (cat "dispatch leaf parity failed rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+          (let ((killed (run-mutants root cc tdir target driver (read-file src))))
+            (assert-true (fx= killed 10) "expected all ten dispatch leaf mutants")
+            (check-wrappers root cc tdir target obj driver)
+            (print (cat "[OK] rt_interpose_leaf_s_test: 10 dispatch leaves verified on x86-64 and AArch64 "
+                        "(--verify-ir, header 10/10), " (s/trim (at rr 1)) " differential cases green, " (str killed) " mutants killed"))
+            0))))))

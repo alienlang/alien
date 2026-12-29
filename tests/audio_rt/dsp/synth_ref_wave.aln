@@ -1,0 +1,93 @@
+;;; Shared helpers for synth_ref_test.aln.
+(module dsp.synth_ref_wave
+  (export t-fm t-wave)
+  (import ml.math_pure :as mp)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_synth_p3 :as syn)
+  (import audio_rt_ref_helpers :only (noise-list f64v start near-abs played))
+  (import audio_rt_test_helpers :only (rep-f))
+
+  ;; ---- 1. Wavetable ----
+
+  ;; Gain of voice v on side c: the voices spread evenly from 1/4 to 3/4 of the way to the right.
+  (def- pan ((v i64) (c i64)) -> f64 (let ((r (f64+ 0.25 (f64/ (f64 v) 14.0)))) (if (fx= c 0) (f64- 1.0 r) r)))
+  ;; One step of an envelope from its level e and stage: 0 off, 1 rising by a, 2 falling by d to s, 3 held at s, 4 falling by r to 0.
+  (def- env-step ((e f64) (stage i64) (gate bool) (a f64) (d f64) (s f64) (r f64)) -> (pair f64 i64)
+    (case (cond ((not gate) (if (fx= stage 0) 0 4)) ((or (fx= stage 0) (fx= stage 4)) 1) (t stage))
+      (0 (cons 0.0 0)) (1 (if (f64< (f64+ e a) 1.0) (cons (f64+ e a) 1) (cons 1.0 2))) (2 (if (f64< s (f64- e d)) (cons (f64- e d) 2) (cons s 3)))
+      (3 (cons s 3)) (else (if (f64< 0.0 (f64- e r)) (cons (f64- e r) 4) (cons 0.0 0)))))
+  ;; Frame f of the table at place q/1024 of its period: an entry and its right neighbour, by the fraction. The frame after the last is the last.
+  (def- read-frame ((tb f64-vec) (f i64) (q i64)) -> f64
+    (let* ((k (fx* 256 (if (fx> f 7) 7 f))) (j (fx/ q 4)) (a (f64-vec-ref tb (fx+ k j))) (b (f64-vec-ref tb (fx+ k (fxmod (fx+ j 1) 256))))) (f64+ a (f64* (f64/ (f64 (fxmod q 4)) 4.0) (f64- b a)))))
+  (def- morphed ((tb f64-vec) (m f64) (q i64)) -> f64 (let* ((f (f64->int m)) (a (read-frame tb f q))) (f64+ a (f64* (f64- m (f64 f)) (f64- (read-frame tb (fx+ f 1) q) a)))))
+  ;; Voice v moves by speed/1024 of a period per frame and plays from block 0 to its block off.
+  (def- speed ((v i64)) -> i64 (fx+ 7 (fx* 5 v)))
+  (def- plays ((v i64) (k i64)) -> bool (and (not (fx= v 5)) (fx< k (fx+ 1 (fxmod v 3)))))
+  ;; The morph target of block k, upwards or down from the last frame of the table. The position starts at the first target and then moves 1/50 of
+  ;; the way to the target with every frame.
+  (def- target ((up bool) (k i64)) -> f64 (if up (case k (0 2.25) (1 5.5) (2 5.5) (else 7.0)) (case k (0 7.0) (1 7.0) (2 0.75) (else 3.5))))
+  (def- moved ((up bool) (m f64) (i i64)) -> f64 (if (fx= i 0) (target up 0) (f64+ m (f64* 0.02 (f64- (target up (fx/ i 128)) m)))))
+  ;; Sums of the voices at frame i for both sides, and the envelopes after it.
+  (def- chord ((tb f64-vec) (m f64) (i i64) (v i64) (es (list (pair f64 i64))) (l f64) (r f64) (acc (list (pair f64 i64)))) -> (pair (pair f64 f64) (list (pair f64 i64)))
+    (if (null es) (cons (cons l r) (reverse acc))
+      (let* ((e (env-step (car (car es)) (cdr (car es)) (plays v (fx/ i 128)) 0.0625 0.0078125 0.625 0.015625)) (y (f64* (car e) (morphed tb m (fxmod (fx* (speed v) i) 1024)))))
+        (chord tb m i (fx+ v 1) (cdr es) (f64+ l (f64* y (pan v 0))) (f64+ r (f64* y (pan v 1))) (cons e acc)))))
+  ;; Level 0.7 of a quarter of the sum, for every frame of both sides.
+  (def- wave-ok ((up bool) (out f64-vec) (tb f64-vec) (n i64) (i i64) (m0 f64) (es (list (pair f64 i64)))) -> bool
+    (or (fx>= i n)
+      (let* ((m (moved up m0 i)) (y (chord tb m i 0 es 0.0 0.0 nil))) (and (near-abs (f64-vec-ref out i) (f64* 0.175 (car (car y))) 0.00002) (near-abs (f64-vec-ref out (fx+ n i)) (f64* 0.175 (cdr (car y))) 0.00002) (wave-ok up out tb n (fx+ i 1) m (cdr y))))))
+  ;; Gates and pitches of the voices as parameters.
+  (def- gates ((k i64) (v i64)) -> (list (pair i64 f64)) (if (fx= v 8) nil (cons (cons (fx+ 8 v) (if (plays v k) 1.0 0.0)) (gates k (fx+ v 1)))))
+  (def- pitches ((v i64)) -> (list (pair i64 f64)) (if (fx= v 8) nil (cons (cons v (f64/ (f64 (speed v)) 1024.0)) (pitches (fx+ v 1)))))
+  (def- silent ((n i64)) -> (list (pair f64 i64)) (if (fx= n 0) nil (cons (cons 0.0 0) (silent (fx- n 1)))))
+
+  ;; Play four stereo blocks with the common pitches and gates, then each synth's own parameters.
+  (def- voice-outputs ((p sc/Program) (st sc/SchedState) (params (fn (i64) (list (pair i64 f64))))) -> f64-vec
+    (let ((ps (lambda ((k i64)) -> (list (pair i64 f64)) (append (pitches 0) (append (gates k 0) (funcall params k))))))
+      (played p st ps nil 0 4 (f64-vec-make 1024 0.0))))
+
+  (def- wave ((p sc/Program) (up bool)) -> bool
+    (let* ((tb (car (noise-list 2048 0.9 40 nil)))
+           (ps (lambda ((k i64)) -> (list (pair i64 f64)) (list (cons 16 (target up k)) (cons 17 0.0625) (cons 18 0.0078125) (cons 19 0.625) (cons 20 0.015625) (cons 21 0.7)))))
+      (wave-ok up (voice-outputs p (cdr (sc/sched-table-set p (start p 48000) 0 tb)) ps) (f64v tb) 512 0 0.0 (silent 8))))
+  (def t-wave () -> bool (and (wave (syn/wt-synth-program t) t) (wave (syn/wt-synth-program nil) nil)))
+
+  ;; ---- 2. FM ----
+
+  ;; Four operators per voice, each a sine with an envelope of its own. The state is one list per operator of (level . stage), and the last raw
+  ;; sound of operator 4 of each voice. Operator o runs at 1/2, 3/2, 2 and 5/4 times the voice's speed, with the given level.
+  (def- ratio4 ((o i64)) -> i64 (case o (0 2) (1 6) (2 8) (else 5)))
+  (def- level ((o i64)) -> f64 (case o (0 0.8) (1 1.7) (2 0.6) (else 1.3)))
+  (def- rise ((o i64)) -> f64 (case o (0 0.03125) (1 0.25) (2 0.0625) (else 0.125)))
+  (def- fall ((o i64)) -> f64 (case o (0 0.00390625) (1 0.0078125) (2 0.015625) (else 0.001953125)))
+  (def- held ((o i64)) -> f64 (case o (0 0.75) (1 0.5) (2 0.375) (else 0.625)))
+  (def- fade ((o i64)) -> f64 (case o (0 0.0078125) (1 0.015625) (2 0.03125) (else 0.00390625)))
+  ;; Sine of a phase in periods, on a table of 256 with straight lines between.
+  (def- sine ((x f64)) -> f64
+    (let* ((y (f64* 256.0 (f64+ x 8.0))) (k (f64->int y)) (a (mp/sin (f64/ (f64* 6.283185307179586 (f64 k)) 256.0))) (b (mp/sin (f64/ (f64* 6.283185307179586 (f64 (fx+ k 1))) 256.0)))) (f64+ a (f64* (f64- y (f64 k)) (f64- b a)))))
+  (def- op-raw ((v i64) (o i64) (i i64) (by f64)) -> f64 (sine (f64+ (f64/ (f64 (fxmod (fx* (fx* (speed v) (ratio4 o)) i) 4096)) 4096.0) (f64/ by 6.283185307179586))))
+  ;; Sound of voice v by algorithm alg: 0 is 4 into 3 into 2 into 1, 1 is 3 and 4 into 2 into 1, 2 is 4 into 3 beside 2 into 1, 3 is all four side
+  ;; by side. An operator that is heard counts at most once. e1 to e4 are the envelopes. Returns the sound and the raw sound of operator 4.
+  (def- fm-voice ((v i64) (alg i64) (i i64) (back f64) (e1 f64) (e2 f64) (e3 f64) (e4 f64)) -> (pair f64 f64)
+    (let* ((r4 (op-raw v 3 i back)) (y4 (f64* r4 (f64* e4 (level 3)))) (r3 (op-raw v 2 i (if (or (fx= alg 0) (fx= alg 2)) y4 0.0))) (y3 (f64* r3 (f64* e3 (level 2))))
+           (r2 (op-raw v 1 i (case alg (0 y3) (1 (f64+ y3 y4)) (else 0.0)))) (y2 (f64* r2 (f64* e2 (level 1)))) (r1 (op-raw v 0 i (if (fx= alg 3) 0.0 y2)))
+           (h (lambda ((r f64) (e f64) (o i64)) -> f64 (f64* r (f64* e (if (f64> (level o) 1.0) 1.0 (level o)))))) (h1 (funcall h r1 e1 0)) (h3 (funcall h r3 e3 2)))
+      (cons (case alg (2 (f64* 0.5 (f64+ h1 h3))) (3 (f64* 0.25 (f64+ (f64+ h1 (funcall h r2 e2 1)) (f64+ h3 (funcall h r4 e4 3))))) (else h1)) r4)))
+  (def- op-envs ((es (list (pair f64 i64))) (o i64) (v i64) (k i64) (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null es) (reverse acc) (op-envs (cdr es) o (fx+ v 1) k (cons (env-step (car (car es)) (cdr (car es)) (plays v k) (rise o) (fall o) (held o) (fade o)) acc))))
+  (def- fm-chord ((alg i64) (i i64) (beta f64) (v i64) (a (list (pair f64 i64))) (b (list (pair f64 i64))) (c (list (pair f64 i64))) (d (list (pair f64 i64))) (last (list f64)) (l f64) (r f64) (acc (list f64))) -> (pair (pair f64 f64) (list f64))
+    (if (null a) (cons (cons l r) (reverse acc))
+      (let ((y (fm-voice v alg i (f64* beta (car last)) (car (car a)) (car (car b)) (car (car c)) (car (car d)))))
+        (fm-chord alg i beta (fx+ v 1) (cdr a) (cdr b) (cdr c) (cdr d) (cdr last) (f64+ l (f64* (car y) (pan v 0))) (f64+ r (f64* (car y) (pan v 1))) (cons (cdr y) acc)))))
+  (def- fm-ok ((out f64-vec) (alg i64) (beta f64) (n i64) (i i64) (a (list (pair f64 i64))) (b (list (pair f64 i64))) (c (list (pair f64 i64))) (d (list (pair f64 i64))) (last (list f64))) -> bool
+    (or (fx>= i n)
+      (let* ((k (fx/ i 128)) (a1 (op-envs a 0 0 k nil)) (b1 (op-envs b 1 0 k nil)) (c1 (op-envs c 2 0 k nil)) (d1 (op-envs d 3 0 k nil)) (y (fm-chord alg i beta 0 a1 b1 c1 d1 last 0.0 0.0 nil)))
+        (and (near-abs (f64-vec-ref out i) (f64* 0.3 (car (car y))) 0.00003) (near-abs (f64-vec-ref out (fx+ n i)) (f64* 0.3 (cdr (car y))) 0.00003) (fm-ok out alg beta n (fx+ i 1) a1 b1 c1 d1 (cdr y))))))
+  (def- op-params ((o i64)) -> (list (pair i64 f64))
+    (if (fx= o 4) nil (let ((b (fx+ 19 (fx* 6 o)))) (append (list (cons b (f64/ (f64 (ratio4 o)) 4.0)) (cons (fx+ b 1) (level o)) (cons (fx+ b 2) (rise o)) (cons (fx+ b 3) (fall o)) (cons (fx+ b 4) (held o)) (cons (fx+ b 5) (fade o))) (op-params (fx+ o 1))))))
+  ;; Feedback knob fb, which the program holds within 0.85.
+  (def- fm ((alg i64) (fb f64) (beta f64)) -> bool
+    (let* ((p (syn/fm4-synth-program (fx= (fxand alg 1) 0))) (z (silent 8))
+           (ps (lambda ((k i64)) -> (list (pair i64 f64)) (append (list (cons 16 (f64 alg)) (cons 17 fb) (cons 18 1.2)) (op-params 0)))))
+      (fm-ok (voice-outputs p (start p 48000) ps) alg beta 512 0 z z z z (rep-f 8 0.0 nil))))
+  (def t-fm () -> bool (and (fm 0 0.7 0.7) (fm 1 -0.4 -0.4) (fm 2 0.85 0.85) (fm 3 -0.85 -0.85))))
