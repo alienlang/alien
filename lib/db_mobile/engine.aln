@@ -47,7 +47,6 @@
     eng-migrate-add-nullable-col eng-load-row-segment
     eng-load-row-segment-ext-v2-pre eng-strip-table-views
     eng-apply-replay-frame eng-apply-replay-frame-checked eng-apply-replay-frame-opt)
-
   (import result :as res)
   (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
@@ -59,41 +58,32 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.verified_view :as vv)
   (import db_mobile.row_seg_view :as rsv)
-
   ;; Forward the error payload (the success type can change across a step), evaluate expr once
   ;; and keep body in tail position.
   (defmacro with-ok (name expr body)
     `(match ,expr
        ((res/Err e#) (res/Err e#))
        ((res/Ok ,name) ,body)))
-
   ;; Keep engine failures on the shared eng-err path, including at tail-call sites.
   (defmacro with-engine (name expr body)
     `(match ,expr ((res/Err e#) (eng-err e#)) ((res/Ok ,name) ,body)))
-
   ;; Translate ledger failures at the admission boundary before continuing the transaction.
   (defmacro with-admission (name expr body)
     `(match ,expr ((res/Err e#) (eng-err (map-admit-err e#))) ((res/Ok ,name) ,body)))
-
   ;; Keep codec failures distinct from engine invariants.
   (defmacro with-codec (name expr body)
     `(match ,expr ((res/Err e#) (eng-err (map-codec-err e#))) ((res/Ok ,name) ,body)))
-
   ;; Use the caller's fixed engine error only if the required operation fails.
   (defmacro with-required (name failure expr body)
     `(match ,expr ((res/Err _) (eng-err ,failure)) ((res/Ok ,name) ,body)))
-
   ;; Conservative fixed per-row in-memory overhead charged in TableSnap live-bytes (map node + row header).
   (def- ENG-ROW-FIXED-CHARGE () -> i64 128)
-
   ;; Fixed engine base heap overhead charged alongside serialized schema metadata from creation onward.
   (def- ENG-BASE-HEAP-BYTES () -> i64 128)
-
   ;; Typed engine errors with constant messages and stable integer codes (1..15).
   (data EngErr (EngBadArg) (EngSchemaErr) (EngNotFound) (EngReadOnly) (EngPoisoned) (EngInvalidState)
     (EngRebuildFenceRequired) (EngAdmitPersistBacklog) (EngAdmitMaintenanceRequired) (EngAdmitStorageFull)
     (EngAdmitCapacityExceeded) (EngBadPayload) (EngFrameTooLarge) (EngInvariantErr) (EngProfileRequired))
-
   ;; Constant error text (no value is formatted).
   (def eng-err-msg ((e EngErr)) -> str
     (match e
@@ -125,7 +115,6 @@
   (def- resident-tablesnap ((mt val/MobileTable) (pki i64) (rmap (map i64 dbt/DbRow)) (rc i64) (lb i64)) -> TableSnap
     (bind (sp cm chb) (cd/split-map-to-chunks-charged rmap)
       (make-tablesnap mt pki sp cm (map) (map) nil rc lb 0 lb rc chb)))
-
   ;; Materialize unified delta map (sparse delta-rows + dense 64-slot delta-chunks) for scans, queries & migrations.
   (def tablesnap-all-delta-rows ((ts TableSnap)) -> (map i64 dbt/DbRow)
     (cd/materialize-delta-map (tablesnap-delta-rows ts) (tablesnap-delta-chunks ts)))
@@ -262,7 +251,6 @@
                    (engine-manifest-gen e) (engine-selected-slot e) (engine-last-ckpt-id e) (engine-last-log-seq e)
                    (engine-pending-pub e) ps ds hs stq unfl (engine-active-log-seq e) (engine-active-log-salt e)
                    (engine-listed-logs e) (engine-listed-segs e) lsz sl ss hl v2)))
-
   ;; Helper replacing Engine layout/manifest/pending-pub/snaps/ledger/v2 fields (non-acyclic: keeps 1 33-field ctor at -O2).
   (def- eng-upd-lay ((e Engine) (flsn i64) (cut i64) (cfp str) (cver i64) (mgen i64) (slot i64) (cid i64)
                      (lseq i64) (pp PendingPub) (ps DbSnap) (ds DbSnap) (hs DbSnap) (aseq i64) (asalt str)
@@ -274,46 +262,37 @@
                    (engine-read-only e) (engine-poisoned e) (engine-open-phase e) flsn (engine-published-lsn e)
                    (engine-durable-frontier e) cut cfp cver (engine-next-lsn e) mgen slot cid lseq pp ps ds hs
                    (engine-staged e) (engine-pub-unflushed e) aseq asalt logs segs lsz sl (engine-stage-state e) hl v2)))
-
   ;; Keep the existing engine when a read or write leaves its VerifiedCache unchanged.
   (def eng-with-vcache ((eng Engine) (vc vv/VerifiedCache)) -> Engine
     (let ((v2 (engine-v2 eng)))
       (if (eq (vv/eng-v2-vcache v2) vc) eng
         (eng-with-v2-meta eng (vv/eng-v2-with-vcache v2 vc)))))
-
   ;; Record that the log holds sync state, which a session that does not own it must not drop.
   (def- eng-keep-sync ((eng Engine)) -> Engine
     (let* ((v (engine-v2 eng)) (k (vv/eng-v2-kept v)) (k1 (vv/kept-union k (vv/KEPT-SYNC))))
       (if (fx= k k1) eng (eng-with-v2-meta eng (vv/eng-v2-with-kept v k1)))))
-
   ;; Declare that the caller writes the registers, search and vector entries of every checkpoint and rotation manifest
   ;; itself, as the ADMQ profiles do. Every other session is refused where it would drop such state.
   (def eng-owning-state ((eng Engine)) -> Engine (eng-with-v2-meta eng (vv/eng-v2-with-kept (engine-v2 eng) -1)))
-
   ;; The one place where the facts of a manifest enter an engine: segment versions (which carry its feature flag),
   ;; state besides rows (added to the kept bits known so far), and the last LSN that replay must reach.
   (def- manifest-meta ((m sg/Manifest) (kept i64) (replay-end i64) (fmt i64) (vc vv/VerifiedCache)) -> vv/EngineV2Meta
     (vv/eng-v2-make (rc/manifest-seg-vers m) fmt vc
                     (vv/kept-union kept (rc/manifest-kept m)) replay-end))
-
   ;; True iff the engine holds everything its logs hold. Before that, a write, checkpoint or rotation would lose the rest.
   (def- engine-replayed-p ((eng Engine)) -> bool (fx>= (engine-published-lsn eng) (vv/eng-v2-replay-end (engine-v2 eng))))
-
   ;; True iff an op writes a row of a synced table.
   (def- ops-synced-p ((tbls (map i64 TableSnap)) (ops (list cd/WriteOp))) -> bool
     (if (null ops) nil
       (let ((ts (map-get tbls (match (car ops) ((cd/OpPut t0 _) t0) ((cd/OpDel t0 _) t0)))))
         (if (or (null ts) (match (val/mobiletable-sync-gran (tablesnap-table ts)) ((val/SyncLocal) t) (_ nil)))
           (ops-synced-p tbls (cdr ops)) t))))
-
   ;; True iff a rebuild migration fence checkpoint is still required (`rebuild-fence-lsn > 0`).
   (def engine-rebuild-fence-pending ((eng Engine)) -> bool (fx> (engine-rebuild-fence-lsn eng) 0))
-
   ;; Open-phase migrations require a quiet engine between operations.
   (def- engine-migration-quiet-p ((eng Engine)) -> bool
     (and (engine-open-phase eng) (engine-replayed-p eng) (null (engine-staged eng)) (null (engine-pub-unflushed eng))
          (match (engine-pending-pub eng) ((PubNone) t) (_ nil))))
-
   ;; A quiet, durable rebuild fence can be cleared by publishing a checkpoint.
   (def engine-rebuild-fence-checkpoint-ready ((eng Engine)) -> bool
     (and (engine-migration-quiet-p eng) (engine-rebuild-fence-pending eng)
@@ -582,8 +561,21 @@
   ;; eng replayed, which proves that nothing in the older logs was skipped.
   (def eng-promote-writable-open ((eng Engine) (m sg/Manifest) (log-sizes (map i64 i64)) (tslot i64) (max-ckpt-id i64)
                                   (fence-req bool)) -> (res/Result Engine EngErr)
-    (eng-promote-writable-open-w eng m log-sizes tslot max-ckpt-id fence-req))
-
+    (eng-promote-writable-open-w (eng-with-room eng m) m log-sizes tslot max-ckpt-id fence-req))
+  ;; Free dead rows that replay left in the loaded segment when they take the room of a checkpoint and a delete. Both
+  ;; would else fail in this and every later session. Plain tables only: listed search needs its tombstones. With a
+  ;; damaged segment the open goes on as before, and the first read or checkpoint of the damage reports it.
+  (def- eng-with-room ((eng Engine) (m sg/Manifest)) -> Engine
+    (let* ((snap (engine-pub-snap eng)) (room (snap-del-room snap (engine-seg-format eng))))
+      (match (if (null (rc/find-seg-by-kind (sg/manifest-segs m) (sg/SEG-KIND-SEARCH))) (fit-snap eng snap room t)
+               (res/Err (EngInvalidState)))
+        ((res/Err _) eng)
+        ((res/Ok fit)
+         (let ((e (car fit)) (s (car (cdr fit))))
+           (if (eq s snap) eng
+             (eng-upd-run e (engine-rebuild-fence-lsn e) (engine-published-lsn e) (engine-durable-frontier e)
+                          (engine-next-lsn e) s s s nil nil (engine-log-sizes e) (engine-storage-ledger e)
+                          (engine-stage-state e) (cdr (cdr fit)) (engine-v2 e))))))))
   ;; Body of eng-promote-writable-open. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
   (def- eng-promote-writable-open-w ((eng Engine) (m sg/Manifest) (log-sizes (map i64 i64)) (tslot i64) (max-ckpt-id i64)
                                      (fence-req bool)) -> (res/Result Engine EngErr)
@@ -1894,6 +1886,20 @@
                           (ev1 (if (or (equal sk "") (and (not (null ev)) (equal (car ev) sk))) ev (cons sk ev))))
                      (compact-heap-rsv-tables (cdr tids) (put tbls tid ts1) (vv/vblkresult-vcache rm) ev1)))))))))))
 
+  ;; Fit snap with peak more bytes into the heap of eng, without any other snapshot: as it is, else with the segments
+  ;; that hold dead rows materialized. Returns (engine . (snapshot . ledger)); the cache loses those segments.
+  (def- fit-snap ((eng Engine) (snap DbSnap) (peak i64) (allow-compact bool))
+      -> (res/Result (pair Engine (pair DbSnap ad/HeapLedger)) EngErr)
+    (match (check-and-build-heap (engine-heap-ledger eng) snap nil nil (PubNone) peak)
+      ((res/Ok hl) (res/Ok (cons eng (cons snap hl))))
+      ((res/Err e1)
+       (let* ((t1 (dbsnap-tables snap)) (ks1 (map-keys t1)))
+         (if (or (not allow-compact) (not (has-dead-heap-rsv-p ks1 t1))) (res/Err e1)
+           (with-ok cpr (compact-heap-rsv-tables ks1 t1 (engine-vcache eng) nil)
+             (let ((s2 (make-dbsnap (dbsnap-schema-version snap) (dbsnap-schema-fp snap) (dbsnap-schema-bytes snap)
+                                    (car cpr) (dbsnap-total-live-bytes snap))))
+               (with-ok hl2 (check-and-build-heap (engine-heap-ledger eng) s2 nil nil (PubNone) peak)
+                 (res/Ok (cons (eng-with-vcache eng (cdr cpr)) (cons s2 hl2)))))))))))
   ;; Finalize a replayed snapshot (non-acyclic: shared by replay-ops-frame and ADML-OP-MIGRATE).
   (def- finish-replay-snap ((eng Engine) (s1 DbSnap) (lsn i64) (next-flsn i64) (peak i64) (confirm-durable bool)
                             (allow-compact bool)) -> (res/Result Engine EngErr)
@@ -1912,17 +1918,11 @@
         (if (or (fx< est 0) (fx< peak 0) (fx< ret-ds 0)) (eng-err (EngAdmitCapacityExceeded))
           (let ((step1 (match (check-and-build-heap-ret (engine-heap-ledger eng) s1 nil nil (PubNone) ret-ds peak)
                          ((res/Ok hl1) (res/Ok (cons eng (cons s1 (cons ds1 hl1)))))
-                         ((res/Err e1)
-                          (let* ((t1 (dbsnap-tables s1)) (ks1 (map-keys t1)))
-                            (if (or (not allow-compact) (not (has-dead-heap-rsv-p ks1 t1)))
-                              (res/Err e1)
-                              (match (compact-heap-rsv-tables ks1 t1 (engine-vcache eng) nil) ((res/Err ce) (res/Err ce))
-                                ((res/Ok cpr)
-                                 (let* ((s2 (make-dbsnap (dbsnap-schema-version s1) (dbsnap-schema-fp s1) (dbsnap-schema-bytes s1) (car cpr) (dbsnap-total-live-bytes s1)))
-                                        (ec (eng-with-vcache eng (cdr cpr))))
-                                   (match (check-and-build-heap-ret (engine-heap-ledger ec) s2 nil nil (PubNone) 0 peak)
-                                     ((res/Err e2) (res/Err e2))
-                                     ((res/Ok hl2) (res/Ok (cons ec (cons s2 (cons s2 hl2)))))))))))))))
+                         ;; Nothing reads the old durable snapshot of a replay, and a writable replay does not hold it.
+                         ;; So a frame that fits without it must not refuse the open.
+                         ((res/Err _)
+                          (with-ok fit (fit-snap eng s1 peak allow-compact)
+                            (res/Ok (cons (car fit) (cons (car (cdr fit)) (cdr fit)))))))))
             (match step1 ((res/Err e) (eng-err e))
               ((res/Ok pr)
                (let ((ef (car pr)) (sf (car (cdr pr))) (dsf (car (cdr (cdr pr)))) (hlf (cdr (cdr (cdr pr)))))
