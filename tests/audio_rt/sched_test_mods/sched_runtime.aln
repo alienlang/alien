@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/sched_test_mods/sched_runtime.aln -- runtime limits, constants and template checks for sched_test.aln.
 
 (module sched_test_mods.sched_runtime
-  (export t-runtime-limits t-bank-table-custom t-const-walls t-template-exact t-clamp-bank-edges)
+  (export t-runtime-limits t-bank-table-custom t-const-walls t-template-exact t-clamp-bank-edges t-template-fades)
   (import audio_rt.ir :as ir)
   (import audio_rt.sched :as sc)
   (import audio_rt.eval :as ev)
@@ -127,20 +127,95 @@
          (fx= (sc/STAT-DROPPED-EVENTS) 4)
          (fx= (sc/STAT-COUNT) 5)))
 
-  ;; Group 17: program-derived template costs are exact for a fused gain-mix frame program and a
-  ;; bare block step; both shapes have no delays, block ports, control steps, banks, or cross-fades,
-  ;; so off-by-one faults in those terms are not caught here.
+  ;; A mono filter with independent active, target, and optional history state.
+  ;; Nine frames give a partial last fade at length four. Six events cap starts at length one.
+  (def- fade-cost-program ((fade i64) (hist i64)) -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (rs (list (reg "ba" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bt" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bp" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bs" (ir/EF32) 5 (ir/KStage) "")
+                     (reg "active" (ir/EF32) 2 (ir/KState) "filter")
+                     (reg "target" (ir/EF32) 2 (ir/KState) "filter")))
+           (warm (fx> hist 0))
+           (regs (if warm (cons (reg "hist" (ir/EF32) hist (ir/KState) "filter") rs) rs))
+           (state (if warm (list "active" "target" "hist") (list "active" "target")))
+           (bank (sc/make-bankspec 0 "eq" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
+                                   (list 0 1 2 3 4) (list 1.0 0.0 0.0 0.0 0.0) state fade hist))
+           (step (ir/make-step "filter" (ir/SKFrame) 1 1
+                   (list (ir/SLet "tmp" f32 (ir/XIn 0))
+                         (ir/SStore f32 "active" (ir/IConst 0)
+                           (ir/XGuard f32 (ir/XLoad f32 "ba" (ir/IConst 0)) (ir/XF32 0)))
+                         (ir/SOut 0 (ir/XIn 0)))))
+           (k (ir/make-kernel "fade_cost" 9 1 1 (list 48000) 4 6 6 nil 65536 regs (list step))))
+      (sc/program-build k 0 nil nil (list bank) nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+  ;; Two mono filters with independent active, target, and optional history state.
+  ;; Two crossfading banks exercise the running sum across banks.
+  (def- two-fade-cost-program ((fade i64) (hist i64)) -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (rs1 (list (reg "ba1" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bt1" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bp1" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bs1" (ir/EF32) 5 (ir/KStage) "")
+                     (reg "active1" (ir/EF32) 2 (ir/KState) "filter1")
+                     (reg "target1" (ir/EF32) 2 (ir/KState) "filter1")))
+           (rs2 (list (reg "ba2" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bt2" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bp2" (ir/EF32) 5 (ir/KBank) "")
+                     (reg "bs2" (ir/EF32) 5 (ir/KStage) "")
+                     (reg "active2" (ir/EF32) 2 (ir/KState) "filter2")
+                     (reg "target2" (ir/EF32) 2 (ir/KState) "filter2")))
+           (warm (fx> hist 0))
+           (regs (if warm (append (list (reg "hist1" (ir/EF32) hist (ir/KState) "filter1")
+                                       (reg "hist2" (ir/EF32) hist (ir/KState) "filter2")) (append rs1 rs2))
+                     (append rs1 rs2)))
+           (state1 (if warm (list "active1" "target1" "hist1") (list "active1" "target1")))
+           (state2 (if warm (list "active2" "target2" "hist2") (list "active2" "target2")))
+           (bank1 (sc/make-bankspec 0 "eq1" "ba1" "bt1" "bp1" "bs1" 5 5 t 100.0 0.001 t
+                                    (list 0 1 2 3 4) (list 1.0 0.0 0.0 0.0 0.0) state1 fade hist))
+           (bank2 (sc/make-bankspec 1 "eq2" "ba2" "bt2" "bp2" "bs2" 5 5 t 100.0 0.001 t
+                                    (list 0 1 2 3 4) (list 1.0 0.0 0.0 0.0 0.0) state2 fade hist))
+           (step1 (ir/make-step "filter1" (ir/SKFrame) 1 1
+                     (list (ir/SLet "tmp1" f32 (ir/XIn 0))
+                           (ir/SStore f32 "active1" (ir/IConst 0)
+                             (ir/XGuard f32 (ir/XLoad f32 "ba1" (ir/IConst 0)) (ir/XF32 0)))
+                           (ir/SOut 0 (ir/XIn 0)))))
+           (step2 (ir/make-step "filter2" (ir/SKFrame) 1 1
+                     (list (ir/SLet "tmp2" f32 (ir/XIn 0))
+                           (ir/SStore f32 "active2" (ir/IConst 0)
+                             (ir/XGuard f32 (ir/XLoad f32 "ba2" (ir/IConst 0)) (ir/XF32 0)))
+                           (ir/SOut 0 (ir/XIn 0)))))
+           (k (ir/make-kernel "fade_cost2" 9 1 1 (list 48000) 4 6 6 nil 65536 regs (list step1 step2))))
+      (sc/program-build k 0 nil nil (list bank1 bank2) nil (list (list (sc/WireIn 0)) (list (sc/WireIn 0)))
+                        (list (sc/WireOut 0 0)) nil nil nil)))
+
+  ;; Compare the four scheduler charges independently for a validated program.
+  (def- check-template ((p sc/Program) (a int) (k int) (ev int) (fixed int)) -> bool
+    (let ((tm (sc/sched-template-costs p)))
+      (and (null (sc/program-violations p))
+           (= (wk/template-a-seg tm) a)
+           (= (wk/template-k-seg tm) k)
+           (= (wk/template-ev tm) ev)
+           (= (wk/template-fixed tm) fixed))))
+
+  ;; Group 17: frame and block baselines, plus nonzero delay, block input, control, and bank charges.
   (def t-template-exact () -> bool
-    (let* ((tm-gain (sc/sched-template-costs (gk/gain-mix-program "gm_f" t)))
-           (tm-bare (sc/sched-template-costs (bare-step "pd" 4 nil 0 10000 (ir/SKBlock 4) nil nil))))
-      (and (= (wk/template-a-seg tm-gain) 28)
-           (= (wk/template-k-seg tm-gain) 32)
-           (= (wk/template-ev tm-gain) 80)
-           (= (wk/template-fixed tm-gain) 152)
-           (= (wk/template-a-seg tm-bare) 17)
-           (= (wk/template-k-seg tm-bare) 36)
-           (= (wk/template-ev tm-bare) 56)
-           (= (wk/template-fixed tm-bare) 128))))
+    (and (check-template (gk/gain-mix-program "gm_f" t) 28 32 80 152)
+         (check-template (bare-step "pd" 4 nil 0 10000 (ir/SKBlock 4) nil nil) 17 36 56 128)
+         ;; Three delays, one block input, two periodic steps, five coefficients, and eight reset bytes.
+         (check-template (rich-program t) 30 40 108 136)))
+
+  ;; Group 19: the six-operation filter adds 6 + 16 + 8 per frame and 8 per segment.
+  ;; Starts cost 36 plus 14 per replay, and retirements cost 68 including the carry-in fade.
+  (def t-template-fades () -> bool
+    (and
+      ;; Event bound: 7 starts and 8 retirements. Both filter states contribute 8 reset bytes each.
+      (check-template (fade-cost-program 1 0) 50 40 108 932)
+      ;; Frame bound: 4 starts and 5 retirements. History adds 4 replays and 16 reset bytes.
+      (check-template (fade-cost-program 4 4) 50 40 124 844)
+      ;; Two crossfading banks sum both filters' charges.
+      (check-template (two-fade-cost-program 1 0) 80 48 108 1728)))
 
   ;; Group 18: clamp rounds to f32 and maps NaN to the default, and zero bounds and unit margin are rejected.
   (def t-clamp-bank-edges () -> bool

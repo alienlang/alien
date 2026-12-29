@@ -2,16 +2,16 @@
 ;;; Topic modules live in tests/audio_rt/manifest_test_mods/; this driver keeps the original main and group order.
 
 (import manifest_test_mods.manifest_support :only (check-kernels))
-(import manifest_test_mods.manifest_bundles :only (t-primitives t-negatives t-registry t-certificate-integrity t-phase3-and-coff))
+(import manifest_test_mods.manifest_bundles :only (t-primitives t-negatives t-registry t-registry-lookup t-certificate-integrity t-phase3-and-coff))
 (import manifest_test_mods.manifest_wasm_buses :only (t-wasm-buses t-wasm-bus-contract))
 (import manifest_test_mods.manifest_json_bytes :only (t-linear-json-escape t-json-escape-bytes))
 (import manifest_test_mods.manifest_json_fast :only (t-json-escape-fast-paths))
 
 ;; Return 0 when all manifest checks pass; a failure stops with its name.
 (def main () -> i64
-  (if (and (t-primitives) (t-negatives) (t-wasm-buses) (t-phase3-and-coff) (t-linear-json-escape)
+  (if (and (t-registry) (t-registry-lookup) (t-primitives) (t-negatives) (t-wasm-buses) (t-phase3-and-coff) (t-linear-json-escape)
            (t-json-escape-bytes) (t-json-escape-fast-paths)
-           (t-wasm-bus-contract) (t-registry) (t-certificate-integrity)
+           (t-wasm-bus-contract) (t-certificate-integrity)
            (check-kernels
              (list (list "gain_mix" "adsp_w1_gain_mix" "adsp_w1_gain_mix" "fused")
                    (list "gain_mix_unfused" "adsp_w1_gain_mix" "adsp_w1_gain_mix_unfused" "unfused")
