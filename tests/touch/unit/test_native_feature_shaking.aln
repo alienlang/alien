@@ -66,6 +66,18 @@
       (check-subs (car full) "AlienPicFull Kotlin" t (list "OutlinedTextField(" "PullToRefreshBox("))
       (check-subs (car full) "AlienPicFull Kotlin" nil (list "AlienPicFullRenderDoubleTapButton(" "snapshotFlow")))))
 
+;; Check what SwiftUI draws in its own way unless the generated code says otherwise.
+(def- check-controls () -> i64 !fs-ro
+  (let ((ap (cdr (emit-ui (read-file "examples/alienpic/alienpic.aln") "AlienPicFull"))))
+    (progn
+      ;; A text field has the text color and font of its node, and its hint the same color, not the grey of the system.
+      (check-subs ap "AlienPicFull text field" t
+        (list "TextFieldView(ph: ph, fg: Self.rgbaColor(Self.i32Prop(vn, 2)), "
+              "focusProp: focusProp)\n        .font(.system(size: CGFloat(Self.i32Prop(vn, 3)) / 16.0, weight: Self.fontWeight(Self.i32Prop(vn, 4))))\n"
+              "let hint = Text(ph).foregroundStyle(fg.opacity(0.5))\n" " TextField(ph, text: bind, prompt: hint)" " SecureField(ph, text: bind, prompt: hint)"
+              "    .foregroundStyle(fg)\n    .focused($isFocused)"))
+      (check-subs ap "AlienPicFull text field" nil (list "TextField(ph, text: bind)" "SecureField(ph, text: bind)")))))
+
 ;; One app whose definitions defs, including view, can have exactly the presentation kinds of mask.
 (struct Probe (name str) (mask i64) (defs str))
 
@@ -286,11 +298,12 @@
 ;; Run every check, and stop at the first one that fails.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (progn (check-probes (fallback-probes)) (check-call-index -1) (check-call-index 1)
-    (check-examples) (check-probes (exact-probes)) (check-probes (unknown-probes))
+    (check-examples) (check-controls) (check-probes (exact-probes)) (check-probes (unknown-probes))
     (print
       (cat "[PASS] native feature shaking: examples, helper pages, both hosts; eight fallback arms: "
         "non-vec, depth >12, nil, tuple length !=4, constant kind outside 1..3, view vec length <2, vnode page, other expression"))
     (print "[PASS] native feature shaking: presentation hosts of the examples, pages from helpers and unknown kinds")
+    (print "[PASS] SwiftUI controls: text field colors and font")
     (sh/with-temp-dir "kotlin-rt-shadow" (lambda ((dir str)) (check-shadowed dir (shadow-defs))))
     (print "[PASS] Kotlin runtime core in programs that define cat, list, cons, append and bytes-concat again")
     (check-reserved) (sh/with-temp-dir "reserved-names" (lambda ((dir str)) (check-hidden dir (hiding-defs))))

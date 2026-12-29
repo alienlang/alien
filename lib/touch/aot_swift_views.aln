@@ -321,18 +321,17 @@ fileprivate struct `RouteActiveKey: EnvironmentKey {\n  static let defaultValue:
       #if canImport(UIKit) && canImport(Foundation) && canImport(ImageIO) && canImport(CoreGraphics)
       if let cg = await loader.loadHttps(uri: uri), !_Concurrency.Task.isCancelled, _reqTok.wrappedValue == tok {\n        _loaded.wrappedValue = Image(uiImage: UIImage(cgImage: cg))
       }\n      #endif\n    }\n  }\n}\n" "")
-          (if has-tf "\nfileprivate struct `TextFieldView: View {\n  let ph: Swift.String; let bind: Binding<Swift.String>\n  let inputType: Swift.Int32; let retKey: Swift.Int32; let enabled: Swift.Bool
+          (if has-tf "\nfileprivate struct `TextFieldView: View {\n  let ph: Swift.String; let fg: Color; let bind: Binding<Swift.String>\n  let inputType: Swift.Int32; let retKey: Swift.Int32; let enabled: Swift.Bool
   let focusProp: Swift.Int32?\n  @Environment(\\.amRouteActive_`) private var routeActive\n  @FocusState private var isFocused: Swift.Bool
   fileprivate var _hadDeclFocus = SwiftUI.State<Swift.Bool>(initialValue: false)\n  private func applyFocus(_ fp: Swift.Int32?, _ act: Swift.Bool, _ en: Swift.Bool) {
-    if let fp = fp {\n      if fp != 0 {\n        _hadDeclFocus.wrappedValue = true\n        if act && en { isFocused = true } else if !act || !en { isFocused = false }\n      } else {
-        _hadDeclFocus.wrappedValue = false; isFocused = false\n      }\n    } else if _hadDeclFocus.wrappedValue {\n      _hadDeclFocus.wrappedValue = false; isFocused = false
-    } else if !act || !en {\n      isFocused = false\n    }\n  }\n  var body: some View {\n    let subLbl: SubmitLabel = retKey == 1 ? .done : retKey == 2 ? .next
-      : (retKey == 3 || (retKey == 0 && inputType == 3)) ? .search : retKey == 4 ? .send : .return\n    let rawField = Group {\n      if inputType == 4 { SecureField(ph, text: bind) }
-      else { TextField(ph, text: bind) }\n    }\n    .focused($isFocused)\n    .submitLabel(subLbl)\n    .disabled(!enabled)
+    let want = (fp ?? 0) != 0
+    if fp != nil || _hadDeclFocus.wrappedValue || !act || !en { isFocused = want && act && en }\n    _hadDeclFocus.wrappedValue = want\n  }\n  var body: some View {\n    let hint = Text(ph).foregroundStyle(fg.opacity(0.5))\n    let subLbl: SubmitLabel = retKey == 1 ? .done : retKey == 2 ? .next
+      : (retKey == 3 || (retKey == 0 && inputType == 3)) ? .search : retKey == 4 ? .send : .return\n    let rawField = Group {\n      if inputType == 4 { SecureField(ph, text: bind, prompt: hint) }
+      else { TextField(ph, text: bind, prompt: hint) }\n    }\n    .foregroundStyle(fg)\n    .focused($isFocused)\n    .submitLabel(subLbl)\n    .disabled(!enabled)
     .onAppear { applyFocus(focusProp, routeActive, enabled) }\n    .onChange(of: focusProp) { _, fp in applyFocus(fp, routeActive, enabled) }
     .onChange(of: routeActive) { _, act in applyFocus(focusProp, act, enabled) }\n    .onChange(of: enabled) { _, en in applyFocus(focusProp, routeActive, en) }\n    #if os(iOS)
-    switch inputType {\n    case 1: rawField.keyboardType(.emailAddress).textContentType(.emailAddress)\n    case 2: rawField.keyboardType(.numberPad)
-    case 3: rawField.keyboardType(.webSearch)\n    case 4: rawField.textContentType(.password)\n    default: rawField\n    }\n    #else\n    rawField\n    #endif\n  }\n}\n" "")
+    rawField.keyboardType(inputType == 1 ? .emailAddress : inputType == 2 ? .numberPad : inputType == 3 ? .webSearch : .default)
+      .textContentType(inputType == 1 ? .emailAddress : inputType == 4 ? .password : nil)\n    #else\n    rawField\n    #endif\n  }\n}\n" "")
           (if has-pres "\nfileprivate final class `NavAnimTracker: @unchecked Sendable {\n  var lastIds: [Swift.UInt32] = []
   var lastTop: (trans: Swift.Int32, durMs: Swift.Int32, curve: Swift.Int32) = (0, 0, 1)\n  var lastEff: (trans: Swift.Int32, durMs: Swift.Int32, curve: Swift.Int32) = (0, 0, 1)\n
   func resolve(_ bg: [`Runtime.WireScreen],\n               _ readMeta: (`Runtime.WireScreen?) -> (Swift.Int32, Swift.Int32, Swift.Int32))
@@ -667,7 +666,8 @@ fileprivate struct `LazyRowCell: View {\n  let store: `Store\n  let listId: Swif
         set: { nv in\n          guard tfEnabled else { return }\n          if let hid = Self.handlerOf(vn, 4) {
             store.dispatchTextChange(wireId: wireId, handlerId: hid, text: nv, viewEpoch: ve,
                                      expectedCodeEpoch: ce, rowInstanceId: rowInstanceId, expectedBindInc: binc, expectedMountEpoch: me)\n          }\n        }\n      )
-      `TextFieldView(ph: ph, bind: bind, inputType: inputType, retKey: retKey, enabled: tfEnabled, focusProp: focusProp)\n" "")
+      `TextFieldView(ph: ph, fg: Self.rgbaColor(Self.i32Prop(vn, 2)), bind: bind, inputType: inputType, retKey: retKey, enabled: tfEnabled, focusProp: focusProp)
+        .font(.system(size: CGFloat(Self.i32Prop(vn, 3)) / 16.0, weight: Self.fontWeight(Self.i32Prop(vn, 4))))\n" "")
                 (if has-img "    case 7:\n      let uri = Self.strProp(vn, 106)\n      let assetProp = Self.strProp(vn, 102)\n      let fitMode = Self.i32Prop(vn, 18)
       let constrainCrop = (vn.style.wQ4 >= 0 || vn.style.hQ4 >= 0)\n      let bundleId: Swift.String = !assetProp.isEmpty ? assetProp
         : (uri.hasPrefix(\"bundle://\") && `Runtime.validImageUri(uri) ? Swift.String(uri.dropFirst(9)) : \"\")\n      if !bundleId.isEmpty, let img = loadBundledAsset(bundleId) {
