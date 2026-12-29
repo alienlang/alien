@@ -1,0 +1,193 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare 123 paint rows and 112 devreload rows.
+;;; Expected values come from an independent Python program and are compared
+;;; byte-for-byte at -O1 and -O2 on Linux and Win64.
+;;;
+;;; Rules held by rows:
+;;; - host port: 1 and 65535 accepted; 0, 65536 and -1 refused.
+;;; - host text: loopback trio accepted after trim and case fold; unknown, empty and trailing junk refused.
+;;; - origin text: http loopback trio accepted after trim; https, case-changed scheme and unknown refused.
+;;; - host header: absent uses authority; single matching accepted; mismatch and duplicate refused.
+;;; - handshake version and connection: 13 accepted, 12 and 14 refused; Upgrade token accepted including keep-alive list; missing Upgrade or Connection refused.
+;;; - handshake order: wrong path gives 404 even with wrong method; duplicate key and duplicate version refused; accept key s3pPLMBiTxaQ9kYGzzhZRbK+xOo= holds plus sign.
+;;; - blend alpha: 0 leaves bytes, 254 blends to fe141eff, 255 fills opaque, 300 clamps to opaque.
+;;; - tile count: 256x256 gives 1, 257x256 gives 2, over 2560 gives 0.
+;;;
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "paint_fix" 123) (cons "devreload_fix" 112)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Expected labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "paint_fix")
+     (s/sort-strings (list "blend.a0" "blend.a254" "blend.a255" "blend.boundary" "blend.clamp-a" "blend.cold" "blend.mid"
+       "blend.refuse-bw0" "blend.refuse-bwover" "blend.refuse-empty" "blend.refuse-short"
+       "blend.refuse-yneg" "blend.refuse-yover" "cmd.first"
+       "cmd.second" "const.max-reach" "const.max-tiles" "deps.edge" "deps.mixed" "deps.none" "deps.xedge"
+       "fill.clamp" "fill.exact" "fill.refuse-bh0" "fill.refuse-bhover" "fill.refuse-bw0"
+       "fill.refuse-bwover" "fill.refuse-empty" "fill.refuse-short" "fill.refuse-yneg" "fill.refuse-yover"
+       "fill.row1" "grid.512x512" "grid.clamp-h" "grid.clamp-neg-h" "grid.clamp-neg-w"
+       "grid.clamp-w" "grid.tiny1x1" "grid.zero"
+       "hit.miss-dark" "hit.miss-dpr" "hit.miss-extra" "hit.miss-gen" "hit.miss-order"
+       "hit.miss-reach" "hit.reach96" "hit.true" "norm.neg" "norm.over" "norm.small" "norm.zerow"
+       "pin.center" "pin.corner-bl-out" "pin.corner-br-out" "pin.corner-in" "pin.corner-out"
+       "pin.corner-tr-out" "pin.edge" "pin.out" "rb.300x0" "rb.300x250"
+       "rb.300x299" "rb.511x300" "rb.refuse-bw0" "rb.refuse-bwneg" "rb.refuse-txneg" "rb.refuse-txover"
+       "reach.composed-over96" "reach.refuse-blur-neg" "reach.refuse-blur-over" "reach.refuse-dpr-over"
+       "reach.refuse-dpr-under" "reach.refuse-ox-over" "reach.refuse-ox-under" "reach.refuse-oy-over"
+       "reach.refuse-oy-under" "reach.refuse-spread-neg" "reach.refuse-spread-over" "reach.valid-dpr32"
+       "reach.valid-dpr64" "reach.valid-edge96" "reach.valid-odd" "reach.valid-small" "scroll.ady-over"
+       "scroll.bgfixed" "scroll.down" "scroll.noenv"
+       "scroll.dpr24" "scroll.dpr65" "scroll.overlay" "scroll.reach" "scroll.up" "shift.basic"
+       "shift.noop-equal" "shift.overlap" "shift.refuse-dyneg" "shift.refuse-over" "shift.refuse-srcend"
+       "shift.refuse-stride" "shift.refuse-syneg" "shift.up" "slot.empty" "slot.stored"
+       "store.refuse-dpr-over" "store.refuse-dpr-under"
+       "store.refuse-reach-over" "store.dpr8" "store.refuse-tid-neg" "store.refuse-tid-over" "tcount.256x256"
+       "tcount.257x256" "tcount.512x1600" "tcount.max70" "tcount.refuse-bh0" "tcount.refuse-bhneg"
+       "tcount.refuse-bhover" "tcount.refuse-bw0" "tcount.refuse-bwneg" "tcount.refuse-bwover"
+       "vprect.basic" "vprect.large" "vprect.neg-reach" "vprect.over-reach")))
+    ((equal name "devreload_fix")
+     (s/sort-strings (list "const.maxclients" "const.maxrx" "const.subproto" "const.wspath"
+       "host.1" "host.ip" "host.local" "host.mixed" "host.ows-case" "host.refuse-empty" "host.refuse-minus1"
+       "host.refuse-port-over" "host.refuse-port0" "host.refuse-portneg" "host.refuse-trailing"
+       "host.refuse-unknown" "host.65535" "host.refuse-wrongport" "host.v6"
+       "hosts.0" "hosts.1" "hosts.65535" "hosts.8080" "origin.1" "origin.65535" "origin.ip" "origin.local" "origin.ows"
+       "origin.refuse-case" "origin.refuse-https" "origin.refuse-port0" "origin.refuse-portover"
+       "origin.refuse-unknown" "origin.tab-lead" "origin.v6" "origins.0" "origins.1" "origins.65535" "origins.8080"
+       "pay.empty" "pay.empty.decode" "pay.err0" "pay.err1" "pay.err3" "pay.lines" "pay.lines.decode"
+       "pay.mask" "pay.mask.decode" "pay.max" "pay.max.decode" "pay.one" "pay.one.decode" "pay.text"
+       "pay.text.decode" "reqhost.bad" "reqhost.dup" "reqhost.dupeq" "reqhost.match" "reqhost.mismatch" "reqhost.nohdr-bad"
+       "reqhost.nohdr-ok" "resp.empty" "resp.rfc" "resp.short" "sub.case" "sub.multi" "sub.no" "sub.partial" "sub.yes"
+       "u32.16777215" "u32.16777215.roundtrip" "u32.255" "u32.255.roundtrip" "u32.256"
+       "u32.256.roundtrip" "u32.65535" "u32.65535.roundtrip" "u32.hex" "u32.hex.roundtrip" "u32.max"
+       "u32.max.roundtrip" "u32.neg1" "u32.neg1.roundtrip" "u32.off-end" "u32.off-neg" "u32.off-past"
+       "u32.off2" "u32.one" "u32.one.roundtrip" "u32.wrap" "u32.wrap.roundtrip" "u32.zero"
+       "u32.zero.roundtrip" "uv.conn-list" "uv.ok" "uv.order-path-method" "uv.refuse-connection" "uv.refuse-dupkey" "uv.refuse-dupversion"
+       "uv.refuse-framing" "uv.refuse-host" "uv.refuse-key" "uv.refuse-method" "uv.refuse-noorigin"
+       "uv.refuse-origin" "uv.refuse-path" "uv.refuse-port" "uv.refuse-subproto" "uv.refuse-subproto-wrong"
+       "uv.refuse-upgrade" "uv.refuse-version" "uv.refuse-version14")))
+    (t nil)))
+
+;; Label of one transcript line, the word before its first space.
+(def- first-word ((line str)) -> str
+  (let ((sp (string-find line " " 0)))
+    (if (fx< sp 0) line (sub line 0 sp))))
+
+;; Labels of every check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; Tampering controls on one output: changed copies and one byte more must be refused.
+(def- check-changed ((st (list i64)) (b h/Build) (out str)) -> (list i64) !io
+  (tally3-check st (cat (h/label b) " is refused when its output is changed")
+    (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))))))
+
+;; Keep the complete outputs of the Linux -O1 programs, whose checks have all passed, by title. An empty
+;; output is a failed run, not a reference, so it is never stored; its later comparisons then fail closed.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (out (clean-output b (car rs))) (want (lines-of (programs) (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines") (and (known-lines? out want) (labels-once? out (h/title b)))))
+           (st2 (check-changed s1 b out)))
+      (references st2 (cdr bs) (cdr rs) (if (equal out "") refs (put refs (h/title b) out))))))
+
+;; Every other build must print the bytes of its reference. A missing reference fails; no fallback value is compared.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (let* ((want (get refs key)) (s1 (tally3-check st (cat (h/label b) " prints the same bytes") (h/same? want out)))
+             (s2 (tally3-check s1 (cat (h/label b) " checks every label once") (labels-once? out key))))
+        (check-changed s2 b out))
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the bytes of each build against its reference.
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 8 builds through the shared ALIEN_MT_JOBS compiler pool.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_v18paint_devreload_parity")
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_v18paint_devreload_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_v18paint_devreload_parity: unset WINEPREFIX for private Wine cleanup") 1)))

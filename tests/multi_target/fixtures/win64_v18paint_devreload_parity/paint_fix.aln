@@ -1,0 +1,324 @@
+;;; Paint tile cache and span writer parity probe.
+;;; Covers browser.web_v18_paint tile counting, grid, store and hit, dependency collection,
+;;; DPR reach, viewport rects, and RGBA fills and blends. Every expected value comes from
+;;; independent Python integer arithmetic, which shares no code with this module.
+(import browser.web_v18_paint :as p)
+(import str :as s)
+(import w :as w)
+
+;; Boolean as transcript text.
+(def- yesno ((b bool)) -> str (if b "yes" "no"))
+
+;; One FNV-1a 32 step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of raw string bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; Fold of a vector slice.
+(def- fnv-u8-from ((v &u8-vec) (i i64) (end i64) (h i64)) -> i64
+  (if (fx>= i end) h (fnv-u8-from v (fx+ i 1) end (fnv-step h (u8-vec-ref v i)))))
+
+;; FNV-1a 32 of a vector slice.
+(def- fnv-u8 ((v &u8-vec) (off i64) (n i64)) -> i64
+  (fnv-u8-from v off (fx+ off n) 2166136261))
+
+;; Push the two hex digits of one byte.
+(def- hex-pair ((sb !strbuf) (b i64)) -> !strbuf
+  (let ((digits "0123456789abcdef"))
+    (strbuf-push-byte! (strbuf-push-byte! sb (byte digits (fxshr b 4))) (byte digits (fxand b 15)))))
+
+;; Hex of the whole vector built by walking readable bytes.
+(def- hex-go ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (hex-go v (fx+ i 1) n (hex-pair sb (u8-vec-ref v i)))))
+
+;; Hex of the whole vector.
+(def- u8-hex ((v &u8-vec)) -> str (hex-go v 0 (u8-vec-len v) (strbuf-new 128)))
+
+;; Length, full hex, and FNV of the whole vector.
+(def- u8-dump ((v &u8-vec)) -> str
+  (cat (str (u8-vec-len v)) ":" (u8-hex v) ":" (str (fnv-u8 v 0 (u8-vec-len v)))))
+
+;; Length and FNV of the whole vector without hex, for large buffers.
+(def- u8-len-fnv ((v &u8-vec)) -> str
+  (cat (str (u8-vec-len v)) ":" (str (fnv-u8 v 0 (u8-vec-len v)))))
+
+;; Range buffer 0,1,2,... in order.
+(def- range-go! ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (range-go! (u8-vec-set v i i) (fx+ i 1) n)))
+
+;; Range buffer of n bytes.
+(def- range-buf ((n i64)) -> !u8-vec (range-go! (u8-vec-make n 0) 0 n))
+
+;; Full field text of one tile command.
+(def- cmd-dump ((c p/TileCmdV18)) -> str (str c))
+
+;; Full field text of one dependency list.
+(def- deps-dump ((xs (list p/TileCmdV18))) -> str (str xs))
+
+;; Full field text of one grid with every slot.
+(def- grid-dump ((g p/TileGridV18)) -> str (str g))
+
+;; First distinct tile command.
+(def- c-first () -> p/TileCmdV18 (p/make-tilecmdv18 7 11 22 33 44 436207616 55 66 77))
+
+;; Second distinct tile command, different in every field.
+(def- c-second () -> p/TileCmdV18 (p/make-tilecmdv18 9 99 88 77 66 305419896 44 22 11))
+
+;; Third command for the extra-dependency miss.
+(def- c-extra () -> p/TileCmdV18 (p/make-tilecmdv18 8 5 6 7 8 999 1111 2222 33))
+
+;; Empty 512 by 512 grid.
+(def- grid-512 () -> p/TileGridV18 (p/v18-tile-grid-new 512 512))
+
+;; Stored grid after one exact store at tile 1.
+(def- grid-stored () -> p/TileGridV18
+  (p/v18-tile-store (grid-512) 1 111 32 1 24 (list (c-first) (c-second))))
+
+;; Constants and the DPR-scaled composed reach arithmetic.
+(def- consts-reach () -> i64 (!io !try)
+  (w/total (list
+    (w/check "const.max-tiles" "70" (lambda () -> str (str (p/V18-MAX-TILES))))
+    (w/check "const.max-reach" "96" (lambda () -> str (str (p/V18-MAX-REACH-PX))))
+    (w/check "reach.valid-small" "14" (lambda () -> str (str (p/v18-composed-reach 2 3 4 5 16))))
+    (w/check "reach.valid-dpr32" "86" (lambda () -> str (str (p/v18-composed-reach 10 5 -7 8 32))))
+    (w/check "reach.valid-odd" "10" (lambda () -> str (str (p/v18-composed-reach 1 2 3 4 17))))
+    (w/check "reach.valid-edge96" "96" (lambda () -> str (str (p/v18-composed-reach 32 0 0 0 16))))
+    (w/check "reach.valid-dpr64" "56" (lambda () -> str (str (p/v18-composed-reach 2 3 4 5 64))))
+    (w/check "reach.composed-over96" "-1" (lambda () -> str (str (p/v18-composed-reach 33 0 0 0 16))))
+    (w/check "reach.refuse-blur-neg" "-1" (lambda () -> str (str (p/v18-composed-reach -1 3 4 5 16))))
+    (w/check "reach.refuse-blur-over" "-1" (lambda () -> str (str (p/v18-composed-reach 97 3 4 5 16))))
+    (w/check "reach.refuse-spread-neg" "-1" (lambda () -> str (str (p/v18-composed-reach 2 -1 4 5 16))))
+    (w/check "reach.refuse-spread-over" "-1" (lambda () -> str (str (p/v18-composed-reach 2 97 4 5 16))))
+    (w/check "reach.refuse-ox-under" "-1" (lambda () -> str (str (p/v18-composed-reach 2 3 -97 5 16))))
+    (w/check "reach.refuse-ox-over" "-1" (lambda () -> str (str (p/v18-composed-reach 2 3 97 5 16))))
+    (w/check "reach.refuse-oy-under" "-1" (lambda () -> str (str (p/v18-composed-reach 2 3 4 -97 16))))
+    (w/check "reach.refuse-oy-over" "-1" (lambda () -> str (str (p/v18-composed-reach 2 3 4 97 16))))
+    (w/check "reach.refuse-dpr-under" "-1" (lambda () -> str (str (p/v18-composed-reach 2 3 4 5 15))))
+    (w/check "reach.refuse-dpr-over" "-1" (lambda () -> str (str (p/v18-composed-reach 2 3 4 5 65)))))))
+
+;; Tile counts and the bounded grid shapes.
+(def- counts-grids () -> i64 (!io !try)
+  (w/total (list
+    (w/check "tcount.256x256" "1" (lambda () -> str (str (p/v18-tile-count 256 256))))
+    (w/check "tcount.257x256" "2" (lambda () -> str (str (p/v18-tile-count 257 256))))
+    (w/check "tcount.512x1600" "14" (lambda () -> str (str (p/v18-tile-count 512 1600))))
+    (w/check "tcount.max70" "70" (lambda () -> str (str (p/v18-tile-count 2560 1600))))
+    (w/check "tcount.refuse-bw0" "0" (lambda () -> str (str (p/v18-tile-count 0 256))))
+    (w/check "tcount.refuse-bwneg" "0" (lambda () -> str (str (p/v18-tile-count -1000 256))))
+    (w/check "tcount.refuse-bwover" "0" (lambda () -> str (str (p/v18-tile-count 2561 256))))
+    (w/check "tcount.refuse-bh0" "0" (lambda () -> str (str (p/v18-tile-count 256 0))))
+    (w/check "tcount.refuse-bhneg" "0" (lambda () -> str (str (p/v18-tile-count 256 -1000))))
+    (w/check "tcount.refuse-bhover" "0" (lambda () -> str (str (p/v18-tile-count 256 1601))))
+    (w/check "grid.512x512" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))" (lambda () -> str (grid-dump (grid-512))))
+    (w/check "grid.clamp-w" "#(__struct_browser.web_v18_paint/tilegridv18 10 2 2560 300 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))" (lambda () -> str (grid-dump (p/v18-tile-grid-new 5000 300))))
+    (w/check "grid.clamp-h" "#(__struct_browser.web_v18_paint/tilegridv18 1 7 100 1600 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))" (lambda () -> str (grid-dump (p/v18-tile-grid-new 100 5000))))
+    (w/check "grid.zero" "#(__struct_browser.web_v18_paint/tilegridv18 0 0 0 0 #())" (lambda () -> str (grid-dump (p/v18-tile-grid-new 0 0))))
+    (w/check "grid.tiny1x1" "#(__struct_browser.web_v18_paint/tilegridv18 1 1 1 1 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))" (lambda () -> str (grid-dump (p/v18-tile-grid-new 1 1))))
+    (w/check "grid.clamp-neg-w" "#(__struct_browser.web_v18_paint/tilegridv18 0 2 0 512 #())" (lambda () -> str (grid-dump (p/v18-tile-grid-new -100 512))))
+    (w/check "grid.clamp-neg-h" "#(__struct_browser.web_v18_paint/tilegridv18 1 0 100 0 #())" (lambda () -> str (grid-dump (p/v18-tile-grid-new 100 -100)))))))
+
+;; Row bytes, viewport rects, and the two tile commands.
+(def- rows-rects () -> i64 (!io !try)
+  (w/total (list
+    (w/check "rb.300x0" "1024" (lambda () -> str (str (p/v18-tile-row-bytes 300 0))))
+    (w/check "rb.300x299" "4" (lambda () -> str (str (p/v18-tile-row-bytes 300 299))))
+    (w/check "rb.300x250" "200" (lambda () -> str (str (p/v18-tile-row-bytes 300 250))))
+    (w/check "rb.511x300" "844" (lambda () -> str (str (p/v18-tile-row-bytes 511 300))))
+    (w/check "rb.refuse-bw0" "0" (lambda () -> str (str (p/v18-tile-row-bytes 0 0))))
+    (w/check "rb.refuse-bwneg" "0" (lambda () -> str (str (p/v18-tile-row-bytes -5 0))))
+    (w/check "rb.refuse-txneg" "0" (lambda () -> str (str (p/v18-tile-row-bytes 300 -1))))
+    (w/check "rb.refuse-txover" "0" (lambda () -> str (str (p/v18-tile-row-bytes 300 300))))
+    (w/check "vprect.basic" "5,15,35,45:3011688041" (lambda () -> str (let ((v (p/v18-viewport-input-rect 10 20 30 40 5))) (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)) ":" (str (fnv-str (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)))))))))
+    (w/check "vprect.neg-reach" "10,20,30,40:4071289987" (lambda () -> str (let ((v (p/v18-viewport-input-rect 10 20 30 40 -10))) (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)) ":" (str (fnv-str (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)))))))))
+    (w/check "vprect.over-reach" "-86,-76,126,136:3696962873" (lambda () -> str (let ((v (p/v18-viewport-input-rect 10 20 30 40 200))) (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)) ":" (str (fnv-str (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)))))))))
+    (w/check "vprect.large" "88,188,312,412:3927719603" (lambda () -> str (let ((v (p/v18-viewport-input-rect 100 200 300 400 12))) (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)) ":" (str (fnv-str (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)))))))))
+    (w/check "cmd.first" "#(__struct_browser.web_v18_paint/tilecmdv18 7 11 22 33 44 436207616 55 66 77)" (lambda () -> str (cmd-dump (c-first))))
+    (w/check "cmd.second" "#(__struct_browser.web_v18_paint/tilecmdv18 9 99 88 77 66 305419896 44 22 11)" (lambda () -> str (cmd-dump (c-second)))))))
+
+;; Dependency collection: mixed hit and miss, all miss, and the exclusive edge.
+(def- deps () -> i64 (!io !try)
+  (let ((a (p/make-tilecmdv18 1 0 0 50 50 111 201 301 10))
+        (b (p/make-tilecmdv18 2 120 120 150 150 222 202 302 5))
+        (c (p/make-tilecmdv18 3 90 290 110 310 333 203 303 15))
+        (e (p/make-tilecmdv18 4 0 0 90 90 444 204 304 10))
+        (x (p/make-tilecmdv18 5 0 190 90 210 555 205 305 10)))
+    (w/total (list
+      (w/check "deps.mixed" "(#(__struct_browser.web_v18_paint/tilecmdv18 2 120 120 150 150 222 202 302 5) #(__struct_browser.web_v18_paint/tilecmdv18 3 90 290 110 310 333 203 303 15))"
+        (lambda () -> str (deps-dump (p/v18-tile-collect-deps (list a b c) 100 100 300 300))))
+      (w/check "deps.none" "nil"
+        (lambda () -> str (deps-dump (p/v18-tile-collect-deps (list a e) 100 100 300 300))))
+      (w/check "deps.edge" "(#(__struct_browser.web_v18_paint/tilecmdv18 2 120 120 150 150 222 202 302 5))"
+        (lambda () -> str (deps-dump (p/v18-tile-collect-deps (list e b) 100 100 300 300))))
+      (w/check "deps.xedge" "(#(__struct_browser.web_v18_paint/tilecmdv18 2 120 120 150 150 222 202 302 5))"
+        (lambda () -> str (deps-dump (p/v18-tile-collect-deps (list x b) 100 100 300 300))))))))
+
+;; Sampled near misses and the two slot dumps.
+(def- hits () -> i64 (!io !try)
+  (w/total (list
+    (w/check "hit.true" "yes" (lambda () -> str (yesno (p/v18-tile-hit? (grid-stored) 1 111 32 1 24 (list (c-first) (c-second))))))
+    (w/check "hit.miss-gen" "no" (lambda () -> str (yesno (p/v18-tile-hit? (grid-stored) 1 112 32 1 24 (list (c-first) (c-second))))))
+    (w/check "hit.miss-dpr" "no" (lambda () -> str (yesno (p/v18-tile-hit? (grid-stored) 1 111 33 1 24 (list (c-first) (c-second))))))
+    (w/check "hit.miss-dark" "no" (lambda () -> str (yesno (p/v18-tile-hit? (grid-stored) 1 111 32 0 24 (list (c-first) (c-second))))))
+    (w/check "hit.miss-reach" "no" (lambda () -> str (yesno (p/v18-tile-hit? (grid-stored) 1 111 32 1 25 (list (c-first) (c-second))))))
+    (w/check "hit.miss-order" "no" (lambda () -> str (yesno (p/v18-tile-hit? (grid-stored) 1 111 32 1 24 (list (c-second) (c-first))))))
+    (w/check "hit.miss-extra" "no" (lambda () -> str (yesno (p/v18-tile-hit? (grid-stored) 1 111 32 1 24 (list (c-first) (c-second) (c-extra))))))
+    (w/check "hit.reach96" "yes"
+      (lambda () -> str (yesno (p/v18-tile-hit? (p/v18-tile-store (grid-512) 1 111 32 1 96 (list (c-first) (c-second))) 1 111 32 1 96 (list (c-first) (c-second))))))
+    (w/check "slot.stored" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 t 111 32 1 24 (#(__struct_browser.web_v18_paint/tilecmdv18 7 11 22 33 44 436207616 55 66 77) #(__struct_browser.web_v18_paint/tilecmdv18 9 99 88 77 66 305419896 44 22 11))) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))" (lambda () -> str (grid-dump (grid-stored))))
+    (w/check "slot.empty" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))" (lambda () -> str (grid-dump (grid-512)))))))
+
+;; Store refusals: each one breaks exactly one guard, the rest valid.
+(def- stores () -> i64 (!io !try)
+  (w/total (list
+    (w/check "store.refuse-tid-neg" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))"
+      (lambda () -> str (grid-dump (p/v18-tile-store (grid-512) -1 111 32 1 24 (list (c-first) (c-second))))))
+    (w/check "store.refuse-tid-over" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))"
+      (lambda () -> str (grid-dump (p/v18-tile-store (grid-512) 4 111 32 1 24 (list (c-first) (c-second))))))
+    (w/check "store.refuse-reach-over" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))"
+      (lambda () -> str (grid-dump (p/v18-tile-store (grid-512) 1 111 32 1 97 (list (c-first) (c-second))))))
+    (w/check "store.refuse-dpr-over" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))"
+      (lambda () -> str (grid-dump (p/v18-tile-store (grid-512) 1 111 65 1 24 (list (c-first) (c-second))))))
+    (w/check "store.refuse-dpr-under" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))"
+      (lambda () -> str (grid-dump (p/v18-tile-store (grid-512) 1 111 7 1 24 (list (c-first) (c-second))))))
+    (w/check "store.dpr8" "#(__struct_browser.web_v18_paint/tilegridv18 2 2 512 512 #(#(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 t 111 8 1 24 (#(__struct_browser.web_v18_paint/tilecmdv18 7 11 22 33 44 436207616 55 66 77) #(__struct_browser.web_v18_paint/tilecmdv18 9 99 88 77 66 305419896 44 22 11))) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil) #(__struct_browser.web_v18_paint/tileslotv18 nil -1 0 0 0 nil)))"
+      (lambda () -> str (grid-dump (p/v18-tile-store (grid-512) 1 111 8 1 24 (list (c-first) (c-second)))))))))
+
+;; Opaque span fills: exact rows, clamped ends, and one-rule refusals.
+(def- fills () -> i64 (!io !try)
+  (w/total (list
+    (w/check "fill.exact" "32:000000000b1621ff0b1621ff0000000000000000000000000000000000000000:4052773049"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 32 0) 4 2 0 1 3 11 22 33 255))))
+    (w/check "fill.row1" "32:00000000000000000000000000000000c8966432c8966432c8966432c8966432:2318102277"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 32 0) 4 2 1 0 4 200 150 100 50))))
+    (w/check "fill.clamp" "32:0708090a0708090a0708090a0708090a00000000000000000000000000000000:1258395877"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 32 0) 4 2 0 -5 100 7 8 9 10))))
+    (w/check "fill.refuse-bw0" "32:0000000000000000000000000000000000000000000000000000000000000000:187360325"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 32 0) 0 2 0 0 2 1 2 3 4))))
+    (w/check "fill.refuse-bwover" "20488:1690939749"
+      (lambda () -> str (u8-len-fnv (p/v18-fill-span-rgba! (u8-vec-make 20488 0) 2561 2 0 0 2 1 2 3 4))))
+    (w/check "fill.refuse-bh0" "32:0000000000000000000000000000000000000000000000000000000000000000:187360325"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 32 0) 4 0 0 0 2 1 2 3 4))))
+    (w/check "fill.refuse-bhover" "25616:352676101"
+      (lambda () -> str (u8-len-fnv (p/v18-fill-span-rgba! (u8-vec-make 25616 0) 4 1601 0 0 2 1 2 3 4))))
+    (w/check "fill.refuse-yneg" "32:0000000000000000000000000000000000000000000000000000000000000000:187360325"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 32 0) 4 2 -1 0 2 1 2 3 4))))
+    (w/check "fill.refuse-yover" "32:0000000000000000000000000000000000000000000000000000000000000000:187360325"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 32 0) 4 2 2 0 2 1 2 3 4))))
+    (w/check "fill.refuse-empty" "32:0000000000000000000000000000000000000000000000000000000000000000:187360325"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 32 0) 4 2 0 2 2 1 2 3 4))))
+    (w/check "fill.refuse-short" "8:0000000000000000:2615243109"
+      (lambda () -> str (u8-dump (p/v18-fill-span-rgba! (u8-vec-make 8 0) 4 2 0 0 2 1 2 3 4)))))))
+
+;; Straight-alpha blends: mid, short-circuits, clamps, and refusals.
+(def- blends () -> i64 (!io !try)
+  (w/total (list
+    (w/check "blend.mid" "32:000102030405060708090a0b0c0d0e0f0d1318ff0f141aff11161cff13181eff:564194782"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 4 2 1 0 4 10 20 30 128))))
+    (w/check "blend.a0" "32:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f:152284517"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 4 2 0 0 2 10 20 30 0))))
+    (w/check "blend.a255" "32:0a141eff0a141eff08090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f:1887529285"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 4 2 0 0 2 10 20 30 255))))
+    (w/check "blend.a254" "8:fe141efffe141eff:1604520653"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (u8-vec-make 8 0) 2 1 0 0 2 255 20 30 254))))
+    (w/check "blend.clamp-a" "32:c86432ffc86432ffc86432ff0c0d0e0f101112131415161718191a1b1c1d1e1f:2889424678"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 4 2 0 0 3 200 100 50 300))))
+    (w/check "blend.cold" "32:000102030405060708090a0b0c0d0e0f10111213821519ff18191a1b1c1d1e1f:3551922456"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 4 2 1 1 2 300 20 30 100))))
+    (w/check "blend.boundary" "32:000102030405060708090a0b0c0d0e0f10111213ad1516ff18191a1b1c1d1e1f:2794532192"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (u8-vec-set (range-buf 32) 20 173) 4 2 1 1 2 300 20 30 1))))
+    (w/check "blend.refuse-bw0" "32:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f:152284517"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 0 2 0 0 2 10 20 30 128))))
+    (w/check "blend.refuse-bwover" "20488:1690939749"
+      (lambda () -> str (u8-len-fnv (p/v18-blend-span-rgba! (u8-vec-make 20488 0) 2561 2 0 0 2 10 20 30 128))))
+    (w/check "blend.refuse-yneg" "32:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f:152284517"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 4 2 -1 0 2 10 20 30 128))))
+    (w/check "blend.refuse-yover" "32:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f:152284517"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 4 2 2 0 2 10 20 30 128))))
+    (w/check "blend.refuse-empty" "32:000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f:152284517"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (range-buf 32) 4 2 0 2 2 10 20 30 128))))
+    (w/check "blend.refuse-short" "8:0000000000000000:2615243109"
+      (lambda () -> str (u8-dump (p/v18-blend-span-rgba! (u8-vec-make 8 0) 4 2 0 0 2 10 20 30 128)))))))
+
+;; Rounded-rect normalization and its exact point test.
+(def- norms () -> i64 (!io !try)
+  (w/total (list
+    (w/check "norm.small" "0,0,100,80,10,20,30,40"
+      (lambda () -> str (let ((r (p/v18-norm-radii-p 0 0 100 80 10 20 30 40))) (cat (str (p/paintrrectv18-x r)) "," (str (p/paintrrectv18-y r)) "," (str (p/paintrrectv18-w r)) "," (str (p/paintrrectv18-h r)) "," (str (p/paintrrectv18-tl r)) "," (str (p/paintrrectv18-tr r)) "," (str (p/paintrrectv18-br r)) "," (str (p/paintrrectv18-bl r))))))
+    (w/check "norm.over" "5,6,100,80,40,40,40,40"
+      (lambda () -> str (let ((r (p/v18-norm-radii-p 5 6 100 80 60 60 60 60))) (cat (str (p/paintrrectv18-x r)) "," (str (p/paintrrectv18-y r)) "," (str (p/paintrrectv18-w r)) "," (str (p/paintrrectv18-h r)) "," (str (p/paintrrectv18-tl r)) "," (str (p/paintrrectv18-tr r)) "," (str (p/paintrrectv18-br r)) "," (str (p/paintrrectv18-bl r))))))
+    (w/check "norm.zerow" "1,2,0,80,0,0,0,0"
+      (lambda () -> str (let ((r (p/v18-norm-radii-p 1 2 0 80 10 10 10 10))) (cat (str (p/paintrrectv18-x r)) "," (str (p/paintrrectv18-y r)) "," (str (p/paintrrectv18-w r)) "," (str (p/paintrrectv18-h r)) "," (str (p/paintrrectv18-tl r)) "," (str (p/paintrrectv18-tr r)) "," (str (p/paintrrectv18-br r)) "," (str (p/paintrrectv18-bl r))))))
+    (w/check "norm.neg" "-5,-7,200,150,25,35,45,55"
+      (lambda () -> str (let ((r (p/v18-norm-radii-p -5 -7 200 150 25 35 45 55))) (cat (str (p/paintrrectv18-x r)) "," (str (p/paintrrectv18-y r)) "," (str (p/paintrrectv18-w r)) "," (str (p/paintrrectv18-h r)) "," (str (p/paintrrectv18-tl r)) "," (str (p/paintrrectv18-tr r)) "," (str (p/paintrrectv18-br r)) "," (str (p/paintrrectv18-bl r))))))
+    (w/check "pin.center" "3276800,2621440:yes"
+      (lambda () -> str (cat "3276800,2621440:" (yesno (p/v18-point-in-rrect-p-q16? (p/v18-norm-radii-p 0 0 100 80 10 20 30 40) 3276800 2621440)))))
+    (w/check "pin.out" "13107200,2621440:no"
+      (lambda () -> str (cat "13107200,2621440:" (yesno (p/v18-point-in-rrect-p-q16? (p/v18-norm-radii-p 0 0 100 80 10 20 30 40) 13107200 2621440)))))
+    (w/check "pin.corner-out" "131072,131072:no"
+      (lambda () -> str (cat "131072,131072:" (yesno (p/v18-point-in-rrect-p-q16? (p/v18-norm-radii-p 0 0 100 80 10 20 30 40) 131072 131072)))))
+    (w/check "pin.corner-tr-out" "6422528,131072:no"
+      (lambda () -> str (cat "6422528,131072:" (yesno (p/v18-point-in-rrect-p-q16? (p/v18-norm-radii-p 0 0 100 80 10 20 30 40) 6422528 131072)))))
+    (w/check "pin.corner-br-out" "6422528,5111808:no"
+      (lambda () -> str (cat "6422528,5111808:" (yesno (p/v18-point-in-rrect-p-q16? (p/v18-norm-radii-p 0 0 100 80 10 20 30 40) 6422528 5111808)))))
+    (w/check "pin.corner-bl-out" "131072,5111808:no"
+      (lambda () -> str (cat "131072,5111808:" (yesno (p/v18-point-in-rrect-p-q16? (p/v18-norm-radii-p 0 0 100 80 10 20 30 40) 131072 5111808)))))
+    (w/check "pin.corner-in" "589824,589824:yes"
+      (lambda () -> str (cat "589824,589824:" (yesno (p/v18-point-in-rrect-p-q16? (p/v18-norm-radii-p 0 0 100 80 10 20 30 40) 589824 589824)))))
+    (w/check "pin.edge" "6553600,2621440:no"
+      (lambda () -> str (cat "6553600,2621440:" (yesno (p/v18-point-in-rrect-p-q16? (p/v18-norm-radii-p 0 0 100 80 10 20 30 40) 6553600 2621440))))))))
+
+;; Scroll-shift plans and overlap-safe row shifts.
+(def- scrolls () -> i64 (!io !try)
+  (w/total (list
+    (w/check "scroll.down" "yes,10,0,90,90,100"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan t nil nil 0 0 10 16 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "scroll.up" "yes,0,20,80,0,20"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan t nil nil 0 30 10 16 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "scroll.noenv" "no,0,0,0,0,100"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan nil nil nil 0 0 10 16 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "scroll.overlay" "no,0,0,0,0,100"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan t t nil 0 0 10 16 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "scroll.reach" "no,0,0,0,0,100"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan t nil nil 5 0 10 16 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "scroll.dpr24" "no,0,0,0,0,100"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan t nil nil 0 0 1 24 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "scroll.bgfixed" "no,0,0,0,0,100"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan t nil t 0 0 10 16 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "scroll.dpr65" "no,0,0,0,0,100"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan t nil nil 0 0 16 65 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "scroll.ady-over" "no,0,0,0,0,100"
+      (lambda () -> str (let ((q (p/v18-scroll-shift-plan t nil nil 0 0 100 16 100))) (cat (yesno (p/scrollplanv18-reuse q)) "," (str (p/scrollplanv18-src-y0 q)) "," (str (p/scrollplanv18-dst-y0 q)) "," (str (p/scrollplanv18-copy-h q)) "," (str (p/scrollplanv18-dirty-y0 q)) "," (str (p/scrollplanv18-dirty-y1 q))))))
+    (w/check "shift.basic" "32:030a11181f262d343b424950575e656c030a11181f262d343b424950575e656c:77011141"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 8 0 2 2))))
+    (w/check "shift.noop-equal" "32:030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc:417890693"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 8 1 1 2))))
+    (w/check "shift.refuse-over" "32:030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc:417890693"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 8 0 2 4))))
+    (w/check "shift.refuse-stride" "32:030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc:417890693"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 0 0 2 2))))
+    (w/check "shift.up" "32:030a11181f262d34737a81888f969da4737a81888f969da4abb2b9c0c7ced5dc:1799604997"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 8 2 1 1))))
+    (w/check "shift.overlap" "32:030a11181f262d34030a11181f262d343b424950575e656cabb2b9c0c7ced5dc:2769314789"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 8 0 1 2))))
+    (w/check "shift.refuse-syneg" "32:030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc:417890693"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 8 -1 0 2))))
+    (w/check "shift.refuse-dyneg" "32:030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc:417890693"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 8 0 -1 2))))
+    (w/check "shift.refuse-srcend" "32:030a11181f262d343b424950575e656c737a81888f969da4abb2b9c0c7ced5dc:417890693"
+      (lambda () -> str (u8-dump (p/v18-shift-rows-down! (range-pattern) 8 3 0 2)))))))
+
+;; Pattern bytes (i*7+3) mod 256 in order.
+(def- pat-go! ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (pat-go! (u8-vec-set v i (fxmod (fx+ (fx* i 7) 3) 256)) (fx+ i 1) n)))
+
+;; 32-byte pattern buffer.
+(def- range-pattern () -> !u8-vec (pat-go! (u8-vec-make 32 0) 0 32))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (w/total (list (consts-reach) (counts-grids) (rows-rects) (deps) (hits) (stores) (fills) (blends) (norms) (scrolls)))))
