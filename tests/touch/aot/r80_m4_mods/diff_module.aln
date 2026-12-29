@@ -216,6 +216,18 @@
           (funcall pick (fe/MEAnd nil)) (funcall pick (fe/MEOr nil)) (funcall pick (fe/MENot (fe/MEOr nil)))
           (funcall pick (funcall b "=" x (fe/MEBool nil))) (funcall pick (fe/MENot x))
           (fe/MEAnd (list x eq1)) (fe/MEOr (list x eq1)) (fe/MENot lt9) (fe/MENot x)
+          ;; Literal bindings: read, bound again by let and match, and as and/or operands and shift counts.
+          (fe/MELet (list (fe/make-mirbind "w" (funcall i 0)) (fe/make-mirbind "k" (funcall i 5)))
+            (fe/MEIf (fe/MEAnd (list (funcall b ">=" (fe/MEVar "w") (funcall i 0)) gt0 lt9))
+              (funcall b "bit-or" (funcall b "bit-or" (fe/MEVar "w") (funcall b "shl" (fe/MEVar "w") (funcall i 2)))
+                         (funcall b "shl" x (fe/MEVar "k")))
+              (funcall b "bit-or" (fe/MEVar "w") x)))
+          (fe/MELet (list (fe/make-mirbind "w" (funcall i 7)))
+            (fe/MEPrim "vec" (list (fe/MEVar "w") (fe/MELet (list (fe/make-mirbind "w" inc)) (funcall b "*" (fe/MEVar "w") (fe/MEVar "w")))
+                                   (fe/MEMatch (fe/MEMkStruct 2 0 (list x)) (list (fe/make-mirmatcharm "c" 2 0 (list "w") (fe/MEVar "w"))))
+                                   (fe/MEVar "w"))))
+          (fe/MEOr (list (fe/MENil) (fe/MEAnd (list (funcall i 1) eq1)) (fe/MEBool nil) (fe/MEAnd (list (fe/MEBool t) x))))
+          (funcall pick (fe/MEOr (list eq1 (fe/MEBool t) (fe/METrap (p/AM-ERR-INVALID)))))
           ;; A proof made on one path must not remove a check on another, or outlive its home.
           (fe/MEProgn (list (fe/MEIf (funcall b "=" x (fe/MEBool nil)) (funcall i 0) inc) (funcall b "+" x (funcall i 2))))
           (fe/MEProgn (list (fe/MEOr (list (fe/MEBool t) lt9)) (funcall b "-" x (funcall i 2))))

@@ -16,6 +16,67 @@
   ;; Pure optimizer & encoder unit invariants
   ;; ---------------------------------------------------------------------------
 
+  ;; Report a fold that differs from the expected expression.
+  (def- check-fold ((label str) (e fe/MirExpr) (want fe/MirExpr)) -> i64 (!io)
+    (if (equal (ao/fold-expr e) want) 0
+      (progn (print (cat "[FAIL] opt fold-expr " label ": " (str (ao/fold-expr e)))) 1)))
+
+  ;; Literal bindings reach their uses, unless a name is bound again, and and/or lose the operands
+  ;; that literals decide. Folds that would drop a tag check, a trap or a metered call stay out.
+  (def- check-literal-folds () -> i64 (!io)
+    (let* ((i (lambda ((n i64)) -> fe/MirExpr (fe/MEInt n))) (v (lambda ((n str)) -> fe/MirExpr (fe/MEVar n)))
+           (b (lambda ((o str) (l fe/MirExpr) (r fe/MirExpr)) -> fe/MirExpr (fe/MEBinOp o l r)))
+           (bind1 (lambda ((n str) (e fe/MirExpr) (body fe/MirExpr)) -> fe/MirExpr (fe/MELet (list (fe/make-mirbind n e)) body)))
+           (x (funcall v "x")) (w (funcall v "w")) (car-x (fe/MEPrim "car" (list x))) (sh (funcall b "shl" x (funcall i 5)))
+           (lt (funcall b "<" x (funcall i 9))) (self (fe/MECall "self" 3 (list x) t t))
+           (arm (lambda ((body fe/MirExpr)) -> fe/MirExpr (fe/MEMatch x (list (fe/make-mirmatcharm "c" 2 0 (list "w") body))))))
+      (sum-fails
+        (list
+          ;; The packed layout flags of the frontend: both range checks and both constant fields go away.
+          (check-fold "packed flags"
+            (funcall bind1 "w" (funcall i 0)
+              (fe/MEIf (fe/MEAnd (list (funcall b ">=" w (funcall i 0)) (funcall b "<=" w (funcall i 2)) lt))
+                (funcall b "bit-or" (funcall b "bit-or" w (funcall b "shl" w (funcall i 2))) sh) (funcall i -1)))
+            (fe/MEIf lt sh (funcall i -1)))
+          (check-fold "rebinding" (funcall bind1 "w" (funcall i 7) (fe/MEProgn (list w (funcall bind1 "w" car-x w) w)))
+            (fe/MEProgn (list (funcall i 7) (funcall bind1 "w" car-x w) (funcall i 7))))
+          (check-fold "match binding" (funcall bind1 "w" (funcall i 7) (fe/MEProgn (list (funcall arm w) w)))
+            (fe/MEProgn (list (funcall arm w) (funcall i 7))))
+          (check-fold "wide literal" (funcall bind1 "w" (funcall i 8192) w) (funcall bind1 "w" (funcall i 8192) w))
+          (check-fold "and" (fe/MEAnd (list (funcall i 1) lt (fe/MENil) car-x)) (fe/MEAnd (list lt (fe/MENil))))
+          (check-fold "or" (fe/MEOr (list (fe/MENil) lt (fe/MEBool nil) (funcall i 3) car-x)) (fe/MEOr (list lt (funcall i 3))))
+          (check-fold "last operand" (fe/MEAnd (list (fe/MEBool t) x)) x)
+          (check-fold "self-tail operand" (fe/MEAnd (list (fe/MEBool t) self)) (fe/MEAnd (list self)))
+          (check-fold "bit-or tag check" (funcall b "bit-or" (funcall i 0) x) (funcall b "bit-or" (funcall i 0) x))
+          (check-fold "shl" (funcall b "shl" (funcall i -3) (funcall i 28)) (funcall i -805306368))
+          (check-fold "widest shl" (funcall b "shl" (funcall i -1073741823) (funcall i 28)) (funcall i -288230375883276288))
+          (check-fold "shl overflow" (funcall b "shl" (funcall i 536870912) (funcall i 29))
+            (funcall b "shl" (funcall i 536870912) (funcall i 29)))
+          (check-fold "metered =" (funcall bind1 "w" (funcall i 2) (funcall b "=" w (funcall i 2)))
+            (funcall b "=" (funcall i 2) (funcall i 2)))))))
+
+  ;; True iff a module that calls one leaf with this body selects it for inlining.
+  (def- inlined-leaf? ((body fe/MirExpr)) -> bool
+    (has (ao/collect-inline-leaves (list (i59-view-fn (fe/MECall "leaf" 3 nil nil nil)) (helper-fn "leaf" 3 0 body)) '(2)) 3))
+
+  ;; Verify the expression walks at their edges: a call below a self-tail argument, depth on either
+  ;; side of a node, the 32-unit leaf budget with its charge per binding, and both AmVal halves.
+  (def- check-walks () -> i64 (!io)
+    (let* ((one (fe/MEInt 1)) (add (lambda ((l fe/MirExpr) (r fe/MirExpr)) -> fe/MirExpr (fe/MEBinOp "+" l r)))
+           (deep (funcall add one (funcall add one (funcall add one one))))
+           (call (fe/MECall "other" 4 nil nil nil)) (self (lambda ((a fe/MirExpr)) -> fe/MirExpr (fe/MECall "self" 3 (list a) t t)))
+           (letw (lambda ((n i64)) -> fe/MirExpr (fe/MELet (list (fe/make-mirbind "w" one)) (fe/MEProgn (int-args n 0 nil))))))
+      (if (and (ao/expr-has-call? (funcall self (funcall add one call))) (not (ao/expr-has-call? (funcall self deep)))
+               (ao/expr-has-call? (fe/MEProgn (list (funcall self one) one)))
+               (= (ao/expr-max-depth (fe/MEProgn (list deep one))) 4) (= (ao/expr-max-depth (fe/MEProgn (list (funcall add one one) deep))) 4)
+               (inlined-leaf? (fe/MEProgn (int-args 31 0 nil))) (not (inlined-leaf? (fe/MEProgn (int-args 32 0 nil))))
+               (inlined-leaf? (funcall letw 28)) (not (inlined-leaf? (funcall letw 29)))
+               (equal (ao/encode-kvec-bytes (list (fe/MEInt -288230376151711744) (fe/MEInt 1610612737) (fe/MEInt -1) (fe/MENil) (fe/MEBool t)))
+                      (cat (u32-le 0) (u32-le 3758096384) (u32-le 8) (u32-le 3) (u32-le 4294967288) (u32-le 4294967295)
+                           (u32-le 1) (u32-le 0) (u32-le 17) (u32-le 0))))
+        0
+        (progn (print "[FAIL] opt expression walks: calls, depth, leaf budget or constant vector bytes") 1))))
+
   ;; Verify fold-expr never folds overflowing 59-bit *, folds safe *, and
   ;; expr-has-call? catches non-tail self-tail markers.
   (def check-opt-invariants () -> i64 (!io)
@@ -37,7 +98,7 @@
                              (fe/MEBinOp "*" (fe/MEInt 1073741823) (fe/MEInt 1073741823))))
                  (list (enc/ins-smulh 9 1 0) (enc/ins-mul 0 9 0))
                  256)))
-      (+ f1 (+ f2 f3))))
+      (sum-fails (list (check-literal-folds) (check-walks) f1 f2 f3))))
 
   ;; Verify optimal MOVZ/MOVN instruction counts for boundary fixnum encodings.
   (def check-enc-optimal () -> i64 (!io)
