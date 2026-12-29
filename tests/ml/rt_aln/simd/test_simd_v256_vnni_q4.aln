@@ -1,0 +1,654 @@
+;;; Pure-Alien x86-64 Linux driver. It calls the freestanding objects via FFI, not a C shim.
+;;; ALIEN_V256_VNNI_Q4_BENCH=1 enables unpinned 1T and 8T timings. ALIEN_V256_VNNI_Q4_FAULTS=1 runs mutation tests.
+;;; ALIEN_V256_VNNI_Q4_TEST_SO selects one prebuilt library (also used by the mutation and Memcheck runs).
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+(extern-c c-alarm "alarm" ((sec u32)) -> u32)
+(extern-c c-prctl "prctl" ((op i32) (arg u64) (a u64) (b u64) (c u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limit c-ptr)) -> i32)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+
+;; Stop on the first mismatch, using a marker the mutation harness can distinguish from a crash.
+(def- check ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "[CHECK-FAIL] v256-vnni-q4: " label))))
+
+;; Iterate over a half-open integer range.
+(def- (each-i !e) ((i i64) (hi i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i hi) 0 (progn (funcall f i) (each-i (fx+ i 1) hi f))))
+
+;; Iterate over small lists of formats and fixtures.
+(def- (each a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> i64 !e
+  (if (null xs) 0 (progn (funcall f (car xs)) (each (cdr xs) f))))
+
+;; A writable region within one mapping, bounded on both ends by PROT_NONE pages.
+(struct Guard (base i64) (bytes i64) (ptr i64) (lo i64) (hi i64))
+
+;; Place exactly n initialized bytes at either guard edge. Round the middle up, not the live length.
+(def- guard ((n i64) (low bool)) -> Guard !ffi
+  (let* ((page (c-sysconf 30)) (_ (check (and (fx> page 0) (fx> n 0)) "page/fixture size"))
+         (mid (fx* page (fx/ (fx+ n (fx- page 1)) page))) (bytes (fx+ mid (fx* page 2)))
+         (base (c-mmap 0 bytes 0 34 -1 0)))
+    (check (not (= base 18446744073709551615)) "mmap (MAP_FAILED)")
+    (let* ((lo (fx+ base page)) (hi (fx+ lo mid)) (p (if low lo (fx- hi n))))
+      (check (= (c-mprotect lo mid 3) 0) "mprotect middle RW")
+      (ffi-memset p 0 n)
+      (make-guard base bytes p lo hi))))
+
+;; Release the entire mapping, including both guards.
+(def- unguard ((g Guard)) -> i64 !ffi
+  (check (= (c-munmap (guard-base g) (guard-bytes g)) 0) "munmap"))
+
+;; In-memory f32 bit patterns never pass through floating-point code during setup.
+(def- raw! ((p i64) (i i64) (bits i64)) -> i64 !ffi
+  (let ((o (fx* i 4)))
+    (ffi-write-u16 p o (fxand bits 65535))
+    (ffi-write-u16 p (fx+ o 2) (fxshr bits 16))
+    0))
+
+;; Observe f32 bits before decoding special results.
+(def- bits@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+;; True for either sign or payload of a binary32 NaN.
+(def- nan-bits? ((b i64)) -> bool (fx> (fxand b 2147483647) 2139095040))
+
+;; Use a quiet NaN sentinel, which is not the chosen NaN result fixture.
+(def- canary () -> i64 2143363327)
+
+;; Absolute value of a term used by the GEMV error bound.
+(def- abs64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; The loaded ABI, initialized before the address is shared with any worker.
+(struct Api (h i64) (g4 i64) (g8 i64) (v4 i64) (v8 i64) (overlap i64) (wide bool))
+
+;; Load a required symbol, never fall back to a different implementation.
+(def- sym! ((h i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym h name))) (check (not (= f 0)) (cat "missing " name)) f))
+
+;; Linux's exact feature tokens reflect usable AVX state, independent of the library under test.
+(def- cpu-avx2? ((lines (list str))) -> bool
+  (cond
+    ((null lines) nil)
+    ((s/starts-with (car lines) "flags")
+     (let ((flags (s/split-ws (car lines))))
+       (and (member "avx2" flags) (member "fma" flags) (member "f16c" flags))))
+    (t (cpu-avx2? (cdr lines)))))
+
+;; Require the initial zero state and the exact result of explicit initialization.
+(def- load-api ((path str) (native bool) (off bool)) -> Api !ffi
+  (let* ((h (c-dlopen path 2)) (_ (check (not (= h 0)) (cat "dlopen " path)))
+         (init (sym! h "v256_vnni_q4_init")) (has (sym! h "v256_vnni_q4_has_avx2")) (old (sym! h "v256_vnni_active"))
+         (need (if (and native (not off)) 1 0)))
+    (check (= (call-c-fn (c-fn () -> i64) has) 0) "dispatch before init")
+    (check (= (call-c-fn (c-fn (i64) -> i64) init (if off 1 0)) 0) "init status")
+    (check (and (= (call-c-fn (c-fn () -> i64) has) need) (= (call-c-fn (c-fn () -> i64) old) need)) "strict AVX2 dispatch")
+    (check (= (call-c-fn (c-fn () -> i64) (sym! h "v256_vnni_ws_bytes")) 32) "workspace ABI")
+    (make-api h (sym! h "v256_q4_0_gemm_q8a") (sym! h "v256_q8_0_gemm_q8a")
+      (sym! h "v256_q4_0_gemv_f32") (sym! h "v256_q8_0_gemv_f32") (sym! h "v256_vnni_q4_check_overlap") (= need 1))))
+
+;; Close each loaded image before removing its file.
+(def- close-api! ((a Api)) -> i64 !ffi (check (= (c-dlclose (api-h a)) 0) "dlclose"))
+
+;; Dimensions and full declared byte ranges for either ABI.
+(struct Job (is-vector bool) (q4 bool) (wide i64) (m i64) (n i64) (k i64) (ld i64)
+  (a i64) (al i64) (w i64) (wl i64) (c i64) (cl i64) (ws i64))
+
+;; GEMV jobs have a single, unquantized input vector.
+(def- job-vec ((j Job)) -> bool (job-is-vector j))
+
+;; Pass the raw numeric fields to the ABI, including synthetic high addresses for refused calls.
+(def- call-abi ((api Api) (vec bool) (q4 bool) (m i64) (n i64) (k i64) (ld i64)
+                (a int) (al int) (w int) (wl int) (c int) (cl int) (ws int) (sl int) (wide i64)) -> i64 !ffi
+  (if vec
+    (call-c-fn (c-fn (i64 i64 c-ptr i64 i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64)
+      (if q4 (api-v4 api) (api-v8 api)) n k w wl wide a al c cl ws sl)
+    (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64) -> i64)
+      (if q4 (api-g4 api) (api-g8 api)) m n k a al w wl wide c cl ld ws sl)))
+
+;; Run a prepared job with the exact size of its workspace.
+(def- run-job ((a Api) (j Job)) -> i64 !ffi
+  (call-abi a (job-vec j) (job-q4 j) (job-m j) (job-n j) (job-k j) (job-ld j)
+    (job-a j) (job-al j) (job-w j) (job-wl j) (job-c j) (job-cl j) (job-ws j) 32 (job-wide j)))
+
+;; Format stride, with one packed block even for a nonempty tail.
+(def- count-blocks ((k i64)) -> i64 (fx/ (fx+ k 31) 32))
+(def- bb ((q4 bool) (wide i64)) -> i64 (fx+ (if q4 18 34) (fx* wide 2)))
+
+;; Independent format decoder. Use unsigned division and modulo for the packed nibbles.
+(def- weight ((p i64) (q4 bool) (wide i64) (i i64)) -> i64 !ffi
+  (let ((o (fx+ 2 (fx* wide 2))))
+    (if q4
+      (let ((b (ffi-read-u8 p (fx+ o (fxmod i 16))))) (fx- (if (fx< i 16) (fxmod b 16) (fx/ b 16)) 8))
+      (let ((b (ffi-read-u8 p (fx+ o i)))) (if (fx< b 128) b (fx- b 256))))))
+
+;; Decode the scale of a single block for the independent oracle.
+(def- scale ((p i64) (wide i64)) -> f64 !ffi
+  (if (= wide 1) (ffi-read-f32 p 0) (f16-bits->f32 (ffi-read-u16 p 0))))
+
+;; Sum one block from the format definition. The magnitude variant sums the absolute products.
+(def- ref-dot ((a i64) (w i64) (vec bool) (q4 bool) (aw i64) (ww i64) (mag bool) (i i64) (end i64) (sum f64)) -> f64 !ffi
+  (if (fx>= i end) sum
+    (let ((p (f64* (if vec (ffi-read-f32 a (fx* i 4)) (f64 (weight a nil aw i))) (f64 (weight w q4 ww i)))))
+      (ref-dot a w vec q4 aw ww mag (fx+ i 1) end (f64+ sum (if mag (abs64 p) p))))))
+
+;; Accumulate one output from ordered reference blocks, not from any other library.
+(def- reference ((a i64) (w i64) (vec bool) (q4 bool) (aw i64) (ww i64) (mag bool) (left i64) (sum f64)) -> f64 !ffi
+  (if (fx<= left 0) sum
+    (let ((d (ref-dot a w vec q4 aw ww mag 0 (if (fx< left 32) left 32) 0.0)))
+      (reference (fx+ a (if vec 128 (bb nil aw))) (fx+ w (bb q4 ww)) vec q4 aw ww mag (fx- left 32)
+        (if (f64= d 0.0) sum
+          (let ((v (f64* (if vec d (f64* d (scale a aw))) (scale w ww)))) (f64+ sum (if mag (abs64 v) v))))))))
+
+;; Verify every live cell and the row gaps. An exact or exceptional fixture uses raw output bits.
+(def- compare! ((j Job) (scratch i64) (exact bool)) -> i64 (!ffi !dyn)
+  (let* ((vec (job-vec j)) (q4 (job-q4 j)) (aw (fxshr (job-wide j) 1)) (ww (fxand (job-wide j) 1))
+         (k (job-k j)) (nb (count-blocks k)) (c (job-c j)) (ld (job-ld j)) (n (job-n j)))
+    (each-i 0 (fx/ (job-cl j) 4) (lambda ((i i64)) -> i64
+      (let ((col (fxmod i ld)) (row (fx/ i ld)) (got (bits@ c i)))
+        (if (fx>= col n) (check (= got (canary)) "output stride padding")
+          (let* ((a (fx+ (job-a j) (if vec 0 (fx* row (fx* nb (bb nil aw))))))
+                 (w (fx+ (job-w j) (fx* col (fx* nb (bb q4 ww)))))
+                 (want (reference a w vec q4 aw ww nil k 0.0)))
+            (ffi-write-f32 scratch 0 want)
+            (let* ((rounded (bits@ scratch 0))
+                   (ok (cond
+                         ((nan-bits? rounded) (and (nan-bits? got) (not (= got (canary)))))
+                         ((or (not vec) exact (fx>= (fxand rounded 2147483647) 2139095040)) (= got rounded))
+                         ((= got rounded) t)
+                         (t (let* ((err (abs64 (f64- want (ffi-read-f32 c (fx* i 4)))))
+                                   (tol (f64+ 7.006492321624085e-46
+                                          (f64* 9.5367431640625e-7 (reference a w vec q4 aw ww t k 0.0)))))
+                              (or (f64< err tol) (f64= err tol)))))))
+              (check ok (cat (if vec "GEMV numeric" "GEMM numeric") " cell " (str i) " m/n/k/width "
+                            (str (list (job-m j) n k (job-wide j))) " bits " (str got) "/" (str rounded)))))))))))
+
+;; Fill byte-distinct blocks with alternating signed scales, including nontrivial binary16 fractions.
+(def- fill-blocks! ((p i64) (q4 bool) (wide i64) (nb i64) (seed i64)) -> i64 (!ffi !dyn)
+  (let ((b (bb q4 wide)))
+    (each-i 0 nb (lambda ((i i64)) -> i64
+      (let ((a (fx+ p (fx* i b))) (v (fx+ i seed)))
+        (if (= wide 1)
+          (ffi-write-f32 a 0 (f64/ (f64 (fx- (fxmod v 31) 15)) 7.0))
+          (ffi-write-u16 a 0 (fx+ (if (= (fxand v 1) 0) 14336 47104) (fxmod (fx* v 37) 1024))))
+        (each-i (fx+ 2 (fx* wide 2)) b (lambda ((o i64)) -> i64
+          (ffi-write-u8 a o (fxand (fxxor (fx* (fx+ 7 v) 73) (fx* o 53)) 255))
+          0)))))))
+
+;; Fill x with finite nontrivial fractions; values depend on both the block and lane.
+(def- fill-x! ((p i64) (k i64)) -> i64 (!ffi !dyn)
+  (each-i 0 k (lambda ((i i64)) -> i64
+    (ffi-write-f32 p (fx* i 4) (f64/ (f64 (fx- (fxmod (fx* i 37) 127) 63)) 19.0))
+    0)))
+
+;; Fixtures place each buffer independently against the same chosen guard edge.
+(struct Fixture (job Job) (a Guard) (w Guard) (c Guard) (ws Guard))
+
+;; Build a valid nonempty job. A one-byte lead-in exercises unaligned bases independently of guard-edge runs.
+(def- fixture-at ((vec bool) (q4 bool) (wide i64) (m i64) (n i64) (k i64) (gap i64) (low bool) (pad i64)) -> Fixture !ffi
+  (let* ((nb (count-blocks k)) (ld (fx+ n gap))
+         (al (if vec (fx* k 4) (fx* (fx* m nb) (bb nil (fxshr wide 1)))))
+         (wl (fx* (fx* n nb) (bb q4 (fxand wide 1)))) (cl (fx* (fx+ (fx* (fx- m 1) ld) n) 4))
+         (a (guard (fx+ al pad) low)) (w (guard (fx+ wl pad) low)) (c (guard (fx+ cl pad) low)) (ws (guard (fx+ 32 pad) low)))
+    (make-fixture (make-job vec q4 wide m n k ld (fx+ (guard-ptr a) pad) al (fx+ (guard-ptr w) pad) wl
+                   (fx+ (guard-ptr c) pad) cl (fx+ (guard-ptr ws) pad)) a w c ws)))
+
+;; The ordinary fixtures have no lead-in or padding at the chosen guard edge.
+(def- fixture ((vec bool) (q4 bool) (wide i64) (m i64) (n i64) (k i64) (gap i64) (low bool)) -> Fixture !ffi
+  (fixture-at vec q4 wide m n k gap low 0))
+
+;; Drop every mapping of a fixture.
+(def- release! ((f Fixture)) -> i64 !ffi
+  (unguard (fixture-a f)) (unguard (fixture-w f)) (unguard (fixture-c f)) (unguard (fixture-ws f)))
+
+;; Populate ordinary operands and poison all output cells (including row padding).
+(def- init-job! ((j Job)) -> i64 (!ffi !dyn)
+  (let ((nb (count-blocks (job-k j))))
+    (if (job-vec j) (fill-x! (job-a j) (job-k j))
+      (fill-blocks! (job-a j) nil (fxshr (job-wide j) 1) (fx* (job-m j) nb) 7))
+    (fill-blocks! (job-w j) (job-q4 j) (fxand (job-wide j) 1) (fx* (job-n j) nb) 11)
+    (each-i 0 (fx/ (job-cl j) 4) (lambda ((i i64)) -> i64 (raw! (job-c j) i (canary))))))
+
+;; Exercise both guard edges and a mix of odd row counts, short depths, full blocks and tails.
+(def- shapes! ((api Api) (scratch i64)) -> i64 (!ffi !dyn)
+  (each '(t nil) (lambda ((low bool)) -> i64
+    (each '(t nil) (lambda ((q4 bool)) -> i64
+      (each '((1 1 1) (2 7 7) (3 8 8) (5 9 17) (3 7 31) (1 8 32) (5 9 33) (3 15 63)
+              (5 16 64) (7 17 65) (3 19 97) (3 33 129) (1 3 257) (1 9 4097))
+        (lambda ((shape (list i64))) -> i64
+          (let ((m (nth 0 shape)) (n (nth 1 shape)) (k (nth 2 shape)))
+            (each-i 0 4 (lambda ((wide i64)) -> i64
+              (let* ((f (fixture nil q4 wide m n k 3 low)) (j (fixture-job f)))
+                (init-job! j) (check (= (run-job api j) 0) "shape GEMM status") (compare! j scratch t) (release! f))
+              (if (fx>= wide 2) 0
+                (let* ((f (fixture t q4 wide 1 n k 0 low)) (j (fixture-job f)))
+                  (init-job! j) (check (= (run-job api j) 0) "shape GEMV status") (compare! j scratch nil) (release! f)))))))))))))
+
+;; The ABI allows all four pointers to be odd, for each weight format and scale-width combination.
+(def- unaligned! ((api Api) (scratch i64)) -> i64 (!ffi !dyn)
+  (each '(t nil) (lambda ((q4 bool)) -> i64
+    (each-i 0 4 (lambda ((wide i64)) -> i64
+      (let* ((f (fixture-at nil q4 wide 3 9 65 1 t 1)) (j (fixture-job f)))
+        (init-job! j) (check (= (run-job api j) 0) "unaligned GEMM") (compare! j scratch t) (release! f))
+      (if (fx>= wide 2) 0
+        (let* ((f (fixture-at t q4 wide 1 9 65 0 t 1)) (j (fixture-job f)))
+          (init-job! j) (check (= (run-job api j) 0) "unaligned GEMV") (compare! j scratch nil) (release! f))))))))
+
+;; Initialize full unit-scale blocks with uniform bytes, including the physically stored tail.
+(def- uniform! ((p i64) (q4 bool) (wide i64) (nb i64) (byte i64)) -> i64 (!ffi !dyn)
+  (let ((b (bb q4 wide)))
+    (ffi-memset p byte (fx* nb b))
+    (each-i 0 nb (lambda ((i i64)) -> i64
+      (if (= wide 1) (raw! (fx+ p (fx* i b)) 0 1065353216)
+        (ffi-write-u16 p (fx* i b) 15360))
+      0))))
+
+;; Probe all eight physical depth lanes, then apply the same patterns to distinct weight rows and activation rows.
+(def- lanes! ((api Api) (scratch i64)) -> i64 (!ffi !dyn)
+  (each '(t nil) (lambda ((q4 bool)) -> i64
+    (let* ((fv (fixture t q4 1 1 9 33 0 nil)) (v (fixture-job fv))
+           (fm (fixture nil q4 3 9 9 33 1 t)) (m (fixture-job fm)) (bw (bb q4 1)))
+      (each-i 0 8 (lambda ((lane i64)) -> i64
+        (each '(2143289345 2139095040 4286578688 1 2147483648 2139095039) (lambda ((special i64)) -> i64
+          (uniform! (job-w v) q4 1 18 (if q4 153 1))
+          (ffi-memset (job-a v) 0 (job-al v))
+          (raw! (job-a v) lane special)
+          (check (= (run-job api v) 0) "special x status")
+          (compare! v scratch t)
+          (raw! (job-a v) lane 1065353216)
+          (raw! (fx+ (job-w v) (fx* lane (fx* 2 bw))) 0 special)
+          (check (= (run-job api v) 0) "special GEMV scale status")
+          (compare! v scratch t)
+          (init-job! m)
+          (uniform! (job-a m) nil 1 18 1)
+          (uniform! (job-w m) q4 1 18 (if q4 153 1))
+          (raw! (fx+ (job-w m) (fx* lane (fx* 2 bw))) 0 special)
+          (raw! (fx+ (job-a m) (fx+ (fx* lane 72) 36)) 0 special)
+          (check (= (run-job api m) 0) "special GEMM scale status")
+          (compare! m scratch t)))))
+      (release! fv) (release! fm)))))
+
+;; VPMADDUBSW cannot saturate: check both signed extrema in all combinations and a nonempty tail.
+(def- extrema! ((api Api) (scratch i64)) -> i64 (!ffi !dyn)
+  (each '(t nil) (lambda ((q4 bool)) -> i64
+    (let* ((f (fixture nil q4 0 3 9 65 0 nil)) (j (fixture-job f)))
+      (each '(128 127) (lambda ((a i64)) -> i64
+        (each (if q4 '(0 255) '(128 127)) (lambda ((w i64)) -> i64
+          (uniform! (job-a j) nil 0 9 a) (uniform! (job-w j) q4 0 27 w)
+          (check (= (run-job api j) 0) "extreme integer dot status") (compare! j scratch t)))))
+      (release! f)))))
+
+;; Test ranges above 2^63 and wraparound in each declared operand independently, without mapping them.
+(def- overlap! ((api Api)) -> i64 (!ffi !dyn)
+  (each '((0 4096 8 8192 8 4104 8 12288 32) (0 4096 8 4096 8 4104 8 12288 32)
+          (0 4096 0 4096 0 4096 8 12288 32) (-1 4096 9 8192 8 4104 8 12288 32)
+          (-1 4096 8 8192 8 8199 8 12288 32) (-1 4096 8 8192 8 12288 8 12295 32)
+          (-1 4096 8 8192 8 16384 8 4103 32) (-1 4096 8 8192 8 16384 8 8199 32)
+          (0 18446744073709551600 15 8192 0 8192 8 12288 32)
+          (-1 18446744073709551600 16 8192 0 8192 0 12288 0)
+          (-1 4096 0 18446744073709551600 17 8192 0 12288 0)
+          (-1 4096 0 8192 0 18446744073709551615 1 12288 0)
+          (-1 4096 0 8192 0 12288 0 18446744073709551600 32)
+          (-1 4096 -1 8192 0 12288 0 16384 32))
+    (lambda ((v (list int))) -> i64
+      (let ((got (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 c-ptr i64) -> i64) (api-overlap api)
+                   (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v) (nth 5 v) (nth 6 v) (nth 7 v) (nth 8 v))))
+        (check (= got (car v)) (cat "overlap " (str v)))))))
+
+;; Checks before empty returns must still see the declared tail beyond the used bytes.
+(def- rejects! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((g (guard 128 t)) (out (guard-ptr g)) (ws (fx+ out 64)))
+    (each '(t nil) (lambda ((vec bool)) -> i64
+      (each '(t nil) (lambda ((q4 bool)) -> i64
+        (raw! out 0 (canary))
+        (check (= (call-abi api vec q4 1 0 0 0 4096 0 8192 0 out 4 ws 32 0) 0) "empty valid")
+        (check (= (call-abi api vec q4 1 0 0 0 4096 0 8192 0 out 65 ws 32 0) -1) "empty declared output and workspace overlap")
+        (check (= (call-abi api vec q4 0 0 0 0 18446744073709551600 16 8192 0 out 0 ws 32 0) -1) "empty declared wrap")
+        (check (= (call-abi api vec q4 1 0 0 0 4096 0 8192 0 out 4 ws 31 0) -1) "short workspace")
+        (check (= (call-abi api vec q4 1 0 1073741825 0 4096 0 8192 0 out 0 ws 32 0) -1) "oversized dimension")
+        (check (= (call-abi api vec q4 1 0 0 0 4096 0 8192 0 out 0 ws 32 4) -1) "bad scale selector")
+        (check (= (call-abi api vec q4 1 0 0 0 0 0 8192 0 out 0 ws 32 0) -1) "null even when empty")
+        (check (= (call-abi api vec q4 1 1 1 1 4096 3 8192 1 out 4 ws 32 0) -1) "short inputs")
+        (check (= (call-abi api vec q4 1 1 0 1 4096 0 8192 0 out 3 ws 32 0) -1) "short output")
+        (check (= (bits@ out 0) (canary)) "rejected calls leave output untouched")
+        (check (= (call-abi api vec q4 1 1 0 1 (guard-hi g) 0 (guard-hi g) 0 out 4 ws 32 0) 0) "zero depth status")
+        (check (= (bits@ out 0) 0) "zero depth writes +0")))))
+    (each '(t nil) (lambda ((q4 bool)) -> i64
+      (check (= (call-abi api nil q4 1073741825 0 0 0 4096 0 8192 0 out 0 ws 32 0) -1) "too many GEMM rows")
+      (check (= (call-abi api nil q4 1 2 0 1 4096 0 8192 0 out 8 ws 32 0) -1) "ldc below n")))
+    (unguard g)))
+
+;; Disable core files in this process and all children, even for unexpected signals.
+(def- disable-cores! () -> i64 !ffi
+  (let ((g (guard 16 nil)))
+    (check (and (= (c-prctl 4 0 0 0 0) 0) (= (c-setrlimit 4 (guard-ptr g)) 0)) "PR_SET_DUMPABLE / RLIMIT_CORE")
+    (unguard g)))
+
+;; Fail on a wrong PID or a failed wait; EINTR alone is retryable.
+(def- wait! ((pid i64) (status i64)) -> i64 !ffi
+  (let ((r (c-waitpid pid status 0)))
+    (if (and (= r -1) (= (ffi-read-i32 (c-errno) 0) 4)) (wait! pid status)
+      (progn (check (= r pid) "waitpid returned the wrong child") (ffi-read-i32 status 0)))))
+
+;; A deliberate read verifies each PROT_NONE boundary; actual kernels run separately on both edges.
+(def- guard-witness! ((scratch i64)) -> i64 (!ffi !dyn)
+  (let ((g (guard 11 nil)))
+    (each (list (fx- (guard-lo g) 1) (guard-hi g)) (lambda ((p i64)) -> i64
+      (let ((pid (c-fork)))
+        (check (not (= pid -1)) "fork for guard witness")
+        (if (= pid 0)
+          (progn (c-alarm 10) (c-exit (ffi-read-u8 p 0)) 0)
+          (check (= (wait! pid scratch) 11) "guard byte must SIGSEGV")))))
+    (unguard g)))
+
+;; The exact dot is 1, but a rounded FMA lane drops -1 between +2^25 and -2^25, yielding 2 before scaling.
+(def- overflow-edge! ((j Job)) -> i64 !ffi
+  (let ((x (job-a j)))
+    (raw! x 0 1275068416) (raw! x 1 1073741824) (raw! x 8 3212836864) (raw! x 16 3422552064)
+    (raw! (job-w j) 0 2139095039)))
+
+;; Check the overflow-edge result with exceptions masked, so removing recovery fails the numerical oracle.
+(def- overflow-edge-case! ((api Api) (scratch i64) (q4 bool)) -> i64 (!ffi !dyn)
+  (let* ((f (fixture t q4 1 1 1 33 0 nil)) (j (fixture-job f)))
+    (uniform! (job-w j) q4 1 2 (if q4 153 1))
+    (overflow-edge! j)
+    (check (= (run-job api j) 0) "GEMV boundary status")
+    (compare! j scratch t)
+    (release! f)))
+
+;; The same cancelling dot where the f64 path must run: an x just below 2^-100, an x equal to 2^113, and a result
+;; below 2^-80. The rounded wide dot would give twice the exact result, so each row compares the output bits.
+(def- exact-window! ((api Api) (scratch i64)) -> i64 (!ffi !dyn)
+  (each '(t nil) (lambda ((q4 bool)) -> i64
+    (each '((427819008 226492416 2365587456 2575302656 1904214016)
+            (2013265920 1811939328 3951034368 4160749568 226492416)
+            (1275068416 1073741824 3212836864 3422552064 226492416)) (lambda ((v (list i64))) -> i64
+      (let* ((f (fixture t q4 1 1 1 33 0 nil)) (j (fixture-job f)) (x (job-a j)))
+        (uniform! (job-w j) q4 1 2 (if q4 153 1))
+        (raw! x 0 (nth 0 v)) (raw! x 1 (nth 1 v)) (raw! x 8 (nth 2 v)) (raw! x 16 (nth 3 v))
+        (raw! (job-w j) 0 (nth 4 v))
+        (check (= (run-job api j) 0) "exact window status")
+        (compare! j scratch t)
+        (release! f)))))))
+
+;; A binary16 signaling NaN scale must stay signaling: reading it for a nonzero dot raises FE_INVALID.
+(def- half-snan! ((api Api) (math i64)) -> i64 (!ffi !dyn)
+  (each '(t nil) (lambda ((vec bool)) -> i64
+    (each '(t nil) (lambda ((q4 bool)) -> i64
+      (let* ((f (fixture vec q4 0 1 1 33 0 nil)) (j (fixture-job f)))
+        (uniform! (job-w j) q4 0 2 (if q4 153 1))
+        (if vec (raw! (job-a j) 0 1065353216) (uniform! (job-a j) nil 0 2 1))
+        (ffi-write-u16 (job-w j) 0 31745)
+        (check (= (call-c-fn (c-fn (i32) -> i32) (sym! math "feclearexcept") 61) 0) "feclearexcept")
+        (check (= (run-job api j) 0) "half sNaN status")
+        (check (= (call-c-fn (c-fn (i32) -> i32) (sym! math "fetestexcept") 1) 1) "half sNaN raises FE_INVALID")
+        (check (nan-bits? (bits@ (job-c j) 0)) "half sNaN result")
+        (release! f)))))))
+
+;; Arm live FE_INVALID and FE_OVERFLOW in a child, with unused poison and active positive controls.
+(def- fp-probe! ((api Api) (math i64) (scratch i64) (vec bool) (q4 bool) (mode i64)) -> i64 (!ffi !dyn)
+  (let* ((f (fixture vec q4 (if vec 1 3) 1 1 33 0 nil))
+         (j (fixture-job f))
+         (enable (sym! math "feenableexcept"))
+         (clear (sym! math "feclearexcept"))
+         (enabled (sym! math "fegetexcept"))
+         (flags (sym! math "fetestexcept"))
+         (mask (cond ((= mode 1) 1) ((= mode 2) 8) (t 9)))
+         (pid (c-fork)))
+    (check (not (= pid -1)) "fork for live FP probe")
+    (if (= pid 0)
+      (progn
+        (c-alarm 10)
+        (uniform! (job-w j) q4 1 2 (if q4 153 1))
+        (if vec
+          (if (and (fx> mode 0) (fx< mode 4)) (raw! (job-a j) 7 (if (= mode 1) 2139095041 2139095039)) 0)
+          (uniform! (job-a j)
+            nil
+            1
+            2
+            (cond
+              ((= mode 0) 0)
+              ((= mode 1) 1)
+              (t 2))))
+        (raw! (job-w j)
+          0
+          (cond
+            ((fx< mode 2) 2139095041)
+            ((= mode 2) 2139095039)
+            (t 1)))
+        ;; Mode 1 consumes a real sNaN; mode 2 overflows only at the final cast. Mode 3 rescales an extreme input.
+        ;; Mode 4 proves rounding in a wide FMA does not produce a spurious overflow trap before the f64 retry.
+        (if (and vec (= mode 1)) (raw! (job-w j) 0 1065353216) 0)
+        (if (= mode 4) (overflow-edge! j) 0)
+        (if (or (not (= (call-c-fn (c-fn (i32) -> i32) clear 61) 0))
+                (fx< (call-c-fn (c-fn (i32) -> i32) enable mask) 0)
+                (not (= (call-c-fn (c-fn () -> i32) enabled) mask))) (c-exit 120) 0)
+        (let* ((rc (run-job api j)) (want (cond ((= mode 0) 0) ((= mode 4) 2139095039) (vec 889192447) (t 1073741824))))
+          (c-exit (if (and (= rc 0) (= (call-c-fn (c-fn (i32) -> i32) flags 9) 0) (= (bits@ (job-c j) 0) want)) 0 121)))
+        0)
+      (check (= (wait! pid scratch) (if (or (= mode 1) (= mode 2)) 8 0))
+        (cat "live FP status " (str (list vec q4 mode)))))
+    (release! f)))
+
+;; Execute each exception control on both formats and operand types.
+(def- traps! ((api Api) (scratch i64)) -> i64 (!ffi !dyn)
+  (let ((math (c-dlopen "libm.so.6" 2)))
+    (check (not (= math 0)) "load libm for live traps")
+    (half-snan! api math)
+    (each '(t nil) (lambda ((vec bool)) -> i64
+      (each '(t nil) (lambda ((q4 bool)) -> i64
+        (each-i 0 (if vec 5 4) (lambda ((mode i64)) -> i64 (fp-probe! api math scratch vec q4 mode)))))))
+    (check (= (c-dlclose math) 0) "close libm")))
+
+;; All numerical tests are the same on the native and scalar arms.
+(def- suite! ((api Api) (label str) (memcheck bool)) -> i64 (!ffi !dyn !io)
+  (print (cat "[LOADED] " label " has_avx2=" (if (api-wide api) "1" "0")))
+  (let* ((g (guard 4 t)) (p (guard-ptr g)))
+    (shapes! api p) (unaligned! api p) (extrema! api p) (lanes! api p) (overlap! api) (rejects! api)
+    (overflow-edge-case! api p t) (overflow-edge-case! api p nil) (exact-window! api p)
+    (if memcheck (print "[SKIP] deliberate signals under Memcheck; numerical sweeps used both guard edges")
+      (progn (guard-witness! p) (traps! api p) (print "[PASS] both guard witnesses and live SIGFPE controls")))
+    (unguard g))
+  (print (cat "[PASS] " label ": Q4/Q8, tails, lane specials, exact GEMM, bounded GEMV, declared spans"))
+  0)
+
+;; A benchmark worker owns its workspace and output slice. Read-only operands are shared.
+(def- bench-slice! ((api Api) (j Job) (lo i64) (hi i64)) -> i64 !ffi
+  (let* ((g (guard 32 t)) (rows (fx- hi lo)) (k (job-k j)) (n (job-n j)) (nb (count-blocks k))
+         (vec (job-vec j)) (q4 (job-q4 j)) (ra (fx* nb 34)) (rw (fx* nb (bb q4 0)))
+         (rc (if vec
+               (call-abi api t q4 1 rows k rows (job-a j) (job-al j) (fx+ (job-w j) (fx* lo rw)) (fx* rows rw)
+                 (fx+ (job-c j) (fx* lo 4)) (fx* rows 4) (guard-ptr g) 32 0)
+               (call-abi api nil q4 rows n k n (fx+ (job-a j) (fx* lo ra)) (fx* rows ra) (job-w j) (job-wl j)
+                 (fx+ (job-c j) (fx* (fx* lo n) 4)) (fx* (fx* rows n) 4) (guard-ptr g) 32 0))))
+    (unguard g)
+    (check (= rc 0) "benchmark slice status")))
+
+;; Clear output before, not inside, the timed region. Verify the requested number of chunks completed.
+(def- timed! ((pool tp/CpuPool) (threads i64) (api Api) (j Job)) -> i64 (!actors !ffi !try !dyn !io)
+  (ffi-memset (job-c j) 0 (job-cl j))
+  (let* ((start (sys-time-ns))
+         (result (tp/cpu-parallel-for! pool (if (job-vec j) (job-n j) (job-m j)) 1
+                   (lambda ((lo i64) (hi i64)) -> i64 (bench-slice! api j lo hi))))
+         (ns (fx- (sys-time-ns) start)))
+    (check (and (eq (car result) 'ok) (= (cdr result) threads) (fx> ns 0)) "benchmark pool status")
+    ns))
+
+;; Interleave arms and alternate first position. Check every output after EVERY arm, independent of the other arm.
+(def- samples! ((fast Api) (slow Api) (pool tp/CpuPool) (nt i64) (j Job) (p i64) (left i64) (bf i64) (bs i64))
+    -> (pair i64 i64) (!actors !ffi !try !dyn !io)
+  (if (= left 0) (cons bf bs)
+    (let* ((swap (= (fxand left 1) 0)) (a (timed! pool nt (if swap slow fast) j)) (_ (compare! j p nil))
+           (b (timed! pool nt (if swap fast slow) j)) (_b (compare! j p nil))
+           (f (if swap b a)) (s (if swap a b)))
+      (samples! fast slow pool nt j p (fx- left 1) (if (fx< f bf) f bf) (if (fx< s bs) s bs)))))
+
+;; Report times and throughput without claiming repeatable timings on an unpinned host.
+(def- bench! ((fast Api) (slow Api)) -> i64 (!actors !ffi !try !dyn !io)
+  (let ((p1 (tp/cpu-pool-create 1)) (p8 (tp/cpu-pool-create 8)) (g (guard 4 nil)))
+    (print "[BENCH] unpinned, best of 5 per arm, alternating order; 2 FLOP per multiply-add")
+    (each '(t nil) (lambda ((vec bool)) -> i64
+      (each '(t nil) (lambda ((q4 bool)) -> i64
+        (let* ((m (if vec 1 48)) (n (if vec 256 96)) (k (if vec 2049 257))
+               (f (fixture vec q4 0 m n k 0 nil)) (j (fixture-job f))
+               (rate (lambda ((ns i64)) -> str (f64->str (f64/ (f64 (fx* 2 (fx* m (fx* n k)))) (f64 ns))))))
+          (init-job! j)
+          (each (list (cons 1 p1) (cons 8 p8)) (lambda ((x (pair i64 tp/CpuPool))) -> i64
+            (let* ((nt (car x)) (r (samples! fast slow (cdr x) nt j (guard-ptr g) 5 922337203685477580 922337203685477580)))
+              (print (cat "[BENCH] " (if q4 "Q4_0 " "Q8_0 ") (if vec "GEMV " "GEMM ") (str m) "x" (str n) "x" (str k)
+                          " " (str nt) "T: wide/scalar " (str (car r)) "/" (str (cdr r)) " ns, "
+                          (rate (car r)) "/" (rate (cdr r)) " GFLOP/s")) 0)))
+          (release! f))))))
+    (tp/cpu-pool-destroy! p1) (tp/cpu-pool-destroy! p8) (unguard g)))
+
+;; Relative to the repo root, like other freestanding ML fixtures.
+(def- kernel () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_vnni_q4.als")
+
+;; Fail closed if the compiler or linker fails. The kernel has no imports.
+(def- step! ((argv (list str))) -> str (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 45 nil argv "")))
+    (check (= (at r 0) 0) (cat (car argv) ": " (at r 1) (at r 2))) (at r 1)))
+
+;; Build and link verified Typed Alien-S without any C source or implicit libraries.
+(def- build! ((alien str) (ld str) (src str) (prefix str) (opt str)) -> str (!exec !fs-ro)
+  (let ((o (cat prefix ".o")) (so (cat prefix ".so")))
+    (step! (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir" "--out-obj" o))
+    (step! (list ld "-shared" "-z" "defs" "-o" so o))
+    so))
+
+;; One exact site inside a named leaf, and the dispatch arm and numerical oracle it should hit.
+(struct Fault (leaf str) (from str) (to str) (scalar bool) (oracle str))
+
+;; Multiple independent numerical mistakes, never broken dispatch or invalid machine code.
+(def- faults () -> (list Fault)
+  (list (make-fault "dot_q4_wide" "0x08080808" "0x07070707" nil "GEMM numeric")
+        (make-fault "dot_q8_wide" "v256-sub-i32 p q" "v256-add-i32 p q" nil "GEMM numeric")
+        (make-fault "dot_vec_wide" "0x44810000" "0x44800000" nil "GEMV numeric")
+        (make-fault "dot_vec_wide" "0x44900000" "0x448fe000" nil "GEMV numeric")
+        (make-fault "dot_int_scalar" "(set! dot (+ dot" "(set! dot (- dot" t "GEMM numeric")
+        (make-fault "dot_vec_scalar" "(set! sum (f64+ sum" "(set! sum (f64- sum" t "GEMV numeric")
+        (make-fault "gemm_cell" "(f64* (f64* (i64->f64 d) sa) sw)" "(f64* (f64* (i64->f64 d) sa) sa)" nil "GEMM numeric")
+        (make-fault "gemv_cell" "(f64* d (f32->f64" "(f64* (f64-neg d) (f32->f64" nil "GEMV numeric")
+        (make-fault "gemv_result" "0x47e0000000000000" "0x7ff0000000000000" nil "GEMV numeric")))
+
+;; Replace exactly one match in the target leaf, stopping at the next definition.
+(def- mutate ((src str) (f Fault)) -> str
+  (let ((start (s/index-of src (cat "(def- " (fault-leaf f) " "))))
+    (check (fx>= start 0) "mutation leaf")
+    (let* ((tail (sub src start (len src))) (end (s/index-of tail "\n(def"))
+           (body (sub tail 0 (if (fx< end 0) (len tail) end))) (old (fault-from f)) (at (s/index-of body old)))
+      (check (fx>= at 0) (cat "mutation site " old))
+      (let ((stop (fx+ at (len old))))
+        (check (fx< (s/index-of (sub body stop (len body)) old) 0) "ambiguous mutation site")
+        (cat (sub src 0 (fx+ start at)) (fault-to f) (sub src (fx+ start stop) (len src)))))))
+
+;; Collect just the tab-separated instruction bytes from objdump, not addresses or mnemonics.
+(def- insn-bytes ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) (reverse acc))
+        ((s/contains (car lines) ":\t") (insn-bytes (cdr lines) (cons (cadr (s/split-str (car lines) "\t")) acc)))
+        (t (insn-bytes (cdr lines) acc))))
+
+;; Disassemble only the changed leaf and discard labels/addresses: compare instruction bytes, not filenames.
+(def- leaf-bytes ((obj str) (leaf str)) -> (list str) (!exec !fs-ro)
+  (let* ((text (step! (list "objdump" "-d" "--insn-width=16" (cat "--disassemble=" leaf) obj)))
+         (payload (insn-bytes (s/split-lines text) nil)))
+    (check (not (null payload)) (cat "no bytes in " leaf))
+    payload))
+
+;; Match the start of an output line, not incidental text in backtraces.
+(def- marker? ((text str) (prefix str)) -> bool
+  (or (s/starts-with text prefix) (s/contains text (cat "\n" prefix))))
+
+;; Re-exec the compiled test in only the requested dispatch arm.
+(def- child ((exe str) (so str) (scalar bool)) -> any (!exec !fs-ro)
+  (sh/exec-timeout 45 (list (cons "ALIEN_V256_VNNI_Q4_TEST_SO" so) (cons "ALIEN_NO_AVX2" (if scalar "yes" ""))
+                        (cons "ALIEN_V256_ZERO_PROBE" nil) (cons "ALIEN_V256_VNNI_Q4_FAULTS" nil) (cons "ALIEN_V256_VNNI_Q4_BENCH" nil))
+    (list exe) ""))
+
+;; Each mutant must compile, change the named leaf, differ from all other objects, load, then fail a numeric oracle.
+(def- faults-loop! ((alien str) (ld str) (dir str) (exe str) (src str) (ctrl str) (fs (list Fault)) (i i64)) -> i64
+    (!io !exec !fs !fs-ro !dyn)
+  (if (null fs) i
+    (let* ((f (car fs)) (out (cat dir "/mut-" (str i))) (path (cat out ".als")) (obj (cat out ".o")) (leaf (fault-leaf f)))
+      (write-file path (mutate src f))
+      (let ((so (build! alien ld path out "-O1")))
+        (check (not (equal (leaf-bytes ctrl leaf) (leaf-bytes obj leaf))) (cat "unchanged leaf bytes " leaf))
+        (each-i 0 i (lambda ((j i64)) -> i64
+          (check (= (at (sh/exec-timeout 10 nil (list "cmp" "-s" obj (cat dir "/mut-" (str j) ".o")) "") 0) 1) "mutant objects must differ")))
+        (let* ((r (child exe so (fault-scalar f))) (out (at r 1)) (err (at r 2)))
+          (check (and (= (at r 0) 1) (marker? out (cat "[LOADED] prebuilt has_avx2=" (if (fault-scalar f) "0" "1")))
+                      (marker? err (cat "LispError: [CHECK-FAIL] v256-vnni-q4: " (fault-oracle f)))
+                      (not (marker? out "SIMD_V256_VNNI_Q4_ALL_PASSED"))) (cat "wrong mutant outcome " leaf ": " out err)))
+        (print (cat "[PASS] numerical fault " (str (fx+ i 1)) ": " leaf ", " (fault-oracle f))))
+      (faults-loop! alien ld dir exe src ctrl (cdr fs) (fx+ i 1)))))
+
+;; The comment-only control must survive the complete native and scalar suites.
+(def- mutation! ((alien str) (ld str) (dir str)) -> i64 (!io !exec !fs !fs-ro !dyn)
+  (let* ((exe (car (sys-argv))) (src (read-file (kernel))) (ctrl (cat dir "/control")) (noop (cat dir "/noop")))
+    (build! alien ld (kernel) ctrl "-O1")
+    (write-file (cat noop ".als") (cat src "\n;; Comment-only mutation.\n"))
+    (let ((so (build! alien ld (cat noop ".als") noop "-O1")))
+      (each '(t nil) (lambda ((scalar bool)) -> i64
+        (let ((r (child exe so scalar)))
+          (check (and (= (at r 0) 0) (marker? (at r 1) (cat "[LOADED] prebuilt has_avx2=" (if scalar "0" "1")))
+                      (marker? (at r 1) "SIMD_V256_VNNI_Q4_ALL_PASSED")) (cat "noop failed: " (at r 1) (at r 2)))))))
+    (let ((n (faults-loop! alien ld dir exe src (cat ctrl ".o") (faults) 0)))
+      (print (cat "[PASS] " (str n) "/" (str (len (faults))) " numerical faults caught; noop survived both arms")) 0)))
+
+;; Run all optimization variants on the selected arm, plus an independent scalar image on native hosts.
+(def- builds! ((alien str) (ld str) (dir str) (native bool) (off bool) (memcheck bool) (bench bool) (mutants bool)) -> i64 (!actors !io !ffi !exec !fs !fs-ro !try !dyn)
+  (each '("-O1" "-Os") (lambda ((opt str)) -> i64
+    (let ((a (load-api (build! alien ld (kernel) (cat dir "/native" opt) opt) native off)))
+      (suite! a opt memcheck) (close-api! a))))
+  (let* ((p (cat dir "/native-O2"))
+         (fast (load-api (build! alien ld (kernel) p "-O2") native off)))
+    (suite! fast "-O2" memcheck)
+    (cond
+      ((api-wide fast)
+       (let ((dup (cat dir "/scalar-O2.so")))
+         (step! (list ld "-shared" "-z" "defs" "-o" dup (cat p ".o")))
+         (let ((slow (load-api dup native t)))
+           (suite! slow "scalar -O2" memcheck)
+           (if bench (bench! fast slow) 0)
+           (close-api! slow))))
+      (bench (print "[SKIP] benchmarking needs both dispatch arms"))
+      (t 0))
+    (if mutants (if (api-wide fast) (mutation! alien ld dir) (print "[SKIP] mutation suite needs both dispatch arms")) 0)
+    (close-api! fast)))
+
+;; Verify dispatch, build if needed, and only then report all checks passed.
+(def main () -> i64 (!actors !io !ffi !exec !fs !fs-ro !try !dyn)
+  (if (not (equal (ch/host-target) "x86-64-linux"))
+    (progn (print "[SKIP-SUITE] simd_v256_vnni_q4: x86-64 Linux only") 0)
+    (let* ((native (cpu-avx2? (s/split-lines (read-file "/proc/cpuinfo"))))
+           (forced (not (equal (sh/getenv-or "ALIEN_NO_AVX2" "") "")))
+           (zero (equal (sh/getenv-or "ALIEN_V256_ZERO_PROBE" "") "1")) (off (or forced zero))
+           (memcheck (s/contains (read-file "/proc/self/maps") "vgpreload_memcheck"))
+           (prebuilt (sh/getenv-or "ALIEN_V256_VNNI_Q4_TEST_SO" ""))
+           (bench (equal (sh/getenv-or "ALIEN_V256_VNNI_Q4_BENCH" "") "1"))
+           (mutants (equal (sh/getenv-or "ALIEN_V256_VNNI_Q4_FAULTS" "") "1"))
+           (alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
+      (disable-cores!)
+      (cond (zero (print "[SKIP] ALIEN_V256_ZERO_PROBE=1 requires has_avx2=0; running scalar checks"))
+            (forced (print "[SKIP] non-empty ALIEN_NO_AVX2; running scalar checks"))
+            ((not native) (print "[SKIP] host lacks AVX2+FMA+F16C; running scalar checks")))
+      (if (not (equal prebuilt ""))
+        (let ((a (load-api prebuilt native off)))
+          (suite! a "prebuilt" memcheck) (close-api! a))
+        (let ((ld (sh/which "ld")))
+          (check (and (not (null ld)) (sh/exec-p alien)) "need alien and ld")
+          (sh/with-temp-dir "v256-vnni-q4" (lambda ((dir str)) -> i64 (builds! alien (str ld) dir native off memcheck bench mutants)))))
+      (print "SIMD_V256_VNNI_Q4_ALL_PASSED")
+      0)))
