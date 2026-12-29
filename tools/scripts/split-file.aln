@@ -5,7 +5,7 @@
 ;;; verifies 100% lossless top-level form round-trip, optionally re-keys matching
 ;;; entries in tools/size_ratchet.sexp, and emits a --move-map for sync-doc-links.aln.
 ;;; Its scanner follows the shared reader (parse-lisp) token for token, and definitions are keyed exactly as the
-;;; Phase 0 size lint (xat-sl-* in tools/xa_self_test.aln) keys them, so every manifest rule and ratchet entry that
+;;; Phase 0 size lint (xat-sl-* in lib/devtools/size_lint.aln) keys them, so every manifest rule and ratchet entry that
 ;;; Phase 0 accepts names the same definition here.
 
 (import str :as s)

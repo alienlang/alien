@@ -108,7 +108,7 @@ IR_VERIFY_MODULES := lib/result.aln lib/checked_mods/wasm_checked.aln lib/checke
 CLI_MODULES := lib/devtools/mod_path.aln lib/devtools_mods/diag_json.aln tools/common/xa_make_scan.aln $(addprefix tools/alien_cli/xa_cli_,core.aln freestanding.aln warn_unreach.aln opt_notes.aln daemon_jit.aln compile.aln compile_b.aln run_cache.aln bundle.aln verify.aln batch.aln) tools/xa_cli.aln
 # self-test source shards, in concatenation order: core/helpers, phase 0 scaffolding, phases 1-8,
 # phases 9-13, phases 14-15, phases 16-17, phases 18+, then the tools/xa_self_test.aln CLI driver.
-SELF_TEST_MODULES := tools/common/xa_make_scan.aln $(addprefix tools/self_test/xa_st_,core.aln phase0.aln phases1_8.aln phases9_13.aln phases14_15.aln phases16_17.aln phases18plus.aln t21c.aln t21a.aln) tools/xa_self_test.aln
+SELF_TEST_MODULES := lib/devtools/size_lint.aln tools/common/xa_make_scan.aln $(addprefix tools/self_test/xa_st_,core.aln phase0.aln phases1_8.aln phases9_13.aln phases14_15.aln phases16_17.aln phases18plus.aln t21c.aln t21a.aln) tools/xa_self_test.aln
 # alien-fuzz source shards, in concatenation order: Wave-T18 generator/validator shard, then tools/xa_fuzz.aln driver.
 FUZZ_MODULES := tools/fuzz/xa_fuzz_t18.aln tools/fuzz/xa_fuzz_t21.aln tools/fuzz/xa_fuzz_a64.aln tools/xa_fuzz.aln
 
