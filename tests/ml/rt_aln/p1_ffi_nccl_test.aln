@@ -343,6 +343,97 @@
       (and (err-has (n/nccl-all-to-all bad-end 4096 8192 3 7 cell 41) "ERR_DIST_NCCL" "ncclGroupEnd: NCCL status 5")
            (fx= (ffi-read-i32 cell 0) 6) (equal (group-state) "closed")))))
 
+;; A generic grouped mock for extent checks. The communicator cell holds the world size at 0, the
+;; status its count query returns at 8, how many transfers ran at 4, then every buffer it was handed.
+(def- gap-count ((comm int) (out int)) -> i64 !ffi
+  (ffi-write-i32 out 0 (ffi-read-i32 comm 0))
+  (ffi-read-i32 comm 8))
+(def- gap-transfer ((buf int) (comm int)) -> i64 !ffi
+  (let ((calls (ffi-read-i32 comm 4)))
+    (ffi-write-ptr comm (fx+ 16 (fx* calls 8)) buf)
+    (ffi-write-i32 comm 4 (fx+ calls 1))
+    0))
+(def- gap-send ((buf int) (count int) (dtype i64) (peer i64) (comm int) (stream int)) -> i64 !ffi
+  (gap-transfer buf comm))
+(def- gap-recv ((buf int) (count int) (dtype i64) (peer i64) (comm int) (stream int)) -> i64 !ffi
+  (gap-transfer buf comm))
+(def- gap-group () -> i64 0)
+
+;; An api with only the grouped entries, so extent checks answer for themselves.
+(def- gap-api () -> n/NcclApi !ffi
+  (n/make-ncclapi 0 0 0 0 0 0 0 0
+    (ffi-callback gap-count ((comm c-ptr) (out c-ptr)) -> i32) 0 0 0 0 0 0 0 0
+    (ffi-callback gap-send ((buf c-ptr) (count u64) (dtype i32) (peer i32) (comm c-ptr) (stream c-ptr)) -> i32)
+    (ffi-callback gap-recv ((buf c-ptr) (count u64) (dtype i32) (peer i32) (comm c-ptr) (stream c-ptr)) -> i32)
+    (ffi-callback gap-group () -> i32) (ffi-callback gap-group () -> i32) 0 0 0 0 0))
+
+;; A fresh communicator cell for a world of this size, whose count query returns rc.
+(def- gap-cell ((world i64) (rc i64)) -> i64 !ffi
+  (let ((cell (dl/c-calloc 1 128)))
+    (ffi-write-i32 cell 0 world)
+    (ffi-write-i32 cell 8 rc)
+    cell))
+
+;; Every buffer a grouped mock received, in order.
+(def- gap-buffers ((cell i64) (i i64)) -> (list int) !ffi
+  (if (fx= i (ffi-read-i32 cell 4))
+    nil
+    (cons (ffi-read-ptr cell (fx+ 16 (fx* i 8))) (gap-buffers cell (fx+ i 1)))))
+
+;; All-to-all extents and the validation beside them. Adjacent buffers are disjoint, a one-byte
+;; overlap is not either way round, each dtype strides by its own width, and the largest
+;; fixnum address is the last one a buffer may end at. A world the driver miscounts never reaches a transfer.
+(def- test-gaps ((api n/NcclApi)) -> nil (!io !ffi !try)
+  (let* ((gap (gap-api)) (cell (gap-cell 3 0)))
+    (check "adjacent all-to-all buffers run in rank order"
+      (and (equal (n/nccl-all-to-all gap 4096 4132 3 7 cell 0) '(ok))
+           (equal (gap-buffers cell 0) '(4096 4132 4108 4144 4120 4156))))
+    (ffi-write-i32 cell 4 0)
+    (check "adjacent buffers also run with the destination first"
+      (and (equal (n/nccl-all-to-all gap 8192 8156 3 7 cell 0) '(ok))
+           (equal (gap-buffers cell 0) '(8192 8156 8204 8168 8216 8180))))
+    (ffi-write-i32 cell 4 0)
+    (check "a one-byte overlap either way round, and a buffer at zero, are refused"
+      (and (err-has (n/nccl-all-to-all gap 4096 4131 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (err-has (n/nccl-all-to-all gap 8192 8157 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (err-has (n/nccl-all-to-all gap 0 8192 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (err-has (n/nccl-all-to-all gap 4096 0 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (fx= (ffi-read-i32 cell 4) 0)))
+    (check "each dtype strides by its own width"
+      (and (equal (n/nccl-all-to-all gap 4096 8192 2 8 cell 0) '(ok))
+           (equal (gap-buffers cell 0) '(4096 8192 4112 8208 4128 8224))))
+    (ffi-write-i32 cell 4 0)
+    (check "a byte dtype strides by bytes"
+      (and (equal (n/nccl-all-to-all gap 4096 8192 5 0 cell 0) '(ok))
+           (equal (gap-buffers cell 0) '(4096 8192 4101 8197 4106 8202))))
+    (ffi-write-i32 cell 4 0)
+    (check "a buffer may end at the largest fixnum, and no further"
+      (and (equal (n/nccl-all-to-all gap 1152921504606846939 4096 3 7 cell 0) '(ok))
+           (fx= (ffi-read-i32 cell 4) 6)
+           (err-has (n/nccl-all-to-all gap 1152921504606846940 4096 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (err-has (n/nccl-all-to-all gap 4096 1152921504606846940 3 7 cell 0) "ERR_INVALID_ARG" "ncclAllToAll")
+           (fx= (ffi-read-i32 cell 4) 6)
+           (equal (n/nccl-all-to-all gap 4096 1152921504606846939 3 7 cell 0) '(ok))
+           (fx= (ffi-read-i32 cell 4) 12)))
+    (dl/c-free cell)
+    (let ((empty (gap-cell 0 0)) (broken (gap-cell 3 4)))
+      (check "a miscounted world never reaches a transfer"
+        (and (err-has (n/nccl-all-to-all gap 4096 8192 3 7 empty 0) "ERR_INVALID_ARG" "ncclAllToAll")
+             (err-has (n/nccl-all-to-all gap 4096 8192 3 7 broken 0) "ERR_DIST_NCCL" "ncclCommCount: NCCL status 4")
+             (fx= (ffi-read-i32 empty 4) 0) (fx= (ffi-read-i32 broken 4) 0)))
+      (dl/c-free empty)
+      (dl/c-free broken))
+    (check "statuses and ordinals outside a C int are refused"
+      (and (err-has (n/nccl-error-string api -1) "ERR_INVALID_ARG" "ncclGetErrorString")
+           (err-has (n/nccl-error-string api 2147483648) "ERR_INVALID_ARG" "ncclGetErrorString")
+           (err-has (n/nccl-comm-split api 101 -2 0 0) "ERR_INVALID_ARG" "ncclCommSplit")
+           (err-has (n/nccl-comm-init-all api 4096 0 0) "ERR_INVALID_ARG" "ncclCommInitAll")
+           (err-has (n/nccl-mem-alloc api -1) "ERR_INVALID_ARG" "ncclMemAlloc")
+           (err-has (n/nccl-all-reduce api 1001 2001 1 9 -1 101 0) "ERR_INVALID_ARG" "ncclAllReduce")
+           (err-has (n/nccl-send api 1001 1 0 -1 101 0) "ERR_INVALID_ARG" "ncclSend")
+           (err-has (n/nccl-all-gather api 1001 2001 1 -1 101 0) "ERR_INVALID_ARG" "ncclAllGather")
+           (err-has (n/nccl-all-gather api 1001 2001 1 9 0 0) "ERR_INVALID_ARG" "ncclAllGather")))))
+
 ;; Runs all native CPU checks. The exact marker is also checked by the ML runner.
 (def main () -> i64 (!io !ffi !try)
   (test-enums)
@@ -357,6 +448,7 @@
     (test-comm api)
     (test-collectives api)
     (test-groups api start end cell)
+    (test-gaps api)
     (dl/c-free cell))
   (print "P1_FFI_NCCL_TEST_PASSED")
   0)

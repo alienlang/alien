@@ -55,7 +55,8 @@
   (def HANDLE-NONE () -> i64 0)
   (def HANDLE-POSIX-FD () -> i64 1)
   (def HANDLE-FABRIC () -> i64 8)
-  ;; CUmemAccess_flags.
+  ;; CUmemAccess_flags. PROT-NONE is how cu-mem-set-access takes access away again,
+  ;; so it stays even while no caller revokes access yet.
   (def PROT-NONE () -> i64 0)
   (def PROT-READ () -> i64 1)
   (def PROT-READWRITE () -> i64 3)

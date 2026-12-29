@@ -521,6 +521,83 @@
                                "--caps" "ffi" "--link-shared" so "--file" "tests/ml/rt_aln/p1_cuda_vmm_byval_mock.aln") "")))
     (if (fx= (at r 0) 0) so (error (cat "p1_ffi_cuda_vmm: cannot build the by-value mock: " (at r 1) (at r 2))))))
 
+;; ---- Gap audit ----
+
+;; Every CUresult this module names, with the whole error it should carry. An unknown result keeps
+;; its number and gains no invented name.
+(def- result-cases () -> (list (pair i64 str))
+  (list (cons 1 "ERR_CUDA: cuMemRelease returned 1 CUDA_ERROR_INVALID_VALUE")
+        (cons 3 "ERR_CUDA: cuMemRelease returned 3 CUDA_ERROR_NOT_INITIALIZED")
+        (cons 4 "ERR_CUDA: cuMemRelease returned 4 CUDA_ERROR_DEINITIALIZED")
+        (cons 101 "ERR_CUDA: cuMemRelease returned 101 CUDA_ERROR_INVALID_DEVICE")
+        (cons 201 "ERR_CUDA: cuMemRelease returned 201 CUDA_ERROR_INVALID_CONTEXT")
+        (cons 205 "ERR_CUDA: cuMemRelease returned 205 CUDA_ERROR_MAP_FAILED")
+        (cons 206 "ERR_CUDA: cuMemRelease returned 206 CUDA_ERROR_UNMAP_FAILED")
+        (cons 208 "ERR_CUDA: cuMemRelease returned 208 CUDA_ERROR_ALREADY_MAPPED")
+        (cons 211 "ERR_CUDA: cuMemRelease returned 211 CUDA_ERROR_NOT_MAPPED")
+        (cons 217 "ERR_CUDA: cuMemRelease returned 217 CUDA_ERROR_PEER_ACCESS_UNSUPPORTED")
+        (cons 304 "ERR_CUDA: cuMemRelease returned 304 CUDA_ERROR_OPERATING_SYSTEM")
+        (cons 704 "ERR_CUDA: cuMemRelease returned 704 CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED")
+        (cons 705 "ERR_CUDA: cuMemRelease returned 705 CUDA_ERROR_PEER_ACCESS_NOT_ENABLED")
+        (cons 800 "ERR_CUDA: cuMemRelease returned 800 CUDA_ERROR_NOT_PERMITTED")
+        (cons 999 "ERR_CUDA: cuMemRelease returned 999 CUDA_ERROR_UNKNOWN")
+        (cons 77 "ERR_CUDA: cuMemRelease returned 77")))
+
+;; Runs the result table through one call, arming the mock with each CUresult in turn.
+(def- check-results ((api v/VmmApi) (cases (list (pair i64 str))) (n i64)) -> i64 !ffi
+  (if (null cases)
+    n
+    (let ((_ (arm (car (car cases)) 0)))
+      (check-results api (cdr cases)
+        (same "named CUresult" (show (v/cu-mem-release api 1)) (cdr (car cases)) n)))))
+
+;; Boundaries the rows leave untested: a rank 1 tensor map and the list disagreements beside it,
+;; descriptor 0 coming back from an export, the ends of the C int and property fields, a bad
+;; protection behind a good pair, taking access away again, and an empty peer copy.
+(def- check-gaps ((api v/VmmApi) (n i64)) -> i64 !ffi
+  (let* ((n1 (check-results api (result-cases) n))
+         (_1 (arm 0 (made)))
+         (n2 (same "rank 1 tensor map"
+                   (show (v/cu-tensor-map-encode-tiled api (v/make-TensorMap 0 1 '(7) nil '(3) '(1) 0 0 0 0)))
+                   (list 'ok (cat (handle64) (handle64))) n1))
+         (n3 (same "rank 1 arguments" (var "P1_MOCK_LOG")
+                   "cuTensorMapEncodeTiled 0 0 1 1 [7] [] [3] [1] 0 0 0 0" n2))
+         (_2 (arm 0 (made)))
+         (rank-err "ERR_INVALID_ARG: cuTensorMapEncodeTiled: dims, strides, box and elem-strides do not agree on a rank of 1 to 5")
+         (n4 (same "rank disagreements"
+                   (list (show (v/cu-tensor-map-encode-tiled api (v/make-TensorMap 0 1 nil nil nil nil 0 0 0 0)))
+                         (show (v/cu-tensor-map-encode-tiled api (v/make-TensorMap 0 1 '(1 1) '(16) '(1) '(1 1) 0 0 0 0)))
+                         (show (v/cu-tensor-map-encode-tiled api (v/make-TensorMap 0 1 '(1 1) '(16) '(1 1) '(1) 0 0 0 0))))
+                   (list rank-err rank-err rank-err) n3))
+         (_3 (arm 0 0))
+         (n5 (same "descriptor 0 from an export"
+                   (show (v/cu-mem-export-to-shareable-handle api 1 (v/HANDLE-POSIX-FD))) (list 'ok 0) n4))
+         (_4 (arm 0 2))
+         (n6 (same "nonzero peer access" (show (v/cu-device-can-access-peer api 0 1)) (list 'ok t) n5))
+         (_5 (arm 0 1))
+         (n7 (same "smallest C int attribute"
+                   (show (v/cu-device-get-p2p-attribute api -2147483648 0 1)) (list 'ok 1) n6))
+         (_6 (arm 0 4096))
+         (n8 (same "largest property fields"
+                   (show (v/cu-mem-create api 4096 (v/make-AllocProp 2147483647 2147483647 255 255 65535)))
+                   (list 'ok 4096) n7))
+         (n9 (same "property fields reach the driver whole" (var "P1_MOCK_LOG")
+                   "cuMemCreate 4096 1,2147483647,1,2147483647,0,255,255,65535,0 0" n8))
+         (_7 (arm 0 4096))
+         (n10 (same "bad protection behind a good pair"
+                    (show (v/cu-mem-set-access api 1 1 (list (cons 0 3) (cons 1 -1))))
+                    "ERR_INVALID_ARG: cuMemSetAccess: protection = -1 is out of range" n9))
+         (n11 (same "descriptor past a C int"
+                    (show (v/cu-mem-import-from-shareable-handle api 2147483648))
+                    "ERR_INVALID_ARG: cuMemImportFromShareableHandle: needs a file descriptor or a str of 64 bytes" n10))
+         (n12 (same "empty peer copy" (show (v/cu-memcpy-peer-async api 1 1 1 1 0 0)) (list 'ok nil) n11))
+         (_8 (arm 0 (made)))
+         (n13 (same "taking access away"
+                    (show (v/cu-mem-set-access api 1 1 (list (cons 0 (v/PROT-NONE))))) (list 'ok nil) n12))
+         (n14 (same "PROT-NONE reaches the driver as zero" (var "P1_MOCK_LOG")
+                    "cuMemSetAccess 1 1 [1,0,0] 1" n13)))
+    n14))
+
 ;; Runs all checks from the repository root.
 (def main () -> i64 (!ffi !io !fs !fs-ro !exec !try)
   (let* ((x64 (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "aarch64")))
@@ -533,7 +610,7 @@
          (_ (arm 0 (made)))
          (n3 (->> n2 (check-bad api (bad-calls)) (check-unusable api) (check-sequence api)
                   (check-large-sizes api '(1152921504606846976 2305843009213693952 18446744073709551615))
-                  (check-refused-sizes api '(18446744073709551616 1329227995784915872903807060280344576 -1)) (check-open)))
+                  (check-refused-sizes api '(18446744073709551616 1329227995784915872903807060280344576 -1)) (check-gaps api) (check-open)))
          (n3a (same "missing beats bad arg" (show (v/cu-mem-create (v/cu-vmm-from-syms (map)) 0 (v/alloc-prop 0 0)))
                     "ERR_UNSUPPORTED: cuMemCreate is not in this CUDA driver" n3))
          (n4 (sh/with-temp-dir "p1_vmm_" (lambda (dir) (check-by-value (build-by-value dir) n3a)))))

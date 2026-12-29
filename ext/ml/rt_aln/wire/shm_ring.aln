@@ -942,6 +942,17 @@
              (t (if (fx> nbytes 0) (c-memmove (shm-ring-resp-ptr r) ptr nbytes))
                 (shm-ring-publish! r nbytes)))))))
 
+  ;; Writes the first nbytes of s at dst a word at a time, reading them from the string the
+  ;; caller already holds. Only a clipped reply takes this loop, so nbytes is the private
+  ;; response capacity: shm-ring-clamp-cap made it a multiple of 64, and the buffer itself is
+  ;; 64-byte aligned, which means whole little-endian words tile it with no tail left over.
+  ;; The release store is the one the header already uses for shared words.
+  (def- write-clipped-text! ((dst i64) (s str) (i i64) (nbytes i64)) -> i64 !ffi
+    (if (fx>= i nbytes)
+      nbytes
+      (progn (ffi-atomic-store-rel-u32! dst i (bytes-u32-at s i))
+             (write-clipped-text! dst s (fx+ i 4) nbytes))))
+
   ;; Publishes a text reply, clipped to the response capacity the way the C daemon clips its error lines.
   ;; Clipping beats refusing here, because this is the path a framing error answers on.
   (def shm-ring-publish-text! ((r ShmRing) (s str)) -> i64 !ffi
@@ -951,8 +962,14 @@
       (t (let ((refused (publish-refusal r)))
            (if (fx>= refused 0)
              refused
-             (let ((nbytes (if (fx> (len s) (rget r 48)) (rget r 48) (len s))))
-               (if (fx> nbytes 0) (ffi-write-bytes (shm-ring-resp-ptr r) nbytes s))
+             (let* ((total (len s)) (cap (rget r 48)) (nbytes (if (fx> total cap) cap total)))
+               ;; A clipped reply copies its first nbytes straight from s, because the bulk FFI
+               ;; write bounds-checks the whole string and would raise on the unclipped one.
+               ;; Copying in place also keeps substring machinery out of small callers.
+               (if (fx> nbytes 0)
+                 (if (fx< nbytes total)
+                   (write-clipped-text! (shm-ring-resp-ptr r) s 0 nbytes)
+                   (ffi-write-bytes (shm-ring-resp-ptr r) nbytes s)))
                (shm-ring-publish! r nbytes)))))))
 
   ;; Ends the ring in the header, then wakes the waiters the ending concerns. The flags swap goes first and
