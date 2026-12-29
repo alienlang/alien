@@ -13,7 +13,7 @@
           act-rand-bytes act-pack-u32-le act-pack-u64-le act-pack-i64-le act-pack-i64-le-str
           act-mac act-frame-head act-frame act-frame-to act-int-payload act-str-payload-head act-str-frame
           act-recvn act-write-all act-write-repeat act-greeting act-handshake act-close
-          act-wait-listen-port act-proc-done-p act-kill act-spawn-listener act-wait-listener
+          act-wait-listen-port act-wait-idle act-proc-done-p act-kill act-spawn-listener act-wait-listener
           act-registry-start act-track act-forget act-cleanup
           act-compile act-compile-all act-read-log act-log-has-line act-log-count-prefix act-log-head
           act-time-rss act-count-dir act-exec-child)
@@ -383,6 +383,17 @@
   ;; Wait up to 15 s for pid's own listening socket (no probe connection, which would consume a handshake slot).
   (def act-wait-listen-port ((pid i64)) -> (? i64) (!io !fs-ro !try !actors)
     (wait-port-loop pid (fx+ (act-now-ms) 15000)))
+
+  ;; Wait up to timeout-ms until listener pid has closed every connection, so that its listening socket is the only one
+  ;; left. A connection closes after its last frame is in the mailbox, so what anyone sends after this comes later.
+  (def act-wait-idle ((pid i64) (timeout-ms i64)) -> bool (!io !fs-ro !try !actors)
+    (idle-loop pid (fx+ (act-now-ms) timeout-ms)))
+
+  ;; Poll the sockets of pid until one is left (t), or the deadline passes or the process has ended (nil).
+  (def- idle-loop ((pid i64) (deadline i64)) -> bool (!io !fs-ro !try !actors)
+    (cond ((fx= (len (socket-inodes pid)) 1) t)
+          ((or (fx> (act-now-ms) deadline) (act-proc-done-p pid)) nil)
+          (t (progn (act-sleep-ms 5) (idle-loop pid deadline)))))
 
   ;; True when pid has exited: its /proc entry is gone or the process is a zombie (state Z) awaiting reaping.
   (def act-proc-done-p ((pid i64)) -> bool (!fs-ro !try)

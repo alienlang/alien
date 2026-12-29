@@ -137,7 +137,7 @@
     (list "list of 3000 is one level" (cat (s/repeat (cat (b1 5) (w-int 1)) 3000) (b1 0)) "(list 3000)")
     (list "string filling 16 MiB" (cat (tag32 3 16777211) (s/repeat "z" 16777211)) "(str 16777211 122 122)")))
 
-;; Every case. The 16 MiB frame fills its connection's budget, so it runs long before the final stop message.
+;; Every case.
 (def- all-cases () -> (list any)
   (append (good-cases) (append (raw-cases "shared string" (raw-ptr 10))
     (append (raw-cases "future" (cat (raw-ptr 19) (b1 0)))
@@ -181,20 +181,25 @@
 (def- remove-once ((x str) (ys (list str)) (acc (list str))) -> (list str)
   (cond ((null ys) (reverse acc)) ((equal (car ys) x) (append (reverse acc) (cdr ys))) (t (remove-once x (cdr ys) (cons (car ys) acc)))))
 
-;; Drive the listener through every case and one real peer process, then compare its whole output.
+;; Drive the listener through every case and one real peer process, then compare its whole output. The 16 MiB frame fills
+;; its connection's budget, so the transport waits up to 30 s for the listener to take it and then looks again after at
+;; most 50 ms before it delivers the marker behind it. Connections aren't ordered against each other, so the peer, which
+;; sends stop, only starts when all of these connections are closed.
 (def- check-wire (reg env (w str) (ck str) (runner str)) -> i64 (!io !fs-ro !exec !try !actors)
   (let* ((log (sh/path-join w "srv.out")) (l (ah/act-spawn-listener reg env log (sh/path-join w "srv") 'plain runner)))
     (if (null l) 1
       (let* ((port (ah/act-listener-port l))
              (big (fx+ (header-refused port ck 16777217) (header-refused port ck 4294967295)))
              (r (run-cases port ck (all-cases) 0 big nil))
+             (idle (ah/act-wait-idle (ah/act-listener-server-pid l) 40000))
+             (_i (if idle nil (print "FAIL: the listener ended early or kept a connection open for 40 s")))
              (p (ah/act-exec-child env runner (list (sh/path-join w "peer") "--call" "main" "--args" (cat "(" (str port) ")")) 60))
              (sent (s/starts-with (at p 1) "err\nerr\n"))
              (_s (if sent nil (print (cat "FAIL: peer output: " (s/trunc (cat (at p 1) (at p 2)) 300 "...")))))
              (rc (ah/act-wait-listener reg l 40000))
              (got (filter-lines (s/split-lines (ah/act-read-log log)) nil))
              (want (append (list "(peer nil)" "(depth 255 5)") (cdr r))))
-        (fx+ (car r) (fx+ (if sent 0 1) (fx+ (if (equal rc 0) 0 (progn (print (cat "FAIL: listener status " (format-sexp rc))) 1))
+        (fx+ (fx+ (car r) (if idle 0 1)) (fx+ (if sent 0 1) (fx+ (if (equal rc 0) 0 (progn (print (cat "FAIL: listener status " (format-sexp rc))) 1))
           (fx+ (missing "not delivered" want got 0) (missing "delivered but not expected" got want 0)))))))))
 
 ;; Output lines without blanks and the final value.
