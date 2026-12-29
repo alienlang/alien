@@ -1,0 +1,714 @@
+;;; Comprehensive tests for lib/checked_mods/cidr_checked.aln (strict zero-GC
+;;; RFC 4632 / RFC 4291 / RFC 5952 IPv4/IPv6 CIDR validator & canonical emitters).
+;;; Covers:
+;;; - flags, bounds, invalid/conflicting flags, short meta (<12) reset
+;;; - IPv4 and IPv6 boundary cases including full 128-bit limbs (zero signed overflow)
+;;; - prefix boundary masking across all 4 limbs (/0,/1,/31,/32,/33,/63,/64,/65,/95,/96,/97,/127,/128)
+;;; - hostile inputs with exact error codes (-1..-11) and absolute offsets at start=0 and start>0
+;;; - left-to-right first-failure-wins priority
+;;; - 12-slot meta reuse/reset and canary checks across all error codes
+;;; - RFC 5952 canonicalization edge cases (single zero, tie-break leftmost longest run,
+;;;   ::, ::1, mapped IPv4, IPv4-compatible, exact-fit emitter checks, nonzero sp/wp)
+;;; - differential parity against lib/net_mods/cidr.aln
+;;; - zero-alloc steady-state reuse probe (gc-probe)
+(import cidr_checked :as cc)
+(import cidr :as ref)
+(import result :as res)
+
+;; Assert `got == want` for test `name`, failing loudly on mismatch.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy bytes of string `s` into `!u8-vec` `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert a byte string into a fresh `u8-vec`.
+(def- str->u8 ((s str)) -> u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `v[p..n)` into an exact byte string.
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8->str-loop v p n (strbuf-new (fx- n p))))
+
+;; Copy `n` bytes from `src[soff..)` into `dst[doff..)`.
+(def- clone-into-loop ((src &u8-vec) (soff i64) (dst !u8-vec) (doff i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst
+    (clone-into-loop src soff (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff (fx+ i 1) n)))
+
+;; Build buffer with `plen` leading sentinel bytes (`0xA5`) and `slen` trailing sentinel bytes around `s`.
+(def- wrapped ((s str) (plen i64) (slen i64)) -> u8-vec
+  (let* ((d (str->u8 s))
+         (n (u8-vec-len d))
+         ((v !u8-vec) (u8-vec-make (fx+ (fx+ plen n) slen) 165)))
+    (clone-into-loop d 0 v plen 0 n)))
+
+;; True iff every byte in `v[lo..hi)` equals `want`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (want i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((not (fx= (u8-vec-ref v lo) want)) nil)
+    (t (all-byte? v (fx+ lo 1) hi want))))
+
+;; True iff every slot in `m[lo..hi)` equals `want`.
+(def- all-slot? ((m &i64-vec) (lo i64) (hi i64) (want i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((not (fx= (i64-vec-ref m lo) want)) nil)
+    (t (all-slot? m (fx+ lo 1) hi want))))
+
+;; Fill all slots of `!i64-vec` `m[i..n)` with sentinel `val`.
+(def- fill-i64 ((m !i64-vec) (i i64) (n i64) (val i64)) -> !i64-vec
+  (if (fx>= i n) m (fill-i64 (i64-vec-set m i val) (fx+ i 1) n val)))
+
+;; Validate `s` wrapped at `start = 5` with sentinel prefix/suffix and assert exact `rc` and absolute `off`.
+(def- check-err-at ((name str) (s str) (flags i64) (want-rc i64) (rel-off i64)) -> i64
+  (let* ((v0 (str->u8 s))
+         (n0 (u8-vec-len v0))
+         ((m0 !i64-vec) (cc/cidr-validate-into v0 0 n0 flags (fill-i64 (cc/cidr-meta-new) 0 12 777)))
+         (_0 (check-eq (cat name ":rc@0") (i64-vec-ref m0 0) want-rc))
+         (_1 (check-eq (cat name ":off@0") (i64-vec-ref m0 1) rel-off))
+         (_2 (check-true (cat name ":reset@0") (all-slot? m0 2 12 -1)))
+         (_3 (check-true (cat name ":valid?@0") (not (cc/cidr-valid? v0 0 n0 flags))))
+         (_4 (check-eq (cat name ":wsize@0") (cc/cidr-canonical-wire-size v0 0 n0 flags) want-rc))
+         (v5 (wrapped s 5 4))
+         ((m5 !i64-vec) (cc/cidr-validate-into v5 5 (fx+ 5 n0) flags (fill-i64 (cc/cidr-meta-new) 0 12 999)))
+         (_5 (check-eq (cat name ":rc@5") (i64-vec-ref m5 0) want-rc))
+         (_6 (check-eq (cat name ":off@5") (i64-vec-ref m5 1) (if (fx= want-rc -1) -1 (fx+ 5 rel-off))))
+         (_7 (check-true (cat name ":reset@5") (all-slot? m5 2 12 -1)))
+         (_8 (check-true (cat name ":host-false") (not (cc/cidr-meta-host-bits? m5)))))
+    0))
+
+;; Validate bare IP `s` and assert exact `rc` and relative offset (tested at start=0 and start=3).
+(def- check-ip-err ((name str) (s str) (flags i64) (want-rc i64) (rel-off i64)) -> i64
+  (let* ((v (wrapped s 3 3))
+         (n (len s))
+         ((m !i64-vec) (cc/ip-validate-into v 3 (fx+ 3 n) flags (fill-i64 (cc/cidr-meta-new) 0 12 888)))
+         (_0 (check-eq (cat name ":rc") (i64-vec-ref m 0) want-rc))
+         (_1 (check-eq (cat name ":off") (i64-vec-ref m 1) (if (fx= want-rc -1) -1 (fx+ 3 rel-off))))
+         (_2 (check-true (cat name ":reset") (all-slot? m 2 12 -1)))
+         (_3 (check-true (cat name ":ip-valid?") (not (cc/ip-valid? v 3 (fx+ 3 n) flags)))))
+    0))
+
+;; Assert valid CIDR/IP parse populating exact 12-slot meta (including limbs, masked limbs, host-bits flag).
+(def- check-ok-meta ((name str) (s str) (flags i64) (ver i64) (pfx i64)
+                     (w0 i64) (w1 i64) (w2 i64) (w3 i64)
+                     (nw0 i64) (nw1 i64) (nw2 i64) (nw3 i64) (host-nz bool)) -> i64
+  (let* ((v (wrapped s 4 4))
+         (n (len s))
+         ((m !i64-vec) (cc/cidr-validate-into v 4 (fx+ 4 n) flags (cc/cidr-meta-new)))
+         (_0 (check-eq (cat name ":rc") (i64-vec-ref m 0) 0))
+         (_1 (check-eq (cat name ":meta-rc") (cc/cidr-meta-rc m) 0))
+         (_2 (check-eq (cat name ":off") (i64-vec-ref m 1) (fx+ 4 n)))
+         (_3 (check-eq (cat name ":ver") (i64-vec-ref m 2) ver))
+         (_4 (check-eq (cat name ":pfx") (i64-vec-ref m 3) pfx))
+         (_5 (check-eq (cat name ":w0") (i64-vec-ref m 4) w0))
+         (_6 (check-eq (cat name ":w1") (i64-vec-ref m 5) w1))
+         (_7 (check-eq (cat name ":w2") (i64-vec-ref m 6) w2))
+         (_8 (check-eq (cat name ":w3") (i64-vec-ref m 7) w3))
+         (_9 (check-eq (cat name ":nw0") (i64-vec-ref m 8) nw0))
+         (_10 (check-eq (cat name ":nw1") (i64-vec-ref m 9) nw1))
+         (_11 (check-eq (cat name ":nw2") (i64-vec-ref m 10) nw2))
+         (_12 (check-eq (cat name ":nw3") (i64-vec-ref m 11) nw3))
+         (_13 (check-true (cat name ":host-nz") (equal (cc/cidr-meta-host-bits? m) host-nz)))
+         (_14 (check-true (cat name ":valid?") (cc/cidr-valid? v 4 (fx+ 4 n) flags))))
+    0))
+
+;; Verify canonical and network emission with nonzero sp=3, wp=5, exact-fit check, 1-byte-short canary, and round-trip idempotence.
+(def- check-emit ((name str) (s str) (flags i64) (want-canon str) (want-net str)) -> i64
+  (let* ((src (wrapped s 3 4))
+         (sn (len s))
+         (csz (cc/cidr-canonical-wire-size src 3 (fx+ 3 sn) flags))
+         (nsz (cc/cidr-network-wire-size src 3 (fx+ 3 sn) flags))
+         (_0 (check-eq (cat name ":csz") csz (len want-canon)))
+         (_1 (check-eq (cat name ":nsz") nsz (len want-net)))
+         ;; Exact-fit emit at wp=0
+         ((c0 !u8-vec) (cc/cidr-emit-canonical-into (u8-vec-make csz 165) 0 src 3 (fx+ 3 sn) flags))
+         (_2 (check-str (cat name ":canon-fit") (u8->str c0 0 csz) want-canon))
+         ((n0 !u8-vec) (cc/cidr-emit-network-into (u8-vec-make nsz 165) 0 src 3 (fx+ 3 sn) flags))
+         (_3 (check-str (cat name ":net-fit") (u8->str n0 0 nsz) want-net))
+         ;; Emit at nonzero wp=5 with trailing canary bytes
+         ((c5 !u8-vec) (cc/cidr-emit-canonical-into (u8-vec-make (fx+ csz 10) 165) 5 src 3 (fx+ 3 sn) flags))
+         (_4 (check-true (cat name ":canon-pre-canary") (all-byte? c5 0 5 165)))
+         (_5 (check-str (cat name ":canon-wp5") (u8->str c5 5 (fx+ 5 csz)) want-canon))
+         (_6 (check-true (cat name ":canon-post-canary") (all-byte? c5 (fx+ 5 csz) (fx+ csz 10) 165)))
+         ((n5 !u8-vec) (cc/cidr-emit-network-into (u8-vec-make (fx+ nsz 9) 165) 5 src 3 (fx+ 3 sn) flags))
+         (_7 (check-true (cat name ":net-pre-canary") (all-byte? n5 0 5 165)))
+         (_8 (check-str (cat name ":net-wp5") (u8->str n5 5 (fx+ 5 nsz)) want-net))
+         (_9 (check-true (cat name ":net-post-canary") (all-byte? n5 (fx+ 5 nsz) (fx+ nsz 9) 165)))
+         ;; 1-byte-short buffer must leave ALL bytes untouched
+         ((cs !u8-vec) (cc/cidr-emit-canonical-into (u8-vec-make (fx+ csz 4) 165) 5 src 3 (fx+ 3 sn) flags))
+         (_10 (check-true (cat name ":canon-short-untouched") (all-byte? cs 0 (fx+ csz 4) 165)))
+         ((ns !u8-vec) (cc/cidr-emit-network-into (u8-vec-make (fx+ nsz 4) 165) 5 src 3 (fx+ 3 sn) flags))
+         (_11 (check-true (cat name ":net-short-untouched") (all-byte? ns 0 (fx+ nsz 4) 165)))
+         ;; Idempotence: re-emitting canonical and network output produces identical bytes
+         (cb (str->u8 want-canon))
+         (nb (str->u8 want-net))
+         (_12 (check-eq (cat name ":canon-idem-rc") (cc/cidr-validate cb 0 (u8-vec-len cb) flags) 0))
+         (_13 (check-eq (cat name ":net-idem-rc") (cc/cidr-validate nb 0 (u8-vec-len nb) (cc/FLAG-NONE)) 0))
+         ((ci !u8-vec) (cc/cidr-emit-canonical-into (u8-vec-make csz 165) 0 cb 0 (u8-vec-len cb) flags))
+         (_14 (check-str (cat name ":canon-idem") (u8->str ci 0 csz) want-canon))
+         ((ni !u8-vec) (cc/cidr-emit-network-into (u8-vec-make nsz 165) 0 nb 0 (u8-vec-len nb) (cc/FLAG-NONE)))
+         (_15 (check-str (cat name ":net-idem") (u8->str ni 0 nsz) want-net)))
+    0))
+
+;; Verify bad emitter input/wp leaves destination buffer untouched.
+(def- check-emit-untouched ((name str) (s str) (flags i64) (wp i64) (out-len i64)) -> i64
+  (let* ((src (str->u8 s))
+         ((c0 !u8-vec) (cc/cidr-emit-canonical-into (u8-vec-make out-len 165) wp src 0 (u8-vec-len src) flags))
+         ((n0 !u8-vec) (cc/cidr-emit-network-into (u8-vec-make out-len 165) wp src 0 (u8-vec-len src) flags))
+         (_0 (check-true (cat name ":canon-untouched") (all-byte? c0 0 out-len 165)))
+         (_1 (check-true (cat name ":net-untouched") (all-byte? n0 0 out-len 165))))
+    0))
+
+;; 1. Test flag constants, error messages, bad bounds, conflicting flags, and short meta.
+(def- test-bounds-and-flags () -> i64
+  (let* ((_0 (check-eq "flag-none" (cc/FLAG-NONE) 0))
+         (_1 (check-eq "flag-host" (cc/FLAG-ALLOW-HOST-BITS) 1))
+         (_2 (check-eq "flag-v4" (cc/FLAG-IPV4-ONLY) 2))
+         (_3 (check-eq "flag-v6" (cc/FLAG-IPV6-ONLY) 4))
+         (_4 (check-eq "flag-req-pfx" (cc/FLAG-REQUIRE-PREFIX) 8))
+         (_5 (check-str "msg-0" (cc/cidr-err-msg 0) "ok"))
+         (_6 (check-true "msg-neg" (and (fx> (len (cc/cidr-err-msg -1)) 0)
+                                        (fx> (len (cc/cidr-err-msg -2)) 0)
+                                        (fx> (len (cc/cidr-err-msg -3)) 0)
+                                        (fx> (len (cc/cidr-err-msg -4)) 0)
+                                        (fx> (len (cc/cidr-err-msg -5)) 0)
+                                        (fx> (len (cc/cidr-err-msg -6)) 0)
+                                        (fx> (len (cc/cidr-err-msg -7)) 0)
+                                        (fx> (len (cc/cidr-err-msg -8)) 0)
+                                        (fx> (len (cc/cidr-err-msg -9)) 0)
+                                        (fx> (len (cc/cidr-err-msg -10)) 0)
+                                        (fx> (len (cc/cidr-err-msg -11)) 0)
+                                        (fx> (len (cc/cidr-err-msg -99)) 0))))
+         (v (str->u8 "10.0.0.0/8"))
+         (vn (u8-vec-len v))
+         ;; Bad bounds
+         (_7 (check-eq "start-neg" (cc/cidr-validate v -1 vn 0) -1))
+         (_8 (check-eq "end-over" (cc/cidr-validate v 0 (fx+ vn 1) 0) -1))
+         (_9 (check-eq "start-gt-end" (cc/cidr-validate v 5 4 0) -1))
+         (_10 (check-eq "flags-neg" (cc/cidr-validate v 0 vn -1) -1))
+         (_11 (check-eq "flags-unknown-bit" (cc/cidr-validate v 0 vn 16) -1))
+         (_12 (check-eq "flags-v4-and-v6" (cc/cidr-validate v 0 vn 6) -1))
+         (_13 (check-eq "ip-req-pfx" (if (cc/ip-valid? v 0 vn 8) 0 -1) -1))
+         (_14 (check-ip-err "ip-validate-req-pfx" "10.0.0.1" 8 -1 -1))
+         ;; Short meta vectors (0, 1, 5, 11) cleared to -1
+         ((ms0 !i64-vec) (cc/cidr-validate-into v 0 vn 0 (i64-vec-make 0 77)))
+         (_15 (check-eq "short-meta-0" (cc/cidr-meta-rc ms0) -1))
+         ((ms1 !i64-vec) (cc/cidr-validate-into v 0 vn 0 (i64-vec-make 1 77)))
+         (_16 (check-eq "short-meta-1" (i64-vec-ref ms1 0) -1))
+         ((ms5 !i64-vec) (cc/cidr-validate-into v 0 vn 0 (i64-vec-make 5 77)))
+         (_17 (check-true "short-meta-5" (all-slot? ms5 0 5 -1)))
+         ((ms11 !i64-vec) (cc/cidr-validate-into v 0 vn 0 (i64-vec-make 11 77)))
+         (_18 (check-true "short-meta-11" (all-slot? ms11 0 11 -1)))
+         (_19 (check-eq "short-meta-11-rc" (cc/cidr-meta-rc ms11) -1))
+         ((mip11 !i64-vec) (cc/ip-validate-into v 0 8 0 (i64-vec-make 11 77)))
+         (_20 (check-true "ip-short-meta-11" (all-slot? mip11 0 11 -1)))
+         ;; Emitter bad bounds / wp
+         (_21 (check-emit-untouched "emit-wp-neg" "10.0.0.0/8" 0 -1 32))
+         (_22 (check-emit-untouched "emit-wp-over" "10.0.0.0/8" 0 33 32))
+         (_23 (check-emit-untouched "emit-bad-flags" "10.0.0.0/8" 6 0 32))
+         (_24 (check-emit-untouched "emit-bad-src" "999.0.0.0/8" 0 0 32))
+         (_25 (check-eq "wsize-bad-bounds" (cc/cidr-canonical-wire-size v -1 vn 0) -1))
+         (_26 (check-eq "nwsize-bad-bounds" (cc/cidr-network-wire-size v 0 (fx+ vn 1) 0) -1))
+         (_27 (check-eq "meta-rc-short" (cc/cidr-meta-rc (i64-vec-make 11 0)) -1))
+         (_28 (check-true "meta-hb-short" (not (cc/cidr-meta-host-bits? (i64-vec-make 11 0)))))
+         ;; Emitter bad sp/end
+         ((eb !u8-vec) (cc/cidr-emit-canonical-into (u8-vec-make 16 165) 0 v 8 4 0))
+         (_29 (check-true "emit-sp-gt-end" (all-byte? eb 0 16 165))))
+    0))
+
+;; 2. Test valid IPv4 cases and exact 12-slot metadata.
+(def- test-ipv4-valid () -> i64
+  (let* ((_0 (check-ok-meta "v4-zero-bare" "0.0.0.0" 0 4 -1 0 0 0 0 0 0 0 0 nil))
+         (_1 (check-ok-meta "v4-zero-0" "0.0.0.0/0" 0 4 0 0 0 0 0 0 0 0 0 nil))
+         (_2 (check-ok-meta "v4-max-bare" "255.255.255.255" 0 4 -1 4294967295 0 0 0 4294967295 0 0 0 nil))
+         (_3 (check-ok-meta "v4-max-32" "255.255.255.255/32" 10 4 32 4294967295 0 0 0 4294967295 0 0 0 nil))
+         (_4 (check-ok-meta "v4-10-8" "10.0.0.0/8" 8 4 8 167772160 0 0 0 167772160 0 0 0 nil))
+         (_5 (check-ok-meta "v4-192-24" "192.168.1.0/24" 0 4 24 3232235776 0 0 0 3232235776 0 0 0 nil))
+         (_6 (check-ok-meta "v4-host-24" "192.168.1.5/24" 1 4 24 3232235781 0 0 0 3232235776 0 0 0 t))
+         (_7 (check-ok-meta "v4-host-0" "1.2.3.4/0" 1 4 0 16909060 0 0 0 0 0 0 0 t))
+         (_8 (check-ok-meta "v4-host-1" "128.0.0.1/1" 1 4 1 2147483649 0 0 0 2147483648 0 0 0 t))
+         (_9 (check-ok-meta "v4-host-31" "192.168.1.3/31" 1 4 31 3232235779 0 0 0 3232235778 0 0 0 t))
+         (_10 (check-ok-meta "v4-only-flag" "127.0.0.1" 2 4 -1 2130706433 0 0 0 2130706433 0 0 0 nil))
+         (_11 (check-true "ip-valid-v4" (cc/ip-valid? (str->u8 "192.0.2.1") 0 9 2)))
+         (_12 (check-ok-meta "v4-emit-bndry" "192.168.1.0/25" 0 4 25 3232235776 0 0 0 3232235776 0 0 0 nil))
+         (_13 (check-ok-meta "v4-128-25" "192.168.1.128/25" 0 4 25 3232235904 0 0 0 3232235904 0 0 0 nil)))
+    0))
+
+;; 3. Test valid IPv6 cases including full 128-bit unsigned limbs, embedded IPv4, and prefix masking across all 4 limbs.
+(def- test-ipv6-valid () -> i64
+  (let* ((_0 (check-ok-meta "v6-any" "::" 0 6 -1 0 0 0 0 0 0 0 0 nil))
+         (_1 (check-ok-meta "v6-any-0" "::/0" 12 6 0 0 0 0 0 0 0 0 0 nil))
+         (_2 (check-ok-meta "v6-lo" "::1" 4 6 -1 0 0 0 1 0 0 0 1 nil))
+         (_3 (check-ok-meta "v6-lo-128" "::1/128" 0 6 128 0 0 0 1 0 0 0 1 nil))
+         (_4 (check-ok-meta "v6-max-128" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128" 0 6 128
+                            4294967295 4294967295 4294967295 4294967295
+                            4294967295 4294967295 4294967295 4294967295 nil))
+         (_5 (check-ok-meta "v6-upper" "2001:0DB8::0001" 0 6 -1 536939960 0 0 1 536939960 0 0 1 nil))
+         (_6 (check-ok-meta "v6-full-zeros" "0000:0000:0000:0000:0000:0000:0000:0000" 0 6 -1 0 0 0 0 0 0 0 0 nil))
+         (_7 (check-ok-meta "v6-trail-dc" "fe80::" 0 6 -1 4269801472 0 0 0 4269801472 0 0 0 nil))
+         (_8 (check-ok-meta "v6-fe80-10" "fe80::/10" 0 6 10 4269801472 0 0 0 4269801472 0 0 0 nil))
+         (_9 (check-ok-meta "v6-7-pre-dc" "1:2:3:4:5:6:7::" 0 6 -1 65538 196612 327686 458752 65538 196612 327686 458752 nil))
+         (_10 (check-ok-meta "v6-7-post-dc" "::1:2:3:4:5:6:7" 0 6 -1 1 131075 262149 393223 1 131075 262149 393223 nil))
+         (_11 (check-ok-meta "v6-8-groups" "1:2:3:4:5:6:7:8" 0 6 -1 65538 196612 327686 458760 65538 196612 327686 458760 nil))
+         ;; Embedded IPv4
+         (_12 (check-ok-meta "v6-mapped" "::ffff:192.0.2.128" 0 6 -1 0 0 65535 3221226112 0 0 65535 3221226112 nil))
+         (_13 (check-ok-meta "v6-mapped-120-ok" "::FFFF:192.0.2.0/120" 0 6 120 0 0 65535 3221225984 0 0 65535 3221225984 nil))
+         (_14 (check-ok-meta "v6-mapped-120-hb" "::FFFF:192.0.2.1/120" 1 6 120 0 0 65535 3221225985 0 0 65535 3221225984 t))
+         (_15 (check-ok-meta "v6-mapped-full" "0:0:0:0:0:ffff:192.0.2.1" 0 6 -1 0 0 65535 3221225985 0 0 65535 3221225985 nil))
+         (_16 (check-ok-meta "v6-emb-6" "1:2:3:4:5:6:192.0.2.1" 0 6 -1 65538 196612 327686 3221225985 65538 196612 327686 3221225985 nil))
+         (_17 (check-ok-meta "v6-emb-5dc" "1:2:3:4:5::192.0.2.1" 0 6 -1 65538 196612 327680 3221225985 65538 196612 327680 3221225985 nil))
+         (_18 (check-ok-meta "v6-emb-4dc1" "1:2:3:4::5:192.0.2.1" 0 6 -1 65538 196612 5 3221225985 65538 196612 5 3221225985 nil))
+         (_19 (check-ok-meta "v6-emb-1dc4" "1::2:3:4:5:192.0.2.1" 0 6 -1 65536 131075 262149 3221225985 65536 131075 262149 3221225985 nil))
+         (_20 (check-ok-meta "v6-compat" "::192.0.2.128" 0 6 -1 0 0 0 3221226112 0 0 0 3221226112 nil))
+         ;; Prefix boundaries across all 4 limbs with FLAG-ALLOW-HOST-BITS
+         (_21 (check-ok-meta "v6-pfx-1" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/1" 1 6 1
+                             4294967295 4294967295 4294967295 4294967295 2147483648 0 0 0 t))
+         (_22 (check-ok-meta "v6-pfx-31" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/31" 1 6 31
+                             4294967295 4294967295 4294967295 4294967295 4294967294 0 0 0 t))
+         (_23 (check-ok-meta "v6-pfx-32" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/32" 1 6 32
+                             4294967295 4294967295 4294967295 4294967295 4294967295 0 0 0 t))
+         (_24 (check-ok-meta "v6-pfx-33" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/33" 1 6 33
+                             4294967295 4294967295 4294967295 4294967295 4294967295 2147483648 0 0 t))
+         (_25 (check-ok-meta "v6-pfx-63" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/63" 1 6 63
+                             4294967295 4294967295 4294967295 4294967295 4294967295 4294967294 0 0 t))
+         (_26 (check-ok-meta "v6-pfx-64" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/64" 1 6 64
+                             4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 0 0 t))
+         (_27 (check-ok-meta "v6-pfx-65" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/65" 1 6 65
+                             4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 2147483648 0 t))
+         (_28 (check-ok-meta "v6-pfx-95" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/95" 1 6 95
+                             4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967294 0 t))
+         (_29 (check-ok-meta "v6-pfx-96" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/96" 1 6 96
+                             4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 0 t))
+         (_30 (check-ok-meta "v6-pfx-97" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/97" 1 6 97
+                             4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 2147483648 t))
+         (_31 (check-ok-meta "v6-pfx-127" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/127" 1 6 127
+                             4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967295 4294967294 t))
+         (_32 (check-ok-meta "v6-pfx-0" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/0" 1 6 0
+                             4294967295 4294967295 4294967295 4294967295 0 0 0 0 t))
+         (_33 (check-true "ip-valid-v6" (cc/ip-valid? (str->u8 "2001:db8::1") 0 11 4))))
+    0))
+
+;; 4a. Test hostile inputs for errors -2..-6, left-to-right priority, and 46-byte scan limits.
+(def- test-hostile-addr-and-scan () -> i64
+  (let* (;; -2 empty / missing address
+         (_0 (check-err-at "empty" "" 0 -2 0))
+         (_1 (check-err-at "slash-only" "/24" 0 -2 0))
+         ;; -3 invalid characters (space, sign, zone ID, control)
+         (_2 (check-err-at "lead-space" " 1.2.3.4" 0 -3 0))
+         (_3 (check-err-at "trail-space" "1.2.3.4 " 0 -3 7))
+         (_4 (check-err-at "plus-sign" "+1.2.3.4" 0 -3 0))
+         (_5 (check-err-at "minus-sign" "-1.2.3.4" 0 -3 0))
+         (_6 (check-err-at "v4-tab" "1.2.3.4\t" 0 -3 7))
+         (_7 (check-err-at "v6-zone" "fe80::1%eth0" 0 -3 7))
+         (_8 (check-err-at "v6-zone-slash" "fe80::1%eth0/999" 0 -3 7))
+         (_9 (check-err-at "v6-lead-space" " ::1" 0 -3 0))
+         (_10 (check-err-at "v6-trail-space" "::1 " 0 -3 3))
+         (_11 (check-err-at "v6-plus" "+::1" 0 -3 0))
+         (_12 (check-err-at "v4-space-mid" "1.2 .3.4" 0 -3 3))
+         ;; -4 invalid IPv4 octet
+         (_13 (check-err-at "v4-lz-01" "01.2.3.4" 0 -4 1))
+         (_14 (check-err-at "v4-lz-00" "00.2.3.4" 0 -4 1))
+         (_15 (check-err-at "v4-lz-000" "000.2.3.4" 0 -4 1))
+         (_16 (check-err-at "v4-lz-o1" "1.02.3.4" 0 -4 3))
+         (_17 (check-err-at "v4-lz-o2" "1.2.00.4" 0 -4 5))
+         (_18 (check-err-at "v4-lz-o3" "1.2.3.04" 0 -4 7))
+         (_19 (check-err-at "v4-4dig-o0" "1234.1.2.3" 0 -4 3))
+         (_20 (check-err-at "v4-4dig-o1" "1.2345.3.4" 0 -4 5))
+         (_21 (check-err-at "v4-4dig-o3" "1.2.3.1234" 0 -4 9))
+         (_21b (check-err-at "v4-456-o3" "1.2.3.4567" 0 -4 6))
+         (_22 (check-err-at "v4-256-o0" "256.0.0.1" 0 -4 0))
+         (_23 (check-err-at "v4-256-o1" "1.256.0.1" 0 -4 2))
+         (_24 (check-err-at "v4-256-o2" "1.2.256.1" 0 -4 4))
+         (_25 (check-err-at "v4-256-o3" "1.2.3.256" 0 -4 6))
+         (_26 (check-err-at "v4-hex-o0" "0a1.2.3.4" 0 -4 1))
+         (_27 (check-err-at "v4-alpha-o1" "1.2g.3.4" 0 -4 3))
+         (_28 (check-err-at "v4-l2r-pfx" "1.2.999.4/99" 0 -4 4))
+         (_29 (check-ip-err "ip-v4-l2r" "1.2.999.4/24" 0 -4 4))
+         (_30 (check-err-at "v4-5dig-only" "12345" 0 -4 3))
+         ;; -5 invalid IPv4 separator / count
+         (_31 (check-err-at "v4-lead-dot" ".1.2.3.4" 0 -5 0))
+         (_32 (check-err-at "v4-dbl-dot" "1..2.3.4" 0 -5 2))
+         (_33 (check-err-at "v4-trail-dot" "1.2.3." 0 -5 6))
+         (_34 (check-err-at "v4-3-octs" "1.2.3" 0 -5 5))
+         (_35 (check-err-at "v4-1-oct" "123" 0 -5 3))
+         (_36 (check-err-at "v4-5-octs" "1.2.3.4.5" 0 -5 7))
+         ;; -6 invalid IPv6 hextet
+         (_37 (check-err-at "v6-bad-g" "2001:db8:g::1" 0 -6 9))
+         (_38 (check-err-at "v6-5dig-mid" "2001:0db80::1" 0 -6 9))
+         (_39 (check-err-at "v6-5dig-start" "12345::1" 0 -6 4))
+         (_40 (check-err-at "v6-5dig-hex" "1234a::1" 0 -6 4))
+         (_41 (check-err-at "v6-5dig-l2r" "2001:0db80::1/999" 0 -6 9))
+         (_42 (check-err-at "v6-only-5dig" "12345" 4 -6 4))
+         (_43 (check-err-at "v6-only-bad-dot" "0a1.2.3.4" 4 -4 1))
+         ;; M1: left-to-right first-octet / later-octet consistency across all flags (0, 2, 4)
+         (_m1_0 (check-err-at "m1-01pct-o0-f0" "01%.1.1.1" 0 -4 1))
+         (_m1_1 (check-err-at "m1-01pct-o1-f0" "1.01%.1.1" 0 -4 3))
+         (_m1_2 (check-err-at "m1-01pct-o0-f2" "01%.1.1.1" 2 -4 1))
+         (_m1_3 (check-err-at "m1-01pct-o1-f2" "1.01%.1.1" 2 -4 3))
+         (_m1_4 (check-err-at "m1-01pct-o0-f4" "01%.1.1.1" 4 -4 1))
+         (_m1_5 (check-err-at "m1-01pct-o1-f4" "1.01%.1.1" 4 -4 3))
+         (_m1_6 (check-err-at "m1-256g-o0-f0" "256g.0.0.1" 0 -4 0))
+         (_m1_7 (check-err-at "m1-256g-o1-f0" "1.256g.1.1" 0 -4 2))
+         (_m1_8 (check-err-at "m1-256g-o0-f2" "256g.0.0.1" 2 -4 0))
+         (_m1_9 (check-err-at "m1-256g-o1-f2" "1.256g.1.1" 2 -4 2))
+         (_m1_10 (check-err-at "m1-256g-o0-f4" "256g.0.0.1" 4 -4 0))
+         (_m1_11 (check-err-at "m1-256g-o1-f4" "1.256g.1.1" 4 -4 2))
+         (_m1_12 (check-err-at "m1-1g-col2-f0" "1g:2" 0 -6 1))
+         (_m1_13 (check-err-at "m1-1g-col2-f2" "1g:2" 2 -6 1))
+         (_m1_14 (check-err-at "m1-1g-col2-f4" "1g:2" 4 -6 1))
+         (_m1_15 (check-err-at "m1-1g-dc-f0" "1g::" 0 -6 1))
+         (_m1_16 (check-err-at "m1-1g-dc-f2" "1g::" 2 -6 1))
+         (_m1_17 (check-err-at "m1-1g-dc-f4" "1g::" 4 -6 1))
+         (_m1_18 (check-err-at "m1-pfx33g-f0" "1.1.1.1/33g" 0 -9 10))
+         (_m1_19 (check-err-at "m1-pfx33g-f2" "1.1.1.1/33g" 2 -9 10))
+         (_m1_20 (check-err-at "m1-pfx33g-f4" "1.1.1.1/33g" 4 -11 0))
+         (_m1_21 (check-err-at "m1-g-slash-col-f0" "1g/2:3" 0 -4 1))
+         (_m1_22 (check-err-at "m1-g-slash-col-f2" "1g/2:3" 2 -4 1))
+         (_m1_23 (check-err-at "m1-g-slash-col-f4" "1g/2:3" 4 -6 1))
+         (_m1_24 (check-err-at "m1-g-o0" "g.1.1.1" 0 -4 0))
+         (_m1_25 (check-err-at "m1-g-o1" "1.g.1.1" 0 -4 2))
+         (_m1_26 (check-err-at "m1-g-v6-o0" "g::1" 0 -6 0))
+         (_m1_27 (check-err-at "m1-g-v6-o1" "1:g::1" 0 -6 2))
+         (_m1_28 (check-err-at "m1-0a1-o1-f4" "1.0a1.2.3" 4 -4 3))
+         (_m1_29 (check-err-at "m1-hex-5-f0" "abcde" 0 -6 4))
+         (_m1_30 (check-err-at "m1-hex-4-f0" "abcd" 0 -7 4))
+         ;; L1: max 45-byte IPv6+embedded-IPv4 literal followed by `/` at offset 45
+         (_l1_max (check-ok-meta "l1-max-45-pfx"
+                                 "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255/128" 0 6 128
+                                 4294967295 4294967295 4294967295 4294967295
+                                 4294967295 4294967295 4294967295 4294967295 nil))
+         ;; L1: large 1 MiB buffer of 'g' rejects immediately at offset `start`
+         (huge-g (u8-vec-make 1048576 103))
+         ((mh0 !i64-vec) (cc/cidr-validate-into huge-g 0 1048576 0 (cc/cidr-meta-new)))
+         (_l1_0 (check-eq "l1-huge-g-rc@0" (i64-vec-ref mh0 0) -4))
+         (_l1_1 (check-eq "l1-huge-g-off@0" (i64-vec-ref mh0 1) 0))
+         ((mh5 !i64-vec) (cc/cidr-validate-into huge-g 5 1048576 4 (cc/cidr-meta-new)))
+         (_l1_2 (check-eq "l1-huge-g-rc@5" (i64-vec-ref mh5 0) -6))
+         (_l1_3 (check-eq "l1-huge-g-off@5" (i64-vec-ref mh5 1) 5))
+         (huge-1 (u8-vec-make 1048576 49))
+         ((mh1 !i64-vec) (cc/cidr-validate-into huge-1 5 1048576 0 (cc/cidr-meta-new)))
+         (_l1_4 (check-eq "l1-huge-1-rc@5" (i64-vec-ref mh1 0) -4))
+         (_l1_5 (check-eq "l1-huge-1-off@5" (i64-vec-ref mh1 1) 8))
+         ;; 46-byte family-scan boundary (tested at start=0 and start=5 with 0xA5 sentinels)
+         (_s46_0 (check-err-at "scan-46-colon-f0"
+                               "1111111111111111111111111111111111111111111111:" 0 -4 3))
+         (_s45_0 (check-err-at "scan-45-colon-f0"
+                               "111111111111111111111111111111111111111111111:" 0 -6 4))
+         (_s46_4 (check-err-at "scan-46-dot-f4"
+                               "1111111111111111111111111111111111111111111111." 4 -6 4))
+         (_s45_4 (check-err-at "scan-45-dot-f4"
+                               "111111111111111111111111111111111111111111111." 4 -4 3)))
+    0))
+
+;; 4b. Test hostile inputs for errors -7..-11 (IPv6 syntax, embedded IPv4, prefix, host bits, family).
+(def- test-hostile-v6-and-prefix () -> i64
+  (let* (;; -7 invalid IPv6 colon / compression
+         (_44 (check-err-at "v6-lone-col" ":" 0 -7 0))
+         (_45 (check-err-at "v6-lead-col" ":1::" 0 -7 0))
+         (_46 (check-err-at "v6-trail-col" "1::2:" 0 -7 4))
+         (_47 (check-err-at "v6-7-trail-col" "1:2:3:4:5:6:7:" 0 -7 13))
+         (_48 (check-err-at "v6-triple-start" ":::" 0 -7 2))
+         (_49 (check-err-at "v6-triple-1" ":::1" 0 -7 2))
+         (_50 (check-err-at "v6-triple-mid" "1:::2" 0 -7 3))
+         (_51 (check-err-at "v6-dbl-dc" "1::2::3" 0 -7 4))
+         (_52 (check-err-at "v6-dbl-dc-end" "::1::" 0 -7 3))
+         (_53 (check-err-at "v6-too-few" "1:2:3" 0 -7 5))
+         (_54 (check-err-at "v6-9-groups" "1:2:3:4:5:6:7:8:9" 0 -7 15))
+         (_55 (check-err-at "v6-8-plus-dc" "1:2:3:4:5:6:7:8::" 0 -7 15))
+         (_56 (check-err-at "v6-7dc1" "1:2:3:4:5:6:7::8" 0 -7 15))
+         (_57 (check-err-at "v6-dc8" "::1:2:3:4:5:6:7:8" 0 -7 15))
+         (_58 (check-err-at "v6-1dc7" "1::2:3:4:5:6:7:8" 0 -7 14))
+         (_59 (check-err-at "v6-only-incomplete" "1234" 4 -7 4))
+         ;; -8 invalid embedded IPv4 in IPv6
+         (_60 (check-err-at "v6-emb-5" "1:2:3:4:5:192.0.2.1" 0 -8 19))
+         (_61 (check-err-at "v6-emb-7" "1:2:3:4:5:6:7:192.0.2.1" 0 -8 14))
+         (_62 (check-err-at "v6-emb-6dc" "1:2:3:4:5:6::192.0.2.1" 0 -8 13))
+         (_63 (check-err-at "v6-emb-3dc3" "1:2:3::4:5:6:192.0.2.1" 0 -8 13))
+         (_64 (check-err-at "v6-emb-trail" "::ffff:192.0.2.1:0" 0 -8 16))
+         (_65 (check-err-at "v6-emb-lz" "::ffff:01.2.3.4" 0 -8 8))
+         (_66 (check-err-at "v6-emb-256" "::ffff:192.0.2.256" 0 -8 15))
+         (_67 (check-err-at "v6-emb-3oct" "::ffff:1.2.3" 0 -8 12))
+         (_68 (check-err-at "v6-emb-tdot" "::ffff:192.0.2." 0 -8 15))
+         (_69 (check-err-at "v6-emb-dot0" "1:.1.2.3.4" 0 -8 2))
+         ;; -9 prefix errors
+         (_70 (check-err-at "v4-pfx-empty" "1.2.3.4/" 0 -9 8))
+         (_71 (check-err-at "v4-pfx-01" "1.2.3.4/01" 0 -9 9))
+         (_72 (check-err-at "v4-pfx-00" "1.2.3.4/00" 0 -9 9))
+         (_73 (check-err-at "v4-pfx-33" "1.2.3.4/33" 0 -9 8))
+         (_74 (check-err-at "v4-pfx-128" "1.2.3.4/128" 0 -9 8))
+         (_75 (check-err-at "v4-pfx-1000" "1.2.3.4/1000" 0 -9 11))
+         (_76 (check-err-at "v4-pfx-alpha" "1.2.3.4/2a" 0 -9 9))
+         (_77 (check-err-at "v4-pfx-neg" "1.2.3.4/-1" 0 -9 8))
+         (_78 (check-err-at "v4-pfx-plus" "1.2.3.4/+8" 0 -9 8))
+         (_79 (check-err-at "v4-pfx-dbl-slash" "1.2.3.4/24/8" 0 -9 10))
+         (_80 (check-err-at "v4-pfx-space" "1.2.3.4/ 8" 0 -9 8))
+         (_81 (check-err-at "v4-req-pfx-miss" "1.2.3.4" 8 -9 7))
+         (_82 (check-ip-err "ip-v4-with-pfx" "1.2.3.4/24" 0 -9 7))
+         (_83 (check-err-at "v6-pfx-empty" "::/" 0 -9 3))
+         (_84 (check-err-at "v6-pfx-01" "::/01" 0 -9 4))
+         (_85 (check-err-at "v6-pfx-00" "::/00" 0 -9 4))
+         (_86 (check-err-at "v6-pfx-129" "::/129" 0 -9 3))
+         (_87 (check-err-at "v6-pfx-1000" "::/1000" 0 -9 6))
+         (_88 (check-err-at "v6-pfx-alpha" "::/6a" 0 -9 4))
+         (_89 (check-err-at "v6-pfx-dbl-slash" "::/64/32" 0 -9 5))
+         (_90 (check-err-at "v6-req-pfx-miss" "::1" 8 -9 3))
+         (_91 (check-ip-err "ip-v6-with-pfx" "::1/128" 0 -9 3))
+         ;; -10 host bits nonzero without FLAG-ALLOW-HOST-BITS
+         (_92 (check-err-at "v4-hb-24" "192.168.1.1/24" 0 -10 0))
+         (_93 (check-err-at "v4-hb-8" "10.0.0.1/8" 0 -10 0))
+         (_94 (check-err-at "v4-hb-0" "0.0.0.1/0" 0 -10 0))
+         (_95 (check-err-at "v4-hb-31" "192.168.1.1/31" 0 -10 0))
+         (_96 (check-err-at "v6-hb-0" "::1/0" 0 -10 0))
+         (_97 (check-err-at "v6-hb-127" "::1/127" 0 -10 0))
+         (_98 (check-err-at "v6-hb-32" "2001:db8::1/32" 0 -10 0))
+         (_99 (check-err-at "v6-hb-48" "2001:db8:0:1::/48" 0 -10 0))
+         (_100 (check-err-at "v6-hb-64" "2001:db8::1:0:0:0/64" 0 -10 0))
+         (_101 (check-err-at "v6-hb-112" "2001:db8::ffff:1/112" 0 -10 0))
+         (_101b (check-err-at "v6-hb-111" "2001:db8::ffff:0/111" 0 -10 0))
+         (_102 (check-err-at "v6-hb-mapped" "::ffff:192.0.2.1/120" 0 -10 0))
+         ;; -11 family mismatch
+         (_103 (check-err-at "fam-v4-in-v6only" "1.2.3.4" 4 -11 0))
+         (_104 (check-err-at "fam-v4pfx-in-v6only" "1.2.3.0/24" 4 -11 0))
+         (_105 (check-err-at "fam-v6-in-v4only" "2001:db8::1" 2 -11 0))
+         (_106 (check-err-at "fam-v6pfx-in-v4only" "::/0" 2 -11 0))
+         (_107 (check-err-at "v4-5dig-dot" "12345.1.2.3" 0 -4 3))
+         (_108 (check-err-at "v6-dbl-dc-0" "0::1::2" 0 -7 4))
+         (_109 (check-err-at "v4-pfx-000" "1.2.3.4/000" 0 -9 9))
+         (_110 (check-err-at "v6-emb-5-badv4" "1:2:3:4:5:999.2.3.4" 0 -8 10))
+         (_111 (check-err-at "v6-7-non-hex" "2001:db8:0:0:0:0:0:g" 0 -6 19))
+         (_112 (check-err-at "v6-zone-25" "fe80::1%25eth0" 0 -3 7))
+         (_113 (check-err-at "v4-neg-mid" "1.2.-3.4" 0 -3 4))
+         (_114 (check-err-at "v6-emb-dot-end" "1:2:3:4:5:6:1.2.3.4." 0 -8 19)))
+    0))
+
+;; 4. Test hostile inputs, every error code -2..-11, exact absolute offsets, and left-to-right priority.
+(def- test-hostile-and-errors () -> i64
+  (let* ((_0 (test-hostile-addr-and-scan))
+         (_1 (test-hostile-v6-and-prefix)))
+    0))
+
+;; 5. Test RFC 5952 canonical and network emitters (including nonzero sp/wp, exact-fit, canaries).
+(def- test-emitters () -> i64
+  (let* ((_0 (check-emit "e-v4-zero" "0.0.0.0/0" 0 "0.0.0.0/0" "0.0.0.0/0"))
+         (_1 (check-emit "e-v4-max" "255.255.255.255/32" 0 "255.255.255.255/32" "255.255.255.255/32"))
+         (_2 (check-emit "e-v4-bare" "192.168.1.5" 0 "192.168.1.5" "192.168.1.5"))
+         (_3 (check-emit "e-v4-hb" "192.168.100.200/24" 1 "192.168.100.200/24" "192.168.100.0/24"))
+         (_4 (check-emit "e-v4-hb0" "1.2.3.4/0" 1 "1.2.3.4/0" "0.0.0.0/0"))
+         (_5 (check-emit "e-v6-any" "0:0:0:0:0:0:0:0" 0 "::" "::"))
+         (_6 (check-emit "e-v6-any0" "0000:0000:0000:0000:0000:0000:0000:0000/0" 0 "::/0" "::/0"))
+         (_7 (check-emit "e-v6-lo" "0:0:0:0:0:0:0:1" 0 "::1" "::1"))
+         (_8 (check-emit "e-v6-trail" "fe80:0:0:0:0:0:0:0" 0 "fe80::" "fe80::"))
+         (_9 (check-emit "e-v6-single-zero" "2001:db8:0:1:1:1:1:1" 0 "2001:db8:0:1:1:1:1:1" "2001:db8:0:1:1:1:1:1"))
+         (_10 (check-emit "e-v6-longest" "2001:0:0:1:0:0:0:1" 0 "2001:0:0:1::1" "2001:0:0:1::1"))
+         (_11 (check-emit "e-v6-tie-left" "2001:db8:0:0:1:0:0:1" 0 "2001:db8::1:0:0:1" "2001:db8::1:0:0:1"))
+         (_12 (check-emit "e-v6-lower-strip" "2001:0DB8:0000:0000:00AB:0000:0000:0001" 0
+                          "2001:db8::ab:0:0:1" "2001:db8::ab:0:0:1"))
+         (_13 (check-emit "e-v6-mapped-hex" "0:0:0:0:0:FFFF:c000:0280" 0
+                          "::ffff:192.0.2.128" "::ffff:192.0.2.128"))
+         (_14 (check-emit "e-v6-mapped-hb" "::FFFF:192.0.2.1/120" 1
+                          "::ffff:192.0.2.1/120" "::ffff:192.0.2.0/120"))
+         (_15 (check-emit "e-v6-mapped-96" "::ffff:192.0.2.1/96" 1
+                          "::ffff:192.0.2.1/96" "::ffff:0.0.0.0/96"))
+         (_16 (check-emit "e-v6-mapped-64" "::ffff:192.0.2.1/64" 1
+                          "::ffff:192.0.2.1/64" "::/64"))
+         (_17 (check-emit "e-v6-compat" "::192.0.2.128" 0 "::c000:280" "::c000:280"))
+         (_18 (check-emit "e-v6-net-shrink" "2001:db8:0:1::1/32" 1
+                          "2001:db8:0:1::1/32" "2001:db8::/32"))
+         (_19 (check-emit "e-v6-all-f" "FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF:FFFF/128" 0
+                          "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"
+                          "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"))
+         (_20 (check-emit "e-v6-two-digits" "000a:0010:0100:1000:0000:000f:00ff:0fff" 0
+                          "a:10:100:1000:0:f:ff:fff" "a:10:100:1000:0:f:ff:fff"))
+         (_21 (check-emit "e-v4-dec-bndry" "9.10.99.100/9" 1 "9.10.99.100/9" "9.0.0.0/9"))
+         (_22 (check-emit "e-v4-dec-200" "199.200.254.255/10" 1 "199.200.254.255/10" "199.192.0.0/10"))
+         (_23 (check-emit "e-v6-right-longer" "2001:db8:0:0:1:0:0:0" 0 "2001:db8:0:0:1::" "2001:db8:0:0:1::"))
+         (_24 (check-emit "e-v6-collapse-zero" "2001:db8::0:0:0:1" 0 "2001:db8::1" "2001:db8::1"))
+         (_25 (check-emit "e-v6-mapped-zero" "::ffff:0.0.0.0" 0 "::ffff:0.0.0.0" "::ffff:0.0.0.0"))
+         (_26 (check-emit "e-v6-mapped-bcast" "::ffff:255.255.255.255" 0
+                          "::ffff:255.255.255.255" "::ffff:255.255.255.255"))
+         (_27 (check-emit "e-v6-max-len" "1234:5678:9abc:def0:fedc:ba98:7654:3210/128" 0
+                          "1234:5678:9abc:def0:fedc:ba98:7654:3210/128"
+                          "1234:5678:9abc:def0:fedc:ba98:7654:3210/128"))
+         (_28 (check-emit "e-v6-zero-32" "0000:0000:0000:0000:0000:0000:0000:0001" 0 "::1" "::1"))
+         (_29 (check-emit "e-v4-zero-32" "0.0.0.0/32" 0 "0.0.0.0/32" "0.0.0.0/32"))
+         (_30 (check-emit "e-v6-zero-128" "::/128" 0 "::/128" "::/128")))
+    0))
+
+;; 6. Differential parity against lib/net_mods/cidr.aln across valid IP, valid CIDR, and invalid inputs.
+(def- diff-check-ip-one ((s str)) -> i64
+  (let* ((v (str->u8 s))
+         (n (u8-vec-len v))
+         ((m !i64-vec) (cc/ip-validate-into v 0 n 0 (cc/cidr-meta-new)))
+         (got-ok (fx>= (i64-vec-ref m 0) 0))
+         (r (ref/ip-parse s)))
+    (match r
+      ((res/Err _)
+       (check-true (cat "diff-ip-err:" s) (not got-ok)))
+      ((res/Ok addr)
+       (let* ((want-ver (if (fx= (ref/ipaddr-width addr) 32) 4 6))
+              (sz (cc/cidr-canonical-wire-size v 0 n 0))
+              ((ob !u8-vec) (cc/cidr-emit-canonical-into (u8-vec-make sz 165) 0 v 0 n 0))
+              (_0 (check-true (cat "diff-ip-ok:" s) got-ok))
+              (_1 (check-eq (cat "diff-ip-ver:" s) (i64-vec-ref m 2) want-ver))
+              (_2 (check-eq (cat "diff-ip-pfx:" s) (i64-vec-ref m 3) -1))
+              (_3 (check-eq (cat "diff-ip-w0:" s) (i64-vec-ref m 4) (ref/ipaddr-w0 addr)))
+              (_4 (check-eq (cat "diff-ip-w1:" s) (i64-vec-ref m 5) (ref/ipaddr-w1 addr)))
+              (_5 (check-eq (cat "diff-ip-w2:" s) (i64-vec-ref m 6) (ref/ipaddr-w2 addr)))
+              (_6 (check-eq (cat "diff-ip-w3:" s) (i64-vec-ref m 7) (ref/ipaddr-w3 addr)))
+              (_7 (check-str (cat "diff-ip-fmt:" s) (u8->str ob 0 sz) (ref/ip-format addr))))
+         0)))))
+
+;; Differential parity for strict and non-strict CIDR strings against lib/net_mods/cidr.aln.
+(def- diff-check-cidr-one ((s str)) -> i64
+  (let* ((v (str->u8 s))
+         (n (u8-vec-len v))
+         ;; Strict mode (network-only)
+         (got-strict (cc/cidr-valid? v 0 n (cc/FLAG-REQUIRE-PREFIX)))
+         (r-strict (ref/cidr-parse-strict s))
+         (_s (match r-strict
+               ((res/Err _) (check-true (cat "diff-cidr-strict-err:" s) (not got-strict)))
+               ((res/Ok _) (check-true (cat "diff-cidr-strict-ok:" s) got-strict))))
+         ;; Host-bits allowed mode
+         (fl (fxor (cc/FLAG-REQUIRE-PREFIX) (cc/FLAG-ALLOW-HOST-BITS)))
+         ((m !i64-vec) (cc/cidr-validate-into v 0 n fl (cc/cidr-meta-new)))
+         (got-ok (fx>= (i64-vec-ref m 0) 0))
+         (r (ref/cidr-parse s)))
+    (match r
+      ((res/Err _)
+       (check-true (cat "diff-cidr-err:" s) (not got-ok)))
+      ((res/Ok c)
+       (let* ((net (ref/cidr-network c))
+              (nsz (cc/cidr-network-wire-size v 0 n fl))
+              ((ob !u8-vec) (cc/cidr-emit-network-into (u8-vec-make nsz 165) 0 v 0 n fl))
+              (_0 (check-true (cat "diff-cidr-ok:" s) got-ok))
+              (_1 (check-eq (cat "diff-cidr-pfx:" s) (i64-vec-ref m 3) (ref/cidr-prefix c)))
+              (_2 (check-eq (cat "diff-cidr-nw0:" s) (i64-vec-ref m 8) (ref/ipaddr-w0 net)))
+              (_3 (check-eq (cat "diff-cidr-nw1:" s) (i64-vec-ref m 9) (ref/ipaddr-w1 net)))
+              (_4 (check-eq (cat "diff-cidr-nw2:" s) (i64-vec-ref m 10) (ref/ipaddr-w2 net)))
+              (_5 (check-eq (cat "diff-cidr-nw3:" s) (i64-vec-ref m 11) (ref/ipaddr-w3 net)))
+              (_6 (check-str (cat "diff-cidr-fmt:" s) (u8->str ob 0 nsz) (ref/cidr-format c))))
+         0)))))
+
+;; Apply `diff-check-ip-one` across a list of IP test strings.
+(def- diff-ip-list ((xs (list str))) -> i64
+  (if (null xs) 0 (let ((_ (diff-check-ip-one (car xs)))) (diff-ip-list (cdr xs)))))
+
+;; Apply `diff-check-cidr-one` across a list of CIDR test strings.
+(def- diff-cidr-list ((xs (list str))) -> i64
+  (if (null xs) 0 (let ((_ (diff-check-cidr-one (car xs)))) (diff-cidr-list (cdr xs)))))
+
+;; Run differential parity corpus against `lib/net_mods/cidr.aln`.
+(def- test-differential () -> i64
+  (let* ((_0 (diff-ip-list
+               (list "0.0.0.0" "10.0.0.1" "127.0.0.1" "192.168.1.254" "255.255.255.255"
+                     "::" "::1" "fe80::1" "2001:db8::" "2001:0DB8::0001"
+                     "2001:db8:0:1:1:1:1:1" "2001:0:0:1:0:0:0:1" "2001:db8:0:0:1:0:0:1"
+                     "0:0:0:0:0:ffff:192.0.2.128" "::FFFF:192.0.2.1" "::192.0.2.128"
+                     "1:2:3:4:5:6:192.0.2.1" "1:2:3:4:5::192.0.2.1" "1:2:3:4::5:192.0.2.1"
+                     "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" "64:ff9b::192.0.2.1"
+                     "" "01.2.3.4" "256.0.0.1" "1.2.3" "1.2.3.4.5" "1.2.3.4 "
+                     ":" ":1::" "1::2:" ":::" "1::2::3" "1:2:3:4:5:6:7:8:9"
+                     "2001:db8:g::1" "2001:0db80::1" "fe80::1%eth0"
+                     "1:2:3:4:5:192.0.2.1" "1:2:3:4:5:6::192.0.2.1" "::ffff:01.2.3.4"
+                     "::ffff:192.0.2.1:0" "1.2.3.4/24")))
+         (_1 (diff-cidr-list
+               (list "0.0.0.0/0" "1.2.3.4/0" "10.0.0.0/8" "10.1.2.3/8" "172.16.0.0/12"
+                     "192.168.1.0/24" "192.168.1.55/24" "255.255.255.255/32" "192.168.1.3/31"
+                     "::/0" "::1/0" "::1/128" "fe80::/10" "fe80::1/10"
+                     "2001:db8::/32" "2001:db8:0:1::1/32" "2001:db8::1/48"
+                     "::ffff:192.0.2.0/120" "::ffff:192.0.2.1/120" "::ffff:192.0.2.1/96"
+                     "::ffff:192.0.2.1/64" "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"
+                     "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/63"
+                     "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/65"
+                     "192.168.1.0" "::1" "10.0.0.0/" "10.0.0.0/01" "10.0.0.0/33"
+                     "::/129" "::/00" "10.0.0.0/24/8" "/24" "fe80::1%eth0/64"))))
+    0))
+
+;; 7. Reusable 12-slot meta reset across alternating valid and invalid calls.
+(def- test-meta-reuse () -> i64
+  (let* ((v-ok (str->u8 "2001:db8::1/64"))
+         (v-bad (str->u8 "192.168.1.1/24"))
+         (v-ok4 (str->u8 "10.20.30.0/24"))
+         ((m0 !i64-vec) (cc/cidr-meta-new))
+         ((m1 !i64-vec) (cc/cidr-validate-into v-ok 0 (u8-vec-len v-ok) 1 m0))
+         (_0 (check-eq "reuse-1-rc" (i64-vec-ref m1 0) 0))
+         (_1 (check-eq "reuse-1-ver" (i64-vec-ref m1 2) 6))
+         (_2 (check-true "reuse-1-hb" (cc/cidr-meta-host-bits? m1)))
+         ((m2 !i64-vec) (cc/cidr-validate-into v-bad 0 (u8-vec-len v-bad) 0 m1))
+         (_3 (check-eq "reuse-2-rc" (i64-vec-ref m2 0) -10))
+         (_4 (check-eq "reuse-2-off" (i64-vec-ref m2 1) 0))
+         (_5 (check-true "reuse-2-reset" (all-slot? m2 2 12 -1)))
+         (_6 (check-true "reuse-2-hb" (not (cc/cidr-meta-host-bits? m2))))
+         ((m3 !i64-vec) (cc/cidr-validate-into v-ok4 0 (u8-vec-len v-ok4) 8 m2))
+         (_7 (check-eq "reuse-3-rc" (i64-vec-ref m3 0) 0))
+         (_8 (check-eq "reuse-3-ver" (i64-vec-ref m3 2) 4))
+         (_9 (check-eq "reuse-3-pfx" (i64-vec-ref m3 3) 24))
+         (_10 (check-eq "reuse-3-w1" (i64-vec-ref m3 5) 0))
+         (_11 (check-eq "reuse-3-nw1" (i64-vec-ref m3 9) 0))
+         (_12 (check-true "reuse-3-hb" (not (cc/cidr-meta-host-bits? m3))))
+         ;; Verify ip-validate-into populates full 12-slot meta on valid bare IPv4 and IPv6
+         (bv4 (str->u8 "192.0.2.42"))
+         ((m4 !i64-vec) (cc/ip-validate-into bv4 0 (u8-vec-len bv4) 2 m3))
+         (_13 (check-eq "ip-ok4-rc" (i64-vec-ref m4 0) 0))
+         (_14 (check-eq "ip-ok4-ver" (i64-vec-ref m4 2) 4))
+         (_15 (check-eq "ip-ok4-pfx" (i64-vec-ref m4 3) -1))
+         (_16 (check-eq "ip-ok4-w0" (i64-vec-ref m4 4) 3221226026))
+         (_17 (check-eq "ip-ok4-nw0" (i64-vec-ref m4 8) 3221226026))
+         (_18 (check-true "ip-ok4-hb" (not (cc/cidr-meta-host-bits? m4))))
+         (bv6 (str->u8 "2001:db8::42"))
+         ((m5 !i64-vec) (cc/ip-validate-into bv6 0 (u8-vec-len bv6) 4 m4))
+         (_19 (check-eq "ip-ok6-rc" (i64-vec-ref m5 0) 0))
+         (_20 (check-eq "ip-ok6-ver" (i64-vec-ref m5 2) 6))
+         (_21 (check-eq "ip-ok6-pfx" (i64-vec-ref m5 3) -1))
+         (_22 (check-eq "ip-ok6-w0" (i64-vec-ref m5 4) 536939960))
+         (_23 (check-eq "ip-ok6-w3" (i64-vec-ref m5 7) 66))
+         (_24 (check-eq "ip-ok6-nw3" (i64-vec-ref m5 11) 66))
+         (_25 (check-true "ip-ok6-hb" (not (cc/cidr-meta-host-bits? m5)))))
+    0))
+
+;; Zero-alloc steady-state loop validating and emitting into reused buffers.
+(def- gc-probe-loop ((i i64) (n i64) (src &u8-vec) (slen i64) (out !u8-vec) (meta !i64-vec)) -> i64
+  (if (fx>= i n)
+    (i64-vec-ref meta 0)
+    (let* (((m1 !i64-vec) (cc/cidr-validate-into src 0 slen 1 meta))
+           ((o1 !u8-vec) (cc/cidr-emit-canonical-into out 0 src 0 slen 1))
+           ((o2 !u8-vec) (cc/cidr-emit-network-into o1 0 src 0 slen 1)))
+      (gc-probe-loop (fx+ i 1) n src slen o2 m1))))
+
+;; Exported GC-stats probe entrypoint (steady-state zero heap allocation).
+(def gc-probe ((n i64)) -> i64
+  (let* ((src (str->u8 "2001:0DB8:0000:0000:0000:0000:0000:0001/64"))
+         (slen (u8-vec-len src))
+         ((out !u8-vec) (u8-vec-make 64 0))
+         ((meta !i64-vec) (cc/cidr-meta-new)))
+    (gc-probe-loop 0 n src slen out meta)))
+
+;; Run full cidr_checked conformance, RFC 5952, error-offset, emitter, differential, and reuse suite.
+(def main () -> str
+  (let* ((_0 (test-bounds-and-flags))
+         (_1 (test-ipv4-valid))
+         (_2 (test-ipv6-valid))
+         (_3 (test-hostile-and-errors))
+         (_4 (test-emitters))
+         (_5 (test-differential))
+         (_6 (test-meta-reuse))
+         (_7 (check-eq "gc-probe-500" (gc-probe 500) 0)))
+    "CIDR_CHECKED_OK ALL_TESTS_PASSED"))
