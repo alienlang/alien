@@ -389,7 +389,7 @@ def ssh_checked_ssh_validate_packet_typed (__xal_var_buf : List Int) (__xal_var_
 def ssh_checked_ssh_packet_valid_p (__xal_var_buf : AVal) (__xal_var_pos : AVal) (__xal_var_end : AVal) (__xal_var_block_45_size : AVal) (__xal_var_mac_45_len : AVal) (__xal_var_max_45_pkt : AVal) (__xal_var_flags : AVal) : AVal :=
   (aGuardTy (aIsU8Vec __xal_var_buf) __xal_var_buf (aGuard (aIn61 __xal_var_pos) (aGuard (aIn61 __xal_var_end) (aGuard (aIn61 __xal_var_block_45_size) (aGuard (aIn61 __xal_var_mac_45_len) (aGuard (aIn61 __xal_var_max_45_pkt) (aGuard (aIn61 __xal_var_flags) (aGt (ssh_checked_ssh_validate_packet __xal_var_buf __xal_var_pos __xal_var_end __xal_var_block_45_size __xal_var_mac_45_len __xal_var_max_45_pkt __xal_var_flags) (AVal.int 0)))))))))
 
-@[simp] def ssh_checked_ssh_packet_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_block_45_size : Int) (__xal_var_mac_45_len : Int) (__xal_var_max_45_pkt : Int) (__xal_var_flags : Int) : Bool :=
+@[reducible, simp] def ssh_checked_ssh_packet_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_block_45_size : Int) (__xal_var_mac_45_len : Int) (__xal_var_max_45_pkt : Int) (__xal_var_flags : Int) : Bool :=
   (decide ((ssh_checked_ssh_validate_packet_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_block_45_size __xal_var_mac_45_len __xal_var_max_45_pkt __xal_var_flags) > 0))
 
 /-- Alien type: (b : Int) -> Bool -/
@@ -817,7 +817,7 @@ def ssh_checked_ssh_validate_banner_into_typed (__xal_var_buf : List Int) (__xal
 @[simp] def ssh_checked_ssh_validate_banner_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) : Int :=
   (if _h : (if _h : (!(ssh_checked_check_bounds_typed (aU8VecLenTyped __xal_var_buf) __xal_var_pos __xal_var_end)) then true else (!(ssh_checked_ssh_flags_valid_p_typed __xal_var_flags))) then (-1) else (ssh_checked_ssh_meta_rc_typed (ssh_checked_ssh_validate_banner_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags ssh_checked_ssh_meta_new_typed)))
 
-@[simp] def ssh_checked_ssh_banner_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) : Bool :=
+@[reducible, simp] def ssh_checked_ssh_banner_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) : Bool :=
   (decide ((ssh_checked_ssh_validate_banner_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags) > 0))
 
 def ssh_checked_ssh_validate_kexinit_into_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_meta : List Int) : List Int :=

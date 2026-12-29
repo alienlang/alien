@@ -799,7 +799,7 @@ theorem cose_checked_bytes_cmp_loop_spec (__xal_var_buf : List Int) (__xal_var_s
 @[simp] def cose_checked_bytes_cmp_typed (__xal_var_buf : List Int) (__xal_var_s1 : Int) (__xal_var_e1 : Int) (__xal_var_s2 : Int) (__xal_var_e2 : Int) : Int :=
   (let __xal_pb_0 := (__xal_var_e1 - __xal_var_s1); (let __xal_pb_1 := (__xal_var_e2 - __xal_var_s2); (let __xal_var_l1 := __xal_pb_0; (let __xal_var_l2 := __xal_pb_1; (if _h : __xal_var_l1 < 0 then 0 else (if _h : __xal_var_l2 < 0 then 0 else (cose_checked_bytes_cmp_loop_typed __xal_var_buf __xal_var_s1 __xal_var_e1 __xal_var_s2 __xal_var_e2 (if _h : __xal_var_l1 < __xal_var_l2 then __xal_var_l1 else __xal_var_l2))))))))
 
-@[simp] def cose_checked_bytes_lt_p_typed (__xal_var_buf : List Int) (__xal_var_s1 : Int) (__xal_var_e1 : Int) (__xal_var_s2 : Int) (__xal_var_e2 : Int) : Bool :=
+@[reducible, simp] def cose_checked_bytes_lt_p_typed (__xal_var_buf : List Int) (__xal_var_s1 : Int) (__xal_var_e1 : Int) (__xal_var_s2 : Int) (__xal_var_e2 : Int) : Bool :=
   (decide ((cose_checked_bytes_cmp_typed __xal_var_buf __xal_var_s1 __xal_var_e1 __xal_var_s2 __xal_var_e2) = (-1)))
 
 def cose_checked_cbor_det_leaf_end_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) : Int :=
@@ -934,7 +934,7 @@ def cose_checked_validate_cose_into_typed (__xal_var_buf : List Int) (__xal_var_
 def cose_checked_cose_validate_sign1_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_alg_45_mask : Int) (__xal_var_max_45_payload : Int) : Int :=
   (if _h : ((((((((!(cose_checked_check_span_typed (aU8VecLenTyped __xal_var_buf) __xal_var_off __xal_var_n)) || (decide (__xal_var_n > 16777216))) || (decide (__xal_var_flags < 0))) || (decide (__xal_var_flags > 15))) || (decide (__xal_var_alg_45_mask < 1))) || (decide (__xal_var_alg_45_mask > 1023))) || (decide (__xal_var_max_45_payload < 0))) || (decide (__xal_var_max_45_payload > 16777216))) then (-1) else (if _h : __xal_var_n = 0 then (-2) else (cose_checked_cose_meta_rc_typed (cose_checked_cose_validate_sign1_into_typed __xal_var_buf __xal_var_off __xal_var_n __xal_var_flags __xal_var_alg_45_mask __xal_var_max_45_payload cose_checked_cose_meta_new_typed))))
 
-@[simp] def cose_checked_cose_sign1_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_alg_45_mask : Int) (__xal_var_max_45_payload : Int) : Bool :=
+@[reducible, simp] def cose_checked_cose_sign1_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_alg_45_mask : Int) (__xal_var_max_45_payload : Int) : Bool :=
   (decide ((cose_checked_cose_validate_sign1_typed __xal_var_buf __xal_var_off __xal_var_n __xal_var_flags __xal_var_alg_45_mask __xal_var_max_45_payload) >= 0))
 
 @[simp] def cose_checked_cose_validate_mac0_into_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_alg_45_mask : Int) (__xal_var_max_45_payload : Int) (__xal_var_meta : List Int) : List Int :=
@@ -943,7 +943,7 @@ def cose_checked_cose_validate_sign1_typed (__xal_var_buf : List Int) (__xal_var
 def cose_checked_cose_validate_mac0_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_alg_45_mask : Int) (__xal_var_max_45_payload : Int) : Int :=
   (if _h : ((((((((!(cose_checked_check_span_typed (aU8VecLenTyped __xal_var_buf) __xal_var_off __xal_var_n)) || (decide (__xal_var_n > 16777216))) || (decide (__xal_var_flags < 0))) || (decide (__xal_var_flags > 15))) || (decide (__xal_var_alg_45_mask < 1))) || (decide (__xal_var_alg_45_mask > 1023))) || (decide (__xal_var_max_45_payload < 0))) || (decide (__xal_var_max_45_payload > 16777216))) then (-1) else (if _h : __xal_var_n = 0 then (-2) else (cose_checked_cose_meta_rc_typed (cose_checked_cose_validate_mac0_into_typed __xal_var_buf __xal_var_off __xal_var_n __xal_var_flags __xal_var_alg_45_mask __xal_var_max_45_payload cose_checked_cose_meta_new_typed))))
 
-@[simp] def cose_checked_cose_mac0_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_alg_45_mask : Int) (__xal_var_max_45_payload : Int) : Bool :=
+@[reducible, simp] def cose_checked_cose_mac0_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_alg_45_mask : Int) (__xal_var_max_45_payload : Int) : Bool :=
   (decide ((cose_checked_cose_validate_mac0_typed __xal_var_buf __xal_var_off __xal_var_n __xal_var_flags __xal_var_alg_45_mask __xal_var_max_45_payload) >= 0))
 
 @[simp] def cose_checked_write_cbor_bstr_typed (__xal_var_out : List Int) (__xal_var_wp : Int) (__xal_var_src : List Int) (__xal_var_sp : Int) (__xal_var_slen : Int) : List Int :=

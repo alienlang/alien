@@ -436,7 +436,7 @@ def ogg_checked_ogg_validate_into_typed (__xal_var_buf : List Int) (__xal_var_of
 @[simp] def ogg_checked_ogg_validate_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) (__xal_var_max_45_pages : Int) (__xal_var_max_45_bytes : Int) : Int :=
   (ogg_checked_ogg_meta_rc_typed (ogg_checked_ogg_validate_into_typed __xal_var_buf __xal_var_off __xal_var_len __xal_var_flags __xal_var_max_45_pages __xal_var_max_45_bytes ogg_checked_ogg_meta_new_typed))
 
-@[simp] def ogg_checked_ogg_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) (__xal_var_max_45_pages : Int) (__xal_var_max_45_bytes : Int) : Bool :=
+@[reducible, simp] def ogg_checked_ogg_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) (__xal_var_max_45_pages : Int) (__xal_var_max_45_bytes : Int) : Bool :=
   (decide ((ogg_checked_ogg_validate_typed __xal_var_buf __xal_var_off __xal_var_len __xal_var_flags __xal_var_max_45_pages __xal_var_max_45_bytes) > 0))
 
 def ogg_checked_ogg_encode_page_into_typed (__xal_var_htype : Int) (__xal_var_gran_45_lo : Int) (__xal_var_gran_45_hi : Int) (__xal_var_serial : Int) (__xal_var_seqno : Int) (__xal_var_payload : List Int) (__xal_var_src_45_off : Int) (__xal_var_payload_45_len : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

@@ -1554,7 +1554,7 @@ def parquet_checked_parquet_validate_into_typed (__xal_var_buf : List Int) (__xa
 @[simp] def parquet_checked_parquet_validate_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) (__xal_var_max_45_footer_45_bytes : Int) (__xal_var_max_45_schema_45_elems : Int) (__xal_var_max_45_row_45_groups : Int) (__xal_var_max_45_cols : Int) (__xal_var_max_45_uncomp_45_bytes : Int) : Int :=
   (parquet_checked_parquet_meta_rc_typed (parquet_checked_parquet_validate_into_typed __xal_var_buf __xal_var_off __xal_var_len __xal_var_flags __xal_var_max_45_footer_45_bytes __xal_var_max_45_schema_45_elems __xal_var_max_45_row_45_groups __xal_var_max_45_cols __xal_var_max_45_uncomp_45_bytes parquet_checked_parquet_meta_new_typed))
 
-@[simp] def parquet_checked_parquet_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) : Bool :=
+@[reducible, simp] def parquet_checked_parquet_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) : Bool :=
   (decide ((parquet_checked_parquet_validate_typed __xal_var_buf __xal_var_off __xal_var_len __xal_var_flags 16777216 65536 65536 1048576 1073741824) = 0))
 
 def parquet_checked_write_min_page_hdr_typed (__xal_var_dst : List Int) (__xal_var_p : Int) (__xal_var_body_45_len : Int) : List Int :=

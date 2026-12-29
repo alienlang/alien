@@ -1012,7 +1012,7 @@ def multipart_checked_validate_core_into_typed (__xal_var_buf : List Int) (__xal
 @[simp] def multipart_checked_mp_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_bnd : List Int) (__xal_var_flags : Int) (__xal_var_max_45_parts : Int) (__xal_var_max_45_hdr : Int) (__xal_var_max_45_part : Int) (__xal_var_max_45_total : Int) : Int :=
   (multipart_checked_mp_meta_rc_typed (multipart_checked_mp_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_n __xal_var_bnd __xal_var_flags __xal_var_max_45_parts __xal_var_max_45_hdr __xal_var_max_45_part __xal_var_max_45_total multipart_checked_mp_meta_new_typed))
 
-@[simp] def multipart_checked_mp_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_bnd : List Int) (__xal_var_flags : Int) (__xal_var_max_45_parts : Int) (__xal_var_max_45_hdr : Int) (__xal_var_max_45_part : Int) (__xal_var_max_45_total : Int) : Bool :=
+@[reducible, simp] def multipart_checked_mp_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_bnd : List Int) (__xal_var_flags : Int) (__xal_var_max_45_parts : Int) (__xal_var_max_45_hdr : Int) (__xal_var_max_45_part : Int) (__xal_var_max_45_total : Int) : Bool :=
   (decide ((multipart_checked_mp_validate_typed __xal_var_buf __xal_var_pos __xal_var_n __xal_var_bnd __xal_var_flags __xal_var_max_45_parts __xal_var_max_45_hdr __xal_var_max_45_part __xal_var_max_45_total) >= 0))
 
 @[simp] def multipart_checked_body_has_boundary_p_typed (__xal_var_body : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_bnd : List Int) (__xal_var_blen : Int) : Bool :=

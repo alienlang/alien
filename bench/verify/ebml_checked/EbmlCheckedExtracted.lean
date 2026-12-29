@@ -714,7 +714,7 @@ def ebml_checked_ebml_validate_into_typed (__xal_var_buf : List Int) (__xal_var_
 @[simp] def ebml_checked_ebml_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_elements : Int) (__xal_var_max_45_tracks : Int) (__xal_var_max_45_depth : Int) (__xal_var_max_45_block_45_bytes : Int) : Int :=
   (ebml_checked_ebml_meta_rc_typed (ebml_checked_ebml_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_elements __xal_var_max_45_tracks __xal_var_max_45_depth __xal_var_max_45_block_45_bytes ebml_checked_ebml_meta_new_typed))
 
-@[simp] def ebml_checked_ebml_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_elements : Int) (__xal_var_max_45_tracks : Int) (__xal_var_max_45_depth : Int) (__xal_var_max_45_block_45_bytes : Int) : Bool :=
+@[reducible, simp] def ebml_checked_ebml_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_elements : Int) (__xal_var_max_45_tracks : Int) (__xal_var_max_45_depth : Int) (__xal_var_max_45_block_45_bytes : Int) : Bool :=
   (decide ((ebml_checked_ebml_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_elements __xal_var_max_45_tracks __xal_var_max_45_depth __xal_var_max_45_block_45_bytes) = 0))
 
 def ebml_checked_ebml_write_vint_size_typed (__xal_var_dst : List Int) (__xal_var_wp : Int) (__xal_var_val : Int) : List Int :=

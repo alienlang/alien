@@ -431,7 +431,7 @@ def sqlite_checked_sqlite_validate_into_typed (__xal_var_buf : List Int) (__xal_
 @[simp] def sqlite_checked_sqlite_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_page_45_size : Int) (__xal_var_max_45_pages : Int) (__xal_var_max_45_cells : Int) : Int :=
   (sqlite_checked_sqlite_meta_rc_typed (sqlite_checked_sqlite_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_page_45_size __xal_var_max_45_pages __xal_var_max_45_cells sqlite_checked_sqlite_meta_new_typed))
 
-@[simp] def sqlite_checked_sqlite_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_page_45_size : Int) (__xal_var_max_45_pages : Int) (__xal_var_max_45_cells : Int) : Bool :=
+@[reducible, simp] def sqlite_checked_sqlite_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_page_45_size : Int) (__xal_var_max_45_pages : Int) (__xal_var_max_45_cells : Int) : Bool :=
   (decide ((sqlite_checked_sqlite_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_page_45_size __xal_var_max_45_pages __xal_var_max_45_cells) > 0))
 
 def sqlite_checked_sqlite_encode_empty_into_typed (__xal_var_page_45_size : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

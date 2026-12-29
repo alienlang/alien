@@ -769,7 +769,7 @@ def uri_checked_uri_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : I
 @[simp] def uri_checked_uri_validate_strict_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_allowed_45_scheme_45_mask : Int) (__xal_var_max_45_uri_45_len : Int) : Int :=
   (uri_checked_uri_validate_typed __xal_var_buf __xal_var_pos __xal_var_n 31 __xal_var_allowed_45_scheme_45_mask __xal_var_max_45_uri_45_len)
 
-@[simp] def uri_checked_uri_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_allowed_45_scheme_45_mask : Int) (__xal_var_max_45_uri_45_len : Int) : Bool :=
+@[reducible, simp] def uri_checked_uri_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_allowed_45_scheme_45_mask : Int) (__xal_var_max_45_uri_45_len : Int) : Bool :=
   (decide ((uri_checked_uri_validate_typed __xal_var_buf __xal_var_pos __xal_var_n __xal_var_flags __xal_var_allowed_45_scheme_45_mask __xal_var_max_45_uri_45_len) > 0))
 
 @[simp] def uri_checked_uri_validate_checked_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_allowed_45_scheme_45_mask : Int) (__xal_var_max_45_uri_45_len : Int) : ResultResult Int (List UInt8) :=

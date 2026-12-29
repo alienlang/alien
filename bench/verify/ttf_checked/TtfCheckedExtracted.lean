@@ -692,7 +692,7 @@ def ttf_checked_ttf_validate_into_typed (__xal_var_buf : List Int) (__xal_var_po
 @[simp] def ttf_checked_ttf_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_tables : Int) (__xal_var_max_45_glyphs : Int) (__xal_var_max_45_cmap_45_subtables : Int) : Int :=
   (ttf_checked_ttf_meta_rc_typed (ttf_checked_ttf_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_tables __xal_var_max_45_glyphs __xal_var_max_45_cmap_45_subtables ttf_checked_ttf_meta_new_typed))
 
-@[simp] def ttf_checked_ttf_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_tables : Int) (__xal_var_max_45_glyphs : Int) (__xal_var_max_45_cmap_45_subtables : Int) : Bool :=
+@[reducible, simp] def ttf_checked_ttf_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_tables : Int) (__xal_var_max_45_glyphs : Int) (__xal_var_max_45_cmap_45_subtables : Int) : Bool :=
   (decide ((ttf_checked_ttf_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_tables __xal_var_max_45_glyphs __xal_var_max_45_cmap_45_subtables) > 0))
 
 @[simp] def ttf_checked_write_dir_entry_typed (__xal_var_dst : List Int) (__xal_var_base : Int) (__xal_var_idx : Int) (__xal_var_tag : Int) (__xal_var_off : Int) (__xal_var_tlen : Int) (__xal_var_is_45_head : Bool) : List Int :=

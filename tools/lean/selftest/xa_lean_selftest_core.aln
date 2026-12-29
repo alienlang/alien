@@ -642,6 +642,38 @@
       (if pass "source strings kept; the guard step follows the form of the guards, not text"
         (cat "kept=" (if kept "t" "nil") " off=" (if off "t" "nil") " on=" (if on "t" "nil"))))))
 
+;; True when each of `names` is a typed definition with the attributes `attr` in the Lean text `code`.
+(def- xal-st-all-marked-p ((code str) (attr str) (names (list str))) -> bool
+  (or (null names)
+      (and (xal-str-contains-p code (cat "\n" attr " def " (car names) "_typed (")) (xal-st-all-marked-p code attr (cdr names)))))
+
+;; True when the rule for reducible predicates refuses each of the Lean texts. alien-lean writes none of them today.
+(def- xal-st-none-decides-p ((texts (list str))) -> bool
+  (or (null texts) (and (not (xal-decides-call-p (car texts))) (xal-st-none-decides-p (cdr texts)))))
+
+;; Offline self-test: a predicate that only compares the result of one call with a number is reducible, because Lean would
+;; evaluate the callee for its simp equation. Every other small definition is as before, also one with a call as an argument.
+(def xal-st-call-predicates () !io
+  (let* ((code (xal-st-lean-text
+                 (cat "(def f ((n i64)) -> i64 (if (< n 9) n 1))\n(def two ((n i64) (m i64)) -> i64 (if (< n 9) n m))\n"
+                      "(def gt-p ((n i64)) -> bool (> (f n) 0))\n(def ge-p ((n i64)) -> bool (>= (f n) 0))\n(def eq-p ((n i64)) -> bool (= (f n) 7))\n"
+                      "(def neg-p ((n i64)) -> bool (= (f n) -17))\n(def lit-p ((n i64)) -> bool (<= (two n 5) 127))\n(def lt-p ((n i64)) -> bool (< (f n) 3))\n"
+                      "(def plain-p ((n i64)) -> bool (> n 0))\n(def sum-p ((n i64)) -> bool (> (+ (f n) 1) 0))\n"
+                      "(def and-p ((n i64)) -> bool (and (> (f n) 0) (> n 0)))\n(def len-p ((s str)) -> bool (> (len s) 0))\n"
+                      "(def nest-p ((n i64)) -> bool (> (f (f n)) 0))\n(def arg-p ((n i64)) -> bool (> (f (+ n 1)) 0))\n(def last-p ((n i64)) -> bool (> (two n (f n)) 0))\n"
+                      "(def both-p ((n i64)) -> bool (> (f n) (f 3)))\n(def var-p ((n i64) (m i64)) -> bool (= (f n) m))\n(def right-p ((n i64)) -> bool (> (f n) (+ n 1)))\n"
+                      "(def swap-p ((n i64)) -> bool (< 0 (f n)))\n(def mod-p ((n i64)) -> bool (= (mod n 4) 0))\n(def not-p ((n i64)) -> bool (not (> (f n) 0)))\n"
+                      "(def zero () -> i64 7)\n(def zero-sum-p ((n i64)) -> bool (> (+ (zero) n) 0))\n(def zero-p ((n i64)) -> bool (> (zero) 0))\n(def named-p ((typed i64)) -> bool (> (+ typed 1) 0))\n"
+                      "(def names-p ((a_typed i64) (m i64)) -> bool (> (- a_typed m) 0))\n(def named-arg-p ((typed i64)) -> bool (> (f typed) 0))\n") t))
+         (on (xal-st-all-marked-p code "@[reducible, simp]" (list "gt_p" "ge_p" "eq_p" "neg_p" "lit_p" "lt_p" "named_arg_p")))
+         (off (xal-st-all-marked-p code "@[simp]" (list "f" "plain_p" "sum_p" "and_p" "len_p" "nest_p" "arg_p" "last_p" "both_p" "var_p" "right_p" "swap_p" "mod_p" "not_p" "zero_sum_p" "zero_p" "named_p" "names_p")))
+         (call "(decide ((f_typed __xal_var_n) ")
+         ;; A variable that is applied, an operator behind an argument, another operator, another head, and another end.
+         (text (and (xal-decides-call-p (cat call "> 0))"))
+                    (xal-st-none-decides-p (list "(decide ((__xal_var_typed 1) > 0))" "(decide ((f_typed __xal_var_n + 1) > 0))" (cat call "!= 0))")
+                                                 "(negate ((f_typed __xal_var_n) > 0))" (cat call "> 0 x") (cat call "> 0)) x"))))))
+    (xal-st-report "call-predicates-reducible" (and on off text) (cat "on=" (if on "t" "nil") " off=" (if off "t" "nil") " text=" (if text "t" "nil")))))
+
 ;; Prepares the `decreases` self-test with valid `termination_by`/`fun_induction` proofs plus a non-terminating negative.
 (def xal-st-prep-decreases (lean-bin tmp-dir use-pre) !fs
   (if (null lean-bin)

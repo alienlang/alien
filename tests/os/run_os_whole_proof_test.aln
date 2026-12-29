@@ -52,12 +52,14 @@
 (def- prefix-all ((pre str) (xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (prefix-all pre (cdr xs) (cons (cat pre (car xs)) acc))))
 
-;; The defined names of a Lean text whose definition lines start with "def " or "@[simp] def ".
+;; The defined names of a Lean text whose definition lines start with "def ", also behind one attribute list.
 (def- def-names ((ls (list str)) (acc (list str))) -> (list str)
   (if (null ls)
     (reverse acc)
-    (let* ((l (car ls))
-           (t0 (cond ((s/starts-with l "def ") (sub l 4 (len l))) ((s/starts-with l "@[simp] def ") (sub l 12 (len l)))
+    (let* ((l0 (car ls))
+           (k (if (s/starts-with l0 "@[") (string-find l0 "] def " 0) -1))
+           (l (if (fx< k 0) l0 (sub l0 (fx+ k 2) (len l0))))
+           (t0 (cond ((s/starts-with l "def ") (sub l 4 (len l)))
                      ((s/starts-with l "structure ") (sub l 10 (len l))) ((s/starts-with l "inductive ") (sub l 10 (len l)))
                      (t ""))))
       (def-names (cdr ls) (if (equal t0 "") acc (cons (car (s/split-ws t0)) acc))))))

@@ -1393,6 +1393,28 @@
                   (cdr cache))))
     (cons vlens fix61)))
 
+;; True for a number as the typed emitter writes it: digits, or `(-digits)`.
+(def- xal-number-text-p ((s str)) -> bool
+  (let* ((n (len s)) (neg (and (fx> n 3) (xal-str-starts-with-p s "(-") (fx= (at s (fx- n 1)) 41))) (d (if neg (sub s 2 (fx- n 1)) s)))
+    (and (fx> (len d) 0) (xal-all-digits d 0 (len d)))))
+
+;; True when every word of s from byte i on is a variable or a number without a sign, as the arguments of a plain call are.
+(def- xal-plain-args-p ((s str) (i i64)) -> bool
+  (let* ((n (len s)) (sp (string-find s " " i)) (e (if (fx< sp 0) n sp)) (w (sub s i e)))
+    (and (fx> e i) (or (xal-str-starts-with-p w "__xal_var_") (xal-all-digits w 0 (len w))) (or (fx< sp 0) (xal-plain-args-p s (fx+ sp 1))))))
+
+;; True for `(decide ((f_typed ARG ...) OP NUMBER))`: a Lean body that is one comparison of one `_typed` call with a number, where
+;; each argument is a variable or a number without a sign. A variable can end in `_typed` too, and `x_typed + 1` is no call, so the
+;; first word must not be a variable and an operator is no argument. For `@[simp]` Lean makes and proves an equation of such a
+;; definition, and that evaluates the whole callee (7 to 16 s for a validator). For a reducible definition Lean 4.36 makes none: simp
+;; only notes that it may unfold it. The static audit admits no attribute that hides the callee.
+(def- xal-decides-call-p ((body str)) -> bool
+  (let* ((n (len body)) (c (if (xal-str-starts-with-p body "(decide ((") (string-find body ")" 10) -1)) (call (if (fx< c 0) "" (sub body 10 c)))
+         (k (string-find call " " 0)) (op (if (fx< c 0) -1 (fx+ c 2))) (e (if (fx< op 0) -1 (string-find body " " op))))
+    (and (fx> k 6) (equal (sub call (fx- k 6) k) "_typed") (not (xal-str-starts-with-p call "__xal_var_")) (xal-plain-args-p call (fx+ k 1))
+         (fx> e op) (fx= (at body (fx- op 1)) 32) (pairp (member (sub body op e) (list ">" ">=" "<" "<=" "=")))
+         (fx> n (fx+ e 3)) (equal (sub body (fx- n 2) n) "))") (xal-number-text-p (sub body (fx+ e 1) (fx- n 2))))))
+
 ;; Emits a native `<name>_typed` companion using pre-indexed `tcache = (fn-vlens . fn-fix61)` in O(1) per defun.
 (def- xal-try-emit-typed-defun-c (d tsigs tcache tenv cg nf is-rec in-mutual)
   (let* ((nm (at d 0))
@@ -1487,7 +1509,7 @@
                                                       (not (xal-str-contains-p emit-body "aVecSetChecked"))
                                                       (not (xal-str-contains-p emit-body "aMapPutChecked"))
                                                       (not (xal-t21c-checked-body-p emit-body)))
-                                               "@[simp] " ""))
+                                               (if (xal-decides-call-p emit-body) "@[reducible, simp] " "@[simp] ") ""))
                                  (tdef (if (fx= (len all-pstr) 0)
                                          (cat tsimp-attr "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
                                          (cat tsimp-attr "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))

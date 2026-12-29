@@ -429,7 +429,7 @@ def bzip2_checked_bzip2_validate_into_typed (__xal_var_buf : List Int) (__xal_va
 @[simp] def bzip2_checked_bzip2_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_level : Int) (__xal_var_max_45_selectors : Int) (__xal_var_max_45_groups : Int) (__xal_var_max_45_buf_45_bytes : Int) : Int :=
   (bzip2_checked_bzip2_meta_rc_typed (bzip2_checked_bzip2_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_level __xal_var_max_45_selectors __xal_var_max_45_groups __xal_var_max_45_buf_45_bytes bzip2_checked_bzip2_meta_new_typed))
 
-@[simp] def bzip2_checked_bzip2_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_level : Int) (__xal_var_max_45_selectors : Int) (__xal_var_max_45_groups : Int) (__xal_var_max_45_buf_45_bytes : Int) : Bool :=
+@[reducible, simp] def bzip2_checked_bzip2_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_level : Int) (__xal_var_max_45_selectors : Int) (__xal_var_max_45_groups : Int) (__xal_var_max_45_buf_45_bytes : Int) : Bool :=
   (decide ((bzip2_checked_bzip2_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_level __xal_var_max_45_selectors __xal_var_max_45_groups __xal_var_max_45_buf_45_bytes) > 0))
 
 namespace AlienNative
