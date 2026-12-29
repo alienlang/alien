@@ -485,16 +485,18 @@
                ((not (fx= computed expected-outer-crc)) (res/Err (RecSegmentCorrupt)))
                (t (res/Ok n))))))))
 
-  ;; Wrap a (map str str) into (map str ext-bytes) for backwards-compatible verify-segments callers.
-  (def- wrap-seg-map ((ks (list str)) (src (map str str)) (acc (!map str ext-bytes))) -> (map str ext-bytes)
-    (if (null ks)
+  ;; Wrap only the listed files, borrowing the manifest's names instead of sorting the input map.
+  (def- wrap-seg-map ((segs (list sg/SegEntry)) (src (map str str)) (acc (!map str ext-bytes))) -> (map str ext-bytes)
+    (if (null segs)
       acc
-      (let ((k (car ks)))
-        (wrap-seg-map (cdr ks) src (put acc k (ext-bytes-from-str (get src k)))))))
+      (let* ((nm (sg/segentry-name (car segs))) (raw (get src nm)))
+        (if (null raw)
+          (wrap-seg-map (cdr segs) src acc)
+          (wrap-seg-map (cdr segs) src (put acc nm (ext-bytes-from-str raw)))))))
 
-  ;; Verify all listed segments in manifest against a string-backed seg-map (delegates to verify-segments-ext).
+  ;; Verify all listed segments against the string-backed file map.
   (def verify-segments ((m sg/Manifest) (seg-map (map str str))) -> (res/Result i64 RecErr)
-    (verify-segments-ext m (wrap-seg-map (map-keys seg-map) seg-map (map))))
+    (verify-segments-ext m (wrap-seg-map (sg/manifest-segs m) seg-map (map))))
 
   ;; ---------------------------------------------------------------------------
   ;; Multi-Log Replay Chain (section 6.7)
@@ -530,7 +532,7 @@
              (sq (sg/logentry-seq cur))
              (fl (sg/logentry-first-lsn cur))
              (re (sg/logentry-replay-end-lsn cur))
-             (bytes (map-get-or log-map nm nil))
+             (bytes (get log-map nm))
              (req-end (if is-last (if (fx> frontier cut) frontier 0) (fx- (sg/logentry-first-lsn (car rest)) 1))))
         (cond
           ((or (fx<= sq prev-seq) (fx< fl 1) (fx< re 0) (not (sg/log-filename-valid-p sq nm))
@@ -547,9 +549,7 @@
              ((res/Err e) (rec-err (map-log-err e)))
              ((res/Ok sc)
                (let ((sfs (lg/scan-frames sc))
-                     (last-l (lg/scan-last-lsn sc))
-                     (te1 (or tail-ended (lg/scan-tail-ended sc)))
-                     (cl1 (cons (make-closedlog cur (lg/scan-last-lsn sc)) rev-closed)))
+                     (last-l (lg/scan-last-lsn sc)))
                  (cond
                    ((and (not is-last) (not (fx= last-l req-end)))
                     (rec-err (RecLogTruncated)))
@@ -559,7 +559,9 @@
                     (let ((end (if (null sfs) prev-lsn last-l)))
                       (replay-logs-loop rest log-map cut frontier active-seq sq
                                         (fx- rem-budget (fx- end prev-lsn)) end
-                                        (append-frames-loop sfs sq nm rev-frames) cl1 te1))))))))))))
+                                        (append-frames-loop sfs sq nm rev-frames)
+                                        (cons (make-closedlog cur last-l) rev-closed)
+                                        (or tail-ended (lg/scan-tail-ended sc))))))))))))))
 
   ;; Replay all listed logs of manifest in sequence order (section 6.7): enforces u60 bounds, strictly ascending
   ;; sequence numbers, canonical log filenames, first-lsn - 1 <= cut (overflow-safe at DB-U60-MAX), contiguous LSN
@@ -779,7 +781,7 @@
   (def- replay-end-loop ((logs (list sg/LogEntry)) (rep ReplayResult) (lsz (map i64 i64)) (acc i64)) -> i64
     (if (null logs) acc
       (let* ((e (car logs)) (sq (sg/logentry-seq e)) (se (scanned-end (replayresult-closed-logs rep) sq))
-             (pre (fx- (sg/logentry-first-lsn e) 1)) (hi (if (fx> se pre) se pre)) (sz (map-get-or lsz sq -1)))
+             (pre (fx- (sg/logentry-first-lsn e) 1)) (hi (if (fx> se pre) se pre)) (sz (log-size lsz sq -1)))
         (if (and (not (fx= sz (lg/ADML-HEADER-BYTES)))
                  (or (fx< se 0)
                      (and (fx<= se pre) (fx>= sz 0) (not (replayresult-any-tail-ended rep))
