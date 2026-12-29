@@ -1,0 +1,266 @@
+;;; Refuse malformed v13 results, cohort logs, SVG verdicts and ELF manifests through the generator.
+
+(module bench_protocol.v13_charts_adv
+  (import bench_fx.mlm_bench_fx_base :as fb)
+  (import bench_protocol.fixtures :as fxs)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import str :as s)
+  (export check-v13-charts)
+
+  ;; Run --render and then --check --repo-only on each on-disk case in turn. A case with no
+  ;; expected error must draw both cards and pass the check, while a refused case must exit 1
+  ;; with its named error in both modes and draw nothing at all.
+  (def- check-doc-loop ((gen str) (root str) (cases (list (vec any)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cases) 0
+      (fxs/with-paths! root ((bdir "bench/ml_mobile") (svgs "docs/assets/bench/ml")
+                             (card "docs/assets/bench/ml/ml-mobile-linux-light.svg"))
+        (let* ((c (car cases)) (why (at c 3)) (ok (equal why ""))
+               (rpath (sh/path-join bdir "results_linux.json"))
+               (cpath (sh/path-join bdir "cohorts_linux.json"))
+               (_ (sh/exec-cmd (list "rm" "-rf" svgs) ""))
+               (_ (sh/exec-cmd (list "rm" "-f" cpath) ""))
+               (_ (if (stringp (at c 1)) (write-file rpath (at c 1)) (fxs/write-json rpath (at c 1))))
+               (_ (if (null (at c 2)) nil (fxs/write-json cpath (at c 2))))
+               (ren (sh/exec-cmd (list gen "--render" "--root" root) ""))
+               (drawn (sh/file-p card))
+               (chk (sh/exec-cmd (list gen "--check" "--repo-only" "--root" root) "")))
+          (fxs/checks!
+            (:true (cat "v13-" (at c 0) "-render")
+              (if ok (and (fx= (at ren 0) 0) drawn)
+                (and (fx= (at ren 0) 1) (s/contains (at ren 2) why) (not drawn)))
+              (cat "wrong --render outcome: " (sj/encode ren) " card=" (if drawn "yes" "no")))
+            (:true (cat "v13-" (at c 0) "-check")
+              (if ok (fx= (at chk 0) 0) (and (fx= (at chk 0) 1) (s/contains (at chk 2) why)))
+              (cat "wrong --check outcome: " (sj/encode chk)))
+            (:expr (check-doc-loop gen root (cdr cases))))))))
+
+  ;; On-disk documents for the render and check loop. Claim arrays, the cohort log, row
+  ;; timings and the device each get malformed shapes beside the empty shapes that stay legal.
+  (def- doc-cases () -> (list (vec any))
+    (let* ((doc (fxs/jobj! "schema" "ampk-bench-v13" "rows" (vec) "verdicts" (vec)
+                  "headline_cohorts" (vec) "delegate_probes" (vec)
+                  "device" (fxs/jobj! "name" "Gate Phone" "chip" "G1")))
+           (row (fxs/jobj! "row_id" "r1"))
+           (good (fxs/jput! row "ttft_warm_ms" (vec 1.5 2) "build_ms" (vec 0.0 4.0)
+                   "vision" (fxs/jobj! "image_embed_ms" (vec 3.0))
+                   "whisper" (fxs/jobj! "duration_ms" 0 "offset_ms" 0
+                              "encoder_ms_per_window" (vec 2.0) "decoder_ms_per_token" (vec 1.0))
+                   "shader_cache_evidence" (fxs/jobj! "warm_calib_runs" (vec (fxs/jobj! "build_ms" 4.0)))))
+           (ms "must be a non-empty array of positive finite timing numbers")
+           (arr "ampk-bench-v13 field must be an array: ")
+           (evs "cohorts log missing events array")
+           (row-in (lambda ((k str) (v any)) (put doc "rows" (vec (put row k v))))))
+      (list
+        (vec "empty-arrays" doc nil "")
+        (vec "missing-arrays" (fxs/jobj! "schema" "ampk-bench-v13") nil "")
+        (vec "null-arrays" (fxs/jput! doc "rows" (fb/jn) "verdicts" (fb/jn)
+                             "headline_cohorts" (fb/jn) "delegate_probes" (fb/jn) "device" (fb/jn)) nil "")
+        (vec "good-row-and-probe" (fxs/jput! doc "rows" (vec good) "delegate_probes" (vec (map)))
+             (fxs/jobj! "events" (vec)) "")
+        (vec "rows-int" (put doc "rows" 7) nil (cat arr "rows"))
+        (vec "rows-string" (put doc "rows" "bad") nil (cat arr "rows"))
+        (vec "rows-object" (put doc "rows" (map)) nil (cat arr "rows"))
+        (vec "rows-bool" (put doc "rows" (fb/jf)) nil (cat arr "rows"))
+        (vec "probes-int" (put doc "delegate_probes" 7) nil (cat arr "delegate_probes"))
+        (vec "probes-string" (put doc "delegate_probes" "bad") nil (cat arr "delegate_probes"))
+        (vec "probes-object" (put doc "delegate_probes" (map)) nil (cat arr "delegate_probes"))
+        (vec "probes-bool" (put doc "delegate_probes" (fb/jt)) nil (cat arr "delegate_probes"))
+        (vec "rows-elem-int" (put doc "rows" (vec 7)) nil "element must be object")
+        (vec "rows-elem-null" (put doc "rows" (vec (fb/jn))) nil "element must be object")
+        (vec "rows-elem-string" (put doc "rows" (vec "x")) nil "element must be object")
+        (vec "probes-elem-int" (put doc "delegate_probes" (vec 7)) nil "delegate_probes[] element must be object")
+        (vec "probes-elem-null" (put doc "delegate_probes" (vec (fb/jn))) nil "delegate_probes[] element must be object")
+        (vec "probes-elem-string" (put doc "delegate_probes" (vec "x")) nil "delegate_probes[] element must be object")
+        (vec "probes-elem-array" (put doc "delegate_probes" (vec (vec))) nil "delegate_probes[] element must be object")
+        (vec "events-int" doc (fxs/jobj! "events" 7) evs)
+        (vec "events-string" doc (fxs/jobj! "events" "bad") evs)
+        (vec "events-object" doc (fxs/jobj! "events" (map)) evs)
+        (vec "events-null" doc (fxs/jobj! "events" (fb/jn)) evs)
+        (vec "events-missing" doc (map) evs)
+        (vec "events-elem-int" doc (fxs/jobj! "events" (vec 7)) "events[] element must be object")
+        (vec "events-elem-null" doc (fxs/jobj! "events" (vec (fb/jn))) "events[] element must be object")
+        (vec "timing-negative" (row-in "ttft_warm_ms" (vec -1.0)) nil ms)
+        (vec "timing-zero" (row-in "ttft_warm_ms" (vec 0.0)) nil ms)
+        (vec "timing-string" (row-in "ttft_warm_ms" (vec "x")) nil ms)
+        (vec "timing-null-elem" (row-in "ttft_warm_ms" (vec (fb/jn))) nil ms)
+        (vec "timing-bool-elem" (row-in "ttft_warm_ms" (vec (fb/jt))) nil ms)
+        (vec "timing-scalar" (row-in "ttft_warm_ms" 7) nil ms)
+        (vec "timing-empty" (row-in "ttft_warm_ms" (vec)) nil ms)
+        (vec "timing-cold-negative" (row-in "ttft_open_empty_ms" (vec -2.0)) nil ms)
+        (vec "timing-vision-negative" (row-in "vision" (fxs/jobj! "image_embed_ms" (vec -2.0))) nil ms)
+        (vec "timing-whisper-negative" (row-in "whisper" (fxs/jobj! "encoder_ms_per_window" (vec -2.0))) nil ms)
+        (vec "timing-decoder-string" (row-in "whisper" (fxs/jobj! "decoder_ms_per_token" "x")) nil ms)
+        (vec "timing-build-negative" (row-in "build_ms" -1.0) nil "finite non-negative timing")
+        (vec "timing-build-array-negative" (row-in "build_ms" (vec 1.0 -1.0)) nil "finite non-negative timing")
+        (vec "timing-calib-negative"
+             (row-in "shader_cache_evidence" (fxs/jobj! "warm_calib_runs" (vec (fxs/jobj! "build_ms" -4.0))))
+             nil "finite non-negative timing")
+        (vec "timing-duration-negative" (row-in "duration_ms" -1) nil "finite non-negative timing")
+        (vec "timing-offset-string" (row-in "offset_ms" "x") nil "finite non-negative timing")
+        (vec "timing-nan-json"
+             "{\"schema\":\"ampk-bench-v13\",\"rows\":[{\"row_id\":\"r1\",\"ttft_warm_ms\":[NaN]}]}"
+             nil "results_linux.json")
+        (vec "timing-inf-json"
+             "{\"schema\":\"ampk-bench-v13\",\"rows\":[{\"row_id\":\"r1\",\"ttft_warm_ms\":[1e999]}]}"
+             nil "overflows f64 range")
+        (vec "timing-negative-inf-json"
+             "{\"schema\":\"ampk-bench-v13\",\"rows\":[{\"row_id\":\"r1\",\"ttft_warm_ms\":[-1e999]}]}"
+             nil "overflows f64 range")
+        (vec "device-int" (put doc "device" 7) nil "field must be an object: device")
+        (vec "device-name-int" (put doc "device" (fxs/jobj! "name" 7)) nil "device.name must be a string")
+        (vec "device-chip-array" (put doc "device" (fxs/jobj! "chip" (vec))) nil "device.chip must be a string")
+        (vec "head-int" (put doc "cohorts_registry_head_sha256" 7) nil
+             "cohorts_registry_head_sha256 must be a string"))))
+
+  ;; Evaluate one batch item on its own, so a renderer crash on one case still gets that
+  ;; case's name instead of losing the whole batch. Returns #(rc item stderr).
+  (def- eval-one ((gen str) (dir str) (name str) (spec any)) -> (vec any) (!io !fs !exec)
+    (let* ((path (sh/path-join dir (cat name ".json")))
+           (_ (write-file path (sj/encode (vec spec))))
+           (r (sh/exec-cmd (list gen "--eval-batch" path) ""))
+           (dec (sj/decode (s/trim (at r 1))))
+           (item (if (and (eq (car dec) 'ok) (vecp (cdr dec)) (fx= (len (cdr dec)) 1))
+                   (at (cdr dec) 0) (map))))
+      (vec (at r 0) item (at r 2))))
+
+  ;; True when one batch outcome matches its case. Replay cases name the domain that must
+  ;; refuse them, because a refusal from the other domain wouldn't prove this guard exists.
+  (def- eval-ok? ((kind str) (why str) (r (vec any))) -> bool
+    (let ((o (at r 1)))
+      (and (fx= (at r 0) 0)
+           (cond
+             ((equal kind "d1") (and (not (sj/jget-bool o "d1_ok" t)) (s/contains (sj/jget-str o "d1_err" "") why)))
+             ((equal kind "d2") (and (sj/jget-bool o "d1_ok" nil) (not (sj/jget-bool o "d2_ok" t))
+                                     (s/contains (sj/jget-str o "d2_err" "") why)))
+             ((equal kind "replay-ok") (and (sj/jget-bool o "d1_ok" nil) (sj/jget-bool o "d2_ok" nil)))
+             ((equal kind "ok") (sj/jget-bool o "ok" nil))
+             (t (and (has o "ok") (not (sj/jget-bool o "ok" t)) (equal (sj/jget-str o "tag" "") "err")
+                     (s/contains (sj/jget-str o "detail" "") why)))))))
+
+  ;; Run the batch cases, naming every failure after its own case.
+  (def- check-eval-loop ((gen str) (dir str) (cases (list (vec any)))) -> i64 (!io !fs !exec)
+    (if (null cases) 0
+      (let* ((c (car cases)) (r (eval-one gen dir (at c 0) (at c 1))))
+        (fx+ (fb/check-true (cat "v13-eval-" (at c 0)) (eval-ok? (at c 2) (at c 3) r)
+               (cat "wrong batch outcome rc=" (str (at r 0)) ": " (sj/encode (at r 1)) (at r 2)))
+             (check-eval-loop gen dir (cdr cases))))))
+
+  ;; Batch cases for the doors that don't go through the chart files. Replay and governing
+  ;; quality share the cohort validator, while SVG and ELF have checked entries of their own.
+  (def- eval-cases () -> (list (vec any))
+    (let* ((log (fxs/jobj! "events" (vec)))
+           (rep (lambda ((res any)) (fxs/jobj! "kind" "cohorts" "op" "replay" "cohorts" log "results" res)))
+           (gov (lambda ((c any)) (fxs/jobj! "kind" "cohorts" "op" "gov_quality" "cohorts" c "qkey_hash" "x")))
+           (win (fxs/jobj! "metric" "decode" "verdict" "win" "win_ratio" 1.2 "loss_ratio" 1.1
+                  "unadjusted_ratio" 1.25 "win_band" (vec 1.1 1.3) "loss_band" (vec 1.0 1.2)
+                  "val_a" 10.0 "val_c" 12.0 "unit" "ms"))
+           (svg (lambda ((v any)) (fxs/jobj! "kind" "svg" "results" (fxs/jobj! "verdicts" (vec v)))))
+           (num "must be a positive finite number the card can draw")
+           (band "must be [lo, hi]"))
+      (list
+        (vec "replay-ok" (rep (fxs/jobj! "rows" (vec) "delegate_probes" (vec))) "replay-ok" "")
+        (vec "replay-verdicts-int" (rep (fxs/jobj! "verdicts" 7)) "d2" "must be an array: verdicts")
+        (vec "replay-headlines-string" (rep (fxs/jobj! "headline_cohorts" "bad")) "d2"
+             "must be an array: headline_cohorts")
+        (vec "replay-rows-elem" (rep (fxs/jobj! "rows" (vec 7))) "d2" "rows[] element must be object")
+        (vec "replay-verdicts-elem" (rep (fxs/jobj! "verdicts" (vec (fb/jn)))) "d2"
+             "verdicts[] element must be object")
+        (vec "replay-headlines-elem" (rep (fxs/jobj! "headline_cohorts" (vec "x"))) "d2"
+             "headline_cohorts[] element must be object")
+        (vec "replay-raw-ns" (rep (fxs/jobj! "rows" (vec (fxs/jobj! "row_id" "r1" "prefill_ns" 5)))) "d2"
+             "field prefill_ns must be null")
+        (vec "replay-negative-ns"
+             (rep (fxs/jobj! "rows" (vec (fxs/jobj! "row_id" "r1" "prefill_ns" (vec "-5"))))) "d2" "prefill_ns")
+        (vec "replay-schema-int" (rep (fxs/jobj! "schema" 7)) "d2" "results schema must be ampk-bench-v13")
+        (vec "replay-schema-old" (rep (fxs/jobj! "schema" "ampk-bench-v12")) "d2"
+             "results schema must be ampk-bench-v13")
+        (vec "replay-events-int" (fxs/jobj! "kind" "cohorts" "op" "replay"
+                                   "cohorts" (fxs/jobj! "events" 7) "results" (map))
+             "d1" "cohorts log missing events array")
+        (vec "replay-results-int" (fxs/jobj! "kind" "cohorts" "op" "replay" "cohorts" log "results" 7)
+             "err" "cohorts field must be an object: results")
+        (vec "replay-cohorts-int" (fxs/jobj! "kind" "cohorts" "op" "replay" "cohorts" 7 "results" (map))
+             "err" "cohorts field must be an object: cohorts")
+        (vec "replay-corpus-string"
+             (fxs/jobj! "kind" "cohorts" "op" "replay" "cohorts" log "results" (map) "corpus" "bad")
+             "err" "cohorts field must be an object: corpus")
+        (vec "replay-models-array"
+             (fxs/jobj! "kind" "cohorts" "op" "replay" "cohorts" log "results" (map) "models" (vec))
+             "err" "cohorts field must be an object: models")
+        (vec "gov-events-int" (gov (fxs/jobj! "events" 7)) "err" "cohorts log missing events array")
+        (vec "gov-events-missing" (gov (map)) "err" "cohorts log missing events array")
+        (vec "gov-events-elem" (gov (fxs/jobj! "events" (vec 7))) "err" "events[] element must be object")
+        (vec "svg-win" (svg win) "ok" "")
+        (vec "svg-insufficient-nulls"
+             (svg (fxs/jobj! "metric" "decode" "verdict" "insufficient" "win_ratio" (fb/jn)
+                    "win_band" (fb/jn) "val_a" (fb/jn) "val_c" (fb/jn) "unit" (fb/jn))) "ok" "")
+        (vec "svg-missing-verdicts" (fxs/jobj! "kind" "svg" "results" (map)) "ok" "")
+        (vec "svg-results-int" (fxs/jobj! "kind" "svg" "results" 7) "err" "svg: results must be an object")
+        (vec "svg-verdicts-int" (fxs/jobj! "kind" "svg" "results" (fxs/jobj! "verdicts" 7))
+             "err" "svg: verdicts must be an array")
+        (vec "svg-verdicts-string" (fxs/jobj! "kind" "svg" "results" (fxs/jobj! "verdicts" "bad"))
+             "err" "svg: verdicts must be an array")
+        (vec "svg-elem-int" (svg 7) "err" "verdicts[] element must be object")
+        (vec "svg-ratio-negative" (svg (put win "win_ratio" -1.0)) "err" num)
+        (vec "svg-ratio-zero" (svg (put win "win_ratio" 0.0)) "err" num)
+        (vec "svg-ratio-string" (svg (put win "win_ratio" "x")) "err" num)
+        (vec "svg-ratio-huge" (svg (put win "win_ratio" 1.0e300)) "err" num)
+        (vec "svg-val-negative" (svg (put win "val_a" -5.0)) "err" num)
+        (vec "svg-val-string" (svg (put win "val_c" "x")) "err" num)
+        (vec "svg-band-string" (svg (put win "win_band" "x")) "err" band)
+        (vec "svg-band-short" (svg (put win "win_band" (vec 1.1))) "err" band)
+        (vec "svg-band-long" (svg (put win "win_band" (vec 1.1 1.2 1.3))) "err" band)
+        (vec "svg-band-negative" (svg (put win "win_band" (vec -1.1 1.2))) "err" band)
+        (vec "svg-band-reversed" (svg (put win "win_band" (vec 1.3 1.1))) "err" band)
+        (vec "svg-band-string-elem" (svg (put win "loss_band" (vec "x" 1.2))) "err" band)
+        (vec "svg-metric-int" (svg (put win "metric" 7)) "err" "field metric must be a string")
+        (vec "svg-unit-array" (svg (put win "unit" (vec))) "err" "field unit must be a string")
+        (vec "svg-verdict-bogus" (svg (put win "verdict" "bogus")) "err" "verdict must be win")
+        (vec "svg-device-int" (fxs/jobj! "kind" "svg" "results" (fxs/jobj! "device" 7 "verdicts" (vec)))
+             "err" "svg: device must be an object")
+        (vec "elf-ok" (fxs/jobj! "kind" "exec_hash" "op" "elf" "doc" (fb/mk-elf-manifest "tag")) "ok" "")
+        (vec "elf-sections-int" (fxs/jobj! "kind" "exec_hash" "op" "elf" "doc" (fxs/jobj! "sections" 7))
+             "err" "elf-manifest: sections must be object")
+        (vec "elf-sections-null" (fxs/jobj! "kind" "exec_hash" "op" "elf" "doc" (fxs/jobj! "sections" (fb/jn)))
+             "err" "elf-manifest: sections must be object")
+        (vec "elf-sections-missing" (fxs/jobj! "kind" "exec_hash" "op" "elf" "doc" (map))
+             "err" "elf-manifest: sections must be object")
+        (vec "elf-sections-string" (fxs/jobj! "kind" "exec_hash" "op" "elf" "doc" (fxs/jobj! "sections" "x"))
+             "err" "elf-manifest: sections must be object"))))
+
+  ;; A replay bundle gets the same probe check as the results file. The bundle is hashed into
+  ;; a real cohort here, because a bundle nobody registered wouldn't prove the guard runs.
+  (def- check-bundle-probes ((gen str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+           (m0 (fb/base-models-pins))
+           (okdir (sh/path-join scratch "v13_bundle_ok"))
+           (baddir (sh/path-join scratch "v13_bundle_bad"))
+           (_ (fxs/stage-real-e2e-dir gen okdir 1.0 nil nil nil nil nil
+                (fxs/jobj! "corpus" c0 "models" m0 "delegate_probes" (vec))))
+           (_ (fxs/stage-real-e2e-dir gen baddir 1.0 nil nil nil nil nil
+                (fxs/jobj! "corpus" c0 "models" m0 "delegate_probes" (vec 7))))
+           (ok (sh/exec-cmd (list gen "--check-dir" okdir) ""))
+           (bad (sh/exec-cmd (list gen "--check-dir" baddir) "")))
+      (fxs/checks!
+        (:true "v13-bundle-probes-control" (fx= (at ok 0) 0) (sj/encode ok))
+        (:true "v13-bundle-probes-elem"
+          (and (fx= (at bad 0) 1)
+               (s/contains (at bad 2) "replay_bundle_file delegate_probes[] element must be object"))
+          (sj/encode bad)))))
+
+  ;; Keep every case in suite-owned scratch, with one aggregate marker after they all pass.
+  (def check-v13-charts ((gen str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! scratch ((root "v13_charts") (bdir "v13_charts/bench/ml_mobile") (batch "v13_batch"))
+      (let* ((_ (sh/mkdir-p bdir))
+             (_ (sh/mkdir-p batch))
+             (_ (fxs/write-json (sh/path-join bdir "corpus.json") (fb/mk-verified-corpus 4 4 4)))
+             (_ (fxs/write-json (sh/path-join bdir "models.json") (fb/base-models-pins)))
+             (tot (fxs/checks!
+                    (:expr (check-doc-loop gen root (doc-cases)))
+                    (:expr (check-eval-loop gen batch (eval-cases)))
+                    (:expr (check-bundle-probes gen scratch)))))
+        (if (fx= tot 0)
+          (print "[PASS] bench_protocol v13 charts: results and log shapes, row timings, bundle probes, SVG verdicts and ELF sections refuse cleanly")
+          nil)
+        tot))))
