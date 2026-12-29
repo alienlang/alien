@@ -102,16 +102,23 @@
   ;; edition during CREATE, 2 marks a non-garbage edition destroying (dropping a stale marker first), and 3
   ;; finishes every non-garbage edition during DESTROY.
   (def- emit-ed ((ed int) (i i64) (mode i64) (be i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
-    (let ((st (ed-u8 ed i 0)) (alr (not (fx= (ed-u8 ed i 6) 0))))
+    (let ((st (ed-u8 ed i 0)))
       (case mode
         (0 (emit-if (fx= st 5) out cap cnt 2 i be 0))
-        (1 (emit-if (fx= st 0) out cap cnt 1 i 0 (bit (not (fx= (ed-u8 ed i 8) 0)) 1)))
-        (2 (if (or (fx= st 5) alr)
-             cnt
-             (emit-act out cap (emit-if (flag-p (ed-u8 ed i 7) 1) out cap cnt 3 i 0 0)
-                       5 i (ed-u8 ed i 4) (ed-u8 ed i 5))))
-        (else (emit-if (not (fx= st 5)) out cap cnt 1 i (bit (not alr) 1)
-                       (bit (and alr (not (fx= (ed-u8 ed i 4) 0))) 1))))))
+        (1 (if (fx= st 0)
+             (emit-act out cap cnt 1 i 0 (bit (not (fx= (ed-u8 ed i 8) 0)) 1))
+             cnt))
+        (else
+         (if (fx= st 5)
+           cnt
+           (let ((alr (not (fx= (ed-u8 ed i 6) 0))))
+             (if (fx= mode 2)
+               (if alr
+                 cnt
+                 (emit-act out cap (emit-if (flag-p (ed-u8 ed i 7) 1) out cap cnt 3 i 0 0)
+                           5 i (ed-u8 ed i 4) (ed-u8 ed i 5)))
+               (emit-act out cap cnt 1 i (bit (not alr) 1)
+                         (bit (and alr (not (fx= (ed-u8 ed i 4) 0))) 1)))))))))
 
   ;; Run scan pass mode over editions i..n, stopping at the sticky -6.
   (def- emit-scan ((ed int) (i i64) (n i64) (mode i64) (be i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
@@ -139,18 +146,17 @@
           ((and (not (fx= (ed-u8 ed i 4) 0)) (fx< a-cls (ed-u8 ed i 5))) -5)
           (t (chk op ed (fx+ i 1) n a-cls has))))))
 
-  ;; OPEN scan of editions i..n at global index base into carry c: bits 0-1 count non-garbage editions (capped
-  ;; at 2), and the first records its stateId (bits 2-4), durability-unavailable (bit 5), mode != 0 (bit 6)
-  ;; and global index (bits 7+).
+  ;; Scan validated OPEN editions until there are two non-garbage editions. The low two carry bits hold
+  ;; the count. The others keep the first match's stateId, durability flags, and global index.
   (def- scan-open ((ed int) (i i64) (n i64) (base i64) (a-cls i64) (c i64)) -> i64 !ffi
     (if (fx>= i n)
       c
-      (let ((s (ed-u8 ed i 0)) (k (fxand c 3)))
-        (scan-open ed (fx+ i 1) n base a-cls
-                   (cond
-                     ((fx= s 5) c)
-                     ((fx> k 0) (fx+ c (bit (fx= k 1) 1)))
-                     (t (let ((durable (not (fx= (ed-u8 ed i 8) 0))))
+      (let ((s (ed-u8 ed i 0)))
+        (cond
+          ((fx= s 5) (scan-open ed (fx+ i 1) n base a-cls c))
+          ((fx> (fxand c 3) 0) (fx+ c (bit (fx= (fxand c 3) 1) 1)))
+          (t (let ((durable (not (fx= (ed-u8 ed i 8) 0))))
+               (scan-open ed (fx+ i 1) n base a-cls
                           (fx+ 1 (fx+ (fxshl s 2)
                                     (fx+ (bit (and durable (fx< a-cls (ed-u8 ed i 9))) 32)
                                       (fx+ (bit durable 64) (fxshl (fx+ base i) 7))))))))))))
@@ -161,7 +167,7 @@
   (def- open-resolve ((c i64) (out int) (cap i64) (cnt i64)) -> i64 !ffi
     (let ((k (fxand c 3)) (st (fxand (fxshr c 2) 7)) (g (fxshr c 7)))
       (cond
-        ((or (fx> k 1) (and (fx= k 1) (fx= st 4))) -4)
+        ((or (fx> k 1) (fx= st 4)) -4)
         ((fx= k 0) (set-next! out 1 0 cnt))
         ((fx= st 1) -1)
         ((not (fx= st 0)) (set-next! out -1 0 (emit-act out cap cnt 7 g 0 0)))
@@ -204,9 +210,9 @@
              (if last (open-resolve c2 out cap cnt) (set-next! out 1 c2 cnt)))
            (set-next! out -1 c (open-clean ed n base last c out cap cnt)))
          ;; CREATE passes 1..2 and DESTROY passes 1..3 are scan modes 1,0 and 2,3,0 respectively.
-         (let ((done (fx= pass (if (fx= op 0) 2 3))))
+         (let* ((destroy (fxshr op 1)) (done (fx= pass (fx+ 2 destroy))))
            (set-next! out (if done -1 (fx+ pass 1)) 0
-                      (emit-scan ed 0 n (if done 0 (if (fx= op 0) 1 (fx+ pass 1))) 0 out cap cnt)))))
+                      (emit-scan ed 0 n (if done 0 (fx+ pass destroy)) 0 out cap cnt)))))
       (t (set-next! out -1 0 (cond ((not (fx= base 0)) (emit-scan ed 0 n 0 1 out cap cnt))
                                    ((fx< n 1) -6)
                                    (t (emit-scan ed 1 n 0 1 out cap (emit-stabilize ed out cap))))))))

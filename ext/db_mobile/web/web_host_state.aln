@@ -54,30 +54,25 @@
   (def web-resolve-destroy-gate ((ptr int) (in-len i64) (out int) (out-cap i64)) -> i64 !ffi
     (if (or (ffi-ptr-null? ptr) (ffi-ptr-null? out) (fx< in-len 16) (fx< out-cap 3))
       -1
-      (let ((flags (ffi-read-u32 ptr 0)) (adp-cls (ffi-read-u8 ptr 4)) (str-cls (ffi-read-u8 ptr 5)))
+      (let ((flags (ffi-read-u32 ptr 0)))
         (cond
           ((not (fx= (fxand flags 1) 0)) -1)
           ((not (fx= (fxand flags 2) 0))
            (ffi-write-u16 out 0 (ffi-read-u16 ptr 6)) (ffi-write-u8 out 2 1) 0)
           (t
            (let* ((both-known (fx= (fxand flags 48) 0))
-                  (no-slots (fx= (fxand flags 192) 0))
                   (rec-g (gate-join (gate-pack flags 4 ptr 8) (gate-pack flags 8 ptr 10)))
-                  (all-g (gate-join (gate-join rec-g (gate-pack flags 64 ptr 12)) (gate-pack flags 128 ptr 14))))
-             (ffi-write-u8 out 0
-               (cond
-                 ((and both-known no-slots)
-                  (if (and (fx>= rec-g 0) (fx= (fxand rec-g 255) (sg/DUR-MODE-NONE))) (sg/DUR-MODE-NONE) (sg/DUR-MODE-FULL)))
-                 ((fx>= all-g 0) (fxand all-g 255))
-                 (t (sg/DUR-MODE-FULL))))
-             (ffi-write-u8 out 1
-               (cond
-                 ((and both-known no-slots)
-                  (if (and (fx>= rec-g 0) (fx= (fxand rec-g 255) (sg/DUR-MODE-NONE))) (sg/DUR-CLASS-NONE) adp-cls))
-                 (both-known (if (fx>= all-g 0) (fxshr all-g 8) adp-cls))
-                 ((fx>= all-g 0) (fxshr all-g 8))
-                 (t str-cls)))
-             (ffi-write-u8 out 2 0) 0))))))
+                  (gate (cond
+                          ((and both-known (fx= (fxand flags 192) 0))
+                           (if (and (fx>= rec-g 0) (fx= (fxand rec-g 255) (sg/DUR-MODE-NONE)))
+                             (fxor (sg/DUR-MODE-NONE) (fxshl (sg/DUR-CLASS-NONE) 8))
+                             (fxor (sg/DUR-MODE-FULL) (fxshl (ffi-read-u8 ptr 4) 8))))
+                          (t (let ((all-g (gate-join (gate-join rec-g (gate-pack flags 64 ptr 12))
+                                                   (gate-pack flags 128 ptr 14))))
+                               (if (fx>= all-g 0) all-g
+                                 (fxor (sg/DUR-MODE-FULL)
+                                       (fxshl (ffi-read-u8 ptr (if both-known 4 5)) 8))))))))
+             (ffi-write-u16 out 0 gate) (ffi-write-u8 out 2 0) 0))))))
 
   ;; Verify open-time writability and optional manifest creation-parameter parity; returns 1/0 writable or -1/-2 err.
   (def web-plan-open-policy ((flags i64) (dur-mode i64) (dur-cls i64) (adapter-cls i64)
@@ -162,39 +157,35 @@
       (let ((r (web-check-sync-policy-i db-sealed req-sealed-tri role in-dir out-dir)))
         (if (fx< r 0)
           r
-          (progn (ffi-write-u8 out 0 (fxand r 255)) (ffi-write-u8 out 1 (fxshr r 8)) 0)))))
+          (progn (ffi-write-u16 out 0 r) 0)))))
 
   ;; Scan edition state bytes ptr[i..n) for createEdition (0=ok, -1=persist-failed, -2=exists).
+  ;; Subtract two modulo 256 to make the existing states (2..4) a single comparison.
   (def- plan-ed-create ((ptr int) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n)
       0
       (let ((s (ffi-read-u8 ptr i)))
         (cond
           ((fx= s 1) -1)
-          ((or (fx= s 2) (fx= s 3) (fx= s 4)) -2)
+          ((fx<= (fxand (fx- s 2) 255) 2) -2)
           (t (plan-ed-create ptr (fx+ i 1) n))))))
 
-  ;; Scan edition state bytes ptr[i..n) for openPrepare; returns idx>=0, -(100+idx) destroying, or -1..-4 err.
-  (def- plan-ed-open ((ptr int) (i i64) (n i64) (cnt i64) (idx i64) (st i64)) -> i64 !ffi
+  ;; Scan for the sole non-garbage edition, keeping its index and state. A second match is corrupt.
+  (def- plan-ed-open ((ptr int) (i i64) (n i64) (idx i64) (st i64)) -> i64 !ffi
     (if (fx>= i n)
-      (cond
-        ((fx> cnt 1) -4)
-        ((fx= cnt 0) -3)
-        ((fx= st 1) -1)
-        ((fx= st 4) -4)
-        ((fx= st 0) (fx- -100 idx))
-        (t idx))
+      (if (fx< idx 0) -3 (case st (0 (fx- -100 idx)) (1 -1) (4 -4) (else idx)))
       (let ((s (ffi-read-u8 ptr i)))
-        (if (fx= s 5)
-          (plan-ed-open ptr (fx+ i 1) n cnt idx st)
-          (plan-ed-open ptr (fx+ i 1) n (fx+ cnt 1) (if (fx= cnt 0) i idx) (if (fx= cnt 0) s st))))))
+        (cond
+          ((fx= s 5) (plan-ed-open ptr (fx+ i 1) n idx st))
+          ((fx>= idx 0) -4)
+          (t (plan-ed-open ptr (fx+ i 1) n i s))))))
 
   ;; Plan edition transitions from packed u8 state array ptr[0..n) for create (is-open=0) or open (is-open=1).
   (def web-plan-editions ((is-open i64) (ptr int) (n i64)) -> i64 !ffi
     (cond
       ((or (fx< n 0) (and (fx> n 0) (ffi-ptr-null? ptr))) -1)
       ((fx= is-open 0) (plan-ed-create ptr 0 n))
-      (t (plan-ed-open ptr 0 n 0 -1 5))))
+      (t (plan-ed-open ptr 0 n -1 5))))
 
   ;; Deduplicate durability-lost range against prev-lost; writes (0:effFrom u64, 8:to u64) and returns 1 or 0.
   (def web-log-dur-lost ((prev-lost int) (from-lsn int) (to-lsn int) (out int) (out-cap i64)) -> i64 !ffi
