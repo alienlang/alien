@@ -1,0 +1,145 @@
+;;; tests/audio_rt/linux_rt_mods/interpose_audit.aln -- interpose leaf ELF visibility and header audits for linux_rt_test.aln.
+
+(module linux_rt_mods.interpose_audit
+  (export audit-periodic-leaf interpose-s-syms interpose-s-types ip-audit-tools ip-check-hdr)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (first-defined-dynsym))
+  (import linux_rt_mods.rt_common :only (assert-true))
+
+  ;; The 13 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_interpose_s.aln`, with their C types.
+  (def interpose-s-types () -> (list (list str))
+    (list (list "adsp_s_ip_boot_in_range" "int64_t (int64_t, int64_t, int64_t)")
+          (list "adsp_s_ip_boot_alloc" "int64_t (uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t)")
+          (list "adsp_s_ip_boot_size" "int64_t (const uint8_t *, int64_t, int64_t, int64_t)")
+          (list "adsp_s_ip_copy_u8" "int64_t (uint8_t *, const uint8_t *, int64_t)")
+          (list "adsp_s_ip_mul_ovf" "int64_t (int64_t, int64_t)")
+          (list "adsp_s_ip_chk_bounds" "int64_t (int64_t, int64_t, int64_t)")
+          (list "adsp_s_ip_init_try" "int64_t (uint8_t *, int64_t)")
+          (list "adsp_s_ip_init_finish" "int64_t (uint8_t *, int64_t)")
+          (list "adsp_s_ip_init_is_ready" "int64_t (const uint8_t *, int64_t)")
+          (list "adsp_s_ip_depth_step" "int64_t (int64_t, int64_t)")
+          (list "adsp_s_ip_should_trap" "int64_t (int64_t, int64_t)")
+          (list "adsp_s_ip_open_needs_mode" "int64_t (int64_t, int64_t, int64_t)")
+          (list "adsp_s_ip_fmt_violation" "int64_t (uint8_t *, int64_t, const uint8_t *)")))
+
+  ;; The leaves' names.
+  (def interpose-s-syms () -> (list str) (map-str (lambda ((row (list str))) -> str (car row)) (interpose-s-types)))
+
+  ;; Map rows to strings.
+  (def- map-str ((f (fn ((list str)) str)) (rows (list (list str)))) -> (list str)
+    (if (null rows) nil (cons (f (car rows)) (map-str f (cdr rows)))))
+
+  ;; True when `lines` contains a `GLOBAL HIDDEN` `readelf -sW` row ending with exact symbol `sym`.
+  (def- ip-has-hidden ((lines (list str)) (sym str)) -> bool
+    (cond
+      ((null lines) nil)
+      ((and (s/contains (car lines) " GLOBAL ") (s/contains (car lines) " HIDDEN ")
+            (s/ends-with (s/trim (car lines)) (cat " " sym)))
+       t)
+      (t (ip-has-hidden (cdr lines) sym))))
+
+  ;; Check the generated header declares every symbol in `want` and no other `adsp_s_ip_*` prototype.
+  ;; The C in this suite compiles against this header, so a leaf the compiler stopped exporting, or a
+  ;; header that was not regenerated with the object, fails here rather than at link time.
+  (def ip-check-hdr ((lines (list str)) (hdr-txt str) (want (list str)) (n i64)) -> str
+    (cond
+      ((pairp want)
+       (if (s/contains hdr-txt (cat " " (car want) "("))
+         (ip-check-hdr lines hdr-txt (cdr want) n)
+         (cat "generated adsp_interpose_s.h does not declare " (car want))))
+      ((null lines) (if (fx= n 13) "" (cat "generated adsp_interpose_s.h has " (str n) " adsp_s_ip_* prototypes, want 13")))
+      ((s/starts-with (s/trim (car lines)) "int64_t adsp_s_ip_") (ip-check-hdr (cdr lines) hdr-txt nil (fx+ n 1)))
+      (t (ip-check-hdr (cdr lines) hdr-txt nil n))))
+
+  ;; Check every symbol in `want` is present (in `readelf -sW` when `disasm` is nil, or `<sym>:` when t).
+  (def- ip-first-missing ((lines (list str)) (body str) (want (list str)) (disasm bool)) -> str
+    (cond
+      ((null want) "")
+      ((if disasm (not (s/contains body (cat "<" (car want) ">:"))) (not (ip-has-hidden lines (car want))))
+       (car want))
+      (t (ip-first-missing lines body (cdr want) disasm))))
+
+  ;; True when AArch64 disassembly `txt` references forbidden registers x18/w18/x28/w28 or __atomic_ libcalls.
+  (def- ip-a64-bad-p ((txt str)) -> bool
+    (or (s/contains txt "\tx18") (s/contains txt " x18") (s/contains txt ",x18") (s/contains txt "[x18")
+        (s/contains txt "\tw18") (s/contains txt " w18") (s/contains txt ",w18")
+        (s/contains txt "\tx28") (s/contains txt " x28") (s/contains txt ",x28") (s/contains txt "[x28")
+        (s/contains txt "\tw28") (s/contains txt " w28") (s/contains txt ",w28")
+        (s/contains txt "__atomic_")))
+
+  ;; Run nm/readelf/AArch64-objdump audits of `adsp_interpose_s` objects; prints `[SKIP]` per absent tool and
+  ;; returns labels for exactly the checks that ran (fail-closed via `assert-true`).
+  (def ip-audit-tools ((clang str) (tdir str) (obj str) (a64-o str) (want (list str))) -> (list str) (!io !fs-ro !exec)
+    (let* ((nm (sh/which "nm")) (re (or (sh/which "readelf") (sh/which "llvm-readelf")))
+           (l-nm (if (null nm)
+                   (progn (print "[SKIP] linux_rt_test (adsp_interpose_s nm -u): nm not found") nil)
+                   (let ((rn1 (sh/exec-cmd (list nm "-u" obj) "")) (rn2 (sh/exec-cmd (list nm "-u" a64-o) "")))
+                     (assert-true (and (fx= (at rn1 0) 0) (equal (s/trim (at rn1 1)) "")) (cat "UND in adsp_interpose_s.o:\n" (at rn1 1)))
+                     (assert-true (and (fx= (at rn2 0) 0) (equal (s/trim (at rn2 1)) "")) (cat "UND in adsp_interpose_s_a64.o:\n" (at rn2 1)))
+                     (list "0 UND (host + A64)"))))
+           (l-re (if (null re)
+                   (progn (print "[SKIP] linux_rt_test (adsp_interpose_s readelf HIDDEN/JUMP_SLOT/.dynsym): readelf not found") nil)
+                   (let* ((rs1 (sh/exec-cmd (list re "-sW" obj) ""))
+                          (rs2 (sh/exec-cmd (list re "-sW" a64-o) ""))
+                          (lso (sh/path-join tdir "libadsp_ip_leaf.so"))
+                          (rlso (sh/exec-cmd (list clang "-shared" "-nostdlib" "-fPIC" obj "-o" lso) ""))
+                          (rr (sh/exec-cmd (list re "-rW" lso) ""))
+                          (rd (sh/exec-cmd (list re "--dyn-syms" "-W" lso) "")))
+                     (assert-true (and (fx= (at rs1 0) 0) (equal (ip-first-missing (s/split-lines (at rs1 1)) "" want nil) ""))
+                                  "adsp_interpose_s.o missing GLOBAL HIDDEN symbol")
+                     (assert-true (and (fx= (at rs2 0) 0) (equal (ip-first-missing (s/split-lines (at rs2 1)) "" want nil) ""))
+                                  "adsp_interpose_s_a64.o missing GLOBAL HIDDEN symbol")
+                     (assert-true (fx= (at rlso 0) 0) (cat "link interpose leaf-DSO failed:\n" (at rlso 2)))
+                     (assert-true (and (fx= (at rr 0) 0) (not (s/contains (at rr 1) "JUMP_SLOT"))) "JUMP_SLOT in interpose leaf-DSO")
+                     (assert-true (and (fx= (at rd 0) 0) (equal (first-defined-dynsym (s/split-lines (at rd 1))) ""))
+                                  "defined .dynsym export in interpose leaf-DSO")
+                     (list "13 GLOBAL HIDDEN (host + A64)" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym"))))
+           (rod (sh/exec-cmd (list "sh" "-c"
+                                   "for b in llvm-objdump aarch64-linux-gnu-objdump objdump; do p=$(command -v \"$b\" 2>/dev/null) || continue; if \"$p\" -i 2>/dev/null | grep -qi aarch64 || [ \"$b\" = \"llvm-objdump\" ]; then echo \"$p\"; exit 0; fi; done; exit 1")
+                             ""))
+           (l-a64 (if (not (fx= (at rod 0) 0))
+                    (progn (print "[SKIP] linux_rt_test (adsp_interpose_s AArch64 objdump): no AArch64 objdump found") nil)
+                    (let ((ro (sh/exec-cmd (list (s/trim (at rod 1)) "-d" a64-o) "")))
+                      (assert-true (fx= (at ro 0) 0) (cat "AArch64 objdump failed:\n" (at ro 2)))
+                      (assert-true (equal (ip-first-missing nil (at ro 1) want t) "")
+                                   (cat "AArch64 objdump missing function: " (ip-first-missing nil (at ro 1) want t)))
+                      (assert-true (not (ip-a64-bad-p (at ro 1))) "forbidden x18/x28 or __atomic_ in adsp_interpose_s_a64.o")
+                      (list "A64 0 x18/x28/__atomic_")))))
+      (append l-nm (append l-re l-a64))))
+
+  ;; Audit the exact Linux periodic leaf object used by the host adapter.
+  (def audit-periodic-leaf ((clang str) (tdir str) (obj str)) -> i64 (!io !fs-ro !exec)
+    (let ((nm (sh/which "nm"))
+          (re (or (sh/which "readelf") (sh/which "llvm-readelf"))))
+      (if (null nm)
+        (print "[SKIP] linux_rt_test (periodic leaf nm -u): nm not found")
+        (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+          (assert-true (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) ""))
+                       (cat "periodic leaf nm -u failed:\n" (at r 1) (at r 2)))
+          (print "[OK] linux_rt_test (periodic leaf: 0 UND)")))
+      (if (null re)
+        (print "[SKIP] linux_rt_test (periodic leaf visibility and exports): readelf not found")
+        (let* ((want (list "adsp_s_periodic_validate_cfg" "adsp_s_periodic_validate_frames" "adsp_s_periodic_slab_align"
+                           "adsp_s_periodic_to_ns" "adsp_s_periodic_to_timespec" "adsp_s_periodic_fault_delta"
+                           "adsp_s_periodic_status" "adsp_s_periodic_record" "adsp_s_periodic_hash" "adsp_s_sh_period_off"
+                           "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_periodic_next" "adsp_s_periodic_faults"
+                           "adsp_s_sh_periodic_stats" "adsp_s_periodic_push_result" "adsp_s_periodic_publish_pushes"
+                           "adsp_s_periodic_clear_outputs" "adsp_s_periodic_finish"))
+               (syms (sh/exec-cmd (list re "-sW" obj) ""))
+               (missing (ip-first-missing (s/split-lines (at syms 1)) "" want nil))
+               (so (sh/path-join tdir "libadsp_periodic_leaf.so")))
+          (assert-true (fx= (at syms 0) 0) (cat "readelf -sW periodic leaf failed:\n" (at syms 2)))
+          (assert-true (equal missing "") (cat "periodic leaf missing GLOBAL HIDDEN symbol: " missing))
+          (let ((link (sh/exec-cmd (list clang "-shared" "-nostdlib" obj "-o" so) "")))
+            (assert-true (fx= (at link 0) 0) (cat "link periodic leaf DSO failed:\n" (at link 2))))
+          (let ((dyn (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
+                (rel (sh/exec-cmd (list re "-rW" so) "")))
+            (assert-true (and (fx= (at dyn 0) 0) (equal (first-defined-dynsym (s/split-lines (at dyn 1))) ""))
+                         (cat "periodic leaf DSO dynamic symbol audit failed:\n" (at dyn 1) (at dyn 2)))
+            (assert-true (and (fx= (at rel 0) 0) (not (s/contains (at rel 1) "JUMP_SLOT")))
+                         (cat "periodic leaf DSO relocation audit failed:\n" (at rel 1) (at rel 2))))
+          (print "[OK] linux_rt_test (periodic leaf: 19 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym)")))
+      0))
+
+)

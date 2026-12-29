@@ -1,0 +1,17 @@
+;;; tests/audio_rt/linux_rt_mods/probe_types.aln -- probe mutation and context types for linux_rt_test.aln.
+
+(module linux_rt_mods.probe_types
+  (export ProbeMut MutCtx make-probemut probemut-tag probemut-kind probemut-edits probemut-want make-mutctx mutctx-root mutctx-clang mutctx-tdir mutctx-tgt mutctx-probe-text mutctx-leaf-text mutctx-harness-text mutctx-probe-objs mutctx-leaf-objs mutctx-harness-objs)
+
+  ;; One planted mutation of the periodic probe. `kind` names the source it edits: `probe` for periodic_probe_s.als, `leaf`
+  ;; for adsp_linux_periodic_leaf_s.aln, and `harness` for adsp_linux_periodic.aln, which the probe driver imports. Each
+  ;; edit is an (old . new) replacement, and `want` is the diagnostic that has to report it.
+  (struct ProbeMut (tag str) (kind str) (edits (list (pair str str))) (want str))
+
+  ;; What building the mutations needs: the target, the text of each source that a mutation edits, and the unmutated
+  ;; objects each kind links with, which leave out the one its mutations replace.
+  (struct MutCtx (root str) (clang str) (tdir str) (tgt str)
+    (probe-text str) (leaf-text str) (harness-text str)
+    (probe-objs (list str)) (leaf-objs (list str)) (harness-objs (list str)))
+
+)

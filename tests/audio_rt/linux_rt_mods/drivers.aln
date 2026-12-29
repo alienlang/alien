@@ -1,0 +1,69 @@
+;;; tests/audio_rt/linux_rt_mods/drivers.aln -- Pure-Alien driver and Typed Alien-S leaf builds for linux_rt_test.aln.
+
+(module linux_rt_mods.drivers
+  (export aln-driver-argv check-aln-driver compile-drivers compile-periodic-leaf-obj compile-shim-leaf-obj)
+  (import sh :as sh)
+  (import audio_rt_pool_helpers :only (Out SubJob job pool-check))
+  (import linux_rt_mods.rt_common :only (assert-true host-alien-target))
+
+  ;; The Pure-Alien FFI test drivers of this suite, each with the object that it is compiled to. The parity driver of
+  ;; fp-env-enter! and fp-env-leave! only runs on x86-64.
+  (def- drivers ((tgt str)) -> (list (pair str str))
+    (append (if (equal tgt "x86-64-linux")
+              (list (cons "tests/audio_rt/linux/fp_env_parity_driver.aln" "fp_env_parity_driver.o"))
+              nil)
+            (list (cons "tests/audio_rt/periodic_probe_driver.aln" "periodic_probe_driver.o")
+                  (cons "tests/audio_rt/linux_rt_driver.aln" "linux_rt_driver.o")
+                  (cons "tests/audio_rt/linux/ip_leaf_driver.aln" "ip_leaf_driver.o")
+                  (cons "tests/audio_rt/linux/periodic_oracle_driver.aln" "periodic_oracle.o")
+                  (cons "tests/audio_rt/interpose_neg_driver.aln" "interpose_neg_driver.o"))))
+
+  ;; Compile every test driver to a host relocatable object in `tdir`, in one pool.
+  (def compile-drivers ((root str) (tdir str)) -> i64 (!io !fs-ro !exec !actors !try)
+    (let ((tgt (host-alien-target)))
+      (pool-check (lambda ((d (pair str str))) -> SubJob
+                    (job (car d) (aln-driver-argv root tgt tdir (sh/path-join root (car d)) (sh/path-join tdir (cdr d))) nil))
+                  (lambda ((d (pair str str)) (r Out)) -> i64 (check-aln-driver (sh/path-join root (car d)) r))
+                  (drivers tgt))))
+
+  ;; Argv that compiles the test driver `src` for `tgt` under --strict-types --verify-ir, looking for the periodic harness in
+  ;; `harness-dir` first.
+  (def aln-driver-argv ((root str) (tgt str) (harness-dir str) (src str) (obj str)) -> (list str)
+    (progn
+      (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host")
+      (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+            "--lib-dir" (sh/path-join root "tests/audio_rt") "--lib-dir" harness-dir
+            "--lib-dir" (sh/path-join root "lib/binary_mods")
+            "--lib-dir" (sh/path-join root "ext/audio_rt/linux")
+            "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io,actors,net,try"
+            "--target" tgt "--file" src "--out-obj" obj)))
+
+  ;; Require the compile of test driver `src` to have succeeded.
+  (def check-aln-driver ((src str) (r Out)) -> i64
+    (progn
+      (assert-true (fx= (at r 0) 0) (cat "compile Pure-Alien driver " src " failed:\n" (at r 1) (at r 2)))
+      0))
+
+  ;; Compile Typed Alien-S `ext/audio_rt/native/adsp_shim_leaf_s.aln` to a host object under `--hidden --allow-fp-simd --verify-ir`.
+  ;; Also generates `adsp_shim_leaf_s.h` with `--emit-header` next to the object, for the C that links it.
+  (def compile-shim-leaf-obj ((root str) (obj str)) -> i64 (!io !fs-ro !exec)
+    (let* ((tgt (host-alien-target))
+           (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                 "--target" tgt
+                                 "--file" (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
+                                 "--out-obj" obj "--emit-header" (sh/path-join (sh/dirname obj) "adsp_shim_leaf_s.h"))
+                           "")))
+      (progn (assert-true (fx= (at r 0) 0) (cat "compile adsp_shim_leaf_s.aln failed:\n" (at r 1) (at r 2))) 0)))
+
+  ;; Generate the Linux-only leaf object and its C ABI declarations.
+  (def compile-periodic-leaf-obj ((root str) (obj str)) -> i64 (!io !fs-ro !exec)
+    (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                 "--target" (host-alien-target)
+                                 "--file" (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln")
+                                 "--out-obj" obj "--emit-struct-defs"
+                                 "--emit-header" (sh/path-join (sh/dirname obj) "adsp_linux_periodic_leaf_s.h"))
+                           "")))
+      (progn (assert-true (fx= (at r 0) 0) (cat "compile adsp_linux_periodic_leaf_s.aln failed:\n" (at r 1) (at r 2))) 0)))
+
+)

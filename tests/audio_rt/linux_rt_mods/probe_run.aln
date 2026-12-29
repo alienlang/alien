@@ -1,0 +1,215 @@
+;;; tests/audio_rt/linux_rt_mods/probe_run.aln -- periodic probe mutation runs and fault hooks for linux_rt_test.aln.
+
+(module linux_rt_mods.probe_run
+  (export assert-zero-und run-periodic-probe)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.periodic_abi :as abi)
+  (import audio_rt_host_helpers :only (c-callee-args))
+  (import bridges.leaf_suite_helpers :only (each fold-l map-l))
+  (import audio_rt_pool_helpers :only (Out SubJob job pool-check))
+  (import linux_rt_mods.rt_common :only (assert-true host-alien-target))
+  (import linux_rt_mods.drivers :only (aln-driver-argv check-aln-driver))
+  (import linux_rt_mods.probe_types :only (MutCtx ProbeMut make-mutctx mutctx-clang mutctx-harness-objs mutctx-harness-text mutctx-leaf-objs mutctx-leaf-text mutctx-probe-objs mutctx-probe-text mutctx-root mutctx-tdir mutctx-tgt probemut-edits probemut-kind probemut-tag probemut-want))
+  (import linux_rt_mods.probe_mutations :only (check-s-fp check-s-fp-verify compile-verify-s-fp harness-output-mutations harness-wait-mutations leaf-mutations plant-edits probe-argv probe-kernel-mutations s-fp-argv s-fp-verify-argv))
+
+  ;; True when `m` edits the harness, and so rebuilds the probe driver rather than a leaf object.
+  (def- harness-mut-p ((m ProbeMut)) -> bool (equal (probemut-kind m) "harness"))
+
+  ;; Path of one file that belongs only to `m`: its `src`, `obj`, `mir` or `bin`. Harness mutations get a directory each,
+  ;; because the driver finds its harness by module name.
+  (def- mut-path ((x MutCtx) (m ProbeMut) (part str)) -> str
+    (let ((tag (probemut-tag m)))
+      (sh/path-join (mutctx-tdir x)
+        (if (harness-mut-p m)
+          (cat "mut_h_" tag (case part ("src" "/adsp_linux_periodic.aln") ("obj" "/probe.o") (t "/probe")))
+          (cat "mut_" tag (case part ("src" ".als") ("obj" ".o") ("mir" ".mir") (t "_bin")))))))
+
+  ;; Plant the edits of `m` in a temp copy of its source. A leaf edit has to change the source, and a harness edit has to
+  ;; find its text exactly once.
+  (def- write-mutant ((x MutCtx) (m ProbeMut)) -> bool (!fs !fs-ro)
+    (let* ((tag (probemut-tag m)) (edits (probemut-edits m)) (src (mut-path x m "src")))
+      (if (harness-mut-p m)
+        (progn
+          (assert-true (sh/mkdir-p (sh/dirname src)) (cat "cannot create " (sh/dirname src)))
+          (write-file src (plant-edits (mutctx-harness-text x) edits tag)))
+        (let* ((orig (if (equal (probemut-kind m) "leaf") (mutctx-leaf-text x) (mutctx-probe-text x)))
+               (mut (s/replace-all orig (car (car edits)) (cdr (car edits)))))
+          (assert-true (not (equal mut orig)) (cat "probe mutation " tag " did not change source"))
+          (write-file src mut)))
+      t))
+
+  ;; Pool job that compiles the mutated leaf in place of the real object, or the probe driver on the mutated harness.
+  (def- mut-compile-job ((x MutCtx) (m ProbeMut)) -> SubJob
+    (let ((root (mutctx-root x)) (tgt (mutctx-tgt x)) (src (mut-path x m "src")) (obj (mut-path x m "obj")))
+      (job (probemut-tag m)
+           (if (harness-mut-p m)
+             (aln-driver-argv root tgt (sh/dirname src) (sh/path-join root "tests/audio_rt/periodic_probe_driver.aln") obj)
+             (s-fp-argv root tgt src obj (mut-path x m "mir")))
+           nil)))
+
+  ;; Require that compile to have succeeded.
+  (def- check-mut-compile ((x MutCtx) (m ProbeMut) (r Out)) -> i64
+    (if (harness-mut-p m)
+      (check-aln-driver (sh/path-join (mutctx-root x) "tests/audio_rt/periodic_probe_driver.aln") r)
+      (check-s-fp (mutctx-tgt x) (mut-path x m "src") r)))
+
+  ;; Pool job that links the mutated object with the unmutated rest of the probe.
+  (def- mut-link-job ((x MutCtx) (m ProbeMut)) -> SubJob
+    (let ((clang (mutctx-clang x)) (obj (mut-path x m "obj"))
+          (tail (list "-lm" "-ldl" "-pthread" "-o" (mut-path x m "bin"))))
+      (job (probemut-tag m)
+           (if (harness-mut-p m)
+             (append (list clang "-O2" "-rdynamic" obj) (append (mutctx-harness-objs x) tail))
+             (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
+                           (cat "-I" (sh/path-join (mutctx-root x) "ext/audio_rt")) (cat "-I" (mutctx-tdir x)))
+                     (append (if (equal (probemut-kind m) "leaf") (mutctx-leaf-objs x) (mutctx-probe-objs x)) (cons obj tail))))
+           nil)))
+
+  ;; "harness" or "probe", which starts the message about a mutation.
+  (def- mut-noun ((m ProbeMut)) -> str (if (harness-mut-p m) "harness" "probe"))
+
+  ;; Require the probe to have rejected `m` cleanly with exit code 1 and the expected failure diagnostic (not a crash or
+  ;; signal).
+  (def- check-mut-run ((m ProbeMut) (r Out)) -> i64
+    (assert-true (and (fx= (at r 0) 1) (s/contains (at r 2) (probemut-want m)))
+                 (cat (mut-noun m) " mutation " (probemut-tag m) " expected rc=1 + '" (probemut-want m) "', got rc=" (str (at r 0)) ":\n"
+                      (at r 1) (at r 2))))
+
+  ;; Mutations whose probe mostly sleeps through its own time limits, slowest first (about 15, 8, 5 and 4 seconds against
+  ;; under 3 for the rest). Their runs start first, so that none of them is left running alone at the end of the pool.
+  (def- slow-mutations () -> (list str) (list "producer_silent" "ring_full" "cancel_on" "mailbox_wait"))
+
+  ;; `ms` with the `slow-mutations` moved to the front in that order. No mutation is dropped or repeated.
+  (def- slowest-first ((ms (list ProbeMut))) -> (list ProbeMut)
+    (let ((slow (slow-mutations)))
+      (append (fold-l (lambda ((acc (list ProbeMut)) (tag str)) -> (list ProbeMut)
+                        (append acc (filter-l (lambda ((m ProbeMut)) -> bool (equal (probemut-tag m) tag)) ms)))
+                      nil slow)
+              (filter-l (lambda ((m ProbeMut)) -> bool (null (member (probemut-tag m) slow))) ms))))
+
+  ;; Elements of `ms` that `keep` accepts, in order.
+  (def- filter-l ((keep (fn (ProbeMut) bool)) (ms (list ProbeMut))) -> (list ProbeMut)
+    (cond ((null ms) nil)
+          ((keep (car ms)) (cons (car ms) (filter-l keep (cdr ms))))
+          (t (filter-l keep (cdr ms)))))
+
+  ;; Plant every mutation, build the 36 probes, and confirm that each one is caught. Each stage is one pool over files
+  ;; that belong to a single mutation, and is checked in the order of the list before the next begins. Returns the tags.
+  (def- run-mutations ((x MutCtx)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ms (append (probe-kernel-mutations) (append (harness-output-mutations) (append (harness-wait-mutations) (leaf-mutations)))))
+           (leaves (filter-l (lambda ((m ProbeMut)) -> bool (not (harness-mut-p m))) ms)))
+      (assert-true (fx= (len ms) 36) (cat "want 36 probe mutations, got " (str (len ms))))
+      (each (lambda ((m ProbeMut)) -> bool (write-mutant x m)) ms)
+      (pool-check (lambda ((m ProbeMut)) -> SubJob (mut-compile-job x m))
+                  (lambda ((m ProbeMut) (r Out)) -> i64 (check-mut-compile x m r))
+                  ms)
+      (pool-check (lambda ((m ProbeMut)) -> SubJob
+                    (job (probemut-tag m) (s-fp-verify-argv (mutctx-root x) (mutctx-tgt x) (mut-path x m "mir")) nil))
+                  (lambda ((m ProbeMut) (r Out)) -> i64 (check-s-fp-verify (mutctx-tgt x) (mut-path x m "src") r))
+                  leaves)
+      (pool-check (lambda ((m ProbeMut)) -> SubJob (mut-link-job x m))
+                  (lambda ((m ProbeMut) (r Out)) -> i64
+                    (assert-true (fx= (at r 0) 0) (cat "link " (mut-noun m) " mutation " (probemut-tag m) " failed:\n" (at r 2))))
+                  ms)
+      (pool-check (lambda ((m ProbeMut)) -> SubJob
+                    (let ((bin (mut-path x m "bin")))
+                      (job (probemut-tag m) (if (harness-mut-p m) (probe-argv bin) (list bin)) nil)))
+                  (lambda ((m ProbeMut) (r Out)) -> i64 (check-mut-run m r))
+                  (slowest-first ms))
+      (map-l (lambda ((m ProbeMut)) -> str (probemut-tag m)) ms)))
+
+  ;; True when a `readelf -sW` symbol table line describes a named or non-null symbol in section `UND`
+  ;; (regardless of binding/visibility: GLOBAL, WEAK, LOCAL, HIDDEN, PROTECTED, or INTERNAL).
+  (def- und-sym-row-p ((line str)) -> bool
+    (let* ((cols (s/split-ws line))
+           (n (len cols)))
+      (if (or (fx< n 7) (not (s/ends-with (nth 0 cols) ":")) (equal (nth 0 cols) "Num:"))
+        nil
+        (let ((is-und (or (equal (nth 6 cols) "UND")
+                          (and (fx>= n 8) (equal (nth (fx- n 2) cols) "UND")))))
+          (and is-und (or (fx>= n 8) (not (equal (nth 0 cols) "0:"))))))))
+
+  ;; Find the first offending `UND` symbol row in `lines`, or "" when none exist.
+  (def- find-und-row ((lines (list str))) -> str
+    (cond
+      ((null lines) "")
+      ((und-sym-row-p (car lines)) (car lines))
+      (t (find-und-row (cdr lines)))))
+
+  ;; Verify zero undefined symbols (beyond ELF null entry 0) in a freestanding Typed Alien-S object.
+  ;; Emits an explicit `[SKIP]` and returns `nil` when `readelf` is absent; returns `t` when verified clean.
+  (def assert-zero-und ((obj str) (label str)) -> bool (!io !fs-ro !exec)
+    (let ((re (sh/which "readelf")))
+      (if (null re)
+        (progn (print (cat "[SKIP] " label ": readelf not found; 0-UND symbol audit skipped")) nil)
+        (let* ((r (sh/exec-cmd (list re "-sW" obj) ""))
+               (_ (assert-true (and (fx= (at r 0) 0) (s/contains (at r 1) "Symbol table"))
+                               (cat "readelf failed on " label ":\n" (at r 1) (at r 2))))
+               (bad (find-und-row (s/split-lines (at r 1)))))
+          (assert-true (equal bad "") (cat label " has unexpected UND symbol row: " bad "\n" (at r 1)))
+          t))))
+
+  ;; Compile the Typed Alien-S hooks around the harness's libc calls and assemble the jumps that lead to and from them.
+  ;; Returns the objects and the linker flags.
+  (def- compile-fault-hooks ((root str) (clang str) (tdir str) (tgt str)) -> (list str) (!fs-ro !exec)
+    (let* ((leaf (sh/path-join tdir "periodic_fault_s.o"))
+           (jumps (sh/path-join tdir "periodic_fault_jumps.o"))
+           (rl (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--allow-static-mut" "--allow-tls" "-O2" "--verify-ir"
+                                  "--allow-extern-leaf" (abi/hook-externs) "--target" tgt
+                                  "--file" (sh/path-join root "tests/audio_rt/periodic_fault_s.als") "--out-obj" leaf) ""))
+           (_ (assert-true (fx= (at rl 0) 0) (cat "compile periodic_fault_s.als failed:\n" (at rl 1) (at rl 2))))
+           (ra (sh/exec-cmd (list clang "-x" "assembler" "-c" "-" "-o" jumps) (abi/hook-asm tgt))))
+      (assert-true (fx= (at ra 0) 0) (cat "assemble the hook jumps failed:\n" (at ra 2)))
+      (append (list leaf jumps (abi/hook-flag)) (c-callee-args leaf (abi/hook-symbols)))))
+
+  ;; Build and run Pure-Alien periodic_probe_driver.aln + Typed Alien-S periodic_probe_s.als, with the hooks that
+  ;; plant system faults and count what a run does about them, then check that it catches each planted bug.
+  (def run-periodic-probe ((root str) (clang str) (tdir str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((probe-obj (sh/path-join tdir "periodic_probe_driver.o"))
+           (cb-obj (sh/path-join tdir "audio_test_cb_s.o"))
+           (ps-src (sh/path-join root "tests/audio_rt/periodic_probe_s.als"))
+           (ps-obj (sh/path-join tdir "periodic_probe_s.o"))
+           (ps-mir (sh/path-join tdir "periodic_probe_s.mir"))
+           (ps-x-obj (sh/path-join tdir "periodic_probe_s_cross.o"))
+           (ps-x-mir (sh/path-join tdir "periodic_probe_s_cross.mir"))
+           (probe-bin (sh/path-join tdir "periodic_probe"))
+           (tgt (host-alien-target))
+           (xtgt (if (equal tgt "x86-64-linux") "aarch64-linux" "x86-64-linux"))
+           (_ (compile-verify-s-fp root tgt ps-src ps-obj ps-mir))
+           (_ (compile-verify-s-fp root xtgt ps-src ps-x-obj ps-x-mir))
+           (u1 (assert-zero-und ps-obj "periodic_probe_s.o"))
+           (u2 (assert-zero-und ps-x-obj "periodic_probe_s_cross.o"))
+           (rcb (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                   "--target" tgt "--file" (sh/path-join root "tests/audio_rt/audio_test_cb_s.aln")
+                                   "--out-obj" cb-obj "--emit-header" (sh/path-join tdir "audio_test_cb_s.h")) ""))
+           (_ (assert-true (fx= (at rcb 0) 0) (cat "compile audio_test_cb_s.aln failed:\n" (at rcb 2))))
+           (flt (compile-fault-hooks root clang tdir tgt))
+           (rc (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
+                                          (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
+                                          probe-obj shim-obj periodic-obj cb-obj ps-obj)
+                                    (append flt (list "-lm" "-ldl" "-pthread" "-o" probe-bin)))
+                            "")))
+      (progn
+        (assert-true (fx= (at rc 0) 0) (cat "compile periodic_probe failed:\n" (at rc 1) (at rc 2)))
+        (let ((rr (sh/exec-cmd (probe-argv probe-bin) "")))
+          (assert-true (and (fx= (at rr 0) 0)
+                            (s/contains (at rr 1) "[OK] periodic_probe: 500 periods made 0 wrapped allocator calls and took 0 Alien heap bytes")
+                            (s/contains (at rr 1) "[OK] periodic_probe: 500 periods took 0 minor and 0 major page faults")
+                            (s/contains (at rr 1) "all 28 NaN, exact-peak, output_fnv1a, and span-overflow checks passed")
+                            (s/contains (at rr 1) "14 harness status, producer retry and silencing checks passed")
+                            (s/contains (at rr 1) "64-case k_proc and k_seq parity + 5 null-guard checks passed")
+                            (s/contains (at rr 1) "13 configuration, 5 channel block, 2 event stamp, 3 mailbox, 4 thread start, 5 semaphore and 2 cancellation checks passed"))
+                       (cat "periodic_probe failed:\n" (at rr 1) (at rr 2)))
+          (print (s/rstrip-nl (at rr 1))))
+        (let* ((leaf-src (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln"))
+               (harness-src (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.aln"))
+               (tags (run-mutations (make-mutctx root clang tdir tgt (read-file ps-src) (read-file leaf-src) (read-file harness-src)
+                                                 (append (list probe-obj shim-obj periodic-obj cb-obj) flt)
+                                                 (append (list probe-obj shim-obj cb-obj ps-obj) flt)
+                                                 (append (list shim-obj periodic-obj cb-obj ps-obj) flt)))))
+          (print (cat "[OK] periodic_probe: " (str (len tags)) "/36 planted mutations caught (" (s/join-nonempty tags ", ") ") + dual-target strict MIR verified"
+                      (if (and u1 u2) " (0 UND)" " (0-UND check skipped: readelf not found)"))))
+        0)))
+
+)
