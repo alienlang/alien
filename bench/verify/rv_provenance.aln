@@ -3147,6 +3147,11 @@
   (def- ci-lv-triggers-v3 () -> (list str)
     (ci-lv-daily (ci-lv-triggers-v2)))
 
+  ;; Exact triggers of `lean-verify.yml` v4: like v3, but no pull request starts it. The paths of the shard planner stood below
+  ;; that trigger, so this layout has none.
+  (def- ci-lv-triggers-v4 () -> (list str)
+    (list "on:" "  push:" "    tags: ['v*']" "  schedule:" "    - cron: '17 6 * * *'" "  workflow_dispatch:"))
+
   ;; Triggers with the daily schedule in place of the 4h one.
   (def- ci-lv-daily ((triggers (list str))) -> (list str)
     (cond ((null triggers) nil)
@@ -3172,12 +3177,12 @@
     (list "      - 'tools/ci/plan_lean_shards.aln'" "      - 'tools/ci/lean_shard_costs.txt'" "      - 'lib/audit_mods/shard_plan.aln'"))
 
   ;; Weight of a top-level block (other than `jobs:`) in `lean-verify.yml`: 10000 for the v1 or Option 11B v2 triggers, 20000
-  ;; for either with the planner paths, 30000 for the daily v3 with them, 0 for the other allowed blocks, and -1 for anything else.
+  ;; for either with the planner paths, 30000 for the daily v3 with them or v4, 0 for the other allowed blocks, and -1 for anything else.
   (def- ci-lv-top-block-weight ((lines (list str))) -> i64
     (cond
       ((not (null (member lines (list (ci-lv-triggers) (ci-lv-triggers-v2))))) 10000)
       ((not (null (member lines (list (ci-lv-planned (ci-lv-triggers)) (ci-lv-planned (ci-lv-triggers-v2)))))) 20000)
-      ((equal lines (ci-lv-planned (ci-lv-triggers-v3))) 30000)
+      ((not (null (member lines (list (ci-lv-planned (ci-lv-triggers-v3)) (ci-lv-triggers-v4))))) 30000)
       ((or (equal lines (list "name: Lean Verification"))
            (equal lines (ci-lv-concurrency))
            (equal lines (list "permissions:" "  contents: read")))
@@ -6413,8 +6418,11 @@
            (v2-sched "  schedule:\n    - cron: '17 */4 * * *'\n")
            (v3-sched "  schedule:\n    - cron: '17 6 * * *'\n")
            (own "      - 'tools/ci/lean-verify.yml'\n") (both (cat own (string-join (ci-lv-plan-paths) "\n") "\n"))
-           (planned (s/contains split-lv both))
-           (lv-v2 (s/replace-all (s/replace-all (s/replace-all split-lv v1-push v2-push) v1-sched v2-sched) v3-sched v2-sched))
+           ;; The pull request trigger that v4 dropped, put back for the older layouts.
+           (pr-block (s/replace-all (cat (string-join (cdr (cdr (cdr (ci-lv-planned (ci-lv-triggers-v2))))) "\n") "\n") (cat v2-sched "  workflow_dispatch:\n") ""))
+           (with-pr (if (s/contains split-lv "\n  pull_request:\n") split-lv (s/replace-all split-lv (cat v2-push "  schedule:\n") (cat v2-push pr-block "  schedule:\n"))))
+           (planned (s/contains with-pr both))
+           (lv-v2 (s/replace-all (s/replace-all (s/replace-all with-pr v1-push v2-push) v1-sched v2-sched) v3-sched v2-sched))
            (lv-v1 (s/replace-all (s/replace-all lv-v2 v2-push v1-push) v2-sched v1-sched))
            (lv-v3 (s/replace-all lv-v2 v2-sched v3-sched))
            (neg (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv negative: " label) split-lv a b nil)))
@@ -6482,10 +6490,22 @@
            (f46 (fx+ f45 (neg-v3 "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
            (f47 (fx+ f46 (neg-v3 "push to main with the daily schedule" v2-push v1-push)))
            (f48 (fx+ f47 (neg-v3 "planner paths dropped" both own)))
+           (lv-v4 (s/replace-all lv-v3 pr-block ""))
+           (neg-v4 (lambda ((label str) (a str) (b str)) -> i64 (ci-pred-case ci-split-lv-accepts-p (cat "ci-split-lv v4 negative: " label) lv-v4 a b nil)))
+           (f49 (fx+ f48 (ci-pred-case ci-split-lv-accepts-p "ci-split-lv v4: no pull request, accepted with the Git history only" lv-v3 pr-block "" history)))
+           (f50 (fx+ f49 (ci-pred-case ci-split-lv-accepts-p "ci-split-lv v4 negative: no pull request beside suites without the Git history" (s/replace-all old pr-block "") v2-sched v3-sched nil)))
+           (f51 (fx+ f50 (ci-pred-case ci-split-lv-accepts-p "ci-split-lv v4 negative: no pull request with the 4h schedule" lv-v2 pr-block "" nil)))
+           (f52 (fx+ f51 (neg-v4 "schedule trigger dropped" v3-sched "")))
+           (f53 (fx+ f52 (neg-v4 "schedule weakened to once a week" "17 6 * * *" "17 6 * * 1")))
+           (f54 (fx+ f53 (neg-v4 "release tag trigger dropped" "    tags: ['v*']\n" "")))
+           (f55 (fx+ f54 (neg-v4 "release tags narrowed" "['v*']" "['v1*']")))
+           (f56 (fx+ f55 (neg-v4 "workflow_dispatch trigger dropped" "  workflow_dispatch:\n" "")))
+           (f57 (fx+ f56 (neg-v4 "pull_request_target added" "  workflow_dispatch:\n" "  workflow_dispatch:\n  pull_request_target:\n")))
+           (f58 (fx+ f57 (neg-v4 "pull requests without their paths" v3-sched (cat "  pull_request:\n    branches: [main]\n" v3-sched))))
            (sum (slice-between split-lv "  lean-summary:\n" ""))
            (mixed (lambda ((lv str) (a str) (b str)) -> bool (let ((y (s/replace-all lv a b))) (or (equal y lv) (ci-split-lv-accepts-p y))))))
       ;; Only the layout with a planner has a comparison of plans that could go missing.
-      (fx+ f48 (assert-bool "ci-split-lv negative: trigger paths or summary of the other shard layout"
+      (fx+ f58 (assert-bool "ci-split-lv negative: trigger paths or summary of the other shard layout"
                  (or (if planned (mixed lv-v1 both own) (mixed lv-v1 own both)) (if planned (mixed lv-v2 both own) (mixed lv-v2 own both))
                      (and planned (mixed split-lv sum (st-lv-summary-job)))) nil))))
 
@@ -7374,5 +7394,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 896/896 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 906/906 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))
