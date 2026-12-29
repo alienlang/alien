@@ -2559,7 +2559,7 @@
       (let* ((r0 (if is-wasm
                    (xa-fs-wasm-compile-mod-ex lmod0 leaves0 ro-raw trap-mode trap-sym (vec-ref cfg 24) allow-fp-w hb-src-p allow-br ext-leaves)
                    (xa-fs-compile-backend-pub lmod0 leaves0 priv-m cfg ro-pack ext-leaves ext-set)))
-             (lmod1-opt (xa-fs-opt-lmod-pub lmod1 o2-p opt-size (vec-ref cfg 2) is-wasm))
+             (lmod1-opt (xa-fs-opt-lmod-pub lmod1 o2-p opt-size (vec-ref cfg 2) (xa-fs-s3-wasm-cfg is-wasm leaves1 cfg)))
              (vr1 (xa-air-verify-mod-driver-opts lmod1-opt t nil (cdr (vec-ref cfg 27))))
              (_v1 (if (car vr1) t (error (cat "freestanding post-inline AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr1) "")))))
              (priv1 (xa-fs-audit-lmod-pub lmod1-opt (vec-ref cfg 1) (xa-fs-tsan-seed-set (xa-fs-add-ext-leaf-set ext-leaves (xa-air-sroa-defs-dsts leaves1 (map))) tsan-p)

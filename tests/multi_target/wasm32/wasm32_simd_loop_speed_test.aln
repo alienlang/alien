@@ -1,0 +1,235 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Wasm32 loop guard hoisting: a SIMD dot product with a tight inner loop, and loops that must not trap early.
+;;; Every fixture runs at -O1, -O2 and -Os with `--verify-ir`, and Node compares it bit for bit with an independent model.
+(import audio_rt.wasm_dec :as wd)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (find-in-safe-dirs no-skip-strict-mode-p))
+
+;; Eight products per iteration, lane-wise tails and pairwise reduction.
+(def kernel ()
+  '((def dot_f32_wasm ((x (ptr f32)) (y (ptr f32)) (n usize)) -> f32
+      (if (u> n 268435456) (return 0.0))
+      (let ((p03 v128 (v128-splat-f32 0.0)) (p47 v128 (v128-splat-f32 0.0)) (e i64 0))
+        (while (u<= (+ e 8) n)
+          (set! p03 (v128-f32x4-add p03 (v128-f32x4-mul (ptr-load-v128 x e) (ptr-load-v128 y e))))
+          (set! p47 (v128-f32x4-add p47 (v128-f32x4-mul (ptr-load-v128 x (+ e 4)) (ptr-load-v128 y (+ e 4)))))
+          (set! e (+ e 8)))
+        (local-buf p 32)
+        (put-v128! p 0 p03) (put-v128! p 16 p47)
+        (let ((j i64 0))
+          (while (u< e n)
+            (put-f32! p (shl j 2) (f32+ (load-f32 p (shl j 2)) (f32* (ptr-load-f32 x e) (ptr-load-f32 y e))))
+            (set! e (+ e 1)) (set! j (+ j 1))))
+        (return (f32+ (f32+ (f32+ (load-f32 p 0) (load-f32 p 4)) (f32+ (load-f32 p 8) (load-f32 p 12)))
+                      (f32+ (f32+ (load-f32 p 16) (load-f32 p 20)) (f32+ (load-f32 p 24) (load-f32 p 28)))))))))
+
+;; Loop shapes around the hoisting rules. Each limit is an i64, so negative and huge values reach every comparison.
+(def shapes ()
+  '(;; Signed look-ahead, a start above zero, and a step that is no power of two.
+    (def stride3 ((p (ptr u32)) (n i64)) -> i64
+      (let ((i i64 1) (h i64 0))
+        (while (< (+ i 2) n) (set! h (+ (* h 3) (+ (ptr-load-u32 p i) (ptr-load-u32 p (+ i 2))))) (set! i (+ i 3)))
+        (return (+ h (shl i 40)))))
+    ;; An unsigned limit near 2^64 makes the index leave the address space, which must trap and not wrap.
+    (def upto ((p (ptr u64)) (n i64)) -> i64
+      (let ((i i64 0) (h i64 0))
+        (while (u<= i n) (set! h (bit-xor (* h 5) (ptr-load-u64 p i))) (set! i (+ i 1)))
+        (return (+ h i))))
+    ;; The start is an argument, and the limit sits on the left.
+    (def from ((p (ptr u8)) (k u32) (n i64)) -> i64
+      (let ((i i64 k) (h i64 0))
+        (while (> n i) (set! h (+ (* h 7) (ptr-load-u8 p i))) (set! i (+ i 1)))
+        (return (+ h (shl i 8)))))
+    ;; A constant count becomes a bottom-tested loop.
+    (def fixed ((p (ptr u32))) -> i64
+      (let ((i i64 0) (h i64 0))
+        (while (< i 16) (set! h (+ (* h 3) (ptr-load-u32 p (+ (* i 2) 1)))) (set! i (+ i 1)))
+        (return h)))
+    ;; The scan stops at a match, so an address past the end of memory may never be read.
+    (def find0 ((p (ptr u8)) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n) (if (= (ptr-load-u8 p i) 0) (return i)) (set! i (+ i 1)))
+        (return -1)))
+    ;; The second pointer is read only for odd values.
+    (def maybe ((p (ptr u8)) (q (ptr u8)) (n i64)) -> i64
+      (let ((i i64 0) (h i64 0))
+        (while (< i n)
+          (let ((v i64 (ptr-load-u8 p i)))
+            (if (= (bit-and v 1) 1) (set! v (+ v (ptr-load-u8 q i))))
+            (set! h (+ (* h 3) v)))
+          (set! i (+ i 1)))
+        (return h)))
+    ;; The bound of the buffer is far below what the address space allows, so its check has to stay.
+    (def table ((k i64) (n i64)) -> i64
+      (local-buf b 32)
+      (put-u64! b 0 k) (put-u64! b 8 (* k 3)) (put-u64! b 16 (* k 5)) (put-u64! b 24 (* k 7))
+      (let ((i i64 0) (h i64 0))
+        (while (< i n) (set! h (+ (* h 3) (load-u32 b (shl i 2)))) (set! i (+ i 1)))
+        (return h)))
+    ;; Only odd values look into the buffer, so its bound says nothing about the last index.
+    (def pick ((p (ptr u8)) (n i64)) -> i64
+      (local-buf b 32)
+      (put-u64! b 0 11) (put-u64! b 8 22) (put-u64! b 16 33) (put-u64! b 24 44)
+      (let ((i i64 0) (h i64 0))
+        (while (< i n)
+          (let ((v i64 (ptr-load-u8 p i)))
+            (if (= (bit-and v 1) 1) (set! v (+ v (load-u32 b (shl i 2)))))
+            (set! h (+ (* h 3) v)))
+          (set! i (+ i 1)))
+        (return h)))
+    ;; Bytes stored before a trap stay visible.
+    (def copy ((p (ptr u8)) (q (ptr u8 mut)) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (< i n) (ptr-put-u8! q i (ptr-load-u8 p i)) (set! i (+ i 1)))
+        (return i)))))
+
+;; Node checks: `node check.js <profile> <kernel.wasm> <shapes.wasm> <shapes with 4 GiB of memory>`. The model rounds each product,
+;; lane sum and reduction to f32. In the 4 GiB memory every 32-bit address is valid, so only the wraparound checks can trap.
+(def- node-check () -> str
+  (cat "'use strict';\n"
+       "const fs = require('node:fs'), assert = require('node:assert/strict'), [opt, kernel, shapes, wide] = process.argv.slice(2);\n"
+       "const load = (f) => new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(f))).exports;\n"
+       "const f = Math.fround, w = new DataView(new ArrayBuffer(4)), bits = (x) => (w.setFloat32(0, x, true), w.getUint32(0, true));\n"
+       "const i64 = (x) => BigInt.asIntN(64, x), u64 = (x) => BigInt.asUintN(64, x), X = 8192, Y = 32768;\n"
+       "const traps = (g, what) => { traps.n++; assert.throws(g, WebAssembly.RuntimeError, opt + ' ' + what); }; traps.n = 0;\n"
+       "let seed = 1, runs = 0; const rand = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return seed >>> 0; };\n"
+       "{\n"
+       "  const e = load(kernel), v = new DataView(e.memory.buffer), end = e.memory.buffer.byteLength;\n"
+       "  const finite = () => (rand() & 0x807fffff) | ((rand() % 151) << 23), add = (a, b) => f(a + b);\n"
+       "  const check = (n, x = X, y = Y) => {\n"
+       "    const p = Array(8).fill(0), at = (b, i) => v.getFloat32(b + 4 * i, true); let i = 0;\n"
+       "    for (; i + 8 <= n; i += 8) for (let j = 0; j < 8; j++) p[j] = add(p[j], f(at(x, i + j) * at(y, i + j)));\n"
+       "    for (let j = 0; i < n; i++, j++) p[j] = add(p[j], f(at(x, i) * at(y, i)));\n"
+       "    const want = add(add(add(p[0], p[1]), add(p[2], p[3])), add(add(p[4], p[5]), add(p[6], p[7])));\n"
+       "    assert.equal(bits(e.dot_f32_wasm(x, y, n)), bits(want), opt + ' dot length ' + n); runs++; };\n"
+       "  const fill = (n) => { for (let i = 0; i < n; i++) { v.setUint32(X + 4 * i, finite(), true); v.setUint32(Y + 4 * i, finite(), true); } };\n"
+       "  fill(4096); for (let n = 0; n <= 4096; n++) check(n);\n"
+       "  for (let r = 0; r < 500; r++) { const n = rand() % 257; fill(n); check(n); }\n"
+       "  for (const u of [0x80000000, 1, 0x80000001]) for (let n = 0; n <= 33; n++) { v.setUint32(X + 4 * n, u, true); check(n); }\n"
+       "  for (let n = 1; n <= 24; n++) { check(n, end - 4 * n, Y); check(n, X, end - 4 * n); check(n, X + 1, Y + 3); }\n"
+       "  for (const n of [0, 268435457, -1]) assert.equal(bits(e.dot_f32_wasm(0, 0, n)), 0);\n"
+       "  for (const n of [1, 7, 8, 9, 16, 4096, 268435456]) for (const [x, y] of [[0, Y], [X, 0], [end - 4 * n + 4, Y], [X, end - 4 * n + 4], [-4, Y], [X, -32], [-1, -1]])\n"
+       "    traps(() => e.dot_f32_wasm(x, y, n), 'dot ' + [x, y, n]);\n"
+       "}\n"
+       "const model = (v, end) => {\n"
+       "  const rd = (p, size, i) => { const a = BigInt(p) + BigInt(size) * i; if (p === 0 || a < 0n || a + BigInt(size) > end) throw 0;\n"
+       "    const k = Number(a); return size === 1 ? BigInt(v.getUint8(k)) : size === 4 ? BigInt(v.getUint32(k, true)) : v.getBigUint64(k, true); };\n"
+       "  return {\n"
+       "    stride3(p, n) { let i = 1n, t = 0n; while (i + 2n < n) { t = t * 3n + rd(p, 4, i) + rd(p, 4, i + 2n); i += 3n; } return t + (i << 40n); },\n"
+       "    upto(p, n) { let i = 0n, t = 0n; while (i <= u64(n)) { t = i64(t * 5n) ^ i64(rd(p, 8, i)); i += 1n; } return t + i; },\n"
+       "    from(p, k, n) { let i = BigInt(k >>> 0), t = 0n; while (n > i) { t = i64(t * 7n + rd(p, 1, i)); i += 1n; } return t + (i << 8n); },\n"
+       "    fixed(p) { let t = 0n; for (let i = 0n; i < 16n; i++) t = t * 3n + rd(p, 4, i * 2n + 1n); return t; },\n"
+       "    find0(p, n) { for (let i = 0n; i < n; i++) if (rd(p, 1, i) === 0n) return i; return -1n; },\n"
+       "    table(k, n) { let t = 0n; for (let i = 0n; i < n; i++) { if (i > 7n) throw 0; t = t * 3n + ((u64(k * (2n * (i >> 1n) + 1n)) >> (32n * (i & 1n))) & 0xffffffffn); } return t; },\n"
+       "    pick(p, n) { let t = 0n; for (let i = 0n; i < n; i++) { let x = rd(p, 1, i); if (x & 1n) { if (i > 7n) throw 0; if (!(i & 1n)) x += 11n * (i / 2n + 1n); } t = i64(t * 3n + x); } return t; },\n"
+       "    maybe(p, q, n) { let t = 0n; for (let i = 0n; i < n; i++) { let x = rd(p, 1, i); if (x & 1n) x += rd(q, 1, i); t = i64(t * 3n + x); } return t; } }; };\n"
+       "const compare = (e, label) => {\n"
+       "  const u8 = new Uint8Array(e.memory.buffer), v = new DataView(e.memory.buffer), end = e.memory.buffer.byteLength, m = model(v, BigInt(end));\n"
+       "  for (let i = 0; i < 1024; i++) { u8[X + i] = rand() | 1; u8[end - 1024 + i] = rand() | 1; u8[1024 + i] = rand() | 1; }\n"
+       "  u8[X + 300] = 0; u8[end - 5] = 0; u8[X + 40] = 2; u8[end - 20] = 4;\n"
+       "  const one = (name, ...a) => { let want = null, raw = a.map((x) => typeof x === 'number' ? x >>> 0 : x); try { want = i64(m[name](...raw)); } catch (x) { assert.equal(x, 0); }\n"
+       "    const args = a.map((x) => typeof x === 'number' ? x | 0 : x), what = label + ' ' + name + ' ' + a;\n"
+       "    if (want === null) traps(() => e[name](...args), what); else { assert.equal(e[name](...args), want, opt + ' ' + what); runs++; } };\n"
+       "  const near = [1, 2, 4, 5, 8, 16, 31, 64, 100, 120, 128].map((k) => end - k), limits = [-(1n << 63n), -9n, -1n, 0n, 1n, 2n, 3n, 4n, 5n, 7n, 8n, 9n, 15n, 16n, 17n, 33n, 64n, 100n];\n"
+       "  const huge = [1n << 31n, (1n << 32n) - 1n, 1n << 32n, 1n << 61n, (1n << 63n) - 1n];\n"
+       "  for (const p of [0, X, X + 3, ...near]) { const low = p > 0 && p < Y; one('fixed', p);\n"
+       "    for (const n of [...limits, ...(low ? [] : huge)]) { one('stride3', p, n); one('find0', p, n); one('maybe', p, X, n); one('maybe', X, p, n > 1000n ? 300n : n); if (n >= 0n || !low) one('upto', p, n);\n"
+       "      for (const k of [0, 1, 6, 300]) one('from', p, k, n); one('from', p, 0xffffffff, n); } }\n"
+       "  for (const n of limits) one('table', -0x123456789abcdefn, n);\n"
+       "  u8.fill(6, Y, Y + 128); u8[Y + 2] = 7; one('pick', Y, 100n); u8[Y + 9] = 7; one('pick', Y, 9n); one('pick', Y, 10n);\n"
+       "  u8.fill(6, Y, Y + 128); for (const q of [0, end - 8, end - 1, X]) one('maybe', Y, q, 100n);\n"
+       "  u8[Y + 60] = 9; for (const q of [0, end - 60, end - 61, X]) one('maybe', Y, q, 100n);\n"
+       "  one('find0', X, 1n << 62n); one('from', X, 0x80000000, 3n);\n"
+       "  for (const back of [1, 7, 64]) { u8.fill(0, Y, Y + 128); traps(() => e.copy((end - back) | 0, Y, 100n), label + ' copy');\n"
+       "    for (let i = 0; i < 128; i++) assert.equal(u8[Y + i], i < back ? u8[end - back + i] : 0, opt + ' ' + label + ' copied byte ' + i); }\n"
+       "};\n"
+       "compare(load(shapes), '128 KiB');\n"
+       "let big = null; try { big = load(wide); } catch (x) { if (!(x instanceof RangeError)) throw x; }\n"
+       "if (big) compare(big, '4 GiB'); else console.log('[SKIP] ' + opt + ': the engine cannot reserve a 4 GiB memory');\n"
+       "console.log('[PASS] ' + opt + ': ' + runs + ' results match the model bit for bit, ' + traps.n + ' traps');\n"))
+
+;; Fail closed on a tool failure, with both streams in the diagnostic.
+(def- run-tool ((args (list str))) -> str !exec
+  (let ((r (sys-exec args "")))
+    (if (fx= (nth 0 r) 0) (nth 1 r) (error (cat (str args) ": " (nth 1 r) (nth 2 r))))))
+
+;; Compile quoted definition `src` at `opt` with the independent verifier.
+(def- compile ((dir str) (src str) (opt str)) -> str !exec
+  (let ((obj (cat dir "/" src opt ".o")))
+    (run-tool (list "./build/alien" "--alien-s" "--target" "wasm32-none" opt "--verify-ir" "--allow-fp-simd" "--quoted-def" src
+                    "--file" "tests/multi_target/wasm32/wasm32_simd_loop_speed_test.aln" "--out-obj" obj))
+    obj))
+;; Link `obj` with `mem` bytes of memory.
+(def- link ((ld str) (obj str) (mem str)) -> str !exec
+  (let ((wasm (cat obj "." mem ".wasm")))
+    (run-tool (list ld "--no-entry" "--export-all" (cat "--initial-memory=" mem) obj "-o" wasm))
+    wasm))
+
+;; The instructions of the first loop that loads a vector: everything between `loop` and its `end`.
+(def- vector-loop ((xs (list wd/WInsn))) -> (list wd/WInsn)
+  (if (null xs) (error "no vector loop")
+    (match (car xs)
+      ((wd/WiLoop bt) (let ((b (loop-body (cdr xs) 0 nil))) (if (fx> (at (tally b (vec 0 0 0 0 0 0)) 0) 0) b (vector-loop (cdr xs)))))
+      (_ (vector-loop (cdr xs))))))
+;; Collect a construct's body at nesting depth `d`.
+(def- loop-body ((xs (list wd/WInsn)) (d i64) (acc (list wd/WInsn))) -> (list wd/WInsn)
+  (if (null xs) (error "unterminated loop")
+    (let ((x (car xs)))
+      (match x
+        ((wd/WiEnd) (if (fx= d 0) (reverse acc) (loop-body (cdr xs) (fx- d 1) (cons x acc))))
+        ((wd/WiBlock bt) (loop-body (cdr xs) (fx+ d 1) (cons x acc)))
+        ((wd/WiLoop bt) (loop-body (cdr xs) (fx+ d 1) (cons x acc)))
+        ((wd/WiIf bt) (loop-body (cdr xs) (fx+ d 1) (cons x acc)))
+        (_ (loop-body (cdr xs) d (cons x acc)))))))
+;; Count vector loads, loads at offset 16, conditional exits, products, sums and i64 instructions.
+(def- tally ((xs (list wd/WInsn)) (c vec)) -> vec
+  (if (null xs) c
+    (tally (cdr xs)
+      (match (car xs)
+        ((wd/WiUnknown op) (error (cat "unknown opcode " (str op))))
+        ((wd/WiSimdLoad al off) (bump (if (fx= off 16) (bump c 1) c) 0))
+        ((wd/WiBrIf d) (bump c 2))
+        ((wd/WiIf bt) (bump c 2))
+        ((wd/WiSimdOp op) (cond ((fx= op 230) (bump c 3)) ((fx= op 228) (bump c 4)) (t c)))
+        ((wd/WiI64Const v) (bump c 5))
+        ((wd/WiOp op) (if (or (and (fx>= op 80) (fx<= op 90)) (and (fx>= op 121) (fx<= op 138)) (fx= op 167) (fx= op 172) (fx= op 173)) (bump c 5) c))
+        (_ c)))))
+;; `c` with entry `i` one higher.
+(def- bump ((c vec) (i i64)) -> vec (vec-set c i (fx+ (at c i) 1)))
+
+;; At -O2 and -Os the vector loop must have one exit test, no other check, no i64 arithmetic and at most 44 instructions. With the
+;; checks inside, the -O2 loop has seven tests and 87 instructions, and the function has 299.
+(def- inspect ((obj str) (opt str)) -> i64 (!io !fs-ro)
+  (match (wd/decode-module (read-file obj))
+    ((res/Err msg) (error msg))
+    ((res/Ok m)
+     (let* ((ins (wd/decfunc-insns (car (wd/decmod-funcs m)))) (n (len ins)) (body (vector-loop ins)) (c (tally body (vec 0 0 0 0 0 0)))
+            (line (cat opt ": vector loop " (str (len body)) " instructions, " (str (at c 2)) " exit tests, " (str (at c 5)) " i64 operations; function " (str n))))
+       (if (and (fx= (at c 0) 4) (fx= (at c 1) 2) (fx= (at c 3) 2) (fx= (at c 4) 2)
+                (or (equal opt "-O1") (and (fx= (at c 2) 1) (fx= (at c 5) 0) (fx<= (len body) 44) (fx<= n 240))))
+         (progn (print (cat "[PASS] " line)) 0)
+         (error (cat line ", counts " (str c))))))))
+
+;; Compile, inspect and run every optimization level.
+(def- levels ((dir str) (ld str) (node str) (js str) (opts (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null opts) 0
+    (let* ((opt (car opts)) (k (compile dir "kernel" opt)) (g (compile dir "shapes" opt)))
+      (inspect k opt)
+      (print (s/trim (run-tool (list node js opt (link ld k "131072") (link ld g "131072") (link ld g "4294967296")))))
+      (levels dir ld node js (cdr opts)))))
+
+;; Homebrew keeps LLD in kegs that are not on the default PATH.
+(def- ld-dirs () -> (list str)
+  '("/opt/homebrew/opt/lld/bin" "/usr/local/opt/lld/bin" "/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin"))
+
+;; Run under the regular multi-target runner. A missing tool is an explicit skip.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((node (sh/which "node")) (env (sh/getenv "WASM_LD"))
+         (ld (if (and (stringp env) (> (len env) 0) (sh/safe-exe-p env)) env (or (sh/which "wasm-ld") (find-in-safe-dirs "wasm-ld" (ld-dirs))))))
+    (if (and node (not (equal ld "")))
+      (sh/with-temp-dir "wasm32-simd-loop" (lambda ((dir str))
+        (let ((js (cat dir "/check.cjs"))) (write-file js (node-check)) (levels dir ld node js '("-O1" "-O2" "-Os")))))
+      (let ((msg "wasm32 SIMD loop: node and wasm-ld required"))
+        (if (no-skip-strict-mode-p) (error msg) (progn (print (cat "[SKIP] " msg)) 0))))))

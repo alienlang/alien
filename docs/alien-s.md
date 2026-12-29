@@ -458,13 +458,23 @@ Typed Alien-S closes the gap with `gcc -O3` without disabling safety checks by c
 - **Intra-module IPRA clobber masks:** Leaves compiled earlier in the same module record the exact caller-saved GPRs and XMM clobber bit (bit 16) their final code writes ([`xa-be-x64-ipra-ir-mask`](../src/be/x64/xa_be_x64_api_b.aln)), so later callers preserve all untouched caller-saved registers across `call-leaf` without spilling (any unaudited op or untracked XMM write falls back conservatively to the full caller-saved set).
 - **Compact `noguard` leaf codegen & layout (`src/be/x64/xa_be_x64_isel_c.aln`, `src/be/x64/xa_be_x64_peep.aln`):** 64-bit `bt` bit-test branch fusion (`bt-rr` + `jb`/`jae`), REX-free 32-bit `mov` encoding for low GPRs, volatile-safe R2 store-to-load forwarding, bitfield/byte-store/ALU peepholes, shallow-DAG block ordering (`nb >= 80`), dead callee-saved `push`/`pop` stripping, single-`mov` trampoline tail-merging, compact loop-latch tail-duplication, and 16-byte backedge loop alignment.
 - **32-byte hot-leaf alignment (`align32`):** Module-internal leaves align on 32-byte boundaries (and Ring-0 KVM handlers align on 64-byte cache lines) to avoid front-end decode starvation.
-- **Wasm32 `-Os` leaf bodies:** A last pass over each finished body
-  ([`src/comp/fs/xa_fs_s3_licm.aln`](../src/comp/fs/xa_fs_s3_licm.aln), section 8) keeps `usize`, `u32` and pointer
+- **Wasm32 loop checks without a second loop:** A Wasm32 trap has no reason code, so a counted loop that only reads memory
+  gives the same result wherever it traps. At `-O2` and `-Os`,
+  [`src/comp/fs/xa_fs_s3_licm.aln`](../src/comp/fs/xa_fs_s3_licm.aln) (section 8.5) computes the last index before such a
+  loop and traps right there if a NULL, constant index or 32-bit address check would fail in some iteration. The loop then
+  runs with `i32` addresses and one exit test, and the engine still checks each access against the memory size. A loop
+  keeps its checks when it stores, calls, exits early or contains another loop, when only some iterations read the
+  address, and in modules with a trap handler or bounded recursion. At `-Os` it must also lose at least two checks per
+  iteration. The error message can change from `memory access out of bounds` to `unreachable`.
+  [`wasm32_simd_loop_speed_test.aln`](../tests/multi_target/wasm32/wasm32_simd_loop_speed_test.aln) counts the
+  instructions of an `f32` dot product loop and compares results and traps with a model, also in a 4 GiB memory.
+- **Wasm32 `-O2` and `-Os` leaf bodies:** A last pass over each finished body
+  ([`src/comp/fs/xa_fs_s3_licm.aln`](../src/comp/fs/xa_fs_s3_licm.aln), section 9) keeps `usize`, `u32` and pointer
   values in `i32` locals and widens them only where an `i64` operand needs it. It splits a local that holds unrelated
   values, merges copies, and reuses parameter slots once the parameter is dead. A value qualifies only when every write
-  has an unsigned bound below 2^32, so signed and 64-bit values keep their width. The pass keeps the original body when
-  the result isn't smaller, or when the body uses SIMD, atomics or bulk memory, exceeds 64 KiB of code, or nests more
-  than eight loops.
+  has an unsigned bound below 2^32, so signed and 64-bit values keep their width. The pass covers SIMD128 and keeps the
+  original body when the result isn't smaller, or when the body uses atomics or bulk memory, exceeds 64 KiB of code, or
+  nests more than eight loops.
   [`wasm32_leaf_body_test.aln`](../tests/multi_target/wasm32/wasm32_leaf_body_test.aln) checks `-O1`, `-O2` and `-Os`
   against a BigInt model over boundary values.
 
