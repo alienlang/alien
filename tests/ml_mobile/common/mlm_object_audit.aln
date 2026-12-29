@@ -918,42 +918,212 @@
         (progn (print-err (cat "[FAIL] ampk_pool_s scalar code " tgt
                                ": a floating-point, vector or unknown instruction")) 1))))
 
+  ;; Parse one disassembly instruction line from `llvm-objdump -d -r` (with raw bytes):
+  ;; `  <hex>: <raw bytes>\t<mnem>[\t<operands>]`. Returns `(list off bytes mnem ops)` or nil.
+  (def- pool-parse-insn ((line str)) -> (? (pair i64 (pair (list str) (pair str str))))
+    (if (s/starts-with line "\t")
+      nil
+      (let ((parts (s/split-str line "\t")))
+        (if (fx< (len parts) 2)
+          nil
+          (let* ((left (s/split-ws (nth 0 parts))) (addr (if (null left) "" (car left)))
+                 (n (fx- (len addr) 1)) (mnem (s/trim (nth 1 parts)))
+                 (ops (if (fx>= (len parts) 3) (s/trim (nth 2 parts)) "")))
+            (if (and (fx> n 0) (s/ends-with addr ":") (hex-str-p addr 0 n) (not (equal mnem "")))
+              (cons (parse-hex-u64 addr 0 n 0) (cons (cdr left) (cons mnem ops)))
+              nil))))))
+
   ;; Count decoded mnemonics, matching the first operand when specified.
   (def- pool-insn-count ((lines (list str)) (ops (list str)) (operand str) (n i64)) -> i64
     (if (null lines) n
-      (let* ((words (s/split-ws (car lines))) (addr (car words))
-             (last (if (null words) 0 (fx- (len addr) 1)))
-             (hit (and (fx> last 0) (s/ends-with addr ":") (hex-str-p addr 0 last)
-                       (member (cadr words) ops)
-                       (or (equal operand "") (equal (nth 2 words) operand)))))
+      (let* ((ins (pool-parse-insn (car lines)))
+             (hit (and (not (null ins))
+                       (member (car (cdr (cdr ins))) ops)
+                       (or (equal operand "")
+                           (let ((ow (s/split-ws (cdr (cdr (cdr ins))))))
+                             (and (not (null ow)) (equal (car ow) operand)))))))
         (pool-insn-count (cdr lines) ops operand (if hit (fx+ n 1) n)))))
 
-  ;; The witness only makes the linker compare ABIs, so no code may reach it: each of its relocations in
-  ;; `llvm-objdump -d -r` must patch a direct jump right after a trap. Returns their number, or -1 for one
-  ;; elsewhere. `prev` and `last` are the two mnemonics before the line and `at-last` the address of `last`. Any other
-  ;; line than an instruction clears them, so a jump carries one relocation and a trap none.
-  (def- pool-code-witnesses ((lines (list str)) (kind str) (operand str) (x64 bool) (prev str) (last str) (at-last i64) (wit i64)) -> i64
-    (if (null lines) wit
-      (let* ((words (s/split-ws (car lines))) (addr (if (null words) "" (car words))) (n (fx- (len addr) 1)))
-        (if (not (and (fx> n 0) (s/ends-with addr ":") (hex-str-p addr 0 n) (fx>= (len words) 2)))
-          (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 wit)
-          (let ((off (parse-hex-u64 addr 0 n 0)) (op (nth 1 words)))
-            (cond
-              ((and (fx= (len words) 3) (equal op kind) (equal (nth 2 words) operand))
-               (if (and (equal prev (if x64 "ud2" "brk")) (equal last (if x64 "jmp" "b"))
-                        (fx= off (if x64 (fx+ at-last 1) at-last)))
-                 (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 (fx+ wit 1))
-                 -1))
-              ((or (s/starts-with op "R_") (s/starts-with op "ARM64_RELOC_"))
-               (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 wit))
-              (t (pool-code-witnesses (cdr lines) kind operand x64 last op off wit))))))))
+  ;; Check that a witness jump has the canonical unprefixed direct-branch encoding whose displacement the
+  ;; relocation writes: 5-byte `e9 rel32` on x86-64 (rejecting 2-byte `eb` short jumps and prefixed jumps),
+  ;; or 4-byte unconditional `b` (top 6 bits 0x14..0x17) on AArch64.
+  (def- pool-witness-insn-ok-p ((bytes (list str)) (x64 bool)) -> bool
+    (if x64
+      (and (fx= (len bytes) 5) (equal (car bytes) "e9"))
+      (and (fx= (len bytes) 1) (fx= (len (car bytes)) 8) (hex-str-p (car bytes) 0 8)
+           (member (substring (car bytes) 0 2) (list "14" "15" "16" "17")))))
 
-  ;; Require all `wit` ABI witnesses of the object in unreachable code, the pool's atomic stores and the
-  ;; target-specific loads, barriers or spin hint.
+  ;; Each ABI witness relocation in `llvm-objdump -d -r` must patch a canonical unprefixed direct jump right
+  ;; after a trap (`ud2; e9 jmp` on x86-64, `brk; b` on AArch64) with no second relocation before or after it
+  ;; on the same jump. Returns `(cons count witness-addrs)`, or `(cons -1 nil)` on any violation.
+  (def- pool-code-witnesses
+        ((lines (list str)) (kind str) (operand str) (x64 bool) (prev str) (last str)
+         (at-last i64) (last-bytes (list str)) (just-wit bool) (wit i64) (addrs (list i64)))
+        -> (pair i64 (list i64))
+    (if (null lines)
+      (cons wit addrs)
+      (let* ((line (car lines)) (ins (pool-parse-insn line)))
+        (if (not (null ins))
+          (let ((off (car ins)) (bytes (car (cdr ins))) (op (car (cdr (cdr ins)))))
+            (pool-code-witnesses (cdr lines) kind operand x64 last op off bytes nil wit addrs))
+          (let* ((words (s/split-ws line)) (addr (if (null words) "" (car words))) (n (fx- (len addr) 1)))
+            (if (not (and (fx> n 0) (s/ends-with addr ":") (hex-str-p addr 0 n) (fx>= (len words) 2)))
+              (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 nil nil wit addrs)
+              (let ((off (parse-hex-u64 addr 0 n 0)) (op (nth 1 words)))
+                (cond
+                  ((and (fx= (len words) 3) (equal op kind) (equal (nth 2 words) operand))
+                   (if (and (not just-wit)
+                            (equal prev (if x64 "ud2" "brk")) (equal last (if x64 "jmp" "b"))
+                            (pool-witness-insn-ok-p last-bytes x64)
+                            (fx= off (if x64 (fx+ at-last 1) at-last)))
+                     (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 nil t (fx+ wit 1) (cons at-last addrs))
+                     (cons -1 nil)))
+                  ((or (s/starts-with op "R_") (s/starts-with op "ARM64_RELOC_"))
+                   (if just-wit
+                     (cons -1 nil)
+                     (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 nil nil wit addrs)))
+                  (t (pool-code-witnesses (cdr lines) kind operand x64 "" "" -1 nil nil wit addrs))))))))))
+
+  (def- pool-branch-mnem-p ((mnem str) (x64 bool)) -> bool
+    (if x64
+      (or (s/starts-with mnem "j") (s/starts-with mnem "call") (s/starts-with mnem "loop"))
+      (or (equal mnem "b") (s/starts-with mnem "b.")
+          (member mnem (list "bl" "cbz" "cbnz" "tbz" "tbnz" "adr")))))
+
+  ;; Extract the hex target address (`0x<hex>`, ignoring `#0x...` immediates) from branch operands, or -1.
+  (def- pool-branch-target ((toks (list str))) -> i64
+    (if (null toks) -1
+      (let* ((raw (car toks))
+             (tok (if (s/ends-with raw ",") (substring raw 0 (fx- (len raw) 1)) raw)))
+        (if (and (s/starts-with tok "0x") (fx> (len tok) 2) (hex-str-p tok 2 (len tok)))
+          (parse-hex-u64 tok 2 (len tok) 0)
+          (pool-branch-target (cdr toks))))))
+
+  ;; True if `tgt` falls on any byte `[w, w + span)` of a witness jump instruction.
+  (def- pool-in-witness-p ((tgt i64) (addrs (list i64)) (span i64)) -> bool
+    (if (null addrs) nil
+      (or (and (fx>= tgt (car addrs)) (fx< tgt (fx+ (car addrs) span)))
+          (pool-in-witness-p tgt (cdr addrs) span))))
+
+  ;; True if any other direct branch, jump or call instruction targets any byte of a witness jump
+  ;; (computed transfers such as indirect jumps or push/ret are not covered).
+  (def- pool-branch-hits-witness-p ((lines (list str)) (x64 bool) (addrs (list i64))) -> bool
+    (if (null lines) nil
+      (let ((ins (pool-parse-insn (car lines))))
+        (if (null ins)
+          (pool-branch-hits-witness-p (cdr lines) x64 addrs)
+          (let* ((off (car ins)) (mnem (car (cdr (cdr ins)))) (ops (cdr (cdr (cdr ins))))
+                 (tgt (if (pool-branch-mnem-p mnem x64) (pool-branch-target (s/split-ws ops)) -1)))
+            (if (and (fx>= tgt 0) (not (fx= off tgt)) (pool-in-witness-p tgt addrs (if x64 5 4)))
+              t
+              (pool-branch-hits-witness-p (cdr lines) x64 addrs)))))))
+
+  ;; Pure-Alien regression canaries for the pool witness jump & branch-target audit (no LLVM required).
+  (def- pool-witness-audit-canary-ok-p () -> bool
+    (let* ((x64-kind "R_X86_64_PLT32")
+           (x64-op "sig-0x4")
+           (a64-kind "R_AARCH64_JUMP26")
+           (a64-op "sig")
+           (x64-good (list "  107: eb 07\tjmp\t0x110"
+                           "  109: 0f 0b\tud2"
+                           "  10b: e9 00 00 00 00\tjmp\t0x110"
+                           "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"
+                           "  110: c3\tret"))
+           (x64-hit-mid (list "  107: eb 03\tjmp\t0x10c"
+                              "  109: 0f 0b\tud2"
+                              "  10b: e9 00 00 00 00\tjmp\t0x110"
+                              "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"
+                              "  110: c3\tret"))
+           (x64-hit-start (list "  107: eb 02\tjmp\t0x10b"
+                                "  109: 0f 0b\tud2"
+                                "  10b: e9 00 00 00 00\tjmp\t0x110"
+                                "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"
+                                "  110: c3\tret"))
+           (x64-hit-last (list "  107: eb 06\tjmp\t0x10f"
+                               "  109: 0f 0b\tud2"
+                               "  10b: e9 00 00 00 00\tjmp\t0x110"
+                               "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"
+                               "  110: c3\tret"))
+           (x64-bad-op (list "  109: 0f 0b\tud2"
+                             "  10b: e8 00 00 00 00\tjmp\t0x110"
+                             "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"))
+           (x64-bad-enc (list "  109: 0f 0b\tud2"
+                              "  10b: eb 00\tjmp\t0x10d"
+                              "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"))
+           (x64-prefixed (list "  109: 0f 0b\tud2"
+                               "  10b: 66 e9 00 00 00 00\tjmp\t0x111"
+                               "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"))
+           (x64-two-reloc (list "  109: 0f 0b\tud2"
+                                "  10b: e9 00 00 00 00\tjmp\t0x110"
+                                "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"
+                                "\t\t000000000000010d:  R_X86_64_PC32\tother"))
+           (x64-pre-reloc (list "  109: 0f 0b\tud2"
+                                "  10b: e9 00 00 00 00\tjmp\t0x110"
+                                "\t\t000000000000010c:  R_X86_64_PC32\tother"
+                                "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"))
+           (x64-no-trap (list "  109: 66 90\tnop"
+                              "  10b: e9 00 00 00 00\tjmp\t0x110"
+                              "\t\t000000000000010c:  R_X86_64_PLT32\tsig-0x4"))
+           (a64-good (list "  dc: 14000003\tb\t0xe8"
+                           "  e0: d4200020\tbrk\t#0x1"
+                           "  e4: 14000000\tb\t0xe4"
+                           "\t\t00000000000000e4:  R_AARCH64_JUMP26\tsig"
+                           "  e8: d65f03c0\tret"))
+           (a64-hit (list "  dc: 14000002\tb\t0xe4"
+                          "  e0: d4200020\tbrk\t#0x1"
+                          "  e4: 14000000\tb\t0xe4"
+                          "\t\t00000000000000e4:  R_AARCH64_JUMP26\tsig"
+                          "  e8: d65f03c0\tret"))
+           (a64-hit-last (list "  dc: 70000040\tadr\tx0, 0xe7"
+                               "  e0: d4200020\tbrk\t#0x1"
+                               "  e4: 14000000\tb\t0xe4"
+                               "\t\t00000000000000e4:  R_AARCH64_JUMP26\tsig"
+                               "  e8: d65f03c0\tret"))
+           (a64-bad-enc (list "  e0: d4200020\tbrk\t#0x1"
+                              "  e4: 94000000\tb\t0xe4"
+                              "\t\t00000000000000e4:  R_AARCH64_JUMP26\tsig"))
+           (a64-two-reloc (list "  e0: d4200020\tbrk\t#0x1"
+                                "  e4: 14000000\tb\t0xe4"
+                                "\t\t00000000000000e4:  R_AARCH64_JUMP26\tsig"
+                                "\t\t00000000000000e4:  R_AARCH64_CALL26\tother"))
+           (a64-pre-reloc (list "  e0: d4200020\tbrk\t#0x1"
+                                "  e4: 14000000\tb\t0xe4"
+                                "\t\t00000000000000e4:  R_AARCH64_CALL26\tother"
+                                "\t\t00000000000000e4:  R_AARCH64_JUMP26\tsig"))
+           (a64-no-trap (list "  e0: d503201f\tnop"
+                              "  e4: 14000000\tb\t0xe4"
+                              "\t\t00000000000000e4:  R_AARCH64_JUMP26\tsig"))
+           (rx (pool-code-witnesses x64-good x64-kind x64-op t "" "" -1 nil nil 0 nil))
+           (ra (pool-code-witnesses a64-good a64-kind a64-op nil "" "" -1 nil nil 0 nil)))
+      (and (fx= (car rx) 1)
+           (not (pool-branch-hits-witness-p x64-good t (cdr rx)))
+           (pool-branch-hits-witness-p x64-hit-mid t (cdr rx))
+           (pool-branch-hits-witness-p x64-hit-start t (cdr rx))
+           (pool-branch-hits-witness-p x64-hit-last t (cdr rx))
+           (fx= (car (pool-code-witnesses x64-bad-op x64-kind x64-op t "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car (pool-code-witnesses x64-bad-enc x64-kind x64-op t "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car (pool-code-witnesses x64-prefixed x64-kind x64-op t "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car (pool-code-witnesses x64-two-reloc x64-kind x64-op t "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car (pool-code-witnesses x64-pre-reloc x64-kind x64-op t "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car (pool-code-witnesses x64-no-trap x64-kind x64-op t "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car ra) 1)
+           (not (pool-branch-hits-witness-p a64-good nil (cdr ra)))
+           (pool-branch-hits-witness-p a64-hit nil (cdr ra))
+           (pool-branch-hits-witness-p a64-hit-last nil (cdr ra))
+           (fx= (car (pool-code-witnesses a64-bad-enc a64-kind a64-op nil "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car (pool-code-witnesses a64-two-reloc a64-kind a64-op nil "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car (pool-code-witnesses a64-pre-reloc a64-kind a64-op nil "" "" -1 nil nil 0 nil)) -1)
+           (fx= (car (pool-code-witnesses a64-no-trap a64-kind a64-op nil "" "" -1 nil nil 0 nil)) -1))))
+
+  ;; Require at least one ABI witness, all `wit` witnesses on canonical unprefixed direct jumps right after
+  ;; a trap with a single relocation and no other direct branch/call targeting them, plus the pool's atomics.
   (def- audit-pool-code ((lod str) (obj str) (tgt str) (sig str) (apple bool) (x64 bool) (wit i64)) -> i64 (!io !exec)
-    (let* ((dis (sh/exec-cmd (list lod "-d" "-r" "--no-show-raw-insn" obj) ""))
+    (let* ((dis (sh/exec-cmd (list lod "-d" "-r" obj) ""))
            (lines (s/split-lines (at dis 1)))
-           (code-wit (pool-code-witnesses lines (pool-witness-kind apple x64) (pool-witness-operand sig x64) x64 "" "" -1 0))
+           (res (pool-code-witnesses lines (pool-witness-kind apple x64) (pool-witness-operand sig x64)
+                                     x64 "" "" -1 nil nil 0 nil))
+           (code-wit (car res))
+           (wit-addrs (cdr res))
            (stores (pool-insn-count lines (if x64 (list "xchg" "xchgl" "xchgq") (list "stlr")) "" 0))
            (pauses (if x64 (pool-insn-count lines (list "pause") "" 0) 0))
            (loads (if x64 0 (pool-insn-count lines (list "ldar") "" 0)))
@@ -966,7 +1136,9 @@
          (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": " (at dis 2))) 1)
         ((not (and (fx> wit 0) (fx= code-wit wit)))
          (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": " (str code-wit) " of " (str wit)
-                         " ABI witnesses are jumps right after a trap (-1: one is not)")) 1)
+                         " ABI witnesses are canonical direct jumps right after a trap (-1: one is not)")) 1)
+        ((pool-branch-hits-witness-p lines x64 wit-addrs)
+         (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": a direct branch or call targets a witness jump")) 1)
         ((if x64 (or (fx< stores 4) (fx< pauses 1))
                  (or (fx< stores 5) (fx< loads 9) (fx< barriers 2)))
          (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": expected " required ", found " found)) 1)
@@ -1193,7 +1365,7 @@
   ;; Missing inspection tools emit honest [SKIP] (never silent PASS). Returns (fails . skips).
   (def audit-freestanding-targets ((src str) (msrc str) (vectors str) (tgts (list str)) (dir str))
     -> (pair i64 i64) (!io !fs !fs-ro !exec)
-    (if (not (and (fs-audit-canary-ok-p) (apple-metal-audit-canary-ok-p)))
+    (if (not (and (fs-audit-canary-ok-p) (apple-metal-audit-canary-ok-p) (pool-witness-audit-canary-ok-p)))
       (progn (print-err "[FAIL] freestanding audit: negative canary self-test failed") (cons 1 0))
       (let* ((lnm (tc/find-llvm-bin "LLVM_NM" "llvm-nm"))
              (gnm (sh/sys-which "nm"))
