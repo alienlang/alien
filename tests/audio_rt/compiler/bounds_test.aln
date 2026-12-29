@@ -255,7 +255,62 @@
          (null (sites (list (ir/SOut 0 (ld (ir/TF32) "nope" c1)))))
          (null (sites (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0)))))))))
 
+
+;; Group 12: byte limit, masked/clamped strides, narrow-element alignment, and exact range edges.
+(def- t-limits () -> bool
+  (and (fx= (bd/BYTE-LIMIT) 134217728)
+       (fx= (bd/iexpr-stride (ir/IMask 3 (ir/IVar "p"))) 1)
+       (fx= (bd/iexpr-stride (ir/IClamp 0 7 (ir/IVar "p"))) 1)
+       (fx= (bd/access-align 128 2 (ir/IVar "i")) 2)
+       (fx= (bd/access-align 128 2 (ir/IMask 3 (ir/IVar "p"))) 2)
+       (fx= (bd/iexpr-stride (ir/IAdd (ir/IConst 8) (ir/IConst 4))) 4)
+       (fx= (bd/iexpr-stride (ir/IClamp 0 7 (ir/IConst 0))) 1)
+       (range-err (ir/IAdd (ir/IConst 2147483646) (ir/IVar "j")))
+       (range-is (ir/IAdd (ir/IConst 2147483644) (ir/IVar "j")) 2147483644 2147483646)
+       (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TI32) (ld (ir/TI32) "tab" (ir/IConst 0))))) 1)
+       (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TI32) (ld (ir/TI32) "st" (ir/IConst 0))))) 1)
+       (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TI16x8) (ld (ir/TI16x8) "tab" (ir/IConst 0))))) 1)))
+
+;; A kernel with a 3-element table for vector width edge checks.
+(def- kern3 ((steps (list ir/Step))) -> ir/Kernel
+  (ir/make-kernel "t3" 256 1 1 (list 48000) 6 16 4 t 1000000
+                  (list (ir/make-region "c3" (ir/EF32) 3 16 (ir/KTable) ""))
+                  steps))
+
+(def- nv3 ((k ir/StepKind) (b (list ir/Stmt))) -> i64
+  (len (bd/kernel-bounds-violations (kern3 (list (ir/make-step "n" k 1 1 b))))))
+
+;; A kernel with a 67M-word i16 table for the exact byte-limit edge.
+(def- kern-hi16 ((steps (list ir/Step))) -> ir/Kernel
+  (ir/make-kernel "thi" 256 1 1 (list 48000) 6 16 4 t 1000000
+                  (list (ir/make-region "hi16" (ir/EI16) 67108865 16 (ir/KTable) ""))
+                  steps))
+
+(def- nvh ((k ir/StepKind) (b (list ir/Stmt))) -> i64
+  (len (bd/kernel-bounds-violations (kern-hi16 (list (ir/make-step "n" k 1 1 b))))))
+
+;; Group 13: vector width exactly one past the region and block/delay site fields.
+(def- sites-block ((b (list ir/Stmt))) -> (list bd/AccessSite)
+  (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKBlock 2) 1 0 b))))
+    ((res/Ok xs) xs)
+    ((res/Err _) nil)))
+
+(def- t-edges () -> bool
+  (let* ((fr (ir/SKFrame))
+        (one (ir/XInt (ir/TI32) 1))
+        (blk (sites-block (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0))))))
+        (dl30 (sites (list (ir/SOut 0 (ir/XDelayRead "p30" one))))))
+    (and (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32x4) "c3" (ir/IConst 0))))) 1)
+         (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32) "c3" (ir/IConst 2))))) 0)
+         (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32) "c3" (ir/IConst 3))))) 1)
+         (fx= (len blk) 1)
+         (site-is (car blk) nil (ir/IConst 0) 1 2 4)
+         (fx= (len dl30) 1)
+         (site-is (car dl30) nil (ir/IMask 30 (ir/IVar "_cur")) 1 1073741824 4)
+         (fx= (nvh fr (list (ir/SOut 0 (ld (ir/TI32) "hi16" (ir/IConst 67108863))))) 0)
+         (fx= (nvh fr (list (ir/SOut 0 (ld (ir/TI32) "hi16" (ir/IConst 67108864))))) 1))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle) (t-deep-o1-stack)
-                    (t-operands) (t-sites)) 1))
+                    (t-operands) (t-sites) (t-limits) (t-edges)) 1))

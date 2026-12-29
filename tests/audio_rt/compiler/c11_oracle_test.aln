@@ -5,12 +5,35 @@
 ;;; Implementation lives by topic under tests/audio_rt/c11_oracle_test_mods/; this file keeps the original entry point.
 
 (import sh :as sh)
+(import result :as res)
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt.kernels_w1 :as kw1)
+(import audio_rt.sched :as sc)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt_test_helpers :only (has))
 (import c11_oracle_test_mods.oracle_support :only (ops-program))
 (import c11_oracle_test_mods.programs :only (core-chain-program xf-fb-program))
 (import c11_oracle_test_mods.st_launcher :only (find-repo-root))
 (import c11_oracle_test_mods.a64_gcc_b :only (run-gcc-gate run-oracles))
+
+
+;; Pure prototype guard for the emitted translation unit.
+(def- proto-error ((p sc/Program)) -> str
+  (match (c11/emit-c11 p)
+    ((res/Err _) "emit-c11 failed")
+    ((res/Ok src)
+     (if (and (has src "ADSP_HIDDEN int32_t adsp_gm_f_process(void *slab, const float *const *in, float *const *out, uint32_t frames) {")
+              (has src "ADSP_HIDDEN int32_t adsp_gm_f_process_interleaved(void *slab, const float *in, float *out, uint32_t frames) {")
+              (has src "ADSP_HIDDEN int32_t adsp_gm_f_init(void *slab, uint32_t sample_rate) {")
+              (has src "ADSP_HIDDEN int32_t adsp_gm_f_param_set(void *slab, uint32_t id, double value) {")
+              (has src "ADSP_HIDDEN int32_t adsp_gm_f_table_set(void *slab, uint32_t table_id, const float *data, uint32_t n) {")
+              (has src "ADSP_HIDDEN int32_t adsp_gm_f_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint32_t n) {")
+              (has src "ADSP_HIDDEN int32_t adsp_gm_f_ring_push_n(void *slab, const struct adsp_event *evs, uint32_t n) {")
+              (has src "ADSP_HIDDEN int32_t adsp_gm_f_position(const void *slab, uint32_t *pos) {")
+              (has src "#define ADSP_ABI_VERSION 1u\n")
+              (has src "if ((sb & 1ull) == 0ull)"))
+       ""
+       "prototype mismatch"))))
 
 ;; Run the GCC gate before the Clang builds and report the first failed check.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -19,8 +42,10 @@
          (ps (list (gk/gain-mix-program "adsp_gm_f" t) (gk/gain-mix-program "adsp_gm_u" nil) (ops-program)
                    (kw1/w1-gain-mix t) (kw1/w1-biquad8 t) (kw1/w2-svf16 t) (kw1/w1-delay t)
                    (core-chain-program) (xf-fb-program)))
+         (proto-err (proto-error (car ps)))
          (gcc-error (run-gcc-gate ps)))
     (cond
+      ((not (equal proto-err "")) (progn (print-err (cat "[FAIL] c11_oracle prototype: " proto-err)) 1))
       ((equal root "") (progn (print-err "[FAIL] c11_oracle: cannot locate repo root") 1))
       ((not (equal gcc-error "")) (progn (print-err (cat "[FAIL] c11_oracle GCC gate: " gcc-error)) 1))
       ((equal clang "") (progn (print "[SKIP] C11 backend audits and differential oracle: clang not found") 0))

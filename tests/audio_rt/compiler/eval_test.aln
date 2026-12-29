@@ -353,7 +353,29 @@
          (funcall runs (list (ir/SIf c nil (list w rd)) (ir/SOut 0 x)) 0)
          (not (funcall runs (list (ir/SIf c nil (list (ir/SIf c (list w) nil) rd)) (ir/SOut 0 x)) 0)))))
 
+
+;; Group 12: strict float order, large multiplies, wide clz, and 32-bit shift counts.
+(def- t-mutation () -> bool
+  (let ((ib (lambda ((op ir/IBin) (a int) (b int)) -> int (ival (ir/XIBin op (ir/TI32) (i32 a) (i32 b)) (ir/TI32)))))
+    (and (same (fval (ir/XSelect (f32) (ir/XFCmp (ir/FLt) (f32) (c32 1.0) (c32 1.0)) (c32 1.0) (c32 2.0))) 2.0)
+         (same (fval (ir/XSelect (f32) (ir/XFCmp (ir/FLt) (f32) (c32 0.0) (c32 1.0)) (c32 1.0) (c32 2.0))) 1.0)
+         (same (fval (ir/XSelect (f32) (ir/XFCmp (ir/FLe) (f32) (c32 1.0) (c32 1.0)) (c32 1.0) (c32 2.0))) 1.0)
+         (same (fval (ir/XFBin (ir/FSub) (f32) (c32 5.0) (c32 2.0))) 3.0)
+         (same (fval (ir/XFBin (ir/FSub) (f32) (c32 -1.0) (c32 1.0))) -2.0)
+         (same (fval (ir/XFBin (ir/FSub) (f32) (c32 0.0) (c32 1.0))) -1.0)
+         (= (funcall ib (ir/IMulhiS) 1073741824 4) 1)
+         (= (funcall ib (ir/IMulhiS) -2147483648 -2147483648) 1073741824)
+         (= (funcall ib (ir/IMulhiU) 1073741824 4) 1)
+         (= (funcall ib (ir/IMulhiS) -2 3) -1)
+         (= (ival (ir/XIUn (ir/IClz) (ir/TI64) (ir/XInt (ir/TI64) -9223372036854775808)) (ir/TI64)) 0)
+         (= (ival (ir/XIUn (ir/IClz) (ir/TI64) (ir/XInt (ir/TI64) 0)) (ir/TI64)) 64)
+         (= (funcall ib (ir/IShrU) 1 32) 1)
+         (= (funcall ib (ir/IShrS) -16 32) -16)
+         (= (funcall ib (ir/IShrU) -1 32) -1)
+         (= (funcall ib (ir/IShl) 1 32) 1)
+         (= (funcall ib (ir/IShl) 1 31) -2147483648))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-gain) (t-int) (t-misc) (t-vec) (t-control) (t-delay) (t-more) (t-block) (t-rules) (t-edges)
-                    (t-refusals)) 1))
+                    (t-refusals) (t-mutation)) 1))
