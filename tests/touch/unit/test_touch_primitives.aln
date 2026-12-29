@@ -443,12 +443,12 @@
          (h2 (p/make-A11yNode 4 'heading "Sub" nil nil nil nil nil nil 2 0 2 1000 1000 nil))
          (page (p/make-A11yNode 0 'group "" nil nil nil nil nil nil 0 0 0 1000 1000 (list h1 dlg h2))))
     (need (equal ord (list 9999)) "deep a11y focus-order finds leaf in O(1) stack")
-    (need (= (len iss) 1) "deep a11y lint flags only missing-heading")
+    (need (and (= (len iss) 1) (issue? iss 1 'missing-heading)) "deep a11y lint flags only root missing-heading")
     (need (equal (p/focus-order page) (list 3)) "modal trap isolates focus order")
     (need (null (p/lint-a11y page)) "modal restores outer heading level cleanly")
     0))
 
-;; Run all pure fixtures and optionally the host-captured AlienPic tree.
+;; The default gate covers pure fixtures and reports the host audit skip; --alienpic requires its captured tree.
 (def- fixtures ((args (list str))) -> i64 (!io !fs-ro)
   (check-grid)
   (check-masonry)

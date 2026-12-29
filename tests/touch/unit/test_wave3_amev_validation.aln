@@ -534,3 +534,7 @@
     (if (= fails 0)
       (progn (print "[PASS] Wave 3 AMEV + runtime admission parity: pure Alien") 0)
       (progn (print-err (cat "[FAIL] Wave 3 validation: " (str fails) " failure(s)")) 1))))
+
+;; Standalone alien-run must execute the same gate as the consolidated --call main runner.
+(def xa-cli-main () -> i64 !io
+  (main))

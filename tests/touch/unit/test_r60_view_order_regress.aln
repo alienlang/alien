@@ -488,10 +488,10 @@
          (print (cat "FAIL R60 case " (str c) " frame " (str frame) "\n  C     " (car want) "\n  Alien " (car got)))
          (+ 1 (check-frames c (+ frame 1) (cdr got) (cdr want)))))))
 
-;; Replay cases c.. against the expected table; returns the total mismatch count.
+;; Replay the complete 84-case table; a missing or extra golden case must not silently shorten the gate.
 (def- check-cases ((c i64) (want (list (list str)))) -> i64 !io
   (if (null want)
-    0
+    (if (= c 84) 0 (progn (print "FAIL R60: expected exactly 84 golden cases") 1))
     (+ (check-frames c 0 (if (= c 27) (frame-lines 0 (rec/empty-tree-snapshot) nil) (list (step-line c))) (car want))
        (check-cases (+ c 1) (cdr want)))))
 
@@ -507,3 +507,7 @@
     (if (= fails 0)
       (progn (print "[PASS] R60 touch whole-view admission order == C core (84 cases, byte-identical)") 0)
       (error (cat "FAIL R60: " (str fails) " frame(s) differ from the C core")))))
+
+;; Standalone alien-run must execute the same gate as the consolidated --call main runner.
+(def xa-cli-main () -> i64 !io
+  (main))

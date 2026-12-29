@@ -47,7 +47,8 @@
     (need (> tot0 3200000) "10k total height")
     (need (= idx5000 5000) "find-offset exact boundary")
     (need (= idx-mid 5000) "find-offset inside item")
-    (need (= (- p5000-new p5000) (- tot1 tot0)) "prefix delta matches total delta")
+    ;; Row 100 originally has height 1024; replacing it with 1920 must add 896, not merely agree on zero.
+    (need (and (= (- p5000-new p5000) 896) (= (- tot1 tot0) 896)) "height update adds exact 896 to prefix and total")
     (need (= (- p5000-new new-scroll) (- p5000 old-scroll)) "scroll-anchor visual offset invariant")
     (need (and (= (lv/varlistwindow-status win) 0) (<= wfirst 5000) (> wend 5000) (<= (- wend wfirst) 256))
           "10k visible window covers anchor within AM_MAX_LAZY_ROWS")))
