@@ -429,7 +429,7 @@
                        " --export=hx_wasm_buffer --export=hx_wasm_capacity"
                        " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
                        " --export=__stack_low"
-                       " --export=ampk_find_tier"
+                       " --export=ampk_find_tier --export=ampk_zero_f32"
                        " --export=ampk_fenv_enter --export=ampk_fenv_leave --export=ampk_fenv_read"
                        " --export=hx_arch --export=hx_fenv_set --export=hx_ptr_width"
                        " --export=hx_dot --export=__indirect_function_table"
