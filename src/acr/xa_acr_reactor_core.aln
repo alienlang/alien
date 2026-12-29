@@ -105,15 +105,17 @@ w)0 old_hd 8 0)(if(!= old_hd 0)($x45 old_hd 8 w))($x45 whd 0 w)($x3(i64->ptr w)1
 (sym-addr\"acr_reactor_sigwt\")0)($x40 fdst 8(shl wfd 6))))($x12 wp($x9(fh($x6 wp 0))
 ($x45 w 120 fh)(if(!= fh 0)($x45 fh 128 w))($x45 wp 0 w)))))($x8
 (sb(- whd 24)owner($x6 sb 64))($x12 owner(let((cw i64($x6(+(tc-load base)122896)0)))(if(and(!= cw 0)(==(+(
-$x6 cw 72)1)owner))($x48 sb 32(+($x6 sb 32)1))(xadd i64(i64->ptr sb)32 1))))))(routine
-\"rt_acr_reactor_unlink_locked\"(($x7 whd w))->()(attrs noguard)($x12($x6 w 88)(call-void
+$x6 cw 72)1)owner))($x48 sb 32(+($x6 sb 32)1))(xadd i64(i64->ptr sb)32 1))($x12($x6 sb 48)(call-void
+\"rt_acr_upb_count_reader\"sb w 1))))))(routine\"rt_acr_reactor_unlink_locked\"(($x7 whd w))->()(attrs noguard)($x12
+($x6 w 88)(call-void
 \"rt_acr_reactor_heap_remove\"(- whd 24)w))($x8(nxt($x6 w 0)prv($x6 w 8)wfd($x6 w 16)fdst(if(u< wfd
 1048576)(load-acq i64(i64->ptr(sym-addr\"acr_reactor_fdst\"))0)0)wp($x13 fdst(if(== wfd -1)
 (sym-addr\"acr_reactor_sigwt\")0)($x40 fdst 8(shl wfd 6))))(
 $x12 prv($x45 prv 0 nxt)($x45 whd 0 nxt))($x12 nxt($x45 nxt 8 prv))($x12 wp($x9(fn($x6 w 120)fp($x6 w 128)
 )(if(!= fp 0)($x45 fp 120 fn)(if(==($x6 wp 0)w)($x45 wp 0 fn)))(if(!= fn 0)($x45 fn 128 fp))))($x3(
 i64->ptr w)0 0 8 0 120 0 128 0)($x9(sb(- whd 24))($x12($x6 sb 64)($x9(ring($x6 sb 48)remaining(-($x6 sb 32
-)1))($x12 ring(progn(if(==($x6 ring 280)w)($x45 ring 280 nxt))(if(==($x6 w 112)6)($x48 ring 4200 1))))(
+)1))($x12 ring(progn(if(==($x6 ring 280)w)($x45 ring 280 nxt))(if(==($x6 w 112)6)($x48 ring 4200 1))
+(call-void\"rt_acr_upb_count_reader\"sb w -1)))(
 $x13 remaining(progn($x48 sb 80 0)($x48 sb 40 0)))($x48 sb 32 remaining))))))(routine
 \"rt_acr_reactor_fd_iter\"(($x7 whd fd))->(i64 i64)(attrs noguard)($x9(wp(call\"rt_acr_reactor_fdwt_ptr\"
 fd))($x13 wp(ret($x6 whd 0)0))(ret($x6 wp 0)120)))(routine\"rt_acr_reactor_rearm_or_del_locked\"(($x7 whd
@@ -630,7 +632,8 @@ $x11(!= ready 0)($x51 sp 0(trunc i32(and st(xor mask -1))))(ret ready)))($x9(old
 owner($x6 sb 64))($x3(i64->ptr w)0 old_hd 8 0)(if(!= old_hd 0)($x45 old_hd 8 w))($x45 whd 0 w)($x3(
 i64->ptr w)120 fh 128 0)(if(!= fh 0)($x45 fh 128 w))($x45 sp 8 w)($x12 owner(let((cw i64($x6(+(tc-load
 base)122896)0)))(if(and(!= cw 0)(==(+($x6 cw 72)1)owner))($x48 sb 32(+($x6 sb 32)1))(xadd i64(i64->ptr sb)
-32 1))))))($x9(comb events gen 0)(let-mv((s0 i64)(noff i64))(call\"rt_acr_reactor_fd_iter\"whd fd)($x9(
+32 1))($x12($x6 sb 48)(call-void\"rt_acr_upb_count_reader\"sb w 1))))))($x9(comb events gen 0)
+(let-mv((s0 i64)(noff i64))(call\"rt_acr_reactor_fd_iter\"whd fd)($x9(
 scan s0)(while(!= scan 0)($x11(and(==($x6 scan 16)fd)(==($x6 scan 112)0))($x10 comb(or comb($x6 scan 24))
 gen($x6 scan 136)))(set! scan($x6(+ scan noff)0)))))($x13 gen(progn(set! gen(or(and(+($x6 sb 120)1)
 1073741823)1073741824))($x45 sb 120 gen)))($x45 w 136 gen)(call-void\"rt_acr_reactor_pack_ev\"ev(or comb
@@ -677,6 +680,9 @@ load-acq i64(i64->ptr(sym-addr\"acr_idle_sleepers\"))0)0))(call-void\"rt_acr_sig
 ;; stored before the shard lock's full barrier, and the kill flag is checked under that lock.
 ;; rt_acr_reactor_wait_abort leaves a wait that never parked: it drops the fd pin and the hint and returns rc. After a
 ;; kill (-4) it also drops the ordinary slice, like every other look at the kill flag.
+;; An IN wait returns 1 at once while a multishot RECV for the fd is armed, or its ring or spill holds bytes or an end:
+;; readiness may never come for those, so the caller retries the buffered read (rt_acr_upb_wait_held_p).
+;; rt_acr_upb_arm_ok_p keeps the reverse order out. The kill check comes first, so a killed actor never retries.
 (def- xa-acr-reactor-wait-park-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_reactor_wait_abort\"((rc i64))->(i64)(attrs noguard)
@@ -713,7 +719,10 @@ defer_rel 0)(<(call\"rt_acr_reactor_heap_push\"sb w)0))(call-void\"rt_spin_unloc
 (call\"rt_acr_reactor_wait_abort\"-12)))($x8(ring(if(and(!= owner 0)(!= persist 0))($x6 sb 48)0)sp
 (if(and(!=
 ring 0)(u< fd 65536))(call\"rt_acr_reactor_fdst_ptr\"fd)0)on_ring(if(and(== owner 0)(!= persist 0)(!=($x6
-sb 40)0))1 0))($x12 sp($x8(st($x29(i64->ptr sp)0)mask(or(and events_mask 5)24)ready(and st mask))($x13(and
+sb 40)0))1 0))($x11(and(!= persist 0)(!=(and events_mask 1)0)(!=(load-acq i64(i64->ptr(sym-addr
+\"acr_uring_pbuf_on\"))0)0)(!=(call\"rt_acr_upb_wait_held_p\"sb fd close_key)0))(call-void
+\"rt_acr_reactor_heap_remove\"sb w)(call-void\"rt_spin_unlock\"sb)(ret(call\"rt_acr_reactor_wait_abort\"1)))
+($x12 sp($x8(st($x29(i64->ptr sp)0)mask(or(and events_mask 5)24)ready(and st mask))($x13(and
 st 128)(progn($x11(!= ready 0)($x51 sp 0(trunc i32(and st(xor mask -1))))(call-void
 \"rt_acr_reactor_heap_remove\"sb w)(call-void\"rt_spin_unlock\"sb)(ret
 (call\"rt_acr_reactor_wait_abort\"ready)))($x9(out(and events_mask 4))(if(and(!=($x6 sp 24)0)(or

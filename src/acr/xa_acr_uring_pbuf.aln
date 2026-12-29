@@ -15,6 +15,10 @@
 ;;; fd state is live. A splice from the socket first relays its stash and disarms the RECV. Ring retirement moves
 ;;; every undelivered stash into its handle's spill (slot +32), which the next read drains first.
 ;;;
+;;; A handle's bytes come from the ring or from the kernel, never from both at once. While an actor reads the socket
+;;; itself (a splice for its whole run, a read for one recvfrom), it is counted in slot +44 and no RECV is armed; it
+;;; starts only once rt_acr_upb_off_p finds, under the home shard lock, that no RECV is armed and nothing is held.
+;;;
 ;;; Writes: SEND ops (backend 3 waiters) queued on the owner over a staging copy of the string, so every actor that
 ;;; queues a write in a scheduling round shares one submission. Writes of 4-64 KiB, or smaller writes that cannot form
 ;;; a batch, first try one MSG_DONTWAIT sendto unless the handle already has a SEND in flight (slot +40) or direct
@@ -31,7 +35,9 @@
 ;;;        offset 0 and the u16 tail aliases bufs[0].resv at +14; at most 256 x 16-byte entries),
 ;;;        buffer meta @4096 (next+1 i32, len i32 per bid),
 ;;;        fd entries @8192 (32 bytes per fd: +0 RECV token, +8 stash head+1 i32,
-;;;        +12 stash tail+1 i32, +16 head offset, +24 pending end: 1 EOF or -errno)
+;;;        +12 stash tail+1 i32, +16 head offset, +24 pending end: 1 EOF or -errno),
+;;;        parked readers @2105344 (8 bytes per fd, rt_acr_upb_waits: +0 on readiness i32,
+;;;        +4 on the ring, backend 4, i32), so arming, delivery and poll events do not walk writers
 ;;;   +4072 buffer area base      +4080 producer tail (u16 sequence)
 ;;;   +4088 cancelled SEND list (via waiter +0)
 ;;;   +4208 dirty fd head (fd+1, 0 none) and +4216 dirty fd tail: fds stashed in the
@@ -80,19 +86,19 @@ sym-addr\"acr_uring_pbuf_on\")0(if(< v 2)0($x20 n sa 16)))($x9(batch(call\"rt_ac
 \"rt_acr_parse_env_u64\"(val->i64(data\"acr_d_env_uring_send_pool_cap\"))30 4194304 0 8388608))($x48(
 sym-addr\"acr_upb_stg_cap\")0(+(shr pc 16)1)))($x9(p3(call\"rt_acr_p3_probe\"))($x48(sym-addr
 \"acr_uring_p3_ok\")0(and p3(if(< v 2)2 6))))(ret 12801)))(routine\"rt_acr_upb_setup\"((r i64))i64($x8(n(
-and(load-acq i64(i64->ptr(sym-addr\"acr_uring_pbuf_on\"))0)65535)st(if(< n 2)0(sys mmap 0 2105344 3 34 -1
+and(load-acq i64(i64->ptr(sym-addr\"acr_uring_pbuf_on\"))0)65535)st(if(< n 2)0(sys mmap 0 2629632 3 34 -1
 0)))($x14(or(<= st 0)(u> st -4096))0)($x9(base(sys mmap 0(shl n 12)3 34 -1 0)reg(ptr->i64(alloca 40))i 0)(
-$x11(or(<= base 0)(u> base -4096))(sys-void munmap st 2105344)(ret 0))(while(< i n)($x9(e(+ st(shl i 4)))(
+$x11(or(<= base 0)(u> base -4096))(sys-void munmap st 2629632)(ret 0))(while(< i n)($x9(e(+ st(shl i 4)))(
 $x45 e 0(+ base(shl i 12)))($x51 e 8(trunc i32 4096))(store i16(i64->ptr e)12(trunc i16 i)))($x23 i 1))(
 store-rel i16(i64->ptr st)14(trunc i16 n))(memset(i64->ptr reg)0 40)($x45 reg 0 st)($x51 reg 8(trunc i32 n
 ))(store i16(i64->ptr reg)12(trunc i16 1))($x11(<(call\"rt_acr_sys_io_uring_register\"($x6 r 0)22 reg 1)0)
-(sys-void munmap base(shl n 12))(sys-void munmap st 2105344)(ret 0))($x3(i64->ptr r)4072 base 4080 n 4088
+(sys-void munmap base(shl n 12))(sys-void munmap st 2629632)(ret 0))($x3(i64->ptr r)4072 base 4080 n 4088
 0 4208 0 4216 0 4064 st)(ret n))))(routine\"rt_acr_uring_dispose\"((r i64))->()(attrs noguard)($x9(sq($x6
 r 8)cq($x6 r 16)es($x6 r 24)st($x6 r 4064))($x12 st($x9(reg(ptr->i64(alloca 40)))(memset(i64->ptr reg)0 40
 )(store i16(i64->ptr reg)12(trunc i16 1))(call\"rt_acr_sys_io_uring_register\"($x6 r 0)23 reg 1)($x45 r
 4064 0)))($x12 es(sys-void munmap es($x6 r 48)))(if(and(!= cq 0)(!= cq sq))(sys-void munmap cq($x6 r 40)))
 ($x12 sq(sys-void munmap sq($x6 r 32)))(sys-void close($x6 r 0))($x12 st(progn(sys-void munmap($x6 r 4072)
-(shl($x6 r 376)12))(sys-void munmap st 2105344)))(call-void\"rt_acr_uring_clear_queue\"r)($x9(m($x6 r 4096
+(shl($x6 r 376)12))(sys-void munmap st 2629632)))(call-void\"rt_acr_uring_clear_queue\"r)($x9(m($x6 r 4096
 ))(if(!= m 0)(sys-void munmap m 524288)))(call-void\"rt_acr_udp_ring_dispose\"r)(call-void
 \"rt_acr_zc_abandon\"r)(call-void\"rt_acr_p3_stat_retire\"r)(call-void\"rt_acr_upb_stg_drain\")(sys-void
 munmap r 8192)))(routine\"rt_acr_upb_recycle_locked\"(($x7 r bid))->()(attrs noguard)($x8(ring($x6 r 4064)
@@ -101,8 +107,8 @@ trunc i32 4096))(store i16(i64->ptr e)12(trunc i16 bid))(set! tail(and(+ tail 1)
 store-rel i16(i64->ptr ring)14(trunc i16 tail))($x45 r 344(+($x6 r 344)1))))(routine\"rt_acr_upb_ent\"((
 $x7 r fd))i64(ret($x40($x6 r 4064)8192(shl fd 5))))(routine\"rt_acr_upb_pinned\"(($x7 sb fd))i64($x14(or(
 ==($x6 sb 64)0)(u>= fd 65536))0)(let((r i64($x6 sb 48)))($x14(== r 0)0)($x12(call
-\"rt_acr_upb_accept_state\"r fd)(ret 1))($x12($x6 r 4064)(let((e i64(call\"rt_acr_upb_ent\"r fd)))($x12(or
-(or($x6 e 0)($x6 e 8))($x6 e 24))(ret 1))))($x9(idx($x6 r 4272))(ret(if(and(!= idx 0)(!=($x6(+ idx(shl fd
+\"rt_acr_upb_accept_state\"r fd)(ret 1))($x12(call\"rt_acr_upb_held_p\"sb fd)(ret 1))($x9(idx($x6 r 4272))(ret(if
+(and(!= idx 0)(!=($x6(+ idx(shl fd
 3))0)0))1 0)))))"))
 
 ;; Emit the private live ACCEPT probe; no listener state is installed on its test ring.
@@ -436,6 +442,8 @@ call\"rt_acr_uring_harvest_locked\"sb r wake)))(ret wake))))(ret wake)))"))
            (if (!= prv 0) (store i64 (i64->ptr prv) 0 nxt) (store i64 (i64->ptr sb) 24 nxt))
            (if (!= nxt 0) (store i64 (i64->ptr nxt) 8 prv))
            (store i64 (i64->ptr slot) 8 0) (store i64 (i64->ptr w) 8 0) (store i64 (i64->ptr w) 120 0)
+           ;; w was the only waiter on fd.
+           (store i32 (i64->ptr (call "rt_acr_upb_waits" r fd)) 4 (trunc i32 0))
            (store i64 (i64->ptr w) 128 0)
            (if (== (load i64 (i64->ptr r) 280) w) (store i64 (i64->ptr r) 280 nxt))
            (if (== rem 0)
@@ -489,14 +497,15 @@ call\"rt_acr_uring_harvest_locked\"sb r wake)))(ret wake))))(ret wake)))"))
 
     ;; Hand stashed bytes, a pending end, or (once disarmed with nothing stashed) -105 to every reader
     ;; parked on fd, oldest link first, until a reader would get nothing. -2000 marks peer EOF; a
-    ;; disarmed reader retries on epoll, which is safe because no RECV can consume bytes meanwhile.
+    ;; disarmed reader retries on epoll, which is safe because no RECV can consume bytes meanwhile. The walk stops
+    ;; once no reader is left, so writers waiting on fd cost nothing unless they came after a reader.
     (routine "rt_acr_upb_deliver_locked" ((sb i64) (r i64) (fd i64) (wake0 i64)) -> (i64)
       (attrs noguard)
-      (let ((e i64 (call "rt_acr_upb_ent" r fd)) (wake i64 wake0))
+      (let ((e i64 (call "rt_acr_upb_ent" r fd)) (wake i64 wake0) (parked i64 (call "rt_acr_upb_waits" r fd)))
         (store i64 (i64->ptr e) 16 (and (load i64 (i64->ptr e) 16) 4294967295))
         (let-mv ((c0 i64) (noff i64)) (call "rt_acr_reactor_fd_iter" (+ sb 24) fd)
           (let ((w i64 c0))
-            (while (!= w 0)
+            (while (and (!= w 0) (!= (load i32 (i64->ptr parked) 4) (trunc i32 0)))
               (let ((n i64 (load i64 (i64->ptr (+ w noff)) 0)))
                 (if (== (load i64 (i64->ptr w) 112) 4)
                   (let ((rc i64 (call "rt_acr_upb_take_locked" r e (load i64 (i64->ptr w) 184) (load i64 (i64->ptr w) 192))))
@@ -619,8 +628,9 @@ $x9(sb(call\"rt_acr_reactor_lock_route\"fd persist))($x13(call\"rt_acr_uring_loc
 and(!= r 0)(==(load-acq i64(i64->ptr r)216)0)(==($x6 r 232)0)(>=($x6 r 160)0)(!=(and($x6 r 240)8192)0))(
 call\"rt_acr_uring_enable_locked\"r))($x11(or(== r 0)(!=(load-acq i64(i64->ptr r)216)0)(==($x6 r 232)0)(==
 (and($x6 r 240)8192)0))($x14(and(!= r 0)(!=(call\"rt_acr_upb_pinned\"sb fd)0))sb)(call-void
-\"rt_spin_unlock\"sb)(ret 0))($x13($x6 r 376)($x9(n(call\"rt_acr_upb_setup\"r))($x45 r 376(if(== n 0)-1 n)
-)))($x11(<=($x6 r 376)0)(call-void\"rt_spin_unlock\"sb)(ret 0))(ret(or sb 1)))))"))
+\"rt_spin_unlock\"sb)(ret 0))($x13($x6 r 376)($x9(n(call\"rt_acr_upb_setup\"r))($x45 r 376(if(== n 0)-1 n))
+($x12 n($x9(w($x6 sb 24))(while(!= w 0)(call-void\"rt_acr_upb_count_reader\"sb w 1)(set! w($x6 w 0)))))))($x11(<=
+($x6 r 376)0)(call-void\"rt_spin_unlock\"sb)(ret 0))(ret(or sb 1)))))"))
 
 ;; Return the actor-side parking, token allocation, stream check and waiter fill routines. rt_acr_upb_park_wk starts
 ;; with the shard lock held, so it publishes its TC+122976 wait hint by xchg: the full barrier before its kill check.
@@ -673,8 +683,9 @@ r 0))($x15(and(!=(call\"rt_acr_uring_cq_ready\"r)0)(==(load-acq i64(i64->ptr r)2
 \"rt_acr_uring_harvest_locked\"sb r 0)))($x9(got(call\"rt_acr_upb_take_locked\"r e($x6 w 184)($x6 w 192)))
 ($x11(> got 0)(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret got))(let((end i64($x6 e 24)))($x11(!= end 0)
 ($x45 e 24 0)(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret(if(== end 1)-2000 end))))($x11(==($x6 w 32)-1)
-(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret(if(==($x6 e 0)0)-1000 -11)))($x11(and(!= detach 0)(==($x6 e
-0)0))(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret -1000))($x13($x6 e 0)($x9(tok($x13 local 0(call
+(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret(if(==($x6 e 0)0)-1000 -11)))($x11(and(==($x6 e 0)0)(or(!=
+detach 0)(==(call\"rt_acr_upb_arm_ok_p\"r fd($x6 w 64))0)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret
+-1000))($x13($x6 e 0)($x9(tok($x13 local 0(call
 \"rt_acr_upb_token_locked\"r fd 2))sp(call\"rt_acr_reactor_fdst_ptr\"fd))($x11(or(== tok 0)(==(call
 \"rt_acr_uring_enqueue_locked\"r tok 0)0))(call-void\"rt_acr_upb_unlock_wake\"sb wk)(ret -1000))($x45 e 0
 tok)(if(and(!=($x6 sp 24)0)(==($x6(call\"rt_acr_reactor_fdwt_ptr\"fd)0)0))($x9(wid($x6 sp 24)armed($x6 sp
@@ -735,9 +746,102 @@ if(> k 0)(memcpy(i64->ptr dst)(i64->ptr(+(+ p 32)off))k))($x45 p 16(+ off k))(se
 ep)32 0 40 0)($x13 kind($x11(!= p 0)(call-void\"rt_acr_upb_accept_clear_locked\"0 p)(sys-void munmap p
 266240))(if(u> p 1)(if(== kind 2)(call-void\"rt_acr_udp_free_fifo\"p)(sys-void munmap p($x6 p 0)))))))"))
 
-;; Return the splice routines: rt_acr_tcp_xfer op 2's relay, which first hands the source's
-;; completion-path bytes over and disarms its RECV so splice(2) never skips or races them. Apple has no splice(2), so
-;; there the entry refuses every relay, even of zero bytes, before it opens a pipe or touches either stream.
+;; Return the routines that decide whether a stream's bytes come from the buffer ring or from the kernel. They keep two
+;; pairs from ever coexisting on one descriptor: an armed RECV and a kernel reader, and an armed RECV and a reader
+;; parked on readiness (the RECV could take the bytes that reader waits for before its poll reports them).
+(def- xa-acr-upb-owner-routines ()
+  '(
+    ;; 1 while shard sb's ring has a RECV armed for fd, or holds stashed bytes or a pending end of it. Lock held.
+    (routine "rt_acr_upb_held_p" (($x7 sb fd)) i64
+      ($x14 (or (== ($x6 sb 64) 0) (u>= fd 65536)) 0)
+      ($x9 (r ($x6 sb 48))
+        ($x14 (or (== r 0) (== ($x6 r 4064) 0)) 0)
+        ($x9 (e (call "rt_acr_upb_ent" r fd))
+          (ret ($x12 (or (or ($x6 e 0) ($x6 e 8)) ($x6 e 24)) 1 0)))))
+
+    ;; 1 when a kernel reader of stream handle th may read fd: no RECV armed, and no stash, end or spill held. The
+    ;; caller has already raised slot +44, so the answer cannot turn to 0 before it lowers it again: arming checks the
+    ;; count under the lock taken here. A handle without a worker home has no ring state, and any later home is taken
+    ;; after the count was raised, so neither needs the lock (which would claim a fallback home).
+    (routine "rt_acr_upb_off_p" (($x7 th fd)) i64
+      ($x14 (or (u>= fd 65536) (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)
+                (== (load-acq i64 (i64->ptr (sym-addr "acr_uring_pbuf_on")) 0) 0)
+                (== (call "rt_acr_upb_stream_p" th) 0))
+        1)
+      ($x8 (ep (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and th 1048575) 6))
+            home (and (load-acq i64 (i64->ptr (call "rt_acr_reactor_fdsh_ptr" fd)) 0) 65535)
+            sb ($x12 home (call "rt_acr_reactor_lock_home" fd) 0)
+            held ($x12 sb (call "rt_acr_upb_held_p" sb fd) 0)
+            spill (load-acq i64 (i64->ptr ep) 32))
+        ($x12 sb (call-void "rt_spin_unlock" sb))
+        (ret (if (and (== held 0) (== spill 0)) 1 0))))
+
+    ;; 1 when a read of handle key - 1 may arm a RECV on fd: no kernel reader is counted and no reader is parked on
+    ;; readiness. Constant time, however many writers wait on fd. Lock held.
+    (routine "rt_acr_upb_arm_ok_p" (($x7 r fd key)) i64
+      ($x14 (<= key 0) 0)
+      ($x9 (ep (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and (- key 1) 1048575) 6)))
+        (ret (if (and (== (load-acq i32 (i64->ptr ep) 44) (trunc i32 0))
+                      (== ($x29 (i64->ptr (call "rt_acr_upb_waits" r fd)) 0) 0))
+               1 0))))
+
+    ;; 1 when poll event rev concerns no waiter of fd: it reports input alone (no OUT, ERR or HUP), and no reader is
+    ;; parked on readiness. Harvest then leaves fd's list alone, so data arriving on fd does not walk its writers.
+    (routine "rt_acr_upb_poll_quiet_p" (($x7 r fd rev)) i64
+      (ret (if (and (== (and rev 28) 0) (!= ($x6 r 4064) 0) (u< fd 65536)
+                    (== ($x29 (i64->ptr (call "rt_acr_upb_waits" r fd)) 0) 0))
+             1 0)))
+
+    ;; Address of fd's two counts of parked readers.
+    (routine "rt_acr_upb_waits" (($x7 r fd)) i64
+      (ret ($x40 ($x6 r 4064) 2105344 (shl fd 3))))
+
+    ;; Add delta to the count that waiter w belongs to: +0 if it waits for IN on epoll (backend 0) or a multishot poll
+    ;; (2), +4 if it waits for the ring (4). Called wherever a waiter of shard sb is linked or unlinked, lock held. The
+    ;; one fast path that skips it (xa-acr-upb-ms-cqe-fast-form, backend 4) updates +4 itself.
+    (routine "rt_acr_upb_count_reader" (($x7 sb w delta)) -> () (attrs noguard)
+      ($x8 (r ($x6 sb 48) st ($x12 r ($x6 r 4064) 0) fd ($x6 w 16) kind ($x6 w 112))
+        ($x11 (and (!= st 0) (u< fd 65536) (!= (and ($x6 w 24) 1) 0) (or (== kind 0) (== kind 2) (== kind 4)))
+          ($x9 (p (+ (call "rt_acr_upb_waits" r fd) (and kind 4)))
+            ($x51 p 0 (trunc i32 (+ ($x29 (i64->ptr p) 0) delta)))))))
+
+    ;; 1 when a readiness wait on fd would sleep on bytes the kernel no longer has: the ring holds or may take them, or
+    ;; a retired ring left them in the spill of the stream handle key - 1. Lock held.
+    (routine "rt_acr_upb_wait_held_p" (($x7 sb fd key)) i64
+      ($x12 (call "rt_acr_upb_held_p" sb fd) (ret 1))
+      ($x14 (or (<= key 0) (!= (and key (shl 1 62)) 0) (== (call "rt_acr_upb_stream_p" (- key 1)) 0)) 0)
+      ($x9 (ep (+ (load-acq i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0) (shl (and (- key 1) 1048575) 6)))
+        (ret ($x12 (load-acq i64 (i64->ptr ep) 32) 1 0))))
+
+    ;; Test only (rt_acr_tcp_xfer op 7). Probe 0: one byte through rt_acr_tcp_try_read. Probe 1: a readiness wait of
+    ;; tmo_ms. Probe 2: parked readiness readers + (parked ring readers << 32). Probe 3: the nanoseconds that 1,000 calls
+    ;; of rt_acr_upb_arm_ok_p take. Returns the result, or -9 without a live handle or ring.
+    (routine "rt_acr_upb_test_probe" (($x7 th what tmo_ms)) i64
+      ($x9 (fd (call "rt_acr_tcp_fd_get" th) rc -9)
+        ($x14 (< fd 0) -9)
+        ($x15 (== what 0) rc (call "rt_acr_tcp_try_read" th fd (ptr->i64 (alloca 8)) 1))
+        ($x15 (== what 1) rc
+          (call "rt_acr_reactor_wait_fd_dl" fd 1 (+ (call "rt_acr_now_ns") (* tmo_ms 1000000)) (+ th 1)))
+        ($x11 (and (>= what 2) (u< fd 65536) (!= (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0))
+          ($x8 (sb (call "rt_acr_reactor_lock_home" fd) r ($x12 ($x6 sb 64) ($x6 sb 48) 0) st ($x12 r ($x6 r 4064) 0))
+            ($x15 (!= st 0) rc ($x6 (call "rt_acr_upb_waits" r fd) 0))
+            ($x11 (and (!= st 0) (== what 3))
+              ($x9 (i 0 t0 (call "rt_acr_now_ns"))
+                (while (< i 1000) (call "rt_acr_upb_arm_ok_p" r fd (+ th 1)) ($x23 i 1))
+                (set! rc (- (call "rt_acr_now_ns") t0))))
+            (call-void "rt_spin_unlock" sb)))
+        (call-void "rt_acr_tcp_fd_put" th)
+        (ret rc)))))
+
+;; Return the splice routines: rt_acr_tcp_xfer op 2's relay, which first hands the source's completion-path bytes over
+;; and disarms its RECV so splice(2) never skips them. rt_acr_tcp_splice_impl counts the splice as a kernel reader in
+;; the high half of the source handle's slot +40 before that, and drops the count on its one way out (end, error,
+;; timeout, kill or close all return there, with the handle reference still held). While the count is nonzero
+;; rt_acr_upb_arm_ok_p lets no read arm a RECV, so a concurrent read waits for readiness instead of diverting bytes
+;; into buffers that splice(2) cannot see. rt_acr_upb_splice_pre relays what is held until rt_acr_upb_off_p, the same
+;; check that every recvfrom passes, gives the socket to splice(2). Ending a splice allows buffered receive to be
+;; re-armed (it does not re-arm immediately; overlapping readers can keep it off). Apple has no splice(2), so there the
+;; entry refuses every relay before it opens a pipe or touches either stream, and the count is never taken.
 (def- xa-acr-upb-splice-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_upb_relay\"(($x7 th fd sh stg n stp))i64($x9(off 0 tmo_ms($x6 stp 0))(while(< off n)(
@@ -749,18 +853,20 @@ stp 8 d2)($x14(<= wr 0)0))(continue))($x14(<= rc 0)0)($x23 off rc)))(ret 1)))(ro
 184 stg 192 want)($x13($x6 stp 0)($x45 w 32 -1))(tailcall\"rt_acr_upb_recv_locked\"(and sbl -2)w sfd(and
 sbl 1))))(routine\"rt_acr_upb_splice_pre\"(($x7 th fd sh sfd cnt stp))->(i64 i64)(attrs noguard)(if(or(==(
 load-acq i64(i64->ptr(sym-addr\"acr_uring_pbuf_on\"))0)0)(==(call\"rt_acr_upb_stream_p\"sh)0))(ret 0 0))(
-$x9(w(ptr->i64(alloca 208))stg(ptr->i64(alloca 4096))act(call\"rt_acr_current_actor\")ep(+(load-acq i64(
-i64->ptr(sym-addr\"acr_tcp_fd_tbl\"))0)(shl(and sh 1048575)6))tot 0)(while(or(< cnt 0)(< tot cnt))($x13(
-call\"rt_acr_xfer_live\"act($x6 stp 8))(ret tot 2))($x8(want(if(or(< cnt 0)(>(- cnt tot)4096))4096(- cnt
-tot))sp(call\"rt_acr_upb_spill_take\"sh stg want)rc(if(!= sp 0)sp(call\"rt_acr_upb_detach_read\"sh sfd w
-stg want stp)))($x11(or(== rc -1000)(== rc -105))(if(==(load-acq i64(i64->ptr ep)32)0)(ret tot 0))(
-continue))(if(== rc -2000)(ret tot(if(or(==(call\"rt_acr_tcp_fd_live_p\"sh)0)(==(call
-\"rt_acr_tcp_fd_live_p\"th)0))2 1)))(if(<= rc 0)(ret tot 2))($x13(call\"rt_acr_upb_relay\"th fd sh stg rc
-stp)(ret tot 2))($x23 tot rc)))(ret tot 1)))(routine\"rt_acr_tcp_splice_impl\"(($x7 th fd sh sfd cnt
-tmo_ms))i64(impl(apple(ret -1))(portable($x9(stp(ptr->i64(alloca 24))dl(call\"rt_acr_xfer_deadline\"tmo_ms
-))($x3(i64->ptr stp)0 tmo_ms 8 dl)(let-mv((pre i64)(pst i64))(call\"rt_acr_upb_splice_pre\"th fd sh sfd cnt
-stp)($x12 pst(ret(if(== pst 1)pre -1)))($x45 stp 16 pre)(ret(call\"rt_acr_upb_splice_pipe\"th fd sh sfd cnt
-stp)))))))(routine
+$x9(w(ptr->i64(alloca 208))stg(ptr->i64(alloca 4096))act(call\"rt_acr_current_actor\")tot 0)(while(or(< cnt
+0)(< tot cnt))($x13(call\"rt_acr_xfer_live\"act($x6 stp 8))(ret tot 2))($x12(call\"rt_acr_upb_off_p\"sh sfd)(ret
+tot 0))($x8(want(if(or(< cnt 0)(>(- cnt tot)4096))4096(- cnt tot))sp(call\"rt_acr_upb_spill_take\"sh stg want)rc(
+if(!= sp 0)sp(call\"rt_acr_upb_detach_read\"sh sfd w stg want stp)))(if(or(== rc -1000)(== rc -105))(continue))(if(
+== rc -2000)(ret tot(if(or(==(call\"rt_acr_tcp_fd_live_p\"sh)0)(==(call\"rt_acr_tcp_fd_live_p\"th)0))2 1)))(if(<=
+rc 0)(ret tot 2))($x13(call\"rt_acr_upb_relay\"th fd sh stg rc stp)(ret tot 2))($x23 tot rc)))(ret tot 1)))
+(routine\"rt_acr_tcp_splice_impl\"(($x7 th fd sh sfd cnt
+tmo_ms))i64(impl(apple(ret -1))(portable($x9(ep(+(load-acq i64(i64->ptr(sym-addr\"acr_tcp_fd_tbl\"))0)(shl(
+and sh 1048575)6))one(shl(call\"rt_acr_upb_stream_p\"sh)32))(xadd i64(i64->ptr ep)40 one)(fence)($x9(tot(
+call\"rt_acr_upb_splice_run\"th fd sh sfd cnt tmo_ms))(xadd i64(i64->ptr ep)40(- 0 one))(ret tot))))))(
+routine\"rt_acr_upb_splice_run\"(($x7 th fd sh sfd cnt tmo_ms))i64($x9(stp(ptr->i64(alloca 24))dl(call
+\"rt_acr_xfer_deadline\"tmo_ms))($x3(i64->ptr stp)0 tmo_ms 8 dl)(let-mv((pre i64)(pst i64))(call
+\"rt_acr_upb_splice_pre\"th fd sh sfd cnt stp)($x12 pst(ret(if(== pst 1)pre -1)))($x45 stp 16 pre)(ret(call
+\"rt_acr_upb_splice_pipe\"th fd sh sfd cnt stp)))))(routine
 \"rt_acr_upb_splice_pipe\"(($x7 th fd sh sfd cnt stp))i64($x8(pfds(ptr->i64(alloca 8))tmo_ms($x6 stp 0)
 deadline($x6 stp 8)act(call\"rt_acr_current_actor\")prc(sys pipe2 pfds 526336))($x14(< prc 0)-1)($x9(pr(
 $x29(i64->ptr pfds)0)pw($x29(i64->ptr pfds)4)tot($x6 stp 16)inpipe 0 eof 0 ok 1)(while(!= ok 0)(if(==(call
@@ -832,8 +938,8 @@ if(!= big 0)(if(== status 0)(call-void\"rt_acr_upb_stg_put\"stg)(sys-void munmap
 slen($x6(-(val->i64 data)2)8)tslot(+(load-acq i64(i64->ptr(sym-addr\"acr_tcp_fd_tbl\"))0)(shl(and th
 1048575)6)))($x14(or(== on 0)(== tmo_ms 0)(== slen 0)(> slen 1048576)(u>= fd 65536)(!=($x6 tslot 24)1))(
 fix-word -8))($x16(and(>= slen 16384)(!=(and(load-acq i64(i64->ptr(sym-addr\"acr_uring_p3_ok\"))0)4)0))
-\"rt_acr_zc_write\"th fd data tmo_ms)($x16(or(> slen 65536)(!=(and on 65536)0)(!=(load-acq i64(i64->ptr
-tslot)40)0))\"rt_acr_upb_write_ops\"th fd data tmo_ms 0)($x9(rc(sys sendto fd(+(-(val->i64 data)2)16)slen
+\"rt_acr_zc_write\"th fd data tmo_ms)($x16(or(> slen 65536)(!=(and on 65536)0)(!=(load-acq i32(i64->ptr
+tslot)40)(trunc i32 0)))\"rt_acr_upb_write_ops\"th fd data tmo_ms 0)($x9(rc(sys sendto fd(+(-(val->i64 data)2)16)slen
 16448 0 0))($x16(or(== rc -11)(== rc -4))\"rt_acr_upb_write_ops\"th fd data tmo_ms 0)($x16(and(> rc 0)(<
 rc slen))\"rt_acr_upb_write_ops\"th fd data tmo_ms rc)(call-void\"rt_acr_tcp_fd_put\"th)(ret(if(> rc 0)(
 fix-word(shl rc 3))(nil))))))"))
@@ -965,14 +1071,14 @@ call\"rt_acr_udp_forget\"sb r fd)))"))
           (xa-acr-upb-accept-actor-routines) (xa-acr-upb-accept-close-routines)
           (xa-acr-upb-stash-routines) (xa-acr-upb-cqe-routines) (xa-acr-upb-cancel-routines)
           (xa-acr-upb-begin-routines) (xa-acr-upb-op-routines) (xa-acr-upb-read-routines) (xa-acr-upb-spill-routines)
-          (xa-acr-upb-splice-routines) (xa-acr-upb-stg-routines)
+          (xa-acr-upb-owner-routines) (xa-acr-upb-splice-routines) (xa-acr-upb-stg-routines)
           (xa-acr-upb-send-routines) (xa-acr-upb-zc-cqe-routines) (xa-acr-upb-zc-write-routines)
           (xa-acr-upb-udp-state-routines) (xa-acr-upb-udp-cqe-routines) (xa-acr-upb-udp-spill-routines)))
       nil (xa-air-rt-w1n-stmpl) nil)))
 
 ;; Return the exact signature allowlist for every routine in xa-acr-upb-routines.
 (def xa-acr-upb-expected-sigs ()
-  (xa-acr-parse-sigs "rt_acr_upb_choose::i rt_acr_upb_setup:i:i rt_acr_uring_dispose:i: rt_acr_upb_recycle_locked:ii: rt_acr_upb_ent:ii:i rt_acr_upb_pinned:ii:i rt_acr_upb_accept_probe::i rt_acr_upb_accept_probe_connect:ii:i rt_acr_upb_accept_probe_drain:i:i rt_acr_upb_accept_state:ii:i rt_acr_upb_accept_new_locked:iii:i rt_acr_upb_accept_pop_locked:ii:i rt_acr_upb_accept_push_locked:iii: rt_acr_upb_accept_detach_locked:ii: rt_acr_upb_accept_clear_locked:ii: rt_acr_upb_accept_drop_locked:iii: rt_acr_upb_accept_release:i: rt_acr_upb_accept_arm_locked:iii:i rt_acr_upb_accept_sqe_locked:ii:i rt_acr_upb_accept_disarm_locked:iii: rt_acr_upb_accept_has_waiter:ii:i rt_acr_upb_accept_idle_locked:ii: rt_acr_upb_accept_deliver_locked:iiiii:ii rt_acr_upb_accept_offer_locked:iiiii:i rt_acr_upb_accept_cqe_locked:iiiiii:i rt_acr_upb_accept_stat_locked:ii:i rt_acr_upb_accept_kind:i:i rt_acr_upb_accept_ring_locked:i:i rt_acr_upb_accept:iiii:i rt_acr_upb_accept_resume_locked:iii: rt_acr_upb_accept_wait_locked:iiiiii:i rt_acr_upb_accept_result:iiii:i rt_acr_upb_accept_saved:ii:i rt_acr_upb_accept_close:ii:i rt_acr_upb_accept_await:ii:i rt_acr_upb_accept_retire_locked:iii:i rt_acr_upb_accept_save_locked:iii: rt_acr_upb_accept_retire_cancel_locked:iii:i rt_acr_upb_accept_drain_locked:iiii:i rt_acr_upb_sqe_locked:iii:i rt_acr_upb_put_sqe:iiii:i rt_acr_upb_put_zc_sqe:iiii:i rt_acr_upb_push_locked:iiii: rt_acr_upb_take_locked:iiii:i rt_acr_upb_forget_locked:iii:i rt_acr_upb_dirty_mark_locked:ii: rt_acr_upb_ms_cqe_locked:iiiiii:i rt_acr_upb_deliver_locked:iiii:i rt_acr_upb_flush_dirty_locked:iii:i rt_acr_upb_find_locked:iiii:i rt_acr_upb_cqe_locked:iiiiii:i rt_acr_upb_cancel_locked:iii: rt_acr_upb_retire_locked:iii:i rt_acr_upb_test_stat:i:i rt_acr_upb_begin:i:i rt_acr_upb_begin_mode:ii:i rt_acr_upb_park:iii:i rt_acr_upb_park_wk:iiii:i rt_acr_upb_token_locked:iii:i rt_acr_upb_stream_p:i:i rt_acr_upb_fill:iiiiii: rt_acr_upb_unlock_wake:ii: rt_acr_upb_recv_locked:iiii:i rt_acr_upb_ring_read:iiiiiii:i rt_acr_upb_read_result:iii:v rt_acr_upb_read_staged:iiiii:v rt_acr_upb_read_large:iiii:v rt_acr_upb_read:iiii:v rt_acr_upb_spill_all_locked:i: rt_acr_upb_spill_put_locked:iiii: rt_acr_upb_spill_take:iii:i rt_acr_upb_spill_drop:i: rt_acr_upb_relay:iiiiii:i rt_acr_upb_detach_read:iiiiii:i rt_acr_upb_splice_pre:iiiiii:ii rt_acr_tcp_splice_impl:iiiiii:i rt_acr_upb_splice_pipe:iiiiii:i rt_acr_upb_stg_get::i rt_acr_upb_stg_put:i: rt_acr_upb_stg_drain:: rt_acr_upb_stg_cached::i rt_acr_upb_send_loop:iiiviii:ii rt_acr_upb_send_sync:iivii:i rt_acr_upb_write_sync:iivii:v rt_acr_upb_write_ops:iivii:v rt_acr_upb_write:iivi:v rt_acr_zc_publish:iii: rt_acr_zc_cqe:iiii:i rt_acr_zc_owned_p:ii:i rt_acr_zc_abandon:i: rt_acr_zc_write:iivi:v rt_acr_zc_pressure:i:i rt_acr_zc_sync:iivii:i rt_acr_udp_state:ii:i rt_acr_udp_new:iii:i rt_acr_udp_unlink:ii: rt_acr_udp_drop:ii: rt_acr_udp_free_fifo:i: rt_acr_udp_release_msg:i: rt_acr_udp_cancel:iii:i rt_acr_udp_forget:iii:i rt_acr_udp_wait_cancelled:ii: rt_acr_udp_stage:ii:i rt_acr_udp_stash:iiipi:i rt_acr_udp_mark:iii: rt_acr_udp_flush:iii:i rt_acr_udp_cqe_record:iii:i rt_acr_udp_wake:iii:i rt_acr_udp_cqe:iiiiii:i rt_acr_udp_spill_all:i: rt_acr_udp_peer_p:ii:i rt_acr_udp_peer_fallback:iiii:"))
+  (xa-acr-parse-sigs "rt_acr_upb_choose::i rt_acr_upb_setup:i:i rt_acr_uring_dispose:i: rt_acr_upb_recycle_locked:ii: rt_acr_upb_ent:ii:i rt_acr_upb_pinned:ii:i rt_acr_upb_accept_probe::i rt_acr_upb_accept_probe_connect:ii:i rt_acr_upb_accept_probe_drain:i:i rt_acr_upb_accept_state:ii:i rt_acr_upb_accept_new_locked:iii:i rt_acr_upb_accept_pop_locked:ii:i rt_acr_upb_accept_push_locked:iii: rt_acr_upb_accept_detach_locked:ii: rt_acr_upb_accept_clear_locked:ii: rt_acr_upb_accept_drop_locked:iii: rt_acr_upb_accept_release:i: rt_acr_upb_accept_arm_locked:iii:i rt_acr_upb_accept_sqe_locked:ii:i rt_acr_upb_accept_disarm_locked:iii: rt_acr_upb_accept_has_waiter:ii:i rt_acr_upb_accept_idle_locked:ii: rt_acr_upb_accept_deliver_locked:iiiii:ii rt_acr_upb_accept_offer_locked:iiiii:i rt_acr_upb_accept_cqe_locked:iiiiii:i rt_acr_upb_accept_stat_locked:ii:i rt_acr_upb_accept_kind:i:i rt_acr_upb_accept_ring_locked:i:i rt_acr_upb_accept:iiii:i rt_acr_upb_accept_resume_locked:iii: rt_acr_upb_accept_wait_locked:iiiiii:i rt_acr_upb_accept_result:iiii:i rt_acr_upb_accept_saved:ii:i rt_acr_upb_accept_close:ii:i rt_acr_upb_accept_await:ii:i rt_acr_upb_accept_retire_locked:iii:i rt_acr_upb_accept_save_locked:iii: rt_acr_upb_accept_retire_cancel_locked:iii:i rt_acr_upb_accept_drain_locked:iiii:i rt_acr_upb_sqe_locked:iii:i rt_acr_upb_put_sqe:iiii:i rt_acr_upb_put_zc_sqe:iiii:i rt_acr_upb_push_locked:iiii: rt_acr_upb_take_locked:iiii:i rt_acr_upb_forget_locked:iii:i rt_acr_upb_dirty_mark_locked:ii: rt_acr_upb_ms_cqe_locked:iiiiii:i rt_acr_upb_deliver_locked:iiii:i rt_acr_upb_flush_dirty_locked:iii:i rt_acr_upb_find_locked:iiii:i rt_acr_upb_cqe_locked:iiiiii:i rt_acr_upb_cancel_locked:iii: rt_acr_upb_retire_locked:iii:i rt_acr_upb_test_stat:i:i rt_acr_upb_begin:i:i rt_acr_upb_begin_mode:ii:i rt_acr_upb_park:iii:i rt_acr_upb_park_wk:iiii:i rt_acr_upb_token_locked:iii:i rt_acr_upb_stream_p:i:i rt_acr_upb_fill:iiiiii: rt_acr_upb_unlock_wake:ii: rt_acr_upb_recv_locked:iiii:i rt_acr_upb_ring_read:iiiiiii:i rt_acr_upb_read_result:iii:v rt_acr_upb_read_staged:iiiii:v rt_acr_upb_read_large:iiii:v rt_acr_upb_read:iiii:v rt_acr_upb_spill_all_locked:i: rt_acr_upb_spill_put_locked:iiii: rt_acr_upb_spill_take:iii:i rt_acr_upb_spill_drop:i: rt_acr_upb_held_p:ii:i rt_acr_upb_off_p:ii:i rt_acr_upb_arm_ok_p:iii:i rt_acr_upb_poll_quiet_p:iii:i rt_acr_upb_waits:ii:i rt_acr_upb_count_reader:iii: rt_acr_upb_wait_held_p:iii:i rt_acr_upb_test_probe:iii:i rt_acr_upb_relay:iiiiii:i rt_acr_upb_detach_read:iiiiii:i rt_acr_upb_splice_pre:iiiiii:ii rt_acr_tcp_splice_impl:iiiiii:i rt_acr_upb_splice_run:iiiiii:i rt_acr_upb_splice_pipe:iiiiii:i rt_acr_upb_stg_get::i rt_acr_upb_stg_put:i: rt_acr_upb_stg_drain:: rt_acr_upb_stg_cached::i rt_acr_upb_send_loop:iiiviii:ii rt_acr_upb_send_sync:iivii:i rt_acr_upb_write_sync:iivii:v rt_acr_upb_write_ops:iivii:v rt_acr_upb_write:iivi:v rt_acr_zc_publish:iii: rt_acr_zc_cqe:iiii:i rt_acr_zc_owned_p:ii:i rt_acr_zc_abandon:i: rt_acr_zc_write:iivi:v rt_acr_zc_pressure:i:i rt_acr_zc_sync:iivii:i rt_acr_udp_state:ii:i rt_acr_udp_new:iii:i rt_acr_udp_unlink:ii: rt_acr_udp_drop:ii: rt_acr_udp_free_fifo:i: rt_acr_udp_release_msg:i: rt_acr_udp_cancel:iii:i rt_acr_udp_forget:iii:i rt_acr_udp_wait_cancelled:ii: rt_acr_udp_stage:ii:i rt_acr_udp_stash:iiipi:i rt_acr_udp_mark:iii: rt_acr_udp_flush:iii:i rt_acr_udp_cqe_record:iii:i rt_acr_udp_wake:iii:i rt_acr_udp_cqe:iiiiii:i rt_acr_udp_spill_all:i: rt_acr_udp_peer_p:ii:i rt_acr_udp_peer_fallback:iiii:"))
 
 ;; Return the trailing uring-only .data IR: the issuer-rejection counter, the requested buffer count, and the staging
 ;; slab pool (slot count + 1, map count, 128 slots). Emitters place it after all other data so no epoll offset moves.

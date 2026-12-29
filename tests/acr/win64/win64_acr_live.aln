@@ -1611,7 +1611,7 @@
            "deadline_slowest_ms=# close_wakes=3 kill_wakes=2 batch_cancel=300 stress_cancel=1024\n"))
     (plain "t60/w1" "t60_acr_uring_pbuf.exe" nil (sched 1 0 0 0) 150000
       (cat "PASS t60_acr_uring_pbuf pbuf=off rings=0 buffers=0 recv_arms=0 send_ops=0 buffers_cycled=0 enobufs=0 "
-           "echo_bytes=10568448 large=3 churn=200 edges=5 splice=0 kills=20 http_reqs=9600\n"))
+           "echo_bytes=10568448 large=3 churn=200 edges=5 splice=0 splice_guard=0 kills=20 http_reqs=9600\n"))
     (plain "t66/w1" "t66_acr_uring_p2.exe" nil (sched 1 0 0 0) 150000
       (cat (t66-phases) "PASS t66_acr_uring_p2: ring_shards=0 require=0 burst_bytes=592192 prequeued_bytes=8488 "
            "reuseport_bytes=313072 churn=48 kills=3 mixed_bytes=9376 large=2 http_reqs=56 backlog=600 stall_ms=0 "
