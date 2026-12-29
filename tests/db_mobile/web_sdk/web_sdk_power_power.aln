@@ -1,0 +1,50 @@
+;;; Crash and power cut runs over every copy.
+
+(module web_sdk_power_power
+  (export power-part)
+
+  ;; Run one configuration. Every `stride`-th copy of the first session is a crash point. Returns the number of crashes, of
+  ;; power cuts, the most and fewest flushes of an old log or slot that an open made before it wrote a manifest, and `why`.
+  (def power-part () -> (list any)
+    '(
+      (bind "runPower"
+        (async-callback ("cfg" "stride")
+          ( (bind "o" (call (ref "mkOpfs")))
+            (bind "told" (object (entry "why" "") (entry "gen" (big "0")) (entry "wrote" (new (ref "Set"))) (entry "safe" (new (ref "Set")))))
+            (call (ref "watchCreation") (ref "o") (ref "told"))
+            (await (call (ref "createOn") (ref "o") (ref "cfg")))
+            (bind "snaps" (array))
+            (call (ref "watch") (ref "o") (ref "snaps") (ref "told"))
+            (await (call (ref "session") (ref "o") (ref "cfg") (ref "told") (array 1 "flush" 2 "ckpt" 3 4 "flush" 5 "ckpt" 6)))
+            (bind "why" (field (ref "told") "why")) (bind "cuts" (field (ref "seeds") "cuts")) (bind "kills" 0) (bind "most" 0) (bind "least" 9)
+            (count ((bind "k" 0)) (and (lt (ref "k") (field (ref "snaps") "length")) (same (ref "why") "")) (set (ref "k") (add (ref "k") 1))
+              ( (bind "a" (field (ref "snaps") (ref "k")))
+                (set (ref "why") (await (call (ref "afterPower") (field (ref "a") "root") (ref "cfg") (field (ref "a") "told"))))
+                (branch (and (same (ref "why") "") (same (mod (ref "k") (ref "stride")) 0))
+                  ( (set (ref "kills") (add (ref "kills") 1))
+                    (bind "o2" (call (ref "opfsOf") (field (ref "a") "root"))) (bind "snaps2" (array)) (bind "told2" (call (ref "copyTold") (field (ref "a") "told")))
+                    (call (ref "watch") (ref "o2") (ref "snaps2") (ref "told2"))
+                    (bind "inner" (field (ref "o2") "guard")) (bind "flushes" 0) (bind "opened" (false))
+                    (set (field (ref "o2") "guard")
+                      (callback ("m" "full" "name")
+                        ( (call (ref "inner") (ref "m") (ref "full") (ref "name"))
+                          (branch (not (ref "opened"))
+                            ( (branch (and (same (ref "m") (field (ref "o2") "failFlush")) (call (field (pattern "^(manifest\\.|log-)" "") "test") (ref "name")))
+                                ((set (ref "flushes") (add (ref "flushes") 1))) ())
+                              (branch (same (ref "m") (field (ref "o2") "failWrite")) ((branch (call (field (pattern "^(manifest\\.|log-)" "") "test") (ref "name")) ((set (ref "opened") (true))) ())) ()))
+                            ()))))
+                    (attempt ((await (call (ref "session") (ref "o2") (ref "cfg") (ref "told2") (choose (band (ref "k") 1) (array 7 "flush" 8) (array "ckpt" 7)))))
+                      "e" ((set (ref "why") (interpolate "the second session fails: " (field (ref "e") "code") " " (field (ref "e") "message")))) () "catch")
+                    (branch (same (ref "why") "") ((set (ref "why") (field (ref "told2") "why"))) ())
+                    (set (ref "most") (call (field (ref "Math") "max") (ref "most") (ref "flushes")))
+                    (set (ref "least") (call (field (ref "Math") "min") (ref "least") (ref "flushes")))
+                    (each "b" (ref "snaps2")
+                      ( (branch (same (ref "why") "")
+                          ((set (ref "why") (await (call (ref "afterPower") (field (ref "b") "root") (ref "cfg") (field (ref "b") "told")))))
+                          ()))))
+                  ())
+                (branch (same (ref "why") "") () ((set (ref "why") (interpolate "crash " (ref "k") ": " (ref "why")))))))
+            (return (object (entry "kills" (ref "kills")) (entry "cuts" (sub (field (ref "seeds") "cuts") (ref "cuts"))) (entry "most" (ref "most")) (entry "least" (ref "least")) (entry "why" (ref "why")))))))
+      (bind "key" (callback ("n") ((return (call (field (new (ref "Uint8Array") 32) "fill") (ref "n"))))))))
+
+)

@@ -1,0 +1,75 @@
+;;; Built object, contract and visibility checks.
+
+(module native_core_kit_objects
+  (import native_build_kit :as nb)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (import native_core_kit_base)
+  (import native_core_kit_rules)
+  (import native_core_kit_text_b)
+  (export builds check-builds)
+
+  ;; The builds of tgts with one engine profile, with or without the seal library, before those of rest.
+  (def builds ((e Env) (tgts (list str)) (profile str) (seal bool) (rest (list Build))) -> (list Build) (!fs !fs-ro !exec)
+    (if (null tgts)
+      rest
+      (let* ((what (cat (car tgts) " " profile (if seal " sealed" ""))) (out (sh/path-join (env-wd e) (cat (car tgts) "-" profile))) (_d (sh/mkdir-p out))
+             (k (nb/kit-for (env-root e) (env-native e) out (car tgts) profile seal)) (more (builds e (cdr tgts) profile seal rest)))
+        (if (null k) (error (cat "no kit for " what)) (cons (make-build what k (if (env-has-core e) (nb/core-steps k) nil) (nb/engine-steps k)) more)))))
+
+  ;; Checks each build; the number of failures.
+  (def check-builds ((e Env) (bs (list Build))) -> i64 (!io !fs-ro !try)
+    (if (null bs)
+      0
+      (let* ((b (car bs)) (k (build-kit b)) (what (cat (build-what b) " objects")) (core (objects k (step-names (build-core b))))
+             (engine (objects k (step-names (build-engine b)))) (unread (append (cdr core) (cdr engine)))
+             ;; Without all objects, the other checks would only repeat the fault.
+             (bad (if (null unread)
+                    (fx+ (check-objects e (nb/kit-target k) what (car core) (car engine)) (check-renamed e k what (append (car core) (car engine))))
+                    (clean unread (cat what ": readable")))))
+        (fx+ bad (check-builds e (cdr bs))))))
+
+  ;; objs with o in place of the object of the same name.
+  (def- with-object ((objs (list nb/Obj)) (o nb/Obj)) -> (list nb/Obj)
+    (if (null objs) nil (cons (if (equal (nb/obj-name (car objs)) (nb/obj-name o)) o (car objs)) (with-object (cdr objs) o))))
+
+  ;; A planted fault: the codec among objs with another name for one function that adm_types.h declares.
+  (def- check-renamed ((e Env) (k nb/Kit) (what str) (objs (list nb/Obj))) -> i64 (!io !fs-ro !try)
+    (let* ((tgt (nb/kit-target k)) (nm "adm_intent_failed_filename") (bytes (or (sh/read-file-or (nb/object-path k "adm_codec_s") "") "")))
+      (match (nb/read-object "adm_codec_s" tgt (s/replace-all bytes nm "adm_intent_failed_filenamX"))
+        ((r/Err x) (verdict nil x))
+        ((r/Ok o) (verdict (equal (nb/provider-errors (names-in e tgt (env-types-h e)) (env-has-core e) (with-object objs o))
+                                  (list (cat nm ": defined by nothing, expected adm_codec_s")))
+                           (cat what ": a codec without " nm " is refused"))))))
+
+  ;; Verdict on the gaps that apple-gaps found, with what a check of C text can say about the constructor.
+  (def- check-gaps ((gaps (list str)) (what str)) -> i64 !io
+    (clean gaps (cat what (if (null gaps) "; a constructor with the call was found; that it runs is not verified here" ""))))
+
+  ;; Checks the objects cos of the core, which may be missing, and eos of the engine, whose first one is the engine itself.
+  (def- check-objects ((e Env) (tgt str) (what str) (cos (list nb/Obj)) (eos (list nb/Obj))) -> i64 !io
+    (let* ((apple (nb/apple-p tgt)) (objs (append cos eos)) (hooks (names-in e tgt (env-hooks-h e))) (gaps (if apple (nb/apple-gaps tgt hooks objs (env-c-texts e) (env-shared e)) nil))
+           (c-core (env-c-core e))
+           ;; What C provides: the adapter and the hooks, which are in adm_store_posix.c unless an object has them.
+           (c (nb/by-contract "the C sources" tgt (append (missing hooks (nb/functions objs) nil) (names-in e tgt (env-store-h e)))))
+           (all (append objs (list c))) (names (len (map-keys (nb/defined all)))))
+      (if (not (or (null c-core) (null gaps)))
+        (print (cat "[INFO] " what ": only adm_core.c has these, so it can't go yet: " (string-join gaps ", ")))
+        nil)
+      (fx+ (clean (nb/duplicates all) (cat what ": " (str names) " names, no two definitions clash"))
+        (fx+ (cond ((not apple) 0)
+                   ((null c-core) (check-gaps gaps (cat what ": the Apple hooks have a home without adm_core.c")))
+                   (t (check-gaps (nb/apple-gaps tgt hooks objs (cons c-core (env-c-texts e)) (env-shared e)) (cat what ": the Apple hooks have a home"))))
+         (fx+ (clean (nb/provider-errors (names-in e tgt (env-types-h e)) (not (null cos)) all) (cat what ": the functions of adm_types.h have their one provider"))
+          (if (null cos)
+            (verdict (has (nb/functions eos) "alien_lib_init") (cat what ": the engine has its runtime"))
+            (fx+ (clean (nb/unresolved all) (cat what ": no other name of this project is missing" (if (null gaps) "" " apart from those of adm_core.c")))
+              (fx+ (clean (nb/contract-errors (nb/host-contract (names-in e tgt (env-core-h e)) (names-in e tgt (env-types-h e)) (car eos) (cons c (cdr eos))) (car cos))
+                          (cat what ": the core defines exactly its " (str (len (nb/obj-defs (car cos)))) " functions"))
+                   (clean (hidden-errors tgt cos nil) (cat what ": visibility of the core"))))))))))
+
+  (def- hidden-errors ((tgt str) (cos (list nb/Obj)) (acc (list str))) -> (list str)
+    (if (null cos) acc (hidden-errors tgt (cdr cos) (append (nb/visibility-errors tgt (car cos)) acc))))
+
+)

@@ -1,0 +1,62 @@
+;;; Vector export capacity and failure checks.
+
+(module native_aux_vec_export
+  (import aux_vec :as vc)
+  (import native_aux_fixtures :as fx)
+  (import native_aux_checks)
+  (import native_aux_vec_helper)
+  (export g-vec-export)
+
+  ;; Export capacity hints, the single resize, and every classified failure.
+  (def g-vec-export () -> bool
+    (let* ((s (vc/vec-state-new))
+           (classified (lambda ((rc i64) (last-error bool)) -> i64
+                         (vc/vecresult-status
+                           (export (export-engine (lambda ((_c i64)) -> vc/VecEngineReply
+                                                    (answer rc last-error))) s))))
+           (ok-call (export (fx/vec-host) s))
+           (retry (lambda ((need i64)) -> vc/VecResult
+                    (export (export-engine (lambda ((cap i64)) -> vc/VecEngineReply
+                                             (if (fx= cap 4194304)
+                                               (vc/make-vecenginereply 0 t need nil "")
+                                               (answer 84 nil))))
+                            s)))
+           (resize (retry -5000064))
+           (shrink (retry -1064))
+           (row (vc/make-vecmapped 1 "vec-import-0-3" "imp-0-3.admh" 3 1000 77))
+           (hinted (export (export-engine (lambda ((cap i64)) -> vc/VecEngineReply
+                                            (answer (if (fx= cap 1000) 84 83) nil)))
+                           (vc/vecstate-with-mapped s (list row))))
+           (commit-fail (export (vc/vechost-with-export-commit
+                                  (fx/vec-host) (lambda ((_a i64) (_b str) (_c str)) -> i64 -16))
+                                s))
+           (dest-fail (export (vc/vechost-with-export-preflight
+                                (fx/vec-host)
+                                (lambda ((_s vc/VecState) (_p str)) -> vc/VecStage
+                                  (vc/make-vecstage -1 -1 0 "")))
+                              s)))
+      (checks
+        (:vec (ok-call :status 0 :reserved 0) (resize :status 0 :reserved 0) (shrink :status 0)
+              (hinted :status 0))
+        ;; A repeated short buffer is IO, and an impossible need is capacity.
+        (classified (-5000064 nil -16) (-70000000 nil -11) (83 nil -2) (-15 nil -12) (-14 nil -6)
+                    (-8 nil -20) (-10 nil -3)
+                    (84 t -13))
+        (:vec ((export (vc/vechost-with-alloc-ok (fx/vec-host) (lambda ((_n i64)) -> bool nil)) s)
+               :status -11)
+              (commit-fail :status -16 :reserved 0) (dest-fail :status -1))
+        (vc/vecresult-status
+          ((export (fx/vec-host) (vc/vecstate-with-sealed s t)) -1)
+          ((vc/db-vec-export-file (fx/vec-host) s 4294967296 "out.admh") -1)
+          ((vc/db-vec-export-file (fx/vec-host) s 3 "") -1)
+          ;; A deferred handle exports without materializing, so the hook may refuse loudly.
+          ((export (vc/vechost-with-materialize
+                     (fx/vec-host)
+                     (lambda ((_s vc/VecState)) -> (pair vc/VecState i64)
+                       (error "must not materialize")))
+                   (vc/vecstate-with-open-deferred s t))
+           0)
+          ;; Admission refuses before the engine when the budget cannot hold the buffer.
+          ((export (fx/vec-host) (vc/vecstate-with-shell-budget s 1000)) -11)))))
+
+)

@@ -19,507 +19,23 @@
 ;;; The sources of the core are those in ext/db_mobile/core/native/, or in the folder that ADM_NATIVE_CORE_DIR names. While
 ;;; the tree has no such folder, the checks that need the core are skipped. A folder without the core is an error.
 
-(import elf :as elf)
-(import macho :as macho)
-(import native_build_c :as c)
+
 (import native_build_kit :as nb)
 (import result :as r)
 (import sh :as sh)
 (import str :as s)
-
-(def- verdict ((ok bool) (what str)) -> i64 !io
-  (if ok (print (cat "[PASS] " what)) (print-err (cat "[FAIL] " what))) (if ok 0 1))
-
-;; Reports a check that did not run; 1, the number of them.
-(def- skipped ((what str)) -> i64 !io (progn (print (cat "[SKIP] native_core_kit: " what)) 1))
-
-;; Verdict on a list of problems, which must be empty.
-(def- clean ((bad (list str)) (what str)) -> i64 !io
-  (verdict (null bad) (if (null bad) what (cat what ": " (string-join bad "; ")))))
-
-;; ---- Builds. ----
-
-;; The objects of one target: its name in the output, its kit, and the steps of the core (none without its sources) and the engine.
-(struct Build (what str) (kit nb/Kit) (core (list nb/Step)) (engine (list nb/Step)))
-
-;; Jobs for sh/run-parallel that compile steps.
-(def- specs ((root str) (what str) (steps (list nb/Step)) (rest (list any))) -> (list any)
-  (if (null steps)
-    rest
-    (cons (vec (cat what " " (nb/step-name (car steps))) (nb/step-argv (car steps)) nil root 280) (specs root what (cdr steps) rest))))
-(def- all-specs ((root str) (bs (list Build))) -> (list any)
-  (if (null bs) nil (specs root (build-what (car bs)) (append (build-core (car bs)) (build-engine (car bs))) (all-specs root (cdr bs)))))
-
-;; Prints each failed job; their number.
-(def- failures ((rs (list any)) (n i64)) -> i64 !io
-  (cond ((null rs) n)
-        ((fx= (at (car rs) 1) 0) (failures (cdr rs) n))
-        (t (print-err (cat "[FAIL] compile " (at (car rs) 0) ": " (s/rstrip-nl (cat (at (car rs) 2) (at (car rs) 3)))))
-           (failures (cdr rs) (fx+ n 1)))))
-
-;; The objects of k with the given names, and what is wrong with those that can't be read or belong to another target.
-(def- objects ((k nb/Kit) (names (list str))) -> (pair (list nb/Obj) (list str)) (!fs-ro !try)
-  (if (null names)
-    (cons nil nil)
-    (let ((more (objects k (cdr names))))
-      (match (nb/read-object (car names) (nb/kit-target k) (or (sh/read-file-or (nb/object-path k (car names)) "") ""))
-        ((r/Ok o) (cons (cons o (car more)) (cdr more)))
-        ((r/Err e) (cons (car more) (cons e (cdr more))))))))
-(def- step-names ((steps (list nb/Step))) -> (list str) (if (null steps) nil (cons (nb/step-name (car steps)) (step-names (cdr steps)))))
-
-;; ---- 1. Rules of the commands, and planted faults. ----
-
-;; True iff argv holds flag.
-(def- flag-p ((argv (list str)) (flag str)) -> bool (not (null (member flag argv))))
-
-;; The command that compiles the core for tgt.
-(def- core-argv ((tgt str) (seal bool)) -> (list str)
-  (let ((k (nb/kit-for "/r" nil "/o" tgt "core" seal))) (if (null k) nil (nb/step-argv (car (nb/core-steps k))))))
-
-;; What is wrong with the commands of the targets tgts.
-(def- rule-errors ((tgts (list str)) (acc (list str))) -> (list str)
-  (if (null tgts)
-    acc
-    (let* ((tgt (car tgts)) (a (core-argv tgt nil)) (k (nb/kit-for "/r" nil "/o" tgt "full" t))
-           (link (if (null k) nil (nb/link-argv k "tool" "/o/map" (list "store.o") "/o/out")))
-           (ok (and (flag-p a "adm_host_") (flag-p a "/r/ext/db_mobile/core/native/adm_native_core.aln")
-                    (flag-p (core-argv tgt t) "/r/ext/db_mobile/core/native/adm_native_core_seal.aln")
-                    (eq (flag-p a "--lib-tc=r15") (equal tgt "x86-64-linux")) (eq (flag-p a "--hidden") (nb/android-p tgt))
-                    (eq (flag-p a "--minos") (nb/apple-p tgt)) (eq (flag-p a "--android-api") (nb/android-p tgt))
-                    ;; Only the full profile has vector code of its own.
-                    (not (flag-p link "/o/adm_native_vec_stub.o")) (flag-p link "/o/adm_seal.o") (flag-p link "store.o")
-                    (eq (flag-p link "-static") (nb/apple-p tgt)) (eq (null (nb/export-map tgt)) (not (nb/android-p tgt)))
-                    (eq (null (nb/unload-calls tgt)) (or (nb/apple-p tgt) (nb/android-p tgt))))))
-      (rule-errors (cdr tgts) (if ok acc (cons tgt acc))))))
-
-;; Compiles leaf source text for tgt; the bytes of the object, or why there is none.
-(def- leaf-bytes ((root str) (wd str) (tgt str) (name str) (flags (list str)) (text str)) -> (r/Result str str) (!fs !fs-ro !exec)
-  (let ((src (sh/path-join wd (cat name ".aln"))) (obj (sh/path-join wd (cat name "-" tgt ".o"))))
-    (write-file src text)
-    (let ((c (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--target" tgt "-O2" "--file" src "--out-obj" obj) flags) "")))
-      (if (fx= (at c 0) 0) (r/Ok (read-file obj)) (r/Err (cat (at c 1) (at c 2)))))))
-
-;; Two objects for tgt: adm_core defines adm_fx_one and adm_fx_two, and fx_b defines a hidden adm_fx_two and needs
-;; adm_fx_gone, which neither has.
-(def- fixtures ((root str) (wd str) (tgt str)) -> (r/Result (pair str str) str) (!fs !fs-ro !exec)
-  (match (leaf-bytes root wd tgt "adm_core" nil "(def adm_fx_one ((x i64)) -> i64 (return x))\n(def adm_fx_two ((x i64)) -> i64 (return (+ x 1)))\n")
-    ((r/Err e) (r/Err e))
-    ((r/Ok a)
-     (match (leaf-bytes root wd tgt "fx_b" (list "--hidden" "--allow-extern-leaf" "adm_fx_gone:1")
-                        "(extern-leaf adm_fx_gone ((x i64)) -> i64)\n(def adm_fx_two ((x i64)) -> i64 (return (call-leaf adm_fx_gone x)))\n")
-       ((r/Err e) (r/Err e))
-       ((r/Ok b) (r/Ok (cons a b)))))))
-
-;; The bytes bs as a string.
-(def- raw ((bs (list i64))) -> str
-  (if (null bs) "" (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (car bs))) (raw (cdr bs)))))
-;; b with the bytes bs at offset o.
-(def- poke ((b str) (o i64) (bs (list i64))) -> str (cat (sub b 0 o) (raw bs) (sub b (fx+ o (len bs)) (len b))))
-;; The n bytes of number v, the highest first iff be is set.
-(def- num ((v i64) (n i64) (be bool)) -> (list i64)
-  (cond ((fx= n 0) nil) (be (append (num (fxshr v 8) (fx- n 1) be) (list (fxand v 255)))) (t (cons (fxand v 255) (num (fxshr v 8) (fx- n 1) be)))))
-
-;; Offset of the symbol table entry for linker name nm in object b, or -1.
-(def- elf-entry ((b str) (nm str)) -> i64
-  (match (elf/elf-parse b) ((r/Err _) -1) ((r/Ok f) (elf-entry-from (elf/elffile-symtab f) nm (symtab-offset (elf/elffile-shdrs f) 0) 0))))
-(def- symtab-offset ((shs (vec elf/ElfShdr)) (i i64)) -> i64
-  (cond ((fx>= i (len shs)) -1) ((fx= (elf/elfshdr-type (at shs i)) 2) (elf/elfshdr-offset (at shs i))) (t (symtab-offset shs (fx+ i 1)))))
-(def- elf-entry-from ((ys (vec elf/ElfSym)) (nm str) (base i64) (i i64)) -> i64
-  (cond ((fx>= i (len ys)) -1) ((equal (elf/elfsym-name (at ys i)) nm) (fx+ base (fx* i 24))) (t (elf-entry-from ys nm base (fx+ i 1)))))
-(def- macho-entry ((b str) (nm str)) -> i64
-  (match (macho/macho-parse b) ((r/Err _) -1) ((r/Ok f) (macho-entry-from (macho/machofile-syms f) nm (nlist-offset b (macho/machofile-load-cmds f) 0) 0))))
-(def- nlist-offset ((b str) (cs (vec macho/MachoLoadCmd)) (i i64)) -> i64
-  (cond ((fx>= i (len cs)) -1)
-        ((fx= (macho/macholoadcmd-cmd (at cs i)) 2) (bytes-u32-at b (fx+ (macho/macholoadcmd-offset (at cs i)) 8)))
-        (t (nlist-offset b cs (fx+ i 1)))))
-(def- macho-entry-from ((ys (vec macho/MachoSym)) (nm str) (base i64) (i i64)) -> i64
-  (cond ((fx>= i (len ys)) -1) ((equal (macho/machosym-name (at ys i)) nm) (fx+ base (fx* i 16))) (t (macho-entry-from ys nm base (fx+ i 1)))))
-
-;; A planted fault: bytes to put at an offset of the entry of adm_fx_two in adm_core, what contract-errors then says when it
-;; must be a function, and whether adm_fx_two still clashes with the one of fx_b.
-(struct Fault (what str) (at i64) (bytes (list i64)) (errors (list str)) (clash bool))
-
-;; The faults of fs that the checks judge wrongly. entry is the offset of the entry in a, and ob the object fx_b.
-(def- missed ((tgt str) (a str) (entry i64) (ob nb/Obj) (fs (list Fault)) (acc (list str))) -> (list str)
-  (if (null fs)
-    acc
-    (let* ((f (car fs)) (nm (cat (if (nb/apple-p tgt) "_" "") "adm_fx_two"))
-           (ok (match (nb/read-object "adm_core" tgt (poke a (fx+ entry (fault-at f)) (fault-bytes f)))
-                 ((r/Err _) nil)
-                 ((r/Ok o) (and (equal (nb/contract-errors (list "adm_fx_one" "adm_fx_two") o) (fault-errors f))
-                                ;; Whatever its kind, the symbol is still defined.
-                                (or (has (nb/defined (list o)) nm) (has (nb/defined (list o)) "adm_fx_two"))
-                                (equal (nb/duplicates (list o ob)) (if (fault-clash f) (list (cat nm ": in adm_core and fx_b")) nil)))))))
-      (missed tgt a entry ob (cdr fs) (if ok acc (cons (fault-what f) acc))))))
-
-;; The checks on the fixtures as they are and with faults. weak and bare are fx_b with a weak reference to adm_fx_gone and,
-;; on Apple, with one by a name without "_".
-(def- check-fixtures ((tgt str) (other str) (a str) (b str) (entry i64) (weak str) (bare str) (fs (list Fault))) -> i64 !io
-  (let* ((gone (nb/by-contract "c" tgt (list "adm_fx_gone"))) (u (if (nb/apple-p tgt) "_" "")) (need (cat u "adm_fx_gone: needed by fx_b"))
-         (asks (lambda ((x str) (more (list nb/Obj)) (said str)) -> bool
-                 (match (nb/read-object "fx_b" tgt x) ((r/Err _) nil) ((r/Ok o) (not (null (member said (nb/unresolved (cons o more))))))))))
-    (match (nb/read-object "adm_core" tgt a)
-      ((r/Err e) (verdict nil e))
-      ((r/Ok oa)
-       (match (nb/read-object "fx_b" tgt b)
-         ((r/Err e) (verdict nil e))
-         ((r/Ok ob)
-          (fx+ (verdict (and (equal (nb/contract-errors (list "adm_fx_one" "adm_fx_zero") oa) (list "missing adm_fx_zero" "extra adm_fx_two"))
-                             (null (nb/duplicates (list oa))) (null (nb/visibility-errors tgt ob)) (eq (null (nb/visibility-errors tgt oa)) (not (nb/android-p tgt)))
-                             (funcall asks b nil need) (not (funcall asks b (list gone) need)) (not (funcall asks weak nil need))
-                             (or (equal bare "") (funcall asks bare (list gone) "adm_fx_gone: needed by fx_b"))
-                             (match (nb/read-object "x" other b) ((r/Ok _) nil) ((r/Err _) t))
-                             (match (nb/read-object "x" tgt (sub b 0 (fx- (len b) 1))) ((r/Ok _) nil) ((r/Err _) t)))
-                        (cat tgt ": the checks see a missing, an extra and a visible symbol, a cut file and one of another target"))
-               (clean (missed tgt a entry ob (cons (make-fault "no fault" 0 nil nil t) fs) nil)
-                      (cat tgt ": " (str (len fs)) " wrong kinds of symbol are no function, and only strong ones clash")))))))))
-
-;; Faults in ELF objects. An entry has st_info (binding and type) at 4 and st_shndx at 6.
-(def- check-elf ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((tgt "aarch64-linux-android") (gone (list "missing adm_fx_two")))
-    (match (fixtures root wd tgt)
-      ((r/Err e) (verdict nil (cat "planted faults " tgt ": " e)))
-      ((r/Ok p)
-       (check-fixtures tgt "x86-64-linux" (car p) (cdr p) (elf-entry (car p) "adm_fx_two") (poke (cdr p) (fx+ (elf-entry (cdr p) "adm_fx_gone") 4) (list 32)) ""
-         (list (make-fault "STT_OBJECT" 4 (list 17) gone t) (make-fault "STT_NOTYPE" 4 (list 16) gone t) (make-fault "STB_WEAK" 4 (list 34) gone nil)
-               (make-fault "SHN_ABS" 6 (list 241 255) gone t) (make-fault "SHN_COMMON" 4 (list 17 0 242 255) gone nil)))))))
-
-;; Faults in Mach-O objects. An entry has n_strx at 0, n_type at 4, n_sect at 5, n_desc at 6 and n_value at 8.
-(def- check-macho ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((tgt "aarch64-apple-ios") (gone (list "missing adm_fx_two")))
-    (match (fixtures root wd tgt)
-      ((r/Err e) (verdict nil (cat "planted faults " tgt ": " e)))
-      ((r/Ok p)
-       (let* ((a (car p)) (b (cdr p)) (ea (macho-entry a "_adm_fx_two")) (eb (macho-entry b "_adm_fx_gone")))
-         (if (or (fx< ea 0) (fx< eb 0))
-           (verdict nil (cat tgt ": the fixtures lack a symbol"))
-           (check-fixtures tgt "aarch64-apple-ios-sim" a b ea (poke b (fx+ eb 6) (list 64)) (poke b eb (num (fx+ (bytes-u32-at b eb) 1) 4 nil))
-             (list (make-fault "N_ABS" 4 (list 3 0) gone t) (make-fault "a data section" 5 (list 2) gone t) (make-fault "N_WEAK_DEF" 6 (list 128) gone nil)
-                   (make-fault "a common symbol" 4 (list 1 0 0 0 8) gone nil)
-                   (make-fault "no leading underscore" 0 (num (fx+ (bytes-u32-at a ea) 1) 4 nil)
-                               (list "missing adm_fx_two" "extra adm_fx_two, which is no C name") nil)))))))))
-
-;; An ELF file for ARM64 with nothing but its header, and a Mach-O file for iOS with nothing but its platform.
-(def- bare-elf ((class i64) (be bool)) -> str
-  (let ((w (if (fx= class 2) 8 4)))
-    (raw (append (list 127 69 76 70 class (if be 2 1) 1 0 0 0 0 0 0 0 0 0)
-           (append (num 1 2 be) (append (num 183 2 be) (append (num 1 4 be) (append (num 0 (fx* w 3) be) (append (num 0 4 be)
-             (append (num (if (fx= class 2) 64 52) 2 be) (num 0 10 be)))))))))))
-(def- bare-macho ((be bool)) -> str
-  (raw (append (num 4277009103 4 be) (append (num 16777228 4 be) (append (num 0 4 be) (append (num 1 4 be) (append (num 1 4 be)
-         (append (num 24 4 be) (append (num 0 8 be) (append (num 50 4 be) (append (num 24 4 be) (append (num 2 4 be) (num 0 12 be)))))))))))))
-
-;; Only 64-bit little-endian objects are for the six targets. The readers accept the others.
-(def- check-headers () -> i64 !io
-  (let ((elf-ok (lambda ((b str)) -> bool (match (nb/read-object "x" "aarch64-linux" b) ((r/Ok _) t) ((r/Err _) nil))))
-        (macho-ok (lambda ((b str)) -> bool (match (nb/read-object "x" "aarch64-apple-ios" b) ((r/Ok _) t) ((r/Err _) nil))))
-        (elf-reads (lambda ((b str)) -> bool (match (elf/elf-parse b) ((r/Ok _) t) ((r/Err _) nil)))))
-    (verdict (and (funcall elf-ok (bare-elf 2 nil)) (funcall macho-ok (bare-macho nil)) (funcall elf-reads (bare-elf 1 nil)) (funcall elf-reads (bare-elf 2 t))
-                  (match (macho/macho-parse (bare-macho t)) ((r/Ok _) t) ((r/Err _) nil))
-                  (not (funcall elf-ok (bare-elf 1 nil))) (not (funcall elf-ok (bare-elf 2 t))) (not (funcall macho-ok (bare-macho t))))
-             "a 32-bit ELF object and big-endian ELF and Mach-O ones are refused")))
-
-;; What declared finds in txt for an Apple target, as one text. shared holds macro names of other texts.
-(def- found ((txt str)) -> str (match (nb/declared "aarch64-apple-ios" txt (map)) ((r/Ok ns) (string-join ns " ")) ((r/Err e) (cat "error: " e))))
-;; What declared finds in txt with shared, or why not.
-(def- found-with ((txt str) (shared c/Names)) -> str (match (nb/declared "aarch64-apple-ios" txt shared) ((r/Ok ns) (string-join ns " ")) ((r/Err e) (cat "error: " e))))
-
-;; The C texts of cs (text, then what found must say) that are read wrongly.
-(def- misread ((cs (list str)) (acc (list str))) -> (list str)
-  (if (or (null cs) (null (cdr cs))) acc (misread (cddr cs) (if (equal (found (car cs)) (cadr cs)) acc (cons (cat (car cs) " gives " (found (car cs))) acc)))))
-
-;; What apple-gaps says for the hook adm_h when the C source is txt, as one text. All Apple targets must agree.
-(def- gaps ((txt str)) -> str (gaps-on (apple-only (nb/targets)) txt))
-(def- gaps-on ((tgts (list str)) (txt str)) -> str
-  (let ((said (string-join (nb/apple-gaps (car tgts) (list "adm_h") nil (list txt) (map)) "+")))
-    (if (or (null (cdr tgts)) (equal said (gaps-on (cdr tgts) txt))) said "different things on the Apple targets")))
-(def- apple-only ((tgts (list str))) -> (list str)
-  (cond ((null tgts) nil) ((nb/apple-p (car tgts)) (cons (car tgts) (apple-only (cdr tgts)))) (t (apple-only (cdr tgts)))))
-;; The C texts of txts that apple-gaps does not judge as said.
-(def- misjudged ((txts (list str)) (said str) (acc (list str))) -> (list str)
-  (if (null txts) acc (misjudged (cdr txts) said (if (equal (gaps (car txts)) said) acc (cons (cat (car txts) " gives " (gaps (car txts))) acc)))))
-
-;; The reader of the C headers on fixed texts.
-(def- check-text () -> i64 !io
-  (let ((tail "\nint adm_z(void);\n") (literal "error: a literal does not end on its line")
-        (macro "error: ADM_DECLARE_PUBLIC(...) has no type before it, and macros are not expanded")
-        (proto "#define ADM_PUBLIC_PROTO(name) name(void)\n") (called "error: ADM_PUBLIC_PROTO(...) calls a macro, and macros are not expanded"))
-    (clean (misread (list "/* adm_no(x) */ typedef int (*AdmFn)(int adm_arg);\nint adm_b(int (*cb)(void));\nvoid *adm_a (void);\nint32_t adm_a2(void);" "adm_a adm_a2 adm_b"
-                               "int adm_new_public (void);" "adm_new_public" "int adm_new_public\n  (void);" "adm_new_public" "int adm_fooV2(void);" "adm_fooV2"
-                               (cat "// (" tail) "adm_z" (cat "// it's \" /* open" tail) "adm_z" (cat "// a \\\n (" tail) "adm_z" (cat "/* ( ' \" */" tail) "adm_z"
-                               (cat "_Static_assert(1, \"(\");" tail) "adm_z" (cat "_Static_assert('(' != '\\'', \"\\\"(\");" tail) "adm_z"
-                               (cat "#define F(x) ((x)\n#define G \\\n (" tail) "adm_z" (cat "static inline int adm_in(int x) { return adm_z2(x); }" tail) "adm_z"
-                               (cat "struct S { int (*adm_f)(void); int a; };" tail) "adm_z" (cat "typedef int adm_fn(void);" tail) "adm_z"
-                               "int (*adm_get(void))(int); int (adm_paren)(void); adm_t (*cb)(void); int adm_p(void), adm_q(void);" "adm_get adm_p adm_paren adm_q"
-                               "__attribute__((noinline)) int adm_x(void) __attribute__((cold));" "adm_x"
-                               "#ifdef __cplusplus\nextern \"C\" {\n#endif\nint adm_x(void);\n#ifdef __cplusplus\n}\n#endif" "adm_x"
-                               "#ifdef __linux__\nint adm_l(void);\n#elif defined(__APPLE__) && TARGET_OS_IPHONE\nint adm_i(void);\n#else\nint adm_o(void);\n#endif" "adm_i"
-                               "#if FOO > 2\nint adm_u(void);\n#endif\n#if 0\nint adm_n(void);\n#endif" "adm_u"
-                               ;; Text that doesn't balance hides nothing in silence.
-                               "int adm_x(void;\nint adm_y(void);" "error: a bracket is never closed" "int a); int adm_y(void);" "error: a ) closes nothing"
-                               "int adm_x(void)" "error: the declaration of adm_x has no end" "/* int adm_x(void);" "error: a comment has no end"
-                               (cat "const char *s = \"foo;" tail) literal (cat "int c = 'a;" tail) literal "\"foo" literal "\"foo\\" literal
-                               (cat "const char *s = \"foo\\\\\n\n\";" tail) literal (cat "const char *s = \"a\\\n b\\\\\";" tail) "adm_z"
-                               ;; A macro may declare a function, so its call is no declaration that can be left out.
-                               (cat "#define ADM_DECLARE_PUBLIC(name) int name(void)\nADM_DECLARE_PUBLIC(adm_missing_macro);" tail)
-                               "error: ADM_DECLARE_PUBLIC(...) calls a macro, and macros are not expanded"
-                               ;; A type before the call of a macro of the text doesn't make it a function.
-                               (cat proto "extern int ADM_PUBLIC_PROTO(adm_missing_public);" tail) called
-                               (cat "extern int ADM_PUBLIC_PROTO(adm_missing_public);" tail proto) called
-                               (cat "#if FOO > 2\n # /* */ define\tADM_PUBLIC_\\\nPROTO(name) name(void)\n#endif\nint ADM_PUBLIC_PROTO (adm_x);" tail) called
-                               (cat proto "int *ADM_PUBLIC_PROTO(adm_x);" tail) called (cat proto "int (ADM_PUBLIC_PROTO(adm_x));" tail) called
-                               (cat proto "int adm_y(void), ADM_PUBLIC_PROTO(adm_x);" tail) called (cat proto "int adm_y(void) ADM_PUBLIC_PROTO(x);" tail) called
-                               (cat proto "static inline int adm_in(void) { return 1; }\nint ADM_PUBLIC_PROTO(adm_x) { return 1; }" tail) called
-                               (cat proto "_Static_assert(1, \"\");\nint ADM_PUBLIC_PROTO(adm_x);" tail) called
-                               ;; None of these calls the macro where a declaration stands.
-                               (cat proto "_Static_assert((ADM_PUBLIC_PROTO(1)), \"\");\nstatic inline int adm_in(void) { { return ADM_PUBLIC_PROTO(1); } }" tail) "adm_z"
-                               (cat proto "int (ADM_PUBLIC_PROTO)(void); int ADM_PUBLIC_PROTO;" tail) "adm_z"
-                               (cat "#define adm_y (1)\n#ifdef __linux__\n#define adm_x(a) a\n#endif\nint adm_x(int); int adm_y(void);" tail) "adm_x adm_y adm_z"
-                               (cat "int adm_y(void);\nADM_DECLARE_PUBLIC(adm_x)" tail) macro (cat "extern ADM_DECLARE_PUBLIC(adm_x);" tail) macro
-                               (cat "static inline int adm_in(void) { return 1; }\n__attribute__((cold)) ADM_DECLARE_PUBLIC(adm_x) { return 1; }" tail) macro
-                               "typeof(int) adm_a(void); extern adm_t adm_b(void); struct S adm_c(void); adm_t (*adm_d(void))(int); const adm_t *adm_e(void);"
-                               "adm_a adm_b adm_c adm_d adm_e"
-                               "#if 1\nint adm_x(void);" "error: an #if has no #endif" "#endif" "error: an #endif has no #if") nil)
-           "the reader of the C headers")))
-
-;; The search for the Apple hooks on fixed texts.
-(def- check-hooks () -> i64 !io
-  (let* ((call "the call of adm_codec_s_cpu in a constructor") (both (cat "adm_h+" call)) (hook "int adm_h(void)\n{\n  return 1;\n}\n")
-         (body "{ if (1) { g(); } (void)adm_codec_s_cpu(1); }\n") (ctor "__attribute__((constructor)) ") (init (cat ctor "static void f(void) " body)) (all (cat hook init)))
-    (fx+ (clean (append (misjudged (list (cat hook "__attribute__((__constructor__)) static void f(void) " body) (cat hook "static __attribute__((used, constructor(101))) void f(void) " body)
-                                         (cat hook "__attribute__((used)) " init)) "" nil)
-                        (misjudged (list (cat hook "static void f(void) " body) (cat hook "__attribute__((cold)) static void f(void) " body)
-                                         (cat hook ctor "static void e(void) { f(); }\nstatic void f(void) " body) (cat hook "static void f(void) " body ctor "static void e(void) { f(); }\n")
-                                         (cat hook ctor "static void e(void);\nstatic void f(void) " body) (cat hook ctor "static int constructor;\nstatic void f(void) " body)
-                                         (cat hook "__attribute__((section(\"constructor\"), cleanup(constructor))) static void f(void) " body)
-                                         (cat hook "static void f(int a __attribute__((constructor))) " body) (cat hook "/* " ctor "*/ static void f(void) " body)
-                                         (cat hook "#ifndef __APPLE__\n" ctor "\n#endif\nstatic void f(void) " body)
-                                         ;; The call may be one of a macro.
-                                         (cat "#if FOO\n#define adm_codec_s_cpu(x) 0\n#endif\n" all)) call nil))
-                "on every Apple target, only a call of adm_codec_s_cpu in a constructor counts")
-      (fx+ (clean (append (misjudged (list all (cat "#ifdef __APPLE__\n" all "#endif\n") (cat "#ifndef __APPLE__\nint adm_h(void) { return 0; }\n#else\n" all "#endif\n")
-                                           (cat "#if defined(__APPLE__) && defined(__aarch64__)\n" all "#endif\n")) "" nil)
-                    (append (misjudged (list "" (cat "/* " all "*/") (cat "#if 0\n" all "#endif\n") (cat "#ifndef __APPLE__\n" all "#endif\n")
-                                             (cat "#ifdef __APPLE__\n#else\n" all "#endif\n")
-                                             (cat "#if 0\n#if 1\n" all "#endif\n#endif\n") (cat "#ifdef ADM_HAS_SEAL\n" all "#endif\n") (cat "#ifndef ADM_HAS_SEAL\n" all "#endif\n")
-                                             "int adm_h(void);\nint adm_codec_s_cpu(int);\nvoid f(void) { extern int adm_codec_s_cpu(int); adm_h(); g(\"adm_codec_s_cpu(1)\"); }\n"
-                                             "static int adm_h(void) { return 1; }\n// adm_codec_s_cpu(1)\n#define X() adm_codec_s_cpu(1)\n") both nil)
-                            (misjudged (list hook "#ifdef __APPLE__\nint adm_h(void)\n__attribute__((cold)) {\n return 1; }\n#endif\n"
-                                             (cat hook "#undef __APPLE__\n#ifdef __APPLE__\n" init "#endif\n")) call nil))) "the search for the Apple hooks in C")
-           (verdict (equal (nb/apple-gaps "aarch64-apple-ios" (list "adm_h") (list (nb/by-contract "o" "aarch64-apple-ios" (list "adm_h"))) nil (map)) (list call))
-                    "an object that has the Apple hooks")))))
-
-;; One shared set, collected from all headers and handed to each read: a macro of adm_leaf_s.h is refused in
-;; adm_types.h, and a macro of adm_leaf_s.h is no call of adm_codec_s_cpu in adm_store_posix.c. Without the set both
-;; read as the function they name.
-(def- check-cross () -> i64 !io
-  (let ((called "error: ADM_PUBLIC_PROTO(...) calls a macro, and macros are not expanded")
-        (cpu "the call of adm_codec_s_cpu in a constructor"))
-    (match (nb/shared-macros (list "#define ADM_PUBLIC_PROTO(name) name(void)\n" "#define adm_codec_s_cpu(x) 0\n"))
-      ((r/Err e) (verdict nil e))
-      ((r/Ok shared)
-       (let* ((used "extern int ADM_PUBLIC_PROTO(adm_missing_public);\n")
-              (store "int adm_h(void) { return 1; }\n__attribute__((constructor)) static void f(void) { (void)adm_codec_s_cpu(1); }\n")
-              (gaps (lambda ((txt str) (sh c/Names)) -> str (string-join (nb/apple-gaps "aarch64-apple-ios" (list "adm_h") nil (list txt) sh) "+"))))
-         (verdict (and (equal (found-with used shared) called) (equal (found-with used (map)) "")
-                       (equal (funcall gaps store shared) cpu) (equal (funcall gaps store (map)) ""))
-                  "a macro of adm_leaf_s.h is refused in adm_types.h and is no call in adm_store_posix.c"))))))
-
-;; The errors on the 6 targets of a folder of small headers, then those of the C source src that uses them. The text of the
-;; private header adm_id_macro.h is own, the one of the ABI header nm is txt, and each other one declares a function.
-(def- folder-errors ((nm str) (txt str) (own str) (src str)) -> (list str)
-  (let* ((names (list "adm_id_macro.h" "adm_apple_hooks.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h"))
-         (txts (cons own (abi-texts (cdr names) nm txt))))
-    (match (nb/shared-macros txts)
-      ((r/Err e) (list e))
-      ((r/Ok shared) (append (header-errors names txts shared) (real-c-errors (nb/targets) (list src) shared nil))))))
-(def- abi-texts ((names (list str)) (nm str) (txt str)) -> (list str)
-  (if (null names) nil (cons (if (equal (car names) nm) txt "int adm_x(void);\n") (abi-texts (cdr names) nm txt))))
-;; said for each target, in the order of the errors above.
-(def- on-each ((tgts (list str)) (said str) (acc (list str))) -> (list str)
-  (if (null tgts) acc (on-each (cdr tgts) said (cons (cat (car tgts) ": " said) acc))))
-;; The ABI headers names that may lose their functions without the one error for it on each target.
-(def- unguarded ((names (list str)) (txt str) (acc (list str))) -> (list str)
-  (if (null names)
-    acc
-    (unguarded (cdr names) txt
-      (if (equal (folder-errors (car names) txt "" "") (on-each (nb/targets) (cat (car names) ": a header declares nothing") nil)) acc (cons (car names) acc)))))
-
-;; A header with nothing but a macro is fine, and its macro is still known everywhere. Each ABI header must exist and declare functions.
-(def- check-header-kinds () -> i64 !io
-  (let* ((own "#ifndef ADM_ID_MACRO_H\n#define ADM_ID_MACRO_H\n#define ADM_ID(x) (x)\n#endif\n") (used "int adm_y(int a) { return ADM_ID(a); }\n")
-         (top "extern int ADM_ID(adm_missing_public);\n") (called "ADM_ID(...) calls a macro, and macros are not expanded")
-         (store "int adm_h(void) { return 1; }\n__attribute__((constructor)) static void f(void) { (void)adm_codec_s_cpu(1); }\n")
-         (gaps (lambda ((txt str)) -> str
-                 (match (nb/shared-macros (list txt))
-                   ((r/Err e) e)
-                   ((r/Ok shared) (string-join (nb/apple-gaps "aarch64-apple-ios" (list "adm_h") nil (list store) shared) "+"))))))
-    (fx+ (clean (folder-errors "" "" own used) "a header with nothing but a macro, used in a function body of a C source, passes on all 6 targets")
-      (fx+ (verdict (and (equal (folder-errors "" "" own top) (on-each (nb/targets) called nil))
-                         ;; One error for the header alone and one for all headers together, on each target.
-                         (equal (len (folder-errors "adm_core.h" (cat "int adm_x(void);\n" top) own used)) 12)
-                         (equal (funcall gaps own) "")
-                         (equal (funcall gaps (s/replace-all own "ADM_ID(x) (x)" "adm_codec_s_cpu(x) 0")) "the call of adm_codec_s_cpu in a constructor"))
-                    "a macro of such a header is refused in a declaration at file scope and is no call of adm_codec_s_cpu")
-           (fx+ (clean (unguarded (list "adm_apple_hooks.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h")
-                                  (cat "/* int adm_x(void); */\ntypedef int adm_t;\nstatic inline int adm_in(int a) { return a; }\n" own) nil)
-                        "an ABI header whose function declarations are gone fails on all 6 targets")
-                (verdict (equal (header-errors nil nil (map))
-                                (list "adm_types.h: not found" "adm_store.h: not found" "adm_leaf_s.h: not found"
-                                      "adm_core.h: not found" "adm_apple_hooks.h: not found"))
-                         "missing ABI headers are named"))))))
-
-;; provider-errors and host-contract on fixed lists of functions.
-(def- check-providers () -> i64 !io
-  (let* ((obj (lambda ((nm str) (fs (list str))) -> nb/Obj (nb/by-contract nm "aarch64-apple-ios" fs))) (types (list "adm_crc32c" "adm_hc_map_err" "adm_test_a"))
-         (codec (funcall obj "adm_codec_s" (list "adm_crc32c"))) (core (funcall obj "adm_core" (list "adm_hc_map_err"))) (fx (funcall obj "fx" (list "adm_crc32c")))
-         (says (lambda ((has-core bool) (objs (list nb/Obj)) (said (list str))) -> bool (equal (nb/provider-errors types has-core objs) said))))
-    (verdict (and (funcall says t (list core codec) nil) (funcall says nil (list codec) nil)
-                  (funcall says t (list core) (list "adm_crc32c: defined by nothing, expected adm_codec_s"))
-                  (funcall says nil nil (list "adm_crc32c: defined by nothing, expected adm_codec_s"))
-                  (funcall says t (list codec) (list "adm_hc_map_err: defined by nothing, expected adm_core"))
-                  (funcall says nil (list codec core) (list "adm_hc_map_err: defined by adm_core, expected nothing"))
-                  (funcall says t (list core fx) (list "adm_crc32c: defined by fx, expected adm_codec_s"))
-                  (funcall says t (list core codec fx) (list "adm_crc32c: defined by adm_codec_s and fx, expected adm_codec_s"))
-                  ;; The contract of the core asks for its own functions only, even if the codec lacks one.
-                  (equal (nb/host-contract (list "adm_hook" "adm_shell_a" "adm_test_a") types (funcall obj "adm_engine" (list "alien_a")) (list (funcall obj "c" (list "adm_hook"))))
-                         (list "adm_hc_map_err" "adm_host_alien_a" "adm_host_unload" "adm_shell_a")))
-             "each function of adm_types.h must have its one provider")))
-
-;; ---- 2 to 4. The objects of one target. ----
-
-;; Texts and paths that every target needs. shared holds the macro names of header-txts, handed to each C read.
-(struct Env (root str) (wd str) (native str) (has-core bool) (core-h str) (types-h str) (store-h str) (hooks-h str)
-  (c-texts (list str)) (c-core (? str)) (shared c/Names) (header-names (list str)) (header-txts (list str)))
-
-;; The functions that header text txt declares for tgt with the shared macro names. header-errors has reported a text
-;; that can't be read.
-(def- names-in ((e Env) (tgt str) (txt str)) -> (list str) (match (nb/declared tgt txt (env-shared e)) ((r/Ok ns) ns) ((r/Err _) nil)))
-
-;; The headers that must be there and declare adm_ functions on every target. Any other header may hold only macros or types.
-(def- abi-headers () -> (list str) (list "adm_apple_hooks.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h"))
-
-;; What is wrong with the headers names, whose texts are txts, on the 6 targets. They are read together too, so that a macro
-;; of one header is known in the others, and each of them alone with the shared set.
-(def- header-errors ((names (list str)) (txts (list str)) (shared c/Names)) -> (list str)
-  (header-errors-on (nb/targets) (cons "all headers" names) (cons (string-join txts "\n") txts) shared (absent (abi-headers) names nil)))
-(def- header-errors-on ((tgts (list str)) (names (list str)) (txts (list str)) (shared c/Names) (acc (list str))) -> (list str)
-  (if (null tgts) acc (header-errors-on (cdr tgts) names txts shared (text-errors (car tgts) names txts shared acc))))
-(def- text-errors ((tgt str) (names (list str)) (txts (list str)) (shared c/Names) (acc (list str))) -> (list str)
-  (if (null txts)
-    acc
-    (text-errors tgt (cdr names) (cdr txts) shared
-      (match (nb/declared tgt (car txts) shared)
-        ((r/Err x) (cons (cat tgt ": " (car names) ": " x) acc))
-        ((r/Ok ns) (if (and (null ns) (flag-p (abi-headers) (car names))) (cons (cat tgt ": " (car names) ": a header declares nothing") acc) acc))))))
-;; An error for each name of want that is not in names.
-(def- absent ((want (list str)) (names (list str)) (acc (list str))) -> (list str)
-  (if (null want) acc (absent (cdr want) names (if (flag-p names (car want)) acc (cons (cat (car want) ": not found") acc)))))
-
-;; The builds of tgts with one engine profile, with or without the seal library, before those of rest.
-(def- builds ((e Env) (tgts (list str)) (profile str) (seal bool) (rest (list Build))) -> (list Build) (!fs !fs-ro !exec)
-  (if (null tgts)
-    rest
-    (let* ((what (cat (car tgts) " " profile (if seal " sealed" ""))) (out (sh/path-join (env-wd e) (cat (car tgts) "-" profile))) (_d (sh/mkdir-p out))
-           (k (nb/kit-for (env-root e) (env-native e) out (car tgts) profile seal)) (more (builds e (cdr tgts) profile seal rest)))
-      (if (null k) (error (cat "no kit for " what)) (cons (make-build what k (if (env-has-core e) (nb/core-steps k) nil) (nb/engine-steps k)) more)))))
-
-;; Checks each build; the number of failures.
-(def- check-builds ((e Env) (bs (list Build))) -> i64 (!io !fs-ro !try)
-  (if (null bs)
-    0
-    (let* ((b (car bs)) (k (build-kit b)) (what (cat (build-what b) " objects")) (core (objects k (step-names (build-core b))))
-           (engine (objects k (step-names (build-engine b)))) (unread (append (cdr core) (cdr engine)))
-           ;; Without all objects, the other checks would only repeat the fault.
-           (bad (if (null unread)
-                  (fx+ (check-objects e (nb/kit-target k) what (car core) (car engine)) (check-renamed e k what (append (car core) (car engine))))
-                  (clean unread (cat what ": readable")))))
-      (fx+ bad (check-builds e (cdr bs))))))
-
-;; objs with o in place of the object of the same name.
-(def- with-object ((objs (list nb/Obj)) (o nb/Obj)) -> (list nb/Obj)
-  (if (null objs) nil (cons (if (equal (nb/obj-name (car objs)) (nb/obj-name o)) o (car objs)) (with-object (cdr objs) o))))
-
-;; A planted fault: the codec among objs with another name for one function that adm_types.h declares.
-(def- check-renamed ((e Env) (k nb/Kit) (what str) (objs (list nb/Obj))) -> i64 (!io !fs-ro !try)
-  (let* ((tgt (nb/kit-target k)) (nm "adm_intent_failed_filename") (bytes (or (sh/read-file-or (nb/object-path k "adm_codec_s") "") "")))
-    (match (nb/read-object "adm_codec_s" tgt (s/replace-all bytes nm "adm_intent_failed_filenamX"))
-      ((r/Err x) (verdict nil x))
-      ((r/Ok o) (verdict (equal (nb/provider-errors (names-in e tgt (env-types-h e)) (env-has-core e) (with-object objs o))
-                                (list (cat nm ": defined by nothing, expected adm_codec_s")))
-                         (cat what ": a codec without " nm " is refused"))))))
-
-;; Verdict on the gaps that apple-gaps found, with what a check of C text can say about the constructor.
-(def- check-gaps ((gaps (list str)) (what str)) -> i64 !io
-  (clean gaps (cat what (if (null gaps) "; a constructor with the call was found; that it runs is not verified here" ""))))
-
-;; Checks the objects cos of the core, which may be missing, and eos of the engine, whose first one is the engine itself.
-(def- check-objects ((e Env) (tgt str) (what str) (cos (list nb/Obj)) (eos (list nb/Obj))) -> i64 !io
-  (let* ((apple (nb/apple-p tgt)) (objs (append cos eos)) (hooks (names-in e tgt (env-hooks-h e))) (gaps (if apple (nb/apple-gaps tgt hooks objs (env-c-texts e) (env-shared e)) nil))
-         (c-core (env-c-core e))
-         ;; What C provides: the adapter and the hooks, which are in adm_store_posix.c unless an object has them.
-         (c (nb/by-contract "the C sources" tgt (append (missing hooks (nb/functions objs) nil) (names-in e tgt (env-store-h e)))))
-         (all (append objs (list c))) (names (len (map-keys (nb/defined all)))))
-    (if (not (or (null c-core) (null gaps)))
-      (print (cat "[INFO] " what ": only adm_core.c has these, so it can't go yet: " (string-join gaps ", ")))
-      nil)
-    (fx+ (clean (nb/duplicates all) (cat what ": " (str names) " names, no two definitions clash"))
-      (fx+ (cond ((not apple) 0)
-                 ((null c-core) (check-gaps gaps (cat what ": the Apple hooks have a home without adm_core.c")))
-                 (t (check-gaps (nb/apple-gaps tgt hooks objs (cons c-core (env-c-texts e)) (env-shared e)) (cat what ": the Apple hooks have a home"))))
-       (fx+ (clean (nb/provider-errors (names-in e tgt (env-types-h e)) (not (null cos)) all) (cat what ": the functions of adm_types.h have their one provider"))
-        (if (null cos)
-          (verdict (has (nb/functions eos) "alien_lib_init") (cat what ": the engine has its runtime"))
-          (fx+ (clean (nb/unresolved all) (cat what ": no other name of this project is missing" (if (null gaps) "" " apart from those of adm_core.c")))
-            (fx+ (clean (nb/contract-errors (nb/host-contract (names-in e tgt (env-core-h e)) (names-in e tgt (env-types-h e)) (car eos) (cons c (cdr eos))) (car cos))
-                        (cat what ": the core defines exactly its " (str (len (nb/obj-defs (car cos)))) " functions"))
-                 (clean (hidden-errors tgt cos nil) (cat what ": visibility of the core"))))))))))
-
-(def- hidden-errors ((tgt str) (cos (list nb/Obj)) (acc (list str))) -> (list str)
-  (if (null cos) acc (hidden-errors tgt (cdr cos) (append (nb/visibility-errors tgt (car cos)) acc))))
-
-;; ---- 5. The storage adapter and a real link, on an x86-64 Linux host with a C compiler. ----
-
-(def- check-link ((e Env) (cc str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((tgt "x86-64-linux") (obj (sh/path-join (env-wd e) "adm_store_posix.o"))
-         (c (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-c" (sh/path-join (env-root e) "ext/db_mobile/core/adm_store_posix.c") "-o" obj) "")))
-    (if (not (fx= (at c 0) 0))
-      (verdict nil (cat "compile adm_store_posix.c: " (at c 2)))
-      (match (nb/read-object "adm_store_posix" tgt (or (sh/read-file-or obj "") ""))
-        ((r/Err x) (verdict nil x))
-        ((r/Ok o)
-         (let ((want (append (names-in e tgt (env-hooks-h e)) (names-in e tgt (env-store-h e)))))
-           (fx+ (clean (missing want (nb/functions (list o)) nil) (cat "the storage adapter defines all " (str (len want)) " functions of its headers"))
-                (if (env-has-core e) (fx+ (link-one e cc obj "core" nil) (link-one e cc obj "full" t)) 0))))))))
-
-;; Links the x86-64 library of one build with the storage adapter obj.
-(def- link-one ((e Env) (cc str) (obj str) (profile str) (seal bool)) -> i64 (!io !exec)
-  (let* ((out (sh/path-join (env-wd e) (cat "x86-64-linux-" profile))) (k (nb/kit-for (env-root e) (env-native e) out "x86-64-linux" profile seal))
-         (what (cat "x86-64-linux " profile (if seal " sealed" "") ": links with -z defs")))
-    (if (null k)
-      (verdict nil what)
-      (let ((l (sh/exec-cmd (nb/link-argv k cc "" (list obj) (sh/path-join out "libadm.so")) "")))
-        (verdict (fx= (at l 0) 0) (if (fx= (at l 0) 0) what (cat what ": " (at l 2))))))))
-
-;; Reports the targets whose library this suite does not link, all but x86-64 Linux if x86 is set; their number.
-(def- link-skips ((tgts (list str)) (x86 bool) (why str)) -> i64 !io
-  (cond ((null tgts) 0)
-        ((not (equal (car tgts) "x86-64-linux"))
-         (let ((n (skipped (cat (car tgts) " link: only the objects were checked; the linker and SDK of the target are not used here"))))
-           (fx+ n (link-skips (cdr tgts) x86 why))))
-        (x86 (link-skips (cdr tgts) x86 why))
-        (t (let ((n (skipped (cat "x86-64-linux link: " why)))) (fx+ n (link-skips (cdr tgts) x86 why))))))
-
-;; The names of want that have lacks.
-(def- missing ((want (list str)) (have (map str bool)) (acc (list str))) -> (list str)
-  (cond ((null want) acc) ((has have (car want)) (missing (cdr want) have acc)) (t (missing (cdr want) have (cons (car want) acc)))))
+(import native_core_kit_base)
+(import native_core_kit_rules)
+(import native_core_kit_faults)
+(import native_core_kit_text_a)
+(import native_core_kit_text_b)
+(import native_core_kit_objects)
+(import native_core_kit_link)
 
 ;; ---- Main. ----
-
 ;; Texts of the files names of folder dir.
 (def- texts ((dir str) (names (list str))) -> (list str) !fs-ro
   (if (null names) nil (cons (read-file (sh/path-join dir (car names))) (texts dir (cdr names)))))
-
 ;; Names of the *.h headers of folder dir, in directory order.
 (def- hdrs ((dir str)) -> (list str) (!exec)
   (header-names (s/split-lines (at (sh/exec-cmd (list "ls" "-1" dir) "") 1))))
@@ -528,10 +44,8 @@
     ((null ns) nil)
     ((s/ends-with (car ns) ".h") (cons (car ns) (header-names (cdr ns))))
     (t (header-names (cdr ns)))))
-
 ;; What came of a run: the number of failures and of checks that did not run.
 (struct Tally (bad i64) (skips i64))
-
 ;; Builds and checks everything in the empty folder wd.
 (def- run ((root str) (wd str)) -> Tally (!io !fs !fs-ro !exec !actors !try)
   (let* ((dir (sh/path-join root "ext/db_mobile/core")) (named (sh/getenv "ADM_NATIVE_CORE_DIR")) (native (or named (sh/path-join dir "native")))
@@ -551,7 +65,6 @@
              (bs (builds e (nb/targets) "core" nil (builds e (list "x86-64-linux" "aarch64-linux-android" "aarch64-apple-ios") "full" t nil)))
              (made (failures (sh/run-parallel 8 (all-specs root bs)) 0)))
            (if (fx> made 0) (make-tally (fx+ early made) 0) (check-all e bs early))))))))))
-
 ;; Checks what the compile commands wrote, after early failures.
 (def- check-all ((e Env) (bs (list Build)) (early i64)) -> Tally (!io !fs !fs-ro !exec !try)
   (let* ((cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc"))) (host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
@@ -562,18 +75,10 @@
                          (if native-cc "the sources of the core are not in the tree"
                            "no x86-64 Linux host with a C compiler, so the storage adapter was not checked either"))))
     (make-tally (fx+ bad link-bad) (fx+ s0 s1))))
-
 ;; All real C sources of the folder, read with the shared macro names on every target: none may be refused.
 (def- check-real-c ((e Env)) -> i64 !io
   (let ((txts (if (null (env-c-core e)) (env-c-texts e) (cons (or (env-c-core e) "") (env-c-texts e)))))
     (clean (real-c-errors (nb/targets) txts (env-shared e) nil) "every C source still parses on all 6 targets")))
-(def- real-c-errors ((tgts (list str)) (txts (list str)) (shared c/Names) (acc (list str))) -> (list str)
-  (if (null tgts) acc (real-c-errors (cdr tgts) txts shared (real-c-one (car tgts) txts shared acc))))
-(def- real-c-one ((tgt str) (txts (list str)) (shared c/Names) (acc (list str))) -> (list str)
-  (if (null txts)
-    acc
-    (real-c-one tgt (cdr txts) shared (match (nb/declared tgt (car txts) shared) ((r/Err x) (cons (cat tgt ": " x) acc)) ((r/Ok ns) acc)))))
-
 ;; The commands, and every header of the tree.
 (def- check-rules ((e Env)) -> i64 !io
   (fx+ (clean (rule-errors (nb/targets) nil) "the commands of the 6 targets follow the rules")
@@ -581,7 +86,6 @@
                   "an unknown target or profile has no commands")
          (let ((ts (env-header-txts e)))
            (clean (header-errors (env-header-names e) ts (env-shared e)) (cat "all " (str (len ts)) " headers are read for every target"))))))
-
 ;; Entry point: 0 iff no check fails. The last line says how many did.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH")) (root (if (null script) (sh/cwd) (sh/dirname (sh/dirname (sh/dirname (sh/dirname script))))))

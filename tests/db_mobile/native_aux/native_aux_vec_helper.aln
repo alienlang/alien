@@ -1,0 +1,49 @@
+;;; Shared vector reopen, revoke and export helpers.
+
+(module native_aux_vec_helper
+  (import aux_vec :as vc)
+  (import native_aux_fixtures :as fx)
+  (export heap-rows mapped-rows reopen ext-with op-with revoke-stuck export answer export-engine)
+
+  ;; Heap rows for shards 1 through n.
+  (def heap-rows ((i i64) (n i64)) -> (list vc/VecHeapEntry)
+    (if (fx> i n) nil (cons (vc/make-vecheapentry i 100) (heap-rows (fx+ i 1) n))))
+
+  ;; Mapped rows that are not vector imports.
+  (def mapped-rows ((i i64) (n i64)) -> (list vc/VecMapped)
+    (if (fx> i n) nil (cons (vc/make-vecmapped 0 (cat "seg" (str i)) "" 0 10 i) (mapped-rows (fx+ i 1) n))))
+
+  ;; A reopen call with copy flags unless a scenario says otherwise.
+  (def reopen ((h (vc/VecHost !pure)) (s vc/VecState) (flags i64)) -> vc/VecResult
+    (vc/db-vec-reopen-file h s 3 2 "in.admh" 1048576 flags))
+
+  ;; Replace the mapping engine answer.
+  (def ext-with ((reply vc/VecEngineReply)) -> (vc/VecHost !pure)
+    (vc/vechost-with-vec-reopen-ext
+      (fx/vec-host) (lambda ((_s vc/VecState) (_m str) (_t i64)) -> vc/VecEngineReply reply)))
+
+  ;; Replace the engine answer for rebuild, drop and heap import.
+  (def op-with ((reply vc/VecEngineReply)) -> (vc/VecHost !pure)
+    (vc/vechost-with-vec-op
+      (fx/vec-host)
+      (lambda ((_s vc/VecState) (_m i64) (_d i64) (_x str) (_h str)) -> vc/VecEngineReply reply)))
+
+  ;; h with a revoke that never confirms.
+  (def revoke-stuck ((h (vc/VecHost !pure))) -> (vc/VecHost !pure)
+    (vc/vechost-with-revoke h (lambda ((_t i64) (_w bool)) -> (pair i64 i64) (cons 0 -13))))
+
+  ;; An export of shard 3.
+  (def export ((h (vc/VecHost !pure)) (s vc/VecState)) -> vc/VecResult
+    (vc/db-vec-export-file h s 3 "out.admh"))
+
+  ;; An export answer rc with 84 bytes behind it.
+  (def answer ((rc i64) (last-error bool)) -> vc/VecEngineReply
+    (vc/make-vecenginereply 0 t rc last-error (fx/rep 66 84)))
+
+  ;; A host whose export engine answers a buffer of cap bytes with f(cap).
+  (def export-engine ((f (fn (i64) vc/VecEngineReply !pure))) -> (vc/VecHost !pure)
+    (vc/vechost-with-export-engine
+      (fx/vec-host)
+      (lambda ((_s vc/VecState) (_d i64) (cap i64)) -> vc/VecEngineReply (funcall f cap))))
+
+)

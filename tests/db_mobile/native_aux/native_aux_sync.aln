@@ -1,0 +1,156 @@
+;;; Durable sync framing, delivery and rotation checks.
+
+(module native_aux_sync
+  (import aux_sync :as sy)
+  (import native_aux_fixtures :as fx)
+  (import native_aux_checks)
+  (export g-sync g-sync-rotate)
+
+  ;; One durable sync call with a present 4 KiB reply buffer.
+  (def- sync-call ((h (sy/SyncHost !pure)) (s sy/SyncState) (op i64)) -> sy/SyncResult
+    (sy/db-sync-step-durable h s (fx/sync-req op) 4096 t))
+
+  ;; A host that answers the main request with reply and notifications by status.
+  (def- sync-with ((reply str) (persisted i64) (flushed i64)) -> (sy/SyncHost !pure)
+    (sy/synchost-with-send-engine (fx/sync-host) (fx/sync-sender reply persisted flushed)))
+
+  ;; A successful reply carrying one log frame at LSN 11.
+  (def- reply-11 ((flush bool)) -> str (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) flush)))
+
+  ;; Framing, builders, parsing, prechecks, delivery, and the persistence order.
+  (def g-sync () -> bool
+    (let* ((s (sy/sync-state-new))
+           (step (sy/sync-step-request 1 "peer" "wire" 7 9))
+           (pass (sy/sync-pass-request "peer" 3 4))
+           (parsed (sy/sync-parse-response (cat (fx/sync-body 8 "abc" t) "trailing") 1))
+           (grouped (sy/sync-parse-response (fx/group-body 6 "xy" nil) 0))
+           (ok-call (sync-call (fx/sync-host) s 51))
+           (noop (sync-call (sync-with (fx/admr 0 (fx/sync-body 0 "ignored" t)) 0 0) s 51))
+           (empty-frame (sync-call (sync-with (fx/admr 0 (fx/sync-body 9 "" t)) 0 0) s 50))
+           (abort (sync-call (sync-with (fx/admr-null 0) 0 0) s 52))
+           (status (sync-call (sync-with (fx/admr-null 914) 0 0) s 51))
+           (bad-body (sync-call (sync-with (fx/admr-null 0) 0 0) s 51))
+           (short (sy/db-sync-step-durable (fx/sync-host) s (fx/sync-req 51) 10 t))
+           (short-oom (sy/db-sync-step-durable
+                        (sy/synchost-with-alloc-ok (fx/sync-host) (lambda ((_n i64)) -> bool nil))
+                        s (fx/sync-req 51) 10 t))
+           (mat-host (lambda ((st i64) (admr-st i64)) -> (sy/SyncHost !pure)
+                       (sy/synchost-with-materialize
+                         (fx/sync-host)
+                         (lambda ((x sy/SyncState)) -> (pair sy/SyncState (pair i64 i64))
+                           (cons (sy/syncstate-with-open-end-deferred x nil) (cons st admr-st))))))
+           (deferred (sy/syncstate-with-open-end-deferred s t))
+           (mat-914 (sync-call (mat-host -6 914) deferred 51))
+           (mat-fail (sync-call (mat-host -16 0) deferred 51))
+           (bad-crc-req (cat (sub (fx/sync-req 51) 0 17) (fx/rep 0 4)))
+           (bad-crc (sy/db-sync-step-durable (mat-host -16 914) deferred bad-crc-req 4096 t))
+           (appended-state (sy/syncstate-with-flushed-lsn (sy/syncstate-with-appended-lsn s 10) 4))
+           (loss-host (lambda ((from i64) (to i64)) -> (sy/SyncHost !pure)
+                        (sy/synchost-with-durability-lost
+                          (fx/sync-host)
+                          (lambda ((a i64) (b i64)) -> i64
+                            (if (and (fx= a from) (fx= b to)) 0 (error "wrong lost interval"))))))
+           (append-fail (sync-call (sy/synchost-with-append-log
+                                     (loss-host 5 10)
+                                     (lambda ((_a i64) (_b i64) (_c str)) -> i64 -16))
+                                   appended-state 51))
+           (flush-call (sync-call (sync-with (reply-11 t) 0 0) appended-state 51))
+           (flush-fail (sync-call (sy/synchost-with-flush-log
+                                    (sy/synchost-with-send-engine (loss-host 5 11)
+                                      (fx/sync-sender (reply-11 t) 0 0))
+                                    (lambda ((_seq i64)) -> (pair i64 i64) (cons -16 0)))
+                                  appended-state 51))
+           (full (sync-call (sync-with (reply-11 nil) 0 0)
+                            (sy/syncstate-with-dur-mode appended-state 2) 51))
+           (none (sync-call (sync-with (reply-11 t) 0 0)
+                            (sy/syncstate-with-dur-mode appended-state 0) 51))
+           (persisted-bad (sync-call (sync-with (reply-11 t) 110 0) appended-state 51))
+           (flushed-bad (sync-call (sync-with (reply-11 t) 0 914) appended-state 51))
+           (sealed (sy/syncstate-with-sealed s t))
+           (sealed-group (sync-call (sync-with (fx/admr 0 (fx/group-body 5 (fx/log-frame 5) nil)) 0 0)
+                                    sealed 48))
+           (sealed-bad (sync-call (sync-with (fx/admr 0 (fx/group-body 5 "short" nil)) 0 0)
+                                  sealed 48))
+           (precheck (lambda ((x (? sy/SyncState)) (req (? str)) (out bool)) -> i64
+                       (sy/syncresult-status (sy/db-sync-step-durable (fx/sync-host) x req 10 out))))
+           (plain (lambda ((x sy/SyncState) (op i64)) -> i64
+                    (sy/syncresult-status (sync-call (fx/sync-host) x op)))))
+      (checks
+        ;; Exact builders and their shared 16 MiB bound.
+        (:frame (step :is :some))
+        (bytes-u32-at (step 12 51))
+        (:frame (step :len 70) (pass :is :some))
+        (bytes-u32-at (pass 12 50))
+        (sy/sync-pass-request ((fx/rep 97 16777169) 1 1 nil))
+        (sy/sync-step-request (0 (fx/rep 97 16777154) "x" 1 1 nil))
+        (:frame ((sy/sync-admr-status-reply 914) :len 21)
+                (parsed :is :some :lsn 8 :bytes "abc" :flush t)
+                (grouped :is :some :lsn 6))
+        (sy/sync-parse-response ((fx/group-body 6 "xy" nil) 1 nil) ((fx/sync-body 6 "xy" nil) 2 nil))
+        ;; Prechecks come before opcode, liveness, and any engine call.
+        (precheck (nil (fx/sync-req 51) t -1) (s nil t -1) (s (fx/sync-req 51) nil -1)
+                  (s (sub (fx/sync-req 51) 0 20) t -1))
+        (plain ((sy/syncstate-with-direct-owner s nil) 99 -5) (s 47 -1) (s 53 -1)
+               ((sy/syncstate-with-lifecycle s 5) 51 -13)
+               ((sy/syncstate-with-engine-handle s 0) 51 -12) (sealed 50 -17) (sealed 51 -17))
+        (:sync
+          ;; Materialization can deliver its own canonical ADMR, and bad CRC skips it.
+          (mat-914 :status 0 :out-len 21) (mat-fail :status -16) (bad-crc :status 0)
+          ;; Ordinary delivery, no-ops, abort, engine status, and malformed success.
+          (ok-call :status 0 :appended 5) (noop :status 0 :appended 0) (empty-frame :status 0)
+          (abort :status 0)
+          (status :status 0) (bad-body :status -2) (short :status -11))
+        (fx> ((sy/syncresult-out-len short) 10 t))
+        (:sync
+          (short :pending :some)
+          (short-oom :status -11 :pending nil :out-len (sy/syncresult-out-len short))
+          ;; Append, persisted, flush, flushed, in that order and with exact loss intervals.
+          (append-fail :status -16 :appended 10) (flush-call :status 0 :flushed 11)
+          (flush-fail :status -15)
+          (full :status 0 :flushed 11) (none :flushed 4) (persisted-bad :status -10)
+          (flushed-bad :status -6 :flushed 4)
+          ((sync-call (sy/synchost-with-send-engine
+                        (fx/sync-host)
+                        (lambda ((_s sy/SyncState) (_r str)) -> (pair i64 str) (cons -14 "")))
+                      s 51)
+           :status -14)
+          ((sync-call (mat-host -10 110) deferred 51) :status 0)
+          ;; A sealed group frame goes through the hook; a bad length word never reaches it.
+          (sealed-group :status 0 :offset 48) (sealed-bad :status -2)))))
+
+  ;; Storage-full rotation: one retry, fatal replacement, quiet delivery, and no second try.
+  (def g-sync-rotate () -> bool
+    (let* ((s (sy/sync-state-new))
+           (sized (lambda ((h (sy/SyncHost !pure)) (n i64)) -> (sy/SyncHost !pure)
+                    (sy/synchost-with-file-size h (lambda ((_name str)) -> (? i64) n))))
+           (retry-send (lambda ((x sy/SyncState) (req str)) -> (pair i64 str)
+                         (fx/sync-answer
+                           (cond ((fx= (sy/syncstate-active-log-seq x) 1) (fx/admr-null 109))
+                                 ((fx= (bytes-u32-at req 12) 49)
+                                  (fx/admr 0 (fx/group-body 7 (fx/log-frame 7) nil)))
+                                 (t (fx/admr 0 (fx/sync-body 7 (fx/log-frame 7) nil))))
+                           0 0 req)))
+           (storage-full (sync-with (fx/admr-null 109) 0 0))
+           (retry (sync-call (sized (sy/synchost-with-send-engine (fx/sync-host) retry-send) 8388608) s 51))
+           (small (sync-call (sized storage-full 8388607) s 51))
+           (again (sync-call (sized storage-full 8388608) s 51))
+           (rotate-status (lambda ((st i64)) -> (sy/SyncHost !pure)
+                            (sized (sy/synchost-with-rotate
+                                     storage-full
+                                     (lambda ((x sy/SyncState) (_seq i64)) -> (pair sy/SyncState i64)
+                                       (cons x st)))
+                                   8388608)))
+           (fatal (sync-call (rotate-status -6) s 51))
+           (quiet (sync-call (rotate-status -11) s 51))
+           (positive (sync-call (rotate-status 3) s 51))
+           (unwritable (sync-call (sized storage-full 8388608) (sy/syncstate-with-writable s nil) 51))
+           (sealed-big (sy/syncstate-with-active-log-offset (sy/syncstate-with-sealed s t) 8388608))
+           (sealed-retry (sync-call (sy/synchost-with-send-engine (fx/sync-host) retry-send) sealed-big 49)))
+      (checks
+        (:sync (retry :status 0 :log 2 :next-log 3 :appended 7) (small :status 0 :log 1)
+               ;; The second 109 is delivered, because rotation already had its chance.
+               (again :status 0 :log 2) (fatal :status -6 :next-log 3) (quiet :status 0)
+               (positive :status -1)
+               (unwritable :log 1) (sealed-retry :log 2)))))
+
+)

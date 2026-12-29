@@ -1,0 +1,147 @@
+;;; Planted symbol faults in ELF and Mach-O fixtures.
+
+(module native_core_kit_faults
+  (import elf :as elf)
+  (import macho :as macho)
+  (import native_build_kit :as nb)
+  (import result :as r)
+  (import sh :as sh)
+  (import native_core_kit_base)
+  (export check-elf check-macho check-headers)
+
+  ;; Compiles leaf source text for tgt; the bytes of the object, or why there is none.
+  (def- leaf-bytes ((root str) (wd str) (tgt str) (name str) (flags (list str)) (text str)) -> (r/Result str str) (!fs !fs-ro !exec)
+    (let ((src (sh/path-join wd (cat name ".aln"))) (obj (sh/path-join wd (cat name "-" tgt ".o"))))
+      (write-file src text)
+      (let ((c (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--target" tgt "-O2" "--file" src "--out-obj" obj) flags) "")))
+        (if (fx= (at c 0) 0) (r/Ok (read-file obj)) (r/Err (cat (at c 1) (at c 2)))))))
+
+  ;; Two objects for tgt: adm_core defines adm_fx_one and adm_fx_two, and fx_b defines a hidden adm_fx_two and needs
+  ;; adm_fx_gone, which neither has.
+  (def- fixtures ((root str) (wd str) (tgt str)) -> (r/Result (pair str str) str) (!fs !fs-ro !exec)
+    (match (leaf-bytes root wd tgt "adm_core" nil "(def adm_fx_one ((x i64)) -> i64 (return x))\n(def adm_fx_two ((x i64)) -> i64 (return (+ x 1)))\n")
+      ((r/Err e) (r/Err e))
+      ((r/Ok a)
+       (match (leaf-bytes root wd tgt "fx_b" (list "--hidden" "--allow-extern-leaf" "adm_fx_gone:1")
+                          "(extern-leaf adm_fx_gone ((x i64)) -> i64)\n(def adm_fx_two ((x i64)) -> i64 (return (call-leaf adm_fx_gone x)))\n")
+         ((r/Err e) (r/Err e))
+         ((r/Ok b) (r/Ok (cons a b)))))))
+
+  ;; The bytes bs as a string.
+  (def- raw ((bs (list i64))) -> str
+    (if (null bs) "" (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (car bs))) (raw (cdr bs)))))
+
+  ;; b with the bytes bs at offset o.
+  (def- poke ((b str) (o i64) (bs (list i64))) -> str (cat (sub b 0 o) (raw bs) (sub b (fx+ o (len bs)) (len b))))
+
+  ;; The n bytes of number v, the highest first iff be is set.
+  (def- num ((v i64) (n i64) (be bool)) -> (list i64)
+    (cond ((fx= n 0) nil) (be (append (num (fxshr v 8) (fx- n 1) be) (list (fxand v 255)))) (t (cons (fxand v 255) (num (fxshr v 8) (fx- n 1) be)))))
+
+  ;; Offset of the symbol table entry for linker name nm in object b, or -1.
+  (def- elf-entry ((b str) (nm str)) -> i64
+    (match (elf/elf-parse b) ((r/Err _) -1) ((r/Ok f) (elf-entry-from (elf/elffile-symtab f) nm (symtab-offset (elf/elffile-shdrs f) 0) 0))))
+
+  (def- symtab-offset ((shs (vec elf/ElfShdr)) (i i64)) -> i64
+    (cond ((fx>= i (len shs)) -1) ((fx= (elf/elfshdr-type (at shs i)) 2) (elf/elfshdr-offset (at shs i))) (t (symtab-offset shs (fx+ i 1)))))
+
+  (def- elf-entry-from ((ys (vec elf/ElfSym)) (nm str) (base i64) (i i64)) -> i64
+    (cond ((fx>= i (len ys)) -1) ((equal (elf/elfsym-name (at ys i)) nm) (fx+ base (fx* i 24))) (t (elf-entry-from ys nm base (fx+ i 1)))))
+
+  (def- macho-entry ((b str) (nm str)) -> i64
+    (match (macho/macho-parse b) ((r/Err _) -1) ((r/Ok f) (macho-entry-from (macho/machofile-syms f) nm (nlist-offset b (macho/machofile-load-cmds f) 0) 0))))
+
+  (def- nlist-offset ((b str) (cs (vec macho/MachoLoadCmd)) (i i64)) -> i64
+    (cond ((fx>= i (len cs)) -1)
+          ((fx= (macho/macholoadcmd-cmd (at cs i)) 2) (bytes-u32-at b (fx+ (macho/macholoadcmd-offset (at cs i)) 8)))
+          (t (nlist-offset b cs (fx+ i 1)))))
+
+  (def- macho-entry-from ((ys (vec macho/MachoSym)) (nm str) (base i64) (i i64)) -> i64
+    (cond ((fx>= i (len ys)) -1) ((equal (macho/machosym-name (at ys i)) nm) (fx+ base (fx* i 16))) (t (macho-entry-from ys nm base (fx+ i 1)))))
+
+  ;; A planted fault: bytes to put at an offset of the entry of adm_fx_two in adm_core, what contract-errors then says when it
+  ;; must be a function, and whether adm_fx_two still clashes with the one of fx_b.
+  (struct Fault (what str) (at i64) (bytes (list i64)) (errors (list str)) (clash bool))
+
+  ;; The faults of fs that the checks judge wrongly. entry is the offset of the entry in a, and ob the object fx_b.
+  (def- missed ((tgt str) (a str) (entry i64) (ob nb/Obj) (fs (list Fault)) (acc (list str))) -> (list str)
+    (if (null fs)
+      acc
+      (let* ((f (car fs)) (nm (cat (if (nb/apple-p tgt) "_" "") "adm_fx_two"))
+             (ok (match (nb/read-object "adm_core" tgt (poke a (fx+ entry (fault-at f)) (fault-bytes f)))
+                   ((r/Err _) nil)
+                   ((r/Ok o) (and (equal (nb/contract-errors (list "adm_fx_one" "adm_fx_two") o) (fault-errors f))
+                                  ;; Whatever its kind, the symbol is still defined.
+                                  (or (has (nb/defined (list o)) nm) (has (nb/defined (list o)) "adm_fx_two"))
+                                  (equal (nb/duplicates (list o ob)) (if (fault-clash f) (list (cat nm ": in adm_core and fx_b")) nil)))))))
+        (missed tgt a entry ob (cdr fs) (if ok acc (cons (fault-what f) acc))))))
+
+  ;; The checks on the fixtures as they are and with faults. weak and bare are fx_b with a weak reference to adm_fx_gone and,
+  ;; on Apple, with one by a name without "_".
+  (def- check-fixtures ((tgt str) (other str) (a str) (b str) (entry i64) (weak str) (bare str) (fs (list Fault))) -> i64 !io
+    (let* ((gone (nb/by-contract "c" tgt (list "adm_fx_gone"))) (u (if (nb/apple-p tgt) "_" "")) (need (cat u "adm_fx_gone: needed by fx_b"))
+           (asks (lambda ((x str) (more (list nb/Obj)) (said str)) -> bool
+                   (match (nb/read-object "fx_b" tgt x) ((r/Err _) nil) ((r/Ok o) (not (null (member said (nb/unresolved (cons o more))))))))))
+      (match (nb/read-object "adm_core" tgt a)
+        ((r/Err e) (verdict nil e))
+        ((r/Ok oa)
+         (match (nb/read-object "fx_b" tgt b)
+           ((r/Err e) (verdict nil e))
+           ((r/Ok ob)
+            (fx+ (verdict (and (equal (nb/contract-errors (list "adm_fx_one" "adm_fx_zero") oa) (list "missing adm_fx_zero" "extra adm_fx_two"))
+                               (null (nb/duplicates (list oa))) (null (nb/visibility-errors tgt ob)) (eq (null (nb/visibility-errors tgt oa)) (not (nb/android-p tgt)))
+                               (funcall asks b nil need) (not (funcall asks b (list gone) need)) (not (funcall asks weak nil need))
+                               (or (equal bare "") (funcall asks bare (list gone) "adm_fx_gone: needed by fx_b"))
+                               (match (nb/read-object "x" other b) ((r/Ok _) nil) ((r/Err _) t))
+                               (match (nb/read-object "x" tgt (sub b 0 (fx- (len b) 1))) ((r/Ok _) nil) ((r/Err _) t)))
+                          (cat tgt ": the checks see a missing, an extra and a visible symbol, a cut file and one of another target"))
+                 (clean (missed tgt a entry ob (cons (make-fault "no fault" 0 nil nil t) fs) nil)
+                        (cat tgt ": " (str (len fs)) " wrong kinds of symbol are no function, and only strong ones clash")))))))))
+
+  ;; Faults in ELF objects. An entry has st_info (binding and type) at 4 and st_shndx at 6.
+  (def check-elf ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((tgt "aarch64-linux-android") (gone (list "missing adm_fx_two")))
+      (match (fixtures root wd tgt)
+        ((r/Err e) (verdict nil (cat "planted faults " tgt ": " e)))
+        ((r/Ok p)
+         (check-fixtures tgt "x86-64-linux" (car p) (cdr p) (elf-entry (car p) "adm_fx_two") (poke (cdr p) (fx+ (elf-entry (cdr p) "adm_fx_gone") 4) (list 32)) ""
+           (list (make-fault "STT_OBJECT" 4 (list 17) gone t) (make-fault "STT_NOTYPE" 4 (list 16) gone t) (make-fault "STB_WEAK" 4 (list 34) gone nil)
+                 (make-fault "SHN_ABS" 6 (list 241 255) gone t) (make-fault "SHN_COMMON" 4 (list 17 0 242 255) gone nil)))))))
+
+  ;; Faults in Mach-O objects. An entry has n_strx at 0, n_type at 4, n_sect at 5, n_desc at 6 and n_value at 8.
+  (def check-macho ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((tgt "aarch64-apple-ios") (gone (list "missing adm_fx_two")))
+      (match (fixtures root wd tgt)
+        ((r/Err e) (verdict nil (cat "planted faults " tgt ": " e)))
+        ((r/Ok p)
+         (let* ((a (car p)) (b (cdr p)) (ea (macho-entry a "_adm_fx_two")) (eb (macho-entry b "_adm_fx_gone")))
+           (if (or (fx< ea 0) (fx< eb 0))
+             (verdict nil (cat tgt ": the fixtures lack a symbol"))
+             (check-fixtures tgt "aarch64-apple-ios-sim" a b ea (poke b (fx+ eb 6) (list 64)) (poke b eb (num (fx+ (bytes-u32-at b eb) 1) 4 nil))
+               (list (make-fault "N_ABS" 4 (list 3 0) gone t) (make-fault "a data section" 5 (list 2) gone t) (make-fault "N_WEAK_DEF" 6 (list 128) gone nil)
+                     (make-fault "a common symbol" 4 (list 1 0 0 0 8) gone nil)
+                     (make-fault "no leading underscore" 0 (num (fx+ (bytes-u32-at a ea) 1) 4 nil)
+                                 (list "missing adm_fx_two" "extra adm_fx_two, which is no C name") nil)))))))))
+
+  ;; An ELF file for ARM64 with nothing but its header, and a Mach-O file for iOS with nothing but its platform.
+  (def- bare-elf ((class i64) (be bool)) -> str
+    (let ((w (if (fx= class 2) 8 4)))
+      (raw (append (list 127 69 76 70 class (if be 2 1) 1 0 0 0 0 0 0 0 0 0)
+             (append (num 1 2 be) (append (num 183 2 be) (append (num 1 4 be) (append (num 0 (fx* w 3) be) (append (num 0 4 be)
+               (append (num (if (fx= class 2) 64 52) 2 be) (num 0 10 be)))))))))))
+
+  (def- bare-macho ((be bool)) -> str
+    (raw (append (num 4277009103 4 be) (append (num 16777228 4 be) (append (num 0 4 be) (append (num 1 4 be) (append (num 1 4 be)
+           (append (num 24 4 be) (append (num 0 8 be) (append (num 50 4 be) (append (num 24 4 be) (append (num 2 4 be) (num 0 12 be)))))))))))))
+
+  ;; Only 64-bit little-endian objects are for the six targets. The readers accept the others.
+  (def check-headers () -> i64 !io
+    (let ((elf-ok (lambda ((b str)) -> bool (match (nb/read-object "x" "aarch64-linux" b) ((r/Ok _) t) ((r/Err _) nil))))
+          (macho-ok (lambda ((b str)) -> bool (match (nb/read-object "x" "aarch64-apple-ios" b) ((r/Ok _) t) ((r/Err _) nil))))
+          (elf-reads (lambda ((b str)) -> bool (match (elf/elf-parse b) ((r/Ok _) t) ((r/Err _) nil)))))
+      (verdict (and (funcall elf-ok (bare-elf 2 nil)) (funcall macho-ok (bare-macho nil)) (funcall elf-reads (bare-elf 1 nil)) (funcall elf-reads (bare-elf 2 t))
+                    (match (macho/macho-parse (bare-macho t)) ((r/Ok _) t) ((r/Err _) nil))
+                    (not (funcall elf-ok (bare-elf 1 nil))) (not (funcall elf-ok (bare-elf 2 t))) (not (funcall macho-ok (bare-macho t))))
+               "a 32-bit ELF object and big-endian ELF and Mach-O ones are refused")))
+
+)

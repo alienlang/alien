@@ -1,0 +1,60 @@
+;;; Compile jobs and command rule checks for the kit.
+
+(module native_core_kit_rules
+  (import native_build_kit :as nb)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (import native_core_kit_base)
+  (export all-specs failures objects step-names rule-errors)
+
+  ;; Jobs for sh/run-parallel that compile steps.
+  (def- specs ((root str) (what str) (steps (list nb/Step)) (rest (list any))) -> (list any)
+    (if (null steps)
+      rest
+      (cons (vec (cat what " " (nb/step-name (car steps))) (nb/step-argv (car steps)) nil root 280) (specs root what (cdr steps) rest))))
+
+  (def all-specs ((root str) (bs (list Build))) -> (list any)
+    (if (null bs) nil (specs root (build-what (car bs)) (append (build-core (car bs)) (build-engine (car bs))) (all-specs root (cdr bs)))))
+
+  ;; Prints each failed job; their number.
+  (def failures ((rs (list any)) (n i64)) -> i64 !io
+    (cond ((null rs) n)
+          ((fx= (at (car rs) 1) 0) (failures (cdr rs) n))
+          (t (print-err (cat "[FAIL] compile " (at (car rs) 0) ": " (s/rstrip-nl (cat (at (car rs) 2) (at (car rs) 3)))))
+             (failures (cdr rs) (fx+ n 1)))))
+
+  ;; The objects of k with the given names, and what is wrong with those that can't be read or belong to another target.
+  (def objects ((k nb/Kit) (names (list str))) -> (pair (list nb/Obj) (list str)) (!fs-ro !try)
+    (if (null names)
+      (cons nil nil)
+      (let ((more (objects k (cdr names))))
+        (match (nb/read-object (car names) (nb/kit-target k) (or (sh/read-file-or (nb/object-path k (car names)) "") ""))
+          ((r/Ok o) (cons (cons o (car more)) (cdr more)))
+          ((r/Err e) (cons (car more) (cons e (cdr more))))))))
+
+  (def step-names ((steps (list nb/Step))) -> (list str) (if (null steps) nil (cons (nb/step-name (car steps)) (step-names (cdr steps)))))
+
+  ;; ---- 1. Rules of the commands, and planted faults. ----
+
+  ;; The command that compiles the core for tgt.
+  (def- core-argv ((tgt str) (seal bool)) -> (list str)
+    (let ((k (nb/kit-for "/r" nil "/o" tgt "core" seal))) (if (null k) nil (nb/step-argv (car (nb/core-steps k))))))
+
+  ;; What is wrong with the commands of the targets tgts.
+  (def rule-errors ((tgts (list str)) (acc (list str))) -> (list str)
+    (if (null tgts)
+      acc
+      (let* ((tgt (car tgts)) (a (core-argv tgt nil)) (k (nb/kit-for "/r" nil "/o" tgt "full" t))
+             (link (if (null k) nil (nb/link-argv k "tool" "/o/map" (list "store.o") "/o/out")))
+             (ok (and (flag-p a "adm_host_") (flag-p a "/r/ext/db_mobile/core/native/adm_native_core.aln")
+                      (flag-p (core-argv tgt t) "/r/ext/db_mobile/core/native/adm_native_core_seal.aln")
+                      (eq (flag-p a "--lib-tc=r15") (equal tgt "x86-64-linux")) (eq (flag-p a "--hidden") (nb/android-p tgt))
+                      (eq (flag-p a "--minos") (nb/apple-p tgt)) (eq (flag-p a "--android-api") (nb/android-p tgt))
+                      ;; Only the full profile has vector code of its own.
+                      (not (flag-p link "/o/adm_native_vec_stub.o")) (flag-p link "/o/adm_seal.o") (flag-p link "store.o")
+                      (eq (flag-p link "-static") (nb/apple-p tgt)) (eq (null (nb/export-map tgt)) (not (nb/android-p tgt)))
+                      (eq (null (nb/unload-calls tgt)) (or (nb/apple-p tgt) (nb/android-p tgt))))))
+        (rule-errors (cdr tgts) (if ok acc (cons tgt acc))))))
+
+)

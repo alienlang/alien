@@ -1,0 +1,125 @@
+;;; Cross header checks, providers and real C sources.
+
+(module native_core_kit_text_b
+  (import native_build_c :as c)
+  (import native_build_kit :as nb)
+  (import result :as r)
+  (import str :as s)
+  (import native_core_kit_base)
+  (import native_core_kit_text_a)
+  (export names-in abi-headers header-errors real-c-errors check-cross check-header-kinds check-providers)
+
+  ;; One shared set, collected from all headers and handed to each read: a macro of adm_leaf_s.h is refused in
+  ;; adm_types.h, and a macro of adm_leaf_s.h is no call of adm_codec_s_cpu in adm_store_posix.c. Without the set both
+  ;; read as the function they name.
+  (def check-cross () -> i64 !io
+    (let ((called "error: ADM_PUBLIC_PROTO(...) calls a macro, and macros are not expanded")
+          (cpu "the call of adm_codec_s_cpu in a constructor"))
+      (match (nb/shared-macros (list "#define ADM_PUBLIC_PROTO(name) name(void)\n" "#define adm_codec_s_cpu(x) 0\n"))
+        ((r/Err e) (verdict nil e))
+        ((r/Ok shared)
+         (let* ((used "extern int ADM_PUBLIC_PROTO(adm_missing_public);\n")
+                (store "int adm_h(void) { return 1; }\n__attribute__((constructor)) static void f(void) { (void)adm_codec_s_cpu(1); }\n")
+                (gaps (lambda ((txt str) (sh c/Names)) -> str (string-join (nb/apple-gaps "aarch64-apple-ios" (list "adm_h") nil (list txt) sh) "+"))))
+           (verdict (and (equal (found-with used shared) called) (equal (found-with used (map)) "")
+                         (equal (funcall gaps store shared) cpu) (equal (funcall gaps store (map)) ""))
+                    "a macro of adm_leaf_s.h is refused in adm_types.h and is no call in adm_store_posix.c"))))))
+
+  ;; The errors on the 6 targets of a folder of small headers, then those of the C source src that uses them. The text of the
+  ;; private header adm_id_macro.h is own, the one of the ABI header nm is txt, and each other one declares a function.
+  (def- folder-errors ((nm str) (txt str) (own str) (src str)) -> (list str)
+    (let* ((names (list "adm_id_macro.h" "adm_apple_hooks.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h"))
+           (txts (cons own (abi-texts (cdr names) nm txt))))
+      (match (nb/shared-macros txts)
+        ((r/Err e) (list e))
+        ((r/Ok shared) (append (header-errors names txts shared) (real-c-errors (nb/targets) (list src) shared nil))))))
+
+  (def- abi-texts ((names (list str)) (nm str) (txt str)) -> (list str)
+    (if (null names) nil (cons (if (equal (car names) nm) txt "int adm_x(void);\n") (abi-texts (cdr names) nm txt))))
+
+  ;; said for each target, in the order of the errors above.
+  (def- on-each ((tgts (list str)) (said str) (acc (list str))) -> (list str)
+    (if (null tgts) acc (on-each (cdr tgts) said (cons (cat (car tgts) ": " said) acc))))
+
+  ;; The ABI headers names that may lose their functions without the one error for it on each target.
+  (def- unguarded ((names (list str)) (txt str) (acc (list str))) -> (list str)
+    (if (null names)
+      acc
+      (unguarded (cdr names) txt
+        (if (equal (folder-errors (car names) txt "" "") (on-each (nb/targets) (cat (car names) ": a header declares nothing") nil)) acc (cons (car names) acc)))))
+
+  ;; A header with nothing but a macro is fine, and its macro is still known everywhere. Each ABI header must exist and declare functions.
+  (def check-header-kinds () -> i64 !io
+    (let* ((own "#ifndef ADM_ID_MACRO_H\n#define ADM_ID_MACRO_H\n#define ADM_ID(x) (x)\n#endif\n") (used "int adm_y(int a) { return ADM_ID(a); }\n")
+           (top "extern int ADM_ID(adm_missing_public);\n") (called "ADM_ID(...) calls a macro, and macros are not expanded")
+           (store "int adm_h(void) { return 1; }\n__attribute__((constructor)) static void f(void) { (void)adm_codec_s_cpu(1); }\n")
+           (gaps (lambda ((txt str)) -> str
+                   (match (nb/shared-macros (list txt))
+                     ((r/Err e) e)
+                     ((r/Ok shared) (string-join (nb/apple-gaps "aarch64-apple-ios" (list "adm_h") nil (list store) shared) "+"))))))
+      (fx+ (clean (folder-errors "" "" own used) "a header with nothing but a macro, used in a function body of a C source, passes on all 6 targets")
+        (fx+ (verdict (and (equal (folder-errors "" "" own top) (on-each (nb/targets) called nil))
+                           ;; One error for the header alone and one for all headers together, on each target.
+                           (equal (len (folder-errors "adm_core.h" (cat "int adm_x(void);\n" top) own used)) 12)
+                           (equal (funcall gaps own) "")
+                           (equal (funcall gaps (s/replace-all own "ADM_ID(x) (x)" "adm_codec_s_cpu(x) 0")) "the call of adm_codec_s_cpu in a constructor"))
+                      "a macro of such a header is refused in a declaration at file scope and is no call of adm_codec_s_cpu")
+             (fx+ (clean (unguarded (list "adm_apple_hooks.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h")
+                                    (cat "/* int adm_x(void); */\ntypedef int adm_t;\nstatic inline int adm_in(int a) { return a; }\n" own) nil)
+                          "an ABI header whose function declarations are gone fails on all 6 targets")
+                  (verdict (equal (header-errors nil nil (map))
+                                  (list "adm_types.h: not found" "adm_store.h: not found" "adm_leaf_s.h: not found"
+                                        "adm_core.h: not found" "adm_apple_hooks.h: not found"))
+                           "missing ABI headers are named"))))))
+
+  ;; provider-errors and host-contract on fixed lists of functions.
+  (def check-providers () -> i64 !io
+    (let* ((obj (lambda ((nm str) (fs (list str))) -> nb/Obj (nb/by-contract nm "aarch64-apple-ios" fs))) (types (list "adm_crc32c" "adm_hc_map_err" "adm_test_a"))
+           (codec (funcall obj "adm_codec_s" (list "adm_crc32c"))) (core (funcall obj "adm_core" (list "adm_hc_map_err"))) (fx (funcall obj "fx" (list "adm_crc32c")))
+           (says (lambda ((has-core bool) (objs (list nb/Obj)) (said (list str))) -> bool (equal (nb/provider-errors types has-core objs) said))))
+      (verdict (and (funcall says t (list core codec) nil) (funcall says nil (list codec) nil)
+                    (funcall says t (list core) (list "adm_crc32c: defined by nothing, expected adm_codec_s"))
+                    (funcall says nil nil (list "adm_crc32c: defined by nothing, expected adm_codec_s"))
+                    (funcall says t (list codec) (list "adm_hc_map_err: defined by nothing, expected adm_core"))
+                    (funcall says nil (list codec core) (list "adm_hc_map_err: defined by adm_core, expected nothing"))
+                    (funcall says t (list core fx) (list "adm_crc32c: defined by fx, expected adm_codec_s"))
+                    (funcall says t (list core codec fx) (list "adm_crc32c: defined by adm_codec_s and fx, expected adm_codec_s"))
+                    ;; The contract of the core asks for its own functions only, even if the codec lacks one.
+                    (equal (nb/host-contract (list "adm_hook" "adm_shell_a" "adm_test_a") types (funcall obj "adm_engine" (list "alien_a")) (list (funcall obj "c" (list "adm_hook"))))
+                           (list "adm_hc_map_err" "adm_host_alien_a" "adm_host_unload" "adm_shell_a")))
+               "each function of adm_types.h must have its one provider")))
+
+  ;; ---- 2 to 4. The objects of one target. ----
+
+  ;; The functions that header text txt declares for tgt with the shared macro names. header-errors has reported a text
+  ;; that can't be read.
+  (def names-in ((e Env) (tgt str) (txt str)) -> (list str) (match (nb/declared tgt txt (env-shared e)) ((r/Ok ns) ns) ((r/Err _) nil)))
+
+  ;; The headers that must be there and declare adm_ functions on every target. Any other header may hold only macros or types.
+  (def abi-headers () -> (list str) (list "adm_apple_hooks.h" "adm_core.h" "adm_leaf_s.h" "adm_store.h" "adm_types.h"))
+
+  ;; What is wrong with the headers names, whose texts are txts, on the 6 targets. They are read together too, so that a macro
+  ;; of one header is known in the others, and each of them alone with the shared set.
+  (def header-errors ((names (list str)) (txts (list str)) (shared c/Names)) -> (list str)
+    (header-errors-on (nb/targets) (cons "all headers" names) (cons (string-join txts "\n") txts) shared (absent (abi-headers) names nil)))
+
+  (def- header-errors-on ((tgts (list str)) (names (list str)) (txts (list str)) (shared c/Names) (acc (list str))) -> (list str)
+    (if (null tgts) acc (header-errors-on (cdr tgts) names txts shared (text-errors (car tgts) names txts shared acc))))
+
+  (def- text-errors ((tgt str) (names (list str)) (txts (list str)) (shared c/Names) (acc (list str))) -> (list str)
+    (if (null txts)
+      acc
+      (text-errors tgt (cdr names) (cdr txts) shared
+        (match (nb/declared tgt (car txts) shared)
+          ((r/Err x) (cons (cat tgt ": " (car names) ": " x) acc))
+          ((r/Ok ns) (if (and (null ns) (flag-p (abi-headers) (car names))) (cons (cat tgt ": " (car names) ": a header declares nothing") acc) acc))))))
+
+  (def real-c-errors ((tgts (list str)) (txts (list str)) (shared c/Names) (acc (list str))) -> (list str)
+    (if (null tgts) acc (real-c-errors (cdr tgts) txts shared (real-c-one (car tgts) txts shared acc))))
+
+  (def- real-c-one ((tgt str) (txts (list str)) (shared c/Names) (acc (list str))) -> (list str)
+    (if (null txts)
+      acc
+      (real-c-one tgt (cdr txts) shared (match (nb/declared tgt (car txts) shared) ((r/Err x) (cons (cat tgt ": " x) acc)) ((r/Ok ns) acc)))))
+
+)

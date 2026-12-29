@@ -1,0 +1,72 @@
+;;; One database session: hosts, opens and row tracking.
+
+(module web_sdk_power_sessions
+  (export sessions-part)
+
+  ;; One database: cfg names the profile module, durability and seal. title(i) is the text of row i.
+  (def sessions-part () -> (list any)
+    '(
+      ;; Every host has other random numbers, as a real one: a log salt must not repeat.
+      (bind "seeds" (object (entry "next" 77) (entry "cuts" 0)))
+      (bind "hostOn"
+        (callback ("o" "cfg")
+          ( (set (field (ref "seeds") "next") (add (field (ref "seeds") "next") 1))
+            (return (call (ref "mkHost") (ref "o") (field (ref "seeds") "next") (object (entry (field (ref "cfg") "profile") (field (ref "cfg") "mod")))
+                      (object (entry "reqBufBytes" 262144) (entry "respBufBytes" 262144)))))))
+      ;; With `optional` the open may fall back to reading.
+      (bind "openOn"
+        (async-callback ("h" "cfg" "gen" "optional")
+          ( (bind "seal" (choose (field (ref "cfg") "seal")
+                           (object (entry "seal" (object (spread (field (ref "cfg") "seal")) (entry "minGeneration" (ref "gen")))) (entry "sealWasmBytes" (ref "sealWasmBytes")))
+                           (object)))
+            (return (await (call (field (ref "h") "open") (object (entry "name" "Power") (entry "profile" (field (ref "cfg") "profile")) (entry "requireWritable" (not (ref "optional"))) (spread (ref "seal")))))))))
+      (bind "note" (callback ("i") ((return (object (entry "kind" "insert") (entry "tableId" (big "1"))
+        (entry "row" (object (entry "pk" (call (ref "BigInt") (ref "i")))
+          (entry "values" (array (call (ref "BigInt") (ref "i")) (interpolate "row-" (ref "i")) (call (ref "BigInt") (ref "i")))))))))))
+      (bind "rowOf" (async-callback ("h" "id" "i") ((return (await (call (field (ref "h") "get") (ref "id") (big "1") (call (ref "BigInt") (ref "i"))))))))
+      (bind "rowGood" (callback ("r" "i") ((return (call (ref "rowEq") (ref "r") (call (ref "BigInt") (ref "i")) (interpolate "row-" (ref "i")) (call (ref "BigInt") (ref "i")))))))
+      (bind "keep" (callback ("told") ((each "i" (field (ref "told") "wrote") ((call (field (field (ref "told") "safe") "add") (ref "i")))))))
+      (bind "session"
+        (async-callback ("o" "cfg" "told" "steps")
+          ( (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg")))
+            (bind "db" (await (call (ref "openOn") (ref "h") (ref "cfg") (field (ref "told") "gen"))))
+            (count ((bind "i" 1)) (lt (ref "i") 9) (post-increment (ref "i"))
+              ( (bind "r" (await (call (ref "rowOf") (ref "h") (field (ref "db") "dbId") (ref "i"))))
+                (branch (call (ref "rowGood") (ref "r") (ref "i"))
+                  ((call (field (field (ref "told") "wrote") "add") (ref "i")) (call (field (field (ref "told") "safe") "add") (ref "i")))
+                  ((branch (call (field (field (ref "told") "wrote") "has") (ref "i")) ((set (field (ref "told") "why") (interpolate "the crash lost row " (ref "i")))) ())))))
+            (set (field (ref "told") "gen") (field (ref "db") "manifestGeneration"))
+            (each "s" (ref "steps")
+              ( (branch (same (ref "s") "flush") ((await (call (field (ref "h") "flush") (field (ref "db") "dbId"))) (call (ref "keep") (ref "told")))
+                  ( (branch (same (ref "s") "ckpt")
+                      ( (bind "c" (await (call (field (ref "h") "maintainCheckpoint") (field (ref "db") "dbId"))))
+                        (set (field (ref "told") "gen") (field (ref "c") "manifestGeneration")) (call (ref "keep") (ref "told")))
+                      ( (await (call (field (ref "h") "write") (field (ref "db") "dbId") (array (call (ref "note") (ref "s")))))
+                        (call (field (field (ref "told") "wrote") "add") (ref "s"))
+                        (branch (same (field (ref "cfg") "mode") "full") ((call (ref "keep") (ref "told"))) ())))))))
+            (await (call (field (ref "h") "close") (field (ref "db") "dbId")))
+            (call (ref "keep") (ref "told")))))
+      ;; Check everything that a power cut can leave of root; the first broken rule, or "".
+      (bind "afterPower"
+        (async-callback ("root" "cfg" "told")
+          ( (bind "why" "")
+            (each "c" (call (ref "leftovers") (ref "root"))
+              ( (branch (same (ref "why") "")
+                  ((set (field (ref "seeds") "cuts") (add (field (ref "seeds") "cuts") 1)) (set (ref "why") (await (call (ref "afterOne") (ref "c") (ref "cfg") (ref "told"))))) ())))
+            (return (ref "why")))))
+      (bind "afterOne"
+        (async-callback ("root" "cfg" "told")
+          ( (bind "h" (call (ref "hostOn") (call (ref "opfsOf") (call (ref "copyDir") (ref "root") (true))) (ref "cfg")))
+            (bind "db" (null))
+            (attempt ((set (ref "db") (await (call (ref "openOn") (ref "h") (ref "cfg") (field (ref "told") "gen")))))
+              "e" ((return (interpolate "the database does not open: " (field (ref "e") "code")))) () "catch")
+            (bind "bad" "")
+            (count ((bind "i" 1)) (lt (ref "i") 9) (post-increment (ref "i"))
+              ( (bind "r" (await (call (ref "rowOf") (ref "h") (field (ref "db") "dbId") (ref "i"))))
+                (branch (same (ref "r") (null))
+                  ((branch (call (field (field (ref "told") "safe") "has") (ref "i")) ((set (ref "bad") (interpolate "row " (ref "i") " is lost"))) ()))
+                  ((branch (call (ref "rowGood") (ref "r") (ref "i")) () ((set (ref "bad") (interpolate "row " (ref "i") " is damaged"))))))))
+            (await (call (field (ref "h") "close") (field (ref "db") "dbId")))
+            (return (ref "bad")))))))
+
+)

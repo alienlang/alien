@@ -1,0 +1,57 @@
+;;; Sessions of an older build and later opens.
+
+(module web_sdk_power_update
+  (export update-part)
+
+  ;; An older build did not flush the logs that its open found. A session of it is killed at every operation, this build opens the
+  ;; files, and from its first write of a slot on the power goes off at every operation. Returns crashes, cuts and `why`.
+  (def update-part () -> (list any)
+    '(
+      (bind "createOn"
+        (async-callback ("o" "cfg")
+          ( (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg")))
+            (await (call (field (ref "h") "create")
+              (object (entry "name" "Power") (entry "tables" (ref "NOTES_SCHEMA")) (entry "profile" (field (ref "cfg") "profile")) (entry "durabilityMode" (field (ref "cfg") "mode"))
+                (spread (choose (field (ref "cfg") "seal") (object (entry "seal" (field (ref "cfg") "seal")) (entry "sealWasmBytes" (ref "sealWasmBytes"))) (object)))))))))
+      (bind "logsAsIn"
+        (callback ("dir" "from")
+          ( (each (items "k" "n") (field (ref "dir") "children")
+              ( (bind "f" (call (field (field (ref "from") "children") "get") (ref "k")))
+                (branch (ref "f")
+                  ( (branch (same (field (ref "n") "kind") "directory") ((call (ref "logsAsIn") (ref "n") (ref "f")))
+                      ((branch (call (field (ref "k") "startsWith") "log-") ((set (field (ref "n") "durable") (call (field (field (ref "f") "durable") "slice")))) ()))))
+                  ())))
+            (return (ref "dir")))))
+      (bind "runUpdate"
+        (async-callback ("cfg")
+          ( (bind "o" (call (ref "mkOpfs"))) (bind "s1" (array)) (bind "s2" (array)) (bind "why" "") (bind "kills" 0) (bind "cuts" (field (ref "seeds") "cuts"))
+            (bind "told" (object (entry "why" "") (entry "gen" (big "0")) (entry "wrote" (new (ref "Set"))) (entry "safe" (new (ref "Set")))))
+            (await (call (ref "createOn") (ref "o") (ref "cfg")))
+            (call (ref "watch") (ref "o") (ref "s1") (ref "told"))
+            (await (call (ref "session") (ref "o") (ref "cfg") (ref "told") (array 1 "flush" 2)))
+            (bind "a" (call (field (ref "s1") "pop")))
+            (bind "o2" (call (ref "opfsOf") (call (ref "copyDir") (field (ref "a") "root") (false)))) (bind "told2" (call (ref "copyTold") (field (ref "a") "told")))
+            (call (ref "watch") (ref "o2") (ref "s2") (ref "told2"))
+            (await (call (ref "session") (ref "o2") (ref "cfg") (ref "told2") (array 7 "flush" 8)))
+            (each "b" (ref "s2")
+              ( (branch (same (ref "why") "")
+                  ( (set (ref "kills") (add (ref "kills") 1))
+                    (bind "o3" (call (ref "opfsOf") (call (ref "logsAsIn") (field (ref "b") "root") (field (ref "a") "root")))) (bind "s3" (array))
+                    (bind "told3" (call (ref "copyTold") (field (ref "b") "told"))) (bind "from" (neg 1))
+                    (call (ref "watch") (ref "o3") (ref "s3") (ref "told3"))
+                    (bind "inner" (field (ref "o3") "guard"))
+                    (set (field (ref "o3") "guard")
+                      (callback ("m" "full" "name")
+                        ( (branch (and (lt (ref "from") 0) (and (same (ref "m") (field (ref "o3") "failWrite")) (call (field (ref "name") "startsWith") "manifest.")))
+                            ((set (ref "from") (field (ref "s3") "length"))) ())
+                          (call (ref "inner") (ref "m") (ref "full") (ref "name")))))
+                    (await (call (ref "session") (ref "o3") (ref "cfg") (ref "told3") (array 5)))
+                    (set (ref "why") (field (ref "told3") "why"))
+                    (each "c" (call (field (ref "s3") "slice") (ref "from"))
+                      ( (branch (same (ref "why") "")
+                          ((set (ref "why") (await (call (ref "afterPower") (field (ref "c") "root") (ref "cfg") (field (ref "c") "told")))))
+                          ()))))
+                  ())))
+            (return (object (entry "kills" (ref "kills")) (entry "cuts" (sub (field (ref "seeds") "cuts") (ref "cuts"))) (entry "why" (ref "why")))))))))
+
+)

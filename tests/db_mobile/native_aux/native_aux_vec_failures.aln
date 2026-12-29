@@ -1,0 +1,48 @@
+;;; Vector address space, abort and receipt failure checks.
+
+(module native_aux_vec_failures
+  (import aux_vec :as vc)
+  (import native_aux_fixtures :as fx)
+  (import native_aux_checks)
+  (import native_aux_vec_helper)
+  (export g-vec-failures)
+
+  ;; Address-space fallback, explicit aborts, traps, and unreadable receipts.
+  (def g-vec-failures () -> bool
+    (let* ((s (vc/vec-state-new))
+           (va (reopen (vc/vechost-with-va-reserve
+                         (fx/vec-host) (lambda ((_n i64)) -> (pair i64 i64) (cons -1 0)))
+                       s 0))
+           (mmap-errno (lambda ((errno i64)) -> vc/VecResult
+                         (reopen (vc/vechost-with-mmap-file
+                                   (fx/vec-host)
+                                   (lambda ((_f i64) (_n i64)) -> (pair i64 i64) (cons 0 errno)))
+                                 s 0)))
+           (enomem (mmap-errno 12))
+           (eio (mmap-errno 5))
+           (register (vc/vechost-with-register-ext
+                       (fx/vec-host) (lambda ((_a i64) (_b i64) (_c i64) (_d i64)) -> i64 0)))
+           (unmapped (reopen register s 0))
+           (quarantined (reopen (vc/vechost-with-munmap
+                                  register (lambda ((_a i64) (_b i64)) -> bool nil))
+                                s 0))
+           (abort (reopen (ext-with (fx/vec-reply (fx/admr-null 908))) s 0))
+           (abort-stuck (reopen (revoke-stuck (ext-with (fx/vec-reply (fx/admr-null 908)))) s 0))
+           (abi (reopen (ext-with (vc/make-vecenginereply 0 t -15 nil "")) s 0))
+           (trap (reopen (ext-with (vc/make-vecenginereply 0 t 0 t "")) s 0))
+           (garbage (reopen (ext-with (vc/make-vecenginereply 0 t 10 nil (fx/rep 65 10))) s 0))
+           (rpc (reopen (ext-with (vc/make-vecenginereply -14 t -15 nil "")) s 0))
+           (mismatch (reopen (ext-with (fx/vec-reply (fx/vec-receipt 5 1 "vec-import-9-3"))) s 0))
+           (short-receipt (reopen (ext-with (fx/vec-reply (fx/admr 0 (cat (fx/mv-list 3) (fx/mv-int 5))))) s 0)))
+      (checks
+        ;; Only address-space trouble reaches the heap, and the heap answer is what counts.
+        (:vec (va :status 0 :heap 1) (enomem :status 0 :heap 1) (eio :status -16) (unmapped :status 0)
+              (quarantined :status -21 :heap 0)
+              ;; An abort revokes cleanly or keeps the row; a trap records without poisoning.
+              (abort :status -3 :mapped 0) (abort-stuck :status -21 :mapped 1) (abi :status -12)
+              (trap :status -14 :lifecycle 0 :mapped 1)
+              (garbage :status -14 :lifecycle 5 :poisoned t :mapped 1)
+              (rpc :status -14 :mapped 1) (mismatch :status -14 :lifecycle 5)
+              (short-receipt :status -14)))))
+
+)

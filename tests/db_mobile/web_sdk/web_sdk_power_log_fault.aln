@@ -1,0 +1,58 @@
+;;; Refusals for missing or unreadable logs.
+
+(module web_sdk_power_log_fault
+  (export log-fault-part)
+
+  ;; Refusal checks for missing/unreadable listed and unlisted logs, verifying no .write-failed marker is written and a
+  ;; subsequent normal writable open succeeds once a transient read fault clears.
+  (def log-fault-part () -> (list any)
+    '(
+      (bind "hasWriteFailed"
+        (callback ("dir")
+          ((return (call (field (field (call (ref "folderOf") (ref "dir") "genesis.adms") "children") "has") ".write-failed")))))
+      (bind "transientRefusal"
+        (async-callback ("root" "cfg" "rescue" "target" "errName" "failAt" "wantCode")
+          ( (bind "o" (call (ref "opfsOf") (call (ref "copyDir") (ref "root") (true))))
+            (bind "was" (call (ref "slotsAndLogs") (field (ref "o") "root")))
+            (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg"))) (bind "reads" 0) (bind "code" "none")
+            (set (field (ref "o") "guard")
+              (callback ("m" "full" "name")
+                ( (branch (and (same (ref "m") (field (ref "o") "failRead")) (same (ref "name") (ref "target")))
+                    ( (set (ref "reads") (add (ref "reads") 1))
+                      (branch (same (ref "reads") (ref "failAt")) ((throw (call (ref "domErr") (ref "errName") "read"))) ()))
+                    ()))))
+            (bind "tmp" (null))
+            (attempt
+              ((set (ref "tmp") (await (choose (ref "rescue") (call (ref "openRescue") (ref "h") (ref "cfg") (object)) (call (ref "openOn") (ref "h") (ref "cfg") (big "0"))))))
+              "e" ((set (ref "code") (field (ref "e") "code"))) () "catch")
+            (branch (ref "tmp") ((await (call (field (ref "h") "close") (field (ref "tmp") "dbId")))) ())
+            (branch (lt (ref "reads") (ref "failAt")) ((return (interpolate (ref "target") " fault did not fire"))) ())
+            (branch (ref "tmp") ((return (interpolate (ref "target") " " (ref "errName") ": open succeeded, want '" (ref "wantCode") "'"))) ())
+            (branch (call (ref "hasWriteFailed") (field (ref "o") "root")) ((return "a refusal wrote .write-failed")) ())
+            (branch (same (call (ref "slotsAndLogs") (field (ref "o") "root")) (ref "was")) () ((return "a refusal changes a file")))
+            (branch (same (ref "code") (ref "wantCode")) () ((return (interpolate (ref "target") " " (ref "errName") ": '" (ref "code") "' want '" (ref "wantCode") "'"))))
+            (set (field (ref "o") "guard") (callback () ()))
+            (bind "db" (null))
+            (attempt ((set (ref "db") (await (call (ref "openOn") (ref "h") (ref "cfg") (big "0") (false)))))
+              "e" ((return (interpolate "reopen after " (ref "target") " fault: " (field (ref "e") "code")))) () "catch")
+            (bind "ok" (and (not (field (ref "db") "readOnly")) (call (ref "rowGood") (await (call (ref "rowOf") (ref "h") (field (ref "db") "dbId") 1)) 1)))
+            (await (call (field (ref "h") "close") (field (ref "db") "dbId")))
+            (return (choose (ref "ok") "" "reopen after fault was read-only or lost row 1")))))
+      ;; The log-2.adml NotFoundError check proves refusal with exact database-corrupt (whether triggered by _readReq or
+      ;; by replay seeing a missing/empty listed log). The log-9.adml NotFoundError check independently proves _continueOpen
+      ;; refuses an absent unlisted log with persist-failed.
+      (bind "logFaultCases"
+        (async-callback ("root" "cfg")
+          ( (bind "empty9" (call (ref "withFile") (ref "root") "log-9.adml" (new (ref "Uint8Array") 0)))
+            (bind "bad" "")
+            (each "r" (array (true) (false))
+              ( (branch (same (ref "bad") "")
+                  ((set (ref "bad") (await (call (ref "transientRefusal") (ref "root") (ref "cfg") (ref "r") "log-2.adml" "NotFoundError" 1 "database-corrupt")))) ())
+                (branch (same (ref "bad") "")
+                  ((set (ref "bad") (await (call (ref "transientRefusal") (ref "empty9") (ref "cfg") (ref "r") "log-9.adml" "NotFoundError" 1 "persist-failed")))) ())
+                (each "k" (array 1 2)
+                  ((branch (same (ref "bad") "")
+                     ((set (ref "bad") (await (call (ref "transientRefusal") (ref "empty9") (ref "cfg") (ref "r") "log-9.adml" "NotReadableError" (ref "k") "persist-failed")))) ())))))
+            (return (ref "bad")))))))
+
+)

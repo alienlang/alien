@@ -1,0 +1,41 @@
+;;; Verdicts, build and environment records shared by the kit checks.
+
+(module native_core_kit_base
+  (import native_build_c :as c)
+  (import native_build_kit :as nb)
+  (export verdict skipped clean Build Env make-build build-what build-kit build-core
+          build-engine make-env env-root env-wd env-native env-has-core env-core-h
+          env-types-h env-store-h env-hooks-h env-c-texts env-c-core env-shared
+          env-header-names env-header-txts flag-p absent missing)
+
+  (def verdict ((ok bool) (what str)) -> i64 !io
+    (if ok (print (cat "[PASS] " what)) (print-err (cat "[FAIL] " what))) (if ok 0 1))
+
+  ;; Reports a check that did not run; 1, the number of them.
+  (def skipped ((what str)) -> i64 !io (progn (print (cat "[SKIP] native_core_kit: " what)) 1))
+
+  ;; Verdict on a list of problems, which must be empty.
+  (def clean ((bad (list str)) (what str)) -> i64 !io
+    (verdict (null bad) (if (null bad) what (cat what ": " (string-join bad "; ")))))
+
+  ;; ---- Builds. ----
+
+  ;; The objects of one target: its name in the output, its kit, and the steps of the core (none without its sources) and the engine.
+  (struct Build (what str) (kit nb/Kit) (core (list nb/Step)) (engine (list nb/Step)))
+
+  ;; Texts and paths that every target needs. shared holds the macro names of header-txts, handed to each C read.
+  (struct Env (root str) (wd str) (native str) (has-core bool) (core-h str) (types-h str) (store-h str) (hooks-h str)
+    (c-texts (list str)) (c-core (? str)) (shared c/Names) (header-names (list str)) (header-txts (list str)))
+
+  ;; True iff argv holds flag.
+  (def flag-p ((argv (list str)) (flag str)) -> bool (not (null (member flag argv))))
+
+  ;; An error for each name of want that is not in names.
+  (def absent ((want (list str)) (names (list str)) (acc (list str))) -> (list str)
+    (if (null want) acc (absent (cdr want) names (if (flag-p names (car want)) acc (cons (cat (car want) ": not found") acc)))))
+
+  ;; The names of want that have lacks.
+  (def missing ((want (list str)) (have (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null want) acc) ((has have (car want)) (missing (cdr want) have acc)) (t (missing (cdr want) have (cons (car want) acc)))))
+
+)
