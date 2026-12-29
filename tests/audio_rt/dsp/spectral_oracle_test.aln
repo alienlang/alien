@@ -9,15 +9,17 @@
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.ir :as ir)
   (import audio_rt.sched :as sc)
+  (import audio_rt.nodes_fft :as nfft)
   (import audio_rt.nodes_spectral :as nsp)
   (import audio_rt.kernels_w4 :as kw4)
   (import audio_rt.emit_wasm :as ew)
   (import audio_rt.emit_x64 :as ex)
   (import audio_rt.obj_common :as oc)
-  (import audio_rt_test_helpers :only (u32-at))
+  (import audio_rt_test_helpers :only (u32-at rep-f))
   (import audio_rt_host_helpers :only (find-qemu))
   (import audio_rt_pool_helpers :only (SubJob SubRes job require-ordered))
   (import compiler.check_helpers :only (patch-u32-le u64-at))
+  (import dsp.sample_helpers :only (impulse lists-near vec-samples))
   (import dsp.spectral_oracle_native :only (bytes-ok run-blocks run-native-backend))
   (import dsp.spectral_oracle_native :as native)
   (import dsp.spectral_oracle_tasks :as tasks)
@@ -245,15 +247,51 @@
         (fx+ (fx+ (spectral-case h dir (cat (nth 0 r) " fused") (funcall make t) (nth 2 r) (nth 3 r) "cxa")
                   (spectral-case h dir (cat (nth 0 r) " unfused") (funcall make nil) (nth 2 r) (nth 3 r) "nb"))
              (if (null (cdr rows)) 0 (spectral-cases h dir (cdr rows)))))))
+  ;; An impulse at frame 0 produces one silent block, then the exact stereo IR
+  ;; shifted by 128 frames. Allow only the rounding error of the binary32 FFTs.
+  (def- conv-impulse-blocks ((p sc/Program) (st sc/SchedState) (irs (pair f64-vec f64-vec))
+                            (b i64) (zero (list f64))) -> bool !io
+    (if (fx= b 9) t
+      (let* ((lead (fx= b 0))
+             (ins (if lead (list (impulse 128 1.0) (impulse 128 -1.0)) (list zero zero)))
+             (out (sched-block p st ins 128)) (ys (sc/schedout-outs out))
+             (lo (fx* (fx- b 1) 128)) (hi (fx+ lo 128))
+             (left (if lead zero (vec-samples (car irs) lo hi)))
+             (right (if lead zero (vec-samples (cdr irs) lo hi))))
+        (if (and (lists-near (car ys) left 2.0e-6)
+                 (lists-near (cadr ys) right 2.0e-6))
+          (conv-impulse-blocks p (sc/schedout-state out) irs (fx+ b 1) zero)
+          (progn (print-err (cat "[FAIL] spectral_oracle: W4 impulse at block " (str b))) nil)))))
+  ;; Run all nine blocks of the shipped eight-partition kernel for either profile.
+  (def- check-conv-impulse ((fused bool)) -> bool !io
+    (let* ((p (kw4/w4-conv-reverb-short fused))
+           (irs (nsp/make-synth-room-ir 1024 48000.0)))
+      (conv-impulse-blocks p (sched-start p 48000 nil)
+        (cons (car irs) (f64-vec-scale (cdr irs) -1.0)) 0 (rep-f 128 0.0 nil))))
+  ;; A real delta at index 0 has exactly 1 + 0i in every DFT bin.
+  (def- delta-bins ((re (list f64)) (im (list f64)) (i i64)) -> bool !io
+    (cond
+      ((fx= i 64) (and (null re) (null im)))
+      ((and (not (null re)) (not (null im)) (f64= (car re) 1.0) (f64= (car im) 0.0))
+       (delta-bins (cdr re) (cdr im) (fx+ i 1)))
+      (t (print-err (cat "[FAIL] spectral_oracle: delta DFT bin " (str i))) nil)))
+  ;; Flush the FFT's one-block latency to read all 64 real and imaginary bins.
+  (def- check-delta-dft ((fused bool)) -> bool !io
+    (let* ((p (nfft/fft-test-program 64 nil fused)) (zero (rep-f 64 0.0 nil))
+           (a (sched-block p (sched-start p 48000 nil) (list (impulse 64 1.0) zero) 64))
+           (ys (sc/schedout-outs (sched-block p (sc/schedout-state a) (list zero zero) 64))))
+      (delta-bins (car ys) (cadr ys) 0)))
   ;; Check guards and live parity independently of any one host tool.
   (def check-spectral () -> i64 (!io !fs !fs-ro !exec !try)
     (cond
       ((not (check-w4-nparts-guard)) (print-err "[FAIL] spectral_oracle: w4-conv non-positive n-parts guard failed") 1)
       ((not (check-object-cuts)) (print-err "[FAIL] spectral_oracle: a truncated object counts as complete") 1)
       ((not (check-pool-surplus)) (print-err "[FAIL] spectral_oracle: pool error does not name the doubled job") 1)
+      ((not (and (check-conv-impulse t) (check-conv-impulse nil))) 1)
+      ((not (and (check-delta-dft t) (check-delta-dft nil))) 1)
       (t (sh/with-temp-dir "adsp_spec_oracle"
         (lambda ((dir str)) (spectral-cases (hosts "spectral_oracle_test" "bun") dir
-          (list (list "W4 convolution" kw4/w4-conv-reverb-short 48000 4) (list "W5 Freeverb" kw4/w5-freeverb 48000 16)
+          (list (list "W4 convolution" kw4/w4-conv-reverb-short 48000 9) (list "W5 Freeverb" kw4/w5-freeverb 48000 16)
                 (list "log-mel" kw4/w4-logmel 16000 5) (list "W10a music chain" kw4/w10a-music-chain 48000 2)))))))))
 ;; Importers use the shared host helpers without pulling in the executable entry point.
 (defmacro spectral-main () '(dsp.spectral_oracle_test/check-spectral))
