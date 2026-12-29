@@ -7,6 +7,7 @@
 ;;; 5. Killing the driver or the supervisor ends every child and removes all staging, even a stopped child that ignores
 ;;;    SIGTERM and even when the supervisor dies after the last job was dispatched. Inherited shell options and exported
 ;;;    Bash functions do not disturb the pool, and 64 distinct output directories build in one batch.
+;;; 6. The supervisor starts under any PATH, and its shell text avoids a `kill` form that dash, `/bin/sh` on Ubuntu, rejects.
 ;;; Children that must overlap wait on FIFOs, so no check depends on timing.
 
 (import sh :as sh)
@@ -273,7 +274,18 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
             (report um-ok "restrictive umask 0200/0400 does not break the supervisor FIFO" (cat (nth 2 ru1) (nth 2 ru2))))
       0)))
 
-;; Case 6: a rerun over thousands of existing outputs, whose names together exceed any argument-list limit, still reaches
+;; Case 6: programs are found under any PATH, and signals to a process group use `kill -s SIG -- -PGID`. dash reads the `--`
+;; of `kill -SIG -- -PGID` as a process id and fails. Where `/bin/sh` is Bash only the text check can see that.
+(def- t-shell ((tmp str)) -> i64 (!io !fs !exec)
+  (let* ((d (cat tmp "/sh")) (_ (shx (cat "mkdir -p '" d "/out'")))
+         (_m (put-file (cat d "/m") (mk-progs d (cat d "/out") 0 1 nil)))
+         (r (shx (cat "for p in PATH=/usr/bin PATH=/bin PATH=/nonexistent PATH= -uPATH; do /usr/bin/env \"$p\" build/alien --batch '" d
+                      "/m' >/dev/null || { echo \"failed with $p\" >&2; exit 1; }; done")))
+         (k (shx "grep -v '^ *;' tools/alien_cli/xa_cli_batch.aln | grep -E 'kill +-[^s ][^ ]* +--'")))
+    (fx+ (report (and (fx= (nth 0 r) 0) (no-stage d)) "a batch runs with a minimal, wrong, empty or missing PATH" (nth 2 r))
+         (report (and (fx= (nth 0 k) 1) (equal (nth 1 k) "")) "batch shell text signals process groups only with kill -s" (nth 1 k)))))
+
+;; Case 7: a rerun over thousands of existing outputs, whose names together exceed any argument-list limit, still reaches
 ;; the alias check on its last line.
 (def- mk-rerun ((d str) (pad str) (i i64) (acc (list str))) -> str !fs
   (if (fx<= i 0)
@@ -282,7 +294,7 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
       (put-file o "old")
       (mk-rerun d pad (fx- i 1) (cons (cat d "/p0.aln\t" o "\n") acc)))))
 
-;; Runs case 6.
+;; Runs case 7.
 (def- t-rerun ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((a (cat tmp "/big")) (d (cat a "/" (xs 200 nil) "/" (xs 200 nil))) (_ (shx (cat "mkdir -p '" d "'")))
          (_p (put-file (cat d "/p0.aln") (prog 0 0)))
@@ -296,6 +308,6 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "alien-p2f"
     (lambda ((tmp str)) -> i64
-      (let ((bad (sum-list (list (t-identity tmp) (t-reject tmp) (t-pool tmp) (t-rerun tmp)) 0)))
+      (let ((bad (sum-list (list (t-identity tmp) (t-reject tmp) (t-pool tmp) (t-shell tmp) (t-rerun tmp)) 0)))
         (print (if (fx= bad 0) "[PASS] p2f batch frontend" (cat "[FAIL] p2f batch frontend: " (str bad) " failed")))
         (if (fx= bad 0) 0 1)))))

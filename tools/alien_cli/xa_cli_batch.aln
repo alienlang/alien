@@ -230,6 +230,7 @@
 ;; Argv that runs `script` in `/bin/sh` without inherited shell options (an exported `SHELLOPTS=errexit` would end the
 ;; script early), exported Bash functions (`BASH_FUNC_kill%%` and friends, which a Bash `/bin/sh` would honor) or
 ;; `ALIEN_STDLIB_CACHE`, whose linker workers are outside the `--jobs` budget. Every batch shell script goes through here.
+;; `/bin/sh` is dash on Debian and Ubuntu, where `kill -KILL -- -PGID` is an error but `kill -s KILL -- -PGID` works.
 (def- xac-batch-sh-argv ((script str) (args xac-StrList)) -> xac-StrList
   (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "ALIEN_STDLIB_CACHE" "/bin/sh" "-c"
             (cat "unset -f kill echo printf read sleep wait rmd '[' test zap 2>/dev/null; " script) "_") args))
@@ -241,7 +242,7 @@
 
 ;; Shell function `zap sig`: signal every other process in the supervisor's group, found in `/proc/*/stat` after the last
 ;; `) ` so a command name with spaces cannot shift the fields. The supervisor cannot signal its whole group with
-;; `kill -KILL -- "-$$"`, because that would kill the supervisor before it could reap children or remove staging.
+;; `kill -s KILL -- "-$$"`, because that would kill the supervisor before it could reap children or remove staging.
 (def- xac-batch-zap-sh () -> str
   "zap() { z=$1; for s in /proc/[0-9]*/stat; do IFS= read -r l <\"$s\" 2>/dev/null || continue; q=${l%% *}; set -- ${l##*) }; if [ \"$3\" = $$ ] && [ \"$q\" != $$ ]; then kill -\"$z\" \"$q\" 2>/dev/null; fi; done; }; ")
 
@@ -251,21 +252,22 @@
 ;; on the FIFO, where a report may land between the `J`, `A` and `B` lines of a job; the supervisor reaps each worker
 ;; before forwarding its report, and answers `Q` with `ALL_OK pid`. Its death therefore gives the driver EOF at once,
 ;; even after the last job was dispatched. `X` (the relay saw the driver die) or end of input without `DONE` makes it
-;; end every other group member, reap them and remove the staging directories.
+;; end every other group member, reap them and remove the staging directories. The relay gets the driver pipe as descriptor
+;; 4 because dash points descriptor 0 of a background job at /dev/null before it applies `<&0`.
 (def- xac-batch-sh () -> str
   (cat (xac-batch-rmd-sh) (xac-batch-zap-sh)
-       "set +eu; exe=$1; shift; nd=0; ok=; j=; a=; kill -0 -- \"-$$\" 2>/dev/null || exit 1; exec 3<&0; echo \"READY $$\"; "
+       "set +eu; exe=$1; shift; nd=0; ok=; j=; a=; kill -s 0 -- \"-$$\" 2>/dev/null || exit 1; exec 3<&0; echo \"READY $$\"; "
        "while IFS= read -r c <&3; do case $c in "
        "\"S \"*) nd=$((nd+1)); d=${c#S }; eval \"d$nd=\\$d\";; "
        "\"F \"*) exec 3<>\"${c#F }\"; "
-       "( while IFS= read -r l; do printf '%s\\n' \"$l\" >&3 || break; done; echo X >&3 ) <&0 >&- & echo POOL;; "
+       "{ ( while IFS= read -r l; do printf '%s\\n' \"$l\" >&3 || break; done; echo X >&3 ) <&4 4<&- >&- & } 4<&0; echo POOL;; "
        "\"R \"*) r=${c#R }; i=${r%% *}; case $i in *[!0-9]*|'') break;; esac; eval \"wait \\${w$i:-0}\" 2>/dev/null; echo \"$r\";; "
        "\"J \"*) j=${c#J };; \"A \"*) a=${c#A };; "
        "\"B \"*) p=${c#B }; "
        "( if ALIEN_POOL_MAX_WORKERS=${j#* } \"$exe\" \"$@\" --file \"$a\" --out-elf \"$p.bin\" </dev/null >\"$p.out\" 2>\"$p.err\" 3>&-; "
        "then rc=0; else rc=$?; fi; echo \"R ${j%% *} $rc\" >&3 ) </dev/null >&- & eval \"w${j%% *}=\\$!\";; "
        "Q) echo \"ALL_OK $$\";; DONE) ok=1; break;; *) break;; esac; done; [ -z \"$ok\" ] || exit 0; "
-       "exec 2>/dev/null; trap '' TERM; kill -TERM -- \"-$$\"; sleep 1; zap KILL; wait; "
+       "exec 2>/dev/null; trap '' TERM; kill -s TERM -- \"-$$\"; sleep 1; zap KILL; wait; "
        "i=0; while [ $i -lt $nd ]; do i=$((i+1)); eval \"d=\\$d$i\"; printf '%s\\n' \"$d\"; done | rmd 5 >/dev/null"))
 
 ;; Order jobs by source size, largest first, then manifest order.
@@ -329,7 +331,7 @@
     (if (and (eq (at rr 0) 'ok) (fx= (length (map-keys (at rr 1))) (length jobs)) (xac-batch-ack h pgid))
       (cons t (at rr 1))
       (progn
-        (sys-exec (xac-batch-sh-argv "kill -KILL -- \"-$1\" 2>/dev/null" (list (str pgid))) "")
+        (sys-exec (xac-batch-sh-argv "kill -s KILL -- \"-$1\" 2>/dev/null" (list (str pgid))) "")
         (cons nil "the batch supervisor failed")))))
 
 ;; Newline-terminated staging directory names.
