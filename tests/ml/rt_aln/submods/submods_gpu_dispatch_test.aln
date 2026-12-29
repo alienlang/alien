@@ -17,7 +17,7 @@
 ;; Every assertion contributes exactly one check or terminates the process with its name.
 (def- check (name expected actual)
   (if (equal expected actual) 1
-    (error (cat "GPU_ASSERT " name " expected " (str expected) " got " (str actual)))))
+    (error (cat "FAIL: GPU_ASSERT " name " expected " (str expected) " got " (str actual)))))
 
 ;; Assert a complete, ordered tape and clear it for the next command (not the allocator).
 (def- check-tape ((d tape/Tape) (name str) (expected str)) -> i64 (!fs !fs-ro)
@@ -347,6 +347,51 @@
       ("simdgroup-tile" "#ifndef ALIEN_NO_SIMDGROUP_MATRIX" "873e8287436b8656c42c6ec16c750c46a0a4bd4dd0031e45c7a7cb4020520f50")
       ("gemm-f32-sg" "kernel void alien_gemm_f32_sg(" "b04980af4ba0d353b6a4b03339bdcea68c069720871e8158d134f8ee203a441a")
       ("gemm-f16-sg" "kernel void alien_gemm_f16_sg(" "1e25b2aa073e11dbda80b2277bbb9d08f88a9894476fecaa5c4fcf413facac19"))))
+
+;; Status, pipeline, grid and threadgroup of one plan, so a limit row checks more than its code.
+(def- plan-shape ((q p/Plan)) -> (list i64)
+  (list (p/plan-code q) (p/plan-pipeline q) (p/plan-gx q) (p/plan-gy q) (p/plan-tx q) (p/plan-ty q)))
+
+;; Plan codes of GEMMs over the same three buffers.
+(def- map-codes ((s c/Session) (hs (list int)) (rows (list (list int)))) -> (list i64)
+  (if (null rows) nil (cons (p/plan-code (p/plan-op s 'gemm hs (car rows))) (map-codes s hs (cdr rows)))))
+
+;; The native-free driver can own buffers no device here could, which lets the widest Metal
+;; dimension and allocation run instead of stopping at a buffer the fixture happened to pick.
+;; Vulkan's element count has no such buffer -- a f32 buffer that wide is itself past the
+;; allocation limit -- so its accepted side is the buffer refusal that follows the count
+;; check, and one element more earns the extent refusal the count check exists to give.
+(def- test-plan-limits () -> i64
+  (let* ((d (make-stress 1))
+         (wide (allocate-four d (c/new-session 1 t 1 2 #() 0 0 4096 nil) 17179869184 nil))
+         (add (p/plan-op (car wide) 'add (take 3 (cdr wide)) '(4294966783)))
+         (small (allocate-four d (c/new-session 1 nil 1 2 #() 7 3 4096 nil) 64 nil))
+         (sg (allocate-four d (c/new-session 1 t 1 2 #() 0 0 4096 t) 16384 nil))
+         (full (c/alloc-buffer d (c/new-session 1 t 1 2 #() 0 0 4096 nil) 1152921504606842880))
+         (slot (c/resolve-slot (car full) (cdr full))))
+    (+ (check "m-dim-at-limit" '(0 11 16777214 1 256 1) (plan-shape add))
+      (check "m-dim-at-limit-words" 4294966783 (bytes-u32-at (p/plan-bytes add) 0))
+      (check "m-dim-past-limit" -7 (p/plan-code (p/plan-op (car wide) 'add (take 3 (cdr wide)) '(4294966784))))
+      (check "v-count-at-limit" -2 (p/plan-code (p/plan-op (car small) 'rmsnorm (take 3 (cdr small)) '(2147483647 1 0))))
+      (check "v-count-past-limit" -7 (p/plan-code (p/plan-op (car small) 'rmsnorm (take 3 (cdr small)) '(2147483648 1 0))))
+      ;; Each GEMM operand passes 2^31 - 1 elements alone, so each must be counted before any buffer is compared.
+      (check "v-gemm-count-a-b-out" '(-7 -7 -7)
+             (map-codes (car small) (take 3 (cdr small)) '((2 1 1073741824 0 0) (1 2 1073741824 0 0) (32768 65536 1 0 0))))
+      (check "v-gemm-counts-at-limit" '(-2)  (map-codes (car small) (take 3 (cdr small)) '((1 1 2147483647 0 0))))
+      (check "v-dim-at-limit" -2 (p/plan-code (p/plan-op (car small) 'add (take 3 (cdr small)) '(2147483647))))
+      (check "m-alloc-at-limit" '(1152921504606842880 1152921504606842880)
+             (if slot (list (c/slot-bytes slot) (c/slot-physical slot)) nil))
+      (check "m-alloc-past-limit" -3 (cdr (c/alloc-buffer d (car full) 1152921504606842881)))
+      ;; SIMD-group GEMM wants 16 on every side, and 15 on any one of them keeps the scalar
+      ;; pipeline with its 16 by 16 threadgroup rather than the group tile.
+      (check "m-sg-exactly-16" '(0 16 1 1 128 1)
+             (plan-shape (p/plan-op (car sg) 'gemm (take 3 (cdr sg)) '(16 16 16 0 0))))
+      (check "m-sg-m-15" '(0 0 1 1 16 16)
+             (plan-shape (p/plan-op (car sg) 'gemm (take 3 (cdr sg)) '(15 16 16 0 0))))
+      (check "m-sg-n-15" '(0 0 1 1 16 16)
+             (plan-shape (p/plan-op (car sg) 'gemm (take 3 (cdr sg)) '(16 15 16 0 0))))
+      (check "m-sg-k-15" '(0 0 1 1 16 16)
+             (plan-shape (p/plan-op (car sg) 'gemm (take 3 (cdr sg)) '(16 16 15 0 0)))))))
 
 ;; Real calls and tape assertions share the same backend selection.
 (def- invoke ((d tape/Tape) (s c/Session) (op sym) (hs (list int)) (ps (list int))) -> (pair c/Session i64) (!fs !fs-ro)
@@ -837,7 +882,8 @@
                          (tape/reset-tape file)
                          (let ((vk-errors (test-vk-errors file raw)))
                            (tape/reset-tape file)
-                           (+ v metal vk-errors (test-metal-errors file) (test-handles) (test-numeric-edges) (test-msl-source)
+                           (+ v metal vk-errors (test-metal-errors file) (test-handles) (test-numeric-edges)
+                              (test-msl-source) (test-plan-limits)
                              (test-round-two file raw)
                              (check "m-default" 0 (m/mtl-ordinal "metal"))
                            (check "m-ordinal-leading-zero" 12 (m/mtl-ordinal "metal:0012"))

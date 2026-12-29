@@ -630,6 +630,38 @@
                   (w/make-dwcfg 1 0 0 0 0 0 1 0 4 0 0 120 nil 0 nil nil) 0)
             (list "i64 offsets" (w/dwcfg-with-sparse-offset-dtype g 4) 0)))))))
 
+;; The plan of a config that must succeed, naming the config when it doesn't.
+(def- limit-plan ((label str) (g w/DwCfg)) -> w/DwPlan
+  (let* ((r (w/dw-plan g)) (p (cdr r)))
+    (if (null p) (error (cat "FAILED: " label " got status " (str (car r)))) p)))
+;; One input slice's width, so a cap row reads the layout the accepted count produced.
+(def- slice-width ((label str) (g w/DwCfg) (col i64)) -> int
+  (let ((at (w/dwplan-input-at (limit-plan label g)))) (- (nth (fx+ col 1) at) (nth col at))))
+
+;; The plan caps the guard rows only crossed: a frame and a table row of exactly ptrdiff,
+;; and id capacities that fill a whole 64 GiB slice. One more of any of them is refused, and
+;; i32 offsets top out well below the word cap, at a slice the alignment rounds to 16 GiB.
+(def- test-plan-limits () -> i64
+  (let* ((g (cfg)) (wide (w/dwcfg-with-sparse-offset-dtype g 4)))
+    (total
+      (list
+        (same "frame at ptrdiff plans"
+              (w/dwplan-input-bytes (limit-plan "frame at ptrdiff" (w/dwcfg-with-max-frame-bytes g 9223372036854775807))) 1792)
+        (same "frame past ptrdiff refuses" (car (w/dw-plan (w/dwcfg-with-max-frame-bytes g 9223372036854775808))) -4)
+        (same "sparse ids at words plan" (slice-width "sparse ids at words" (w/dwcfg-with-max-sparse-ids wide 8589934592) 2) 68719476736)
+        (same "sparse ids past words refuse" (car (w/dw-plan (w/dwcfg-with-max-sparse-ids wide 8589934593))) -4)
+        (same "history ids at words plan" (slice-width "history ids at words" (w/dwcfg-with-max-uhm-ids g 8589934592) 4) 68719476736)
+        ;; Staging holds 8 bytes per history id, after its prefix.
+        (same "history ids at words stage 64 GiB"
+              (w/dwplan-stage-bytes (limit-plan "history ids at words" (w/dwcfg-with-max-uhm-ids g 8589934592))) 68719477504)
+        (same "history ids past words refuse" (car (w/dw-plan (w/dwcfg-with-max-uhm-ids g 8589934593))) -4)
+        (same "i32 sparse ids at limit plan" (slice-width "i32 sparse ids at limit" (w/dwcfg-with-max-sparse-ids g 2147483647) 2) 17179869184)
+        (same "i32 sparse ids past limit refuse" (car (w/dw-plan (w/dwcfg-with-max-sparse-ids g 2147483648))) -4)
+        (same "row at ptrdiff plans"
+              (w/dwplan-input-bytes (limit-plan "row at ptrdiff" (w/dwcfg-with-table-rows g (list 9223372036854775807 5)))) 1792)
+        (same "row past ptrdiff refuses"
+              (car (w/dw-plan (w/dwcfg-with-table-rows g (list 9223372036854775808 5)))) -1)))))
+
 ;; The status of decoding one bent frame under the default config.
 (def- decode-status ((s str)) -> i64 (car (w/dw-decode-frame (plan-of (cfg)) (cfg) s)))
 (def- decode-cases ((xs (list any))) -> i64
@@ -1945,7 +1977,7 @@
 
 ;; Every section; any failed expectation raises before the count prints.
 (def main () -> i64 !io
-  (let ((n (total (list (test-scalars) (test-plan) (test-decode) (test-submit) (test-cpu) (test-prefetch)
+  (let ((n (total (list (test-scalars) (test-plan) (test-plan-limits) (test-decode) (test-submit) (test-cpu) (test-prefetch)
                         (test-repeat) (test-input-errors) (test-unstarted) (test-create-failures)
                         (test-backend) (test-cuda) (test-cuda-errors) (test-cuda-destroy) (test-scheduler)
                         (test-sources) (test-file-stream) (test-fork) (test-edge-shapes)
@@ -1955,7 +1987,7 @@
                         (test-mock-drain-strictness) (test-h1-builders) (test-producer-phases)
                         (test-partial-paused) (test-scaling) (test-destroy-stages)
                         (test-string-limits) (test-paused-stream) (test-failed-store) (test-round6) (test-round7) (test-round8) (test-round9)))))
-    (if (fx= n 7997) nil (error "FAILED: required check count (codec parity must run)"))
+    (if (fx= n 8008) nil (error "FAILED: required check count (codec parity must run)"))
     (print (cat "SUBMODS_DW_STREAM PASS " (str n)))
     0))
 
