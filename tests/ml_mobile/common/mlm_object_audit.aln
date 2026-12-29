@@ -748,7 +748,7 @@
   (def- fs-macho-dead-strip-check ((dir str) (lnm (? str)) (lod (? str)))
     -> (pair i64 i64) (!io !fs !fs-ro !exec)
     (let ((lld (tc/find-llvm-bin "LD64_LLD" "ld64.lld"))
-          (cc (sh/sys-which "clang")))
+          (cc (tc/find-clang)))
       (if (or (null lld) (null cc) (null lnm) (null lod))
         (progn
           (print "[SKIP] Mach-O -dead_strip link check: ld64.lld/clang/llvm-nm/llvm-objdump not all installed")
