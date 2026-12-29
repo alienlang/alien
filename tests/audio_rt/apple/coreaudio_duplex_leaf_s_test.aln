@@ -163,18 +163,53 @@
             rows))
     (len rows)))
 
+;; Faults the boundary driver isolates. The parity rows use full records, empty admission
+;; counters, eight-frame FIFOs, valid timestamps with a second bit, a negative capture failure and lists
+;; that name every speaker, so these faults need their own rows.
+(def- boundary-mutations () -> (list (tuple str str str str))
+  (list (vec "setup ignores a failed initialization" "setup" "max_frames) rate) 0) 1 0))))" "max_frames) rate) 0) 1 1))))")
+        (vec "small FIFO refused" "setup" "(if (= (call-leaf adsp_s_sh_fifo_ok far_fifo"
+             "(if (< (field-get spsc_fifo cap_frames far_fifo 0) 8) (return 0))\n        (if (= (call-leaf adsp_s_sh_fifo_ok far_fifo")
+        (vec "short stats record counts errors" "admission" "(and (!= err 0) (>= (len stats) (sizeof shim_stats)))"
+             "(and (!= err 0) (>= (len stats) 95))")
+        (vec "long stats record doesn't count errors" "admission" "(and (!= err 0) (>= (len stats) (sizeof shim_stats)))"
+             "(and (!= err 0) (= (len stats) (sizeof shim_stats)))")
+        (vec "long stats record misses the unready" "admission"
+             "(if (>= (len stats) (sizeof shim_stats)) (atomic-xadd-u64! stats (offsetof shim_stats callbacks_rejected_unready) 1 :relaxed))"
+             "(if (= (len stats) (sizeof shim_stats)) (atomic-xadd-u64! stats (offsetof shim_stats callbacks_rejected_unready) 1 :relaxed))")
+        (vec "error counter starts over" "admission"
+             "(atomic-xadd-u64! stats\n              (if (= err -50) (offsetof shim_stats callbacks_bad_buffers) (offsetof shim_stats callbacks_oversized)) 1 :relaxed))"
+             "(put-u64! stats\n              (if (= err -50) (offsetof shim_stats callbacks_bad_buffers) (offsetof shim_stats callbacks_oversized)) 1))")
+        (vec "timestamp needs a second bit" "admission"
+             "(if (or (ptr-null? ts) (= (bit-and (field-get adsp_ca_timestamp flags ts) 1) 0))"
+             "(if (or (ptr-null? ts) (or (= (bit-and (field-get adsp_ca_timestamp flags ts) 1) 0) (= (bit-and (field-get adsp_ca_timestamp flags ts) 2) 0)))")
+        (vec "positive capture failure renders" "capture" "(if (= failed 0) (return))" "(if (>= failed 0) (return))")
+        (vec "silencing reads past the list" "finish" "(let ((count i64 (call-leaf list-count list)) (c i64 0) (m i64 mask))"
+             "(let ((count i64 (if (< (call-leaf list-count list) 0) (call-leaf list-count list) (+ (call-leaf list-count list) 1))) (c i64 0) (m i64 mask))")))
+
 ;; Execute the host object and its mutants against the same oracle.
 (def- run-native ((root str) (target str) (dir str) (src str) (obj str) (shim str) (cc str))
     -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((drv (sh/path-join dir "driver.o"))
-         (bin (sh/path-join dir "parity")))
+         (bin (sh/path-join dir "parity"))
+         (edge (sh/path-join dir "boundary.o"))
+         (edge-bin (sh/path-join dir "boundary")))
     (checked (driver-cmd root (list "--verify-ir" "--strict-types" "--caps" "ffi,io" "-O2") target
                          (sh/path-join root "tests/audio_rt/bridges/coreaudio_duplex_leaf_driver.aln") drv))
+    (checked (driver-cmd root (list "--verify-ir" "--strict-types" "--caps" "ffi,io" "-O2" "--lib-dir" (sh/path-join root "tests/audio_rt/bridges"))
+                         target (sh/path-join root "tests/audio_rt/apple/coreaudio_duplex_boundary_driver.aln") edge))
     (let ((result (run-leaf cc drv obj shim bin)))
       (need! (and (= (at result 0) 0) (equal (s/trim (at result 1)) "3072 cases matched"))
              (cat "CoreAudio duplex parity failed\n" (at result 1) (at result 2))))
-    (let ((killed (kill-mutants root target dir (read-file src) cc drv shim)))
-      (print (cat "[OK] CoreAudio duplex: 3072 differential cases, " (str killed) " mutation kills"))
+    (let ((result (run-leaf cc edge obj shim edge-bin)))
+      (need! (and (= (at result 0) 0) (equal (s/trim (at result 1)) "boundary cases matched"))
+             (cat "CoreAudio duplex boundary failed\n" (at result 1) (at result 2))))
+    (let* ((killed (kill-mutants root target dir (read-file src) cc drv shim))
+           (mutant (sh/path-join dir "boundary_mutant.als")) (mutant-obj (sh/path-join dir "boundary_mutant.o"))
+           (edges (kill-faults mutant (read-file src) (boundary-mutations)
+                    (lambda () -> (tuple i64 str str)
+                      (progn (compile-leaf root mutant target mutant-obj) (run-leaf cc edge mutant-obj shim edge-bin))))))
+      (print (cat "[OK] CoreAudio duplex: 3072 differential cases, boundary rows, " (str (fx+ killed edges)) " mutation kills"))
       0)))
 
 ;; Each fault makes the callback read a list that may be invalid.

@@ -33,9 +33,11 @@
   (def- trace ((text str)) -> i64 !io (progn (write-stdout (cat text " ")) 0))
 
   ;; Fail a call in the scenario that is named after it, or both a query and the cleanup after it. SDK errors may have
-  ;; either sign.
+  ;; either sign, and the -neg and -pos scenarios say which sign this run uses.
   (def- status ((name str)) -> i64 !ffi
     (cond ((and (scenario-p "failed-cleanup") (or (equal name "get-14-0") (equal name "dispose-error"))) -50)
+          ((scenario-p (cat name "-neg")) -7)
+          ((scenario-p (cat name "-pos")) 7)
           ((scenario-p name) (if (equal name "dispose-error") -50 7))
           (t 0)))
 
@@ -98,7 +100,7 @@
         (cond ((and slice (scenario-p "larger-slice")) (ffi-write-i32 data 0 257))
               ((and slice (scenario-p "smaller-slice")) (ffi-write-i32 data 0 128))
               (slice nil)
-              ((and output (or (scenario-p "device-rate") (scenario-p "get-8-2"))) (ffi-write-f64 data 0 44100.0))
+              ((and output (or (scenario-p "device-rate") (scenario-p "get-8-2") (scenario-p "get-8-2-neg"))) (ffi-write-f64 data 0 44100.0))
               ((and input (scenario-p "client-rate")) (ffi-write-f64 data 0 44100.0))
               ((and input (scenario-p "client-flags"))
                (ffi-write-i32 data 12 (fxor (sdk-value "kAudioFormatFlagIsFloat") (sdk-value "kAudioFormatFlagIsPacked"))))
@@ -131,19 +133,26 @@
   (export-c "adsp_test_free" fake-free ((p c-ptr)) -> void)
 
   ;; Call the installed callback with the SDK's signature, and show its result and the flags that it leaves.
-  (def- render ((flags int) (ts int) (buffers int)) -> i64 (!io !ffi)
+  (def- render ((flags int) (ts int) (buffers int) (bus i64) (frames i64)) -> i64 (!io !ffi)
     (ffi-write-i32 (at-off 240) 0 5)
     (let ((rc (abi/call (c-fn (c-ptr c-ptr c-ptr u32 u32 c-ptr) -> i32) (ffi-read-ptr (at-off 96) 0) (ffi-read-ptr (at-off 96) 8)
-                flags ts 3 64 buffers)))
+                flags ts bus frames buffers)))
       (trace (cat "-> " (str rc) (words (at-off 240) 0 4)))))
 
-  ;; Render once with everything the SDK can pass and once with nothing.
-  (def- render-both () -> i64 (!io !ffi)
+  ;; Render with everything, with an empty but present buffer list, with each optional argument on
+  ;; its own, and with nothing. Bus numbers differ from the frame counts, so a swapped pair shows.
+  (def- render-cases () -> i64 (!io !ffi)
     (ffi-write-f64 (at-off 128) 0 1234.5)
     (ffi-write-i32 (at-off 128) 56 (fxor (sdk-value "kAudioTimeStampSampleTimeValid") 2))
     (ffi-write-i32 (at-off 192) 0 2)
-    (render (at-off 240) (at-off 128) (at-off 192))
-    (render (ffi-null-ptr) (ffi-null-ptr) (ffi-null-ptr)))
+    (render (at-off 240) (at-off 128) (at-off 192) 3 64)
+    (ffi-write-i32 (at-off 192) 0 0)
+    (render (at-off 240) (at-off 128) (at-off 192) 6 0)
+    (render (ffi-null-ptr) (at-off 128) (ffi-null-ptr) 7 1)
+    (ffi-write-i32 (at-off 192) 0 32)
+    (render (ffi-null-ptr) (ffi-null-ptr) (at-off 192) 2 4096)
+    (render (at-off 240) (ffi-null-ptr) (ffi-null-ptr) 4 7)
+    (render (ffi-null-ptr) (ffi-null-ptr) (ffi-null-ptr) 5 64))
 
   ;; Call create with the outputs set to 9, and show what it returns and leaves in them.
   (def- create ((user int) (ctx int) (rate int) (slice int) (out int)) -> i64 (!io !ffi)
@@ -184,20 +193,24 @@
         (c-ops-destroy host)
         (run-modes (cdr modes)))))
 
-  ;; Creation without one of its required pointers, and without the optional ones.
+  ;; Creation without one of its required pointers, then with each optional output missing in turn.
+  ;; Stopping and disposal don't need the host state either.
   (def- run-arguments ((user int) (ctx int)) -> i64 (!io !ffi)
     (create (ffi-null-ptr) ctx (at-off 48) (at-off 52) (at-off 40))
     (create user (ffi-null-ptr) (at-off 48) (at-off 52) (at-off 40))
     (create user ctx (at-off 48) (at-off 52) (ffi-null-ptr))
     (create user ctx (ffi-null-ptr) (ffi-null-ptr) (at-off 40))
+    (create user ctx (ffi-null-ptr) (at-off 52) (at-off 40))
+    (create user ctx (at-off 48) (ffi-null-ptr) (at-off 40))
     (unit-op 16 user (ffi-null-ptr))
     (unit-op 16 (ffi-null-ptr) (unit))
-    (unit-op 24 user (ffi-null-ptr)))
+    (unit-op 24 user (ffi-null-ptr))
+    (unit-op 24 (ffi-null-ptr) (unit)))
 
   ;; One stream from creation to disposal.
   (def- run-stream ((user int) (ctx int)) -> i64 (!io !ffi)
     (if (fx= (create user ctx (at-off 48) (at-off 52) (at-off 40)) 0)
-      (progn (render-both) (unit-op 16 user (unit)) (unit-op 24 user (unit)))
+      (progn (render-cases) (unit-op 16 user (unit)) (unit-op 24 user (unit)))
       0))
 
   ;; Run one scenario over a stereo stream context.

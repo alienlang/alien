@@ -1,0 +1,218 @@
+;;; Boundary rows for the CoreAudio duplex leaves that the randomized parity driver doesn't isolate:
+;;; exact setup totals and record lengths, seeded telemetry, timestamp flag bits, a positive capture
+;;; failure, distinct bus widths, and a list that names fewer channels than the context has.
+
+(import driver_common
+  :only (memory-api with-scratch write-fields! fields-match? ca-buffer! ca-buffer-list! seeded-u64! seeded-u64-match? bytes-are?))
+
+(memory-api alloc release)
+(extern-c setup "adsp_s_cad_setup"
+  ((ctx c-ptr) (n i64) (vt c-ptr) (vn i64) (ptrs c-ptr) (cap u32) (far u32) (spk u32) (send u32)
+   (vt-in u32) (vt-out u32) (h-max u32) (rate u32) (max-frames u32)) -> i32)
+(extern-c admit "adsp_s_cad_admit"
+  ((ctx c-ptr) (stats c-ptr) (sn i64) (flags c-ptr) (ts c-ptr) (list c-ptr) (frames u32) (gate i32) (took i32)) -> i32)
+(extern-c capture "adsp_s_cad_capture" ((ctx c-ptr) (frames u32) (failed i32) (status i32)) -> void)
+(extern-c far-end "adsp_s_cad_far" ((ctx c-ptr) (dstats c-ptr) (dn i64) (frames u32) (got u32)) -> void)
+(extern-c chunk "adsp_s_cad_chunk"
+  ((ctx c-ptr) (n i64) (list c-ptr) (ins c-ptr) (outs c-ptr) (frames u32) (done u32)) -> u32)
+(extern-c send-block "adsp_s_cad_send" ((ctx c-ptr) (dstats c-ptr) (dn i64) (done u32)) -> void)
+(extern-c finish "adsp_s_cad_finish"
+  ((ctx c-ptr) (list c-ptr) (flags c-ptr) (frames u32) (done u32) (pushed u32)) -> void)
+
+;; One block holds everything: the context at 0, counters at 384 and 512, flags at 576, a timestamp
+;; at 608, the list at 640, four descriptors at 672, their audio at 768, and the six scratch buffers
+;; from 1024 in steps of 512. Setup's FIFOs, kernel table and pointers start at 4096.
+(def- stats-p ((p int)) -> int (+ p 384))
+(def- dstats-p ((p int)) -> int (+ p 512))
+(def- flags-p ((p int)) -> int (+ p 576))
+(def- list-p ((p int)) -> int (+ p 640))
+(def- scratch-p ((p int) (i i64)) -> int (+ p 1024 (fx* i 512)))
+
+;; Number consecutive words, so a moved or invented sample shows, and compare one run of them.
+(def- number! ((p int) (i i64) (n i64) (base i64)) -> i64 !ffi
+  (if (= i n) 0 (progn (ffi-write-i32 p (fx* i 4) (fx+ base i)) (number! p (fx+ i 1) n base))))
+(def- words? ((p int) (i i64) (vals (list i64))) -> bool !ffi
+  (or (null vals) (and (= (ffi-read-u32 p (fx* i 4)) (car vals)) (words? p (fx+ i 1) (cdr vals)))))
+
+;; One FIFO whose read index sits just before the wrap, with `fill` frames waiting.
+(def- set-fifo! ((f int) (chans i64) (cap i64) (fill i64)) -> i64 !ffi
+  (ffi-memset f 0 384)
+  (ffi-write-i64 f 0 8192)
+  (write-fields! ffi-write-i32 f (8 cap) (12 chans) (16 (fx- cap 1))
+    (128 (fxand (fx+ 4294967295 fill) 4294967295)) (256 4294967295))
+  0)
+
+;; One setup call over small FIFOs with no counter blocks. The far FIFO holds `fill` frames and the
+;; send FIFO is empty at the same wrapped index, so occupancy can't hide behind a zero read index.
+(def- setup-call ((p int) (ctx-n i64) (vt-n i64) (cap i64) (far i64) (spk i64) (send i64) (h i64) (fill i64)) -> i64 !ffi
+  (let ((far-f (+ p 4096)) (send-f (+ p 4480)) (vt (+ p 4864)) (ptrs (+ p 5008)))
+    (set-fifo! far-f far 2 fill)
+    (set-fifo! send-f send 2 0)
+    (ffi-memset vt 57 160)
+    (write-fields! ffi-write-i64 ptrs (0 8192) (8 12288) (16 16384) (24 far-f) (32 send-f) (40 0) (48 0))
+    (ffi-memset p 77 336)
+    (setup p ctx-n vt vt-n ptrs cap far spk send (fx+ (fx+ cap far) 1) (fx+ spk send) h 1 1234)))
+
+;; Setup accepts the largest buses the kernel can name and the smallest FIFOs, and it leaves a
+;; poisoned context alone when either record is a byte short or a total is one channel over.
+(def- setup-ok? ((p int)) -> bool !ffi
+  (and (= (setup-call p 320 144 15 16 16 16 4096 2) 1)
+       (fields-match? = ffi-read-u32 p (0 2) (12 4096) (16 15) (20 16) (24 16) (28 16) (32 1) (192 1234))
+       (fields-match? = ffi-read-i64 p (184 8192) (200 12288) (208 16384) (232 0) (304 0) (312 0))
+       (bytes-are? (+ p 40) 0 144 57)
+       (= (setup-call p 328 152 15 16 16 16 4096 2) 1)
+       (= (setup-call p 319 144 15 16 16 16 4096 2) 0) (bytes-are? p 0 336 77)
+       (= (setup-call p 320 143 15 16 16 16 4096 2) 0) (bytes-are? p 0 336 77)
+       (= (setup-call p 320 144 16 16 16 16 4096 2) 0) (bytes-are? p 0 336 77)
+       (= (setup-call p 320 144 15 16 17 16 4096 2) 0)
+       (= (setup-call p 320 144 15 16 16 16 4097 2) 0)
+       (= (setup-call p 320 144 15 16 16 16 4096 3) 0)
+       (= (setup-call p 320 144 1 1 1 1 1 0) 1)))
+
+;; Four sound descriptors in memory, of which the list names two by default.
+(def- set-bufs! ((p int) (c i64)) -> i64 !ffi
+  (if (= c 4) 0
+    (progn (ca-buffer! (+ p 672 (fx* c 16)) (+ p 768 (fx* c 64)) 64) (set-bufs! p (fx+ c 1)))))
+
+;; A fresh two-speaker context with known audio, scratch and counters.
+(def- reset! ((p int)) -> i64 !ffi
+  (ffi-memset p 0 4096)
+  (write-fields! ffi-write-i32 p (12 16) (16 3) (20 2) (24 2) (28 3) (192 3))
+  (write-fields! ffi-write-i64 p (232 (scratch-p p 0)) (240 (scratch-p p 1)) (248 (scratch-p p 2))
+    (256 (scratch-p p 3)) (264 (scratch-p p 4)) (272 (scratch-p p 5)) (304 (stats-p p)) (312 (dstats-p p)))
+  (set-bufs! p 0)
+  (ca-buffer-list! (list-p p) (+ p 672) 2)
+  (number! (+ p 768) 0 64 7000))
+
+;; Telemetry needs the whole stats record, and the counters it touches grow from their seeds
+;; instead of starting over. Oversized and bad lists count in different places.
+(def- stats-lengths? ((p int)) -> bool !ffi
+  (let ((st (stats-p p)))
+    (reset! p)
+    (seeded-u64! st 0 12 1000 31)
+    (and (= (admit p st 95 (flags-p p) 0 0 4 3 0) -10863) (= (ffi-read-u64 st 8) 1031)
+         (= (admit p st 96 (flags-p p) 0 0 4 3 0) -10863)
+         (= (admit p st 104 (flags-p p) 0 0 4 3 0) -10863) (= (ffi-read-u64 st 8) 1033)
+         (= (admit p st 95 (flags-p p) 0 0 4 0 0) -50) (= (ffi-read-u64 st 40) 1155)
+         (= (admit p st 96 (flags-p p) 0 0 4 0 0) -50)
+         (= (admit p st 104 (flags-p p) 0 0 4 0 0) -50)
+         (= (admit p st 96 (flags-p p) 0 0 17 0 0) -10874)
+         (= (ffi-read-u32 p 0) 4)
+         (seeded-u64-match? st 0 12 1000 31 (list 0 2 0 0 1 2 0 0 0 0 0 0)))))
+
+;; One admitted callback whose timestamp carries `flags` at `time`, after a baseline of 1064.
+(def- ts-case? ((p int) (flags i64) (time f64) (want i64) (baseline i64) (jumps i64)) -> bool !ffi
+  (reset! p)
+  (ffi-write-f64 p 280 1000.0)
+  (write-fields! ffi-write-i32 p (288 64) (292 1))
+  (ffi-write-f64 (+ p 608) 0 time)
+  (ffi-write-i32 (+ p 608) 8 flags)
+  (and (= (admit p (stats-p p) 96 (flags-p p) (+ p 608) (list-p p) 4 0 0) want)
+       (= (ffi-read-u32 p 292) baseline) (= (ffi-read-u64 (dstats-p p) 24) jumps)
+       (= (ffi-read-u32 p 288) (if (= baseline 1) 4 64))))
+
+;; Only bit 0 says the sample time is valid. The same jumping time counts with bit 0 alone or
+;; with another bit beside it, and clears the baseline when bit 0 is missing.
+(def- ts-flags? ((p int)) -> bool !ffi
+  (and (ts-case? p 1 1065.0 2 1 1) (ts-case? p 5 1065.0 2 1 1) (ts-case? p 5 1064.0 1 1 0)
+       (ts-case? p 2 1065.0 1 0 0) (ts-case? p 0 1065.0 1 0 0)))
+
+;; A capture pull can fail with either sign. Both failures silence the active prefix of every
+;; plane, invalidate the bus, leave a gap and count once, while a clean gap keeps the samples.
+(def- capture-failures? ((p int)) -> bool !ffi
+  (let ((cap (scratch-p p 0)) (val (scratch-p p 3)) (one 1065353216))
+    (reset! p)
+    (ffi-write-i32 p 12 8)
+    (number! cap 0 24 1000)
+    (number! val 0 8 2000)
+    (capture p 4 7 1)
+    (and (words? cap 0 (list 0 0 0 0 1004 1005 1006 1007 0 0 0 0 1012))
+         (words? (+ cap 64) 0 (list 0 0 0 0 1020))
+         (words? val 0 (list 0 0 0 0 2004))
+         (= (ffi-read-u32 p 0) 4) (= (ffi-read-u32 p 296) 0) (= (ffi-read-u64 (dstats-p p) 0) 1)
+         (progn
+           (reset! p)
+           (ffi-write-i32 p 12 8)
+           (number! cap 0 24 1000)
+           (number! val 0 8 2000)
+           (capture p 4 0 2)
+           t)
+         (words? cap 0 (list 1000 1001 1002 1003)) (words? val 0 (list 0 one one one 2004))
+         (= (ffi-read-u32 p 0) 0) (= (ffi-read-u32 p 296) 0) (= (ffi-read-u64 (dstats-p p) 0) 0))))
+
+;; The far and send buses have different widths here, unlike the parity rows, so each block
+;; has to use its own channel count and its own scratch pair.
+(def- buses-ok? ((p int)) -> bool !ffi
+  (let ((one 1065353216))
+    (reset! p)
+    (ffi-write-i32 p 12 8)
+    (number! (scratch-p p 2) 0 16 1000)
+    (number! (scratch-p p 1) 0 16 9000)
+    (far-end p (dstats-p p) 48 4 2)
+    (and (words? (scratch-p p 2) 0 (list 1000 1001 1002 1003 0 0 0 0 1008))
+         (words? (scratch-p p 1) 0 (list 1000 1002 0 0 9004 9005 9006 9007 1001 1003 0 0))
+         (= (ffi-read-u64 (dstats-p p) 8) 2)
+         (progn
+           (number! (scratch-p p 4) 0 24 3000)
+           (number! (scratch-p p 5) 0 16 9000)
+           (write-fields! ffi-write-i32 (scratch-p p 3) (0 one) (4 0) (8 one) (12 one))
+           (send-block p (dstats-p p) 48 4)
+           t)
+         (words? (scratch-p p 5) 0
+           (list 3000 3008 3016 3001 3009 3017 3002 3010 3018 3003 3011 3019 9012))
+         (fields-match? = ffi-read-u64 (dstats-p p) (32 3) (40 1)))))
+
+;; A chunk at frame one points every table entry at its own plane. Capture, far, speakers and
+;; send all have different counts or bases, so a swapped table can't look right.
+(def- chunk-ok? ((p int)) -> bool !ffi
+  (let ((ins (+ p 4096)) (outs (+ p 4224)))
+    (reset! p)
+    (write-fields! ffi-write-i32 p (12 8) (28 4))
+    (ffi-memset ins 0 256)
+    (and (= (chunk p 320 (list-p p) ins outs 8 8) 0) (= (ffi-read-i64 ins 0) 0)
+         (= (chunk p 320 (list-p p) ins outs 8 1) 3)
+         (= (ffi-read-i64 ins 0) (+ (scratch-p p 0) 4))
+         (= (ffi-read-i64 ins 16) (+ (scratch-p p 0) 68))
+         (= (ffi-read-i64 ins 24) (+ (scratch-p p 1) 4))
+         (= (ffi-read-i64 ins 40) (+ (scratch-p p 3) 4))
+         (= (ffi-read-i64 ins 48) 0)
+         (= (ffi-read-i64 outs 0) (+ p 772)) (= (ffi-read-i64 outs 8) (+ p 836))
+         (= (ffi-read-i64 outs 16) (+ (scratch-p p 4) 4))
+         (= (ffi-read-i64 outs 40) (+ (scratch-p p 4) 100))
+         (= (ffi-read-i64 outs 48) 0))))
+
+;; Finishing silences only the listed speakers. The other two sound buffers keep their samples,
+;; and naming all four then silences every tail.
+(def- listed-tail? ((p int)) -> bool !ffi
+  (reset! p)
+  (ffi-write-i32 p 24 4)
+  (ffi-write-i32 (flags-p p) 0 16)
+  (finish p (list-p p) (flags-p p) 4 1 1)
+  (and (words? (+ p 768) 0 (list 7000 0 0 0 7004))
+       (words? (+ p 832) 0 (list 7016 0 0 0 7020))
+       (words? (+ p 896) 0 (list 7032 7033 7034 7035))
+       (words? (+ p 960) 0 (list 7048 7049 7050 7051))
+       (= (ffi-read-u32 p 0) 4) (= (ffi-read-u32 (flags-p p) 0) 0)
+       (fields-match? = ffi-read-u64 (stats-p p) (0 1) (48 1) (72 1))
+       (progn
+         (reset! p)
+         (ffi-write-i32 p 24 4)
+         (ffi-write-i32 (list-p p) 0 4)
+         (finish p (list-p p) (flags-p p) 4 1 0)
+         t)
+       (words? (+ p 896) 0 (list 7032 0 0 0))
+       (words? (+ p 960) 0 (list 7048 0 0 0))
+       (= (ffi-read-u64 (dstats-p p) 16) 1)))
+
+;; Name the first boundary that disagreed, so a mutant can't pass as a kill somewhere else.
+(def main () -> i64 (!ffi !io)
+  (with-scratch (p (alloc 1 8192)) release 2
+    (let ((bad (cond ((not (setup-ok? p)) "setup")
+                     ((not (and (stats-lengths? p) (ts-flags? p))) "admission")
+                     ((not (capture-failures? p)) "capture")
+                     ((not (and (buses-ok? p) (chunk-ok? p))) "buses")
+                     ((not (listed-tail? p)) "finish")
+                     (t nil))))
+      (if (null bad)
+        (progn (print "boundary cases matched") 0)
+        (progn (print (cat "mismatch " bad " boundary")) 1)))))

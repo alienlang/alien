@@ -138,7 +138,32 @@
         (list "post shifts the slab" "val_sr slab_addr max_fr stats_addr)" "val_sr (+ slab_addr 8) max_fr stats_addr)")
         (list "post drops the telemetry pointer" "val_sr slab_addr max_fr stats_addr)" "val_sr slab_addr max_fr 0)")
         (list "post grows the frame limit" "val_sr slab_addr max_fr stats_addr)" "val_sr slab_addr (+ max_fr 1) stats_addr)")
-        (list "post swaps slab and telemetry" "val_sr slab_addr max_fr stats_addr)" "val_sr stats_addr max_fr slab_addr)")))
+        (list "post swaps slab and telemetry" "val_sr slab_addr max_fr stats_addr)" "val_sr stats_addr max_fr slab_addr)")
+        (list "context allocation grows by 16 bytes" "(* 2 (call-leaf ca-round (* h_max 4)))" "(+ 16 (* 2 (call-leaf ca-round (* h_max 4))))")
+        (list "short stats record counts" "(if (>= (len st) (sizeof shim_stats)) (atomic-xadd-u64! st off 1 :relaxed))"
+              "(if (>= (len st) 95) (atomic-xadd-u64! st off 1 :relaxed))")
+        (list "long stats record doesn't count" "(if (>= (len st) (sizeof shim_stats)) (atomic-xadd-u64! st off 1 :relaxed))"
+              "(if (= (len st) (sizeof shim_stats)) (atomic-xadd-u64! st off 1 :relaxed))")
+        (list "short stats record counts frames"
+              "(if (>= (len st) (sizeof shim_stats)) (atomic-xadd-u64! st (offsetof shim_stats frames_rendered) done :relaxed))"
+              "(if (>= (len st) 95) (atomic-xadd-u64! st (offsetof shim_stats frames_rendered) done :relaxed))")
+        (list "long stats record doesn't count frames"
+              "(if (>= (len st) (sizeof shim_stats)) (atomic-xadd-u64! st (offsetof shim_stats frames_rendered) done :relaxed))"
+              "(if (= (len st) (sizeof shim_stats)) (atomic-xadd-u64! st (offsetof shim_stats frames_rendered) done :relaxed))")
+        (list "capture invents unlisted channels"
+              "(if (!= in 0)\n            (let ((l (slice u8) (slice-from-addr in (sizeof adsp_ca_buffer_list))))\n              (set! addr (field-get adsp_ca_buffer_list buffers l 0))\n              (if (!= addr 0) (set! num (field-get adsp_ca_buffer_list num_buffers l 0)))))"
+              "(if (!= in 0)\n            (let ((l (slice u8) (slice-from-addr in (sizeof adsp_ca_buffer_list))))\n              (set! addr (field-get adsp_ca_buffer_list buffers l 0))\n              (if (!= addr 0) (set! num chans))))")
+        (list "silencing reads past the list"
+              "(if (= addr 0) 0 (* (field-get adsp_ca_buffer_list num_buffers l 0) (sizeof adsp_ca_buffer)))"
+              "(if (= addr 0) 0 (+ (* (field-get adsp_ca_buffer_list num_buffers l 0) (sizeof adsp_ca_buffer)) 16))")
+        (list "unit may not shrink the slice" "(> (field-get adsp_ca_run eff_slice run) (field-get adsp_ca_manager h_max mgr)))"
+              "(or (> (field-get adsp_ca_run eff_slice run) (field-get adsp_ca_manager h_max mgr)) (< (field-get adsp_ca_run eff_slice run) (field-get adsp_ca_manager h_max mgr))))")
+        (list "status below -100 looks uncertain" "((<= step 12) (field-put! adsp_ca_run result run (- 5 step)) (return 18)))"
+              "((<= step 12) (field-put! adsp_ca_run result run (- 5 step)) (return 18)) ((and (= step 13) (< rc -100)) (return (call-leaf ca-strand mgr run))))")
+        (list "creation presets no ceiling" "\n     (field-put! adsp_ca_run eff_slice run (field-get adsp_ca_manager h_max mgr))" "")
+        (list "slab borrows the needed alignment" "(field-get adsp_ca_manager slab_align mgr)" "(field-get adsp_ca_run slab_align run)")
+        (list "finish clears the top action bit" "(bit-and (ptr-load-u32 flags 0) 4294967279)"
+              "(bit-and (bit-and (ptr-load-u32 flags 0) 4294967279) 2147483647)")))
 
 ;; An oversized list may be invalid. This mutant only reads it, so nothing but the unmapped list notices.
 (def- reading-mutations () -> (list (list str))

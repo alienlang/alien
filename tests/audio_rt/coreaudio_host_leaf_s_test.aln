@@ -52,7 +52,7 @@
   (progn (checked (append (list (suite-cc c) adapter device "-o" bin) driver)) bin))
 
 ;; What the driver has to print for the policy corpus.
-(def- corpus () -> scenario #("policy" "" "14312 parity cases\n"))
+(def- corpus () -> scenario #("policy" "" "14315 parity cases\n"))
 
 ;; First run whose exit status or output is wrong, as its name and what it printed, or "". A trap or a failed fixture
 ;; assertion is a wrong status.

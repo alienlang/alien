@@ -39,15 +39,23 @@
     (let* ((alloc (if heap "calloc=1/32 " "")) (release (if heap "free " ""))
            (failed (lambda ((name str) (mode str) (n i64) (tail str)) -> scenario
                      (vec name mode (cat alloc (first-steps (steps mode subtype) n) tail " " release "\n"))))
-           (rendered (cat "render=5/1234.5/" (str (fxor (sdk-value "kAudioTimeStampSampleTimeValid") 2))
-                          "/64/2/list -> -10863/16 render=0/0.0/0/64/0/none -> -10863/5 "))
+           (ts-flags (str (fxor (sdk-value "kAudioTimeStampSampleTimeValid") 2)))
+           (rendered (cat "render=5/1234.5/" ts-flags "/64/2/list -> -10863/16 "
+                          "render=5/1234.5/" ts-flags "/0/0/list -> -10863/16 "
+                          "render=0/1234.5/" ts-flags "/1/0/none -> -10863/5 "
+                          "render=0/0.0/0/4096/32/list -> -10863/5 "
+                          "render=5/0.0/0/7/0/none -> -10863/16 "
+                          "render=0/0.0/0/64/0/none -> -10863/5 "))
            (played (lambda ((name str) (mode str) (slice str) (tail str)) -> scenario
                      (failed name mode 99 (cat "=> 0 unit/48000/" slice " " rendered tail))))
            (closed "stop uninit => 0 dispose => 0")
            (arguments (lambda ((mode str)) -> scenario
                         (vec "arguments" mode
-                             (cat alloc "=> -1 kept/9/9 => -1 kept/9/9 => -1 kept/9/9 " (first-steps (steps mode subtype) 99)
-                                  "=> 0 unit/9/9 => 0 stop uninit => 0 => 0 " release "\n"))))
+                             (cat alloc "=> -1 kept/9/9 => -1 kept/9/9 => -1 kept/9/9 "
+                                  (first-steps (steps mode subtype) 99) "=> 0 unit/9/9 "
+                                  (first-steps (steps mode subtype) 99) "=> 0 unit/9/256 "
+                                  (first-steps (steps mode subtype) 99)
+                                  "=> 0 unit/48000/9 => 0 stop uninit => 0 => 0 dispose => 0 " release "\n"))))
            (mode-row (lambda ((word str)) -> str (cat alloc "=> 0 " word " " release))))
       (append
         (list (vec "setup" "live" (cat "=> -1 -1 " (mode-row "1") (mode-row "0") (mode-row "0") (mode-row "0") (mode-row "0") "\n"))
@@ -69,7 +77,21 @@
               (failed "start-error" "live" 99 "uninit dispose => -11 none/48000/256")
               (played "stop-error" "live" "256" "stop => -1 dispose => 0") (played "stop-error" "manual" "256" "uninit => 0 dispose => 0")
               (played "uninit-error" "live" "256" "stop uninit => -2 dispose => 0")
-              (played "dispose-error" "live" "256" "stop uninit => 0 dispose => -1"))
+              (played "dispose-error" "live" "256" "stop uninit => 0 dispose => -1")
+              ;; The same steps with the opposite SDK error sign.
+              (failed "new-error-neg" "live" 2 "=> -3 none/9/9")
+              (failed "set-8-1-neg" "live" 3 "dispose => -4 none/9/9")
+              (failed "set-8-2-neg" "manual" 4 "dispose => -4 none/9/9")
+              (failed "set-14-0-neg" "live" 4 "dispose => -5 none/9/9")
+              (failed "set-23-1-neg" "live" 5 "dispose => -6 none/9/9")
+              (failed "init-error-neg" "live" 6 "dispose => -7 none/9/9")
+              (failed "get-8-1-neg" "live" 7 "uninit dispose => -8 none/9/9")
+              (failed "get-14-0-neg" "live" 8 "uninit dispose => -9 none/9/9")
+              (played "get-8-2-neg" "live" "256" closed)
+              (failed "start-error-neg" "live" 99 "uninit dispose => -11 none/48000/256")
+              (played "stop-error-neg" "live" "256" "stop => -1 dispose => 0")
+              (played "uninit-error-neg" "live" "256" "stop uninit => -2 dispose => 0")
+              (played "dispose-error-pos" "live" "256" "stop uninit => 0 dispose => -1"))
         (if heap (list (vec "no-memory" "live" (cat alloc "no setup \n"))) nil))))
 
   ;; One wrong decision for each rule of the policy leaves. The corpus has to notice each of them.
@@ -91,7 +113,11 @@
           #("manual mode" "(= manual 0)" "(<= manual 0)")
           #("missing unit" "(if (= unit 0) (return 0))" "(if (= unit 0) (return 1))")
           #("missing host stop" "(if (ptr-null? live) (return 2))" "(if (ptr-null? live) (return 1))")
-          #("dispose failure" "error -100" "error -11")))
+          #("dispose failure" "error -100" "error -11")
+          #("long destination" "(if (< (len dst) (sizeof AdspCaStreamFormat)) (return -1))"
+            "(if (< (len dst) (sizeof AdspCaStreamFormat)) (return -1))\n  (if (> (len dst) (sizeof AdspCaStreamFormat)) (return -1))")
+          #("live word other than one" "(return (if (= (ptr-load-i64 live 0) 0) 1 2))"
+            "(return (if (!= (ptr-load-i64 live 0) 1) 1 2))")))
 
   ;; One fault for each argument and result of the render callback.
   (def- render-faults () -> (list fault)
@@ -108,7 +134,9 @@
           #("render flags out" "(if (not (ptr-null? flags)) (ptr-put-u32! flags 0 action))" "")
           #("optional render flags in" "(if (not (ptr-null? flags)) (set!" "(if (= 1 1) (set!")
           #("optional render flags out" "(if (not (ptr-null? flags)) (ptr-put-u32!" "(if (= 1 1) (ptr-put-u32!")
-          #("render result" "(return status))))))" "(return 0))))))")))
+          #("render result" "(return status))))))" "(return 0))))))")
+          #("empty render list" "(progn\n            (field-put! adsp_ca_buffer_list num_buffers buffers (field-get AdspCaSdkBuffers count data))\n            (field-put! adsp_ca_buffer_list buffers buffers (+ (ptr-addr data) (sizeof AdspCaSdkBuffers)))))"
+            "(if (!= (field-get AdspCaSdkBuffers count data) 0) (progn\n            (field-put! adsp_ca_buffer_list num_buffers buffers (field-get AdspCaSdkBuffers count data))\n            (field-put! adsp_ca_buffer_list buffers buffers (+ (ptr-addr data) (sizeof AdspCaSdkBuffers))))))")))
 
   ;; One fault for each property that creation sets, and for its order and errors.
   (def- configure-faults () -> (list fault)
@@ -152,7 +180,9 @@
           #("slice limit" "frames h_max out_rate" "frames 4096 out_rate")
           #("rejected readback" "(if (!= error 0) (return error))" "")
           #("start of a manual unit" "(and (!= live 0) (!= (start-unit unit) 0))" "(!= (start-unit unit) 0)")
-          #("start error" "-11 0)))))))" "0 0)))))))")))
+          #("start error" "-11 0)))))))" "0 0)))))))")
+          #("negative client error" "(if (!= (call-leaf read-format unit 1 client) 0) (return -8))"
+            "(if (> (call-leaf read-format unit 1 client) 0) (return -8))")))
 
   ;; One fault for each check, output and cleanup step of creation.
   (def- create-faults () -> (list fault)
@@ -171,7 +201,9 @@
           #("returned handle" "(ptr-put-u64! out_unit_handle 0 unit)" "")
           #("uninitialize after a failure" "          (uninitialize-unit unit)))" "          (set! error error)))")
           #("dispose after a failure" "cleanup_error (dispose-unit unit) error)" "cleanup_error 0 error)")
-          #("creation error result" "(dispose-unit unit) error)" "(dispose-unit unit) -4)")))
+          #("creation error result" "(dispose-unit unit) error)" "(dispose-unit unit) -4)")
+          #("one optional output" "(if (= (call-leaf adsp_s_cah_create_ok user ctx (ptr-addr out_unit_handle)) 0) (return -1))"
+            "(if (= (call-leaf adsp_s_cah_create_ok user ctx (ptr-addr out_unit_handle)) 0) (return -1))\n  (if (!= (if (ptr-null? out_eff_rate) 1 0) (if (ptr-null? out_eff_max_slice) 1 0)) (return -1))")))
 
   ;; One fault for each step of stopping and disposal.
   (def- lifecycle-faults () -> (list fault)
@@ -182,7 +214,9 @@
           #("stop error" "(!= (stop-unit unit_handle) 0)) (return -1))" "(!= (stop-unit unit_handle) 0)) (return -2))")
           #("uninitialize result" "(return (if (= (uninitialize-unit unit_handle) 0) 0 -2))" "(uninitialize-unit unit_handle)\n    (return 0)")
           #("disposal without a unit" "(or (= unit_handle 0) (= (dispose-unit unit_handle) 0))" "(and (!= unit_handle 0) (= (dispose-unit unit_handle) 0))")
-          #("disposal result" "(or (= unit_handle 0) (= (dispose-unit unit_handle) 0))" "(or (= unit_handle 0) (!= (dispose-unit unit_handle) 12345))")))
+          #("disposal result" "(or (= unit_handle 0) (= (dispose-unit unit_handle) 0))" "(or (= unit_handle 0) (!= (dispose-unit unit_handle) 12345))")
+          #("disposal needs the host" "(def- op-dispose ((_user c-ptr) (unit_handle c-ptr)) -> i32\n  (return"
+            "(def- op-dispose ((_user c-ptr) (unit_handle c-ptr)) -> i32\n  (if (= _user 0) (return -1))\n  (return")))
 
   ;; One fault for each check and store of the two exported functions.
   (def- setup-faults () -> (list fault)

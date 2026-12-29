@@ -233,22 +233,32 @@
 (def-indexed-cases finishes ((p int)) i 1024 nil
   (passed? p (cat "finish " (str i)) (finish-case? p i)))
 
-;; Size a context and lay out its scratch. The zero span, the validity bus and the extra outputs must be aligned for
-;; vector loads, follow the context in order without overlap and end inside the allocation.
+;; Size a context and lay out its scratch. The allocation is exact: the 288-byte rounded context, two
+;; 16-byte-rounded spans for zeros and validity, then one unrounded span per output past the speakers.
 (def- context-case? ((p int) (i i64)) -> bool !ffi
   (let* ((ctx (ctx-p p)) (h (at (vec 1 7 512 4096 65536) (mod i 5))) (ci (mod (fx* i 7) 34)) (co (mod (fx* i 5) 34))
          (spk (mod (fx/ i 3) 34)) (has (mod i 3)) (rate (if (= (mod i 13) 0) 0 48000)) (span (fx* h 4))
+         (rounded (fx* (fx/ (fx+ span 15) 16) 16))
          (ok (and (> rate 0) (<= ci 32) (<= co 32) (> spk 0) (<= spk co) (not (and (> has 0) (= ci 0)))))
          (bytes (ctx-bytes ci co spk has rate h)))
     (ffi-memset ctx 90 280)
     (ffi-write-i32 ctx 12 h)
     (ctx-bufs ctx 280)
     (let ((zero (- (ffi-read-i64 ctx 200) ctx)) (bus (- (ffi-read-i64 ctx 208) ctx)) (extra (- (ffi-read-i64 ctx 216) ctx)))
-      (and (= (bit (> bytes 0)) (bit ok)) (>= bytes 0)
-           (= (mod zero 16) 0) (= (mod bus 16) 0) (= (mod extra 16) 0)
-           (>= zero 280) (>= bus (+ zero span)) (>= extra (+ bus span))
-           (or (not ok) (and (>= bytes (+ extra (* (- co spk) span))) (< bytes (+ extra (+ (* (- co spk) span) 64)))))
+      (and (= bytes (if ok (fx+ 288 (fx+ (fx* 2 rounded) (fx* (fx- co spk) span))) 0))
+           (= zero 288) (= bus (fx+ 288 rounded)) (= extra (fx+ 288 (fx* 2 rounded)))
            (= (ffi-read-u32 ctx 196) (poison)) (= (ffi-read-u32 ctx 224) (poison))))))
+
+;; Context limits the matrix doesn't spell out: no frames, both sides of a 16-byte rounding step, the
+;; largest rate and ceiling, and each refused shape next to the nearest accepted one.
+(def- context-limits? () -> bool !ffi
+  (and (= (ctx-bytes 0 1 1 0 1 0) 288) (= (ctx-bytes 3 5 2 1 48000 3) 356)
+       (= (ctx-bytes 3 5 2 1 48000 4) 368) (= (ctx-bytes 3 5 2 1 48000 5) 412)
+       (= (ctx-bytes 0 1 1 0 4294967295 4294967295) 34359738656)
+       (= (ctx-bytes 32 32 32 1 1 4) 320) (= (ctx-bytes 33 32 32 1 1 4) 0)
+       (= (ctx-bytes 32 33 32 1 1 4) 0) (= (ctx-bytes 0 1 0 0 1 4) 0)
+       (= (ctx-bytes 0 1 2 0 1 4) 0) (= (ctx-bytes 1 1 1 1 1 4) 320)
+       (= (ctx-bytes 0 1 1 1 1 4) 0) (= (ctx-bytes 0 1 1 0 0 4) 0)))
 
 ;; Run the context cases across valid and refused shapes.
 (def-indexed-cases contexts ((p int)) i 512 nil
@@ -373,6 +383,131 @@
 (def-indexed-cases runs ((p int)) i 8192 nil
   (passed? p (cat "manager run " (str i)) (run-case? p i)))
 
+;; A stats slice counts only when it holds the whole 96-byte record. Ninety-five bytes records
+;; nothing, while 96 and 104 bytes each count the unready callback and the rendered frames.
+(def- stats-lengths? ((p int)) -> bool !ffi
+  (let ((ctx (ctx-p p)) (st (ins-p p)) (flags (flags-p p)))
+    (seeded-u64! st 0 12 1000 31)
+    (ffi-memset ctx 90 280)
+    (write-fields! ffi-write-i32 ctx (12 8) (16 2))
+    (fill-list p 2 4 -1 0)
+    (and (= (cb-gate ctx st 95 flags (list-p p) 4 3) -10863) (= (ffi-read-u64 st 8) 1031)
+         (= (cb-gate ctx st 96 flags (list-p p) 4 3) -10863) (= (ffi-read-u64 st 8) 1032)
+         (= (cb-gate ctx st 104 flags (list-p p) 4 3) -10863) (= (ffi-read-u64 st 8) 1033)
+         (progn (finish ctx st 95 (list-p p) flags 4 4) (= (ffi-read-u64 st 72) 1279))
+         (progn (finish ctx st 96 (list-p p) flags 4 4) (= (ffi-read-u64 st 72) 1283))
+         (progn (finish ctx st 104 (list-p p) flags 4 4) t)
+         (seeded-u64-match? st 0 12 1000 31 (list 0 2 0 0 0 0 0 0 0 8 0 0)))))
+
+;; The silence bit joins or leaves the action word without touching any other bit, including the
+;; top bit and a word that already says silence.
+(def- action-bits? ((p int)) -> bool !ffi
+  (let ((ctx (ctx-p p)) (flags (flags-p p)))
+    (ffi-memset ctx 90 280)
+    (write-fields! ffi-write-i32 ctx (0 2) (12 8) (16 2))
+    (fill-list p 2 4 -1 0)
+    (ffi-write-i32 flags 0 2147487744)
+    (and (= (cb-gate ctx 0 0 flags (list-p p) 4 2) 0) (= (ffi-read-u32 flags 0) 2147487760)
+         (audio-ok? (audio-p p) 3 0 4 0 0)
+         (progn (fill-list p 2 4 -1 0) (= (cb-gate ctx 0 0 flags (list-p p) 4 2) 0))
+         (= (ffi-read-u32 flags 0) 2147487760)
+         (progn (finish ctx 0 0 (list-p p) flags 4 4) t)
+         (= (ffi-read-u32 flags 0) 2147487744)
+         (progn (fill-list p 2 4 -1 0) (write-fields! ffi-write-i32 ctx (0 0)) (finish ctx 0 0 (list-p p) flags 0 4) t)
+         (= (ffi-read-u32 flags 0) 2147487760) (audio-ok? (audio-p p) 3 0 4 0 0))))
+
+;; One capture list with five sound descriptors in memory, of which the list names `listed`.
+;; Only the named channels exist, and the kernel never sees more than its three audio inputs.
+(def- begin-count? ((p int) (has i64) (listed i64) (want i64) (word i64) (frame0 i64)) -> bool !ffi
+  (let ((ctx (ctx-p p)) (bus (valid-p p)) (one 1065353216))
+    (ffi-memset ctx 90 280)
+    (ffi-memset bus 90 64)
+    (fill-list p 5 8 -1 0)
+    (ffi-write-i32 (list-p p) 0 listed)
+    (write-fields! ffi-write-i32 ctx (0 0) (20 (fx+ 3 has)) (28 has) (240 64) (244 1))
+    (ffi-write-i64 ctx 208 bus)
+    (and (= (cb-begin ctx 0 0 0 (list-p p) 4 0 0) want)
+         (= (ffi-read-u32 ctx 0) word) (= (ffi-read-u32 ctx 248) frame0) (= (ffi-read-u32 ctx 244) 0)
+         (if (= has 1) (valid-ok? bus 4 (if (= want 7) one 0) (if (= want 7) one 0) 0) (valid-ok? bus 0 0 0 0))
+         (audio-ok? (audio-p p) 0 0 0 0 0))))
+
+;; Capture counts on both sides of the kernel's inputs, with and without a validity bus. A short
+;; list is usable without the bus and unusable with it, while extra descriptors change nothing.
+(def- begin-counts? ((p int)) -> bool !ffi
+  (and (begin-count? p 0 0 0 0 0) (begin-count? p 0 2 3 0 0)
+       (begin-count? p 0 3 7 0 0) (begin-count? p 0 5 7 0 0)
+       (begin-count? p 1 2 0 4 1) (begin-count? p 1 3 7 0 0) (begin-count? p 1 5 7 0 0)))
+
+;; Silencing stops at the descriptors the list names. Four sound buffers sit in memory, but a
+;; two-buffer list leaves the last two channels alone even when the context has four speakers.
+(def- listed-tail? ((p int)) -> bool !ffi
+  (let ((ctx (ctx-p p)) (flags (flags-p p)))
+    (ffi-memset ctx 90 280)
+    (write-fields! ffi-write-i32 ctx (0 0) (16 4))
+    (fill-list p 4 4 -1 0)
+    (ffi-write-i32 (list-p p) 0 2)
+    (ffi-write-i32 flags 0 16)
+    (finish ctx 0 0 (list-p p) flags 1 4)
+    (and (audio-ok? (audio-p p) 3 1 4 0 0) (= (ffi-read-u32 ctx 0) 4) (= (ffi-read-u32 flags 0) 0)
+         (progn
+           (fill-list p 4 4 -1 0)
+           (write-fields! ffi-write-i32 ctx (0 0))
+           (finish ctx 0 0 (list-p p) flags 1 4)
+           (audio-ok? (audio-p p) 15 1 4 0 0)))))
+
+;; Fresh manager and run records for one direct step.
+(def- mgr-reset ((p int)) -> i64 !ffi
+  (ffi-memset (mgr-p p) 0 208)
+  (ffi-memset (run-p p) 0 72)
+  0)
+
+;; A started unit reporting `slice` frames against a ceiling of 512.
+(def- mgr-slice? ((p int) (slice i64) (next i64)) -> bool !ffi
+  (let ((m (mgr-p p)) (run (run-p p)))
+    (mgr-reset p)
+    (write-fields! ffi-write-i64 m (8 1) (16 1) (24 1))
+    (ffi-write-i32 m 180 512)
+    (write-fields! ffi-write-i32 run (4 48000) (16 48000) (20 slice))
+    (write-fields! ffi-write-i64 run (48 160000) (64 170000))
+    (and (= (mgr-next m run 13 0) next)
+         (= (ffi-read-i64 m 136) (if (= next 17) 160000 0))
+         (= (ffi-read-i64 m 144) (if (= next 17) 170000 0))
+         (= (ffi-read-i64 m 152) 0) (= (ffi-read-u32 m 200) 0))))
+
+;; A unit whose creation returned `rc`, with stop and dispose operations present.
+(def- mgr-rc? ((p int) (rc i64) (next i64)) -> bool !ffi
+  (let ((m (mgr-p p)) (run (run-p p)))
+    (mgr-reset p)
+    (write-fields! ffi-write-i64 m (8 1) (16 1) (24 1))
+    (ffi-write-i32 m 180 512)
+    (write-fields! ffi-write-i64 run (48 160000) (64 170000))
+    (and (= (mgr-next m run 13 rc) next)
+         (= (ffi-read-i64 m 152) (if (= next -8) 160000 0))
+         (= (ffi-read-u32 m 200) (if (= next -8) 1 0)))))
+
+;; A measured slab with the current alignment and address the run found.
+(def- mgr-slab? ((p int) (addr i64) (align i64) (next i64)) -> bool !ffi
+  (let ((m (mgr-p p)) (run (run-p p)))
+    (mgr-reset p)
+    (ffi-write-i64 m 160 addr)
+    (write-fields! ffi-write-i32 m (168 4096) (172 align))
+    (write-fields! ffi-write-i32 run (8 4096) (12 256))
+    (= (mgr-next m run 7 0) next)))
+
+;; Manager steps the whole-run matrix can't isolate: creation presets the rate and ceiling a
+;; unit may then lower, only status -100 is uncertain, and a slab needs its own alignment.
+(def- manager-steps? ((p int)) -> bool !ffi
+  (let ((m (mgr-p p)) (run (run-p p)))
+    (mgr-reset p)
+    (ffi-write-i64 m 8 1)
+    (ffi-write-i32 m 180 512)
+    (write-fields! ffi-write-i32 run (4 44100) (16 999) (20 998))
+    (and (= (mgr-next m run 12 0) 13) (= (ffi-read-u32 run 16) 44100) (= (ffi-read-u32 run 20) 512)
+         (mgr-slice? p 0 17) (mgr-slice? p 511 17) (mgr-slice? p 512 17) (mgr-slice? p 513 14)
+         (mgr-rc? p -101 14) (mgr-rc? p -100 -8) (mgr-rc? p -99 14) (mgr-rc? p 5 14)
+         (mgr-slab? p 73728 128 8) (mgr-slab? p 73728 256 10)
+         (mgr-slab? p 73728 512 10) (mgr-slab? p 73736 256 8))))
+
 ;; A missing context reports a busy unit, and a missing manager runs nothing.
 (def- missing? ((p int)) -> bool !ffi
   (and (= (cb-gate 0 0 0 (flags-p p) (list-p p) 4 3) -10863) (= (mgr-next 0 (run-p p) 0 0) -1)))
@@ -415,6 +550,9 @@
     (arm-guards p (spans))
     (if (and (passed? p "guard words notice every change" (guards-watch? p (spans)))
              (gates p 0) (begins p 0) (chunks p 0) (finishes p 0) (contexts p 0) (runs p 0)
+             (passed? p "context limits" (context-limits?)) (passed? p "stats lengths" (stats-lengths? p))
+             (passed? p "action bits" (action-bits? p)) (passed? p "capture counts" (begin-counts? p))
+             (passed? p "listed tail" (listed-tail? p)) (passed? p "manager steps" (manager-steps? p))
              (passed? p "post init" (post-smoke? p)) (passed? p "missing objects" (missing? p)))
       (progn (print "[OK] coreaudio core leaf parity: 15552 cases") 0)
       1)))

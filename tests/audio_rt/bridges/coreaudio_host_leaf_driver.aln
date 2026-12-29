@@ -162,14 +162,27 @@
                  (vec 48000.0 4294967296.0 -1) (vec 0.0 0.0 -1)) 14293)
          (more-streams?))))
 
+;; Cases 14313 to 14315: a destination with room past the format, and live words other than one.
+;; The extra bytes keep their poison, and only a zero live word means manual rendering.
+(def- boundary-cases? ((p int) (ref int)) -> bool (!ffi !io)
+  (ffi-memset p 165 (guarded-bytes))
+  (ffi-memset ref 165 (guarded-bytes))
+  (and (agree (and (= (pcm-format p (guarded-bytes) 44100 7) 0)
+                   (f64= (ffi-read-f64 p 0) 44100.0)
+                   (fields-match? = ffi-read-u32 p (8 1819304813) (12 41) (16 4) (20 1) (24 4) (28 7) (32 32) (36 0))
+                   (= (compare (+ p (format-bytes)) (+ ref (format-bytes)) 8) 0))
+              "long format destination" 14313)
+       (agree (progn (ffi-write-i64 p 0 2) (= (stop-action (ffi-ptr-add p 8) p) 2)) "lifecycle action" 14314)
+       (agree (progn (ffi-write-i64 p 0 -1) (= (stop-action (ffi-ptr-add p 8) p) 2)) "lifecycle action" 14315)))
+
 ;; Exit 42 marks a semantic mismatch, so a crash or a runtime error can't pass for a kill.
 (def- check-policy () -> i64 (!ffi !io)
   (with-scratch (p (alloc 1 128)) release (progn (print "coreaudio host leaf allocation failed") 1)
     (let ((ref (+ p 64)))
       (if (and (agree (short-format? p ref) "short format destination" 1)
                (requests p ref (vec 0 1 2 31 32 44100 48000 4294967295) 0)
-               (effectives 0) (readbacks p (rate-values) 0) (lifecycles p 0) (cleanups 0) (more-cases?))
-        (progn (print "14312 parity cases") 0)
+               (effectives 0) (readbacks p (rate-values) 0) (lifecycles p 0) (cleanups 0) (more-cases?) (boundary-cases? p ref))
+        (progn (print "14315 parity cases") 0)
         42))))
 
 ;; Run the probe's negative control, one scenario or the policy corpus.
