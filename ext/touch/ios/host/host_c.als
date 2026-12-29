@@ -152,7 +152,7 @@
 
 ;; ---- The Typed Alien-S leaves that decide what the host does ----
 
-;; am_uikit_leaf_s.aln and am_uikit_node_index.als document the arguments; am_ios_leaf_s.h has the same prototypes.
+;; am_uikit_leaf_s.aln and am_uikit_node_index.als document the arguments and are the source of the emitted C declarations.
 ;; i64 because of the pointer rule above: rec, hs, st and xf of anim_out, hs and st of anim_slot, w of list_state and list_window,
 ;; and the buffers of nsv_parse, which has more than six arguments.
 (extern-c l_modal_tag ((ids (ptr u32)) (count i64)) -> i64 "am_ios_s_modal_tag")

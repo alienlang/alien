@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The iOS leaf XCFramework now stages Typed Alien-S compiler declarations alongside its source-build C boundary.
+  The staged core and iOS headers can be included together in either order. The public UIKit and reconciler headers are unchanged.
 - **Per-module compiler build:** Declare the AArch64 ACR object writers' `!try` effects so `compiler-fast` can compile them.
 - **Compiler macro expansion:** The host evaluator now packs runtime tables with a bounded native codec instead of
   interpreting the codec for every table. It checks the prepared macro and helpers before selecting the native path.
