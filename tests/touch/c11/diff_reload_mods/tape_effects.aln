@@ -156,6 +156,48 @@
       (fc/xfree bytes) (fc/xfree tape)
       0))
 
+  ;; Repeat s n times by doubling (str/repeat would pull str into the strict closure).
+  (def- repeat-str ((s str) (n i64)) -> str
+    (cond ((<= n 0) "")
+          ((= n 1) s)
+          (t (let* ((half (repeat-str s (fx/ n 2)))
+                   (dbl (cat half half)))
+               (if (= n (fx* (fx/ n 2) 2)) dbl (cat s dbl))))))
+
+  ;; A checkpoint that fails -9 in place must poison the snapshot header so a
+  ;; later replay refuses the torn bytes instead of decoding a mix of the new
+  ;; count with the old note (D324-R2: put-scalar's failure store is load-bearing).
+  (def- check-torn-checkpoint-refused () -> i64 (!io !ffi)
+    (let* ((desc (dm/desc-theme-ty))
+           (small-note (repeat-str "a" 1023))
+           (big-note (repeat-str "b" 65472))
+           (m1 (dm/build-theme-mod desc 2 (vec 3 0) t small-note))
+           (m2 (dm/build-theme-mod desc 2 (vec 7 0) t big-note))
+           (app1 (fc/c-am-create 0)) (app2 (fc/c-am-create 0))
+           (tape (fc/c-calloc 1 (c-tape-sizeof)))
+           (pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)))
+      (fc/require! (and (not (= app1 0)) (not (= app2 0)) (not (= tape 0))) "s7 torn boot")
+      (fc/require! (fx= (fc/c-am-load-bc app1 (car m1) (cdr m1)) 0) "s7 torn load1")
+      (fc/require! (fx= (fc/c-am-load-bc app2 (car m2) (cdr m2)) 0) "s7 torn load2")
+      (dr/mount-viewport app1) (dr/mount-viewport app2)
+      (dm/check-struct-i59-str app1 3 t small-note nil)
+      (dm/check-struct-i59-str app2 7 t big-note nil)
+      (c-tape-init tape)
+      (fc/require! (fx= (c-tape-ckpt tape app1) 0) "s7 torn ckpt1")
+      (let ((len1 (c-tape-get tape 1)))
+        (fc/check! (> len1 0) "s7 torn len1")
+        (fc/check-eq! (c-tape-ckpt tape app2) -9 "s7 torn ckpt2 fails -9")
+        (fc/check-eq! (c-tape-get tape 0) 1 "s7 torn has_ckpt stays")
+        (fc/check-eq! (c-tape-get tape 1) len1 "s7 torn ckpt_len stays")
+        (let ((s (dm/snap-take app1)))
+          (fc/check-eq! (c-tape-replay app1 tape (car m1) (cdr m1) 1 pe me rep) -1 "s7 torn replay refuses")
+          (dm/snap-assert-unchanged app1 s) (dm/snap-free s))
+        (dm/check-struct-i59-str app1 3 t small-note nil))
+      (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/xfree tape)
+      (fc/c-am-destroy app2) (fc/c-am-destroy app1)
+      (fc/xfree (car m2)) (fc/xfree (car m1))
+      0))
+
   (def test-suite-7 () -> i64 (!io !ffi)
     (check-tape-byte-cap)
     (let* ((base (dm/build-counter-mod 1 0)) (tgt (dm/build-counter-mod 2 0)) (trapm (dm/build-counter-mod 3 0))
@@ -230,11 +272,12 @@
           (fc/check-eq! (c-tape-replay at2 tpw (car w3) (cdr w3) 3 pe me rep) -1 "s7 trunc ckpt")
           (fc/c-am-destroy at2))
         (fc/xfree tpw) (fc/xfree (car w3)) (fc/xfree (car w2)))
+      (check-torn-checkpoint-refused)
       (test-s7-rec-and-budget)
       (test-suite-7-entry)
       (fc/xfree rep) (fc/xfree me) (fc/xfree pe) (fc/ev-free ev)
       (fc/xfree tp2) (fc/xfree tape) (fc/xfree (car trapm)) (fc/xfree (car tgt)) (fc/xfree (car base))
-      (print "[PASS] Suite 7: AmDevTape checkpoint + record 10/64 events + replay + trap rollback + refused OOM + per-turn budget")
+      (print "[PASS] Suite 7: AmDevTape checkpoint + record 10/64 events + replay + trap rollback + refused OOM + torn refusal + per-turn budget")
       0))
 
   ;; State, open effects and the next effect id of app.
