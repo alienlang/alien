@@ -415,7 +415,120 @@
     (and (not (invalid-at f 0 (salt-a) 5)) (invalid-at bad 0 (salt-a) 5)
          (equal (scan-error badlog 0 2 -1) "log-corrupt: frame CRC mismatch"))))
 
+
+;; A frame sealed with CRC seed 0 (no salt), as a bad salt length would compute with 0.
+(def- raw-seed-frame ((n i64) (op i64) (lsn-lane str) (payload str)) -> str
+  (let* ((head (cat (bytes-u32 n) (bytes-u32 op) lsn-lane)) (hc (crc32c-str 0 head 0 16)))
+    (cat head (bytes-u32 hc) payload (bytes-u32 (crc32c-str hc payload 0 (len payload))))))
+
+;; Group 14: a payload ending exactly at the raw end must still return, the full frame must too.
+(def- g-gap-payload () -> bool
+  (let* ((f (frame (salt-a) 3 42 "payload")))
+    (match (lg/adml-next f 0 (salt-a) 42)
+      ((lg/NextFrame fr)
+       (and (equal (lg/adml-frame-payload f fr) "payload")
+            (equal (lg/adml-frame-payload (sub f 0 27) fr) "payload")
+            (equal (lg/adml-frame-payload "" fr) "")
+            (fx= (lg/frame-end fr) (len f))))
+      (_ nil))))
+
+;; Group 15: a pre-cut chunk with 20 bytes left must discard, 19 must pause.
+(def- g-gap-precut () -> bool
+  (let* ((two (log-a 1 (list "a" "b"))) (off (frame-off 1 1))
+         (c20 (lg/adml-scan-chunk (sub two 0 (fx+ off 20)) 0 1 (salt-a) 1 0 2 0 -1 nil 10 nil))
+         (c19 (lg/adml-scan-chunk (sub two 0 (fx+ off 19)) 0 1 (salt-a) 1 0 2 0 -1 nil 10 nil)))
+    (and (ok-with c19
+           (lambda (pr)
+             (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 2)
+                  (fx= (lg/scan-end-offset (car pr)) off))))
+         (ok-with c20
+           (lambda (pr)
+             (and (fx= (cdr pr) 5)
+                  (fx= (lg/scan-end-offset (car pr)) (fx+ off 20))))))))
+
+;; Group 16: a seed 0 frame must stay invalid under an empty salt, the salted one decodes.
+(def- g-gap-seed () -> bool
+  (let* ((f (frame (salt-a) 1 5 "x")) (f0 (raw-seed-frame 1 1 (bytes-u64 5) "x")))
+    (and (match (lg/adml-next f 0 (salt-a) 5) ((lg/NextFrame _) t) (_ nil))
+         (match (lg/adml-next f 0 "" 5) ((lg/NextInvalid r)
+                                        (equal r "frame header invalid")) (_ nil))
+         (match (lg/adml-next f0 0 "" 5) ((lg/NextInvalid r)
+                                         (equal r "frame header invalid")) (_ nil))
+         (match (lg/adml-next f0 0 (salt-a) 5) ((lg/NextInvalid _) t) (_ nil)))))
+
+;; Group 17: a stored LSN above the expected one is nonconsecutive, the matching LSN must decode.
+(def- g-gap-lsn () -> bool
+  (let* ((f (frame (salt-a) 1 10 "a"))
+         (gap (cat (log-a 1 (list "a")) (frame (salt-a) 1 3 "c")))
+         (oklog (log-a 1 (list "a" "b"))))
+    (and (match (lg/adml-next f 0 (salt-a) 10) ((lg/NextFrame fr)
+                                                (fx= (lg/frame-lsn fr) 10)) (_ nil))
+         (match (lg/adml-next f 0 (salt-a) 5) ((lg/NextInvalid r)
+                                              (equal r "nonconsecutive LSN")) (_ nil))
+         (equal (scan-x oklog 0 2 -1 nil 10) (ok-clean (len oklog)))
+         (equal (scan-x gap 0 3 -1 nil 10) "log-corrupt: nonconsecutive LSN"))))
+
+;; Group 18: a 20 byte header with a bad CRC is invalid, the same 20 byte header alone is short.
+(def- g-gap-frame20 () -> bool
+  (let* ((f (frame (salt-a) 1 5 "abc")) (h20 (sub f 0 20)) (bad20 (flip h20 1)))
+    (and (match (lg/adml-next h20 0 (salt-a) 5) ((lg/NextShort) t) (_ nil))
+         (match (lg/adml-next bad20 0 (salt-a) 5) ((lg/NextInvalid r)
+                                                  (equal r "frame header CRC mismatch")) (_ nil)))))
+
+;; Group 19: a pre-cut 20 byte header with a bad CRC is corrupt, the same header alone is truncated.
+(def- g-gap-skip20 () -> bool
+  (let* ((two (log-a 1 (list "a" "b"))) (off (frame-off 1 1))
+         (bad (sub (flip two (fx+ off 1)) 0 (fx+ off 20)))
+         (good (sub two 0 (fx+ off 20))))
+    (and (equal (scan-x good 2 0 2 t 10) "log-truncated")
+         (equal (scan-x bad 2 0 2 t 10) "log-corrupt: frame header invalid"))))
+
+;; Group 20: a chunk end below the required LSN is a header mismatch, an open end must complete.
+(def- g-gap-chunk-end () -> bool
+  (let* ((log (log-a 10 (list "a" "b" "c" "d")))
+         (bad (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 12 11 nil 100 t))
+         (good (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 12 -1 nil 100 t)))
+    (and (equal (match bad ((res/Err e) (lg/log-err-msg e)) (_ "")) "adml: header mismatch")
+         (ok-with good
+           (lambda (pr)
+             (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 13)
+                  (fx= (len (lg/scan-frames (car pr))) 4)))))))
+
+;; Group 21: a recorded open end must not rescue a missing required frame, a lower frontier must.
+(def- g-gap-recorded () -> bool
+  (let* ((log (log-a 10 (list "a" "b" "c"))) (torn (sub log 0 (fx- (len log) 2)))
+         (need (lg/adml-scan-chunk torn 0 1 (salt-a) 10 0 0 12 -1 t 100 t))
+         (lower (lg/adml-scan-chunk torn 0 1 (salt-a) 10 0 0 11 -1 t 100 t)))
+    (and (equal (match need ((res/Err e) (lg/log-err-msg e)) (_ "")) "log-truncated")
+         (ok-with lower
+           (lambda (pr)
+             (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 11)
+                  (lg/scan-tail-ended (car pr))))))))
+
+;; Group 22: a chunk with exactly the 36 byte header must decode, a shorter one must pause.
+(def- g-gap-chunk36 () -> bool
+  (let* ((log (log-a 10 (list "alpha" "beta"))) (h36 (sub log 0 36)) (h20 (sub log 0 20))
+         (full (lg/adml-scan-chunk h36 0 1 (salt-a) 10 0 0 10 -1 nil 100 nil))
+         (short (lg/adml-scan-chunk h20 0 1 (salt-a) 10 0 0 10 -1 nil 100 nil)))
+    (and (ok-with short
+           (lambda (pr)
+             (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 0)
+                  (fx= (lg/scan-end-offset (car pr)) 0))))
+         (ok-with full
+           (lambda (pr)
+             (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 10)
+                  (fx= (lg/scan-end-offset (car pr)) 36)))))))
+
+;; Group 23: a log ending exactly at the top LSN is clean, trailing junk makes it a tail.
+(def- g-gap-top-tail () -> bool
+  (let* ((mx (dbt/DB-U60-MAX))
+         (top (cat (header 1 (salt-a) mx) (frame (salt-a) 1 mx "z"))))
+    (and (equal (scan-x top 0 mx -1 nil 10) (ok-clean (len top)))
+         (equal (scan-x (cat top "junk") 0 mx -1 nil 10) (ok-tail (len top))))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-header g-frame g-decode g-limit g-scan g-corrupt g-cut g-edges g-skip g-chunk
-                    g-precut-overlap-crc g-precut-overlap-stream g-frame-trailer) 1))
+                    g-precut-overlap-crc g-precut-overlap-stream g-frame-trailer g-gap-payload
+                    g-gap-precut g-gap-seed g-gap-lsn g-gap-frame20 g-gap-skip20 g-gap-chunk-end
+                    g-gap-recorded g-gap-chunk36 g-gap-top-tail) 1))
