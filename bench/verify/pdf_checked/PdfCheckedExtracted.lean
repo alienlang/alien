@@ -1257,7 +1257,7 @@ def pdf_checked_pdf_validate_into_typed (__xal_var_buf : List Int) (__xal_var_po
 @[simp] def pdf_checked_pdf_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_objects : Int) (__xal_var_max_45_xref_45_sections : Int) (__xal_var_max_45_bytes : Int) : Int :=
   (pdf_checked_pdf_meta_rc_typed (pdf_checked_pdf_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_objects __xal_var_max_45_xref_45_sections __xal_var_max_45_bytes pdf_checked_pdf_meta_new_typed))
 
-@[simp] def pdf_checked_pdf_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_objects : Int) (__xal_var_max_45_xref_45_sections : Int) (__xal_var_max_45_bytes : Int) : Bool :=
+@[reducible, simp] def pdf_checked_pdf_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_objects : Int) (__xal_var_max_45_xref_45_sections : Int) (__xal_var_max_45_bytes : Int) : Bool :=
   (decide ((pdf_checked_pdf_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_objects __xal_var_max_45_xref_45_sections __xal_var_max_45_bytes) > 0))
 
 namespace AlienNative

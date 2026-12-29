@@ -533,7 +533,7 @@ def pe_checked_pe_validate_into_typed (__xal_var_buf : List Int) (__xal_var_pos 
 @[simp] def pe_checked_pe_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_sections : Int) (__xal_var_max_45_image_45_bytes : Int) : Int :=
   (pe_checked_pe_meta_rc_typed (pe_checked_pe_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_sections __xal_var_max_45_image_45_bytes pe_checked_pe_meta_new_typed))
 
-@[simp] def pe_checked_pe_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_sections : Int) (__xal_var_max_45_image_45_bytes : Int) : Bool :=
+@[reducible, simp] def pe_checked_pe_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_sections : Int) (__xal_var_max_45_image_45_bytes : Int) : Bool :=
   (decide ((pe_checked_pe_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_sections __xal_var_max_45_image_45_bytes) > 0))
 
 def pe_checked_pe_encode_min64_into_typed (__xal_var_machine : Int) (__xal_var_code : List Int) (__xal_var_code_45_pos : Int) (__xal_var_code_45_len : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

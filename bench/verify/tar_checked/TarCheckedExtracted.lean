@@ -939,7 +939,7 @@ def tar_checked_validate_core_into_typed (__xal_var_buf : List Int) (__xal_var_s
 @[simp] def tar_checked_tar_validate_typed (__xal_var_buf : List Int) (__xal_var_start : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_entries : Int) (__xal_var_max_45_entry_45_bytes : Int) (__xal_var_max_45_total_45_bytes : Int) : Int :=
   (tar_checked_tar_meta_rc_typed (tar_checked_tar_validate_into_typed __xal_var_buf __xal_var_start __xal_var_end __xal_var_flags __xal_var_max_45_entries __xal_var_max_45_entry_45_bytes __xal_var_max_45_total_45_bytes tar_checked_tar_meta_new_typed))
 
-@[simp] def tar_checked_tar_valid_p_typed (__xal_var_buf : List Int) (__xal_var_start : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_entries : Int) (__xal_var_max_45_entry_45_bytes : Int) (__xal_var_max_45_total_45_bytes : Int) : Bool :=
+@[reducible, simp] def tar_checked_tar_valid_p_typed (__xal_var_buf : List Int) (__xal_var_start : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_entries : Int) (__xal_var_max_45_entry_45_bytes : Int) (__xal_var_max_45_total_45_bytes : Int) : Bool :=
   (decide ((tar_checked_tar_validate_typed __xal_var_buf __xal_var_start __xal_var_end __xal_var_flags __xal_var_max_45_entries __xal_var_max_45_entry_45_bytes __xal_var_max_45_total_45_bytes) >= 0))
 
 @[simp] def tar_checked_copy_u8_typed (__xal_var_src : List Int) (__xal_var_sp : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) (__xal_var_n : Int) : List Int :=

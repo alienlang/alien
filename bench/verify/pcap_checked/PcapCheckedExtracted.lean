@@ -476,7 +476,7 @@ def pcap_checked_pcap_validate_into_typed (__xal_var_buf : List Int) (__xal_var_
 @[simp] def pcap_checked_pcap_validate_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) (__xal_var_max_45_packets : Int) (__xal_var_max_45_snaplen : Int) : Int :=
   (pcap_checked_pcap_meta_rc_typed (pcap_checked_pcap_validate_into_typed __xal_var_buf __xal_var_off __xal_var_slen __xal_var_flags __xal_var_max_45_packets __xal_var_max_45_snaplen pcap_checked_pcap_meta_new_typed))
 
-@[simp] def pcap_checked_pcap_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) (__xal_var_max_45_packets : Int) (__xal_var_max_45_snaplen : Int) : Bool :=
+@[reducible, simp] def pcap_checked_pcap_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) (__xal_var_max_45_packets : Int) (__xal_var_max_45_snaplen : Int) : Bool :=
   (decide ((pcap_checked_pcap_validate_typed __xal_var_buf __xal_var_off __xal_var_slen __xal_var_flags __xal_var_max_45_packets __xal_var_max_45_snaplen) > 0))
 
 def pcap_checked_pcap_encode_classic_into_typed (__xal_var_linktype : Int) (__xal_var_snaplen : Int) (__xal_var_ts_45_sec : Int) (__xal_var_ts_45_usec : Int) (__xal_var_payload : List Int) (__xal_var_pay_45_off : Int) (__xal_var_pay_45_len : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

@@ -645,7 +645,7 @@ def xz_checked_xz_validate_into_typed (__xal_var_buf : List Int) (__xal_var_pos 
 @[simp] def xz_checked_xz_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_blocks : Int) (__xal_var_max_45_uncomp_45_bytes : Int) (__xal_var_max_45_dict_45_bytes : Int) : Int :=
   (xz_checked_xz_meta_rc_typed (xz_checked_xz_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_blocks __xal_var_max_45_uncomp_45_bytes __xal_var_max_45_dict_45_bytes xz_checked_xz_meta_new_typed))
 
-@[simp] def xz_checked_xz_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_blocks : Int) (__xal_var_max_45_uncomp_45_bytes : Int) (__xal_var_max_45_dict_45_bytes : Int) : Bool :=
+@[reducible, simp] def xz_checked_xz_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_blocks : Int) (__xal_var_max_45_uncomp_45_bytes : Int) (__xal_var_max_45_dict_45_bytes : Int) : Bool :=
   (decide ((xz_checked_xz_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_blocks __xal_var_max_45_uncomp_45_bytes __xal_var_max_45_dict_45_bytes) > 0))
 
 def xz_checked_xz_encode_raw_size_typed (__xal_var_src_45_len : Int) : Int :=

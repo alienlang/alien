@@ -333,7 +333,7 @@ def arrow_ipc_checked_map_entries_ok_p_typed (__xal_var_buf : List Int) (__xal_v
 def arrow_ipc_checked_union_code_ok_p (__xal_var_buf : AVal) (__xal_var_p : AVal) : AVal :=
   (aGuardTy (aIsU8Vec __xal_var_buf) __xal_var_buf (aGuard (aIn61 __xal_var_p) (aLe (arrow_ipc_checked_get_le32 __xal_var_buf __xal_var_p) (AVal.int 127))))
 
-@[simp] def arrow_ipc_checked_union_code_ok_p_typed (__xal_var_buf : List Int) (__xal_var_p : Int) : Bool :=
+@[reducible, simp] def arrow_ipc_checked_union_code_ok_p_typed (__xal_var_buf : List Int) (__xal_var_p : Int) : Bool :=
   (decide ((arrow_ipc_checked_get_le32_typed __xal_var_buf __xal_var_p) <= 127))
 
 /-- Alien type: (buf : List Int) -> (base : Int) -> (meta_end : Int) -> (tt : Int) -> (type_tbl : Int) -> (has_dict : Bool) -> (dbit : Int) -> (kv1 : Int) -> (cv : Int) -> (ccnt : Int) -> (in_dict : Bool) -> (meta : List Int) -> List Int -/
@@ -1468,7 +1468,7 @@ def arrow_ipc_checked_arrow_validate_into_typed (__xal_var_buf : List Int) (__xa
 @[simp] def arrow_ipc_checked_arrow_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_messages : Int) (__xal_var_max_45_fields : Int) (__xal_var_max_45_rows : Int) (__xal_var_max_45_nodes : Int) (__xal_var_max_45_meta_45_bytes : Int) (__xal_var_max_45_body_45_bytes : Int) : Int :=
   (arrow_ipc_checked_arrow_meta_rc_typed (arrow_ipc_checked_arrow_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_messages __xal_var_max_45_fields __xal_var_max_45_rows __xal_var_max_45_nodes __xal_var_max_45_meta_45_bytes __xal_var_max_45_body_45_bytes arrow_ipc_checked_arrow_meta_new_typed))
 
-@[simp] def arrow_ipc_checked_arrow_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_messages : Int) (__xal_var_max_45_fields : Int) (__xal_var_max_45_rows : Int) (__xal_var_max_45_nodes : Int) (__xal_var_max_45_meta_45_bytes : Int) (__xal_var_max_45_body_45_bytes : Int) : Bool :=
+@[reducible, simp] def arrow_ipc_checked_arrow_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_messages : Int) (__xal_var_max_45_fields : Int) (__xal_var_max_45_rows : Int) (__xal_var_max_45_nodes : Int) (__xal_var_max_45_meta_45_bytes : Int) (__xal_var_max_45_body_45_bytes : Int) : Bool :=
   (decide ((arrow_ipc_checked_arrow_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_messages __xal_var_max_45_fields __xal_var_max_45_rows __xal_var_max_45_nodes __xal_var_max_45_meta_45_bytes __xal_var_max_45_body_45_bytes) >= 0))
 
 def arrow_ipc_checked_write_min_schema_typed (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

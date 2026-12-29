@@ -535,7 +535,7 @@ def gzip_checked_gzip_validate_single_into_typed (__xal_var_buf : List Int) (__x
 @[simp] def gzip_checked_gzip_validate_single_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_extra : Int) (__xal_var_max_45_str : Int) (__xal_var_max_45_isize : Int) (__xal_var_max_45_ratio : Int) : Int :=
   (gzip_checked_gzip_meta_rc_typed (gzip_checked_gzip_validate_single_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_extra __xal_var_max_45_str __xal_var_max_45_isize __xal_var_max_45_ratio gzip_checked_gzip_meta_new_typed))
 
-@[simp] def gzip_checked_gzip_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_extra : Int) (__xal_var_max_45_str : Int) (__xal_var_max_45_isize : Int) (__xal_var_max_45_ratio : Int) : Bool :=
+@[reducible, simp] def gzip_checked_gzip_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_extra : Int) (__xal_var_max_45_str : Int) (__xal_var_max_45_isize : Int) (__xal_var_max_45_ratio : Int) : Bool :=
   (decide ((gzip_checked_gzip_validate_single_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_extra __xal_var_max_45_str __xal_var_max_45_isize __xal_var_max_45_ratio) > 0))
 
 def gzip_checked_zlib_validate_into_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_meta : List Int) : List Int :=
@@ -544,7 +544,7 @@ def gzip_checked_zlib_validate_into_typed (__xal_var_buf : List Int) (__xal_var_
 @[simp] def gzip_checked_zlib_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) : Int :=
   (gzip_checked_gzip_meta_rc_typed (gzip_checked_zlib_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags gzip_checked_gzip_meta_new_typed))
 
-@[simp] def gzip_checked_zlib_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) : Bool :=
+@[reducible, simp] def gzip_checked_zlib_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) : Bool :=
   (decide ((gzip_checked_zlib_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags) > 0))
 
 def gzip_checked_gzip_encode_stored_check_typed (__xal_var_src_45_len : Int) (__xal_var_fname : List Int) (__xal_var_fname_45_off : Int) (__xal_var_fname_45_len : Int) (__xal_var_with_45_hcrc : Bool) (__xal_var_dst_45_len : Int) (__xal_var_wp : Int) : Int :=

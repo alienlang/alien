@@ -458,7 +458,7 @@ def net_pkt_checked_net_pkt_validate_into_typed (__xal_var_buf : List Int) (__xa
 @[simp] def net_pkt_checked_net_pkt_validate_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) (__xal_var_max_45_ext_45_hdrs : Int) (__xal_var_max_45_tcp_45_opts : Int) (__xal_var_max_45_payload : Int) : Int :=
   (let __xal_var_m := (net_pkt_checked_net_pkt_validate_into_typed __xal_var_buf __xal_var_off __xal_var_slen __xal_var_flags __xal_var_max_45_ext_45_hdrs __xal_var_max_45_tcp_45_opts __xal_var_max_45_payload net_pkt_checked_net_pkt_meta_new_typed); (net_pkt_checked_net_pkt_meta_rc_typed __xal_var_m))
 
-@[simp] def net_pkt_checked_net_pkt_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) (__xal_var_max_45_ext_45_hdrs : Int) (__xal_var_max_45_tcp_45_opts : Int) (__xal_var_max_45_payload : Int) : Bool :=
+@[reducible, simp] def net_pkt_checked_net_pkt_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) (__xal_var_max_45_ext_45_hdrs : Int) (__xal_var_max_45_tcp_45_opts : Int) (__xal_var_max_45_payload : Int) : Bool :=
   (decide ((net_pkt_checked_net_pkt_validate_typed __xal_var_buf __xal_var_off __xal_var_slen __xal_var_flags __xal_var_max_45_ext_45_hdrs __xal_var_max_45_tcp_45_opts __xal_var_max_45_payload) = 0))
 
 def net_pkt_checked_net_pkt_encode_eth_ipv4_udp_into_typed (__xal_var_src_45_ip : Int) (__xal_var_dst_45_ip : Int) (__xal_var_src_45_port : Int) (__xal_var_dst_45_port : Int) (__xal_var_pay : List Int) (__xal_var_pay_45_off : Int) (__xal_var_pay_45_len : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

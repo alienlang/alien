@@ -329,7 +329,7 @@ def webp_checked_webp_validate_into_typed (__xal_var_buf : List Int) (__xal_var_
 @[simp] def webp_checked_webp_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_dim : Int) (__xal_var_max_45_pixels : Int) (__xal_var_max_45_frames : Int) (__xal_var_max_45_total_45_pixels : Int) (__xal_var_max_45_chunks : Int) : Int :=
   (webp_checked_webp_meta_rc_typed (webp_checked_webp_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_dim __xal_var_max_45_pixels __xal_var_max_45_frames __xal_var_max_45_total_45_pixels __xal_var_max_45_chunks webp_checked_webp_meta_new_typed))
 
-@[simp] def webp_checked_webp_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_dim : Int) (__xal_var_max_45_pixels : Int) (__xal_var_max_45_frames : Int) (__xal_var_max_45_total_45_pixels : Int) (__xal_var_max_45_chunks : Int) : Bool :=
+@[reducible, simp] def webp_checked_webp_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_dim : Int) (__xal_var_max_45_pixels : Int) (__xal_var_max_45_frames : Int) (__xal_var_max_45_total_45_pixels : Int) (__xal_var_max_45_chunks : Int) : Bool :=
   (decide ((webp_checked_webp_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_dim __xal_var_max_45_pixels __xal_var_max_45_frames __xal_var_max_45_total_45_pixels __xal_var_max_45_chunks) > 0))
 
 namespace AlienNative

@@ -451,7 +451,7 @@ def snappy_checked_snappy_validate_frame_into_typed (__xal_var_buf : List Int) (
 @[simp] def snappy_checked_snappy_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_uncomp_45_bytes : Int) (__xal_var_max_45_chunks : Int) : Int :=
   (snappy_checked_snappy_meta_rc_typed (snappy_checked_snappy_validate_frame_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_uncomp_45_bytes __xal_var_max_45_chunks snappy_checked_snappy_meta_new_typed))
 
-@[simp] def snappy_checked_snappy_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_uncomp_45_bytes : Int) (__xal_var_max_45_chunks : Int) : Bool :=
+@[reducible, simp] def snappy_checked_snappy_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_uncomp_45_bytes : Int) (__xal_var_max_45_chunks : Int) : Bool :=
   (decide ((snappy_checked_snappy_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_uncomp_45_bytes __xal_var_max_45_chunks) > 0))
 
 def snappy_checked_snappy_encode_frame_into_typed (__xal_var_src : List Int) (__xal_var_src_45_off : Int) (__xal_var_src_45_len : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

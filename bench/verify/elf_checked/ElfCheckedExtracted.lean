@@ -691,7 +691,7 @@ def elf_checked_elf64_validate_into_typed (__xal_var_buf : List Int) (__xal_var_
 def elf_checked_elf64_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_max_45_phdrs : Int) (__xal_var_max_45_shdrs : Int) : Int :=
   (if _h : (if _h : (!(elf_checked_check_span_typed (aU8VecLenTyped __xal_var_buf) __xal_var_pos __xal_var_n)) then true else (if _h : (!(elf_checked_elf64_flags_valid_p_typed __xal_var_flags)) then true else (if _h : __xal_var_max_45_phdrs < 0 then true else (if _h : __xal_var_max_45_phdrs > 65535 then true else (if _h : __xal_var_max_45_shdrs < 0 then true else (decide (__xal_var_max_45_shdrs > 65535))))))) then (-1) else (elf_checked_elf64_meta_rc_typed (elf_checked_elf64_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_n __xal_var_flags __xal_var_max_45_phdrs __xal_var_max_45_shdrs elf_checked_elf64_meta_new_typed)))
 
-@[simp] def elf_checked_elf64_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_max_45_phdrs : Int) (__xal_var_max_45_shdrs : Int) : Bool :=
+@[reducible, simp] def elf_checked_elf64_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_max_45_phdrs : Int) (__xal_var_max_45_shdrs : Int) : Bool :=
   (decide ((elf_checked_elf64_validate_typed __xal_var_buf __xal_var_pos __xal_var_n __xal_var_flags __xal_var_max_45_phdrs __xal_var_max_45_shdrs) >= 0))
 
 @[simp] def elf_checked_elf64_validate_checked_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_n : Int) (__xal_var_flags : Int) (__xal_var_max_45_phdrs : Int) (__xal_var_max_45_shdrs : Int) : ResultResult Int (List UInt8) :=

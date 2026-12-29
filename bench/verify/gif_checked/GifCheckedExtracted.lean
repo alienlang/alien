@@ -120,7 +120,7 @@ def gif_checked_gif_version_typed (__xal_var_buf : List Int) (__xal_var_pos : In
 def gif_checked_gif_has_magic_p (__xal_var_buf : AVal) (__xal_var_pos : AVal) (__xal_var_end : AVal) : AVal :=
   (aGuardTy (aIsU8Vec __xal_var_buf) __xal_var_buf (aGuard (aIn61 __xal_var_pos) (aGuard (aIn61 __xal_var_end) (aGt (gif_checked_gif_version __xal_var_buf __xal_var_pos __xal_var_end) (AVal.int 0)))))
 
-@[simp] def gif_checked_gif_has_magic_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) : Bool :=
+@[reducible, simp] def gif_checked_gif_has_magic_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) : Bool :=
   (decide ((gif_checked_gif_version_typed __xal_var_buf __xal_var_pos __xal_var_end) > 0))
 
 /-- Alien type: (packed : Int) -> Int -/
@@ -404,7 +404,7 @@ def gif_checked_gif_validate_into_typed (__xal_var_buf : List Int) (__xal_var_po
 @[simp] def gif_checked_gif_validate_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_dim : Int) (__xal_var_max_45_pixels : Int) (__xal_var_max_45_frames : Int) (__xal_var_max_45_total_45_pixels : Int) (__xal_var_max_45_lzw_45_bytes : Int) (__xal_var_max_45_subblocks : Int) : Int :=
   (gif_checked_gif_meta_rc_typed (gif_checked_gif_validate_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_dim __xal_var_max_45_pixels __xal_var_max_45_frames __xal_var_max_45_total_45_pixels __xal_var_max_45_lzw_45_bytes __xal_var_max_45_subblocks gif_checked_gif_meta_new_typed))
 
-@[simp] def gif_checked_gif_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_dim : Int) (__xal_var_max_45_pixels : Int) (__xal_var_max_45_frames : Int) (__xal_var_max_45_total_45_pixels : Int) (__xal_var_max_45_lzw_45_bytes : Int) (__xal_var_max_45_subblocks : Int) : Bool :=
+@[reducible, simp] def gif_checked_gif_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_dim : Int) (__xal_var_max_45_pixels : Int) (__xal_var_max_45_frames : Int) (__xal_var_max_45_total_45_pixels : Int) (__xal_var_max_45_lzw_45_bytes : Int) (__xal_var_max_45_subblocks : Int) : Bool :=
   (decide ((gif_checked_gif_validate_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_dim __xal_var_max_45_pixels __xal_var_max_45_frames __xal_var_max_45_total_45_pixels __xal_var_max_45_lzw_45_bytes __xal_var_max_45_subblocks) > 0))
 
 def gif_checked_gif_encode_rect_into_typed (__xal_var_w : Int) (__xal_var_h : Int) (__xal_var_r0 : Int) (__xal_var_g0 : Int) (__xal_var_b0 : Int) (__xal_var_r1 : Int) (__xal_var_g1 : Int) (__xal_var_b1 : Int) (__xal_var_pixels : List Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

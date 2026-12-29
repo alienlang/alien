@@ -761,7 +761,7 @@ def mp4_checked_mp4_validate_into_typed (__xal_var_buf : List Int) (__xal_var_of
 @[simp] def mp4_checked_mp4_validate_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) (__xal_var_max_45_boxes : Int) (__xal_var_max_45_depth : Int) : Int :=
   (mp4_checked_mp4_meta_rc_typed (mp4_checked_mp4_validate_into_typed __xal_var_buf __xal_var_off __xal_var_len __xal_var_flags __xal_var_max_45_boxes __xal_var_max_45_depth mp4_checked_mp4_meta_new_typed))
 
-@[simp] def mp4_checked_mp4_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) (__xal_var_max_45_boxes : Int) (__xal_var_max_45_depth : Int) : Bool :=
+@[reducible, simp] def mp4_checked_mp4_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_len : Int) (__xal_var_flags : Int) (__xal_var_max_45_boxes : Int) (__xal_var_max_45_depth : Int) : Bool :=
   (decide ((mp4_checked_mp4_validate_typed __xal_var_buf __xal_var_off __xal_var_len __xal_var_flags __xal_var_max_45_boxes __xal_var_max_45_depth) >= 0))
 
 def mp4_checked_mp4_encode_min_into_typed (__xal_var_src : List Int) (__xal_var_sp : Int) (__xal_var_mdat_45_len : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

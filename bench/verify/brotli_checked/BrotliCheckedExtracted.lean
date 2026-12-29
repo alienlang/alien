@@ -384,10 +384,10 @@ def brotli_checked_brotli_validate_into_typed (__xal_var_buf : List Int) (__xal_
 @[simp] def brotli_checked_brotli_validate_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) (__xal_var_max_45_wbits : Int) (__xal_var_max_45_uncomp : Int) (__xal_var_max_45_blocks : Int) : Int :=
   (brotli_checked_brotli_meta_rc_typed (brotli_checked_brotli_validate_into_typed __xal_var_buf __xal_var_off __xal_var_slen __xal_var_flags __xal_var_max_45_wbits __xal_var_max_45_uncomp __xal_var_max_45_blocks brotli_checked_brotli_meta_new_typed))
 
-@[simp] def brotli_checked_brotli_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) : Bool :=
+@[reducible, simp] def brotli_checked_brotli_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) : Bool :=
   (decide ((brotli_checked_brotli_validate_typed __xal_var_buf __xal_var_off __xal_var_slen __xal_var_flags 24 1073741824 65536) = 0))
 
-@[simp] def brotli_checked_brotli_prefix_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) : Bool :=
+@[reducible, simp] def brotli_checked_brotli_prefix_valid_p_typed (__xal_var_buf : List Int) (__xal_var_off : Int) (__xal_var_slen : Int) (__xal_var_flags : Int) : Bool :=
   (decide ((brotli_checked_brotli_validate_typed __xal_var_buf __xal_var_off __xal_var_slen __xal_var_flags 24 1073741824 65536) >= 0))
 
 @[simp] def brotli_checked_brotli_encode_uncompressed_into_typed (__xal_var_dst : List Int) (__xal_var_wp : Int) (__xal_var_src : List Int) (__xal_var_src_45_off : Int) (__xal_var_src_45_len : Int) : List Int :=

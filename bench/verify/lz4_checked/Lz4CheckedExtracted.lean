@@ -584,7 +584,7 @@ def lz4_checked_lz4_validate_frame_into_typed (__xal_var_buf : List Int) (__xal_
 @[simp] def lz4_checked_lz4_validate_frame_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_output_45_bytes : Int) (__xal_var_max_45_blocks : Int) : Int :=
   (lz4_checked_lz4_meta_rc_typed (lz4_checked_lz4_validate_frame_into_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_output_45_bytes __xal_var_max_45_blocks lz4_checked_lz4_meta_new_typed))
 
-@[simp] def lz4_checked_lz4_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_output_45_bytes : Int) (__xal_var_max_45_blocks : Int) : Bool :=
+@[reducible, simp] def lz4_checked_lz4_valid_p_typed (__xal_var_buf : List Int) (__xal_var_pos : Int) (__xal_var_end : Int) (__xal_var_flags : Int) (__xal_var_max_45_output_45_bytes : Int) (__xal_var_max_45_blocks : Int) : Bool :=
   (decide ((lz4_checked_lz4_validate_frame_typed __xal_var_buf __xal_var_pos __xal_var_end __xal_var_flags __xal_var_max_45_output_45_bytes __xal_var_max_45_blocks) > 0))
 
 def lz4_checked_lz4_encode_uncomp_into_typed (__xal_var_src : List Int) (__xal_var_src_45_off : Int) (__xal_var_src_45_len : Int) (__xal_var_dst : List Int) (__xal_var_wp : Int) : List Int :=

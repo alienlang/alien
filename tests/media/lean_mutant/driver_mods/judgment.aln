@@ -9,9 +9,9 @@
   (import lean_mutant.claims :only (forgeries classify blank-twins))
   (import lean_mutant.jobs :only (slice-path case-dir result-of audited))
 
-  ;; True iff line declares the generated definition name.
+  ;; True iff line declares the generated definition name, also behind one attribute list.
   (def- def-line? ((ln str) (name str)) -> bool
-    (let ((b (if (s/starts-with ln "@[simp] ") (sub ln 8 (len ln)) ln))) (s/starts-with b (cat "def " name " "))))
+    (let ((k (if (s/starts-with ln "@[") (string-find ln "] " 0) -2))) (s/starts-with (if (fx< k 0) ln (sub ln (fx+ k 2) (len ln))) (cat "def " name " "))))
 
   ;; Generated definition `name` up to its blank separator line, or "".
   (def- def-block ((lines (list str)) (name str) (acc (list str))) -> str

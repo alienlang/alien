@@ -1371,12 +1371,16 @@
     0
     (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
 
+;; Where the name begins in a block whose first line is `def NAME ...`, also behind one attribute list, or -1.
+(def- def-name-start ((block str)) -> i64
+  (let ((k (if (s/starts-with block "@[") (string-find block "] def " 0) -1)) (nl (string-find block "\n" 0)))
+    (cond ((s/starts-with block "def ") 4) ((and (>= k 0) (or (< nl 0) (< k nl))) (+ k 6)) (t -1))))
+
 ;; Collect complete typed definitions (including termination proofs) in dependency order.
 ;; The full extraction and all public proofs are checked first, outside the mutation loop.
 (def- typed-blocks ((xs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
   (if (null xs) (reverse acc)
-    (let* ((block (car xs)) (start (cond ((s/starts-with block "@[simp] def ") 12)
-                                        ((s/starts-with block "def ") 4) (t -1))))
+    (let* ((block (car xs)) (start (def-name-start block)))
       (if (< start 0) (typed-blocks (cdr xs) acc)
         (let ((nm (sub block start (scan-ident-end block start))))
           (typed-blocks (cdr xs) (if (s/ends-with nm "_typed") (cons (cons nm block) acc) acc)))))))
