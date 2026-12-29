@@ -356,6 +356,9 @@
       (check "unix path 108" (contains (standalone-error (parse (list "--unix" long108))) "invalid"))
       (check "path control" (contains (standalone-error (parse (list "--shm" (cat "/tmp/" (bytes-byte 10) "x"))))
                                       "invalid"))
+      (check "shm path DEL refused, space and high byte kept"
+        (and (contains (standalone-error (parse (list "--shm" (cat "/tmp/" (bytes-byte 127) "x")))) "invalid")
+             (equal (standalone-error (parse (list "--shm" (cat "/tmp/a " (bytes-byte 200))))) "")))
       (check "help extra" (contains (standalone-error (parse (list "--help" "--stdio"))) "takes no other"))
       (check "flag beats bad env transport"
         (eq (kind-of (d/daemon-parse-standalone-cli (list "--stdio") (env-transport "bogus" nil))) 'stdio))
