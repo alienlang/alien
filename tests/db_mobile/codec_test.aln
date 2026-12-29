@@ -12,10 +12,6 @@
 (def- (err-code a) ((r (res/Result a cd/CodecErr))) -> i64
   (match r ((res/Ok _) 0) ((res/Err e) (cd/codec-err-code e))))
 
-;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
-(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
-  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
-
 ;; True iff check passes for every row of a test table, in order.
 (def- (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
   (or (null rows) (and (check (car rows)) (all-of (cdr rows) check))))
@@ -423,6 +419,41 @@
          (ok-with (cd/adsc-decode adsc)
            (lambda (p) (cd/mt-exact-eq-p mt (car (cd/adscpayload-tables p)))))
          (err= (cd/adsc-decode (set-b adsc (fx- (len adsc) 5) 2)) 3))))
+
+;; Pin exact table ID limits, the middle ADMM padding byte and the signed-zero wire boundary.
+(def- g-wire-boundaries () -> bool
+  (let* ((max-tid 2147483647) (over-tid 2147483648)
+         (row (mk-row2 42 "limit")) (put-ops (list (cd/OpPut max-tid row)))
+         (schema (ok-str (cd/adsc-encode 1 nil)))
+         (migration (ok-str (cd/admm-encode t max-tid schema)))
+         (zero-row (dbt/make-dbrow 1 (vec (dbt/DbReal 0.0))))
+         (zero (ok-str (cd/admw-encode (list (cd/OpPut 1 zero-row)))))
+         ;; The last eight bytes of this one-column record hold the little-endian f64 bits.
+         (neg-zero (set-b zero (fx- (len zero) 1) 128))
+         (neg-subnormal (set-b neg-zero (fx- (len zero) 8) 1)))
+    (and
+      (ok-with (cd/admw-encode put-ops)
+        (lambda (raw)
+          (let ((over (cat (sub raw 0 13) (bytes-u32 over-tid) (sub raw 17 (len raw)))))
+            (and (fx= (bytes-u32-at raw 13) max-tid)
+                 (ok-with (cd/admw-decode raw) (lambda (ops) (equal ops put-ops)))
+                 (err= (cd/admw-decode over) 3)))))
+      (err= (cd/admw-encode (list (cd/OpPut over-tid row))) 1)
+      (admm-roundtrip-p t max-tid schema)
+      (err= (cd/admm-encode t over-tid schema) 1)
+      (err= (cd/admm-decode (cat (sub migration 0 12) (bytes-u32 over-tid) schema)) 3)
+      ;; Offset 10 is the second of three padding bytes after the rebuild flag.
+      (fx= (char-code-at migration 10) 0)
+      (err= (cd/admm-decode (set-b migration 10 1)) 3)
+      (ok-with (cd/admw-decode neg-subnormal)
+        (lambda (ops) (equal (ok-str (cd/admw-encode ops)) neg-subnormal)))
+      (err= (cd/admw-decode neg-zero) 3))))
+
+;; Run the listed groups, then the wire boundaries. Return 0 or the first failing group index.
+(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) (if (g-wire-boundaries) 0 i))
+        (((car groups)) (run-groups (cdr groups) (fx+ i 1)))
+        (t i)))
 
 ;; Group 8: ten surviving single-site faults of codec.aln and proto.aln split by file;
 ;; each pair pins a valid control at the exact boundary and a damaged case beside it.

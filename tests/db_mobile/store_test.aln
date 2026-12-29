@@ -4,6 +4,7 @@
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
 ;;; The groups live in step_cases/store_*.aln.
 
+(import step_cases.store_lows :only (g-store-boundaries))
 (import step_cases.store_records :only (g-errors-validators g-records g-record-boundaries))
 (import step_cases.store_classify :only (g-classify-gate g-quar-hcache g-mutation-gaps
     g-lifecycle-mutation-gaps))
@@ -11,9 +12,11 @@
 (import step_cases.store_quarantine :only (g-sim-quar-dest))
 (import step_cases.store_crash_matrix :only (g-crash-matrix))
 
-;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
+;; Run the listed groups, then the store boundaries. Return 0 or the first failing group index.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
-  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
+  (cond ((null groups) (if (g-store-boundaries) 0 i))
+        (((car groups)) (run-groups (cdr groups) (fx+ i 1)))
+        (t i)))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
