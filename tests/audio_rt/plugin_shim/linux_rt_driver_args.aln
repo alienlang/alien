@@ -1,0 +1,37 @@
+;;; tests/audio_rt/plugin_shim/linux_rt_driver_args.aln -- CLI argument parsing for linux_rt_driver.aln.
+
+(module plugin_shim.linux_rt_driver_args
+  (export parse-pos-u32 parse-pos-loop parse-args)
+
+  ;; Parse a positive bounded decimal integer in [1, 1000000], returning fallback on invalid or out-of-range input.
+  (def parse-pos-u32 ((s str) (fallback i64)) -> i64
+    (let ((n (len s)))
+      (if (or (fx<= n 0) (fx> n 7)) fallback (parse-pos-loop s 0 n 0 fallback))))
+
+  ;; Accumulate decimal digits for parse-pos-u32.
+  (def parse-pos-loop ((s str) (i i64) (n i64) (acc i64) (fallback i64)) -> i64
+    (if (fx>= i n)
+      (if (and (fx> acc 0) (fx<= acc 1000000)) acc fallback)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((nxt (fx+ (fx* acc 10) (fx- b 48))))
+            (if (fx> nxt 1000000) fallback (parse-pos-loop s (fx+ i 1) n nxt fallback)))
+          fallback))))
+
+  ;; Parse CLI flags in O(argc) by walking the argument list: returns #(require-interpose bad-callback periods fault),
+  ;; where `fault` is the first byte of the `--fault` value or 0.
+  (def parse-args ((xs (list str)) (req i64) (bad i64) (per i64) (fault i64)) -> (vec i64)
+    (if (null xs)
+      (vec req bad per fault)
+      (let ((a (car xs)) (rest (cdr xs)))
+        (cond
+          ((equal a "--require-interpose") (parse-args rest 1 bad per fault))
+          ((equal a "--bad-callback") (parse-args rest req 1 per fault))
+          ((and (equal a "--periods") (not (null rest)))
+           (parse-args (cdr rest) req bad (parse-pos-u32 (car rest) 48) fault))
+          ((and (equal a "--fault") (not (null rest)) (fx> (len (car rest)) 0))
+           (parse-args (cdr rest) req bad per (byte (car rest) 0)))
+          (t (parse-args rest req bad per fault))))))
+
+
+)

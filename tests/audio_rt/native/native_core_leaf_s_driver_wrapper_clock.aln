@@ -1,0 +1,37 @@
+;;; tests/audio_rt/native/native_core_leaf_s_driver_wrapper_clock.aln -- Clock bracket and wrapper entry for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_driver_wrapper_clock
+  (export driver-wrapper-main)
+
+  ;; Bracket the public clock with POSIX's own samples and run the integrations.
+  (def driver-wrapper-main () -> (list any)
+    '((extern-c c-clock "clock_gettime" ((clock i32) (ts c-ptr)) -> i32)
+      (extern-c monotonic "adsp_monotonic_ns" () -> i64)
+
+      ;; Read the host's 64-bit timespec through the independent POSIX ABI.
+      (def- clock-sample ((clock i64) (ts int)) -> int !ffi
+        (check (= (c-clock clock ts) 0) "clock_gettime" 0)
+        (+ (* (ffi-read-i64 ts 0) 1000000000) (ffi-read-i64 ts 8)))
+
+      ;; Every wrapper sample must fall between two direct reads of the same clock.
+      (def- wrapper-clock ((clock i64) (ts int)) -> i64 !ffi
+        (dotimes (i 200)
+          (let* ((lo (clock-sample clock ts)) (m (monotonic)) (hi (clock-sample clock ts)))
+            (check (and (> m 0) (>= m lo) (<= m hi)) "clock bracket" i))))
+
+      ;; Reuse one fixture after destroy returns the rack to an uninitialized state.
+      (def wrapper-main ((clock i64)) -> i64 (!io !ffi)
+        (wrapper-fifo)
+        (let* ((r (aligned 496)) (in (aligned 4096)) (out (aligned 4096))
+               (ip (aligned 16)) (op (aligned 16)) (event (aligned 24))
+               (v (vtable)) (ts (aligned 16)))
+          (channel-pointers ip in 2 512)
+          (channel-pointers op out 2 512)
+          (wrapper-rack r v ip op out)
+          (wrapper-fade-errors r v ip op out event t)
+          (wrapper-fade-errors r v ip op out event nil)
+          (wrapper-clock clock ts)
+          (c-free ts) (c-free v) (c-free event) (c-free op) (c-free ip) (c-free out) (c-free in) (c-free r)
+          (print "native wrapper parity ok")
+          0))))
+)

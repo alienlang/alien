@@ -1,0 +1,98 @@
+;;; tests/audio_rt/plugin_shim/linux_rt_driver_run.aln -- Periodic runs, checks and producer events for linux_rt_driver.aln.
+
+(module plugin_shim.linux_rt_driver_run
+  (import adsp_linux_periodic :as periodic)
+  (import bridges.periodic_abi :as abi)
+  (import audio_rt_test_helpers :only (hex64))
+  (import plugin_shim.linux_rt_driver_kernel :only (rep-kind ev-off build-kernel))
+  (export f32-finite-bits-p run-periodic bad-run run-one run-bad write-param-ev fill-evs)
+
+  ;; True when IEEE-754 f32 bit pattern u is finite (exponent != 0xff).
+  (def f32-finite-bits-p ((u i64)) -> bool
+    (not (fx= (fxand u 2139095040) 2139095040)))
+
+  ;; Run kernel `kind` for `periods` blocks of 128 frames, one per millisecond, with `ev-cnt` producer events.
+  ;; Kinds are gain_mix, biquad8, svf16 and delay, then the bad and the failing callback over gain_mix. The
+  ;; harness reports an unknown kind's null vtable as status -1.
+  (def run-periodic ((kind i64) (name str) (periods i64) (evs int) (ev-cnt i64)) -> periodic/Result (!io !ffi !actors !try)
+    (let* ((vt (build-kernel kind))
+           (r (periodic/run name vt (lambda ((s int) (sr i64)) -> i64 (rep-kind kind s sr))
+                            (periodic/make-config 48000 128 periods 1000000 50 evs ev-cnt))))
+      (c-free vt)
+      r))
+
+  ;; Print one failed check of kernel `name` and return the failure pair.
+  (def bad-run ((name str) (what str)) -> (pair i64 int) !io
+    (print-err (cat "[FAIL] linux_rt_driver: " name " " what))
+    (cons 1 0))
+
+  ;; Run one periodic kernel workload and verify all RT, event, position, page-fault, and peak-output contracts.
+  (def run-one ((kind i64) (name str) (evs int) (ev-cnt i64) (periods i64) (req-int i64)) -> (pair i64 int) (!io !ffi !actors !try)
+    (let* ((r (run-periodic kind name periods evs ev-cnt))
+           (rc (periodic/result-status r))
+           (interpose (periodic/result-interposer-active r))
+           (done (periodic/result-periods-completed r))
+           (cb-err (periodic/result-callback-errors r))
+           (pushed (periodic/result-producer-pushed r))
+           (prod-err (periodic/result-producer-errors r))
+           (pos (periodic/result-final-position r))
+           (majflt (periodic/result-rt-majflt r))
+           (pk-bits (periodic/result-peak-bits r))
+           (pk (f32-bits->f64 pk-bits))
+           (fnv (periodic/result-output-fnv1a r))
+           (want-pos (fx* periods 128)))
+      (cond
+        ((not (fx= rc 0)) (bad-run name (cat "periodic run returned " (str rc))))
+        ((and (fx= req-int 1) (fx= interpose 0)) (bad-run name "expected LD_PRELOAD interposer active"))
+        ((or (not (fx= done periods)) (not (fx= cb-err 0)))
+         (bad-run name (cat "completed=" (str done) "/" (str periods) " errors=" (str cb-err))))
+        ((or (not (fx= prod-err 0)) (not (fx= pushed ev-cnt)))
+         (bad-run name (cat "producer pushed=" (str pushed) " want=" (str ev-cnt) " errors=" (str prod-err))))
+        ((not (fx= pos want-pos)) (bad-run name (cat "position=" (str pos) " want=" (str want-pos))))
+        ((not (fx= majflt 0)) (bad-run name (cat "had " (str majflt) " major page faults during RT loop")))
+        ((or (not (f32-finite-bits-p pk-bits)) (not (f64> pk 0.0001))) (bad-run name (cat "invalid output peak " (str pk))))
+        (t
+         (progn
+           (print (cat "[OK] periodic " name " policy=" (if (fx= (periodic/result-used-sched-fifo r) 1) "SCHED_FIFO" "SCHED_OTHER")
+                       " interpose=" (str interpose) " periods=" (str done) " pos=" (str pos)
+                       " p50=" (str (periodic/result-p50-exec-ns r)) " ns p99=" (str (periodic/result-p99-exec-ns r))
+                       " ns max=" (str (periodic/result-max-exec-ns r)) " ns cpu=" (str (periodic/result-total-cpu-ns r))
+                       " ns minflt=" (str (periodic/result-rt-minflt r)) " majflt=" (str majflt) " pushed=" (str pushed)
+                       " peak=" (str pk) " fnv=" (hex64 fnv)))
+           (cons 0 fnv))))))
+
+  ;; Run the bad callback for 4 periods. Returns 0 only when the harness returned 0, completed all 4, and
+  ;; saw no callback error. Under a checker the first period aborts instead. `fault` spoils one of the three.
+  (def run-bad ((fault i64)) -> i64 (!io !ffi !actors !try)
+    (let* ((r (run-periodic (if (fx= fault 99) 5 4) "adsp_bad_malloc_cb" 4 (ffi-null-ptr) 0))
+           (rc (if (fx= fault 114) -8 (periodic/result-status r)))
+           (done (if (fx= fault 112) 3 (periodic/result-periods-completed r)))
+           (errs (if (fx= fault 101) 1 (periodic/result-callback-errors r)))
+           (line (cat "bad callback rc=" (str rc) " periods=" (str done) "/4 errors=" (str errs))))
+      (if (and (fx= rc 0) (fx= done 4) (fx= errs 0))
+        (progn (print (cat "[OK] " line)) 0)
+        (progn (print-err (cat "[FAIL] linux_rt_driver: " line)) 1))))
+
+  ;; Write one standalone parameter event using the native field widths.
+  (def write-param-ev ((evs int) (i i64) (tgt i64) (val f64)) -> i64 !ffi
+    (let ((o (fx* i (abi/size-of "adsp_event"))))
+      (ffi-write-u16 evs (fx+ o (ev-off "kind")) 1)
+      (ffi-write-u16 evs (fx+ o (ev-off "flags")) 0)
+      (ffi-write-i32 evs (fx+ o (ev-off "target")) tgt)
+      (ffi-write-i32 evs (fx+ o (ev-off "when")) 0)
+      (ffi-write-i32 evs (fx+ o (ev-off "group")) 0)
+      (ffi-write-f64 evs (fx+ o (ev-off "value")) val)
+      0))
+
+  ;; Fill 4 producer event structs for gain_mix, svf16, or delay.
+  (def fill-evs ((evs int) (mode i64) (i i64)) -> i64 !ffi
+    (if (fx>= i 4)
+      0
+      (let ((tgt (if (fx= mode 0) (fxand i 1) 0))
+            (val (cond ((fx= mode 0) (f64+ 1.5 (f64* 0.1 (f64 i))))
+                       ((fx= mode 1) (f64+ 0.15 (f64* 0.05 (f64 i))))
+                       (t (f64+ 32.0 (f64* 16.0 (f64 i)))))))
+        (write-param-ev evs i tgt val)
+        (fill-evs evs mode (fx+ i 1)))))
+
+)

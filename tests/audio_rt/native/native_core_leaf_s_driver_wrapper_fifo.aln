@@ -1,0 +1,50 @@
+;;; tests/audio_rt/native/native_core_leaf_s_driver_wrapper_fifo.aln -- FIFO model driver for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_driver_wrapper_fifo
+  (export driver-fifo-model)
+
+  ;; Drive the public FIFO against a packed queue with no ring indices.
+  (def driver-fifo-model () -> (list any)
+    '((def- fifo-op ((state int) (f int) (input int) (out int) (model int)
+                     (cap i64) (ch i64) (held i64) (i i64)) -> i64 !ffi
+        (if (= i 200) held
+          (let* ((n (mod (random32 state) (+ cap 4))) (stride (* ch 4))
+                 (push (= (mod (random32 state) 2) 1))
+                 (room (if push (- cap held) held))
+                 (count (if (< n room) n room))
+                 (bytes (* count stride))
+                 (next (if push (+ held count) (- held count))))
+            (if push
+                (progn
+                  (dotimes (k (* n ch)) (ffi-write-i32 input (* k 4) (random32 state)))
+                  (if (= (mod i 37) 0)
+                      (progn (check (= (fifo-push f 0 n) 0) "null FIFO source" i)
+                             (check (= (fifo-read f) held) "null FIFO occupancy" i)) nil)
+                  (check (= (fifo-push f input n) count) "FIFO push count" i)
+                  (ffi-memcpy (ffi-ptr-add model (* held stride)) input bytes))
+                (let ((discard (= (mod i 29) 0)))
+                  (ffi-memset out 90 1088)
+                  (check (= (fifo-pop f (if discard 0 out) n) count) "FIFO pop count" i)
+                  (if (not discard) (check (= (c-cmp out model bytes) 0) "FIFO samples" i) nil)
+                  (ffi-memmove model (ffi-ptr-add model bytes) (* next stride))))
+            (check (= (fifo-read f) next) "FIFO readable" i)
+            (check (= (fifo-write f) (- cap next)) "FIFO writable" i)
+            (fifo-op state f input out model cap ch next (+ i 1)))))
+
+      ;; Sample the wrap paths over 40 rings and verify reset empties each one.
+      (def- wrapper-fifo () -> i64 !ffi
+        (let* ((f (aligned 384)) (back (aligned 1024)) (input (aligned 1088))
+               (out (aligned 1088)) (model (aligned 1024)) (state (aligned 128)))
+          (ffi-write-i32 state 0 2654435769)
+          (check (= (fifo-init f back 16 3) 0) "FIFO init" 0)
+          (check (= (fifo-push f 0 4) 0) "null FIFO source" 0)
+          (check (and (= (fifo-read f) 0) (= (fifo-write f) 16)) "FIFO initially empty" 0)
+          (dotimes (i 40)
+            (let* ((cap (fxshl 2 (mod (random32 state) 5))) (ch (+ 1 (mod (random32 state) 4))))
+              (check (= (fifo-init f back cap ch) 0) "FIFO init" i)
+              (fifo-op state f input out model cap ch 0 0)
+              (fifo-reset f)
+              (check (= (fifo-read f) 0) "FIFO reset" i)))
+          (c-free state) (c-free model) (c-free out) (c-free input) (c-free back) (c-free f)
+          0))))
+)

@@ -1,0 +1,65 @@
+;;; tests/audio_rt/native/native_core_leaf_s_driver_wrapper_kernel.aln -- Mock kernel and vtable driver for native_core_leaf_s_test.aln.
+
+(module native.native_core_leaf_s_driver_wrapper_kernel
+  (export driver-kernel)
+
+  ;; Alien callbacks implement the mock kernel behind the real C vtable.
+  (def driver-kernel () -> (list any)
+    '((extern-c rack-init "adsp_swap_rack_init" ((r c-ptr) (vt c-ptr) (sr u32) (mf u32)) -> i32)
+      (extern-c rack-prepare "adsp_swap_rack_prepare" ((r c-ptr) (vt c-ptr) (sr u32)) -> i32)
+      (extern-c rack-commit "adsp_swap_rack_commit" ((r c-ptr) (n u32)) -> i32)
+      (extern-c rack-process "adsp_swap_rack_process" ((r c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+      (extern-c rack-push "adsp_swap_rack_push_events" ((r c-ptr) (e c-ptr) (n u32)) -> i32)
+      (extern-c rack-destroy "adsp_swap_rack_destroy" ((r c-ptr)) -> i32)
+      (struct Kernel (slab i64) (id i64) (init-rc i64) (fill i64) (proc-rc i64) (push-fail i64) (proc-fail i64))
+
+      ;; The control thread configures the mock before calling the rack.
+      (def- kernel () -> Kernel !ffi (ffi-state-get))
+      (def- k-abi () -> i64 1)
+      (def- k-layout-hash () -> int 1)
+      (def- k-slab () -> i64 !ffi (Kernel-slab (kernel)))
+      (def- k-align () -> i64 128)
+      (def- k-max () -> i64 512)
+      (def- k-chans () -> i64 2)
+      (def- k-zero () -> i64 0)
+      (def- k-init ((slab int) (sr i64)) -> i64 !ffi
+        (let ((k (kernel)))
+          (ffi-write-u8 slab 0 (Kernel-id k))
+          (Kernel-init-rc k)))
+      (def- k-param ((slab int) (i i64) (v f64)) -> i64 0)
+      (def- k-blob ((slab int) (i i64) (p int) (n i64)) -> i64 0)
+      (def- k-prefault ((slab int)) -> i64 0)
+      (def- k-position ((slab int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 0) 0)
+      (def- k-push ((slab int) (ev int) (n i64)) -> i64 !ffi
+        (if (= (ffi-read-u8 slab 0) (Kernel-push-fail (kernel))) -5 0))
+      (def- k-proc ((slab int) (in int) (out int) (n i64)) -> i64 !ffi
+        (let* ((k (kernel)) (id (ffi-read-u8 slab 0)) (base (+ (Kernel-fill k) id)))
+          (dotimes (c 2)
+            (let ((p (ffi-read-ptr out (* c 8))))
+              (dotimes (f n) (ffi-write-f32 p (* f 4) (f64 (+ base c))))))
+          (if (= id (Kernel-proc-fail k)) -5 (Kernel-proc-rc k))))
+      (def- k-interleaved ((slab int) (in int) (out int) (n i64)) -> i64 0)
+
+      ;; Match the order and signatures of adsp_kernel_vtable as declared in adsp_gate.h.
+      (def- vtable () -> int !ffi
+        (let ((v (aligned 144)))
+          (ffi-write-ptr v 0 (ffi-callback k-abi () -> u32))
+          (ffi-write-ptr v 8 (ffi-callback k-layout-hash () -> u64))
+          (ffi-write-ptr v 16 (ffi-callback k-slab () -> u32))
+          (ffi-write-ptr v 24 (ffi-callback k-align () -> u32))
+          (ffi-write-ptr v 32 (ffi-callback k-max () -> u32))
+          (ffi-write-ptr v 40 (ffi-callback k-chans () -> u32))
+          (ffi-write-ptr v 48 (ffi-callback k-chans () -> u32))
+          (ffi-write-ptr v 56 (ffi-callback k-zero () -> u32))
+          (ffi-write-ptr v 64 (ffi-callback k-zero () -> u32))
+          (ffi-write-ptr v 72 (ffi-callback k-init ((p c-ptr) (sr u32)) -> i32))
+          (ffi-write-ptr v 80 (ffi-callback k-param ((p c-ptr) (i u32) (v f64)) -> i32))
+          (ffi-write-ptr v 88 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 96 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 104 (ffi-callback k-prefault ((p c-ptr)) -> i32))
+          (ffi-write-ptr v 112 (ffi-callback k-position ((p c-ptr) (q c-ptr)) -> i32))
+          (ffi-write-ptr v 120 (ffi-callback k-push ((p c-ptr) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 128 (ffi-callback k-proc ((p c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 136 (ffi-callback k-interleaved ((p c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+          v))))
+)

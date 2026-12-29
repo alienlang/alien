@@ -1,0 +1,92 @@
+;;; tests/audio_rt/clap/clap_leaf_faults.aln -- Planted leaf and header faults for clap_leaf_s_test.aln.
+
+(module clap.clap_leaf_faults
+  (import sh :as sh)
+  (import bridges.leaf_suite_helpers :only (plant-once kill-count bad))
+  (import clap.clap_leaf_build :only (ok compile-leaf link-driver compile-copies rejected))
+  (export mutants run-mutants win-mutants run-win-mutants check-win-mutants)
+
+  ;; One planted fault per decision the driver covers, from caps and drain masks to the classifiers.
+  (def mutants () -> (list (list str))
+    (list (list "cap" "(if (< a b) a b)" "(if (< a b) b a)")
+          (list "drain-budget" "(field-get VoicePush ring_cap st 0) 16)" "(field-get VoicePush ring_cap st 0) 15)")
+          (list "drain-count" "(+ (field-get VoicePush landed st 0) 1)" "(+ (field-get VoicePush landed st 0) 0)")
+          (list "drain-stop" "(field-put! VoicePush todo st 0 0)" "(field-put! VoicePush todo st 0 (field-get VoicePush todo st 0))")
+          (list "drain-uncovered" "(bit-not todo)" "(bit-not 0)")
+          (list "drain-covered" "(>= vc 64)" "(> vc 64)")
+          (list "drain-group" "(left i64 (bit-and valid (- valid 1)))" "(left i64 (bit-and (bit-and valid (- valid 1)) (- (bit-and valid (- valid 1)) 1)))")
+          (list "fresh-group" "(progn\n        (set! left (bit-and left (- left 1)))" "(progn")
+          (list "landed-pending" "(bit-and pending keep)" "pending")
+          (list "landed-active" "(bit-and active keep)" "active")
+          (list "landed-volume" "(!= (field-get VoicePush mode st 0) 1)" "(!= (field-get VoicePush mode st 0) 3)")
+          (list "refused-off" "(bit-or (atomic-load-acq-u64 vs (offsetof ClapVoices pending_off_mask)) group)"
+                "(atomic-load-acq-u64 vs (offsetof ClapVoices pending_off_mask))")
+          (list "refused-volume" "(= mode 0)" "(!= mode 2)")
+          (list "retry-one" "(set! group (bit-and retry (neg retry)))" "(set! group retry)")
+          (list "retry-advance" "(bit-xor retry group)" "retry")
+          (list "retry-single" "(!= (bit-and group (- group 1)) 0)" "(!= group 0)")
+          (list "gate-stride" "(field-get NoteMap param_stride nm 0)" "(field-get NoteMap gate_off nm 0)")
+          (list "gate-voices" "(>= v (field-get NoteMap voice_count nm 0))" "(> v (field-get NoteMap voice_count nm 0))")
+          (list "batch-retry" "(= rc -2)" "(= rc -3)")
+          (list "slot-bound" "(< v np)" "(<= v np)")
+          (list "slot-empty" "(and (!= mask 0) (< v np))" "(< v np)")
+          (list "prefix-clamp" "(- frames 1)" "frames")
+          (list "prefix-end" "(< ev chunk)" "(<= ev chunk)")
+          (list "velocity-none" "(!= (field-get NoteMap vel_off nm 0) 4294967295)" "(= (field-get NoteMap vel_off nm 0) 4294967295)")
+          (list "suffix-overflow" "(if (> n 2048) 4294967296 0)" "(if (> n 4096) 4294967296 0)")
+          (list "finite" "9218868437227405312) 0 1" "9218868437227405312) 1 0")
+          (list "extension" "\"clap.state\"" "\"clap.stats\"")
+          (list "scratch-truncate" "(return (* (bit-and ch 4294967295) (bit-and max_frames 4294967295)))"
+                "(return (bit-and (* (bit-and ch 4294967295) (bit-and max_frames 4294967295)) 4294967295))")
+          (list "scratch-unmasked" "(* (bit-and ch 4294967295) (bit-and max_frames 4294967295))" "(* ch max_frames)")
+          (list "stream-zero" "(<= n 0)" "(< n 0)")
+          (list "prefix-limit" "(if (> n 256) 256 n)" "(if (> n 255) 255 n)")
+          (list "missing-prefix-limit" "(if (> n 256) 256 n)" "n")
+          (list "activate-32" "(> (bit-and ch_out 4294967295) 32)" "(>= (bit-and ch_out 4294967295) 32)")
+          (list "short-push" "(< (len st) (sizeof VoicePush))" "(< (len st) 47)")
+          (list "short-voices" "(< (len vs) (sizeof ClapVoices))" "(< (len vs) 1047)")
+          (list "short-map" "(if (< (len nm) (sizeof NoteMap)) (return 0))" "(if (< (len nm) 27) (return 0))")
+          (list "short-times" "(< (len times) (shl lim 2))" "(< (len times) (- (shl lim 2) 1))")
+          (list "short-queue" "(< (len queue) (shl lim 3))" "(< (len queue) (- (shl lim 3) 1))")
+          (list "skip-last-word" "(while (< i n)" "(while (and (< i n) (< i 192))")
+          (list "signed-time" "(load-u32 times (shl i 2))"
+                "(sar (shl (load-u32 times (shl i 2)) 32) 32)")
+          (list "queue-index" "(shl bucket 8) i" "(shl bucket 8) (- 255 i)")
+          (list "assume-sorted" "(set! ordered 0)" "(set! ordered 1)")))
+
+  ;; Compile and run each fault in turn, where only a driver rejection counts as a kill.
+  (def run-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (src str) (ms (list (list str)))) -> i64 (!io !fs !exec)
+    (kill-count
+      (lambda ((m (list str))) -> bool
+        (let ((path (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")) (bin (sh/path-join dir "mutant")))
+          (if-some (changed (plant-once src (at m 1) (at m 2)))
+            (progn (write-file path changed)
+                   (and (compile-leaf root path obj tgt "") (link-driver cc dir obj nil bin) (rejected bin names (at m 0) tgt)))
+            (bad (cat "[FAIL] clap_leaf_s_test: fault " (at m 0) " doesn't name one place in the leaves"))))) ms))
+
+  ;; Change the pitch calculation and write one byte into each trailing guard, in separate runs.
+  (def win-mutants () -> (list (list str))
+    (list
+      (list "windows-pitch" "(dt && sr > 0) ? hz / (double)sr : hz" "(dt && sr > 0) ? hz * (double)sr : hz")
+      (list "windows-state-overrun" "memcpy(st, w, 48); return" "memcpy(st, w, 48); st[48] = 1; return")
+      (list "windows-voices-overrun" "memcpy(st, w, 48); return" "memcpy(st, w, 48); vs[1048] = 1; return")))
+
+  ;; Build each fault from the original header, so a preceding fault cannot mask it.
+  (def run-win-mutants ((inc str) (hdr str) (dir str) (cc str) (tgt str) (names (list str)) (src str)
+                         (ms (list (list str)))) -> i64 (!io !fs !exec)
+    (kill-count
+      (lambda ((m (list str))) -> bool
+        (let ((obj (sh/path-join dir "mutant_win32.o")) (bin (sh/path-join dir "mutant_win32")))
+          (if-some (changed (plant-once src (at m 1) (at m 2)))
+            (progn (write-file hdr changed)
+                   (and (compile-copies cc inc obj) (link-driver cc dir obj t bin) (rejected bin names (at m 0) tgt)))
+            (bad (cat "[FAIL] clap_leaf_s_test: fault " (at m 0) " doesn't name one place in the header"))))) ms))
+
+  ;; Use a private header tree for the Windows-only faults.
+  (def check-win-mutants ((root str) (dir str) (cc str) (tgt str) (names (list str)) (ms (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((inc (sh/path-join dir "audio_rt"))
+           (hdr (sh/path-join inc "clap/adsp_clap_adapter.h")))
+      (if (ok (list "cp" "-R" (sh/path-join root "ext/audio_rt") dir) "copy headers")
+        (run-win-mutants inc hdr dir cc tgt names (read-file hdr) ms)
+        -1)))
+)
