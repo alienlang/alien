@@ -1,0 +1,650 @@
+;;; examples/alien_browser/browser_mcp_core.aln -- Pure stdio MCP protocol core for AlienBrowser
+;;; 100% pure (--caps none --strict-types), zero !dyn, zero file writes, zero network, zero JS execution.
+;;; Handles JSON-RPC 2.0 MCP framing (initialize, ping, server/discover, tools/list, tools/call),
+;;; strict path traversal checks, opt-in Tier-2 preview URL/image neutralization, and 5 read-only tools.
+
+(module browser_mcp_core
+  (export
+    ToolReq make-toolreq toolreq-name toolreq-path toolreq-mode toolreq-dark toolreq-width toolreq-height
+    toolreq-allow-t2 toolreq-max-bytes toolreq-max-out toolreq-query toolreq-case-sens toolreq-whole-word
+    toolreq-max-matches
+    ToolResp make-toolresp toolresp-ok toolresp-text
+    mcp-server-name mcp-server-version mcp-default-proto mcp-supported-protos
+    mcp-negotiate-proto mcp-validate-path mcp-infer-mode mcp-tier2-preview-doc
+    mcp-exec-tool-bytes mcp-handle-line mcp-parse-tool-req)
+
+  (import result :as res)
+  (import json :as json)
+  (import jtools.jsonrpc :as rpc)
+  (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
+  (import browser.sec_url :as u)
+  (import browser.aml_ast :as ast)
+  (import browser.aml_bin :as ab)
+  (import browser.sec_validate :as sv)
+  (import browser.layout :as lay)
+  (import browser.browser :as br)
+  (import browser.legacy_html :as lh)
+  (import browser.glyph_atlas :as ga)
+  (import browser.pdf_view :as pdfv)
+  (import browser.a11y :as a11y)
+  (import browser.reader :as rdr)
+  (import browser.devtools :as dt)
+  (import browser.web_engine :as we)
+  (import browser_tier2_preview :as t2p)
+
+  ;; Typed validated request for one read-only AlienBrowser MCP tool call.
+  (struct ToolReq
+    (name str)
+    (path str)
+    (mode str)
+    (dark bool)
+    (width i64)
+    (height i64)
+    (allow-t2 bool)
+    (max-bytes i64)
+    (max-out i64)
+    (query str)
+    (case-sens bool)
+    (whole-word bool)
+    (max-matches i64))
+
+  ;; Result returned by executing one read-only MCP tool call.
+  (struct ToolResp
+    (ok bool)
+    (text str))
+
+  ;; Canonical MCP server name reported in initialize and server/discover.
+  (def mcp-server-name () -> str "alien-browser-mcp")
+
+  ;; Semantic version reported in initialize and server/discover.
+  (def mcp-server-version () -> str "0.1.0")
+
+  ;; Default MCP protocol version used when client omits or sends an unlisted version.
+  (def mcp-default-proto () -> str "2026-07-28")
+
+  ;; Supported MCP protocol versions ordered newest first. Older ones report refused arguments as protocol errors, and
+  ;; this server keeps no state between lines, so it does not offer them.
+  (def mcp-supported-protos () -> (list str)
+    (list "2026-07-28" "2025-11-25"))
+
+  ;; Default per-file input size cap (4 MiB, matching BrowserLimits max_doc_bytes).
+  (def- default-max-bytes () -> i64 4194304)
+
+  ;; Default UTF-8-safe output text cap for A11y and Reader tool payloads (16 KiB).
+  (def- default-max-out () -> i64 16384)
+
+  ;; Static fallback error envelope used only if JSON encoding itself fails.
+  (def- static-internal-err () -> str
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Internal encoding error\"}}")
+
+  ;; Return true when string needle equals any element of xs.
+  (def- in-str-list? ((needle str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal needle (car xs)) t)
+      (t (in-str-list? needle (cdr xs)))))
+
+  ;; Negotiate protocolVersion against the explicit allowlist, defaulting to 2026-07-28.
+  (def mcp-negotiate-proto ((req-ver str)) -> str
+    (if (in-str-list? req-ver (mcp-supported-protos)) req-ver (mcp-default-proto)))
+
+  ;; True when ASCII suffix of s matches lowercase sfx.
+  (def- ends-with-ci? ((s str) (sfx str)) -> bool
+    (let ((n (len s)) (m (len sfx)))
+      (and (fx>= n m) (equal (bytes-ascii-downcase (sub s (fx- n m) n)) sfx))))
+
+  ;; Infer parser mode from file extension when explicit mode is omitted.
+  (def mcp-infer-mode ((path str) (explicit str)) -> str
+    (let ((m (bytes-ascii-downcase explicit)))
+      (cond
+        ((fx> (len m) 0) m)
+        ((ends-with-ci? path ".amlb") "amlb")
+        ((ends-with-ci? path ".pdf") "pdf")
+        ((or (ends-with-ci? path ".html") (ends-with-ci? path ".htm")) "legacy")
+        (t "aml"))))
+
+  ;; Walk slash-separated segments of path and reject any exact ".." traversal segment.
+  (def- has-dotdot-seg? ((p str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let* ((sep (bytes-find-byte p i 47))
+             (e (if (fx< sep 0) n sep))
+             (seg-len (fx- e i)))
+        (if (and (fx= seg-len 2) (fx= (byte p i) 46) (fx= (byte p (fx+ i 1)) 46))
+          t
+          (has-dotdot-seg? p (fx+ e 1) n)))))
+
+  ;; Validate local file path fail-closed against empty, oversized, control, backslash, dash, and ".." traversal inputs.
+  (def mcp-validate-path ((p str)) -> (res/Result str str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) (res/Err "path must be a non-empty string"))
+        ((fx> n 4096) (res/Err "path exceeds 4096 byte limit"))
+        ((fx>= (bytes-find-byte p 0 0) 0) (res/Err "path must not contain NUL bytes"))
+        ((fx>= (bytes-find-byte p 0 92) 0) (res/Err "path must not contain backslashes"))
+        ((or (fx>= (bytes-find-byte p 0 10) 0) (fx>= (bytes-find-byte p 0 13) 0))
+         (res/Err "path must not contain newline characters"))
+        ((fx= (byte p 0) 45) (res/Err "path must not start with '-'"))
+        ((has-dotdot-seg? p 0 n) (res/Err "path traversal ('..') is forbidden"))
+        (t (res/Ok p)))))
+
+  ;; Back off from pos across UTF-8 continuation bytes so truncation never splits a code point.
+  (def- utf8-floor ((s str) (pos i64)) -> i64
+    (if (and (fx> pos 0) (fx< pos (len s)) (fx= (fxand (byte s pos) 192) 128))
+      (utf8-floor s (fx- pos 1))
+      pos))
+
+  ;; Truncate s to at most max-bytes on a UTF-8 boundary, returning (text . truncated?).
+  (def- cap-utf8 ((s str) (max-bytes i64)) -> (pair str bool)
+    (if (fx<= (len s) max-bytes)
+      (cons s nil)
+      (cons (sub s 0 (utf8-floor s max-bytes)) t)))
+
+  ;; Erase static type at the heterogeneous JSON boundary after runtime tag checks.
+  (def- (jnode a b) ((val a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 val) k)))
+
+  ;; Build a JSON boolean literal string.
+  (def- jb ((b bool)) -> str (if b "true" "false"))
+
+  ;; Encode an i64 vector as a compact JSON array via !strbuf in O(N).
+  (def- i64-vec-json-loop ((xs (vec i64)) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb))
+             ((s2 !strbuf) (strbuf-push-str! s1 (str (at xs i)))))
+        (i64-vec-json-loop xs (fx+ i 1) n s2))))
+
+  ;; Encode a FindMatch vector as a compact JSON array via !strbuf in O(N).
+  (def- matches-json-loop ((ms (vec rdr/FindMatch)) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((m (at ms i))
+             ((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb))
+             ((s2 !strbuf) (strbuf-push-str! s1 "{\"byte_off\":"))
+             ((s3 !strbuf) (strbuf-push-str! s2 (str (rdr/findmatch-byte-off m))))
+             ((s4 !strbuf) (strbuf-push-str! s3 ",\"snippet\":"))
+             ((s5 !strbuf) (strbuf-push-str! s4 (json/quote-str (rdr/findmatch-snippet m))))
+             ((s6 !strbuf) (strbuf-push-byte! s5 125)))
+        (matches-json-loop ms (fx+ i 1) n s6))))
+
+  ;; Encode a JSON-RPC result envelope from a pre-encoded valid JSON payload string.
+  (def- (encode-raw-result a) ((id a) (raw-json str)) -> str
+    (cat "{\"jsonrpc\":\"2.0\",\"id\":" (json/stringify id) ",\"result\":" raw-json "}"))
+
+  ;; Encode a JSON-RPC error safely without raising.
+  (def- (safe-encode-error a) ((id a) (code i64) (msg str)) -> str
+    (let ((r (rpc/try-encode-error id code msg)))
+      (if (car r) (cdr r) (static-internal-err))))
+
+  ;; Encode an MCP tools/call result JSON object wrapping text content and explicit isError flag.
+  (def- (encode-tool-reply a) ((id a) (text str) (is-err bool)) -> str
+    (encode-raw-result id
+      (cat "{\"content\":[{\"type\":\"text\",\"text\":" (json/quote-str text) "}],\"isError\":" (jb is-err) "}")))
+
+  ;; Neutralize unparseable/non-HTTPS links and unapproved image refs in a Tier-2 preview copy without bypassing aml-sec-audit.
+  (def mcp-tier2-preview-doc ((doc ast/AmlDoc) (orig-u u/Origin) (apol sv/AuditPolicy)) -> ast/AmlDoc
+    (t2p/tier2-preview-doc doc orig-u apol))
+
+  ;; Fixed HTTPS origin used for offline local document validation and rendering.
+  (def- local-origin () -> u/Origin
+    (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.invalid" 443 nil))
+
+  ;; Load AML, AMLB, or legacy HTML source into RenderResult; Tier-2 HTML stays fail-closed unless allow-t2 is true.
+  (def- load-doc-rr ((req ToolReq) (src str) (orig-u u/Origin)) -> (res/Result br/RenderResult str)
+    (let* ((mode (mcp-infer-mode (toolreq-path req) (toolreq-mode req)))
+           (w (toolreq-width req))
+           (h (toolreq-height req))
+           (bg (ga/themepalette-bg (if (toolreq-dark req) (ga/theme-dark) (ga/theme-light))))
+           (apol (sv/audit-default-policy))
+           (lims (lim/browser-clamp-limits (sv/auditpolicy-limits apol))))
+      (cond
+        ((fx> (len src) (toolreq-max-bytes req)) (res/Err "ERR_LIMIT: input exceeds maxBytes"))
+        ((equal mode "amlb") (br/browser-load-amlb src orig-u apol w h bg nil))
+        ((equal mode "legacy")
+         (match (lh/legacy-parse-html src lims)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ld)
+            (match (lh/legacy-lower-to-aml-doc ld w (toolreq-dark req) lims)
+              ((res/Err e) (res/Err e))
+              ((res/Ok doc)
+               (if (toolreq-allow-t2 req)
+                 (match (ab/aml-encode-bin (mcp-tier2-preview-doc doc orig-u apol) 2)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok bin) (br/browser-load-amlb bin orig-u apol w h bg nil)))
+                 (match (ab/aml-encode-bin doc 0)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok bin) (br/browser-load-amlb bin orig-u apol w h bg nil)))))))))
+        ((equal mode "aml") (br/browser-load-aml src orig-u apol w h bg nil))
+        (t (res/Err (cat "ERR_MODE: unsupported mode " mode))))))
+
+  ;; Execute browser_render for PDF bytes (read-only, zero file writes).
+  (def- exec-render-pdf ((req ToolReq) (src str)) -> ToolResp
+    (let ((lims (lim/browser-default-limits))
+          (w (toolreq-width req))
+          (h (toolreq-height req)))
+      (match (pdfv/pdf-open-and-lower src (u/url-default-policy) lims)
+        ((res/Err e) (make-toolresp nil e))
+        ((res/Ok pdoc)
+         (match (pdfv/pdf-render-png src w h (toolreq-dark req) (u/url-default-policy) lims)
+           ((res/Err e) (make-toolresp nil e))
+           ((res/Ok png)
+            (make-toolresp t
+              (cat "{\"mode\":\"pdf\",\"theme\":" (json/quote-str (if (toolreq-dark req) "dark" "light"))
+                   ",\"width\":" (str w) ",\"height\":" (str h)
+                   ",\"source_bytes\":" (str (len src))
+                   ",\"security_tier\":0,\"no_auto_fetch\":true,\"network_fetched\":false,\"js_executed\":false"
+                   ",\"page_count\":" (str (pdfv/pdfviewdoc-page-count pdoc))
+                   ",\"pages_rendered\":" (str (pdfv/pdfviewdoc-pages-rendered pdoc))
+                   ",\"safe_links\":" (str (len (pdfv/pdfviewdoc-safe-links pdoc)))
+                   ",\"blocked_links\":" (str (len (pdfv/pdfviewdoc-blocked-links pdoc)))
+                   ",\"png_bytes\":" (str (len png))
+                   ",\"title\":" (json/quote-str (pdfv/pdfviewdoc-title pdoc)) "}"))))))))
+
+  ;; Execute browser_render read-only and return dimensions, tier, no_auto_fetch, tile hashes, and PNG byte count.
+  (def- exec-render ((req ToolReq) (src str) (orig-u u/Origin)) -> ToolResp
+    (let ((mode (mcp-infer-mode (toolreq-path req) (toolreq-mode req))))
+      (if (equal mode "pdf")
+        (if (fx> (len src) (toolreq-max-bytes req))
+          (make-toolresp nil "ERR_LIMIT: input exceeds maxBytes")
+          (exec-render-pdf req src))
+        (match (load-doc-rr req src orig-u)
+          ((res/Err e) (make-toolresp nil e))
+          ((res/Ok rr)
+           (let* ((rep (br/renderresult-report rr))
+                  (ths (br/renderresult-tile-hashes rr))
+                  (title (ast/amlmeta-title (ast/amldoc-meta (br/renderresult-doc rr)))))
+             (make-toolresp t
+               (cat "{\"mode\":" (json/quote-str mode)
+                    ",\"theme\":" (json/quote-str (if (toolreq-dark req) "dark" "light"))
+                    ",\"width\":" (str (toolreq-width req)) ",\"height\":" (str (toolreq-height req))
+                    ",\"source_bytes\":" (str (len src))
+                    ",\"amlb_bytes\":" (str (len (br/renderresult-amlb rr)))
+                    ",\"security_tier\":" (str (sv/secreport-risk-tier rep))
+                    ",\"no_auto_fetch\":" (jb (sv/secreport-no-auto-fetch rep))
+                    ",\"allow_tier2_preview\":" (jb (toolreq-allow-t2 req))
+                    ",\"network_fetched\":false,\"js_executed\":false"
+                    ",\"tile_count\":" (str (len ths))
+                    ",\"tile_hashes\":" (i64-vec-json-loop ths 0 (len ths) (strbuf-push-byte! (strbuf-new 64) 91))
+                    ",\"png_bytes\":" (str (len (br/renderresult-png rr)))
+                    ",\"title\":" (json/quote-str title) "}"))))))))
+
+  ;; Execute browser_a11y and return bounded ARIA accessibility tree text.
+  (def- exec-a11y ((req ToolReq) (src str) (orig-u u/Origin)) -> ToolResp
+    (if (equal (mcp-infer-mode (toolreq-path req) (toolreq-mode req)) "pdf")
+      (make-toolresp nil "browser_a11y supports aml, amlb, and legacy modes only")
+      (match (load-doc-rr req src orig-u)
+        ((res/Err e) (make-toolresp nil e))
+        ((res/Ok rr)
+         (let* ((lims (lim/browser-default-limits))
+                (doc (br/renderresult-doc rr))
+                (rep (br/renderresult-report rr))
+                (lbox (lay/layout-aml-doc doc (lay/make-layoutenv (fxshl (toolreq-width req) 4)
+                                                 (fxshl (toolreq-height req) 4) (toolreq-dark req) 0 nil nil lims)))
+                (tree (a11y/a11y-build-tree doc lbox lims))
+                (cap (cap-utf8 (a11y/a11y-tree-to-text tree) (toolreq-max-out req))))
+           (make-toolresp t
+             (cat "{\"node_count\":" (str (a11y/a11ytree-node-count tree))
+                  ",\"focus_count\":" (str (len (a11y/a11ytree-focus-order tree)))
+                  ",\"security_tier\":" (str (sv/secreport-risk-tier rep))
+                  ",\"no_auto_fetch\":" (jb (sv/secreport-no-auto-fetch rep))
+                  ",\"truncated\":" (jb (cdr cap))
+                  ",\"tree\":" (json/quote-str (car cap)) "}")))))))
+
+  ;; Execute browser_reader and return bounded zero-cap Reader Mode text, word count, and reading time.
+  (def- exec-reader ((req ToolReq) (src str) (orig-u u/Origin)) -> ToolResp
+    (if (equal (mcp-infer-mode (toolreq-path req) (toolreq-mode req)) "pdf")
+      (make-toolresp nil "browser_reader supports aml, amlb, and legacy modes only")
+      (match (load-doc-rr req src orig-u)
+        ((res/Err e) (make-toolresp nil e))
+        ((res/Ok rr)
+         (let* ((lims (lim/browser-default-limits))
+                (rep (br/renderresult-report rr))
+                (rs (rdr/reader-extract-aml (br/renderresult-doc rr) (toolreq-dark req) lims))
+                (aml (rdr/readersummary-aml-src rs))
+                (cap (cap-utf8 aml (toolreq-max-out req))))
+           (make-toolresp t
+             (cat "{\"title\":" (json/quote-str (rdr/readersummary-title rs))
+                  ",\"word_count\":" (str (rdr/readersummary-word-count rs))
+                  ",\"est_read_sec\":" (str (rdr/readersummary-est-read-sec rs))
+                  ",\"heading_count\":" (str (rdr/readersummary-heading-count rs))
+                  ",\"para_count\":" (str (rdr/readersummary-para-count rs))
+                  ",\"security_tier\":" (str (sv/secreport-risk-tier rep))
+                  ",\"no_auto_fetch\":" (jb (sv/secreport-no-auto-fetch rep))
+                  ",\"aml_bytes\":" (str (len aml))
+                  ",\"truncated\":" (jb (cdr cap))
+                  ",\"text\":" (json/quote-str (car cap)) "}")))))))
+
+  ;; Execute browser_find and return O(N) bounded match offsets and UTF-8-safe snippets.
+  (def- exec-find ((req ToolReq) (src str) (orig-u u/Origin)) -> ToolResp
+    (cond
+      ((equal (mcp-infer-mode (toolreq-path req) (toolreq-mode req)) "pdf")
+       (make-toolresp nil "browser_find supports aml, amlb, and legacy modes only"))
+      ((or (fx= (len (toolreq-query req)) 0) (fx> (len (toolreq-query req)) 256))
+       (make-toolresp nil "query must be 1..256 bytes"))
+      (t
+       (match (load-doc-rr req src orig-u)
+         ((res/Err e) (make-toolresp nil e))
+         ((res/Ok rr)
+          (let* ((lims (lim/browser-default-limits))
+                 (rep (br/renderresult-report rr))
+                 (lbox (lay/layout-aml-doc (br/renderresult-doc rr)
+                         (lay/make-layoutenv (fxshl (toolreq-width req) 4)
+                           (fxshl (toolreq-height req) 4) (toolreq-dark req) 0 nil nil lims)))
+                 (fr (rdr/find-in-page lbox (toolreq-query req) (toolreq-case-sens req)
+                       (toolreq-whole-word req) (toolreq-max-matches req)))
+                 (ms (rdr/findresult-matches fr)))
+            (make-toolresp t
+              (cat "{\"query\":" (json/quote-str (toolreq-query req))
+                   ",\"match_count\":" (str (len ms))
+                   ",\"truncated\":" (jb (rdr/findresult-truncated fr))
+                   ",\"security_tier\":" (str (sv/secreport-risk-tier rep))
+                   ",\"matches\":" (matches-json-loop ms 0 (len ms) (strbuf-push-byte! (strbuf-new 128) 91)) "}"))))))))
+
+  ;; JSON object with the tier, fetch rule and number of findings of a document's audit.
+  (def- audit-json ((rep sv/SecReport)) -> str
+    (cat "{\"tier\":" (str (sv/secreport-risk-tier rep)) ",\"no_auto_fetch\":" (jb (sv/secreport-no-auto-fetch rep))
+         ",\"findings\":" (str (len (sv/secreport-findings rep))) "}"))
+
+  ;; Execute browser_devtools. The core has no clock, so the reports hold no frame times. Every mode passes the audited load of the other tools first and fails when that fails.
+  (def- exec-devtools ((req ToolReq) (src str) (orig-u u/Origin)) -> ToolResp
+    (let ((mode (mcp-infer-mode (toolreq-path req) (toolreq-mode req))))
+      (if (equal mode "pdf")
+        (make-toolresp nil "browser_devtools supports aml, amlb, and legacy modes only")
+        (match (load-doc-rr req src orig-u)
+          ((res/Err e) (make-toolresp nil e))
+          ((res/Ok rr)
+           (cond
+             ((equal mode "aml") (devtools-aml req src))
+             ((equal mode "amlb") (make-toolresp t (devtools-amlb-json rr (len src))))
+             ((toolreq-allow-t2 req) (make-toolresp t (devtools-html-json req src (br/renderresult-report rr))))
+             (t (make-toolresp nil "ERR_SEC_AUDIT: Tier-2 HTML requires allowTier2Preview: true"))))))))
+
+  ;; Inspection report of AML source that passed the audited load.
+  (def- devtools-aml ((req ToolReq) (src str)) -> ToolResp
+    (let ((rep (dt/devtools-inspect-aml src "https://alien.invalid/local.aml" (toolreq-width req) (toolreq-height req) nil)))
+      (make-toolresp (not (equal (dt/devtoolsreport-kind rep) "error")) (dt/devtools-summary-json rep))))
+
+  ;; Report of a loaded AMLB document. It has no node counts: the inspector reads only AML source.
+  (def- devtools-amlb-json ((rr br/RenderResult) (n-src i64)) -> str
+    (cat "{\"kind\":\"amlb\",\"url\":\"https://alien.invalid/local.amlb\",\"title\":"
+         (json/quote-str (ast/amlmeta-title (ast/amldoc-meta (br/renderresult-doc rr))))
+         ",\"source_bytes\":" (str n-src)
+         ",\"security\":" (audit-json (br/renderresult-report rr))
+         ",\"tile_count\":" (str (len (br/renderresult-tile-hashes rr)))
+         ",\"png_bytes\":" (str (len (br/renderresult-png rr))) "}"))
+
+  ;; Report of HTML with the preview on: the audit rep of the loaded document, apart from the no-JS engine's own summary.
+  (def- devtools-html-json ((req ToolReq) (src str) (rep sv/SecReport)) -> str
+    (let ((pg (we/web-render-page-nojs "https://alien.invalid/preview.html" src "" (map) (map) ""
+                (toolreq-width req) (toolreq-height req) (toolreq-dark req) nil nil nil nil nil nil
+                (lim/browser-default-limits) nil (map) nil 0 nil 0)))
+      (cat "{\"kind\":\"html\",\"audit\":" (audit-json rep)
+           ",\"engine\":" (dt/devtools-summary-json (dt/devtools-inspect-page pg nil)) "}")))
+
+  ;; Execute any validated ToolReq against already-read file bytes with zero side effects.
+  (def mcp-exec-tool-bytes ((req ToolReq) (src str)) -> ToolResp
+    (let ((nm (toolreq-name req))
+          (orig-u (local-origin)))
+      (cond
+        ((equal nm "browser_render") (exec-render req src orig-u))
+        ((equal nm "browser_a11y") (exec-a11y req src orig-u))
+        ((equal nm "browser_reader") (exec-reader req src orig-u))
+        ((equal nm "browser_find") (exec-find req src orig-u))
+        ((equal nm "browser_devtools") (exec-devtools req src orig-u))
+        (t (make-toolresp nil (cat "Unknown tool: " nm))))))
+
+  ;; Read an optional non-nullable string field from a JSON object map.
+  (def- (opt-str v) ((m (map str v)) (k str) (dflt str)) -> (res/Result str str)
+    (if (not (has m k))
+      (res/Ok dflt)
+      (let ((val (get m k)))
+        (if (stringp val) (res/Ok (str val)) (res/Err (cat "field '" k "' must be a string"))))))
+
+  ;; Read an optional non-nullable boolean field from a JSON object map.
+  (def- (opt-bool v) ((m (map str v)) (k str) (dflt bool)) -> (res/Result bool str)
+    (if (not (has m k))
+      (res/Ok dflt)
+      (let ((val (get m k)))
+        (cond
+          ((json/json-true-p val) (res/Ok t))
+          ((json/json-false-p val) (res/Ok nil))
+          (t (res/Err (cat "field '" k "' must be a boolean")))))))
+
+  ;; Read an optional bounded fixnum field from a JSON object map.
+  (def- (opt-bounded-i64 v) ((m (map str v)) (k str) (dflt i64) (lo i64) (hi i64)) -> (res/Result i64 str)
+    (if (not (has m k))
+      (res/Ok dflt)
+      (let ((val (get m k)))
+        (if (not (fixnump val))
+          (res/Err (cat "field '" k "' must be an integer"))
+          (let ((iv (int val)))
+            (if (or (fx< iv lo) (fx> iv hi))
+              (res/Err (cat "field '" k "' out of range [" (str lo) ".." (str hi) "]"))
+              (res/Ok iv)))))))
+
+  ;; Argument names that the schema of tool name lists.
+  (def- tool-arg-names ((name str)) -> (list str)
+    (let ((common (list "path" "mode" "theme" "width" "height" "allowTier2Preview" "maxBytes")))
+      (cond
+        ((or (equal name "browser_a11y") (equal name "browser_reader")) (cons "maxOutputBytes" common))
+        ((equal name "browser_find") (append (list "query" "caseSensitive" "wholeWord" "maxMatches") common))
+        (t common))))
+
+  ;; First of keys that known does not hold, or nil.
+  (def- first-unknown ((keys (list str)) (known (list str))) -> (? str)
+    (cond ((null keys) nil) ((in-str-list? (car keys) known) (first-unknown (cdr keys) known)) (t (car keys))))
+
+  ;; Parse and validate MCP tool arguments into a typed ToolReq, refusing names that the tool's schema does not list.
+  (def (mcp-parse-tool-req v) ((name str) (args (map str v))) -> (res/Result ToolReq str)
+    (let ((known (tool-arg-names name)))
+      ;; map-keys sorts, so refuse a longer list than the schema has before that.
+      (if (fx> (map-len args) (len known))
+        (res/Err (cat "unknown fields: " name " takes at most " (str (len known))))
+        (let ((bad (first-unknown (map-keys args) known)))
+          (if (null bad)
+            (parse-known-args name args)
+            (res/Err (cat "unknown field '" (str bad) "' for " name)))))))
+
+  ;; Parse the arguments of a tool call whose names are all known.
+  (def- (parse-known-args v) ((name str) (args (map str v))) -> (res/Result ToolReq str)
+    (match (opt-str args "path" "")
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw-path)
+       (match (mcp-validate-path raw-path)
+         ((res/Err e) (res/Err e))
+         ((res/Ok path)
+          (match (opt-str args "mode" "")
+            ((res/Err e) (res/Err e))
+            ((res/Ok mode)
+             (if (not (in-str-list? (bytes-ascii-downcase mode) (list "" "aml" "amlb" "legacy" "pdf")))
+               (res/Err "field 'mode' must be one of aml, amlb, legacy, pdf")
+               (match (opt-str args "theme" "dark")
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok theme)
+                  (if (not (or (equal theme "dark") (equal theme "light")))
+                    (res/Err "field 'theme' must be dark or light")
+                    (parse-tool-req-nums name path mode (equal theme "dark") args))))))))))))
+
+  ;; Parse remaining numeric, boolean, and query fields of ToolReq.
+  (def- (parse-tool-req-nums v) ((name str) (path str) (mode str) (dark bool) (args (map str v))) -> (res/Result ToolReq str)
+    (match (opt-bounded-i64 args "width" 640 1 1920)
+      ((res/Err e) (res/Err e))
+      ((res/Ok w)
+       (match (opt-bounded-i64 args "height" 360 1 1200)
+         ((res/Err e) (res/Err e))
+         ((res/Ok h)
+          (match (opt-bool args "allowTier2Preview" nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok allow-t2)
+             (match (opt-bounded-i64 args "maxBytes" (default-max-bytes) 1 (default-max-bytes))
+               ((res/Err e) (res/Err e))
+               ((res/Ok max-b)
+                (match (opt-bounded-i64 args "maxOutputBytes" (default-max-out) 256 65536)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok max-out)
+                   (match (opt-str args "query" "")
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok q)
+                      (match (opt-bool args "caseSensitive" nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok cs)
+                         (match (opt-bool args "wholeWord" nil)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok ww)
+                            (match (opt-bounded-i64 args "maxMatches" 64 1 64)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok mm)
+                               (if (and (equal name "browser_find") (or (fx= (len q) 0) (fx> (len q) 256)))
+                                 (res/Err "field 'query' must be 1..256 bytes for browser_find")
+                                 (res/Ok (make-toolreq name path mode dark w h allow-t2 max-b max-out q cs ww mm))))))))))))))))))))))
+
+  ;; Static JSON string encoding the shared read-only MCP tool annotations.
+  (def- ro-annotations-json () -> str
+    "{\"readOnlyHint\":true,\"destructiveHint\":false,\"openWorldHint\":false}")
+
+  ;; Static JSON string encoding common tool input schema properties.
+  (def- common-props-json ((with-pdf bool) (with-query bool) (with-max-out bool)) -> str
+    (cat "\"path\":{\"type\":\"string\",\"description\":\"Local file path inside --root (no '..', no symlink as the file itself)\"},"
+         "\"mode\":{\"type\":\"string\",\"enum\":[\"aml\",\"amlb\",\"legacy\"" (if with-pdf ",\"pdf\"" "") "]},"
+         "\"theme\":{\"type\":\"string\",\"enum\":[\"dark\",\"light\"]},"
+         "\"width\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1920},"
+         "\"height\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1200},"
+         "\"allowTier2Preview\":{\"type\":\"boolean\",\"description\":\"Opt-in inert preview for Tier-2 HTML\"},"
+         "\"maxBytes\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":4194304}"
+         (if with-max-out
+           ",\"maxOutputBytes\":{\"type\":\"integer\",\"minimum\":256,\"maximum\":65536}"
+           "")
+         (if with-query
+           (cat ",\"query\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256,\"description\":\"At most 256 bytes of UTF-8\"},"
+                "\"caseSensitive\":{\"type\":\"boolean\"},"
+                "\"wholeWord\":{\"type\":\"boolean\"},"
+                "\"maxMatches\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}")
+           "")))
+
+  ;; Build one MCP tool descriptor JSON object string.
+  (def- tool-spec-json ((name str) (desc str) (props-json str) (req-json str)) -> str
+    (cat "{\"name\":" (json/quote-str name)
+         ",\"description\":" (json/quote-str desc)
+         ",\"annotations\":" (ro-annotations-json)
+         ",\"inputSchema\":{\"type\":\"object\",\"properties\":{" props-json
+         "},\"required\":" req-json ",\"additionalProperties\":false}}"))
+
+  ;; Return the static JSON array containing all 5 read-only AlienBrowser MCP tool descriptors.
+  (def- tools-array-json () -> str
+    (cat "["
+         (tool-spec-json "browser_render"
+           "Render local AML, AMLB, PDF, or opted-in Tier-2 HTML and return layout, tile, and PNG metrics."
+           (common-props-json t nil nil) "[\"path\"]") ","
+         (tool-spec-json "browser_a11y"
+           "Build and dump bounded ARIA accessibility tree text for a local document."
+           (common-props-json nil nil t) "[\"path\"]") ","
+         (tool-spec-json "browser_reader"
+           "Extract bounded zero-cap Reader Mode text, word count, and estimated read time."
+           (common-props-json nil nil t) "[\"path\"]") ","
+         (tool-spec-json "browser_find"
+           "Run O(N) bounded Find-in-Page and return match byte offsets and snippets."
+           (common-props-json nil t nil) "[\"path\",\"query\"]") ","
+         (tool-spec-json "browser_devtools"
+           "Inspect a local document: node counts for AML, size, tiles and audit for AMLB, audit and no-JS engine summary for HTML."
+           (common-props-json nil nil nil) "[\"path\"]")
+         "]"))
+
+  ;; Return JSON array string of supported MCP protocol versions.
+  (def- supported-protos-json () -> str
+    "[\"2026-07-28\",\"2025-11-25\"]")
+
+  ;; True when tool name is one of the 5 supported read-only AlienBrowser tools.
+  (def- known-tool? ((name str)) -> bool
+    (in-str-list? name (list "browser_render" "browser_a11y" "browser_reader" "browser_find" "browser_devtools")))
+
+  ;; What is wrong with the params of initialize, or nil. MCP requires all of these fields.
+  (def- (init-problem v) ((pm (map str v))) -> (? str)
+    (let (((ci (map str v)) (if (mapp (get pm "clientInfo")) (jnode (get pm "clientInfo")) (map))))
+      (cond
+        ((not (nonempty-str-at? pm "protocolVersion")) "initialize requires a non-empty string protocolVersion")
+        ((not (mapp (get pm "capabilities"))) "initialize requires a capabilities JSON object")
+        ((not (mapp (get pm "clientInfo"))) "initialize requires a clientInfo JSON object")
+        ((not (and (nonempty-str-at? ci "name") (nonempty-str-at? ci "version")))
+         "initialize clientInfo requires a non-empty string name and version")
+        (t nil))))
+
+  ;; True when m has a string of at least one byte at k.
+  (def- (nonempty-str-at? v) ((m (map str v)) (k str)) -> bool
+    (let ((x (get m k))) (and (stringp x) (fx> (len (str x)) 0))))
+
+  ;; Check the initialize params and return the negotiated protocol envelope or an error.
+  (def- (handle-init a b v) ((id a) (has-params bool) (params b)) -> str
+    (if (or (not has-params) (not (mapp params)))
+      (safe-encode-error id (rpc/err-invalid-params) "initialize requires a params JSON object")
+      (let* (((pm (map str v)) (jnode params))
+             (bad (init-problem pm)))
+        (if (not (null bad))
+          (safe-encode-error id (rpc/err-invalid-params) (str bad))
+          (encode-raw-result id
+            (cat "{\"protocolVersion\":" (json/quote-str (mcp-negotiate-proto (str (get pm "protocolVersion"))))
+                 ",\"capabilities\":{\"tools\":{\"listChanged\":false}}"
+                 ",\"serverInfo\":{\"name\":" (json/quote-str (mcp-server-name))
+                 ",\"version\":" (json/quote-str (mcp-server-version)) "}}"))))))
+
+  ;; Handle MCP tools/call. An unknown tool is a protocol error. Arguments that the schema refuses give isError: true, as
+  ;; MCP asks since 2025-11-25 (SEP-1303), so that the model sees the reason and can correct the call.
+  (def- (handle-tools-call a b v !e) ((id a) (has-params bool) (params b) (run-tool (fn (ToolReq) ToolResp !e))) -> str !e
+    (if (or (not has-params) (not (mapp params)))
+      (safe-encode-error id (rpc/err-invalid-params) "tools/call params must be a JSON object")
+      (let (((pm (map str v)) (jnode params)))
+        (match (opt-str pm "name" "")
+          ((res/Err e) (safe-encode-error id (rpc/err-invalid-params) e))
+          ((res/Ok name)
+           (cond
+             ((fx= (len name) 0) (safe-encode-error id (rpc/err-invalid-params) "tools/call requires non-empty name"))
+             ((and (has pm "arguments") (not (mapp (get pm "arguments"))))
+              (safe-encode-error id (rpc/err-invalid-params) "tools/call arguments must be a JSON object"))
+             ((not (known-tool? name))
+              (safe-encode-error id (rpc/err-invalid-params) (cat "Unknown tool: " name)))
+             (t
+              (let (((args (map str v)) (if (has pm "arguments") (jnode (get pm "arguments")) (map))))
+                (match (mcp-parse-tool-req name args)
+                  ((res/Err e) (encode-tool-reply id e t))
+                  ((res/Ok req)
+                   (let ((resp (funcall run-tool req)))
+                     (encode-tool-reply id (toolresp-text resp) (not (toolresp-ok resp))))))))))))))
+
+  ;; Handle one JSON-RPC 2.0 MCP request line, returning nil for notifications and response frames.
+  (def (mcp-handle-line !e) ((line str) (run-tool (fn (ToolReq) ToolResp !e))) -> (? str) !e
+    (let ((pr (rpc/parse-single-frame line)))
+      (if (null (car pr))
+        (let ((err (cdr pr)))
+          (safe-encode-error (get err "id") (get err "code") (str (get err "message"))))
+        (let ((frame (cdr pr)))
+          (if (not (eq (get frame "kind") 'request))
+            nil
+            (let ((id (get frame "id"))
+                  (method (str (get frame "method")))
+                  (has-params (eq (get frame "has-params") t))
+                  (params (get frame "params")))
+              (cond
+                ((or (null id) (json/json-null-p id))
+                 (safe-encode-error (json/json-null) (rpc/err-invalid-request) "MCP request id cannot be null"))
+                ((equal method "initialize") (handle-init id has-params params))
+                ((equal method "ping")
+                 (if (and has-params (not (mapp params)))
+                   (safe-encode-error id (rpc/err-invalid-params) "ping params must be a JSON object")
+                   (encode-raw-result id "{}")))
+                ((equal method "server/discover")
+                 (if (and has-params (not (mapp params)))
+                   (safe-encode-error id (rpc/err-invalid-params) "server/discover params must be a JSON object")
+                   (encode-raw-result id
+                     (cat "{\"protocolVersion\":" (json/quote-str (mcp-default-proto))
+                          ",\"supportedProtocolVersions\":" (supported-protos-json)
+                          ",\"serverInfo\":{\"name\":" (json/quote-str (mcp-server-name))
+                          ",\"version\":" (json/quote-str (mcp-server-version))
+                          "},\"capabilities\":{\"tools\":{\"listChanged\":false}}"
+                          ",\"tools\":" (tools-array-json) "}"))))
+                ((equal method "tools/list")
+                 (if (and has-params (or (not (mapp params)) (and (has params "cursor") (not (stringp (get params "cursor"))))))
+                   (safe-encode-error id (rpc/err-invalid-params) "tools/list params must be a JSON object with optional string cursor")
+                   (encode-raw-result id (cat "{\"tools\":" (tools-array-json) "}"))))
+                ((equal method "tools/call") (handle-tools-call id has-params params run-tool))
+                (t (safe-encode-error id (rpc/err-method-not-found) (cat "Method not found: " method)))))))))))
