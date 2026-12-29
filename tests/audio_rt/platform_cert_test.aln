@@ -1125,11 +1125,12 @@
         "_adsp_ca_manager_init" "_adsp_ca_manager_start_or_restart" "_adsp_ca_manager_stop"
         "_adsp_ca_manager_destroy" "_adsp_shim_stats_init" "_adsp_ca_ctx_create" "_adsp_ca_ctx_destroy"
         "_adsp_ca_render_callback" "_AudioUnitRender" "_strlen" "_sigaction" "_setitimer"
-        "_calloc" "_free" "_posix_memalign" "_write" "___error" "__exit" "_close" "_dlsym"
-        "_getpagesize" "_madvise" "_mmap" "_munmap" "_pthread_cond_destroy" "_pthread_cond_init"
+        "_calloc" "_free" "_posix_memalign" "_write" "___error" "__exit" "_close" "_dladdr" "_dlopen" "_dlsym"
+        "_getpagesize" "_madvise" "_mmap" "_munmap" "_pthread_atfork" "_pthread_cond_destroy" "_pthread_cond_init"
         "_pthread_get_stackaddr_np" "_pthread_get_stacksize_np" "_pthread_getspecific"
         "_pthread_key_create" "_pthread_key_delete" "_pthread_mutex_destroy" "_pthread_mutex_init"
-        "_pthread_self" "_pthread_setspecific" "_sched_yield"))
+        "_pthread_mutex_lock" "_pthread_mutex_unlock" "_pthread_self" "_pthread_setspecific" "_pthread_threadid_np"
+        "_sched_yield"))
 
 ;; First of `names` that no emitted object defines and `mac-smoke-imports` does not list, or "".
 (def- first-unresolved ((names (list str)) (defs (list str))) -> str
@@ -1137,9 +1138,11 @@
         ((or (member (car names) defs) (member (car names) (mac-smoke-imports))) (first-unresolved (cdr names) defs))
         (t (car names))))
 
-;; Imports only the macOS paths make (the backtrace timer and the manual render), then the one only the
-;; iOS paths make (a direct render callback).
-(def- macos-only-imports () -> (list str) (list "_AudioUnitRender" "_sigaction" "_setitimer"))
+;; Imports only the macOS paths make (the backtrace timer, the manual render, and the fork() handlers that the
+;; runtime of a macOS library registers), then the one only the iOS paths make (a direct render callback).
+(def- macos-only-imports () -> (list str)
+  (list "_AudioUnitRender" "_sigaction" "_setitimer" "_dladdr" "_dlopen" "_pthread_atfork" "_pthread_mutex_lock"
+        "_pthread_mutex_unlock" "_pthread_threadid_np"))
 (def- ios-only-imports () -> (list str) (list "_adsp_ca_render_callback"))
 
 ;; First of `names` whose presence in `und` is not `want`, or "".
@@ -1337,7 +1340,7 @@
       0)))
 
 ;; Entry point: emit & audit 20 direct NEON platform objects, check ELF64 sections, run SDK checks, and clean temp dir.
-(def main () -> i64 (!io !fs !exec !actors !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (repo-root))
          (export-dir (sh/getenv "ALIEN_ADSP_CERT_BUNDLE"))
          (is-export (and (not (null export-dir)) (not (equal export-dir ""))))

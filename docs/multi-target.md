@@ -893,7 +893,10 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
   - An `--acr --lib` child can call exports, but not ones that need the scheduler: its threads exist only in the parent.
   - Call `<pfx>alien_otel_after_fork()` in the child of an `--otel` library, as before.
   - On Linux the first call also allocates and frees one byte, so that a `malloc` with its own fork handlers (such as
-    jemalloc) registers them first and is locked last.
+    jemalloc) registers them first and is locked last. The library itself may serve that `malloc` (for example with
+    `-Wl,--wrap=malloc`), also when several threads make the first call at once. One gap remains there: musl, Bionic and
+    glibc before 2.28 can allocate inside `pthread_atfork` without a lock that stops `fork()`. If that allocation starts
+    the library init, a `fork()` by another thread at that moment leaves a child in which library calls hang.
   - A macOS dynamic library stays loaded after its first call, because macOS never removes fork handlers. `dlclose()` then
     has no effect, and a call after `<pfx>alien_lib_shutdown()` starts the library again.
 - **Host quiescence & `dlclose` contract:**
