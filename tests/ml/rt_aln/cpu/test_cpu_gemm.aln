@@ -315,6 +315,33 @@
            (and (same-bits 0 (elem 0 (ptr env a) 5) before)
                 (out-ok env out (ref-of env 0 a b a 0 0 0 4 4 4 0 0 1.0 1.0))))))
 
+;; True when every element of C still holds the sentinel value.
+(def- c-sentinel-ok ((env Env) (c i64) (i i64)) -> bool !ffi
+  (or (fx>= i 12) (and (f64= (elem 0 (ptr env c) i) 12345.0) (c-sentinel-ok env c (fx+ i 1)))))
+
+;; Empty GEMM over a real sentinel C tensor: the output keeps its empty shape, every sentinel
+;; lane of C stays put, and every allocation is freed before the state is destroyed.
+(def- test-empty-sentinel ((env Env)) -> bool (!io !ffi !dyn)
+  (let* ((a (alloc env 0 (list 0 5) 1)) (b (alloc env 0 (list 5 7) 2))
+         (c (alloc-const env 0 (list 3 4) 12345.0))
+         (out (ok-h env "GEMM" (list (s a) (s b) "0" "7" "5" "0" "0" "1" "2" (s c))))
+         (a2 (alloc env 0 (list 6 5) 1)) (b2 (alloc env 0 (list 5 0) 2))
+         (c2 (alloc-const env 0 (list 3 4) 12345.0))
+         (out2 (ok-h env "GEMM" (list (s a2) (s b2) "6" "0" "5" "0" "0" "1" "2" (s c2)))))
+    (check "M=0 with real C keeps shape and leaves every sentinel"
+           (and (equal (shape-of env out) (list 0 7)) (c-sentinel-ok env c 0)))
+    (check "N=0 with real C keeps shape and leaves every sentinel"
+           (and (equal (shape-of env out2) (list 6 0)) (c-sentinel-ok env c2 0)))
+    (rt/rt-tensor-free! (env-st env) out)
+    (rt/rt-tensor-free! (env-st env) out2)
+    (rt/rt-tensor-free! (env-st env) c)
+    (rt/rt-tensor-free! (env-st env) c2)
+    (rt/rt-tensor-free! (env-st env) a)
+    (rt/rt-tensor-free! (env-st env) b)
+    (rt/rt-tensor-free! (env-st env) a2)
+    (rt/rt-tensor-free! (env-st env) b2)
+    t))
+
 ;; Legacy batched BMM, the broadcasting auto form, and empty batches.
 (def- test-bmm ((env Env)) -> bool (!io !ffi !dyn)
   (let* ((a (alloc env 0 (list 3 5 6) 1)) (b (alloc env 0 (list 3 4 6) 2)) (c (alloc env 0 (list 3 5 4) 5))
@@ -1066,6 +1093,7 @@
     (test-empty-huge env)
     (test-pack-header env)
     (test-edges env)
+    (test-empty-sentinel env)
     (test-bmm env)
     (test-matmul env)
     (test-gemv env)
