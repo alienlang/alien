@@ -8,6 +8,7 @@
 ;;;     host queue in tests/db_mobile/abi_shell_hosts/abi_serve_host.aln, and verifies adm_serve_loop live across open,
 ;;;     exec, pending-reply exec, short-read, read, exact i61/u32 boundaries (2^60, -2^60 - 1, 1 << 32, INT64_MAX,
 ;;;     INT64_MIN), op 23 mlen=292/293 on full, close, and clean shutdown (prints [SKIP] when cc or node is unavailable).
+;;; (3) Runs paired accept/refuse checks of the shared handle table natively and as wasm32-wasi.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
@@ -319,7 +320,79 @@
             (progn (print (s/rstrip-nl (at rr 1))) 0)
             (progn (print-err (cat "[FAIL] r1_acr_reject run: " (cat (at rr 1) (at rr 2)))) 1)))))))
 
-;; CLI entrypoint: run live Wasm32, native serve-loop, native R1 C-ABI, Wasm32 M2/M3+R1, and ACR reject tests.
+;; Driver over the handle table both shells share. Each line shows an accepted, then a refused case.
+(def- slot-driver-src () -> str
+  (cat
+    "(import db_mobile.ffi_slot :as sl)\n(import db_mobile.proto :as pr)\n"
+    ;; Payload of an idle handle, or its exec error.
+    "(def- payload ((tb (sl/FfiSlotTable i64)) (h i64)) -> i64\n"
+    "  (let* ((r (sl/ffi-table-get-for-exec tb h)) (slot (cdr r)))\n"
+    "    (if (null slot) (car r) (sl/ffislot-payload slot))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let* ((top (pr/ADMQ-MAX-BYTES))\n"
+    "         (o1 (sl/ffi-table-open (sl/ffi-table-empty 4) 100))\n"
+    "         (o2 (sl/ffi-table-open (car o1) 200)) (c1 (sl/ffi-table-close (car o2) 1))\n"
+    "         (o3 (sl/ffi-table-open (car c1) 300)) (tb (car o3)))\n"
+    "    (print (cat \"largest-request \" (str (sl/ffi-check-exec-len top nil)) \" \"\n"
+    "                (str (sl/ffi-check-exec-len (fx+ top 1) nil))))\n"
+    ;; Close handle 1, reopen: a new token, handle 2 untouched, and the stale token stays refused.
+    "    (print (cat \"stale-handle \" (str (cdr c1)) \" \" (str (cdr o3)) \" \"\n"
+    "                (str (payload tb 3)) \" \" (str (payload tb 2)) \" \" (str (payload tb 1))))\n"
+    "    0))\n"))
+
+;; Expected output: the 16 MiB request limit, then close, new handle, payloads, stale handle.
+(def- slot-lines () -> (list str) (list "largest-request 16777216 -2" "stale-handle 0 3 300 200 -1"))
+
+;; Compare the driver's lines with the expected ones and report the first that differs.
+(def- check-lines ((tier str) (got (list str)) (want (list str))) -> i64 !io
+  (cond
+    ((and (null got) (null want)) (print (cat "[PASS] handle table accept/refuse pairs " tier)) 0)
+    ((and (not (null got)) (not (null want)) (equal (car got) (car want)))
+     (check-lines tier (cdr got) (cdr want)))
+    (t (print-err (cat "[FAIL] abi_shell_test handle table " tier ": want \""
+                       (if (null want) "" (car want)) "\", got \""
+                       (if (null got) "" (car got)) "\"")) 1)))
+
+;; Minimal Node loader for a wasm32-wasi program.
+(def- wasi-loader-src () -> str
+  (cat "import fs from 'node:fs';\nimport { WASI } from 'node:wasi';\n"
+       "const wasi = new WASI({ version: 'preview1', returnOnExit: true });\n"
+       "const mod = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
+       "const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());\n"
+       "process.exitCode = wasi.start(inst);\n"))
+
+;; Build the slot driver with one tier's flags, run it behind argv prefix pre, check its output.
+(def- run-slot-tier ((root str) (wd str) (tier str) (flags (list str)) (pre (list str))) -> i64
+    (!io !fs-ro !exec)
+  (let* ((out (sh/path-join wd "slot.out"))
+         (b (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--strict-types"
+                                       "--lib-dir" (sh/path-join root "lib")
+                                       "--file" (sh/path-join wd "slot.aln"))
+                                 (append flags (list out))) ""))
+         (r (if (fx= (at b 0) 0) (sh/exec-cmd (append pre (list out)) "") b)))
+    (if (fx= (at r 0) 0)
+      (check-lines tier (s/split-lines (s/trim (at r 1))) (slot-lines))
+      (progn (print-err (cat "[FAIL] abi_shell_test handle table " tier ": " (at r 1) (at r 2)))
+             1))))
+
+;; Run the handle table pairs in every native tier, then under Node, stopping at the first failure.
+(def- run-slot-tiers ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((node (sh/sys-which "node")) (mjs (sh/path-join wd "wasi.mjs")))
+    (write-file (sh/path-join wd "slot.aln") (slot-driver-src))
+    (write-file mjs (wasi-loader-src))
+    (cond
+      ((not (fx= (run-slot-tier root wd "-O1" (list "-O1" "--out-elf") nil) 0)) 1)
+      ((not (fx= (run-slot-tier root wd "-O2" (list "-O2" "--out-elf") nil) 0)) 1)
+      ((not (fx= (run-slot-tier root wd "-Os" (list "-Os" "--out-elf") nil) 0)) 1)
+      ((not (fx= (run-slot-tier root wd "GC64K" (list "-O2" "--gc-size" "65536" "--out-elf") nil)
+                 0)) 1)
+      ((or (null node) (equal (sh/getenv "DB_MOBILE_NO_WASM") "1"))
+       (print "[SKIP] abi_shell_test handle table wasm32-wasi: node or wasm unavailable") 0)
+      (t (run-slot-tier root wd "wasm32-wasi" (list "--target" "wasm32-wasi" "-O2" "--out-obj")
+                        (list node "--no-warnings" mjs))))))
+
+;; CLI entrypoint: run live Wasm32, native serve-loop, native R1 C-ABI, Wasm32 M2/M3+R1, ACR reject,
+;; and handle table tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
@@ -330,7 +403,8 @@
              (r2 (if (fx= r1 0) (run-native-abi-check root wd) r1))
              (r3 (if (fx= r2 0) (run-r1-cabi-check root wd) r2))
              (r4 (if (fx= r3 0) (run-wasm-diet-r1-check root wd) r3))
-             (r5 (if (fx= r4 0) (run-r1-acr-reject-check root wd) r4)))
+             (r5 (if (fx= r4 0) (run-r1-acr-reject-check root wd) r4))
+             (r6 (if (fx= r5 0) (run-slot-tiers root wd) r5)))
         (sh/rm-rf wd)
-        (print r5)
-        r5))))
+        (print r6)
+        r6))))
