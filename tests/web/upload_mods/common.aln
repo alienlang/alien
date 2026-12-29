@@ -1,0 +1,121 @@
+;;; upload_mods/common.aln -- Shared streaming, compare and status helpers.
+
+(module upload_mods.common
+  (export multipart-status-p stream-parse-step feed-split stream-chunks-parts stream-1b-parts stream-1b-feed-only-err stream-1b-status part-eq-p rep-str one-hi-p body-400 one-part disp-body parts-400 parse-400 disp-400)
+  (import result :as res)
+  (import web.upload :as up)
+
+  ;; Require a MultipartErr with exactly the expected HTTP status.
+  (def (multipart-status-p a) ((r (res/Result a up/MultipartErr)) (status i64)) -> bool
+    (match r ((res/Err e) (fx= (up/multiparterr-status e) status)) (_ nil)))
+
+  ;; Feed body into st in fixed step-byte chunks to stress split-boundary streaming.
+  (def- feed-chunks-loop ((st up/MultipartStream) (body str) (pos i64) (n i64) (step i64))
+    -> (res/Result up/MultipartStream up/MultipartErr)
+    (if (fx>= pos n)
+      (res/Ok st)
+      (let* ((end0 (fx+ pos step))
+             (end (if (fx> end0 n) n end0)))
+        (match (up/multipart-stream-feed st (sub body pos end))
+          ((res/Err e) (res/Err e))
+          ((res/Ok st1) (feed-chunks-loop st1 body end n step))))))
+
+  ;; Open a stream and feed fixed-size chunks without finalizing it.
+  (def- feed-fixed-chunks ((cfg up/MultipartCfg) (bnd str) (body str) (step i64))
+    -> (res/Result up/MultipartStream up/MultipartErr)
+    (match (up/multipart-stream-new cfg bnd)
+      ((res/Err e) (res/Err e))
+      ((res/Ok st0) (feed-chunks-loop st0 body 0 (len body) step))))
+
+  ;; Finalize only after all feeds succeed, forwarding the first feed error unchanged.
+  (def- finish-fed-stream ((fed (res/Result up/MultipartStream up/MultipartErr)))
+    -> (res/Result (list up/MultipartPart) up/MultipartErr)
+    (match fed ((res/Err e) (res/Err e)) ((res/Ok st) (up/multipart-stream-finish st))))
+
+  ;; Parse body via streaming in step-byte chunks.
+  (def stream-parse-step ((cfg up/MultipartCfg) (bnd str) (body str) (step i64))
+    -> (res/Result (list up/MultipartPart) up/MultipartErr)
+    (finish-fed-stream (feed-fixed-chunks cfg bnd body step)))
+
+  ;; Feed each supplied chunk as-is, including empty chunks at the edges of a split.
+  (def- feed-chunk-list ((chunks (list str)) (st up/MultipartStream)) -> (res/Result up/MultipartStream up/MultipartErr)
+    (if (null chunks)
+      (res/Ok st)
+      (match (up/multipart-stream-feed st (car chunks))
+        ((res/Err e) (res/Err e))
+        ((res/Ok st1) (feed-chunk-list (cdr chunks) st1)))))
+
+  ;; Open a fresh stream for a caller-supplied multipart split.
+  (def feed-split ((cfg up/MultipartCfg) (bnd str) (chunks (list str))) -> (res/Result up/MultipartStream up/MultipartErr)
+    (match (up/multipart-stream-new cfg bnd)
+      ((res/Err e) (res/Err e))
+      ((res/Ok st0) (feed-chunk-list chunks st0))))
+
+  ;; Feed a list of arbitrary chunks into a fresh MultipartStream and finalize.
+  (def stream-chunks-parts ((cfg up/MultipartCfg) (bnd str) (chunks (list str)))
+    -> (res/Result (list up/MultipartPart) up/MultipartErr)
+    (finish-fed-stream (feed-split cfg bnd chunks)))
+
+  ;; Stream and finalize one byte at a time under the supplied limits.
+  (def stream-1b-parts ((cfg up/MultipartCfg) (bnd str) (body str)) -> (res/Result (list up/MultipartPart) up/MultipartErr)
+    (stream-parse-step cfg bnd body 1))
+
+  ;; Feed body 1 byte at a time without finalizing, returning the failing feed status or 0 if all feeds succeeded.
+  (def stream-1b-feed-only-err ((cfg up/MultipartCfg) (bnd str) (body str)) -> i64
+    (match (feed-fixed-chunks cfg bnd body 1)
+      ((res/Err e) (up/multiparterr-status e))
+      ((res/Ok _) 0)))
+
+  ;; Streams body 1 byte at a time under default limits with boundary "B", returning 0 on Ok or the error status.
+  (def stream-1b-status ((body str)) -> i64
+    (match (stream-parse-step (up/multipart-default-cfg) "B" body 1)
+      ((res/Ok _) 0) ((res/Err e) (up/multiparterr-status e))))
+
+  ;; Check two MultipartPart values for exact field equality.
+  (def part-eq-p ((a up/MultipartPart) (b up/MultipartPart)) -> bool
+    (and (equal (up/multipartpart-name a) (up/multipartpart-name b))
+         (equal (up/multipartpart-filename a) (up/multipartpart-filename b))
+         (equal (up/multipartpart-content-type a) (up/multipartpart-content-type b))
+         (equal (up/multipartpart-data a) (up/multipartpart-data b))))
+
+  ;; s repeated n times after acc.
+  (def rep-str ((s str) (n i64) (acc str)) -> str
+    (if (fx= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+  ;; True iff body with boundary B parses (one shot and in 1-byte feeds) to exactly one part with data "hi".
+  (def one-hi-p ((body str)) -> bool
+    (let ((cfg (up/multipart-default-cfg)))
+      (and (match (one-part (up/multipart-parse cfg "B" body)) ((up/MultipartPart _ _ _ d) (equal d "hi")) (_ nil))
+           (match (one-part (stream-parse-step cfg "B" body 1)) ((up/MultipartPart _ _ _ d) (equal d "hi")) (_ nil)))))
+
+  ;; True iff body with boundary B is a 400 both in one shot and in 1-byte and 5-byte feeds.
+  (def body-400 ((body str)) -> bool
+    (let ((cfg (up/multipart-default-cfg)))
+      (and (parts-400 (up/multipart-parse cfg "B" body))
+           (parts-400 (stream-parse-step cfg "B" body 1))
+           (parts-400 (stream-parse-step cfg "B" body 5)))))
+
+  ;; The single part of a one-part parse result, or nil.
+  (def one-part ((r (res/Result (list up/MultipartPart) up/MultipartErr))) -> (? up/MultipartPart)
+    (match r
+      ((res/Ok ps) (if (fx= (len ps) 1) (car ps) nil))
+      (_ nil)))
+
+  ;; A one-part body whose Content-Disposition header value is disp.
+  (def disp-body ((disp str)) -> str
+    (cat "--B\r\nContent-Disposition: " disp "\r\n\r\nhello\r\n--B--\r\n"))
+
+  ;; True iff r is a 400 MultipartErr.
+  (def parts-400 ((r (res/Result (list up/MultipartPart) up/MultipartErr))) -> bool
+    (multipart-status-p r 400))
+
+  ;; Parse under default limits and require a 400 response.
+  (def parse-400 ((bnd str) (body str)) -> bool
+    (parts-400 (up/multipart-parse (up/multipart-default-cfg) bnd body)))
+
+  ;; True iff a body with Content-Disposition disp is rejected with a 400, both in one shot and in 1-byte feeds.
+  (def disp-400 ((disp str)) -> bool
+    (let ((cfg (up/multipart-default-cfg)))
+      (and (parts-400 (up/multipart-parse cfg "B" (disp-body disp)))
+           (parts-400 (stream-parse-step cfg "B" (disp-body disp) 1)))))
+)

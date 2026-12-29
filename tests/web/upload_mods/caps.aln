@@ -1,0 +1,80 @@
+;;; upload_mods/caps.aln -- Forged 64 MiB caps, case folding and bchar reference.
+
+(module upload_mods.caps
+  (export test-case-and-bchar test-forged-64m-part-cap)
+  (import result :as res)
+  (import web.upload :as up)
+  (import web_unit_helpers :only (chk repeat-into))
+  (import upload_mods.common :only (multipart-status-p feed-split rep-str))
+
+  ;; Independent RFC 2046 bchar reference: DIGIT / ALPHA / one of '()+_,-./:=? or SPACE.
+  (def- bchar-ref-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+        (and (fx< b 128) (fx>= (bytes-find-byte "'()+_,-./:=? " 0 b) 0))))
+
+  ;; Every byte from b through 255 inside a boundary is accepted exactly when it is a bchar.
+  (def- bchar-bytes-ok-p ((b i64)) -> bool
+    (or (fx> b 255)
+        (and (eq (res/ok-p (up/multipart-stream-new (up/multipart-default-cfg) (cat "ab" (bytes-byte b) "cd"))) (bchar-ref-p b))
+             (bchar-bytes-ok-p (fx+ b 1)))))
+
+  ;; One part with header name hn, Content-Disposition value dv and Content-Type ct, parsed under allowlist allow.
+  (def- case-part ((allow (list str)) (hn str) (dv str) (ct str)) -> i64
+    (match (up/multipart-parse (up/make-multipartcfg 8 1024 4096 1024 allow) "B"
+             (cat "--B\r\n" hn ": " dv "\r\nContent-Type: " ct "\r\n\r\nx\r\n--B--\r\n"))
+      ((res/Ok ps) (len ps)) ((res/Err e) (fx- 0 (up/multiparterr-status e)))))
+
+  ;; 11b. Header names, the form-data disposition, parameter names and media types compare case-insensitively, on both
+  ;; sides of a Content-Type allowlist; every byte keeps its RFC 2046 boundary verdict.
+  (def test-case-and-bchar () -> bool
+    (and
+      (chk "bchar-all-bytes" (bchar-bytes-ok-p 0))
+      (chk "case-disposition" (and (fx= (case-part nil "CONTENT-disposition" "Form-Data; NAME=\"a\"" "text/plain") 1)
+                                   (fx= (case-part nil "Content-Disposition" "FORM-DATA ; name=a" "text/plain") 1)
+                                   (fx= (case-part nil "Content-Disposition" "form-datum; name=a" "text/plain") -400)))
+      (chk "case-allowlist" (and (fx= (case-part (list "Image/PNG") "Content-Disposition" "form-data; name=a" "IMAGE/png; q=1") 1)
+                                 (fx= (case-part (list "Image/PNG") "Content-Disposition" "form-data; name=a" "text/plain") -400)
+                                 (fx= (case-part (list "image/png") "cOnTeNt-DiSpOsItIoN" "form-data; name=a" " image/PNG") 1)))))
+
+  ;; Feeds chunk into st k times, stopping at the first error.
+  (def- feed-n-chunks ((st up/MultipartStream) (chunk str) (k i64)) -> (res/Result up/MultipartStream up/MultipartErr)
+    (if (fx<= k 0)
+      (res/Ok st)
+      (match (up/multipart-stream-feed st chunk)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s2) (feed-n-chunks s2 chunk (fx- k 1))))))
+
+  ;; 11. Forged MultipartCfg > 64 MiB cap regression: exact 64 MiB accepted, >64 MiB returns 413 cleanly with no raise.
+  (def test-forged-64m-part-cap () -> bool
+    (let* ((cfg (up/make-multipartcfg 4 100000000 100000000 8192 nil))
+           (cfg64 (up/make-multipartcfg 4 65536 65536 64 nil))
+           (big1m (repeat-into "aaaaaaaaaaaaaaaa" 65536 (strbuf-new 1048576)))
+           (big64m (repeat-into big1m 64 (strbuf-new 67108864)))
+           (hdr43 "--bnd\r\nContent-Disposition: form-data; name=\"a\"\r\n\r")
+           (ok-part
+             (chk "forged-100mib-max-part-clamped-to-64mib-returns-413"
+               (multipart-status-p
+                 (match (feed-split cfg "bnd" (list "--bnd\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n"))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok s1) (match (feed-n-chunks s1 big1m 65)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok s66) (up/multipart-stream-feed s66 "\r\n--bnd--\r\n"))))) 413))))
+      (and ok-part
+           (chk "split-header-plus-64mib-chunk-returns-413-no-raise"
+             (multipart-status-p (feed-split cfg "bnd" (list hdr43 big64m)) 413))
+           (chk "split-header-exact-64mib-buffer-ok"
+             (res/ok-p (feed-split cfg "bnd" (list hdr43 (cat "\n" (sub big64m 0 67108820))))))
+           (chk "split-header-64mib-plus-1-returns-413-no-raise"
+             (multipart-status-p (feed-split cfg "bnd" (list hdr43 (cat "\n" (sub big64m 0 67108821)))) 413))
+           (chk "split-header-1b-stash-plus-64mib-returns-413-no-raise"
+             (multipart-status-p (feed-split cfg "bnd" (list "--bnd\r\nC" big64m)) 413))
+           (chk "split-header-3feed-64mib-plus-1-returns-413-no-raise"
+             (multipart-status-p (feed-split cfg "bnd"
+               (list "--bnd\r\nC" "ontent-Disposition: form-data; name=\"a\"\r\n\r"
+                     (cat "\n" (sub big64m 0 67108821)))) 413))
+           (chk "split-header-cap64-plus3-67b-ok"
+             (res/ok-p (feed-split cfg64 "bnd" (list (cat "--bnd\r\n" (rep-str "a" 30 "")) (rep-str "b" 37 "")))))
+           (chk "split-header-cap64-plus4-68b-413"
+             (multipart-status-p (feed-split cfg64 "bnd"
+               (list (cat "--bnd\r\n" (rep-str "a" 30 "")) (rep-str "b" 38 ""))) 413)))))
+)

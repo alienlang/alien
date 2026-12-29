@@ -1,0 +1,16 @@
+;;; w7_cache_ratelimit_mods/common.aln -- Shared deterministic byte-string and salt helpers.
+
+(module w7_cache_ratelimit_mods.common
+  (export repeat-byte test-salt)
+
+  ;; Build a deterministic ASCII string of length n filled with byte ch.
+  (def repeat-byte ((n i64) (ch i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (repeat-byte (fx- n 1) ch (cons (bytes-byte ch) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. cache_core: Key Framing, Validation, Clock/TTL, S3-FIFO, Ghost, Purge
+  ;; ---------------------------------------------------------------------------
+
+  ;; Helper 32-byte salt for tests.
+  (def test-salt () -> str "0123456789abcdef0123456789abcdef")
+)

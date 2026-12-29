@@ -1,0 +1,73 @@
+;;; upload_mods/w4.aln -- Wave-4 header CTLs, framing and close-delimiter tail.
+
+(module upload_mods.w4
+  (export test-w4-header-ctl test-w4-framing test-close-delimiter-tail)
+  (import result :as res)
+  (import web.upload :as up)
+  (import web_unit_helpers :only (chk))
+  (import upload_mods.common :only (stream-1b-status rep-str one-hi-p body-400))
+
+  ;; A one-part body whose extra part header line is hline.
+  (def- hdr-body ((hline str)) -> str
+    (cat "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n" hline "\r\n\r\nhi\r\n--B--\r\n"))
+
+  ;; 7. Wave-4: CR/LF/NUL/CTL bytes inside a part header value are a 400 (no LF-split header smuggling).
+  (def test-w4-header-ctl () -> bool
+    (and
+      (chk "w4-ct-bare-lf-400" (body-400 (hdr-body "Content-Type: text/plain\nX-Evil: 1")))
+      (chk "w4-ct-bare-cr-400" (body-400 (hdr-body "Content-Type: text/plain\rX: 1")))
+      (chk "w4-ct-nul-400" (body-400 (hdr-body (cat "Content-Type: text/plain" (bytes-byte 0)))))
+      (chk "w4-ct-del-400" (body-400 (hdr-body (cat "Content-Type: text/plain" (bytes-byte 127)))))
+      (chk "w4-unknown-hdr-lf-400"
+        (body-400 (hdr-body "X-Note: a\nContent-Disposition: form-data; name=\"evil\"")))
+      (chk "w4-cd-bare-lf-400"
+        (body-400 "--B\r\nContent-Disposition: form-data; name=\"a\"\nX: y\r\n\r\nhi\r\n--B--\r\n"))
+      (chk "w4-ct-htab-ok" (one-hi-p (hdr-body "Content-Type:\ttext/plain")))
+      (chk "w4-ct-obs-text-ok" (one-hi-p (hdr-body (cat "X-Note: caf" (bytes-byte 195) (bytes-byte 169)))))))
+
+  ;; 8. Wave-4: RFC 2046 transport padding, missing close delimiter and epilogue/preamble handling.
+  (def test-w4-framing () -> bool
+    (let ((part "Content-Disposition: form-data; name=\"a\"\r\n\r\nhi")
+          (pad300 (rep-str " " 300 "")))
+      (and
+        (chk "w4-pad-initial" (one-hi-p (cat "--B \t \r\n" part "\r\n--B--\r\n")))
+        (chk "w4-pad-preamble" (one-hi-p (cat "junk\r\n--B  \r\n" part "\r\n--B--")))
+        (chk "w4-pad-close-epilogue" (one-hi-p (cat "--B\r\n" part "\r\n--B--  \r\nepilogue bytes")))
+        (chk "w4-pad-between-parts"
+          (match (up/multipart-parse (up/multipart-default-cfg) "B"
+                   (cat "--B\r\n" part "\r\n--B\t\r\n" part "\r\n--B--"))
+            ((res/Ok ps) (fx= (len ps) 2)) (_ nil)))
+        (chk "w4-pad-over-256-400" (body-400 (cat "--B" pad300 "\r\n" part "\r\n--B--")))
+        (chk "w4-pad-then-junk-400" (body-400 (cat "--B  x\r\n" part "\r\n--B--")))
+        (chk "w4-pad-bare-lf-400" (body-400 (cat "--B  \n" part "\r\n--B--")))
+        (chk "w4-single-dash-400" (body-400 (cat "--B\r\n" part "\r\n--B-x")))
+        (chk "w4-missing-close-400" (body-400 (cat "--B\r\n" part "\r\n--B\r\n")))
+        (chk "w4-truncated-body-400" (body-400 (cat "--B\r\n" part)))
+        (chk "w4-truncated-delim-400" (body-400 (cat "--B\r\n" part "\r\n--B")))
+        (chk "w4-truncated-dash-400" (body-400 (cat "--B\r\n" part "\r\n--B-")))
+        (chk "w4-truncated-headers-400" (body-400 "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n"))
+        (chk "w4-empty-body-400" (body-400 ""))
+        (chk "w4-preamble-only-400" (body-400 "just a preamble\r\n")))))
+
+  ;; 12. Strict RFC 2046 close-delimiter tail validation (single-shot and 1-byte split streaming).
+  (def test-close-delimiter-tail () -> bool
+    (let ((part "Content-Disposition: form-data; name=\"a\"\r\n\r\nhi")
+          (pad256 (rep-str " " 256 ""))
+          (pad257 (rep-str " " 257 "")))
+      (and
+        (chk "close-garbage-400" (body-400 (cat "--B\r\n" part "\r\n--B--GARBAGE")))
+        (chk "close-triple-dash-400" (body-400 (cat "--B\r\n" part "\r\n--B---")))
+        (chk "close-pad-then-junk-400" (body-400 (cat "--B\r\n" part "\r\n--B--  foo")))
+        (chk "close-bare-cr-eof-400" (body-400 (cat "--B\r\n" part "\r\n--B--\r")))
+        (chk "close-bare-cr-x-400" (body-400 (cat "--B\r\n" part "\r\n--B--\rX")))
+        (chk "close-bare-lf-400" (body-400 (cat "--B\r\n" part "\r\n--B--\n")))
+        (chk "close-pad-over-256-400" (body-400 (cat "--B\r\n" part "\r\n--B--" pad257 "\r\n")))
+        (chk "close-preamble-garbage-400" (body-400 "--B--GARBAGE"))
+        (chk "close-pad-256-ok" (one-hi-p (cat "--B\r\n" part "\r\n--B--" pad256 "\r\n")))
+        (chk "close-pad-eof-ok" (one-hi-p (cat "--B\r\n" part "\r\n--B-- \t ")))
+        (chk "close-1b-garbage-400" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--GARBAGE")) 400))
+        (chk "close-1b-bare-cr-eof-400" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--\r")) 400))
+        (chk "close-1b-bare-cr-x-400" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--\rX")) 400))
+        (chk "close-1b-pad-eof-ok" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--  ")) 0))
+        (chk "close-1b-epilogue-ok" (fx= (stream-1b-status (cat "--B\r\n" part "\r\n--B--  \r\nepilogue")) 0)))))
+)

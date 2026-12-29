@@ -1,0 +1,104 @@
+;;; w7_cache_ratelimit_mods/cache_clock.aln -- Clock guards, TTL, ghost reserve and namespace purge.
+
+(module w7_cache_ratelimit_mods.cache_clock
+  (export test-cache-clock-ttl-and-phi test-cache-ghost-and-replace test-cache-purge-ns)
+  (import web.cache_core :as cc)
+  (import web_unit_helpers :only (chk require-ok))
+  (import w7_cache_ratelimit_mods.common :only (repeat-byte))
+
+  ;; Verify monotonic clock guards, TTL refusal/clamping, expiry, and Round 1 Phi=2 progress counterexample.
+  (def test-cache-clock-ttl-and-phi () -> bool
+    (let* ((cfg (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 512 64 10 1 1000 5000 64))))
+           (c0 (cc/cache-new cfg))
+           (k1 (cc/make-cachekey "t1" "ns1" "a"))
+           (k2 (cc/make-cachekey "t1" "ns1" "b"))
+           ;; Bad clocks rejected with state unchanged
+           (bc1 (cc/cache-get c0 k1 -1))
+           (bc2 (cc/cache-put c0 k1 "v" 1000 (cc/CACHE-MAX-NOW-NS)))
+           ;; Zero/negative TTL rejected
+           (bt0 (cc/cache-put c0 k1 "v" 0 1000))
+           (btn (cc/cache-put c0 k1 "v" -5 1000))
+           ;; Oversized value and key rejected
+           (bv (cc/cache-put c0 k1 (repeat-byte 513 97 nil) 1000 1000))
+           (bk (cc/cache-put c0 (cc/make-cachekey "t1" "ns1" (repeat-byte 65 97 nil)) "v" 1000 1000))
+           ;; Round 1 counterexample: 1 S entry with freq=1, empty M, Phi=2 -> put k2 succeeds in 2 steps!
+           (p1 (cc/cache-put c0 k1 "val1" 999999 1000000000))
+           (g1 (cc/cache-get (cdr p1) k1 1000000001))
+           (phi-before (cc/cache-potential (cdr g1)))
+           (p2 (cc/cache-put (cdr g1) k2 "val2" 100 1000000002))
+           (g2 (cc/cache-get (cdr p2) k2 1000000003))
+           (g1-gone (cc/cache-get (cdr g2) k1 1000000004))
+           ;; TTL=100ms expires at 1000000002 + 100_000_000 = 1100000002
+           (g2-exp (cc/cache-get (cdr g1-gone) k2 1100000002)))
+      (and (chk "clk-neg-get" (match (car bc1) ((cc/CacheBadClock) t) (_ nil)))
+           (chk "clk-max-put" (match (car bc2) ((cc/CachePutBadClock) t) (_ nil)))
+           (chk "ttl-zero-refused" (match (car bt0) ((cc/CachePutBadTtl) t) (_ nil)))
+           (chk "ttl-neg-refused" (match (car btn) ((cc/CachePutBadTtl) t) (_ nil)))
+           (chk "val-too-large" (match (car bv) ((cc/CachePutTooLarge) t) (_ nil)))
+           (chk "key-too-large" (match (car bk) ((cc/CachePutBadKey) t) (_ nil)))
+           (chk "r1-put1-ok" (match (car p1) ((cc/CachePutOk) t) (_ nil)))
+           (chk "r1-hit1" (match (car g1) ((cc/CacheHit v) (equal v "val1")) (_ nil)))
+           (chk "r1-phi-is-2" (fx= phi-before 2))
+           (chk "r1-put2-evicts-freq1" (match (car p2) ((cc/CachePutOk) t) (_ nil)))
+           (chk "r1-hit2" (match (car g2) ((cc/CacheHit v) (equal v "val2")) (_ nil)))
+           (chk "r1-k1-evicted" (match (car g1-gone) ((cc/CacheMiss) t) (_ nil)))
+           (chk "ttl-expired-miss" (match (car g2-exp) ((cc/CacheMiss) t) (_ nil))))))
+
+  ;; Verify Round 2 small-shard ghost skip (max-bytes=4096, 512 B key > ghost reserve) and ghost-entries=0.
+  (def test-cache-ghost-and-replace () -> bool
+    (let* ((cfg-small (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 1024 512 10 1 1000 60000 64))))
+           (big-k1 (cc/make-cachekey "" "" (repeat-byte 500 97 nil)))
+           (big-k2 (cc/make-cachekey "" "" (repeat-byte 500 98 nil)))
+           (c0 (cc/cache-new cfg-small))
+           (p1 (cc/cache-put c0 big-k1 "v1" 5000 100))
+           (p2 (cc/cache-put (cdr p1) big-k2 "v2" 5000 200))
+           (st-sm (cc/cache-stats (cdr p2)))
+           ;; ghost-entries = 0 skips ghosts completely
+           (cfg-g0 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 512 64 10 0 1000 60000 64))))
+           (cg0 (cc/cache-new cfg-g0))
+           (ka (cc/make-cachekey "t" "n" "a"))
+           (kb (cc/make-cachekey "t" "n" "b"))
+           (pg1 (cc/cache-put cg0 ka "111" 5000 100))
+           (pg2 (cc/cache-put (cdr pg1) kb "222" 5000 200))
+           (st-g0 (cc/cache-stats (cdr pg2)))
+           ;; Replace never self-evicts even at exact max-entries=1
+           (rep (cc/cache-put (cdr pg2) kb "222-replaced-bigger" 5000 300))
+           (rep-hit (cc/cache-get (cdr rep) kb 400)))
+      (and (chk "r2-ghost-skip-ok" (match (car p2) ((cc/CachePutOk) t) (_ nil)))
+           (chk "r2-ghost-count-0" (fx= (cc/cachestats-ghost-entries st-sm) 0))
+           (chk "r2-ghost-bytes-0" (fx= (cc/cachestats-ghost-bytes st-sm) 0))
+           (chk "r2-retained-bounded" (fx<= (cc/cachestats-retained-bytes st-sm) 4096))
+           (chk "g0-ghost-0" (and (fx= (cc/cachestats-ghost-entries st-g0) 0) (fx= (cc/cachestats-ghost-bytes st-g0) 0)))
+           (chk "replace-no-self-evict-ok" (match (car rep) ((cc/CachePutOk) t) (_ nil)))
+           (chk "replace-no-self-evict-hit" (match (car rep-hit) ((cc/CacheHit v) (equal v "222-replaced-bigger")) (_ nil))))))
+
+  ;; Verify synchronous O(log n) namespace purge, isolation, post-purge puts, and ns-record deletion at count=0.
+  (def test-cache-purge-ns () -> bool
+    (let* ((cfg (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 32 16384 512 128 10 16 1000 60000 64))))
+           (c0 (cc/cache-new cfg))
+           (ka1 (cc/make-cachekey "t1" "alpha" "k1"))
+           (ka2 (cc/make-cachekey "t1" "alpha" "k2"))
+           (kb1 (cc/make-cachekey "t1" "beta" "k1"))
+           (c1 (cdr (cc/cache-put c0 ka1 "va1" 60000 100)))
+           (c2 (cdr (cc/cache-put c1 ka2 "va2" 60000 110)))
+           (c3 (cdr (cc/cache-put c2 kb1 "vb1" 60000 120)))
+           (c4 (cc/cache-purge-ns c3 "t1" "alpha"))
+           (ma1 (cc/cache-get c4 ka1 130))
+           (hb1 (cc/cache-get (cdr ma1) kb1 140))
+           ;; Post-purge put into alpha hits while un-touched ka2 still misses!
+           (c5 (cdr (cc/cache-put (cdr hb1) ka1 "va1-new" 60000 150)))
+           (ha1-new (cc/cache-get c5 ka1 160))
+           (ma2-old (cc/cache-get (cdr ha1-new) ka2 170))
+           ;; Delete remaining entries and reclaim -> ns-records returns to 0 and ns-bytes to 0!
+           (c6 (cc/cache-del (cc/cache-del (cdr ma2-old) ka1) kb1))
+           (c7 (cc/cache-reclaim c6 64))
+           (st7 (cc/cache-stats c7)))
+      (and (chk "purge-alpha-miss" (match (car ma1) ((cc/CacheMiss) t) (_ nil)))
+           (chk "purge-beta-untouched" (match (car hb1) ((cc/CacheHit v) (equal v "vb1")) (_ nil)))
+           (chk "purge-post-put-hit" (match (car ha1-new) ((cc/CacheHit v) (equal v "va1-new")) (_ nil)))
+           (chk "purge-old-k2-still-miss" (match (car ma2-old) ((cc/CacheMiss) t) (_ nil)))
+           (chk "ns-records-deleted-at-0" (and (fx= (cc/cachestats-ns-records st7) 0)
+                                               (fx= (cc/cachestats-ns-bytes st7) 0)
+                                               (fx= (cc/cachestats-entries st7) 0)
+                                               (fx= (cc/cachestats-stale-slots st7) 0))))))
+)

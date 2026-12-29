@@ -1,0 +1,75 @@
+;;; w7_cache_ratelimit_mods/rate_gcra.aln -- Exact GCRA decisions, guards and overflow edges.
+
+(module w7_cache_ratelimit_mods.rate_gcra
+  (export test-gcra-exact-and-bounds)
+  (import result :as res)
+  (import web.ratelimit_core :as rlc)
+  (import web_unit_helpers :only (chk))
+  (import w7_cache_ratelimit_mods.common :only (test-salt))
+
+  ;; Verify GCRA golden decisions, reset-s on allow+deny, retry-after-s, input guards, and i61 edges.
+  (def test-gcra-exact-and-bounds () -> bool
+    (let* ((tcfg (rlc/make-ratetablecfg 50 100 8 16 (test-salt)))
+           ;; 2 req / 1000 ms, burst=2 -> T=500ms, tau=1000ms
+           (p1 (rlc/make-ratepolicy "api" 2 1000 2 1 100))
+           (ps (match (rlc/rate-policies-validate (list p1) tcfg) ((res/Ok s) s) ((res/Err e) (error e))))
+           (pid (match (rlc/rate-policy-id ps "api") ((res/Ok id) id) ((res/Err _) (error "pid"))))
+           (gp (rlc/rate-policy-params ps pid))
+           ;; Overflowing tau rejected: T = 86400s = 8.64e13, burst=100 -> 8.64e15 > 2^52 (4.5e15)
+           (bad-tau (rlc/rate-policies-validate (list (rlc/make-ratepolicy "slow" 1 86400000 100 1 100)) tcfg))
+           ;; Valid near-max tau: T = 45035996273704, burst=100 -> tau <= 2^52
+           (edge-p (rlc/make-ratepolicy "edge" 1 45035996 100 1 100))
+           (edge-ps (match (rlc/rate-policies-validate (list edge-p) tcfg) ((res/Ok s) s) ((res/Err e) (error e))))
+           (edge-pid (match (rlc/rate-policy-id edge-ps "edge") ((res/Ok id) id) ((res/Err _) (error "ep"))))
+           (egp (rlc/rate-policy-params edge-ps edge-pid)))
+      (if (or (null gp) (null egp))
+        (chk "gcra-params-present" nil)
+        (let* ((o1 (rlc/gcra-decide gp 0 1000000000 1))
+               (t1 (match o1 ((rlc/GcraDecided d) (rlc/gcradecision-new-tat d)) (_ -1)))
+               (o2 (rlc/gcra-decide gp t1 1000000000 1))
+               (t2 (match o2 ((rlc/GcraDecided d) (rlc/gcradecision-new-tat d)) (_ -1)))
+               (o3 (rlc/gcra-decide gp t2 1000000000 1))
+               ;; Input guards
+               (inv-now-neg (rlc/gcra-decide gp 0 -1 1))
+               (inv-now-hi (rlc/gcra-decide gp 0 (rlc/RATE-MAX-NOW-NS) 1))
+               (inv-cost0 (rlc/gcra-decide gp 0 1000 0))
+               (inv-cost-hi (rlc/gcra-decide gp 0 1000 3))
+               (inv-tat-neg (rlc/gcra-decide gp -1 1000 1))
+               (inv-tat-hi (rlc/gcra-decide gp (fx+ 1000 (fx+ (rlc/gcraparams-tau-ns gp) 1)) 1000 1))
+               ;; High-edge signed-i61 safe check: now = 2^59 - 1, tat = now + tau
+               (hi-now (fx- (rlc/RATE-MAX-NOW-NS) 1))
+               (hi-tat (fx+ hi-now (rlc/gcraparams-tau-ns egp)))
+               (o-hi (rlc/gcra-decide egp hi-tat hi-now 1)))
+          (and (chk "gcra-bad-tau-rejected" (res/err-p bad-tau))
+               (chk "gcra-allow1" (match o1
+                                    ((rlc/GcraDecided d)
+                                     (and (rlc/gcradecision-allowed d)
+                                          (fx= (rlc/gcradecision-remaining d) 1)
+                                          (fx= (rlc/gcradecision-reset-s d) 1)
+                                          (fx= (rlc/gcradecision-retry-after-s d) 0)))
+                                    (_ nil)))
+               (chk "gcra-allow2" (match o2
+                                    ((rlc/GcraDecided d)
+                                     (and (rlc/gcradecision-allowed d)
+                                          (fx= (rlc/gcradecision-remaining d) 0)
+                                          (fx= (rlc/gcradecision-reset-s d) 1)))
+                                    (_ nil)))
+               (chk "gcra-deny3" (match o3
+                                   ((rlc/GcraDecided d)
+                                    (and (not (rlc/gcradecision-allowed d))
+                                         (fx= (rlc/gcradecision-new-tat d) t2)
+                                         (fx= (rlc/gcradecision-remaining d) 0)
+                                         (fx= (rlc/gcradecision-reset-s d) 1)
+                                         (fx>= (rlc/gcradecision-retry-after-s d) 1)))
+                                   (_ nil)))
+               (chk "gcra-inv-now-neg" (match inv-now-neg ((rlc/GcraInvalid _) t) (_ nil)))
+               (chk "gcra-inv-now-hi" (match inv-now-hi ((rlc/GcraInvalid _) t) (_ nil)))
+               (chk "gcra-inv-cost0" (match inv-cost0 ((rlc/GcraInvalid _) t) (_ nil)))
+               (chk "gcra-inv-cost-hi" (match inv-cost-hi ((rlc/GcraInvalid _) t) (_ nil)))
+               (chk "gcra-inv-tat-neg" (match inv-tat-neg ((rlc/GcraInvalid _) t) (_ nil)))
+               (chk "gcra-inv-tat-hi" (match inv-tat-hi ((rlc/GcraInvalid _) t) (_ nil)))
+               (chk "gcra-edge-i61-safe" (match o-hi
+                                           ((rlc/GcraDecided d) (and (not (rlc/gcradecision-allowed d))
+                                                                     (fx>= (rlc/gcradecision-retry-after-s d) 1)))
+                                           (_ nil))))))))
+)

@@ -1,0 +1,54 @@
+;;; w7_cache_ratelimit_mods/http_key.aln -- HTTP cache lookup key separation.
+
+(module w7_cache_ratelimit_mods.http_key
+  (export test-http-cache-key)
+  (import web.types :as wt)
+  (import web.cache_core :as cc)
+  (import web.cache_http :as ch)
+  (import web.http_cond :as hc)
+  (import web_unit_helpers :only (chk require-ok))
+
+  ;; HTTP keys keep every part apart, and HEAD may hit only a route certified as equivalent to GET.
+  (def test-http-cache-key () -> bool
+    (let* ((inv (list (hc/make-routekey "GET" "/public/items") (hc/make-routekey "GET" "/plain")))
+           (plan (require-ok (ch/response-cache-validate
+                   (ch/make-responsecachecfg (ch/CacheShared) "pub" "https" 60000 (list "Accept-Language") nil 2048 nil
+                     (list (ch/make-cacheroute "/public" t) (ch/make-cacheroute "/plain" nil)) "" nil) inv 4096)))
+           (env (wt/make-reqenv 0 0 "" nil "" ""))
+           (rq (lambda ((m str) (path str) (q str) (hs (list (pair str str)))) -> wt/WebReq
+                 (wt/make-webreq (wt/ProtoH1) m path q "ex.test" (cons (cons "host" "ex.test") hs) #() (wt/ReqEmpty) "" "" 0 "")))
+           (key (lambda ((r wt/WebReq)) -> str (let ((k (ch/response-cache-lookup-key plan r env)))
+                                                 (if (null k) "" (cc/cache-key-encode k))))))
+      (and (chk "repeated vary lines differ from one joined line"
+                (not (equal (key (rq "GET" "/public/items" "a=1" (list (cons "accept-language" "en") (cons "accept-language" "fr"))))
+                            (key (rq "GET" "/public/items" "a=1" (list (cons "accept-language" "en, fr")))))))
+           (chk "path and query borders"
+                (not (equal (key (rq "GET" "/public/items" "a" nil)) (key (rq "GET" "/public/item" "sa" nil)))))
+           (chk "path alone and query alone"
+                (and (not (equal (key (rq "GET" "/public/items" "a=1" nil)) (key (rq "GET" "/public/other" "a=1" nil))))
+                     (not (equal (key (rq "GET" "/public/items" "a=1" nil)) (key (rq "GET" "/public/items" "a=2" nil))))))
+           (chk "private key parts stay apart"
+                (let* ((mk (lambda ((scheme str) (realm str) (scope str)) -> ch/ResponseCachePlan
+                             (require-ok (ch/response-cache-validate
+                               (ch/make-responsecachecfg (ch/CachePerPrincipal) "pp" scheme 60000 nil nil 2048 nil
+                                 (list (ch/make-cacheroute "/public" t)) realm
+                                 (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> (? str) scope)) inv 4096))))
+                       (k (lambda ((pl ch/ResponseCachePlan) (r wt/WebReq) (who str) (ten str)) -> str
+                            (let ((x (ch/response-cache-lookup-key pl r (wt/make-reqenv 0 0 "" t who ten))))
+                              (if (null x) "" (cc/cache-key-encode x)))))
+                       (base (mk "https" "r1" "read")) (r (rq "GET" "/public/items" "" nil))
+                       (h2 (wt/make-webreq (wt/ProtoH2) "GET" "/public/items" "" "ex.test" nil #() (wt/ReqEmpty) "" "" 0 ""))
+                       (other-host (wt/make-webreq (wt/ProtoH1) "GET" "/public/items" "" "other.test" nil #() (wt/ReqEmpty) "" "" 0 ""))
+                       (a (k base r "alice" "t1")))
+                  (and (not (equal a ""))
+                       (not (equal a (k base r "bob" "t1"))) (not (equal a (k base r "alice" "t2")))
+                       (not (equal a (k (mk "https" "r2" "read") r "alice" "t1")))
+                       (not (equal a (k (mk "https" "r1" "write") r "alice" "t1")))
+                       (not (equal a (k (mk "http" "r1" "read") r "alice" "t1")))
+                       (not (equal a (k base h2 "alice" "t1"))) (not (equal a (k base other-host "alice" "t1")))
+                       (not (equal a (key r))))))
+           (chk "HEAD only where certified"
+                (and (not (equal (key (rq "HEAD" "/public/items" "" nil)) ""))
+                     (equal (key (rq "HEAD" "/plain" "" nil)) "")
+                     (equal (key (rq "POST" "/public/items" "" nil)) ""))))))
+)
