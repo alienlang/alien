@@ -158,11 +158,13 @@
                                   (fxshl (if chunked? (CHUNKED-ADMC) (SINGLE-ADMC)) 32))))
                    ((head !strbuf)
                     (if reg?
-                      (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb bind-kind) cfield)
-                                                        group-id) clock)
-                      (strbuf-push-str! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u64! sb clock) al) cfield)
-                                        admw))))
-              (res/Ok (strbuf-to-str (if chunked? (push-chunks-u32! head chunks) (strbuf-push-str! head single))))))))))))
+                      (strbuf-push-u64!
+                        (strbuf-push-u64! (strbuf-push-u64! sb (fxor bind-kind (fxshl cfield 32))) group-id) clock)
+                      (strbuf-push-str!
+                        (strbuf-push-u64! (strbuf-push-u64! sb clock) (fxor al (fxshl cfield 32))) admw))))
+              (if chunked?
+                (res/Ok (strbuf-to-str (push-chunks-u32! head chunks)))
+                (res/Ok (strbuf-to-str (strbuf-push-str! head single))))))))))))
 
   ;; Encode ADSM payload for ADML-OP-SYNC-MERGE.
   (def adsm-encode ((pt-ms i64) (admw-bytes str) (rows (list (pair i64 sy/SyncRow))) (schema-fp str))
@@ -279,9 +281,8 @@
   ;; True iff pk exists in synced table tid of rep (either visible OR retained as a deleted tombstone, section 6.1).
   (def sync-has-key-p ((rep (? sy/SyncReplica)) (tid i64) (pk i64)) -> bool
     (if (null rep) nil
-      (let ((tbls (sy/syncreplica-tables rep)))
-        (if (not (has tbls tid)) nil
-          (let ((st (get tbls tid))) (or (has (sy/synctable-cell-rows st) pk) (has (sy/synctable-row-rows st) pk)))))))
+      (let ((st (get-or (sy/syncreplica-tables rep) tid nil)))
+        (and st (or (has (sy/synctable-cell-rows st) pk) (has (sy/synctable-row-rows st) pk))))))
 
   ;; Merge the two ordered key streams as they are compared, including keys appearing in both.
   (def- diff-table-keys ((rep sy/SyncReplica) (tid i64) (cks (list i64)) (rks (list i64))
@@ -304,10 +305,11 @@
       -> (vv/VblkResult (res/Result (list cd/WriteOp) i64))
     (if (null tids) (vv/make-vblkresult vc dirty nil (res/Ok (reverse acc)))
       (let* ((tid (car tids)) (st (get (sy/syncreplica-tables rep) tid))
-             (cks (map-keys (sy/synctable-cell-rows st))) (rks (map-keys (sy/synctable-row-rows st))))
-        (if (not (has dtbls tid))
+             (cks (map-keys (sy/synctable-cell-rows st))) (rks (map-keys (sy/synctable-row-rows st)))
+             (table (get-or dtbls tid nil)))
+        (if (null table)
           (diff-tables-loop rep (cdr tids) dtbls (diff-table-keys rep tid cks rks (map) acc) vc dirty)
-          (let* ((rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc)) (d1 (or dirty (vv/vblkresult-dirty rm))))
+          (let* ((rm (en/tablesnap-rows-checked-vcache table vc)) (d1 (or dirty (vv/vblkresult-dirty rm))))
             (match (vv/vblkresult-val rm)
               ((res/Err ee)
                (vv/make-vblkresult (vv/vblkresult-vcache rm) d1 (vv/vblkresult-corrupt-id rm) (res/Err (sc/status-from-eng ee))))
@@ -342,9 +344,8 @@
     (if (null ops) (res/Ok rep)
       (bind (tid row pk)
           (match (car ops) ((cd/OpPut t0 r) (values t0 r 0)) ((cd/OpDel t0 k) (values t0 nil k)))
-        (match (replay-sync-row rep tid row pk pt)
-          ((res/Err code) (res/Err code))
-          ((res/Ok nr) (replay-sync-ops nr (cdr ops) pt))))))
+        (let ((next (replay-sync-row rep tid row pk pt)))
+          (match next ((res/Ok nr) (replay-sync-ops nr (cdr ops) pt)) (_ next))))))
 
   ;; Translate a failed replica operation to its engine status, preserving the successful replica.
   (def- replica-status ((r (res/Result sy/SyncReplica sy/SyncErr))) -> (res/Result sy/SyncReplica i64)
@@ -382,10 +383,9 @@
   (def- replay-sync-frames ((rep sy/SyncReplica) (frs (list (pair i64 (pair i64 str)))) (fr i64))
       -> (res/Result sy/SyncReplica i64)
     (if (null frs) (res/Ok rep)
-      (let* ((it (car frs)) (payload (cdr it)))
-        (match (replay-frame rep (car it) (car payload) (cdr payload) fr)
-          ((res/Err code) (res/Err code))
-          ((res/Ok next) (replay-sync-frames next (cdr frs) fr))))))
+      (let* ((it (car frs)) (payload (cdr it))
+             (next (replay-frame rep (car it) (car payload) (cdr payload) fr)))
+        (match next ((res/Ok rep1) (replay-sync-frames rep1 (cdr frs) fr)) (_ next)))))
 
   ;; Seed all synced tables in rep from checkpoint DbSnap tables using fail-closed tablesnap-rows-checked-vcache.
   (def- seed-sync-tables ((rep sy/SyncReplica) (tids (list i64)) (dtbls (map i64 en/TableSnap))
