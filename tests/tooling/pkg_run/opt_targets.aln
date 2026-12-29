@@ -1,0 +1,54 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/pkg_run/opt_targets.aln -- Reads the compiler's --opt-notes --json report for run_pkg_test.aln.
+;;;
+;;; Usage: opt_targets.aln selectors|survive REPORT. `selectors` prints one exact --opt-notes-fn selector per target; `survive` checks that every
+;;; target is still in the build or was inlined. Both exit 1 with a line on stderr when the report is malformed or
+;;; names no target. A script of its own, so that the runner, which is compiled on every start, needs no JSON parser.
+
+(import sjson :as sj)
+(import str :as s)
+
+;; The opt_notes object of a JSON report, or nil.
+(def- report-notes (text)
+  (let* ((parsed (sj/decode text)) (doc (if (eq (car parsed) 'ok) (cdr parsed) nil))
+         (notes (if (mapp doc) (get doc "opt_notes") nil)))
+    (if (mapp notes) notes nil)))
+
+;; The selector of one target name, exact even when the name contains commas or bars.
+(def- selector ((name str)) -> str
+  (cat "|" (s/replace-all (s/replace-all name "\\" "\\\\") "|" "\\|") "|"))
+
+;; Prints the selectors of names from index i, one per line; 1 when a name is no string or spans lines.
+(def- print-selectors (names (i i64)) -> i64 !io
+  (if (fx>= i (len names)) 0
+    (let ((name (at names i)))
+      (cond ((not (stringp name)) (progn (print-err "module opt inventory contains a non-string target") 1))
+            ((s/contains name "\n") (progn (print-err "module opt inventory contains a target with a line break") 1))
+            (t (progn (print (selector name)) (print-selectors names (fx+ i 1))))))))
+
+;; Index target statuses once, so checking every selected kernel is linear rather than quadratic.
+(def- status-index (entries (i i64) acc)
+  (if (fx>= i (len entries)) acc
+    (let ((entry (at entries i)))
+      (if (not (mapp entry)) (error "invalid opt target status")
+        (status-index entries (fx+ i 1) (put acc (get entry "function") (get entry "status")))))))
+
+;; True only when every requested target survived or was inlined, never when it was shaken or missing.
+(def- targets-present-p (targets (i i64) statuses)
+  (or (fx>= i (len targets))
+      (and (member (get statuses (at targets i)) (list "active" "inlined"))
+           (targets-present-p targets (fx+ i 1) statuses))))
+
+;; Runs one mode on a report.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((args (cdr (sys-argv))) (mode (if (fx= (len args) 2) (car args) ""))
+         (notes (if (equal mode "") nil (report-notes (read-file (nth 1 args)))))
+         (targets (if (null notes) nil (get notes "targets")))
+         (entries (if (null notes) nil (get notes "target_status")))
+         (listed (and (vecp targets) (fx> (len targets) 0))))
+    (cond ((equal mode "selectors")
+           (if listed (print-selectors targets 0) (progn (print-err "no opt targets in the report") 1)))
+          ((equal mode "survive")
+           (if (and listed (vecp entries) (targets-present-p targets 0 (status-index entries 0 (map)))) 0
+             (progn (print-err "folded opt gate: missing or shaken target, or invalid JSON report") 1)))
+          (t (progn (print-err "usage: opt_targets.aln selectors|survive REPORT") 2)))))
