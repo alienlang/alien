@@ -1,0 +1,41 @@
+;;; tests/web/bench_playground_runner_mods/bench_builds.aln -- bench_builds helper.
+
+(module bench_playground_runner_mods.bench_builds
+  (export pure-modules check-builds)
+
+  (import sh :as sh)
+  (import bench_playground_runner_mods.bench_core :only (Ctx chk pass src work ctx-elf))
+  (import bench_playground_runner_mods.bench_runs :only (run))
+
+
+  ;; ---- Compile gates ----
+
+  ;; Modules that must compile without any capability.
+  (def pure-modules () -> (list str)
+    (list "pg_bench_input" "pg_bench_json" "pg_bench_plan" "pg_bench_report" "pg_bench_selftest" "pg_bench_wasm"))
+
+  ;; Compile one source with strict types, -O2 and IR verification.
+  (def- strict-build ((ctx Ctx) (path str) (extra (list str))) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 200 nil
+               (append (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--strict-types" "-O2" "--verify-ir"
+                             "--file" (src ctx path))
+                       extra)
+               "")))
+      (chk (fx= (at r 0) 0) (cat path " --strict-types -O2 --verify-ir: " (at r 1) (at r 2)))))
+
+  ;; Compile the pure modules in turn.
+  (def- build-pure ((ctx Ctx) (names (list str))) -> bool (!io !fs-ro !exec)
+    (or (null names)
+        (and (strict-build ctx (cat "bench/playground/" (car names) ".aln")
+                           (list "--caps" "none" "--lib" "--out-obj" (work ctx "module.o")))
+             (build-pure ctx (cdr names)))))
+
+  ;; Compile everything, this suite included, and run the controls.
+  (def check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+    (and (build-pure ctx (pure-modules))
+         (strict-build ctx "bench/playground/run_bench.aln" (list "--out-elf" (ctx-elf ctx)))
+         (strict-build ctx "tests/web/bench_playground_runner_test.aln" (list "--out-elf" (work ctx "suite")))
+         (let ((r (run ctx (ctx-elf ctx) "/" nil (list "--self-test"))))
+           (chk (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] run_bench self-test\n")) (cat "--self-test: " (at r 2))))
+         (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none")))
+)

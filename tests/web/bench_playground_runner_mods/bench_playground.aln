@@ -1,0 +1,49 @@
+;;; tests/web/bench_playground_runner_mods/bench_playground.aln -- bench_playground helper.
+
+(module bench_playground_runner_mods.bench_playground
+  (export script clocked-engine fixed-engine write-playground make-home)
+
+  (import sh :as sh)
+  (import bench_playground_runner_mods.bench_core :only (Ctx chk src home work quoted node-code ctx-elf ctx-node))
+  (import bench_playground_runner_mods.bench_sources_a :only (runtime-source engine-source kernel-source files-source))
+  (import bench_playground_runner_mods.bench_sources_b :only (clock-source turn-clock-source trace-source report-source))
+
+
+  ;; Write an executable shell script.
+  (def script ((path str) (body str)) -> bool (!io !fs !exec)
+    (progn (write-file path (cat "#!/bin/sh\n" body "\n")) (chk (sh/chmod 493 path) (cat "chmod " path))))
+
+  ;; Engine called name in the work directory: exe with a clock from there, then the shell lines more.
+  (def clocked-engine ((ctx Ctx) (name str) (exe str) (clock str) (more str)) -> bool (!io !fs !exec)
+    (script (work ctx name) (cat (quoted exe) " -r " (quoted (work ctx clock)) " \"$@\" || exit\n" more)))
+
+  ;; Engine with the fixed clock.
+  (def fixed-engine ((ctx Ctx) (name str) (exe str) (more str)) -> bool (!io !fs !exec)
+    (clocked-engine ctx name exe "clock.cjs" more))
+
+  ;; Write the stand-in playground.
+  (def write-playground ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (progn
+      (sh/mkdir-p (work ctx "dist/packs"))
+      (sh/mkdir-p (work ctx "dist/assets"))
+      (write-file (work ctx "dist/playground_wasm_rt.mjs") (runtime-source))
+      (write-file (work ctx "dist/playground_engine.mjs") (engine-source))
+      (write-file (work ctx "dist/playground_os_host.mjs") (kernel-source))
+      (write-file (work ctx "clock.cjs") (clock-source))
+      (write-file (work ctx "turns.cjs") (turn-clock-source))
+      (write-file (work ctx "trace.mjs") (trace-source))
+      (write-file (work ctx "report.mjs") (report-source))
+      (let ((r (node-code ctx (files-source) (list (work ctx "dist")) "")))
+        (chk (fx= (at r 0) 0) (cat "stand-in playground: " (at r 2))))))
+
+  ;; Write a checkout that holds only the program's marker files, the compiled benchmark and a subdirectory.
+  (def make-home ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (progn
+      (sh/mkdir-p (home ctx "bench/playground/deep"))
+      (sh/mkdir-p (home ctx "build"))
+      (sh/mkdir-p (home ctx "rel space"))
+      (write-file (home ctx "bench/playground/run_bench.aln") "")
+      (write-file (home ctx "bench/playground/run_bench.mjs") (read-file (src ctx "bench/playground/run_bench.mjs")))
+      (and (chk (sh/cp-file (ctx-elf ctx) (home ctx "build/run_bench")) "copy into the stand-in checkout")
+           (fixed-engine ctx "fixed-node" (ctx-node ctx) ""))))
+)
