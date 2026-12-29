@@ -332,7 +332,9 @@
     ;; Depth and the hand-off between frames.
     (vec "(return (if (= depth 64) -9 -1))" "(return -1)" 2)
     (vec "    (if (= depth 64) (return -9))\n    (set! k" "    (if (= depth 65) (return -9))\n    (set! k" 2)
-    (vec "(if (and (= (shr key 49) 1) (< depth 64))" "(if (and (= (shr key 49) 1) (< depth 65))" 1)
+    (vec "(if (= depth 64) (return -9))\n              ;; nil, false"
+         "(if (= depth 65) (return -9))\n              ;; nil, false" 2)
+    (vec "(if (and (= (shr key 49) 1) (< depth 64))" "(if (and (= (shr key 49) 1) (< depth 65))" 2)
     (vec "    (field-put! RlFrame wait fr 0 0)\n    (field-put! RlFrame next" "    (field-put! RlFrame next" 1)
     (vec "(field-put! RlFrame wait fr 0 (if (< kind 8) op 0))" "(field-put! RlFrame wait fr 0 0)" 2)
     (vec "(field-put! RlMig val st 0 v)\n        (return 2)"
@@ -531,19 +533,31 @@
                   " exact-exit source mutants"))
       (+ wasm-skips vg-skips))))
 
-;; D57's same-hash policy guard must fail the preserved exact mode row, not crash.
-(def- policy-mutation-test ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
-  (let* ((stem (cat dir "/policy")) (path (cat stem ".als")) (obj (cat stem ".o")) (bin (cat stem ".bin")))
-    (oa/need-absent (list path obj bin))
-    (write-file path (plant (read-file (leaf-source nil)) "(!= same_hash 0) " ""))
-    (checked (list "build/alien" "--hidden" "--target" target "-Os" "--verify-ir" "--file" path "--out-obj" obj))
-    (need-written (list obj))
-    (link-probe cc nil (cat dir "/reload_oracle_cases.o") (cat dir "/am_reload.o")
-                (list obj (cat dir "/am_core_reload_leaf_s.o")) bin)
-    (let ((r (sh/exec-cmd (list bin "300") "")))
-      (if (and (= (at r 0) 9) (s/starts-with (at r 1) "kind 9 case 6:"))
-        (progn (print (cat "[PASS] reload same_hash mutant: exit 9, " (s/trim (at r 1)))) 0)
-        (error (cat "reload same_hash mutant missed policy row 6: " (at r 1) (at r 2)))))))
+;; Faults in am_reload_s_mode: the text, its replacement and the first policy case that must fail. They drop the
+;; same-hash guard of D57, the comparison of eight bytes, and that of the 1 to 7 bytes before them.
+(def- policy-mutations () -> (list (tuple str str i64))
+  (list (vec "(!= same_hash 0) " "" 6)
+        (vec "(if (!= (load-u64 old (- n 8)) (load-u64 next (- n 8))) (break))" "" 800)
+        (vec "(if (!= (at old (- n 1)) (at next (- n 1))) (break))"
+             "(if (and (< (len next) 8) (!= (at old (- n 1)) (at next (- n 1)))) (break))" 1100)))
+
+;; Each policy fault must fail its exact mode case, not crash.
+(def- policy-mutation-test ((dir str) (cc str) (target str) (cases (list (tuple str str i64)))) -> i64
+    (!io !exec !fs !fs-ro)
+  (if (null cases) 0
+    (let* ((m (car cases)) (id (str (at m 2))) (want (cat "kind 9 case " id ":")) (stem (cat dir "/policy-" id))
+           (path (cat stem ".als")) (obj (cat stem ".o")) (bin (cat stem ".bin")))
+      (oa/need-absent (list path obj bin))
+      (write-file path (plant (read-file (leaf-source nil)) (at m 0) (at m 1)))
+      (checked (list "build/alien" "--hidden" "--target" target "-Os" "--verify-ir" "--file" path "--out-obj" obj))
+      (need-written (list obj))
+      (link-probe cc nil (cat dir "/reload_oracle_cases.o") (cat dir "/am_reload.o")
+                  (list obj (cat dir "/am_core_reload_leaf_s.o")) bin)
+      (let ((r (sh/exec-cmd (list bin "300") "")))
+        (if (and (= (at r 0) 9) (s/starts-with (at r 1) want))
+          (print (cat "[PASS] reload mode mutant: exit 9, " (s/trim (at r 1))))
+          (error (cat "reload mode mutant " (at m 0) ": want " want " got " (at r 1) (at r 2)))))
+      (policy-mutation-test dir cc target (cdr cases)))))
 
 ;; Require each fault to trigger its named fixture or oracle family before counting it.
 (def- mutation-test ((dir str) (cc str) (target str) (core bool)) -> i64 (!io !exec !fs !fs-ro)
@@ -804,7 +818,7 @@
       (mutant-runtime od cc reload)
       (mutation-test od cc target nil)
       (mutation-test od cc target t)
-      (policy-mutation-test od cc target)
+      (policy-mutation-test od cc target (policy-mutations))
       (suite-verdict (+ parent-skips vg-skips oracle-skips migrate-skips qemu-skips)))))
 
 ;; Run on Linux with the host's Typed Alien-S ABI.

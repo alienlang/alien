@@ -5,8 +5,8 @@
 
   ;; Faults in the leaves of the core. The first checks a value; the others take a negative address of a record for an error.
   (def- core-faults () -> (list (tuple str str str str))
-    (list (vec "lib/touch/am_core_reload_leaf_s.aln" "(if (< (len h) 8) (return -1))\n  (let ((p i64 (- (- v base) tag))"
-               "(if (or (< v 0) (< (len h) 8)) (return -1))\n  (let ((p i64 (- (- v base) tag))" "migrate")
+    (list (vec "lib/touch/am_core_reload_leaf_s.aln" "(if (or (< (len h) 8) (!= (bit-and v 7) tag)"
+               "(if (or (< v 0) (< (len h) 8) (!= (bit-and v 7) tag)" "migrate")
           (vec "ext/touch/core/am_rt_leaf_s.als" "(call-leaf new-vec c elems count 0 err) (return (if (= v 0) 1 v))"
                "(call-leaf new-vec c elems count 0 err) (return (if (<= v 0) 1 v))" "turns")
           (vec "ext/touch/core/am_codec_leaf_s.als" "  (let ((p i64 2) (i i64 0))\n    (while (< i tc)"
