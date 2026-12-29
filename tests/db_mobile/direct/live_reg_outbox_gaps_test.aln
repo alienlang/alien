@@ -1,0 +1,261 @@
+;;; Round-2 surgical gaps in live, register, outbox and recover helpers.
+;;; This suite detects all 14 faults below. Twelve survived the covering-suite replay on
+;;; 2d1b238000. Two are also detected by older suites, as listed below.
+;;; Fault table (fault | lib file:line | literal one-line mutation | failing check here):
+;;; NEW fault 1 | lib/db_mobile/live.aln:217-218 | swap update-result clauses so
+;;;   (not (has subs sub-id)) is tested before (not (dbm-u60-valid-p lsn)) | g-live-order-bounds:
+;;;   (live-reeval-check r1 99 -1 "a") and (live-deliver r1 99 -1 "a") must return 1.
+;;; NEW faults 3,4,5 | lib/db_mobile/live.aln:43,44,46 | change the BadArg,
+;;;   NotFound or Closing live-err-msg text | g-live-error-text exact strings.
+;;; NEW fault 14 | lib/net_mods/offline_outbox.aln:262 | return (Some empty-entry) for a
+;;;   missing key instead of None | g-outbox-lookups: (mo-get-lww fresh "k") is None.
+;;; NEW fault 15 | lib/net_mods/offline_outbox.aln:265 | return 0 instead of default-val
+;;;   in mo-get-max | g-outbox-lookups: (mo-get-max fresh "k" 42) is 42.
+;;; NEW fault 16 | lib/net_mods/offline_outbox.aln:731 | emit pending_ops from
+;;;   (mo-acked-count st) | g-outbox-status-fields: pending_ops is 2 before either op is acked.
+;;; NEW fault 17 | lib/net_mods/offline_outbox.aln:734 | emit constant "false" for
+;;;   quarantined | g-outbox-status-fields: parsed quarantined is true.
+;;; NEW fault 18 | lib/net_mods/offline_outbox.aln:730 | emit next_lsn from
+;;;   (mo-wal-byte-len st) | g-outbox-status-fields: parsed next_lsn differs from wal_bytes.
+;;; OVERLAP fault 22 | lib/db_mobile/recover.aln:722 | drop (reverse a), reversing the
+;;;   first list | g-damage-helpers: (append-str-lists (a b) (c)) is (a b c). Also detected
+;;;   by search_seg_test.
+;;; NEW fault 23 (L2) | lib/db_mobile/registers.aln:730 | count 0 for an erased cell
+;;;   instead of eb | g-registers-clock-est: erased cols with eb 7 cost 28 each.
+;;; OVERLAP fault 24 | lib/db_mobile/recover.aln:804 | return the 2nd entry for any kind
+;;;   when present | g-damage-helpers: GENESIS (1st) and SEARCH (3rd) lookups. Also detected
+;;;   by engine_test, r2_mmap_test, step_test, sync/engine_level_test and sync/schema_reopen_test.
+;;; NEW fault 25 (L2) | lib/db_mobile/recover.aln:767 | return the last log when
+;;;   aseq is above it | g-damage-helpers: (active-log logs 4) is nil.
+;;; NEW fault 26 (L2) | lib/db_mobile/live.aln:123 | store 0 as last-snap-lsn on
+;;;   subscribe | g-live-order-bounds: the stored subscription snapshot is MAX.
+;;; KEPT live codes (all 5) and TooMany/InvalidState texts: companions anchoring faults
+;;;   3-5 so a code swap fails beside its text; codes already pinned by live_test.
+;;; KEPT hlc-succ/pack/size/build/extract/queuedop-value/active-present/find-present
+;;;   controls: single-field twins already pinned by registers/live/outbox/recover suites;
+;;;   they stay so each refusal reads beside its valid twin (dropped fault 2 closing-vs-full
+;;;   order and fault 13 register BadArg text, both caught by live_test and registers suites).
+;;; Pure (--caps none --strict-types). Prints 0, or the 1-based index of the first failing group.
+
+(import result :as res)
+(import json :as json)
+(import db.types :as dbt)
+(import db_mobile.live :as lv)
+(import db_mobile.registers :as rg)
+(import offline_outbox :as mo)
+(import db_mobile.recover :as rc)
+(import db_mobile.segment :as sg)
+
+;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
+(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
+
+;; Extract LiveErr code (0 when Ok).
+(def- (live-code a) ((r (res/Result a lv/LiveErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (lv/live-err-code e))))
+
+;; True iff a live result failed with exactly the given error code (0 means it succeeded).
+(def- (live= a) ((r (res/Result a lv/LiveErr)) (code i64)) -> bool (fx= (live-code r) code))
+
+;; Unwrap a live step that must succeed.
+(def- (live-must a) ((r (res/Result a lv/LiveErr))) -> a
+  (match r ((res/Ok x) x) ((res/Err e) (error (cat "unexpected LiveErr " (str (lv/live-err-code e)))))))
+
+;; Extract RegErr code (0 when Ok).
+(def- (reg-code a) ((r (res/Result a rg/RegErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (rg/reg-err-code e))))
+
+;; True iff a register result failed with exactly the given error code (0 means it succeeded).
+(def- (reg= a) ((r (res/Result a rg/RegErr)) (code i64)) -> bool (fx= (reg-code r) code))
+
+;; Check a successful register result value, or nil when it failed.
+(def- (ok-with a e !f) ((r (res/Result a e)) (check (fn (a) bool !f))) -> bool !f
+  (match r ((res/Ok x) (check x)) ((res/Err _) nil)))
+
+;; Unwrap a register i64 Result or -1.
+(def- ok-i64 ((r (res/Result i64 rg/RegErr))) -> i64 (match r ((res/Ok n) n) ((res/Err _) -1)))
+
+;; Unwrap an outbox Result that must succeed.
+(def- (mo-ok a b) ((r (res/Result a b))) -> a (match r ((res/Ok x) x) ((res/Err _) (error "unexpected MoErr"))))
+
+;; Group 1: LSN-before-id error order plus the exact u60 snapshot ceiling, stored and
+;; readable. Every refusal uses the same body "a" as its control, so only the LSN or id differs.
+(def- g-live-order-bounds () -> bool
+  (let* ((mx (dbt/DB-U60-MAX))
+         (r0 (live-must (lv/live-empty 2)))
+         (s1 (live-must (lv/live-subscribe r0 (list 1) nil 1 "a")))
+         (r1 (lv/subresult-registry s1))
+         (mxSub (live-must (lv/live-subscribe r0 (list 1) nil mx "a")))
+         (mxReg (lv/subresult-registry mxSub))
+         (rrMx (live-must (lv/live-reeval-check r1 1 mx "a")))
+         (raMx (lv/reevalresult-registry rrMx))
+         (rdMx (live-must (lv/live-deliver r1 1 mx "a"))))
+    (and (live= (lv/live-reeval-check r1 99 -1 "a") 1)
+         (live= (lv/live-deliver r1 99 -1 "a") 1)
+         (live= (lv/live-reeval-check r1 99 5 "a") 2)
+         (live= (lv/live-deliver r1 99 5 "a") 2)
+         (live= (lv/live-reeval-check r1 1 -1 "a") 1)
+         (live= (lv/live-deliver r1 1 -1 "a") 1)
+         (live= (lv/live-subscribe (live-must (lv/live-empty 1)) (list 1) nil 0 "a") 0)
+         (live= (lv/live-subscribe r0 (list 1) nil mx "a") 0)
+         (fx= (lv/subresult-snap-lsn mxSub) mx)
+         (fx= (lv/subscription-last-snap-lsn (get (lv/liveregistry-subs mxReg) 1)) mx)
+         (live= (lv/live-reeval-check r1 1 mx "a") 0)
+         (fx= (lv/subscription-last-snap-lsn (get (lv/liveregistry-subs raMx) 1)) mx)
+         (live= (lv/live-deliver r1 1 mx "a") 0)
+         (fx= (lv/subscription-last-snap-lsn (get (lv/liveregistry-subs rdMx) 1)) mx))))
+
+;; Group 2: exact live error text beside its exact code (faults 3, 4, 5 are the three
+;; strings; the codes and the other two strings are kept companions).
+(def- g-live-error-text () -> bool
+  (and (fx= (lv/live-err-code (lv/LiveBadArg)) 1)
+       (fx= (lv/live-err-code (lv/LiveNotFound)) 2)
+       (fx= (lv/live-err-code (lv/LiveTooManySubs)) 3)
+       (fx= (lv/live-err-code (lv/LiveClosing)) 4)
+       (fx= (lv/live-err-code (lv/LiveInvalidState)) 5)
+       (equal (lv/live-err-msg (lv/LiveBadArg)) "admlq: invalid subscription argument")
+       (equal (lv/live-err-msg (lv/LiveNotFound)) "admlq: subscription id not found")
+       (equal (lv/live-err-msg (lv/LiveTooManySubs)) "admlq: maximum live subscriptions reached")
+       (equal (lv/live-err-msg (lv/LiveClosing)) "admlq: database handle is closing or closed")
+       (equal (lv/live-err-msg (lv/LiveInvalidState)) "admlq: invalid close-fence transition")))
+
+;; True iff a clock reads exactly this millisecond and counter.
+(def- clock-is ((h rg/Hlc) (ms i64) (counter i64)) -> bool
+  (and (fx= (rg/hlc-ms h) ms) (fx= (rg/hlc-counter h) counter)))
+
+;; A cell register holding a value.
+(def- cell-of ((ver rg/RegVer) (v dbt/DbVal)) -> rg/CellReg (rg/make-cellreg ver (rg/CellValVal v)))
+
+;; Group 3: the packed successor and exact encoded sizes, including erased cells at a
+;; non-zero cost. Successor controls sit beside their exhaustion errors.
+(def- g-registers-clock-est () -> bool
+  (let* ((c-max (fx- (rg/HLC-CEILING-MS) 1))
+         (h-last (rg/make-hlc c-max 65535))
+         (bad (rg/make-hlc -1 0))
+         (v (rg/make-regver 100 1))
+         (cols (put (put (map) 2 (cell-of v (dbt/DbText "ok")))
+                    3 (cell-of v (dbt/DbReal 1.5))))
+         (erased-cols (put (put (map) 2 (rg/make-cellreg v (rg/CellValErased)))
+                           3 (rg/make-cellreg v (rg/CellValErased))))
+         (vs (vec (dbt/DbNull) (dbt/DbInt 7) (dbt/DbText "hi") (dbt/DbBool t))))
+    (and (ok-with (rg/hlc-succ (rg/make-hlc 1000 5)) (lambda (h) (clock-is h 1000 6)))
+         (ok-with (rg/hlc-succ (rg/make-hlc 1000 65535)) (lambda (h) (clock-is h 1001 0)))
+         (reg= (rg/hlc-succ h-last) 3)
+         (reg= (rg/hlc-succ bad) 2)
+         (fx= (ok-i64 (rg/hlc-pack (rg/make-hlc 1000 6))) 65536006)
+         (fx= (rg/cell-cols-est-bytes (list 2 3) cols 1 32) 90)
+         (fx= (rg/cell-cols-est-bytes nil cols 1 32) 32)
+         (fx= (rg/cell-cols-est-bytes (list 2 3) erased-cols 7 32) 88)
+         (fx= (rg/cell-cols-est-bytes (list 2 3) erased-cols 0 32) 74)
+         (fx= (rg/vec-vals-est-bytes vs 0 (vec-len vs) 32) 51)
+         (fx= (rg/vec-vals-est-bytes vs 0 0 32) 32))))
+
+;; True iff a register is an erased value.
+(def- erased-p ((r rg/CellReg)) -> bool
+  (match (rg/cellreg-val r) ((rg/CellValErased) t) (_ nil)))
+
+;; True iff a register is a value register holding v.
+(def- val-is-p ((r rg/CellReg) (v dbt/DbVal)) -> bool
+  (match (rg/cellreg-val r) ((rg/CellValVal x) (equal x v)) (_ nil)))
+
+;; Group 4: building columns skips the key and honours erase, and extracting drops the key in
+;; order. Each erased or shifted case sits beside the same build or extract without the shift.
+(def- g-registers-build-extract () -> bool
+  (let* ((v (rg/make-regver 100 1))
+         (cids (vec 1 2 3))
+         (vals (vec (dbt/DbInt 10) (dbt/DbText "x") (dbt/DbReal 2.0)))
+         (kept (rg/build-cell-cols cids vals 0 0 3 v nil (map)))
+         (erased (rg/build-cell-cols cids vals 0 0 3 v t (map)))
+         (mid (rg/build-cell-cols cids vals 1 0 3 v nil (map))))
+    (and (fx= (map-len kept) 2)
+         (not (has kept 1))
+         (val-is-p (get kept 2) (dbt/DbText "x"))
+         (val-is-p (get kept 3) (dbt/DbReal 2.0))
+         (fx= (map-len erased) 2)
+         (erased-p (get erased 2))
+         (erased-p (get erased 3))
+         (fx= (map-len mid) 2)
+         (val-is-p (get mid 1) (dbt/DbInt 10))
+         (val-is-p (get mid 3) (dbt/DbReal 2.0))
+         (let* ((out1 (rg/extract-nonkey-vals vals 1 0 3 0 (vec-make 2 (dbt/DbNull))))
+                (out0 (rg/extract-nonkey-vals vals 0 0 3 0 (vec-make 2 (dbt/DbNull)))))
+           (and (equal (vec-ref out1 0) (dbt/DbInt 10))
+                (equal (vec-ref out1 1) (dbt/DbReal 2.0))
+                (equal (vec-ref out0 0) (dbt/DbText "x"))
+                (equal (vec-ref out0 1) (dbt/DbReal 2.0)))))))
+
+;; Group 5: outbox lookups without inventing registers, exact max defaults and preserved
+;; operation values. Missing and present share the same key "k" on states differing by one write.
+(def- g-outbox-lookups () -> bool
+  (let* ((fresh (mo-ok (mo/mo-init "d" 1 "ADML0001")))
+         (pushed (car (mo-ok (mo/mo-enqueue-op fresh "x" "k" "g" 42 "p"))))
+         (lwwed (mo-ok (mo/mo-put-lww fresh "k" "v" 100)))
+         (bumped (car (mo-ok (mo/mo-bump-max fresh "k" 7))))
+         (ops (mo/mo-pending-ops pushed))
+         (op0 (car ops)))
+    (and (match (mo/mo-get-lww fresh "k") ((res/None) t) (_ nil))
+         (match (mo/mo-get-lww lwwed "k") ((res/Some e) (equal (mo/lwwentry-val e) "v")) (_ nil))
+         (fx= (mo/mo-get-max fresh "k" 42) 42)
+         (fx= (mo/mo-get-max bumped "k" 42) 7)
+         (fx= (mo/queuedop-value op0) 42)
+         (equal (mo/queuedop-op-id op0) "x")
+         (equal (mo/queuedop-kind op0) "k")
+         (equal (mo/queuedop-target op0) "g")
+         (equal (mo/queuedop-payload op0) "p"))))
+
+;; True iff the parsed status JSON of st has exactly these fields.
+(def- status-is ((st mo/MobileOutbox) (pending i64) (acked i64) (server i64) (quar bool)) -> bool
+  (let* ((pr (json/parse-unique (mo/mo-status-json st)))
+         (obj (cdr pr)))
+    (and (car pr)
+         (mapp obj)
+         (equal (json/get-str obj "device_id" "") "d")
+         (fx= (json/get-int obj "pending_ops" -1) pending)
+         (fx= (json/get-int obj "acked_ops" -1) acked)
+         (fx= (json/get-int obj "server_seq" -1) server)
+         (equal (json/get-bool obj "quarantined" nil) quar)
+         (fx= (json/get-int obj "hlc_merges" -1) (mo/mobileoutbox-hlc-merges st))
+         (not (fx= (json/get-int obj "next_lsn" -1) (json/get-int obj "wal_bytes" -1))))))
+
+;; Group 6: parse status JSON before acknowledgements and after one acknowledgement and
+;; quarantine. Unequal queue counts distinguish pending_ops from acked_ops.
+(def- g-outbox-status-fields () -> bool
+  (let* ((fresh (mo-ok (mo/mo-init "d" 1 "ADML0001")))
+         (two (car (mo-ok (mo/mo-enqueue-op (car (mo-ok (mo/mo-enqueue-op fresh "x" "k" "g" 42 "p"))) "y" "k" "g" 7 "q"))))
+         (acked (mo-ok (mo/mo-apply-push-ack two (list "x") nil 9)))
+         (far-ver (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 9999999 0))) 2))
+         (quar (car (mo-ok (mo/mo-merge-remote-lww acked "rk" far-ver "far" 101 10)))))
+    (and (status-is fresh 0 0 0 nil)
+         (status-is two 2 0 0 nil)
+         (status-is quar 1 1 9 t)
+         (fx= (mo/mo-pending-count quar) 1)
+         (fx= (mo/mo-acked-count quar) 1)
+         (fx= (mo/mobileoutbox-server-seq quar) 9)
+         (mo/mobileoutbox-quarantined quar))))
+
+;; Group 7: recover leaf helpers for active log, kind lookup and list append. Each absent
+;; case differs from its present twin by exactly one argument.
+(def- g-damage-helpers () -> bool
+  (let* ((e1 (sg/make-logentry 1 "log-1.adml" "SALT0001" 1 0))
+         (e2 (sg/make-logentry 2 "log-2.adml" "SALT0002" 6 0))
+         (e3 (sg/make-logentry 3 "log-3.adml" "SALT0003" 11 0))
+         (logs (list e1 e2 e3))
+         (gs (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 128 1 0 0 0))
+         (rows (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-2-0.adms" 256 2 5 0 0))
+         (search (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-0.adms" 512 4 3 1 1))
+         (segs (list gs rows search)))
+    (and (equal (rc/active-log logs 3) e3)
+         (null (rc/active-log logs 2))
+         (null (rc/active-log logs 4))
+         (null (rc/active-log nil 3))
+         (equal (rc/find-seg-by-kind segs (sg/SEG-KIND-GENESIS)) gs)
+         (equal (rc/find-seg-by-kind segs (sg/SEG-KIND-ROWS)) rows)
+         (equal (rc/find-seg-by-kind segs (sg/SEG-KIND-SEARCH)) search)
+         (null (rc/find-seg-by-kind segs (sg/SEG-KIND-VECTOR)))
+         (equal (rc/append-str-lists (list "a" "b") (list "c")) (list "a" "b" "c"))
+         (equal (rc/append-str-lists nil (list "x")) (list "x"))
+         (equal (rc/append-str-lists (list "a") nil) (list "a")))))
+
+;; Return 0 when all groups pass, else the 1-based index of the first failing group.
+(def main () -> i64
+  (run-groups (list g-live-order-bounds g-live-error-text g-registers-clock-est
+                    g-registers-build-extract g-outbox-lookups g-outbox-status-fields
+                    g-damage-helpers) 1))
