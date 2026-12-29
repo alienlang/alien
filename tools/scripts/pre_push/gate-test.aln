@@ -1,9 +1,18 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
 ;;; directory density, pure-move, OS D2, doc-link, Tier 1 list, docs/ layout, Markdown byte and commit message checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; The cases are divided into groups that need nothing from each other. The groups and the self-tests of the helpers run side
+;;; by side under the guard of gate_pool.aln, each for at most 300 s. Every group works in a directory of its own with a
+;;; copy of one prepared repository, HOME, TMPDIR and script cache. The report always has the same order.
 ;;; Usage: tools/scripts/pre_push/gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB
+;;;   Relative paths start at the repository root. A program without a slash is looked up in PATH. With `-` for ALIEN_FMT
+;;;   only the helper self-tests run. A helper that skipped a part of its checks passes as [PASS-WITH-SKIPS] and names that part.
+;;; Exit code: 0 when all passed, also with skips. 1 when a check failed or did not run. 2 for wrong arguments, among them a tool
+;;;   or path that does not exist, and for a start outside the repository root. 128 plus the signal when the guard was killed,
+;;;   so 137 when a job sent it SIGKILL.
 (import sh :as sh)
 (import str :as s)
+(import gate_pool :as gp)
 
 ;; Setup shell: `bad FILE N` writes an unformatted .aln file, `mk DIR N` writes N text files, `ci MSG...` commits.
 (def- shell-lib () -> str
@@ -20,25 +29,33 @@
        "printf '{\"design_normative_body_sha256\":\"%s\",\"file_count\":%s,\"files\":{%s\"a/pinned.txt\":\"%s\",\"%s\":\"%s\",\"%s\":\"%s\",\"%s\":\"%s\",\"lib/d2_pinned.aln\":\"%s\",\"%s#normalized\":\"%s\"},\"schema\":\"aosej2-d2-ratification-manifest-v1\",\"transitive_module_count\":1}\\n' "
        "\"$d\" $c \"$e\" \"$(h a/pinned.txt)\" \"$W\" \"$(h $W)\" \"$K\" \"$(h $K)\" \"$F\" \"$(h $F)\" \"$(h lib/d2_pinned.aln)\" \"$R\" \"$n\" > $M; }; pin() { sed -i -E s/[0-9a-f]{64}/$(h $M)/ $R; }; pair() { regen; pin; }; "))
 
+;; Environment that keeps the files of a job in its directory `dir`.
+(def- own-files ((dir str)) -> (list any)
+  (list (cons "TMPDIR" (cat dir "/tmp")) (cons "ALIEN_SCRIPT_CACHE" (cat dir "/cache")) (cons "ALIEN_DERIVED_CACHE" (cat dir "/derived"))
+        (cons "ALIEN_MACRO_CACHE" nil) (cons "ALIEN_MOD_CACHE" nil) (cons "XDG_CACHE_HOME" nil)))
+
 ;; Environment of every child: no user configuration, nothing inherited from a calling hook or gate, and the given toolchain.
-(def- child-env ((run str) (fmt str)) -> (list any)
-  (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil)
+;; ALIEN_SCRIPT_PATH is what alien-run would set for the compiled gate.
+(def- child-env ((run str) (fmt str) (script str) (dir str)) -> (list any)
+  (append (own-files dir) (list (cons "HOME" (cat dir "/home")) (cons "XDG_CONFIG_HOME" nil) (cons "ALIEN_SCRIPT_PATH" script) (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_DIR" nil) (cons "GIT_INDEX_FILE" nil) (cons "GIT_WORK_TREE" nil)
         (cons "GIT_COMMON_DIR" nil) (cons "GIT_PREFIX" nil) (cons "GIT_OBJECT_DIRECTORY" nil) (cons "GIT_ALTERNATE_OBJECT_DIRECTORIES" nil)
         (cons "GIT_NO_REPLACE_OBJECTS" nil) (cons "GIT_GRAFT_FILE" nil) (cons "GIT_CONFIG_COUNT" nil) (cons "GIT_CONFIG_PARAMETERS" nil)
         (cons "GIT_AUTHOR_NAME" nil) (cons "GIT_AUTHOR_EMAIL" nil) (cons "GIT_AUTHOR_DATE" nil)
         (cons "GIT_COMMITTER_NAME" nil) (cons "GIT_COMMITTER_EMAIL" nil) (cons "GIT_COMMITTER_DATE" nil)
         (cons "ALIEN_ALLOWED_AUTHOR_EMAILS" nil) (cons "ALIEN_BLOCKED_EMAIL_DOMAINS" nil) (cons "ALIEN_EXTRA_IP_TOKENS" nil)
-        (cons "ALIEN_DIR_DENSITY_PR" "1") (cons "ALIEN_DIR_DENSITY_REVERT" nil) (cons "ALIEN_TRUSTED_RUN" run) (cons "ALIEN_TRUSTED_FMT" fmt)))
+        (cons "ALIEN_DIR_DENSITY_PR" "1") (cons "ALIEN_DIR_DENSITY_REVERT" nil) (cons "ALIEN_TRUSTED_RUN" run) (cons "ALIEN_TRUSTED_FMT" fmt))))
 
-;; Command of a case. Normally the gate with its arguments. `("hook" BASE)` feeds the real pre-push hook one update of main,
+;; Command of a case. Normally the compiled gate `prog` with its arguments. `("launch" ARG...)`, `cache`, `same` and `env` start
+;; it with alien-run instead (`gate`), and so does the hook. `("hook" BASE)` feeds the real pre-push hook one update of main,
 ;; `("hook" BASE REV)` one that pushes REV while another commit is checked out,
 ;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, `("same" ARG...)` compares the
 ;; output of a run that restarts itself with one that need not, and `("env" VAR=VALUE ARG...)` sets one variable.
 ;; `("quiet" ARG...)` exits with 97 when the gate warns about the Tier 1 list of the trusted ref.
 ;; `("plain" ARG...)` prints the id of the parent commit as PARENT-ID. It exits with 99 when the output holds any byte but
 ;; line feeds and printable ASCII, and with 98 when a line about a co-author has more than 120 characters.
-(def- case-argv ((td str) (gate (list str)) (args (list str))) -> (list str)
+(def- case-argv ((td str) (prog str) (gate (list str)) (args (list str))) -> (list str)
   (cond
+    ((equal (car args) "launch") (append gate (cdr args)))
     ((equal (car args) "hook")
      (list "/bin/sh" "-c" (cat "printf 'refs/heads/work %s refs/heads/main %s\\n' \"$(git rev-parse " (if (null (cddr args)) "HEAD" (nth 2 args)) ")\" \"$(git rev-parse " (cadr args) ")\" | sh '" td "/.git/oldhook/pre-push' origin x")))
     ((equal (car args) "cache") (cons "/usr/bin/env" (cons (cat "ALIEN_SCRIPT_CACHE=" td "/.git/release=trial") (append gate (cdr args)))))
@@ -46,14 +63,14 @@
      (append (list "/bin/sh" "-c" "a=$(\"$@\" 2>&1; echo x); b=$(GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \"$@\" 2>&1; echo x); [ \"$a\" = \"$b\" ] && echo \"same: $a\"" "sh")
              (append gate (cdr args))))
     ((equal (car args) "quiet")
-     (append (list "/bin/sh" "-c" "r=0; o=$(\"$@\" 2>&1) || r=$?; echo \"$o\"; case $o in *'[WARN] trusted'*) r=97;; esac; exit $r" "sh") (append gate (cdr args))))
+     (append (list "/bin/sh" "-c" "r=0; o=$(\"$@\" 2>&1) || r=$?; echo \"$o\"; case $o in *'[WARN] trusted'*) r=97;; esac; exit $r" "sh") (cons prog (cdr args))))
     ((equal (car args) "env") (cons "/usr/bin/env" (cons (cadr args) (append gate (cddr args)))))
     ((equal (car args) "plain")
      (append (list "/bin/sh" "-c" (cat "f=.git/plain; r=0; \"$@\" > $f 2>&1 || r=$?; sed \"s/$(git rev-parse HEAD^)/PARENT-ID/\" $f; "
                                        "[ -z \"$(LC_ALL=C tr -d '\\n -~' < $f | od -An -tx1)\" ] || { echo unprintable output; r=99; }; "
                                        "! LC_ALL=C grep Co-authored-by $f | LC_ALL=C grep -Eq '.{121}' || { echo long line; r=98; }; exit $r") "sh")
-             (append gate (cdr args))))
-    (t (append gate args))))
+             (cons prog (cdr args))))
+    (t (cons prog args))))
 
 ;; ASCII-lowercased copy of txt.
 (def- lower-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -61,16 +78,20 @@
     (let ((b (at txt i))) (lower-loop txt (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
 (def- lower ((txt str)) -> str (lower-loop txt 0 (len txt) (strbuf-new (len txt))))
 
-;; One case: #(label setup-script gate-arguments exit-code phrase), or with a sixth field, a string that neither stdout nor
-;; stderr may hold in any case.
-(def- run-cases ((env (list any)) (td str) (gate (list str)) (cs (list any)) (fails i64)) -> i64 (!io !exec)
+;; Print the lines of a case for `gp/judge`.
+(def- print-text ((ls (list str))) -> bool !io (or (null ls) (progn (print (cat "| " (car ls))) (print-text (cdr ls)))))
+
+;; Run the cases in the repository `td` and return the number of failures. One case: #(label setup-script gate-arguments
+;; exit-code phrase), or with a sixth field, a string that neither stdout nor stderr may hold in any case.
+(def- run-cases ((env (list any)) (td str) (prog str) (gate (list str)) (cs (list any)) (fails i64)) -> i64 (!io !exec)
   (if (null cs)
     fails
     (let* ((c (car cs)) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (at c 1))) ""))
-           (r (if (fx= (at e 0) 0) (sh/exec-in-dir td env (case-argv td gate (at c 2)) "") (vec 99 "setup failed: " (at e 2)))) (out (cat (at r 1) (at r 2)))
+           (r (if (fx= (at e 0) 0) (sh/exec-in-dir td env (case-argv td prog gate (at c 2)) "") (vec 99 "setup failed: " (at e 2)))) (out (cat (at r 1) (at r 2)))
            (ok (and (fx= (at r 0) (at c 3)) (s/contains out (at c 4)) (or (fx< (len c) 6) (not (s/contains (lower out) (lower (at c 5))))))))
-      (print (if ok (cat "  [PASS] gate: " (at c 0)) (cat "  [FAIL] gate: " (at c 0) ": exit " (str (at r 0)) ", " out)))
-      (run-cases env td gate (cdr cs) (if ok fails (fx+ fails 1))))))
+      (print (cat (if ok "ok " "no ") (at c 0)))
+      (if ok nil (print-text (cons (cat "exit " (str (at r 0)) ", expected " (str (at c 3)) " and: " (at c 4)) (s/split-lines out))))
+      (run-cases env td prog gate (cdr cs) (if ok fails (fx+ fails 1))))))
 
 ;; An older installed hook: the real pre-push script beside a bundled gate from before this check, which accepts anything.
 (def- old-hook ((root str) (bin str)) -> str
@@ -947,19 +968,223 @@
       (vec "the subject Reviewed-By: explain passes above a full trailer block" (cat co "co \"Reviewed-By: explain\n\nReviewed-By: and Co-authored-by: lines belong in one block,\nor Git drops the upper ones.\n\n" bot "\nReviewed-By: muse (0C/0H/0M)\n\"") (topic "m0") 0 "0 violations")
       (vec "prose between a trailer paragraph and the footer ends the block" (say (cat "Reviewed-By: muse (0C/0H/0M)\n\nMore text.\n\n" bot)) (topic "m0") 0 "0 violations"))))
 
-;; Commit-message gate cases across IP guards, bot identity, and single trailer block.
-(def- message-cases () -> (list any) (append (message-cases-ip) (message-cases-trailers)))
+;; The full way of the gate: alien-run compiles or finds the script and starts it, and the script starts itself again without
+;; replace refs. Each step must hand on the exact exit code. Without the restart the first two cases would swap their results.
+(def- launch-cases () -> (list any)
+  (let ((swap (lambda ((real str) (shown str)) -> str
+                (cat "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci \"a\" \"" real "\"; g replace HEAD \"$(printf 'a\n\n%s\n' \"" shown "\" | g commit-tree 'HEAD^{tree}' -p m0)\""))))
+    (list
+      (vec "alien-run and the restart hand on exit code 0" (swap "$three" "Tested: no") (cons "launch" (to-main "m0")) 0 "0 violations")
+      (vec "and exit code 1" (swap "Tested: no" "$three") (cons "launch" (to-main "m0")) 1 "missing git Reviewed-By")
+      (vec "and exit code 2" "true" (list "launch" "--bogus") 2 "unknown or incomplete argument: --bogus"))))
 
-;; Command line entry point.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
-  (let ((a (cdr (sys-argv))) (td (sh/mktemp-dir "gate-test-")) (root (sh/cwd)))
-    (if (or (not (fx= (len a) 4)) (not (stringp td)) (not (stringp root)))
-      (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
-      (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
-             (fallbacks (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (tradeoff-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append fallbacks (append (pr-cases) (append (leaf-cases root) (append (docs-cases) (append (message-cases) (coauthor-cases))))))))))))))))
-             (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
-                      (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
-             (_rm (sh/rm-rf td)))
-        (print (if (fx= fails 0) (cat "[PASS] pre-push gate-test: " (str (len cases)) " cases") (cat "[FAIL] pre-push gate-test: " (str fails) " failed")))
-        (if (fx= fails 0) 0 1)))))
+;; ---- Groups ----
+
+;; One group: #(name number-of-cases cases). The number is written down, so that a case cannot disappear unnoticed. Cases of a
+;; group may use what earlier ones left behind. The slowest groups come first, which keeps the end of the run short.
+(def- groups ((root str)) -> (list any) !fs-ro
+  (list
+    (vec "co-authors" 116 (coauthor-cases))
+    (vec "doc-links" 73 (append (doc-link-cases root) (doc-link-edge-cases root)))
+    (vec "tier1-list" 87 (leaf-cases root))
+    (vec "messages" 76 (message-cases-ip))
+    (vec "pull-requests" 54 (pr-cases))
+    (vec "trailers" 56 (message-cases-trailers))
+    (vec "fallbacks" 38 (append (fallback-cases) (append (fallback-lower-tier-cases) (fallback-perf-cases root))))
+    (vec "moves" 26 (move-cases))
+    (vec "os-d2" 31 (d2-cases))
+    (vec "large-moves" 4 (large-cases))
+    (vec "reverts" 15 (revert-cases))
+    (vec "density" 15 (density-cases))
+    (vec "settings" 10 (settings-cases))
+    (vec "docs" 12 (docs-cases))
+    (vec "tradeoff" 4 (tradeoff-cases))
+    (vec "launcher" 3 (launch-cases))))
+(def- group-count () -> i64 16)
+
+;; One helper check: #(name script arguments phrase). It must exit with 0 and print the phrase.
+(def- helpers () -> (list any)
+  (list
+    (vec "check-os-d2" "check-os-d2.aln" (list "--self-test") "[PASS] check-os-d2 self-test: ")
+    (vec "check-dir-density" "check-dir-density.aln" (list "--self-test") "[PASS] check-dir-density self-test: ")
+    (vec "gate-pool" "gate-pool-test.aln" nil "[PASS] gate-pool self-test: ")
+    (vec "pure-moves" "pure-moves.aln" (list "--self-test") "[PASS] pure-moves self-test")
+    (vec "check-doc-links" "check-doc-links.aln" (list "--self-test") "[PASS] check-doc-links self-test")
+    (vec "live-d2-manifest" "check-os-d2.aln" (list "--verify-tree" "HEAD") "pinned row(s), the normative design body and the outer pin all agree")))
+(def- helper-count () -> i64 6)
+
+;; Seconds that a group or helper may take.
+(def- limit () -> i64 300)
+
+(def- names-of ((xs (list any))) -> (list str) (if (null xs) nil (cons (at (car xs) 0) (names-of (cdr xs)))))
+(def- group-named ((name str) (gs (list any))) -> any (cond ((null gs) nil) ((equal (at (car gs) 0) name) (car gs)) (t (group-named name (cdr gs)))))
+
+;; What is wrong with the table itself, or nil.
+(def- table-errors ((gs (list any)) (acc (list str))) -> (list str)
+  (if (null gs) (reverse acc)
+    (let* ((g (car gs)) (n (len (at g 2))))
+      (table-errors (cdr gs) (if (fx= n (at g 1)) acc (cons (cat "group " (at g 0) ": has " (str n) " cases, expected " (str (at g 1))) acc))))))
+(def- count-errors ((what str) (xs (list any)) (want i64)) -> (list str)
+  (if (fx= (len xs) want) nil (list (cat "there are " (str (len xs)) " " what ", expected " (str want)))))
+
+;; ---- Jobs ----
+
+;; Directory of a job below the scratch directory, with its empty HOME and TMPDIR.
+(def- job-dir ((pool any) (name str)) -> str !fs
+  (let ((d (cat (gp/pool-scratch pool) "/" name))) (progn (sh/mkdir-p (cat d "/home")) (sh/mkdir-p (cat d "/tmp")) d)))
+
+;; This program again, for one part of the work: `--KIND NAME DIR` and the four arguments.
+(def- part ((kind str) (name str) (dir str) (a (list str))) -> (list str) !io (append (list (car (sys-argv)) kind name dir) a))
+
+(def- group-jobs ((pool any) (a (list str)) (names (list str))) -> (list any) (!io !fs)
+  (if (null names) nil
+    (let ((d (job-dir pool (car names)))) (cons (gp/make-job (car names) (part "--group" (car names) d a) nil (limit)) (group-jobs pool a (cdr names))))))
+
+;; Helpers run in this checkout with the settings of the user, as from a hook, but with temporary files and a cache of their own.
+(def- helper-jobs ((pool any) (a (list str)) (hs (list any))) -> (list any) !fs
+  (if (null hs) nil
+    (let* ((h (car hs)) (d (job-dir pool (at h 0))))
+      (cons (gp/make-job (at h 0) (append (list (car a) "--lib-dir" "lib" "--lib-dir" "tools/scripts" (cat "tools/scripts/pre_push/" (at h 1))) (at h 2)) (own-files d) (limit))
+        (helper-jobs pool a (cdr hs))))))
+
+;; Work of the job `repository`: the repository that every group copies.
+(def- make-repository ((dir str) (a (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((root (or (sh/cwd) ".")) (td (cat dir "/repo")) (_m (sh/mkdir-p td))
+         (e (sh/exec-in-dir td (child-env (car a) (nth 1 a) (nth 2 a) dir) (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) "")))
+    (if (fx= (at e 0) 0) 0 (progn (print-text (s/split-lines (cat (at e 1) (at e 2)))) 1))))
+
+;; Scripts that the gate runs from the trusted ref. Compiling them beforehand only saves time, so a failure is left to the cases.
+(def- trusted-scripts () -> (list str)
+  (list "pre_push/check-dir-density.aln" "pre_push/pure-moves.aln" "pre_push/check-doc-links.aln" "pre_push/check-os-d2.aln" "sync-doc-links.aln" "loc_hygiene.aln"))
+(def- compile-to ((dir str) (a (list str)) (script str)) -> (vec any) !exec
+  (sh/exec-cmd (list (car a) "--lib-dir" (nth 3 a) "--lib-dir" "tools/scripts" "--cache-dir" (cat dir "/cache") "--build-only" script) ""))
+(def- compile-all ((dir str) (a (list str)) (scripts (list str))) -> i64 !exec
+  (if (null scripts) 0 (progn (compile-to dir a (cat "tools/scripts/" (car scripts))) (compile-all dir a (cdr scripts)))))
+
+;; Work of the job `programs`: the compiled gate, and a script cache that every group copies.
+(def- make-programs ((dir str) (a (list str))) -> i64 (!io !exec)
+  (let ((r (compile-to dir a (nth 2 a))))
+    (if (and (fx= (at r 0) 0) (sh/cp-file (s/rstrip-nl (at r 1)) (cat dir "/gate")))
+      (compile-all dir a (trusted-scripts))
+      (progn (print-text (cons "cannot compile the gate" (s/split-lines (cat (at r 1) (at r 2))))) 1))))
+
+;; Work of one group: copy what was prepared and run the cases.
+(def- run-group ((name str) (dir str) (a (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((g (group-named name (groups (or (sh/cwd) ".")))) (from (cat (sh/dirname dir) "/base")) (td (cat dir "/repo"))
+         (r (sh/exec-cmd (list "cp" "-R" "-p" (cat from "/repo") (cat from "/cache") (cat from "/gate") dir) "")))
+    (cond
+      ((null g) (print (cat "| no such group: " name)) 1)
+      ((not (fx= (at r 0) 0)) (print-text (s/split-lines (at r 2))) 1)
+      (t (if (fx= 0 (run-cases (child-env (car a) (nth 1 a) (nth 2 a) dir) td (cat dir "/gate") (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) (at g 2) 0)) 0 1)))))
+
+;; ---- Report ----
+
+(def- print-all ((tag str) (ls (list str))) -> bool !io (or (null ls) (progn (print (cat tag (car ls))) (print-all tag (cdr ls)))))
+
+;; Print the lines of a group as results of the gate.
+(def- print-cases ((ls (list str))) -> bool !io
+  (or (null ls)
+      (let* ((x (car ls)) (rest (if (fx< (len x) 3) x (sub x 3 (len x)))))
+        (print (cond ((s/starts-with x "ok ") (cat "  [PASS] gate: " rest)) ((s/starts-with x "no ") (cat "  [FAIL] gate: " rest)) ((s/starts-with x "| ") (cat "      " (sub x 2 (len x)))) (t (cat "      " x))))
+        (print-cases (cdr ls)))))
+
+;; Print what one job of the kind `what` came to, with the lines `skips` about what it left out, and return acc with its problems
+;; in front. The output of a job is printed line by line behind spaces, so none of it can look like a verdict.
+(def- verdict ((what str) (name str) (e any) (errs (list str)) (skips (list str)) (note str) (acc (list str))) -> (list str) !io
+  (progn
+    (print (cat (cond ((pairp errs) "[FAIL] ") ((pairp skips) "[PASS-WITH-SKIPS] ") (t "[PASS] ")) what " " name note " (" (str (gp/end-ms e)) " ms)"))
+    (print-all "  " skips)
+    (print-all "  [FAIL] " errs)
+    (append (reverse (tag-all (cat what " " name ": ") errs)) acc)))
+(def- tag-all ((tag str) (ls (list str))) -> (list str) (if (null ls) nil (cons (cat tag (car ls)) (tag-all tag (cdr ls)))))
+(def- no-end () -> any (gp/make-end 1 "has no result" nil 0))
+
+(def- report-groups ((gs (list any)) (done (map str any)) (acc (list str))) -> (list str) !io
+  (if (null gs) acc
+    (let* ((g (car gs)) (e (get-or done (at g 0) (no-end))) (_c (print-cases (gp/end-lines e))))
+      (report-groups (cdr gs) done (verdict "group" (at g 0) e (gp/judge (names-of (at g 2)) e) nil (cat ": " (str (at g 1)) " cases") acc)))))
+
+;; Lines of a helper that say what it skipped, from [SKIP] on.
+(def- skips-of ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc) (let ((x (s/trim (car ls)))) (skips-of (cdr ls) (if (s/starts-with x "[SKIP]") (cons x acc) acc)))))
+(def- count-skipping ((hs (list any)) (done (map str any)) (n i64)) -> i64
+  (if (null hs) n (count-skipping (cdr hs) done (if (null (skips-of (gp/end-lines (get-or done (at (car hs) 0) (no-end))) nil)) n (fx+ n 1)))))
+
+(def- report-helpers ((hs (list any)) (done (map str any)) (acc (list str))) -> (list str) !io
+  (if (null hs) acc
+    (let* ((h (car hs)) (e (get-or done (at h 0) (no-end)))
+           (errs (append (gp/judge nil (gp/make-end (gp/end-rc e) (gp/end-why e) nil 0)) (if (s/contains (string-join (gp/end-lines e) "\n") (at h 3)) nil (list (cat "did not print `" (at h 3) "`"))))))
+      (if (null errs) nil (print-all "      " (gp/end-lines e)))
+      (report-helpers (cdr hs) done (verdict "helper" (at h 0) e errs (if (null errs) (skips-of (gp/end-lines e) nil) nil) "" acc)))))
+
+;; Report a job that prepares something, only when it failed.
+(def- report-prepared ((names (list str)) (done (map str any)) (acc (list str))) -> (list str) !io
+  (if (null names) acc
+    (let* ((e (get-or done (car names) (no-end))) (errs (gp/judge nil e)))
+      (report-prepared (cdr names) done (if (null errs) acc (progn (print-cases (gp/end-lines e)) (verdict "job" (car names) e errs nil "" acc)))))))
+
+;; Last lines for one kind of check: `word` with the exact numbers, or FAIL with every problem once more, in order.
+(def- summary ((what str) (word str) (passed str) (errs (list str))) -> i64 !io
+  (if (null errs)
+    (progn (print (cat word " pre-push " what ": " passed)) 0)
+    (progn (print (cat "[FAIL] pre-push " what ": " (str (len errs)) " problem(s)")) (print-all "  " errs) 1)))
+
+;; ---- Guard ----
+
+(def- count-cases ((gs (list any)) (n i64)) -> i64 (if (null gs) n (count-cases (cdr gs) (fx+ n (len (at (car gs) 2))))))
+
+;; Run the helpers alone.
+(def- run-helpers ((pool any) (a (list str))) -> (? i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((done (gp/run-jobs pool (helper-jobs pool a (helpers)))))
+    (if (null done) nil (helper-summary (report-helpers (helpers) done nil) (count-skipping (helpers) done 0)))))
+(def- helper-summary ((errs (list str)) (skipping i64)) -> i64 !io
+  (summary "helper checks" (if (fx= skipping 0) "[PASS]" "[PASS-WITH-SKIPS]")
+    (cat (str (fx- (helper-count) skipping)) " of " (str (helper-count)) (if (fx= skipping 0) "" (cat " in full, " (str skipping) " with skips"))) (append (count-errors "helper checks" (helpers) (helper-count)) (reverse errs))))
+
+;; Prepare the repository and the programs, run all groups and helpers, and report them.
+(def- run-everything ((pool any) (a (list str))) -> (? i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((gs (groups (or (sh/cwd) "."))) (base (job-dir pool "base")) (prep (list "repository" "programs"))
+         (own (cons (cons "HOME" (cat base "/home")) (cons (cons "XDG_RUNTIME_DIR" nil) (own-files base))))
+         (ready (gp/run-jobs pool (list (gp/make-job "repository" (part "--repository" "-" base a) nil (limit)) (gp/make-job "programs" (part "--programs" "-" base a) own (limit)))))
+         (bad (if (null ready) nil (report-prepared prep ready nil)))
+         (done (if (null ready) nil (gp/run-jobs pool (append (helper-jobs pool a (helpers)) (if (null bad) (group-jobs pool a (names-of gs)) nil))))))
+    (if (null done) nil
+      (let* ((e1 (append (count-errors "groups" gs (group-count)) (append (table-errors gs nil) (reverse (if (null bad) (report-groups gs done nil) bad)))))
+             (h (helper-summary (report-helpers (helpers) done nil) (count-skipping (helpers) done 0)))
+             (g (summary "gate-test" "[PASS]" (cat (str (count-cases gs 0)) " cases in " (str (len gs)) " groups") e1)))
+        (if (fx= (fx+ h g) 0) 0 1)))))
+
+;; Jobs at once: one for each processor, at most four. More would only slow down whatever else runs beside this test.
+(def- width () -> i64 (!fs-ro !exec) (let ((n (sh/nproc))) (if (fx> n 4) 4 n)))
+
+;; ---- Command line ----
+
+;; Path below the repository root for a relative one. A program without a slash is looked up in PATH.
+(def- from-root ((p str)) -> str !fs-ro (if (s/starts-with p "/") p (cat (or (sh/cwd) ".") "/" p)))
+(def- program ((p str)) -> str (!fs-ro !exec) (if (s/contains p "/") (from-root p) (or (sh/which p) "")))
+(def- usage ((why str)) -> i64 !io
+  (progn (print-err (cat "gate-test.aln: " why "\nUsage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB, from the repository root")) 2))
+
+;; Check the four arguments and run them under a guard.
+(def- start ((a (list str))) -> i64 (!io !fs-ro !exec !try)
+  (let* ((helpers-only (equal (nth 1 a) "-")) (run (program (car a))) (fmt (if helpers-only "-" (program (nth 1 a)))) (gate (from-root (nth 2 a))) (lib (from-root (nth 3 a))))
+    (cond
+      ((not (sh/file-p "tools/scripts/pre_push/gate-test.aln")) (usage "not the repository root"))
+      ((not (sh/exec-p run)) (usage (cat "cannot execute " (car a))))
+      ((not (or helpers-only (sh/exec-p fmt))) (usage (cat "cannot execute " (nth 1 a))))
+      ((not (sh/file-p gate)) (usage (cat "no such file: " (nth 2 a))))
+      ((not (sh/dir-p lib)) (usage (cat "no such directory: " (nth 3 a))))
+      (t (gp/call "gate-test-" (list run fmt (or (sh/realpath gate) gate) lib))))))
+
+;; Command line entry point. The kinds with two dashes are the other processes of a run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((a (cdr (sys-argv))) (kind (if (null a) "" (car a))) (rest (if (fx= (len a) 7) (cdr (cddr a)) nil)))
+    (cond
+      ((fx= (len a) 4) (start a))
+      ((null rest) (usage "expected four arguments"))
+      ((equal kind "--guard")
+       (gp/guarded (nth 1 a) (nth 2 a) (width) (lambda ((pool any)) -> (? i64) (if (equal (nth 1 rest) "-") (run-helpers pool rest) (run-everything pool rest)))))
+      ((equal kind "--repository") (make-repository (nth 2 a) rest))
+      ((equal kind "--programs") (make-programs (nth 2 a) rest))
+      ((equal kind "--group") (run-group (nth 1 a) (nth 2 a) rest))
+      (t (usage (cat "unknown argument: " kind))))))
