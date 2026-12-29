@@ -5658,6 +5658,7 @@ check-ci-coverage: build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/changes_job_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/nightly_start_test.aln
 
 # Fast zero-Lean parallel extraction-drift gate covering 100% of mechanically extracted Lean files and scripts.
 # Respects JOBS / VERIFY_JOBS and LEAN_EXTRACT_ARGS (e.g., --files, --changed-from, --verify-affected-lean).

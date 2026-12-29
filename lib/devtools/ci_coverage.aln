@@ -1,15 +1,16 @@
-;;; lib/devtools/ci_coverage.aln -- Pure hook-side policy for the fail-closed CI coverage gate.
+;;; lib/devtools/ci_coverage.aln -- Hook-side policy for the fail-closed CI coverage gate.
 ;;; The audit engine lives in tools/ci/ci_coverage.aln. check_pre_push.aln must load from archives that carry only
-;;; lib/ plus itself, so it imports just this scope and output policy and runs the engine from the trusted ref.
+;;; lib/ plus itself, so it imports only this module and runs the engine from the trusted ref.
 
 (module devtools.ci_coverage
+  (import sh :as sh)
   (import str :as s)
-  (export any-trigger-p push-deletion-errs gate-errs run-self-test)
+  (export any-trigger-p gate-source-p push-deletion-errs gate-errs compile-gate merged-tree run-self-test)
 
   ;; Gate files whose deletion is always rejected, because losing any one of them would silently disable the audit.
   (def- protected-paths () -> (list str)
     (list "tools/ci/ci_test_allowlist.sexp" "tools/ci/check_ci_coverage.aln" "tools/ci/ci_coverage.aln"
-          "tools/ci/ci_required.aln" "tools/ci/ci_acr_jobs.aln" "tools/ci/ci_ml_parts.aln" "lib/devtools/ci_coverage.aln"))
+          "tools/ci/ci_required.aln" "tools/ci/ci_acr_jobs.aln" "tools/ci/ci_ml_parts.aln" "tools/ci/ci_nightly.aln" "lib/devtools/ci_coverage.aln"))
 
   ;; True when string `p` is an element of `xs`.
   (def- member-p ((p str) (xs (list str))) -> bool
@@ -21,9 +22,37 @@
       ((null paths) nil)
       ((or (s/starts-with (car paths) "tests/")
            (s/starts-with (car paths) "tools/")
-           (member-p (car paths) (list "Makefile" ".github/workflows/multi-target.yml" "lib/devtools/ci_coverage.aln")))
+           (member-p (car paths) (list "Makefile" ".github/workflows/multi-target.yml" ".github/workflows/nightly.yml" "lib/devtools/ci_coverage.aln")))
        t)
       (t (any-trigger-p (cdr paths)))))
+
+  ;; True when `paths` has a source that the gate may be built from. When it no longer compiles on main, it refuses every later
+  ;; push, also the one that repairs it.
+  (def gate-source-p ((paths (list str))) -> bool
+    (and (pairp paths)
+         (or (and (s/ends-with (car paths) ".aln") (or (s/starts-with (car paths) "lib/") (s/starts-with (car paths) "tools/ci/"))) (gate-source-p (cdr paths)))))
+
+  ;; Compile, but never run, the engine of the index (`rev == ""`) or commit `rev`, from the files that the hook would take from the trusted
+  ;; ref, and prepend an error when that fails. `run` is alien-run and `env-pfx` the start of the git command. All caches and temporary
+  ;; files stay in a folder of its own, and it takes at most 120 s. Only for the pusher's own change: compiling runs its macros.
+  (def compile-gate ((run str) (env-pfx (list str)) (rev str) (errs (list str))) -> (list str) (!fs-ro !fs !exec)
+    (let* ((td (or (sh/mktemp-dir "prepush-gate-") "")) (in (lambda ((name str)) -> str (cat td "/" name)))
+           (tree (if (equal rev "") (s/trim (at (sh/exec-cmd (list "git" "write-tree") "") 1)) rev))
+           (ra (if (equal td "") (vec 1 "" "cannot create a temporary directory (check TMPDIR)")
+                 (sh/exec-cmd (append env-pfx (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" (in "gate.tar") tree "--" ":(glob)lib/*.aln" "lib/devtools" "tools/ci")) "")))
+           (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" (in "gate.tar") "-C" td) "") ra))
+           (r (if (fx= (at rx 0) 0)
+                (sh/exec-timeout 120 (list (cons "ALIEN_DERIVED_CACHE" (in "derived")) (cons "ALIEN_MACRO_CACHE" (in "macro")) (cons "ALIEN_MOD_CACHE" (in "mod")) (cons "TMPDIR" td))
+                  (list run "--build-only" "--cache-dir" (in "cache") "--lib-dir" (in "lib") (in "tools/ci/check_ci_coverage.aln")) "")
+                rx))
+           (_rm (if (equal td "") nil (sh/rm-rf td))))
+      (if (fx= (at r 0) 0) errs
+        (cons (cat "ci-coverage: tools/ci/check_ci_coverage.aln of this change does not compile. On main it would refuse every later push, also the one that repairs it: "
+                   (s/trim (cat (at r 1) (at r 2)))) errs))))
+
+  ;; Tree of the merge of a pull request, or `head` when there are conflicts, which fail elsewhere.
+  (def merged-tree ((base str) (head str)) -> str !exec
+    (let ((r (sh/exec-cmd (list "git" "merge-tree" "--write-tree" "--no-messages" base head) ""))) (if (fx= (at r 0) 0) (s/trim (at r 1)) head)))
 
   ;; Prepend one error per protected path of `prot` found in `dels`.
   (def- push-deletion-loop ((prot (list str)) (dels (list str)) (errs (list str))) -> (list str)
@@ -63,11 +92,12 @@
          (any-trigger-p (list "docs/a.md" "tests/db/a.als"))
          (any-trigger-p (list "tools/ci/multi-target.yml"))
          (any-trigger-p (list "Makefile"))
-         (any-trigger-p (list ".github/workflows/multi-target.yml"))
+         (any-trigger-p (list ".github/workflows/multi-target.yml")) (any-trigger-p (list ".github/workflows/nightly.yml"))
+         (gate-source-p (list "docs/a.md" "lib/any.aln")) (gate-source-p (list "tools/ci/x.aln")) (not (gate-source-p (list "lib/README.md" "tools/ci/a.yml" "tests/a.aln")))
          (any-trigger-p (list "lib/devtools/ci_coverage.aln"))
          (not (any-trigger-p (list "docs/a.md" "lib/str.aln" "Makefile.local")))
          (null (push-deletion-errs (list "tools/ci/other.aln") nil))
-         (fx= (len (push-deletion-errs (protected-paths) nil)) 7)
+         (fx= (len (push-deletion-errs (protected-paths) nil)) 8)
          (let ((ok "[PASS] check_ci_coverage (staged): targets=1, 0 violations\n"))
            (and (null (gate-errs "staged" 0 ok ""))
                 (fx= (len (gate-errs "staged" 0 "" "")) 1)

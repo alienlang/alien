@@ -11,6 +11,7 @@
 ;;;   4. core-and-mt and cold-bootstrap-x64 run the commands named in ci_required.aln where a failure fails the job, and
 ;;;      the recipes of these commands in the Makefile are the reviewed ones.
 ;;;   5. The two ACR jobs have a text that ci_acr_jobs.aln accepts, ci-summary needs both, and no other job runs their suites.
+;;;   6. .github/workflows/nightly.yml is the reviewed text, and every script that it names is there (ci_nightly.aln).
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln [--self-test | --staged | --rev REV]
 
@@ -19,6 +20,7 @@
 (import ci_acr_jobs :as acr)
 (import ci_coverage :as cov)
 (import ci_required :as req)
+(import ci_nightly :as nightly)
 
 ;; Print each diagnostic line with a bullet prefix.
 (def- print-diags ((errs (list str))) -> i64 !io
@@ -44,13 +46,28 @@
   (cond
     ((equal mode "fs")
      (let ((r (xa-try (lambda () (read-file path)))))
-       (if (and (at r 0) (stringp (at r 1))) (cons t (at r 1)) (cons nil ""))))
+       (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (cons t (at r 1)) (cons nil ""))))
     ((equal mode "staged")
      (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat ":" path)) "")))
        (if (fx= (at r 0) 0) (cons t (at r 1)) (cons nil ""))))
     (t
      (let ((r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" (cat rev ":" path)) "")))
        (if (fx= (at r 0) 0) (cons t (at r 1)) (cons nil ""))))))
+
+;; True when `path` is a regular file, no link and no folder, in the working tree, the index or the commit or tree `rev`.
+(def- file-there-p ((mode str) (rev str) (path str)) -> bool (!fs-ro !exec)
+  (if (equal mode "fs") (and (sh/file-p path) (not (sh/symlink-p path)))
+    (let ((o (at (sh/exec-cmd (append (list "git" "--literal-pathspecs") (append (if (equal mode "staged") (list "ls-files" "-s") (list "ls-tree" rev)) (list "--" path))) "") 1)))
+      (and (s/starts-with o "100") (s/ends-with o (cat "\t" path "\n"))))))
+;; Those of `paths` that are no such file.
+(def- missing-files ((mode str) (rev str) (paths (list str)) (acc (list str))) -> (list str) (!fs-ro !exec !try)
+  (if (null paths) (reverse acc) (missing-files mode rev (cdr paths) (if (file-there-p mode rev (car paths)) acc (cons (car paths) acc)))))
+
+;; Number of failures: scripts that a workflow names and that were renamed count as missing in all three modes, and so does a folder.
+(def- missing-self-test () -> i64 (!io !fs-ro !exec !try)
+  (let* ((ps (cons "tools/ci" (nightly/named-files "run: |\n  ./tools/scripts/setup-deps.sh\n  ./tools/scripts/setup-depz.sh\n  aln tests/tooling/t2_cli_flags.aln 'a@9: aln tests/tooling/t2_cli_flagz.aln'\n")))
+         (ok (lambda ((mode str) (rev str)) -> bool (equal (missing-files mode rev ps nil) (list "tools/ci" "tests/tooling/t2_cli_flagz.aln" "tools/scripts/setup-depz.sh")))))
+    (cov/st-assert (and (ok "fs" "") (ok "staged" "") (ok "rev" "HEAD") (not (car (read-repo-blob "fs" "" "no/such.yml"))) (not (car (read-repo-blob "rev" "HEAD" "no/such.yml")))) "missing files are noticed" 0)))
 
 ;; List all `tests/` paths (for `.aln`/`.als` domain coverage) in working tree (`fs`), staged index (`staged`), or git tree (`rev`).
 (def- list-test-files ((mode str) (rev str)) -> (pair bool (list str)) (!fs-ro !exec !try)
@@ -84,12 +101,16 @@
   (let* ((r-mk (read-repo-blob mode rev "Makefile"))
          (r-yml (read-repo-blob mode rev ".github/workflows/multi-target.yml"))
          (r-mir (read-repo-blob mode rev "tools/ci/multi-target.yml"))
+         (r-ni (read-repo-blob mode rev ".github/workflows/nightly.yml"))
+         (r-np (read-repo-blob mode rev "tools/ci/nightly_gates.sexp"))
          (r-al (read-repo-blob mode rev "tools/ci/ci_test_allowlist.sexp"))
          (r-tf (list-test-files mode rev)))
     (cond
       ((not (car r-mk)) (progn (print-err "[FAIL] check_ci_coverage: cannot read Makefile") 1))
       ((not (car r-yml)) (progn (print-err "[FAIL] check_ci_coverage: cannot read .github/workflows/multi-target.yml") 1))
       ((not (car r-mir)) (progn (print-err "[FAIL] check_ci_coverage: cannot read tools/ci/multi-target.yml") 1))
+      ((not (car r-ni)) (progn (print-err "[FAIL] check_ci_coverage: cannot read .github/workflows/nightly.yml") 1))
+      ((not (car r-np)) (progn (print-err "[FAIL] check_ci_coverage: cannot read tools/ci/nightly_gates.sexp") 1))
       ((not (car r-al)) (progn (print-err "[FAIL] check_ci_coverage: cannot read tools/ci/ci_test_allowlist.sexp") 1))
       ((not (car r-tf)) (progn (print-err "[FAIL] check_ci_coverage: cannot list tests/ files") 1))
       (t
@@ -100,7 +121,7 @@
               (refs (if (s/contains all-rec "build/alien-test") (cons "tools/xa_run_tests.aln" refs0) refs0))
               (rtexts (load-runner-texts mode rev refs (map)))
               (res (cov/check-ci-coverage mk-text (cdr r-yml) (cdr r-mir) (cdr r-al) (cdr r-tf) rtexts))
-              (errs (append (at res 2) (append (req/check-required mk-text (cdr r-yml)) (acr/check-acr-jobs (cdr r-yml) (cdr r-mir))))))
+              (errs (append (at res 2) (append (req/check-required mk-text (cdr r-yml)) (append (acr/check-acr-jobs (cdr r-yml) (cdr r-mir)) (nightly/check-nightly (cdr r-ni) (cdr r-np) (missing-files mode rev (nightly/named-files (cdr r-ni)) nil) mk-text))))))
          (if (null errs)
            (progn
              (print (cat "[PASS] check_ci_coverage (" (if (equal mode "rev") rev mode) "): " (at res 1) ", 0 violations"))
@@ -116,7 +137,7 @@
     (cond
       ((null args) (run-audit "fs" ""))
       ((and (equal (car args) "--self-test") (null (cdr args)))
-       (if (fx= (fx+ (cov/run-self-test) (fx+ (req/run-self-test) (acr/run-acr-jobs-self-test))) 0) 0 1))
+       (if (fx= (fx+ (cov/run-self-test) (fx+ (req/run-self-test) (fx+ (acr/run-acr-jobs-self-test) (fx+ (missing-self-test) (nightly/run-self-test))))) 0) 0 1))
       ((and (equal (car args) "--staged") (null (cdr args)))
        (run-audit "staged" ""))
       ((and (equal (car args) "--rev") (pairp (cdr args)) (null (cddr args)))

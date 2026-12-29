@@ -1,0 +1,303 @@
+# Slow suites that no other workflow runs. They run once a night on main, and by hand with "Run workflow". The Quality lead looks at
+# red nights. tools/ci/ci_nightly.aln guards this file: after a change of the gates it wants a new digest.
+#
+# Each check is a gate of tools/ci/run_gates.aln with `--no-skips`. The jobs install the tools that the checks look for; node comes
+# with the runner image. So a [SKIP] line fails its gate, except for the few named by `--skip-ok`: those need a GPU, another host or
+# another login session.
+#
+# The phases of alien-test that are not here run on each push, in multi-target.yml: phase 0 in core-and-mt, and phases 0, 1, 4, 7,
+# 8, 11 and 16 in linux-domain-suites, where `make test-quick` starts tests/run_quick_tests.aln. Phase 1 stands here as well,
+# because phase 3 skips without the result of phase 1 from the same run.
+#
+# Left out until they are repaired, because they fail on main today (6 suites, 2026-12-28). A repaired one moves into a job below.
+#   - alien-test phase 23, the regression corpus of about 4,300 cases: 10 x86-64 cases fail. They are
+#     c6_whole_program_dce_test, x64_coupled_axpy_and_peep_opts, x64_o2_codegen_wave2_pins, opus_r16_sb2_freeze_and_t9c_oom,
+#     opus_r24_flamegraph_audit, r16_pwf_post_branch_oldspace_alloc, sol_r15_warmdaemon_incremental, sol_r15_binsize_bss_objects,
+#     t20_borrow_fbip_airl_live and t21a_refined_forge_live_rej. It needs about 17 minutes and a job of its own.
+#   - alien-test phase 15: its live seccomp check reads the state of the worker for 1.5 s only, and on a busy machine that is
+#     too short. It fails in most runs and passes in some.
+#   - tests/air/run_air_m5b_selftest.aln: calls `alien-link --self-test --target`, which the tool now refuses.
+#   - tests/air/air_m6_features_test.aln: expects the arguments that stage0_vm had before --no-typecheck.
+#   - tests/alien_s/run_alien_s_selftest.aln: expects older error texts.
+#   - tests/alien_s/run_alien_s_s2_mmio_test.aln: wants a read of SCTLR refused, which the compiler accepts. The owner decides.
+name: Nightly Tests
+
+on:
+  schedule:
+    - cron: '41 9 * * *'
+  workflow_dispatch:
+
+# A run by hand has a group of its own, so it neither waits for the nightly run nor replaces a waiting one.
+concurrency:
+  group: nightly-tests-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'schedule' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  nightly-toolchain:
+    name: Toolchain for the nightly tests (cold bootstrap)
+    # Not in forks. The other jobs need this one and are left out with it.
+    if: github.repository == 'alienlang/alien'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential zstd
+
+      - name: Build the compiler from the C VM, then all tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" bootstrap
+          make -j"$(nproc)" NO_CACHE=1 COMPILER=build/alien-compiler build/alien-compiler-selftest
+          tar --zstd -cf nightly-x64-build.tar.zst build/
+
+      - name: Upload the toolchain
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-x64-build
+          path: nightly-x64-build.tar.zst
+          retention-days: 1
+
+  nightly-compiler:
+    name: Compiler phases, AIR, Alien-S, actors and zstd
+    runs-on: ubuntu-24.04
+    needs: [nightly-toolchain]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential clang lld llvm qemu-user strace time zstd gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Download the toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-x64-build
+
+      - name: Unpack the toolchain, the tools newer than the compiler and that newer than its source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --zstd -m -xf nightly-x64-build.tar.zst
+          rm -f nightly-x64-build.tar.zst
+          for req in alien-compiler alien-compiler-selftest alien alien-run alien-test alien-lean alien-link alien-air-eval \
+                     alien-eval alien-fmt alien-ir-verify; do
+            test -x "build/$req" || { echo "Missing in the artifact: build/$req" >&2; exit 1; }
+          done
+          test -f build/xa_compiler_all.aln || { echo 'Missing in the artifact: build/xa_compiler_all.aln' >&2; exit 1; }
+          touch build/xa_*_all.aln
+          sleep 1
+          touch build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          find build -maxdepth 1 -type f -name 'alien*' ! -name 'alien-compiler*' -exec touch {} +
+
+      - name: Compiler phases, AIR, Alien-S, actors and zstd
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/build:$PATH"
+          # Phase 6 and the actor tests want a cookie of 16 to 256 bytes.
+          ALIEN_NODE_COOKIE=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+          export ALIEN_NODE_COOKIE
+          exec 3>&1
+          # Builds the TCP harness $1 for target $2 and runs it, like the runner of `make test` does.
+          actors() {
+            build/alien --acr --lib-dir lib --file "$1" --out-elf "$TMPDIR/harness"
+            mkdir "$TMPDIR/work"
+            TARGET=$2 "$TMPDIR/harness" --target "$2" "$TMPDIR/work"
+          }
+          # Runs the script $1 with the rest of the arguments.
+          aln() { build/alien-run --lib-dir lib "$@"; }
+          export -f actors aln
+          # Two at once: most of the long ones use two to three cores, and three at once took as long. The limits are one and a half
+          # times to twice what the gates took in this order on four CPUs, or more.
+          aln tools/ci/run_gates.aln --jobs 2 --budget 2340 --no-skips \
+            'air-m3@700: aln tests/air/run_air_m3_selftest.aln "$TMPDIR"' \
+            'phase-6@450: build/alien-test --only 6' \
+            'air-m6-selfhost@420: aln tests/air/air_m6_selfhost.aln "$TMPDIR"' \
+            'air-m4b-jit@450: aln tests/air/run_air_m4b_jit_selftest.aln "$TMPDIR"' \
+            'zstd-wasm-a64@400: aln tests/zstd_wasm_a64_parity_test.aln "$TMPDIR"' \
+            'phases-1-2-3-5@400: build/alien-test --phases 1,2,3,5' \
+            'phases-19-20-21@210: build/alien-test --phases 19,20,21' \
+            'phases-9-14@190: build/alien-test --phases 9,10,13,14' \
+            'alien-s-num@210: aln tests/alien_s/run_alien_s_num_selftest.aln --use-compiler build/alien-compiler' \
+            'actors-tcp-x64@160: actors tests/act_tcp_check.aln x86-64' \
+            'actors-tcp-a64@160: actors tests/act_tcp_check.aln aarch64' \
+            'air-m1@150: aln tests/air/run_air_m1_selftest.aln "$TMPDIR"' \
+            'alien-s-atomics@150: aln tests/alien_s/run_alien_s_s2_atomics_test.aln "$TMPDIR"' \
+            'air@120: aln tests/air/run_air_selftest.aln "$TMPDIR"' \
+            'actors-auth-x64@100: actors tests/act_auth_check.aln x86-64' \
+            'actors-auth-a64@100: actors tests/act_auth_check.aln aarch64' \
+            'air-fuzz@90: aln tests/air/fuzz_opt_parity.aln --per-area 2 --batch 2' \
+            'actors-oom-x64@40: TARGET=x86-64 aln tests/act2_oom_check.aln "$TMPDIR"' \
+            'actors-oom-a64@40: TARGET=aarch64 aln tests/act2_oom_check.aln "$TMPDIR"'
+
+  nightly-lean-and-tools:
+    name: Checks that need Lean, command line flags and NEON under Valgrind
+    runs-on: ubuntu-24.04
+    needs: [nightly-toolchain]
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install host tools and the pinned Lean 4.36.0
+        shell: bash
+        env:
+          ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+        run: |
+          set -euo pipefail
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential clang lld llvm qemu-user strace unzip valgrind zstd gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          ./tools/scripts/setup-deps.sh --core
+          "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          # cli-flags mounts inside a user namespace, which Ubuntu 24.04 forbids to programs without a profile.
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -rm mount -t tmpfs tmpfs /mnt
+          "$HOME/.elan/bin/lean" --version | tee lean-ver.txt
+          grep -Fq 'version 4.36.0' lean-ver.txt
+          grep -Fq '611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9' lean-ver.txt
+
+      - name: Download the toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nightly-x64-build
+
+      - name: Unpack the toolchain, the tools newer than the compiler and that newer than its source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --zstd -m -xf nightly-x64-build.tar.zst
+          rm -f nightly-x64-build.tar.zst
+          for req in alien-compiler alien-compiler-selftest alien alien-run alien-test alien-lean alien-link alien-air-eval \
+                     alien-eval alien-fmt alien-ir-verify; do
+            test -x "build/$req" || { echo "Missing in the artifact: build/$req" >&2; exit 1; }
+          done
+          test -f build/xa_compiler_all.aln || { echo 'Missing in the artifact: build/xa_compiler_all.aln' >&2; exit 1; }
+          touch build/xa_*_all.aln
+          sleep 1
+          touch build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          find build -maxdepth 1 -type f -name 'alien*' ! -name 'alien-compiler*' -exec touch {} +
+
+      - name: Checks that need Lean, command line flags and NEON under Valgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$PWD/build:$PATH"
+          # Valgrind would ask a server for debug information and wait for it.
+          export ALIEN_REQUIRE_LEAN=1 DEBUGINFOD_URLS=
+          exec 3>&1
+          aln() { build/alien-run --lib-dir lib "$@"; }
+          export -f aln
+          # NEON under Valgrind takes the longest and one core. Beside it run two of the others, which use about two cores each. The
+          # Lean extraction starts 16 workers of its own; two take as long and need a third less CPU time.
+          aln tools/ci/run_gates.aln --jobs 3 --budget 2100 --no-skips \
+            --skip-ok 'Live Apple Metal GPU probe: non-Apple host' \
+            --skip-ok 'EXP-1 alien-run 0775 shared-group PATH rejection: shared primary group not found' \
+            --skip-ok 'm3_statx_fallback seccomp ~statx check: systemd-run --user not available' \
+            'neon-valgrind@1430: QEMU_CPU=max aln tests/ml/m13_aarch64_neon_metal_test.aln' \
+            'lean-extraction-gate@1430: aln tests/tooling/test_lean_extraction_gate.aln' \
+            'air-m4b@800: aln tests/run_air_m4b_selftest.aln "$TMPDIR"' \
+            'alien-s-lean@800: aln --lib-dir bench/verify tests/alien_s/run_alien_s_lean_extract_test.aln --jobs 2' \
+            'phases-12-17-18-22@650: build/alien-test --phases 12,17,18,22' \
+            'cli-flags@500: aln tests/tooling/t2_cli_flags.aln'
