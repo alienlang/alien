@@ -6,7 +6,197 @@
 (import check_test_mods.check_test_rules :only (t-roles t-kinds t-limits t-scope))
 (import check_test_mods.check_test_diags :only (t-scratch3 t-edges2 t-memory-diagnostics t-conversion-signatures t-diagnostic-order))
 
+;; A second fused kernel for the groups below. Node n owns f32 state of 8 and 1 elements, i32 and i16 state, and f32
+;; scratch of 4, 4, 8, 64, and 65 elements; "pn" is a parameter region that names node n as its owner.
+(def- kern2 ((steps (list ir/Step))) -> ir/Kernel
+  (ir/make-kernel "t2" 256 1 1 (list 48000) 6 16 4 t 1000000
+                  (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n")
+                        (ir/make-region "cap1" (ir/EF32) 1 16 (ir/KState) "n")
+                        (ir/make-region "words" (ir/EI32) 8 16 (ir/KState) "n")
+                        (ir/make-region "halves" (ir/EI16) 8 16 (ir/KState) "n")
+                        (ir/make-region "sc" (ir/EF32) 4 16 (ir/KScratch) "n")
+                        (ir/make-region "sc2" (ir/EF32) 4 16 (ir/KScratch) "n")
+                        (ir/make-region "sc8" (ir/EF32) 8 16 (ir/KScratch) "n")
+                        (ir/make-region "sc64" (ir/EF32) 64 16 (ir/KScratch) "n")
+                        (ir/make-region "sc65" (ir/EF32) 65 16 (ir/KScratch) "n")
+                        (ir/make-region "pn" (ir/EF32) 2 16 (ir/KParam) "n"))
+                  steps))
+
+;; The violations of one frame step of kern2 with outs output ports and body b.
+(def- frame2 ((outs i64) (b (list ir/Stmt))) -> (list str)
+  (let ((st (ir/make-step "n" (ir/SKFrame) 1 outs b))) (ck/step-check (kern2 (list st)) st)))
+
+;; True when a kern2 frame step with body b and no outputs has no violation.
+(def- clean2 ((b (list ir/Stmt))) -> bool (null (frame2 0 b)))
+
+;; True when a kern2 frame step with body b and no outputs has exactly the violation msg.
+(def- only2 ((b (list ir/Stmt)) (msg str)) -> bool (equal (frame2 0 b) (list (cat "n (frame step): " msg))))
+
+;; True when binding e at type ty is accepted.
+(def- typed ((ty ir/Ty) (e ir/Expr)) -> bool (clean2 (list (ir/SLet "v" ty e))))
+
+;; True when binding e at type ty is refused with exactly the violation msg.
+(def- refused ((ty ir/Ty) (e ir/Expr) (msg str)) -> bool (only2 (list (ir/SLet "v" ty e)) msg))
+
+;; An addition, an fma, and an insert check the type of each operand, not only of the first or the last.
+(def- t-each-operand () -> bool
+  (let* ((f (f32)) (v4 (ir/TF32x4)) (i1 (ir/XInt (ir/TI32) 1)) (v (ir/XSplat v4 (x))) (msg "expected f32, got i32"))
+    (bool-cases req
+      ((refused f (ir/XFBin (ir/FAdd) f i1 (x)) msg) "left operand of an addition")
+      ((refused f (ir/XFBin (ir/FAdd) f (x) i1) msg) "right operand of an addition")
+      ((refused f (ir/XFma f i1 (x) (x)) msg) "first operand of fma")
+      ((refused f (ir/XFma f (x) i1 (x)) msg) "second operand of fma")
+      ((refused f (ir/XFma f (x) (x) i1) msg) "third operand of fma")
+      ((refused v4 (ir/XInsert v4 0 v i1) msg) "value of an insert")
+      ((refused v4 (ir/XInsert v4 0 (x) (x)) "expected f32x4, got f32") "vector of an insert"))))
+
+;; True when integer operation op on operands a of type ty gives a value of type res.
+(def- ibin-ok ((op ir/IBin) (ty ir/Ty) (res ir/Ty) (a ir/Expr)) -> bool (typed res (ir/XIBin op ty a a)))
+
+;; True when integer operation op is refused on operands a of type ty, whose type name is nm.
+(def- ibin-no ((op ir/IBin) (ty ir/Ty) (res ir/Ty) (a ir/Expr) (nm str)) -> bool
+  (refused res (ir/XIBin op ty a a) (cat "an integer operation on " nm)))
+
+;; Shifts are scalar, high and widening products and division are i32 only, and saturating sums cover i32,
+;; i32x4, and i16x8 but not i64. The i64 operands are themselves well typed, so only the operation can be at fault.
+(def- t-integer-domains () -> bool
+  (let* ((i (ir/TI32)) (l (ir/TI64)) (i4 (ir/TI32x4)) (h8 (ir/TI16x8))
+         (i1 (ir/XInt i 1)) (l1 (ir/XInt l 1)) (v (ir/XSplat i4 i1)) (h (ir/XSplat h8 i1)))
+    (and (ibin-ok (ir/IShrU) i i i1) (ibin-ok (ir/IShrU) l l l1) (ibin-no (ir/IShrU) i4 i4 v "i32x4")
+         (ibin-ok (ir/IShrS) i i i1) (ibin-ok (ir/IShrS) l l l1) (ibin-no (ir/IShrS) i4 i4 v "i32x4")
+         (ibin-ok (ir/IMul64S) i l i1) (ibin-no (ir/IMul64S) l l l1 "i64")
+         (ibin-ok (ir/IMul64U) i l i1) (ibin-no (ir/IMul64U) l l l1 "i64")
+         (ibin-ok (ir/IMulhiS) i i i1) (ibin-no (ir/IMulhiS) l l l1 "i64")
+         (ibin-ok (ir/IMulhiU) i i i1) (ibin-no (ir/IMulhiU) l l l1 "i64")
+         (ibin-ok (ir/IDivS) i i i1) (ibin-no (ir/IDivS) l l l1 "i64")
+         (ibin-ok (ir/IRemS) i i i1) (ibin-no (ir/IRemS) l l l1 "i64")
+         (ibin-ok (ir/IAddSatS) i i i1) (ibin-ok (ir/IAddSatS) h8 h8 h)
+         (ibin-ok (ir/ISubSatS) i i i1) (ibin-ok (ir/ISubSatS) i4 i4 v) (ibin-no (ir/ISubSatS) l l l1 "i64")
+         (typed (ir/TMask) (ir/XICmp (ir/IEqI) i i1 i1)) (typed (ir/TMask) (ir/XICmp (ir/ILtS) l l1 l1)))))
+
+;; Float operations refuse integer types even when both operands have that type, and fma exists on f32 and f32x4 only.
+(def- t-float-domains () -> bool
+  (let* ((i (ir/TI32)) (d (ir/TF64)) (v4 (ir/TF32x4)) (d2 (ir/TF64x2))
+         (i1 (ir/XInt i 1)) (d1 (ir/XF64 1.0)) (v (ir/XSplat v4 (x))) (w (ir/XSplat d2 d1))
+         (fma-msg "fma exists only on f32 and f32x4"))
+    (and (refused i (ir/XFBin (ir/FAdd) i i1 i1) "a float operation on a non-float type")
+         (refused i (ir/XFUn (ir/FNeg) i i1) "a float operation on a non-float type")
+         (refused (ir/TMask) (ir/XFCmp (ir/FLt) i i1 i1) "a float comparison on a non-float type")
+         (typed (f32) (ir/XFma (f32) (x) (x) (x))) (typed v4 (ir/XFma v4 v v v))
+         (refused d (ir/XFma d d1 d1 d1) fma-msg) (refused d2 (ir/XFma d2 w w w) fma-msg))))
+
+;; Each conversion fixes both its source and its result type; the operands always have the declared source type.
+(def- t-conversion-domains () -> bool
+  (let* ((f (f32)) (d (ir/TF64)) (i (ir/TI32)) (l (ir/TI64))
+         (i1 (ir/XInt i 1)) (l1 (ir/XInt l 1)) (d1 (ir/XF64 1.0)) (cd (ir/XFUn (ir/FCanon) d d1)))
+    (and (refused d (ir/XCvt (ir/CvtF32F64) d d d1) "no conversion from f64 to f64")
+         (refused i (ir/XCvt (ir/CvtFI32) i i i1) "no conversion from i32 to i32")
+         (typed f (ir/XCvt (ir/CvtS) i f i1)) (refused l (ir/XCvt (ir/CvtS) i l i1) "no conversion from i32 to i64")
+         (typed l (ir/XCvt (ir/BitsFI) d l cd)) (refused i (ir/XCvt (ir/BitsFI) d i cd) "no conversion from f64 to i32")
+         (typed d (ir/XCvt (ir/BitsIF) l d l1)) (refused d (ir/XCvt (ir/BitsIF) i d i1) "no conversion from i32 to f64"))))
+
+;; Lane operations need a vector type even at lane 0, accept the first and last lane, and select takes the mask with
+;; the lane shape of its operands.
+(def- t-lane-shapes () -> bool
+  (let* ((f (f32)) (v4 (ir/TF32x4)) (i4 (ir/TI32x4)) (h8 (ir/TI16x8)) (m2 (ir/TMask2)) (m8 (ir/TMask8))
+         (v (ir/XSplat v4 (x))) (c (ir/XFCmp (ir/FLt) f (x) (one))) (i1 (ir/XInt (ir/TI32) 1))
+         (iv (ir/XSplat i4 i1)) (hv (ir/XSplat h8 i1)) (c2 (ir/XSplat m2 c)) (c8 (ir/XSplat m8 c))
+         (ext "extract needs a vector type and a lane inside it")
+         (ins "insert needs a vector type, a lane inside it, and for i16x8 a sat16 value or an i16 constant"))
+    (and (typed f (ir/XExtract v4 0 v)) (typed f (ir/XExtract v4 3 v)) (refused f (ir/XExtract v4 4 v) ext)
+         (refused f (ir/XExtract f 0 (x)) ext)
+         (typed v4 (ir/XInsert v4 0 v (x))) (typed v4 (ir/XInsert v4 3 v (x))) (refused f (ir/XInsert f 0 (x) (x)) ins)
+         (typed (ir/TI32) (ir/XHadd i4 iv)) (refused f (ir/XHadd f (x)) "horizontal add needs a vector")
+         (typed i4 (ir/XSelect i4 (ir/XFCmp (ir/FLt) v4 v v) iv iv)) (refused i4 (ir/XSelect i4 c iv iv) "expected mask4, got mask")
+         (typed h8 (ir/XSelect h8 c8 hv hv)) (refused h8 (ir/XSelect h8 c hv hv) "expected mask8, got mask")
+         (typed m2 (ir/XSelect m2 c2 c2 c2)) (refused m2 (ir/XSelect m2 c c2 c2) "expected mask2, got mask")
+         (typed m8 (ir/XSelect m8 c8 c8 c8)))))
+
+;; Ownership needs the right region kind as well as the right node, a delay line may hold one sample, and the sat16 rule
+;; covers exactly the scalar i32 stores into i16 regions.
+(def- t-region-roles () -> bool
+  (let* ((i (ir/TI32)) (h8 (ir/TI16x8)) (i0 (ir/IConst 0)) (big (ir/XInt i 32768))
+         (h (ir/XSplat h8 (ir/XInt i 1))))
+    (and (only2 (list (ir/SStore (f32) "pn" i0 (x))) "a step may write only its own state and scratch, not 'pn'")
+         (only2 (list (ir/SDelayWrite "sc" (x))) "delay line 'sc' is not this node's state")
+         (clean2 (list (ir/SDelayWrite "cap1" (x))))
+         (clean2 (list (ir/SStore i "words" i0 big)))
+         (only2 (list (ir/SStore i "halves" i0 big)) "a store into i16 region 'halves' takes a sat16 value or an i16 constant")
+         (clean2 (list (ir/SStore h8 "halves" i0 (ir/XIBin (ir/IAddW) h8 h h)))))))
+
+;; A scalar store of the input into scratch region r at index e.
+(def- put2 ((r str) (e ir/IExpr)) -> ir/Stmt (ir/SStore (f32) r e (x)))
+
+;; A read of element e of region r, copied into state.
+(def- get2 ((r str) (e ir/IExpr)) -> ir/Stmt (ir/SStore (f32) "st" (ir/IConst 0) (ir/XLoad (f32) r e)))
+
+;; True when body b reads scratch region r once before writing it.
+(def- early2 ((r str) (b (list ir/Stmt))) -> bool (only2 b (cat "scratch '" r "' is read before this invocation writes it")))
+
+;; Only writes that reach the read, in the same region and at the elements read, dominate it.
+(def- t-dominance-sources () -> bool
+  (let* ((c0 (ir/IConst 0)) (c1 (ir/IConst 1)) (c2 (ir/IConst 2)) (c3 (ir/IConst 3)) (i (ir/IVar "i")) (j (ir/IVar "j"))
+         (c (ir/XFCmp (ir/FLt) (f32) (x) (one)))
+         (arms (ir/SIf c (list (put2 "sc" c1)) (list (put2 "sc" c2))))
+         (vec (ir/SStore (f32) "st" c0 (ir/XHadd (ir/TF32x4) (ir/XLoad (ir/TF32x4) "sc" c0)))))
+    (bool-cases req
+      ((early2 "sc2" (list (put2 "sc" c0) (get2 "sc2" c0))) "a constant index written in another region")
+      ((early2 "sc2" (list (ir/SFor "i" 4 (list (put2 "sc" i) (get2 "sc2" i))))) "a counter index written in another region")
+      ((early2 "sc" (list (put2 "sc" c0) (put2 "sc" c1) vec)) "a four-lane read after two of its lanes were written")
+      ((early2 "sc" (list (ir/SFor "i" 2 (list (put2 "sc" i) (get2 "sc" c3))))) "a counter write is not a write of element 3")
+      ((clean2 (list (ir/SFor "i" 4 (list (put2 "sc" i) (put2 "sc2" i) (get2 "sc" i))))) "an unrelated later write hides nothing")
+      ;; The arms write different elements, so only the write before the `if` holds after it.
+      ((clean2 (list (put2 "sc" c0) arms (get2 "sc" c0))) "a write before an if")
+      ((early2 "sc" (list (put2 "sc" c0) arms (get2 "sc" c1))) "a write on one arm")
+      ;; The loop runs twice, so sc[i] writes elements 0 and 1, and the constant write is the one that reaches element 3.
+      ((clean2 (list (ir/SFor "i" 2 (list (put2 "sc" i) (put2 "sc" c3))) (get2 "sc" c3))) "a constant write in a counted loop")
+      ((early2 "sc" (list (ir/SFor "i" 2 (list (put2 "sc" i) (put2 "sc" c3))) (get2 "sc" c2))) "an element no iteration writes")
+      ;; In the first trip of j the inner loop writes only element 0, however often it runs.
+      ((early2 "sc" (list (ir/SFor "j" 4 (list (ir/SFor "i" 4 (list (put2 "sc" j))) (get2 "sc" c3))))) "a sweep of another counter")
+      ((early2 "sc" (list (ir/SFor "j" 4 (list (ir/SFor "i" 4 (list (put2 "sc" (ir/IMulc 1 j)))) (get2 "sc" c3)))))
+       "a scaled sweep of another counter"))))
+
+;; One store per offset k in 0 .. s - 1 at index s * i + k of region r, skipping offset gap.
+(def- stride-body ((r str) (s i64) (k i64) (gap i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (cond ((fx< k 0) acc)
+        ((fx= k gap) (stride-body r s (fx- k 1) gap acc))
+        (t (let ((base (ir/IMulc s (ir/IVar "i"))))
+             (stride-body r s (fx- k 1) gap (cons (put2 r (if (fx= k 0) base (ir/IAdd base (ir/IConst k)))) acc))))))
+
+;; A strided sweep fills its region only when it writes every offset below the stride with the loop's own counter.
+;; Strides up to 64 are recognized; a longer one is refused even when it writes every element.
+(def- t-strided-fills () -> bool
+  (let* ((d2 (ir/TF64x2)) (z (ir/XSplat d2 (ir/XF64 0.0))) (i4 (ir/IMulc 4 (ir/IVar "i")))
+         (pair-put (lambda ((r str) (e ir/IExpr)) -> ir/Stmt (ir/SStore d2 r e z)))
+         (sweep (lambda ((r str) (s i64) (gap i64) (el i64)) -> (list ir/Stmt)
+                  (list (ir/SFor "i" 1 (stride-body r s (fx- s 1) gap nil)) (get2 r (ir/IConst el))))))
+    (bool-cases req
+      ((clean2 (funcall sweep "sc" 4 -1 2)) "every offset of a stride of 4")
+      ((early2 "sc" (funcall sweep "sc" 4 2 2)) "offset 2 of a stride of 4 is missing")
+      ((clean2 (list (ir/SFor "i" 1 (list (funcall pair-put "sc" i4) (funcall pair-put "sc" (ir/IAdd (ir/IConst 2) i4))))
+                     (get2 "sc" (ir/IConst 3))))
+       "the offset may be the left operand")
+      ;; In the first trip of j the second store writes elements 2 and 3 twice, so element 6 is still unwritten.
+      ((early2 "sc8" (list (ir/SFor "j" 2
+                             (list (ir/SFor "i" 2 (list (funcall pair-put "sc8" i4)
+                                                        (funcall pair-put "sc8" (ir/IAdd (ir/IMulc 4 (ir/IVar "j")) (ir/IConst 2)))))
+                                   (get2 "sc8" (ir/IConst 6))))))
+       "an offset written with another counter")
+      ((clean2 (funcall sweep "sc64" 64 -1 63)) "a stride of 64")
+      ((early2 "sc65" (funcall sweep "sc65" 65 -1 64)) "a stride of 65"))))
+
+;; Writes of output ports 0 .. n - 1.
+(def- out-body ((n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx<= n 0) acc (out-body (fx- n 1) (cons (ir/SOut (fx- n 1) (one)) acc))))
+
+;; A step that writes every declared output is accepted with 4096 ports and refused with 4097.
+(def- t-output-limit () -> bool
+  (and (null (frame2 4096 (out-body 4096 nil)))
+       (equal (frame2 4097 (out-body 4097 nil)) (list "n (frame step): port counts must be from 0 to 4096"))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-types) (t-ops) (t-perm) (t-scratch) (t-kinds) (t-scratch2) (t-roles) (t-limits) (t-scope) (t-scratch3)
-                    (t-edges2) (t-memory-diagnostics) (t-conversion-signatures) (t-diagnostic-order)) 1))
+                    (t-edges2) (t-memory-diagnostics) (t-conversion-signatures) (t-diagnostic-order)
+                    (t-each-operand) (t-integer-domains) (t-float-domains) (t-conversion-domains) (t-lane-shapes) (t-region-roles)
+                    (t-dominance-sources) (t-strided-fills) (t-output-limit)) 1))
