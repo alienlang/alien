@@ -20,7 +20,7 @@
 (import slice_w_host_mods.text_revision :only (run-text-revision-tests run-text-lock-tests))
 (import slice_w_host_mods.native :only (run-native-tests))
 (import slice_w_host_mods.waves :only (run-reconciler-and-wave-tests))
-(import slice_w_host_mods.measure :only (run-plan-width-tests run-plan-reuse-tests run-wrap-linear-tests))
+(import slice_w_host_mods.measure :only (run-plan-width-tests run-plan-reuse-tests run-wrap-linear-tests run-segmenter-tests))
 (import slice_w_host_mods.reuse_tab :only (run-node-reuse-tests run-tab-tests))
 
 ;; Print every line in list xs.
@@ -54,6 +54,7 @@
              (n7c (run-plan-width-tests node-bin))
              (n7d (run-plan-reuse-tests node-bin))
              (n7e (run-wrap-linear-tests node-bin))
+             (n7s (run-segmenter-tests node-bin))
              (n7f (run-node-reuse-tests node-bin 0 0))
              (n7g (run-tab-tests node-bin))
              (n8 (ds/run-dev-client-tests node-bin))
@@ -61,7 +62,7 @@
              (n10 (run-reconciler-and-wave-tests node-bin))
              (st11 (w/run-static-gates node-bin root))
              (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5a2 n5b n5c n5d n5e n5f n6 n7a (car n7b)
-                                  n7c n7d n7e n7f n7g n8 n9 n10 (car st11)) 0))
+                                  n7c n7d n7e n7s n7f n7g n8 n9 n10 (car st11)) 0))
              (skip (cdr n7b)))
         (print-all (cdr st11))
         (print (cat "golden vectors verified: " (str golden)))

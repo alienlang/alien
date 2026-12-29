@@ -1,6 +1,6 @@
 ;;; tests/web/slice_w_host_mods/measure.aln -- Text measurement plan checks for slice_w_host_test.aln.
 (module slice_w_host_mods.measure
-  (export run-plan-width-tests run-plan-reuse-tests run-wrap-linear-tests)
+  (export run-plan-width-tests run-plan-reuse-tests run-wrap-linear-tests run-segmenter-tests)
   (import slice_w_host_wire :as w)
   (import web_test_helpers :as h)
 
@@ -87,5 +87,23 @@
       (h/chk-svec (at r 0) (list "a" "160" "160" "linear") 0 "hanging spaces, one line")
       (h/chk-svec (at r 1) (list "a|b" "160" "160" "linear") 0 "hanging spaces, unlimited")
       2))
+
+  ;; The first Intl.Segmenter of a page takes longer than its first frame can spare. Only a word that is too long for its line
+  ;; needs one: count those that are made at the start, after text that fits, after two long words, and with none allowed.
+  ;; A stand-in splits the words, since a Node.js with small ICU data ends in a crash when the real one does.
+  (def run-segmenter-tests ((node-bin str)) -> i64 !exec
+    (let* ((code (cat "let n=0;Intl.Segmenter=class{constructor(l,o){n++;this.g=o.granularity;}"
+                      "segment(s){return this.g==='grapheme'?[...s.matchAll(/.\\u0301?/gu)].map(x=>({segment:x[0]})):[];}};"
+                      "import('./ext/touch/web/am_web_measure.mjs').then(({TextMeasurer})=>{"
+                      "const ctx={measureText:s=>({width:[...s].length*10})},made=[],m=new TextMeasurer({ctx}),off=new TextMeasurer({ctx,segmenter:null});"
+                      "made.push(n);m.wrap('two words',224,400,800);made.push(n);"
+                      "const f='a\\u0301b',a=m.wrap(f,224,400,320).lines,b=m.wrap(f,224,400,160).lines;made.push(n);"
+                      "const c=off.wrap(f,224,400,160).lines;made.push(n);"
+                      "console.log(JSON.stringify([made.map(String),[...a,...b],c].map(x=>x.map(s=>s.normalize('NFD').replace('\\u0301','^')))));})"))
+           (r (h/run-json-shim (list node-bin "-e" code) "" "segmenter on demand")))
+      (h/chk-svec (at r 0) (list "0" "0" "1" "1") 0 "segmenters made")
+      (h/chk-svec (at r 1) (list "a^" "b" "a^" "b") 0 "a long word breaks between graphemes")
+      (h/chk-svec (at r 2) (list "a" "^" "b") 0 "segmenter: null breaks between code points")
+      3))
 
 )
