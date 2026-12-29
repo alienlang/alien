@@ -13,11 +13,11 @@
 ;;; thread records by hand through the GuardFns.
 
 (import core.fork_guard :as fg)
+(import ffi.dl_loader :as dl)
 (import str :as s)
 
 (extern-c x-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
 (extern-c x-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
-(extern-c x-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
 (extern-c x-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
 (extern-c x-fork "fork" () -> i32)
 (extern-c x-getpid "getpid" () -> i32)
@@ -108,8 +108,16 @@
 ;; Calls of malloc and setspecific so far.
 (def- calls () -> (list i64) !ffi (list (rd (pv) 16) (rd (pv) 32)))
 
-;; Address of a libc function, or 0.
-(def- libc ((name str)) -> int !ffi (x-dlsym (x-dlopen 0 1) name))
+;; RTLD_DEFAULT for dlsym: -2 on Darwin, 0 on Linux, musl and Android. Uses the scratch at pv+1024, like the
+;; heap probe below; every use is sequential, so sharing the scratch is safe. The Darwin -2 branch is not
+;; directly exercised on native Linux, so the Darwin handle value is only checked by inspection here.
+(def- rtld-default () -> int !ffi
+  (if (and (fx= (x-uname (fx+ (pv) 1024)) 0) (fx= (ffi-read-u32 (fx+ (pv) 1024) 0) 2003984708)
+           (fx= (ffi-read-u16 (fx+ (pv) 1024) 4) 28265))
+    18446744073709551614
+    0))
+;; Address of a libc function, or 0. Resolved through RTLD_DEFAULT with no dlopen, exactly like core.fork_guard.
+(def- libc ((name str)) -> int !ffi (x-dlsym (rtld-default) name))
 ;; Registers the handlers. glibc has pthread_atfork only as a static wrapper of __register_atfork, whose fourth argument
 ;; is unused by the other one.
 (def- register! () -> i64 (!io !ffi)
@@ -949,10 +957,28 @@
     (same (cat label ": abort") (list (fg/session-create-abort! g tok) (fg/last-error-text g)) (list 0 mine))
     (wr! (pv) 0 0)))
 
+;; Checks that fg/free-fn resolves libc free through RTLD_DEFAULT, and differs from malloc and strlen.
+;; Does not inspect what pthread_key_create installed on the guard key itself.
+(def- t-destructor () -> i64 (!io !ffi)
+  (let* ((want (x-dlsym (rtld-default) "free")) (have (fg/free-fn)))
+    (same "RTLD_DEFAULT lookup finds free" have want)
+    (same "free is not malloc" (= have (x-dlsym (rtld-default) "malloc")) nil)
+    (same "free is not strlen" (= have (x-dlsym (rtld-default) "strlen")) nil)
+    0))
+
+;; Proves core.fork_guard and ffi.dl_loader import and link together in one binary: the guard resolves free via
+;; dlsym(RTLD_DEFAULT) with no dlopen extern of its own, so nothing clashes with the loader's dlopen here.
+(def- t-dl-loader-link () -> i64 (!io !ffi)
+  (progn
+    (same "dl_loader flags" (dl/RTLD-LAZY-LOCAL) 1)
+    (same "dl_loader null handle" (dl/dl-sym 0 "free") 0)
+    (same "dl_loader empty candidates" (car (dl/dl-open-first nil (dl/RTLD-LAZY-LOCAL))) 'err)
+    0))
+
 (def main () -> i64 (!io !ffi !actors)
   (progn
     (if (and (= (x-mmap (sh) 4096 3 1048609 -1 0) (sh)) (= (x-mmap (pv) 4096 3 1048610 -1 0) (pv))) nil (error "cannot map the test state"))
-    (register!)
+    (register!) (t-dl-loader-link) (t-destructor)
     (t-single) (t-idle)
     (t-busy "runtime lock held" fg/guard-runtime-lock) (t-busy "start lock held" fg/guard-init-lock)
     (t-in-call) (t-unregistered) (t-vulkan) (t-no-child)
