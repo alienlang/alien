@@ -12,7 +12,7 @@
     AdrsTableRows make-adrstablerows adrstablerows-tid adrstablerows-rows
     AdrsPayload adrspayload-schema-bytes adrspayload-schema adrspayload-table-rows
     u60-to-dec add-u60 mul-u60 adsm-v2-chunks-valid-p
-    push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p tid-in-mts-p
+    push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p vals-enc-size tid-in-mts-p
     adsc-encode adsc-decode
     admw-encode admw-decode adml-write-frame-encode adml-write-frame-parts
     ADMW-VERSION ops-admw-size push-ops-validated!
@@ -34,6 +34,9 @@
   ;; Complete stored schema payload format version (ADSC v1).
   (def- ADSC-VERSION () -> i64 1)
 
+  ;; "ADSC" and version 1 as one little-endian word, so decoders test both with one load.
+  (def- ADSC-HEADER () -> i64 5424497729)
+
   ;; Write-batch frame payload format version (ADMW v1).
   (def ADMW-VERSION () -> i64 1)
 
@@ -43,8 +46,14 @@
   ;; Migrate frame payload format version (ADMM v1).
   (def- ADMM-VERSION () -> i64 1)
 
+  ;; "ADMM" and version 1 as one little-endian word.
+  (def- ADMM-HEADER () -> i64 5591876673)
+
   ;; Row-checkpoint segment payload format version (ADRS v1).
   (def- ADRS-VERSION () -> i64 1)
+
+  ;; "ADRS" and version 1 as one little-endian word.
+  (def- ADRS-HEADER () -> i64 5692867649)
 
   ;; Typed codec errors with constant messages and stable integer codes (1..3).
   (data CodecErr
@@ -138,11 +147,11 @@
 
   ;; Push u16 little-endian into sb.
   (def push-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u16! sb (fxand v 65535)))
+    (strbuf-push-u16! sb v))
 
   ;; Read u16 little-endian at off.
   (def u16-at ((s str) (off i64)) -> i64
-    (fxor (char-code-at s off) (fxshl (char-code-at s (fx+ off 1)) 8)))
+    (bytes-u16-at s off))
 
   ;; Append the sign-extended fixnum as a single canonical little-endian word.
   (def push-i61! ((sb !strbuf) (n i64)) -> !strbuf
@@ -159,14 +168,7 @@
 
   ;; Decode canonical signed 61-bit two's-complement integer at off; returns (values val ok?).
   (def read-i61 ((raw str) (off i64)) -> (values i64 bool)
-    (if (or (fx< off 0) (fx> off (fx- (len raw) 8)))
-      (values 0 nil)
-      (let ((hi (char-code-at raw (fx+ off 7))))
-        ;; Adding 16 modulo 256 maps the two canonical high nibbles (F and 0) into [0, 32).
-        ;; The fixnum shift drops the three redundant sign bits, leaving bit 60 as the sign.
-        (if (fx< (fxand (fx+ hi 16) 255) 32)
-          (values (fxor (bytes-u56-at raw off) (fxshl hi 56)) t)
-          (values 0 nil)))))
+    (if (or (fx< off 0) (fx> off (fx- (len raw) 8))) (values 0 nil) (read-i61-word raw off)))
 
   ;; Push u16-prefixed string into sb.
   (defmacro push-u16-str! (sb text)
@@ -187,8 +189,8 @@
       ((dbt/DbInt n) (strbuf-push-u64! (strbuf-push-byte! sb 1) (fx+ n 0)))
       ((dbt/DbReal r) (strbuf-push-f64! (strbuf-push-byte! sb 2) (val/canonicalize-f64 r)))
       ((dbt/DbBool b) (strbuf-push-u16! sb (if b 259 3)))
-      ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s))
-      ((dbt/DbBytes b) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len b)) b))))
+      ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (string-length s)) s))
+      ((dbt/DbBytes b) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (string-length b)) b))))
 
   ;; Push DbVals[i..n) into sb (100% tail-recursive).
   (def- push-vals! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
@@ -205,7 +207,7 @@
           ((fx= tag 1)
            (if (fx> (fx+ p 8) end)
              (values (dbt/DbNull) -1)
-             (bind (n ok) (read-i61 raw p)
+             (bind (n ok) (read-i61-word raw p)
                (if ok (values (dbt/DbInt n) (fx+ p 8)) (values (dbt/DbNull) -1)))))
           ((fx= tag 2)
            (if (fx> (fx+ p 8) end)
@@ -237,11 +239,11 @@
 
   ;; Push canonical row values payload (u16 column count + canonical DbVals) into sb.
   (def push-row-vals! ((sb !strbuf) (vs (vec dbt/DbVal))) -> !strbuf
-    (let ((nc (vec-len vs))) (push-vals! (push-u16! sb nc) vs 0 nc)))
+    (let ((nc (vec-len vs))) (push-vals! (strbuf-push-u16! sb nc) vs 0 nc)))
 
   ;; Decode canonical row values payload (u16 column count + canonical DbVals) from raw[off..end) with exact end check.
   (def dec-row-vals ((raw str) (off i64) (end i64)) -> (res/Result (vec dbt/DbVal) CodecErr)
-    (if (or (fx< off 0) (fx< end off) (fx> end (len raw)) (fx> 2 (fx- end off)))
+    (if (or (fx< off 0) (fx< end off) (fx> end (string-length raw)) (fx> 2 (fx- end off)))
       (res/Err (CodecBadPayload))
       (let ((nc (bytes-u16-at raw off)))
         (if (or (fx< nc 1) (fx> nc (val/MAX-COLS)))
@@ -264,13 +266,13 @@
 
   ;; Map ColDef symbol type to canonical byte tag (0..4), or -1 if unsupported.
   (def- col-type-tag ((ty sym)) -> i64
-    (match (val/col-kind-of ty)
-      ((val/ColInt) 0)
-      ((val/ColReal) 1)
-      ((val/ColBool) 2)
-      ((val/ColStr) 3)
-      ((val/ColBytes) 4)
-      (_ -1)))
+    (cond
+      ((or (eq ty 'i64) (eq ty 'int)) 0)
+      ((or (eq ty 'f64) (eq ty 'real)) 1)
+      ((eq ty 'bool) 2)
+      ((or (eq ty 'str) (eq ty 'text)) 3)
+      ((eq ty 'bytes) 4)
+      (t -1)))
 
   ;; Map canonical byte tag (0..4) back to ColDef symbol type, or nil if invalid.
   (def- tag-to-col-type ((tag i64)) -> (? sym)
@@ -321,7 +323,7 @@
                                (fx+ tag (if (dbt/coldef-nullable c) 256 0)))
                              fl))
              ((s1 !strbuf) (if hm (strbuf-push-u32! s0 (val/collimit-max-bytes lim)) s0))
-             ((s2 !strbuf) (if hr (push-i61! (push-i61! s1 (val/collimit-min-int lim))
+             ((s2 !strbuf) (if hr (strbuf-push-u64! (strbuf-push-u64! s1 (val/collimit-min-int lim))
                                              (val/collimit-max-int lim)) s1)))
         (push-adsc-cols! s2 (cdr cs) cids lims (fx+ i 1)))))
 
@@ -359,7 +361,7 @@
                                (val/mobiletable-extra-local-structs mt))
                              (len cols)))
              ((s1 !strbuf) (push-adsc-cols! s0 cols (val/mobiletable-col-ids mt) (val/mobiletable-limits mt) 0))
-             ((s2 !strbuf) (push-adsc-idxs! (push-u16! s1 (len mis)) mis)))
+             ((s2 !strbuf) (push-adsc-idxs! (strbuf-push-u16! s1 (len mis)) mis)))
         (push-adsc-tables! s2 (cdr mts)))))
 
   ;; Encode a validated list of MobileTables and schema-version into canonical ADSC v1 bytes.
@@ -370,9 +372,7 @@
            ((res/Err _) (res/Err (CodecSchemaErr)))
            ((res/Ok nt)
             (let* ((sorted (if (fx> nt 1) (sort-mts tables nil) tables))
-                   ((s0 !strbuf) (push-u16! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 256)
-                                                                                                  "ADSC")
-                                                                                (ADSC-VERSION))
+                   ((s0 !strbuf) (strbuf-push-u16! (strbuf-push-u32! (strbuf-push-u64! (strbuf-new 256) (ADSC-HEADER))
                                                               schema-ver)
                                             nt))
                    ((s1 !strbuf) (push-adsc-tables! s0 sorted)))
@@ -401,8 +401,8 @@
                    (let ((mb (if hm (bytes-u32-at raw p2) 0)) (p3 (if hm (fx+ p2 4) p2)))
                      (if (and hr (fx> (fx+ p3 16) end))
                        (values nil cids lims -1)
-                       (bind (mn okm) (if hr (read-i61 raw p3) (values 0 t))
-                         (bind (mx okx) (if hr (read-i61 raw (fx+ p3 8)) (values 0 t))
+                       (bind (mn okm) (if hr (read-i61-word raw p3) (values 0 t))
+                         (bind (mx okx) (if hr (read-i61-word raw (fx+ p3 8)) (values 0 t))
                            (if (or (not okm) (not okx))
                              (values nil cids lims -1)
                              (dec-adsc-cols raw (if hr (fx+ p3 16) p3) end (fx+ i 1) ncols
@@ -474,16 +474,16 @@
   ;; Decode canonical ADSC and fingerprint the parsed schema, including the empty schema.
   (def adsc-decode ((raw str)) -> (res/Result AdscPayload CodecErr)
     (let ((n (len raw)))
-      (if (or (fx< n 14) (not (string-eq-at raw 0 "ADSC")) (not (fx= (bytes-u32-at raw 4) (ADSC-VERSION))))
-        (sl/dbm-err (CodecBadPayload) "")
+      (if (or (fx< n 14) (not (u64= (bytes-u64-at raw 0) (ADSC-HEADER))))
+        (res/Err (CodecBadPayload))
         (let ((sver (bytes-u32-at raw 8)) (nt (bytes-u16-at raw 12)))
           (if (or (fx< sver 1) (fx> nt (val/MAX-TABLES)))
-            (sl/dbm-err (CodecBadPayload) "")
+            (res/Err (CodecBadPayload))
             (let ((mts (dec-adsc-tables raw 14 n nt 0 nil)))
               (if (and (null mts) (or (not (fx= nt 0)) (not (fx= n 14))))
-                (sl/dbm-err (CodecBadPayload) "")
+                (res/Err (CodecBadPayload))
                 (match (val/schema-fingerprint mts)
-                  ((res/Err _) (sl/dbm-err (CodecSchemaErr) ""))
+                  ((res/Err _) (res/Err (CodecSchemaErr)))
                   ((res/Ok fp) (res/Ok (make-adscpayload sver mts fp)))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -498,13 +498,13 @@
         ((OpPut tid row)
          (let* (((s1 !strbuf) (strbuf-push-byte! sb 1))
                 ((s2 !strbuf) (strbuf-push-u32! s1 tid))
-                ((s3 !strbuf) (push-i61! s2 (dbt/dbrow-pk row)))
+                ((s3 !strbuf) (strbuf-push-u64! s2 (dbt/dbrow-pk row)))
                 ((s4 !strbuf) (push-row-vals! s3 (dbt/dbrow-vals row))))
            (push-ops! s4 (cdr ops))))
         ((OpDel tid pk)
          (let* (((s1 !strbuf) (strbuf-push-byte! sb 2))
                 ((s2 !strbuf) (strbuf-push-u32! s1 tid))
-                ((s3 !strbuf) (push-i61! s2 pk)))
+                ((s3 !strbuf) (strbuf-push-u64! s2 pk)))
            (push-ops! s3 (cdr ops)))))))
 
   ;; True iff DbVal v is valid for canonical encoding (finite f64, valid RFC 3629 UTF-8 text, <= MAX-ROW-BYTES).
@@ -515,8 +515,8 @@
       ((dbt/DbReal r) (dbt/db-f64-finite-p r))
       ((dbt/DbBool _) t)
       ((dbt/DbText s)
-       (and (fx<= (len s) (val/MAX-ROW-BYTES)) (sl/dbm-utf8-valid-p s)))
-      ((dbt/DbBytes b) (fx<= (len b) (val/MAX-ROW-BYTES)))))
+       (and (fx<= (string-length s) (val/MAX-ROW-BYTES)) (sl/dbm-utf8-valid-p s)))
+      ((dbt/DbBytes b) (fx<= (string-length b) (val/MAX-ROW-BYTES)))))
 
   ;; True iff every DbVal in vs[i..n) is valid for canonical encoding (100% tail-recursive).
   (def valid-vals-p ((vs (vec dbt/DbVal)) (i i64) (n i64)) -> bool
@@ -548,7 +548,7 @@
           (res/Ok (strbuf-to-str s1))))))
 
   ;; Exact encoded byte size of DbVals[i..n) for ADMW (bool-sz=2) or ADMR Mv (bool-sz=1) (100% tail-recursive).
-  (def- vals-enc-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (bool-sz i64) (acc i64)) -> i64
+  (def vals-enc-size ((vs (vec dbt/DbVal)) (i i64) (n i64) (bool-sz i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
       (let ((sz (match (vec-ref vs i)
@@ -556,8 +556,8 @@
                   ((dbt/DbInt _) 9)
                   ((dbt/DbReal _) 9)
                   ((dbt/DbBool _) bool-sz)
-                  ((dbt/DbText s) (fx+ 5 (len s)))
-                  ((dbt/DbBytes b) (fx+ 5 (len b))))))
+                  ((dbt/DbText s) (fx+ 5 (string-length s)))
+                  ((dbt/DbBytes b) (fx+ 5 (string-length b))))))
         (vals-enc-size vs (fx+ i 1) n bool-sz (fx+ acc sz)))))
 
   ;; Push already-validated WriteOps directly into sb as canonical ADMW v1 op records (100% tail-recursive).
@@ -585,15 +585,11 @@
                (tot (fx+ plen 24)))
           (if (or (fx> tot max-frame-bytes) (fx> tot 3670016))
             (res/Err (CodecBadArg))
-            (let* (((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) 1) lsn))
-                   (h16 (strbuf-to-str sbh))
-                   (hcrc (crc32c-str (crc32c-str 0 salt 0 8) h16 0 16))
+            (let* (((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-new (fx- tot 4))
+                                                                       (fxor plen 4294967296)) lsn))
+                   (hcrc (crc32c-str (crc32c-str 0 salt 0 8) (strbuf-to-str sbh) 0 16))
                    ((sb0 !strbuf) (strbuf-push-u32!
-                                    (strbuf-push-u32!
-                                      (strbuf-push-str!
-                                        (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx- tot 4)) h16) hcrc)
-                                        "ADMW")
-                                      (ADMW-VERSION))
+                                    (strbuf-push-u64! (strbuf-push-u32! sbh hcrc) (ADMW-HEADER))
                                     nops))
                    (raw0 (strbuf-to-str (push-ops! sb0 ops)))
                    (fcrc (crc32c-str hcrc raw0 20 plen)))
@@ -636,13 +632,13 @@
   (def admw-decode ((raw str)) -> (res/Result (list WriteOp) CodecErr)
     (let ((n (len raw)))
       (cond
-        ((or (fx< n 12) (not (string-eq-at raw 0 "ADMW")) (not (fx= (bytes-u32-at raw 4) (ADMW-VERSION))))
-         (sl/dbm-err (CodecBadPayload) raw))
+        ((or (fx< n 12) (not (u64= (bytes-u64-at raw 0) (ADMW-HEADER))))
+         (res/Err (CodecBadPayload)))
         (t (let ((nops (bytes-u32-at raw 8)))
              (if (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS)) (fx> nops (fx- n 12)))
-               (sl/dbm-err (CodecBadPayload) raw)
+               (res/Err (CodecBadPayload))
                (let ((ops (dec-ops-loop raw 12 n nops nil)))
-                 (if (null ops) (sl/dbm-err (CodecBadPayload) raw) (res/Ok ops)))))))))
+                 (if (null ops) (res/Err (CodecBadPayload)) (res/Ok ops)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADMM v1 Migrate Frame Payload Codec (ADML-OP-MIGRATE, section 6.9)
@@ -651,7 +647,7 @@
   ;; Validate the same ADSC wire header and tables as adsc-decode, without fingerprinting them.
   (def- admm-schema-error ((raw str)) -> (? CodecErr)
     (let ((n (len raw)))
-      (if (or (fx< n 14) (not (string-eq-at raw 0 "ADSC")) (not (fx= (bytes-u32-at raw 4) (ADSC-VERSION))))
+      (if (or (fx< n 14) (not (u64= (bytes-u64-at raw 0) (ADSC-HEADER))))
         (CodecBadPayload)
         (let ((sver (bytes-u32-at raw 8)) (nt (bytes-u16-at raw 12)))
           (if (or (fx< sver 1) (fx> nt (val/MAX-TABLES)))
@@ -671,7 +667,7 @@
         (if (not (null err))
           (res/Err err)
           (let* ((tot (fx+ 16 (len adsc-bytes)))
-                 ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new tot) "ADMM") (ADMM-VERSION)))
+                 ((s0 !strbuf) (strbuf-push-u64! (strbuf-new tot) (ADMM-HEADER)))
                  ((s1 !strbuf) (strbuf-push-u32! s0 (if rebuild-flag 1 0)))
                  ((s2 !strbuf) (strbuf-push-str! (strbuf-push-u32! s1 target-tid) adsc-bytes)))
             (res/Ok (strbuf-to-str s2)))))))
@@ -680,15 +676,15 @@
   (def admm-decode ((raw str)) -> (res/Result AdmmPayload CodecErr)
     (let ((n (len raw)))
       (cond
-        ((or (fx< n 30) (not (string-eq-at raw 0 "ADMM")) (not (fx= (bytes-u32-at raw 4) (ADMM-VERSION))))
-         (sl/dbm-err (CodecBadPayload) raw))
+        ((or (fx< n 30) (not (u64= (bytes-u64-at raw 0) (ADMM-HEADER))))
+         (res/Err (CodecBadPayload)))
         (t (let ((rf (bytes-u32-at raw 8))
                  (tid (bytes-u32-at raw 12)))
              (if (or (fx> rf 1) (fx< tid 1) (fx> tid 2147483647))
-               (sl/dbm-err (CodecBadPayload) raw)
+               (res/Err (CodecBadPayload))
                (let ((sb (sub raw 16 n)))
                  (match (adsc-decode sb)
-                   ((res/Err e) (sl/dbm-err e raw))
+                   ((res/Err e) (res/Err e))
                    ((res/Ok sc) (res/Ok (make-admmpayload (fx= rf 1) tid sb sc)))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -702,7 +698,7 @@
       (let* ((r (car rows))
              (vs (dbt/dbrow-vals r))
              (nc (vec-len vs))
-             ((s1 !strbuf) (push-u16! (push-i61! sb (dbt/dbrow-pk r)) nc))
+             ((s1 !strbuf) (strbuf-push-u16! (strbuf-push-u64! sb (dbt/dbrow-pk r)) nc))
              ((s2 !strbuf) (push-vals! s1 vs 0 nc)))
         (push-adrs-rows! s2 (cdr rows)))))
 
@@ -759,8 +755,7 @@
              (let* (((s0 !strbuf) (strbuf-push-u32!
                                     (strbuf-push-str!
                                       (strbuf-push-u32!
-                                        (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ 64 slen)) "ADRS")
-                                                          (ADRS-VERSION))
+                                        (strbuf-push-u64! (strbuf-new (fx+ 64 slen)) (ADRS-HEADER))
                                         slen)
                                       adsc-bytes)
                                     nt))
@@ -802,26 +797,26 @@
   (def adrs-decode ((raw str)) -> (res/Result AdrsPayload CodecErr)
     (let ((n (len raw)))
       (cond
-        ((or (fx< n 30) (not (string-eq-at raw 0 "ADRS")) (not (fx= (bytes-u32-at raw 4) (ADRS-VERSION))))
-         (sl/dbm-err (CodecBadPayload) raw))
+        ((or (fx< n 30) (not (u64= (bytes-u64-at raw 0) (ADRS-HEADER))))
+         (res/Err (CodecBadPayload)))
         (t (let ((slen (bytes-u32-at raw 8)))
              (if (or (fx< slen 14) (fx> slen (fx- n 16)))
-               (sl/dbm-err (CodecBadPayload) raw)
+               (res/Err (CodecBadPayload))
                (let ((sb (sub raw 12 (fx+ 12 slen))) (p (fx+ 12 slen)))
                  (match (adsc-decode sb)
-                   ((res/Err e) (sl/dbm-err e raw))
+                   ((res/Err e) (res/Err e))
                    ((res/Ok sc)
                     (let ((nt (bytes-u32-at raw p)))
                       (cond
-                        ((fx> nt (val/MAX-TABLES)) (sl/dbm-err (CodecBadPayload) ""))
+                        ((fx> nt (val/MAX-TABLES)) (res/Err (CodecBadPayload)))
                         ((fx= nt 0)
                          (if (fx= (fx+ p 4) n)
                            (res/Ok (make-adrspayload sb sc nil))
-                           (sl/dbm-err (CodecBadPayload) "")))
+                           (res/Err (CodecBadPayload))))
                         (t
                          (let ((trs (dec-adrs-tables raw (fx+ p 4) n nt 0 (adscpayload-tables sc) nil)))
                            (if (null trs)
-                             (sl/dbm-err (CodecBadPayload) "")
+                             (res/Err (CodecBadPayload))
                              (res/Ok (make-adrspayload sb sc trs))))))))))))))))
 
   ;; Delegate schema-migration and table-equality checks to db_mobile.validate so sync avoids importing codec.
@@ -836,10 +831,10 @@
   ;; Validate column values against cols/limits/pk in one pass without allocating a copy vector; returns exact
   ;; encoded row byte size >= 0, -1 on any validation failure, or -2 when a DbReal needs -0.0 canonicalization.
   (def- fast-val-cols-loop ((cols (list dbt/ColDef)) (limits (vec val/ColLimit)) (vs (vec dbt/DbVal))
-                            (pk-idx i64) (pk-col str) (pk i64) (i i64) (used i64)) -> i64
+                            (pk-idx i64) (pk-col str) (pk i64) (n i64) (i i64) (used i64)) -> i64
     (cond
-      ((null cols) (if (fx= i (vec-len vs)) used -1))
-      ((fx>= i (vec-len vs)) -1)
+      ((null cols) (if (fx= i n) used -1))
+      ((fx>= i n) -1)
       (t
        (let* ((col (car cols)) (is-pk (fx= i pk-idx)) (lim (vec-ref limits i))
               (tg (col-type-tag (dbt/coldef-type col))))
@@ -860,7 +855,7 @@
                        (t 9)))
                     ((dbt/DbBool _) (if (fx= tg 2) 2 -1))
                     ((dbt/DbText s)
-                     (let ((sn (len s)))
+                     (let ((sn (string-length s)))
                        (if (or (not (fx= tg 3))
                                (and (val/collimit-has-max-bytes lim) (fx> sn (val/collimit-max-bytes lim)))
                                (fx> (fx+ 5 sn) (fx- (val/MAX-ROW-BYTES) used)))
@@ -868,12 +863,13 @@
                          (let ((j (bytes-find-non-ascii s 0)))
                            (if (or (fx= j sn) (sl/dbm-utf8-range-p s j sn)) (fx+ 5 sn) -1)))))
                     ((dbt/DbBytes b)
-                     (if (or (not (fx= tg 4))
-                             (and (val/collimit-has-max-bytes lim) (fx> (len b) (val/collimit-max-bytes lim))))
-                       -1 (fx+ 5 (len b)))))))
+                     (let ((bn (string-length b)))
+                       (if (or (not (fx= tg 4))
+                               (and (val/collimit-has-max-bytes lim) (fx> bn (val/collimit-max-bytes lim))))
+                         -1 (fx+ 5 bn)))))))
              (if (or (fx< sz 0) (fx> sz (fx- (val/MAX-ROW-BYTES) used)))
                (if (fx= sz -2) -2 -1)
-               (fast-val-cols-loop (cdr cols) limits vs pk-idx pk-col pk (fx+ i 1) (fx+ used sz)))))))))
+               (fast-val-cols-loop (cdr cols) limits vs pk-idx pk-col pk n (fx+ i 1) (fx+ used sz)))))))))
 
   ;; Zero-alloc single-pass validation + exact encoded byte-size computation for a row against pre-extracted table
   ;; metadata; returns encoded size >= 0, -1 on validation error, or -2 when -0.0 canonicalization fallback is needed.
@@ -884,7 +880,7 @@
       (if (or (not (dbt/db-i61-valid-p pk)) (not (fx= (vec-len vs) ncols)) (not (fx= (vec-len limits) ncols))
               (u64>= pk-idx ncols) (u64> base (val/MAX-ROW-BYTES)))
         -1
-        (fast-val-cols-loop cols limits vs pk-idx pk-col pk 0 base))))
+        (fast-val-cols-loop cols limits vs pk-idx pk-col pk ncols 0 base))))
 
   ;; Minimum live rows in a 64-slot PK chunk before creating a chunk vector or PackedChunk.
   (def- CHUNK-PACK-MIN-ROWS () -> i64 8)
@@ -966,8 +962,8 @@
       ((dbt/DbBool b) (strbuf-push-byte! sb (if b 2 1)))
       ((dbt/DbInt n) (strbuf-push-u64! (strbuf-push-byte! sb 3) n))
       ((dbt/DbReal f) (strbuf-push-f64! (strbuf-push-byte! sb 4) (val/canonicalize-f64 f)))
-      ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (len s)) s))
-      ((dbt/DbBytes bs) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 6) (len bs)) bs))))
+      ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 5) (string-length s)) s))
+      ((dbt/DbBytes bs) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 6) (string-length bs)) bs))))
 
   ;; Push DbVals[i..n) directly as ADMR Mv wire bytes into sb (100% tail-recursive).
   (def- push-mv-vals-pack! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
@@ -1000,7 +996,7 @@
                         ((s6 !strbuf) (strbuf-push-u64! s5 v0))
                         ((s7 !strbuf) (strbuf-push-u56! s6 (fxor 3 (fxshl (fxand v1 281474976710655) 8))))
                         ((s8 !strbuf) (strbuf-push-u56! s7 (fxor (fxor (fxand (fxshr v1 48) 65535) 327680)
-                                                                 (fxshl (len v2) 24)))))
+                                                                 (fxshl (string-length v2) 24)))))
                    (strbuf-push-str! s8 v2)))
                 (_ (push-row-mv-pack-gen! sb r vs nc))))
              (_ (push-row-mv-pack-gen! sb r vs nc))))
@@ -1060,7 +1056,7 @@
                      (apply-slots-to-chunk delta base slots (chunk-copy-mut! old-cv))
                      (fill-chunk-from-delta delta base 0 (vec-make 64 nil))))
                (old-b (if existing (fx+ (CHUNK-VEC-BYTES) (packed-chunk-charge old-pc)) 0))
-               (sup1 (if existing (add-u60 sup old-b) sup))
+               (sup1 (if existing (sl/dbm-add-u60 sup old-b) sup))
                (remaining (fx- chb old-b)))
           (bind (cnt pc) (if repack (pack-chunk-single-pass cv)
                            (values (count-chunk-live cv 0 0) nil))
@@ -1069,7 +1065,7 @@
               ((fx= cnt 0) (values (del chunks cid) (replace-packed-chunk pchunks cid old-pc nil) remaining sup1))
               (t (values (put chunks cid cv)
                          (if (and (not existing) (null pc)) pchunks (replace-packed-chunk pchunks cid old-pc pc))
-                         (add-u60 remaining (fx+ (CHUNK-VEC-BYTES) (packed-chunk-charge pc)))
+                         (sl/dbm-add-u60 remaining (fx+ (CHUNK-VEC-BYTES) (packed-chunk-charge pc)))
                          sup1))))))))
 
   ;; Flush each dirty chunk id in cids ONCE using HAMT dirty map (non-monotone fallback; tail-rec).
@@ -1210,7 +1206,7 @@
                    (split-chunk-runs rest sp cm chb)
                    (bind (sp1 cv) (move-chunk-rows pks n sp (vec-make 64 nil))
                      (split-chunk-runs rest sp1 (put cm cid cv)
-                                       (add-u60 chb (CHUNK-VEC-BYTES))))))))))))
+                                       (sl/dbm-add-u60 chb (CHUNK-VEC-BYTES))))))))))))
 
   ;; Partition a row map into disjoint sparse delta-rows, dense 64-slot delta-chunks, and exact chunk-heap-bytes.
   (def split-map-to-chunks-charged ((rmap (map i64 dbt/DbRow)))
@@ -1296,11 +1292,11 @@
            (old-b (fx+ (if (null ocv) 0 (CHUNK-VEC-BYTES)) (packed-chunk-charge opc))))
       (if (and (null ocv) (null ncv))
         (cons pchunks (cons chb sup))
-        (let* ((sup1 (if (null ocv) sup (add-u60 sup old-b)))
+        (let* ((sup1 (if (null ocv) sup (sl/dbm-add-u60 sup old-b)))
                (pc (if (and (not (null ncv)) (or (null ocv) (fx>= touches (CHUNK-PACK-MIN-ROWS))))
                      (pack-chunk-mv ncv) nil))
                (remaining (fx- chb old-b))
-               (new-b (if (null ncv) remaining (add-u60 remaining (fx+ (CHUNK-VEC-BYTES) (packed-chunk-charge pc))))))
+               (new-b (if (null ncv) remaining (sl/dbm-add-u60 remaining (fx+ (CHUNK-VEC-BYTES) (packed-chunk-charge pc))))))
           (cons (replace-packed-chunk pchunks cid opc pc) (cons new-b sup1))))))
 
   ;; Finalize unique dirty pairs list directly without HAMT (100% tail-recursive; single pair return, zero _rmv).
