@@ -21,6 +21,7 @@
 
 (import parity.assertions)
 (import parity.probes)
+(import parity.ui_store)
 (import arm64_min_mods.support :only (sum-fails))
 (import str :as s)
 
@@ -57,6 +58,16 @@
 (def- slot-after ((hay str) (anchor str) (mark str)) -> str
   (slot-after-n hay anchor mark 0))
 
+;; One contract-table row: the slot MARK of the SKIP-th ANCHOR record in HAY
+;; must hold WANT. Prints the first failing line; returns 0/1.
+(def- chk ((label str) (hay str) (anchor str) (mark str) (want str) (skip i64)) -> i64 !io
+  (let* ((got (slot-after-n hay anchor mark skip)))
+    (if (equal got want)
+      0
+      (progn
+        (print-err (cat "[FAIL] ev-fields " label ": got \"" got "\" want \"" want "\""))
+        1))))
+
 ;; Expect the kind-18 Swift record to deliver the caller params: code in
 ;; arg0, arg1 in arg1U (arg1 itself never reaches the wire), arg2, text.
 (def- sw-kind18-fields ((sw str)) -> i64 !io
@@ -73,6 +84,17 @@
         (print-err (cat "[FAIL] ev-fields swift native slots: got arg0=\"" a0
                         "\" arg1U=\"" a1u "\" arg2=\"" a2 "\" text=\"" tx "\""))
         1))))
+
+;; Text between the first START at/after the first ANCHOR and the next END.
+;; Assert HAY holds PREFIX right after the first ANCHOR. Returns 0/1.
+(def- prefix-after ((label str) (hay str) (anchor str) (prefix str)) -> i64 !io
+  (let* ((a (str-find-idx hay anchor 0)))
+    (if (< a 0)
+      (progn (print-err (cat "[FAIL] ev-fields " label ": anchor missing")) 1)
+      (let* ((got (sub hay (+ a (len anchor)) (+ (+ a (len anchor)) (len prefix)))))
+        (if (equal got prefix)
+          0
+          (progn (print-err (cat "[FAIL] ev-fields " label ": got \"" got "\"")) 1))))))
 
 ;; Text between the first START at/after the first ANCHOR and the next END.
 (def- between-after ((hay str) (anchor str) (start str) (end str)) -> str
@@ -270,6 +292,45 @@
     (check-struct sw "PendingJump")
     (check-struct sw "StaleJumpEntry")
     (check-struct sw "QueuedEvent"))))
+;; Contract table over the full probe: every pinned slot must hold its value.
+;; Swift and Kotlin send no viewport height on scroll records and Kotlin sends
+;; no scroll generation on lazy scrolls; those gap slots stay unpinned (an
+;; ordinary scroll view carries arg4U 0 on every path, which stays pinned).
+(def- table-checks ((sw str) (kt str)) -> i64 !io
+  (sum-fails (list
+    (chk "sw viewport scale" sw "AmEvRec(kind: 1," "arg0: " "scQ4" 1)
+    (chk "sw viewport w" sw "AmEvRec(kind: 1," "arg1: " "wQ4" 1)
+    (chk "sw viewport h" sw "AmEvRec(kind: 1," "arg2: " "hQ4" 1)
+    (chk "sw viewport safe-top" sw "AmEvRec(kind: 1," "arg3U: " "stQ4" 1)
+    (chk "sw viewport safe-bot" sw "AmEvRec(kind: 1," "arg4U: " "sbQ4" 1)
+    (chk "sw viewport gen" sw "AmEvRec(kind: 1," "auxSeq: " "nextGen" 1)
+    (chk "sw text rev" sw "AmEvRec(kind: 4," "arg1: " "Swift.Int32(bitPattern: nextR)" 0)
+    (chk "sw text bytes" sw "AmEvRec(kind: 4," "strBytes: " "bs)" 0)
+    (chk "sw toggle" sw "AmEvRec(kind: 5," "arg1: " "Swift.Int32(bitPattern: v)" 1)
+    (chk "sw switch toggle" sw "AmEvRec(kind: 5," "arg1: " "Swift.Int32(bitPattern: v)" 0)
+    (chk "sw lazy scroll offset" sw "AmEvRec(kind: 6," "arg0: " "clamped" 0)
+    (chk "sw lazy scroll velocity" sw "AmEvRec(kind: 6," "arg2: " "velocityQ4" 0)
+    (chk "sw lazy scroll gen" sw "AmEvRec(kind: 6," "arg4U: " "scrollGen" 0)
+    (chk "sw lazy scroll seq" sw "AmEvRec(kind: 6," "auxSeq: " "nextSeq" 0)
+    (chk "sw scrollview no-gen" sw "AmEvRec(kind: 6," "arg4U: " "0" 1)
+    (chk "sw navpop depth" sw "AmEvRec(kind: 7," "arg1: " "depth" 0)
+    (chk "sw timer id" sw "AmEvRec(kind: 8," "arg1: " "Swift.Int32(bitPattern: receipt.effectId)" 0)
+    (chk "sw refresh pull" sw "AmEvRec(kind: 12," "arg0: " "1024" 0)
+    (chk "sw insets left" sw "AmEvRec(kind: 13," "arg1: " "slQ4" 1)
+    (chk "sw insets right" sw "AmEvRec(kind: 13," "arg2: " "srQ4" 1)
+    (chk "sw insets keyboard" sw "AmEvRec(kind: 13," "arg3U: " "kbQ4" 1)
+    (chk "sw gesture arg0" sw "AmEvRec(kind: kind" "arg0: " "arg0" 0)
+    (chk "sw gesture arg1" sw "AmEvRec(kind: kind" "arg1: " "arg1" 0)
+    (chk "sw gesture arg4" sw "AmEvRec(kind: kind" "arg4U: " "arg4" 0)
+    (chk "kt text rev" kt "dispatchUI(4" "arg1 = " "rev" 0)
+    (chk "kt text bytes" kt "dispatchUI(4" "text = " "nv" 0)
+    (chk "kt toggle" kt "dispatchUI(5" "arg1 = " "if (v) 1L else 0L" 0)
+    (chk "kt swipe dir" kt "dispatchUI(11" "arg1 = " "dir" 0)
+    (chk "kt swipe dy" kt "dispatchUI(11" "arg2 = " "dyQ4" 0)
+    (chk "kt swipe elapsed" kt "dispatchUI(11" "arg4 = " "rawElapsed" 0)
+    (prefix-after "kt gesture passthrough" kt "dispatchUIInner(evKind, targetMountId, handlerId" ", arg0, arg1, arg2, arg4, text, strBytes")
+  )))
+
 ;; Run every field check; return the number of failures.
 (def check-ev-field-parity () -> i64 (!io !fs !fs-ro)
   (let* ((sw (sw-emit-ui (probe-src) "EvN" 2))
@@ -284,8 +345,14 @@
     (let* ((f4 (if (equal rt "") 1 (kt-arg1-mask rt))))
       (if (equal rt "")
         (print-err "[FAIL] ev-fields kotlin runtime emission empty"))
-      (let ((f5 (struct-checks sw)))
-        (+ f1 (+ f2 (+ f3 (+ f4 f5))))))))
+      (let* ((f5 (struct-checks sw))
+             (sw2 (sw-emit-ui (ui-store-probe-src) "EvT" 2))
+             (fs2 (kt-emit-ui (ui-store-probe-src) "EvT" "ev.t"))
+             (kt2 (find-kt-content fs2 "EvTUi.kt"))
+             (f6 (if (equal kt2 "") 1 (table-checks sw2 kt2))))
+        (if (equal kt2 "")
+          (print-err "[FAIL] ev-fields full-probe kotlin emission empty"))
+        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 f6)))))))))
 
 ;; Entry point: exit 0 on all-pass.
 (def main () -> i64 (!io !fs !fs-ro)
