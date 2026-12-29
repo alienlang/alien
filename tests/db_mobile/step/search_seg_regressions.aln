@@ -9,7 +9,8 @@
   (import step.search_seg_fixtures)
   (import step.search_seg_edits)
   (import step.search_seg_checkpoint)
-  (export g7-round2-regressions g8-open-view-and-compact-encode-parity g9-hostile-view-and-multiblock-m3 g10-search-seg-err-reexports)
+  (export g7-round2-regressions g8-open-view-and-compact-encode-parity
+    g9-hostile-view-and-multiblock-m3 g10-search-seg-err-reexports g17-encode-and-reopen-bounds)
 
 
   ;; Group 7: terms over 1 KiB, forged segments, omitted adjustments, a foreign TermInfo, and budgeted merges.
@@ -127,4 +128,65 @@
             (cons (sseg/SsegEnvelopeErr) 13))
       (lambda ((r (pair sseg/SearchSegErr i64))) -> bool (fx= (sseg/search-seg-err-code (car r)) (cdr r)))
       (lambda ((r (pair sseg/SearchSegErr i64))) -> i64 (fx+ 1000 (cdr r)))))
+
+  ;; A copy of sg with other postings, which the encoder has to check against its docs and terms.
+  (def- with-postings ((sg srch/SearchSeg) (ps (vec (vec srch/Posting)))) -> srch/SearchSeg
+    (srch/make-searchseg (srch/searchseg-seg-id sg) (srch/searchseg-docs sg)
+                         (srch/searchseg-doc-terms sg) (srch/searchseg-pk-to-ord sg)
+                         (srch/searchseg-terms sg) ps (srch/searchseg-pref12-postings sg)
+                         (srch/searchseg-pref12-top200 sg) (srch/searchseg-deleted sg)
+                         (srch/searchseg-term-del-adj sg)))
+
+  ;; Group 17: the encoder keeps its frequency and term-size limits, a compact segment keeps the
+  ;; rank column it was built with, a deletion record carries no zero adjustment, and persisted
+  ;; segments do not reopen under another table. Each refusal has a valid control beside it.
+  (def g17-encode-and-reopen-bounds () -> i64
+    (let* ((sd (mk-def 17 1 t t)) (rows (list (row 10 "alpha" "" 10) (row 20 "beta" "" 20)))
+           (idx (flush-rows (new-index sd) rows)) (sg (seg-of idx))
+           (del (seg-of (srch/search-delete idx 10)))
+           (bulk (seg-of (need "17" (srch/search-bulk-load sd rows))))
+           (tf-seg (lambda ((tf i64)) -> srch/SearchSeg
+                     (with-postings sg (vec (vec (srch/make-posting 0 1 (vec tf 0)))
+                                            (vec-ref (srch/searchseg-postings sg) 1)))))
+           ;; The same definition, except that its static rank reads column 3 instead of column 2.
+           (other-rank (srch/make-searchdef 17 1 (srch/searchdef-fields sd)
+                                            (srch/make-staticrankspec t 3 t)))
+           (zero-adj (with-maps 1 del (srch/searchseg-pref12-postings del)
+                                (srch/searchseg-pref12-top200 del) (srch/searchseg-deleted del)
+                                (put (srch/searchseg-term-del-adj del) "beta" 0)))
+           (long-seg (lambda ((n i64)) -> srch/SearchSeg
+                       (one-seg sd (list (row 10 (repeat "a" n (strbuf-new n)) "" 10))))))
+      (steps
+        ;; A frequency at the format limit round-trips exactly, and one past it does not encode.
+        (ok raw 1701 (sseg/search-seg-encode sd (tf-seg 4194304)))
+        (ok v 1701 (sseg/search-seg-open raw))
+        (let ti (sseg/search-seg-view-find-term v "alpha"))
+        (no 1701 (null ti))
+        (is 1701 (sseg/search-seg-view-posting-tfs v ti 0) (vec 4194304 0)
+            1702 (err-code (sseg/search-seg-encode sd (tf-seg 4194305))) 8)
+        ;; So does a term of exactly 1 MiB, while one byte more is refused by the encoder itself.
+        ;; Looking the full term up catches an encoder that drops or alters its last byte.
+        (let max-term (repeat "a" 1048576 (strbuf-new 1048576)))
+        (ok wide 1703 (sseg/search-seg-encode sd (one-seg sd (list (row 10 max-term "" 10)))))
+        (ok wv 1703 (sseg/search-seg-open wide))
+        (no 1703 (null (sseg/search-seg-view-find-term wv max-term)))
+        (is 1703 (sseg/search-seg-view-term-count wv) 1
+            1704 (err-code (sseg/search-seg-encode sd (long-seg 1048577))) 8)
+        ;; A compact segment encodes under its own definition, but not when the rank column moves.
+        (ok _bulk 1705 (sseg/search-seg-encode sd bulk))
+        (is 1706 (err-code (sseg/search-seg-encode other-rank bulk)) 10)
+        ;; Deleting doc 0 adjusts "alpha" only, so a zero adjustment for live "beta" fails.
+        (ok d1 1707 (sseg/search-del-encode sd del))
+        (ok dr 1707 (sseg/search-del-decode d1))
+        (is 1707 (sseg/searchdelrec-deleted-count dr) 1
+            1707 (sseg/searchdelrec-term-del-adj dr) (map "alpha" 1)
+            1708 (err-code (sseg/search-del-encode sd zero-adj)) 11)
+        ;; The persisted index reopens for its own table, and its header refuses another table id.
+        (ok ps 1709 (sseg/search-index-encode-segs idx))
+        (let reopen (lambda ((def srch/SearchDef))
+                        -> (res/Result srch/SearchIndex sseg/SearchSegErr)
+                      (sseg/search-index-reopen def t (srch/search-index-gen idx)
+                                                (srch/search-index-next-seg-id idx) ps)))
+        (ok re 1709 (reopen sd))
+        (is 1709 (srch/search-index-live-n re) 2 1710 (err-code (reopen (mk-def 18 1 t t))) 6))))
 )

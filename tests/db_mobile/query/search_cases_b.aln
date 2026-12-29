@@ -159,7 +159,102 @@
     (h/with-ok ((batch (sr/search-bulk-load sd rows)) (stream (stream-rows sd rows)))
       (and (h/same-matches-p batch stream match-q 10 nil) (h/same-hits-p batch stream score-q opts))))
 
-  ;; Group 10: `search-bulk-load-stream` parity vs `search-bulk-load` on (a) nf=3, (b) tf=16384, (c) duplicate PKs.
+  ;; The bytes of xs. Non-ASCII fixtures are built from bytes, so this source stays ASCII.
+  (def- bytes-of ((xs (list i64))) -> str
+    (if (null xs) "" (cat (bytes-byte (car xs)) (bytes-of (cdr xs)))))
+
+  ;; Two four-byte code points make the widest short prefix there is, at eight bytes. Doc 10's
+  ;; word is exactly that prefix, while doc 20 appends "z" so the same prefix is proper there.
+  ;; Three indexes cover this: A holds only the exact word, B only the proper-prefix form, and
+  ;; C holds both, each with the "alpha beta" control row. Index B is the one that exposes a
+  ;; library which requires the prefix itself to be a dictionary word, since B's dictionary
+  ;; holds no exact eight-byte word. Each exact posting list also rejects a control-row posting.
+  (def- wide-prefix-p () -> bool
+    (let* ((sd (h/one-field 1 1 1.0)) (wide (bytes-of (list 240 160 128 128 240 160 128 129)))
+           (rows-a (list (h/text-row 10 (cat wide " alpha") t) (h/text-row 30 "alpha beta" t)))
+           (rows-b (list (h/text-row 20 (cat wide "z alpha") t) (h/text-row 30 "alpha beta" t)))
+           (rows-c (list (h/text-row 10 (cat wide " alpha") t) (h/text-row 20 (cat wide "z alpha") t)
+                         (h/text-row 30 "alpha beta" t)))
+           (one-case (lambda ((rows (list (pair i64 (vec dbt/DbVal)))) (pks (list i64)) (ords (list i64))) -> bool
+                       (h/with-ok ((base (sr/search-index-new sd)) (bulk (sr/search-bulk-load sd rows)))
+                         (let ((inc (incremental base rows)))
+                           (and (not (null inc)) (fx= (len wide) 8)
+                                (sr/search-seg-pref12-ok-p (car (sr/search-index-segs inc)) (sr/searchdef-rank sd))
+                                (h/text-match-p inc wide 5 pks) (h/same-matches-p bulk inc wide 5 nil)
+                                (h/with-ok ((raw (sseg/search-seg-encode sd (car (sr/search-index-segs inc))))
+                                            (v (sseg/search-seg-open raw)))
+                                  (equal (sseg/search-seg-view-pref12-postings v wide) ords))))))))
+      (and (fx= (len wide) 8)
+           (funcall one-case rows-a (list 10) (list 0))
+           (funcall one-case rows-b (list 20) (list 0))
+           (funcall one-case rows-c (list 10 20) (list 0 1)))))
+
+  ;; Docs i to n that all share "common alpha", prepended to acc in order.
+  (def- common-rows ((i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal)))))
+      -> (list (pair i64 (vec dbt/DbVal)))
+    (if (fx> i n)
+      (reverse acc)
+      (common-rows (fx+ i 1) n (cons (h/fixture-row i "common alpha" nil i) acc))))
+
+  ;; Rows hold 2,501 live docs, and a compact two-token query caches its prefix when want-cache.
+  ;; Checking one index at a time keeps these cases within the wasm32 heap.
+  (def- cache-case-p ((rows (list (pair i64 (vec dbt/DbVal)))) (want-cache bool)) -> bool
+    (let ((sd (h/mk-sdef t t)) (opts (sr/make-searchopts 5 nil 1)))
+      (h/with-ok ((idx (sr/search-bulk-load sd rows))
+                  (q (sr/search-query idx "common alp" opts nil)))
+        (and (fx= (sr/search-index-live-n idx) 2501)
+             (fx= (len (sr/searchqueryresult-hits q)) 5)
+             (if (not want-cache)
+               (null (sr/searchqueryresult-next-cache q))
+               ;; The cache at the limit is a real one, since the next keystroke reuses it.
+               (and (not (null (sr/searchqueryresult-next-cache q)))
+                    (h/with-ok ((next (sr/search-query idx "common alph" opts
+                                                       (sr/searchqueryresult-next-cache q))))
+                      (and (sr/searchqueryresult-cache-hit next)
+                           (fx= (len (sr/searchqueryresult-hits next)) 5)))))))))
+
+  ;; A compact two-token query caches its prefix at 2,500 leading-term candidates, not beyond.
+  ;; Both indexes hold 2,501 live rows, since the at-limit one has a row that doesn't match.
+  (def- cache-candidates-p () -> bool
+    (and (cache-case-p (common-rows 2 2501 (list (h/fixture-row 1 "zebra omega" nil 1))) t)
+         (cache-case-p (common-rows 1 2501 nil) nil)))
+
+  ;; One delete on a mapped segment is unpersisted overlay work, while the clean segment is not.
+  (def- mapped-delete-p () -> bool
+    (let* ((sd (h/mk-sdef t t))
+           (rows (list (h/fixture-row 10 "alpha" nil 10) (h/fixture-row 20 "beta" nil 20))))
+      (h/with-ok ((idx (sr/search-bulk-load sd rows)))
+        (let ((sg (car (sr/search-index-segs idx))))
+          (h/with-ok ((raw (sseg/search-seg-encode sd sg)) (draw (sseg/search-del-encode sd sg))
+                      (v (sseg/search-seg-open raw)) (dr (sseg/search-del-decode draw))
+                      (att (sseg/search-seg-attach-del v dr))
+                      (mapped (sr/search-index-from-segs sd t 1 2
+                                                         (list (sr/make-mapped-searchseg att)))))
+            (let ((cut (sr/search-delete mapped 10)))
+              (and (not (sr/search-index-has-unpersisted-p mapped))
+                   (sr/search-index-has-unpersisted-p cut)
+                   (fx= (sr/search-index-live-n cut) 1) (h/text-match-p cut "alpha" 5 nil)
+                   (h/text-match-p cut "beta" 5 (list 20)))))))))
+
+  ;; Indexing boundaries beside valid controls: typed fields, headroom, and the checks above.
+  (def- indexing-bounds-p () -> bool
+    (let ((sd (h/mk-sdef t t)) (max-id 1152921504605846975))
+      (h/with-ok ((idx (sr/search-index-new sd))
+                  (maxed (sr/search-index-from-segs sd t max-id max-id nil)))
+        (and (fx= (sr/search-index-gen maxed) max-id) (fx= (sr/search-index-live-n maxed) 0)
+             ;; Both counters accept the limit above, and each one past it is refused alone.
+             (fx= (sr/search-index-next-seg-id maxed) max-id)
+             (fx= (h/err-code (sr/search-index-from-segs sd t (fx+ max-id 1) 1 nil)) 1)
+             (fx= (h/err-code (sr/search-index-from-segs sd t 1 (fx+ max-id 1) nil)) 1)
+             ;; A number where the title belongs is a bad argument. The same row as text works,
+             ;; with the body unchanged, so only the title's type differs between the two rows.
+             (fx= (h/err-code (sr/search-put idx 10 (vec (dbt/DbInt 10) (dbt/DbInt 2)
+                                                         (dbt/DbText "beta") (dbt/DbInt 1)) t)) 1)
+             (h/with-ok ((ok (sr/search-put idx 10 (cdr (h/fixture-row 10 "alpha" "beta" 1)) t)))
+               (h/text-match-p ok "alpha" 5 (list 10)))
+             (wide-prefix-p) (cache-candidates-p) (mapped-delete-p)))))
+
+  ;; Group 10: streamed parity for nf=3, tf=16384 and duplicate PKs, plus indexing boundaries.
   (def g-stream-parity-edge-cases () -> bool
     (let* ((opts (sr/make-searchopts 10 nil 1))
            ;; (a) 3-field SearchDef (nf=3):
@@ -184,5 +279,5 @@
                     (h/text-match-p is "staleword" 10 nil)
                     (h/same-matches-p ib is "freshword" 10 nil) (h/same-matches-p ib is "keep" 10 nil)
                     (h/same-hits-p ib is "keep" opts)))))
-      (and nf3-ok tf-ok dup-ok)))
+      (and nf3-ok tf-ok dup-ok (indexing-bounds-p))))
 )
