@@ -1,0 +1,162 @@
+;;; Step decoder boundaries and state propagation through Local and Full requests.
+
+(module step_cases.codec_full_gaps
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.query :as qr)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_local :as loc)
+  (import db_mobile.step_full :as full)
+  (import db_mobile.step_search :as search)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vseg)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (export test-codec-full-gaps)
+
+  ;; Keep the failing assertion visible in native and Wasm suite output.
+  (def- check ((name str) (ok bool)) -> bool
+    (fx/chk (cat "codec/full gaps: " name) ok))
+
+  ;; A malformed field must reject the whole text list, including any valid elements around it.
+  (def- test-text-list () -> bool
+    (let* ((a (pr/MvStr "manifest.0")) (b (pr/MvStr "genesis.adms")) (c (pr/MvStr "log-1.adml"))
+           (good (sc/mv-to-str-list (pr/MvList (vec a b c))))
+           (bad (sc/mv-to-str-list (pr/MvList (vec a (pr/MvBytes "genesis.adms") c)))))
+      (and (check "text list preserves all filenames in order"
+                  (equal good (res/Ok (list "manifest.0" "genesis.adms" "log-1.adml"))))
+           (check "text list rejects a bytes item" (equal bad (res/Err (sc/STATUS-BAD-REQUEST)))))))
+
+  ;; Null selects an unbounded page, and an offset page takes its limit from the last field.
+  (def- test-page-spec () -> bool
+    (let* ((all (sc/mv-to-page-spec (sc/i64-list-to-mv (list 0 0))))
+           (offset (sc/i64-list-to-mv (list 2 17 6 3 2)))
+           (bad (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 17) (pr/MvInt 6) (pr/MvInt 3) (pr/MvNull)))))
+      (and (check "explicit unbounded page" (equal all (qr/PageAll 0)))
+           (check "default unbounded page" (equal (sc/mv-to-page-spec (pr/MvNull)) all))
+           (check "offset page reads its final field"
+                  (equal (sc/mv-to-page-spec offset) (qr/PageOffset (qr/make-snapid 17 6) 3 2)))
+           (check "offset page rejects a noninteger final field" (null (sc/mv-to-page-spec bad))))))
+
+  ;; Use the same immediately published notes fixture in Local and Full.
+  (def- create-notes () -> wire/Request
+    (wire/create-notes 0 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 1 "saltCF01" 7))
+
+  ;; A subscription has separate reply codes for a missing ID and a malformed body.
+  (def- (test-sub-result st) ((call (fn (st wire/Request) (pair st pr/Msg))) (initial st)) -> bool
+    (let* ((cr (funcall call initial (create-notes)))
+           (sub (funcall call (car cr) (wire/subscribe (wire/all-rows))))
+           (id (fx/list-int (cdr sub) 0)) (state (car sub))
+           (snapshot (sc/mv-as-list (pr/msg-body (cdr sub))))
+           (valid (funcall call state (wire/subscription-result id)))
+           (wrong (wire/request (pr/OP-SUBSCRIPTION-RESULT) (pr/MvList (vec (pr/MvStr "1")))))
+           (extra (wire/request (pr/OP-SUBSCRIPTION-RESULT) (sc/i64-list-to-mv (list id 0))))
+           (missing (wire/subscription-result (fx+ id 1))))
+      (and (check "subscription opened" (and (wire/ok (cdr cr)) (wire/ok (cdr sub)) (fx= id 1)))
+           (check "subscription result returns the original snapshot"
+                  (and (wire/ok (cdr valid)) (not (null snapshot)) (fx= (vec-len snapshot) 3)
+                       (equal (pr/msg-body (cdr valid))
+                              (pr/MvList (vec (pr/MvBool nil) (pr/MvInt 0) (vec-ref snapshot 2))))))
+           (check "subscription rejects a two-field body"
+                  (wire/status-is (cdr (funcall call state extra)) (sc/STATUS-BAD-REQUEST)))
+           (check "subscription cannot find an unused numeric ID"
+                  (wire/status-is (cdr (funcall call state missing)) 302))
+           (check "subscription cannot find a one-field text ID"
+                  (wire/status-is (cdr (funcall call state wrong)) 302)))))
+
+  ;; Check both the found flag and the full row after a wire GET.
+  (def- note-reply-p ((msg pr/Msg) (score i64)) -> bool
+    (let ((row (wire/note-row-mv 10 "note" score)))
+      (and (wire/ok msg) (equal (pr/msg-body msg) (pr/MvList (vec (pr/MvBool t) row))))))
+
+  ;; Decode a fixture before comparing the raw and decoded step paths.
+  (def- decode-request ((req wire/Request)) -> pr/Msg
+    (match (pr/admq-decode (fx/encode req) (pr/ADMP-MAX-HEAP-BYTES))
+      ((res/Ok msg) msg)
+      (_ (error "cannot decode request fixture"))))
+
+  ;; A decoded patch cannot act as a delete or cause an incarnation drop on publication.
+  (def- test-local-patch () -> bool
+    (let* ((cr (fx/l-call (fx/local-state) (create-notes)))
+           (w (fx/l-call (car cr) (wire/write-op (wire/note-insert 10 "note" 1))))
+           (p (fx/l-call (car w) (wire/persisted 1))) (state (car p))
+           (bad-op (pr/MvList (vec (pr/MvInt 3) (pr/MvInt 1) (pr/MvInt 10) (pr/MvNull))))
+           (bad-req (wire/write-op bad-op)) (patch-req (wire/write-op (wire/note-score 10 2)))
+           (bad (loc/local-step-msg state (decode-request bad-req)))
+           (good (loc/local-step-msg state (decode-request patch-req)))
+           (up (fx/l-call state (wire/write-op (wire/note-upsert 10 "note" 3))))
+           (pp (fx/l-call (loc/local-stepout-state good) (wire/persisted 2)))
+           (pu (fx/l-call (car up) (wire/persisted 2)))
+           (bad-msg (fx/dec-resp (loc/local-stepout-resp bad)))
+           (good-msg (fx/dec-resp (loc/local-stepout-resp good))))
+      (and (check "patch fixture published the original row"
+                  (and (wire/ok (cdr cr)) (wire/ok (cdr w)) (wire/ok (cdr p))
+                       (note-reply-p (cdr (fx/l-call state (wire/get-note 10))) 1)))
+           (check "decoded patch rejects a non-list patch field"
+                  (wire/status-is bad-msg (sc/STATUS-BAD-REQUEST)))
+           (check "upsert publishes a replacement and drops the old incarnation"
+                  (and (wire/ok (cdr up)) (wire/ok (cdr pu))
+                       (equal (ss/corestate-last-dropped-pks (car pu)) (list (cons 1 10)))
+                       (note-reply-p (cdr (fx/l-call (car pu) (wire/get-note 10))) 3)))
+           (check "decoded patch publishes the update without dropping its incarnation"
+                  (and (wire/ok good-msg) (wire/ok (cdr pp))
+                       (null (ss/corestate-last-dropped-pks (car pp)))
+                       (note-reply-p (cdr (fx/l-call (car pp) (wire/get-note 10))) 2))))))
+
+  ;; Encode a structurally valid empty vector segment with the requested table ID.
+  (def- empty-admh ((tid i64)) -> str
+    (match (vseg/admv-index-new tid 5 (vc/MetricL2) 4 16 100)
+      ((res/Ok ix) (vseg/admv-encode ix))
+      (_ (error "cannot encode empty ADMH fixture"))))
+
+  ;; Legacy inline reopen takes the table ID from the ADMH header when no explicit ID is sent.
+  (def- test-inline-vector-reopen () -> bool
+    (let* ((cr (fx/f-call (fx/full-state) (create-notes)))
+           (good (fx/f-call (car cr) (wire/reopen-vector 5 (empty-admh 1) nil)))
+           (bad (fx/f-call (car cr) (wire/reopen-vector 5 (empty-admh 0) nil))))
+      (and (check "inline empty ADMH reopens with table 1"
+                  (and (wire/ok (cdr cr)) (wire/ok (cdr good))
+                       (equal (pr/msg-body (cdr good)) (sc/i64-list-to-mv (list 0 0)))
+                       (equal (get-or (full/fullstate-vec-tids (car good)) 5 nil) 1)))
+           (check "inline empty ADMH rejects table 0"
+                  (wire/status-is (cdr bad) (sc/STATUS-BAD-REQUEST))))))
+
+  ;; Raw GET clears metadata from the preceding write while retaining the Full handle's owner.
+  (def- test-full-get-metadata () -> bool
+    (let* ((cr (fx/f-call (fx/full-state) (create-notes)))
+           (w (fx/f-call (car cr) (wire/write-op (wire/note-insert 10 "note" 1))))
+           (p (fx/f-call (car w) (wire/persisted 1)))
+           (stage (fx/f-call (car p) (wire/write-op (wire/note-score 10 2))))
+           (state (match (full/full-state-bind-inc (car stage) 41)
+                    ((res/Ok bound) bound)
+                    (_ (error "cannot bind Full handle incarnation"))))
+           (req (wire/get-note 10)) (raw (fx/f-call state req))
+           (msg (decode-request req))
+           (decoded (full/full-step-msg state msg))
+           (core-before (search/searchstate-core (full/fullstate-search state)))
+           (core-after (search/searchstate-core (full/fullstate-search (car raw))))
+           (next (fx/f-call (car raw) (wire/persisted 2))))
+      (and (check "GET fixture has a published row and a staged patch"
+                  (and (wire/ok (cdr cr)) (wire/ok (cdr w)) (wire/ok (cdr p)) (wire/ok (cdr stage))
+                       (fx= (ss/corestate-last-staged-lsn core-before) 2)))
+           (check "decoded GET returns the published row and preserves the owner"
+                  (and (note-reply-p (fx/dec-resp (full/fullstepout-resp decoded)) 1)
+                       (fx= (full/fullstate-owner-inc-id (full/fullstepout-state decoded)) 41)))
+           (check "raw GET returns the published row" (note-reply-p (cdr raw) 1))
+           (check "raw GET clears the staged LSN" (fx= (ss/corestate-last-staged-lsn core-after) 0))
+           (check "raw GET preserves the owner" (fx= (full/fullstate-owner-inc-id (car raw)) 41))
+           (check "raw GET retains the pending write"
+                  (and (wire/ok (cdr next))
+                       (note-reply-p (cdr (fx/f-call (car next) req)) 2))))))
+
+  ;; Exercise the refactored paths from the normal step suite.
+  (def test-codec-full-gaps () -> bool
+    (and (test-text-list)
+         (test-page-spec)
+         (test-sub-result fx/l-call (fx/local-state))
+         (test-sub-result fx/f-call (fx/full-state))
+         (test-local-patch)
+         (test-inline-vector-reopen)
+         (test-full-get-metadata))))
