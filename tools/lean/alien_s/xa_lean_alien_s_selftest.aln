@@ -302,6 +302,575 @@
                                      "--roots" "keep" "--import-prelude"))))
     (and (not (fx= (nth 0 ex) 0)) (xal-str-contains-p (nth 2 ex) "duplicate declaration helper"))))
 
+;; Builds " (p0 Ty) (p1 Ty) ..." for `n` struct fields named `prefix` + index.
+(def- xal-as-mk-slice-16m-fields ((prefix str) (ty str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (xal-as-mk-slice-16m-fields prefix ty (fx+ i 1) n
+      (cons (cat " (" prefix (str i) " " ty ")") acc))))
+
+;; Builds "(struct-layout [:packed] Name (p0 Ty) ...)" with `n` fields of type `ty`.
+(def- xal-as-mk-slice-16m-struct ((name str) (packed-p bool) (prefix str) (ty str) (n i64)) -> str
+  (cat "(struct-layout " (if packed-p ":packed " "") name
+       (xal-as-mk-slice-16m-fields prefix ty 0 n nil) ")"))
+
+;; Tests `--slice-roots` enforces the native 16 MiB struct cap: accepts >64 KiB and exact
+;; 16 MiB layouts while still rejecting natural and packed layouts over 16 MiB.
+(def- xal-as-st-slice-16m () -> xal-ResPair
+  (let* ((k (xal-as-st-slice-cfg (list "keep")))
+         (keep " (def keep () -> i64 (return 1))")
+         (l0 (xal-as-mk-slice-16m-struct "S16ML0" nil "f" "u64" 1024))
+         (mid16 (xal-as-mk-slice-16m-struct "S16MMid16" nil "g" "S16ML0" 16))
+         (mid (xal-as-mk-slice-16m-struct "S16MMid" nil "g" "S16ML0" 64))
+         (top32 (xal-as-mk-slice-16m-struct "S16MTop" nil "h" "S16MMid" 32))
+         (top32p (xal-as-mk-slice-16m-struct "S16MTopP" t "h" "S16MMid" 32))
+         (top33 (xal-as-mk-slice-16m-struct "S16MTop" nil "h" "S16MMid" 33))
+         (top33p (xal-as-mk-slice-16m-struct "S16MTop" t "h" "S16MMid" 33))
+         (tail (cat "(struct-layout S16MTail"
+                    (xal-as-mk-slice-16m-fields "h" "S16MMid" 0 32 nil) " (tail u8))"))
+         (tailp (cat "(struct-layout :packed S16MTail"
+                      (xal-as-mk-slice-16m-fields "h" "S16MMid" 0 32 nil) " (tail u8))"))
+         (r-big (xal-as-translate-str (cat l0 mid16 keep) k))
+         (r-exact (xal-as-translate-str (cat l0 mid top32 keep) k))
+         (r-exactp (xal-as-translate-str (cat l0 mid top32p keep) k))
+         (bad (xal-as-check-neg-cases
+                (list
+                  (list (cat l0 mid top33 keep) k "16777216-byte limit")
+                  (list (cat l0 mid top33p keep) k "16777216-byte limit")
+                  (list (cat l0 mid tail keep) k "16777216-byte limit")
+                  (list (cat l0 mid tailp keep) k "16777216-byte limit"))
+                0)))
+    (cond
+      ((null (car r-big)) (cons nil (cat "slice-roots should accept 128 KiB struct: " (cdr r-big))))
+      ((null (car r-exact)) (cons nil (cat "slice-roots should accept exact 16 MiB struct: " (cdr r-exact))))
+      ((null (car r-exactp)) (cons nil (cat "slice-roots should accept exact packed 16 MiB struct: " (cdr r-exactp))))
+      ((null (car bad)) bad)
+      (t (cons t (cat "slice-roots 16 MiB cap ok (128 KiB + exact natural/packed accept, "
+                      (str (cdr bad)) " over-limit refused)"))))))
+
+;; Tests `--slice-roots` R2 parity: transitively retained nested layouts (direct,
+;; `(array Inner N)`, `(ptr Inner [mut])`), scalar/array/`:align`/pointer/`c-fn` fields,
+;; per-field 16 MiB enforcement, and 128 KiB / exact 16 MiB / +1 byte overflow.
+(def- xal-as-st-slice-r2 () -> xal-ResPair
+  (let* ((k (xal-as-st-slice-cfg (list "keep")))
+         (r-nested (xal-as-translate-str
+                     (cat "(struct-layout R2Inner (a u8) (b u16))"
+                          " (struct-layout R2Outer (x u16) (y R2Inner))"
+                          " (def keep () -> i64 (return (sizeof R2Outer)))") k))
+         (r-deep (xal-as-translate-str
+                   (cat "(struct-layout R2D0 (a u64))"
+                        " (struct-layout R2D1 (b R2D0))"
+                        " (struct-layout R2D2 (c R2D1))"
+                        " (def keep () -> i64 (return (sizeof R2D2)))") k))
+         (r-arr-nested (xal-as-translate-str
+                         (cat "(struct-layout R2AInner (a u64))"
+                              " (struct-layout R2AOuter (arr (array R2AInner 4)))"
+                              " (def keep () -> i64 (return (sizeof R2AOuter)))") k))
+         (r-ptr (xal-as-translate-str
+                  (cat "(struct-layout R2PInner (a u64))"
+                       " (struct-layout R2POuter (p (ptr R2PInner)))"
+                       " (def keep () -> i64 (return (sizeof R2POuter)))") k))
+         (r-ptr-mut (xal-as-translate-str
+                      (cat "(struct-layout R2PMInner (a u64))"
+                           " (struct-layout R2PMOuter (p (ptr R2PMInner mut)))"
+                           " (def keep () -> i64 (return (sizeof R2PMOuter)))") k))
+         (r-arr (xal-as-translate-str
+                  (cat "(struct-layout R2Arr (arr (array u64 4)))"
+                       " (def keep () -> i64 (return (sizeof R2Arr)))") k))
+         (r-align (xal-as-translate-str
+                    (cat "(struct-layout R2Al (x u8) (y u64 :align 16))"
+                         " (def keep () -> i64 (return (sizeof R2Al)))") k))
+         (r-align-arr (xal-as-translate-str
+                        (cat "(struct-layout R2AlA (arr (array u32 8) :align 16))"
+                             " (def keep () -> i64 (return (sizeof R2AlA)))") k))
+         (r-ptr-u8 (xal-as-translate-str
+                     (cat "(struct-layout R2PtrU (p (ptr u8)))"
+                          " (def keep () -> i64 (return (sizeof R2PtrU)))") k))
+         (r-cfn (xal-as-translate-str
+                  (cat "(struct-layout R2Cfn (f (c-fn (u8 i64) -> i64)))"
+                       " (def keep () -> i64 (return (sizeof R2Cfn)))") k))
+         (r-cfn-named (xal-as-translate-str
+                        (cat "(struct-layout R2CfnN (f (c-fn ((a u8) (b i64)) -> i64)))"
+                             " (def keep () -> i64 (return (sizeof R2CfnN)))") k))
+         (r-128k (xal-as-translate-str
+                   (cat "(struct-layout R2S128 (arr (array u8 131072)))"
+                        " (def keep () -> i64 (return (sizeof R2S128)))") k))
+         (r-exact (xal-as-translate-str
+                    (cat "(struct-layout R2SExact (arr (array u8 16777216)))"
+                         " (def keep () -> i64 (return (sizeof R2SExact)))") k))
+         (r-packed-exact (xal-as-translate-str
+                           (cat "(struct-layout :packed R2SPExact (arr (array u8 16777216)))"
+                                " (def keep () -> i64 (return (sizeof R2SPExact)))") k))
+         (bad (xal-as-check-neg-cases
+                (list
+                  (list (cat "(struct-layout R2BadArr (a (array (array u8 2) 2)))"
+                             " (def keep () -> i64 (return (sizeof R2BadArr)))") k "array of arrays")
+                  (list (cat "(struct-layout R2BadCnt (a (array u64 0)))"
+                             " (def keep () -> i64 (return 1))") k "array count must be integer")
+                  (list (cat "(struct-layout R2BadCntH (a (array u8 16777217)))"
+                             " (def keep () -> i64 (return 1))") k "array count must be integer")
+                  (list (cat "(struct-layout R2BadTot (a (array u64 2097153)))"
+                             " (def keep () -> i64 (return 1))") k "16777216-byte limit")
+                  (list (cat "(struct-layout R2Plus1 (arr (array u8 16777216)) (tail u8))"
+                             " (def keep () -> i64 (return 1))") k "16777216-byte limit")
+                  (list (cat "(struct-layout :packed R2BadAl (x u64 :align 8))"
+                             " (def keep () -> i64 (return 1))") k ":align is not allowed in :packed")
+                  (list (cat "(struct-layout R2BadLow (x u64 :align 4))"
+                             " (def keep () -> i64 (return 1))") k "cannot lower natural alignment")
+                  (list (cat "(struct-layout R2BadPow (x u64 :align 3))"
+                             " (def keep () -> i64 (return 1))") k "must be a power of two")
+                  (list (cat "(struct-layout R2Dup (x u64) (x u32))"
+                             " (def keep () -> i64 (return 1))") k "duplicate struct field")
+                  (list (cat "(struct-layout R2Over1 (a (array u8 8388608)) (b (array u8 8388609)))"
+                             " (def keep () -> i64 (return 1))") k "16777216-byte limit"))
+                0)))
+    (cond
+      ((null (car r-nested)) (cons nil (cat "slice-roots should retain nested struct: " (cdr r-nested))))
+      ((null (car r-deep)) (cons nil (cat "slice-roots should retain 3-deep nested structs: " (cdr r-deep))))
+      ((null (car r-arr-nested)) (cons nil (cat "slice-roots should retain (array Inner N): " (cdr r-arr-nested))))
+      ((null (car r-ptr)) (cons nil (cat "slice-roots should retain (ptr Inner): " (cdr r-ptr))))
+      ((null (car r-ptr-mut)) (cons nil (cat "slice-roots should retain (ptr Inner mut): " (cdr r-ptr-mut))))
+      ((null (car r-arr)) (cons nil (cat "slice-roots should accept (array u64 4): " (cdr r-arr))))
+      ((null (car r-align)) (cons nil (cat "slice-roots should accept :align field: " (cdr r-align))))
+      ((null (car r-align-arr)) (cons nil (cat "slice-roots should accept array :align field: " (cdr r-align-arr))))
+      ((null (car r-ptr-u8)) (cons nil (cat "slice-roots should accept (ptr u8): " (cdr r-ptr-u8))))
+      ((null (car r-cfn)) (cons nil (cat "slice-roots should accept (c-fn ...) field: " (cdr r-cfn))))
+      ((null (car r-cfn-named)) (cons nil (cat "slice-roots should accept named c-fn field: " (cdr r-cfn-named))))
+      ((null (car r-128k)) (cons nil (cat "slice-roots should accept 128 KiB array struct: " (cdr r-128k))))
+      ((null (car r-exact)) (cons nil (cat "slice-roots should accept exact 16 MiB array struct: " (cdr r-exact))))
+      ((null (car r-packed-exact)) (cons nil (cat "slice-roots should accept exact packed 16 MiB array: " (cdr r-packed-exact))))
+      ((null (car bad)) bad)
+      (t (cons t (cat "slice-roots R2 parity ok (nested/array/:align/ptr/c-fn, per-field cap, 128KiB/exact/+1, "
+                      (str (cdr bad)) " over-limit refused)"))))))
+
+;; Builds " (p0 T) (p1 T) ..." for `n` `c-fn` params of type `ty`.
+(def- xal-as-mk-cfn-params ((ty str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (xal-as-mk-cfn-params ty (fx+ i 1) n (cons (cat " (p" (str i) " " ty ")") acc))))
+
+;; Translates `src` under the default and `--slice-roots` configs; both must succeed.
+(def- xal-as-st-r3-accept-both ((src str)) -> xal-ResPair
+  (let* ((d (map))
+         (k (xal-as-st-slice-cfg (list "keep")))
+         (r1 (xal-as-translate-str src d)))
+    (if (null (car r1))
+      (cons nil (cat "default path should accept: " (cdr r1)))
+      (let ((r2 (xal-as-translate-str src k)))
+        (if (null (car r2))
+          (cons nil (cat "slice-roots path should accept: " (cdr r2)))
+          (cons t t))))))
+
+;; Tests R3 acceptance in both Lean paths: forward `(ptr E)` refs (bare, in `(array ...)`
+;; and in `c-fn` params), hex array counts (incl. exact 16 MiB), `(slice u8 [mut])` and
+;; `:borrowed` `c-fn` params, and the 16-int / 16-FP / 8-slice `c-fn` word ceilings.
+(def- xal-as-st-r3-accepts () -> xal-ResPair
+  (let* ((a-hex (xal-as-st-r3-accept-both
+                  (cat "(struct-layout R3Hex (a (array u8 0x10)))"
+                       " (def keep () -> i64 (return (sizeof R3Hex)))")))
+         (a-hex-max (xal-as-st-r3-accept-both
+                      (cat "(struct-layout R3HexMax (a (array u8 0x1000000)))"
+                           " (def keep () -> i64 (return (sizeof R3HexMax)))")))
+         (a-fwd (xal-as-st-r3-accept-both
+                  (cat "(struct-layout R3FwdA (p (ptr R3FwdB)))"
+                       " (struct-layout R3FwdB (x u64))"
+                       " (def keep () -> i64 (return (sizeof R3FwdA)))")))
+         (a-fwd-arr (xal-as-st-r3-accept-both
+                      (cat "(struct-layout R3FwdAA (a (array (ptr R3FwdAB) 2)))"
+                           " (struct-layout R3FwdAB (x u8))"
+                           " (def keep () -> i64 (return (sizeof R3FwdAA)))")))
+         (a-cfn-s (xal-as-st-r3-accept-both
+                    (cat "(struct-layout R3CfnS (f (c-fn ((p (slice u8))) -> i64)))"
+                         " (def keep () -> i64 (return (sizeof R3CfnS)))")))
+         (a-cfn-sm (xal-as-st-r3-accept-both
+                     (cat "(struct-layout R3CfnSM (f (c-fn ((p (slice u8 mut))) -> i64)))"
+                          " (def keep () -> i64 (return (sizeof R3CfnSM)))")))
+         (a-cfn-b (xal-as-st-r3-accept-both
+                    (cat "(struct-layout R3CfnB (f (c-fn ((p (ptr u8) :borrowed)) -> i64)))"
+                         " (def keep () -> i64 (return (sizeof R3CfnB)))")))
+         (a-cfn-bc (xal-as-st-r3-accept-both
+                     (cat "(struct-layout R3CfnBC (f (c-fn ((p c-ptr :borrowed)) -> i64)))"
+                          " (def keep () -> i64 (return (sizeof R3CfnBC)))")))
+         (a-cfn-16 (xal-as-st-r3-accept-both
+                     (cat "(struct-layout R3Cfn16 (f (c-fn ("
+                          (xal-as-mk-cfn-params "u8" 0 16 nil)
+                          ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn16)))")))
+         (a-cfn-16f (xal-as-st-r3-accept-both
+                      (cat "(struct-layout R3Cfn16F (f (c-fn ("
+                           (xal-as-mk-cfn-params "f64" 0 16 nil)
+                           ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn16F)))")))
+         (a-cfn-8s (xal-as-st-r3-accept-both
+                     (cat "(struct-layout R3Cfn8S (f (c-fn ("
+                          (xal-as-mk-cfn-params "(slice u8)" 0 8 nil)
+                          ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn8S)))")))
+         (a-fwd-cfn (xal-as-st-r3-accept-both
+                      (cat "(struct-layout R3FwdC (f (c-fn ((p (ptr R3FwdD))) -> i64)))"
+                           " (struct-layout R3FwdD (x u8))"
+                           " (def keep () -> i64 (return (sizeof R3FwdC)))")))
+         (a-cfn-bare (xal-as-st-r3-accept-both
+                        (cat "(struct-layout R3CfnBare (f (c-fn ((ptr u8 mut)) -> i64)))"
+                             " (def keep () -> i64 (return (sizeof R3CfnBare)))")))
+         (a-cfn-nest (xal-as-st-r3-accept-both
+                        (cat "(struct-layout R3CfnNest (f (c-fn ((cb (c-fn ((x u8)) -> i64))) -> i64)))"
+                             " (def keep () -> i64 (return (sizeof R3CfnNest)))")))
+         (a-align-hex (xal-as-st-r3-accept-both
+                        (cat "(struct-layout R3AlignHex (x u8 :align 0x10))"
+                             " (def keep () -> i64 (return (sizeof R3AlignHex)))")))
+         (a-exact (xal-as-st-r3-accept-both
+                    (cat "(struct-layout R3Exact (a (array u8 16777216)))"
+                         " (def keep () -> i64 (return (sizeof R3Exact)))"))))
+    (cond
+      ((null (car a-hex)) (cons nil (cat "R3 should accept hex array count: " (cdr a-hex))))
+      ((null (car a-hex-max)) (cons nil (cat "R3 should accept hex exact-16 MiB count: " (cdr a-hex-max))))
+      ((null (car a-fwd)) (cons nil (cat "R3 should accept forward ptr ref: " (cdr a-fwd))))
+      ((null (car a-fwd-arr)) (cons nil (cat "R3 should accept forward ptr ref in array: " (cdr a-fwd-arr))))
+      ((null (car a-cfn-s)) (cons nil (cat "R3 should accept (slice u8) c-fn param: " (cdr a-cfn-s))))
+      ((null (car a-cfn-sm)) (cons nil (cat "R3 should accept (slice u8 mut) c-fn param: " (cdr a-cfn-sm))))
+      ((null (car a-cfn-b)) (cons nil (cat "R3 should accept :borrowed c-fn param: " (cdr a-cfn-b))))
+      ((null (car a-cfn-bc)) (cons nil (cat "R3 should accept c-ptr :borrowed c-fn param: " (cdr a-cfn-bc))))
+      ((null (car a-cfn-16)) (cons nil (cat "R3 should accept 16-int c-fn params: " (cdr a-cfn-16))))
+      ((null (car a-cfn-16f)) (cons nil (cat "R3 should accept 16-FP c-fn params: " (cdr a-cfn-16f))))
+      ((null (car a-cfn-8s)) (cons nil (cat "R3 should accept 8-slice c-fn params: " (cdr a-cfn-8s))))
+      ((null (car a-fwd-cfn)) (cons nil (cat "R3 should accept forward ptr ref in c-fn: " (cdr a-fwd-cfn))))
+      ((null (car a-cfn-bare)) (cons nil (cat "R3 should accept bare ptr c-fn param: " (cdr a-cfn-bare))))
+      ((null (car a-cfn-nest)) (cons nil (cat "R3 should accept named nested c-fn: " (cdr a-cfn-nest))))
+      ((null (car a-align-hex)) (cons nil (cat "R3 should accept hex :align: " (cdr a-align-hex))))
+      ((null (car a-exact)) (cons nil (cat "R3 should accept exact 16 MiB struct: " (cdr a-exact))))
+      (t (cons t "16 dual-path accepts")))))
+
+;; Tests R3 M1 unknown-target refusal in both Lean paths: bare `(ptr NoSuch)`, inside
+;; `(array ...)` and `c-fn` params (named and `:borrowed`), and `c-fn` returns.
+(def- xal-as-st-r3-neg-refs () -> xal-ResPair
+  (let ((d (map))
+        (k (xal-as-st-slice-cfg (list "keep"))))
+    (xal-as-check-neg-cases
+      (list
+        (list (cat "(struct-layout R3BadPtr (p (ptr NoSuch)))"
+                   " (def keep () -> i64 (return (sizeof R3BadPtr)))") d "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadPtr (p (ptr NoSuch)))"
+                   " (def keep () -> i64 (return (sizeof R3BadPtr)))") k "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadArrP (a (array (ptr NoSuch) 4)))"
+                   " (def keep () -> i64 (return (sizeof R3BadArrP)))") d "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadArrP (a (array (ptr NoSuch) 4)))"
+                   " (def keep () -> i64 (return (sizeof R3BadArrP)))") k "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadCfnP (f (c-fn ((p (ptr NoSuch))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadCfnP)))") d "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadCfnP (f (c-fn ((p (ptr NoSuch))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadCfnP)))") k "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadCfnB (f (c-fn ((p (ptr NoSuch) :borrowed)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadCfnB)))") d "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadCfnB (f (c-fn ((p (ptr NoSuch) :borrowed)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadCfnB)))") k "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadCfnR (f (c-fn (u8) -> (ptr NoSuch))))"
+                   " (def keep () -> i64 (return (sizeof R3BadCfnR)))") d "unknown pointer target struct")
+        (list (cat "(struct-layout R3BadCfnR (f (c-fn (u8) -> (ptr NoSuch))))"
+                   " (def keep () -> i64 (return (sizeof R3BadCfnR)))") k "unknown pointer target struct"))
+      0)))
+
+;; Tests R3 M1 `c-fn` refusal in both Lean paths: `(-> (ptr c-ptr [mut]))` returns,
+;; over-16 int / over-16 FP / over-16-word slice params, and malformed param types.
+(def- xal-as-st-r3-neg-cfn-limits () -> xal-ResPair
+  (let ((d (map))
+        (k (xal-as-st-slice-cfg (list "keep"))))
+    (xal-as-check-neg-cases
+      (list
+        (list (cat "(struct-layout R3BadRet (f (c-fn (u8) -> (ptr c-ptr))))"
+                   " (def keep () -> i64 (return (sizeof R3BadRet)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadRet (f (c-fn (u8) -> (ptr c-ptr))))"
+                   " (def keep () -> i64 (return (sizeof R3BadRet)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadRetM (f (c-fn (u8) -> (ptr c-ptr mut))))"
+                   " (def keep () -> i64 (return (sizeof R3BadRetM)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadRetM (f (c-fn (u8) -> (ptr c-ptr mut))))"
+                   " (def keep () -> i64 (return (sizeof R3BadRetM)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3Cfn17 (f (c-fn (" (xal-as-mk-cfn-params "u8" 0 17 nil)
+                   ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn17)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3Cfn17 (f (c-fn (" (xal-as-mk-cfn-params "u8" 0 17 nil)
+                   ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn17)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3Cfn17F (f (c-fn (" (xal-as-mk-cfn-params "f64" 0 17 nil)
+                   ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn17F)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3Cfn17F (f (c-fn (" (xal-as-mk-cfn-params "f64" 0 17 nil)
+                   ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn17F)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3Cfn9S (f (c-fn (" (xal-as-mk-cfn-params "(slice u8)" 0 9 nil)
+                   ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn9S)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3Cfn9S (f (c-fn (" (xal-as-mk-cfn-params "(slice u8)" 0 9 nil)
+                   ") -> i64))) (def keep () -> i64 (return (sizeof R3Cfn9S)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadBor (f (c-fn ((p u8 :borrowed)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadBor)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadBor (f (c-fn ((p u8 :borrowed)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadBor)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadBorS (f (c-fn ((p (slice u8) :borrowed)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadBorS)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadBorS (f (c-fn ((p (slice u8) :borrowed)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadBorS)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadArrT (f (c-fn ((p (array u8 2))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadArrT)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadArrT (f (c-fn ((p (array u8 2))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3BadArrT)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadVar (f (c-fn ((a u8) -> i64 -> i64))))"
+                   " (def keep () -> i64 (return (sizeof R3BadVar)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadVar (f (c-fn ((a u8) -> i64 -> i64))))"
+                   " (def keep () -> i64 (return (sizeof R3BadVar)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadRetC (f (c-fn (u8) -> c-fn)))"
+                   " (def keep () -> i64 (return (sizeof R3BadRetC)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3BadRetC (f (c-fn (u8) -> c-fn)))"
+                   " (def keep () -> i64 (return (sizeof R3BadRetC)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnMix (f (c-fn (u8 (p (slice u8))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnMix)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnMix (f (c-fn (u8 (p (slice u8))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnMix)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnRslice (f (c-fn ((slice (slice u8))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnRslice)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnRslice (f (c-fn ((slice (slice u8))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnRslice)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnRt (f (c-fn ((t u8)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnRt)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnRt (f (c-fn ((t u8)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnRt)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnBareNest (f (c-fn ((c-fn ((x u8)) -> i64)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnBareNest)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnBareNest (f (c-fn ((c-fn ((x u8)) -> i64)) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnBareNest)))") k "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnDeep (f (c-fn ((a (c-fn ((b (c-fn ((c (c-fn ((y u8)) -> i64))) -> i64))) -> i64))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnDeep)))") d "invalid struct-layout field type")
+        (list (cat "(struct-layout R3CfnDeep (f (c-fn ((a (c-fn ((b (c-fn ((c (c-fn ((y u8)) -> i64))) -> i64))) -> i64))) -> i64)))"
+                   " (def keep () -> i64 (return (sizeof R3CfnDeep)))") k "invalid struct-layout field type"))
+      0)))
+
+;; Tests R3 L1 and struct-limit refusal in both Lean paths: `(array u8)` arity (never
+;; "array of arrays"), out-of-range `:align`, decimal/hex/negative/zero array counts,
+;; and the per-field 16 MiB cap.
+(def- xal-as-st-r3-neg-arrays () -> xal-ResPair
+  (let ((d (map))
+        (k (xal-as-st-slice-cfg (list "keep"))))
+    (xal-as-check-neg-cases
+      (list
+        (list (cat "(struct-layout R3BadArity (a (array u8)))"
+                   " (def keep () -> i64 (return (sizeof R3BadArity)))") d "expected (array T N)")
+        (list (cat "(struct-layout R3BadArity (a (array u8)))"
+                   " (def keep () -> i64 (return (sizeof R3BadArity)))") k "expected (array T N)")
+        (list (cat "(struct-layout R3BadArity4 (a (array u8 1 2)))"
+                   " (def keep () -> i64 (return (sizeof R3BadArity4)))") d "expected (array T N)")
+        (list (cat "(struct-layout R3BadArity4 (a (array u8 1 2)))"
+                   " (def keep () -> i64 (return (sizeof R3BadArity4)))") k "expected (array T N)")
+        (list (cat "(struct-layout R3BadAlign (x u64 :align 8192))"
+                   " (def keep () -> i64 (return (sizeof R3BadAlign)))") d "must be a power of two")
+        (list (cat "(struct-layout R3BadAlign (x u64 :align 8192))"
+                   " (def keep () -> i64 (return (sizeof R3BadAlign)))") k "must be a power of two")
+        (list (cat "(struct-layout R3BadCnt (a (array u64 16777217)))"
+                   " (def keep () -> i64 (return (sizeof R3BadCnt)))") d "array count must be integer")
+        (list (cat "(struct-layout R3BadCnt (a (array u64 16777217)))"
+                   " (def keep () -> i64 (return (sizeof R3BadCnt)))") k "array count must be integer")
+        (list (cat "(struct-layout R3BadHex (a (array u8 0x1000001)))"
+                   " (def keep () -> i64 (return (sizeof R3BadHex)))") d "array count must be integer")
+        (list (cat "(struct-layout R3BadHex (a (array u8 0x1000001)))"
+                   " (def keep () -> i64 (return (sizeof R3BadHex)))") k "array count must be integer")
+        (list (cat "(struct-layout R3BadHex17 (a (array u8 0x10000000000000000)))"
+                   " (def keep () -> i64 (return (sizeof R3BadHex17)))") d "invalid hex literal")
+        (list (cat "(struct-layout R3BadHex17 (a (array u8 0x10000000000000000)))"
+                   " (def keep () -> i64 (return (sizeof R3BadHex17)))") k "invalid hex literal")
+        (list (cat "(struct-layout R3BadNeg (a (array u8 -1)))"
+                   " (def keep () -> i64 (return (sizeof R3BadNeg)))") d "array count must be integer")
+        (list (cat "(struct-layout R3BadNeg (a (array u8 -1)))"
+                   " (def keep () -> i64 (return (sizeof R3BadNeg)))") k "array count must be integer")
+        (list (cat "(struct-layout R3BadZero (a (array u8 0)))"
+                   " (def keep () -> i64 (return (sizeof R3BadZero)))") d "array count must be integer")
+        (list (cat "(struct-layout R3BadZero (a (array u8 0)))"
+                   " (def keep () -> i64 (return (sizeof R3BadZero)))") k "array count must be integer")
+        (list (cat "(struct-layout R3Plus1 (a (array u8 16777216)) (b u8))"
+                   " (def keep () -> i64 (return (sizeof R3Plus1)))") d "16777216-byte limit")
+        (list (cat "(struct-layout R3Plus1 (a (array u8 16777216)) (b u8))"
+                   " (def keep () -> i64 (return (sizeof R3Plus1)))") k "16777216-byte limit"))
+      0)))
+
+;; Tests R3 parity for a struct the `--roots` closure drops: an unknown `(ptr E)`
+;; target inside the dropped layout must still fail (like every other declaration
+;; check), so deleting the `--slice-roots` pointer-target check turns `--self-test`
+;; red; a valid dropped layout (hex `:align` included) still slices away quietly.
+(def- xal-as-st-r3-dropped () -> xal-ResPair
+  (let* ((k (xal-as-st-slice-cfg (list "keep")))
+         (bad (xal-as-check-neg-cases
+                 (list
+                   (list (cat "(struct-layout R3DropBad (p (ptr NoSuch)))"
+                              " (struct-layout R3DropOk (x u8))"
+                              " (def keep () -> i64 (return (sizeof R3DropOk)))") k
+                         "unknown pointer target struct")
+                   (list (cat "(struct-layout R3DropBadA (x u8 :align 8192))"
+                              " (struct-layout R3DropOk (x u8))"
+                              " (def keep () -> i64 (return (sizeof R3DropOk)))") k
+                         "must be a power of two"))
+                 0))
+         (good (xal-as-translate-str
+                  (cat "(struct-layout R3DropAl (x u8 :align 0x10))"
+                       " (struct-layout R3DropOk (x u8))"
+                       " (def keep () -> i64 (return (sizeof R3DropOk)))") k)))
+    (cond
+      ((null (car bad)) bad)
+      ((null (car good)) (cons nil (cat "slice-roots should prune a valid dropped hex-align struct: " (cdr good))))
+      (t (cons t (cons (cdr bad) "valid dropped pruned"))))))
+
+;; Tests R3 parity (M1/M2/L1) in both Lean paths: unknown `(ptr E)` refusal (bare, in
+;; `(array ...)` and `c-fn` params/returns, forward refs still accepted), `c-fn` 16-word
+;; GPR/FP ceilings with `(slice u8 [mut])` / `:borrowed` params, `(-> (ptr c-ptr))`
+;; refusal, hex array counts, and `(array u8)` arity errors.
+(def- xal-as-st-slice-r3 () -> xal-ResPair
+  (let* ((ra (xal-as-st-r3-accepts))
+         (rb (xal-as-st-r3-neg-refs))
+         (rc (xal-as-st-r3-neg-cfn-limits))
+         (rd (xal-as-st-r3-neg-arrays))
+         (re (xal-as-st-r3-dropped)))
+    (cond
+      ((null (car ra)) (cons nil (cat "slice-roots R3 accept failed: " (cdr ra))))
+      ((null (car rb)) rb)
+      ((null (car rc)) rc)
+      ((null (car rd)) rd)
+      ((null (car re)) re)
+      (t (cons t (cat "slice-roots R3 parity ok (" (cdr ra) ", "
+                      (str (fx+ (cdr rb) (fx+ (cdr rc) (fx+ (cdr rd) (car (cdr re)))))) " refused, "
+                      (cdr (cdr re)) ")"))))))
+
+;; A module whose struct `cbs` has one field `f` of type `fty`; `keep` references it only when `used-p`.
+(def- xal-as-st-cfn-src ((fty str) (used-p bool)) -> str
+  (cat "(struct-layout cbs (f " fty ")) (struct-layout cbt (x u8)) (def keep () -> i64 (return "
+       (if used-p "(sizeof cbs)" "1") "))"))
+
+;; Accepts every field type of `ftys` in both Lean paths, with the struct retained and with it dropped.
+(def- xal-as-st-cfn-accepts ((ftys (list str)) (idx i64)) -> xal-ResPair
+  (if (null ftys)
+    (cons t idx)
+    (let ((k (xal-as-st-slice-cfg (list "keep"))))
+      (xal-let-ok ((_u (xal-as-st-r3-accept-both (xal-as-st-cfn-src (car ftys) t)))
+                   (_d (xal-as-translate-str (xal-as-st-cfn-src (car ftys) nil) k)))
+        (xal-as-st-cfn-accepts (cdr ftys) (fx+ idx 1))))))
+
+;; Refuses every `(field-type unknown-target)` row in the default path and in `--slice-roots`, with the
+;; struct retained and with it dropped, and compares each diagnostic whole. An empty target means the
+;; grammar refuses the type; otherwise the pointer-target check names the unknown struct.
+(def- xal-as-st-cfn-refusals ((rows (list (list str))) (idx i64)) -> xal-ResPair
+  (if (null rows)
+    (cons t idx)
+    (let* ((fty (nth 0 (car rows)))
+           (tgt (nth 1 (car rows)))
+           (k (xal-as-st-slice-cfg (list "keep")))
+           (bad-ty "Alien-S: invalid struct-layout field type")
+           (bad-ref (cat "Alien-S: unknown pointer target struct " tgt " in struct-layout cbs.f"))
+           (want-d (if (equal tgt "") bad-ty bad-ref))
+           (want-k (if (equal tgt "") (cat bad-ty " " fty) bad-ref))
+           (rd (xal-as-translate-str (xal-as-st-cfn-src fty t) (map)))
+           (rk (xal-as-translate-str (xal-as-st-cfn-src fty t) k))
+           (rx (xal-as-translate-str (xal-as-st-cfn-src fty nil) k)))
+      (cond
+        ((or (car rd) (car rk) (car rx))
+         (cons nil (cat (if (car rd) "default path" "--slice-roots") " should refuse " fty)))
+        ((not (equal (cdr rd) want-d)) (cons nil (cat "default path, " fty ": wrong error '" (cdr rd) "'")))
+        ((not (equal (cdr rk) want-k)) (cons nil (cat "--slice-roots, " fty ": wrong error '" (cdr rk) "'")))
+        ((not (equal (cdr rx) want-k)) (cons nil (cat "dropped struct, " fty ": wrong error '" (cdr rx) "'")))
+        (t (xal-as-st-cfn-refusals (cdr rows) (fx+ idx 1)))))))
+
+;; Field types the compiler accepts: nested callback parameters may be named `ptr`, `c-fn` or `array`,
+;; and callbacks may nest two deep through parameters and through return types.
+(def- xal-as-st-cfn-good () -> (list str)
+  (list
+    "(c-fn ((ptr cbt) (ptr cbt mut)) -> i64)"
+    "(c-fn ((cb (c-fn ((ptr u8)) -> i64))) -> i64)"
+    "(c-fn ((cb (c-fn ((ptr (ptr u8))) -> i64))) -> i64)"
+    "(c-fn ((cb (c-fn ((ptr (ptr cbt mut) :borrowed)) -> i64))) -> i64)"
+    "(c-fn ((cb (c-fn ((c-fn u8)) -> i64))) -> i64)"
+    "(c-fn ((cb (c-fn ((c-fn (ptr cbt))) -> i64))) -> i64)"
+    "(c-fn ((cb (c-fn ((c-fn (c-fn ((ptr (ptr cbt))) -> i64))) -> i64))) -> i64)"
+    "(c-fn ((cb (c-fn ((array u8)) -> i64))) -> i64)"
+    "(c-fn ((cb (c-fn ((array (ptr cbt))) -> i64))) -> i64)"
+    "(c-fn ((a u8)) -> (c-fn ((ptr (ptr cbt)) (c-fn u8) (array (slice u8))) -> (ptr cbt)))"
+    "(array (c-fn ((cb (c-fn ((ptr (ptr cbt)) (c-fn u8)) -> i64))) -> i64) 4)"
+    "(c-fn ((a (c-fn ((b (c-fn ((c u8)) -> i64))) -> i64))) -> i64)"
+    "(c-fn ((a u8)) -> (c-fn ((a u8)) -> (c-fn ((a u8)) -> i64)))"))
+
+;; Field types with parameters named `ptr`, `c-fn` or `array` that the compiler refuses: an unknown pointer
+;; target behind the name, a name used as if it were a type, and each name in the outermost list, where
+;; `(ptr T)` is a bare type.
+(def- xal-as-st-cfn-bad-names () -> (list (list str))
+  (list
+    (list "(c-fn ((ptr nosuch)) -> i64)" "nosuch")
+    (list "(c-fn ((ptr nosuch mut)) -> i64)" "nosuch")
+    (list "(c-fn ((cb (c-fn ((ptr (ptr nosuch))) -> i64))) -> i64)" "nosuch")
+    (list "(c-fn ((cb (c-fn ((ptr (ptr nosuch) :borrowed)) -> i64))) -> i64)" "nosuch")
+    (list "(c-fn ((cb (c-fn ((c-fn (ptr nosuch))) -> i64))) -> i64)" "nosuch")
+    (list "(c-fn ((cb (c-fn ((c-fn (c-fn ((ptr (ptr nosuch))) -> i64))) -> i64))) -> i64)" "nosuch")
+    (list "(c-fn ((cb (c-fn ((array (ptr nosuch))) -> i64))) -> i64)" "nosuch")
+    (list "(c-fn ((a u8)) -> (c-fn ((ptr (ptr nosuch))) -> i64))" "nosuch")
+    (list "(c-fn ((a u8)) -> (c-fn ((c-fn (ptr nosuch))) -> i64))" "nosuch")
+    (list "(c-fn ((a u8)) -> (c-fn ((array u8)) -> (ptr nosuch)))" "nosuch")
+    (list "(array (c-fn ((cb (c-fn ((c-fn (ptr nosuch))) -> i64))) -> i64) 4)" "nosuch")
+    (list "(c-fn ((cb (c-fn ((ptr cbt)) -> i64))) -> i64)" "")
+    (list "(c-fn ((cb (c-fn ((ptr u8 mut)) -> i64))) -> i64)" "")
+    (list "(c-fn ((cb (c-fn ((c-fn ((x u8)) -> i64)) -> i64))) -> i64)" "")
+    (list "(c-fn ((cb (c-fn ((array u8 2)) -> i64))) -> i64)" "")
+    (list "(c-fn ((ptr (ptr u8))) -> i64)" "")
+    (list "(c-fn ((c-fn u8)) -> i64)" "")
+    (list "(c-fn ((array u8)) -> i64)" "")))
+
+;; Callback grammar the compiler refuses, each row valid but for one thing: slice element, arrow, `:borrowed`
+;; spelling, text after the return type, a number or `xa-s-` name, and nesting three deep. The outermost
+;; signature and a nested one go through different checks, so both get a row.
+(def- xal-as-st-cfn-bad-grammar () -> (list (list str))
+  (list
+    (list "(c-fn ((p (slice u16))) -> i64)" "")
+    (list "(c-fn ((p (slice u16 mut))) -> i64)" "")
+    (list "(c-fn ((p u8)) => i64)" "")
+    (list "(c-fn ((cb (c-fn ((p u8)) => i64))) -> i64)" "")
+    (list "(c-fn ((p (ptr u8) :borrow)) -> i64)" "")
+    (list "(c-fn ((cb (c-fn ((p (ptr u8) :borrow)) -> i64))) -> i64)" "")
+    (list "(c-fn ((p u8)) -> i64 i64)" "")
+    (list "(c-fn ((cb (c-fn ((p u8)) -> i64 i64))) -> i64)" "")
+    (list "(c-fn ((7 u8)) -> i64)" "")
+    (list "(c-fn ((cb (c-fn ((7 u8)) -> i64))) -> i64)" "")
+    (list "(c-fn ((7 (ptr u8) :borrowed)) -> i64)" "")
+    (list "(c-fn ((cb (c-fn ((7 (ptr u8) :borrowed)) -> i64))) -> i64)" "")
+    (list "(c-fn ((xa-s-p u8)) -> i64)" "")
+    (list "(c-fn ((cb (c-fn ((xa-s-p u8)) -> i64))) -> i64)" "")
+    (list "(c-fn ((a (c-fn ((b (c-fn ((c (c-fn ((d u8)) -> i64))) -> i64))) -> i64))) -> i64)" "")
+    (list "(c-fn ((a u8)) -> (c-fn ((a u8)) -> (c-fn ((a u8)) -> (c-fn ((a u8)) -> i64))))" "")))
+
+;; Tests what `--slice-roots` leaves unchecked in a dropped body, as `--help` and the docs say: the default
+;; refuses each of these modules, slicing extracts `keep`, and a body without a statement still fails.
+(def- xal-as-st-dropped-bodies ((bodies (list str)) (idx i64)) -> xal-ResPair (!io !exec)
+  (let* ((k (xal-as-st-slice-cfg (list "keep")))
+         (mk (lambda (b) (cat "(struct-layout Probe (f (array u8 4))) (def dead ((b (slice u8 mut))) -> i64 " b
+                              ") (def keep () -> i64 (return 1))"))))
+    (if (null bodies)
+      (let ((hp (xal-as-exec-self (list "--help")))
+            (none (xal-as-translate-str (mk "") k))
+            (atom (xal-as-translate-str (mk "5") k)))
+        (cond
+          ((or (car none) (not (xal-str-contains-p (cdr none) "statements...)")))
+           (cons nil "slice-roots should refuse a dropped leaf without a body"))
+          ((or (car atom) (not (equal (cdr atom) "Alien-S: expected a statement")))
+           (cons nil "slice-roots should refuse a dropped body that is not a statement"))
+          ((not (xal-str-contains-p (nth 1 hp) "the bodies it drops are NOT checked"))
+           (cons nil "--help should say that dropped bodies are not checked"))
+          (t (cons t idx))))
+      (let ((rd (xal-as-translate-str (mk (car bodies)) (put (map) "roots" (list "keep"))))
+            (rk (xal-as-translate-str (mk (car bodies)) k)))
+        (cond
+          ((car rd) (cons nil (cat "the default should validate a dead body: " (car bodies))))
+          ((null (car rk)) (cons nil (cat "slice-roots should not look inside a dropped body: " (cdr rk))))
+          (t (xal-as-st-dropped-bodies (cdr bodies) (fx+ idx 1))))))))
+
+;; Tests callback field types and dropped bodies against the compiler's rules in both Lean paths.
+(def- xal-as-st-slice-cfn () -> xal-ResPair (!io !exec)
+  (xal-let-ok ((ga (xal-as-st-cfn-accepts (xal-as-st-cfn-good) 0))
+               (gn (xal-as-st-cfn-refusals (xal-as-st-cfn-bad-names) 0))
+               (gg (xal-as-st-cfn-refusals (xal-as-st-cfn-bad-grammar) 0))
+               (gd (xal-as-st-dropped-bodies
+                     (list "(return (field-at Probe f b 0 0x00000000000000001))"
+                           "(return (field-at Probe f b 0 9))"
+                           "(return (field-get Probe nope b 0))"
+                           "(return (call-leaf gone 1))"
+                           "(return (+ 1 nowhere))"
+                           "(wibble b)")
+                     0)))
+    (cons t (cat "c-fn fields: " (str ga) " accepted, " (str gn) " name and " (str gg)
+                 " grammar refusals; " (str gd) " dropped bodies unchecked as documented"))))
+
 ;; Tests `--slice-roots`: a mixed shipped module slices to the roots closure and its layouts, while the
 ;; default still rejects the same sources and anything unsupported inside the closure still fails.
 (def- xal-as-st-slice-roots ((tmp-dir str)) -> xal-ResPair (!io !fs !exec)
@@ -912,6 +1481,14 @@
          (k-md (xal-st-report "alien-s-modes-and-neutral" (car md) (cdr md)))
          (sl (xal-as-st-slice-roots tmp-dir))
          (k-sl (xal-st-report "alien-s-slice-roots" (car sl) (cdr sl)))
+         (s16 (xal-as-st-slice-16m))
+         (k-s16 (xal-st-report "alien-s-slice-16m" (car s16) (cdr s16)))
+         (sr2 (xal-as-st-slice-r2))
+         (k-sr2 (xal-st-report "alien-s-slice-r2" (car sr2) (cdr sr2)))
+         (sr3 (xal-as-st-slice-r3))
+         (k-sr3 (xal-st-report "alien-s-slice-r3" (car sr3) (cdr sr3)))
+         (scf (xal-as-st-slice-cfn))
+         (k-scf (xal-st-report "alien-s-slice-cfn" (car scf) (cdr scf)))
          (lv (xal-as-st-live-lean lean-bin tmp-dir))
          (ds (xal-as-st-div-scaling lean-bin)))
-    (cons (and k-neg k-qd k-md k-sl (car lv) (car ds)) (fx+ (cdr lv) (cdr ds)))))
+    (cons (and k-neg k-qd k-md k-sl k-s16 k-sr2 k-sr3 k-scf (car lv) (car ds)) (fx+ (cdr lv) (cdr ds)))))

@@ -267,29 +267,253 @@
               (not (or (eq (nth 1 ty) 'mut) (eq (nth 1 ty) 'c-fn) (eq (nth 1 ty) 'ptr)
                        (eq (nth 1 ty) 'slice) (eq (nth 1 ty) 'array) (eq (nth 1 ty) 'bool)))))))
 
-;; True when `ty` is a valid atomic parameter/return type inside `(c-fn (params...) -> ret)` (non-nested; `void` only when `allow-void`).
-(def- xal-as-cfn-atom-ok-p ((ty any) (allow-void bool)) -> bool
-  (or (and allow-void (eq ty 'void))
-      (eq ty 'u8) (eq ty 'i8) (eq ty 'u16) (eq ty 'i16) (eq ty 'u32) (eq ty 'i32)
-      (eq ty 'u64) (eq ty 'i64) (eq ty 'f32) (eq ty 'f64) (eq ty 'usize) (eq ty 'isize)
-      (eq ty 'c-ptr) (xal-as-field-ptr-ok-p ty)))
+;; True when `nm` is a valid `c-fn` parameter name on the native compiler's terms
+;; (`xa-air-rt-s-name`): a non-empty symbol, neither nil nor t, not a hex literal,
+;; and not beginning with `xa-s-`.
+(def- xal-as-cfn-name-ok-p ((nm any)) -> bool
+  (and (symbolp nm) (not (null nm)) (not (eq nm t))
+       (let ((s (symbol-to-string nm)))
+         (and (not (fx= (len s) 0))
+              (not (xal-as-hex-name-p s))
+              (not (xal-as-pfx-p s "xa-s-"))))))
 
-;; True when every element of `ps` is a valid `c-fn` parameter (`ty` or `(name ty)`).
-(def- xal-as-cfn-ps-ok-p ((ps any)) -> bool
+;; True when `ty` is a scalar a `c-fn` signature may carry: an integer, `f32`/`f64`,
+;; or a target-width word (never `void`, `bool`, or `c-ptr`).
+(def- xal-as-cfn-scalar-p ((ty any)) -> bool
+  (or (eq ty 'u8) (eq ty 'i8) (eq ty 'u16) (eq ty 'i16) (eq ty 'u32) (eq ty 'i32)
+      (eq ty 'u64) (eq ty 'i64) (eq ty 'f32) (eq ty 'f64) (eq ty 'usize) (eq ty 'isize)))
+
+;; True when `ty` is a `(ptr E [mut])` the native `c-fn` parser accepts
+;; (`xa-air-rt-s-ptr-ty-info-ex`): `E` is any symbol but nil/t and the reserved
+;; `mut`, `slice`, `ptr`, `c-fn`, and `c-ptr` spellings. Unknown struct targets pass
+;; here and fail later in the shared post-scan pointer-target check, exactly like
+;; the native compiler.
+(def- xal-as-cfn-ptr-p ((ty any)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty) (eq (car ty) 'ptr) (pairp (cdr ty))
+       (symbolp (nth 1 ty))
+       (let ((n (xal-proper-list-len ty)) (e (nth 1 ty)))
+         (and (not (null e)) (not (eq e t))
+              (not (or (eq e 'mut) (eq e 'slice) (eq e 'ptr) (eq e 'c-fn) (eq e 'c-ptr)))
+              (or (fx= n 2) (and (fx= n 3) (eq (nth 2 ty) 'mut)))))))
+
+;; True when `ty` is a `(ptr E [mut])` the flat `c-fn` shape accepts
+;; (`xa-fs-p3-field-ptr-ty-info` via `xa-fs-p3-cfn-atom-ok-p`): like `xal-as-cfn-ptr-p`
+;; but `c-ptr` and `bool` elements also pass the shape (the ABI parse and the
+;; post-scan target check still refuse what the compiler refuses).
+(def- xal-as-cfn-flat-ptr-p ((ty any)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty) (eq (car ty) 'ptr) (pairp (cdr ty))
+       (symbolp (nth 1 ty))
+       (let ((n (xal-proper-list-len ty)) (e (nth 1 ty)))
+         (and (not (null e)) (not (eq e t))
+              (not (or (eq e 'mut) (eq e 'array) (eq e 'ptr)
+                       (eq e 'slice) (eq e 'c-fn)))
+              (or (fx= n 2) (and (fx= n 3) (eq (nth 2 ty) 'mut)))))))
+
+;; True when `p` is one flat `c-fn` parameter on the compiler's terms
+;; (`xa-fs-p3-cfn-params-ok-p` with `xa-fs-p3-cfn-atom-ok-p`): a bare scalar, `c-ptr`,
+;; or pointer, or a `(name ty)` pair of those whose name is not `ptr`, `array`, or
+;; `c-fn`. A bare `(ptr E [mut])` keeps the type reading (so does a bare `(slice u8)`,
+;; which reads as name `slice` of type `u8`).
+(def- xal-as-cfn-flat-param-p ((p any)) -> bool
+  (cond
+    ((xal-as-cfn-scalar-p p) t)
+    ((eq p 'c-ptr) t)
+    ((xal-as-cfn-flat-ptr-p p) t)
+    ((and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2)
+           (symbolp (car p))
+           (not (eq (car p) 'ptr)) (not (eq (car p) 'array)) (not (eq (car p) 'c-fn)))
+     (let ((ty (nth 1 p)))
+       (or (xal-as-cfn-scalar-p ty) (eq ty 'c-ptr) (xal-as-cfn-flat-ptr-p ty))))
+    (t nil)))
+
+;; True when every element of `ps` is a flat `c-fn` parameter (nil when improper).
+(def- xal-as-cfn-flat-ps-p ((ps any)) -> bool
   (cond
     ((null ps) t)
     ((not (pairp ps)) nil)
-    (t (let* ((p (car ps))
-              (pty (if (and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2)
-                            (symbolp (car p)) (not (eq (car p) 'ptr)) (not (eq (car p) 'array)) (not (eq (car p) 'c-fn)))
-                     (nth 1 p) p)))
-         (and (xal-as-cfn-atom-ok-p pty nil) (xal-as-cfn-ps-ok-p (cdr ps)))))))
+    ((xal-as-cfn-flat-param-p (car ps)) (xal-as-cfn-flat-ps-p (cdr ps)))
+    (t nil)))
 
-;; True when `ty` is a valid `(c-fn (params...) -> ret)` field type.
+;; True when `ty` is a flat `c-fn` return type (`xa-fs-p3-cfn-atom-ok-p` with void).
+(def- xal-as-cfn-flat-ret-p ((ty any)) -> bool
+  (or (eq ty 'void) (xal-as-cfn-scalar-p ty) (eq ty 'c-ptr) (xal-as-cfn-flat-ptr-p ty)))
+
+;; True when every callback parameter in `ps` is named, matching the compiler's own rule
+;; (`src/comp/xa_fs_s3_p3.aln:804-818`) exactly: each is `(name type)` or
+;; `(name type :borrowed)` whose name is none of `ptr`, `array`, `c-fn`, `slice`.
+(def- xal-as-cfn-named-p ((ps any)) -> bool
+  (cond
+    ((null ps) t)
+    ((not (and (pairp ps)
+               (or (and (pairp (car ps)) (xal-proper-list-p (car ps))
+                        (fx= (xal-proper-list-len (car ps)) 2))
+                   (and (pairp (car ps)) (xal-proper-list-p (car ps))
+                        (fx= (xal-proper-list-len (car ps)) 3)
+                        (symbolp (nth 2 (car ps)))
+                        (equal (symbol-to-string (nth 2 (car ps))) ":borrowed")))
+               (symbolp (car (car ps)))
+               (not (or (eq (car (car ps)) 'ptr) (eq (car (car ps)) 'array)
+                        (eq (car (car ps)) 'c-fn) (eq (car (car ps)) 'slice))))) nil)
+    (t (xal-as-cfn-named-p (cdr ps)))))
+
+;; `(gpr-words . fp-words)` footprint of one parsed `c-fn` parameter type at nesting
+;; `depth`, or nil when the native compiler refuses it (`xa-air-rt-s-parse-cabi-params`:
+;; integers/pointers cost one GPR word, `(slice u8 [mut])` costs two, `f32`/`f64`
+;; cost one FP word, and nested callbacks nest at most 2 deep).
+(def- xal-as-cfn-ty-words ((ty any) (depth i64)) -> any
+  (cond
+    ((or (eq ty 'u8) (eq ty 'i8) (eq ty 'u16) (eq ty 'i16) (eq ty 'u32) (eq ty 'i32)
+         (eq ty 'u64) (eq ty 'i64) (eq ty 'usize) (eq ty 'isize)) (cons 1 0))
+    ((or (eq ty 'f32) (eq ty 'f64)) (cons 0 1))
+    ((or (equal ty '(slice u8)) (equal ty '(slice u8 mut))) (cons 2 0))
+    ((or (equal ty '(ptr c-ptr)) (equal ty '(ptr c-ptr mut))) (cons 1 0))
+    ((eq ty 'c-ptr) (cons 1 0))
+    ((xal-as-cfn-ptr-p ty) (cons 1 0))
+    ((and (pairp ty) (eq (car ty) 'c-fn) (fx< depth 2)
+          (xal-as-cfn-parse-ty ty (fx+ depth 1))) (cons 1 0))
+    (t nil)))
+
+;; `(gpr-words . fp-words)` footprint of one `c-fn` parameter `p` (`(name ty)` or
+;; `(name ty :borrowed)`) at nesting `depth`, or nil when the compiler refuses it.
+;; `:borrowed` needs a `(ptr ...)` or `c-ptr` type, exactly like the compiler.
+(def- xal-as-cfn-param-words ((p any) (depth i64)) -> any
+  (let ((n (if (and (pairp p) (xal-proper-list-p p)) (xal-proper-list-len p) 0)))
+    (cond
+      ((not (or (fx= n 2)
+                (and (fx= n 3) (symbolp (nth 2 p))
+                     (equal (symbol-to-string (nth 2 p)) ":borrowed"))))
+       nil)
+      ((not (xal-as-cfn-name-ok-p (car p))) nil)
+      (t
+       (let ((ty (nth 1 p)))
+         (if (and (fx= n 3)
+                  (not (or (equal ty '(ptr c-ptr)) (equal ty '(ptr c-ptr mut))
+                           (eq ty 'c-ptr) (xal-as-cfn-ptr-p ty))))
+           nil
+           (xal-as-cfn-ty-words ty depth)))))))
+
+;; True when `c-fn` parameter list `ps` parses at nesting `depth` within the native
+;; 16-GPR-word / 16-FP ceilings (`xa-air-rt-s-parse-cabi-params`; the 32-total and
+;; 256 B stack ceilings follow from them, so they need no separate check).
+(def- xal-as-cfn-parse-ps-p ((ps any) (depth i64) (gpr i64) (fp i64)) -> bool
+  (cond
+    ((null ps) (and (fx<= gpr 16) (fx<= fp 16)))
+    ((not (pairp ps)) nil)
+    (t (let ((w (xal-as-cfn-param-words (car ps) depth)))
+         (and (not (null w))
+              (xal-as-cfn-parse-ps-p (cdr ps) depth (fx+ gpr (car w)) (fx+ fp (cdr w))))))))
+
+;; True when `ty` parses as a `c-fn` return type at nesting `depth`
+;; (`xa-air-rt-s-parse-cabi-ret`): scalars and pointers but never `(ptr c-ptr [mut])`,
+;; with nested callbacks at most 2 deep.
+(def- xal-as-cfn-parse-ret-p ((ty any) (depth i64)) -> bool
+  (cond
+    ((or (eq ty 'void) (xal-as-cfn-scalar-p ty) (eq ty 'c-ptr)) t)
+    ((or (equal ty '(ptr c-ptr)) (equal ty '(ptr c-ptr mut))) nil)
+    ((xal-as-cfn-ptr-p ty) t)
+    ((and (pairp ty) (eq (car ty) 'c-fn) (fx< depth 2))
+     (xal-as-cfn-parse-ty ty (fx+ depth 1)))
+    (t nil)))
+
+;; True when `ty` parses as `(c-fn (params...) -> ret)` at nesting `depth`
+;; (`xa-air-rt-s-parse-cfn-ty`, refusing `:variadic` shapes).
+(def- xal-as-cfn-parse-ty ((ty any) (depth i64)) -> bool
+  (and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 4)
+       (eq (car ty) 'c-fn) (eq (nth 2 ty) '->)
+       (let ((ps (nth 1 ty)))
+         (and (or (null ps) (and (pairp ps) (xal-proper-list-p ps)))
+              (xal-as-cfn-parse-ps-p ps depth 0 0)
+              (xal-as-cfn-parse-ret-p (nth 3 ty) depth)))))
+
+;; Names the bare parameter types of a flat `c-fn` list (`xa-fs-p3-cfn-name-ps`):
+;; a 2-list keeps its reading unless it spells a bare pointer, and every bare
+;; type becomes `(p ty)`.
+(def- xal-as-cfn-name-ps ((ps (list any)) (acc (list any))) -> (list any)
+  (if (null ps) (reverse acc)
+    (let ((p (car ps)))
+      (xal-as-cfn-name-ps (cdr ps)
+        (cons (if (and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2)
+                       (not (eq (car p) 'ptr))) p (list 'p p)) acc)))))
+
+;; True when `ty` is a valid `(c-fn (params...) -> ret)` field type, sharing the
+;; compiler's own grammar (`src/comp/xa_fs_s3_p3.aln:804-818`): a flat signature of
+;; bare or `(name ty)` scalar/pointer params, or a fully-named signature that may
+;; also take slices, `:borrowed` pointers, and nested callbacks. Slices and
+;; `:borrowed` are allowed only when every parameter is named, and reserved names
+;; are rejected exactly like the compiler.
 (def- xal-as-cfn-ok-p ((ty any)) -> bool
   (and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 4)
-       (eq (car ty) 'c-fn) (or (null (nth 1 ty)) (and (pairp (nth 1 ty)) (xal-proper-list-p (nth 1 ty))))
-       (eq (nth 2 ty) '->) (xal-as-cfn-ps-ok-p (nth 1 ty)) (xal-as-cfn-atom-ok-p (nth 3 ty) t)))
+       (eq (car ty) 'c-fn) (eq (nth 2 ty) '->)
+       (let ((ps (nth 1 ty)))
+         (and (or (null ps) (and (pairp ps) (xal-proper-list-p ps)))
+              (or (and (xal-as-cfn-flat-ps-p ps) (xal-as-cfn-flat-ret-p (nth 3 ty))
+                       (xal-as-cfn-parse-ps-p (xal-as-cfn-name-ps ps nil) 0 0 0)
+                       (xal-as-cfn-parse-ret-p (nth 3 ty) 0))
+                  (and (pairp ps) (xal-as-cfn-named-p ps)
+                       (xal-as-cfn-parse-ps-p ps 0 0 0)
+                       (xal-as-cfn-parse-ret-p (nth 3 ty) 0)))))))
+
+;; True when pointer element `e` needs no struct declaration: a primitive, `void`, or `c-ptr`.
+(def- xal-as-ptr-elem-prim-p ((e any)) -> bool
+  (or (eq e 'u8) (eq e 'i8) (eq e 'u16) (eq e 'i16) (eq e 'u32) (eq e 'i32)
+      (eq e 'u64) (eq e 'i64) (eq e 'f32) (eq e 'f64) (eq e 'usize) (eq e 'isize)
+      (eq e 'void) (eq e 'c-ptr)))
+
+;; The type a `c-fn` parameter `p` carries for pointer-target checking. In a nested callback
+;; (`nested-p`) the compiler reads every parameter as `(name ty [:borrowed])`, so `ptr`, `c-fn`
+;; and `array` are ordinary names there. In the outermost list they start a bare type, `p` itself.
+(def- xal-as-cfn-ref-ty ((p any) (nested-p bool)) -> any
+  (if (and (pairp p) (xal-proper-list-p p) (fx>= (xal-proper-list-len p) 2) (symbolp (car p))
+           (or nested-p
+               (not (or (eq (car p) 'ptr) (eq (car p) 'array) (eq (car p) 'c-fn)))))
+    (nth 1 p) p))
+
+;; Refuses `(ptr E)` targets in raw struct field type `ty` naming no primitive, `void`,
+;; `c-ptr`, or declared struct in the COMPLETE struct map `smap`, recursing through
+;; `(array ...)` elements and `c-fn` parameters/returns. Runs after every `struct-layout`
+;; is read (like the native post-scan `xa-air-rt-s-check-ty-refs`), so forward references
+;; resolve. `ctx` names the field (`struct-layout S.f`); `nested-p` is true inside a `c-fn`.
+(def- xal-as-check-fty-ptr-refs ((ty any) (nested-p bool) (smap (map str any)) (ctx str)) -> xal-ResPair
+  (cond
+    ((and (pairp ty) (eq (car ty) 'ptr))
+     (let ((e (nth 1 ty)))
+       (if (or (xal-as-ptr-elem-prim-p e)
+               (and (symbolp e) (has smap (symbol-to-string e))))
+         (cons t t)
+         (cons nil (cat "Alien-S: unknown pointer target struct "
+                        (if (symbolp e) (symbol-to-string e) (format-sexp e))
+                        (cat " in " ctx))))))
+    ((and (pairp ty) (eq (car ty) 'array))
+     (xal-as-check-fty-ptr-refs (nth 1 ty) nested-p smap ctx))
+    ((and (pairp ty) (eq (car ty) 'c-fn))
+     (xal-let-ok ((_p (xal-as-check-cfn-ps-ptr-refs (nth 1 ty) nested-p smap ctx)))
+       (xal-as-check-fty-ptr-refs (nth 3 ty) t smap ctx)))
+    (t (cons t t))))
+
+;; Refuses unknown `(ptr E)` targets in every `c-fn` parameter of `ps`, whose own list is nested when `nested-p`.
+(def- xal-as-check-cfn-ps-ptr-refs ((ps any) (nested-p bool) (smap (map str any)) (ctx str)) -> xal-ResPair
+  (if (null ps)
+    (cons t t)
+    (xal-let-ok ((_h (xal-as-check-fty-ptr-refs (xal-as-cfn-ref-ty (car ps) nested-p) t smap ctx)))
+      (xal-as-check-cfn-ps-ptr-refs (cdr ps) nested-p smap ctx))))
+
+;; Refuses unknown `(ptr E)` targets in every field of struct-record list `slist`
+;; against the complete non-`--slice-roots` struct map `smap`.
+(def- xal-as-check-structs-ptr-refs ((slist (list vec)) (smap (map str any))) -> xal-ResPair
+  (if (null slist)
+    (cons t t)
+    (let ((srec (car slist)))
+      (xal-let-ok ((_f (xal-as-check-fields-ptr-refs (at srec 4) (at srec 0) smap)))
+        (xal-as-check-structs-ptr-refs (cdr slist) smap)))))
+
+;; Refuses unknown `(ptr E)` targets in struct `snm`'s parsed field list `flist`.
+(def- xal-as-check-fields-ptr-refs ((flist (list vec)) (snm str) (smap (map str any))) -> xal-ResPair
+  (if (null flist)
+    (cons t t)
+    (let ((fld (car flist)))
+      (xal-let-ok ((_h (xal-as-check-fty-ptr-refs (at fld 3) nil smap
+                         (cat "struct-layout " (cat snm (cat "." (at fld 0)))))))
+        (xal-as-check-fields-ptr-refs (cdr flist) snm smap)))))
 
 ;; True when non-array field/element type `ty` is a scalar, pointer, or `c-fn` accessible via `field-get`/`field-at` (not FP/struct/array).
 (def- xal-as-scalar-acc-ty-p ((ty any)) -> bool
@@ -324,27 +548,34 @@
       (cons nil "Alien-S: expected (field type [:align A]) in struct-layout")
       (xal-let-ok ((fnm (xal-as-valid-name (car f))))
         (let* ((fty (nth 1 f))
-               (is-arr (and (pairp fty) (xal-proper-list-p fty) (fx= (xal-proper-list-len fty) 3) (eq (car fty) 'array))))
-          (if is-arr
-            (let ((n (nth 2 fty)))
-              (if (not (and (numberp n) (not (f64p n)) (>= n 1) (<= n 16777216)))
-                (cons nil "Alien-S: struct-layout array count must be integer 1..16777216")
-                (xal-let-ok ((elo (xal-as-elem-layout (nth 1 fty) smap)))
-                  (let ((tot (* n (car elo))) (nal (cdr elo)))
-                    (if (> tot 16777216)
-                      (cons nil "Alien-S: struct-layout exceeds 16777216-byte limit")
-                      (xal-as-finish-field fnm tot nal fty n (car elo) ok4 (if ok4 (nth 3 f) nil) packed-p))))))
-            (xal-let-ok ((elo (xal-as-elem-layout fty smap)))
-              (xal-as-finish-field fnm (car elo) (cdr elo) fty 0 (car elo) ok4 (if ok4 (nth 3 f) nil) packed-p))))))))
+               (is-arr (and (pairp fty) (xal-proper-list-p fty) (fx= (xal-proper-list-len fty) 3) (eq (car fty) 'array)))
+               (arr-like-p (and (pairp fty) (eq (car fty) 'array))))
+          (cond
+            (is-arr
+              (xal-let-ok ((n (xal-as-slice-lit (nth 2 fty) nil)))
+                (if (not (and (>= n 1) (<= n 16777216)))
+                  (cons nil "Alien-S: struct-layout array count must be integer 1..16777216")
+                  (xal-let-ok ((elo (xal-as-elem-layout (nth 1 fty) smap)))
+                    (let ((tot (* n (car elo))) (nal (cdr elo)))
+                      (if (> tot 16777216)
+                        (cons nil "Alien-S: struct-layout exceeds 16777216-byte limit")
+                        (xal-as-finish-field fnm tot nal fty n (car elo) ok4 (if ok4 (nth 3 f) nil) packed-p)))))))
+            (arr-like-p
+              (cons nil (cat "Alien-S: expected (array T N) in struct-layout, got " (format-sexp fty))))
+            (t
+              (xal-let-ok ((elo (xal-as-elem-layout fty smap)))
+                (xal-as-finish-field fnm (car elo) (cdr elo) fty 0 (car elo) ok4 (if ok4 (nth 3 f) nil) packed-p)))))))))
 
 (def- xal-as-finish-field ((fnm str) (tot i64) (nal i64) (fty any) (cnt i64) (stride i64) (has-al bool) (al-raw any) (packed-p bool)) -> xal-ResPair
   (cond
     ((not has-al) (cons t (vec fnm tot (if packed-p 1 nal) fty cnt stride)))
     (packed-p (cons nil "Alien-S: :align is not allowed in :packed struct-layout"))
-    ((not (and (numberp al-raw) (not (f64p al-raw)) (>= al-raw 1) (<= al-raw 4096) (fx= (fxand al-raw (fx- al-raw 1)) 0)))
-     (cons nil "Alien-S: :align must be a power of two in 1..4096"))
-    ((< al-raw nal) (cons nil "Alien-S: :align cannot lower natural alignment"))
-    (t (cons t (vec fnm tot al-raw fty cnt stride)))))
+    (t (xal-let-ok ((a (xal-as-slice-lit al-raw nil)))
+           (cond
+             ((or (< a 1) (> a 4096) (not (fx= (fxand a (fx- a 1)) 0)))
+              (cons nil "Alien-S: :align must be a power of two in 1..4096"))
+             ((< a nal) (cons nil "Alien-S: :align cannot lower natural alignment"))
+             (t (cons t (vec fnm tot a fty cnt stride))))))))
 
 ;; Parses struct-layout fields into `(vec total-size max-align fields-list fields-map)`.
 (def- xal-as-parse-fields ((fs (list any)) (packed-p bool) (off i64) (maxa i64)
@@ -1164,9 +1395,10 @@
       (if (and (pairp after) (symbolp (car after))) (symbol-to-string (car after)) nil))
     nil))
 
-;;; `--slice-roots` declaration check. Pruning may drop a declaration's body, so the check below is the
-;;; only thing standing between a proof and a file the native compiler refuses: it mirrors the native
-;;; module scan for every declaration's shape and names, without modelling any body. Names are compared
+;;; `--slice-roots` declaration check. Pruning may drop a declaration's body, so the check below is all
+;;; that a dropped declaration gets: it mirrors the native module scan for every declaration's shape and
+;;; names, without modelling any body. A dropped body may hold code the native compiler refuses, which
+;;; `--help` and docs/cli-and-tooling.md say too. Names are compared
 ;;; after `-` becomes `_`, which is what an emitted Lean name does, and a layout also reserves the
 ;;; `<S>_sizeof` and `<S>_off_<f>` names it would emit. The registry state is
 ;;; `(vec names emitted links structs)`: name key to spelling, emitted Lean names, `extern-leaf` link
@@ -1354,6 +1586,8 @@
         (xal-as-slice-hex s (fx+ i 1) (+ (* acc 16) d))))))
 
 ;; An integer literal as the native compiler reads one, decimal or hex, signed or unsigned.
+;; Shared by BOTH the default and `--slice-roots` paths (array counts and `:align`s),
+;; so malformed and over-long (17+ digit) hex literals are refused identically everywhere.
 (def- xal-as-slice-lit ((x any) (unsigned-p bool)) -> xal-ResPair
   (cond
     ((and (numberp x) (not (f64p x)))
@@ -1516,7 +1750,8 @@
                           " (use hw-isr-set-gpr! for GPRs 0..14)")))))))
 
 ;; A leaf's header, checked in full. Its body stays unmodelled here, because modelling dead bodies is
-;; exactly what slicing exists to avoid.
+;; exactly what slicing exists to avoid: it needs one statement or more, each a list headed by a symbol,
+;; and nothing inside them (callees, types, field and array indexes, literals) is looked at.
 (def- xal-as-slice-def ((f (list any)) (standalone-p bool) (st vec)) -> xal-ResPair
   (if (not (and (fx>= (xal-proper-list-len f) 6) (xal-proper-list-p (nth 2 f))
                 (eq (nth 3 f) '->) (xal-as-slice-ret-p (nth 4 f))))
@@ -1534,41 +1769,101 @@
                  (_w (xal-as-slice-hw-sig nm kind (nth 2 f) (nth 4 f))))
       (cons t st2))))
 
-;; Width and alignment of a layout field, or nil for a type the native compiler does not know. Target-width
-;; fields count as eight bytes here, which is the wider of the two widths a target may give them.
-(def- xal-as-slice-field-size ((ty any) (st vec)) -> any
+;; Width and alignment of a non-array layout field type, mirroring the native compiler
+;; and the non-`--slice-roots` Lean path. Target-width fields count as eight bytes here,
+;; which is the wider of the two widths a target may give them.
+(def- xal-as-slice-elem-layout ((ty any) (st vec)) -> xal-ResPair
   (cond
-    ((member ty '(u8 i8)) (cons 1 1))
-    ((member ty '(u16 i16)) (cons 2 2))
-    ((member ty '(u32 i32 f32)) (cons 4 4))
-    ((member ty '(u64 i64 f64 usize isize c-ptr)) (cons 8 8))
-    ((and (symbolp ty) (has (at st 3) (symbol-to-string ty))) (get (at st 3) (symbol-to-string ty)))
-    (t nil)))
+    ((or (eq ty 'u8) (eq ty 'i8)) (cons t (cons 1 1)))
+    ((or (eq ty 'u16) (eq ty 'i16)) (cons t (cons 2 2)))
+    ((or (eq ty 'u32) (eq ty 'i32) (eq ty 'f32)) (cons t (cons 4 4)))
+    ((or (eq ty 'u64) (eq ty 'i64) (eq ty 'f64) (eq ty 'usize) (eq ty 'isize)
+          (eq ty 'c-ptr) (eq ty 'c-fn)) (cons t (cons 8 8)))
+    ((or (xal-as-field-ptr-ok-p ty) (xal-as-cfn-ok-p ty)) (cons t (cons 8 8)))
+    ((and (pairp ty) (eq (car ty) 'array))
+     (cons nil "Alien-S: array of arrays is not allowed in struct-layout; wrap the inner array in a struct"))
+    ((and (symbolp ty) (has (at st 3) (symbol-to-string ty)))
+     (let ((sd (get (at st 3) (symbol-to-string ty)))) (cons t (cons (car sd) (cdr sd)))))
+    ((and (symbolp ty) (not (null ty)) (not (eq ty t)))
+     (cons nil (cat "Alien-S: unknown struct-layout field type " (symbol-to-string ty))))
+    (t (cons nil (cat "Alien-S: invalid struct-layout field type " (format-sexp ty))))))
 
-;; Layout fields: each one named once, with a type the native compiler knows or a layout already declared,
-;; and a total size inside the native cap. Returns `(state . (size . align))`.
-(def- xal-as-slice-fields ((fs (list any)) (key str) (st vec) (packed-p bool) (off i64) (maxa i64)) -> xal-ResPair
+;; Applies an optional `:align` to a field width, mirroring the native compiler and the
+;; non-`--slice-roots` path. Returns `(total-width . effective-align)`.
+(def- xal-as-slice-finish-field ((fnm str) (tot i64) (nal i64) (has-al bool) (al-raw any)
+                                 (packed-p bool)) -> xal-ResPair
+  (cond
+    ((not has-al) (cons t (vec tot (if packed-p 1 nal))))
+    (packed-p (cons nil (cat "Alien-S: :align is not allowed in :packed struct-layout on field " fnm)))
+    (t (xal-let-ok ((a (xal-as-slice-lit al-raw nil)))
+           (cond
+             ((or (< a 1) (> a 4096) (not (fx= (fxand a (fx- a 1)) 0)))
+              (cons nil (cat "Alien-S: :align must be a power of two in 1..4096 (field " fnm ")")))
+             ((< a nal)
+              (cons nil (cat "Alien-S: :align cannot lower natural alignment (field " fnm ")")))
+             (t (cons t (vec tot a))))))))
+
+;; Parses one field declaration `(fname fty [:align A])` into `vec(fnm total-w eff-align)`.
+;; Mirrors the native compiler and the non-`--slice-roots` path: `(array T N)` element
+;; types reuse the scalar/pointer/`c-fn`/nested-struct layout above, with `1 <= N <= 16777216`
+;; and no nested arrays.
+(def- xal-as-slice-parse-one-field ((f any) (packed-p bool) (st vec)) -> xal-ResPair
+  (let* ((ok2 (and (pairp f) (xal-proper-list-p f) (fx= (xal-proper-list-len f) 2)))
+         (ok4 (and (pairp f) (xal-proper-list-p f) (fx= (xal-proper-list-len f) 4)
+                   (symbolp (nth 2 f)) (equal (symbol-to-string (nth 2 f)) ":align"))))
+    (if (not (or ok2 ok4))
+      (cons nil "Alien-S: expected (field type) / (field type [:align A]) in struct-layout")
+      (xal-let-ok ((fnm (xal-as-slice-name (car f))))
+        (let* ((fty (nth 1 f))
+               (is-arr (and (pairp fty) (xal-proper-list-p fty)
+                            (fx= (xal-proper-list-len fty) 3) (eq (car fty) 'array)))
+               (arr-like-p (and (pairp fty) (eq (car fty) 'array)))
+               (has-al ok4)
+               (al-raw (if ok4 (nth 3 f) nil)))
+          (cond
+            (is-arr
+              (let ((ety (nth 1 fty)))
+                (if (and (pairp ety) (eq (car ety) 'array))
+                  (cons nil "Alien-S: array of arrays is not allowed in struct-layout; wrap the inner array in a struct")
+                  (xal-let-ok ((elo (xal-as-slice-elem-layout ety st))
+                                 (n (xal-as-slice-lit (nth 2 fty) nil)))
+                    (if (not (and (>= n 1) (<= n 16777216)))
+                      (cons nil (cat "Alien-S: struct-layout array count must be integer 1..16777216, got "
+                                       (format-sexp (nth 2 fty))))
+                      (let ((tot (* n (car elo))) (nal (cdr elo)))
+                        (if (> tot 16777216)
+                          (cons nil "Alien-S: struct-layout exceeds 16777216-byte limit")
+                          (xal-let-ok ((fa (xal-as-slice-finish-field fnm tot nal has-al al-raw packed-p)))
+                            (cons t (vec fnm (at fa 0) (at fa 1)))))))))))
+            (arr-like-p
+              (cons nil (cat "Alien-S: expected (array T N) in struct-layout, got " (format-sexp fty))))
+            (t
+              (xal-let-ok ((elo (xal-as-slice-elem-layout fty st)))
+                (xal-let-ok ((fa (xal-as-slice-finish-field fnm (car elo) (cdr elo) has-al al-raw packed-p)))
+                  (cons t (vec fnm (at fa 0) (at fa 1))))))))))))
+
+;; Layout fields: each one named once, with a scalar, pointer, `c-fn`, array, or already-declared
+;; layout type, an optional `:align`, and a total size inside the native 16 MiB cap. Checks the cap
+;; incrementally after EACH field so intermediate accumulation can never overflow past it.
+;; Returns `(state . (size . align))`.
+(def- xal-as-slice-fields ((fs (list any)) (key str) (st vec) (packed-p bool) (off i64) (maxa i64)
+                            (seen (map str bool))) -> xal-ResPair
   (if (null fs)
     (let ((tot (if packed-p off (xal-as-align-up off maxa))))
-      (if (fx> tot 65536)
-        (cons nil "Alien-S: struct-layout exceeds 65536-byte limit")
+      (if (fx> tot 16777216)
+        (cons nil "Alien-S: struct-layout exceeds 16777216-byte limit")
         (cons t (cons st (cons tot maxa)))))
-    (let ((f (car fs)))
-      (if (not (and (pairp f) (xal-proper-list-p f) (fx= (xal-proper-list-len f) 2)))
-        (cons nil "Alien-S: expected (field type) in struct-layout")
-        (xal-let-ok ((fnm (xal-as-slice-name (car f))))
-          (let ((ty (nth 1 f))
-                (sz (xal-as-slice-field-size (nth 1 f) st)))
-            (cond
-              ((not (and (symbolp ty) (not (null ty)) (not (eq ty t))))
-               (cons nil "Alien-S: invalid struct-layout field type"))
-              ((null sz)
-               (cons nil (cat "Alien-S: unknown struct-layout field type " (symbol-to-string ty))))
-              (t (xal-let-ok ((st1 (xal-as-slice-reg-emitted st (cat key "_off_" (xal-as-slice-key fnm 0 nil)))))
-                   (let* ((fa (if packed-p 1 (cdr sz)))
-                          (aoff (xal-as-align-up off fa)))
-                     (xal-as-slice-fields (cdr fs) key st1 packed-p (fx+ aoff (car sz))
-                       (if (fx> fa maxa) fa maxa))))))))))))
+    (xal-let-ok ((pf (xal-as-slice-parse-one-field (car fs) packed-p st)))
+      (let ((fnm (at pf 0)) (w (at pf 1)) (fa (at pf 2)))
+        (if (has seen fnm)
+          (cons nil (cat "Alien-S: duplicate struct field " fnm))
+          (xal-let-ok ((st1 (xal-as-slice-reg-emitted st (cat key "_off_" (xal-as-slice-key fnm 0 nil)))))
+            (let* ((aoff (xal-as-align-up off fa))
+                   (nxt (fx+ aoff w))
+                   (nmaxa (if (fx> fa maxa) fa maxa)))
+              (if (> nxt 16777216)
+                (cons nil "Alien-S: struct-layout exceeds 16777216-byte limit")
+                (xal-as-slice-fields (cdr fs) key st1 packed-p nxt nmaxa (put seen fnm t))))))))))
 
 ;; A layout, with the Lean names it would emit reserved before anything else may take them.
 (def- xal-as-slice-struct ((f (list any)) (st vec)) -> xal-ResPair
@@ -1576,11 +1871,11 @@
          (packed-p (and (pairp rest) (symbolp (car rest)) (equal (symbol-to-string (car rest)) ":packed")))
          (after (if packed-p (cdr rest) rest)))
     (if (not (and (pairp after) (pairp (cdr after))))
-      (cons nil "Alien-S: expected (struct-layout [:packed] Name (field ty) ...)")
+      (cons nil "Alien-S: expected (struct-layout [:packed] Name (field ty [:align A]) ...)")
       (xal-let-ok ((nm (xal-as-slice-name (car after)))
                    (st1 (xal-as-slice-reg st nm))
                    (st2 (xal-as-slice-reg-emitted st1 (cat (xal-as-slice-key nm 0 nil) "_sizeof")))
-                   (res (xal-as-slice-fields (cdr after) (xal-as-slice-key nm 0 nil) st2 packed-p 0 1)))
+                   (res (xal-as-slice-fields (cdr after) (xal-as-slice-key nm 0 nil) st2 packed-p 0 1 (map))))
         (let ((st3 (car res)))
           (cons t (vec (at st3 0) (at st3 1) (at st3 2) (put (at st3 3) nm (cdr res)))))))))
 
@@ -1733,6 +2028,67 @@
     ((not (has dmap (car roots))) (cons nil (cat "Alien-S: unknown --roots leaf " (car roots))))
     (t (xal-as-slice-check-roots (cdr roots) dmap))))
 
+;; Collects every symbol spelled inside a struct field type (nested `(array T N)`, `(ptr T [mut])`,
+;; and `(c-fn ...)` included) so transitive layout retention stays conservative: names that never
+;; denote a declared layout simply match no struct form later and are ignored.
+(def- xal-as-slice-add-ty-refs ((ty any) (acc (map str bool))) -> (map str bool)
+  (cond
+    ((and (symbolp ty) (not (null ty)) (not (eq ty t)))
+     (put acc (symbol-to-string ty) t))
+    ((and (pairp ty) (xal-proper-list-p ty))
+     (xal-as-slice-add-ty-list-refs ty acc))
+    (t acc)))
+
+;; Collects symbols across a type-level proper list.
+(def- xal-as-slice-add-ty-list-refs ((xs (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null xs)
+    acc
+    (xal-as-slice-add-ty-list-refs (cdr xs) (xal-as-slice-add-ty-refs (car xs) acc))))
+
+;; Collects candidate nested-layout references across one layout's field declarations.
+;; Malformed fields are skipped here; declaration checking still rejects them later.
+(def- xal-as-slice-struct-field-refs ((fs (list any)) (acc (map str bool))) -> (map str bool)
+  (if (null fs)
+    acc
+    (let ((f (car fs)))
+      (if (not (and (pairp f) (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
+        (xal-as-slice-struct-field-refs (cdr fs) acc)
+        (xal-as-slice-struct-field-refs (cdr fs) (xal-as-slice-add-ty-refs (nth 1 f) acc))))))
+
+;; Indexes every `(struct-layout ...)` form to its candidate nested-layout references.
+(def- xal-as-slice-build-struct-deps ((forms (list any)) (dmap (map str (map str bool))))
+  -> (map str (map str bool))
+  (if (null forms)
+    dmap
+    (let ((snm (xal-as-struct-form-name (car forms))))
+      (if (null snm)
+        (xal-as-slice-build-struct-deps (cdr forms) dmap)
+        (let* ((f (car forms))
+               (rest (cdr f))
+               (packed-p (and (pairp rest) (symbolp (car rest))
+                              (equal (symbol-to-string (car rest)) ":packed")))
+               (after (if packed-p (cdr rest) rest))
+               (fields (if (and (pairp after) (pairp (cdr after))) (cdr after) nil))
+               (refs (xal-as-slice-struct-field-refs fields (map))))
+          (xal-as-slice-build-struct-deps (cdr forms) (put dmap snm refs)))))))
+
+;; Expands a directly-referenced layout set through nested field references until fixpoint.
+;; Only names that denote actually-declared layouts can survive filtering later, so the
+;; conservative symbol walk above never retains anything spurious.
+(def- xal-as-slice-expand-structs ((stk (list str)) (sdeps (map str (map str bool)))
+                                   (structs (map str bool)) (seen (map str bool))) -> (map str bool)
+  (if (null stk)
+    structs
+    (let ((nm (car stk)))
+      (if (has seen nm)
+        (xal-as-slice-expand-structs (cdr stk) sdeps structs seen)
+        (let ((seen1 (put seen nm t)))
+          (if (not (has sdeps nm))
+            (xal-as-slice-expand-structs (cdr stk) sdeps structs seen1)
+            (let ((deps (map-keys (get sdeps nm))))
+              (xal-as-slice-expand-structs (xal-append-fast deps (cdr stk)) sdeps
+                (xal-as-merge-bool-map deps structs) seen1))))))))
+
 ;; Walks `call-leaf` edges from the roots and returns `(kept-leaves . referenced-layouts)`. The walk reads
 ;; bodies without validating them, so a callee the extractor cannot model stays in and fails analysis later.
 ;; It reads only bodies, too: a parameter may well be named `call-leaf` or `sizeof`.
@@ -1760,17 +2116,49 @@
            (kept-p (or (and dnm (has keep dnm)) (and snm (has structs snm)))))
       (xal-as-slice-filter (cdr forms) keep structs (if kept-p (cons f acc) acc)))))
 
+;; Refuses unknown `(ptr E)` targets in one raw `--slice-roots` struct field list `fs`.
+(def- xal-as-slice-check-field-ptr-refs ((fs (list any)) (snm str) (structs (map str any))) -> xal-ResPair
+  (if (null fs)
+    (cons t t)
+    (let* ((f (car fs))
+           (fnm (if (and (pairp f) (symbolp (car f))) (symbol-to-string (car f)) (format-sexp (car f)))))
+      (xal-let-ok ((_h (xal-as-check-fty-ptr-refs (nth 1 f) nil structs
+                         (cat "struct-layout " (cat snm (cat "." fnm))))))
+        (xal-as-slice-check-field-ptr-refs (cdr fs) snm structs)))))
+
+;; Refuses unknown `(ptr E)` targets in every `(struct-layout ...)` form of `forms` against
+;; the complete `--slice-roots` struct map `structs` (like the native post-scan
+;; `xa-air-rt-s-check-ty-refs`), so forward references resolve. Dropped layouts fail here too,
+;; like every other declaration check.
+(def- xal-as-slice-check-forms-ptr-refs ((forms (list any)) (structs (map str any))) -> xal-ResPair
+  (if (null forms)
+    (cons t t)
+    (let ((f (car forms)))
+      (if (not (and (pairp f) (xal-proper-list-p f) (eq (car f) 'struct-layout)))
+        (xal-as-slice-check-forms-ptr-refs (cdr forms) structs)
+        (let* ((rest (cdr f))
+               (after (if (and (pairp rest) (symbolp (car rest))
+                               (equal (symbol-to-string (car rest)) ":packed"))
+                        (cdr rest) rest)))
+          (xal-let-ok ((_h (xal-as-slice-check-field-ptr-refs (cdr after)
+                             (symbol-to-string (car after)) structs)))
+            (xal-as-slice-check-forms-ptr-refs (cdr forms) structs)))))))
+
 ;; `--slice-roots`: prune sources to the `--roots` closure before validation. Shipped leaves mix extractable
 ;; code with raw pointers, constant tables and statics the Lean model has no semantics for, and validating
 ;; those bodies first would block every proof about their neighbours. Their declarations still get checked,
 ;; and anything the closure reaches still faces the whole analyzer, so an unsupported root or callee fails
 ;; exactly as it would without the flag.
 (def- xal-as-slice-roots ((forms (list any)) (roots (list str)) (standalone-p bool)) -> xal-ResPair
-  (xal-let-ok ((_d (xal-as-slice-decls forms standalone-p (vec (map) (map) (map) (map)) nil nil)))
+  (xal-let-ok ((dst (xal-as-slice-decls forms standalone-p (vec (map) (map) (map) (map)) nil nil))
+               (_refs (xal-as-slice-check-forms-ptr-refs forms (at dst 3))))
     (let ((dmap (car (xal-as-index-top-defs forms (map) (map)))))
       (xal-let-ok ((_r (xal-as-slice-check-roots roots dmap))
                    (closed (xal-as-slice-close roots dmap (map) (map))))
-        (xal-as-slice-filter forms (car closed) (cdr closed) nil)))))
+        (let* ((direct (cdr closed))
+               (sdeps (xal-as-slice-build-struct-deps forms (map)))
+               (full (xal-as-slice-expand-structs (map-keys direct) sdeps direct (map))))
+          (xal-as-slice-filter forms (car closed) full nil))))))
 
 ;; Analyzes one form list, validating every leaf in it first, then shaking to `--roots` when they are given.
 (def- xal-as-analyze-kept ((forms (list any)) (cfg (map str any))) -> xal-ResPair
@@ -1780,7 +2168,8 @@
     (t
      (let ((standalone-p (get-or cfg "standalone-leaves" nil))
            (roots (get-or cfg "roots" nil)))
-       (xal-let-ok ((sc (xal-as-scan-forms forms standalone-p nil (map) nil (map) (map))))
+       (xal-let-ok ((sc (xal-as-scan-forms forms standalone-p nil (map) nil (map) (map)))
+                     (_refs (xal-as-check-structs-ptr-refs (at sc 0) (at sc 1))))
          (let* ((slist (at sc 0))
                 (smap (at sc 1))
                 (llist (at sc 2))

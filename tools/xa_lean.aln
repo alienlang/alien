@@ -72,6 +72,8 @@
     (print "  --quoted-def <d1,d2,...>         Repeatable quoted-def list for --alien-s --file")
     (print "  --standalone-leaves              Runtime-leaf mode (no struct-layout/call-leaf, >6 ABI words)")
     (print "  --slice-roots                    Prune to the --roots closure before validating (for mixed shipped leaves)")
+    (print "                                   Every declaration is checked, but the bodies it drops are NOT checked beyond their")
+    (print "                                   statement shape: code build/alien refuses can hide there, so compile the file too")
     (print "  --prelude-module <Mod>           Custom prelude module name (requires --alien-s --import-prelude)")
     (print "  --mmio-model <trace|ram>         MMIO model for --alien-s (default: trace)")
     (print "  --isa-oracle <x86-64|aarch64>    Enable privileged ISA oracle for --alien-s")

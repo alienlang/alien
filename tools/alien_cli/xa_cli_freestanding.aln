@@ -111,6 +111,8 @@
     (print "  --standalone-leaves       Allow standalone runtime-leaf quoted defs in --lean --alien-s")
     (print "  --roots <a,b,...>         Extract only listed roots and transitive callees in --lean --alien-s")
     (print "  --slice-roots             Prune to the --roots closure before validating in --lean --alien-s")
+    (print "                            Every declaration is checked, but the bodies it drops are NOT checked beyond their statement")
+    (print "                            shape: code the compiler refuses can hide there, so compile the file without --lean too")
     (print "  --emit-prelude            Emit versioned Init-only AlienSModel.lean prelude in --lean --alien-s")
     (print "  --import-prelude          Import shared prelude module in --lean --alien-s")
     (print "  --prelude-module <Mod>    Override imported prelude module name (requires --import-prelude)")
