@@ -320,6 +320,7 @@
     (bf16-case p8 reg nil t 67 257 4093 t)
     (tp/cpu-pool-destroy! p1)
     (check-eq "small heap workers joined" 7 (tp/cpu-pool-destroy! p8))
+    (check-eq "small heap state released" '(0 1) (list (tp/cpu-pool-release! p1) (tp/cpu-pool-release! p8)))
     (print "SMALL_HEAP_PASSED")
     0))
 
@@ -583,9 +584,11 @@
     (all-poisoned reg st (rt/verb-names reg) "ERR_SESSION_POISONED")
     (rt/rt-state-destroy! st)))
 
-;; Registration with its own default pool, whose parked workers must not keep the process from exiting.
+;; Registration with an explicit pool that this test destroys and releases itself, so the Valgrind run
+;; stays clean and the parked workers never keep the process from exiting.
 (def- test-default-pool () -> i64 (!actors !ffi !try !dyn)
-  (let* ((st (rt/rt-state-new 4)) (reg (mt/register-mt-accel-verbs! (rt/verb-registry-new)))
+  (let* ((st (rt/rt-state-new 4)) (pool (tp/cpu-pool-create (tp/cpu-num-threads)))
+         (reg (mt/register-mt-accel-verbs-on! (rt/verb-registry-new) pool))
          (x (alloc st (rt/DT-F32) '(300 211))) (n (fx* 300 211)) (want (rand-f32 n 1)))
     (check-eq "default verb names" 5 (length (rt/verb-names reg)))
     (put-rand-f32 (rt/tensorslot-host-ptr x) 0 n 53)
@@ -594,9 +597,12 @@
       (rt/tensorslot-host-ptr (run reg st "CPU_MT_SILU_F32" (list (handle x)))) (fx* n 4))
     (c-free want)
     (rt/rt-state-destroy! st)
+    (tp/cpu-pool-destroy! pool)
+    (tp/cpu-pool-release! pool)
     0))
 
-;; Every kernel must refuse a destroyed pool, even for empty work.
+;; Every kernel must refuse a destroyed pool, even for empty work. The state is released only after those
+;; checks, so each closed dispatch still sees ERR_POOL_CLOSED and not freed memory.
 (def- test-closed () -> i64 (!actors !ffi !try !dyn)
   (let ((pool (tp/cpu-pool-create 3)) (closed '(err "ERR_POOL_CLOSED")) (p (rand-f32 64 1)))
     (check-eq "join" 2 (tp/cpu-pool-destroy! pool))
@@ -606,6 +612,7 @@
     (check-eq "closed add" closed (outcome (mt/mt-ew-add-f32 pool p p p 8)))
     (check-eq "closed silu" closed (outcome (mt/mt-ew-silu-f32 pool p p 0)))
     (c-free p)
+    (check-eq "closed state released" 1 (tp/cpu-pool-release! pool))
     0))
 
 ;; ---- Impossible dimensions ----
@@ -772,6 +779,8 @@
     (speed-gemm p1 p8)
     (speed-rest p1 p8)
     (check-eq "workers joined" '(0 2 7) (list (tp/cpu-pool-destroy! p1) (tp/cpu-pool-destroy! p3) (tp/cpu-pool-destroy! p8)))
+    (check-eq "pool state released" '(0 1 1)
+      (list (tp/cpu-pool-release! p1) (tp/cpu-pool-release! p3) (tp/cpu-pool-release! p8)))
     (print "CPU_MT_ACCEL_ALL_PASSED")
     0))
 

@@ -22,7 +22,7 @@
 
 (module cpu.mt_accel
   (export mt-gemm-f32 mt-bf16-gemm-f32 mt-tbe-fwd-f32 mt-ew-add-f32 mt-ew-silu-f32
-          register-mt-accel-verbs! register-mt-accel-verbs-on! verb-tag tag-name dispatch-tag)
+          register-mt-accel-verbs-on! verb-tag tag-name dispatch-tag)
   (import cpu.rt_iface :as rt)
   (import cpu.thread_pool :as tp)
   (import cpu.simd_kernels :as sk)
@@ -764,9 +764,4 @@
            (reg (rt/verb-register! reg "CPU_MT_ADD_F32"
                   (lambda ((st rt/RtState) (args (list str))) (verb-add pool st args)))))
       (rt/verb-register! reg "CPU_MT_SILU_F32"
-        (lambda ((st rt/RtState) (args (list str))) (verb-silu pool st args)))))
-
-  ;; Adds the five verbs on a new pool of the default width (cpu-num-threads), which lives as long as the process.
-  ;; Call it once per process; use register-mt-accel-verbs-on! to share or destroy a pool.
-  (def register-mt-accel-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!actors !ffi !try !dyn)
-    (register-mt-accel-verbs-on! reg (tp/cpu-pool-create (tp/cpu-num-threads)))))
+        (lambda ((st rt/RtState) (args (list str))) (verb-silu pool st args))))))
