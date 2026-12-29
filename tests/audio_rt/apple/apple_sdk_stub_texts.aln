@@ -1,0 +1,132 @@
+;;; tests/audio_rt/apple/apple_sdk_stub_texts.aln -- split from apple_sdk_stub.aln.
+
+(module apple.apple_sdk_stub_texts
+  (export audio-toolbox-h stub-impl-c)
+
+  ;; AudioToolbox types, constants, and entry points the smoke harness and adapter use. Layouts and
+  ;; values follow the SDK headers. On Linux it also routes sigaction through the context shim below.
+  (def audio-toolbox-h () -> str
+    "#ifndef STUB_AUDIO_TOOLBOX_H
+#define STUB_AUDIO_TOOLBOX_H
+#include <signal.h>
+#include <stddef.h>
+#include <stdint.h>
+typedef int32_t OSStatus; typedef uint32_t UInt32; typedef uint64_t UInt64; typedef double Float64;
+typedef struct { UInt32 mNumberChannels, mDataByteSize; void *mData; } AudioBuffer;
+typedef struct AudioBufferList { UInt32 mNumberBuffers; AudioBuffer mBuffers[1]; } AudioBufferList;
+typedef struct { int16_t s[4]; UInt32 u[3]; int16_t t[2]; } SMPTETime;
+typedef struct { Float64 mSampleTime; UInt64 mHostTime; Float64 mRateScalar; UInt64 mWordClockTime;
+                 SMPTETime mSMPTETime; UInt32 mFlags, mReserved; } AudioTimeStamp;
+typedef struct { Float64 mSampleRate; UInt32 mFormatID, mFormatFlags, mBytesPerPacket, mFramesPerPacket,
+                 mBytesPerFrame, mChannelsPerFrame, mBitsPerChannel, mReserved; } AudioStreamBasicDescription;
+typedef struct { UInt32 componentType, componentSubType, componentManufacturer, componentFlags,
+                 componentFlagsMask; } AudioComponentDescription;
+typedef struct OpaqueAudioComponent *AudioComponent;
+typedef struct OpaqueAudioUnit *AudioUnit;
+typedef UInt32 AudioUnitRenderActionFlags;
+typedef OSStatus (*AURenderCallback)(void *, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32,
+                                     AudioBufferList *);
+typedef struct { AURenderCallback inputProc; void *inputProcRefCon; } AURenderCallbackStruct;
+enum { noErr = 0, kAudioTimeStampSampleTimeValid = 1 };
+enum { kAudioFormatLinearPCM = 0x6c70636d, kAudioFormatFlagIsFloat = 1, kAudioFormatFlagIsPacked = 8,
+       kAudioFormatFlagIsNonInterleaved = 32 };
+enum { kAudioUnitType_Output = 0x61756f75, kAudioUnitManufacturer_Apple = 0x6170706c,
+       kAudioUnitSubType_GenericOutput = 0x67656e72, kAudioUnitSubType_HALOutput = 0x6168616c,
+       kAudioUnitSubType_RemoteIO = 0x72696f63 };
+enum { kAudioUnitScope_Global = 0, kAudioUnitScope_Input = 1, kAudioUnitScope_Output = 2 };
+enum { kAudioUnitProperty_StreamFormat = 8, kAudioUnitProperty_MaximumFramesPerSlice = 14,
+       kAudioUnitProperty_SetRenderCallback = 23 };
+AudioComponent AudioComponentFindNext(AudioComponent, const AudioComponentDescription *);
+OSStatus AudioComponentInstanceNew(AudioComponent, AudioUnit *);
+OSStatus AudioComponentInstanceDispose(AudioUnit);
+OSStatus AudioUnitInitialize(AudioUnit);
+OSStatus AudioUnitUninitialize(AudioUnit);
+OSStatus AudioOutputUnitStart(AudioUnit);
+OSStatus AudioOutputUnitStop(AudioUnit);
+OSStatus AudioUnitSetProperty(AudioUnit, UInt32, UInt32, UInt32, const void *, UInt32);
+OSStatus AudioUnitGetProperty(AudioUnit, UInt32, UInt32, UInt32, void *, UInt32 *);
+OSStatus AudioUnitRender(AudioUnit, AudioUnitRenderActionFlags *, const AudioTimeStamp *, UInt32, UInt32,
+                         AudioBufferList *);
+#ifdef __linux__
+struct stub_thread_state { uint64_t __fp, __pc; };
+struct stub_mcontext { struct stub_thread_state __ss; };
+typedef struct { struct stub_mcontext *uc_mcontext; } stub_ucontext_t;
+int stub_sigaction(int, const struct sigaction *, struct sigaction *);
+#ifndef STUB_SDK_IMPL
+#define ucontext_t stub_ucontext_t
+#define sigaction(sig, act, old) stub_sigaction(sig, act, old)
+#endif
+#endif
+#endif
+")
+
+  ;; GenericOutput stand-in: it keeps the properties the adapter sets, enforces their order around
+  ;; initialization, and renders by calling the installed callback. No other component exists.
+  (def stub-impl-c () -> str
+    "#define STUB_SDK_IMPL 1
+#include <AudioToolbox/AudioToolbox.h>
+#include <stdlib.h>
+#include <string.h>
+struct OpaqueAudioUnit { AudioStreamBasicDescription fmt[3]; UInt32 max, ready; AURenderCallbackStruct cb; };
+static int component;
+AudioComponent AudioComponentFindNext(AudioComponent after, const AudioComponentDescription *d) {
+  return !after && d->componentType == kAudioUnitType_Output && d->componentManufacturer == kAudioUnitManufacturer_Apple &&
+         d->componentSubType == kAudioUnitSubType_GenericOutput ? (AudioComponent)(void *)&component : NULL;
+}
+OSStatus AudioComponentInstanceNew(AudioComponent c, AudioUnit *out) {
+  *out = c ? calloc(1, sizeof(**out)) : NULL;
+  return *out ? noErr : -1;
+}
+OSStatus AudioComponentInstanceDispose(AudioUnit u) { free(u); return noErr; }
+OSStatus AudioUnitInitialize(AudioUnit u) {
+  u->ready = u->cb.inputProc && u->max && !memcmp(&u->fmt[1], &u->fmt[2], sizeof(u->fmt[1]));
+  return u->ready ? noErr : -2;
+}
+OSStatus AudioUnitUninitialize(AudioUnit u) { u->ready = 0; return noErr; }
+OSStatus AudioOutputUnitStart(AudioUnit u) { (void)u; return -3; }
+OSStatus AudioOutputUnitStop(AudioUnit u) { (void)u; return -3; }
+static void *slot(AudioUnit u, UInt32 id, UInt32 scope, UInt32 *size) {
+  if (id == kAudioUnitProperty_StreamFormat && scope && scope < 3) { *size = sizeof(u->fmt[0]); return &u->fmt[scope]; }
+  if (id == kAudioUnitProperty_MaximumFramesPerSlice && !scope) { *size = sizeof(u->max); return &u->max; }
+  if (id == kAudioUnitProperty_SetRenderCallback && scope == 1) { *size = sizeof(u->cb); return &u->cb; }
+  return NULL;
+}
+OSStatus AudioUnitSetProperty(AudioUnit u, UInt32 id, UInt32 scope, UInt32 el, const void *data, UInt32 size) {
+  UInt32 want = 0;
+  void *p = slot(u, id, scope, &want);
+  if (!p || el || size != want || u->ready) return -4;
+  memcpy(p, data, size);
+  return noErr;
+}
+OSStatus AudioUnitGetProperty(AudioUnit u, UInt32 id, UInt32 scope, UInt32 el, void *data, UInt32 *size) {
+  UInt32 want = 0;
+  void *p = slot(u, id, scope, &want);
+  if (!p || el || *size < want) return -4;
+  memcpy(data, p, want);
+  *size = want;
+  return noErr;
+}
+OSStatus AudioUnitRender(AudioUnit u, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus,
+                         UInt32 frames, AudioBufferList *list) {
+  if (!u->ready || bus || frames > u->max || !(ts->mFlags & kAudioTimeStampSampleTimeValid) ||
+      list->mNumberBuffers != u->fmt[2].mChannelsPerFrame) return -5;
+  for (UInt32 i = 0; i < list->mNumberBuffers; i++)
+    if (list->mBuffers[i].mNumberChannels != 1 || list->mBuffers[i].mDataByteSize != frames * 4) return -6;
+  return u->cb.inputProc(u->cb.inputProcRefCon, flags, ts, bus, frames, list);
+}
+#ifdef __linux__
+static void (*user_handler)(int, siginfo_t *, void *);
+static void shim(int sig, siginfo_t *si, void *raw) {
+  const ucontext_t *uc = raw;
+  struct stub_mcontext mc = { { uc->uc_mcontext.regs[29], uc->uc_mcontext.pc } };
+  stub_ucontext_t mac = { &mc };
+  user_handler(sig, si, &mac);
+}
+int stub_sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
+  struct sigaction sa = *act;
+  if (act->sa_flags & SA_SIGINFO) { user_handler = act->sa_sigaction; sa.sa_sigaction = shim; }
+  return sigaction(sig, &sa, old);
+}
+#endif
+")
+)

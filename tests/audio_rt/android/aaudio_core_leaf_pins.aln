@@ -1,0 +1,74 @@
+;;; tests/audio_rt/android/aaudio_core_leaf_pins.aln -- split from aaudio_core_leaf_s_test.aln.
+
+(module android.aaudio_core_leaf_pins
+  (export header-pins layout-pins leaf-records signature-pins)
+  (import bridges.core_header_pins :only (record-pins kernel-pins))
+
+  ;; Every offset, constant and signature the two drivers rely on, as facts about adsp_aaudio.h.
+  (def header-pins () -> (list (list str))
+    (cons
+      (list "ADSP_AA_CONTINUE = 0" "ADSP_AA_STOP = 1" "ADSP_AA_OK = 0" "ADSP_AA_ERR_DISCONNECTED = (-899)"
+            "ADSP_AA_ERR_INVALID_STATE = (-895)" "ADSP_AA_FORMAT_PCM_FLOAT = 2" "ADSP_AA_STATE_OPEN = 2"
+            "ADSP_AA_STATE_STARTED = 4" "ADSP_AA_STATE_STOPPING = 9" "ADSP_AA_STATE_STOPPED = 10"
+            "ADSP_AA_HOOK_AFTER_ADMIT = 1u" "ADSP_AA_HOOK_BEFORE_EXIT = 2u" "ADSP_AA_HOOK_AFTER_REJECT = 3u")
+      (cons (signature-pins) (append (layout-pins) (kernel-pins)))))
+
+  ;; The records both drivers build or read by offset.
+  (def layout-pins () -> (list (list str))
+    (list
+      (record-pins "adsp_aa_ctx" 264
+        (list (cons "struct adsp_gate gate" 0) (cons "uint32_t teardown_req" 12) (cons "uint32_t h_max" 16)
+              (cons "struct adsp_shim_stats * stats" 240) (cons "uint32_t speaker_chans" 20) (cons "uint32_t input_chans" 24)
+              (cons "uint32_t output_chans" 28) (cons "uint32_t has_validity_bus" 32)
+              (cons "struct adsp_kernel_vtable vt" 40) (cons "void * slab" 184) (cons "uint32_t max_frames" 192)
+              (cons "uint32_t sample_rate" 196) (cons "float * zero_in_buf" 200) (cons "float * validity_buf" 208)
+              (cons "float * planar_in_buf" 216) (cons "float * planar_out_buf" 224) (cons "uint32_t last_frame0_gap" 232)
+              (cons "adsp_aa_test_hook_fn test_hook" 248)))
+      (record-pins "adsp_aa_manager" 288
+        (list (cons "struct adsp_aa_platform_ops ops" 0) (cons "struct adsp_producer_gate prod_gate" 64)
+              (cons "struct adsp_shim_stats stats" 72) (cons "struct adsp_aa_stream_info last_info" 168)
+              (cons "struct adsp_aa_ctx * active_ctx" 208) (cons "void * active_stream" 216)
+              (cons "struct adsp_aa_ctx * retired_ctx" 224) (cons "void * slab" 232) (cons "uint32_t slab_bytes" 240)
+              (cons "uint32_t slab_align" 244) (cons "int slab_mlocked" 248) (cons "uint32_t h_max" 252)
+              (cons "uint32_t speaker_chans" 256) (cons "uint32_t has_validity_bus" 260)
+              (cons "uint64_t quiesce_timeout_ns" 264) (cons "uint64_t stop_wait_timeout_ns" 272) (cons "int failed" 280)))
+      (record-pins "adsp_aa_stream_info" 36
+        (list (cons "int32_t format" 0) (cons "int32_t sample_rate" 4) (cons "int32_t channel_count" 8)
+              (cons "int32_t buffer_capacity" 24)))
+      (record-pins "adsp_aa_platform_ops" 64
+        (list (cons "void * user" 0)
+              (cons (cat "int (*)(void *, struct adsp_aa_ctx *, uint32_t, uint32_t, uint32_t, "
+                         "struct adsp_aa_stream_info *, void **) open_stream") 8)
+              (cons "int32_t (*)(void *, void *) start_stream" 16) (cons "int32_t (*)(void *, void *) get_state" 24)
+              (cons "int32_t (*)(void *, void *) request_stop" 32)
+              (cons "int32_t (*)(void *, void *, int32_t, int32_t *, int64_t) wait_for_state_change" 40)
+              (cons "int32_t (*)(void *, void *) close_stream" 48)))))
+
+  ;; The leaf's generated records and the C structs they mirror.
+  (def leaf-records () -> (list (pair str str))
+    (list (cons "gate_words" "adsp_gate") (cons "kernel_vtable" "adsp_kernel_vtable") (cons "shim_stats" "adsp_shim_stats")
+          (cons "stream_info" "adsp_aa_stream_info") (cons "aa_ctx" "adsp_aa_ctx")
+          (cons "platform_ops" "adsp_aa_platform_ops") (cons "aa_manager" "adsp_aa_manager")))
+
+  ;; Every signature the adapter driver declares, and every callback type it implements.
+  (def signature-pins () -> (list str)
+    (let ((start (cat "int (struct adsp_aa_manager *, const struct adsp_kernel_vtable *, uint32_t, "
+                      "adsp_aa_select_kernel_fn, void *, adsp_aa_setup_replay_fn, void *)")))
+      (list (cat "adsp_aa_ctx_create: struct adsp_aa_ctx *(const struct adsp_kernel_vtable *, void *, uint32_t, "
+                 "uint32_t, uint32_t, uint32_t, struct adsp_shim_stats *)")
+            "adsp_aa_ctx_destroy: void (struct adsp_aa_ctx *)"
+            "adsp_aa_ctx_teardown_requested: int (const struct adsp_aa_ctx *)"
+            "adsp_aa_error_callback: void (struct adsp_aa_ctx *, int32_t)"
+            "adsp_aa_data_callback: int32_t (struct adsp_aa_ctx *, void *, int32_t)"
+            "adsp_aa_data_callback_ex: int32_t (struct adsp_aa_ctx *, const float *, void *, int32_t)"
+            (cat "adsp_aa_manager_init: void (struct adsp_aa_manager *, const struct adsp_aa_platform_ops *, "
+                 "uint32_t, uint32_t, uint32_t, uint64_t, uint64_t)")
+            (cat "adsp_aa_manager_start_or_restart: " start)
+            (cat "adsp_aa_manager_poll_teardown: " start)
+            "adsp_aa_manager_stop: int (struct adsp_aa_manager *)"
+            "adsp_aa_manager_destroy: void (struct adsp_aa_manager *)"
+            "adsp_aa_test_hook_fn: void (*)(struct adsp_aa_ctx *, void *, uint32_t)"
+            "adsp_aa_select_kernel_fn: int (*)(void *, uint32_t, struct adsp_kernel_vtable *)"
+            "adsp_aa_setup_replay_fn: int (*)(void *, const struct adsp_kernel_vtable *, void *, uint32_t)")))
+
+)
