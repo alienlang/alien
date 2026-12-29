@@ -14,7 +14,7 @@
   (def sdk-c-leaf ((alien str) (htgt str) (wdir str) (opt str) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
     (sh/exec-cmd (list (timeout-path) "120" alien "--alien-s" "--hidden" "--target" htgt opt "--verify-ir" "--caps" "none"
                        "--emit-header" (sh/path-join wdir "amm_leaf_s.h")
-                       "--file" "lib/media_mods/media_core_leaf_s.aln" "--out-obj" (sh/path-join wdir name)) ""))
+                       "--file" "ext/media_mobile/core/amm_core_leaf_s.als" "--out-obj" (sh/path-join wdir name)) ""))
 
   ;; Resolves canonical Alien host target for Typed Alien-S linking, or "" on unsupported host OS/arch.
   (def sdk-host-target () -> str !exec

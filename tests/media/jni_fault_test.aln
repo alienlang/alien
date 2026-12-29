@@ -29,17 +29,29 @@
 ;; What to test: the bridge source, and the trace directory or "".
 (defstruct Opts (bridge str) (dump str))
 
-;; Replaces an import name that must be present.
+;; Replaces a name that must be present.
 (def- rename ((src str) (old str) (new str)) -> str
-  (if (s/contains src old) (s/replace-all src old new) (error (cat "jni_fault_test: media_jni.aln no longer imports " old))))
+  (if (s/contains src old) (s/replace-all src old new) (error (cat "jni_fault_test: the source no longer has " old))))
 
-;; Builds the leaf, the shared context slot, the driver and the bridge into wd. The model serves, and can fail, the
+;; The leaf also defines four functions of amm_core.h, which the model must serve itself to see the bridge's calls. Gives them other names.
+(def- without-public ((src str) (names (list str))) -> str
+  (if (null names) src
+    (without-public (rename src (cat "(def amm_" (car names) " (") (cat "(def leaf_" (car names) " (")) (cdr names))))
+
+;; Compiles the leaf at src to name.o in wd.
+(def- build-leaf ((wd str) (tgt str) (src str) (name str)) -> bool (!io !exec)
+  (step name (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--caps" "none"
+                   "--emit-header" (cat wd "/amm_leaf_s.h") "--file" src "--out-obj" (cat wd "/" name ".o"))))
+
+;; Builds the leaf for the model and the one for the library, the shared context slot, the driver and the bridge into wd. The model serves, and can fail, the
 ;; bridge's heap calls, so the bridge under test imports them by the model's names.
 (def- build-parts ((wd str) (tgt str) (o Opts)) -> bool (!io !fs !fs-ro !exec)
   (progn
     (write-file (cat wd "/media_jni.aln") (rename (rename (read-file (Opts-bridge o)) "\"malloc\"" "\"jm_malloc\"") "\"free\"" "\"jm_free\""))
-    (and (step "leaf" (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--caps" "none"
-                            "--emit-header" (cat wd "/amm_leaf_s.h") "--file" "lib/media_mods/media_core_leaf_s.aln" "--out-obj" (cat wd "/leaf.o")))
+    (write-file (cat wd "/model_leaf.als") (without-public (read-file "ext/media_mobile/core/amm_core_leaf_s.als")
+                                                           (list "abi_version" "image_init" "probe_init" "meta_init")))
+    (and (build-leaf wd tgt (cat wd "/model_leaf.als") "model_leaf")
+         (build-leaf wd tgt "ext/media_mobile/core/amm_core_leaf_s.als" "leaf")
          (step "context slot" (list "build/alien" "--hidden" "--target" tgt "-O2" "--allow-static-mut" "--verify-ir"
                                     "--file" "tests/media/sdk_c_state.als" "--out-obj" (cat wd "/state.o")))
          (step "bridge" (list "build/alien" "--lib" "-O2" "--strict-types" "--strict-c-abi" "--verify-ir" "--caps" "ffi" "--target" tgt

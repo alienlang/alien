@@ -3,7 +3,7 @@
 (module core_leaf_s.objects_mods.formats_elf
   (import sh :as sh)
   (import str :as s)
-  (export rd-u32 verify-elf-obj)
+  (export rd-u32 cstr-at public-names same-names-p elf-symtab elf-symbols-ok-p verify-elf-obj)
 
   ;; Read little-endian unsigned 16-bit integer from byte string `bs` at offset `off`.
   (def- rd-u16 ((bs str) (off i64)) -> i64
@@ -17,45 +17,60 @@
   (def- rd-u64 ((bs str) (off i64)) -> i64
     (fxor (rd-u32 bs off) (fxshl (rd-u32 bs (fx+ off 4)) 32)))
 
-  ;; Scan ELF64 .symtab entries verifying 0 UND globals and STV_HIDDEN (2) on every defined STB_GLOBAL; returns global hidden count or -1.
-  (def- scan-elf-symtab ((bs str) (off i64) (end i64) (cnt i64)) -> i64
-    (if (fx>= off end)
-      cnt
-      (let* ((info (byte bs (fx+ off 4)))
-             (other (byte bs (fx+ off 5)))
-             (shndx (rd-u16 bs (fx+ off 6)))
-             (bind (fxshr info 4))
-             (vis (fxand other 3)))
-        (cond
-          ((and (fx= bind 1) (fx= shndx 0)) -1)
-          ((and (fx= bind 1) (not (fx= vis 2))) -1)
-          ((fx= bind 1) (scan-elf-symtab bs (fx+ off 24) end (fx+ cnt 1)))
-          (t (scan-elf-symtab bs (fx+ off 24) end cnt))))))
+  ;; NUL-terminated string at offset `p` of `bs`, or "" outside of it.
+  (def cstr-at ((bs str) (p i64)) -> str
+    (let ((e (if (and (fx>= p 0) (fx< p (len bs))) (bytes-find-byte-in bs p (len bs) 0) -1))) (if (fx< e p) "" (sub bs p e))))
 
-  ;; Find SHT_SYMTAB (type 2) in ELF64 section table and verify all defined globals are STV_HIDDEN (>= 25 globals, 0 UND).
-  (def- check-elf-hidden ((bs str) (shoff i64) (shent i64) (shnum i64) (idx i64)) -> bool
+  ;; The functions of amm_core.h that the leaf defines. No other leaf may leave the library.
+  (def public-names () -> (list str) (list "amm_abi_version" "amm_image_init" "amm_meta_init" "amm_probe_init"))
+
+  ;; True when both lists hold the same whole names, each equally often, in any order.
+  (def same-names-p ((xs (list str)) (ys (list str))) -> bool
+    (equal (s/sort-strings xs) (s/sort-strings ys)))
+
+  ;; Scan ELF64 .symtab entries. Returns the number of hidden definitions and the names of all others that another object
+  ;; could bind to, global or weak. A `!` marks an undefined, protected or internal one, which no name allows.
+  (def- scan-elf-symtab ((bs str) (strs i64) (off i64) (end i64) (hidden i64) (open (list str))) -> (values i64 (list str))
+    (if (fx>= off end)
+      (values hidden open)
+      (let ((name (cstr-at bs (fx+ strs (rd-u32 bs off)))) (local (fx= (fxshr (byte bs (fx+ off 4)) 4) 0))
+            (vis (fxand (byte bs (fx+ off 5)) 3)) (undef (fx= (rd-u16 bs (fx+ off 6)) 0)) (next (fx+ off 24)))
+        (cond
+          (local (scan-elf-symtab bs strs next end hidden open))
+          ((and (fx= vis 2) (not undef)) (scan-elf-symtab bs strs next end (fx+ hidden 1) open))
+          (t (scan-elf-symtab bs strs next end hidden (cons (if (or undef (fx> vis 0)) (cat "!" name) name) open)))))))
+
+  ;; File offsets `#(first end names)` of the SHT_SYMTAB (type 2) entries and their string table, searched from section idx on.
+  (def- find-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (idx i64)) -> (? (vec i64))
     (cond
       ((or (fx< shoff 64) (fx< shent 64) (fx>= idx shnum)) nil)
       ((fx> (fx+ shoff (fx* (fx+ idx 1) shent)) (len bs)) nil)
-      (t (let* ((h (fx+ shoff (fx* idx shent)))
-                (typ (rd-u32 bs (fx+ h 4))))
-           (if (fx= typ 2)
-             (let* ((soff (rd-u64 bs (fx+ h 24)))
-                    (ssz (rd-u64 bs (fx+ h 32)))
-                    (es (rd-u64 bs (fx+ h 56))))
-               (if (and (fx= es 24) (fx>= ssz 24) (fx<= (fx+ soff ssz) (len bs)))
-                 (fx>= (scan-elf-symtab bs soff (fx+ soff ssz) 0) 25)
-                 nil))
-             (check-elf-hidden bs shoff shent shnum (fx+ idx 1)))))))
+      (t (let ((h (fx+ shoff (fx* idx shent))))
+           (if (not (fx= (rd-u32 bs (fx+ h 4)) 2))
+             (find-elf-symtab bs shoff shent shnum (fx+ idx 1))
+             (let ((soff (rd-u64 bs (fx+ h 24))) (ssz (rd-u64 bs (fx+ h 32))) (link (fx+ shoff (fx* (rd-u32 bs (fx+ h 40)) shent))))
+               (if (and (fx= (rd-u64 bs (fx+ h 56)) 24) (fx>= ssz 24) (fx<= (fx+ soff ssz) (len bs)) (fx<= (fx+ link shent) (len bs)))
+                 (vec soff (fx+ soff ssz) (rd-u64 bs (fx+ link 24)))
+                 nil)))))))
 
-  ;; Verify ELF64 relocatable object magic, e_machine, STV_HIDDEN globals, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
+  ;; The symbol table of a whole ELF64 object, or nil.
+  (def elf-symtab ((bs str)) -> (? (vec i64)) (find-elf-symtab bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0))
+
+  ;; True when an ELF64 object offers other objects exactly the public functions, and at least 25 hidden leaves to its own library.
+  (def elf-symbols-ok-p ((bs str)) -> bool
+    (if-some (tab (elf-symtab bs))
+      (bind (hidden open) (scan-elf-symtab bs (at tab 2) (at tab 0) (at tab 1) 0 nil)
+        (and (fx>= hidden 25) (same-names-p open (public-names))))
+      nil))
+
+  ;; Verify ELF64 relocatable object magic, e_machine, symbol visibility, and 0 UND via `nm -u` (0=ok, 1=skip, -1=fail).
   (def verify-elf-obj ((obj str) (want-mach i64) (nm (? str))) -> i64 (!fs-ro !exec)
     (let ((bs (read-file obj)))
       (cond
         ((fx< (len bs) 64) -1)
         ((not (and (fx= (byte bs 0) 127) (fx= (byte bs 1) 69) (fx= (byte bs 2) 76) (fx= (byte bs 3) 70))) -1)
         ((not (and (fx= (byte bs 4) 2) (fx= (rd-u16 bs 16) 1) (fx= (rd-u16 bs 18) want-mach))) -1)
-        ((not (check-elf-hidden bs (rd-u64 bs 40) (rd-u16 bs 58) (rd-u16 bs 60) 0)) -1)
+        ((not (elf-symbols-ok-p bs)) -1)
         ((null nm) 1)
         (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
              (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))

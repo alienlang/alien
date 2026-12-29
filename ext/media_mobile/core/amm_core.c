@@ -1,11 +1,15 @@
-/* Mobile Media C11 boundary: public ABI, host allocation, TLS and the pthread worker.
- * lib/media_core_leaf_s.aln owns admission, diagnostics, wire formats, allocator records,
- * output transfer and every lifecycle decision.
+/* Mobile Media C11 boundary: host allocation, TLS and the pthread worker, and the public functions that need them.
+ * amm_core_leaf_s.als owns the record initializers and amm_abi_version, admission, diagnostics, wire formats, allocator
+ * records, output transfer and every lifecycle decision.
  * The compiler generates amm_leaf_s.h and amm_native.h with the objects linked here (--emit-header). */
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "amm_core.h"
+/* The generated header has lower-case struct tags. With the public ones, its prototypes are checked against amm_core.h. */
+#define ammimage AmmImage
+#define ammprobe AmmProbe
+#define ammmeta AmmMeta
 #include "amm_leaf_s.h"
 #include "amm_native.h"
 #include <pthread.h>
@@ -18,10 +22,9 @@ typedef enum {
     AMM_CMD_EXIF = 1, AMM_CMD_DECODE = 2, AMM_CMD_ENCODE = 3, AMM_CMD_CAMERA = 4,
     AMM_CMD_PROBE = 6, AMM_CMD_DECODE_REGION = 7, AMM_CMD_EXTRACT_META = 8, AMM_CMD_DECODE_THUMBNAIL = 9
 } AmmCmdKind;
-/* Events raised here for amm_s_step_fx, which names all others itself. DONE + 1 is a trap, INIT + 1 a started runtime. */
+/* Events raised here for amm_s_step_fx, which names all others itself. INIT + 1 is a started runtime. */
 enum {
-    AMM_EV_SUBMIT = 1, AMM_EV_AWAIT = 2, AMM_EV_SHUTDOWN = 3, AMM_EV_TAKE = 4, AMM_EV_DONE = 5, AMM_EV_INIT = 7,
-    AMM_EV_TRAP = 9, AMM_EV_SPAWN_FAILED = 10
+    AMM_EV_SUBMIT = 1, AMM_EV_AWAIT = 2, AMM_EV_SHUTDOWN = 3, AMM_EV_INIT = 7, AMM_EV_TRAP = 9, AMM_EV_SPAWN_FAILED = 10
 };
 /* Set in the Android build, where Java threads attach to the runtime too, through media_jni.aln. The runtime cannot shut
  * down while a thread is attached, so amm_shutdown then stops the worker and keeps the runtime loaded. */
@@ -29,62 +32,44 @@ enum {
 #define amm_alien_lib_shutdown() 0
 __attribute__((visibility("hidden"))) int64_t amm_profile(void) { return AMM_PROFILE; }
 #endif
-/* Contexts of the two exported allocator callbacks. */
-typedef struct { void *buf; size_t len; } AmmAllocCtx;
-typedef struct { void *buf[3]; size_t len[3]; } AmmMetaAllocCtx;
 typedef struct {
     int64_t kind;
     const int64_t *args;
     int64_t extent, raw;
     uint8_t limits[56], wire[32]; /* image/encode (24), probe (32) or metadata lengths (16) */
-    union { AmmMetaAllocCtx meta; AmmAllocCtx one; } own; /* The larger member first, so an initializer clears both. */
+    uint64_t own[ammmetaallocctx_SIZEOF / 8]; /* Allocator context: output addresses, then their lengths. */
     char err[512]; /* Not the caller's amm_tls_err, which may be the input of this command. */
     AmmError rc;
 } AmmRequest;
 
-/* Compile-time pins of the v1 ABI. Both amm_core.h and the leaf's generated layout must match the frozen numbers. */
-#define AMM_SIZE(T, G, n) (sizeof(T) == (n) && G##_SIZEOF == (n))
-#define AMM_AT(T, G, f, at, w) (offsetof(T, f) == (at) && G##_OFF_##f == (at) && sizeof(((const T *)0)->f) == (w))
-_Static_assert(sizeof(void *) == 8u && sizeof(size_t) == 8u && AMM_SIZE(AmmLimits, ammlimits, 48u) &&
-               AMM_AT(AmmLimits, ammlimits, struct_size, 0u, 4u) && AMM_AT(AmmLimits, ammlimits, max_width, 4u, 4u) &&
-               AMM_AT(AmmLimits, ammlimits, max_height, 8u, 4u) && AMM_AT(AmmLimits, ammlimits, max_pixels, 16u, 8u) &&
-               AMM_AT(AmmLimits, ammlimits, max_bytes, 24u, 8u) && AMM_AT(AmmLimits, ammlimits, max_frames, 32u, 4u) &&
-               AMM_AT(AmmLimits, ammlimits, max_input_bytes, 36u, 4u) &&
-               AMM_AT(AmmLimits, ammlimits, max_output_bytes, 40u, 4u) &&
-               AMM_AT(AmmLimits, ammlimits, auto_orient, 44u, 1u), "AmmLimits ABI drift");
-_Static_assert(AMM_SIZE(AmmImage, ammimage, 48u) && AMM_AT(AmmImage, ammimage, struct_size, 0u, 4u) &&
-               AMM_AT(AmmImage, ammimage, data, 8u, 8u) && AMM_AT(AmmImage, ammimage, len, 16u, 8u) &&
-               AMM_AT(AmmImage, ammimage, width, 24u, 4u) && AMM_AT(AmmImage, ammimage, height, 28u, 4u) &&
-               AMM_AT(AmmImage, ammimage, channels, 32u, 1u) && AMM_AT(AmmImage, ammimage, pixel_format, 36u, 4u) &&
-               AMM_AT(AmmImage, ammimage, orientation, 40u, 1u) &&
-               AMM_AT(AmmImage, ammimage, orientation_applied, 41u, 1u) &&
-               AMM_AT(AmmImage, ammimage, thumbnail_source, 42u, 1u), "AmmImage ABI drift");
-_Static_assert(AMM_SIZE(AmmProbe, ammprobe, 24u) && AMM_AT(AmmProbe, ammprobe, struct_size, 0u, 4u) &&
-               AMM_AT(AmmProbe, ammprobe, format, 4u, 4u) && AMM_AT(AmmProbe, ammprobe, width, 8u, 4u) &&
-               AMM_AT(AmmProbe, ammprobe, height, 12u, 4u) && AMM_AT(AmmProbe, ammprobe, channels, 16u, 1u) &&
-               AMM_AT(AmmProbe, ammprobe, bit_depth, 17u, 1u) && AMM_AT(AmmProbe, ammprobe, interlaced, 18u, 1u) &&
-               AMM_AT(AmmProbe, ammprobe, progressive, 19u, 1u) &&
-               AMM_AT(AmmProbe, ammprobe, orientation, 20u, 1u), "AmmProbe ABI drift");
-_Static_assert(AMM_SIZE(AmmMeta, ammmeta, 56u) && AMM_AT(AmmMeta, ammmeta, struct_size, 0u, 4u) &&
-               AMM_AT(AmmMeta, ammmeta, icc_data, 8u, 8u) && AMM_AT(AmmMeta, ammmeta, icc_len, 16u, 8u) &&
-               AMM_AT(AmmMeta, ammmeta, exif_data, 24u, 8u) && AMM_AT(AmmMeta, ammmeta, exif_len, 32u, 8u) &&
-               AMM_AT(AmmMeta, ammmeta, xmp_data, 40u, 8u) &&
-               AMM_AT(AmmMeta, ammmeta, xmp_len, 48u, 8u), "AmmMeta ABI drift");
-_Static_assert(AMM_SIZE(AmmAllocCtx, ammallocctx, 16u) && AMM_AT(AmmAllocCtx, ammallocctx, buf, 0u, 8u) &&
-               AMM_AT(AmmAllocCtx, ammallocctx, len, 8u, 8u), "AmmAllocCtx ABI drift");
-_Static_assert(AMM_SIZE(AmmMetaAllocCtx, ammmetaallocctx, 48u) &&
-               offsetof(AmmMetaAllocCtx, buf[0]) == 0u && ammmetaallocctx_OFF_buf0 == 0u &&
-               offsetof(AmmMetaAllocCtx, buf[1]) == 8u && ammmetaallocctx_OFF_buf1 == 8u &&
-               offsetof(AmmMetaAllocCtx, buf[2]) == 16u && ammmetaallocctx_OFF_buf2 == 16u &&
-               offsetof(AmmMetaAllocCtx, len[0]) == 24u && ammmetaallocctx_OFF_len0 == 24u &&
-               offsetof(AmmMetaAllocCtx, len[1]) == 32u && ammmetaallocctx_OFF_len1 == 32u &&
-               offsetof(AmmMetaAllocCtx, len[2]) == 40u && ammmetaallocctx_OFF_len2 == 40u, "AmmMetaAllocCtx ABI drift");
+/* Compile-time pins of the v1 ABI: amm_core.h must lay out each record as the leaf does. The tests pin the numbers. */
+#define AMM_SIZE(T, G) (sizeof(T) == G##_SIZEOF)
+#define AMM_AT(T, G, f, w) (offsetof(T, f) == G##_OFF_##f && sizeof(((const T *)0)->f) == (w))
+#define AMM_LIM(f, w) AMM_AT(AmmLimits, ammlimits, f, w)
+#define AMM_IMG(f, w) AMM_AT(AmmImage, ammimage, f, w)
+#define AMM_PRB(f, w) AMM_AT(AmmProbe, ammprobe, f, w)
+#define AMM_MET(f, w) AMM_AT(AmmMeta, ammmeta, f, w)
+_Static_assert(sizeof(void *) == 8u && sizeof(size_t) == 8u && AMM_SIZE(AmmLimits, ammlimits) && AMM_LIM(struct_size, 4u) &&
+               AMM_LIM(max_width, 4u) && AMM_LIM(max_height, 4u) && AMM_LIM(max_pixels, 8u) && AMM_LIM(max_bytes, 8u) &&
+               AMM_LIM(max_frames, 4u) && AMM_LIM(max_input_bytes, 4u) && AMM_LIM(max_output_bytes, 4u) &&
+               AMM_LIM(auto_orient, 1u), "AmmLimits ABI drift");
+_Static_assert(AMM_SIZE(AmmImage, ammimage) && AMM_IMG(struct_size, 4u) && AMM_IMG(data, 8u) && AMM_IMG(len, 8u) &&
+               AMM_IMG(width, 4u) && AMM_IMG(height, 4u) && AMM_IMG(channels, 1u) && AMM_IMG(pixel_format, 4u) &&
+               AMM_IMG(orientation, 1u) && AMM_IMG(orientation_applied, 1u) && AMM_IMG(thumbnail_source, 1u),
+               "AmmImage ABI drift");
+_Static_assert(AMM_SIZE(AmmProbe, ammprobe) && AMM_PRB(struct_size, 4u) && AMM_PRB(format, 4u) && AMM_PRB(width, 4u) &&
+               AMM_PRB(height, 4u) && AMM_PRB(channels, 1u) && AMM_PRB(bit_depth, 1u) && AMM_PRB(interlaced, 1u) &&
+               AMM_PRB(progressive, 1u) && AMM_PRB(orientation, 1u), "AmmProbe ABI drift");
+_Static_assert(AMM_SIZE(AmmMeta, ammmeta) && AMM_MET(struct_size, 4u) && AMM_MET(icc_data, 8u) && AMM_MET(icc_len, 8u) &&
+               AMM_MET(exif_data, 8u) && AMM_MET(exif_len, 8u) && AMM_MET(xmp_data, 8u) && AMM_MET(xmp_len, 8u),
+               "AmmMeta ABI drift");
 _Static_assert(AMM_OK == 0 && AMM_ERR_INVALID_ARG == 1 && AMM_ERR_UNSUPPORTED_FORMAT == 2 &&
                AMM_ERR_LIMIT_EXCEEDED == 3 && AMM_ERR_CORRUPT_INPUT == 4 && AMM_ERR_OOM == 5 &&
                AMM_ERR_ENCODE_FAILED == 6 && AMM_ERR_PROFILE_DISABLED == 7 && AMM_ERR_TRAPPED == 8 &&
                AMM_ERR_SHUTDOWN == 9 && AMM_PIX_GRAY8 == 1u && AMM_PIX_RGB8 == 2u && AMM_PIX_RGBA8 == 3u &&
                AMM_FMT_PNG == 1u && AMM_FMT_WEBP_LL == 2u && AMM_FMT_WEBP_VP8 == 3u && AMM_FMT_JPEG == 4u &&
-               AMM_FMT_GIF == 5u && AMM_FMT_BMP == 6u && AMM_FMT_WEBP_ANIM == 7u, "Amm constant ABI drift");
+               AMM_FMT_GIF == 5u && AMM_FMT_BMP == 6u && AMM_FMT_WEBP_ANIM == 7u &&
+               AMM_ABI_VERSION_CURRENT == 1u, "Amm constant ABI drift");
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv[4] = { /* idle, stopped, command, done */
@@ -148,18 +133,18 @@ static void *amm_alloc(void *ctx, int64_t ctx_len, int64_t slot, int64_t nbytes)
     if (p && !amm_s_host_alloc_record((uint8_t *)ctx, ctx_len, slot, (int64_t)(uintptr_t)p, nbytes)) { free(p); return NULL; }
     return p;
 }
-void *amm_host_alloc(void *vctx, int64_t nbytes) { return amm_alloc(vctx, sizeof(AmmAllocCtx), 0, nbytes); }
+void *amm_host_alloc(void *vctx, int64_t nbytes) { return amm_alloc(vctx, ammallocctx_SIZEOF, 0, nbytes); }
 #if AMM_PROFILE >= 1
 void *amm_host_alloc_meta(void *vctx, int64_t slot, int64_t nbytes) {
 #ifdef AMM_TESTING
     pthread_mutex_lock(&g_mu); int fail_slot = g_amm_fail_meta_slot; pthread_mutex_unlock(&g_mu);
     if (slot == fail_slot) return NULL;
 #endif
-    return amm_alloc(vctx, sizeof(AmmMetaAllocCtx), slot, nbytes);
+    return amm_alloc(vctx, ammmetaallocctx_SIZEOF, slot, nbytes);
 }
 #endif
 static void amm_discard(AmmRequest *r) {
-    for (int64_t i = 0; i < amm_s_owned_slots(r->kind); ++i) free(r->own.meta.buf[i]);
+    for (int64_t i = 0; i < amm_s_owned_slots(r->kind); ++i) free((void *)(uintptr_t)r->own[i]);
 }
 
 static void *amm_worker_main(void *arg);
@@ -177,6 +162,17 @@ static int amm_spawn_worker(void) {
     return rc;
 }
 
+static bool amm_worker_exec(AmmRequest *r) {
+    r->raw = amm_worker_hook(false) ? 0 :
+        amm_native_execute(r->kind, (uintptr_t)r->args, r->extent, r->limits, r->own, r->wire, r->err, sizeof(r->err));
+    int64_t rc = amm_s_result(r->kind, r->raw, AMM_BYTES(&r->own), AMM_BYTES(&r->wire));
+    bool trapped = rc < 0;
+    if (rc != 0) amm_discard(r);
+    if (trapped) rc = amm_s_trap_text(AMM_BYTES(&r->err), (const uint8_t *)amm_alien_last_error());
+    r->rc = (AmmError)rc;
+    return trapped;
+}
+
 /* Run one event to its result with g_mu held. The leaf decides every transition, and this loop performs its effects. */
 static int64_t amm_step(int64_t ev) {
     for (;;) {
@@ -186,49 +182,28 @@ static int64_t amm_step(int64_t ev) {
             if (mask & 1) pthread_cond_broadcast(&g_cv[i]);
         int64_t op = fx[3];
         if (op == 0) return fx[4];
-        if (op <= 4) pthread_cond_wait(&g_cv[op - 1], &g_mu);
-        else if (op == 5) { if (amm_spawn_worker() != 0) ev = AMM_EV_SPAWN_FAILED; }
-        else { pthread_mutex_unlock(&g_mu); (void)pthread_join(g_worker, NULL); pthread_mutex_lock(&g_mu); }
+        if (op <= 4) { pthread_cond_wait(&g_cv[op - 1], &g_mu); continue; }
+        if (op == 5) { if (amm_spawn_worker() != 0) ev = AMM_EV_SPAWN_FAILED; continue; }
+        AmmRequest *req = g_req;
+        int32_t detach_rc = 0, shut_rc = 0;
+        pthread_mutex_unlock(&g_mu);
+        if (op == 6) (void)pthread_join(g_worker, NULL);
+        else if (op == 7) ev += amm_worker_exec(req);
+        else { detach_rc = amm_alien_lib_thread_detach(); shut_rc = amm_alien_lib_shutdown(); }
+        pthread_mutex_lock(&g_mu);
+        if (op != 8) continue;
+#ifdef AMM_TESTING
+        if (g_hooks.fail_teardown) shut_rc = -1;
+#endif
+        g_detach_rc = detach_rc; g_shut_rc = shut_rc;
+        if (!detach_rc && !shut_rc) return 0;
     }
-}
-
-static bool amm_worker_exec(AmmRequest *r) {
-    r->raw = amm_worker_hook(false) ? 0 :
-        amm_native_execute(r->kind, (uintptr_t)r->args, r->extent, r->limits, &r->own, r->wire, r->err, sizeof(r->err));
-    int64_t rc = amm_s_result(r->kind, r->raw, AMM_BYTES(&r->own), AMM_BYTES(&r->wire));
-    bool trapped = rc < 0;
-    if (rc != 0) amm_discard(r);
-    if (trapped) rc = amm_s_trap_text(AMM_BYTES(&r->err), (const uint8_t *)amm_alien_last_error());
-    r->rc = (AmmError)rc;
-    return trapped;
 }
 
 static void *amm_worker_main(void *arg) {
     (void)arg;
     bool ok = !amm_worker_hook(true) && amm_alien_lib_init() == 0;
-    pthread_mutex_lock(&g_mu);
-    (void)amm_step(AMM_EV_INIT + ok);
-    while (ok && amm_step(AMM_EV_TAKE) == 0) {
-        AmmRequest *req = g_req;
-        pthread_mutex_unlock(&g_mu);
-        bool trapped = amm_worker_exec(req);
-        pthread_mutex_lock(&g_mu);
-        (void)amm_step(AMM_EV_DONE + trapped);
-    }
-#ifdef AMM_TESTING
-    int fail_td = g_hooks.fail_teardown;
-#endif
-    pthread_mutex_unlock(&g_mu);
-    if (!ok) return NULL;
-    int32_t detach_rc = amm_alien_lib_thread_detach(), shut_rc = amm_alien_lib_shutdown();
-#ifdef AMM_TESTING
-    if (fail_td) shut_rc = -1;
-#endif
-    if (detach_rc || shut_rc) {
-        pthread_mutex_lock(&g_mu);
-        g_detach_rc = detach_rc; g_shut_rc = shut_rc; (void)amm_step(AMM_EV_TRAP);
-        pthread_mutex_unlock(&g_mu);
-    }
+    pthread_mutex_lock(&g_mu); (void)amm_step(AMM_EV_INIT + ok); pthread_mutex_unlock(&g_mu);
     return NULL;
 }
 
@@ -253,10 +228,6 @@ AmmError amm_run(int64_t kind, const int64_t *args, const AmmLimits *lim, void *
     return AMM_ERR_TRAPPED;
 }
 
-uint32_t amm_abi_version(void) { return AMM_ABI_VERSION_CURRENT; }
-void amm_image_init(AmmImage *img) { (void)amm_s_zero_struct(AMM_BYTES(img)); }
-void amm_probe_init(AmmProbe *out) { (void)amm_s_zero_struct(AMM_BYTES(out)); }
-void amm_meta_init(AmmMeta *out) { (void)amm_s_zero_struct(AMM_BYTES(out)); }
 void amm_buffer_free(uint8_t *buf) { free(buf); }
 const char *amm_last_error(void) { return amm_tls_err; }
 void amm_image_free(AmmImage *img) { if (img) { free(img->data); amm_image_init(img); } }

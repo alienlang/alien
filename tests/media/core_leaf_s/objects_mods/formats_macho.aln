@@ -3,49 +3,61 @@
 (module core_leaf_s.objects_mods.formats_macho
   (import sh :as sh)
   (import str :as s)
-  (import core_leaf_s.objects_mods.formats_elf :only (rd-u32))
-  (export verify-macho-obj)
+  (import core_leaf_s.objects_mods.formats_elf :only (rd-u32 cstr-at public-names same-names-p))
+  (export macho-symtab macho-symbols-ok-p verify-macho-obj)
 
-  ;; Walk Mach-O64 load commands returning `#(build_ok symoff nsyms iext next nund)`.
+  ;; Walk Mach-O64 load commands returning `#(build_ok symoff nsyms iext next nund stroff)`.
   (def- scan-macho-lcs ((bs str) (off i64) (left i64) (want-plat i64) (want-minos i64)
-                        (bok bool) (symoff i64) (nsyms i64) (iext i64) (next i64) (nund i64)) -> (vec any)
+                        (bok bool) (symoff i64) (nsyms i64) (iext i64) (next i64) (nund i64) (stroff i64)) -> (vec any)
     (cond
-      ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) (vec bok symoff nsyms iext next nund))
+      ((or (fx<= left 0) (fx> (fx+ off 8) (len bs))) (vec bok symoff nsyms iext next nund stroff))
       (t (let ((cmd (rd-u32 bs off)) (sz (rd-u32 bs (fx+ off 4))))
            (cond
-             ((fx< sz 8) (vec nil 0 0 0 0 0))
+             ((fx< sz 8) (vec nil 0 0 0 0 0 0))
              ((and (fx= cmd 50) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
               (let ((ok (and (fx= (rd-u32 bs (fx+ off 8)) want-plat) (fx= (rd-u32 bs (fx+ off 12)) want-minos))))
-                (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos ok symoff nsyms iext next nund)))
+                (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos ok symoff nsyms iext next nund stroff)))
              ((and (fx= cmd 2) (fx>= sz 24) (fx<= (fx+ off 24) (len bs)))
               (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok
-                              (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12)) iext next nund))
+                              (rd-u32 bs (fx+ off 8)) (rd-u32 bs (fx+ off 12)) iext next nund (rd-u32 bs (fx+ off 16))))
              ((and (fx= cmd 11) (fx>= sz 32) (fx<= (fx+ off 32) (len bs)))
               (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms
-                              (rd-u32 bs (fx+ off 16)) (rd-u32 bs (fx+ off 20)) (rd-u32 bs (fx+ off 28))))
-             (t (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms iext next nund)))))))
+                              (rd-u32 bs (fx+ off 16)) (rd-u32 bs (fx+ off 20)) (rd-u32 bs (fx+ off 28)) stroff))
+             (t (scan-macho-lcs bs (fx+ off sz) (fx- left 1) want-plat want-minos bok symoff nsyms iext next nund stroff)))))))
 
-  ;; Verify every Mach-O64 extdef nlist_64 has exact n_type == 0x1f (N_SECT|N_EXT|N_PEXT).
-  (def- check-macho-pext ((bs str) (symoff i64) (i i64) (end i64)) -> bool
+  ;; C names of the external definitions that other images can bind to: n_type 0x0f (N_SECT|N_EXT), where a hidden one also has
+  ;; N_PEXT (0x1f). A `!` marks an entry without the leading underscore, of any other type or outside the file, which no name allows.
+  (def- open-macho-names ((bs str) (strs i64) (p i64) (end i64) (open (list str))) -> (list str)
     (cond
-      ((fx>= i end) t)
-      ((fx> (fx+ symoff (fx* (fx+ i 1) 16)) (len bs)) nil)
-      ((not (fx= (byte bs (fx+ symoff (fx+ (fx* i 16) 4))) 31)) nil)
-      (t (check-macho-pext bs symoff (fx+ i 1) end))))
+      ((fx>= p end) open)
+      ((fx> (fx+ p 16) (len bs)) (cons "!" open))
+      ((fx= (byte bs (fx+ p 4)) 31) (open-macho-names bs strs (fx+ p 16) end open))
+      (t (let ((name (cstr-at bs (fx+ strs (rd-u32 bs p)))))
+           (open-macho-names bs strs (fx+ p 16) end
+             (cons (if (and (fx= (byte bs (fx+ p 4)) 15) (s/starts-with name "_")) (sub name 1 (len name)) (cat "!" name)) open))))))
 
-  ;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, 0 UND, N_PEXT (0x1f) on all extdefs, and `llvm-nm -u` (0=ok, 1=skip, -1=fail).
+  ;; File offsets `#(first end names)` of the external definitions of a Mach-O64 object and its string table, or nil when the
+  ;; build version is wrong, a symbol is undefined or fewer than 25 are defined.
+  (def macho-symtab ((bs str) (want-plat i64) (want-minos i64)) -> (? (vec i64))
+    (let* ((lc (scan-macho-lcs bs 32 (rd-u32 bs 16) want-plat want-minos nil 0 0 0 0 -1 0))
+           (symoff (at lc 1)) (iext (at lc 3)) (next (at lc 4)) (first (fx+ symoff (fx* iext 16))))
+      (if (and (at lc 0) (fx>= next 25) (fx= (at lc 5) 0) (fx<= (fx+ iext next) (at lc 2)))
+        (vec first (fx+ first (fx* next 16)) (at lc 6))
+        nil)))
+
+  ;; True when a Mach-O64 object offers other images exactly the public functions, by their whole names.
+  (def macho-symbols-ok-p ((bs str) (want-plat i64) (want-minos i64)) -> bool
+    (if-some (tab (macho-symtab bs want-plat want-minos))
+      (same-names-p (open-macho-names bs (at tab 2) (at tab 0) (at tab 1) nil) (public-names))
+      nil))
+
+  ;; Verify Apple ARM64 Mach-O64 header, LC_BUILD_VERSION, 0 UND, symbol visibility, and `llvm-nm -u` (0=ok, 1=skip, -1=fail).
   (def verify-macho-obj ((obj str) (want-plat i64) (want-minos i64) (lnm (? str))) -> i64 (!fs-ro !exec)
     (let ((bs (read-file obj)))
-      (if (or (fx< (len bs) 32)
-              (not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1))))
-        -1
-        (let* ((lc (scan-macho-lcs bs 32 (rd-u32 bs 16) want-plat want-minos nil 0 0 0 0 -1))
-               (bok (at lc 0)) (symoff (at lc 1)) (nsyms (at lc 2))
-               (iext (at lc 3)) (next (at lc 4)) (nund (at lc 5)))
-          (cond
-            ((not (and bok (fx>= next 25) (fx= nund 0) (fx<= (fx+ iext next) nsyms)
-                       (check-macho-pext bs symoff iext (fx+ iext next))))
-             -1)
-            ((null lnm) 1)
-            (t (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
-                 (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))))
+      (cond
+        ((fx< (len bs) 32) -1)
+        ((not (and (fx= (rd-u32 bs 0) 4277009103) (fx= (rd-u32 bs 4) 16777228) (fx= (rd-u32 bs 12) 1))) -1)
+        ((not (macho-symbols-ok-p bs want-plat want-minos)) -1)
+        ((null lnm) 1)
+        (t (let ((r (sh/exec-cmd (list lnm "-u" obj) "")))
+             (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1)))))))

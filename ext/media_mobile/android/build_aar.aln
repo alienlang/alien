@@ -92,7 +92,7 @@
             (let ((rs (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                          "--android-api" "35" "-Os" "--verify-ir" "--caps" "none"
                                          "--emit-header" (cat obj-dir "/amm_leaf_s.h")
-                                         "--file" "lib/media_mods/media_core_leaf_s.aln" "--out-obj" s-obj) "")))
+                                         "--file" "ext/media_mobile/core/amm_core_leaf_s.als" "--out-obj" s-obj) "")))
               (if (not (= (at rs 0) 0))
                 (progn (print "build_aar: alien-s leaf aarch64-linux-android compile failed") 1)
                 (let ((r2 (sh/exec-cmd (list ndk-cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"

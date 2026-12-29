@@ -28,7 +28,7 @@
 
   ;; Links the model with extra compiler flags and runs both profiles.
   (def check-model ((cc str) (wd str) (tag str) (extra (list str))) -> i64 (!io !exec)
-    (if (step (cat "link " tag) (append (list cc "-O2") (append extra (list (cat wd "/bridge.o") (cat wd "/driver.o") (cat wd "/state.o") (cat wd "/leaf.o")
+    (if (step (cat "link " tag) (append (list cc "-O2") (append extra (list (cat wd "/bridge.o") (cat wd "/driver.o") (cat wd "/state.o") (cat wd "/model_leaf.o")
                                                                             "-lpthread" "-lm" "-o" (cat wd "/jni_fault_" tag)))))
       (fx+ (check-one wd "0" tag nil) (check-one wd "1" tag nil))
       1))
