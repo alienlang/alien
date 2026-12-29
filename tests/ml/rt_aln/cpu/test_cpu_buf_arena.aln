@@ -92,7 +92,21 @@
     (check-eq "negative cache" bad (outcome (ba/arena-create 64 -1)))
     (check-eq "cache over max" bad (outcome (ba/arena-create 64 65)))
     (check-eq "max over i64" bad (outcome (ba/arena-create 1152921504606846976 0)))
-    (check-eq "smallest arena" '(ok 0) (outcome (ba/arena-destroy! (arena 64 64))))))
+    (check-eq "smallest arena" '(ok 0) (outcome (ba/arena-destroy! (arena 64 64))))
+    ;; The refused side comes first, with a live arena proving refusals leave other state alone.
+    (let* ((keep (arena 4096 4096)) (p (buffer keep 100)) (before (counters keep)))
+      (check-eq "arena limit past 2^60 - 1 is refused"
+        (list "ERR_INVALID_ARG" "arena limits must satisfy 64 <= max-bytes and 0 <= cache-bytes <= max-bytes")
+        (failure (ba/arena-create 1152921504606846976 0)))
+      (check-eq "refused limit leaves a live arena alone" before (counters keep))
+      (check-eq "live buffer still releases" '(ok 128) (outcome (ba/arena-release keep p)))
+      (check-eq "keep destroy" '(ok 0) (outcome (ba/arena-destroy! keep))))
+    (let ((r (ba/arena-create 1152921504606846975 0)))
+      (check-eq "arena limit of exactly 2^60 - 1" 'ok (car r))
+      (let* ((a (cdr r)) (p (buffer a 100)))
+        (check-eq "largest arena counts its buffer" '(1 128 0 0 128 0 1 0) (counters a))
+        (check-eq "largest arena releases" '(ok 128) (outcome (ba/arena-release a p)))
+        (check-eq "largest arena destroy" '(ok 0) (outcome (ba/arena-destroy! a)))))))
 
 ;; The newest buffer of a class comes back first; other classes never serve a request.
 (def- test-reuse () -> i64 !ffi
@@ -535,6 +549,11 @@
     (check-eq "offset past the end" '(err "ERR_IO") (try fd (fx+ size 1) buf 8))
     (check-eq "offset beyond 64 bits" bad (try fd 1180591620717411303424 buf 8))
     (check-eq "empty read at the end" '(ok 0) (try fd size buf 0))
+    (check-eq "empty read at the largest address" '(ok 0) (try fd 0 18446744073709551615 0))
+    (check-eq "one past the largest address is refused"
+      (list "ERR_INVALID_ARG" "bad read destination")
+      (failure (ba/pread-parallel! pool fd 0 18446744073709551616 0)))
+    (check-bytes "sentinel untouched by the top-of-address refusals" buf 0 64 170)
     (check-eq "pipe" 0 (c-pipe buf))
     (check-eq "pipe is not a file" bad (try (ffi-read-i32 buf 0) 0 (+ buf 8) 8))
     (c-close (ffi-read-i32 buf 0))

@@ -645,6 +645,24 @@
              (null (ran (go l nil (g/make-GuardLaunch 77 0 1 1 1 1 1025 1 0 0 0))))
              (null (ran (go l nil (g/make-GuardLaunch 77 0 1 1 1 1 1 65 0 0 0))))
              (null (ran (go l nil (g/make-GuardLaunch 77 0 1 1 1 1 1 1 9 8 0))))))
+      (ck "block y of exactly 1024 launches and 1025 touches nothing"
+        (let* ((ok (go lg nil (g/make-GuardLaunch 77 0 1 1 1 1 1024 1 0 0 0)))
+               (bad (go lg nil (g/make-GuardLaunch 77 0 1 1 1 1 1025 1 0 0 0)))
+               (e (g/GuardOutcome-err bad)))
+          (and (null (g/GuardOutcome-err ok)) (equal (ran ok) (list "launch:77"))
+               (equal (g/GuardOutcome-ledger ok) lg) (tracked-p lg 4096)
+               e (equal (g/GuardErr-code e) "ERR_INVALID_ARG")
+               (equal (g/GuardErr-detail e) "block y extent is out of range")
+               (null (ran bad)) (equal (g/GuardOutcome-ledger bad) lg))))
+      (ck "shared memory limit of exactly 2147483647 launches and one more does not"
+        (let* ((ok (go lg nil (g/make-GuardLaunch 77 0 1 1 1 1 1 1 2147483647 2147483647 0)))
+               (bad (go lg nil (g/make-GuardLaunch 77 0 1 1 1 1 1 1 0 2147483648 0)))
+               (e (g/GuardOutcome-err bad)))
+          (and (null (g/GuardOutcome-err ok)) (equal (ran ok) (list "launch:77"))
+               (equal (g/GuardOutcome-ledger ok) lg) (tracked-p lg 4096)
+               e (equal (g/GuardErr-code e) "ERR_INVALID_ARG")
+               (equal (g/GuardErr-detail e) "shared memory limit is out of range")
+               (null (ran bad)) (equal (g/GuardOutcome-ledger bad) lg))))
       (ck "a launch in a capture keeps it open"
         (and (null (g/GuardOutcome-err cap-good)) (equal (g/GuardOutcome-ledger cap-good) cap)))
       (ck "a failed launch fails its capture"
@@ -1083,6 +1101,13 @@
                                           (g/guard-ranges-overlap-p 18446744073709551600 17 0 8)))
       (ok-ck "adjacent check" (g/guard-check-no-overlap 4096 16 4112 16))
       (err-ck "overlap check" (g/guard-check-no-overlap 4096 17 4112 16) "ERR_INVALID_ARG")
+      (ck "invalid second byte range is named, not blamed on aliasing"
+        (let ((bad (g/guard-check-no-overlap 4096 16 18446744073709551600 17))
+              (over (g/guard-check-no-overlap 4096 17 4112 16)))
+          (and (null (g/guard-check-no-overlap 4096 16 18446744073709551600 16))
+               bad (equal (g/GuardErr-code bad) "ERR_INVALID_ARG")
+               (equal (g/GuardErr-detail bad) "byte range is out of range or wraps past 2^64")
+               over (equal (g/GuardErr-detail over) "byte ranges overlap"))))
       (ck "u64 multiply edge" (equal (list (g/guard-mul-u64 18446744073709551615 1)
                                            (g/guard-mul-u64 18446744073709551615 2)
                                            (g/guard-mul-u64 4294967296 4294967295)
