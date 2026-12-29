@@ -10,7 +10,8 @@
   (def test-lib-webp-interop () -> bool (library/test-lib-webp-interop))
 
   ;; Spin zero-alloc encode-vp8l-1x1-into + validate-into for `n` iterations reusing `buf` and `meta`.
-  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec (reuse/spin-zero-alloc i n buf meta))
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
+    (reuse/spin-zero-alloc i n buf meta acc))
 
   ;; Test meta reuse, stale-slot clearing, and 500-iteration zero-alloc spin.
   (def test-meta-reuse () -> bool (reuse/test-meta-reuse)))

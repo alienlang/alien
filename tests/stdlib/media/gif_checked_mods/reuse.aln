@@ -6,12 +6,14 @@
   (import gif_checked_mods.fixtures :only (u8-from-str))
 
   ;; Spin zero-alloc encode-1x1-into + validate-into for `n` iterations reusing `buf` and `meta`.
-  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  ;; Returns acc plus the bytes validated in each round.
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
     (if (fx>= i n)
-      meta
+      acc
       (let* (((b1 !u8-vec) (gif/gif-encode-1x1-into (fxand i 255) 128 64 buf 0))
-             ((m1 !i64-vec) (gif/gif-validate-into b1 0 35 0 16 256 4 256 64 16 meta)))
-        (spin-zero-alloc (fx+ i 1) n b1 m1))))
+             ((m1 !i64-vec) (gif/gif-validate-into b1 0 35 0 16 256 4 256 64 16 meta))
+             (rc (gif/gif-meta-rc m1)))
+        (spin-zero-alloc (fx+ i 1) n b1 m1 (fx+ acc rc)))))
 
   ;; Test meta reuse, stale-slot clearing, and 500-iteration zero-alloc spin.
   (def test-meta-reuse () -> bool
@@ -24,11 +26,10 @@
            ((m1 !i64-vec) (gif/gif-validate-into (u8-from-str "not-a-gif") 0 9 0 16 256 4 256 64 16 m0))
            (rc1 (gif/gif-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s5 (i64-vec-ref m1 5)) (s9 (i64-vec-ref m1 9))
            ;; 500-iteration zero-alloc spin
-           ((m2 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 35 170) m1))
-           (rc2 (gif/gif-meta-rc m2)))
+           (total (spin-zero-alloc 0 500 (u8-vec-make 35 170) m1 0)))
       (and (fx= rc0 35) (fx= v0 89) (fx= w0 1) (fx= h0 1) (fx= f0 1)
            (fx= px0 1) (fx= gct0 2) (fx= lzw0 2) (fx= fs0 1) (fx= ce0 35)
            (fx= rc1 -2) (fx= s1 -1) (fx= s5 -1) (fx= s9 -1)
-           (fx= rc2 35)
+           (fx= total 17500)
            (gif/gif-valid? ok35 0 35 0 16 256 4 256 64 16)
            (not (gif/gif-valid? (u8-from-str "bad") 0 3 0 16 256 4 256 64 16))))))

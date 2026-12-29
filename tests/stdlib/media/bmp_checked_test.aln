@@ -11,15 +11,15 @@
 (import bmp_checked_mods.fixtures :only (make-rgb-pattern))
 (import bmp_checked_mods.header_errors :only (test-primitives-and-dib-versions test-errors-1-to-6))
 (import bmp_checked_mods.rle_errors :only (test-errors-7-to-12-and-rle))
-(import bmp_checked_mods.interop :only (spin-zero-alloc test-interop-and-zero-alloc))
+(import bmp_checked_mods.interop :only (reuse-meta-new spin-zero-alloc test-interop-and-zero-alloc))
 
-;; Zero-alloc GC-stats probe entrypoint.
+;; Zero-alloc GC-stats probe entrypoint. Returns the bytes validated in all n rounds.
 (def gc-probe ((n i64)) -> i64
   (let* ((rgb (make-rgb-pattern 3 2))
          ((buf !u8-vec) (u8-vec-make 78 170))
-         ((meta !i64-vec) (bmp/bmp-meta-new))
+         ((meta !i64-vec) (reuse-meta-new))
          ((m1 !i64-vec) (spin-zero-alloc 0 n rgb buf meta)))
-    (bmp/bmp-meta-rc m1)))
+    (i64-vec-ref m1 10)))
 
 ;; Main test suite entry point.
 (def main () -> str

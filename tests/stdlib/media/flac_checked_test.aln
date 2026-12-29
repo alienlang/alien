@@ -13,9 +13,8 @@
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of FLAC encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
   (let* (((buf !u8-vec) (u8-vec-make 58 170))
-         ((meta !i64-vec) (flc/flac-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 n buf meta)))
-    (flc/flac-meta-rc m1)))
+         ((meta !i64-vec) (flc/flac-meta-new)))
+    (spin-zero-alloc 0 n buf meta 0)))
 
 ;; Main test suite entry point.
 (def main () -> str
@@ -24,5 +23,5 @@
     ((not (test-metadata-blocks-7-8-9-11)) (error "flac_checked_test: metadata blocks -7/-8/-9/-11 failed"))
     ((not (test-first-frame-header-10)) (error "flac_checked_test: first frame header -10 failed"))
     ((not (test-encoder-canary-and-interop)) (error "flac_checked_test: encoder / canary / interop failed"))
-    ((not (fx= (gc-probe 500) 50)) (error "flac_checked_test: zero-alloc spin failed"))
+    ((not (fx= (gc-probe 500) 25000)) (error "flac_checked_test: zero-alloc spin failed"))
     (t "FLAC_CHECKED_OK ALL_TESTS_PASSED")))

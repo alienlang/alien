@@ -9,11 +9,15 @@
   (import bmp_checked :as bmp)
   (import bmp_checked_mods.fixtures :only (str-to-u8 make-rgb-pattern))
   (import bmp_checked_mods.interop_roundtrip :only (roundtrip-one))
-  (import bmp_checked_mods.interop_reuse :only (spin-zero-alloc))
+  (import bmp_checked_mods.interop_reuse :only (reuse-meta-new spin-zero-alloc))
 
   ;; ==========================================================================
   ;; 3. Bidirectional lib/image_mods/bmp.aln Interop, 0xAA Encoder & Zero-Alloc Meta Reuse
   ;; ==========================================================================
+
+  ;; True when slots i to 9 of m are all -1, as a failed validation must leave them.
+  (def- slots-cleared? ((m &i64-vec) (i i64)) -> bool
+    (if (fx> i 9) t (and (fx= (i64-vec-ref m i) -1) (slots-cleared? m (fx+ i 1)))))
 
   ;; Check both encoder directions and complete metadata clearing after reuse.
   (def test-interop-and-zero-alloc () -> bool
@@ -48,15 +52,14 @@
                           (fx= (i64-vec-ref m 1) 5) (fx= (i64-vec-ref m 2) 3)
                           (fx= (i64-vec-ref m 3) 32) (fx= (i64-vec-ref m 4) 3)
                           (fx= (i64-vec-ref m 6) 122) (fx= (i64-vec-ref m 7) 20))))))))
-           ;; Meta reuse & complete clearing on error
+           ;; Meta reuse & complete clearing on error, on the metadata that 500 reuse rounds left
            (rgb3x2 (make-rgb-pattern 3 2))
-           ((m0 !i64-vec) (spin-zero-alloc 0 500 rgb3x2 (u8-vec-make 78 170) (bmp/bmp-meta-new)))
+           ((m0 !i64-vec) (spin-zero-alloc 0 500 rgb3x2 (u8-vec-make 78 170) (reuse-meta-new)))
            (rc0 (bmp/bmp-meta-rc m0))
+           (sum0 (i64-vec-ref m0 10))
            ((m1 !i64-vec) (bmp/bmp-validate-into (u8-vec-make 10 0) 0 10 0 16 256 1024 m0))
            (rc1 (bmp/bmp-meta-rc m1))
-           (s1 (i64-vec-ref m1 1))
-           (s5 (i64-vec-ref m1 5))
-           (s9 (i64-vec-ref m1 9)))
+           (cleared (slots-cleared? m1 1)))
       (and
         b24-ok
         b32-ok
@@ -68,5 +71,5 @@
         (roundtrip-one 4 2 3)
         (roundtrip-one 5 3 11)
         ;; Zero-alloc spin + meta clear on error
-        (fx= rc0 78)
-        (fx= rc1 -2) (fx= s1 -1) (fx= s5 -1) (fx= s9 -1)))))
+        (fx= rc0 78) (fx= sum0 39000)
+        (fx= rc1 -2) cleared))))

@@ -318,17 +318,21 @@
   (let* (((a !u8-vec) (q/mysql-encode-handshake-v10-into b 0 salt n salt 557056 45 2 salt)) ((c !u8-vec) (q/mysql-encode-ok-into a 91 2 n 1152921504606846975 2 0 src)))
     (q/mysql-encode-err-into (q/mysql-encode-eof-into c (+ 113 (q/mysql-lenenc-size n)) 3 0 2) (+ 122 (q/mysql-lenenc-size n)) 4 1064 state src)))
 
-;; Steady-state probe: both directions commit, a budget cut rolls back, and nothing is allocated per round.
-(def- spin ((b !u8-vec) (src &u8-vec) (salt &u8-vec) (state &u8-vec) (n i64) (m !i64-vec)) -> i64
-  (if (<= n 0) (q/mysql-meta-messages m)
+;; Steady-state probe: both directions commit, a budget cut rolls back, and nothing is allocated per round. Returns acc
+;; plus the 8 messages committed in each round, or -1 when a round fails.
+(def- spin ((b !u8-vec) (src &u8-vec) (salt &u8-vec) (state &u8-vec) (n i64) (m !i64-vec) (acc i64)) -> i64
+  (if (<= n 0) acc
     (let* (((a !u8-vec) (client b src n)) ((z !i64-vec) (q/mysql-validate-into a 0 27 4 16777215 9 99 m)) (one (q/mysql-meta-messages z))
            ((d !u8-vec) (server a src salt state n)) ((y !i64-vec) (q/mysql-validate-into d 0 (+ 139 (q/mysql-lenenc-size n)) 15 16777215 9 99 z))
            (two (q/mysql-meta-messages y)) (rc (q/mysql-meta-rc y)) ((w !i64-vec) (q/mysql-validate-into d 0 91 15 16777215 9 9 y)))
-      (if (and (= one 4) (= two 4) (= rc 0)) (spin d src salt state (- n 1) w) -1))))
+      (if (and (= one 4) (= two 4) (= rc 0) (= (q/mysql-meta-messages w) 0))
+        (spin d src salt state (- n 1) w (+ acc (+ one two)))
+        -1))))
 
 ;; Compare --gc-stats at two equal-width iteration counts.
 (def gc-probe ((n i64)) -> i64
-  (spin (u8-vec-make 160 1) (wire "c3a9610e") (wire "4142434445464748494a4b4c4d4e4f5051525354") (wire "3432303030") n (q/mysql-meta-new)))
+  (spin (u8-vec-make 160 1) (wire "c3a9610e") (wire "4142434445464748494a4b4c4d4e4f5051525354") (wire "3432303030")
+        n (q/mysql-meta-new) 0))
 
 ;; Mutants must produce an explicit failed assertion, not a process or compiler failure.
 (def main () -> str
@@ -336,4 +340,4 @@
         ((not (oks)) "MYSQL_ASSERT oks") ((not (errs)) "MYSQL_ASSERT errs") ((not (greetings)) "MYSQL_ASSERT greetings")
         ((not (sequences)) "MYSQL_ASSERT sequences") ((not (chunked)) "MYSQL_ASSERT chunked") ((not (limits)) "MYSQL_ASSERT limits")
         ((not (transactions)) "MYSQL_ASSERT transactions") ((not (requests)) "MYSQL_ASSERT requests") ((not (responses)) "MYSQL_ASSERT responses")
-        ((not (= (gc-probe 100) 0)) "MYSQL_ASSERT reuse") (t "MYSQL_CHECKED_OK ALL_TESTS_PASSED")))
+        ((not (= (gc-probe 100) 800)) "MYSQL_ASSERT reuse") (t "MYSQL_CHECKED_OK ALL_TESTS_PASSED")))

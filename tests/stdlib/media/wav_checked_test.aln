@@ -15,9 +15,8 @@
 (def gc-probe ((n i64)) -> i64
   (let* ((src (u8-vec-make 16 42))
          ((buf !u8-vec) (u8-vec-make 60 170))
-         ((meta !i64-vec) (wav/wav-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 n src buf meta)))
-    (wav/wav-meta-rc m1)))
+         ((meta !i64-vec) (wav/wav-meta-new)))
+    (spin-zero-alloc 0 n src buf meta 0)))
 
 ;; Main test suite entry point.
 (def main () -> str

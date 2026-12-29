@@ -403,13 +403,15 @@
       (u8-eq? small-zl (u8-vec-make 10 170)))))
 
 ;; Spin zero-alloc encode + validate for `n` iterations reusing `buf` and `meta`.
-(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (fn &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+;; Returns acc plus the bytes validated in each round.
+(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (fn &u8-vec) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
   (if (fx>= i n)
-    meta
+    acc
     (let* ((sz (gz/gzip-encode-stored-size (u8-vec-len src) (u8-vec-len fn) t))
            ((b1 !u8-vec) (gz/gzip-encode-stored-into src 0 (u8-vec-len src) fn 0 (u8-vec-len fn) t buf 0))
-           ((m1 !i64-vec) (gz/gzip-validate-single-into b1 0 sz 14 64 64 65535 10 meta)))
-      (spin-zero-alloc (fx+ i 1) n src fn b1 m1))))
+           ((m1 !i64-vec) (gz/gzip-validate-single-into b1 0 sz 14 64 64 65535 10 meta))
+           (rc (gz/gzip-meta-rc m1)))
+      (spin-zero-alloc (fx+ i 1) n src fn b1 m1 (fx+ acc rc)))))
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of gzip encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
@@ -417,9 +419,8 @@
          (fn (u8-str "f.bin"))
          (sz (gz/gzip-encode-stored-size 64 5 t))
          ((buf !u8-vec) (u8-vec-make sz 170))
-         ((meta !i64-vec) (gz/gzip-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 n src fn buf meta)))
-    (gz/gzip-meta-rc m1)))
+         ((meta !i64-vec) (gz/gzip-meta-new)))
+    (spin-zero-alloc 0 n src fn buf meta 0)))
 
 ;; Test multi-block stored DEFLATE chains (`BFINAL=0` + `BFINAL=1`) and exact stored trailer verification.
 (def- test-multiblock-and-stored-trailers () -> bool
@@ -487,5 +488,5 @@
     ((not (test-deflate-bomb-and-zlib)) (error "gzip_checked_test: deflate / bomb / zlib failed"))
     ((not (test-multiblock-and-stored-trailers)) (error "gzip_checked_test: multiblock / stored trailers failed"))
     ((not (test-encoders-and-deflate-interop)) (error "gzip_checked_test: encoders / deflate interop failed"))
-    ((not (fx= (gc-probe 500) 95)) (error "gzip_checked_test: zero-alloc spin failed"))
+    ((not (fx= (gc-probe 500) 47500)) (error "gzip_checked_test: zero-alloc spin failed"))
     (t "GZIP_CHECKED_OK ALL_TESTS_PASSED")))

@@ -6,12 +6,14 @@
   (export spin-zero-alloc test-meta-reuse)
 
   ;; Spin zero-alloc encode-vp8l-1x1-into + validate-into for `n` iterations reusing `buf` and `meta`.
-  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  ;; Returns acc plus the bytes validated in each round.
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
     (if (fx>= i n)
-      meta
+      acc
       (let* (((b1 !u8-vec) (webp/webp-encode-vp8l-1x1-into (fxand i 255) 128 64 200 buf 0))
-             ((m1 !i64-vec) (webp/webp-validate-into b1 0 32 0 16 256 4 256 16 meta)))
-        (spin-zero-alloc (fx+ i 1) n b1 m1))))
+             ((m1 !i64-vec) (webp/webp-validate-into b1 0 32 0 16 256 4 256 16 meta))
+             (rc (webp/webp-meta-rc m1)))
+        (spin-zero-alloc (fx+ i 1) n b1 m1 (fx+ acc rc)))))
 
   ;; Test meta reuse, stale-slot clearing, and 500-iteration zero-alloc spin.
   (def test-meta-reuse () -> bool
@@ -24,11 +26,10 @@
            ((m1 !i64-vec) (webp/webp-validate-into (u8-from-str "not-webp") 0 8 0 16 256 4 256 16 m0))
            (rc1 (webp/webp-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s5 (i64-vec-ref m1 5)) (s9 (i64-vec-ref m1 9))
            ;; 500-iteration zero-alloc spin
-           ((m2 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 32 170) m1))
-           (rc2 (webp/webp-meta-rc m2)))
+           (total (spin-zero-alloc 0 500 (u8-vec-make 32 170) m1 0)))
       (and (fx= rc0 32) (fx= k0 2) (fx= w0 1) (fx= h0 1) (fx= f0 1)
            (fx= c0 1) (fx= px0 1) (fx= a0 1) (fx= re0 32) (fx= fs0 0)
            (fx= rc1 -2) (fx= s1 -1) (fx= s5 -1) (fx= s9 -1)
-           (fx= rc2 32)
+           (fx= total 16000)
            (webp/webp-valid? ok32 0 32 0 16 256 4 256 16)
            (not (webp/webp-valid? (u8-from-str "bad") 0 3 0 16 256 4 256 16))))))

@@ -5,9 +5,11 @@
   (import flac_checked :as flc)
 
   ;; Spin zero-alloc silent encode + validate for `n` iterations reusing `buf` and `meta`.
-  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  ;; Returns acc plus the frame header end offset (50) reported in each round.
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
     (if (fx>= i n)
-      meta
+      acc
       (let* (((b1 !u8-vec) (flc/flac-encode-silent-into 44100 2 16 4096 buf 0))
-             ((m1 !i64-vec) (flc/flac-validate-into b1 0 58 1 16 192000 8 65535 1000000 64 65536 meta)))
-        (spin-zero-alloc (fx+ i 1) n b1 m1)))))
+             ((m1 !i64-vec) (flc/flac-validate-into b1 0 58 1 16 192000 8 65535 1000000 64 65536 meta))
+             (rc (flc/flac-meta-rc m1)))
+        (spin-zero-alloc (fx+ i 1) n b1 m1 (fx+ acc rc))))))

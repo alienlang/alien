@@ -16,9 +16,8 @@
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
   (let* (((buf !u8-vec) (u8-vec-make 35 170))
-         ((meta !i64-vec) (gif/gif-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 n buf meta)))
-    (gif/gif-meta-rc m1)))
+         ((meta !i64-vec) (gif/gif-meta-new)))
+    (spin-zero-alloc 0 n buf meta 0)))
 
 ;; Main test suite entry point.
 (def main () -> str

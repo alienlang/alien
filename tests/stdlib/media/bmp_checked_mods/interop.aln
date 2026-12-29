@@ -2,9 +2,12 @@
 ;;; Interop with the BMP codec, the canonical encoder and buffer reuse.
 
 (module bmp_checked_mods.interop
-  (export spin-zero-alloc test-interop-and-zero-alloc)
+  (export reuse-meta-new spin-zero-alloc test-interop-and-zero-alloc)
   (import bmp_checked_mods.interop_reuse :as reuse)
   (import bmp_checked_mods.interop_cases :as cases)
+
+  ;; Preserve the metadata constructor for the reuse loop.
+  (def reuse-meta-new () -> !i64-vec (reuse/reuse-meta-new))
 
   ;; Preserve the affine buffer reuse entry point for the owning suite and GC probe.
   (def spin-zero-alloc ((i i64) (n i64) (rgb u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec (reuse/spin-zero-alloc i n rgb buf meta))

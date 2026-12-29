@@ -508,7 +508,11 @@
     (and (fx> (len (sn/snappy-err-msg code)) 5)
          (test-err-msgs (fx- code 1)))))
 
-;; 8. Steady-state zero-alloc reuse loop over validate-frame-into, validate-raw-into, crc32c, and encode-frame-into.
+;; 8. Steady-state zero-alloc reuse loop over validate-frame-into, validate-raw-into, crc32c, and encode-frame-into. The
+;; encoder drops 0 to 7 source bytes, a different number from round to round. Returns acc plus, for each round, both
+;; validate statuses, the low CRC byte, and the low byte of the chunk length and the last byte that the encoder wrote.
+;; The output is 18 header bytes and then the source. Its last byte is set to 255 before each encode, a value that the
+;; source does not contain, so an encoder that stops one byte early leaves the 255 in the sum.
 (def- reuse-loop ((framed u8-vec) (fn i64) (raw u8-vec) (rn i64) (src u8-vec) (sn-len i64)
                   (i i64) (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
   (if (fx<= i 0)
@@ -518,9 +522,13 @@
            ((m2 !i64-vec) (sn/snappy-validate-raw-into raw 0 rn 1048576 m1))
            (rc2 (i64-vec-ref m2 0))
            (crc (sn/snappy-crc32c src 0 sn-len))
-           ((d1 !u8-vec) (sn/snappy-encode-frame-into src 0 sn-len dst 0)))
+           (enc-len (fx- sn-len (fxand i 7)))
+           (last (fx+ 17 enc-len))
+           ((d0 !u8-vec) (u8-vec-set dst last 255))
+           ((d1 !u8-vec) (sn/snappy-encode-frame-into src 0 enc-len d0 0))
+           (written (fx+ (u8-vec-ref d1 11) (u8-vec-ref d1 last))))
       (reuse-loop framed fn raw rn src sn-len (fx- i 1) m2 d1
-                  (fx+ acc (fx+ rc1 (fx+ rc2 (fxand crc 255))))))))
+                  (fx+ acc (fx+ rc1 (fx+ rc2 (fx+ (fxand crc 255) written))))))))
 
 (def- test-zero-alloc-reuse () -> bool
   (let* ((src (u8-from-str (make-rep-payload 256)))
@@ -530,7 +538,7 @@
          (raw (u8-from-str (res/result-unwrap-or (sn_ref/compress (make-rep-payload 256)) "")))
          ((meta !i64-vec) (sn/snappy-meta-new))
          ((dst !u8-vec) (u8-vec-make sz 0)))
-    (fx> (reuse-loop framed sz raw (u8-vec-len raw) src sn-len 2000 meta dst 0) 0)))
+    (fx= (reuse-loop framed sz raw (u8-vec-len raw) src sn-len 2000 meta dst 0) 1150000)))
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of steady-state reuse).
 (def gc-probe ((n i64)) -> i64

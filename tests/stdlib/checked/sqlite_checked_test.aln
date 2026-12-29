@@ -417,26 +417,28 @@
     (and (fx> (len (sq/sqlite-err-msg code)) 8)
          (check-err-msgs (fx- code 1)))))
 
-(def- reuse-loop ((buf &u8-vec) (meta !i64-vec) (rem i64)) -> bool
+;; Validate buf rem times into the same meta. Returns done plus the rounds that accepted all of buf, or -1 when one does
+;; not.
+(def- reuse-loop ((buf &u8-vec) (meta !i64-vec) (rem i64) (done i64)) -> i64
   (let ((n (u8-vec-len buf)))
     (if (fx<= rem 0)
-      (fx= (sq/sqlite-meta-rc meta) n)
+      done
       (let (((m1 !i64-vec) (sq/sqlite-validate-into buf 0 n 15 65536 1073741823 32768 meta)))
         (if (not (fx= (sq/sqlite-meta-rc m1) n))
-          nil
-          (reuse-loop buf m1 (fx- rem 1)))))))
+          -1
+          (reuse-loop buf m1 (fx- rem 1) (fx+ done 1)))))))
 
 (def- test-msgs-and-reuse () -> bool
   (and (check-err-msgs -1)
        (not (equal (sq/sqlite-err-msg -1) (sq/sqlite-err-msg -12)))
        (not (equal (sq/sqlite-err-msg -9) (sq/sqlite-err-msg -10)))
-       (reuse-loop (mk-db512) (sq/sqlite-meta-new) 1000)))
+       (fx= (reuse-loop (mk-db512) (sq/sqlite-meta-new) 1000 0) 1000)))
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of `sqlite-validate-into` reuse).
 (def gc-probe ((n i64)) -> i64
   (let* (((buf !u8-vec) (mk-dos-64k))
          ((meta !i64-vec) (sq/sqlite-meta-new)))
-    (if (reuse-loop buf meta n) n -1)))
+    (reuse-loop buf meta n 0)))
 
 (def main () -> str
   (cond

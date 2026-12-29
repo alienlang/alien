@@ -17,22 +17,23 @@
 (import jpeg_checked_mods.errors :only (test-errors-1-to-6 test-errors-7-to-13-and-fixtures))
 (import jpeg_checked_mods.hardening :only (test-t81-round2-hardening test-t81-round3-hardening))
 
-;; Steady-state zero-alloc loop for --gc-stats delta verification (0 B delta).
-(def- spin-validate ((i i64) (n i64) (buf u8-vec) (meta !i64-vec)) -> !i64-vec
+;; Steady-state zero-alloc loop for --gc-stats delta verification (0 B delta). Returns acc plus the end offset (slot 11)
+;; reached in each round, or the error code of the first round that fails.
+(def- spin-validate ((i i64) (n i64) (buf u8-vec) (meta !i64-vec) (acc i64)) -> i64
   (if (fx>= i n)
-    meta
-    (spin-validate (fx+ i 1) n buf
-                   (jc/jpeg-validate-into buf 0 (u8-vec-len buf) 0 4096 16777216 67108864 16 65536 meta))))
+    acc
+    (let* (((m !i64-vec) (jc/jpeg-validate-into buf 0 (u8-vec-len buf) 0 4096 16777216 67108864 16 65536 meta))
+           (rc (jc/jpeg-meta-rc m))
+           (end (i64-vec-ref m 11)))
+      (if (fx= rc 0) (spin-validate (fx+ i 1) n buf m (fx+ acc end)) rc))))
 
+;; 1-round baseline for --gc-stats.
 (def probe-zero-alloc-1 () -> i64
-  (let* ((buf (enc-gray 128))
-         ((m !i64-vec) (spin-validate 0 1 buf (jc/jpeg-meta-new))))
-    (jc/jpeg-meta-rc m)))
+  (spin-validate 0 1 (enc-gray 128) (jc/jpeg-meta-new) 0))
 
+;; 1,000 rounds, which must allocate as much as the baseline.
 (def probe-zero-alloc-1000 () -> i64
-  (let* ((buf (enc-gray 128))
-         ((m !i64-vec) (spin-validate 0 1000 buf (jc/jpeg-meta-new))))
-    (jc/jpeg-meta-rc m)))
+  (spin-validate 0 1000 (enc-gray 128) (jc/jpeg-meta-new) 0))
 
 ;; Throughput probe: validate a 4096-byte baseline JPEG 50,000 times (~204.8 MB).
 (def- make-4k-jpeg () -> u8-vec
@@ -43,9 +44,7 @@
     (u8-cat hdr (u8-cat pad eoi))))
 
 (def bench-throughput () -> i64
-  (let* ((buf (make-4k-jpeg))
-         ((m !i64-vec) (spin-validate 0 50000 buf (jc/jpeg-meta-new))))
-    (fx+ (jc/jpeg-meta-rc m) (i64-vec-ref m 11))))
+  (spin-validate 0 50000 (make-4k-jpeg) (jc/jpeg-meta-new) 0))
 
 (def main () -> str
   (cond
