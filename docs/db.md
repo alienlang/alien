@@ -433,10 +433,30 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
   - Each entry is keyed by slot, a 26-bit order-preserving prefix of the value and the pk, and maps to the row location.
   - Every candidate is re-checked against the pk's current location (and, for inexact prefix buckets, against the stored value), so entries left by an overwrite or delete never match.
 - **Durability**:
-  - Changes are staged in the WAL and become durable at `pschema-commit` (in sync mode the heap is `fdatasync`ed before the WAL); every update orders its steps (new index entries, the pk entry, then old entries) so any crash prefix only leaves entries the location check filters.
+  - Changes are staged in the WAL and become durable at `pschema-commit` (in sync mode the heap is `fdatasync`ed before the WAL, but [not always](#known-problem-a-power-failure-can-destroy-older-rows-dbpager_schema)); every update orders its steps (new index entries, the pk entry, then old entries) so any crash prefix only leaves entries the location check filters.
   - Covered by [`tests/db/storage/w10_storage_floors_test.aln`](../tests/db/storage/w10_storage_floors_test.aln); scales to **10M rows in a 16 MiB pool** (`158 MiB` VmHWM, [section 11](internals/db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
 - **Covering indexes**: `pschema-add-covering-index` keeps an index exact under every put, batch (overwrites and repeated pks) and delete, so a query skips the per-candidate primary lookup.
   - A dirty marker (pager key `-1`) is staged before the first change after each commit and reset at every commit point; an open that finds it set rebuilds the covering slots.
+
+### Known problem: a power failure can destroy older rows (`db.pager_schema`)
+
+A power failure or a crash of the system in the middle of a transaction can destroy rows of **older** transactions that
+were committed long before. No disk has to fail for that. It hits rows that the open transaction writes over: afterwards
+neither the new nor the old version can be read. With a covering index or an inline table the whole table can then refuse
+to open (`PS-ERR-CORRUPT`). Without them it opens without an error, the lost rows are absent, and the row count can be
+wrong.
+
+The rows go to `heap.dat`, the index to `pager.wal`, and `heap.dat` has to be synced first. In sync mode `pschema-commit`
+does that. But when the pool or the log buffer is full before the commit, the pager writes and syncs the index changes so
+far, and they name rows that may not be on the disk yet. Without sync mode nothing syncs `heap.dat` first.
+- **No use of a table that is written to is clear of it yet.** Sync mode, a large pool and a commit after every row make
+  it rarer. It has still been seen with one row in a transaction, at 256 frames and two indexes.
+- **Killing only the process** doesn't destroy rows in this way, but it can leave a part of the open transaction in the
+  table: what the pager had written before the commit is there at the next open, also a delete that was never committed.
+- **Keep a copy of data that you can't lose,** made after `pschema-close` returned without an error, and don't write to
+  the copy.
+- **After a power failure or a crash of the system,** check a table that was being written to: read every row, also
+  through each index, and compare with what you expect. A lost row is absent or reported as damaged.
 
 ### Opt-In `mmap` Read Path (`db.pager_mmap`)
 
