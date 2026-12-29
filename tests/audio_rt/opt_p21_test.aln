@@ -4,10 +4,66 @@
 (import opt_p21.regalloc :as regs)
 (import opt_p21.x64_emission :as x64)
 (import opt_p21.expr_facts :as facts)
+(import audio_rt.ir :as ir)
+(import audio_rt.opt_licm :as opt)
+(import opt_p21.fixtures :only (need))
+(import compiler.check_helpers :only (check-cases))
+
+;; Rename indices against literal trees, including operand order, coefficients, masks, and clamp bounds.
+(def- test-index-rename-pins () -> i64
+  (let ((ren (map "old" "new")))
+    (need (check-cases equal (lambda ((ix ir/IExpr)) -> ir/IExpr (opt/subst-ren-ix ix ren))
+            ((ir/IAdd (ir/IVar "old") (ir/IConst 7)) (ir/IAdd (ir/IVar "new") (ir/IConst 7)))
+            ((ir/IMulc -3 (ir/IVar "old")) (ir/IMulc -3 (ir/IVar "new")))
+            ((ir/IMask 5 (ir/IVar "old")) (ir/IMask 5 (ir/IVar "new")))
+            ((ir/IClamp -2 9 (ir/IVar "old")) (ir/IClamp -2 9 (ir/IVar "new")))
+            ((ir/IVar "keep") (ir/IVar "keep"))
+            ((ir/IAdd (ir/IConst 2147483647) (ir/IConst 1)) (ir/IConst -2147483648)))
+          "mutation pin: optimizer index rename")))
+
+;; Pin metadata and both vector insertion operands while renaming expression and index variables.
+(def- test-expression-rename-pins () -> i64
+  (let ((ren (map "old" "new")) (f32 (ir/TF32)) (v4 (ir/TF32x4)))
+    (need (check-cases equal (lambda ((e ir/Expr)) -> ir/Expr (opt/subst-ren-expr e ren))
+            ((ir/XBlockIn 2 (ir/IVar "old")) (ir/XBlockIn 2 (ir/IVar "new")))
+            ((ir/XDelayRead "delay" (ir/XVar "old")) (ir/XDelayRead "delay" (ir/XVar "new")))
+            ((ir/XInsert v4 3 (ir/XSplat v4 (ir/XVar "old")) (ir/XVar "old"))
+             (ir/XInsert v4 3 (ir/XSplat v4 (ir/XVar "new")) (ir/XVar "new")))
+            ((ir/XLoad f32 "state" (ir/IMask 5 (ir/IVar "old")))
+             (ir/XLoad f32 "state" (ir/IMask 5 (ir/IVar "new")))))
+          "mutation pin: optimizer expression rename")))
+
+;; Cascade copy propagation must rename an index without changing its operator fields.
+(def- cascade-copy-index-p ((ix ir/IExpr) (want ir/IExpr)) -> bool
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (body (list (ir/SLet "copy" i32 (ir/XVar "i"))
+                     (ir/SLet "idx" i32 (ir/XIdx ix))
+                     (ir/SSet "x" (ir/XFBin (ir/FAdd) f32 (ir/XVar "x") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "idx"))))
+                     (ir/SStore f32 "state" (ir/IVar "i") (ir/XVar "x"))))
+         (raw (list (ir/SLet "x" f32 (ir/XIn 0)) (ir/SFor "i" 4 body) (ir/SOut 0 (ir/XVar "x"))))
+         (st (ir/make-step "n" (ir/SKFrame) 1 1 raw))
+         (k (ir/make-kernel "adsp_copy_pin" 16 1 1 (list 48000) 4 4 4 t 16384
+              (list (ir/make-region "state" (ir/EF32) 4 16 (ir/KState) "n")) (list st))))
+    (if-some (plan (opt/step-match-cascade-interchange k 1 1 raw))
+      (and (fx= (len (opt/cas-chans plan)) 1)
+           (equal (car (opt/cc-fr-body (car (opt/cas-chans plan)))) (ir/SLet "idx" i32 (ir/XIdx want))))
+      nil)))
+
+;; Pin all compound index forms through the production cascade matcher's copy-propagation path.
+(def- test-cascade-copy-pins () -> i64
+  (need (check-cases equal cascade-copy-index-p
+          ((ir/IAdd (ir/IVar "copy") (ir/IVar "copy")) (ir/IAdd (ir/IVar "i") (ir/IVar "i")) t)
+          ((ir/IMulc 3 (ir/IVar "copy")) (ir/IMulc 3 (ir/IVar "i")) t)
+          ((ir/IMask 5 (ir/IVar "copy")) (ir/IMask 5 (ir/IVar "i")) t)
+          ((ir/IClamp -2 9 (ir/IVar "copy")) (ir/IClamp -2 9 (ir/IVar "i")) t))
+        "mutation pin: optimizer cascade copy indices"))
 
 ;; Run the optimizer assertions in their established order.
 (def main () -> i64
   (progn
+    (test-index-rename-pins)
+    (test-expression-rename-pins)
+    (test-cascade-copy-pins)
     (loops/test-positives)
     (loops/test-neg-biased-seed)
     (loops/test-neg-intervening-sset)

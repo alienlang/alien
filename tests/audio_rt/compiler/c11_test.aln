@@ -9,7 +9,7 @@
 (import audio_rt.gain_kernel :as gk)
 (import audio_rt.emit_c11 :as c11)
 (import audio_rt_test_helpers :only (first-fail has))
-(import compiler.check_helpers :only (fields= has-all has-none must-ok))
+(import compiler.check_helpers :only (bool-cases fields= has-all has-none must-ok))
 
 
 ;; Require each hidden signature with the same return type and leading parameters.
@@ -82,7 +82,6 @@
       ((fe/f32-bits (car (car (sc/schedout-outs rf)))) 1069547521)
       ((fe/f32-bits (car (car (sc/schedout-outs ru)))) 1069547522))))
 
-
 (def- t-prototypes () -> bool
   (let* ((pf (gk/gain-mix-program "adsp_gain_mix" t))
          (pu (gk/gain-mix-program "adsp_gain_mix_u" nil))
@@ -151,7 +150,6 @@
                     (list "adsp_gain_mix_process(void *slab, const float *const *in, float *const *out, uint64_t frames);"
                           "adsp_gain_mix_process_interleaved(void *slab, const float *in, float *out, uint64_t frames);"))))))))
 
-
 (def- t-details () -> bool
   (let ((pf (gk/gain-mix-program "adsp_gain_mix" t)))
     (must-ok (c11/emit-c11 pf) (lambda ((src str)) -> bool
@@ -192,7 +190,6 @@
        (has src "int32_t dd = adsp_clamp32(d, wrote ? 0 : 1, wrote ? (cap - 1) : cap);")
        (has src "uint32_t slot = ((uint32_t)cur - (uint32_t)dd) & (uint32_t)(cap - 1);"))))))
 
-
 (def- rich-program () -> sc/Program
   (let* ((k (ir/make-kernel "rich" 16 1 1 (list 48000) 4 4 2 nil 16384
               (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KScratch) "n")
@@ -221,6 +218,35 @@
             ") + (v_a)"))
          (has-none src (list "| 3u" "((int32_t)((uint32_t)(v_p) & 7u))"))))))
 
+;; Emit a two-input expression and require the exact output assignment, not a runtime helper declaration.
+(def- output-assignment-p ((e ir/Expr) (want str)) -> bool
+  (let* ((st (ir/make-step "n" (ir/SKFrame) 2 1 (list (ir/SOut 0 e))))
+         (k (ir/make-kernel "adsp_expr_pin" 16 2 1 (list 48000) 4 4 4 nil 16384 nil (list st)))
+         (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)))
+                             (list (sc/WireOut 0 0)) nil nil nil)))
+    (must-ok (c11/emit-c11 p)
+      (lambda ((src str)) -> bool (has src (cat "*out_p0 = " want ";\n"))))))
+
+;; Pin noncommutative scalar operators and distinct integer helper selection on live inputs.
+(def- test-expression-spelling () -> i64
+  (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+         (a (ir/XIn 0)) (b (ir/XIn 1))
+         (ia (ir/XCvt (ir/CvtFI32) f32 i32 a)) (ib (ir/XCvt (ir/CvtFI32) f32 i32 b))
+         (as-float (lambda ((e ir/Expr)) -> ir/Expr (ir/XCvt (ir/CvtS) i32 f32 e))))
+    (if (bool-cases output-assignment-p
+          ((ir/XFBin (ir/FSub) f32 a b) "((in_p0) - (in_p1))")
+          ((ir/XFBin (ir/FDiv) f32 a b) "((in_p0) / (in_p1))")
+          ((ir/XFUn (ir/FNeg) f32 a) "adsp_fneg32(in_p0)")
+          ((ir/XFUn (ir/FAbs) f32 a) "adsp_fabs32(in_p0)")
+          ((as-float (ir/XIBin (ir/IDivS) i32 ia ib))
+           "((float)(adsp_div32(adsp_f32_to_i32(in_p0), adsp_f32_to_i32(in_p1))))")
+          ((as-float (ir/XIBin (ir/IRemS) i32 ia ib))
+           "((float)(adsp_rem32(adsp_f32_to_i32(in_p0), adsp_f32_to_i32(in_p1))))")
+          ((as-float (ir/XIUn (ir/IClz) i32 ia)) "((float)(adsp_clz32(adsp_f32_to_i32(in_p0))))"))
+      0 (error "mutation pin: C11 output expression spelling"))))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
-  (first-fail (list (t-emit-basic) (t-gain-semantics) (t-prototypes) (t-details) (t-rich-emit)) 1))
+  (progn
+    (test-expression-spelling)
+    (first-fail (list (t-emit-basic) (t-gain-semantics) (t-prototypes) (t-details) (t-rich-emit)) 1)))
