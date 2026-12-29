@@ -1,0 +1,417 @@
+;;; Pure, zero-import RFC 3492 Punycode and RFC 3629 UTF-8 checked wire codec.
+;;; IMPORTANT: pure-ASCII "abc" encodes to "abc-", which the strict decoder
+;;; refuses. Callers must check ASCII-only input before encoding or strip the
+;;; trailing '-' for ASCII-only handling; it is not a strict Punycode payload.
+;;; --caps none --strict-types --fail-on-opt-fallback. No normalization, mapping,
+;;; bidi, contextual or IDNA derived-property checking is claimed here.
+;;; Flags: REQUIRE_XN_PREFIX=1, ALLOW_UPPERCASE=2; unknown bits fail closed.
+;;; Prefix mode requires xn--, <=63 wire bytes, LDH basic bytes and non-ASCII
+;;; output. Uppercase basic/digit/prefix bytes require flag 2. Encoding preserves
+;;; basic ASCII as RFC 3492 requires and always emits lowercase delta digits.
+;;; Strict validation refuses empty payloads and empty basic/delta delimiters.
+;;; RFC all-basic encoding (abc-) is outside this strict subset; prefix encoding
+;;; refuses all-basic input. Empty input encodes to size 0 without prefix mode.
+;;; Encoding bounds input AND output bytes by max-len. See also the string-based
+;;; Punycode loops in lib/net_mods/uri.aln and lib/browser/sec_url.aln.
+;;;
+;;; Errors: -1 bounds/flags/budgets/short meta/short scratch/wp; -2 max-len;
+;;; -3 prefix/empty/delimiter/LDH; -4 non-ASCII/uppercase/invalid digit;
+;;; -5 arithmetic overflow; -6 non-scalar; -7 truncated VLI;
+;;; -8 max-out-scalars; -9 invalid UTF-8; -10 destination room.
+;;; max-len is checked BEFORE syntax. Error offsets are absolute: offending byte,
+;;; end at truncation/success, start+max-len for input budget, -1 for caller/room
+;;; errors. Encoder output-budget -2 reports end (not start+max-len).
+;;; All counts reset to -1 on every error, including mid-refusal.
+;;; Portable unboxed i64 arithmetic is checked at 2^60-1 before multiply/add.
+;;;
+;;; Meta (10 slots): UTF-8 bytes, scalar count, basic count, non-basic count,
+;;; has-xn-prefix, has-delimiter, flags, reserved (encoder wire size), rc, offset.
+;;; Only the first ten slots are used; short meta clears all available slots.
+;;; Scratch must have max-out-scalars slots at sp. It holds ordered decoded
+;;; scalars at [sp,sp+count). Meta and scratch must be distinct affine owners.
+;;; Validation only lends scratch for its bounds; size/decode macros fill it.
+;;;
+;;; Size macros: (punycode-*-size (buf start end max-len max-out flags cp sp meta)
+;;;                            (next-cp next-meta size) body).
+;;; Emit macros: (punycode-*-into (dst wp buf start end max-len max-out flags cp sp meta)
+;;;                            (next-dst next-cp next-meta size) body).
+;;; Each argument is evaluated ONCE. Successor handles are !-typed lexical
+;;; bindings, not allocated tuples: the continuation can reuse every workspace.
+;;; No destination bytes change on ANY error. Exact fits and nonzero sp/wp work.
+;;; Decode O(wire+scalars^2), encode O(scalars^2+wire), bounded by explicit budgets;
+;;; all runtime loops are self-tail recursive (O(1) native stack, including Wasm).
+;;; The extra exported helpers are macro expansion hooks, not checked entry APIs;
+;;; callers must use the macros, which establish their preconditions.
+(module punycode_checked
+  (export FLAG_REQUIRE_XN_PREFIX FLAG_ALLOW_UPPERCASE punycode-meta-new punycode-meta-rc
+          punycode-validate-into punycode-validate punycode-valid?
+          punycode-decode-utf8-size punycode-decode-utf8-into
+          punycode-encode-size punycode-encode-into
+          room? cget fail decode-scalars emit-utf8 encode-check utf8-fill encode-finish encode-emit)
+
+  ;; Closed flags, expressed as pure constant functions like other checked codecs.
+  (def FLAG_REQUIRE_XN_PREFIX () -> i64 1)
+  ;; Permit uppercase without folding the basic ASCII output.
+  (def FLAG_ALLOW_UPPERCASE () -> i64 2)
+
+  ;; Guard a half-open span without unchecked addition.
+  (def- bounds? ((n i64) (s i64) (e i64)) -> bool
+    (and (fixnump s) (fixnump e) (fx>= s 0) (fx<= e n) (fx<= s e)))
+  ;; Guard scratch/destination room by subtraction first.
+  (def- room? ((n i64) (p i64) (size i64)) -> bool
+    (and (fixnump p) (fixnump size) (fx>= p 0) (fx<= p n) (fx>= size 0) (fx<= size (fx- n p))))
+  ;; Safe byte access for invalid caller bounds.
+  (def- bget ((v &u8-vec) (p i64)) -> i64
+    (if (and (fx>= p 0) (fx< p (u8-vec-len v))) (u8-vec-ref v p) 0))
+  ;; Safe metadata/scalar access.
+  (def- cget ((v &i64-vec) (p i64)) -> i64
+    (if (and (fx>= p 0) (fx< p (i64-vec-len v))) (i64-vec-ref v p) -1))
+  ;; Affine stores preserve zero-GC reuse and never raise for bad caller bounds.
+  (def- cput ((v !i64-vec) (p i64) (x i64)) -> !i64-vec
+    (if (and (fx>= p 0) (fx< p (i64-vec-len v))) (i64-vec-set v p x) v))
+  ;; Checked destination store, used only after complete validation and sizing.
+  (def- bput ((v !u8-vec) (p i64) (x i64)) -> !u8-vec
+    (if (and (fx>= p 0) (fx< p (u8-vec-len v)) (fx>= x 0) (fx<= x 255)) (u8-vec-set v p x) v))
+  ;; Allocate once at caller setup; no hot API allocates metadata.
+  (def punycode-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+  ;; Short metadata or an arbitrary out-of-fixnum slot has no usable result.
+  (def punycode-meta-rc ((m &i64-vec)) -> i64
+    (if (fx< (i64-vec-len m) 10) -1
+      (let ((rc (i64-vec-ref m 8))) (if (fixnump rc) rc -1))))
+  ;; Clear all ten slots, or every available slot of a short meta.
+  (def- reset-loop ((m !i64-vec) (p i64) (e i64)) -> !i64-vec
+    (decreases (fx- e p))
+    (if (fx>= p e) m (reset-loop (cput m p -1) (fx+ p 1) e)))
+  ;; Reset all counts and publish one exact first failure.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (let* ((n (if (fx< (i64-vec-len m) 10) (i64-vec-len m) 10))
+           ((z !i64-vec) (reset-loop m 0 n))) (cput (cput z 8 rc) 9 off)))
+  ;; Publish every slot only after the whole input is accepted.
+  (def- success ((m !i64-vec) (bytes i64) (cnt i64) (basic i64) (xn i64)
+                (delim i64) (flags i64) (wire i64) (end i64)) -> !i64-vec
+    (cput (cput (cput (cput (cput (cput (cput (cput (cput (cput
+      m 0 bytes) 1 cnt) 2 basic) 3 (fx- cnt basic)) 4 xn) 5 delim) 6 flags) 7 wire) 8 0) 9 end))
+  ;; Closed two-bit mask, rejecting negative flags too.
+  (def- flags? ((f i64)) -> bool (and (fixnump f) (fx>= f 0) (fx<= f 3)))
+  ;; ASCII uppercase classification has no locale dependence.
+  (def- upper? ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
+  ;; Fold only prefix recognition, not scalar output.
+  (def- lower ((b i64)) -> i64 (if (upper? b) (fx+ b 32) b))
+  ;; DNS basic bytes are LDH, never spaces or punctuation.
+  (def- ldh? ((b i64)) -> bool
+    (or (and (fx>= (lower b) 97) (fx<= (lower b) 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 45)))
+  ;; Recognize the prefix only inside the selected span.
+  (def- prefix? ((buf &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx>= (fx- e s) 4) (fx= (lower (bget buf s)) 120) (fx= (lower (bget buf (fx+ s 1))) 110)
+         (fx= (bget buf (fx+ s 2)) 45) (fx= (bget buf (fx+ s 3)) 45)))
+  ;; Return the first prefix mismatch/case refusal, or -1 for an exact permitted prefix.
+  (def- prefix-off ((buf &u8-vec) (s i64) (end i64) (p i64) (f i64)) -> i64
+    (decreases (fx- 4 p))
+    (cond ((fx>= p 4) -1) ((fx>= p (fx- end s)) end)
+          (t (let ((b (bget buf (fx+ s p))) (want (cond ((fx= p 0) 120) ((fx= p 1) 110) (t 45))))
+               (if (or (not (fx= (lower b) want)) (and (fx= (fxand f 2) 0) (upper? b))) (fx+ s p)
+                 (prefix-off buf s end (fx+ p 1) f))))))
+  ;; Delimiter lookup does not compete with the left-to-right syntax scan.
+  (def- last-dash ((buf &u8-vec) (p i64) (end i64) (last i64)) -> i64
+    (decreases (fx- end p))
+    (if (fx>= p end) last (last-dash buf (fx+ p 1) end (if (fx= (bget buf p) 45) p last))))
+  ;; RFC base-36 digits, with uppercase policy checked at the offending byte.
+  (def- digit ((b i64)) -> i64
+    (cond ((and (fx>= b 97) (fx<= b 122)) (fx- b 97)) ((upper? b) (fx- b 65))
+          ((and (fx>= b 48) (fx<= b 57)) (fx- b 22)) (t -1)))
+  ;; RFC VLI threshold avoids bias+tmax overflow by using subtraction.
+  (def- threshold ((k i64) (bias i64)) -> i64
+    (cond ((fx<= k bias) 1) ((fx>= (fx- k bias) 26) 26) (t (fx- k bias))))
+  ;; Shrink bias delta until its final small multiplication is safe.
+  (def- adapt-loop ((d i64) (k i64)) -> i64
+    (decreases d)
+    (if (fx> d 455) (adapt-loop (fx/ d 35) (fx+ k 36)) (fx+ k (fx/ (fx* 36 d) (fx+ d 38)))))
+  ;; Damp or halve before adding d/points; this addition cannot overflow.
+  (def- adapt ((delta i64) (points i64) (first bool)) -> i64
+    (let ((d (fx/ delta (if first 700 2)))) (adapt-loop (fx+ d (fx/ d points)) 0)))
+  ;; Exact UTF-8 width for an already checked scalar.
+  (def- width ((c i64)) -> i64
+    (cond ((fx< c 128) 1) ((fx< c 2048) 2) ((fx< c 65536) 3) (t 4)))
+  ;; Validate basic bytes before considering any delta or trailing delimiter.
+  (def- basic-check ((buf &u8-vec) (p i64) (end i64) (s i64) (f i64) (limit i64) (m !i64-vec)) -> !i64-vec
+    (decreases (fx- end p))
+    (if (fx>= p end) (cput m 8 0)
+      (let ((b (bget buf p)))
+        (cond ((or (fx>= b 128) (and (fx= (fxand f 2) 0) (upper? b))) (fail m -4 p))
+              ((and (fx= (fxand f 1) 1) (not (ldh? b))) (fail m -3 p))
+              ((fx>= (fx- p s) limit) (fail m -8 p))
+              (t (basic-check buf (fx+ p 1) end s f limit m))))))
+  ;; Section 6.2 validation needs counts, not scalar insertion order: n, i and
+  ;; bias depend only on the number already decoded. Thus scratch is only lent.
+  (def- decode-check ((buf &u8-vec) (p i64) (end i64) (f i64) (limit i64) (m !i64-vec)
+                     (n i64) (i i64) (bias i64) (cnt i64) (bytes i64) (basic i64)
+                     (xn i64) (delim i64) (w i64) (k i64) (old i64)) -> !i64-vec
+    (decreases (fx- end p))
+    (cond
+      ((fx>= p end)
+       (cond ((not (fx= w 1)) (fail m -7 end))
+             ((and (fx= (fxand f 1) 1) (fx= cnt basic)) (fail m -3 end))
+             (t (success m bytes cnt basic xn delim f 0 end))))
+      (t
+       (let* ((b (bget buf p)) (d (digit b)) (tt (threshold k bias)))
+         (cond
+           ((or (fx< d 0) (fx>= b 128) (and (fx= (fxand f 2) 0) (upper? b))) (fail m -4 p))
+           ((fx> d (fx/ (fx- 1152921504606846975 i) w)) (fail m -5 p))
+           (t
+            (let ((ni (fx+ i (fx* d w))))
+              (if (fx>= d tt)
+                (if (fx> w (fx/ 1152921504606846975 (fx- 36 tt))) (fail m -5 p)
+                  (decode-check buf (fx+ p 1) end f limit m n ni bias cnt bytes basic xn delim
+                                (fx* w (fx- 36 tt)) (fx+ k 36) old))
+                (let ((out (fx+ cnt 1)))
+                  (cond
+                    ((fx> (fx/ ni out) (fx- 1152921504606846975 n)) (fail m -5 p))
+                    (t
+                     (let ((nn (fx+ n (fx/ ni out))) (at (fxmod ni out)))
+                       (cond
+                         ((or (fx> nn 1114111) (and (fx>= nn 55296) (fx<= nn 57343))) (fail m -6 p))
+                         ((fx>= cnt limit) (fail m -8 p))
+                         ((fx> (width nn) (fx- 1152921504606846975 bytes)) (fail m -5 p))
+                         (t (decode-check buf (fx+ p 1) end f limit m nn (fx+ at 1)
+                                          (adapt (fx- ni old) out (fx= cnt basic)) out (fx+ bytes (width nn)) basic
+                                          xn delim 1 36 (fx+ at 1))))))))))))))))
+  ;; Validate with reusable affine metadata and borrowed caller scalar scratch.
+  (def punycode-validate-into ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-out i64)
+                              (f i64) (cp &i64-vec) (sp i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((or (fx< (i64-vec-len meta) 10) (not (bounds? (u8-vec-len buf) start end))
+           (not (fixnump max-len)) (not (fixnump max-out))
+           (fx< max-len 0) (fx< max-out 0) (not (flags? f)) (not (room? (i64-vec-len cp) sp max-out)))
+       (fail meta -1 -1))
+      ((fx> (fx- end start) max-len) (fail meta -2 (fx+ start max-len)))
+      ((and (fx= (fxand f 1) 1) (fx> (fx- end start) 63)) (fail meta -2 (fx+ start 63)))
+      (t
+       (let* ((xn (if (prefix? buf start end) 1 0))
+              (po (if (fx= (fxand f 1) 1) (prefix-off buf start end 0 f) -1))
+              (s (if (and (fx= xn 1) (fx= (fxand f 1) 1)) (fx+ start 4) start))
+              (dash (last-dash buf s end -1)))
+         (cond
+           ((fx>= po 0) (fail meta (if (and (fx< po end) (or (fx>= (bget buf po) 128) (upper? (bget buf po)))) -4 -3) po))
+           ((fx>= s end) (fail meta -3 end))
+           ((fx= dash s) (fail meta -3 s))
+           (t
+            (let* ((basic (if (fx>= dash s) (fx- dash s) 0))
+                   ((m !i64-vec) (basic-check buf s (fx+ s basic) s f max-out meta)))
+              (cond ((fx< (punycode-meta-rc m) 0) m)
+                    ((fx= dash (fx- end 1)) (fail m -3 dash))
+                    (t (decode-check buf (if (fx>= dash s) (fx+ dash 1) s) end f max-out m
+                                     128 0 72 basic basic basic xn (if (fx>= dash s) 1 0) 1 36 0))))))))))
+  ;; Convenience rc wrapper allocates only metadata, not scalar scratch.
+  (def punycode-validate ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-out i64)
+                        (f i64) (cp &i64-vec) (sp i64)) -> i64
+    (punycode-meta-rc (punycode-validate-into buf start end max-len max-out f cp sp (punycode-meta-new))))
+  ;; Boolean wrapper shares the exact strict grammar and budgets.
+  (def punycode-valid? ((buf &u8-vec) (start i64) (end i64) (max-len i64) (max-out i64)
+                      (f i64) (cp &i64-vec) (sp i64)) -> bool
+    (fx= (punycode-validate buf start end max-len max-out f cp sp) 0))
+
+  ;; Insert in scalar order in-place, reading the old lane before consuming cp.
+  (def- insert-loop ((cp !i64-vec) (sp i64) (p i64) (at i64) (n i64)) -> !i64-vec
+    (decreases (fx- p at))
+    (if (fx<= p at) (cput cp (fx+ sp at) n)
+      (let ((old (cget cp (fx+ sp (fx- p 1))))) (insert-loop (cput cp (fx+ sp p) old) sp (fx- p 1) at n))))
+  ;; Copy a prevalidated basic span into caller scratch.
+  (def- basic-fill ((buf &u8-vec) (p i64) (end i64) (s i64) (cp !i64-vec) (sp i64)) -> !i64-vec
+    (decreases (fx- end p))
+    (if (fx>= p end) cp (let ((b (bget buf p))) (basic-fill buf (fx+ p 1) end s (cput cp (fx+ sp (fx- p s)) b) sp))))
+  ;; Replay the validated section 6.2 transitions, now performing ordered insertion.
+  (def- decode-fill ((buf &u8-vec) (p i64) (end i64) (cp !i64-vec) (sp i64)
+                    (n i64) (i i64) (bias i64) (cnt i64) (basic i64) (w i64) (k i64) (old i64)) -> !i64-vec
+    (decreases (fx- end p))
+    (if (fx>= p end) cp
+      (let* ((d (digit (bget buf p))) (tt (threshold k bias)) (ni (fx+ i (fx* d w))))
+        (if (fx>= d tt)
+          (decode-fill buf (fx+ p 1) end cp sp n ni bias cnt basic (fx* w (fx- 36 tt)) (fx+ k 36) old)
+          (let* ((out (fx+ cnt 1)) (nn (fx+ n (fx/ ni out))) (at (fxmod ni out))
+                 ((c !i64-vec) (insert-loop cp sp cnt at nn)))
+            (decode-fill buf (fx+ p 1) end c sp nn (fx+ at 1) (adapt (fx- ni old) out (fx= cnt basic))
+                         out basic 1 36 (fx+ at 1)))))))
+  ;; Filling is called only after successful complete validation and bounds checks.
+  (def- decode-scalars ((buf &u8-vec) (start i64) (end i64) (f i64) (cp !i64-vec) (sp i64)) -> !i64-vec
+    (let* ((s (if (fx= (fxand f 1) 1) (fx+ start 4) start)) (dash (last-dash buf s end -1))
+           (basic (if (fx>= dash s) (fx- dash s) 0))
+           ((c !i64-vec) (basic-fill buf s (fx+ s basic) s cp sp)))
+      (decode-fill buf (if (fx>= dash s) (fx+ dash 1) s) end c sp 128 0 72 basic basic 1 36 0)))
+  ;; Emit one checked scalar in exact RFC 3629 encoding.
+  (def- emit-scalar ((dst !u8-vec) (wp i64) (c i64)) -> !u8-vec
+    (cond ((fx< c 128) (bput dst wp c))
+          ((fx< c 2048) (bput (bput dst wp (fx+ 192 (fx/ c 64))) (fx+ wp 1) (fx+ 128 (fxmod c 64))))
+          ((fx< c 65536)
+           (bput (bput (bput dst wp (fx+ 224 (fx/ c 4096))) (fx+ wp 1) (fx+ 128 (fxmod (fx/ c 64) 64)))
+                 (fx+ wp 2) (fx+ 128 (fxmod c 64))))
+          (t (bput (bput (bput (bput dst wp (fx+ 240 (fx/ c 262144))) (fx+ wp 1) (fx+ 128 (fxmod (fx/ c 4096) 64)))
+                            (fx+ wp 2) (fx+ 128 (fxmod (fx/ c 64) 64))) (fx+ wp 3) (fx+ 128 (fxmod c 64))))))
+  ;; Emit prevalidated scratch after the complete exact-fit destination check.
+  (def- emit-utf8 ((cp &i64-vec) (p i64) (end i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (decreases (fx- end p))
+    (if (fx>= p end) dst
+      (let ((c (if (and (fx>= p 0) (fx< p (i64-vec-len cp))) (i64-vec-ref cp p) 0)))
+        (emit-utf8 cp (fx+ p 1) end (emit-scalar dst wp c) (fx+ wp (width c))))))
+
+  ;; Continuations keep two affine successors live without an allocated tuple.
+  (defmacro punycode-decode-utf8-size (args names body)
+    (let ((buf (at args 0)) (start (at args 1)) (end (at args 2)) (ml (at args 3)) (mo (at args 4))
+          (f (at args 5)) (cp (at args 6)) (sp (at args 7)) (m (at args 8))
+          (nc (at names 0)) (nm (at names 1)) (size (at names 2))
+          (wire (if (symbolp (at args 0)) (at args 0) 'buf#)))
+      `(let* (,@(if (symbolp buf) nil (list (list 'buf# buf))) (s# ,start) (e# ,end) (ml# ,ml) (mo# ,mo) (f# ,f) (sp# ,sp)
+              ((cp# !i64-vec) ,cp)
+              ((,nm !i64-vec) (punycode-validate-into ,wire s# e# ml# mo# f# cp# sp# ,m))
+              (,size (if (fx< (punycode-meta-rc ,nm) 0) (punycode-meta-rc ,nm) (cget ,nm 0)))
+              ((,nc !i64-vec) (if (fx< ,size 0) cp# (decode-scalars ,wire s# e# f# cp# sp#)))) ,body)))
+  ;; Destination room is checked before any write; wp errors outrank wire errors.
+  (defmacro punycode-decode-utf8-into (args names body)
+    (let ((dst (at args 0)) (wp (at args 1)) (buf (at args 2)) (s (at args 3)) (e (at args 4))
+          (ml (at args 5)) (mo (at args 6)) (f (at args 7)) (cp (at args 8)) (sp (at args 9)) (m (at args 10))
+          (nd (at names 0)) (nc (at names 1)) (nm (at names 2)) (size (at names 3)))
+      `(let* ((wp# ,wp) ((dst# !u8-vec) ,dst) (s# ,s) (sp# ,sp))
+         (punycode-decode-utf8-size (,buf (if (room? (u8-vec-len dst#) wp# 0) s# -1) ,e ,ml ,mo ,f ,cp sp# ,m)
+           (cp# m# size#)
+           (let* ((,size (if (and (fx>= size# 0) (not (room? (u8-vec-len dst#) wp# size#))) -10 size#))
+                  ((,nm !i64-vec) (if (fx= ,size -10) (fail m# -10 -1) m#))
+                  ((,nc !i64-vec) cp#)
+                  ((,nd !u8-vec) (if (fx< ,size 0) dst# (emit-utf8 ,nc sp# (fx+ sp# (cget ,nm 1)) dst# wp#)))) ,body)))))
+
+  ;; Strict continuation range test never reads beyond the selected input end.
+  (def- cont? ((buf &u8-vec) (p i64) (end i64) (lo i64) (hi i64)) -> bool
+    (and (fx< p end) (fx>= (bget buf p) lo) (fx<= (bget buf p) hi)))
+  ;; Remaining-length guards precede i+2/i+3/i+4 arithmetic.
+  (def- utf8-width ((buf &u8-vec) (p i64) (end i64)) -> i64
+    (let ((b (bget buf p)) (left (fx- end p)))
+      (cond ((fx< b 128) 1) ((fx< b 194) 0)
+            ((fx< b 224) (if (and (fx>= left 2) (cont? buf (fx+ p 1) end 128 191)) 2 0))
+            ((fx< b 240) (if (and (fx>= left 3) (cont? buf (fx+ p 1) end (if (fx= b 224) 160 128) (if (fx= b 237) 159 191))
+                               (cont? buf (fx+ p 2) end 128 191)) 3 0))
+            ((fx< b 245) (if (and (fx>= left 4) (cont? buf (fx+ p 1) end (if (fx= b 240) 144 128) (if (fx= b 244) 143 191))
+                               (cont? buf (fx+ p 2) end 128 191) (cont? buf (fx+ p 3) end 128 191)) 4 0)) (t 0))))
+  ;; Decode only a fully checked UTF-8 sequence.
+  (def- utf8-cp ((buf &u8-vec) (p i64) (w i64)) -> i64
+    (let ((b (bget buf p)))
+      (cond ((fx= w 1) b) ((fx= w 2) (fx+ (fx* (fx- b 192) 64) (fx- (bget buf (fx+ p 1)) 128)))
+            ((fx= w 3) (fx+ (fx+ (fx* (fx- b 224) 4096) (fx* (fx- (bget buf (fx+ p 1)) 128) 64)) (fx- (bget buf (fx+ p 2)) 128)))
+            (t (fx+ (fx+ (fx+ (fx* (fx- b 240) 262144) (fx* (fx- (bget buf (fx+ p 1)) 128) 4096))
+                  (fx* (fx- (bget buf (fx+ p 2)) 128) 64)) (fx- (bget buf (fx+ p 3)) 128))))))
+  ;; Validate UTF-8 and budgets without consuming scalar scratch.
+  (def- utf8-check ((buf &u8-vec) (p i64) (end i64) (start i64) (f i64) (limit i64)
+                   (m !i64-vec) (cnt i64) (basic i64)) -> !i64-vec
+    (decreases (fx- end p))
+    (if (fx>= p end) (success m (fx- end start) cnt basic (fxand f 1) (if (fx> basic 0) 1 0) f 0 end)
+      (let ((w (utf8-width buf p end)))
+        (cond ((fx= w 0) (fail m -9 p))
+              ((and (fx= w 1) (fx= (fxand f 2) 0) (upper? (bget buf p))) (fail m -4 p))
+              ((and (fx= w 1) (fx= (fxand f 1) 1) (not (ldh? (bget buf p)))) (fail m -3 p))
+              ((fx>= cnt limit) (fail m -8 p))
+              (t (utf8-check buf (fx+ p w) end start f limit m (fx+ cnt 1) (fx+ basic (if (fx= w 1) 1 0))))))))
+  ;; UTF-8 entry checks caller arguments and byte budget before syntax.
+  (def- encode-check ((buf &u8-vec) (s i64) (e i64) (ml i64) (mo i64) (f i64)
+                     (cp &i64-vec) (sp i64) (m !i64-vec)) -> !i64-vec
+    (cond ((or (fx< (i64-vec-len m) 10) (not (bounds? (u8-vec-len buf) s e))
+               (not (fixnump ml)) (not (fixnump mo))
+               (fx< ml 0) (fx< mo 0) (not (flags? f)) (not (room? (i64-vec-len cp) sp mo))) (fail m -1 -1))
+          ((fx> (fx- e s) ml) (fail m -2 (fx+ s ml)))
+          (t (let (((z !i64-vec) (utf8-check buf s e s f mo m 0 0)))
+               (if (and (fx= (punycode-meta-rc z) 0) (fx= (fxand f 1) 1) (fx= (cget z 1) (cget z 2)))
+                 (fail z -3 e) z)))))
+  ;; Fill only after UTF-8 and scratch bounds are fully checked.
+  (def- utf8-fill ((buf &u8-vec) (p i64) (end i64) (cp !i64-vec) (at i64)) -> !i64-vec
+    (decreases (fx- end p))
+    (if (fx>= p end) cp
+      (let* ((w (utf8-width buf p end)) (c (utf8-cp buf p w)))
+        (utf8-fill buf (fx+ p w) end (cput cp at c) (fx+ at 1)))))
+  ;; Find the next unhandled minimum scalar, without sorting or allocation.
+  (def- next-cp ((cp &i64-vec) (p i64) (end i64) (n i64) (best i64)) -> i64
+    (decreases (fx- end p))
+    (if (fx>= p end) best
+      (let ((c (cget cp p))) (next-cp cp (fx+ p 1) end n (if (and (fx>= c n) (fx< c best)) c best)))))
+  ;; Exact VLI digit count, with q shrinking on every continuation step.
+  (def- vli-size ((q i64) (k i64) (bias i64) (size i64)) -> i64
+    (decreases q)
+    (let ((tt (threshold k bias)))
+      (if (fx< q tt) (fx+ size 1) (vli-size (fx/ (fx- q tt) (fx- 36 tt)) (fx+ k 36) bias (fx+ size 1)))))
+  ;; Exact section 6.3 planner: phase 0 selects a minimum, phase 1 scans scalars.
+  (def- encode-plan ((cp &i64-vec) (sp i64) (cnt i64) (basic i64) (n i64) (delta i64)
+                    (bias i64) (h i64) (p i64) (phase i64) (size i64)) -> i64
+    (cond ((and (fx= phase 0) (fx>= h cnt)) size)
+          ((fx= phase 0)
+           (let ((mn (next-cp cp sp (fx+ sp cnt) n 1114112)))
+             (if (fx> (fx- mn n) (fx/ (fx- 1152921504606846975 delta) (fx+ h 1))) -5
+               (encode-plan cp sp cnt basic mn (fx+ delta (fx* (fx- mn n) (fx+ h 1))) bias h 0 1 size))))
+          ((fx>= p cnt)
+           (if (or (fx= delta 1152921504606846975) (fx= n 1152921504606846975)) -5
+             (encode-plan cp sp cnt basic (fx+ n 1) (fx+ delta 1) bias h 0 0 size)))
+          (t (let ((c (cget cp (fx+ sp p))))
+               (cond ((fx< c n) (if (fx= delta 1152921504606846975) -5
+                               (encode-plan cp sp cnt basic n (fx+ delta 1) bias h (fx+ p 1) 1 size)))
+                     ((fx= c n) (let ((w (vli-size delta 36 bias 0)))
+                                (if (fx> w (fx- 1152921504606846975 size)) -5
+                                  (encode-plan cp sp cnt basic n 0 (adapt delta (fx+ h 1) (fx= h basic))
+                                               (fx+ h 1) (fx+ p 1) 1 (fx+ size w)))))
+                     (t (encode-plan cp sp cnt basic n delta bias h (fx+ p 1) 1 size)))))))
+  ;; Publish planned wire size or reset all metadata on output-budget/overflow refusal.
+  (def- encode-finish ((cp &i64-vec) (sp i64) (f i64) (ml i64) (m !i64-vec)) -> !i64-vec
+    (if (fx< (punycode-meta-rc m) 0) m
+      (let* ((cnt (cget m 1)) (basic (cget m 2)) (end (cget m 9))
+             (size (encode-plan cp sp cnt basic 128 0 72 basic 0 0 (fx+ (fx+ basic (if (fx> basic 0) 1 0)) (if (fx= (fxand f 1) 1) 4 0)))))
+        (cond ((fx< size 0) (fail m size end))
+              ((or (fx> size ml) (and (fx= (fxand f 1) 1) (fx> size 63))) (fail m -2 end))
+              (t (cput m 7 size))))))
+  ;; Canonical output digit spelling never uses uppercase letters.
+  (def- digit-byte ((d i64)) -> i64 (if (fx< d 26) (fx+ d 97) (fx+ d 22)))
+  ;; Emit one previously planned VLI.
+  (def- emit-vli ((dst !u8-vec) (wp i64) (q i64) (k i64) (bias i64)) -> !u8-vec
+    (decreases q)
+    (let ((tt (threshold k bias)))
+      (if (fx< q tt) (bput dst wp (digit-byte q))
+        (emit-vli (bput dst wp (digit-byte (fx+ tt (fxmod (fx- q tt) (fx- 36 tt))))) (fx+ wp 1)
+                  (fx/ (fx- q tt) (fx- 36 tt)) (fx+ k 36) bias))))
+  ;; Basic ASCII is preserved in original order; delimiter is present iff nonempty.
+  (def- emit-basic ((cp &i64-vec) (p i64) (end i64) (dst !u8-vec) (wp i64) (basic i64)) -> !u8-vec
+    (decreases (fx- end p))
+    (if (fx>= p end) (if (fx> basic 0) (bput dst wp 45) dst)
+      (let ((c (if (and (fx>= p 0) (fx< p (i64-vec-len cp))) (i64-vec-ref cp p) 0)))
+        (emit-basic cp (fx+ p 1) end (if (fx< c 128) (bput dst wp c) dst) (fx+ wp (if (fx< c 128) 1 0)) basic))))
+  ;; Replay the fully validated section 6.3 plan; it cannot refuse after a write.
+  (def- encode-write ((cp &i64-vec) (sp i64) (cnt i64) (basic i64) (n i64) (delta i64)
+                     (bias i64) (h i64) (p i64) (phase i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (cond ((and (fx= phase 0) (fx>= h cnt)) dst)
+          ((fx= phase 0) (let ((mn (next-cp cp sp (fx+ sp cnt) n 1114112)))
+                        (encode-write cp sp cnt basic mn (fx+ delta (fx* (fx- mn n) (fx+ h 1))) bias h 0 1 dst wp)))
+          ((fx>= p cnt) (encode-write cp sp cnt basic (fx+ n 1) (fx+ delta 1) bias h 0 0 dst wp))
+          (t (let ((c (cget cp (fx+ sp p))))
+               (cond ((fx< c n) (encode-write cp sp cnt basic n (fx+ delta 1) bias h (fx+ p 1) 1 dst wp))
+                     ((fx= c n) (encode-write cp sp cnt basic n 0 (adapt delta (fx+ h 1) (fx= h basic)) (fx+ h 1) (fx+ p 1) 1
+                                           (emit-vli dst wp delta 36 bias) (fx+ wp (vli-size delta 36 bias 0))))
+                     (t (encode-write cp sp cnt basic n delta bias h (fx+ p 1) 1 dst wp)))))))
+  ;; Emit prefix and basics, then delta digits, after the entire plan fits.
+  (def- encode-emit ((cp &i64-vec) (sp i64) (f i64) (m &i64-vec) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((cnt (cget m 1)) (basic (cget m 2)) (xn (fx= (fxand f 1) 1)) (base (fx+ wp (if xn 4 0)))
+           ((d !u8-vec) (if xn (bput (bput (bput (bput dst wp 120) (fx+ wp 1) 110) (fx+ wp 2) 45) (fx+ wp 3) 45) dst))
+           ((b !u8-vec) (emit-basic cp sp (fx+ sp cnt) d base basic)))
+      (encode-write cp sp cnt basic 128 0 72 basic 0 0 b (fx+ (fx+ base basic) (if (fx> basic 0) 1 0)))))
+  ;; Size/fill continuation retains both workspaces, with arguments evaluated once.
+  (defmacro punycode-encode-size (args names body)
+    (let ((buf (at args 0)) (s (at args 1)) (e (at args 2)) (ml (at args 3)) (mo (at args 4)) (f (at args 5))
+          (cp (at args 6)) (sp (at args 7)) (m (at args 8)) (nc (at names 0)) (nm (at names 1)) (size (at names 2))
+          (wire (if (symbolp (at args 0)) (at args 0) 'buf#)))
+      `(let* (,@(if (symbolp buf) nil (list (list 'buf# buf))) (s# ,s) (e# ,e) (ml# ,ml) (mo# ,mo) (f# ,f) (sp# ,sp) ((cp# !i64-vec) ,cp)
+              ((m# !i64-vec) (encode-check ,wire s# e# ml# mo# f# cp# sp# ,m))
+              ((,nc !i64-vec) (if (fx< (punycode-meta-rc m#) 0) cp# (utf8-fill ,wire s# e# cp# sp#)))
+              ((,nm !i64-vec) (encode-finish ,nc sp# f# ml# m#))
+              (,size (if (fx< (punycode-meta-rc ,nm) 0) (punycode-meta-rc ,nm) (cget ,nm 7)))) ,body)))
+  ;; Encode atomically and retain every successor for reusable zero-GC callers.
+  (defmacro punycode-encode-into (args names body)
+    (let ((dst (at args 0)) (wp (at args 1)) (buf (at args 2)) (s (at args 3)) (e (at args 4)) (ml (at args 5))
+          (mo (at args 6)) (f (at args 7)) (cp (at args 8)) (sp (at args 9)) (m (at args 10))
+          (nd (at names 0)) (nc (at names 1)) (nm (at names 2)) (size (at names 3)))
+      `(let* ((wp# ,wp) ((dst# !u8-vec) ,dst) (s# ,s) (sp# ,sp) (f# ,f))
+         (punycode-encode-size (,buf (if (room? (u8-vec-len dst#) wp# 0) s# -1) ,e ,ml ,mo f# ,cp sp# ,m)
+           (cp# m# size#)
+           (let* ((,size (if (and (fx>= size# 0) (not (room? (u8-vec-len dst#) wp# size#))) -10 size#))
+                  ((,nm !i64-vec) (if (fx= ,size -10) (fail m# -10 -1) m#)) ((,nc !i64-vec) cp#)
+                  ((,nd !u8-vec) (if (fx< ,size 0) dst# (encode-emit ,nc sp# f# ,nm dst# wp#)))) ,body)))))
+)

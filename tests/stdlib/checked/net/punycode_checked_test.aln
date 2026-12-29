@@ -1,0 +1,420 @@
+;;; RFC 3492 section 7.1 vectors, strict hostile wire and UTF-8 cases, all
+;;; refusal canaries, affine continuation reuse and zero-GC probe.
+(import punycode_checked :as pc)
+
+;; Fail loudly with exact numeric diagnostics.
+(def- eq! ((label str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "PUNYCODE_ASSERT " label " got=" (str got) " want=" (str want)))))
+;; String equality is structural, not pointer identity.
+(def- str! ((label str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "PUNYCODE_ASSERT " label " bytes differ"))))
+;; Boolean assertion for full-span canaries.
+(def- ok! ((label str) (ok bool)) -> i64 (if ok 0 (error (cat "PUNYCODE_ASSERT " label))))
+;; Copy ASCII fixture bytes into an affine vector.
+(def- bytes-loop ((s str) (p i64) (v !u8-vec)) -> !u8-vec
+  (if (< p 0) v (bytes-loop s (- p 1) (u8-vec-set v p (byte s p)))))
+;; Fixture constructor; no production allocation claim applies to test setup.
+(def- bytes ((s str)) -> !u8-vec (bytes-loop s (- (len s) 1) (u8-vec-make (len s) 0)))
+;; Read a byte span for independent exact-wire assertions.
+(def- text-loop ((v &u8-vec) (p i64) (end i64) (sb !strbuf)) -> str
+  (if (>= p end) (strbuf-to-str sb) (text-loop v (+ p 1) end (strbuf-push-byte! sb (u8-vec-ref v p)))))
+;; Freeze a selected span, keeping canary bytes out of comparisons.
+(def- text ((v &u8-vec) (p i64) (end i64)) -> str (text-loop v p end (strbuf-new (- end p))))
+;; Every byte in the requested canary span must be untouched.
+(def- canary? ((v &u8-vec) (p i64) (end i64)) -> bool
+  (if (>= p end) t (and (= (u8-vec-ref v p) 170) (canary? v (+ p 1) end))))
+;; Check unavailable metadata fields after any refusal.
+(def- cleared ((m &i64-vec) (p i64)) -> i64
+  (if (>= p 8) 0 (+ (eq! "meta reset" (i64-vec-ref m p) -1) (cleared m (+ p 1)))))
+;; Scalar scratch canaries prove nonzero sp and exact scratch bounds.
+(def- scratch-canary ((c &i64-vec)) -> i64
+  (+ (eq! "scratch before" (i64-vec-ref c 0) 4242)
+     (eq! "scratch before2" (i64-vec-ref c 1) 4242)
+     (eq! "scratch after" (i64-vec-ref c 66) 4242)))
+;; Independent fixture UTF-8 rendering from the RFC's Unicode scalar listings.
+(def- scalar-bytes ((c i64) (sb !strbuf)) -> !strbuf
+  (cond ((< c 128) (strbuf-push-byte! sb c))
+        ((< c 2048) (strbuf-push-byte! (strbuf-push-byte! sb (+ 192 (fxshr c 6))) (+ 128 (fxand c 63))))
+        ((< c 65536) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (+ 224 (fxshr c 12)))
+                                      (+ 128 (fxand (fxshr c 6) 63))) (+ 128 (fxand c 63))))
+        (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (+ 240 (fxshr c 18)))
+                                              (+ 128 (fxand (fxshr c 12) 63))) (+ 128 (fxand (fxshr c 6) 63)))
+                             (+ 128 (fxand c 63))))))
+;; Render an official scalar list; ASCII source files contain no Unicode literals.
+(def- scalars-text ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (scalars-text (cdr xs) (scalar-bytes (car xs) sb))))
+;; Compare every decoded scalar, including order and repeats.
+(def- scalars! ((xs (list i64)) (cp &i64-vec) (p i64)) -> i64
+  (if (null xs) 0 (+ (eq! "RFC scalar" (i64-vec-ref cp p) (car xs)) (scalars! (cdr xs) cp (+ p 1)))))
+;; Official RFC 3492 section 7.1 A-L examples (case of basic ASCII preserved).
+(def- rfc-cases () -> (list (pair str (list i64)))
+  (list
+    (cons "egbpdaj6bu4bxfgehfvwxn" (list 1604 1610 1607 1605 1575 1576 1578 1603 1604 1605 1608 1588 1593 1585 1576 1610 1567))
+    (cons "ihqwcrb4cv8a8dqg056pqjye" (list 20182 20204 20026 20160 20040 19981 35828 20013 25991))
+    (cons "ihqwctvzc91f659drss3x8bo0yb" (list 20182 20497 29234 20160 40637 19981 35498 20013 25991))
+    (cons "Proprostnemluvesky-uyb24dma41a" (list 80 114 111 269 112 114 111 115 116 283 110 101 109 108 117 118 237 269 101 115 107 121))
+    (cons "4dbcagdahymbxekheh6e0a7fei0b" (list 1500 1502 1492 1492 1501 1508 1513 1493 1496 1500 1488 1502 1491 1489 1512 1497 1501 1506 1489 1512 1497 1514))
+    (cons "i1baa7eci9glrd9b2ae1bj0hfcgg6iyaf8o0a1dig0cd" (list 2351 2361 2354 2379 2327 2361 2367 2344 2381 2342 2368 2325 2381 2351 2379 2306 2344 2361 2368 2306 2348 2379 2354 2360 2325 2340 2375 2361 2376 2306))
+    (cons "n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa" (list 12394 12380 12415 12435 12394 26085 26412 35486 12434 35441 12375 12390 12367 12428 12394 12356 12398 12363))
+    (cons "989aomsvi5e83db1d2a355cv1e0vak1dwrv93d5xbh15a0dt30a5jpsd879ccm6fea98c" (list 49464 44228 51032 47784 46304 49324 46988 46308 51060 54620 44397 50612 47484 51060 54644 54620 45796 47732 50620 47560 45208 51339 51012 44620))
+    (cons "b1abfaaepdrnnbgefbadotcwatmq2g4l" (list 1087 1086 1095 1077 1084 1091 1078 1077 1086 1085 1080 1085 1077 1075 1086 1074 1086 1088 1103 1090 1087 1086 1088 1091 1089 1089 1082 1080))
+    (cons "PorqunopuedensimplementehablarenEspaol-fmd56a" (list 80 111 114 113 117 233 110 111 112 117 101 100 101 110 115 105 109 112 108 101 109 101 110 116 101 104 97 98 108 97 114 101 110 69 115 112 97 241 111 108))
+    (cons "TisaohkhngthchnitingVit-kjcr8268qyxafd2f1b9g" (list 84 7841 105 115 97 111 104 7885 107 104 244 110 103 116 104 7875 99 104 7881 110 243 105 116 105 7871 110 103 86 105 7879 116))
+    (cons "3B-ww4c5e180e575a65lsy2b" (list 51 24180 66 32068 37329 20843 20808 29983))
+    (cons "-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n" (list 23433 23460 22856 32654 24693 45 119 105 116 104 45 83 85 80 69 82 45 77 79 78 75 69 89 83))
+    (cons "Hello-Another-Way--fc4qua05auwb3674vfr0b" (list 72 101 108 108 111 45 65 110 111 116 104 101 114 45 87 97 121 45 12381 12428 12382 12428 12398 22580 25152))
+    (cons "2-u9tlzr9756bt3uc0v" (list 12402 12392 12388 23627 26681 12398 19979 50))
+    (cons "MajiKoi5-783gue6qz075azm5e" (list 77 97 106 105 12391 75 111 105 12377 12427 53 31186 21069))
+    (cons "de-jg4avhby1noc0d" (list 12497 12501 12451 12540 100 101 12523 12531 12496))
+    (cons "d9juau41awczczp" (list 12381 12398 12473 12500 12540 12489 12391))))
+;; Encoder delimiter metadata depends on basic scalars, not a constant flag.
+(def- has-basic? ((xs (list i64))) -> bool
+  (if (null xs) nil (or (< (car xs) 128) (has-basic? (cdr xs)))))
+;; One official vector: sizes, exact fit, canaries, scalars, encode/decode idempotence.
+(def- vector! ((wire str) (xs (list i64)) (f i64)) -> i64
+  (let* ((raw (scalars-text xs (strbuf-new 128)))
+         (src (bytes (cat "!!" raw))) (enc (bytes (cat "!!" wire))))
+    (pc/punycode-encode-size (src 2 (u8-vec-len src) 256 64 f (i64-vec-make 68 4242) 2 (pc/punycode-meta-new))
+      (c0 m0 n0)
+      (progn
+        (eq! "encode size" n0 (len wire))
+        (eq! "encoder size delimiter" (i64-vec-ref m0 5) (if (has-basic? xs) 1 0))
+        (pc/punycode-encode-into ((u8-vec-make (+ n0 3) 170) 3 src 2 (u8-vec-len src) 256 64 f c0 2 m0)
+          (ed c1 m1 n1)
+          (progn
+            (eq! "encode rc" (pc/punycode-meta-rc m1) 0)
+            (eq! "encoder emitted delimiter" (i64-vec-ref m1 5) (if (has-basic? xs) 1 0))
+            (str! "RFC encoding" (text ed 3 (+ 3 n1)) wire)
+            (ok! "encode prefix canary" (canary? ed 0 3))
+            (scratch-canary c1)
+            (pc/punycode-decode-utf8-size (enc 2 (u8-vec-len enc) 256 64 f c1 2 m1)
+              (c2 m2 n2)
+              (progn
+                (eq! "decode size" n2 (len raw))
+                (eq! "scalar count" (i64-vec-ref m2 1) (len xs))
+                (scalars! xs c2 2)
+                (pc/punycode-decode-utf8-into ((u8-vec-make (+ n2 3) 170) 3 enc 2 (u8-vec-len enc) 256 64 f c2 2 m2)
+                  (dd c3 m3 n3)
+                  (progn
+                    (str! "RFC decoding" (text dd 3 (+ 3 n3)) raw)
+                    (ok! "decode prefix canary" (canary? dd 0 3))
+                    (scratch-canary c3)
+                    (pc/punycode-encode-into ((u8-vec-make (+ n0 5) 170) 3 dd 3 (+ 3 n3) 256 64 f c3 2 m3)
+                      (ed2 c4 m4 n4)
+                      (+ (str! "idempotent" (text ed2 3 (+ 3 n4)) wire)
+                         (ok! "encode suffix" (canary? ed2 (+ 3 n4) (+ n0 5)))))))))))))))
+;; Run every RFC language example at the flag permitting official uppercase basics.
+(def- vectors! ((xs (list (pair str (list i64))))) -> i64
+  (if (null xs) 0 (+ (vector! (car (car xs)) (cdr (car xs)) 2) (vectors! (cdr xs)))))
+;; Refusal checks include selected source start/wp/sp and every metadata reset slot.
+(def- bad-span! ((wire str) (f i64) (ml i64) (mo i64) (rc i64) (off i64) (start i64)) -> i64
+  (let ((src (bytes (if (= start 0) wire (cat "!!" wire)))))
+    (pc/punycode-decode-utf8-into ((u8-vec-make 128 170) 3 src start (u8-vec-len src) ml mo f
+                                (i64-vec-make 68 4242) 2 (pc/punycode-meta-new))
+      (d c m n)
+      (+ (eq! "refusal size" n rc) (eq! "refusal rc" (pc/punycode-meta-rc m) rc)
+         (eq! "absolute error offset" (i64-vec-ref m 9) (+ start off))
+         (cleared m 0) (ok! "refusal untouched dst" (canary? d 0 128)) (scratch-canary c)))))
+;; Every syntax/budget refusal runs at zero and nonzero start with non-NUL padding.
+(def- bad! ((wire str) (f i64) (ml i64) (mo i64) (rc i64) (off i64)) -> i64
+  (+ (bad-span! wire f ml mo rc off 0) (bad-span! wire f ml mo rc off 2)))
+;; Encoder size and emission agree on exact budgets, errors and untouched bytes.
+(def- encode-span! ((raw str) (wire str) (f i64) (ml i64) (rc i64) (off i64) (start i64)) -> i64
+  (let ((src (bytes (cat (if (= start 0) "" "!!") raw))))
+    (pc/punycode-encode-size (src start (u8-vec-len src) ml 64 f (i64-vec-make 68 4242) 2 (pc/punycode-meta-new))
+      (sc sm sn)
+      (progn
+        (eq! "encoder planned size" sn (if (= rc 0) (len wire) rc))
+        (eq! "encoder planned rc" (pc/punycode-meta-rc sm) rc)
+        (eq! "encoder planned offset" (i64-vec-ref sm 9) (+ start off))
+        (if (< rc 0) (cleared sm 0) (eq! "encoder planned wire" (i64-vec-ref sm 7) (len wire)))
+        (pc/punycode-encode-into ((u8-vec-make 128 170) 3 src start (u8-vec-len src) ml 64 f sc 2 sm)
+          (d c m n)
+          (+ (eq! "encoder emitted size" n (if (= rc 0) (len wire) rc))
+             (eq! "encoder emitted rc" (pc/punycode-meta-rc m) rc)
+             (eq! "encoder absolute offset" (i64-vec-ref m 9) (+ start off)) (scratch-canary c)
+             (if (< rc 0)
+               (+ (cleared m 0) (ok! "encoder refusal untouched" (canary? d 0 128)))
+               (+ (str! "encoder exact wire" (text d 3 (+ 3 n)) wire)
+                  (ok! "encoder before" (canary? d 0 3)) (ok! "encoder after" (canary? d (+ 3 n) 128))))))))))
+;; Replay encoder edges at zero and nonzero absolute source offsets.
+(def- encode! ((raw str) (wire str) (f i64) (ml i64) (rc i64) (off i64)) -> i64
+  (+ (encode-span! raw wire f ml rc off 0) (encode-span! raw wire f ml rc off 2)))
+;; LDH endpoints and adjacent punctuation occupy each basic position and UTF-8 end.
+(def- ldh-cases! ((cs str) (p i64) (allowed bool)) -> i64
+  (if (>= p (len cs)) 0
+    (let ((c (byte cs p)) (ch (sub cs p (+ p 1))))
+      (progn
+        (if allowed
+          (+ (vector! (cat "xn--" ch "ab-dma") (list c 97 98 233) 1)
+             (vector! (cat "xn--a" ch "b-dma") (list 97 c 98 233) 1)
+             (vector! (cat "xn--ab" ch "-cma") (list 97 98 233 c) 1))
+          (+ (bad! (cat "xn--" ch "ab-dma") 1 256 64 -3 4)
+             (bad! (cat "xn--a" ch "b-dma") 1 256 64 -3 5)
+             (bad! (cat "xn--ab" ch "-cma") 1 256 64 -3 6)
+             (encode! (scalars-text (list c 97 98 233) (strbuf-new 8)) "" 1 256 -3 0)
+             (encode! (scalars-text (list 97 c 98 233) (strbuf-new 8)) "" 1 256 -3 1)
+             (encode! (scalars-text (list 97 98 233 c) (strbuf-new 8)) "" 1 256 -3 4)))
+        (ldh-cases! cs (+ p 1) allowed)))))
+;; Construct long labels with a linear test-only string builder, not repeated cats.
+(def- repeated-a ((n i64) (sb !strbuf)) -> str
+  (if (<= n 0) (strbuf-to-str sb) (repeated-a (- n 1) (strbuf-push-byte! sb 97))))
+;; Exact 63-byte encoder labels and output max-len boundaries reject only excess.
+(def- encoder-edges! () -> i64
+  (let ((a55 (repeated-a 55 (strbuf-new 55))) (a56 (repeated-a 56 (strbuf-new 56)))
+        (letter (scalars-text (list 233) (strbuf-new 2))))
+    (+ (ldh-cases! "09-z" 0 t) (ldh-cases! "/:.{" 0 nil)
+       (encode! (scalars-text (list 128512 128512) (strbuf-new 8)) "" 0 7 -2 7)
+       (encode! (scalars-text (list 97 98 99 100 101 102 103 104 105 29237 29579) (strbuf-new 16))
+                "abcdefghi-ew1vr1i" 0 256 0 15)
+       (encode! (cat "a_b" letter) "" 1 256 -3 1)
+       (encode! (cat a55 letter) (cat "xn--" a55 "-u3e") 1 256 0 57)
+       (encode! (cat a56 letter) "" 1 256 -2 58)
+       (encode! (cat a55 letter) (cat "xn--" a55 "-u3e") 1 63 0 57)
+       (encode! (cat a55 letter) "" 1 62 -2 57)
+       (encode! "abc" "abc-" 0 4 0 3) (encode! "abc" "" 0 3 -2 3))))
+;; At wp=dlen, empty encoding fits exactly but nonempty emission stays atomic.
+(def- zero-room! ((start i64) (dlen i64)) -> i64
+  (let ((src (bytes (cat (if (= start 0) "" "!!") "a"))))
+    (pc/punycode-encode-into ((u8-vec-make dlen 170) dlen src start start 256 64 0
+                            (i64-vec-make 68 4242) 2 (pc/punycode-meta-new))
+      (d c m n)
+      (progn
+        (eq! "empty at destination end" n 0) (eq! "empty encoder rc" (pc/punycode-meta-rc m) 0)
+        (eq! "empty wire size" (i64-vec-ref m 7) 0) (eq! "empty scalar count" (i64-vec-ref m 1) 0)
+        (eq! "empty end offset" (i64-vec-ref m 9) start) (ok! "empty dst" (canary? d 0 dlen))
+        (pc/punycode-encode-into (d dlen src start (+ start 1) 256 64 0 c 2 m)
+          (d1 c1 m1 n1)
+          (progn
+            (eq! "one-byte encode zero room" n1 -10) (eq! "encode zero room offset" (i64-vec-ref m1 9) -1)
+            (cleared m1 0) (ok! "encode zero room dst" (canary? d1 0 dlen))
+            (pc/punycode-decode-utf8-into (d1 dlen src start start 256 64 0 c1 2 m1)
+              (d2 c2 m2 n2)
+              (progn
+                (eq! "empty decode at destination end" n2 -3) (eq! "empty decode offset" (i64-vec-ref m2 9) start)
+                (cleared m2 0) (ok! "empty decode dst" (canary? d2 0 dlen))
+                (pc/punycode-decode-utf8-into (d2 dlen src start (+ start 1) 256 64 0 c2 2 m2)
+                  (d3 c3 m3 n3)
+                  (+ (eq! "one-byte decode zero room" n3 -10) (eq! "decode zero room offset" (i64-vec-ref m3 9) -1)
+                     (cleared m3 0) (ok! "decode zero room dst" (canary? d3 0 dlen)) (scratch-canary c3)))))))))))
+;; Construct exact raw bytes for malformed UTF-8 and non-ASCII wire probes.
+(def- raw-loop ((xs (list i64)) (p i64) (v !u8-vec)) -> !u8-vec
+  (if (null xs) v (raw-loop (cdr xs) (+ p 1) (u8-vec-set v p (car xs)))))
+;; Selected malformed UTF-8 input must never write destination at either start.
+(def- bad-utf8-span! ((xs (list i64)) (start i64)) -> i64
+  (let ((src (raw-loop xs start (u8-vec-make (+ start (len xs)) 255))))
+    (pc/punycode-encode-into ((u8-vec-make 128 170) 3 src start (u8-vec-len src) 256 64 0
+                            (i64-vec-make 68 4242) 2 (pc/punycode-meta-new))
+      (d c m n)
+      (+ (eq! "bad UTF8 size" n -9) (eq! "bad UTF8 offset" (i64-vec-ref m 9) start)
+         (cleared m 0) (ok! "bad UTF8 dst" (canary? d 0 128)) (scratch-canary c)))))
+;; Exercise UTF-8 refusals with and without non-NUL source padding.
+(def- bad-utf8! ((xs (list i64))) -> i64
+  (+ (bad-utf8-span! xs 0) (bad-utf8-span! xs 2)))
+;; Invalid caller bounds have no contract preconditions and are fail-closed.
+(def- bounds-case! ((k i64)) -> i64
+  (let ((src (bytes "!!bcher-kva")))
+    (pc/punycode-decode-utf8-into ((u8-vec-make 128 170) (if (= k 10) -1 (if (= k 11) 129 3))
+      src (if (= k 0) -1 (if (= k 13) -1152921504606846976 (if (= k 2) 10 2))) (if (= k 1) 12 (if (= k 2) 2 11))
+      (if (= k 3) -1 256) (if (= k 4) -1 64) (if (= k 5) 4 (if (= k 6) -1 0))
+      (i64-vec-make (if (= k 9) 65 68) 4242) (if (= k 7) -1 (if (= k 8) 69 2))
+      (i64-vec-make (if (= k 12) 9 10) 777))
+      (d c m n)
+      (+ (eq! "bad bounds" n -1) (eq! "bad bounds meta" (pc/punycode-meta-rc m) -1)
+         (ok! "bounds untouched" (canary? d 0 128))))))
+;; Replay every bad-bound class in both contract-enabled optimization modes.
+(def- bounds-cases! ((k i64)) -> i64
+  (if (> k 13) 0 (+ (bounds-case! k) (bounds-cases! (+ k 1)))))
+;; Mirror every bad-bound class through the encoder, including short metadata.
+(def- encode-bounds-case! ((k i64)) -> i64
+  (let ((src (bytes "!!abc")))
+    (pc/punycode-encode-into ((u8-vec-make 128 170) (if (= k 10) -1 (if (= k 11) 129 3))
+      src (if (= k 0) -1 (if (= k 13) -1152921504606846976 (if (= k 2) 5 2))) (if (= k 1) 6 (if (= k 2) 2 5))
+      (if (= k 3) -1 256) (if (= k 4) -1 64) (if (= k 5) 4 (if (= k 6) -1 0))
+      (i64-vec-make (if (= k 9) 65 68) 4242) (if (= k 7) -1 (if (= k 8) 69 2))
+      (i64-vec-make (if (= k 12) 9 10) 777))
+      (d c m n)
+      (+ (eq! "encoder bad bounds" n -1) (eq! "encoder bounds meta" (pc/punycode-meta-rc m) -1)
+         (ok! "encoder bounds untouched" (canary? d 0 128))))))
+;; Every encoder caller-bound refusal runs with contracts at both optimization levels.
+(def- encode-bounds-cases! ((k i64)) -> i64
+  (if (> k 13) 0 (+ (encode-bounds-case! k) (encode-bounds-cases! (+ k 1)))))
+;; Meta success -> mid-refusal -> success, with extra slots and both scratch canaries.
+(def- reuse! () -> i64
+  (let ((good (bytes "xn--bcher-kva")) (bad (bytes "bcher-!"))
+        ((c !i64-vec) (i64-vec-make 68 4242)))
+    (let (((m1 !i64-vec) (pc/punycode-validate-into good 0 13 256 64 1 c 2 (i64-vec-make 11 777))))
+      (progn
+        (eq! "meta bytes" (i64-vec-ref m1 0) 7) (eq! "meta scalars" (i64-vec-ref m1 1) 6)
+        (eq! "meta basic" (i64-vec-ref m1 2) 5) (eq! "meta nonbasic" (i64-vec-ref m1 3) 1)
+        (eq! "meta prefix" (i64-vec-ref m1 4) 1) (eq! "meta delimiter" (i64-vec-ref m1 5) 1)
+        (eq! "meta flags" (i64-vec-ref m1 6) 1) (eq! "meta reserved" (i64-vec-ref m1 7) 0)
+        (eq! "extra slot" (i64-vec-ref m1 10) 777)
+        (let (((m2 !i64-vec) (pc/punycode-validate-into bad 0 7 256 64 0 c 2 m1)))
+          (progn (cleared m2 0) (eq! "mid refusal" (pc/punycode-meta-rc m2) -4)
+            (let (((m3 !i64-vec) (pc/punycode-validate-into good 0 13 256 64 1 c 2 m2)))
+              (+ (eq! "reuse success" (pc/punycode-meta-rc m3) 0)
+                 (eq! "reuse exact offset" (i64-vec-ref m3 9) 13) (scratch-canary c)))))))))
+;; Both exact-fit emitters refuse one-byte-short room without touching any byte.
+(def- room-span! ((start i64)) -> i64
+  (let ((src (bytes (cat (if (= start 0) "" "!!") "bcher-kva")))
+        (utf (bytes (cat (if (= start 0) "" "!!") (scalars-text (list 98 252 99 104 101 114) (strbuf-new 8))))))
+    (pc/punycode-decode-utf8-into ((u8-vec-make 9 170) 3 src start (+ start 9) 256 64 0 (i64-vec-make 64 0) 0 (pc/punycode-meta-new))
+      (d c m n)
+      (progn (eq! "decode short" n -10) (eq! "room offset" (i64-vec-ref m 9) -1)
+        (cleared m 0) (ok! "decode short untouched" (canary? d 0 9))
+        (pc/punycode-encode-into ((u8-vec-make 11 170) 3 utf start (+ start 7) 256 64 0 c 0 m)
+          (ed ec em en)
+          (+ (eq! "encode short" en -10) (cleared em 0) (ok! "encode short untouched" (canary? ed 0 11))))))))
+;; Room errors cover both selected spans with non-NUL padding.
+(def- room-tests! () -> i64 (+ (room-span! 0) (room-span! 2)))
+;; Pure affine loop exercises encoder, reusable validator and decoder with no
+;; allocation at any iteration; compare ALLOC_BYTES for gc-probe 0 and 10000.
+(def- gc-loop ((src &u8-vec) (wire !u8-vec) (dst !u8-vec) (cp !i64-vec) (meta !i64-vec) (n i64)) -> i64
+  (if (<= n 0) 0
+    (pc/punycode-encode-into (wire 3 src 0 (u8-vec-len src) 256 64 1 cp 2 meta)
+      (w c m size)
+      (if (< size 0) size
+        (pc/punycode-decode-utf8-into (dst 3 w 3 (+ 3 size) 256 64 1 c 2 m)
+          (d c2 m2 size2)
+          (if (not (= size2 (u8-vec-len src))) -99 (gc-refuse src w d c2 m2 n 0)))))))
+;; Reuse every owner through extreme negative starts and both bad wp bounds.
+;; Refusals must be O(1) and allocate nothing even with contract checking enabled.
+(def- gc-refuse ((src &u8-vec) (wire !u8-vec) (dst !u8-vec) (cp !i64-vec) (meta !i64-vec)
+                (n i64) (k i64)) -> i64
+  (if (fx>= k 3) (gc-loop src wire dst cp meta (fx- n 1))
+    (let ((start (if (fx= k 0) -1152921504606846976 0))
+          (wp (cond ((fx= k 1) -1) ((fx= k 2) 129) (t 3))))
+      (pc/punycode-encode-into (wire wp src start (u8-vec-len src) 256 64 1 cp 2 meta)
+        (w c m size)
+        (if (not (fx= size -1)) -98
+          (pc/punycode-decode-utf8-into (dst wp src start (u8-vec-len src) 256 64 1 c 2 m)
+            (d c2 m2 size2)
+            (if (not (fx= size2 -1)) -97 (gc-refuse src w d c2 m2 n (fx+ k 1)))))))))
+;; Stable setup independent of n; all buffer allocations happen before the loop.
+(def gc-probe ((n i64)) -> i64
+  (let ((src (bytes (scalars-text (list 98 252 99 104 101 114 128512) (strbuf-new 16)))))
+    (gc-loop src (u8-vec-make 128 170) (u8-vec-make 128 170) (i64-vec-make 68 4242) (pc/punycode-meta-new) n)))
+;; Strict errors and RFC limit boundaries, including errors after a decoded scalar.
+(def- hostile! () -> i64
+  (progn
+    (bad! "" 0 256 64 -3 0) (bad! "-a" 0 256 64 -3 0) (bad! "abc-" 0 256 64 -3 3)
+    (bad! "bcher-!" 0 256 64 -4 6) (bad! "M-" 0 256 64 -4 0)
+    (bad! "99999999" 0 256 64 -7 8)
+    ;; Adjacent final digits isolate i+w*d versus n+floor(i/out) overflow.
+    (bad! "zy07053032517225h" 0 256 64 -5 16)
+    (bad! "zy07053032517225g" 0 256 64 -5 16)
+    ;; A maximum-scalar first delta precedes a hostile second VLI; i*w refuses first.
+    (bad! "dn32g999999999999999999999999999999" 0 256 64 -5 21)
+    (bad! "9999999999999999999999999999999999" 0 256 64 -5 16)
+    (bad! "en32g" 0 256 64 -6 4) (bad! "ib9b" 0 256 64 -6 3)
+    (bad! "a-nc4ge" 0 256 64 -6 6)
+    (bad! "z" 0 256 64 -7 1) (bad! "a9" 0 256 64 -7 2)
+    (bad! "a!" 0 256 64 -4 1) (bad! "bcher-kva" 0 8 64 -2 8)
+    (bad! "!bcher-kva" 0 1 64 -2 1) (bad! "bcher-kva" 0 256 5 -8 8)
+    (bad! "abc-a" 0 256 2 -8 2) (bad! "a" 0 256 0 -8 0)
+    (bad! "xn--" 1 256 64 -3 4) (bad! "xn--abc-" 1 256 64 -3 7)
+    (bad! "xm--a" 1 256 64 -3 1) (bad! "xn-+a" 1 256 64 -3 3)
+    (bad! "xn-" 1 256 64 -3 3)
+    (bad! "bcher-kva" 1 256 64 -3 0) (bad! "XN--bcher-kva" 1 256 64 -4 0)
+    (bad! "xn--a!-a" 1 256 64 -3 5)
+    (bad! (cat "xn--" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") 1 256 64 -2 63)
+    (bad! "a!" 0 256 64 -4 1)
+    (bad! (text (raw-loop (list 255 45 97) 0 (u8-vec-make 3 0)) 0 3) 0 256 64 -4 0)
+    (bad-utf8! (list 128)) (bad-utf8! (list 192 128)) (bad-utf8! (list 193 191))
+    (bad-utf8! (list 194)) (bad-utf8! (list 194 127))
+    (bad-utf8! (list 224 159 128)) (bad-utf8! (list 237 160 128)) (bad-utf8! (list 239 191))
+    (bad-utf8! (list 240 143 191 191)) (bad-utf8! (list 244 144 128 128))
+    (bad-utf8! (list 245 128 128 128)) (bad-utf8! (list 255))
+    (bounds-cases! 0) (encode-bounds-cases! 0) (reuse!) (room-tests!) 0))
+;; Additional real A-labels, mixed supplementary scalars and RFC ASCII-only behavior.
+(def- additional! () -> i64
+  (progn
+    (eq! "flag prefix" (pc/FLAG_REQUIRE_XN_PREFIX) 1) (eq! "flag case" (pc/FLAG_ALLOW_UPPERCASE) 2)
+    (vector! "bcher-kva" (list 98 252 99 104 101 114) 0)
+    (vector! "Mnchen-3ya" (list 77 252 110 99 104 101 110) 2)
+    (vector! "xn--bcher-kva" (list 98 252 99 104 101 114) 1)
+    (vector! "xn--nxasmq6b" (list 946 972 955 959 963) 1)
+    (vector! "e28h" (list 128512) 0)
+    (vector! "b-wede" (list 2048 98 2046) 0)
+    ;; Ordered insertion crosses the two/three-byte UTF-8 width boundary.
+    (pc/punycode-decode-utf8-into ((u8-vec-make 9 170) 3 (bytes "b-wede") 0 6 256 64 0
+                                (i64-vec-make 68 4242) 2 (pc/punycode-meta-new))
+      (d c m n)
+      (+ (eq! "insertion exact decoded size" n 6)
+         (str! "insertion exact decoded bytes" (text d 3 9)
+           (text (raw-loop (list 224 160 128 98 223 190) 0 (u8-vec-make 6 0)) 0 6))
+         (ok! "insertion prefix canary" (canary? d 0 3)) (scratch-canary c)))
+    (vector! "abc-dma90525d" (list 97 98 99 233 128512) 0)
+    (vector! "a-w10i" (list 97 65536) 0)
+    (vector! "dn32g" (list 1114111) 0)
+    (vector! "a" (list 128) 0)
+    (vector! "3tb" (list 2047) 0) (vector! "4tb" (list 2048) 0)
+    (vector! "hb9b" (list 55295) 0) (vector! "0y0c" (list 57344) 0)
+    (vector! "1n7c" (list 65535) 0)
+    (bad! "zy0c" 0 256 64 -6 3)
+    (pc/punycode-encode-into ((u8-vec-make 7 170) 3 (bytes "abc") 0 3 256 64 0
+                            (i64-vec-make 64 0) 0 (pc/punycode-meta-new))
+      (d c m n) (+ (eq! "ASCII RFC size" n 4) (str! "ASCII RFC" (text d 3 7) "abc-")))
+    (pc/punycode-encode-into ((u8-vec-make 128 170) 3 (bytes "abc") 0 3 256 64 1
+                            (i64-vec-make 64 0) 0 (pc/punycode-meta-new))
+      (d c m n) (+ (eq! "ASCII A-label refused" n -3) (ok! "ASCII refusal dst" (canary? d 0 128))))
+    (ok! "valid predicate" (pc/punycode-valid? (bytes "bcher-kva") 0 9 256 64 0 (i64-vec-make 64 0) 0))
+    (ok! "invalid predicate" (not (pc/punycode-valid? (bytes "!") 0 1 256 64 0 (i64-vec-make 64 0) 0))) 0))
+;; Boundary policies include exact budgets, uppercase prefix/digits and UTF-8 widths.
+(def- boundaries! () -> i64
+  (let (((c !i64-vec) (i64-vec-make 128 0)))
+    (progn
+      (eq! "exact max-len" (pc/punycode-validate (bytes "bcher-kva") 0 9 9 6 0 c 0) 0)
+      (eq! "span excludes hostile suffix" (pc/punycode-validate (bytes "!!bcher-kva!") 2 11 9 6 0 c 0) 0)
+      (eq! "large caller budget" (pc/punycode-validate (bytes "a") 0 1 1152921504606846975 64 0 c 0) 0)
+      (eq! "upper prefix and digits" (pc/punycode-validate (bytes "XN--BCHER-KVA") 0 13 13 6 3 c 0) 0)
+      (pc/punycode-decode-utf8-into ((u8-vec-make 7 170) 0 (bytes "BCHER-KVA") 0 9 64 64 2
+                                  (i64-vec-make 64 0) 0 (pc/punycode-meta-new))
+        (d uc um un)
+        (+ (eq! "uppercase delta exact size" un 7)
+           (str! "uppercase delta exact bytes" (text d 0 un)
+             (scalars-text (list 66 252 67 72 69 82) (strbuf-new 8)))))
+      (eq! "DNS exact 63" (pc/punycode-validate (bytes "xn--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") 0 63 63 64 1 c 0) 0)
+      (bad! "Z-a" 0 256 64 -4 0)
+      (bad! (text (raw-loop (list 128 45 97) 0 (u8-vec-make 3 0)) 0 3) 0 256 64 -4 0)
+      (pc/punycode-encode-into ((u8-vec-make 128 170) 3 (bytes "abc") 0 3 3 64 0
+                              (i64-vec-make 64 0) 0 (pc/punycode-meta-new))
+        (d ec em en) (+ (eq! "encode output budget" en -2) (cleared em 0) (ok! "budget dst" (canary? d 0 128))))
+      (pc/punycode-encode-into ((u8-vec-make 128 170) -1 (bytes "abc") 0 3 256 64 0
+                              (i64-vec-make 64 0) 0 (pc/punycode-meta-new))
+        (d ec em en) (+ (eq! "encode bad wp" en -1) (cleared em 0) (ok! "wp dst" (canary? d 0 128))))
+      (pc/punycode-encode-into ((u8-vec-make 128 170) 3 (bytes "Abc") 0 3 256 64 0
+                              (i64-vec-make 64 0) 0 (pc/punycode-meta-new))
+        (d ec em en) (+ (eq! "encode uppercase refusal" en -4) (cleared em 0) (ok! "case dst" (canary? d 0 128))))
+      (pc/punycode-encode-into ((u8-vec-make 128 170) 3 (bytes "abc") 0 3 256 2 0
+                              (i64-vec-make 64 0) 0 (pc/punycode-meta-new))
+        (d ec em en) (+ (eq! "encode scalar budget" en -8) (cleared em 0) (ok! "scalar dst" (canary? d 0 128))))
+      0)))
+;; Short reusable meta resets every available slot at all lengths, including zero.
+(def- short-meta! ((n i64)) -> i64
+  (if (>= n 10) 0
+    (let (((m !i64-vec) (pc/punycode-validate-into (bytes "a") 0 1 16 16 0 (i64-vec-make 16 0) 0 (i64-vec-make n 42))))
+      (progn (eq! "short rc" (pc/punycode-meta-rc m) -1)
+        (eq! "short sum" (i64-vec-sum m) (- 0 n)) (short-meta! (+ n 1))))))
+;; Arbitrary full-width metadata must never trap in downstream fixnum comparisons.
+(def- arbitrary-meta! () -> i64
+  (progn
+    (eq! "nine-slot arbitrary rc" (pc/punycode-meta-rc (i64-vec-make 9 0)) -1)
+    (eq! "meta positive out-of-fixnum" (pc/punycode-meta-rc (i64-vec-make 10 1152921504606846976)) -1)
+    (eq! "meta negative out-of-fixnum" (pc/punycode-meta-rc (i64-vec-make 10 -1152921504606846977)) -1)
+    (eq! "meta full i64" (pc/punycode-meta-rc (i64-vec-make 10 9223372036854775807)) -1)))
+;; Caller refusals at zero/nonzero selected starts retain every non-NUL canary.
+(def- caller-span! ((start i64)) -> i64
+  (let ((src (bytes (cat (if (= start 0) "" "!!") "a"))))
+    (pc/punycode-decode-utf8-into ((u8-vec-make 128 170) -1 src start (+ start 1) 256 64 0
+                                (i64-vec-make 68 4242) 2 (pc/punycode-meta-new))
+      (d c m n)
+      (+ (eq! "caller span rc" n -1) (eq! "caller span offset" (i64-vec-ref m 9) -1)
+         (cleared m 0) (ok! "caller span dst" (canary? d 0 128)) (scratch-canary c)))))
+;; Marker is exact across optimization levels, GC64K, AArch64 and compact Wasm.
+(def main () -> str
+  (progn (vectors! (rfc-cases)) (hostile!) (additional!) (boundaries!) (encoder-edges!)
+    (zero-room! 0 0) (zero-room! 2 0) (zero-room! 0 8) (zero-room! 2 8)
+    (short-meta! 0) (arbitrary-meta!) (caller-span! 0) (caller-span! 2) (eq! "reuse probe" (gc-probe 100) 0)
+    "PUNYCODE_CHECKED_OK ALL_TESTS_PASSED"))
