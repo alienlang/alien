@@ -1,0 +1,58 @@
+;;; tests/stdlib/data/datalog_query_time.aln -- Times datalog queries and sorted rows of a relation with few atoms
+;;;
+;;; Guards against comparing values once per row: 125,000 rows over 630 atoms repeat each atom about 400 times, so a
+;;; query must look at the value of each atom once, and sorting must order the atoms once and then the rows by number.
+;;; 400 queries (a present and an absent constant in either column, and one variable in both) must finish in under 1.2 s,
+;;; and 24 times all rows of the same relation with long texts as atoms in under 0.7 s (best of 3 runs each).
+;;; Run with `--strict-types --caps io`.
+
+(import query.datalog :as dl)
+(import query.datalog_ast :as ast)
+(import result :as r)
+
+;; Fills v[i..n) with pseudorandom atom IDs below 630.
+(def- fill-ids ((v !i32-vec) (i i64) (n i64) (s i64)) -> i32-vec
+  (if (fx>= i n) v
+    (fill-ids (i32-vec-set v i (fxmod (fxshr s 6) 630)) (fx+ i 1) n (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))))
+
+;; Appends the atoms i..629, integers or texts with a long common prefix, to p.
+(def- fill-vals ((i i64) (texts bool) (p (pvec dl/DlVal))) -> (pvec dl/DlVal)
+  (if (fx>= i 630) p
+    (fill-vals (fx+ i 1) texts
+      (pvec-push p (if texts (dl/dl-str (cat "https://svc.example/node/" (str (fxmod (fx* i 7919) 10007)))) (dl/dl-int (fx* i 3)))))))
+
+;; A database with one relation p of 125,000 rows (a, b).
+(def- rows-db ((texts bool)) -> dl/DlDb
+  (ast/make-dldb (ast/make-dlinterner (map) (map) (map) (fill-vals 0 texts (pvec-empty)) 630)
+    (vec (ast/make-dlpredmeta 0 "p" 2)) (map "p" 0)
+    (vec (ast/make-dlrel "p" 2 125000 (fill-ids (i32-vec-make 250000 0) 0 250000 12345))) 0 0 125000))
+
+;; Total number of rows that k rounds of the queries ps return.
+(def- count-rows ((db dl/DlDb) (ps (list (list dl/DlTerm))) (all (list (list dl/DlTerm))) (k i64) (acc i64)) -> i64
+  (cond
+    ((fx<= k 0) acc)
+    ((null ps) (count-rows db all all (fx- k 1) acc))
+    (t (count-rows db (cdr ps) all k
+         (match (dl/dl-query-list db "p" (car ps)) ((r/Ok rows) (fx+ acc (len rows))) ((r/Err _) -1000000000))))))
+
+;; Total number of rows that k calls of dl-rel-tuples return.
+(def- count-all ((db dl/DlDb) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (count-all db (fx- k 1) (fx+ acc (len (dl/dl-rel-tuples db "p"))))))
+
+;; Best wall time in microseconds over k runs, or -1 when a run does not return want rows. Runs the queries ps 80 times,
+;; or reads all rows 24 times if ps is empty.
+(def- best-us ((db dl/DlDb) (ps (list (list dl/DlTerm))) (want i64) (k i64) (best i64)) -> i64 !io
+  (if (fx<= k 0) best
+    (let* ((t0 (sys-time-ns)) (got (if (null ps) (count-all db 24 0) (count-rows db ps ps 80 0))) (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (if (fx= got want) (best-us db ps want (fx- k 1) (if (or (fx< best 0) (fx< us best)) us best)) -1))))
+
+;; Times both workloads against their limits.
+(def main () -> str !io
+  (let* ((db (rows-db nil)) (x (dl/dl-var "X")) (y (dl/dl-var "Y")) (c (dl/dl-c-int 300)) (none (dl/dl-c-int 301))
+         (ps (list (list c y) (list x c) (list none y) (list x none) (list x x)))
+         (q (best-us db ps (fx* 80 (count-rows db ps ps 1 0)) 3 -1)) (rows (best-us (rows-db t) nil 3000000 3 -1)))
+    (cond
+      ((or (fx< q 0) (fx< rows 0)) "FAIL: wrong number of rows")
+      ((fx>= q 1200000) (cat "FAIL: 400 queries took " (str q) " us (limit 1200000)"))
+      ((fx>= rows 700000) (cat "FAIL: reading all rows 24 times took " (str rows) " us (limit 700000)"))
+      (t (cat "DATALOG_QUERY_TIME_OK queries_us=" (str q) " rows_us=" (str rows))))))

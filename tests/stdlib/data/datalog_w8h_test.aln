@@ -968,6 +968,93 @@
         (equal (c-text (ef-src 90 90 30 (cat "p(X, Z) :- e(X, Y), f(Y, Z). q(X, Z) :- f(X, Y), e(Z, Y). p(X, Z) :- p(X, Y), q(Y, Z). "
                                           "q(X, Z) :- q(Y, X), f(Y, W), e(W, Z). c(X, Y) :- p(X, Y), q(Y, X), !e(X, Y).\n")) 1000000) "12931 30 3010b5124317edfd")))))
 
+;; A pattern of n terms chosen by s: a constant (one of the m atoms of db, or v), X, Y or _ in each place.
+(def- rand-pat ((db dl/DlDb) (m i64) (v dl/DlVal) (n i64) (s i64) (acc (list dl/DlTerm))) -> (list dl/DlTerm)
+  (if (fx<= n 0) acc
+    (let ((k (fxmod (fxshr s 9) 9)))
+      (rand-pat db m v (fx- n 1) (lcg31 s)
+        (cons (cond
+                ((fx= k 0) (dl/dl-const v))
+                ((fx< k 3) (dl/dl-const (pvec-ref (ast/dlinterner-vals (dl/dl-db-interner db)) (fxmod (fxshr s 12) m))))
+                ((fx< k 5) (dl/dl-var "X"))
+                ((fx= k 5) (dl/dl-var "Y"))
+                (t (dl/dl-var "_")))
+              acc)))))
+
+;; Keeps the rows that match pat from column c on. bound lists the variables seen so far with their columns.
+(def- keep-pat ((rows (list (vec dl/DlVal))) (pat (list dl/DlTerm)) (c i64) (bound (map str i64))) -> (list (vec dl/DlVal))
+  (if (null pat) rows
+    (match (car pat)
+      ((ast/DlConst v) (keep-pat (keep-rows rows c -1 v nil) (cdr pat) (fx+ c 1) bound))
+      ((ast/DlVar x)
+       (cond
+         ((equal x "_") (keep-pat rows (cdr pat) (fx+ c 1) bound))
+         ((map-has bound x) (keep-pat (keep-rows rows c (map-get bound x) (dl/dl-int 0) nil) (cdr pat) (fx+ c 1) bound))
+         (t (keep-pat rows (cdr pat) (fx+ c 1) (put bound x c))))))))
+
+;; Compares the sorted rows of db, which has n rows of width ar over m atoms, and q queries with a scan by value.
+(def- queries-ok? ((db dl/DlDb) (ar i64) (n i64) (m i64) (v dl/DlVal) (q i64) (s i64)) -> bool
+  (let ((want (ast/dl-sort-tuples (slow-rows db (ast/dlrel-tuples (vec-ref (dl/dl-db-rels db) 0)) ar n nil) ar)))
+    (and (equal (dl/dl-rel-tuples db "p") want) (equal (dl/dl-format-db db) (sorted-text want (strbuf-new 64)))
+         (each-query-ok? db ar m v want q s))))
+
+;; Compares q queries with a scan of want.
+(def- each-query-ok? ((db dl/DlDb) (ar i64) (m i64) (v dl/DlVal) (want (list (vec dl/DlVal))) (q i64) (s i64)) -> bool
+  (or (fx<= q 0)
+    (let ((pat (rand-pat db m v ar s nil)))
+      (and (equal (q-rows db pat) (keep-pat want pat 0 (map))) (each-query-ok? db ar m v want (fx- q 1) (lcg31 (fx+ s q)))))))
+
+;; Runs queries-ok? on random databases of each kind, width 1 to 8 and size, with few and many atoms and values that
+;; several atoms share.
+(def- rand-queries-ok? ((i i64)) -> bool
+  (or (fx>= i 200)
+    (let* ((n (vec-ref (vec 1 2 15 16 17 90 255 256 300 700) (fxmod i 10))) (ar (fx+ 1 (fxmod (fx/ i 3) 8))) (k (fxmod i 5))
+           (m (fx+ 1 (vec-ref (vec 2 9 60 175 (fx* n 3) (fx* n 17)) (fxmod (fx/ i 7) 6)))) (s (fx+ (fx* i 7919) 77)))
+      (and (queries-ok? (rand-db k ar n m s) ar n m (rand-val k (fx+ s 1)) 6 (lcg31 s)) (rand-queries-ok? (fx+ i 1))))))
+
+;; Atom i of a set in which many are texts that differ only after byte 128 and before the last 8 bytes, where no
+;; signature looks, or are 0, a wide integer or a symbol and a string of the same text.
+(def- twin-val ((i i64)) -> dl/DlVal
+  (let ((x (cat (mk-b 97 (fx+ 128 (fxand (fxshr i 5) 1))) (mk-b (fx+ 98 (fxand (fxshr i 2) 7)) 1) "/end.html")))
+    (case (fxand i 3)
+      (0 (dl/dl-str x))
+      (1 (dl/dl-sym x))
+      (2 (dl/dl-int (fxshr i 4)))
+      (t (vec-ref (vec (dl/dl-int 0) (dl/dl-int 123456789012345678901234567890) (dl/dl-int -1152921504606846977) (dl/dl-str "") (dl/dl-sym "")
+                       (dl/dl-sym "abc") (dl/dl-str "abc") (dl/dl-str "abcd"))
+           (fxand (fxshr i 2) 7))))))
+
+;; Appends the atoms i..n-1 of twin-val to p.
+(def- twin-vals ((i i64) (n i64) (p (pvec dl/DlVal))) -> (pvec dl/DlVal)
+  (if (fx>= i n) p (twin-vals (fx+ i 1) n (pvec-push p (twin-val i)))))
+
+;; A database of n random rows of width ar over m atoms p, of which it claims to have count, with map im for integers.
+(def- atoms-db ((p (pvec dl/DlVal)) (count i64) (im (map i64 i64)) (ar i64) (n i64) (m i64) (s i64)) -> dl/DlDb
+  (ast/make-dldb (ast/make-dlinterner (map) (map) im p count) (vec (ast/make-dlpredmeta 0 "p" ar)) (map "p" 0)
+    (vec (ast/make-dlrel "p" ar n (rand-ids (i32-vec-make (fx* n ar) 0) 0 (fx* n ar) m s))) 0 0 n))
+
+;; Compares queries on twin atoms i..63 of 64, as the constant, with a scan by value.
+(def- twins-ok? ((i i64)) -> bool
+  (or (fx>= i 64)
+    (let ((ar (fx+ 1 (fxand i 3))) (n (if (fx= (fxand i 1) 0) 400 40)))
+      (and (queries-ok? (atoms-db (twin-vals 0 64 (pvec-empty)) 64 (map) ar n 64 (fx+ i 5)) ar n 64 (twin-val i) 6 (fx+ i 99)) (twins-ok? (fx+ i 1))))))
+
+;; Tests that queries, sorted rows and text agree with a scan by value when atoms repeat, when their signatures collide
+;; and when the maps or the atom count of a database made by hand are wrong.
+(def- t-atom-queries ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((p (rand-vals 0 5 50 (pvec-empty))) (wrong (map 1 7 2 7 3 -1 4 99 5 50)))
+    (->> tl
+      (ck "random patterns on random databases" (rand-queries-ok? 0))
+      (ck "rows whose atom numbers need 56, 60 and 64 bits"
+        (and (queries-ok? (rand-db 0 7 700 170 5) 7 700 170 (dl/dl-int 3) 9 1) (queries-ok? (rand-db 1 10 300 60 6) 10 300 60 (dl/dl-int 3) 9 2)
+             (queries-ok? (rand-db 2 8 700 170 7) 8 700 170 (dl/dl-int 3) 9 3)))
+      (ck "atoms whose signatures collide" (twins-ok? 0))
+      (ck "queries do not trust the integer map" (queries-ok? (atoms-db p 50 wrong 2 300 50 9) 2 300 50 (dl/dl-int 3) 40 3))
+      (ck "atom count beyond the stored atoms, or negative without columns"
+        (and (queries-ok? (atoms-db p 90 (map) 2 300 50 9) 2 300 50 (dl/dl-int 3) 20 3)
+             (queries-ok? (atoms-db p 5000 (map) 3 20 50 9) 3 20 50 (dl/dl-int 3) 20 3)
+             (equal (dl/dl-format-db (atoms-db p -5 (map) 0 2 1 9)) "p().\np().\n"))))))
+
 ;; Joins failure labels for error reporting.
 (def- join-errs ((xs (list str)) (sb !strbuf)) -> str
   (if (null xs) (strbuf-to-str sb)
@@ -990,7 +1077,8 @@
                (ck "empty interner maps resolve rule constants at their original IDs" (sparse-interner-ok?))
                (t-parse-fast)
                (t-stratify-fast)
-               (t-order-and-join-index))))
+               (t-order-and-join-index)
+               (t-atom-queries))))
     (if (null (cdr tl))
       (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
       (error (cat "datalog_w8h_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))

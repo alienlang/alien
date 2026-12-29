@@ -636,7 +636,8 @@
 ;;;   datalog  datalog (6 modules) and unify pure stratified semi-naive Datalog & logic unification engine:
 ;;;         zero-caps strict compile checks of all 7 modules, 146-check exact semi-naive == naive oracle + safety/Tarjan
 ;;;         stratification + unification/SLD + review regressions (--strict-types --caps none, pinned SHA-256 across -O1/-O2/GC64K/AArch64),
-;;;         and 11 crafted hostile attacks + 60,000-mutant fuzz suite across all modes + AArch64 (0 raises, bounded RSS).
+;;;         11 crafted hostile attacks + 60,000-mutant fuzz suite across all modes + AArch64 (0 raises, bounded RSS), and
+;;;         the query and row order time guard (tests/stdlib/data/datalog_query_time.aln, -O1/-O2).
 ;;;   diag_json lib/devtools_mods/diag_json.aln zero-caps strict check plus unit and CLI `--error-format json` E2E suite
 ;;;         (tests/test_diag_json.aln, -O1/-O2).
 ;;;   proc_group lib/devtools_mods/proc_group.aln strict check plus isolated process-group reaping and portability E2E suite
@@ -9242,6 +9243,8 @@
     (rat run-pure-wasm32-compact "datalog_w8h" "tests/stdlib/data/datalog_w8h_test.aln")
     (ra run-modes "datalog_hostile 11 attacks + 60,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/data/datalog_hostile_test.aln"
       ("--strict-types" "--caps" "io,fs-ro,try") "DATALOG_HOSTILE_OK ALL_TESTS_PASSED" all)
+    (ra run-modes "datalog 400 queries of 125,000 rows in < 1.2 s, all rows 24 times in < 0.7 s" "tests/stdlib/data/datalog_query_time.aln"
+      ("--strict-types" "--caps" "io") "DATALOG_QUERY_TIME_OK" (o1 o2))
     (rat run-datalog-hostile-a64))))
 
 ;; Section rows, part 12 of 12, in `all` execution order (see section-table).
