@@ -1,0 +1,87 @@
+;;; tests/audio_rt/lower_test_mods/lt_param_bindings.aln -- parameter slot bindings and parameter spec preservation checks (Groups 12, 13).
+
+(module lower_test_mods.lt_param_bindings
+  (export t-param-bindings t-param-specs)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.bounds :as bd)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt_test_helpers :only (rep-f))
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import audio_rt_ref_helpers :only (start mono first-sample))
+  (import lower_test_mods.lt_kit :only (par pt one mono-graph set1 stable-pars))
+
+  ;; Record each distinct parameter slot range in first-use order. Repeated reads from a clamp share a range.
+  (def- param-ranges ((e ir/Expr) (env (list bd/VarInfo)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (match e
+      ((ir/XLoad ty "g_params" idx)
+       (match (bd/iexpr-range env idx)
+         ((res/Ok r)
+          (let ((span (cons (bd/range-lo r) (fx+ (bd/range-hi r) (fx- (ir/ty-lanes ty) 1)))))
+            (if (member span acc) acc (cons span acc))))
+         ((res/Err m) (error m))))
+      (_ (ir/fold-sub (x acc) e (param-ranges x env acc)))))
+
+  ;; Collect parameter reads in statement order, including every lane across a voice-bank loop.
+  (def- step-param-ranges ((ss (list ir/Stmt)) (env (list bd/VarInfo)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null ss) acc
+      (let ((next (match (car ss)
+                    ((ir/SFor v n body) (step-param-ranges body (cons (bd/make-varinfo v n nil) env) acc))
+                    (_ (ir/fold-stmt (car ss) acc e (param-ranges e env acc) body (step-param-ranges body env acc))))))
+        (step-param-ranges (cdr ss) env next))))
+
+  ;; Lower a fully wired node. Distinct in-range slots expose wrong bindings even when the defaults are identical.
+  (def- node-param-ranges ((kind gr/NodeKind)) -> (list (pair i64 i64))
+    (let* ((ci (gr/node-kind-ins kind))
+           (co (gr/node-kind-outs kind))
+           (ps (stable-pars 24 nil))
+           (ins (if (fx= ci 0) nil (list (gr/GIn 0))))
+           (outs (if (fx= co 2) (list (pt 0 0) (pt 0 1)) (list (pt 0 0))))
+           (q (must-lower (one "binding" ci co t ps nil kind ins outs)))
+           (step (car (ir/kernel-steps (sc/program-kernel q)))))
+      (reverse (step-param-ranges (ir/step-body step) nil nil))))
+
+  ;; A scalar range has the same first and last slot.
+  (def- scalar-ranges ((slots (list i64))) -> (list (pair i64 i64))
+    (if (null slots) nil (cons (cons (car slots) (car slots)) (scalar-ranges (cdr slots)))))
+
+  ;; Scalar loads in node argument order must read exactly the requested slots.
+  (def- scalar-bindings ((kind gr/NodeKind) (slots (list i64))) -> bool
+    (equal (node-param-ranges kind) (scalar-ranges slots)))
+
+  ;; Group 12: pin every parameter requested by a node, including both voice vectors and both SVF widths.
+  (def t-param-bindings () -> bool
+    (and (scalar-bindings (gr/NGain 1 4) (list 4))
+         (scalar-bindings (gr/NPan 4) (list 4))
+         (scalar-bindings (gr/NDcBlock 1 3) (list 3))
+         (scalar-bindings (gr/NSmooth 4 0.5) (list 4))
+         (scalar-bindings (gr/NSmooth 4 1.0) (list 4))
+         (scalar-bindings (gr/NDelayInt 1 8 4 3) (list 4 3))
+         (scalar-bindings (gr/NDelayFrac 1 8 4 3) (list 4 3))
+         (scalar-bindings (gr/NSvf 1 7 4 (gr/SvfLP) (list 1.0)) (list 7 4))
+         (scalar-bindings (gr/NSvf 4 7 4 (gr/SvfLP) (list 1.0 1.0 1.0 1.0)) (list 7 4))
+         (scalar-bindings (gr/NPolySine 4) (list 4))
+         (scalar-bindings (gr/NPolyBlep 0 4) (list 4))
+         (scalar-bindings (gr/NWaveshaper 1 4 0) (list 4))
+         (scalar-bindings (gr/NMeter 1 4) (list 4))
+         (scalar-bindings (gr/NAdsr 7 4 2 6 1) (list 7 4 2 6 1))
+         (scalar-bindings (gr/NComp 1 8 7 7 4 2 6 1) (list 7 4 2 6 1))
+         (scalar-bindings (gr/NLimiter 1 8 1 7 4) (list 7 4))
+         (equal (node-param-ranges (gr/NVoiceBank 8 4 12 21 20 2 23 22 1 (rep-f 8 0.0 nil)))
+                (list (cons 21 21) (cons 20 20) (cons 2 2) (cons 23 23) (cons 22 22) (cons 1 1)
+                      (cons 4 11) (cons 12 19)))))
+
+  ;; Group 13: lowering preserves both declared endpoints, defaults, and every parameter's slot.
+  (def t-param-specs () -> bool
+    (let* ((ps (list (par 0 "signed" -0.5 0.75 -0.125 1.0)
+                     (par 1 "offset" 0.25000000000000006 2.0000000000000004 0.5000000000000001 0.0)
+                     (par 2 "fixed" -2.0 -2.0 -2.0 0.0)))
+           (p (must-lower (mono-graph "specs" nil ps (gr/NGain 1 1))))
+           (st (start p 48000)))
+      (and (equal (sc/program-params p)
+             (list (sc/make-paramspec 0 "signed" "g_params" 0 -0.5 0.75 -0.125 t 1.0)
+                   (sc/make-paramspec 1 "offset" "g_params" 1 0.25000000000000006 2.0000000000000004 0.5000000000000001 t 0.0)
+                   (sc/make-paramspec 2 "fixed" "g_params" 2 -2.0 -2.0 -2.0 t 0.0)))
+           (f64= (first-sample (mono p (set1 p st 1 -8.0) (list 1.0) 1) 0) 0.25)
+           (f64= (first-sample (mono p (set1 p st 1 8.0) (list 1.0) 1) 0) 2.0)))))

@@ -1,0 +1,61 @@
+;;; tests/audio_rt/lower_test_mods/lt_kit.aln -- shared graph, parameter, and assertion helpers for lower_test.aln.
+
+(module lower_test_mods.lt_kit
+  (export par nd pt bank one mono-graph smooth-graph set1 state-bits says pars voices stable-pars header-graph)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt_test_helpers :only (any-has))
+
+  ;; A graph parameter, in declaration order.
+  (def par ((id i64) (nm str) (lo f64) (hi f64) (d f64) (sl f64)) -> gr/GParam (gr/make-gparam id nm lo hi d sl))
+
+  ;; A graph node with its input ports.
+  (def nd ((id i64) (nm str) (nk gr/NodeKind) (ins (list gr/GPort))) -> gr/GNode (gr/make-gnode id nm nk ins))
+
+  ;; Output port p of node id.
+  (def pt ((id i64) (q i64)) -> gr/GPort (gr/GNodePort id q))
+
+  ;; Bank 0, partial updates allowed, with the usual margin and no crossfade.
+  (def bank ((nm str) (n i64) (mag f64) (defs (list f64))) -> gr/GBank (gr/make-gbank 0 nm n t mag 0.001 defs 0 0))
+
+  ;; A 64-frame graph holding one node, node 0.
+  (def one ((nm str) (ci i64) (co i64) (fus bool) (ps (list gr/GParam)) (bs (list gr/GBank))
+             (nk gr/NodeKind) (ins (list gr/GPort)) (outs (list gr/GPort))) -> gr/Graph
+    (gr/make-graph nm 64 ci co (list 48000) 4 8 8 fus 65536 ps bs (list (nd 0 "nd0" nk ins)) outs))
+
+  ;; One input wired to one node and one output, with no banks.
+  (def mono-graph ((nm str) (fus bool) (ps (list gr/GParam)) (nk gr/NodeKind)) -> gr/Graph
+    (one nm 1 1 fus ps nil nk (list (gr/GIn 0)) (list (pt 0 0))))
+
+  ;; A source with no input ports.
+  (def smooth-graph ((nm str) (fus bool) (param gr/GParam) (coef f64)) -> gr/Graph
+    (one nm 0 1 fus (list param) nil (gr/NSmooth 0 coef) nil (list (pt 0 0))))
+
+  ;; State after setting one parameter.
+  (def set1 ((q sc/Program) (st sc/SchedState) (id i64) (v f64)) -> sc/SchedState (cdr (sc/sched-param-set q st id v)))
+
+  ;; Bits of one float state slot, or -1 when the region or slot is not a float.
+  (def state-bits ((v (? (vec ev/Val))) (i i64)) -> i64
+    (if-some (x v) (match (vec-ref x i) ((ev/VF y) (fe/f32-bits y)) (_ -1)) -1))
+
+  ;; True when validation rejects a graph for the named reason.
+  (def says ((g gr/Graph) (txt str)) -> bool (any-has (gr/graph-violations g) txt))
+
+  ;; n parameters named p0, p1, ... in [0, 1], each defaulting to 0.5.
+  (def pars ((n i64) (acc (list gr/GParam))) -> (list gr/GParam)
+    (if (fx<= n 0) acc (pars (fx- n 1) (cons (par (fx- n 1) (cat "p" (str (fx- n 1))) 0.0 1.0 0.5 0.0) acc))))
+
+  ;; A four-voice bank over fourteen parameters with the given time-step base and first phase.
+  (def voices ((dt i64) (ph f64)) -> gr/Graph
+    (one "vb" 0 2 nil (pars 14 nil) nil (gr/NVoiceBank 4 dt 4 8 9 10 11 12 13 (list ph 0.25 0.5 0.75)) nil (list (pt 0 0) (pt 0 1))))
+
+  ;; Every slot can serve as either an ordinary parameter or a stable feedback coefficient.
+  (def stable-pars ((n i64) (acc (list gr/GParam))) -> (list gr/GParam)
+    (if (fx= n 0) acc
+      (let ((i (fx- n 1))) (stable-pars i (cons (par i (cat "p" (str i)) 0.0 0.75 0.5 1.0) acc)))))
+
+  ;; A mono passthrough graph with no nodes and the given name, frame limit, event budget, and banks.
+  (def header-graph ((nm str) (mf i64) (e i64) (bs (list gr/GBank))) -> gr/Graph
+    (gr/make-graph nm mf 1 1 (list 48000) 4 e 4 nil 16384 nil bs nil (list (gr/GIn 0)))))

@@ -1,0 +1,128 @@
+;;; tests/audio_rt/lower_test_mods/lt_graph_limits.aln -- graph validation, limit, bank-edge, and rounded-limit checks (Groups 1, 5, 9, 14).
+
+(module lower_test_mods.lt_graph_limits
+  (export t-graph-validation t-graph-limits t-bank-edges t-rounded-limits)
+  (import result :as res)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.lower :as lw)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import compiler.check_helpers :only (bool-cases))
+  (import lower_test_mods.lt_kit :only (par nd pt bank one mono-graph smooth-graph says pars voices header-graph))
+
+  ;; True when validation finds nothing wrong with a graph.
+  (def- good ((g gr/Graph)) -> bool (null (gr/graph-violations g)))
+
+  ;; True when validation rejects a graph.
+  (def- bad ((g gr/Graph)) -> bool (not (null (gr/graph-violations g))))
+
+  ;; Group 1: validation accepts the Wave 1 graphs and a zero-node passthrough, and rejects cycles,
+  ;; shared, unused and oversized banks, duplicate names, unstable poles, and malformed nodes.
+  (def t-graph-validation () -> bool
+    (let* ((lp (list 0.1 0.2 0.1 -1.0 0.4))
+           (pg (par 0 "g" 0.0 2.0 1.0 0.0))
+           (pp (par 0 "p" 0.0 1.0 0.5 0.0))
+           (g-cyc (gr/make-graph "cyc" 64 1 1 (list 48000) 4 8 4 nil 16384 (list pg) nil
+                    (list (nd 0 "a" (gr/NGain 1 0) (list (pt 1 0))) (nd 1 "b" (gr/NGain 1 0) (list (pt 0 0))))
+                    (list (pt 1 0))))
+           (g-shbk (gr/make-graph "shbk" 64 1 1 (list 48000) 4 8 8 nil 32768 nil (list (bank "b0" 1 100.0 lp))
+                     (list (nd 0 "f0" (gr/NBiquad 1 1 0) (list (gr/GIn 0)))
+                           (nd 1 "f1" (gr/NBiquad 1 1 0) (list (pt 0 0)))) (list (pt 1 0))))
+           ;; The unused 100M-section bank must fail at once, without allocating anything.
+           (g-huge (gr/make-graph "hbk" 64 1 1 (list 48000) 4 8 8 nil 32768 nil
+                     (list (bank "huge" 100000000 100.0 nil)) nil (list (gr/GIn 0)))))
+      (and (bool-cases good
+             ((kw1/w1-gain-mix-graph t)) ((kw1/w1-biquad8-graph t)) ((kw1/w2-svf16-graph t)) ((kw1/w1-delay-graph t))
+             ((gr/make-graph "zero_nd" 64 1 1 (list 48000) 4 8 4 nil 16384 nil nil nil (list (gr/GIn 0)))))
+           (bad g-cyc) (res/err-p (lw/lower-graph g-cyc))
+           (bad g-shbk) (bad g-huge) (res/err-p (lw/lower-graph g-huge))
+           ;; Duplicate param, poles that round to or pass 1 (1 - 2^-26, 1.25 with no stab limit),
+           ;; unstable feedback, SVF width 3, delay cap 6, smoother coeffs 0, 2^-25 and subnormal,
+           ;; NaN and infinite bounds, a stab-limit violation, self-loop, bad header, NaN bank bound.
+           (bool-cases bad
+             ((mono-graph "dupp" nil (list pg (par 1 "g" 0.0 2.0 1.0 0.0)) (gr/NGain 1 0)))
+             ((mono-graph "dcb1" nil (list (par 0 "r" 0.0 (f64- 1.0 1.4901161193847656e-8) 0.5 1.0)) (gr/NDcBlock 1 0)))
+             ((mono-graph "dcb2" nil (list (par 0 "r" 0.0 1.25 0.5 0.0)) (gr/NDcBlock 1 0)))
+             ((mono-graph "dlb" nil (list (par 0 "d" 1.0 4.0 2.0 0.0) (par 1 "fb" -1.2 1.2 0.0 0.0)) (gr/NDelayFrac 1 8 0 1)))
+             ((mono-graph "sv3" nil (list (par 0 "g" 0.01 1.0 0.1 0.0) (par 1 "k" 0.1 2.0 1.0 0.0))
+                    (gr/NSvf 3 0 1 (gr/SvfLP) (list 1.0 1.0 1.0))))
+             ((mono-graph "dl6" nil (list (par 0 "d" 1.0 4.0 2.0 0.0) (par 1 "fb" -0.5 0.5 0.0 1.0)) (gr/NDelayInt 1 6 0 1)))
+             ((smooth-graph "sm0" nil pp 0.0))
+             ((smooth-graph "smp1" nil pp 2.9802322387695312e-8))
+             ((smooth-graph "smsub" nil pp 1.0e-40))
+             ((mono-graph "nanp" nil (list (par 0 "g" (f64/ 0.0 0.0) 1.0 0.5 0.0)) (gr/NGain 1 0)))
+             ((mono-graph "negsl" nil (list (par 0 "g" 0.0 2.0 1.0 -1.0)) (gr/NGain 1 0)))
+             ((mono-graph "infsl" nil (list (par 0 "g" 0.0 2.0 1.0 (f64/ 1.0 0.0))) (gr/NGain 1 0)))
+             ((mono-graph "slvio" nil (list (par 0 "r" 0.0 0.8 0.4 0.5)) (gr/NDcBlock 1 0)))
+             ((one "self" 1 1 nil (list pg) nil (gr/NGain 1 0) (list (pt 0 0)) (list (pt 0 0))))
+             ((gr/make-graph "1bad" 0 -1 0 nil 99 -5 0 nil -1 nil nil nil nil))
+             ((one "nanbk" 1 1 nil nil (list (bank "b" 1 (f64/ 0.0 0.0) lp)) (gr/NBiquad 1 1 0)
+                   (list (gr/GIn 0)) (list (pt 0 0))))))))
+
+  ;; Two gains in series, where the second node has the given name and inputs.
+  (def- chain ((nm str) (ins (list gr/GPort))) -> gr/Graph
+    (gr/make-graph "chain" 64 1 1 (list 48000) 4 8 4 nil 16384 (pars 1 nil) nil
+                   (list (nd 0 "a" (gr/NGain 1 0) (list (gr/GIn 0))) (nd 1 nm (gr/NGain 1 0) ins)) (list (pt 1 0))))
+
+  ;; A limiter with a four-frame line and lookahead la beside a dry path of the same input, both wired to outputs.
+  (def- limited ((la i64) (outs (list gr/GPort))) -> gr/Graph
+    (one "lim" 1 (len outs) nil (pars 2 nil) nil (gr/NLimiter 1 4 la 0 1) (list (gr/GIn 0)) outs))
+
+  ;; Group 5: each graph header, port, name, bank, latency, and node limit is refused by its own reason, with the nearest
+  ;; valid graph beside it.
+  (def t-graph-limits () -> bool
+    (let* ((lp (list 0.1 0.2 0.1 -1.0 0.4))
+           (eq1 (lambda ((defs (list f64)) (fl i64) (hw i64)) -> gr/Graph
+                  (one "bq" 1 1 nil nil (list (gr/make-gbank 0 "b" 1 t 100.0 0.001 defs fl hw)) (gr/NBiquad 1 1 0)
+                       (list (gr/GIn 0)) (list (pt 0 0)))))
+           (svf (lambda ((s f64)) -> gr/Graph (mono-graph "sv" nil (pars 2 nil) (gr/NSvf 4 0 1 (gr/SvfLP) (list 1.0 s 1.0 1.0)))))
+           (noise (lambda ((sd i64)) -> gr/Graph (one "ns" 0 1 nil nil nil (gr/NXorshift sd) nil (list (pt 0 0)))))
+           (outs-of (lambda ((co i64)) -> gr/Graph (one "oc" 1 co nil (pars 1 nil) nil (gr/NGain 1 0) (list (gr/GIn 0)) (list (pt 0 0))))))
+      (and (bool-cases good
+             ((header-graph "h" 4096 16 nil)) ((chain "b" (list (pt 0 0)))) ((funcall eq1 lp 4 4)) ((funcall svf 0.5))
+             ((funcall noise 5)) ((voices 0 0.0)) ((limited 3 (list (pt 0 0)))) ((funcall outs-of 1)))
+           (bool-cases says
+             ((header-graph "h" 4097 16 nil) "graph max_frames must be in 1 .. 4096")
+             ((header-graph "h" 64 17 nil) "graph ring_log2 must be in 4 .. 12")
+             ((header-graph "_adsp_i_h" 64 16 nil) "graph name must be a C identifier")
+             ((header-graph "h" 64 16 (list (bank "b" 1 100.0 lp))) "bank is unused")
+             ((chain "b" (list (gr/GIn 1))) "node 'b': invalid input port")
+             ((chain "b" (list (pt 0 1))) "node 'b': invalid input port")
+             ((chain "b" nil) "node 'b': input count mismatch")
+             ((chain "_sched" (list (pt 0 0))) "reserved, or duplicate name")
+             ((funcall outs-of 2) "graph outputs length must equal channels_out")
+             ((funcall eq1 (list 0.1 0.2 0.1 -1.8 0.5) 0 0) "unstable defaults")
+             ((funcall eq1 lp 0 4) "warm_hist must be 0 when fade_len is 0")
+             ((funcall svf 0.0) "NSvf scales must have")
+             ((funcall noise 0) "NXorshift seed must be")
+             ((voices 0 1.0) "NVoiceBank init_phases must have")
+             ((voices 12 0.0) "NVoiceBank dt_base must be")
+             ((limited 4 (list (pt 0 0))) "NLimiter la_frames must be in")
+             ((limited 3 (list (pt 0 0) (gr/GIn 0))) "graph outputs have unequal path latencies")))))
+
+  ;; Group 9: bank magnitude and margin edges: a zero magnitude bound and a coefficient
+  ;; exactly on the stability boundary are refused, while a coefficient exactly at the
+  ;; magnitude bound is kept.
+  (def t-bank-edges () -> bool
+    (let* ((lp (list 0.1 0.2 0.1 -1.0 0.4))
+           (bq (lambda ((defs (list f64)) (mb f64) (mg f64)) -> gr/Graph
+                 (one "bq" 1 1 nil nil (list (gr/make-gbank 0 "b" 1 t mb mg defs 0 0)) (gr/NBiquad 1 1 0)
+                      (list (gr/GIn 0)) (list (pt 0 0))))))
+      (and (says (funcall bq (list 0.0 0.0 0.0 0.0 0.0) 0.0 0.001) "invalid mag_bound")
+           (good (funcall bq (list 100.0 0.2 0.1 -1.0 0.4) 100.0 0.001))
+           (says (funcall bq (list 0.1 0.2 0.1 0.0 0.9999998807907104) 100.0 1.1920928955078125e-7)
+                 "unstable defaults"))))
+
+  ;; Group 14: pin the rounded endpoints for smoothing coefficients and initial voice phases.
+  (def t-rounded-limits () -> bool
+    (let* ((p (par 0 "v" 0.0 1.0 0.5 0.0))
+           (smooth (lambda ((c f64)) -> gr/Graph (smooth-graph "smooth_bound" nil p c)))
+           (pole "NSmooth coeff")
+           (phase "NVoiceBank init_phases"))
+      (and (says (funcall smooth (f32-bits->f64 855638016)) pole)
+           (good (funcall smooth (f32-bits->f64 855638017)))
+           (good (funcall smooth 1.0))
+           (says (funcall smooth (f32-bits->f64 1065353217)) pole)
+           (says (voices 0 -1.401298464324817e-45) phase)
+           (good (voices 0 0.0))
+           (good (voices 0 0.9999999403953552))
+           (says (voices 0 0.9999999701976776) phase)))))

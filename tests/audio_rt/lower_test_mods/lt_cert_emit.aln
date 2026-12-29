@@ -1,0 +1,76 @@
+;;; tests/audio_rt/lower_test_mods/lt_cert_emit.aln -- IR-level Lean certificate emission checks (Group 4).
+
+(module lower_test_mods.lt_cert_emit
+  (export t-cert-emit)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.cert :as cert)
+  (import audio_rt.cert_emit :as ce)
+  (import audio_rt_test_helpers :only (has))
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import compiler.check_helpers :only (bool-cases has-all has-none must-ok))
+  (import lower_test_mods.lt_kit :only (pt one))
+
+  ;; A 16-byte-aligned IR region.
+  (def- reg ((nm str) (e ir/Elem) (n i64) (k ir/RKind) (owner str)) -> ir/Region (ir/make-region nm e n 16 k owner))
+
+  ;; An unfused 32-frame mono kernel at 48 kHz with the usual budgets.
+  (def- kern32 ((nm str) (regs (list ir/Region)) (steps (list ir/Step))) -> ir/Kernel
+    (ir/make-kernel nm 32 1 1 (list 48000) 4 4 2 nil 65536 regs steps))
+
+  ;; True when certificate source passes its own source checks.
+  (def- clean-cert ((x str)) -> bool (null (cert/cert-source-violations x)))
+
+  ;; True when a certificate result is Ok, clean, and carries every wanted fragment and no banned one.
+  ;; must-ok never calls the checks on Err, so the old match guard survives.
+  (def- cert-check ((r (res/Result str str)) (want (list str)) (ban (list str))) -> bool
+    (must-ok r (lambda ((x str)) -> bool (and (clean-cert x) (has-none x ban) (has-all x want)))))
+
+  ;; Group 4: certificate emission covers AllInRange/wordEval/staticBound, a zero-access kernel,
+  ;; period-1 control with a block kernel, zero-step and branching kernels, and bad programs.
+  (def t-cert-emit () -> bool
+    (let* ((secs (ce/wave1-kernel-sections))
+           (c-zero (ce/cert-for-program
+                     (must-lower (one "zero_acc" 2 1 nil nil nil (gr/NMix 2 1)
+                                      (list (gr/GIn 0) (gr/GIn 1)) (list (pt 0 0))))))
+           ;; Period-1 control step beside a block step.
+           (k-per (kern32 "per_k" (list (reg "cs" (ir/EI32) 1 (ir/KState) "nc") (reg "bs" (ir/EF32) 1 (ir/KState) "nb"))
+                    (list (ir/make-step "nc" (ir/SKControl 1) 0 0
+                            (list (ir/SStore (ir/TI32) "cs" (ir/IConst 0) (ir/XInt (ir/TI32) 1))))
+                          (ir/make-step "nb" (ir/SKBlock 4) 1 0
+                            (list (ir/SStore (ir/TF32) "bs" (ir/IConst 0) (ir/XBlockIn 0 (ir/IConst 0))))))))
+           (c-per (ce/cert-for-program
+                    (sc/program-build k-per 0 nil nil nil nil (list nil (list (sc/WireIn 0))) (list (sc/WireIn 0)) nil nil nil)))
+           ;; A zero-step passthrough must emit a direct omega, not fail on simp only [staticBound].
+           (c-nostep (ce/cert-for-program
+                       (must-lower (gr/make-graph "zero_st" 32 1 1 (list 48000) 4 8 4 nil 16384
+                                     nil nil nil (list (gr/GIn 0))))))
+           ;; A branching step needs its decide +kernel equation before omega can reduce the max.
+           (k-br (kern32 "br_k" (list (reg "arr" (ir/EF32) 4 (ir/KState) "n0"))
+                   (list (ir/make-step "n0" (ir/SKFrame) 1 1
+                           (list (ir/SLet "y" (ir/TF32) (ir/XF32 0))
+                                 (ir/SIf (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0))
+                                   (list (ir/SSet "y" (ir/XLoad (ir/TF32) "arr" (ir/IConst 0))))
+                                   (list (ir/SSet "y" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XIn 0)
+                                                        (ir/XLoad (ir/TF32) "arr" (ir/IConst 1))))))
+                                 (ir/SOut 0 (ir/XVar "y")))))))
+           (c-br (ce/cert-for-program
+                   (sc/program-build k-br 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+           (bad-p (sc/program-build (ir/make-kernel "1bad" 128 0 0 (list 48000) 6 16 8 nil 1000 nil nil)
+                                    0 nil nil nil nil nil nil nil nil nil)))
+      ;; The length check stays first, so it still guards every nth below.
+      (and (fx= (len secs) 6)
+           (bool-cases clean-cert
+             ((nth 0 secs)) ((nth 1 secs)) ((nth 2 secs)) ((nth 3 secs)) ((nth 4 secs)) ((nth 5 secs)))
+           (has-all (nth 1 secs)
+             (list "AllInRange env" "wordEval env" "staticBound adsp_w1_biquad8_step_0_prog"))
+           (has (nth 3 secs) "mask_range 12")
+           (has (nth 4 secs) "staticBound adsp_w3_synth64_step_0_prog")
+           (has (nth 5 secs) "staticBound adsp_w6_comp_lim_step_0_prog")
+           (cert-check c-zero (list "zero_acc_access_in_bounds : True := trivial") nil)
+           (cert-check c-per (list "(frames + 0) / 1 + 1" "(frames + 3) / 4 + 1") nil)
+           (cert-check c-nostep (list "zero_st_work_bound") (list "simp only [staticBound"))
+           (cert-check c-br (list "have hs0 : staticBound br_k_step_0_prog =" ":= by decide +kernel") nil)
+           (res/err-p (ce/cert-for-program bad-p))))))

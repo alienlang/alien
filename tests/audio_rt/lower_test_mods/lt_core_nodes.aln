@@ -1,0 +1,197 @@
+;;; tests/audio_rt/lower_test_mods/lt_core_nodes.aln -- core node math in both profiles and asymmetric edges (Groups 2, 11).
+
+(module lower_test_mods.lt_core_nodes
+  (export t-core-nodes t-nodes-edges)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import compiler.check_helpers :only (bool-cases fields=))
+  (import dsp.sample_helpers :only (near impulse lists-near samples-near))
+  (import audio_rt_ref_helpers :only (start setp mono first-sample channel poke))
+  (import lower_test_mods.lt_kit :only (par nd pt one mono-graph smooth-graph set1 state-bits))
+
+  ;; First output channel from running n frames.
+  (def- run1 ((q sc/Program) (st sc/SchedState) (ins (list (list f64))) (n i64)) -> (list f64)
+    (channel (sc/sched-process q st ins n) 0))
+
+  ;; True when sample i sits within tol of the expected value, with near's finite checks.
+  (def- at-is ((xs (list f64)) (i i64) (v f64) (tol f64)) -> bool (near (nth i xs) v tol))
+
+  ;; Eight mono SVF frames for one mode and scale set, lowered in the named profile.
+  (def- svf-out ((nm str) (fus bool) (ps (list gr/GParam)) (n i64) (mode gr/SvfMode) (scales (list f64))
+                 (inp (list f64))) -> (list f64)
+    (let ((q (must-lower (mono-graph nm fus ps (gr/NSvf n 0 1 mode scales))))) (channel (mono q (start q 48000) inp 8) 0)))
+
+  ;; Independent f64 TPT SVF reference oracle returning `(lp bp hp)` outputs over `xs`.
+  (def- svf-f64-ref ((g f64) (k f64) (xs (list f64)) (ic1 f64) (ic2 f64) (mode i64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc)
+      (let* ((v0 (car xs))
+             (a1 (f64/ 1.0 (f64+ 1.0 (f64* g (f64+ g k)))))
+             (a2 (f64* g a1))
+             (a3 (f64* g a2))
+             (v3 (f64- v0 ic2))
+             (v1 (f64+ (f64* a1 ic1) (f64* a2 v3)))
+             (v2 (f64+ ic2 (f64+ (f64* a2 ic1) (f64* a3 v3))))
+             (n1 (f64- (f64* 2.0 v1) ic1))
+             (n2 (f64- (f64* 2.0 v2) ic2))
+             (y (cond ((fx= mode 0) v2) ((fx= mode 1) v1) (t (f64- (f64- v0 (f64* k v1)) v2)))))
+        (svf-f64-ref g k (cdr xs) n1 n2 mode (cons y acc)))))
+
+  ;; Element-wise sum of two equal-length f64 lists.
+  (def- add-lists ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+    (if (or (null a) (null b)) (reverse acc) (add-lists (cdr a) (cdr b) (cons (f64+ (car a) (car b)) acc))))
+
+  ;; Sum of independent f64 TPT SVFs over `scales`.
+  (def- svf-bank-f64-ref ((g f64) (k f64) (scales (list f64)) (xs (list f64)) (mode i64)) -> (list f64)
+    (if (null (cdr scales))
+      (svf-f64-ref (f64* g (car scales)) k xs 0.0 0.0 mode nil)
+      (add-lists (svf-f64-ref (f64* g (car scales)) k xs 0.0 0.0 mode nil)
+                 (svf-bank-f64-ref g k (cdr scales) xs mode) nil)))
+
+  ;; Compare each scalar SVF mode to its independent reference output.
+  (def- scalar-svf ((fus bool) (ps (list gr/GParam)) (xs (list f64)) (cases (list (pair str gr/SvfMode)))
+                    (mode i64)) -> bool
+    (or (null cases)
+        (let* ((row (car cases))
+               (q (must-lower (mono-graph (car row) fus ps (gr/NSvf 1 0 1 (cdr row) (list 1.0)))))
+               (ys (channel (mono q (start q 48000) xs 8) 0)))
+          (and (lists-near ys (svf-f64-ref 0.25 1.25 xs 0.0 0.0 mode nil) 1.0e-5)
+               (scalar-svf fus ps xs (cdr cases) (fx+ mode 1))))))
+
+  ;; Output of a delay after setting its delay parameter.
+  (def- delay-output ((q sc/Program) (st sc/SchedState) (d f64) (xs (list f64))) -> (list f64)
+    (channel (mono q (set1 q st 0 d) xs (len xs)) 0))
+
+  ;; Core node mathematics in one profile; the caller runs both fused and unfused.
+  (def- check-nodes-profile ((fus bool)) -> bool
+    (let* (;; Gain and mix through w1-gain-mix: 1.25 * a + 0.75 * b, pan at center and hard left.
+           (p-gm (kw1/w1-gain-mix fus))
+           (rgm (sc/sched-process p-gm (setp p-gm (start p-gm 48000) (list (cons 0 1.25) (cons 1 0.75)))
+                                  (list (list 2.0) (list -4.0) (list 4.0) (list 8.0)) 1))
+           (p-pan (must-lower (one "t_pan" 1 2 fus (list (par 0 "pan" -1.0 1.0 0.0 0.0)) nil
+                                   (gr/NPan 0) (list (gr/GIn 0)) (list (pt 0 0) (pt 0 1)))))
+           (st-pan (start p-pan 48000))
+           (r-pc (mono p-pan st-pan (list 1.0) 1))
+           (r-pl (sc/sched-process p-pan (set1 p-pan st-pan 0 -1.0) (list (list 1.0)) 1))
+           ;; DC blocker decay, smoother step, and coeff=1.0 identity down to 2^-30.
+           (p-dc (must-lower (mono-graph "t_dc" fus (list (par 0 "r" 0.0 0.99 0.95 1.0)) (gr/NDcBlock 1 0))))
+           (dc-o (channel (mono p-dc (start p-dc 48000) (list 1.0 1.0 1.0 1.0) 4) 0))
+           (pv (par 0 "v" 0.0 2.0 1.0 0.0))
+           (p-sm (must-lower (smooth-graph "t_sm" fus pv 0.5)))
+           (sm-o (run1 p-sm (start p-sm 48000) nil 4))
+           (p-sm1 (must-lower (smooth-graph "t_sm1" fus pv 1.0)))
+           (st-sm1 (sc/schedout-state (sc/sched-process p-sm1 (start p-sm1 48000) nil 1)))
+           (sm1-o (run1 p-sm1 (set1 p-sm1 st-sm1 0 9.313225746154785e-10) nil 1))
+           ;; Integer delay, d=2 and fb=0.5, plus d=-5 clamping to 1.
+           (p-di (must-lower (mono-graph "t_di" fus
+                               (list (par 0 "d" -5.0 100.0 2.0 0.0) (par 1 "fb" -0.9 0.9 0.5 1.0)) (gr/NDelayInt 1 8 0 1))))
+           (st-di (start p-di 48000))
+           (di-o (channel (mono p-di st-di (impulse 7 1.0) 7) 0))
+           (di-lo (run1 p-di (set1 p-di st-di 0 -5.0) (list (list 1.0 0.0)) 2))
+           ;; Fractional delay near and at the cap, then opposite-sign FLT_MAX pairs.
+           (p-df (must-lower (mono-graph "t_df" fus
+                               (list (par 0 "d" 0.0 10.0 7.5 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0)) (gr/NDelayFrac 1 8 0 1))))
+           (st-df (start p-df 48000))
+           (imp9 (impulse 9 1.0))
+           (extreme (list (f64- 0.0 (fe/f32-max)) (fe/f32-max) 0.0))
+           (df-75 (channel (mono p-df st-df imp9 9) 0))
+           (df-80 (delay-output p-df st-df 8.0 imp9))
+           (df-max (delay-output p-df st-df 1.0 extreme))
+           (df-mid (delay-output p-df st-df 1.5 extreme))
+           ;; Scalar SVF modes against the f64 oracle, high-scale saturation, and the 16-lane bank.
+           (sinp (list 1.0 -0.5 0.25 0.75 -0.25 0.5 0.125 -0.625))
+           (sp (list (par 0 "g" 0.01 4.0 0.25 0.0) (par 1 "k" 0.1 2.0 1.25 0.0)))
+           (p-hi (must-lower (mono-graph "sv_hi" fus (list (par 0 "g" 1.0 2.0 2.0 0.0) (par 1 "k" 1.0 1.0 1.0 0.0))
+                                   (gr/NSvf 1 0 1 (gr/SvfLP) (list 2.0e38)))))
+           (svhi-o (channel (mono p-hi (start p-hi 48000) (list 1.0) 1) 0))
+           (p-w2 (kw1/w2-svf16 fus))
+           (w2-o (channel (mono p-w2 (start p-w2 48000) sinp 8) 0))
+           (w2-ref (svf-bank-f64-ref 0.15 1.4142135
+                     (list 0.25 0.3125 0.375 0.4375 0.5 0.5625 0.625 0.6875 0.75 0.875 1.0 1.125 1.25 1.5 1.75 2.0)
+                     sinp 0)))
+      (and (bool-cases near
+             ((first-sample rgm 0) 5.5 1.0e-6) ((first-sample rgm 1) 1.0 1.0e-6)
+             ((first-sample r-pc 0) 0.70710678 1.0e-5)
+             ((first-sample r-pl 0) 1.0 1.0e-6) ((first-sample r-pl 1) 0.0 1.0e-6))
+           (f64< (nth 3 dc-o) (nth 0 dc-o))
+           (lists-near sm-o (list 0.5 0.75 0.875 0.9375) 1.0e-6)
+           (fx= (fe/f32-bits (car sm1-o)) (fe/f32-bits 9.313225746154785e-10))
+           (lists-near di-o (list 0.0 0.0 1.0 0.0 0.5 0.0 0.25) 1.0e-6)
+           ;; d=7.5 splits 0.5/0.5 over frames 7 and 8, while d=8.0 lands whole on frame 8.
+           (at-is di-lo 1 1.0 1.0e-6)
+           (samples-near df-75 (list (cons 7 0.5) (cons 8 0.5)) 1.0e-6)
+           (samples-near df-80 (list (cons 7 0.0) (cons 8 1.0)) 1.0e-6)
+           ;; FLT_MAX stays exact at d=1.0 and blends to 0 at d=1.5, with no NaN either way.
+           (fx= (fe/f32-bits (nth 2 df-max)) (fe/f32-bits (fe/f32-max)))
+           (at-is df-mid 2 0.0 1.0e-6)
+           (scalar-svf fus sp sinp (list (cons "sv_lp" (gr/SvfLP))
+                                         (cons "sv_bp" (gr/SvfBP)) (cons "sv_hp" (gr/SvfHP))) 0)
+           ;; The overflowed scale saturates to g=4.0, so the first sample is 16/21.
+           (near (car svhi-o) (f64/ 16.0 21.0) 1.0e-5)
+           (lists-near w2-o w2-ref 1.0e-4))))
+
+  ;; Subnormal DC state flushing, SIMD SVF BP/HP parity, and delay split invariance.
+  (def- check-extra-nodes () -> bool
+    (let* (;; A subnormal input must flush in both st[0] (x[n-1]) and st[1] (y[n-1]).
+           (p-dc (must-lower (mono-graph "dc_sub" t (list (par 0 "r" 0.0 0.99 0.95 1.0)) (gr/NDcBlock 1 0))))
+           (r-dc (mono p-dc (start p-dc 48000) (list (fe/f32-of-bits 1)) 1))
+           (dc-st (ev/slab-get (sc/schedstate-slab (sc/schedout-state r-dc)) "st_nd0"))
+           (sinp (list 1.0 -0.5 0.25 0.75 -0.25 0.5 0.125 -0.625))
+           (sc4 (list 0.25 0.5 1.0 1.5))
+           (sp (list (par 0 "g" 0.01 4.0 0.2 0.0) (par 1 "k" 0.1 4.0 1.25 0.0)))
+           (sbp-o (svf-out "sv4_bp" t sp 4 (gr/SvfBP) sc4 sinp))
+           (shp-o (svf-out "sv4_hp" nil sp 4 (gr/SvfHP) sc4 sinp))
+           ;; Stereo delay with feedback, split across a block boundary.
+           (p-dl (kw1/w1-delay t))
+           (st-dl (set1 p-dl (start p-dl 48000) 0 2.5))
+           (r-all (sc/sched-process p-dl st-dl (list sinp sinp) 8))
+           (r-p1 (sc/sched-process p-dl st-dl (list (list 1.0 -0.5 0.25) (list 1.0 -0.5 0.25)) 3))
+           (r-p2 (sc/sched-process p-dl (sc/schedout-state r-p1)
+                                   (list (list 0.75 -0.25 0.5 0.125 -0.625) (list 0.75 -0.25 0.5 0.125 -0.625)) 5)))
+      (and (fields= ((state-bits dc-st 0) 0) ((state-bits dc-st 1) 0))
+           (lists-near sbp-o (svf-bank-f64-ref 0.2 1.25 sc4 sinp 1) 1.0e-4)
+           (lists-near shp-o (svf-bank-f64-ref 0.2 1.25 sc4 sinp 2) 1.0e-4)
+           (equal (append (channel r-p1 0) (channel r-p2 0))
+                  (channel r-all 0)))))
+
+  ;; Group 2: all nine core nodes in both profiles, plus non-topological node-ID remapping.
+  (def t-core-nodes () -> bool
+    (let* (;; Node 0 (the downstream mix) depends on node 1, so ids do not follow topo order.
+           (p-rev (must-lower (gr/make-graph "rev_topo" 32 2 1 (list 48000) 4 8 4 t 16384
+                                (list (par 0 "g" 0.0 4.0 3.0 0.0)) nil
+                                (list (nd 0 "mix" (gr/NMix 2 1) (list (pt 1 0) (gr/GIn 1)))
+                                      (nd 1 "gn" (gr/NGain 1 0) (list (gr/GIn 0)))) (list (pt 0 0)))))
+           (r-rev (sc/sched-process p-rev (start p-rev 48000) (list (list 2.0) (list 5.0)) 1)))
+      (and (check-nodes-profile t) (check-nodes-profile nil) (check-extra-nodes)
+           (near (first-sample r-rev 0) 11.0 1.0e-6))))
+
+  ;; Asymmetric, edge, and fallback checks: a swapped fractional split, a swapped smoother weight, a
+  ;; fractional delay below 1 that clamps to a 1-sample delay, and a NaN pan that falls back to center.
+  (def- check-edges-profile ((fus bool)) -> bool
+    (let* ((p-pan (must-lower (one "t_pan2" 1 2 fus (list (par 0 "pan" -1.0 1.0 0.0 0.0)) nil
+                             (gr/NPan 0) (list (gr/GIn 0)) (list (pt 0 0) (pt 0 1)))))
+           (st-pan (poke (start p-pan 48000) "g_params" 0 (list (f64/ 0.0 0.0))))
+           (r-pan-nan (mono p-pan st-pan (list 1.0) 1))
+           (pv (par 0 "v" 0.0 2.0 1.0 0.0))
+           (p-sm25 (must-lower (smooth-graph "t_sm25" fus pv 0.25)))
+           (sm25-o (run1 p-sm25 (start p-sm25 48000) nil 4))
+           (p-df (must-lower (mono-graph "t_df2" fus
+                             (list (par 0 "d" 0.0 10.0 7.5 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0)) (gr/NDelayFrac 1 8 0 1))))
+           (st-df (start p-df 48000))
+           (imp9 (impulse 9 1.0))
+           (df-225 (delay-output p-df st-df 2.25 imp9))
+           (df-05 (delay-output p-df st-df 0.5 imp9))
+           (df-cap (delay-output p-df st-df 10.0 imp9)))
+      (and (near (first-sample r-pan-nan 0) 0.70710678 1.0e-5)
+           (near (first-sample r-pan-nan 1) 0.70710678 1.0e-5)
+           (lists-near sm25-o (list 0.25 0.4375 0.578125 0.68359375) 1.0e-6)
+           (at-is df-225 2 0.75 1.0e-6)
+           (at-is df-225 3 0.25 1.0e-6)
+           (at-is df-05 1 1.0 1.0e-6)
+           (lists-near df-cap (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0) 1.0e-6))))
+
+  ;; Group 11: asymmetric edges in both profiles.
+  (def t-nodes-edges () -> bool (and (check-edges-profile t) (check-edges-profile nil))))

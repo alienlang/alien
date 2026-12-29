@@ -1,0 +1,98 @@
+;;; tests/audio_rt/lower_test_mods/lt_order_state.aln -- topo order, cyclic delays, latency, and lowered state checks (Groups 7, 8).
+
+(module lower_test_mods.lt_order_state
+  (export t-graph-order t-lowered-state)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.lower :as lw)
+  (import audio_rt_test_helpers :only (rep-f))
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import compiler.check_helpers :only (fields=))
+  (import dsp.sample_helpers :only (lists-near))
+  (import audio_rt_ref_helpers :only (start mono channel poke))
+  (import lower_test_mods.lt_kit :only (par nd pt one mono-graph state-bits says pars voices))
+
+  ;; A stereo feedback loop: delay node 0 reads the mixer's outputs, and the mixer adds the halved delay to the input.
+  (def- loop-graph ((nm str) (dly gr/NodeKind)) -> gr/Graph
+    (gr/make-graph nm 64 2 2 (list 48000) 4 8 8 nil 65536
+                   (list (par 0 "d" 1.0 8.0 2.0 0.0) (par 1 "fb" -0.5 0.5 0.25 1.0) (par 2 "g" 0.0 1.0 0.5 0.0)) nil
+                   (list (nd 0 "dl" dly (list (pt 2 0) (pt 2 1))) (nd 1 "gn" (gr/NGain 2 2) (list (pt 0 0) (pt 0 1)))
+                         (nd 2 "mx" (gr/NMix 2 2) (list (gr/GIn 0) (gr/GIn 1) (pt 1 0) (pt 1 1))))
+                   (list (pt 2 0) (pt 2 1))))
+
+  ;; True when a stereo feedback loop is split at its delay and each channel hears only its own echoes: out = in + g * y,
+  ;; where y[n] = out[n - 2] + fb * y[n - 2].
+  (def- loop-echoes ((g gr/Graph)) -> bool
+    (let* ((q (must-lower g))
+           (o (sc/sched-process q (start q 48000) (list (list 1.0 0.0 0.0 0.0 0.0 0.0) (list 0.0 2.0 0.0 0.0 0.0 0.0)) 6)))
+      (and (equal (gr/graph-cyclic-delays g) (list 0))
+           (lists-near (channel o 0) (list 1.0 0.0 0.5 0.0 0.375 0.0) 1.0e-6)
+           (lists-near (channel o 1) (list 0.0 2.0 0.0 1.0 0.0 0.75) 1.0e-6))))
+
+  ;; Group 7: ready nodes are ordered by least id, integer and fractional delays both break stereo cycles, lookahead is
+  ;; refused inside a cycle or on one side of a mix, and it is reported as the program's latency.
+  (def t-graph-order () -> bool
+    (let* ((gain (lambda ((id i64) (p gr/GPort)) -> gr/GNode (nd id (cat "n" (str id)) (gr/NGain 1 0) (list p))))
+           (in0 (gr/GIn 0))
+           (g-ord (gr/make-graph "ord" 64 1 1 (list 48000) 4 8 4 nil 16384 (pars 1 nil) nil
+                    (list (funcall gain 0 (pt 5 0)) (funcall gain 1 in0) (funcall gain 2 in0) (funcall gain 3 in0)
+                          (funcall gain 4 in0) (funcall gain 5 in0)) (list (pt 0 0))))
+           ;; Node 0 becomes ready only once node 2 is placed, while node 3 already waits.
+           (g-late (gr/make-graph "late" 64 1 1 (list 48000) 4 8 4 nil 16384 (pars 1 nil) nil
+                     (list (funcall gain 0 (pt 2 0)) (funcall gain 1 in0) (funcall gain 2 in0) (funcall gain 3 in0))
+                     (list (pt 0 0))))
+           (lim (gr/NLimiter 1 16 4 2 3))
+           (lps (list (par 0 "d" 1.0 16.0 4.0 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0) (par 2 "ce" 0.1 1.0 0.95 0.0)
+                      (par 3 "rl" 0.0 0.99 0.9 0.0)))
+           (with-lim (lambda ((n0 gr/GNode) (i1 gr/GPort)) -> gr/Graph
+                       (gr/make-graph "wl" 64 1 1 (list 48000) 4 8 4 nil 65536 lps nil (list n0 (nd 1 "lm" lim (list i1)))
+                                      (list (pt 0 0)))))
+           (g-lat (one "lt" 1 1 nil lps nil lim (list in0) (list (pt 0 0)))))
+      (and (equal (gr/topo-order g-ord) (list 1 2 3 4 5 0)) (equal (gr/topo-order g-late) (list 1 2 0 3))
+           (loop-echoes (loop-graph "lp_int" (gr/NDelayInt 2 8 0 1)))
+           (loop-echoes (loop-graph "lp_frac" (gr/NDelayFrac 2 8 0 1)))
+           (says (funcall with-lim (nd 0 "dl" (gr/NDelayInt 1 16 0 1) (list (pt 1 0))) (pt 0 0)) "cannot feed a cyclic delay path")
+           (says (funcall with-lim (nd 0 "mx" (gr/NMix 2 1) (list in0 (pt 1 0))) in0) "node 'mx': multi-input node has unequal")
+           (fx= (gr/graph-output-latency g-lat) 4)
+           (fx= (sc/program-latency (must-lower g-lat)) 4))))
+
+  ;; Group 8: channels keep separate DC blocker state, seeds and voice phases reach the reset image, parameter stability
+  ;; limits survive lowering, a corrupt packed filter gain falls back to its default before scaling, and a bank lowers with
+  ;; and without a crossfade and its warm-up history.
+  (def t-lowered-state () -> bool
+    (let* ((rp (list (par 0 "r" 0.0 0.99 0.95 1.0)))
+           (q1 (must-lower (mono-graph "dc1" nil rp (gr/NDcBlock 1 0))))
+           (q2 (must-lower (one "dc2" 2 2 nil rp nil (gr/NDcBlock 2 0) (list (gr/GIn 0) (gr/GIn 1)) (list (pt 0 0) (pt 0 1)))))
+           (sig (list 1.0 0.5 -0.25 0.75)) (z4 (rep-f 4 0.0 nil))
+           (o2 (sc/sched-process q2 (start q2 48000) (list sig z4) 4))
+           (st-of (lambda ((g gr/Graph)) -> (? (vec ev/Val))
+                    (let ((q (must-lower g))) (ev/slab-get (sc/schedstate-slab (start q 48000)) "st_nd0"))))
+           (seed (lambda ((sd i64)) -> int
+                   (if-some (v (funcall st-of (one "ns" 0 1 nil nil nil (gr/NXorshift sd) nil (list (pt 0 0)))))
+                     (match (vec-ref v 0) ((ev/VI i) i) (_ 0)) 0)))
+           (vb (funcall st-of (voices 0 0.125)))
+           (sv (must-lower (mono-graph "svn" nil (list (par 0 "g" 0.01 4.0 0.1 0.0) (par 1 "k" 0.1 2.0 1.25 0.0))
+                                       (gr/NSvf 4 0 1 (gr/SvfLP) (list 1.0 2.0 4.0 8.0)))))
+           (s0 (start sv 48000))
+           (nan-g (poke s0 "g_params" 0 (list (f64/ 0.0 0.0))))
+           ;; The number of state regions the bank resets, plus 10 when the crossfade state is allocated; -1 when refused.
+           (bq (lambda ((fl i64) (hw i64)) -> i64
+                 (let ((g (one "bq" 1 1 nil nil (list (gr/make-gbank 0 "b" 1 t 100.0 0.001 (list 0.1 0.2 0.1 -1.0 0.4) fl hw))
+                               (gr/NBiquad 1 1 0) (list (gr/GIn 0)) (list (pt 0 0)))))
+                   (match (lw/lower-graph g)
+                     ((res/Err _) -1)
+                     ((res/Ok q) (fx+ (len (sc/bankspec-state-regions (car (sc/program-banks q))))
+                                      (if (null (ir/kernel-find-region (sc/program-kernel q) "xf_nd0")) 0 10))))))))
+      (and (equal (channel o2 0) (channel (mono q1 (start q1 48000) sig 4) 0))
+           (equal (channel o2 1) z4)
+           (f64= (sc/paramspec-stab-limit (car (sc/program-params q1))) 1.0)
+           (fields= ((funcall bq 0 0) 1) ((funcall bq 4 0) 12) ((funcall bq 4 4) 13))
+           ;; Valid seeds are nonzero in 32 bits and the xorshift step maps only 0 to 0, so the generator's state-0 fallback
+           ;; is unreachable from any reset with a valid seed and is not tested here.
+           (= (funcall seed 5) 5) (= (funcall seed 4294967295) -1)
+           (fields= ((state-bits vb 0) (fe/f32-bits 0.125)) ((state-bits vb 3) (fe/f32-bits 0.75)) ((state-bits vb 4) 0))
+           (equal (channel (mono sv nan-g sig 4) 0) (channel (mono sv s0 sig 4) 0))))))

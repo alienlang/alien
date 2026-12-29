@@ -1,0 +1,59 @@
+;;; tests/audio_rt/lower_test_mods/lt_biquad_parity.aln -- W1 biquad parity against num.dsp_filter, partial bank update, and +Inf recovery (Group 3).
+
+(module lower_test_mods.lt_biquad_parity
+  (export t-biquad-dsp-parity)
+  (import num.dsp_filter :as df)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt_test_helpers :only (rep-f))
+  (import compiler.check_helpers :only (fields= must-ok))
+  (import dsp.sample_helpers :only (near all-finite sample-list finite-p impulse))
+  (import audio_rt_ref_helpers :only (start channel f64v section-events))
+
+  ;; Build the 32-sample biquad input with the same f32-rounded four-sample cycle.
+  (def- make-sig () -> (list f64)
+    (sample-list 0 32 (lambda ((i i64)) -> f64
+      (fe/f32-round (case (fxmod i 4) (0 0.8) (1 -0.3) (2 0.5) (else -0.6))))))
+
+  ;; Extract 40 logical coefficients [b0, b1, b2, a1, a2] x 8 from a `df/Sos`.
+  (def- sos-to-bank40 ((c f64-vec) (s i64) (acc (list f64))) -> (list f64)
+    (if (fx>= s 8) acc
+      (let ((o (fx* s 6)))
+        (sos-to-bank40 c (fx+ s 1)
+          (append acc (list (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
+                            (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5))))))))
+
+  ;; Max absolute difference between `xs` and `v` (fail-closed: returns 1e9 on NaN, Inf, or length mismatch).
+  (def- max-diff-checked ((xs (list f64)) (v f64-vec) (i i64) (acc f64)) -> f64
+    (cond ((and (null xs) (fx= i (f64-vec-len v))) acc)
+          ((or (null xs) (fx>= i (f64-vec-len v))) 1.0e9)
+          (t (let ((a (car xs)) (b (f64-vec-ref v i)))
+               (if (not (and (finite-p a) (finite-p b))) 1.0e9
+                 (let ((d (fe/f-abs (f64- a b))))
+                   (max-diff-checked (cdr xs) v (fx+ i 1) (if (f64< acc d) d acc))))))))
+
+  ;; Group 3: W1 biquad parity against dsp_filter, a live partial bank group, and +Inf recovery.
+  ;; must-ok keeps the Err arms failing the group, exactly as the old matches did.
+  (def t-biquad-dsp-parity () -> bool
+    (must-ok (df/dsp-butter-sos 16 2000.0 48000.0 'lowpass)
+      (lambda ((sos df/Sos)) -> bool
+        (let* ((sig (make-sig))
+               (pw1 (kw1/w1-biquad8 t))
+               (bk-r (sc/sched-bank-set pw1 (start pw1 48000) 0 (sos-to-bank40 (df/sos-coefs sos) 0 nil)))
+               (out-r (sc/sched-process pw1 (cdr bk-r) (list sig sig) 32))
+               ;; Live partial five-coefficient update on section 0 at frame 4.
+               (st-pb (cdr (sc/sched-ring-push-n pw1 (cdr bk-r)
+                             (section-events 0 0 4 (impulse 5 0.5)))))
+               (r-pb (sc/sched-process pw1 st-pb (list sig sig) 8))
+               ;; +Inf at frame 0 against a clean control: later output must stay finite and settle.
+               (z15 (rep-f 15 0.0 nil))
+               (f-r (sc/sched-process pw1 (cdr bk-r) (list (cons (f64/ 1.0 0.0) z15) (cons (f64/ 1.0 0.0) z15)) 16))
+               (c-r (sc/sched-process pw1 (cdr bk-r) (list (cons 0.0 z15) (cons 0.0 z15)) 16)))
+          (must-ok (df/dsp-sos-filter sos (f64v sig))
+            (lambda ((refv f64-vec)) -> bool
+              (and (fields= ((car bk-r) (sc/ADSP-OK)) ((sc/schedout-status out-r) (sc/ADSP-OK)))
+                   (f64< (max-diff-checked (channel out-r 0) refv 0 0.0) 1.0e-4)
+                   (fx= (sc/schedout-status r-pb) (sc/ADSP-OK))
+                   (all-finite (cdr (channel f-r 0)))
+                   (near (nth 15 (channel f-r 0)) (nth 15 (channel c-r 0)) 1.0e-4)))))))))
