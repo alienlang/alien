@@ -2032,7 +2032,8 @@
 (def- xa-air-rt-s-binds-sym-p (bs v)
   (cond
     ((not (pairp bs)) nil)
-    ((and (pairp (car bs)) (or (eq (car (car bs)) v) (and (pairp (cdr (car bs))) (eq (nth 1 (car bs)) v)))) t)
+    ((and (pairp (car bs)) (pairp (cdr (car bs)))
+          (or (eq (car (car bs)) v) (and (fx>= (xa-list-len (car bs)) 3) (eq (nth 1 (car bs)) v)))) t)
     (t (xa-air-rt-s-binds-sym-p (cdr bs) v))))
 ;; Checks that worklist `wl` has <= `lim` nodes and no disallowed ops (mutating/shadowing `v`, loops, exits, calls,
 ;; MMIO, quoted data, per-copy stack allocations, or `v` appearing in a non-expression struct/field/slice name slot).
@@ -2075,17 +2076,13 @@
                nil)
               ((pairp hd) (xa-air-rt-s-unroll-body-ok-p (cons hd (xa-append-fast (cdr f) (cdr wl))) v (fx- lim 1)))
               (t (xa-air-rt-s-unroll-body-ok-p (xa-append-fast (cdr f) (cdr wl)) v (fx- lim 1)))))))))))
-;; Number of leading non-expression list items (operator + non-expr name/binder slots) preserved verbatim by `subst`.
+;; Leading non-expression items kept verbatim by `subst` (`set!` target, `field-*` struct/field names,
+;; and slot 1 of identifier-name forms, whose first argument names a module blob/static/extern object).
 (def- xa-air-rt-s-subst-keep-n (hd)
   (cond
-    ((or (eq hd 'field-get) (eq hd 'field-put!) (eq hd 'field-at) (eq hd 'field-at-put!)) 4)
+    ((or (eq hd 'field-get) (eq hd 'field-put!) (eq hd 'field-at) (eq hd 'field-at-put!)) 3)
     ((eq hd 'set!) 2)
-    ((or (xa-air-rt-in-list-p hd '(len slice-addr slice-null? ptr-null? ptr-addr at at-unchecked load-u8 load-u16 load-u32 load-u64 load-i64
-                                   ptr-load-u8 ptr-load-u16 ptr-load-u32 ptr-load-u64 ptr-load-i64
-                                   hw-isr-gpr hw-isr-err hw-isr-rip hw-isr-cs hw-isr-rflags hw-isr-rsp hw-isr-ss hw-isr-set-gpr!
-                                   put! put-u8! put-u16! put-u32! put-u64! put-i64!
-                                   ptr-put-u8! ptr-put-u16! ptr-put-u32! ptr-put-u64! ptr-put-i64!))
-         (not (null (xa-fs-at-info hd)))) 2)
+    ((or (eq hd 'extern-blob) (eq hd 'static-get) (eq hd 'static-set!) (eq hd 'static-addr) (eq hd 'static-atomic-load) (eq hd 'extern-addr)) 2)
     (t 1)))
 ;; Pushes `('lit . elem)` for the first `keep` items of `xs` and `('down . elem)` for the remaining expression items.
 (def- xa-air-rt-s-push-form (xs (keep i64) rest) (xa-obj-wasm-bs (reverse (xa-air-rt-s-tag-form xs keep nil)) rest))
@@ -2132,12 +2129,14 @@
              (xa-air-rt-s-subst-stk-loop next vals v k env))))
         ((eq nd v) (xa-air-rt-s-subst-stk-loop rest (cons k vals) v k env))
         ((not (pairp nd)) (xa-air-rt-s-subst-stk-loop rest (cons nd vals) v k env))
-        ((xa-air-rt-in-list-p (car nd) '(quote quasiquote sizeof alignof offsetof countof elem-sizeof))
+        ((xa-air-rt-in-list-p (car nd) '(quote quasiquote sizeof alignof offsetof countof elem-sizeof extern-blob))
          (xa-air-rt-s-subst-stk-loop rest (cons nd vals) v k env))
         ((eq (car nd) 'cond)
          (let* ((up (cons (cons 'up (xa-list-len nd)) rest))
                 (w (xa-air-rt-s-push-clauses (reverse (cdr nd)) up)))
            (xa-air-rt-s-subst-stk-loop (cons '(lit . cond) w) vals v k env)))
+        ;; Both unroll callers refuse shadowing loops, so `bs` never binds `v` here; substitute
+        ;; initializers and bodies uniformly (`let*` inits after a shadowing binding would not be).
         ((and (or (eq (car nd) 'let) (eq (car nd) 'let*)) (pairp (cdr nd)) (pairp (nth 1 nd)))
          (let* ((w-body (xa-air-rt-s-push-form (cddr nd) 0 (cons (cons 'up (xa-list-len nd)) rest)))
                 (w-bnd (xa-air-rt-s-push-binds (nth 1 nd) w-body)))

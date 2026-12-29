@@ -1,0 +1,445 @@
+#!/usr/bin/env alien-run
+;;; Permanent RED -> GREEN for P0 unroll substitution (comp-als-unroll-subst-p0-r2).
+;;; The unroller substitutes the loop IV with its iteration constant in each copy.
+;;; Before the fix, the first operand of `load-u8`, `put-u8!`, `ptr-load-u8`,
+;;; `ptr-put-u8!`, `ptr-addr`, `load-i64`, `put-i64!`, the wider `load-u16`,
+;;; `load-u32`, `load-u64`, `put-u16!`, `put-u32!`, `put-u64!`, `ptr-load-u16`,
+;;; `ptr-load-u32`, `ptr-load-u64`, `ptr-put-u16!`, `ptr-put-u32!`, `ptr-put-u64!`,
+;;; `ptr-null?`, and the pointer target of `field-get`/`field-put!` kept `i = 0`
+;;; in every copy: over bytes 1 2 3 4 a 4-turn sum gave 4 instead of 10.
+;;; `(extern-blob i)`, `(static-get s)` and `(static-set! s ...)` with a matching
+;;; loop variable failed to build ("expected an identifier"); `at`, `len`,
+;;; `load-i32`, 1/9-trip controls and the shadowed inner `let` already passed on
+;;; main and stay green as controls (atomics and SIMD have no live case here).
+
+(import sh :as sh)
+(import str :as s)
+
+(def- run-ok ((argv (list str))) -> str (!exec !io)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") " (exit " (str (at r 0)) ")\n" (at r 1) (at r 2))))))
+
+;; Sum `buf[0..n-1]` (buffer holds 1,2,3,...) through the named load op on `(ptr-add p i)`.
+(def- load-leaf (name op n)
+  `(def- ,name ((p (ptr u8))) -> i64
+     (let ((acc i64 0) (i i64 0))
+       (while (< i ,n)
+         (set! acc (+ acc (,op (ptr-add p i) 0)))
+         (set! i (+ i 1)))
+       (return acc))))
+
+;; Store `10+i` into `buf[0..n-1]` through the named store op on `(ptr-add p i)`.
+(def- store-leaf (name op n)
+  `(def- ,name ((p (ptr u8 mut))) -> i64
+     (let ((i i64 0))
+       (while (< i ,n)
+         (,op (ptr-add p i) 0 (+ i 10))
+         (set! i (+ i 1)))
+       (return 0))))
+
+;; Wide sums/stores through `load-i32`/`put-i32!` (`ptr-add` advances by elements).
+(def- wload32-leaf (name n)
+  `(def- ,name ((p (ptr i32))) -> i64
+     (let ((acc i64 0) (i i64 0))
+       (while (< i ,n)
+         (set! acc (+ acc (load-i32 (ptr-add p i) 0)))
+         (set! i (+ i 1)))
+       (return acc))))
+(def- wstore32-leaf (name n)
+  `(def- ,name ((p (ptr i32 mut))) -> i64
+     (let ((i i64 0))
+       (while (< i ,n)
+         (put-i32! (ptr-add p i) 0 (+ i 100))
+         (set! i (+ i 1)))
+       (return 0))))
+;; Wide sums/stores through `load-i64`/`put-i64!`.
+
+(def- wload64-leaf (name n)
+  `(def- ,name ((p (ptr i64))) -> i64
+     (let ((acc i64 0) (i i64 0))
+       (while (< i ,n)
+         (set! acc (+ acc (load-i64 (ptr-add p i) 0)))
+         (set! i (+ i 1)))
+       (return acc))))
+(def- wstore64-leaf (name n)
+  `(def- ,name ((p (ptr i64 mut))) -> i64
+     (let ((i i64 0))
+       (while (< i ,n)
+         (put-i64! (ptr-add p i) 0 (+ i 100))
+         (set! i (+ i 1)))
+       (return 0))))
+
+;; `ptr-addr` sum observes the substituted offset directly (`N*p + N(N-1)/2`).
+(def- addr-leaf (name n)
+  `(def- ,name ((p (ptr u8))) -> i64
+     (let ((acc i64 0) (i i64 0))
+       (while (< i ,n)
+         (set! acc (+ acc (ptr-addr (ptr-add p i))))
+         (set! i (+ i 1)))
+       (return acc))))
+
+;; `ptr-null?` never fires here; it guards the substitution walk without changing results.
+(def- null-leaf (name n)
+  `(def- ,name ((p (ptr u8))) -> i64
+     (let ((acc i64 0) (i i64 0))
+       (while (< i ,n)
+         (if (ptr-null? (ptr-add p i)) (set! acc (+ acc 1)))
+         (set! acc (+ acc (load-u8 (ptr-add p i) 0)))
+         (set! i (+ i 1)))
+       (return acc))))
+
+;; Slice `at`/`len` plus struct field forms with dynamic offsets (second position).
+(def- slice-forms ()
+  '((struct-layout Cell (value u64))
+    (struct-layout Box (xs (array u64 4)))
+    (def- at-sum () -> i64
+      (local-buf d 16)
+      (put-u8! d 0 1) (put-u8! d 1 2) (put-u8! d 2 3) (put-u8! d 3 4)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (set! acc (+ acc (at d i)))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- len-sum () -> i64
+      (local-buf d 16)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (set! acc (+ acc (+ (len d) i)))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- field-sum () -> i64
+      (local-buf d 32)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (field-put! Cell value d (* i 8) (+ i 2))
+          (set! acc (+ acc (field-get Cell value d (* i 8))))
+          (set! i (+ i 1)))
+        (return acc)))
+    (def- array-sum () -> i64
+      (local-buf d 32)
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (field-at-put! Box xs d 0 i (+ i 3))
+          (set! acc (+ acc (field-at Box xs d 0 i)))
+          (set! i (+ i 1)))
+        (return acc)))))
+
+;; Width leaves (M2): self-contained `alloca-fixed` arrays give every width an
+;; exactly-typed buffer on every target. Sums read bytes 1 2 3 4 (10 fixed
+;; 4 on main); stores write (10+i) and read back straight-line (46 fixed
+;; 13 on main).
+(def- width-forms ()
+  '((def- w16-sum () -> i64
+      (alloca-fixed q (array u16 4)
+        (ptr-put-u16! q 0 1) (ptr-put-u16! q 1 2) (ptr-put-u16! q 2 3) (ptr-put-u16! q 3 4)
+        (let ((acc i64 0) (i i64 0))
+          (while (< i 4)
+            (set! acc (+ acc (load-u16 (ptr-add q i) 0)))
+            (set! i (+ i 1)))
+          (return acc))))
+    (def- w16-store-ok () -> i64
+      (alloca-fixed q (array u16 4)
+        (let ((i i64 0))
+          (while (< i 4)
+            (put-u16! (ptr-add q i) 0 (+ i 10))
+            (set! i (+ i 1))))
+        (return (+ (+ (load-u16 q 0) (load-u16 q 1)) (+ (load-u16 q 2) (load-u16 q 3))))))
+    (def- w32-sum () -> i64
+      (alloca-fixed q (array u32 4)
+        (ptr-put-u32! q 0 1) (ptr-put-u32! q 1 2) (ptr-put-u32! q 2 3) (ptr-put-u32! q 3 4)
+        (let ((acc i64 0) (i i64 0))
+          (while (< i 4)
+            (set! acc (+ acc (load-u32 (ptr-add q i) 0)))
+            (set! i (+ i 1)))
+          (return acc))))
+    (def- w32-store-ok () -> i64
+      (alloca-fixed q (array u32 4)
+        (let ((i i64 0))
+          (while (< i 4)
+            (put-u32! (ptr-add q i) 0 (+ i 10))
+            (set! i (+ i 1))))
+        (return (+ (+ (load-u32 q 0) (load-u32 q 1)) (+ (load-u32 q 2) (load-u32 q 3))))))
+    (def- w64-sum () -> i64
+      (alloca-fixed q (array u64 4)
+        (ptr-put-u64! q 0 1) (ptr-put-u64! q 1 2) (ptr-put-u64! q 2 3) (ptr-put-u64! q 3 4)
+        (let ((acc i64 0) (i i64 0))
+          (while (< i 4)
+            (set! acc (+ acc (load-u64 (ptr-add q i) 0)))
+            (set! i (+ i 1)))
+          (return acc))))
+    (def- w64-store-ok () -> i64
+      (alloca-fixed q (array u64 4)
+        (let ((i i64 0))
+          (while (< i 4)
+            (put-u64! (ptr-add q i) 0 (+ i 10))
+            (set! i (+ i 1))))
+        (return (+ (+ (load-u64 q 0) (load-u64 q 1)) (+ (load-u64 q 2) (load-u64 q 3))))))
+    (def- pw16-sum () -> i64
+      (alloca-fixed q (array u16 4)
+        (ptr-put-u16! q 0 1) (ptr-put-u16! q 1 2) (ptr-put-u16! q 2 3) (ptr-put-u16! q 3 4)
+        (let ((acc i64 0) (i i64 0))
+          (while (< i 4)
+            (set! acc (+ acc (ptr-load-u16 (ptr-add q i) 0)))
+            (set! i (+ i 1)))
+          (return acc))))
+    (def- pw16-store-ok () -> i64
+      (alloca-fixed q (array u16 4)
+        (let ((i i64 0))
+          (while (< i 4)
+            (ptr-put-u16! (ptr-add q i) 0 (+ i 10))
+            (set! i (+ i 1))))
+        (return (+ (+ (ptr-load-u16 q 0) (ptr-load-u16 q 1)) (+ (ptr-load-u16 q 2) (ptr-load-u16 q 3))))))
+    (def- pw32-sum () -> i64
+      (alloca-fixed q (array u32 4)
+        (ptr-put-u32! q 0 1) (ptr-put-u32! q 1 2) (ptr-put-u32! q 2 3) (ptr-put-u32! q 3 4)
+        (let ((acc i64 0) (i i64 0))
+          (while (< i 4)
+            (set! acc (+ acc (ptr-load-u32 (ptr-add q i) 0)))
+            (set! i (+ i 1)))
+          (return acc))))
+    (def- pw32-store-ok () -> i64
+      (alloca-fixed q (array u32 4)
+        (let ((i i64 0))
+          (while (< i 4)
+            (ptr-put-u32! (ptr-add q i) 0 (+ i 10))
+            (set! i (+ i 1))))
+        (return (+ (+ (ptr-load-u32 q 0) (ptr-load-u32 q 1)) (+ (ptr-load-u32 q 2) (ptr-load-u32 q 3))))))
+    (def- pw64-sum () -> i64
+      (alloca-fixed q (array u64 4)
+        (ptr-put-u64! q 0 1) (ptr-put-u64! q 1 2) (ptr-put-u64! q 2 3) (ptr-put-u64! q 3 4)
+        (let ((acc i64 0) (i i64 0))
+          (while (< i 4)
+            (set! acc (+ acc (ptr-load-u64 (ptr-add q i) 0)))
+            (set! i (+ i 1)))
+          (return acc))))
+    (def- pw64-store-ok () -> i64
+      (alloca-fixed q (array u64 4)
+        (let ((i i64 0))
+          (while (< i 4)
+            (ptr-put-u64! (ptr-add q i) 0 (+ i 10))
+            (set! i (+ i 1))))
+        (return (+ (+ (ptr-load-u64 q 0) (ptr-load-u64 q 1)) (+ (ptr-load-u64 q 2) (ptr-load-u64 q 3))))))))
+
+;; Struct-pointer field leaves (M2): `(field-get/put! Cell value (ptr-add q i))`
+;; over bytes 1 2 3 4 sums to 10 fixed (4 on main); the store writes (10+i) for 46
+;; fixed (13 on main). `nullflip` counts nulls through its first-operand `if`
+;; (1 fixed, 4 on main), so `ptr-null?` itself discriminates.
+(def- ptr-forms ()
+  '((def- field-ptr-get () -> i64
+      (alloca-fixed q (array Cell 4)
+        (field-put! Cell value q 0 1)
+        (field-put! Cell value q 1 2)
+        (field-put! Cell value q 2 3)
+        (field-put! Cell value q 3 4)
+        (let ((acc i64 0) (i i64 0))
+          (while (< i 4)
+            (set! acc (+ acc (field-get Cell value (ptr-add q i))))
+            (set! i (+ i 1)))
+          (return acc))))
+    (def- field-ptr-put-ok () -> i64
+      (alloca-fixed q (array Cell 4)
+        (let ((i i64 0))
+          (while (< i 4)
+            (field-put! Cell value (ptr-add q i) (+ i 10))
+            (set! i (+ i 1))))
+        (return (+ (+ (field-get Cell value q 0) (field-get Cell value q 1))
+                   (+ (field-get Cell value q 2) (field-get Cell value q 3))))))
+    (def- nullflip ((p (ptr u8)) (z (ptr u8))) -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (if (ptr-null? (if (= i 0) z p)) (set! acc (+ acc 1)))
+          (set! i (+ i 1)))
+        (return acc)))))
+
+;; Blob/static identifier-name leaves (M1): each loop variable matches the module
+;; object name, so substitution must keep the head+name slots verbatim. Without
+;; the fix the blob/static builds fail with "expected an identifier".
+(def- blob-forms ()
+  '((extern-blob i)
+    (def- blob-sum () -> i64
+      (let ((acc i64 0) (i i64 0))
+        (while (< i 4)
+          (set! acc (+ acc (at (extern-blob i) i)))
+          (set! acc (+ acc (load-u8 (extern-blob i) i)))
+          (set! acc (+ acc (len (extern-blob i))))
+          (set! i (+ i 1)))
+        (if (slice-null? (extern-blob i)) (set! acc (+ acc 1000)))
+        (return acc)))))
+(def- static-forms ()
+  '((static-i64 s 0)
+    (def- static-name-sum () -> i64
+      (static-set! s 10)
+      (let ((acc i64 0) (s i64 0))
+        (while (< s 4)
+          (static-set! s (+ (static-get s) 1))
+          (set! acc (+ acc (static-get s)))
+          (set! s (+ s 1)))
+        (static-set! s acc)
+        (return acc)))))
+
+;; Shadowed inner `let` keeps the outer IV for the address while the inner name hides it.
+;; Per-iteration inner (i+100) plus buf (i+1): 101+103+105+107 = 416.
+(def- shadow-leaf ()
+  '(def- shadow-sum ((p (ptr u8))) -> i64
+     (let ((acc i64 0) (i i64 0))
+       (while (< i 4)
+         (let ((i i64 (+ i 100)))
+           (set! acc (+ acc i)))
+         (set! acc (+ acc (load-u8 (ptr-add p i) 0)))
+         (set! i (+ i 1)))
+       (return acc))))
+
+;; Emit leaves for every affected op at 2, 4 and 8 turns plus 1/9 controls on `load-u8`.
+(def- leaves ()
+  (list
+    (load-leaf 'ld8-2 'load-u8 2) (load-leaf 'ld8-4 'load-u8 4) (load-leaf 'ld8-8 'load-u8 8)
+    (load-leaf 'ld8-1 'load-u8 1) (load-leaf 'ld8-9 'load-u8 9)
+    (store-leaf 'st8-2 'put-u8! 2) (store-leaf 'st8-4 'put-u8! 4) (store-leaf 'st8-8 'put-u8! 8)
+    (load-leaf 'pl8-2 'ptr-load-u8 2) (load-leaf 'pl8-4 'ptr-load-u8 4) (load-leaf 'pl8-8 'ptr-load-u8 8)
+    (store-leaf 'ps8-2 'ptr-put-u8! 2) (store-leaf 'ps8-4 'ptr-put-u8! 4) (store-leaf 'ps8-8 'ptr-put-u8! 8)
+    (addr-leaf 'ad-2 2) (addr-leaf 'ad-4 4) (addr-leaf 'ad-8 8)
+    (null-leaf 'nu-4 4)
+    (wload32-leaf 'ld32-4 4) (wstore32-leaf 'st32-4 4)
+    (wload64-leaf 'ld64-4 4) (wstore64-leaf 'st64-4 4)))
+
+;; Driver checks every leaf; each failure returns a distinct case number.
+(def- driver ()
+  '(def check_all ((p (ptr u8 mut)) (p32 (ptr i32 mut)) (p64 (ptr i64 mut))) -> i64
+     (put-u8! p 0 1) (put-u8! p 1 2) (put-u8! p 2 3) (put-u8! p 3 4)
+     (put-u8! p 4 5) (put-u8! p 5 6) (put-u8! p 6 7) (put-u8! p 7 8) (put-u8! p 8 9)
+     (if (!= (call-leaf ld8-2 p) 3) (return 1))
+     (if (!= (call-leaf ld8-4 p) 10) (return 2))
+     (if (!= (call-leaf ld8-8 p) 36) (return 3))
+     (if (!= (call-leaf ld8-1 p) 1) (return 4))
+     (if (!= (call-leaf ld8-9 p) 45) (return 5))
+     (if (!= (call-leaf pl8-2 p) 3) (return 6))
+     (if (!= (call-leaf pl8-4 p) 10) (return 7))
+     (if (!= (call-leaf pl8-8 p) 36) (return 8))
+     (if (!= (call-leaf nu-4 p) 10) (return 9))
+     (if (!= (call-leaf shadow-sum p) 416) (return 10))
+     (if (!= (- (call-leaf ad-2 p) (* 2 (ptr-addr p))) 1) (return 11))
+     (if (!= (- (call-leaf ad-4 p) (* 4 (ptr-addr p))) 6) (return 12))
+     (if (!= (- (call-leaf ad-8 p) (* 8 (ptr-addr p))) 28) (return 13))
+     (call-leaf st8-2 p)
+     (if (!= (load-u8 p 0) 10) (return 14))
+     (if (!= (load-u8 p 1) 11) (return 15))
+     (put-u8! p 0 1) (put-u8! p 1 2) (put-u8! p 2 3) (put-u8! p 3 4)
+     (put-u8! p 4 5) (put-u8! p 5 6) (put-u8! p 6 7) (put-u8! p 7 8)
+     (call-leaf st8-4 p)
+     (if (!= (load-u8 p 0) 10) (return 16))
+     (if (!= (load-u8 p 3) 13) (return 17))
+     (put-u8! p 0 1) (put-u8! p 1 2) (put-u8! p 2 3) (put-u8! p 3 4)
+     (call-leaf st8-8 p)
+     (if (!= (load-u8 p 7) 17) (return 18))
+     (call-leaf ps8-4 p)
+     (if (!= (load-u8 p 2) 12) (return 19))
+     (put-u8! p 0 1) (put-u8! p 1 2) (put-u8! p 2 3) (put-u8! p 3 4)
+     (put-i32! p32 0 1) (put-i32! p32 1 2) (put-i32! p32 2 3) (put-i32! p32 3 4)
+     (if (!= (call-leaf ld32-4 p32) 10) (return 20))
+     (call-leaf st32-4 p32)
+     (if (!= (load-i32 p32 0) 100) (return 21))
+     (if (!= (load-i32 p32 3) 103) (return 22))
+     (put-i64! p64 0 1) (put-i64! p64 1 2) (put-i64! p64 2 3) (put-i64! p64 3 4)
+     (if (!= (call-leaf ld64-4 p64) 10) (return 23))
+     (call-leaf st64-4 p64)
+     (if (!= (load-i64 p64 0) 100) (return 24))
+     (if (!= (load-i64 p64 3) 103) (return 25))
+     (if (!= (call-leaf at-sum) 10) (return 26))
+     (if (!= (call-leaf len-sum) 70) (return 27))
+     (if (!= (call-leaf field-sum) 14) (return 28))
+     (if (!= (call-leaf array-sum) 18) (return 29))
+     (if (!= (call-leaf w16-sum) 10) (return 30))
+     (if (!= (call-leaf w16-store-ok) 46) (return 31))
+     (if (!= (call-leaf w32-sum) 10) (return 32))
+     (if (!= (call-leaf w32-store-ok) 46) (return 33))
+     (if (!= (call-leaf w64-sum) 10) (return 34))
+     (if (!= (call-leaf w64-store-ok) 46) (return 35))
+     (if (!= (call-leaf pw16-sum) 10) (return 36))
+     (if (!= (call-leaf pw16-store-ok) 46) (return 37))
+     (if (!= (call-leaf pw32-sum) 10) (return 38))
+     (if (!= (call-leaf pw32-store-ok) 46) (return 39))
+     (if (!= (call-leaf pw64-sum) 10) (return 40))
+     (if (!= (call-leaf pw64-store-ok) 46) (return 41))
+     (if (!= (call-leaf field-ptr-get) 10) (return 42))
+     (if (!= (call-leaf field-ptr-put-ok) 46) (return 43))
+     (put-u8! p 0 1) (put-u8! p 1 2) (put-u8! p 2 3) (put-u8! p 3 4)
+     (if (!= (call-leaf nullflip p (null-ptr)) 1) (return 44))
+     (put-u8! p 0 1) (put-u8! p 1 2) (put-u8! p 2 3) (put-u8! p 3 4)
+     (put-u8! p 4 5) (put-u8! p 5 6) (put-u8! p 6 7) (put-u8! p 7 8)
+     (call-leaf ps8-2 p)
+     (if (!= (load-u8 p 0) 10) (return 45))
+     (if (!= (load-u8 p 1) 11) (return 46))
+     (put-u8! p 0 1) (put-u8! p 1 2) (put-u8! p 2 3) (put-u8! p 3 4)
+     (put-u8! p 4 5) (put-u8! p 5 6) (put-u8! p 6 7) (put-u8! p 7 8)
+     (call-leaf ps8-8 p)
+     (if (!= (load-u8 p 0) 10) (return 47))
+     (if (!= (load-u8 p 7) 17) (return 48))
+     (if (!= (call-leaf blob-sum) 548) (return 49))
+     (if (!= (call-leaf static-name-sum) 50) (return 50))
+     (if (!= (static-get s) 50) (return 51))
+     (return 0)))
+
+(def- run-aarch64 ((obj str) (exe str) (d str) (host str)) -> bool (!fs-ro !exec !io)
+  (let* ((native (equal host "aarch64"))
+         (as (sh/which (if native "as" "aarch64-linux-gnu-as")))
+         (ld (sh/which (if native "ld" "aarch64-linux-gnu-ld")))
+         (qemu (if native nil (sh/find-qemu-aarch64)))
+         (shim (cat obj ".shim.o")))
+    (if (and as ld (or native qemu))
+      (progn
+        (run-ok (list as (cat d "/start-a64.s") "-o" shim))
+        (run-ok (list ld "-o" exe shim obj))
+        (run-ok (if qemu (list qemu exe) (list exe))) t)
+      (progn (print "[SKIP] AArch64 execution: assembler, linker or runner not found") nil))))
+
+(def- run-target ((target str) (obj str) (d str) (host str)) -> bool (!fs-ro !exec !io)
+  (let ((exe (cat obj ".exe")))
+    (cond
+      ((equal target "wasm32-none")
+       (let ((ld (sh/which "wasm-ld")) (node (sh/which "node")))
+         (if (and ld node)
+           (progn
+             (run-ok (list ld "--no-entry" "--export=check_all" "--export-memory" "-o" exe obj))
+             (run-ok (list node (cat d "/run.cjs") exe)) t)
+           (progn (print "[SKIP] Wasm32 execution: wasm-ld or Node not found") nil))))
+      ((equal target "aarch64-linux") (run-aarch64 obj exe d host))
+      (else
+       (let ((cc (sh/which "cc")))
+         (if (and (equal host "x86_64") cc)
+           (progn (run-ok (list cc (cat d "/run.c") obj "-o" exe)) (run-ok (list exe)) t)
+           (progn (print "[SKIP] x86-64 execution: x86-64 host or cc not found") nil)))))))
+
+(def- matrix-target ((alien str) (src str) (d str) (host str) (target str) (opts (list str)) (ran i64)) -> i64 (!fs-ro !exec !io)
+  (if (null opts) ran
+    (let* ((opt (car opts)) (obj (cat d "/" target opt ".o")))
+      (run-ok (list alien "--target" target opt "--allow-extern-c" "--allow-static-mut" "--embed-blob" (cat "i=" d "/i.bin") "--verify-ir" "--file" src "--out-obj" obj))
+      (let ((live (run-target target obj d host)))
+        (print (cat "[PASS] " target " " opt (if live ": subst 2/4/8 + controls" ": verified object only")))
+        (matrix-target alien src d host target (cdr opts) (if live (fx+ ran 1) ran))))))
+
+(def- source-lines (forms acc) -> (list str)
+  (if (null forms) (reverse acc) (source-lines (cdr forms) (cons (format-sexp (car forms)) acc))))
+
+(def- suite ((d str)) -> i64 (!fs !exec !io)
+  (let* ((src (cat d "/subst.als"))
+         (forms (append (leaves) (slice-forms) (width-forms) (ptr-forms) (blob-forms) (static-forms) (list (shadow-leaf)) (list (driver))))
+         (alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
+    (write-file (cat d "/i.bin") "ABCD")
+    (write-file src (cat (string-join (source-lines forms nil) "\n") "\n"))
+    (write-file (cat d "/run.c")
+      "#include <stdint.h>\n#include <stdio.h>\nextern int64_t check_all(uint8_t *, int32_t *, int64_t *);\nint main(void) { uint64_t buf[8] = {0}; int64_t rc = check_all((uint8_t *)buf, (int32_t *)buf, (int64_t *)buf); if (rc) fprintf(stderr, \"subst case %lld buf=%d %d %d %d\\n\", (long long)rc, ((uint8_t *)buf)[0], ((uint8_t *)buf)[1], ((uint8_t *)buf)[2], ((uint8_t *)buf)[3]); return rc != 0; }\n")
+    (write-file (cat d "/start-a64.s")
+      ".text\n.globl _start\n_start:\n sub sp, sp, #64\n mov x0, sp\n mov x1, sp\n mov x2, sp\n bl check_all\n mov x8, #93\n svc #0\n.section .note.GNU-stack,\"\",%progbits\n")
+    (write-file (cat d "/run.cjs")
+      "const bytes = require('node:fs').readFileSync(process.argv[2]);\nconst wasm = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;\nconst rc = wasm.check_all(64, 64, 64);\nif (rc !== 0n) throw Error(`subst case ${rc}`);\n")
+    (let* ((host (s/rstrip-nl (run-ok '("uname" "-m"))))
+           (opts '("-O1" "-O2" "-Os"))
+           (ran (+ (matrix-target alien src d host "x86-64-linux" opts 0)
+                   (matrix-target alien src d host "aarch64-linux" opts 0)
+                   (matrix-target alien src d host "wasm32-none" opts 0))))
+      (print (if (fx= ran 9) "[PASSED] Alien-S unroll subst" "[PASSED-WITH-SKIPS] Alien-S unroll subst"))
+      0)))
+
+(def xa-cli-main () -> i64 (!fs !exec !io !try)
+  (sh/with-temp-dir "als-unroll-subst" suite))
