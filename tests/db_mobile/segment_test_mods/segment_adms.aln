@@ -1,0 +1,119 @@
+;;; Segment ADMS envelope round-trip and rejection checks.
+
+(module segment_test_mods.segment_adms
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import segment_test_mods.segment_shared :only (all-of err= flip fp32 genesis-entry log-at ok-str ok-with ok= reseal set-byte std-manifest))
+  (export g-adms g-adms-v2-trailer g-adms-v2-block g-adms-v2-footer-words g-adms-v2-every-block g-adms-unowned-version g-adms-v2-exact-length g-admn-unowned-entry)
+
+  ;; Check every single-byte flip of an ADMS segment fails adms-decode.
+  (def- all-flips-fail ((raw str) (i i64)) -> bool
+    (or (fx>= i (len raw)) (and (not (err= (sg/adms-decode (flip raw i)) 0)) (all-flips-fail raw (fx+ i 1)))))
+
+  ;; Group 5: ADMS v1 segment envelope round trips, header-only decode, flip matrix, and resealed rejections.
+  (def g-adms () -> bool
+    (let* ((u60m 1152921504606846975) (u32m 4294967295)
+           (h-gen (sg/make-segheader (sg/SEG-KIND-GENESIS) (fp32) 1 0 0 0 11 0))
+           (h-row (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 2 0 0 50 0 3))
+           (h-srch (sg/make-segheader (sg/SEG-KIND-SEARCH) (fp32) u32m u32m u32m u60m 5 u60m))
+           (b-gen (ok-str (sg/adms-encode h-gen "hello-world"))) (b-row (ok-str (sg/adms-encode h-row "")))
+           (b-srch (ok-str (sg/adms-encode h-srch "terms"))))
+      (and (fx= (len b-gen) 95) (fx= (len b-row) 84) (fx= (len b-srch) 89)
+           (ok-with (sg/adms-decode b-gen)
+             (lambda (s) (and (equal (sg/segment-header s) h-gen) (equal (sg/segment-payload s) "hello-world"))))
+           (ok-with (sg/adms-decode b-row)
+             (lambda (s) (and (equal (sg/segment-header s) h-row) (equal (sg/segment-payload s) ""))))
+           (ok-with (sg/adms-decode b-srch)
+             (lambda (s) (and (equal (sg/segment-header s) h-srch) (equal (sg/segment-payload s) "terms"))))
+           (ok= (sg/adms-header-decode (sub b-srch 0 80)) h-srch) (err= (sg/adms-header-decode (sub b-srch 0 79)) 1)
+           (all-flips-fail b-gen 0)
+           (all-of (list (vec 0 2) (vec 4 3) (vec 9 8) (vec 10 8) (vec 11 8))
+             (lambda (row) (err= (sg/adms-decode (reseal (flip b-gen (at row 0)))) (at row 1))))
+           (all-of (list (cons b-row (cons 8 0)) (cons b-row (cons 8 7)) (cons b-row (cons 44 0))
+                         (cons b-gen (cons 71 16)) (cons b-gen (cons 63 16)))
+             (lambda (row) (err= (sg/adms-decode (reseal (set-byte (car row) (car (cdr row)) (cdr (cdr row))))) 5)))
+           (all-of
+             (list (vec 1 0 0 0 1 5) (vec 2 0 0 0 0 5) (vec 4 0 1 0 1 5) (vec 2 1 1 0 1 5) (vec 2 0 0 67108865 1 17))
+             (lambda (row)
+               (err= (sg/adms-encode
+                       (sg/make-segheader (at row 0) (fp32) 1 (at row 1) (at row 2) 0 (at row 3) (at row 4)) "")
+                     (at row 5)))) (err= (sg/adms-encode h-gen "short") 1) (err= (sg/adms-decode (cat b-gen "x")) 1)
+           (err= (sg/adms-decode (sub b-gen 0 83)) 1))))
+
+  ;; Group 8: ADMS v2 decode must reject a meta trailer flip while payload and block CRCs stay intact.
+  (def g-adms-v2-trailer () -> bool
+    (let* ((pay "v2payload") (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 10 (len pay) 1))
+           (raw (ok-str (sg/adms-encode-v2 hdr pay))) (n (len raw)) (bad (flip raw (fx- n 1)))
+           (ebad (ext-bytes-from-str bad)) (eb (ext-bytes-from-str raw)))
+      (and (fx= n (sg/adms-v2-file-len (len pay)))
+           (ok-with (sg/adms-decode raw) (lambda (s) (equal (sg/segment-payload s) pay)))
+           (err= (sg/adms-decode bad) 4) (err= (sg/adms-v2-verify-footer-ext ebad hdr) 4)
+           (err= (sg/adms-v2-verify-footer-ext eb hdr) 0))))
+
+  ;; Group 9: ADMS v2 decode must reject a payload flip that only the per-block CRC can catch.
+  (def g-adms-v2-block () -> bool
+    (let* ((pay "v2payload") (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 10 (len pay) 1))
+           (raw (ok-str (sg/adms-encode-v2 hdr pay))) (bad (flip raw (sg/ADMS-HEADER-BYTES))))
+      (and (ok-with (sg/adms-decode raw) (lambda (s) (equal (sg/segment-payload s) pay)))
+           (err= (sg/adms-decode bad) 4))))
+
+  ;; An ADMS v2 row segment around pay.
+  (def- rows-v2 ((pay str)) -> str
+    (let ((hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32) 1 0 0 10 (len pay) 1)))
+      (ok-str (sg/adms-encode-v2 hdr pay))))
+
+  ;; Recompute the checksum over the header and the footer, at foff, of an ADMS v2 segment.
+  (def- reseal-v2 ((raw str) (foff i64)) -> str
+    (let ((end (fx- (len raw) 4)))
+      (cat (sub raw 0 end) (bytes-u32 (crc32c-str (crc32c-str 0 raw 0 80) raw foff (fx- end foff))))))
+
+  ;; Group 14: a wrong magic, block size, block count or reserved word in a v2 footer fails despite a
+  ;; good checksum, whichever byte of the word is wrong.
+  (def g-adms-v2-footer-words () -> bool
+    (let* ((pay "v2payload") (raw (rows-v2 pay)) (foff (fx+ 80 (len pay))))
+      (and (equal (reseal-v2 raw foff) raw) (err= (sg/adms-decode raw) 0)
+           (all-of (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
+             (lambda (row) (err= (sg/adms-decode (reseal-v2 (flip raw (fx+ foff row)) foff)) 5))))))
+
+  ;; Group 15: an eager v2 decode checks every payload block, not only the first.
+  (def g-adms-v2-every-block () -> bool
+    (let* ((n 131073) (pay (bytes-from-tvec (u8-vec-make n 65) 0 n)) (raw (rows-v2 pay)))
+      (and (ok-with (sg/adms-decode raw) (lambda (s) (equal (sg/segment-payload s) pay)))
+           (all-of (list 0 65536 131072)
+             (lambda (row) (err= (sg/adms-decode (flip raw (fx+ 80 row))) 4))))))
+
+  ;; Group 16: a segment without an owner carries no definition version, on encode and on decode.
+  (def g-adms-unowned-version () -> bool
+    (let* ((enc (lambda ((kind i64) (owner i64) (dv i64)) -> (res/Result str sg/SegErr)
+                  (sg/adms-encode (sg/make-segheader kind (fp32) 1 owner dv 0 0 1) "")))
+           (raw (ok-str (enc 2 0 0))))
+      (and (err= (sg/adms-decode raw) 0) (err= (enc 4 7 1) 0) (err= (enc 2 0 1) 5)
+           (err= (sg/adms-decode (reseal (set-byte raw 52 1))) 5))))
+
+  ;; Group 17: a v2 segment has an exact length. Bytes between its footer and its checksum fail, both
+  ;; when the checksum covers them and when it is still the one of the header and footer.
+  (def g-adms-v2-exact-length () -> bool
+    (let* ((pay "v2payload") (raw (rows-v2 pay)) (foff (fx+ 80 (len pay))) (end (fx- (len raw) 4))
+           (crc (sub raw end (len raw))))
+      (and (err= (sg/adms-decode raw) 0)
+           (all-of (list "x" "four" (sub raw foff end))
+             (lambda (extra)
+               (let ((long (cat (sub raw 0 end) extra crc)))
+                 (and (err= (sg/adms-decode long) 1)
+                      (err= (sg/adms-decode (reseal-v2 long foff)) 1))))))))
+
+  ;; Group 18: a manifest entry of an unowned kind has neither an owner nor a definition version, on
+  ;; encode and on decode. Either one alone fails.
+  (def g-admn-unowned-entry () -> bool
+    (let* ((enc (lambda ((kind i64) (owner i64) (dv i64)) -> (res/Result str sg/SegErr)
+                  (let ((e (sg/make-segentry kind "seg-1-0.adms" 100 1 0 owner dv)))
+                    (sg/admn-encode
+                      (std-manifest 0 0 1 nil (list (genesis-entry) e) (list (log-at 1 1 0)))))))
+           ;; The entry starts at 168, its owner at 232 and its definition version at 236.
+           (slot (ok-str (enc 2 0 0))))
+      (and (err= (sg/admn-decode slot) 0) (err= (enc 4 7 1) 0)
+           (err= (enc 2 0 1) 10) (err= (enc 2 7 0) 10)
+           (all-of (list 232 236)
+             (lambda (off) (err= (sg/admn-decode (reseal (set-byte slot off 1))) 10))))))
+
+)

@@ -1,0 +1,178 @@
+;;; Segment hardening, padding and selection-pair checks.
+
+(module segment_test_mods.segment_hardening
+  (import result :as res)
+  (import db_mobile.segment :as sg)
+  (import segment_test_mods.segment_shared :only (admn all-of base-manifest err-code err= flip fp32 genesis-entry log-at mk-logs mk-segs mk-structs ok-str ok-with ok= picks reseal set-byte std-manifest zero8))
+  (export g-hardening g-admn-padding g-admn-prefix-length g-select-pairs g-far-duplicates g-padding-pairs)
+
+  ;; Replace 8 bytes starting at off with little-endian u64 v.
+  (def- put-u64 ((raw str) (off i64) (v i64)) -> str
+    (cat (sub raw 0 off) (bytes-u64 v) (sub raw (fx+ off 8) (len raw))))
+
+  ;; Verify every high-nibble bit pattern (0x10, 0x20, 0x40, 0x80, 0xF0) at off fails admn-decode.
+  (def- admn-top4-all-fail ((slot str) (off i64)) -> bool
+    (all-of (list 16 32 64 128 240) (lambda (row) (fx> (err-code (sg/admn-decode (reseal (set-byte slot off row)))) 0))))
+
+  ;; Verify admn-select picks higher generation across 2^31, 2^32, 2^53, and 2^60-1 boundaries.
+  (def- select-boundary-ok ((hi i64)) -> bool
+    (let ((s-lo (admn (base-manifest (fx- hi 1) 2 2))) (s-hi (admn (base-manifest hi 2 2))))
+      (and (picks s-lo s-hi 1 hi) (picks s-hi s-lo 0 hi))))
+
+  ;; Group 6: hardening regressions (zero-alloc log filenames, log/seg LSN continuity, boundary tie-breaking, DoS bounds).
+  (def g-hardening () -> bool
+    (let* ((g1 (list (genesis-entry))) (l1 (list (log-at 1 1 0)))
+           ;; Valid boundary manifests (exact cut+1 start, empty closed log, none-mode rotation past frontier):
+           (m-cutp1 (std-manifest 10 10 1 nil g1 (list (log-at 1 11 0))))
+           (m-empcl (std-manifest 10 10 2 nil g1 (list (log-at 1 10 9) (log-at 2 10 0))))
+           (m-none-rot (sg/make-manifest 1 0 0 1000 (fp32) 1 0 0 2 nil g1 (list (log-at 1 1 0) (log-at 2 100 0))))
+           ;; Invalid cross-entry manifests:
+           (m-futseg (std-manifest 10 20 1 nil (list (genesis-entry) (sg/make-segentry 2 "seg-1-0.adms" 100 1 11 0 0))
+                       l1)) (m-logrev (std-manifest 100 100 2 nil g1 (list (log-at 1 100 0) (log-at 2 50 0))))
+           (m-logovl (std-manifest 0 50 2 nil g1 (list (log-at 1 1 50) (log-at 2 20 0))))
+           (m-loggap (std-manifest 0 50 2 nil g1 (list (log-at 1 1 10) (log-at 2 50 0))))
+           (m-cutgap (std-manifest 10 100 1 nil g1 (list (log-at 1 12 0))))
+           ;; Wire-resealed variants of valid slots:
+           (s-base (admn (base-manifest 5 2 2))) (s-two (admn m-none-rot)) (s-badpad (reseal (flip s-base 60000)))
+           ;; Wire-resealed ADMS 84-byte buffer claiming 64 MiB and 64 MiB + 1 payloads (must not allocate):
+           (b-min (ok-str (sg/adms-encode (sg/make-segheader 2 (fp32) 1 0 0 1 0 1) "")))
+           (b-64m (reseal (put-u64 b-min 64 67108864))) (b-64m1 (reseal (put-u64 b-min 64 67108865))))
+      (and (sg/log-filename-valid-p 2147483647 "log-2147483647.adml")
+           (sg/log-filename-valid-p 2147483648 "log-2147483648.adml")
+           (sg/log-filename-valid-p 4294967295 "log-4294967295.adml")
+           (sg/log-filename-valid-p 4294967296 "log-4294967296.adml")
+           (all-of (list (cons -1 "log--1.adml") (cons 1 "log-.adml") (cons 1 "log-1152921504606846976.adml")
+                         (cons 1 "log-9999999999999999999.adml") (cons 1 "../log-1.adml") (cons 1 "/../1.adml")
+                         (cons 1 "LOG-1.adml") (cons 7 "seg-7.adml") (cons 1 "log-1.adms") (cons 1 "log-1/../x"))
+             (lambda (row) (not (sg/log-filename-valid-p (car row) (cdr row)))))
+           (not (sg/log-filename-valid-p 1 (cat "log-1" (bytes-byte 0) ".adml")))
+           (all-of (list m-cutp1 m-empcl m-none-rot) (lambda (row) (err= (sg/admn-decode (admn row)) 0)))
+           (err= (sg/admn-encode m-futseg) 10) (err= (sg/admn-encode m-logrev) 11) (err= (sg/admn-encode m-logovl) 11)
+           (err= (sg/admn-encode m-loggap) 11) (err= (sg/admn-encode m-cutgap) 11)
+           (err= (sg/admn-decode (reseal (put-u64 s-base 152 1))) 10)
+           (err= (sg/admn-decode (reseal (put-u64 s-base 184 2))) 11)
+           (err= (sg/admn-decode (reseal (put-u64 s-two 192 50))) 11)
+           (err= (sg/admn-decode (reseal (put-u64 s-two 192 150))) 11)
+           (all-of (list (set-byte s-base 60 0) (put-u64 s-base 64 5) (set-byte (set-byte s-base 60 0) 60000 1)
+                         (set-byte (put-u64 s-base 64 5) 60000 1)) (lambda (row) (err= (sg/admn-decode (reseal row)) 5)))
+           (all-of (list 2147483648 4294967296 9007199254740992 1152921504606846975)
+             (lambda (row) (select-boundary-ok row))) (err= (sg/admn-select s-badpad s-badpad) 8)
+           (err= (sg/admn-select s-base s-badpad) 16) (err= (sg/admn-select (cat s-base "x") s-base) 0)
+           (err= (sg/admn-decode (cat s-base "x")) 1)
+           (all-of (list 15 27 71 79 87 143 159 175 191 199) (lambda (row) (admn-top4-all-fail s-base row)))
+           (err= (sg/adms-header-decode b-64m) 0) (err= (sg/adms-decode b-64m) 1)
+           (err= (sg/adms-header-decode b-64m1) 17) (err= (sg/adms-decode b-64m1) 17)
+           (let ((wrapped (cat "PREFIX_26_BYTES_PADDING!!!" (cat s-base "TAIL9"))))
+             (and (equal (sg/admn-decode-at wrapped 26) (sg/admn-decode s-base)) (err= (sg/admn-decode-at wrapped -1) 1)
+                  (err= (sg/admn-decode-at wrapped 32) 1) (err= (sg/admn-decode-at "short" 1152921504606846975) 1)
+                  (err= (sg/admn-decode-at (cat "PREFIX_26_BYTES_PADDING!!!" s-badpad) 26) 8)))
+           (let* ((s-hi (admn (base-manifest 9 1 2))) (s-sealed (reseal (set-byte s-base 18 3))))
+             (and (err= (sg/admn-select s-sealed s-hi) 8) (err= (sg/admn-select s-hi s-sealed) 8)
+                  (err= (sg/admn-select s-sealed (flip s-base 100)) 8)))
+           (let* ((bad-hdr (sg/make-segheader 2 (fp32) 1 0 0 1 1152921504606846975 0))
+                  (raw-ext (ext-bytes-from-str (cat "ADMS" (bytes-from-tvec (u8-vec-make 120 0) 0 120)))))
+             (and (fx> (sg/adms-v2-block-count 1152921504606846975) 0) (fx= (sg/adms-v2-block-count 0) 0)
+                  (fx= (sg/adms-v2-block-count 65536) 1) (fx= (sg/adms-v2-block-count 65537) 2)
+                  (fx= (sg/adms-v2-file-len -1) -1) (fx= (sg/adms-v2-file-len (fx+ (sg/ADMS-MAX-PAYLOAD-BYTES) 1)) -1)
+                  (fx= (sg/adms-v2-file-len 1152921504606846975) -1)
+                  (err= (sg/adms-v2-verify-footer-ext raw-ext bad-hdr) 1))))))
+
+  ;; True iff every byte of raw[i..end) is zero, checked one byte at a time (independent of sg/all-zero-p).
+  (def- zeros-bytewise ((raw str) (i i64) (end i64)) -> bool
+    (or (fx>= i end) (and (fx= (at raw i) 0) (zeros-bytewise raw (fx+ i 1) end))))
+
+  ;; One ADMN padding case: exact slot size, padding residue mod the 2 KiB chunk, zero fill, CRC and round trip.
+  (def- admn-pad-ok ((ns i64) (ng i64) (nl i64) (residue i64)) -> bool
+    (let* ((m (sg/make-manifest 42 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 33554432 (fp32) 5 100 150 nl
+                (mk-structs 1 ns nil) (mk-segs 0 ng nil) (mk-logs 1 nl nil))) (s (admn m))
+           (used (fx+ 96 (fx+ (fx* ns 12) (fx+ (fx* ng 72) (fx* nl 64))))))
+      (and (fx= (len s) 65536) (fx= (fxmod (fx- 65532 used) 2048) residue) (zeros-bytewise s used 65532)
+           (fx= (bytes-u32-at s 65532) (bytes-crc32c s 0 65532)) (ok= (sg/admn-decode s) m))))
+
+  ;; A valid slot must reject each single padding byte flip even after the CRC is recomputed.
+  (def- admn-pad-flips-rejected ((m sg/Manifest) (offsets (list i64))) -> bool
+    (let ((s (admn m)))
+      (and (ok= (sg/admn-decode s) m)
+           (all-of offsets (lambda (i) (err= (sg/admn-decode (reseal (flip s i))) 8))))))
+
+  ;; Base padding starts at byte 232 and ends just before the CRC. Probe used+27/28 and the block and tail edges.
+  ;; Adding 18 structures leaves a 60-byte tail at 65472; probe both 28-byte iterations and their 7-byte loads.
+  (def- admn-pad-bytes-checked () -> bool
+    (let ((used 232) (long-tail (sg/make-manifest 5 2 2 16777216 (fp32) 5 100 150 1
+                                 (mk-structs 1 18 nil) (mk-segs 0 1 nil) (mk-logs 1 1 nil))))
+      (and (admn-pad-flips-rejected (base-manifest 5 2 2)
+             (list used (fx+ used 27) (fx+ used 28) 487 488 65511 65512 65518 65519 65525 65526 65531))
+           (admn-pad-flips-rejected long-tail
+             (list 65472 65478 65479 65485 65486 65492 65493 65499 65500 65506 65507 65513 65514 65520 65521 65527)))))
+
+  ;; Group 7: manifest padding at chunk boundaries (empty, just over and just under a chunk, smallest and largest pad)
+  ;; and single nonzero bytes at the edges of the scanned blocks.
+  (def g-admn-padding () -> bool
+    (and (admn-pad-ok 1 26 1 0) (admn-pad-ok 2 24 3 4) (admn-pad-ok 2 25 2 2044) (admn-pad-ok 64 448 16 668)
+         (admn-pad-ok 0 1 1 1812) (admn-pad-bytes-checked)))
+
+  ;; Group 10: admn-decode-prefix must reject a prefix whose length differs from the entries byte count.
+  (def g-admn-prefix-length () -> bool
+    (let* ((m (base-manifest 5 2 2)) (slot (admn m)) (off-pad 232) (prefix (sub slot 0 off-pad)))
+      (and (ok= (sg/admn-decode-prefix prefix) m)
+           (err= (sg/admn-decode-prefix (cat prefix "x")) 1)
+           (err= (sg/admn-decode-prefix (sub slot 0 (fx- off-pad 1))) 1))))
+
+  ;; True iff the first slot wins against the second, in both orders, with exactly the manifest m.
+  (def- wins ((a str) (b str) (m sg/Manifest)) -> bool
+    (and (ok-with (sg/admn-select a b)
+                  (lambda (p)
+                    (and (fx= (sg/slotpick-slot p) 0) (equal (sg/slotpick-manifest p) m))))
+         (ok-with (sg/admn-select b a)
+                  (lambda (p)
+                    (and (fx= (sg/slotpick-slot p) 1) (equal (sg/slotpick-manifest p) m))))))
+
+  ;; True iff admn-select fails with the code in both orders.
+  (def- both-err= ((a str) (b str) (code i64)) -> bool
+    (and (err= (sg/admn-select a b) code) (err= (sg/admn-select b a) code)))
+
+  ;; Group 11: selection decodes the chosen slot in full, whatever the other slot holds, and refuses sealed slots.
+  (def g-select-pairs () -> bool
+    (let* ((m4 (std-manifest 100 150 16 (mk-structs 1 3 nil) (mk-segs 0 5 nil) (mk-logs 1 16 nil)))
+           (s1 (admn m4))
+           (m9 (sg/make-manifest-feat 9 1 1 77 (fp32) 4 100 150 16 (mk-structs 1 64 nil)
+                                      (mk-segs 0 448 nil) (mk-logs 1 16 nil) 1))
+           (s9 (admn m9)) (bad (flip s9 40000)) (sealed (reseal (set-byte s1 18 3)))
+           (sealed9 (reseal (set-byte s9 18 15)))
+           ;; Bit 0 without a suite is a plaintext feature flag, and a suite without bit 0 is not sealed but unknown.
+           (suite (reseal (set-byte s1 18 2))) (nogenesis (reseal (set-byte s9 864 2)))
+           (budget0 (reseal (zero8 s9 20))) (nobody (reseal (zero8 s9 88))))
+      (and (wins s9 s1 m9) (wins s1 bad m4) (wins s9 "" m9) (wins s1 (flip s9 10) m4)
+           ;; A sealed slot refuses the pair even when it is the older one, unless its checksum is wrong.
+           (both-err= sealed s9 8) (both-err= s1 sealed9 8) (both-err= sealed "" 8)
+           (wins s9 (flip sealed 9) m9)
+           (both-err= suite bad 8) (wins s9 suite m9)
+           ;; Damage in the body of the newest slot fails the selection: it does not fall back to the older slot.
+           (both-err= s1 budget0 5) (both-err= s1 nobody 7) (both-err= s1 nogenesis 10)
+           (both-err= bad "" 15) (both-err= bad bad 15) (both-err= s9 (reseal (flip s9 50)) 16))))
+
+  ;; Append entry at-i of xs again.
+  (def- (dup-at a) ((xs (list a)) (at-i i64)) -> (list a) (append xs (list (nth at-i xs))))
+
+  ;; Group 12: a repeated id or filename is found at any distance, and no check sees the entries of an earlier one.
+  (def g-far-duplicates () -> bool
+    (let* ((l1 (list (log-at 1 1 0))) (sts (mk-structs 1 63 nil)) (sgs (mk-segs 0 447 nil))
+           (m-of (lambda ((a (list sg/StructEntry)) (b (list sg/SegEntry)))
+                      -> (res/Result str sg/SegErr)
+                   (sg/admn-encode (std-manifest 100 100 1 a b l1))))
+           (ok1 (m-of sts sgs)))
+      (and (err= ok1 0) (equal (m-of sts sgs) ok1)
+           (all-of (list 0 1 31 62) (lambda (i) (err= (m-of (dup-at sts i) sgs) 14)))
+           (all-of (list 0 1 200 446) (lambda (i) (err= (m-of sts (dup-at sgs i)) 14)))
+           ;; An invalid entry wins over a later duplicate.
+           (err= (m-of (cons (sg/make-structentry 0 1 1 t) (dup-at (mk-structs 1 3 nil) 0)) sgs) 9)
+           (null (sg/check-structs sts (map))) (null (sg/check-structs sts (map))))))
+
+  ;; Group 13: equal nonzero padding bytes in two words of one scanned block must not cancel out.
+  (def g-padding-pairs () -> bool
+    (let* ((m (base-manifest 5 2 2)) (s (admn m)))
+      (and (ok= (sg/admn-decode s) m)
+           (all-of (list (cons 232 239) (cons 246 253) (cons 232 246))
+             (lambda (row) (err= (sg/admn-decode (reseal (flip (flip s (car row)) (cdr row)))) 8))))))
+
+)

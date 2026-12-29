@@ -1,0 +1,124 @@
+;;; Shared fixtures, predicates and table constructors for validate checks.
+
+(module validate_test_mods.validate_shared
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as v)
+  (export rep-byte all-of err= check-cases err-code code= ok= ok-with col id-col no-limit plain-table plain-local local-tbl bare-table sync-tbl many-tables local-tables mk-cols mk-cids mk-lim-t indexed-local local-pair row-tbl no-limits)
+
+  ;; Repeat byte b n times via doubling.
+  (def rep-byte ((b i64) (n i64)) -> str
+    (cond ((fx<= n 0) "")
+      ((fx= (fxand n 1) 1) (cat (rep-byte b (fx- n 1)) (bytes-byte b)))
+      (t (let ((h (rep-byte b (fxshr n 1)))) (cat h h)))))
+
+  ;; True iff check passes for every row of a test table, in order.
+  (def (all-of a !e) ((rows (list a)) (check (fn (a) bool !e))) -> bool !e
+    (or (null rows) (and (check (car rows)) (all-of (cdr rows) check))))
+
+  ;; Demand the exact positive code; keep success a separate Result variant.
+  (defmacro err= (result code)
+    (if (not (and (numberp code) (not (f64p code)) (fx> code 0))) (error "err=: expected a positive integer code")
+      `(match ,result ((res/Err e#) (fx= (v/val-err-code e#) ,code)) (_ nil))))
+
+  ;; Expand (input expected) rows in one pass into a flat, ordered conjunction.
+  ;; Reject empty or malformed tables during expansion, with :ok or positive Result codes.
+  (defmacro check-cases (kind op &rest rows)
+    (if (null rows) (error "check-cases: empty table")
+      (let ((go (lambda (loop rs acc)
+                  (cond ((null rs) (cons 'and (reverse acc)))
+                        ((not (and (pairp (car rs)) (pairp (cdar rs)) (null (cddr (car rs)))))
+                         (error "check-cases: expected two fields"))
+                        (t (let* ((input (caar rs)) (want (cadr (car rs)))
+                                  (test (cond
+                                          ((and (equal kind ':result) (equal want ':ok)) `(res/ok-p (,op ,input)))
+                                          ((equal kind ':result) `(err= (,op ,input) ,want))
+                                          ((equal kind ':value) `(fx= (,op ,input) ,want))
+                                          ((and (equal kind ':code) (fixnump want) (fx> want 0)) `(,op (,input) ,want))
+                                          (t (error "check-cases: expected a positive integer code")))))
+                             (loop loop (cdr rs) (cons test acc))))))))
+        (go go rows nil))))
+
+  ;; Error code of a result, or 0 on success.
+  (def (err-code a) ((r (res/Result a v/ValErr))) -> i64 (match r ((res/Ok _) 0) ((res/Err e) (v/val-err-code e))))
+
+  ;; True iff a result has exactly the computed code, where 0 is success. Use err= for a literal error code.
+  (def (code= a) ((r (res/Result a v/ValErr)) (code i64)) -> bool (fx= (err-code r) code))
+
+  ;; True iff a result succeeded with exactly the expected value.
+  (def (ok= a e) ((r (res/Result a e)) (want a)) -> bool (match r ((res/Ok x) (equal x want)) ((res/Err _) nil)))
+
+  ;; Evaluate the check only on success.
+  (defmacro ok-with (result value check)
+    `(match ,result ((res/Ok ,value) ,check) (_ nil)))
+
+  ;; A column with no CHECK expression, which is every column here but the one that tests rejection.
+  (def col ((name str) (ty sym) (nullable bool)) -> dbt/ColDef (dbt/make-coldef name ty nullable ""))
+
+  ;; The standard i64 primary-key column.
+  (def id-col () -> dbt/ColDef (col "id" 'i64 nil))
+
+  ;; No column limit.
+  (def no-limit () -> v/ColLimit (v/col-limit-none))
+
+  ;; A table with no indexes: id 1, version 1, primary key "id", over the given columns, ids and limits.
+  (def plain-table ((name str) (cols (list dbt/ColDef)) (mode sym) (ids (vec i64)) (limits (vec v/ColLimit)) (sync v/SyncGran)) -> v/MobileTable
+    (v/make-mobiletable (dbt/make-tableschema 1 name 1 "id" cols nil mode) ids limits sync nil 0))
+
+  ;; Local fixture with explicit columns, ids and limits.
+  (def plain-local ((name str) (cols (list dbt/ColDef)) (ids (vec i64)) (limits (vec v/ColLimit))) -> v/MobileTable
+    (plain-table name cols 'local ids limits (v/SyncLocal)))
+
+  ;; Build a standard local test table: id:i64, name:str, score:f64(null), flag:bool, raw:bytes(null).
+  (def local-tbl ((id i64) (name str) (midxs (list v/MobileIndex)) (ridxs (list dbt/IndexDef)) (extra i64)) -> v/MobileTable
+    (let ((sc (dbt/make-tableschema id name 1 "id"
+                (list (id-col) (col "name" 'str nil) (col "score" 'f64 t) (col "flag" 'bool nil) (col "raw" 'bytes t))
+                ridxs 'local)))
+      (v/make-mobiletable sc (vec 1 2 3 4 5)
+        (vec (v/col-limit-int-range 1 1000000) (v/col-limit-bytes 256) (no-limit) (no-limit) (v/col-limit-bytes 1024))
+        (v/SyncLocal) midxs extra)))
+
+  ;; Local fixture with no indexes.
+  (def bare-table ((id i64) (name str) (extra i64)) -> v/MobileTable (local-tbl id name nil nil extra))
+
+  ;; Build a standard synced test table (cell or row granularity).
+  (def sync-tbl ((id i64) (name str) (gran v/SyncGran) (mode sym) (pk str) (max-s i64)) -> v/MobileTable
+    (let ((sc (dbt/make-tableschema id name 1 pk (list (id-col) (col "alt" 'i64 nil) (col "body" 'str t)) nil mode)))
+      (v/make-mobiletable sc (vec 10 20 30) (vec (no-limit) (no-limit) (v/col-limit-bytes max-s)) gran nil 0)))
+
+  ;; Generate distinct tables in descending id order.
+  (def many-tables ((id i64) (n i64) (build (fn (i64) v/MobileTable)) (acc (list v/MobileTable))) -> (list v/MobileTable)
+    (if (fx<= n 0) acc (many-tables (fx+ id 1) (fx- n 1) build (cons (build id) acc))))
+
+  ;; Local tables t_1 to t_n in descending id order.
+  (def local-tables ((n i64)) -> (list v/MobileTable)
+    (many-tables 1 n (lambda (id) (bare-table id (cat "t_" (str id)) 0)) nil))
+
+  ;; Build n column definitions (id + c_2..c_n).
+  (def mk-cols ((i i64) (n i64) (acc (list dbt/ColDef))) -> (list dbt/ColDef)
+    (if (fx> i n) (reverse acc) (mk-cols (fx+ i 1) n (cons (col (if (fx= i 1) "id" (cat "c_" (str i))) 'i64 nil) acc))))
+
+  ;; Fill a vector with 1-based column ids [1..n].
+  (def mk-cids ((i i64) (n i64) (v (!vec i64))) -> (vec i64)
+    (if (fx>= i n) v (mk-cids (fx+ i 1) n (vec-set v i (fx+ i 1)))))
+
+  ;; Build a local 2-column table (id + x of type ty with limit lim) for column-limit rejection checks.
+  (def mk-lim-t ((ty sym) (lim v/ColLimit)) -> v/MobileTable
+    (plain-local "t" (list (id-col) (col "x" ty t)) (vec 1 2) (vec (no-limit) lim)))
+
+  ;; Attach one mobile index and its matching schema entry to a local fixture.
+  (def indexed-local ((name str) (idx dbt/IndexDef) (version i64) (extra i64)) -> v/MobileTable
+    (local-tbl 1 name (list (v/make-mobileindex idx nil version)) (list idx) extra))
+
+  ;; Two-column table with an unconstrained non-key column.
+  (def local-pair ((name str) (col2 dbt/ColDef) (ids (vec i64))) -> v/MobileTable
+    (plain-local name (list (id-col) col2) ids (vec (no-limit) (no-limit))))
+
+  ;; Local table: id:i64, then a:ty, b:real, c:bytes, with the given limits.
+  (def row-tbl ((ty sym) (limits (vec v/ColLimit))) -> v/MobileTable
+    (plain-local "t" (list (id-col) (col "a" ty t) (col "b" 'real t) (col "c" 'bytes t)) (vec 1 2 3 4) limits))
+
+  ;; Four absent column limits.
+  (def no-limits () -> (vec v/ColLimit) (vec-make 4 (no-limit)))
+
+)
