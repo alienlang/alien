@@ -1,0 +1,154 @@
+;;; tests/audio_rt/xfade_feedback_mods/xf_feedback.aln -- delayed feedback cycles, negatives and LICM checks for xfade_feedback_test.aln.
+(module xfade_feedback_mods.xf_feedback
+  (import audio_rt.ir :as ir)
+  (import audio_rt.check :as chk)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt_oracle_programs :only (xf-fb-graph ping-pong-graph licm-hyg-loop licm-hyg-build))
+  (import audio_rt_test_helpers :only (rep-f))
+  (import audio_rt_lower_helpers :only (must-lower))
+  (import compiler.backend_helpers :only (emits-c11 audits-wasm))
+  (import compiler.check_helpers :only (bool-cases))
+  (import dsp.sample_helpers :only (samples-near impulse))
+  (import audio_rt_ref_helpers :only (start-ok channel mono))
+  (import xfade_feedback_mods.xf_fixtures :only (all-finite-nonempty at-is bank-regs bank-spec fadd filt-step graph kern ld0 letf leti n0-kernel nd par prog pt r426-sset-ok reg split1 viol-is xf-violations))
+  (export t-delayed-feedback-cycles t-negatives t-opt-licm)
+
+  ;; 3. Delayed feedback cycles: a crossfaded biquad in a loop, fault recovery, a cycle beside
+  ;; an acyclic limiter tail, and a stereo fractional-delay ping-pong.
+  (def t-delayed-feedback-cycles () -> bool
+    (let* (;; Internal fb=0.25 plus the graph loop gives echoes f0=1, f4=0.5, f8=0.375, f12=0.28125.
+           (p-fb (must-lower (xf-fb-graph nil 16 0.25 4 4)))
+           (st-fb (start-ok p-fb 48000))
+           (y-fb (channel (mono p-fb st-fb (impulse 16 1.0) 16) 0))
+           ;; 1e37 and +Inf inside the cycle: guarded state stays finite and the loop recovers.
+           (o-flt1 (mono p-fb st-fb (cons 1.0e37 (cons (f64/ 1.0 0.0) (rep-f 14 0.0 nil))) 16))
+           (o-flt2 (mono p-fb (sc/schedout-state o-flt1) (rep-f 64 0.0 nil) 64))
+           (dl-v (ev/slab-get (sc/schedstate-slab (sc/schedout-state o-flt1)) "dl_dl_0"))
+           ;; Only dl_cyc belongs to the cycle; the limiter tail keeps latency 4.
+           (g-mix (graph "adsp_cyc_and_acyc" 64 1 1 5 16 8 65536
+                    (list (par 0 "d" 1.0 16.0 2.0 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0)
+                          (par 2 "g" 0.0 2.0 0.5 0.0) (par 3 "ce" 0.1 1.0 0.95 0.0)
+                          (par 4 "rl" 0.0 0.99 0.9 0.0)) nil
+                    (list (nd 0 "dl_cyc" (gr/NDelayInt 1 16 0 1) (list (pt 2 0)))
+                          (nd 1 "g0" (gr/NGain 1 2) (list (pt 0 0)))
+                          (nd 2 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (pt 1 0)))
+                          (nd 3 "lim" (gr/NLimiter 1 16 4 3 4) (list (pt 2 0)))
+                          (nd 4 "dl_acyc" (gr/NDelayInt 1 16 0 1) (list (pt 3 0)))) (list (pt 4 0))))
+           (p-mix (must-lower g-mix))
+           ;; Cross-coupled stereo delays with internal fb=0.25 on both sides.
+           (p-pp (must-lower (ping-pong-graph
+                               (list (par 0 "dl" 1.0 16.0 2.0 0.0) (par 1 "dr" 1.0 16.0 3.0 0.0)
+                                     (par 2 "fb" -0.9 0.9 0.25 1.0) (par 3 "g" 0.0 2.0 0.5 0.0)))))
+           (o-pp (sc/sched-process p-pp (start-ok p-pp 48000) (list (impulse 12 1.0) (rep-f 12 0.0 nil)) 12)))
+      (and (samples-near y-fb (list (cons 0 1.0) (cons 4 0.5) (cons 8 0.375) (cons 12 0.28125)) 1.0e-6)
+           (not (null dl-v)) (all-finite-nonempty (channel o-flt2 0))
+           (f64< (fe/f-abs (nth 63 (channel o-flt2 0))) 1.0e-4)
+           (equal (gr/graph-cyclic-delays g-mix) (list 0)) (fx= (sc/program-latency p-mix) 4)
+           ;; L[0]=1 reaches R[2]=0.5, returns through internal feedback as R[4], then L[5].
+           (bool-cases at-is
+             ((channel o-pp 0) 0 1.0 1.0e-6) ((channel o-pp 1) 2 0.5 1.0e-6)
+             ((channel o-pp 1) 4 0.125 1.0e-6) ((channel o-pp 0) 5 0.25 1.0e-6))
+           (bool-cases emits-c11 (p-fb) (p-mix) (p-pp))
+           (bool-cases audits-wasm (p-fb nil) (p-mix nil) (p-pp nil)))))
+
+  ;; 4. Negatives: zero-delay and lookahead cycles, cross-step write-before-read, and every
+  ;; bank-xf-error isolation check.
+  (def t-negatives () -> bool
+    (let* ((v-z (gr/graph-violations (graph "zcyc" 64 1 1 4 8 4 16384 (list (par 0 "g" 0.0 2.0 0.5 0.0)) nil
+                                       (list (nd 0 "g0" (gr/NGain 1 0) (list (pt 1 0)))
+                                             (nd 1 "mx" (gr/NMix 2 1) (list (gr/GIn 0) (pt 0 0)))) (list (pt 1 0)))))
+           (v-l (gr/graph-violations
+                  (graph "lcyc" 64 1 1 4 8 4 32768
+                    (list (par 0 "d" 1.0 16.0 4.0 0.0) (par 1 "fb" -0.9 0.9 0.0 1.0)
+                          (par 2 "ce" 0.1 1.0 0.95 0.0) (par 3 "rl" 0.0 0.99 0.9 0.0)) nil
+                    (list (nd 0 "dl" (gr/NDelayInt 1 16 0 1) (list (pt 1 0)))
+                          (nd 1 "lm" (gr/NLimiter 1 16 4 2 3) (list (pt 0 0)))) (list (pt 0 0)))))
+           ;; A delay written by an earlier step than the one that reads it.
+           (k-wrd (kern "adsp_wrd" 16 1 1 4 8 4 8192 (list (reg "dl0" (ir/EF32) 8 (ir/KState) "d"))
+                    (list (ir/make-step "d" (ir/SKFrame) 1 0
+                            (list (ir/SDelayWrite "dl0" (ir/XGuard (ir/TF32) (ir/XIn 0) (ir/XF32 0)))))
+                          (ir/make-step "d" (ir/SKFrame) 0 1
+                            (list (ir/SOut 0 (ir/XDelayRead "dl0" (ir/XInt (ir/TI32) 1))))))))
+           (v-wrd (sc/program-violations
+                    (prog k-wrd nil nil (list (sc/make-delayspec "dl0" "d"))
+                          (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil)))
+           (b-regs (append (bank-regs)
+                     (list (reg "sa" (ir/EF32) 1 (ir/KState) "f") (reg "sb" (ir/EF32) 1 (ir/KState) "f")
+                           (reg "sx" (ir/EF32) 1 (ir/KState) "f") (reg "sh" (ir/EF32) 4 (ir/KState) "f"))))
+           (bk (bank-spec (list "sa" "sb" "sh") 4))
+           ;; The crossfading step also touches sx, a state region nobody cloned.
+           (st-ext (ir/make-step "f" (ir/SKFrame) 1 1
+                     (list (letf "y" (fadd (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ld0 "ba")) (ld0 "sx")))
+                           (ir/SStore (ir/TF32) "sa" (ir/IConst 0) (ir/XGuard (ir/TF32) (ir/XVar "y") (ir/XF32 0)))
+                           (ir/SStore (ir/TF32) "sx" (ir/IConst 0) (ir/XGuard (ir/TF32) (ir/XVar "y") (ir/XF32 0)))
+                           (ir/SOut 0 (ir/XVar "y")))))
+           (st-ok (filt-step "f" "sa"))
+           (in1 (list (list (sc/WireIn 0))))
+           (v-ext (xf-violations "adsp_ext" b-regs bk (list st-ext) in1 nil))
+           ;; A sibling step peeking at Instance B, a non-zero history reset, and reset images
+           ;; that disagree between the two instances.
+           (st-peek (ir/make-step "f" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ld0 "sb")))))
+           (v-peek (xf-violations "adsp_pk" b-regs bk (list st-ok st-peek) (list (list (sc/WireIn 0)) nil) nil))
+           (v-hrst (xf-violations "adsp_hr" b-regs bk (list st-ok) in1
+                     (list (sc/make-resetinit "sh" (list (ev/VF 1.0) (ev/VF 0.0) (ev/VF 0.0) (ev/VF 0.0))))))
+           (v-mrst (xf-violations "adsp_mr" b-regs bk (list st-ok) in1
+                     (list (sc/make-resetinit "sa" (list (ev/VF 0.5)))))))
+      (bool-cases viol-is
+        (v-z "zero-delay cycle")
+        (v-l "lookahead dynamics node cannot feed a cyclic delay path")
+        (v-wrd "after an earlier step wrote it")
+        (v-ext "must access active_state exclusively")
+        (v-peek "no other step may access a crossfading bank")
+        (v-hrst "unaccessed zero-initialized EF32 KState")
+        (v-mrst "must share the same reset image"))))
+
+  ;; 5. Segment LICM and hygienic unrolling: W2 invariants, SSet and shadow exclusion, SIf and
+  ;; unrolled-loop name collisions, an i32 index local, and loop counters shadowed by locals.
+  (def t-opt-licm () -> bool
+    (let* ((sp-sv (split1 (sc/program-kernel (kw1/w2-svf16 nil))))
+           (regs1 (list (reg "pr" (ir/EF32) 2 (ir/KParam) "") (reg "st" (ir/EF32) 2 (ir/KState) "n0")))
+           ;; Checked IR: only the KParam load may hoist, never the SSet, KState or XIn values.
+           (k1 (n0-kernel "licm_t1" 8192 regs1
+                 (list (letf "c" (ld0 "pr")) (letf "acc" (ir/XF32 0))
+                       (ir/SSet "acc" (fadd (ir/XVar "acc") (ir/XIn 0)))
+                       (letf "s" (ld0 "st"))
+                       (ir/SOut 0 (fadd (ir/XVar "acc") (fadd (ir/XVar "s") (ir/XVar "c")))))))
+           (sp1 (split1 k1))
+           ;; t_a against the SIf binding a, outer u0_0_x against the unrolled x, and i32 j inside
+           ;; (IMask 1 (IVar "j")), checked through wasm emission and its audit.
+           (body2 (append (licm-hyg-loop 2 (ir/XVar "a"))
+                          (list (ir/SOut 0 (fadd (ir/XVar "u0_0_x") (ir/XVar "outv"))))))
+           (p2 (licm-hyg-build nil regs1 body2))
+           ;; A non-hoisted SLet shadows c, which must evict c and keep d in the body.
+           (sp3 (split1 (n0-kernel "licm_sh" 8192 regs1
+                          (list (letf "c" (ld0 "pr")) (letf "c" (ir/XIn 0))
+                                (letf "d" (fadd (ir/XVar "c") (ir/XF32 (fe/f32-bits 1.0))))
+                                (ir/SOut 0 (ir/XVar "d"))))))
+           ;; An inner SLet shadows counter i, so IVar and XVar reads must bind the renamed local.
+           (sp4 (split1 (n0-kernel "licm_loop_sh" 8192 regs1
+                          (list (letf "acc" (ir/XF32 0))
+                                (ir/SFor "i" 2
+                                  (list (leti "i" (ir/XInt (ir/TI32) 1))
+                                        (ir/SSet "acc" (fadd (ir/XVar "acc")
+                                                         (ir/XLoad (ir/TF32) "pr" (ir/IMask 1 (ir/IVar "i")))))))
+                                (ir/SOut 0 (ir/XVar "acc"))))))
+           (sh4-ok (match (car (cdr (cdr sp4)))
+                     ((ir/SSet _ (ir/XFBin _ _ _ (ir/XLoad _ _ (ir/IMask _ (ir/IVar nm))))) (not (equal nm "i")))
+                     (_ nil)))
+           (sp4b (split1 (n0-kernel "licm_loop_sh_x" 8192 regs1
+                           (list (leti "ai" (ir/XInt (ir/TI32) 0))
+                                 (ir/SFor "i" 2
+                                   (list (leti "i" (ir/XInt (ir/TI32) 5))
+                                         (ir/SSet "ai" (ir/XIBin (ir/IAddW) (ir/TI32) (ir/XVar "ai") (ir/XVar "i")))))
+                                 (ir/SOut 0 (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "ai"))))))))
+      (and (fx>= (len (car sp-sv)) 24)
+           (null (chk/kernel-check-violations k1))
+           (fx= (len (car sp1)) 1) (fx= (len (cdr sp1)) 4)
+           (null (sc/program-violations p2)) (audits-wasm p2 nil)
+           (fx= (len (car sp3)) 1) (fx= (len (cdr sp3)) 3)
+           sh4-ok (r426-sset-ok (append (car sp4b) (cdr sp4b)) 0))))
+)

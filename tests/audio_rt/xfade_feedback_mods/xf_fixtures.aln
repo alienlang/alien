@@ -1,0 +1,154 @@
+;;; tests/audio_rt/xfade_feedback_mods/xf_fixtures.aln -- shared graph, kernel and assertion fixtures for xfade_feedback_test.aln.
+(module xfade_feedback_mods.xf_fixtures
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.graph :as gr)
+  (import audio_rt.opt_licm :as licm)
+  (import audio_rt_test_helpers :only (has take-n))
+  (import dsp.sample_helpers :only (near all-finite drop-n sample-list impulse))
+  (import audio_rt_ref_helpers :only (checked-state channel mono section-events))
+  (export par nd pt graph kern reg prog push at-is viol-is bank-regs bank-spec letf leti fadd ld0 filt-step all-finite-nonempty nonconst-sig zero-region bq2-xf-graph run-splits-1ch gain-event xf-violations n0-kernel split1 r426-sset-ok every-form same-names same-fp-bits)
+
+  ;; A graph parameter, in declaration order.
+  (def par ((id i64) (nm str) (lo f64) (hi f64) (d f64) (sl f64)) -> gr/GParam (gr/make-gparam id nm lo hi d sl))
+  ;; A graph node with its input ports.
+  (def nd ((id i64) (nm str) (nk gr/NodeKind) (ins (list gr/GPort))) -> gr/GNode (gr/make-gnode id nm nk ins))
+  ;; Output port q of node id.
+  (def pt ((id i64) (q i64)) -> gr/GPort (gr/GNodePort id q))
+  ;; An unfused 48 kHz graph; the caller still names every budget and the ceiling.
+  (def graph ((nm str) (mf i64) (ci i64) (co i64) (ring i64) (bud i64) (grp i64) (ceil i64)
+               (ps (list gr/GParam)) (bs (list gr/GBank)) (ns (list gr/GNode)) (outs (list gr/GPort))) -> gr/Graph
+    (gr/make-graph nm mf ci co (list 48000) ring bud grp nil ceil ps bs ns outs))
+  ;; An unfused 48 kHz IR kernel with explicit budgets.
+  (def kern ((nm str) (mf i64) (ci i64) (co i64) (ring i64) (bud i64) (grp i64) (ceil i64)
+              (regs (list ir/Region)) (steps (list ir/Step))) -> ir/Kernel
+    (ir/make-kernel nm mf ci co (list 48000) ring bud grp nil ceil regs steps))
+  ;; A 16-byte-aligned IR region.
+  (def reg ((nm str) (e ir/Elem) (n i64) (k ir/RKind) (owner str)) -> ir/Region (ir/make-region nm e n 16 k owner))
+  ;; A program with no latency, tables, constants, or custom events.
+  (def prog ((k ir/Kernel) (ps (list sc/ParamSpec)) (bs (list sc/BankSpec)) (ds (list sc/DelaySpec))
+              (wires (list (list sc/Wire))) (outs (list sc/Wire)) (resets (list sc/ResetInit))) -> sc/Program
+    (sc/program-build k 0 ps nil bs ds wires outs resets nil nil))
+  ;; State after queueing one event group, status checked.
+  (def push ((q sc/Program) (st sc/SchedState) (evs (list sc/Event))) -> sc/SchedState
+    (checked-state (sc/sched-ring-push-n q st evs)))
+  ;; True when sample i sits within tol of the expected value, with near's finite checks.
+  (def at-is ((xs (list f64)) (i i64) (v f64) (tol f64)) -> bool (near (nth i xs) v tol))
+  ;; True when a violation list is non-empty and its first entry names the reason. The and
+  ;; matters here, since it keeps car away from an empty list.
+  (def viol-is ((v (list str)) (txt str)) -> bool (and (not (null v)) (has (car v) txt)))
+  ;; The four bank regions every hand-built crossfade fixture shares.
+  (def bank-regs () -> (list ir/Region)
+    (list (reg "ba" (ir/EF32) 5 (ir/KBank) "") (reg "bt" (ir/EF32) 5 (ir/KBank) "")
+          (reg "bp" (ir/EF32) 5 (ir/KBank) "") (reg "bs" (ir/EF32) 5 (ir/KStage) "")))
+  ;; A five-coefficient crossfading bank spec over the named state regions.
+  (def bank-spec ((states (list str)) (hist i64)) -> sc/BankSpec
+    (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 100.0 0.001 t
+                      (list 0 1 2 3 4) (list 1.0 0.0 0.0 0.0 0.0) states 4 hist))
+  ;; An f32 local.
+  (def letf ((nm str) (e ir/Expr)) -> ir/Stmt (ir/SLet nm (ir/TF32) e))
+  ;; An i32 local.
+  (def leti ((nm str) (e ir/Expr)) -> ir/Stmt (ir/SLet nm (ir/TI32) e))
+  ;; An f32 addition.
+  (def fadd ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) a b))
+  ;; Slot 0 of an f32 region.
+  (def ld0 ((nm str)) -> ir/Expr (ir/XLoad (ir/TF32) nm (ir/IConst 0)))
+  ;; The filter step the crossfade fixtures share: y = in * ba[0], guarded into its state.
+  (def filt-step ((nm str) (state str)) -> ir/Step
+    (ir/make-step nm (ir/SKFrame) 1 1
+      (list (letf "y" (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (ld0 "ba")))
+            (ir/SStore (ir/TF32) state (ir/IConst 0) (ir/XGuard (ir/TF32) (ir/XVar "y") (ir/XF32 0)))
+            (ir/SOut 0 (ir/XVar "y")))))
+
+  ;; True when `xs` is non-empty and every element is finite.
+  (def all-finite-nonempty ((xs (list f64))) -> bool (and (not (null xs)) (all-finite xs)))
+
+  ;; Non-constant f32-rounded signal in [0.6, 1.0].
+  (def nonconst-sig ((n i64)) -> (list f64)
+    (sample-list 0 n (lambda ((i i64)) -> f64
+      (fe/f32-round (f64+ 0.8 (f64* 0.15 (case (fxmod i 4) (0 1.0) (2 -1.0) (else 0.25))))))))
+
+  ;; True when every `ev/Val` in vector `v` equals `0.0`.
+  (def- vec-all-zero-f ((v (vec ev/Val)) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (and (match (at v i) ((ev/VF x) (f64= x 0.0)) (_ nil))
+           (vec-all-zero-f v (fx+ i 1) n))))
+
+  ;; A state region that exists and holds only zeros; the and guards the optional.
+  (def zero-region ((v (? (vec ev/Val)))) -> bool (and (not (null v)) (vec-all-zero-f v 0 (len v))))
+
+  ;; A two-section mono biquad graph with crossfade length fl and warm-up history hw.
+  (def bq2-xf-graph ((fl i64) (hw i64)) -> gr/Graph
+    (graph "adsp_bq2_xf" 64 1 1 6 32 8 196608 nil
+           (list (gr/make-gbank 0 "bq2" 2 t 100.0 0.001
+                                (list 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0) fl hw))
+           (list (nd 0 "eq" (gr/NBiquad 1 2 0) (list (gr/GIn 0)))) (list (pt 0 0))))
+
+  ;; Run split chunks `cs` on 1-channel input `in0` starting at offset `off`, concatenating outputs.
+  (def run-splits-1ch ((p sc/Program) (st sc/SchedState) (in0 (list f64)) (off i64) (cs (list i64)) (acc (list f64)))
+      -> (pair sc/SchedState (list f64))
+    (if (null cs)
+      (cons st acc)
+      (let* ((n (car cs))
+             (o (mono p st (take-n (drop-n in0 off) n nil) n)))
+        (if (not (fx= (sc/schedout-status o) 0))
+          (error "split call failed")
+          (run-splits-1ch p (sc/schedout-state o) in0 (fx+ off n) (cdr cs)
+                          (append acc (channel o 0)))))))
+
+  ;; A pure-gain section update with four zero coefficients.
+  (def gain-event ((sec i64) (frame i64) (gain f64)) -> (list sc/Event)
+    (section-events 0 sec frame (impulse 5 gain)))
+
+  ;; Violations of one hand-built crossfading program, wired to output 0.
+  (def xf-violations ((nm str) (regs (list ir/Region)) (bk sc/BankSpec) (steps (list ir/Step))
+                       (wires (list (list sc/Wire))) (resets (list sc/ResetInit))) -> (list str)
+    (sc/program-violations
+      (prog (kern nm 16 1 1 4 8 8 32768 regs steps) nil (list bk) nil wires (list (sc/WireOut 0 0)) resets)))
+
+  ;; A 16-frame mono frame-step kernel for the LICM fixtures, with the caller's ceiling.
+  (def n0-kernel ((nm str) (ceil i64) (regs (list ir/Region)) (body (list ir/Stmt))) -> ir/Kernel
+    (kern nm 16 1 1 4 8 4 ceil regs (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))))
+  ;; Split a kernel's only step into hoisted invariants and the remaining body.
+  (def split1 ((k ir/Kernel)) -> (pair (list ir/Stmt) (list ir/Stmt))
+    (licm/step-split-licm k (car (ir/kernel-steps k))))
+
+  ;; True when both unrolled `SSet "ai"` adds read the alpha-renamed shadowing local, never the counter or its constant.
+  (def r426-sset-ok ((ss (list ir/Stmt)) (seen i64)) -> bool
+    (if (null ss)
+      (fx= seen 2)
+      (match (car ss)
+        ((ir/SSet nm2 e)
+         (if (not (equal nm2 "ai"))
+           (r426-sset-ok (cdr ss) seen)
+           (match e
+             ((ir/XIBin _ _ _ (ir/XVar nm)) (if (or (equal nm "i") (equal nm "ai")) nil (r426-sset-ok (cdr ss) (fx+ seen 1))))
+             (_ nil))))
+        (_ (r426-sset-ok (cdr ss) seen)))))
+
+  ;; A step with a load of bank b and state s in every operand of every expression and statement form that has one. Region "pp" and
+  ;; delay line "dl" stay as they are.
+  (def every-form ((b str) (s str)) -> ir/Step
+    (let* ((x (ld0 b)) (y (ld0 s)) (p (ld0 "pp")) (f (ir/TF32)) (i (ir/TI32)) (v (ir/TF32x4)) (n (ir/XLoad i b (ir/IVar "i"))) (m (ir/XLoad i s (ir/IConst 0)))
+           (lt (lambda ((l ir/Expr) (r ir/Expr)) -> ir/Expr (ir/XFCmp (ir/FLt) f l r)))
+           (put1 (lambda ((rn str) (e ir/Expr)) -> ir/Stmt (ir/SStore f rn (ir/IConst 0) e))))
+      (ir/make-step "f" (ir/SKBlock 4) 2 3
+        (list (letf "a" (fadd x y)) (letf "b" (fadd y p)) (letf "c" (ir/XFUn (ir/FAbs) f x)) (letf "d" (ir/XFma f x p y)) (letf "e" (ir/XFma f p y x))
+              (leti "g" (ir/XIBin (ir/IAddW) i n m)) (leti "h" (ir/XIUn (ir/IClz) i m)) (ir/SLet "k" (ir/TMask) (ir/XICmp (ir/ILtS) i n m))
+              (letf "l" (ir/XSelect f (lt x y) x y)) (letf "o" (ir/XGuard f x y)) (letf "q" (ir/XGuard f y x)) (letf "r" (ir/XCvt (ir/CvtS) i f n))
+              (ir/SLet "u" v (ir/XInsert v 1 (ir/XSplat v x) y)) (letf "w" (ir/XExtract f 2 (ir/XLoad v b (ir/IConst 0)))) (letf "z" (ir/XHadd f (ir/XLoad v s (ir/IConst 0))))
+              (letf "t" (ir/XDelayRead "dl" n)) (ir/SDelayWrite "dl" y) (ir/SSet "a" x) (put1 s x) (put1 b y) (put1 "pp" x) (ir/SOut 1 y)
+              (ir/SIf (lt x p) (list (put1 s p)) (list (ir/SOut 0 x))) (ir/SIf (lt p y) (list (ir/SOut 0 y)) (list (put1 b p)))
+              (ir/SFor "i" 2 (list (put1 s x) (ir/SOut 0 (ir/XFma f y x p)))) (ir/SLoopExit "i" 2 (lt y x) (list (put1 s y) (ir/SSet "a" x)))))))
+
+  ;; True when xs has exactly the names in ys, each once, in any order.
+  (def same-names ((xs (list str)) (ys (list str))) -> bool
+    (and (fx= (len xs) (len ys)) (subset-of xs ys) (subset-of ys xs)))
+  ;; True when every name in xs is in ys.
+  (def- subset-of ((xs (list str)) (ys (list str))) -> bool (or (null xs) (and (not (null (member (car xs) ys))) (subset-of (cdr xs) ys))))
+
+  ;; Compare the widened binary32 result bit for bit, including the sign of zero.
+  (def same-fp-bits ((a f64) (b f64)) -> bool (= (f64->bits a) (f64->bits b)))
+)
