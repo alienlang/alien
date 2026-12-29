@@ -91,12 +91,13 @@
   (let* ((n 65536) (src (sample n 31 200 3)) (uniform (sample n 1 256 1)) (unseen (sample n 991 1 0))
          ((wk !u8-vec) (repeat! (workspace) src 3 n)) (uncommitted (fx= (size-of wk) 0))
          ((wk !u8-vec) (emit! (plan! wk src 3 n) n)) (fresh (fx= (fxand (byte (section wk) 0) 3) 2))
-         ((wk !u8-vec) (enc/huff-commit-tree! wk n))
+         (planned (enc/huff-plan-bits wk)) ((wk !u8-vec) (enc/huff-commit-tree! wk n)) (priced (fx= (enc/huff-repeat-bits wk) planned))
+         ((wk !u8-vec) (enc/huff-histogram! (load! wk uniform 3 n) n)) (unpriced (fx= (enc/huff-repeat-bits wk) -1))
          ((wk !u8-vec) (repeat! wk unseen 3 n)) (known (fx> (size-of wk) 0))
          ((wk !u8-vec) (repeat! wk uniform 3 n)) (miss (fx= (size-of wk) 0))
          ((wk !u8-vec) (repeat! (plan! wk uniform 3 n) src 3 n)) (retained (fx= (fxand (byte (section wk) 0) 3) 3))
          ((wk !u8-vec) (repeat! (enc/huff-reset! wk) src 3 n)))
-    (and uncommitted fresh known miss retained (fx= (size-of wk) 0))))
+    (and uncommitted fresh priced unpriced known miss retained (fx= (size-of wk) 0))))
 
 ;; Counts one symbol directly, as an oracle for the banked histogram.
 (def- count-byte ((src &u8-vec) (p i64) (end i64) (sym i64) (n i64)) -> i64
@@ -149,6 +150,38 @@
          ((wk !u8-vec) (repeat! wk src (input-offset) n)))
     (and (fx> (size-of wk) 0) (check-lanes 0 n wk))))
 
+;; Writes counts[s] copies of each symbol s, the last symbol first, and returns the literals.
+(def- runs ((counts &i32-vec) (s i64) (p i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx< s 0) dst (let ((n (i32-vec-ref counts s))) (runs counts (fx- s 1) (fx+ p n) (u8-vec-fill dst p n s)))))
+
+;; Index of the lightest positive weight other than index not-i, or -1.
+(def- lightest ((w &i32-vec) (i i64) (not-i i64) (best i64)) -> i64
+  (if (fx= i 256) best
+    (let ((n (i32-vec-ref w i))) (lightest w (fx+ i 1) not-i (if (and (fx> n 0) (not (fx= i not-i)) (or (fx< best 0) (fx< n (i32-vec-ref w best)))) i best)))))
+
+;; Cost in bits of an optimal prefix code: joins the two lightest weights until one is left. Quadratic, but plainly right.
+(def- optimal-bits ((w !i32-vec) (acc i64)) -> i64
+  (let* ((a (lightest w 0 -1 -1)) (b (lightest w 0 a -1)))
+    (if (fx< b 0) acc (let ((sum (fx+ (i32-vec-ref w a) (i32-vec-ref w b)))) (optimal-bits (i32-vec-set (i32-vec-set w a 0) b sum) (fx+ acc sum))))))
+
+;; Random counts of at most `most`, which symbol 200 or 201 has, for about `live` symbols of 256 and always for symbol 7.
+(def- random-counts ((i i64) (x i64) (live i64) (most i64) (out !i32-vec)) -> !i32-vec
+  (if (fx= i 256) (i32-vec-set (i32-vec-set out 7 1) (fxor 200 (fxand live 1)) most)
+    (let ((y (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295)))
+      (random-counts (fx+ i 1) y live most (i32-vec-set out i (if (fx< (fxshr y 24) live) (fx+ 1 (fxmod (fxand (fxshr y 8) 65535) most)) 0))))))
+
+;; Compares planned trees with the optimal cost for few and many symbols and for largest counts around each power of
+;; two, which select the digits of the sort. A tree at the limit of 11 levels may cost more, never less.
+(def- check-optimal ((k i64) (wk !u8-vec)) -> bool
+  (if (fx= k 160) t
+    (let* ((most (fx- (fxshl 2 (fxmod k 9)) (fxand (fxshr k 4) 1))) (live (fx+ 1 (fxmod (fx* k 37) 256))) ((counts i32-vec) (random-counts 0 (fx* k 7919) live most (i32-vec-make 256 0)))
+           (n (total counts 0 0)) (src (runs counts 255 0 (u8-vec-make n 0))) ((wk !u8-vec) (enc/huff-histogram! (load! wk src 0 n) n)) (top (enc/huff-max-count wk)) ((wk !u8-vec) (enc/huff-plan! wk)) (bits (enc/huff-plan-bits wk))
+           (depth (u8-vec-u32-at wk (fx+ (ctx/huf-base) (fxshl 2977 2)))) (best (optimal-bits (random-counts 0 (fx* k 7919) live most (i32-vec-make 256 0)) 0)))
+      (and (fx= top most) (if (fx< depth 11) (fx= bits best) (fx>= bits best)) (check-optimal (fx+ k 1) wk)))))
+
+;; Sum of the counts from i on.
+(def- total ((v &i32-vec) (i i64) (acc i64)) -> i64 (if (fx= i 256) acc (total v (fx+ i 1) (fx+ acc (i32-vec-ref v i)))))
+
 ;; Adds a fresh, RAW, or RLE section, and a repeat block when a tree exists.
 (def- exercise ((src u8-vec) (n i64) (want i64) (header i64) (depth i64)
                  (wk !u8-vec) (bag !strbuf) (original !strbuf)) -> (values str str)
@@ -190,12 +223,15 @@
             (exercise src n want hdr depth (workspace) (strbuf-new 0) (strbuf-new 0))
         (run-cases (fx+ i 1) seed (strbuf-push-str! wire enc-wire) (strbuf-push-str! plain enc-plain))))))
 
+;; Digest of all generated sections. A change of the planner that is meant to change frames has to update it.
+(defmacro sections-digest () 3883612773)
+
 ;; Verifies the generated sections and pin coverage using no capabilities.
 (def main () -> str
   (bind ((wire str) (plain str)) (run-cases 0 95213 (strbuf-new 0) (strbuf-new 0))
-    (if (and (fx> (len wire) 0) (fx> (len plain) 0) (check-repeat-state)
-             (check-histogram 0 (workspace)) (check-missing) (check-deep-lanes 0))
-      "ZSTD_HUFF_ENCODER_OK" (error "empty corpus, invalid repeat state, histogram, or missing-symbol check"))))
+    (if (and (fx= (bytes-xxh64-low wire 0 (len wire) 0) (sections-digest)) (fx> (len plain) 0) (check-repeat-state)
+             (check-histogram 0 (workspace)) (check-optimal 0 (workspace)) (check-missing) (check-deep-lanes 0))
+      "ZSTD_HUFF_ENCODER_OK" (error "changed sections, invalid repeat state, histogram, tree cost, or missing-symbol check"))))
 
 ;; Writes the exact corpus for the independent native zstd -dc process.
 (def oracle ((wire-path str) (plain-path str)) -> str !fs

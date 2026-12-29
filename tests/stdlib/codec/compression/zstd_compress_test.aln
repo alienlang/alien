@@ -221,6 +221,22 @@
          (need (equal s (want-ok (zd/decompress without) "no checksum")) "decode without checksum")
          (need (equal s (want-ok (zd/decompress with) "checksum")) "decode with checksum"))))
 
+;; Draws n letters from `a` to `p`, half of them `a` to `d`, whose repeats are too short to match.
+(def- skewed-text ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (skewed-text (fx+ i 1) n y (strbuf-push-byte! out (fx+ 97 (fxand (fxshr y 12) (if (fx< y 1073741824) 3 15))))))))
+
+;; Literal section type of the block at p: 0 raw, 1 RLE, 2 with a new tree, 3 with the tree of an earlier block.
+(def- literal-type ((f str) (p i64)) -> i64 (if (fx= (fxand (byte f p) 6) 4) (fxand (byte f (fx+ p 3)) 3) -1))
+
+;; Requires the later blocks of a frame to repeat the tree of the first one, and the next frame to start without it.
+(def- tree-reuse () -> bool
+  (let* ((s (skewed-text 0 262144 7 (strbuf-new 262144))) ((x z/CCtx) (z/compress-into-cctx! (z/make-cctx 1) s 0 (len s) 1)) (f (ctx-str x))
+         (second (fx+ 12 (fxshr (fxand (bytes-u32-at f 9) 16777215) 3))) ((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) 1)))
+    (and (need (fx= (literal-type f 9) 2) "first block has a new tree") (need (fx= (literal-type f second) 3) "second block repeats the tree")
+         (need (equal f (ctx-str x1)) "next frame forgets the tree") (need (equal s (want-ok (zd/decompress f) "repeated tree")) "repeated tree decodes"))))
+
 ;; Checks deterministic output at every worker count and decodes both sequentially and in parallel.
 (def- par-threads ((s str) (wire str) (fsz i64) (lv i64) (counts (list i64))) -> bool
   (if (null counts) t
@@ -574,7 +590,7 @@
     (if (and (scan-cases)
              (api-contract) (cctx-contract) (forged-contract) (hostile-ranges)
              (wrapped-spans (list (list 16777344 64 1) (list 16780000 73 3) (list 16777216 512 5) (list 16777215 512 12)))
-             (slice-reuse (list 1 3 4 7 10 16)) (long-matches 1) (checksum) (par-contract)
+             (slice-reuse (list 1 3 4 7 10 16)) (long-matches 1) (checksum) (tree-reuse) (par-contract)
              (par-levels s 65536 (list 0 1 2 3 5 9 10 15 19)) (par-levels s 4096 (list 1 7 19))
              (par-levels s 262144 (list 0 3 12)) (hostile-levels 0) (bomb))
       "ALL_TESTS_PASSED zstd_compress" "FAIL zstd_compress")))
