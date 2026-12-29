@@ -515,7 +515,8 @@
          (r (sp/run-checked-pool "leg pool self-test" dir jobs 600000 (sp/default-grace-ms)
                                  (lambda ((root str)) -> (list sp/Worker)
                                    (part-workers parts script root (sp/child-jobs jobs (len parts))))
-                                 (lambda ((w sp/Worker) (lines (list str))) -> str (pool/part-problem (sp/worker-id w) lines)))))
+                                 (lambda ((w sp/Worker) (lines (list str))) -> str (pool/part-problem (sp/worker-id w) lines))
+                                 nil)))
     (if (fx= (car r) 0) 0 1)))
 
 ;; How many arguments set the number of jobs.

@@ -214,7 +214,8 @@
          (tally (pool/run-checked-pool "kernels" scratch jobs (pool/max-deadline-ms) (pool/default-grace-ms)
                                        (lambda ((root str)) -> (list pool/Worker) (prepare root full jobs))
                                        (lambda ((w pool/Worker) (lines (list str))) -> str
-                                         (audit x (check-of cs (pool/worker-id w)) (pool/worker-argv w) lines))))
+                                         (audit x (check-of cs (pool/worker-id w)) (pool/worker-argv w) lines))
+                                       nil))
          (fails (car tally)) (skips (cdr tally)))
     (cond
       ((fx> fails 0) (print-err (cat "[FAIL] bit-exact kernels: " (str fails) " check(s) failed")) 1)

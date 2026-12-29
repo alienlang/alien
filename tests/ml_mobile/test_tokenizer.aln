@@ -15,10 +15,14 @@
 ;;;      - Whisper Family 4 decode-only AMPK_ERR_UNSUPPORTED, bad flags/cap/length rejections,
 ;;;      - Worst-case 65,536-byte single-piece BPE stress + 65,537-byte AMPK_ERR_ARG rejection,
 ;;;      - Clang/GCC, trapping UBSan, Linux --wrap zero-alloc, AArch64 qemu, wasm32 Node & Bun.
+;;; The native, AArch64 and wasm32 builds run as workers of the canonical shared
+;;; tests/ml_mobile/common/mlm_suite_pool.aln pool under --jobs N.
 ;;; Usage: test_tokenizer.aln [--fast|--full|--emit] [--jobs N] SCRATCH_DIR
 
 (import sh :as sh)
 (import common.mlm_interpose :as ip)
+(import common.mlm_suite_pool :as pool)
+(import result :as res)
 (import str :as s)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.tok_unicode :as tu)
@@ -488,7 +492,7 @@
          1)
         ((and (equal label "clang-O2") (fx> ms 5000))
          (print-err (cat "[FAIL] tokenizer 64 KiB worst-case timing exceeded 5000 ms (" (cat (str ms) " ms)"))) 1)
-        (t (print (cat "[PASS] tokenizer " (cat label (cat " (" (cat (str ms) (cat " ms): " (s/trim (at r 1)))))))) 0)))))
+        (t (print (cat "[PASS] tokenizer " (cat label (cat " (" (cat (str ms) (cat " ms): " (s/replace-all (s/trim (at r 1)) "\n" " "))))))) 0)))))
 
 ;; Compile Pure-Alien rt_tok_harness.aln for target tgt into out; returns #(rc out err).
 (def- compile-tok-aln ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
@@ -502,7 +506,7 @@
 
 ;; Build & run native hosted builds (Clang, GCC, trapping UBSan, Linux --wrap zero-alloc).
 (def- run-native ((dir str) (fix str) (full bool)) -> i64 (!io !fs-ro !exec)
-  (let* ((cl (sh/sys-which "clang"))
+  (let* ((cl (tc/find-clang-strict))
          (gc (sh/sys-which "gcc"))
          (gap (tc/audit-gap))
          (al-o (cat dir "/rt-tok-host.o"))
@@ -585,7 +589,7 @@
 
 ;; Build & run freestanding AArch64 under qemu-aarch64.
 (def- run-a64 ((dir str) (fix str)) -> i64 (!io !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+  (let ((cl (tc/find-clang-strict)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (cond
       ((null cl) (tc/skip "tokenizer aarch64: clang not found"))
       ((null lld) (tc/skip "tokenizer aarch64: ld.lld not found (set LLD)"))
@@ -600,7 +604,7 @@
                                                    (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                                                                  "-nostdlibinc" "-fno-stack-protector"
                                                                  "-Os" "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                           (append srcs (tc/nolibc-objs (input-of "mem") (input-of "io") dir) (list al-o tok (counters "aarch64-linux" dir) "-o" bin))))) "")
+                                                           (append srcs (tc/nolibc-objs-with-clang cl (input-of "mem") (input-of "io") dir) (list al-o tok (counters "aarch64-linux" dir) "-o" bin))))) "")
                      ca)))
            (run-harness "aarch64" c (list qemu "-cpu" "max" bin fix)))))))
 
@@ -619,16 +623,26 @@
 (def- run-wasm-tok-replay ((label str) (eng str) (drv str) (wasm str) (aw str) (fix str)) -> i64 (!io !fs-ro !exec)
   (let ((r (tc/wasm-replay (list eng drv "--replay" wasm aw fix "15" "2048") 15 "")))
     (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] wasm replay:"))
-      (progn (print (cat "[PASS] tokenizer wasm32 15-replay under " (cat label (cat ": " (s/trim (at r 1)))))) 0)
+      (progn (print (cat "[PASS] tokenizer wasm32 15-replay under " (cat label (cat " (" (cat (s/trim (at r 1)) ")"))))) 0)
       (progn (print-err (cat "[FAIL] tokenizer wasm32 15-replay under "
                              (cat label (cat ": " (cat (at r 1) (at r 2))))))
              1))))
 
+;; Non-empty MLM_CLANG, or nil when unset or empty. Calibrated wasm32 checks fail closed when this is set but no
+;; clang targets wasm32, instead of silently skipping.
+(def- explicit-mlm-clang () -> (? str) (!fs-ro !exec)
+  (let ((env (sh/getenv "MLM_CLANG")))
+    (cond ((null env) nil)
+          ((equal env "") nil)
+          (t env))))
+
 ;; Build & run wasm32 under Node and Bun.
 (def- run-wasm ((dir str) (fix str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+  (let ((cl (tc/find-wasm-clang-strict dir)) (ld (tc/find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (tc/skip "tokenizer wasm32: no clang targeting wasm32"))
+      ((null cl) (if (explicit-mlm-clang)
+                   (progn (print-err (cat "[FAIL] tokenizer wasm32 (" (or (sh/getenv "MLM_CLANG") "") "): explicit MLM_CLANG lacks wasm32 support")) 1)
+                   (tc/skip "tokenizer wasm32: no clang targeting wasm32")))
       ((null ld) (tc/skip "tokenizer wasm32: wasm-ld not found (set WASM_LD)"))
       (t (let* ((srcs (list "ext/ml_mobile/ampk_tok.c"))
                 (res (tok-wasm-objs cl srcs dir (tc/wasm-mem-objs (input-of "mem") (input-of "wasm-region") dir)))
@@ -695,35 +709,17 @@
       (progn (print "[PASS] tokenizer hostile guards: OOB decode-utf8-at, bad n-ranges/merges, 4096-byte O(L log L) BPE, inclusive-top U+10FFFF range") 0)
       (progn (print-err "[FAIL] tokenizer hostile guards") 1))))
 
-;; Reject malformed and non-fixnum limits before creating any scratch directory.
-(def- valid-jobs-value ((sv str)) -> (? i64)
-  (let ((n (s/parse-pos-int sv)))
-    (if (and (not (null n)) (fixnump n) (fx>= n 1))
-      (if (fx> n 16) 16 n) nil)))
-
-;; Validate every --jobs occurrence; a valid CLI limit overrides the environment.
-(def- job-limit-loop ((args (list str)) (limit (? i64))) -> (? i64) !exec
-  (cond
-    ((null args)
-     (if (not (null limit)) limit
-       (let ((env (sh/getenv "MLM_TEST_JOBS")))
-         (if (null env) 4 (valid-jobs-value env)))))
-    ((equal (car args) "--jobs")
-     (if (null (cdr args)) nil
-       (let ((n (valid-jobs-value (cadr args))))
-         (if (null n) nil (job-limit-loop (cddr args) n)))))
-    (t (job-limit-loop (cdr args) limit))))
-
-;; Leave the existing mode and scratch arguments for the suite parser.
-(def- suite-args ((args (list str))) -> (list str)
-  (cond
-    ((null args) nil)
-    ((equal (car args) "--jobs") (suite-args (cddr args)))
-    (t (cons (car args) (suite-args (cdr args))))))
+;; Non-empty MLM_CLANG that is not executable, or nil when unset or empty (empty means unset).
+(def- invalid-mlm-clang () -> (? str) (!fs-ro !exec)
+  (let ((env (sh/getenv "MLM_CLANG")))
+    (cond ((null env) nil)
+          ((equal env "") nil)
+          ((sh/exec-p env) nil)
+          (t env))))
 
 ;; Native verdicts use the same compiler and allocation-audit predicates as run-native.
 (def- native-markers ((full bool)) -> (list str) (!io !fs-ro !exec)
-  (let* ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")) (gap (tc/audit-gap))
+  (let* ((cl (tc/find-clang-strict)) (gc (sh/sys-which "gcc")) (gap (tc/audit-gap))
          (gcc-ok (and (not (null gc))
                       (not (s/contains (at (sh/exec-cmd (list gc "--version") "") 1) "clang")))))
     (append
@@ -740,126 +736,59 @@
 
 ;; Exactly one AArch64 verdict, with the same first unavailable tool as run-a64.
 (def- a64-markers () -> (list str) (!fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
+  (let ((cl (tc/find-clang-strict)) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (list (cond ((null cl) "[SKIP] tokenizer aarch64: clang not found")
                 ((null lld) "[SKIP] tokenizer aarch64: ld.lld not found (set LLD)")
                 ((null qemu) "[SKIP] tokenizer aarch64: qemu-aarch64 not found")
                 (t "[PASS] tokenizer aarch64 (")))))
 
-;; Each available wasm engine runs both parity and replay; an unavailable engine emits one skip.
+;; Each available wasm engine runs both parity and replay; an unavailable engine emits one skip. An explicit MLM_CLANG
+;; with no wasm32 target emits one fail, never a silent skip.
 (def- wasm-markers ((dir str)) -> (list str) (!io !fs !fs-ro !exec)
-  (let ((cl (tc/find-wasm-clang dir)) (ld (tc/find-wasm-ld))
+  (let ((cl (tc/find-wasm-clang-strict dir)) (ld (tc/find-wasm-ld))
         (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (list "[SKIP] tokenizer wasm32: no clang targeting wasm32"))
+      ((null cl) (if (explicit-mlm-clang)
+                   (list (cat "[FAIL] tokenizer wasm32 (" (or (sh/getenv "MLM_CLANG") "") "): explicit MLM_CLANG lacks wasm32 support"))
+                   (list "[SKIP] tokenizer wasm32: no clang targeting wasm32")))
       ((null ld) (list "[SKIP] tokenizer wasm32: wasm-ld not found (set WASM_LD)"))
       (t (append
            (if (null nd) (list "[SKIP] tokenizer wasm32 under node: node not found")
-             (list "[PASS] tokenizer wasm32 under node (" "[PASS] tokenizer wasm32 15-replay under node: "))
+             (list "[PASS] tokenizer wasm32 under node (" "[PASS] tokenizer wasm32 15-replay under node ("))
            (if (null bn) (list "[SKIP] tokenizer wasm32 under bun: bun not found")
-             (list "[PASS] tokenizer wasm32 under bun (" "[PASS] tokenizer wasm32 15-replay under bun: ")))))))
+             (list "[PASS] tokenizer wasm32 under bun (" "[PASS] tokenizer wasm32 15-replay under bun (")))))))
 
-;; Freeze the parent expectations before launching any target workers.
-(def- target-plan ((dir str) (full bool)) -> (list (vec any)) (!io !fs !fs-ro !exec)
-  (list (vec "native" (native-markers full)) (vec "aarch64" (a64-markers))
-        (vec "wasm32" (wasm-markers dir))))
+;; Expected checks per target, frozen before workers run. A marker ending in " (" is the exact prefix before the
+;; timing or replay suffix, and every other marker is the whole verdict line.
+(def- target-expected ((dir str) (full bool)) -> (map str (list str)) (!io !fs !fs-ro !exec)
+  (put (put (put (map) "native" (native-markers full)) "aarch64" (a64-markers)) "wasm32" (wasm-markers dir)))
 
-;; Count only complete verdict lines, keeping their order for comparison to the parent plan.
-(def- verdict-lines ((lines (list str))) -> (list str)
-  (if (null lines) nil
-    (let ((ln (s/trim (car lines))))
-      (if (or (s/starts-with ln "[PASS]") (s/starts-with ln "[SKIP]"))
-        (cons ln (verdict-lines (cdr lines))) (verdict-lines (cdr lines))))))
+;; One worker per independent target, each building in its own pool directory; the fixture stays shared.
+(def- tok-workers ((root str) (prog str) (fix str) (mode str)) -> (list pool/Worker)
+  (let ((w (lambda ((id str)) (pool/make-worker id id (list prog "--target-worker" id (pool/worker-dir root id) fix mode) 0))))
+    (list (w "native") (w "aarch64") (w "wasm32"))))
 
-;; The number of unavailable checks is derived from the parent plan, not the worker tally.
-(def- planned-skips ((markers (list str))) -> i64
-  (if (null markers) 0
-    (fx+ (if (s/starts-with (car markers) "[SKIP]") 1 0) (planned-skips (cdr markers)))))
-
-;; Exact cardinality and ordered prefixes prevent missing, extra, duplicate or substituted verdicts.
-(def- verdicts-match-p ((lines (list str)) (markers (list str))) -> bool
-  (cond
-    ((null markers) (null lines))
-    ((null lines) nil)
-    (t (and (s/starts-with (car lines) (car markers))
-            (verdicts-match-p (cdr lines) (cdr markers))))))
-
-;; Replay output unchanged, but trust only one terminated final tally and the independently planned verdicts.
-(def- report-job ((r (vec any)) (id str) (markers (list str))) -> i64 !io
-  (let* ((raw (at r 2)) (err (at r 3))
-         (lines (reverse (s/split-lines raw)))
-         (last (if (null lines) "" (car lines)))
-         (parts (s/split-ws last))
-         (form (and (fx= (len parts) 8) (equal (nth 0 parts) "job")
-                    (equal (nth 1 parts) "tally") (equal (nth 2 parts) id)
-                    (equal (nth 4 parts) "checks") (equal (nth 6 parts) "skips")))
-         (tally (if form (s/parse-uint (nth 3 parts)) nil))
-         (checks (if form (s/parse-uint (nth 5 parts)) nil))
-         (skips (if form (s/parse-uint (nth 7 parts)) nil))
-         (want-skips (planned-skips markers))
-         (tail (cat last "\n"))
-         (ended (and form (s/ends-with raw tail)))
-         (body (if ended (sub raw 0 (fx- (len raw) (len tail))) raw))
-         (verdicts (verdict-lines (s/split-lines body)))
-         (complete (and ended (equal (at r 0) id) (fx= (at r 1) 0)
-                        (not (null tally)) (not (null checks)) (not (null skips))
-                        (equal tally (fx* want-skips (tc/skip-mark))) (equal checks (len markers))
-                        (equal skips want-skips) (fx= (planned-skips verdicts) want-skips)
-                        (verdicts-match-p verdicts markers)
-                        (null (verdict-lines (s/split-lines err)))
-                        (not (s/contains body "job tally")) (not (s/contains err "job tally"))
-                        (not (s/contains raw "[FAIL]")) (not (s/contains err "[FAIL]")))))
-    (write-stdout (if complete body raw))
-    (if (equal err "") nil (print-err (if (s/ends-with err "\n") (sub err 0 (fx- (len err) 1)) err)))
-    (if complete (fx* want-skips (tc/skip-mark))
-      (progn (print-err (cat "[FAIL] tokenizer job " id ": missing or invalid completion tally/verdicts")) 1))))
-
-;; Route each independent target's build and replay through the existing checks.
+;; Route each independent target's build and replay through the existing checks, then finish with its counts.
 (def- target-worker ((args (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((target (nth 0 args)) (dir (nth 1 args)) (fix (nth 2 args))
-         (markers (cond ((equal target "native") (native-markers (equal (nth 3 args) "--full")))
-                        ((equal target "aarch64") (a64-markers))
-                        ((equal target "wasm32") (wasm-markers dir))
-                        (t (error "unknown tokenizer target"))))
          (tally (cond
                   ((equal target "native") (run-native dir fix (equal (nth 3 args) "--full")))
                   ((equal target "aarch64") (run-a64 dir fix))
                   ((equal target "wasm32") (run-wasm dir fix))
                   (t (error "unknown tokenizer target")))))
-    (print (cat "job tally " target " " (str tally) " checks " (str (len markers))
-                " skips " (str (tc/skips-of tally))))
-    (if (fx= (tc/fails-of tally) 0) 0 1)))
+    (pool/finish target (tc/skips-of tally) (tc/fails-of tally))))
 
-;; The targets read the same fixture and write all build outputs in separate directories.
-(def- target-specs ((targets (list str)) (dir str) (fix str) (mode str)) -> (list (vec any)) (!io !fs !exec)
-  (if (null targets) nil
-    (let* ((target (car targets))
-           (scratch (cat dir "/" target))
-           (_ (sh/mkdir-p scratch)))
-      (cons (vec target (list (car (sys-argv)) "--target-worker" target scratch fix mode) (list (cons "TMPDIR" scratch)) nil 900)
-            (target-specs (cdr targets) dir fix mode)))))
-
-;; Consume exactly the submitted results in order; missing or additional results fail closed.
-(def- target-tally ((results (list (vec any))) (plan (list (vec any)))) -> i64 !io
-  (cond
-    ((null plan) (if (null results) 0 (progn (print-err "[FAIL] tokenizer: extra worker result") 1)))
-    ((null results) (print-err "[FAIL] tokenizer: missing worker result") 1)
-    (t (fx+ (report-job (car results) (at (car plan) 0) (at (car plan) 1))
-            (target-tally (cdr results) (cdr plan))))))
-
-;; Suite-owned scratch is removed even when scheduling or reporting raises an error.
-(def- run-targets ((jobs i64) (dir str) (fix str) (full bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (sh/with-temp-dir-in dir "jobs."
-    (lambda ((scratch str))
-      (let* ((plan (target-plan scratch full))
-             (results (sh/run-parallel jobs (target-specs (list "native" "aarch64" "wasm32") scratch fix
-                                                         (if full "--full" "--fast")))))
-        (target-tally results plan)))))
-
+;; Run the three targets on the one checked pool, stating what each target owes up front instead of auditing it.
+;; The expected map is frozen before the workers start; returns (failures . skips).
+(def- run-targets ((jobs i64) (dir str) (fix str) (full bool)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let ((prog (car (sys-argv))))
+    (pool/run-checked-pool "tokenizer" dir jobs (pool/max-deadline-ms) (pool/default-grace-ms)
+      (lambda ((root str)) (tok-workers root prog fix (if full "--full" "--fast")))
+      nil
+      (target-expected dir full))))
 ;; Entry point (supports --fast, --full, and --emit DIR for tests/tooling/run_sanitizers_test.aln).
-(def- run-cli ((argv (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((jobs (or (job-limit-loop argv nil) 4))
-         (args (suite-args argv))
+(def- run-cli ((jobs i64) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((invalid (invalid-mlm-clang))
          (emit-only (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (s/starts-with (car args) "--")) (cdr args) args))
@@ -868,28 +797,27 @@
          (_mk (sh/mkdir-p dir))
          (fix (cat dir "/tok_cases.bin"))
          (rs (emit-tok-fixture fix)))
-    (if emit-only
-      (progn (print "[PASS] tokenizer fixtures written") 0)
-      (let* ((f-exp (check-pretok-expectations (at rs 0) (at rs 1) (at rs 2)))
+    (cond
+      (emit-only (progn (print "[PASS] tokenizer fixtures written") 0))
+      (invalid (progn (print-err (cat "[FAIL] MLM_CLANG is not executable: " invalid)) 1))
+      (t (let* ((f-exp (check-pretok-expectations (at rs 0) (at rs 1) (at rs 2)))
              (_pe (if (fx= f-exp 0) (print "[PASS] tokenizer expectations: Family 1/2/3 pre-tokenizers, leftmost BPE and prefix specials") nil))
              (f-hos (check-tok-hostile))
              (f-l3 (check-l3-ascii-parity (at rs 0)))
              (f-ug (check-unicode-gen))
-             (targets (run-targets jobs dir fix full))
-             (tot (fx+ (fx+ f-exp (fx+ f-hos f-l3)) (fx+ f-ug targets)))
-             (fails (tc/fails-of tot))
-             (skips (tc/skips-of tot)))
+             (tol (run-targets jobs dir fix full))
+             (fails (fx+ (fx+ (fx+ (fx+ f-exp f-hos) f-l3) f-ug) (car tol)))
+             (skips (cdr tol)))
         (cond
           ((fx> fails 0) (print-err (cat "[FAIL] tokenizer: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] tokenizer: " (cat (str skips) " skipped check(s) above are NOT verified"))) 0)
-          (t (print "[PASS] tokenizer: all checks passed, 0 skipped") 0))))))
+          (t (print "[PASS] tokenizer: all checks passed, 0 skipped") 0)))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (pairp args) (equal (car args) "--target-worker")) (target-worker (cdr args)))
-      ((null (job-limit-loop args nil))
-       (print-err "usage: test_tokenizer.aln [--fast|--full|--emit] [--jobs N] SCRATCH_DIR") 2)
-      ((abi/layouts-ok-p "") (run-cli args))
-      (t 1))))
+      (t (match (pool/parse-jobs args 4)
+           ((res/Err e) (print-err "usage: test_tokenizer.aln [--fast|--full|--emit] [--jobs N] SCRATCH_DIR") 2)
+           ((res/Ok r) (if (abi/layouts-ok-p-strict "") (run-cli (car r) (cdr r)) 1)))))))
