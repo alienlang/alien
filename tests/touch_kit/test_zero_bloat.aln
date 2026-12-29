@@ -641,11 +641,20 @@
     (vec "ext/touch/ios/sdk/README.md" "17.0 /tmp/touch_kit.o")
     (vec "ext/touch/ios/sdk/README.md" "fails on `_am_touch_kit_attach`.")))
 
-;; What a protected file must still pass: `txt` with a space for each phrase that it may contain.
-(def- unmentioned ((path str) (txt str) (ms (list (tuple str str)))) -> str
+;; How many times `phrase` occurs in `txt`, counting from `i` and stopping once the count is above one.
+(def- phrase-count ((txt str) (phrase str) (i i64) (n i64)) -> i64
+  (let ((j (string-find txt phrase i)))
+    (cond ((< j 0) n) ((> n 0) (+ n 1)) (t (phrase-count txt phrase (+ j 1) (+ n 1))))))
+
+;; The added lines `txt` of a protected file, with a space for each phrase that the file may contain. A phrase is
+;; allowed only when the file after the change, `whole`, holds it exactly once, so an added second copy stays in
+;; `txt` and is refused. The scan itself never leaves the added lines: unchanged text and a pure rename add
+;; nothing, and a moved or reindented line is already gone from `txt`.
+(def- unmentioned ((path str) (txt str) (whole str) (ms (list (tuple str str)))) -> str
   (cond ((null ms) txt)
-        ((equal path (at (car ms) 0)) (unmentioned path (s/replace-all txt (at (car ms) 1) " ") (cdr ms)))
-        (t (unmentioned path txt (cdr ms)))))
+        ((and (equal path (at (car ms) 0)) (= (phrase-count whole (at (car ms) 1) 0 0) 1))
+         (unmentioned path (s/replace-all txt (at (car ms) 1) " ") whole (cdr ms)))
+        (t (unmentioned path txt whole (cdr ms)))))
 
 ;; Count the phrases that their file no longer contains, so none outlives its reason.
 (def- stale-mentions ((ms (list (tuple str str))) (fails i64)) -> i64 (!io !fs-ro !try)
@@ -656,7 +665,7 @@
 
 ;; True if a line that core adds to `path` is refused.
 (def- refused? ((path str) (line str) (idx (vec any))) -> bool
-  (not (null (scan-payload-for-tk-leak path (unmentioned path line (core-mentions)) "" idx))))
+  (not (null (scan-payload-for-tk-leak path (unmentioned path line line (core-mentions)) "" idx))))
 
 ;; A phrase opens its own file and nothing else: other words of the Kit, the same phrase in another file, and the rest of its line stay refused.
 (def- test-mentions ((idx (vec any))) -> i64 !io
@@ -670,7 +679,9 @@
             "the rest of a line with a phrase is scanned")
        (chk (and (refused? "ext/touch/ios/AMUIKitHost.h" hook idx) (refused? guide hook idx) (refused? dev "\"/touch_kit.o\"" idx)
                  (refused? dev "notifyCodeEpochCommitted" idx))
-            "a phrase counts in its own file only"))))
+            "a phrase counts in its own file only")
+       (chk (and (not (refused? guide "## TouchKit" idx)) (refused? guide "## TouchKit ## TouchKit" idx))
+            "an allowed phrase counts once, a second copy is refused"))))
 
 ;; Truncate diagnostic output to at most max-n bytes so failure lines stay compact.
 (def- clip-msg ((s0 str) (max-n i64)) -> str
@@ -1873,9 +1884,10 @@
                     (nonlegacy-added-lines raw-diff)
                     ""))
            (fsha (if (sh/file-p p) (sha256-file p) ""))
+           (whole (or (source-of p) ""))
            (af (if (null pf)
                  (scan-payload-for-tk-leak (cat "protected-path diff " p " vs " (sub base-sha 0 12))
-                                           (unmentioned p added (core-mentions)) fsha idx)
+                                           (unmentioned p added whole (core-mentions)) fsha idx)
                  pf))
            (f1 (if (null af) 0 (chk nil af))))
       (scan-changed-paths-loop (cdr paths) base-sha idx renames (+ fails f-rc f-nul f1)))))
@@ -2069,7 +2081,8 @@
   (list "ext/touch/web/fixture_core.mjs"
         "ext/touch/android/FixturePresenter.java"
         "ext/touch/android/Other.java"
-        "ext/touch/android/consumer-rules.pro" "ext/touch/android/renamed-rules.pro"))
+        "ext/touch/android/consumer-rules.pro" "ext/touch/android/renamed-rules.pro"
+        "ext/touch/ios/sdk/README.md"))
 
 ;; Exercise the real historical index and changed-file scanner in a minimal repository without production size floors.
 (def- fixture-probe ((base-sha str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -2350,11 +2363,13 @@
              (renamed "ext/touch/android/renamed-rules.pro")
              (leaf "(def special-leaf ((x i64)) -> i64 (return (+ x 1)))\n")
              (dirs (and (sh/mkdir-p (sh/dirname kit)) (sh/mkdir-p (sh/dirname core))
-                        (sh/mkdir-p (cat dir "/ext/touch_kit")) (sh/mkdir-p (cat dir "/ext/touch/android"))))
+                        (sh/mkdir-p (cat dir "/ext/touch_kit")) (sh/mkdir-p (cat dir "/ext/touch/android"))
+                        (sh/mkdir-p (cat dir "/ext/touch/ios/sdk"))))
              (init (fixture-git dir (list "init" "--quiet")))
              (_ (fixture-git dir (list "config" "core.hooksPath" "/dev/null")))
              (_ (write-file kit leaf)) (_ (write-file core "// core\n"))
              (_ (write-file (cat dir "/" rules) "-keep class com.alien.touch.kit.TouchKitAndroidAdapter { *; }\n"))
+             (_ (write-file (cat dir "/ext/touch/ios/sdk/README.md") "# Guide\n\n## TouchKit\n\nText.\n"))
              (setup (+ (chk dirs "format fixture mkdir failed") (chk (fx= (at init 0) 0) "format fixture init failed")
                        (commit-fixture dir "Kit leaf and existing consumer rule")))
              (base (s/trim (at (fixture-git dir (list "rev-parse" "HEAD")) 1))))
@@ -2376,6 +2391,15 @@
                  (_ (write-file (cat dir "/" renamed) "-keep class com.alien.touch.kit.TouchKitAndroidAdapter { *; }\nuse(special-leaf);\n"))
                  (novel (expect-fixture dir base "new Kit reference in renamed core file" "special-leaf"))
                  (_ (reset-fixture dir base))
+                 (_ (write-file (cat dir "/ext/touch/ios/sdk/README.md") "# Guide\n\n## TouchKit\n\nText.\n\n## TouchKit\n"))
+                 (second-heading (expect-fixture dir base "second allowed heading in the SDK guide" "TouchKit"))
+                 (_ (reset-fixture dir base))
+                 (_ (write-file (cat dir "/ext/touch/ios/sdk/README.md") "# Guide\n\nText.\n\n    ## TouchKit\n"))
+                 (moved-heading (expect-fixture dir base "allowed heading moved and reindented" ""))
+                 (_ (reset-fixture dir base))
+                 (_ (write-file (cat dir "/ext/touch/ios/sdk/README.md") "# Guide\n\n## TouchKit\n\nOther text.\n"))
+                 (kept-heading (expect-fixture dir base "unrelated edit beside an allowed heading" ""))
+                 (_ (reset-fixture dir base))
                  (sp (fixture-git dir (list "sparse-checkout" "set" "--no-cone" "/lib/touch_kit/" "/ext/touch_kit/")))
                  (sparse (expect-fixture dir base "sparse checkout omits ext/touch" ""))
                  (absent (chk (not (sh/exists-p (cat dir "/ext/touch"))) "sparse fixture did not omit ext/touch"))
@@ -2384,7 +2408,7 @@
                  (_ (commit-fixture dir "tracked core symlink"))
                  (_ (fixture-git dir (list "sparse-checkout" "set" "--no-cone" "/lib/touch_kit/" "/ext/touch_kit/")))
                  (symlink (expect-fixture dir base "tracked symlink outside sparse checkout" "tracked symlink")))
-            (+ typed kt rs data rename novel sparse absent symlink
+            (+ typed kt rs data rename novel second-heading moved-heading kept-heading sparse absent symlink
                (chk (and (fx= (at mv 0) 0) (fx= (at sp 0) 0) (fx= (at link 0) 0)) "format fixture operation failed"))))))))
 
 ;; Accept --base explicitly; reject malformed/unknown options rather than silently auditing another baseline.
