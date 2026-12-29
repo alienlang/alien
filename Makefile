@@ -5611,14 +5611,12 @@ test-repo-template: build/alien-compiler build/alien build/alien-run build/alien
 # Also replays a stalled package mirror against the package steps of ten jobs (a few seconds, no network).
 # Also checks that the Lean shard plan runs every `verify` prerequisite and mutant slice exactly once.
 # Also runs the script of the `changes` job offline: whatever it cannot tell must route to the full matrix.
-# docs_readers_test.aln fails when a program starts to name docs that the job counts as quick.
 check-ci-coverage: build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/tooling/apt_stall_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/plan_lean_shards.aln --self-test
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/changes_job_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/ci/docs_readers_test.aln
 
 # Fast zero-Lean parallel extraction-drift gate covering 100% of mechanically extracted Lean files and scripts.
 # Respects JOBS / VERIFY_JOBS and LEAN_EXTRACT_ARGS (e.g., --files, --changed-from, --verify-affected-lean).

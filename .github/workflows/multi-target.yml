@@ -8,13 +8,11 @@
 # Architecture (parallel fan-out with a docs-only fast path; all Multi-Target CI suites, Stage-0 cold bootstrap,
 # exact Stage-2 == Stage-3 fixed-point, and independent warm == cold SHA-256 provenance checks preserved; 30-shard
 # Lean 4.36.0 verification runs in `.github/workflows/lean-verify.yml`):
-#   changes                   compares names and modes via `git diff --no-renames --ignore-submodules=none --raw -z` with
-#                             a short list of docs that no test outside `docs-fast` reads. A push to `main` is also
-#                             compared with the last commit whose full matrix is green, since it may have replaced a
-#                             waiting code push. Tags, `workflow_dispatch` and anything unknown run full CI.
-#   docs-fast                 fast gate on commits with quick docs only (`sync-doc-links`, `update-bench-docs`,
-#                             GIF check, and post-push `check_pre_push` audit on pushes to `main`) using
-#                             exact-hash cold-bootstrapped tools; bootstraps on cache miss.
+#   changes                   compares the names and modes that a pull request changes with a short list of docs, via
+#                             `git diff --no-renames --ignore-submodules=none --raw -z`. Pushes, tags,
+#                             `workflow_dispatch` and anything unknown run full CI.
+#   docs-fast                 fast gate on pull requests with quick docs only (`sync-doc-links`, `update-bench-docs`,
+#                             GIF check) using exact-hash cold-bootstrapped tools; bootstraps on cache miss.
 #   bootstrap-and-crossbuild  warm-seeded Stage-1 -> Stage-2 -> Stage-3 exact fixed point (falls back to cold
 #                             `stage0_vm` on miss/failure), parallel `make -j$(nproc) tools`,
 #                             cross-builds AArch64 Linux & Apple artifacts (including `stage1_macos.o` and native
@@ -26,7 +24,8 @@
 #                             publishes the exact-hash docs-fast cache, which also seeds `bootstrap-and-crossbuild`, and
 #                             uploads `cold-toolchain.sha256`.
 #   core-and-mt               downloads `linux-x64-build`: Core gates (Phase 0, air-m2, templates-check, air-m5a, examples,
-#                             test-hygiene, ci-coverage, `check_pre_push --self-test`, offline installer tests, NEON/SDOT,
+#                             test-hygiene, ci-coverage, `update-bench-docs --check`, `check_pre_push --self-test`,
+#                             offline installer tests, NEON/SDOT,
 #                             side by side via `tools/ci/run_gates.aln`, plus post-push
 #                             `check_pre_push` audit on pushes to `main`), and the multi-target helpers.
 #                             (Trusted-toolchain PR enforcement lives in `tools/ci/pre-push-gate.yml`.)
@@ -63,7 +62,7 @@
 #                             exports come only from the objects' own `.drectve`, runs them, and tests `install.ps1`
 #                             under Windows PowerShell 5.1 and PowerShell 7. Green actors: `windows-acr.yml`.
 #   lean-provenance-gate      downloads `linux-x64-build`: runs on code-changing PRs, `v*` release tags, and
-#                             `push: [main]` (docs-only commits take `docs-fast`); while GitHub queue-depth-1
+#                             `push: [main]` (docs-only PRs take `docs-fast`); while GitHub queue-depth-1
 #                             may coalesce pending `main` runs without cancelling an in-progress `main` run,
 #                             `lean-provenance-gate` (SHA-256-pinned in `bench/verify/rv_provenance.aln`)
 #                             compares PRs against `pull_request.base.sha` and non-PR runs against every
@@ -111,9 +110,6 @@ jobs:
     name: Detect changed paths
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
     outputs:
       code: ${{ steps.filter.outputs.code }}
       docs_only: ${{ steps.filter.outputs.docs_only }}
@@ -128,8 +124,6 @@ jobs:
         id: filter
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before || '' }}
           PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
@@ -140,7 +134,6 @@ jobs:
           }
           # Anything unknown ends here: the full matrix always runs unless every check below passes.
           full() { route true false "$1: running full Multi-Target CI"; }
-          api() { timeout 20 gh api "$@" < /dev/null; }
 
           # A fetch without blobs would let later git commands download whatever they miss, history included.
           export GIT_NO_LAZY_FETCH=1
@@ -162,7 +155,7 @@ jobs:
               # Mode before, mode after: 000000 is no file, and anything else here is a symlink or a submodule.
               [[ "$entry" =~ ^:(000000|100644|100755)\ (000000|100644|100755)\  ]] \
                 || full "Entry that is or was no regular file changed since $base ($shown)"
-              # Only docs that no test outside docs-fast reads are quick. tools/ci/docs_readers_test.aln fails when one does.
+              # A test outside docs-fast may still read one of these pages. The full run of the push to main covers that.
               case "$f" in
                 docs/CHANGELOG.md|docs/changelog/*.md|docs/reports/*.md|docs/agents/*.md|docs/agent-roles/*.md) ;;
                 *) full "Path that needs the full matrix changed since $base ($shown)" ;;
@@ -172,81 +165,10 @@ jobs:
             [ -z "$entry" ] || full "Diff since $base ends early"
           }
 
-          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
-            pull_request:*)
-              require_docs_only_since "$PR_BASE"
-              route false true "Only quick docs in this pull request: routing to docs-fast"
-              ;;
-            push:refs/heads/main) require_docs_only_since "$BEFORE" ;;
-            *) full "Neither a pull request nor a push to main" ;;
-          esac
-
-          # This push to main changes quick docs only, but it may have replaced a waiting push whose code never ran. So also
-          # compare with the newest commit on main whose full matrix is green. A red run doesn't count: a job stops at its
-          # first failed step, so the suites after it never ran. Neither does a manual run, which skips the push policy audit.
-          runs=$(api "repos/${GITHUB_REPOSITORY}/actions/workflows/multi-target.yml/runs?branch=main&status=success&per_page=100") \
-            || full "Cannot list green runs"
-          cands=$(jq -ers --arg repo "$GITHUB_REPOSITORY" '
-            if length != 1 then error("not one answer") else .[0] end
-            | if (type != "object") or ((.workflow_runs | type) != "array") or ((.total_count | type) != "number")
-               or (.workflow_runs | length) != ([.total_count, 100] | min) then
-              error("invalid workflow_runs response")
-            elif any(.workflow_runs[];
-                     any(.id, .run_number; (type != "number") or . < 1 or floor != .)
-                     or ((.head_sha | type) != "string") or (.head_sha | test("\\A[0-9a-f]{40}\\z") | not)
-                     or ((.path | type) != "string") or (.path | split("@")[0]) != ".github/workflows/multi-target.yml") then
-              error("malformed workflow_run item")
-            else
-              [.workflow_runs[]
-               | select(.repository.full_name == $repo and .head_repository.full_name == $repo and .head_branch == "main"
-                        and .event == "push" and .status == "completed" and .conclusion == "success")]
-              | sort_by(-.run_number, -.id) | .[] | "\(.id) \(.head_sha)"
-            end' <<< "$runs") || full "Run list is malformed or has no green run on main"
-
-          # Every job of this workflow, shards included. Only quick docs changed since a run that counts, so it had the same jobs.
-          want=$(sed -n 's/^    name: //p' .github/workflows/multi-target.yml | jq -Rnc '
-            [inputs | (capture("^(?<a>.*[(]shard )[$][{][{] matrix[.]shard [}][}](?<b>/(?<n>[0-9]+)[)])$") // {a: .}) as $j
-             | if $j.n then range($j.n | tonumber) | "\($j.a)\(.)\($j.b)" else $j.a end] | sort') || full "Cannot read the job names"
-
-          tested=""
-          looked=0
-          while read -r rid sha; do
-            looked=$((looked + 1))
-            if [ "$looked" -gt 30 ] || [ "$SECONDS" -gt 120 ]; then
-              full "No full run among the newest $((looked - 1)) green runs"
-            fi
-            jobs=$(api "repos/${GITHUB_REPOSITORY}/actions/runs/${rid}/jobs?filter=latest&per_page=100") \
-              || full "Cannot list the jobs of run $rid"
-            # A green full run skipped docs-fast alone. One page must hold every job, so if this workflow ever has more than 100
-            # jobs, every docs push runs the full matrix until this reads more pages. The run id is enough for a rerun: all its
-            # attempts test the same commit, and each job may be listed only once, with success as its latest result.
-            full_run=$(jq -ers --argjson want "$want" --argjson rid "$rid" --arg sha "$sha" '
-              if length != 1 then error("not one answer") else .[0] end
-              | if ((.jobs | type) != "array") or (.total_count != (.jobs | length))
-                 or any(.jobs[]; ((.name | type) != "string") or ((.conclusion | type) != "string") or .status != "completed"
-                                 or .run_id != $rid or .head_sha != $sha) then
-                error("invalid jobs response")
-              else
-                "Docs & SVG fast gate (<1 min cached)" as $docs
-                | if ($want | index($docs)) != null and ([.jobs[].name] | sort) == $want
-                     and all(.jobs[]; .conclusion == (if .name == $docs then "skipped" else "success" end))
-                  then "yes" else "no" end
-              end' <<< "$jobs") || full "Job list of run $rid is malformed"
-            if [ "$full_run" = "yes" ]; then
-              tested="$sha"
-              break
-            fi
-          done <<< "$cands"
-          [ -n "$tested" ] || full "No full run among $looked green runs"
-
-          require_docs_only_since "$tested"
-          head=$(git rev-parse --verify HEAD) || full "Cannot resolve HEAD"
-          order=$(api "repos/${GITHUB_REPOSITORY}/compare/${tested}...${head}?per_page=1") || full "Cannot compare $tested with HEAD"
-          jq -es --arg base "$tested" \
-            'length == 1 and (.[0] | .status == "ahead" and (.ahead_by | type == "number" and . >= 1 and floor == .)
-             and .behind_by == 0 and .merge_base_commit.sha == $base)' \
-            <<< "$order" > /dev/null || full "Last green commit $tested is not an ancestor of HEAD"
-          route false true "Only quick docs since $tested, the last commit with a green full run: routing to docs-fast"
+          # Every push runs the full matrix. It may have replaced a waiting push whose code never ran.
+          [ "$GITHUB_EVENT_NAME" = pull_request ] || full "Not a pull request"
+          require_docs_only_since "$PR_BASE"
+          route false true "Only quick docs in this pull request: routing to docs-fast"
 
   docs-fast:
     name: Docs & SVG fast gate (<1 min cached)
@@ -313,33 +235,6 @@ jobs:
           build/alien-run --lib-dir lib tools/scripts/update-bench-docs.aln --check
           build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln --check
           build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test
-
-      - name: Pure-Alien pre-push policy audit (docs-only push to main)
-        if: github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000'
-        shell: bash
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-          ALIEN_ALLOWED_AUTHOR_EMAILS: ${{ vars.ALIEN_ALLOWED_AUTHOR_EMAILS }}
-        run: |
-          set -euo pipefail
-          # Post-push audit on main (trusted-toolchain PR enforcement lives in tools/ci/pre-push-gate.yml).
-          if ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-            git fetch --no-tags origin "$BEFORE_SHA"
-          fi
-          # Fail closed if any .aln or .als file entered docs-fast (docs-fast cache omits build/alien-fmt).
-          aln_changed=$(git diff --no-renames --name-only "$BEFORE_SHA" "$HEAD_SHA" -- '*.aln' '*.als')
-          test -z "$aln_changed"
-          TRUSTED_DIR=$(mktemp -d)
-          trap 'rm -rf -- "$TRUSTED_DIR"' EXIT
-          git cat-file -e "${BEFORE_SHA}:tools/scripts/check_pre_push.aln"
-          git archive "$BEFORE_SHA" -- lib tools/scripts | tar -x -C "$TRUSTED_DIR"
-          export PATH="$PWD/build:$PATH"
-          # ALIEN_ALLOW_README=1: docs-owner README updates legitimately land on main and are checked
-          # by update-bench-docs.aln --check and check_pre_push's exact 2-column README-ICON-TABLE check.
-          ALIEN_ALLOW_README=1 build/alien-run --lib-dir "$TRUSTED_DIR/lib" \
-            "$TRUSTED_DIR/tools/scripts/check_pre_push.aln" \
-            --base "$BEFORE_SHA" --head "$HEAD_SHA" --trusted-ref "$BEFORE_SHA" --require-ff
 
   bootstrap-and-crossbuild:
     name: Linux x86-64 bootstrap (Stage-2 == Stage-3), tools & cross-target artifacts
@@ -955,6 +850,7 @@ jobs:
             'examples@300: make examples' \
             'test-hygiene@120: make check-test-hygiene' \
             'ci-coverage@120: make check-ci-coverage' \
+            'bench-docs@120: build/alien-run --lib-dir lib tools/scripts/update-bench-docs.aln --check' \
             'release-install@300: build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln'
 
       # A plain line, because the coverage check reads `make test-*` targets only there. It takes a few seconds.

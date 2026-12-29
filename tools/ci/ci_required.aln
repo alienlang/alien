@@ -39,6 +39,7 @@
       (cons "core-and-mt" "make check-test-hygiene")
       (cons "core-and-mt" "make check-ci-coverage")
       (cons "core-and-mt" "make check-lean-extraction")
+      (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/update-bench-docs.aln --check")
       (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test")
       (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln")
       (cons "core-and-mt" "build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest")
