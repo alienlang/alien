@@ -1,0 +1,1699 @@
+;;; tests/ml/rt_aln/cuda_ffi_ops_bridge/cuda_ffi_ops_bridge_test.aln -- Strict mock-driver
+;;; tests for the remaining-operations C-FFI bridge.
+;;;
+;;; The mock isn't a rubber stamp. It knows every operation the bridge may
+;;; send and how many arguments each one takes, refuses handle zero and
+;;; wrapping or null byte ranges, records every driver call, and can fail a
+;;; named operation or drain with a chosen CUDA status. That strictness is
+;;; what makes the poison checks meaningful: after a fatal status the suite
+;;; proves the driver call count doesn't move at all.
+
+(import cuda_ffi_ops_bridge)
+(import str :as s)
+(import cuda_ffi_ops_plans)
+(import cuda_ffi_ops_optim_dw)
+
+;; A mock driver behind one mutable handle.
+(struct Mock (h i64))
+
+;; Reads mock state.
+(def- st ((d Mock)) -> any !ffi (ffi-handle-get (mock-h d)))
+;; Replaces mock state.
+(def- st! ((d Mock) (m any)) -> bool !ffi (ffi-handle-set (mock-h d) m) t)
+;; One state field.
+(def- getf ((d Mock) (k str)) -> any !ffi (get (st d) k))
+;; Sets one state field.
+(def- setf! ((d Mock) (k str) (v any)) -> bool !ffi (st! d (put (st d) k v)))
+;; Counts one driver call and logs it.
+(def- tick! ((d Mock) (s str)) -> bool !ffi
+  (setf! d "calls" (+ (getf d "calls") 1))
+  (setf! d "log" (cons s (getf d "log"))))
+;; The log in call order.
+(def- logs ((d Mock)) -> any !ffi (reverse (getf d "log")))
+;; Whether a log event contains text.
+(def- logged? ((d Mock) (s str)) -> bool !ffi (any-contains (logs d) s))
+;; Whether any string contains another.
+(def- any-contains ((xs any) (s str)) -> bool
+  (and (not (null xs)) (or (>= (string-find (car xs) s 0) 0)
+                           (any-contains (cdr xs) s))))
+;; Counts log events containing text.
+(def- log-count ((d Mock) (s str)) -> i64 !ffi (count-contains (logs d) s 0))
+;; The counting walk.
+(def- count-contains ((xs any) (s str) (n i64)) -> i64
+  (if (null xs) n
+    (count-contains (cdr xs) s (if (>= (string-find (car xs) s 0) 0) (+ n 1) n))))
+
+;; True, for tests whose tally parameter shadows the literal.
+(def- yes () -> bool t)
+;; Records one check.
+(def- chk ((t Mock) (name str) (ok bool)) -> bool !ffi
+  (setf! t "n" (+ (getf t "n") 1))
+  (if ok ok (setf! t "bad" (cons name (getf t "bad")))))
+;; Checks equality and names the values when it fails.
+(def- eq! ((t Mock) (name str) (a any) (b any)) -> bool !ffi
+  (chk t (cat name " got=" (str a) " want=" (str b)) (equal a b)))
+;; Status of a bridge answer.
+(def- rc ((r any)) -> any (opsresult-status (car r)))
+;; Error text of a bridge answer.
+(def- msg ((r any)) -> any (opsresult-msg (car r)))
+
+;; A CUDA or CPU mock with sensible defaults.
+(def- new-mock ((cuda bool)) -> Mock !ffi
+  (make-mock
+    (ffi-handle-new
+      (map "sid" 42 "cuda" cuda "loaded" cuda "poisoned" nil "capturing" nil
+           "stuck" nil "metal" nil "vulkan" nil "user" nil "dlpack" nil
+           "ctx" t "bind" nil "stream" 4096 "capture" 0 "join" 0 "sync" 0
+           "join-vals" nil "sync-vals" nil
+           "tensors" nil "plans" nil "log" nil "calls" 0 "next" 9000
+           "fault-op" "" "fault-skip" 0 "fault-cuda" 0 "fault-status" 0
+           "fault-code" "" "fault-msg" "" "fault-values" nil "fault-outs" nil "fault-out" 0
+           "dw-values" (list 0 0 7 3) "n" 0 "bad" nil))))
+;; The session snapshot the mock describes.
+(def- session ((d Mock)) -> OpsSession !ffi
+  (make-opssession (getf d "sid") (getf d "cuda") (getf d "loaded") (getf d "poisoned")
+                   (getf d "capturing") (getf d "stuck") (getf d "metal")
+                   (getf d "vulkan") (getf d "user") (getf d "dlpack")
+                   (getf d "ctx") (getf d "bind") (getf d "stream")))
+;; Queues one fault for an operation after skip successes.
+(def- fault! ((d Mock) (op str) (skip i64) (cuda i64) (status i64)
+              (code str) (m str) (vs any)) -> bool !ffi
+  (setf! d "fault-op" op) (setf! d "fault-skip" skip)
+  (setf! d "fault-cuda" cuda) (setf! d "fault-status" status)
+  (setf! d "fault-code" code) (setf! d "fault-msg" m)
+  (setf! d "fault-values" vs))
+;; Queues one fault with an explicit lone output handle.
+(def- fault-out! ((d Mock) (op str) (skip i64) (cuda i64) (status i64)
+                 (code str) (m str) (vs any) (o int)) -> bool !ffi
+  (fault! d op skip cuda status code m vs)
+  (setf! d "fault-out" o))
+;; Takes the queued fault for an operation, or nil.
+(def- take-fault ((d Mock) (op str)) -> any !ffi
+  (cond ((not (equal (getf d "fault-op") op)) nil)
+        ((> (getf d "fault-skip") 0)
+         (setf! d "fault-skip" (- (getf d "fault-skip") 1)) nil)
+        (t (let ((r (make-opsreply (getf d "fault-cuda") (getf d "fault-status")
+                                   (getf d "fault-code") (getf d "fault-msg")
+                                   (getf d "fault-out") (getf d "fault-outs") (getf d "fault-values"))))
+             (setf! d "fault-op" "") (setf! d "fault-outs" nil) (setf! d "fault-out" 0) r))))
+
+;; Adds a tensor and returns its handle. Addresses stay explicit so tests
+;; can place tensors high, adjacent or overlapping on purpose.
+(def- add! ((d Mock) (h int) (dt i64) (n int) (addr int) (flags i64))
+    -> int !ffi
+  (setf! d "tensors"
+         (cons (make-opsslot t h dt n (* n (ops-dtype-size dt))
+                             (* n (ops-dtype-size dt)) addr flags)
+               (getf d "tensors")))
+  h)
+;; A plain tensor on the session's backend.
+(def- ten! ((d Mock) (h int) (dt i64) (n int) (addr int)) -> int !ffi
+  (add! d h dt n addr (if (getf d "cuda") 16 0)))
+;; Finds a tensor by handle.
+(def- find-slot ((xs any) (h int)) -> any
+  (cond ((null xs) (ops-slot-absent))
+        ((= (opsslot-handle (car xs)) h) (car xs))
+        (t (find-slot (cdr xs) h))))
+;; Adds a plan with known output shapes.
+(def- plan! ((d Mock) (id int) (ni int) (no int)) -> bool !ffi
+  (setf! d "plans"
+         (cons (make-opsplan t id ni no (rep no 0) (rep no 4) (rep no 16)
+                             (list 3 1 1 0 2 10 4 6 1)
+                             (list 3 1 5 2 7 1 0 4 9) (indices ni 0) nil)
+               (getf d "plans"))))
+;; Non-TBE use indices for an ordinary mock plan.
+(def- indices ((n int) (i int)) -> (list int)
+  (if (>= i n) nil (cons i (indices n (+ i 1)))))
+;; Repeats a value.
+(def- rep ((n int) (v int)) -> (list int)
+  (if (<= n 0) nil (cons v (rep (- n 1) v))))
+;; Finds a plan by id.
+(def- find-plan ((xs any) (id int)) -> any
+  (cond ((null xs) (ops-plan-absent))
+        ((= (opsplan-id (car xs)) id) (car xs))
+        (t (find-plan (cdr xs) id))))
+
+;; A strict refusal from the mock itself.
+(def- strict ((m str)) -> OpsReply (make-opsreply 0 -5 "ERR_INTERNAL" m 0 nil nil))
+;; A plain engine success.
+(def- good ((out int) (outs (list int)) (vs (list int))) -> OpsReply
+  (make-opsreply 0 0 "" "" out outs vs))
+;; True when every handle in a span is nonzero.
+(def- nonzero? ((xs (list int))) -> bool
+  (or (null xs) (and (> (car xs) 0) (nonzero? (cdr xs)))))
+;; The arguments an operation must carry, or -1 for an unknown operation.
+(def- want-args ((op str) (a (list int))) -> int
+  (cond ((equal op "plan_run") (+ 4 (ops-at-n 2 a) (ops-at-n 3 a)))
+        ((or (equal op "plan_run_handles") (equal op "plan_run_repeat"))
+         (+ 5 (ops-at-n 3 a) (ops-at-n 4 a)))
+        ((equal op "plan_sync_io")
+         (+ 8 (ops-at-n 3 a) (ops-at-n 7 a) (if (= (ops-at-n 4 a) 1) (* 2 (ops-at-n 3 a)) 0)
+            (if (= (ops-at-n 5 a) 1) (* 2 (ops-at-n 1 a)) 0)))
+        ((equal op "plan_run_ptrs") (+ 6 (* 4 (ops-at-n 3 a)) (* 4 (ops-at-n 4 a))))
+        ((equal op "ext_verb") 2)
+        ((or (equal op "adam_clippy_step") (equal op "adam_clippy_v3_step")) 18)
+        ((equal op "shampoo_create") 5)
+        ((equal op "shampoo_step") 10)
+        ((equal op "shampoo_destroy") 1)
+        ((equal op "rowwise_adagrad_step") 10)
+        ((equal op "kv_pool_apply") 10)
+        ((equal op "paged_attn") 16)
+        ((equal op "qgemm") 6)
+        ((equal op "dw_open") (+ 16 (ops-at-n 13 a) (ops-at-n 14 a)))
+        ((equal op "dw_next_batch") 8)
+        ((equal op "dw_close") 1)
+        (t -1)))
+;; Pointer ranges of a pointer plan run, checked the way a driver would.
+(def- ptrs-bad? ((a (list int)) (i int) (n int)) -> bool
+  (cond ((>= i n) nil)
+        (t (let* ((o (+ 6 (* 4 i))) (p (ops-at-n o a))
+                  (bytes (* (ops-at-n (+ o 1) a) (ops-dtype-size (ops-at-n (+ o 2) a)))))
+             (or (not (ops-range-ok? p bytes)) (ptrs-bad? a (+ i 1) n))))))
+;; Fresh output handles for a plan.
+(def- fresh! ((d Mock) (n int)) -> (list int) !ffi
+  (if (<= n 0) nil
+    (let ((h (getf d "next")))
+      (setf! d "next" (+ h 1)) (ten! d h 0 4 (* h 65536)) (cons h (fresh! d (- n 1))))))
+
+;; Runs one strict engine operation.
+(def- mock-exec ((d Mock) (op str) (a (list int)) (text str)) -> OpsReply !ffi
+  (tick! d (cat "exec " op " " (str a) " " text))
+  (let ((f (take-fault d op)))
+    (cond
+      ((not (null f)) f)
+      ((< (want-args op a) 0) (strict (cat "unknown op " op)))
+      ((not (= (len a) (want-args op a))) (strict (cat "arg count for " op)))
+      ((and (equal op "plan_run_ptrs") (ptrs-bad? a 0 (+ (ops-at-n 3 a) (ops-at-n 4 a))))
+       (strict "wrapping or null range"))
+      ((and (or (equal op "qgemm") (equal op "shampoo_step"))
+            (not (nonzero? (ops-take-n a 3))))
+       (strict "handle zero"))
+      (t (mock-go d op a text)))))
+;; The per-operation answers of the mock.
+(def- mock-go ((d Mock) (op str) (a (list int)) (text str)) -> OpsReply !ffi
+  (cond
+    ((or (equal op "plan_run") (equal op "plan_run_handles")
+         (equal op "plan_run_repeat") (equal op "plan_sync_io"))
+     (let ((pl (find-plan (getf d "plans") (ops-at-n 0 a))))
+       (cond ((not (opsplan-present pl)) (strict "unknown plan"))
+             ((and (not (equal op "plan_run")) (not (equal op "plan_sync_io"))
+                   (> (ops-at-n 4 a) 0))
+              (good 0 (ops-drop-n a (+ 5 (ops-at-n 3 a))) nil))
+             ((equal op "plan_sync_io")
+              (good 0 (fresh! d (opsplan-n-out pl)) (rep (opsplan-n-out pl) 16)))
+             (t (good 0 (fresh! d (opsplan-n-out pl)) nil)))))
+    ((equal op "ext_verb")
+     (if (or (>= (string-find text "GO" 0) 0) (>= (string-find text "ADD" 0) 0))
+       (good 0 nil nil)
+       (make-opsreply 0 -5 "ERR_PARSE" "not an extension verb" 0 nil nil)))
+    ((equal op "shampoo_create") (good 500 nil (list 0)))
+    ((or (equal op "adam_clippy_step") (equal op "adam_clippy_v3_step")
+         (equal op "shampoo_step") (equal op "rowwise_adagrad_step"))
+     (good 0 nil (list 0)))
+    ((or (equal op "paged_attn") (equal op "qgemm")) (good 8000 nil nil))
+    ((equal op "dw_open") (good 600 nil nil))
+    ((equal op "dw_next_batch") (good 0 nil (getf d "dw-values")))
+    ((equal op "dw_close") (good 0 nil (getf d "dw-values")))
+    (t (good 0 nil nil))))
+
+(impl (OpsDriver Mock !ffi)
+  ;; Enters the one live session handle.
+  (def ops-enter ((d Mock) (h int) (closed bool))
+      -> (pair OpsResult OpsSession) !ffi
+    (tick! d (cat "enter " (str h) (if closed " ro" "")))
+    (if (= h 777) (cons (ops-ok) (session d))
+      (cons (ops-err -3 "ERR_CLOSED handle is not the live runtime")
+            (ops-session-empty))))
+  ;; The configured capture state.
+  (def ops-capture-state ((d Mock)) -> i64 !ffi
+    (tick! d "capture-state") (getf d "capture"))
+  ;; Tensor lookup, with stale and zero handles absent.
+  (def ops-lookup ((d Mock) (h int) (peek bool)) -> OpsSlot !ffi
+    (tick! d (cat "lookup " (str h)))
+    (if (<= h 0) (ops-slot-absent) (find-slot (getf d "tensors") h)))
+  ;; Plan lookup.
+  (def ops-plan ((d Mock) (id int)) -> OpsPlan !ffi
+    (tick! d (cat "plan " (str id))) (find-plan (getf d "plans") id))
+  ;; One engine operation.
+  (def ops-exec ((d Mock) (op str) (a (list int)) (text str)) -> OpsReply !ffi
+    (mock-exec d op a text))
+  ;; Poisons the mock session.
+  (def ops-poison ((d Mock)) -> bool !ffi
+    (tick! d "poison") (setf! d "poisoned" (yes)))
+  ;; Joins asynchronous work.
+  (def ops-join-async ((d Mock)) -> i64 !ffi
+    (tick! d "join")
+    (let ((vs (getf d "join-vals")))
+      (if (null vs) (getf d "join")
+        (progn (setf! d "join-vals" (cdr vs)) (car vs)))))
+  ;; Syncs a stream.
+  (def ops-sync ((d Mock) (s int)) -> i64 !ffi
+    (tick! d (cat "sync " (str s)))
+    (let ((vs (getf d "sync-vals")))
+      (if (null vs) (getf d "sync")
+        (progn (setf! d "sync-vals" (cdr vs)) (car vs)))))
+  ;; Frees a handle, refusing zero.
+  (def ops-free ((d Mock) (h int)) -> bool !ffi
+    (tick! d (cat "free " (str h))) (> h 0)))
+
+;; A present caller array.
+(def- ints ((xs (list int))) -> OpsInts (make-opsints t xs))
+;; A null caller array.
+(def- no-ints () -> OpsInts (make-opsints nil nil))
+;; A CUDA mock with one two-input, two-output plan and ordinary tensors.
+(def- plan-mock () -> Mock !ffi
+  (let ((d (new-mock (yes))))
+    (plan! d 7 2 2)
+    (ten! d 11 0 4 65536) (ten! d 12 0 4 69632)
+    (ten! d 21 0 4 73728) (ten! d 22 0 4 77824)
+    d))
+
+;; Plan argument order, counts, reuse rules and statistics.
+(def- test-plans ((q Mock)) -> bool !ffi
+  (let* ((d (plan-mock)) (z (ops-state-new)))
+    (eq! q "plan_run bad buffers"
+         (rc (ffi-plan-run d z 777 7 (no-ints) 2 (no-ints) 0 (ints nil) 2 t)) -1)
+    (eq! q "bad buffers made no driver call" (getf d "calls") 0)
+    (let ((r (ffi-plan-run d z 777 99 (ints (list 11 12)) 2 (no-ints) 0
+                           (ints nil) 2 t)))
+      (eq! q "plan_run unknown is rpc" (rc r) -5)
+      (eq! q "plan_run unknown text" (msg r) "ERR_INVALID_ARG unknown plan_id"))
+    (let ((r (ffi-plan-run d z 777 7 (ints (list 11 12)) 2 (no-ints) 0
+                           (ints nil) 1 t)))
+      (eq! q "plan_run too small" (rc r) -4)
+      (eq! q "plan_run needed count" (opsresult-values (car r)) (list 2))
+      (chk q "too small didn't run" (not (logged? d "exec plan_run"))))
+    (let ((r (ffi-plan-run d z 777 7 (ints (list 11 12)) 2 (ints (list 11)) 1
+                           (ints nil) 2 t)))
+      (eq! q "plan_run ok" (rc r) 0)
+      (eq! q "plan_run count" (opsresult-values (car r)) (list 2))
+      (eq! q "plan_run outs" (len (opsresult-outs (car r))) 2))
+    (eq! q "direct unknown is inval"
+         (rc (ffi-plan-run-handles d z 777 99 (ints (list 11 12)) 2 (ints nil) 2 t 0)) -1)
+    (eq! q "direct negative id is args"
+         (rc (ffi-plan-run-handles d z 777 -1 (ints nil) 0 (ints nil) 0 t 0)) -1)
+    (let ((r (ffi-plan-run-handles d z 777 7 (ints (list 11)) 1 (ints nil) 2 t 0)))
+      (eq! q "input count" (msg r) "ERR_INVALID_ARG plan expects 2 inputs, got 1"))
+    (let ((r (ffi-plan-run-handles d z 777 7 (ints (list 11 12)) 2 (ints nil) 1 t 0)))
+      (eq! q "max_out count" (opsresult-values (car r)) (list 2)))
+    (eq! q "stale input index"
+         (msg (ffi-plan-run-handles d z 777 7 (ints (list 11 77)) 2 (ints nil) 2 t 0))
+         "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index 1")
+    (eq! q "zero input"
+         (rc (ffi-plan-run-handles d z 777 7 (ints (list 0 12)) 2 (ints nil) 2 t 0)) -7)
+    (eq! q "bad flags"
+         (rc (ffi-plan-run-handles d z 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 8)) -1)
+    (let ((r (ffi-plan-run-handles d z 777 7 (ints (list 11 12)) 2
+                                   (ints (list 21 22)) 2 t 4)))
+      (eq! q "reuse ok" (rc r) 0)
+      (eq! q "reuse outs" (opsresult-outs (car r)) (list 21 22)))
+    (eq! q "duplicate reuse"
+         (rc (ffi-plan-run-handles d z 777 7 (ints (list 11 12)) 2
+                                   (ints (list 21 21)) 2 t 4)) -1)
+    (add! d 23 0 4 81920 18)
+    (eq! q "readonly reuse"
+         (rc (ffi-plan-run-handles d z 777 7 (ints (list 11 12)) 2
+                                   (ints (list 23 22)) 2 t 4)) -1)
+    (ten! d 24 8 4 86016)
+    (eq! q "reuse dtype"
+         (rc (ffi-plan-run-handles d z 777 7 (ints (list 11 12)) 2
+                                   (ints (list 24 22)) 2 t 4)) -8)
+    (eq! q "stats" (opsresult-values (car (ffi-plan-stats d z 777 7 t)))
+         (list 3 1 1 0 2 10 4 6 1))
+    (eq! q "patch stats" (opsresult-values (car (ffi-plan-patch-stats d z 777 7 t)))
+         (list 3 1 5 2 7 1 0 4 9))
+    (eq! q "stats null out" (rc (ffi-plan-stats d z 777 7 nil)) -1)
+    (eq! q "stats unknown" (rc (ffi-plan-stats d z 777 99 t)) -1)
+    (eq! q "closed session" (rc (ffi-plan-stats d z 1 7 t)) -3)))
+
+;; Repeat steps, rollback, sync I/O ranges and capture.
+(def- test-repeat-io ((q Mock)) -> bool !ffi
+  (let* ((d (plan-mock)) (z (ops-state-new)))
+    (ten! d 13 0 4 90000) (ten! d 14 0 4 95000)
+    (let ((r (ffi-plan-run-repeat d z 777 7 3 (ints (list 11 12 13 14 11 12))
+                                  2 1 (ints nil) 2 t 0)))
+      (eq! q "repeat ok" (rc r) 0)
+      (eq! q "repeat steps" (log-count d "exec plan_run_repeat") 3)
+      (chk q "repeat synced once" (= (log-count d "sync ") 1)))
+    (eq! q "repeat zero steps"
+         (rc (ffi-plan-run-repeat d z 777 7 0 (ints (list 11 12)) 2 0
+                                  (ints nil) 2 t 0)) -1)
+    (eq! q "repeat table length"
+         (rc (ffi-plan-run-repeat d z 777 7 3 (ints (list 11 12)) 2 1
+                                  (ints nil) 2 t 0)) -1)
+    (fault! d "plan_run_repeat" 1 0 -6 "ERR_OOM" "scratch" nil)
+    (let ((r (ffi-plan-run-repeat d z 777 7 3 (ints (list 11 12)) 2 0
+                                  (ints nil) 2 t 0)))
+      (eq! q "repeat failure" (rc r) -6)
+      (eq! q "repeat failure count" (opsresult-values (car r)) (list 0))
+      (eq! q "repeat rollback frees" (log-count d "free ") 2))
+    (let ((r (ffi-plan-sync-io d z 777 7 (ints (list 11 12))
+                               (ints (list 100000 0)) (ints (list 16 999)) 2
+                               (ints nil) (ints (list 200000 0))
+                               (ints (list 16 0)) t 2 t 0)))
+      (eq! q "sync io ok" (rc r) 0)
+      (eq! q "sync io values" (opsresult-values (car r)) (list 2 16 16)))
+    (eq! q "sync io write size"
+         (rc (ffi-plan-sync-io d z 777 7 (ints (list 11 12))
+                               (ints (list 100000 0)) (ints (list 8 0)) 2
+                               (ints nil) (no-ints) (no-ints) nil 2 t 0)) -1)
+    (eq! q "sync io wrapping host"
+         (rc (ffi-plan-sync-io d z 777 7 (ints (list 11 12))
+                               (ints (list 18446744073709551608 0)) (ints (list 16 0)) 2
+                               (ints nil) (no-ints) (no-ints) nil 2 t 0)) -1)
+    (eq! q "sync io small cap"
+         (rc (ffi-plan-sync-io d z 777 7 (ints (list 11 12)) (no-ints) (no-ints) 2
+                               (ints nil) (ints (list 200000 0)) (ints (list 8 0))
+                               t 2 t 0)) -4)
+    (setf! d "capturing" (yes))
+    (eq! q "capture refuses download"
+         (rc (ffi-plan-sync-io d z 777 7 (ints (list 11 12)) (no-ints) (no-ints) 2
+                               (ints nil) (ints (list 200000 0)) (ints (list 16 0))
+                               t 2 t 0)) -9)
+    (eq! q "small upload captures"
+         (rc (ffi-plan-sync-io d z 777 7 (ints (list 11 12))
+                               (ints (list 100000 0)) (ints (list 16 0)) 2
+                               (ints nil) (no-ints) (no-ints) nil 2 t 0)) 0)))
+
+;; Caller buffers, high pointers, overlap candidates and empty buffers.
+(def- test-ptrs ((q Mock)) -> bool !ffi
+  (let* ((d (plan-mock)) (z (ops-state-new))
+         (hi62 4611686018427387904) (hi63 9223372036854775808))
+    (let ((r (ffi-plan-run-ptrs d z 777 7 0 2
+                                (make-opsptrs t (list (make-opsptr hi62 4 0 1)
+                                                      (make-opsptr hi63 4 0 0)))
+                                2
+                                (make-opsptrs t (list (make-opsptr (+ hi63 65536) 4 0 0)
+                                                      (make-opsptr 0 0 0 0))) 0)))
+      (eq! q "high pointers ok" (rc r) 0)
+      (chk q "2^62 unchanged" (logged? d "4611686018427387904"))
+      (chk q "2^63 unchanged" (logged? d "9223372036854775808")))
+    (eq! q "wrapping buffer"
+         (rc (ffi-plan-run-ptrs d z 777 7 0 2
+                                (make-opsptrs t (list (make-opsptr 18446744073709551600 4 0 0)
+                                                      (make-opsptr hi63 4 0 0)))
+                                2 (make-opsptrs t (list (make-opsptr 65536 4 0 0)
+                                                        (make-opsptr 69632 4 0 0))) 0)) -1)
+    (eq! q "null nonempty"
+         (msg (ffi-plan-run-ptrs d z 777 7 0 2
+                                 (make-opsptrs t (list (make-opsptr 0 4 0 0)
+                                                       (make-opsptr hi63 4 0 0)))
+                                 2 (make-opsptrs t (list (make-opsptr 65536 4 0 0)
+                                                         (make-opsptr 69632 4 0 0))) 0))
+         "ERR_INVALID_ARG NULL pointer on input[0]")
+    (eq! q "misaligned"
+         (rc (ffi-plan-run-ptrs d z 777 7 0 2
+                                (make-opsptrs t (list (make-opsptr 65538 4 0 0)
+                                                      (make-opsptr hi63 4 0 0)))
+                                2 (make-opsptrs t (list (make-opsptr 65536 4 0 0)
+                                                        (make-opsptr 69632 4 0 0))) 0)) -1)
+    (let ((before (getf d "calls")))
+      (eq! q "count before entry"
+           (rc (ffi-plan-run-ptrs d z 777 7 0 4097 (make-opsptrs nil nil) 0
+                                  (make-opsptrs nil nil) 0)) -1)
+      (eq! q "count made no call" (getf d "calls") before))
+    (ffi-plan-run-ptrs d z 777 7 123 2
+                       (make-opsptrs t (list (make-opsptr 65536 64 0 0)
+                                             (make-opsptr 131072 4 0 0)))
+                       2 (make-opsptrs t (list (make-opsptr 65664 4 0 0)
+                                               (make-opsptr 262144 4 0 0))) 4)
+    (chk q "overlap drops patch bit" (logged? d "plan_run_ptrs (7 123 4 2 2 2"))
+    (setf! d "capturing" (yes))
+    (eq! q "ptrs capture"
+         (rc (ffi-plan-run-ptrs d z 777 7 0 2 (make-opsptrs nil nil) 2
+                                (make-opsptrs nil nil) 0)) -9)
+    (eq! q "ptrs capture text"
+         (msg (ffi-plan-run-ptrs d z 777 7 0 2 (make-opsptrs nil nil) 2
+                                (make-opsptrs nil nil) 0))
+         "ERR_CAPTURE plan_run_ptrs cannot run during capture")
+    (chk q "range equal end refused" (not (ops-range-ok? 18446744073709551600 16)))
+    (chk q "empty high range" (ops-range-ok? hi63 0))
+    (chk q "adjacent no overlap" (not (ops-ranges-overlap? 16 16 32 16)))
+    (chk q "one byte overlap" (ops-ranges-overlap? 16 17 32 16))))
+
+;; EXT_MULTI parsing, gating and numbered failures.
+(def- test-ext ((q Mock)) -> bool !ffi
+  (let* ((d (new-mock (yes))) (z (ops-state-new)))
+    (eq! q "ext null" (rc (ffi-ext-multi d z 777 nil "" 3 t)) -1)
+    (eq! q "ext empty" (opsresult-values (car (ffi-ext-multi d z 777 t "" 0 t))) (list 0))
+    (let ((r (ffi-ext-multi d z 777 t "GO 1; ADD 2 3;;" 15 t)))
+      (eq! q "ext ok" (rc r) 0)
+      (eq! q "ext count" (opsresult-values (car r)) (list 2)))
+    (eq! q "ext trailing newline"
+         (rc (ffi-ext-multi d z 777 t (cat "GO" (sub (bytes-u32 10) 0 1)) 3 t)) 0)
+    (eq! q "ext control"
+         (rc (ffi-ext-multi d z 777 t (cat "GO" (sub (bytes-u32 13) 0 1) "X") 4 t)) -1)
+    (let ((r (ffi-ext-multi d z 777 t "GO; NOPE 1; GO" 14 t)))
+      (eq! q "ext stops at failure" (rc r) -5)
+      (chk q "ext numbered" (>= (string-find (msg r) "EXT_MULTI op 1 (NOPE)" 0) 0)))
+    (eq! q "ext shm" (rc (ffi-ext-multi d z 777 t "SHM_INIT" 8 t)) -9)
+    (eq! q "ext nested" (rc (ffi-ext-multi d z 777 t "EXT_MULTI" 9 t)) -5)
+    (eq! q "ext malformed" (rc (ffi-ext-multi d z 777 t "go" 2 t)) -5)
+    (eq! q "ext too large" (rc (ffi-ext-multi d z 777 t "" 16777217 t)) -1)))
+
+;; Binary32 patterns the optimizer tests use.
+(def- half () -> int 1056964608)
+;; A small positive binary32 pattern.
+(def- tiny () -> int 1000000000)
+;; Valid Adam options.
+(def- adam-opts () -> AdamOpts
+  (make-adamopts (list (tiny) (half) (half) (tiny) 0 1065353216 1065353216 1065353216)
+                 1 0 0))
+;; A CUDA mock with Adam tensors. Handles 31 to 36 sit far apart.
+(def- optim-mock () -> Mock !ffi
+  (let ((d (new-mock (yes))))
+    (ten! d 31 0 8 65536) (ten! d 32 8 8 131072) (ten! d 33 0 8 196608)
+    (ten! d 34 0 8 262144) (ten! d 35 0 8 327680) (ten! d 36 0 8 393216)
+    d))
+
+;; Optimizer validation order, aliasing, registries and empty work.
+(def- test-optim ((q Mock)) -> bool !ffi
+  (let* ((d (optim-mock))
+         (z (ops-state-new)))
+    (eq! q "adam ok"
+         (rc (ffi-adam-clippy-step d z 777 (list 31 32 33 34 35 36) t (adam-opts))) 0)
+    (eq! q "adam optional absent"
+         (rc (ffi-adam-clippy-v3-step d z 777 (list 31 0 33 34 35 0) t (adam-opts))) 0)
+    (eq! q "adam stale hides opts"
+         (rc (ffi-adam-clippy-step d z 777 (list 99 0 33 34 35 0) t
+                                   (make-adamopts (list 0 0 0 0 0 0 0 0) 0 0 0))) -7)
+    (eq! q "adam null opts after entry"
+         (rc (ffi-adam-clippy-step d z 777 (list 31 0 33 34 35 0) nil (adam-opts))) -1)
+    (eq! q "adam alias"
+         (rc (ffi-adam-clippy-step d z 777 (list 31 0 31 34 35 0) t (adam-opts))) -1)
+    (ten! d 37 0 8 65552)
+    (eq! q "adam byte overlap"
+         (rc (ffi-adam-clippy-step d z 777 (list 31 0 37 34 35 0) t (adam-opts))) -1)
+    (eq! q "adam nan lr"
+         (rc (ffi-adam-clippy-step d z 777 (list 31 0 33 34 35 0) t
+                                   (make-adamopts (list 2143289344 (half) (half) (tiny) 0
+                                                        1065353216 1065353216 1065353216)
+                                                  1 0 0))) -1)
+    (eq! q "adam v3 reserved"
+         (rc (ffi-adam-clippy-v3-step d z 777 (list 31 0 33 34 35 0) t
+                                      (make-adamopts (adamopts-bits (adam-opts)) 1 1 2))) -1)
+    (setf! d "capturing" (yes))
+    (eq! q "adam capture"
+         (rc (ffi-adam-clippy-step d z 777 (list 31 0 33 34 35 0) t (adam-opts))) -9)
+    (setf! d "capturing" nil)
+    (let* ((c (ffi-shampoo-create d z 777 2 4 0 0 1 t))
+           (z1 (cdr c))
+           (id (opsresult-out (car c))))
+      (eq! q "shampoo create" (rc c) 0)
+      (chk q "default block sent" (logged? d "shampoo_create (2 4 128 0 1)"))
+      (eq! q "reg stats live" (opsresult-values (ffi-shampoo-reg-stats z1 1))
+           (list 1 1 1 1))
+      (let* ((o (make-shampooopts (list (tiny) (half) (half) (tiny) 0) 0 0))
+             (s1 (ffi-shampoo-step d z1 777 id 31 33 t o)))
+        (eq! q "shampoo step" (rc s1) 0)
+        (eq! q "shampoo changed beta"
+             (rc (ffi-shampoo-step d (cdr s1) 777 id 31 33 t
+                                   (make-shampooopts (list (tiny) 0 (half) (tiny) 0) 0 0))) -1)
+        (let ((x (ffi-shampoo-destroy d (cdr s1) 777 id)))
+          (eq! q "shampoo destroy" (rc x) 0)
+          (eq! q "shampoo stale after destroy"
+               (rc (ffi-shampoo-step d (cdr x) 777 id 31 33 t o)) -7))))
+    (eq! q "shampoo bad rank" (rc (ffi-shampoo-create d z 777 2 4 128 1 1 t)) -1)
+    (eq! q "shampoo handle zero"
+         (rc (ffi-shampoo-destroy d z 777 0)) -7)
+    (ten! d 41 0 12 524288)
+    (ten! d 42 0 3 589824)
+    (ten! d 43 3 2 655360)
+    (ten! d 44 0 8 720896)
+    (eq! q "rowwise ok"
+         (rc (ffi-rowwise-adagrad-step d z 777 (list 41 42 43 44) 3 4 2
+                                       (list (tiny) (tiny) 0))) 0)
+    (ten! d 45 3 0 786432)
+    (ten! d 46 0 0 851968)
+    (eq! q "rowwise empty count"
+         (rc (ffi-rowwise-adagrad-step d z 777 (list 41 42 45 46) 3 4 0
+                                       (list (tiny) (tiny) 0))) 0)
+    (eq! q "rowwise shape"
+         (rc (ffi-rowwise-adagrad-step d z 777 (list 41 42 43 44) 3 5 2
+                                       (list (tiny) (tiny) 0))) -1)))
+
+;; Paged attention ordering and quantized GEMM modes.
+(def- test-infer ((q Mock)) -> bool !ffi
+  (let* ((d (new-mock (yes))) (z (ops-state-new))
+         (hs (ints (list 1 2 3 4 5 6 7 8 9))))
+    (eq! q "paged negative"
+         (rc (ffi-paged-attn-step d z 777 hs -1 1 1 1 1 0 (tiny) t)) -1)
+    (let ((r (ffi-paged-attn-step d z 777 hs 4 2 8 2 16 5 (tiny) t)))
+      (eq! q "paged ok" (rc r) 0)
+      (eq! q "paged out" (opsresult-out (car r)) 8000)
+      (chk q "pool apply first"
+           (< (string-find (str (logs d)) "kv_pool_apply" 0)
+              (string-find (str (logs d)) "paged_attn" 0)))
+      (chk q "causal normalized" (logged? d "2 8 2 16 1")))
+    (fault! d "kv_pool_apply" 0 0 -7 "ERR_STALE_HANDLE" "pool" nil)
+    (let ((before (log-count d "exec paged_attn")))
+      (eq! q "pool failure" (rc (ffi-paged-attn-step d z 777 hs 4 2 8 2 16 0 (tiny) t)) -7)
+      (eq! q "pool failure stops attn" (log-count d "exec paged_attn") before))
+    (eq! q "qgemm ok" (rc (ffi-qgemm-step d z 777 t "fp8" 1 2 3 4 8 16 t)) 0)
+    (eq! q "qgemm long mode"
+         (rc (ffi-qgemm-step d z 777 t "123456789012345678901234567890123" 1 2 3 4 8 16 t)) -1)
+    (eq! q "qgemm control"
+         (msg (ffi-qgemm-step d z 777 t (cat "a" (sub (bytes-u32 9) 0 1)) 1 2 3 4 8 16 t))
+         "ERR_INVALID_ARG QGEMM mode has a control byte")
+    (eq! q "qgemm zero handle"
+         (rc (ffi-qgemm-step d z 777 t "fp8" 0 2 3 4 8 16 t)) -7)))
+
+;; A valid ALDW config: batch 2, dense 2, one table, no history.
+(def- dw-cfg () -> (list int) (list 2 2 1 0 0 1 0 0 2 4 0 4096 99))
+;; A mock with the six ALDW targets that config implies.
+(def- dw-mock () -> Mock !ffi
+  (let ((d (new-mock (yes))))
+    (ten! d 51 8 4 65536) (ten! d 52 2 3 131072) (ten! d 53 4 4 196608)
+    (ten! d 55 0 2 327680) (ten! d 56 0 2 393216)
+    d))
+
+;; ALDW lifecycle, target rules, again and end of file.
+(def- test-dw ((q Mock)) -> bool !ffi
+  (let* ((d (dw-mock)) (z (ops-state-new))
+         (o (ffi-dw-open d z 777 t "shard.aldw" t (dw-cfg)
+                         (ints (list 100)) 1 (ints (list 0 0 4607182418800017408
+                                                        4607182418800017408)) 4 t)))
+    (eq! q "dw open" (rc o) 0)
+    (let ((z1 (cdr o)) (id (opsresult-out (car o))))
+      (eq! q "dw second open"
+           (rc (ffi-dw-open d z1 777 t "x" t (dw-cfg) (ints (list 1)) 1
+                            (ints (list 0 0 0 0)) 4 t)) -2)
+      (let ((r (ffi-dw-next-batch d z1 777 id (ints (list 51 52 53 0 55 56)) 6 t)))
+        (eq! q "dw batch" (rc r) 0)
+        (eq! q "dw batch values" (opsresult-values (car r)) (list 7 3)))
+      (eq! q "dw stale target"
+           (rc (ffi-dw-next-batch d z1 777 id (ints (list 51 52 99 0 55 56)) 6 t)) -7)
+      (eq! q "dw duplicate target"
+           (rc (ffi-dw-next-batch d z1 777 id (ints (list 51 52 53 0 55 55)) 6 t)) -1)
+      (eq! q "dw zero needed target"
+           (rc (ffi-dw-next-batch d z1 777 id (ints (list 0 52 53 0 55 56)) 6 t)) -7)
+      (setf! d "dw-values" (list 1 0 0 0))
+      (eq! q "dw again" (rc (ffi-dw-next-batch d z1 777 id
+                                               (ints (list 51 52 53 0 55 56)) 6 t)) 2)
+      (setf! d "dw-values" (list 2 0 0 0))
+      (eq! q "dw eof" (rc (ffi-dw-next-batch d z1 777 id
+                                             (ints (list 51 52 53 0 55 56)) 6 t)) 3)
+      (setf! d "dw-values" (list -3 0 0 0))
+      (let ((r (ffi-dw-next-batch d z1 777 id (ints (list 51 52 53 0 55 56)) 6 t)))
+        (eq! q "dw format" (rc r) -5)
+        (eq! q "dw format text" (msg r) "ERR_FORMAT ALDW polling a batch"))
+      (setf! d "dw-values" (list 0))
+      (let ((c (ffi-dw-close d z1 777 id)))
+        (eq! q "dw close" (rc c) 0)
+        (eq! q "dw stale after close" (rc (ffi-dw-close d (cdr c) 777 id)) -7)))
+    (eq! q "dw bad config"
+         (rc (ffi-dw-open d z 777 t "x" t (list 0 2 1 0 0 1 0 0 2 4 0 4096 99)
+                          (ints (list 1)) 1 (ints (list 0 0 0 0)) 4 t)) -1)
+    (eq! q "dw config limit"
+         (rc (ffi-dw-open d z 777 t "x" t (list 2 2 1 0 0 1 0 0 2 4 0 68719476737 99)
+                          (ints (list 1)) 1 (ints (list 0 0 0 0)) 4 t)) -4)
+    (eq! q "dw empty path"
+         (rc (ffi-dw-open d z 777 t "" t (dw-cfg) (ints (list 1)) 1
+                          (ints (list 0 0 0 0)) 4 t)) -1)))
+
+;; Poison is the sharp edge: a fatal status anywhere, then silence.
+(def- test-poison ((q Mock)) -> bool !ffi
+  (let* ((d (plan-mock)) (z (ops-state-new)))
+    (fault! d "plan_run_handles" 0 700 -6 "ERR_OOM" "should not win" nil)
+    (let ((r (ffi-plan-run-handles d z 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)))
+      (eq! q "fatal 700 poisons" (rc r) -10)
+      (chk q "fatal text" (>= (string-find (msg r) "fatal CUDA status 700" 0) 0))
+      (chk q "state latched" (ops-state-poisoned (cdr r)))
+      (let ((before (getf d "calls")))
+        (eq! q "poisoned plan" (rc (ffi-plan-run-handles d (cdr r) 777 7
+                                                         (ints (list 11 12)) 2
+                                                         (ints nil) 2 t 0)) -10)
+        (eq! q "poisoned ext" (rc (ffi-ext-multi d (cdr r) 777 t "GO" 2 t)) -10)
+        (eq! q "poisoned qgemm"
+             (rc (ffi-qgemm-step d (cdr r) 777 t "fp8" 1 2 3 4 8 16 t)) -10)
+        (eq! q "zero driver calls after poison" (getf d "calls") before)
+        (eq! q "stats still readable" (rc (ffi-plan-stats d (cdr r) 777 7 t)) 0))))
+  (let* ((d (plan-mock)) (z (ops-state-new)))
+    (fault! d "plan_run_handles" 0 2 0 "" "" nil)
+    (let ((r (ffi-plan-run-handles d z 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)))
+      (eq! q "nonfatal cuda" (rc r) -11)
+      (chk q "nonfatal doesn't latch" (not (ops-state-poisoned (cdr r))))))
+  (let* ((d (dw-mock)) (z (ops-state-new))
+         (o (ffi-dw-open d z 777 t "s" t (dw-cfg) (ints (list 100)) 1
+                         (ints (list 0 0 0 0)) 4 t)))
+    (setf! d "dw-values" (list 0 -6 0 0))
+    (let ((r (ffi-dw-next-batch d (cdr o) 777 (opsresult-out (car o))
+                                (ints (list 51 52 53 0 55 56)) 6 t)))
+      (eq! q "release failure poisons" (rc r) -11)
+      (chk q "release failure latched" (ops-state-poisoned (cdr r)))
+      (setf! d "dw-values" (list 0))
+      (eq! q "close after poison"
+           (rc (ffi-dw-close d (cdr r) 777 (opsresult-out (car o)))) 0)))
+  (chk q "700 fatal" (ops-fatal-cuda? 700))
+  (chk q "719 fatal" (ops-fatal-cuda? 719))
+  (chk q "oom not fatal" (not (ops-fatal-cuda? 2))))
+
+;; C-verified regression expectations for the review's failure classes.
+;; C sources: alien_ml_rt_lib.c, rt_ffi_dw.h, rt_ffi_shampoo.h,
+;; alien_ml_dlpack.c, and the rt_lib/rt_w2g/rt_cuda_shampoo leaves.
+(def- test-review ((q Mock)) -> bool !ffi
+  (test-review-plans q) (test-review-optim q) (test-review-dw q)
+  (test-review-codes q))
+
+;; Every required sticky code is exercised through a real bridge call.
+;; One mock is reused across codes (resetting the fault and poison fields),
+;; so the loop allocates one handle instead of one per code.
+(def- review-fatal-loop ((q Mock) (codes (list int))) -> bool !ffi
+  (review-fatal-go q (plan-mock) codes))
+;; The shared-mock walk of the fatal-code loop.
+(def- review-fatal-go ((q Mock) (d Mock) (codes (list int))) -> bool !ffi
+  (if (null codes) t
+    (progn
+      (setf! d "poisoned" nil) (setf! d "fault-op" "")
+      (fault! d "plan_run_handles" 0 (ops-narrow (car codes)) -6 "ERR_OOM" "ignored" nil)
+      (let ((r (ffi-plan-run-handles d (ops-state-new) 777 7
+                 (ints (list 11 12)) 2 (ints nil) 2 t 0)))
+        (eq! q (cat "fatal " (str (car codes))) (rc r) -10)
+        (chk q "fatal code latches" (ops-state-poisoned (cdr r))))
+      (review-fatal-go q d (cdr codes)))))
+;; Nonfatal host-memory errors and code-less CUDA errors stay recoverable.
+(def- test-review-codes ((q Mock)) -> bool !ffi
+  (review-fatal-loop q (list 3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 911))
+  (let ((d (plan-mock)))
+    (fault! d "plan_run_handles" 0 713 0 "" "" nil)
+    (let ((r (ffi-plan-run-handles d (ops-state-new) 777 7
+               (ints (list 11 12)) 2 (ints nil) 2 t 0)))
+      (eq! q "713 is not fatal" (rc r) -11)
+      (chk q "713 does not latch" (not (ops-state-poisoned (cdr r))))))
+  (let ((d (new-mock t)))
+    (fault! d "ext_verb" 0 2 -5 "" "" nil)
+    (eq! q "code-less raw CUDA ext" (rc (ffi-ext-multi d (ops-state-new) 777 t "GO" 2 t)) -11)
+    (fault! d "ext_verb" 0 0 -11 "" "" nil)
+    (eq! q "code-less CUDA status ext" (rc (ffi-ext-multi d (ops-state-new) 777 t "GO" 2 t)) -11)
+    (eq! q "mode spaces" (msg (ffi-qgemm-step d (ops-state-new) 777 t "fp8 9" 1 2 3 4 8 16 t))
+         "ERR_INVALID_ARG QGEMM mode has a control byte")
+    (eq! q "mode length precedes control"
+         (msg (ffi-qgemm-step d (ops-state-new) 777 t
+                 "123456789012345678901234567890123 " 1 2 3 4 8 16 t))
+         "ERR_INVALID_ARG QGEMM mode must be 1..32 bytes")))
+
+;; A plan with an explicit non-TBE usage cache, including embedded handles.
+(def- cached-plan! ((d Mock) (used (list int)) (embedded (list int))
+                    (sizes (list int))) -> bool !ffi
+  (setf! d "plans" (list (make-opsplan t 7 2 2 nil nil sizes nil nil used embedded))))
+;; Repeat drains, mapped TBE exemptions, and pre-run sync-I/O refusals.
+(def- test-review-plans ((q Mock)) -> bool !ffi
+  (let ((d (plan-mock)))
+    (fault! d "plan_run_repeat" 1 0 -6 "ERR_OOM" "second" nil)
+    (let ((r (ffi-plan-run-repeat d (ops-state-new) 777 7 2
+               (ints (list 11 12)) 2 0 (ints nil) 2 t 0)))
+      (eq! q "rollback preserves original error" (rc r) -6)
+      (eq! q "rollback joins" (log-count d "join") 1)
+      (eq! q "rollback syncs" (log-count d "sync 4096") 1)
+      (eq! q "rollback frees only after both" (log-count d "free ") 2)
+      (chk q "rollback sync before free"
+           (< (string-find (str (logs d)) "sync 4096" 0)
+              (string-find (str (logs d)) "free " 0)))))
+  (let ((d (plan-mock)))
+    (setf! d "sync" 2)
+    (fault! d "plan_run_repeat" 1 0 -6 "ERR_OOM" "second" nil)
+    (let ((r (ffi-plan-run-repeat d (ops-state-new) 777 7 2
+               (ints (list 11 12)) 2 0 (ints nil) 2 t 0)))
+      (eq! q "rollback sync failure wins" (rc r) -10)
+      (eq! q "rollback sync failure no frees" (log-count d "free ") 0)))
+  (let ((d (plan-mock)))
+    (setf! d "join" 700)
+    (fault! d "plan_run_repeat" 1 0 -6 "ERR_OOM" "second" nil)
+    (let ((r (ffi-plan-run-repeat d (ops-state-new) 777 7 2
+               (ints (list 11 12)) 2 0 (ints nil) 2 t 0)))
+      (eq! q "rollback join failure wins" (rc r) -10)
+      (eq! q "rollback join failure no frees" (log-count d "free ") 0)))
+  (let ((d (plan-mock)))
+    (setf! d "join" 700)
+    (eq! q "final join failure" (rc (ffi-plan-run-repeat d (ops-state-new) 777 7 1
+                   (ints (list 11 12)) 2 0 (ints nil) 2 t 0)) -10)
+    (eq! q "final failed join skips sync" (log-count d "sync 4096") 0))
+  (let ((d (plan-mock)))
+    (setf! d "sync" 2)
+    (eq! q "final sync failure" (rc (ffi-plan-run-repeat d (ops-state-new) 777 7 1
+                   (ints (list 11 12)) 2 0 (ints nil) 2 t 0)) -10)
+    (eq! q "final sync joined first" (log-count d "join") 1)
+    (eq! q "final sync failure no frees" (log-count d "free ") 0))
+  (let ((d (plan-mock)))
+    (add! d 11 0 4 65536 17)
+    (cached-plan! d nil nil (list 16 16))
+    (eq! q "mapped TBE-only direct" (rc (ffi-plan-run-handles d (ops-state-new) 777 7
+                     (ints (list 11 12)) 2 (ints nil) 2 t 0)) 0)
+    (eq! q "mapped TBE-only generic" (rc (ffi-plan-run d (ops-state-new) 777 7
+                     (ints (list 11 12)) 2 (no-ints) 0 (ints nil) 2 t)) 0)
+    (cached-plan! d (list 0) nil (list 16 16))
+    (eq! q "mapped non-TBE direct" (rc (ffi-plan-run-handles d (ops-state-new) 777 7
+                     (ints (list 11 12)) 2 (ints nil) 2 t 0)) -1)
+    (cached-plan! d nil (list 11) (list 16 16))
+    (eq! q "mapped embedded non-TBE" (rc (ffi-plan-run-handles d (ops-state-new) 777 7
+                     (ints (list 12 12)) 2 (ints nil) 2 t 0)) -1))
+  (let ((d (plan-mock)))
+    (eq! q "SIZE_MAX download cap"
+         (rc (ffi-plan-sync-io d (ops-state-new) 777 7 (ints (list 11 12))
+               (no-ints) (no-ints) 2 (ints nil) (ints (list 131072 262144))
+               (ints (list 18446744073709551615 18446744073709551615)) t 2 t 0)) 0)
+    (cached-plan! d (list 0 1) nil nil)
+    (let ((before (log-count d "exec plan_sync_io")))
+      (eq! q "unknown graph REUSE small cap"
+           (rc (ffi-plan-sync-io d (ops-state-new) 777 7 (ints (list 11 12))
+                 (no-ints) (no-ints) 2 (ints (list 21 22)) (ints (list 131072 262144))
+                 (ints (list 15 16)) t 2 t 4)) -4)
+      (eq! q "REUSE cap checked before engine" (log-count d "exec plan_sync_io") before))
+    (eq! q "upload size before later stale input"
+         (msg (ffi-plan-sync-io d (ops-state-new) 777 7 (ints (list 11 999))
+                (ints (list 131072 0)) (ints (list 15 0)) 2 (ints nil)
+                (no-ints) (no-ints) t 2 t 0))
+         "ERR_INVALID_ARG write of 15 bytes into a 16-byte tensor")
+    (setf! d "poisoned" t)
+    (eq! q "generic small cap precedes poison"
+         (rc (ffi-plan-run d (ops-latched (ops-state-new)) 777 7
+               (ints (list 11 12)) 2 (no-ints) 0 (ints nil) 1 t)) -4)
+    (eq! q "generic unknown follows poison"
+         (rc (ffi-plan-run d (ops-latched (ops-state-new)) 777 999
+               (ints (list 11 12)) 2 (no-ints) 0 (ints nil) 2 t)) -10)))
+
+;; Optimizers refuse a pending producer failure before any engine launch.
+(def- test-review-optim ((q Mock)) -> bool !ffi
+  (let ((d (optim-mock)))
+    (setf! d "join" 700)
+    (let ((r (ffi-adam-clippy-step d (ops-state-new) 777
+               (list 31 0 33 34 35 0) t (adam-opts))))
+      (eq! q "Adam joins first" (rc r) -10)
+      (chk q "Adam join poisons" (ops-state-poisoned (cdr r))))
+    (eq! q "Adam no launch on failed join" (log-count d "exec adam_clippy_step") 0))
+  (let ((d (optim-mock)))
+    (setf! d "join" 700)
+    (eq! q "AdamV3 joins first" (rc (ffi-adam-clippy-v3-step d (ops-state-new) 777
+               (list 31 0 33 34 35 0) t (adam-opts))) -10)
+    (eq! q "AdamV3 no launch" (log-count d "exec adam_clippy_v3_step") 0))
+  (let ((d (optim-mock)))
+    (setf! d "join" 700)
+    (eq! q "Shampoo create joins" (rc (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t)) -10)
+    (eq! q "Shampoo create no launch" (log-count d "exec shampoo_create") 0))
+  (let* ((d (optim-mock))
+         (c (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t))
+         (id (opsresult-out (car c)))
+         (o (make-shampooopts (list (tiny) 0 0 (tiny) 0) 0 0)))
+    (setf! d "join" 700)
+    (eq! q "Shampoo step joins" (rc (ffi-shampoo-step d (cdr c) 777 id 31 33 t o)) -10)
+    (eq! q "Shampoo step no launch" (log-count d "exec shampoo_step") 0))
+  (let ((d (optim-mock)))
+    (setf! d "tensors" (cons (make-opsslot t 31 0 8 32 31 65536 16) (getf d "tensors")))
+    (eq! q "short optimizer backing" (rc (ffi-adam-clippy-step d (ops-state-new) 777
+               (list 31 0 33 34 35 0) t (adam-opts))) -1)
+    (eq! q "short optimizer backing exact text"
+         (msg (ffi-adam-clippy-step d (ops-state-new) 777
+               (list 31 0 33 34 35 0) t (adam-opts)))
+         "ERR_INVALID_ARG shampoo weights has malformed tensor backing"))
+  (let* ((a (optim-mock)) (b (optim-mock))
+         (_ (setf! b "sid" 43))
+         (ca (ffi-shampoo-create a (ops-state-new) 777 2 4 0 0 1 t))
+         (cb (ffi-shampoo-create b (ops-state-new) 777 2 4 0 0 1 t))
+         (ia (opsresult-out (car ca)))
+         (o (make-shampooopts (list (tiny) 0 0 (tiny) 0) 0 0)))
+    (chk q "session-bound Shampoo ids" (not (= ia (opsresult-out (car cb)))))
+    (eq! q "foreign Shampoo step" (rc (ffi-shampoo-step b (cdr cb) 777 ia 31 33 t o)) -7)
+    (eq! q "foreign Shampoo destroy" (rc (ffi-shampoo-destroy b (cdr cb) 777 ia)) -7)
+    (eq! q "foreign registry cannot bypass owner" (rc (ffi-shampoo-destroy b (cdr ca) 777 ia)) -7)
+    (eq! q "foreign step registry cannot bypass owner" (rc (ffi-shampoo-step b (cdr ca) 777 ia 31 33 t o)) -7)
+    (eq! q "foreign Shampoo no launches" (log-count b "exec shampoo_step") 0)
+    (let* ((s1 (ffi-shampoo-step a (cdr ca) 777 ia 31 33 t o))
+           (neg (make-shampooopts (list (tiny) 2147483648 2147483648 (tiny) 0) 0 0)))
+      (eq! q "Shampoo signed zeros" (rc (ffi-shampoo-step a (cdr s1) 777 ia 31 33 t neg)) 0)
+      (fault! a "shampoo_step" 0 0 -9 "ERR_UNSUPPORTED_BACKEND" "early refusal" nil)
+      (let ((r (ffi-shampoo-step a (cdr ca) 777 ia 31 33 t o)))
+        (eq! q "Shampoo nonfatal refusal" (rc r) -9)
+        (chk q "Shampoo nonfatal state preserved" (equal (opsstate-shampoo (cdr r)) (opsstate-shampoo (cdr ca))))
+        (eq! q "Shampoo nonfatal retry" (rc (ffi-shampoo-step a (cdr r) 777 ia 31 33 t o)) 0))
+      (fault! a "shampoo_step" 0 0 0 "" "" (list -3))
+      (let ((r (ffi-shampoo-step a (cdr ca) 777 ia 31 33 t o)))
+        (eq! q "Shampoo native early refusal" (rc r) -9)
+        (chk q "Shampoo native early refusal preserves state"
+             (equal (opsstate-shampoo (cdr r)) (opsstate-shampoo (cdr ca)))))
+      (fault! a "shampoo_step" 0 2 0 "" "" nil)
+      (let ((r (ffi-shampoo-step a (cdr ca) 777 ia 31 33 t o)))
+        (eq! q "Shampoo raw nonfatal CUDA" (rc r) -11)
+        (chk q "Shampoo raw nonfatal preserves state"
+             (equal (opsstate-shampoo (cdr r)) (opsstate-shampoo (cdr ca)))))
+      (fault! a "shampoo_step" 0 0 0 "" "" (list -5 1))
+      (let ((r (ffi-shampoo-step a (cdr ca) 777 ia 31 33 t o)))
+        (eq! q "Shampoo partial failure" (rc r) -5)
+        (eq! q "Shampoo partial failure cannot retry"
+             (rc (ffi-shampoo-step a (cdr r) 777 ia 31 33 t o)) -1))))
+  (let ((d (optim-mock)))
+    (setf! d "sync" 2)
+    (let ((c (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t)))
+      (eq! q "create failed drain" (rc c) -10)
+      (eq! q "create failed drain no published handle" (opsresult-out (car c)) 0)
+      (eq! q "create failed drain tracked" (len (opsstate-shampoo (cdr c))) 1)
+      (eq! q "create native handle retained" (if (null (opsstate-shampoo (cdr c))) 0
+               (shampooentry-engine (car (opsstate-shampoo (cdr c))))) 500)))
+  (let ((d (optim-mock)))
+    (ten! d 41 0 12 524288) (ten! d 42 0 3 589824)
+    (ten! d 43 3 2 655360) (ten! d 44 0 8 720896)
+    (setf! d "join" 700)
+    (eq! q "Rowwise joins" (rc (ffi-rowwise-adagrad-step d (ops-state-new) 777
+               (list 41 42 43 44) 3 4 2 (list (tiny) (tiny) 0))) -10)
+    (eq! q "Rowwise no launch" (log-count d "exec rowwise_adagrad_step") 0))
+  (let ((d (new-mock nil)))
+    (ten! d 61 0 0 65536) (ten! d 62 0 1 131072)
+    (ten! d 63 3 0 196608) (ten! d 64 0 0 262144)
+    (eq! q "Rowwise zero cols" (rc (ffi-rowwise-adagrad-step d (ops-state-new) 777
+               (list 61 62 63 64) 1 0 0 (list (tiny) (tiny) 0))) -1)
+    (ten! d 61 0 1 65536) (ten! d 63 3 2147483648 196608)
+    (ten! d 64 0 2147483648 17179869184)
+    (eq! q "Rowwise count above INT_MAX" (rc (ffi-rowwise-adagrad-step d (ops-state-new) 777
+               (list 61 62 63 64) 1 1 2147483648 (list (tiny) (tiny) 0))) -1)
+    (eq! q "Rowwise invalid dimensions no engine" (log-count d "exec rowwise_adagrad_step") 0)))
+
+;; Shared open setup; target validation must not consume a batch.
+(def- review-open ((d Mock) (labels int)) -> (pair OpsResult OpsState) !ffi
+  (ffi-dw-open d (ops-state-new) 777 t "shard.aldw" t
+    (list 2 2 1 0 0 labels 0 0 2 4 0 4096 99)
+    (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t))
+;; DW engine statuses, release retention, ownership, and target byte sizes.
+(def- test-review-dw ((q Mock)) -> bool !ffi
+  (let* ((d (dw-mock)) (c (review-open d 1)) (id (opsresult-out (car c)))
+         (targets (ints (list 51 52 53 0 55 56))))
+    (ten! d 51 0 2 65536)
+    (eq! q "DW target dtype refusal" (rc (ffi-dw-next-batch d (cdr c) 777 id targets 6 t)) -8)
+    (eq! q "DW target dtype exact text"
+         (msg (ffi-dw-next-batch d (cdr c) 777 id targets 6 t)) "ERR_BAD_DTYPE ALDW target 0")
+    (add! d 51 8 4 65536 17)
+    (eq! q "DW target mapped storage refusal" (rc (ffi-dw-next-batch d (cdr c) 777 id targets 6 t)) -9)
+    (eq! q "DW target mapped storage exact text"
+         (msg (ffi-dw-next-batch d (cdr c) 777 id targets 6 t)) "ERR_UNSUPPORTED ALDW target 0 storage")
+    (ten! d 51 8 4 65536)
+    (eq! q "DW target refusals do not consume" (log-count d "exec dw_next_batch") 0)
+    (fault! d "dw_next_batch" 0 0 -11 "ERR_CUDA" "copy failed" nil)
+    (eq! q "DW next engine CUDA error" (rc (ffi-dw-next-batch d (cdr c) 777 id targets 6 t)) -11)
+    (fault! d "dw_next_batch" 0 0 -5 "ERR_IO" "poll failed" nil)
+    (eq! q "DW next engine IO error" (rc (ffi-dw-next-batch d (cdr c) 777 id targets 6 t)) -5)
+    (fault! d "dw_close" 0 0 -11 "ERR_CUDA" "release failed" nil)
+    (let ((r (ffi-dw-close d (cdr c) 777 id)))
+      (eq! q "DW close engine error" (rc r) -11)
+      (chk q "DW close engine error retained" (not (null (opsstate-dw (cdr r)))))
+      ;; A generic close engine error is not a release failure: close
+      ;; never poisons on its own (M2); a failed last release does not
+      ;; poison either, matching ffi_dw_cleanup_locked in rt_ffi_dw.h.
+      (chk q "DW close engine error does not poison" (not (ops-state-poisoned (cdr r)))))
+    (setf! d "dw-values" (list 0 -6))
+    (let ((r (ffi-dw-close d (cdr c) 777 id)))
+      (eq! q "DW close release failure" (rc r) -11)
+      (chk q "DW close release retained" (not (null (opsstate-dw (cdr r)))))
+      (chk q "DW close release no poison" (not (ops-state-poisoned (cdr r)))))
+    (setf! d "poisoned" nil)
+    (setf! d "capture" -1)
+    (let ((r (ffi-dw-next-batch d (cdr c) 777 id targets 6 t)))
+      (eq! q "DW capture query failure" (rc r) -11)
+      (chk q "DW capture query nonfatal" (not (ops-state-poisoned (cdr r)))))
+    (setf! d "poisoned" t)
+    (eq! q "DW null path precedes poison"
+         (rc (ffi-dw-open d (ops-latched (ops-state-new)) 777 nil "" t (dw-cfg)
+               (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t)) -1)
+    (eq! q "DW stale id precedes poison" (rc (ffi-dw-next-batch d (ops-latched (cdr c)) 777
+               (+ id 1) targets 6 t)) -7))
+  (let* ((a (dw-mock)) (b (dw-mock)) (_ (setf! b "sid" 43))
+         (ca (review-open a 1)) (cb (review-open b 1)) (ia (opsresult-out (car ca))))
+    (chk q "DW session-bound ids" (not (= ia (opsresult-out (car cb)))))
+    (eq! q "DW foreign close" (rc (ffi-dw-close b (cdr cb) 777 ia)) -7)
+    (eq! q "DW foreign registry owner" (rc (ffi-dw-close b (cdr ca) 777 ia)) -7)
+    (eq! q "DW foreign close no engine" (log-count b "exec dw_close") 0))
+  (let* ((d (dw-mock)) (c (review-open d 2)) (id (opsresult-out (car c))))
+    (ten! d 55 0 4 327680)
+    (eq! q "target5 needs batch times labels"
+         (rc (ffi-dw-next-batch d (cdr c) 777 id (ints (list 51 52 53 0 55 56)) 6 t)) -4)
+    (eq! q "target5 small cap no consume" (log-count d "exec dw_next_batch") 0)
+    (ten! d 56 0 4 393216)
+    (eq! q "target5 sixteen bytes valid"
+         (rc (ffi-dw-next-batch d (cdr c) 777 id (ints (list 51 52 53 0 55 56)) 6 t)) 0))
+  (let* ((d (dw-mock)) (c (review-open d 0)))
+    (eq! q "zero labels no target required"
+         (rc (ffi-dw-next-batch d (cdr c) 777 (opsresult-out (car c))
+               (ints (list 51 52 53 0 0 0)) 6 t)) 0)))
+
+;; A no-log driver isolates bridge traversal cost from mock formatting.
+;; Its counter verifies every per-step input, not just the final count.
+(struct OpsBench (h i64) (per bool))
+(impl (OpsDriver OpsBench !ffi)
+  (def ops-enter ((d OpsBench) (h int) (closed bool)) -> (pair OpsResult OpsSession) !ffi
+    (cons (ops-ok) (make-opssession 42 t t nil nil nil nil nil nil nil t nil 4096)))
+  (def ops-capture-state ((d OpsBench)) -> i64 !ffi 0)
+  (def ops-lookup ((d OpsBench) (h int) (peek bool)) -> OpsSlot !ffi
+    (make-opsslot t h 0 1 4 4 65536 16))
+  (def ops-plan ((d OpsBench) (id int)) -> OpsPlan !ffi
+    (make-opsplan t 7 1 0 nil nil nil nil nil nil nil))
+  (def ops-exec ((d OpsBench) (op str) (args (list int)) (text str)) -> OpsReply !ffi
+    (let* ((n (ffi-handle-get (opsbench-h d))) (next (+ n 1)))
+      (ffi-handle-set (opsbench-h d) next)
+      (if (= (ops-at-n 5 args) (if (opsbench-per d) next 1)) (good 0 nil nil)
+        (strict "per-step table cursor is wrong"))))
+  (def ops-poison ((d OpsBench)) -> bool !ffi t)
+  (def ops-join-async ((d OpsBench)) -> i64 !ffi 0)
+  (def ops-sync ((d OpsBench) (s int)) -> i64 !ffi 0)
+  (def ops-free ((d OpsBench) (h int)) -> bool !ffi t))
+;; A linear input table builder, kept outside the timed region.
+(def- bench-inputs ((n int) (acc (list int))) -> (list int)
+  (if (= n 0) acc (bench-inputs (- n 1) (cons n acc))))
+;; Large repeats and empty-segment floods exercise the asymptotic fixes.
+(def- test-performance ((q Mock)) -> bool (!io !ffi)
+  (let* ((d (make-opsbench (ffi-handle-new 0) t))
+         (table (ints (bench-inputs 80000 nil)))
+         (start (sys-time-ns))
+         (r (ffi-plan-run-repeat d (ops-state-new) 777 7 80000 table 1 1
+                                (ints nil) 0 t 0))
+         (ns (- (sys-time-ns) start)))
+    (eq! q "80k repeat result" (rc r) 0)
+    (eq! q "80k repeat steps" (ffi-handle-get (opsbench-h d)) 80000)
+    (chk q "80k repeat linear budget" (< ns 1000000000))
+    (print (cat "BENCH repeat_80000_ns=" (str ns))))
+  (let* ((d (make-opsbench (ffi-handle-new 0) nil))
+         (r (ffi-plan-run-repeat d (ops-state-new) 777 7 1000000
+                                (ints (list 1)) 1 0 (ints nil) 0 t 0)))
+    (eq! q "one million repeats supported" (rc r) 0)
+    (eq! q "one million repeat steps" (ffi-handle-get (opsbench-h d)) 1000000)
+    (eq! q "above one million refused"
+         (rc (ffi-plan-run-repeat d (ops-state-new) 777 7 1000001
+                                 (ints (list 1)) 1 0 (ints nil) 0 t 0)) -1))
+  (let* ((d (new-mock t)) (line (s/repeat ";" 65536))
+         (start (sys-time-ns))
+         (r (ffi-ext-multi d (ops-state-new) 777 t line 65536 t))
+         (ns (- (sys-time-ns) start)))
+    (eq! q "64KB semicolons result" (rc r) 0)
+    (eq! q "64KB semicolons count" (opsresult-values (car r)) (list 0))
+    (eq! q "64KB semicolons no engine" (log-count d "exec ext_verb") 0)
+    (chk q "64KB semicolons linear budget" (< ns 200000000))
+    (print (cat "BENCH semicolons_65536_ns=" (str ns)))))
+
+;; Round 2 fixes: both-fail release wins, failed launches drain, raw CUDA
+;; errors keep their values, close retention is exact, mapped check is O(1).
+;; One mock per backend keeps handle allocation inside the runtime budget.
+(def- test-r2-fixes ((q Mock)) -> bool !ffi
+  ;; H1: dw_next_batch with both poll failure and release failure returns
+  ;; -11 and poisons, not the poll error. dw-values is [poll, release, ...].
+  (let* ((d (dw-mock))
+         (c (review-open d 1))
+         (id (opsresult-out (car c)))
+         (targets (ints (list 51 52 53 0 55 56))))
+    (setf! d "dw-values" (list -3 -6 0 0))
+    (let ((r (ffi-dw-next-batch d (cdr c) 777 id targets 6 t)))
+      (eq! q "H1 both-fail returns -11" (rc r) -11)
+      (chk q "H1 both-fail poisons" (ops-state-poisoned (cdr r))))
+    ;; R4 M2: release failure in close returns -11, retains, never poisons.
+    (setf! d "dw-values" (list 0 -6))
+    (setf! d "fault-op" "")
+    (setf! d "poisoned" nil)
+    (let ((c2 (review-open d 1)) (id2 (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list 0 -6))
+      (let ((r (ffi-dw-close d (cdr c2) 777 id2)))
+        (eq! q "R4 M2 close release -11" (rc r) -11)
+        (chk q "R4 M2 close release retains" (not (null (opsstate-dw (cdr r)))))
+        (chk q "R4 M2 close release no poison" (not (ops-state-poisoned (cdr r))))))
+    ;; M2: successful close drops the entry and adds no poison.
+    (setf! d "poisoned" nil)
+    (setf! d "fault-op" "")
+    (setf! d "dw-values" (list 0 0))
+    (let* ((c3 (review-open d 1))
+           (id3 (opsresult-out (car c3)))
+           (r (ffi-dw-close d (cdr c3) 777 id3)))
+      (eq! q "M2 close success" (rc r) 0)
+      (chk q "M2 close success drops" (null (opsstate-dw (cdr r))))
+      (chk q "M2 close success no poison" (not (ops-state-poisoned (cdr r)))))
+    ;; R5 M2: raw 700 with no values is ERR_CUDA without poison.
+    (setf! d "poisoned" nil)
+    (setf! d "dw-values" (list 0 0))
+    (let* ((c4 (review-open d 1)) (id4 (opsresult-out (car c4))))
+      (fault! d "dw_close" 0 700 0 "" "" nil)
+      (let ((r (ffi-dw-close d (cdr c4) 777 id4)))
+        (eq! q "R5 M2 close raw 700 no values" (rc r) -11)
+        (chk q "R5 M2 close raw 700 no poison" (not (ops-state-poisoned (cdr r))))
+        ;; No destroy/release values came back, so destroy never ran from
+        ;; the bridge view and the entry stays tracked.
+        (chk q "R5 M2 close raw 700 retains without values"
+             (not (null (opsstate-dw (cdr r))))))))
+  ;; H2 plus M1 Shampoo on one optimizer mock: failed launches drain,
+  ;; a clean drain preserves the first error, and any drain failure
+  ;; poisons and wins with ERR_SESSION_POISONED (R4 H1).
+  (let ((d (optim-mock)))
+    (ten! d 41 0 12 524288) (ten! d 42 0 3 589824)
+    (ten! d 43 3 2 655360) (ten! d 44 0 8 720896)
+    (fault! d "adam_clippy_step" 0 0 -6 "ERR_OOM" "boom" nil)
+    (let ((before (log-count d "sync 4096")))
+      (eq! q "H2 Adam preserves first error"
+           (rc (ffi-adam-clippy-step d (ops-state-new) 777
+               (list 31 0 33 34 35 0) t (adam-opts))) -6)
+      (chk q "H2 Adam drains stream" (> (log-count d "sync 4096") before)))
+    (setf! d "fault-op" "")
+    (let* ((c (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t))
+           (id (opsresult-out (car c))) (o (make-shampooopts (list (tiny) 0 0 (tiny) 0) 0 0)))
+      (fault! d "shampoo_step" 0 0 -5 "ERR_IO" "boom" nil)
+      (let ((before (log-count d "sync 4096")))
+        (eq! q "H2 Shampoo preserves first error" (rc (ffi-shampoo-step d (cdr c) 777 id 31 33 t o)) -5)
+        (chk q "H2 Shampoo drains stream" (> (log-count d "sync 4096") before)))
+      ;; M1: a raw CUDA error keeps values and the failed flag still marks state.
+      (fault! d "shampoo_step" 0 2 0 "" "" (list -5 1))
+      (let ((r (ffi-shampoo-step d (cdr c) 777 id 31 33 t o)))
+        (eq! q "M1 Shampoo raw CUDA status" (rc r) -11)
+        (eq! q "M1 Shampoo raw CUDA keeps values" (opsresult-values (car r)) (list -5 1))
+        (chk q "M1 Shampoo raw CUDA marks failed"
+             (shampooentry-failed (car (opsstate-shampoo (cdr r)))))))
+    (setf! d "fault-op" "")
+    (fault! d "rowwise_adagrad_step" 0 0 -6 "ERR_OOM" "boom" nil)
+    (let ((before (log-count d "sync 4096")))
+      (eq! q "H2 Rowwise preserves first error"
+           (rc (ffi-rowwise-adagrad-step d (ops-state-new) 777 (list 41 42 43 44) 3 4 2
+               (list (tiny) (tiny) 0))) -6)
+      (chk q "H2 Rowwise drains stream" (> (log-count d "sync 4096") before)))
+    (setf! d "fault-op" "")
+    (setf! d "sync" 700)
+    (fault! d "adam_clippy_step" 0 0 -6 "ERR_OOM" "boom" nil)
+    (let ((r (ffi-adam-clippy-step d (ops-state-new) 777 (list 31 0 33 34 35 0) t (adam-opts))))
+      (eq! q "R4 H1 fatal drain poisons and wins" (rc r) -10)
+      (chk q "R4 H1 fatal drain poisons" (ops-state-poisoned (cdr r))))
+    (setf! d "sync" 0) (setf! d "poisoned" nil))
+  ;; M1 plan half plus M3 on one plan mock.
+  (let ((d (plan-mock)))
+    (fault! d "plan_run_handles" 0 2 0 "" "" (list 7 8))
+    (let ((r (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)))
+      (eq! q "M1 raw CUDA status" (rc r) -11)
+      ;; plan-outs normalizes the failure count to zero, as C does for the
+      ;; output count; raw-value forwarding itself is proven by the
+      ;; Shampoo case below, where values[1] carries the failed flag.
+      (eq! q "M1 raw CUDA count normalized" (opsresult-values (car r)) (list 0)))
+    (setf! d "fault-op" "")
+    (add! d 11 0 4 65536 17)
+    (setf! d "plans" (list (make-opsplan t 7 2 2 nil nil (list 16 16) nil nil
+                                        (indices 4000 0) nil)))
+    (eq! q "M3 large cache mapped refused"
+         (rc (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)) -1)
+    (setf! d "plans" (list (make-opsplan t 7 2 2 nil nil (list 16 16) nil nil
+                                        (indices 4000 1) nil)))
+    (eq! q "M3 large cache unmapped allowed"
+         (rc (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)) 0))
+  (chk q "M3 mapped flag is bit 1" (= (ops-slot-mmap) 1)))
+
+;; Runtime mutation sweep: each injected fault must change the outcome, so
+;; an inverted check or dropped value cannot survive silently. Compile-only
+;; faults are excluded by design; every row is a live driver call.
+;; Fault fields are reset between rows, so one mock per backend suffices.
+(def- test-mutation-sweep ((q Mock)) -> bool !ffi
+  (let ((d (plan-mock)))
+    (fault! d "plan_run_handles" 0 0 -7 "ERR_STALE_HANDLE" "boom" nil)
+    (chk q "mut engine status detected"
+         (not (= (rc (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)) 0)))
+    (fault! d "plan_run_handles" 0 2 0 "" "" nil)
+    (chk q "mut raw CUDA detected"
+         (= (rc (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)) -11))
+    (fault! d "plan_run_handles" 0 700 0 "" "" nil)
+    (chk q "mut fatal CUDA poisons"
+         (= (rc (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)) -10))
+    (setf! d "fault-op" "") (setf! d "poisoned" nil)
+    (fault! d "plan_run_repeat" 1 0 -6 "ERR_OOM" "boom" nil)
+    (chk q "mut repeat rollback detected"
+         (= (rc (ffi-plan-run-repeat d (ops-state-new) 777 7 2 (ints (list 11 12)) 2 0 (ints nil) 2 t 0)) -6)))
+  (let ((d (optim-mock)))
+    (setf! d "join" 700)
+    (chk q "mut join failure detected"
+         (= (rc (ffi-adam-clippy-step d (ops-state-new) 777 (list 31 0 33 34 35 0) t (adam-opts))) -10))
+    (setf! d "join" 0) (setf! d "poisoned" nil)
+    (fault! d "shampoo_step" 0 0 -9 "ERR_UNSUPPORTED_BACKEND" "boom" nil)
+    (let* ((c (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t))
+           (id (opsresult-out (car c))))
+      (chk q "mut Shampoo error detected"
+           (= (rc (ffi-shampoo-step d (cdr c) 777 id 31 33 t
+                 (make-shampooopts (list (tiny) 0 0 (tiny) 0) 0 0))) -9))))
+  (let* ((d (dw-mock)) (c (review-open d 1)) (id (opsresult-out (car c))))
+    (setf! d "dw-values" (list -3 -6 0 0))
+    (chk q "mut release poison detected"
+         (= (rc (ffi-dw-next-batch d (cdr c) 777 id (ints (list 51 52 53 0 55 56)) 6 t)) -11)))
+  (let ((d (new-mock t)))
+    (fault! d "ext_verb" 0 2 -5 "" "" nil)
+    (chk q "mut ext CUDA detected" (= (rc (ffi-ext-multi d (ops-state-new) 777 t "GO" 2 t)) -11))))
+
+;; Round 4 fixes: drain failure wins on any CUDA status, BUSY/INVALID
+;; close keeps the entry, dw_open with a zero handle or values (0) fails,
+;; and a failed last release never poisons the closing bridge. One mock
+;; per backend keeps handle allocation inside the runtime budget.
+(def- test-r4-fixes ((q Mock)) -> bool !ffi
+  ;; R4 H1: non-fatal drain after a failed launch poisons and wins; a clean
+  ;; drain preserves the first error without poisoning.
+  (let ((d (optim-mock)))
+    (fault! d "adam_clippy_step" 0 0 -6 "ERR_OOM" "boom" nil)
+    (setf! d "sync" 2)
+    (let ((r (ffi-adam-clippy-step d (ops-state-new) 777 (list 31 0 33 34 35 0) t (adam-opts))))
+      (eq! q "R4 H1 nonfatal drain wins" (rc r) -10)
+      (chk q "R4 H1 nonfatal drain poisons" (ops-state-poisoned (cdr r))))
+    (setf! d "sync" 0) (setf! d "fault-op" "") (setf! d "poisoned" nil)
+    (fault! d "adam_clippy_step" 0 0 -6 "ERR_OOM" "boom" nil)
+    (let ((r (ffi-adam-clippy-step d (ops-state-new) 777 (list 31 0 33 34 35 0) t (adam-opts))))
+      (eq! q "R4 H1 clean drain keeps first error" (rc r) -6)
+      (chk q "R4 H1 clean drain no poison" (not (ops-state-poisoned (cdr r)))))
+    (setf! d "fault-op" "") (setf! d "join" 2)
+    (fault! d "adam_clippy_step" 0 0 -6 "ERR_OOM" "boom" nil)
+    (let ((r (ffi-adam-clippy-step d (ops-state-new) 777 (list 31 0 33 34 35 0) t (adam-opts))))
+      (eq! q "R4 H1 join drain wins" (rc r) -10)
+      (chk q "R4 H1 join drain poisons" (ops-state-poisoned (cdr r))))
+    (setf! d "join" 0) (setf! d "poisoned" nil))
+  ;; R4 H2: destroy BUSY (-8) and INVALID (-1) keep the entry and never
+  ;; poison; destroy CUDA_ERROR (-6) drops it. Release failures retain
+  ;; without poisoning (R4 M2) for every release code.
+  (let ((d (dw-mock)))
+    (let ((c (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list -8 0))
+      (let ((r (ffi-dw-close d (cdr c) 777 id)))
+        (eq! q "R4 H2 BUSY close" (rc r) -2)
+        (chk q "R4 H2 BUSY retains" (not (null (opsstate-dw (cdr r)))))
+        (chk q "R4 H2 BUSY no poison" (not (ops-state-poisoned (cdr r))))))
+    (let ((c (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list -1 0))
+      (let ((r (ffi-dw-close d (cdr c) 777 id)))
+        (eq! q "R4 H2 INVALID close" (rc r) -1)
+        (chk q "R4 H2 INVALID retains" (not (null (opsstate-dw (cdr r)))))
+        (chk q "R4 H2 INVALID no poison" (not (ops-state-poisoned (cdr r))))))
+    (let ((c (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list -6 0))
+      (let ((r (ffi-dw-close d (cdr c) 777 id)))
+        (eq! q "R4 H2 CUDA_ERROR close" (rc r) -11)
+        (chk q "R4 H2 CUDA_ERROR drops" (null (opsstate-dw (cdr r)))))
+    (let ((c (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list 0 -8))
+      (let ((r (ffi-dw-close d (cdr c) 777 id)))
+        (eq! q "R4 M2 BUSY release" (rc r) -2)
+        (chk q "R4 M2 BUSY release retains" (not (null (opsstate-dw (cdr r)))))
+        (chk q "R4 M2 BUSY release no poison" (not (ops-state-poisoned (cdr r))))))
+    (let ((c (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list 0 -1))
+      (let ((r (ffi-dw-close d (cdr c) 777 id)))
+        (eq! q "R4 M2 INVALID release" (rc r) -1)
+        (chk q "R4 M2 INVALID release retains" (not (null (opsstate-dw (cdr r)))))
+        (chk q "R4 M2 INVALID release no poison" (not (ops-state-poisoned (cdr r)))))))
+  ;; R4 M1: an engine error with values (0), or a success with a zero
+  ;; handle, must fail dw_open instead of publishing a live entry.
+  (let ((d (dw-mock)))
+    (fault! d "dw_open" 0 2 0 "" "" (list 0))
+    (let ((r (ffi-dw-open d (ops-state-new) 777 t "shard.aldw" t
+                 (list 2 2 1 0 0 1 2 0 2 4 0 4096 99)
+                 (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t)))
+      (eq! q "R4 M1 CUDA2 values zero fails" (rc r) -11)
+      (chk q "R4 M1 CUDA2 values zero no entry" (null (opsstate-dw (cdr r)))))
+    (fault! d "dw_open" 0 0 -5 "ERR_IO" "boom" (list 0))
+    (let ((r (ffi-dw-open d (ops-state-new) 777 t "shard.aldw" t
+                 (dw-cfg) (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t)))
+      (eq! q "R4 M1 status error values zero" (rc r) -5)
+      (chk q "R4 M1 status error no entry" (null (opsstate-dw (cdr r)))))
+    (fault! d "dw_open" 0 0 0 "" "" nil)
+    (let ((r (ffi-dw-open d (ops-state-new) 777 t "shard.aldw" t
+                 (dw-cfg) (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t)))
+      (eq! q "R4 M1 zero engine handle fails" (rc r) -1)
+      (chk q "R4 M1 zero engine handle no entry" (null (opsstate-dw (cdr r))))))))
+
+;; R5a
+(def- test-r5-a ((q Mock)) -> bool !ffi
+  (let ((d (optim-mock)))
+    (setf! d "join" 0)
+    (setf! d "sync" 700)
+    (fault! d "shampoo_create" 0 0 -6 "ERR_OOM" "oom" nil)
+    (let* ((before-sync (log-count d "sync 4096"))
+           (rr (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t)))
+      (eq! q "R5 H1 preserves" (rc rr) -6)
+      (chk q "R5 H1 no drain" (= (log-count d "sync 4096") before-sync))
+      (chk q "R5 H1 no poison" (not (ops-state-poisoned (cdr rr)))))
+    (setf! d "join" 0)
+    (setf! d "sync" 0)
+    (setf! d "fault-op" "")
+    (setf! d "poisoned" nil)))
+
+;; R5b -- close with no values and no error is still an error because 0
+;; means the entry is gone.
+(def- test-r5-b ((q Mock)) -> bool !ffi
+  (let ((d (dw-mock)))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (fault! d "dw_close" 0 0 0 "" "" nil)
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 M1 outer 0" (rc rr) -5)
+        (chk q "R5 M1 retain" (not (null (opsstate-dw (cdr rr)))))))))
+
+;; R5c
+(def- test-r5-c ((q Mock)) -> bool !ffi
+  (let ((d (dw-mock)))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (fault! d "dw_close" 0 700 0 "" "" nil)
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 M1 raw 700" (rc rr) -11)
+        (chk q "R5 M1 raw 700 retain" (not (null (opsstate-dw (cdr rr)))))
+        (chk q "R5 M1 raw 700 no poison" (not (ops-state-poisoned (cdr rr))))))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (fault! d "dw_close" 0 700 0 "" "" (list 0 -6))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 M2 (0 -6)" (rc rr) -11)
+        (chk q "R5 M2 retain" (not (null (opsstate-dw (cdr rr)))))
+        (chk q "R5 M2 no poison" (not (ops-state-poisoned (cdr rr))))))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (fault! d "dw_close" 0 700 0 "" "" (list -6 0))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 M2 (-6 0)" (rc rr) -11)
+        (chk q "R5 M2 drop" (null (opsstate-dw (cdr rr))))
+        (chk q "R5 M2 no poison" (not (ops-state-poisoned (cdr rr))))))))
+
+;; R5d rows
+(def- test-r5-d ((q Mock)) -> bool !ffi
+  (let ((d (dw-mock)))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "fault-op" "") (setf! d "dw-values" (list 0 0))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 row (0 0)" (rc rr) 0)
+        (chk q "R5 row (0 0) drop" (null (opsstate-dw (cdr rr))))))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list 0 -6))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 row (0 -6)" (rc rr) -11)
+        (chk q "R5 row (0 -6) retain" (not (null (opsstate-dw (cdr rr)))))))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list -6 0))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 row (-6 0)" (rc rr) -11)
+        (chk q "R5 row (-6 0) drop" (null (opsstate-dw (cdr rr))))))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list -8 0))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 row (-8 0)" (rc rr) -2)
+        (chk q "R5 row (-8 0) retain" (not (null (opsstate-dw (cdr rr)))))))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list -1 0))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 row (-1 0)" (rc rr) -1)
+        (chk q "R5 row (-1 0) retain" (not (null (opsstate-dw (cdr rr)))))))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "fault-op" "") (setf! d "dw-values" (list 0 -8))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 row (0 -8)" (rc rr) -2)
+        (chk q "R5 row (0 -8) retain" (not (null (opsstate-dw (cdr rr)))))))
+    (let ((x (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (setf! d "dw-values" (list 0 -1))
+      (let ((rr (ffi-dw-close d (cdr x) 777 id)))
+        (eq! q "R5 row (0 -1)" (rc rr) -1)
+        (chk q "R5 row (0 -1) retain" (not (null (opsstate-dw (cdr rr))))))))
+)
+
+;; R5f M3
+(def- test-r5-f ((q Mock)) -> bool !ffi
+  (let ((d (dw-mock)))
+    (fault! d "dw_open" 0 0 -6 "ERR_OOM" "oom" nil)
+    (let ((rr (ffi-dw-open d (ops-state-new) 777 t "shard.aldw" t
+                 (dw-cfg) (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t)))
+      (eq! q "R5 M3 outer -6" (rc rr) -6)
+      (chk q "R5 M3 no entry" (null (opsstate-dw (cdr rr)))))
+    (fault! d "dw_open" 0 2 0 "" "" nil)
+    (let ((rr (ffi-dw-open d (ops-state-new) 777 t "shard.aldw" t
+                 (dw-cfg) (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t)))
+      (eq! q "R5 M3 raw 2" (rc rr) -11)
+      (chk q "R5 M3 no entry2" (null (opsstate-dw (cdr rr)))))
+    (fault! d "dw_open" 0 0 -5 "ERR_IO" "boom" nil)
+    (let ((rr (ffi-dw-open d (ops-state-new) 777 t "shard.aldw" t
+                 (dw-cfg) (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t)))
+      (eq! q "R5 M3 outer -5" (rc rr) -5)
+      (chk q "R5 M3 no entry3" (null (opsstate-dw (cdr rr)))))))
+
+;; R5g M4a
+(def- test-r5-g ((q Mock)) -> bool !ffi
+  (let ((d (optim-mock)))
+    (fault! d "adam_clippy_step" 0 0 -6 "ERR_OOM" "boom" nil)
+    (let* ((before-join (log-count d "join"))
+           (before-sync (log-count d "sync 4096"))
+           (rr (ffi-adam-clippy-step d (ops-state-new) 777 (list 31 0 33 34 35 0) t (adam-opts))))
+      (eq! q "R5 M4a join" (rc rr) -6)
+      (chk q "R5 M4a pre join" (> (log-count d "join") before-join))
+      (chk q "R5 M4a post sync" (> (log-count d "sync 4096") before-sync))
+      (chk q "R5 M4a post join ran" (= (- (log-count d "join") before-join) 2))
+      (chk q "R5 M4a post sync ran exact" (= (- (log-count d "sync 4096") before-sync) 1)))
+    (setf! d "fault-op" "")))
+
+;; R5h
+(def- test-r5-h ((q Mock)) -> bool !ffi
+  (let ((d (new-mock t)))
+    (setf! d "join" 700)
+    (let* ((before (log-count d "exec ext_verb"))
+           (r (ffi-ext-multi d (ops-state-new) 777 t "GO" 2 t)))
+      (eq! q "R5 M4d join" (rc r) -10)
+      (chk q "R5 M4d poisons" (ops-state-poisoned (cdr r)))
+      (chk q "R5 M4d no verb" (= (log-count d "exec ext_verb") before)))
+    (setf! d "join" 0)
+    (setf! d "poisoned" nil)))
+
+;; R5i M4b M4c
+(def- test-r5-i ((q Mock)) -> bool !ffi
+  (let ((d (dw-mock)))
+    (let ((c (review-open d 1)) (id (opsresult-out (car (review-open d 1)))))
+      (fault! d "dw_close" 0 0 -5 "ERR_IO" "boom" (list -8 0))
+      (let ((r (ffi-dw-close d (cdr c) 777 id)))
+        (eq! q "R5 M4b" (rc r) -2)
+        (chk q "R5 M4b retain" (not (null (opsstate-dw (cdr r)))))
+        (chk q "R5 M4b no poison" (not (ops-state-poisoned (cdr r))))))
+    (let* ((cc (review-open d 1)) (id2 (opsresult-out (car cc))))
+      (fault! d "dw_next_batch" 0 0 -5 "ERR_IO" "boom" (list -3 -6 0 0))
+      (let ((r2 (ffi-dw-next-batch d (cdr cc) 777 id2 (ints (list 51 52 53 0 55 56)) 6 t)))
+        (eq! q "R5 M4c release wins" (rc r2) -11)
+        (chk q "R5 M4c poisons" (ops-state-poisoned (cdr r2)))))))
+
+;; Scale proof for the O(1) mapped fast path: a 4,000-entry usage cache
+;; with no mapped slots must still answer well inside the budget.
+(def- test-mmap-scale ((q Mock)) -> bool (!io !ffi)
+  (let* ((d (plan-mock))
+         (start (sys-time-ns)))
+    (add! d 11 0 4 65536 17)
+    (setf! d "plans" (list (make-opsplan t 7 2 2 nil nil (list 16 16) nil nil
+                                        (indices 4000 0) nil)))
+    (let ((r (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0))
+          (ns (- (sys-time-ns) start)))
+      (eq! q "scale mapped refused" (rc r) -1)
+      (chk q "scale mapped budget" (< ns 200000000))
+      (print (cat "BENCH mmap_mapped_4000_ns=" (str ns))))
+    (setf! d "plans" (list (make-opsplan t 7 2 2 nil nil (list 16 16) nil nil
+                                        (indices 4000 1) nil)))
+    (let ((r (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0))
+          (ns (- (sys-time-ns) start)))
+      (eq! q "scale unmapped allowed" (rc r) 0)
+      (chk q "scale unmapped budget" (< ns 200000000))
+      (print (cat "BENCH mmap_unmapped_4000_ns=" (str ns))))))
+;; R6 reply truth table as data: raw CUDA, outer status and values for
+;; open, close and create, with the C return, entry, drain and poison.
+(def- r6-vals ((i int)) -> any
+  (cond ((= i 0) nil)
+        ((= i 1) (list 0))
+        ((= i 2) (list 0 0))
+        ((= i 3) (list 0 -6))
+        ((= i 4) (list -6 0))
+        (t (list -2))))
+;; Shampoo map of a native code, mirroring rt_ffi_shampoo.h.
+(def- r6-shampoo-map ((rc int)) -> int
+  (cond ((= rc 0) 0) ((= rc -1) -1) ((= rc -2) -6)
+        ((= rc -3) -9) ((= rc -4) -11) (t -5)))
+;; One close table row: shared mock per table, so 72 rows stay cheap.
+(def- r6-close-one ((q Mock) (d Mock) (raw int) (outer int) (vi int)) -> bool !ffi
+  (let* ((c (review-open d 1))
+         (id (opsresult-out (car c)))
+         (vs (r6-vals vi)))
+    (setf! d "fault-op" "")
+    (setf! d "poisoned" nil)
+    (fault-out! d "dw_close" 0 (ops-narrow raw) (ops-narrow outer) "" "" vs 0)
+    (let* ((rr (ffi-dw-close d (cdr c) 777 id))
+           (has (not (null vs)))
+           (destroy (if has (car vs) 0))
+           (release (if (and has (>= (len vs) 2)) (ops-at-n 1 vs) 0))
+           (exp-rc
+             (cond
+               ((null vs)
+                (cond ((not (= raw 0)) -11)
+                      ((not (= outer 0)) outer)
+                      (t -5)))
+               ((not (= release 0))
+                (cond ((= release -6) -11) ((= release -8) -2)
+                      ((= release -1) -1) ((= release -4) -4)
+                      ((= release -5) -6) ((= release -7) -9) (t -5)))
+               ((and (= destroy 0) (not (= raw 0))) -11)
+               ((and (= destroy 0) (not (= outer 0))) outer)
+               ((= destroy 0) 0)
+               ((= destroy -6) -11)
+               ((= destroy -8) -2)
+               ((= destroy -1) -1)
+               ((= destroy -2) -5)
+               (t -5)))
+           (exp-keep
+             (cond
+               ((null vs) t)
+               ((not (= release 0)) t)
+               ((and (= destroy 0) (or (not (= raw 0)) (not (= outer 0)))) nil)
+               ((= destroy 0) nil)
+               ((= destroy -6) nil)
+               (t t))))
+      (eq! q (cat "R6 close raw=" (str raw) " outer=" (str outer) " vi=" (str vi)) (rc rr) exp-rc)
+      (eq! q (cat "R6 close keep raw=" (str raw) " outer=" (str outer) " vi=" (str vi))
+           (not (null (opsstate-dw (cdr rr)))) exp-keep)
+      (eq! q (cat "R6 close poison raw=" (str raw) " outer=" (str outer) " vi=" (str vi))
+           (ops-state-poisoned (cdr rr)) nil))))
+;; The close walk over the six values choices for one raw and outer.
+(def- r6-close-outer ((q Mock) (d Mock) (raw int) (outer int) (vis (list int))) -> bool !ffi
+  (if (null vis) t
+    (progn (setf! d "fault-op" "") (r6-close-one q d raw outer (car vis))
+           (r6-close-outer q d raw outer (cdr vis)))))
+;; The close walk over the four outer statuses for one raw.
+(def- r6-close-raw ((q Mock) (d Mock) (raw int) (outers (list int))) -> bool !ffi
+  (if (null outers) t
+    (progn (r6-close-outer q d raw (car outers) (list 0 1 2 3 4 5))
+           (r6-close-raw q d raw (cdr outers)))))
+;; The full 72-row close table on one shared mock.
+(def- test-r6-close-table ((q Mock)) -> bool !ffi
+  (let ((d (dw-mock)))
+    (r6-close-raw q d 0 (list 0 -6 -8 -11))
+    (r6-close-raw q d 2 (list 0 -6 -8 -11))
+    (r6-close-raw q d 700 (list 0 -6 -8 -11))
+    (progn (ffi-handle-free (mock-h d)) t)))
+;; R7 M2: a real bridge outer -5 with empty values keeps its exact code
+;; and message, never the synthesized missing-status error. The entry
+;; stays because destroy never ran.
+(def- test-r7-close-m2 ((q Mock)) -> bool !ffi
+  (let* ((d (dw-mock)) (c (review-open d 1)) (id (opsresult-out (car c))))
+    (setf! d "fault-op" "")
+    (setf! d "poisoned" nil)
+    (fault-out! d "dw_close" 0 (ops-narrow 0) (ops-narrow -5) "ERR_IO" "bridge transport failed" nil 0)
+    (let ((rr (ffi-dw-close d (cdr c) 777 id)))
+      (eq! q "R7 M2 rc" (rc rr) -5)
+      (eq! q "R7 M2 msg" (msg rr) "ERR_IO bridge transport failed")
+      (chk q "R7 M2 retain" (not (null (opsstate-dw (cdr rr)))))
+      (chk q "R7 M2 no poison" (null (ops-state-poisoned (cdr rr)))))))
+;; One create table row: a failure never drains and poisons only on fatal.
+(def- r6-create-one ((q Mock) (d Mock) (raw int) (outer int) (vi int)) -> bool !ffi
+  (let ((vs (r6-vals vi)))
+    (setf! d "fault-op" "")
+    (setf! d "poisoned" nil)
+    (setf! d "sync" (if (and (= raw 0) (= outer 0) (or (null vs) (= (car vs) 0))) 0 700))
+    (setf! d "join" 0)
+    (setf! d "join-vals" nil)
+    (setf! d "sync-vals" nil)
+    (let ((out (if (and (= raw 0) (= outer 0) (= vi 1)) 500 0)))
+      (fault-out! d "shampoo_create" 0 (ops-narrow raw) (ops-narrow outer) "" "" vs out)
+      (let* ((before (log-count d "sync 4096"))
+             (rr (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t))
+             (drained (> (log-count d "sync 4096") before))
+             (fatal (ops-fatal-cuda? (ops-narrow raw)))
+             (exp-rc
+               (cond
+                 (fatal -10)
+                 ((not (= raw 0)) -11)
+                 ((not (= outer 0)) outer)
+                 ((null vs) (if (and (= raw 0) (= outer 0)) -1 -1))
+                 ((= (car vs) 0) (if (= out 0) -1 0))
+                 (t (r6-shampoo-map (car vs)))))
+             (exp-keep (and (not fatal) (not (= exp-rc 0))))
+             (exp-drain (and (= raw 0) (= outer 0) (or (null vs) (= (car vs) 0)) (not fatal))))
+        (eq! q (cat "R6 create raw=" (str raw) " outer=" (str outer) " vi=" (str vi)) (rc rr) exp-rc)
+        (chk q (cat "R6 create drain raw=" (str raw) " outer=" (str outer) " vi=" (str vi)) (equal drained exp-drain))
+        (eq! q (cat "R6 create poison raw=" (str raw) " outer=" (str outer) " vi=" (str vi))
+             (ops-state-poisoned (cdr rr)) fatal)
+        (chk q (cat "R6 create entry raw=" (str raw) " outer=" (str outer) " vi=" (str vi)) (equal (not (null (opsstate-shampoo (cdr rr)))) (and (= exp-rc 0) (= out 500))))))))
+;; The create walk over values for one raw and outer.
+(def- r6-create-outer ((q Mock) (d Mock) (raw int) (outer int) (vis (list int))) -> bool !ffi
+  (if (null vis) t
+    (progn (setf! d "fault-op" "") (r6-create-one q d raw outer (car vis))
+           (r6-create-outer q d raw outer (cdr vis)))))
+;; The create walk over outers for one raw.
+(def- r6-create-raw ((q Mock) (d Mock) (raw int) (outers (list int))) -> bool !ffi
+  (if (null outers) t
+    (progn (r6-create-outer q d raw (car outers) (list 0 1 2 3 4 5))
+           (r6-create-raw q d raw (cdr outers)))))
+;; The full 72-row create table; fatal poisons, failure never drains.
+(def- test-r6-create-table ((q Mock)) -> bool !ffi
+  (let ((d (optim-mock)))
+    (r6-create-raw q d 0 (list 0 -6 -8 -11))
+    (r6-create-raw q d 2 (list 0 -6 -8 -11))
+    (r6-create-raw q d 700 (list 0 -6 -8 -11))
+    (progn (ffi-handle-free (mock-h d)) t)))
+;; One open table row: fatal poisons, success needs a handle.
+(def- r6-open-one ((q Mock) (d Mock) (raw int) (outer int) (vi int)) -> bool !ffi
+  (let ((vs (r6-vals vi)))
+    (setf! d "fault-op" "")
+    (setf! d "poisoned" nil)
+    (let ((out (if (and (= raw 0) (= outer 0) (= vi 0)) 600 0)))
+      (fault-out! d "dw_open" 0 (ops-narrow raw) (ops-narrow outer) "" "" vs out)
+      (let* ((rr (ffi-dw-open d (ops-state-new) 777 t "shard.aldw" t
+                     (list 2 2 1 0 0 1 2 0 2 4 0 4096 99)
+                     (ints (list 100)) 1 (ints (list 0 0 0 0)) 4 t))
+             (fatal (ops-fatal-cuda? (ops-narrow raw)))
+             (code (if (null vs) outer (car vs)))
+             (exp-rc
+               (cond
+                 (fatal -10)
+                 ((not (= raw 0))
+                  (cond
+                    ((null vs) -11)
+                    ((= code 0) -11)
+                    ((or (= code 1) (= code 2)) -5)
+                    ((= code -6) -11)
+                    (t -5)))
+                 ((not (= outer 0))
+                  (cond
+                    ((null vs) outer)
+                    ((= code 0) outer)
+                    ((or (= code 1) (= code 2)) -5)
+                    ((= code -6) -11)
+                    (t -5)))
+                 ((null vs) (if (= out 0) -1 0))
+                 ((= code 0) (if (= out 0) -1 0))
+                 ((or (= code 1) (= code 2)) -5)
+                 ((= code -6) -11)
+                 (t -5)))
+             (exp-entry (and (= exp-rc 0) (> out 0))))
+        (eq! q (cat "R6 open raw=" (str raw) " outer=" (str outer) " vi=" (str vi)) (rc rr) exp-rc)
+        (eq! q (cat "R6 open entry raw=" (str raw) " outer=" (str outer) " vi=" (str vi))
+             (not (null (opsstate-dw (cdr rr)))) exp-entry)
+        (eq! q (cat "R6 open poison raw=" (str raw) " outer=" (str outer) " vi=" (str vi))
+             (ops-state-poisoned (cdr rr)) fatal)))))
+;; The open walk over values for one raw and outer.
+(def- r6-open-outer ((q Mock) (d Mock) (raw int) (outer int) (vis (list int))) -> bool !ffi
+  (if (null vis) t
+    (progn (setf! d "fault-op" "") (r6-open-one q d raw outer (car vis))
+           (r6-open-outer q d raw outer (cdr vis)))))
+;; The open walk over outers for one raw.
+(def- r6-open-raw ((q Mock) (d Mock) (raw int) (outers (list int))) -> bool !ffi
+  (if (null outers) t
+    (progn (r6-open-outer q d raw (car outers) (list 0 1 2 3 4 5))
+           (r6-open-raw q d raw (cdr outers)))))
+;; The full 72-row open table on one shared mock.
+(def- test-r6-open-table ((q Mock)) -> bool !ffi
+  (let ((d (dw-mock)))
+    (r6-open-raw q d 0 (list 0 -6 -8 -11))
+    (r6-open-raw q d 2 (list 0 -6 -8 -11))
+    (r6-open-raw q d 700 (list 0 -6 -8 -11))
+    (progn (ffi-handle-free (mock-h d)) t)))
+;; H1: a values error on create never drains, even when the drain would fail.
+(def- test-r6-h1 ((q Mock)) -> bool !ffi
+  (let ((d (optim-mock)))
+    (setf! d "sync" 700)
+    (fault-out! d "shampoo_create" 0 0 0 "" "" (list -2) 0)
+    (let* ((before (log-count d "sync 4096"))
+           (rr (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t)))
+      (eq! q "R6 H1 values -2 no drain" (rc rr) -6)
+      (chk q "R6 H1 values -2 no sync" (= (log-count d "sync 4096") before))
+      (chk q "R6 H1 values -2 no poison" (not (ops-state-poisoned (cdr rr)))))
+    (setf! d "fault-op" "") (setf! d "poisoned" nil) (setf! d "sync" 1)
+    (fault-out! d "shampoo_create" 0 0 0 "" "" (list -3) 0)
+    (let* ((before (log-count d "sync 4096"))
+           (rr (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t)))
+      (eq! q "R6 H1 values -3 no drain" (rc rr) -9)
+      (chk q "R6 H1 values -3 no sync" (= (log-count d "sync 4096") before))
+      (chk q "R6 H1 values -3 no poison" (not (ops-state-poisoned (cdr rr)))))
+    (setf! d "fault-op" "") (setf! d "poisoned" nil) (setf! d "sync" 0)
+    (setf! d "join-vals" (list 0 700))
+    (fault! d "adam_clippy_step" 0 0 -6 "ERR_OOM" "boom" nil)
+    (let ((rr (ffi-adam-clippy-step d (ops-state-new) 777 (list 31 0 33 34 35 0) t (adam-opts))))
+      (eq! q "R6 drain join fails wins" (rc rr) -10)
+      (chk q "R6 drain join poisons" (ops-state-poisoned (cdr rr))))
+    (progn (ffi-handle-free (mock-h d)) t)))
+;; Builds the full Shampoo registry for the table-limit case.
+(def- r6-shampoo-list ((n int) (acc (list ShampooEntry))) -> (list ShampooEntry)
+  (if (= n 0) acc
+    (r6-shampoo-list (- n 1) (cons (make-shampooentry (+ 1000 n) 500 2 4 128 0 1 t nil t 0 0 0 42) acc))))
+;; R6 mutant killers: plan rules.
+(def- test-r6-mutant-plan ((q Mock)) -> bool !ffi
+  (let ((d (plan-mock)))
+    (setf! d "join" 0)
+    (setf! d "sync" 0)
+    (ten! d 25 0 4 100000)
+    (ten! d 26 0 4 101000)
+    (fault! d "plan_run_repeat" 1 0 -6 "ERR_OOM" "boom" nil)
+    (let ((r (ffi-plan-run-repeat d (ops-state-new) 777 7 2 (ints (list 11 12)) 2 0
+                   (ints (list 25 26)) 2 t 4)))
+      (eq! q "R6 repeat reuse not freed rc" (rc r) -6)
+      (eq! q "R6 repeat reuse not freed" (log-count d "free ") 0))
+    (setf! d "fault-op" "")
+    (setf! d "poisoned" nil)
+    (setf! d "user" t)
+    (let* ((before (log-count d "sync 4096"))
+           (r (ffi-plan-run-repeat d (ops-state-new) 777 7 1 (ints (list 11 12)) 2 0
+                    (ints nil) 2 t 1)))
+      (eq! q "R6 repeat user streams sync" (rc r) 0)
+      (eq! q "R6 repeat user streams sync count" (- (log-count d "sync 4096") before) 1))
+    (setf! d "user" nil)
+    (setf! d "dlpack" t)
+    (let* ((before (log-count d "sync 4096"))
+           (r (ffi-plan-run-repeat d (ops-state-new) 777 7 1 (ints (list 11 12)) 2 0
+                    (ints nil) 2 t 1)))
+      (eq! q "R6 repeat dlpack sync" (rc r) 0)
+      (eq! q "R6 repeat dlpack sync count" (- (log-count d "sync 4096") before) 1))
+    (setf! d "dlpack" nil)
+    (setf! d "fault-op" "")
+    (add! d 27 0 4 200000 0)
+    (eq! q "R6 reuse backend" (rc (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints (list 27 22)) 2 t 4)) -1)
+    (eq! q "R6 batch 4096" (rc (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 4097 t 0)) -1)
+    (chk q "R6 poison latch" (ops-state-poisoned (ops-latched (ops-state-new))))
+    (setf! d "poisoned" t)
+    (let ((r (ffi-plan-run-handles d (ops-state-new) 777 7 (ints (list 11 12)) 2 (ints nil) 2 t 0)))
+      (eq! q "R6 poison entry rc" (rc r) -10)
+      (chk q "R6 poison entry latched" (ops-state-poisoned (cdr r))))
+    (setf! d "poisoned" nil)
+    (setf! d "capturing" t)
+    (ten! d 28 0 500 300000)
+    (let ((r (ffi-plan-sync-io d (ops-state-new) 777 7 (ints (list 28 12))
+               (ints (list 100000 0)) (ints (list 2000 0)) 2
+               (ints nil) (no-ints) (no-ints) t 2 t 0)))
+      (eq! q "R6 capture upload" (rc r) -9))))
+;; R6 mutant killers: optimizer rules.
+(def- test-r6-mutant-optim ((q Mock)) -> bool !ffi
+  (let* ((d (optim-mock))
+         (c (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t))
+         (id (opsresult-out (car c))))
+    (fault! d "shampoo_destroy" 0 0 -6 "ERR_OOM" "boom" nil)
+    (let ((r (ffi-shampoo-destroy d (cdr c) 777 id)))
+      (eq! q "R6 destroy failure rc" (rc r) -6)
+      (chk q "R6 destroy failure retains" (not (null (opsstate-shampoo (cdr r))))))
+    (setf! d "fault-op" "")
+    (setf! d "poisoned" nil)
+    (setf! d "sync" 0)
+    (setf! d "join" 0)
+    (fault-out! d "shampoo_create" 0 0 0 "" "" (list -2) 0)
+    (let ((r (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t)))
+      (eq! q "R6 OOM map" (rc r) -6))
+    (setf! d "fault-op" "")
+    (let ((big (make-opsstate nil (r6-shampoo-list 4096 nil) 5000 nil 0)))
+      (eq! q "R6 table full" (rc (ffi-shampoo-create d big 777 2 4 0 0 1 t)) -6))
+    (let* ((c (ffi-shampoo-create d (ops-state-new) 777 2 4 0 0 1 t))
+           (id (opsresult-out (car c)))
+           (o0 (make-shampooopts (list (tiny) 0 0 (tiny) 0) 0 0))
+           (o1 (make-shampooopts (list (tiny) 0 0 (tiny) 0) 1 0)))
+      (eq! q "R6 graft first" (rc (ffi-shampoo-step d (cdr c) 777 id 31 33 t o0)) 0)
+      (let* ((s1 (ffi-shampoo-step d (cdr c) 777 id 31 33 t o0)))
+        (eq! q "R6 graft changed" (rc (ffi-shampoo-step d (cdr s1) 777 id 31 33 t o1)) -1)))))
+;; R6 mutant killers: stream rules.
+(def- test-r6-mutant-dw ((q Mock)) -> bool !ffi
+  (let ((d (dw-mock)))
+    (let* ((c (review-open d 1)) (id (opsresult-out (car c))))
+      (setf! d "user" t)
+      (eq! q "R6 dw user streams" (rc (ffi-dw-next-batch d (cdr c) 777 id (ints (list 51 52 53 0 55 56)) 6 t)) -9))
+    (setf! d "user" nil)
+    (let* ((c (review-open d 1)) (id (opsresult-out (car c))))
+      (setf! d "dlpack" t)
+      (eq! q "R6 dw dlpack" (rc (ffi-dw-next-batch d (cdr c) 777 id (ints (list 51 52 53 0 55 56)) 6 t)) -9))
+    (setf! d "dlpack" nil)
+    (let* ((c (review-open d 1)) (id (opsresult-out (car c))))
+      (setf! d "ctx" nil)
+      (eq! q "R6 dw context" (rc (ffi-dw-next-batch d (cdr c) 777 id (ints (list 51 52 53 0 55 56)) 6 t)) -11))))
+;; R6 mutant killers: rowwise limit.
+(def- test-r6-mutant-row ((q Mock)) -> bool !ffi
+  (let ((d (new-mock nil)))
+    (ten! d 61 0 1 65536) (ten! d 62 0 1 131072) (ten! d 63 3 2147483648 196608) (ten! d 64 0 2147483648 17179869184)
+    (eq! q "R6 rowwise rows" (rc (ffi-rowwise-adagrad-step d (ops-state-new) 777 (list 61 62 63 64) 1 1 2147483648 (list (tiny) (tiny) 0))) -1)
+    (progn (ffi-handle-free (mock-h d)) t)))
+;; R6 mutant killers wrapper.
+(def- test-r6-mutants ((q Mock)) -> bool !ffi
+  (test-r6-mutant-plan q) (test-r6-mutant-optim q) (test-r6-mutant-dw q) (test-r6-mutant-row q))
+;; Runs the suite and prints one result.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((t (new-mock nil)))
+(test-plans t) (test-repeat-io t) (test-ptrs t) (test-ext t)
+    (test-optim t) (test-infer t) (test-dw t) (test-poison t) (test-review t)
+    (test-r2-fixes t) (test-r4-fixes t) (test-r5-a t) (test-r5-b t) (test-r5-c t) (test-r5-d t) (test-r5-f t) (test-r5-g t) (test-r5-h t) (test-r5-i t)  (test-r6-close-table t) (test-r7-close-m2 t) (test-r6-create-table t) (test-r6-open-table t) (test-r6-h1 t) (test-r6-mutants t) (test-mutation-sweep t) (test-mmap-scale t) (test-performance t)
+    (if (null (getf t "bad"))
+      (progn (print (cat "PASS cuda_ffi_ops_bridge_test ("
+                         (str (getf t "n")) " checks)")) 0)
+      (progn (print (cat "FAIL cuda_ffi_ops_bridge_test "
+                         (str (reverse (getf t "bad"))))) 1))))

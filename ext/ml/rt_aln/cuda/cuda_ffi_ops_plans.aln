@@ -1,0 +1,640 @@
+;;; ext/ml/rt_aln/cuda/cuda_ffi_ops_plans.aln -- The compiled-plan C-FFI calls.
+;;;
+;;; Plan validation, reuse outputs, repeat rollback, sync I/O ranges,
+;;; caller-buffer runs and statistics. The shared types, poison gate and
+;;; driver trait live in cuda_ffi_ops_bridge.
+
+(module cuda_ffi_ops_plans
+  (import cuda_ffi_ops_bridge)
+  (export ffi-plan-run ffi-plan-run-handles ffi-plan-run-repeat
+          ffi-plan-sync-io ffi-plan-run-ptrs ffi-plan-stats
+          ffi-plan-patch-stats)
+  ;;; ---- Compiled plans ----
+
+  ;; The argument check of alien_ml_ffi_plan_run, which C runs before it
+  ;; even looks at the session. Counts cap at 4096 and the output count
+  ;; pointer is never optional.
+  (def- plan-run-args-ok? ((ins OpsInts) (ni int) (don OpsInts) (nd int)
+                           (outs OpsInts) (cap int) (on bool)) -> bool
+    (and on (>= ni 0) (<= ni 4096) (>= nd 0) (<= nd 4096) (>= cap 0)
+         (ops-ints-ok? ins ni) (ops-ints-ok? don nd)
+         (or (= cap 0) (opsints-present outs))))
+
+  ;; alien_ml_ffi_plan_run. A too-small output buffer refuses before the run
+  ;; and reports the count the plan needs, because running would allocate
+  ;; outputs nobody could free and would consume the donated inputs. Errors
+  ;; from the dispatch itself keep the wire mapping, so an unknown plan is
+  ;; RT_FFI_E_RPC here rather than the invalid-argument status the direct
+  ;; plan calls give.
+  (def (ffi-plan-run a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (ins OpsInts) (ni int)
+       (don OpsInts) (nd int) (outs OpsInts) (cap int) (on bool))
+      -> (pair OpsResult OpsState) !e
+    (cond
+      ((not (plan-run-args-ok? ins ni don nd outs cap on))
+       (ops-keep (ops-inval "ERR_INVALID_ARG bad PLAN_RUN buffers or counts") z))
+      (t
+       (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+              (z1 (cdr (cdr e))))
+         (cond
+           ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+           (t
+            (let ((pl (if (ops-i32? id) (ops-plan d id) (ops-plan-absent))))
+              (cond
+                ((and (opsplan-present pl) (> (opsplan-n-out pl) cap))
+                 (ops-keep (ops-with-values
+                         (ops-err -4 (cat "ERR_TOO_LARGE plan has "
+                                          (str (opsplan-n-out pl))
+                                          " outputs, out_cap is " (str cap)))
+                         (list (opsplan-n-out pl))) z1))
+                ((opsstate-poisoned z1)
+                 (ops-keep (ops-with-values (ops-poisoned-result) (list 0)) z1))
+                ((not (opsplan-present pl))
+                 (ops-keep (ops-with-values
+                         (ops-err -5 "ERR_INVALID_ARG unknown plan_id")
+                         (list 0)) z1))
+                (t (plan-run-go d z1 pl ins ni don nd cap))))))))))
+
+  ;; The entered half of plan_run: the mapping gate, then the executor.
+  (def- (plan-run-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (pl OpsPlan) (ins OpsInts) (ni int)
+       (don OpsInts) (nd int) (cap int)) -> (pair OpsResult OpsState) !e
+    (let ((ss (if (= ni (opsplan-n-in pl)) (ops-lookup-all d (opsints-xs ins) t)
+                nil)))
+      (if (plan-mmap? d pl ss)
+        (ops-keep (ops-with-values
+                (ops-err -5 (cat "ERR_INVALID_ARG mmap-backed TBE handle "
+                                 "is only supported by TBE ops and DOWNLOAD"))
+                (list 0)) z)
+        (plan-outs (ops-call d z "plan_run"
+                         (append (list (opsplan-id pl) cap ni nd)
+                                 (append (opsints-xs ins) (opsints-xs don)))
+                         "") cap))))
+
+  ;; Only non-TBE uses prohibit mapped tables. The compiler supplies input
+  ;; indices and embedded handles from rt_plan_mmap_cache_build.
+  (def- (plan-mmap? a !e :where (OpsDriver a !e))
+      ((d a) (pl OpsPlan) (ss (list OpsSlot))) -> bool !e
+    (or (plan-input-mmap? ss (opsplan-non-tbe-inputs pl) 0)
+        (plan-embedded-mmap? d (opsplan-non-tbe-handles pl))))
+  ;; Walk caller slots once, considering only non-TBE input indices. The
+  ;; O(1) mmap flag is tested before the O(n) usage scan, so unmapped
+  ;; slots never pay for the scan.
+  (def- plan-input-mmap? ((ss (list OpsSlot)) (used (list int)) (i int)) -> bool
+    (and (not (null ss))
+         (or (and (opsslot-present (car ss)) (ops-flag? (car ss) 1)
+                  (ops-member-int? i used))
+             (plan-input-mmap? (cdr ss) used (+ i 1)))))
+  ;; Embedded handles need the same gate even with no caller inputs.
+  (def- (plan-embedded-mmap? a !e :where (OpsDriver a !e))
+      ((d a) (hs (list int))) -> bool !e
+    (and (not (null hs))
+         (or (ops-flag? (ops-lookup d (car hs) t) 1)
+             (plan-embedded-mmap? d (cdr hs)))))
+
+  ;; Checks what an executor handed back. More outputs than the buffer holds,
+  ;; or a zero handle among them, is an engine bug the caller mustn't see as
+  ;; success, and a failure always reports an output count of zero.
+  (def- plan-outs ((r (pair OpsResult OpsState)) (cap int))
+      -> (pair OpsResult OpsState)
+    (let ((x (car r)))
+      (cond ((not (fx= (opsresult-status x) 0))
+             (ops-keep (ops-with-values x (list 0)) (cdr r)))
+            ((> (ops-n-of (opsresult-outs x)) cap)
+             (ops-keep (ops-with-values
+                     (ops-err -4 "ERR_TOO_LARGE output handle buffer too small")
+                     (list 0)) (cdr r)))
+            ((not (ops-handles-ok? (opsresult-outs x)))
+             (ops-keep (ops-with-values (ops-err -5 "ERR_INTERNAL malformed handle list")
+                                (list 0)) (cdr r)))
+            (t (ops-keep (ops-with-values x (list (ops-n-of (opsresult-outs x))))
+                     (cdr r))))))
+
+  ;; The shared argument check of the direct plan calls. The plan id must be
+  ;; positive here, unlike plan_run, where an odd id simply finds no plan.
+  (def- plan-direct-args-ok? ((id int) (ins OpsInts) (ni int) (outs OpsInts)
+                              (mx int) (on bool) (flags int)) -> bool
+    (and (> id 0) (ops-i32? id) (>= ni 0) (<= ni 4096) (>= mx 0) (<= mx 4096)
+         (>= flags 0) (<= flags 7) on (ops-ints-ok? ins ni)
+         (or (= mx 0) (opsints-present outs))))
+
+  ;; Entry, poison, plan lookup and the two counts, in that order.
+  (def- (plan-enter a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (ni int) (mx int))
+      -> (pair OpsResult (pair OpsSession (pair OpsPlan OpsState))) !e
+    (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+           (z1 (cdr (cdr e))))
+      (cond
+        ((not (fx= (opsresult-status r) 0))
+         (cons r (cons s (cons (ops-plan-absent) z1))))
+        ((opssession-poisoned s)
+         (cons (ops-with-values (ops-poisoned-result) (list 0))
+               (cons s (cons (ops-plan-absent) z1))))
+        (t
+         (let ((pl (ops-plan d id)))
+           (cond
+             ((not (opsplan-present pl))
+              (cons (ops-with-values (ops-inval "ERR_INVALID_ARG unknown plan_id")
+                                 (list 0)) (cons s (cons pl z1))))
+             ((not (= ni (opsplan-n-in pl)))
+              (cons (ops-with-values
+                      (ops-inval (cat "ERR_INVALID_ARG plan expects "
+                                  (str (opsplan-n-in pl)) " inputs, got "
+                                  (str ni))) (list 0))
+                    (cons s (cons pl z1))))
+             ((> (opsplan-n-out pl) mx)
+              (cons (ops-with-values
+                      (ops-err -4 (cat "ERR_TOO_LARGE plan has "
+                                       (str (opsplan-n-out pl))
+                                       " outputs, max_out is " (str mx)))
+                      (list (opsplan-n-out pl))) (cons s (cons pl z1))))
+             (t (cons (ops-ok) (cons s (cons pl z1))))))))))
+
+  ;; Validates plan inputs and any reuse outputs before work starts, so a
+  ;; bad handle at the end can't leave a half-run plan behind.
+  (def- (plan-prevalidate a !e :where (OpsDriver a !e))
+      ((d a) (s OpsSession) (pl OpsPlan) (hs (list int)) (outs (list int))
+       (flags int)) -> (? OpsResult) !e
+    (cond
+      ((not (ops-handles-ok? hs))
+       (ops-err -7 (cat "ERR_STALE_HANDLE invalid PLAN_RUN input handle "
+                        "at index " (str (first-bad-handle hs 0)))))
+      (t
+       (let* ((ss (ops-lookup-all d hs nil)) (bad (ops-first-absent ss 0)))
+         (cond
+           ((>= bad 0)
+            (ops-err -7 (cat "ERR_STALE_HANDLE invalid PLAN_RUN input handle "
+                             "at index " (str bad))))
+           ((plan-mmap? d pl ss)
+            (ops-inval (cat "ERR_INVALID_ARG mmap-backed TBE handle is only "
+                        "supported by TBE ops and DOWNLOAD")))
+           ((= (mod (/ flags 4) 2) 1)
+            (reuse-check d s pl (ops-take-n outs (opsplan-n-out pl))))
+           (t nil))))))
+
+  ;; Index of the first handle that isn't a nonzero 64-bit value.
+  (def- first-bad-handle ((hs (list int)) (i int)) -> int
+    (cond ((null hs) i)
+          ((or (<= (car hs) 0) (not (ops-u64? (car hs)))) i)
+          (t (first-bad-handle (cdr hs) (+ i 1)))))
+
+  ;; Reuse outputs must be live, writable, on the session's backend,
+  ;; distinct, and shaped like the outputs the plan already knows about.
+  (def- (reuse-check a !e :where (OpsDriver a !e))
+      ((d a) (s OpsSession) (pl OpsPlan) (hs (list int)))
+      -> (? OpsResult) !e
+    (if (not (= (ops-n-of hs) (opsplan-n-out pl)))
+      (ops-inval "ERR_INVALID_ARG reuse output handle count does not match the plan")
+      (reuse-go (ops-lookup-all d hs nil) s pl hs 0)))
+
+  ;; The per-output walk of the reuse check.
+  (def- reuse-go ((ss (list OpsSlot)) (s OpsSession) (pl OpsPlan)
+                  (hs (list int)) (j int)) -> (? OpsResult)
+    (cond
+      ((null ss) nil)
+      ((or (<= (ops-at-n j hs) 0) (not (ops-u64? (ops-at-n j hs))))
+       (ops-err -7 (cat "ERR_STALE_HANDLE invalid reuse output handle "
+                        "at index " (str j))))
+      ((not (opsslot-present (car ss)))
+       (ops-err -7 (cat "ERR_STALE_HANDLE stale reuse output handle "
+                        "at index " (str j))))
+      ((or (ops-flag? (car ss) 2) (ops-flag? (car ss) 1) (ops-flag? (car ss) 4))
+       (ops-inval (cat "ERR_INVALID_ARG reuse output handle " (str j)
+                   " is not writable")))
+      ((not (equal (ops-flag? (car ss) 16) (opssession-cuda s)))
+       (ops-inval (cat "ERR_INVALID_ARG reuse output handle " (str j)
+                   " backend mismatch")))
+      ((ops-seen-before? hs j)
+       (ops-inval (cat "ERR_INVALID_ARG duplicate reuse output handle "
+                   "at index " (str j))))
+      ((and (= (ops-n-of (opsplan-out-dtypes pl)) (opsplan-n-out pl))
+            (not (= (opsslot-dtype (car ss)) (ops-at-n j (opsplan-out-dtypes pl)))))
+       (ops-err -8 (cat "ERR_INVALID_ARG reuse output " (str j)
+                        " dtype mismatch")))
+      ((and (= (ops-n-of (opsplan-out-numels pl)) (opsplan-n-out pl))
+            (or (not (= (opsslot-numel (car ss))
+                        (ops-at-n j (opsplan-out-numels pl))))
+                (not (= (opsslot-nbytes (car ss))
+                        (ops-at-n j (opsplan-out-nbytes pl))))))
+       (ops-inval (cat "ERR_INVALID_ARG reuse output " (str j) " size mismatch")))
+      (t (reuse-go (cdr ss) s pl hs (+ j 1)))))
+
+
+
+
+  ;; alien_ml_ffi_plan_run_handles: one direct step, no text anywhere.
+  (def (ffi-plan-run-handles a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (ins OpsInts) (ni int)
+       (outs OpsInts) (mx int) (on bool) (flags int))
+      -> (pair OpsResult OpsState) !e
+    (cond
+      ((not (plan-direct-args-ok? id ins ni outs mx on flags))
+       (ops-keep (ops-inval "ERR_INVALID_ARG bad plan_run_handles arguments") z))
+      ((opsstate-poisoned z) (ops-keep (ops-with-values (ops-poisoned-result) (list 0)) z))
+      (t
+       (let* ((e (plan-enter d z h id ni mx)) (r (car e)) (s (car (cdr e)))
+              (pl (car (cdr (cdr e)))) (z1 (cdr (cdr (cdr e)))))
+         (if (not (fx= (opsresult-status r) 0)) (ops-keep r z1)
+           (plan-step d z1 s pl (opsints-xs ins) (opsints-xs outs) mx
+                      flags "plan_run_handles"))))))
+
+  ;; One prevalidated plan step through the executor.
+  (def- (plan-step a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (pl OpsPlan) (hs (list int))
+       (outs (list int)) (mx int) (flags int) (op str))
+      -> (pair OpsResult OpsState) !e
+    (let ((bad (plan-prevalidate d s pl hs outs flags)))
+      (if (not (null bad)) (ops-keep (ops-with-values bad (list 0)) z)
+        (plan-outs
+          (ops-call d z op
+                (append (list (opsplan-id pl) mx flags (ops-n-of hs)
+                              (if (= (mod (/ flags 4) 2) 1) (opsplan-n-out pl) 0))
+                        (append hs (if (= (mod (/ flags 4) 2) 1)
+                                     (ops-take-n outs (opsplan-n-out pl)) nil)))
+                "") mx))))
+
+  ;; alien_ml_ffi_plan_run_repeat. Later steps reuse the first step's
+  ;; outputs, and a failure anywhere frees outputs this call allocated,
+  ;; because the caller never learned their handles. Caller-supplied reuse
+  ;; outputs stay the caller's, so those aren't freed.
+  (def (ffi-plan-run-repeat a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (steps int) (table OpsInts)
+       (ni int) (per int) (outs OpsInts) (mx int) (on bool) (flags int))
+      -> (pair OpsResult OpsState) !e
+    (cond
+      ((not (and (plan-direct-args-ok? id (make-opsints (opsints-present table)
+                                                        (ops-take-n (opsints-xs table) ni))
+                                       ni outs mx on flags)
+                 (>= steps 1) (<= steps 1000000) (>= per 0) (<= per 1)
+                 (= (ops-n-of (opsints-xs table)) (if (= per 1) (* steps ni) ni))))
+       (ops-keep (ops-inval "ERR_INVALID_ARG bad plan_run_repeat arguments") z))
+      ((opsstate-poisoned z) (ops-keep (ops-with-values (ops-poisoned-result) (list 0)) z))
+      (t
+       (let* ((e (plan-enter d z h id ni mx)) (r (car e)) (s (car (cdr e)))
+              (pl (car (cdr (cdr e)))) (z1 (cdr (cdr (cdr e)))))
+         (if (not (fx= (opsresult-status r) 0)) (ops-keep r z1)
+           (repeat-go d z1 s pl (opsints-xs table) ni per (opsints-xs outs) mx flags
+                      0 steps nil))))))
+
+  ;; The step walk of a repeat, carrying the outputs step zero allocated.
+  (def- (repeat-go a !e :where (OpsDriver a !e)) ((d a) (z OpsState) (s OpsSession) (pl OpsPlan) (table (list int))
+                                                  (ni int) (per int) (outs (list int)) (mx int) (flags int)
+                                                  (step int) (steps int) (owned (list int))) -> (pair OpsResult OpsState) !e
+    (if (= step steps)
+      (repeat-finish d z s flags outs)
+      (let* ((hs (if (= per 1) (ops-take-n table ni) table))
+             (step-flags (if (= step 0) (flags-or flags 1)
+                           (flags-or (flags-or flags 1) 4)))
+             (here
+               (cond
+                 ((= step 0) outs)
+                 ((null owned) outs)
+                 (t owned)))
+             (r (plan-step d z s pl hs here mx step-flags "plan_run_repeat")))
+        (cond
+          ((not (fx= (opsresult-status (car r)) 0))
+           (repeat-rollback d (cdr r) s flags owned (car r)))
+          (t (repeat-go d (cdr r) s pl (if (= per 1) (ops-drop-n table ni) table)
+                        ni per (opsresult-outs (car r))
+                        mx flags (+ step 1) steps
+                        (if (and (= step 0) (= (mod (/ flags 4) 2) 0))
+                          (opsresult-outs (car r)) owned)))))))
+
+  ;; Sets one plan flag bit.
+  (def- flags-or ((flags int) (bit int)) -> int
+    (if (= (mod (/ flags bit) 2) 1) flags (+ flags bit)))
+
+  ;; Drains and frees what a failed repeat allocated. A drain failure
+  ;; poisons the session and wins over the original refusal, since the
+  ;; buffers can't be proven idle.
+  (def- (repeat-rollback a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (flags int)
+       (owned (list int)) (r OpsResult))
+      -> (pair OpsResult OpsState) !e
+    (if (opsstate-poisoned z) (ops-keep (ops-with-values r (list 0)) z)
+      (let ((bad (repeat-drain d z s "sync in plan_run_repeat failed")))
+        (cond ((not (null bad)) (ops-keep (ops-with-values (car bad) (list 0)) (cdr bad)))
+              (t (free-all d (if (= (mod (/ flags 4) 2) 1) nil owned))
+                 (ops-keep (ops-with-values (make-opsresult (opsresult-status r)
+                                                    (opsresult-msg r) 0 nil nil)
+                                    (list 0)) z))))))
+
+  ;; Frees handles in order.
+  (def- (free-all a !e :where (OpsDriver a !e))
+      ((d a) (hs (list int))) -> bool !e
+    (if (null hs) t (progn (ops-free d (car hs)) (free-all d (cdr hs)))))
+
+  ;; The trailing sync of a repeat, skipped only for an asynchronous CUDA
+  ;; run that the session can actually leave unjoined.
+  (def- (repeat-finish a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (flags int) (outs (list int)))
+      -> (pair OpsResult OpsState) !e
+    (if (or (not (opssession-cuda s)) (not (opssession-loaded s))
+            (opssession-capturing s)
+            (and (= (mod flags 2) 1) (not (opssession-user-streams s))
+                 (not (opssession-dlpack-stream s))))
+      (ops-keep (ops-done 0 outs (list (ops-n-of outs))) z)
+      (let ((bad (repeat-drain d z s "final sync in plan_run_repeat failed")))
+        (if (null bad) (ops-keep (ops-done 0 outs (list (ops-n-of outs))) z)
+          (ops-keep (ops-with-values (car bad) (list 0)) (cdr bad))))))
+
+  ;; A repeat may release outputs only after both producer join and stream
+  ;; completion. A failed join short-circuits sync, exactly as C does.
+  (def- (repeat-drain a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (msg str))
+      -> (? (pair OpsResult OpsState)) !e
+    (if (or (not (opssession-cuda s)) (not (opssession-loaded s))
+            (opssession-capturing s)) nil
+      (let ((bad (ops-cuda-check d z (ops-join-async d) msg)))
+        (if (not (null bad)) bad
+          (ops-cuda-check d z (ops-sync d (opssession-stream s)) msg)))))
+
+  ;; Host ranges of a sync-I/O call, checked before any transfer.
+  (def- (sync-io-ranges a !e :where (OpsDriver a !e))
+      ((d a) (s OpsSession) (pl OpsPlan) (hs (list int)) (ip OpsInts)
+       (ib OpsInts) (op OpsInts) (oc OpsInts) (outs (list int))
+       (flags int)) -> (? OpsResult) !e
+    (let ((sizes (if (= (mod (/ flags 4) 2) 1)
+                   (plan-slot-sizes (ops-lookup-all d (ops-take-n outs (opsplan-n-out pl)) t))
+                   (opsplan-out-nbytes pl))))
+      (download-go s pl sizes (opsints-xs op) (opsints-xs oc) 0)))
+  ;; Byte sizes of validated reuse slots, independent of graph metadata.
+  (def- plan-slot-sizes ((ss (list OpsSlot))) -> (list int)
+    (if (null ss) nil (cons (opsslot-nbytes (car ss)) (plan-slot-sizes (cdr ss)))))
+
+  ;; The upload walk. A null host pointer means no upload for that input,
+  ;; whatever its byte count says. Small uploads capture as byte or word
+  ;; fills, so only a larger one refuses during capture.
+  (def- upload-go ((ss (list OpsSlot)) (ps (list int)) (bs (list int))
+                   (s OpsSession) (i int)) -> (? OpsResult)
+    (cond
+      ((or (null ss) (null ps)) nil)
+      ((= (car ps) 0) (upload-go (cdr ss) (cdr ps) (cdr bs) s (+ i 1)))
+      ((not (= (car bs) (opsslot-nbytes (car ss))))
+       (ops-inval (cat "ERR_INVALID_ARG write of " (str (car bs))
+                   " bytes into a " (str (opsslot-nbytes (car ss)))
+                   "-byte tensor")))
+      ((ops-flag? (car ss) 2)
+       (ops-err -9 "ERR_INVALID_ARG tensor is a read-only mapping"))
+      ((not (ops-range-ok? (car ps) (car bs)))
+       (ops-inval (cat "ERR_INVALID_ARG address range overflow on input["
+                   (str i) "]")))
+      ((and (opssession-cuda s) (opssession-capturing s) (> (car bs) 0)
+            (not (or (<= (car bs) 256)
+                     (and (= (mod (car bs) 4) 0) (<= (car bs) 1024)))))
+       (ops-err -9 (cat "ERR_CAPTURE upload too large to capture in a "
+                        "CUDA Graph (upload before CGRAPH_BEGIN)")))
+      (t (upload-go (cdr ss) (cdr ps) (cdr bs) s (+ i 1)))))
+
+  ;; The download walk. Unknown output sizes stay unchecked here, because
+  ;; C checks those after the run when the size is real.
+  (def- download-go ((s OpsSession) (pl OpsPlan) (sizes (list int)) (ps (list int))
+                     (cs (list int)) (j int)) -> (? OpsResult)
+    (cond
+      ((or (null ps) (>= j (opsplan-n-out pl))) nil)
+      ((= (car ps) 0) (download-go s pl sizes (cdr ps) (cdr cs) (+ j 1)))
+      ((and (opssession-cuda s) (opssession-capturing s))
+       (ops-err -9 "ERR_CAPTURE download is not allowed during CUDA Graph capture"))
+      ((or (not (ops-u64? (car cs)))
+           (not (ops-range-ok? (car ps)
+                  (if (= (ops-n-of sizes) (opsplan-n-out pl)) (ops-at-n j sizes) 0))))
+       (ops-inval (cat "ERR_INVALID_ARG address range overflow on output["
+                   (str j) "]")))
+      ((and (= (ops-n-of sizes) (opsplan-n-out pl))
+            (> (ops-at-n j sizes) (car cs)))
+       (ops-err -4 (cat "ERR_TOO_LARGE output " (str j) " of "
+                        (str (ops-at-n j sizes))
+                        " bytes exceeds cap")))
+      (t (download-go s pl sizes (cdr ps) (cdr cs) (+ j 1)))))
+
+  ;; alien_ml_ffi_plan_sync_io. Every handle, range and capacity gets
+  ;; checked before the first transfer.
+  (def (ffi-plan-sync-io a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (ins OpsInts) (ip OpsInts)
+       (ib OpsInts) (ni int) (outs OpsInts) (op OpsInts) (oc OpsInts)
+       (ob bool) (mx int) (on bool) (flags int))
+      -> (pair OpsResult OpsState) !e
+    (cond
+      ((not (and (plan-direct-args-ok? id ins ni outs mx on flags)
+                 (not (and (> ni 0) (opsints-present ip)
+                           (not (opsints-present ib))))
+                 (not (and (> mx 0) (opsints-present op)
+                           (not (opsints-present oc))))
+                 (or (not (opsints-present ip))
+                     (and (= (ops-n-of (opsints-xs ip)) ni)
+                          (= (ops-n-of (opsints-xs ib)) ni)))
+                 (or (not (opsints-present op))
+                     (and (= (ops-n-of (opsints-xs op)) mx)
+                          (= (ops-n-of (opsints-xs oc)) mx)))))
+       (ops-keep (ops-inval "ERR_INVALID_ARG bad plan_sync_io arguments") z))
+      ((opsstate-poisoned z) (ops-keep (ops-with-values (ops-poisoned-result) (list 0)) z))
+      (t
+       (let* ((e (plan-enter d z h id ni mx)) (r (car e)) (s (car (cdr e)))
+              (pl (car (cdr (cdr e)))) (z1 (cdr (cdr (cdr e)))))
+         (if (not (fx= (opsresult-status r) 0)) (ops-keep r z1)
+           (sync-io-go d z1 s pl ins ip ib ni outs op oc ob mx flags))))))
+
+  ;; C validates each input and its upload before proceeding to the next
+  ;; input, so an earlier wrong upload size wins over a later stale handle.
+  (def- (sync-upload-check a !e :where (OpsDriver a !e))
+      ((d a) (s OpsSession) (hs (list int)) (ps (list int))
+       (bs (list int)) (i int)) -> (? OpsResult) !e
+    (if (null hs) nil
+      (let ((slot (if (and (> (car hs) 0) (ops-u64? (car hs)))
+                    (ops-lookup d (car hs) t) (ops-slot-absent))))
+        (cond
+          ((not (opsslot-present slot))
+           (ops-err -7 (cat "ERR_STALE_HANDLE invalid PLAN_RUN input handle at index " (str i))))
+          (t (let ((bad (upload-go (list slot) (ops-take-n ps 1) (ops-take-n bs 1) s i)))
+               (if (not (null bad)) bad
+                 (sync-upload-check d s (cdr hs)
+                   (if (null ps) nil (cdr ps)) (if (null bs) nil (cdr bs)) (+ i 1)))))))))
+
+  ;; The entered half of sync I/O.
+  (def- (sync-io-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (s OpsSession) (pl OpsPlan) (ins OpsInts)
+       (ip OpsInts) (ib OpsInts) (ni int) (outs OpsInts) (op OpsInts)
+       (oc OpsInts) (ob bool) (mx int) (flags int))
+      -> (pair OpsResult OpsState) !e
+    (let* ((uploads (if (opsints-present ip)
+                      (sync-upload-check d s (opsints-xs ins)
+                        (opsints-xs ip) (opsints-xs ib) 0) nil))
+           (bad (if (not (null uploads)) uploads
+                  (plan-prevalidate d s pl (opsints-xs ins) (opsints-xs outs) flags))))
+      (cond
+        ((not (null bad)) (ops-keep (ops-with-values bad (list 0)) z))
+        (t
+         (let ((bad2 (sync-io-ranges d s pl (opsints-xs ins) ip ib op oc
+                                    (opsints-xs outs) flags)))
+           (cond
+             ((not (null bad2)) (ops-keep (ops-with-values bad2 (list 0)) z))
+             (t (sync-io-outs
+                  (ops-call d z "plan_sync_io"
+                        (append (list (opsplan-id pl) mx flags ni
+                                      (if (opsints-present ip) 1 0)
+                                      (if (opsints-present op) 1 0)
+                                      (if ob 1 0)
+                                      (if (= (mod (/ flags 4) 2) 1) (opsplan-n-out pl) 0))
+                                (append (append (opsints-xs ins)
+                                                (if (= (mod (/ flags 4) 2) 1)
+                                                  (ops-take-n (opsints-xs outs) (opsplan-n-out pl)) nil))
+                                        (append (opsints-xs ip)
+                                                (append (opsints-xs ib)
+                                                        (append (opsints-xs op)
+                                                                (opsints-xs oc))))))
+                        "") mx))))))))
+
+  ;; A sync-I/O answer, where the values after the count are byte sizes.
+  (def- sync-io-outs ((r (pair OpsResult OpsState)) (mx int))
+      -> (pair OpsResult OpsState)
+    (let ((x (car r)))
+      (if (not (fx= (opsresult-status x) 0))
+        (ops-keep (ops-with-values x (list 0)) (cdr r))
+        (let ((y (plan-outs r mx)))
+          (if (fx= (opsresult-status (car y)) 0)
+            (ops-keep (ops-with-values (car y) (cons (ops-n-of (opsresult-outs x))
+                                             (opsresult-values x))) (cdr y))
+            y)))))
+
+  ;; What is wrong with one caller buffer, in C's order, or nil. A tensor
+  ;; holds at most 64 GiB and an empty buffer may sit anywhere.
+  (def- ptr-problem ((a OpsPtr)) -> (? (pair str str))
+    (let* ((es (ops-dtype-size (opsptr-dtype a)))
+           (n (* es (opsptr-numel a))) (p (opsptr-ptr a)))
+      (cond ((or (= es 0) (< (opsptr-numel a) 0) (not (ops-u64? p))
+                 (< (opsptr-flags a) 0) (> (opsptr-flags a) 4294967295))
+             (cons "bad " " dtype or numel"))
+            ((> n 68719476736) (cons "" " byte size overflow"))
+            ((= n 0) nil)
+            ((= p 0) (cons "NULL pointer on " ""))
+            ((not (= (mod p es) 0)) (cons "misaligned pointer on " ""))
+            ((>= (+ p n) 18446744073709551616)
+             (cons "address range overflow on " ""))
+            (t nil))))
+
+  ;; Checks buffer descriptors in order and names the first bad one.
+  (def- ptrs-check ((kind str) (xs (list OpsPtr)) (i int)) -> (? OpsResult)
+    (if (null xs) nil
+      (let ((e (ptr-problem (car xs))))
+        (if (null e) (ptrs-check kind (cdr xs) (+ i 1))
+          (ops-inval (cat "ERR_INVALID_ARG " (car e) kind "[" (str i) "]"
+                      (cdr e)))))))
+
+  ;; Buffer descriptors flattened for the executor, four values each.
+  (def- ptrs-flat ((xs (list OpsPtr))) -> (list int)
+    (if (null xs) nil
+      (append (list (opsptr-ptr (car xs)) (opsptr-numel (car xs))
+                    (opsptr-dtype (car xs)) (opsptr-flags (car xs)))
+              (ptrs-flat (cdr xs)))))
+
+  ;; One bit per output that shares no byte with an input or another output
+  ;; and sits on a 256-byte boundary. Overlap isn't a refusal here, because
+  ;; C stages those outputs instead of patching them.
+  (def- patch-mask ((ins (list OpsPtr)) (outs (list OpsPtr)) (j int)
+                    (acc int)) -> int
+    (cond ((>= j (len outs)) acc)
+          ((patchable? ins outs j) (patch-mask ins outs (+ j 1) (+ acc (pow2 j))))
+          (t (patch-mask ins outs (+ j 1) acc))))
+  ;; Two to the n, in exact arithmetic.
+  (def- pow2 ((n int)) -> int (if (<= n 0) 1 (* 2 (pow2 (- n 1)))))
+  ;; Whether one output can be written in place.
+  (def- patchable? ((ins (list OpsPtr)) (outs (list OpsPtr)) (j int)) -> bool
+    (let ((o (ops-at-n j outs)))
+      (and (= (mod (opsptr-ptr o) 256) 0)
+           (not (any-overlap? o ins -1)) (not (any-overlap? o outs j)))))
+  ;; True when a buffer shares a byte with another, skipping one index.
+  (def- any-overlap? ((o OpsPtr) (xs (list OpsPtr)) (skip int)) -> bool
+    (overlap-go o xs skip 0))
+  ;; The overlap walk.
+  (def- overlap-go ((o OpsPtr) (xs (list OpsPtr)) (skip int) (i int)) -> bool
+    (cond ((null xs) nil)
+          ((= i skip) (overlap-go o (cdr xs) skip (+ i 1)))
+          ((ops-ranges-overlap? (opsptr-ptr o)
+                                (* (ops-dtype-size (opsptr-dtype o)) (opsptr-numel o))
+                                (opsptr-ptr (car xs))
+                                (* (ops-dtype-size (opsptr-dtype (car xs)))
+                                   (opsptr-numel (car xs))))
+           t)
+          (t (overlap-go o (cdr xs) skip (+ i 1)))))
+
+  ;; alien_ml_dlpack_plan_run_ptrs. Counts refuse before entry, capture
+  ;; refuses before the descriptors get read, and the caller stream travels
+  ;; exactly, including the legacy default stream zero.
+  (def (ffi-plan-run-ptrs a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (stream int) (ni int)
+       (ins OpsPtrs) (no int) (outs OpsPtrs) (flags int))
+      -> (pair OpsResult OpsState) !e
+    (cond
+      ((or (< ni 0) (> ni 4096) (< no 0) (> no 4096) (not (ops-u64? stream))
+           (< flags 0) (> flags 4294967295))
+       (ops-keep (ops-inval "ERR_INVALID_ARG plan IO count out of range") z))
+      ((opsstate-poisoned z) (ops-keep (ops-poisoned-result) z))
+      (t
+       (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+              (z1 (cdr (cdr e))))
+         (cond
+           ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+           ((opssession-poisoned s) (ops-keep (ops-poisoned-result) z1))
+           (t
+            (let ((pl (if (ops-i32? id) (ops-plan d id) (ops-plan-absent))))
+              (cond
+                ((not (opsplan-present pl))
+                 (ops-keep (ops-inval "ERR_INVALID_ARG unknown plan_id") z1))
+                ((and (opssession-cuda s) (opssession-capturing s))
+                 (ops-keep (ops-err -9 "ERR_CAPTURE plan_run_ptrs cannot run during capture")
+                       z1))
+                (t (ptrs-go d z1 pl stream ni ins no outs flags))))))))))
+
+  ;; The entered half of a pointer plan run.
+  (def- (ptrs-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (pl OpsPlan) (stream int) (ni int) (ins OpsPtrs)
+       (no int) (outs OpsPtrs) (flags int)) -> (pair OpsResult OpsState) !e
+    (cond
+      ((or (not (= ni (opsplan-n-in pl))) (not (= no (opsplan-n-out pl))))
+       (ops-keep (ops-inval (cat "ERR_INVALID_ARG plan expects " (str (opsplan-n-in pl))
+                         " inputs / " (str (opsplan-n-out pl))
+                         " outputs, got " (str ni) " / " (str no))) z))
+      ((or (and (> ni 0) (not (opsptrs-present ins)))
+           (and (> no 0) (not (opsptrs-present outs)))
+           (not (= (len (opsptrs-xs ins)) ni))
+           (not (= (len (opsptrs-xs outs)) no)))
+       (ops-keep (ops-inval "ERR_INVALID_ARG NULL inputs or outputs array") z))
+      (t
+       (let ((bad (ptrs-check "input" (opsptrs-xs ins) 0)))
+         (cond
+           ((not (null bad)) (ops-keep bad z))
+           (t
+            (let ((bad2 (ptrs-check "output" (opsptrs-xs outs) 0)))
+              (if (not (null bad2)) (ops-keep bad2 z)
+                (ops-call d z "plan_run_ptrs"
+                      (append (list (opsplan-id pl) stream flags ni no
+                                    (patch-mask (opsptrs-xs ins) (opsptrs-xs outs) 0 0))
+                              (append (ptrs-flat (opsptrs-xs ins))
+                                      (ptrs-flat (opsptrs-xs outs))))
+                      "")))))))))
+
+  ;; The two plan statistics calls. Both read only, so entry allows a closed
+  ;; session and poisoning doesn't block them, exactly as in C.
+  (def- (plan-stats-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (out bool) (patch bool))
+      -> (pair OpsResult OpsState) !e
+    (if (not out) (ops-keep (ops-inval "ERR_INVALID_ARG NULL out") z)
+      (let* ((e (ops-entered d z h t)) (r (car e)) (z1 (cdr (cdr e))))
+        (if (not (fx= (opsresult-status r) 0)) (ops-keep r z1)
+          (let ((pl (if (ops-i32? id) (ops-plan d id) (ops-plan-absent))))
+            (if (not (opsplan-present pl))
+              (ops-keep (ops-inval "ERR_INVALID_ARG unknown plan_id") z1)
+              (ops-keep (ops-done 0 nil (if patch (opsplan-patch-stats pl)
+                                  (opsplan-stats pl))) z1)))))))
+  ;; alien_ml_dlpack_plan_stats.
+  (def (ffi-plan-stats a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (out bool))
+      -> (pair OpsResult OpsState) !e
+    (plan-stats-go d z h id out nil))
+  ;; alien_ml_dlpack_plan_patch_stats.
+  (def (ffi-plan-patch-stats a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (id int) (out bool))
+      -> (pair OpsResult OpsState) !e
+    (plan-stats-go d z h id out t))
+
+)

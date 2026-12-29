@@ -1,0 +1,550 @@
+;;; ext/ml/rt_aln/cuda/cuda_ffi_ops_bridge.aln -- The C-FFI fast-path bridge
+;;; for the ML runtime operations that no sibling module owns.
+;;;
+;;; The shared-library probe found 25 exports with no engine behind them.
+;;; Six of those already have an owner, so this module doesn't touch them:
+;;; SwishLN forward and backward, the two WGMMA descriptors, the FP8
+;;; cuBLASLt GEMM and the INT8 quantized matmul. What remains is the 19
+;;; operations below, plus the Shampoo registry counters the probe could
+;;; only answer with zeros:
+;;;
+;;;   plans      alien_ml_ffi_plan_run, alien_ml_ffi_plan_run_handles,
+;;;              alien_ml_ffi_plan_run_repeat, alien_ml_ffi_plan_sync_io,
+;;;              alien_ml_dlpack_plan_run_ptrs, alien_ml_dlpack_plan_stats,
+;;;              alien_ml_dlpack_plan_patch_stats
+;;;   dispatch   alien_ml_ffi_ext_multi
+;;;   optimizers alien_ml_ffi_adam_clippy_step,
+;;;              alien_ml_ffi_adam_clippy_v3_step,
+;;;              alien_ml_ffi_shampoo_create, alien_ml_ffi_shampoo_step,
+;;;              alien_ml_ffi_shampoo_destroy,
+;;;              alien_ml_ffi_rowwise_adagrad_step,
+;;;              alien_ml_test_shampoo_reg_stats
+;;;   inference  alien_ml_ffi_paged_attn_step, alien_ml_ffi_qgemm_step
+;;;   streams    alien_ml_ffi_dw_open, alien_ml_ffi_dw_next_batch,
+;;;              alien_ml_ffi_dw_close
+;;;
+;;; This is the bridge, not another copy of the engines. It owns everything
+;;; the C entry points decide before and after the work itself: the exact
+;;; validation order and RT_FFI_* status and text, the poison and capture
+;;; gates, the Shampoo and ALDW registries, output counts on failure, and
+;;; rollback of outputs a failed repeat allocated. The plan executor, the
+;;; optimizer kernels, the extension verbs and the native DW stream sit
+;;; behind the OpsDriver trait, because those engines live in their own
+;;; modules and the library layer is what binds them together. No kernel
+;;; launches here, so no PTX or C text lives here either.
+;;;
+;;; Nothing stores a callback. Callers pass a driver that implements the
+;;; effect-polymorphic trait, and the registries stay in an ordinary state
+;;; value that every call returns beside its result. Handles, pointers and
+;;; sizes keep exact int the whole way, since a device pointer above 2^63
+;;; is unusual but legal and must not narrow on its way through the checks.
+;;;
+;;; Two rules matter more than the rest, because breaking either one turns
+;;; a clean refusal into corruption. A fatal CUDA status poisons the
+;;; session at the boundary, and after that no ordinary engine work runs.
+;;; Most calls refuse without entry or lookup. ALDW cleanup and read-only
+;;; statistics stay legal after poisoning, as in C. ALDW close itself never
+;;; poisons, even on a failed last release, matching ffi_dw_cleanup_locked
+;;; in rt_ffi_dw.h. Validation precedence
+;;; still permits read-only entry and metadata
+;;; lookups before the poison refusal for generic PLAN_RUN and DW calls.
+;;; The binding must implement ffi_leave: abort an open capture on every
+;;; negative result and join auxiliary work before releasing the session.
+;;; Capture abort is not an engine launch and remains the binding's duty.
+;;; Byte ranges get checked in exact arithmetic too: a range that wraps past 2^64, or
+;;; a writable buffer that shares a byte with another operand, never
+;;; reaches an engine.
+
+(module cuda_ffi_ops_bridge
+  (export ops-at-n ops-narrow ops-seen-before? ops-member-int? ops-enter ops-capture-state ops-lookup ops-plan ops-exec ops-poison ops-join-async ops-sync ops-free ops-state-new ops-state-poisoned ops-ok ops-err ops-session-empty
+          ops-slot-absent ops-plan-absent ops-slot-mmap ops-slot-readonly ops-slot-kv
+          ops-slot-metal ops-slot-cuda ops-slot-external ops-n-of ops-u64? ops-i32? ops-flag?
+          ops-dtype-size ops-fatal-cuda? ops-range-ok? ops-ranges-overlap?
+          ops-keep ops-inval ops-poisoned-result ops-with-values ops-done ops-latched ops-poison! ops-entered
+          ops-reply->result ops-call ops-cuda-check ops-lookup-all ops-first-absent ops-handles-ok?
+          ops-ints-ok? ops-take-n ops-drop-n ops-zeros-n ops-strip-newline ops-control?
+          ops-tokens ops-tokens-go ops-skip-space ops-skip-token ops-verb-ok? ops-verb-go ops-prefix?
+          ops-gpu-code-status ops-ext-fail ffi-ext-multi ops-ext-join ops-ext-go ops-ext-one
+          OpsResult make-opsresult opsresult-status opsresult-msg
+          opsresult-out opsresult-outs opsresult-values OpsReply make-opsreply
+          opsreply-cuda opsreply-status opsreply-code opsreply-msg
+          opsreply-out opsreply-outs opsreply-values OpsSession
+          make-opssession opssession-id opssession-cuda opssession-loaded
+          opssession-poisoned opssession-capturing opssession-capture-stuck
+          opssession-metal opssession-vulkan opssession-user-streams
+          opssession-dlpack-stream opssession-ctx-current
+          opssession-bind-failed opssession-stream OpsSlot make-opsslot
+          opsslot-present opsslot-handle opsslot-dtype opsslot-numel
+          opsslot-nbytes opsslot-alloc opsslot-addr opsslot-flags OpsPlan
+          make-opsplan opsplan-present opsplan-id opsplan-n-in opsplan-n-out
+          opsplan-out-dtypes opsplan-out-numels opsplan-out-nbytes
+          opsplan-stats opsplan-patch-stats opsplan-non-tbe-inputs
+          opsplan-non-tbe-handles OpsInts make-opsints
+          opsints-present opsints-xs OpsPtr make-opsptr opsptr-ptr
+          opsptr-numel opsptr-dtype opsptr-flags OpsPtrs make-opsptrs
+          opsptrs-present opsptrs-xs AdamOpts make-adamopts adamopts-bits
+          adamopts-step adamopts-flags adamopts-reserved ShampooOpts
+          make-shampooopts shampooopts-bits shampooopts-graft
+          shampooopts-root-iterations ShampooEntry make-shampooentry
+          shampooentry-id shampooentry-engine shampooentry-rows
+          shampooentry-cols shampooentry-block shampooentry-rank
+          shampooentry-world shampooentry-cuda shampooentry-failed
+          shampooentry-stepped shampooentry-beta1 shampooentry-beta2
+          shampooentry-graft shampooentry-owner DwEntry make-dwentry dwentry-id dwentry-engine
+          dwentry-cuda dwentry-cfg dwentry-dtypes dwentry-caps dwentry-owner OpsState
+          make-opsstate opsstate-poisoned opsstate-shampoo
+          opsstate-next-shampoo opsstate-dw opsstate-next-dw OpsDriver)
+
+  ;; One FFI answer: the RT_FFI_* status, the exact error text (empty on
+  ;; success), a lone output handle, output handles, and plain values such
+  ;; as counts, statistics or a batch sequence. Counts that C writes even
+  ;; on failure travel in values, so the library layer can store them.
+  (struct OpsResult (status i64) (msg str) (out int) (outs (list int))
+                    (values (list int)))
+
+  ;; What an engine returns. cuda carries a raw CUresult when the driver
+  ;; itself failed, which is how the bridge can classify a fatal status
+  ;; before anything else runs. Otherwise status, code and msg describe
+  ;; the engine's own refusal in wire terms.
+  (struct OpsReply (cuda i64) (status i64) (code str) (msg str) (out int)
+                   (outs (list int)) (values (list int)))
+
+  ;; The session facts one entered call needs. capturing means a runtime
+  ;; capture; ops-capture-state also reports caller-owned capture.
+  (struct OpsSession (id int) (cuda bool) (loaded bool) (poisoned bool)
+                     (capturing bool) (capture-stuck bool) (metal bool)
+                     (vulkan bool) (user-streams bool) (dlpack-stream bool)
+                     (ctx-current bool) (bind-failed bool) (stream int))
+
+  ;; A tensor-table snapshot. Absence is explicit, since zero is truthy.
+  (struct OpsSlot (present bool) (handle int) (dtype i64) (numel int)
+                  (nbytes int) (alloc int) (addr int) (flags i64))
+
+  ;; A compiled plan as the bridge needs it. The output shapes stay empty
+  ;; while they're unknown, which is exactly when C defers a capacity
+  ;; check until after the run. The two statistics lists hold their struct
+  ;; fields in C order. non-tbe-inputs holds zero-based caller input indices;
+  ;; non-tbe-handles holds embedded handles used by non-TBE operations.
+  ;; The plan compiler must populate both caches, including mixed uses.
+  (struct OpsPlan (present bool) (id int) (n-in int) (n-out int)
+                  (out-dtypes (list int)) (out-numels (list int))
+                  (out-nbytes (list int)) (stats (list int))
+                  (patch-stats (list int)) (non-tbe-inputs (list int))
+                  (non-tbe-handles (list int)))
+
+  ;; A caller array of exact integers. present false is the C null pointer,
+  ;; which isn't the same thing as an empty array.
+  (struct OpsInts (present bool) (xs (list int)))
+
+  ;; One RtDlPtrArg: a caller-owned buffer, its shape and its flags.
+  (struct OpsPtr (ptr int) (numel int) (dtype int) (flags int))
+
+  ;; A caller array of buffer descriptors, with the same null distinction.
+  (struct OpsPtrs (present bool) (xs (list OpsPtr)))
+
+  ;; AdamClippy options. bits holds lr, beta1, beta2, eps, weight decay,
+  ;; grad scale, gamma1 and gamma2 as binary32 patterns, so NaN and
+  ;; negative zero reach the same checks as in C. The plain entry point
+  ;; ignores flags and reserved, because its struct hasn't got them.
+  (struct AdamOpts (bits (list int)) (step int) (flags int) (reserved int))
+
+  ;; Shampoo options, with lr, beta1, beta2, eps and weight decay as bits.
+  (struct ShampooOpts (bits (list int)) (graft int) (root-iterations int))
+
+  ;; One live Shampoo state. The betas and graft of the first step stay
+  ;; here, because C refuses a later step that changes them.
+  (struct ShampooEntry (id int) (engine int) (rows int) (cols int)
+                       (block int) (rank int) (world int) (cuda bool)
+                       (failed bool) (stepped bool) (beta1 int) (beta2 int)
+                       (graft int) (owner int))
+
+  ;; The session's one ALDW stream, with the target shapes its config implies.
+  (struct DwEntry (id int) (engine int) (cuda bool) (cfg (list int))
+                  (dtypes (list int)) (caps (list int)) (owner int))
+
+  ;; The bridge registries for one session, plus its poison latch. The latch
+  ;; is what lets a poisoned call refuse without asking the driver anything.
+  (struct OpsState (poisoned bool) (shampoo (list ShampooEntry))
+                   (next-shampoo int) (dw (? DwEntry)) (next-dw int))
+
+  ;; The engines and session a bridge call needs. ops-exec takes one of the
+  ;; operation names this module sends, exact integer arguments whose
+  ;; header fields say how long the rest is, and text for the calls that
+  ;; have some. Effects stay polymorphic throughout. The lone out handle
+  ;; in OpsReply is unsigned, in [1, 2^64), never a negative tagged value.
+  (trait (OpsDriver a !e)
+    (ops-enter ((d a) (handle int) (allow-closed bool))
+               -> (pair OpsResult OpsSession) !e)
+    (ops-capture-state ((d a)) -> i64 !e)
+    (ops-lookup ((d a) (handle int) (peek bool)) -> OpsSlot !e)
+    (ops-plan ((d a) (id int)) -> OpsPlan !e)
+    (ops-exec ((d a) (op str) (args (list int)) (text str)) -> OpsReply !e)
+    (ops-poison ((d a)) -> bool !e)
+    (ops-join-async ((d a)) -> i64 !e)
+    (ops-sync ((d a) (stream int)) -> i64 !e)
+    (ops-free ((d a) (handle int)) -> bool !e))
+
+  ;; Empty registries for a new session. Stream and state ids start at one,
+  ;; because zero is how C spells "no handle".
+  (def ops-state-new () -> OpsState (make-opsstate nil nil 1 nil 0))
+  ;; Whether the poison latch is set.
+  (def ops-state-poisoned ((z OpsState)) -> bool (opsstate-poisoned z))
+  ;; A successful result with no outputs.
+  (def ops-ok () -> OpsResult (make-opsresult 0 "" 0 nil nil))
+  ;; A failed result with its exact status and text.
+  (def ops-err ((status i64) (msg str)) -> OpsResult
+    (make-opsresult status msg 0 nil nil))
+  ;; The placeholder session a failed entry returns.
+  (def ops-session-empty () -> OpsSession
+    (make-opssession 0 nil nil nil nil nil nil nil nil nil nil nil 0))
+  ;; The absent slot a stale or zero handle produces.
+  (def ops-slot-absent () -> OpsSlot (make-opsslot nil 0 -1 0 0 0 0 0))
+  ;; The absent plan an unknown id produces.
+  (def ops-plan-absent () -> OpsPlan
+    (make-opsplan nil 0 0 0 nil nil nil nil nil nil nil))
+
+  ;; Slot flag for a file mapping.
+  (def ops-slot-mmap () -> i64 1)
+  ;; Slot flag for a read-only tensor.
+  (def ops-slot-readonly () -> i64 2)
+  ;; Slot flag for a key-value pool tensor.
+  (def ops-slot-kv () -> i64 4)
+  ;; Slot flag for a Metal tensor.
+  (def ops-slot-metal () -> i64 8)
+  ;; Slot flag for a CUDA tensor.
+  (def ops-slot-cuda () -> i64 16)
+  ;; Slot flag for external backing.
+  (def ops-slot-external () -> i64 32)
+
+  ;; Exact list length, for comparing against a C count.
+  (def ops-n-of ((xs (list int))) -> int (len xs))
+  ;; True when v fits an unsigned 64-bit ABI field.
+  (def ops-u64? ((v int)) -> bool (and (>= v 0) (<= v 18446744073709551615)))
+  ;; True when v fits a signed 32-bit ABI field.
+  (def ops-i32? ((v int)) -> bool (and (>= v -2147483648) (<= v 2147483647)))
+  ;; True when a slot flag is set.
+  (def ops-flag? ((s OpsSlot) (f i64)) -> bool
+    (fx> (fxand (opsslot-flags s) f) 0))
+  ;; Byte width of a dtype code, or zero for an unknown code.
+  (def ops-dtype-size ((dt int)) -> int
+    (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4)
+          ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+          ((or (= dt 7) (= dt 8)) 2)
+          ((or (= dt 6) (= dt 9)) 1)
+          (t 0)))
+
+  ;; Sticky context/device failures from ad_cuda_ffi, vlm_cuda_ffi and
+  ;; audio_drv, including incompatible drivers and external-device failure.
+  ;; 713 is HOST_MEMORY_NOT_REGISTERED, not an invalid instruction (715).
+  ;; Generic UNKNOWN (999), OOM and INVALID_VALUE are not sticky here;
+  ;; rt_common.h still poisons on any failed join or synchronization.
+  (def ops-fatal-cuda? ((rc i64)) -> bool
+    (or (fx= rc 3) (fx= rc 4) (fx= rc 46) (fx= rc 201) (fx= rc 214)
+        (fx= rc 700) (fx= rc 702) (fx= rc 709) (fx= rc 710)
+        (fx= rc 714) (fx= rc 715) (fx= rc 716) (fx= rc 717)
+        (fx= rc 718) (fx= rc 719) (fx= rc 803) (fx= rc 911)))
+
+  ;; True when a byte range is addressable. An empty range may sit anywhere
+  ;; the pointer itself fits, while a real one needs a non-null start and
+  ;; an end that doesn't reach 2^64, which is where C draws the line.
+  (def ops-range-ok? ((ptr int) (nbytes int)) -> bool
+    (and (ops-u64? ptr) (>= nbytes 0)
+         (or (= nbytes 0)
+             (and (> ptr 0) (< (+ ptr nbytes) 18446744073709551616)))))
+
+  ;; True when two byte ranges share a byte. Empty ranges share nothing,
+  ;; however their addresses compare.
+  (def ops-ranges-overlap? ((a int) (an int) (b int) (bn int)) -> bool
+    (and (> an 0) (> bn 0) (< a (+ b bn)) (< b (+ a an))))
+
+  ;; A result beside the unchanged state.
+  (def ops-keep ((r OpsResult) (z OpsState)) -> (pair OpsResult OpsState)
+    (cons r z))
+  ;; Invalid arguments, in the RT_FFI_E_INVAL spelling.
+  (def ops-inval ((msg str)) -> OpsResult (ops-err -1 msg))
+  ;; The poison refusal every ordinary call shares.
+  (def ops-poisoned-result () -> OpsResult
+    (ops-err -10 "ERR_SESSION_POISONED session is poisoned"))
+  ;; A result carrying plain values.
+  (def ops-with-values ((r OpsResult) (vs (list int))) -> OpsResult
+    (make-opsresult (opsresult-status r) (opsresult-msg r) (opsresult-out r)
+                    (opsresult-outs r) vs))
+  ;; A successful result carrying outputs and values.
+  (def ops-done ((out int) (outs (list int)) (vs (list int))) -> OpsResult
+    (make-opsresult 0 "" out outs vs))
+
+  ;; The state with its poison latch set.
+  (def ops-latched ((z OpsState)) -> OpsState
+    (make-opsstate t (opsstate-shampoo z) (opsstate-next-shampoo z)
+                   (opsstate-dw z) (opsstate-next-dw z)))
+  ;; Poisons the driver and latches the state, then answers with msg. This
+  ;; is the last driver call ordinary work gets to make.
+  (def (ops-poison! a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (msg str)) -> (pair OpsResult OpsState) !e
+    (ops-poison d)
+    (ops-keep (ops-err -10 msg) (ops-latched z)))
+
+  ;; Enters a session. A poisoned snapshot latches the state at once, so the
+  ;; next call won't even ask.
+  (def (ops-entered a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (closed bool))
+      -> (pair OpsResult (pair OpsSession OpsState)) !e
+    (let ((r (ops-enter d h closed)))
+      (cons (car r)
+            (cons (cdr r)
+                  (if (and (fx= (opsresult-status (car r)) 0)
+                           (opssession-poisoned (cdr r)))
+                    (ops-latched z) z)))))
+
+  ;; Turns an engine reply into a result, poisoning on a fatal CUDA status
+  ;; before the caller can act on anything the reply carried. A fatal
+  ;; status wins over the engine's own refusal, because the context is gone
+  ;; either way.
+  (def (ops-reply->result a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (op str) (r OpsReply))
+      -> (pair OpsResult OpsState) !e
+    (cond ((ops-fatal-cuda? (opsreply-cuda r))
+           (ops-poison! d z
+                    (cat "ERR_SESSION_POISONED " op
+                         ": fatal CUDA status " (str (opsreply-cuda r)))))
+          ((not (fx= (opsreply-cuda r) 0))
+           ;; Keep the engine values here: a Shampoo step marks partial work
+           ;; in them, and dropping them would hide a failed state behind a
+           ;; plain CUDA error. The fatal branch above still poisons.
+           (ops-keep (ops-with-values
+                       (ops-err -11 (cat "ERR_CUDA " op ": CUDA status "
+                                         (str (opsreply-cuda r))))
+                       (opsreply-values r)) z))
+          ((not (fx= (opsreply-status r) 0))
+           (ops-keep (make-opsresult
+                   (opsreply-status r)
+                   (if (equal (opsreply-code r) "") (opsreply-msg r)
+                     (cat (opsreply-code r) " " (opsreply-msg r)))
+                   0 nil (opsreply-values r)) z))
+          (t (ops-keep (ops-done (opsreply-out r) (opsreply-outs r)
+                         (opsreply-values r)) z))))
+
+  ;; Runs one engine operation and classifies its reply.
+  (def (ops-call a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (op str) (args (list int)) (text str))
+      -> (pair OpsResult OpsState) !e
+    (ops-reply->result d z op (ops-exec d op args text)))
+
+  ;; A raw CUDA status from join or sync, as a result when it failed. Fatal
+  ;; statuses poison here too, since sync is often where they first show.
+  (def (ops-cuda-check a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (rc i64) (msg str))
+      -> (? (pair OpsResult OpsState)) !e
+    (cond ((fx= rc 0) nil)
+          ((ops-fatal-cuda? rc)
+           (ops-poison! d z (cat "ERR_SESSION_POISONED " msg
+                             " (fatal CUDA status " (str rc) ")")))
+          (t (ops-poison! d z (cat "ERR_SESSION_POISONED " msg)))))
+
+  ;; Resolves handles in order, keeping the slots beside the first absence.
+  (def (ops-lookup-all a !e :where (OpsDriver a !e))
+      ((d a) (hs (list int)) (peek bool)) -> (list OpsSlot) !e
+    (if (null hs) nil
+      (cons (ops-lookup d (car hs) peek) (ops-lookup-all d (cdr hs) peek))))
+
+  ;; Index of the first absent slot, or -1.
+  (def ops-first-absent ((ss (list OpsSlot)) (i int)) -> int
+    (cond ((null ss) -1)
+          ((not (opsslot-present (car ss))) i)
+          (t (ops-first-absent (cdr ss) (+ i 1)))))
+  ;; True when every handle is a nonzero unsigned 64-bit value.
+  (def ops-handles-ok? ((hs (list int))) -> bool
+    (or (null hs) (and (> (car hs) 0) (ops-u64? (car hs)) (ops-handles-ok? (cdr hs)))))
+  ;; True when a caller array matches its count and its null rule.
+  (def ops-ints-ok? ((a OpsInts) (n int)) -> bool
+    (and (or (= n 0) (opsints-present a))
+         (or (not (opsints-present a)) (= (ops-n-of (opsints-xs a)) n))))
+  ;; The first n values, or all of them when there aren't that many.
+  (def ops-take-n ((xs (list int)) (n int)) -> (list int)
+    (if (or (null xs) (<= n 0)) nil (cons (car xs) (ops-take-n (cdr xs) (- n 1)))))
+  ;; Values after the first n.
+  (def ops-drop-n ((xs (list int)) (n int)) -> (list int)
+    (if (or (null xs) (<= n 0)) xs (ops-drop-n (cdr xs) (- n 1))))
+  ;; n zeros, for output arrays C clears.
+  (def ops-zeros-n ((n int)) -> (list int)
+    (if (<= n 0) nil (cons 0 (ops-zeros-n (- n 1)))))
+
+  ;;; ---- EXT_MULTI ----
+
+  ;; Text without one trailing newline, which C strips first.
+  (def ops-strip-newline ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (> n 0) (= (byte s (- n 1)) 10)) (sub s 0 (- n 1)) s)))
+  ;; True when text holds a null, carriage return or newline.
+  (def ops-control? ((s str) (i i64)) -> bool
+    (and (< i (len s))
+         (or (= (byte s i) 0) (= (byte s i) 13) (= (byte s i) 10)
+             (ops-control? s (+ i 1)))))
+  ;; Linear splitting retains only nonempty spans. EXT_MULTI scans directly
+  ;; so a line of semicolons allocates neither suffixes nor segment lists.
+  (def ops-segments ((s str)) -> (list str) (ops-segments-go s 0 nil))
+  ;; Single-pass indices into the original line, never a copied suffix.
+  (def- ops-segments-go ((s str) (a i64) (acc (list str))) -> (list str)
+    (if (>= a (len s)) (reverse acc)
+      (let ((b (ops-segment-end s a)))
+        (ops-segments-go s (+ b 1)
+          (if (= a b) acc (cons (sub s a b) acc))))))
+  ;; End of the current semicolon-delimited span.
+  (def- ops-segment-end ((s str) (i i64)) -> i64
+    (if (or (>= i (len s)) (= (byte s i) 59)) i
+      (ops-segment-end s (+ i 1))))
+  ;; Whitespace-separated tokens of one segment.
+  (def ops-tokens ((s str)) -> (list str) (ops-tokens-go s 0 nil))
+  ;; The token walk.
+  (def ops-tokens-go ((s str) (i i64) (acc (list str))) -> (list str)
+    (let ((a (ops-skip-space s i)))
+      (if (>= a (len s)) (reverse acc)
+        (let ((b (ops-skip-token s a))) (ops-tokens-go s b (cons (sub s a b) acc))))))
+  ;; First index that isn't a space or tab.
+  (def ops-skip-space ((s str) (i i64)) -> i64
+    (if (and (< i (len s)) (or (= (byte s i) 32) (= (byte s i) 9)))
+      (ops-skip-space s (+ i 1)) i))
+  ;; First index that is a space or tab.
+  (def ops-skip-token ((s str) (i i64)) -> i64
+    (if (and (< i (len s)) (not (= (byte s i) 32)) (not (= (byte s i) 9)))
+      (ops-skip-token s (+ i 1)) i))
+
+  ;; A wire verb: an uppercase letter, then uppercase, digits or
+  ;; underscores, at most 64 bytes and never ending in an underscore.
+  (def ops-verb-ok? ((v str)) -> bool
+    (and (> (len v) 0) (<= (len v) 64)
+         (not (= (byte v (- (len v) 1)) 95)) (ops-verb-go v 0)))
+  ;; The verb byte walk.
+  (def ops-verb-go ((v str) (i i64)) -> bool
+    (or (>= i (len v))
+        (let ((c (byte v i)))
+          (and (or (and (>= c 65) (<= c 90))
+                   (and (> i 0) (or (and (>= c 48) (<= c 57)) (= c 95))))
+               (ops-verb-go v (+ i 1))))))
+  ;; True when text starts with a prefix.
+  (def ops-prefix? ((s str) (p str)) -> bool
+    (and (>= (len s) (len p)) (equal (sub s 0 (len p)) p)))
+
+  ;; Status of a wire code from an extension verb.
+  (def ops-gpu-code-status ((code str)) -> i64
+    (cond ((equal code "ERR_INVALID_ARG") -1)
+          ((or (equal code "ERR_UNSUPPORTED") (equal code "ERR_CAPTURE")) -9)
+          ((equal code "ERR_CUDA") -11)
+          ((equal code "ERR_SESSION_POISONED") -10)
+          ((equal code "ERR_STALE_HANDLE") -7)
+          ((equal code "ERR_OOM") -6)
+          (t -5)))
+  ;; One EXT_MULTI refusal, in the numbered form C reports.
+  (def ops-ext-fail ((i int) (verb str) (code str) (msg str)) -> OpsResult
+    (ops-with-values
+      (ops-err (ops-gpu-code-status code)
+               (cat code " EXT_MULTI op " (str i) " ("
+                    (sub verb 0 (if (> (len verb) 32) 32 (len verb)))
+                    "): " msg)) (list 0)))
+
+  ;; alien_ml_ffi_ext_multi. The batch limit comes before verb shape, and
+  ;; execution stops at the first failure. out mirrors a non-null count
+  ;; pointer; the count travels in values either way.
+  (def (ffi-ext-multi a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (h int) (present bool) (cmds str) (n int)
+       (out bool)) -> (pair OpsResult OpsState) !e
+    (cond
+      ((and (not present) (> n 0))
+       (ops-keep (ops-inval "ERR_INVALID_ARG NULL cmds with nonzero length") z))
+      ((opsstate-poisoned z) (ops-keep (ops-with-values (ops-poisoned-result) (list 0)) z))
+      (t
+       (let* ((e (ops-entered d z h nil)) (r (car e)) (s (car (cdr e)))
+              (z1 (cdr (cdr e))))
+         (cond
+           ((not (fx= (opsresult-status r) 0)) (ops-keep r z1))
+           ((opssession-poisoned s)
+            (ops-keep (ops-with-values (ops-poisoned-result) (list 0)) z1))
+           ((> n 16777216)
+            (ops-keep (ops-with-values (ops-inval "ERR_PARSE EXT_MULTI exceeds max line bytes")
+                               (list 0)) z1))
+           ((or (< n 0) (not (= (len cmds) n)))
+            (ops-keep (ops-with-values (ops-inval "ERR_PARSE control byte not allowed in EXT_MULTI")
+                               (list 0)) z1))
+           (t
+            (let ((line (ops-strip-newline cmds)))
+              (if (ops-control? line 0)
+                (ops-keep (ops-with-values
+                        (ops-inval "ERR_PARSE control byte not allowed in EXT_MULTI")
+                        (list 0)) z1)
+                (ops-ext-join d z1 line)))))))))
+
+  ;; Joins pending asynchronous work, then runs the batch.
+  (def (ops-ext-join a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (line str)) -> (pair OpsResult OpsState) !e
+    (let ((bad (ops-cuda-check d z (ops-join-async d)
+                           "async plan join failed before ext_multi")))
+      (if (not (null bad)) (ops-keep (ops-with-values (car bad) (list 0)) (cdr bad))
+        (ops-ext-go d z line 0 0))))
+
+  ;; The operation walk. Empty segments don't count.
+  (def (ops-ext-go a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (line str) (pos i64) (i int))
+      -> (pair OpsResult OpsState) !e
+    (if (>= pos (len line)) (ops-keep (ops-done 0 nil (list i)) z)
+      (let* ((end (ops-segment-end line pos))
+             (segment (if (= pos end) "" (sub line pos end)))
+             (toks (ops-tokens segment)))
+        (cond
+          ((null toks) (ops-ext-go d z line (+ end 1) i))
+          ((> (len toks) 254)
+           (ops-keep (ops-with-values (ops-err -5 (cat "ERR_PARSE EXT_MULTI op " (str i)
+                                               ": too many tokens (max 254)"))
+                              (list 0)) z))
+          ((>= i 4096)
+           (ops-keep (ops-with-values
+                   (ops-inval (cat "ERR_INVALID_ARG EXT_MULTI op " (str i)
+                               ": batch limit exceeded (max 4096)"))
+                   (list 0)) z))
+          (t (ops-ext-one d z line (+ end 1) segment toks i))))))
+
+  ;; One extension verb, gated before the dispatcher sees it.
+  (def (ops-ext-one a !e :where (OpsDriver a !e))
+      ((d a) (z OpsState) (line str) (pos i64) (segment str)
+       (toks (list str)) (i int))
+      -> (pair OpsResult OpsState) !e
+    (let ((verb (car toks)))
+      (cond
+        ((not (ops-verb-ok? verb))
+         (ops-keep (ops-ext-fail i verb "ERR_PARSE" "malformed or overlong verb") z))
+        ((equal verb "EXT_MULTI")
+         (ops-keep (ops-ext-fail i verb "ERR_PARSE" "verb not allowed in EXT_MULTI") z))
+        ((ops-prefix? verb "SHM_")
+         (ops-keep (ops-ext-fail i verb "ERR_UNSUPPORTED"
+                         "SHM transport verbs are not available in-process") z))
+        (t
+         (let* ((r (ops-exec d "ext_verb" (list i (len toks)) segment))
+                (x (ops-reply->result d z "ext_multi" r)))
+           (cond
+             ((opsstate-poisoned (cdr x))
+              (ops-keep (ops-with-values (car x) (list 0)) (cdr x)))
+             ((not (fx= (opsresult-status (car x)) 0))
+              (ops-keep (ops-ext-fail i verb
+                              (if (equal (opsreply-code r) "")
+                                (if (or (not (fx= (opsreply-cuda r) 0))
+                                        (fx= (opsreply-status r) -11))
+                                  "ERR_CUDA" "ERR_INTERNAL")
+                                (opsreply-code r))
+                              (if (equal (opsreply-msg r) "")
+                                "extension op failed" (opsreply-msg r)))
+                    (cdr x)))
+             (t (ops-ext-go d (cdr x) line pos (+ i 1)))))))))
+  ;; True when the value at j already appeared earlier.
+  (def ops-seen-before? ((xs (list int)) (j int)) -> bool
+    (ops-member-int? (ops-at-n j xs) (ops-take-n xs j)))
+  ;; Plain membership for exact integers.
+  (def ops-member-int? ((v int) (xs (list int))) -> bool
+    (and (not (null xs)) (or (= v (car xs)) (ops-member-int? v (cdr xs)))))
+  ;; Losslessly narrows a bounds-checked index.
+  (def ops-narrow ((v int)) -> i64
+    (cond ((< v 0) (fx- 0 (ops-narrow (- 0 v))))
+          ((< v 1073741824) (f64->int (f64 v)))
+          (t (let* ((lo (mod v 1073741824)) (hi (/ (- v lo) 1073741824)))
+               (fx+ (fx* (ops-narrow hi) 1073741824) (f64->int (f64 lo)))))))
+  ;; A list element at an exact-integer index the caller has bounds-checked.
+  (def (ops-at-n a) ((i int) (xs (list a))) -> a (nth (ops-narrow i) xs))
+)
