@@ -561,7 +561,8 @@
 
   ;; Whether the plausible frame at pos is whole and continues checksum prev-crc: (status . remaining-crc-budget), where status
   ;; is 'found, 'miss or 'budget-exhausted. One such frame is enough, whatever is behind it: it was written after a record with
-  ;; that checksum, so that record was finished. A value can't hold one, since the checksum covers the value.
+  ;; that checksum, so that record was finished. A value in that record can hold such a frame only by chance, or when somebody
+  ;; has worked out the checksum for it: then the start is refused, and nothing is lost.
   (def- next-frame-p ((data str) (pos i64) (prev-crc i64) (budget i64)) -> (pair sym i64)
     (let* ((rlen (dec-u32 data pos)) (b (fx+ pos 8)) (e (fx+ b rlen)))
       (cond ((fx< budget rlen) (cons 'budget-exhausted 0))
@@ -1100,7 +1101,7 @@
       (match (cond ((not (and (has (storehandles-fds h) node-id) (has (storehandles-fds h) (lock-key node-id)))) (Err "this node isn't open"))
                    (fits (write-atomic ndir (cat ndir "/snap.bin") (encode-snap-file sidx sterm svoters skv)))
                    (t (Err "a snapshot can't be longer than 64 MiB")))
-        ((Err e) (send reply-to (StoreAck nil e))
+        ((Err e) (send reply-to (ack-of h node-id nil e))
          (if (or fits (not (has (storehandles-fds h) node-id))) h (say-once h node-id 2 "it can't take a snapshot any more, since its keys and values are longer than 64 MiB. So its log only grows, and once that is full the node takes no more writes")))
         ((Ok _)
          (let ((mbytes (encode-meta-file term voted-for voters svoters)))

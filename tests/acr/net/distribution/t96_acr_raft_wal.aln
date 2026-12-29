@@ -249,6 +249,16 @@
     (random-damage dd (at p 0) (at p 1) 1 2000) (random-damage dd (at v 0) (at v 1) 5001 1000) (random-damage dd (at q 0) (at q 1) 9001 1500)
     (refused "three bytes that no append leaves" dd (cat (at p 0) "abc"))))
 
+;; An honest append that broke off where its value holds the bytes of a truncation. They end the file and prove nothing, since any
+;; value can hold them, so the start cuts the append off and goes on. w ends with a truncation.
+(def- torn-behind-truncation ((st (pid rs/RaftStoreMsg)) (dir str) (w str) (wal str)) -> bool (!fs !actors !try)
+  (let* ((n (len w)) (tr (sub w (fx- n 17) n)) (before (hist-of (recover-ok "before a torn append" (progn (put-file (cat dir "/wal.bin") w) dir)))))
+    (check "the last record is a truncation" (and (fx= (bytes-u32be-at tr 0) 9) (fx= (byte tr 8) 3)))
+    (send st (rs/StoreAppend 0 (list (ent 2 3 'put "d" (cat "in front " tr " and behind") "")) (self))) (answer "a value with the bytes of a truncation" t)
+    (let* ((w1 (read-file wal)) (cut (fx+ (string-find w1 tr n) 17)))
+      (put-file (cat dir "/wal.bin") (sub w1 0 cut))
+      (let ((r (recover-ok "a torn append whose end looks like a truncation" dir))) (check "it is cut off, and nothing else" (and (equal (hist-of r) before) (rs/raftrecovered-truncated-tail r)))))))
+
 ;; Two damaged places. The first record seems to have 259 voters instead of 3, so that the rest looks like a part of it, and one
 ;; more byte behind it is damaged, any one. The log ends with a truncation or with a vote in the term that the node has already.
 (def- two-places ((dir str) (w str) (i i64)) -> i64 (!fs !try)
@@ -262,6 +272,7 @@
       (send st (rs/StoreAppend 0 (list (ent 2 2 'put "b" "2" "") (ent 2 3 'put "c" "3" "")) me)) (answer "entries 2 and 3" t)
       (send st (rs/StoreTruncate 0 2 me)) (answer "a truncation" t)
       (two-places dd (read-file wal) 62)
+      (torn-behind-truncation st dd (read-file wal) wal)
       (vote 1) (close-store st)
       ;; Entry 1 swallows the rest and has another checksum, and so has the record behind it. Only the vote is left.
       (let* ((w (read-file wal)) (w1 (cat (sub w 0 o) (sub w (fx- (len w) 54) (len w)))) (a 62)) (check "the vote is the last record" (fx= (bytes-u32be-at w (fx- (len w) 54)) 46))
@@ -441,6 +452,8 @@
   (let* ((nd (rs/raft-store-node-dir dir i)) (wal (cat nd "/wal.bin")))
     (put-file (cat nd "/other") (read-file wal)) (sys-rename (cat nd "/other") wal) (sys-mkdir (cat wal ".tmp"))
     (check "a snapshot that fails" (not (raft/raft-snapshot c)))
+    ;; Answers to more requests before the next tick must not make the server forget that its log is closed.
+    (check "a second one at once" (not (raft/raft-snapshot c)))
     wal))
 
 ;; One failed write to the disk of a leader must not stop the cluster: see 18 above.

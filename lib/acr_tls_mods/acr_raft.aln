@@ -546,11 +546,12 @@
 
   ;; Number of the next request to the store of rt.
   (def- next-tok ((rt RaftNodeRt)) -> i64 (let ((n (raftnodert-store-seq rt))) (fx+ (if (fx< n 0) (fx- 0 n) n) 1)))
-  ;; Await answer tok of the store: rt with its number and whether it was yes. The number is negative while the log is closed.
+  ;; Await answer tok of the store: rt with its number and whether it was yes. The number is negative while the log is closed. It
+  ;; stays negative through every later answer until the store closes or opens the node: a late answer or another error says nothing
+  ;; about the log.
   (def- persisted ((rt RaftNodeRt) (tok i64)) -> (pair RaftNodeRt bool) !actors
-    (match (await-node-store tok 10000)
-      ((rs/StoreAck ok why) (cons (raftnodert-with-store-seq rt (if (equal why (rs/raft-store-closed)) (fx- 0 tok) tok)) ok))
-      (_ (cons (raftnodert-with-store-seq rt tok) nil))))
+    (let* ((rep (await-node-store tok 10000)) (closed (or (fx< (raftnodert-store-seq rt) 0) (match rep ((rs/StoreAck _ why) (equal why (rs/raft-store-closed))) (_ nil)))))
+      (cons (raftnodert-with-store-seq rt (if closed (fx- 0 tok) tok)) (match rep ((rs/StoreAck ok _) ok) (_ nil)))))
 
   ;; Persist hard state (term, voted-for, voters, immutable base-voters) synchronously; returns (cons rt ok).
   (def- persist-meta ((rt RaftNodeRt)) -> (pair RaftNodeRt bool) !actors
