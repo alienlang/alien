@@ -63,7 +63,7 @@
 ;;; Limitation: let-bound written paths are resolved by a whole-source name lookup rather than per-function scope, so an
 ;;; unrelated binding with the same variable name elsewhere in the same source file can hide a missing module.
 ;;; Names that a source builds from literals with cat or path-join count as references in tests/ as everywhere else. Only
-;;; the eight fixture names that built-name-fixtures lists are exempt, and only in tests/ml/rt_aln/core/p3_cutover_gate_test.aln,
+;;; the eight fixture names that built-name-fixtures lists are exempt, and only in tests/ml/rt_aln/core/p3_cutover_gate_common.aln,
 ;;; which plants them in a scratch tree. Limitation: those eight names are exempt everywhere in that one test file,
 ;;; including if anything in that file genuinely reads one of them.
 ;;; Scope of a [PASS]: a PASS from this gate is only a first static check, not proof that the cutover is complete.
@@ -2531,7 +2531,7 @@
 ;; short: a test that needs a deleted file must be edited, not listed.
 (def- built-name-fixtures () -> (list (pair str str))
   (list
-    (cons "tests/ml/rt_aln/core/p3_cutover_gate_test.aln"
+    (cons "tests/ml/rt_aln/core/p3_cutover_gate_common.aln"
           (cat "ad_cupti_leaves.aln rt_gone_leaves.aln rt_x_leaves.aln rt_y_leaves_b.aln w5a_cuda_plan_leaves.aln "
                "alien_ml_rt.c rt_common.h rt_ops.h"))))
 
