@@ -1,0 +1,132 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_functional.aln -- authorization-URL reuse, precedence, callback and hex-encoder checks.
+(module web_oidc_token_ct_mods.oidc_ct_functional
+  (export test-reuse test-precedence test-callback test-hex)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import web.oidc :as oidc)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (chk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Functional checks
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff r is an Err carrying exactly msg.
+  (def- (err-eq-p a) ((r (res/Result a str)) (msg str)) -> bool
+    (match r ((res/Err e) (equal e msg)) (_ nil)))
+
+  ;; True iff r is Ok.
+  (def- (ok-p a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) t) (_ nil)))
+
+  ;; RFC 7636 Appendix B code_verifier, 43 unreserved characters, so it's also a legal state and nonce.
+  (def- verifier () -> str "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+
+  ;; The verifier with only its last byte replaced, which a prefix comparison would call a match.
+  (def- near-miss ((tail str)) -> str
+    (cat (sub (verifier) 0 42) tail))
+
+  ;; n copies of the byte A.
+  (def- repeat-a ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat-a (fx- n 1) (strbuf-push-byte! sb 65))))
+
+  ;; A parsed discovery document whose authorization endpoint is authz.
+  (def- disc-of ((authz str)) -> oidc/OidcDiscovery
+    (let ((doc (cat "{\"issuer\":\"https://id.example.com\",\"authorization_endpoint\":\"" authz
+                    "\",\"token_endpoint\":\"https://id.example.com/token\""
+                    ",\"jwks_uri\":\"https://id.example.com/jwks\""
+                    ",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"]}")))
+      (match (oidc/oidc-parse-discovery doc "https://id.example.com")
+        ((res/Ok d) d)
+        ((res/Err e) (error (cat "FAIL: disc-of: " e))))))
+
+  ;; The registered client every authorization URL below is built for.
+  (def- client () -> oidc/OidcClientCfg
+    (match (oidc/oidc-client-cfg-build "client-abc" "https://app.example.com/cb" (list "profile"))
+      ((res/Ok c) c)
+      ((res/Err e) (error (cat "FAIL: client: " e)))))
+
+  ;; Build an authorization URL against the plain endpoint.
+  (def- build ((state str) (nonce str) (pkce str)) -> (res/Result str str)
+    (oidc/oidc-build-auth-url (client) (disc-of "https://id.example.com/authorize") state nonce pkce))
+
+  ;; Every reuse pair is refused with its own message, and nothing short of exact equality counts as reuse.
+  (def test-reuse () -> bool
+    (let ((v (verifier))
+          (pkce-err "oidc: PKCE code_verifier must not be reused as state or nonce")
+          (state-err "oidc: state must not be reused as nonce"))
+      (and
+        (chk "reuse-verifier-state" (err-eq-p (build v (near-miss "A") v) pkce-err))
+        (chk "reuse-verifier-nonce" (err-eq-p (build (near-miss "A") v v) pkce-err))
+        (chk "reuse-state-nonce" (err-eq-p (build (near-miss "A") (near-miss "A") v) state-err))
+        ;; All three equal keeps the verifier message, which is also the case where the old or skipped comparisons.
+        (chk "reuse-all-three" (err-eq-p (build v v v) pkce-err))
+        ;; A verifier matching the nonce while the state matches neither still has to reach the second comparison.
+        (chk "reuse-second-pair-only" (err-eq-p (build (near-miss "B") v v) pkce-err))
+        (chk "reuse-last-byte-distinct" (ok-p (build (near-miss "A") (near-miss "B") v)))
+        (chk "reuse-first-byte-distinct"
+             (ok-p (build (cat "A" (sub v 1 43)) (cat "B" (sub v 1 43)) v)))
+        ;; One value being a prefix of another isn't reuse, in either direction of the length difference.
+        (chk "reuse-state-extends-verifier" (ok-p (build (cat v "A") (cat v "B") v)))
+        (chk "reuse-verifier-extends-state" (ok-p (build (sub v 0 42) (sub v 0 41) v)))
+        (chk "reuse-distinct-lengths" (ok-p (build "s-0123456789abcdef" "n-0123456789abcdefXYZ" v))))))
+
+  ;; Shape rules still run before the comparisons, and a reuse verdict still outranks a conflicting endpoint query.
+  (def test-precedence () -> bool
+    (let ((v (verifier))
+          (conflict (disc-of "https://id.example.com/a?client_id=evil"))
+          (big (repeat-a 513 (strbuf-new 513))))
+      (and
+        (chk "precedence-short-state"
+             (err-eq-p (build "short" "short" v) "oidc: state must be 16..512 unreserved characters"))
+        (chk "precedence-oversized-equal"
+             (err-eq-p (build big big v) "oidc: state must be 16..512 unreserved characters"))
+        (chk "precedence-bad-nonce-charset"
+             (err-eq-p (build (near-miss "A") "n-0123456789abcdef<" v)
+                       "oidc: nonce must be 16..512 unreserved characters"))
+        ;; Sixteen characters is a legal state and an illegal verifier, so equality doesn't get to speak first.
+        (chk "precedence-short-verifier"
+             (err-eq-p (build "0123456789abcdef" (near-miss "A") "0123456789abcdef")
+                       "oidc: invalid PKCE code_verifier"))
+        (chk "precedence-reuse-before-endpoint"
+             (err-eq-p (oidc/oidc-build-auth-url (client) conflict (near-miss "A") (near-miss "A") v)
+                       "oidc: state must not be reused as nonce"))
+        (chk "precedence-endpoint-still-refused"
+             (err-eq-p (oidc/oidc-build-auth-url (client) conflict (near-miss "A") (near-miss "B") v)
+                       "oidc: authorization_endpoint query conflicts with request parameters")))))
+
+  ;; The callback state this change sits beside still matches exactly and rejects near misses of both kinds.
+  (def test-callback () -> bool
+    (let ((st "s-0123456789abcdefXYZ")
+          (mismatch "oidc: callback state mismatch (CSRF refused)"))
+      (and
+        (chk "callback-exact" (ok-p (oidc/oidc-validate-callback (cat "?code=abc123&state=" st) st)))
+        (chk "callback-last-byte"
+             (err-eq-p (oidc/oidc-validate-callback (cat "?code=abc123&state=" (sub st 0 20) "Q") st) mismatch))
+        (chk "callback-longer"
+             (err-eq-p (oidc/oidc-validate-callback (cat "?code=abc123&state=" st "Q") st) mismatch))
+        (chk "callback-shorter"
+             (err-eq-p (oidc/oidc-validate-callback (cat "?code=abc123&state=" (sub st 0 20)) st) mismatch)))))
+
+  ;; The bytes 0..255 in order.
+  (def- all-bytes ((i i64) (sb !strbuf)) -> str
+    (if (fx>= i 256) (strbuf-to-str sb) (all-bytes (fx+ i 1) (strbuf-push-byte! sb i))))
+
+  ;; Lowercase hex by table lookup, as an independent reference for the encoder under test.
+  (def- hex-reference ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str sb)
+      (let ((b (byte s i)) (tbl "0123456789abcdef"))
+        (hex-reference s (fx+ i 1)
+          (strbuf-push-byte! (strbuf-push-byte! sb (byte tbl (fxshr b 4))) (byte tbl (fxand b 15)))))))
+
+  ;; crypto/hex-encode agrees with the reference on every byte value and on the 16-byte shape dev_reload mints.
+  (def test-hex () -> bool
+    (let ((all (all-bytes 0 (strbuf-new 256))))
+      (and
+        (chk "hex-all-256" (equal (crypto/hex-encode all) (hex-reference all 0 (strbuf-new 512))))
+        (chk "hex-16-bytes"
+             (equal (crypto/hex-encode (sub all 0 16)) "000102030405060708090a0b0c0d0e0f"))
+        (chk "hex-high-bytes"
+             (equal (crypto/hex-encode (sub all 240 256)) "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"))
+        (chk "hex-empty" (equal (crypto/hex-encode "") "")))))
+)

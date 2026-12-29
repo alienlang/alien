@@ -1,0 +1,84 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_auth_report.aln -- verdicts on the real oidc-build-auth-url and its planted copies.
+(module web_oidc_token_ct_mods.oidc_ct_auth_report
+  (export check-auth-arch)
+  (import str :as s)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (specs-of verdict))
+  (import web_oidc_token_ct_mods.oidc_ct_verifier :only (row-block))
+  (import web_oidc_token_ct_mods.oidc_ct_auth_plant :only (auth-spec auth-specs auth-leak-cases))
+  (import web_oidc_token_ct_mods.oidc_ct_rt_sets :only (block-rt-set rt-set-exact-p))
+
+  ;; True when r is the verifier's normal failed-check result for n checks. The authorization-URL builder is
+  ;; expected to fail, since its validation and URL building branch on tainted inputs, so the summary and the
+  ;; exit code are what separate a finished analysis from a driver that never compiled.
+  (def- ct-fail-analysis-p ((r (pair i64 str)) (n i64)) -> bool
+    (and (fx= (car r) 1)
+         (s/contains (cdr r) (cat "CT-CHECK SUMMARY FAIL: 0 of " (str n) " checks passed, " (str n) " failed"))
+         (not (s/contains (cdr r) "function not found"))))
+
+  ;; True when block is one unique row whose report carries violations from both CT levels.
+  (def- block-analyzed-p ((block str)) -> bool
+    (and (not (equal block "")) (s/contains block "\n  violation: [A] ") (s/contains block "\n  violation: [B] ")))
+
+  ;; True when the shipped caller was analyzed at opt and its row's rt_ set equals that row's fixed shipped set.
+  (def- auth-shipped-row-p ((out str) (arch str) (opt str)) -> bool
+    (let ((block (row-block out arch opt (auth-spec "oidc-build-auth-url"))))
+      (and (block-analyzed-p block) (rt-set-exact-p block arch opt))))
+
+  ;; True when helper sits in block's rt_ set and in both the Level A part and the Level B part that follows it.
+  ;; Judging the planted copies through the parser rather than by searching the text is what shows the parser can
+  ;; see a leak at all.
+  (def- helper-at-both-levels-p ((block str) (helper str)) -> bool
+    (let ((k (string-find block "\n  violation: [B] " 0)))
+      (and (fx>= k 0)
+           (not (null (member helper (block-rt-set block))))
+           (not (null (member helper (block-rt-set (sub block 0 k)))))
+           (not (null (member helper (block-rt-set (sub block k (len block)))))))))
+
+  ;; True when every planted copy has its own analyzed row at both optimization levels, with its equality helper
+  ;; in that row's rt_ set at both CT levels and absent from the shipped row's actual set at the same level.
+  (def- auth-leak-rows-p ((out str) (shipped str) (arch str) (cases (list (pair str str)))) -> bool
+    (or (null cases)
+        (let ((o1 (row-block out arch "O1" (auth-spec (car (car cases)))))
+              (o2 (row-block out arch "O2" (auth-spec (car (car cases)))))
+              (s1 (row-block shipped arch "O1" (auth-spec "oidc-build-auth-url")))
+              (s2 (row-block shipped arch "O2" (auth-spec "oidc-build-auth-url"))))
+          (and (block-analyzed-p o1) (block-analyzed-p o2) (block-analyzed-p s1) (block-analyzed-p s2)
+               (helper-at-both-levels-p o1 (cdr (car cases))) (helper-at-both-levels-p o2 (cdr (car cases)))
+               (null (member (cdr (car cases)) (block-rt-set s1)))
+               (null (member (cdr (car cases)) (block-rt-set s2)))
+               (auth-leak-rows-p out shipped arch (cdr cases))))))
+
+  ;; What the parser made of one row, or the row's absence.
+  (def- auth-block-diag ((out str) (arch str) (opt str) (spec str)) -> str
+    (let ((block (row-block out arch opt spec)))
+      (if (equal block "")
+        (cat arch " -" opt " " spec " missing-row\n")
+        (let ((rt (block-rt-set block)))
+          (cat arch " -" opt " " spec " rt-set=" (if (null rt) "none" (string-join rt ",")) "\n")))))
+
+  ;; Parser diagnoses for specs at both optimization levels.
+  (def- auth-specs-diag ((out str) (arch str) (specs (list str))) -> str
+    (if (null specs) ""
+      (cat (auth-block-diag out arch "O1" (car specs)) (auth-block-diag out arch "O2" (car specs))
+           (auth-specs-diag out arch (cdr specs)))))
+
+  ;; A short diagnosis of one verifier run. The report itself runs to thousands of validation violations, so the
+  ;; suite prints the counts it judged and the head of the output, which is where a compile error would sit.
+  (def- auth-diag ((r (pair i64 str)) (arch str) (specs (list str))) -> str
+    (cat "exit=" (str (car r)) "\n" (auth-specs-diag (cdr r) arch specs) "output-head:\n"
+         (sub (cdr r) 0 (if (fx< (len (cdr r)) 2000) (len (cdr r)) 2000))))
+
+  ;; Failures on one target for the real caller: each shipped row carries its exact rt_ set, and the parser
+  ;; recovers an equality helper from every planted copy of it.
+  (def check-auth-arch ((arch str) (r (pair i64 str)) (c (pair i64 str))) -> i64 !io
+    (let* ((shipped (list (auth-spec "oidc-build-auth-url")))
+           (leaks (auth-specs (specs-of (auth-leak-cases))))
+           (ok (and (ct-fail-analysis-p r 2) (auth-shipped-row-p (cdr r) arch "O1")
+                    (auth-shipped-row-p (cdr r) arch "O2")))
+           (caught (and (ct-fail-analysis-p c (fx* 2 (len leaks)))
+                        (auth-leak-rows-p (cdr c) (cdr r) arch (auth-leak-cases)))))
+      (fx+ (verdict ok (cat "2 real oidc-build-auth-url checks with the exact shipped rt_ set (" arch
+                            ", -O1 and -O2)") (auth-diag r arch shipped))
+           (verdict caught (cat (str (fx* 2 (len leaks))) " real-function planted-leak checks all reported ("
+                                arch ", -O1 and -O2)") (auth-diag c arch leaks)))))
+)

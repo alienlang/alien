@@ -1,0 +1,121 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_rt_sets.aln -- the rt_ symbol parser, the exact shipped sets and the parser self-tests.
+(module web_oidc_token_ct_mods.oidc_ct_rt_sets
+  (export block-rt-set rt-set-exact-p test-report-rt-parser)
+  (import str :as s)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (chk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The shipped report's exact rt_ symbol sets
+  ;; ---------------------------------------------------------------------------
+
+  ;; The exact sorted rt_ symbol set measured from the real verifier report for one shipped row. Three rows carry
+  ;; the same fourteen charset, endpoint, buffer and URL-building symbols and x86-64 at -O2 carries rt_x64_wr_slow
+  ;; as well, so the expected set is keyed by target and optimization level rather than assumed to be one list. No
+  ;; equality helper appears in any row, and a new symbol of any kind has to be argued into its row on purpose.
+  (def- shipped-rt-set ((arch str) (opt str)) -> (list str)
+    (let ((common (list "rt_b_bytes_find_byte" "rt_b_bytes_find_byte_in" "rt_b_bytes_find_non_ascii" "rt_b_len"
+                        "rt_b_reverse" "rt_b_strbuf_len" "rt_b_strbuf_new" "rt_b_string_find" "rt_b_string_join"
+                        "rt_b_substring" "rt_b_vec_ref" "rt_d_byte_strs" "rt_fbip_strbuf_push_slice"
+                        "rt_fbip_strbuf_push_str")))
+      (cond
+        ((and (equal arch "x86-64") (equal opt "O1")) common)
+        ((and (equal arch "x86-64") (equal opt "O2")) (append common (list "rt_x64_wr_slow")))
+        ((and (equal arch "aarch64") (equal opt "O1")) common)
+        ((and (equal arch "aarch64") (equal opt "O2")) common)
+        (t (error (cat "web_oidc_token_ct_test: no shipped rt_ set for " arch " -" opt))))))
+
+  ;; True when c can sit inside an identifier, which is exactly [A-Za-z0-9_].
+  (def- ident-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)))
+
+  ;; The end of the identifier that runs from i in line.
+  (def- rt-token-end ((line str) (i i64)) -> i64
+    (if (or (fx>= i (len line)) (not (ident-byte-p (byte line i)))) i (rt-token-end line (fx+ i 1))))
+
+  ;; Every identifier token in line from i that starts with rt_, on top of acc. The byte before a token mustn't be
+  ;; an identifier byte, so xrt_b_str_eq and _rt_b_equal don't count, and nothing here looks at the words around a
+  ;; token, so the verifier can reword its messages however it likes without hiding a symbol.
+  (def- rt-tokens-line ((line str) (i i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i (len line)) acc)
+      ((and (fx= (byte line i) 114) (fx<= (fx+ i 3) (len line)) (equal (sub line i (fx+ i 3)) "rt_")
+            (or (fx= i 0) (not (ident-byte-p (byte line (fx- i 1))))))
+       (let ((end (rt-token-end line (fx+ i 3))))
+         (rt-tokens-line line end (cons (sub line i end) acc))))
+      (t (rt-tokens-line line (fx+ i 1) acc))))
+
+  ;; Every rt_ token on the "violation:" lines of lines, on top of acc. Other lines don't contribute, so a class
+  ;; or hint line can't supply a symbol that no violation reported.
+  (def- rt-tokens-lines ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) acc
+      (rt-tokens-lines (cdr lines)
+                       (if (s/contains (car lines) "violation:") (rt-tokens-line (car lines) 0 acc) acc))))
+
+  ;; The sorted, deduplicated rt_ symbol set of one anchored report block.
+  (def block-rt-set ((block str)) -> (list str)
+    (s/uniq-sorted (s/sort-strings (rt-tokens-lines (s/split-lines block) nil))))
+
+  ;; True when line carries exactly one of the three nameless classes a violation with no rt_ token may carry.
+  (def- nameless-class-p ((line str)) -> bool
+    (or
+      (equal line "    class: secret branch") (s/starts-with line "    class: secret branch;")
+      (equal line "    class: secret memory index") (s/starts-with line "    class: secret memory index;")
+      (equal line "    class: secret variable shift") (s/starts-with line "    class: secret variable shift;")))
+
+  ;; True when every "violation:" line in lines carries a "class:" line directly below it, and every such
+  ;; violation with no rt_ token carries exactly one of the three nameless classes. Exact set equality alone
+  ;; can't see a nameless violation at all, so this is the check that keeps one from leaving a shipped row clean.
+  (def- violation-classes-ok-p ((lines (list str))) -> bool
+    (cond
+      ((null lines) t)
+      ((not (s/contains (car lines) "violation:")) (violation-classes-ok-p (cdr lines)))
+      ((null (cdr lines)) nil)
+      ((not (s/starts-with (car (cdr lines)) "    class: ")) nil)
+      (t (and (or (not (null (rt-tokens-line (car lines) 0 nil)))
+                  (nameless-class-p (car (cdr lines))))
+              (violation-classes-ok-p (cdr lines))))))
+
+  ;; True only when block's rt_ set equals the fixed shipped set for arch at opt, with nothing added or missing, and
+  ;; every violation in block carries its required class line.
+  (def rt-set-exact-p ((block str) (arch str) (opt str)) -> bool
+    (and (equal (block-rt-set block) (shipped-rt-set arch opt)) (violation-classes-ok-p (s/split-lines block))))
+
+  ;; One synthetic Level A violation line per name, each with its class line below it.
+  (def- violation-lines-of ((names (list str))) -> str
+    (if (null names) ""
+      (cat "  violation: [A] synthetic " (car names) " tail\n    class: zqx; hint: none\n" (violation-lines-of (cdr names)))))
+
+  ;; Direct parser controls on synthetic reports, since the real reports can't show what a reworded or curtailed
+  ;; one would do. An unknown message naming rt_b_string_eq_at must be caught and must fail exact equality, an
+  ;; otherwise exact report whose unaudited call names no rt_ symbol must fail too, and so must one whose
+  ;; constant-time violation names no rt_ symbol, one whose violation line carries no class line directly below it,
+  ;; a shipped report that's missing one expected name and a report with no violation lines at all.
+  (def test-report-rt-parser () -> bool
+    (let* ((want (shipped-rt-set "x86-64" "O2"))
+           (exact (cat "CT-CHECK FAIL synthetic\n" (violation-lines-of want)
+                       "  violation: [B] synthetic rt_b_len\n    class: zqx; hint: none\n"))
+           (unknown (cat exact "  violation: [Q] zqx frobnicate -- rt_b_string_eq_at!! (rt_b_string_eq_at)\n"
+                         "    class: zqx; hint: none\n"))
+           (unnamed (cat exact "  violation: [A] call could not be summarized\n    class: unaudited call\n"))
+           (unnamed-ct (cat exact "  violation: [A] call could not be summarized\n    class: constant-time violation\n"))
+           (noclass (cat exact "  violation: [A] call could not be summarized\n"))
+           (missing (cat "CT-CHECK FAIL synthetic\n" (violation-lines-of (cdr want))
+                         "  violation: [B] synthetic rt_b_len\n    class: zqx; hint: none\n")))
+      (and
+        (chk "report-rt-exact-passes" (rt-set-exact-p exact "x86-64" "O2"))
+        (chk "report-rt-unknown-wording-fails"
+             (and (not (null (member "rt_b_string_eq_at" (block-rt-set unknown))))
+                  (not (rt-set-exact-p unknown "x86-64" "O2"))))
+        (chk "report-rt-unnamed-unaudited-fails"
+             (and (equal (block-rt-set unnamed) want) (not (rt-set-exact-p unnamed "x86-64" "O2"))))
+        (chk "report-rt-unnamed-constant-time-fails"
+             (and (equal (block-rt-set unnamed-ct) want) (not (rt-set-exact-p unnamed-ct "x86-64" "O2"))))
+        (chk "report-rt-missing-class-fails"
+             (and (equal (block-rt-set noclass) want) (not (rt-set-exact-p noclass "x86-64" "O2"))))
+        (chk "report-rt-missing-one-fails" (not (rt-set-exact-p missing "x86-64" "O2")))
+        (chk "report-rt-no-violations-fails"
+             (not (rt-set-exact-p "CT-CHECK FAIL synthetic\n    class: zqx; hint: rt_b_len\n" "x86-64" "O2")))
+        (chk "report-rt-boundaries"
+             (equal (block-rt-set "  violation: xrt_b_str_eq _rt_b_equal 9rt_b_len rt_z rt_a,rt_z\n  note: rt_q\n")
+                    (list "rt_a" "rt_z"))))))
+)

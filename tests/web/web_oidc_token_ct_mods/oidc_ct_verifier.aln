@@ -1,0 +1,113 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_verifier.aln -- verifier jobs, report rows and the fixture verdicts for one target.
+(module web_oidc_token_ct_mods.oidc_ct_verifier
+  (export verify-job make-verify-job verify-workers result-of row-block check-arch)
+  (import sh :as sh)
+  (import str :as s)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (verdict))
+  (import web_oidc_token_ct_mods.oidc_ct_fixture :only (pass-specs leak-cases leak-specs))
+
+  ;; "--ct-check spec" pairs for specs.
+  (def- ct-args ((specs (list str))) -> (list str)
+    (if (null specs) nil (cons "--ct-check" (cons (car specs) (ct-args (cdr specs))))))
+
+  ;; "--lib-dir dir" pairs for libs, in order, since the first directory that holds a module supplies it.
+  (def- lib-args ((libs (list str))) -> (list str)
+    (if (null libs) nil (cons "--lib-dir" (cons (car libs) (lib-args (cdr libs))))))
+
+  ;; One verifier job for sh/run-parallel: an id and an argument list, with no environment overrides, no working
+  ;; directory of its own and no per-job timeout, since the runner bounds the whole suite.
+  (type verify-job (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+
+  ;; A finished verifier job: its id, exit code, standard output, standard error and elapsed milliseconds.
+  (type verify-result (tuple str i64 str str i64))
+
+  ;; A job that runs the verifier on file for one target, carrying every spec in one invocation. The command keeps
+  ;; the shape the verifier documents, with the compiler, the target and every library directory named before the
+  ;; file, and repeating --ct-check is what lets one compilation serve the shipped forms and their planted leaks.
+  (def make-verify-job ((id str) (ivf str) (comp str) (arch str) (libs (list str)) (file str) (specs (list str)))
+    -> verify-job
+    (vec id (append (list ivf "--compiler" comp "--arch" arch)
+                    (append (lib-args libs) (append (list "--file" file) (ct-args specs))))
+         nil nil nil))
+
+  ;; Workers for jobs: no more than the machine has processors, so a small machine runs them one at a time rather
+  ;; than compiling the web.oidc module several times over on a core or two.
+  (def verify-workers ((jobs (list verify-job))) -> i64 (!fs-ro !exec)
+    (let ((cpus (sh/nproc)) (n (len jobs)))
+      (cond ((fx<= cpus 0) 1) ((fx< cpus n) cpus) (t n))))
+
+  ;; The (exit code . output) of the job named id, which raises rather than guessing when no such job ran.
+  (def result-of ((rs (list verify-result)) (id str)) -> (pair i64 str)
+    (cond
+      ((null rs) (error (cat "web_oidc_token_ct_test: no verifier job named " id)))
+      ((equal (at (car rs) 0) id) (cons (at (car rs) 1) (cat (at (car rs) 2) (at (car rs) 3))))
+      (t (result-of (cdr rs) id))))
+
+  ;; The exact verdict row for spec at one optimization level, with both CT levels agreeing, up to its fn= field.
+  (def- row-prefix ((arch str) (word str) (lvl str) (opt str) (spec str)) -> str
+    (cat "CT-CHECK " word " [" (if (equal arch "aarch64") "a64-" "") opt "] " spec
+         " levelA=" lvl " levelB=" lvl " isa=" arch " opt=-" opt " "))
+
+  ;; True when out carries that row.
+  (def- row-p ((out str) (arch str) (word str) (lvl str) (opt str) (spec str)) -> bool
+    (s/contains out (row-prefix arch word lvl opt spec)))
+
+  ;; True when every spec has that row at both -O1 and -O2, so a summary alone can't hide a level that went unreported.
+  (def- rows-p ((out str) (arch str) (word str) (lvl str) (specs (list str))) -> bool
+    (or (null specs)
+        (and (row-p out arch word lvl "O1" (car specs)) (row-p out arch word lvl "O2" (car specs))
+             (rows-p out arch word lvl (cdr specs)))))
+
+  ;; One failing row together with the violation lines under it, ending where the next CT-CHECK row begins. The
+  ;; empty string stands for a row that's missing, repeated, or not at the start of a line, since none of those
+  ;; shapes can be trusted to own the violations that follow.
+  (def row-block ((out str) (arch str) (opt str) (spec str)) -> str
+    (let* ((prefix (row-prefix arch "FAIL" "fail" opt spec)) (k (string-find out prefix 0)))
+      (cond
+        ((fx< k 0) "")
+        ((fx>= (string-find out prefix (fx+ k 1)) 0) "")
+        ((and (fx> k 0) (not (fx= (byte out (fx- k 1)) 10))) "")
+        (t (let ((next (string-find out "\nCT-CHECK " (fx+ k 1))))
+             (sub out k (if (fx< next 0) (len out) next)))))))
+
+  ;; The CT levels, in order, whose violation in lines carries exactly the class cls. A class line belongs to the
+  ;; violation line above it, so a class the verifier gave some other violation in the same block doesn't count.
+  (def- leak-class-levels ((lines (list str)) (cls str) (pending str) (acc str)) -> str
+    (if (null lines) acc
+      (let ((line (car lines)))
+        (cond
+          ((s/starts-with line "  violation: [A] ") (leak-class-levels (cdr lines) cls "A" acc))
+          ((s/starts-with line "  violation: [B] ") (leak-class-levels (cdr lines) cls "B" acc))
+          ((s/starts-with line (cat "    class: " cls "; hint:"))
+           (leak-class-levels (cdr lines) cls "" (cat acc pending)))
+          ((s/starts-with line "    class: ") (leak-class-levels (cdr lines) cls "" acc))
+          (t (leak-class-levels (cdr lines) cls pending acc))))))
+
+  ;; True when one planted leak has its own failing row at opt and both CT levels gave that leak its expected class.
+  (def- leak-row-p ((out str) (arch str) (opt str) (case (pair str str))) -> bool
+    (let ((block (row-block out arch opt (car case))))
+      (and (not (equal block ""))
+           (equal (leak-class-levels (s/split-lines block) (cdr case) "" "") "AB"))))
+
+  ;; True when every planted leak meets that bar at both -O1 and -O2.
+  (def- leak-rows-p ((out str) (arch str) (cases (list (pair str str)))) -> bool
+    (or (null cases)
+        (and (leak-row-p out arch "O1" (car cases)) (leak-row-p out arch "O2" (car cases))
+             (leak-rows-p out arch (cdr cases)))))
+
+  ;; Failures on one target for its single fixture run: the shipped forms pass and every planted leak fails, each
+  ;; with its own row at -O1 and -O2 and its expected class from both CT levels inside that row's block. Carrying
+  ;; both sets of specs in one invocation makes the run exit 1, the verifier's normal failed-check code, and the
+  ;; summary has to account for every check as exactly the shipped ones passing and the planted ones failing,
+  ;; because a timeout, a usage error or a function the verifier couldn't find proves nothing.
+  (def check-arch ((arch str) (r (pair i64 str))) -> i64 !io
+    (let* ((n (fx* 2 (len (pass-specs)))) (m (fx* 2 (len (leak-specs))))
+           (summary (and (fx= (car r) 1)
+                         (s/contains (cdr r) (cat "CT-CHECK SUMMARY FAIL: " (str n) " of " (str (fx+ n m))
+                                                  " checks passed, " (str m) " failed"))
+                         (not (s/contains (cdr r) "function not found"))))
+           (ok (and summary (rows-p (cdr r) arch "PASS" "pass" (pass-specs))))
+           (caught (and summary (leak-rows-p (cdr r) arch (leak-cases)))))
+      (fx+ (verdict ok (cat (str n) " shipped-form checks (" arch ", -O1 and -O2)") (cdr r))
+           (verdict caught (cat (str m) " planted-leak checks all reported (" arch ", -O1 and -O2)") (cdr r)))))
+)

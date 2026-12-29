@@ -1,0 +1,133 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_source_forms.aln -- one-form cuts of the shipped source and the live-caller walks over them.
+(module web_oidc_token_ct_mods.oidc_ct_source_forms
+  (export swap-once swap-each form-of only-form test-form-cuts test-live-callers)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (chk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Static checks over the shipped function text
+  ;; ---------------------------------------------------------------------------
+
+  ;; src with the one occurrence of from replaced by to; raises when it's missing or repeated, so an anchor that
+  ;; stops matching the shipped code fails the suite instead of quietly checking something else.
+  (def swap-once ((src str) (from str) (to str)) -> str
+    (let ((k (string-find src from 0)))
+      (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+        (error (cat "web_oidc_token_ct_test: anchor missing or repeated: " from))
+        (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+  ;; src with every (from . to) of xs replaced; each must occur once.
+  (def swap-each ((src str) (xs (list (pair str str)))) -> str
+    (if (null xs) src (swap-each (swap-once src (car (car xs)) (cdr (car xs))) (cdr xs))))
+
+  ;; End of the form that starts at or after i: d counts open parentheses and q marks a string literal.
+  (def- form-end ((src str) (i i64) (d i64) (q bool)) -> i64
+    (if (fx>= i (len src)) (error "web_oidc_token_ct_test: form without an end")
+      (let ((c (byte src i)))
+        (cond ((fx= c 92) (form-end src (fx+ i 2) d q)) ((fx= c 34) (form-end src (fx+ i 1) d (not q)))
+              (q (form-end src (fx+ i 1) d q)) ((fx= c 40) (form-end src (fx+ i 1) (fx+ d 1) q))
+              ((fx= c 41) (if (fx= d 1) (fx+ i 1) (form-end src (fx+ i 1) (fx- d 1) q)))
+              (t (form-end src (fx+ i 1) d q))))))
+
+  ;; True when only blanks or a comment remain on the line from i. A comment can't run, so the cut accepts one,
+  ;; while a trailing copy or call on the same line still can't be dropped silently.
+  (def- line-end-p ((src str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len src)) t)
+      ((fx= (byte src i) 10) t)
+      ((fx= (byte src i) 59) t)
+      ((or (fx= (byte src i) 32) (fx= (byte src i) 9) (fx= (byte src i) 13)) (line-end-p src (fx+ i 1)))
+      (t nil)))
+
+  ;; The form that starts with the one occurrence of from; raises when it's missing or repeated, and when anything
+  ;; but blanks or a comment follows it on its line. A same-line trailing form is rejected here instead of being
+  ;; dropped by the balanced-parenthesis cut.
+  (def form-of ((src str) (from str)) -> str
+    (let ((k (string-find src from 0)))
+      (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+        (error (cat "web_oidc_token_ct_test: form missing or repeated: " from))
+        (let ((end (form-end src k 0 nil)))
+          (if (not (line-end-p src end))
+            (error (cat "web_oidc_token_ct_test: form doesn't end its line: " from))
+            (sub src k end))))))
+
+  ;; One parsed source form, as parse-lisp returns it.
+  (type source-form (or (pair sym sym) sym str int f64 bool (vec sym)))
+
+  ;; True when x is a list whose head is the symbol named h.
+  (def- head-p ((x source-form) (h str)) -> bool
+    (and (pairp x) (symbolp (car x)) (equal (str (car x)) h)))
+
+  ;; The one top-level form in text, which must be a kind definition of name. Parsing the cut with the real reader
+  ;; catches a parenthesis counter that a comment led into a neighbouring definition, and it means comments and
+  ;; string literals can never pose as calls in the walks below.
+  (def only-form ((text str) (kind str) (name str)) -> source-form
+    (let* ((parsed (try-parse-lisp text)) (forms (if (eq (at parsed 0) 'ok) (at parsed 1) nil)))
+      (cond
+        ((not (eq (at parsed 0) 'ok))
+         (error (cat "web_oidc_token_ct_test: cut of " name " doesn't parse (" (str (at parsed 1)) ")")))
+        ((or (not (pairp forms)) (not (null (cdr forms))))
+         (error (cat "web_oidc_token_ct_test: cut of " name " isn't exactly one top-level form")))
+        (t
+         (let ((form (car forms)))
+           (if (not (and (head-p form kind) (pairp (cdr form)) (symbolp (car (cdr form)))
+                         (equal (str (car (cdr form))) name)))
+             (error (cat "web_oidc_token_ct_test: cut isn't the " kind " of " name))
+             form))))))
+
+  ;; Calls to h inside x, quoted data aside.
+  (def- call-count ((x source-form) (h str) (n i64)) -> i64
+    (cond
+      ((not (pairp x)) n)
+      ((head-p x "quote") n)
+      (t (fx+ (if (head-p x h) 1 0) (call-count (car x) h (call-count (cdr x) h n))))))
+
+  ;; Occurrences of the exact subform want inside x, quoted data aside.
+  (def- subform-count ((x source-form) (want source-form) (n i64)) -> i64
+    (cond
+      ((not (pairp x)) n)
+      ((head-p x "quote") n)
+      (t (fx+ (if (equal x want) 1 0) (subform-count (car x) want (subform-count (cdr x) want n))))))
+
+  ;; True when x mentions any symbol in names outside quoted data, however deeply it's nested.
+  (def- mentions-p ((x source-form) (names (list str))) -> bool
+    (cond
+      ((symbolp x) (not (null (member (str x) names))))
+      ((not (pairp x)) nil)
+      ((head-p x "quote") nil)
+      (t (or (mentions-p (car x) names) (mentions-p (cdr x) names)))))
+
+  ;; equal calls inside x that mention any of names, so wrapping a secret in another expression before comparing
+  ;; it doesn't get past this count.
+  (def- secret-equal-count ((x source-form) (names (list str)) (n i64)) -> i64
+    (cond
+      ((not (pairp x)) n)
+      ((head-p x "quote") n)
+      (t (fx+ (if (and (head-p x "equal") (mentions-p (cdr x) names)) 1 0)
+              (secret-equal-count (car x) names (secret-equal-count (cdr x) names n))))))
+
+  ;; A trailing comment doesn't break a form cut, while a trailing form on the same line still does.
+  (def test-form-cuts () -> bool
+    (and
+      (chk "form-cut-trailing-comment" (equal (form-of "(def f () 1) ;; note (evil)\n" "(def f ") "(def f () 1)"))
+      (chk "form-cut-trailing-form" (not (line-end-p "(x) (y)\n" 3)))))
+
+  ;; The live callers still invoke the helpers the fixture checks. Each caller is cut from its own module and
+  ;; examined alone, so an unused fake function elsewhere in the file can't lend it the expected call, and pinning
+  ;; the exact binding on top of the call count keeps a dead call from standing in for the real one.
+  (def test-live-callers () -> bool !fs-ro
+    (let ((auth (only-form (form-of (read-file "lib/web/oidc.aln") "(def oidc-build-auth-url ")
+                           "def" "oidc-build-auth-url"))
+          (start (only-form (form-of (read-file "lib/web/dev_reload.aln") "(def dev-reload-start-with ")
+                            "def" "dev-reload-start-with")))
+      (and
+        (chk "live-oidc-build-auth-url-calls-secret-reuse-verdicts-once"
+             (fx= (call-count auth "secret-reuse-verdicts" 0) 1))
+        (chk "live-oidc-build-auth-url-binds-reuse-to-that-call"
+             (fx= (subform-count auth (car (parse-lisp "(reuse (secret-reuse-verdicts state nonce pkce-verifier))")) 0) 1))
+        (chk "live-oidc-build-auth-url-has-no-equal-on-request-secrets"
+             (fx= (secret-equal-count auth (list "state" "nonce" "pkce-verifier") 0) 0))
+        (chk "live-dev-reload-start-with-calls-make-session-id-once"
+             (fx= (call-count start "make-session-id" 0) 1))
+        (chk "live-dev-reload-start-with-binds-sid-to-that-call"
+             (fx= (subform-count start (car (parse-lisp "(sid (make-session-id))")) 0) 1)))))
+)

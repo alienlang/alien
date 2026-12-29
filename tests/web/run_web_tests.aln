@@ -222,7 +222,7 @@
         ;; report-result counts under skipped suites rather than as a pass. Only this job and the next one name a skip
         ;; allowance, and each allowance covers only its own exact suite name.
         (make-Suite "gates/web_oidc_token_ct_test.aln" "PASS web_oidc_token_ct_test" "web_oidc_token_ct_test" 'pool nil
-             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/gates/web_oidc_token_ct_test.aln")
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "--lib-dir" "tests/web" "tests/web/gates/web_oidc_token_ct_test.aln")
              nil 600 nil)
         ;; Secret comparisons of web.auth and web.oidc: --ct-check, results and callers on x86-64 and AArch64; prints
         ;; [SKIP] for the runs on AArch64 without qemu-aarch64.

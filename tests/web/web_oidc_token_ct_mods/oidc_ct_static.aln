@@ -1,0 +1,73 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_static.aln -- the six verifier jobs and their verdicts on both targets.
+;;;
+;;; The compiled caller check runs alien-ir-verify --ct-check on the real web.oidc/oidc-build-auth-url itself, with
+;;; its state, nonce and verifier tainted, on x86-64 and AArch64 at -O1 and -O2. That run must fail, since length
+;;; and charset validation and URL building branch on the tainted inputs by design, and this suite accepts the
+;;; failure only together with the verifier's summary, a unique row for each optimization level and violations
+;;; from both CT levels in that row. Within that proved analysis, the suite reads every "violation:" line in each
+;;; anchored row and extracts every identifier token that starts with rt_ at a non-identifier boundary, whatever
+;;; words surround it, so no message wording can hide a name from the parser. It then requires the sorted,
+;;; deduplicated set to equal the fixed set measured for that exact target and optimization level. The suite also
+;;; requires every "violation:" line in a shipped row to carry a "class:" line directly below it, and a violation
+;;; line with no rt_ token at all to carry exactly one of the three nameless classes ("secret branch",
+;;; "secret memory index" or "secret variable shift"), so an unaudited call, a constant-time violation or any
+;;; other class that names no rt_ symbol fails instead of leaving the exact set looking clean. Exact equality matters in both directions, since a helper nobody thought to forbid adds a name
+;;; while a blinded parser or a curtailed report loses one, and direct parser self-tests show that an unknown
+;;; wording naming rt_b_string_eq_at, an otherwise exact report carrying such an unnamed unaudited call or an
+;;; unnamed constant-time violation, a report whose violation line has no class line directly below it, a report
+;;; missing one expected name and a report with no violation lines all fail. Planted
+;;; copies of the same shipped function keep the suite honest: renamed copies va, sa and na compared with equal
+;;; beside the real verdicts call, one extra direct equal, an equal hidden in a helper, verdicts built from
+;;; renamed copies so the real helper is unreachable from that copy, a wrapped equal, and a string-eq-at on state
+;;; and nonce. The same parser must recover each copy's equality helper in that row's rt_ set, at both CT levels,
+;;; at both optimization levels and on both targets, and that helper mustn't appear in the shipped row's set for
+;;; the same target and level. Those copies locate the shipped reuse guard as a token sequence rather than as one
+;;; line of text, so harmless formatting such as alien-fmt accepting (at reuse 1) on its own line doesn't break
+;;; them, and the suite checks that layout explicitly. The suite then cuts the shipped text of web.oidc's
+;;; secret-reuse-verdicts and of web.dev_reload's make-session-id under the same one-form rule, with the OS
+;;; randomness as a secret parameter in the second one, and runs alien-ir-verify --ct-check on both for
+;;; x86-64 and AArch64 at -O1 and -O2. Copies with one planted leak each must each be reported with their own
+;;; row and their expected leak class at both levels:
+;;; reverting any single reuse comparison to equal, combining two verdicts with or so the second comparison can
+;;; be skipped, and encoding the random bytes through a table or behind a branch on them. Each target gets one
+;;; fixture invocation carrying its shipped and planted specs together and one invocation carrying every
+;;; planted copy of the caller, and the six independent verifier jobs run through sh/run-parallel with no more
+;;; workers than the machine has processors. The verifier mints its own temporary directory per job, while the
+;;; shipped caller still gets a run of its own against lib/ as shipped, so batching doesn't change what any run
+;;; compiles.
+(module web_oidc_token_ct_mods.oidc_ct_static
+  (export check-static)
+  (import sh :as sh)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (specs-of))
+  (import web_oidc_token_ct_mods.oidc_ct_fixture :only (pass-specs leak-specs))
+  (import web_oidc_token_ct_mods.oidc_ct_verifier :only (verify-job make-verify-job verify-workers result-of check-arch))
+  (import web_oidc_token_ct_mods.oidc_ct_auth_plant :only (auth-spec auth-specs auth-leak-cases))
+  (import web_oidc_token_ct_mods.oidc_ct_auth_report :only (check-auth-arch))
+
+  ;; The three verifier jobs for one target, each carrying every spec that shares its compilation. The fixture
+  ;; job brings its shipped forms and its planted leaks together and the mutant job brings every planted copy of
+  ;; the caller, so no program is compiled twice for the same target. The shipped caller keeps a job of its own
+  ;; against lib/ as shipped, because folding it into the mutant module would check a caller compiled beside
+  ;; six copies of itself rather than the one that ships.
+  (def- arch-verify-jobs ((ivf str) (comp str) (dir str) (arch str)) -> (list verify-job)
+    (list
+      (make-verify-job (cat "fixture-" arch) ivf comp arch (list "lib") (cat dir "/fixture.aln")
+                       (append (pass-specs) (leak-specs)))
+      (make-verify-job (cat "auth-shipped-" arch) ivf comp arch (list "lib") (cat dir "/auth-driver.aln")
+                       (list (auth-spec "oidc-build-auth-url")))
+      (make-verify-job (cat "auth-leaks-" arch) ivf comp arch (list (cat dir "/mutant-lib") "lib")
+                       (cat dir "/auth-leak-driver.aln") (auth-specs (specs-of (auth-leak-cases))))))
+
+  ;; Failures across both targets. The six jobs share nothing but the files they read and the verifier mints its
+  ;; own temporary directory for each one, so they run side by side and the verdicts still come out in a fixed
+  ;; order. Compiling web.oidc is nearly all of this suite's cost, and the suite used to pay for its eight
+  ;; verifier runs strictly one after another.
+  (def check-static ((ivf str) (comp str) (dir str)) -> i64 (!io !fs-ro !exec !actors !try)
+    (let* ((jobs (append (arch-verify-jobs ivf comp dir "x86-64") (arch-verify-jobs ivf comp dir "aarch64")))
+           (rs (sh/run-parallel (verify-workers jobs) jobs)))
+      (fx+ (fx+ (check-arch "x86-64" (result-of rs "fixture-x86-64"))
+                (check-arch "aarch64" (result-of rs "fixture-aarch64")))
+           (fx+ (check-auth-arch "x86-64" (result-of rs "auth-shipped-x86-64") (result-of rs "auth-leaks-x86-64"))
+                (check-auth-arch "aarch64" (result-of rs "auth-shipped-aarch64")
+                                 (result-of rs "auth-leaks-aarch64"))))))
+)
