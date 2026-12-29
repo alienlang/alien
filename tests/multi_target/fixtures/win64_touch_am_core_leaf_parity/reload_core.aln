@@ -1,0 +1,103 @@
+;; Am core reload leaf parity: hash, skip_name, skip_texpr, name_eq (partial and non-exhaustive).
+;; Not covered: am_reload_s_next, am_reload_s_emit, am_reload_s_ctor, am_reload_s_heights and am_reload_s_migrate (plus malformed short-buffer traps in those exports). This Not covered list names known gaps and may not be exhaustive.
+
+(import am_core_rows :as w)
+
+(extern-c leaf-hash "am_reload_s_hash" ((s c-ptr) (slen i64)) -> i64)
+(extern-c leaf-skip-name "am_reload_s_skip_name" ((d c-ptr) (dlen i64) (pos i64)) -> i64)
+(extern-c leaf-skip-texpr "am_reload_s_skip_texpr" ((d c-ptr) (dlen i64) (pos i64)) -> i64)
+(extern-c leaf-name-eq "am_reload_s_name_eq" ((d c-ptr) (dlen i64) (pos i64) (nm c-ptr) (nmlen i64)) -> i64)
+
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf (if (fx<= n 0) 1 n))))
+    (if (fx> n 0) (ffi-memset p 0 n) nil)
+    p))
+
+(def- buf-of ((bs str)) -> i64 !ffi
+  (let ((p (alloc (len bs))))
+    (if (fx> (len bs) 0) (ffi-write-bytes p (len bs) bs) nil)
+    p))
+
+(def- hash-case ((hex str) (slen i64) (nullslice bool)) -> str !ffi
+  (let ((b (if nullslice 0 (buf-of (w/raw hex)))))
+    (str (leaf-hash b slen))))
+
+(def- skipname-case ((hex str) (pos i64) (nullslice bool)) -> str !ffi
+  (let ((b (if nullslice 0 (buf-of (w/raw hex)))))
+    (str (leaf-skip-name b (len (w/raw hex)) pos))))
+
+(def- skiptexpr-case ((hex str) (pos i64) (nullslice bool)) -> str !ffi
+  (let ((b (if nullslice 0 (buf-of (w/raw hex)))))
+    (str (leaf-skip-texpr b (len (w/raw hex)) pos))))
+
+(def- nameeq-case ((hex str) (pos i64) (nmhex str) (dnull bool) (nmnull bool)) -> str !ffi
+  (let ((b (if dnull 0 (buf-of (w/raw hex)))) (nm (if nmnull 0 (buf-of (w/raw nmhex)))))
+    (str (leaf-name-eq b (len (w/raw hex)) pos nm (len (w/raw nmhex))))))
+
+(def- rows-hash () -> (list w/Row) !ffi
+  (list
+    (w/row "reload.hash-empty" (hash-case "" 0 nil))
+    (w/row "reload.hash-a" (hash-case "61" 1 nil))
+    (w/row "reload.hash-hello" (hash-case "68656c6c6f" 5 nil))
+    (w/row "reload.hash-null" (hash-case "" 0 t))
+    (w/row "reload.hash-len0" (hash-case "6162" 0 nil))
+    (w/row "reload.hash-len1of2" (hash-case "6162" 1 nil))))
+
+(def- rows-skip () -> (list w/Row) !ffi
+  (list
+    (w/row "reload.skipname-ok" (skipname-case "0300616263" 0 nil))
+    (w/row "reload.skipname-posneg" (skipname-case "0300616263" -1 nil))
+    (w/row "reload.skipname-posover" (skipname-case "0300616263" 6 nil))
+    (w/row "reload.skipname-nxtover" (skipname-case "ff0061" 0 nil))
+    (w/row "reload.skipname-null" (skipname-case "" 0 t))
+    (w/row "reload.skipname-edge" (skipname-case "0000" 0 nil))
+    (w/row "reload.skiptexpr-ok-small" (skiptexpr-case "02000000" 0 nil))
+    (w/row "reload.skiptexpr-tag8-ok" (skiptexpr-case "080300" 0 nil))
+    (w/row "reload.skiptexpr-tag8-over" (skiptexpr-case "08" 0 nil))
+    (w/row "reload.skiptexpr-tag6" (skiptexpr-case "06" 0 nil))
+    (w/row "reload.skiptexpr-tag3" (skiptexpr-case "03" 0 nil))
+    (w/row "reload.skiptexpr-depth79" (skiptexpr-case "0404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040400" 0 nil))
+    (w/row "reload.skiptexpr-depth80" (skiptexpr-case "040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040400" 0 nil))
+    (w/row "reload.skiptexpr-null" (skiptexpr-case "" 0 t))
+    (w/row "reload.nameeq-ok" (nameeq-case "0300616263" 0 "616263" nil nil))
+    (w/row "reload.nameeq-len" (nameeq-case "0300616263" 0 "6162" nil nil))
+    (w/row "reload.nameeq-byte" (nameeq-case "0300616263" 0 "616264" nil nil))
+    (w/row "reload.nameeq-malformed" (nameeq-case "ff00" 0 "6162" nil nil))
+    (w/row "reload.nameeq-byte0" (nameeq-case "0300616263" 0 "006263" nil nil))
+    (w/row "reload.nameeq-dnull" (nameeq-case "" 0 "616263" t nil))))
+
+(def- rows () -> (list w/Row) !ffi
+  (append (rows-hash) (rows-skip)))
+
+(def- put-want ((label str) (want str) (m (map str str))) -> (map str str) (put m label want))
+
+(def- wants () -> (map str str)
+  (->> (map)
+    (put-want "reload.hash-empty" "2166136261")
+    (put-want "reload.hash-a" "3826002220")
+    (put-want "reload.hash-hello" "1335831723")
+    (put-want "reload.hash-null" "2166136261")
+    (put-want "reload.hash-len0" "2166136261")
+    (put-want "reload.hash-len1of2" "3826002220")
+    (put-want "reload.skipname-ok" "5")
+    (put-want "reload.skipname-posneg" "-1")
+    (put-want "reload.skipname-posover" "-1")
+    (put-want "reload.skipname-nxtover" "-1")
+    (put-want "reload.skipname-null" "-1")
+    (put-want "reload.skipname-edge" "2")
+    (put-want "reload.skiptexpr-ok-small" "1")
+    (put-want "reload.skiptexpr-tag8-ok" "3")
+    (put-want "reload.skiptexpr-tag8-over" "-1")
+    (put-want "reload.skiptexpr-tag6" "-1")
+    (put-want "reload.skiptexpr-tag3" "1")
+    (put-want "reload.skiptexpr-depth79" "80")
+    (put-want "reload.skiptexpr-depth80" "-1")
+    (put-want "reload.skiptexpr-null" "-1")
+    (put-want "reload.nameeq-ok" "1")
+    (put-want "reload.nameeq-len" "0")
+    (put-want "reload.nameeq-byte" "0")
+    (put-want "reload.nameeq-malformed" "0")
+    (put-want "reload.nameeq-byte0" "0")
+    (put-want "reload.nameeq-dnull" "0")))
+
+(def xa-cli-main () -> i64 (!io !ffi) (w/finish (rows) (wants)))
