@@ -3,8 +3,9 @@
 ;;; Certifies `oss_pure_leaf_lib.aln` (x86-64 & AArch64) and `oss_bitset_codec_lib.aln` (x86-64 hybrid `.o`),
 ;;; parses their ELF64 section headers, `.symtab`, `.strtab`, `.rela.text`, and `.rela.data` directly
 ;;; in pure Alien, injects 31 binary tamper mutants (incl. STT_GNU_IFUNC, STB_WEAK, STV_HIDDEN, missing
-;;; .note.GNU-stack, SHF_MERGE .rodata, .bss shrink, rogue .jcr, AArch64 .o) + 2 forged cert-bundle mutants
-;;; (M24a refreshed-manifest ByteTree mismatch & M24b comment-smuggled/forged proof rejected by Lean replay),
+;;; .note.GNU-stack, SHF_MERGE .rodata, .bss shrink, rogue .jcr, AArch64 .o) + 3 forged cert-bundle mutants
+;;; (M24a refreshed-manifest ByteTree mismatch, M24b forged proof rejected by Lean replay & M24f forged proof that
+;;; switches the kernel check off),
 ;;; and proves BOTH `--check-obj-cert` (exact exit 1) AND Lean 4.36.0 `Tactic \`decide\` failed` rejection!
 ;;; Also exercises 42 live fresh re-certification exploits (`E1`..`E17`) with reason-specific assertions and
 ;;; 8 CLI fail-closed allowlist negative tests (exact exit 2, zero leaked artifacts).
@@ -549,15 +550,27 @@
                (c-p2 (sh/path-join fdir2 "TvCert.lean"))
                (_pc2 (write-file c-p2 (substitute-obj-bytetree (read-file c-p2) mut-bs)))
                (rc2 (sh/exec-cmd (list alien-tv "--check-obj-cert" mut-o fdir2) ""))
-               (err2 (cat (at rc2 1) (at rc2 2))))
+               (err2 (cat (at rc2 1) (at rc2 2)))
+               ;; M24f: M24b plus `debug.skipKernelTC`. Only the kernel evaluates the `decide +kernel` goals, so Lean alone
+               ;; would accept this false certificate: the token audit that runs before Lean MUST reject it.
+               (fdir3 (sh/path-join td "forged_cert_f"))
+               (_cp3 (must-exec "copy forged cert dir F" (list "cp" "-r" fdir2 fdir3)))
+               (c-p3 (sh/path-join fdir3 "TvCert.lean"))
+               (_pc3 (write-file c-p3 (s/replace-all (read-file c-p3) "set_option maxRecDepth 131072\n"
+                                        "set_option maxRecDepth 131072\nset_option debug.skipKernelTC true\n")))
+               (rc3 (sh/exec-cmd (list alien-tv "--check-obj-cert" mut-o fdir3) ""))
+               (err3 (cat (at rc3 1) (at rc3 2))))
           (cond
             ((or (not (fx= (at rc1 0) 1)) (fx< (s/index-of err1 "certObjBT") 0))
              (error (cat "M24a failed to trigger certObjBT rejection: rc=" (str (at rc1 0)) " out=" err1)))
             ((or (not (fx= (at rc2 0) 1)) (fx< (s/index-of err2 "decide") 0))
              (error (cat "M24b forged proof SURVIVED default --check-obj-cert Lean replay: rc=" (str (at rc2 0)) " out=" err2)))
+            ((or (not (fx= (at rc3 0) 1)) (fx< (s/index-of err3 "forbidden token") 0) (fx< (s/index-of err3 "skipKernelTC") 0))
+             (error (cat "M24f forged proof without a kernel check was not refused by the audit: rc=" (str (at rc3 0)) " out=" err3)))
             (t (progn
                  (print "  [KILL] M24a_forged_manifest_text_sha (--check-obj-cert --integrity-only rc=1, certObjBT mismatch)")
                  (print "  [KILL] M24b_forged_cert_lean_replay (default --check-obj-cert rc=1, Lean 4.36.0 decide failure)")
+                 (print "  [KILL] M24f_forged_cert_skip_kernel (default --check-obj-cert rc=1, audit names skipKernelTC)")
                  0))))))))
 
 ;; Helper emitting shared exploit harness header (keeps every function <= 120 LOC for Phase 0!).
@@ -1046,7 +1059,7 @@
     0))
 
 ;; Run baseline certifications (x64 leaf, x64 hybrid, a64 leaf), 3 positive controls (incl. default Lean replay!),
-;; 31 binary tamper mutants + 2 forged-cert bundle mutants (M24a/M24b), 31 live fresh re-cert exploits, and 8 CLI negatives.
+;; 31 binary tamper mutants + 3 forged-cert bundle mutants (M24a/M24b/M24f), 31 live fresh re-cert exploits, and 8 CLI negatives.
 (def- run-all-tamper-tests ((root str) (td str) (lean str)) -> i64 (!io !fs !exec !try)
   (let* ((alien (sh/path-join root "build/alien"))
          (alien-tv (sh/path-join root "build/alien-tv"))
@@ -1077,7 +1090,7 @@
     (run-a64-and-bundle-mutants root td lean lp a64-o cert-a64 leaf-o cert-leaf)
     (run-fresh-recert-exploits root td)
     (run-cli-negatives root td lean leaf-o cert-leaf)
-    (print "[PASS] tv_lib_obj_tamper_test: 31/31 Lean decide-false binary mutants + 2/2 forged cert mutants (M24a/M24b) + 57/57 fresh re-cert exploits + 8/8 CLI rejections verified!")
+    (print "[PASS] tv_lib_obj_tamper_test: 31/31 Lean decide-false binary mutants + 3/3 forged cert mutants (M24a/M24b/M24f) + 57/57 fresh re-cert exploits + 8/8 CLI rejections verified!")
     0))
 
 ;; CLI entrypoint creating a unique temp dir and cleaning up unconditionally.

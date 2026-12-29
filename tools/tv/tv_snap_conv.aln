@@ -1,7 +1,8 @@
 ;;; tools/tv/tv_snap_conv.aln -- Structural AIR/MIR/Wasm Snapshot Converter & Unconditional Lean 4.36.0 Cert Emitter
 ;;; Zero substring scanning on AIR/MIR; zero `.allocFresh 0` fallbacks; zero implication-only theorems;
 ;;; zero `.timeout => true` shortcuts! Discharges `checkStage1Mod = true`, `checkStage2Mod = true`, and
-;;; `checkWasmMod = true` UNCONDITIONALLY inside Lean 4.36.0 via `by decide`!
+;;; `checkWasmMod = true` UNCONDITIONALLY inside Lean 4.36.0 via `by decide +kernel`: the kernel evaluates each closed
+;;; checker once. Plain `by decide` would make the elaborator evaluate it first, and only the kernel's result counts.
 
 (module tv_snap_conv
   (import str :as s)
@@ -2288,8 +2289,8 @@
                  (emit-split-mod-lean "tv_mir_fn_" "MirFn" "certMirMod" "MirMod" (cdr mir-r))
                  "def certS1Wit : Stage1Witness :=\n  " s1-wit "\n\n"
                  "def certS2Wit : Stage2Witness :=\n  " (emit-s2-wit-lean lfns) "\n\n"
-                 "theorem tv_stage1_ok : checkStage1Mod certSrcMod certOptMod certS1Wit = true := by decide\n"
-                 "theorem tv_stage2_ok : checkStage2Mod certOptMod certMirMod " abi-nm " certS2Wit = true := by decide\n\n"
+                 "theorem tv_stage1_ok : checkStage1Mod certSrcMod certOptMod certS1Wit = true := by decide +kernel\n"
+                 "theorem tv_stage2_ok : checkStage2Mod certOptMod certMirMod " abi-nm " certS2Wit = true := by decide +kernel\n\n"
                  "theorem tv_cert_main : AlienTV.RefinesModH2Mir certSrcMod certMirMod " abi-nm " :=\n"
                  "  source_to_mir_sound certSrcMod certOptMod certMirMod " abi-nm " certS1Wit certS2Wit tv_stage1_ok tv_stage2_ok\n\n"
                  "#print axioms tv_stage1_ok\n"
@@ -2337,9 +2338,9 @@
                  "def certS1Wit : Stage1Witness :=\n  " s1-wit "\n\n"
                  "def certS2Wit : Stage2Witness :=\n  " (emit-s2-wit-lean lfns) "\n\n"
                  (eob/build-elf-obj-spec-lean elf exps req-lbls)
-                 "theorem tv_stage1_ok : checkStage1ModSubset certSrcMod certOptMod certS1Wit = true := by decide\n"
-                 "theorem tv_stage2_ok : checkStage2Mod certOptMod certMirMod " abi-nm " certS2Wit = true := by decide\n"
-                 "theorem tv_obj_ok : checkElf64ObjBind certSrcMod certMirMod " abi-nm " certObjBT certObjLen certObjSpec = true := by decide\n\n"
+                 "theorem tv_stage1_ok : checkStage1ModSubset certSrcMod certOptMod certS1Wit = true := by decide +kernel\n"
+                 "theorem tv_stage2_ok : checkStage2Mod certOptMod certMirMod " abi-nm " certS2Wit = true := by decide +kernel\n"
+                 "theorem tv_obj_ok : checkElf64ObjBind certSrcMod certMirMod " abi-nm " certObjBT certObjLen certObjSpec = true := by decide +kernel\n\n"
                  "theorem tv_cert_main : AlienTV.MirRefinesAirH_ElfCommitted certSrcMod certMirMod " abi-nm " certObjBT certObjLen certObjSpec :=\n"
                  "  source_to_mir_elf_committed_sound certSrcMod certOptMod certMirMod " abi-nm " certObjBT certObjLen certObjSpec certS1Wit certS2Wit tv_stage1_ok tv_stage2_ok tv_obj_ok\n\n"
                  "#print axioms tv_stage1_ok\n"
@@ -2854,7 +2855,7 @@
   (def- build-wasm-transcript ((items any) (am (map str i64)) (cur-addr i64)) -> any
     (build-wasm-transcript-run items am cur-addr nil 0 cur-addr 0 nil nil (map) nil))
 
-  ;; Emit unconditional Wasm32 `TvCert.lean` (`validateWasmModuleFull`, `checkStage1Mod`, `checkWasmMod` via `by decide`).
+  ;; Emit unconditional Wasm32 `TvCert.lean` (`validateWasmModuleFull`, `checkStage1Mod`, `checkWasmMod` via `by decide +kernel`).
   (def emit-wasm-lean-cert ((hmod-sx any) (lmod-sx any) (wasm-bytes str) (wm-sx any)
                             (hmod-sha str) (lmod-sha str) (art-sha str)
                             (fn-filters (list str)) (keep-m (map str bool))) -> any
@@ -2980,9 +2981,9 @@
                         "    wasmLayout := certLayout }\n\n"
                         "def certS1Wit : Stage1Witness :=\n  " s1-wit "\n\n"
                         "def certS3Wit : Stage3Witness := {}\n\n"
-                        "theorem tv_wasm_valid : validateWasmModuleFull certWasmBT certWasmLen = true := by decide\n"
-                        "theorem tv_stage1_ok : checkStage1Mod certSrcMod certOptMod certS1Wit = true := by decide\n"
-                        "theorem tv_stage3_ok : checkWasmMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles certS3Wit = true := by decide\n\n"
+                        "theorem tv_wasm_valid : validateWasmModuleFull certWasmBT certWasmLen = true := by decide +kernel\n"
+                        "theorem tv_stage1_ok : checkStage1Mod certSrcMod certOptMod certS1Wit = true := by decide +kernel\n"
+                        "theorem tv_stage3_ok : checkWasmMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles certS3Wit = true := by decide +kernel\n\n"
                         "theorem tv_cert_main : AlienTV.WasmRefinesAirH certSrcMod certWasmBT certWasmLen certManifest certGlobalRoles :=\n"
                         "  source_to_wasm_sound certSrcMod certOptMod certWasmBT certWasmLen certManifest certGlobalRoles\n"
                         "    certS1Wit certS3Wit tv_wasm_valid tv_stage1_ok tv_stage3_ok\n\n"
