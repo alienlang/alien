@@ -994,12 +994,13 @@
 (def- test-kvq (ctx) (!io !dyn !ffi !actors)
   (check ctx "dtype sizes"
          (equal (list (c/dtype-size 0) (c/dtype-size 1) (c/dtype-size 2) (c/dtype-size 3) (c/dtype-size 4)
-                      (c/dtype-size 5) (c/dtype-size 6) (c/dtype-size 7) (c/dtype-size 8) (c/dtype-size 9))
-                '(4 8 4 4 8 8 1 2 2 1)))
+                      (c/dtype-size 5) (c/dtype-size 6) (c/dtype-size 7) (c/dtype-size 8) (c/dtype-size 9)
+                      (c/dtype-size 10) (c/dtype-size -1))
+                '(4 8 4 4 8 8 1 2 2 1 0 0)))
   (check ctx "dtype names"
          (equal (list (c/dtype-from-str "bf16") (c/dtype-from-str "f16") (c/dtype-from-str "u8")
-                      (c/dtype-from-str "nope"))
-                '(8 7 9 -1)))
+                      (c/dtype-from-str "u64") (c/dtype-from-str "bool") (c/dtype-from-str "nope"))
+                '(8 7 9 5 6 -1)))
   (let ((w (specs! ctx (list (list 8 256) (list 8 256) (list 9 4096) (list 9 4096)
                              (list 0 64) (list 0 64) (list 2 4)))))
     (ok! ctx "PAGED_KV_WRITE_INT8" (append w (list "1" "64" "16")))
