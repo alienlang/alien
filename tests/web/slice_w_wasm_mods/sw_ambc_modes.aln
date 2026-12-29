@@ -12,6 +12,7 @@
   (import slice_w_wasm_mods.sw_counter_exec :only (exercise-counter))
   (import slice_w_wasm_mods.sw_font_reload :only (check-production-font-turn check-stale-host-reload))
   (import slice_w_wasm_mods.sw_kit :only (chk chk-eq-i))
+  (import slice_w_wasm_mods.sw_large_delta :only (exercise-large-delta))
   (import slice_w_wasm_mods.sw_profile_lifecycle :only (exercise-lifecycle-depth-effects exercise-profile-events))
   (import slice_w_wasm_mods.sw_tape_animation :only (exercise-anim-ambs-varlist exercise-tape))
   (import slice_w_wasm_mods.sw_toolchain_parity :only (check-bundled-toolchain))
@@ -108,6 +109,7 @@
                  (_ (exercise-bridge node-bin tmp wpath bytes counter effects dev)))
             (if dev
               (progn (exercise-tape node-bin wpath counter dbl trap-bc)
+                (exercise-large-delta node-bin tmp wpath counter)
                 (check-stale-host-reload node-bin wpath counter (read-file (cat tmp "/counter-text.ambc")))
                 (check-production-font-turn node-bin wpath counter))
               (progn (check-audit-rejections node-bin tmp bytes) (check-aot-gate node-bin tmp) (check-bundled-toolchain tmp)))

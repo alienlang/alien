@@ -491,7 +491,7 @@
 
   ;; Release and AOT digests come from the pre-migration Wasm builds; the dev digest was
   ;; recorded again when the feed tier went to 121 pages. From the C bridge builds only
-  ;; memory size and capacity rows differ.
+  ;; memory size rows differ.
   (def- expected ((mode str)) -> str
     (cond ((equal mode "release") "6d15c3ad6514050922f546c4b3f1d50a41c830be4f50c924fe33faf771244a9c")
           ((equal mode "dev") "1d77431b5765bb04a53b5de57e877c6976bf682f77226cbd384ee800d440357b")
