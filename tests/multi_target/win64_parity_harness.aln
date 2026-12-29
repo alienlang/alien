@@ -23,7 +23,7 @@
 ;;; suite without Windows tools never ends with SKIP=0, and else names the tool in a note.
 
 (module win64_parity_harness
-  (import mt_test_helpers :only (first-exe mingw-import-libs rd-u32 tally3-check tally3-skip which-or-empty))
+  (import mt_test_helpers :only (first-exe mingw-import-libs rd-u32 tally3-check tally3-skip))
   (import pe :as pe)
   (import result :as res)
   (import sh :as sh)
@@ -70,10 +70,16 @@
   (def absolute ((path str)) -> str (!fs-ro !exec)
     (if (equal path "") "" (let ((full (from-here path))) (or (sh/realpath full) full))))
 
+  ;; First executable file with this bare name in the absolute directories of PATH, or "". sh/which looks in /usr/bin first, also when
+  ;; PATH leaves that out. The shell passes over a directory that this user may not search, for which sys-stat raises an error.
+  (def- path-tool ((name str)) -> str !exec
+    (at (sh/exec-cmd (list "/bin/sh" "-c" "IFS=:; set -f; for d in $2; do f=${d%/}/$1; case $d in /*) [ ! -f \"$f\" ] || [ ! -x \"$f\" ] || { printf %s \"$f\"; exit; } ;; esac; done"
+                       "sh" name (sh/getenv-or "PATH" "")) "") 1))
+
   ;; Absolute path of a tool given as a path or as a name on PATH, or "". It keeps its last link, because lld and Wine act on
   ;; the name with which they are started.
   (def- tool ((name str)) -> str (!fs-ro !exec)
-    (cond ((equal name "") "") ((s/contains name "/") (first-exe (list (from-here name)))) (t (which-or-empty name))))
+    (cond ((equal name "") "") ((s/contains name "/") (first-exe (list (from-here name)))) (t (path-tool name))))
 
   ;; Value of the first variable that is set, or "".
   (def- first-set ((vars (list str))) -> str !exec
@@ -129,19 +135,20 @@
       (append (list path) (if (or (lld? path) (lld? (or (sh/realpath path) ""))) (list "-flavor" "link") nil)
               (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608"))))
 
-  ;; The Wine server that WINESERVER names or that belongs to a runner, else wineserver on PATH or /usr/lib/wine/wineserver, or "".
+  ;; The Wine server that WINESERVER names or that belongs to a runner, else wineserver on PATH, or "". Debian keeps the server of
+  ;; /usr/bin/wine in /usr/lib/wine, so that counts when /usr/bin is on PATH.
   (def- wine-server ((runner str)) -> str (!fs-ro !exec)
     (let ((given (sh/getenv-or "WINESERVER" "")))
       (cond ((equal runner "") "")
         ((not (equal given "")) (tool given))
         (t (first-exe (list (cat (sh/dirname runner) "/wineserver") (cat (sh/dirname (or (sh/realpath runner) runner)) "/wineserver")
-                        (which-or-empty "wineserver") "/usr/lib/wine/wineserver"))))))
+                        (path-tool "wineserver") (if (member "/usr/bin" (s/split-char (sh/getenv-or "PATH" "") ":")) "/usr/lib/wine/wineserver" "")))))))
 
   ;; Import libraries for lld: given files, those of a given directory, or those of MinGW.
   (def- find-libs () -> (list str) (!fs-ro !exec)
     (let ((files (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" ""))) (dir (sh/getenv-or "WIN64_LIBS" "")))
       (cond ((pairp files) files)
-        ((equal dir "") (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") (lib-names) nil))
+        ((equal dir "") (mingw-import-libs (path-tool "x86_64-w64-mingw32-gcc") (lib-names) nil))
         (t (car (libs-in dir (lib-names) nil nil))))))
 
   ;; Find the Windows tools; `wrong-names` refuses variables that name nothing. Only a private prefix needs the server, to stop it.
