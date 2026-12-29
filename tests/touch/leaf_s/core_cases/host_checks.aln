@@ -104,7 +104,7 @@
        (check-gcc-overread gcc root wd (cdr opts)))
       (t -1)))
 
-  ;; Compare the other emitted declarations with the C adapter and public primitive header.
+  ;; Check the emitted declarations against the C adapter and the primitive leaf ABI.
   (def- check-core-headers ((cc str) (root str) (wd str) (triples (list (pair str str)))) -> i64 (!io !exec !fs !fs-ro)
     (if (null triples) 0
       (let* ((triple (car triples)) (hdr (cat wd "/am_core_leaf_s_" (car triple) ".h"))
@@ -115,7 +115,7 @@
              (r (sh/exec-cmd (append flags (list "-include" checked)
                                      (join-paths root (list "ext/touch/core/am_runtime.c"))) "")))
         (if (= (at r 0) 0)
-          (progn (check-primitive-header flags root checked) (check-readers flags root hdr)
+          (progn (check-primitive-header flags checked) (check-readers flags root hdr)
                  (check-core-headers cc root wd (cdr triples)))
           (progn (print-err (cat "[FAIL] C11 emitted header " (car triple) ":\n" (at r 2))) 1)))))
 
@@ -141,5 +141,5 @@
             ((< regs 0) -1)
             ((null clang) (print "[SKIP] core leaf C11 cross-target headers: clang not found") (+ regs 1))
             ((not (= (check-core-headers clang root wd triples) 0)) -1)
-            (t (print (cat "[OK] core leaf " opt ": 8 hidden ABI targets, C11 adapter and primitive headers, 0B Wasm32 shadow stack"))
+            (t (print (cat "[OK] core leaf " opt ": 8 hidden ABI targets, C11 adapter and emitted primitive ABI, 0B Wasm32 shadow stack"))
                regs)))))))

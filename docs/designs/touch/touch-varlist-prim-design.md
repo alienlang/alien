@@ -1,7 +1,7 @@
 # AlienTouch Variable-Height LazyList & Native Primitives Host Wiring (Design)
 
 - **Status:** Approved (unanimous 3-way adversarial design review per [`docs/design-review.md`](../../design-review.md))
-- **Scope:** Host-side wiring of `ext/touch/core/am_layout_v2.h` (`AmVarList` Fenwick variable-height `LazyList` + scroll-anchor stability) and `ext/touch/core/am_primitives.h` (sticky section headers, pull-to-refresh / bottom-sheet / swipe-action gesture reducers) across iOS, Android, Web/Wasm32, and `touch_cli.aln a11y-lint`, plus formal Lean 4 proofs (`lib/touch/verify_touch_theorems.lean`: `157 -> 177` public Init-only zero-sorry theorems).
+- **Scope:** Host-side wiring of `ext/touch/core/am_layout_v2.h` (`AmVarList` Fenwick variable-height `LazyList` + scroll-anchor stability) and `lib/touch/am_core_leaf_s.aln` (sticky section headers, pull-to-refresh / bottom-sheet / swipe-action gesture reducers) across iOS, Android, Web/Wasm32, and `touch_cli.aln a11y-lint`, plus formal Lean 4 proofs (`lib/touch/verify_touch_theorems.lean`: `157 -> 177` public Init-only zero-sorry theorems).
 - **Non-Goals:** Zero changes to `AM_SLAB_WIDGET` (`629,056 B`), `sizeof(AmTNode)` (`144 B`), `sizeof(AmLayoutStyle)` (`60 B`), `AMBP v1` / `AMBS v2` wire framing, or `src/` compiler internals.
 
 ---
@@ -13,7 +13,7 @@ Waves 11 and 12 added freestanding, zero-allocation units (C headers `ext/touch/
 Wiring these subsystems end-to-end across iOS, Android, Web/Wasm32, and the CLI must satisfy every hard gate:
 
 1. **Zero Slab & Struct Growth (Verified by Artifact Gate):** `AM_SLAB_WIDGET`, `sizeof(AmTNode) == 144`, and `sizeof(AmLayoutStyle) == 60` remain unchanged (`_Static_assert` + `test_compact_slab.c`).
-2. **Zero Heap Allocation:** Both APIs are freestanding (`0` malloc, `0` libc, `0` static mutable globals). `ext/touch/core/am_layout_leaf_s.als` defines the functions of `am_layout_v2.h` and `lib/touch/am_core_leaf_s.aln` those of `am_primitives.h`. Both keep the C ABI on x86-64, AArch64 and Wasm32.
+2. **Zero Heap Allocation:** Both APIs are freestanding (`0` malloc, `0` libc, `0` static mutable globals). `ext/touch/core/am_layout_leaf_s.als` defines the functions of `am_layout_v2.h` and `lib/touch/am_core_leaf_s.aln` defines the primitive leaves. Both keep the ABI on x86-64, AArch64 and Wasm32. The old primitive header is only for remaining UIKit, Wasm and C ABI-test compatibility.
 3. **Owner-Thread Confinement:** Every host controller (`AmIosHost`, `AlienTouchHost` / `AmAndroidSlot`, and Wasm32 host) is strictly confined to the UI/owner thread, matching existing reconciler/physics lifecycle rules. Destroy tears down and zeroes all host-owned `AmVarList` memory.
 4. **Shared Coordinate Envelope & Overflow Safety:**
    - All item heights are clamped to `[AM_VARLIST_MIN_H_Q4 (16), AM_Q4_COORD_MAX (536870911)]`.
@@ -81,7 +81,7 @@ Each host manages an optional, lazily initialized `AmVarList` separate from `AM_
   - **Streaming zero-stack Wasm32 implementation:** `am_wasm_prim_sticky_header` validates the batch and finds the pinned header in one pass (`am_wasm_s_sticky`) directly over the 24-byte `(id:i64, top:i64, height:i64)` records in `AM_WASM_BUF_AMEV` (`<= 256 * 24 = 6,144 B`, which every tier's buffer holds) with **no stack array**, so it adds nothing to the audited stack bound.
   - **Android JNI stack safety:** `nativeStickyHeader` stages `<= 128` sections on stack (`3 KiB`) and uses `malloc`/`free` for `129..4096` sections (never a `64 KiB` stack VLA on the Android UI thread).
 - **Gesture Reducers (`am_prim_pull_step`, `am_prim_sheet_step`, `am_prim_swipe_step`):**
-  - Exact signatures matching `ext/touch/core/am_primitives.h`:
+  - Argument order from the Typed Alien-S definitions:
     - `am_prim_pull_step(state, event, drag)`
     - `am_prim_sheet_step(state, event, y, velocity, viewport_h, keyboard, peek, top, dismiss)`
     - `am_prim_swipe_step(state, event, travel, row_width, action_width)`

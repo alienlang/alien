@@ -85,7 +85,7 @@
   (list "am_ambp_stream.als" "am_anim_abi.als" "am_anim.h" "am_aot_rt.h" "am_arena.h"
         "am_codec_leaf_s.als" "am_layouts.als" "am_layout_leaf_s.als" "am_reconcile_leaf_s.als"
         "am_reload_s.als" "am_reload_leaf_s.als"
-        "am_mem.h" "am_primitives.h" "am_protocol.h" "am_rt_leaf_s.als" "am_runtime_leaf_s.als"
+        "am_mem.h" "am_protocol.h" "am_rt_leaf_s.als" "am_runtime_leaf_s.als"
         "am_runtime.h" "am_vm_leaf_s.als"))
 
 ;; Exact 3 TrueType font assets loaded by load-paint-fonts and pinned in the freshness signature.
@@ -209,7 +209,8 @@
          (_lp (need (fx>= (len lib-paths) 10) "transitive lib import discovery returned too few files"))
          (lib-bytes (join-dir-files root lib-paths (strbuf-new 1048576)))
          (core-all (append (core-c-sources) (core-extra-files)))
-         (core-bytes (join-dir-files (cat root "/ext/touch/core") core-all (strbuf-new 524288)))
+         (core-bytes (cat (join-dir-files (cat root "/ext/touch/core") core-all (strbuf-new 524288))
+                          (join-dir-files root (list "lib/touch/am_core_leaf_s.aln") (strbuf-new 32768))))
          (ah12 (sub (s/bytes-to-hex (sha256 app-bytes)) 0 12))
          (mh12 (sub (s/bytes-to-hex (sha256 mob-bytes)) 0 12))
          (rh12 (sub (s/bytes-to-hex (sha256 ren-bytes)) 0 12))

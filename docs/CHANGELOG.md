@@ -18,6 +18,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Touch's Android JNI bridge asks Typed Alien-S for AMBS gate storage and the chunk header size. The reconcile suite
   compares the remaining C audit records field for field against the leaf on 64-bit targets and Wasm32.
 
+- **AlienTouch primitive ABI:** Android and the iOS reconciler call the Typed Alien-S leaves directly. The core test
+  checks compiler-emitted signatures on Clang 17, 21 and 23; only UIKit, Wasm and the C ABI fixture include the old header.
+  Public header break: `ext/touch/ios/am_ios_reconciler.h` dropped the transitive `#include "../core/am_primitives.h"`.
+  Callers naming `AmPrimSection` or `AmPrimPinned` must now `#include "../core/am_primitives.h"` directly.
+  `am_ios_host_sticky_header` now takes `const void *` sections and `void *` output; typed function pointers must update.
 - The iOS leaf XCFramework now stages Typed Alien-S compiler declarations alongside its source-build C boundary.
   The staged core and iOS headers can be included together in either order. The public UIKit and reconciler headers are unchanged.
 - **Per-module compiler build:** Declare the AArch64 ACR object writers' `!try` effects so `compiler-fast` can compile them.

@@ -15,7 +15,6 @@
 
 #include "../core/am_runtime.h"
 #include "../core/am_layout_v2.h"
-#include "../core/am_primitives.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -205,8 +204,8 @@ int am_ios_host_varlist_set_height_anchored(AmIosHost *host, uint32_t idx, int32
 /* Off-owner calls return AM_ERR_THREAD without touching out. A NULL host also leaves out untouched. */
 int am_ios_host_varlist_window(const AmIosHost *host, int64_t scroll_y_q4, int64_t viewport_h_q4,
                                uint32_t overscan, AmVarListWindow *out);
-int am_ios_host_sticky_header(const AmPrimSection *sections, size_t count, int64_t scroll_y_q4,
-                              AmPrimPinned *out);
+/* Borrowed native i64 records: sections are (id, top, height); out is (id, y). */
+int am_ios_host_sticky_header(const void *sections, size_t count, int64_t scroll_y_q4, void *out);
 int am_ios_host_read_effects(AmIosHost *host, const uint8_t **out_buf, uint32_t *out_len);
 int am_ios_host_ack_effects(AmIosHost *host);
 
