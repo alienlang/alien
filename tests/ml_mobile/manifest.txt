@@ -222,6 +222,8 @@ tests/ml_mobile/test_vision_vectors.aln runtime,vision,fmt,size
 tests/ml_mobile/vision_data/vision_cases_d.aln runtime,vision,fmt,size
 tests/ml_mobile/test_bench_protocol.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_protocol/fixtures.aln bench_protocol,fmt,size
+tests/ml_mobile/bench_protocol/drivers.aln bench_protocol,fmt,size
+tests/ml_mobile/bench_protocol/driver_vectors.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_protocol/git_history.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_protocol/on_disk.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_protocol/adversarial.aln bench_protocol,fmt,size
