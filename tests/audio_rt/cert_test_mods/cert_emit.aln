@@ -1,0 +1,105 @@
+;;; tests/audio_rt/cert_test_mods/cert_emit.aln -- helper proofs and emit checks for cert_test.aln.
+
+(module cert_test_mods.cert_emit
+  (import result :as res)
+  (import audio_rt.cert :as cert)
+  (import audio_rt.cert_emit :as ce)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_test_helpers :only (any-has))
+  (import compiler.check_helpers :only (bool-cases has-all must-ok))
+  (import cert_test_mods.cert_fixtures :only (edge-program helper-file s-replace small-program utf8-3))
+  (export t-helpers t-emit t-emit-control t-emit-invalid)
+
+  ;; Group 10: a clean helper proof file passes and yields its contract, and each broken rule is named.
+  (def t-helpers () -> bool
+    (let* ((ext "import AlienPrelude\ndef x : Nat := 1\n") (f (helper-file ext))
+           (bm (cert/cert-helpers-begin-marker)) (em (cert/cert-helpers-end-marker))
+           (thm "theorem voice_alloc_unique ") (bound "#print axioms AdspHelpers.voice_alloc_bounded\n")
+           (says (lambda ((old str) (new str) (msg str)) -> bool
+                   (let ((bad (s-replace f old new)))
+                     (and (not (equal bad f)) (any-has (cert/cert-helpers-violations bad ext) msg))))))
+      (and (null (cert/cert-helpers-violations f ext)) (null (cert/cert-helpers-missing-required f))
+           (equal (cert/cert-helpers-spec f)
+                  (cat "theorem voice_alloc_unique : 1 = 1\ntheorem voice_alloc_bounded (n : Nat) : n = n\n"
+                       "theorem voice_alloc_steals_oldest : 2 = 2\n"))
+           (equal (cert/cert-helpers-spec "") "")
+           (equal (cert/cert-helpers-missing-required "") (cert/cert-helpers-required-theorems))
+           (equal (cert/cert-helpers-missing-required
+                    (s-replace f "theorem voice_alloc_steals_oldest " "theorem renamed_oldest "))
+                  (list "voice_alloc_steals_oldest"))
+           (any-has (cert/cert-helpers-violations f (cat ext "\n")) "region differs")
+           (bool-cases says
+             (bm "" "missing or duplicate") (em "" "missing or duplicate")
+             (em (cat em em) "missing or duplicate") (bm (cat bm bm) "missing or duplicate")
+             ("\nend AdspHelpers\n" (cat "\n" em "\nend AdspHelpers\n") "missing or duplicate")
+             ("-- header\n" "-- header\nimport Std\n" "non-comment code before BEGIN")
+             ("-- header\n" "/- header\n" "non-comment code before BEGIN")
+             ("def x " "def y " "region differs")
+             (thm (cat "variable (h : False)\n" thm) "variable")
+             ("variable [AValModel]\n" "variable [AValModel]\n  (h : False)\n" "indented continuation")
+             ("open AlienPrelude\n" "open AlienPrelude\nopen Classical\n" "unexpected top-level line")
+             ("  rfl\n" "  sorry\n" "forbidden word 'sorry'") ("  rfl\n" "  exact \"x\"\n" "forbidden character")
+             ("  rfl\n" "  rfl /- open\n" "unterminated block comment")
+             (bound "" "axiom audit tail") (bound (cat bound bound) "axiom audit tail")
+             ("theorem voice_alloc_bounded " "theorem voice_alloc_bound " "'voice_alloc_bounded'")
+             ("namespace AdspHelpers\n" "namespace Other\n" "proof body must be one")))))
+  ;; Group 11: one generated kernel section states the real alignment, loop range, index terms, step costs, and number of
+  ;; control periods, follows the source rules, and is renamed by profile.
+  (def t-emit () -> bool
+    (let* ((le (utf8-3 226 137 164)) (an (utf8-3 226 136 167)) (p (edge-program t))
+           (names (lambda ((r (res/Result str str)) (want (list str))) -> bool
+                    (must-ok r (lambda ((s str)) -> bool (equal (cert/cert-theorem-names s) want))))))
+      (and (must-ok (ce/cert-for-program p)
+             (lambda ((s str)) -> bool
+               (and (null (cert/cert-source-violations s))
+                    (has-all s (list (cat "    0 < 32 " an " 64 " le " 128 " an " 128 % 64 = 0 " an)
+                                     (cat "128 " le " 128 " an " 128 " le " 4096 " an " 128 = 2 ^ 7 " an)
+                                     (cat "0 " le " env 0 " an " env 0 < 4 ")
+                                     "(IExpr.add (IExpr.mulc (-1) (IExpr.var 0)) (IExpr.const 7))"
+                                     "(IExpr.clampS 0 7 (IExpr.add (IExpr.var 0) (IExpr.const (-1))))"
+                                     (cat ").toInt + 1 " le " 8 " an) (cat ").toInt + 1) * 4 " le " 134217728 " an)
+                                     "(IExpr.mask 3 (IExpr.var 0))"
+                                     "have hm0 := mask_range 3 (by omega) (wordEval env (IExpr.var 0))"
+                                     "have hc0 := clamp_range 0 7 (wordEval env (IExpr.add (IExpr.var 0) (IExpr.const (-1)))).toInt"
+                                     " + 36 * (4 + 1 + ((frames + 2) / 3 + 1)) + ((frames + 2) / 3 + 1) * staticBound k_edge_step_1_prog + "
+                                     (cat "(hf : frames " le " 64) :") (cat " " le " 65536 := by\n")
+                                     "staticBound k_edge_step_0_prog = 51 := by" "staticBound k_edge_step_1_prog = 1 := by"
+                                     "def k_edge_step_1_prog : Prog :=\n  Prog.prim\n" "  rw [hs0, hs1]\n")))))
+           (funcall names (ce/cert-for-program p) (list "k_edge_layout_ok" "k_edge_access_in_bounds" "k_edge_work_bound"))
+           (funcall names (ce/cert-for-program-profile p)
+                    (list "k_edge_fused_layout_ok" "k_edge_fused_access_in_bounds" "k_edge_fused_work_bound"))
+           (funcall names (ce/cert-for-program-profile (edge-program nil))
+                    (list "k_edge_unfused_layout_ok" "k_edge_unfused_access_in_bounds" "k_edge_unfused_work_bound")))))
+  ;; Distinguish branch from sequence and bounded early exit from a counted loop, with byte-exact cost ASTs.
+  (def t-emit-control () -> bool
+    (let* ((ty (ir/TF32)) (one (ir/SSet "y" (ir/XFBin (ir/FAdd) ty (ir/XVar "y") (ir/XF32 0))))
+           (steps (list (ir/make-step "n" (ir/SKFrame) 1 0
+                          (list (ir/SLet "y" ty (ir/XIn 0))
+                                (ir/SIf (ir/XFCmp (ir/FLt) ty (ir/XIn 0) (ir/XF32 0))
+                                  (list one) (list one one))
+                                (ir/SLoopExit "j" 3 (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "j")) (ir/XInt (ir/TI32) 2))
+                                  (list one))))))
+           (p (small-program "control" steps (list (list (sc/WireIn 0)))))
+           (z (small-program "zero" nil nil)))
+      (and (null (sc/program-violations p)) (null (sc/program-violations z))
+           (must-ok (ce/cert-for-program p)
+             (lambda ((s str)) -> bool
+               (has-all s (list "(Prog.branch Prog.prim (Prog.chain Prog.prim Prog.prim))"
+                                "(Prog.upTo 3 (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))"
+                                "control_access_in_bounds : True := trivial\n"
+                                "control_step_0_prog = 19 := by decide +kernel\n"
+                                "  rw [hs0]\n  omega\n"))))
+           (must-ok (ce/cert-for-program z)
+             (lambda ((s str)) -> bool
+               (and (equal (cert/cert-theorem-names s) (list "zero_layout_ok" "zero_access_in_bounds" "zero_work_bound"))
+                    (has-all s (list "zero_access_in_bounds : True := trivial\n" " := by\n  omega\n"))
+                    (not (any-has (list s) "trivial\n\nend AdspCertificates"))))))))
+  ;; Reject invalid programs through both entry points, rather than relying on a later Lean invocation.
+  (def t-emit-invalid () -> bool
+    (let ((p (sc/program-build (ir/make-kernel "invalid" 32 1 1 nil 4 8 4 nil 65536 nil nil)
+                               0 nil nil nil nil nil (list (sc/WireIn 0)) nil nil nil)))
+      (and (not (null (sc/program-violations p)))
+           (match (ce/cert-for-program p) ((res/Err s) (any-has (list s) "rates")) (_ nil))
+           (match (ce/cert-for-program-profile p) ((res/Err s) (any-has (list s) "rates")) (_ nil)))))
+)

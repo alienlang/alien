@@ -1,0 +1,91 @@
+;;; tests/audio_rt/cert_test_mods/cert_fixtures.aln -- shared fixtures for cert_test.aln.
+
+(module cert_test_mods.cert_fixtures
+  (import audio_rt.cert :as cert)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (export utf8-2 utf8-3 clean-model clean-section violations-n rejects clean-after rejects-before rejects-after rejects-inside inside s-replace rep-str-sb sections-clean-p spec-model helper-file edge-program small-program)
+
+  ;; Construct a 2-byte UTF-8 string from numeric byte values (keeps source strictly ASCII).
+  (def utf8-2 ((b0 i64) (b1 i64)) -> str (cat (bytes-byte b0) (bytes-byte b1)))
+  ;; Construct a 3-byte UTF-8 string from numeric byte values (keeps source strictly ASCII).
+  (def utf8-3 ((b0 i64) (b1 i64) (b2 i64)) -> str (cat (bytes-byte b0) (bytes-byte b1) (bytes-byte b2)))
+  ;; A small certificate source that follows every rule.
+  (def clean-model () -> str
+    (cat "/- model -/\n\nnamespace AdspCertificates\n\n"
+         "theorem one_eq : 1 = 1 := rfl\n\n"
+         "/-- An admitted event, documented. -/\n"
+         "theorem two_le (n : Nat) : n " (utf8-3 226 137 164) " n + 2 := by omega\n\n"
+         "end AdspCertificates\n"))
+  ;; A kernel section that follows every rule.
+  (def clean-section () -> str
+    (cat "namespace AdspCertificates\n\ntheorem k_layout_ok : 2 " (utf8-3 226 137 164)
+         " 3 := by decide\n\nend AdspCertificates\n"))
+  ;; True when the violations of text are exactly n in number.
+  (def violations-n ((text str) (n i64)) -> bool (fx= (len (cert/cert-source-violations text)) n))
+  ;; True when text breaks at least one source rule.
+  (def rejects ((text str)) -> bool (not (null (cert/cert-source-violations text))))
+  ;; Require zero violations for every comment fragment placed after the model.
+  (def clean-after ((m str) (xs (list str))) -> bool
+    (or (null xs) (and (violations-n (cat m (car xs)) 0) (clean-after m (cdr xs)))))
+  ;; Reject every text built by placing a fragment before the model.
+  (def rejects-before ((m str) (xs (list str))) -> bool
+    (or (null xs) (and (rejects (cat (car xs) m)) (rejects-before m (cdr xs)))))
+  ;; Reject every text built by placing a fragment after the model.
+  (def rejects-after ((m str) (xs (list str))) -> bool
+    (or (null xs) (and (rejects (cat m (car xs))) (rejects-after m (cdr xs)))))
+  ;; Reject every text built by inserting a fragment inside the model namespace.
+  (def rejects-inside ((m str) (xs (list str))) -> bool
+    (or (null xs) (and (rejects (inside m (car xs))) (rejects-inside m (cdr xs)))))
+  ;; Insert lines just before the closing namespace line of a model.
+  (def inside ((m str) (lines str)) -> str (s-replace m "end AdspCertificates\n" (cat lines "end AdspCertificates\n")))
+  ;; Replace the first occurrence of old in text with new, or return text unchanged.
+  (def s-replace ((text str) (old str) (new str)) -> str
+    (let ((i (string-find text old 0)))
+      (if (fx< i 0) text (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+  ;; Repeat string `s` `n` times into `sb`.
+  (def rep-str-sb ((sb !strbuf) (s str) (n i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-str-sb (strbuf-push-str! sb s) s (fx- n 1))))
+  ;; True when every section in `secs` has zero source-rule violations.
+  (def sections-clean-p ((secs (list str))) -> bool
+    (or (null secs) (and (null (cert/cert-source-violations (car secs))) (sections-clean-p (cdr secs)))))
+  ;; A model with a definition and theorems whose statements span lines.
+  (def spec-model () -> str
+    (let ((arrow (utf8-3 226 134 146))
+          (le (utf8-3 226 137 164)))
+      (cat "namespace AdspCertificates\n\n/-- A doc. -/\ndef Covers : Nat " arrow
+           " Prop\n  | 0 => True\n  | _ => False\n\n"
+           "theorem a (n : Nat) :\n    n " le " n + 1 := by\n  omega\n\n"
+           "theorem b : True := trivial\n\nend AdspCertificates\n")))
+  ;; The three required helper proofs, each with its axiom report.
+  (def- helper-thms () -> str
+    (cat "theorem voice_alloc_unique : 1 = 1 := by\n  rfl\n\ntheorem voice_alloc_bounded (n : Nat) :\n    n = n := by\n  rfl\n\n"
+         "theorem voice_alloc_steals_oldest : 2 = 2 := by\n  rfl\n"))
+  ;; A helper proof file that follows every rule, around the extracted text `ext`.
+  (def helper-file ((ext str)) -> str
+    (cat "-- header\n\n" (cert/cert-helpers-begin-marker) ext (cert/cert-helpers-end-marker)
+         "\nnamespace AdspHelpers\n\nopen AlienPrelude\nsection ExtractedProofs\nvariable [AValModel]\n\n" (helper-thms)
+         "\nend ExtractedProofs\n\nend AdspHelpers\n\n#print axioms AdspHelpers.voice_alloc_unique\n"
+         "#print axioms AdspHelpers.voice_alloc_bounded\n#print axioms AdspHelpers.voice_alloc_steals_oldest\n"))
+  ;; A program with one 64-byte aligned region, a counted loop with a negative factor and constant, a mask, and a clamp,
+  ;; and a control step of period 3.
+  (def edge-program ((fused bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (i (ir/IVar "i"))
+           (ld (lambda ((ix ir/IExpr)) -> ir/Expr (ir/XLoad f32 "st" ix)))
+           (add (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) f32 a b)))
+           (sum (funcall add (funcall ld (ir/IAdd (ir/IMulc -1 i) (ir/IConst 7)))
+                         (funcall add (funcall ld (ir/IMask 3 i)) (funcall ld (ir/IClamp 0 7 (ir/IAdd i (ir/IConst -1)))))))
+           (frame (ir/make-step "n" (ir/SKFrame) 1 1
+                    (list (ir/SLet "s" f32 (ir/XIn 0))
+                          (ir/SFor "i" 4 (list (ir/SSet "s" (funcall add (ir/XVar "s") sum))))
+                          (ir/SOut 0 (ir/XVar "s")))))
+           (ctl (ir/make-step "c" (ir/SKControl 3) 0 0 (list (ir/SStore i32 "cn" (ir/IConst 0) (ir/XInt i32 1)))))
+           (k (ir/make-kernel "k_edge" 64 1 1 (list 48000) 4 4 2 fused 65536
+                (list (ir/make-region "st" (ir/EF32) 8 64 (ir/KState) "n") (ir/make-region "cn" (ir/EI32) 1 16 (ir/KState) "c"))
+                (list frame ctl))))
+      (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 0 0)) nil nil nil)))
+  ;; Build a validated, memory-free frame program, including the zero-step boundary.
+  (def small-program ((nm str) (steps (list ir/Step)) (wires (list (list sc/Wire)))) -> sc/Program
+    (sc/program-build (ir/make-kernel nm 32 1 1 (list 48000) 4 8 4 nil 65536 nil steps)
+                      0 nil nil nil nil wires (list (sc/WireIn 0)) nil nil nil))
+)

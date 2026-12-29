@@ -1,0 +1,131 @@
+;;; tests/audio_rt/cert_test_mods/cert_spec.aln -- paths, specs and UTF-8 edges for cert_test.aln.
+
+(module cert_test_mods.cert_spec
+  (import audio_rt.cert :as cert)
+  (import compiler.check_helpers :only (bool-cases bytes-of check-cases))
+  (import cert_test_mods.cert_fixtures :only (clean-model inside rep-str-sb s-replace sections-clean-p spec-model utf8-2 utf8-3 violations-n))
+  (export t-paths t-spec t-spec-bindings t-linear-code-scan t-utf8-bytes t-char-literals)
+
+  ;; Group 5: the fixed paths, the six checked-in Wave 1 & Wave 2 kernel sections, and the required theorems.
+  (def t-paths () -> bool
+    (let* ((secs (cert/cert-kernel-sections)) (rall (cert/cert-render (clean-model) secs)))
+      (and (equal (cert/cert-model-path) "bench/verify/audio_rt/AdspModel.lean.in")
+           (equal (cert/cert-file-path) "bench/verify/audio_rt/AdspCertificates.lean")
+           (equal (cert/cert-contract-path) "bench/verify/audio_rt/AdspContract.txt")
+           (fx= (len secs) 6)
+           (sections-clean-p secs)
+           (null (cert/cert-missing-kernel-required rall))
+           (equal (cert/cert-namespace) "AdspCertificates")
+           (equal (cert/cert-helpers-file-path) "bench/verify/audio_rt/AdspHelpers.lean")
+           (equal (cert/cert-helpers-contract-path) "bench/verify/audio_rt/AdspHelpersContract.txt")
+           (equal (cert/cert-banner)
+                  (cat "-- GENERATED FILE, do not edit. audio_rt.cert (lib/audio_rt/cert.aln) renders it from\n"
+                       "-- bench/verify/audio_rt/AdspModel.lean.in and the checked-in kernels; regenerate it with\n"
+                       "-- bench/verify/audio_rt/gen_certs.aln --write.\n"))
+           (equal (cert/cert-missing-kernel-required "") (cert/cert-required-kernel-theorems))
+           (equal (cert/cert-missing-kernel-required
+                    "-- theorem adsp_w1_gain_mix_layout_ok : True := trivial\n")
+                  (cert/cert-required-kernel-theorems))
+           (equal (cert/cert-missing-kernel-required
+                    "theorem adsp_w1_gain_mix_layout_ok : True := trivial\n")
+                  (cdr (cert/cert-required-kernel-theorems)))
+           (not (null (member "split_invariant" (cert/cert-required-theorems))))
+           (not (null (member "runSeg_eq_runCall" (cert/cert-required-theorems))))
+           (equal (len (cert/cert-missing-required (clean-model))) (len (cert/cert-required-theorems)))
+           (equal (cert/cert-missing-required (cat "theorem exact_eval_eq_word_eval : True := trivial\n" (clean-model)))
+                  (cdr (cert/cert-required-theorems))))))
+  ;; Group 6: the statement contract holds every definition and theorem statement, and only those.
+  (def t-spec () -> bool
+    (let* ((arrow (utf8-3 226 134 146))
+           (le (utf8-3 226 137 164))
+           (m (spec-model))
+           (sp (cert/cert-spec m))
+           (rec (cat m "structure Rg where\n  a : Nat\n  b : Nat\n\n"
+                     "theorem upd (r : Rg) : { r with a := r.a + 1 }.b = r.b := rfl\n"))
+           (rsp (cert/cert-spec rec)))
+      (and (equal sp (cat "def Covers : Nat " arrow " Prop | 0 => True | _ => False\n"
+                          "theorem a (n : Nat) : n " le " n + 1\ntheorem b : True\n"))
+           (equal (cert/cert-spec (cat m "\n")) sp)
+           (equal (cert/cert-spec (cat m "-- a closing remark\n")) sp)
+           (equal (cert/cert-spec (s-replace m "  omega\n" "  simp\n")) sp)
+           (not (equal (cert/cert-spec (s-replace m (cat "n " le " n + 1") (cat "n " le " n + 2"))) sp))
+           (not (equal (cert/cert-spec (s-replace m "| _ => False" "| _ => True")) sp))
+           (not (equal (cert/cert-spec (s-replace m "theorem b : True := trivial\n\n" "")) sp))
+           (equal rsp (cat sp "structure Rg where a : Nat b : Nat\n"
+                           "theorem upd (r : Rg) : { r with a := r.a + 1 }.b = r.b\n"))
+           (not (equal (cert/cert-spec (s-replace rec "{ r with a := r.a + 1 }.b = r.b" "{ r with a := r.a }.b = r.b"))
+                       rsp))
+           (equal (cert/cert-theorem-names (s-replace m "theorem b : True := trivial" "/- theorem b : True := trivial -/"))
+                  (list "a"))
+           (not (equal (cert/cert-spec (inside m "/-/- -/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n")) sp))
+           (not (equal (cert/cert-spec (inside m "/-/-/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n")) sp)))))
+  ;; Freeze statements with depth-zero let/have assignments and character brackets, independently of proofs.
+  (def t-spec-bindings () -> bool
+    (check-cases equal cert/cert-spec
+      ("theorem t : let x := 0; x = 0 := rfl\n" "theorem t : let x := 0; x = 0\n")
+      ("theorem t : let x := 0; let y := 1; x < y := by decide\n"
+       "theorem t : let x := 0; let y := 1; x < y\n")
+      ("theorem t : have h := True; h := trivial\n" "theorem t : have h := True; h\n")
+      ("theorem t (h : ')' = ')') : 1 = 1 := rfl\n" "theorem t (h : ')' = ')') : 1 = 1\n")
+      ("theorem t (h : '(' = '(') : True := trivial\n" "theorem t (h : '(' = '(') : True\n")
+      ("theorem t (h : ']' = ']') : True := trivial\n" "theorem t (h : ']' = ']') : True\n")
+      ("theorem t (h : '}' = '}') : True := trivial\n" "theorem t (h : '}' = '}') : True\n")))
+  ;; Verify `cert-spec` comment stripping stays O(N) on long lines containing many block comments.
+  (def t-linear-code-scan () -> bool
+    (let* ((many (cat "theorem ok : True := " (rep-str-sb (strbuf-new 60000) "/- -/ " 10000) "trivial\n"))
+           (sp (cert/cert-spec many)))
+      (equal sp "theorem ok : True\n")))
+  ;; Group 8: exact UTF-8 byte checks for U+00AB/U+00BB forbidden chars and U+27E8/U+27E9/U+2983/U+2984 bracket depth.
+  (def t-utf8-bytes () -> bool
+    (let* ((m (clean-model))
+           (gl (utf8-2 194 171))
+           (gr (utf8-2 194 187))
+           (la (utf8-3 226 159 168))
+           (ra (utf8-3 226 159 169))
+           (lb (utf8-3 226 166 131))
+           (rb (utf8-3 226 166 132))
+           (trunc (utf8-2 226 159))
+           ;; Single-char forbidden violations in code, none in comments.
+           (ok-gl-code (equal (cert/cert-source-violations (inside m (cat "theorem g : True := " gl "\n")))
+                              (list (cat "forbidden character '" gl "'"))))
+           (ok-gl-cmt (and (violations-n (inside m (cat "-- " gl "\n")) 0)
+                           (violations-n (inside m (cat "/- " gl " -/\n")) 0)))
+           (ok-gr-code (equal (cert/cert-source-violations (inside m (cat "theorem g : True := " gr "\n")))
+                              (list (cat "forbidden character '" gr "'"))))
+           (ok-gr-cmt (and (violations-n (inside m (cat "-- " gr "\n")) 0)
+                           (violations-n (inside m (cat "/- " gr " -/\n")) 0)))
+           ;; Statements whose spec changes on any single-byte mutation of opener or closer.
+           (sa (cat "theorem t_angle (h : " la "x := 1" ra ") : True := trivial\n"))
+           (ok-angle (equal (cert/cert-spec sa) (cat "theorem t_angle (h : " la "x := 1" ra ") : True\n")))
+           (sb (cat "theorem t_brace (h : " lb "y := 2" rb ") : True := trivial\n"))
+           (ok-brace (equal (cert/cert-spec sb) (cat "theorem t_brace (h : " lb "y := 2" rb ") : True\n")))
+           ;; Unmatched closing brackets must not underflow bracket depth.
+           (ua (cat "theorem t_unm_a " ra " " la "x := 1" ra " : True := trivial\n"))
+           (ok-unm-a (equal (cert/cert-spec ua)
+                            (cat "theorem t_unm_a " ra " " la "x := 1" ra " : True\n")))
+           (ub (cat "theorem t_unm_b " rb " " lb "y := 2" rb " : True := trivial\n"))
+           (ok-unm-b (equal (cert/cert-spec ub)
+                            (cat "theorem t_unm_b " rb " " lb "y := 2" rb " : True\n")))
+           ;; Truncated 2-byte UTF-8 prefix (0xE2 0x9F) at the very end of input (no trailing newline or body).
+           (tr (cat "theorem t_trunc " trunc))
+           (ok-trunc (and (equal (cert/cert-spec tr) "")
+                          (equal (cert/cert-spec (cat tr "\nend AdspCertificates\n"))
+                                 (cat "theorem t_trunc " trunc "\n")))))
+      (and ok-gl-code ok-gl-cmt ok-gr-code ok-gr-cmt ok-angle ok-brace ok-unm-a ok-unm-b ok-trunc)))
+  ;; Group 9: a quoted character is skipped only when it is one valid code point or escape. After a valid one, `a'sorry`
+  ;; is an ordinary name. After an invalid one, `'a'` is the character and `sorry` is code. Bounds follow RFC 3629.
+  (def t-char-literals () -> bool
+    (let* ((m (clean-model))
+           (count (lambda ((lit str) (rest str)) -> i64
+                    (len (cert/cert-source-violations
+                           (inside m (cat "theorem p : True := by\n  exact f '" lit "'" rest "\n"))))))
+           (skips (lambda ((xs (list i64))) -> bool (fx= (funcall count (bytes-of xs) "a'sorry") 0)))
+           (stops (lambda ((xs (list i64))) -> bool (fx= (funcall count (bytes-of xs) "a'sorry") 1)))
+           (escape (lambda ((lit str) (n i64)) -> bool (fx= (funcall count lit "sorry") n))))
+      (and (bool-cases skips ((list 194 128)) ((list 223 191)) ((list 224 160 128)) ((list 237 159 191)) ((list 238 128 128))
+                       ((list 240 144 128 128)) ((list 244 143 191 191)))
+           (bool-cases stops ((list 193 191)) ((list 224 159 191)) ((list 237 160 128)) ((list 240 143 191 191))
+                       ((list 244 144 128 128)) ((list 245 128 128 128)) ((list 224 160)) ((list 194 192)) ((list 226 137 192)))
+           ;; A valid escape ends at its quote and exposes `sorry`; an invalid one runs on into a single name.
+           (bool-cases escape ("\\x41" 1) ("\\u00e9" 1) ("\\n" 1) ("\\\\" 1) ("\\x4g" 0) ("\\u00e" 0) ("\\q" 0)))))
+)
