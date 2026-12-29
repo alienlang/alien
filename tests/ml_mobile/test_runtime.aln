@@ -34,6 +34,8 @@
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "xxh-probe" (list "tests/ml_mobile/harness/rt_xxh64_probe.aln"))
+        (cons "adv" (list "tests/ml_mobile/runtime/rt_adv_boundaries.aln"))
+        (cons "adv-io" (list "tests/ml_mobile/harness/rt_io.aln"))
         (cons "pool-probe" (list "tests/ml_mobile/runtime/rt_pool_host_probe.aln"))
         (cons "pool-waits" (list "tests/ml_mobile/runtime/rt_pool_waits.aln"))
         (cons "pool-cb" (list "tests/ml_mobile/runtime/rt_pool_callbacks.aln"))
@@ -121,6 +123,17 @@
 (def- checks-of ((tag str) (names (list str))) -> (list Check)
   (if (null names) nil (cons (list (cat tag (car names))) (checks-of tag (cdr names)))))
 
+;; The adv checks in report order. The leg's skip path walks this same list, which keeps its one result
+;; line per check from drifting away from the list the parent counts against.
+(def- adv-check-names () -> (list str)
+  (list "adv sampler ties:" "adv sampler filter cutoffs:" "adv sampler args:" "adv xxh64 guards:"
+        "adv run vis-ws:" "adv run reset:" "adv guard pages:"))
+
+;; One adv check per name, passing or skipped for a missing compiler or host target.
+(def- adv-checks-of ((names (list str))) -> (list Check)
+  (if (null names) nil
+    (cons (list (cat "[PASS] " (car names)) (cat "[SKIP] " (car names))) (adv-checks-of (cdr names)))))
+
 ;; Every check of a worker by name. A [SKIP] start is listed only where a host may lack what the check needs, and
 ;; host-lacks-p then decides whether this host does.
 (def- leg-checks ((id str) (dir str)) -> (list Check) (!io !fs-ro !exec)
@@ -142,6 +155,7 @@
      (list (list "[PASS] XXH64 golden vectors:")
            (list "[PASS] XXH64 leaf ASan-UBSan:" "[SKIP] XXH64 leaf sanitizer:")
            (list "[PASS] XXH64 leaf aarch64:" "[SKIP] XXH64 leaf AArch64:")))
+    ((equal id "adv") (adv-checks-of (adv-check-names)))
     ((equal id "pool")
      (checks-of "[PASS] "
        (list "pool sysfs: real open/read/close accepts a value and rejects overflow and a missing file"
@@ -256,6 +270,7 @@
       ((or (skips "XXH64 leaf AArch64:") (skips "AArch64 0xb4 tagged heap:")) (no-cross (sh/which "clang")))
       ((skips "runtime AArch64 E2E parity:") (no-cross (sh/sys-which "clang")))
       ((skips "ffi guard kill:") (not (null (tc/audit-gap))))
+      ((s/starts-with line "[SKIP] adv ") (or (equal (runtime-cc) "") (equal tgt "")))
       ((skips "sealed fd:") (memfd-missing-p (runtime-cc) tgt dir))
       ((skips "Linux cgroup v2 constrained scope:") (null (cgroup-scope)))
       (t nil))))
@@ -375,6 +390,74 @@
                      (cat inputs "/norm_ovf.ampk") (cat inputs "/gelu_ovf.ampk")
                      (cat inputs "/bad_tail_wkey.ampk") (cat inputs "/sampler_vectors.txt")))
 
+;; The sampler object among the e10 leaves the text build produced, or "".
+(def- adv-find-sample ((xs (list str))) -> str
+  (cond ((null xs) "")
+        ((s/contains (car xs) "sample_e10_native") (car xs))
+        (t (adv-find-sample (cdr xs)))))
+
+;; One [SKIP] per adv check, walked from the same names the parent counts. A missing compiler and an
+;; unsupported host target therefore report exactly as many results as a clean run does.
+(def- print-adv-skips ((names (list str))) -> i64 !io
+  (if (null names) 0
+    (progn (print (cat "[SKIP] " (car names) " no host compiler or unsupported host target"))
+           (print-adv-skips (cdr names)))))
+
+;; The last guard pass and family the adv probe announced on stderr, or "". The probe prints a tag
+;; before each family, so a guard-page SIGSEGV still leaves the exact family behind in captured output.
+(def- adv-last-tag ((lines (list str)) (mode str) (fam str)) -> str
+  (cond
+    ((null lines) (if (equal fam "") "" (cat mode ", " fam)))
+    ((s/starts-with (car lines) "adv-mode ") (adv-last-tag (cdr lines) (sub (car lines) 9 (len (car lines))) fam))
+    ((s/starts-with (car lines) "adv-start ") (adv-last-tag (cdr lines) mode (sub (car lines) 10 (len (car lines)))))
+    (t (adv-last-tag (cdr lines) mode fam))))
+
+;; Captured adv stderr lines that aren't progress tags.
+(def- adv-keep-lines ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((or (s/starts-with (car xs) "adv-mode ") (s/starts-with (car xs) "adv-start ")) (adv-keep-lines (cdr xs)))
+        (t (cons (car xs) (adv-keep-lines (cdr xs))))))
+
+;; Captured adv stderr without its progress tags. They matter only when a run dies, and the failure
+;; line already names the last one, so a clean run shouldn't replay two passes of progress noise.
+(def- adv-diagnostics ((lines (list str))) -> str (string-join (adv-keep-lines lines) "\n"))
+
+;; Build and run the adversarial boundary probe against the three shipping leaves. The probe backs its
+;; exact-size buffers with PROT_NONE pages from rt_io.aln in trailing and leading passes, since a
+;; sanitizer link would add no instrumentation to objects the Alien compiler already produced.
+(def- run-adv-probe ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cl (runtime-cc)) (tgt (tc/host-alien-target)))
+    (if (or (equal cl "") (equal tgt ""))
+      (print-adv-skips (adv-check-names))
+      (let* ((po (cat dir (cat "/rt-adv-probe-" tgt ".o")))
+             (gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
+             (bp (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "adv-io"))
+                                    "-O2" "--strict-types" "--verify-ir"
+                                    "--caps" "ffi,io,fs" "--target" tgt
+                                    "--file" (input-of "adv") "--out-obj" po) ""))
+             (er (tc/build-e10-leaves-pfx tgt "text" dir "adv-"))
+             (sample (adv-find-sample (cdr er)))
+             (have (and (fx= (at bp 0) 0) (fx= (at (car er) 0) 0) (not (equal sample ""))))
+             (bin (cat dir "/rt-adv-boundaries"))
+             (bl (if (not have)
+                   (vec 1 (cat (cat (at bp 1) (at bp 2))
+                               (cat (at (car er) 1) (at (car er) 2)))
+                        "")
+                   (sh/exec-cmd (append (list cl "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
+                                              "-O2" "-ffunction-sections" "-fdata-sections" gc
+                                              po sample (tc/wt-obj "run" tgt dir) (tc/wt-obj "xxh64" tgt dir)
+                                              "-o" bin)
+                                         (tc/host-link-libs) (list "-lm")) "")))
+             (r (if (fx= (at bl 0) 0) (sh/exec-cmd (list bin) "") bl))
+             (err-lines (s/split-lines (at r 2))) (diag (s/trim-right (adv-diagnostics err-lines)))
+             (tag (adv-last-tag err-lines "" "")))
+        (if (not (equal (at r 1) "")) (write-stdout (at r 1)) nil)
+        (if (not (equal diag "")) (print-err diag) nil)
+        (if (fx= (at r 0) 0)
+          0
+          (progn (print-err (cat "[FAIL] adv probe run: exit " (str (at r 0))
+                                 (if (and (not (equal tag "")) (fx>= (at r 0) 128)) (cat " in " tag) ""))) 1))))))
+
 ;; First-wave workers produce objects and fixtures. Second-wave workers consume those read-only, or need none and fill
 ;; the slots beside the long guard leg.
 (def- run-leg ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -400,6 +483,7 @@
          (if (car r) 0 1)))
       ((equal id "guard-acr") (build-guard-acr tgt (input-of "rt-guard") out))
       ((equal id "xxh64") (xh/runtime out (input-of "mem") (input-of "io") (input-of "xxh-probe")))
+      ((equal id "adv") (run-adv-probe out))
       ((equal id "tagged-a64") (tagged/run (input-of "tagged-a64") (sh/dirname (input-of "metal-bridge")) (input-of "mem") (input-of "io") out))
       ((equal id "ffi") (check-ffi cl dir out (or (s/parse-uint (car args)) 0)))
       ((equal id "math-text") (run-math-text (input-of "math-text") cl tgt open-dir out))
@@ -494,7 +578,7 @@
         (if (fx> (tc/fails-of prep-tally) 0)
           (report-runtime (tc/fails-of prep-tally) 0 nv)
           (let* ((siblings (append (if has-acr (list "guard") nil) (if has-al (list "a64") nil)
-                                   (list "xxh64" "tagged-a64" "ffi" "math-text" "open-adv" "scalar-meta" "ops-text") (if has-seal (list "sealed" "pool" "open-apple") nil)))
+                                   (list "xxh64" "adv" "tagged-a64" "ffi" "math-text" "open-adv" "scalar-meta" "ops-text") (if has-seal (list "sealed" "pool" "open-apple") nil)))
                  (checks (run-jobs jobs (append siblings links) dir (list (str nv))))
                  (link-tally (replay-all checks links dir))
                  (abin (job-bin dir "clang_o2")) (aubin (job-bin dir "clang_ubsan"))
@@ -591,13 +675,14 @@
              (ftag (replay checks "tagged-a64" dir))
              (fcg (if has-al (replay tail "cgroup" dir) 0))
              (fxh (replay checks "xxh64" dir))
+             (fav (replay checks "adv" dir))
              (base-fails
                (fx+ (fx+ (fx+ (tc/fails-of f-sealed) (fx+ f-pool f-ios)) (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev)))))
                     (count-failed-runs
                       (list r-st r-st-ub r-adm r-adm-ub r-hot r-pa r-pa-ub r-ea r-eb r-ek) 0)))
-             (tot-f (fx+ (fx+ base-fails (fx+ f-tail (tc/fails-of (fx+ f-math-text (fx+ f-open-adv (fx+ f-scalar-meta (fx+ fxh ftag)))))))
+             (tot-f (fx+ (fx+ base-fails (fx+ f-tail (tc/fails-of (fx+ f-math-text (fx+ f-open-adv (fx+ f-scalar-meta (fx+ (fx+ fxh ftag) fav)))))))
                          (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
-             (tot-s (fx+ (fx+ (tc/skips-of (fx+ fw2 (fx+ f-math-text (fx+ f-open-adv (fx+ f-scalar-meta (fx+ fxh ftag)))))) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
+             (tot-s (fx+ (fx+ (tc/skips-of (fx+ fw2 (fx+ f-math-text (fx+ f-open-adv (fx+ f-scalar-meta (fx+ (fx+ fxh ftag) fav)))))) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
                          (fx+ (fx+ (tc/skips-of f-hot-skip) (tc/skips-of f-sealed))
                               (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg)))))))
         (report-runtime tot-f tot-s nv)))))))))
