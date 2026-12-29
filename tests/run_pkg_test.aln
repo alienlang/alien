@@ -188,7 +188,8 @@
 ;;;   deflate_a/b, zstd_a/b, dw_hot_a/b, dw_core_a/b, dw_lake_a/b, dw_gpu_a/b
 ;;;            Halves of the longest suites (see split-suites). The suite name runs both; parallel runs dispatch them apart.
 ;;;   dw       Umbrella alias for the 7 AlienDW sub-suites below (dw_hot, dw_suite, dw_core, dw_gpu, dw_lake, dw_regress, dw_codec).
-;;;   dw_hot   18 dual-arch x86-64/AArch64 --fail-on-opt-fallback @opt-hot checks for lib/dw and lib/db/dw_htap_delta.
+;;;   dw_hot   dual-arch x86-64/AArch64 --fail-on-opt-fallback @opt-hot checks for lib/dw and lib/db/{store,dw_htap_delta}: ten modules
+;;;            by tools/ci/check_opt_hot.aln in dw_hot_a, eight more in dw_hot_b.
 ;;;   dw_suite AlienDW M1a-W12 suite (tests/dw/run_dw_tests.aln) across all native modes.
 ;;;   dw_core  dw_par_q3, round-54/round-56 and dw_w2q_optnotes pure regressions + AArch64, and pure GPU DLPack slab + ACR + AArch64 contract.
 ;;;   dw_regress Wave 5B R62 HLL/CBO/dict, round-87 multimodal, and round-60/64/67/69/71 M2a/M1c regressions (+ AArch64).
@@ -917,6 +918,17 @@
       (if (or (not (fx= (at r 0) 0)) (not (vecp names)) (fx= (len names) 0))
         (error (cat "module opt inventory failed for " file ": " (at r 1) (at r 2)))
         (append (module-opt-selectors names 0 nil) (module-opt-flags repo-dir alien (cdr files)))))))
+
+;; Runs tools/ci/check_opt_hot.aln with the compiler `alien`: its self-test, and the gate over ten AlienDW and AlienDB modules on
+;; both targets. The gate also reads the report of each compile, and a line of its own must name this compiler. Two compiles at a time
+;; with one thread each, because other suites run beside it.
+(def- run-opt-hot-gate (repo-dir alien tally) (!io !exec)
+  (let ((gate (lambda ((args (list str))) -> (list str)
+                (append (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tools/ci/check_opt_hot.aln" "--alien" alien) args))))
+    (->> tally
+      (run-line-check repo-dir "check_opt_hot --self-test" (gate (list "--self-test")) nil "[PASS] check_opt_hot self-test: 0 of 25 gate runs were wrong")
+      (run-line-check repo-dir "@opt-hot gate: 10 modules on x86-64 and AArch64" (gate (list "--jobs" "2")) nil
+        (cat "[PASS] @opt-hot gate: 20 of 20 checks passed with " alien)))))
 
 ;; True when target_status in an --opt-notes --json report out lists exact qualified function name as active.
 (def- opt-hot-fn-active? ((out str) (name str)) -> bool
@@ -8407,16 +8419,7 @@
     ;; Sections dw_hot/dw_suite/dw_core/dw_regress/dw_lake/dw_gpu/dw_codec (all selectable together via umbrella alias "dw"):
     ;; split into 7 sub-suites, the four longest cut once more (see split-suites), so parallel CI shards stay well below
     ;; the 1500s per-suite timeout.
-    (sec (list "dw" "dw_hot" "dw_hot_a") '((ra run-opt-fallback-dual "dw.htap_delta (15 @opt-hot)" "lib/dw/htap_delta.aln")
-      (ra run-opt-fallback-dual "dw.aql_exec_ext (27 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_ext.aln")
-      (ra run-opt-fallback-dual "dw.column (12 @opt-hot)" "lib/dw/column.aln")
-      (ra run-opt-fallback-dual "dw.aql_exec_agg (26 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_agg.aln")
-      (ra run-opt-fallback-dual "db.store (10 @opt-hot)" "lib/db/store.aln")
-      (ra run-opt-fallback-dual "db.dw_htap_delta (10 @opt-hot)" "lib/db/dw_htap_delta.aln")
-      (ra run-opt-fallback-dual "dw.aql_exec_util (16 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_util.aln")
-      (ra run-opt-fallback-dual "dw.format_core (8 @opt-hot)" "lib/dw/format_core.aln")
-      (ra run-opt-fallback-dual "dw.exec_agg (21 @opt-hot)" "lib/dw/exec_agg.aln")
-      (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")))
+    (sec (list "dw" "dw_hot" "dw_hot_a") '((ra run-opt-hot-gate)))
     (sec (list "dw" "dw_hot" "dw_hot_b") '((ra run-opt-fallback-dual "dw.exec_window (19 @opt-hot)" "lib/dw/exec_window.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_semi (19 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_semi.aln")
       (ra run-opt-fallback-dual "dw.aql_exec_fast (21 @opt-hot)" "lib/dw/aql_exec_mods/aql_exec_fast.aln")

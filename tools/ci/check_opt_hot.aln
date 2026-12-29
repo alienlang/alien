@@ -1,20 +1,21 @@
 #!/usr/bin/env alien-run
 ;;; tools/ci/check_opt_hot.aln -- Fail-closed @opt-hot gate for the AlienDW and AlienDB hot modules on two targets.
-;;; Compiles each module alone with `-O2 --check-only --opt-notes --fail-on-opt-fallback` for x86-64 and AArch64 Linux,
-;;; several at a time. Every check is reported by name. A check passes only if the compiler exits 0 in time and its
-;;; complete JSON report names this file and target and has no fallback in a hot function. The output of each failed
-;;; check comes last, cut to a readable size. --self-test runs the gate itself as CI does, with a stand-in for build/alien that misbehaves.
+;;; Compiles each module alone with `-O2 --strict-types --caps none --check-only --opt-notes --fail-on-opt-fallback` for x86-64
+;;; and AArch64 Linux, several at a time. `make test-dw` runs it as a part of the section dw_hot of tests/run_pkg_test.aln.
+;;; Every check is reported by name. A check passes only if the compiler exits 0 in time and its complete JSON report names this file
+;;; and target and has no fallback in a hot function. The output of each failed check comes last, cut to a readable size.
+;;; --self-test runs the gate itself with the options of test-dw, and with a stand-in for the compiler that misbehaves.
 ;;; Each compiler gets one thread, so `--jobs` bounds both the busy CPUs and the memory (each check peaks under 1.5 GiB).
 ;;; Modules stay separate programs: importing them all into one changes inlining and specialization, and so the verdict.
 ;;; Usage:
-;;;   build/alien-run --lib-dir lib tools/ci/check_opt_hot.aln [--self-test | --jobs N]
+;;;   build/alien-run --lib-dir lib tools/ci/check_opt_hot.aln [--alien PATH] [--self-test | --jobs N]   (PATH: build/alien by default)
 
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
 
-;; One compile to check: the module's path and the target.
-(struct Check (file str) (target str))
+;; One compile to check: the compiler, the module's path and the target.
+(struct Check (alien str) (file str) (target str))
 
 ;; One judged check: its name, why it failed ("" when it passed), and its output or a one-line summary.
 (struct Verdict (name str) (why str) (text str))
@@ -33,22 +34,22 @@
         "lib/dw/column.aln"))
 
 ;; Pair every module with both targets, AArch64 first because it takes longer.
-(def- all-checks ((files (list str)) (acc (list Check))) -> (list Check)
+(def- all-checks ((alien str) (files (list str)) (acc (list Check))) -> (list Check)
   (if (null files)
     (reverse acc)
-    (all-checks (cdr files)
-                (cons (make-check (car files) "x86-64-linux") (cons (make-check (car files) "aarch64-linux") acc)))))
+    (all-checks alien (cdr files)
+                (cons (make-check alien (car files) "x86-64-linux") (cons (make-check alien (car files) "aarch64-linux") acc)))))
 
 ;; Name a check by its target and file.
 (def- name-of ((c Check)) -> str (cat (check-target c) " " (check-file c)))
 
 ;; The compiler command of a check.
 (def- argv-of ((c Check)) -> (list str)
-  (list "build/alien" "--lib-dir" "lib" "--target" (check-target c) "--file" (check-file c) "-O2"
-        "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--json"))
+  (list (check-alien c) "--lib-dir" "lib" "--target" (check-target c) "--file" (check-file c) "-O2"
+        "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--json"))
 
-;; Seconds one compile may take: 2.8 times the slowest one measured (65 s). If all 20 hang, four at a time, the gate still
-;; ends and names them after 5 * 182 s, about 15 minutes. That must stay well inside the 25 minutes of the CI job.
+;; Seconds one compile may take: 2.8 times the slowest one measured (65 s). If all 20 hang, two at a time, the gate names them
+;; after 10 * 182 s: within the 40 minutes of a suite in `make test-dw`, not within the 25 of `make test-lib`, which ends red first.
 (def- limit-secs () -> i64 180)
 
 ;; Turn checks into sh/run-parallel jobs with one compiler thread and the time limit each.
@@ -139,25 +140,25 @@
       (print (cat "\n===== [FAIL] " (verdict-name v) ": " (verdict-why v) "\n" (verdict-text v)))
       (print-failures (cdr bad)))))
 
-;; Report all checks and return the exit status: 0 only if there was at least one check and none failed.
-(def- report ((vs (list Verdict))) -> i64 !io
+;; Report all checks made with the compiler `alien`. Return the exit status: 0 only if there was at least one check and none failed.
+(def- report ((alien str) (vs (list Verdict))) -> i64 !io
   (let* ((bad (print-verdicts vs nil)) (_shown (print-failures bad)) (ok (and (pairp vs) (null bad))))
-    (print (cat (if ok "[PASS]" "[FAIL]") " @opt-hot gate: " (str (fx- (len vs) (len bad))) " of " (str (len vs)) " checks passed"))
+    (print (cat (if ok "[PASS]" "[FAIL]") " @opt-hot gate: " (str (fx- (len vs) (len bad))) " of " (str (len vs)) " checks passed with " alien))
     (if ok 0 1)))
 
-;; Run the checks, at most `jobs` at a time, and return the exit status.
-(def- run-gate ((jobs i64)) -> i64 (!io !fs-ro !exec !actors !try)
-  (let ((cs (all-checks (hot-modules) nil)))
+;; Run the checks with the compiler `alien`, at most `jobs` at a time, and return the exit status.
+(def- run-gate ((alien str) (jobs i64)) -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((cs (all-checks alien (hot-modules) nil)))
     (print (cat (str (len cs)) " @opt-hot checks, " (str jobs) " at a time, at most " (str (limit-secs))
                 " s each. The results follow when all have ended."))
-    (report (judge-all cs (sh/run-parallel jobs (jobs-of cs nil)) nil))))
+    (report alien (judge-all cs (sh/run-parallel jobs (jobs-of cs nil)) nil))))
 
-;; Save the real reports of the clean fixture as TARGET.json for the stand-ins.
+;; Save the real reports of the clean fixture as TARGET.json for the stand-ins, with FILE-HERE in place of its path.
 (def- write-reports ((d str) (rs (list any))) -> bool !fs
   (if (null rs)
     t
-    (progn
-      (write-file (sh/path-join d (cat (car (s/split-ws (at (car rs) 0))) ".json")) (at (car rs) 2))
+    (let ((file (s/replace-all (s/replace-all (sh/path-join d "good.aln") "\\" "\\\\") "\"" "\\\"")))
+      (write-file (sh/path-join d (cat (car (s/split-ws (at (car rs) 0))) ".json")) (s/replace-all (at (car rs) 2) file "FILE-HERE"))
       (write-reports d (cdr rs)))))
 
 ;; One gate run of the self-test: the check that misbehaves ("" for none), the shell code that stands in for its compile,
@@ -185,7 +186,7 @@
 ;; real report of a clean module, renamed to file $F and target $T, and `flood` prints 3 MB.
 (def- plants () -> (list Plant)
   (let ((slow "slow/f [pwf] proof_killed") (other "the report is for another compile"))
-    (list (make-plant "" "" "" "[PASS] @opt-hot gate: 20 of 20 checks passed")
+    (list (make-plant "" "" "" "[PASS] @opt-hot gate: 20 of 20 checks passed with build/alien")
           (make-plant "aarch64-linux lib/dw/codec_parquet.aln" "real slow" "exit 2" slow)
           (make-plant "x86-64-linux lib/dw/column.aln" "flood >&2; echo the end >&2; real slow" "exit 2" slow)
           (make-plant "x86-64-linux lib/db/store.aln" "real broken" "exit 1" "Macro expansion error: planted")
@@ -211,7 +212,7 @@
   (if (null targets)
     acc
     (let* ((pre (cat "--lib-dir lib --target " (car targets) " --file lib/"))
-           (post ".aln -O2 --check-only --opt-notes --fail-on-opt-fallback --json 1 180\n"))
+           (post ".aln -O2 --strict-types --caps none --check-only --opt-notes --fail-on-opt-fallback --json 1 180\n"))
       (expected-log (cdr targets)
         (cat acc pre (string-join (list "db/dw_htap_delta" "db/store" "dw/aql_exec_mods/aql_exec_agg"
                                         "dw/aql_exec_mods/aql_exec_ext" "dw/aql_exec_mods/aql_exec_util" "dw/codec_parquet"
@@ -222,28 +223,52 @@
 (def- fixture ((name str) (extra str) (def str)) -> str
   (cat "(module " name "\n  (export f)\n  " extra "\n  ;; @opt-hot\n  (def f " def "))\n"))
 
-;; Shell script that stands in for build/alien: it logs its arguments, thread count and time limit, then acts as planted.
-(def- stand-in ((root str) (d str) (p Plant)) -> str
-  (cat "#!/bin/sh\nR='" root "' D='" d "' T=$4 F=$6\n"
-       "real() { \"$R/build/alien\" --lib-dir \"$R/lib\" --target \"$T\" --file \"$D/$1.aln\" -O2"
-       " --check-only --opt-notes --fail-on-opt-fallback --json; }\n"
-       "good() { sed \"s|$D/good.aln|$F|\" \"$D/$T.json\"; }\n"
+;; Shell script that stands in for the compiler: it logs its arguments, thread count and time limit, then acts as planted. The
+;; limit is in the command line of its parent, which then starts with the call of `timeout`, in the folder `proc`. Without that folder, as on macOS, `ps` shows it. `real` runs `alien`.
+(def- stand-in ((alien str) (root str) (d str) (proc str) (p Plant)) -> str (!fs-ro !exec)
+  (cat "#!/bin/sh\nA=" (sh-word alien) " R=" (sh-word root) " D=" (sh-word d) " T=$4 F=$6\n"
+       "real() { \"$A\" --lib-dir \"$R/lib\" --target \"$T\" --file \"$D/$1.aln\" -O2"
+       " --strict-types --caps none --check-only --opt-notes --fail-on-opt-fallback --json; }\n"
+       "good() { sed \"s|FILE-HERE|$F|\" \"$D/$T.json\"; }\n"
        "flood() { yes 'a long line of output' | head -c 3000000; }\n"
-       "case \"$(tr '\\0' ' ' <\"/proc/$PPID/cmdline\")\" in *timeout*' 180 '*) limit=180;; *) limit=none;; esac\n"
+       "P=" proc "/$PPID/cmdline; if [ -r $P ]; then P=$(tr '\\0' ' ' <$P); else P=\"$(ps -ww -o args= -p $PPID) \"; fi\n"
+       "case \"$P\" in " (sh-word (cat (or (sh/find-timeout) "timeout") " -k 2 -- 180 ")) "*) limit=180;; *) limit=none;; esac\n"
        "echo \"$* $ALIEN_POOL_MAX_WORKERS $limit\" >>log\n"
        "case \"$T $F\" in '" (plant-name p) "') " (plant-code p) ";; *) good;; esac\n"))
 
-;; Give each plant its own directory with a stand-in, and return the jobs that run this script there exactly as CI does.
-(def- gate-jobs ((root str) (script str) (d str) (ps (list Plant)) (i i64) (acc (list any))) -> (list any) (!fs !exec)
+;; Compiler of gate run `i`: without --alien, or as a path or a name on PATH behind it. Then build/alien is there too and always fails.
+(def- used-alien ((i i64)) -> str (nth (fxmod i 3) (list "build/alien" "other/o'my alien" "alien-stand-in")))
+
+;; The text x as one word of a shell script.
+(def- sh-word ((x str)) -> str (cat "'" (s/replace-all x "'" "'\\''") "'"))
+
+;; Path of the compiler `alien` that also holds in another folder. A name without a slash is looked up in the system folders and PATH.
+(def- from-anywhere ((alien str)) -> str (!fs-ro !exec) (or (if (s/contains alien "/") (sh/abs-path alien) (sh/which alien)) alien))
+
+;; Folder of the process files for run `i`. Every second run has none, so that it needs `ps`, if there is one.
+(def- proc-of ((i i64)) -> str (!fs-ro !exec) (if (and (fx= (fxmod i 2) 1) (stringp (sh/which "ps"))) "/none" "/proc"))
+
+;; Time limit that a stand-in logs when nothing limits it, under a parent whose command line has the words of a limit further on.
+(def- limit-alone ((d str) (i i64)) -> str (!fs !fs-ro !exec !try)
+  (let ((dir (sh/path-join d (cat "alone" (str i)))))
+    (sh/exec-cmd (list "mkdir" "-p" dir) "")
+    (write-file (sh/path-join dir "alien") (stand-in "" "" d (proc-of i) (make-plant "" "" "" "")))
+    (sh/exec-in-dir dir nil (list "/bin/sh" "-c" "/bin/sh alien \"$@\"; true" "a timeout -k 2 -- 180 x" "a" "b" "c" "x86-64-linux" "e" "f") "")
+    (car (reverse (s/split-ws (sh/read-file-or (sh/path-join dir "log") "no log"))))))
+
+;; Give each plant its own directory with a stand-in, and return the jobs that run this script there with the options of test-dw.
+(def- gate-jobs ((alien str) (root str) (script str) (d str) (ps (list Plant)) (i i64) (acc (list any))) -> (list any) (!fs !exec)
   (if (null ps)
     (reverse acc)
-    (let* ((dir (sh/path-join d (str i))) (alien (sh/path-join dir "build/alien")))
-      (sh/exec-cmd (list "mkdir" "-p" (sh/dirname alien)) "")
-      (write-file alien (stand-in root d (car ps)))
-      (sh/exec-cmd (list "chmod" "+x" alien) "")
-      (gate-jobs root script d (cdr ps) (fx+ i 1)
-        (cons (vec dir (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") script "--jobs" "4")
-                   nil dir 60) acc)))))
+    (let* ((dir (sh/path-join d (str i))) (own (sh/path-join dir "build/alien")) (used (sh/path-join dir (if (equal (used-alien i) "alien-stand-in") "bin/alien-stand-in" (used-alien i)))))
+      (sh/exec-cmd (list "mkdir" "-p" (sh/dirname own) (sh/dirname used)) "")
+      (write-file own "#!/bin/sh\nexit 42\n")
+      (write-file used (stand-in alien root d (proc-of i) (car ps)))
+      (sh/exec-cmd (list "chmod" "+x" own used) "")
+      (gate-jobs alien root script d (cdr ps) (fx+ i 1)
+        (cons (vec dir (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") script)
+                               (append (if (equal own used) nil (list "--alien" (used-alien i))) (list "--jobs" "2")))
+                   (list (cons "PATH" (cat dir "/bin:" (sh/getenv-or "PATH" "/usr/bin:/bin")))) dir 60) acc)))))
 
 ;; Keep the lines that report a failure.
 (def- fail-lines ((lines (list str)) (acc (list str))) -> (list str)
@@ -254,13 +279,13 @@
 
 ;; Count the gate runs with a wrong exit status, failure report, set of compiles or more than 30,000 bytes of output, and
 ;; print each of them.
-(def- wrong-runs ((ps (list Plant)) (rs (list any)) (n i64)) -> i64 (!io !exec)
+(def- wrong-runs ((ps (list Plant)) (rs (list any)) (i i64) (n i64)) -> i64 (!io !exec)
   (if (null ps)
     n
     (let* ((p (car ps)) (r (car rs)) (clean (equal (plant-name p) ""))
            (log (at (sh/exec-cmd (list "env" "LC_ALL=C" "sort" (sh/path-join (at r 0) "log")) "") 1))
            (want (if clean nil (list (cat "[FAIL] @opt-hot " (plant-name p) ": " (plant-why p))
-                                     "[FAIL] @opt-hot gate: 19 of 20 checks passed")))
+                                     (cat "[FAIL] @opt-hot gate: 19 of 20 checks passed with " (used-alien i)))))
            (ok (and (fx= (at r 1) (if clean 0 1)) (equal (fail-lines (s/split-lines (at r 2)) nil) want)
                     (s/contains (at r 2) (plant-shows p)) (fx< (len (at r 2)) 30000)
                     (equal log (expected-log (list "aarch64-linux" "x86-64-linux") "")))))
@@ -268,46 +293,53 @@
         nil
         (print (cat "wrong gate run for `" (plant-code p) "`: exit " (str (at r 1)) "\n"
                     (clip (at r 2) "stdout" t) (clip (at r 3) "stderr" t) "compiles:\n" log)))
-      (wrong-runs (cdr ps) (cdr rs) (if ok n (fx+ n 1))))))
+      (wrong-runs (cdr ps) (cdr rs) (fx+ i 1) (if ok n (fx+ n 1))))))
 
 ;; Run the gate once per plant and require the right exit status, failure and compiles each time. Cases that no
 ;; stand-in can cause in a second are called directly: a hang, a runner that returns nothing and an empty list of checks.
-(def- self-test ((script str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- self-test ((given str) (script str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "opt-hot"
-    (lambda ((d str)) -> i64
-      (let* ((root (sh/abs-path ".")) (good (sh/path-join d "good.aln"))
-             (_g (write-file good (fixture "good" "" "((x i64)) -> i64 (fx+ x 3)")))
+    (lambda ((tmp str)) -> i64
+      ;; The folder and the compiler have paths that a shell or sed could read as something else, or that look like a time limit.
+      (let* ((d (sh/path-join tmp "it's a\\|b & $c")) (root (sh/abs-path ".")) (alien (if (s/contains given "/") (sh/path-join d "timeout -k 2 -- 180 x/alien") given))
+             (_m (sh/exec-cmd (list "mkdir" "-p" (sh/dirname (sh/path-join d "timeout -k 2 -- 180 x/alien"))) ""))
+             (_a (if (equal alien given) nil (sh/exec-cmd (list "ln" "-s" given alien) ""))) (good (sh/path-join d "good.aln")) (_g (write-file good (fixture "good" "" "((x i64)) -> i64 (fx+ x 3)")))
              (_s (write-file (sh/path-join d "slow.aln")
                    (fixture "slow" "" (cat "((v !i64-vec) (g (fn (i64) i64)) (i i64) (n i64)) -> !i64-vec\n"
                                            "    (if (fx>= i n) v (f (i64-vec-set v i (funcall g i)) g (fx+ i 1) n))"))))
              (_b (write-file (sh/path-join d "broken.aln")
                    (fixture "broken" "(defmacro boom (x) (error \"planted\"))" "((x i64)) -> i64 (boom x)")))
-             (_r (write-reports d (sh/run-parallel 2 (jobs-of (all-checks (list good) nil) nil))))
+             (_r (write-reports d (sh/run-parallel 2 (jobs-of (all-checks alien (list good) nil) nil))))
              (ps (append (plants) (field-plants (list "\"ok\":true" "\"stage\":\"check\"" "\"opt_level\":\"O2\"" "\"notes\":\\[.*\\]"
                                                       "\"fail_on_fallback\":true" "\"targets\":[^]]*]") nil)
                          (target-plants (list "[null]" "[\"\"]" "\"not an array\"" "{\"a\":\"b\"}") nil)))
-             (wrong (wrong-runs ps (sh/run-parallel 4 (gate-jobs root script d ps 0 nil)) 0))
+             (wrong (wrong-runs ps (sh/run-parallel 4 (gate-jobs alien root script d ps 0 nil)) 0 0))
              (_hdr (print "The [FAIL] lines from here on are planted: two checks without a result, then no checks at all."))
-             (vs (judge-all (list (make-check "lost 1" "planted") (make-check "lost 2" "planted")) nil nil))
-             (lost (and (fx= (len vs) 2) (fx= (report vs) 1)))
-             (empty (fx= (report nil) 1))
-             (c (make-check "f" "t"))
+             (vs (judge-all (list (make-check alien "lost 1" "planted") (make-check alien "lost 2" "planted")) nil nil))
+             (lost (and (fx= (len vs) 2) (fx= (report alien vs) 1)))
+             (empty (fx= (report alien nil) 1))
+             (c (make-check alien "f" "t"))
              (hang (and (equal (failure-reason c 137 180001 (map)) "exit 137, stopped at the time limit of 180 s")
                         (equal (failure-reason c 137 179999 (map)) "exit 137")))
-             (ok (and (fx= wrong 0) lost empty hang)))
+             (paths (and (s/starts-with (from-anywhere "sh") "/") (equal (from-anywhere "no such program") "no such program") (equal (from-anywhere "build/x") (sh/path-join (sh/abs-path ".") "build/x"))
+                         (equal (used-alien 1) "other/o'my alien") (equal (used-alien 2) "alien-stand-in")))
+             (alone (and (equal (limit-alone d 0) "none") (equal (limit-alone d 1) "none")))
+             (ok (and (fx= wrong 0) lost empty hang paths alone)))
         (print (cat (if ok "[PASS]" "[FAIL]") " check_opt_hot self-test: " (str wrong) " of " (str (len ps))
                     " gate runs were wrong" (if lost "" ", missing results pass") (if empty "" ", an empty list passes")
-                    (if hang "" ", a hang is not named")))
+                    (if hang "" ", a hang is not named") (if paths "" ", a compiler path is wrong") (if alone "" ", a limit is seen where none is")))
         (if ok 0 1)))))
+
+(def- usage () -> i64 !io (progn (print-err "usage: tools/ci/check_opt_hot.aln [--alien PATH] [--self-test | --jobs N]   (N from 1 to 16)") 2))
 
 ;; CLI entrypoint. The default of 4 jobs matches the hosted runner.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((args (cdr (sys-argv))) (n (if (fx= (len args) 2) (s/parse-pos-int (cadr args)) nil)))
+  (let* ((all (cdr (sys-argv))) (given (and (pairp all) (equal (car all) "--alien") (pairp (cdr all))))
+         (alien (if given (cadr all) "build/alien")) (args (if given (cddr all) all)) (n (if (fx= (len args) 2) (s/parse-pos-int (cadr args)) nil)))
     (cond
-      ((null args) (run-gate 4))
+      ((or (equal alien "") (s/starts-with alien "--")) (usage))
+      ((null args) (run-gate alien 4))
       ((equal args (list "--self-test"))
-       (self-test (sh/abs-path (or (sh/getenv "ALIEN_SCRIPT_PATH") "tools/ci/check_opt_hot.aln"))))
-      ((and (equal (car args) "--jobs") (not (null n)) (fx>= n 1) (fx<= n 16)) (run-gate n))
-      (t
-       (print-err "usage: tools/ci/check_opt_hot.aln [--self-test | --jobs N]   (N from 1 to 16)")
-       2))))
+       (self-test (from-anywhere alien) (sh/abs-path (or (sh/getenv "ALIEN_SCRIPT_PATH") "tools/ci/check_opt_hot.aln"))))
+      ((and (equal (car args) "--jobs") (not (null n)) (fx>= n 1) (fx<= n 16)) (run-gate alien n))
+      (t (usage)))))

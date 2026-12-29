@@ -35,7 +35,7 @@
 #                             `tests/multi_target/**/*_test.{aln,als}` via `tools/scripts/run-mt-ci.aln --shard I/4`
 #                             (enforced fail-closed by `tools/ci/check_ci_coverage.aln`).
 #   linux-perf-guard-opt-hot  downloads `linux-x64-build`: Perf Guard v3 quick host-independent size/RSS/LOC/
-#                             Valgrind budgets (`--allow-unbudgeted`) + dual-target `@opt-hot` `--fail-on-opt-fallback` gate.
+#                             Valgrind budgets (`--allow-unbudgeted`). The `@opt-hot` gate that gave it its key is in `test-dw`.
 #   linux-domain-suites       downloads `linux-x64-build`: 14 parallel CPU domain shards covering `test-dw`,
 #                             `test-db`, `test-db-mobile`, `test-web`, `test-mvc`, `test-surface`, `test-browser`,
 #                             `test-game`, `test-audio-rt`, `test-touch`, 6-way sharded `test-ml-cpu`, `test-ml-mobile`,
@@ -1327,13 +1327,6 @@ jobs:
           set -eu
           export PATH="$PWD/build:$PATH"
           make check-perf-guard-quick PERF_GUARD_ARGS="--allow-unbudgeted --json-out perf-guard-quick.json"
-
-      - name: Dual-target @opt-hot --fail-on-opt-fallback gate (x86-64 & aarch64)
-        run: |
-          set -eu
-          export PATH="$PWD/build:$PATH"
-          build/alien-run --lib-dir lib tools/ci/check_opt_hot.aln --self-test
-          build/alien-run --lib-dir lib tools/ci/check_opt_hot.aln --jobs 4
 
       - name: Upload Perf Guard quick report
         if: always()
