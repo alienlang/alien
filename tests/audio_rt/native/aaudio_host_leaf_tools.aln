@@ -1,0 +1,92 @@
+(module native.aaudio_host_leaf_tools
+  (import sh :as sh)
+  (import str :as s)
+  (export wire mutant mutants checked compile-leaf compile-driver observe)
+
+  ;; Marshal integer vectors to the C caller with a fixed five-word row including the operation.
+  (def wire ((row (list i64))) -> str
+    (cat (str (nth 0 row)) " " (str (nth 1 row)) " " (str (nth 2 row)) " "
+         (str (nth 3 row)) " " (str (nth 4 row))))
+
+  (type mutant (tuple str str str))
+
+  ;; Each mutant changes one production expression and must compile and return a wrong scalar result.
+  (def mutants () -> (list mutant)
+    (list #("zero rate" "(> rate 0)" "(>= rate 0)")
+          #("rate narrowing" "(<= rate 2147483647)" "(<= rate 2147483648)")
+          #("channel ceiling" "(<= channels max_channels)" "(< channels max_channels)")
+          #("frame narrowing" "(<= max_frames 2147483647)" "(<= max_frames 2147483648)")
+          #("missing handle" "(!= has_handle 0)" "(= has_handle 0)")
+          #("capacity ceiling" "(> capacity max_frames)" "(>= capacity max_frames)")
+          #("two-burst fit" "(<= burst (sar capacity 1))" "(< burst (sar capacity 1))")
+          #("zero set-size" "(if (> size 0) 1 0)" "(if (>= size 0) 1 0)")
+          #("absent rate info" "(and (!= has_info 0)" "(and (= has_info 0)")
+          #("null stream state" "(return 12)" "(return 10)")))
+
+  ;; Run a tool with empty stdin and require successful execution.
+  (def checked ((argv (list str))) -> str (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat (string-join argv " ") "\n" (at r 1) (at r 2))))))
+
+  ;; Build the actual object and independently verify its MIR against that object.
+  (def compile-leaf ((alien str) (verifier str) (target str) (src str) (tmp str)) -> str (!io !exec)
+    (let ((obj (sh/path-join tmp "leaf.o")) (mir (sh/path-join tmp "leaf.mir"))
+          (header (sh/path-join tmp "adsp_aaudio_host_leaf_s.h")))
+      (checked (list alien "--alien-s" "--verify-ir" "--ir-verify-bin" verifier "--hidden" "-O2" "--target" target
+                     "--file" src "--out-obj" obj "--emit-mir" mir "--emit-header" header))
+      (checked (list verifier "--target" target "--strict-unpriv" "--air-file" mir "--obj-file" obj))
+      obj))
+
+  ;; Parse hex digits, or return nil at the first other character.
+  (def- parse-hex ((s str) (i i64) (acc i64)) -> (? i64)
+    (if (fx= i (len s)) acc
+      (let ((d (s/index-of "0123456789abcdefABCDEF" (sub s i (fx+ i 1)))))
+        (if (fx< d 0) nil (parse-hex s (fx+ i 1) (fx+ (fx* acc 16) (if (fx< d 16) d (fx- d 6))))))))
+
+  ;; Remove at most one unsigned suffix.
+  (def- drop-suffix ((s str) (suffixes (list str))) -> str
+    (cond ((null suffixes) s)
+          ((s/ends-with s (car suffixes)) (sub s 0 (fx- (len s) (len (car suffixes)))))
+          (t (drop-suffix s (cdr suffixes)))))
+
+  ;; Parse a whole C integer literal of at most 11 characters, or return nil. Octal is rejected, not misread.
+  (def- parse-literal ((text str)) -> (? i64)
+    (let* ((s (drop-suffix text (list "ull" "ULL" "ul" "UL" "u" "U"))) (n (len s)))
+      (cond ((fx> n 11) nil)
+            ((or (s/starts-with s "0x") (s/starts-with s "0X")) (if (fx= n 2) nil (parse-hex s 2 0)))
+            ((and (fx> n 1) (s/starts-with s "0")) nil)
+            (t (s/parse-uint s)))))
+
+  ;; Find an object-like macro in a preprocessor dump and require its whole value to be one integer literal.
+  (def- macro-value ((lines (list str)) (name str)) -> i64
+    (if (null lines) (error (cat name " is not defined"))
+      (let ((words (s/split-ws (car lines))))
+        (if (and (fx>= (len words) 2) (equal (nth 0 words) "#define") (equal (nth 1 words) name))
+          (let ((text (string-join (cdr (cdr words)) " ")))
+            (or (parse-literal text) (error (cat name " is not a plain integer literal: " text))))
+          (macro-value (cdr lines) name)))))
+
+  ;; Read the channel ceiling that the adapter passes to the leaf from the real header.
+  (def- channel-limit ((cc str) (inc str) (tmp str)) -> str (!io !exec)
+    (let* ((args (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-x" "c"
+                       "-I" inc "-I" tmp "-include" "adsp_aaudio.h" "-include" "adsp_aaudio_host_leaf_s.h"))
+           (header (checked (append args (list "-E" "-dM" "/dev/null")))))
+      (checked (append args (list "-fsyntax-only" "/dev/null")))
+      (str (macro-value (s/split-lines header) "ADSP_AA_MAX_CHANS"))))
+
+  ;; Compile an Alien ABI driver once. Replays only rebuild and relink the objects under test.
+  (def compile-driver ((root str) (alien str) (host str) (tmp str) (name str) (extra (list str))) -> str (!io !exec)
+    (let ((driver (sh/path-join tmp (cat name ".o"))))
+      (checked (append (list alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" host
+                     "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                     "--file" (sh/path-join root (cat "tests/audio_rt/bridges/" name ".aln"))
+                     "--out-obj" driver) extra))
+      driver))
+
+  ;; Link the verified object and collect exactly one result per scalar case.
+  (def observe ((cc str) (inc str) (tmp str) (obj str) (driver (list str))) -> (list str) (!io !exec)
+    (let ((bin (sh/path-join tmp "check-leaf")) (limit (channel-limit cc inc tmp)))
+      (checked (append (list cc obj "-o" bin) driver))
+      (s/split-lines (checked (list bin limit)))))
+)

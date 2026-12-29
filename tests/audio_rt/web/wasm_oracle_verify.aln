@@ -1,0 +1,201 @@
+(module web.wasm_oracle_verify
+  (import sh :as sh)
+  (import sjson :as j)
+  (import str :as s)
+  (export elem-bytes run-wasm-oracle)
+
+  ;; Raise a contextual failure error when ok is false.
+  (def- chk ((ok bool) (ctx str) (msg str)) -> bool
+    (if ok t (error (cat "[FAIL] " ctx ": " msg))))
+
+  ;; Assert exact equality of two integers with contextual label.
+  (def- chk-eq-i ((ctx str) (lbl str) (got i64) (want i64)) -> bool
+    (chk (fx= got want) ctx (cat lbl ": got=" (str got) " want=" (str want))))
+
+  ;; Assert exact equality of two strings with contextual label.
+  (def- chk-eq-s ((ctx str) (lbl str) (got str) (want str)) -> bool
+    (chk (equal got want) ctx (cat lbl ": got=" got " want=" want)))
+
+  ;; True when JSON map m has key with strict JSON boolean true.
+  (def- jtrue ((m (map str any)) (k str)) -> bool
+    (and (has m k) (eq (get m k) '__sjson_true)))
+
+  ;; Parse hex string into unsigned i64 (length <= 16).
+  (def- parse-hex ((txt str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((c (char-code-at txt i))
+             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                      (t (fx- c 87)))))
+        (parse-hex txt (fx+ i 1) n (fxor (fxshl acc 4) d)))))
+
+  ;; Canonicalize IEEE 754 binary32 NaN hex representation to 7fc00000.
+  (def- canon-f32-hex ((h str)) -> str
+    (let ((u (parse-hex h 0 (len h) 0)))
+      (if (and (fx= (fxand u 2139095040) 2139095040) (not (fx= (fxand u 8388607) 0))) "7fc00000" h)))
+
+  ;; Canonicalize IEEE 754 binary64 NaN hex representation to 7ff8000000000000.
+  (def- canon-f64-hex ((h str)) -> str
+    (let ((hi (parse-hex (sub h 0 8) 0 8 0))
+          (lo (parse-hex (sub h 8 16) 0 8 0)))
+      (if (and (fx= (fxand hi 2146435072) 2146435072) (or (not (fx= (fxand hi 1048575) 0)) (not (fx= lo 0))))
+        "7ff8000000000000"
+        h)))
+
+  ;; Run the check `f` on every index in `[i, n)`.
+  (def- chk-each ((i i64) (n i64) (f (fn (i64) bool))) -> bool
+    (if (fx>= i n) t (progn (funcall f i) (chk-each (fx+ i 1) n f))))
+
+  ;; Verify two JSON integer vectors match element-by-element, then in length.
+  (def- chk-int-vecs ((ctx str) (lbl str) (got (vec any)) (want (vec any))) -> bool
+    (chk-each 0 (len want)
+      (lambda ((i i64)) -> bool (chk-eq-i ctx (cat lbl "(" (str i) ")") (int (at got i)) (int (at want i)))))
+    (chk-eq-i ctx (cat lbl ".len") (len got) (len want)))
+
+  ;; True when the integers of `got` from index `i` start with `want`.
+  (def- ints-prefix-p ((got (vec any)) (i i64) (want (list i64))) -> bool
+    (or (null want) (and (fx= (int (at got i)) (car want)) (ints-prefix-p got (fx+ i 1) (cdr want)))))
+
+  ;; Verify that `got` holds the integer fields `keys` of `want` in order from index `i`, labeled `pre` plus the key.
+  (def- chk-fields ((ctx str) (pre str) (got (vec any)) (i i64) (want (map str any)) (keys (list str))) -> bool
+    (or (null keys)
+        (progn (chk-eq-i ctx (cat pre (car keys)) (int (at got i)) (int (get want (car keys))))
+               (chk-fields ctx pre got (fx+ i 1) want (cdr keys)))))
+
+  ;; Byte width of element tag `elem`, or 0 for an unknown tag.
+  (def elem-bytes ((elem str)) -> i64
+    (cond ((or (equal elem "f32") (equal elem "i32")) 4)
+          ((or (equal elem "f64") (equal elem "i64")) 8)
+          ((equal elem "i16") 2)
+          (t 0)))
+
+  ;; Verify every output channel's hex words for one process step.
+  (def- chk-outs ((ctx str) (got (vec any)) (want (vec any))) -> bool
+    (chk-each 0 (len want)
+      (lambda ((ch i64)) -> bool
+        (chk-each 0 (len (at want ch))
+          (lambda ((f i64)) -> bool
+            (chk-eq-s ctx (cat "out[ch=" (str ch) "][f=" (str f) "]") (str (at (at got ch) f)) (str (at (at want ch) f))))))))
+
+  ;; Read the little-endian element at byte `off` of hex bytes `h` as big-endian hex.
+  ;; `n` counts the bytes still to place, starting from the most significant one.
+  (def- le-elem-hex ((h str) (off i64) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc
+      (let ((b (fx+ off (fx- n 1))))
+        (le-elem-hex h off (fx- n 1) (cat acc (sub h (fx* b 2) (fx* (fx+ b 1) 2)))))))
+
+  ;; Verify one memory region's raw hex bytes against expected element hex (with NaN canonicalization).
+  (def- chk-reg-elems ((ctx str) (rname str) (elem str) (got str) (want (vec any))) -> bool
+    (let* ((sz (elem-bytes elem)) (hex-len (fx* (fx* (len want) sz) 2)))
+      (chk (fx> sz 0) ctx (cat "unknown elem " elem))
+      (chk (fx= (len got) hex-len) ctx
+           (cat "region " rname " byte length: got=" (str (len got)) " want=" (str hex-len)))
+      (chk-each 0 (len want)
+        (lambda ((i i64)) -> bool
+          (let* ((raw (le-elem-hex got (fx* i sz) sz ""))
+                 (g (cond ((equal elem "f32") (canon-f32-hex raw))
+                          ((equal elem "f64") (canon-f64-hex raw))
+                          (t raw))))
+            (chk-eq-s ctx (cat "region " rname "[" (str i) "] (" elem ")") g (str (at want i))))))))
+
+  ;; Verify all regions in one check_regions step.
+  (def- chk-regions ((ctx str) (got (vec any)) (spec-regs (vec any))) -> bool
+    (chk-each 0 (len spec-regs)
+      (lambda ((i i64)) -> bool
+        (let ((reg (at spec-regs i)))
+          (chk-reg-elems ctx (j/jget-str reg "name" "") (j/jget-str reg "elem" "") (at got i) (get reg "want_hex"))))))
+
+  ;; Verify step `i` of a scenario against the recorded result `g`.
+  (def- chk-step ((ctx str) (c (map str any)) (st (map str any)) (g any) (i i64)) -> bool
+    (let* ((op (j/jget-str st "op" ""))
+           (octx (cat ctx "#" (str i) "(" op ")")))
+      (cond
+        ((or (equal op "init") (equal op "param_set") (equal op "ring_push_n"))
+         (chk-eq-i octx "rc" (int g) (int (get st "want_rc"))))
+        ((or (equal op "table_commit") (equal op "bank_commit"))
+         (chk (fx>= (int (at g 0)) 0) octx "negative stage offset")
+         (chk-eq-i octx "rc" (int (at g 1)) (int (get st "want_rc"))))
+        ((or (equal op "seed_hdr") (equal op "inject_ring_raw")) t)
+        ((equal op "process")
+         (chk-eq-i octx "rc" (int (at g 0)) (int (get st "want_rc")))
+         (if (and (has st "want_outs_hex") (not (eq (get st "want_outs_hex") '__sjson_null)))
+           (chk-outs octx (at g 1) (get st "want_outs_hex"))
+           t))
+        ((equal op "check_pos")
+         (chk-eq-i octx "position" (int g) (int (get st "want_pos"))))
+        ((equal op "check_hdr")
+         (chk-eq-i octx "hdr.magic" (int (at g 0)) 1347634241)
+         (chk-eq-i octx "hdr.init" (int (at g 1)) 1)
+         (chk-eq-s octx "hdr.hash" (str (at g 2)) (str (get c "layout_hash")))
+         (chk-eq-i octx "hdr.size" (int (at g 3)) (int (get c "slab_bytes")))
+         (chk-fields octx "hdr." g 4 st (list "prod" "cons" "pos"))
+         (chk-eq-i octx "position()" (int (at g 7)) (int (get st "pos"))))
+        ((equal op "check_regions")
+         (chk-regions octx g (get st "regions")))
+        (t (error (cat "[FAIL] " octx ": unknown op " op))))))
+
+  ;; Verify all scenarios for one variant.
+  (def- chk-scenarios ((ctx str) (c (map str any)) (sscs (vec any)) (gscs (vec any))) -> bool
+    (chk-each 0 (len sscs)
+      (lambda ((i i64)) -> bool
+        (let* ((sc (at sscs i)) (steps (get sc "steps")))
+          (chk-each 0 (len steps)
+            (lambda ((k i64)) -> bool
+              (chk-step (cat ctx "/" (j/jget-str sc "name" "")) c (at steps k) (at (at gscs i) k) k)))))))
+
+  ;; Verify all ABI getters, uninit/bad-rate checks, and scripted scenarios for one case variant; returns wasm byte len.
+  (def- chk-variant ((eng str) (c (map str any)) (g (map str any)) (variant str)) -> i64
+    (let* ((ctx (cat eng " " (j/jget-str c "name" "") "[" variant "]"))
+           (sc (get g "scalars"))
+           (oob (get g "oob"))
+           (un (get g "uninit")))
+      (chk (jtrue g "valid") ctx "WebAssembly.validate returned false")
+      (chk (eq (jtrue g "isSab") (equal variant "shared")) ctx "memory.shared mismatch")
+      (chk-eq-i ctx "memory.bytes" (int (get g "memBytes")) (fx* (int (get c "pages")) 65536))
+      (chk-eq-i ctx "abi_version" (int (at sc 0)) 1)
+      (chk-eq-s ctx "layout_hash" (str (at sc 1)) (str (get c "layout_hash")))
+      (chk-fields ctx "" sc 2 c
+                  (list "slab_offset" "slab_bytes" "max_frames" "channels_in" "channels_out" "latency_frames"
+                        "ring_capacity" "mailbox_offset"))
+      (chk-int-vecs ctx "io_in_offset" (get g "ioIn") (get c "io_in_offsets"))
+      (chk-int-vecs ctx "io_out_offset" (get g "ioOut") (get c "io_out_offsets"))
+      (chk-int-vecs ctx "table_stage_offset" (get g "tblOff") (get c "table_stage_offsets"))
+      (chk-int-vecs ctx "bank_stage_offset" (get g "bnkOff") (get c "bank_stage_offsets"))
+      (chk (ints-prefix-p oob 0 (list -1 -1 -1 -1 -1 -1)) ctx "OOB offset getter must return -1")
+      (chk (ints-prefix-p un 0 (list -1 -1 -1 -1 -1 0 -2 -1)) ctx "uninit or bad_rate checks failed")
+      (chk-scenarios ctx c (get c "scenarios") (get g "scenarios"))
+      (int (get g "len"))))
+
+  ;; Verify all cases (unshared + shared) and build summary string in O(n) via list accumulation + join.
+  (def- chk-all-cases ((eng str) (scases (vec any)) (gcases (vec any)) (i i64) (acc (list str))) -> (pair i64 str)
+    (if (fx>= i (len scases))
+      (cons (fx* (len scases) 2) (string-join (reverse acc) ", "))
+      (let* ((c (at scases i))
+             (gc (at gcases i))
+             (bu (chk-variant eng c (at gc 0) "unshared"))
+             (bs (chk-variant eng c (at gc 1) "shared"))
+             (item (cat (j/jget-str c "name" "") "(u=" (str bu) "B,s=" (str bs) "B)")))
+        (chk-all-cases eng scases gcases (fx+ i 1) (cons item acc)))))
+
+  ;; Execute wasm_oracle_shim.mjs under JS engine `bin`, verify all `want-mods` modules in Pure Alien, and print summary.
+  (def run-wasm-oracle ((root str) (bin str) (eng-name str) (spec-path str) (want-mods i64)) -> i64 (!io !fs-ro !exec)
+    (let* ((r (sh/exec-cmd (list bin (sh/path-join root "tests/audio_rt/wasm_oracle_shim.mjs") spec-path) ""))
+           (rc (at r 0))
+           (out (s/trim (at r 1)))
+           (err (s/trim (at r 2))))
+      (if (not (fx= rc 0))
+        (error (cat "wasm_oracle (" eng-name ") shim failed (rc=" (str rc) "):\n" out "\n" err))
+        (let* ((sd (j/decode (read-file spec-path)))
+               (gd (j/decode out))
+               (_1 (chk (eq (car sd) 'ok) eng-name "failed to decode oracle_spec.json"))
+               (_2 (chk (eq (car gd) 'ok) eng-name "failed to decode shim output JSON"))
+               (spec (cdr sd))
+               (got (cdr gd))
+               (eng (j/jget-str got "engine" ""))
+               (res (chk-all-cases eng (get spec "cases") (get got "cases") 0 nil)))
+          (chk (s/starts-with eng (cat eng-name "-")) eng-name (cat "engine mismatch: " eng))
+          (chk-eq-i eng "total_modules" (car res) want-mods)
+          (print (cat "[OK] wasm_oracle (" eng "): " (str (car res)) " modules bit-exact vs audio_rt.sched: " (cdr res)))
+          0))))
+)

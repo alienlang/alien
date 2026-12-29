@@ -5,326 +5,20 @@
 (module wasm_oracle_check
   (import sh :as sh)
   (import sjson :as j)
-  (import str :as s)
   (import result :as res)
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
-  (import audio_rt.f32_exact :as fe)
-  (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.wasm_layout :as wl)
   (import audio_rt.emit_wasm :as ew)
-  (export Ses ses-raw ses-with-state ses-reinit ses-init ses-param ses-table ses-bank ses-push ses-proc ses-check
-          ses-split step-param step-table step-bank step-push step-inject scenario whole-and-split
-          build-case-json run-cases)
-
-  ;; Raise a contextual failure error when ok is false.
-  (def- chk ((ok bool) (ctx str) (msg str)) -> bool
-    (if ok t (error (cat "[FAIL] " ctx ": " msg))))
-
-  ;; Assert exact equality of two integers with contextual label.
-  (def- chk-eq-i ((ctx str) (lbl str) (got i64) (want i64)) -> bool
-    (chk (fx= got want) ctx (cat lbl ": got=" (str got) " want=" (str want))))
-
-  ;; Assert exact equality of two strings with contextual label.
-  (def- chk-eq-s ((ctx str) (lbl str) (got str) (want str)) -> bool
-    (chk (equal got want) ctx (cat lbl ": got=" got " want=" want)))
-
-  ;; True when JSON map m has key with strict JSON boolean true.
-  (def- jtrue ((m (map str any)) (k str)) -> bool
-    (and (has m k) (eq (get m k) '__sjson_true)))
-
-  ;; Parse hex string into unsigned i64 (length <= 16).
-  (def- parse-hex ((txt str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let* ((c (char-code-at txt i))
-             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-                      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-                      (t (fx- c 87)))))
-        (parse-hex txt (fx+ i 1) n (fxor (fxshl acc 4) d)))))
-
-  ;; Canonicalize IEEE 754 binary32 NaN hex representation to 7fc00000.
-  (def- canon-f32-hex ((h str)) -> str
-    (let ((u (parse-hex h 0 (len h) 0)))
-      (if (and (fx= (fxand u 2139095040) 2139095040) (not (fx= (fxand u 8388607) 0))) "7fc00000" h)))
-
-  ;; Canonicalize IEEE 754 binary64 NaN hex representation to 7ff8000000000000.
-  (def- canon-f64-hex ((h str)) -> str
-    (let ((hi (parse-hex (sub h 0 8) 0 8 0))
-          (lo (parse-hex (sub h 8 16) 0 8 0)))
-      (if (and (fx= (fxand hi 2146435072) 2146435072) (or (not (fx= (fxand hi 1048575) 0)) (not (fx= lo 0))))
-        "7ff8000000000000"
-        h)))
-
-  ;; Run the check `f` on every index in `[i, n)`.
-  (def- chk-each ((i i64) (n i64) (f (fn (i64) bool))) -> bool
-    (if (fx>= i n) t (progn (funcall f i) (chk-each (fx+ i 1) n f))))
-
-  ;; Verify two JSON integer vectors match element-by-element, then in length.
-  (def- chk-int-vecs ((ctx str) (lbl str) (got (vec any)) (want (vec any))) -> bool
-    (chk-each 0 (len want)
-      (lambda ((i i64)) -> bool (chk-eq-i ctx (cat lbl "(" (str i) ")") (int (at got i)) (int (at want i)))))
-    (chk-eq-i ctx (cat lbl ".len") (len got) (len want)))
-
-  ;; True when the integers of `got` from index `i` start with `want`.
-  (def- ints-prefix-p ((got (vec any)) (i i64) (want (list i64))) -> bool
-    (or (null want) (and (fx= (int (at got i)) (car want)) (ints-prefix-p got (fx+ i 1) (cdr want)))))
-
-  ;; Verify that `got` holds the integer fields `keys` of `want` in order from index `i`, labeled `pre` plus the key.
-  (def- chk-fields ((ctx str) (pre str) (got (vec any)) (i i64) (want (map str any)) (keys (list str))) -> bool
-    (or (null keys)
-        (progn (chk-eq-i ctx (cat pre (car keys)) (int (at got i)) (int (get want (car keys))))
-               (chk-fields ctx pre got (fx+ i 1) want (cdr keys)))))
-
-  ;; Verify every output channel's hex words for one process step.
-  (def- chk-outs ((ctx str) (got (vec any)) (want (vec any))) -> bool
-    (chk-each 0 (len want)
-      (lambda ((ch i64)) -> bool
-        (chk-each 0 (len (at want ch))
-          (lambda ((f i64)) -> bool
-            (chk-eq-s ctx (cat "out[ch=" (str ch) "][f=" (str f) "]") (str (at (at got ch) f)) (str (at (at want ch) f))))))))
-
-  ;; Byte width of element tag `elem`, or 0 for an unknown tag.
-  (def- elem-bytes ((elem str)) -> i64
-    (cond ((or (equal elem "f32") (equal elem "i32")) 4)
-          ((or (equal elem "f64") (equal elem "i64")) 8)
-          ((equal elem "i16") 2)
-          (t 0)))
-
-  ;; Read the little-endian element at byte `off` of hex bytes `h` as big-endian hex.
-  ;; `n` counts the bytes still to place, starting from the most significant one.
-  (def- le-elem-hex ((h str) (off i64) (n i64) (acc str)) -> str
-    (if (fx<= n 0) acc
-      (let ((b (fx+ off (fx- n 1))))
-        (le-elem-hex h off (fx- n 1) (cat acc (sub h (fx* b 2) (fx* (fx+ b 1) 2)))))))
-
-  ;; Verify one memory region's raw hex bytes against expected element hex (with NaN canonicalization).
-  (def- chk-reg-elems ((ctx str) (rname str) (elem str) (got str) (want (vec any))) -> bool
-    (let* ((sz (elem-bytes elem)) (hex-len (fx* (fx* (len want) sz) 2)))
-      (chk (fx> sz 0) ctx (cat "unknown elem " elem))
-      (chk (fx= (len got) hex-len) ctx
-           (cat "region " rname " byte length: got=" (str (len got)) " want=" (str hex-len)))
-      (chk-each 0 (len want)
-        (lambda ((i i64)) -> bool
-          (let* ((raw (le-elem-hex got (fx* i sz) sz ""))
-                 (g (cond ((equal elem "f32") (canon-f32-hex raw))
-                          ((equal elem "f64") (canon-f64-hex raw))
-                          (t raw))))
-            (chk-eq-s ctx (cat "region " rname "[" (str i) "] (" elem ")") g (str (at want i))))))))
-
-  ;; Verify all regions in one check_regions step.
-  (def- chk-regions ((ctx str) (got (vec any)) (spec-regs (vec any))) -> bool
-    (chk-each 0 (len spec-regs)
-      (lambda ((i i64)) -> bool
-        (let ((reg (at spec-regs i)))
-          (chk-reg-elems ctx (j/jget-str reg "name" "") (j/jget-str reg "elem" "") (at got i) (get reg "want_hex"))))))
-
-  ;; Verify step `i` of a scenario against the recorded result `g`.
-  (def- chk-step ((ctx str) (c (map str any)) (st (map str any)) (g any) (i i64)) -> bool
-    (let* ((op (j/jget-str st "op" ""))
-           (octx (cat ctx "#" (str i) "(" op ")")))
-      (cond
-        ((or (equal op "init") (equal op "param_set") (equal op "ring_push_n"))
-         (chk-eq-i octx "rc" (int g) (int (get st "want_rc"))))
-        ((or (equal op "table_commit") (equal op "bank_commit"))
-         (chk (fx>= (int (at g 0)) 0) octx "negative stage offset")
-         (chk-eq-i octx "rc" (int (at g 1)) (int (get st "want_rc"))))
-        ((or (equal op "seed_hdr") (equal op "inject_ring_raw")) t)
-        ((equal op "process")
-         (chk-eq-i octx "rc" (int (at g 0)) (int (get st "want_rc")))
-         (if (and (has st "want_outs_hex") (not (eq (get st "want_outs_hex") '__sjson_null)))
-           (chk-outs octx (at g 1) (get st "want_outs_hex"))
-           t))
-        ((equal op "check_pos")
-         (chk-eq-i octx "position" (int g) (int (get st "want_pos"))))
-        ((equal op "check_hdr")
-         (chk-eq-i octx "hdr.magic" (int (at g 0)) 1347634241)
-         (chk-eq-i octx "hdr.init" (int (at g 1)) 1)
-         (chk-eq-s octx "hdr.hash" (str (at g 2)) (str (get c "layout_hash")))
-         (chk-eq-i octx "hdr.size" (int (at g 3)) (int (get c "slab_bytes")))
-         (chk-fields octx "hdr." g 4 st (list "prod" "cons" "pos"))
-         (chk-eq-i octx "position()" (int (at g 7)) (int (get st "pos"))))
-        ((equal op "check_regions")
-         (chk-regions octx g (get st "regions")))
-        (t (error (cat "[FAIL] " octx ": unknown op " op))))))
-
-  ;; Verify all scenarios for one variant.
-  (def- chk-scenarios ((ctx str) (c (map str any)) (sscs (vec any)) (gscs (vec any))) -> bool
-    (chk-each 0 (len sscs)
-      (lambda ((i i64)) -> bool
-        (let* ((sc (at sscs i)) (steps (get sc "steps")))
-          (chk-each 0 (len steps)
-            (lambda ((k i64)) -> bool
-              (chk-step (cat ctx "/" (j/jget-str sc "name" "")) c (at steps k) (at (at gscs i) k) k)))))))
-
-  ;; Verify all ABI getters, uninit/bad-rate checks, and scripted scenarios for one case variant; returns wasm byte len.
-  (def- chk-variant ((eng str) (c (map str any)) (g (map str any)) (variant str)) -> i64
-    (let* ((ctx (cat eng " " (j/jget-str c "name" "") "[" variant "]"))
-           (sc (get g "scalars"))
-           (oob (get g "oob"))
-           (un (get g "uninit")))
-      (chk (jtrue g "valid") ctx "WebAssembly.validate returned false")
-      (chk (eq (jtrue g "isSab") (equal variant "shared")) ctx "memory.shared mismatch")
-      (chk-eq-i ctx "memory.bytes" (int (get g "memBytes")) (fx* (int (get c "pages")) 65536))
-      (chk-eq-i ctx "abi_version" (int (at sc 0)) 1)
-      (chk-eq-s ctx "layout_hash" (str (at sc 1)) (str (get c "layout_hash")))
-      (chk-fields ctx "" sc 2 c
-                  (list "slab_offset" "slab_bytes" "max_frames" "channels_in" "channels_out" "latency_frames"
-                        "ring_capacity" "mailbox_offset"))
-      (chk-int-vecs ctx "io_in_offset" (get g "ioIn") (get c "io_in_offsets"))
-      (chk-int-vecs ctx "io_out_offset" (get g "ioOut") (get c "io_out_offsets"))
-      (chk-int-vecs ctx "table_stage_offset" (get g "tblOff") (get c "table_stage_offsets"))
-      (chk-int-vecs ctx "bank_stage_offset" (get g "bnkOff") (get c "bank_stage_offsets"))
-      (chk (ints-prefix-p oob 0 (list -1 -1 -1 -1 -1 -1)) ctx "OOB offset getter must return -1")
-      (chk (ints-prefix-p un 0 (list -1 -1 -1 -1 -1 0 -2 -1)) ctx "uninit or bad_rate checks failed")
-      (chk-scenarios ctx c (get c "scenarios") (get g "scenarios"))
-      (int (get g "len"))))
-
-  ;; Verify all cases (unshared + shared) and build summary string in O(n) via list accumulation + join.
-  (def- chk-all-cases ((eng str) (scases (vec any)) (gcases (vec any)) (i i64) (acc (list str))) -> (pair i64 str)
-    (if (fx>= i (len scases))
-      (cons (fx* (len scases) 2) (string-join (reverse acc) ", "))
-      (let* ((c (at scases i))
-             (gc (at gcases i))
-             (bu (chk-variant eng c (at gc 0) "unshared"))
-             (bs (chk-variant eng c (at gc 1) "shared"))
-             (item (cat (j/jget-str c "name" "") "(u=" (str bu) "B,s=" (str bs) "B)")))
-        (chk-all-cases eng scases gcases (fx+ i 1) (cons item acc)))))
-
-  ;; Execute wasm_oracle_shim.mjs under JS engine `bin`, verify all `want-mods` modules in Pure Alien, and print summary.
-  (def- run-wasm-oracle ((root str) (bin str) (eng-name str) (spec-path str) (want-mods i64)) -> i64 (!io !fs-ro !exec)
-    (let* ((r (sh/exec-cmd (list bin (sh/path-join root "tests/audio_rt/wasm_oracle_shim.mjs") spec-path) ""))
-           (rc (at r 0))
-           (out (s/trim (at r 1)))
-           (err (s/trim (at r 2))))
-      (if (not (fx= rc 0))
-        (error (cat "wasm_oracle (" eng-name ") shim failed (rc=" (str rc) "):\n" out "\n" err))
-        (let* ((sd (j/decode (read-file spec-path)))
-               (gd (j/decode out))
-               (_1 (chk (eq (car sd) 'ok) eng-name "failed to decode oracle_spec.json"))
-               (_2 (chk (eq (car gd) 'ok) eng-name "failed to decode shim output JSON"))
-               (spec (cdr sd))
-               (got (cdr gd))
-               (eng (j/jget-str got "engine" ""))
-               (res (chk-all-cases eng (get spec "cases") (get got "cases") 0 nil)))
-          (chk (s/starts-with eng (cat eng-name "-")) eng-name (cat "engine mismatch: " eng))
-          (chk-eq-i eng "total_modules" (car res) want-mods)
-          (print (cat "[OK] wasm_oracle (" eng "): " (str (car res)) " modules bit-exact vs audio_rt.sched: " (cdr res)))
-          0))))
+  (import web.wasm_oracle_verify :only (run-wasm-oracle))
+  (import web.wasm_oracle_format :only (hex-f64-val json-arr json-ints json-f32s json-f64s json-event tabulate stats-hex region-json persistent-json slice-planar))
+  (export Ses ses-raw ses-with-state ses-reinit ses-init ses-param ses-table ses-bank ses-push ses-proc ses-check ses-split step-param step-table step-bank step-push step-inject scenario whole-and-split build-case-json run-cases)
 
   ;; ---- Case builder: every `ses-*` step advances the reference scheduler and records the matching host step. ----
 
   ;; A scenario under construction: the `audio_rt.sched` state and its JSON steps, newest first.
   (type Ses (pair sc/SchedState (list str)))
-
-  ;; Format an exact unsigned integer in lowercase hex of width `digits`.
-  (def- hex-n ((v int) (digits i64) (acc str)) -> str
-    (if (fx<= digits 0) acc
-      (let* ((d (mod v 16))
-             (di (if (fixnump d) d 0))
-             (ch (sub "0123456789abcdef" di (fx+ di 1))))
-        (hex-n (/ v 16) (fx- digits 1) (cat ch acc)))))
-
-  ;; Format an f32 (as f64) as 8 lowercase hex digits.
-  (def- hex-f32-val ((x f64)) -> str (hex-n (fe/f32-bits x) 8 ""))
-
-  ;; Format an f64 as 16 lowercase hex digits.
-  (def- hex-f64-val ((x f64)) -> str (hex-n (fe/f64-bits-u x) 16 ""))
-
-  ;; Quote a string that needs no JSON escapes (hex digits and names).
-  (def- quoted ((x str)) -> str (cat "\"" x "\""))
-
-  ;; Format `xs` as a JSON array, rendering each element with `f`.
-  (def- (json-arr a) ((f (fn (a) str !pure)) (xs (list a)) (acc (list str))) -> str
-    (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
-      (json-arr f (cdr xs) (cons (funcall f (car xs)) acc))))
-
-  ;; Format integers, f32 hex words and f64 hex words as JSON arrays.
-  (def- json-ints ((xs (list i64))) -> str (json-arr (lambda ((x i64)) -> str (str x)) xs nil))
-  (def- json-f32s ((xs (list f64))) -> str (json-arr (lambda ((x f64)) -> str (quoted (hex-f32-val x))) xs nil))
-  (def- json-f64s ((xs (list f64))) -> str (json-arr (lambda ((x f64)) -> str (quoted (hex-f64-val x))) xs nil))
-
-  ;; Format a slab element value `v` according to `el`, canonicalizing floats per section 5.7.
-  (def- hex-elem ((el ir/Elem) (v ev/Val)) -> str
-    (match el
-      ((ir/EF32) (hex-f32-val (fe/canon32 (match v ((ev/VF x) x) (_ 0.0)))))
-      ((ir/EF64) (hex-f64-val (fe/canon64 (match v ((ev/VF x) x) (_ 0.0)))))
-      ((ir/EI32) (hex-int v 4294967296 8))
-      ((ir/EI64) (hex-int v 18446744073709551616 16))
-      ((ir/EI16) (hex-int v 65536 4))))
-
-  ;; Format an integer value modulo `modulus` as `digits` hex digits.
-  (def- hex-int ((v ev/Val) (modulus int) (digits i64)) -> str
-    (hex-n (mod (match v ((ev/VI i) i) (_ 0)) modulus) digits ""))
-
-  ;; JSON element-type tag for `el`.
-  (def- elem-tag ((el ir/Elem)) -> str
-    (match el ((ir/EF32) "f32") ((ir/EF64) "f64") ((ir/EI32) "i32") ((ir/EI64) "i64") ((ir/EI16) "i16")))
-
-  ;; Encode `v` (already reduced to the field width) as `bytes` little-endian bytes in hex.
-  (def- le-hex ((v int) (bytes i64) (acc str)) -> str
-    (if (fx<= bytes 0) acc (le-hex (/ v 256) (fx- bytes 1) (cat acc (hex-n (mod v 256) 2 "")))))
-
-  ;; Encode one `sc/Event` as its exact 24-byte little-endian ring record, in hex.
-  ;; The host shim only copies these bytes into Wasm memory, so the record layout lives here.
-  (def- json-event ((e sc/Event)) -> str
-    (quoted (cat (le-hex (mod (sc/event-kind e) 65536) 2 "")
-                 (le-hex (mod (sc/event-flags e) 65536) 2 "")
-                 (le-hex (mod (sc/event-target e) 4294967296) 4 "")
-                 (le-hex (mod (sc/event-when e) 4294967296) 4 "")
-                 (le-hex (mod (sc/event-group e) 4294967296) 4 "")
-                 (le-hex (fe/f64-bits-u (sc/event-value e)) 8 ""))))
-
-  ;; The `n` values of `f` on indices `0 .. n - 1`.
-  (def- (tabulate a) ((n i64) (f (fn (i64) a !pure)) (acc (list a))) -> (list a)
-    (if (fx<= n 0) acc (tabulate (fx- n 1) f (cons (funcall f (fx- n 1)) acc))))
-
-  ;; Hex words of the `n` elements of slab region `rn`.
-  (def- slab-region-hex ((sl ev/Slab) (rn str) (el ir/Elem) (n i64)) -> (list str)
-    (let ((v (ev/slab-get sl rn)))
-      (tabulate n (lambda ((i i64)) -> str (if (null v) "00000000" (hex-elem el (vec-ref v i)))) nil)))
-
-  ;; Hex words of the i64 `_adsp_stats` counters.
-  (def- stats-hex ((st sc/SchedState)) -> (list str)
-    (tabulate (sc/STAT-COUNT)
-      (lambda ((i i64)) -> str (hex-n (mod (at (sc/schedstate-stats st) i) 18446744073709551616) 16 "")) nil))
-
-  ;; True when region kind `rk` is a persistent region compared per section 5.7 (including `_adsp_sched`).
-  (def- persistent-kind-p ((rk ir/RKind)) -> bool
-    (match rk
-      ((ir/KState) t) ((ir/KParam) t) ((ir/KTable) t) ((ir/KBank) t) ((ir/KStage) t)
-      (_ nil)))
-
-  ;; One `check_regions` entry: where the region lives in Wasm memory and the words it must hold.
-  (def- region-json ((name str) (addr i64) (tag str) (words (list str))) -> str
-    (cat "{\"name\":\"" name "\",\"addr\":" (str addr) ",\"elem\":\"" tag "\",\"bytes\":"
-         (str (fx* (len words) (elem-bytes tag))) ",\"want_hex\":" (json-arr quoted words nil) "}"))
-
-  ;; Walk kernel regions collecting all persistent slab regions (including `_adsp_sched` cursors/counters/bank roles).
-  (def- persistent-json ((p sc/Program) (wml wl/WasmMemLayout) (sl ev/Slab) (rs (list ir/Region))
-                         (acc (list str))) -> (list str)
-    (cond
-      ((null rs) (reverse acc))
-      ((persistent-kind-p (ir/region-kind (car rs)))
-       (let* ((r (car rs)) (rn (ir/region-name r)) (el (ir/region-elem r)))
-         (persistent-json p wml sl (cdr rs)
-           (cons (region-json rn (wl/wasm-region-addr p wml rn) (elem-tag el)
-                              (slab-region-hex sl rn el (ir/region-count r)))
-                 acc))))
-      (t (persistent-json p wml sl (cdr rs) acc))))
-
-  ;; Slice planar inputs `[ch][start .. start + count)`.
-  (def- slice-planar ((chs (list (list f64))) (start i64) (count i64) (acc (list (list f64)))) -> (list (list f64))
-    (if (null chs) (reverse acc)
-      (slice-planar (cdr chs) start count (cons (slice-list (car chs) start count 0 nil) acc))))
-
-  ;; Slice elements `[start, start + count)` from list `xs`.
-  (def- slice-list ((xs (list f64)) (start i64) (count i64) (i i64) (acc (list f64))) -> (list f64)
-    (cond
-      ((or (null xs) (fx>= i (fx+ start count))) (reverse acc))
-      ((fx< i start) (slice-list (cdr xs) start count (fx+ i 1) acc))
-      (t (slice-list (cdr xs) start count (fx+ i 1) (cons (car xs) acc)))))
 
   ;; Record a host step that must leave the reference state alone (a rejected call or a direct memory edit).
   (def ses-raw ((js str) (s Ses)) -> Ses (cons (car s) (cons js (cdr s))))
@@ -347,10 +41,13 @@
   ;; `param_set`, `table_commit`, `bank_commit` and `ring_push_n` steps with their expected return code.
   (def step-param ((id i64) (v f64) (rc i64)) -> str
     (cat "{\"op\":\"param_set\",\"id\":" (str id) ",\"val_hex\":\"" (hex-f64-val v) "\",\"want_rc\":" (str rc) "}"))
+
   (def step-table ((n i64) (vals (list f64)) (rc i64)) -> str
     (cat "{\"op\":\"table_commit\",\"tid\":0,\"n\":" (str n) ",\"vals_hex\":" (json-f32s vals) ",\"want_rc\":" (str rc) "}"))
+
   (def step-bank ((n i64) (vals (list f64)) (rc i64)) -> str
     (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":" (str n) ",\"vals_hex\":" (json-f64s vals) ",\"want_rc\":" (str rc) "}"))
+
   (def step-push ((n i64) (es (list sc/Event)) (rc i64)) -> str
     (cat "{\"op\":\"ring_push_n\",\"n\":" (str n) ",\"events\":" (json-arr json-event es nil) ",\"want_rc\":" (str rc) "}"))
 
@@ -362,10 +59,13 @@
   ;; Accepted parameter, table, bank and event updates, applied to both sides.
   (def ses-param ((p sc/Program) (id i64) (v f64) (s Ses)) -> Ses
     (ses-ok (sc/sched-param-set p (car s) id v) (step-param id v 0) s))
+
   (def ses-table ((p sc/Program) (vals (list f64)) (s Ses)) -> Ses
     (ses-ok (sc/sched-table-set p (car s) 0 vals) (step-table (len vals) vals 0) s))
+
   (def ses-bank ((p sc/Program) (vals (list f64)) (s Ses)) -> Ses
     (ses-ok (sc/sched-bank-set p (car s) 0 vals) (step-bank (len vals) vals 0) s))
+
   (def ses-push ((p sc/Program) (es (list sc/Event)) (s Ses)) -> Ses
     (ses-ok (sc/sched-ring-push-n p (car s) es) (step-push (len es) es 0) s))
 
@@ -458,4 +158,5 @@
     (let ((bin (or (sh/which eng-name) "")))
       (if (equal bin "")
         (progn (print (cat "[SKIP] " suite ": " eng-name " not found on PATH")) 0)
-        (run-wasm-oracle root bin eng-name spec-path want-mods)))))
+        (run-wasm-oracle root bin eng-name spec-path want-mods))))
+)

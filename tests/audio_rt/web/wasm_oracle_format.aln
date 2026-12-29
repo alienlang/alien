@@ -1,0 +1,119 @@
+(module web.wasm_oracle_format
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.wasm_layout :as wl)
+  (import web.wasm_oracle_verify :only (elem-bytes))
+  (export hex-f64-val json-arr json-ints json-f32s json-f64s json-event tabulate stats-hex region-json persistent-json slice-planar)
+
+  ;; Format an exact unsigned integer in lowercase hex of width `digits`.
+  (def- hex-n ((v int) (digits i64) (acc str)) -> str
+    (if (fx<= digits 0) acc
+      (let* ((d (mod v 16))
+             (di (if (fixnump d) d 0))
+             (ch (sub "0123456789abcdef" di (fx+ di 1))))
+        (hex-n (/ v 16) (fx- digits 1) (cat ch acc)))))
+
+  ;; Format an f32 (as f64) as 8 lowercase hex digits.
+  (def- hex-f32-val ((x f64)) -> str (hex-n (fe/f32-bits x) 8 ""))
+
+  ;; Format an f64 as 16 lowercase hex digits.
+  (def hex-f64-val ((x f64)) -> str (hex-n (fe/f64-bits-u x) 16 ""))
+
+  ;; Quote a string that needs no JSON escapes (hex digits and names).
+  (def- quoted ((x str)) -> str (cat "\"" x "\""))
+
+  ;; Format `xs` as a JSON array, rendering each element with `f`.
+  (def (json-arr a) ((f (fn (a) str !pure)) (xs (list a)) (acc (list str))) -> str
+    (if (null xs) (cat "[" (string-join (reverse acc) ",") "]")
+      (json-arr f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Format integers, f32 hex words and f64 hex words as JSON arrays.
+  (def json-ints ((xs (list i64))) -> str (json-arr (lambda ((x i64)) -> str (str x)) xs nil))
+
+  (def json-f32s ((xs (list f64))) -> str (json-arr (lambda ((x f64)) -> str (quoted (hex-f32-val x))) xs nil))
+
+  (def json-f64s ((xs (list f64))) -> str (json-arr (lambda ((x f64)) -> str (quoted (hex-f64-val x))) xs nil))
+
+  ;; Format a slab element value `v` according to `el`, canonicalizing floats per section 5.7.
+  (def- hex-elem ((el ir/Elem) (v ev/Val)) -> str
+    (match el
+      ((ir/EF32) (hex-f32-val (fe/canon32 (match v ((ev/VF x) x) (_ 0.0)))))
+      ((ir/EF64) (hex-f64-val (fe/canon64 (match v ((ev/VF x) x) (_ 0.0)))))
+      ((ir/EI32) (hex-int v 4294967296 8))
+      ((ir/EI64) (hex-int v 18446744073709551616 16))
+      ((ir/EI16) (hex-int v 65536 4))))
+
+  ;; Format an integer value modulo `modulus` as `digits` hex digits.
+  (def- hex-int ((v ev/Val) (modulus int) (digits i64)) -> str
+    (hex-n (mod (match v ((ev/VI i) i) (_ 0)) modulus) digits ""))
+
+  ;; JSON element-type tag for `el`.
+  (def- elem-tag ((el ir/Elem)) -> str
+    (match el ((ir/EF32) "f32") ((ir/EF64) "f64") ((ir/EI32) "i32") ((ir/EI64) "i64") ((ir/EI16) "i16")))
+
+  ;; Encode `v` (already reduced to the field width) as `bytes` little-endian bytes in hex.
+  (def- le-hex ((v int) (bytes i64) (acc str)) -> str
+    (if (fx<= bytes 0) acc (le-hex (/ v 256) (fx- bytes 1) (cat acc (hex-n (mod v 256) 2 "")))))
+
+  ;; Encode one `sc/Event` as its exact 24-byte little-endian ring record, in hex.
+  ;; The host shim only copies these bytes into Wasm memory, so the record layout lives here.
+  (def json-event ((e sc/Event)) -> str
+    (quoted (cat (le-hex (mod (sc/event-kind e) 65536) 2 "")
+                 (le-hex (mod (sc/event-flags e) 65536) 2 "")
+                 (le-hex (mod (sc/event-target e) 4294967296) 4 "")
+                 (le-hex (mod (sc/event-when e) 4294967296) 4 "")
+                 (le-hex (mod (sc/event-group e) 4294967296) 4 "")
+                 (le-hex (fe/f64-bits-u (sc/event-value e)) 8 ""))))
+
+  ;; The `n` values of `f` on indices `0 .. n - 1`.
+  (def (tabulate a) ((n i64) (f (fn (i64) a !pure)) (acc (list a))) -> (list a)
+    (if (fx<= n 0) acc (tabulate (fx- n 1) f (cons (funcall f (fx- n 1)) acc))))
+
+  ;; Hex words of the `n` elements of slab region `rn`.
+  (def- slab-region-hex ((sl ev/Slab) (rn str) (el ir/Elem) (n i64)) -> (list str)
+    (let ((v (ev/slab-get sl rn)))
+      (tabulate n (lambda ((i i64)) -> str (if (null v) "00000000" (hex-elem el (vec-ref v i)))) nil)))
+
+  ;; Hex words of the i64 `_adsp_stats` counters.
+  (def stats-hex ((st sc/SchedState)) -> (list str)
+    (tabulate (sc/STAT-COUNT)
+      (lambda ((i i64)) -> str (hex-n (mod (at (sc/schedstate-stats st) i) 18446744073709551616) 16 "")) nil))
+
+  ;; True when region kind `rk` is a persistent region compared per section 5.7 (including `_adsp_sched`).
+  (def- persistent-kind-p ((rk ir/RKind)) -> bool
+    (match rk
+      ((ir/KState) t) ((ir/KParam) t) ((ir/KTable) t) ((ir/KBank) t) ((ir/KStage) t)
+      (_ nil)))
+
+  ;; One `check_regions` entry: where the region lives in Wasm memory and the words it must hold.
+  (def region-json ((name str) (addr i64) (tag str) (words (list str))) -> str
+    (cat "{\"name\":\"" name "\",\"addr\":" (str addr) ",\"elem\":\"" tag "\",\"bytes\":"
+         (str (fx* (len words) (elem-bytes tag))) ",\"want_hex\":" (json-arr quoted words nil) "}"))
+
+  ;; Walk kernel regions collecting all persistent slab regions (including `_adsp_sched` cursors/counters/bank roles).
+  (def persistent-json ((p sc/Program) (wml wl/WasmMemLayout) (sl ev/Slab) (rs (list ir/Region))
+                         (acc (list str))) -> (list str)
+    (cond
+      ((null rs) (reverse acc))
+      ((persistent-kind-p (ir/region-kind (car rs)))
+       (let* ((r (car rs)) (rn (ir/region-name r)) (el (ir/region-elem r)))
+         (persistent-json p wml sl (cdr rs)
+           (cons (region-json rn (wl/wasm-region-addr p wml rn) (elem-tag el)
+                              (slab-region-hex sl rn el (ir/region-count r)))
+                 acc))))
+      (t (persistent-json p wml sl (cdr rs) acc))))
+
+  ;; Slice planar inputs `[ch][start .. start + count)`.
+  (def slice-planar ((chs (list (list f64))) (start i64) (count i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (null chs) (reverse acc)
+      (slice-planar (cdr chs) start count (cons (slice-list (car chs) start count 0 nil) acc))))
+
+  ;; Slice elements `[start, start + count)` from list `xs`.
+  (def- slice-list ((xs (list f64)) (start i64) (count i64) (i i64) (acc (list f64))) -> (list f64)
+    (cond
+      ((or (null xs) (fx>= i (fx+ start count))) (reverse acc))
+      ((fx< i start) (slice-list (cdr xs) start count (fx+ i 1) acc))
+      (t (slice-list (cdr xs) start count (fx+ i 1) (cons (car xs) acc)))))
+)

@@ -1,0 +1,106 @@
+(module native.aaudio_host_leaf_integration
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_abi_build :as probe)
+  (import native.aaudio_host_leaf_tools :only (checked compile-driver))
+  (import native.aaudio_host_leaf_sdk :only (sdk-header adapter-command))
+  (import native.aaudio_host_leaf_layout :only (check-layout))
+  (export run-sdk-suite)
+
+  (type sdk-case (tuple str str))
+
+  (type sdk-mutant (tuple str str str i64))
+
+  ;; Expected builder wiring and call order for one exclusive or shared attempt.
+  (def- builder-trace ((sharing str)) -> str
+    (cat "create dir=0 format=2 channels=2 rate=48000 perf=12 sharing=" sharing
+         " cap=256 data=1 error=1 open delete "))
+
+  ;; Assert the exact call sequence, handle identity, return status and negotiated fields.
+  (def- sdk-cases () -> (list sdk-case)
+    (let ((exclusive (builder-trace "0"))
+          (shared (builder-trace "1"))
+          (configured "burst capacity set=96 ")
+          (queries "fmt sample channels perf sharing xruns ")
+          (failed "=> -1 U:0,0,0,0,0,0,0,0,0\n"))
+      (list
+        (vec "exclusive" (cat exclusive configured queries "=> 0 E:2,48000,2,12,0,48,192,80,7\n"
+                           "start data-frames=3 data-result=1 error-code=-899 "
+                           "state stop wait=10 timeout=123 xruns close=0 => 0 10 0 -885 10 7 0\n"))
+        (vec "open-retry" (cat exclusive shared configured "get-buffer " queries "=> 0 S:2,48000,2,12,1,48,192,72,7\n"))
+        (vec "rate-retry" (cat exclusive configured queries "close=0 " shared configured queries
+                            "=> 0 S:2,48000,2,12,1,48,192,80,7\n"))
+        (vec "close-failure" (cat exclusive configured queries "close=0 => -2 U:2,44100,2,12,0,48,192,80,7\n"))
+        (vec "bad-capacity" (cat exclusive "burst capacity close=0 " shared "burst capacity close=1 " failed))
+        (vec "null-builder" (cat "create create " failed))
+        (vec "null-stream" (cat exclusive shared failed))
+        (vec "error-with-stream" (cat exclusive "close=0 " shared "close=1 " failed))
+        (vec "bad-request" failed)
+        (vec "no-info" (cat exclusive configured "=> 0 E:0,0,0,0,0,0,0,0,0\n"))
+        (vec "null-lifecycle" "=> -892 12 0 0 -1 -1 0\n"))))
+
+  ;; Each mutation targets a different way the SDK glue can misapply a correct leaf result.
+  (def- sdk-mutants () -> (list sdk-mutant)
+    (list #("swap capacity and burst" "adsp_s_aa_host_buffer_request(cap, burst, h_max)"
+            "adsp_s_aa_host_buffer_request(burst, cap, h_max)" 0)
+          #("skip buffer size fallback" ": AAudioStream_getBufferSizeInFrames(s);" ": set_sz;" 1)
+          #("retry in exclusive mode" "h_max, AAUDIO_SHARING_MODE_SHARED, out_info, &s)"
+            "h_max, AAUDIO_SHARING_MODE_EXCLUSIVE, out_info, &s)" 2)
+          #("ignore exclusive close failure" "if (s && !adsp_s_aa_host_handle_ok(AAudioStream_close(s), 1)) return AA_RETRY_CLOSE_FAILED;"
+            "if (s) AAudioStream_close(s);" 3)
+          #("drop data callback forwarding" "return adsp_aa_data_callback(userData, audioData, numFrames);"
+            "(void)userData; (void)audioData; (void)numFrames; return AAUDIO_CALLBACK_RESULT_CONTINUE;" 0)))
+
+  ;; Compile the actual Android branch and link it against the fake SDK and the verified leaf.
+  (def- link-sdk-host ((cc str) (inc str) (tmp str) (src str) (obj str) (driver (list str))) -> str (!io !exec)
+    (let ((bin (sh/path-join tmp "check-sdk-host")))
+      (checked (adapter-command cc inc tmp src))
+      (checked (append (list cc (sh/path-join tmp "host.o") obj "-o" bin) driver))
+      bin))
+
+  ;; Check real execution of the shipping adapter against each scenario.
+  (def- check-sdk-cases ((bin str) (rows (list sdk-case))) -> i64 (!io !exec)
+    (if (null rows) 0
+      (let* ((row (car rows))
+             (got (checked (list bin (at row 0)))))
+        (if (not (equal got (at row 1)))
+          (error (cat "AAudio fake SDK " (at row 0) "\nexpected " (at row 1) "got " got)))
+        (check-sdk-cases bin (cdr rows)))))
+
+  ;; Require each planted C fault to compile, run and produce a wrong trace or result.
+  (def- check-sdk-mutants ((cc str) (inc str) (tmp str) (obj str) (driver (list str)) (source str)
+                           (rows (list sdk-case)) (remaining (list sdk-mutant))) -> i64 (!io !fs !exec)
+    (if (null remaining) 0
+      (let* ((m (car remaining)) (parts (s/split-str source (at m 1)))
+             (path (sh/path-join tmp "host-mutant.c"))
+             (row (nth (at m 3) rows)))
+        (if (not (fx= (len parts) 2)) (error (cat "expected one C mutation site for " (at m 0))))
+        (write-file path (string-join parts (at m 2)))
+        (let* ((bin (link-sdk-host cc inc tmp path obj driver))
+               (got (checked (list bin (at row 0)))))
+          (if (equal got (at row 1)) (error (cat "surviving AAudio C mutant: " (at m 0))))
+          (print (cat "[OK] killed AAudio C mutant: " (at m 0) " (" (at row 0) ")")))
+        (check-sdk-mutants cc inc tmp obj driver source rows (cdr remaining)))))
+
+  ;; Check the adapter's recorded layout before the driver's fixed-offset reads.
+  (def run-sdk-suite ((root str) (alien str) (host str) (cc str) (inc str) (tmp str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
+    (if-some (readelf (sh/which "readelf"))
+      (let* ((src (sh/path-join inc "adsp_aaudio_host.c"))
+             (dir (sh/path-join tmp "aaudio"))
+             (proto (sh/path-join tmp "sdk-driver.h"))
+             (driver (cons (compile-driver root alien host tmp "aaudio_host_sdk_driver" (list "--emit-header" proto))
+                           (probe/build-probe root tmp cc "aaudio_host_sdk"
+                             (list "adsp_aa_android_ops_init" "adsp_aa_android_ops_destroy"))))
+             (rows (sdk-cases)))
+        (sh/mkdir-p dir)
+        (write-file (sh/path-join dir "AAudio.h") (sdk-header (read-file proto)))
+        (let ((bin (link-sdk-host cc inc tmp src obj driver)))
+          (check-layout readelf tmp)
+          (check-sdk-cases bin rows)
+          (probe/check-trap bin "aaudio_host_sdk"))
+        (print (cat "[OK] AAudio fake SDK integration: " (str (len rows)) " scenarios"))
+        (check-sdk-mutants cc inc tmp obj driver (read-file src) rows (sdk-mutants)))
+      (progn
+        (print "[SKIP] adsp_aaudio.h layout: readelf not found")
+        (print "[SKIP] AAudio fake SDK integration: needs the layout check") 0)))
+)
