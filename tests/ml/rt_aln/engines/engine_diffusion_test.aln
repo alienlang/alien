@@ -906,7 +906,7 @@
          (old (must "legacy"
                     (d/diffusion-create (d/diffusion-session (mock-with-legacy (mock sg 80) t)) "d" 1 0 nil
                                         68719476736)))
-         (x (dit sg 80))
+         (x (dit sg 80)) (n91 (dit sg 91))
          (has-weight (lambda ((rc str)) -> (list any)
                        (let ((r (d/diffusion-create (d/diffusion-session
                                                       (mock-with-files (mock sg 80) (put (files) "has-weight" rc)))
@@ -923,6 +923,16 @@
                              (new "d" 1 1 nil 9) (new "d" 1 2 nil 9) (new "none" 1 0 nil 9) (new "d" 1 0 nil 1000000))
                        (list -1 -1 -1 -1 -7 -1 -2 -4))
                  (same "a budget above 2^60" (new "d" 1 0 nil 9223372036854775807) 0)
+                 ;; A negative budget is a bad argument, not a slab that ran out of room.
+                 (same "a negative VRAM budget" (list (new "d" 1 0 nil -1) (new "d" 1 0 nil -68719476736))
+                       (list -1 -1))
+                 ;; Only sm_90 itself gets the Hopper probe. A later minor revision keeps
+                 ;; the sm_80 module, with nothing in the Hopper slot.
+                 (same "sm_91 isn't sm_90a"
+                       (list (d/engine-state (eng n91)) (at (g/gpu-mods (d/engine-gpu (eng n91))) 3)
+                             (null (d/engine-site (eng n91))))
+                       (list 0 0 t))
+                 (ended "sm_91" n91)
                  ;; JSON numbers are strict, and a value must survive one rounding to f32, reciprocal included.
                  (same "scaling factors"
                        (list (vae "\"scaling_factor\":0.18215") (vae "\"scaling_factor\":3")
@@ -1730,6 +1740,10 @@
                     (ask "DIFFUSION_READ_MODEL_FILE" (list "f" "vae" "config.json" "100"))
                     (ask "DIFFUSION_READ_MODEL_FILE" (list "f" "tokenizer" "vocab.json" "0")))
               (list "{\"a\":0}" "ERR_IO -2" "ERR_INVALID_ARG -1" "ERR_INVALID_ARG -1"))
+        (same "the largest model file a caller may ask for"
+              (list (ask "DIFFUSION_READ_MODEL_FILE" (list "f" "tokenizer" "vocab.json" "67108864"))
+                    (ask "DIFFUSION_READ_MODEL_FILE" (list "f" "tokenizer" "vocab.json" "67108865")))
+              (list "{\"a\":0}" "ERR_INVALID_ARG -1"))
         ;; /tokenizer/vocab.json exists on this host, and its driver returns whole files whatever the limit.
         (let* ((host (with-m y
                              (mock-with-files (m-of y) (put (put (files) "/tokenizer/vocab.json" "{}") "careless" ""))))

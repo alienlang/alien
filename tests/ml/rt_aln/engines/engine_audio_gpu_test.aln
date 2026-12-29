@@ -1319,12 +1319,74 @@
         (same "prompt and new tokens" (list (decoded 444) (decoded 445)) (list short long))
         (same "edges destroy" (g/agrt-rc gone) 0) (clean-count (g/agrt-world gone)))
       0)))
+;; The public outcome of a failed load: status and diagnostic, whether the engine is poisoned or
+;; still loaded, and whether the file was closed.
+(def- load-outcome ((rt (g/AgRt Mock)) (h int)) -> (list any)
+  (let ((e (must-eng rt h)) (x (g/agrt-error rt)))
+    (list (g/agrt-rc rt) (p/agerror-code x) (p/agerror-cls x) (p/agerror-restored x) (p/agerror-msg x)
+          (o/ageng-poisoned e) (o/ageng-loaded e) (no-fd (g/agrt-world rt)))))
+;; A driver -1 during a load is a CUDA failure at every site, never an invalid argument. The
+;; driver layer uses -1 for a command it could not accept or a reply it could not trust, while
+;; the caller was already validated in full, so the first streamed chunk, the final sync after
+;; the bias and mask work, and the context push all poison exactly as transcription does.
+(def- test-load-errors () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (s0 (count-sync (mock-log (g/agrt-world a)) 0))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (delta (fx- (count-sync (mock-log (g/agrt-world loaded)) 0) s0))
+         (b (create (runtime cfg 80) cfg)) (h2 (g/agrt-out b))
+         (first (g/ag-engine-load-model (inject b "sync" 1 -1) h2 (load-req 2)))
+         (c (create (runtime cfg 80) cfg)) (h3 (g/agrt-out c))
+         (last (g/ag-engine-load-model (inject c "sync" delta -1) h3 (load-req 2)))
+         (d (create (runtime cfg 80) cfg)) (h4 (g/agrt-out d))
+         (enter (g/ag-engine-load-model (inject d "push" 1 -1) h4 (load-req 2)))
+         (want (list -90 -90 3 1 "checkpoint load failed" t nil t))
+         (f32-cfg (p/agcfg-with-opts cfg 2)) (f32 (create (runtime f32-cfg 80) f32-cfg))
+         (ts (lambda ((n i64)) -> i64
+               (g/agrt-rc (g/ag-engine-transcribe loaded h
+                                                   (p/agtransreq-with-decode (pcm-req 1 1)
+                                                                             (p/agdecode-with-max-ts (decode 1 1 0) n))
+                                                   (out-spec 1 4)))))
+         ;; A header one byte past the limit, in a file large enough to hold it.
+         (e (create (runtime cfg 80) cfg)) (h5 (g/agrt-out e))
+         (big (g/ag-engine-load-model
+                (g/agrt-with-world e (mock-with-fsize (mock-with-file (g/agrt-world e)
+                                                                       (u8-vec-set-u32 (u8-vec-make 16 0) 0 16777217))
+                                                      16777225))
+                h5 (load-req 2)))
+         (gone (g/ag-engine-destroy loaded h 4194304))
+         (gone1 (g/ag-engine-destroy first h2 4194304))
+         (gone2 (g/ag-engine-destroy last h3 4194304))
+         (gone3 (g/ag-engine-destroy enter h4 4194304))
+         (gone4 (g/ag-engine-destroy big h5 4194304)))
+    (+ (same "driver -1 on the first streamed chunk" (load-outcome first h2) want)
+       (+ (same "driver -1 on the final load sync" (load-outcome last h3) want)
+          (+ (same "driver -1 entering the load context" (load-outcome enter h4) want)
+             (+ (same "a poisoned load stays poisoned"
+                      (g/agrt-rc (g/ag-engine-transcribe first h2 (pcm-req 1 1) (out-spec 1 4))) -100)
+                (+ (same "fast FP32 logits stay unsupported" (g/agrt-rc f32) -4)
+                   (+ (same "the last timestamp" (list (ts 1500) (ts 1501)) (list 0 -1))
+                      ;; Only the eight-byte prefix was read, so the limit acted before the header.
+                      (+ (same "a header past its limit"
+                               (list (g/agrt-rc big) (count-op (mock-log (g/agrt-world big)) "read" 0)
+                                     (no-fd (g/agrt-world big)))
+                               (list -8 1 t))
+                         (+ (same "load error destroys"
+                                  (list (g/agrt-rc gone) (g/agrt-rc gone1) (g/agrt-rc gone2) (g/agrt-rc gone3)
+                                        (g/agrt-rc gone4))
+                                  (list 0 0 0 0 0))
+                            (+ (clean-count (g/agrt-world gone))
+                               (+ (clean-count (g/agrt-world gone1))
+                                  (+ (clean-count (g/agrt-world gone2))
+                                     (+ (clean-count (g/agrt-world gone3))
+                                        (clean-count (g/agrt-world gone4))))))))))))))))
 ;; Runs every suite and reports the exact check count.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((a (test-pure)) (b (test-lifecycle)) (c (test-create-edges)) (d (test-validation))
          (e (test-faults)) (f (test-mock)) (g (test-more)) (h (test-staging)) (i (test-kernel18))
          (j (test-graphs)) (k (test-io)) (l (test-lost)) (m (test-first)) (n1 (test-planmap)) (n2 (test-fd0)) (n3 (test-bursts))
          (o1 (test-fatal-close)) (o2 (test-stream-read)) (o3 (test-probe-query)) (o4 (test-fatal-scope)) (o5 (test-general-decode))
-         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail)) (o9 (test-status-codes)) (o10 (test-cmd-refusals)) (o11 (test-edges))
-         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 (+ o8 (+ o9 (+ o10 o11))))))))))))))))))))))))))))
+         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail)) (o9 (test-status-codes))
+         (o10 (test-cmd-refusals)) (o11 (test-edges)) (o12 (test-load-errors))
+         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 (+ o8 (+ o9 (+ o10 (+ o11 o12)))))))))))))))))))))))))))))
     (print (cat "engine_audio_gpu_test PASS " (str n) " checks")) 0))
