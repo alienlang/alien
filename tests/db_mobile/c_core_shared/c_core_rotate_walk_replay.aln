@@ -1,0 +1,79 @@
+;;; tests/db_mobile/c_core_shared/c_core_rotate_walk_replay.aln -- Legacy rotate-start, open-end and
+;;; eager-write replay of the rotate walk driver.
+(module c_core_shared.c_core_rotate_walk_replay
+  (import c_core_shared.walk_block :only (slot sfx put zero-slots))
+  (import c_core_shared.c_core_rotate_walk_block :only (pl rp))
+  (import c_core_shared.c_core_rotate_walk_oracle :only (ref-env ev0 ref-fatal-p ref-poison ref-write ref-pub))
+  (export ref-run)
+
+  ;; Legacy pump_rotate_log_locked after the rotate-start send: parse, canonical name, write, publish.
+  (def- ref-m0-reply ((m int)) -> int !ffi
+    (let* ((rk (ref-env m 2 0 0 0))
+           (rok (if (and (= rk 1) (or (not (= (ref-env m 4 1 (rp m 0) (rp m 1)) (pl m 3))) (not (= (ev0 m) (rp m 1))))) -2 rk)))
+      (if (not (= rok 1))
+        (progn (ref-env m 15 (if (= rok -2) (rp m 5) (+ (pl m 4) 1)) 0 0) (ref-poison m 1 -13))
+        (let ((st (ref-write m (pl m 3) (rp m 2) (rp m 3) (rp m 6) (rp m 4))))
+          (if (= st 0)
+            (ref-pub m (rp m 5))
+            (progn (ref-env m 15 (rp m 5) 0 0) (if (ref-fatal-p st) st (ref-poison m 1 -13))))))))
+
+  ;; Legacy pump_rotate_log_locked: nonce (sizing the scratch), rotate-start send, then the reply plan.
+  (def- ref-m0 ((m int)) -> int !ffi
+    (let* ((st (ref-env m 0 1 0 0)) (s1 (if (= st 0) (ref-env m 1 0 0 0) 0)))
+      (cond
+        ((not (= st 0)) st)
+        ((not (= s1 0)) (if (ref-fatal-p s1) s1 (ref-poison m 1 -13)))
+        ((not (= (ev0 m) 0)) (slot m 1174))
+        (t (ref-m0-reply m)))))
+
+  ;; Legacy prepare, then the write of an open-end reply over sequence seq.
+  (def- ref-end-write ((m int) (seq int)) -> int !ffi
+    (let ((s1 (ref-env m 6 0 0 0))) (if (= s1 0) (ref-write m seq (rp m 7) (rp m 8) (rp m 3) (rp m 2)) s1)))
+
+  ;; Legacy db_ensure_writable_materialized_locked after an accepted reply whose flow plan is 1: adopted name sequence,
+  ;; slot header generation, prepare, write, publish (poison and clear on failure).
+  (def- ref-m1-write ((m int)) -> int !ffi
+    (let ((ms (ref-env m 4 1 (rp m 5) (rp m 6))))
+      (if (or (<= ms 0) (not (= (ref-env m 5 0 (rp m 3) 0) 1)))
+        (ref-poison m 2 -2)
+        (let* ((g (ev0 m)) (_s (put m 84 ms)) (st (ref-end-write m ms)))
+          (if (= st 0) (ref-pub m g) (progn (ref-env m 15 g 0 0) (ref-poison m 2 st)))))))
+
+  ;; Legacy open-end reply verdict: the flow plan over a parsed reply, else DURABILITY_DEGRADED (degraded) or BAD_RECORD.
+  (def- ref-m1-flow ((m int)) -> int !ffi
+    (cond
+      ((not (= (ref-env m 2 0 0 0) 0)) (ref-env m 3 0 (rp m 5) (rp m 6)))
+      ((not (= (rp m 1) 0)) -9)
+      (t -2)))
+
+  ;; Legacy db_ensure_writable_materialized_locked: nonce, open-end send, parse and flow plan; a rejected reply sends
+  ;; OP-MANIFEST-FAILED for a writable 64 KiB manifest's slot generation, then poisons and clears.
+  (def- ref-m1 ((m int)) -> int !ffi
+    (let* ((s0 (ref-env m 0 0 0 0)) (st (if (= s0 0) (ref-env m 1 0 0 0) s0)))
+      (cond
+        ((not (= st 0)) st)
+        ((not (= (ev0 m) 0)) (slot m 1174))
+        (t (let ((mer (ref-m1-flow m)))
+             (if (= mer 1)
+               (ref-m1-write m)
+               (progn
+                 (if (and (not (= (rp m 0) 0)) (= (rp m 4) 65536) (= (ref-env m 5 0 (rp m 3) 0) 1)) (ref-env m 15 (ev0 m) 0 0) 0)
+                 (ref-poison m 2 (if (= mer -9) -9 -2)))))))))
+
+  ;; Legacy open_phase_end eager rotation write: engine name validity, slot header, prepare, then the write.
+  (def- ref-m2 ((m int)) -> int !ffi
+    (if (or (not (= (ref-env m 4 0 (rp m 5) (rp m 6)) 1)) (not (= (ref-env m 5 0 (rp m 3) 0) 1)))
+      -2
+      (let* ((g (ev0 m)) (st (ref-end-write m (pl m 3)))) (if (= st 0) (put m 83 g) 0) st)))
+
+  ;; Independent legacy oracle: replay the walker's drawn outcome table through the retired adm_core.c rotation plan
+  ;; for the current plan; leaves {requests, poison verdict, generation, sequence} in slots 81..84 (generation and
+  ;; sequence only on success) and its request trace at 900, and returns the plan status.
+  (def ref-run ((m int)) -> int !ffi
+    (zero-slots m 81 85)
+    (zero-slots m 1156 1175)
+    (put m 84 (pl m 3))
+    (let ((st (case (sfx m 44) (0 (ref-m0 m)) (1 (ref-m1 m)) (else (ref-m2 m)))))
+      (if (= st 0) 0 (zero-slots m 83 85))
+      st))
+)

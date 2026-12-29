@@ -1,0 +1,39 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit_statuses.aln -- Engine and seal status mapping of the leaf unit suite.
+(module wb_leaf_unit_statuses
+  (import wb_base :only (upto steps))
+  (extern-c map-status "adm_s_map_status" ((kind i64) (c i64)) -> i64)
+  (export chk-statuses)
+
+  ;; True iff engine status s means damage: 112, 207, 402 to 409, 411, 652 to 663, 706 and 914, and no other.
+  (def- corrupt-p ((s i64)) -> bool
+    (or (fx= s 112) (fx= s 207) (and (fx>= s 402) (fx<= s 411) (not (fx= s 410))) (and (fx>= s 652) (fx<= s 663)) (fx= s 706)
+        (fx= s 914)))
+
+  ;; First code of the rows (code status ...) that map-status translates otherwise; column i is the kind i.
+  (def- map-rows ((n i64) (kind i64) (col i64) (rows (list (vec i64)))) -> i64 !ffi
+    (cond ((null rows) 0) ((= (map-status kind (at (car rows) 0)) (at (car rows) col)) (map-rows n kind col (cdr rows))) (t n)))
+
+  ;; Every status that the engine and the seal library return.
+  (def chk-statuses () -> i64 !ffi
+    (steps
+      (:= rows (list (vec 0 0 0) (vec 1 -11 -11) (vec 101 -1 -1) (vec 103 -3 -3) (vec 105 -13 -13) (vec 106 -20 -1) (vec 109 -11 -11)
+                     (vec 110 -10 -10) (vec 111 -11 -11) (vec 113 -11 -11) (vec 114 -2 -2) (vec 115 -17 -17) (vec 201 -1 -1)
+                     (vec 203 -11 -11) (vec 701 -1 -1) (vec 705 -11 -11) (vec 706 -6 -6) (vec 901 -1 -1) (vec 902 -1 -1)
+                     (vec 904 -17 -17) (vec 905 -8 -8) (vec 908 -1 -3) (vec 909 -13 -13) (vec 912 -3 -3) (vec 913 -20 -20)
+                     (vec 999 -2 -2)))
+      (sub (map-rows 222 0 1 rows)) (sub (map-rows 223 1 2 rows))
+      (sub (upto 1 70000 (lambda ((s i64)) -> i64
+                           (let ((a (map-status 0 s)) (b (map-status 1 s)))
+                             (cond ((or (not (eq (= a -6) (corrupt-p s))) (>= a 0)) 222)
+                                   ((or (not (eq (= b -6) (corrupt-p s))) (>= b 0)) 223)
+                                   (t 0))))))
+      (sub (map-rows 222 0 1 (list (vec 14 -11) (vec 2 -2) (vec 401 -1) (vec 410 -11) (vec 412 -11) (vec 515 -10) (vec 516 -11)
+                                   (vec 509 -1) (vec 651 -1) (vec 903 -5) (vec 910 -17) (vec 911 -4) (vec 206 -20))))
+      (sub (map-rows 224 2 1 (list (vec -1 -1) (vec -2 -1) (vec -4 -1) (vec -5 -2) (vec -6 -5) (vec -7 -13) (vec -8 -5) (vec -9 -11)
+                                   (vec -10 -3) (vec -11 -13) (vec -12 -11) (vec -13 -11) (vec -14 -6) (vec -15 -16) (vec -18 -16)
+                                   (vec -19 -16) (vec -20 -16) (vec -101 -16) (vec -104 -16) (vec -999 -16))))
+      (:= seal (vec -17 -19 -19 -6 -2 -19 -18 -18 -6 -6 -6 -6 -6 -6 -6 -6 -6 -17 -19 -18 -6 -6 -11))
+      (sub (upto 0 23 (lambda ((i i64)) -> i64 (if (= (map-status 3 (fx- -1 i)) (at seal i)) 0 225))))
+      (is 225 (map-status 3 -101) -1 (map-status 3 -104) -11 (map-status 3 -999) -2)
+      (is 225 (map-status 4 -14) -2 (map-status 4 0) -2)))
+)

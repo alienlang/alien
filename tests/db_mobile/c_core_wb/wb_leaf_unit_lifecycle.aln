@@ -1,0 +1,72 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit_lifecycle.aln -- Creation checks, vector heap, sealed I/O
+;;; plans, store policies and checkpoint metadata of the leaf unit suite.
+(module wb_leaf_unit_lifecycle
+  (import wb_base :only (raw z raws qs q wq! wd! wb! q= each steps))
+  (extern-c create-check-editions "adm_s_create_check_editions" ((classes c-ptr) (clen i64) (ed-cnt i64)) -> i64)
+  (extern-c vec-heap-upsert "adm_s_vec_heap_upsert"
+          ((entries c-ptr) (elen i64) (sid i64) (new-b i64) (state c-ptr)) -> i64)
+  (extern-c seal-io-plan "adm_s_seal_io_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c store-log-update "adm_s_store_log_update"
+          ((mode i64) (logs c-ptr) (llen i64) (idx i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c store-policy "adm_s_store_policy" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c ckpt-meta-plan "adm_s_ckpt_meta_plan" ((man c-ptr) (seg c-ptr) (reg c-ptr) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c core-lifecycle-plan "adm_s_core_lifecycle_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c seal-lookup-seg-meta "adm_s_seal_lookup_seg_meta"
+          ((segs-base c-ptr) (segs-len i64) (ht c-ptr) (name-base c-ptr) (name-len i64) (io c-ptr)) -> i64)
+  (extern-c cstr64-ht-reindex "adm_s_cstr64_ht_reindex"
+          ((items-base c-ptr) (items-len i64) (cnt i64) (stride i64) (ht c-ptr) (ht-cap i64)) -> i64)
+  (export chk-lifecycle chk-policies)
+
+  ;; Creation checks, the vector heap table, and I/O plans of sealed files.
+  (def chk-lifecycle () -> i64 !ffi
+    (steps
+      (:= eds (raw 1888) vh (raw 64) st (qs '(0 4 0 0 0)) ov (qs '(1 4 -11 0 0)))
+      (wd! eds 0 6) (wd! eds 944 1) (is 303 (create-check-editions 0 1888 1) -1 (create-check-editions eds 1888 2) 0)
+      (wd! eds 944 3) (is 304 (create-check-editions eds 1888 2) -4) (wd! eds 944 2) (is 305 (create-check-editions eds 1888 2) -7)
+      (is 306 (vec-heap-upsert vh 64 7 100 0) 0 (vec-heap-upsert vh 64 7 100 st) 1 (q st 0) 1 (q st 2) 100)
+      (sub (each (list (vec 7 250 1 1 250 100) (vec 8 10 1 -1 -1 -1) (vec 9 10 1 -1 -1 -1) (vec 10 10 1 4 -1 -1) (vec 11 10 0 4 -1 -1)
+                       (vec 7 300 1 4 330 250))
+                 (lambda ((u (vec i64))) -> i64
+                   (if (and (= (vec-heap-upsert vh 64 (at u 0) (at u 1) st) (at u 2)) (or (= (at u 3) -1) (= (q st 0) (at u 3)))
+                            (or (= (at u 4) -1) (and (= (q st 2) (at u 4)) (= (q st 4) (at u 5)))))
+                     0 307))))
+      (is 308 (vec-heap-upsert vh 64 12 20 ov) 0 (q ov 0) 1 (q ov 2) -11)
+      (is 308 (vec-heap-upsert vh 64 7 -1 st) 1 (q st 0) 3 (q st 2) 30 (q st 4) 300)
+      (:= iv (qs '(2 1024 10)) o (raw 24))
+      (is 309 (seal-io-plan 0 0 o) -1 (seal-io-plan 0 iv 0) -1 (seal-io-plan 3 iv o) -1)
+      (is 310 (seal-io-plan 0 iv o) 0 (q o 0) 65628 (q o 1) 65536 (q o 2) 64)
+      (is 311 (seal-io-plan 1 iv o) 0 (q o 0) 1066 (q o 2) 42)
+      ;; Ledger row: active 0, sequence 8, end offset 16, appended LSN 24, flushed LSN 32.
+      (:= lg (raw 640) uv (qs '(20 5 1)) eo (raw 8) tl (raw 8))
+      (ffi-write-u8 lg 0 1) (wq! lg 8 1) (wq! lg 16 36)
+      (is 312 (store-log-update 0 0 640 0 uv eo) -1 (store-log-update 0 lg 640 0 uv eo) 0 (q eo 0) 36 (q lg 2) 56 (q lg 3) 5)
+      (is 313 (store-log-update 1 lg 640 0 (qs '(1)) tl) 0 (q tl 0) 5 (q lg 4) 5)))
+
+  ;; Store and core policies, checkpoint metadata and the sealed segment index.
+  (def chk-policies () -> i64 !ffi
+    (steps
+      (is 314 (store-policy 0 0 0) -1 (store-policy 0 (qs '(0 1 2 1 1 100 0)) 0) 5)
+      (is 315 (store-policy 1 (qs '(0 1 0 1 0 0 1 1 0)) 0) 47 (store-policy 2 (qs '(1 65536 1 1024 1)) 0) 1)
+      (is 316 (store-policy 3 (qs '(1 100 200 100)) 0) 0 (store-policy 4 (qs '(1 100 1 1 1 1 64)) 0) 1)
+      (is 317 (store-policy 5 (qs '(3 1 1 1 1)) 0) 1 (store-policy 6 (qs '(0 0 0)) 0) -5)
+      (:= m (raws 65536 "ADMN") mo (raw 48) lo (raw 24))
+      (ffi-write-u8 m 18 1) (ffi-write-u8 m 90 2)
+      (ffi-write-u8 m 100 7) (wb! m 102 "s1.adms") (wq! m 136 512) (wd! m 144 287454020)
+      (ffi-write-u8 m 172 7) (wb! m 174 "r1.adms") (wq! m 208 256) (wd! m 216 1432778632)
+      (is 318 (ckpt-meta-plan 0 (z "s1.adms") 0 (qs '(65536 7 7)) mo) 0 (ckpt-meta-plan m (z "s1.adms") 0 (qs '(65536 7 -1)) mo) 0)
+      (ok 319 (= (ckpt-meta-plan m (z "s1.adms") (z "r1.adms") (qs '(65536 7 7)) mo) 1) (q= mo 0 '(512 287454020 256 1432778632 1 2)))
+      (:= l0 (qs '(0 1 100 1 100)))
+      (is 320 (core-lifecycle-plan 0 0 lo) -1 (core-lifecycle-plan 0 l0 0) 1
+          (core-lifecycle-plan 0 (qs '(2 281474976710656 100000 0)) lo) 0)
+      (is 321 (core-lifecycle-plan 1 (qs '(0 2 0 0 10 5 8)) 0) 1 (core-lifecycle-plan 2 (qs '(1 0 0 0 7 0)) 0) 1)
+      (is 323 (core-lifecycle-plan 4 (qs '(0 0 128 1 1 0)) lo) 0 (q lo 0) 1 (q lo 1) 2 (core-lifecycle-plan 5 (qs '(1 5 10 0)) 0) 0)
+      (:= segs (raw 160) ht (raw 64) io (qs '(1 16)))
+      (wb! segs 0 "seg-1.adms") (wq! segs 64 2) (wq! segs 72 4096) (cstr64-ht-reindex segs 160 1 80 ht 16)
+      (is 324 (seal-lookup-seg-meta 0 160 ht (L "seg-1.adms") io) 0 (seal-lookup-seg-meta segs 160 ht 0 10 io) 0
+          (seal-lookup-seg-meta segs 160 ht (L "seg-1.adms") 0) 0)
+      (is 325 (seal-lookup-seg-meta segs 160 ht (L "seg-1.adms") io) 1 (q io 0) 2 (q io 1) 4096)
+      (is 326 (seal-lookup-seg-meta segs 160 0 (L "seg-1.adms") (qs '(1 16))) 0
+          (seal-lookup-seg-meta segs 160 ht (L "seg-1.adms") (qs '(1 -16))) 0
+          (seal-lookup-seg-meta segs 160 ht (L "seg-1.adms") (qs '(1 4294967312))) 0)
+      (is 327 (seal-lookup-seg-meta segs 160 ht (L "missing") (qs '(1 16))) 0)))
+)

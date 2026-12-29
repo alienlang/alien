@@ -1,0 +1,57 @@
+;;; tests/db_mobile/c_core_shared/c_core_rotate_walk_plans.aln -- Randomized rotation plan generator
+;;; and the walker-side executor of the rotate walk driver.
+(module c_core_shared.c_core_rotate_walk_plans
+  (import c_core_shared.walk_block :only (slot put put-all zero-slots copy-slots rnd look))
+  (import c_core_shared.c_core_rotate_walk_block :only (pl rp))
+  (export gen-plan apply-entry)
+
+  ;; 1 iff the walker's flow plan inputs ws[30..38) equal {1, writable, degraded, fence, slot, manifest bytes, 1, 0}.
+  (def- flow-ok ((m int)) -> bool !ffi
+    (and (= (slot m 30) 1) (= (slot m 31) (rp m 0)) (= (slot m 32) (rp m 1)) (= (slot m 33) (rp m 9))
+         (= (slot m 34) (rp m 2)) (= (slot m 35) (rp m 4)) (= (slot m 36) 1) (= (slot m 37) 0)))
+
+  ;; Apply table entry e for op to the walker caller results like the adm_core.c db_rotate_locked executor (ADMR
+  ;; refusal ws[5], reply body ws[6] and table ws[20..30), slot generation ws[7], name length ws[8], sealed header bytes
+  ;; ws[9]) and return its status (-99 when the flow plan inputs differ from the reply).
+  (def apply-entry ((m int) (e i64) (op i64)) -> int !ffi
+    (let ((st (slot m e)) (v0 (slot m (fx+ e 1))))
+      (case op
+        (1 (put m 5 (if (= st 0) v0 0)) (if (= (slot m 5) 0) st (slot m (fx+ e 2))))
+        (2 (put m 6 (pl m 5)) (copy-slots m 20 51 10) st)
+        (3 (if (flow-ok m) st -99))
+        (4 (put m 8 v0) st)
+        (5 (put m 7 (if (= st 1) v0 0)) st)
+        (11 (put m 9 v0) st)
+        (else st))))
+
+  ;; Draw a mode 0 parsed rotate-start reply {name o, n, log header o, n, slot, generation, manifest o, n} and its parse
+  ;; result (1, or -1 zeroing every span, or -2 keeping only the generation).
+  (def- gen-reply0 ((m int)) -> i64 !ffi
+    (let ((x (fxmod (rnd m) 10)) (g (fx+ 1 (fxmod (rnd m) 100000))))
+      (put-all m 51 (vec 8 (fx+ 1 (fxmod (rnd m) 63)) 80 (fxmod (rnd m) 257) (fxmod (rnd m) 2) g 400 65536 0 0))
+      (put m 50 (look (vec -1 -2) x 1))
+      (if (fx< x 2) (zero-slots m 51 61) 0)
+      (if (fx= x 1) (put m 56 g) 0)))
+
+  ;; Draw a mode 1..2 parsed open-end reply {writable, degraded, slot, manifest o, n, name o, n, log header o, n, fence}
+  ;; (mode 2 always caller-validated) and its parse result (1, or 0 keeping only the writable..manifest prefix).
+  (def- gen-reply1 ((m int) (md i64)) -> i64 !ffi
+    (let* ((x (fxmod (rnd m) 40))
+           (kind (if (fx= md 1) (look (vec 0 0 0 0 1 1 1 1 2 2 2) x 3) 3))
+           (w (if (fx= kind 0) 0 1)) (dg (if (fx= kind 1) 1 0)) (mn (if (fx= kind 2) 0 65536)))
+      (put-all m 51 (vec w dg (fxmod (rnd m) 2) 400 mn 8 (fx+ 1 (fxmod (rnd m) 63)) 80 (fx+ 36 (fxmod (rnd m) 64)) (fxmod (rnd m) 2)))
+      (if (and (fx= md 1) (fx= (fxmod (rnd m) 10) 0)) (zero-slots m 56 61) (put m 50 1))))
+
+  ;; Draw one plan into the plan slots and the walker inputs (ws[1..5), and for mode 2 ws[6] and ws[20..30)),
+  ;; resetting the loop, fill counts, and traces.
+  (def gen-plan ((m int)) -> i64 !ffi
+    (let* ((md (fxmod (rnd m) 3))
+           (sl (fxmod (rnd m) 2)) (fl (fxmod (rnd m) 2))
+           (sq (cond ((fx= md 1) 0) ((fx= (fxmod (rnd m) 50) 0) 1152921504606846975) (t (fx+ 1 (rnd m)))))
+           (g (fxmod (rnd m) 100000)))
+      (zero-slots m 0 86)
+      (put-all m 44 (vec md sl fl sq g (fx+ 65936 (fxmod (rnd m) 4000))))
+      (if (fx= md 0) (gen-reply0 m) (gen-reply1 m md))
+      (put-all m 1 (vec md (fxor sl (fx* 2 fl)) sq g))
+      (if (fx= md 2) (progn (put m 6 (pl m 5)) (copy-slots m 20 51 10)) 0)))
+)

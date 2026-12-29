@@ -1,0 +1,53 @@
+;;; tests/db_mobile/c_core_wb/wb_leaf_unit_editions.aln -- Boot ids, store names, directory scans
+;;; and edition decisions of the leaf unit suite.
+(module wb_leaf_unit_editions
+  (import wb_base :only (raw raws qs q wq! wd! str= steps))
+  (import adm_test_ffi :as tf)
+  (import wb_leaf_unit :as lu)
+  (extern-c boot-id-op "adm_s_boot_id_op"
+          ((dst-base c-ptr) (dst-len i64) (src-base c-ptr) (src-len i64) (mode i64) (flag i64)) -> i64)
+  (extern-c store-fmt-name "adm_s_store_fmt_name"
+          ((dst-base c-ptr) (dst-len i64) (mode i64) (vals c-ptr) (avoid-base c-ptr) (avoid-len i64)) -> i64)
+  (extern-c ed-scan-step "adm_s_ed_scan_step"
+          ((dn-base c-ptr) (dn-len i64) (eng-base c-ptr) (eng-len i64) (state c-ptr)) -> i64)
+  (extern-c ed-fast-slot-plan "adm_s_ed_fast_slot_plan" ((mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c open-ed-eval "adm_s_open_ed_eval" ((ed-base c-ptr) (ed-len i64) (mode i64) (vals c-ptr) (out c-ptr)) -> i64)
+  (extern-c destroy-plan-editions "adm_s_destroy_plan_editions"
+          ((classes-base c-ptr) (classes-len i64) (ed-cnt i64) (adp-cls i64) (strong-cls i64) (out-mc c-ptr)) -> i64)
+  (export chk-boot-names chk-editions)
+
+  ;; Boot ids and the names of import and export files.
+  (def chk-boot-names () -> i64 !ffi
+    (steps
+      (:= b (raws 32 "abc-123 \r\n") d (raw 8) fn (raw 96))
+      (ok 204 (= (boot-id-op b 32 0 0 0 10) 7) (str= b "abc-123"))
+      (ok 205 (= (boot-id-op d 8 b 7 1 1) 1) (str= d "abc-123"))
+      (is 206 (boot-id-op b 7 d 7 2 3) 0 (boot-id-op b 7 (L "abc-124") 2 3) 1)
+      (is 207 (boot-id-op b 0 d 0 2 0) 0 (boot-id-op b 7 d 0 2 1) 2)
+      (ok 208 (> (store-fmt-name fn 96 0 (qs (list 42 (lu/i64-min))) 0 0) 0) (str= fn "imp-42--9223372036854775808.admh"))
+      (ok 209 (> (store-fmt-name fn 96 1 (qs '(7 99)) 0 0) 0) (str= fn "vec-import-7-99"))
+      (ok 210 (= (store-fmt-name fn 96 2 (qs '(123 45)) (L ".ADM_VEC_EXP_123_45.TMP")) 1) (str= fn ".adm_vec_exp_123_45_x.tmp"))
+      (ok 211 (= (store-fmt-name fn 96 2 (qs '(123 45)) (L ".ADM_VEC_EXP_123_45_X.TMP")) 1) (str= fn ".adm_vec_exp_123_45.tmp"))))
+
+  ;; Directory scans, the fast slot choice, and what an open or a destroy decides for an edition.
+  (def chk-editions () -> i64 !ffi
+    (steps
+      (:= eng (raw 2048) st (qs '(0 0 0 0 6 0)) fv (qs '(1 1 0 0 1 1 1)))
+      (ok 212 (= (ed-scan-step (L "manifest.0") eng 2048 st) 0) (not (= (fxand (tf/i64-of (q st 0)) 32) 0)) (= (q st 1) 1))
+      (wq! st 32 0) (wq! st 40 9)
+      (is 213 (ed-scan-step (L "seg-9-0.adms") eng 2048 st) 1 (q st 3) 9 (q st 1) 2)
+      (is 214 (ed-fast-slot-plan 0 (qs '(1 1 10 5 10 6)) 0) 1) (is 215 (ed-fast-slot-plan 1 fv 0) 1)
+      (wq! fv 32 0) (is 216 (ed-fast-slot-plan 1 fv 0) -1)
+      ;; A stable edition: created (288) and stable (576) records and manifest.0 (864) agree on mode, class and budget.
+      (:= eds (raw 1888) eo (raw 24) fo (raw 16) mc (raw 4))
+      (wd! eds 0 3) (ffi-write-u8 eds 283 1) (ffi-write-u8 eds 568 1) (ffi-write-u8 eds 857 1)
+      (ffi-write-u8 eds 288 1) (ffi-write-u8 eds 289 1) (wq! eds 296 1024)
+      (ffi-write-u8 eds 576 1) (ffi-write-u8 eds 577 1) (wq! eds 584 1024)
+      (wq! eds 864 5) (ffi-write-u8 eds 872 1) (ffi-write-u8 eds 873 1) (wq! eds 880 1024)
+      (is 217 (open-ed-eval eds 944 0 0 eo) 0 (q eo 0) 5 (q eo 2) 1)
+      (is 218 (open-ed-eval 0 0 1 (qs '(0 1 0 1 1 0 0)) fo) -8 (q fo 0) 1 (q fo 1) 0)
+      (wd! eds 944 6)
+      (is 219 (destroy-plan-editions eds 1888 2 -1 2 mc) 1)
+      (is 220 (destroy-plan-editions eds 1888 2 0 2 mc) -8 (destroy-plan-editions eds 1888 2 256 2 mc) -1)
+      (is 221 (destroy-plan-editions eds 1888 2 1 2 mc) 0 (ffi-read-u8 mc 0) 1 (ffi-read-u8 mc 1) 1)))
+)

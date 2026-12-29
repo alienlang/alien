@@ -1,0 +1,63 @@
+;;; tests/db_mobile/c_core_shared/c_core_rotate_walk_oracle.aln -- Independent legacy oracle of the
+;;; rotate walk driver: a transcription of the retired adm_core.c rotation plan.
+(module c_core_shared.c_core_rotate_walk_oracle
+  (import c_core_shared.walk_block :only (slot sfx put put4 copy-slots))
+  (import c_core_shared.c_core_rotate_walk_block :only (pl tab-slot))
+  (extern-c c-fatal "adm_s_rotate_err_is_fatal" ((st i64)) -> i64)
+  (export ref-env ev0 ref-fatal-p ref-poison ref-write ref-pub)
+
+  ;; Oracle request: record {op, a, b, c} in the oracle trace (first 64), bump the request count (81) and the per-op
+  ;; replay cursor (1156 + op), and return the op's next drawn outcome status with its v0 and v1 in slots 1173..1174,
+  ;; or -98 (keeping v0 and v1) once the walker never drew that many requests of op.
+  (def ref-env ((m int) (op i64) (a int) (b int) (c int)) -> int !ffi
+    (let* ((n (sfx m 81)) (k (sfx m (fx+ 1156 op))) (e (tab-slot op k)))
+      (if (fx< n 64) (put4 m (fx+ 900 (fx* n 4)) op a b c) 0)
+      (put m 81 (fx+ n 1))
+      (put m (fx+ 1156 op) (fx+ k 1))
+      (if (fx>= k (sfx m (fx+ 64 op))) -98 (progn (copy-slots m 1173 (fx+ e 1) 2) (slot m e)))))
+
+  ;; Oracle v0 of the last replayed outcome.
+  (def ev0 ((m int)) -> int !ffi (slot m 1173))
+
+  ;; True iff st is a fatal rotation status per the real adm_s_rotate_err_is_fatal leaf.
+  (def ref-fatal-p ((st int)) -> bool !ffi (not (= (c-fatal st) 0)))
+
+  ;; Oracle poison: record verdict pv (slot 82) and return st.
+  (def ref-poison ((m int) (pv i64) (st int)) -> int !ffi (put m 82 pv) st)
+
+  ;; Oracle flush under the flush flag once status s is 0.
+  (def- ref-flush ((m int) (s int)) -> int !ffi (if (and (= s 0) (not (= (pl m 2) 0))) (ref-env m 8 0 0 0) s))
+
+  ;; Legacy unsealed rotation write: plain log header, flush under the flush flag, then manifest slot ts.
+  (def- ref-plain ((m int) (lo int) (ln int) (mo int) (ts int)) -> int !ffi
+    (let ((s (ref-flush m (ref-env m 7 0 lo ln)))) (if (= s 0) (ref-env m 9 0 mo ts) s)))
+
+  ;; Legacy sealed log header: 24-byte salt, then the sealed header of seq (CORRUPT unless exactly 100 bytes).
+  (def- ref-sealed-hdr ((m int) (seq int) (lo int) (ln int)) -> int !ffi
+    (let* ((s1 (ref-env m 10 0 0 0)) (s2 (if (= s1 0) (ref-env m 11 seq lo ln) s1)))
+      (if (and (= s2 0) (not (= (ev0 m) 100))) -6 s2)))
+
+  ;; Legacy sealed manifest: salt pairs, sealed manifest, sealed header write, flush, slot ts, then the salt commit.
+  (def- ref-sealed-body ((m int) (seq int) (mo int) (ts int)) -> int !ffi
+    (let* ((np (ref-env m 12 seq mo 0))
+           (s1 (if (< np 0) np (ref-env m 13 0 mo np)))
+           (s3 (ref-flush m (if (= s1 0) (ref-env m 7 1 0 0) s1)))
+           (s4 (if (= s3 0) (ref-env m 9 1 0 ts) s3)))
+      (if (= s4 0) (ref-env m 14 seq 0 np) 0)
+      s4))
+
+  ;; Legacy rotate_write_log_and_manifest_locked over log header {lo, ln} and manifest mo into slot ts.
+  (def ref-write ((m int) (seq int) (lo int) (ln int) (mo int) (ts int)) -> int !ffi
+    (if (= (pl m 1) 0)
+      (ref-plain m lo ln mo ts)
+      (let ((st (ref-sealed-hdr m seq lo ln))) (if (= st 0) (ref-sealed-body m seq mo ts) st))))
+
+  ;; Legacy db_publish_rotated_log_locked for generation g: mode 0 passes a fatal status through, else poison and clear
+  ;; (mode 0 with POISONED); success records g (slot 83).
+  (def ref-pub ((m int) (g int)) -> int !ffi
+    (let ((st (ref-env m 16 g 0 0)) (m0 (= (pl m 0) 0)))
+      (cond
+        ((= st 0) (put m 83 g) st)
+        ((and m0 (ref-fatal-p st)) st)
+        (t (ref-poison m 2 (if m0 -13 st))))))
+)
