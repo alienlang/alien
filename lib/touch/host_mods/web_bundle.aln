@@ -67,12 +67,13 @@
   ;; True when a trimmed line is empty or a // comment.
   (def- blank-line? ((tln str)) -> bool
     (if (fx< (len tln) 2) (fx= (len tln) 0) (fx= (bytes-u16-at tln 0) 12079)))
-  ;; Strip line-level // comments and blank lines outside multi-line template literals.
-  (def- strip-lines-loop ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
-    (if (null lines) (reverse acc)
+  ;; Emit kept lines directly, without allocating a second list of lines.
+  (def- strip-lines-loop ((lines (list str)) (in-tmpl bool) (first bool) (sb !strbuf)) -> str
+    (if (null lines) (strbuf-to-str sb)
       (let* ((raw (car lines)) (tln (if in-tmpl raw (str-trim raw))))
-        (if (and (not in-tmpl) (blank-line? tln)) (strip-lines-loop (cdr lines) nil acc)
-          (strip-lines-loop (cdr lines) (tmpl-after raw in-tmpl) (cons tln acc))))))
+        (if (and (not in-tmpl) (blank-line? tln)) (strip-lines-loop (cdr lines) nil first sb)
+          (let (((sep !strbuf) (if first sb (strbuf-push-byte! sb 10))))
+            (strip-lines-loop (cdr lines) (tmpl-after raw in-tmpl) nil (strbuf-push-str! sep tln)))))))
   ;; Join a list of lines with "\n" while preserving empty lines verbatim (linear !strbuf).
   (def- join-lines-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
     (if (null xs) (strbuf-to-str sb)
@@ -81,7 +82,7 @@
         (join-lines-loop (cdr xs) nil s2))))
   ;; Strip blank lines and leading // comment lines while preserving multi-line template literals.
   (def strip-js-comments ((src str)) -> str
-    (cat (join-lines-loop (strip-lines-loop (str-split-lines src) nil nil) t (strbuf-new 256)) "\n"))
+    (cat (strip-lines-loop (str-split-lines src) nil t (strbuf-new 256)) "\n"))
   ;; True when trimmed line is the canonical AM namespace re-export (`export { AM };` or compact `export {AM};`).
   (def- export-am-line? ((ln str)) -> bool
     (or (equal ln "export { AM };") (equal ln "export {AM};")))
@@ -147,11 +148,10 @@
         (if (or (equal nm "") (and (not keep-am) (equal nm "AM")))
           (prune-unused-am-names (cdr names) keep-am acc)
           (prune-unused-am-names (cdr names) keep-am (cons nm acc))))))
-  ;; Rewrite local "./am_web_<mod>.mjs" imports into IIFE destructuring and verify named exports exist.
-  (def- rewrite-import-line ((ln str) (exports-by-mod (map str (map str bool))) (keep-am bool)) -> (res/Result str str)
-    (let ((from-pos (if (str-starts-with ln "import ") (str-index-of ln " from \"./am_web_") -1)))
+  ;; Rewrite an import/export line, checking named imports before emitting IIFE destructuring.
+  (def- rewrite-import-line ((ln str) (exports-by-mod (map str (map str bool))) (keep-am bool) (import? bool)) -> (res/Result str str)
+    (let ((from-pos (if import? (str-index-of ln " from \"./am_web_") -1)))
       (cond
-        ((not (or (str-starts-with ln "export ") (str-starts-with ln "import "))) (res/Ok ln))
         ((>= from-pos 0)
          (let* ((rest (sub ln (fx+ from-pos 16) (len ln)))
                 (dot (str-index-of rest ".mjs\""))
@@ -173,7 +173,7 @@
                        (res/Ok "")
                        (res/Ok (cat "const {" (str-join-nonempty kept ",") "}=" mv ";"))))))))
              (t (res/Err (cat "web_bundle: unsupported import binding: " ln))))))
-        ((str-starts-with ln "import ")
+        (import?
          (res/Err (cat "web_bundle: unsupported import form: " ln)))
         ((export-am-line? ln) (res/Ok ""))
         ((or (str-starts-with ln "export const ")
@@ -194,11 +194,11 @@
           (let ((tln (str-trim raw)))
             (if (blank-line? tln)
               (rewrite-lines (cdr lines) nil exports-by-mod keep-am acc)
-              (let ((nxt (tmpl-after raw nil)))
-                (let-result ((rw (rewrite-import-line tln exports-by-mod keep-am)))
-                  (if (equal rw "")
-                    (rewrite-lines (cdr lines) nxt exports-by-mod keep-am acc)
-                    (rewrite-lines (cdr lines) nxt exports-by-mod keep-am (cons rw acc)))))))))))
+              (let ((nxt (tmpl-after raw nil)) (import? (str-starts-with tln "import ")))
+                (if (or import? (str-starts-with tln "export "))
+                  (let-result ((rw (rewrite-import-line tln exports-by-mod keep-am import?)))
+                    (rewrite-lines (cdr lines) nxt exports-by-mod keep-am (if (equal rw "") acc (cons rw acc))))
+                  (rewrite-lines (cdr lines) nxt exports-by-mod keep-am (cons tln acc))))))))))
   ;; Convert a list of exported identifier names into a lookup set.
   (def- list-to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
     (if (null xs) m (list-to-set (cdr xs) (put m (car xs) t))))
@@ -1297,8 +1297,9 @@
         (if (= (len id) 0) nil
           (parse-export-am-alias-items (cdr items) (cons (cons id it) acc))))))
   ;; Parse top-level "export const <id1> = AM.<fn1>[, ...];" -> list of (id . raw-item) or nil.
+  ;; Both recognized alias forms require the literal AM. prefix; skip other declarations before splitting.
   (def- parse-export-am-aliases ((ln str)) -> (list (pair str str))
-    (if (and (str-starts-with ln "export const ") (str-ends-with ln ";"))
+    (if (and (str-starts-with ln "export const ") (str-ends-with ln ";") (str-contains ln "AM."))
       (let ((body (str-trim (sub ln 13 (fx- (len ln) 1)))))
         (parse-export-am-alias-items (split-top-comma body 0 0 0 nil) nil))
       nil))
