@@ -67,6 +67,23 @@
               (make-VecMetaCase "vec-meta-tid-out-of-i61" (cat (vec-meta-header inc sid too-high max-bytes) prefix) nil)
               (make-VecMetaCase "vec-meta-max-bytes-out-of-i61" (cat (vec-meta-header inc sid tid too-low) prefix) nil)))))
 
+  ;; A zero capacity asks for the length, while a negative one is out of range. Closing tells an
+  ;; unknown handle from one that doesn't fit an i61. No refusal changes the table.
+  (def- test-ffi-ranges () -> bool
+    (let* ((opened (sl/ffi-table-open (sl/ffi-table-empty 1) 100)) (h (cdr opened))
+           (resp (sc/mv-ok-resp (wire/one-int 77)))
+           (tab (car (sl/ffi-table-commit-exec (car opened) h 101 resp nil)))
+           (closed (lambda ((handle int) (code i64)) -> bool
+                     (let ((r (sl/ffi-table-close tab handle)))
+                       (and (fx= (cdr r) code) (equal (car r) tab))))))
+      (and (fx/chk "read capacity 0 reports the length"
+             (equal (sl/ffi-table-check-read tab h 0) (cons (fx- 0 (len resp)) "")))
+           (fx/chk "read capacity -1 is out of range"
+             (equal (sl/ffi-table-check-read tab h -1) (cons (sl/ADM-ABI-ERR-RANGE) "")))
+           (fx/chk "close of an unknown handle" (funcall closed 99 (sl/ADM-ABI-ERR-BAD-HANDLE)))
+           (fx/chk "close of a handle above i61"
+             (funcall closed (+ 1152921504606846975 1) (sl/ADM-ABI-ERR-RANGE))))))
+
   ;; Verify open, Idle/Pending/Poisoned transitions, short-read -len, double-close, cap-full, and out-of-i61 rejection.
   (def test-ffi-slot () -> bool
     (let* ((t0 (sl/ffi-table-empty 2)) (o1 (sl/ffi-table-open t0 100)) (h1 (cdr o1))
@@ -111,7 +128,56 @@
                                            (fx= (sl/ffislot-payload after) 101)))))
            (fx/chk "replace-gone" (fx= (car rep-gone) (sl/ADM-ABI-ERR-BAD-HANDLE)))
            (fx/chk "replace-pois" (fx= (car rep-pois) (sl/ADM-ABI-ERR-POISONED)))
-           (test-ffi-vec-meta))))
+           (test-ffi-vec-meta) (test-ffi-ranges))))
+
+  ;; Check the rows, the continuation flag and the next key of a row query.
+  (def- check-rows ((label str) (msg pr/Msg) (rows (vec pr/Mv)) (more bool) (next i64)) -> bool
+    (let ((xs (sc/mv-as-list (pr/msg-body msg))))
+      (fx/chk label (and (wire/ok msg) (not (null xs)) (fx= (vec-len xs) 7)
+                         (equal (vec-ref xs 2) (pr/MvList rows))
+                         (equal (vec-ref xs 3) (pr/MvBool more))
+                         (equal (vec-ref xs 4) (pr/MvInt next))))))
+
+  ;; Comparison, sort key and key cursor as the wire sends them, over scores 10, 20, 30 and NULL:
+  ;; <= keeps the equal row that < drops, the flag for NULL is separate from the direction, and the
+  ;; key of a cursor counts only when its flag is set.
+  (def- test-query-wire () -> bool
+    (let* ((created (car (fx/c-call (fx/core-state) (wire/fast-notes "saltQ001"))))
+           (nul (pr/MvNull)) (yes (pr/MvBool t)) (no (pr/MvBool nil))
+           (row1 (wire/note-row-mv 1 "a" 10)) (row2 (wire/note-row-mv 2 "b" 20))
+           (row3 (wire/note-row-mv 3 "c" 30))
+           (row4 (pr/MvList (vec (pr/MvInt 4) (pr/MvList (vec (pr/MvInt 4) (pr/MvStr "d") nul)))))
+           (insert (lambda ((row pr/Mv)) -> pr/Mv (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) row))))
+           (ops (vec (funcall insert row1) (funcall insert row2) (funcall insert row3)
+                     (funcall insert row4)))
+           (st (fx/flush fx/c-call (car (fx/c-call created (wire/write ops))) 1))
+           (ask (lambda ((pred pr/Mv) (sorts pr/Mv) (page pr/Mv)) -> pr/Msg
+                  (cdr (fx/c-call st (wire/query (wire/rows pred sorts page nul))))))
+           (score (lambda ((test (list i64))) -> pr/Msg
+                    (funcall ask (sc/i64-list-to-mv test) nul nul)))
+           (sorted (lambda ((desc pr/Mv) (nulls-last pr/Mv)) -> pr/Msg
+                     (funcall ask nul
+                       (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) desc nulls-last)))) nul)))
+           (after-1 (lambda ((has-key pr/Mv)) -> pr/Msg
+                      (funcall ask nul nul
+                        (pr/MvList (vec (pr/MvInt 1) has-key (pr/MvInt 1) (pr/MvInt 2)))))))
+      (and (check-rows "score < 20" (funcall score (list 3 2 20)) (vec row1) nil 1)
+           (check-rows "score <= 20" (funcall score (list 4 2 20)) (vec row1 row2) nil 2)
+           (check-rows "ascending, NULL first" (funcall sorted no no)
+             (vec row4 row1 row2 row3) nil 3)
+           (check-rows "ascending, NULL last" (funcall sorted no yes)
+             (vec row1 row2 row3 row4) nil 4)
+           (check-rows "descending, NULL first" (funcall sorted yes no)
+             (vec row4 row3 row2 row1) nil 1)
+           (check-rows "descending, NULL last" (funcall sorted yes yes)
+             (vec row3 row2 row1 row4) nil 4)
+           (check-rows "cursor after key 1" (funcall after-1 yes) (vec row2 row3) t 3)
+           (check-rows "cursor without a key" (funcall after-1 no) (vec row1 row2) t 2)
+           (fx/check-statuses (sc/STATUS-BAD-REQUEST)
+             (cons "<= without a value" (funcall score (list 4 2)))
+             (list (cons "integer as direction flag" (funcall sorted (pr/MvInt 1) no))
+                   (cons "integer as NULL flag" (funcall sorted no (pr/MvInt 1)))
+                   (cons "integer as cursor flag" (funcall after-1 (pr/MvInt 0))))))))
 
   ;; Verify create, new-id, intra-batch/staged duplicate-key, synced tombstone insert guard (M4/Sol#3),
   ;; held out-of-order OP-FLUSHED (Sol#10), queries, aggregates, and live query SHA-256 dedup.
@@ -154,7 +220,8 @@
            (fx/chk "poll1" (fx= (fx/list-sublen (cdr r-poll1) 0) 1))
            (fx/chk "sres1" (and (wire/ok (cdr r-sres1)) (fx/list-bool (cdr r-sres1) 0)))
            (fx/check-count "qf" (cdr r-qf) 2 1) (fx/check-ok "qa" (cdr r-qa))
-           (fx/check-ok "cb" (cdr r-cb)) (fx/check-count "cf" (cdr r-cf) 0 1))))
+           (fx/check-ok "cb" (cdr r-cb)) (fx/check-count "cf" (cdr r-cf) 0 1)
+           (test-query-wire))))
 
   ;; Try OPEN-BEGIN under core from the supplied manifest.
   (def- begin-core-open ((st core/CoreState) (manifest str) (handle i64)) -> pr/Msg
