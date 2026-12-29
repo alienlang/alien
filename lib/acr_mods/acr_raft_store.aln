@@ -3,11 +3,18 @@
 ;;;   - Atomic temp-file + fdatasync + rename + fsync-dir persistence for hard state (meta.bin)
 ;;;     and compacted snapshots (snap.bin, including snapshot membership voters and KV map).
 ;;;   - CRC32C-framed binary write-ahead log (wal.bin) recording hard state, appended log entries,
-;;;     and conflict truncations with fdatasync before returning.
-;;;   - Safe crash replay distinguishing incomplete/corrupted trailing records (safely truncated
-;;;     without losing committed prefix) from corrupted earlier frames (rejected loudly).
-;;;   - Actor-isolated storage coordinator (RaftStoreMsg) so lib/acr_raft.aln core APIs keep their
-;;;     pure !actors effect signature while persistent clusters get full disk durability.
+;;;     and conflict truncations with fdatasync before returning. An append of many bytes is several frames. When one of them
+;;;     fails, all are cut off again; when that fails too, the log is closed until the next start.
+;;;   - A lock (LOCK) for as long as a node is open. A second store on the directory is refused and can write nothing there,
+;;;     and so is a file system without flock. Whoever deletes LOCK while a node is open lets a second one in.
+;;;   - A start that cuts off only what an append leaves that never finished, says so, and refuses all other damage without a
+;;;     change to a file. One case nobody can tell apart: damage to the last frame that looks just like such an append (zeros
+;;;     from its checksum to the end, or both of its lengths too long) costs that frame, although it was acknowledged.
+;;;   - Limits: 64 MiB for one entry and for a snapshot, and 240 MiB of log for the writes of clients. What is over them is
+;;;     refused, never acknowledged. Votes, and entries that the leader has already, fit at any length. A start reads a log of
+;;;     any length, but no frame above 64 MiB: none was ever written.
+;;;   - Actor-isolated storage coordinator (RaftStoreMsg): lib/acr_raft.aln keeps its !actors effect, except where a
+;;;     persistent cluster starts, since the store says on standard error what it refuses or cuts off.
 
 (module acr_raft_store
   (export
@@ -19,7 +26,7 @@
     RaftStoreMsg StoreInitNode StoreSaveMeta StoreAppend StoreTruncate StoreSaveSnap
     StoreCloseNode StoreShutdown
     voters-init voters-has voters-add voters-rem parse-node-id map-copy-range map-drop-range
-    raft-store-node-dir raft-store-recover-dir raft-store-actor-start)
+    raft-store-client-id raft-store-node-dir raft-store-recover-dir raft-store-recover-by raft-store-actor-start)
   (import result)
 
   ;; ---------------------------------------------------------------------------
@@ -329,6 +336,21 @@
            ((u1 !u8-vec) (u8-vec-set-u32 (u8-put-voters! u0 20 snap-voters) o-kv (u32-be-word nks))))
       (seal-crc-u8! (u8-put-kv! u1 (fx+ o-kv 4) kv ks) tot)))
 
+  ;; Longest frame: it is written as one string, and a string holds 64 MiB.
+  (def- MAX-FRAME-BYTES () -> i64 67108864)
+  ;; Bytes of wal.bin that a start holds as one string: this many, or one frame that is longer, or the end of the file, but
+  ;; never more than MAX-PIECE-BYTES.
+  (def- WINDOW-BYTES () -> i64 134217728)
+  (def- MAX-PIECE-BYTES () -> i64 268435456)
+  ;; Bytes of wal.bin from which on a leader takes no more writes of clients. A node takes a snapshot long before that, unless
+  ;; its keys and values don't fit into one; then the log would grow for ever. All else is taken at any length: a cluster
+  ;; needs votes and the empty entry of a new leader, and a follower everything that its leader has.
+  (def- LOG-FULL-BYTES () -> i64 251658240)
+  ;; Bytes of entries that go into one frame, unless one entry alone has more, and the most that one entry can have: a frame
+  ;; is one string, and a string holds 64 MiB.
+  (def- FRAME-ENTRY-BYTES () -> i64 16777216)
+  (def- MAX-ENTRY-BYTES () -> i64 67108800)
+
   ;; Encode WAL header bytes ("RWL2" + u32 version 2) for chained header-covered CRC32C framing.
   (def- wal-header () -> str (cat "RWL2" (bytes-u32 (u32-be-word 2))))
 
@@ -378,20 +400,17 @@
             ((fx= w n) t)
             (t (pwrite-all fd (sub data w n) (fx+ off w))))))))
 
-  ;; Append all bytes of data to an O_APPEND fd and fdatasync; on short write or fsync failure,
-  ;; truncate back to the pre-write size so partial bytes never remain mid-WAL.
-  (def- append-sync ((fd i64) (data str)) -> bool !fs
-    (let ((n (len data)))
-      (if (fx= n 0) t
-        (let ((pre-sz (fd-size fd)))
-          (if (fx< pre-sz 0) nil
-            (let ((w (fd-write-append fd data)))
-              (if (and (fx= w n) (fx>= (fd-fdatasync fd) 0))
-                t
-                (progn
-                  (fd-ftruncate fd pre-sz)
-                  (fd-fdatasync fd)
-                  nil))))))))
+  ;; Cut fd back to size bytes. nil when nobody can say whether that is on disk.
+  (def- cut-back ((fd i64) (size i64)) -> bool !fs (and (fx>= (fd-ftruncate fd size) 0) (fx>= (fd-fdatasync fd) 0) (fx= (fd-size fd) size)))
+
+  ;; Append all bytes of data to an O_APPEND fd and fdatasync: 1. On a short write or a failed sync the file is cut back to
+  ;; what it was: 0. When that fails too, bytes that nobody has acknowledged can stay: -1, and nothing may go behind them.
+  (def- append-sync ((fd i64) (data str)) -> i64 !fs
+    (let* ((n (len data)) (pre-sz (if (fx= n 0) 0 (fd-size fd))))
+      (cond ((fx= n 0) 1)
+            ((fx< pre-sz 0) 0)
+            ((and (fx= (fd-write-append fd data) n) (fx>= (fd-fdatasync fd) 0)) 1)
+            (t (if (cut-back fd pre-sz) 0 -1)))))
 
   ;; Atomically write data to path via temp file -> pwrite -> fdatasync -> rename -> fsync-dir.
   (def- write-atomic ((dir str) (path str) (data str)) -> (Result bool str) (!fs !try)
@@ -419,10 +438,16 @@
         (if (fx<= got 0) (strbuf-to-str sb)
           (pread-chunks-fd fd (fx+ off got) sz (strbuf-push-slice! sb chunk 0 got))))))
 
-  ;; Entry wrapper allocating unique !strbuf for >64 MiB chunked fd-pread without lambda capture.
-  (def- pread-fd-large ((fd i64) (sz i64)) -> str (!fs)
-    (let (((sb !strbuf) (strbuf-new sz)))
-      (pread-chunks-fd fd 0 sz sb)))
+  ;; Entry wrapper allocating unique !strbuf for >64 MiB chunked fd-pread of [off, end) without lambda capture.
+  (def- pread-fd-large ((fd i64) (off i64) (end i64)) -> str (!fs)
+    (let (((sb !strbuf) (strbuf-new (fx- end off))))
+      (pread-chunks-fd fd off end sb)))
+
+  ;; Bytes [off, end) of fd, or an error when they aren't all there.
+  (def- read-part ((fd i64) (off i64) (end i64)) -> (Result str str) (!fs !try)
+    (match (from-try (xa-try (lambda () -> str (if (fx<= (fx- end off) 67108864) (fd-pread fd (fx- end off) off) (pread-fd-large fd off end)))))
+      ((Ok d) (if (fx= (len d) (fx- end off)) (Ok d) (Err "wal.bin can't be read")))
+      ((Err _) (Err "wal.bin can't be read"))))
 
   ;; Read entire regular file via single open+fstat+pread+close (chunked via 256 MiB strbuf if >64 MiB): only ENOENT (-2) yields (Ok nil).
   (def- read-optional-file ((path str)) -> (Result (? str) str) (!fs !try)
@@ -436,7 +461,7 @@
                ((fx< sz 0) (progn (fd-close fd) (Err (cat "fstat failed: " path))))
                (t (let* ((r (xa-try (lambda () -> str
                                       (if (fx<= sz 67108864) (fd-pread fd sz 0)
-                                        (pread-fd-large fd sz)))))
+                                        (pread-fd-large fd 0 sz)))))
                          (_ (fd-close fd)))
                     (if (and (vecp r) (eq (at r 0) 'ok)) (Ok (at r 1)) (Err (cat "read failed: " path)))))))))))
 
@@ -505,7 +530,7 @@
           (let* ((rlen (dec-u32 data pos))
                  (rend (fx+ (fx+ pos 8) rlen)))
             (cond
-              ((or (fx< rlen 1) (fx> rlen 33554432) (fx> rend n)) nil)
+              ((or (fx< rlen 1) (fx> rlen (MAX-FRAME-BYTES)) (fx> rend n)) nil)
               ((fx= ty 3) (fx= rlen 9))
               ((fx= ty 1)
                (and (fx>= rlen 22)
@@ -554,25 +579,42 @@
                (valid-frame-chain-p data rend n rcrc (fx+ frames 1) budget1)
                (cons 'miss budget1))))))))
 
-  ;; Bounded forward scan for a contiguous chain of chained-CRC WAL frames ending at exact EOF n.
-  (def- has-valid-frame-after-loop ((data str) (pos i64) (n i64) (prev-crc i64)
+  ;; Whether the plausible frame at pos belongs to this log, without a word about the checksum in front of it, which can be
+  ;; damaged: 'found when the frame behind it continues its checksum. The last frame has none behind it. Then an append of
+  ;; entries that go on behind entry last counts, and a vote in term tm or later, when it is well-formed and ends the file.
+  (def- linked-frame-p ((data str) (pos i64) (n i64) (last i64) (tm i64) (budget i64)) -> (pair sym i64)
+    (let* ((b (fx+ pos 8)) (e (fx+ b (dec-u32 data pos))))
+      (cond
+        ((fx= e n)
+         (cons (if (and (valid-wal-body-p data b e)
+                        (case (byte data b) (1 (fx>= (dec-u60 data (fx+ b 1)) tm)) (2 (and (fx> (dec-u32 data (fx+ b 1)) 0) (fx> (dec-u60 data (fx+ b 13)) last))) (else nil)))
+                 'found 'miss) budget))
+        ((not (frame-header-plausible-p data e n)) (cons 'miss budget))
+        (t (let ((rlen (dec-u32 data e)))
+             (cond ((fx< budget rlen) (cons 'budget-exhausted 0))
+                   ((and (fx= (wal-body-crc-slice (dec-u32 data (fx+ pos 4)) rlen data (fx+ e 8) (fx+ (fx+ e 8) rlen)) (dec-u32 data (fx+ e 4))) (valid-wal-body-p data (fx+ e 8) (fx+ (fx+ e 8) rlen))) (cons 'found budget))
+                   (t (cons 'miss (fx- budget rlen)))))))))
+
+  ;; Bounded forward scan for a chain of chained-CRC WAL frames that continues prev-crc and ends at exact EOF n, or for frames
+  ;; that linked-frame-p knows.
+  (def- has-valid-frame-after-loop ((data str) (pos i64) (n i64) (prev-crc i64) (last i64) (tm i64)
                                     (crc-budget i64) (steps-left i64)) -> sym
     (cond
       ((fx> (fx+ pos 9) n) 'none)
       ((or (fx<= steps-left 0) (fx<= crc-budget 0)) 'budget-exhausted)
       ((not (frame-header-plausible-p data pos n))
-       (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc crc-budget (fx- steps-left 1)))
+       (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc last tm crc-budget (fx- steps-left 1)))
       (t
-       (let ((res (valid-frame-chain-p data pos n prev-crc 0 crc-budget)))
+       (let* ((r1 (valid-frame-chain-p data pos n prev-crc 0 crc-budget)) (res (if (eq (car r1) 'miss) (linked-frame-p data pos n last tm (cdr r1)) r1)))
          (cond
            ((eq (car res) 'found) 'found)
            ((eq (car res) 'budget-exhausted) 'budget-exhausted)
-           (t (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc (cdr res) (fx- steps-left 1))))))))
+           (t (has-valid-frame-after-loop data (fx+ pos 1) n prev-crc last tm (cdr res) (fx- steps-left 1))))))))
 
-  ;; Scan [pos, n - 9] for a contiguous chain of chained-CRC WAL frames ending cleanly at exact EOF n.
+  ;; has-valid-frame-after-loop over [pos, n - 9], behind entry last and in term tm.
   ;; Budgets scale linearly with file length n (steps=n, crc=n+32 MiB) and fail closed if exhausted.
-  (def- has-valid-frame-after ((data str) (pos i64) (n i64) (prev-crc i64)) -> sym
-    (has-valid-frame-after-loop data pos n prev-crc (fx+ n 33554432) n))
+  (def- has-valid-frame-after ((data str) (pos i64) (n i64) (prev-crc i64) (last i64) (tm i64)) -> sym
+    (has-valid-frame-after-loop data pos n prev-crc last tm (fx+ n 33554432) n))
 
   ;; Spill monotonic reverse WalEntry list mlog into affine !map m when an overwrite, gap, or truncate occurs.
   ;; Insert oldest-to-newest (reversed first) or in any order since all indices in mlog are strictly distinct.
@@ -585,15 +627,70 @@
                                (snap-idx i64) (last-idx i64)) -> (list WalEntry)
     (if use-map (collect-post-snap log snap-idx last-idx) (reverse mlog)))
 
-  ;; Classify a bad frame at off as torn tail or mid-WAL corruption, failing closed on scan budget.
+  ;; True when s[i..n) holds only zeros.
+  (def- all-zero-p ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t) ((fx= (byte s i) 0) (all-zero-p s (fx+ i 1) n)) (t nil)))
+
+  ;; True when s[off..end) can begin the last rem entries of a frame body that ends at bend, behind end. Every length that
+  ;; is there has to leave room for the rest, and the last one has to end at bend.
+  (def- entries-begin-p ((s str) (off i64) (end i64) (bend i64) (rem i64)) -> bool
+    (cond
+      ((or (fx<= rem 0) (fx> (fx+ off (fx* rem 33)) bend)) nil)
+      ((fx> (fx+ off 18) end) t)
+      (t (let* ((tlen (bytes-u16be-at s (fx+ off 16))) (o1 (fx+ off (fx+ 18 tlen))))
+           (cond
+             ((or (fx< (dec-u60 s off) 0) (fx< (dec-u60 s (fx+ off 8)) 1) (fx< tlen 3) (fx> tlen 7)) nil)
+             ((fx> o1 end) t)
+             ((null (tag-at s (fx+ off 18) tlen)) nil)
+             (t (texts-begin-p s o1 end bend rem 3)))))))
+
+  ;; entries-begin-p behind the tag of an entry: k more texts of it follow at off, each with its length in front.
+  (def- texts-begin-p ((s str) (off i64) (end i64) (bend i64) (rem i64) (k i64)) -> bool
+    (cond
+      ((fx= k 0)
+       (cond
+         ((fx= rem 1) (fx= off bend))
+         ((fx> off end) (fx<= (fx+ off (fx* (fx- rem 1) 33)) bend))
+         (t (entries-begin-p s off end bend (fx- rem 1)))))
+      ((fx> (fx+ off 4) bend) nil)
+      ((fx> (fx+ off 4) end) t)
+      (t (let ((o (fx+ (fx+ off 4) (dec-u32 s off)))) (if (fx> o bend) nil (texts-begin-p s o end bend rem (fx- k 1)))))))
+
+  ;; True when s[b0..end) can begin a frame body of blen bytes, which is longer than that.
+  (def- body-begins-p ((s str) (b0 i64) (end i64) (blen i64)) -> bool
+    (let ((k (fx- end b0)))
+      (if (fx<= k 0) t
+        (case (byte s b0)
+          (1 (and (fx>= blen 22) (or (fx< k 10) (fx<= (byte s (fx+ b0 9)) 1)) (or (fx< k 22) (fx= blen (fx+ 22 (fx* 8 (dec-u32 s (fx+ b0 18))))))))
+          (2 (and (fx>= blen 5) (or (fx< k 5) (entries-begin-p s (fx+ b0 5) end (fx+ b0 blen) (dec-u32 s (fx+ b0 1))))))
+          (3 (fx= blen 9))
+          (else nil)))))
+
+  ;; True when data[off..n) is what an append leaves that never finished, so nothing in it was acknowledged: the beginning of
+  ;; one frame, whose lengths agree as far as they are there, or zeros that reach over a whole checksum. A complete frame
+  ;; with a wrong checksum isn't: a power cut can leave one, and so can damage to an entry that this node has acknowledged.
+  (def- unfinished-p ((data str) (off i64) (n i64)) -> bool
+    (let* ((rem (fx- n off)) (rlen (if (fx< rem 4) -1 (dec-u32 data off))))
+      (cond
+        ((fx< rem 4) (fx<= (byte data off) 4))
+        ((all-zero-p data off n) t)
+        ((or (fx<= rlen 0) (fx> rlen (MAX-FRAME-BYTES))) nil)
+        ((all-zero-p data (fx+ off 4) n) t)
+        ((fx<= (fx+ (fx+ off 8) rlen) n) nil)
+        (t (body-begins-p data (fx+ off 8) n rlen)))))
+
+  ;; Classify a bad frame at off: an append that never finished is left out, everything else is an error, also when the
+  ;; search for good frames behind it runs out of budget. The search alone can't tell: a frame counts only with the
+  ;; checksum of the one before it, and damage can hit that.
   (def- classify-tail-scan ((data str) (off i64) (n i64) (rcrc i64) (prev-crc i64)
                             (acc ReplayAcc) (es (list WalEntry)) (err-msg str))
       -> (Result (tuple ReplayAcc (list WalEntry) i64 bool i64) str)
-    (let ((scan (has-valid-frame-after data (fx+ off 1) n rcrc)))
+    (let ((scan (has-valid-frame-after data (fx+ off 1) n rcrc (replayacc-last-idx acc) (replayacc-term acc))))
       (cond
         ((eq scan 'found) (Err err-msg))
         ((eq scan 'budget-exhausted) (Err "wal recovery scan budget exhausted"))
-        (t (Ok (vec acc es off t prev-crc))))))
+        ((unfinished-p data off n) (Ok (vec acc es off t prev-crc)))
+        (t (Err (cat err-msg ": no unfinished append leaves that, so it can hold acknowledged entries. No file is changed"))))))
 
   ;; Report a malformed WAL record body at off (torn tail if at EOF and no valid frame follows, else hard error).
   (def- bad-body-res ((data str) (off i64) (b1 i64) (n i64) (rcrc i64) (prev-crc i64)
@@ -634,7 +731,7 @@
                (rcrc (if (fixnump rc0) rc0 -1))
                (b0 (fx+ off 8))
                (b1 (fx+ b0 rlen)))
-          (if (or (fx< rlen 5) (fx> rlen 33554432) (fx> b1 n) (fx>= b1 549755813888) (not (fx= (byte data b0) 2)))
+          (if (or (fx< rlen 5) (fx> rlen (MAX-FRAME-BYTES)) (fx> b1 n) (fx>= b1 549755813888) (not (fx= (byte data b0) 2)))
             (values off prev-crc last-idx mlog)
             (let ((cnt (bytes-u32be-at data (fx+ b0 1))))
               (if (or (fx< cnt 1) (fx> cnt 1048576))
@@ -687,12 +784,13 @@
       ((fx= off n)
        (Ok (vec (acc-with-idx acc last-idx) (replay-finish-entries use-map mlog log snap-idx last-idx) off nil prev-crc)))
       ((fx< (fx- n off) 8)
-       (Ok (vec (acc-with-idx acc last-idx) (replay-finish-entries use-map mlog log snap-idx last-idx) off t prev-crc)))
+       (classify-tail-scan data off n 0 prev-crc (acc-with-idx acc last-idx)
+         (replay-finish-entries use-map mlog log snap-idx last-idx) (cat "corrupted wal frame header at offset " (str off))))
       (t
        (let ((rcrc (dec-u32 data (fx+ off 4)))
              (rlen (dec-u32 data off))
              (b0 (fx+ off 8)))
-         (if (or (fx<= rlen 0) (fx> rlen 33554432) (fx> (fx+ b0 rlen) n))
+         (if (or (fx<= rlen 0) (fx> rlen (MAX-FRAME-BYTES)) (fx> (fx+ b0 rlen) n))
            (classify-tail-scan data off n rcrc prev-crc (acc-with-idx acc last-idx)
              (replay-finish-entries use-map mlog log snap-idx last-idx)
              (cat "corrupted mid-wal frame length at offset " (str off)))
@@ -794,9 +892,10 @@
                        (Err "corrupted meta.bin base-voters")
                        (Ok (vec (at mr 0) (at mr 1) (at mr 2) (car br)))))))))))))
 
-  ;; Internal recovery helper returning (Ok (cons RaftRecovered last-wal-crc)) or (Err msg).
-  (def- recover-dir-with-crc ((dir str) (default-voters (list i64)))
-      -> (Result (pair RaftRecovered i64) str) (!fs !try)
+  ;; Internal recovery helper returning (Ok #(RaftRecovered last-wal-crc cut-bytes)) or (Err msg). cut: take an unfinished append
+  ;; off the file, which only the owner of the lock may do.
+  (def- recover-dir-with-crc ((dir str) (default-voters (list i64)) (cut bool) (win i64))
+      -> (Result (tuple RaftRecovered i64 i64) str) (!fs !try)
     (match (read-optional-file (cat dir "/snap.bin"))
       ((Err e) (Err e))
       ((Ok sblob)
@@ -811,50 +910,100 @@
                ((Ok mp)
                 (let ((base-vs (if (and (null sblob) (not (null (at mp 3)))) (at mp 3) (at sp0 2))))
                   (recover-wal-stage dir (vec (at sp0 0) (at sp0 1) base-vs (at sp0 3))
-                    (vec (at mp 0) (at mp 1) (at mp 2)))))))))))))
+                    (vec (at mp 0) (at mp 1) (at mp 2)) cut win)))))))))))
 
-  ;; Replay snapshot + metadata + WAL from dir, truncating any torn tail and rejecting mid-file corruption.
+  ;; Lock node directory dir for this store until the returned descriptor is closed. A system or a file system without
+  ;; flock is refused: nothing else keeps a second process away, and two of them destroy each other's entries.
+  (def- lock-dir ((dir str)) -> (Result i64 str) !fs
+    (let ((fd (fd-open (cat dir "/LOCK") 70 420)))
+      (if (fx< fd 0) (Err (cat "LOCK can't be opened (errno=" (str (fx- 0 fd)) ")"))
+        (let ((rc (fd-flock fd 6)))
+          (if (fx= rc 0) (Ok fd)
+            (let ((_ (fd-close fd)))
+              (Err (if (fx= rc -11) "another store, in this process or in another one, has this directory open"
+                     (cat "LOCK can't be locked (errno=" (str (fx- 0 rc)) "), and without a lock two processes could use this directory")))))))))
+
+  ;; Replay snapshot + metadata + WAL from dir and reject damage. An unfinished append at the end is cut off, unless a store
+  ;; has the directory open or it can't be locked: then no file is changed.
   (def raft-store-recover-dir ((dir str) (default-voters (list i64))) -> (Result RaftRecovered str) (!fs !try)
-    (match (recover-dir-with-crc dir default-voters)
-      ((Err e) (Err e))
-      ((Ok pr) (Ok (car pr)))))
+    (raft-store-recover-by dir default-voters (WINDOW-BYTES)))
 
-  ;; Build an Ok (cons RaftRecovered crc) recovery outcome from ReplayAcc and snapshot tuple sp.
+  ;; raft-store-recover-dir that holds about win bytes of the log at once. The result doesn't depend on win.
+  (def raft-store-recover-by ((dir str) (default-voters (list i64)) (win i64)) -> (Result RaftRecovered str) (!fs !try)
+    (let* ((lk (match (lock-dir dir) ((Ok fd) fd) ((Err _) -1))) (r (recover-dir-with-crc dir default-voters (fx>= lk 0) win)) (_ (if (fx>= lk 0) (fd-close lk) 0)))
+      (match r ((Err e) (Err e)) ((Ok v) (Ok (at v 0))))))
+
+  ;; Build an Ok #(RaftRecovered crc cut-bytes) recovery outcome from ReplayAcc and snapshot tuple sp.
   (def- mk-recovered ((a ReplayAcc) (sp (tuple i64 i64 (list i64) (map str str)))
-                      (es (list WalEntry)) (tr bool) (c i64)) -> (Result (pair RaftRecovered i64) str)
-    (Ok (cons (make-raftrecovered (replayacc-term a) (replayacc-voted-for a) (replayacc-voters a)
-                (at sp 0) (at sp 1) (at sp 2) (at sp 3) es tr) c)))
+                      (es (list WalEntry)) (cut-n i64) (c i64)) -> (Result (tuple RaftRecovered i64 i64) str)
+    (Ok (vec (make-raftrecovered (replayacc-term a) (replayacc-voted-for a) (replayacc-voters a)
+                (at sp 0) (at sp 1) (at sp 2) (at sp 3) es (fx> cut-n 0)) c cut-n)))
+
+  ;; Where a start that reads fd from the frame at base on can stop: behind the last frame that fits into win bytes, or
+  ;; behind the first one if that is longer. The end of the file when a frame doesn't fit into it or has no sane length.
+  (def- window-end ((fd i64) (size i64) (base i64) (pos i64) (win i64)) -> i64 (!fs !try)
+    (if (fx> (fx+ pos 8) size) size
+      (let* ((h (fd-pread fd 8 pos)) (n (if (fx= (len h) 8) (dec-u32 h 0) 0)) (next (fx+ pos (fx+ 8 n))))
+        (cond ((or (fx<= n 0) (fx> n (MAX-FRAME-BYTES)) (fx>= next size)) size)
+              ((fx<= (fx- next base) win) (window-end fd size base next win))
+              (t (if (fx= pos base) next pos))))))
+
+  ;; Replay the frames of fd from base on, behind the entries es (oldest first) and the checksum crc, win bytes at once.
+  ;; #(acc entries end-of-good-frames unfinished-append crc) as replay-wal-loop gives it, or why the log can't be used. The
+  ;; first piece has the header in front, so its messages count from the start of the file.
+  (def- replay-windows ((fd i64) (size i64) (base i64) (crc i64) (acc ReplayAcc) (es (list WalEntry)) (snap-idx i64) (win i64))
+      -> (Result (tuple ReplayAcc (list WalEntry) i64 bool i64) str) (!fs !try)
+    (let ((end (if (fx<= (fx- size base) win) size (window-end fd size base base win))) (from (if (fx= base 8) 0 base)))
+      (cond
+        ((fx= base size) (Ok (vec acc es base nil crc)))
+        ((fx> (fx- end from) (MAX-PIECE-BYTES)) (Err (cat "corrupted mid-wal frame length behind offset " (str base) ". No file is changed")))
+        (t
+         (match (read-part fd from end)
+           ((Err e) (Err e))
+           ((Ok data)
+            (match (replay-wal-next! (u8-vec-make 8 0) data (fx- base from) (len data) crc acc (replayacc-last-idx acc) snap-idx (reverse es) (make-map))
+              ((Err e) (Err (if (fx= from 0) e (cat e " (counted from byte " (str from) " of wal.bin)"))))
+              ((Ok v)
+               (cond
+                 ((fx= end size) (Ok (vec (at v 0) (at v 1) (fx+ from (at v 2)) (at v 3) (at v 4))))
+                 ((at v 3) (Err (cat "corrupted wal frame behind offset " (str base) ". No file is changed")))
+                 (t (replay-windows fd size end (at v 4) (at v 0) (at v 1) snap-idx win)))))))))))
 
   ;; Stage 2 of recovery: replay wal.bin on top of decoded snapshot sp and metadata mp, returning last CRC.
   (def- recover-wal-stage ((dir str) (sp (tuple i64 i64 (list i64) (map str str)))
-                           (mp (tuple i64 (? i64) (list i64))))
-      -> (Result (pair RaftRecovered i64) str) (!fs !try)
-    (let* ((wal-path (cat dir "/wal.bin")) (icrc (wal-init-crc))
-           (acc0 (make-replayacc (at mp 0) (at mp 1) (at mp 2) (at sp 0))))
-      (match (read-optional-file wal-path)
+                           (mp (tuple i64 (? i64) (list i64))) (cut bool) (win i64))
+      -> (Result (tuple RaftRecovered i64 i64) str) (!fs !try)
+    (let* ((wal-path (cat dir "/wal.bin")) (icrc (wal-init-crc)) (acc0 (make-replayacc (at mp 0) (at mp 1) (at mp 2) (at sp 0))) (fd (fd-open wal-path 448 0)) (size (if (fx< fd 0) 0 (fd-size fd)))
+           (r (cond
+                ((and (fx< fd 0) (not (fx= fd -2))) (Err (cat "open failed (errno=" (str (fx- 0 fd)) "): " wal-path)))
+                ((fx< size 0) (Err (cat "fstat failed: " wal-path)))
+                ;; A term is in wal.bin before it is in meta.bin, so there was a log.
+                ((and (fx< size 8) (fx> (at mp 0) 0)) (Err "wal.bin is missing or empty, but meta.bin says that there was one, so entries are lost. No file is changed"))
+                ((fx= size 0) (Ok (vec acc0 nil 0 nil icrc)))
+                (t (match (read-part fd 0 (if (fx< size 8) size 8))
+                     ((Err e) (Err e))
+                     ((Ok h)
+                      (cond ((equal h (wal-header)) (replay-windows fd size 8 icrc acc0 nil (at sp 0) win))
+                            ((and (fx< size 8) (or (all-zero-p h 0 size) (equal h (sub (wal-header) 0 size)))) (Ok (vec acc0 nil 0 t icrc)))
+                            (t (Err "corrupted wal.bin magic header"))))))))
+           (_ (if (fx< fd 0) 0 (fd-close fd))))
+      (match r
         ((Err e) (Err e))
-        ((Ok wblob)
-         (cond
-           ((or (null wblob) (fx= (len wblob) 0)) (mk-recovered acc0 sp nil nil icrc))
-           ((fx< (len wblob) 8)
-            (match (truncate-wal-file wal-path 0) ((Err e) (Err e)) ((Ok _) (mk-recovered acc0 sp nil t icrc))))
-           ((or (not (fx= (bytes-u32-at wblob 0) 843863890)) (not (fx= (dec-u32 wblob 4) 2)))
-            (Err "corrupted wal.bin magic header"))
-           (t
-            (match (replay-wal-next! (u8-vec-make 8 0) wblob 8 (len wblob) icrc acc0 (at sp 0) (at sp 0) nil (make-map))
-              ((Err e) (Err e))
-              ((Ok res)
-               (let ((trunc-p (at res 3)))
-                 (match (if trunc-p (truncate-wal-file wal-path (at res 2)) (Ok t))
-                   ((Err e) (Err e))
-                   ((Ok _) (mk-recovered (at res 0) sp (at res 1) trunc-p (at res 4)))))))))))))
+        ((Ok v)
+         (match (if (and (at v 3) cut) (truncate-wal-file wal-path (at v 2)) (Ok t))
+           ((Err e) (Err e))
+           ((Ok _) (mk-recovered (at v 0) sp (at v 1) (fx- size (at v 2)) (at v 4))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Per-Cluster Durable Storage Actor
   ;; ---------------------------------------------------------------------------
 
-  ;; Per-cluster open WAL descriptors and latest chained-CRC per node.
+  ;; Per-cluster open WAL descriptors and latest chained-CRC per node. fds also has the locked LOCK file of a node, under
+  ;; its lock-key, and crcs what say-once has said about it.
   (struct StoreHandles (fds (map i64 i64)) (crcs (map i64 i64)))
+
+  ;; Key of the lock of node-id in fds. No node has a negative id.
+  (def- lock-key ((node-id i64)) -> i64 (fx- -1 node-id))
 
   ;; Open wal.bin in append mode, writing the 8-byte header when creating a new/empty file.
   (def- open-wal-append ((dir str)) -> i64 !fs
@@ -862,58 +1011,99 @@
       (cond
         ((fx< fd 0) -1)
         ((fx= (fd-size fd) 0)
-         (if (and (append-sync fd (wal-header)) (fx>= (fd-fsync-dir dir) 0)) fd (progn (fd-close fd) -1)))
+         (if (and (fx= (append-sync fd (wal-header)) 1) (fx>= (fd-fsync-dir dir) 0)) fd (progn (fd-close fd) -1)))
         (t fd))))
 
-  ;; Close an open WAL fd and drop its cached chain CRC for node-id if present.
-  (def- close-node-handle ((h StoreHandles) (node-id i64)) -> StoreHandles !fs
-    (let* ((fds (storehandles-fds h)) (crcs (storehandles-crcs h)) (c1 (if (has crcs node-id) (del crcs node-id) crcs)))
-      (if (has fds node-id)
-        (let ((fd (get fds node-id))) (if (fx>= fd 0) (fd-close fd) 0) (make-storehandles (del fds node-id) c1))
-        (make-storehandles fds c1))))
+  ;; Close descriptor k of h if it is open and forget it.
+  (def- close-fd ((h StoreHandles) (k i64)) -> StoreHandles !fs
+    (let* ((fds (storehandles-fds h)) (fd (get-or fds k -1)) (_ (if (fx>= fd 0) (fd-close fd) 0)))
+      (if (has fds k) (make-storehandles (del fds k) (storehandles-crcs h)) h)))
 
-  ;; Close all open WAL fds on shutdown.
+  ;; Close the WAL of node-id and drop its cached chain CRC. The lock stays.
+  (def- close-wal ((h StoreHandles) (node-id i64)) -> StoreHandles !fs
+    (let* ((h1 (close-fd h node-id)) (crcs (storehandles-crcs h1)))
+      (if (has crcs node-id) (make-storehandles (storehandles-fds h1) (del crcs node-id)) h1)))
+
+  ;; Close everything of node-id. The lock goes last.
+  (def- close-node-handle ((h StoreHandles) (node-id i64)) -> StoreHandles !fs
+    (let* ((k (lock-key node-id)) (h1 (close-fd (close-wal h node-id) k)) (crcs (storehandles-crcs h1)))
+      (if (has crcs k) (make-storehandles (storehandles-fds h1) (del crcs k)) h1)))
+
+  ;; Say msg about node-id on standard error, once for each bit until the node is opened again: the same refusal can come
+  ;; with every write, or a hundred times in a second.
+  (def- say-once ((h StoreHandles) (node-id i64) (bit i64) (msg str)) -> StoreHandles !io
+    (let* ((k (lock-key node-id)) (crcs (storehandles-crcs h)) (said (get-or crcs k 0)))
+      (if (not (fx= (fxand said bit) 0)) h
+        (progn (print-err (cat "raft store: node " (str node-id) ": " msg)) (make-storehandles (storehandles-fds h) (put crcs k (fxor said bit)))))))
+
+  ;; Close the descriptors ks of fds on shutdown.
   (def- close-all-fds ((fds (map i64 i64)) (ks (list i64))) -> bool !fs
     (if (null ks) t
       (let ((fd (get fds (car ks)))) (if (fx>= fd 0) (fd-close fd) 0) (close-all-fds fds (cdr ks)))))
 
-  ;; Handle StoreInitNode: ensure dir, recover/verify disk state, persist initial meta.bin if absent, open WAL fd.
+  ;; Recover/verify the disk state of a locked node directory, persist initial meta.bin if absent, and open its WAL:
+  ;; #(state chain-crc wal-fd cut-bytes).
+  (def- open-node ((ndir str) (default-voters (list i64))) -> (Result (tuple RaftRecovered i64 i64 i64) str) (!fs !try)
+    (match (recover-dir-with-crc ndir default-voters t (WINDOW-BYTES))
+      ((Err e) (Err e))
+      ((Ok pr)
+       (let* ((rec (at pr 0)) (mpath (cat ndir "/meta.bin")))
+         (match (match (read-optional-file mpath)
+                  ((Err e) (Err e))
+                  ((Ok nil)
+                   (write-atomic ndir mpath
+                     (encode-meta-file (raftrecovered-term rec) (raftrecovered-voted-for rec)
+                       (raftrecovered-voters rec) (raftrecovered-snap-voters rec))))
+                  ((Ok _) (Ok t)))
+           ((Err e) (Err e))
+           ((Ok _)
+            (let ((fd (open-wal-append ndir)))
+              (if (fx< fd 0) (Err (cat "failed to open wal.bin in " ndir)) (Ok (vec rec (at pr 1) fd (at pr 2)))))))))))
+
+  ;; Say after 10 s, and then every minute, that a node is still reading its files. Any message ends this actor.
+  (def- say-slow ((node-id i64) (ndir str)) -> bool (!io !actors)
+    (recv-match ('done t) ((:after 10000) (progn (print-err (cat "raft store: node " (str node-id) " is still reading its files in " ndir)) (recv-match ('done t) ((:after 50000) (say-slow node-id ndir)))))))
+
+  ;; Handle StoreInitNode: ensure dir, lock it and open the node in it. A refusal and a cut are said on standard error too,
+  ;; since a cluster only shows that the replica is down, or nothing at all.
   (def- handle-init-node ((data-dir str) (h StoreHandles) (node-id i64) (default-voters (list i64))
-                          (reply-to (pid RaftStoreReply))) -> StoreHandles (!fs !actors !try)
+                          (reply-to (pid RaftStoreReply))) -> StoreHandles (!io !fs !actors !try)
     (ensure-dir data-dir)
-    (let* ((ndir (raft-store-node-dir data-dir node-id)) (_ (ensure-dir ndir)) (h0 (close-node-handle h node-id)))
-      (match (recover-dir-with-crc ndir default-voters)
-        ((Err e) (send reply-to (StoreRecRes (Err e))) h0)
-        ((Ok pr)
-         (let* ((rec (car pr)) (last-crc (cdr pr)) (mpath (cat ndir "/meta.bin"))
-                (init-meta-res
-                  (match (read-optional-file mpath)
-                    ((Err e) (Err e))
-                    ((Ok nil)
-                     (write-atomic ndir mpath
-                       (encode-meta-file (raftrecovered-term rec) (raftrecovered-voted-for rec)
-                         (raftrecovered-voters rec) (raftrecovered-snap-voters rec))))
-                    ((Ok _) (Ok t)))))
-           (match init-meta-res
-             ((Err e) (send reply-to (StoreRecRes (Err e))) h0)
-             ((Ok _)
-              (let ((fd (open-wal-append ndir)))
-                (if (fx< fd 0)
-                  (progn (send reply-to (StoreRecRes (Err (cat "failed to open wal.bin in " ndir)))) h0)
-                  (progn (send reply-to (StoreRecRes (Ok rec)))
-                    (make-storehandles (put (storehandles-fds h0) node-id fd)
-                      (put (storehandles-crcs h0) node-id last-crc))))))))))))
+    (let* ((ndir (raft-store-node-dir data-dir node-id)) (_ (ensure-dir ndir)) (h0 (close-node-handle h node-id)) (w (spawn say-slow (list node-id ndir))) (lk (lock-dir ndir))
+           (r (match lk ((Err e) (Err e)) ((Ok _) (open-node ndir default-voters)))) (_w (send w 'done)))
+      (match r
+        ((Err e)
+         (match lk ((Ok fd) (fd-close fd)) ((Err _) 0))
+         (print-err (cat "raft store: node " (str node-id) " in " ndir " doesn't start: " e))
+         (send reply-to (StoreRecRes (Err e))) h0)
+        ((Ok v)
+         (let ((rec (at v 0)))
+           (if (raftrecovered-truncated-tail rec)
+             (print-err (cat "raft store: node " (str node-id) ": " (str (at v 3)) " bytes at the end of " ndir "/wal.bin were cut off. They are an append that never finished, so nothing in them was acknowledged"))
+             nil)
+           (send reply-to (StoreRecRes (Ok rec)))
+           (make-storehandles (put (put (storehandles-fds h0) node-id (at v 2)) (lock-key node-id) (match lk ((Ok fd) fd) ((Err _) -1))) (put (storehandles-crcs h0) node-id (at v 1))
+             ))))))
+
+  ;; True when a snapshot of kv and the entries rem behind it fit into one string each. Else saving it would end this actor.
+  (def- snap-fits-p ((svoters (list i64)) (voters (list i64)) (kv (map str str)) (rem (list WalEntry))) -> bool
+    (and (fx<= (map-fold (lambda ((a i64) (k str) (v str)) -> i64 (fx+ a (fx+ 8 (fx+ (len k) (len v))))) (fx+ 32 (fx* 8 (len svoters))) kv) (MAX-ENTRY-BYTES))
+         (fx<= (wal-entries-bytes rem (fx+ 256 (fx* 8 (len voters)))) (MAX-ENTRY-BYTES))))
 
   ;; Handle StoreSaveSnap: atomic snap.bin + atomic meta.bin + atomic compacted wal.bin rewrite.
-  ;; Keeps the old WAL fd and chain CRC intact until the replacement wal.bin is atomically renamed and reopened.
+  ;; Keeps the old WAL fd and chain CRC intact until the replacement wal.bin is atomically renamed and reopened. Refused
+  ;; without the lock and the open log of this node: the directory can belong to another store then.
   (def- handle-save-snap ((data-dir str) (h StoreHandles) (node-id i64) (term i64)
                           (voted-for (? i64)) (voters (list i64)) (sidx i64) (sterm i64)
                           (svoters (list i64)) (skv (map str str)) (rem (list WalEntry))
-                          (reply-to (pid RaftStoreReply))) -> StoreHandles (!fs !actors !try)
+                          (reply-to (pid RaftStoreReply))) -> StoreHandles (!io !fs !actors !try)
     (let* ((ndir (raft-store-node-dir data-dir node-id))
-           (sbytes (encode-snap-file sidx sterm svoters skv)))
-      (match (write-atomic ndir (cat ndir "/snap.bin") sbytes)
-        ((Err e) (send reply-to (StoreAck nil e)) h)
+           (fits (snap-fits-p svoters voters skv rem)))
+      (match (cond ((not (and (has (storehandles-fds h) node-id) (has (storehandles-fds h) (lock-key node-id)))) (Err "this node isn't open"))
+                   (fits (write-atomic ndir (cat ndir "/snap.bin") (encode-snap-file sidx sterm svoters skv)))
+                   (t (Err "a snapshot can't be longer than 64 MiB")))
+        ((Err e) (send reply-to (StoreAck nil e))
+         (if (or fits (not (has (storehandles-fds h) node-id))) h (say-once h node-id 2 "it can't take a snapshot any more, since its keys and values are longer than 64 MiB. So its log only grows, and once that is full the node takes no more writes")))
         ((Ok _)
          (let ((mbytes (encode-meta-file term voted-for voters svoters)))
            (match (write-atomic ndir (cat ndir "/meta.bin") mbytes)
@@ -928,26 +1118,68 @@
                   ((Ok _)
                    (let ((new-fd (open-wal-append ndir)))
                      (if (fx< new-fd 0)
-                       (let ((h0 (close-node-handle h node-id)))
+                       (let ((h0 (close-wal h node-id)))
                          (send reply-to (StoreAck nil "reopen wal failed"))
                          h0)
-                       (let ((h0 (close-node-handle h node-id)))
+                       (let ((h0 (close-wal h node-id)))
                          (send reply-to (StoreAck t ""))
                          (make-storehandles
                            (put (storehandles-fds h0) node-id new-fd)
                            (put (storehandles-crcs h0) node-id final-crc)))))))))))))))
 
+  ;; Say that nothing more can be written behind the end of the log of node nid, and close it.
+  (def- give-up-log ((h StoreHandles) (nid i64)) -> StoreHandles (!io !fs)
+    (close-wal (say-once h nid 4 "a failed write to its wal.bin can't be undone, so it writes nothing more until its next start") nid))
+
   ;; Append one pre-encoded chained WAL frame for nid, updating its chain CRC iff append-sync succeeds.
-  (def- append-chained-frame ((h StoreHandles) (nid i64) (fr (pair str i64))) -> (pair bool StoreHandles) !fs
+  (def- append-chained-frame ((h StoreHandles) (nid i64) (fr (pair str i64))) -> (pair bool StoreHandles) (!io !fs)
     (let* ((fds (storehandles-fds h))
            (fd (get-or fds nid -1))
-           (ok (if (fx>= fd 0) (append-sync fd (car fr)) nil)))
-      (if ok
-        (cons t (make-storehandles fds (put (storehandles-crcs h) nid (cdr fr))))
-        (cons nil h))))
+           (rc (if (fx>= fd 0) (append-sync fd (car fr)) 0)))
+      (cond ((fx= rc 1) (cons t (make-storehandles fds (put (storehandles-crcs h) nid (cdr fr)))))
+            ((fx= rc 0) (cons nil h))
+            (t (cons nil (give-up-log h nid))))))
+
+  ;; Entries at the front of es for one frame, newest first, and the others; b bytes are taken already.
+  (def- take-frame ((es (list WalEntry)) (b i64) (acc (list WalEntry))) -> (pair (list WalEntry) (list WalEntry))
+    (if (null es) (cons acc nil)
+      (let ((b1 (fx+ b (wal-entries-bytes (list (car es)) 0))))
+        (if (and (not (null acc)) (fx> b1 (FRAME-ENTRY-BYTES))) (cons acc es) (take-frame (cdr es) b1 (cons (car es) acc))))))
+
+  ;; Append es in as many frames as they need; nil when a write fails or an entry is too long.
+  (def- append-frames ((h StoreHandles) (nid i64) (es (list WalEntry))) -> (pair bool StoreHandles) (!io !fs)
+    (if (null es) (cons t h)
+      (let* ((tk (take-frame es 0 nil)) (g (reverse (car tk))))
+        (if (fx> (wal-entries-bytes g 0) (MAX-ENTRY-BYTES)) (cons nil h)
+          (let ((res (append-chained-frame h nid (encode-wal-append (get-or (storehandles-crcs h) nid (wal-init-crc)) g))))
+            (if (car res) (append-frames (cdr res) nid (cdr tk)) res))))))
+
+  ;; Append all of es. When a later frame fails, the earlier ones are cut off again; a crash in between can leave them, and
+  ;; then they are entries that nobody has acknowledged.
+  (def- append-entries ((h StoreHandles) (nid i64) (es (list WalEntry))) -> (pair bool StoreHandles) (!io !fs)
+    (let* ((fd (get-or (storehandles-fds h) nid -1)) (pre (if (fx< fd 0) -1 (fd-size fd))) (res (append-frames h nid es)))
+      (cond ((or (car res) (fx< pre 0) (not (has (storehandles-fds (cdr res)) nid)) (fx= (fd-size fd) pre)) res)
+            (t (cons nil (if (cut-back fd pre) h (give-up-log h nid)))))))
+
+  ;; Node id that a leader puts into StoreAppend for the write of a client: only that one can be refused because the log is
+  ;; full. No node has a negative id.
+  (def raft-store-client-id ((node-id i64)) -> i64 (fx- -1 node-id))
+
+  ;; Handle StoreAppend for raw-id (see raft-store-client-id).
+  (def- handle-append ((data-dir str) (h StoreHandles) (raw-id i64) (es (list WalEntry)) (reply-to (pid RaftStoreReply))) -> StoreHandles (!io !fs !actors)
+    (let* ((client (fx< raw-id 0)) (nid (if client (raft-store-client-id raw-id) raw-id)) (fd (get-or (storehandles-fds h) nid -1)) (n (wal-entries-bytes es 0)))
+      (cond
+        ((null es) (send reply-to (StoreAck t "")) h)
+        ((and client (fx> n (MAX-ENTRY-BYTES))) (send reply-to (StoreAck nil "an entry can't be longer than 64 MiB")) h)
+        ((and client (fx>= fd 0) (fx> (fx+ (fd-size fd) (fx+ n 13)) (LOG-FULL-BYTES)))
+         (send reply-to (StoreAck nil "the log is full"))
+         (say-once h nid 1 (cat (raft-store-node-dir data-dir nid) "/wal.bin is full, so a leader with it takes no more writes. It can still be read and started")))
+        (t (let ((res (append-entries h nid es)))
+             (send reply-to (StoreAck (car res) (if (car res) "" "wal-append failed")))
+             (cdr res))))))
 
   ;; Storage actor event loop owning all open WAL descriptors and chain CRCs for one persistent cluster.
-  (def- store-actor-loop ((data-dir str) (h StoreHandles)) -> sym (!fs !actors !try)
+  (def- store-actor-loop ((data-dir str) (h StoreHandles)) -> sym (!io !fs !actors !try)
     (recv-match
       ((StoreInitNode nid dflt reply-to)
        (store-actor-loop data-dir (handle-init-node data-dir h nid dflt reply-to)))
@@ -964,16 +1196,7 @@
                      nil)))
          (send reply-to (StoreAck ok2 (if ok2 "" "save-meta failed")))
          (store-actor-loop data-dir h1)))
-      ((StoreAppend nid entries reply-to)
-       (if (null entries)
-         (progn
-           (send reply-to (StoreAck t ""))
-           (store-actor-loop data-dir h))
-         (let* ((prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
-                (res (append-chained-frame h nid (encode-wal-append prev entries)))
-                (ok (car res)))
-           (send reply-to (StoreAck ok (if ok "" "wal-append failed")))
-           (store-actor-loop data-dir (cdr res)))))
+      ((StoreAppend nid entries reply-to) (store-actor-loop data-dir (handle-append data-dir h nid entries reply-to)))
       ((StoreTruncate nid keep-idx reply-to)
        (let* ((prev (get-or (storehandles-crcs h) nid (wal-init-crc)))
               (res (append-chained-frame h nid (encode-wal-truncate prev keep-idx)))
@@ -994,7 +1217,7 @@
 
   ;; Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use.
   (def- dispatch-to-node ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))
-                          (nid i64) (msg RaftStoreMsg)) -> (map i64 (pid RaftStoreMsg)) (!fs !actors !try)
+                          (nid i64) (msg RaftStoreMsg)) -> (map i64 (pid RaftStoreMsg)) (!io !fs !actors !try)
     (if (has workers nid)
       (progn (send (get workers nid) msg) workers)
       (let ((w (spawn store-actor-loop (list data-dir (make-storehandles (map) (map))))))
@@ -1019,14 +1242,14 @@
         ((:after 5000) nil))))
 
   ;; Dispatcher actor routing each replica's disk operations to its own per-node storage worker (selective recv-match!).
-  (def- store-dispatch-loop ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))) -> sym (!fs !actors !try)
+  (def- store-dispatch-loop ((data-dir str) (workers (map i64 (pid RaftStoreMsg)))) -> sym (!io !fs !actors !try)
     (recv-match
       ((StoreInitNode nid bv reply-to)
        (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreInitNode nid bv reply-to))))
       ((StoreSaveMeta nid tm vf vs bv reply-to)
        (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreSaveMeta nid tm vf vs bv reply-to))))
       ((StoreAppend nid entries reply-to)
-       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreAppend nid entries reply-to))))
+       (store-dispatch-loop data-dir (dispatch-to-node data-dir workers (if (fx< nid 0) (raft-store-client-id nid) nid) (StoreAppend nid entries reply-to))))
       ((StoreTruncate nid keep-idx reply-to)
        (store-dispatch-loop data-dir (dispatch-to-node data-dir workers nid (StoreTruncate nid keep-idx reply-to))))
       ((StoreSaveSnap nid tm vf vs si st sv kv rem reply-to)
@@ -1094,6 +1317,6 @@
         (t (map-drop-loop m from to)))))
 
   ;; Spawn the per-cluster durable storage actor rooted at data-dir.
-  (def raft-store-actor-start ((data-dir str)) -> (pid RaftStoreMsg) (!fs !actors !try)
+  (def raft-store-actor-start ((data-dir str)) -> (pid RaftStoreMsg) (!io !fs !actors !try)
     (ensure-dir data-dir)
     (spawn store-dispatch-loop (list data-dir (make-map)))))

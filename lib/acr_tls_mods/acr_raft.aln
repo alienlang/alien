@@ -518,8 +518,8 @@
                   (vec (rs/walentry-tag e) (rs/walentry-key e) (rs/walentry-v1 e) (rs/walentry-v2 e))) acc)))))
 
   ;; One-shot proxy awaiting one RaftStoreReply and delivering it to a replica actor mailbox.
-  (def- store-await-forward ((back (pid RaftNodeMsg)) (tok i64)) -> sym !actors
-    (let ((rep (recv-match (r r) ((:after 10000) (rs/StoreAck nil "store timeout")))))
+  (def- store-await-forward ((back (pid RaftNodeMsg)) (tok i64) (ms i64)) -> sym !actors
+    (let ((rep (recv-match (r r) ((:after ms) (rs/StoreAck nil "store timeout")))))
       (send back (NodeStoreDone tok rep))
       'done))
 
@@ -537,10 +537,10 @@
       (recv-match ((NodeTick) (drain-stale-ticks (fx- rem 1))) ((:after 0) t))))
 
   ;; Selectively await the NodeStoreDone reply matching tok without disturbing other mailbox messages.
-  (def- await-node-store ((tok i64)) -> rs/RaftStoreReply !actors
+  (def- await-node-store ((tok i64) (ms i64)) -> rs/RaftStoreReply !actors
     (let ((rep (recv-match
                  ((NodeStoreDone t0 rep) :when (fx= t0 tok) rep)
-                 ((:after 10000) (rs/StoreAck nil "store reply timeout")))))
+                 ((:after ms) (rs/StoreAck nil "store reply timeout")))))
       (drain-stale-ticks 256)
       rep))
 
@@ -554,25 +554,25 @@
         (let* ((st (raftnodert-st rt)) (tok (fx+ (raftnodert-store-seq rt) 1)) (me (self))
                (nid (raftnodestate-id st)) (term (raftnodestate-term st)) (vf (raftnodestate-voted-for st))
                (vs (raftnodert-voters rt)) (svs (raftnodert-snap-voters rt)))
-          (spawn (lambda () (send store (rs/StoreSaveMeta nid term vf vs svs (self))) (store-await-forward me tok)) nil)
-          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok)))))))
+          (spawn (lambda () (send store (rs/StoreSaveMeta nid term vf vs svs (self))) (store-await-forward me tok 10000)) nil)
+          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok 10000)))))))
 
-  ;; Persist appended log entries synchronously; returns (cons rt ok).
-  (def- persist-append ((rt RaftNodeRt) (es (list RaftLogEntry))) -> (pair RaftNodeRt bool) !actors
+  ;; Persist appended log entries synchronously; returns (cons rt ok). client: a write that a full log may refuse.
+  (def- persist-append ((rt RaftNodeRt) (es (list RaftLogEntry)) (client bool)) -> (pair RaftNodeRt bool) !actors
     (let ((store (raftnodert-store rt)))
       (if (or (null store) (null es)) (cons rt t)
         (let ((tok (fx+ (raftnodert-store-seq rt) 1)) (nid (raftnodestate-id (raftnodert-st rt)))
               (ws (entries-to-wal es nil)) (me (self)))
-          (spawn (lambda () (send store (rs/StoreAppend nid ws (self))) (store-await-forward me tok)) nil)
-          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok)))))))
+          (spawn (lambda () (send store (rs/StoreAppend (if client (rs/raft-store-client-id nid) nid) ws (self))) (store-await-forward me tok 10000)) nil)
+          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok 10000)))))))
 
   ;; Persist a conflict truncation record synchronously; returns (cons rt ok).
   (def- persist-truncate ((rt RaftNodeRt) (keep-idx i64)) -> (pair RaftNodeRt bool) !actors
     (let ((store (raftnodert-store rt)))
       (if (null store) (cons rt t)
         (let ((tok (fx+ (raftnodert-store-seq rt) 1)) (nid (raftnodestate-id (raftnodert-st rt))) (me (self)))
-          (spawn (lambda () (send store (rs/StoreTruncate nid keep-idx (self))) (store-await-forward me tok)) nil)
-          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok)))))))
+          (spawn (lambda () (send store (rs/StoreTruncate nid keep-idx (self))) (store-await-forward me tok 10000)) nil)
+          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok 10000)))))))
 
   ;; Persist snapshot + compacted WAL atomically; returns (cons rt ok).
   (def- persist-snap ((rt RaftNodeRt)) -> (pair RaftNodeRt bool) !actors
@@ -582,18 +582,20 @@
                (nid (raftnodestate-id st)) (term (raftnodestate-term st)) (vf (raftnodestate-voted-for st))
                (vs (raftnodert-voters rt)) (sidx (raftnodestate-snapshot-index st)) (sterm (raftnodestate-snapshot-term st))
                (svs (raftnodert-snap-voters rt)) (skv (raftnodestate-snapshot-kv st)) (rem (entries-to-wal (raft-log-entries st) nil)))
-          (spawn (lambda () (send store (rs/StoreSaveSnap nid term vf vs sidx sterm svs skv rem (self))) (store-await-forward me tok)) nil)
-          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok)))))))
+          (spawn (lambda () (send store (rs/StoreSaveSnap nid term vf vs sidx sterm svs skv rem (self))) (store-await-forward me tok 10000)) nil)
+          (cons (raftnodert-with-store-seq rt tok) (store-ack-ok (await-node-store tok 10000)))))))
 
   ;; Close a replica's WAL descriptor cleanly on crash simulation.
   (def- persist-close ((rt RaftNodeRt)) -> RaftNodeRt !actors
     (let ((store (raftnodert-store rt)))
       (if (null store) rt
         (let ((tok (fx+ (raftnodert-store-seq rt) 1)) (nid (raftnodestate-id (raftnodert-st rt))) (me (self)))
-          (spawn (lambda () (send store (rs/StoreCloseNode nid (self))) (store-await-forward me tok)) nil)
-          (await-node-store tok)
+          (spawn (lambda () (send store (rs/StoreCloseNode nid (self))) (store-await-forward me tok 10000)) nil)
+          (await-node-store tok 10000)
           (raftnodert-with-store-seq rt tok)))))
 
+  ;; How long a replica waits until its store has read its files: a long log on a slow disk takes longer than a write may.
+  (def- START-MS () -> i64 600000)
   ;; Recover a persistent replica's state from disk via StoreInitNode; uses immutable snap-voters as fallback base.
   (def- persist-recover ((rt RaftNodeRt)) -> (pair RaftNodeRt bool) !actors
     (let ((store (raftnodert-store rt)))
@@ -602,8 +604,8 @@
                (tok (fx+ (raftnodert-store-seq rt) 1))
                (rt0 (raftnodert-with-store-seq rt tok))
                (svs0 (raftnodert-snap-voters rt0)) (me (self)))
-          (spawn (lambda () (send store (rs/StoreInitNode nid svs0 (self))) (store-await-forward me tok)) nil)
-          (match (await-node-store tok)
+          (spawn (lambda () (send store (rs/StoreInitNode nid svs0 (self))) (store-await-forward me tok (START-MS))) nil)
+          (match (await-node-store tok (START-MS))
             ((rs/StoreRecRes (Ok rec))
              (let* ((entries (wal-to-entries (rs/raftrecovered-entries rec) nil))
                     (sidx (rs/raftrecovered-snap-index rec)) (sterm (rs/raftrecovered-snap-term rec))
@@ -804,7 +806,7 @@
                       (raftnodert-with-leader-hint (raftnodestate-id st))
                       (raftnodert-with-leader-idle 0)
                       (raftnodert-with-acked (make-map))))
-               (pr (persist-append rt1 noop-entries)))
+               (pr (persist-append rt1 noop-entries nil)))
           (if (not (cdr pr))
             (raftnodert-with-store-seq rt (raftnodert-store-seq (car pr)))
             (let ((rt2 (car pr)))
@@ -904,7 +906,7 @@
                     (to-write (if (fx<= append-from new-last)
                                 (log-range (raftnodestate-log st1) append-from new-last nil)
                                 nil))
-                    (apr (persist-append rt3 to-write)))
+                    (apr (persist-append rt3 to-write nil)))
                (if (not (cdr apr))
                  (cons (raftnodert-with-store-seq fail-rt (raftnodert-store-seq (car apr))) nil)
                  apr))))))))
@@ -1057,7 +1059,7 @@
                        (raftnodert-with-pend-w (put (raftnodert-pend-w rt) idx pw))))
                 (_hb (if (not (null (raftnodert-store rt))) (broadcast-append rt nil) t))
                 (mpr (persist-meta rt1))
-                (apr (if (cdr mpr) (persist-append (car mpr) (list entry)) mpr)))
+                (apr (if (cdr mpr) (persist-append (car mpr) (list entry) nil) mpr)))
            (if (not (cdr apr))
              (progn
                (send reply-to (RaftReply ref (ResBool nil)))
@@ -1146,7 +1148,7 @@
                 (rt0 (record-pend-write rt st1 idx (make-raftpendwrite term reply-to ref))))
            (if (null (raftnodert-store rt))
              (progn (broadcast-put-fast rt0 (raftnodert-voters rt0) idx prev prev-term entry key val) rt0)
-             (let ((pr (persist-append rt0 (list entry))))
+             (let ((pr (persist-append rt0 (list entry) t)))
                (if (not (cdr pr))
                  (progn (send reply-to (RaftReply ref (ResBool nil)))
                    (raftnodert-with-store-seq rt (raftnodert-store-seq (car pr))))
@@ -1169,7 +1171,7 @@
               (let* ((idx (fx+ (raftnodestate-last-index st) 1)) (term (raftnodestate-term st))
                      (entry (make-raftlogentry term idx cmd)) (st1 (st-leader-append st entry))
                      (rt0 (record-pend-write rt st1 idx (make-raftpendwrite term reply-to ref)))
-                     (pr (if (null (raftnodert-store rt)) (cons rt0 t) (persist-append rt0 (list entry)))))
+                     (pr (if (null (raftnodert-store rt)) (cons rt0 t) (persist-append rt0 (list entry) t))))
                 (if (not (cdr pr))
                   (progn (send reply-to (RaftReply ref (ResBool nil)))
                     (raftnodert-with-store-seq rt (raftnodert-store-seq (car pr))))
@@ -1304,6 +1306,15 @@
             (answer-writes (raftnodert-with-st rt (car ap)) (cdr ap))
             (raftnodert-with-st rt (car ap)))))))
 
+  ;; True when a replica has applied so much since its last snapshot that it takes one: compact-threshold entries or, with
+  ;; files, 64 MiB of them. Asked only when an entry was applied, since a snapshot that is too long is refused each time.
+  (def- snapshot-due-p ((rt RaftNodeRt) (st RaftNodeState)) -> bool
+    (let ((i (raftnodestate-last-applied st)) (snap (raftnodestate-snapshot-index st)))
+      (or (fx>= (fx- i snap) (rw/compact-threshold)) (and (not (null (raftnodert-store rt))) (longer-p (raftnodestate-log st) i snap 67108864)))))
+  (def- longer-p ((log (map i64 RaftLogEntry)) (i i64) (snap i64) (n i64)) -> bool
+    (cond ((fx< n 0) t) ((fx<= i snap) nil)
+          (t (let ((c (raftlogentry-cmd (get log i)))) (longer-p log (fx- i 1) snap (fx- n (fx+ 37 (fx+ (len (at c 1)) (fx+ (len (at c 2)) (len (at c 3)))))))))))
+
   ;; After each event: commit (for 1-voter clusters), apply commits, step down on self-removal,
   ;; answer/fail pending calls, auto-compact, and announce term/role changes.
   (def- node-progress ((old RaftNodeState) (rt RaftNodeRt)) -> RaftNodeRt !actors
@@ -1344,8 +1355,7 @@
                      (raftnodert-with-pend-w (make-map)) (raftnodert-with-pend-r nil)))))
            (st2 (raftnodert-st rt2))
            ;; A restart forgets the commit index. The snapshot of a leader that has just left keeps its removal committed.
-           (rt3 (if (or self-removed (fx>= (fx- (raftnodestate-last-applied st2) (raftnodestate-snapshot-index st2))
-                                           (rw/compact-threshold)))
+           (rt3 (if (or self-removed (and (fx> (raftnodestate-last-applied st2) (raftnodestate-last-applied old)) (snapshot-due-p rt2 st2)))
                   (car (node-compact-now rt2))
                   rt2)))
       (if (or (not (fx= (raftnodestate-term old) (raftnodestate-term st2)))
@@ -1857,8 +1867,9 @@
     (if (fx<= n 0) (error "raft-cluster-start: n must be positive") (start-cluster-with n nil)))
 
   ;; Start n autonomous replicas backed by durable CRC32C WAL & disk snapshots in data-dir.
-  ;; Recovers term, vote, snapshot, log, and membership when restarted from an existing data-dir.
-  (def raft-start-persistent ((n i64) (data-dir str)) -> RaftCluster (!fs !actors !try)
+  ;; Recovers term, vote, snapshot, log, and membership when restarted from an existing data-dir. A replica whose directory is
+  ;; in use or damaged stays down and says why on standard error. All keys and values together can have 64 MiB (docs/acr.md).
+  (def raft-start-persistent ((n i64) (data-dir str)) -> RaftCluster (!io !fs !actors !try)
     (if (fx<= n 0) (error "raft-start-persistent: n must be positive")
       (start-cluster-with n (rs/raft-store-actor-start data-dir))))
 

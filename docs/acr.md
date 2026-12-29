@@ -33,25 +33,28 @@ Stock Alien keeps its default OS-thread actor runtime completely unchanged. Defa
   - **Distributed clustering, consensus, CRDTs, sessions, wire drivers & observability (11):**
     - [`lib/acr_mods/acr_cluster.aln`](../lib/acr_mods/acr_cluster.aln) (Distributed ACR v2, remote `monitor`/`demonitor`, cluster registry, TLS 1.3 node bridge).
     - `acr_raft` + `acr_raft_store` + `acr_raft_wire` (Raft consensus KV with durable WAL and dynamic membership), `acr_swim` (SWIM gossip), `acr_crdt` (state/delta CRDTs), `acr_session` (typed session protocols), `acr_pg` and `acr_redis` (PostgreSQL and Redis wire drivers), and `acr_observer` + `acr_observer_http` (live introspection and HTTP dashboard).
-      - **Known problem: a persistent Raft cluster (`raft-start-persistent`) can lose acknowledged writes or stop for good.**
-        A cluster in memory isn't affected.
-        - **Until this is repaired:** one process for each data directory, every write (its key and all its values) below
-          200 KiB, and all data together below 32 MiB. Before each start, stop the cluster and copy the directories of all
-          nodes together.
-        - Nothing stops two processes that use one directory, and each can destroy what the other has acknowledged.
-        - When `wal.bin` is damaged, a start can cut off acknowledged entries without a message.
-        - Larger writes are acknowledged, but a start can't read them back: it deletes them without a message when they are
-          at the end of the log, and refuses the log otherwise. The limits: 32 MiB for what is written to the log at once (a
-          CAS counts with both values, and a node that catches up gets several entries at once), 256 MiB for `wal.bin`
-          since the last snapshot (overwrites and deletes count), and 64 MiB for a snapshot. A node takes one by itself
-          after 256 entries. `raft-snapshot` makes only the log of the leader short, so it doesn't help against the second
-          limit. If a snapshot is too large, the store of the node ends without a message, and calls wait for 10
-          seconds and fail.
-        - A refused start says nothing, and `raft-node-state` still says that the node is alive. If no leader is found, stop
-          all nodes and keep all files. Don't start with empty directories.
-        - **What the copies are for:** to look at, and to rescue data. Never put the old directory of one node back into a
-          cluster that went on without it: it could vote twice, and acknowledged writes can go. If you have to go back, stop
-          all nodes and use copies of all of them that were made together. Everything written since then is lost.
+      - A persistent Raft node (`raft-start-persistent`) locks its directory with the file `LOCK` while it is open. A second
+        process or cluster on the same directory is refused. So is a file system without `flock`, since nothing else keeps
+        two writers apart. Versions before this don't look at the lock. Never delete `LOCK` while a node runs.
+      - A start cuts off an append that never finished, and says how many bytes that was. It refuses all other damage in
+        `wal.bin`, says so on standard error and changes no file, since acknowledged entries can be behind it. The other
+        nodes go on. Keep all files, and don't start with an empty directory: that node would have forgotten its vote.
+      - **Known problem: damage at the very end of `wal.bin`.** When it looks just like an append that never finished, the last
+        append is cut off although it was acknowledged: zeros from its checksum to the end of the file, or a file that
+        has lost its end. The start says how many bytes it cuts off. After a normal stop there should be none, so take the
+        message seriously then: the other nodes still have that write, as long as they have no damage too.
+      - A node takes a snapshot by itself after 256 entries or 64 MiB of them. That shortens `wal.bin`, and holds up writes for
+        a moment: 0.2 to 0.7 s with 60 MiB of data on a busy disk. A start reads a log of any length, in pieces, and says so
+        when it takes more than 10 seconds.
+      - **Limit: 64 MiB for all keys and values together.** Above that a node can't take a snapshot. It says so, and its log
+        grows. At 240 MiB a leader takes no more writes, but the cluster can still be read and started. Then read the data and write them to
+        a new cluster. One write, with its key and all its values, can have up to 64 MiB. `raft-snapshot` shortens the log
+        of the leader only.
+      - A log that is missing or empty although the node has had a term is refused. Its entries are lost, and a new log would
+        hide that.
+      - **Copies of the directories** are for rescuing data. Never put the old directory of one node back into a cluster that
+        went on without it: it could vote twice, and acknowledged writes can go. If you have to go back, stop all nodes and
+        use copies of all of them that were made together. Everything written since then is lost.
       - A Raft leader that removed itself stands for election until it knows that the removal is committed. It then takes a
         snapshot and stays quiet, also after a restart. If it dies before that snapshot is written, it stands again after
         the restart, even when the next leader has committed the removal since. The other servers ignore it while their
