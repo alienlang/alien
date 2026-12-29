@@ -13,10 +13,69 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 
 ;; Prints [PASS] or [FAIL] for one check and returns ok.
 (def- chk ((ok bool) (label str)) -> bool !io
   (if ok (progn (print (cat "[PASS] " label)) t) (progn (print (cat "[FAIL] " label)) nil)))
+
+;; Resolve host C compiler via cabi_harness (CC honored; empty/whitespace CC falls back to PATH; invalid fails loudly).
+(def- ch-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((cc-env (sh/getenv "CC")))
+    (if (and (stringp cc-env) (fx= (len (s/trim cc-env)) 0)) (ch/optional-cc-command) (ch/cc-command))))
+
+;; Probe optional host tool via sh/which only (never via the Alien compiler).
+(def- ch-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (sh/which name))
+
+;; True when missing optional host tools must fail closed (--no-skip, ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI).
+(def- ext-no-skip-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; PATH-only executable probe (PATH hiding is honored; never falls back to sh/which defaults).
+(def- ext-which-path ((name str)) -> (? str) (!exec !fs-ro)
+  (let* ((path (or (sh/getenv "PATH") ""))
+         (dirs (if (fx= (len path) 0) nil (s/split-str path ":"))))
+    (ext-path-scan dirs name)))
+
+(def- ext-path-scan ((dirs (list str)) (name str)) -> (? str) (!exec !fs-ro)
+  (if (null dirs)
+    nil
+    (let ((dir (car dirs)))
+      (if (fx= (len dir) 0)
+        (ext-path-scan (cdr dirs) name)
+        (let ((cand (sh/path-join dir name)))
+          (if (sh/exec-p cand) cand (ext-path-scan (cdr dirs) name)))))))
+
+;; True when a C compiler is actually reachable: CC parsed by shell word rules
+;; (lib/ml/cabi_harness), else cc/gcc/clang on PATH. Invalid CC quoting or a
+;; missing CC executable fails loudly; empty/unset CC checks PATH (M1).
+(def- ext-cc-present-p () -> bool (!fs-ro !exec !try)
+  (let ((cc-env (sh/getenv "CC")))
+    (if (not (stringp cc-env))
+      (or (not (null (ext-which-path "cc")))
+          (not (null (ext-which-path "gcc")))
+          (not (null (ext-which-path "clang"))))
+      (match (ch/split-shell-words cc-env)
+        ((ch/WordsErr msg) (error (cat "[FAIL] invalid CC: " msg)))
+        ((ch/WordsOk ws)
+          (if (null ws)
+            (or (not (null (ext-which-path "cc")))
+                (not (null (ext-which-path "gcc")))
+                (not (null (ext-which-path "clang"))))
+            (let ((exe (car ws)))
+              (if (fx= (len exe) 0)
+                (or (not (null (ext-which-path "cc")))
+                    (not (null (ext-which-path "gcc")))
+                    (not (null (ext-which-path "clang"))))
+                (let ((resolved (ch/resolve-exe-path exe)))
+                  (if (null resolved)
+                    (error (cat "[FAIL] CC executable not found: " exe))
+                    t))))))))))
 
 ;; Runs `build/alien` with extra flags on `src-p` producing `out-p`; returns #(exit stdout stderr).
 (def- comp ((alien str) (tgt str) (opt str) (extra (list str)) (src-p str) (out-p str)) -> (vec any) (!fs-ro !exec !try)
@@ -126,13 +185,17 @@
          (chk okx "leaf named xextd_g + (extern-data g ...) compiles on all 5 native targets without label clash"))))
 
 ;; Tests live ELF64 x86-64 dlopen(RTLD_NOW) execution for stateless, minimal, bounds-check, `xextd_g`, static, and `-Os`.
-(def- test-live-x64 ((alien str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+(def- test-live-x64 ((alien str) (tmp str) (skips i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((un (sh/exec-cmd (list "uname" "-sm") ""))
+         (cc (ch-cc))
          (host-ok (and (fx= (at un 0) 0) (s/contains (at un 1) "Linux") (s/contains (at un 1) "x86_64")
-                       (not (null (sh/which "cc"))) (not (null (sh/which "ld")))))
-         (sl-s (sh/path-join tmp "sl.als")) (st-s (sh/path-join tmp "st.als"))
+                       (not (null (ch-tool "ld")))))
+         (sl-s (sh/path-join tmp "sl.als"))
+         (st-s (sh/path-join tmp "st.als"))
          (hdr-p (sh/path-join tmp "sl.h"))
-         (sl-o (sh/path-join tmp "sl_x64.o")) (os-o (sh/path-join tmp "os_x64.o")) (st-o (sh/path-join tmp "st_x64.o"))
+         (sl-o (sh/path-join tmp "sl_x64.o"))
+         (os-o (sh/path-join tmp "os_x64.o"))
+         (st-o (sh/path-join tmp "st_x64.o"))
          (min-o (sh/path-join tmp "min2_x86-64-none_-O2.o"))
          (oob-o (sh/path-join tmp "oob2_x86-64-none_-O2.o"))
          (xdg-o (sh/path-join tmp "xdg2_x86-64-none_-O2.o"))
@@ -147,20 +210,33 @@
                 (chk (s/contains hdr-txt "AlienS31cExactExport(") "--emit-header uses exact link-name symbol")
                 (chk (fx= (at r2 0) 0) "x86-64 stateless compiles at -Os with inlinable private helper")
                 (chk (fx= (at r3 0) 0) "x86-64 static-bearing extern-data + link-name compiles (--allow-static-mut)"))))
-    (if (not (and base-ok host-ok))
-      (if (not host-ok) (progn (print "[SKIP] live x86-64 Linux dlopen test (host/tools unavailable)") base-ok) nil)
-      (let* ((host-c (sh/path-join tmp "host.c")) (drv-c (sh/path-join tmp "drv.c")) (drv-b (sh/path-join tmp "drv"))
+    (cond
+      ((not base-ok) (vec nil skips))
+      ((not (ext-cc-present-p))
+       (progn (print "[SKIP] live x86-64 Linux dlopen test (C compiler unavailable)")
+              (if (ext-no-skip-p) (vec nil (fx+ skips 1)) (vec base-ok (fx+ skips 1)))))
+      ((not host-ok)
+       (progn (print "[SKIP] live x86-64 Linux dlopen test (host/tools unavailable)")
+              (if (ext-no-skip-p) (vec nil (fx+ skips 1)) (vec base-ok (fx+ skips 1)))))
+      ((null cc)
+       (progn (print "[SKIP] live x86-64 Linux dlopen test (C compiler unavailable)")
+              (if (ext-no-skip-p) (vec nil (fx+ skips 1)) (vec base-ok (fx+ skips 1)))))
+      (t
+       (let* ((host-c (sh/path-join tmp "host.c")) (drv-c (sh/path-join tmp "drv.c")) (drv-b (sh/path-join tmp "drv"))
              (so-sl (sh/path-join tmp "libsl.so")) (so-st (sh/path-join tmp "libst.so"))
              (so-mn (sh/path-join tmp "libmn.so")) (so-ob (sh/path-join tmp "libob.so")) (so-xg (sh/path-join tmp "libxg.so"))
-             (_wh (sh/write-atomic host-c "long host_magic_val = 99887766L; long __imp_host_dll_val = 55443322L;\n" nil))
+             (_wh (sh/write-atomic host-c "long host_magic_val = 99887766L;\nlong __imp_host_dll_val = 55443322L;\n" nil))
              (_wd (sh/write-atomic drv-c
                     (cat "#include <dlfcn.h>\n#include <stdint.h>\n#include <stdio.h>\n"
-                         "extern long host_magic_val; extern long __imp_host_dll_val;\n"
+                         "extern long host_magic_val;\n"
+                         "extern long __imp_host_dll_val;\n"
                          "int main(int argc, char **argv) {\n"
-                         "  void *h1 = dlopen(argv[1], RTLD_NOW); void *h2 = dlopen(argv[2], RTLD_NOW);\n"
-                         "  void *h3 = dlopen(argv[3], RTLD_NOW); void *h4 = dlopen(argv[4], RTLD_NOW);\n"
+                         "  void *h1 = dlopen(argv[1], RTLD_NOW);\n"
+                         "  void *h2 = dlopen(argv[2], RTLD_NOW);\n"
+                         "  void *h3 = dlopen(argv[3], RTLD_NOW);\n"
+                         "  void *h4 = dlopen(argv[4], RTLD_NOW);\n"
                          "  void *h5 = dlopen(argv[5], RTLD_NOW);\n"
-                         "  if (!h1 || !h2 || !h3 || !h4 || !h5) { fprintf(stderr, \"%s\\n\", dlerror()); return 2; }\n"
+                         "  if (argc != 6 || !h1 || !h2 || !h3 || !h4 || !h5) return 2;\n"
                          "  int64_t (*f1)(void) = dlsym(h1, \"AlienS31cExactExport\");\n"
                          "  int64_t (*fd)(void) = dlsym(h1, \"get_dll_addr\");\n"
                          "  int64_t (*ft)(void) = dlsym(h1, \"get_tag_check\");\n"
@@ -179,18 +255,19 @@
                          "  puts(\"LIVE_S31C_PRE_OK\"); return 0;\n"
                          "}\n")
                     nil))
-             (rh (sh/exec-cmd (list "cc" "-O2" "-fPIC" "-c" host-c "-o" (sh/path-join tmp "host.o")) ""))
+             (rh (sh/exec-cmd (append cc (list "-O2" "-fPIC" "-std=c11" "-Wall" "-Wextra" "-Werror" "-c" host-c "-o" (sh/path-join tmp "host.o"))) ""))
              (l1 (sh/exec-cmd (list "ld" "-shared" sl-o "-o" so-sl) ""))
              (l2 (sh/exec-cmd (list "ld" "-shared" st-o "-o" so-st) ""))
              (l3 (sh/exec-cmd (list "ld" "-shared" min-o "-o" so-mn) ""))
              (l4 (sh/exec-cmd (list "ld" "-shared" oob-o "-o" so-ob) ""))
              (l5 (sh/exec-cmd (list "ld" "-shared" xdg-o "-o" so-xg) ""))
-             (rc (sh/exec-cmd (list "cc" "-O2" "-rdynamic" drv-c (sh/path-join tmp "host.o") "-ldl" "-o" drv-b) ""))
+             (rc (sh/exec-cmd (append cc (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-rdynamic" drv-c (sh/path-join tmp "host.o") "-ldl" "-o" drv-b)) ""))
              (ok-lk (and (fx= (at rh 0) 0) (fx= (at l1 0) 0) (fx= (at l2 0) 0)
                          (fx= (at l3 0) 0) (fx= (at l4 0) 0) (fx= (at l5 0) 0) (fx= (at rc 0) 0)))
              (rr (if ok-lk (sh/exec-cmd (list drv-b so-sl so-st so-mn so-ob so-xg) "") (vec 1 "" "link failed"))))
-        (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "LIVE_S31C_PRE_OK"))
-             "live x86-64 dlopen(RTLD_NOW): stateless, static, 2-line zero-rodata, oob+extern-addr, xextd_g non-clash")))))
+        (vec (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "LIVE_S31C_PRE_OK"))
+                   "live x86-64 dlopen(RTLD_NOW): stateless, static, 2-line zero-rodata, oob+extern-addr, xextd_g non-clash")
+             skips))))))
 
 ;; Scans Mach-O64 `__TEXT,__text` relocations to verify GOT_LOAD_PAGE21(5)/PAGEOFF12(6).
 (def- macho-find-reloc ((bs str) (p i64) (n i64) (want-ty i64) (want-pc i64)) -> bool
@@ -387,7 +464,7 @@
          (neg-chk (sh/exec-cmd (list alien "--lean" "--alien-s" "--file" sl-s "--out" (sh/path-join tmp "neg.lean")) "") "not supported in direct Lean 4 extraction" "neg: alien-lean --alien-s rejects extern-data"))))
 
 ;; Proves `extern-object` with a distinct link symbol compiles and executes beside same-named `def`, `def-`, and `struct-layout`.
-(def- test-eo-namespace-compat ((alien str) (tmp str)) -> bool (!io !fs-ro !fs !exec !try)
+(def- test-eo-namespace-compat ((alien str) (tmp str) (skips i64)) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((s1 (sh/path-join tmp "eo_def.als"))
          (o1 (sh/path-join tmp "eo_def.o"))
          (s2 (sh/path-join tmp "eo_defp.als"))
@@ -416,24 +493,38 @@
                     (chk (fx= (at c2 0) 0) "eo-ns: extern-object beside same-named def- compiles")
                     (chk (fx= (at c3 0) 0) "eo-ns: extern-object beside same-named struct-layout compiles")))
          (un (sh/exec-cmd (list "uname" "-sm") ""))
-         (host-ok (and (fx= (at un 0) 0) (s/contains (at un 1) "Linux") (s/contains (at un 1) "x86_64")
-                       (not (null (sh/which "cc"))))))
-    (if (or (not ok-c) (not host-ok))
-      ok-c
-      (let* ((_wd (sh/write-atomic drv-c
+         (cc (ch-cc))
+         (host-ok (and (fx= (at un 0) 0) (s/contains (at un 1) "Linux") (s/contains (at un 1) "x86_64"))))
+    (cond
+      ((not ok-c) (vec nil skips))
+      ((not (ext-cc-present-p))
+       (progn (print "[SKIP] live x86-64 eo-ns driver: C compiler unavailable (extern-object link check skipped)")
+              (if (ext-no-skip-p) (vec nil (fx+ skips 1)) (vec ok-c (fx+ skips 1)))))
+      ((not host-ok)
+       (progn (print "[SKIP] live x86-64 eo-ns driver: host/tools unavailable (non-Linux/x86_64, compile-only proof kept)")
+              (if (ext-no-skip-p) (vec nil (fx+ skips 1)) (vec ok-c (fx+ skips 1)))))
+      ((null cc)
+       (progn (print "[SKIP] live x86-64 eo-ns driver: C compiler unavailable (extern-object link check skipped)")
+              (if (ext-no-skip-p) (vec nil (fx+ skips 1)) (vec ok-c (fx+ skips 1)))))
+      (t
+       (let* ((_wd (sh/write-atomic drv-c
                     (cat "#include <stdint.h>\n#include <stdio.h>\n"
                          "uint8_t host_eo_d[4] = { 37, 1, 2, 3 };\n"
-                         "extern int64_t probe_def(void);\nextern int64_t probe_defp(void);\nextern int64_t probe_sl(void);\n"
+                         "extern int64_t probe_def(void);\n"
+                         "extern int64_t probe_defp(void);\n"
+                         "extern int64_t probe_sl(void);\n"
                          "int main(void) {\n"
                          "  if (probe_def() != 7037) return 1;\n"
                          "  if (probe_defp() != 8037) return 2;\n"
                          "  if (probe_sl() != 1637) return 3;\n"
-                         "  puts(\"EO_NS_COMPAT_OK\"); return 0;\n"
+                         "  puts(\"EO_NS_COMPAT_OK\");\n"
+                         "  return 0;\n"
                          "}\n") nil))
-             (rl (sh/exec-cmd (list "cc" "-O2" drv-c o1 o2 o3 "-o" drv-b) ""))
+             (rl (sh/exec-cmd (append cc (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" drv-c o1 o2 o3 "-o" drv-b)) ""))
              (rr (if (fx= (at rl 0) 0) (sh/exec-cmd (list drv-b) "") (vec 1 "" "link failed"))))
-        (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "EO_NS_COMPAT_OK"))
-             "live x86-64 eo-ns: extern-object beside def (7037), def- (8037), and struct-layout (1637)")))))
+        (vec (chk (and (fx= (at rr 0) 0) (s/contains (at rr 1) "EO_NS_COMPAT_OK"))
+                  "live x86-64 eo-ns: extern-object beside def (7037), def- (8037), and struct-layout (1637)")
+             skips))))))
 
 ;; Compile an exported leaf with `(link-name nm)` for target `tgt`: it must define `nm` when `ok`, or be rejected as reserved.
 (def- link-chk ((alien str) (tmp str) (tgt str) (nm str) (ok bool)) -> bool (!io !fs-ro !fs !exec !try)
@@ -481,18 +572,22 @@
 ;; Main test entrypoint for Wave S3-1c-pre (`const-cstr`, `extern-data`/`extern-addr`, `(attrs (link-name ...))`).
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((alien "build/alien")
-         (ok (sh/with-temp-dir "alien-s-extdata"
-               (lambda (tmp)
-                 (let ((a (test-const-cstr-binders-prefix alien tmp))
-                       (b (test-minimal-zero-rodata alien tmp))
-                       (c (test-live-x64 alien tmp))
-                       (d (test-cross-targets alien tmp))
-                       (e (test-site-verifiers tmp))
-                       (f (test-negatives alien tmp))
-                       (g (test-eo-namespace-compat alien tmp))
-                       (h (test-link-namespaces alien tmp))
-                       (i (test-with-extern-c alien tmp)))
-                   (and a b c d e f g h i))))))
+         (res (sh/with-temp-dir "alien-s-extdata"
+                (lambda (tmp)
+                  (let* ((a (test-const-cstr-binders-prefix alien tmp))
+                         (b (test-minimal-zero-rodata alien tmp))
+                         (c-res (test-live-x64 alien tmp 0))
+                         (d (test-cross-targets alien tmp))
+                         (e (test-site-verifiers tmp))
+                         (f (test-negatives alien tmp))
+                         (g-res (test-eo-namespace-compat alien tmp (at c-res 1)))
+                         (h (test-link-namespaces alien tmp))
+                         (i (test-with-extern-c alien tmp)))
+                    (vec (and a (at c-res 0) b d e f (at g-res 0) h i) (at g-res 1))))))
+         (ok (at res 0))
+         (sk (at res 1)))
     (if ok
-      (progn (print "[PASS] alien_s_extern_data_test: all checks passed") 0)
+      (if (fx> sk 0)
+        (progn (print (cat "[PASS] alien_s_extern_data_test: all checks passed (" (str sk) (if (fx= sk 1) " skip)" " skips)"))) 0)
+        (progn (print "[PASS] alien_s_extern_data_test: all checks passed (0 skips)") 0))
       (progn (print "[FAIL] alien_s_extern_data_test: one or more checks failed") 1))))

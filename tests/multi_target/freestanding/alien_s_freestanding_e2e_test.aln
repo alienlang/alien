@@ -7,6 +7,7 @@
 ;;; Stage-1 K10 & AArch64 HAL priv parity, and migrated freestanding_footprint.aln.
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import json :as json)
 (import mt_test_helpers :only (a64-movk a64-movz enc-u16 env-file-or find-qemu-usr-local host-arch words-to-bytes
@@ -17,6 +18,10 @@
   (if ok
     (progn (print (cat "[PASS] " name)) t)
     (error (cat "[FAIL] " name))))
+
+;; Validate explicit CC config via cabi_harness (invalid fails loudly; missing skips only C checks).
+(def- e2e-cc-ok () -> bool (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (ch/cc-command))))) (if (eq (at r 0) 'ok) t (error (cat "[FAIL] invalid CC: " (str (at r 1)))))))
 
 ;; Run a command and assert exit code 0, printing PASS on success.
 (def- e2e-ok ((label str) (argv (list str))) -> str (!io !exec)
@@ -227,14 +232,14 @@
       (list alien "--target" "x86_64-none" "--file" core-f "--out-bin" core-f))
     t))
 
-;; Test 3: --emit-header with gcc -std=c99 and g++ -std=c++20, live x86-64 execution, panic exit 42, SIGILL, and header negatives.
-(def- test-header-c-cpp-live ((alien str) (irv str) (dir str) (core-f str)) -> bool (!io !fs !exec)
+;; Test 3: --emit-header with CC -std=c99 and CXX -std=c++20, live x86-64 execution, panic exit 42, SIGILL, and header negatives.
+(def- test-header-c-cpp-live ((alien str) (irv str) (dir str) (core-f str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((d (cat dir "/t3"))
          (obj (cat d "/leaves.o"))
          (hdr (cat d "/leaves.h"))
          (sym (cat d "/leaves.json"))
-         (gcc (sh/which "gcc"))
-         (gpp (sh/which "g++")))
+         (cc (ch/cc-command))
+         (cxx (ch/compiler-command "CXX" (list "g++" "c++"))))
     (sh/mkdir-p d)
     (e2e-ok "build/alien x86-64-none .o + .h + --trap-mode sym:my_panic --verify-ir"
       (list alien "--target" "x86-64-none" "--file" core-f "--out-obj" obj "--emit-header" hdr
@@ -266,8 +271,8 @@
         ((not (equal arch "x86_64"))
          (print (cat "[SKIP] live x86-64 C99/C++20 link & execution: host arch is " arch)))
         (t
-         (if (not (stringp gcc))
-           (print "[SKIP] C99 live x86-64 header link & trap execution: gcc not found")
+         (if (not (pairp cc))
+           (print "[SKIP] C99 live x86-64 header link & trap execution: CC not found")
            (let ((c1 (cat d "/h_exit42.c"))
                  (e1 (cat d "/h_exit42"))
                  (c2 (cat d "/h_sigill.c"))
@@ -294,27 +299,27 @@
                (cat "#include <stdint.h>\n#include \"leaves.h\"\n"
                     "void my_panic(void) { return; }\n"
                     "int main(void) { uint8_t b[4] = {1,2,3,4}; return (int)get_byte(b, 4, 99); }\n"))
-             (e2e-ok "gcc -std=c99 -Wall -Wextra -Werror link (exit42 panic stub)"
-               (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c1 obj "-o" e1))
+             (e2e-ok "CC -std=c99 -Wall -Wextra -Werror link (exit42 panic stub)"
+               (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" c1 obj "-o" e1)))
              (e2e-ok "live x86-64 C99 normal leaf returns + MMIO + atomics + ISR" (list e1))
              (let ((r42 (sys-exec (list e1 "panic") "")))
                (e2e-check "live x86-64 --trap-mode sym:my_panic exits 42" (fx= (at r42 0) 42)))
-             (e2e-ok "gcc -std=c99 -Wall -Wextra -Werror link (faulty returning stub)"
-               (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c2 obj "-o" e2))
+             (e2e-ok "CC -std=c99 -Wall -Wextra -Werror link (faulty returning stub)"
+               (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" c2 obj "-o" e2)))
              (let* ((rsig (sys-exec (list e2) ""))
                     (rc (at rsig 0)))
                (e2e-check "live x86-64 faulty returning panic stub faults with SIGILL on trailing ud2"
                  (or (fx= rc -4) (fx= rc 132))))))
-         (if (not (stringp gpp))
-           (print "[SKIP] C++20 g++ header check: g++ not found")
+         (if (not (pairp cxx))
+           (print "[SKIP] C++20 CXX header check: CXX not found")
            (let ((cpp (cat d "/check.cpp"))
                  (cexe (cat d "/check_cpp")))
              (write-file cpp
                (cat "#include \"leaves.h\"\n"
                     "extern \"C\" void my_panic(void) {}\n"
                     "int main() { return (zero_leaf() == 42 && add_leaf(7, 35) == 42) ? 0 : 1; }\n"))
-             (e2e-ok "g++ -std=c++20 -Wall -Wextra -Werror link"
-               (list gpp "-std=c++20" "-Wall" "-Wextra" "-Werror" cpp obj "-o" cexe))
+             (e2e-ok "CXX -std=c++20 -Wall -Wextra -Werror link"
+               (append cxx (list "-std=c++20" "-Wall" "-Wextra" "-Werror" cpp obj "-o" cexe)))
              (e2e-ok "live x86-64 C++20 execution" (list cexe)))))))
     t))
 
@@ -685,12 +690,12 @@
     (reverse (car st))))
 
 ;; Test 6: Stage-1 K10 (x86-64-none + aarch64-none + live execution parity) and AArch64 HAL priv (--allow-priv-isa) parity.
-(def- test-stage1-and-hal-priv ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+(def- test-stage1-and-hal-priv ((alien str) (irv str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((d (cat dir "/t6"))
          (s1-src "examples/alien_os/boot_stage1/stage1_kvm_leaves.aln")
          (hal-src "examples/alien_os/unified_a64/a64_hal_leaves.aln")
          (qemu (find-qemu-usr-local))
-         (gcc (sh/which "gcc")))
+         (cc (ch/cc-command)))
     (sh/mkdir-p d)
     ;; Stage-1 K10 x86-64-none
     (e2e-ok "Stage-1 K10 x86-64-none --quoted-def xa-bpk-s1-mod-src --verify-ir"
@@ -716,8 +721,8 @@
         (cond
           ((not (equal arch "x86_64"))
            (print (cat "[SKIP] Stage-1 K10 live x86-64 execution: host arch is " arch)))
-          ((not (stringp gcc))
-           (print "[SKIP] Stage-1 K10 live x86-64 execution: gcc not found"))
+          ((not (pairp cc))
+           (print "[SKIP] Stage-1 K10 live x86-64 execution: CC not found"))
           (t
            (let ((sc (cat d "/s1_check.c"))
                  (se (cat d "/s1_check")))
@@ -732,7 +737,7 @@
                     "  if (s1_crc32c(d, 9, 9) != 0xe3069283LL) return 5;\n"
                     "  return 0;\n}\n"))
              (e2e-ok "Stage-1 K10 x86-64 C99 link"
-               (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" sc (cat d "/s1_x64.o") "-o" se))
+               (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" sc (cat d "/s1_x64.o") "-o" se)))
              (e2e-ok "Stage-1 K10 live x86-64 execution (Root 5/6 + M5c + CRC32C)" (list se))))))
       ;; Live qemu-aarch64 Stage-1 execution parity on the exact build/alien s1_a64.bin
       (if (null qemu)
@@ -855,12 +860,12 @@
     (reverse (car st))))
 
 ;; Compile and verify tail-position call-leaf at one optimization level (`-O1` or `-O2`) on both targets with live runs.
-(def- test-tail-call-level ((alien str) (irv str) (d str) (tf str) (opt str) (tag str)) -> bool (!io !fs !exec)
+(def- test-tail-call-level ((alien str) (irv str) (d str) (tf str) (opt str) (tag str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((x-o (cat d "/tc_x64_" tag ".o"))
          (x-h (cat d "/tc_x64_" tag ".h"))
          (a-b (cat d "/tc_a64_" tag ".bin"))
          (a-s (cat d "/tc_a64_" tag ".json"))
-         (gcc (sh/which "gcc"))
+         (cc (ch/cc-command))
          (qemu (find-qemu-usr-local)))
     (e2e-ok (cat "M1: tail call-leaf x86-64-none " opt " (.o/.elf/.bin + --verify-ir)")
       (list alien "--target" "x86-64-none" opt "--file" tf
@@ -870,16 +875,16 @@
       (list alien "--target" "aarch64-none" opt "--file" tf "--leaf-align" "4"
             "--out-obj" (cat d "/tc_a64_" tag ".o") "--out-elf" (cat d "/tc_a64_" tag ".elf") "--out-bin" a-b
             "--emit-symmap" a-s "--verify-ir" "--ir-verify-bin" irv))
-    (if (and (equal (host-arch) "x86_64") (stringp gcc))
+    (if (and (equal (host-arch) "x86_64") (pairp cc))
       (let ((c-src (cat d "/tc_" tag ".c"))
             (c-exe (cat d "/tc_" tag)))
         (write-file c-src
           (cat "#include <stdint.h>\n#include \"tc_x64_" tag ".h\"\n"
                "int main(void) { return (l1(41) == 42 && l1(-1) == 0 && l0(10) == 11) ? 0 : 1; }\n"))
         (e2e-ok (cat "M1: tail call-leaf x86-64 C99 link " opt)
-          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c-src x-o "-o" c-exe))
+          (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" c-src x-o "-o" c-exe)))
         (e2e-ok (cat "M1: tail call-leaf live x86-64 execution " opt) (list c-exe)))
-      (print (cat "[SKIP] M1 live x86-64 tail call-leaf " opt ": host/gcc unavailable")))
+      (print (cat "[SKIP] M1 live x86-64 tail call-leaf " opt ": host/CC unavailable")))
     (if (null qemu)
       (print (cat "[SKIP] M1 live qemu-aarch64 tail call-leaf " opt ": qemu-aarch64 not found"))
       (let ((r-elf (cat d "/run_tc_a64_" tag ".elf")))
@@ -889,7 +894,7 @@
     t))
 
 ;; Test 8: H1 multi-exit ISR leaves (isr_multi + isr_atomics_fixture.aln + live qemu-aarch64) & M1 tail call-leaf (-O1/-O2).
-(def- test-isr-multi-and-tail-call ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+(def- test-isr-multi-and-tail-call ((alien str) (irv str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((d (cat dir "/t8"))
          (mf (cat d "/isr_multi.aln"))
          (tf (cat d "/tail_leaf.aln"))
@@ -1068,7 +1073,7 @@
     (reverse (car st))))
 
 ;; Test 9: R1 `-O2` 5-kernel dual-ISA live soundness (hostile lens, `scan_dec_exp` trap, `urange`, CRC32C 0..64B+1024B).
-(def- test-r1-perf-soundness ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+(def- test-r1-perf-soundness ((alien str) (irv str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((d (cat dir "/t9"))
          (kf (cat d "/r1_k.aln"))
          (x-o (cat d "/r1_x64.o"))
@@ -1076,7 +1081,7 @@
          (a-b (cat d "/r1_a64.bin"))
          (a-s (cat d "/r1_a64.json"))
          (qemu (find-qemu-usr-local))
-         (gcc (sh/which "gcc")))
+         (cc (ch/cc-command)))
     (sh/mkdir-p d)
     (write-file kf (e2e-r1-kernels-src))
     (e2e-ok "R1: 5 kernels x86-64-none -O2 --verify-ir"
@@ -1085,7 +1090,7 @@
     (e2e-ok "R1: 5 kernels aarch64-none -O2 --verify-ir"
       (list alien "--target" "aarch64-none" "-O2" "--file" kf "--leaf-align" "4"
             "--out-bin" a-b "--emit-symmap" a-s "--verify-ir" "--ir-verify-bin" irv))
-    (if (and (equal (host-arch) "x86_64") (stringp gcc))
+    (if (and (equal (host-arch) "x86_64") (pairp cc))
       (let ((c-src (cat d "/r1_e2e.c"))
             (c-exe (cat d "/r1_e2e")))
         (write-file c-src
@@ -1108,11 +1113,11 @@
                "  for (int n = 0; n <= 64; n++) if (crc32c_sw(b, n) != ref_crc(b, n)) return 6;\n"
                "  if (crc32c_sw(b, 1024) != ref_crc(b, 1024)) return 7;\n"
                "  return 0;\n}\n"))
-        (e2e-ok "R1: x86-64 C99 soundness link" (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c-src x-o "-o" c-exe))
+        (e2e-ok "R1: x86-64 C99 soundness link" (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" c-src x-o "-o" c-exe)))
         (e2e-ok "R1: live x86-64 soundness (hostile lens, urange, CRC32C 0..64B+1024B)" (list c-exe))
         (let ((tr (sys-exec (list c-exe "trap") "")))
           (e2e-check "R1: live x86-64 scan_dec_exp(start=-1) traps OOB (exit 42)" (fx= (at tr 0) 42))))
-      (print "[SKIP] R1 live x86-64 soundness: host/gcc unavailable"))
+      (print "[SKIP] R1 live x86-64 soundness: host/CC unavailable"))
     (if (null qemu)
       (print "[SKIP] R1 live qemu-aarch64 soundness: qemu-aarch64 not found")
       (let ((r-elf (cat d "/run_r1_a64.elf")))
@@ -1186,7 +1191,7 @@
     (reverse (car st))))
 
 ;; Test 10: Live x86-64 C-ABI & qemu-aarch64 execution of (slice-null? s) with (NULL, 16) fail-closed returns + local def-.
-(def- test-slice-null-live ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+(def- test-slice-null-live ((alien str) (irv str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((d (cat dir "/t10_slicenull"))
          (sf (cat d "/sn.aln"))
          (x-o (cat d "/sn_x64.o"))
@@ -1194,7 +1199,7 @@
          (a-b (cat d "/sn_a64.bin"))
          (a-s (cat d "/sn_a64.json"))
          (qemu (find-qemu-usr-local))
-         (gcc (sh/which "gcc")))
+         (cc (ch/cc-command)))
     (sh/mkdir-p d)
     (write-file sf (e2e-slicenull-src))
     (e2e-ok "slice-null?: x86-64-none -O2 --verify-ir"
@@ -1205,7 +1210,7 @@
             "--out-bin" a-b "--emit-symmap" a-s "--verify-ir" "--ir-verify-bin" irv))
     (e2e-check "slice-null?: generated header omits def- priv_load16"
       (fx< (string-find (read-file x-h) "priv_load16" 0) 0))
-    (if (and (equal (host-arch) "x86_64") (stringp gcc))
+    (if (and (equal (host-arch) "x86_64") (pairp cc))
       (let ((c-src (cat d "/sn_e2e.c"))
             (c-exe (cat d "/sn_e2e")))
         (write-file c-src
@@ -1226,9 +1231,9 @@
                "  if (write_nonnull(NULL, 16, 77) != -1) return 8;\n"
                "  if (write_nonnull((uint8_t *)&out, 4, 77) != 77 || out != 77u) return 9;\n"
                "  return 0;\n}\n"))
-        (e2e-ok "slice-null?: x86-64 C99 link" (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c-src x-o "-o" c-exe))
+        (e2e-ok "slice-null?: x86-64 C99 link" (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" c-src x-o "-o" c-exe)))
         (e2e-ok "slice-null?: live x86-64 C-ABI (NULL, 16) fail-closed + valid loads/stores" (list c-exe)))
-      (print "[SKIP] slice-null? live x86-64 C-ABI: host/gcc unavailable"))
+      (print "[SKIP] slice-null? live x86-64 C-ABI: host/CC unavailable"))
     (if (null qemu)
       (print "[SKIP] slice-null? live qemu-aarch64: qemu-aarch64 not found")
       (let ((r-elf (cat d "/run_sn_a64.elf")))
@@ -1600,7 +1605,7 @@
     t))
 
 ;; Run x86-64 live execution + exact trap-signal checks + AArch64 qemu live + exact SIGTRAP checks at opt-flag (`-O1`/`-O2`/`-Os`).
-(def- test-int-div-level ((alien str) (irv str) (dir str) (df str) (opt str)) -> bool (!io !fs !exec)
+(def- test-int-div-level ((alien str) (irv str) (dir str) (df str) (opt str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((d (cat dir "/lv_" opt))
          (x-o (cat d "/div.o"))
          (x-h (cat d "/div.h"))
@@ -1608,7 +1613,7 @@
          (a-b (cat d "/div_a64.bin"))
          (a-s (cat d "/div_a64.json"))
          (a-m (cat d "/div_a64.mir"))
-         (gcc (sh/which "gcc"))
+         (cc (ch/cc-command))
          (qemu (find-qemu-usr-local)))
     (sh/mkdir-p d)
     (e2e-ok (cat "div/mod x86-64-none " opt " --trap-mode sym:div_panic --verify-ir")
@@ -1627,12 +1632,12 @@
     (if (or (equal opt "-O2") (equal opt "-Os"))
       (e2e-check-div-unsigned-mir opt (read-file x-m) (read-file a-m))
       t)
-    (if (and (equal (host-arch) "x86_64") (stringp gcc))
+    (if (and (equal (host-arch) "x86_64") (pairp cc))
       (let ((c1 (cat d "/t1.c")) (e1 (cat d "/t1")) (c2 (cat d "/t2.c")) (e2 (cat d "/t2")))
         (write-file c1 (e2e-div-c-src nil))
         (write-file c2 (e2e-div-c-src t))
         (e2e-ok (cat "div/mod x86-64 " opt " C99 link (sym:div_panic)")
-          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c1 x-o "-o" e1))
+          (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" c1 x-o "-o" e1)))
         (e2e-ok (cat "div/mod x86-64 " opt " live values + identity + INT64_MIN/-1 + literals + ISR + call-leaf") (list e1))
         (e2e-check (cat "div/mod x86-64 " opt " z_bin exits 42") (fx= (at (sys-exec (list e1 "z_bin") "") 0) 42))
         (e2e-check (cat "div/mod x86-64 " opt " z_00 exits 42") (fx= (at (sys-exec (list e1 "z_00") "") 0) 42))
@@ -1643,7 +1648,7 @@
         (e2e-check (cat "div/mod x86-64 " opt " zr_lit exits 42") (fx= (at (sys-exec (list e1 "zr_lit") "") 0) 42))
         (e2e-check (cat "div/mod x86-64 " opt " zr_un exits 42") (fx= (at (sys-exec (list e1 "zr_un") "") 0) 42))
         (e2e-ok (cat "div/mod x86-64 " opt " C99 link (SIGILL ud2 trap)")
-          (list gcc "-std=c99" "-Wall" "-Wextra" "-Werror" c2 x-o "-o" e2))
+          (append cc (list "-std=c99" "-Wall" "-Wextra" "-Werror" c2 x-o "-o" e2)))
         (let ((r1 (at (sys-exec (list e2 "z_bin") "") 0))
               (r2 (at (sys-exec (list e2 "z_lit") "") 0))
               (r3 (at (sys-exec (list e2 "zr_bin") "") 0))
@@ -1652,7 +1657,7 @@
           (e2e-check (cat "div/mod x86-64 " opt " z_lit faults SIGILL (ud2)") (or (fx= r2 -4) (fx= r2 132)))
           (e2e-check (cat "div/mod x86-64 " opt " zr_bin faults SIGILL (ud2)") (or (fx= r3 -4) (fx= r3 132)))
           (e2e-check (cat "div/mod x86-64 " opt " zr_lit faults SIGILL (ud2)") (or (fx= r4 -4) (fx= r4 132)))))
-      (print "[SKIP] div/mod x86-64 live execution: host/gcc unavailable"))
+      (print "[SKIP] div/mod x86-64 live execution: host/CC unavailable"))
     (if (null qemu)
       (print "[SKIP] div/mod aarch64 live execution: qemu-aarch64 not found")
       (let* ((sm (e2e-parse-json a-s))
@@ -1760,7 +1765,7 @@
 
 ;; Test 11: Typed Alien-S integer `/` & `mod` across native x86-64/AArch64 (-O1/-O2/-Os) and alien-air-eval,
 ;; plus compile-time negatives (incl. fail-closed `--alien-s --target wasm32`) and ordinary Alien Wasm32 regression.
-(def- test-int-div-e2e ((alien str) (irv str) (dir str)) -> bool (!io !fs !exec)
+(def- test-int-div-e2e ((alien str) (irv str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((d (cat dir "/t10"))
          (df (cat d "/div.aln"))
          (ord-f (cat d "/ord_div.aln"))
@@ -1859,8 +1864,8 @@
     t))
 
 ;; Run the full Track A Wave 2c end-to-end integration test suite.
-(def xa-cli-main () -> i64 (!io !fs !exec)
-  (let* ((alien (env-file-or "ALIEN_CLI" "./build/alien"))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_cc (e2e-cc-ok)) (alien (env-file-or "ALIEN_CLI" "./build/alien"))
          (irv (env-file-or "IR_VERIFY" "./build/alien-ir-verify"))
          (dir (sh/mktemp-dir "alien-s-fs-e2e"))
          (core-f (cat dir "/core.aln")))
