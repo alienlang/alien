@@ -7,7 +7,7 @@
 ;; Motion owns its target and underlay independently. A copied block keeps only its context.
 (struct-layout PresMotion
   (target i64) (under i64) (animator i64) (go i64) (plan i64)
-  (alpha0 f64) (x0 f64) (u0 f64) (shadow f64) (radius f64) (shadow_x f64) (duration f64) (card_y f64))
+  (alpha0 f64) (alpha1 f64) (x0 f64) (x1 f64) (u0 f64) (u1 f64) (duration f64) (damping f64) (shadow f64) (radius f64) (shadow_x f64) (card_y f64))
 (struct-layout PresDraft
   (motion PresMotion) (overlay i64) (sheet i64) (body i64) (delegate i64)
   (root_id i64) (serial i64) (screen_id u32) (tx u8))
@@ -15,7 +15,6 @@
 (def- pres-draft-at ((p c-ptr)) -> (ptr PresDraft mut) (return (ptr-cast p (ptr PresDraft mut))))
 (def- pres-motion-at ((p c-ptr)) -> (ptr PresMotion mut) (return (ptr-cast p (ptr PresMotion mut))))
 (def- pres-words ((p c-ptr)) -> (ptr u32) (return (ptr-cast p (ptr u32))))
-(def- pres-records ((p c-ptr)) -> (ptr Presentation) (return (ptr-cast p (ptr Presentation))))
 
 ;; Entry i of the stack, 0 outside it: a native sheet has no overlay.
 (def- pres-overlay ((s (ptr Host)) (i i64)) -> i64
@@ -24,12 +23,9 @@
   (return (if (u< i 8) (field-at Host sheets s i) 0)))
 (def- pres-epoch ((s (ptr Host)) (i i64)) -> i64
   (return (if (u< i 8) (field-at Host screen_epochs s i) 0)))
-(def- pres-put-id ((s (ptr Host mut)) (i i64) (id i64)) -> i64
-  (if (= i 0) (field-put! Host screen_id_0 s id) (field-at-put! Host screen_ids_rest s (- i 1) id))
-  (return 0))
 
 ;; UIKit consumes the six doubles through host_geom, not through a by-value Alien return.
-(def- pres-transform ((s (ptr Host mut)) (v i64) (scale f64) (x f64) (y f64)) -> i64
+(def- pres-transform ((s (ptr Host)) (v i64) (scale f64) (x f64) (y f64)) -> i64
   (alloca-fixed six (array f64 6)
     (ptr-put-f64! six 0 scale) (ptr-put-f64! six 1 0.0) (ptr-put-f64! six 2 0.0)
     (ptr-put-f64! six 3 scale) (ptr-put-f64! six 4 x) (ptr-put-f64! six 5 y)
@@ -58,101 +54,93 @@
             (if (!= (bit-and f 128) 0) (call-leaf pres-transform s u 1.0 (bits->f64 (call-leaf context-word c 3)) 0.0))))))
     (return (call-leaf let-go controller))))
 
-;; Fill the copied blocks and animator without changing anything on the screen. m0 is raw because s and m may both be mutable.
-(def- pres-motion-build ((s (ptr Host)) (m0 i64) (alpha1 f64) (x1 f64) (u1 f64) (damping f64)) -> i64
-  (let* ((m (ptr PresMotion mut) (call-leaf pres-motion-at m0)) (plan i64 (field-get PresMotion plan m))
-         (c i64 (call-leaf context-new s)) (calls i64 (field-get Host present_calls s)))
+;; Fill the copied blocks and animator without changing anything on the screen. m comes in read only, which needs no check of each field; the
+;; two stores have a pointer of their own.
+(def- pres-motion-build ((s (ptr Host)) (m (ptr PresMotion))) -> i64
+  (let* ((row (ptr f64) (ptr-field PresMotion alpha0 m)) (alpha1 f64 (ptr-load-f64 row 1)) (x1 f64 (ptr-load-f64 row 3)) (u1 f64 (ptr-load-f64 row 5))
+         (plan i64 (field-get PresMotion plan m)) (c i64 (call-leaf context-new s)) (calls i64 (field-get Host present_calls s)))
     (call-leaf context-keep c 0 (field-get PresMotion target m)) (call-leaf context-keep c 1 (field-get PresMotion under m))
     (call-leaf context-put c 0 plan) (call-leaf context-put c 1 (f64->bits alpha1))
     (call-leaf context-put c 2 (f64->bits x1)) (call-leaf context-put c 3 (f64->bits u1))
     (let* ((go i64 (call-leaf block-new s (call-leaf call-word calls (offsetof PresentCalls go)) c))
            (done i64 (if (and (!= go 0) (= (bit-and plan 768) 0))
-                       (call-leaf block-new s (call-leaf call-word calls (offsetof PresentCalls done)) c) 0)))
+                       (call-leaf block-new s (call-leaf call-word calls (offsetof PresentCalls done)) c) 0))
+           (m (ptr PresMotion mut) (call-leaf pres-motion-at (ptr-addr m))))
       (c_release c)
       (field-put! PresMotion go m go)
       (if (or (= go 0) (and (= (bit-and plan 768) 0) (= done 0))) (return -7))
       (if (= (bit-and plan 256) 0)
         (let* ((a i64 (call-leaf send (field-get Host class_uiview_property_animator s) (field-get Host alloc s)))
-               (anim i64 (msg a (field-get Host init_with_duration_damping_ratio_animations s) go 0 0 0
-                           (ptr-load-f64 (ptr-field PresMotion duration m) 0) damping 0.0 0.0)))
+               (anim i64 (msg a (field-get Host init_with_duration_damping_ratio_animations s) go 0 0 0 (ptr-load-f64 row 6) (ptr-load-f64 row 7) 0.0 0.0)))
           (if (!= done 0) (call-leaf send-1 anim (field-get Host add_completion s) done))
           (field-put! PresMotion animator m anim)
           (c_block_release done)
           (if (= anim 0) (return -7))))
       (return 0))))
 
-;; Take a snapshot for a pop; otherwise the overlay itself is the moving view. Missing snapshot or reduce motion skips animation.
-(def- pres-nav-motion ((s (ptr Host)) (m0 i64) (v i64) (under i64) (tx i64) (width f64) (flags i64)) -> i64
-  (alloca-fixed row (array f64 11)
-    (let* ((m (ptr PresMotion mut) (call-leaf pres-motion-at m0)) (pop i64 (bit-and flags 1))
-           (a i64 (l_nav_anim (bit-or flags (if (= (bit-and (c_reduce_motion) 255) 0) 0 4)) tx width row))
-           (target i64 (if (<= a 0) 0 (if (= pop 0) v (call-leaf send v (field-get Host snapshot_view_after_screen_updates s))))))
-      (field-put! PresMotion under m (c_retain under))
-      (if (= target 0) (return 0))
-      (field-put! PresMotion target m (c_retain target))
-      (field-put! PresMotion plan m (bit-or a (if (= pop 0) 0 1024)))
-      (ptr-put-f64! (ptr-field PresMotion alpha0 m) 0 (ptr-load-f64 row 0))
-      (ptr-put-f64! (ptr-field PresMotion x0 m) 0 (ptr-load-f64 row 2))
-      (ptr-put-f64! (ptr-field PresMotion u0 m) 0 (ptr-load-f64 row 4))
-      (ptr-put-f64! (ptr-field PresMotion duration m) 0 (ptr-load-f64 row 6))
-      (ptr-put-f64! (ptr-field PresMotion shadow m) 0 (ptr-load-f64 row 8))
-      (ptr-put-f64! (ptr-field PresMotion radius m) 0 (ptr-load-f64 row 9))
-      (ptr-put-f64! (ptr-field PresMotion shadow_x m) 0 (ptr-load-f64 row 10))
-      (return (call-leaf pres-motion-build s m0 (ptr-load-f64 row 1) (ptr-load-f64 row 3) (ptr-load-f64 row 5) (ptr-load-f64 row 7))))))
+;; Take a snapshot for a pop, with the selector `snap`; without one the overlay itself is the moving view. Missing snapshot or reduce motion
+;; skips animation: 0. The leaf writes its row into the draft, whose doubles have the same order.
+(def- pres-nav-motion ((m (ptr PresMotion mut)) (v i64) (under i64) (tx i64) (width f64) (flags i64) (snap i64)) -> i64
+  (let* ((pop i64 (bit-and flags 1))
+         (a i64 (l_nav_anim (bit-or flags (if (= (bit-and (c_reduce_motion) 255) 0) 0 4)) tx width (ptr-field PresMotion alpha0 m)))
+         (target i64 (if (<= a 0) 0 (if (= pop 0) v (call-leaf send v snap)))))
+    (field-put! PresMotion under m (c_retain under))
+    (if (= target 0) (return 0))
+    (field-put! PresMotion target m (c_retain target))
+    (field-put! PresMotion plan m (bit-or a (if (= pop 0) 0 1024)))
+    (return 1)))
 
 ;; Starts a motion. A pop without one only puts the underlay back. A pop's snapshot is mounted first, out of touch and accessibility.
-(def- pres-motion-start ((s (ptr Host mut)) (m0 i64) (host i64) (outgoing i64)) -> i64
-  (let* ((m (ptr PresMotion mut) (call-leaf pres-motion-at m0)) (f i64 (field-get PresMotion plan m))
+(def- pres-motion-start ((s (ptr Host)) (m (ptr PresMotion)) (host i64) (outgoing i64)) -> i64
+  (let* ((f i64 (field-get PresMotion plan m)) (set-alpha i64 (field-get Host set_alpha s))
          (v i64 (field-get PresMotion target m)) (under i64 (field-get PresMotion under m)))
     (if (= v 0) (return (call-leaf pres-transform s under 1.0 0.0 0.0)))
     (if (!= (bit-and f 1024) 0)
-      (let ((r (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_frame) outgoing)))
+      (let ((r (ptr f64 mut) (call-leaf fetch-kept (call-leaf to-host (ptr-addr s)) (offsetof Host get_frame) outgoing)))
         (call-leaf send-f4 v (field-get Host set_frame s) (ptr-load-f64 r 0) (ptr-load-f64 r 1) (ptr-load-f64 r 2) (ptr-load-f64 r 3))
         (call-leaf send-1 v (field-get Host set_user_interaction_enabled s) 0)
         (call-leaf send-1 v (field-get Host set_accessibility_elements_hidden s) 1)
         (call-leaf send-1 host (field-get Host add_subview s) v)))
     (if (!= (bit-and f 512) 0)
       (progn
-        (call-leaf send-f v (field-get Host set_alpha s) 0.0)
-        (call-leaf pres-transform s under (ptr-load-f64 (ptr-field PresMotion x0 m) 0) 0.0 (ptr-load-f64 (ptr-field PresMotion card_y m) 0)))
+        (call-leaf send-f v set-alpha 0.0)
+        (call-leaf pres-transform s under (bits->f64 (field-get PresMotion x0 m)) 0.0 (bits->f64 (field-get PresMotion card_y m))))
       (progn
-        (if (!= (bit-and f 2) 0) (call-leaf send-f v (field-get Host set_alpha s) (ptr-load-f64 (ptr-field PresMotion alpha0 m) 0)))
-        (if (!= (bit-and f 4) 0) (call-leaf pres-transform s v 1.0 (ptr-load-f64 (ptr-field PresMotion x0 m) 0) 0.0))
+        (if (!= (bit-and f 2) 0) (call-leaf send-f v set-alpha (bits->f64 (field-get PresMotion alpha0 m))))
+        (if (!= (bit-and f 4) 0) (call-leaf pres-transform s v 1.0 (bits->f64 (field-get PresMotion x0 m)) 0.0))
         (if (!= (bit-and f 8) 0)
-          (let ((ly i64 (call-leaf send v (field-get Host layer s)))
+          (let ((row (ptr f64) (ptr-field PresMotion alpha0 m)) (ly i64 (call-leaf send v (field-get Host layer s)))
                 (black i64 (call-leaf send (field-get Host class_uicolor s) (field-get Host black_color s))))
             (call-leaf send-1 ly (field-get Host set_shadow_color s) (call-leaf send black (field-get Host cgcolor s)))
-            (call-leaf send-f32 (ptr-addr s) ly (field-get Host set_shadow_opacity s) (f64->f32 (ptr-load-f64 (ptr-field PresMotion shadow m) 0)))
-            (call-leaf send-f ly (field-get Host set_shadow_radius s) (ptr-load-f64 (ptr-field PresMotion radius m) 0))
-            (call-leaf send-f2 ly (field-get Host set_shadow_offset s) (ptr-load-f64 (ptr-field PresMotion shadow_x m) 0) 0.0)))
-        (if (!= (bit-and f 16) 0) (call-leaf pres-transform s under 1.0 (ptr-load-f64 (ptr-field PresMotion u0 m) 0) 0.0))))
+            (call-leaf send-f32 (ptr-addr s) ly (field-get Host set_shadow_opacity s) (f64->f32 (ptr-load-f64 row 8)))
+            (call-leaf send-f ly (field-get Host set_shadow_radius s) (ptr-load-f64 row 9))
+            (call-leaf send-f2 ly (field-get Host set_shadow_offset s) (ptr-load-f64 row 10) 0.0)))
+        (if (!= (bit-and f 16) 0) (call-leaf pres-transform s under 1.0 (bits->f64 (field-get PresMotion u0 m)) 0.0))))
     (if (!= (bit-and f 256) 0)
       (msg (field-get Host class_uiview s) (field-get Host animate_with_duration_delay_options_animations_completion s)
-        131072 (field-get PresMotion go m) 0 0 (ptr-load-f64 (ptr-field PresMotion duration m) 0) 0.0 0.0 0.0)
+        131072 (field-get PresMotion go m) 0 0 (bits->f64 (field-get PresMotion duration m)) 0.0 0.0 0.0)
       (call-leaf send (field-get PresMotion animator m) (field-get Host start_animation s)))
     (return 0)))
 
 ;; Release all prepared references. The animator (or UIKit) owns any copies already scheduled.
-(def- pres-draft-free ((p i64)) -> i64
-  (let ((d (ptr PresDraft mut) (call-leaf pres-draft-at p)) (m (ptr PresMotion mut) (call-leaf pres-motion-at p)))
-    (c_release (field-get PresMotion animator m)) (c_block_release (field-get PresMotion go m))
-    (c_release (field-get PresMotion target m)) (c_release (field-get PresMotion under m))
-    (c_release (field-get PresDraft delegate d)) (c_release (field-get PresDraft body d))
-    (c_release (field-get PresDraft sheet d)) (c_release (field-get PresDraft overlay d))
-    (return 0)))
+(def- pres-draft-free ((d (ptr PresDraft)) (m (ptr PresMotion))) -> i64
+  (c_release (field-get PresMotion animator m)) (c_block_release (field-get PresMotion go m))
+  (c_release (field-get PresMotion target m)) (c_release (field-get PresMotion under m))
+  (c_release (field-get PresDraft delegate d)) (c_release (field-get PresDraft body d))
+  (c_release (field-get PresDraft sheet d)) (c_release (field-get PresDraft overlay d))
+  (return 0))
 
-;; Assemble ordinary UIKit views at +1. CGRect's four doubles are passed in FP registers on arm64.
-(def- pres-view ((s (ptr Host)) (cls i64) (x f64) (y f64) (w f64) (h f64)) -> i64
-  (return (call-leaf send-f4 (call-leaf send cls (field-get Host alloc s)) (field-get Host init_with_frame s) x y w h)))
+;; Assemble ordinary UIKit views at +1. r is the frame: CGRect's four doubles, which are passed in FP registers on arm64.
+;; It may be the state's buffer that fetch-kept fills, and +alloc can run app code that reads another struct. So all four are read first.
+(def- pres-view ((s (ptr Host)) (cls i64) (r (ptr f64) :borrowed)) -> i64
+  (let* ((x f64 (ptr-load-f64 r 0)) (y f64 (ptr-load-f64 r 1)) (w f64 (ptr-load-f64 r 2)) (h f64 (ptr-load-f64 r 3)))
+    (return (call-leaf send-f4 (call-leaf send cls (field-get Host alloc s)) (field-get Host init_with_frame s) x y w h))))
 
-(const-cstr pres-dismiss-title "Dismiss")
-(const-cstr pres-back-title "Back")
 (const-cstr pres-empty-title "")
-(const-cstr pres-detent-name "alien.sheet.large")
 
 ;; A title borrowed from the engine becomes an owned NSString. Empty or malformed text follows S's empty fallback.
 (def- pres-title ((s (ptr Host)) (p i64) (len0 i64)) -> i64
-  (if (or (= len0 0) (= p 0)) (return (c_string 0 pres-empty-title 134217984)))
+  (if (or (= len0 0) (= p 0)) (return (call-leaf effect-text 0)))
   (let ((a i64 (call-leaf send (field-get Host class_nsstring s) (field-get Host alloc s))))
     (if (= a 0) (return 0))
     (let ((title i64 (call-leaf send-3 a (field-get Host init_with_bytes_length_encoding s) p len0 4)))
@@ -160,9 +148,7 @@
 
 ;; Back, Dismiss and backdrop share an action and a tag. Nil means no button can be mounted.
 (def- pres-control ((s (ptr Host)) (root i64) (tag0 i64) (which0 i64)) -> i64
-  (let* ((title i64 (cond ((= which0 1) (c_string 0 pres-back-title 134217984))
-                         ((= which0 2) (c_string 0 pres-dismiss-title 134217984))
-                         (t (c_string 0 pres-empty-title 134217984))))
+  (let* ((title i64 (call-leaf effect-text (if (= which0 0) 0 (+ which0 9))))
          (button i64 (if (= title 0) 0 (call-leaf send (field-get Host class_uibutton s) (field-get Host new s)))))
     (if (!= button 0)
       (progn
@@ -175,15 +161,15 @@
     (return button)))
 
 ;; Keep chrome outside the clipped body. Its safe-area and root extent are handled by host_frame_apply, as in the ObjC host.
-(def- pres-body ((s (ptr Host)) (card i64) (x f64) (y f64) (w f64) (h f64) (native i64)) -> i64
-  (let ((b i64 (call-leaf pres-view s (field-get Host class_uiscroll_view s) x y w h)))
+(def- pres-body ((s (ptr Host)) (card i64) (b i64) (native i64)) -> i64
+  (let ((to-top i64 (field-get Host set_scrolls_to_top s)))
     (if (= b 0) (return 0))
     (call-leaf send-1 b (field-get Host set_content_inset_adjustment_behavior s) 2)
-    (call-leaf send-1 b (field-get Host set_scrolls_to_top s) 0)
+    (call-leaf send-1 b to-top 0)
     (call-leaf send-1 b (field-get Host set_autoresizing_mask s) 18)
     (call-leaf send-1 b (field-get Host set_clips_to_bounds s) 1)
     (call-leaf send-1 card (field-get Host add_subview s) b)
-    (if (!= native 0) (call-leaf send-1 b (field-get Host set_scrolls_to_top s) 1))
+    (if (!= native 0) (call-leaf send-1 b to-top 1))
     (return b)))
 
 ;; A nav root or its direct child can supply the bar; a grandchild cannot.
@@ -240,39 +226,12 @@
       (c_release body)
       (return 0))))
 
-;; The title, the button and the body, framed by the card's own size. A bar's screen has its body in the overlay, where pres-bar-layout
-;; frames it. 0, or -7 with nothing added.
-(def- pres-card-kids ((s (ptr Host mut)) (d0 i64) (root i64) (card i64) (overlay i64) (tag0 i64) (kind i64)
-                       (masks i64) (text i64) (len0 i64) (alert-width f64)) -> i64
-  (alloca-fixed k (array f64 12)
-    (let ((r (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_bounds) card)))
-      (ptr-put-f64! k 0 (ptr-load-f64 r 2)) (ptr-put-f64! k 1 (ptr-load-f64 r 3)))
-    (ptr-put-f64! k 2 alert-width)
-    (l_pres_layout (bit-or kind 16) k)
-    (let* ((label i64 (call-leaf pres-view s (field-get Host class_uilabel s)
-                        (ptr-load-f64 k 0) (ptr-load-f64 k 1) (ptr-load-f64 k 2) (ptr-load-f64 k 3)))
-           (title i64 (if (= label 0) 0 (call-leaf pres-title s text len0)))
-           (button i64 (if (= title 0) 0 (call-leaf pres-control s root tag0 (if (= kind 1) 1 2))))
-           (body i64 (if (= button 0) 0 (call-leaf pres-body s (if (= kind 1) overlay card)
-                       (ptr-load-f64 k 8) (ptr-load-f64 k 9) (ptr-load-f64 k 10) (ptr-load-f64 k 11) 0))))
-      (if (!= body 0)
-        (progn
-          (call-leaf send-1 label (field-get Host set_autoresizing_mask s) (bit-and (shr masks 8) 255))
-          (if (!= (shr masks 24) 0) (call-leaf send-1 label (field-get Host set_text_alignment s) 1))
-          (call-leaf send-1 label (field-get Host set_text s) title)
-          (call-leaf send-f4 button (field-get Host set_frame s)
-            (ptr-load-f64 k 4) (ptr-load-f64 k 5) (ptr-load-f64 k 6) (ptr-load-f64 k 7))
-          (call-leaf send-1 button (field-get Host set_autoresizing_mask s) (bit-and (shr masks 16) 255))
-          (call-leaf send-1 card (field-get Host add_subview s) label)
-          (call-leaf send-1 card (field-get Host add_subview s) button)
-          (field-put! PresDraft body (call-leaf pres-draft-at d0) body)))
-      (c_release button) (c_release title) (c_release label)
-      (return (if (= body 0) -7 0)))))
-
-;; Adds the bar of a nav screen, or the card of a sheet or alert over its backdrop, to an overlay that is not on the screen yet.
-(def- pres-card ((s (ptr Host mut)) (d0 i64) (root i64) (tag0 i64) (kind i64) (text i64) (len0 i64) (animate i64)) -> i64
+;; Adds the bar of a nav screen, or the card of a sheet or alert over its backdrop, to an overlay that is not on the screen yet. The title, the
+;; button and the body are framed by the card's own size. A bar's screen has its body in the overlay, where pres-bar-layout frames it. e is the
+;; entry. 0, or -7.
+(def- pres-card ((s (ptr Host mut)) (e (ptr Presentation)) (d0 i64) (overlay i64) (root i64) (tag0 i64) (animate i64)) -> i64
   (alloca-fixed l (array f64 12)
-    (let* ((d (ptr PresDraft mut) (call-leaf pres-draft-at d0)) (overlay i64 (field-get PresDraft overlay d)) (bottom f64 0.0) (right f64 0.0))
+    (let ((kind i64 (field-get Presentation kind e)) (bottom f64 0.0) (right f64 0.0))
       (let ((b (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_bounds) overlay)))
         (ptr-put-f64! l 0 (ptr-load-f64 b 2)) (ptr-put-f64! l 1 (ptr-load-f64 b 3)))
       (let ((safe (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_safe_insets) root)))
@@ -280,26 +239,48 @@
         (set! bottom (ptr-load-f64 safe 2)) (set! right (ptr-load-f64 safe 3)))
       (let* ((top f64 (ptr-load-f64 l 2)) (left f64 (ptr-load-f64 l 3)) (masks i64 (l_pres_layout kind l)))
         (if (!= kind 1) (if (!= (call-leaf pres-backdrop s overlay root tag0 (ptr-load-f64 l 4)) 0) (return -7)))
-        (let ((card i64 (call-leaf pres-view s (field-get Host class_uiview s)
-                          (ptr-load-f64 l 0) (ptr-load-f64 l 1) (ptr-load-f64 l 2) (ptr-load-f64 l 3))))
+        (let ((card i64 (call-leaf pres-view s (field-get Host class_uiview s) l)))
           (if (= card 0) (return -7))
           (call-leaf send-1 card (field-get Host set_autoresizing_mask s) (bit-and masks 255))
           (call-leaf send-1 card (field-get Host set_background_color s)
             (call-leaf send (field-get Host class_uicolor s)
               (if (= kind 1) (field-get Host secondary_system_background_color s) (field-get Host system_background_color s))))
           (call-leaf send-f (call-leaf send card (field-get Host layer s)) (field-get Host set_corner_radius s) (ptr-load-f64 l 5))
-          (let ((rc i64 (call-leaf pres-card-kids s d0 root card overlay tag0 kind masks text len0 (ptr-load-f64 l 10))))
-            (if (= rc 0)
-              (progn
-                (call-leaf send-1 overlay (field-get Host add_subview s) card)
-                (if (= kind 1)
-                  (progn
-                    (call-leaf pres-keep-bar s overlay card (field-get PresDraft body d))
-                    (call-leaf pres-bar-layout s overlay card (field-get PresDraft body d) top left bottom right))
-                  (if (!= animate 0) (set! rc (call-leaf pres-card-motion s d0 overlay card
-                                                 (ptr-load-f64 l 8) (ptr-load-f64 l 9) (ptr-load-f64 l 7) (ptr-load-f64 l 6)))))))
-            (c_release card)
-            (return rc)))))))
+          (alloca-fixed k (array f64 12)
+            (let ((r (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_bounds) card)))
+              (ptr-put-f64! k 0 (ptr-load-f64 r 2)) (ptr-put-f64! k 1 (ptr-load-f64 r 3)))
+            (ptr-put-f64! k 2 (ptr-load-f64 l 10))
+            (l_pres_layout (bit-or kind 16) k)
+            (let* ((label i64 (call-leaf pres-view s (field-get Host class_uilabel s) k))
+                   (title i64 (if (= label 0) 0 (call-leaf pres-title s (field-get Presentation title e) (field-get Presentation title_len e))))
+                   (button i64 (if (= title 0) 0 (call-leaf pres-control s root tag0 (if (= kind 1) 1 2))))
+                   (body0 i64 (if (= button 0) 0 (call-leaf send (field-get Host class_uiscroll_view s) (field-get Host alloc s))))
+                   (body i64 (call-leaf pres-body s (if (= kind 1) overlay card)
+                               (call-leaf send-f4 body0 (field-get Host init_with_frame s)
+                                 (ptr-load-f64 k 8) (ptr-load-f64 k 9) (ptr-load-f64 k 10) (ptr-load-f64 k 11)) 0))
+                   (rc i64 (if (= body 0) -7 0)))
+              (if (!= body 0)
+                (progn
+                  (call-leaf send-1 label (field-get Host set_autoresizing_mask s) (bit-and (shr masks 8) 255))
+                  (if (!= (shr masks 24) 0) (call-leaf send-1 label (field-get Host set_text_alignment s) 1))
+                  (call-leaf send-1 label (field-get Host set_text s) title)
+                  (call-leaf send-f4 button (field-get Host set_frame s)
+                    (ptr-load-f64 k 4) (ptr-load-f64 k 5) (ptr-load-f64 k 6) (ptr-load-f64 k 7))
+                  (call-leaf send-1 button (field-get Host set_autoresizing_mask s) (bit-and (shr masks 16) 255))
+                  (call-leaf send-1 card (field-get Host add_subview s) label)
+                  (call-leaf send-1 card (field-get Host add_subview s) button)
+                  (field-put! PresDraft body (call-leaf pres-draft-at d0) body)))
+              (c_release button) (c_release title) (c_release label)
+              (if (= rc 0)
+                (progn
+                  (call-leaf send-1 overlay (field-get Host add_subview s) card)
+                  (if (= kind 1)
+                    (progn
+                      (let ((d (ptr PresDraft mut) (call-leaf pres-draft-at d0))) (call-leaf pres-keep-bar s overlay card (field-get PresDraft body d)))
+                      (call-leaf pres-bar-layout s overlay card body top left bottom right))
+                    (if (!= animate 0) (set! rc (call-leaf pres-motion-build s (call-leaf pres-card-motion (call-leaf pres-motion-at d0) overlay card l)))))))
+              (c_release card)
+              (return rc))))))))
 ;; The dimmed button behind a card. 0, or -7.
 (def- pres-backdrop ((s (ptr Host mut)) (overlay i64) (root i64) (tag0 i64) (alpha f64)) -> i64
   (let ((backdrop i64 (call-leaf pres-control s root tag0 0)))
@@ -312,15 +293,13 @@
     (call-leaf send-1 overlay (field-get Host add_subview s) backdrop)
     (c_release backdrop)
     (return 0)))
-;; The entry of a card: the overlay fades in, and the card comes from a scale and an offset.
-(def- pres-card-motion ((s (ptr Host)) (d0 i64) (overlay i64) (card i64) (scale f64) (y f64) (duration f64) (damping f64)) -> i64
-  (let ((m (ptr PresMotion mut) (call-leaf pres-motion-at d0)))
-    (field-put! PresMotion target m (c_retain overlay)) (field-put! PresMotion under m (c_retain card))
-    (field-put! PresMotion plan m 512)
-    (ptr-put-f64! (ptr-field PresMotion x0 m) 0 scale)
-    (ptr-put-f64! (ptr-field PresMotion card_y m) 0 y)
-    (ptr-put-f64! (ptr-field PresMotion duration m) 0 duration)
-    (return (call-leaf pres-motion-build s d0 1.0 0.0 0.0 damping))))
+;; The entry of a card: the overlay fades in, and the card comes from a scale and an offset, both in the row l of the layout leaf.
+(def- pres-card-motion ((m (ptr PresMotion mut)) (overlay i64) (card i64) (l (ptr f64) :borrowed)) -> (ptr PresMotion mut)
+  (field-put! PresMotion target m (c_retain overlay)) (field-put! PresMotion under m (c_retain card))
+  (field-put! PresMotion plan m 512)
+  (field-put! PresMotion x0 m (f64->bits (ptr-load-f64 l 8))) (field-put! PresMotion card_y m (f64->bits (ptr-load-f64 l 9)))
+  (field-put! PresMotion duration m (f64->bits (ptr-load-f64 l 7))) (field-put! PresMotion damping m (f64->bits (ptr-load-f64 l 6)))
+  (return m))
 
 ;; A detent resolution context may be asked for its height after the host is gone. It holds only the requested height.
 (def- pres-detent ((b i64) (resolver i64)) -> f64
@@ -336,7 +315,7 @@
          (ct i64 (call-leaf context-new s)))
     (call-leaf context-put ct 0 (f64->bits (if (= (f64-lt 120.0 height) 1) height 120.0)))
     (let* ((resolver i64 (call-leaf block-new s (call-leaf call-word (field-get Host present_calls s) (offsetof PresentCalls detent)) ct))
-           (name i64 (if (= resolver 0) 0 (c_string 0 pres-detent-name 134217984)))
+           (name i64 (if (= resolver 0) 0 (call-leaf effect-text 12)))
            (large i64 (if (= name 0) 0 (call-leaf send-2 cls (field-get Host custom_detent_with_identifier_resolver s) name resolver)))
            (medium i64 (call-leaf send cls (field-get Host medium_detent s))))
       (c_block_release resolver) (c_release name) (c_release ct)
@@ -377,56 +356,11 @@
           (call-leaf send-1 v (field-get Host set_background_color s)
             (call-leaf send (field-get Host class_uicolor s) (field-get Host system_background_color s)))
           (let* ((b (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_bounds) v))
-                 (body i64 (call-leaf pres-body s v (ptr-load-f64 b 0) (ptr-load-f64 b 1) (ptr-load-f64 b 2) (ptr-load-f64 b 3) 1)))
+                 (body i64 (call-leaf pres-body s v (call-leaf pres-view s (field-get Host class_uiscroll_view s) b) 1)))
             (if (= body 0) (return -7))
             (field-put! PresDraft body d body))
           (let ((rc i64 (call-leaf pres-detents s sp height mode)))
             (return (if (= rc 0) 1 rc))))))))
-
-;; Prepare an overlay (or native sheet) and its entry motion. d0 is raw because s also has mutable access.
-(def- pres-build ((s (ptr Host mut)) (d0 i64) (root i64) (under i64) (text i64) (len0 i64) (route i64) (slot i64)
-                   (epoch i64) (kind i64) (has-bar i64) (height f64) (detents i64)) -> i64
-  (let ((d (ptr PresDraft mut) (call-leaf pres-draft-at d0)) (nav i64 (bit-and route 3)))
-    (if (= nav 2)
-      (let ((rc i64 (call-leaf pres-sheet-draft s d0 height detents epoch slot)))
-        (if (!= rc 0) (return (if (= rc 1) 0 rc)))))
-    (let* ((r (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_bounds) root)) (width f64 (ptr-load-f64 r 2))
-           (overlay i64 (call-leaf pres-view s (field-get Host class_uiview s)
-                          (ptr-load-f64 r 0) (ptr-load-f64 r 1) width (ptr-load-f64 r 3)))
-           (tx i64 (field-get PresDraft tx d))
-           (tag0 i64 (bit-or (shl (field-get PresDraft screen_id d) 4) (+ slot 1)))
-           (animate i64 (if (and (!= (bit-and route 4) 0) (= (bit-and (c_reduce_motion) 255) 0)) 1 0)))
-      (if (= overlay 0) (return -7))
-      (field-put! PresDraft overlay d overlay)
-      (call-leaf send-1 overlay (field-get Host set_autoresizing_mask s) 18)
-      (if (= nav 1)
-        (progn
-          (call-leaf send-1 overlay (field-get Host set_background_color s)
-            (call-leaf send (field-get Host class_uicolor s) (field-get Host system_background_color s)))
-          (call-leaf send-1 overlay (field-get Host set_tag s) tx)))
-      (if (= has-bar 0)
-        (let ((rc i64 (call-leaf pres-card s d0 root tag0 kind text len0 animate)))
-          (if (!= rc 0) (return rc))))
-      (if (and (= nav 1) (!= animate 0)) (return (call-leaf pres-nav-motion s d0 overlay under tx width 0)))
-      (return 0))))
-
-;; Puts the node's view into its body, or into the overlay under an authored bar, and shows the draft. 0, -1 if app code destroyed the
-;; node meanwhile, or -26 if UIKit threw. After a failure nothing of the draft is left on the screen, and the engine resets the host.
-(def- pres-mount ((s (ptr Host mut)) (n0 i64) (d0 i64) (root i64)) -> i64
-  (let* ((n (ptr Node mut) (call-leaf to-node n0)) (view i64 (field-get Node view n)) (d (ptr PresDraft mut) (call-leaf pres-draft-at d0))
-         (overlay i64 (field-get PresDraft overlay d)) (sheet i64 (field-get PresDraft sheet d)) (body i64 (field-get PresDraft body d)) (rc i64 0))
-    (if (= body 0) (call-leaf send-2 overlay (field-get Host insert_subview_at_index s) view 0)
-      (progn (c_store_weak (ptr-field Node body_slot n) body) (call-leaf send-1 body (field-get Host add_subview s) view)))
-    (call-leaf host_frame_apply n)
-    (if (= sheet 0) (call-leaf send-1 root (field-get Host add_subview s) overlay)
-      (if (= (field-get Host sheets_leaving s) 0) (set! rc (call-leaf pres-present s sheet))))
-    (if (!= (ptr-addr (call-leaf find-serial s (field-get PresDraft root_id d) (field-get PresDraft serial d))) n0) (set! rc -1))
-    (if (!= rc 0)
-      (progn
-        (call-leaf pres-dismiss s sheet)
-        (call-leaf send overlay (field-get Host remove_from_superview s))
-        (call-leaf send view (field-get Host remove_from_superview s))))
-    (return rc)))
 
 ;; The controller on top of everything that is presented, at +1.
 (def- pres-presenter ((s (ptr Host))) -> i64
@@ -443,13 +377,27 @@
     (c_release presenter)
     (return (if (= ok 0) -26 0))))
 
-;; Mounts a draft for the node that is still registered under its id and serial, then enters it in the stack and starts its motion.
+;; Mounts a draft for the node that is still registered under its id and serial: the node's view goes into its body, or into the overlay under
+;; an authored bar. Then enters it in the stack and starts its motion. 0, -1 if app code destroyed the node meanwhile, or -26 if UIKit threw.
+;; After a failure nothing of the draft is left on the screen, and the engine resets the host.
 (def- pres-publish ((s (ptr Host mut)) (d0 i64) (root i64) (slot i64) (epoch i64)) -> i64
   (let* ((d (ptr PresDraft mut) (call-leaf pres-draft-at d0)) (sheet i64 (field-get PresDraft sheet d)) (overlay i64 (field-get PresDraft overlay d))
-         (n (ptr Node mut) (call-leaf find-serial s (field-get PresDraft root_id d) (field-get PresDraft serial d))))
+         (body i64 (field-get PresDraft body d)) (add i64 (field-get Host add_subview s)) (remove i64 (field-get Host remove_from_superview s))
+         (n (ptr Node mut) (call-leaf find-serial s (field-get PresDraft root_id d) (field-get PresDraft serial d))) (n0 i64 (ptr-addr n)) (rc i64 0))
     (if (ptr-null? n) (return -1))
     (call-leaf node-retain n)
-    (let ((rc i64 (call-leaf pres-mount s (ptr-addr n) d0 root)))
+    (let ((view i64 (field-get Node view n)))
+      (if (= body 0) (call-leaf send-2 overlay (field-get Host insert_subview_at_index s) view 0)
+        (progn (c_store_weak (ptr-field Node body_slot n) body) (call-leaf send-1 body add view)))
+      (call-leaf host_frame_apply n)
+      (if (= sheet 0) (call-leaf send-1 root add overlay)
+        (if (= (field-get Host sheets_leaving s) 0) (set! rc (call-leaf pres-present s sheet))))
+      (if (!= (ptr-addr (call-leaf find-serial s (field-get PresDraft root_id d) (field-get PresDraft serial d))) n0) (set! rc -1))
+      (if (!= rc 0)
+        (progn
+          (call-leaf pres-dismiss s sheet)
+          (call-leaf send overlay remove)
+          (call-leaf send view remove)))
       (call-leaf node-release n)
       (if (!= rc 0) (return rc)))
     (if (!= sheet 0)
@@ -457,12 +405,13 @@
         (field-at-put! Host sheets s i (c_retain sheet)) (field-put! Host sheet_count s (+ i 1))))
     (field-at-put! Host modals s slot (c_retain overlay))
     (field-at-put! Host screen_epochs s slot epoch)
-    (call-leaf pres-put-id s slot (field-get PresDraft screen_id d))
+    (let ((i i64 slot) (id i64 (field-get PresDraft screen_id d)))
+      (if (= i 0) (field-put! Host screen_id_0 s id) (field-at-put! Host screen_ids_rest s (- i 1) id)))
     (field-put! Host modal_count s (+ slot 1))
     (if (!= (field-get PresMotion target (call-leaf pres-motion-at d0)) 0)
       (progn
         (call-leaf send overlay (field-get Host layout_if_needed s))
-        (call-leaf pres-motion-start s d0 root 0)))
+        (call-leaf pres-motion-start s (call-leaf pres-motion-at d0) root 0)))
     (return 0)))
 
 ;; Takes down a native sheet and all above it: 0, or -26 if UIKit threw. This is the presenter's job. A sheet that is asked itself, and
@@ -521,18 +470,40 @@
     (call-leaf let-go controller)
     (return rc)))
 
-;; One draft's root data, captured before app code. s0 is raw to avoid two mutable typed pointers with unknown origin.
-(def- pres-entry ((e (ptr Presentation)) (s0 i64) (d0 i64) (root i64) (under i64) (slot i64) (route i64) (epoch i64)) -> i64
-  (let* ((s (ptr Host mut) (call-leaf to-host s0)) (id i64 (field-get Presentation root_node_id e slot))
+;; Prepare an overlay (or native sheet) and its entry motion for entry `slot`. The entries stay as they are while app code runs. d0 is raw
+;; because s also has mutable access.
+(def- pres-entry ((e (ptr Presentation)) (s (ptr Host mut)) (d0 i64) (root i64) (under i64) (slot i64) (route i64) (epoch i64)) -> i64
+  (let* ((id i64 (field-get Presentation root_node_id e slot))
          (n (ptr Node mut) (call-leaf find-node s id)) (d (ptr PresDraft mut) (call-leaf pres-draft-at d0)))
     (if (or (ptr-null? n) (= (bit-and route 3) 0)) (return -1))
     (if (= (field-get Node view n) 0) (return -1))
     (field-put! PresDraft root_id d id) (field-put! PresDraft serial d (field-get Node serial n))
     (field-put! PresDraft screen_id d (field-get Presentation screen_id e slot))
     (field-put! PresDraft tx d (bit-and (call-leaf prop n 21) 255))
-    (return (call-leaf pres-build s d0 root under (field-get Presentation title e slot) (field-get Presentation title_len e slot)
-      route slot epoch (field-get Presentation kind e slot) (if (= (bit-and route 3) 1) (call-leaf pres-has-nav n) 0)
-      (ptr-load-f64 (ptr-field Node frame_h n) 0) (l_ui_enum 6 (call-leaf prop n 29))))))
+    (let ((nav i64 (bit-and route 3)) (tx i64 (field-get PresDraft tx d))
+          (tag0 i64 (bit-or (shl (field-get PresDraft screen_id d) 4) (+ slot 1)))
+          (has-bar i64 (if (= (bit-and route 3) 1) (call-leaf pres-has-nav n) 0)))
+      (if (= nav 2)
+        (let ((rc i64 (call-leaf pres-sheet-draft s d0 (ptr-load-f64 (ptr-field Node frame_h n) 0) (l_ui_enum 6 (call-leaf prop n 29)) epoch slot)))
+          (if (!= rc 0) (return (if (= rc 1) 0 rc)))))
+      (let* ((r (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_bounds) root)) (width f64 (ptr-load-f64 r 2))
+             (overlay i64 (call-leaf pres-view s (field-get Host class_uiview s) r))
+             (animate i64 (if (and (!= (bit-and route 4) 0) (= (bit-and (c_reduce_motion) 255) 0)) 1 0)))
+        (if (= overlay 0) (return -7))
+        (field-put! PresDraft overlay d overlay)
+        (call-leaf send-1 overlay (field-get Host set_autoresizing_mask s) 18)
+        (if (= nav 1)
+          (progn
+            (call-leaf send-1 overlay (field-get Host set_background_color s)
+              (call-leaf send (field-get Host class_uicolor s) (field-get Host system_background_color s)))
+            (call-leaf send-1 overlay (field-get Host set_tag s) tx)))
+        (if (= has-bar 0)
+          (let ((rc i64 (call-leaf pres-card s (ptr-add e slot) d0 overlay root tag0 animate)))
+            (if (!= rc 0) (return rc))))
+        (if (and (= nav 1) (!= animate 0))
+          (if (!= (call-leaf pres-nav-motion (call-leaf pres-motion-at d0) overlay under tx width 0 0) 0)
+            (return (call-leaf pres-motion-build s (call-leaf pres-motion-at d0)))))
+        (return 0)))))
 
 ;; The plan, negative for a bad stack, with the 3-bit route of each new entry above its flags.
 (def- pres-plan ((s (ptr Host)) (entries (ptr Presentation)) (depth i64) (flags i64)) -> i64
@@ -548,9 +519,9 @@
           (set! i (+ i 1))))
       (return p))))
 
-;; All UIKit-visible stack changes happen after preflight. Entries is raw because the Host parameter is mutable.
-(def- pres-commit ((s (ptr Host mut)) (entries0 i64) (root i64) (base i64) (drafts i64) (depth i64) (epoch i64) (plan i64)) -> i64
-  (let ((entries (ptr Presentation) (call-leaf pres-records entries0)) (keep i64 (bit-and plan 255)) (i i64 0))
+;; All UIKit-visible stack changes happen after preflight.
+(def- pres-commit ((s (ptr Host mut)) (entries (ptr Presentation)) (root i64) (base i64) (drafts i64) (depth i64) (epoch i64) (plan i64)) -> i64
+  (let ((keep i64 (bit-and plan 255)) (i i64 0))
     (let ((rc i64 (call-leaf host_present_drop_modals s keep)))
       (if (!= (bit-and plan 1024) 0) (call-leaf pres-transform s base 1.0 0.0 0.0))
       (while (and (!= (bit-and plan 256) 0) (< i keep))
@@ -593,22 +564,26 @@
       (while (and (= rc 0) (< i depth))
         (let* ((d0 i64 (+ drafts (* (+ (- i keep) 1) (sizeof PresDraft))))
                (d (ptr PresDraft mut) (call-leaf pres-draft-at d0)))
-          (set! rc (call-leaf pres-entry entries (ptr-addr s) d0 root under i
+          (set! rc (call-leaf pres-entry entries s d0 root under i
                       (bit-and (shr pl (+ 12 (* 3 i))) 7) epoch))
           (set! under (field-get PresDraft overlay d))
           (if (= under 0) (set! under base)))
         (set! i (+ i 1)))
       (if (and (= rc 0) (!= (bit-and pl 512) 0))
-        (let ((r (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_bounds) root)) (below i64 (call-leaf pres-overlay s (- keep 1))))
-          (set! rc (call-leaf pres-nav-motion s drafts top (if (= below 0) base below)
-                      (bit-and (call-leaf send top (field-get Host tag s)) 255) (ptr-load-f64 r 2) (if (= anim 0) 3 1)))
-          (if (= rc 0) (call-leaf pres-motion-start s drafts root top))))
+        (let ((width f64 (ptr-load-f64 (call-leaf fetch-kept s (offsetof Host get_bounds) root) 2)) (below i64 (call-leaf pres-overlay s (- keep 1))))
+          (if (!= (call-leaf pres-nav-motion (call-leaf pres-motion-at drafts) top (if (= below 0) base below)
+                    (bit-and (call-leaf send top (field-get Host tag s)) 255) width (if (= anim 0) 3 1)
+                    (field-get Host snapshot_view_after_screen_updates s)) 0)
+            (set! rc (call-leaf pres-motion-build s (call-leaf pres-motion-at drafts))))
+          (if (= rc 0) (call-leaf pres-motion-start s (call-leaf pres-motion-at drafts) root top))))
       (if (= rc 0)
-        (set! rc (call-leaf pres-commit s (ptr-addr entries) root base drafts depth epoch pl)))
+        (set! rc (call-leaf pres-commit s entries root base drafts depth epoch pl)))
       (if (!= drafts 0)
         (progn
           (set! i 0)
-          (while (<= i (- depth keep)) (call-leaf pres-draft-free (+ drafts (* i (sizeof PresDraft)))) (set! i (+ i 1)))
+          (while (<= i (- depth keep))
+            (let ((at0 i64 (+ drafts (* i (sizeof PresDraft))))) (call-leaf pres-draft-free (call-leaf pres-draft-at at0) (call-leaf pres-motion-at at0)))
+            (set! i (+ i 1)))
           (c_free drafts)))
       (c_release top) (c_release root) (c_release base)
       (return rc))))
