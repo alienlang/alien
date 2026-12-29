@@ -2816,7 +2816,7 @@ MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(f
 MLM_HOST_ERR := $(if $(filter unsupported,$(MLM_FS_TARGET)),ml-mobile-runtime unsupported host arch: $(HOST_ARCH),$(if $(filter Darwin,$(HOST_OS)),$(if $(DARWIN_HOST),,ml-mobile-runtime does not support Intel macOS (Darwin-$(HOST_ARCH)); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64)),$(if $(filter Linux,$(HOST_OS)),,ml-mobile-runtime unsupported host OS: $(HOST_OS); supported hosts are Linux (x86_64/aarch64) and Apple Silicon macOS (Darwin-arm64))))
 MLM_FS_FORMAT := $(if $(DARWIN_HOST),macho64,elf64)
 MLM_FP_TARGET := $(if $(DARWIN_HOST),aarch64-apple-darwin,$(MLM_FS_TARGET))
-MLM_TYPED_UNITS := cpu-tiers pool
+MLM_TYPED_UNITS := cpu-tiers pool pool_host
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
 # The tokenizer is one unit: context, validation and BPE, then the piece scanner, then the special-token passes.
@@ -2933,6 +2933,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(wildcard $(MLM_DIR)/text/*) \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
 	$(MLM_DIR)/runtime/ampk_cpu_tiers_s.als $(MLM_DIR)/ampk_pool_s.als $(MLM_DIR)/runtime/build_pool.aln \
+	$(MLM_DIR)/runtime/ampk_pool_host_s.als $(MLM_DIR)/runtime/build_pool_host.aln \
 	$(MLM_DIR)/ampk_math_e10_s.als $(MLM_DIR)/ampk_metal_meta_s.als $(MLM_ATTN_SRC) $(MLM_WT_SRCS) $(MLM_DIR)/ampk_whisper_s.als \
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
@@ -2968,6 +2969,8 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/runtime/ampk_cpu_tiers_s.als \
 		--quoted-def xa-mlm-cpu-tiers-src --out-obj $(MLM_BUILD)/cpu-tiers.o
 	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_pool.aln $(MLM_WT_TARGET) $(MLM_BUILD)/pool.o \
+		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
+	build/alien-run --lib-dir lib $(MLM_DIR)/runtime/build_pool_host.aln $(MLM_WT_TARGET) $(MLM_BUILD)/pool_host.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file $(MLM_DIR)/ampk_math_e10_s.als --out-obj $(MLM_BUILD)/math_e10_native.o

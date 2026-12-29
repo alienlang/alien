@@ -1,0 +1,35 @@
+#!/usr/bin/env alien-run
+;;; Build the host half of the pool: TARGET OUT.o [--posix-condvar] [--minos VERSION].
+
+(import sh :as sh)
+(import str :as s)
+
+;; Native calls are specialized by OS and architecture, without changing the verified pool leaf.
+(def- host-groups ((target str) (posix bool)) -> str !exec
+  (let* ((x64 (s/starts-with target "x86-64-")) (arm (if x64 "x64" "a64"))
+         (apple (or (s/contains target "-apple-")
+                    (and (s/ends-with target "-none")
+                         (let ((os (sh/exec-cmd (list "uname" "-s") "")))
+                           (if (not (fx= (at os 0) 0)) (error "build_pool_host: uname -s failed"))
+                           (equal (s/trim (at os 1)) "Darwin")))))
+         (parts (cond
+                  (apple (list "posix" "darwin"))
+                  (posix (list "linux" "posix" (cat "posix-" arm)))
+                  (t (list "linux" "futex" "errno" (cat "futex-" arm)
+                           (if (s/ends-with target "-android") "bionic" "glibc"))))))
+    (cat "xa-mlm-pool-host-" (string-join (append parts (list arm "common")) ",xa-mlm-pool-host-"))))
+
+;; Only this object takes native symbol addresses. The scheduling object uses --verify-ir.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (cdr (sys-argv))) (target (car args)) (opts (cddr args))
+         (posix (and (pairp opts) (equal (car opts) "--posix-condvar")))
+         (supported (or (member target '("x86-64-none" "aarch64-none"))
+                        (and (or (s/starts-with target "x86-64-linux") (s/starts-with target "aarch64-linux")
+                                 (s/starts-with target "aarch64-apple-")) t)))
+         (_ (if (not supported) (error (cat "build_pool_host: unsupported target " target))))
+         (argv (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--allow-extern-c"
+                     "--emit-leaf-sigs" "--file" "ext/ml_mobile/runtime/ampk_pool_host_s.als" "--quoted-def"
+                     (host-groups target posix) "--out-obj" (cadr args)))
+         (r (sh/exec-cmd (append argv (if posix (cdr opts) opts)) "")))
+    (if (not (fx= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
+    (at r 0)))

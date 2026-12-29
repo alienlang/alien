@@ -1003,7 +1003,7 @@
     0))
 
 ;; Direct boundary tests for freestanding Typed Alien-S ampk_open_parse_u64 (shared by ampk_open_proc_s.als and
-;; ampk_pool.c read_cpu_sysfs_u64: accepts leading spaces/tabs and fails closed on u64 overflow) and
+;; the pool host's metric reader: accepts leading spaces/tabs and fails closed on u64 overflow) and
 ;; ampk_open_parse_meminfo.
 (def- check-open-num-bounds ((sb int) (ob int)) -> bool !ffi
   (let* ((n0 (write-cstr sb " \t 0"))
@@ -1832,7 +1832,7 @@
                (ok-t1 (and ok-c (e3-check-step (and (fx= (c-e3-select-tiers cpus 36 freqs 72 mask 128 4) 1)
                                                     (= (ffi-read-u64 mask 0) 496))
                                                "select_big_tiers 1+4+4")))
-               ;; Endpoint pin: UINT64_MAX (0xFFFFFFFFFFFFFFFF) and 0 are skipped (baseline ampk_pool.c ceiling).
+               ;; Endpoint pin: UINT64_MAX (0xFFFFFFFFFFFFFFFF) and 0 are skipped by the tier selector.
                (_ (ffi-write-i32 freqs 0 -1)) (_ (ffi-write-i32 freqs 4 -1)) (_ (ffi-write-u64 freqs 8 0))
                (_ (ffi-write-u64 freqs 16 2000)) (_ (ffi-write-u64 freqs 24 3000))
                (_ (ffi-memset mask 0 128))

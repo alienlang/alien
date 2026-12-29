@@ -8,7 +8,7 @@
   (import test_kernel_asm :as ka)
   (import str :as s)
   (import mlm_test_common :as tc)
-  (import mlm_test_common :only (run-defs))
+  (import mlm_test_common :only (find-clang run-defs))
   (import kernel_builds.common :only (units unit-name base-flags mk-flags fails-of skip))
   (import kernel_builds.objects :only (decode-insn scan-objs find-a64-objdump reassemblable))
 
@@ -112,11 +112,70 @@
   (def- count-asm-not-ok ((ss (list str))) -> i64
     (cond ((null ss) 0) ((inline-asm-ok-p (car ss)) (count-asm-not-ok (cdr ss))) (t (fx+ 1 (count-asm-not-ok (cdr ss))))))
 
+  ;; Pin the one file-scope ABI block in ampk_pool.c. All other inline regions still go through the
+  ;; general allowlist, and the whole file goes through the raw-data, instruction and stack audits.
+  (def- pool-asm-sym ((name str) (apple bool)) -> (list str)
+    (let ((sym (if apple (cat "_" name) name)))
+      (append (list (cat ".globl " sym))
+              (if apple (list (cat ".private_extern " sym)) (list (cat ".hidden " sym) (cat ".type " sym ",@function")))
+              (list (cat sym ":")))))
+
+  ;; ELF thunks have exact function sizes; witnesses are zero-size NOTYPE data, never function labels.
+  (def- pool-asm-end ((name str) (apple bool) (i i64)) -> (list str)
+    (if apple nil
+      (let ((label (cat ".Ltmp" (str i)))) (list (cat label ":") (cat ".size " name ", " label "-" name)))))
+
+  ;; Mach-O witnesses each own a byte in data, independent of every C function.
+  (def- pool-asm-witness ((name str) (apple bool)) -> (list str)
+    (let ((sym (if apple (cat "_" name) name)))
+      (append (list (cat ".globl " sym))
+        (if apple (list (cat ".private_extern " sym) (cat sym ":") ".byte 0")
+          (list (cat ".hidden " sym) (cat ".type " sym ",@notype") (cat sym ":") (cat ".size " sym ", 0"))))))
+
+  (def- pool-asm-block-ok-p ((body (list str)) (apple bool)) -> bool
+    (let* ((idx (if apple 12 16)) (branch (if (fx> (len body) idx) (nth idx body) ""))
+           (prefix (if apple "Ltmp" ".Ltmp")) (test-bit "tbnz x1, #63, ")
+           (label (if (s/starts-with branch test-bit) (sub branch (len test-bit) (len branch)) ""))
+           (i (if (s/starts-with label prefix) (s/parse-uint (sub label (len prefix) (len label))) nil)))
+      (and (fixnump i) (or apple (fx> i 0))
+           (equal body
+             (append (list (if apple ".section __TEXT,__text,regular,pure_instructions" ".text"))
+                     (pool-asm-sym "ampk_pool_call" apple) (list "hint #34" "mov x16, x7" "br x16")
+                     (pool-asm-end "ampk_pool_call" apple (fx- i 1))
+                     (pool-asm-sym "ampk_pool_call_buf" apple)
+                     (list "hint #34" "ldr x16, [sp]" (cat "tbnz x1, #63, " label) "mov x7, x0" "br x16" (cat label ":")
+                           "mov x1, x6" "br x16")
+                     (pool-asm-end "ampk_pool_call_buf" apple (fx+ i 1))
+                     (pool-asm-sym "ampk_pool_yield" apple) (list "hint #34" "yield" "ret")
+                     (pool-asm-end "ampk_pool_yield" apple (fx+ i 2))
+                     (list (if apple ".section __DATA,__data" ".bss"))
+                     (pool-asm-witness "xa_leafsig_ampk_pool_call_ed7b9ff70cba5a21" apple)
+                     (pool-asm-witness "xa_leafsig_ampk_pool_call_buf_0fa1fafc1280040d" apple)
+                     (pool-asm-witness "xa_leafsig_ampk_pool_task_aeaab8f9a13e30e6" apple)
+                     (pool-asm-witness "xa_leafsig_ampk_open_run_975a923d94cd522e" apple)
+                     (list (if apple ".section __TEXT,__text,regular,pure_instructions" ".text")))))))
+
+  (def- audit-pool-asm-body ((lines (list str)) (acc (list str)) (apple bool)) -> i64
+    (cond
+      ((null lines) 1)
+      ((inline-asm-close-p (car lines))
+       (fx+ (if (pool-asm-block-ok-p (reverse acc) apple) 0 1) (count-inline-asm-bad (cdr lines) nil)))
+      (t (let ((st (string-join (s/split-ws (car lines)) " ")))
+           (audit-pool-asm-body (cdr lines) (if (equal st "") acc (cons st acc)) apple)))))
+
+  (def- audit-pool-asm ((lines (list str)) (apple bool)) -> i64
+    (cond
+      ((null lines) 1)
+      ((ka/has-word (list "// Start of file scope inline assembly" "; Start of file scope inline assembly")
+                    (s/trim (car lines)))
+       (audit-pool-asm-body (cdr lines) nil apple))
+      ((or (inline-asm-open-p (car lines)) (inline-asm-close-p (car lines))) 1)
+      (t (audit-pool-asm (cdr lines) apple))))
+
   ;; Extra per-unit compiler flags for AArch64 audits (alignment, -fstack-usage, and frame bounds).
   (def- unit-audit-extra ((path str) (opt str) (with-su bool)) -> (list str)
     (let ((su (if (and with-su (not (equal opt "-O0"))) (list "-fstack-usage") nil)))
       (cond
-        ((s/contains path "ampk_pool") (list "-DAMPK_AUDIT_POSIX_SHIM"))
         ((s/contains path "ampk_tier_i8mm") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align"
             "-Wframe-larger-than=7600"))))
         ((s/contains path "ampk_tier_") (append su (if (equal opt "-O0") (list "-Wcast-align") (list "-Wcast-align"
@@ -206,11 +265,14 @@
                          ((s/contains (car u) "ampk_run")
                           (check-attn-frame (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) label))
                          (t 0)))
-               (asm-bad (count-inline-asm-bad lines nil)))
+               (pool (equal (sh/basename (car u)) "ampk_pool.c"))
+               (asm-bad (if pool (audit-pool-asm lines (s/contains (car (cdr tgt)) "apple"))
+                            (count-inline-asm-bad lines nil))))
           (cond
             ((fx> asm-bad 0)
              (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str asm-bad)
-                 " inline assembly statements outside the allowlist (mrs/msr of FPCR and FPSR, yield)"))))) 1)
+                 (if pool " inline assembly blocks or statements outside the pinned pool thunks and generic allowlist"
+                     " inline assembly statements outside the allowlist (mrs/msr of FPCR and FPSR, yield)")))))) 1)
             ((fx> raw 0)
              (print-err (cat "[FAIL] ISA audit " (cat label (cat ": " (cat (str raw)
                  " raw encodings in executable code the reassembly cannot vet"))))) 1)
@@ -524,9 +586,9 @@
       0
       (let* ((s-path (cat dir (cat "/x64-" (cat (sh/basename cc) (cat opt (cat "-" (cat (sh/basename (car (car us)))
           ".s")))))))
+             (src (car (car us)))
              (tgt (if (s/contains (sh/basename cc) "clang") (list "--target=x86_64-linux-gnu" "-nostdlibinc") nil))
-             (c (a64/to-asm cc (append (base-flags) tgt (list "-march=x86-64-v3" opt) (run-defs (car (car us)) "full"))
-                      (car (car us)) s-path))
+             (c (a64/to-asm cc (append (base-flags) tgt (list "-march=x86-64-v3" opt) (run-defs src "full")) src s-path))
              (n (if (fx= (at c 0) 0) (ka/count-x64-fma (s/split-lines (read-file s-path))) 0))
              (bad (or (not (fx= (at c 0) 0)) (fx> n 0))))
         (if bad
@@ -539,7 +601,7 @@
   (def run-x64-audit ((opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((ccs (x64-compilers))
            (fails (x64-ccs ccs opts dir))
-           (cl (sh/sys-which "clang"))
+           (cl (find-clang))
            (canary (if (null cl)
                      0
                      (let* ((f-c (cat dir "/x64-canary.c")) (s-path (cat dir "/x64-canary.s"))
@@ -567,7 +629,7 @@
 
   ;; The compilers of the x86-64 audit: clang (any host, explicit target) and an x86-64 gcc.
   (def- x64-compilers () -> (list str) (!io !fs-ro !exec)
-    (let ((cl (sh/sys-which "clang")) (gc (x64-gcc)))
+    (let ((cl (find-clang)) (gc (x64-gcc)))
       (append (if (null cl) nil (list cl)) (if (null gc) nil (list gc)))))
 
   ;; Every compiler at every level.

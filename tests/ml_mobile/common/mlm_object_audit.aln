@@ -1001,6 +1001,75 @@
                     (cons (fx+ (audit-pool-code lod obj tgt sig apple x64 wit) (audit-pool-scalar lod obj tgt x64)) 0))
              (progn (print-err (cat "[FAIL] ampk_pool_s object symbols or relocations " tgt)) (cons 1 0))))))))
 
+  ;; Apply Mach-O's symbol prefix to each expected native import.
+  (def- pool-prefix-names ((prefix str) (names (list str))) -> (list str)
+    (if (null names) nil (cons (cat prefix (car names)) (pool-prefix-names prefix (cdr names)))))
+
+  ;; Native pool host imports are explicit, including the OS-specific errno or QoS entry.
+  (def- pool-host-imports ((tgt str)) -> (list str)
+    (let* ((apple (s/contains tgt "-apple")) (prefix (if apple "_" ""))
+           (names (append
+                    '("ampk_pool_call" "ampk_pool_call_buf" "ampk_pool_task" "ampk_pool_thread"
+                      "ampk_pool_init_s" "ampk_pool_run_s" "ampk_pool_destroy_s" "ampk_pool_record_s" "ampk_pool_stack_s"
+                      "ampk_fenv_enter" "ampk_fenv_leave" "pthread_attr_init" "pthread_attr_setstacksize"
+                      "pthread_attr_destroy" "pthread_create" "pthread_join" "clock_gettime"
+                      "xa_leafsig_ampk_pool_call_ed7b9ff70cba5a21" "xa_leafsig_ampk_pool_call_buf_0fa1fafc1280040d"
+                      "xa_leafsig_ampk_pool_task_aeaab8f9a13e30e6")
+                    (if (s/starts-with tgt "aarch64") '("ampk_pool_yield") nil)
+                    (if apple
+                      '("pthread_mutex_init" "pthread_mutex_destroy" "pthread_mutex_lock" "pthread_mutex_unlock"
+                        "pthread_cond_init" "pthread_cond_destroy" "pthread_cond_wait" "pthread_cond_signal"
+                        "pthread_cond_broadcast" "sysconf" "pthread_set_qos_class_self_np")
+                      (append '("syscall" "sched_getaffinity" "sched_setaffinity" "open" "read" "close"
+                                "ampk_open_parse_u64" "ampk_pool_e3_collect_cpus" "ampk_pool_e3_fmt_sysfs" "ampk_pool_e3_select_big_tiers")
+                              (list (if (s/ends-with tgt "-android") "__errno" "__errno_location")))))))
+      (s/sort-strings (pool-prefix-names prefix names))))
+
+  ;; Build the actual Darwin/Bionic family on Linux too, then audit hidden exports, exact imports and all scalar code.
+  (def- audit-pool-host ((tgt str) (dir str) (lnm (? str)) (lod (? str))) -> (pair i64 i64) (!io !fs-ro !exec)
+    (let* ((obj (cat dir "/pool_host_" tgt ".o"))
+           (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool_host.aln" tgt obj) "")))
+      (cond
+        ((not (fx= (at b 0) 0)) (print-err (cat "[FAIL] pool host build " tgt ": " (at b 1) (at b 2))) (cons 1 0))
+        ((or (null lnm) (null lod)) (print (cat "[SKIP] pool host audit " tgt ": llvm-nm/llvm-objdump required")) (cons 0 1))
+        (t
+         (let* ((apple (s/contains tgt "-apple")) (x64 (s/starts-with tgt "x86-64"))
+                (u (sh/exec-cmd (list lnm "-u" "-j" obj) ""))
+                (d (sh/exec-cmd (if apple (list lnm "-m" "-g" "--defined-only" obj) (list lod "--syms" obj)) ""))
+                (defs (if apple (s/split-lines (s/trim (at d 1))) (elf-global-lines (s/split-lines (at d 1)))))
+                (scalar (audit-pool-scalar lod obj (cat "host " tgt) x64)))
+           (if (and (fx= (at u 0) 0) (fx= (at d 0) 0) (fx= scalar 0)
+                    (equal (s/sort-strings (s/split-ws (at u 1))) (pool-host-imports tgt)) (pool-exports-ok-p defs apple))
+             (progn (print (cat "[PASS] pool host audit " tgt ": exact native imports, hidden exports and scalar instructions")) (cons 0 0))
+             (progn (print-err (cat "[FAIL] pool host audit " tgt ": " (at u 1) (at d 2))) (cons 1 0))))))))
+
+  ;; Require and resolve open's ABI witness without retaining the unrelated pthread entry.
+  (def- pool-open-dead-strip ((dir str) (lnm (? str))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+    (let ((cc (tc/find-clang)) (lld (tc/find-llvm-bin "LD64_LLD" "ld64.lld")))
+      (if (or (null cc) (null lld) (null lnm))
+        (progn (print "[SKIP] iOS pool open-only -dead_strip: clang/ld64.lld/llvm-nm required") (cons 0 1))
+        (let* ((src (cat dir "/pool_open_stubs.c")) (obj (cat dir "/pool_open.o"))
+               (stubs (cat dir "/pool_open_stubs.o")) (lib (cat dir "/pool_open.dylib"))
+               (sig "_xa_leafsig_ampk_open_run_975a923d94cd522e")
+               (_ (write-file src
+                    (cat "typedef long long i64;\n"
+                         "i64 ampk_open_step(i64 *s,i64 n,i64 r,i64 e) { (void)s;(void)n;(void)r;(void)e;return 0; }\n"
+                         "int *__error(void) { static int e; return &e; }\n"
+                         "void bzero(void *p,unsigned long n) { volatile unsigned char *b=p; while(n--) *b++=0; }\n")))
+               (flags (list "--target=arm64-apple-ios15" "-nostdlibinc" "-fno-stack-protector" "-Oz"))
+               (b (sh/exec-cmd (append (list cc) flags (tc/base-flags) (list "-c" "ext/ml_mobile/ampk_pool.c" "-o" obj)) ""))
+               (s (sh/exec-cmd (append (list cc) flags (list "-ffreestanding" "-c" src "-o" stubs)) ""))
+               (r (if (and (fx= (at b 0) 0) (fx= (at s 0) 0))
+                    (sh/exec-cmd (list lld "-dylib" "-arch" "arm64" "-platform_version" "ios" "15.0" "15.0"
+                                      "-dead_strip" "-u" "_ampk_open_run" "-u" sig "-undefined" "error" "-o" lib obj stubs) "") b))
+               (u (if (fx= (at r 0) 0) (sh/exec-cmd (list lnm "-u" lib) "") r))
+               (d (if (fx= (at r 0) 0) (sh/exec-cmd (list lnm "--defined-only" "-j" lib) "") r)))
+          (if (and (fx= (at b 0) 0) (fx= (at s 0) 0) (fx= (at u 0) 0) (equal (s/trim (at u 1)) "")
+                   (fx= (at d 0) 0) (member "_ampk_open_run" (s/split-ws (at d 1))) (member sig (s/split-ws (at d 1)))
+                   (not (member "_ampk_pool_thread" (s/split-ws (at d 1)))))
+            (progn (print "[PASS] iOS pool open-only -dead_strip: open and ABI witness survive, pthread entry stripped, 0 undefined symbols") (cons 0 0))
+            (progn (print-err (cat "[FAIL] iOS pool open-only -dead_strip: " (at b 2) (at s 2) (at u 2))) (cons 1 0)))))))
+
   ;; The open, host and Metal objects, as (stem source quoted-def subsections). The
   ;; last word is "atoms" when Mach-O may split the object by symbol and "whole" when its leaves call each other.
   (def- audit-objects ((src str) (msrc str)) -> (list (list str))
@@ -1111,10 +1180,11 @@
     (if (null tgts) acc
       (let* ((res (audit-objs objs (car tgts) dir lnm gnm lod acc))
              (metal (audit-metal-tgt vectors (car tgts) dir lnm gnm lod))
-             (pool (audit-pool-obj (car tgts) dir lnm lod)) (open (audit-open-host (car tgts) dir lnm)))
+             (pool (audit-pool-obj (car tgts) dir lnm lod)) (open (audit-open-host (car tgts) dir lnm))
+             (host (audit-pool-host (car tgts) dir lnm lod)))
         (audit-fs-loop objs vectors (cdr tgts) dir lnm gnm lod
-          (cons (fx+ (fx+ (car res) (car open)) (fx+ (car metal) (car pool)))
-                (fx+ (fx+ (cdr res) (cdr open)) (fx+ (cdr metal) (cdr pool))))))))
+          (cons (fx+ (fx+ (car res) (car open)) (fx+ (fx+ (car metal) (car pool)) (car host)))
+                (fx+ (fx+ (cdr res) (cdr open)) (fx+ (fx+ (cdr metal) (cdr pool)) (cdr host))))))))
 
   ;; Verify the freestanding Typed Alien-S native objects of audit-objects across tgts:
   ;; --strict-unpriv --verify-ir, 0 relocs, 0 UND, 0 OOB traps (ud2/brk rejected), 0 FP/SIMD/SVE
@@ -1132,8 +1202,9 @@
              (objs (audit-objects src msrc))
              (res (if lcan-ok (audit-fs-loop objs vectors tgts dir lnm gnm lod (cons 0 0)) (cons 1 0)))
              (ds (if lcan-ok (fs-macho-dead-strip-check dir lnm lod) (cons 0 0)))
-             (f (fx+ (car res) (car ds)))
-             (sk (fx+ (cdr res) (cdr ds))))
+             (open-ds (if lcan-ok (pool-open-dead-strip dir lnm) (cons 0 0)))
+             (f (fx+ (fx+ (car res) (car ds)) (car open-ds)))
+             (sk (fx+ (fx+ (cdr res) (cdr ds)) (cdr open-ds))))
         (if (not lcan-ok)
           (print-err "[FAIL] freestanding audit: live binary negative canary check failed")
           nil)

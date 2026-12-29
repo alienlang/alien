@@ -724,8 +724,8 @@
       (if (fx= fo 0) (print "[PASS] runtime opt-level parity: -O0, -O2, -O3, -Os bit-exact") nil)
       fo))
 
-  ;; Link one wait variant of the probe and run it. `defs` selects the C half, and `pool` is the matching object.
-  (def- run-pool-variant ((cl str) (dir str) (tag str) (defs (list str)) (objs (list str)) (pool str)
+  ;; Link and run one wait variant, with the matching verified leaf and host objects.
+  (def- run-pool-variant ((cl str) (dir str) (tag str) (objs (list str)) (pool str) (host str)
                           (marker str) (args (list str))) -> (pair bool str) (!io !fs-ro !exec)
     (let* ((bin (cat dir "/pool-host-probe-" tag))
            ;; The probe opens no model, so it needs no steps for ampk_open_run.
@@ -733,14 +733,14 @@
                        "-Wl,--defsym=__wrap_ampk_pool_host=mlm_wrap_pool_host"
                        "-Wl,--defsym=mlm_real_pool_host=__real_ampk_pool_host"
                        "-Wl,--defsym=xa_leafsig_mlm_real_pool_host_975a923d94cd522e=xa_leafsig_ampk_pool_host_975a923d94cd522e"
-                       "ext/ml_mobile/ampk_pool.c" pool "-lm" "-o" bin))
-           (r (sh/exec-cmd (cons cl (append (tc/prod-flags) (append defs (append objs link)))) "")))
+                       "ext/ml_mobile/ampk_pool.c" pool host "-lm" "-o" bin))
+           (r (sh/exec-cmd (cons cl (append (tc/prod-flags) objs link)) "")))
       (if (fx= (at r 0) 0)
         (run-expect-marker (cat "pool host probe " tag) marker (cons bin args))
         (progn (print-err (cat "[FAIL] pool host probe " tag " link: " (at r 2))) (cons nil "")))))
 
-  ;; Wrap just the Alien-S pool's host import. The production C wrapper still issues the futex calls,
-  ;; and a second Linux build makes the condition-variable calls that other POSIX hosts use.
+  ;; Wrap just the verified pool's host import. Use the real host leaf in both modes: native futexes,
+  ;; and a second Linux build with the same condition-variable path as Darwin.
   (def run-pool-host-probe ((cl str) (tgt str) (roots str) (dir str) (waits str) (wrapper str)
                              (callback str)) -> (pair bool str) (!io !fs !fs-ro !exec)
     (let ((main (compile-alien-obj "pool waits" "ffi,io" waits (cat dir "/pool-waits.o") tgt)))
@@ -750,13 +750,20 @@
                         (list "--allow-static-mut" "--allow-extern-leaf" "mlm_real_pool_host:6:gpr")))
                (objs (list (cp/probe "pool" dir) main probe (tc/leaf-obj callback tgt dir nil) (cat roots "/host_e3_native.o")
                            (cat roots "/open_native_proc.o") (cat roots "/ampk_fenv_s.o")))
-               (posix-o (cat dir "/pool-posix.o"))
-               (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt posix-o
+               (posix-o (cat dir "/pool-posix.o")) (posix-host (cat dir "/pool-posix-host.o"))
+               (p (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt posix-o
                                      "--posix-condvar") ""))
-               (futex (run-pool-variant cl dir "futex" nil objs (cat roots "/pool.o") "[PASS] pool sysfs:" nil))
+               (b (if (fx= (at p 0) 0)
+                    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool_host.aln"
+                                       tgt posix-host "--posix-condvar") "") p))
+               (metric (cat dir "/pool-metric"))
+               (_ (write-file metric "\t 4242\n"))
+               (_bad (write-file (cat metric "-bad") "18446744073709551616\n"))
+               (futex (run-pool-variant cl dir "futex" objs (cat roots "/pool.o") (cat roots "/pool_host.o")
+                                        "[PASS] pool sysfs:" (list metric)))
                (posix (if (fx= (at b 0) 0)
-                        (run-pool-variant cl dir "posix" (list "-DAMPK_POOL_FORCE_POSIX_CONDVAR=1") objs posix-o
-                                          "[PASS] pool waits: POSIX condvar" (list "--posix-condvar"))
+                        (run-pool-variant cl dir "posix" objs posix-o posix-host "[PASS] pool waits: POSIX condvar"
+                                          (list "--posix-condvar"))
                         (progn (print-err (cat "[FAIL] POSIX condvar pool object: " (at b 2))) (cons nil "")))))
           (cons (and (car futex) (car posix)) (cat (cdr futex) "\n" (cdr posix)))))))
 

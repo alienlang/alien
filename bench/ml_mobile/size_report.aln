@@ -2,7 +2,7 @@
 ;;; bench/ml_mobile/size_report.aln -- Section 7.11 component & shipping profile footprint report
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.11 and Section 12).
 ;;; Measures per-component stripped binary bytes on Linux AArch64 (via ld.lld) and wasm32 (via wasm-ld),
-;;; hosted -Os object sizes of the open and pool objects, real Apple -dead_strip
+;;; hosted -Os object sizes of the open and pool objects (including the host bridge), real Apple -dead_strip
 ;;; (size -m section sum + otool -l __LINKEDIT growth with ampk_apple.m) when running on macOS, and
 ;;; real Android NDK aarch64-linux-android35 stripped libampk.so (with ampk_jni.c and 16 KiB LOAD
 ;;; alignment) when ANDROID_NDK_HOME / ANDROID_NDK is set. Missing optional toolchains print [SKIP].
@@ -42,7 +42,8 @@
                 (tail-id str) (tail-out str) (ffi-id str) (ffi-out str)
                 (enc-id str) (enc-out str) (enc-nm-id str) (nm-bin (? str))
                 (open-h-id str) (open-h-outs (list str)) (pool-h-id str) (pool-h-out str)
-                (pool-hs-id str) (pool-hs-out str) (size-c-id str) (size-a-id str) (sz-bin (? str))
+                (pool-hs-id str) (pool-hs-out str) (pool-bridge-id str) (pool-bridge-out str)
+                (size-c-id str) (size-a-id str) (sz-bin (? str))
                 (fs-so-id str) (fs-so-out str) (comps (list CompPlan)) (profs (list ProfPlan)))
 
 ;; A planned Wasm32 report (paths and job ids for Phase 2/3/4).
@@ -462,6 +463,10 @@
     (cons (make-job id (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/open/build_open_host.aln" tgt)
                                outs flags)) outs)))
 
+;; Build the hosted side of the pool with its native imports.
+(def- pool-bridge-cmd ((tgt str) (out str) (flags (list str))) -> (list str)
+  (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool_host.aln" tgt out) flags))
+
 ;; Detect host target triple and minos flags for the hosted pool Alien-S measurement.
 (def- host-pool-target () -> (pair str (list str)) (!exec)
   (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
@@ -519,6 +524,8 @@
          (pool-h-job (make-job "a64_pool_h"
                                (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" pool-h-out)))))
          (pool-hs-job (make-job "a64_pool_hs" (pool-cmd (car hpt) pool-hs-out (cdr hpt))))
+         (pool-bridge-out (cat adir "/pool_bridge.o"))
+         (pool-bridge-job (make-job "a64_pool_bridge" (pool-bridge-cmd (car hpt) pool-bridge-out (cdr hpt))))
          (all-comps (append (a64-components) (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
          (cp-pair (plan-a64-comp-jobs cl adir all-comps 0 nil nil))
          (text-us (flatten-a64 (a64-components)))
@@ -531,9 +538,9 @@
                              "a64_tail" tail-out "a64_ffi" ffi-out
                              "a64_enc" enc-out "a64_enc_nm" (sh/sys-which "nm")
                              "a64_open_h" (cdr open-h) "a64_pool_h" pool-h-out "a64_pool_hs" pool-hs-out
-                             "a64_size_c" "a64_size_a" (sh/sys-which "size") "a64_fs_so" fs-so-out
-                             (cdr cp-pair) (cdr pp-pair)))
-         (extra (list tail-job ffi-job enc-job (car open-h) pool-h-job pool-hs-job))
+                             "a64_pool_bridge" pool-bridge-out "a64_size_c" "a64_size_a" (sh/sys-which "size")
+                             "a64_fs_so" fs-so-out (cdr cp-pair) (cdr pp-pair)))
+         (extra (list tail-job ffi-job enc-job (car open-h) pool-h-job pool-hs-job pool-bridge-job))
          (jobs (append (at fs 0) (at e10 0) (at wt 0) extra (car cp-pair) (car pp-pair))))
     (cons jobs plan)))
 
@@ -566,9 +573,10 @@
              ((and op-ok
                    (fx= (at (res-lookup cm (a64plan-open-h-id plan)) 1) 0)
                    (fx= (at (res-lookup cm (a64plan-pool-h-id plan)) 1) 0)
-                   (fx= (at (res-lookup cm (a64plan-pool-hs-id plan)) 1) 0))
+                   (fx= (at (res-lookup cm (a64plan-pool-hs-id plan)) 1) 0)
+                   (fx= (at (res-lookup cm (a64plan-pool-bridge-id plan)) 1) 0))
               (list (make-job (a64plan-size-c-id plan)
-                              (list sb (a64plan-pool-h-out plan) (a64plan-pool-hs-out plan)))
+                              (list sb (a64plan-pool-h-out plan) (a64plan-pool-hs-out plan) (a64plan-pool-bridge-out plan)))
                     (make-job (a64plan-size-a-id plan)
                               (append (list sb (nth 6 landed) (nth 1 landed)) (a64plan-open-h-outs plan)))))
              (t nil)))
@@ -678,7 +686,8 @@
 (def- emit-hosted-open-pool ((plan A64Plan) (cm SrMap) (lm SrMap) (tsecs i64)) -> (pair bool i64) (!io)
   (let ((c1 (res-lookup cm (a64plan-open-h-id plan)))
         (c2 (res-lookup cm (a64plan-pool-h-id plan)))
-        (c4 (res-lookup cm (a64plan-pool-hs-id plan))))
+        (c4 (res-lookup cm (a64plan-pool-hs-id plan)))
+        (c5 (res-lookup cm (a64plan-pool-bridge-id plan))))
     (cond
       ((not (fx= (at c1 1) 0))
        (print-err (cat "[FAIL] size_report hosted open+pool compile open_h: " (job-fail-reason c1 tsecs))) (cons nil -1))
@@ -686,6 +695,8 @@
        (print-err (cat "[FAIL] size_report hosted open+pool compile pool_h: " (job-fail-reason c2 tsecs))) (cons nil -1))
       ((not (fx= (at c4 1) 0))
        (print-err (cat "[FAIL] size_report hosted open+pool compile pool_h_s: " (job-fail-reason c4 tsecs))) (cons nil -1))
+      ((not (fx= (at c5 1) 0))
+       (print-err (cat "[FAIL] size_report hosted pool bridge: " (job-fail-reason c5 tsecs))) (cons nil -1))
       ((null (a64plan-sz-bin plan))
        (print "[SKIP] size_report hosted open+pool: 'size' tool not found (using 22000 B floor)") (cons t 0))
       (t (let ((cr (res-lookup lm (a64plan-size-c-id plan)))
@@ -699,7 +710,7 @@
                       (a (parse-size-sum (s/split-lines (at ar 2)) 0 0)))
                   (if (or (fx<= c 0) (fx<= a 0))
                     (progn (print-err "[FAIL] size_report failed to parse 'size' output") (cons nil -1))
-                    (progn (print (cat "[INFO] hosted open+pool: " (str c) " B C and " (str a) " B AArch64 Alien-S"))
+                    (progn (print (cat "[INFO] hosted open+pool: " (str c) " B host-target objects and " (str a) " B AArch64 Alien-S"))
                            (cons t (fx+ (fx/ (fx* c 125) 100) a))))))))))))
 
 ;; Check profile compile and link results in order before reading output size (-1 on fail).
@@ -872,7 +883,8 @@
                 '("ext/ml_mobile/open/ampk_host_s.als" "" "host_e3_native"))
           (list (list vsrc (validator-defs hosted) "ampk_validate_plan_s"))
           '(("ext/ml_mobile/open/ampk_open_s.als" "" "ampk_open_s"))
-          (if hosted '(("ext/ml_mobile/ampk_pool_s.als" "xa-mlm-pool-src" "pool")) nil)))
+          (if hosted '(("ext/ml_mobile/ampk_pool_s.als" "xa-mlm-pool-src" "pool")
+                       ("ext/ml_mobile/runtime/ampk_pool_host_s.als" "xa-mlm-pool-host" "pool_host")) nil)))
 
 ;; Plan isolated jobs for portable freestanding Typed Alien-S leaves.
 (def- plan-fs-native-jobs ((fmt str) (plat str) (minos str) (dir str) (pfx str) (hosted bool)
@@ -881,12 +893,13 @@
   (if (null specs) (vec (reverse jobs) (reverse ids) (reverse outs))
     (let* ((sp (car specs)) (id (cat pfx "_fs_" (str idx)))
            (obj (cat (mk-job-dir dir id) "/" (nth 2 sp) ".o"))
-           (cmd (if (equal (cadr sp) "xa-mlm-pool-src")
-                  (if (equal fmt "macho64")
-                    (pool-cmd (if (equal plat "ios") "aarch64-apple-ios" "aarch64-apple-none")
-                              obj (list "--minos" minos))
-                    (pool-cmd "aarch64-none" obj nil))
-                  (fs-leaf-cmd (car sp) (cadr sp) "aarch64-none" fmt plat minos obj))))
+           (apple (equal fmt "macho64"))
+           (native-target (if apple (if (equal plat "ios") "aarch64-apple-ios" "aarch64-apple-none")
+                            "aarch64-linux-android"))
+           (native-flags (if apple (list "--minos" minos) nil))
+           (cmd (cond ((equal (cadr sp) "xa-mlm-pool-src") (pool-cmd native-target obj native-flags))
+                      ((equal (cadr sp) "xa-mlm-pool-host") (pool-bridge-cmd native-target obj native-flags))
+                      (t (fs-leaf-cmd (car sp) (cadr sp) "aarch64-none" fmt plat minos obj)))))
       (plan-fs-native-jobs fmt plat minos dir pfx hosted (cdr specs) (fx+ idx 1)
                            (cons (make-job id cmd) jobs) (cons id ids) (cons obj outs)))))
 

@@ -1,5 +1,5 @@
 ;;; AMPK worker scheduling and ownership of the caller-provided pool slab.
-;;; The C host call supplies pthread, futex, clock, affinity, FP control and callback ABI leaves.
+;;; The Alien-S host supplies pthread, futex, clock, affinity and FP control through thin C callback thunks.
 ;;; Cache lines: configuration at 0, generation and job at 64, claims at 128,
 ;;; work waiters at 192, and completion waiters at 256. Slots begin at 320,
 ;;; followed by worker arguments at 4416. During init the slots double as affinity scratch. The

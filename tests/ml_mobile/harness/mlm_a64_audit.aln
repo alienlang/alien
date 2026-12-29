@@ -145,9 +145,8 @@
   (def- gcc-unit-audit ((gcc str) (mode (list str)) (u (pair str str)) (opt str) (dir str)) -> (tuple i64 i64 str)
     (!io !fs !fs-ro !exec)
     (let* ((s-path (cat dir "/gcc" opt "-" (sh/basename (car u)) ".s"))
-           ;; Use the same pool shim as the Clang cross audit to keep the threaded code visible without POSIX headers.
-           (extra (cond ((and (pairp mode) (s/contains (car u) "ampk_pool")) (list "-DAMPK_AUDIT_POSIX_SHIM"))
-                        (t (tc/run-defs (car u) "full"))))
+           ;; The pool's native callback boundary needs no system headers or audit-only bypass.
+           (extra (tc/run-defs (car u) "full"))
            (flags (append (tc/prod-flags) (append (unit-isa "aarch64" (cdr u)) (cons opt extra))))
            (c (to-asm gcc (append flags mode) (car u) s-path)))
       (if (fx= (at c 0) 0)
