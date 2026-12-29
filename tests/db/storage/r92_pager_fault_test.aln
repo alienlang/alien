@@ -647,7 +647,7 @@
     (if (or (fx< j 0) (fx>= j end)) n (r96-occ s pat (fx+ j 1) end (fx+ n 1)))))
 
 ;; Traces the pread64 calls of one fault-free child open of a fresh copy dir of tmpl: (strace call number of the
-;; first 64-page fallback scan read at page 2, or -1 . number of pread64 calls).
+;; first read of page 2, or -1 . number of pread64 calls).
 (def- r96-preads ((self str) (tmpl str) (dir str) (cap str)) -> (pair i64 i64) (!fs !fs-ro !exec)
   (let* ((cp (sh/copy-tree tmpl dir))
          (path (cat dir ".trace"))
@@ -657,12 +657,12 @@
          (fd (fd-open path 0 0))
          (tr (if (and cp (fx>= fd 0)) (fd-pread fd (fd-size fd) 0) ""))
          (_c (if (fx>= fd 0) (fd-close fd) 0))
-         (j (string-find tr ", 262144, 8192)" 0)))
+         (j (string-find tr ", 4096, 8192)" 0)))
     (cons (if (fx< j 0) -1 (r96-occ tr "pread64(" 0 j 0)) (r96-occ tr "pread64(" 0 (len tr) 0))))
 
-;; Case 11: every pread64 of a stale-meta fallback open (kind 3), and the fallback scan and leaf-chain reads of an open
-;; whose replay grows pager.db past 64 pages (kind 4), fail with EIO or come up short in turn (for kind 4 also every
-;; read from the first or second scan read on). Each open recovers fully, or fails having written no meta slot and
+;; Case 11: every pread64 of a stale-meta fallback open (kind 3), and some reads of the replay and of the tree in an
+;; open whose replay grows pager.db past 64 pages (kind 4), fail with EIO or come up short in turn (for kind 4 also
+;; every read from the first or second read of page 2 on). Each open recovers fully, or fails having written no meta slot and
 ;; kept the WAL, and the next open is exact (rows, and an LSN floor that lets later commits survive a crash).
 (def- r96-strace ((self str) (root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((t3 (cat root "/t3"))
@@ -680,40 +680,49 @@
          (i4 (cons (cat "inject=pread64:retval=0:when=" (str (fx+ k1 1)) "+")
                    (cons (cat "inject=pread64:error=EIO:when=" (str k1) "+") (r96-injs ks nil))))
          (m4 (if ok (r96-points self root "f4-" t4 4 i4 0) 1048576))
-         (_p (print (cat "  fallback strace: kind 3 " (str (cdr p3)) " pread64 calls, kind 4 first scan read " (str k1)
+         (_p (print (cat "  fallback strace: kind 3 " (str (cdr p3)) " pread64 calls, kind 4 first read of page 2 " (str k1)
                          " of " (str n4) ", code masks " (str m3) " " (str m4)))))
     (and ok (r94-saw-io "fallback-stale" m3) (r94-saw-io "fallback-grow" m4))))
 
 ;; Case 19: every pread64 of an open whose newest meta slot is damaged while the older one names a root that was split
 ;; since, fails with EIO or comes up short in turn. Such an open is refused without a fault (PG-ERR-CRC). With one, that
 ;; error says that a read failed (PG-ERR-IO), before anything is written: pager.db and pager.wal are as they were. The same
-;; for a file whose older meta slot is damaged, with a log, and a leaf that is damaged and not in that log.
+;; for a file whose older meta slot is damaged, with a log, and a leaf that is damaged and not in that log; there PG-ERR-CRC
+;; is right too, since a short read of a page that the log holds does no harm.
 (def- stale-root-reads ((self str) (root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((t (cat root "/t5")) ((s0 !i64-vec) (pg/pager-checkpoint (r96-put (pg/pager-open t 64 0) 0 200 0)))
          ((s1 !i64-vec) (pg/pager-checkpoint (r96-put s0 200 3000 0))) (newest (i64-vec-ref s1 25))
          (e (pg/pager-crash-close s1)) (f (r94-flip (cat t "/pager.db") (fx+ (fx* newest 4096) 200) 1))
          (n (cdr (r96-preads self t (cat root "/x5") "64")))
          (ok (r92-chk (cat "stale root: setup, " (str n) " reads") (and (fx= e 0) (fx= f 1) (fx>= n 4))))
-         (m (if ok (stale-root-points self t (r96-injs (r96-range 1 n nil) nil) 0) 1048576))
+         (m (if ok (stale-root-points self t (r96-injs (r96-range 1 n nil) nil) 0 nil) 1048576))
          (u (cat root "/t7")) ((u0 !i64-vec) (pg/pager-checkpoint (r96-put (pg/pager-open u 64 0) 0 900 0))) (older (fx- 1 (i64-vec-ref u0 25)))
          (e1 (pg/pager-crash-close (pg/pager-commit (r96-put u0 0 3 0)))) (last (fx- (fx/ (r92-size (cat u "/pager.db")) 4096) 1))
          (f1 (r94-flip (cat u "/pager.db") (fx+ (fx* older 4096) 200) 1)) (f2 (r94-flip (cat u "/pager.db") (fx+ (fx* last 4096) 2000) 1))
          (n1 (cdr (r96-preads self u (cat root "/x7") "64")))
          (ok1 (r92-chk (cat "damaged leaf and a log: setup, " (str n1) " reads") (and (fx= e1 0) (fx= f1 1) (fx= f2 1) (fx> (r92-size (cat u "/pager.wal")) 0) (fx>= n1 8))))
-         (m1 (if ok1 (stale-root-points self u (r96-injs (r96-range 1 n1 nil) nil) 0) 1048576)))
-    (and ok ok1 (r94-saw-io "stale-root" m) (r94-saw-io "damaged-leaf" m1))))
+         (m1 (if ok1 (stale-root-points self u (r96-injs (r96-range 1 n1 nil) nil) 0 ok1) 1048576)))
+    (and ok ok1 (r94-saw-io "stale-root" m) (r94-saw-io "damaged-leaf" m1) (lost-write-reads self root))))
+
+;; The same reads for a file whose newest meta slot is damaged, and whose old root page has its content from before the
+;; split again. Only the page above it shows that, and a failed read of that page must not count as a page that shows nothing.
+(def- lost-write-reads ((self str) (root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((d (cat root "/t8")) (p (cat d "/pager.db")) ((s0 !i64-vec) (pg/pager-checkpoint (r96-put (pg/pager-open d 64 0) 0 200 0))) (fd0 (fd-open p 2 0)) (old (fd-pread fd0 4096 8192)) (_f0 (fd-close fd0))
+         ((s1 !i64-vec) (pg/pager-checkpoint (r96-put s0 200 900 0))) (newest (i64-vec-ref s1 25)) (e (pg/pager-crash-close s1)) (f (r94-flip p (fx+ (fx* newest 4096) 200) 1)) (fd (fd-open p 2 0)) (w (fd-pwrite fd old 8192)) (_f (fd-close fd))
+         (n (cdr (r96-preads self d (cat root "/x8") "64"))) (ok (r92-chk (cat "lost write: setup, " (str n) " reads") (and (fx= e 0) (fx= f 1) (fx= w 4096) (fx>= n 5)))))
+    (and ok (r94-saw-io "lost-write" (stale-root-points self d (r96-injs (r96-range 1 n nil) nil) 0 ok)))))
 
 ;; Runs one child per injection of injs on t itself, which no open may change: the bitmask of their error codes, plus
 ;; 2^20 when one opened the file or a file changed.
-(def- stale-root-points ((self str) (t str) (injs (list str)) (mask i64)) -> i64 (!io !fs !fs-ro !try !exec)
+(def- stale-root-points ((self str) (t str) (injs (list str)) (mask i64) (crc bool)) -> i64 (!io !fs !fs-ro !try !exec)
   (if (null injs) mask
     (let* ((file (lambda ((nm str)) -> str (let* ((p (cat t nm)) (fd (fd-open p 0 0)) (s (fd-pread fd (fd-size fd) 0)) (_c (fd-close fd))) s)))
            (b0 (file "/pager.db")) (w0 (file "/pager.wal"))
            (r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "-e" (car injs) self "--r96-open" t "64") ""))
            (e (r94-child-code (cat (nth 1 r) (nth 2 r)) 0)) (same (and (equal b0 (file "/pager.db")) (equal w0 (file "/pager.wal"))))
            (ok (r92-chk (cat "stale root, " (car injs) ": child error " (str e) (if same "" ", a file changed"))
-                        (and same (fx= e (pg/PG-ERR-IO))))))
-      (stale-root-points self t (cdr injs) (fxor mask (if ok (fxshl 1 e) 1048576))))))
+                        (and same (or (fx= e (pg/PG-ERR-IO)) (and crc (fx= e (pg/PG-ERR-CRC))))))))
+      (stale-root-points self t (cdr injs) (fxor mask (if ok (fxshl 1 e) 1048576)) crc))))
 
 ;; Case 20: the same reads of an open whose older meta slot has the right root, but height 1 for a tree of height 2 (a bulk
 ;; load into the empty root page). An open with a failed read is refused or finds the right height, never the old one.

@@ -203,6 +203,8 @@
     (let ((cnt (fx- e i))) (if (fx<= cnt 0) st (let* ((rem (fxand cnt 3)) (mid (fx- e rem))
                ((s1 !i64-vec) (words-load-4 st b s so i (fx- mid 4))))
           (if (or (fx= rem 0) (not (fx= (rd s1 (hx wbad)) 0))) s1 (words-load-1 s1 b s so mid e))))))
+  ;; Page type of the page at b.
+  (defmacro ptype (st b) `(fxshr (rd ,st ,b) 32))
   ;; Load a page whose 8 header words sit at byte so of s into the frame at b: only the header (not its CRC word) and the live slot words, which follow the header in a compact WAL image or sit at their slots in a full page. A malformed layout, or a header or live word outside the fixnum range, is PG-ERR-CORRUPT.
   (def- page-load-live ((st !i64-vec) (b i64) (s str) (so i64) (compact bool)) -> !i64-vec
     (let ((n (bytes-i64-at s (fx+ so 24))) (w4 (bytes-i64-at s (fx+ so 32))))
@@ -212,9 +214,8 @@
                (eso (if compact (fx- (fx+ so 64) (fx* lo 8)) so)) (bh b) ((s0 !i64-vec) (wr st (hx wbad) 0))
                ((sh !i64-vec) (load-words s0 bh s so 7)) ((s1 !i64-vec) (wr sh (fx+ b (px crc)) 0))
                ((s2 !i64-vec) (words-load-range s1 b s eso lo (fx+ lo (fx* n 2)))))
-          (if (fx= (rd s2 (hx wbad)) 0) s2 (set-err s2 (PG-ERR-CORRUPT)))))))
-  ;; Page type of the page at b.
-  (defmacro ptype (st b) `(fxshr (rd ,st ,b) 32))
+          ;; A leaf has no gap in a file: gap-close would believe the one named here and copy words of other pages.
+          (if (and (fx= (rd s2 (hx wbad)) 0) (or (not (fx= (ptype s2 b) 2)) (fx< (rd s2 (fx+ b (px left))) 65536))) s2 (set-err s2 (PG-ERR-CORRUPT)))))))
   ;; Write frame f's page to pager.db directly via zero-copy sealed u8-vec and mark it clean; a short write sets PG-ERR-IO.
   (def- page-write ((st0 !i64-vec) (f i64)) -> !i64-vec (!fs !try)
     (let* ((b0 (fb st0 f)) ((st !i64-vec) (gp/gap-close st0 b0)) (off (fx* (rd st (fmx f 0)) 4096))
@@ -1138,9 +1139,14 @@
             (if (fx< f 0) (op-end s1)
               (let* ((b (fb s1 f)) ((s1c !i64-vec) (gp/gap-close s1 b)) (n (rd s1c (fx+ b (px n)))) (eb (ebase s1c b))
                      (pos (gp/lb-find-ix s1c eb n key)) (rows (fx- (rd s1c (hx rows)) 1)))
-                (op-end (if (and (fx< pos n) (fx= (rd s1c (fx+ eb (fxshl pos 1))) key))
-                          (wr (wr (log-change (gp/entry-remove s1c b pos) f (wx del) 4 key 0) (hx r1) 1) (hx rows) rows)
-                          (wr s1c (hx r1) 0))))))))))
+                (cond ((not (and (fx< pos n) (fx= (rd s1c (fx+ eb (fxshl pos 1))) key))) (op-end (wr s1c (hx r1) 0)))
+                  ((fx< rows 0) (pager-del (recount (op-end s1c)) key))
+                  (t (op-end (wr (wr (log-change (gp/entry-remove s1c b pos) f (wx del) 4 key 0) (hx r1) 1) (hx rows) rows)))))))))))
+  ;; Count the rows again and log the number: a row was found although there should be none, so the count was too low (see
+  ;; repair). Below 0, no open would take the next meta page.
+  (def- recount ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s1 !i64-vec) (pager-scan-range st (PG-FIXMIN) (PG-FIXMAX) (PG-FIXMAX))) (n (rd s1 (hx scann))))
+      (if (or (errp s1) (fx< n 1)) (set-err s1 (PG-ERR-CORRUPT)) (op-end (wr (wal-rec (op-begin s1) (wx rowset) 5 0 n 0) (hx rows) n)))))
   ;; == 9. Range scan cursor ==
   ;; Inner scan loop over entry words e .. end-1 of one leaf: writes cnt/sum/done(1|0) into scann/r0/r1.
   (def- scan-run ((st !i64-vec) (e i64) (end i64) (hi i64) (limit i64) (cnt i64) (sum i64)) -> !i64-vec
@@ -1316,7 +1322,7 @@
       (set-err st (PG-ERR-WAL))))
   ;; LSN of the record at word w of WAL block p (nw words) if it may come next: it fits, all its words are fixnums, a
   ;; page record names a possible page, and its LSN is nx, or for the first record (nx = 0) at most one past checkpoint
-  ;; LSN ck. Else 0, or -1 for a log that starts later. Shared by replay and by the check of a fallback (lead-recs).
+  ;; LSN ck. Else 0, or -1 for a log that starts later.
   (def- rec-lsn ((p str) (w i64) (nw i64) (nx i64) (ck i64)) -> i64
     (let* ((o (fx* w 8)) (h0 (bytes-i64-at p o)) (h (if (and (>= h0 0) (< h0 1099511627776)) h0 0)) (ty (fxand h 255)) (sz (fxshr h 8))
            (fits (and (fx> h 0) (fx>= sz (wb/rec-min-words ty)) (fx<= sz (fx- nw w)) (wb/words-fix-p p (fx+ o 8) (fx- sz 1))))
@@ -1351,104 +1357,102 @@
         (cond ((or (not full) (null r) (and (fx> nw 0) (not (fx= (len b) nb)))) nil)
               ((and (fx> nw 0) (fx= (bytes-u32-at b 24) (crc32c-str (crc32c-str 0 b 0 24) b 32 (fx- nb 32)))) b)
               (t "")))))
-  ;; Replay WAL blocks from byte offset off; truncates first incomplete/bad-CRC torn tail, fails PG-ERR-IO on OS/short read.
+  ;; Replay WAL blocks from byte offset off; truncates first incomplete/bad-CRC torn tail (not in a repair, which runs with
+  ;; nowal 1), fails PG-ERR-IO on OS/short read.
   (def- replay-blocks ((st !i64-vec) (off i64) (size i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((wfd (rd st (hx walfd))) (r (if (errp st) "" (wal-block wfd off size))) (b (if (null r) "" r)) (nb (len b)))
       (cond ((errp st) st) ((null r) (set-err st (PG-ERR-IO)))
         ((and (fx> nb 0) (not (fx= (bytes-u32-at b 4) (rd st (hx gen))))) (set-err st (PG-ERR-WAL)))
         ((fx> nb 0) (replay-blocks (replay-recs st b 4 (fxshr nb 3)) (fx+ off nb) size))
         ((and (fx< off size) (not (fx= (rd st (hx sync)) 0)) (wb/wal-has-valid-block-after-p wfd (fx+ off 1) size (rd st (hx gen)) (rd st (hx lsn)))) (set-err st (PG-ERR-WAL)))
-        ((fx< off size) (if (fx= (fd-ftruncate wfd off) 0) (wr st (hx woff) off) (set-err st (PG-ERR-IO)))) (t (wr st (hx woff) off)))))
+        ((and (fx< off size) (fx= (rd st (hx nowal)) 0)) (if (fx= (fd-ftruncate wfd off) 0) (wr st (hx woff) off) (set-err st (PG-ERR-IO)))) (t (wr st (hx woff) off)))))
   ;; Drop every clean resident frame whose page is blank (a CRC failure seen during replay that no page image repaired), so a later access re-reads it and reports PG-ERR-CRC.
   (def- drop-blank ((st !i64-vec) (f i64)) -> !i64-vec
     (cond ((fx>= f (rd st (hx used))) st)
       ((and (fx>= (rd st (fmx f 0)) 0) (fx< (rd st (fx+ (fb st f) (px lsn))) 0))
        (let ((pid (rd st (fmx f 0)))) (drop-blank (wr (gp/dir-delete st pid) (fmx f 0) -1) (fx+ f 1))))
       (t (drop-blank st (fx+ f 1)))))
-  ;; After recovering past an unreadable meta slot, sync replayed pages, take the height from the tree (a bulk load into
-  ;; the emptied root page changes it, but not the root) and raise LSN/rows/npages counters before checkpoint. That
-  ;; checkpoint ends the fallback: later opens believe what it wrote. So a tree with a page that can't be read is
-  ;; refused (PG-ERR-CRC, r0 as in fallback-check): its rows and its highest LSN would be a guess.
-  (def- fallback-fix ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s1 !i64-vec) (flush-dirty st 0 0 (map))) (dbfd (rd s1 (hx dbfd))) (root (rd s1 (hx root))) (bad (fx- 2 (rd s1 (hx mslot))))
-           (sz (if (and (not (errp s1)) (fx= (fd-fdatasync dbfd) 0)) (fd-size dbfd) -1)) (fp (fxshr sz 12))
-           (hi (if (fx< sz 0) -2 (wb/scan-pages dbfd 2 fp -1))) (live (if (fx< hi -1) -1 (wb/live-pages dbfd fp (list root) (map))))
-           (rows (if (fx< live 1) (fx- live 1) (wb/chain-rows dbfd root fp 0 0))) (ht (if (fx< rows 0) (fx+ rows 1) (root-height dbfd root fp 1))))
-      (cond ((errp s1) s1) ((fx< ht 0) (set-err s1 (PG-ERR-IO)))
-            ((fx= ht 0) (wr* (set-err s1 (PG-ERR-CRC)) (hx r1) 0 (hx r0) bad))
-            (t (let ((np (if (fx> fp (rd s1 (hx npages))) fp (rd s1 (hx npages)))) (lsn (if (fx> hi (rd s1 (hx lsn))) hi (rd s1 (hx lsn)))))
-                 (wr* s1 (hx lsn) lsn (hx flsn) lsn (hx rows) rows (hx npages) np (hx height) ht (hx mfall) 0))))))
-  ;; Fold the good records of WAL block p (nw words) from w into to = (last LSN, root, next LSN), read only. The next LSN
-  ;; is 0 before the first record and -1 once a record is bad or out of order, or the last possible one. A WAL that
-  ;; starts too late leads to PG-FIXMAX: replay refuses that gap itself (PG-ERR-WAL).
-  (def- lead-recs ((to (vec i64)) (ck i64) (p str) (w i64) (nw i64)) -> (vec i64)
-    (if (or (fx>= w nw) (fx< (at to 2) 0)) to
-      (let* ((o (fx* w 8)) (lsn (rec-lsn p w nw (at to 2) ck)) (h (if (fx> lsn 0) (bytes-i64-at p o) 0))
-             (m (and (fx> lsn ck) (fx= (fxand h 255) (wx meta)))))
-        (cond ((fx< lsn 0) (vec (PG-FIXMAX) 0 -1))
-              ((or (fx= lsn 0) (and m (not (wb/meta-rec-ok-p p o)))) (put to 2 -1))
-              (t (lead-recs (vec lsn (if m (bytes-i64-at p (fx+ o 24)) (at to 1))
-                                 (if (fx= lsn (PG-FIXMAX)) -1 (fx+ lsn 1))) ck p (fx+ w (fxshr h 8)) nw))))))
-  ;; Where the good WAL blocks from byte off lead (see lead-recs), read only; nil when a read fails or comes up short.
-  (def- wal-lead ((st &i64-vec) (to (vec i64)) (off i64) (size i64)) -> (? (vec i64)) (!fs-ro !try)
-    (let* ((r (if (fx< (at to 2) 0) "" (wal-block (rd st (hx walfd)) off size))) (b (if (null r) "" r)) (nb (len b)))
-      (cond ((null r) nil) ((or (fx= nb 0) (not (fx= (bytes-u32-at b 4) (rd st (hx gen))))) to)
-            (t (wal-lead st (lead-recs to (rd st (hx ckpt)) b 4 (fxshr nb 3)) (fx+ off nb) size)))))
-  ;; Follow the last child from page pid (level lv, at most 31): the level of the leaf where it ends if that has no right
-  ;; sibling, so pid covers every key, and the height of the tree when lv was 1; 0 when it has one (the last leaf under a
-  ;; root that was split since does) or at a bad page (live-pages asks for the page types); -1 on a failed or short read.
-  (def- root-height ((dbfd i64) (pid i64) (fp i64) (lv i64)) -> i64 (!fs-ro !try)
-    (if (or (fx> lv 31) (fx< pid 2) (fx>= pid fp)) 0
-      (let* ((r (wb/pread-or-nil dbfd 4096 (fx* pid 4096))) (s (if (null r) "" r)) (ty (if (fx< (len s) 4096) -1 (bytes-u32-at s 4))))
-        (cond ((fx< ty 0) -1)
-          ((not (and (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32)))) 0)
-          ((fx= ty 2) (if (= (bytes-i64-at s 48) 0) lv 0))
-          (t (let* ((n (bytes-i64-at s 24)) (last (fx+ (bytes-u32-at s 36) n))
-                    (c (bytes-i64-at s (if (fx= n 0) 40 (fx+ 56 (fx* 16 last))))))
-               (root-height dbfd (if (wb/fixp c) c 0) fp (fx+ lv 1))))))))
-  ;; Fold the page images of WAL block b (nw words) from w, with LSNs above checkpoint LSN ck and up to end, into acc =
-  ;; (pages that have one . children of the inner pages among them). The records up to end were checked by lead-recs.
-  (def- image-recs ((acc (pair (map i64 bool) (list i64))) (ck i64) (end i64) (b str) (w i64) (nw i64)) -> (pair (map i64 bool) (list i64))
-    (let* ((o (fx* w 8)) (lsn (if (fx< w nw) (bytes-i64-at b (fx+ o 8)) 0)))
-      (if (or (fx>= w nw) (fx> lsn end)) acc
-        (let* ((h (bytes-i64-at b o)) (ty (fxand h 255)) (full (fx= ty (wx image))) (p (fx+ o 24))
-               (img (and (fx> lsn ck) (or full (fx= ty (wx cimg))))) (n (if img (bytes-i64-at b (fx+ p 24)) 0))
-               (e (fx+ (fx+ p 64) (if (and img full) (fx* 16 (bytes-u32-at b (fx+ p 36))) 0)))
-               (kids (if (and img (fx= (bytes-u32-at b (fx+ p 4)) 1) (wb/layout-ok-p n (bytes-i64-at b (fx+ p 32)))) (wb/page-kids b p e -1 n (cdr acc)) (cdr acc))))
-          (image-recs (cons (if img (put (car acc) (bytes-i64-at b (fx+ o 16)) t) (car acc)) kids) ck end b (fx+ w (fxshr h 8)) nw)))))
-  ;; image-recs over the WAL blocks from byte off; nil when a read fails or comes up short.
-  (def- log-images ((st &i64-vec) (acc (pair (map i64 bool) (list i64))) (end i64) (off i64) (size i64))
-      -> (? (pair (map i64 bool) (list i64))) (!fs-ro !try)
-    (let* ((r (wal-block (rd st (hx walfd)) off size)) (b (if (null r) "" r)) (nb (len b)))
-      (cond ((null r) nil) ((or (fx= nb 0) (not (fx= (bytes-u32-at b 4) (rd st (hx gen))))) acc)
-            (t (log-images st (image-recs acc (rd st (hx ckpt)) end b 4 (fxshr nb 3)) end (fx+ off nb) size)))))
-  ;; With one bad meta slot, decide before the first write whether the other one is recent enough. It is when it, or the
-  ;; WAL that goes on from it, leads past every page LSN, or when its root still covers the tree (fallback-fix repairs all
-  ;; other fields). In both cases every page of the tree must be readable, or have an image in the WAL. A page that isn't
-  ;; may be the only newer one: a split gives the old root page a new LSN, but new pages have LSN 0 in no-WAL mode. Else
-  ;; PG-ERR-CRC, since the state that the open writes for good would be wrong, and most keys could silently be missing. r0
-  ;; says which meta page is bad: 1 the first (page 0), 2 the second (page 1), 3 both (meta-load).
-  (def- fallback-check ((st !i64-vec) (wsz i64) (dbsz i64)) -> !i64-vec (!fs-ro !try)
-    (if (or (fx= (rd st (hx mfall)) 0) (errp st) (fx< wsz 0) (fx< dbsz 0)) st
-      (let* ((dbfd (rd st (hx dbfd))) (fp (fxshr dbsz 12)) (bad (fx- 2 (rd st (hx mslot)))) (ck (rd st (hx ckpt)))
-             (hi (wb/scan-pages dbfd 2 fp -1)) (from (vec ck (rd st (hx root)) 0))
-             (to0 (if (fx< hi -1) nil (wal-lead st from 0 wsz))) (to (if (null to0) from to0)) (gap (fx= (at to 1) 0))
-             (ok (cond ((null to0) -1) ((or gap (fx<= hi (at to 0))) 1)
-                       (t (root-height dbfd (at to 1) fp 1))))
-             (im (if (or gap (fx< ok 1)) (cons (map) nil) (log-images st (cons (map) nil) (at to 0) 0 wsz)))
-             (live (cond ((or gap (fx< ok 1)) ok) ((null im) -1) (t (wb/live-pages dbfd fp (cons (at to 1) (cdr im)) (car im))))))
-        (cond ((fx> live 0) st) ((fx< live 0) (set-err st (PG-ERR-IO)))
-              (t (wr (set-err st (PG-ERR-CRC)) (hx r0) bad))))))
-  ;; Recover database: load meta, check a fallback, fdatasync non-empty WAL, replay WAL, repair fallback counters,
-  ;; stage-replay, checkpoint.
+  ;; True when keys i .. n-1 of the entries at eb ascend from lo on and stay below hi (hi PG-FIXMAX: no bound).
+  (def- keys-ok-p ((st &i64-vec) (eb i64) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (if (fx>= i n) t
+      (let ((k (rd st (fx+ eb (fxshl i 1)))))
+        (and (fx>= k lo) (or (fx< k hi) (fx= hi (PG-FIXMAX))) (or (fx= (fx+ i 1) n) (fx< k (PG-FIXMAX))) (keys-ok-p st eb (fx+ i 1) n (if (fx< k (PG-FIXMAX)) (fx+ k 1) k) hi)))))
+  ;; Read the whole tree below page pid (level lv, keys lo .. hi) and compare it with itself: every page can be read, its
+  ;; keys ascend within the bounds that its parent gives, all leaves are on one level, and the right siblings lead from
+  ;; leaf to leaf in the order of the tree. Else an error. It counts in registers that a repair doesn't use otherwise: blo
+  ;; the rows, bhi the right sibling of the last leaf seen (-1 before the first), bf the level of the leaves, bpid the
+  ;; highest LSN.
+  (def- walk ((st !i64-vec) (pid i64) (lv i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s0 !i64-vec) (if (fx> lv 31) (set-err st (PG-ERR-CORRUPT)) st)) ((s1 !i64-vec) (if (errp s0) (wr s0 (hx r2) -1) (fetch s0 pid 0))) (f (rd s1 (hx r2))))
+      (if (fx< f 0) s1
+        (let* ((b (fb s1 f)) (n (rd s1 (fx+ b (px n)))) (eb (ebase s1 b)) (ty (ptype s1 b)) (lsn (rd s1 (fx+ b (px lsn)))) (mx (rd s1 (hx bpid)))
+               ((s3 !i64-vec) (wr s1 (hx bpid) (if (fx> lsn mx) lsn mx))) (ok (keys-ok-p s3 eb 0 n lo hi)) (want (rd s3 (hx bhi))) (lvs (rd s3 (hx bf))) (right (rd s3 (fx+ b (px right)))) (rows (fx+ (rd s3 (hx blo)) n)))
+          (cond ((or (not ok) (fx< ty 1) (fx> ty 2)) (set-err (unpin s3 f) (PG-ERR-CORRUPT)))
+            ((fx= ty 1) (unpin (walk-kids s3 b eb -1 n lv lo hi) f))
+            ((and (or (fx= want pid) (fx= want -1)) (or (fx= lvs lv) (fx= lvs 0))) (wr* (unpin s3 f) (hx blo) rows (hx bhi) right (hx bf) lv))
+            (t (set-err (unpin s3 f) (PG-ERR-CORRUPT))))))))
+  ;; walk for the children i .. n-1 of the inner page at b (entries at eb); -1 is its left child.
+  (def- walk-kids ((st !i64-vec) (b i64) (eb i64) (i i64) (n i64) (lv i64) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
+    (if (or (fx>= i n) (errp st)) st
+      (let* ((e (fx+ eb (fxshl i 1))) (c (if (fx< i 0) (rd st (fx+ b (px left))) (rd st (fx+ e 1)))) (l (if (fx< i 0) lo (rd st e))) (h (if (fx< (fx+ i 1) n) (rd st (fx+ e 2)) hi)))
+        (walk-kids (walk st c (fx+ lv 1) l h) b eb (fx+ i 1) n lv lo hi))))
+  ;; True when a frame from f on holds a change that isn't in pager.db.
+  (def- dirty-p ((st &i64-vec) (f i64)) -> bool
+    (and (fx< f (rd st (hx used))) (or (and (fx>= (rd st (fmx f 0)) 0) (fx= (rd st (fmx f 2)) 1)) (dirty-p st (fx+ f 1)))))
+  ;; Whether a sound inner page from pid on, below fp, with an LSN above top has root as its left child. A split puts such a
+  ;; page above the old root, which stays the first child of its parent. So root isn't the root any more, although its page
+  ;; may be an old one that looks like it (the disk lost a write). 1 yes, 0 no, -1 on a failed read. A crash in no-WAL
+  ;; mode can leave such a page too, but with LSN 0.
+  (def- parent-of ((fd i64) (pid i64) (fp i64) (top i64) (root i64)) -> i64 (!fs-ro !try)
+    (if (fx>= pid fp) 0
+      (let* ((r (wb/pread-or-nil fd 4096 (fx* pid 4096))) (s (if (null r) "" r)))
+        (cond ((fx< (len s) 4096) -1)
+          ((and (fx= (bytes-u32-at s 4) 1) (> (bytes-i64-at s 16) top) (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))
+                (= (bytes-i64-at s 40) root)) 1)
+          (t (parent-of fd (fx+ pid 1) fp top root))))))
+  ;; Open a database with one bad meta page for one checkpoint, which writes that page again; later opens believe it. So
+  ;; nothing is written before everything that the files say has been compared, and any contradiction is an error. The
+  ;; replay runs in a state of its own, where no dirty page may leave the pool (as in no-WAL mode) and the torn end of the
+  ;; WAL stays; cap frames are doubled until they hold all that the WAL changes. Then the tree is read (walk). The good meta page with the WAL
+  ;; - reaches every page of the tree: then the row count and the height that they give must be those of the tree. The good
+  ;;   page may be the older one, but whoever changed the tree since would have left a newer page in it.
+  ;; - ends before a page of the tree: then the good meta page is the older one, and the tree itself is the newest state. It
+  ;;   was written as a whole before the bad page was, so the WAL may not change any page of it.
+  ;; An old page with a good checksum can still look right, if nothing newer names it. So the LSN jumps by 2^32: if the
+  ;; disk gives the newer page again later, changes made since have the higher LSN.
+  ;; Returns that state, after the checkpoint or with an error.
+  (def- repair ((dir str) (dbfd i64) (wfd i64) (sync i64) (wsz i64) (fp i64) (cap i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* (((s0 !i64-vec) (meta-load (wr* (wb/dir-store (st-new cap) dir 0 (rx dpath)) (hx dirlen) (len dir) (hx dbfd) dbfd (hx walfd) wfd (hx ring) -1 (hx sync) sync)))
+           ((s1 !i64-vec) (drop-blank (wr (replay-blocks (wr* s0 (hx recov) 1 (hx nowal) 1 (hx cknp) (PG-FIXMAX)) 0 wsz) (hx recov) 0) 0))
+           (lsn (rd s1 (hx lsn))) (rows (rd s1 (hx rows))) (ht (rd s1 (hx height))) (np0 (rd s1 (hx npages))) (np (if (fx> fp np0) fp np0)) (root (rd s1 (hx root)))
+           ((s2 !i64-vec) (walk (wr* s1 (hx npages) np (hx blo) 0 (hx bhi) -1 (hx bf) 0 (hx bpid) -1) root 1 (PG-FIXMIN) (PG-FIXMAX)))
+           (e2 (rd s2 (hx err))) (n (rd s2 (hx blo))) (lv (rd s2 (hx bf))) (top (rd s2 (hx bpid)))
+           (l (if (fx> top lsn) top lsn)) (ok (and (fx= (rd s2 (hx bhi)) 0) (if (fx> top lsn) (not (dirty-p s2 0)) (and (fx= n rows) (fx= lv ht)))))
+           (up (if (and ok (fx= e2 0)) (parent-of dbfd 2 fp l root) 0)))
+      (cond ((and (fx= e2 (PG-ERR-FULL)) (fx< (fx* cap 88) (fx+ wsz 5632))) (repair dir dbfd wfd sync wsz fp (fx* cap 2)))
+            ((and (not (fx= e2 0)) (not (fx= e2 (PG-ERR-CORRUPT)))) s2) ((or (not (fx= e2 0)) (not ok) (fx= up 1)) (wr s2 (hx err) (PG-ERR-CRC)))
+            ((fx< up 0) (set-err s2 (PG-ERR-IO)))
+            (t (let* ((l1 (if (fx< l 576460752303423488) (fx+ l 4294967296) l)))
+                 (pager-checkpoint (stage-replay (wr* s2 (hx lsn) l1 (hx flsn) l1 (hx rows) n (hx height) lv (hx mfall) 0 (hx nowal) 0 (hx blo) 0 (hx bhi) 0 (hx bf) 0 (hx bpid) 0))))))))
+  ;; st with what repair left in r, which has just written a checkpoint; or with its error, and for PG-ERR-CRC the bad meta
+  ;; page in r0: 1 page 0, 2 page 1.
+  (def- adopt ((st !i64-vec) (r &i64-vec)) -> !i64-vec
+    (if (errp r) (let ((bad (fx- 2 (rd st (hx mslot))))) (wr (set-err st (rd r (hx err))) (hx r0) (if (fx= (rd r (hx err)) (PG-ERR-CRC)) bad 0)))
+      (let ((lsn (rd r (hx lsn))) (np (rd r (hx npages))))
+        (wr* st (hx mfall) 0 (hx mslot) (rd r (hx mslot)) (hx mseq) (rd r (hx mseq)) (hx ckpt) lsn (hx lsn) lsn (hx flsn) lsn (hx dflsn) lsn (hx root) (rd r (hx root))
+             (hx npages) np (hx cknp) np (hx height) (rd r (hx height)) (hx rows) (rd r (hx rows))))))
+  ;; Recover database: load meta, fdatasync non-empty WAL, then with one bad meta page repair, else replay WAL,
+  ;; stage-replay, checkpoint. With both bad, r0 is 3 (meta-load).
   (def- recover ((st !i64-vec) (wsz i64) (dbsz i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let (((s1 !i64-vec) (fallback-check (meta-load st) wsz dbsz)))
+    (let (((s1 !i64-vec) (meta-load st)))
       (cond ((errp s1) s1) ((or (fx< wsz 0) (fx< dbsz 0)) (set-err s1 (PG-ERR-IO)))
             ((and (fx> wsz 0) (not (fx= (fd-fdatasync (rd s1 (hx walfd))) 0))) (set-err s1 (PG-ERR-IO)))
+            ((fx= (rd s1 (hx mfall)) 1)
+             (let (((r !i64-vec) (repair (wb/state-dir s1) (rd s1 (hx dbfd)) (rd s1 (hx walfd)) (rd s1 (hx sync)) wsz (fxshr dbsz 12) 64))) (adopt s1 r)))
             (t (let* (((s2 !i64-vec) (replay-blocks (wr s1 (hx recov) 1) 0 wsz))
                       ((s3 !i64-vec) (drop-blank (wr s2 (hx recov) 0) 0))
                       ((s4 !i64-vec) (wr s3 (hx flsn) (rd s3 (hx lsn)))))
-                 (pager-checkpoint (stage-replay (if (and (fx= (rd s4 (hx mfall)) 1) (not (errp s4))) (fallback-fix s4) s4))))))))
+                 (pager-checkpoint (stage-replay s4)))))))
   ;; Re-apply WAL write-buffer puts after last flush marker through batch path before recovery checkpoint.
   (def- stage-replay ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (if (errp st) st
@@ -1544,12 +1548,13 @@
           (op-end (wr (wal-rec s3 (wx rowadd) 5 0 n 0) (hx rows) rows))))))
   ;; Bottom-up bulk load of n strictly ascending 61-bit (key, val) rows into an empty tree (95%-full pages, WAL-logged).
   (def pager-bulk-load ((st0 !i64-vec) (keys i64-vec) (vals i64-vec)) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((st !i64-vec) (wr* (stage-sync st0) (hx bf) 0 (hx pfr) 0)) (n (i64-vec-len keys))
+    (let* (((s0 !i64-vec) (wr* (stage-sync st0) (hx bf) 0 (hx pfr) 0)) (n (i64-vec-len keys)) (none (fx= (rd s0 (hx rows)) 0))
+           ;; The count can be wrong after a repair (see there), so an empty table is looked at too.
+           ((st !i64-vec) (if none (pager-scan-range s0 (PG-FIXMIN) (PG-FIXMAX) 1) s0))
            (code (cond ((not (fx= n (i64-vec-len vals))) (PG-BULK-LENGTH))
-                       ((not (fx= (rd st (hx rows)) 0)) (PG-BULK-NOT-EMPTY)) (t (wb/bulk-check keys vals 0 n 0)))))
+                       ((or (not none) (fx> (rd st (hx scann)) 0)) (PG-BULK-NOT-EMPTY)) (t (wb/bulk-check keys vals 0 n 0)))))
       (cond ((errp st) st) ((not (fx= code 0)) (wr* st (hx r1) 0 (hx r0) code)) ((fx= n 0) (wr* st (hx r1) 1 (hx r0) 0))
-        ;; The root page is read first, so that a damaged one costs no page and no log.
         (t (let* ((lv (i64-vec-from-list (wb/bulk-levels n (BULKE) (list n)))) (h (fx- (i64-vec-len lv) 1))
-                  (root (rd st (hx root))) ((s0 !i64-vec) (fetch st root -1)) ((s1 !i64-vec) (bulk-build s0 keys vals lv 1 h 0)) (cb (rd s1 (hx r3)))
+                  ((s1 !i64-vec) (bulk-build st keys vals lv 1 h 0)) (cb (rd s1 (hx r3)))
                   ((s2 !i64-vec) (if (errp s1) s1 (bulk-root s1 keys vals lv h cb n))) ((s3 !i64-vec) (pager-commit s2)))
              (if (errp s3) s3 (wr* s3 (hx r1) 1 (hx r0) n))))))))

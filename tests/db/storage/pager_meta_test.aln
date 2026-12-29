@@ -311,7 +311,7 @@
 (def- bad-log ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* (((s !i64-vec) (puts (pg/pager-checkpoint (puts (pg/pager-open dir 64 1) 0 200 0)) 200 490 0)) (log (content (wal dir)))
          (c (pg/pager-close s)) (slot (newer dir)) (sound (page (content (db dir)) slot)) (_h (hurt dir slot)) (file (content (db dir))) (m (page file (fx- 1 slot)))
-         (ck (bytes-i64-at m 16)) (gen (bytes-u32-at m 80)) (hi (car (last-page file 2 (cons -1 0)))) (n (len log)) (crc (pg/PG-ERR-CRC))
+         (ck (bytes-i64-at m 16)) (gen (bytes-u32-at m 80)) (hi (car (last-page file 2 (cons -1 0)))) (n (len log)) (crc (pg/PG-ERR-CRC)) (wal-e (pg/PG-ERR-WAL))
          (reseal (lambda ((b str)) -> str (patch b 24 (bytes-u32 (crc32c-str (crc32c-str 0 b 0 24) b 32 (fx- n 32))))))
          (with (lambda ((name str) (l str) (e i64)) -> bool
                  (let* ((_c (file-truncate (wal dir) 0)) (_w (file-poke (wal dir) 0 l))) (shut name dir e (if (fx= e crc) (fx+ slot 1) 0)))))
@@ -320,11 +320,11 @@
               (and (fx= c 0) (fx> ck 1) (fx> hi (fx+ ck 9)) (fx= n (fx+ 32 (fx* 8 (bytes-i64-at log 16)))) (equal log (reseal log))))
          (with "last block damaged" (patch log (fx- n 8) "damage") crc)
          (with "last block has another magic number" (reseal (patch log 0 (bytes-u32 1))) crc)
-         (with "last block from another file" (reseal (patch log 4 (bytes-u32 (fxxor gen 1)))) crc)
-         (with "records out of order" (rec (append (plus-one (fx+ ck 1) (fx+ ck 1)) (plus-one hi hi))) crc)
-         (with "bad meta record" (rec (append (list 1540 (fx+ ck 1) 0 (bytes-i64-at m 24) 3 0) (plus-one (fx+ ck 2) hi))) crc)
-         (with "record for page 1" (rec (append (list 1281 (fx+ ck 1) 1 5 5) (plus-one (fx+ ck 2) hi))) crc)
-         (with "record longer than the block" (rec (append (list 262151 (fx+ ck 1) 0) (plus-one (fx+ ck 2) hi))) crc)
+         (with "last block from another file" (reseal (patch log 4 (bytes-u32 (fxxor gen 1)))) wal-e)
+         (with "records out of order" (rec (append (plus-one (fx+ ck 1) (fx+ ck 1)) (plus-one hi hi))) wal-e)
+         (with "bad meta record" (rec (append (list 1540 (fx+ ck 1) 0 (bytes-i64-at m 24) 3 0) (plus-one (fx+ ck 2) hi))) wal-e)
+         (with "record for page 1" (rec (append (list 1281 (fx+ ck 1) 1 5 5) (plus-one (fx+ ck 2) hi))) wal-e)
+         (with "record longer than the block" (rec (append (list 262151 (fx+ ck 1) 0) (plus-one (fx+ ck 2) hi))) wal-e)
          (with "log ends one record before the pages, torn end" (cat (rec (plus-one (fx+ ck 1) (fx- hi 1))) "torn") crc)
          (with "log starts one record too late" (rec (plus-one (fx+ ck 2) (fx+ ck 3))) (pg/PG-ERR-WAL))
          (let* ((_c (file-truncate (wal dir) 0)) (w (file-poke (wal dir) 0 (cat (rec bad-meta) log))))
@@ -435,17 +435,110 @@
 ;; child. 31 levels are the most that a meta page may name.
 (def- tower ((dir str) (k i64)) -> i64 (!fs !fs-ro !try)
   (let* ((c (pg/pager-close (puts (pg/pager-open dir 64 1) 0 100 0))) (m (page (content (db dir)) (newer dir))) (top (fx+ k 1)) (_f (floors dir 3 top)))
-    (fx+ c (fx+ (top-meta dir m 0 top) (top-meta dir m 1 top)))))
+    (fx+ c (fx+ (top-meta dir m 0 top k) (top-meta dir m 1 top k)))))
 ;; The inner pages i..top, and meta page slot with root top, both as the meta page m has them otherwise.
 (def- floors ((dir str) (i i64) (top i64)) -> bool (!fs !fs-ro)
   (if (fx> i top) t
     (let* ((h (bytes-concat (list (bytes-u32 826757185) (bytes-u32 1) (bytes-u64 i) (bytes-u64 1) (bytes-u64 0) (bytes-u64 (wb/layout-word 0 0)) (bytes-u64 (fx- i 1)))))
            (_ (file-poke (db dir) (fx* i 4096) (wb/page-seal (cat h (zeros 4048)))))) (floors dir (fx+ i 1) top))))
-(def- top-meta ((dir str) (m str) (slot i64) (top i64)) -> i64 (!fs !fs-ro)
-  (file-poke (db dir) (fx* slot 4096) (wb/meta-page-gen slot (fx+ 10 slot) (bytes-i64-at m 16) top (fx+ top 1) 1 100 (bytes-i64-at m 80))))
+(def- top-meta ((dir str) (m str) (slot i64) (top i64) (k i64)) -> i64 (!fs !fs-ro)
+  (file-poke (db dir) (fx* slot 4096) (wb/meta-page-gen slot (fx+ 10 slot) (bytes-i64-at m 16) top (fx+ top 1) (if (fx> k 31) 31 k) 100 (bytes-i64-at m 80))))
 (def- levels-limit ((work str)) -> bool (!io !fs !fs-ro !try)
   (let* ((a (cat work "/t31")) (b (cat work "/t32")) (wa (tower a 31)) (wb (tower b 32)) (_a (hurt a 1)) (_b (hurt b 1)))
     (and (chk "tree of 31 levels: setup" (and (fx= wa 8192) (fx= wb 8192))) (reads "tree of 31 levels" a 100 0) (shut "tree of 32 levels" b (pg/PG-ERR-CRC) 2))))
+
+;; The one case that nobody can see: the newer meta page is damaged, and page 2 has its content from before, an empty leaf.
+;; The table opens as empty. Then the newer page 2 comes back, so the count is 130 too low. The rows are there, a bulk load
+;; doesn't take the table for empty, and the first delete counts the rows again: below 0, no open would take the next meta
+;; page or the log.
+(def- low-count ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c0 (pg/pager-close (dels (puts (pg/pager-open dir 64 1) 0 1 0) 0 1))) (old (page (content (db dir)) 2)) (c (pg/pager-close (puts (pg/pager-open dir 64 1) 0 130 0))) (new (page (content (db dir)) 2))
+         (_h (hurt dir (newer dir))) (w (file-poke (db dir) 8192 old)) (a (opened dir 130 0)) (w1 (file-poke (db dir) 8192 new)) (b (opened dir 130 0))
+         ((s !i64-vec) (bulk (pg/pager-open dir 64 1) 5)) (f (i64-vec-ref s (pg/pager-ix-found))) (why (i64-vec-ref s (pg/pager-ix-val))) (c2 (pg/pager-crash-close (dels s 0 10))) (d (opened dir 130 0))
+         (c3 (pg/pager-close (dels (pg/pager-open dir 64 1) 10 20))) (e (opened dir 130 0)))
+    (and (chk "count too low: setup" (and (fx= c0 0) (fx= c 0) (fx= w 4096) (fx= w1 4096) (fx= (nth 0 a) 0) (fx= (nth 3 a) 0)))
+         (chk (cat "count too low: rows there, no bulk load: " (str (list b f why))) (and (fx= (nth 0 b) 0) (fx= (nth 2 b) 130) (fx= f 0) (fx= why (pg/PG-BULK-NOT-EMPTY))))
+         (chk (cat "count too low: opens after deletes and a crash, and a close, with the right count: " (str (list d e))) (and (fx= c2 0) (fx= c3 0) (fx= (nth 0 d) 0) (fx= (nth 2 d) 120) (fx= (nth 3 d) 120) (fx= (nth 0 e) 0) (fx= (nth 2 e) 110) (fx= (nth 3 e) 110))))))
+
+;; walk compares many things, and mostly one error breaks several rules. Here a page with a right checksum breaks one rule
+;; only: in the third leaf of 1,500 rows its first key is below the bound of its parent, its last key above it, two keys
+;; are in the wrong order, or its page type is 3; an inner page has only itself as a child. The older meta page is damaged.
+(def- single-rules ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (two-checkpoints dir 1500 0 1500 0)) (pid (root-kid dir 2)) (p (page (content (db dir)) pid)) (n (bytes-i64-at p 24)) (at0 (fx+ 64 (fx* 16 (bytes-u32-at p 36)))) (k (bytes-i64-at p at0)) (slot (fx- 1 (newer dir))) (_h (hurt dir slot))
+         (one (lambda ((name str) (o i64) (b str)) -> bool
+                (let* ((w (forge dir pid o b)) (a (shut (cat "one rule broken, " name) dir (pg/PG-ERR-CRC) (fx+ slot 1))) (r (file-poke (db dir) (fx* pid 4096) p))) (and a (fx= w 4096) (fx= r 4096))))))
+    (and (chk (cat "one rule broken: setup, page " (str pid) " from key " (str k)) (and (fx= c 0) (fx> k 100) (fx> n 20) (fx= (bytes-u32-at p 4) 2)))
+         (one "first key too low" at0 (bytes-u64 (fx- k 50))) (one "last key too high" (fx+ at0 (fx* 16 (fx- n 1))) (bytes-u64 (fx+ k 5000))) (one "two keys in the wrong order" (fx+ at0 160) (bytes-u64 (fx+ k 3))) (one "leaf with page type 3" 4 (bytes-u32 3))
+         (one "inner page above itself" 4 (bytes-concat (list (bytes-u32 1) (sub p 8 24) (bytes-u64 0) (bytes-u64 (wb/layout-word 0 0)) (bytes-u64 pid)))) (opens "one rule broken: all put back" dir 1500 0))))
+
+;; An inner page number pid with LSN lsn, the first child left and the entries es (keys and children).
+(def- inner ((pid i64) (lsn i64) (left i64) (es (list i64))) -> str
+  (let ((n (fxshr (len es) 1)))
+    (wb/page-seal (bytes-concat (list (bytes-u32 826757185) (bytes-u32 1) (bytes-u64 pid) (bytes-u64 lsn) (bytes-u64 n) (bytes-u64 (wb/layout-word n 0)) (bytes-u64 left) (zeros 16) (bytes-concat (map-u64 es)) (zeros (fx- 4032 (fx* 16 n))))))))
+;; Both meta pages of dir with another root, page count, height and row count.
+(def- metas ((dir str) (root i64) (np i64) (h i64) (rows i64)) -> i64 (!fs !fs-ro)
+  (let* ((m (page (content (db dir)) (newer dir))) (w (lambda ((slot i64)) -> str (wb/meta-page-gen slot (fx+ 10 slot) (bytes-i64-at m 16) root np h rows (bytes-i64-at m 80))))) (fx+ (file-poke (db dir) 0 (w 0)) (file-poke (db dir) 4096 (w 1)))))
+
+;; Two leaves, the first one level deeper than the second: page 5 stands between it and the root.
+(def- mixed-levels ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (two-checkpoints dir 300 0 300 0)) (np (bytes-i64-at (page (content (db dir)) 0) 32)) (w (file-poke (db dir) (fx* np 4096) (inner np 1 2 nil))) (f (forge dir 4 40 (bytes-u64 np))) (m (metas dir 4 (fx+ np 1) 2 300)) (_h (hurt dir 0)))
+    (and (chk "leaves on two levels: setup" (and (fx= c 0) (fx= np 5) (fx= w 4096) (fx= f 4096) (fx= m 8192))) (shut "leaves on two levels" dir (pg/PG-ERR-CRC) 1))))
+
+;; 100 leaves with one row each, an inner page above each, and a root: more inner pages than the first pool of a repair.
+(def- wide ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-close (pg/pager-open dir 64 1))) (l (wide-pages dir 0)) (r (file-poke (db dir) (fx* 202 4096) (inner 202 1 102 (wide-kids 99 nil)))) (m (metas dir 202 203 3 100)) (_h (hurt dir 0)))
+    (and (chk "100 inner pages: setup" (and (fx= c 0) l (fx= r 4096) (fx= m 8192))) (reads "100 inner pages" dir 100 0))))
+(def- wide-kids ((i i64) (acc (list i64))) -> (list i64) (if (fx<= i 0) acc (wide-kids (fx- i 1) (cons i (cons (fx+ 102 i) acc)))))
+(def- wide-pages ((dir str) (i i64)) -> bool (!fs !fs-ro)
+  (if (fx>= i 100) t
+    (let* ((h (bytes-concat (list (bytes-u32 826757185) (bytes-u32 2) (bytes-u64 (fx+ 2 i)) (bytes-u64 1) (bytes-u64 1) (bytes-u64 (wb/layout-word 1 0)) (bytes-u64 0) (bytes-u64 (if (fx= i 99) 0 (fx+ 3 i))) (bytes-u64 0) (bytes-u64 i) (bytes-u64 (fx* 7 i)))))
+           (_a (file-poke (db dir) (fx* (fx+ 2 i) 4096) (wb/page-seal (cat h (zeros 4016))))) (_b (file-poke (db dir) (fx* (fx+ 102 i) 4096) (inner (fx+ 102 i) 1 (fx+ 2 i) nil)))) (wide-pages dir (fx+ i 1)))))
+
+;; Inner pages outside of the tree that have the root as their first child. With LSN 0, as a crash in no-WAL mode leaves it,
+;; or with a wrong checksum it is no reason to refuse; with a sound newer one the root is an old page. The key PG-FIXMAX
+;; is in the table, too.
+(def- strays ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-close (pg/pager-put (puts (pg/pager-open dir 64 1) 0 900 0) 1152921504606846975 7))) (root (meta dir 24)) (np (meta dir 32)) (hi (fx+ (meta dir 16) 9)) (slot (fx- 1 (newer dir))) (_h (hurt dir slot)) (img (content (db dir)))
+         (put-page (lambda ((b str)) -> i64 (fx+ (file-truncate (db dir) 0) (file-poke (db dir) 0 (cat img b))))) (n (fx+ (len img) 4096)) (bad (inner np hi root nil))
+         (w0 (put-page (inner np 0 root (list 5000 3)))) (a (opened dir 900 0)) (w1 (put-page (cat (sub bad 0 2000) "damage" (sub bad 2006 4096)))) (b (opened dir 900 0)) (w2 (put-page bad)))
+    (and (chk "newer parent of the root: setup" (and (fx= c 0) (fx= w0 n) (fx= w1 n) (fx= w2 n)))
+         (chk (cat "parent of the root with LSN 0, or damaged: opens: " (str (list a b))) (and (fx= (nth 0 a) 0) (fx= (nth 3 a) 901) (fx= (nth 2 a) 900) (fx= (nth 0 b) 0) (fx= (nth 3 b) 901)))
+         (shut "newer parent of the root" dir (pg/PG-ERR-CRC) (fx+ slot 1)))))
+
+;; A log that changes more than 128 pages, so the pool of a repair has to grow twice. No page of it may reach the file
+;; when the file is refused, because of a damaged leaf that isn't in the log.
+(def- big-log ((work str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((a (cat work "/big-a")) (b (cat work "/big-b")) (c1 (with-log a 900 40000)) (c2 (with-log b 900 40000)) (first (root-kid b 0)) (n (fxshr (len (content (db a))) 12)) (_h (hurt a (fx- 1 (newer a)))))
+    (and (chk (cat "log with many pages: setup " (str (list c1 c2 n))) (and (fx= c1 0) (fx= c2 0) (fx< n 20)))
+         (reads "log with many pages" a 40000 0) (chk "log with many pages: more than 128" (fx> (len (content (db a))) (fx* 4096 140)))
+         (page-damaged "log with many pages, damaged leaf" b (fx- 1 (newer b)) first 40000))))
+
+;; Buffered puts are in the log, but not in its pages: 300 keys all over a tree of more than 64 leaves (key 0 keeps 0).
+(def- buffered ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-close (puts (pg/pager-open dir 512 1) 0 20000 0))) (c1 (pg/pager-crash-close (pg/pager-commit (spread (pg/pager-open-wb dir 512 1 400) 0)))) (n (len (content (wal dir)))) (_h (hurt dir (fx- 1 (newer dir)))) (a (opened dir 20000 0))
+         ((s !i64-vec) (pg/pager-get (pg/pager-open dir 64 1) (fx* 66 299))) (v (i64-vec-ref s (pg/pager-ix-val))) (_c (pg/pager-crash-close s)))
+    (chk (cat "buffered puts in the log: all there " (str (list a v n))) (and (fx= c 0) (fx= c1 0) (fx> n 5000) (fx= (nth 0 a) 0) (fx= (nth 2 a) 19701) (fx= (nth 3 a) 20000) (fx= v 299)))))
+(def- spread ((s !i64-vec) (i i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx>= i 300) s (spread (pg/pager-put s (fx* 66 i) i) (fx+ i 1))))
+
+;; What the open goes on with after the repair: the next checkpoint writes the other meta page, with the next sequence number,
+;; and the first change to a page after the checkpoint logs its image. which: 0 the older one is damaged, 1 the newer one, so
+;; that the pages are newer than the good one.
+(def- taken-over ((dir str) (which i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (two-checkpoints dir 900 1 900 0)) (slot (if (fx= which 1) (newer dir) (fx- 1 (newer dir)))) (seq (bytes-i64-at (page (content (db dir)) (fx- 1 slot)) 72)) (_h (hurt dir slot)) ((s !i64-vec) (pg/pager-open dir 64 1)) (n1 (newer dir)) (q1 (meta dir 72))
+         ((s1 !i64-vec) (pg/pager-commit (pg/pager-put s 0 0))) (ty (fxand (bytes-u32-at (content (wal dir)) 32) 255)) ((s2 !i64-vec) (pg/pager-checkpoint s1)) (n2 (newer dir)) (q2 (meta dir 72)) (_c (pg/pager-crash-close s2)))
+    (and (chk (cat "after a repair: meta pages and log go on " (str (list slot n1 n2 seq q1 q2 ty))) (and (fx= c 0) (fx= n1 slot) (fx= n2 (fx- 1 slot)) (fx= q1 (fx+ seq 1)) (fx= q2 (fx+ seq 2)) (fx= ty 9)))
+         (reads "after a repair" dir 900 0))))
+
+;; LSNs above 2^59 don't jump, but the new meta page still isn't behind a page of the tree.
+(def- high-lsn ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-close (puts (pg/pager-open dir 64 1) 0 100 1))) (l (bytes-u64 1152921504606840000)) (f (fx+ (forge dir 0 16 l) (fx+ (forge dir 1 16 l) (forge dir 2 16 l)))) (c1 (pg/pager-close (puts (pg/pager-open dir 64 1) 0 100 0)))
+         (_h (hurt dir (newer dir))) (a (opened dir 100 0)) (m (meta dir 16)) (p (bytes-i64-at (page (content (db dir)) 2) 16)))
+    (chk (cat "LSNs near the end: " (str (list m p))) (and (fx= c 0) (fx= f 12288) (fx= c1 0) (fx= (nth 0 a) 0) (fx= (nth 2 a) 100) (fx> p 1152921504606840000) (fx>= m p) (fx< m 1152921504606846000)))))
+
+;; Both meta pages are good. The leaf names a gap, which only a page in memory can have: an error, not a copy of other pages.
+(def- gap-in-file ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((c (pg/pager-close (puts (pg/pager-open dir 64 1) 0 100 0))) (w (forge dir 2 40 (bytes-u64 (fx+ 3 (fxshl 9000 16))))) ((s !i64-vec) (pg/pager-put (pg/pager-open dir 64 1) 5 5)) (e (i64-vec-ref s (pg/pager-ix-err))) (_c (pg/pager-crash-close s)))
+    (chk (cat "leaf with a gap in the file: error " (str e)) (and (fx= c 0) (fx= w 4096) (fx= e (pg/PG-ERR-CORRUPT))))))
 
 ;; Both meta pages are good, the table is empty and its root page damaged: a bulk load fails before it writes a page.
 (def- empty-root ((dir str)) -> bool (!io !fs !fs-ro !try)
@@ -471,7 +564,7 @@
 
 ;; A tree of height 3 with the older meta page damaged. Its second inner page, which is on neither the first nor the last
 ;; way down, gets a wrong word and a new checksum: too many keys, page type 3, or a child that no page can be (past the
-;; end of the file, -5). Refused. A child that leads back to its own page doesn't keep the open from ending.
+;; end of the file, -5, or the page itself, which must not keep the open from ending). Refused.
 (def- walk-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((c (pg/pager-close (bulk (pg/pager-open dir 512 1) 115000))) (mid (root-kid dir 1)) (was (page (content (db dir)) mid)) (slot (fx- 1 (newer dir))) (_h (hurt dir slot))
          (one (lambda ((name str) (o i64) (b str)) -> bool
@@ -479,7 +572,7 @@
     (and (chk (cat "walk: setup " (str mid)) (and (fx= c 0) (fx> mid 2) (fx= (bytes-u32-at was 4) 1)))
          (one "inner page in the middle, key count 253" 24 (bytes-u64 253)) (one "inner page in the middle, page type 3" 4 (bytes-u32 3))
          (one "inner page in the middle, child past the end" 40 (bytes-u64 (fxshr (len (content (db dir))) 12))) (one "inner page in the middle, child -5" 40 (bytes-u64 -5))
-         (let* ((w (forge dir mid 40 (bytes-u64 mid))) (a (opened dir 100 0))) (chk (cat "inner page that leads to itself: the open ends " (str a)) (and (fx= w 4096) (fx= (nth 0 a) 0) (fx= (nth 2 a) 100)))))))
+         (one "inner page in the middle that leads to itself" 40 (bytes-u64 mid)))))
 
 ;; Files with the older meta page damaged and a log that goes on from the newer one, which ends in torn bytes. A refusal must
 ;; leave these: a replay would cut them off.
@@ -489,10 +582,10 @@
          (file (content (db (d "old")))) (m (page file (newer (d "old")))) (ck (bytes-i64-at m 16)) (gen (bytes-u32-at m 80)) (first (root-kid (d "old") 0)) (fp (page file first))
          (image (lambda ((g i64) (lsn i64)) -> str (block 827806785 g (append (list (fx+ 3 (fx* 515 256)) lsn first) (words fp 0)))))
          (one (block 827806785 gen (plus-one (fx+ ck 1) (fx+ ck 1)))) (_h (hurt (d "old") (fx- 1 (newer (d "old"))))) (w (file-poke (db (d "old")) (fx+ (fx* first 4096) 2000) "damage"))
-         (try (lambda ((name str) (l str)) -> bool
-                (let* ((_c (file-truncate (wal (d "old")) 0)) (_w (file-poke (wal (d "old")) 0 l))) (shut (cat "damaged leaf, image " name) (d "old") (pg/PG-ERR-CRC) (fx- 2 (newer (d "old"))))))))
+         (try (lambda ((name str) (l str) (e i64)) -> bool
+                (let* ((_c (file-truncate (wal (d "old")) 0)) (_w (file-poke (wal (d "old")) 0 l))) (shut (cat "damaged leaf, image " name) (d "old") e (if (fx= e (pg/PG-ERR-CRC)) (fx- 2 (newer (d "old"))) 0))))))
     (and (chk (cat "log cases: setup " (str made)) (and (equal made (list 0 0 0 0 0)) (fx= w 6)))
-         (try "from before the checkpoint" (cat (image gen ck) "torn")) (try "after a gap in the log" (cat one (image gen (fx+ ck 5)))) (try "from another file" (cat one (image (fxxor gen 1) (fx+ ck 1))))
+         (try "from before the checkpoint" (cat (image gen ck) "torn") (pg/PG-ERR-CRC)) (try "after a gap in the log" (cat one (image gen (fx+ ck 5))) (pg/PG-ERR-WAL)) (try "from another file" (cat one (image (fxxor gen 1) (fx+ ck 1))) (pg/PG-ERR-WAL))
          (last-kid-damaged (d "last")) (in-second-block (d "second")) (log-behind (d "behind")) (lsn-damaged (d "lsn")))))
 
 ;; 900 rows and two checkpoints, then two commits: key k, and key 450. A crash.
@@ -563,7 +656,9 @@
                   (height-changed (cat work "/h32") 60000 3 5000 2) (height-changed (cat work "/h21") 900 2 50 1)
                   (bad-page work 0) (bad-page work 1) (bad-page work 2) (bad-page work 3) (bad-page work 4)
                   (bad-page work 5) (bad-page work 6) (no-key (cat work "/nokey")) (two-damaged work) (no-wal (cat work "/nowal"))
-                  (log-and-page work) (log-names-page (cat work "/names") 10) (log-names-page (cat work "/names0") 0) (old-image (cat work "/old-image")) (levels-limit work) (empty-root (cat work "/bulk")) (two-leaves (cat work "/twice") 0) (two-leaves (cat work "/twice1") 1)
+                  (log-and-page work) (log-names-page (cat work "/names") 10) (log-names-page (cat work "/names0") 0) (old-image (cat work "/old-image")) (levels-limit work) (empty-root (cat work "/bulk")) (two-leaves (cat work "/twice") 0) (two-leaves (cat work "/twice1") 1) (low-count (cat work "/low"))
+                  (single-rules (cat work "/rules")) (mixed-levels (cat work "/mixed")) (wide (cat work "/wide")) (strays (cat work "/strays")) (big-log work)
+                  (buffered (cat work "/buffered")) (taken-over (cat work "/taken") 0) (taken-over (cat work "/taken1") 1) (high-lsn (cat work "/high")) (gap-in-file (cat work "/gap"))
                   (walk-cases (cat work "/walk")) (log-cases work)
                   (bad-log (cat work "/badlog")) (old-record (cat work "/record"))
                   (last-lsn (cat work "/limit")) (table-rescue (cat work "/table"))))

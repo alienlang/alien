@@ -14,8 +14,7 @@
 (module db.pager_wb
   (export
     pager-batch-order batch-order-sa fixp layout-word layout-ok-p page-crc page-seal page-valid-p words-fix-p meta-page
-    meta-page-gen meta-seq meta-fields-ok-p scan-hops zero-p unformatted-p scan-pages page-kids live-pages chain-rows
-    pread-or-nil ring-pwrite ordered-frames pwrite-pages ensure-dir bulk-levels run-end run-asc-p strict-asc-p batch-check bulk-check
+    meta-page-gen meta-seq meta-fields-ok-p scan-hops zero-p unformatted-p pread-or-nil ring-pwrite ordered-frames pwrite-pages ensure-dir bulk-levels run-end run-asc-p strict-asc-p batch-check bulk-check
     page-rec-p rec-row-delta rec-min-words stage-size stage-scan stage-scan-gen dir-store dir-fsync page-image page-image-u8
     meta-rec-ok-p state-dir open-params wal-has-valid-block-after-p)
 
@@ -270,66 +269,6 @@
          (or (zero-p s 8192 12288)
              (let ((p2 (sub s 8192 12288)))
                (and (page-valid-p p2 2) (fx= (bytes-u32-at p2 4) 2) (zero-p p2 16 32))))))
-
-  ;; Highest LSN, at least mx, of the pages i .. k-1 of chunk s (page pid0 + j at byte 4096 j) that pass their CRC32C.
-  (def- scan-chunk ((s str) (pid0 i64) (i i64) (k i64) (mx i64)) -> i64
-    (if (fx>= i k) mx
-      (let* ((o (fx* i 4096))
-             (ok (and (fx= (bytes-u32-at s o) (PG-MAGIC)) (= (bytes-i64-at s (fx+ o 8)) (fx+ pid0 i))
-                      (fx= (bytes-u32-at s (fx+ o 56)) (crc32c-str (crc32c-str 0 s o 56) s (fx+ o 64) 4032))))
-             (l0 (if ok (bytes-i64-at s (fx+ o 16)) -1)) (l (if (fixp l0) l0 -1)))
-        (scan-chunk s pid0 (fx+ i 1) k (if (fx> l mx) l mx)))))
-
-  ;; Scan data pages pid .. fp-1 of pager.db 64 pages per read for the highest page LSN, at least mx, or -2 when a read
-  ;; fails or comes up short (fp is the page count of the file, so all of those pages are there).
-  (def scan-pages ((fd i64) (pid i64) (fp i64) (mx i64)) -> i64 (!fs-ro !try)
-    (if (fx>= pid fp) mx
-      (let* ((k (if (fx< (fx- fp pid) 64) (fx- fp pid) 64))
-             (r0 (pread-or-nil fd (fx* k 4096) (fx* pid 4096)))
-             (s (if (null r0) "" r0)))
-        (if (not (fx= (len s) (fx* k 4096))) -2 (scan-pages fd (fx+ pid k) fp (scan-chunk s pid 0 k mx))))))
-
-  ;; Children of an inner page whose header stands at byte o of s and whose entries i .. n-1 start at byte e, in front
-  ;; of acc. A word that can't be a page number gives 0, which no page has.
-  (def page-kids ((s str) (o i64) (e i64) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (let* ((c0 (bytes-i64-at s (if (fx< i 0) (fx+ o 40) (fx+ e (fx+ 8 (fx* i 16)))))) (c (if (fixp c0) c0 0)))
-      (if (fx>= (fx+ i 1) n) (cons c acc) (page-kids s o e (fx+ i 1) n (cons c acc)))))
-
-  ;; Whether every page that the pages todo lead to can be read: 1, or 0 when one is damaged or lies past the page count
-  ;; fp, or -1 when a read fails or comes up short. Pages in seen count as good; their children have to be in todo.
-  (def live-pages ((fd i64) (fp i64) (todo (list i64)) (seen (map i64 bool))) -> i64 (!fs-ro !try)
-    (cond
-      ((null todo) 1)
-      ((has seen (car todo)) (live-pages fd fp (cdr todo) seen))
-      ((or (fx< (car todo) 2) (fx>= (car todo) fp)) 0)
-      (t (let* ((pid (car todo)) (r (pread-or-nil fd 4096 (fx* pid 4096))) (s (if (null r) "" r)))
-           (cond
-             ((fx< (len s) 4096) -1)
-             ((not (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32)))) 0)
-             ((fx= (bytes-u32-at s 4) 2) (live-pages fd fp (cdr todo) seen))
-             ((not (fx= (bytes-u32-at s 4) 1)) 0)
-             (t (live-pages fd fp (page-kids s 0 (fx+ 64 (fx* 16 (bytes-u32-at s 36))) -1 (bytes-i64-at s 24) (cdr todo))
-                            (put seen pid t))))))))
-
-  ;; Rows reachable on disk from page pid: descend leftmost children to the first leaf, then sum the key counts along
-  ;; the right-sibling chain, so unreachable pages (left by a bulk load cut short) are never counted. np is the page
-  ;; count of the just-flushed file: -1 when a page on the way lies past it or is malformed, or after np steps (a
-  ;; crafted cycle); -2 when a read fails or comes up short.
-  (def chain-rows ((fd i64) (pid i64) (np i64) (steps i64) (rows i64)) -> i64 (!fs-ro !try)
-    (if (or (fx>= steps np) (fx< pid 2) (fx>= pid np))
-      -1
-      (let* ((r (pread-or-nil fd 4096 (fx* pid 4096)))
-             (s (if (null r) "" r)))
-        (if (not (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))
-          (if (fx< (len s) 4096) -2 -1)
-          (let ((ty (bytes-u32-at s 4))
-                (next (if (fx= (bytes-u32-at s 4) 1) (bytes-i64-at s 40) (bytes-i64-at s 48))))
-            (cond
-              ((not (fixp next)) -1)
-              ((fx= ty 1) (chain-rows fd next np (fx+ steps 1) rows))
-              ((not (fx= ty 2)) -1)
-              ((fx= next 0) (fx+ rows (bytes-i64-at s 24)))
-              (t (chain-rows fd next np (fx+ steps 1) (fx+ rows (bytes-i64-at s 24))))))))))
 
   ;; Positional read of n bytes at off, or nil when the OS read fails: fd-pread raises on an I/O error such as EIO,
   ;; so the read is caught here and the caller records PG-ERR-IO instead of unwinding with its fds and flock held.

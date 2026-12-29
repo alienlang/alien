@@ -58,20 +58,14 @@
   (root "db.pager_wb/layout-ok-p"
     (call "lib/db/pager.aln" page-load-live
       (if (not (wb/layout-ok-p n w4)) (set-err st (PG-ERR-CORRUPT)) _))
-    (call "lib/db/pager.aln" root-height
-      ((not (and (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32)))) 0))
+    (call "lib/db/pager.aln" parent-of
+      ((and _ _ (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32)) _) 1))
     (call "lib/db/pager_mmap.aln" hdr-ok-p
       (and (fx= (fxand w0 4294967295) (PG-MAGIC)) (or (fx= (fxshr w0 32) 1) (fx= (fxshr w0 32) 2)) (wb/layout-ok-p n w4)))
     (call "lib/db/pager_mmap.aln" chunk-ok-p
       (and (fx= (bytes-u32-at s o) (PG-MAGIC)) (= (bytes-i64-at s (fx+ o 8)) (fx+ pid0 i)) _ (wb/layout-ok-p n w4) (wb/words-fix-p s o 7) _ (chunk-ok-p s pid0 (fx+ i 1) k)))
     (call "lib/db/pager_vacuum.aln" page-at
-      (and (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))
-    (call "lib/db/pager.aln" image-recs
-      (if (and img _ (wb/layout-ok-p n (bytes-i64-at b (fx+ p 32)))) _ _))
-    (call "lib/db/pager_wb.aln" live-pages
-      ((not (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32)))) 0))
-    (call "lib/db/pager_wb.aln" chain-rows
-      (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))))
+      (and (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))))
 
 ("db.pitr"
   (root "db.pitr/record-past-target-p"
