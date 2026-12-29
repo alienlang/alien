@@ -57,14 +57,14 @@
   ;; Resolve an index without reading any layout cache, or nil outside the grid.
   (def grid-item ((g Grid) (i i64)) -> (? ItemRect)
     (if (or (< i 0) (>= i (Grid-count g))) nil
-      (let* ((row (fx/ i (Grid-columns g))) (col (fxmod i (Grid-columns g))))
+      (let* ((c (Grid-columns g)) (row (fx/ i c)) (col (fx- i (fx* row c))))
         (make-ItemRect row col (fx* col (fx+ (Grid-width g) (Grid-x-gap g)))
                        (fx* row (fx+ (Grid-cell-height g) (Grid-y-gap g))) (Grid-width g) (Grid-cell-height g)))))
 
   ;; Window whole rows intersecting the vertically overscanned viewport, excluding gaps.
   (def grid-window ((g Grid) (y i64) (height i64) (overscan i64)) -> Range
     (if (<= height 0) (make-Range 0 0)
-      (let* ((pad (extent overscan)) (lo (fx- (scroll y) pad)) (hi (fx+ (fx+ (scroll y) (extent height)) pad))
+      (let* ((pad (extent overscan)) (sy (scroll y)) (lo (fx- sy pad)) (hi (fx+ (fx+ sy (extent height)) pad))
              (step (fx+ (Grid-cell-height g) (Grid-y-gap g))) (c (Grid-columns g)) (n (Grid-count g))
              (first (if (< lo 0) 0 (fx/ (fx+ lo (Grid-y-gap g)) step)))
              (end (if (<= hi 0) 0 (fx+ 1 (fx/ (fx- hi 1) step))))
@@ -168,7 +168,7 @@
   ;; For exact visibility without scanning that envelope, use masonry-column-window on each column.
   (def masonry-window ((m Masonry) (y i64) (height i64) (overscan i64)) -> Range
     (if (<= height 0) (make-Range 0 0)
-      (let* ((pad (extent overscan)) (lo (fx- (scroll y) pad)) (hi (fx+ (fx+ (scroll y) (extent height)) pad))
+      (let* ((pad (extent overscan)) (sy (scroll y)) (lo (fx- sy pad)) (hi (fx+ (fx+ sy (extent height)) pad))
              (n (Masonry-count m)) (end (masonry-search m 0 n 2 (fx- hi 1) nil)))
         (make-Range (masonry-search m 0 end 4 lo nil) end))))
 
@@ -176,7 +176,7 @@
   (def masonry-column-window ((m Masonry) (column i64) (y i64) (height i64) (overscan i64)) -> Range
     (if (or (<= height 0) (< column 0) (>= column (Masonry-columns m))) (make-Range 0 0)
       (let* ((starts (Masonry-starts m)) (start (at starts column)) (stop (at starts (fx+ column 1)))
-             (pad (extent overscan)) (lo (fx- (scroll y) pad)) (hi (fx+ (fx+ (scroll y) (extent height)) pad))
+             (pad (extent overscan)) (sy (scroll y)) (lo (fx- sy pad)) (hi (fx+ (fx+ sy (extent height)) pad))
              (end (masonry-search m start stop 2 (fx- hi 1) t)))
         (make-Range (fx- (masonry-search m start end 3 lo t) start) (fx- end start)))))
 
@@ -413,7 +413,7 @@
         ((eq event 'drag)
          (if (fx>= phase 3) state
            (let* ((d (extent drag)) (p (fx/ (fx* 2048 d) (fx+ 2048 d))))
-             (gesture (cond ((fx= p 0) 0) ((fx>= p 1024) 2) ((and (fx= phase 2) (fx>= p 896)) 2) (t 1)) p))))
+             (gesture (cond ((fx= p 0) 0) ((fx>= p (if (fx= phase 2) 896 1024)) 2) (t 1)) p))))
         ((and (eq event 'release) (fx= phase 2)) (gesture 3 1024))
         ((and (or (eq event 'release) (eq event 'cancel)) (or (fx= phase 1) (fx= phase 2))) (gesture 4 0))
         ((and (eq event 'finish) (fx= phase 3)) (gesture 4 0))
@@ -428,37 +428,40 @@
             ((fx= detent 2) expanded) (t h))))
 
   ;; Absolute distance between bounded coordinates, for scalar detent comparisons.
-  (def- distance ((a i64) (b i64)) -> i64 (fx- (_cu/imax a b) (_cu/imin a b)))
+  (def- distance ((a i64) (b i64)) -> i64 (if (fx< a b) (fx- b a) (fx- a b)))
 
   ;; Travel of a clamped Q4/s velocity over the 180 ms release projection, truncated toward zero like the C11
   ;; companion (`fx/` floors), so an upward and a downward fling of the same speed project the same distance.
   (def- fling ((v i64)) -> i64
     (let ((p (fx* v 180))) (if (fx< p 0) (fx- 0 (fx/ (fx- 0 p) 1000)) (fx/ p 1000))))
 
-  ;; Keep the current detent on ties (including detents merged by a large keyboard inset).
-  (def- sheet-nearest ((y i64) (h i64) (kb i64) (peek i64) (top i64) (dismiss bool)
+  ;; Compare already normalized anchors and keep the current detent on ties, including merged anchors.
+  (def- sheet-nearest ((y i64) (collapsed i64) (half i64) (expanded i64) (h i64) (dismiss bool)
                        (i i64) (best i64) (dist i64)) -> i64
     (if (fx>= i (if dismiss 4 3)) best
-      (let ((d (distance y (sheet-anchor i h kb peek top))))
-        (if (fx< d dist) (sheet-nearest y h kb peek top dismiss (fx+ i 1) i d)
-          (sheet-nearest y h kb peek top dismiss (fx+ i 1) best dist)))))
+      (let ((d (distance y (case i (0 collapsed) (1 half) (2 expanded) (t h)))))
+        (if (fx< d dist) (sheet-nearest y collapsed half expanded h dismiss (fx+ i 1) i d)
+          (sheet-nearest y collapsed half expanded h dismiss (fx+ i 1) best dist)))))
 
   ;; Drag/release y is an absolute top coordinate; velocity is Q4 points per second, downward positive.
   ;; Release projects 180 ms. Cancel/insets snaps to the current detent; open resets a dismissed sheet.
   (def sheet-step ((state Gesture) (event sym) (y i64) (velocity i64) (viewport i64)
                    (keyboard i64) (peek i64) (top i64) (dismiss bool)) -> Gesture
     (let* ((kind (state-kind state)) (h (extent viewport)) (kb (_cu/imin h (extent keyboard)))
-           (open (if (fx> kind 2) 0 kind)) (anchor (sheet-anchor open h kb peek top))
-           (low (sheet-anchor 2 h kb peek top)) (high (if (and dismiss (fx= kb 0)) h (fx- h kb))))
+           (usable (fx- h kb)) (low (_cu/imin usable (extent top)))
+           (collapsed (_cu/imax low (fx- usable (extent peek))))
+           (half (clamp (fx/ usable 2) low collapsed))
+           (anchor (case kind (1 half) (2 low) (t collapsed)))
+           (high (if (and dismiss (fx= kb 0)) h usable)))
       (cond
-        ((eq event 'open) (gesture 0 (sheet-anchor 0 h kb peek top)))
+        ((eq event 'open) (gesture 0 collapsed))
         ((fx>= kind 3) (gesture 3 h))
         ((eq event 'drag) (gesture kind (clamp y low high)))
         ((eq event 'release)
          (let* ((v (clamp velocity -2147483647 2147483647))
                 (projected (clamp (fx+ (clamp y low high) (fling v)) low high))
-                (next (sheet-nearest projected h kb peek top (and dismiss (fx= kb 0)) 0 kind (distance projected anchor))))
-           (gesture next (sheet-anchor next h kb peek top))))
+                (next (sheet-nearest projected collapsed half low h (and dismiss (fx= kb 0)) 0 kind (distance projected anchor))))
+           (gesture next (case next (0 collapsed) (1 half) (2 low) (t h)))))
         ((or (eq event 'cancel) (eq event 'insets)) (gesture kind anchor))
         (t state))))
 
@@ -466,16 +469,17 @@
   ;; Release commits at half a row (never before full action reveal); cancel bounces to zero.
   ;; Send settled after the bounce, or reset to recycle a committed row.
   (def swipe-step ((state Gesture) (event sym) (travel i64) (row-width i64) (action-width i64)) -> Gesture
-    (let* ((phase (state-kind state)) (w (_cu/imax 1 (extent row-width))) (a (clamp action-width 1 w))
-           (d (clamp travel 0 w)))
+    (let ((phase (state-kind state)))
       (cond
         ((eq event 'reset) 0)
         ((fx= phase 3) state)
-        ((eq event 'drag) (gesture 1 d))
-        ((and (eq event 'release) (fx= phase 1))
-         (cond ((fx>= d (_cu/imax a (fx/ (fx+ w 1) 2))) (gesture 3 w))
-               ((fx>= d (fx/ (fx+ a 1) 2)) (gesture 2 a))
-               (t (gesture 4 0))))
+        ((or (eq event 'drag) (and (eq event 'release) (fx= phase 1)))
+         (let* ((w (_cu/imax 1 (extent row-width))) (d (clamp travel 0 w)))
+           (if (eq event 'drag) (gesture 1 d)
+             (let ((a (clamp action-width 1 w)))
+               (cond ((fx>= d (_cu/imax a (fx/ (fx+ w 1) 2))) (gesture 3 w))
+                     ((fx>= d (fx/ (fx+ a 1) 2)) (gesture 2 a))
+                     (t (gesture 4 0)))))))
         ((and (eq event 'cancel) (or (fx= phase 1) (fx= phase 2))) (gesture 4 0))
         ((and (eq event 'settled) (fx= phase 4)) 0)
         (t state))))
