@@ -71,10 +71,6 @@
   (def MAX-TIMERS () -> i64 16)
   (def MAX-LAPS () -> i64 64)
   (def MAX-EVENTS () -> i64 128)
-  ;; Reserve the largest i64 as the exhausted next-id rather than overflowing or recycling.
-  (def- id-available? ((st ClockCalEngine)) -> bool
-    (let ((id (clockcalengine-next-id st)))
-      (and (fx> id 0) (fx< id 1152921504606846975))))
   (def MIN-YEAR () -> i64 -9999)
   (def MAX-YEAR () -> i64 9999)
   (def MIN-DAY-NUM () -> i64 -4371587)
@@ -151,6 +147,14 @@
   (def- str-fnv1a-56 ((s str)) -> i64 (str-fnv56-loop s 0 (len s) 2166136261 2463534242))
   (def- b01 ((b bool)) -> str (if b "1" "0"))
   (def- lp ((s str)) -> str (cat (str (len s)) ":" s))
+
+  ;; Largest value representable by the hosted i64 type on native and Wasm.
+  (def- max-i64 () -> i64 1152921504606846975)
+  ;; Diagnostic counters saturate without preventing the state transition that increments them.
+  (def- count-inc ((n i64)) -> i64 (if (fx= n (max-i64)) n (fx+ n 1)))
+  ;; Reserve the largest i64 as the exhausted next-id rather than overflowing or recycling.
+  (def- id-available? ((st ClockCalEngine)) -> bool
+    (let ((id (clockcalengine-next-id st))) (and (fx> id 0) (fx< id (max-i64)))))
 
   ;; Overflow-safe Euclidean arithmetic (`/` and `mod` already floor), clamping, printable-ASCII
   ;; sanitization, and string formatting.
@@ -305,7 +309,7 @@
                                  prev-slot trig-slot))
                     (next-utc (if (and live? (fx> prev-utc trig-utc)) prev-utc trig-utc)))
                 (make-Alarm (alarm-id al) (alarm-hour al) (alarm-minute al) (alarm-repeat-mask al)
-                            t t nil 0 t next-slot next-utc (+ (alarm-fire-count al) 1) (alarm-label al)))))))))
+                            t t nil 0 t next-slot next-utc (count-inc (alarm-fire-count al)) (alarm-label al)))))))))
   (def- tick-one-alarm ((al Alarm) (prev-local i64) (cur-local i64) (cur-tz i64) (mono-ms i64)
                         (end-day i64) (min-day i64)) -> Alarm
     (cond
@@ -315,7 +319,7 @@
          (alarm-with-fire-count
            (alarm-with-snooze-until-mono
              (alarm-with-snoozed (alarm-with-ringing al t) nil) 0)
-           (+ (alarm-fire-count al) 1))
+           (count-inc (alarm-fire-count al)))
          al))
       (t (scan-alarm-days al end-day min-day prev-local cur-local cur-tz))))
   ;; Tick alarms i..n-1 into acc. A null acc only probes: it returns nil when no alarm would change.
@@ -350,7 +354,7 @@
       (cond
         ((or (not (countdowntimer-running tm)) (fx<= delta-ms 0) (fx<= rem 0)) tm)
         ((fx>= delta-ms rem)
-         (timer-with tm 0 nil t (+ (countdowntimer-fire-count tm) 1)))
+         (timer-with tm 0 nil t (count-inc (countdowntimer-fire-count tm))))
         (t (timer-with tm (- rem delta-ms) t (countdowntimer-completed tm) (countdowntimer-fire-count tm))))))
   ;; True when no timer is running, so a tick can keep the timer vector.
   (def- timers-idle? ((ts (vec CountdownTimer)) (i i64)) -> bool
@@ -371,11 +375,12 @@
            (prev-tz (clockcalengine-prev-tz-offset-min st))
            (safe-m (if (fx> mono-ms (MAX-TS-MS)) (MAX-TS-MS) mono-ms)))
       (if (or (fx< mono-ms 0) (and init? (fx< safe-m prev-m)))
-        (clockcalengine-with-rejected-regressions st (+ (clockcalengine-rejected-regressions st) 1))
+        (clockcalengine-with-rejected-regressions st (count-inc (clockcalengine-rejected-regressions st)))
         (let* ((valid-ep? (and (fx>= epoch-ms (MIN-EPOCH-MS)) (fx<= epoch-ms (MAX-TS-MS))))
                (delta-m (if init? (- safe-m prev-m) 0))
                (next-e (if valid-ep? epoch-ms prev-e))
-               (next-rej (+ (clockcalengine-rejected-regressions st) (if valid-ep? 0 1)))
+               (rej (clockcalengine-rejected-regressions st))
+               (next-rej (if valid-ep? rej (count-inc rej)))
                (prev-loc (if init? (+ prev-e (* prev-tz 60000)) (+ next-e (* cur-tz 60000))))
                (cur-loc (+ next-e (* cur-tz 60000)))
                (as (clockcalengine-alarms st)) (ts (clockcalengine-timers st)))
