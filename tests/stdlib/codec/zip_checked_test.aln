@@ -319,19 +319,30 @@
       (fx= (z/zip-encode-single-file-archive-check (u8s "a.txt") 0 5 (u8s "hi") 0 2 -1 50 0) -14)
       (u8-eq? e1 s64) (u8-eq? e2 s64) (u8-eq? e3 s64))))
 
-;; Tail-recursive zero-alloc hot validation loop reusing one 10-slot `meta`.
+;; Fresh metadata for `spin-validate`: the 10 slots of the validator, unset, then the running sum in slot 10.
+(def- reuse-meta-new () -> !i64-vec (i64-vec-set (i64-vec-make 11 -1) 10 0))
+
+;; True when slots `i` to 9 of `m` are all -1, as a failed validation must leave them.
+(def- slots-cleared? ((m &i64-vec) (i i64)) -> bool
+  (if (fx> i 9) t (and (fx= (i64-vec-ref m i) -1) (slots-cleared? m (fx+ i 1)))))
+
+;; Tail-recursive zero-alloc hot validation loop reusing one `meta`. Each round adds the bytes it validated to slot 10
+;; of `meta`, so the caller gets both the sum and the metadata that the last round left.
 (def- spin-validate ((i i64) (n i64) (buf u8-vec) (meta !i64-vec)) -> !i64-vec
   (if (fx>= i n)
     meta
-    (spin-validate (fx+ i 1) n buf
-                   (z/zip-validate-archive-into buf 0 (u8-vec-len buf) 0 64 1048576 1000 meta))))
+    (let* (((m1 !i64-vec) (z/zip-validate-archive-into buf 0 (u8-vec-len buf) 0 64 1048576 1000 meta))
+           (sum (fx+ (i64-vec-ref m1 10) (z/zip-meta-rc m1))))
+      (spin-validate (fx+ i 1) n buf (i64-vec-set m1 10 sum)))))
 
-;; Test round-trip encoding, 10-slot archive & entry meta inspection, and meta reuse.
+;; Test round-trip encoding, archive & entry meta inspection and failure reset in the 10 slots of `zip-meta-new`, the
+;; exact size that callers pass, and reuse of the 11-slot `reuse-meta-new`.
 (def- test-roundtrip-and-reuse () -> bool
   (let* ((arc (mk-zip "data/nums.txt" "123456789"))
          (alen (u8-vec-len arc))
          (dir-arc (mk-zip "assets/" ""))
          ((m0 !i64-vec) (z/zip-validate-archive-into arc 0 alen 0 64 1048576 1000 (z/zip-meta-new)))
+         (slots (i64-vec-len m0))
          (a-rc (z/zip-meta-rc m0)) (a-ent (i64-vec-ref m0 1)) (a-cdo (i64-vec-ref m0 2))
          (a-cds (i64-vec-ref m0 3)) (a-eocd (i64-vec-ref m0 4)) (a-tc (i64-vec-ref m0 5))
          (a-tu (i64-vec-ref m0 6)) (a-fl (i64-vec-ref m0 7)) (a-le (i64-vec-ref m0 8))
@@ -342,39 +353,54 @@
          (e-do (i64-vec-ref em 3)) (e-cs (i64-vec-ref em 4)) (e-us (i64-vec-ref em 5))
          (e-crc (i64-vec-ref em 6)) (e-meth (i64-vec-ref em 7)) (e-no (i64-vec-ref em 8))
          (e-nl (i64-vec-ref em 9))
-         ((m1 !i64-vec) (spin-validate 0 1000 arc em))
+         ;; Each validator fails on metadata that a valid entry or archive filled just before
+         ((em-err !i64-vec) (z/zip-validate-entry-header-into arc 0 alen a-cdo (fx+ a-cdo a-cds) (fx+ a-cdo 1)
+                                                              0 1000 em))
+         (e-err (z/zip-meta-rc em-err))
+         (e-cleared (slots-cleared? em-err 1))
+         ((m2 !i64-vec) (z/zip-validate-archive-into arc 0 alen 0 64 1048576 1000 em-err))
+         (a-rc2 (z/zip-meta-rc m2))
+         ((m2-err !i64-vec) (z/zip-validate-archive-into (u8-vec-make 10 0) 0 10 0 64 1048576 1000 m2))
+         (a-err (z/zip-meta-rc m2-err))
+         (a-cleared (slots-cleared? m2-err 1))
+         ((m1 !i64-vec) (spin-validate 0 1000 arc (reuse-meta-new)))
          (rc-spin (z/zip-meta-rc m1))
+         (sum-spin (i64-vec-ref m1 10))
          ((m-err !i64-vec) (z/zip-validate-archive-into (u8-vec-make 10 0) 0 10 0 64 1048576 1000 m1))
          (rc-err (z/zip-meta-rc m-err))
-         (s1-err (i64-vec-ref m-err 1)))
+         (cleared (slots-cleared? m-err 1)))
     (and
       (z/zip-valid? arc 0 alen 0 64 1048576 1000)
       (z/zip-valid? dir-arc 0 (u8-vec-len dir-arc) 0 64 1048576 1000)
+      (fx= slots 10)
       ;; Verify all 10 archive meta slots: name=13, data=9 -> LFH=52, CD=59, EOCD=22, total=133
       (fx= a-rc 133) (fx= a-ent 1) (fx= a-cdo 52) (fx= a-cds 59) (fx= a-eocd 111)
       (fx= a-tc 9) (fx= a-tu 9) (fx= a-fl 0) (fx= a-le 52) (fx= a-fs 0)
       ;; Verify all 10 entry meta slots
       (fx= e-nxt 111) (fx= e-lo 0) (fx= e-le 52) (fx= e-do 43) (fx= e-cs 9) (fx= e-us 9)
       (fx= e-crc 3421780262) (fx= e-meth 0) (fx= e-no 98) (fx= e-nl 13)
-      ;; Verify 1,000-iteration zero-alloc reuse and clean failure reset
-      (fx= rc-spin 133) (fx= rc-err -2) (fx= s1-err -1))))
+      ;; Verify that a failed entry and a failed archive each reset the same 10 slots
+      (fx= e-err -5) e-cleared (fx= a-rc2 133) (fx= a-err -2) a-cleared
+      ;; Verify 1,000-iteration zero-alloc reuse, then clean failure reset of the metadata that those rounds left
+      (fx= rc-spin 133) (fx= sum-spin 133000) (fx= rc-err -2) cleared)))
 
 ;; 0-iteration baseline for `--gc-stats` exact 0 B GC delta verification.
 (def gc-probe-0 () -> i64
   (let* ((arc (mk-two-entry-zip))
-         ((m !i64-vec) (spin-validate 0 0 arc (z/zip-meta-new))))
+         ((m !i64-vec) (spin-validate 0 0 arc (reuse-meta-new))))
     (z/zip-meta-rc m)))
 
-;; 10,000-iteration hot validation probe for `--gc-stats` (must have 0 B delta vs `gc-probe-0`).
+;; 10,000-iteration hot validation probe for `--gc-stats` (must have 0 B delta vs `gc-probe-0`). Returns the bytes
+;; validated in all rounds.
 (def gc-probe-10k () -> i64
   (let* ((arc (mk-two-entry-zip))
-         ((m !i64-vec) (spin-validate 0 10000 arc (z/zip-meta-new))))
-    (z/zip-meta-rc m)))
+         ((m !i64-vec) (spin-validate 0 10000 arc (reuse-meta-new))))
+    (i64-vec-ref m 10)))
 
 ;; 500,000-iteration throughput benchmark probe for pinned-core measurement.
 (def bench-500k () -> i64
   (let* ((arc (mk-two-entry-zip))
-         ((m !i64-vec) (spin-validate 0 500000 arc (z/zip-meta-new))))
+         ((m !i64-vec) (spin-validate 0 500000 arc (reuse-meta-new))))
     (z/zip-meta-rc m)))
 
 ;; Build a valid single-file archive with an extra field in LFH (`in-lfh=t`) or CD (`in-lfh=nil`).

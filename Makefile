@@ -4432,7 +4432,7 @@ verify-mqtt-checked: build/alien-compiler build/alien build/alien-lean build/ali
 		"$$probe/check" --call main | grep -q MQTT_CHECKED_OK; \
 		for n in 10000 99999; do \
 			stats=$$("$$probe/check" --call gc-probe --args "($$n)" --gc-stats 2>&1); \
-			echo "$$stats" | grep -qx 0; \
+			echo "$$stats" | grep -qx "$$n"; \
 			bytes=$${stats#*ALLOC_BYTES=}; bytes=$${bytes%% *}; \
 			case "$$bytes" in ''|*[!0-9]*) exit 1;; esac; \
 			if [ "$$n" = 10000 ]; then initial=$$bytes; else test "$$initial" = "$$bytes"; fi; \

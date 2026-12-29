@@ -261,14 +261,17 @@
          (golden (r/resp-encode-resp3-verbatim k v) "") (golden (r/resp-encode-resp3-verbatim (wire "tx\n") k) "")
          (golden (r/resp-encode-resp3-verbatim (wire "txtt") v) "") (golden (r/resp-encode-resp3-verbatim (wire "txt") (wire "")) "=4\r\ntxt:\r\n"))))
 
-;; Steady-state probe includes branching, strict UTF-8, full-width integer and rollback.
-(def- spin ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
-  (if (<= n 0) (r/resp-meta-frames m)
-    (spin b (- n 1) (r/resp-validate-into b 0 (u8-vec-len b) 17 4096 8 32 8 m))))
+;; Steady-state probe includes branching, strict UTF-8, full-width integer and rollback. Returns acc plus the frames
+;; accepted in each round.
+(def- spin ((b &u8-vec) (n i64) (m !i64-vec) (acc i64)) -> i64
+  (if (<= n 0) acc
+    (let* (((x !i64-vec) (r/resp-validate-into b 0 (u8-vec-len b) 17 4096 8 32 8 m))
+           (frames (r/resp-meta-frames x)))
+      (spin b (- n 1) x (+ acc frames)))))
 
 ;; Compare --gc-stats at two equal-width iteration counts.
 (def gc-probe ((n i64)) -> i64
-  (spin (wire "*2\r\n*1\r\n+hi\r\n:9223372036854775807\r\n|0\r\n$1\r\nx\r\n*2\r\n_\r\n#X\r\n") n (r/resp-meta-new)))
+  (spin (wire "*2\r\n*1\r\n+hi\r\n:9223372036854775807\r\n|0\r\n$1\r\nx\r\n*2\r\n_\r\n#X\r\n") n (r/resp-meta-new) 0))
 
 ;; Mutants must produce an explicit failed assertion, not a process or compiler failure.
 (def main () -> str
@@ -277,5 +280,5 @@
         ((not (legacy)) "RESP_ASSERT legacy") ((not (modern)) "RESP_ASSERT modern")
         ((not (policies)) "RESP_ASSERT policies") ((not (unicode)) "RESP_ASSERT unicode")
         ((not (limits)) "RESP_ASSERT limits") ((not (transactions)) "RESP_ASSERT transactions")
-        ((not (encoders)) "RESP_ASSERT encoders") ((not (= (gc-probe 100) 2)) "RESP_ASSERT reuse")
+        ((not (encoders)) "RESP_ASSERT encoders") ((not (= (gc-probe 100) 200)) "RESP_ASSERT reuse")
         (t "RESP_CHECKED_OK ALL_TESTS_PASSED")))

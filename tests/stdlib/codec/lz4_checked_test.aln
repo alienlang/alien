@@ -482,32 +482,29 @@
     (check-enc-boundary 70000)
     (check-enc-boundary 16777216)))
 
-;; Spin zero-alloc encode + validate for `n` iterations reusing `buf` and `meta`.
-(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+;; Spin zero-alloc encode + validate for `n` iterations reusing `buf` and `meta`. Returns acc plus the bytes validated
+;; in each round, or the unset status (-1) of `meta` when `n` is 0.
+(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
   (if (fx>= i n)
-    meta
+    (if (fx= n 0) (lc/lz4-meta-rc meta) acc)
     (let* ((sz (lc/lz4-encode-uncomp-size (u8-vec-len src)))
            ((b1 !u8-vec) (lc/lz4-encode-uncomp-into src 0 (u8-vec-len src) buf 0))
-           ((m1 !i64-vec) (lc/lz4-validate-frame-into b1 0 sz 0 65536 8 meta)))
-      (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+           ((m1 !i64-vec) (lc/lz4-validate-frame-into b1 0 sz 0 65536 8 meta))
+           (rc (lc/lz4-meta-rc m1)))
+      (spin-zero-alloc (fx+ i 1) n src b1 m1 (fx+ acc rc)))))
+
+;; Run `n` reuse rounds on a 256-byte payload with freshly made buffers.
+(def- run-reuse-probe ((n i64)) -> i64
+  (let* ((src (mk-pattern 256))
+         ((buf !u8-vec) (u8-vec-make (lc/lz4-encode-uncomp-size 256) 170))
+         ((meta !i64-vec) (lc/lz4-meta-new)))
+    (spin-zero-alloc 0 n src buf meta 0)))
 
 ;; 0-iteration baseline for `--gc-stats` exact 0 B steady-state GC delta verification.
-(def gc-probe-0 () -> i64
-  (let* ((src (mk-pattern 256))
-         (sz (lc/lz4-encode-uncomp-size 256))
-         ((buf !u8-vec) (u8-vec-make sz 170))
-         ((meta !i64-vec) (lc/lz4-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 0 src buf meta)))
-    (lc/lz4-meta-rc m1)))
+(def gc-probe-0 () -> i64 (run-reuse-probe 0))
 
 ;; 10,000-iteration hot encode + validate reuse probe (must have exact 0 B GC delta vs `gc-probe-0`).
-(def gc-probe-10k () -> i64
-  (let* ((src (mk-pattern 256))
-         (sz (lc/lz4-encode-uncomp-size 256))
-         ((buf !u8-vec) (u8-vec-make sz 170))
-         ((meta !i64-vec) (lc/lz4-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 10000 src buf meta)))
-    (lc/lz4-meta-rc m1)))
+(def gc-probe-10k () -> i64 (run-reuse-probe 10000))
 
 ;; Main test suite entry point.
 (def main () -> str
@@ -517,5 +514,6 @@
     ((not (test-comp-block-bombs-and-cksum)) (error "lz4_checked_test: comp-block / bombs / cksum failed"))
     ((not (test-encoder-and-bidirectional-interop)) (error "lz4_checked_test: encoder / bidirectional interop failed"))
     ((not (test-encoder-and-cap-boundaries)) (error "lz4_checked_test: encoder / cap boundaries failed"))
-    ((not (fx= (gc-probe-10k) (lc/lz4-encode-uncomp-size 256))) (error "lz4_checked_test: zero-alloc spin failed"))
+    ((not (fx= (gc-probe-10k) (fx* 10000 (lc/lz4-encode-uncomp-size 256))))
+     (error "lz4_checked_test: zero-alloc spin failed"))
     (t "LZ4_CHECKED_OK ALL_TESTS_PASSED")))

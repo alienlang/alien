@@ -885,15 +885,17 @@
 (def guard-sweep ((x i64)) -> i64
   (if (< x 0) 0 (let ((r (guard-cases x))) (if (= r 0) (guard-sweep (- x 1)) r))))
 
-;; Spin encode-into, validate-into, and validate-page-header-into reusing caller buffers.
+;; Spin encode-into, validate-into, and validate-page-header-into reusing caller buffers. Returns acc plus the
+;; uncompressed page size (68) read back in each round, or -1 when a round fails.
 (def- spin-reuse ((src &u8-vec) (dst !u8-vec) (meta !i64-vec) (pmeta !i64-vec)
                   (n i64) (acc i64)) -> i64
   (if (<= n 0) acc
     (let* (((d2 !u8-vec) (pq/parquet-encode-min-into src 0 64 dst 0))
            ((m2 !i64-vec) (pq/parquet-validate-into d2 0 (u8-vec-len d2) 31 4096 16 16 16 65536 meta))
            ((pm2 !i64-vec) (pq/parquet-validate-page-header-into d2 4 87 4096 pmeta))
-           (rc (+ (i64-vec-ref m2 0) (i64-vec-ref pm2 0))))
-      (spin-reuse src d2 m2 pm2 (- n 1) (+ acc rc)))))
+           (ok (and (= (i64-vec-ref m2 0) 0) (= (i64-vec-ref pm2 0) 0)))
+           (page-size (i64-vec-ref pm2 2)))
+      (if ok (spin-reuse src d2 m2 pm2 (- n 1) (+ acc page-size)) -1))))
 
 ;; Run n steady-state encode+validate+page-header reuse iterations for GC delta probing.
 (def- run-reuse-probe ((n i64)) -> i64
@@ -973,5 +975,5 @@
       ((not (= r12 0)) (error (cat "parquet_checked_test: guard failed: " (str r12))))
       ((not (= r13 0)) (error (cat "parquet_checked_test: reconciliation guards failed: " (str r13))))
       ((not (= r14 0)) (error (cat "parquet_checked_test: row paths failed: " (str r14))))
-      ((not (= spin 0)) (error (cat "parquet_checked_test: zero-alloc spin failed: " (str spin))))
+      ((not (= spin 136000)) (error (cat "parquet_checked_test: zero-alloc spin failed: " (str spin))))
       (t "PARQUET_CHECKED_OK ALL_TESTS_PASSED"))))

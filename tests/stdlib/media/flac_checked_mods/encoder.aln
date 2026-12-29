@@ -9,4 +9,5 @@
   (def test-encoder-canary-and-interop () -> bool (cases/test-encoder-canary-and-interop))
 
   ;; Preserve the affine reuse entry point for the owning suite and GC probe.
-  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec (reuse/spin-zero-alloc i n buf meta)))
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
+    (reuse/spin-zero-alloc i n buf meta acc)))

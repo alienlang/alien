@@ -1,13 +1,18 @@
 ;;; Zero-allocation BMP encode and validation buffer reuse.
 
 (module bmp_checked_mods.interop_reuse
-  (export spin-zero-alloc)
+  (export reuse-meta-new spin-zero-alloc)
   (import bmp_checked :as bmp)
 
-  ;; Spin zero-alloc encode-into + validate-into reusing 0xAA-filled buffer and meta.
+  ;; Fresh metadata for spin-zero-alloc: the 10 slots of the validator, unset, then the running sum in slot 10.
+  (def reuse-meta-new () -> !i64-vec (i64-vec-set (i64-vec-make 11 -1) 10 0))
+
+  ;; Spin zero-alloc encode-into + validate-into reusing 0xAA-filled buffer and meta. Each round adds the bytes it
+  ;; validated to slot 10 of meta, so the caller gets both the sum and the metadata that the last round left.
   (def spin-zero-alloc ((i i64) (n i64) (rgb u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
     (if (fx>= i n)
       meta
       (let* (((b1 !u8-vec) (bmp/bmp-encode-rgb24-into 3 2 rgb 0 buf 0))
-             ((m1 !i64-vec) (bmp/bmp-validate-into b1 0 78 2 16384 268435456 1073741824 meta)))
-        (spin-zero-alloc (fx+ i 1) n rgb b1 m1)))))
+             ((m1 !i64-vec) (bmp/bmp-validate-into b1 0 78 2 16384 268435456 1073741824 meta))
+             (sum (fx+ (i64-vec-ref m1 10) (bmp/bmp-meta-rc m1))))
+        (spin-zero-alloc (fx+ i 1) n rgb b1 (i64-vec-set m1 10 sum))))))

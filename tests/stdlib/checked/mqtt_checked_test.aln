@@ -308,18 +308,20 @@
            (and (= (i64-vec-ref c 0) -10) (= (i64-vec-ref c 1) 1) (= (i64-vec-ref c 2) 2)
                 (= (i64-vec-ref c 3) 12) (= (i64-vec-ref c 5) 0) (= (i64-vec-ref c 6) 0))))))
 
-;; Reuse the same result on success and after a malformed property deep inside a stream.
-(def- spin ((n i64) (b &u8-vec) (bad &u8-vec) (a !i64-vec)) -> i64
-  (if (<= n 0) 0
+;; Reuse the same result on success and after a malformed property deep inside a stream. Returns acc plus the one topic
+;; filter counted in each round, or -1 when a round fails.
+(def- spin ((n i64) (b &u8-vec) (bad &u8-vec) (a !i64-vec) (acc i64)) -> i64
+  (if (<= n 0) acc
     (let* (((x !i64-vec) (m/mqtt-validate-into b 0 (u8-vec-len b) 1 256 8 4 4 a))
-           (ok (and (= (m/mqtt-meta-rc x) 0) (= (i64-vec-ref x 7) 1) (= (i64-vec-ref x 6) 3)))
+           (filters (i64-vec-ref x 7))
+           (ok (and (= (m/mqtt-meta-rc x) 0) (= filters 1) (= (i64-vec-ref x 6) 3)))
            ((y !i64-vec) (m/mqtt-validate-into bad 0 (u8-vec-len bad) 1 256 8 4 4 x)))
-      (if (and ok (= (m/mqtt-meta-rc y) -8)) (spin (- n 1) b bad y) -1))))
+      (if (and ok (= (m/mqtt-meta-rc y) -8)) (spin (- n 1) b bad y (+ acc filters)) -1))))
 
 ;; Compare --gc-stats with equal-width arguments (10000 and 99999) at -O1 and -O2.
 (def gc-probe ((n i64)) -> i64
   (spin n (hex "820700010000016100330a000161010202010100ff3006000003230005f006180415000161")
-        (hex "c0003006000161020102") (m/mqtt-meta-new)))
+        (hex "c0003006000161020102") (m/mqtt-meta-new) 0))
 
 ;; Long linear walk through disjoint frames, also under compact Wasm without tail calls.
 (def- pings ((b !u8-vec) (i i64)) -> !u8-vec
@@ -343,6 +345,6 @@
         ((not (property-blocks)) (error "MQTT properties")) ((not (encoders)) (error "MQTT encoders"))
         ((not (encoder-ranges)) (error "MQTT encoder ranges"))
         ((not (large-frames)) (error "MQTT large frames"))
-        ((not (= (gc-probe 2000) 0)) (error "MQTT reuse"))
+        ((not (= (gc-probe 2000) 2000)) (error "MQTT reuse"))
         ((not (= (linear-probe 16384) 32768)) (error "MQTT stream scaling"))
         (t "MQTT_CHECKED_OK ALL_TESTS_PASSED")))

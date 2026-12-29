@@ -731,19 +731,23 @@
     (progn (same "rich" g) (cuts "rich" g (len g)) (cuts "emitted" e (len e))
            (mutate "spec" (spec) 0 0 256) (mutate "rich" g 0 0 11) (mutate "emitted" e 0 0 11))))
 
-;; Repeat validation with the same scratch, returning -1 on any refusal.
-(def- reuse ((v &u8-vec) (sch &i64-vec) (n i64) (stk !i64-vec)) -> i64
-  (if (fx<= n 0) 0
-    (let (((next !i64-vec) (fc/fb-validate-into v -1 sch 0 2 1000 100 stk)))
-      (if (fx= (i64-vec-ref next 0) 0) (reuse v sch (fx- n 1) next) -1))))
+;; Repeat validation `n` times with the same scratch, under a work limit that is one lower in each round. Returns `acc`
+;; plus the string bytes scanned in each round, which is the limit less what the walker leaves of it in slot 2, or -1
+;; on any refusal.
+(def- reuse ((v &u8-vec) (sch &i64-vec) (n i64) (stk !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((limit (fx+ 1000 n))
+           ((next !i64-vec) (fc/fb-validate-into v -1 sch 0 2 limit 100 stk))
+           (scanned (fx- limit (i64-vec-ref next 2))))
+      (if (fx= (i64-vec-ref next 0) 0) (reuse v sch (fx- n 1) next (fx+ acc scanned)) -1))))
 
-;; Scratch-reuse probe: `n` validations of one buffer; does not measure heap allocation.
+;; Zero-alloc GC-stats probe entrypoint: `n` validations of one buffer, which scan 10 string bytes each.
 (def gc-probe ((n i64)) -> i64
-  (reuse (u8s (rich)) (i64s (rich-schema)) n (i64-vec-make (fc/fb-stack-size 2) 0)))
+  (reuse (u8s (rich)) (i64s (rich-schema)) n (i64-vec-make (fc/fb-stack-size 2) 0) 0))
 
 ;; Run every group and return the success marker.
 (def main () -> str
   (progn (test-walker-constraints) (test-emit-guards)
          (test-readers) (test-writers) (test-tables) (test-fields) (test-vectors) (test-utf8) (test-walker)
-         (test-emit-roundtrip) (test-emit-refusals) (test-parity) (eq! "scratch reuse" (gc-probe 100) 0)
+         (test-emit-roundtrip) (test-emit-refusals) (test-parity) (eq! "scratch reuse" (gc-probe 100) 1000)
          "FLATBUFFERS_CHECKED_OK ALL_TESTS_PASSED"))

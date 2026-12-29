@@ -405,15 +405,20 @@
     (and (fx> (len (bz/bzip2-err-msg code)) 5)
          (test-err-msgs (fx- code 1)))))
 
-;; 8. Steady-state zero-alloc reuse loop over validate-into, crc32, and encode-empty-into.
+;; 8. Steady-state zero-alloc reuse loop over validate-into, crc32, and encode-empty-into. The encoder level changes
+;; from round to round. Returns acc plus, for each round, the validate status, the low CRC byte, and the level digit and
+;; the last of the 14 bytes that the encoder wrote. The last byte is always 0, so it is set to 255 before each encode:
+;; an encoder that stops one byte early leaves the 255 in the sum.
 (def- reuse-loop ((buf u8-vec) (n i64) (i i64) (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
   (if (fx<= i 0)
     acc
     (let* (((m1 !i64-vec) (bz/bzip2-validate-into buf 0 n 2 9 18002 6 1048576 meta))
            (rc (i64-vec-ref m1 0))
            (crc (bz/bzip2-crc32 buf 0 n))
-           ((d1 !u8-vec) (bz/bzip2-encode-empty-into 9 dst 0)))
-      (reuse-loop buf n (fx- i 1) m1 d1 (fx+ acc (fx+ rc (fxand crc 255)))))))
+           ((d0 !u8-vec) (u8-vec-set dst 13 255))
+           ((d1 !u8-vec) (bz/bzip2-encode-empty-into (fx+ 1 (fxand i 7)) d0 0))
+           (written (fx+ (u8-vec-ref d1 3) (u8-vec-ref d1 13))))
+      (reuse-loop buf n (fx- i 1) m1 d1 (fx+ acc (fx+ rc (fx+ (fxand crc 255) written)))))))
 
 (def- test-zero-alloc-reuse () -> bool
   (let* ((host-bz1
@@ -423,7 +428,7 @@
          (n (u8-vec-len host-bz1))
          ((meta !i64-vec) (bz/bzip2-meta-new))
          ((dst !u8-vec) (u8-vec-make 16 0)))
-    (fx> (reuse-loop host-bz1 n 2000 meta dst 0) 0)))
+    (fx= (reuse-loop host-bz1 n 2000 meta dst 0) 277000)))
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of validate-into + crc32 + encode-empty-into reuse).
 (def gc-probe ((n i64)) -> i64

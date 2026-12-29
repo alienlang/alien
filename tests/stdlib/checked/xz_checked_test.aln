@@ -367,22 +367,23 @@
       (fx= (i64-vec-ref msha 7) 32))))
 
 ;; Spin zero-alloc encode + validate for n iterations reusing buf and meta.
-(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+;; Returns acc plus the bytes validated in each round.
+(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
   (if (fx>= i n)
-    meta
+    acc
     (let* ((sz (xz/xz-encode-raw-size (u8-vec-len src)))
            ((b1 !u8-vec) (xz/xz-encode-raw-into src 0 (u8-vec-len src) buf 0))
-           ((m1 !i64-vec) (xz/xz-validate-into b1 0 sz 6 16 65536 65536 meta)))
-      (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+           ((m1 !i64-vec) (xz/xz-validate-into b1 0 sz 6 16 65536 65536 meta))
+           (rc (xz/xz-meta-rc m1)))
+      (spin-zero-alloc (fx+ i 1) n src b1 m1 (fx+ acc rc)))))
 
 ;; Zero-alloc GC-stats probe entrypoint (n iterations of XZ encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
   (let* ((src (mk-pattern 64))
          (sz (xz/xz-encode-raw-size 64))
          ((buf !u8-vec) (u8-vec-make sz 170))
-         ((meta !i64-vec) (xz/xz-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 n src buf meta)))
-    (xz/xz-meta-rc m1)))
+         ((meta !i64-vec) (xz/xz-meta-new)))
+    (spin-zero-alloc 0 n src buf meta 0)))
 
 ;; Concatenate two u8-vecs.
 (def- concat-u8 ((a &u8-vec) (b &u8-vec)) -> u8-vec
@@ -541,5 +542,5 @@
     ((not (test-index-block-and-filter-errors)) (error "xz_checked_test: index / block / filter errors failed"))
     ((not (test-encoder-and-xz-interop)) (error "xz_checked_test: encoder / lib/compress/xz interop failed"))
     ((not (test-r2-security-seal)) (error "xz_checked_test: R2 security seal tests failed"))
-    ((not (fx= (gc-probe 500) (xz/xz-encode-raw-size 64))) (error "xz_checked_test: zero-alloc spin failed"))
+    ((not (fx= (gc-probe 500) (fx* 500 (xz/xz-encode-raw-size 64)))) (error "xz_checked_test: zero-alloc spin failed"))
     (t "XZ_CHECKED_OK ALL_TESTS_PASSED")))

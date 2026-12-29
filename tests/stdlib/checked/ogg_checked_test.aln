@@ -473,7 +473,11 @@
     (and (fx> (len (ogg/ogg-err-msg code)) 5)
          (test-err-msgs (fx- code 1)))))
 
-;; 7. Steady-state zero-alloc reuse loop over validate-into, crc32-page, and encode-page-into.
+;; 7. Steady-state zero-alloc reuse loop over validate-into, crc32-page, and encode-page-into. The page sequence number
+;; is i. Returns acc plus, for each round, the validate status, the low CRC byte, and the low byte of the sequence
+;; number and the last page byte that the encoder wrote. buf holds a page with the same payload, so the page written is n
+;; bytes long too. Its last byte is 40 in every round, so it is set to 255 before each encode: an encoder that stops one
+;; byte early leaves the 255 in the sum.
 (def- reuse-loop ((buf &u8-vec) (n i64) (pay &u8-vec) (plen i64) (i i64)
                   (meta !i64-vec) (dst !u8-vec) (acc i64)) -> i64
   (if (fx<= i 0)
@@ -481,8 +485,10 @@
     (let* (((m1 !i64-vec) (ogg/ogg-validate-into buf 0 n 6 16 65536 meta))
            (rc (i64-vec-ref m1 0))
            (crc (ogg/ogg-crc32-page buf 0 n))
-           ((d1 !u8-vec) (ogg/ogg-encode-page-into 6 960 0 42 0 pay 0 plen dst 0)))
-      (reuse-loop buf n pay plen (fx- i 1) m1 d1 (fx+ acc (fx+ rc (fxand crc 255)))))))
+           ((d0 !u8-vec) (u8-vec-set dst (fx- n 1) 255))
+           ((d1 !u8-vec) (ogg/ogg-encode-page-into 6 960 0 42 i pay 0 plen d0 0))
+           (written (fx+ (u8-vec-ref d1 18) (u8-vec-ref d1 (fx- n 1)))))
+      (reuse-loop buf n pay plen (fx- i 1) m1 d1 (fx+ acc (fx+ rc (fx+ (fxand crc 255) written)))))))
 
 (def- test-zero-alloc-reuse () -> bool
   (let* ((pay (make-payload 64))
@@ -490,7 +496,7 @@
          (n (u8-vec-len pg))
          ((meta !i64-vec) (ogg/ogg-meta-new))
          ((dst !u8-vec) (u8-vec-make (fx+ n 16) 0)))
-    (fx> (reuse-loop pg n pay 64 2000 meta dst 0) 0)))
+    (fx= (reuse-loop pg n pay 64 2000 meta dst 0) 640216)))
 
 ;; Zero-alloc GC-stats probe entrypoint.
 (def gc-probe ((n i64)) -> i64

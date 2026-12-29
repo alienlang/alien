@@ -808,22 +808,23 @@
       (u8-eq? bad-src (u8-vec-make 20 170)) (u8-eq? bad-off (u8-vec-make 20 170)))))
 
 ;; Spin zero-alloc encode + validate for `n` iterations reusing `buf` and `meta`.
-(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+;; Returns acc plus the bytes validated in each round.
+(def- spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
   (if (fx>= i n)
-    meta
+    acc
     (let* ((sz (zc/zstd-encode-raw-size (u8-vec-len src)))
            ((b1 !u8-vec) (zc/zstd-encode-raw-into src 0 (u8-vec-len src) buf 0))
-           ((m1 !i64-vec) (zc/zstd-validate-into b1 0 sz 8 1048576 1048576 16 meta)))
-      (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+           ((m1 !i64-vec) (zc/zstd-validate-into b1 0 sz 8 1048576 1048576 16 meta))
+           (rc (zc/zstd-meta-rc m1)))
+      (spin-zero-alloc (fx+ i 1) n src b1 m1 (fx+ acc rc)))))
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of zstd raw encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
   (let* ((src (mk-pattern 256))
          (sz (zc/zstd-encode-raw-size 256))
          ((buf !u8-vec) (u8-vec-make sz 170))
-         ((meta !i64-vec) (zc/zstd-meta-new))
-         ((m1 !i64-vec) (spin-zero-alloc 0 n src buf meta)))
-    (zc/zstd-meta-rc m1)))
+         ((meta !i64-vec) (zc/zstd-meta-new)))
+    (spin-zero-alloc 0 n src buf meta 0)))
 
 ;; Main test suite entry point.
 (def main () -> str
@@ -840,5 +841,5 @@
     ((not (bv-test-resource-limits)) (error "zstd_checked_test: resource limit boundary table failed"))
     ((not (bv-test-flags-meta-spans)) (error "zstd_checked_test: flags / metadata / span boundary table failed"))
     ((not (bv-test-encoder-boundaries)) (error "zstd_checked_test: encoder boundary table failed"))
-    ((not (fx= (gc-probe 500) 266)) (error "zstd_checked_test: zero-alloc spin failed"))
+    ((not (fx= (gc-probe 500) 133000)) (error "zstd_checked_test: zero-alloc spin failed"))
     (t "ZSTD_CHECKED_OK ALL_TESTS_PASSED")))

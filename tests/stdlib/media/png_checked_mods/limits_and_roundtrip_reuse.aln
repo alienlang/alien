@@ -7,12 +7,14 @@
   (export spin-zero-alloc test-roundtrip-and-meta-reuse)
 
   ;; Spin zero-alloc validate-into + encode-into for `n` iterations reusing `buf` and `meta`.
-  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  ;; Returns acc plus the bytes validated in each round.
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
     (if (fx>= i n)
-      meta
+      acc
       (let* (((b1 !u8-vec) (png/png-encode-1x1-rgba-into (fxand i 255) 128 64 255 buf 0))
-             ((m1 !i64-vec) (png/png-validate-into b1 0 73 0 16 256 1024 16 1024 1024 meta)))
-        (spin-zero-alloc (fx+ i 1) n b1 m1))))
+             ((m1 !i64-vec) (png/png-validate-into b1 0 73 0 16 256 1024 16 1024 1024 meta))
+             (rc (png/png-meta-rc m1)))
+        (spin-zero-alloc (fx+ i 1) n b1 m1 (fx+ acc rc)))))
 
   ;; Test encode-validate roundtrip at zero and non-zero offsets, meta reuse/clear, and Result API.
   (def test-roundtrip-and-meta-reuse () -> bool
@@ -34,15 +36,14 @@
            ((m2 !i64-vec) (png/png-validate-into idx-png 0 (u8-vec-len idx-png) 0 16 256 1024 16 1024 1024 m1))
            (rc2 (png/png-meta-rc m2)) (ch2 (i64-vec-ref m2 7)) (id2 (i64-vec-ref m2 8)) (pt2 (i64-vec-ref m2 9))
            ;; 500-iteration zero-alloc encode+validate spin into 0xAA-filled buffer
-           ((m3 !i64-vec) (spin-zero-alloc 0 500 (u8-vec-make 73 170) m2))
-           (rc3 (png/png-meta-rc m3)))
+           (total (spin-zero-alloc 0 500 (u8-vec-make 73 170) m2 0)))
       (and
         (fx= (u8-vec-ref dst 0) 170) (fx= (u8-vec-ref dst 6) 170)
         (fx= rc0 80) (fx= w0 1) (fx= h0 1) (fx= bd0 8) (fx= ct0 6) (fx= im0 0)
         (fx= dec0 5) (fx= ch0 3) (fx= id0 16) (fx= pt0 0)
         (fx= rc1 -2) (fx= s1 -1) (fx= s6 -1) (fx= s9 -1)
         (fx= rc2 (u8-vec-len idx-png)) (fx= ch2 5) (fx= id2 12) (fx= pt2 1029)
-        (fx= rc3 73)
+        (fx= total 36500)
         (png/png-valid? dst 7 80 0 16 256 1024 16 1024 1024)
         (res/ok-p (png/png-validate-checked dst 7 80 0 16 256 1024 16 1024 1024))
         (res/err-p (png/png-validate-checked (u8-str "bad") 0 3 0 16 256 1024 16 1024 1024))

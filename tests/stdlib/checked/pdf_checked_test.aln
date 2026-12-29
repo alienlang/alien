@@ -388,23 +388,25 @@
       (fx= (pc/pdf-encode-minimal-check 329 0) 329)
       small-ok bad-wp-ok pfx-ok sfx-ok meta-ok rd-min-ok pw-ok)))
 
-;; Repeat the encoder and validator on the same destination and metadata buffers.
-(def- reuse-loop ((i i64) (dst !u8-vec) (meta !i64-vec)) -> bool
+;; Repeat the encoder and validator i times on the same buffers. Returns acc plus the 329 bytes validated in each round,
+;; or -1 when a round fails.
+(def- reuse-loop ((i i64) (dst !u8-vec) (meta !i64-vec) (acc i64)) -> i64
   (if (fx<= i 0)
-    (fx= (pc/pdf-meta-rc meta) 329)
+    acc
     (let* (((d1 !u8-vec) (pc/pdf-encode-minimal-into dst 0))
-           ((m1 !i64-vec) (pc/pdf-validate-into d1 0 329 14 1000 16 1048576 meta)))
-      (if (fx= (pc/pdf-meta-rc m1) 329)
-        (reuse-loop (fx- i 1) d1 m1)
-        nil))))
+           ((m1 !i64-vec) (pc/pdf-validate-into d1 0 329 14 1000 16 1048576 meta))
+           (rc (pc/pdf-meta-rc m1)))
+      (if (fx= rc 329)
+        (reuse-loop (fx- i 1) d1 m1 (fx+ acc rc))
+        -1))))
 
 ;; Warm the reusable buffers once for the --gc-stats baseline.
-(def gc-probe-warm () -> bool
-  (reuse-loop 1 (u8-vec-make 329 0) (pc/pdf-meta-new)))
+(def gc-probe-warm () -> i64
+  (reuse-loop 1 (u8-vec-make 329 0) (pc/pdf-meta-new) 0))
 
 ;; Measure 10,000 more round-trips than the baseline, with identical setup.
-(def gc-probe-hot () -> bool
-  (reuse-loop 10001 (u8-vec-make 329 0) (pc/pdf-meta-new)))
+(def gc-probe-hot () -> i64
+  (reuse-loop 10001 (u8-vec-make 329 0) (pc/pdf-meta-new) 0))
 
 ;; Verify all error messages -1..-12 and fallback.
 (def- test-err-msgs () -> bool
@@ -1060,5 +1062,6 @@
     ((not (test-encoder-and-interop)) (error "pdf_checked_test: test-encoder-and-interop failed"))
     ((not (test-err-msgs)) (error "pdf_checked_test: test-err-msgs failed"))
     ((not (test-observable-boundaries)) (error "pdf_checked_test: observable boundary failed"))
-    ((not (reuse-loop 2000 (u8-vec-make 329 0) (pc/pdf-meta-new))) (error "pdf_checked_test: reuse-loop failed"))
+    ((not (fx= (reuse-loop 2000 (u8-vec-make 329 0) (pc/pdf-meta-new) 0) 658000))
+     (error "pdf_checked_test: reuse-loop failed"))
     (t "PDF_CHECKED_OK ALL_TESTS_PASSED")))

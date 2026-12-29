@@ -15,7 +15,8 @@
   (def test-boundary-accepts-and-0xaa-encoder () -> bool (bounds/test-boundary-accepts-and-0xaa-encoder))
 
   ;; Spin zero-alloc validate-into + encode-into for `n` iterations reusing `buf` and `meta`.
-  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec (reuse/spin-zero-alloc i n buf meta))
+  (def spin-zero-alloc ((i i64) (n i64) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
+    (reuse/spin-zero-alloc i n buf meta acc))
 
   ;; Test encode-validate roundtrip at zero and non-zero offsets, meta reuse/clear, and Result API.
   (def test-roundtrip-and-meta-reuse () -> bool (reuse/test-roundtrip-and-meta-reuse)))

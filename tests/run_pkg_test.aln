@@ -93,6 +93,10 @@
 ;;;         -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   bmp_checked Lean-verified Windows/OS2 BMP + RLE4/RLE8 anti-CVE codec conformance across
 ;;;         -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+;;;         Every *_checked suite with a reuse probe (gc-probe) also runs it at a short and a long round count under
+;;;         --gc-stats. Both runs must print the sum pinned for their round count. ALLOC_BYTES of the long run may
+;;;         exceed that of the short one by at most 64 bytes. PEAK_LOS and GC_COLLECTIONS must be the same in both
+;;;         runs, and ARENA_PEAK must be 0 in both.
 ;;;   sql   sql relational engine suite (--strict-types --caps none; also aarch64-linux -O2 under qemu-aarch64),
 ;;;         a zero-caps compile check of sql, and the compound/aggregate DoS guard
 ;;;         (tests/stdlib/data/sql_dos_time.aln: 500-term UNION and UNION ALL/UNION, UNION ALL/EXCEPT alternations each
@@ -1955,7 +1959,188 @@
             extra)
     nil nil tally))
 
-;; Run a Lean-verified checked codec suite across all native modes, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+;; The short and the long run of the reuse probe in checked codec suite name, each as (stdout --call-name args...), or
+;; nil when the suite has none. Both runs must print their stdout. Every probe adds up a figure that its loop body
+;; computes in each round, such as the bytes validated or 1 for a round that passed, so this catches a loop that stops
+;; early as well as nil, error codes and wrong values. The 0-round runs of lz4 and zip print -1, the unset metadata. A
+;; short run of 1 round leaves only setup and the first round out of the comparison; for parquet that is setup and 200
+;; rounds. sqlite walks 64 KiB per round, so its 9,999 rounds take about 4 s of the 60 s limit.
+(def- checked-codec-probes ((name str)) -> (list (list str))
+  (cond
+    ((equal name "lz4_checked") '(("-1" "gc-probe-0") ("2830000" "gc-probe-10k")))
+    ((equal name "zip_checked") '(("-1" "gc-probe-0") ("2020000" "gc-probe-10k")))
+    ((equal name "parquet_checked") '(("13600" "gc-probe-small") ("1360000" "gc-probe-large")))
+    ((equal name "pdf_checked") '(("329" "gc-probe-warm") ("3290329" "gc-probe-hot")))
+    ((equal name "jpeg_checked") '(("146" "probe-zero-alloc-1") ("146000" "probe-zero-alloc-1000")))
+    (t (let ((row (checked-codec-spec name
+                    '(("gzip_checked" "95" "949905") ("zstd_checked" "266" "2659734")
+                      ("bzip2_checked" "136" "1384865") ("xz_checked" "116" "1159884")
+                      ("snappy_checked" "479" "5749519") ("png_checked" "73" "729927")
+                      ("wav_checked" "60" "599940") ("flac_checked" "50" "499950")
+                      ("bmp_checked" "78" "779922") ("gif_checked" "35" "349965")
+                      ("webp_checked" "32" "319968") ("sqlite_checked" "1" "9999")
+                      ("pe_checked" "1024" "10238976") ("ogg_checked" "196" "3222885")
+                      ("pgwire_checked" "1" "9999") ("rtp_rtcp_checked" "3" "29997")
+                      ("mqtt_checked" "1" "9999") ("resp_checked" "2" "19998")
+                      ("mysql_checked" "8" "79992") ("ebml_checked" "23" "229977")
+                      ("arrow_ipc_checked" "544" "5439456") ("flatbuffers_checked" "10" "99990")))))
+         (if (null row)
+           nil
+           (list (list (nth 1 row) "gc-probe" "--args" "(1)") (list (nth 2 row) "gc-probe" "--args" "(9999)")))))))
+
+;; Names starting with gc-probe or probe-zero-alloc that forms, the parsed source of a suite, define with def, def-,
+;; defun or defun-local, at top level or in a module. A generic definition, (def (name a) ...), has its name inside a
+;; list. This reads the source as written, so it does not see probes whose definition or name a macro generates.
+(def- reuse-probe-names (forms) -> (list str)
+  (if (not (pairp forms))
+    nil
+    (let* ((form (car forms))
+           (head (if (pairp form) (car form) nil))
+           (rest (reuse-probe-names (cdr forms)))
+           (target (if (and (member head '(def def- defun defun-local)) (pairp (cdr form))) (cadr form) nil))
+           (sym (if (pairp target) (car target) target))
+           (name (if (and (symbolp sym) (not (null sym))) (symbol-to-string sym) "")))
+      (cond
+        ((equal head 'module) (append (reuse-probe-names (cdr form)) rest))
+        ((or (s/starts-with name "gc-probe") (s/starts-with name "probe-zero-alloc")) (cons name rest))
+        (t rest)))))
+
+;; The probe names, joined by spaces, that a suite defines but no run in runs calls.
+(def- unlisted-probes ((names (list str)) (runs (list (list str)))) -> str
+  (cond
+    ((null names) "")
+    ((member (car names) (list-calls runs)) (unlisted-probes (cdr names) runs))
+    (t (cat (car names) " " (unlisted-probes (cdr names) runs)))))
+
+;; The --call name of each probe run in runs.
+(def- list-calls ((runs (list (list str)))) -> (list str)
+  (if (null runs) nil (cons (nth 1 (car runs)) (list-calls (cdr runs)))))
+
+;; True when s from byte i on holds only the characters of a stats key: A to Z, 0 to 9 and _.
+(def- stat-key-p ((s str) (i i64)) -> bool
+  (if (fx>= i (len s))
+    t
+    (let ((b (byte s i)))
+      (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)) (stat-key-p s (fx+ i 1)) nil))))
+
+;; The values of the fields called key in fields, the KEY=VALUE words of a stats line, or (-1) when a word is not a key
+;; (stat-key-p), one = and a whole number of at most 18 digits. A tab in a key or a value is therefore an error.
+(def- stat-values ((fields (list str)) (key str) (acc (list i64))) -> (list i64)
+  (if (null fields)
+    acc
+    (let* ((kv (s/split-char (car fields) "="))
+           (val (if (fx= (len kv) 2) (cadr kv) "")))
+      (cond
+        ((or (equal (car kv) "") (not (stat-key-p (car kv) 0)) (not (s/digits-p val)) (fx> (len val) 18)) (list -1))
+        ((equal (car kv) key) (stat-values (cdr fields) key (cons (peak-digits val 0 0 nil) acc)))
+        (t (stat-values (cdr fields) key acc))))))
+
+;; The value of key in err, the stderr of one --gc-stats run, or -1 unless err is exactly one line of KEY=VALUE fields
+;; separated by single spaces, ends in a newline and has a field called key once.
+(def- sole-gc-stat ((err str) (key str)) -> i64
+  (let* ((lines (s/split-char err "\n"))
+         (vals (if (equal (cdr lines) (list "")) (stat-values (s/split-char (car lines) " ") key nil) nil)))
+    (if (fx= (len vals) 1) (car vals) -1)))
+
+;; "" when result r of a probe run exited 0, printed exactly want and left one stats line on stderr, else what is wrong.
+(def- probe-run-problem (r (want str)) -> str
+  (let ((err (at r 2)))
+    (cond
+      ((not (fx= (at r 0) 0)) (cat " exited " (str (at r 0))))
+      ((not (equal (s/trim (at r 1)) want)) (cat " printed " (s/trim (at r 1)) ", want " want))
+      ((or (fx<= (sole-gc-stat err "ALLOC_BYTES") 0) (fx< (sole-gc-stat err "PEAK_LOS") 0)
+           (fx< (sole-gc-stat err "GC_COLLECTIONS") 0) (fx< (sole-gc-stat err "ARENA_PEAK") 0))
+       (cat " did not leave exactly one well-formed --gc-stats line on stderr: \""
+            (s/replace-all (s/replace-all err "\n" "\\n") "\t" "\\t") "\""))
+      (t ""))))
+
+;; The value of key in the short (stderr e0) and the long run (stderr e1), as "A in the short run, B in the long run".
+(def- stat-in-both ((e0 str) (e1 str) (key str)) -> str
+  (cat (str (sole-gc-stat e0 key)) " in the short run, " (str (sole-gc-stat e1 key)) " in the long run"))
+
+;; "" when the long run (stderr e1) needed no more memory than the short one (stderr e0), else each counter that says so
+;; with its values. A counter that is within its limit is not named.
+(def- probe-growth-problem ((e0 str) (e1 str)) -> str
+  (let ((growth (fx- (sole-gc-stat e1 "ALLOC_BYTES") (sole-gc-stat e0 "ALLOC_BYTES"))))
+    (string-join
+      (append
+        (if (fx> growth 64)
+          (list (cat "ALLOC_BYTES growth " (str growth) " > 64 (" (stat-in-both e0 e1 "ALLOC_BYTES") ")"))
+          nil)
+        (if (fx= (sole-gc-stat e1 "PEAK_LOS") (sole-gc-stat e0 "PEAK_LOS"))
+          nil
+          (list (cat "PEAK_LOS changed (" (stat-in-both e0 e1 "PEAK_LOS") ")")))
+        (if (fx= (sole-gc-stat e1 "GC_COLLECTIONS") (sole-gc-stat e0 "GC_COLLECTIONS"))
+          nil
+          (list (cat "GC_COLLECTIONS changed (" (stat-in-both e0 e1 "GC_COLLECTIONS") ")")))
+        (if (and (fx= (sole-gc-stat e0 "ARENA_PEAK") 0) (fx= (sole-gc-stat e1 "ARENA_PEAK") 0))
+          nil
+          (list (cat "ARENA_PEAK is not 0 (" (stat-in-both e0 e1 "ARENA_PEAK") ")"))))
+      ", ")))
+
+;; Runs the short and the long reuse probe of suite binary bin and requires every round after the short run to reuse
+;; its buffers. Covered: the nursery (ALLOC_BYTES grows by at most 64 B, room for longer --args and result text but not
+;; for one allocation per round), large objects, which ALLOC_BYTES leaves out (PEAK_LOS and GC_COLLECTIONS must not
+;; change, the latter because large objects freed each round keep the same peak), and arenas (ARENA_PEAK must be 0 in
+;; both runs, because an arena released each round keeps the same peak too). Not covered: what the setup and the rounds
+;; of the short run allocate, since the difference of the two runs shows only the steady state.
+(def- run-checked-alloc-growth ((bin str) (name str) (runs (list (list str))) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((cmd (list bin "--gc-stats" "--call"))
+         (short (nth 0 runs))
+         (long (nth 1 runs))
+         (r0 (sh/exec-timeout 60 nil (append cmd (cdr short)) ""))
+         (t0 (sys-time-ns))
+         (r1 (sh/exec-timeout 60 nil (append cmd (cdr long)) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (p0 (probe-run-problem r0 (car short)))
+         (p1 (probe-run-problem r1 (car long)))
+         (broken (cond
+                   ((fx> (len p0) 0) (cat (string-join (cdr short) " ") p0))
+                   ((fx> (len p1) 0) (cat (string-join (cdr long) " ") p1))
+                   (t "")))
+         (problem (if (equal broken "") (probe-growth-problem (at r0 2) (at r1 2)) broken))
+         (ok (equal problem ""))
+         (a0 (sole-gc-stat (at r0 2) "ALLOC_BYTES"))
+         (a1 (sole-gc-stat (at r1 2) "ALLOC_BYTES")))
+    (print (if ok
+             (cat "[PASS] " name " zero-alloc reuse: ALLOC_BYTES growth " (str (fx- a1 a0)) " <= 64 ("
+                  (string-join (cdr short) " ") "=" (str a0) ", " (string-join (cdr long) " ") "=" (str a1) ", "
+                  (str ms) " ms)")
+             (cat "[FAIL] " name " zero-alloc reuse: " problem)))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; Builds checked codec suite file at -O2 and runs its reuse probes (checked-codec-probes). Any probe the suite defines
+;; but the table does not call is a counted FAIL, as is source that does not parse, so every checked suite goes through
+;; here, with or without a probe. The binary of an earlier build is removed first, and a build that exits 0 without
+;; writing a new one is a FAIL too.
+(def- run-checked-zero-alloc ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (tally (pair i64 i64)))
+    -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((runs (checked-codec-probes name))
+         (parsed (try-parse-lisp (read-file (sh/path-join repo-dir file))))
+         (unlisted (if (equal (at parsed 0) 'ok) (unlisted-probes (reuse-probe-names (at parsed 1)) runs) "")))
+    (cond
+      ((not (equal (at parsed 0) 'ok))
+       (print (cat "[FAIL] " name " reuse probe check cannot parse " file ": " (str (at parsed 1))))
+       (cons (car tally) (fx+ (cdr tally) 1)))
+      ((not (equal unlisted ""))
+       (print (cat "[FAIL] " name " defines a reuse probe that checked-codec-probes does not list: " (s/trim unlisted)))
+       (cons (car tally) (fx+ (cdr tally) 1)))
+      ((null runs) tally)
+      (t (let* ((bin (sh/path-join tmp-dir (cat name "_alloc")))
+                (_rm (sh/rm-rf bin))
+                (stale (sh/exists-p bin))
+                (built (run-marker-check repo-dir (cat name " zero-alloc probe build -O2")
+                         (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
+                         nil nil tally)))
+           (cond
+             ((fx> (cdr built) (cdr tally)) built)
+             ((and (not stale) (sh/file-p bin) (sh/exec-p bin)) (run-checked-alloc-growth bin name runs built))
+             (t (print (cat "[FAIL] " name " zero-alloc probe build exited 0 without writing a new executable"))
+                (cons (car built) (fx+ (cdr built) 1)))))))))
+
+;; Run a Lean-verified checked codec suite across all native modes, -O2 --fail-on-opt-fallback, AArch64, and Wasm32
+;; compact, then check that its reuse probe does not allocate per iteration.
 (def- run-checked-codec-wasm ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
                               (wasm-flags (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (->> tally
@@ -1965,6 +2150,7 @@
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
             "--file" file)
       nil nil)
+    (run-checked-zero-alloc repo-dir alien tmp-dir name file)
     (run-pure-a64 repo-dir alien tmp-dir name file)
     (run-pure-wasm32-opts repo-dir alien tmp-dir name file (append (list "--wasm-compact" "--wasm-no-tail-call") wasm-flags)
       " compact/no-tail-call" "_cmp")))
@@ -3870,6 +4056,7 @@
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
             "--file" "lib/checked_mods/sqlite_checked.aln")
       nil nil)
+    (run-checked-zero-alloc repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")
     (run-pure-a64 repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")))
 
@@ -5112,6 +5299,7 @@
       (ra run-modes "wire_checked --strict-types --caps none" "tests/core/wire_checked_test.aln" strict "WIRE_CHECKED_OK wasm+hpack+h2 ALL_TESTS_PASSED"
         all)
       (ra run-opt-fallback-check "wire_checked -O2 --fail-on-opt-fallback" "tests/core/wire_checked_test.aln" nil)
+      (rat run-checked-zero-alloc "wire_checked" "tests/core/wire_checked_test.aln")
       (rat run-pure-a64 "wire_checked" "tests/core/wire_checked_test.aln")
       (rat run-checked-codec "dns_checked" "tests/stdlib/net/dns_checked_test.aln" "DNS_CHECKED_OK ALL_TESTS_PASSED")
       (rat run-checked-codec "ws_checked" "tests/stdlib/net/ws_checked_test.aln" "WS_CHECKED_OK ALL_TESTS_PASSED")))))
@@ -5639,6 +5827,7 @@
       (ra run-modes "msgpack_checked --strict-types --caps none" "tests/stdlib/codec/msgpack_checked_test.aln" strict
         "MSGPACK_CHECKED_OK all256+utf8+canon+nan+diff+enc ALL_TESTS_PASSED" all)
       (ra run-opt-fallback-check "msgpack_checked -O2 --fail-on-opt-fallback" "tests/stdlib/codec/msgpack_checked_test.aln" nil)
+      (rat run-checked-zero-alloc "msgpack_checked" "tests/stdlib/codec/msgpack_checked_test.aln")
       (rat run-pure-a64 "msgpack_checked" "tests/stdlib/codec/msgpack_checked_test.aln")
       (rat run-pure-wasm32-compact "msgpack_checked" "tests/stdlib/codec/msgpack_checked_test.aln")))
     ;; Section protobuf: zero-caps compile check of protobuf, its pure, Wave-8I SWAR/parity, and conformance suites
@@ -6663,6 +6852,7 @@
       (r run-marker-check "macho_checked -O2 --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file"
           "tests/stdlib/checked/macho_checked_test.aln") nil nil)
+      (rat run-checked-zero-alloc "macho_checked" "tests/stdlib/checked/macho_checked_test.aln")
       (rat run-pure-a64 "macho_checked" "tests/stdlib/checked/macho_checked_test.aln") (rat run-pure-wasm32-compact "macho_checked" "tests/stdlib/checked/macho_checked_test.aln")))))
 
 ;; Section rows, part 11 of 12, in `all` execution order (see section-table).
@@ -6673,6 +6863,7 @@
       (r run-marker-check "ogg_checked -O2 --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/checked_media_mods/ogg_checked.aln") nil
         nil)
+      (rat run-checked-zero-alloc "ogg_checked" "tests/stdlib/checked/ogg_checked_test.aln")
       (rat run-pure-a64 "ogg_checked" "tests/stdlib/checked/ogg_checked_test.aln") (rat run-pure-wasm32-compact "ogg_checked" "tests/stdlib/checked/ogg_checked_test.aln")))
     ;; Section mp4_checked: checked ISO/IEC 14496-12 ISO BMFF / MP4 anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "mp4_checked" '((rat run-checked-codec "mp4_checked" "tests/stdlib/checked/mp4_checked_test.aln" "MP4_CHECKED_OK ALL_TESTS_PASSED")))

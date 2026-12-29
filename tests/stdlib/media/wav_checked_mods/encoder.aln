@@ -6,12 +6,14 @@
   (import wav_checked_mods.fixtures :only (u8-str val-def))
 
   ;; Spin zero-alloc encode-into + validate-into for n iterations reusing buf and meta.
-  (def spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec)) -> !i64-vec
+  ;; Returns acc plus the bytes validated in each round.
+  (def spin-zero-alloc ((i i64) (n i64) (src &u8-vec) (buf !u8-vec) (meta !i64-vec) (acc i64)) -> i64
     (if (fx>= i n)
-      meta
+      acc
       (let* (((b1 !u8-vec) (wav/wav-encode-pcm16-into 2 48000 4 src 0 buf 0))
-             ((m1 !i64-vec) (wav/wav-validate-into b1 0 60 0 64 768000 1000 4096 16 meta)))
-        (spin-zero-alloc (fx+ i 1) n src b1 m1))))
+             ((m1 !i64-vec) (wav/wav-validate-into b1 0 60 0 64 768000 1000 4096 16 meta))
+             (rc (wav/wav-meta-rc m1)))
+        (spin-zero-alloc (fx+ i 1) n src b1 m1 (fx+ acc rc)))))
 
   ;; Test 0xAA-filled encoder buffers at wp=0 and non-zero wp=7, all-0x00/0xFF PCM, and meta reuse/clear.
   (def test-0xaa-encoder-and-meta-reuse () -> bool
@@ -28,8 +30,7 @@
            ((m1 !i64-vec) (wav/wav-validate-into (u8-str "not-a-wav") 0 9 0 64 768000 1000 4096 16 m0))
            (rc1 (wav/wav-meta-rc m1)) (s1 (i64-vec-ref m1 1)) (s6 (i64-vec-ref m1 6)) (s9 (i64-vec-ref m1 9))
            ;; 500-iteration zero-alloc spin into 0xAA-filled buffer
-           ((m2 !i64-vec) (spin-zero-alloc 0 500 pcm-00 (u8-vec-make 60 170) m1))
-           (rc2 (wav/wav-meta-rc m2)))
+           (total (spin-zero-alloc 0 500 pcm-00 (u8-vec-make 60 170) m1 0)))
       (and
         ;; enc-00 into 0xAA buffer kills any dropped 0x00 writes
         (fx= (val-def enc-00 0) 60)
@@ -46,4 +47,4 @@
         ;; Error clears all stale slots
         (fx= rc1 -2) (fx= s1 -1) (fx= s6 -1) (fx= s9 -1)
         ;; Zero-alloc spin succeeds
-        (fx= rc2 60)))))
+        (fx= total 30000)))))
