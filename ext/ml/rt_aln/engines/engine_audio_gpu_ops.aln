@@ -1,0 +1,998 @@
+;;; ext/ml/rt_aln/engines/engine_audio_gpu_ops.aln -- Driver trait, engine state and Whisper GPU pipeline.
+;;;
+;;; The runtime supplies CUDA, cuBLASLt and file operations through AgDriver. A trait keeps effectful
+;;; closures out of engine state, so linking the PTX emitters stays safe. Every command passes run, which
+;;; refuses zero handles, wrapping ranges, device ranges outside the slab and unusable replies. Once a
+;;; fatal CUDA result latches, run makes no later driver call at all, including cleanup and context pop.
+;;; Pipeline launches keep the old engine's kernel order, grids, optional null operands and graph audits.
+
+(module engine_audio_gpu_ops
+  (import engine_audio_gpu_plan :as p)
+  (import ml.math_pure :as mp)
+  (export AgArg make-agarg agarg-kind agarg-with-kind agarg-val agarg-with-val AgNode make-agnode agnode-ty agnode-with-ty agnode-fn agnode-with-fn agnode-gx agnode-with-gx agnode-child agnode-with-child agnode-args agnode-with-args AgLtCand make-agltcand agltcand-algo agltcand-with-algo agltcand-ws agltcand-with-ws agltcand-status agltcand-with-status AgRep make-agrep agrep-st agrep-with-st agrep-val agrep-with-val AgDev make-agdev agdev-cap agdev-with-cap agdev-admitted agdev-with-admitted agdev-quarantined agdev-with-quarantined agdev-lost agdev-with-lost AgGlobal make-agglobal agglobal-proc-fatal agglobal-with-proc-fatal agglobal-devs agglobal-with-devs AgLtPlan make-agltplan agltplan-key agltplan-with-key agltplan-op agltplan-with-op agltplan-ad agltplan-with-ad agltplan-bd agltplan-with-bd agltplan-cd agltplan-with-cd agltplan-algo agltplan-with-algo agltplan-ws agltplan-with-ws agltplan-fused agltplan-with-fused AgGraphRec make-aggraphrec aggraphrec-bucket aggraphrec-with-bucket aggraphrec-beams aggraphrec-with-beams aggraphrec-graph aggraphrec-with-graph aggraphrec-exec aggraphrec-with-exec aggraphrec-valid aggraphrec-with-valid AgEng make-ageng ageng-cfg ageng-with-cfg ageng-plan ageng-with-plan ageng-cudev ageng-with-cudev ageng-arch ageng-with-arch ageng-sms ageng-with-sms ageng-ctx ageng-with-ctx ageng-slab ageng-with-slab ageng-host ageng-with-host ageng-stream ageng-with-stream ageng-lt ageng-with-lt ageng-module ageng-with-module ageng-fns ageng-with-fns ageng-plans ageng-with-plans ageng-graphs ageng-with-graphs ageng-enc-graphs ageng-with-enc-graphs ageng-tmaps ageng-with-tmaps ageng-ev-start ageng-with-ev-start ageng-ev-stop ageng-with-ev-stop ageng-dma ageng-with-dma ageng-poisoned ageng-with-poisoned ageng-loaded ageng-with-loaded ageng-verified ageng-with-verified ageng-gen ageng-with-gen ageng-reserved ageng-with-reserved ageng-held ageng-with-held ageng-retained ageng-with-retained ageng-busy ageng-with-busy ageng-pending-pref ageng-with-pending-pref ageng-woffs ageng-with-woffs ageng-poffs ageng-with-poffs ageng-staged ageng-with-staged AgCx make-agcx agcx-world agcx-with-world agcx-global agcx-with-global agcx-eng agcx-with-eng agcx-st agcx-with-st agcx-worst agcx-with-worst agcx-val agcx-with-val agcx-inside agcx-with-inside AgAudit make-agaudit agaudit-c1 agaudit-with-c1 agaudit-c2 agaudit-with-c2 agaudit-gp agaudit-with-gp agaudit-attn agaudit-with-attn agaudit-ckv agaudit-with-ckv agaudit-mask agaudit-with-mask agaudit-bad agaudit-with-bad ap aq au af ag-global-new ag-eng-blank ag-cx ag-dev-state ag-with-dev ag-latched ag-latch ag-lose-device ag-slab-bytes ag-host-bytes ag-dev-range ag-run ag-drv ag-always ag-vint ag-made ag-clear ag-eng! ag-in-flight ag-enter ag-leave ag-sync ag-word ag-slab-at ag-w ag-p ag-launch ag-memset ag-htod ag-dtoh ag-dtod ag-host-load ag-destroy-plan ag-build-lt ag-destroy-lt ag-lt-run ag-fused ag-left-bias ag-warm-lt ag-launch-init ag-launch-stft ag-launch-mel-norm ag-launch-beam-final ag-run-encoder ag-run-prefill ag-run-step ag-audit-graph ag-audit-encoder ag-init-mel ag-encode-tmaps AgCmd CuInit CuDevCount CuDevGet CuDevAttr CuDevTotal CuPrimRetain CuPrimRelease CuCtxPush CuCtxPop CuMemAlloc CuMemFree CuHostAlloc CuHostFree CuStreamNew CuStreamDel CuStreamSync CuStreamQuery CuCaptureBegin CuCaptureEnd CuGraphInst CuGraphLaunch CuGraphExecDel CuGraphDel CuGraphNodes CuEventNew CuEventDel CuEventRec CuEventSync CuModLoad CuModFn CuFuncGetAttr CuFuncSetAttr CuModUnload CuLaunch CuTmapEncode CuMemset CuHtoD CuDtoH CuDtoD HostLoad LtCreate LtDestroy LtDescCreate LtDescSet LtDescDel LtLayoutCreate LtLayoutDel LtPrefCreate LtPrefSet LtPrefDel LtHeuristic LtCheck LtMatmul FileOpen FileSize FileRead FileClose AgDriver ag-exec)
+
+  ;; ---- driver boundary ----
+
+  ;; One kernel parameter. Kind is p, q, u or f, matching the plan catalog.
+  (struct AgArg (kind str) (val int))
+  ;; Device-pointer kernel parameter.
+  (def ap ((v int)) -> AgArg (make-agarg "p" v))
+  ;; Signed 64-bit kernel parameter.
+  (def aq ((v int)) -> AgArg (make-agarg "q" v))
+  ;; Signed 32-bit kernel parameter.
+  (def au ((v i64)) -> AgArg (make-agarg "u" v))
+  ;; Binary32-bits kernel parameter.
+  (def af ((v i64)) -> AgArg (make-agarg "f" (fxand v 4294967295)))
+  ;; One captured graph node as the driver reports it.
+  (struct AgNode (ty i64) (fn int) (gx i64) (child int) (args (list AgArg)))
+  ;; One cuBLASLt heuristic candidate. Algo is the opaque 64-byte driver value.
+  (struct AgLtCand (algo u8-vec) (ws int) (status i64))
+
+  ;; One CUDA, cuBLASLt or file operation. Handles and addresses are exact integers, copies name the
+  ;; pinned staging address they use, and LtMatmul carries its shape so both sides can check ranges.
+  (data AgCmd
+    (CuInit)
+    (CuDevCount)
+    (CuDevGet (ordinal i64))
+    (CuDevAttr (attr i64) (dev i64))
+    (CuDevTotal (dev i64))
+    (CuPrimRetain (dev i64))
+    (CuPrimRelease (dev i64))
+    (CuCtxPush (ctx int))
+    (CuCtxPop)
+    (CuMemAlloc (n int))
+    (CuMemFree (a int))
+    (CuHostAlloc (n int))
+    (CuHostFree (a int))
+    (CuStreamNew)
+    (CuStreamDel (s int))
+    (CuStreamSync (s int))
+    (CuStreamQuery (s int))
+    (CuCaptureBegin (s int) (mode i64))
+    (CuCaptureEnd (s int))
+    (CuGraphInst (g int))
+    (CuGraphLaunch (e int) (s int))
+    (CuGraphExecDel (e int))
+    (CuGraphDel (g int))
+    (CuGraphNodes (g int))
+    (CuEventNew)
+    (CuEventDel (e int))
+    (CuEventRec (e int) (s int))
+    (CuEventSync (e int))
+    (CuModLoad (ptx str))
+    (CuModFn (m int) (name str))
+    (CuFuncGetAttr (attr i64) (fn int))
+    (CuFuncSetAttr (fn int) (attr i64) (v i64))
+    (CuModUnload (m int))
+    (CuLaunch (fn int) (gx i64) (gy i64) (gz i64) (bx i64) (smem i64) (s int) (args (list AgArg)))
+    (CuTmapEncode (a int) (bh i64))
+    (CuMemset (dst int) (byte i64) (n int) (s int))
+    (CuHtoD (dst int) (pin int) (data u8-vec) (s int))
+    (CuDtoH (pin int) (src int) (n int) (s int))
+    (CuDtoD (dst int) (src int) (n int) (s int))
+    (HostLoad (pin int) (n i64))
+    (LtCreate)
+    (LtDestroy (h int))
+    (LtDescCreate)
+    (LtDescSet (op int) (attr i64) (v int))
+    (LtDescDel (op int))
+    (LtLayoutCreate (rows i64) (cols i64) (ld i64))
+    (LtLayoutDel (x int))
+    (LtPrefCreate)
+    (LtPrefSet (x int) (ws int))
+    (LtPrefDel (x int))
+    (LtHeuristic (h int) (op int) (ad int) (bd int) (cd int) (pref int))
+    (LtCheck (h int) (op int) (ad int) (bd int) (cd int) (algo u8-vec))
+    (LtMatmul (h int) (op int) (a int) (ad int) (b int) (bd int) (c int) (cd int) (algo u8-vec)
+              (ws int) (s int) (m i64) (n i64) (k i64))
+    (FileOpen (path str))
+    (FileSize (fd int))
+    (FileRead (fd int) (off int) (n i64))
+    (FileClose (fd int)))
+  ;; Driver reply: raw status and the operation value.
+  (struct AgRep (st i64) (val any))
+  ;; Runtime driver state. Implementations choose effects, from a pure mock to direct FFI.
+  (trait (AgDriver w !e) (ag-exec ((x w) (cmd AgCmd)) -> (pair AgRep w) !e))
+
+  ;; ---- state ----
+
+  ;; Per-device admission, quarantine and context-lost state.
+  (struct AgDev (cap int) (admitted int) (quarantined int) (lost bool))
+  ;; Process state shared by engines in one runtime value.
+  (struct AgGlobal (proc-fatal bool) (devs (vec AgDev)))
+  ;; Fresh process state with sixteen device slots.
+  (def ag-global-new () -> AgGlobal (make-agglobal nil (vec-make 16 (make-agdev 0 0 0 nil))))
+  ;; One prebuilt cuBLASLt plan, including partial handles while it is being built.
+  (struct AgLtPlan (key p/AgLtKey) (op int) (ad int) (bd int) (cd int) (algo u8-vec) (ws int) (fused bool))
+  ;; One retained CUDA graph and its executable.
+  (struct AgGraphRec (bucket i64) (beams i64) (graph int) (exec int) (valid bool))
+  ;; Complete engine value. Ownership replaces the old per-engine mutex, while busy preserves the
+  ;; public busy status for an adapter that marks an in-progress native call.
+  ;; Staged lists pinned ranges queued but not yet drained, so copies sync only on overwrite.
+  (struct AgEng
+    (cfg p/AgCfg) (plan p/AgPlan) (cudev i64) (arch i64) (sms i64) (ctx int) (slab int) (host int)
+    (stream int) (lt int) (module int) (fns (vec int)) (plans (map str AgLtPlan))
+    (graphs (list AgGraphRec)) (enc-graphs (list AgGraphRec)) (tmaps (list i64)) (ev-start int)
+    (ev-stop int) (dma i64) (poisoned bool) (loaded bool) (verified bool) (gen int) (reserved int)
+    (held bool) (retained bool) (busy bool) (pending-pref int) (woffs (vec int)) (poffs (vec int))
+    (staged (list p/AgSpan)))
+  ;; Engine without driver objects for a planned config.
+  (def ag-eng-blank ((cfg p/AgCfg) (plan p/AgPlan)) -> AgEng
+    (make-ageng cfg plan 0 0 0 0 0 0 0 0 0 (vec-make 61 0) (map) nil nil nil 0 0 0 nil nil nil 0 0 nil nil
+                nil 0 (p/ag-weight-offsets) (p/ag-persist-offsets) nil))
+  ;; Operation context: driver and process state, engine, last and worst raw status, reply value and
+  ;; whether this call pushed the context.
+  (struct (AgCx w) (world w) (global AgGlobal) (eng AgEng) (st i64) (worst i64) (val any) (inside bool))
+  ;; Context at the start of an operation.
+  (def (ag-cx w) ((world w) (g AgGlobal) (e AgEng)) -> (AgCx w) (make-agcx world g e 0 0 nil nil))
+  ;; Device state for an ordinal, with an empty state outside the table.
+  (def ag-dev-state ((g AgGlobal) (d i64)) -> AgDev
+    (if (and (fx>= d 0) (fx< d 16)) (at (agglobal-devs g) d) (make-agdev 0 0 0 nil)))
+  ;; Replaces one device state when the ordinal is in range.
+  (def ag-with-dev ((g AgGlobal) (d i64) (x AgDev)) -> AgGlobal
+    (if (and (fx>= d 0) (fx< d 16)) (agglobal-with-devs g (put (agglobal-devs g) d x)) g))
+  ;; True when a process or device fatal latch blocks this engine.
+  (def ag-latched ((g AgGlobal) (d i64)) -> bool
+    (or (agglobal-proc-fatal g) (agdev-lost (ag-dev-state g d))))
+  ;; Latches a fatal raw status in its proper scope. An out-of-range ordinal has no slot, so a
+  ;; fatal init on it latches the process instead of vanishing and surfacing as -90.
+  (def ag-latch ((g AgGlobal) (d i64) (r i64)) -> AgGlobal
+    (cond
+      ((p/ag-process-fatal r) (agglobal-with-proc-fatal g t))
+      ((and (p/ag-device-fatal r) (fx>= d 0) (fx< d 16))
+       (ag-with-dev g d (agdev-with-lost (ag-dev-state g d) t)))
+      ((p/ag-device-fatal r) (agglobal-with-proc-fatal g t))
+      (t g)))
+  ;; Latches one device after unproven drain, teardown or context restoration.
+  (def ag-lose-device ((g AgGlobal) (d i64)) -> AgGlobal
+    (ag-with-dev g d (agdev-with-lost (ag-dev-state g d) t)))
+
+  ;; ---- checked driver steps ----
+
+  ;; True for a usable exact handle.
+  (def- handle-ok ((x any)) -> bool (and (integerp x) (> x 0) (<= x 18446744073709551615)))
+  ;; True for a POSIX fd, where zero is a valid descriptor and only negatives are absent.
+  (def- fd-ok ((x any)) -> bool (and (integerp x) (>= x 0) (<= x 18446744073709551615)))
+  ;; True for a file operation, whose raw status must never latch CUDA state.
+  (def- file-cmd ((cmd AgCmd)) -> bool
+    (match cmd ((FileOpen _) t) ((FileSize _) t) ((FileRead _ _ _) t) ((FileClose _) t) (_ nil)))
+  ;; True when a range lies inside a nonempty allocation.
+  (def- inside ((a int) (n int) (base int) (size int)) -> bool
+    (and (p/ag-range-valid a n) (p/ag-range-valid base size) (>= a base) (<= (+ a n) (+ base size))))
+  ;; Slab size from the arena plan.
+  (def ag-slab-bytes ((e AgEng)) -> int (p/ag-plan-word (ageng-plan e) 24))
+  ;; Pinned staging size from the arena plan.
+  (def ag-host-bytes ((e AgEng)) -> int (p/ag-plan-word (ageng-plan e) 25))
+  ;; True for a device range inside this engine's slab.
+  (def ag-dev-range ((e AgEng) (a int) (n int)) -> bool (inside a n (ageng-slab e) (ag-slab-bytes e)))
+  ;; True for a pinned range inside this engine's staging buffer.
+  (def- host-range ((e AgEng) (a int) (n int)) -> bool (inside a n (ageng-host e) (ag-host-bytes e)))
+  ;; True when every kernel argument has a representable value.
+  (def- args-basic-ok ((xs (list AgArg))) -> bool
+    (or (null xs)
+        (let* ((x (car xs)) (v (agarg-val x)))
+          (and (cond
+                 ((equal (agarg-kind x) "p") (and (>= v 0) (<= v 18446744073709551615)))
+                 ((equal (agarg-kind x) "q") (and (>= v -9223372036854775808) (<= v 9223372036854775807)))
+                 ((equal (agarg-kind x) "u") (and (>= v -2147483648) (<= v 2147483647)))
+                 ((equal (agarg-kind x) "f") (and (>= v 0) (<= v 4294967295)))
+                 (t nil))
+               (args-basic-ok (cdr xs))))))
+  ;; True when a command is safe to show the driver.
+  (def- cmd-ok ((e AgEng) (cmd AgCmd)) -> bool
+    (match cmd
+      ((CuDevGet d) (and (fx>= d 0) (fx< d 16)))
+      ((CuCtxPush x) (handle-ok x))
+      ((CuMemAlloc n) (and (> n 0) (<= n 18446744073709551616)))
+      ((CuMemFree a) (handle-ok a))
+      ((CuHostAlloc n) (and (> n 0) (<= n 18446744073709551616)))
+      ((CuHostFree a) (handle-ok a))
+      ((CuStreamDel s) (handle-ok s))
+      ((CuStreamSync s) (handle-ok s))
+      ((CuStreamQuery s) (handle-ok s))
+      ((CuCaptureBegin s m) (and (handle-ok s) (fx= m 1)))
+      ((CuCaptureEnd s) (handle-ok s))
+      ((CuGraphInst g) (handle-ok g))
+      ((CuGraphLaunch x s) (and (handle-ok x) (handle-ok s)))
+      ((CuGraphExecDel x) (handle-ok x))
+      ((CuGraphDel g) (handle-ok g))
+      ((CuGraphNodes g) (handle-ok g))
+      ((CuEventDel x) (handle-ok x))
+      ((CuEventRec x s) (and (handle-ok x) (handle-ok s)))
+      ((CuEventSync x) (handle-ok x))
+      ((CuModLoad x) (fx> (len x) 0))
+      ((CuModFn m n) (and (handle-ok m) (fx> (len n) 0)))
+      ((CuFuncGetAttr _ f) (handle-ok f))
+      ((CuFuncSetAttr f _ _) (handle-ok f))
+      ((CuModUnload m) (handle-ok m))
+      ((CuLaunch f gx gy gz bx smem s args)
+       (and (handle-ok f) (handle-ok s) (fx>= gx 1) (fx<= gx 2147483647) (fx>= gy 1) (fx<= gy 65535)
+            (fx>= gz 1) (fx<= gz 65535) (fx>= bx 1) (fx<= bx 1024) (fx>= smem 0) (args-basic-ok args)))
+      ((CuTmapEncode a bh) (and (ag-dev-range e a 192000) (fx> bh 0)))
+      ((CuMemset a b n s) (and (ag-dev-range e a n) (fx>= b 0) (fx<= b 255) (handle-ok s)))
+      ((CuHtoD a h data s)
+       (and (ag-dev-range e a (len data)) (host-range e h (len data)) (handle-ok s)))
+      ((CuDtoH h a n s) (and (host-range e h n) (ag-dev-range e a n) (handle-ok s)))
+      ((CuDtoD a b n s) (and (ag-dev-range e a n) (ag-dev-range e b n) (handle-ok s)))
+      ((HostLoad h n) (and (fx> n 0) (host-range e h n)))
+      ((LtDestroy h) (handle-ok h))
+      ((LtDescSet op _ _) (handle-ok op))
+      ((LtDescDel op) (handle-ok op))
+      ((LtLayoutCreate r c ld) (and (fx> r 0) (fx> c 0) (fx>= ld r)))
+      ((LtLayoutDel x) (handle-ok x))
+      ((LtPrefSet x ws) (and (handle-ok x) (> ws 0)))
+      ((LtPrefDel x) (handle-ok x))
+      ((LtHeuristic h op a b c pref)
+       (and (handle-ok h) (handle-ok op) (handle-ok a) (handle-ok b) (handle-ok c) (handle-ok pref)))
+      ((LtCheck h op a b c algo)
+       (and (handle-ok h) (handle-ok op) (handle-ok a) (handle-ok b) (handle-ok c) (fx= (len algo) 64)))
+      ((LtMatmul h op a ad b bd c cd algo ws s m n k)
+       (and (handle-ok h) (handle-ok op) (handle-ok ad) (handle-ok bd) (handle-ok cd) (handle-ok s)
+            (fx= (len algo) 64) (ag-dev-range e a (* (* n k) 2)) (ag-dev-range e b (* (* m k) 2))
+            (ag-dev-range e c (* (* m n) 2)) (ag-dev-range e ws 33554432)))
+      ((FileOpen x) (and (fx> (len x) 0) (fx< (len x) 4096)))
+      ((FileSize fd) (fd-ok fd))
+      ((FileRead fd off n) (and (fd-ok fd) (>= off 0) (fx> n 0) (fx<= n 33554432)))
+      ((FileClose fd) (fd-ok fd))
+      (_ t)))
+  ;; True when a successful reply has the required handle, range or payload.
+  (def- reply-ok ((cmd AgCmd) (v any)) -> bool
+    (match cmd
+      ((CuMemAlloc n) (and (integerp v) (p/ag-range-valid v n)))
+      ((CuHostAlloc n) (and (integerp v) (p/ag-range-valid v n)))
+      ((CuPrimRetain _) (handle-ok v))
+      ((CuCtxPop) (handle-ok v))
+      ((CuStreamNew) (handle-ok v))
+      ((CuCaptureEnd _) (handle-ok v))
+      ((CuGraphInst _) (handle-ok v))
+      ((CuGraphNodes _) (or (null v) (pairp v)))
+      ((CuEventNew) (handle-ok v))
+      ((CuModLoad _) (handle-ok v))
+      ((CuModFn _ _) (handle-ok v))
+      ((CuTmapEncode _ _) (and (u8-vecp v) (fx= (len v) 128)))
+      ((HostLoad _ n) (and (u8-vecp v) (fx= (len v) n)))
+      ((LtCreate) (handle-ok v))
+      ((LtDescCreate) (handle-ok v))
+      ((LtLayoutCreate _ _ _) (handle-ok v))
+      ((LtPrefCreate) (handle-ok v))
+      ((LtHeuristic _ _ _ _ _ _) (or (null v) (pairp v)))
+      ((FileOpen _) (fd-ok v))
+      ((FileRead _ _ n) (and (u8-vecp v) (fx= (len v) n)))
+      ((CuDevCount) (integerp v))
+      ((CuDevGet _) (integerp v))
+      ((CuDevAttr _ _) (integerp v))
+      ((CuDevTotal _) (and (integerp v) (> v 0)))
+      ((CuFuncGetAttr _ _) (integerp v))
+      ((LtCheck _ _ _ _ _ _) (and (integerp v) (>= v 0)))
+      ((FileSize _) (and (integerp v) (>= v 0)))
+      (_ t)))
+  ;; True for a stream query command.
+  (def- query-cmd ((cmd AgCmd)) -> bool (match cmd ((CuStreamQuery _) t) (_ nil)))
+  ;; Performs one checked command. A latched fatal scope is an absolute no-call boundary for CUDA,
+  ;; returning -200 so callers never mistake a skip for success. File ops are not CUDA calls, so
+  ;; they still run (notably FileClose after a fatal upload sync). Query 600 is NOT_READY, not error.
+  (def (ag-run w !e :where (AgDriver w !e)) ((cmd AgCmd) (c (AgCx w))) -> (AgCx w) !e
+    (let ((d (p/agcfg-device (ageng-cfg (agcx-eng c)))))
+      (cond
+        ((and (ag-latched (agcx-global c) d) (not (file-cmd cmd))) (agcx-with-st c -200))
+        ((not (cmd-ok (agcx-eng c) cmd)) (agcx-with-val (agcx-with-st c -1) nil))
+        (t
+         (let* ((r (ag-exec (agcx-world c) cmd)) (rep (car r)) (raw (agrep-st rep)) (v (agrep-val rep))
+                (st0 (if (and (fx= raw 0) (not (reply-ok cmd v))) -1 raw))
+                (st (if (and (query-cmd cmd) (fx= st0 600)) 0 st0))
+                (io (file-cmd cmd)))
+           (make-agcx (cdr r) (if io (agcx-global c) (ag-latch (agcx-global c) d st))
+                      (agcx-eng c) st
+                      (if io (agcx-worst c) (p/ag-merge-err (agcx-worst c) (if (fx> st 0) st 0)))
+                      v (agcx-inside c)))))))
+  ;; Performs a command only while the operation is still successful.
+  (def (ag-drv w !e :where (AgDriver w !e)) ((cmd AgCmd) (c (AgCx w))) -> (AgCx w) !e
+    (if (fx= (agcx-st c) 0) (ag-run cmd c) c))
+  ;; Performs cleanup after a nonfatal failure, retaining the worst raw status.
+  (def (ag-always w !e :where (AgDriver w !e)) ((cmd AgCmd) (c (AgCx w))) -> (AgCx w) !e (ag-run cmd c))
+  ;; Integer reply, or zero.
+  (def (ag-vint w) ((c (AgCx w))) -> int (let ((v (agcx-val c))) (if (integerp v) v 0)))
+  ;; Handle made by a successful step, or zero.
+  (def (ag-made w) ((c (AgCx w))) -> int (if (fx= (agcx-st c) 0) (ag-vint c) 0))
+  ;; Clears the current status without forgetting the worst error.
+  (def (ag-clear w) ((c (AgCx w))) -> (AgCx w) (agcx-with-st c 0))
+  ;; Replaces the engine in a context.
+  (def (ag-eng! w) ((c (AgCx w)) (e AgEng)) -> (AgCx w) (agcx-with-eng c e))
+  ;; Marks queued DMA before an asynchronous command can fail.
+  (def (ag-in-flight w) ((c (AgCx w))) -> (AgCx w)
+    (ag-eng! c (ageng-with-dma (agcx-eng c) (p/ag-dma-in-flight))))
+  ;; Pushes the engine context once for this call.
+  (def (ag-enter w !e :where (AgDriver w !e)) ((c (AgCx w))) -> (AgCx w) !e
+    (if (agcx-inside c) c
+      (let ((d (ag-run (CuCtxPush (ageng-ctx (agcx-eng c))) c)))
+        (agcx-with-inside d (fx= (agcx-st d) 0)))))
+  ;; Pops a context this call pushed. Fatal latches stop even this call, and a mismatch loses the device.
+  (def (ag-leave w !e :where (AgDriver w !e)) ((c (AgCx w))) -> (AgCx w) !e
+    (let ((d (p/agcfg-device (ageng-cfg (agcx-eng c)))))
+      (if (or (not (agcx-inside c)) (ag-latched (agcx-global c) d))
+        c
+        (let* ((old (agcx-st c)) (x (ag-run (CuCtxPop) c))
+               (ok (and (fx= (agcx-st x) 0) (= (ag-vint x) (ageng-ctx (agcx-eng c))))))
+          (if ok (agcx-with-inside (agcx-with-st x old) nil)
+            (agcx-with-inside (agcx-with-global (agcx-with-st x (if (fx= (agcx-st x) 0) -200 (agcx-st x)))
+                                                (ag-lose-device (agcx-global x) d)) nil))))))
+  ;; Synchronizes the engine stream and marks DMA drained only on success. A proven sync clears
+  ;; staged, so later copies see an empty byte set and never drain for work already complete.
+  (def (ag-sync w !e :where (AgDriver w !e)) ((c (AgCx w))) -> (AgCx w) !e
+    (let ((d (ag-drv (CuStreamSync (ageng-stream (agcx-eng c))) c)))
+      (if (fx= (agcx-st d) 0)
+        (let ((e (ageng-with-staged (agcx-eng d) nil))) (ag-eng! d (ageng-with-dma e (p/ag-dma-drained))))
+        d)))
+
+  ;; ---- addresses and launches ----
+
+  ;; Plan word for this context's engine.
+  (def (ag-word w) ((c (AgCx w)) (i i64)) -> int (p/ag-plan-word (ageng-plan (agcx-eng c)) i))
+  ;; Slab address at a plan offset.
+  (def (ag-slab-at w) ((c (AgCx w)) (off int)) -> int (+ (ageng-slab (agcx-eng c)) off))
+  ;; Fused weight address by index.
+  (def (ag-w w) ((c (AgCx w)) (i i64)) -> int
+    (+ (+ (ageng-slab (agcx-eng c)) (ag-word c 6)) (at (ageng-woffs (agcx-eng c)) i)))
+  ;; Persistent array address by index.
+  (def (ag-p w) ((c (AgCx w)) (i i64)) -> int
+    (+ (+ (ageng-slab (agcx-eng c)) (ag-word c 10)) (at (ageng-poffs (agcx-eng c)) i)))
+  ;; Checks arguments against the catalog, including slab pointers and exact nullable operands.
+  (def- args-ok ((e AgEng) (k i64) (sig str) (xs (list AgArg)) (i i64)) -> bool
+    (cond
+      ((fx>= i (len sig)) (null xs))
+      ((null xs) nil)
+      (t
+       (let ((x (car xs)) (want (sub sig i (fx+ i 1))))
+         (and (equal (agarg-kind x) want)
+              (or (not (equal want "p"))
+                  (if (= (agarg-val x) 0) (p/ag-kernel-nullable k i) (ag-dev-range e (agarg-val x) 1)))
+              (args-ok e k sig (cdr xs) (fx+ i 1)))))))
+  ;; Launches one catalog kernel after checking its signature and block limit.
+  (def (ag-launch w !e :where (AgDriver w !e)) ((k i64) (gx i64) (gy i64) (gz i64) (bx i64) (smem i64)
+                                                (args (list AgArg)) (c (AgCx w))) -> (AgCx w) !e
+    (cond
+      ((not (fx= (agcx-st c) 0)) c)
+      ((or (fx< k 0) (fx>= k 61) (fx> bx (p/ag-kernel-maxntid k))
+           (not (args-ok (agcx-eng c) k (at (p/ag-kernel-sigs) k) args 0)))
+       (agcx-with-st c -1))
+      (t (ag-drv (CuLaunch (at (ageng-fns (agcx-eng c)) k) gx gy gz bx smem
+                           (ageng-stream (agcx-eng c)) args) (ag-in-flight c)))))
+  ;; Queues a device memset.
+  (def (ag-memset w !e :where (AgDriver w !e)) ((a int) (n int) (c (AgCx w))) -> (AgCx w) !e
+    (if (fx= (agcx-st c) 0)
+      (ag-drv (CuMemset a 0 n (ageng-stream (agcx-eng c))) (ag-in-flight c)) c))
+  ;; True when a span overlaps any in-flight staged range.
+  (def- staged-hit ((xs (list p/AgSpan)) (s p/AgSpan)) -> bool
+    (and (not (null xs)) (or (p/ag-spans-overlap s (car xs)) (staged-hit (cdr xs) s))))
+  ;; True when a copy must drain before overwriting bytes still in use.
+  (def- need-drain ((e AgEng) (a int) (n int)) -> bool
+    (and (fx= (ageng-dma e) (p/ag-dma-in-flight))
+         (staged-hit (ageng-staged e) (p/make-agspan a n))))
+  ;; Records one queued staged range after a successful copy.
+  (def- (record-staged w) ((c (AgCx w)) (a int) (n int)) -> (AgCx w)
+    (if (fx= (agcx-st c) 0)
+      (ag-eng! c (ageng-with-staged (agcx-eng c)
+                                    (cons (p/make-agspan a n) (ageng-staged (agcx-eng c))))) c))
+  ;; Queues bytes through pinned staging, syncing only on overwrite of in-flight bytes.
+  (def (ag-htod w !e :where (AgDriver w !e)) ((a int) (off int) (data u8-vec) (c (AgCx w))) -> (AgCx w) !e
+    (if (and (fx= (agcx-st c) 0) (fx> (len data) 0))
+      (let* ((host (+ (ageng-host (agcx-eng c)) off)) (n (len data))
+             (d (if (need-drain (agcx-eng c) host n) (ag-sync c) c)))
+        (if (fx= (agcx-st d) 0)
+          (let ((q (ag-drv (CuHtoD a host data (ageng-stream (agcx-eng d))) (ag-in-flight d))))
+            (record-staged q host n)) d)) c))
+  ;; Queues a device range into pinned staging, syncing only on overwrite of in-flight bytes.
+  (def (ag-dtoh w !e :where (AgDriver w !e)) ((off int) (a int) (n int) (c (AgCx w))) -> (AgCx w) !e
+    (if (fx= (agcx-st c) 0)
+      (let* ((host (+ (ageng-host (agcx-eng c)) off))
+             (d (if (need-drain (agcx-eng c) host n) (ag-sync c) c)))
+        (if (fx= (agcx-st d) 0)
+          (let ((q (ag-drv (CuDtoH host a n (ageng-stream (agcx-eng d))) (ag-in-flight d))))
+            (record-staged q host n)) d)) c))
+  ;; Queues a device-to-device copy.
+  (def (ag-dtod w !e :where (AgDriver w !e)) ((a int) (b int) (n int) (c (AgCx w))) -> (AgCx w) !e
+    (if (fx= (agcx-st c) 0)
+      (ag-drv (CuDtoD a b n (ageng-stream (agcx-eng c))) (ag-in-flight c)) c))
+  ;; Reads pinned bytes after a proven drain. An existing failure (for example -4) is kept;
+  ;; only a clean read while work runs reports -1.
+  (def (ag-host-load w !e :where (AgDriver w !e)) ((off int) (n i64) (c (AgCx w))) -> (AgCx w) !e
+    (cond
+      ((not (fx= (agcx-st c) 0)) c)
+      ((fx= (ageng-dma (agcx-eng c)) (p/ag-dma-in-flight))
+       (agcx-with-st c -1))
+      (t (ag-drv (HostLoad (+ (ageng-host (agcx-eng c)) off) n) c))))
+
+  ;; ---- cuBLASLt plan cache ----
+
+  ;; Finds a plan by exact key in constant time.
+  (def- find-plan ((xs (map str AgLtPlan)) (k p/AgLtKey)) -> (? AgLtPlan)
+    (let ((x (map-get xs (p/ag-lt-key-str k)))) (if (null x) nil x)))
+  ;; Stores a plan in the context engine map under its exact key.
+  (def- (put-plan w) ((c (AgCx w)) (x AgLtPlan)) -> (AgCx w)
+    (ag-eng! c (ageng-with-plans (agcx-eng c)
+                                 (put (ageng-plans (agcx-eng c)) (p/ag-lt-key-str (agltplan-key x)) x))))
+  ;; Current version of a plan from engine state.
+  (def- (plan-of w) ((c (AgCx w)) (k p/AgLtKey)) -> AgLtPlan
+    (let ((x (find-plan (ageng-plans (agcx-eng c)) k)))
+      (if (null x) (make-agltplan k 0 0 0 0 (u8-vec-make 64 0) 0 nil) x)))
+  ;; Destroys one nonzero descriptor handle.
+  (def- (del-handle w !e :where (AgDriver w !e)) ((cmd AgCmd) (h int) (c (AgCx w))) -> (AgCx w) !e
+    (if (= h 0) c (ag-run cmd c)))
+  ;; Destroys a plan's descriptors in reverse creation order.
+  (def (ag-destroy-plan w !e :where (AgDriver w !e)) ((k p/AgLtKey) (c (AgCx w))) -> (AgCx w) !e
+    (let* ((x (plan-of c k)) (a (del-handle (LtLayoutDel (agltplan-cd x)) (agltplan-cd x) c))
+           (cd (if (fx= (agcx-st a) 0) 0 (agltplan-cd x)))
+           (b (if (fx= (agcx-st a) 0) (del-handle (LtLayoutDel (agltplan-bd x)) (agltplan-bd x) a) a))
+           (bd (if (fx= (agcx-st b) 0) 0 (agltplan-bd x)))
+           (d (if (fx= (agcx-st b) 0) (del-handle (LtLayoutDel (agltplan-ad x)) (agltplan-ad x) b) b))
+           (ad (if (fx= (agcx-st d) 0) 0 (agltplan-ad x)))
+           (e (if (fx= (agcx-st d) 0) (del-handle (LtDescDel (agltplan-op x)) (agltplan-op x) d) d))
+           (op (if (fx= (agcx-st e) 0) 0 (agltplan-op x))))
+      (put-plan e (make-agltplan k op ad bd cd (u8-vec-make 64 0) 0 nil))))
+  ;; Tries heuristic candidates until one checks within the workspace.
+  (def- (pick-cand w !e :where (AgDriver w !e)) ((xs (list AgLtCand)) (x AgLtPlan) (c (AgCx w))) -> (AgCx w) !e
+    (cond
+      ((null xs) (agcx-with-st c -4))
+      ((or (not (fx= (agltcand-status (car xs)) 0)) (> (agltcand-ws (car xs)) 33554432)
+           (not (fx= (len (agltcand-algo (car xs))) 64)))
+       (pick-cand (cdr xs) x c))
+      (t
+       (let ((d (ag-run (LtCheck (ageng-lt (agcx-eng c)) (agltplan-op x) (agltplan-ad x) (agltplan-bd x)
+                                 (agltplan-cd x) (agltcand-algo (car xs))) (ag-clear c))))
+         (cond
+           ((ag-latched (agcx-global d) (p/agcfg-device (ageng-cfg (agcx-eng d)))) d)
+           ((and (fx= (agcx-st d) 0) (<= (ag-vint d) 33554432))
+            (put-plan d (agltplan-with-ws (agltplan-with-algo x (agltcand-algo (car xs))) (ag-vint d))))
+           (t (pick-cand (cdr xs) x (ag-clear d))))))))
+  ;; Builds one descriptor set and selects the first checked heuristic algorithm.
+  (def- (build-attempt w !e :where (AgDriver w !e)) ((k p/AgLtKey) (fused bool) (c0 (AgCx w))) -> (AgCx w) !e
+    (let* ((a (ag-drv (LtDescCreate) c0))
+           (c1 (put-plan a (make-agltplan k (ag-made a) 0 0 0 (u8-vec-make 64 0) 0 fused)))
+           (op (ag-made a))
+           (c2 (->> c1 (ag-drv (LtDescSet op 3 1)) (ag-drv (LtDescSet op 4 0))))
+           (c3 (if fused (->> c2 (ag-drv (LtDescSet op 7 4)) (ag-drv (LtDescSet op 26 2))) c2))
+           (d1 (ag-drv (LtLayoutCreate (p/agltkey-k k) (p/agltkey-n k) (p/agltkey-k k)) c3))
+           (c4 (put-plan d1 (agltplan-with-ad (plan-of d1 k) (ag-made d1))))
+           (d2 (ag-drv (LtLayoutCreate (p/agltkey-k k) (p/agltkey-m k) (p/agltkey-k k)) c4))
+           (c5 (put-plan d2 (agltplan-with-bd (plan-of d2 k) (ag-made d2))))
+           (d3 (ag-drv (LtLayoutCreate (p/agltkey-n k) (p/agltkey-m k) (p/agltkey-n k)) c5))
+           (c6 (put-plan d3 (agltplan-with-cd (plan-of d3 k) (ag-made d3))))
+           (d4 (ag-drv (LtPrefCreate) c6))
+           (c7 (ag-eng! d4 (ageng-with-pending-pref (agcx-eng d4) (ag-made d4))))
+           (c8 (ag-drv (LtPrefSet (ageng-pending-pref (agcx-eng c7)) 33554432) c7))
+           (x (plan-of c8 k))
+           (d5 (ag-drv (LtHeuristic (ageng-lt (agcx-eng c8)) (agltplan-op x) (agltplan-ad x)
+                                    (agltplan-bd x) (agltplan-cd x) (ageng-pending-pref (agcx-eng c8))) c8))
+           (cands (if (and (fx= (agcx-st d5) 0) (or (null (agcx-val d5)) (pairp (agcx-val d5)))) (agcx-val d5) nil))
+           (orig (agcx-st d5))
+           (rawdel (if (> (ageng-pending-pref (agcx-eng d5)) 0)
+                 (ag-run (LtPrefDel (ageng-pending-pref (agcx-eng d5))) d5) d5))
+           (delok (fx= (agcx-st rawdel) 0))
+           (tmp (if delok (ag-eng! rawdel (ageng-with-pending-pref (agcx-eng rawdel) 0)) rawdel))
+           (c9 (if (fx= orig 0) tmp (agcx-with-st tmp orig))))
+      (if (not (fx= (agcx-st c9) 0)) c9 (pick-cand cands (plan-of c9 k) c9))))
+  ;; Builds one shape, falling back from fused bias only after complete cleanup.
+  (def- (build-key w !e :where (AgDriver w !e)) ((k p/AgLtKey) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (not (fx= (agcx-st c) 0)) (fx>= (len (ageng-plans (agcx-eng c))) 512))
+      (if (fx= (agcx-st c) 0) (agcx-with-st c -4) c)
+      (let* ((c0 (put-plan c (make-agltplan k 0 0 0 0 (u8-vec-make 64 0) 0 nil)))
+             (a (build-attempt k (fx= (p/agltkey-bias k) 1) c0)))
+        (cond
+          ((fx= (agcx-st a) 0) a)
+          ((or (ag-latched (agcx-global a) (p/agcfg-device (ageng-cfg (agcx-eng a))))
+               (not (fx= (p/agltkey-bias k) 1)) (> (ageng-pending-pref (agcx-eng a)) 0)) a)
+          (t (let ((d (ag-destroy-plan k (ag-clear a))))
+               (if (fx= (agcx-st d) 0) (build-attempt k nil d) d)))))))
+  ;; Builds shapes in order.
+  (def- (build-keys w !e :where (AgDriver w !e)) ((xs (list p/AgLtKey)) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (null xs) (not (fx= (agcx-st c) 0))) c (build-keys (cdr xs) (build-key (car xs) c))))
+  ;; Builds every reachable cuBLASLt plan before graph capture.
+  (def (ag-build-lt w !e :where (AgDriver w !e)) ((c (AgCx w))) -> (AgCx w) !e
+    (build-keys (p/ag-lt-shapes (p/agcfg-max-batch (ageng-cfg (agcx-eng c)))
+                                (p/agcfg-max-beams (ageng-cfg (agcx-eng c)))) c))
+  ;; Destroys pending preference and plans. The first failure retains the rest for quarantine.
+  (def (ag-destroy-lt w !e :where (AgDriver w !e)) ((c0 (AgCx w))) -> (AgCx w) !e
+    (let* ((a (if (> (ageng-pending-pref (agcx-eng c0)) 0)
+                (ag-run (LtPrefDel (ageng-pending-pref (agcx-eng c0))) c0) c0))
+           (c (if (fx= (agcx-st a) 0) (ag-eng! a (ageng-with-pending-pref (agcx-eng a) 0)) a)))
+      (destroy-plans (map-keys (ageng-plans (agcx-eng c))) c)))
+  ;; Destroys plans until one fails.
+  (def- (destroy-plans w !e :where (AgDriver w !e)) ((ks (list str)) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (null ks) (not (fx= (agcx-st c) 0))) c
+      (let ((x (map-get (ageng-plans (agcx-eng c)) (car ks))))
+        (destroy-plans (cdr ks) (if (null x) c (ag-destroy-plan (agltplan-key x) c))))))
+  ;; Runs a chosen plan over explicit operands.
+  (def- (matmul w !e :where (AgDriver w !e)) ((x AgLtPlan) (input int) (weight int) (bias int) (out int)
+                                              (c (AgCx w))) -> (AgCx w) !e
+    (let* ((k (agltplan-key x))
+           (a (if (and (agltplan-fused x) (> bias 0))
+                (ag-drv (LtDescSet (agltplan-op x) 8 bias) c) c))
+           (d (if (fx= (agcx-st a) 0)
+                (ag-drv (LtMatmul (ageng-lt (agcx-eng a)) (agltplan-op x) weight (agltplan-ad x) input
+                                  (agltplan-bd x) out (agltplan-cd x) (agltplan-algo x)
+                                  (ag-slab-at a (ag-word a 22)) (ageng-stream (agcx-eng a))
+                                  (p/agltkey-m k) (p/agltkey-n k) (p/agltkey-k k))
+                        (ag-in-flight a)) a)))
+      (agcx-with-val d (agltplan-fused x))))
+  ;; Runs a prebuilt FP16 TN GEMM. A cache miss fails closed, and val says whether bias was fused.
+  (def (ag-lt-run w !e :where (AgDriver w !e)) ((input int) (weight int) (bias int) (out int)
+                                                (m i64) (n i64) (k i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (not (fx= (agcx-st c) 0)) c
+      (let ((x (find-plan (ageng-plans (agcx-eng c)) (p/make-agltkey m n k (if (= bias 0) 0 1)))))
+        (if (null x) (agcx-with-st c -4) (matmul x input weight bias out c)))))
+  ;; True when the last GEMM fused its bias.
+  (def (ag-fused w) ((c (AgCx w))) -> bool (eq (agcx-val c) t))
+  ;; Optional bias left for a following kernel.
+  (def (ag-left-bias w) ((c (AgCx w)) (bias int)) -> int (if (ag-fused c) 0 bias))
+  ;; Warms plans over zeroed in-bounds slab ranges.
+  (def- (warm-plans w !e :where (AgDriver w !e)) ((ks (list str)) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (null ks) (not (fx= (agcx-st c) 0))) c
+      (let ((x (map-get (ageng-plans (agcx-eng c)) (car ks))))
+        (if (null x) (warm-plans (cdr ks) c)
+          (let* ((k (agltplan-key x)) (work (ag-slab-at c (ag-word c 16)))
+                 (out (+ work (p/ag-align256 (* (* (p/agltkey-m k) (p/agltkey-k k)) 2)))))
+            (warm-plans (cdr ks) (matmul x work (ag-slab-at c (ag-word c 6))
+                                         (if (fx= (p/agltkey-bias k) 1) (ag-slab-at c (ag-word c 6)) 0) out c)))))))
+  ;; Warms every cuBLASLt plan once before capture.
+  (def (ag-warm-lt w !e :where (AgDriver w !e)) ((c (AgCx w))) -> (AgCx w) !e
+    (warm-plans (map-keys (ageng-plans (agcx-eng c))) c))
+
+  ;; ---- kernel launchers ----
+
+  ;; Initializes a binary32 array.
+  (def (ag-launch-init w !e :where (AgDriver w !e)) ((dst int) (bits i64) (n i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 0 (p/ag-cdiv n 256) 1 1 256 0 (list (ap dst) (af bits) (au n)) c))
+  ;; Runs STFT and log-Mel, with a nullable output in Pass 1.
+  (def (ag-launch-stft w !e :where (AgDriver w !e))
+    ((pcm int) (out int) (mmax int) (total int) (org int) (halo i64) (stride i64) (nf i64) (mb i64)
+     (base i64) (ostride i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 1 (if (fx> nf 0) nf 1) mb 1 256 0
+               (list (ap pcm) (ap (ag-p c 0)) (ap (ag-p c 1)) (ap (ag-p c 2)) (ap (ag-p c 3)) (ap out)
+                     (ap mmax) (ap (ag-p c 5)) (aq total) (aq org) (au halo) (au stride) (au nf)
+                     (au base) (au ostride)) c))
+  ;; Normalizes log-Mel to FP16.
+  (def (ag-launch-mel-norm w !e :where (AgDriver w !e))
+    ((lm int) (mm int) (bits i64) (use i64) (out int) (base i64) (mb i64) (vf i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 2 (p/ag-cdiv (fx* mb 384000) 256) 1 1 256 0
+               (list (ap lm) (ap mm) (af bits) (au use) (ap out) (au base) (au mb) (au vf)) c))
+  ;; Builds one convolution im2col matrix.
+  (def- (launch-im2col w !e :where (AgDriver w !e)) ((k i64) (src int) (col int) (base i64) (mb i64)
+                                                      (batch i64) (total i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch k (p/ag-cdiv total 256) 1 1 256 0
+               (list (ap src) (ap col) (au base) (au mb) (au batch)) c))
+  ;; Applies GELU with optional bias and positions.
+  (def- (launch-gelu w !e :where (AgDriver w !e)) ((x int) (bias int) (pos int) (rows i64) (cols i64)
+                                                    (rpi i64) (base i64) (batch i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 5 (p/ag-cdiv (fx/ (fx* rows cols) 8) 256) 1 1 256 0
+               (list (ap x) (ap bias) (ap pos) (ap (ag-p c 5)) (au rows) (au cols) (au rpi) (au base)
+                     (au batch)) c))
+  ;; Residual layer norm, clamped only for encoder layers.
+  (def- (launch-ln w !e :where (AgDriver w !e)) ((clamp bool) (res int) (del int) (db int) (g int) (b int)
+                                                  (out int) (live int) (rows i64) (rpi i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch (if clamp 7 6) (p/ag-cdiv rows 8) 1 1 256 0
+               (list (ap res) (ap del) (ap db) (ap g) (ap b) (ap out) (ap (ag-p c 5)) (ap live)
+                     (au rows) (au rpi)) c))
+  ;; Residual add with the same clamp choice.
+  (def- (launch-res w !e :where (AgDriver w !e)) ((clamp bool) (res int) (del int) (bias int) (live int)
+                                                   (rows i64) (rpi i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch (if clamp 9 8) (p/ag-cdiv rows 8) 1 1 256 0
+               (list (ap res) (ap del) (ap bias) (ap (ag-p c 5)) (ap live) (au rows) (au rpi)) c))
+  ;; Splits fused QKV.
+  (def- (launch-qkv w !e :where (AgDriver w !e)) ((x int) (bias int) (q int) (k int) (v int) (b i64)
+                                                   (s i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 10 (p/ag-cdiv (fx* (fx* b s) 480) 256) 1 1 256 0
+               (list (ap x) (ap bias) (ap q) (ap k) (ap v) (ap (ag-p c 5)) (au b) (au s)) c))
+  ;; Transposes decoder queries.
+  (def- (launch-qtrans w !e :where (AgDriver w !e)) ((x int) (bias int) (out int) (b i64) (s i64)
+                                                      (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 11 (p/ag-cdiv (fx* (fx* b s) 1280) 256) 1 1 256 0
+               (list (ap x) (ap bias) (ap out) (ap (ag-p c 5)) (au b) (au s)) c))
+  ;; Scatters one cross-KV layer.
+  (def- (launch-cross-kv w !e :where (AgDriver w !e)) ((x int) (bias int) (dst int) (b i64) (max-b i64)
+                                                        (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 12 (p/ag-cdiv (fx* b 480000) 256) 1 1 256 0
+               (list (ap x) (ap bias) (ap dst) (ap (ag-p c 5)) (au b) (au max-b)) c))
+  ;; FlashAttention-2 for encoder or prefill.
+  (def- (launch-fa2 w !e :where (AgDriver w !e))
+    ((causal bool) (q int) (k int) (v int) (o int) (b i64) (sq i64) (sqr i64) (skv i64) (skvr i64)
+     (kvbs int) (kvhs int) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch (if causal 16 15) (p/ag-cdiv sq 64) 20 b 128 0
+               (list (ap q) (ap k) (ap v) (ap o) (ap (ag-p c 5)) (au b) (au sq) (au sqr) (au skv)
+                     (au skvr) (aq kvbs) (aq kvhs)) c))
+  ;; Index of a TMA bucket, or negative one.
+  (def- tmap-index ((xs (list i64)) (b i64) (i i64)) -> i64
+    (cond ((null xs) -1) ((fx= (car xs) b) i) (t (tmap-index (cdr xs) b (fx+ i 1)))))
+  ;; Hopper FlashAttention-3 encoder attention over retained TensorMaps.
+  (def- (launch-fa3 w !e :where (AgDriver w !e)) ((idx i64) (out int) (b i64) (c (AgCx w))) -> (AgCx w) !e
+    (let* ((tiles (fx* (fx* b 20) 12)) (sms (if (fx> (ageng-sms (agcx-eng c)) 0) (ageng-sms (agcx-eng c)) 132))
+           (base (+ (ag-p c 30) (* idx 384))))
+      (ag-launch 17 (if (fx< tiles sms) tiles sms) 1 1 384 114752
+                 (list (ap base) (ap (+ base 128)) (ap (+ base 256)) (ap out) (ap (ag-p c 5)) (au b)
+                       (au tiles)) c)))
+  ;; Embeds tokens and positions.
+  (def- (launch-embed w !e :where (AgDriver w !e)) ((tok int) (out int) (pos int) (live int) (b i64)
+                                                     (br i64) (sb i64) (sr i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 13 (fx* b sb) 1 1 256 0
+               (list (ap tok) (ap (ag-w c 7)) (ap (ag-w c 8)) (ap out) (ap pos) (ap live) (au b) (au br)
+                     (au sb) (au sr)) c))
+  ;; Scatters prefill self-KV.
+  (def- (launch-pfx-kv w !e :where (AgDriver w !e)) ((k int) (v int) (dst int) (b i64) (bm i64) (sb i64)
+                                                      (sr i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 14 (p/ag-cdiv (fx* (fx* (fx* b bm) sr) 1280) 256) 1 1 256 0
+               (list (ap k) (ap v) (ap dst) (au b) (au bm) (au sb) (au sr)) c))
+
+  ;; Logit processing, greedy or beam step, and counter advance in graph-safe order.
+  (def- (launch-logit-step w !e :where (AgDriver w !e)) ((logits int) (pv int) (pf int) (b i64) (bm i64)
+                                                          (r i64) (c0 (AgCx w))) -> (AgCx w) !e
+    (let* ((a (ag-launch 24 r 1 1 256 0
+                         (list (ap logits) (ap (ag-p c0 4)) (ap (ag-p c0 21)) (ap (ag-p c0 22))
+                               (ap (ag-p c0 27)) (ap (ag-p c0 6)) (ap (ag-p c0 9)) (ap (ag-p c0 28))
+                               (ap (ag-p c0 5)) (au r) (au bm)) c0))
+           (b1 (if (fx= bm 1)
+                 (ag-launch 25 b 1 1 256 0
+                            (list (ap logits) (ap (ag-p a 10)) (ap (ag-p a 11)) (ap (ag-p a 12))
+                                  (ap (ag-p a 13)) (ap (ag-p a 21)) (ap (ag-p a 6)) (ap (ag-p a 7))
+                                  (ap (ag-p a 8)) (ap (ag-p a 9)) (ap (ag-p a 28))) a)
+                 (let* ((x (ag-launch 28 64 b 1 256 0
+                                      (list (ap logits) (ap (ag-p a 19)) (ap (ag-p a 20)) (ap (ag-p a 27))
+                                            (ap (ag-p a 6)) (ap (ag-p a 9)) (ap (ag-p a 28)) (ap pv)
+                                            (ap pf) (au bm)) a))
+                        (y (ag-launch 29 b 1 1 256 0
+                                      (list (ap pv) (ap pf) (ap (ag-p x 15)) (ap (ag-p x 16))
+                                            (ap (ag-p x 17)) (ap (ag-p x 18)) (ap (ag-p x 19))
+                                            (ap (ag-p x 20)) (ap (ag-p x 21)) (ap (ag-p x 22))
+                                            (ap (ag-p x 23)) (ap (ag-p x 24)) (ap (ag-p x 25))
+                                            (ap (ag-p x 26)) (ap (ag-p x 10)) (ap (ag-p x 6))
+                                            (ap (ag-p x 7)) (ap (ag-p x 27)) (ap (ag-p x 8))
+                                            (ap (ag-p x 9)) (ap (ag-p x 28)) (au bm)) x)))
+                   (ag-launch 27 1 1 1 1 0 (list (ap (ag-p y 27))) y)))))
+      (ag-launch 26 1 1 1 1 0 (list (ap (ag-p b1 8)) (ap (ag-p b1 9)) (ap (ag-p b1 28))) b1)))
+  ;; Finalizes beam hypotheses into output arrays.
+  (def (ag-launch-beam-final w !e :where (AgDriver w !e)) ((b i64) (bm i64) (bits i64) (c (AgCx w)))
+    -> (AgCx w) !e
+    (ag-launch 30 b 1 1 32 0
+               (list (ap (ag-p c 23)) (ap (ag-p c 24)) (ap (ag-p c 25)) (ap (ag-p c 26)) (ap (ag-p c 17))
+                     (ap (ag-p c 18)) (ap (ag-p c 19)) (ap (ag-p c 20)) (ap (ag-p c 27)) (ap (ag-p c 9))
+                     (ap (ag-p c 11)) (ap (ag-p c 12)) (ap (ag-p c 13)) (au b) (au bm) (af bits)) c))
+
+  ;; ---- encoder ----
+
+  ;; Convolution microbatches for one of the two frontend convolutions.
+  (def- (conv-loop w !e :where (AgDriver w !e)) ((second bool) (h0 int) (h1 int) (col int) (base i64)
+                                                  (batch i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (fx>= base batch) (not (fx= (agcx-st c) 0))) c
+      (let* ((rem (fx- batch base)) (mb (p/ag-next-mb rem))
+             (a (launch-im2col (if second 4 3) (if second h1 h0) col base mb batch
+                               (fx* mb (if second 5760000 1152000)) c))
+             (dst (if second (+ h0 (* (* base 1500) 2560)) (+ h1 (* (* base 3000) 2560))))
+             (bias (ag-w a (if second 3 1)))
+             (b (ag-lt-run col (ag-w a (if second 2 0)) bias dst (fx* mb (if second 1500 3000)) 1280
+                           (if second 3840 384) a))
+             (d (launch-gelu dst (ag-left-bias b bias) (if second (ag-w b 4) 0)
+                             (fx* mb (if second 1500 3000)) 1280 (if second 1500 3000) base batch b)))
+        (conv-loop second h0 h1 col (fx+ base (if (fx< rem mb) rem mb)) batch d))))
+  ;; Encoder layers from l through 31.
+  (def- (enc-layers w !e :where (AgDriver w !e))
+    ((l i64) (h0 int) (norm int) (qkv int) (q int) (k int) (v int) (o int) (br i64) (b i64) (m i64)
+     (tmap i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (fx>= l 32) (not (fx= (agcx-st c) 0))) c
+      (let* ((a (launch-ln nil h0 0 0 (ag-w c (p/ag-w-enc l 0)) (ag-w c (p/ag-w-enc l 1)) norm 0 m 1500 c))
+             (b1 (ag-lt-run norm (ag-w a (p/ag-w-enc l 2)) (ag-w a (p/ag-w-enc l 3)) qkv m 3840 1280 a))
+             (d (launch-qkv qkv (ag-left-bias b1 (ag-w b1 (p/ag-w-enc l 3))) q k v b 1500 b1))
+             (e (if (fx>= tmap 0) (launch-fa3 tmap o b d)
+                  (launch-fa2 nil q k v o b 1500 1500 1500 1500 1920000 96000 d)))
+             (f (ag-lt-run o (ag-w e (p/ag-w-enc l 4)) (ag-w e (p/ag-w-enc l 5)) qkv m 1280 1280 e))
+             (g (launch-ln t h0 qkv (ag-left-bias f (ag-w f (p/ag-w-enc l 5))) (ag-w f (p/ag-w-enc l 6))
+                           (ag-w f (p/ag-w-enc l 7)) norm 0 m 1500 f))
+             (h (ag-lt-run norm (ag-w g (p/ag-w-enc l 8)) (ag-w g (p/ag-w-enc l 9)) qkv m 5120 1280 g))
+             (i (launch-gelu qkv (ag-left-bias h (ag-w h (p/ag-w-enc l 9))) 0 m 5120 1500 0 br h))
+             (j (ag-lt-run qkv (ag-w i (p/ag-w-enc l 10)) (ag-w i (p/ag-w-enc l 11)) norm m 1280 5120 i))
+             (x (launch-res t h0 norm (ag-left-bias j (ag-w j (p/ag-w-enc l 11))) 0 m 1500 j)))
+        (enc-layers (fx+ l 1) h0 norm qkv q k v o br b m tmap x))))
+  ;; Cross-KV layers from l through 31.
+  (def- (cross-layers w !e :where (AgDriver w !e)) ((l i64) (norm int) (qkv int) (base int) (lb int)
+                                                     (b i64) (max-b i64) (m i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (fx>= l 32) (not (fx= (agcx-st c) 0))) c
+      (let* ((a (ag-lt-run norm (ag-w c (p/ag-w-dec l 10)) (ag-w c (p/ag-w-dec l 11)) qkv m 2560 1280 c))
+             (d (launch-cross-kv qkv (ag-left-bias a (ag-w a (p/ag-w-dec l 11))) (+ base (* l lb)) b max-b a)))
+        (cross-layers (fx+ l 1) norm qkv base lb b max-b m d))))
+  ;; Complete convolution, encoder and cross-KV pipeline.
+  (def (ag-run-encoder w !e :where (AgDriver w !e)) ((br i64) (b i64) (c0 (AgCx w))) -> (AgCx w) !e
+    (let* ((work (ag-slab-at c0 (ag-word c0 16))) (h0 (ag-slab-at c0 (ag-word c0 18)))
+           (h1 (ag-slab-at c0 (ag-word c0 20))) (col (+ (+ work (ag-word c0 19)) (ag-word c0 21)))
+           (a (conv-loop nil h0 h1 col 0 br c0)) (d (conv-loop t h0 h1 col 0 br a))
+           (max-b (p/agcfg-max-batch (ageng-cfg (agcx-eng d)))) (norm (+ work (ag-word d 19)))
+           (qkv (+ norm (p/ag-align256 (* max-b 3840000))))
+           (q (+ qkv (p/ag-align256 (* max-b 15360000)))) (qs (* b 3840000)) (k (+ q qs)) (v (+ k qs))
+           (o (+ v qs)) (m (fx* b 1500)) (hopper (fx>= (ageng-arch (agcx-eng d)) 90))
+           (tmap (if hopper (tmap-index (ageng-tmaps (agcx-eng d)) b 0) -1)))
+      (if (and hopper (fx< tmap 0) (fx= (agcx-st d) 0))
+        (agcx-with-st d -90)
+        (let* ((e (enc-layers 0 h0 norm qkv q k v o br b m tmap d))
+               (f (launch-ln nil h0 0 0 (ag-w e 5) (ag-w e 6) norm 0 m 1500 e)))
+          (cross-layers 0 norm qkv (ag-slab-at f (ag-word f 12)) (* max-b 7680000) b max-b m f)))))
+
+  ;; ---- decoder prefill ----
+
+  ;; Prefill layers from l through 31.
+  (def- (pfx-layers w !e :where (AgDriver w !e))
+    ((l i64) (h int) (norm int) (qkv int) (q int) (k int) (v int) (o int) (kvc int) (kvcl int)
+     (kvs int) (kvsl int) (br i64) (b i64) (bm i64) (sr i64) (sb i64) (m i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (fx>= l 32) (not (fx= (agcx-st c) 0))) c
+      (let* ((a (launch-ln nil h 0 0 (ag-w c (p/ag-w-dec l 0)) (ag-w c (p/ag-w-dec l 1)) norm 0 m sb c))
+             (b1 (ag-lt-run norm (ag-w a (p/ag-w-dec l 2)) (ag-w a (p/ag-w-dec l 3)) qkv m 3840 1280 a))
+             (d (launch-qkv qkv (ag-left-bias b1 (ag-w b1 (p/ag-w-dec l 3))) q k v b sb b1))
+             (e (launch-pfx-kv k v (+ kvs (* l kvsl)) b bm sb sr d))
+             (f (launch-fa2 t q k v o b sb sr sb sr (* sb 1280) (* sb 64) e))
+             (g (ag-lt-run o (ag-w f (p/ag-w-dec l 4)) (ag-w f (p/ag-w-dec l 5)) qkv m 1280 1280 f))
+             (h1 (launch-ln nil h qkv (ag-left-bias g (ag-w g (p/ag-w-dec l 5))) (ag-w g (p/ag-w-dec l 6))
+                            (ag-w g (p/ag-w-dec l 7)) norm 0 m sb g))
+             (i (ag-lt-run norm (ag-w h1 (p/ag-w-dec l 8)) (ag-w h1 (p/ag-w-dec l 9)) qkv m 1280 1280 h1))
+             (j (launch-qtrans qkv (ag-left-bias i (ag-w i (p/ag-w-dec l 9))) q b sb i))
+             (kx (+ kvc (* l kvcl)))
+             (x (launch-fa2 nil q kx (+ kx 3840000) o b sb sr 1500 1500 3840000 96000 j))
+             (y (ag-lt-run o (ag-w x (p/ag-w-dec l 12)) (ag-w x (p/ag-w-dec l 13)) qkv m 1280 1280 x))
+             (z (launch-ln nil h qkv (ag-left-bias y (ag-w y (p/ag-w-dec l 13))) (ag-w y (p/ag-w-dec l 14))
+                           (ag-w y (p/ag-w-dec l 15)) norm 0 m sb y))
+             (u (ag-lt-run norm (ag-w z (p/ag-w-dec l 16)) (ag-w z (p/ag-w-dec l 17)) qkv m 5120 1280 z))
+             (s (launch-gelu qkv (ag-left-bias u (ag-w u (p/ag-w-dec l 17))) 0 m 5120 sb 0 br u))
+             (t1 (ag-lt-run qkv (ag-w s (p/ag-w-dec l 18)) (ag-w s (p/ag-w-dec l 19)) norm m 1280 5120 s))
+             (r (launch-res nil h norm (ag-left-bias t1 (ag-w t1 (p/ag-w-dec l 19))) 0 m sb t1)))
+        (pfx-layers (fx+ l 1) h norm qkv q k v o kvc kvcl kvs kvsl br b bm sr sb m r))))
+  ;; Copies each row's last prompt hidden state.
+  (def- (copy-last w !e :where (AgDriver w !e)) ((q int) (h int) (b i64) (br i64) (sb i64) (sr i64)
+                                                  (c (AgCx w))) -> (AgCx w) !e
+    (if (or (fx>= b br) (not (fx= (agcx-st c) 0))) c
+      (copy-last q h (fx+ b 1) br sb sr
+                 (ag-dtod (+ q (* b 2560)) (+ h (* (+ (fx* b sb) (fx- sr 1)) 2560)) 2560 c))))
+  ;; Scatters prefill logits into beam row zero.
+  (def- (scatter-logits w !e :where (AgDriver w !e)) ((dl int) (pl int) (b i64) (br i64) (bm i64)
+                                                       (c (AgCx w))) -> (AgCx w) !e
+    (if (or (fx>= b br) (not (fx= (agcx-st c) 0))) c
+      (scatter-logits dl pl (fx+ b 1) br bm
+                      (ag-dtod (+ dl (* (fx* b bm) 207872)) (+ pl (* b 207872)) 207872 c))))
+  ;; Decoder prefill through the first greedy or beam step.
+  (def (ag-run-prefill w !e :where (AgDriver w !e))
+    ((prompts int) (br i64) (b i64) (bm i64) (sr i64) (sb i64) (c0 (AgCx w))) -> (AgCx w) !e
+    (let* ((cfg (ageng-cfg (agcx-eng c0))) (max-b (p/agcfg-max-batch cfg))
+           (rmax (* max-b (p/agcfg-max-beams cfg))) (s0 (ag-slab-at c0 (ag-word c0 16))) (h s0)
+           (norm (+ h (* max-b 573440))) (s1 (+ s0 (p/ag-align256 (* max-b 1146880))))
+           (s2 (+ s1 (p/ag-align256 (* max-b 2293760)))) (q s2) (qs (* (fx* b sb) 2560)) (k (+ q qs))
+           (v (+ k qs)) (o (+ v qs)) (plog (+ s2 (p/ag-align256 (* max-b 2293760)))) (m (fx* b sb))
+           (a (launch-embed prompts h 0 0 b br sb sr c0))
+           (d (pfx-layers 0 h norm s1 q k v o (ag-slab-at a (ag-word a 12)) (* max-b 7680000)
+                          (ag-slab-at a (ag-word a 14)) (* rmax 2293760) br b bm sr sb m a))
+           (e (copy-last q h 0 br sb sr d))
+           (f (launch-ln nil q 0 0 (ag-w e 9) (ag-w e 10) norm 0 br 1 e))
+           (g (ag-launch 22 6496 br 1 256 0 (list (ap norm) (ap (ag-w f 7)) (ap plog) (ap 0) (au br)) f))
+           (dl (+ s0 (+ (p/ag-align256 (* rmax 5120)) (p/ag-align256 (* rmax 10240)))))
+           (h2 (if (fx> bm 1) (scatter-logits dl plog 0 br bm g) (ag-dtod dl plog (* br 207872) g)))
+           (beam (+ (+ (+ (+ dl (p/ag-align256 (* rmax 207872))) (p/ag-align256 (* rmax 163840)))
+                         (p/ag-align256 (* rmax 5120))) (p/ag-align256 (* rmax 4096)))))
+      (launch-logit-step dl beam (+ beam (* max-b 4096)) b bm (fx* b bm) h2)))
+
+  ;; ---- single-step decoder ----
+
+  ;; Cross-attention split-K width for a row count.
+  (def- cross-splitk ((r i64)) -> i64 (cond ((fx<= r 5) 32) ((fx<= r 8) 16) (t 8)))
+  ;; Fused multi-row layer norm and GEMV.
+  (def- (launch-mr-ln w !e :where (AgDriver w !e))
+    ((mode i64) (x int) (g int) (b int) (weight int) (bias int) (y int) (kvs int) (r i64) (n i64)
+     (bm i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch (p/ag-fn-mr-ln r mode) (p/ag-cdiv n 8) 1 1 256 0
+               (list (ap x) (ap g) (ap b) (ap weight) (ap bias) (ap y) (ap kvs) (ap (ag-p c 8))
+                     (ap (ag-p c 5)) (ap (ag-p c 6)) (au n) (au bm)) c))
+  ;; Fused multi-row residual or FC2 GEMV.
+  (def- (launch-mr-res w !e :where (AgDriver w !e)) ((fc2 bool) (x int) (weight int) (bias int) (y int)
+                                                      (r i64) (bm i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch (p/ag-fn-mr r (if fc2 1 0)) (if fc2 320 160) 1 1 256 0
+               (list (ap x) (ap weight) (ap bias) (ap y) (ap (ag-p c 5)) (ap (ag-p c 6)) (au bm)) c))
+  ;; Self-attention split-K.
+  (def- (launch-self-splitk w !e :where (AgDriver w !e))
+    ((qkv int) (bias int) (kvs int) (so int) (sml int) (r i64) (bm i64) (sk i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 19 (p/ag-cdiv sk 4) 20 r 128 0
+               (list (ap qkv) (ap bias) (ap kvs) (ap (ag-p c 15)) (ap (ag-p c 16)) (ap (ag-p c 27))
+                     (ap (ag-p c 6)) (ap (ag-p c 8)) (ap (ag-p c 28)) (ap so) (ap sml) (au r) (au bm)
+                     (au sk)) c))
+  ;; Cross-attention split-K.
+  (def- (launch-cross-splitk w !e :where (AgDriver w !e))
+    ((q int) (bias int) (kvc int) (so int) (sml int) (r i64) (bm i64) (sk i64) (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 20 (p/ag-cdiv sk 4) 20 r 128 0
+               (list (ap q) (ap bias) (ap kvc) (ap (ag-p c 6)) (ap so) (ap sml) (au r) (au bm) (au sk)) c))
+  ;; Split-K merge.
+  (def- (launch-merge w !e :where (AgDriver w !e)) ((so int) (sml int) (out int) (r i64) (bm i64) (sk i64)
+                                                     (c (AgCx w))) -> (AgCx w) !e
+    (ag-launch 21 5 r 1 128 0
+               (list (ap so) (ap sml) (ap out) (ap (ag-p c 5)) (ap (ag-p c 6)) (au r) (au bm) (au sk)) c))
+  ;; One fused multi-row decoder layer.
+  (def- (mr-layer w !e :where (AgDriver w !e))
+    ((l i64) (h int) (norm int) (qkv int) (so int) (sml int) (kvc int) (kvs int) (bm i64) (r i64)
+     (c (AgCx w))) -> (AgCx w) !e
+    (let* ((a (launch-mr-ln 3 h (ag-w c (p/ag-w-dec l 0)) (ag-w c (p/ag-w-dec l 1))
+                            (ag-w c (p/ag-w-dec l 2)) (ag-w c (p/ag-w-dec l 3)) qkv kvs r 3840 bm c))
+           (b (launch-self-splitk qkv 0 kvs so sml r bm 4 a)) (d (launch-merge so sml norm r bm 4 b))
+           (e (launch-mr-res nil norm (ag-w d (p/ag-w-dec l 4)) (ag-w d (p/ag-w-dec l 5)) h r bm d))
+           (f (launch-mr-ln 0 h (ag-w e (p/ag-w-dec l 6)) (ag-w e (p/ag-w-dec l 7))
+                            (ag-w e (p/ag-w-dec l 8)) (ag-w e (p/ag-w-dec l 9)) qkv 0 r 1280 bm e))
+           (sk (cross-splitk r)) (g (launch-cross-splitk qkv 0 kvc so sml r bm sk f))
+           (h1 (launch-merge so sml norm r bm sk g))
+           (i (launch-mr-res nil norm (ag-w h1 (p/ag-w-dec l 12)) (ag-w h1 (p/ag-w-dec l 13)) h r bm h1))
+           (j (launch-mr-ln 1 h (ag-w i (p/ag-w-dec l 14)) (ag-w i (p/ag-w-dec l 15))
+                            (ag-w i (p/ag-w-dec l 16)) (ag-w i (p/ag-w-dec l 17)) qkv 0 r 5120 bm i)))
+      (launch-mr-res t qkv (ag-w j (p/ag-w-dec l 18)) (ag-w j (p/ag-w-dec l 19)) h r bm j)))
+  ;; One general cuBLASLt decoder layer for larger row counts.
+  (def- (general-layer w !e :where (AgDriver w !e))
+    ((l i64) (h int) (norm int) (qkv int) (so int) (sml int) (kvc int) (kvs int) (b i64) (bm i64) (r i64)
+     (c (AgCx w))) -> (AgCx w) !e
+    (let* ((live (ag-p c 6))
+           (a (launch-ln nil h 0 0 (ag-w c (p/ag-w-dec l 0)) (ag-w c (p/ag-w-dec l 1)) norm live r bm c))
+           (b1 (ag-lt-run norm (ag-w a (p/ag-w-dec l 2)) (ag-w a (p/ag-w-dec l 3)) qkv r 3840 1280 a))
+           (sb (ag-left-bias b1 (ag-w b1 (p/ag-w-dec l 3))))
+           (d (ag-launch 18 (p/ag-cdiv (fx* r 2560) 256) 1 1 256 0
+                         (list (ap qkv) (ap sb) (ap kvs) (ap (ag-p b1 5)) (ap live) (ap (ag-p b1 8))
+                               (au r) (au bm)) b1))
+           (e (launch-self-splitk qkv sb kvs so sml r bm 4 d)) (f (launch-merge so sml norm r bm 4 e))
+           (g (ag-lt-run norm (ag-w f (p/ag-w-dec l 4)) (ag-w f (p/ag-w-dec l 5)) qkv r 1280 1280 f))
+           (h1 (launch-ln nil h qkv (ag-left-bias g (ag-w g (p/ag-w-dec l 5))) (ag-w g (p/ag-w-dec l 6))
+                          (ag-w g (p/ag-w-dec l 7)) norm live r bm g))
+           (i (ag-lt-run norm (ag-w h1 (p/ag-w-dec l 8)) (ag-w h1 (p/ag-w-dec l 9)) qkv r 1280 1280 h1))
+           (sk (cross-splitk r))
+           (j (launch-cross-splitk qkv (ag-left-bias i (ag-w i (p/ag-w-dec l 9))) kvc so sml r bm sk i))
+           (x (launch-merge so sml norm r bm sk j))
+           (y (ag-lt-run norm (ag-w x (p/ag-w-dec l 12)) (ag-w x (p/ag-w-dec l 13)) qkv r 1280 1280 x))
+           (z (launch-ln nil h qkv (ag-left-bias y (ag-w y (p/ag-w-dec l 13))) (ag-w y (p/ag-w-dec l 14))
+                         (ag-w y (p/ag-w-dec l 15)) norm live r bm y))
+           (u (ag-lt-run norm (ag-w z (p/ag-w-dec l 16)) (ag-w z (p/ag-w-dec l 17)) qkv r 5120 1280 z))
+           (s (launch-gelu qkv (ag-left-bias u (ag-w u (p/ag-w-dec l 17))) 0 r 5120 bm 0 b u))
+           (t1 (ag-lt-run qkv (ag-w s (p/ag-w-dec l 18)) (ag-w s (p/ag-w-dec l 19)) norm r 1280 5120 s)))
+      (launch-res nil h norm (ag-left-bias t1 (ag-w t1 (p/ag-w-dec l 19))) live r bm t1)))
+  ;; Decoder step layers from l through 31.
+  (def- (step-layers w !e :where (AgDriver w !e))
+    ((l i64) (h int) (norm int) (qkv int) (so int) (sml int) (kvc int) (kvcl int) (kvs int) (kvsl int)
+     (b i64) (bm i64) (r i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (fx>= l 32) (not (fx= (agcx-st c) 0))) c
+      (step-layers (fx+ l 1) h norm qkv so sml kvc kvcl kvs kvsl b bm r
+                   (if (p/ag-has-mr r)
+                     (mr-layer l h norm qkv so sml (+ kvc (* l kvcl)) (+ kvs (* l kvsl)) bm r c)
+                     (general-layer l h norm qkv so sml (+ kvc (* l kvcl)) (+ kvs (* l kvsl)) b bm r c)))))
+  ;; One graph-capturable decoder step.
+  (def (ag-run-step w !e :where (AgDriver w !e)) ((b i64) (bm i64) (c0 (AgCx w))) -> (AgCx w) !e
+    (let* ((cfg (ageng-cfg (agcx-eng c0))) (max-b (p/agcfg-max-batch cfg))
+           (rmax (* max-b (p/agcfg-max-beams cfg))) (r (fx* b bm)) (s0 (ag-slab-at c0 (ag-word c0 16)))
+           (h s0) (norm (+ h (* rmax 2560))) (s1 (+ s0 (p/ag-align256 (* rmax 5120))))
+           (s2 (+ s1 (p/ag-align256 (* rmax 10240)))) (s3 (+ s2 (p/ag-align256 (* rmax 207872))))
+           (s4 (+ s3 (p/ag-align256 (* rmax 163840))))
+           (s5 (+ (+ s4 (p/ag-align256 (* rmax 5120))) (p/ag-align256 (* rmax 4096))))
+           (a (launch-embed (ag-p c0 10) h (ag-p c0 8) (ag-p c0 6) r r 1 1 c0))
+           (d (step-layers 0 h norm s1 s3 s4 (ag-slab-at a (ag-word a 12)) (* max-b 7680000)
+                           (ag-slab-at a (ag-word a 14)) (* rmax 2293760) b bm r a))
+           (e (launch-ln nil h 0 0 (ag-w d 9) (ag-w d 10) norm (ag-p d 6) r bm d))
+           (f (if (p/ag-has-mr r)
+                (ag-launch (p/ag-fn-mr r 2) 6496 1 1 256 0
+                           (list (ap norm) (ap (ag-w e 7)) (ap s2) (ap (ag-p e 6))) e)
+                (let ((g (ag-lt-run norm (ag-w e 7) 0 s3 r 51968 1280 e)))
+                  (ag-launch 23 (p/ag-cdiv (fx* r 6496) 256) 1 1 256 0
+                             (list (ap s3) (ap s2) (au (fx* r 51968))) g)))))
+      (launch-logit-step s2 s5 (+ s5 (* max-b 4096)) b bm r f)))
+
+  ;; ---- graph audits ----
+
+  ;; Audits node types, recursing into child graphs through the driver.
+  (def- (audit-nodes w !e :where (AgDriver w !e)) ((xs (list AgNode)) (depth i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (null xs) (not (fx= (agcx-st c) 0))) c
+      (let ((ty (agnode-ty (car xs))))
+        (cond
+          ((or (fx= ty 0) (fx= ty 1) (fx= ty 2) (fx= ty 5) (fx= ty 6) (fx= ty 7))
+           (audit-nodes (cdr xs) depth c))
+          ((fx= ty 4) (audit-nodes (cdr xs) depth (ag-audit-graph (agnode-child (car xs)) (fx+ depth 1) c)))
+          (t (agcx-with-st c -4))))))
+  ;; Rejects empty, deep or allocation-bearing captured graphs.
+  (def (ag-audit-graph w !e :where (AgDriver w !e)) ((g int) (depth i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (= g 0) (fx> depth 8)) (agcx-with-st c -4)
+      (let ((d (ag-drv (CuGraphNodes g) c)))
+        (if (or (not (fx= (agcx-st d) 0)) (null (agcx-val d)))
+          (if (fx= (agcx-st d) 0) (agcx-with-st d -4) d)
+          (audit-nodes (agcx-val d) depth d)))))
+  ;; Convolution chunk count for a bucket.
+  (def- conv-chunks ((rem i64) (n i64)) -> i64
+    (if (fx<= rem 0) n (conv-chunks (fx- rem (if (fx< rem (p/ag-next-mb rem)) rem (p/ag-next-mb rem))) (fx+ n 1))))
+  ;; Argument value by position, or negative one.
+  (def- arg-at ((xs (list AgArg)) (i i64)) -> int
+    (cond ((null xs) -1) ((fx= i 0) (agarg-val (car xs))) (t (arg-at (cdr xs) (fx- i 1)))))
+  ;; Encoder graph stage counters and cross-KV layer mask.
+  (struct AgAudit (c1 i64) (c2 i64) (gp i64) (attn i64) (ckv i64) (mask int) (bad bool))
+  ;; Scans encoder nodes for exact stage coverage.
+  (def- scan-enc ((xs (list AgNode)) (fns (vec int)) (attn int) (kvc int) (lb int) (b i64) (a AgAudit)) -> AgAudit
+    (if (null xs) a
+      (let* ((x (car xs)) (fn (agnode-fn x))
+             (a1 (make-agaudit (fx+ (agaudit-c1 a) (if (= fn (at fns 3)) 1 0))
+                               (fx+ (agaudit-c2 a) (if (= fn (at fns 4)) 1 0))
+                               (fx+ (agaudit-gp a) (if (= fn (at fns 5)) 1 0)) (agaudit-attn a)
+                               (agaudit-ckv a) (agaudit-mask a)
+                               (or (agaudit-bad a) (fx= (agnode-ty x) 4)))))
+        (scan-enc (cdr xs) fns attn kvc lb b
+                  (cond
+                    ((= fn attn)
+                     (agaudit-with-bad (agaudit-with-attn a1 (fx+ (agaudit-attn a1) 1))
+                                       (or (agaudit-bad a1) (not (= (arg-at (agnode-args x) 5) b)))))
+                    ((= fn (at fns 12))
+                     (let* ((delta (- (arg-at (agnode-args x) 2) kvc)) (l (if (= lb 0) -1 (/ delta lb)))
+                            (bit (if (and (>= l 0) (< l 32)) (fxshl 1 (p/ag-fix l)) 0))
+                            (bad (or (agaudit-bad a1) (not (= (arg-at (agnode-args x) 4) b))
+                                     (not (fx= (agnode-gx x) (p/ag-cdiv (fx* b 480000) 256))) (< delta 0)
+                                     (not (= (mod delta lb) 0)) (< l 0) (>= l 32)
+                                     (not (= (fxand (p/ag-fix (agaudit-mask a1)) bit) 0)))))
+                       (make-agaudit (agaudit-c1 a1) (agaudit-c2 a1) (agaudit-gp a1) (agaudit-attn a1)
+                                     (fx+ (agaudit-ckv a1) 1) (+ (agaudit-mask a1) bit) bad)))
+                    (t a1))))))
+  ;; Verifies all convolution, attention and distinct cross-KV layers before instantiation.
+  (def (ag-audit-encoder w !e :where (AgDriver w !e)) ((g int) (b i64) (c (AgCx w))) -> (AgCx w) !e
+    (let ((d (ag-drv (CuGraphNodes g) c)))
+      (if (not (fx= (agcx-st d) 0)) d
+        (let* ((e (agcx-eng d)) (max-b (p/agcfg-max-batch (ageng-cfg e))) (chunks (conv-chunks b 0))
+               (a (scan-enc (agcx-val d) (ageng-fns e) (at (ageng-fns e) (if (fx>= (ageng-arch e) 90) 17 15))
+                            (+ (ageng-slab e) (p/ag-plan-word (ageng-plan e) 12)) (* max-b 7680000) b
+                            (make-agaudit 0 0 0 0 0 0 nil))))
+          (if (and (not (agaudit-bad a)) (fx= (agaudit-c1 a) chunks) (fx= (agaudit-c2 a) chunks)
+                   (fx= (agaudit-gp a) (fx+ 32 (fx* 2 chunks))) (fx= (agaudit-attn a) 32)
+                   (fx= (agaudit-ckv a) 32) (= (agaudit-mask a) 4294967295) (fx>= (len (agcx-val d)) 100))
+            d (agcx-with-st d -4))))))
+
+  ;; ---- Mel tables and TensorMaps ----
+
+  ;; Writes binary32 values from a recursive table builder.
+  (def- f32-at ((v !u8-vec) (i i64) (x f64)) -> !u8-vec
+    (u8-vec-set-u32 v (fx* i 4) (fxand (f64->f32-bits x) 4294967295)))
+  ;; Periodic Hann window entries.
+  (def- hann-go ((v !u8-vec) (n i64)) -> !u8-vec
+    (if (fx>= n 400) v
+      (hann-go (f32-at v n (f64* 0.5 (f64- 1.0 (mp/cos (f64/ (f64* 6.28318530717958647692 (f64 n)) 400.0)))))
+               (fx+ n 1))))
+  ;; One DFT table, selecting cosine or sine.
+  (def- dft-go ((v !u8-vec) (i i64) (cosine bool)) -> !u8-vec
+    (if (fx>= i 80400) v
+      (let* ((k (fx/ i 400)) (n (fxmod i 400))
+             (a (f64/ (f64* 6.28318530717958647692 (f64 (fx* k n))) 400.0)))
+        (dft-go (f32-at v i (if cosine (mp/cos a) (mp/sin a))) (fx+ i 1) cosine))))
+  ;; Slaney hertz to Mel.
+  (def- hz-mel ((f f64)) -> f64
+    (if (not (f64< f 1000.0)) (f64+ 15.0 (f64* (mp/log (f64/ f 1000.0)) (f64/ 27.0 (mp/log 6.4))))
+      (f64/ (f64* 3.0 f) 200.0)))
+  ;; Slaney Mel to hertz.
+  (def- mel-hz ((m f64)) -> f64
+    (if (not (f64< m 15.0)) (f64* 1000.0 (mp/exp (f64* (f64/ (mp/log 6.4) 27.0) (f64- m 15.0))))
+      (f64/ (f64* 200.0 m) 3.0)))
+  ;; Slaney filterbank entries.
+  (def- mel-go ((v !u8-vec) (i i64) (span f64)) -> !u8-vec
+    (if (fx>= i 25728) v
+      (let* ((m (fx/ i 201)) (k (fxmod i 201))
+             (lo (mel-hz (f64/ (f64* span (f64 m)) 129.0)))
+             (mid (mel-hz (f64/ (f64* span (f64 (fx+ m 1))) 129.0)))
+             (hi (mel-hz (f64/ (f64* span (f64 (fx+ m 2))) 129.0)))
+             (f (f64/ (f64* 8000.0 (f64 k)) 200.0))
+             (dn (f64/ (f64- f lo) (f64- mid lo))) (up (f64/ (f64- hi f) (f64- hi mid)))
+             (w0 (if (f64< dn up) dn up)) (w (if (f64< w0 0.0) 0.0 w0)))
+        (mel-go (f32-at v i (f64* w (f64/ 2.0 (f64- hi lo)))) (fx+ i 1) span))))
+  ;; Uploads Hann, DFT and Slaney Mel tables through pinned staging.
+  (def (ag-init-mel w !e :where (AgDriver w !e)) ((c (AgCx w))) -> (AgCx w) !e
+    (let* ((a (ag-htod (ag-p c 0) 0 (hann-go (u8-vec-make 1600 0) 0) c))
+           (b (ag-htod (ag-p a 1) 2048 (dft-go (u8-vec-make 321600 0) 0 t) a))
+           (d (ag-htod (ag-p b 2) 323648 (dft-go (u8-vec-make 321600 0) 0 nil) b)))
+      (ag-htod (ag-p d 3) 645248 (mel-go (u8-vec-make 102912 0) 0 (hz-mel 8000.0)) d)))
+  ;; Encodes and uploads Q, K and V TensorMaps for buckets.
+  (def (ag-encode-tmaps w !e :where (AgDriver w !e)) ((bs (list i64)) (i i64) (c (AgCx w))) -> (AgCx w) !e
+    (if (or (null bs) (not (fx= (agcx-st c) 0))) c
+      (let* ((b (car bs)) (max-b (p/agcfg-max-batch (ageng-cfg (agcx-eng c))))
+             (work (ag-slab-at c (ag-word c 16)))
+             (q (+ (+ (+ work (ag-word c 19)) (p/ag-align256 (* max-b 3840000)))
+                   (p/ag-align256 (* max-b 15360000))))
+             (qs (* b 3840000)) (dst (+ (ag-p c 30) (* i 384)))
+             (a (ag-drv (CuTmapEncode q (fx* b 20)) c))
+             (a1 (if (fx= (agcx-st a) 0) (ag-htod dst 0 (agcx-val a) a) a))
+             (d (ag-drv (CuTmapEncode (+ q qs) (fx* b 20)) a1))
+             (d1 (if (fx= (agcx-st d) 0) (ag-htod (+ dst 128) 128 (agcx-val d) d) d))
+             (e (ag-drv (CuTmapEncode (+ q (* qs 2)) (fx* b 20)) d1))
+             (e1 (if (fx= (agcx-st e) 0) (ag-htod (+ dst 256) 256 (agcx-val e) e) e))
+             (f (if (fx= (agcx-st e1) 0)
+                  (ag-eng! e1 (ageng-with-tmaps (agcx-eng e1) (append (ageng-tmaps (agcx-eng e1)) (list b)))) e1)))
+        (ag-encode-tmaps (cdr bs) (fx+ i 1) f)))))
