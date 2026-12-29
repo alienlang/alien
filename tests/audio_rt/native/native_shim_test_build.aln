@@ -97,7 +97,7 @@
         (cons (bin (cat "shim_" tag)
                    (append (c11-cmd clang root tmp) (cdr (car rows))
                            (list (obj "native_shim_driver.o") (obj "adsp_native_leaf_s.o") (obj "adsp_shim_leaf_s.o")
-                                 (obj "adsp_coreaudio_core_leaf_s.o") (obj "adsp_aaudio_core_leaf_s.o") (obj "audio_test_cb_s.o")
+                                 (obj "adsp_coreaudio_core_leaf_s.o") (obj (cat "adsp_aaudio_core_leaf_s" tsan)) (obj "audio_test_cb_s.o")
                                  (obj "adsp_aaudio_duplex_leaf_s.o") (obj (cat "adsp_native_core_leaf_s" tsan))
                                  (obj (cat "adsp_swap_rack_leaf_s" tsan))
                                  (obj "nsb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))

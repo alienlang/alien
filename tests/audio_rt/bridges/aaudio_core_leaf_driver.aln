@@ -42,6 +42,10 @@
 (extern-c mgr-live "guard_adsp_s_aa_mgr_live" ((mgr c-ptr) (n i64)) -> i32)
 (extern-c poll-result "guard_adsp_s_aa_poll_result" ((rc i32)) -> i32)
 (extern-c can-free-slab "guard_adsp_s_aa_can_free_slab" ((mgr c-ptr) (n i64)) -> i32)
+(extern-c cb-dispatch "guard_adsp_s_aa_cb_dispatch" ((plan i32) (num i32)) -> i64)
+(extern-c teardown-requested "guard_adsp_s_aa_teardown_requested" ((ctx c-ptr) (n i64)) -> i32)
+(extern-c teardown-latch "guard_adsp_s_aa_teardown_latch" ((ctx c-ptr) (n i64)) -> void)
+(extern-c teardown-finish "guard_adsp_s_aa_teardown_finish" ((ctx c-ptr) (n i64) (plan i32)) -> i32)
 
 ;; Name the first check that fails. A planted fault must reach one of these lines.
 (def- chk ((name str) (ok bool)) -> bool !io
@@ -378,6 +382,41 @@
     (and (retire? g mgr ref ctx) (intact? g "retire") (publish? g mgr ref ctx info) (intact? g "publish")
          (adopt? g mgr ctx (+ g 1024) info (+ g 1856) vt) (intact? g "adopt"))))
 
+;; Decode one admit plan: bit 1 renders the count, bit 2 selects the interleaved
+;; entry point, and the count keeps all 32 bits. Without the render bit the word
+;; is at most 1, whatever the count is.
+(def- dispatch-one? ((plan i64) (num i64)) -> bool (!ffi !io)
+  (let ((frames (if (= (fxand plan 2) 0) 0 (fxand num 4294967295)))
+        (direct (if (= (fxand plan 4) 0) 0 1)))
+    (chk "callback dispatch" (= (cb-dispatch plan num) (+ (* frames 2) direct)))))
+
+;; Options for the dispatch sweep: every plan bit combination over small, large,
+;; zero and negative counts, including both int32 extremes and -1.
+(def- dispatches ((i i64)) -> bool (!ffi !io)
+  (or (= i 64)
+      (let ((plan (mod i 8)) (num (at (vec 0 1 4 128 4096 -1 2147483647 -2147483648) (fx/ i 8))))
+        (and (dispatch-one? plan num) (dispatches (fx+ i 1))))))
+
+;; One teardown triple: read, latch and finish, with the word at offset 12 and
+;; every other byte untouched. A stop plan latches 1, any other plan leaves the
+;; word as it was. The word checks use the full 32-bit range, not just 0 and 1.
+(def- teardown-one? ((g int) (w i64) (plan i64)) -> bool (!ffi !io)
+  (let ((ctx (+ g 704)) (cref (+ g 1024)))
+    (ffi-memset ctx 90 264) (ffi-memset cref 90 264) (ffi-write-i32 ctx 12 w) (ffi-write-i32 cref 12 w)
+    (and (chk "teardown read" (= (teardown-requested ctx 264) (flag (not (= w 0)))))
+         (same? "teardown read" ctx cref 264)
+         (progn (ffi-write-i32 cref 12 1) (teardown-latch ctx 264) (same? "teardown latch" ctx cref 264))
+         (progn (ffi-memset ctx 90 264) (ffi-memset cref 90 264) (ffi-write-i32 ctx 12 w) (ffi-write-i32 cref 12 w)
+                (and (chk "teardown finish" (= (teardown-finish ctx 264 plan) (fxand plan 1)))
+                     (progn (ffi-write-i32 cref 12 (if (= (fxand plan 1) 0) w 1)) (same? "teardown finish" ctx cref 264)))))))
+
+;; Every stored word over every plan class, including the 3-value plans the
+;; admit leaf never returns, so a leaf that tested one bit wrong can't pass.
+(def- teardowns ((g int) (i i64)) -> bool (!ffi !io)
+  (or (= i 20)
+      (let ((w (at (vec 0 1 7 4294967295) (mod i 4))) (plan (at (vec 0 1 2 6 7) (fx/ i 4))))
+        (and (teardown-one? g w plan) (teardowns g (fx+ i 1))))))
+
 ;; Short slices fail closed instead of touching memory.
 (def- edges? ((g int)) -> bool (!ffi !io)
   (let ((mgr (+ g 64)) (ref (+ g 384)) (ctx (+ g 704)) (cref (+ g 1024)) (info (+ g 1344)) (st (+ g 1600)) (audio (+ g 3488)))
@@ -394,6 +433,8 @@
          (chk "short admission" (= (cb-admit ctx 263 st 96 0 audio 4 0) 1))
          (chk "short chunk" (= (cb-chunk ctx 263 0 audio (+ g 1936) (+ g 2240) 0 4) 0))
          (chk "short chunk end" (= (cb-chunk-end ctx 263 st 96 audio 0 0 4) 0))
+         (chk "short teardown read" (= (teardown-requested ctx 263) 0))
+         (chk "short teardown finish" (= (teardown-finish ctx 263 1) 1))
          (chk "short stop begin" (= (stop-begin mgr 287 4096) 0))
          (chk "short wait step" (= (wait-next mgr 287 4 0 1 2 0) 0))
          (chk "short retire" (= (retire-active mgr 287) 0))
@@ -413,7 +454,7 @@
          (chk "short slab release" (= (can-free-slab mgr 287) 0))
          (progn (slab-store mgr 287 0 0 0 0) (clear-retired mgr 287) (mgr-publish mgr 288 info 35 0 0 1)
                 (mgr-publish mgr 287 info 36 0 0 1) (ctx-adopt ctx 263 mgr 144 0 1)
-                (ctx-adopt ctx 264 mgr 143 0 1)
+                (ctx-adopt ctx 264 mgr 143 0 1) (teardown-latch ctx 263)
                 (and (same? "short slices" mgr ref 288) (same? "refused context changes" ctx cref 264)))
          (intact? g "edges")
          (progn (ffi-write-i32 ctx 16 65536) (ffi-write-i32 ctx 24 0) (ffi-write-i32 ctx 28 32)
@@ -430,7 +471,8 @@
 (def- states ((g int) (i i64)) -> bool (!ffi !io)
   (or (= i 1024) (and (state? g) (states g (fx+ i 1)))))
 
-;; 4,096 decision cases, 8,192 callbacks, 1,024 state cases and 29 edge cases.
+;; 4,096 decision cases, 8,192 callbacks, 1,024 state cases, 64 dispatch cases,
+;; 20 teardown cases and 31 edge cases.
 (def main () -> i64 (!ffi !io)
   (let ((g (alloc 1 4496)))
     (if (= g 0)
@@ -439,6 +481,6 @@
         (ffi-write-i32 g 0 2654435769)
         (arm-guards g (spans))
         (let ((ok (and (chk "guard words notice every change" (guards-watch? g (spans)))
-                       (decisions g 0) (callbacks g 0) (states g 0) (edges? g) (intact? g "exit"))))
+                       (decisions g 0) (callbacks g 0) (states g 0) (dispatches 0) (teardowns g 0) (edges? g) (intact? g "exit"))))
           (release g)
-          (if ok (progn (print "[OK] aaudio core leaf parity: 13341 cases") 0) 1))))))
+          (if ok (progn (print "[OK] aaudio core leaf parity: 13427 cases") 0) 1))))))

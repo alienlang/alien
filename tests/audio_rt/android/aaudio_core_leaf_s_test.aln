@@ -14,11 +14,12 @@
 ;; The leaves the C shell may name, and no others.
 (def- expected-syms () -> (list str)
   (list "adsp_s_aa_ctx_setup" "adsp_s_aa_ctx_buf_samples" "adsp_s_aa_ctx_buf_swap" "adsp_s_aa_cb_admit"
-        "adsp_s_aa_cb_chunk" "adsp_s_aa_cb_chunk_end" "adsp_s_aa_stop_begin" "adsp_s_aa_wait_next"
+        "adsp_s_aa_cb_chunk" "adsp_s_aa_cb_chunk_end" "adsp_s_aa_cb_dispatch" "adsp_s_aa_stop_begin" "adsp_s_aa_wait_next"
         "adsp_s_aa_retire_active" "adsp_s_aa_mgr_fail" "adsp_s_aa_clear_retired" "adsp_s_aa_abort_plan"
         "adsp_s_aa_abort_finish" "adsp_s_aa_slab_plan" "adsp_s_aa_slab_store" "adsp_s_aa_mgr_failed"
         "adsp_s_aa_start_ready" "adsp_s_aa_negotiate" "adsp_s_aa_ctx_adopt" "adsp_s_aa_mgr_publish"
-        "adsp_s_aa_mgr_live" "adsp_s_aa_poll_result" "adsp_s_aa_can_free_slab"))
+        "adsp_s_aa_mgr_live" "adsp_s_aa_poll_result" "adsp_s_aa_can_free_slab" "adsp_s_aa_teardown_requested"
+        "adsp_s_aa_teardown_latch" "adsp_s_aa_teardown_finish"))
 
 ;; The shared shim leaves it calls, which are its only undefined symbols.
 (def- shim-imports () -> (list str)
@@ -72,5 +73,5 @@
 ;; Audit all three objects, then run the host tests.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (run-suite "AAudio" "android" "aaudio" (expected-syms) (adapter-calls) (header-pins)
-             "[OK] aaudio core leaf parity: 13341 cases" "[FAIL] aaudio core leaf parity: " "_leaf_s.als" (aa-core-leaf-flags)
+             "[OK] aaudio core leaf parity: 13427 cases" "[FAIL] aaudio core leaf parity: " "_leaf_s.als" (aa-core-leaf-flags)
              verify-objects host-tests))

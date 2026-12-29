@@ -74,6 +74,28 @@
           (list "slab replacement frees the preserved slab first" "(if (= preserve_old 0) 2 3)" "(if (= preserve_old 0) 2 2)")
           (list "restart counted backwards" "(if (!= had_active 0)" "(if (= had_active 0)")
           (list "close-only platform runs the wait path" "(offsetof aa_manager ops)) 0)) 2 1)" "(offsetof aa_manager ops)) 0)) 2 2)")
+          (list "dispatch renders without the render bit" "(bit-and plan 2)" "(bit-and plan 1)")
+          (list "dispatch selects interleaved without the direct bit" "(bit-and plan 4)" "(bit-and plan 1)")
+          (list "dispatch drops the interleaved selection" "(bit-or (shl frames 1) direct)" "(shl frames 1)")
+          (list "dispatch renders the signed count" "(bit-and num_frames 4294967295)" "num_frames")
+          (list "dispatch shifts the count once" "(shl frames 1)" "(shl frames 0)")
+          (list "dispatch inverts the interleaved selection" "(if (!= (bit-and plan 4) 0) 1 0)" "(if (!= (bit-and plan 4) 0) 0 1)")
+          (list "dispatch always renders" "(if (!= (bit-and plan 2) 0) (bit-and num_frames 4294967295) 0)"
+                "(bit-and num_frames 4294967295)")
+          (list "teardown read is inverted" "(if (!= (atomic-load-u32 ctx (offsetof aa_ctx teardown_req) :acquire) 0) 1 0)"
+                "(if (!= (atomic-load-u32 ctx (offsetof aa_ctx teardown_req) :acquire) 0) 0 1)")
+          (list "teardown read tests the wrong word" "(atomic-load-u32 ctx (offsetof aa_ctx teardown_req) :acquire)"
+                "(atomic-load-u32 ctx (offsetof aa_ctx h_max) :acquire)")
+          (list "teardown read needs no length" "((ctx (slice u8))) -> i32\n  (if (< (len ctx) (sizeof aa_ctx)) (return 0))"
+                "((ctx (slice u8))) -> i32\n  (if (< (len ctx) (sizeof aa_ctx)) (return 1))")
+          (list "teardown latch stores zero" "(if (>= (len ctx) (sizeof aa_ctx)) (atomic-store-u32! ctx (offsetof aa_ctx teardown_req) 1 :release))"
+                "(if (>= (len ctx) (sizeof aa_ctx)) (atomic-store-u32! ctx (offsetof aa_ctx teardown_req) 0 :release))")
+          (list "teardown finish tests the wrong plan bit" "(bit-and plan 1)" "(bit-and plan 2)")
+          (list "teardown finish never latches" "(if (and (>= (len ctx) (sizeof aa_ctx)) (!= stop 0)) (atomic-store-u32! ctx (offsetof aa_ctx teardown_req) 1 :release))"
+                "")
+          (list "teardown finish always latches" "(if (and (>= (len ctx) (sizeof aa_ctx)) (!= stop 0)) (atomic-store-u32! ctx (offsetof aa_ctx teardown_req) 1 :release))"
+                "(atomic-store-u32! ctx (offsetof aa_ctx teardown_req) 1 :release)")
+          (list "teardown finish answers zero" "(return stop)" "(return 0)")
           (list "stray word after the block" "(if (!= rc 0)\n      (progn" "(if (!= rc 0)\n      (progn (ptr-put-u32! audio 64 1)" "guard after audio at ")
           (list "stray input after the table" "(ptr-put-u64! outs 0" "(ptr-put-u64! ins 32 0) (ptr-put-u64! outs 0" "guard after inputs at ")))
 
@@ -83,15 +105,17 @@
           (list "gate answer doesn't reach the leaf" "took_gap ? AA_AFTER_GAP : gate);" "0);")
           (list "gap doesn't reach the leaf" "took_gap ? AA_AFTER_GAP : gate);" "gate);")
           (list "capture doesn't reach the leaf" "AA_ST, (void *)in_inter_opt, audio_data" "AA_ST, NULL, audio_data")
-          (list "stop never asks for teardown" "if (plan & ADSP_AA_STOP) __atomic_store_n" "if (0) __atomic_store_n")
-          (list "stop always continues" "return plan & ADSP_AA_STOP;" "return ADSP_AA_CONTINUE;")
+          (list "callback stop never asks for teardown" "return adsp_s_aa_teardown_finish(AA_SL(ctx), plan);" "return (plan & ADSP_AA_STOP);")
+          (list "callback stop always continues" "return adsp_s_aa_teardown_finish(AA_SL(ctx), plan);" "(void)adsp_s_aa_teardown_finish(AA_SL(ctx), plan); return ADSP_AA_CONTINUE;")
+          (list "dispatch never reaches the shell" "int64_t disp = adsp_s_aa_cb_dispatch(plan, num_frames);" "int64_t disp = 0;")
+          (list "dispatch word never renders" "uint32_t frames = (uint32_t)(disp >> 1);" "uint32_t frames = 0;")
           (list "admit hook dropped" "aa_hook(ctx, ADSP_AA_HOOK_AFTER_ADMIT);" "(void)0;")
           (list "exit hook dropped" "aa_hook(ctx, ADSP_AA_HOOK_BEFORE_EXIT);" "(void)0;")
           (list "reject hook dropped" "aa_hook(ctx, ADSP_AA_HOOK_AFTER_REJECT);" "(void)0;")
           (list "unready callback runs the reject hook" "} else if (gate != AA_UNREADY) aa_hook" "} else aa_hook")
           (list "admitted callback keeps the gate" "adsp_gate_exit(&ctx->gate);" "(void)0;")
           (list "callback length isn't recorded" "if (frames) adsp_shim_stats_record_frames(ctx->stats, frames);" "(void)0;")
-          (list "planar kernel takes the interleaved call" "(plan & AA_DIRECT) ?" "(plan & AA_RENDER) ?")
+          (list "planar kernel takes the interleaved call" "(disp & 1) ?" "(1) ?")
           (list "chunk error renders on" "frames)) break;" "frames)) {}")
           (list "stop wait path never runs" "if (begin == 2) {" "if (begin == 1) {")
           (list "stop error is ignored" "if (step < 0) return (int)step;" "(void)0;")
