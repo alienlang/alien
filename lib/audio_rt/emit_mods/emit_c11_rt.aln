@@ -275,6 +275,9 @@
         "ADSP_FN adsp_i16x8 adsp_ldc_i16x8(const int16_t *t, int32_t i) {\n  adsp_i16x8 r; r.v0 = t[i]; r.v1 = t[i + 1]; r.v2 = t[i + 2]; r.v3 = t[i + 3];\n  r.v4 = t[i + 4]; r.v5 = t[i + 5]; r.v6 = t[i + 6]; r.v7 = t[i + 7]; return r;\n}\n"
         "ADSP_FN float adsp_delay_rd(const uint8_t *slab, size_t base, int32_t cap, int32_t cur, int wrote, int32_t d) {\n  int32_t dd = adsp_clamp32(d, wrote ? 0 : 1, wrote ? (cap - 1) : cap);\n  uint32_t slot = ((uint32_t)cur - (uint32_t)dd) & (uint32_t)(cap - 1);\n  return adsp_rd_f32(slab, base + (size_t)slot * 4u);\n}\n\n")))
 
+  ;; Join every part into one string literal while this module compiles, so no caller pays to build it.
+  (defmacro preamble-literal ()
+    (cat (part-mem) (part-float) (part-int) (part-vec-f) (part-vec-f32x4) (part-vec-ops)))
+
   ;; Complete freestanding C11 runtime preamble.
-  (def c11-runtime-preamble () -> str
-    (cat (part-mem) (part-float) (part-int) (part-vec-f) (part-vec-f32x4) (part-vec-ops))))
+  (def c11-runtime-preamble () -> str (preamble-literal)))
