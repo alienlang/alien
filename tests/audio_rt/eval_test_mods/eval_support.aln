@@ -1,0 +1,78 @@
+;;; tests/audio_rt/eval_test_mods/eval_support.aln -- test kernel, slab and value readers for eval_test.aln.
+
+(module eval_test_mods.eval_support
+  (export kern fstep prims ok refused run slab0 out0 int-at flt-at same f32 c32 i32 ival i16-lane)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.f32_exact :as fe)
+
+  ;; A kernel with node n's f32 state, delay line, i16, i32, and i64 state, and a shared parameter region.
+  (def kern ((steps (list ir/Step))) -> ir/Kernel
+    (ir/make-kernel "t" 256 1 1 (list 48000) 6 16 4 t 1000000
+                    (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n")
+                          (ir/make-region "line" (ir/EF32) 8 16 (ir/KState) "n")
+                          (ir/make-region "s16" (ir/EI16) 4 16 (ir/KState) "n")
+                          (ir/make-region "i32s" (ir/EI32) 2 16 (ir/KState) "n")
+                          (ir/make-region "i64s" (ir/EI64) 2 16 (ir/KState) "n")
+                          (ir/make-region "gain" (ir/EF32) 2 4 (ir/KParam) ""))
+                    steps))
+
+  ;; A frame step of node n with one input, one output, and body b.
+  (def fstep ((b (list ir/Stmt))) -> ir/Step (ir/make-step "n" (ir/SKFrame) 1 1 b))
+
+  ;; Scheduler state with frame input x (rounded to f32), no block buffers, and the delay line's cursor at c.
+  (def prims ((x f64) (c i64)) -> ev/Prims (ev/make-prims (list (ev/VF (fe/f32-round x))) nil (map-put (map) "line" c)))
+
+  ;; The run of a successful evaluation; an empty run when validation failed (the tests then fail).
+  (def ok ((r (res/Result ev/Run str))) -> ev/Run
+    (match r ((res/Ok x) x) ((res/Err _) (ev/make-run (map) (map)))))
+
+  ;; True when evaluation was refused at validation.
+  (def refused ((r (res/Result ev/Run str))) -> bool (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; Run a frame step with body b on slab s with input x; the result.
+  (def run ((s ev/Slab) (b (list ir/Stmt)) (x f64)) -> ev/Run
+    (let ((k (kern (list (fstep b))))) (ok (ev/eval-step k (fstep b) s (prims x 0)))))
+
+  ;; The zeroed slab of the test kernel.
+  (def slab0 () -> ev/Slab (ev/slab-of (kern nil)))
+
+  ;; The float in output port 0 of a run, or NaN.
+  (def out0 ((r ev/Run)) -> f64 (match (map-get (ev/run-outs r) 0) ((ev/VF x) x) (_ (f64/ 0.0 0.0))))
+
+  ;; The integer at element i of region rn after a run, or -1.
+  (def int-at ((r ev/Run) (rn str) (i i64)) -> int
+    (if-some (v (ev/slab-get (ev/run-slab r) rn))
+      (match (vec-ref v i) ((ev/VI x) x) (_ -1))
+      -1))
+
+  ;; The float at element i of region rn after a run, or NaN.
+  (def flt-at ((r ev/Run) (rn str) (i i64)) -> f64
+    (if-some (v (ev/slab-get (ev/run-slab r) rn))
+      (match (vec-ref v i) ((ev/VF x) x) (_ (f64/ 0.0 0.0)))
+      (f64/ 0.0 0.0)))
+
+  ;; True when a and b are the same f64, bit for bit.
+  (def same ((a f64) (b f64)) -> bool (= (f64->bits a) (f64->bits b)))
+
+  ;; The f32 type.
+  (def f32 () -> ir/Ty (ir/TF32))
+
+  ;; The f32 constant with these bits.
+  (def c32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
+
+  ;; An i32 constant.
+  (def i32 ((v int)) -> ir/Expr (ir/XInt (ir/TI32) v))
+
+  ;; The integer value of e: an i64 expression is stored into i64s[0] directly, and an i32 one after widening it
+  ;; with an exact product by 1.
+  (def ival ((e ir/Expr) (ty ir/Ty)) -> int
+    (int-at (run (slab0) (list (ir/SStore (ir/TI64) "i64s" (ir/IConst 0) (if (equal ty (ir/TI64)) e (ir/XIBin (ir/IMul64S) (ir/TI32) e (i32 1))))
+                               (ir/SOut 0 (ir/XIn 0)))
+                 0.0)
+            "i64s" 0))
+
+  ;; Lane 3 of the i16x8 expression e, widened to i64 and read back through i64s[0].
+  (def i16-lane ((e ir/Expr)) -> int
+    (ival (ir/XIBin (ir/IMul64S) (ir/TI32) (ir/XExtract (ir/TI16x8) 3 e) (i32 1)) (ir/TI64))))

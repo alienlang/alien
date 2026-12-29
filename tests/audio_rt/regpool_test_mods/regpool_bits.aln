@@ -1,0 +1,40 @@
+;;; tests/audio_rt/regpool_test_mods/regpool_bits.aln -- bit scans over every pool mask for regpool_test.aln.
+
+(module regpool_test_mods.regpool_bits
+  (export t-bits)
+  (import audio_rt.regalloc_common :as rc)
+  (import audio_rt_ref_helpers :only (lcg))
+
+  ;; ---- 1. Bit scans ----
+  ;; Index of the lowest zero bit of m below k, or -1. ctz of m+1 gives it without a scan.
+  (def- lowest-zero ((m i64) (k i64)) -> i64 (let ((z (i64-ctz (fx+ m 1)))) (if (fx< z k) z -1)))
+
+  ;; Checks masks m..2^k-1 of a k-bit pool and returns the number checked, or -1 at the first wrong answer.
+  (def- masks ((k i64) (m i64) (end i64) (high i64) (n i64)) -> i64
+    (if (fx>= m end) n
+      (let ((want (lowest-zero m k)))
+        (if (and (fx= (rc/first-free-bit m 0 k) want) (fx= (rc/first-free-bit (fxor m high) 0 k) want))
+          (masks k (fx+ m 1) end high (fx+ n 1)) -1))))
+
+  ;; Every pool size k..25. The count is 2^26 - 1 when all are right.
+  (def- pools ((k i64) (n i64)) -> i64
+    (if (fx> k 25) n
+      (let ((r (masks k 0 (fxshl 1 k) (fxshl (fx- (fxshl 1 (fx- 40 k)) 1) k) 0))) (if (fx< r 0) -1 (pools (fx+ k 1) (fx+ n r))))))
+
+  ;; Ones of m, one for each time its lowest one is cleared, and zeros among its low k bits.
+  (def- ones ((m i64) (n i64)) -> i64 (if (fx= m 0) n (ones (fxand m (fx- m 1)) (fx+ n 1))))
+
+  (def- zeros ((m i64) (k i64)) -> i64 (fx- k (ones (fxand m (fx- (fxshl 1 k) 1)) 0)))
+
+  ;; count-free-bits on m..end-1 for every pool size up to 12, with ones above the pool in odd masks.
+  (def- counts-ok ((m i64) (end i64) (k i64)) -> bool
+    (cond ((fx>= m end) t) ((fx> k 12) (counts-ok (fx+ m 1) end 0))
+          (t (and (fx= (rc/count-free-bits m 0 k 0) (zeros m k)) (counts-ok m end (fx+ k 1))))))
+
+  ;; count-free-bits on n random masks for pools of 13 to 25 bits, one size after the other.
+  (def- counts-random ((n i64) (s i64)) -> bool
+    (or (fx= n 0)
+        (let* ((s1 (lcg s)) (m (fxand s1 67108863)) (k (fx+ 13 (fxmod n 13)))) (and (fx= (rc/count-free-bits m 0 k 0) (zeros m k)) (counts-random (fx- n 1) s1)))))
+
+  ;; Group 1.
+  (def t-bits () -> bool (and (fx= (pools 0 0) 67108863) (counts-ok 0 16384 0) (counts-random 260000 5))))

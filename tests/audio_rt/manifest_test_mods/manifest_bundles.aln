@@ -1,0 +1,76 @@
+;;; tests/audio_rt/manifest_test_mods/manifest_bundles.aln -- C11, registry, certificate and COFF bundle checks for manifest_test.aln.
+
+(module manifest_test_mods.manifest_bundles
+  (export t-primitives t-negatives t-registry t-certificate-integrity t-phase3-and-coff)
+  (import audio_rt.manifest :as man)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.ir :as ir)
+  (import audio_rt_test_helpers :only (has mini-model))
+  (import compiler.check_helpers :only (bool-cases has-all))
+  (import manifest_test_mods.manifest_support :only (req must rejects prog check-kernels))
+
+  ;; NIST SHA-256 vectors, the 60-bit hex formatter, and RFC 8259 control-character escaping.
+  (def t-primitives () -> bool
+    (let ((esc (man/json-escape (cat (bytes-u32 1) "a\"b\\c\n\t"))))
+      (bool-cases req
+        ((equal (man/sha256-hex "") "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") "sha256 empty string")
+        ((equal (man/sha256-hex "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") "sha256 abc")
+        ;; A 60-bit integer above 2^53 - 1 still round-trips as 16-digit hex.
+        ((equal (man/u64-hex 1152921504606846975) "0fffffffffffffff") "u64-hex 2^60-1")
+        ((has esc "\\u0001") "json-escape control byte 0x01")
+        ((has esc "\\u0000") "json-escape NUL byte 0x00")
+        ((has esc "\\\"b\\\\c\\n\\t") "json-escape quotes backslash newline tab"))))
+
+  ;; Unknown kernels, forbidden model imports, and swapped source/header digests must fail.
+  (def t-negatives () -> bool
+    (let* ((p (prog "gain_mix")) (b (must (man/build-c11-bundle p (mini-model)) "build-c11-bundle gain_mix: "))
+           (entry (lambda ((k str) (f str) (sha str)) -> str
+                    (cat "    \"" k "\": { \"file\": \"" f "\", \"sha256\": \"" sha "\" }")))
+           (swapped (cat "{\n  \"artifacts\": {\n" (entry "source" "adsp_w1_gain_mix.c" (man/bundle-header-sha b)) ",\n"
+                         (entry "header" "adsp_w1_gain_mix.h" (man/bundle-source-sha b)) ",\n"
+                         (entry "certificate" "adsp_w1_gain_mix.cert.lean" (man/bundle-cert-sha b)) "\n  }\n}\n"))
+           (bad (man/make-ArtBundle (man/bundle-prefix b) (man/bundle-stem b) (man/bundle-profile b) (man/bundle-target b)
+                                    (man/bundle-source b) (man/bundle-header b) (man/bundle-cert b) swapped
+                                    (man/bundle-source-sha b) (man/bundle-header-sha b) (man/bundle-cert-sha b))))
+      (and (rejects (man/kernel-program "no_such_kernel") "accepted unknown kernel")
+           (rejects (man/build-c11-bundle p (cat "import Std\n" (mini-model))) "accepted model with forbidden import")
+           (req (not (man/verify-bundle bad)) "verify-bundle must reject swapped source/header hashes"))))
+
+  ;; The command's documented aliases resolve to the named kernels in either profile.
+  (def t-registry () -> bool
+    (let* ((names (man/kernel-names))
+           (gain (sc/program-kernel (prog "w1_gain_mix")))
+           (delay (sc/program-kernel (prog "w1_delay_unfused"))))
+      (bool-cases req
+        ((and (not (null (member "gain_mix" names))) (not (null (member "gain_mix_unfused" names))))
+         "registry lists both gain_mix profiles")
+        ((and (equal (ir/kernel-name gain) "adsp_w1_gain_mix") (ir/kernel-fused gain)) "w1_gain_mix alias")
+        ((and (equal (ir/kernel-name delay) "adsp_w1_delay") (not (ir/kernel-fused delay))) "w1_delay_unfused alias"))))
+
+  ;; Change only the last artifact's bytes after packaging. Source and header still verify.
+  (def t-certificate-integrity () -> bool
+    (let* ((b (must (man/build-c11-bundle (prog "gain_mix") (mini-model)) "certificate fixture: "))
+           (bad (man/make-ArtBundle (man/bundle-prefix b) (man/bundle-stem b) (man/bundle-profile b) (man/bundle-target b)
+                  (man/bundle-source b) (man/bundle-header b) (cat (man/bundle-cert b) "\n") (man/bundle-manifest b)
+                  (man/bundle-source-sha b) (man/bundle-header-sha b) (man/bundle-cert-sha b))))
+      (req (not (man/verify-bundle bad)) "reject a changed certificate with unchanged source and header")))
+
+  ;; Phase 3 kernels build cleanly, and the COFF bundle rejects swapped digests and unfused profiles.
+  (def t-phase3-and-coff () -> bool
+    (and (check-kernels
+           (list (list "fm4_synth" "adsp_fm4_synth" "adsp_fm4_synth" "fused") (list "wt_synth" "adsp_wt_synth" "adsp_wt_synth" "fused")
+                 (list "granular" "adsp_granular" "adsp_granular" "fused") (list "zdf_ladder" "adsp_zdf_ladder" "adsp_zdf_ladder" "fused")
+                 (list "tape_sat" "adsp_tape_sat" "adsp_tape_sat" "fused")
+                 (list "shimmer_delay" "adsp_shimmer_delay" "adsp_shimmer_delay" "fused")))
+         (let* ((cb (must (man/build-x64-coff-bundle (prog "fm4_synth") (mini-model)) "build-x64-coff-bundle fm4_synth: "))
+                (cm (man/xbundle-manifest cb))
+                (bad (man/make-X64Bundle (man/xbundle-prefix cb) (man/xbundle-stem cb) (man/xbundle-elf cb) (man/xbundle-header cb)
+                                         (man/xbundle-cert cb) cm (man/xbundle-header-sha cb) (man/xbundle-elf-sha cb)
+                                         (man/xbundle-cert-sha cb))))
+           (bool-cases req
+             ((man/verify-x64-coff-bundle cb) "verify-x64-coff-bundle must succeed")
+             ((not (man/verify-x64-coff-bundle bad)) "verify-x64-coff-bundle must reject swapped digests")
+             ((has-all cm (list "\"schema\": \"adsp-x64-coff-bundle-v1\"" "\"target\": \"x86_64-windows-coff\""
+                                "\"coff_x64\": { \"file\": \"adsp_fm4_synth.x86_64.obj\"")) "coff manifest fields")))
+         (rejects (man/build-x64-coff-bundle (prog "fm4_synth_unfused") (mini-model))
+                  "build-x64-coff-bundle accepted unfused profile"))))
