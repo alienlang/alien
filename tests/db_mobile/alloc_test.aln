@@ -11,6 +11,7 @@
 ;;; Prints 0 on success, else a nonzero failure code.
 
 (import db_mobile.proto :as p)
+(import db_mobile.admit :as ad)
 (import devtools.prof :as pf)
 (import sh :as sh)
 (import str :as s)
@@ -303,6 +304,24 @@
     (let* ((k (car kinds)) (r (check-kept root tmp (at k 0) (at k 1) (at k 2))))
       (if (fx> r 0) r (check-kept-all root tmp (cdr kinds))))))
 
+;; Paired exact checks for admission boundaries: valid rotation and heap controls plus damaged budgets.
+(def- check-admit-gaps () -> i64 !io
+  (let* ((idle (lambda ((al i64) (ll i64)) -> ad/StorageLedger
+                 (ad/make-storageledger 0 0 0 0 nil 0 0 0 al ll 1 0 nil 0 0)))
+         (at-edge (funcall idle 8388608 11))
+         (below-edge (funcall idle 8388607 11))
+         (slot-full (funcall idle 16777216 12))
+         (hl (ad/make-heapledger 10000000 1000 100 200 300 400 500 600))
+         (hl-bad (ad/make-heapledger 1000 2000 0 0 0 0 0 0))
+         (rot-ok (ad/needs-rotation-p at-edge))
+         (rot-below (ad/needs-rotation-p below-edge))
+         (rot-full (ad/needs-rotation-p slot-full))
+         (used (ad/heap-used hl))
+         (used-bad (ad/heap-used hl-bad)))
+    (if (and rot-ok (not rot-below) (not rot-full) (fx= used 2100) (fx= used-bad -1))
+      0
+      (progn (print "[FAIL] alloc admit-gaps: rotation and heap boundary mismatch") 7))))
+
 ;; Run every check and return 0 when all pass, else the first failure code. The codec bodies below claim values
 ;; owed to later siblings, overflow the budget late, or hide bad UTF-8 and NaN after 60,000 valid values.
 (def- run-check ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -344,8 +363,8 @@
                          (vec "kept_bytes" "(p/MvBytes \"123456789\")" (p/MvBytes "123456789"))
                          (vec "kept_list" "(p/MvList (vec))" (p/MvList (vec))))))
              (rm (check-merge root tmp "search_merge" nil)) (rn (check-merge root tmp "search_merge_mem" t))
-             (r5 (check-web-admission root tmp)))
-        (first-failure (list r1 r2 r2d r2b r3 r3b r3u r3r r4 rm rn r5))))))
+             (r5 (check-web-admission root tmp)) (r6 (check-admit-gaps)))
+        (first-failure (list r1 r2 r2d r2b r3 r3b r3u r3r r4 rm rn r5 r6))))))
 
 ;; Entry point: print the outcome code (0 on success).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
