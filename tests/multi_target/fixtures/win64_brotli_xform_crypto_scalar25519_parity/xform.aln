@@ -1,0 +1,77 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Exercise Brotli dictionary transform tables and word transforms.
+(import brotli_xform :as bx)
+(import result :as res)
+(import str :as s)
+
+;; Print a string transform result as hex or the diagnostic.
+(def- row ((name str) (r (res/Result str str))) -> any !io
+  (print (cat name "=" (match r
+                        ((res/Ok out) (cat "ok:" (s/bytes-to-hex out)))
+                        ((res/Err msg) (cat "err:" msg))))))
+
+;; Print a boolean check result as Ok 1/0 or the diagnostic.
+(def- brow ((name str) (r (res/Result bool str))) -> any !io
+  (print (cat name "=" (match r
+                        ((res/Ok out) (cat "ok:" (if out "1" "0")))
+                        ((res/Err msg) (cat "err:" msg))))))
+
+;; Probe the ends and the neighbours of the 0 to 24 word-length interval.
+(def- ndbits-rows ((ws (list i64))) -> any !io
+  (if (null ws) nil
+    (let ((w (car ws)))
+      (print (cat "ndbits-" (str w) "=" (str (bx/brotli-ndbits w))))
+      (ndbits-rows (cdr ws)))))
+
+;; Probe the same interval for the companion offset table.
+(def- doffset-rows ((ws (list i64))) -> any !io
+  (if (null ws) nil
+    (let ((w (car ws)))
+      (print (cat "doffset-" (str w) "=" (str (bx/brotli-doffset w))))
+      (doffset-rows (cdr ws)))))
+
+;; Show prefix, type and suffix for one transform id, with bytes as hex.
+(def- triple ((id i64)) -> any !io
+  (progn
+    (print (cat "prefix-" (str id) "=" (s/bytes-to-hex (bx/brotli-xform-prefix id))))
+    (print (cat "type-" (str id) "=" (str (bx/brotli-xform-type id))))
+    (print (cat "suffix-" (str id) "=" (s/bytes-to-hex (bx/brotli-xform-suffix id))))))
+
+;; Cover the triples-a and triples-b halves and their boundary at 61.
+(def- triple-rows ((ids (list i64))) -> any !io
+  (if (null ids) nil (progn (triple (car ids)) (triple-rows (cdr ids)))))
+
+;; Apply one transform id to a fixed word.
+(def- apply-one ((name str) (w str) (id i64)) -> any !io
+  (row (cat name "-" (str id)) (bx/brotli-xform-apply w id)))
+
+;; Sweep a list of transform ids with the same word.
+(def- apply-rows ((name str) (w str) (ids (list i64))) -> any !io
+  (if (null ids) nil (progn (apply-one name w (car ids)) (apply-rows name w (cdr ids)))))
+
+;; Build ids 0 through n in order.
+(def- range-ids ((i i64) (n i64)) -> (list i64)
+  (if (fx> i n) nil (cons i (range-ids (fx+ i 1) n))))
+
+;; Always accept the digest check.
+(def- check-true ((a str) (b str)) -> bool t)
+
+;; Always reject the digest check.
+(def- check-false ((a str) (b str)) -> bool nil)
+
+(def xa-cli-main () -> i64 !io
+  (progn
+    (print (cat "count=" (str (bx/brotli-xform-count))))
+    (ndbits-rows (list -1 0 1 2 3 4 5 11 12 23 24 25 100))
+    (doffset-rows (list -1 0 1 2 3 4 5 11 12 23 24 25 100))
+    (triple-rows (list 0 1 2 60 61 62 119 120))
+    (apply-rows "apply-time" "time" (list -1 0 1 60 61 119 120 121))
+    (apply-rows "apply-dict" "dictionary" (range-ids 0 20))
+    (apply-rows "apply-hello" "Hello-World!" (list 3 7 15 48 90 110))
+    (print (cat "shahex=" (bx/brotli-xform-expected-sha256-hex)))
+    (print (cat "canon-len=" (str (len (bx/brotli-xform-canonical-bytes)))))
+    (print (cat "canon-hex=" (s/bytes-to-hex (bx/brotli-xform-canonical-bytes))))
+    (brow "check-true" (bx/brotli-xform-check check-true))
+    (brow "check-false" (bx/brotli-xform-check check-false))
+    (print "complete")
+    0))

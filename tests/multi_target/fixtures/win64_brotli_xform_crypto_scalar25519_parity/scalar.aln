@@ -1,0 +1,89 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Exercise Ed25519 scalar reduction, muladd and range checks.
+(import crypto_scalar25519 :as sc)
+(import str :as s)
+
+;; Decode a hex literal, aborting only on malformed test input.
+(def- hx ((hex str)) -> str
+  (or (s/hex-to-bytes hex) (error "bad hex fixture")))
+
+;; Make n zero bytes without a long literal.
+(def- zeros ((n i64)) -> str (s/repeat (bytes-byte 0) n))
+
+;; Make n 0xFF bytes without a long literal.
+(def- ffs ((n i64)) -> str (s/repeat (bytes-byte 255) n))
+
+;; Give boolean results a fixed byte representation.
+(def- flag ((b bool)) -> str (if b "1" "0"))
+
+;; Show one range check as 1 or 0.
+(def- lt-row ((name str) (input str)) -> any !io
+  (print (cat name "=" (flag (sc/ed-scalar-lt-l-ct input)))))
+
+;; Show one 64-byte reduction as hex.
+(def- red-row ((name str) (input str)) -> any !io
+  (print (cat name "=" (s/bytes-to-hex (sc/ed-reduce64-ct input)))))
+
+;; Show one muladd triple as hex.
+(def- mul-row ((name str) (r str) (k str) (a str)) -> any !io
+  (print (cat name "=" (s/bytes-to-hex (sc/ed-scalar-muladd-ct r k a)))))
+
+;; Build 64 incremental bytes 0 through 63.
+(def- incr-loop ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 64) (strbuf-to-str sb)
+    (incr-loop (fx+ i 1) (strbuf-push-byte! sb i))))
+
+(def- incr64 () -> str (incr-loop 0 (strbuf-new 64)))
+
+;; Build 32 patterned bytes from a seed without a long literal.
+(def- pat-loop ((i i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx>= i 32) (strbuf-to-str sb)
+    (pat-loop (fx+ i 1) seed (strbuf-push-byte! sb (fxand (fx+ (fx* seed 37) i) 255)))))
+
+(def- pat32 ((seed i64)) -> str (pat-loop 0 seed (strbuf-new 32)))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((z32 (zeros 32)) (o32 (cat (bytes-byte 1) (zeros 31)))
+         (lm1 (hx "ecd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (lr (hx "edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (lp1 (hx "eed3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010"))
+         (ff32 (ffs 32)) (z31 (zeros 31)) (z33 (zeros 33))
+         (z64 (zeros 64)) (o64 (cat (bytes-byte 1) (zeros 63)))
+         (ff64 (ffs 64)) (in64 (incr64))
+         (lm1-64 (cat lm1 (zeros 32))) (lr-64 (cat lr (zeros 32)))
+         (p1 (pat32 7)) (p2 (pat32 99)) (p3 (pat32 171)))
+    (progn
+      (lt-row "lt-31bytes" z31)
+      (lt-row "lt-zero32" z32)
+      (lt-row "lt-one32" o32)
+      (lt-row "lt-lm1" lm1)
+      (lt-row "lt-l" lr)
+      (lt-row "lt-lp1" lp1)
+      (lt-row "lt-ff32" ff32)
+      (lt-row "lt-33bytes" z33)
+      (lt-row "lt-pat7" p1)
+      (lt-row "lt-pat99" p2)
+      (lt-row "lt-pat171" p3)
+      (lt-row "lt-incr32" (pat32 13))
+      (red-row "red-zero64" z64)
+      (red-row "red-one64" o64)
+      (red-row "red-lm1" lm1-64)
+      (red-row "red-l" lr-64)
+      (red-row "red-ff64" ff64)
+      (red-row "red-incr64" in64)
+      (red-row "red-pat64" (cat p1 p2))
+      (red-row "red-ff32pad" (cat ff32 (zeros 32)))
+      (red-row "red-onepad" (cat o32 (zeros 32)))
+      (red-row "red-lp1pad" (cat lp1 (zeros 32)))
+      (mul-row "mul-zero" z32 z32 z32)
+      (mul-row "mul-one" o32 o32 o32)
+      (mul-row "mul-lm1-one-one" lm1 o32 o32)
+      (mul-row "mul-one-lm1-one" o32 lm1 o32)
+      (mul-row "mul-one-one-lm1" o32 o32 lm1)
+      (mul-row "mul-lm1-3" lm1 lm1 lm1)
+      (mul-row "mul-l-1-1" lr o32 o32)
+      (mul-row "mul-ff-ff-ff" ff32 ff32 ff32)
+      (mul-row "mul-p1-p2-p3" p1 p2 p3)
+      (mul-row "mul-p3-p1-p2" p3 p1 p2)
+      (print "complete")
+      0)))
