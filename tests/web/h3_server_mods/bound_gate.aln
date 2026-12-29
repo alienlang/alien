@@ -1,0 +1,136 @@
+;;; HTTP/3 server regression bound gate topic.
+(module h3_server_mods.bound_gate
+  (export run-bound run-gate-timeout-leak)
+  (import result :as res)
+  (import acr_h3 :as h3)
+  (import web.types :as wt)
+  (import web.h3_server :as h3s)
+  (import h3_server_mods.common :only (TMsg TRes await-lanes check need status-of))
+
+  ;; Slow handler for the admission-bound phase: hold the slot for 600 ms, then answer 200.
+  (def- slow-reply ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+    (progn (recv-match ((:after 600) t)) (wt/resp-text 200 "slow")))
+
+  ;; One slow request reporting its status (as idx) to me.
+  (def- slow-lane ((cl h3/H3Client) (me (pid TMsg))) -> bool (!io !actors)
+    (send me (TRes (status-of (h3s/h3-client-get cl "/slow" 20000)) t)))
+
+  ;; Collect n statuses into (count-200 . count-503).
+  (def- await-statuses ((n i64) (ok i64) (busy i64)) -> (pair i64 i64) !actors
+    (if (fx<= n 0) (cons ok busy)
+      (recv-match
+        ((TRes st _) (await-statuses (fx- n 1) (if (fx= st 200) (fx+ ok 1) ok) (if (fx= st 503) (fx+ busy 1) busy)))
+        ((:after 30000) (cons ok busy)))))
+
+  ;; Admission bound: max-conns 1 x 2 streams gives 2 in-flight slots; 4 overlapping slow requests on two
+  ;; connections must yield exactly two 200s and two 503s, with the gate drained afterwards.
+  (def run-bound () -> i64 (!io !actors !fs-ro !try)
+    (let ((cfg (h3s/h3servercfg-with-max-streams-per-conn (h3s/h3servercfg-with-max-conns (h3s/h3-default-cfg) 1) 2)))
+      (match (h3s/h3-server-start cfg (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (slow-reply req env)))
+        ((res/Err e) (error (cat "h3_server_test FAIL: bound start: " e)))
+        ((res/Ok s)
+         (let* ((port (h3s/h3-server-port s))
+                (a (need "bound connect a" (h3s/h3-client-connect "127.0.0.1" port (h3s/h3-server-pub s) 10000)))
+                (b (need "bound connect b" (h3s/h3-client-connect "127.0.0.1" port (h3s/h3-server-pub s) 10000)))
+                ((me (pid TMsg)) (self)))
+           (spawn (lambda () (slow-lane a me)) nil)
+           (spawn (lambda () (slow-lane a me)) nil)
+           (spawn (lambda () (slow-lane b me)) nil)
+           (spawn (lambda () (slow-lane b me)) nil)
+           (let* ((r (await-statuses 4 0 0))
+                  (st (need "bound stats" (h3s/h3-server-stats s))))
+             (check (cat "bound 2x200 got " (str (car r))) (fx= (car r) 2))
+             (check (cat "bound 2x503 got " (str (cdr r))) (fx= (cdr r) 2))
+             (check "bound stats busy" (fx= (h3s/h3stats-busy st) 2))
+             (check "bound peak = cap" (fx= (h3s/h3stats-peak-inflight st) 2))
+             (check "bound inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+             (h3s/h3-client-close a)
+             (h3s/h3-client-close b)
+             (check "bound stop" (h3s/h3-server-stop s))
+             4))))))
+
+  ;; Synchronize with gate g by requesting a stats snapshot (optionally stopping g).
+  (def- gate-snap ((g (pid h3s/H3wMsg)) (tag i64) (stop bool)) -> h3s/H3Stats !actors
+    (let (((me (pid h3s/H3wAck)) (self)))
+      (send g (if stop (h3s/H3wStop me tag) (h3s/H3wQuery me tag)))
+      (recv-match
+        ((h3s/H3wSnap tg st) :when (fx= tg tag) st)
+        ((:after 5000) (error "h3_server_test FAIL: gate-snap timeout")))))
+
+  ;; Run n acquire/done cycles on gate g for the calling actor, asserting every acquire succeeds.
+  (def- gate-cycles ((g (pid h3s/H3wMsg)) (tag i64) (n i64)) -> bool !actors
+    (if (fx<= n 0) t
+      (let (((me (pid h3s/H3wAck)) (self)))
+        (send g (h3s/H3wAcquire me tag))
+        (let ((ok (recv-match ((h3s/H3wGrant tg gok _) :when (fx= tg tag) gok) ((:after 5000) nil))))
+          (check (cat "gate cycle acquire ok tag=" (str tag)) ok)
+          (send g (h3s/H3wDone me 200 nil t))
+          (gate-cycles g (fx+ tag 1) (fx- n 1))))))
+
+  ;; Wait for one actor spawned as a slot holder to acquire a slot, signal drv, then release on 'go.
+  (def- gate-holder ((g (pid h3s/H3wMsg)) (tag i64) (drv (pid TMsg))) -> bool !actors
+    (let (((me (pid h3s/H3wAck)) (self)))
+      (send g (h3s/H3wAcquire me tag))
+      (let ((ok (recv-match ((h3s/H3wGrant tg gok _) :when (fx= tg tag) gok) ((:after 5000) nil))))
+        (send drv (TRes tag ok))
+        (recv-match ((:after 100) t))
+        (if ok (send g (h3s/H3wDone me 200 nil t)) nil)
+        ok)))
+
+  ;; Poll gate g until inflight == 0 and panics >= want-panics (or tries exhausted), avoiding monitor-order races.
+  (def- await-gate-state ((g (pid h3s/H3wMsg)) (tag i64) (want-panics i64) (tries i64)) -> h3s/H3Stats !actors
+    (let ((st (gate-snap g tag nil)))
+      (if (or (fx<= tries 0) (and (fx= (h3s/h3stats-inflight st) 0) (fx>= (h3s/h3stats-panics st) want-panics)))
+        st
+        (progn (recv-match ((:after 10) t)) (await-gate-state g (fx+ tag 1) want-panics (fx- tries 1))))))
+
+  ;; M2 regression: an acquire timeout followed by H3wDone(..., held=nil) and/or worker DOWN must release
+  ;; the gate slot so subsequent requests never suffer permanent slot loss.
+  (def run-gate-timeout-leak () -> i64 !actors
+    (let* ((g1 (h3s/h3-gate-start 1))
+           ((me (pid h3s/H3wAck)) (self)))
+      ;; Simulate acquire timeout: send Acquire then Done(503, held=nil) without consuming the grant first.
+      (send g1 (h3s/H3wAcquire me 1))
+      (send g1 (h3s/H3wDone me 503 nil nil))
+      ;; Drain the late grant from our mailbox, then verify cap=1 still grants 3 subsequent requests.
+      (recv-match ((h3s/H3wGrant tg _ _) :when (fx= tg 1) t) ((:after 5000) nil))
+      (gate-cycles g1 2 3)
+      (let ((st1 (gate-snap g1 99 t)))
+        (check "gate1 inflight 0" (fx= (h3s/h3stats-inflight st1) 0))
+        (check "gate1 requests 4" (fx= (h3s/h3stats-requests st1) 4))
+        (check "gate1 busy 1" (fx= (h3s/h3stats-busy st1) 1))
+        (check "gate1 s2xx 3" (fx= (h3s/h3stats-s2xx st1) 3))
+        (check "gate1 panics 0" (fx= (h3s/h3stats-panics st1) 0)))
+      ;; Case 2 (cap=2): one worker times out and exits after Done(held=nil), another exits without Done.
+      (let* ((g2 (h3s/h3-gate-start 2))
+             (w1 (spawn (lambda ()
+                          (let (((wme (pid h3s/H3wAck)) (self)))
+                            (send g2 (h3s/H3wAcquire wme 10))
+                            (send g2 (h3s/H3wDone wme 503 nil nil))
+                            'retired)) nil))
+             (w2 (spawn (lambda ()
+                          (let (((wme (pid h3s/H3wAck)) (self)))
+                            (send g2 (h3s/H3wAcquire wme 11))
+                            (recv-match ((h3s/H3wGrant tg _ _) :when (fx= tg 11) t) ((:after 5000) nil))
+                            'crashed)) nil))
+             ((drv (pid TMsg)) (self)))
+        (monitor w1)
+        (monitor w2)
+        (recv-match ((list 'down p _) :when (or (equal p w1) (equal p w2)) t) ((:after 5000) nil))
+        (recv-match ((list 'down p _) :when (or (equal p w1) (equal p w2)) t) ((:after 5000) nil))
+        ;; Wait until g2 processes both DOWN notices before testing full cap=2 availability.
+        (let ((mid (await-gate-state g2 50 1 100)))
+          (check "gate2 drained after timeout+crash" (fx= (h3s/h3stats-inflight mid) 0))
+          (check "gate2 panic count 1" (fx= (h3s/h3stats-panics mid) 1)))
+        ;; Both slots of cap=2 must be simultaneously acquirable.
+        (spawn (lambda () (gate-holder g2 20 drv)) nil)
+        (spawn (lambda () (gate-holder g2 21 drv)) nil)
+        (let ((ok2 (await-lanes 2 0)))
+          (check "gate2 both cap=2 slots still available" (fx= ok2 2)))
+        (await-gate-state g2 200 1 100)
+        (let ((st2 (gate-snap g2 399 t)))
+          (check "gate2 final inflight 0" (fx= (h3s/h3stats-inflight st2) 0))
+          (check "gate2 peak 2" (fx= (h3s/h3stats-peak-inflight st2) 2))
+          (check "gate2 final panics 1" (fx= (h3s/h3stats-panics st2) 1))))
+      6))
+)

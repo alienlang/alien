@@ -99,7 +99,7 @@
   (let* ((label (cat name ".aln" (if (equal opt "-O2") "" (cat " " opt))
                      (if (equal entry "main-no-env") " main-no-env" "")))
          ;; Topic helpers stay one folder below tests/web, as test hygiene requires.
-         (helpers (if (member name (list "server/perf_http_alnr_test" "server/w7_cache_ratelimit_acr_test" "pure/html_perf_test" "pure/auth_test" "pure/h1_engine_test" "server/w8_pool_ex_acr_test" "server/w8_client_acr_test" "fuzz/fuzz_http_diff_test" "pure/openapi_oidc_test" "pure/upload_test" "pure/w7_cache_ratelimit_pure_test" "fuzz/fuzz_w7_adversarial_test"))
+         (helpers (if (member name (list "server/perf_http_alnr_test" "server/w7_cache_ratelimit_acr_test" "pure/html_perf_test" "pure/auth_test" "pure/h1_engine_test" "server/w8_pool_ex_acr_test" "server/w8_client_acr_test" "fuzz/fuzz_http_diff_test" "pure/openapi_oidc_test" "pure/upload_test" "pure/w7_cache_ratelimit_pure_test" "fuzz/fuzz_w7_adversarial_test" "server/h3_server_test"))
                     (list "--lib-dir" "tests/web") nil))
          (argv (append (list (sh/path-join root "build/alien") "--lib-dir" "lib" "--strict-types" opt)
                        helpers flags (list "--file" (cat "tests/web/" name ".aln")))))

@@ -1,0 +1,48 @@
+;;; HTTP/3 server regression common topic.
+(module h3_server_mods.common
+  (export TMsg TRes await-lanes body-of check is-err mk-req need ok-str repeat-pieces rh status-of)
+  (import result :as res)
+  (import acr_h3 :as h3)
+  (import web.types :as wt)
+
+  ;; Abort on the first failing check so a broken path can never print PASS.
+  (def check ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "h3_server_test FAIL: " label))))
+
+  ;; Require a live resource before the next protocol step.
+  (def (need v) ((label str) (val (? v))) -> v
+    (if (null val) (error (cat "h3_server_test FAIL: " label)) val))
+
+  ;; Unwrap an Ok string, or "ERR".
+  (def ok-str ((r (res/Result str str))) -> str (match r ((res/Ok v) v) ((res/Err _) "ERR")))
+
+  ;; True when r is Err.
+  (def is-err ((r (res/Result bool str))) -> bool (res/err-p r))
+
+  ;; Request with method, headers and body for admission checks.
+  (def mk-req ((m str) (auth str) (hs (list (pair str str))) (body str)) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH3) m "/" "" auth hs #() (if (equal body "") (wt/ReqEmpty) (wt/ReqBytes body)) "" "" 0 ""))
+
+  ;; Header value of an acr_h3 response, or "" (also when there is no response).
+  (def rh ((r (? h3/H3Response)) (n str)) -> str (if (null r) "" (h3/h3-header-get (h3/h3response-headers r) n)))
+
+  ;; Body of an acr_h3 response, or "<none>" when there is no response.
+  (def body-of ((r (? h3/H3Response))) -> str (if (null r) "<none>" (h3/h3response-body r)))
+
+  ;; Status of a request, or -1 when no response arrived.
+  (def status-of ((r (? h3/H3Response))) -> i64 (if (null r) -1 (h3/h3response-status r)))
+
+  ;; Build a bounded wire fixture from repeated frame pairs without repeated string concatenation.
+  (def repeat-pieces ((piece str) (n i64) (acc (list str))) -> (list str)
+    (if (fx= n 0) acc (repeat-pieces piece (fx- n 1) (cons piece acc))))
+
+  ;; Result of one concurrent stream: index and whether its exact expectation held.
+  (data TMsg (TRes (idx i64) (ok bool)))
+
+  ;; Collect n lane results, counting successes.
+  (def await-lanes ((n i64) (oks i64)) -> i64 !actors
+    (if (fx<= n 0) oks
+      (recv-match
+        ((TRes _ ok) (await-lanes (fx- n 1) (if ok (fx+ oks 1) oks)))
+        ((:after 60000) oks))))
+)

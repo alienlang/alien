@@ -1,0 +1,102 @@
+;;; HTTP/3 server regression pool hygiene topic.
+(module h3_server_mods.pool_hygiene
+  (export run-pool-hygiene)
+  (import result :as res)
+  (import acr_h3 :as h3)
+  (import web.types :as wt)
+  (import web.h3_server :as h3s)
+  (import h3_server_mods.common :only (body-of check need status-of))
+
+  ;; Protocol for mapping worker PIDs to sequential integer IDs during pool-hygiene checks.
+  (data PidRegMsg
+    (PidRegId (who (pid sym)) (reply (pid PidRegReply)))
+    (PidRegStop))
+
+  ;; Reply carrying the integer ID assigned to a worker PID.
+  (data PidRegReply
+    (PidRegVal (id i64)))
+
+  ;; Look up who in pairs (pid . id), returning 0 when absent.
+  (def- pid-lookup ((ps (list (pair (pid sym) i64))) (who (pid sym))) -> i64
+    (cond
+      ((null ps) 0)
+      ((equal (car (car ps)) who) (cdr (car ps)))
+      (t (pid-lookup (cdr ps) who))))
+
+  ;; Actor assigning deterministic sequential integer IDs to each distinct worker PID.
+  (def- pid-reg-loop ((ps (list (pair (pid sym) i64))) (nxt i64)) -> sym !actors
+    (recv-match
+      ((PidRegId who reply)
+       (let ((cur (pid-lookup ps who)))
+         (if (fx> cur 0)
+           (progn (send reply (PidRegVal cur)) (pid-reg-loop ps nxt))
+           (progn (send reply (PidRegVal nxt)) (pid-reg-loop (cons (cons who nxt) ps) (fx+ nxt 1))))))
+      ((PidRegStop) 'stopped)))
+
+  ;; Ask reg for the integer ID of the current worker actor.
+  (def- worker-id ((reg (pid PidRegMsg))) -> i64 !actors
+    (let (((me (pid sym)) (self))
+          ((rep (pid PidRegReply)) (self)))
+      (send reg (PidRegId me rep))
+      (recv-match ((PidRegVal id) id) ((:after 5000) 0))))
+
+  ;; Handler for M1 pool hygiene: /poison leaves both a self-message and a DOWN notice in its mailbox,
+  ;; /check verifies a zero-wait recv sees an empty mailbox, and /retire503 returns 503 with a stray message.
+  (def- hygiene-handler ((reg (pid PidRegMsg)) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+    (let ((path (wt/webreq-path req))
+          (wid (worker-id reg))
+          ((me (pid sym)) (self)))
+      (cond
+        ((equal path "/poison")
+         (let ((child (spawn (lambda () 'bye) nil)))
+           (monitor child)
+           (send me 'stray-leftover)
+           (recv-match ((:after 20) t))
+           (wt/resp-text 200 (str wid))))
+        ((equal path "/check")
+         (let ((seen (recv-match (_ "leaked") ((:after 0) "clean"))))
+           (wt/resp-text 200 (cat (str wid) ":" seen))))
+        ((equal path "/retire503")
+         (progn
+           (send me 'stray-503)
+           (wt/resp-text 503 (str wid))))
+        (t (wt/resp-text 404 "nope")))))
+
+  ;; Repeatedly poison and check the same H3 connection to verify worker reuse without mailbox leakage.
+  (def- hygiene-rounds ((cl h3/H3Client) (n i64) (last-wid str)) -> str (!io !actors)
+    (if (fx<= n 0) last-wid
+      (let* ((r1 (h3s/h3-client-get cl "/poison" 20000))
+             (wid (body-of r1))
+             (r2 (h3s/h3-client-get cl "/check" 20000))
+             (chk (body-of r2)))
+        (check "hygiene poison 200" (fx= (status-of r1) 200))
+        (check "hygiene check 200" (fx= (status-of r2) 200))
+        (check (cat "hygiene pooled worker reused and clean, got " chk " want " wid ":clean")
+          (equal chk (cat wid ":clean")))
+        (hygiene-rounds cl (fx- n 1) wid))))
+
+  ;; M1 regression: pooled H3 workers drain leftover handler messages and DOWN notices between requests,
+  ;; and retire cleanly on 5xx responses without leaking state to subsequent requests.
+  (def run-pool-hygiene () -> i64 (!io !actors !fs-ro !try)
+    (let ((reg (spawn (lambda () (pid-reg-loop nil 1)) nil)))
+      (match (h3s/h3-server-start (h3s/h3-default-cfg)
+               (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (hygiene-handler reg req env)))
+        ((res/Err e) (error (cat "h3_server_test FAIL: hygiene start: " e)))
+        ((res/Ok s)
+         (let* ((cl (need "hygiene connect" (h3s/h3-client-connect "127.0.0.1" (h3s/h3-server-port s) (h3s/h3-server-pub s) 10000)))
+                (wid (hygiene-rounds cl 4 ""))
+                (r503 (h3s/h3-client-get cl "/retire503" 20000))
+                (rpost (h3s/h3-client-get cl "/check" 20000))
+                (post-body (body-of rpost))
+                (st (need "hygiene stats" (h3s/h3-server-stats s))))
+           (check "hygiene 503 status" (fx= (status-of r503) 503))
+           (check "hygiene 503 ran on pooled worker" (equal (body-of r503) wid))
+           (check "hygiene post-503 status" (fx= (status-of rpost) 200))
+           (check (cat "hygiene post-503 retired worker, got " post-body) (not (equal post-body (cat wid ":clean"))))
+           (check (cat "hygiene post-503 clean mailbox, got " post-body) (not (fx< (string-find post-body ":clean" 0) 0)))
+           (check "hygiene inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+           (h3s/h3-client-close cl)
+           (check "hygiene stop" (h3s/h3-server-stop s))
+           (send reg (PidRegStop))
+           10)))))
+)

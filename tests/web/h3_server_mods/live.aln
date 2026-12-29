@@ -1,0 +1,166 @@
+;;; HTTP/3 server regression live topic.
+(module h3_server_mods.live
+  (export run-live)
+  (import result :as res)
+  (import acr_h3 :as h3)
+  (import web.html :as html)
+  (import web.types :as wt)
+  (import web.router :as wr)
+  (import web.h3_server :as h3s)
+  (import h3_server_mods.common :only (TMsg TRes await-lanes body-of check need rh status-of))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Live HTTP/3 over UDP loopback
+  ;; ---------------------------------------------------------------------------
+
+  ;; Routes of the live server.
+  (def- test-router () -> wr/Router
+    (match (wr/router-build
+             (list (wr/make-routespec "GET" "/api/items/:id<i64>" 1) (wr/make-routespec "GET" "/page/:name" 2)
+                   (wr/make-routespec "GET" "/boom" 3) (wr/make-routespec "POST" "/upload" 4)
+                   (wr/make-routespec "GET" "/status101" 5) (wr/make-routespec "GET" "/badhdr" 6)
+                   (wr/make-routespec "GET" "/owshdr" 7)))
+      ((res/Ok r) r)
+      ((res/Err e) (error (wt/web-err-msg e)))))
+
+  ;; Captured route parameter k, or "".
+  (def- param ((req wt/WebReq) (k str)) -> str
+    (let ((v (wt/req-param-get req k))) (if (null v) "" v)))
+
+  ;; Route bodies: JSON item, escaped SSR page, crash, upload echo, invalid status, CRLF header, OWS header.
+  (def- dispatch ((id i64) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+    (cond
+      ((fx= id 1)
+       (let ((n (wt/parse-nonneg-i64-strict (param req "id"))))
+         (if (null n) (wt/resp-text 404 "Not Found") (wt/resp-json 200 (cat "{\"id\":" (str n) ",\"ok\":true}")))))
+      ((fx= id 2)
+       (wt/resp-html-safe 200 nil
+         (html/html-render-safe (html/h-el 'p nil (list (html/h-text (cat "hi " (param req "name"))))))))
+      ((fx= id 3) (error "handler crash on purpose"))
+      ((fx= id 4) (wt/resp-text 200 (str (match (wt/webreq-body req) ((wt/ReqEmpty) 0) ((wt/ReqBytes b) (len b))))))
+      ((fx= id 5) (wt/resp-text 101 "switching"))
+      ((fx= id 7) (wt/resp-with-header (wt/resp-text 200 "x") "x-foo" " bar "))
+      (t (wt/resp-with-header (wt/resp-text 200 "x") "x-inject" "a\r\nset-cookie: evil=1"))))
+
+  ;; One concurrent stream: idx 7 hits the crashing route (expects 500), every other idx its own JSON item.
+  (def- lane ((cl h3/H3Client) (idx i64) (me (pid TMsg))) -> bool (!io !actors)
+    (let* ((boom (fx= idx 7))
+           (r (h3s/h3-client-get cl (if boom "/boom" (cat "/api/items/" (str (fx+ 1000 idx)))) 20000))
+           (ok (and (not (null r))
+                    (if boom
+                      (fx= (h3/h3response-status r) 500)
+                      (and (fx= (h3/h3response-status r) 200)
+                           (equal (h3/h3response-body r) (cat "{\"id\":" (str (fx+ 1000 idx)) ",\"ok\":true}")))))))
+      (send me (TRes idx ok))))
+
+  ;; Spawn lanes i..n on cl.
+  (def- spawn-lanes ((cl h3/H3Client) (i i64) (n i64) (me (pid TMsg))) -> bool (!io !actors)
+    (if (fx>= i n) t (progn (spawn (lambda () (lane cl i me)) nil) (spawn-lanes cl (fx+ i 1) n me))))
+
+  ;; Count socket descriptors among fd names (scheduler eventfd/epoll descriptors are created lazily and ignored).
+  (def- count-sockets ((names (list str)) (acc i64)) -> i64 !fs-ro
+    (if (null names) acc
+      (let ((l (sys-readlink (cat "/proc/self/fd/" (car names)))))
+        (count-sockets (cdr names) (if (and (stringp l) (fx>= (string-find l "socket:" 0) 0)) (fx+ acc 1) acc)))))
+
+  ;; Number of open socket descriptors of this process.
+  (def- sock-count () -> i64 !fs-ro (count-sockets (sys-readdir "/proc/self/fd") 0))
+
+  ;; Wait (up to tries x 100 ms) until the socket count drops to at most want; returns the last count.
+  (def- await-socks ((want i64) (tries i64)) -> i64 (!io !actors !fs-ro)
+    (let ((n (sock-count)))
+      (if (or (fx<= n want) (fx<= tries 0)) n
+        (progn (recv-match ((:after 100) t)) (await-socks want (fx- tries 1))))))
+
+  ;; Routed JSON and SafeHtml SSR checks (security headers, Alt-Svc, escaping).
+  (def- live-basic ((cl h3/H3Client) (port i64)) -> bool (!io !actors)
+    (let ((j (h3s/h3-client-get cl "/api/items/42" 20000))
+          (p (h3s/h3-client-get cl "/page/a<b>&c" 20000)))
+      (check "live JSON 200" (fx= (status-of j) 200))
+      (check "live JSON body" (equal (body-of j) "{\"id\":42,\"ok\":true}"))
+      (check "live JSON content-type" (equal (rh j "content-type") "application/json; charset=utf-8"))
+      (check "live JSON nosniff" (equal (rh j "x-content-type-options") "nosniff"))
+      (check "live SSR 200" (fx= (status-of p) 200))
+      (check "live SSR escaped" (equal (body-of p) "<p>hi a&lt;b&gt;&amp;c</p>"))
+      (check "live SSR html type" (equal (rh p "content-type") "text/html; charset=utf-8"))
+      (check "live SSR CSP" (fx>= (string-find (rh p "content-security-policy") "default-src 'self'" 0) 0))
+      (check "live SSR frame deny" (equal (rh p "x-frame-options") "DENY"))
+      (check "live SSR HSTS" (fx>= (string-find (rh p "strict-transport-security") "max-age=" 0) 0))
+      (check "live SSR Alt-Svc" (equal (rh p "alt-svc") (cat "h3=\":" (str port) "\"; ma=3600")))))
+
+  ;; Error-path checks: 404, 405, 413, upload, 425 early data, 500 status/CRLF/OWS header, 421 misdirected.
+  (def- live-errors ((cl h3/H3Client) (port i64) (pub str)) -> bool (!io !actors !fs-ro)
+    (progn
+      (check "live 404" (fx= (status-of (h3s/h3-client-get cl "/nope" 20000)) 404))
+      (check "live 405 method" (fx= (status-of (h3s/h3-client-req cl "DELETE" "/boom" nil "" 20000)) 405))
+      (check "live 405 TRACE" (fx= (status-of (h3s/h3-client-req cl "TRACE" "/boom" nil "" 20000)) 405))
+      (check "live upload 200" (equal (body-of (h3s/h3-client-req cl "POST" "/upload" nil (pad 4096) 20000)) "4096"))
+      (check "live 413" (fx= (status-of (h3s/h3-client-req cl "POST" "/upload" nil (pad 4097) 20000)) 413))
+      (check "live Early-Data POST 425"
+        (fx= (status-of (h3s/h3-client-req cl "POST" "/upload" (list (cons "Early-Data" "1")) "x" 20000)) 425))
+      (check "live Early-Data GET 200"
+        (fx= (status-of (h3s/h3-client-req cl "GET" "/api/items/1" (list (cons "early-data" "1")) "" 20000)) 200))
+      (check "live 101 -> 500" (fx= (status-of (h3s/h3-client-get cl "/status101" 20000)) 500))
+      (check "live CRLF header -> 500" (fx= (status-of (h3s/h3-client-get cl "/badhdr" 20000)) 500))
+      (check "live OWS header -> 500" (fx= (status-of (h3s/h3-client-get cl "/owshdr" 20000)) 500))
+      (check "live crash -> 500" (fx= (status-of (h3s/h3-client-get cl "/boom" 20000)) 500))
+      (check "live same conn alive" (fx= (status-of (h3s/h3-client-get cl "/api/items/2" 20000)) 200))
+      (let ((cl2 (need "live localhost connect" (h3s/h3-client-connect "localhost" port pub 10000))))
+        (check "live 421 misdirected" (fx= (status-of (h3s/h3-client-get cl2 "/api/items/3" 20000)) 421))
+        (h3s/h3-client-close cl2))))
+
+  ;; n bytes of 'a'.
+  (def- pad ((n i64)) -> str (bytes-concat (pad-loop n nil)))
+
+  ;; Chunk list for pad, 64 bytes at a time.
+  (def- pad-loop ((n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx<= n 0) acc)
+      ((fx>= n 64) (pad-loop (fx- n 64) (cons "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" acc)))
+      (t (pad-loop (fx- n 1) (cons "a" acc)))))
+
+  ;; Server configuration of the live phase.
+  (def- live-cfg () -> h3s/H3ServerCfg
+    (h3s/h3servercfg-with-strict-host-allowlist
+      (h3s/h3servercfg-with-alt-svc-max-age (h3s/h3servercfg-with-max-body-bytes (h3s/h3-default-cfg) 4096) 3600)
+      (list "127.0.0.1")))
+
+  ;; Live phase: start, exercise every path, stop, then verify stats, shutdown and descriptor hygiene.
+  (def run-live () -> i64 (!io !actors !fs-ro !try)
+    (let* ((fd0 (sock-count))
+           (r (test-router))
+           (started (h3s/h3-server-start (live-cfg)
+                      (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (h3s/h3-routed r dispatch req env)))))
+      (match started
+        ((res/Err e) (error (cat "h3_server_test FAIL: start: " e)))
+        ((res/Ok s)
+         (let* ((port (h3s/h3-server-port s))
+                (pub (h3s/h3-server-pub s))
+                (cl (need "live connect" (h3s/h3-client-connect "127.0.0.1" port pub 10000)))
+                (_b (live-basic cl port))
+                ((me (pid TMsg)) (self))
+                (_s (spawn-lanes cl 0 24 me))
+                (oks (await-lanes 24 0))
+                (_l (check "live 24 multiplexed streams with crash isolation" (fx= oks 24)))
+                (_e (live-errors cl port pub))
+                (st (need "stats present" (h3s/h3-server-stats s))))
+           (check "stats requests" (fx= (h3s/h3stats-requests st) 39))
+           (check "stats 2xx" (fx= (h3s/h3stats-s2xx st) 28))
+           (check "stats 4xx" (fx= (h3s/h3stats-s4xx st) 6))
+           (check "stats 5xx" (fx= (h3s/h3stats-s5xx st) 5))
+           (check "stats panics" (fx= (h3s/h3stats-panics st) 2))
+           (check "stats 413" (fx= (h3s/h3stats-too-large st) 1))
+           (check "stats 425" (fx= (h3s/h3stats-too-early st) 1))
+           (check "stats 421" (fx= (h3s/h3stats-misdirected st) 1))
+           (check "stats inflight drained" (fx= (h3s/h3stats-inflight st) 0))
+           (check "stats peak bounded" (and (fx>= (h3s/h3stats-peak-inflight st) 1) (fx<= (h3s/h3stats-peak-inflight st) 24)))
+           (h3s/h3-client-close cl)
+           (check "server stop" (h3s/h3-server-stop s))
+           (check "stats gone after stop" (null (h3s/h3-server-stats s)))
+           (let ((n1 (await-socks fd0 50)))
+             (check (cat "sockets released after stop " (str fd0) " vs " (str n1)) (fx<= n1 fd0)))
+           (check "no connect after stop" (null (h3s/h3-client-connect "127.0.0.1" port pub 1500)))
+           (let ((n2 (await-socks fd0 100)))
+             (check (cat "failed connect socket released " (str fd0) " vs " (str n2)) (fx<= n2 fd0)))
+           (h3s/h3stats-requests st))))))
+)

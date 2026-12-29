@@ -1,0 +1,145 @@
+;;; HTTP/3 server regression policy topic.
+(module h3_server_mods.policy
+  (export test-alt-svc test-early-data test-fields test-h3-pseudo-and-resp-te test-status-host-cfg)
+  (import web.h3_server :as h3s)
+  (import h3_server_mods.common :only (check is-err ok-str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure units
+  ;; ---------------------------------------------------------------------------
+
+  ;; Alt-Svc value formatting plus strict port and ma bounds.
+  (def test-alt-svc () -> i64
+    (progn
+      (check "alt-svc 443" (equal (ok-str (h3s/h3-alt-svc-header 443 86400)) "h3=\":443\"; ma=86400"))
+      (check "alt-svc ma 0" (equal (ok-str (h3s/h3-alt-svc-header 65535 0)) "h3=\":65535\"; ma=0"))
+      (check "alt-svc port 1" (equal (ok-str (h3s/h3-alt-svc-header 1 60)) "h3=\":1\"; ma=60"))
+      (check "alt-svc port 0 rejected" (equal (ok-str (h3s/h3-alt-svc-header 0 60)) "ERR"))
+      (check "alt-svc port 65536 rejected" (equal (ok-str (h3s/h3-alt-svc-header 65536 60)) "ERR"))
+      (check "alt-svc negative port rejected" (equal (ok-str (h3s/h3-alt-svc-header -443 60)) "ERR"))
+      (check "alt-svc negative ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 -1)) "ERR"))
+      (check "alt-svc huge ma rejected" (equal (ok-str (h3s/h3-alt-svc-header 443 2147483648)) "ERR"))
+      8))
+
+  ;; RFC 8470: only GET/HEAD/OPTIONS may be served from early data; Early-Data fields count as early data.
+  (def test-early-data () -> i64
+    (let ((ed (list (cons "early-data" "1")))
+          (ed-up (list (cons "Early-Data" "1")))
+          (ed-odd (list (cons "early-data" "0"))))
+      (check "0rtt GET safe" (h3s/h3-0rtt-safe-p "GET"))
+      (check "0rtt HEAD safe" (h3s/h3-0rtt-safe-p "HEAD"))
+      (check "0rtt OPTIONS safe" (h3s/h3-0rtt-safe-p "OPTIONS"))
+      (check "0rtt POST unsafe" (not (h3s/h3-0rtt-safe-p "POST")))
+      (check "0rtt PUT unsafe" (not (h3s/h3-0rtt-safe-p "PUT")))
+      (check "0rtt PATCH unsafe" (not (h3s/h3-0rtt-safe-p "PATCH")))
+      (check "0rtt DELETE unsafe" (not (h3s/h3-0rtt-safe-p "DELETE")))
+      (check "0rtt lowercase get unsafe" (not (h3s/h3-0rtt-safe-p "get")))
+      (check "early GET served" (fx= (h3s/h3-check-early-data t "GET" nil t) 0))
+      (check "early POST 425" (fx= (h3s/h3-check-early-data t "POST" nil t) 425))
+      (check "early PUT 425" (fx= (h3s/h3-check-early-data t "PUT" nil t) 425))
+      (check "early DELETE 425" (fx= (h3s/h3-check-early-data t "DELETE" nil t) 425))
+      (check "early PATCH 425" (fx= (h3s/h3-check-early-data t "PATCH" nil t) 425))
+      (check "Early-Data header POST 425" (fx= (h3s/h3-check-early-data t "POST" ed nil) 425))
+      (check "Early-Data mixed case POST 425" (fx= (h3s/h3-check-early-data t "POST" ed-up nil) 425))
+      (check "Early-Data odd value POST 425" (fx= (h3s/h3-check-early-data t "POST" ed-odd nil) 425))
+      (check "Early-Data header GET served" (fx= (h3s/h3-check-early-data t "GET" ed nil) 0))
+      (check "early data disabled GET 425" (fx= (h3s/h3-check-early-data nil "GET" ed nil) 425))
+      (check "1-RTT POST served" (fx= (h3s/h3-check-early-data nil "POST" nil nil) 0))
+      26))
+
+  ;; RFC 9114 Section 4.2 connection-specific fields and full field-section validation.
+  (def test-fields () -> i64
+    (let ((req-ok (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":authority" "a.test") (cons ":path" "/")
+                        (cons "accept" "*/*") (cons "te" "trailers"))))
+      (check "forbid connection" (h3s/h3-forbidden-header-p "Connection" "close"))
+      (check "forbid keep-alive" (h3s/h3-forbidden-header-p "keep-alive" "5"))
+      (check "forbid proxy-connection" (h3s/h3-forbidden-header-p "proxy-connection" "x"))
+      (check "forbid transfer-encoding" (h3s/h3-forbidden-header-p "Transfer-Encoding" "chunked"))
+      (check "forbid upgrade" (h3s/h3-forbidden-header-p "Upgrade" "websocket"))
+      (check "forbid TE chunked" (h3s/h3-forbidden-header-p "TE" "chunked"))
+      (check "allow TE trailers" (not (h3s/h3-forbidden-header-p "te" "trailers")))
+      (check "allow content-type" (not (h3s/h3-forbidden-header-p "content-type" "text/plain")))
+      (check "valid request section" (not (is-err (h3s/h3-validate-fields req-ok t))))
+      (check "valid response section" (not (is-err (h3s/h3-validate-fields (list (cons ":status" "200") (cons "x" "1")) nil))))
+      (check "uppercase name rejected" (is-err (h3s/h3-validate-fields (list (cons "X-Bad" "1")) t)))
+      (check "empty name rejected" (is-err (h3s/h3-validate-fields (list (cons "" "1")) t)))
+      (check "space in name rejected" (is-err (h3s/h3-validate-fields (list (cons "x bad" "1")) t)))
+      (check "connection rejected" (is-err (h3s/h3-validate-fields (list (cons "connection" "close")) t)))
+      (check "transfer-encoding rejected" (is-err (h3s/h3-validate-fields (list (cons "transfer-encoding" "chunked")) t)))
+      (check "upgrade rejected" (is-err (h3s/h3-validate-fields (list (cons "upgrade" "h2c")) t)))
+      (check "te chunked rejected" (is-err (h3s/h3-validate-fields (list (cons "te" "chunked")) t)))
+      (check "te uppercase TRAILERS rejected" (is-err (h3s/h3-validate-fields (list (cons "te" "TRAILERS")) t)))
+      (check "duplicate te trailers rejected"
+        (is-err (h3s/h3-validate-fields (list (cons "te" "trailers") (cons "te" "trailers")) t)))
+      (check "invalid :method space rejected" (is-err (h3s/h3-validate-fields (list (cons ":method" "G ET")) t)))
+      (check "empty :method rejected" (is-err (h3s/h3-validate-fields (list (cons ":method" "")) t)))
+      (check "invalid :scheme rejected" (is-err (h3s/h3-validate-fields (list (cons ":scheme" "1http")) t)))
+      (check "invalid :authority userinfo rejected"
+        (is-err (h3s/h3-validate-fields (list (cons ":authority" "user@a.test")) t)))
+      (check "invalid :authority slash rejected"
+        (is-err (h3s/h3-validate-fields (list (cons ":authority" "a.test/x")) t)))
+      (check "invalid :authority colonless ipv6 [.] rejected"
+        (is-err (h3s/h3-validate-fields (list (cons ":authority" "[.]")) t)))
+      (check "invalid :authority colonless ipv6 [1234] rejected"
+        (is-err (h3s/h3-validate-fields (list (cons ":authority" "[1234]")) t)))
+      (check "invalid :authority leading-zero port rejected"
+        (is-err (h3s/h3-validate-fields (list (cons ":authority" "a.test:00443")) t)))
+      (check "CRLF injection rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\r\nset-cookie: a=1")) t)))
+      (check "bare LF rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" "ok\nx")) t)))
+      (check "NUL rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" (cat "ok" (bytes-byte 0)))) t)))
+      (check "leading space rejected" (is-err (h3s/h3-validate-fields (list (cons "x-a" " ok")) t)))
+      (check "duplicate :path rejected"
+        (is-err (h3s/h3-validate-fields (list (cons ":method" "GET") (cons ":path" "/") (cons ":path" "/x")) t)))
+      (check "pseudo after regular rejected" (is-err (h3s/h3-validate-fields (list (cons "x" "1") (cons ":path" "/")) t)))
+      (check "unknown pseudo rejected" (is-err (h3s/h3-validate-fields (list (cons ":protocol" "x")) t)))
+      (check ":status in request rejected" (is-err (h3s/h3-validate-fields (list (cons ":status" "200")) t)))
+      (check ":path in response rejected" (is-err (h3s/h3-validate-fields (list (cons ":path" "/")) nil)))
+      33))
+
+  ;; Final status mapping, host allowlist and configuration bounds.
+  (def test-status-host-cfg () -> i64
+    (let ((d (h3s/h3-default-cfg)))
+      (check "status 101 -> 500" (fx= (h3s/h3-final-status 101) 500))
+      (check "status 0 -> 500" (fx= (h3s/h3-final-status 0) 500))
+      (check "status 1000 -> 500" (fx= (h3s/h3-final-status 1000) 500))
+      (check "status 199 -> 500" (fx= (h3s/h3-final-status 199) 500))
+      (check "status 600 -> 500" (fx= (h3s/h3-final-status 600) 500))
+      (check "status 200 kept" (fx= (h3s/h3-final-status 200) 200))
+      (check "status 599 kept" (fx= (h3s/h3-final-status 599) 599))
+      (check "empty allowlist allows" (h3s/h3-host-allowed-p nil "any.test"))
+      (check "allowlist exact" (h3s/h3-host-allowed-p (list "a.test") "a.test"))
+      (check "allowlist host with port" (h3s/h3-host-allowed-p (list "A.test") "a.TEST:8443"))
+      (check "allowlist ipv6" (h3s/h3-host-allowed-p (list "::1") "[::1]:443"))
+      (check "allowlist rejects other" (not (h3s/h3-host-allowed-p (list "a.test") "evil.test")))
+      (check "allowlist rejects suffix" (not (h3s/h3-host-allowed-p (list "a.test") "a.test.evil")))
+      (check "allowlist rejects ipv6 junk suffix" (not (h3s/h3-host-allowed-p (list "::1") "[::1]evil.test")))
+      (check "allowlist rejects ipv6 bad port" (not (h3s/h3-host-allowed-p (list "::1") "[::1]:abc")))
+      (check "allowlist ipv6 no port" (h3s/h3-host-allowed-p (list "::1") "[::1]"))
+      (check "allowlist rejects non-port suffix" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:notaport")))
+      (check "allowlist rejects port 0" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:0")))
+      (check "allowlist rejects port 65536" (not (h3s/h3-host-allowed-p (list "a.test") "a.test:65536")))
+      (check "allowlist port 65535" (h3s/h3-host-allowed-p (list "a.test") "a.test:65535"))
+      (check "default cfg valid" (not (is-err (h3s/h3-validate-cfg d))))
+      (check "cfg bad port" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-port d 70000))))
+      (check "cfg zero conns" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-conns d 0))))
+      (check "cfg zero streams" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-streams-per-conn d 0))))
+      (check "cfg negative body" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-max-body-bytes d -1))))
+      (check "cfg short seed" (is-err (h3s/h3-validate-cfg (h3s/h3servercfg-with-key-seed d "short"))))
+      19))
+
+  ;; Regression: h3-validate-fields rejects response te: trailers (RFC 9114 4.2), malformed :status, and whitespace in :path.
+  (def test-h3-pseudo-and-resp-te () -> i64
+    (check "response te:trailers rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":status" "200") (cons "te" "trailers")) nil)))
+    (check "request te:trailers still accepted"
+      (not (is-err (h3s/h3-validate-fields (list (cons ":method" "GET") (cons ":scheme" "https")
+                                                 (cons ":path" "/") (cons "te" "trailers")) t))))
+    (check "invalid :status 999 rejected" (is-err (h3s/h3-validate-fields (list (cons ":status" "999")) nil)))
+    (check "invalid :status 101 rejected" (is-err (h3s/h3-validate-fields (list (cons ":status" "101")) nil)))
+    (check "non-digit :status rejected" (is-err (h3s/h3-validate-fields (list (cons ":status" "abc")) nil)))
+    (check "empty :path rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "")) t)))
+    (check "space in :path rejected"
+      (is-err (h3s/h3-validate-fields (list (cons ":method" "GET") (cons ":scheme" "https") (cons ":path" "/a b HTTP/1.1")) t)))
+    7)
+)
