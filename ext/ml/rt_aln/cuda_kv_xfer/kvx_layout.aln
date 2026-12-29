@@ -226,7 +226,8 @@
              (bytes-u32 wire) (bytes-u32 h) (bytes-u32 dh)) "")))
 
   (def footer ((nt int) (first int)) -> str
-    (cat (bytes-u32 1263945265) (bytes-u32 first) (bytes-u32 nt) (bytes-u32 0)))
+    (if (u32s? (list first nt))
+      (cat (bytes-u32 1263945265) (bytes-u32 first) (bytes-u32 nt) (bytes-u32 0)) ""))
 
   ;; Wire validation precedes any unpack or decode-state mutation.
   (def check-header ((m Shape) (h str) (pipe? bool)) -> int
@@ -257,6 +258,8 @@
       (let ((v (rpc-int (car toks) 0 (- vocab 1))))
         (if (< v 0) nil (pipe-hash (cdr toks) vocab (u64* (u64-xor fp v) 1099511628211) (cons v acc))))))
 
+  ;; Exactly b tokens, as in the C leaf, which refuses any argument count but 5 + b.
   (def pipe-plan ((m Shape) (sig int) (p int) (valid int) (toks (list str)))
-    (let* ((nt (+ p valid)) (r (pipe-hash toks (Shape-vocab m) (u64-xor (u64-xor sig (u64-shl p 16)) valid) nil)))
+    (let* ((b (if (= (Shape-spec m) 0) (Shape-batch m) (Shape-spec m))) (nt (+ p valid))
+           (r (if (= (len toks) b) (pipe-hash toks (Shape-vocab m) (u64-xor (u64-xor sig (u64-shl p 16)) valid) nil) nil)))
       (if (and r (<= (Shape-capacity m) 2147483647)) (list nt (blocks-for nt) (at r 0) (at r 1)) nil))))

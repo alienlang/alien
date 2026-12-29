@@ -1,0 +1,444 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; C-oracle differential for ext/ml/rt_aln/cuda_kv_xfer against shipped C leaves.
+;;; C rows are ground truth from a disposable harness compiled at -O2
+;;; -ffp-contract=off, linked with real shipped leaf objects built by
+;;; build_fs_leaf_obj.aln, called through the exact
+;;; ext/ml/rt_cuda_kv_xfer.h prototypes for exactly these leaves (no others
+;;; were called): kv_as_kvx_stage_align, kv_as_kvx_parse_timeout,
+;;; kv_as_kvx_geom, kv_as_kvx_build_tables, kv_as_kvx_launch_plan,
+;;; kv_as_kvx_check_hdr, kv_as_kvx_check_ftr, kv_as_kvx_make_hdr,
+;;; kv_as_kvx_make_ftr, kv_as_kvx_apply_step_plan, kv_as_kvx_mode_plan,
+;;; kv_as_kvx_pipe_plan, kv_as_kvx_classify_verb, w11_fk_kvx_nblocks,
+;;; w11_fk_kvx_wait_step. The harness drove every [C] check below.
+;;; Harness and objects were disposable and are not in this tree.
+;;; Rows prefixed [C] are direct executions of those shipped C leaves
+;;; with the exact shown inputs.
+;;; Rows prefixed [H] check C header rules in ext/ml/rt_cuda_kv_xfer.h
+;;; (RPC bounds and pending policy, prefill float casts) without a direct
+;;; leaf call for those inputs.
+;;; Rows prefixed [A] are Alien-only contracts: valid-id? 2^60 bound,
+;;; chunk offsets, overlap and address helpers, fatal-cuda? classifier,
+;;; pending/capture/poison precedence enforced by the router layer,
+;;; and teardown abandonment which the C daemon enforces at the wire.
+;;; Fix in ext/ml/rt_aln/cuda_kv_xfer/kvx_layout.aln: pipe-plan now
+;;; requires exactly B tokens and refuses extra trailing tokens, matching
+;;; the C leaf (kv_as_kvx_pipe_plan, rt_cuda_kv_leaves.aln:808, returns -1
+;;; when argc != 5 + b). The other limits of the leaf are checked in parse-args.
+;;; Extra refusal is internal hardening: the public verb already rejects extra
+;;; argc in parse-args before pipe-plan runs, so it is unreachable via
+;;; the public verb. Footer returns empty for values outside u32,
+;;; matching kv_as_kvx_make_ftr.
+;;; KV transfer wire numbers are signed decimal integers only, so the
+;;; cuda_kv_float parse-f64 strtod parity path does not apply here; the
+;;; one float here is the speculative prefill record which stores exact
+;;; integers as f32 bits, checked against C float casts below.
+;;; Direct run: build/alien-run --lib-dir ext/ml/rt_aln/cuda_kv_xfer <this file>.
+
+(import kvx_backend :as b)
+(import kvx_layout :as l)
+(import kvx_engine :as k)
+(import kvx_runtime :as x)
+
+;; Each check contributes one to the final count or aborts with its label.
+(def- check ((name str) (condition bool)) -> i64
+  (if condition 1 (error (cat "KVX oracle assertion: " name))))
+
+;; Recording tape for in-order driver and transport calls.
+(struct Row (domain sym) (op any) (reply b/Reply))
+(struct Tape (name str) (base int) (rows (list Row)))
+
+(def- at-row ((xs (list Row)) (i int))
+  (cond
+    ((or (< i 0) (null xs)) nil)
+    ((= i 0) (car xs))
+    (t (at-row (cdr xs) (- i 1)))))
+
+(def- see ((tape Tape) (seq int) (domain sym) (op any)) -> b/Reply
+  (let* ((i (- seq (Tape-base tape))) (want (at-row (Tape-rows tape) i)))
+    (cond
+      ((not want) (error (cat "KVX oracle assertion: " (Tape-name tape) " unexpected call")))
+      ((or (not (eq domain (Row-domain want))) (not (equal op (Row-op want))))
+       (error (cat "KVX oracle assertion: " (Tape-name tape) " tape mismatch")))
+      (t (Row-reply want)))))
+
+(impl (b/Driver Tape)
+  (def cuda-call ((tape Tape) (seq int) (op b/CudaOp)) -> b/Reply (see tape seq 'cuda op)))
+
+(impl (b/Transport Tape)
+  (def transport-call ((tape Tape) (seq int) (op b/TransportOp)) -> b/Reply (see tape seq 'transport op)))
+
+(def- c ((op b/CudaOp)) -> Row (make-Row 'cuda op (b/make-Reply 0 0 "")))
+(def- cw ((op b/CudaOp) (word int)) -> Row (make-Row 'cuda op (b/make-Reply 0 word "")))
+(def- n ((op b/TransportOp)) -> Row (make-Row 'transport op (b/make-Reply 0 0 "")))
+(def- nw ((op b/TransportOp) (word int)) -> Row (make-Row 'transport op (b/make-Reply 0 word "")))
+(def- clock ((us int)) -> Row (nw (b/Clock) us))
+
+(def- ctx () -> b/Context (b/make-Context 9))
+(def- ks () -> b/Stream (b/make-Stream 7))
+(def- cs () -> b/Stream (b/make-Stream 8))
+(def- xp () -> b/Comm (b/make-Comm 31))
+(def- tp () -> b/Comm (b/make-Comm 32))
+(def- stg () -> int 9223372036855365632)
+(def- hdr-ptr () -> int 327680)
+
+(def- pg-of ((owner int) (i int)) -> k/Group (k/make-Group i owner 'nccl (if (= i 0) (xp) (tp)) 0 2 100 nil))
+(def- pg ((i int)) -> k/Group (pg-of 1 i))
+(def- env ((owner int) (cap bool) (ov str)) -> k/Environment
+  (k/make-Environment owner (ctx) (cs) cap t t t ov (map 0 (pg-of owner 0) 1 (pg-of owner 1))))
+
+(def- shape ((dtype int) (layers int) (batch int) (spec int)) -> l/Shape
+  (l/make-Shape spec batch 4 layers 2 4 128 dtype 64 1024))
+(def- pools () -> (list int) '(65536 65536 65536 65536))
+
+(def- layer-ptrs ((i int) (count int)) -> (list l/Layer)
+  (if (= i count) nil
+    (let ((v (+ -9223372036854710272 (* i 262144))))
+      (cons (l/make-Layer v (+ v 65536) (+ v 131072) (+ v 196608)) (layer-ptrs (+ i 1) count)))))
+
+(def- live-model ((dtype int) (layers int) (batch int) (spec int) (input (list int)) (next-run int)) -> x/Model
+  (x/make-Model (shape dtype layers batch spec) (layer-ptrs 0 layers) (pools) 393216 input
+    (x/make-Prefill 1 0 16 11 next-run 393280 393344 101 393408 393472 393536 393600 393664 393728)))
+(def- model ((dtype int) (layers int) (batch int) (spec int)) -> x/Model
+  (live-model dtype layers batch spec (if (= batch 2) '(90 98) '(90)) 7))
+
+(def- ready () -> k/State
+  (let* ((s0 (k/new-state)) (s1 (k/state-set (k/state-set (k/state-set s0 'owner 1) 'ready t) 'ctx 9))
+         (s2 (k/put-resource (k/put-resource (k/put-resource s1 'ptrs 131072) 'offs 196608) 'lens 262144))
+         (s3 (k/put-resource (k/put-resource (k/put-resource s2 'header (hdr-ptr)) 'stream 7) 'async-event 180))
+         (s4 (k/put-resource (k/put-resource (k/put-resource s3 'alien_kvx_copy_segs 21) 'alien_kvx_bf16_to_fp8 22)
+                 'alien_kvx_fp8_to_bf16 23)))
+    s4))
+
+(def- staged ((bytes int)) -> k/State
+  (k/put-resource (k/state-set (ready) 'stage-cap bytes) 'stage (stg)))
+
+(def- tape-done ((name str) (o k/Outcome) (base int) (rows (list Row))) -> i64
+  (check (cat name "/complete-tape")
+    (= (k/state-get (k/Outcome-state o) 'serial 0) (+ base (len rows)))))
+
+(def- run ((name str) (s k/State) (e k/Environment) (m (? x/Model)) (verb str) (args (list str)) (rows (list Row)))
+  (let* ((base (k/state-get s 'serial 0)) (tape (make-Tape name base rows)) (o (x/dispatch tape tape s e m verb args)))
+    (cons o (+ (len rows) (tape-done name o base rows)))))
+
+(def- run-flow ((name str) (s k/State) (flow k/Flow) (rows (list Row)))
+  (let* ((base (k/state-get s 'serial 0)) (tape (make-Tape name base rows)) (o (k/exec-flow tape tape flow)))
+    (cons o (+ (len rows) (tape-done name o base rows)))))
+
+(def- outcome ((name str) (run any) (code str) (status int) (reply any)) -> i64
+  (let ((o (car run)))
+    (+ (cdr run) (check (cat name "/code") (equal (k/Outcome-code o) code))
+       (check (cat name "/status") (= (k/Outcome-status o) status))
+       (check (cat name "/reply") (equal (k/Outcome-value o) reply)))))
+
+(def- state ((run any)) -> k/State (k/Outcome-state (car run)))
+
+;; Golden tables from the C harness for 5 layers, 2 pages, sequence 1.
+(def- fp-ps () -> (list int)
+  '(9223372036854874112 9223372036854939648 9223372036855136256 9223372036855201792 9223372036855398400
+    9223372036855463936 9223372036855660544 9223372036855726080 9223372036855922688 9223372036855988224))
+(def- fp-os () -> (list int) '(0 8192 16640 24832 33280 41472 49920 58112 66560 74752))
+(def- fp-ns () -> (list int) '(16384 16512 33024 33152 49664 49792 66304 66432 82944 83072))
+(def- q-ps () -> (list int)
+  '(9223372036854857728 9223372036854923264 9223372036854972672 9223372036855038208 9223372036855119872
+    9223372036855185408 9223372036855234816 9223372036855300352 9223372036855382016 9223372036855447552
+    9223372036855496960 9223372036855562496 9223372036855644160 9223372036855709696 9223372036855759104
+    9223372036855824640 9223372036855906304 9223372036855971840 9223372036856021248 9223372036856086784))
+(def- q-os () -> (list int)
+  '(0 8192 16384 16512 0 8192 16384 16512 0 8192 16384 16512 0 8192 16384 16512 0 8192 16384 16512))
+(def- q-ns () -> (list int)
+  '(8192 8192 128 128 8192 8192 128 128 8192 8192 128 128 8192 8192 128 128 8192 8192 128 128))
+(def- q-hdr () -> str
+  (cat (bytes-u32 1263949873) (bytes-u32 5) (bytes-u32 2) (bytes-u32 17) (bytes-u32 21) (bytes-u32 1)
+       (bytes-u32 2) (bytes-u32 128)))
+(def- q-ftr () -> str (cat (bytes-u32 1263945265) (bytes-u32 21) (bytes-u32 17) (bytes-u32 0)))
+
+(def- geom-row ((g l/Geometry)) -> (list int)
+  (list (l/Geometry-kv-off g) (l/Geometry-sc-off g) (l/Geometry-kv-bytes g) (l/Geometry-sc-bytes g)
+        (l/Geometry-layer-bytes g) (l/Geometry-payload g) (l/Geometry-pipe g)))
+
+;; Repeated launch fixtures shortened so every line stays within 120 chars.
+(def- m16 () -> l/Shape (l/make-Shape 0 1 4 16 2 4 4096 1 64 1024))
+(def- g16 () -> l/Geometry (l/geometry (m16) '(1048576 1048576 1048576 1048576) 0 2 1))
+(def- lp16 ((l0 int) (nl int) (spl int)) -> any (l/launch-plan (m16) (g16) 2 1 spl l0 nl))
+(def- m16f () -> l/Shape (l/make-Shape 0 1 4 16 2 4 128 0 64 1024))
+(def- g16f () -> l/Geometry (l/geometry (m16f) '(1048576 1048576 1048576 1048576) 0 2 2))
+(def- lp16f ((l0 int) (nl int) (spl int)) -> any (l/launch-plan (m16f) (g16f) 2 2 spl l0 nl))
+(def- g16n () -> l/Geometry (l/geometry (m16f) '(1048576 1048576 1048576 1048576) 0 2 0))
+(def- bigpools () -> (list int)
+  '(4611686018427387904 4611686018427387904 4611686018427387904 4611686018427387904))
+(def- huge ((layers int) (dh int)) -> any
+  (l/geometry (l/make-Shape 0 1 4 layers 2 4 dh 1 64 1024) (bigpools) 0 1 1))
+
+;; Replace one little-endian u32 field of a wire record.
+(def- with-u32 ((h str) (off i64) (v int)) -> str
+  (cat (sub h 0 off) (bytes-u32 v) (sub h (fx+ off 4) (len h))))
+
+;; Tab-prefixed override without escape literals.
+(def- tab5 () -> str (cat (bytes-byte 9) "5"))
+
+;; Planning and paging: stage alignment, block counts, peer and step math.
+(def- planning-checks () -> i64
+  (+ (check "[C] stage_align:0" (= (l/stage-align 0) 0))
+     (check "[C] stage_align:1" (= (l/stage-align 1) 4096))
+     (check "[C] stage_align:4095" (= (l/stage-align 4095) 4096))
+     (check "[C] stage_align:4096" (= (l/stage-align 4096) 4096))
+     (check "[C] stage_align:4097" (= (l/stage-align 4097) 8192))
+     (check "[C] stage_align:neg1" (= (l/stage-align -1) -1))
+     (check "[C] stage_align:neg4096" (= (l/stage-align -4096) -1))
+     (check "[C] stage_align:max_ok" (= (l/stage-align 9223372036854771712) 9223372036854771712))
+     (check "[C] stage_align:max_over" (= (l/stage-align 9223372036854771713) -1))
+     (check "[C] stage_align:max" (= (l/stage-align 9223372036854775807) -1))
+     (check "[C] nblocks:16" (= (l/blocks-for 16) 1))
+     (check "[C] nblocks:17" (= (l/blocks-for 17) 2))
+     (check "[C] nblocks:1" (= (l/blocks-for 1) 1))
+     (check "[C] nblocks:0" (= (l/blocks-for 0) -1))
+     (check "[C] nblocks:neg" (= (l/blocks-for -5) -1))
+     (check "[C] nblocks:big" (= (l/blocks-for 9223372036854775807) 576460752303423488))
+     (check "[C] wait:grace999" (equal (l/wait-step t 999 9000 100 0) '(0 0)))
+     (check "[C] wait:grace1000" (equal (l/wait-step t 1000 9000 100 0) '(1 0)))
+     (check "[C] wait:expire" (equal (l/wait-step t 1000 1000 100 -1) '(1 1000)))
+     (check "[C] wait:expire_noae" (equal (l/wait-step nil 1000 1000 100 -1) '(2 -1)))
+     (check "[C] wait:start" (equal (l/wait-step t 0 9000 100 -1) '(0 0)))
+     (check "[C] wait:zero_timeout" (equal (l/wait-step nil 5 5 0 -1) '(0 -1)))
+     (check "[C] wait:ymax"
+       (equal (l/wait-step t 9223372036854775807 9000 100 9223372036854774807) '(1 9223372036854774807)))
+     (check "[A] chunk:layer0"
+       (equal (l/chunk-plan (shape 1 4 1 0) (l/geometry (shape 1 4 1 0) (pools) 0 1 1) t 0) '(0 8320 0 1)))
+     (check "[A] chunk:huge-offset"
+       (equal (l/chunk-plan (shape 1 4 1 0) (huge 4 32425917317067571) t 3)
+         '(6225776124876974016 2075258708292324672 3 1)))))
+
+;; Verb and mode planning: classification, mode decode, token bytes.
+(def- classify-checks () -> i64
+  (+ (check "[C] classify:CLOSE" (= (l/classify "LLAMA3_CLOSE" 0) 1))
+     (check "[C] classify:CLOSE_arity" (= (l/classify "LLAMA3_CLOSE" 1) 0))
+     (check "[C] classify:INFO" (= (l/classify "LLAMA3_KV_INFO" 0) 2))
+     (check "[C] classify:POLL" (= (l/classify "LLAMA3_KV_RECV_POLL" 0) 3))
+     (check "[C] classify:SEND" (= (l/classify "LLAMA3_KV_SEND" 6) 4))
+     (check "[C] classify:SEND_arity" (= (l/classify "LLAMA3_KV_SEND" 5) -1))
+     (check "[C] classify:RECV" (= (l/classify "LLAMA3_KV_RECV" 5) 5))
+     (check "[C] classify:ASYNC" (= (l/classify "LLAMA3_KV_RECV_ASYNC" 4) 6))
+     (check "[C] classify:COMMIT" (= (l/classify "LLAMA3_KV_RECV_COMMIT" 2) 7))
+     (check "[C] classify:PREFILL" (= (l/classify "LLAMA3_KV_PREFILL_PIPE" 6) 8))
+     (check "[C] classify:PREFILL_big" (= (l/classify "LLAMA3_KV_PREFILL_PIPE" 10) 8))
+     (check "[C] classify:PIPE" (= (l/classify "LLAMA3_KV_RECV_PIPE" 4) 9))
+     (check "[C] classify:bad" (= (l/classify "LLAMA3_KV_BAD" 2) -1))
+     (check "[C] classify:short" (= (l/classify "LLAMA3" 0) 0))
+     (check "[C] classify:other" (= (l/classify "OTHER" 0) 0))
+     (check "[C] classify:lower" (= (l/classify "llama3_kv_info" 0) 0))
+     (check "[C] classify:empty" (= (l/classify "" 0) 0))
+     (check "[C] mode:bulk_bf16" (= (l/mode-plan "bulk" 0 t) 0))
+     (check "[C] mode:layer_bf16" (= (l/mode-plan "layer" 0 t) 16))
+     (check "[C] mode:bulk_int8" (= (l/mode-plan "bulk" 1 t) 1))
+     (check "[C] mode:bulk_fp8_bf16" (= (l/mode-plan "bulk_fp8" 0 t) 2))
+     (check "[C] mode:bulk_fp8_fp8" (= (l/mode-plan "bulk_fp8" 2 t) 2))
+     (check "[C] mode:bulk_fp8_int8" (= (l/mode-plan "bulk_fp8" 1 t) -2))
+     (check "[C] mode:bulk_fp8_recv" (= (l/mode-plan "bulk_fp8" 0 nil) -1))
+     (check "[C] mode:bulk_recv" (= (l/mode-plan "bulk" 0 nil) 0))
+     (check "[C] mode:bad" (= (l/mode-plan "bad" 0 t) -1))
+     (check "[C] mode:bulk_badlocal" (= (l/mode-plan "bulk" 5 t) -2))
+     (check "[C] mode:empty" (= (l/mode-plan "" 0 t) -1))
+     (check "[C] mode:bulk_space" (= (l/mode-plan "bulk " 0 t) -1))
+     (check "[C] apply:ok" (= (l/token-bytes (l/make-Shape 0 2 4 5 2 4 128 0 64 1024) 1 17 21) 8))
+     (check "[C] apply:seq_over" (= (l/token-bytes (l/make-Shape 0 2 4 5 2 4 128 0 64 1024) 2 17 21) -1))
+     (check "[C] apply:seq_neg" (= (l/token-bytes (l/make-Shape 0 2 4 5 2 4 128 0 64 1024) -1 17 21) -1))
+     (check "[C] apply:nt0" (= (l/token-bytes (l/make-Shape 0 2 4 5 2 4 128 0 64 1024) 1 0 21) -1))
+     (check "[C] apply:ntcap" (= (l/token-bytes (l/make-Shape 0 2 4 5 2 4 128 0 64 1024) 1 64 21) 8))
+     (check "[C] apply:ntover" (= (l/token-bytes (l/make-Shape 0 2 4 5 2 4 128 0 64 1024) 1 65 21) -1))
+     (check "[C] apply:firstover" (= (l/token-bytes (l/make-Shape 0 2 4 5 2 4 128 0 64 1024) 1 17 1024) -1))
+     (check "[C] apply:firstneg" (= (l/token-bytes (l/make-Shape 0 2 4 5 2 4 128 0 64 1024) 1 17 -1) -1))
+     (check "[C] apply:batch0" (= (l/token-bytes (l/make-Shape 0 0 4 5 2 4 128 0 64 1024) 0 17 21) -1))
+     (check "[C] apply:batch65" (= (l/token-bytes (l/make-Shape 0 65 4 5 2 4 128 0 64 1024) 0 17 21) -1))
+     (check "[H] float:spec-pos" (= (f64->f32-bits (f64 16)) 1098907648))
+     (check "[H] float:spec-tok" (= (f64->f32-bits (f64 11)) 1093664768))
+     (check "[H] float:spec-tok2" (= (f64->f32-bits (f64 22)) 1102053376))))
+
+;; Wire decode: header and footer encode and validation order.
+(def- header-checks () -> i64
+  (let* ((m (shape 1 5 2 0)) (h (q-hdr))
+         (rc (lambda ((off i64) (v int)) (l/check-header m (with-u32 h off v) nil))))
+    (+ (check "[C] header:valid" (= (l/check-header m h nil) 0))
+       (check "[C] header:magic" (= (funcall rc 0 1263949872) -1))
+       (check "[C] header:layers" (= (funcall rc 4 4) -1))
+       (check "[C] header:heads" (= (funcall rc 24 4) -1))
+       (check "[C] header:dh" (= (funcall rc 28 64) -1))
+       (check "[C] header:zerotok" (= (l/check-header m (with-u32 (with-u32 h 12 0) 8 0) nil) -2))
+       (check "[C] header:atcap" (= (l/check-header m (with-u32 (with-u32 h 12 64) 8 4) nil) 0))
+       (check "[C] header:overcap" (= (l/check-header m (with-u32 (with-u32 h 12 65) 8 5) nil) -2))
+       (check "[C] header:lastdtype" (= (funcall rc 20 2) 0))
+       (check "[C] header:baddtype" (= (funcall rc 20 3) -5))
+       (check "[C] header:short" (= (l/check-header m (sub h 0 31) nil) -6))
+       (check "[C] header:pipe-token" (= (l/check-header m (with-u32 h 16 1024) t) 0))
+       (check "[C] header:bytes" (equal (l/header m 2 17 21 1) (q-hdr)))
+       (check "[C] footer:valid" (l/check-footer m (q-ftr) 17))
+       (check "[C] footer:magic" (not (l/check-footer m (with-u32 (q-ftr) 0 1263949873) 17)))
+       (check "[C] footer:nt" (not (l/check-footer m (q-ftr) 18)))
+       (check "[C] footer:lasttok" (l/check-footer m (with-u32 (q-ftr) 4 1023) 17))
+       (check "[C] footer:vocab" (not (l/check-footer m (with-u32 (q-ftr) 4 1024) 17)))
+       (check "[C] footer:short" (not (l/check-footer m (sub (q-ftr) 0 15) 17)))
+       (check "[C] footer:bytes" (equal (l/footer 17 21) (q-ftr)))
+       (check "[C] footer:neg" (equal (l/footer 17 -1) ""))
+       (check "[C] footer:neg-nt" (equal (l/footer -1 21) ""))
+       (check "[C] footer:over" (equal (l/footer 17 4294967296) ""))
+       (check "[C] header:neg" (equal (l/header m -1 17 21 1) ""))
+       (check "[C] header:over" (equal (l/header m 2 17 21 4294967296) "")))))
+
+;; Geometry and launch grids: pool limits, overflows, tile selection.
+(def- geometry-checks () -> i64
+  (let* ((m (shape 1 5 2 0)) (fit '(24576 24576 384 384)))
+    (+ (check "[C] geom:fp8"
+         (equal (geom-row (l/geometry (shape 0 5 2 0) (pools) 1 2 2)) '(32768 256 8192 128 16640 83200 66560)))
+       (check "[C] geom:int8"
+         (equal (geom-row (l/geometry (shape 1 5 2 0) (pools) 1 2 1)) '(16384 256 8192 128 16640 83200 66560)))
+       (check "[C] geom:badseq" (= (l/geometry (shape 0 5 2 0) (pools) 2 2 2) -1))
+       (check "[C] geom:baddtype" (= (l/geometry (shape 0 5 2 0) (pools) 1 2 3) -2))
+       (check "[C] geom:uneven" (= (l/geometry (l/make-Shape 0 2 4 5 3 4 128 0 64 1024) (pools) 1 2 1) -3))
+       (check "[C] geom:overlayers" (= (l/geometry (l/make-Shape 0 2 4 81 2 4 128 0 64 1024) (pools) 0 1 0) -1))
+       (check "[C] geom:fit" (not (integerp (l/geometry m fit 1 2 1))))
+       (check "[C] geom:keys" (= (l/geometry m '(24575 24576 384 384) 1 2 1) -5))
+       (check "[C] geom:kscale" (= (l/geometry m '(24576 24576 383 384) 1 2 1) -6))
+       (check "[C] geom:poolcount" (= (l/geometry m '(24576 24576 384) 1 2 1) -8))
+       (check "[C] geom:payload-fits"
+         (equal (geom-row (huge 4 32425917317067571))
+           '(0 0 1037629354146162272 64 2075258708292324672 8301034833169298688 8301034833169298688)))
+       (check "[C] geom:payload-over" (= (huge 5 32425917317067571) -7))
+       (check "[C] geom:pipe-over" (= (huge 1 36028797018963968) -7))
+       (check "[C] geom:nb0" (= (l/geometry m (pools) 0 0 1) -1))
+       (check "[C] geom:nbover" (= (l/geometry m (pools) 1 5 1) -1))
+       (check "[C] geom:spec" (equal (geom-row (l/geometry (l/make-Shape 2 1 4 1 2 4 128 0 64 1024) (pools) 0 2 0))
+           '(0 0 16384 0 32768 32768 131072)))
+       (check "[C] launch:12segs" (equal (lp16 0 3 4) '(12 0 32 0 256)))
+       (check "[C] launch:16segs" (equal (lp16 0 4 4) '(16 0 8 0 256)))
+       (check "[C] launch:60segs" (equal (lp16 0 15 4) '(60 0 8 0 256)))
+       (check "[C] launch:64segs" (equal (lp16 0 16 4) '(64 0 2 0 256)))
+       (check "[C] launch:lastlayer"
+         (equal (l/launch-plan (l/make-Shape 0 1 4 80 2 4 4096 1 64 1024)
+           (l/geometry (l/make-Shape 0 1 4 80 2 4 4096 1 64 1024) '(1048576 1048576 1048576 1048576) 0 2 1)
+           2 1 4 79 1) '(4 2528 32 0 256)))
+       (check "[C] launch:pastlast" (= (lp16 15 2 4) -1))
+       (check "[C] launch:badspl" (= (lp16 0 1 3) -2))
+       (check "[C] launch:fp8conv" (equal (lp16f 0 3 2) '(6 0 16 64 128)))
+       (check "[C] launch:bf16nat" (equal (l/launch-plan (m16f) (g16n) 2 0 2 0 3) '(6 0 4 0 256)))
+       (check "[C] launch:mismatch"
+         (= (l/launch-plan (l/make-Shape 0 1 4 16 2 4 128 1 64 1024)
+           (l/geometry (l/make-Shape 0 1 4 16 2 4 128 1 64 1024) '(1048576 1048576 1048576 1048576) 0 2 0)
+           2 0 2 0 3) -2))
+       (check "[C] launch:huge"
+         (= (l/launch-plan (m16f) (g16f) 4611686018427387904 2 2 0 3) -2))
+       (check "[C] tables:fp8" (equal (l/segment-tables (shape 0 5 2 0) (layer-ptrs 0 5)
+           (l/geometry (shape 0 5 2 0) (pools) 1 2 2) 2 nil) (list 2 (fp-ps) (fp-os) (fp-ns))))
+       (check "[C] tables:int8" (equal (l/segment-tables (shape 1 5 2 0) (layer-ptrs 0 5)
+           (l/geometry (shape 1 5 2 0) (pools) 1 2 1) 1 t) (list 4 (q-ps) (q-os) (q-ns))))
+       (check "[C] tables:mismatch" (= (l/segment-tables (shape 1 5 2 0) (layer-ptrs 0 5)
+           (l/geometry (shape 1 5 2 0) (pools) 1 2 1) 2 nil) -1))
+       (check "[C] tables:layer-count" (= (l/segment-tables (shape 1 5 2 0) (layer-ptrs 0 4)
+           (l/geometry (shape 1 5 2 0) (pools) 1 2 1) 1 nil) -2)))))
+
+;; Signed decimal parsing: timeout override and RPC integer bounds.
+(def- parse-checks () -> i64
+  (let ((m (l/make-Shape 0 2 4 5 2 4 128 0 64 1024)))
+    (+ (check "[C] timeout:5" (= (l/parse-timeout 100 "5") 5))
+       (check "[C] timeout:+5" (= (l/parse-timeout 100 "+5") 5))
+       (check "[C] timeout:-5" (= (l/parse-timeout 100 "-5") 100))
+       (check "[C] timeout:-0" (= (l/parse-timeout 100 "-0") 0))
+       (check "[C] timeout:+0" (= (l/parse-timeout 100 "+0") 0))
+       (check "[C] timeout:space5" (= (l/parse-timeout 100 " 5") 5))
+       (check "[C] timeout:tab5" (= (l/parse-timeout 100 (tab5)) 5))
+       (check "[C] timeout:5space" (= (l/parse-timeout 100 "5 ") 100))
+       (check "[C] timeout:5junk" (= (l/parse-timeout 100 "5x") 100))
+       (check "[C] timeout:empty" (= (l/parse-timeout 100 "") 100))
+       (check "[C] timeout:spaceonly" (= (l/parse-timeout 100 "   ") 100))
+       (check "[C] timeout:plusonly" (= (l/parse-timeout 100 "+") 100))
+       (check "[C] timeout:minusonly" (= (l/parse-timeout 100 "-") 100))
+       (check "[C] timeout:over" (= (l/parse-timeout 100 "999999999999999999999") 2147483647))
+       (check "[C] timeout:overjunk" (= (l/parse-timeout 100 "999999999999999999999x") 100))
+       (check "[C] timeout:intmax" (= (l/parse-timeout 100 "2147483647") 2147483647))
+       (check "[C] timeout:intmaxover" (= (l/parse-timeout 100 "2147483648") 2147483647))
+       (check "[C] timeout:negintmax" (= (l/parse-timeout 100 "-2147483647") 100))
+       (check "[C] timeout:leadzero" (= (l/parse-timeout 100 "00000000000000000000000000001") 1))
+       (check "[C] timeout:pg0:5" (= (l/parse-timeout 0 "5") 5))
+       (check "[C] timeout:pg0:empty" (= (l/parse-timeout 0 "") 15000))
+       (check "[C] timeout:pg-neg:empty" (= (l/parse-timeout -5 "") 15000))
+       (check "[C] timeout:zeros" (= (l/parse-timeout 100 "00000000") 0))
+       (check "[H] parseargs:ok" (equal (l/parse-args 4 m nil '("0" "1" "1" "17" "21")) '(0 1 1 17 21)))
+       (check "[H] parseargs:plus" (= (l/parse-args 4 m nil '("+1" "1" "1" "17" "21")) -3))
+       (check "[H] parseargs:leadzero"
+         (equal (l/parse-args 4 m nil '("00000000000000000000000000001" "1" "1" "17" "21")) '(1 1 1 17 21)))
+       (check "[H] parseargs:negzero" (equal (l/parse-args 4 m nil '("-0" "1" "1" "17" "21")) '(0 1 1 17 21)))
+       (check "[H] parseargs:neg1" (= (l/parse-args 4 m nil '("-1" "1" "1" "17" "21")) -3))
+       (check "[H] parseargs:empty" (= (l/parse-args 4 m nil '("" "1" "1" "17" "21")) -3))
+       (check "[H] parseargs:space" (= (l/parse-args 4 m nil '(" 1" "1" "1" "17" "21")) -3))
+       (check "[H] parseargs:pending" (= (l/parse-args 4 m t '("0" "1" "1" "17" "21")) -1))
+       (check "[H] parseargs:commit-nopend" (= (l/parse-args 7 m nil '("0" "1")) -1))
+       (check "[H] parseargs:commit-ok" (equal (l/parse-args 7 m t '("0" "1")) '(0 1)))
+       (check "[H] parseargs:send-cap" (= (l/parse-args 4 m nil '("0" "1" "0" "65" "21")) -3))
+       (check "[H] parseargs:send-vocab" (= (l/parse-args 4 m nil '("0" "1" "0" "17" "1024")) -3))
+       (check "[H] parseargs:peer-max" (equal (l/parse-args 4 m nil '("0" "255" "0" "17" "21")) '(0 255 0 17 21)))
+       (check "[H] parseargs:async-cap" (= (l/parse-args 6 m nil '("0" "1" "65" "0")) -3))
+       (check "[H] parseargs:async-dtype" (= (l/parse-args 6 m nil '("0" "1" "17" "3")) -3))
+       (check "[C] pipe:spec2" (equal (l/pipe-plan (l/make-Shape 2 1 4 1 2 4 128 0 64 1024) 11 16 1 '("11" "22"))
+           '(17 2 6918470408011434847 (11 22))))
+       (check "[C] pipe:spec0" (equal (l/pipe-plan (l/make-Shape 0 1 4 1 2 4 128 0 64 1024) 11 16 1 '("11"))
+           '(17 2 1152922604574605747 (11))))
+       (check "[C] pipe:short" (null (l/pipe-plan (l/make-Shape 2 1 4 1 2 4 128 0 64 1024) 11 16 1 '("11"))))
+       (check "[C] pipe:empty" (null (l/pipe-plan (l/make-Shape 0 1 4 1 2 4 128 0 64 1024) 11 16 1 nil)))
+       (check "[C] pipe:exact-b2" (equal (l/pipe-plan (l/make-Shape 2 1 4 1 2 4 128 0 64 1024) 11 16 1 '("7" "8"))
+           '(17 2 6929973498663507629 (7 8))))
+       (check "[C] pipe:short-b1" (null (l/pipe-plan (l/make-Shape 2 1 4 1 2 4 128 0 64 1024) 11 16 1 '("7"))))
+       (check "[C] pipe:extra" (null (l/pipe-plan (l/make-Shape 0 1 4 1 2 4 128 0 64 1024) 11 16 1 '("11" "22"))))
+       (check "[C] pipe:extra-spec2" (null (l/pipe-plan (l/make-Shape 2 1 4 1 2 4 128 0 64 1024) 11 16 1 '("11" "22" "33"))))
+       (check "[C] pipe:badtok" (null (l/pipe-plan (l/make-Shape 0 1 4 1 2 4 128 0 64 1024) 11 16 1 '("1024"))))
+       (check "[C] pipe:negtok" (null (l/pipe-plan (l/make-Shape 0 1 4 1 2 4 128 0 64 1024) 11 16 1 '("-1"))))
+       (check "[C] pipe:overcap" (null (l/pipe-plan (l/make-Shape 0 1 4 1 2 4 128 0 2147483648 1024) 11 16 1 '("11"))))
+       (check "[C] pipe:pad-hash" (equal (l/pipe-plan (l/make-Shape 2 1 4 1 2 4 128 0 64 1024) 11 16 1 '("11" "1023"))
+           '(17 2 6918654026453346084 (11 1023)))))))
+
+;; Handles, overlap and precedence boards.
+(def- handle-checks () -> i64
+  (+ (check "[A] handle:max-excluded" (not (b/valid-id? 1152921504606846976)))
+     (check "[A] handle:max-minus1" (b/valid-id? 1152921504606846975))
+     (check "[A] handle:zero-excluded" (not (b/valid-id? 0)))
+     (check "[A] handle:neg-excluded" (not (b/valid-id? -1)))
+     (check "[A] overlap:high-bit" (l/overlap? -9223372036854775808 32 9223372036854775839 5))
+     (check "[A] overlap:adjacent" (l/table-ranges? 64 256 160 512 672 832 160))
+     (check "[A] overlap:out-alias" (not (l/table-ranges? 64 256 160 512 512 1024 160)))
+     (check "[A] overlap:in-alias" (not (l/table-ranges? 64 256 160 512 128 1024 160)))
+     (check "[A] overlap:cfg-alias" (not (l/table-ranges? 64 256 160 512 1 1024 160)))
+     (check "[A] ptr-overflow" (not (l/address+ -16 16)))
+     (check "[A] ptr-largest" (u64= (l/address+ -1 0) 18446744073709551615))
+     (check "[A] ptr-null" (not (l/address+ 0 1)))
+     (check "[A] ptr-wide-over" (not (l/address+ 18446744073709551617 0)))
+     (check "[A] fatal:709" (b/fatal-cuda? 709))
+     (check "[A] fatal:720-ok" (not (b/fatal-cuda? 720)))
+     (check "[A] fatal:600-ok" (not (b/fatal-cuda? 600)))))
+
+;; Refusal precedence: capture wins over poison and ownership, teardown stays silent.
+(def- precedence-checks () -> i64
+  (let* ((e (env 1 nil "")) (cap (env 1 t "")) (foreign (env 2 nil ""))
+         (s (staged 131072)) (m (model 0 1 1 0))
+         (busy (run "oracle/foreign-info" s foreign nil "LLAMA3_KV_INFO" nil nil))
+         (cap-info (run "oracle/capture-info" s cap nil "LLAMA3_KV_INFO" '("0") nil))
+         (cap-close (run "oracle/capture-close" s cap nil "LLAMA3_CLOSE" nil nil))
+         (cap-clean (run-flow "oracle/capture-cleanup" s (k/cleanup s cap) nil))
+         (pol (k/mark-poison (k/for-session s e) 700))
+         (pol-info (run "oracle/poisoned-info" pol e nil "LLAMA3_KV_INFO" nil nil))
+         (pol-cap (run-flow "oracle/poisoned-capture-cleanup" (k/mark-poison (k/for-session s cap) 700)
+           (k/cleanup (k/mark-poison (k/for-session s cap) 700) cap) nil))
+         (pol-close (run "oracle/poisoned-close" pol e m "LLAMA3_CLOSE" nil nil)))
+    (+ (outcome "[A] foreign-info" busy "ERR_BUSY" 0 nil)
+       (outcome "[A] capture-info" cap-info "ERR_INVALID_ARG" 900 nil)
+       (outcome "[A] capture-close" cap-close "" 0 nil)
+       (outcome "[A] capture-cleanup" cap-clean "" 0 nil)
+       (outcome "[A] poisoned-info" pol-info "ERR_SESSION_POISONED" 700 nil)
+       (outcome "[A] poisoned-capture-cleanup" pol-cap "" 0 nil)
+       (outcome "[A] poisoned-close" pol-close "ERR_SESSION_POISONED" 700 nil)
+       (check "[A] group-work:pending" (equal (k/group-work (k/state-set s 'pending 0) e (pg 0)) (list (ks) nil)))
+       (check "[A] group-work:foreign" (not (k/group-work s foreign (pg-of 2 0)))))))
+
+;; One clean native entry produces the exact same stdout as alien-run's script entry.
+(def xa-cli-main () -> i64 !io
+  (let ((n (+ (planning-checks) (classify-checks) (header-checks) (geometry-checks) (parse-checks)
+               (handle-checks) (precedence-checks))))
+    (print (cat "CUDA_KV_XFER_ORACLE_PASS " (str n) " checks"))
+    0))
