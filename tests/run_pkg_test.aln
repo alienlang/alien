@@ -566,6 +566,7 @@
 (import devtools.mod_path :as mp)
 (import elf :as elf)
 (import result :as res)
+(import sjson :as sj)
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
@@ -782,6 +783,38 @@
 ;; Runs strict zero-caps -O2 --opt-notes --fail-on-opt-fallback on module file for both x86-64-linux and aarch64-linux.
 (def- run-opt-fallback-dual ((repo-dir str) (alien str) (label str) (file str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (run-opt-fallback-dual-fn repo-dir alien label file nil tally))
+
+;; Keeps the AArch64 half of a folded dual gate unconditional. In particular, neither --fast nor a missing
+;; qemu-aarch64 may suppress the module's -O2 fallback check.
+(def- run-opt-fallback-a64 (repo-dir alien label file tally) (!io !exec)
+  (run-marker-check repo-dir (cat label " aarch64 -O2 --opt-notes --fail-on-opt-fallback")
+    (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
+          "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file) nil nil tally))
+
+;; Converts the compiler's target inventory to exact selectors, including names containing commas or bars.
+(def- module-opt-selectors (names i acc)
+  (if (fx>= i (len names)) (reverse acc)
+    (let ((name (at names i)))
+      (if (not (stringp name)) (error "module opt inventory contains a non-string target")
+        (module-opt-selectors names (fx+ i 1)
+          (cons (cat "|" (s/replace-all (s/replace-all name "\\" "\\\\") "|" "\\|") "|")
+                (cons "--opt-notes-fn" acc)))))))
+
+;; Discover targets with the compiler's own annotation scanner at -O1, not a frozen list of names. New @opt-hot
+;; functions therefore join the folded -O2 gate automatically; a malformed or missing inventory fails closed.
+(def- module-opt-flags (repo-dir alien files) (!io !exec !try)
+  (if (null files) nil
+    (let* ((file (car files))
+           (r (sh/exec-in-dir repo-dir nil
+                (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
+                      "--lib-dir" "lib" "--file" file) ""))
+           (decoded (sj/decode (at r 1)))
+           (doc (if (eq (car decoded) 'ok) (cdr decoded) nil))
+           (notes (if (mapp doc) (get doc "opt_notes") nil))
+           (names (if (mapp notes) (get notes "targets") nil)))
+      (if (or (not (fx= (at r 0) 0)) (not (vecp names)) (fx= (len names) 0))
+        (error (cat "module opt inventory failed for " file ": " (at r 1) (at r 2)))
+        (append (module-opt-selectors names 0 nil) (module-opt-flags repo-dir alien (cdr files)))))))
 
 ;; True when target_status in an --opt-notes --json report out lists exact qualified function name as active.
 (def- opt-hot-fn-active? ((out str) (name str)) -> bool
@@ -1119,6 +1152,32 @@
   (run-modes-call repo-dir alien label file (list "--lib-dir" "tests/stdlib/growth" "--strict-types" "--caps" "fs,exec,try") "main"
                   (list "--args" (format-sexp (list alien))) marker (list 'o1) tally))
 
+;; Index JSON target statuses once, so checking every selected kernel is linear rather than quadratic.
+(def- opt-status-index (entries i acc)
+  (if (fx>= i (len entries)) acc
+    (let ((entry (at entries i)))
+      (if (not (mapp entry)) (error "invalid opt target status")
+        (opt-status-index entries (fx+ i 1) (put acc (get entry "function") (get entry "status")))))))
+
+;; True only when every requested target survived or was inlined, never when it was shaken or missing.
+(def- opt-targets-present-p (targets i statuses)
+  (or (fx>= i (len targets))
+      (and (member (get statuses (at targets i)) (list "active" "inlined"))
+           (opt-targets-present-p targets (fx+ i 1) statuses))))
+
+;; JSON module gates also enforce target presence: --fail-on-opt-fallback alone need not fail a shaken target.
+;; Non-JSON callers retain their original result; a malformed report fails before either -O2 run starts.
+(def- checked-opt-build-result (r opt-flags)
+  (if (or (not (member "--json" opt-flags)) (not (fx= (at r 0) 0))) r
+    (let* ((parsed (sj/decode (at r 1)))
+           (doc (if (eq (car parsed) 'ok) (cdr parsed) nil))
+           (notes (if (mapp doc) (get doc "opt_notes") nil))
+           (targets (if (mapp notes) (get notes "targets") nil))
+           (entries (if (mapp notes) (get notes "target_status") nil)))
+      (if (and (vecp targets) (vecp entries) (fx> (len targets) 0)
+               (opt-targets-present-p targets 0 (opt-status-index entries 0 (map)))) r
+        (vec 1 (at r 1) (cat (at r 2) "folded opt gate: missing or shaken target, or invalid JSON report"))))))
+
 ;; Runs file's main in -O1 modes with extra (shared binaries, as run-modes does) and in -O2 modes from one
 ;; -O2 --bin build carrying extra plus opt-flags. The CLI forbids --fail-on-opt-fallback with --run, so the -O2
 ;; build runs without --run and both -O2 runs execute the binary with --call. --fast runs only the -O2 pair,
@@ -1127,9 +1186,10 @@
   (let* ((t1 (run-modes repo-dir alien label file extra marker
                         (if (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1") nil (list 'o1 'o1gc)) tally))
          (bin (sh/path-join tmp-dir (cat (sh/basename file) "_o2opt")))
-         (res (sh/exec-in-dir repo-dir nil
+         (raw (sh/exec-in-dir repo-dir nil
                 (append (list alien "-O2") (append extra (append opt-flags
-                                                                 (list "--lib-dir" "lib" "--file" file "--bin" bin)))) "")))
+                                                                 (list "--lib-dir" "lib" "--file" file "--bin" bin)))) ""))
+         (res (checked-opt-build-result raw opt-flags)))
     (if (or (not (fx= (at res 0) 0)) (not (sh/file-p bin)))
       (let* ((out (cat (at res 1) (at res 2)))
              (t2 (progn (print (cat "[FAIL] " label " -O2: build with " (str opt-flags) " exited "
@@ -1141,6 +1201,13 @@
         t3)
       (let ((t2 (run-marker-check repo-dir (cat label " -O2") (list bin "--call" "main") nil marker t1)))
         (run-marker-check repo-dir (cat label " -O2 GC64K") (list bin "--call" "main" "--gc-size" "65536") nil marker t2)))))
+
+;; Fold module opt targets into the suite's existing -O2 binary. Discovery is -O1 only; AArch64 still uses
+;; run-opt-fallback-a64 on the module, so all dual-target coverage remains independent of qemu availability.
+(def run-modes-modopt (repo-dir alien tmp-dir label file extra modules opt-flags marker tally) (!io !fs-ro !exec !try)
+  (run-modes-o2opt repo-dir alien tmp-dir label file extra
+    (append (list "--opt-notes" "--json" "--fail-on-opt-fallback")
+            (append opt-flags (module-opt-flags repo-dir alien modules))) marker tally))
 
 ;; Timing files that run alone. The pool runs more compiler threads than a CI runner has CPUs, so inside it these files
 ;; fail without any slowdown in the code. A file belongs here when a native CI run took it over its limit or a clock
@@ -3721,6 +3788,14 @@
          (built (shared-builds repo-dir alien label file extra dir (list "-O1" "-O2" "-Os") rows nil tally)))
     (run-shared-row-list repo-dir alien file extra alone (car built) rows (cdr built))))
 
+;; Like run-shared-rows, but only the -O2 build carries the folded opt gate. Other levels and every row's
+;; runtime flags stay unchanged; shared-builds fails the build and all rows that need it on a fallback.
+(def run-shared-rows-o2opt (repo-dir alien tmp-dir label file extra opt-flags rows tally) (!io !fs-ro !exec !try)
+  (let* ((b1 (shared-builds repo-dir alien label file extra tmp-dir (list "-O1") rows nil tally))
+         (b2 (shared-builds repo-dir alien label file (append extra opt-flags) tmp-dir (list "-O2") rows (car b1) (cdr b1)))
+         (b3 (shared-builds repo-dir alien label file extra tmp-dir (list "-Os") rows (car b2) (cdr b2))))
+    (run-shared-row-list repo-dir alien file extra "" (car b3) rows (cdr b3))))
+
 ;; Like run-peak-live-cases, but the plain and GC64K modes of one optimization level run the same binary, and a failed
 ;; build fails its cases.
 (def run-peak-live-cases-rt (repo-dir alien tmp-dir label file extra fns marker limits modes tally) (!io !fs-ro !exec !try)
@@ -4780,17 +4855,15 @@
               ((s/contains out "[SKIP]") tally)
               (t (progn (print "[FAIL] audio oracle corpus generation") (print (s/rstrip-nl out)) (cons (car tally) (fx+ (cdr tally) 1)))))))))
 
-;; Checks that one text.search / text.bm25 / ann.hnsw module compiles with --caps none --strict-types -O2.
+;; Checks all text.search / text.bm25 / ann.hnsw exports at -O1; section suites compile the reached functions at -O2.
 (def- search-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs-ro)
-  (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
-    (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path name)
-          "--bin" (sh/path-join tmp-dir (cat name "_core"))) nil nil tally))
+  (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types --check-only")
+    (list alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" (lib-mod-path name)) nil nil tally))
 
-;; Checks that one xlsx* module compiles with --caps none --strict-types -O2.
+;; Checks all xlsx* exports at -O1; section suites compile the reached functions of all three modules at -O2.
 (def- xlsx-core-check ((repo-dir str) (alien str) (tmp-dir str) (name str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec !fs-ro)
-  (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types -O2")
-    (list alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" (lib-mod-path name)
-          "--bin" (sh/path-join tmp-dir (cat name "_core"))) nil nil tally))
+  (run-marker-check repo-dir (cat name " compiles with --caps none --strict-types --check-only")
+    (list alien "--caps" "none" "--strict-types" "--check-only" "--lib-dir" "lib" "--file" (lib-mod-path name)) nil nil tally))
 
 ;; Runs the openpyxl bidirectional oracle: probes once at -O2 ([SKIP] uncounted without openpyxl), then all modes + AArch64.
 (def run-xlsx-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec !try)
@@ -5629,9 +5702,12 @@
 (def- section-rows-1 () (!io !fs !exec !dyn !try)
   (list
     ;; Cross-checks independent conformance transcripts and runs the malformed-input campaign under both heaps.
-    (sec "eccqr" '((ra run-modes "ecc_qr conformance" "tests/stdlib/media/ecc_qr_test.aln" strict "ALL_TESTS_PASSED" all)
+    (sec "eccqr" '((rat run-modes-modopt "ecc_qr conformance" "tests/stdlib/media/ecc_qr_test.aln" strict
+        ("lib/algorithms_mods/reed_solomon.aln")
+        nil
+        "ALL_TESTS_PASSED")
       (ra run-opt-fallback-dual "gf256" "lib/algorithms_mods/gf256.aln")
-      (ra run-opt-fallback-dual "reed_solomon" "lib/algorithms_mods/reed_solomon.aln")
+      (ra run-opt-fallback-a64 "reed_solomon" "lib/algorithms_mods/reed_solomon.aln")
       (ra run-modes "ecc_qr 50k malformed" "tests/stdlib/media/ecc_qr_edge_test.aln" strict "MALFORMED=50000" (o2 o2gc))
       (rat run-pure-a64 "ecc_qr" "tests/stdlib/media/ecc_qr_test.aln")))
     ;; Section pkg: json/path/jsonl and sse/jsonrpc in every mode, Lean 4 path extraction, and heap bounds.
@@ -5733,15 +5809,19 @@
         (alien "-O1" "--lib-dir" "lib" "--file" "tests/tooling/prop_cli_test.aln" "--run" "main") nil "PROP_CLI_TESTS_PASSED ")))
     ;; Section regex: the regex suite and the differential corpus suite in every mode and on AArch64, the ReDoS and
     ;; throughput timing guards in every mode, and the replacement and escaping heap bounds.
-    (sec "regex" '((ra run-opt-fallback-dual "regex" "lib/regex_mods/regex.aln")
-      (ra run-opt-fallback-dual "regex_dfa" "lib/regex_mods/regex_dfa.aln")
+    (sec "regex" '((ra run-opt-fallback-a64 "regex" "lib/regex_mods/regex.aln")
+      (ra run-opt-fallback-a64 "regex_dfa" "lib/regex_mods/regex_dfa.aln")
       (r run-marker-check "regex_dfa/op-add-leaf x86-64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
         (alien "--strict-types" "--caps" "none" "--target" "x86-64-linux" "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf" "--opt-notes-fn"
           "regex_dfa/op-add-leaf,regex_dfa/mark-bytes,regex_dfa/cut-set,regex_dfa/split-class,regex_dfa/renumber,regex_dfa/reindex,regex_dfa/copy-words,regex_dfa/walk-plain,regex_syntax/set-add-range,regex_syntax/set-union,regex_syntax/set-negate,regex_syntax/set-fold,regex_syntax/patch-jumps,regex_syntax/repeat-code,regex_syntax/emit-work,regex_syntax/first-scan" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_mods/regex_dfa.aln") nil nil)
       (r run-marker-check "regex_dfa/op-add-leaf aarch64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
         (alien "--strict-types" "--caps" "none" "--target" "aarch64-linux" "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf"
           "--opt-notes-fn" "regex_dfa/op-add-leaf,regex_dfa/mark-bytes,regex_dfa/cut-set,regex_dfa/split-class,regex_dfa/renumber,regex_dfa/reindex,regex_dfa/copy-words,regex_dfa/walk-plain,regex_syntax/set-add-range,regex_syntax/set-union,regex_syntax/set-negate,regex_syntax/set-fold,regex_syntax/patch-jumps,regex_syntax/repeat-code,regex_syntax/emit-work,regex_syntax/first-scan" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_mods/regex_dfa.aln") nil nil)
-      (ra run-modes "regex --strict-types --caps none" "tests/stdlib/text/regex_test.aln" strict "ALL_TESTS_PASSED" all)
+      ;; The standalone dfa-fill gate also checked these inlined hosts; the suite no longer inlines it there.
+      (rat run-modes-modopt "regex --strict-types --caps none" "tests/stdlib/text/regex_test.aln" strict
+        ("lib/regex_mods/regex.aln" "lib/regex_mods/regex_dfa.aln")
+        ("--opt-notes-fn" "regex_dfa/dfa-setup,regex_dfa/reset-gen")
+        "ALL_TESTS_PASSED")
       (rat run-regex-a64 "regex" "tests/stdlib/text/regex_test.aln" "ALL_TESTS_PASSED")
       (ra run-modes "regex_diff --strict-types --caps none" "tests/stdlib/text/regex_diff_test.aln" strict "REGEX_DIFF_OK" all)
       (rat run-regex-a64 "regex_diff" "tests/stdlib/text/regex_diff_test.aln" "REGEX_DIFF_OK")
@@ -5832,18 +5912,16 @@
     ;; Section archive: zero-caps compile check of archive, tar hot-kernel --fail-on-opt-fallback + 1024-slot dup-table
     ;; ALLOC_BYTES gates, pure tar/tar.gz/zip suite in every mode and on AArch64, and 100 MiB bomb timing check (< 5 ms).
     (sec "archive" '((rat run-pdf-compiles ("compress.archive" "compress.tar_num"))
-      (r run-marker-check "archive tar hot kernels x86-64 -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/codec/archive_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "compress.archive/tar-pack,compress.archive/tar-unpack,compress.archive/tar-measure,compress.archive/tar-write-loop,compress.archive/tar-emit-entry!,compress.archive/tar-push-file-hdr!,compress.archive/tar-decode-loop,compress.archive/sum-u8-512,compress.archive/sum-u8-name32,compress.archive/tar-chksum-fast?,compress.archive/tar-oct12-fast,compress.archive/path-ascii-fast?,compress.archive/path-ascii-safe?,compress.archive/tar-ht-probe,compress.archive/tar-pow2-cap,compress.archive/tar-scan-name-loop,compress.archive/tar-scan-fast-name,compress.archive/tar-hash-str,compress.archive/tar-hash-loop,compress.archive/tar-hash-long")
-        nil "0 fallback(s)")
+
       (r run-marker-check "archive tar hot kernels aarch64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/codec/archive_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "compress.archive/tar-pack,compress.archive/tar-unpack,compress.archive/tar-measure,compress.archive/tar-write-loop,compress.archive/tar-emit-entry!,compress.archive/tar-push-file-hdr!,compress.archive/tar-decode-loop,compress.archive/sum-u8-512,compress.archive/sum-u8-name32,compress.archive/tar-chksum-fast?,compress.archive/tar-oct12-fast,compress.archive/path-ascii-fast?,compress.archive/path-ascii-safe?,compress.archive/tar-ht-probe,compress.archive/tar-pow2-cap,compress.archive/tar-scan-name-loop,compress.archive/tar-scan-fast-name,compress.archive/tar-hash-str,compress.archive/tar-hash-loop,compress.archive/tar-hash-long")
         nil "0 fallback(s)")
       (rat run-archive-ht1024-alloc-gate)
-      (ra run-modes "archive --strict-types --caps none" "tests/stdlib/codec/archive_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-modes-o2opt "archive --strict-types --caps none" "tests/stdlib/codec/archive_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "compress.archive/tar-pack,compress.archive/tar-unpack,compress.archive/tar-measure,compress.archive/tar-write-loop,compress.archive/tar-emit-entry!,compress.archive/tar-push-file-hdr!,compress.archive/tar-decode-loop,compress.archive/sum-u8-512,compress.archive/sum-u8-name32,compress.archive/tar-chksum-fast?,compress.archive/tar-oct12-fast,compress.archive/path-ascii-fast?,compress.archive/path-ascii-safe?,compress.archive/tar-ht-probe,compress.archive/tar-pow2-cap,compress.archive/tar-scan-name-loop,compress.archive/tar-scan-fast-name,compress.archive/tar-hash-str,compress.archive/tar-hash-loop,compress.archive/tar-hash-long")
+        "ALL_TESTS_PASSED")
       (ra run-modes "archive_tar_opt --strict-types --caps none" "tests/stdlib/codec/archive_tar_opt_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-a64-file nil "[SKIP] archive aarch64 -O2: qemu-aarch64 not found" "archive_a64" "archive build aarch64 -O2"
         ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/codec/archive_test.aln" "archive aarch64 -O2 (qemu-aarch64)"
@@ -5960,9 +6038,12 @@
 
 ;; Section template: pure conformance, Wave-8G SWAR/parity suite across native/AArch64/Wasm32 compact, and bomb guards.
 (def- section-row-template () (!io !fs !exec !dyn !try)
-  (sec "template" '((ra run-opt-fallback-dual "text.template (13 @opt-hot)" "lib/text/template.aln")
+  (sec "template" '((ra run-opt-fallback-a64 "text.template (13 @opt-hot)" "lib/text/template.aln")
     (rat run-pdf-compiles ("text.template"))
-    (ra run-modes "template --strict-types --caps none" "tests/stdlib/formats/template_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-modes-modopt "template --strict-types --caps none" "tests/stdlib/formats/template_test.aln" strict
+        ("lib/text/template.aln")
+        nil
+        "ALL_TESTS_PASSED")
     (rat run-pure-a64 "template" "tests/stdlib/formats/template_test.aln")
     (ra run-modes "template_w8g --strict-types --caps none" "tests/stdlib/formats/template_w8g_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "template_w8g" "tests/stdlib/formats/template_w8g_test.aln")
@@ -6002,15 +6083,14 @@
     ;; the 1 MiB header + 20,000 lines linear-time DoS guard (< 1 s), and the 16 MB pathological-input heap bound
     ;; (PEAK_LIVE <= 128 MiB under --gc-stats).
     (sec "toml" '((rat run-pdf-compiles ("toml"))
-      (r run-marker-check "toml hot kernels x86-64 -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/toml/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup") nil nil)
+
       (r run-marker-check "toml hot kernels aarch64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/toml/toml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup") nil nil)
-      (ra run-modes "toml --strict-types --caps none" "tests/stdlib/formats/toml/toml_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-modes-o2opt "toml --strict-types --caps none" "tests/stdlib/formats/toml/toml_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "toml_lex/scan-clean-lf-swar,toml/fast-shape-kvs,toml/fast-comp-lookup")
+        "ALL_TESTS_PASSED")
       (ra run-modes "toml_shadow_compat --caps none" "tests/stdlib/formats/toml/toml_shadow_compat_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" (o1 o2))
       (ra run-modes "toml_shadow_compat --no-typecheck --caps none" "tests/stdlib/formats/toml/toml_shadow_compat_test.aln" ("--no-typecheck" "--caps" "none") "ALL_TESTS_PASSED" (o2))
       (ra run-modes "toml_wave7y --strict-types --caps none" "tests/stdlib/formats/toml/toml_wave7y_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -6050,15 +6130,14 @@
     ;; continuation regressions in every mode and on AArch64, and the 16 MB inline-syntax heap bound (each
     ;; tests/stdlib/formats/markdown_mem_test.aln case in its own process).
     (sec "markdown" '((rat run-pdf-compiles ("doc.markdown"))
-      (r run-marker-check "markdown hot kernels x86-64 -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/markdown_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "doc.markdown_inline/span-eq?,doc.markdown_inline/emit-fence-l1!") nil nil)
+
       (r run-marker-check "markdown hot kernels aarch64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/markdown_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "doc.markdown_inline/span-eq?,doc.markdown_inline/emit-fence-l1!") nil nil)
-      (ra run-modes "markdown --strict-types --caps none" "tests/stdlib/formats/markdown_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-modes-o2opt "markdown --strict-types --caps none" "tests/stdlib/formats/markdown_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "doc.markdown_inline/span-eq?,doc.markdown_inline/emit-fence-l1!")
+        "ALL_TESTS_PASSED")
       (rat run-pure-a64 "markdown" "tests/stdlib/formats/markdown_test.aln")
       (ra run-modes "markdown_redos --strict-types --caps io" "tests/stdlib/formats/markdown_redos_test.aln" ("--strict-types" "--caps" "io")
         "MD_REDOS_OK" (o1 o2))
@@ -6122,15 +6201,13 @@
       (rat run-checked-codec "cbor_checked" "tests/stdlib/codec/cbor_checked_test.aln" "CBOR_CHECKED_OK rfc8949+det+diff ALL_TESTS_PASSED")))
     ;; Section xml: run pure conformance, Wasm32 compact stack safety, hard ceilings, and a native parse-only clock gate.
     (sec "xml" '((rat run-pdf-compiles ("data.xml"))
-      (r run-marker-check "xml hot kernels x86-64 -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/markup/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped,data.xml/read-attrs,data.xml/run-attrs,data.xml/read-run") nil nil)
+
       (r run-marker-check "xml hot kernels aarch64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/markup/xml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped,data.xml/read-attrs,data.xml/run-attrs,data.xml/read-run") nil nil)
-      (rat run-shared-rows "xml" "tests/stdlib/formats/markup/xml_test.aln" strict
+      (rat run-shared-rows-o2opt "xml" "tests/stdlib/formats/markup/xml_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "data.xml/parse-ns-sub,data.xml/read-ns-attrs-fast,data.xml/avt-hit,data.xml/avt-hash,data.xml/train-tag,data.xml/parse-ns-root-hot,data.xml/read-text-rewritten,data.xml/plain-end-attr,data.xml/scan-text-swar,data.xml/scan-esc-u64,data.xml/emit-loop,data.xml/emit-attrs,data.xml/emit-escaped,data.xml/read-attrs,data.xml/run-attrs,data.xml/read-run")
         ((call "xml --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
           (call "xml hard allocation ceilings" (o2) "main-caps" nil "XML_CAPS_OK")))
       (ra run-modes "xml swar parity --strict-types --caps none" "tests/stdlib/formats/markup/xml_swar_parity_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -6166,14 +6243,17 @@
     ;; members, deep arrays and 65,537-child containers < 1 ms to 2 s) and the escape-heavy builder heap bound
     ;; (tests/stdlib/formats/jsonpath_mem_test.aln: PEAK_LIVE <= 96 MiB per case).
     (sec "jsonpath" '((rat run-pdf-compiles ("jtools.jsonpath"))
-      (ra run-opt-fallback-dual "jtools.jsonpath" "lib/jtools/jsonpath.aln") (ra run-opt-fallback-dual "jtools.jsonpath_codec" "lib/jtools/jsonpath_codec.aln")
+      (ra run-opt-fallback-a64 "jtools.jsonpath" "lib/jtools/jsonpath.aln") (ra run-opt-fallback-a64 "jtools.jsonpath_codec" "lib/jtools/jsonpath_codec.aln")
       (r run-marker-check "jsonpath_diff compiles standalone with --caps none --strict-types -O1"
         (alien "--caps" "none" "--strict-types" "-O1" "--lib-dir" "lib" "--file" "lib/jtools/jsonpath_diff.aln" "--bin" (tmp "jsonpath_diff_o1")) nil nil)
       (r run-marker-check "jsonpath_diff compiles standalone with --caps none --strict-types -O2"
         (alien "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/jtools/jsonpath_diff.aln" "--bin" (tmp "jsonpath_diff_o2")) nil nil)
       (r run-marker-check "jsonpath_diff compiles standalone with --acr --strict-types -O2"
         (alien "--acr" "--strict-types" "-O2" "--lib-dir" "lib" "--file" "lib/jtools/jsonpath_diff.aln" "--out-elf" (tmp "jsonpath_diff_acr")) nil nil)
-      (ra run-modes "jsonpath --strict-types --caps none" "tests/stdlib/formats/jsonpath_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-modes-modopt "jsonpath --strict-types --caps none" "tests/stdlib/formats/jsonpath_test.aln" strict
+        ("lib/jtools/jsonpath.aln" "lib/jtools/jsonpath_codec.aln")
+        nil
+        "ALL_TESTS_PASSED")
       (ra run-modes "jsonpath_wasi --strict-types --caps none" "tests/stdlib/formats/jsonpath_wasi_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-wasm32-compact "jsonpath_wasi" "tests/stdlib/formats/jsonpath_wasi_test.aln") (rat run-pure-a64 "jsonpath" "tests/stdlib/formats/jsonpath_test.aln")
       (ra run-modes "jsonpath_dos query, copy and equality bombs within budget" "tests/stdlib/formats/jsonpath_dos_time.aln"
@@ -6185,17 +6265,14 @@
           "jpath-query-paths" "jpath-query-literal" "jpath-patch-parse" "jpath-patch-apply") "JPATH_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))))
     ;; Section yaml: strict zero-capability YAML 1.2 Core Schema conformance across backends, 64 MiB caps, and Billion Laughs timing guard.
     (sec "yaml" '((rat run-pdf-compiles ("data.yaml"))
-      (r run-marker-check "yaml hot kernels x86-64 -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
-          "tests/stdlib/formats/yaml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "data.yaml/fast-shape-map,data.yaml/fast-shape-seq,data.yaml/seq-cache-hit,data.yaml/cache-seq-item,data.yaml/fast-flow-val,data.yaml/fast-block-seq-loop,data.yaml_lex/validate-clean-lf-swar,data.yaml_scalar/yblk-hash16,data.yaml_scalar/scan-fast-quoted-nl")
-        nil nil)
+
       (r run-marker-check "yaml hot kernels aarch64 -O2 --fail-on-opt-fallback"
         (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
           "tests/stdlib/formats/yaml_test.aln" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
           "data.yaml/fast-shape-map,data.yaml/fast-shape-seq,data.yaml/seq-cache-hit,data.yaml/cache-seq-item,data.yaml/fast-flow-val,data.yaml/fast-block-seq-loop,data.yaml_lex/validate-clean-lf-swar,data.yaml_scalar/yblk-hash16,data.yaml_scalar/scan-fast-quoted-nl")
         nil nil)
-      (rat run-shared-rows "yaml" "tests/stdlib/formats/yaml_test.aln" strict
+      (rat run-shared-rows-o2opt "yaml" "tests/stdlib/formats/yaml_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "data.yaml/fast-shape-map,data.yaml/fast-shape-seq,data.yaml/seq-cache-hit,data.yaml/cache-seq-item,data.yaml/fast-flow-val,data.yaml/fast-block-seq-loop,data.yaml_lex/validate-clean-lf-swar,data.yaml_scalar/yblk-hash16,data.yaml_scalar/scan-fast-quoted-nl")
         ((call "yaml --strict-types --caps none" all "main" nil "ALL_TESTS_PASSED")
           (call "yaml 64 MiB parse/emit ceilings" (o2) "main-caps" nil "YAML_CAPS_OK")))
       (rat run-pure-a64 "yaml" "tests/stdlib/formats/yaml_test.aln")
@@ -6241,10 +6318,10 @@
     (sec "protobuf" '((rat run-pdf-compiles ("data.protobuf"))
       (ra run-modes "protobuf --strict-types --caps none" "tests/stdlib/codec/protobuf_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "protobuf" "tests/stdlib/codec/protobuf_test.aln")
-      (ra run-modes "protobuf_w8i --strict-types --caps none" "tests/stdlib/codec/protobuf_w8i_test.aln" strict "ALL_TESTS_PASSED" all)
-      (r run-marker-check "protobuf_w8i -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
-          "--file" "tests/stdlib/codec/protobuf_w8i_test.aln") nil nil)
+      (rat run-modes-o2opt "protobuf_w8i --strict-types --caps none" "tests/stdlib/codec/protobuf_w8i_test.aln" strict
+        ("--fail-on-opt-fallback")
+        "ALL_TESTS_PASSED")
+
       (rat run-pure-a64 "protobuf_w8i" "tests/stdlib/codec/protobuf_w8i_test.aln")
       (rat run-pure-wasm32-compact "protobuf_w8i" "tests/stdlib/codec/protobuf_w8i_test.aln")
       (ra run-modes "protobuf_bomb depth/length/size bombs --strict-types --caps io" "tests/stdlib/codec/protobuf_bomb_time.aln"
@@ -6260,12 +6337,10 @@
     ;; Section dns: zero-caps compile check of dns, its pure suite and the round-73 regressions across all modes and AArch64, and the 100k decode +
     ;; compressed encode (< 100 ms) and compression-bomb (< 1 ms) timing gate.
     (sec "dns" '((rat run-pdf-compiles ("dns"))
-      (r run-marker-check "dns hot kernels -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/net/dns_test.aln" "--opt-notes"
-          "--fail-on-opt-fallback" "--opt-notes-fn"
-          "dns/dec-default,dns/dec-lone-a,dns/dec-any,dns/dec-rrs-fwd,dns/dec-name-wire,dns/dec-soa-rdata,dns/valid-owner-wire,dns/get-valid-owner,dns/get-valid-rel,dns/enc-wire,dns/emit-rrs,dns/emit-rrs-q0,dns/emit-soa-body,dns/emit-opt-body,dns/owner-wire-loop,dns_fast/parse-name-wire-go")
-        nil "0 fallback(s)")
-      (ra run-modes "dns --strict-types --caps none" "tests/stdlib/net/dns_test.aln" strict "ALL_TESTS_PASSED" all)
+
+      (rat run-modes-o2opt "dns --strict-types --caps none" "tests/stdlib/net/dns_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "dns/dec-default,dns/dec-lone-a,dns/dec-any,dns/dec-rrs-fwd,dns/dec-name-wire,dns/dec-soa-rdata,dns/valid-owner-wire,dns/get-valid-owner,dns/get-valid-rel,dns/enc-wire,dns/emit-rrs,dns/emit-rrs-q0,dns/emit-soa-body,dns/emit-opt-body,dns/owner-wire-loop,dns_fast/parse-name-wire-go")
+        "ALL_TESTS_PASSED")
       (rat run-pure-a64 "dns" "tests/stdlib/net/dns_test.aln")
       (ra run-modes "dns_r73_regress --strict-types --caps none" "tests/stdlib/net/dns_r73_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dns_r73_regress" "tests/stdlib/net/dns_r73_regress_test.aln")
@@ -6300,9 +6375,12 @@
 ;; Section graphql: zero-caps compile + opt-fallback checks, strict & Wave-8U SWAR/chunk/O(1)-stack suites (native/AArch64/Wasm32 compact), and DoS timing guard.
 (def- section-row-graphql () (!io !fs !exec !dyn !try)
   (sec "graphql" '((rat run-pdf-compiles ("query.graphql"))
-    (ra run-opt-fallback-dual "query.graphql" "lib/query/graphql.aln") (ra run-opt-fallback-dual "query.graphql_print" "lib/query/graphql_print.aln")
+    (ra run-opt-fallback-a64 "query.graphql" "lib/query/graphql.aln") (ra run-opt-fallback-dual "query.graphql_print" "lib/query/graphql_print.aln")
     (ra run-opt-fallback-dual "query.graphql_validate" "lib/query/graphql_validate.aln")
-    (ra run-modes "graphql --strict-types --caps none" "tests/graphql_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-modes-modopt "graphql --strict-types --caps none" "tests/graphql_test.aln" strict
+        ("lib/query/graphql.aln")
+        nil
+        "ALL_TESTS_PASSED")
     (rat run-pure-a64 "graphql" "tests/graphql_test.aln") (rat run-pure-wasm32-compact "graphql" "tests/graphql_test.aln")
     (ra run-modes "graphql_w8u Wave-8U SWAR/window/chunk/O(1)-stack parity --strict-types --caps none"
       "tests/stdlib/formats/graphql_w8u_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -6331,12 +6409,12 @@
         "SKETCH_SCALE_OK" (o2))))
     ;; Section mime: strict zero-capability conformance on both backends and native throughput and bomb gates.
     (sec "mime" '((rat run-pdf-compiles ("http.mime"))
-      (ra run-modes "mime --strict-types --caps none" "tests/stdlib/net/mime_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-modes-o2opt "mime --strict-types --caps none" "tests/stdlib/net/mime_test.aln" strict
+        ("--fail-on-opt-fallback" "--opt-notes-fn" "http.mime/line-collides-dash?,http.mime/headers-size")
+        "ALL_TESTS_PASSED")
       (rat run-pure-a64 "mime" "tests/stdlib/net/mime_test.aln")
       (rat run-tsdb-wasm32-fc "mime" "tests/stdlib/net/mime_test.aln" "ALL_TESTS_PASSED" nil t)
-      (r run-marker-check "mime bounded header validation hot paths"
-        (alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/net/mime_test.aln"
-          "--check-only" "--fail-on-opt-fallback" "--opt-notes-fn" "http.mime/line-collides-dash?,http.mime/headers-size") nil nil)
+
       (rat run-peak-live-cases "mime boundary-sized header checks" "tests/stdlib/net/mime_scale_test.aln"
         ("--strict-types" "--caps" "io") ("header-budget") "MIME_HEADER_OK" (mem 1048576 80000000 0) (o1 o2))
       (ra run-modes "mime 50k ops in <250 ms and bombs rejected in <1 ms" "tests/stdlib/net/mime_scale_test.aln" ("--strict-types" "--caps" "io")
@@ -6366,12 +6444,10 @@
       (ra run-modes "math_pure_review --strict-types --caps none" "tests/core/math_pure_review_test.aln" strict "MATH_PURE_REVIEW_OK ALL_TESTS_PASSED"
         all)
       (rat run-pure-a64 "math_pure_review" "tests/core/math_pure_review_test.aln")
-      (ra run-modes "math_pure_trig_quadrant branchless sin/cos quadrant select --strict-types --caps none" "tests/core/math_pure_trig_quadrant_test.aln"
-        strict "MATH_PURE_TRIG_QUADRANT_OK ALL_TESTS_PASSED" all)
-      (r run-marker-check "math_pure trig kernels -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--opt-notes" "--opt-notes-fn"
-          "ml.math_pure/quad-kern,ml.math_pure/trig-mid,ml.math_pure/trig-mid4,ml.math_pure/trig-k" "--lib-dir" "lib" "--file"
-          "tests/core/math_pure_trig_quadrant_test.aln") nil nil)
+      (rat run-modes-o2opt "math_pure_trig_quadrant branchless sin/cos quadrant select --strict-types --caps none" "tests/core/math_pure_trig_quadrant_test.aln" strict
+        ("--fail-on-opt-fallback" "--opt-notes" "--opt-notes-fn" "ml.math_pure/quad-kern,ml.math_pure/trig-mid,ml.math_pure/trig-mid4,ml.math_pure/trig-k")
+        "MATH_PURE_TRIG_QUADRANT_OK ALL_TESTS_PASSED")
+
       (rat run-pure-a64 "math_pure_trig_quadrant" "tests/core/math_pure_trig_quadrant_test.aln")
       (rat run-pure-wasm32-compact "math_pure_trig_quadrant" "tests/core/math_pure_trig_quadrant_test.aln")
       (rat run-shared-rows "f32_math" "tests/core/f32_math_test.aln" strict ((call "f32_math --strict-types --caps none" all "main" nil "F32_MATH_OK 118283699 ALL_TESTS_PASSED")
@@ -6996,12 +7072,15 @@
   (list
     ;; Runs the pure tokenizer suite, no-capability compile checks, and optional live reference.
     (sec "bpe" '((rat run-pdf-compiles ("bpe"))
-      (ra run-opt-fallback-dual "bpe_merge @opt-hot" "lib/bpe_mods/bpe_merge.aln")
+      (ra run-opt-fallback-a64 "bpe_merge @opt-hot" "lib/bpe_mods/bpe_merge.aln")
       (ra run-opt-fallback-dual "bpe @opt-hot" "lib/bpe_mods/bpe.aln")
-      (ra run-opt-fallback-dual "wordpiece" "lib/text/wordpiece.aln")
+      (ra run-opt-fallback-a64 "wordpiece" "lib/text/wordpiece.aln")
       (ra run-opt-fallback-dual-fn "o200k ASCII case runs" "lib/bpe_mods/bpe_pretok.aln"
         "bpe_pretok/scan-range8,bpe_pretok/upper-run,bpe_pretok/lower-run")
-      (ra run-modes "bpe --strict-types --caps none" "tests/stdlib/text/bpe_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-modes-modopt "bpe --strict-types --caps none" "tests/stdlib/text/bpe_test.aln" strict
+        ("lib/bpe_mods/bpe_merge.aln" "lib/text/wordpiece.aln")
+        nil
+        "ALL_TESTS_PASSED")
       (rat run-pure-a64 "bpe" "tests/stdlib/text/bpe_test.aln")
       (rat run-pure-wasm32-opts "bpe" "tests/stdlib/text/bpe_test.aln"
         ("--wasm-compact" "--wasm-no-tail-call" "--lib-dir" "tests/stdlib/text") " compact/no-tail-call" "_cmp")
@@ -7042,16 +7121,13 @@
     ;; Section tsdb: zero-caps compile checks of every tsdb module, the bit-exact and review regression suites in
     ;; every mode and on AArch64, the hostile suite with its 150,000-mutant harness in every mode plus 20,000 mutants
     ;; on AArch64, and the C baseline of bench/tsdb under the sanitizers.
-    (sec "tsdb" '((ra run-opt-fallback-dual "store.tsdb_query" "lib/store/tsdb_query.aln")
+    (sec "tsdb" '((ra run-opt-fallback-a64 "store.tsdb_query" "lib/store/tsdb_query.aln")
       (rat run-pdf-compiles ("store.tsdb_bits" "store.tsdb_gorilla" "store.tsdb_index" "store.tsdb_query" "store.tsdb"))
-      (r run-marker-check "tsdb hot kernels -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn"
-          "store.tsdb_bits/gorilla-enc-raw-u8-loop" "--opt-notes-fn" "store.tsdb_bits/gorilla-enc-vec-u8-loop" "--opt-notes-fn"
-          "store.tsdb_bits/gorilla-enc-raw-u8-cold" "--opt-notes-fn" "store.tsdb_bits/gorilla-enc-vec-u8-cold" "--opt-notes-fn"
-          "store.tsdb_bits/gorilla-dec-go" "--opt-notes-fn" "store.tsdb_query/bkt-scan-fx!" "--opt-notes-fn" "store.tsdb_query/bkt-scan-neg!"
-          "--opt-notes-fn" "store.tsdb_query/steps-fast-fx" "--opt-notes-fn" "store.tsdb_query/steps-fast-neg" "--opt-notes-fn"
-          "store.tsdb_query/range-summary" "--opt-notes-fn" "store.tsdb_index/tally-lists" "--opt-notes-fn" "store.tsdb_gorilla/varint-loop-fx" "--lib-dir" "lib" "--file" "tests/stdlib/data/tsdb_test.aln") nil nil)
-      (ra run-modes "tsdb bit-exact codec + engine model --strict-types --caps none" "tests/stdlib/data/tsdb_test.aln" strict "ALL_TESTS_PASSED" all)
+
+      (rat run-modes-modopt "tsdb bit-exact codec + engine model --strict-types --caps none" "tests/stdlib/data/tsdb_test.aln" strict
+        ("lib/store/tsdb_query.aln")
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "store.tsdb_bits/gorilla-enc-raw-u8-loop" "--opt-notes-fn" "store.tsdb_bits/gorilla-enc-vec-u8-loop" "--opt-notes-fn" "store.tsdb_bits/gorilla-enc-raw-u8-cold" "--opt-notes-fn" "store.tsdb_bits/gorilla-enc-vec-u8-cold" "--opt-notes-fn" "store.tsdb_bits/gorilla-dec-go" "--opt-notes-fn" "store.tsdb_query/bkt-scan-fx!" "--opt-notes-fn" "store.tsdb_query/bkt-scan-neg!" "--opt-notes-fn" "store.tsdb_query/steps-fast-fx" "--opt-notes-fn" "store.tsdb_query/steps-fast-neg" "--opt-notes-fn" "store.tsdb_query/range-summary" "--opt-notes-fn" "store.tsdb_index/tally-lists" "--opt-notes-fn" "store.tsdb_gorilla/varint-loop-fx")
+        "ALL_TESTS_PASSED")
       (rat run-pure-a64 "tsdb" "tests/stdlib/data/tsdb_test.aln")
       (rat run-tsdb-wasm32-fc "tsdb" "tests/stdlib/data/tsdb_test.aln" "ALL_TESTS_PASSED" t nil)
       (ra run-modes "tsdb_wasm32 O(1)-stack singletons, 2-growth raw/vec & sig=64 held-noisy" "tests/stdlib/data/tsdb_wasm32_test.aln"
@@ -7104,11 +7180,10 @@
       (ra run-modes "xlsx_r65_regress shared-formula and aliased-sheet budgets, reference aggregates" "tests/stdlib/formats/xlsx_r65_regress_test.aln"
         strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "xlsx_r65_regress" "tests/stdlib/formats/xlsx_r65_regress_test.aln")
-      (ra run-modes "xlsx_xml_stream_w8l --strict-types --caps none" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln"
-        strict "ALL_TESTS_PASSED" all)
-      (r run-marker-check "xlsx_xml_stream_w8l -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
-               "--lib-dir" "lib" "--file" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln") nil nil)
+      (rat run-modes-o2opt "xlsx_xml_stream_w8l --strict-types --caps none" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback")
+        "ALL_TESTS_PASSED")
+
       (rat run-pure-a64 "xlsx_xml_stream_w8l" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln")
       (rat run-pure-wasm32-compact "xlsx_xml_stream_w8l" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln")
       (ra run-modes "xlsx_hostile crafted attacks + 55,000 mutants (0 raises, <5 ms bombs)" "tests/stdlib/formats/xlsx_hostile_test.aln"
@@ -7142,26 +7217,32 @@
     ;; Section gif: zero-caps strict compiles of all 13 GIF/VP8L/BMP/PNM modules, pure conformance suite,
     ;; crafted hostile bombs + 60,000-mutant fuzzer across all modes and AArch64, live Go image/gif oracle,
     ;; gif_checked, and webp_checked.
-    (sec "gif" '((ra run-opt-fallback-dual "webp_huffman" "lib/webp_mods/webp_huffman.aln")
+    (sec "gif" '((ra run-opt-fallback-a64 "webp_huffman" "lib/webp_mods/webp_huffman.aln")
       (rat run-pdf-compiles
                    ("image_codec" "image_pnm" "bmp_rle" "bmp" "gif_lzw" "gif_quant" "gif_encode" "gif" "webp_huffman" "webp_pixels" "webp_transform"
                      "webp_encode" "webp_lossless"))
-      (ra run-modes "gif_webp --strict-types --caps none" "tests/stdlib/media/gif_webp_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-modes-modopt "gif_webp --strict-types --caps none" "tests/stdlib/media/gif_webp_test.aln" strict
+        ("lib/webp_mods/webp_huffman.aln" "lib/webp_mods/webp_pixels.aln")
+        nil
+        "ALL_TESTS_PASSED")
       (rat run-pure-a64 "gif_webp" "tests/stdlib/media/gif_webp_test.aln") (rat run-webp-budget-alloc)
       (ra run-modes "gif_webp_hostile crafted bombs + 60,000 mutants --strict-types --caps none" "tests/stdlib/media/gif_webp_hostile_test.aln" strict
         "IMAGE_FUZZ_OK" all)
       (rat run-pure-a64-marker "gif_webp_hostile" "tests/stdlib/media/gif_webp_hostile_test.aln" "IMAGE_FUZZ_OK") (ra run-gif-oracle) (rat run-gif-oracle-a64) (rat run-named-checked-codec "gif_checked")
-      (rat run-named-checked-codec "webp_checked") (ra run-opt-fallback-dual "webp_pixels" "lib/webp_mods/webp_pixels.aln")
+      (rat run-named-checked-codec "webp_checked") (ra run-opt-fallback-a64 "webp_pixels" "lib/webp_mods/webp_pixels.aln")
       (ra run-opt-fallback-dual "webp_vp8_decode" "lib/webp_mods/webp_vp8_decode.aln") (ra run-opt-fallback-dual "webp_vp8_enc" "lib/webp_mods/webp_vp8_enc.aln")))
     (only "gif_checked" '((rat run-named-checked-codec "gif_checked")))
     (only (list "webp_checked" "webp") '((rat run-named-checked-codec "webp_checked")))
     ;; Verifies the exact byte oracles and the zero-raise FM snapshot mutation sweep.
     (sec "automata" '((rat run-pdf-compiles
                         ("text.automata_limits" "text.automata_trie" "text.suffix_array" "text.fm_index" "text.aho_corasick" "text.fst"))
-      (ra run-opt-fallback-dual "text.suffix_array (20 @opt-hot)" "lib/text/suffix_array.aln")
-      (ra run-opt-fallback-dual "text.aho_corasick (10 @opt-hot)" "lib/text/aho_corasick.aln")
-      (ra run-opt-fallback-dual "text.fm_index (11 @opt-hot)" "lib/text/fm_index.aln")
-      (ra run-modes "automata exact oracles" "tests/stdlib/text/automata_test.aln" strict "SA=609 FM=2560 AC=1024 FST=500x5000x3 ALL_TESTS_PASSED" all)
+      (ra run-opt-fallback-a64 "text.suffix_array (20 @opt-hot)" "lib/text/suffix_array.aln")
+      (ra run-opt-fallback-a64 "text.aho_corasick (10 @opt-hot)" "lib/text/aho_corasick.aln")
+      (ra run-opt-fallback-a64 "text.fm_index (11 @opt-hot)" "lib/text/fm_index.aln")
+      (rat run-modes-modopt "automata exact oracles" "tests/stdlib/text/automata_test.aln" strict
+        ("lib/text/suffix_array.aln" "lib/text/aho_corasick.aln" "lib/text/fm_index.aln")
+        nil
+        "SA=609 FM=2560 AC=1024 FST=500x5000x3 ALL_TESTS_PASSED")
       (rat run-pure-a64 "automata" "tests/stdlib/text/automata_test.aln")
       (ra run-modes "automata edge and wire mutations" "tests/stdlib/text/automata_edge_test.aln" strict
         "TRIALS=50000 DECODE_ATTEMPTS=150000 ALL_TESTS_PASSED" (o2 o2gc))
@@ -7211,11 +7292,13 @@
     ;; --fail-on-opt-fallback gates, the pure suite (every mode + AArch64), the regression suite (every mode + AArch64
     ;; + Wasm32 compact/no-tail-call Node WASI), the hostile + 64,000-decode fuzz suite, and the git merge-file oracle.
     (sec "ropecrdt" '((rat run-pdf-compiles ("text.rope" "text.merge3" "store.crdt" "store.crdt_rga" "store.crdt_wire"))
-      (ra run-opt-fallback-dual "text.rope (7 @opt-hot)" "lib/text/rope.aln")
-      (ra run-opt-fallback-dual "store.crdt_rga (7 @opt-hot)" "lib/store/crdt_rga.aln")
+      (ra run-opt-fallback-a64 "text.rope (7 @opt-hot)" "lib/text/rope.aln")
+      (ra run-opt-fallback-a64 "store.crdt_rga (7 @opt-hot)" "lib/store/crdt_rga.aln")
       (ra run-ropecrdt-hot-kernels)
-      (ra run-modes "rope_crdt rope oracle + git-pinned merges + 2,000 SEC runs --strict-types --caps none" "tests/stdlib/text/rope_crdt_test.aln" strict
-        "ALL_TESTS_PASSED" all)
+      (rat run-modes-modopt "rope_crdt rope oracle + git-pinned merges + 2,000 SEC runs --strict-types --caps none" "tests/stdlib/text/rope_crdt_test.aln" strict
+        ("lib/text/rope.aln" "lib/store/crdt_rga.aln")
+        nil
+        "ALL_TESTS_PASSED")
       (rat run-pure-a64 "rope_crdt" "tests/stdlib/text/rope_crdt_test.aln")
       (ra run-modes "rope_crdt_regress adversarial-review regressions --strict-types --caps none" "tests/stdlib/text/rope_crdt_regress_test.aln" strict
         "ROPECRDT_REGRESS_OK" all)
@@ -7289,11 +7372,10 @@
     (sec "pe_checked" '((rat run-checked-codec "pe_checked" "tests/stdlib/checked/pe_checked_test.aln" "PE_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section macho_checked: checked Apple Mach-O 64-bit (LE/BE) & Universal Fat anti-CVE loader codec conformance
     ;; across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-    (sec "macho_checked" '((ra run-modes "macho_checked --strict-types --caps none" "tests/stdlib/checked/macho_checked_test.aln" strict
-                             "MACHO_CHECKED_OK ALL_TESTS_PASSED" all)
-      (r run-marker-check "macho_checked -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file"
-          "tests/stdlib/checked/macho_checked_test.aln") nil nil)
+    (sec "macho_checked" '((rat run-modes-o2opt "macho_checked --strict-types --caps none" "tests/stdlib/checked/macho_checked_test.aln" strict
+        ("--fail-on-opt-fallback")
+        "MACHO_CHECKED_OK ALL_TESTS_PASSED")
+
       (rat run-checked-zero-alloc "macho_checked" "tests/stdlib/checked/macho_checked_test.aln")
       (rat run-pure-a64 "macho_checked" "tests/stdlib/checked/macho_checked_test.aln") (rat run-pure-wasm32-compact "macho_checked" "tests/stdlib/checked/macho_checked_test.aln")))))
 
@@ -7462,12 +7544,15 @@
     ;; dual-target --opt-notes --fail-on-opt-fallback, deterministic self-hosting/JSON-oracle/LR suite,
     ;; FastPlan optimization & security regressions (x86-64/AArch64/Wasm32 compact with --verify-ir & strict marker checks),
     ;; and crafted hostile + 80,000-mutant grammar/input fuzz suite across all modes and AArch64.
-    (sec "peg" '((ra run-opt-fallback-dual "text.peg_syntax (11 @opt-hot)" "lib/text/peg_syntax.aln")
-      (ra run-opt-fallback-dual "text.peg_opt (14 @opt-hot)" "lib/text/peg_opt.aln")
-      (ra run-opt-fallback-dual "text.peg_fast (13 @opt-hot)" "lib/text/peg_fast.aln")
-      (ra run-opt-fallback-dual "text.peg_vm (7 @opt-hot)" "lib/text/peg_vm.aln")
+    (sec "peg" '((ra run-opt-fallback-a64 "text.peg_syntax (11 @opt-hot)" "lib/text/peg_syntax.aln")
+      (ra run-opt-fallback-a64 "text.peg_opt (14 @opt-hot)" "lib/text/peg_opt.aln")
+      (ra run-opt-fallback-a64 "text.peg_fast (13 @opt-hot)" "lib/text/peg_fast.aln")
+      (ra run-opt-fallback-a64 "text.peg_vm (7 @opt-hot)" "lib/text/peg_vm.aln")
       (rat run-pdf-compiles ("text.peg_syntax" "text.peg_opt" "text.peg_fast" "text.peg_vm" "text.peg"))
-      (ra run-modes "peg --strict-types --caps none" "tests/stdlib/text/peg_test.aln" strict "ALL_TESTS_PASSED digest=1573908768876304" all)
+      (rat run-modes-modopt "peg --strict-types --caps none" "tests/stdlib/text/peg_test.aln" strict
+        ("lib/text/peg_syntax.aln" "lib/text/peg_opt.aln" "lib/text/peg_fast.aln" "lib/text/peg_vm.aln")
+        nil
+        "ALL_TESTS_PASSED digest=1573908768876304")
       (rat run-pure-a64 "peg" "tests/stdlib/text/peg_test.aln")
       (ra run-modes "peg_syntax_w8k --strict-types --caps none" "tests/stdlib/text/peg_syntax_w8k_test.aln" strict
         "PEG_SYNTAX_W8K_OK cases=10812 sha256=6fa66514f19e89ad9a182f6b3dc725099576b05568cb64d71cb91a7deca433c8 ALL_TESTS_PASSED" all)
@@ -7536,24 +7621,17 @@
 (def- section-row-jsonschema () (!io !fs !exec !dyn !try)
   (sec "jsonschema" '((rat run-pdf-compiles
                         ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema_fast" "jsonschema" "query.jmespath_parse" "query.jmespath"))
-    (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/document_mods/jsonschema_fast.aln")
-    (ra run-opt-fallback-dual "jtools.jsonpatch (9 @opt-hot)" "lib/jtools/jsonpatch.aln")
-    (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback"
-      (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
-        "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found"
-        "--opt-notes-fn" "jsonschema/fd-plan-num-f64" "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
-        "--opt-notes-fn" "jsonschema_dfa/run-class" "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jtools.jsonpatch/ident-step-1"
-        "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?" "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i"
-        "--opt-notes-fn" "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i" "--opt-notes-fn" "query.jmespath/plan-sum-fx"
-        "--opt-notes-fn" "query.jmespath/plan-ext-flt" "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn" "query.jmespath/eval-mhash-entry"
-        "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi" "--lib-dir" "lib" "--file"
-        "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
+    (ra run-opt-fallback-a64 "jsonschema_fast (13 @opt-hot)" "lib/document_mods/jsonschema_fast.aln")
+    (ra run-opt-fallback-a64 "jtools.jsonpatch (9 @opt-hot)" "lib/jtools/jsonpatch.aln")
+
     (r run-marker-check "jsonschema hot kernels aarch64 -O2 --opt-notes --fail-on-opt-fallback"
       (alien "-O2" "--target" "aarch64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
         "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-arr" "--opt-notes-fn" "jsonschema/fd-arr-str-loop"
         "--lib-dir" "lib" "--file" "tests/stdlib/formats/jsonschema_regress_test.aln") nil nil)
-    (ra run-modes "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none"
-      "tests/stdlib/formats/jsonschema_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-modes-modopt "jsonschema compliance + RFC 6902/7396 property + JMESPath suite --strict-types --caps none" "tests/stdlib/formats/jsonschema_test.aln" strict
+        ("lib/document_mods/jsonschema_fast.aln" "lib/jtools/jsonpatch.aln")
+        nil
+        "ALL_TESTS_PASSED")
     (rat run-pure-a64 "jsonschema" "tests/stdlib/formats/jsonschema_test.aln")
     (rat run-jsonschema-wasi-strict)
     (ra run-modes "jsonschema_w8f Wave-8F SWAR/calendar/O(1)-stack parity --strict-types --caps none"
@@ -7568,8 +7646,9 @@
       "tests/stdlib/formats/jmespath_parse_w8o_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "jmespath_parse_w8o" "tests/stdlib/formats/jmespath_parse_w8o_test.aln")
     (rat run-pure-wasm32-compact "jmespath_parse_w8o" "tests/stdlib/formats/jmespath_parse_w8o_test.aln")
-    (ra run-modes "jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none"
-      "tests/stdlib/formats/jsonschema_regress_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-modes-o2opt "jsonschema_regress review regressions C1 H1-H4 M1-M4 L1 L2 --strict-types --caps none" "tests/stdlib/formats/jsonschema_regress_test.aln" strict
+        ("--opt-notes" "--fail-on-opt-fallback" "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found" "--opt-notes-fn" "jsonschema/fd-plan-num-f64" "--opt-notes-fn" "jsonschema/fd-enum-s" "--opt-notes-fn" "jsonschema/fd-arr-str-loop" "--opt-notes-fn" "jsonschema_dfa/run-class" "--opt-notes-fn" "jtools.jsonpatch/sdiff-fold-step" "--opt-notes-fn" "jtools.jsonpatch/ident-step-1" "--opt-notes-fn" "jtools.jsonpatch/obj-ident-fold?" "--opt-notes-fn" "jtools.jsonpatch/apply-root-obj" "--opt-notes-fn" "query.jmespath/plan-filter-1pass-i" "--opt-notes-fn" "query.jmespath/plan-filter-wide-i" "--opt-notes-fn" "query.jmespath/plan-len-filter-2i" "--opt-notes-fn" "query.jmespath/plan-sum-fx" "--opt-notes-fn" "query.jmespath/plan-ext-flt" "--opt-notes-fn" "query.jmespath/plan-minby-flt" "--opt-notes-fn" "query.jmespath/eval-mhash-entry" "--opt-notes-fn" "query.jmespath/eval-plan" "--opt-notes-fn" "query.jmespath/eval-plan-hi")
+        "ALL_TESTS_PASSED")
     (rat run-pure-a64 "jsonschema_regress" "tests/stdlib/formats/jsonschema_regress_test.aln")
     (ra run-modes "jsonschema_hostile crafted attacks + 65,000 mutants (0 raises, < 250 ms each)" "tests/stdlib/formats/jsonschema_hostile_test.aln"
       ("--strict-types" "--caps" "io,fs-ro") "ALL_TESTS_PASSED" (o2 o2gc))
@@ -7634,9 +7713,11 @@
       (ra run-modes "cas_oracle live Python decimal + fractions oracle" "tests/stdlib/math/cas_oracle_test.aln" nil "CAS_ORACLE_OK" all)))
     ;; Section dsp: zero-caps strict compiles of the four modules, the pinned-digest pure suite in every mode and on
     ;; AArch64, the 52,000-call hostile gate at -O2 and -O2 GC64K (plus an AArch64 smoke run) and the scipy oracle.
-    (sec "dsp" '((rat run-pdf-compiles ("num.dsp_core" "num.dsp_filter" "num.dsp_spectral" "num.dsp")) (ra run-opt-fallback-dual "dsp (7 @opt-hot)" "lib/num/dsp.aln")
-      (ra run-modes "dsp --strict-types --caps none (pinned DSP_SHA256)" "tests/stdlib/media/dsp_test.aln" strict
-        "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED" all)
+    (sec "dsp" '((rat run-pdf-compiles ("num.dsp_core" "num.dsp_filter" "num.dsp_spectral" "num.dsp")) (ra run-opt-fallback-a64 "dsp (7 @opt-hot)" "lib/num/dsp.aln")
+      (rat run-modes-modopt "dsp --strict-types --caps none (pinned DSP_SHA256)" "tests/stdlib/media/dsp_test.aln" strict
+        ("lib/num/dsp.aln")
+        nil
+        "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED")
       (rat run-dsp-a64 "tests/stdlib/media/dsp_test.aln" "none" "main"
         "DSP_SHA256=624793b451a413eb0f39a17654e22440c3d658f41db111dcae4053acc62f67ff ALL_TESTS_PASSED")
       (ra run-modes "dsp_hostile regressions + sweep + 52,000 mutated calls (0 raises, finite Ok) --strict-types --caps io,try"
