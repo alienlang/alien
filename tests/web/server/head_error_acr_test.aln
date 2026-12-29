@@ -12,7 +12,7 @@
   fields-len full same-fields each-refused in-step no-body endless))
 
 ;; What acr_http refuses: fields, lengths, bodies and heads.
-(def- acr-refused ((p Peer)) -> bool (!io !fs-ro !actors)
+(def- acr-refused ((p Peer)) -> bool (!io !fs-ro !actors !try)
   (each-refused "acr_http" p
     (list (cons 400 (ask "/plain" "Host: b\r\n")) (cons 400 " /plain HTTP/1.1\r\n\r\n") (cons 400 (ask "/plain" "x a: b\r\n"))
           (cons 400 (ask "/plain" "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"))
@@ -47,7 +47,7 @@
 
 ;; Refused requests behind good ones on one connection: a bad line, a missing host, a bad field, fields beyond the limit of 1,000 bytes with and
 ;; without an end, and a body beyond the limit.
-(def- acr-in-step ((name str) (p Peer)) -> bool (!io !fs-ro !actors)
+(def- acr-in-step ((name str) (p Peer)) -> bool (!io !fs-ro !actors !try)
   (in-step name p " /plain HTTP/9.9\r\nHost: localhost\r\n\r\n")
   (in-step name p " /plain HTTP/1.1\r\n\r\n")
   (in-step name p (ask "/plain" "x a: b\r\n"))
@@ -59,7 +59,7 @@
 (def- hello ((_q http/HttpReq)) -> http/HttpResp (http/acr-http-text 200 "hello"))
 
 ;; acr_http over TCP, also in pieces, and over TLS.
-(def- test-acr-http () -> bool (!io !fs-ro !actors)
+(def- test-acr-http () -> bool (!io !fs-ro !actors !try)
   (let* ((opts (map ':read-timeout-ms 2000 ':max-header-bytes 1000 ':max-body-bytes 1000)) (ck (tls/acr-tls-self-signed-cert))
          (s (need "acr_http" (http/acr-http-start 0 (lambda ((q http/HttpReq)) -> http/HttpResp (hello q)) opts)))
          (x (need "acr_https" (http/acr-https-serve-opts 0 (lambda ((q http/HttpReq)) -> http/HttpResp (hello q))
@@ -104,7 +104,7 @@
   (and (no-body "acr_ws" (refused-ws "HEAD") 400) (chk "acr_ws refuses POST" (full (refused-ws "POST") 400))))
 
 ;; Entry point.
-(def main () -> i64 (!io !fs-ro !actors)
+(def main () -> i64 (!io !fs-ro !actors !try)
   (test-acr-http)
   (test-others)
   (print "PASS head_error_acr_test")

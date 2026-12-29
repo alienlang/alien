@@ -1,6 +1,6 @@
 ;;; Requests that a server refuses, sent with GET and with HEAD, for head_error_test.aln and head_error_acr_test.aln.
 (module head_error_helpers
-  (export Peer make-peer peer-port peer-pin chk need rep ask h1 ask-peer ask-pieces tls-half
+  (export Peer make-peer peer-port peer-pin chk need rep ask h1 ask-peer ask-both ask-pieces tls-half
     fields-len full same-fields each-refused in-step no-body endless late-end)
   (import acr_net :as net)
   (import acr_tls :as tls)
@@ -65,7 +65,39 @@
 
   ;; The whole reply of p to the request w.
   (def ask-peer ((p Peer) (w str)) -> str (!io !fs-ro !actors)
-    (ask-pieces p (if (peer-cut p) (list (sub w 0 2) (sub w 2 (len w))) (list w))))
+    (ask-pieces p (pieces-of p w)))
+
+  ;; The reply to request number i, or with ok nil why there is none.
+  (data Reply (Reply (i i64) (ok bool) (text str)))
+
+  ;; Send each request of ws, given in pieces, on a connection of its own, without waiting for the one before.
+  (def- send-all ((p Peer) (ws (list (list str))) (i i64) (me (pid Reply))) -> i64 (!io !fs-ro !actors !try)
+    (if (null ws) i
+      (let ((w (car ws)))
+        (spawn (lambda ()
+                 (let ((r (xa-try (lambda () -> str (ask-pieces p w)))))
+                   (send me (if (eq (at r 0) 'ok) (Reply i t (at r 1)) (Reply i nil (format-sexp (at r 1)))))))
+          nil)
+        (send-all p (cdr ws) (fx+ i 1) me))))
+
+  ;; Add the next n replies to v under their numbers.
+  (def- replies ((n i64) (v (map i64 str))) -> (map i64 str) !actors
+    (if (fx<= n 0) v
+      (recv-match
+        ((Reply i ok w) (if ok (replies (fx- n 1) (put v i w)) (error w)))
+        ((:after 30000) (error "head_error FAIL: no reply within 30 s")))))
+
+  ;; The whole replies of p to the requests ws, by their number. All are sent at once: a server may wait 250 ms before it
+  ;; closes a connection, and the waits overlap then.
+  (def- ask-all ((p Peer) (ws (list (list str)))) -> (map i64 str) (!io !fs-ro !actors !try)
+    (let* (((me (pid Reply)) (self)) (n (send-all p ws 0 me))) (replies n (map))))
+
+  ;; The pieces in which p gets the request w.
+  (def- pieces-of ((p Peer) (w str)) -> (list str) (if (peer-cut p) (list (sub w 0 2) (sub w 2 (len w))) (list w)))
+
+  ;; The whole replies of p to the requests g and h, sent at once.
+  (def ask-both ((p Peer) (g str) (h str)) -> (pair str str) (!io !fs-ro !actors !try)
+    (let ((v (ask-all p (list (pieces-of p g) (pieces-of p h))))) (cons (get-or v 0 "") (get-or v 1 ""))))
 
   ;; The socket of c.
   (def- fd-of ((c tls/TLSConnection)) -> i64 (match c ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
@@ -101,19 +133,28 @@
   ;; True when g is an answer to GET with status st and a body, and h its answer to HEAD: the fields of g and no more.
   (def same-fields ((g str) (h str) (st i64)) -> bool (and (full g st) (equal h (sub g 0 (fields-len g)))))
 
-  ;; Ask p for each case with GET and with HEAD.
-  (def each-refused ((name str) (p Peer) (cs (list (pair i64 str)))) -> bool (!io !fs-ro !actors)
+  ;; Each case of cs with GET and then with HEAD, as p gets it.
+  (def- both-of ((p Peer) (cs (list (pair i64 str)))) -> (list (list str))
+    (if (null cs) nil
+      (let ((w (cdr (car cs)))) (cons (pieces-of p (cat "GET" w)) (cons (pieces-of p (cat "HEAD" w)) (both-of p (cdr cs)))))))
+
+  ;; Check the replies v to both-of cs, from index i on.
+  (def- check-refused ((name str) (cs (list (pair i64 str))) (v (map i64 str)) (i i64)) -> bool
     (or (null cs)
-        (let* ((c (car cs)) (g (ask-peer p (cat "GET" (cdr c)))) (h (ask-peer p (cat "HEAD" (cdr c)))))
+        (let* ((c (car cs)) (g (get-or v i "")) (h (get-or v (fx+ i 1) "")))
           (chk (cat name " " (str (car c)) (sub (cdr c) 0 (if (fx< (len (cdr c)) 60) (len (cdr c)) 60)) " GET:" g " HEAD:" h)
             (same-fields g h (car c)))
-          (each-refused name p (cdr cs)))))
+          (check-refused name (cdr cs) v (fx+ i 2)))))
+
+  ;; Ask p for each case with GET and with HEAD.
+  (def each-refused ((name str) (p Peer) (cs (list (pair i64 str)))) -> bool (!io !fs-ro !actors !try)
+    (check-refused name cs (ask-all p (both-of p cs)) 0))
 
   ;; A refused request bad, without its method, behind a good one for /plain on one connection, once as a HEAD behind a GET
   ;; and once as a GET behind a HEAD: the first answer is whole, and the second is the one that bad gets alone.
-  (def in-step ((name str) (p Peer) (bad str)) -> bool (!io !fs-ro !actors)
-    (let* ((good (ask "/plain" "")) (h (ask-peer p (cat "HEAD" bad))) (g (ask-peer p (cat "GET" bad)))
-           (gh (ask-peer p (cat "GET" good "HEAD" bad))) (hg (ask-peer p (cat "HEAD" good "GET" bad)))
+  (def in-step ((name str) (p Peer) (bad str)) -> bool (!io !fs-ro !actors !try)
+    (let* ((good (ask "/plain" "")) (alone (ask-both p (cat "GET" bad) (cat "HEAD" bad))) (g (car alone)) (h (cdr alone))
+           (behind (ask-both p (cat "GET" good "HEAD" bad) (cat "HEAD" good "GET" bad))) (gh (car behind)) (hg (cdr behind))
            (n (fields-len gh)) (m (fields-len hg)))
       (chk (cat name " in step, GET then HEAD:" gh " HEAD then GET:" hg)
         (and (string-eq-at gh 0 "HTTP/1.1 200 ") (string-eq-at gh n "hello") (string-eq-at hg 0 "HTTP/1.1 200 ")
