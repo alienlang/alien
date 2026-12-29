@@ -115,7 +115,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
   ([`tests/u64/oracle_check_test.aln`](../tests/u64/oracle_check_test.aln) and
   [`tests/run_quick_tests.aln`](../tests/run_quick_tests.aln), `QUICK_TEST_JOBS=4` default) covering the Pure-Alien
-  `u64` ALU exact-integer oracle, core `alien-test` phases, core `lib/` suites, the full AlienDB runner, AlienDW,
+  `u64` ALU exact-integer oracle, core `alien-test` phases, core `lib/` suites, the C++20 renderer regression, the full AlienDB runner, AlienDW,
   AlienBrowser, AlienWeb, AlienMVC, AlienACR, AlienFS, and AlienNet inside `--network=none` containers (loopback
   `127.0.0.1` only, zero external network or DNS calls; typical warm-build target at `QUICK_TEST_JOBS=4` is ~2 to 3
   minutes wall time and ~1.5 GiB peak process RSS).

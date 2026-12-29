@@ -469,7 +469,8 @@
       (vec "lib-image-qa-test" "tests/test_image_qa.aln" nil)
       (vec "rt-fd-fchmod-test" "tests/test_fd_fchmod.aln" nil)
       (vec "rt-proc-pgrp-test" "tests/test_proc_pgrp.aln" nil)
-      (vec "lib-valgrind-support-test" "tests/tooling/valgrind_support_test.aln" nil)))
+      (vec "lib-valgrind-support-test" "tests/tooling/valgrind_support_test.aln" nil)
+      (vec "cpp20-render-regress" "tests/tooling/t2_cpp20_render_regress.aln" nil)))
 
   ;; Preserve the order of the library package, scripting, and library jobs in Wave 1.
   (def xrt-wave1-lib-jobs () -> (list XrtLibJobSpec)

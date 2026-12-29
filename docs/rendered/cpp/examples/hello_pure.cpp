@@ -17,6 +17,7 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+static_assert(sizeof(std::size_t) >= 8, "Alien C++20 render prelude requires a 64-bit target");
 struct AlSym {
   std::string name;
   bool operator==(const AlSym&) const = default;

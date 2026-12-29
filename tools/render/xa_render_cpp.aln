@@ -191,7 +191,7 @@
           "struct" "switch" "template" "this" "thread_local" "throw" "true" "try"
           "typedef" "typeid" "typename" "union" "unsigned" "using" "virtual"
           "void" "volatile" "wchar_t" "while" "xor" "xor_eq"
-          "main" "std" "AlVal" "AlSym" "AlPid" "AlPair" "AlMap" "AlBox"
+          "main" "std" "AlVal" "AlSym" "AlPid" "AlPair" "AlMap" "AlBox" "Strbuf"
           "errno" "NULL" "EOF" "stdin" "stdout" "stderr"
           "INT8_MIN" "INT8_MAX" "UINT8_MAX"
           "INT16_MIN" "INT16_MAX" "UINT16_MAX"
@@ -219,15 +219,18 @@
         "al_len" "al_sub" "al_int" "al_f64" "al_str" "al_cat"
         "al_get" "al_map_get_or" "al_map_fold" "al_put" "al_has" "al_del" "al_map_keys" "al_map_vals"
         "al_apply" "al_assert" "al_error" "al_big_int" "al_nan" "al_inf"
-        "al_catch_return" "al_return_val" "al_future" "al_force"
+        "al_catch_return" "al_return_val" "al_unwind_protect" "al_future" "al_force"
         "al_recv" "al_recv_timeout" "al_quasiquote" "al_unquote" "al_unquote_splice"
         "al_values" "al_reverse" "al_format_sexp" "al_string_join"
         "al_string_downcase" "al_string_find" "al_string_eq_at" "al_string_ref" "al_print"
         "al_get_if" "al_is" "al_narrow"
         "al_sha256" "al_hmac_sha256"
         "al_bytes_concat" "al_bytes_byte" "al_bytes_find_byte" "al_bytes_skip_ws"
-        "al_bytes_scan_atom" "al_bytes_u32_at" "al_bytes_u32" "al_bytes_u64" "al_bytes_u16" "al_bytes_i64"
+        "al_bytes_scan_atom" "al_bytes_u32_at" "al_bytes_u32" "al_bytes_u64" "al_bytes_u16" "al_bytes_i64" "al_bytes_u16_at"
         "al_bytes_write_file" "al_bytes_read_file"
+        "al_strbuf_new" "al_strbuf_len" "al_strbuf_clear" "al_strbuf_to_str" "al_strbuf_push_byte" "al_strbuf_push_str"
+        "al_strbuf_push_slice" "al_strbuf_push_backref" "al_strbuf_push_i64" "al_strbuf_push_u16" "al_strbuf_push_u32"
+        "al_strbuf_push_u56" "al_strbuf_push_u64" "al_strbuf_push_f64" "al_strbuf_push_f32"
         "al_try" "al_parse_lisp" "al_try_parse_lisp"
         "al_read_file" "al_write_file" "al_write_stdout" "al_write_stderr" "al_print_err"
         "al_sys_exec" "al_sys_time_ns" "al_sys_wall_seconds" "al_sys_stat" "al_sys_argv" "al_sys_env"
@@ -241,7 +244,7 @@
 (def xar-cpp-internal-names () -> xar-StrSet
   (xar-list-to-set
     (xar-append-fast
-      (list "AlVal" "AlSym" "AlPid" "AlPair" "AlMap" "AlBox" "std" "main"
+      (list "AlVal" "AlSym" "AlPid" "AlPair" "AlMap" "AlBox" "Strbuf" "std" "main"
             "int8_t" "int16_t" "int32_t" "int64_t"
             "uint8_t" "uint16_t" "uint32_t" "uint64_t"
             "size_t" "ptrdiff_t" "nullptr_t")
@@ -354,6 +357,13 @@
                    (base (if (null hit) (xar-pascal-loop raw 0 (len raw) t nil) hit)))
               (xar-cpp-fix-head base kw))))))))
 
+;; Check whether the program declares its own type under the lowercase name `low`, in the current module or at top level.
+(def- xar-cpp-user-type-p ((low str) env stbl) -> bool
+  (let ((cm (if (null env) nil (xar-env-curmod env))))
+    (and (not (null stbl))
+         (or (has stbl (cat "__pascal_" low))
+             (and (not (null cm)) (has stbl (cat "__pascal_" cm "/" low)))))))
+
 ;; Resolve a symbol reference in C++20 by checking local bindings, inline namespaces (`mod::fn`), and injective mangling.
 (def xar-cpp-env-lookup (raw env stbl)
   (let ((hit (get (xar-env-rmap env) raw)))
@@ -447,7 +457,7 @@
              (mod-ts (if (or (null stbl) (null cm)) nil (get stbl (cat "__cpp_decl_types_" cm))))
              (t0 (if (null top-ts) (map) top-ts))
              (t1 (if (null mod-ts) t0 (xar-merge-map t0 mod-ts)))
-             (t2 (xar-cpp-add-str-set (list "AlVal" "AlSym" "AlPid" "AlPair" "AlMap" "AlBox" "Std") t1))
+             (t2 (xar-cpp-add-str-set (list "AlVal" "AlSym" "AlPid" "AlPair" "AlMap" "AlBox" "Strbuf" "Std") t1))
              (taken (xar-cpp-add-str-set extra-names t2)))
         (xar-cpp-disambig-tparams-loop vtps kw taken nil (map))))))
 
@@ -538,6 +548,7 @@
              ((equal nm "pair") "AlPair")
              ((equal nm "tuple") "std::vector<AlVal>")
              ((equal nm "future") "AlVal")
+             ((and (equal nm "strbuf") (not (xar-cpp-user-type-p nm env stbl))) "Strbuf")
              (t
               (let ((res (xar-cpp-lookup-pascal raw-sym env stbl kw)))
                 (if (and (not (null box-set)) (has box-set nm))
@@ -1164,7 +1175,7 @@
        (cond
          ((and (not local)
                (or (equal hn "string-eq-at") (equal hn "mapp") (equal hn "listp")
-                   (equal hn "futurep") (equal hn "pidp") (equal hn "fnp")
+                   (equal hn "futurep") (equal hn "pidp") (equal hn "fnp") (equal hn "strbufp")
                    (equal hn "!=") (equal hn "fx!=") (equal hn "f64!=") (equal hn "/=")))
           t)
          ((and (not (null stbl)) (not (null (get stbl "__cpp_fn_bool"))))
@@ -1211,7 +1222,7 @@
           (xar-cpp-expr-is-list-p (car args) env stbl))
          ((and (not local) (equal hn "cons") (fx= n 2))
           (xar-cpp-expr-is-list-p (cadr args) env stbl))
-         ((and (not local) (equal hn "append") (fx>= n 2))
+         ((and (not local) (or (equal hn "append") (equal hn "unwind-protect")) (fx>= n 2))
           (xar-cpp-expr-is-list-p (car args) env stbl))
          ((and (not local) (equal hn "if") (fx>= n 2))
           (let ((th (cadr args))
@@ -1544,6 +1555,7 @@
             (lt (get stbl (cat "__cpp_ltype_" s))))
        (and (stringp lt)
             (or (string-eq-at lt 0 "AlBox<") (string-eq-at lt 0 "std::shared_ptr<")))))
+    ((and (pairp arg) (eq (car arg) 'unwind-protect) (pairp (cdr arg))) (xar-cpp-expr-is-boxed-p (cadr arg) env stbl))
     ((and (pairp arg) (symbolp (car arg)) (fx= (xar-proper-list-len (cdr arg)) 1))
      (let ((bx (get stbl "__cpp_acc_boxed"))
            (hn (str (car arg))))
@@ -1696,7 +1708,7 @@
             (or (equal hn "len") (equal hn "string-length") (equal hn "vec-len")
                 (equal hn "i64-vec-len") (equal hn "i32-vec-len") (equal hn "u8-vec-len")
                 (equal hn "string-find") (equal hn "bytes-find-byte") (equal hn "bytes-skip-ws")
-                (equal hn "bytes-u32-at") (equal hn "int") (equal hn "f64->int")))))
+                (equal hn "bytes-u16-at") (equal hn "bytes-u32-at") (equal hn "strbuf-len") (equal hn "int") (equal hn "f64->int")))))
     (t nil)))
 
 ;; Infer a statically known non-`AlVal` C++20 type for `e` when guaranteed identical across branches (preventing `AlVal` ternary ambiguity).
@@ -1742,6 +1754,9 @@
          (is-pair (and (stringp rty-res) (string-eq-at rty-res 0 "std::pair<")))
          (tup-ets (xar-cpp-tuple-elem-tys rty-res)))
     (cond
+      ((and (stringp rty-res) (fx> (len rty-res) 0) (not (equal rty-res "auto")) (not (equal rty-res "void"))
+            (pairp expr) (symbolp (car expr)) (equal (str (car expr)) "unwind-protect") (pairp (cdr expr)))
+       (xar-cpp-render-unwind (cdr expr) rty env stbl))
       ((and (null expr) is-opt) "std::nullopt")
       ((and (null expr) (equal rty-res "bool")) "false")
       ((and (null expr) (or is-vec is-map)) "{}")
@@ -1822,6 +1837,33 @@
             (cat "al_narrow<" rty ">(" v ")"))
            (t v))))
       (t (xar-cpp-render-expr expr env stbl)))))
+
+;; Render `(unwind-protect protected cleanup...)` as an `al_unwind_protect` call. With a static `rty` the protected
+;; lambda returns exactly that type; with nil it returns the type a plain binding of the protected form would have.
+(def- xar-cpp-render-unwind (args (rty (? str)) env stbl) -> str
+  (if (or (not (pairp args)) (not (pairp (cdr args))))
+    (error "unwind-protect requires protected form and at least 1 cleanup expression")
+    (let* ((cap (xar-cpp-cap-ref stbl))
+           (dyn (or (null rty) (equal rty "AlVal")))
+           (stbl-in (put (xar-cpp-stbl-in-fn stbl) "__cpp_cur_ret_ty" (if dyn nil rty)))
+           (body (if (null rty)
+                   (xar-cpp-render-unwind-body (car args) cap env stbl-in)
+                   (cat cap "() -> " rty " {\n"
+                     (xar-cpp-render-stmts (list (car args)) (if dyn "ret" "ret-typed") 1 env stbl-in
+                       (not (null (xar-cpp-tuple-elem-tys rty))) nil)
+                     "}"))))
+      (cat "al_unwind_protect(" body ", " cap "() {\n"
+        (xar-cpp-render-stmts (cdr args) "void" 1 env stbl-in nil nil) "})"))))
+
+;; Render an untyped protected form as a lambda that deduces its return type. `nil` and forms that already render as an
+;; immediately invoked `AlVal` lambda stay `AlVal`; the latter only drop their trailing call.
+(def- xar-cpp-render-unwind-body (form (cap str) env stbl) -> str
+  (let* ((s (xar-cpp-render-expr form env stbl))
+         (n (len s)))
+    (cond
+      ((null form) (cat cap "() -> AlVal {\n  return nullptr;\n}"))
+      ((and (string-eq-at s 0 (cat cap "() -> AlVal {\n")) (string-eq-at s (fx- n 3) "}()")) (sub s 0 (fx- n 2)))
+      (t (cat cap "() {\n  return " (xar-indent-cont s "  ") ";\n}")))))
 
 ;; Render a C++20 expression in tail return position, propagating the enclosing function's concrete return type.
 (def xar-cpp-render-ret-expr (expr env stbl)
@@ -1995,6 +2037,7 @@
     ("al_bytes_find_byte" 3 "bytes-find-byte")
     ("al_bytes_skip_ws" 2 "bytes-skip-ws")
     ("al_bytes_scan_atom" 2 "bytes-scan-atom")
+    ("al_bytes_u16_at" 2 "bytes-u16-at")
     ("al_bytes_u32_at" 2 "bytes-u32-at")
     ("al_bytes_u32" 1 "bytes-u32")
     ("al_bytes_u64" 1 "bytes-u64")
@@ -2042,6 +2085,27 @@
     ("al_ceil" 1 "ceil")
     ("al_round" 1 "round")
     ("al_print" 1 "print")
+    (t (xar-cpp-render-strbuf-call expr hn args n env stbl))))
+
+;; Map the string builder operations onto the prelude's `Strbuf` helpers, passing every other call on.
+(def- xar-cpp-render-strbuf-call (expr (hn str) args (n i64) env stbl) -> str
+  (xar-cge-m-cond hn n (xar-cpp-m-call args env stbl)
+    ("al_strbuf_new" 1 "strbuf-new")
+    ("al_is<Strbuf>" 1 "strbufp")
+    ("al_strbuf_len" 1 "strbuf-len")
+    ("al_strbuf_clear" 1 "strbuf-clear!")
+    ("al_strbuf_to_str" 1 "strbuf-to-str")
+    ("al_strbuf_push_byte" 2 "strbuf-push-byte!")
+    ("al_strbuf_push_str" 2 "strbuf-push-str!")
+    ("al_strbuf_push_slice" 4 "strbuf-push-slice!")
+    ("al_strbuf_push_backref" 3 "strbuf-push-backref!")
+    ("al_strbuf_push_i64" 2 "strbuf-push-i64!")
+    ("al_strbuf_push_u16" 2 "strbuf-push-u16!")
+    ("al_strbuf_push_u32" 2 "strbuf-push-u32!")
+    ("al_strbuf_push_u56" 2 "strbuf-push-u56!")
+    ("al_strbuf_push_u64" 2 "strbuf-push-u64!")
+    ("al_strbuf_push_f64" 2 "strbuf-push-f64!")
+    ("al_strbuf_push_f32" 2 "strbuf-push-f32!")
     (t (xar-cpp-render-compound-call expr hn args n env stbl))))
 
 ;; Render constructors and compound expressions, falling back to scoped user calls.
@@ -2103,6 +2167,7 @@
             (stbl-in (put (xar-cpp-stbl-in-fn stbl) "__cpp_cur_ret_ty" nil))
             (bstr (xar-cpp-render-stmts (if (null args) (list nil) args) "ret" 1 env stbl-in nil nil)))
        (cat "al_catch_return(" cap "() -> AlVal {\n" bstr "})")))
+    ((equal hn "unwind-protect") (xar-cpp-render-unwind args nil env stbl))
     ((equal hn "return-val")
      (cat "al_return_val(" (if (null args) "nullptr" (xar-cpp-render-expr (car args) env stbl)) ")"))
     ((equal hn "error")

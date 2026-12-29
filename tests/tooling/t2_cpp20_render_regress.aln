@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Regression suite for the C++20 renderer (`--lang cpp`), covering C-C1..C-C7,
-;;; C-H1..C-H9, C-M1..C-M4, O(N) deep-accessor rendering, and strict `-Wall -Wextra -Werror`
+;;; C-H1..C-H9, C-M1..C-M4, O(N) deep-accessor rendering, string builder declarations, and strict `-Wall -Wextra -Werror`
 ;;; compilation across both `g++` and `clang++`.
 
 (import sh :as sh)
@@ -10,14 +10,9 @@
 (def- cr-report ((ok bool) (name str)) -> bool !io
   (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
 
-;; Resolve an optional host C++20 compiler binary (`g++` or `clang++`) via standard bin paths.
-(def- cr-find-cxx ((name str)) -> str !fs-ro
-  (let ((p1 (cat "/usr/bin/" name))
-        (p2 (cat "/usr/local/bin/" name)))
-    (cond
-      ((sh/exec-p p1) p1)
-      ((sh/exec-p p2) p2)
-      (t ""))))
+;; Resolve an optional host C++20 compiler (`g++` or `clang++`) from the system directories or `PATH`, or "".
+(def- cr-find-cxx ((name str)) -> str (!fs-ro !exec)
+  (or (sh/which name) ""))
 
 ;; Build a `depth`-deep nested `(pt-x ...)` expression string for C-C7 linear-time verification.
 (def- cr-nest-acc ((depth i64) (inner str)) -> str
@@ -208,6 +203,164 @@
           (let ((xr (sh/exec-cmd (list exe-path) "")))
             (and (fx= (at xr 0) 0) (equal (at xr 1) "OK\n"))))))))
 
+;; Alien source for `unwind-protect` forms without a declared type: a binding keeps the protected form's type (f64, list,
+;; optional, string), a compound form keeps its f64 fraction, and `escape` leaves a cleanup through `return-val`.
+(def- cr-unwind-src () -> str
+  (cat
+    "(def bind-f64 () -> f64 (let ((n (unwind-protect 1.25 nil))) (f64* n 2.0)))\n"
+    "(def bind-block ((c bool)) -> f64\n"
+    "  (let ((n (unwind-protect (let ((x 1.25)) (if c x (progn (dyn-id c) 2.25))) nil))) (f64* n 2.0)))\n"
+    "(def bind-list () -> i64 (let ((v (unwind-protect (list 7 8) nil))) (fx+ (car v) (len v))))\n"
+    "(def pos-or-nil ((n i64)) -> (? i64) (if (fx> n 0) n nil))\n"
+    "(def bind-opt ((n i64)) -> i64 (let ((x (unwind-protect (pos-or-nil n) nil))) (if (null x) -1 x)))\n"
+    "(def bind-empty () -> i64 (let ((v (unwind-protect (cdr (list 7)) nil))) (if (null v) 1 0)))\n"
+    "(struct Link (id i64) (next Link))\n"
+    "(def bind-boxed ((l Link)) -> i64 (let ((m (unwind-protect (link-next l) nil))) (link-id m)))\n"
+    "(def bind-str () -> i64 (let ((s (unwind-protect \"abc\" nil))) (len s)))\n"
+    "(def quarters ((x f64)) -> str (str (int (f64* x 4.0))))\n"
+    "(def binds () -> str\n"
+    "  (string-join (list (quarters (bind-f64)) (quarters (bind-block t)) (quarters (bind-block nil)) (str (bind-list))\n"
+    "                     (str (bind-opt 4)) (str (bind-opt 0)) (str (bind-str)) (str (bind-empty))) \",\"))\n"
+    "(def escape () (return-val 7))\n"
+    "(def escape-cleanup () (catch-return (unwind-protect 1 (escape))))\n"))
+
+;; Alien program covering every string builder operation, `bytes-u16-at` and `unwind-protect` for the C++20 view. It
+;; also declares a type whose C++ name would be `Strbuf`.
+(def- cr-strbuf-src () -> str
+  (cat
+    "(def push-tag! ((sb !strbuf) (v i64)) -> !strbuf\n"
+    "  (if (fx< v 16) (strbuf-push-byte! sb (fx+ v 65)) (strbuf-push-str! (strbuf-push-byte! sb 126) \"big\")))\n"
+    "(def tags! ((sb !strbuf) (xs (list i64))) -> str\n"
+    "  (if (null xs) (strbuf-to-str sb) (tags! (push-tag! sb (car xs)) (cdr xs))))\n"
+    "(def borrowed-len ((sb &strbuf)) -> i64 (strbuf-len sb))\n"
+    "(def dyn-id (x) x)\n"
+    (cr-unwind-src)
+    "(struct strbuf- (n i64))\n"
+    "(def own-type ((s strbuf-)) -> i64 (strbuf--n s))\n"
+    "(def f32-int ((v i64)) -> str (strbuf-to-str (strbuf-push-f32! (strbuf-push-f32! (strbuf-new 8) v) (dyn-id v))))\n"
+    "(def dyn-len ((sb strbuf)) -> i64 (strbuf-len sb))\n"
+    "(def shared () -> str\n"
+    "  (let* ((a (strbuf-push-str! (strbuf-new 0) \"ab\"))\n"
+    "         (b (strbuf-push-byte! a 99))\n"
+    "         (c (strbuf-clear! a)))\n"
+    "    (cat (strbuf-to-str a) \"|\" (strbuf-to-str b) \"|\" (str (strbuf-len c)) \"|\" (str (dyn-len (dyn-id b))))))\n"
+    "(def appends () -> str\n"
+    "  (let* ((a (strbuf-push-i64! (strbuf-new 64) -42))\n"
+    "         (b (strbuf-push-slice! a \"hello\" 1 3))\n"
+    "         (c (strbuf-push-backref! b 2 5)))\n"
+    "    (strbuf-to-str c)))\n"
+    "(def words () -> str\n"
+    "  (let* ((a (strbuf-push-u16! (strbuf-new 64) 14906))\n"
+    "         (b (strbuf-push-u32! a -2))\n"
+    "         (c (strbuf-push-u56! b 72623859790382856))\n"
+    "         (d (strbuf-push-u64! c -3))\n"
+    "         (e (strbuf-push-f64! d 1.5)))\n"
+    "    (strbuf-to-str (strbuf-push-f32! (strbuf-push-byte! e 321) -0.25))))\n"
+    "(def kinds () -> bool (and (strbufp (dyn-id (strbuf-new 1))) (not (strbufp (dyn-id \"s\")))))\n"
+    "(def guard-list ((n i64)) -> (list str)\n"
+    "  (unwind-protect (if (fx< n 0) nil (list \"x\" \"yz\")) (dyn-id n)))\n"
+    "(def guard-f64 ((x f64)) -> f64 (unwind-protect (f64* x 2.0) (dyn-id x)))\n"
+    "(def guard-two ((n i64)) -> (values i64 str) (unwind-protect (values n \"two\") (dyn-id n)))\n"
+    "(def guard-order () -> i64\n"
+    "  (let* (((v i64) (unwind-protect 40 (dyn-id 1)))) (fx+ v 2)))\n"
+    "(def guard-call ((f (fn () i64)) (g (fn () any))) -> i64 (unwind-protect (funcall f) (funcall g)))\n"
+    "(def report () -> str\n"
+    "  (bind (n s) (guard-two 7)\n"
+    "    (string-join\n"
+    "      (list (tags! (strbuf-new 4) (list 0 1 99 2)) (shared) (appends) (words) (if (kinds) \"kinds\" \"bad\")\n"
+    "            (str (borrowed-len (strbuf-push-str! (strbuf-new 0) \"four\"))) (str (bytes-u16-at \"a:;b\" 1))\n"
+    "            (string-join (guard-list 1) \",\") (str (len (guard-list -1))) (str (int (guard-f64 10.5)))\n"
+    "            (str n) s (str (guard-order)) (str (guard-call (lambda () -> i64 9) (lambda () nil)))\n"
+    "            (binds) (str (own-type (make-strbuf- 6))) (f32-int 18014399583223809))\n"
+    "      \" \")))\n"))
+
+;; C++ driver for `cr-strbuf-src`: print `report()` byte for byte, then require the bounds checks to throw, a trapping
+;; body to run its cleanup exactly once before the trap leaves `al_unwind_protect`, and `return-val` in a cleanup to
+;; raise. An oversized backref must throw before it writes into the shared buffer. A push onto the newest builder
+;; appends in place, and a second push onto the older builder copies.
+(def- cr-strbuf-driver () -> str
+  (cat
+    "\n#include <cstdio>\n"
+    "template <typename F> static bool throws(F&& fn) { try { fn(); } catch (const std::exception&) { return true; } return false; }\n"
+    "int main() {\n"
+    "  const std::string out = report() + \"\\n\";\n"
+    "  std::fwrite(out.data(), 1, out.size(), stdout);\n"
+    "  int runs = 0;\n"
+    "  bool ok = throws([&]() { (void)guard_call([]() -> int64_t { throw std::runtime_error(\"trap\"); }, [&]() -> AlVal { ++runs; return nullptr; }); });\n"
+    "  ok = ok && runs == 1 && guard_call([]() -> int64_t { return 5; }, [&]() -> AlVal { ++runs; return nullptr; }) == 5 && runs == 2;\n"
+    "  const Strbuf ab = al_strbuf_push_str(al_strbuf_new(0), \"ab\");\n"
+    "  ok = ok && throws([]() { (void)al_strbuf_new(-1); }) && throws([]() { (void)al_strbuf_new(268435457); });\n"
+    "  ok = ok && throws([&]() { (void)al_strbuf_push_slice(ab, \"hello\", 3, 1); }) && throws([&]() { (void)al_strbuf_push_slice(ab, \"hello\", 1, 9); });\n"
+    "  ok = ok && throws([&]() { (void)al_strbuf_push_backref(ab, 3, 1); }) && throws([&]() { (void)al_strbuf_push_backref(ab, 1, -1); });\n"
+    "  ok = ok && throws([]() { (void)al_bytes_u16_at(\"abc\", 2); }) && throws([]() { (void)al_bytes_u16_at(\"abc\", -1); });\n"
+    "  ok = ok && throws([]() { (void)escape_cleanup(); }) && throws([]() { (void)dyn_len(AlVal(\"ab\")); });\n"
+    "  ok = ok && throws([&]() { (void)al_strbuf_push_backref(ab, 1, 268435455); }) && ab.buf->size() == 2;\n"
+    "  ok = ok && bind_boxed(make_link(1, make_link(2, nullptr))) == 2;\n"
+    "  Strbuf full = ab;\n"
+    "  full.grow(268435454);\n"
+    "  ok = ok && full.len == 268435456 && throws([&]() { full.grow(1); });\n"
+    "  const Strbuf abx = al_strbuf_push_byte(ab, 120), aby = al_strbuf_push_byte(ab, 121);\n"
+    "  ok = ok && abx.buf == ab.buf && aby.buf != ab.buf && ab.str() == \"ab\" && abx.str() == \"abx\" && aby.str() == \"aby\";\n"
+    "  return ok ? 0 : 1;\n"
+    "}\n"))
+
+;; Without a C++ compiler, check that a builder program declares `Strbuf` before its first use and leaves no raw
+;; `strbuf_*` or `unwind_protect` call behind, that a builder nobody names a type for still declares it, and that a
+;; program without builders does not carry it, even when a comment and a string literal name it. A user type that would
+;; be spelled `Strbuf` is renamed, `<type_traits>` is included, and `unwind-protect` without a cleanup is refused.
+(def- cr-check-strbuf-decl ((render str) (dir str)) -> bool (!fs !exec)
+  (let* ((sb-aln (sh/path-join dir "strbuf_decl.aln"))
+         (un-aln (sh/path-join dir "strbuf_untyped.aln"))
+         (no-aln (sh/path-join dir "strbuf_none.aln"))
+         (_w1 (write-file sb-aln (cr-strbuf-src)))
+         (_w2 (write-file un-aln "(def lit () -> str (strbuf-to-str (strbuf-push-str! (strbuf-new 0) \"x\")))\n"))
+         (_w3 (write-file no-aln ";; Strbuf al_strbuf_len(\n(def names () -> str \"Strbuf \\\" al_strbuf_len( //\")\n"))
+         (bad-aln (sh/path-join dir "unwind_bare.aln"))
+         (_w4 (write-file bad-aln "(def f () -> i64 (unwind-protect 5))\n"))
+         (rb (sh/exec-cmd (list render "--lang" "cpp" bad-aln) ""))
+         (tt-aln (sh/path-join dir "unwind_only.aln"))
+         (_w5 (write-file tt-aln "(def one () -> i64 1)\n(def f () -> i64 (unwind-protect 5 (one)))\n"))
+         (rt (sh/exec-cmd (list render "--lang" "cpp" tt-aln) ""))
+         (us-aln (sh/path-join dir "strbuf_user.aln"))
+         (_w6 (write-file us-aln "(struct Strbuf (n i64))\n(def get-n ((s Strbuf)) -> i64 (strbuf-n s))\n"))
+         (rus (sh/exec-cmd (list render "--lang" "cpp" us-aln) ""))
+         (rs (sh/exec-cmd (list render "--lang" "cpp" sb-aln) ""))
+         (ru (sh/exec-cmd (list render "--lang" "cpp" un-aln) ""))
+         (rn (sh/exec-cmd (list render "--lang" "cpp" no-aln) "")))
+    (and (fx= (at rs 0) 0) (fx= (at ru 0) 0) (fx= (at rn 0) 0)
+         (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "at least 1 cleanup expression")
+         (fx= (at rt 0) 0) (s/contains (at rt 1) "#include <type_traits>")
+         (fx= (at rus 0) 0) (s/contains (at rus 1) "struct Strbuf_ {") (s/contains (at rus 1) "get_n(Strbuf_ s)")
+         (not (s/contains (at rus 1) "Strbuf "))
+         (s/contains (at ru 1) "struct Strbuf {")
+         (let* ((out (at rs 1))
+                (decl (string-find out "struct Strbuf {" 0)))
+           (and (fx>= decl 0) (fx= (string-find out "Strbuf" 0) (fx+ decl 7))
+                (fx< (string-find out "struct Strbuf {" (fx+ decl 1)) 0) (s/contains out "struct Strbuf_ {")
+                (not (s/contains out " strbuf_")) (not (s/contains out "(strbuf_")) (not (s/contains out " unwind_protect("))))
+         (not (s/contains (at rn 1) "struct ")) (not (s/contains (at rn 1) "inline ")))))
+
+;; Compile and run the rendered builder program under `cxx`, requiring the same bytes that native Alien prints for it.
+(def- cr-check-strbuf-suite ((render str) (cxx str) (dir str) (tag str)) -> bool (!io !fs !exec)
+  (let* ((aln-path (sh/path-join dir (cat tag ".aln")))
+         (nat-path (sh/path-join dir (cat tag "_native.aln")))
+         (cpp-path (sh/path-join dir (cat tag ".cpp")))
+         (exe-path (sh/path-join dir (cat tag ".bin")))
+         (_w1 (write-file aln-path (cr-strbuf-src)))
+         (_w2 (write-file nat-path (cat (cr-strbuf-src) "(def xa-cli-main () -> i64 !io (progn (print (report)) 0))\n")))
+         (nr (sh/exec-cmd (list (sh/abs-path "build/alien-run") nat-path) ""))
+         (rr (sh/exec-cmd (list render "--lang" "cpp" aln-path) "")))
+    (if (not (and (fx= (at nr 0) 0) (fx= (at rr 0) 0) (s/starts-with (at nr 1) "AB~bigC ab|abc|0|3 -42elelele ")))
+      (progn (print-err (cat "strbuf native run or render failed:\n" (at nr 1) (at nr 2) (at rr 2))) nil)
+      (let* ((_w3 (write-file cpp-path (cat (at rr 1) (cr-strbuf-driver))))
+             (cr (sh/exec-cmd (list cxx "-std=c++20" "-Wall" "-Wextra" "-Werror" cpp-path "-o" exe-path) "")))
+        (if (not (fx= (at cr 0) 0))
+          (progn (print-err (cat cxx " strbuf compile failed:\n" (at cr 2))) nil)
+          (let ((xr (sh/exec-cmd (list exe-path) "")))
+            (if (and (fx= (at xr 0) 0) (equal (at xr 1) (at nr 1)))
+              t
+              (progn (print-err (cat "strbuf output differs from native Alien:\n" (at nr 1) (at xr 1))) nil))))))))
+
 ;; Run all C++20 renderer regression gates using `build/alien-render` plus optional `g++`/`clang++`.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((render (sh/abs-path "build/alien-render"))
@@ -229,6 +382,13 @@
                  (ok-c-exec (if (equal clangpp "")
                               (progn (print "[SKIP] clang++ exec suite: clang++ not found") t)
                               (cr-report (cr-check-exec-suite render clangpp dir "c_exec") "clang++ -std=c++20 -Wall -Wextra -Werror compile+run suite")))
+                 (ok-sb (cr-report (cr-check-strbuf-decl render dir) "Strbuf is declared before use and only when used"))
+                 (ok-g-sb (if (equal gpp "")
+                            (progn (print "[SKIP] g++ strbuf suite: g++ not found") t)
+                            (cr-report (cr-check-strbuf-suite render gpp dir "g_strbuf") "g++ strbuf + unwind-protect suite matches native Alien")))
+                 (ok-c-sb (if (equal clangpp "")
+                            (progn (print "[SKIP] clang++ strbuf suite: clang++ not found") t)
+                            (cr-report (cr-check-strbuf-suite render clangpp dir "c_strbuf") "clang++ strbuf + unwind-protect suite matches native Alien")))
                  (ok-g-repo (if (equal gpp "")
                               (progn (print "[SKIP] g++ repo sweep: g++ not found") t)
                               (cr-report (cr-check-repo-files-loop render gpp dir repo-files 0) "g++ -std=c++20 -Wall -Wextra -Werror repo files (8/8)")))
@@ -236,4 +396,4 @@
                               (progn (print "[SKIP] clang++ repo sweep: clang++ not found") t)
                               (cr-report (cr-check-repo-files-loop render clangpp dir repo-files 100) "clang++ -std=c++20 -Wall -Wextra -Werror repo files (8/8)")))
                  (_clean (sh/rm-rf dir)))
-            (if (and ok-dos ok-md ok-g-exec ok-c-exec ok-g-repo ok-c-repo) 0 1)))))))
+            (if (cr-report (and ok-dos ok-md ok-g-exec ok-c-exec ok-sb ok-g-sb ok-c-sb ok-g-repo ok-c-repo) "t2_cpp20_render_regress") 0 1)))))))

@@ -17,6 +17,25 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+static_assert(sizeof(std::size_t) >= 8, "Alien C++20 render prelude requires a 64-bit target");
+struct Strbuf {
+  std::shared_ptr<std::string> buf{};
+  std::size_t len = 0;
+  std::string str() const { return buf ? buf->substr(0, len) : std::string{}; }
+  std::string& grow(std::size_t n) {  // checks the limit before the caller writes its n bytes
+    if (n > 268435456 - len) throw std::out_of_range("Strbuf");
+    if (!buf || buf->size() != len) buf = std::make_shared<std::string>(str());
+    len += n;
+    return *buf;
+  }
+  Strbuf& add(const std::string& s) { grow(s.size()) += s; return *this; }
+  Strbuf& add_le(uint64_t v, int n) {
+    std::string& b = grow(static_cast<std::size_t>(n));
+    for (; n > 0; --n, v >>= 8) b.push_back(static_cast<char>(v & 255));
+    return *this;
+  }
+};
+
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;
@@ -63,6 +82,7 @@ struct AlVal {
   operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }
   explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }
   operator std::string() const { return sv; }
+  operator Strbuf() const { if (const auto* p = std::any_cast<Strbuf>(&ov)) return *p; throw std::runtime_error("strbuf: expected builder"); }
   template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }
   template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }
   template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }
@@ -298,6 +318,12 @@ template <typename C> inline std::string al_string_join(const C& xs, const std::
   } else { (void)xs; (void)sep; return {}; }
 }
 inline std::string al_hmac_sha256(const std::string&, const std::string&) { return std::string(32, '\0'); }
+inline Strbuf al_strbuf_new(int64_t cap) {
+  if (cap < 0 || cap > 268435456) throw std::out_of_range("al_strbuf_new");
+  return {};
+}
+inline std::string al_strbuf_to_str(const Strbuf& sb) { return sb.str(); }
+inline Strbuf al_strbuf_push_byte(Strbuf sb, int64_t b) { return std::move(sb.add_le(static_cast<uint64_t>(b), 1)); }
 
 /// Fold the XOR of every byte pair into diff, so the loop never exits early on a mismatch; the trip count
 /// depends only on the public length.
@@ -343,7 +369,7 @@ inline std::string al_hmac_sha256(const std::string&, const std::string&) { retu
       b,
       al_fx_add(i, int64_t{1}),
       n,
-      strbuf_push_byte_bang(sb, (xb ^ (mask & (al_at(a, i) ^ xb))))
+      al_strbuf_push_byte(sb, (xb ^ (mask & (al_at(a, i) ^ xb))))
     );
   }
 }
@@ -354,16 +380,14 @@ inline std::string al_hmac_sha256(const std::string&, const std::string&) { retu
 [[nodiscard]] std::string select_fallback_key(int64_t use_primary, std::string primary, std::string fallback) {
   const auto n = al_len(fallback);
   if (al_len(primary) == n) {
-    return strbuf_to_str(
-      select_loop(
-        al_fx_sub(int64_t{0}, (use_primary & int64_t{1})),
-        primary,
-        fallback,
-        int64_t{0},
-        n,
-        strbuf_new(n)
-      )
-    );
+    return al_strbuf_to_str(select_loop(
+      al_fx_sub(int64_t{0}, (use_primary & int64_t{1})),
+      primary,
+      fallback,
+      int64_t{0},
+      n,
+      al_strbuf_new(n)
+    ));
   } else {
     throw std::runtime_error(al_str("select-fallback-key: key length mismatch"));
   }

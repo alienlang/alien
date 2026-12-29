@@ -815,6 +815,8 @@
            (xar-cpp-clauses-values-arity (cdr args) nil))
           ((and (xar-L-pick nil t) (equal hn "match") (pairp args))
            (xar-cpp-clauses-values-arity (cdr args) t))
+          ((and (xar-L-pick nil t) (equal hn "unwind-protect") (pairp args))
+           (xar-L-expr-values-arity (car args)))
           (t 0))))))
 
 (xar-cge-m-twin
@@ -1224,7 +1226,8 @@
                (equal hn "with-arena") (equal hn "if") (equal hn "cond")
                (equal hn "case") (equal hn "match") (equal hn "recv-match")
                (equal hn "error") (equal hn "catch-return") (equal hn "return-val")
-               (equal hn "setq") (equal hn "while") (equal hn "->>"))))))
+               (equal hn "setq") (equal hn "while") (equal hn "->>")
+               (and (xar-L-pick nil t) (equal hn "unwind-protect")))))))
 
 ;; Wrap a statement-oriented Alien form in an immediately invoked Go `func() any { ... }()` expression,
 ;; clearing any enclosing concrete return type so nested ADT literals are not mis-instantiated.

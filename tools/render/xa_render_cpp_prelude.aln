@@ -1,8 +1,37 @@
 ;;; xa_render_cpp_prelude.aln -- Selective C++20 runtime prelude, includes and program assembly
+;;;
+;;; The C++20 output is a readable view, not a second backend. These differences from native Alien remain for string
+;;; builders and `unwind-protect`:
+;;; - An untyped value passed where a builder operation needs an integer goes through `AlVal`'s `int64_t` conversion:
+;;;   17.5 is pushed as byte 17 and a non-number as 0, while native Alien raises "Expected integer".
+;;; - `strbuf-new` checks its capacity but reserves nothing. A push appends in place when its builder is the newest
+;;;   user of the shared buffer; pushing onto an older builder copies that builder's text first. A short `Strbuf` that is
+;;;   retained therefore holds the backing storage of a longer builder that was extended from it in place and dropped.
+;;; - Only programs that use `unwind-protect` convert an `AlVal` to a floating-point type directly. In other programs an
+;;;   untyped f64 returned as `f64` passes through `int64_t` and loses its fraction.
+;;; - The C++20 view requires a 64-bit target (sizeof(std::size_t) >= 8).
 
-;; Declare foundational C++20 value types selected by the dependency set.
+;; Declare foundational C++20 value types selected by the dependency set. `Strbuf` keeps Alien's value semantics: each
+;; builder sees only its own `len` bytes of a shared buffer, and `grow` copies unless the builder ends where it ends.
 (def- xar-cpp-prelude-base-types ((used map)) -> str
   (xar-cge-m-prelude used
+    ("Strbuf" "struct Strbuf {\n"
+              "  std::shared_ptr<std::string> buf{};\n"
+              "  std::size_t len = 0;\n"
+              "  std::string str() const { return buf ? buf->substr(0, len) : std::string{}; }\n"
+              "  std::string& grow(std::size_t n) {  // checks the limit before the caller writes its n bytes\n"
+              "    if (n > 268435456 - len) throw std::out_of_range(\"Strbuf\");\n"
+              "    if (!buf || buf->size() != len) buf = std::make_shared<std::string>(str());\n"
+              "    len += n;\n"
+              "    return *buf;\n"
+              "  }\n"
+              "  Strbuf& add(const std::string& s) { grow(s.size()) += s; return *this; }\n"
+              "  Strbuf& add_le(uint64_t v, int n) {\n"
+              "    std::string& b = grow(static_cast<std::size_t>(n));\n"
+              "    for (; n > 0; --n, v >>= 8) b.push_back(static_cast<char>(v & 255));\n"
+              "    return *this;\n"
+              "  }\n"
+              "};\n\n")
     (("AlSym" "al_sym") "struct AlSym {\n"
                         "  std::string name;\n"
                         "  bool operator==(const AlSym&) const = default;\n"
@@ -87,9 +116,14 @@
              "  bool is_sym() const { return kind == Kind::Sym; }\n"
              "  explicit operator bool() const { return !is_null(); }\n"
              "  operator int64_t() const { return kind == Kind::Int ? iv : (kind == Kind::F64 ? static_cast<int64_t>(fv) : 0); }\n"
-             "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n"
+             (if (has used "al_unwind_protect")
+               (cat "  template <typename T, std::enable_if_t<std::is_floating_point_v<T>, int> = 0> operator T() const {\n"
+                    "    return kind == Kind::F64 ? static_cast<T>(fv) : (kind == Kind::Int ? static_cast<T>(iv) : T{});\n"
+                    "  }\n")
+               "  explicit operator double() const { return kind == Kind::F64 ? fv : (kind == Kind::Int ? static_cast<double>(iv) : 0.0); }\n")
              "  operator std::string() const { return sv; }\n"
              (if (or (has used "AlSym") (has used "al_sym")) "  operator AlSym() const { return AlSym{sv}; }\n" "")
+             (if (has used "Strbuf") "  operator Strbuf() const { if (const auto* p = std::any_cast<Strbuf>(&ov)) return *p; throw std::runtime_error(\"strbuf: expected builder\"); }\n" "")
              "  template <typename T> operator std::vector<T>() const { if (const auto* p = std::any_cast<std::vector<T>>(&ov)) return *p; return {}; }\n"
              "  template <typename K, typename V> operator std::unordered_map<K, V>() const { if (const auto* p = std::any_cast<std::unordered_map<K, V>>(&ov)) return *p; return {}; }\n"
              "  template <typename A, typename B> operator std::pair<A, B>() const { if (const auto* p = std::any_cast<std::pair<A, B>>(&ov)) return *p; return {}; }\n"
@@ -758,6 +792,16 @@
     ("al_inf" "inline double al_inf(double sign) { return sign * std::numeric_limits<double>::infinity(); }\n")
     ("al_catch_return" "template <typename F> inline AlVal al_catch_return(F&& fn) { try { return fn(); } catch (const AlVal& v) { return v; } }\n")
     ("al_return_val" "[[noreturn]] inline AlVal al_return_val(AlVal v) { throw v; }\n")
+    ("al_unwind_protect" "template <typename F, typename C> inline auto al_unwind_protect(F&& body, C&& cleanup) {\n"
+                         "  std::optional<std::invoke_result_t<F>> out;\n"
+                         "  std::exception_ptr trap;\n"
+                         "  try { out.emplace(body()); } catch (...) { trap = std::current_exception(); }\n"
+                         (if (has used "AlVal")
+                           "  try { cleanup(); } catch (const AlVal&) { throw std::runtime_error(\"return-val outside catch-return\"); }\n"
+                           "  cleanup();\n")
+                         "  if (trap) std::rethrow_exception(trap);\n"
+                         "  return std::move(*out);\n"
+                         "}\n")
     ("al_future" "template <typename F> inline AlVal al_future(F&& fn) { return fn(); }\n")
     ("al_force" "inline AlVal al_force(AlVal f) { return f; }\n")
     ("al_recv" "inline AlVal al_recv() { return nullptr; }\n")
@@ -831,6 +875,11 @@
                           "  }\n"
                           "  return i;\n"
                           "}\n")
+    ("al_bytes_u16_at" "inline int64_t al_bytes_u16_at(const std::string& s, int64_t i) {\n"
+                       "  if (i < 0 || static_cast<std::size_t>(i) + 2 > s.size()) throw std::out_of_range(\"al_bytes_u16_at\");\n"
+                       "  const auto k = static_cast<std::size_t>(i);\n"
+                       "  return static_cast<int64_t>(static_cast<unsigned char>(s[k]) | (static_cast<unsigned char>(s[k + 1]) << 8));\n"
+                       "}\n")
     ("al_bytes_u32_at" "inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {\n"
                        "  if (i < 0 || static_cast<std::size_t>(i) + 4 > s.size()) return 0;\n"
                        "  const auto k = static_cast<std::size_t>(i);\n"
@@ -845,6 +894,43 @@
     ("al_bytes_i64" "inline std::string al_bytes_i64(int64_t) { return std::string(8, '\\0'); }\n")
     ("al_bytes_write_file" "inline AlVal al_bytes_write_file(const std::string&, const std::string&) { return nullptr; }\n")
     ("al_bytes_read_file" "inline std::string al_bytes_read_file(const std::string&) { return {}; }\n")))
+
+;; Emit string builder helpers. Each push consumes its by-value `Strbuf` argument and returns the extended builder.
+(def- xar-cpp-prelude-strbuf ((used map)) -> str
+  (xar-cge-m-prelude used
+    ("al_strbuf_new" "inline Strbuf al_strbuf_new(int64_t cap) {\n"
+                     "  if (cap < 0 || cap > 268435456) throw std::out_of_range(\"al_strbuf_new\");\n"
+                     "  return {};\n"
+                     "}\n")
+    ("al_strbuf_len" "inline int64_t al_strbuf_len(const Strbuf& sb) { return static_cast<int64_t>(sb.len); }\n")
+    ("al_strbuf_clear" "inline Strbuf al_strbuf_clear(const Strbuf&) { return {}; }\n")
+    ("al_strbuf_to_str" "inline std::string al_strbuf_to_str(const Strbuf& sb) { return sb.str(); }\n")
+    ("al_strbuf_push_byte" "inline Strbuf al_strbuf_push_byte(Strbuf sb, int64_t b) { return std::move(sb.add_le(static_cast<uint64_t>(b), 1)); }\n")
+    ("al_strbuf_push_str" "inline Strbuf al_strbuf_push_str(Strbuf sb, const std::string& s) { return std::move(sb.add(s)); }\n")
+    ("al_strbuf_push_slice" "inline Strbuf al_strbuf_push_slice(Strbuf sb, const std::string& s, int64_t start, int64_t end) {\n"
+                            "  if (start < 0 || end < start || static_cast<std::size_t>(end) > s.size()) throw std::out_of_range(\"al_strbuf_push_slice\");\n"
+                            "  const auto n = static_cast<std::size_t>(end - start);\n"
+                            "  sb.grow(n).append(s, static_cast<std::size_t>(start), n);\n"
+                            "  return sb;\n"
+                            "}\n")
+    ("al_strbuf_push_backref" "inline Strbuf al_strbuf_push_backref(Strbuf sb, int64_t distance, int64_t count) {\n"
+                              "  if (distance <= 0 || static_cast<std::size_t>(distance) > sb.len || count < 0 || count > 268435456 - static_cast<int64_t>(sb.len)) throw std::out_of_range(\"al_strbuf_push_backref\");\n"
+                              "  std::string& b = sb.grow(static_cast<std::size_t>(count));\n"
+                              "  for (; count > 0; --count) b.push_back(b[b.size() - static_cast<std::size_t>(distance)]);\n"
+                              "  return sb;\n"
+                              "}\n")
+    ("al_strbuf_push_i64" "inline Strbuf al_strbuf_push_i64(Strbuf sb, int64_t x) { return std::move(sb.add(std::to_string(x))); }\n")
+    ("al_strbuf_push_u16" "inline Strbuf al_strbuf_push_u16(Strbuf sb, int64_t x) { return std::move(sb.add_le(static_cast<uint64_t>(x), 2)); }\n")
+    ("al_strbuf_push_u32" "inline Strbuf al_strbuf_push_u32(Strbuf sb, int64_t x) { return std::move(sb.add_le(static_cast<uint64_t>(x), 4)); }\n")
+    ("al_strbuf_push_u56" "inline Strbuf al_strbuf_push_u56(Strbuf sb, int64_t x) { return std::move(sb.add_le(static_cast<uint64_t>(x), 7)); }\n")
+    ("al_strbuf_push_u64" "inline Strbuf al_strbuf_push_u64(Strbuf sb, int64_t x) { return std::move(sb.add_le(static_cast<uint64_t>(x), 8)); }\n")
+    ("al_strbuf_push_f64" "template <typename T> inline Strbuf al_strbuf_push_f64(Strbuf sb, const T& x) { return std::move(sb.add_le(std::bit_cast<uint64_t>(static_cast<double>(x)), 8)); }\n")
+    ("al_strbuf_push_f32" "template <typename T> inline Strbuf al_strbuf_push_f32(Strbuf sb, const T& x) {  // an integer rounds once, straight to float\n"
+                          "  float f = 0;\n"
+                          "  if constexpr (std::is_arithmetic_v<T>) f = static_cast<float>(x);\n"
+                          "  else f = x.is_int() ? static_cast<float>(static_cast<int64_t>(x)) : static_cast<float>(static_cast<double>(x));\n"
+                          "  return std::move(sb.add_le(std::bit_cast<uint32_t>(f), 4));\n"
+                          "}\n")))
 
 ;; Emit parser, system, actor, parallel and math runtime helpers.
 (def- xar-cpp-prelude-runtime ((used map)) -> str
@@ -937,6 +1023,7 @@
     (xar-cpp-prelude-maps used)
     (xar-cpp-prelude-control used)
     (xar-cpp-prelude-text-and-bytes used)
+    (xar-cpp-prelude-strbuf used)
     (xar-cpp-prelude-runtime used)
     (xar-cpp-prelude-variants used)))
 
@@ -960,18 +1047,19 @@
                      acc)))
         (xar-cpp-scan-al-loop body end n hset acc2)))))
 
-;; Single linear scan over `body` jumping between `"Al"` prefixes to detect `AlVal`/`AlSym`/`AlPid`/`AlPair`/`AlMap`/`AlBox`.
-(def xar-cpp-scan-altypes-loop (body pos n tset acc)
-  (let ((hit (string-find body "Al" pos)))
+;; Single linear scan over `body` jumping between `pfx` hits to detect the prelude types in `tset`, all of which start
+;; with `pfx`: `"Al"` for `AlVal`/`AlSym`/`AlPid`/`AlPair`/`AlMap`/`AlBox`, `"Strbuf"` for the string builder.
+(def xar-cpp-scan-altypes-loop (body pos n (pfx str) tset acc)
+  (let ((hit (string-find body pfx pos)))
     (if (fx< hit 0)
       acc
       (let* ((prev-ok (or (fx= hit 0) (not (xar-is-alnum-or-under (at body (fx- hit 1))))))
-             (end (xar-cpp-scan-ident-end body (fx+ hit 2) n))
+             (end (xar-cpp-scan-ident-end body (fx+ hit (len pfx)) n))
              (acc2 (if prev-ok
                      (let ((tok (sub body hit end)))
                        (if (has tset tok) (put acc tok t) acc))
                      acc)))
-        (xar-cpp-scan-altypes-loop body end n tset acc2)))))
+        (xar-cpp-scan-altypes-loop body end n pfx tset acc2)))))
 
 ;; Emit typed IEEE floating-point helpers, using the float overload for the binary32 FMA.
 (def- xar-cpp-fpx-prelude ((used map)) -> str
@@ -1006,14 +1094,45 @@
       "  uint32_t rounded = (mant + ((1u << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;\n"
       "  return sign | (base + rounded);\n}\n")))
 
+;; Return the index just past the quoted C++ literal whose opening `q` precedes `i`, honoring backslash escapes.
+(def- xar-cpp-literal-end ((s str) (i i64) (n i64) (q i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (at s i) q) (fx+ i 1))
+    ((fx= (at s i) 92) (xar-cpp-literal-end s (fx+ i 2) n q))
+    (t (xar-cpp-literal-end s (fx+ i 1) n q))))
+
+;; Return the index just past the next `pat` at or after `i`, or `n` when there is none.
+(def- xar-cpp-past ((s str) (pat str) (i i64) (n i64)) -> i64
+  (let ((hit (string-find s pat i))) (if (fx< hit 0) n (fx+ hit (len pat)))))
+
+;; Copy rendered C++ `s` with every comment and quoted literal replaced by a space, so a scan for prelude names sees
+;; code only. A `'` after an identifier character is a digit separator, not a quote.
+(def- xar-cpp-code-only ((s str) (i i64) (n i64) (seg i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse (xar-cge-flush s seg n acc)))
+    (let* ((c (at s i))
+           (d (if (and (fx= c 47) (fx< (fx+ i 1) n)) (at s (fx+ i 1)) 0))
+           (end (cond
+                  ((fx= c 34) (xar-cpp-literal-end s (fx+ i 1) n 34))
+                  ((and (fx= c 39) (fx> i 0) (not (xar-is-alnum-or-under (at s (fx- i 1))))) (xar-cpp-literal-end s (fx+ i 1) n 39))
+                  ((fx= d 47) (xar-cpp-past s "\n" i n))
+                  ((fx= d 42) (xar-cpp-past s "*/" (fx+ i 2) n))
+                  (t i))))
+      (if (fx= end i)
+        (xar-cpp-code-only s (fx+ i 1) n seg acc)
+        (xar-cpp-code-only s end n end (cons " " (xar-cge-flush s seg i acc)))))))
+
 ;; Compute transitive helper/type dependencies via single-pass linear scanning and emit the selective C++20 runtime prelude.
-(def xar-cpp-render-prelude (body)
-  (let* ((n (len body))
+(def xar-cpp-render-prelude (text)
+  (let* ((body (xar-cpp-code-only text 0 (len text) 0 nil))
+         (n (len body))
          (hset (xar-list-to-set (xar-cpp-helper-names)))
-         (tset (xar-list-to-set (list "AlVal" "AlSym" "AlPid" "AlPair" "AlMap" "AlBox")))
+         (tset (xar-list-to-set (list "AlVal" "AlSym" "AlPid" "AlPair" "AlMap" "AlBox" "Strbuf")))
          (u0a (xar-cpp-scan-al-loop body 0 n hset (map)))
          (u0b (if (fx>= (string-find body "sexp(" 0) 0) (put u0a "sexp" t) u0a))
-         (u0 (xar-cpp-scan-altypes-loop body 0 n tset u0b))
+         (u0c (if (fx>= (string-find body "al_strbuf_" 0) 0) (put u0b "Strbuf" t) u0b))
+         (u0 (xar-cpp-scan-altypes-loop body 0 n "Al" tset (xar-cpp-scan-altypes-loop body 0 n "Strbuf" tset u0c)))
          (u1 (if (has u0 "al_is") (put u0 "al_get_if" t) u0))
          (u2 (if (or (has u1 "al_and") (has u1 "al_or")) (put u1 "al_truthy" t) u1))
          (u3 (if (or (has u2 "al_truthy") (has u2 "al_is_list") (has u2 "al_list_empty")) (put u2 "al_is_null" t) u2))
@@ -1053,10 +1172,12 @@
                         (has u7 "al_monitor") (has u7 "al_node_listen") (has u7 "al_node_connect")
                         (has u7 "al_node_send") (has u7 "al_pmap") (has u7 "al_pfold") (has u7 "al_jit_call") (has u7 "al_assoc")))
          (u8 (if needs-val (put u7 "AlVal" t) u7))
-         (t21 (xar-t21-cpp-prelude body)))
+         (t21 (xar-t21-cpp-prelude text)))
     (if (and (fx= (len (map-keys u8)) 0) (fx= (len t21) 0))
       ""
-      (cat "// Alien C++20 lightweight runtime declarations\n" (xar-cpp-prelude-code u8)
+      (cat "// Alien C++20 lightweight runtime declarations\n"
+        "static_assert(sizeof(std::size_t) >= 8, \"Alien C++20 render prelude requires a 64-bit target\");\n"
+        (xar-cpp-prelude-code u8)
         (xar-cpp-fpx-prelude u8) t21 "\n"))))
 
 ;; Check whether `needle` appears in the tiny `prelude` first before scanning `body`.
@@ -1073,6 +1194,7 @@
                          (xar-str-contains-p prelude "std::round") (xar-str-contains-p prelude "std::fabs")))
          (need-cstddef (or (xar-cpp-has-in-either prelude body "std::size_t")
                            (xar-cpp-has-in-either prelude body "std::nullptr_t")))
+         (need-exception (xar-str-contains-p prelude "std::exception_ptr"))
          (need-limits (xar-cpp-has-in-either prelude body "std::numeric_limits"))
          (need-stdexcept (or (xar-cpp-has-in-either prelude body "std::runtime_error")
                              (xar-str-contains-p prelude "std::out_of_range")
@@ -1083,6 +1205,7 @@
                          (xar-str-contains-p body "std::make_tuple")))
          (need-tt (or (xar-str-contains-p prelude "std::is_") (xar-str-contains-p prelude "std::decay_t")
                       (xar-str-contains-p prelude "std::enable_if_t") (xar-str-contains-p prelude "std::conditional_t")
+                      (xar-str-contains-p prelude "std::invoke_result_t")
                       (xar-str-contains-p body "std::type_identity_t")
                       (xar-str-contains-p body "std::decay_t")))
          (need-concepts (or (xar-cpp-has-in-either prelude body "std::convertible_to")
@@ -1094,6 +1217,7 @@
       (if need-concepts "#include <concepts>\n" "")
       (if need-cstddef "#include <cstddef>\n" "")
       "#include <cstdint>\n"
+      (if need-exception "#include <exception>\n" "")
       "#include <functional>\n"
       (if need-limits "#include <limits>\n" "")
       "#include <memory>\n"
