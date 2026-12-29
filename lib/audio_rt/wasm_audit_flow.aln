@@ -8,8 +8,9 @@
     flowres-prod-ld flowres-prod-st flowres-cons-ld flowres-cons-st flowres-pos-ld flowres-pos-st
     flowres-saw-magic flowres-saw-init flowres-saw-pm flowres-saw-ts flowres-saw-bs flowres-saw-l2p
     flowres-saw-hdr-check
-    audit-fn-flow)
+    module-facts audit-fn-flow audit-fn-flow-with)
 
+  (import common_util :as _cu)
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
@@ -31,11 +32,13 @@
   ;; Control-frame entry preserving pre-branch and branch-target local provenance for sound CFG merges.
   ;; `kind`: 0=fn, 1=block, 2=loop, 3=if, 4=else.
   (struct CFrm
-    (kind i64) (backs i64) (has-exit bool) (astk (list AVal)) (bt i64)
-    (saved-lp LPState) (merge-lp (? LPState)) (saved-dead bool))
+    (kind i64) (backs i64) (astk (list AVal)) (bt i64)
+    (saved-lp LPState) (merge-lp (? LPState)) (saved-dead bool) (saved-low i64))
 
-  ;; O(1)-index, O(1)-stack control-frame stack paired with descending indices of unmarked active loops.
-  (struct CStk (frames (pvec CFrm)) (depth i64) (unmarked (list i64)))
+  ;; O(1)-index, O(1)-stack control-frame stack. `low` is the lowest index of a non-loop frame that a branch inside the
+  ;; innermost frame targets (-1 for `return`), or the index of that frame when there is none below it; a loop has an exit
+  ;; when `low` is below its own index. Each frame saves the `low` of the enclosing one.
+  (struct CStk (frames (pvec CFrm)) (depth i64) (low i64))
 
   ;; O(N) tables: `next[i]` is the matching end of a loop, or the next write of the local a write or `br_if` at `i`
   ;; tracks (`n` if none); `writes[heads[k] .. heads[k + 1])` holds the ascending write PCs of local `k`.
@@ -171,31 +174,19 @@
            (make-lpstate (map-put (lpstate-lp lps) k v)
                          (if (fx< nw n) (wh-push (lpstate-wh lps) nw k) (lpstate-wh lps)))))))
 
-  ;; Intersect keys `ks` of `src` against `other`, keeping equal non-`AOth` bindings in `acc`.
-  (def- join-lp-keys ((ks (list i64)) (src (map i64 AVal)) (other (map i64 AVal))
-                      (acc (map i64 AVal))) -> (map i64 AVal)
-    (if (null ks)
-      acc
-      (let* ((k (car ks))
-             (va (map-get src k)) (vb (map-get other k)))
-        (join-lp-keys (cdr ks) src other
-                      (if (and (not (null va)) (not (null vb)) (equal va vb))
-                        (map-put acc k va) acc)))))
+  ;; Drop from `acc` every key of `ks` whose binding in `acc` differs from the one in `other`.
+  (def- join-lp-keys ((ks (list i64)) (other (map i64 AVal)) (acc (map i64 AVal))) -> (map i64 AVal)
+    (if (null ks) acc
+      (join-lp-keys (cdr ks) other (if (equal (map-get acc (car ks)) (map-get other (car ks))) acc (map-del acc (car ks))))))
 
   ;; Sparse elementwise join of two local-provenance states (O(min(|a|,|b|) log max(|a|,|b|)), zero heap duplication).
   ;; Branches that wrote no local still share one map, so their join is free.
   (def- join-lprov ((a LPState) (b LPState)) -> LPState
-    (let* ((ma (lpstate-lp a))
-           (mb (lpstate-lp b)) (la (len ma))
-           (lb (len mb)))
-      (cond
-        ((eq ma mb) a)
-        ((or (fx= la 0) (fx= lb 0)) (make-lpstate (map) (WHEmpty)))
-        (t (let* ((small (if (fx<= la lb) ma mb)) (other (if (fx<= la lb) mb ma))
-               (inter (join-lp-keys (map-keys small) small other (map))))
-             (if (fx= (len inter) 0)
-               (make-lpstate (map) (WHEmpty))
-               (make-lpstate inter (lpstate-wh a))))))))
+    (let ((ma (lpstate-lp a)) (mb (lpstate-lp b)))
+      (if (eq ma mb) a
+        (let* ((a-small (fx<= (len ma) (len mb))) (small (if a-small ma mb))
+               (inter (join-lp-keys (map-keys small) (if a-small mb ma) small)))
+          (make-lpstate inter (if (fx= (len inter) 0) (WHEmpty) (lpstate-wh a)))))))
 
   ;; Join optional accumulated provenance `acc` with incoming `lp` (ignoring `lp` when `dead`).
   (def- opt-join-lp ((acc (? LPState)) (lp LPState) (dead bool)) -> (? LPState)
@@ -246,19 +237,9 @@
         ((wd/WiLocalGet lk) lk)
         (_ -1))))
 
-  ;; Which precomputed facts the body can consult: 1 = loops (tables), 2 = `ABound` sources (region intervals),
-  ;; 4 = pointer promotion by `i32.add` or `select` (recognized bases).
-  (def- flow-needs ((v (vec wd/WInsn)) (i i64) (n i64) (acc i64)) -> i64
-    (if (or (fx>= i n) (fx= acc 7)) acc
-      (flow-needs v (fx+ i 1) n
-        (match (at v i)
-          ((wd/WiOp op)
-           (cond ((fx= op (we/OP-I32-ADD)) (fxor acc 4))
-                 ((or (fx= op (we/OP-I32-AND)) (fx= op (we/OP-I32-GE-U)) (fx= op (we/OP-I32-GT-U))) (fxor acc 2))
-                 (t acc)))
-          ((wd/WiLoop _) (fxor acc 1))
-          ((wd/WiSelect) (fxor acc 4))
-          (_ acc)))))
+  ;; True when `v[i..n)` has a loop, so that the write tables are needed.
+  (def- has-loop-p ((v (vec wd/WInsn)) (i i64) (n i64)) -> bool
+    (and (fx< i n) (or (match (at v i) ((wd/WiLoop _) t) (_ nil)) (has-loop-p v (fx+ i 1) n))))
 
   ;; One backward O(N) scan: match loop ends through the stack `ends`, and link each write or `br_if` to the next
   ;; write of its local through `heads` (which holds the first write seen so far; `n` when none).
@@ -269,7 +250,7 @@
         (let ((w (i32-vec-ref heads 0)))
           (group-writes next 0 w 0 tot n (i32-vec-set heads 0 0) (i32-vec-make cnt 0))))
       (match (at v i)
-        ((or (wd/WiLocalGet _) (wd/WiOp _)) (link-writes v (fx- i 1) n tot ends cnt heads next))
+        ((or (wd/WiLocalGet _) (wd/WiOp _) (wd/WiI32Const _ _)) (link-writes v (fx- i 1) n tot ends cnt heads next))
         ((or (wd/WiLocalSet k) (wd/WiLocalTee k))
          (if (or (fx< k 0) (fx>= k tot))
            (link-writes v (fx- i 1) n tot ends cnt heads next)
@@ -409,79 +390,51 @@
           (let ((a (wl/wasm-region-addr p wml sh)))
             (cons (cons a (named-region-end p sh a)) (xf-hist-ivs p wml (cdr bs))))))))
 
-  ;; Build the per-function constants, computing region facts only when the body can consult them.
-  (def- make-ctx ((nm str) (v (vec wd/WInsn)) (n i64) (tot i64) (p sc/Program) (wml wl/WasmMemLayout) (shared bool)) -> FlowCtx
-    (let ((role (role-of nm)) (needs (flow-needs v 0 n 0)))
+  ;; Address facts shared by all functions of `p`: the recognized base pointers and the interval of each region.
+  (def module-facts ((p sc/Program) (wml wl/WasmMemLayout)) -> (pair (list AVal) (list (pair i64 i64)))
+    (cons (base-ptrs p wml)
+      (all-region-ivs (ir/kernel-regions (sc/program-kernel p))
+                      (placed-addrs wml (lay/layout-placed (sc/program-layout p)) (map)) nil)))
+
+  ;; Build the per-function constants. Only a function with a loop needs write tables.
+  (def- make-ctx ((facts (pair (list AVal) (list (pair i64 i64)))) (nm str) (v (vec wd/WInsn)) (n i64) (tot i64)
+                   (p sc/Program) (wml wl/WasmMemLayout) (shared bool)) -> FlowCtx
+    (let ((role (role-of nm)))
       (make-flowctx nm role tot shared wml (entry-write-ivs nm p wml)
         (param-meta-end p (wl/wasmmemlayout-param-meta-off wml))
-        (if (seen-p needs 4) (base-ptrs p wml) nil)
-        (if (seen-p needs 2)
-          (all-region-ivs (ir/kernel-regions (sc/program-kernel p))
-                          (placed-addrs wml (lay/layout-placed (sc/program-layout p)) (map)) nil) nil)
+        (car facts) (cdr facts)
         (if (fx= role (R-PROCESS)) (xf-hist-ivs p wml (sc/program-banks p)) nil)
-        (if (seen-p needs 1)
+        (if (has-loop-p v 0 n)
           (link-writes v (fx- n 1) n tot nil 0 (i32-vec-make (fx+ tot 1) n) (i32-vec-make n n)) nil))))
-
-  ;; True when control stack `cs` has zero active frames.
-  (def- cstk-empty-p ((cs CStk)) -> bool (fx<= (cstk-depth cs) 0))
 
   ;; Return the innermost active `CFrm` on `cs`.
   (def- cstk-top ((cs CStk)) -> CFrm (pvec-ref (cstk-frames cs) (fx- (cstk-depth cs) 1)))
 
-  ;; Push `f` onto `cs` in O(1), recording loop frame indices in `unmarked` for amortized O(1) exit marking.
-  (def- cstk-push ((cs CStk) (f CFrm) (is-loop bool)) -> CStk
-    (let* ((d (cstk-depth cs))
-           (fs (cstk-frames cs))
-           (fs1 (if (fx< d (pvec-len fs)) (pvec-set fs d f) (pvec-push fs f)))
-           (um (if is-loop (cons d (cstk-unmarked cs)) (cstk-unmarked cs))))
-      (make-cstk fs1 (fx+ d 1) um)))
+  ;; Push `f` onto `cs` in O(1). No branch has left the new frame, so `low` becomes its index.
+  (def- cstk-push ((cs CStk) (f CFrm)) -> CStk
+    (let ((d (cstk-depth cs)) (fs (cstk-frames cs)))
+      (make-cstk (if (fx< d (pvec-len fs)) (pvec-set fs d f) (pvec-push fs f)) (fx+ d 1) d)))
 
-  ;; Pop the innermost `CFrm` from `cs` in O(1).
-  (def- cstk-pop ((cs CStk)) -> CStk
-    (let* ((d1 (fx- (cstk-depth cs) 1))
-           (um (cstk-unmarked cs))
-           (um1 (if (and (not (null um)) (fx= (car um) d1)) (cdr um) um)))
-      (make-cstk (cstk-frames cs) d1 um1)))
+  ;; Pop the innermost `CFrm` `f` from `cs` in O(1). A branch that left it may also leave the enclosing frame.
+  (def- cstk-pop ((cs CStk) (f CFrm)) -> CStk
+    (make-cstk (cstk-frames cs) (fx- (cstk-depth cs) 1) (_cu/imin (cstk-low cs) (cfrm-saved-low f))))
 
-  ;; Replace the innermost `CFrm` on `cs` in O(1).
-  (def- cstk-set-top ((cs CStk) (f CFrm)) -> CStk
-    (make-cstk (pvec-set (cstk-frames cs) (fx- (cstk-depth cs) 1) f) (cstk-depth cs) (cstk-unmarked cs)))
+  ;; Replace frame `i` of `cs` in O(1).
+  (def- cstk-set ((cs CStk) (i i64) (f CFrm)) -> CStk (cstk-with-frames cs (pvec-set (cstk-frames cs) i f)))
 
-  ;; Mark `has-exit = t` on every unmarked active loop frame with index strictly greater than `tgt-i` (O(1) amortized, O(1) stack).
-  (def- mark-exits-above ((fs (pvec CFrm)) (um (list i64)) (tgt-i i64)) -> (pair (pvec CFrm) (list i64))
-    (if (or (null um) (fx<= (car um) tgt-i))
-      (cons fs um)
-      (let* ((li (car um))
-             (f (pvec-ref fs li)))
-        (mark-exits-above
-          (pvec-set fs li (cfrm-with-has-exit f t))
-          (cdr um) tgt-i))))
-
-  ;; Mark `has-exit = t` on ALL enclosing active loop frames (for `return`, O(1) amortized & O(1) stack).
-  (def- mark-all-loop-exits ((cs CStk)) -> CStk
-    (let ((pr (mark-exits-above (cstk-frames cs) (cstk-unmarked cs) -1)))
-      (make-cstk (car pr) (cstk-depth cs) (cdr pr))))
-
-  ;; Record branch target provenance merge and loop back-edge/exit tracking in O(1) amortized time & O(1) stack.
-  (def- mark-branch ((cs CStk) (depth i64) (is-cond bool) (lp LPState) (dead bool)) -> (pair CStk str)
-    (let ((cd (cstk-depth cs)))
-      (if (or (fx< depth 0) (fx>= depth cd))
-        (cons cs "branch target depth out of range")
-        (let* ((tgt-i (fx- (fx- cd 1) depth))
-               (fs (cstk-frames cs)) (tgt (pvec-ref fs tgt-i)))
-          (if (fx= (cfrm-kind tgt) 2)
-            (if is-cond
-              (cons cs "conditional backward branch br_if to loop")
-              (cons (make-cstk
-                      (pvec-set fs tgt-i
-                        (cfrm-with-backs tgt (fx+ (cfrm-backs tgt) 1)))
-                      cd (cstk-unmarked cs))
-                    ""))
-            (let* ((pr (mark-exits-above fs (cstk-unmarked cs) tgt-i))
-                   (fs1 (car pr)) (f1 (pvec-ref fs1 tgt-i))
-                   (fs2 (pvec-set fs1 tgt-i
-                          (cfrm-with-merge-lp f1 (opt-join-lp (cfrm-merge-lp f1) lp dead)))))
-              (cons (make-cstk fs2 cd (cdr pr)) "")))))))
+  ;; Record the provenance merge and the loop back-edge or exit of a branch to the frame `depth` levels out, in O(1).
+  (def- mark-branch ((cs CStk) (depth i64) (is-cond bool) (lp LPState) (dead bool)) -> (values CStk str)
+    (let ((tgt-i (fx- (fx- (cstk-depth cs) 1) depth)))
+      (if (or (fx< depth 0) (fx< tgt-i 0))
+        (values cs "branch target depth out of range")
+        (let ((tgt (pvec-ref (cstk-frames cs) tgt-i)))
+          (cond
+            ((not (fx= (cfrm-kind tgt) 2))
+             (let* ((old (cfrm-merge-lp tgt)) (new (opt-join-lp old lp dead))
+                    (cs1 (if (eq new old) cs (cstk-set cs tgt-i (cfrm-with-merge-lp tgt new)))))
+               (values (cstk-with-low cs1 (_cu/imin tgt-i (cstk-low cs1))) "")))
+            (is-cond (values cs "conditional backward branch br_if to loop"))
+            (t (values (cstk-set cs tgt-i (cfrm-with-backs tgt (fx+ (cfrm-backs tgt) 1))) "")))))))
 
   ;; Prepend error `msg`, prefixed by the entry name, onto `st` when non-empty.
   (def- add-err ((c FlowCtx) (st FSt) (msg str)) -> FSt
@@ -702,7 +655,7 @@
 
   ;; Enter a block, loop or `if` (frame `kind` 1, 2 or 3) with stack `astk` and provenance `lps`.
   (def- enter-frame ((st FSt) (kind i64) (astk (list AVal)) (bt i64) (lps LPState)) -> FSt
-    (make-fst astk lps (cstk-push (fst-cstk st) (make-cfrm kind 0 nil astk bt lps nil (fst-dead st)) (fx= kind 2))
+    (make-fst astk lps (cstk-push (fst-cstk st) (make-cfrm kind 0 astk bt lps nil (fst-dead st) (cstk-low (fst-cstk st))))
               (fst-dead st) (fst-drain-2back-used st) (fst-published st) (fst-seen st) (fst-errs st)))
 
   ;; Handle structured control-flow instructions with sound local-provenance save/merge/havoc and unreachable tracking.
@@ -730,14 +683,14 @@
              (add-err c (make-fst astk lprov cstk dead used2 pub seen errs) "misplaced 'else'")
              (let* ((ml (opt-join-lp (cfrm-merge-lp top) lprov dead))
                     (stack (cfrm-astk top)) (saved (cfrm-saved-lp top)) (was-dead (cfrm-saved-dead top))
-                    (next (make-cfrm 4 (cfrm-backs top) (cfrm-has-exit top) stack (cfrm-bt top) saved ml was-dead)))
-               (make-fst stack saved (cstk-set-top cstk next) was-dead used2 pub seen errs)))))
+                    (next (cfrm-with-merge-lp (cfrm-with-kind top 4) ml)))
+               (make-fst stack saved (cstk-set cstk (fx- (cstk-depth cstk) 1) next) was-dead used2 pub seen errs)))))
         ((wd/WiEnd)
          (let* ((top (cstk-top cstk)) (kd (cfrm-kind top)) (bks (cfrm-backs top))
                 (allow2 (and (fx= (flowctx-role c) (R-PROCESS)) (not used2)))
                 (l-err
                   (cond
-                    ((and (fx= kd 2) (fx> bks 0) (not (cfrm-has-exit top)))
+                    ((and (fx= kd 2) (fx> bks 0) (fx>= (cstk-low cstk) (fx- (cstk-depth cstk) 1)))
                      "loop has backward branch without any exit branch (unbounded)")
                     ((and (fx= kd 2) (fx> bks (if allow2 2 1)))
                      (cat "loop has " (str bks) " backward branches"))
@@ -749,16 +702,17 @@
                 (m2 (if (fx= kd 3) (opt-join-lp m1 (cfrm-saved-lp top) (cfrm-saved-dead top)) m1))
                 (out-lp (if (null m2) (cfrm-saved-lp top) m2))
                 (out-dead (if (fx= kd 0) t (null m2))))
-           (add-err c (make-fst out-astk out-lp (cstk-pop cstk) out-dead used2-next pub seen errs) l-err)))
+           (add-err c (make-fst out-astk out-lp (cstk-pop cstk top) out-dead used2-next pub seen errs) l-err)))
         ((or (wd/WiBr d) (wd/WiBrIf d))
-         (let* ((cond-p (match ins ((wd/WiBrIf _) t) (_ nil)))
-                (pr (mark-branch cstk d cond-p lprov dead))
-                (st1 (if cond-p
-                       (make-fst (cdr astk) (narrow-brif-lp c v idx n lprov dead) (car pr) dead used2 pub seen errs)
-                       (make-fst astk lprov (car pr) t used2 pub seen errs))))
-           (add-err c st1 (cdr pr))))
-        ;; The caller passes only control instructions, so `return` is left.
-        (_ (make-fst (cdr astk) lprov (mark-all-loop-exits cstk) t used2 pub seen errs)))))
+         (let ((cond-p (match ins ((wd/WiBrIf _) t) (_ nil))))
+           (bind ((cs1 CStk) (err str)) (mark-branch cstk d cond-p lprov dead)
+             (add-err c
+               (if cond-p
+                 (make-fst (cdr astk) (narrow-brif-lp c v idx n lprov dead) cs1 dead used2 pub seen errs)
+                 (make-fst astk lprov cs1 t used2 pub seen errs))
+               err))))
+        ;; The caller passes only control instructions, so `return` is left, which exits every loop.
+        (_ (make-fst (cdr astk) lprov (cstk-with-low cstk -1) t used2 pub seen errs)))))
 
   ;; Multiply a proven bounded offset by a small nonnegative constant without overflow.
   (def- bounded-mul ((hi i64) (c i64)) -> AVal
@@ -850,6 +804,12 @@
   ;; Record a rejected instruction, which leaves the stack and provenance unchanged.
   (def- bad-insn ((c FlowCtx) (ins wd/WInsn) (st FSt)) -> FSt (add-err c st (insn-error ins)))
 
+  ;; Report every instruction in `[i, n)` after the closing end of the function. Only an `end` can close the function
+  ;; frame, so the walk below never sees an empty control stack and reports `unclosed` at `n` without testing for it.
+  ;; Self-recursive, so Wasm32 without tail calls still runs it as a loop.
+  (def- run-trailing ((c FlowCtx) (i i64) (n i64) (st FSt)) -> FSt
+    (if (fx>= i n) st (run-trailing c (fx+ i 1) n (add-err c st "trailing instruction after function closing end"))))
+
   ;; True when local index `k` is out of range.
   (def- bad-local-p ((c FlowCtx) (k i64)) -> bool (or (fx< k 0) (fx>= k (flowctx-tot-locs c))))
 
@@ -860,58 +820,53 @@
   ;; Walk `v[i..n)`, threading the abstract stack, local provenance and the rarely changing audit state `st`.
   ;; Instructions that only move values never rebuild `st`; control steps return the new stack and provenance in it.
   (def- run-flow ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)) -> FSt
-    (cond
-      ((fx>= i n)
-       (if (cstk-empty-p (fst-cstk st)) st
-         (add-err c st "unclosed control frame at end of function")))
-      ((cstk-empty-p (fst-cstk st))
-       (run-flow c v (fx+ i 1) n astk lps
-                 (add-err c st "trailing instruction after function closing end")))
-      (t
-       (let ((ins (at v i)) (i1 (fx+ i 1)))
-         (match ins
-           ((wd/WiLocalGet k)
-            (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
-              (run-flow c v i1 n (cons (lp-get lps k) astk) lps st)))
-           ((wd/WiI32Const _ u) (run-flow c v i1 n (cons (AConst u) astk) lps st))
-           ((wd/WiOp op)
-            (let ((np (core-op-pops op)) (pa (cdr astk)))
-              (if (fx= np 2) (run-flow c v i1 n (cons (eval-core c op (peek-val pa) (peek-val astk)) (cdr pa)) lps st)
-                (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st)))))
-           ((wd/WiLocalSet k)
-            (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
-              (run-flow c v i1 n (cdr astk) (set-lps c i n astk lps st k) st)))
-           ((wd/WiLocalTee k)
-            (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
-              (run-flow c v i1 n astk (set-lps c i n astk lps st k) st)))
-           ((wd/WiSimdOp sub)
-            (let ((np (simd-op-pops sub))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
-           ((wd/WiSimdLane sub lane)
-            (let ((np (lane-op-pops sub lane))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
-           ((wd/WiMemLoad _ al off w)
-            (run-flow c v i1 n (load-stk c astk nil off w) lps (check-mem-op c nil nil al off w (peek-val astk) st)))
-           ((wd/WiMemStore _ al off w)
-            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t nil al off w (peek-val below) st))))
-           ((wd/WiSimdLoad al off)
-            (run-flow c v i1 n (load-stk c astk nil off 16) lps (check-mem-op c nil nil al off 16 (peek-val astk) st)))
-           ((wd/WiSimdStore al off)
-            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t nil al off 16 (peek-val below) st))))
-           ((wd/WiAtomicLoad al off)
-            (run-flow c v i1 n (load-stk c astk t off 4) lps (check-mem-op c nil t al off 4 (peek-val astk) st)))
-           ((wd/WiAtomicStore al off)
-            (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t t al off 4 (peek-val below) st))))
-           ((or (wd/WiF32Const _) (wd/WiI64Const _) (wd/WiSimdConst) (wd/WiF64Const _))
-            (run-flow c v i1 n (cons (AOth) astk) lps st))
-           ((wd/WiSelect)
-            (let* ((p1 (cdr astk)) (p2 (cdr p1)))
-              (run-flow c v i1 n (cons (merge-select-val (peek-val p2) (peek-val p1) (flowctx-bases c)) (cdr p2)) lps st)))
-           ((wd/WiDrop) (run-flow c v i1 n (cdr astk) lps st))
-           ((wd/WiNop) (run-flow c v i1 n astk lps st))
-           ((wd/WiTruncSat sub)
-            (let ((np (if (or (fx= sub 0) (fx= sub 2)) 1 0))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
-           ((or (wd/WiEnd) (wd/WiBrIf _) (wd/WiIf _) (wd/WiBr _) (wd/WiBlock _) (wd/WiLoop _) (wd/WiElse) (wd/WiReturn))
-            (let ((s (step-ctrl c v i n ins astk lps st))) (run-flow c v i1 n (fst-astk s) (fst-lprov s) s)))
-           (_ (run-flow c v i1 n astk lps (bad-insn c ins st))))))))
+    (if (fx>= i n) (add-err c st "unclosed control frame at end of function")
+      (let ((ins (at v i)) (i1 (fx+ i 1)))
+        (match ins
+          ((wd/WiLocalGet k)
+           (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
+             (run-flow c v i1 n (cons (lp-get lps k) astk) lps st)))
+          ((wd/WiI32Const _ u) (run-flow c v i1 n (cons (AConst u) astk) lps st))
+          ((wd/WiOp op)
+           (let ((np (core-op-pops op)) (pa (cdr astk)))
+             (if (fx= np 2) (run-flow c v i1 n (cons (eval-core c op (peek-val pa) (peek-val astk)) (cdr pa)) lps st)
+               (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st)))))
+          ((wd/WiLocalSet k)
+           (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
+             (run-flow c v i1 n (cdr astk) (set-lps c i n astk lps st k) st)))
+          ((wd/WiLocalTee k)
+           (if (bad-local-p c k) (run-flow c v i1 n astk lps (bad-insn c ins st))
+             (run-flow c v i1 n astk (set-lps c i n astk lps st k) st)))
+          ((wd/WiSimdOp sub)
+           (let ((np (simd-op-pops sub))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
+          ((wd/WiSimdLane sub lane)
+           (let ((np (lane-op-pops sub lane))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
+          ((wd/WiMemLoad _ al off w)
+           (run-flow c v i1 n (load-stk c astk nil off w) lps (check-mem-op c nil nil al off w (peek-val astk) st)))
+          ((wd/WiMemStore _ al off w)
+           (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t nil al off w (peek-val below) st))))
+          ((wd/WiSimdLoad al off)
+           (run-flow c v i1 n (load-stk c astk nil off 16) lps (check-mem-op c nil nil al off 16 (peek-val astk) st)))
+          ((wd/WiSimdStore al off)
+           (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t nil al off 16 (peek-val below) st))))
+          ((wd/WiAtomicLoad al off)
+           (run-flow c v i1 n (load-stk c astk t off 4) lps (check-mem-op c nil t al off 4 (peek-val astk) st)))
+          ((wd/WiAtomicStore al off)
+           (let ((below (cdr astk))) (run-flow c v i1 n (cdr below) lps (check-mem-op c t t al off 4 (peek-val below) st))))
+          ((or (wd/WiF32Const _) (wd/WiI64Const _) (wd/WiSimdConst) (wd/WiF64Const _))
+           (run-flow c v i1 n (cons (AOth) astk) lps st))
+          ((wd/WiSelect)
+           (let* ((p1 (cdr astk)) (p2 (cdr p1)))
+             (run-flow c v i1 n (cons (merge-select-val (peek-val p2) (peek-val p1) (flowctx-bases c)) (cdr p2)) lps st)))
+          ((wd/WiDrop) (run-flow c v i1 n (cdr astk) lps st))
+          ((wd/WiNop) (run-flow c v i1 n astk lps st))
+          ((wd/WiTruncSat sub)
+           (let ((np (if (or (fx= sub 0) (fx= sub 2)) 1 0))) (run-flow c v i1 n (pure-stk astk np) lps (pure-st c ins np st))))
+          ((or (wd/WiEnd) (wd/WiBrIf _) (wd/WiIf _) (wd/WiBr _) (wd/WiBlock _) (wd/WiLoop _) (wd/WiElse) (wd/WiReturn))
+           (let ((s (step-ctrl c v i n ins astk lps st)))
+             (if (fx<= (cstk-depth (fst-cstk s)) 0) (run-trailing c i1 n s)
+               (run-flow c v i1 n (fst-astk s) (fst-lprov s) s))))
+          (_ (run-flow c v i1 n astk lps (bad-insn c ins st)))))))
 
   ;; Test one accumulated observation without unpacking any records.
   (def- seen-p ((seen i64) (mask i64)) -> bool (not (fx= (fxand seen mask) 0)))
@@ -919,10 +874,14 @@
   ;; Run the complete abstract-stack, allowlist, interval-permission, atomic, release-ordering, and CFG audit on `v`.
   (def audit-fn-flow ((nm str) (v (vec wd/WInsn)) (n i64) (tot-locs i64) (p sc/Program)
                       (wml wl/WasmMemLayout) (shared bool)) -> FlowRes
+    (audit-fn-flow-with (module-facts p wml) nm v n tot-locs p wml shared))
+
+  ;; `audit-fn-flow` for a caller that audits several functions of `p` and holds its `module-facts`.
+  (def audit-fn-flow-with ((facts (pair (list AVal) (list (pair i64 i64)))) (nm str) (v (vec wd/WInsn)) (n i64)
+                           (tot-locs i64) (p sc/Program) (wml wl/WasmMemLayout) (shared bool)) -> FlowRes
     (let* ((init-lp (make-lpstate (map) (WHEmpty)))
-           (fn-frm (make-cfrm 0 0 nil nil (we/WT-I32) init-lp nil nil))
-           (cs0 (make-cstk (pvec-push (pvec-empty) fn-frm) 1 nil))
-           (stf (run-flow (make-ctx nm v n tot-locs p wml shared) v 0 n nil init-lp
+           (cs0 (cstk-push (make-cstk (pvec-empty) 0 0) (make-cfrm 0 0 nil (we/WT-I32) init-lp nil nil 0)))
+           (stf (run-flow (make-ctx facts nm v n tot-locs p wml shared) v 0 n nil init-lp
                           (make-fst nil init-lp cs0 nil nil nil 0 nil)))
            (seen (fst-seen stf)))
       (make-flowres (reverse (fst-errs stf))

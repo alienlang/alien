@@ -231,37 +231,35 @@
         ((fx= b 254) (dec-fe s p1 end))
         (t (values (WiUnknown b) p1)))))
 
-  ;; Decode all instructions in a function body `[p, end)` (capped at 500000 instructions per body).
-  (def- dec-insns ((s str) (p i64) (end i64) (cnt i64) (acc (list WInsn))) -> (res/Result (list WInsn) str)
+  ;; Decode all instructions in a function body `[p, end)` (capped at 500000 instructions per body), with an error text
+  ;; that is empty on success. A plain `(reverse acc)` result reuses the cells of `acc`.
+  (def- dec-insns ((s str) (p i64) (end i64) (cnt i64) (acc (list WInsn))) -> (values (list WInsn) str)
     (cond
-      ((fx= p end) (res/Ok (reverse acc)))
-      ((fx> p end) (res/Err "wasm_dec: instruction overran function body"))
-      ((fx>= cnt 500000) (res/Err "wasm_dec: instruction count exceeds 500000 ceiling"))
+      ((fx= p end) (values (reverse acc) ""))
+      ((fx> p end) (values nil "wasm_dec: instruction overran function body"))
+      ((fx>= cnt 500000) (values nil "wasm_dec: instruction count exceeds 500000 ceiling"))
       (t
        (bind ((ins WInsn) (p2 i64)) (dec-one-insn s p end)
          (if (fx< p2 0)
-           (res/Err (wb/rd-err p2 "instruction" p))
+           (values nil (wb/rd-err p2 "instruction" p))
            (dec-insns s p2 end (fx+ cnt 1) (cons ins acc)))))))
 
   ;; Repeat value type `vt` `cnt` times onto `acc`.
   (def- rep-vt ((cnt i64) (vt i64) (acc (list i64))) -> (list i64)
     (if (fx<= cnt 0) acc (rep-vt (fx- cnt 1) vt (cons vt acc))))
 
-  ;; Decode `k` local declaration groups `(count, valtype)` enforcing the 50000 per-function and module ceiling BEFORE expansion.
-  (def- dec-local-groups ((s str) (p i64) (end i64) (k i64) (tot i64) (cap i64) (acc (list i64)))
-      -> (res/Result (tuple (list i64) i64 i64) str)
-    (if (fx<= k 0)
-      (res/Ok (vec (reverse acc) p tot))
+  ;; Decode `k` local declaration groups `(count, valtype)`, refusing more than the `cap` locals left to the module BEFORE
+  ;; expansion. Returns the locals, the next position, the locals still left and an error text that is empty on success.
+  (def- dec-local-groups ((s str) (p i64) (end i64) (k i64) (cap i64) (acc (list i64))) -> (values (list i64) i64 i64 str)
+    (if (fx<= k 0) (values (reverse acc) p cap "")
       (bind ((cnt i64) (p1 i64)) (wb/rd-u32 s p end)
         (cond
-          ((fx< p1 0) (res/Err (wb/rd-err p1 "local count" p)))
-          ((or (fx> cnt cap) (fx> (fx+ tot cnt) cap))
-           (res/Err "wasm_dec: local count exceeds 50000 engine ceiling"))
+          ((fx< p1 0) (values nil p 0 (wb/rd-err p1 "local count" p)))
+          ((fx> cnt cap) (values nil p 0 "wasm_dec: local count exceeds 50000 engine ceiling"))
           (t
            (bind ((vt i64) (p2 i64)) (wb/rd-valtype s p1 end)
-             (if (fx< p2 0)
-               (res/Err (wb/rd-err p2 "local type" p1))
-               (dec-local-groups s p2 end (fx- k 1) (fx+ tot cnt) cap (rep-vt cnt vt acc)))))))))
+             (if (fx< p2 0) (values nil p 0 (wb/rd-err p2 "local type" p1))
+               (dec-local-groups s p2 end (fx- k 1) (fx- cap cnt) (rep-vt cnt vt acc)))))))))
 
   ;; Read a bounded section count, then tail-call its entry decoder with the original refusal label.
   (defmacro counted-section (s p end cap label decoder &rest args)
@@ -351,14 +349,11 @@
              (bind ((ng i64) (p2 i64)) (wb/rd-u32 s p1 bend)
                (if (fx< p2 0)
                  (res/Err (wb/rd-err p2 "local groups" p1))
-                 (match (dec-local-groups s p2 bend ng 0 rem-locals nil)
-                   ((res/Err m) (res/Err m))
-                   ((res/Ok lres)
-                    (match (dec-insns s (at lres 1) bend 0 nil)
-                      ((res/Err m) (res/Err m))
-                      ((res/Ok ins)
-                       (dec-codes-loop s bend end (fx- n 1) (fx- rem-locals (at lres 2))
-                                       (cons (make-decfunc (at lres 0) ins sz) acc))))))))))))))
+                 (bind ((locals (list i64)) (p3 i64) (left i64) (l-err str)) (dec-local-groups s p2 bend ng rem-locals nil)
+                   (if (not (equal l-err "")) (res/Err l-err)
+                     (bind ((ins (list WInsn)) (i-err str)) (dec-insns s p3 bend 0 nil)
+                       (if (not (equal i-err "")) (res/Err i-err)
+                         (dec-codes-loop s bend end (fx- n 1) left (cons (make-decfunc locals ins sz) acc))))))))))))))
 
   ;; Decode Data section (11): only active memory-0 segments with `i32.const offset; end`.
   (def- dec-data-sec ((s str) (p i64) (end i64)) -> (res/Result (list we/WasmData) str)
