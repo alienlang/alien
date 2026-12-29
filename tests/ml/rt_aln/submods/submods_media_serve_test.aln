@@ -451,17 +451,10 @@
 (def- alloc-wants ((rows (list (pair i64 (list str))))) -> (list i64)
   (if (null rows) nil (append (same-count (cdr (car rows)) (car (car rows))) (alloc-wants (cdr rows)))))
 
-;; Contract constants and the status mapping each engine's codes go through.
+;; Contract constants, bucket sizes, alignment and allocator families.
 (def- contract-checks () -> i64
   (fx+ (r/check "dtype codes" (and (fx= (k/DT-F32) 0) (fx= (k/DT-BOOL) 6) (fx= (k/DT-U8) 9)))
   (fx+ (r/check "dtype widths" (equal (list (k/dtype-bytes (k/DT-BF16)) (k/dtype-bytes (k/DT-F64)) (k/dtype-bytes 10)) '(2 8 0)))
-  (fx+ (r/check "engine statuses"
-         (equal (list (m/media-status-code "vlm" 0) (m/media-status-code "vlm" -100) (m/media-status-code "vlm" -5) (m/media-status-code "embed" -7)
-                      (m/media-status-code "embed" -4) (m/media-status-code "diffusion" -2))
-                '("" "ERR_SESSION_POISONED" "ERR_OOM" "ERR_INVALID_ARG" "ERR_CUDA" "ERR_NOT_FOUND")))
-  (fx+ (r/check "engine status edges"
-         (equal (list (m/media-status-code "diffusion" -4) (m/media-status-code "diffusion" -5) (m/media-status-code "embed" -25) (m/media-status-code "embed" -20) (m/media-status-code "embed" -23) (m/media-status-code "embed" -19) (m/media-status-code "vlm" -7) (m/media-status-code "serve" -999))
-                '("ERR_OOM" "ERR_CUDA" "ERR_CUDA" "ERR_NOT_FOUND" "ERR_NOT_FOUND" "ERR_INVALID_ARG" "ERR_INTERNAL" "ERR_INVALID_ARG")))
   (fx+ (let ((buckets '(64 128 192 256 384 512 768 1024 1536 2048 3072 4096 6144 8192 12288 16384)))
          (r/check "every bucket holds its own size, and one token more moves up"
            (and (equal (cons 64 buckets) (picks (cons 0 buckets) 0)) (equal (append (cdr buckets) (list 0)) (picks buckets 1)))))
@@ -475,8 +468,10 @@
             (r/check "every allocator name, plain and versioned, and names that are none"
               (and (equal (map-families (alloc-names) "") (alloc-wants (alloc-names)))
                    (equal (map-families (cdr (alloc-names)) "_v3020") (alloc-wants (cdr (alloc-names))))
-                   (equal (families '("malloc_v2" "cuMemAllocFake" "cuMemHostAllocFake" "cudaMallocAsyncX" "cuMemAlloc_v" "cuMemAlloc_v2x" "cuMemAlloc_2" "" "cu"))
-                          '(-1 -1 -1 -1 -1 -1 -1 -1 -1))))))))))))
+                   (fx= (m/media-alloc-family "cuMemAlloc_v9") 16)
+                   (equal (families '("malloc_v2" "cuMemAllocFake" "cuMemHostAllocFake" "cudaMallocAsyncX" "cuMemAlloc_v" "cuMemAlloc_v2x" "cuMemAlloc_2" "cuMemAlloc_x2" "cuMemAlloc_v/"
+                                              "" "cu"))
+                          '(-1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))))))))))
 
 ;; Slot table corners: no table, a bad count or dtype, byte counts that would wrap 61 bits, and a slot retired twice.
 (def- table-checks () -> i64 !ffi

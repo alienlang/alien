@@ -33,7 +33,7 @@
                  VerbRegistry verb-register!))
   (export VerbSpec make-verbspec verbspec-name verbspec-family verbspec-binding
           verbspec-schema verbspec-needs-cuda
-          media-verb-specs media-status-code media-alloc-family
+          media-verb-specs media-alloc-family
           media-smart-resize media-pick-lm-bucket media-align256
           submods-media-verb-names submods-media-try-dispatch register-submods-media-verbs!)
 
@@ -442,26 +442,6 @@
       ((null specs) nil)
       ((equal (verbspec-name (car specs)) name) (car specs))
       (t (spec-of (cdr specs) name))))
-
-  ;; Maps an engine status onto the contract codes. Zero stays empty, because a
-  ;; caller that sees a code should be looking at a failure.
-  (def media-status-code ((family str) (status i64)) -> str
-    (cond
-      ((fx= status 0) "")
-      ((or (fx= status -100) (and (equal family "embed") (fx= status -9))) "ERR_SESSION_POISONED")
-      ((or (fx= status -101) (fx= status -200)
-           (and (equal family "diffusion") (or (fx= status -5) (fx= status -6)))
-           (and (equal family "embed") (or (fx= status -4) (fx= status -25)))) "ERR_CUDA")
-      ((or (and (equal family "diffusion") (fx= status -4))
-           (and (equal family "vlm") (fx= status -5))
-           (and (equal family "embed") (or (fx= status -3) (fx= status -6)))) "ERR_OOM")
-      ((or (and (equal family "vlm") (fx= status -2))
-           (and (equal family "embed") (or (fx= status -13) (fx= status -18)))) "ERR_SHAPE")
-      ((or (and (equal family "diffusion") (or (fx= status -2) (fx= status -3)))
-           (and (equal family "vlm") (or (fx= status -4) (fx= status -8)))
-           (and (equal family "embed") (fx<= status -20) (fx>= status -23))) "ERR_NOT_FOUND")
-      ((and (equal family "vlm") (or (fx= status -3) (fx= status -7))) "ERR_INTERNAL")
-      (t "ERR_INVALID_ARG")))
 
   ;; Allocator names by family. Host families run 0..6 as the interposer numbered them, and those of the CUPTI table k_tab
   ;; in ext/ml/diffusion/ad_cupti_gate.cpp come back offset by ten, so one integer names either side without colliding.
