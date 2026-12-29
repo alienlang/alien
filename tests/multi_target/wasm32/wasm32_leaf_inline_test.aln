@@ -4,7 +4,7 @@
 (import json :as json)
 (import binfmt_wire :as bf)
 (import result :as res)
-(import mt_test_helpers :only (no-skip-strict-mode-p))
+(import mt_test_helpers :only (find-in-safe-dirs no-skip-strict-mode-p))
 
 ;; Exercise repeated small reads, a larger single caller, and a two-lane narrow return.
 (def fixture ()
@@ -358,12 +358,19 @@
         (if gzip (check-size ld gzip (nth 2 wasms)) (missing-tool "gzip byte budget" "gzip")))
       (missing-tool "linked runtime and byte budget" "wasm-ld"))))
 
-;; Honor the explicit override, then check PATH and the two standard Homebrew LLVM prefixes.
+;; Homebrew kegs that can hold `wasm-ld`. The `llvm` formula bundles LLD only through version 18; later releases
+;; ship it in `lld`.
+(def- brew-ld-dirs () -> (list str)
+  '("/opt/homebrew/opt/llvm/bin" "/usr/local/opt/llvm/bin" "/opt/homebrew/opt/lld/bin" "/usr/local/opt/lld/bin"
+    "/opt/homebrew/opt/llvm@18/bin" "/usr/local/opt/llvm@18/bin"))
+
+;; Honor the explicit override, then check PATH and the standard Homebrew LLVM/LLD kegs.
 (def- wasm-linker () -> (? str) (!fs-ro !exec)
-  (let ((override (sh/getenv "WASM_LD")) (arm "/opt/homebrew/opt/llvm/bin/wasm-ld")
-        (x86 "/usr/local/opt/llvm/bin/wasm-ld"))
-    (cond ((sh/safe-exe-p override) override)
-          (t (or (sh/which "wasm-ld") (and (sh/safe-exe-p arm) arm) (and (sh/safe-exe-p x86) x86))))))
+  (let ((override (sh/getenv "WASM_LD")))
+    (cond ((and (stringp override) (> (len override) 0) (sh/safe-exe-p override)) override)
+          (t (or (sh/which "wasm-ld")
+                 (let ((ld (find-in-safe-dirs "wasm-ld" (brew-ld-dirs))))
+                   (if (equal ld "") nil ld)))))))
 
 ;; Run under the regular multi-target runner, even without a Wasm linker.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
