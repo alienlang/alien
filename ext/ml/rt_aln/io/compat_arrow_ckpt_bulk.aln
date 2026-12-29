@@ -1011,7 +1011,7 @@
     (let* ((norm (nth 4 a)) (scale (if (f64= norm 2.0) (f64- (nth 6 a) (nth 5 a)) (nth 6 a))))
       (and (not (f64> (nth 1 a) (nth 2 a))) (or (f64= (nth 3 a) 0.0) (f64= (nth 3 a) 1.0)) (f64> (nth 7 a) 0.0)
            (or (f64= norm 0.0)
-               (and (or (f64= norm 1.0) (f64= norm 2.0)) (not (f64< scale 0.0)) (f64= (f64- scale scale) 0.0))))))
+               (and (or (f64= norm 1.0) (f64= norm 2.0)) (not (f64< scale 0.0)) (u64< (u64-and (f64->bits scale) 9223372036854775807) 9218868437227405312))))))
 
   ;; Parses a projection against the schema: ('ok . ArrowProj) or ('err . status). Status 6 names a column whose
   ;; type can't be read at all. Anything else is a usage error.
@@ -1076,7 +1076,7 @@
 
   ;; Whether a finite value fits an f32 without becoming infinite.
   (def- f32-range? ((x f64)) -> bool
-    (and (f64= (f64- x x) 0.0) (not (f64> x 3.4028234663852886e38)) (not (f64< x -3.4028234663852886e38))))
+    (and (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312) (not (f64> x 3.4028234663852886e38)) (not (f64< x -3.4028234663852886e38))))
 
   ;; Stores rows i to n as f32, stride bytes apart. f32 keeps its bits, i64 rounds once, and an f64 beyond the f32
   ;; range fails.
@@ -1086,7 +1086,7 @@
       ((fx= ty 3) (ffi-copy-at out 0 p (fx* i 4) 4) (emit-dense! p ty (fx+ i 1) n (fx+ out stride) stride))
       ((fx= ty 4)
        (let ((x (ffi-read-f64 p (fx* i 8))))
-         (and (or (f32-range? x) (not (f64= (f64- x x) 0.0)))
+         (and (or (f32-range? x) (not (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312)))
               (progn (ffi-write-f32 out 0 x) (emit-dense! p ty (fx+ i 1) n (fx+ out stride) stride)))))
       (t (ffi-write-f32 out 0 (if (fx= ty 1) (ffi-read-i32 p (fx* i 4)) (ffi-read-i64 p (fx* i 8))))
          (emit-dense! p ty (fx+ i 1) n (fx+ out stride) stride))))
@@ -1096,7 +1096,7 @@
   (def- emit-prep! ((p i64) (ty i64) (i i64) (n i64) (out i64) (stride i64) (a (list f64)) (denom f64)) -> bool !ffi
     (if (fx= i n)
       t
-      (let* ((x0 (cell-f64 p ty i)) (x1 (if (f64= (f64- x0 x0) 0.0) x0 (nth 0 a)))
+      (let* ((x0 (cell-f64 p ty i)) (x1 (if (u64< (u64-and (f64->bits x0) 9223372036854775807) 9218868437227405312) x0 (nth 0 a)))
              (x2 (if (f64< x1 (nth 1 a)) (nth 1 a) x1)) (x3 (if (f64> x2 (nth 2 a)) (nth 2 a) x2))
              (x4 (if (f64= (nth 3 a) 0.0) x3 (cio-log1p (if (f64> x3 0.0) x3 0.0))))
              (x5 (if (f64= (nth 4 a) 0.0) x4 (f64/ (f64- x4 (nth 5 a)) denom))))

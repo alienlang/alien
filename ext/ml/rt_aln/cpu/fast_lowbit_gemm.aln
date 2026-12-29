@@ -707,7 +707,7 @@
   (def- scales-ok? ((p i64) (i i64) (n i64) (zero-ok bool)) -> bool !ffi
     (or (fx>= i n)
         (let ((s (ffi-read-f32 p (fx* i 4))))
-          (and (or (f64> s 0.0) (and zero-ok (f64= s 0.0))) (f64= (f64- s s) 0.0) (scales-ok? p (fx+ i 1) n zero-ok)))))
+          (and (or (f64> s 0.0) (and zero-ok (f64= s 0.0))) (u64< (u64-and (f64->bits s) 9223372036854775807) 9218868437227405312) (scales-ok? p (fx+ i 1) n zero-ok)))))
 
   ;; Hands out a freshly allocated output, or frees it when the kernel failed.
   (def- finish ((st rt/RtState) (out rt/TensorSlot) (res (pair sym any))) -> (pair sym any) !ffi

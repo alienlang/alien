@@ -220,7 +220,7 @@
   ;; Rounds y when y*(1 - e) and y*(1 + e) share one binary32 value (subnormal, signed zero and Inf included), else NaN.
   (def- near-f32 ((y f64) (e f64)) -> f64
     (let* ((d (f64* y e)) (b (round-f64-f32 (f64+ y d))))
-      (if (f64= (round-f64-f32 (f64- y d)) b) b (f64/ 0.0 0.0))))
+      (if (f64= (round-f64-f32 (f64- y d)) b) b (bits->f64 9221120237041090560))))
   ;; Second Ziv step for any result exponent: near-f32 within relative error e when decided, else the DD body.
   (defmacro near-or (y e slow) `(let ((n# (near-f32 ,y ,e))) (if (f64= n# n#) n# ,slow)))
   ;; Exact Knuth TwoSum s + e = a + b.
@@ -374,7 +374,7 @@
   (def- expf-slow ((x f64) (y f64)) -> f64
     (cond
       ((f64-nan? x) (f64+ x x))
-      ((f64> x 88.72283935546875) (f64/ 1.0 0.0))
+      ((f64> x 88.72283935546875) (bits->f64 9218868437227405312))
       ((f64< x -103.97208404541016) (if (f64= x -105.0) (f64-fresh 0.0) (expf-slow -105.0 y)))
       ((f64= x 0.0) (f64-fresh 1.0))
       (t (near-or y 1.1368683772161603e-13 (dd-let ((eh el (dd-exp x 0.0))) (round-dd-f32 eh el))))))
@@ -385,7 +385,7 @@
   (def- exp2f-slow ((x f64) (y f64)) -> f64
     (cond
       ((f64-nan? x) (cold-nan x exp2f-slow (f64+ x x) y))
-      ((f64>= x 128.0) (f64/ 1.0 0.0))
+      ((f64>= x 128.0) (bits->f64 9218868437227405312))
       ((f64<= x -150.0) (f64-fresh 0.0))
       ((f64= x (f64-trunc x)) (round-f64-f32 (pow2-f64 (f64->int x))))
       (t (near-or y 1.1368683772161603e-13
@@ -399,7 +399,7 @@
   (def- expm1f-slow ((x f64) (y f64)) -> f64
     (cond
       ((or (f64-nan? x) (f64= x 0.0)) (if (f64-nan? x) (cold-nan x expm1f-slow (f64+ x x) y) (f64+ x x)))
-      ((f64> x 88.72283935546875) (f64/ 1.0 0.0))
+      ((f64> x 88.72283935546875) (bits->f64 9218868437227405312))
       ((f64<= x -18.0) (f64-fresh -1.0))
       (t (near-or y 1.4551915228366852e-11 (dd-let ((eh el (dd-expm1 (f64+ x 0.0)))) (round-dd-f32 eh el))))))
   ;; Correctly-rounded binary32 e^x - 1 (0-ULP exact RNE).
@@ -419,16 +419,16 @@
   (def- logf-slow ((x f64)) -> f64
     (cond
       ((or (f64-nan? x) (and (f64-inf? x) (f64> x 0.0))) (f64+ x x))
-      ((f64< x 0.0) (if (f64= x -1.0) (f64/ 0.0 0.0) (logf-slow -1.0)))
-      ((f64= x 0.0) (f64/ -1.0 0.0))
+      ((f64< x 0.0) (if (f64= x -1.0) (bits->f64 9221120237041090560) (logf-slow -1.0)))
+      ((f64= x 0.0) (bits->f64 18442240474082181120))
       ((f64= x 1.0) (f64-fresh 0.0))
       (t (dd-let ((lh ll (dd-log (f64+ x 0.0) 0.0))) (round-dd-f32 lh ll)))))
   ;; Exact fallback for log2f (unary unboxed f64 -> f64).
   (def- log2f-slow ((x f64)) -> f64
     (cond
       ((or (f64-nan? x) (and (f64-inf? x) (f64> x 0.0))) (if (f64-nan? x) (cold-nan x log2f-slow (f64+ x x)) (f64+ x x)))
-      ((f64< x 0.0) (f64/ 0.0 0.0))
-      ((f64= x 0.0) (f64/ -1.0 0.0))
+      ((f64< x 0.0) (bits->f64 9221120237041090560))
+      ((f64= x 0.0) (bits->f64 18442240474082181120))
       ((f64= x 1.0) (f64-fresh 0.0))
       ((u64= (u64-and (f64->bits x) 4503599627370495) 0)
        (f64 (fx- (u64->fx (u64-and (u64-shr (f64->bits x) 52) 2047)) 1023)))
@@ -445,8 +445,8 @@
   (def- log1pf-slow ((x f64) (y f64)) -> f64
     (cond
       ((f64-nan? x) (cold-nan x log1pf-slow (f64+ x x) y))
-      ((f64< x -1.0) (f64/ 0.0 0.0))
-      ((f64= x -1.0) (f64/ -1.0 0.0))
+      ((f64< x -1.0) (bits->f64 9221120237041090560))
+      ((f64= x -1.0) (bits->f64 18442240474082181120))
       ((or (f64= x 0.0) (f64-inf? x)) (f64+ x x))
       ((f64< (f64-abs x) 0.03)
        (near-or y 9.094947017729282e-13
@@ -502,7 +502,7 @@
   (def- sinf-slow ((x f64) (y f64)) -> f64
     (let ((ax (f64-abs x)))
       (cond
-        ((or (f64-nan? x) (f64-inf? x)) (f64/ 0.0 0.0))
+        ((or (f64-nan? x) (f64-inf? x)) (bits->f64 9221120237041090560))
         ((f64= x 0.0) (f64+ x x))
         ((f64< x 0.0) (f64-neg (sinf-slow ax (f64-neg y))))
         ((f64< ax 0.7853981633974483)
@@ -513,7 +513,7 @@
   (def- cosf-slow ((x f64)) -> f64
     (let ((ax (f64-abs x)))
       (cond
-        ((or (f64-nan? x) (f64-inf? x)) (f64/ 0.0 0.0))
+        ((or (f64-nan? x) (f64-inf? x)) (bits->f64 9221120237041090560))
         ((f64= x 0.0) (f64-fresh 1.0))
         ((f64< x 0.0) (cosf-slow ax))
         ((f64< ax 0.7853981633974483)
@@ -532,7 +532,7 @@
   ;; Exact fallback for tanf.
   (def- tanf-slow ((x f64) (y f64)) -> f64
     (cond
-      ((or (f64-nan? x) (f64-inf? x)) (if (f64-nan? x) (cold-nan x tanf-slow (f64/ 0.0 0.0) y) (f64/ 0.0 0.0)))
+      ((or (f64-nan? x) (f64-inf? x)) (if (f64-nan? x) (cold-nan x tanf-slow (bits->f64 9221120237041090560) y) (bits->f64 9221120237041090560)))
       ((f64= x 0.0) (f64+ x x))
       ((f64< (f64-abs x) 0.7853981633974483)
        (near-or y 4.547473508864641e-13
@@ -611,12 +611,12 @@
                (v (f64+ (bits->f64 (u64-and xs 4614256656552045848))
                         (bits->f64 (u64-xor (f64->bits a) (u64-and xs 9223372036854775808))))))
           (ziv-ret-sgn v y 65536 (atan2f-slow y x (f64-copysign v y))))
-        (atan2f-slow y x (f64/ 0.0 0.0)))))
+        (atan2f-slow y x (bits->f64 9221120237041090560)))))
   ;; Exact fallback for asinf.
   (def- asinf-slow ((x f64) (y f64)) -> f64
     (let ((ax (f64-abs x)))
       (cond
-        ((or (f64-nan? x) (f64> ax 1.0)) (if (f64-nan? x) (cold-nan x asinf-slow (f64/ 0.0 0.0) y) (f64/ 0.0 0.0)))
+        ((or (f64-nan? x) (f64> ax 1.0)) (if (f64-nan? x) (cold-nan x asinf-slow (bits->f64 9221120237041090560) y) (bits->f64 9221120237041090560)))
         ((f64= x 0.0) (f64+ x x))
         ((f64= ax 1.0) (f64-copysign 1.5707963705062866 x))
         (t (near-or y 2.9103830456733704e-11
@@ -638,7 +638,7 @@
   ;; Exact fallback for acosf.
   (def- acosf-slow ((x f64)) -> f64
     (cond
-      ((or (f64-nan? x) (f64> (f64-abs x) 1.0)) (if (f64-nan? x) (cold-nan x acosf-slow (f64/ 0.0 0.0)) (f64/ 0.0 0.0)))
+      ((or (f64-nan? x) (f64> (f64-abs x) 1.0)) (if (f64-nan? x) (cold-nan x acosf-slow (bits->f64 9221120237041090560)) (bits->f64 9221120237041090560)))
       ((f64= x 1.0) (f64-fresh 0.0))
       ((f64= x -1.0) (f64-fresh 3.1415927410125732))
       ((f64= x 0.0) (f64-fresh 1.5707963705062866))
@@ -660,7 +660,7 @@
     (let ((ax (f64-abs x)) (neg (f64< x 0.0)))
       (cond
         ((or (f64-nan? x) (f64= x 0.0)) (if (f64-nan? x) (cold-nan x sinhf-slow (f64+ x x) y) (f64+ x x)))
-        ((f64> ax 89.4159927368164) (if neg (f64/ -1.0 0.0) (f64/ 1.0 0.0)))
+        ((f64> ax 89.4159927368164) (if neg (bits->f64 18442240474082181120) (bits->f64 9218868437227405312)))
         (t (near-or y 4.547473508864641e-13
              (dd-let ((emh eml (dd-expm1 ax)) (ep1h ep1l (dd-add 1.0 0.0 emh eml))
                       (rh rl (dd-div emh eml ep1h ep1l)) (sh sl (dd-add emh eml rh rl)))
@@ -671,7 +671,7 @@
       (cond
         ((f64-nan? x) (cold-nan x coshf-slow (f64+ x x) y))
         ((f64= x 0.0) (f64-fresh 1.0))
-        ((f64> ax 89.4159927368164) (f64/ 1.0 0.0))
+        ((f64> ax 89.4159927368164) (bits->f64 9218868437227405312))
         (t (near-or y 4.547473508864641e-13
              (dd-let ((eh el (dd-exp ax 0.0)) (ih il (dd-div 1.0 0.0 eh el)) (sh sl (dd-add eh el ih il)))
                (round-dd-f32 (f64* 0.5 sh) (f64* 0.5 sl))))))))
@@ -779,9 +779,9 @@
   ;; Exact fallback for hypotf (Inf-beats-NaN IEEE-754 rule, huge-f64 overflow guard, exact TwoSum/DD sqrt).
   (def- hypotf-slow ((x f64) (y f64)) -> f64
     (cond
-      ((or (f64-inf? x) (f64-inf? y)) (f64/ 1.0 0.0))
+      ((or (f64-inf? x) (f64-inf? y)) (bits->f64 9218868437227405312))
       ((or (f64-nan? x) (f64-nan? y)) (if (and (f64= x 0.0) (f64= y 0.0)) (hypotf-slow x y) (f64+ x y)))
-      ((or (f64> (f64-abs x) 3.5e38) (f64> (f64-abs y) 3.5e38)) (f64/ 1.0 0.0))
+      ((or (f64> (f64-abs x) 3.5e38) (f64> (f64-abs y) 3.5e38)) (bits->f64 9218868437227405312))
       ((f64= x 0.0) (round-f64-f32 (f64-abs y)))
       ((f64= y 0.0) (round-f64-f32 (f64-abs x)))
       (t (near-or (f64sqrt (f64+ (f64* x x) (f64* y y))) 1.1368683772161603e-13
@@ -823,13 +823,13 @@
            (p (f64* y (log-fast x t t))) (y8 (f64* 8.0 y)))
       (cond
         ((and is-p2 (f64= mf (f64-trunc mf)))
-         (cond ((f64<= mf -150.0) (f64-fresh 0.0)) ((f64>= mf 128.0) (f64/ 1.0 0.0))
+         (cond ((f64<= mf -150.0) (f64-fresh 0.0)) ((f64>= mf 128.0) (bits->f64 9218868437227405312))
                (t (round-f64-f32 (pow2-f64 (f64->int mf))))))
-        ((f64> p 130.0) (f64/ 1.0 0.0))
+        ((f64> p 130.0) (bits->f64 9218868437227405312))
         ((f64< p -151.0) (f64-fresh 0.0))
         ((or (f64= y 1.0) (f64= y 2.0))
          (dd-let ((rh rl (dd-two-prod x (if (f64= y 1.0) 1.0 x)))) (round-dd-f32 rh rl)))
-        (t (near-or (if (pos-f32? x) (exp2-fast p) (f64/ 0.0 0.0)) 2.9103830456733704e-11
+        (t (near-or (if (pos-f32? x) (exp2-fast p) (bits->f64 9221120237041090560)) 2.9103830456733704e-11
              (cond
                ((and (f64> y 0.0) (f64<= y8 256.0) (f64= y8 (f64-trunc y8)))
                 (bind ((b i64) (k i64)) (reduce-dyadic (f64->int y8) 3)
@@ -847,12 +847,12 @@
       ((or (f64= y 0.0) (f64= x 1.0)) (f64-fresh 1.0))
       ((or (f64-nan? x) (f64-nan? y)) (if (and (f64= x 0.0) (f64= y 0.0)) (powf-slow x y) (f64+ x y)))
       ((and (f64= x -1.0) (f64-inf? y)) (f64-fresh 1.0))
-      ((f64-inf? y) (if (eq (f64> (f64-abs x) 1.0) (f64> y 0.0)) (f64/ 1.0 0.0) (f64-fresh 0.0)))
+      ((f64-inf? y) (if (eq (f64> (f64-abs x) 1.0) (f64> y 0.0)) (bits->f64 9218868437227405312) (f64-fresh 0.0)))
       ((or (f64= x 0.0) (f64-inf? x))
-       (let ((mag (if (eq (f64= x 0.0) (f64< y 0.0)) (f64/ 1.0 0.0) (f64-fresh 0.0))))
+       (let ((mag (if (eq (f64= x 0.0) (f64< y 0.0)) (bits->f64 9218868437227405312) (f64-fresh 0.0))))
          (if (and (f64-negbit? x) (f64-odd-int? y)) (f64-neg mag) mag)))
       ((f64< x 0.0)
-       (if (not (f64= y (f64-trunc y))) (f64/ 0.0 0.0)
+       (if (not (f64= y (f64-trunc y))) (bits->f64 9221120237041090560)
          (let ((r (powf-pos-dd (f64-abs x) y))) (if (f64-odd-int? y) (f64-neg r) r))))
       (t (powf-pos-dd x y))))
   ;; Correctly-rounded binary32 pow(x, y) (0-ULP exact RNE; 64-entry log2 + exp2 fast path).

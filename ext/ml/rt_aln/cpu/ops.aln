@@ -890,7 +890,7 @@
         ((equal body "nan") (quiet-nan))
         ((decimal? low)
          (let* ((v (f64 low)) (r (if (fx= dt (rt/DT-F32)) (f32-round v) v)))
-           (if (f64= (f64- r r) 0.0) v nil)))
+           (if (u64< (u64-and (f64->bits r) 9223372036854775807) 9218868437227405312) v nil)))
         (t nil))))
 
   ;; Smallest and largest value of an integer dtype; any integer is a valid boolean.

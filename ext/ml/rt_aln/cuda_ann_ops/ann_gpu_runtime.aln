@@ -100,7 +100,7 @@
   (def- float32 ((tok str)) -> (? i64)
     (let ((x (s/trim-left tok)))
       (bind (ok v end) (m/parse-f64-scan x 0 (len x))
-        (if (and ok (fx= end (len x)) (f64= (f64- v v) 0.0)) (f64->f32-bits v) nil))))
+        (if (and ok (fx= end (len x)) (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312)) (f64->f32-bits v) nil))))
 
   ;; A tensor reference may have an offset only for the two view-aware operations.
   (def- (parse-slot a !e :where (CudaAnnDriver a !e)) ((drv a) (kind i64) (token str)) -> (pair i64 (? p/Slot)) !e

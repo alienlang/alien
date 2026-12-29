@@ -149,7 +149,7 @@
         (rotate! (at+ p step) (at+ q step) step c s (fx- n 1)))))
 
   ;; True for finite values, including signed zeros and subnormals.
-  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  (def- finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
 
   ;; Largest magnitude, or infinity as soon as a NaN or infinity appears.
   (def- amax ((x i64) (i i64) (n i64) (acc f64)) -> f64 !ffi

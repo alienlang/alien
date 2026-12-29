@@ -257,7 +257,7 @@
     (let ((ps (if (null s) nil (decimal-parts s))))
       (if (null ps)
         nil
-        (let* ((short (shorten s ps)) (v (f64 short))) (if (f64= (f64- v v) 0.0) (cons short v) nil)))))
+        (let* ((short (shorten s ps)) (v (f64 short))) (if (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312) (cons short v) nil)))))
 
   ;; Bit pattern of a decimal token rounded to binary64, or nil. A nonzero token that rounds to zero, or to a subnormal
   ;; it does not equal, is a range error for strtod and is refused, as is an overflow. A token that rounds up to the

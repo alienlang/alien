@@ -35,7 +35,7 @@
 
   ;; Reject nonfinite scalar input and undefined DoRA directions.
   (def- finite? ((v f64)) -> bool
-    (f64= (f64- v v) 0.0))
+    (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312))
 
   ;; Scan decimal digits without letting a permissive conversion accept a prefix.
   (def- digit-end ((s str) (i i64) (n i64)) -> i64

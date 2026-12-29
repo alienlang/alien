@@ -542,7 +542,7 @@
               (while (< q (load-i64 h 14))
                 (let ((v f64 (load-f64 acc (+ (+ (* (shr q 5) 128) (* r 32)) (bit-and q 31))))
                       (col i64 (+ (load-i64 h 13) q)))
-                  (if (= (f64-eq (f64- v v) 0.0) 0)
+                  (if (= (if (< (bit-and (f64->bits v) 0x7fffffffffffffff) 0x7ff0000000000000) 1 0) 0)
                     (put-f32! c (+ (* row (load-i64 h 7)) col) (f64->f32 (call-leaf cell_exact ws row col)))))
                 (set! q (+ q 1))))
             (set! r (+ r 1)))))))

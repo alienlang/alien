@@ -212,7 +212,7 @@
       ((not (float-token tok 0 0)) nil)
       (t
        (let* ((x (f64 tok)) (y (if (member kind '(f32 f32z)) (f32-bits->f64 (f64->f32-bits x)) x)))
-         (if (or (eq kind 'real) (f64= (f64- y y) 0.0)) y nil)))))
+         (if (or (eq kind 'real) (u64< (u64-and (f64->bits y) 9223372036854775807) 9218868437227405312)) y nil)))))
 
   ;; Decimal float grammar as a state machine, because the f64 builtin stops at the first other byte.
   (def- float-token ((tok str) (i i64) (state i64)) -> bool

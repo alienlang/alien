@@ -1,0 +1,578 @@
+;;; tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln -- FP trap regression for the rt_aln sweep
+;;;
+;;; The remaining divide-built infinities or NaNs in f32_math.aln, math_pure.aln
+;;; and every remaining (f64- x x) / (f32- x x) finite check under
+;;; ext/ml/rt_aln used (f64/ 1.0 0.0), (f64/ -1.0 0.0), (f64/ 0.0 0.0) and
+;;; x - x == 0.0, which -O2 folds but -O1 executes as divsd or subsd and
+;;; raises FE_DIVBYZERO or FE_INVALID under armed traps. Every site now uses
+;;; bit constructed constants (bits->f64) or exponent-mask bit checks
+;;; (0x7FF0000000000000 / 0x7F800000), with the same idiom as the earlier
+;;; cpu and noncpu fixes. This suite calls the REAL fixed functions below
+;;; with traps armed (feenableexcept resolved via dlsym(RTLD_DEFAULT) so
+;;; real SIGFPE traps are armed during probes), at whatever optimization
+;;; level the suite binary is built:
+;;;   - ml.math_pure      exp, exp2, log, log2, pow, rsqrt, sin, cos, tanh,
+;;;                       sigmoid, silu, gelu-tanh, gelu-exact, erf, activations
+;;;   - f32_math          expf, exp2f, expm1f, logf, log2f, log1pf, sinf, cosf,
+;;;                       tanf, atanf, atan2f, asinf, acosf, sinhf, coshf,
+;;;                       tanhf, cbrtf, erff, hypotf, powf
+;;;   - cuda_numeric      finite? (the f32-round finite check)
+;;;   - the (-0.0 sign) guards in pow and rsqrt, which built +-Inf from
+;;;     1.0 / x with x a zero, and the neg32 exp kernel prep, which built
+;;;     its NaN from x - x; both now check the sign or exponent bits
+;;; and the source scan below covers all 29 fixed files statically, so
+;;; reverting any single site fails even when its branch is defensive.
+;;; The f32 vector versions keep their base behavior: the guard raises FE_INVALID
+;;; on NaN at -O2; sigmoid-f32v is clean when all lanes are infinite, and traps
+;;; when infinite and finite values are mixed; silu-f32v is clean in both
+;;; cases. Only the neg32 kw guard lanes are trap clean through this guard.
+;;; The f32 vector versions (sigmoid-f32v, silu-f32v, plus exp/tanh/gelu/sin/cos
+;;; as in base) still raise FE_INVALID on NaN, and sigmoid-f32v on infinities
+;;; (matching base, via the vector hot path); only the silu-f32v uniform +-Inf
+;;; lanes and finite large or subnormal lanes are trap clean through the neg32
+;;; kw guard. This suite probes exactly those clean vector inputs (silu-f32v
+;;; with +-Inf, finite large 1e38 and subnormals) under armed traps, and x86-64
+;;; NaN signs are positive (0x7ff8..., matching ARM64).
+;;; A dynamic positive control (a runtime zero loaded from heap memory,
+;;; never a folded literal) proves the flags are live. FP masks are per
+;;; arch (glibc): x86-64 FE_INVALID 1, FE_DIVBYZERO 4, FE_OVERFLOW 8 (trap
+;;; mask 13, FE_ALL_EXCEPT 61); AArch64 1, 2, 4 (trap mask 7, ALL_EXCEPT
+;;; 31). macOS (Darwin) and hosts where dlsym(RTLD_DEFAULT, "feenableexcept")
+;;; finds nothing (musl paths under test) have no armable feenableexcept, so
+;;; the whole suite prints [SKIP] there via testkit without failing to link.
+;;; A glibc host that merely contains a musl loader file under /lib still runs
+;;; (detection is by symbol presence, not by loader path). And because run_ml_tests compiles every rt_aln suite at -O2
+;;; (where the old literals fold to constants and cannot trap), the -O2
+;;; parent ALSO compiles this very file at -O1 and at -O1 --gc-size 65536
+;;; into temp binaries and runs them with the child flag set, asserting
+;;; exit 0. The children do not recurse.
+;;;
+;;; Build and run from the repository root at each optimization level, for example:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe /tmp/fptrapsweep_o2 --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrapsweep_o2
+;;;   build/alien -O1 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe /tmp/fptrapsweep_o1 --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrapsweep_o1
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_vision_mods --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/cuda --file tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln --link-exe /tmp/fptrapsweep_gc --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrapsweep_gc
+;;; Discovered as tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln by
+;;; tests/ml/run_ml_tests.aln rt_aln (compiled, not alien-run).
+
+(import ml.math_pure :as mp)
+(import f32_math :as fm)
+(import cuda_numeric :as cn)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fe-clear "feclearexcept" ((e i32)) -> i32)
+(extern-c c-fe-test "fetestexcept" ((e i32)) -> i32)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-exit-now "_exit" ((rc i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+
+;; FP exception masks for one host. trap = INVALID | DIVBYZERO | OVERFLOW (the three under
+;; test); allex = FE_ALL_EXCEPT (clear mask); inv/div/ovf = the single bits for the controls.
+(struct Masks (trap i64) (allex i64) (inv i64) (div i64) (ovf i64))
+
+;; Resolves feenableexcept via dlsym(RTLD_DEFAULT=0) so the suite links on macOS/musl and
+;; skips gracefully at runtime when the symbol is missing (instead of failing to link).
+(def- fe-enable-addr () -> i64 !ffi (c-dlsym 0 "feenableexcept"))
+(def- fe-disable-addr () -> i64 !ffi (c-dlsym 0 "fedisableexcept"))
+;; Arms the trap mask via the resolved pointer. Returns the previous mask, or -1 when missing.
+(def- fe-enable! ((m Masks)) -> i64 !ffi
+  (let ((f (fe-enable-addr)))
+    (if (fx= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f (masks-trap m)))))
+;; Disarms the trap mask via the resolved pointer. Returns the previous mask, or -1 when missing.
+(def- fe-disable! ((m Masks)) -> i64 !ffi
+  (let ((f (fe-disable-addr)))
+    (if (fx= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f (masks-trap m)))))
+;; True when feenableexcept is available (glibc; false on musl/macOS where it has no equivalent).
+(def- feenableexcept-available? () -> bool !ffi
+  (not (fx= (c-dlsym 0 "feenableexcept") 0)))
+
+;; Bit constructed constants for the fixed sites (the same values the fixed code builds).
+(def POS () -> f64 (bits->f64 9218868437227405312))
+(def NEG () -> f64 (bits->f64 18442240474082181120))
+(def QNAN () -> f64 (bits->f64 9221120237041090560))
+
+;; Returns the masks for arch, or nil for an unsupported host (macOS is skipped before this).
+(def- masks-for ((arch str)) -> any
+  (cond
+    ((equal arch "x86_64") (make-masks 13 61 1 4 8))
+    ((or (equal arch "aarch64") (equal arch "arm64")) (make-masks 7 31 1 2 4))
+    (t nil)))
+
+;; Runs uname with one argument and returns its trimmed stdout ("" when uname is missing).
+(def- uname-arg ((a str)) -> str !exec
+  (let ((u (sh/which "uname")))
+    (if (null u) "" (s/trim (at (sh/exec-cmd (list (str u) a) "") 1)))))
+
+;; 0 when ok, else 1 after printing the label.
+(def- chk ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL " label)) 1)))
+
+;; Allocates n bytes or aborts.
+(def- heap ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc n)))
+    (if (fx= p 0) (error "malloc failed") p)))
+
+;; True for NaN (quiet or signaling).
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+
+;; Clears every exception flag. Must run with no other FP op between it and the test.
+(def- clear-flags! ((m Masks)) -> i64 !ffi
+  (progn (c-fe-clear (masks-allex m)) 0))
+
+;; Renders which of the trap bits fired, for an exact diagnostic.
+(def- flag-note ((m Masks) (flags i64)) -> str
+  (cat "INVALID=" (str (fxand flags (masks-inv m))) " DIVBYZERO=" (str (fxand flags (masks-div m)))
+       " OVERFLOW=" (str (fxand flags (masks-ovf m)))))
+
+;; Raises unless the trap mask is clean. Call this with no other FP op between the kernel
+;; and here, so the flags reflect only the kernel.
+(def- expect-clean ((m Masks) (label str)) -> i64 (!io !ffi)
+  (let ((flags (c-fe-test (masks-trap m))))
+    (if (fx= flags 0) 0
+      (progn (print (cat "FAIL " label " trap flags=" (str flags) " (" (flag-note m flags)
+                          ") mask=" (str (masks-trap m))))
+             1))))
+
+;; Positive control: a runtime 1.0 / 0.0 must set FE_DIVBYZERO. The zero comes from heap
+;; memory so both -O1 and -O2 execute a real divsd instead of folding a literal.
+(def- control-div-zero! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 8)))
+    (ffi-write-f64 buf 0 0.0)
+    (clear-flags! m)
+    (let* ((zero (ffi-read-f64 buf 0))
+           (got (f64/ 1.0 zero))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (f64= got (POS)) (fx= flags (masks-div m)))))
+      (c-free buf)
+      (chk "control: runtime 1.0 / 0.0 sets FE_DIVBYZERO" ok))))
+
+;; Positive control: a runtime 0.0 / 0.0 must set FE_INVALID. Both zeros come from heap.
+(def- control-zero-zero! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 16)))
+    (ffi-write-f64 buf 0 0.0)
+    (ffi-write-f64 buf 8 0.0)
+    (clear-flags! m)
+    (let* ((a (ffi-read-f64 buf 0))
+           (b (ffi-read-f64 buf 8))
+           (got (f64/ a b))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (nan? got) (fx= flags (masks-inv m)))))
+      (c-free buf)
+      (chk "control: runtime 0.0 / 0.0 sets FE_INVALID" ok))))
+
+;; Positive control: a runtime overflow must set FE_OVERFLOW. The factor comes from heap
+;; so both -O1 and -O2 execute a real mulsd.
+(def- control-overflow! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 8)))
+    (ffi-write-f64 buf 0 1.0e308)
+    (clear-flags! m)
+    (let* ((big (ffi-read-f64 buf 0))
+           (got (f64* big big))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (f64= got (POS)) (fx= flags (masks-ovf m)))))
+      (c-free buf)
+      (chk "control: runtime 1e308 * 1e308 sets FE_OVERFLOW" ok))))
+
+;; Bit constructed constants for every fixed site, each checked trap clean. POS/NEG/(QNAN)
+;; cover the +Inf, -Inf and 0.0/0.0 NaN sites, and the finite check mirrors the fixed idiom.
+(def- constants-clean! ((m Masks)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((fin (u64< (u64-and (f64->bits 1.5) 9223372036854775807) 9218868437227405312))
+         (fin-inf (u64< (u64-and (f64->bits (POS)) 9223372036854775807) 9218868437227405312))
+         (fin-nan (u64< (u64-and (f64->bits (QNAN)) 9223372036854775807) 9218868437227405312))
+         (scaled (f64* 2.0 (POS)))
+         (flags (c-fe-test (masks-trap m))))
+    (fx+ (chk "bits constants construct without trap" (fx= flags 0))
+         (fx+ (chk "POS is +Inf" (f64= (POS) (bits->f64 9218868437227405312)))
+              (fx+ (chk "NEG is -Inf" (f64= (NEG) (bits->f64 18442240474082181120)))
+                   (fx+ (chk "(QNAN) is NaN" (nan? (QNAN)))
+                        (fx+ (chk "(POS) or (NEG) never equal NaN"
+                                  (and (not (nan? (POS))) (not (nan? (NEG)))))
+                             (fx+ (chk "finite check says 1.5 is finite" fin)
+                                  (fx+ (chk "finite check rejects +Inf" (not fin-inf))
+                                       (fx+ (chk "finite check rejects NaN" (not fin-nan))
+                                            (chk "scale by (POS)-INF stays trap clean" (f64= scaled (POS)))))))))))))
+
+;; Restores the FP environment after all checks: disarm the trap mask and clear the flags.
+(def- restore-fp! ((m Masks)) -> i64 !ffi
+  (progn (fe-disable! m) (c-fe-clear (masks-allex m)) 0))
+
+;; Runs thunk with traps armed and the flags cleared, then checks trap cleanliness and the
+;; value class: 'pos for +Inf, 'neg for -Inf, 'nan for NaN, 'val for exact f64 equality,
+;; 'lohi for lo <= got < hi with want packed as (lo, hi) in two thunks. Returns 0 on pass.
+;; Traps are armed via dlsym-resolved feenableexcept so a trapping kernel dies with SIGFPE
+;; instead of only setting a flag; the flags are also fetched while armed for an exact diagnostic.
+(def- probe! ((m Masks) (label str) (thunk (fn () f64)) (kind sym) (want f64))
+    -> i64 (!io !ffi)
+  (let ((ar (fe-enable! m)))
+    (clear-flags! m)
+    (let* ((got (funcall thunk))
+           (bad (expect-clean m label))
+           (dis (fe-disable! m))
+           (ok (cond
+                 ((eq kind 'pos) (f64= got (POS)))
+                 ((eq kind 'neg) (f64= got (NEG)))
+                 ((eq kind 'nan) (nan? got))
+                 ((eq kind 'zero) (f64= got 0.0))
+                 ((eq kind 'one) (f64= got 1.0))
+                 (t (f64= got want)))))
+      (fx+ bad
+        (fx+ (chk label ok)
+          (if (fx< ar 0) 0 (chk (cat label " (disarmed)") (fx= dis (masks-trap m)))))))))
+
+;; Runs a boolean thunk with traps armed and checks trap cleanliness. Returns 0 on pass.
+(def- probe-bool! ((m Masks) (label str) (thunk (fn () bool))) -> i64 (!io !ffi)
+  (let ((ar (fe-enable! m)))
+    (clear-flags! m)
+    (let* ((got (funcall thunk))
+           (bad (expect-clean m label))
+           (dis (fe-disable! m)))
+      (fx+ bad
+        (fx+ (chk label got)
+          (if (fx< ar 0) 0 (chk (cat label " (disarmed)") (fx= dis (masks-trap m)))))))))
+
+;; ml.math_pure special values: every fixed guard and constant site is exercised here.
+(def- math-pure! ((m Masks)) -> i64 (!io !ffi)
+  (fx+ (probe! m "mp exp(+Inf)=+Inf" (lambda () -> f64 (mp/exp (POS))) 'pos 0.0)
+       (fx+ (probe! m "mp exp(-Inf)=+0" (lambda () -> f64 (mp/exp (NEG))) 'zero 0.0)
+            (fx+ (probe! m "mp exp(NaN)=NaN" (lambda () -> f64 (mp/exp (QNAN))) 'nan 0.0)
+                 (fx+ (probe! m "mp exp(0)=1" (lambda () -> f64 (mp/exp 0.0)) 'one 1.0)
+                      (fx+ (probe! m "mp exp2(+Inf)=+Inf" (lambda () -> f64 (mp/exp2 (POS))) 'pos 0.0)
+                           (fx+ (probe! m "mp exp2(NaN)=NaN" (lambda () -> f64 (mp/exp2 (QNAN))) 'nan 0.0)
+                                (fx+ (probe! m "mp log(0)=-Inf" (lambda () -> f64 (mp/log 0.0)) 'neg 0.0)
+                                     (fx+ (probe! m "mp log(+Inf)=+Inf" (lambda () -> f64 (mp/log (POS))) 'pos 0.0)
+                                          (fx+ (probe! m "mp log(-1)=NaN" (lambda () -> f64 (mp/log -1.0)) 'nan 0.0)
+                                               (fx+ (probe! m "mp log(1)=0" (lambda () -> f64 (mp/log 1.0)) 'zero 0.0)
+                                                    (fx+ (probe! m "mp log2(0)=-Inf" (lambda () -> f64 (mp/log2 0.0)) 'neg 0.0)
+                                                         (fx+ (probe! m "mp log2(+Inf)=+Inf" (lambda () -> f64 (mp/log2 (POS))) 'pos 0.0)
+                                                              (fx+ (probe! m "mp log2(-1)=NaN" (lambda () -> f64 (mp/log2 -1.0)) 'nan 0.0)
+                                                                   (fx+ (probe! m "mp rsqrt(+0)=+Inf" (lambda () -> f64 (mp/rsqrt 0.0)) 'pos 0.0)
+                                                                        (fx+ (probe! m "mp rsqrt(-0)=-Inf" (lambda () -> f64 (mp/rsqrt (f64* -1.0 0.0))) 'neg 0.0)
+                                                                             (fx+ (probe! m "mp rsqrt(+Inf)=0" (lambda () -> f64 (mp/rsqrt (POS))) 'zero 0.0)
+                                                                                  (fx+ (probe! m "mp rsqrt(NaN)=NaN" (lambda () -> f64 (mp/rsqrt (QNAN))) 'nan 0.0)
+                                                                                       (fx+ (probe! m "mp rsqrt(4)=0.5" (lambda () -> f64 (mp/rsqrt 4.0)) 'val 0.5)
+                                                                                            (fx+ (probe! m "mp pow(+0,-1)=+Inf" (lambda () -> f64 (mp/pow 0.0 -1.0)) 'pos 0.0)
+                                                                                                 (fx+ (probe! m "mp pow(-0,-1)=-Inf" (lambda () -> f64 (mp/pow (f64* -1.0 0.0) -1.0)) 'neg 0.0)
+                                                                                                      (fx+ (probe! m "mp pow(-0,-2)=+Inf" (lambda () -> f64 (mp/pow (f64* -1.0 0.0) -2.0)) 'pos 0.0)
+                                                                                                           (fx+ (probe! m "mp pow(NaN,1)=NaN" (lambda () -> f64 (mp/pow (QNAN) 1.0)) 'nan 0.0)
+                                                                                                                (fx+ (probe! m "mp sin(+Inf)=NaN" (lambda () -> f64 (mp/sin (POS))) 'nan 0.0)
+                                                                                                                     (fx+ (probe! m "mp cos(+Inf)=NaN" (lambda () -> f64 (mp/cos (POS))) 'nan 0.0)
+                                                                                                                          (fx+ (probe! m "mp tanh(+Inf)=1" (lambda () -> f64 (mp/tanh (POS))) 'one 1.0)
+                                                                                                                               (fx+ (probe! m "mp tanh(-Inf)=-1" (lambda () -> f64 (mp/tanh (NEG))) 'val -1.0)
+                                                                                                                                    (fx+ (probe! m "mp sigmoid(+Inf)=1" (lambda () -> f64 (mp/sigmoid (POS))) 'one 1.0)
+                                                                                                                                         (fx+ (probe! m "mp sigmoid(-Inf)=0" (lambda () -> f64 (mp/sigmoid (NEG))) 'zero 0.0)
+                                                                                                                                              (fx+ (probe! m "mp sigmoid(NaN)=NaN" (lambda () -> f64 (mp/sigmoid (QNAN))) 'nan 0.0)
+                                                                                                                                                   (fx+ (probe! m "mp silu(+Inf)=+Inf" (lambda () -> f64 (mp/silu (POS))) 'pos 0.0)
+                                                                                                                                                        (fx+ (probe! m "mp silu(-Inf)=+0" (lambda () -> f64 (mp/silu (NEG))) 'zero 0.0)
+                                                                                                                                                             (fx+ (probe! m "mp silu(NaN)=NaN" (lambda () -> f64 (mp/silu (QNAN))) 'nan 0.0)
+                                                                                                                                                                  (fx+ (probe! m "mp gelu-tanh(+Inf)=+Inf" (lambda () -> f64 (mp/gelu-tanh (POS))) 'pos 0.0)
+                                                                                                                                                                       (fx+ (probe! m "mp gelu-tanh(-Inf)=0" (lambda () -> f64 (mp/gelu-tanh (NEG))) 'zero 0.0)
+                                                                                                                                                                            (fx+ (probe! m "mp gelu-exact(+Inf)=+Inf" (lambda () -> f64 (mp/gelu-exact (POS))) 'pos 0.0)
+                                                                                                                                                                                 (fx+ (probe! m "mp gelu-exact(-Inf)=0" (lambda () -> f64 (mp/gelu-exact (NEG))) 'zero 0.0)
+                                                                                                                                                                                      (fx+ (probe! m "mp erf(+Inf)=1" (lambda () -> f64 (mp/erf (POS))) 'one 1.0)
+                                                                                                                                                                                           (fx+ (probe! m "mp erf(-Inf)=-1" (lambda () -> f64 (mp/erf (NEG))) 'val -1.0)
+                                                                                                                                                                                                (fx+ (probe! m "mp activation-apply sigmoid (+Inf)=1" (lambda () -> f64 (mp/activation-apply 'sigmoid (POS))) 'one 1.0)
+                                                                                                                                                                                                     (probe! m "mp activation-apply silu (-Inf)=0" (lambda () -> f64 (mp/activation-apply 'silu (NEG))) 'zero 0.0)))))))))))))))))))))))))))))))))))))))))
+
+;; f32_math special values: every divide-built constant site is exercised here.
+(def- f32-math! ((m Masks)) -> i64 (!io !ffi)
+  (fx+ (probe! m "fm expf(+Inf)=+Inf" (lambda () -> f64 (fm/expf (POS))) 'pos 0.0)
+       (fx+ (probe! m "fm expf(-Inf)=0" (lambda () -> f64 (fm/expf (NEG))) 'zero 0.0)
+            (fx+ (probe! m "fm expf(NaN)=NaN" (lambda () -> f64 (fm/expf (QNAN))) 'nan 0.0)
+                 (fx+ (probe! m "fm exp2f(+Inf)=+Inf" (lambda () -> f64 (fm/exp2f (POS))) 'pos 0.0)
+                      (fx+ (probe! m "fm exp2f(NaN)=NaN" (lambda () -> f64 (fm/exp2f (QNAN))) 'nan 0.0)
+                           (fx+ (probe! m "fm expm1f(+Inf)=+Inf" (lambda () -> f64 (fm/expm1f (POS))) 'pos 0.0)
+                                (fx+ (probe! m "fm logf(0)=-Inf" (lambda () -> f64 (fm/logf 0.0)) 'neg 0.0)
+                                     (fx+ (probe! m "fm logf(-1)=NaN" (lambda () -> f64 (fm/logf -1.0)) 'nan 0.0)
+                                          (fx+ (probe! m "fm logf(+Inf)=+Inf" (lambda () -> f64 (fm/logf (POS))) 'pos 0.0)
+                                               (fx+ (probe! m "fm log2f(0)=-Inf" (lambda () -> f64 (fm/log2f 0.0)) 'neg 0.0)
+                                                    (fx+ (probe! m "fm log2f(-1)=NaN" (lambda () -> f64 (fm/log2f -1.0)) 'nan 0.0)
+                                                         (fx+ (probe! m "fm log1pf(-1)=-Inf" (lambda () -> f64 (fm/log1pf -1.0)) 'neg 0.0)
+                                                              (fx+ (probe! m "fm log1pf(NaN)=NaN" (lambda () -> f64 (fm/log1pf (QNAN))) 'nan 0.0)
+                                                                   (fx+ (probe! m "fm sinf(+Inf)=NaN" (lambda () -> f64 (fm/sinf (POS))) 'nan 0.0)
+                                                                        (fx+ (probe! m "fm cosf(+Inf)=NaN" (lambda () -> f64 (fm/cosf (POS))) 'nan 0.0)
+                                                                             (fx+ (probe! m "fm tanf(+Inf)=NaN" (lambda () -> f64 (fm/tanf (POS))) 'nan 0.0)
+                                                                                  (fx+ (probe! m "fm tanf(NaN)=NaN" (lambda () -> f64 (fm/tanf (QNAN))) 'nan 0.0)
+                                                                                       (fx+ (probe! m "fm asinf(2)=NaN" (lambda () -> f64 (fm/asinf 2.0)) 'nan 0.0)
+                                                                                            (fx+ (probe! m "fm acosf(2)=NaN" (lambda () -> f64 (fm/acosf 2.0)) 'nan 0.0)
+                                                                                                 (fx+ (probe! m "fm sinhf(+Inf)=+Inf" (lambda () -> f64 (fm/sinhf (POS))) 'pos 0.0)
+                                                                                                      (fx+ (probe! m "fm sinhf(-Inf)=-Inf" (lambda () -> f64 (fm/sinhf (NEG))) 'neg 0.0)
+                                                                                                           (fx+ (probe! m "fm coshf(+Inf)=+Inf" (lambda () -> f64 (fm/coshf (POS))) 'pos 0.0)
+                                                                                                                (fx+ (probe! m "fm tanhf(+Inf)=1" (lambda () -> f64 (fm/tanhf (POS))) 'one 1.0)
+                                                                                                                     (fx+ (probe! m "fm tanhf(NaN)=NaN" (lambda () -> f64 (fm/tanhf (QNAN))) 'nan 0.0)
+                                                                                                                          (fx+ (probe! m "fm cbrtf(+Inf)=+Inf" (lambda () -> f64 (fm/cbrtf (POS))) 'pos 0.0)
+                                                                                                                               (fx+ (probe! m "fm erff(+Inf)=1" (lambda () -> f64 (fm/erff (POS))) 'one 1.0)
+                                                                                                                                    (fx+ (probe! m "fm erff(NaN)=NaN" (lambda () -> f64 (fm/erff (QNAN))) 'nan 0.0)
+                                                                                                                                         (fx+ (probe! m "fm hypotf(+Inf,1)=+Inf" (lambda () -> f64 (fm/hypotf (POS) 1.0)) 'pos 0.0)
+                                                                                                                                              (fx+ (probe! m "fm powf(+0,-1)=+Inf" (lambda () -> f64 (fm/powf 0.0 -1.0)) 'pos 0.0)
+                                                                                                                                                   (fx+ (probe! m "fm powf(-0,-1)=-Inf" (lambda () -> f64 (fm/powf (f64* -1.0 0.0) -1.0)) 'neg 0.0)
+                                                                                                                                                        (fx+ (probe! m "fm powf(NaN,1)=NaN" (lambda () -> f64 (fm/powf (QNAN) 1.0)) 'nan 0.0)
+                                                                                                                                                             (probe-bool! m "fm atan2f(1,1) near pi/4" (lambda () -> bool (and (f64> (fm/atan2f 1.0 1.0) 0.784) (f64< (fm/atan2f 1.0 1.0) 0.787))))))))))))))))))))))))))))))))))))
+
+;; cuda_numeric finite? checks both binary64 and binary32 finiteness through the f32 bits.
+(def- cuda-numeric! ((m Masks)) -> i64 (!io !ffi)
+  (fx+ (probe-bool! m "cn finite?(1.5) is true" (lambda () -> bool (cn/finite? 1.5)))
+       (fx+ (probe-bool! m "cn finite?(+Inf) is false" (lambda () -> bool (not (cn/finite? (POS)))))
+            (fx+ (probe-bool! m "cn finite?(NaN) is false" (lambda () -> bool (not (cn/finite? (QNAN)))))
+                 (probe-bool! m "cn finite?(1e300) is false" (lambda () -> bool (not (cn/finite? 1.0e300))))))))
+
+;; tail recursive fills of 64 lane vectors (chunk path for every op with threshold 32/48).
+(def- fill-f32 ((x !f32-vec) (i i64) (v f64)) -> !f32-vec
+  (if (fx>= i 64) x (fill-f32 (f32-vec-set x i v) (fx+ i 1) v)))
+
+(def- fill-f64 ((x !f64-vec) (i i64) (v f64)) -> !f64-vec
+  (if (fx>= i 64) x (fill-f64 (f64-vec-set x i v) (fx+ i 1) v)))
+
+(def- vec-fill-f32 ((v f64)) -> !f32-vec
+  (fill-f32 (f32-vec-make 64 0.0) 0 v))
+
+(def- vec-fill-f64 ((v f64)) -> !f64-vec
+  (fill-f64 (f64-vec-make 64 0.0) 0 v))
+
+;; Smallest positive subnormal f64 (bits 1) and binary32 (f32 bits 1, 2^-149).
+(def SUBN () -> f64 (bits->f64 1))
+(def FSUBN () -> f64 (f32-bits->f64 1))
+
+;; True when got is finite (no Inf/NaN, via the exponent mask).
+(def- finite-val? ((got f64)) -> bool
+  (u64< (u64-and (f64->bits got) 9218868437227405312) 9218868437227405312))
+
+;; True when got is finite and within tol of expected (finite exact compare, not a bare > range).
+(def- fin-close? ((got f64) (expected f64) (tol f64)) -> bool
+  (let ((finite (finite-val? got))
+        (diff (f64- got expected)))
+    (and finite (not (f64> (if (f64< diff 0.0) (f64* -1.0 diff) diff) tol)))))
+
+;; Vector probes for the trap-clean lanes only: uniform silu-f32v +-Inf (via the
+;; neg32 kw guard forcing cold), finite large f32 (1e38 fits binary32) and
+;; subnormals. The f32 vector versions still raise FE_INVALID on NaN (e.g. mixed
+;; Inf+finite sigmoid lanes) and sigmoid-f32v on infinities, matching base, so
+;; those dirty inputs are not probed as clean. F64 +1e200 vectors set OVERFLOW
+;; in the exp gather in both base and fixed, so they are not probed as clean;
+;; silu -1e200 is clean and probed with a -0.0 sign bit check.
+(def- vector-probes! ((m Masks)) -> i64 (!io !ffi)
+  (fx+ (probe! m "mp silu-f32v(+Inf)=+Inf" (lambda () -> f64 (f32-vec-ref (mp/silu-f32v-into (vec-fill-f32 (POS)) 64 (f32-vec-make 64 0.0)) 0)) 'pos 0.0)
+       (fx+ (probe! m "mp silu-f32v(-Inf)=0" (lambda () -> f64 (f32-vec-ref (mp/silu-f32v-into (vec-fill-f32 (NEG)) 64 (f32-vec-make 64 0.0)) 0)) 'zero 0.0)
+            (fx+ (probe-bool! m "mp silu-f32v finite large 1e38 stays finite" (lambda () -> bool (let ((o (mp/silu-f32v-into (vec-fill-f32 1.0e38) 64 (f32-vec-make 64 0.0)))) (fin-close? (f32-vec-ref o 0) (f32-vec-ref (vec-fill-f32 1.0e38) 0) 1.0e31))))
+                 (fx+ (probe-bool! m "mp silu-f32v subnormal stays finite" (lambda () -> bool (let ((o (mp/silu-f32v-into (vec-fill-f32 (FSUBN)) 64 (f32-vec-make 64 0.0)))) (fin-close? (f32-vec-ref o 0) 0.0 2.802596928649634e-45))))
+                      (fx+ (probe! m "mp silu-f64v subnormal stays finite" (lambda () -> f64 (f64-vec-ref (mp/silu-f64v-into (vec-fill-f64 (SUBN)) 64 (f64-vec-make 64 0.0)) 0)) 'zero 0.0)
+                           (probe-bool! m "mp silu-f64v -1e200 silu is -0" (lambda () -> bool (let ((o (mp/silu-f64v-into (vec-fill-f64 -1.0e200) 64 (f64-vec-make 64 0.0)))) (u64= (f64->bits (f64-vec-ref o 0)) 9223372036854775808))))))))))
+
+;; Positive control that armed traps really kill: a forked child arms FE_INVALID and
+;; runs a heap-loaded 0.0 * +Inf; the parent asserts the child died with SIGFPE (8).
+;; On CPUs without FP exception trapping (e.g. qemu-aarch64) feenableexcept returns -1:
+;; print one [SKIP] line instead of failing.
+(def- control-fork-sigfpe! ((m Masks)) -> i64 (!io !ffi)
+  (let ((ar (fe-enable! m)))
+    (if (fx< ar 0)
+      (progn (print "[SKIP] forked SIGFPE child skipped (feenableexcept returned -1 on this host)") 0)
+      (progn (fe-disable! m)
+        (let* ((buf (heap 16))
+               (status (c-calloc 1 8)))
+          (ffi-write-f64 buf 0 0.0)
+          (ffi-write-f64 buf 8 (POS))
+          (let ((pid (c-fork)))
+            (cond
+              ((fx< pid 0) (progn (c-free buf) (c-free status) (chk "control: fork succeeds" nil)))
+              ((fx= pid 0)
+               (progn
+                 (fe-enable! m)
+                 (let* ((a (ffi-read-f64 buf 0))
+                        (b (ffi-read-f64 buf 8))
+                        (got (f64* a b))
+                        (sink (if (f64= got 1.0) 1 0)))
+                   (c-exit-now sink))))
+              (t
+               (let* ((w (c-waitpid pid status 0))
+                      (st (ffi-read-i32 status 0)))
+                 (c-free buf)
+                 (c-free status)
+                 (chk "control: child of fork exits via SIGFPE"
+                   (and (fx= w pid) (fx= (fxand st 127) 8))))))))))))
+
+;; Repository root forwarded from the parent to a child (""/unset outside it).
+(def- repo-path () -> str !exec (or (sh/getenv "FP_TRAP_IN_CHILD_DIR") ""))
+
+;; One production file path with the repository prefix when running as a child.
+(def- prod-path ((rel str)) -> str !exec
+  (let ((repo (repo-path)))
+    (if (fx> (len repo) 0) (sh/path-join repo rel) rel)))
+
+;; True when one production file still holds a trap literal, printed for the mutant kill.
+(def- has-trap-literal ((text str)) -> bool
+  (or (s/contains text "(f64/ 1.0 0.0)")
+      (s/contains text "(f64/ -1.0 0.0)")
+      (s/contains text "(f64/ 0.0 0.0)")
+      (s/contains text "(f64< (f64/ 1.0 x) 0.0)")
+      (s/contains text "(f64- (f64- x x) x)")
+      (s/contains text "(f64- x x)")
+      (s/contains text "(f64- y y)")
+      (s/contains text "(f64- v v)")
+      (s/contains text "(f64- r r)")
+      (s/contains text "(f64- s s)")
+      (s/contains text "(f64- a a)")
+      (s/contains text "(f64- d d)")
+      (s/contains text "(f64- ms ms)")
+      (s/contains text "(f64- ar ar)")
+      (s/contains text "(f64- pw pw)")
+      (s/contains text "(f64- rw rw)")
+      (s/contains text "(f64- pl pl)")
+      (s/contains text "(f64- rl rl)")
+      (s/contains text "(f64- step step)")
+      (s/contains text "(f64- x0 x0)")
+      (s/contains text "(f64- scale scale)")
+      (s/contains text "(f64- sum sum)")
+      (s/contains text "(f32- sum sum)")
+      (s/contains text "(f64- (f32 x) (f32 x))")))
+
+;; Source scan of one file: fails when a trap literal remains. This is the static
+;; backstop that makes reverting any single site fail, including defensive branches.
+(def- source-clean! ((rel str)) -> i64 (!io !exec !fs-ro !try)
+  (let ((text (xa-try (lambda () -> str (read-file (prod-path rel))))))
+    (cond
+      ((not (and (vecp text) (eq (at text 0) 'ok)))
+       (progn (print (cat "FAIL source scan: cannot read " rel)) 1))
+      ((has-trap-literal (at text 1))
+       (progn (print (cat "FAIL source scan: trap literal remains in " rel)) 1))
+      (t 0))))
+
+;; Source scan over all 29 fixed files (the 6 files owned by the sibling fix and the
+;; r2 suite itself are not scanned: they keep their own coverage).
+(def- sources-clean! () -> i64 (!io !exec !fs-ro !try)
+  (fx+ (source-clean! "lib/algorithms_mods/f32_math.aln")
+       (fx+ (source-clean! "lib/ml/math_pure.aln")
+            (fx+ (source-clean! "ext/ml/rt_aln/cpu/compat_tensor_quant.aln")
+                 (fx+ (source-clean! "ext/ml/rt_aln/cpu/fast_lowbit_gemm.aln")
+                      (fx+ (source-clean! "ext/ml/rt_aln/cpu/linalg_fft.aln")
+                           (fx+ (source-clean! "ext/ml/rt_aln/cpu/lora.aln")
+                                (fx+ (source-clean! "ext/ml/rt_aln/cpu/mt_accel_ml.aln")
+                                     (fx+ (source-clean! "ext/ml/rt_aln/cpu/ops.aln")
+                                          (fx+ (source-clean! "ext/ml/rt_aln/cpu/q4_simd_fast.als")
+                                               (fx+ (source-clean! "ext/ml/rt_aln/cpu/quant_extra.aln")
+                                                    (fx+ (source-clean! "ext/ml/rt_aln/cpu/rl_grpo.aln")
+                                                         (fx+ (source-clean! "ext/ml/rt_aln/cpu/rt_iface.aln")
+                                                              (fx+ (source-clean! "ext/ml/rt_aln/cpu/simd/simd_v512_vnni_q4.als")
+                                                                   (fx+ (source-clean! "ext/ml/rt_aln/cpu/tbe.aln")
+                                                                        (fx+ (source-clean! "ext/ml/rt_aln/cuda/cuda_multi_step_common.aln")
+                                                                             (fx+ (source-clean! "ext/ml/rt_aln/cuda/cuda_numeric.aln")
+                                                                                  (fx+ (source-clean! "ext/ml/rt_aln/cuda/cuda_optim_core.aln")
+                                                                                       (fx+ (source-clean! "ext/ml/rt_aln/cuda_ann_ops/ann_gpu_runtime.aln")
+                                                                                            (fx+ (source-clean! "ext/ml/rt_aln/cuda_attn/cuda_attn_ctx.aln")
+                                                                                                 (fx+ (source-clean! "ext/ml/rt_aln/cuda_dyn_emb/cuda_dyn_emb_table.aln")
+                                                                                                      (fx+ (source-clean! "ext/ml/rt_aln/cuda_frontier_llms/cuda_frontier_llms_core.aln")
+                                                                                                           (fx+ (source-clean! "ext/ml/rt_aln/cuda_llm/cuda_llm.aln")
+                                                                                                                (fx+ (source-clean! "ext/ml/rt_aln/cuda_llm/cuda_llm_plan.aln")
+                                                                                                                     (fx+ (source-clean! "ext/ml/rt_aln/cuda_pretrain/pretrain_lt.aln")
+                                                                                                                          (fx+ (source-clean! "ext/ml/rt_aln/cuda_pretrain/pretrain_wire.aln")
+                                                                                                                               (fx+ (source-clean! "ext/ml/rt_aln/cuda_shampoo/cuda_shampoo_core.aln")
+                                                                                                                                    (fx+ (source-clean! "ext/ml/rt_aln/io/compat_arrow_ckpt_bulk.aln")
+                                                                                                                                         (fx+ (source-clean! "ext/ml/rt_aln/io/wire_codec.aln")
+                                                                                                                                              (source-clean! "ext/ml/rt_aln/submods/submods_args.aln"))))))))))))))))))))))))))))))
+
+;; Runs build steps of a child in dir and checks the child exit and pass marker.
+(def- child-in! ((ap str) (dir str) (opts (list str)) (label str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((bin (cat dir "/fptrapsweep_child"))
+         (repo (repo-path))
+         (lib (if (fx> (len repo) 0) (sh/path-join repo "lib") "lib"))
+         (kern (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels") "ext/ml/kernels"))
+         (kvis (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/kernels/emit_vision_mods") "ext/ml/kernels/emit_vision_mods"))
+         (rt (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln") "ext/ml/rt_aln"))
+         (cuda (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cuda") "ext/ml/rt_aln/cuda"))
+         (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln") "tests/ml/rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln"))
+         (argv (append (list ap) (append opts (list "--lib-dir" lib "--lib-dir" kern "--lib-dir" kvis "--lib-dir" rt "--lib-dir" cuda "--file" src "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))))
+         (build (sh/exec-cmd argv "")))
+    (if (not (fx= (at build 0) 0))
+      (progn (print (cat "FAIL " label " child build: " (at build 1) (at build 2))) 1)
+      (let ((run (sh/exec-in-dir dir (list (cons "FP_TRAP_IN_CHILD" "1") (cons "FP_TRAP_IN_CHILD_DIR" (or (sh/cwd) "."))) (list bin) "")))
+        (if (fx> (len (at run 1)) 0) (print (s/rstrip-nl (at run 1))) nil)
+        (if (fx> (len (at run 2)) 0) (print (s/rstrip-nl (at run 2))) nil)
+        (fx+ (chk (cat label " child exited 0") (fx= (at run 0) 0))
+             (fx+ (chk (cat label " child printed its pass marker") (s/contains (at run 1) "[PASS]"))
+                  (chk (cat label " child printed no failure") (not (s/contains (cat (at run 1) (at run 2)) "FAIL")))))))))
+
+;; Compiles this file at -O1 and at -O1 --gc-size 65536 into temp binaries and runs each
+;; once, unless already in a child. The -O2 parent run covers the third mode.
+(def- child-spawn! ((ap str)) -> i64 (!io !exec !fs-ro !try)
+  (if (equal (or (sh/getenv "FP_TRAP_IN_CHILD") "") "1")
+    0
+    (fx+ (sh/with-temp-dir "fptrapsweep-o1" (lambda ((dir str)) -> i64 (child-in! ap dir (list "-O1") "-O1")))
+         (sh/with-temp-dir "fptrapsweep-gc" (lambda ((dir str)) -> i64 (child-in! ap dir (list "-O1" "--gc-size" "65536") "-O1-GC64K"))))))
+
+;; Finds the alien CLI binary: build/alien from the repo root, else alien on PATH.
+(def- probe-alien () -> str (!fs-ro !exec)
+  (let* ((repo (repo-path))
+         (cand (if (fx> (len repo) 0) (sh/path-join repo "build/alien") ""))
+         (w (sh/which "alien")))
+    (cond
+      ((and (fx> (len cand) 0) (sh/exec-p cand)) cand)
+      ((sh/exec-p "build/alien") "build/alien")
+      ((stringp w) w)
+      (t ""))))
+
+;; Sums a list of failure counts (0 when every check passed).
+(def- sum-fails ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
+
+;; Proves traps armed via dlsym are live: a clean sigmoid must survive armed traps and the
+;; disable must return the armed mask. This is the positive control for probe! arming.
+;; On CPUs without FP exception trapping (e.g. qemu-aarch64) feenableexcept returns -1:
+;; print one [SKIP] line instead of failing.
+(def- armed-survives! ((m Masks)) -> i64 (!io !ffi)
+  (let ((ar (fe-enable! m)))
+    (if (fx< ar 0)
+      (progn (print "[SKIP] armed trapping unavailable on this host (feenableexcept returned -1); value checks still ran") 0)
+      (progn (clear-flags! m)
+        (let* ((got (mp/sigmoid 0.0))
+               (bad (expect-clean m "armed sigmoid(0) stays trap clean"))
+               (dis (fe-disable! m)))
+          (fx+ bad (fx+ (chk "armed sigmoid(0)=0.5" (f64= got 0.5))
+                        (chk "armed traps were live (disable returned the trap mask)"
+                             (fx= dis (masks-trap m))))))))))
+
+;; One in-process run of every check, plus all children unless already inside one.
+(def- run-all! ((m Masks) (ap str)) -> i64 (!io !ffi !exec !fs-ro !try)
+  (fx+ (sum-fails (list (control-div-zero! m) (control-zero-zero! m) (control-overflow! m)
+                        (control-fork-sigfpe! m) (constants-clean! m) (math-pure! m) (f32-math! m) (cuda-numeric! m)
+                        (vector-probes! m) (armed-survives! m)
+                        (sources-clean!))
+                       0)
+       (child-spawn! ap)))
+
+(def main () -> i64 (!io !ffi !exec !fs-ro !try)
+  (let ((os (uname-arg "-s"))
+        (arch (uname-arg "-m")))
+    (cond
+      ((equal os "Darwin")
+       (progn (tk/skip-suite! "rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln"
+                              "macOS: feenableexcept has no equivalent (fp traps are not armable on Darwin)")
+              0))
+      ((not (feenableexcept-available?))
+       (progn (tk/skip-suite! "rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln"
+                              "feenableexcept not available on this host (musl/macOS): dlsym found no feenableexcept")
+              0))
+      (t
+       (let ((masks (masks-for arch)))
+         (if (null masks)
+           (progn (tk/skip-suite! "rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln"
+                                  (cat "unsupported host arch: " arch " (need x86_64 or aarch64)"))
+                  0)
+           (let* ((ap (probe-alien))
+                  (cc (ch/cc-command)))
+             (if (or (equal ap "") (null cc))
+               (progn (tk/skip-suite! "rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln"
+                                      (if (equal ap "") "build/alien not found" "no C linker found"))
+                      0)
+               (let* ((bad (run-all! masks ap)))
+                 (restore-fp! masks)
+                 (if (fx= bad 0)
+                   (progn (print "[PASS] rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln") 0)
+                   (progn (print (cat "[FAIL] rt_aln/core/p3_rt_aln_fp_trap_sweep_test.aln failures " (str bad))) 1)))))))))))

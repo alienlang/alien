@@ -65,7 +65,7 @@
     (f32-bits->f64 (lane (if (= dt 8) (* bits 65536) bits))))
 
   ;; Ordered finite values can be narrowed to the configured float range.
-  (def finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  (def finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
   (def nonnegative-f32? ((x f64)) -> bool
     (and (not (f64< x 0.0)) (not (f64> x 3.4028234663852886e38)) (finite? x)))
 

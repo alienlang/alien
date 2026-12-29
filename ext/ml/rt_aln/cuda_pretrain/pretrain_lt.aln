@@ -200,7 +200,7 @@
              (v (if (and (candidate? c) (or (not second) old)) (measure! drv lt e j c n events) nil))
              (sum (if (and v second) (f32-bits->f64 (f64->f32-bits (f64+ old v))) v)))
         (score-pass! drv lt e j (cdr cs) n events second
-          (if (and sum (f64= (f64- sum sum) 0.0)) (put scores id sum) (del scores id))))))
+          (if (and sum (u64< (u64-and (f64->bits sum) 9223372036854775807) 9218868437227405312)) (put scores id sum) (del scores id))))))
   (def- (measure! d !e :where (PtDriver d !e))
     ((drv d) (lt PtLt) (e Entry) (j Matmul) (c PtCandidate) (n int) (events (list PtEvent))) -> any !e
     (let ((s (matmul-stream j)) (a (car events)) (b (nth 1 events)))

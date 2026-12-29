@@ -145,4 +145,4 @@
   ;; Mirrors rt_xf_f64: strtod with no ERANGE and a finite result.
   (def finite-float ((s str)) -> any
     (let* ((token (sub s (number-start s 0) (len s))) (v (parse-f64 token)))
-      (if (and v (f64= (f64- v v) 0.0) (not (f64-underflow-p token v))) v nil))))
+      (if (and v (u64< (u64-and (f64->bits v) 9223372036854775807) 9218868437227405312) (not (f64-underflow-p token v))) v nil))))
