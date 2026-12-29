@@ -361,9 +361,8 @@
     (if (null tids)
       t
       (let ((st (get tbls (car tids))))
-        (if (fx> (ft/fpsummary-count (ft/fpt-root-summary (synctable-fp-tree st))) 0)
-          nil
-          (replica-empty-loop (cdr tids) tbls)))))
+        (and (fx= (ft/fptree-node-count (synctable-fp-tree st)) 0)
+             (replica-empty-loop (cdr tids) tbls)))))
 
   ;; Shared non-acyclic ret-sroa-opaque error Result builder for sync (delegates to scalar/dbm-err).
   (def- (sync-err a) ((e SyncErr)) -> (res/Result a SyncErr) (sl/dbm-err e ""))
@@ -781,34 +780,32 @@
                             (push-rows i64) (push-bytes i64) (q-items i64)) -> bool
     (if (null items)
       t
-      (let* ((it (car items))
-             (st (get-or tbls (match it ((ReqPush tid _) tid) ((ReqChildren tid _) tid) ((ReqKeys tid _) tid)
-                                        ((ReqRows tid _ _ _) tid) ((ReqRowsFor tid _) tid) (_ -1)) nil)))
-        (match it
-          ((ReqPush _ rs)
-           (let ((nr (len rs)))
-             (if (or saw-query (null st) (fx<= nr 0) (fx> (fx+ push-rows nr) (SYNC-MAX-MSG-ROWS)))
-               nil
-               (let ((nb (validate-push-rows-loop rs st push-bytes)))
-                 (and (fx>= nb 0) (validate-req-items (cdr items) tbls nil (fx+ push-rows nr) nb q-items))))))
-          (_
-           (let ((dq (match it
-                       ((ReqRoots) 1)
-                       ((ReqChildren _ pref)
-                        (if (and (ft/prefix-valid-p pref) (fx< (ft/prefix-depth pref) (ft/FPT-MAX-DEPTH))) 1 -1))
-                       ((ReqKeys _ pref) (if (ft/prefix-valid-p pref) 1 -1))
-                       ((ReqRows _ pref has-a after)
-                        (let ((hi (rg/mixedkey-hi31 after)) (lo (rg/mixedkey-lo30 after)))
-                          (if (and (ft/prefix-valid-p pref)
-                                   (or (not has-a)
-                                       (and (fx>= hi 0) (fx<= hi 2147483647) (fx>= lo 0) (fx<= lo 1073741823))))
-                            1 -1)))
-                       ((ReqRowsFor _ pks)
-                        (if (pks-strict-mk-asc-p pks 0 nil (rg/make-mixedkey 0 0)) (len pks) -1))
-                       (_ -1))))
-             (and (fx>= dq 0) (fx<= (fx+ q-items dq) (SYNC-MAX-FP-KEYS))
-                  (or (not (null st)) (match it ((ReqRoots) t) (_ nil)))
-                  (validate-req-items (cdr items) tbls t push-rows push-bytes (fx+ q-items dq)))))))))
+      (match (car items)
+        ((ReqPush tid rs)
+         (let ((st (get-or tbls tid nil)) (nr (len rs)))
+           (if (or saw-query (null st) (fx<= nr 0) (fx> (fx+ push-rows nr) (SYNC-MAX-MSG-ROWS)))
+             nil
+             (let ((nb (validate-push-rows-loop rs st push-bytes)))
+               (and (fx>= nb 0) (validate-req-items (cdr items) tbls nil (fx+ push-rows nr) nb q-items))))))
+        (it
+         (bind (tid dq)
+             (match it
+               ((ReqRoots) (values nil 1))
+               ((ReqChildren id pref)
+                (values id (if (and (ft/prefix-valid-p pref) (fx< (ft/prefix-depth pref) (ft/FPT-MAX-DEPTH))) 1 -1)))
+               ((ReqKeys id pref) (values id (if (ft/prefix-valid-p pref) 1 -1)))
+               ((ReqRows id pref has-a after)
+                (values id (if (and (ft/prefix-valid-p pref)
+                                  (or (not has-a)
+                                    (fx= (fxor (fxshr (rg/mixedkey-hi31 after) 31)
+                                               (fxshr (rg/mixedkey-lo30 after) 30)) 0)))
+                             1 -1)))
+               ((ReqRowsFor id pks)
+                (values id (if (pks-strict-mk-asc-p pks 0 nil (rg/make-mixedkey 0 0)) (len pks) -1)))
+               (_ (values nil -1)))
+           (let ((total (fx+ q-items dq)))
+             (and (fx>= dq 0) (fx<= total (SYNC-MAX-FP-KEYS)) (or (null tid) (has tbls tid))
+                  (validate-req-items (cdr items) tbls t push-rows push-bytes total))))))))
 
   ;; Lookup SyncRow for pk in SyncTable st (or nil if absent).
   (def- table-get-syncrow ((st SyncTable) (pk i64)) -> (? SyncRow)
@@ -911,7 +908,7 @@
         (_ (res/Ok (make-pushaccres tbls items chg mo sq ans fb nil))))))
 
   ;; Rows rs by key, added to acc (100% tail-recursive).
-  (def- rows-by-pk ((rs (list SyncRow)) (acc (map i64 SyncRow))) -> (map i64 SyncRow)
+  (def- rows-by-pk ((rs (list SyncRow)) (acc (!map i64 SyncRow))) -> (map i64 SyncRow)
     (if (null rs) acc (rows-by-pk (cdr rs) (put acc (sync-row-pk (car rs)) (car rs)))))
 
   ;; Leading keys of pks before the first one whose row is in `left` (100% tail-recursive).
@@ -1007,10 +1004,10 @@
   (def- table-frame-size ((tid i64) (pks (list i64)) (ost SyncTable) (nst SyncTable) (fs FrameSize)) -> FrameSize
     (if (null pks)
       fs
-      (let* ((pk (car pks)) (nr (table-get-syncrow nst pk)))
-        (if (or (null nr) (equal (table-get-syncrow ost pk) nr))
+      (let* ((pk (car pks)) (nr (table-get-syncrow nst pk)) (prev (if nr (table-get-syncrow ost pk) nil)))
+        (if (or (null nr) (equal prev nr))
           (table-frame-size tid (cdr pks) ost nst fs)
-          (let* ((op (row-op-bytes nst (table-get-syncrow ost pk) nr))
+          (let* ((op (row-op-bytes nst prev nr))
                  (eb (sync-row-est-bytes nr)) (est (fx+ (framesize-est fs) eb))
                  (new (or (fx= (framesize-chunks fs) 0) (fx>= (framesize-rows fs) (SYNC-CHUNK-ROWS))
                           (fx> est (SYNC-CHUNK-BYTES))))
@@ -1364,11 +1361,12 @@
                       (fc (frontieritem-force-children fi))
                       (loc (front-local rep fi))
                       (lc (ft/fpsummary-count loc))
-                      (rc (ft/fpsummary-count rem)))
+                      (rc (ft/fpsummary-count rem))
+                      (same (ft/fpsummary-eq loc rem)))
                  (cond
-                   ((or (ft/fpsummary-eq loc rem) (and (not fc) (or (fx= lc 0) (fx= rc 0))))
+                   ((or same (and (not fc) (or (fx= lc 0) (fx= rc 0))))
                     (let ((nxf (cond
-                                 ((ft/fpsummary-eq loc rem) (XferNone))
+                                 (same (XferNone))
                                  ((fx= lc 0) (XferPullRows tid pref nil (rg/make-mixedkey 0 0)))
                                  (t (XferPushOnly tid pref nil (rg/make-mixedkey 0 0))))))
                       (advance-pass (pass-set-fx p (cdr fr) nxf) rep gid skew used)))
@@ -1384,7 +1382,7 @@
   ;; Transfer state of p after a reply whose rows from `left` on were not merged: it continues at the first of them.
   (def- xfer-from-left ((x PassXfer) (rows (list SyncRow)) (left (list SyncRow))) -> PassXfer
     (match x
-      ((XferPullRows tid pref _ after) (XferPullRows tid pref t (last-row-mk rows (car left) after)))
+      ((XferPullRows tid pref _ after) (XferPullRows tid pref t (last-row-mk rows (sync-row-pk (car left)) nil after)))
       ((XferDiffKeys tid pref dpks pm)
        (XferDiffKeys tid pref (drop-i64 dpks (len (merged-pks dpks (rows-by-pk left (map)) nil))) pm))
       (_ x)))
@@ -1415,20 +1413,24 @@
        (let* ((bound (frame-bound (syncmergeresult-frame-bytes mr)))
               (st (step-after-merge p rt rem gid mr rows done (if (null (syncmergeresult-unmerged mr)) 0 bound))))
          (if (or (fx= (row-bytes-beside bound) (SYNC-MAX-ROW-BYTES))
-                 (step-fits-p bound (step-msg-bytes st) (SYNC-REQ-FIXED))
-                 (step-fits-p (sync-merge-frame-bytes rep (syncreplica-tables (syncmergeresult-replica mr)))
-                              (step-msg-bytes st) (SYNC-REQ-FIXED)))
+                 (let ((msg (step-msg-bytes st)))
+                   (or (step-fits-p bound msg (SYNC-REQ-FIXED))
+                       (step-fits-p (sync-merge-frame-bytes rep (syncreplica-tables (syncmergeresult-replica mr)))
+                                    msg (SYNC-REQ-FIXED)))))
            st
            (match (sync-replica-merge-rows-opts rep tid rows pt t (partial-room (syncpass-xfer p) (syncmergeresult-frame-bytes mr)))
              ((res/Err e) (fail-pass p (map-pull-merge-err e) rep))
              ((res/Ok part)
               (step-after-merge p rt rem gid part rows done (frame-bound (syncmergeresult-frame-bytes part))))))))))
 
-  ;; MixedKey of the last row of non-empty rs, or of the last one before `stop` (100% tail-recursive).
-  (def- last-row-mk ((rs (list SyncRow)) (stop (? SyncRow)) (acc rg/MixedKey)) -> rg/MixedKey
-    (if (or (null rs) (and (not (null stop)) (fx= (sync-row-pk (car rs)) (sync-row-pk stop))))
-      acc
-      (last-row-mk (cdr rs) stop (rg/mix-pk (sync-row-pk (car rs))))))
+  ;; Mix only the last key before the stop row, using the earlier cursor when no rows were consumed.
+  (def- last-row-mk ((rs (list SyncRow)) (stop (? i64)) (last (? i64)) (cursor rg/MixedKey)) -> rg/MixedKey
+    (if (null rs)
+      (if (null last) cursor (rg/mix-pk last))
+      (let ((pk (sync-row-pk (car rs))))
+        (if (and stop (fx= pk stop))
+          (last-row-mk nil stop last cursor)
+          (last-row-mk (cdr rs) stop pk cursor)))))
 
   ;; Start a brand-new sync pass for peer-id with random 60-bit pass-id and round-trip budget (section 9.6).
   (def sync-pass-start ((rep SyncReplica) (peer-id str) (pass-id i64) (budget-rts i64)) -> (res/Result PassStep SyncErr)
@@ -1504,7 +1506,7 @@
   ;; Walk sorted local & remote LeafEntries in lockstep, collecting differing PKs (in ascending mix(pk) order)
   ;; and marking PKs present locally with differing/absent remote digests in `pmap` (100% tail-recursive).
   (def- diff-leaf-entries ((loc (list ft/LeafEntry)) (rem (list ft/LeafEntry)) (dpks (list i64))
-                           (pmap (map i64 bool))) -> (pair (list i64) (map i64 bool))
+                           (pmap (!map i64 bool))) -> (pair (list i64) (map i64 bool))
     (cond
       ((and (null loc) (null rem)) (cons (reverse dpks) pmap))
       ((null loc)
@@ -1757,7 +1759,7 @@
        (if (or (not (fx= tid atid)) (not (fx= mcnt (len pushed-rows))))
          (fail-proto p rep)
          (let ((nx (match (syncpass-xfer p)
-                     ((XferPushOnly xt xp _ _) (XferPushOnly xt xp t (last-row-mk pushed-rows nil (rg/make-mixedkey 0 0))))
+                     ((XferPushOnly xt xp _ _) (XferPushOnly xt xp t (last-row-mk pushed-rows nil nil (rg/make-mixedkey 0 0))))
                      (_ (XferNone)))))
            (advance-pass (pass-set-rt p rt1 rem1 (PhaseActive) (syncpass-pending-tables p) (syncpass-frontier p) nx)
                          rep gid nil 0))))
