@@ -638,13 +638,24 @@
       -> (pair i64 (e/FsmDevSession IoMock)) !io
     (cons 0 x)))
 
+;; Arena size accounting: fsm-vocab-size-bytes must match the align-8 walk
+;; exactly; keeping bit 0 instead of clearing it inflates the (10, 0) arena
+;; from 448 to 512.
+(def- test-size-bytes () -> i64
+  (tally (list (same "vocab arena size 10 0" (e/fsm-vocab-size-bytes 10 0) 448)
+               (same "vocab arena size 1 0" (e/fsm-vocab-size-bytes 1 0) 384)
+               (same "vocab arena size 3 5" (e/fsm-vocab-size-bytes 3 5) 512)
+               (same "vocab arena size 100 7" (e/fsm-vocab-size-bytes 100 7) 1536)
+               (same "vocab arena out of bounds" (e/fsm-vocab-size-bytes 0 0) -1))))
+
 ;; Runs every section.
 (def xa-cli-main () -> i64 !io
   (let* ((n (fx+ (test-admission)
                  (fx+ (test-flat) (fx+ (test-nested) (fx+ (test-boundaries)
                                                           (fx+ (test-gpu) (test-poison)))))))
-         (extra (fx+ (fx+ (test-depth-cache) (test-delta-count))
-                     (fx+ (fx+ (test-push-admission) (test-delta)) (fx+ (test-frame-ring) (test-multi-stream)))))
+         (extra (fx+ (fx+ (fx+ (test-depth-cache) (test-delta-count))
+                         (fx+ (fx+ (test-push-admission) (test-delta)) (fx+ (test-frame-ring) (test-multi-stream))))
+                     (test-size-bytes)))
          (r (e/fsm-gpu-apply-mask-fp16 (e/fsm-gpu-session (make-iomock 0)) 65536 131072 1 64 0)))
     (chk "io driver launch" (fx= (iomock-n (e/fsmdevsession-world (cdr r))) 1))
     (print (cat "engine_fsm_test: PASS (" (str (fx+ (fx+ n extra) 1)) " checks)"))

@@ -655,6 +655,51 @@
                (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_NOT_FOUND")))
              "a failed layout keeps no slot"))))
 
+;; SiLU and its gradient at the masking threshold, amplified by large V so
+;; the value survives f32 storage: at bias -87.5 the correct weight is about
+;; -8.7e-37, not zero (a -87 cutoff would zero it), and the gradient at
+;; bias 10 is 1.00040856, not 1.0 (a tail cutoff of 5 would pass it through).
+;; K/V magnitudes turn those tiny weights into O(1) outputs.
+(def- test-silu-edges ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((zero (make-f32 ctx (list 2 1 1) (list 0.0 0.0)))
+         (k (make-f32 ctx (list 2 1 1) (list 2.0 3.0)))
+         (v (make-f32 ctx (list 2 1 1) (list 2.0 3.0)))
+         (dout (make-f32 ctx (list 2 1 1) (list 1.0 1.0)))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 2)))
+         (deep-rab (make-f32 ctx (list 3) (list -87.5 -87.5 -87.5)))
+         (hot-rab (make-f32 ctx (list 3) (list 10.0 10.0 10.0)))
+         (deep (make-case zero k v off deep-rab 1 2 1 1 2 1 1.0 2 0 0 0))
+         (hot (make-case zero k v off hot-rab 1 2 1 1 2 1 1.0 2 0 0 0))
+         (deep-out (call ctx "HSTU_FWD" (fwd-args deep)))
+         (deep-grads (call ctx "HSTU_BWD" (bwd-args deep dout)))
+         (hot-grads (call ctx "HSTU_BWD" (bwd-args hot dout)))
+         (w (ref-silu -87.5))
+         (sg (f64/ 1.0 (f64+ 1.0 (c-exp -10.0))))
+         (grad10 (f64+ sg (f64* 10.0 (f64* sg (f64- 1.0 sg))))))
+    (check (and (f64< (read-f32 ctx deep-out 0) 0.0)
+                (near (read-f32 ctx deep-out 0) (f64* 5.0 w) 0.000000000000000000000000000000000000001))
+           "bias -87.5 keeps its tiny SiLU weight, not a masked zero")
+    (check (and (f64< (read-f32 ctx deep-grads 0) 0.0)
+                (f64> (f64/ (read-f32 ctx deep-grads 0) 0.00000000000000000000000000000000001) -2.0)
+                (f64< (f64/ (read-f32 ctx deep-grads 0) 0.00000000000000000000000000000000001) -0.5))
+           "bias -87.5 keeps its tiny SiLU gradient, not a masked zero")
+    (check (near (read-f32 ctx hot-grads 0) (f64* 13.0 grad10) 0.0005)
+           "gradient at bias 10 follows sigma + x*sigma*(1-sigma), not a flat 1.0")))
+
+;; BF16 output rounding: silu(1.3) = 1.0215854779553264, whose f32 bits are
+;; 0x3f82c350; round-to-nearest-even gives bf16 0x3f83 (1.0234375) while
+;; truncation gives 0x3f82 (1.015625).
+(def- test-bf16-round ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((zero (make-bf16 ctx (list 1 1 1) (list 0.0)))
+         (v (make-bf16 ctx (list 1 1 1) (list 1.0)))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 1)))
+         (rab (make-f32 ctx (list 1) (list 1.3)))
+         (c (make-case zero zero v off rab 1 1 1 1 1 1 1.0 2 0 0 0))
+         (out (call ctx "HSTU_FWD" (fwd-args c))))
+    (check (and (fx= (rt/tensorslot-dtype (cdr (rt/rt-tensor-get (ctx-st ctx) out))) (rt/DT-BF16))
+                (near (read-bf16 ctx out 0) 1.0234375 0.000000001))
+           "bf16 output rounds to nearest even (0x3f83), not truncates")))
+
 ;; Positive infinity, for bias masking fixtures.
 (def- pos-inf () -> f64 (bits->f64 9218868437227405312))
 
@@ -820,6 +865,8 @@
     (test-mask-sums ctx)
     (test-empty ctx)
     (test-bf16 ctx)
+    (test-silu-edges ctx)
+    (test-bf16-round ctx)
     (test-layout ctx)
     (test-errors ctx)
     (test-extreme-i64 ctx)
