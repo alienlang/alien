@@ -29,7 +29,8 @@
 ;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced commit (including merges): unified 4-family allowlist
 ;;;      {Gemini:1, Claude:2, OpenAI:4, Muse:8} (exact bare `muse` only) + fail-closed Tiered 3 / 2 / 1 path classification (Tier 3
 ;;;      review or valid `Provider-Block-Fallback:`, >=2 distinct or >=1 families; pre_push/tier1_burndown_allowlist.txt on the trusted ref
-;;;      names the leaf files for one family) + exact `(0C/0H/0M[/<N>L])`. Every push also checks its commit messages (pre_push/coauthor.aln)
+;;;      names the leaf files for one family) + exact `(0C/0H/0M[/<N>L])`. Every push also checks its commit messages (pre_push/coauthor.aln).
+;;;      Where reviews are checked, a reviewed commit by the maintainer's address must also name the bot as co-author
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
@@ -2122,14 +2123,15 @@
                        ;; A topic keeps the splits it named in earlier pushes, so there the density check hears about every commit that main lacks.
                        (tr-r (read-trailers (list head-sha (cat "^" base0)) "")) (tr-d (if (or require-ff (equal base0 trusted-sha)) tr-r (read-trailers (list head-sha (cat "^" trusted-sha)) "dir-density-revert")))
                        ;; A rebased topic brings along commits that main already has. After a push main has the head too, and then the whole range is checked.
-                       (coa-r (coa/coauthor-errs (append (list head-sha (cat "^" base0)) (if (landed-on-trusted-p head-sha trusted-sha) nil (list (cat "^" trusted-sha)))) (lambda ((m str)) -> bool (message-leak-p m pats)) (if (and (at tr-r 0) (at tr-d 0)) e3b (cons "cannot read the commit trailers (fail-closed)" e3b)))) (e3c (at coa-r 0)) (hid (at coa-r 1))
+                       (fresh (append (list head-sha (cat "^" base0)) (if (landed-on-trusted-p head-sha trusted-sha) nil (list (cat "^" trusted-sha)))))
+                       (coa-r (coa/coauthor-errs fresh (lambda ((m str)) -> bool (message-leak-p m pats)) (if (and (at tr-r 0) (at tr-d 0)) e3b (cons "cannot read the commit trailers (fail-closed)" e3b)))) (e3c (at coa-r 0)) (hid (at coa-r 1))
                        (tls (coa/drop-hidden (at tr-r 1) hid))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
                        (r-mv (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "log" "--format=" "--raw" "--no-abbrev" "--no-renames" "--diff-merges=first-parent" "-z" rng) ""))
                        (allow-mv (and (fx= (at r-mv 0) 0) (not (range-modifies-existing-p (parse-raw-diff-z (split-nul (at r-rw 1)) nil)))
                                       (not (pgt/raw-log-has-modify-p (split-nul (at r-mv 1))))))
                        (hist-r (check-commits-history (s/split-lines (at r-lg 1)) (load-tier1-list trusted-sha) tls (splits-of tls) hid skip-review force-3 allow-mv pbs0 trusted-has-tf
-                                                      vids tr-meta pats em-cfg e3c)) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
+                                                      vids tr-meta pats em-cfg (if (and skip-review (not force-3)) e3c (coa/bot-errs fresh tls e3c)))) (end-pol-act (car hist-r)) (e4 (cdr hist-r))
                        ;; When Wave 2 policy is active, unified per-commit budget replay has already validated EVERY budget transition per-parent; only invoke legacy range-wide --check-budget-diff when pre-Wave-2 policy is absent.
                        (run-legacy-bud (and bud-changed (not end-pol-act)))
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
