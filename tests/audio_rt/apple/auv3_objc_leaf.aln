@@ -1,0 +1,164 @@
+;;; tests/audio_rt/apple/auv3_objc_leaf.aln -- Leaf build, ELF/Mach-O audit and portable layout checks for auv3_objc_leaf_s_test.aln.
+
+(module apple.auv3_objc_leaf
+  (import sh :as sh)
+  (import str :as s)
+  (import apple.core_leaf_suite :only (audit-elf))
+  (import apple.macho_audit :as ma)
+  (import audio_rt_host_helpers :only (check-clang-layouts))
+  (import bridges.c_header_layout :as layout)
+  (import bridges.leaf_suite_helpers :only (minos cmd-must alien-s-cmd verify-obj-cmd plant! need! map-l each))
+  (export plant run! compile-leaf leaf-names audit-target record-pins portable-flags check-param-code check-portable-dwarf check-portable-layout signatures check-signatures check-pins exercise abi-killed)
+
+  ;; Fail on a missing or ambiguous source anchor so each run changes exactly one predicate.
+  (def plant ((source str) (before str) (after str)) -> str
+    (plant! (cat "mutant anchor must occur once " before) source before after))
+
+  ;; Report tool output and stop if a build or verification subprocess fails.
+  (def run! ((args (list str))) -> str (!io !exec) (cmd-must (cat (car args) "\n") args))
+
+  ;; Compile one exact production or mutated source and audit its MIR against the object.
+  (def compile-leaf ((root str) (dir str) (source str) (target str) (name str)) -> str (!io !exec)
+    (let ((obj (sh/path-join dir (cat name ".o"))) (mir (sh/path-join dir (cat name ".mir"))))
+      (run! (alien-s-cmd root (list "--allow-fp-simd" "-O2" "--verify-ir" "--ir-verify-bin"
+                                    (sh/path-join root "build/alien-ir-verify") "--hidden")
+                         target source obj
+                         (append (list "--emit-header" (sh/path-join dir "adsp_auv3_objc_leaf_s.h") "--emit-mir" mir)
+                                 (minos target))))
+      (run! (verify-obj-cmd root (list "--allow-fp-simd") target mir obj (minos target)))
+      obj))
+
+  ;; The ten exported leaves, without the prefix they share.
+  (def leaf-names () -> (list str)
+    (list "bus_rate" "param_id" "alloc_plan" "render_plan" "accept_pull" "event_head"
+          "event_param" "event_midi" "base_time" "commit_output"))
+
+  ;; Compile the leaf for one target, then audit its exact hidden symbols and, on Apple, its local relocations.
+  (def audit-target ((root str) (dir str) (source str) (target str)) -> i64 (!io !fs-ro !exec)
+    (let* ((obj (compile-leaf root dir source target target)) (apple (s/contains target "apple"))
+           (names (map-l (lambda ((leaf str)) -> str (cat (if apple "_" "") "adsp_s_auv3o_" leaf)) (leaf-names)))
+           (fault (if apple (ma/macho-leaf-audit obj names) "")))
+      (need! (equal fault "") (cat target ": " fault))
+      (need! (or apple (audit-elf "auv3_objc_leaf_s_test" target (if (equal target "x86-64-linux") 62 183) obj names))
+             (cat target " needs exactly 10 hidden adsp_s_auv3o_ symbols and 0 undefined ones"))))
+
+  (type field-pin (tuple str i64 str))
+
+  (type record-pin (tuple str str i64 (list field-pin)))
+
+  ;; Pin the size, byte offset and normalized Linux C type of every mirrored field.
+  (def record-pins () -> (list record-pin)
+    (list (vec "adsp_au_buffer" "adspaubuffer" 16
+               (list (vec "num_channels" 0 "unsigned int") (vec "data_byte_size" 4 "unsigned int") (vec "data" 8 "void *")))
+          (vec "adsp_au_render_event" "adspauevent" 40
+               (list (vec "next" 0 "const struct adsp_au_render_event *") (vec "event_sample_time" 8 "long")
+                     (vec "event_type" 16 "unsigned char") (vec "cable" 17 "unsigned char") (vec "length" 18 "unsigned short")
+                     (vec "param_address" 24 "unsigned long") (vec "param_value" 32 "float")
+                     (vec "midi_data" 36 "unsigned char[3]") (vec "reserved" 39 "unsigned char")))
+          (vec "adsp_au_buffer_list" "" 16
+               (list (vec "num_buffers" 0 "unsigned int") (vec "buffers" 8 "struct adsp_au_buffer *")))))
+
+  ;; C11 include path for the portable AUv3 header, so its quoted includes resolve from the checkout.
+  (def portable-flags ((root str)) -> (list str)
+    (list "-std=c11" "-iquote" (sh/path-join root "ext/audio_rt/apple")))
+
+  ;; The status is a parenthesized signed literal; reuse the layout reader for its magnitude.
+  (def check-param-code ((defines (map str str))) -> bool
+    (let* ((name "ADSP_AU_ERR_PARAM") (raw (map-get-or defines name ""))
+           (token (if (and (s/starts-with raw "(") (s/ends-with raw ")"))
+                      (s/trim (sub raw 1 (fx- (len raw) 1))) raw))
+           (negative (s/starts-with token "-"))
+           (digits (if negative (s/trim (sub token 1 (len token))) token)))
+      (need! (or (not negative) (not (s/contains (string-downcase digits) "u")))
+             (cat "unsigned negative C macro " name " = " raw))
+      (let* ((magnitude (layout/define-int (put defines name digits) name))
+             (value (if negative (- magnitude) magnitude)))
+        (need! (= value -50) (cat name " expected -50, got " (str value)))
+        t)))
+
+  ;; Check the complete record layout before reporting any type-only mismatch.
+  (def check-portable-dwarf ((root str) (dir str) (cc str) (header str)) -> bool !exec
+    (let ((object (layout/read-layouts
+                    (layout/compile-object cc header (sh/path-join dir "portable.o")
+                      (append (portable-flags root) (list "-fno-eliminate-unused-debug-types" "-x" "c"))))))
+      (each (lambda ((pin record-pin)) -> bool
+              (let ((record (at pin 0)))
+                (layout/assert-struct-size object record (at pin 2))
+                (each (lambda ((field field-pin)) -> bool
+                        (layout/assert-field-offset object record (at field 0) (at field 1))) (at pin 3)))) (record-pins))
+      (each (lambda ((pin record-pin)) -> bool
+              (each (lambda ((field field-pin)) -> bool
+                      (layout/assert-field-type object (at pin 0) (at field 0) (at field 2))) (at pin 3))) (record-pins))))
+
+  ;; Read the portable status, channel cap and layout from the C toolchain.
+  (def check-portable-layout ((root str) (dir str) (cc str) (target str) (header str)) -> i64 (!io !exec)
+    (let ((defines (layout/read-defines cc header "" (portable-flags root))))
+      (layout/assert-define-int defines "__SIZEOF_FLOAT__" 4)
+      (layout/assert-define-int defines "__SIZEOF_POINTER__" 8)
+      (check-param-code defines)
+      (layout/assert-define-int defines "ADSP_AU_MAX_CHANS" 32)
+      (cond
+        ((equal target "aarch64-apple-darwin")
+         (let* ((dump (run! (list cc "-std=c11" "-fsyntax-only" "-Xclang" "-fdump-record-layouts-complete" "-x" "c" header)))
+                (rows (map-l (lambda ((pin record-pin)) -> (list any)
+                         (cons (at pin 0)
+                           (cons (list "sizeof" (str (at pin 2)))
+                             (map-l (lambda ((field field-pin)) -> (list str)
+                                      (list (at field 0) (str (at field 1)))) (at pin 3))))) (record-pins))))
+           (need! (check-clang-layouts (s/split-lines dump) rows) "AUv3 portable layout drift")))
+        ((null (sh/which "readelf"))
+         (print "[SKIP] auv3_objc_leaf_s_test (portable C DWARF layout): readelf not found") 0)
+        (t (check-portable-dwarf root dir cc header) 0))))
+
+  ;; Pin each generated function's full C signature, including referent qualifiers.
+  (def signatures () -> (list (pair str str))
+    (list (cons "bus_rate" "double (*)(long)") (cons "param_id" "long (*)(long)")
+          (cons "alloc_plan" "long (*)(double, long, long, unsigned int *)")
+          (cons "render_plan" (cat "long (*)(unsigned char *, long, const unsigned char *, long, long, unsigned char *, long, "
+                                   "const unsigned char *, long, long, long, long, unsigned int *, unsigned int *)"))
+          (cons "accept_pull" "long (*)(unsigned char *, long, const unsigned char *, long, long, long, long, long, long)")
+          (cons "event_head" "long (*)(unsigned char *, long, long, void *, long, long)")
+          (cons "event_param" "long (*)(unsigned char *, long, long, float)")
+          (cons "event_midi" "long (*)(unsigned char *, long, const unsigned char *, long, long)")
+          (cons "base_time" "long (*)(long, long, double)")
+          (cons "commit_output" "long (*)(unsigned char *, long, const unsigned char *, long, long, long)")))
+
+  ;; Bare prototypes do not produce DIEs. Retain their actual types as function-pointer fields.
+  (def check-signatures ((dir str) (cc str) (header str)) -> bool (!fs !exec)
+    (let* ((probe (sh/path-join dir "signatures.c")) (pins (signatures)))
+      (write-file probe
+        (cat "struct auv3_leaf_signatures {\n"
+             (s/join-nonempty (map-l (lambda ((pin (pair str str))) -> str
+                         (cat "  __typeof__(&adsp_s_auv3o_" (car pin) ") " (car pin) ";")) pins) "\n")
+             "\n} auv3_signature_probe;\n"))
+      (let ((object (layout/read-layouts
+                      (layout/compile-object cc probe (sh/path-join dir "signatures.o") (list "-std=c11" "-include" header)))))
+        (each (lambda ((pin (pair str str))) -> bool
+                (layout/assert-field-type object "auv3_leaf_signatures" (car pin) (cdr pin))) pins))))
+
+  ;; Read the layout constants from the generated header without compiling an assertion TU.
+  (def check-pins ((dir str) (cc str)) -> bool !exec
+    (let ((defines (layout/read-defines cc (sh/path-join dir "adsp_auv3_objc_leaf_s.h") "" (list "-std=c11"))))
+      (layout/assert-define-int defines "adspauscratch_SIZEOF" 8)
+      (layout/assert-define-int defines "adspauscratch_OFF_data" 0)
+      (each (lambda ((pin record-pin)) -> bool
+              (let ((prefix (at pin 1)))
+                (or (equal prefix "")
+                    (and (each (lambda ((field field-pin)) -> bool
+                                 (layout/assert-define-int defines (cat prefix "_OFF_" (at field 0)) (at field 1))) (at pin 3))
+                         (layout/assert-define-int defines (cat prefix "_SIZEOF") (at pin 2))))))
+            (record-pins))))
+
+  ;; Link and run the hosted ABI differential.
+  (def exercise ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> (tuple i64 str str) (!io !exec)
+    (let* ((obj (compile-leaf root dir source target "host"))
+           (bin (sh/path-join dir "oracle")))
+      (run! (list cc driver obj "-o" bin))
+      (sh/exec-cmd (list bin) "")))
+
+  ;; Require a mismatch from the ABI assertion, not a compile or DWARF reader failure.
+  (def abi-killed ((label str) (result any) (diagnostic str)) -> bool !io
+    (need! (and (eq (at result 0) 'err) (s/contains (str (at result 1)) diagnostic))
+           (cat "ABI mutation failed to reject " label ": " (str result)))
+    (print (cat "[KILLED] " label " (" (str (at result 1)) ")"))
+    t))
