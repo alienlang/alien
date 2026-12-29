@@ -42,9 +42,6 @@
   (def- flags-with ((st av/BState) (off i64) (on i64)) -> i64
     (fxor (fxand (av/bstate-flags st) (fxxor -1 off)) on))
 
-  ;; True when `role` is either process entry.
-  (def- process-p ((role str)) -> bool (or (equal role "_process") (equal role "_process_interleaved")))
-
   ;; Diagnostic for the function in `ctx` at instruction `pc`.
   (def- diag ((ctx av/AuditCtx) (msg str) (pc i64)) -> str
     (cat (av/auditctx-nm ctx) ": " msg " at #" (str pc)))
@@ -70,7 +67,7 @@
                  (entry-regs (av/AVSlab 0) (av/AVDirty32) (av/AVHost (av/H-COEFFS) nil) (av/AVDirty32)))
                 ((equal role "_ring_push_n")
                  (entry-regs (av/AVSlab 0) (av/AVHost (av/H-EVS) nil) (av/AVDirty32) nil))
-                ((process-p role)
+                ((av/process-p role)
                  (entry-regs (av/AVSlab 0) (av/AVHost (av/H-IN-ARR) nil) (av/AVHost (av/H-OUT-ARR) nil) (av/AVDirty32)))
                 (t (vec-make 31 (av/AVTop))))))
       (av/make-BState r1 nil nil (av/NZNone) (av/ST-NZ-USED) -1 -1 0)))
@@ -207,20 +204,20 @@
               (match vb-raw ((av/AVRange _ hi _ _) (fx<= hi gg)) (_ nil)))
          (av/AVSym (av/S-PROD-N)))
         ;; `process*`: `pos + frames` -> `S-POS-F`
-        ((and (process-p role)
+        ((and (av/process-p role)
               (av/sym-p va (av/S-POS)) (fx= rm 22) (av/bstate-has st (av/ST-FR-ADM)))
          (av/AVSym (av/S-POS-F)))
         ;; `process*`: `drain_cur + sz` -> `S-DRAIN-CUR`
         ((av/sym-p va (av/S-DRAIN-CUR)) (av/AVSym (av/S-DRAIN-CUR)))
         ;; `process*`: `seg_start (w23) + seg_len (w24)` -> `AVRange(0, max_frames, 1, 3)` ONLY when `seg-ok` & `w24 == S-SEG-LEN`!
-        ((and (process-p role)
+        ((and (av/process-p role)
               (fx= rn 23) (fx= rm 24) (fx= lsl 0) (av/bstate-has st (av/ST-FR-ADM)) (av/bstate-has st (av/ST-SEG-OK))
               (av/sym-p vb-raw (av/S-SEG-LEN))) (av/AVRange 0 maxf 1 3))
         ;; `process*`: `ev_idx (w27) + j` (param-group, `< E`) and `head_idx (S-EV-HEAD) + j` (bank-group, `< E - 1`)
-        ((and (process-p role) (fx= lsl 0) (av/bstate-has st (av/ST-EV-OK))
+        ((and (av/process-p role) (fx= lsl 0) (av/bstate-has st (av/ST-EV-OK))
               (fx= rn 27) (av/sym-p vb-raw (av/S-EV-IDX)))
          (av/AVRange 0 (fx- (ir/kernel-budget-e k) 1) 1 3))
-        ((and (process-p role) (fx= lsl 0) (av/bstate-has st (av/ST-EV-OK))
+        ((and (av/process-p role) (fx= lsl 0) (av/bstate-has st (av/ST-EV-OK))
               (or (fx= rn 27) (av/sym-p va (av/S-EV-HEAD)))
               (av/sym-p vb-raw (av/S-EV-MEM)))
          (av/AVRange 0 (fx- (ir/kernel-budget-e k) 2) 1 3))
@@ -302,7 +299,7 @@
   ;; Compute `csel rd, rn, rm, cc` result + detect `IClamp` / unsigned `min` / illegal `seg_len` MAX!
   (def- eval-csel ((ctx av/AuditCtx) (regs (&vec av/AVal)) (nz av/NZState) (sf i64) (rd i64) (rn i64) (rm i64) (cc i64) (pc i64)) -> (pair av/AVal str)
     (let* ((vn (av/reg-get regs rn)) (vm (av/reg-get regs rm))
-           (role (av/auditctx-role ctx)) (is-proc (process-p role))) (cond
+           (role (av/auditctx-role ctx)) (is-proc (av/process-p role))) (cond
         ((av/nz-none-p nz)
          (cons (av/AVTop) (diag ctx "csel without dominating compare" pc)))
         ;; Section 6.6 bound computation check: `w24` (`seg_len`) MUST ONLY be updated with unsigned MIN (`CC-CC`)!
@@ -348,9 +345,9 @@
 
   ;; Record observations and derive loaded register value for a non-atomic memory access.
   (def- obs-and-load-val ((ctx av/AuditCtx) (st av/BState) (o av/A64FlowRes) (is-ld bool) (is-fp bool)
-                          (w i64) (base-is-sp bool) (addr av/AVal) (off i64)) -> (pair av/AVal av/A64FlowRes)
+                          (w i64) (base-is-sp bool) (addr av/AVal) (off i64)) -> (values av/AVal av/A64FlowRes)
     (let ((p (av/auditctx-prog ctx)) (role (av/auditctx-role ctx))) (cond (base-is-sp
-         (cons (if (and is-ld (not is-fp)) (av/slot-get (av/bstate-slots st) off w) (av/AVTop)) o))
+         (values (if (and is-ld (not is-fp)) (av/slot-get (av/bstate-slots st) off w) (av/AVTop)) o))
         (t (match addr
            ((av/AVSlab so) (let* ((a (fx+ so off)) (v (cond
                         ((not is-ld) (av/AVTop))
@@ -364,9 +361,9 @@
                                ((not is-ld) 0)
                                ((fx= a (lay/HDR-HASH-OFF)) (av/OB-HDR-HASH))
                                (t (bit-if (fx= a (lay/HDR-SIZE-OFF)) (av/OB-HDR-SIZE))))))
-              (cons v (obs-add o bits))))
+              (values v (obs-add o bits))))
            ((av/AVSlabDyn _ _ _ _)
-            (cons (if (and is-ld (not is-fp) (fx<= w 4)) (u32-top) (av/AVTop))
+            (values (if (and is-ld (not is-fp) (fx<= w 4)) (u32-top) (av/AVTop))
                   (obs-add o (cond (is-ld 0)
                                    ((equal role "_table_set") (av/OB-TBL-WR))
                                    ((equal role "_bank_set") (av/OB-BK-WR))
@@ -387,8 +384,8 @@
                               ((fx= hr (av/H-DATA)) (av/OB-DATA-RD))
                               ((fx= hr (av/H-COEFFS)) (av/OB-COEFFS-RD))
                               (t (bit-if (fx= hr (av/H-EVS)) (av/OB-EVS-RD))))))
-              (cons v (obs-add o bits))))
-           (_ (cons (av/AVTop) o)))))))
+              (values v (obs-add o bits))))
+           (_ (values (av/AVTop) o)))))))
 
   ;; Certified non-negative `[min, max]` range for a verified `.rodata` `Lconst_<rn>` `EI32` table load, or `nil`. Ranges are derived strictly from the audited object's `.rodata` bytes for `EI32` tables (never `EI16`).
   (def- ro-const-aval ((ctx av/AuditCtx) (sym str) (w i64)) -> (? av/AVal) (if (fx= w 4)
@@ -398,7 +395,7 @@
 
   ;; Record `.rodata` read observation and derive certified `Lparam_meta` / `Lbank_l2p` / `Lconst_*` value bounds.
   (def- obs-ro-load ((ctx av/AuditCtx) (o av/A64FlowRes) (sym str) (off i64) (is-ld bool) (is-fp bool) (w i64))
-      -> (pair av/AVal av/A64FlowRes) (let* ((is-pm (equal sym "Lparam_meta"))
+      -> (values av/AVal av/A64FlowRes) (let* ((is-pm (equal sym "Lparam_meta"))
            (bsz (map-get (av/auditctx-bank-sizes ctx) sym))
            (crg (if (and is-ld (not is-fp)) (ro-const-aval ctx sym w) nil)) (v (cond
                 ((or (not is-ld) is-fp) (av/AVTop))
@@ -408,7 +405,7 @@
                 ((not (null crg)) crg)
                 ((fx<= w 4) (u32-top))
                 (t (av/AVTop)))))
-      (cons v (obs-add o (fxor (av/OB-RO-RD) (fxor (bit-if is-pm (av/OB-PM)) (bit-if (not (null bsz)) (av/OB-L2P))))))))
+      (values v (obs-add o (fxor (av/OB-RO-RD) (fxor (bit-if is-pm (av/OB-PM)) (bit-if (not (null bsz)) (av/OB-L2P))))))))
 
   ;; Exact `AVal` of `Lparam_meta.f32_p` across all declared parameters (`AVConst(1)` if all f32, `AVConst(0)` if all f64).
   (def- param-f32p-aval ((p sc/Program)) -> av/AVal
@@ -443,10 +440,6 @@
 
   ;; `st` with drain-budget state `bs`, reusing `st` when nothing changes.
   (def- put-bud ((st av/BState) (bs i64)) -> av/BState (if (fx= bs (av/bstate-bud-st st)) st (av/bstate-with-bud-st st bs)))
-
-  ;; True when `bs` establishes the `w26 (staged) + slot[168] (budget) <= E` drain invariant.
-  (def- bud-inv-ok-p ((bs i64)) -> bool
-    (or (fx= bs 1) (and (fx>= bs 1000) (fx< bs 2000)) (fx>= bs 4000)))
 
   ;; True when `v` is a clean non-negative 32-bit value proven `<= be`.
   (def- aval-in-bud-p ((v av/AVal) (be i64)) -> bool (match v
@@ -483,7 +476,7 @@
   (def- bud-step-addsub-reg ((ctx av/AuditCtx) (st av/BState) (sf i64) (op i64) (rd i64) (rn i64) (rm i64)
                              (lsl i64) (vn av/AVal) (vm av/AVal) (res av/AVal)) -> (pair av/AVal i64)
     (let* ((bs (av/bstate-bud-st st)) (role (av/auditctx-role ctx))
-           (is-proc (process-p role))
+           (is-proc (av/process-p role))
            (be (ir/kernel-budget-e (sc/program-kernel (av/auditctx-prog ctx))))) (cond
         ((and is-proc (fx= sf 0) (fx= op 0) (fx= lsl 0) (fx= rd 26) (fx= rn 26)
               (fx>= bs 1000) (fx< bs 2000) (fx= rm (fxand (fx- bs 1000) 31))
@@ -619,7 +612,7 @@
                           ((fx= op 0) (aval-add-imm vn imm))
                           (t (aval-sub-imm vn imm))))
                    (bud-dec (and (fx= sf 0) (fx= op 1) (fx= sb 0) (fx>= imm 1) (fx>= rd 0) (fx< rd 31)
-                                 (bud-inv-ok-p (av/bstate-bud-st st))
+                                 (av/bud-inv-p (av/bstate-bud-st st))
                                  (equal (av/src-get (av/bstate-reg-src st) rn) -170))))
               (if (fx= sb 1)
                 (bind (st1 o1) (st-set-nz ctx st o rd (if (fx= op 1) (av/NZCmp sf rn vn -1 (av/AVConst imm)) (av/NZOther))
@@ -689,17 +682,16 @@
   ;; Execute non-atomic memory instruction check, stack slot update, and observation recording.
   (def- step-mem ((ctx av/AuditCtx) (regs (&vec av/AVal)) (st av/BState) (o av/A64FlowRes) (is-ld bool) (is-fp bool) (nb i64) (rt i64)
                   (is-sp bool) (addr av/AVal) (off i64) (pc i64)) -> (values av/BState av/A64FlowRes i64 av/AVal)
-    (let* ((err (av/check-mem-access ctx st is-ld nb is-sp addr off pc))
-           (o1 (obs-err o err))
-           (ol (obs-and-load-val ctx st o1 is-ld is-fp nb is-sp addr off)) (lv (car ol))
-           (o2 (cdr ol)) (st1 (cond (is-ld (cond (is-fp st)
+    (bind (lv o2) (obs-and-load-val ctx st (obs-err o (av/check-mem-access ctx st is-ld nb is-sp addr off pc))
+                                    is-ld is-fp nb is-sp addr off)
+      (values (cond (is-ld (cond (is-fp st)
                   (is-sp (st-regs-alias st rt (fx- -2 off)))
                   (t (st-regs-wr st rt)))) (is-sp
                 (let* ((sv (if is-fp (av/AVTop) (av/reg-get regs rt)))
                        (rm1 (av/src-kill (av/bstate-reg-src st) -1 (fx- -2 off)))
                        (bs1 (bud-after-slot-wr ctx regs st off nb is-fp rt sv)))
                   (st-with st (slots (av/slot-write (av/bstate-slots st) off nb sv)) (reg-src rm1) (bud-st bs1))))
-               (t (update-store-flags ctx st addr off nb))))) (values st1 o2 (if (and is-ld (not is-fp)) rt -1) lv)))
+               (t (update-store-flags ctx st addr off nb))) o2 (if (and is-ld (not is-fp)) rt -1) lv)))
 
   ;; Execute header atomic `ldar w` / `stlr w` check and update publication flags & observations.
   (def- step-atomic ((ctx av/AuditCtx) (regs (&vec av/AVal)) (st av/BState) (o av/A64FlowRes) (is-st bool) (rt i64)
@@ -802,7 +794,7 @@
     (let* ((regs (av/bstate-regs st)) (role (av/auditctx-role ctx))
            (k (sc/program-kernel (av/auditctx-prog ctx)))
            (maxf (ir/kernel-max-frames k)) (be (ir/kernel-budget-e k))
-           (gg (ir/kernel-group-g k)) (is-proc (process-p role))) (match ins
+           (gg (ir/kernel-group-g k)) (is-proc (av/process-p role))) (match ins
         ((dec/AIBCond cc _) (match (av/bstate-nz st)
             ((av/NZCmp sf lreg lval0 rreg rval) (let ((hb (upper-bound-of rval))
                     (lval (if (and (fx= sf 0) (not (w32-exact-p lval0))) (av/AVDirty32) lval0)))
@@ -863,7 +855,7 @@
                   ((and (fx>= lreg 0) (fx>= rreg 0) (not taken-p) (fx= cc (enc/CC-CC))
                         (or (fx= sf 1) (and (w32-exact-p lval0) (w32-exact-p rval))))
                    (let* ((st1 (st-with-rel st (av/bstate-has st (av/ST-SEG-OK)) (av/bstate-has st (av/ST-EV-OK)) lreg rreg))
-                          (st2 (if (and (fx= sf 0) (bud-inv-ok-p (av/bstate-bud-st st1))
+                          (st2 (if (and (fx= sf 0) (av/bud-inv-p (av/bstate-bud-st st1))
                                         (equal (av/src-get (av/bstate-reg-src st1) lreg) -170))
                                  (av/bstate-with-bud-st st1 (fx+ 1000 (fx+ (fx* lreg 32) rreg)))
                                  st1))) (cons st2 o)))
@@ -937,7 +929,7 @@
           (let* ((v (cfg/cfginfo-insns ci)) (s-pc (at (cfg/cfginfo-bb-st ci) b))
                  (e-pc (at (cfg/cfginfo-bb-en ci) b)) (last-pc (fx- e-pc 1))
                  (last-ins (at v last-pc))
-                 ((regs (!vec av/AVal)) (av/copy-regs (vec-make 31 (av/AVTop)) (av/bstate-regs st0) 0))
+                 ((regs (!vec av/AVal)) (av/copy-regs (av/bstate-regs st0)))
                  (br (run-bb ctx v (cfg/cfginfo-relmap ci) s-pc e-pc regs st0 o))
                  (st-ex (car br)) (o1 (cdr br)) (pbb (cfg/cfginfo-pc-bb ci))
                  (hdrs (cfg/cfginfo-loop-hdrs ci))

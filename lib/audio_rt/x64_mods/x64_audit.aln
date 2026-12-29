@@ -125,7 +125,7 @@
           (collect-direct-spans (cdr syms) text-idx
                                 (ac/insert-span (cons (od/decsym-val s)
                                                       (cons (fx+ (od/decsym-val s) (od/decsym-size s))
-                                                            (od/decsym-name s))) acc))
+                                                            (od/decsym-name s))) acc nil))
           (collect-direct-spans (cdr syms) text-idx acc)))))
 
   ;; Verify non-overlapping symbol spans covering all non-NOP/INT3 bytes of `.text` (M3).
@@ -160,16 +160,11 @@
 
   ;; Verify every `Lx64_c32_<hex8>` and `Lx64_c64_<hex16>` symbol in `syms` matches its `.rodata` bit pattern.
   (def- audit-rodata-lit-bits ((ro str) (syms (list od/DecSym)) (errs (list str))) -> (list str)
-    (if (null syms) errs (let* ((s (car syms)) (nm (od/decsym-name s))
-             (off (od/decsym-val s)) (e (cond
-                  ((ac/starts-with-p nm "Lx64_c32_") (if (and (fx= (len nm) 17)
-                            (let ((w (ac/parse-hex8 nm 9 0 0))) (and (fx>= w 0) (ac/check-ro-u32x8 ro off w)))) ""
-                     (cat "x64_audit: float32 literal constant bit mismatch for " nm)))
-                  ((ac/starts-with-p nm "Lx64_c64_") (if (and (fx= (len nm) 25)
-                            (let ((hi (ac/parse-hex8 nm 9 0 0)) (lo (ac/parse-hex8 nm 17 0 0)))
-                              (and (fx>= hi 0) (fx>= lo 0) (ac/check-ro-u64x2 ro off lo hi)))) ""
-                     (cat "x64_audit: float64 literal constant bit mismatch for " nm)))
-                  (t "")))) (audit-rodata-lit-bits ro (cdr syms) (ac/add-err errs e)))))
+    (if (null syms) errs
+      (audit-rodata-lit-bits ro (cdr syms)
+        (ac/add-err errs (ac/lit-bits-err "x64_audit: float32 literal constant bit mismatch for "
+                                          "x64_audit: float64 literal constant bit mismatch for " ro
+                                          (od/decsym-name (car syms)) (od/decsym-val (car syms)))))))
 
   ;; Independently verify exact bit patterns of all 19 pinned `.rodata` constants plus IR float literals (H1).
   ;; Check kind: 0 = one u32, 1 = splatted u32x4, 2 = splatted u32x8, 3 = splatted `(lo, hi)` u64x2.
@@ -211,21 +206,12 @@
       (filter-nonempty (cdr xs) (if (equal (car xs) "") acc (cons (car xs) acc)))))
 
   ;; Build `disp-off -> DecReloc` map from `.rela.text`.
-  (def- build-rel-map ((rels (list od/DecReloc)) (acc (map i64 str))) -> (map i64 str)
+  (def- build-rel-map ((rels (list od/DecReloc)) (acc (!map i64 str))) -> (map i64 str)
     (if (null rels) acc (build-rel-map (cdr rels) (map-put acc (od/decreloc-off (car rels)) (od/decreloc-sym-name (car rels))))))
 
-  ;; Instruction window by offset: previous instruction and the next three, for exact binding checks.
-  (type WinMap (map i64 (pair (? dec/DecInsn) (pair (? dec/DecInsn) (pair (? dec/DecInsn) (? dec/DecInsn))))))
-
-  ;; Build `off -> (prev . (n1 . (n2 . n3)))` instruction-window map over RIP-relative instructions, the only ones a
-  ;; relocation can bind.
-  (def- build-win-map ((insns (list dec/DecInsn)) (prev (? dec/DecInsn)) (acc WinMap))
-      -> WinMap (if (null insns) acc (let* ((cur (car insns)) (r1 (cdr insns))
-             (n1 (if (null r1) nil (car r1))) (r2 (if (null r1) nil (cdr r1)))
-             (n2 (if (null r2) nil (car r2))) (r3 (if (null r2) nil (cdr r2)))
-             (n3 (if (null r3) nil (car r3))))
-        (build-win-map r1 cur
-          (if (ac/rip-insn-p cur) (map-put acc (dec/decinsn-off cur) (cons prev (cons n1 (cons n2 n3)))) acc)))))
+  ;; Instruction `k` of `xs`, or nil past its end.
+  (def- insn-at ((xs (list dec/DecInsn)) (k i64)) -> (? dec/DecInsn)
+    (cond ((null xs) nil) ((fx= k 0) (car xs)) (t (insn-at (cdr xs) (fx- k 1)))))
 
   ;; Verify read-only VEX load binding and exact canonical symbol length for `Lx64_c32_*` / `Lx64_c64_*`.
   (def- check-lit-reloc-binding ((ins dec/DecInsn) (snm str) (is64 bool)) -> str
@@ -294,17 +280,13 @@
                            (near-p n3 (dec/OP-VBLEND) 74))
                       (and (fx= op (dec/OP-VINT)) (fx= sub 219)
                            (near-p n1 (dec/OP-VINT) 118))
-                      (and (fx= op (dec/OP-VINT)) (fx= sub 118) (not (null n1))
-                           (or (and (op-p n1 (dec/OP-VINT)) (fx= (dec/decinsn-subop n1) 223))
-                               (and (op-p n1 (dec/OP-VBLEND)) (fx= (dec/decinsn-subop n1) 74)))))) ""
+                      (and (fx= op (dec/OP-VINT)) (fx= sub 118) (or (near-p n1 (dec/OP-VINT) 223) (near-p n1 (dec/OP-VBLEND) 74))))) ""
            "x64_audit: Lx64_exp_f32 must bind f32 XGuard sequence"))
         ((equal snm "Lx64_exp_f64") (if (and (fx= wd 16) (or (and (fx= op (dec/OP-VMOV))
                            (near-p n2 (dec/OP-VINT) 41) (near-p n3 (dec/OP-VBLEND) 75))
                       (and (fx= op (dec/OP-VINT)) (fx= sub 219)
                            (near-p n1 (dec/OP-VINT) 41))
-                      (and (fx= op (dec/OP-VINT)) (fx= sub 41) (not (null n1))
-                           (or (and (op-p n1 (dec/OP-VINT)) (fx= (dec/decinsn-subop n1) 223))
-                               (and (op-p n1 (dec/OP-VBLEND)) (fx= (dec/decinsn-subop n1) 75)))))) ""
+                      (and (fx= op (dec/OP-VINT)) (fx= sub 41) (or (near-p n1 (dec/OP-VINT) 223) (near-p n1 (dec/OP-VBLEND) 75))))) ""
            "x64_audit: Lx64_exp_f64 must bind f64 XGuard sequence"))
         ((equal snm "Lx64_ones_i16")
          (if (and (fx= op (dec/OP-VINT)) (fx= sub 245) (fx= wd 16)) "" "x64_audit: Lx64_ones_i16 must bind only vpmaddwd (16B)"))
@@ -338,32 +320,27 @@
         (cat "x64_audit: missing rodata metadata for " snm))))
 
   ;; Audit all `.rela.text` relocations against decoded RIP-relative instructions and certified `.rodata` symbols.
-  (def- audit-direct-relocs ((rels (list od/DecReloc)) (rip-map (map i64 dec/DecInsn))
-                             (win-map WinMap)
-                             (ro-map (map str oe/ObjSym)) (ro-idx i64) (seen (map i64 bool)) (errs (list str))) -> (list str)
+  (def- audit-direct-relocs ((rels (list od/DecReloc)) (rip-map (map i64 (pair (? dec/DecInsn) (list dec/DecInsn))))
+                             (ro-map (map str oe/ObjSym)) (ro-idx i64) (seen (!map i64 bool)) (errs (list str))) -> (list str)
     (if (null rels) errs (let* ((r (car rels)) (off (od/decreloc-off r))
              (rt (od/decreloc-rtype r)) (ad (od/decreloc-addend r))
-             (snm (od/decreloc-sym-name r)) (ins (map-get rip-map off)) (e (cond
+             (snm (od/decreloc-sym-name r)) (w (map-get rip-map off)) (e (cond
                  ((map-has seen off) (cat "x64_audit: duplicate relocation at " (str off)))
                  ((not (fx= rt (oe/R-X86-64-PC32))) (cat "x64_audit: forbidden reloc type " (str rt) " at " (str off)))
                  ((not (fx= (od/decreloc-sym-shndx r) ro-idx))
                   (cat "x64_audit: relocation must target .rodata, got " snm))
                  ((null (map-get ro-map snm)) (cat "x64_audit: relocation targets uncertified symbol " snm))
-                 ((null ins) (cat "x64_audit: relocation not on decoded RIP disp32 at " (str off)))
+                 ((null w) (cat "x64_audit: relocation not on decoded RIP disp32 at " (str off)))
                  (t
-                  (let* ((want-ad (fx- off (fx+ (dec/decinsn-off ins) (dec/decinsn-len ins))))
-                         (w (map-get win-map (dec/decinsn-off ins)))) (cond
+                  (let* ((ins (car (cdr w))) (nx (cdr (cdr w)))
+                         (want-ad (fx- off (fx+ (dec/decinsn-off ins) (dec/decinsn-len ins))))) (cond
                       ((not (fx= ad want-ad))
                        (cat "x64_audit: wrong R_X86_64_PC32 addend at " (str off) " (got " (str ad) ", want " (str want-ad) ")"))
                       ((and (aligned-ymm-mem-p ins) (if-some (sy (map-get ro-map snm))
                            (not (fx= (fxand (oe/objsym-offset sy) 31) 0)) t))
                        (cat "x64_audit: aligned 32B YMM RIP load from unaligned symbol " snm))
-                      (t (check-reloc-sym-binding ins snm (if (null w) nil (car w))
-                                                (if (null w) nil (car (cdr w)))
-                                                (if (null w) nil (car (cdr (cdr w))))
-                                                (if (null w) nil (cdr (cdr (cdr w))))
-                                                ro-map))))))))
-        (audit-direct-relocs (cdr rels) rip-map win-map ro-map ro-idx (map-put seen off t) (ac/add-err errs e)))))
+                      (t (check-reloc-sym-binding ins snm (car w) (insn-at nx 0) (insn-at nx 1) (insn-at nx 2) ro-map))))))))
+        (audit-direct-relocs (cdr rels) rip-map ro-map ro-idx (map-put seen off t) (ac/add-err errs e)))))
 
   ;; ---- Exact Per-Function `Lconst_*` / Table Relocation Sequence Binding (H1) ----
 
@@ -503,33 +480,29 @@
   ;; - Rejects ANY memory access through `rbp` (`mem-base == 5` or `mem-idx == 5`) and ANY SIB-indexed stack access.
   ;; - Rejects ANY mid-body `push`/`pop`, writes to `rsp`/`rbp`, or reads of `rsp`/`rbp` outside prologue/epilogue!
   (def- audit-stack-safety ((nm str) (insns (list dec/DecInsn)) (idx i64) (fbytes i64) (is-fp bool)
-                            (ret-set (map i64 bool)) (rdi-mod bool) (rbx-init bool) (errs (list str))) -> (list str)
+                            (iv (vec dec/DecInsn)) (rdi-mod bool) (rbx-init bool) (errs (list str))) -> (list str)
     (if (null insns) errs (let* ((i (car insns)) (op (dec/decinsn-op i))
-             (in-ep-add (not (null (map-get ret-set (fx+ idx 2)))))
-             (in-ep-pop (not (null (map-get ret-set (fx+ idx 1)))))
-             (in-ep-rbx (not (null (map-get ret-set (fx+ idx 7)))))
+             (gd (if (ac/writes-gpr-p i) (dec/decinsn-dst i) -1))
              (is-rbx-init (and (not rbx-init) (not rdi-mod) (fx<= idx 18) (fx= op (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
                                (fx= (dec/decinsn-dst i) 3) (fx= (dec/decinsn-src1 i) 7) (fx= (dec/decinsn-width i) 8)))
-             (is-rbx-rest (and in-ep-rbx (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem i) (not (dec/decinsn-mem-write i))
-                               (fx= (dec/decinsn-dst i) 3) (fx= (dec/decinsn-mem-base i) 4)
-                               (fx= (dec/decinsn-mem-disp i) 0)))
-             (rdi-mod1 (or rdi-mod (and (ac/writes-gpr-p i) (fx= (dec/decinsn-dst i) 7))))
+             (rdi-mod1 (or rdi-mod (fx= gd 7)))
              (rbx-init1 (or rbx-init is-rbx-init)) (e (cond
                   ;; Mid-body push/pop forbidden outside prologue (`idx==0`) and epilogue (`ret_idx-1`)
                   ((and (fx= op (dec/OP-PUSH)) (not (fx= idx 0)))
                    (diag "forbidden mid-body push" nm i))
-                  ((and (fx= op (dec/OP-POP)) (not in-ep-pop))
+                  ((and (fx= op (dec/OP-POP)) (not (ac/ret-at-p iv (fx+ idx 1))))
                    (diag "forbidden mid-body pop" nm i))
                   ;; Direct modification of `rbx` (`dst == 3`, slab base) forbidden outside prologue `mov rbx, rdi` and epilogue restore
-                  ((and (ac/writes-gpr-p i) (fx= (dec/decinsn-dst i) 3) (not is-rbx-init) (not is-rbx-rest))
+                  ((and (fx= gd 3) (not is-rbx-init)
+                        (not (and (ac/ret-at-p iv (fx+ idx 7)) (fx= op (dec/OP-MOV)) (dec/decinsn-has-mem i)
+                                  (not (dec/decinsn-mem-write i)) (fx= (dec/decinsn-mem-base i) 4)
+                                  (fx= (dec/decinsn-mem-disp i) 0))))
                    (diag "forbidden mid-body rbx modification" nm i))
                   ;; Direct modification of `rsp` (`dst == 4`, including GPR-writing VEX!) forbidden outside prologue/epilogue
-                  ((and (ac/writes-gpr-p i) (fx= (dec/decinsn-dst i) 4)
-                        (not (fx= idx 2)) (not in-ep-add))
+                  ((and (fx= gd 4) (not (fx= idx 2)) (not (ac/ret-at-p iv (fx+ idx 2))))
                    (diag "forbidden mid-body rsp modification" nm i))
                   ;; Direct modification of `rbp` (`dst == 5`, including GPR-writing VEX!) forbidden outside prologue/epilogue
-                  ((and (ac/writes-gpr-p i) (fx= (dec/decinsn-dst i) 5)
-                        (not (fx= idx 0)) (not (fx= idx 1)) (not in-ep-pop))
+                  ((and (fx= gd 5) (fx> idx 1) (not (ac/ret-at-p iv (fx+ idx 1))))
                    (diag "forbidden mid-body rbp modification" nm i))
                   ;; Reading `rsp`/`rbp` into another register is forbidden outside prologue `mov rbp, rsp` (`idx == 1`)!
                   ((and (ac/reads-sp-bp-p i) (not (fx= idx 1)))
@@ -553,7 +526,7 @@
                         (cat "x64_audit: illegal write into protected prologue/MXCSR slot [rsp+" (str d) "] in " nm))
                        (t ""))))
                   (t ""))))
-        (audit-stack-safety nm (cdr insns) (fx+ idx 1) fbytes is-fp ret-set rdi-mod1 rbx-init1 (ac/add-err errs e)))))
+        (audit-stack-safety nm (cdr insns) (fx+ idx 1) fbytes is-fp iv rdi-mod1 rbx-init1 (ac/add-err errs e)))))
 
   ;; Diagnostic prefix for a branch into an epilogue.
   (def- mid-ep-msg () -> str "x64_audit: branch jumps into middle of epilogue (skipping vzeroupper/MXCSR/restore) in ")
@@ -686,47 +659,19 @@
   ;; fixpoint (`role-fix`), and every back-edge must preserve the head's roles (fail closed).
 
   ;; Verify canonical ABI argument binding `rbx=rdi, r12=rsi, r13=rdx, r14d=ecx` at `insns[14..17]`.
-  (def- check-proc-abi-bind ((nm str) (insns (list dec/DecInsn))) -> (list str)
-    (if (fx< (len insns) 18)
-      (list (cat "x64_audit: " nm " too short for ABI arg binding"))
-      (let* ((a0 (nth 14 insns)) (a1 (nth 15 insns)) (a2 (nth 16 insns)) (a3 (nth 17 insns))
-             (ok (and (op-p a0 (dec/OP-MOV)) (not (dec/decinsn-has-mem a0))
-                      (fx= (dec/decinsn-dst a0) 3) (fx= (dec/decinsn-src1 a0) 7) (fx= (dec/decinsn-width a0) 8)
-                      (op-p a1 (dec/OP-MOV)) (not (dec/decinsn-has-mem a1))
-                      (fx= (dec/decinsn-dst a1) 12) (fx= (dec/decinsn-src1 a1) 6) (fx= (dec/decinsn-width a1) 8)
-                      (op-p a2 (dec/OP-MOV)) (not (dec/decinsn-has-mem a2))
-                      (fx= (dec/decinsn-dst a2) 13) (fx= (dec/decinsn-src1 a2) 2) (fx= (dec/decinsn-width a2) 8)
-                      (op-p a3 (dec/OP-MOV)) (not (dec/decinsn-has-mem a3))
-                      (fx= (dec/decinsn-dst a3) 14) (fx= (dec/decinsn-src1 a3) 1) (fx= (dec/decinsn-width a3) 4))))
-        (if ok nil (list (cat "x64_audit: missing canonical ABI arg binding rbx/r12/r13/r14 in " nm))))))
-
-  ;; Reject any mid-body write to immutable ABI base registers `rbx (3)`, `r12 (12)`, `r13 (13)`, `r14 (14)` outside prologue arg binding (`idx in 14..17`) and epilogue callee-save restores (`ret - 7 .. ret - 4`).
-  (def- check-proc-abi-const ((nm str) (insns (list dec/DecInsn)) (idx i64)
-                              (ret-set (map i64 bool)) (errs (list str))) -> (list str)
-    (if (null insns) errs (let* ((i (car insns)) (dst (dec/decinsn-dst i))
-             (is-abi (or (fx= dst 3) (fx= dst 12) (fx= dst 13) (fx= dst 14)))
-             (in-ep (or (map-has ret-set (fx+ idx 7)) (map-has ret-set (fx+ idx 6))
-                        (map-has ret-set (fx+ idx 5)) (map-has ret-set (fx+ idx 4))))
-             (in-bind (and (fx>= idx 14) (fx<= idx 17)))
-             (e (if (and is-abi (ac/writes-gpr-p i) (not in-bind) (not in-ep))
-                  (cat "x64_audit: forbidden mid-body modification of ABI base reg " (str dst)
-                       " in " nm " at " (str (dec/decinsn-off i))) "")))
-        (check-proc-abi-const nm (cdr insns) (fx+ idx 1) ret-set (ac/add-err errs e)))))
+  (def- check-proc-abi-bind ((nm str) (iv (vec dec/DecInsn))) -> (list str) (cond
+      ((fx< (len iv) 18) (list (cat "x64_audit: " nm " too short for ABI arg binding")))
+      ((and (ac/binds-arg-p iv 14 3 7 8) (ac/binds-arg-p iv 15 12 6 8) (ac/binds-arg-p iv 16 13 2 8)
+            (ac/binds-arg-p iv 17 14 1 4)) nil)
+      (t (list (cat "x64_audit: missing canonical ABI arg binding rbx/r12/r13/r14 in " nm)))))
 
   ;; Verify all memory stores, ABI base-register immutability, and publication ordering in `_process`/`_process_interleaved`.
-  (def- audit-proc-mem-and-pub ((nm str) (p sc/Program) (insns (list dec/DecInsn))
-                                (rel-map (map i64 str)) (ro-spans (list (pair i64 i64)))
-                                (ret-set (map i64 bool)) (interleaved bool)) -> (list str)
-    (let* ((slab-sz (lay/layout-slab-bytes (sc/program-layout p)))
-           (co (ir/kernel-chans-out (sc/program-kernel p)))
-           (esoff (if-some (pl (lay/layout-find (sc/program-layout p) (sc/program-event-stage p)))
-                    (lay/placed-offset pl) -1))
-           (rm0 (ac/entry-roles 7 6 2 interleaved))
-           (e-abi (append (check-proc-abi-bind nm insns) (check-proc-abi-const nm insns 0 ret-set nil)))
-           (be-tg (ac/collect-be-targets insns (map))) (be (if (fx= (len be-tg) 0) (map)
-                 (ac/role-fix insns rel-map ro-spans slab-sz esoff interleaved rm0 (map) 0))))
-      (ac/audit-proc-mem-loop "x64_audit: " "loop back-edge does not preserve the head's base-register roles in " nil nm insns rel-map ro-spans slab-sz esoff co interleaved rm0 -1 0 -1 0 -1 -1 e-abi
-                           be-tg t (map) (map) be)))
+  (def- audit-proc-mem-and-pub ((nm str) (p sc/Program) (insns (list dec/DecInsn)) (iv (vec dec/DecInsn))
+                                (rel-map (map i64 str)) (interleaved bool)) -> (list str)
+    (ac/audit-proc-mem "x64_audit: " "loop back-edge does not preserve the head's base-register roles in " nil nm p insns iv
+      rel-map interleaved 7 6 2
+      (append (check-proc-abi-bind nm iv)
+              (ac/check-abi-const "x64_audit: forbidden mid-body modification of ABI base reg " t nm iv 0 14 7 nil))))
 
   ;; Verify `_prefault` performs ZERO non-stack memory stores (H5).
   (def- audit-prefault-ro ((insns (list dec/DecInsn))) -> (list str)
@@ -769,17 +714,6 @@
   ;; True when any instruction in `insns` satisfies `pred`.
   (def- has-insn-p ((insns (list dec/DecInsn)) (pred (fn (dec/DecInsn) bool))) -> bool
     (cond ((null insns) nil) ((funcall pred (car insns)) t) (t (has-insn-p (cdr insns) pred))))
-
-  ;; Verify planar `_process` vs interleaved `_process_interleaved` role binding when `ci + co > 0`.
-  (def- audit-role-binding ((p sc/Program) (ins-p (list dec/DecInsn)) (ins-i (list dec/DecInsn))) -> (list str)
-    (let* ((k (sc/program-kernel p))
-           (nch (fx+ (ir/kernel-chans-in k) (ir/kernel-chans-out k))))
-      (if (fx<= nch 0) nil (let ((rp (ac/scan-io-accesses ins-p 0 0))
-              (ri (ac/scan-io-accesses ins-i 0 0)) (e0 nil))
-          (let* ((e1 (if (fx> (car rp) 0) e0 (cons "x64_audit: _process missing planar channel-pointer array loads" e0)))
-                 (e2 (if (fx= (car ri) 0) e1 (cons "x64_audit: _process_interleaved must not dereference planar pointer array" e1)))
-                 (e3 (if (fx> (cdr ri) 0) e2 (cons "x64_audit: _process_interleaved missing direct float buffer accesses" e2))))
-            e3)))))
 
   ;; ---- Decoding & Top-Level Direct ELF64 Auditor ----
 
@@ -824,18 +758,17 @@
 
   ;; Audit all 9 non-getter functions (prologue, full stack safety, MXCSR/epilogue dominance, CFG/IDIV, mem/pub).
   (def- audit-direct-bodies ((p sc/Program) (pfx str) (sfxs (list str)) (fmap (map str (list dec/DecInsn)))
-                             (rel-map (map i64 str)) (ro-spans (list (pair i64 i64)))
+                             (rel-map (map i64 str))
                              (errs (list str))) -> (list str) (if (null sfxs) errs
       (let* ((sfx (car sfxs)) (nm (cat pfx sfx)) (insns (or (map-get fmap nm) nil))
              (is-getter (null (member sfx (list "_init" "_param_set" "_table_set" "_bank_set" "_prefault"
                                                 "_position" "_ring_push_n" "_process" "_process_interleaved"))))
              (is-fp (not (null (member sfx (ac/fp-suffixes)))))) (if is-getter
-          (audit-direct-bodies p pfx (cdr sfxs) fmap rel-map ro-spans (append (audit-no-fp nm insns) errs))
+          (audit-direct-bodies p pfx (cdr sfxs) fmap rel-map (append (audit-no-fp nm insns) errs))
           (let* ((pr (audit-prologue nm insns)) (fb (car pr)) (e0 (cdr pr))
                  (iv (ac/insns-to-vec insns)) (ni (len iv))
                  (ret-idxs (ac/find-ret-indices insns 0 nil))
-                 (ret-set (ac/build-ret-set ret-idxs (map)))
-                 (e1 (audit-stack-safety nm insns 0 fb is-fp ret-set nil nil nil))
+                 (e1 (audit-stack-safety nm insns 0 fb is-fp iv nil nil nil))
                  (e2 (if is-fp
                        (append (audit-ymm-pin-loop nm insns rel-map nil nil) (audit-fp-mxcsr nm insns iv rel-map fb ret-idxs))
                        (append (audit-no-fp nm insns) (audit-nonfp-exits nm insns iv 0 ni fb ret-idxs nil))))
@@ -853,9 +786,9 @@
                            ((or (equal sfx "_param_set") (equal sfx "_table_set") (equal sfx "_bank_set"))
                             (audit-nonproc-slab-writes nm sfx insns (lay/layout-slab-bytes (sc/program-layout p)) nil))
                            (t nil))) (e5 (if is-proc
-                       (append (audit-proc-mem-and-pub nm p insns rel-map ro-spans ret-set (equal sfx "_process_interleaved"))
+                       (append (audit-proc-mem-and-pub nm p insns iv rel-map (equal sfx "_process_interleaved"))
                                (audit-proc-host-guards nm p insns)) nil)))
-            (audit-direct-bodies p pfx (cdr sfxs) fmap rel-map ro-spans
+            (audit-direct-bodies p pfx (cdr sfxs) fmap rel-map
                                  (append e5 (append e4 (append e3 (append e2 (append e1 (append e0 errs))))))))))))
 
   ;; Full fail-closed sections 6.5 & 6.6 decoded object auditor for direct x86-64 AVX2/FMA ELF64 `.o` bytes. Returns `nil` when all checks pass, or a non-empty list of failure reasons.
@@ -876,17 +809,18 @@
               (e-bits (audit-rodata-const-bits (od/decobj-rodata obj) (od/decobj-syms obj)))
               (dr (decode-all-fns (od/decobj-text obj) pfx (ac/abi-suffixes) (od/decobj-syms obj) (dec/MODE-DIRECT) (map) nil nil))
               (fmap (car dr)) (all-insns (car (cdr dr))) (e-dec (cdr (cdr dr)))
-              (rip-map (ac/build-rip-map all-insns (map)))
-              (win-map (build-win-map all-insns nil (map)))
+              (rip-map (ac/build-rip-map all-insns nil (map)))
               (rel-map (build-rel-map (od/decobj-relocs obj) (map)))
               (ro-map (ac/build-ro-map want-ro-syms (map)))
-              (e-rel (audit-direct-relocs (od/decobj-relocs obj) rip-map win-map ro-map (od/decobj-rodata-idx obj) (map) nil))
+              (e-rel (audit-direct-relocs (od/decobj-relocs obj) rip-map ro-map (od/decobj-rodata-idx obj) (map) nil))
               (e-rip (ac/audit-rip-have-relocs "x64_audit: " all-insns rel-map nil))
               (e-ord (audit-const-table-order p pfx fmap rel-map))
               (e-get (ac/audit-all-getters "x64_audit: " nil p pfx fmap))
-              (ro-spans (ac/ro-slab-spans p (ir/kernel-regions (sc/program-kernel p)) nil))
-              (e-bod (audit-direct-bodies p pfx (ac/abi-suffixes) fmap rel-map ro-spans nil))
-              (e-rol (audit-role-binding p (or (map-get fmap (cat pfx "_process")) nil)
+              (e-bod (audit-direct-bodies p pfx (ac/abi-suffixes) fmap rel-map nil))
+              (e-rol (ac/audit-role-binding "x64_audit: _process missing planar channel-pointer array loads"
+                                           "x64_audit: _process_interleaved must not dereference planar pointer array"
+                                           "x64_audit: _process_interleaved missing direct float buffer accesses"
+                                           p (or (map-get fmap (cat pfx "_process")) nil)
                                          (or (map-get fmap (cat pfx "_process_interleaved")) nil))))
          (append e-sec (append e-sym (append e-cov (append e-rob (append e-ros (append e-bits
            (append e-dec (append e-rel (append e-rip (append e-ord

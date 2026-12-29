@@ -145,7 +145,7 @@
           (collect-text-spans (cdr syms) text-idx
                               (ac/insert-span (cons (od/decsym-val s)
                                                     (cons (fx+ (od/decsym-val s) (od/decsym-size s))
-                                                          (od/decsym-name s))) acc))
+                                                          (od/decsym-name s))) acc nil))
           (collect-text-spans (cdr syms) text-idx acc)))))
 
   ;; Verify byte range `[pos, lim)` decodes exclusively as NOP instructions (or `0xCC` padding).
