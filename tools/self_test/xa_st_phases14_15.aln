@@ -10,7 +10,7 @@
          (exp "(t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t t)"))
     (or (xat-checks
           (xat-cmd-call-ok comp "--jit-aln" lp "sec-run" exp "SecSandbox caps/nesting/stack")
-          (:exact (comp "--gc-size" "65536" "--jit-aln" lp "--call" "sec-run") exp "SecSandbox GC64K")
+          (:exact (comp "--gc-size" "65536" "--jit-aln" lp "--call" "sec-run-64k") exp "SecSandbox GC64K")
           (:fail (cli-bin "--compiler" comp "--file" lp-try "--caps" "jit" "--bin" out-bad)
            ("Capability" "try") "SecSandbox jit does not grant xa-try")
           (:ok (cli-bin "--compiler" comp "--file" lp-try "--caps" "try" "--run" "f") ("ok") "SecSandbox try cap grants xa-try")
