@@ -1,0 +1,106 @@
+;;; tools/ci/ci_acr_jobs.aln -- The jobs of multi-target.yml that run the ACR suites, pinned by the SHA-256 of their text.
+;;; tools/ci/check_ci_coverage.aln runs this beside ci_coverage.aln, on both copies of the workflow. A pinned job cannot lose a
+;;; shard, a step or a check unseen, so the pins cover the matrix, --shard and --jobs together. `required-recipes` in
+;;; ci_required.aln pins the two recipes in the Makefile. An `if:` on the step of ci-summary that checks the results, and a
+;;; second key there, are the business of bench/verify/rv_provenance.aln, which the pre-push gate runs too.
+
+(module ci_acr_jobs
+  (import ci_coverage :as cov)
+  (import crypto :as crypto)
+  (import str :as s)
+  (export check-acr-jobs run-acr-jobs-self-test)
+
+  ;; Each job, the make target that only it runs, and the accepted digests of its text, comments included. The pre-push gate
+  ;; judges a commit with the pins of `origin/main`, so land a new pin next to the old one first, then change the job and drop
+  ;; the old pin.
+  (def- acr-pins () -> (list (list str))
+    (list (list "linux-acr" "test-acr" "df8b58aa98ea5b010f056414e7b7017cef0a6c6dfa27be347e75a4164d7f2d0d"
+                "ceb8b2370211bba3eaf1bac349e58aed45ed52eaffde34e4a7b146aa96e7d767")
+          (list "linux-acr-a64" "test-acr-a64" "cf42152f13c35c6135f55544736def2a144c65a8d1170f1539ac5701af02aae2")))
+
+  ;; True when a line of `ls` names an ACR suite outside of a comment. Quotes and backslashes do not hide it, but a name that
+  ;; the shell puts together from variables stays unseen. This finds a mistake, not an attack: more runs lose no test.
+  (def- names-suite-p ((ls (list (pair i64 str)))) -> bool
+    (cond ((null ls) nil)
+          ((s/starts-with (s/trim (cdr (car ls))) "#") (names-suite-p (cdr ls)))
+          ((s/contains (s/replace-all (s/replace-all (s/replace-all (cdr (car ls)) "\"" "") "'" "") "\\" "") "test-acr") t)
+          (t (names-suite-p (cdr ls)))))
+
+  ;; Key lines of the entries `jobs`, each a job or the lines above the first one, that name an ACR suite but are not in `pins`.
+  (def- stray-jobs ((jobs (list (list (pair i64 str)))) (pins (list (list str))) (acc (list str))) -> (list str)
+    (if (null jobs) (reverse acc)
+      (let ((key (if (null (car jobs)) "" (cdr (car (car jobs))))))
+        (stray-jobs (cdr jobs) pins
+          (if (or (pin-key-p key pins) (not (names-suite-p (car jobs)))) acc
+            (cons (cat "only the jobs linux-acr and linux-acr-a64 may run test-acr or test-acr-a64, not '" (s/trim key) "'") acc))))))
+
+  ;; True when `key` is the key line of a job in `pins`.
+  (def- pin-key-p ((key str) (pins (list (list str)))) -> bool
+    (and (pairp pins) (or (equal key (cat "  " (car (car pins)) ":")) (pin-key-p key (cdr pins)))))
+
+  ;; Problems with the pinned jobs `pins` of the workflow `yml`. `runs` has the make targets that count, which are those of a job
+  ;; whose result ci-summary checks.
+  (def- pin-errs ((pins (list (list str))) (yml str) (runs (map str (list (list str)))) (acc (list str))) -> (list str)
+    (if (null pins) (reverse acc)
+      (let* ((p (car pins)) (job (car p)) (a1 (append (cov/job-pin-errs yml job (nth 1 p) (cddr p)) acc)))
+        (pin-errs (cdr pins) yml runs
+          (if (null (get-or runs (nth 1 p) nil)) (cons (cat "ci-summary must need the job " job " and check its result") a1) a1)))))
+
+  ;; Problems with the ACR jobs of the workflow `yml`, whose accepted digests are in `pins`.
+  (def- acr-errs ((yml str) (pins (list (list str)))) -> (list str)
+    (append (pin-errs pins yml (cov/parse-ci-invoked-targets yml) nil)
+            (stray-jobs (cov/cut-entries (cov/number-lines (s/split-char yml 10) 1 nil) 2 nil nil) pins nil)))
+
+  ;; `xs`, each behind `path`.
+  (def- prefixed ((path str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (cat path ": " (car xs)) (prefixed path (cdr xs)))))
+
+  ;; Problems with the ACR jobs of the workflow `yml` and of its copy `mirror`.
+  (def check-acr-jobs ((yml str) (mirror str)) -> (list str)
+    (append (prefixed ".github/workflows/multi-target.yml" (acr-errs yml (acr-pins)))
+            (if (equal yml mirror) nil (prefixed "tools/ci/multi-target.yml" (acr-errs mirror (acr-pins))))))
+
+  ;; True when an error of `errs` contains `want`.
+  (def- reports-p ((errs (list str)) (want str)) -> bool
+    (and (pairp errs) (or (s/contains (car errs) want) (reports-p (cdr errs) want))))
+
+  ;; Number of rows (from to want) for which the workflow with `from` replaced by `to` does not give the error `want`.
+  (def- fault-cases ((rows (list (list str))) (yml str) (pins (list (list str))) (fails i64)) -> i64 !io
+    (if (null rows) fails
+      (let* ((r (car rows)) (from (nth 0 r)) (to (nth 1 r)))
+        (fault-cases (cdr rows) yml pins
+          (cov/st-assert (and (s/contains yml from) (reports-p (acr-errs (s/replace-all yml from to) pins) (nth 2 r)))
+            (cat "ACR jobs: '" from "' -> '" to "' must report: " (nth 2 r)) fails)))))
+
+  ;; Text of the pinned job `job` of a fixture, which runs `tgt` in three shards.
+  (def- st-job ((job str) (tgt str)) -> str
+    (cat "  " job ":\n    runs-on: x\n    strategy:\n      matrix:\n        shard: [0, 1, 2]\n    steps:\n      - run: make " tgt " A=\"--shard ${{ matrix.shard }}/3\"\n\n"))
+
+  ;; Self-test of the pins: a whole workflow passes, and every way to drop or double a shard or to run a suite elsewhere fails.
+  (def run-acr-jobs-self-test () -> i64 !io
+    (let* ((x64 (st-job "linux-acr" "test-acr")) (a64 (st-job "linux-acr-a64" "test-acr-a64"))
+           (yml (cat "name: CI\njobs:\n" x64 a64 "  other:\n    steps:\n      # make test-acr runs elsewhere\n      - run: make lint\n\n"
+                     "  ci-summary:\n    needs: [linux-acr, linux-acr-a64, other]\n    steps:\n      - run: test \"${{ needs.linux-acr.result }}\" = success\n"
+                     "      - run: test \"${{ needs.linux-acr-a64.result }}\" = success\n"))
+           (pins (list (list "linux-acr" "test-acr" "0" (crypto/sha256-hex x64)) (list "linux-acr-a64" "test-acr-a64" (crypto/sha256-hex a64))))
+           (stray "only the jobs linux-acr and linux-acr-a64 may run")
+           (rows (list (list "[0, 1, 2]" "[0, 1]" "the job linux-acr changed") (list "[0, 1, 2]" "[0, 1, 1]" "the job linux-acr-a64 changed")
+                       (list "make test-acr A=" "make test-acr B=" "the job linux-acr changed")
+                       (list "make test-acr-a64 A=" "make test-acr-a64 B=" "the job linux-acr-a64 changed")
+                       (list "    runs-on: x\n" "    runs-on: x\n    if: false\n" "the job linux-acr changed")
+                       (list "\n  linux-acr-a64:\n" "\n  # note\n    if: false\n  linux-acr-a64:\n" "the job linux-acr changed")
+                       (list "  linux-acr:\n" "  acr:\n" "the job linux-acr is missing") (list "  linux-acr-a64:\n" "  a64:\n" "the job linux-acr-a64 is missing")
+                       (list "  other:\n" "  \"linux-acr\":\n" "a second, quoted key") (list "  other:\n" "  'linux-acr-a64':\n" "a second, quoted key")
+                       (list "  other:\n" (cat x64 "  other:\n") "the job linux-acr changed")
+                       (list "needs: [linux-acr, " "needs: [" "ci-summary must need the job linux-acr and")
+                       (list ", linux-acr-a64, " ", " "ci-summary must need the job linux-acr-a64 and")
+                       (list "needs.linux-acr.result" "needs.other.result" "ci-summary must need the job linux-acr and")
+                       (list "make lint" "make test-acr" stray) (list "make lint" "make \"test-acr\"" stray) (list "make lint" "make test-'acr'-a64" stray)
+                       (list "make lint" "make test\\-acr" stray) (list "name: CI\n" "name: CI\nenv:\n  T: test-acr\n" stray)
+                       (list "make lint" "make lint\r" "a carriage return")))
+           (bad (fault-cases rows yml pins (cov/st-assert (null (acr-errs yml pins)) "ACR jobs: the whole workflow passes" 0)))
+           (total (str (fx+ 1 (len rows)))))
+      (if (fx= bad 0)
+        (print (cat "[PASS] ACR jobs self-test: " total "/" total " cases passed"))
+        (print-err (cat "[FAIL] ACR jobs self-test: " (str bad) " of " total " cases failed")))
+      bad)))

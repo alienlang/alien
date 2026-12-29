@@ -23,7 +23,7 @@
 ;;;   7. The job that runs them is written in one strict form: only known job, matrix and step keys, and a shard `case` whose
 ;;;      every line is on an allowlist. PKG_TEST_* and ML_TEST_* appear nowhere else in the workflow, comments included.
 ;;;   8. Every line of the job `linux-domain-suites` matches a SHA-256 pin, because its other steps, its `needs:` or its
-;;;      checkout could change what the suites run on. No other job is pinned here.
+;;;      checkout could change what the suites run on. The ACR jobs have their pins in `ci_acr_jobs.aln`.
 
 (module ci_coverage
   (import crypto :as crypto)
@@ -42,7 +42,9 @@
     split-hws strip-unquoted-comment strip-grouped-amp join-mk-cont-loop find-mk-rule-colon mk-directive-line-p mk-define-start-p
     mk-conditional-depth leading-spaces find-yaml-kv-colon yaml-block-scalar-p unquote-yaml-scalar wf-st scan-workflow-yaml
     collect-summary-result-map advance-quote-state split-shell-cmds-loop tokenize-shell-cmd shell-assign-p target-char-p st-assert st-sum
-    check-parts-once job-pin-errs whole-job-text)
+    check-parts-once job-pin-errs whole-job-text
+    ;; For ci_acr_jobs.aln, with some of the above.
+    cut-entries number-lines)
 
   ;; ===========================================================================
   ;; Character & Token Helpers
@@ -1964,14 +1966,14 @@
     (and (not (yaml-blank-p ln)) (fx= (leading-spaces ln 0 (len ln)) ind)))
 
   ;; Cut numbered lines before every entry at `ind` spaces. The first chunk holds the lines before the first entry.
-  (def- cut-entries ((ls (list (pair i64 str))) (ind i64) (cur (list (pair i64 str))) (acc (list (list (pair i64 str)))))
+  (def cut-entries ((ls (list (pair i64 str))) (ind i64) (cur (list (pair i64 str))) (acc (list (list (pair i64 str)))))
       -> (list (list (pair i64 str)))
     (cond ((null ls) (reverse (cons (reverse cur) acc)))
           ((entry-at-p (cdr (car ls)) ind) (cut-entries (cdr ls) ind (list (car ls)) (cons (reverse cur) acc)))
           (t (cut-entries (cdr ls) ind (cons (car ls) cur) acc))))
 
   ;; Number the lines `ls` from `i`.
-  (def- number-lines ((ls (list str)) (i i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (def number-lines ((ls (list str)) (i i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
     (if (null ls) (reverse acc) (number-lines (cdr ls) (fx+ i 1) (cons (cons i (car ls)) acc))))
 
   ;; True when some line of `ls` is the sharded suite `case`.
@@ -2158,7 +2160,7 @@
   (def job-pin-errs ((yml str) (jid str) (what str) (pins (list str))) -> (list str)
     (let* ((txt (whole-job-text yml jid)) (h (crypto/sha256-hex txt)))
       (cond ((hidden-break-p yml) (list (cat "the workflow has a carriage return or a Unicode line break, which could hide a key of the job " jid)))
-            ((s/contains yml (cat jid "\":")) (list (cat "the job " jid " has a second, quoted key")))
+            ((or (s/contains yml (cat jid "\":")) (s/contains yml (cat jid "':"))) (list (cat "the job " jid " has a second, quoted key")))
             ((equal txt "") (list (cat "the job " jid " is missing: it must run every shard of " what)))
             ((list-has-str-p h pins) nil)
             (t (list (cat "the job " jid " changed: check that every shard still runs whole, then set the pin to " h))))))

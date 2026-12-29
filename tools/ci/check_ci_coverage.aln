@@ -11,11 +11,13 @@
 ;;;      by a `test-*` target).
 ;;;   4. core-and-mt and cold-bootstrap-x64 run the commands named in ci_required.aln where a failure fails the job, and
 ;;;      the recipes of these commands in the Makefile are the reviewed ones.
+;;;   5. The two ACR jobs have a text that ci_acr_jobs.aln accepts, ci-summary needs both, and no other job runs their suites.
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tools/ci/check_ci_coverage.aln [--self-test | --staged | --rev REV]
 
 (import sh :as sh)
 (import str :as s)
+(import ci_acr_jobs :as acr)
 (import ci_coverage :as cov)
 (import ci_required :as req)
 
@@ -99,7 +101,7 @@
               (refs (if (s/contains all-rec "build/alien-test") (cons "tools/xa_run_tests.aln" refs0) refs0))
               (rtexts (load-runner-texts mode rev refs (map)))
               (res (cov/check-ci-coverage mk-text (cdr r-yml) (cdr r-mir) (cdr r-al) (cdr r-tf) rtexts))
-              (errs (append (at res 2) (req/check-required mk-text (cdr r-yml)))))
+              (errs (append (at res 2) (append (req/check-required mk-text (cdr r-yml)) (acr/check-acr-jobs (cdr r-yml) (cdr r-mir))))))
          (if (null errs)
            (progn
              (print (cat "[PASS] check_ci_coverage (" (if (equal mode "rev") rev mode) "): " (at res 1) ", 0 violations"))
@@ -115,7 +117,7 @@
     (cond
       ((null args) (run-audit "fs" ""))
       ((and (equal (car args) "--self-test") (null (cdr args)))
-       (if (fx= (fx+ (cov/run-self-test) (req/run-self-test)) 0) 0 1))
+       (if (fx= (fx+ (cov/run-self-test) (fx+ (req/run-self-test) (acr/run-acr-jobs-self-test))) 0) 0 1))
       ((and (equal (car args) "--staged") (null (cdr args)))
        (run-audit "staged" ""))
       ((and (equal (car args) "--rev") (pairp (cdr args)) (null (cddr args)))
