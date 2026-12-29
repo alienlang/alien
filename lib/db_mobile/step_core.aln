@@ -154,6 +154,21 @@
   (def core-structs-supported-p ((profile i64) (xs (list sg/StructEntry))) -> bool
     (ss/core-structs-supported-p profile xs))
 
+  ;; Private twins of step_open's request helpers: an exported function checks the types of its arguments again,
+  ;; which costs more code than the second copy.
+  ;; Fields of a request body that is a list of lo to hi values, or nil for any other body.
+  ;; The call to itself for reversed bounds also keeps it out of line at -O2.
+  (def- args-of ((body pr/Mv) (lo i64) (hi i64)) -> (? (vec pr/Mv))
+    (if (fx> lo hi)
+      (args-of body hi lo)
+      (let ((xs (sc/mv-as-list body)))
+        (if (or (null xs) (fx< (vec-len xs) lo) (fx> (vec-len xs) hi)) nil xs))))
+
+  ;; Integer field i of a request, or -1 for a value of another kind. A caller that refuses negative numbers
+  ;; refuses both with one test.
+  (def- nat-at ((xs (vec pr/Mv)) (i i64)) -> i64
+    (let ((n (sc/mv-int-at xs i))) (if (null n) -1 n)))
+
   ;; ---------------------------------------------------------------------------
   ;; OP-WRITE (O(1) Staged-Head Lookup, Synced Tombstone Guard, Atomic Sync Staging)
   ;; ---------------------------------------------------------------------------
@@ -180,49 +195,46 @@
   (def- cons-tid-dedup ((tid i64) (tids (list i64))) -> (list i64)
     (if (and (not (null tids)) (fx= (car tids) tid)) tids (cons tid tids)))
 
-  ;; Validate a write item against the staged head and thread the overlay and verified metadata without boxing a result.
-  (defmacro decode-one-wop (eng ov srep item k tid vc dirty)
-    `(let ((ilen# (vec-len ,item)))
-      (cond
-        ((and (or (fx= ,k 1) (fx= ,k 2)) (fx= ilen# 3))
-         (match (sc/mv-to-dbrow (vec-ref ,item 2))
-           ((res/Err e#) (values nil ,ov ,vc ,dirty nil e#))
-           ((res/Ok row#)
-            (let ((pk# (dbt/dbrow-pk row#)) (op1# (cd/OpPut ,tid row#)))
-              (if (fx= ,k 1)
-                (let* ((lr# (loc/lookup-staged-row-vcache ,eng ,ov ,tid pk# ,vc))
-                       (vc1# (vv/vblkresult-vcache lr#)) (d1# (or ,dirty (vv/vblkresult-dirty lr#))))
-                  (match (vv/vblkresult-val lr#)
-                    ((res/Err e#) (values nil ,ov vc1# d1# (vv/vblkresult-corrupt-id lr#) e#))
-                    ((res/Ok cur#)
-                     (if (or (not (null cur#)) (sp/sync-has-key-p ,srep ,tid pk#))
-                       (values nil ,ov vc1# d1# nil (sc/STATUS-DUPLICATE-KEY))
-                       (values op1# (loc/put-overlay ,ov ,tid pk# row#) vc1# d1# nil 0)))))
-                (let ((ov1# (loc/put-overlay-checked ,eng ,ov ,tid pk# row#)))
-                  (if (null ov1#)
-                    (values nil ,ov ,vc ,dirty nil (sc/status-from-eng (en/EngNotFound)))
-                    (values op1# ov1# ,vc ,dirty nil 0))))))))
-        ((or (and (fx= ,k 3) (fx= ilen# 4)) (and (fx= ,k 4) (fx= ilen# 3)))
-         (let* ((pk# (sc/mv-as-int (vec-ref ,item 2)))
-                (ps# (if (fx= ,k 3) (sc/mv-as-list (vec-ref ,item 3)) nil)))
-           (if (or (null pk#) (and (fx= ,k 3) (null ps#)))
-             (values nil ,ov ,vc ,dirty nil (sc/STATUS-BAD-REQUEST))
-             (let* ((lr# (loc/lookup-staged-row-vcache ,eng ,ov ,tid pk# ,vc))
-                    (vc1# (vv/vblkresult-vcache lr#)) (d1# (or ,dirty (vv/vblkresult-dirty lr#))))
-               (match (vv/vblkresult-val lr#)
-                 ((res/Err e#) (values nil ,ov vc1# d1# (vv/vblkresult-corrupt-id lr#) e#))
-                 ((res/Ok cur#)
-                  (cond
-                    ((null cur#) (values nil ,ov vc1# d1# nil (sc/STATUS-NOT-FOUND)))
-                    ((fx= ,k 4)
-                     (values (cd/OpDel ,tid pk#) (loc/put-overlay ,ov ,tid pk# nil) vc1# d1# nil 0))
-                    ((null ps#) (values nil ,ov vc1# d1# nil (sc/STATUS-BAD-REQUEST)))
-                    (t (match (loc/patch-row-vals (dbt/dbrow-vals cur#) ps# 0 (vec-len ps#))
-                         ((res/Err e#) (values nil ,ov vc1# d1# nil e#))
-                         ((res/Ok nvs#)
-                          (let ((nr# (dbt/make-dbrow pk# nvs#)))
-                            (values (cd/OpPut ,tid nr#) (loc/put-overlay ,ov ,tid pk# nr#) vc1# d1# nil 0))))))))))))
-        (t (values nil ,ov ,vc ,dirty nil (sc/STATUS-BAD-REQUEST))))))
+  ;; Validate write item [k, tid, ..] of n fields against the staged head and thread the overlay and verified metadata
+  ;; without boxing a result: [1, tid, row] inserts, [2, tid, row] upserts, [3, tid, pk, patches] updates and [4, tid, pk]
+  ;; deletes. Every kind but upsert looks up the staged row once, and all but upsert write the overlay in one place.
+  (defmacro decode-one-wop (eng ov srep item n k tid vc dirty)
+    `(bind (row# pk# ps# st0#)
+         (cond
+           ((not (fx= ,n (if (fx= ,k 3) 4 3))) (values nil 0 nil (sc/STATUS-BAD-REQUEST)))
+           ((fx<= ,k 2)
+            (match (sc/mv-to-dbrow (vec-ref ,item 2))
+              ((res/Ok r#) (values r# (dbt/dbrow-pk r#) nil 0))
+              ((res/Err e#) (values nil 0 nil e#))))
+           (t (let ((p# (sc/mv-int-at ,item 2)) (l# (if (fx= ,k 3) (sc/mv-as-list (vec-ref ,item 3)) nil)))
+                (if (or (null p#) (and (fx= ,k 3) (null l#)))
+                  (values nil 0 nil (sc/STATUS-BAD-REQUEST))
+                  (values nil p# l# 0)))))
+       (cond
+         ((not (fx= st0# 0)) (values nil ,ov ,vc ,dirty nil st0#))
+         ((and (fx= ,k 2) (not (null row#)))
+          (let ((ov1# (loc/put-overlay-checked ,eng ,ov ,tid pk# row#)))
+            (if (null ov1#)
+              (values nil ,ov ,vc ,dirty nil (sc/status-from-eng (en/EngNotFound)))
+              (values (cd/OpPut ,tid row#) ov1# ,vc ,dirty nil 0))))
+         (t (let* ((lr# (loc/lookup-staged-row-vcache ,eng ,ov ,tid pk# ,vc))
+                   (vc1# (vv/vblkresult-vcache lr#)) (d1# (or ,dirty (vv/vblkresult-dirty lr#))))
+              (match (vv/vblkresult-val lr#)
+                ((res/Err e#) (values nil ,ov vc1# d1# (vv/vblkresult-corrupt-id lr#) e#))
+                ((res/Ok cur#)
+                 (bind (new# st1#)
+                     (cond
+                       ((fx= ,k 1)
+                        (values row# (if (or (not (null cur#)) (sp/sync-has-key-p ,srep ,tid pk#)) (sc/STATUS-DUPLICATE-KEY) 0)))
+                       ((null cur#) (values nil (sc/STATUS-NOT-FOUND)))
+                       ((null ps#) (values nil 0))
+                       (t (match (loc/patch-row-vals (dbt/dbrow-vals cur#) ps# 0 (vec-len ps#))
+                            ((res/Ok nvs#) (values (dbt/make-dbrow pk# nvs#) 0))
+                            ((res/Err e#) (values nil e#)))))
+                   (if (not (fx= st1# 0))
+                     (values nil ,ov vc1# d1# nil st1#)
+                     (values (if (null new#) (cd/OpDel ,tid pk#) (cd/OpPut ,tid new#))
+                             (loc/put-overlay ,ov ,tid pk# new#) vc1# d1# nil 0))))))))))
 
   ;; Register row of (tid, pk), or nil when the table or key is absent (a synced table fills one of its two maps).
   (def- sync-row-at ((tbls (map i64 sy/SyncTable)) (tid i64) (pk i64)) -> (? sy/SyncRow)
@@ -262,13 +274,13 @@
                       (cons (reverse pidxs)
                             (cons srep (if (null srep) nil
                                          (touched-sync-rows (sy/syncreplica-table-ids srep) (sy/syncreplica-tables srep) nil ov 0 nil nil)))))))
-      (let ((item (sc/mv-as-list (vec-ref xs i))))
-        (if (or (null item) (fx< (vec-len item) 3))
+      (let* ((item (sc/mv-as-list (vec-ref xs i))) (ni (if (null item) 0 (vec-len item))))
+        (if (or (null item) (fx< ni 3))
           (vv/vv-vblk-err vc dirty nil (sc/STATUS-BAD-REQUEST) "")
-          (let ((k (sc/mv-as-int (vec-ref item 0))) (tid (sc/mv-as-int (vec-ref item 1))))
-            (if (or (null k) (null tid))
+          (let ((k (nat-at item 0)) (tid (sc/mv-int-at item 1)))
+            (if (or (null tid) (fx< k 1) (fx> k 4))
               (vv/vv-vblk-err vc dirty nil (sc/STATUS-BAD-REQUEST) "")
-              (bind (op1 ov1 vc2 d2 cid status) (decode-one-wop eng ov srep item k tid vc dirty)
+              (bind (op1 ov1 vc2 d2 cid status) (decode-one-wop eng ov srep item ni k tid vc dirty)
                 (if (null op1)
                   (vv/vv-vblk-err vc2 d2 cid status "")
                   (bind (srep1 code) (apply-one-sync-op srep op1 tid pt)
@@ -324,16 +336,16 @@
            (rel (fx- sb-new (if (fx< t0 0) 0 t0)))
            (admw-r (if (null wops) (res/Ok "") (cd/admw-encode wops))))
       (match (match admw-r
-               ((res/Err _) admw-r)
                ((res/Ok admw-b)
-                (sp/adsm-encode pt admw-b crows (sy/syncreplica-schema-fp new-rep))))
-        ((res/Err _)
-         (vv/vv-vblk-err (en/engine-vcache eng) nil nil
-                         (sc/status-from-eng (en/EngFrameTooLarge)) ""))
+                (sp/adsm-encode pt admw-b crows (sy/syncreplica-schema-fp new-rep)))
+               (_ admw-r))
         ((res/Ok pay)
          (stage-out (en/eng-stage-custom-frame-vcache (en/eng-with-sync-bytes eng sb-new) (lg/ADML-OP-SYNC-MERGE)
                                                       wops pay nil free-b td pidxs live-d)
-                    rel)))))
+                    rel))
+        (_
+         (vv/vv-vblk-err (en/engine-vcache eng) nil nil
+                         (sc/status-from-eng (en/EngFrameTooLarge)) "")))))
 
   ;; Pair the stage result in vr with sdelta, or map its engine error to a status.
   (def- stage-out ((vr (vv/VblkResult (res/Result en/StageResult en/EngErr))) (sdelta i64))
@@ -348,7 +360,7 @@
                            (pt i64) (free-b i64)) -> (vv/VblkResult (res/Result (pair en/StageResult i64) i64))
     (if (or (null crows) (null old-rep) (null new-rep))
       (stage-out (en/eng-stage-write-drops-vcache eng wops free-b pidxs) 0)
-      (let ((hms (rg/hlc-ms (sy/syncreplica-hlc new-rep))))
+      (let ((hms (fx+ (rg/hlc-ms (sy/syncreplica-hlc new-rep)) 0)))
         (stage-sync-frame eng wops pidxs t old-rep new-rep crows (if (fx> pt hms) pt hms) free-b))))
 
   ;; OP-WRITE body: [ops-list, free-bytes] or [ops-list, free-bytes, pt-ms] (enforces degraded quarantine).
@@ -360,34 +372,30 @@
         ((ss/core-state-quarantined-p st)
          (ss/core-fail-code st (sc/STATUS-CORRUPT)))
         (t
-         (let ((xs (sc/mv-as-list body)))
-           (if (or (null xs) (fx< (vec-len xs) 2) (fx> (vec-len xs) 3))
+         (let ((xs (args-of body 2 3)))
+           (if (null xs)
              (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-             (let ((ops-v (sc/mv-as-list (vec-ref xs 0))) (free-b (sc/mv-as-int (vec-ref xs 1)))
-                   (pt (if (fx= (vec-len xs) 3) (sc/mv-as-int (vec-ref xs 2)) 0))
+             (let ((ops-v (sc/mv-as-list (vec-ref xs 0))) (free-b (sc/mv-int-at xs 1))
+                   (pt (if (fx= (vec-len xs) 3) (nat-at xs 2) 0))
                    (srep0 (ss/corestate-staged-sync-rep st)))
-               (if (or (null ops-v) (null free-b) (null pt) (fx< pt 0)
+               (if (or (null ops-v) (null free-b) (fx< pt 0)
                        (fx< (vec-len ops-v) 1) (fx> (vec-len ops-v) (val/MAX-WRITE-BATCH-ROWS)))
                  (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                  (let* ((vc0 (ss/r2extstate-verified-blocks (ss/corestate-r2 st)))
                         (dvr (decode-write-ops eng (map) srep0 ops-v 0 (vec-len ops-v) pt nil nil nil vc0 nil))
                         (st-d (ss/core-commit-vr st dvr)))
-                   (match (vv/vblkresult-val dvr)
-                     ((res/Err code) (ss/core-fail-code st-d code))
-                     ((res/Ok dr)
-                      (let* ((wops (car (car dr))) (tids (cdr (car dr)))
-                             (pidxs (car (cdr dr))) (srep1 (car (cdr (cdr dr))))
-                             (eng-d (en/eng-with-vcache eng (vv/vblkresult-vcache dvr)))
-                             (svr (stage-local-write eng-d wops pidxs srep0 srep1 (cdr (cdr (cdr dr))) pt free-b))
-                             (st-s (ss/core-commit-vr st-d svr)))
-                        (match (vv/vblkresult-val svr)
-                          ((res/Err code) (ss/core-fail-code st-s code))
-                          ((res/Ok sr-pr)
-                           (let* ((sr (car sr-pr))
-                                  (st1 (commit-staged-write st-s sr srep1 tids wops (en/stageresult-dropped-pks sr) (cdr sr-pr)))
-                                  (resp (sc/encode-write-ok-resp (en/stageresult-lsn sr) (en/stageresult-frame-bytes sr)
-                                                                 (en/stageresult-flush-before-publish sr) tids)))
-                             (ss/core-make-out st1 resp nil))))))))))))))))
+                   (match (vv/vblkresult-val dvr) ((res/Err code) (ss/core-fail-code st-d code)) ((res/Ok dr)
+                     (let* ((wops (car (car dr))) (tids (cdr (car dr)))
+                            (pidxs (car (cdr dr))) (srep1 (car (cdr (cdr dr))))
+                            (eng-d (en/eng-with-vcache eng (vv/vblkresult-vcache dvr)))
+                            (svr (stage-local-write eng-d wops pidxs srep0 srep1 (cdr (cdr (cdr dr))) pt (fx+ free-b 0)))
+                            (st-s (ss/core-commit-vr st-d svr)))
+                       (match (vv/vblkresult-val svr) ((res/Err code) (ss/core-fail-code st-s code)) ((res/Ok sr-pr)
+                         (let* ((sr (car sr-pr))
+                                (st1 (commit-staged-write st-s sr srep1 tids wops (en/stageresult-dropped-pks sr) (fx+ (cdr sr-pr) 0))))
+                           (ss/core-make-out st1 (sc/encode-write-ok-resp (en/stageresult-lsn sr) (en/stageresult-frame-bytes sr)
+                                                                          (en/stageresult-flush-before-publish sr) tids)
+                                             nil))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Durable Sync Operations (ADML-OP-GROUP & Atomic ADML-OP-SYNC-MERGE Staging)
@@ -439,55 +447,42 @@
     (if (null keys) nil
       (touched-sync-rows (sy/syncreplica-table-ids new) (sy/syncreplica-tables new) (sy/syncreplica-tables old) keys 0 nil nil)))
 
-  ;; Non-acyclic, ret-sroa-opaque return helper for stage-sync-merge (single shared exit builder at -O2).
-  (def- stage-sync-ret ((st CoreState) (r (res/Result (pair i64 (pair str bool)) i64)))
-      -> (pair CoreState (res/Result (pair i64 (pair str bool)) i64))
-    (let ((cn (ss/r2extstate-chunk-name (ss/corestate-r2 st))))
-      (cond
-        ((fx< (len cn) 0) (at (vec (cons st r)) 0))
-        ((fx< (len cn) -1) (stage-sync-ret st r))
-        (t (cons st r)))))
+  ;; Outcome of staging one sync-merge transaction: the state to go on with, a status code (0 on success), and the LSN,
+  ;; frame and flush-before-publish flag of the staged frame (0, "" and nil when no row changed or it failed).
+  (struct Merged (st CoreState) (code i64) (lsn i64) (frame str) (fbp bool))
 
-  ;; Stage one atomic ADML-OP-SYNC-MERGE transaction whose changed rows are all under keys (non-acyclic & ret-sroa-opaque: 1 copy at -O2).
+  ;; Merged outcome of st without a frame. The code is never negative: the call to itself keeps this out of line at -O2.
+  (def- merged-none ((st CoreState) (code i64)) -> Merged
+    (if (fx< code 0) (merged-none st (sc/STATUS-BAD-REQUEST)) (make-merged st code 0 "" nil)))
+
+  ;; Stage one atomic ADML-OP-SYNC-MERGE transaction whose changed rows are all under keys.
   (def- stage-sync-merge ((st CoreState) (eng en/Engine) (old-rep sy/SyncReplica) (new-rep sy/SyncReplica)
-                          (keys (? (map i64 (map i64 (? dbt/DbRow))))) (pt i64) (free-b i64))
-      -> (pair CoreState (res/Result (pair i64 (pair str bool)) i64))
-    (cond
-      ((ss/core-state-quarantined-p st) (stage-sync-ret st (res/Err (sc/STATUS-CORRUPT))))
-      (t
-       (let ((crows (merged-rows old-rep new-rep keys)))
-         (if (null crows)
-           (stage-sync-ret st (res/Ok (cons 0 (cons "" nil))))
-           (let* ((dvr (sp/sync-diff-write-ops new-rep (en/engine-staged-head-snap eng)
+                          (keys (? (map i64 (map i64 (? dbt/DbRow))))) (pt i64) (free-b i64)) -> Merged
+    (if (ss/core-state-quarantined-p st)
+      (merged-none st (sc/STATUS-CORRUPT))
+      (let ((crows (merged-rows old-rep new-rep keys)))
+        (if (null crows)
+          (merged-none st 0)
+          (let* ((dvr (sp/sync-diff-write-ops new-rep (en/engine-staged-head-snap eng)
                                               (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-                  (st-vc (ss/core-commit-vr st dvr)))
-             (match (vv/vblkresult-val dvr)
-               ((res/Err code) (stage-sync-ret st-vc (res/Err code)))
-               ((res/Ok wops)
-                (let* ((svr (stage-sync-frame (en/eng-with-vcache eng (vv/vblkresult-vcache dvr)) wops nil nil old-rep new-rep
-                                              crows pt free-b))
-                       (st-s (ss/core-commit-vr st-vc svr)))
-                  (match (vv/vblkresult-val svr)
-                    ((res/Err code) (stage-sync-ret st-s (res/Err code)))
-                    ((res/Ok sr-pr)
-                     (let ((sr (car sr-pr)))
-                       (bind (tids pks) (ops-touched wops nil nil)
-                         (stage-sync-ret (commit-staged-write st-s sr new-rep tids wops pks (cdr sr-pr))
-                                         (res/Ok (cons (en/stageresult-lsn sr)
-                                                       (cons (en/stageresult-frame-bytes sr)
-                                                             (en/stageresult-flush-before-publish sr))))))))))))))))))
+                 (st-vc (ss/core-commit-vr st dvr)))
+            (match (vv/vblkresult-val dvr)
+              ((res/Err code) (merged-none st-vc code))
+              ((res/Ok wops)
+               (let* ((svr (stage-sync-frame (en/eng-with-vcache eng (vv/vblkresult-vcache dvr)) wops nil nil old-rep new-rep
+                                             crows pt free-b))
+                      (st-s (ss/core-commit-vr st-vc svr)))
+                 (match (vv/vblkresult-val svr)
+                   ((res/Err code) (merged-none st-s code))
+                   ((res/Ok sr-pr)
+                    (let ((sr (car sr-pr)))
+                      (bind (tids pks) (ops-touched wops nil nil)
+                        (make-merged (commit-staged-write st-s sr new-rep tids wops pks (fx+ (cdr sr-pr) 0)) 0
+                                     (en/stageresult-lsn sr) (en/stageresult-frame-bytes sr)
+                                     (en/stageresult-flush-before-publish sr))))))))))))))
 
   ;; Fail the step with the status of sync error se.
-  (def- sync-fail ((st CoreState) (se sy/SyncErr)) -> StepOut
-    (ss/core-fail-code st (sc/status-from-sync (sy/sync-err-code se))))
-
-  ;; Status that refuses every sync op but abort: the handle is not ready, has no replica, or is quarantined (0 if none).
-  (def- sync-gate ((st CoreState)) -> i64
-    (cond
-      ((or (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))) (null (ss/corestate-eng st)) (null (ss/corestate-staged-sync-rep st)))
-       (sc/STATUS-NOT-OPEN))
-      ((ss/core-state-quarantined-p st) (sc/STATUS-CORRUPT))
-      (t 0)))
+  (defmacro sync-fail (st se) `(ss/core-fail-code ,st (sc/status-from-sync (sy/sync-err-code ,se))))
 
   ;; Roll back the staged SyncManager on staging error while preserving vcache/quarantine updates in sm-st.
   (def- rollback-mgr-on-stage-err ((orig-st CoreState) (sm-st CoreState) (code i64)) -> StepOut
@@ -504,10 +499,9 @@
       (fin-pstep st eng old-rep keys mgr kind wire-mv new-rep skew pt free-b)
       (let* ((st0 (ss/core-state-with-sync st (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st) mgr))
              (sm (stage-sync-merge st0 eng old-rep new-rep keys (fx+ pt 0) (fx+ free-b 0))))
-        (match (cdr sm)
-          ((res/Err code) (rollback-mgr-on-stage-err st (car sm) code))
-          ((res/Ok sr)
-           (sync-step-ok (car sm) (pr/MvInt kind) wire-mv skew (car sr) (car (cdr sr)) (cdr (cdr sr))))))))
+        (if (fx= (merged-code sm) 0)
+          (sync-step-ok sm (pr/MvInt kind) wire-mv skew)
+          (rollback-mgr-on-stage-err st (merged-st sm) (merged-code sm))))))
 
   ;; Encode a requester PassStep into [kind (1=send, 2=done, 3=paused), wire-or-null, skew, stage-lsn, frame, fbp].
   (def- pass-step-out ((st CoreState) (eng en/Engine) (old-rep sy/SyncReplica) (keys (? (map i64 (map i64 (? dbt/DbRow))))) (mgr sy/SyncManager)
@@ -522,57 +516,35 @@
       ((sy/PassFailed _ se _)
        (sync-fail (ss/core-state-with-sync st (ss/corestate-sync-rep st) (ss/corestate-staged-sync-rep st) mgr) se))))
 
-  ;; Handle OP-SYNC-CREATE-GROUP / OP-SYNC-JOIN: [group-id, free-bytes] (gated against quarantine BEFORE preconditions).
-  (def- handle-sync-bind ((st CoreState) (body pr/Mv) (is-join bool)) -> StepOut
-    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)) (gate (sync-gate st)))
-      (cond
-        ((or (null eng) (null rep) (not (fx= gate 0))) (ss/core-fail-code st gate))
-        ((fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE))
-         (ss/core-fail-code st (sc/STATUS-DURABILITY-UNAVAILABLE)))
-        (t
-         (let ((xs (sc/mv-as-list body)))
-           (if (or (null xs) (not (fx= (vec-len xs) 2)))
-             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-             (let ((gid (sc/mv-as-int (vec-ref xs 0))) (free-b (sc/mv-as-int (vec-ref xs 1))))
-               (if (or (null gid) (null free-b))
-                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-                 (let ((r0 (if is-join (sy/sync-join-group rep gid) (sy/sync-create-group rep gid))))
-                   (match r0
-                     ((res/Err se) (sync-fail st se))
-                     ((res/Ok rep1)
-                      (match (sp/adgp-encode gid)
-                        ((res/Err _) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
-                        ((res/Ok pay)
-                         (match (vv/vblkresult-val (en/eng-stage-custom-frame-vcache eng (lg/ADML-OP-GROUP) nil pay t free-b nil nil 0))
-                           ((res/Err ee) (ss/core-eng-fail st ee))
-                           ((res/Ok sr)
-                            (let* ((lsn (en/stageresult-lsn sr))
-                                   (swi (ss/make-stagedwriteinfo nil nil nil rep1 gid t 0))
-                                   (st1 (commit-staged-state st (en/stageresult-engine sr) rep1 lsn swi lsn)))
-                              (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt gid) (pr/MvInt lsn)
-                                                                (pr/MvBytes (en/stageresult-frame-bytes sr))
-                                                                (pr/MvBool (en/stageresult-flush-before-publish sr)))))))))))))))))))))
+  ;; OP-SYNC-CREATE-GROUP / OP-SYNC-JOIN body: [group-id, free-bytes].
+  (def- handle-sync-bind ((st CoreState) (eng en/Engine) (rep sy/SyncReplica) (body pr/Mv) (is-join bool)) -> StepOut
+    (if (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE))
+      (ss/core-fail-code st (sc/STATUS-DURABILITY-UNAVAILABLE))
+      (let* ((xs (args-of body 2 2)) (gid (if (null xs) nil (sc/mv-int-at xs 0)))
+             (free-b (if (null xs) nil (sc/mv-int-at xs 1))))
+        (if (or (null gid) (null free-b))
+          (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+          (match (if is-join (sy/sync-join-group rep gid) (sy/sync-create-group rep gid))
+            ((res/Err se) (sync-fail st se))
+            ((res/Ok rep1)
+             (match (sp/adgp-encode gid)
+               ((res/Ok pay)
+                (match (vv/vblkresult-val (en/eng-stage-custom-frame-vcache eng (lg/ADML-OP-GROUP) nil pay t free-b nil nil 0))
+                  ((res/Err ee) (ss/core-eng-fail st ee))
+                  ((res/Ok sr)
+                   (let* ((lsn (en/stageresult-lsn sr))
+                          (swi (ss/make-stagedwriteinfo nil nil nil rep1 gid t 0))
+                          (st1 (commit-staged-state st (en/stageresult-engine sr) rep1 lsn swi lsn)))
+                     (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt gid) (pr/MvInt lsn)
+                                                         (pr/MvBytes (en/stageresult-frame-bytes sr))
+                                                         (pr/MvBool (en/stageresult-flush-before-publish sr)))))))))
+               (_ (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))))))))))
 
-  ;; OP-SYNC-PASS body: [peer-id, pass-id, budget-rts] (gated against quarantine).
-  (def- handle-sync-pass ((st CoreState) (body pr/Mv)) -> StepOut
-    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)) (gate (sync-gate st)))
-      (cond
-        ((or (null eng) (null rep) (not (fx= gate 0))) (ss/core-fail-code st gate))
-        (t
-         (let ((xs (sc/mv-as-list body)))
-           (if (or (null xs) (not (fx= (vec-len xs) 3)))
-             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-             (let ((peer (sc/mv-as-str (vec-ref xs 0))) (pid (sc/mv-as-int (vec-ref xs 1)))
-                   (bud (sc/mv-as-int (vec-ref xs 2))))
-               (if (or (null peer) (null pid) (null bud))
-                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-                 (match (sy/sync-mgr-start-or-resume (ss/corestate-sync-mgr st) rep peer pid bud)
-                   ((res/Err se) (sync-fail st se))
-                   ((res/Ok pr0) (pass-step-out st eng rep nil (car pr0) (cdr pr0) 0 67108864)))))))))))
-
-  ;; Shared 6-element MvList response builder for OP-SYNC-STEP (deduplicates 4 identical vec builders).
-  (def- sync-step-ok ((st CoreState) (a pr/Mv) (b pr/Mv) (skew bool) (lsn i64) (fb str) (fbp bool)) -> StepOut
-    (ss/core-ok-out st (pr/MvList (vec a b (pr/MvBool skew) (pr/MvInt lsn) (pr/MvBytes fb) (pr/MvBool fbp)))))
+  ;; Reply [a, b, skew, stage-lsn, frame, fbp] of OP-SYNC-STEP and of a requester pass step, on the state of sm.
+  (def- sync-step-ok ((sm Merged) (a pr/Mv) (b pr/Mv) (skew bool)) -> StepOut
+    (ss/core-ok-out (merged-st sm)
+                    (pr/MvList (vec a b (pr/MvBool skew) (pr/MvInt (merged-lsn sm)) (pr/MvBytes (merged-frame sm))
+                                    (pr/MvBool (merged-fbp sm))))))
 
   ;; Reuse the rejected frame's size to reduce the merge room. One changed row is already the smallest useful prefix.
   (def- smaller-merge-room ((old sy/SyncReplica) (new sy/SyncReplica) (keys (? (map i64 (map i64 (? dbt/DbRow))))) (room i64)) -> i64
@@ -598,20 +570,20 @@
         ((res/Err code) (ss/core-fail-code st code))
         ((res/Ok rmv)
          (if (not chg)
-           (sync-step-ok st rmv (pr/MvBool nil) skew 0 "" nil)
+           (sync-step-ok (merged-none st 0) rmv (pr/MvBool nil) skew)
            (let* ((keys (if (eq rep new-rep) nil (req-row-keys (sy/syncreq-items req) (map))))
                   (sm (stage-sync-merge st eng rep new-rep keys (fx+ pt 0) (fx+ free-b 0))))
-             (match (cdr sm)
-               ((res/Ok sr) (sync-step-ok (car sm) rmv (pr/MvBool t) skew (car sr) (car (cdr sr)) (cdr (cdr sr))))
-               ((res/Err code)
-                (if (not (fx= code (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
-                  (ss/core-fail-code (car sm) code)
-                  (let ((less (smaller-merge-room rep new-rep keys room)))
-                    (if (fx>= less 0)
-                      (answer-sync-step (car sm) eng rep req pt mrows free-b less)
-                      (match (syc/admc-encode-resp (sy/make-syncresp (sy/syncreq-hdr req) (sy/RespCapacityExceeded) nil))
-                        ((res/Ok cap-w) (sync-step-ok (car sm) (pr/MvBytes cap-w) (pr/MvBool nil) nil 0 "" nil))
-                        ((res/Err _) (ss/core-fail-code (car sm) code))))))))))))))
+             (cond
+               ((fx= (merged-code sm) 0) (sync-step-ok sm rmv (pr/MvBool t) skew))
+               ((not (fx= (merged-code sm) (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+                (ss/core-fail-code (merged-st sm) (merged-code sm)))
+               (t
+                (let ((less (smaller-merge-room rep new-rep keys room)))
+                  (if (fx>= less 0)
+                    (answer-sync-step (merged-st sm) eng rep req pt mrows free-b less)
+                    (match (syc/admc-encode-resp (sy/make-syncresp (sy/syncreq-hdr req) (sy/RespCapacityExceeded) nil))
+                      ((res/Ok cap-w) (sync-step-ok (merged-none (merged-st sm) 0) (pr/MvBytes cap-w) (pr/MvBool nil) nil))
+                      (_ (ss/core-fail-code (merged-st sm) (merged-code sm))))))))))))))
 
   ;; Apply a correlated reply. On capacity refusal the manager still has its original request, so retry it with fewer
   ;; rows. The accepted step alone advances the cursor, consumes a round trip and returns a frame.
@@ -619,8 +591,8 @@
                         (pt i64) (free-b i64) (room i64)) -> StepOut
     (let* ((pr0 (sy/sync-mgr-on-resp-room (ss/corestate-sync-mgr st) rep peer resp pt room)) (ps (cdr pr0)))
       (if (null ps)
-        (sync-step-ok (ss/core-state-with-sync st (ss/corestate-sync-rep st) rep (car pr0))
-                      (pr/MvInt 0) (pr/MvNull) nil 0 "" nil)
+        (sync-step-ok (merged-none (ss/core-state-with-sync st (ss/corestate-sync-rep st) rep (car pr0)) 0)
+                      (pr/MvInt 0) (pr/MvNull) nil)
         (let* ((new-rep (match ps
                           ((sy/PassSendReq _ _ next _) next)
                           ((sy/PassDone _ next _) next)
@@ -633,42 +605,56 @@
             (let ((less (smaller-merge-room rep new-rep keys room)))
               (if (fx< less 0) out (take-sync-step (ss/stepout-state out) eng rep peer resp pt free-b less))))))))
 
-  ;; OP-SYNC-STEP body: [role (0=responder-req, 1=requester-resp), peer-id, wire-bytes, pt-ms, max-resp-rows, free-b?].
-  (def- handle-sync-step ((st CoreState) (body pr/Mv)) -> StepOut
-    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)) (gate (sync-gate st)))
+  ;; Every sync op but abort needs a ready handle with a replica and no corrupt segment before any other check.
+  (def- handle-sync ((st CoreState) (op i64) (body pr/Mv)) -> StepOut
+    (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)))
       (cond
-        ((or (null eng) (null rep) (not (fx= gate 0))) (ss/core-fail-code st gate))
-        (t
-         (let ((xs (sc/mv-as-list body)))
-           (if (or (null xs) (fx< (vec-len xs) 5) (fx> (vec-len xs) 6))
-             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-             (let ((role (sc/mv-as-int (vec-ref xs 0))) (peer (sc/mv-as-str (vec-ref xs 1)))
-                   (wire (sc/mv-as-bytes (vec-ref xs 2))) (pt (sc/mv-as-int (vec-ref xs 3)))
-                   (mrows (sc/mv-as-int (vec-ref xs 4)))
-                   (free-b (if (fx= (vec-len xs) 6) (sc/mv-as-int (vec-ref xs 5)) 67108864)))
-               (cond
-                 ((or (null role) (null peer) (null wire) (null pt) (fx< pt 0) (null mrows) (null free-b) (fx< free-b 0))
-                  (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
-                 ((fx= role 0)
-                  (match (syc/admc-decode-req wire)
-                    ((res/Err ae) (ss/core-fail-code st (sc/status-from-admc (syc/admc-err-code ae))))
-                    ((res/Ok req) (answer-sync-step st eng rep req pt mrows free-b -1))))
-                 ((fx= role 1)
-                  (match (syc/admc-decode-resp wire)
-                    ((res/Err ae) (ss/core-fail-code st (sc/status-from-admc (syc/admc-err-code ae))))
-                    ((res/Ok resp) (take-sync-step st eng rep peer resp pt free-b -1))))
-                 (t (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))))))))
+        ((or (null eng) (null rep) (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))))
+         (ss/core-fail-code st (sc/STATUS-NOT-OPEN)))
+        ((ss/core-state-quarantined-p st) (ss/core-fail-code st (sc/STATUS-CORRUPT)))
+        (t (run-sync-op st eng rep op body)))))
+
+  ;; Run OP-SYNC-PASS [peer-id, pass-id, budget-rts],
+  ;; OP-SYNC-STEP [role (0=responder-req, 1=requester-resp), peer-id, wire-bytes, pt-ms, max-resp-rows, free-b?],
+  ;; or OP-SYNC-CREATE-GROUP / OP-SYNC-JOIN. One body checks the types of eng and rep once for all of them.
+  (def- run-sync-op ((st CoreState) (eng en/Engine) (rep sy/SyncReplica) (op i64) (body pr/Mv)) -> StepOut
+    (cond
+      ((fx= op (pr/OP-SYNC-PASS))
+       (let* ((xs (args-of body 3 3)) (peer (if (null xs) nil (sc/mv-as-str (vec-ref xs 0))))
+              (pid (if (null xs) nil (sc/mv-int-at xs 1))) (bud (if (null xs) nil (sc/mv-int-at xs 2))))
+         (if (or (null peer) (null pid) (null bud))
+           (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+           (match (sy/sync-mgr-start-or-resume (ss/corestate-sync-mgr st) rep peer pid bud)
+             ((res/Err se) (sync-fail st se))
+             ((res/Ok pr0) (pass-step-out st eng rep nil (car pr0) (cdr pr0) 0 67108864))))))
+      ((fx= op (pr/OP-SYNC-STEP))
+       (let ((xs (args-of body 5 6)))
+         (if (null xs)
+           (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+           (let ((role (nat-at xs 0)) (peer (sc/mv-as-str (vec-ref xs 1)))
+                 (wire (sc/mv-as-bytes (vec-ref xs 2))) (pt (nat-at xs 3)) (mrows (sc/mv-int-at xs 4))
+                 (free-b (if (fx= (vec-len xs) 6) (nat-at xs 5) 67108864)))
+             (cond
+               ((or (null peer) (null wire) (null mrows) (fx< (fxor role (fxor pt free-b)) 0) (fx> role 1))
+                (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
+               ((fx= role 0)
+                (match (syc/admc-decode-req wire)
+                  ((res/Err ae) (ss/core-fail-code st (sc/status-from-admc (syc/admc-err-code ae))))
+                  ((res/Ok req) (answer-sync-step st eng rep req pt (fx+ mrows 0) free-b -1))))
+               (t
+                (match (syc/admc-decode-resp wire)
+                  ((res/Err ae) (ss/core-fail-code st (sc/status-from-admc (syc/admc-err-code ae))))
+                  ((res/Ok resp) (take-sync-step st eng rep peer resp pt free-b -1)))))))))
+      (t (handle-sync-bind st eng rep body (fx= op (pr/OP-SYNC-JOIN))))))
 
   ;; OP-SYNC-ABORT body: [peer-id].
   (def- handle-sync-abort ((st CoreState) (body pr/Mv)) -> StepOut
-    (let ((xs (sc/mv-as-list body)))
-      (if (or (null xs) (not (fx= (vec-len xs) 1))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-        (let ((peer (sc/mv-as-str (vec-ref xs 0))))
-          (if (null peer) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((mgr1 (sy/sync-mgr-abort (ss/corestate-sync-mgr st) peer)))
-              (ss/core-ok-out (ss/core-state-with-sync st (ss/corestate-sync-rep st)
-                                                       (ss/corestate-staged-sync-rep st) mgr1)
-                              (pr/MvList (vec (pr/MvInt (sy/sync-mgr-count mgr1)))))))))))
+    (let* ((xs (args-of body 1 1)) (peer (if (null xs) nil (sc/mv-as-str (vec-ref xs 0)))))
+      (if (null peer) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+        (let ((mgr1 (sy/sync-mgr-abort (ss/corestate-sync-mgr st) peer)))
+          (ss/core-ok-out (ss/core-state-with-sync st (ss/corestate-sync-rep st)
+                                                   (ss/corestate-staged-sync-rep st) mgr1)
+                          (pr/MvList (vec (pr/MvInt (sy/sync-mgr-count mgr1)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Persistence Reports & Maintenance: OP-PERSISTED .. OP-MAINTAIN
@@ -693,7 +679,7 @@
   ;; Confirm rep's group binding when conf, keeping rep as it is when it can't be confirmed.
   (def- confirm-rep ((rep (? sy/SyncReplica)) (conf bool)) -> (? sy/SyncReplica)
     (if (or (null rep) (not conf)) rep
-      (match (sy/sync-confirm-group rep) ((res/Ok r) r) ((res/Err _) rep))))
+      (match (sy/sync-confirm-group rep) ((res/Ok r) r) (_ rep))))
 
   ;; True iff rep is non-null and its group binding is already BindConfirmed.
   (def- rep-confirmed-p ((rep (? sy/SyncReplica))) -> bool
@@ -737,7 +723,6 @@
     (if (or (null rep) (null (sy/syncreplica-table-ids rep)))
       (values nil "" "" 0)
       (match (sp/adrg-encode rep)
-        ((res/Err _) (values nil "" "" (sc/STATUS-BAD-REQUEST)))
         ((res/Ok rpay)
          (let* ((dsnap (en/engine-dur-snap eng))
                 (df (en/engine-durable-frontier eng))
@@ -746,12 +731,13 @@
                                          (en/dbsnap-schema-version dsnap) 0 0 df
                                          (len rpay) cid)))
            (match (sg/adms-encode rhdr rpay)
-             ((res/Err _) (values nil "" "" (sc/STATUS-BAD-REQUEST)))
              ((res/Ok rbytes)
               (let* ((rcrc (bytes-crc32c rbytes 0 (fx- (len rbytes) (sg/ADMS-TRAILER-BYTES))))
                      (rse (sg/make-segentry (sg/SEG-KIND-REGISTERS) rname (len rbytes)
                                             rcrc df 0 0)))
-                (values (list rse) rname rbytes 0)))))))))
+                (values (list rse) rname rbytes 0)))
+             (_ (values nil "" "" (sc/STATUS-BAD-REQUEST))))))
+        (_ (values nil "" "" (sc/STATUS-BAD-REQUEST))))))
 
   ;; Execute OP-MAINTAIN action 1 (checkpoint start with ADRG register segment; split out to keep handle-maintain frame tiny).
   (def- handle-ckpt-start-core ((st CoreState) (eng en/Engine) (cid i64) (fb i64) (fmt-ov i64)
@@ -792,22 +778,21 @@
     (let ((eng (ss/corestate-eng st)))
       (if (or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let* ((xs (sc/mv-as-list body))
-               (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
+        (let* ((xs (sc/mv-as-list body)) (n (if (null xs) 0 (vec-len xs)))
+               (act (if (or (null xs) (fx= n 0)) nil (sc/mv-int-at xs 0))))
           (cond
             ((or (null xs) (null act)) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
             ((and (fx= act 1) (not (fx= (ss/corestate-phase st) (ss/PHASE-READY))))
              (ss/core-fail-code st (sc/STATUS-NOT-OPEN)))
-            ((and (fx= act 1) (or (fx= (vec-len xs) 3) (fx= (vec-len xs) 4) (fx= (vec-len xs) 6)))
+            ((and (fx= act 1) (or (fx= n 3) (fx= n 4) (fx= n 6)))
              (if (ss/core-state-quarantined-p st)
                (ss/core-fail-code st (sc/STATUS-CORRUPT))
-               (let ((cid (sc/mv-as-int (vec-ref xs 1))) (fb (sc/mv-as-int (vec-ref xs 2)))
-                     (fmt-ov (if (fx>= (vec-len xs) 4) (sc/mv-as-int (vec-ref xs 3)) 0))
-                     (rseq (if (fx= (vec-len xs) 6) (sc/mv-as-int (vec-ref xs 4)) 0))
-                     (rsalt (if (fx= (vec-len xs) 6) (sc/mv-as-bytes (vec-ref xs 5)) "")))
-                 (if (or (null cid) (null fb) (null fmt-ov) (null rseq) (null rsalt)
-                         (and (fx= (vec-len xs) 4) (not (fx= fmt-ov 1)) (not (fx= fmt-ov 2)))
-                         (and (fx= (vec-len xs) 6) (or (fx< fmt-ov 0) (fx> fmt-ov 2))))
+               (let ((cid (sc/mv-int-at xs 1)) (fb (sc/mv-int-at xs 2))
+                     (fmt-ov (if (fx= n 3) 0 (nat-at xs 3)))
+                     (rseq (if (fx= n 6) (sc/mv-int-at xs 4) 0))
+                     (rsalt (if (fx= n 6) (sc/mv-as-bytes (vec-ref xs 5)) "")))
+                 ;; Format 0 keeps the current format. The four-field form must name one.
+                 (if (or (null cid) (null fb) (null rseq) (null rsalt) (fx< fmt-ov (if (fx= n 4) 1 0)) (fx> fmt-ov 2))
                    (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                    (handle-ckpt-start-core st eng cid fb fmt-ov rseq rsalt)))))
             (t (loc/handle-maintain-common st eng act xs)))))))
@@ -852,7 +837,7 @@
                       ((en/engine-read-only e1) (sy/sync-set-read-only sr0 t))
                       (t (let ((sr-w (sy/sync-start-session (sy/sync-set-read-only sr0 nil) (en/engine-active-log-seq e1)
                                                             (en/engine-active-log-salt e1))))
-                           (match (sy/sync-confirm-group sr-w) ((res/Ok r) r) ((res/Err _) sr-w))))))
+                           (match (sy/sync-confirm-group sr-w) ((res/Ok r) r) (_ sr-w))))))
                (st2 (ss/core-state-with-sync st1 sr1 sr1 (ss/corestate-sync-mgr st1)))
                (sb (sy/sync-replica-est-bytes sr1))
                ;; Registers that don't fit, as after a migration, still leave room to delete a row.
@@ -865,7 +850,7 @@
   ;; SyncReplica creation hook for core OP-CREATE.
   (def- core-on-create ((rid i64) (tables (list val/MobileTable))) -> (? sy/SyncReplica)
     (match (sy/sync-replica-new rid tables nil nil (ss/DEFAULT-MAX-SKEW-MS))
-      ((res/Ok r) r) ((res/Err _) nil)))
+      ((res/Ok r) r) (_ nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Top-Level Pure Step Dispatcher
@@ -902,10 +887,9 @@
         ((fx= op (pr/OP-SUBSCRIBE)) (loc/handle-subscribe st body))
         ((fx= op (pr/OP-UNSUBSCRIBE)) (loc/handle-unsubscribe st body))
         ((fx= op (pr/OP-SUBSCRIPTION-RESULT)) (loc/handle-sub-result st body))
-        ((or (fx= op (pr/OP-SYNC-CREATE-GROUP)) (fx= op (pr/OP-SYNC-JOIN)))
-         (handle-sync-bind st body (fx= op (pr/OP-SYNC-JOIN))))
-        ((fx= op (pr/OP-SYNC-PASS)) (handle-sync-pass st body))
-        ((fx= op (pr/OP-SYNC-STEP)) (handle-sync-step st body))
+        ((or (fx= op (pr/OP-SYNC-CREATE-GROUP)) (fx= op (pr/OP-SYNC-JOIN)) (fx= op (pr/OP-SYNC-PASS))
+             (fx= op (pr/OP-SYNC-STEP)))
+         (handle-sync st op body))
         ((fx= op (pr/OP-SYNC-ABORT)) (handle-sync-abort st body))
         ((fx= op (pr/OP-PERSIST-FAILED)) (loc/handle-persist-failed st))
         ((fx= op (pr/OP-WRITTEN)) (loc/handle-written st))

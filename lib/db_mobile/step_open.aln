@@ -25,6 +25,41 @@
   (import db_mobile.step_state :as ss)
 
   ;; ---------------------------------------------------------------------------
+  ;; Shared Request Fields & Failures
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fields of a request body that is a list of lo to hi values, or nil for any other body.
+  ;; The call to itself for reversed bounds also keeps it out of line at -O2.
+  (def- args-of ((body pr/Mv) (lo i64) (hi i64)) -> (? (vec pr/Mv))
+    (if (fx> lo hi)
+      (args-of body hi lo)
+      (let ((xs (sc/mv-as-list body)))
+        (if (or (null xs) (fx< (vec-len xs) lo) (fx> (vec-len xs) hi)) nil xs))))
+
+  ;; Integer field i of a request, or -1 for a value of another kind. A caller that refuses negative numbers
+  ;; refuses both with one test.
+  (def- nat-at ((xs (vec pr/Mv)) (i i64)) -> i64
+    (let ((n (sc/mv-int-at xs i))) (if (null n) -1 n)))
+
+  ;; Fail on st with the status that r carries.
+  (def- (fail-status r m a) ((st (ss/CoreState r m)) (r (res/Result a i64))) -> (ss/StepOut (ss/CoreState r m))
+    (match r ((res/Err e) (ss/core-fail-code st e)) (_ (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))
+
+  ;; Fail on st with the engine error that r carries.
+  (def- (fail-eng r m a) ((st (ss/CoreState r m)) (r (res/Result a en/EngErr))) -> (ss/StepOut (ss/CoreState r m))
+    (match r ((res/Err e) (ss/core-eng-fail st e)) (_ (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))
+
+  ;; Fail on st with the recovery error that r carries.
+  (def- (fail-rec r m a) ((st (ss/CoreState r m)) (r (res/Result a rc/RecErr))) -> (ss/StepOut (ss/CoreState r m))
+    (match r ((res/Err e) (ss/core-fail-code st (sc/status-from-rec e)))
+             (_ (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))
+
+  ;; Bind the success value of expr as name, or leave st and the error to the shared function fail. Testing one
+  ;; constructor here keeps every site small.
+  (defmacro with-ok (name fail st expr body)
+    `(let ((r# ,expr)) (match r# ((res/Ok ,name) ,body) (_ (,fail ,st r#)))))
+
+  ;; ---------------------------------------------------------------------------
   ;; OP-CREATE
   ;; ---------------------------------------------------------------------------
 
@@ -43,40 +78,33 @@
                             (on-create (fn (i64 (list val/MobileTable)) r))) -> (ss/StepOut (ss/CoreState r m))
     (if (not (fx= (ss/corestate-phase st) (ss/PHASE-UNINIT)))
       (ss/core-fail-code st (sc/STATUS-ALREADY-OPEN))
-      (let ((xs (sc/mv-as-list body)))
-        (if (or (null xs) (fx< (vec-len xs) 9) (fx> (vec-len xs) 10))
+      (let ((xs (args-of body 9 10)))
+        (if (null xs)
           (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-          (let ((sv (sc/mv-as-int (vec-ref xs 1))) (mode (sc/mv-as-int (vec-ref xs 2)))
-                (cls (sc/mv-as-int (vec-ref xs 3))) (bud (sc/mv-as-int (vec-ref xs 4)))
-                (gch (sc/mv-as-int (vec-ref xs 5))) (rid (sc/mv-as-int (vec-ref xs 6)))
-                (salt (sc/mv-as-bytes (vec-ref xs 7))) (hid (sc/mv-as-int (vec-ref xs 8)))
-                (st-mv (if (fx= (vec-len xs) 10) (vec-ref xs 9) (pr/MvNull))))
-            (if (or (null sv) (null mode) (null cls) (null bud) (null gch) (null rid) (null salt) (null hid) (fx< hid 1))
+          (let ((sv (sc/mv-int-at xs 1)) (mode (sc/mv-int-at xs 2)) (cls (sc/mv-int-at xs 3)) (bud (sc/mv-int-at xs 4))
+                (gch (sc/mv-int-at xs 5)) (rid (sc/mv-int-at xs 6)) (salt (sc/mv-as-bytes (vec-ref xs 7)))
+                (hid (nat-at xs 8)) (st-mv (if (fx= (vec-len xs) 10) (vec-ref xs 9) (pr/MvNull))))
+            (if (or (null sv) (null mode) (null cls) (null bud) (null gch) (null rid) (null salt) (fx< hid 1))
               (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-              (match (sc/mv-to-struct-entries st-mv) ((res/Err e) (ss/core-fail-code st e))
-                ((res/Ok structs)
-                 (if (not (ss/core-structs-supported-p (ss/corestate-profile st) structs))
-                   (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE))
-                   (match (sc/mv-to-mobile-tables (vec-ref xs 0)) ((res/Err e) (ss/core-fail-code st e))
-                     ((res/Ok tables)
-                      (if (not (tables-supported-for-profile-p (ss/corestate-profile st) tables))
-                        (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE))
-                        (match (en/eng-create tables sv mode cls bud gch rid salt) ((res/Err ee) (ss/core-eng-fail st ee))
-                          ((res/Ok cr)
-                           (match (ss/patch-manifest-structs (en/createresult-manifest-bytes cr) structs)
-                             ((res/Err e) (ss/core-fail-code st e))
-                             ((res/Ok mb)
-                              (let* ((r20 (ss/r2-init-open hid 0 1))
-                                     (eng (en/eng-owning-state (en/eng-with-vcache (en/createresult-engine cr)
-                                                                                   (ss/r2extstate-verified-blocks r20))))
-                                     (rep (on-create rid tables))
-                                     (st1 (ss/cs-make-open st (fx+ hid 0) (ss/PHASE-READY) eng rep rep 0 nil nil
-                                                           nil nil 0 (fx+ gch 0) 1 0 nil nil nil (map) (map) 0 nil
-                                                           (map) 0 structs (map) r20))
-                                     (resp (pr/MvList (vec (pr/MvBytes (en/createresult-genesis-bytes cr))
-                                                           (pr/MvBytes (en/createresult-log1-header cr)) (pr/MvBytes mb)
-                                                           (pr/MvInt rid) (pr/MvBytes (en/dbsnap-schema-fp (en/engine-pub-snap eng)))))))
-                                (ss/core-ok-out st1 resp))))))))))))))))))
+              (with-ok structs fail-status st (sc/mv-to-struct-entries st-mv)
+                (if (not (ss/core-structs-supported-p (ss/corestate-profile st) structs))
+                  (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE))
+                  (with-ok tables fail-status st (sc/mv-to-mobile-tables (vec-ref xs 0))
+                    (if (not (tables-supported-for-profile-p (ss/corestate-profile st) tables))
+                      (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE))
+                      (with-ok cr fail-eng st (en/eng-create tables sv mode cls bud gch rid salt)
+                        (with-ok mb fail-status st (ss/patch-manifest-structs (en/createresult-manifest-bytes cr) structs)
+                          (let* ((r20 (ss/r2-init-open hid 0 1))
+                                 (eng (en/eng-owning-state (en/eng-with-vcache (en/createresult-engine cr)
+                                                                               (ss/r2extstate-verified-blocks r20))))
+                                 (rep (on-create rid tables))
+                                 (st1 (ss/cs-make-open st (fx+ hid 0) (ss/PHASE-READY) eng rep rep 0 nil nil
+                                                       nil nil 0 (fx+ gch 0) 1 0 nil nil nil (map) (map) 0 nil
+                                                       (map) 0 structs (map) r20)))
+                            (ss/core-ok-out st1
+                              (pr/MvList (vec (pr/MvBytes (en/createresult-genesis-bytes cr))
+                                              (pr/MvBytes (en/createresult-log1-header cr)) (pr/MvBytes mb)
+                                              (pr/MvInt rid) (pr/MvBytes (en/dbsnap-schema-fp (en/engine-pub-snap eng)))))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; OP-OPEN-SELECT & OP-OPEN-BEGIN
@@ -89,10 +117,9 @@
       (let* ((st1 (ss/cs-make-open st 0 (ss/PHASE-OPEN-SELECTED) nil (ss/corestate-sync-rep st)
                                    (ss/corestate-staged-sync-rep st) (fx+ sl 0) m0 nil nil nil 0 0 0 0 nil nil nil
                                    (map) (map) 0 nil (map) 0 (sg/manifest-structs m0) (map) (ss/r2-ext-empty)))
-             (hdr (pr/MvList (vec (pr/MvInt sl) (pr/MvInt (sg/manifest-generation m0))
-                                (pr/MvInt (sg/manifest-dur-mode m0)) (pr/MvInt (sg/manifest-dur-class m0))
-                                (pr/MvInt (sg/manifest-heap-budget m0)) (pr/MvInt (sg/manifest-schema-version m0))
-                                (pr/MvInt (sg/manifest-cut-lsn m0)) (pr/MvInt (sg/manifest-durable-frontier m0)))))
+             (hdr (sc/i64-list-to-mv (list sl (sg/manifest-generation m0) (sg/manifest-dur-mode m0) (sg/manifest-dur-class m0)
+                                           (sg/manifest-heap-budget m0) (sg/manifest-schema-version m0)
+                                           (sg/manifest-cut-lsn m0) (sg/manifest-durable-frontier m0))))
              (resp (pr/MvList (vec hdr (pr/MvBytes (sg/manifest-schema-fp m0))
                                  (pr/MvInt (sg/manifest-active-log-seq m0))
                                  (sc/structs-to-mv (sg/manifest-structs m0))
@@ -124,15 +151,15 @@
         (if (not (fx= (bytes-u32-at raw 131103) frame-crc))
           nil
           (match (sg/admn-decode-at raw 26)
-            ((res/Err _) nil)
             ((res/Ok m0)
              (match (sg/admn-decode-at raw 65567)
-               ((res/Err _) nil)
                ((res/Ok m1)
                 (let ((g0 (sg/manifest-generation m0)) (g1 (sg/manifest-generation m1)))
                   (if (fx= g0 g1) nil
                     (let ((first? (fx> g0 g1)))
-                      (finish-open-select st (if first? 0 1) (if first? m0 m1)))))))))))))
+                      (finish-open-select st (if first? 0 1) (if first? m0 m1))))))
+               (_ nil)))
+            (_ nil))))))
 
   ;; Decode full manifests in place. A slot ending in its verified CRC32C has a fixed residue, so
   ;; frame CRC validation can hash the framing bytes and combine the slot residues.
@@ -159,7 +186,7 @@
              nil
              (match (sg/admn-decode-at raw off)
                ((res/Ok m0) (finish-open-select st slot m0))
-               ((res/Err _) nil))))))))
+               (_ nil))))))))
 
   ;; Zero-64KiB-copy fast path for single-slot OP-OPEN-SELECT after caller verified ADMQ + ADMN CRC32C and zero-pad
   ;; directly on foreign memory; decodes only the compact manifest prefix and returns nil on any mismatch for fallback.
@@ -170,19 +197,18 @@
       nil
       (match (sg/admn-decode-prefix prefix)
         ((res/Ok m0) (finish-open-select st sl m0))
-        ((res/Err _) nil))))
+        (_ nil))))
 
   ;; OP-OPEN-SELECT body: [slot0-bytes, slot1-bytes]. Bounded manifest selection only (section 6.10 S7).
   (def (handle-open-select r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (if (not (fx= (ss/corestate-phase st) (ss/PHASE-UNINIT)))
       (ss/core-fail-code st (sc/STATUS-ALREADY-OPEN))
-      (let ((xs (sc/mv-as-list body)))
-        (if (or (null xs) (not (fx= (vec-len xs) 2))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+      (let ((xs (args-of body 2 2)))
+        (if (null xs) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
           (let ((s0 (sc/mv-as-bytes (vec-ref xs 0))) (s1 (sc/mv-as-bytes (vec-ref xs 1))))
             (if (or (null s0) (null s1)) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-              (match (rc/open-select s0 s1)
-                ((res/Err re) (ss/core-fail-code st (sc/status-from-rec re)))
-                ((res/Ok pick) (finish-open-select st (sg/slotpick-slot pick) (sg/slotpick-manifest pick))))))))))
+              (with-ok pick fail-rec st (rc/open-select s0 s1)
+                (finish-open-select st (sg/slotpick-slot pick) (sg/slotpick-manifest pick)))))))))
 
   ;; Fill the reply vector in manifest order, with segments before logs.
   (def- manifest-file-names ((segs (list sg/SegEntry)) (logs (list sg/LogEntry))
@@ -194,10 +220,10 @@
        (manifest-file-names nil (cdr logs) (fx+ i 1) (vec-set out i (pr/MvStr (sg/logentry-name (car logs))))))
       (t (pr/MvList out))))
 
-  ;; Size the filename vector once so the loop can fill it in place.
-  (defmacro manifest-file-reply (manifest)
-    `(let ((segs (sg/manifest-segs ,manifest)) (logs (sg/manifest-logs ,manifest)))
-       (manifest-file-names segs logs 0 (vec-make (fx+ (len segs) (len logs)) (pr/MvNull)))))
+  ;; Names of the files that m0 lists. Size the vector once so the loop can fill it in place.
+  (def- manifest-file-reply ((m0 sg/Manifest)) -> pr/Mv
+    (let ((segs (sg/manifest-segs m0)) (logs (sg/manifest-logs m0)))
+      (manifest-file-names segs logs 0 (vec-make (fx+ (len segs) (len logs)) (pr/MvNull)))))
 
   ;; OP-OPEN-BEGIN body: 7-element legacy list OR 9-element list [..., open-verify, seg-format]. Open-verify 3 is a rescue
   ;; open: read-only, with full verification, and it stops at the first gap in the logs instead of refusing the database.
@@ -206,18 +232,16 @@
     (let ((m0 (ss/corestate-sel-manifest st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-OPEN-SELECTED))) (null m0))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (and (not (fx= (vec-len xs) 7)) (not (fx= (vec-len xs) 9))))
+        (let ((xs (args-of body 7 9)))
+          (if (or (null xs) (fx= (vec-len xs) 8))
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let* ((exp-sv (sc/mv-as-int (vec-ref xs 0))) (req-w (sc/mv-as-bool-tag (vec-ref xs 1)))
-                   (adp-w (sc/mv-as-bool-tag (vec-ref xs 2))) (adp-cls (sc/mv-as-int (vec-ref xs 3)))
-                   (free-b (sc/mv-as-int (vec-ref xs 4))) (gch (sc/mv-as-int (vec-ref xs 5)))
-                   (hid (sc/mv-as-int (vec-ref xs 6)))
-                   (ov (if (fx= (vec-len xs) 9) (sc/mv-as-int (vec-ref xs 7)) 0))
-                   (sf (if (fx= (vec-len xs) 9) (sc/mv-as-int (vec-ref xs 8)) 0)))
-              (if (or (null exp-sv) (fx< req-w 0) (fx< adp-w 0) (null adp-cls) (null free-b) (null gch) (null hid)
-                      (null ov) (null sf) (fx< exp-sv 1) (fx< free-b 0) (fx< gch 0) (fx< hid 1)
-                      (fx< ov 0) (fx> ov 3) (fx< sf 0) (fx> sf 2) (and (fx= ov 3) (fx= req-w 1)))
+            (let* ((exp-sv (nat-at xs 0)) (req-w (sc/mv-as-bool-tag (vec-ref xs 1)))
+                   (adp-w (sc/mv-as-bool-tag (vec-ref xs 2))) (adp-cls (sc/mv-int-at xs 3))
+                   (free-b (nat-at xs 4)) (gch (nat-at xs 5)) (hid (nat-at xs 6))
+                   (long (fx= (vec-len xs) 9)) (ov (if long (nat-at xs 7) 0)) (sf (if long (nat-at xs 8) 0)))
+              ;; The sign bit of the union is set when a field is missing, of another kind or negative.
+              (if (or (fx< (fxor (fxor (fxor req-w adp-w) (fxor free-b gch)) (fxor ov sf)) 0) (null adp-cls)
+                      (fx< exp-sv 1) (fx< hid 1) (fx> ov 3) (fx> sf 2) (and (fx= ov 3) (fx= req-w 1)))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (let* ((prof (ss/corestate-profile st)) (mode (sg/manifest-dur-mode m0))
                        (sv (sg/manifest-schema-version m0))
@@ -259,7 +283,7 @@
     (if (fx>= i n) (res/Ok pending)
       (let ((pv (sc/mv-as-list (vec-ref xs i))))
         (if (or (null pv) (not (fx= (vec-len pv) 2))) (res/Err (rc/RecBadArg))
-          (let ((sq (sc/mv-as-int (vec-ref pv 0))) (bs (sc/mv-as-bytes (vec-ref pv 1))))
+          (let ((sq (sc/mv-int-at pv 0)) (bs (sc/mv-as-bytes (vec-ref pv 1))))
             (if (or (null sq) (null bs)) (res/Err (rc/RecBadArg))
               (let ((popped (pop-suspect-seq pending sq nil)))
                 (if (not (car popped)) (res/Err (rc/RecBadArg))
@@ -289,37 +313,28 @@
     (let ((m0 (ss/corestate-sel-manifest st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-OPEN-INSPECTING))) (null m0))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 3)))
+        (let ((xs (args-of body 3 3)))
+          (if (null xs)
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((hlogs (sc/mv-as-list (vec-ref xs 1)))
-                  (max-obs (sc/mv-as-int (vec-ref xs 2)))
+            (let ((hlogs (sc/mv-as-list (vec-ref xs 1))) (max-obs (nat-at xs 2))
                   (prev-susp (ss/corestate-pending-suspects st)))
               (cond
-                ((or (null hlogs) (null max-obs) (fx< max-obs 0))
+                ((or (null hlogs) (fx< max-obs 0))
                  (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
                 ((not (null prev-susp))
                  ;; Continuation call: verify remaining suspect higher logs before advancing phase.
-                 (match (verify-suspect-samples hlogs 0 (vec-len hlogs) prev-susp)
-                   ((res/Err re) (ss/core-fail-code st (sc/status-from-rec re)))
-                   ((res/Ok rem)
-                    (finish-inspect st m0 (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
-                                    (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st) rem))))
+                 (with-ok rem fail-rec st (verify-suspect-samples hlogs 0 (vec-len hlogs) prev-susp)
+                   (finish-inspect st m0 (ss/corestate-max-seen-log-seq st) (ss/corestate-max-seen-ckpt-id st)
+                                   (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st) rem)))
                 (t
-                 (match (sc/mv-to-str-list (vec-ref xs 0))
-                   ((res/Err e) (ss/core-fail-code st e))
-                   ((res/Ok files)
-                    (match (rc/inspect-dir m0 files max-obs)
-                      ((res/Err re) (ss/core-fail-code st (sc/status-from-rec re)))
-                      ((res/Ok summ)
-                       (match (verify-suspect-samples hlogs 0 (vec-len hlogs)
-                                                      (rc/inspectsummary-suspect-higher-logs summ))
-                         ((res/Err re) (ss/core-fail-code st (sc/status-from-rec re)))
-                         ((res/Ok rem)
-                          (finish-inspect st m0 (rc/inspectsummary-max-log-seq summ)
-                                          (rc/inspectsummary-max-ckpt-id summ)
-                                          (rc/inspectsummary-has-more-obsolete summ)
-                                          (rc/inspectsummary-obsolete-files summ) rem)))))))))))))))
+                 (with-ok files fail-status st (sc/mv-to-str-list (vec-ref xs 0))
+                   (with-ok summ fail-rec st (rc/inspect-dir m0 files max-obs)
+                     (with-ok rem fail-rec st (verify-suspect-samples hlogs 0 (vec-len hlogs)
+                                                                     (rc/inspectsummary-suspect-higher-logs summ))
+                       (finish-inspect st m0 (rc/inspectsummary-max-log-seq summ)
+                                       (rc/inspectsummary-max-ckpt-id summ)
+                                       (rc/inspectsummary-has-more-obsolete summ)
+                                       (rc/inspectsummary-obsolete-files summ) rem))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; OP-LOAD (Manifest-Bounded, Budget-Charged) & OP-OPEN-END (Reserve + Fence + Finishing Gate)
@@ -347,7 +362,7 @@
               ((res/Ok eng1) (load-row-segs-loop eng1 (cdr segs) (del smap nm) mapped open-verify pre-views))))))))
 
   ;; Compute replay frame budget: preserves >= 1,048,576 floor while scaling up to 8,388,608 by heap budget.
-  (def- replay-frame-budget ((m0 sg/Manifest) (_lbytes i64)) -> i64
+  (def- replay-frame-budget ((m0 sg/Manifest)) -> i64
     (let* ((hcap (fx/ (sg/manifest-heap-budget m0) 64))
            (c1 (if (fx< hcap 1048576) 1048576 hcap)))
       (if (fx> c1 8388608) 8388608 c1)))
@@ -359,15 +374,32 @@
       ((not (null (en/tablesnap-seg-view (get tbls (car tids))))) t)
       (t (tbls-has-rsv-p (cdr tids) tbls))))
 
-  ;; Return from stream-and-drain with the cursor in ls advanced to iv and the replayed sync frames in LSN order.
+  ;; What stream-and-drain returns: status code (0 on success, else only the code counts), engine, replayed sync frames in
+  ;; LSN order, advanced cursor, retained chunk parts, and the loaded logs still unread with their size.
+  (struct Drained
+    (code i64) (eng en/Engine) (frs (list (pair i64 (pair i64 str))))
+    (ls (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64))))
+    (parts (list str)) (lmap (map str str)) (lbytes i64))
+
+  ;; Return from stream-and-drain with the cursor in ls advanced to iv.
   (def- stream-suspend ((eng en/Engine) (sfrs (list (pair i64 (pair i64 str))))
                         (ls (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64))))
                         (iv (vec i64)) (cparts (list str)) (lmap (map str str)) (lbytes i64))
-      -> (res/Result (pair (pair en/Engine (list (pair i64 (pair i64 str))))
-                           (pair (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))
-                                 (pair (list str) (pair (map str str) i64)))) i64)
-    (res/Ok (cons (cons eng (reverse sfrs))
-                  (cons (cons (car ls) (cons (car (cdr ls)) iv)) (cons cparts (cons lmap lbytes))))))
+      -> Drained
+    (make-drained 0 eng (reverse sfrs) (cons (car ls) (cons (car (cdr ls)) iv)) cparts lmap lbytes))
+
+  ;; Return from stream-and-drain with the status code, which is never negative. The call to itself keeps this out of
+  ;; line at -O2, where each of the 12 failing sites would otherwise build the record.
+  (def- stream-fail ((code i64) (eng en/Engine)
+                     (ls (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))) (lmap (map str str)))
+      -> Drained
+    (if (fx< code 0) (stream-fail (sc/STATUS-BAD-REQUEST) eng ls lmap) (make-drained code eng nil ls nil lmap 0)))
+
+  ;; Move the cursor in ls past log sq of tot bytes, with the closed logs so far and the new prev-lsn, chain-meta and cur-exp.
+  (def- next-log ((ls (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64))))
+                  (sq i64) (closed (list rc/ClosedLog)) (tot i64) (lsn i64) (cm i64) (exp i64))
+      -> (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))
+    (cons (cons (cdr (car (car ls))) closed) (cons (put (car (cdr ls)) sq tot) (vec sq lsn cm exp 0 0 0))))
 
   ;; Streaming WAL cursor: ((next-logs . rev-closed) . (log-sizes . iv)), where iv = [prev-seq, prev-lsn, chain-meta,
   ;; cur-exp, cur-rem, cur-hn, cur-pc] (cur-exp: -3=past a gap, -2=idle, 0=hdr, >0=exp, -1=stopped; cur-hn packs have|need<<25).
@@ -380,9 +412,7 @@
                           (ls (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64))))
                           (pl0 i64) (cm0 i64) (cparts (list str)) (ch str) (tot i64) (is-eof bool) (has-ch bool)
                           (lmap (map str str)) (lbytes i64))
-    -> (res/Result (pair (pair en/Engine (list (pair i64 (pair i64 str))))
-                         (pair (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))
-                               (pair (list str) (pair (map str str) i64)))) i64)
+    -> Drained
     (let ((logs (car (car ls)))
           (iv0 (cdr (cdr ls))))
       (cond
@@ -392,15 +422,17 @@
                             (or (fx>= profile (sc/PROFILE-CORE))
                                 (and (not (fx= op (lg/ADML-OP-GROUP))) (not (fx= op (lg/ADML-OP-SYNC-MERGE)))
                                      (or (not (fx= op (lg/ADML-OP-MIGRATE)))
-                                         (match (cd/admm-decode pay) ((res/Err _) t)
+                                         (match (cd/admm-decode pay)
                                            ((res/Ok mp) (tables-supported-for-profile-p profile
-                                                          (cd/adscpayload-tables (cd/admmpayload-schema mp)))))))))))
+                                                          (cd/adscpayload-tables (cd/admmpayload-schema mp))))
+                                           (_ t))))))))
            (cond
-             ((or (fx< lsn 1) (not (fx= (fx- lsn 1) pl0))) (res/Err (sc/status-from-rec (rc/RecLogCorrupt))))
-             ((not op-ok) (res/Err (sc/STATUS-UNSUPPORTED-PROFILE)))
+             ((or (fx< lsn 1) (not (fx= (fx- lsn 1) pl0)))
+              (stream-fail (sc/status-from-rec (rc/RecLogCorrupt)) eng ls lmap))
+             ((not op-ok) (stream-fail (sc/STATUS-UNSUPPORTED-PROFILE) eng ls lmap))
              (t
               (match (en/eng-apply-replay-frame-opt eng op lsn pay (fx<= lsn (sg/manifest-durable-frontier m0)) allow-cmp)
-                ((res/Err ee) (res/Err (sc/status-from-stored (sc/status-from-eng ee))))
+                ((res/Err ee) (stream-fail (sc/status-from-stored (sc/status-from-eng ee)) eng ls lmap))
                 ((res/Ok eng1)
                  (let* ((sfrs1 (if (and want-sync (or (fx= op (lg/ADML-OP-WRITE)) (fx= op (lg/ADML-OP-GROUP))
                                                       (fx= op (lg/ADML-OP-SYNC-MERGE)) (fx= op (lg/ADML-OP-MIGRATE))))
@@ -419,10 +451,10 @@
            (cond
              ((and (fx= pend-tag -1) is-eof)
               (if (and (not is-last) (not rescue) (not (fx= pend-last req-end)))
-                (res/Err (sc/status-from-rec (rc/RecLogTruncated)))
+                (stream-fail (sc/status-from-rec (rc/RecLogTruncated)) eng ls lmap)
                 (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -9 0 0 nil
-                                  (cons (cons rest (cons (rc/make-closedlog cur pend-last) (cdr (car ls))))
-                                        (cons (put (car (cdr ls)) sq tot) (vec sq pl0 cm1 (if (fx< pl0 req-end) -3 -2) 0 0 0)))
+                                  (next-log ls sq (cons (rc/make-closedlog cur pend-last) (cdr (car ls))) tot pl0 cm1
+                                            (if (fx< pl0 req-end) -3 -2))
                                   pl0 cm1 nil "" 0 t nil lmap lbytes)))
              ((or (fx= pend-tag -1) (fx> pend-tag 0) (fx<= (fx- (len pend-raw) pend-off) 0))
               (let ((ne (if (fx= pend-tag -1) -1 pend-last))
@@ -438,9 +470,9 @@
                      (c0 (cd/add-u60 (ad/heapledger-live-bytes (en/engine-heap-ledger eng)) (if (fx> need 24) (fx- need 24) 0)))
                      (c1 (if (fx< c0 0) -1 (cd/add-u60 c0 64))))
                 (cond
-                  ((fx> need (lg/ADML-MAX-LOG-BYTES)) (res/Err (sc/status-from-rec (rc/RecLogCorrupt))))
+                  ((fx> need (lg/ADML-MAX-LOG-BYTES)) (stream-fail (sc/status-from-rec (rc/RecLogCorrupt)) eng ls lmap))
                   ((or (fx< c1 0) (fx> c1 (sg/manifest-heap-budget m0)))
-                   (res/Err (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+                   (stream-fail (sc/status-from-eng (en/EngAdmitCapacityExceeded)) eng ls lmap))
                   (t
                    (stream-suspend eng sfrs ls
                                    (vec (vec-ref iv0 0) pl0 cm1 pend-last 0 (fxor tlen (fxshl need 25)) 1)
@@ -452,7 +484,7 @@
            (let* ((nm (sg/logentry-name (car logs))) (bs (get lmap nm)) (blen (len bs)))
              (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -9 0 0 nil ls pl0 cm0 nil bs blen t t (del lmap nm)
                                (if (fx>= lbytes blen) (fx- lbytes blen) 0)))))
-        ((null logs) (res/Err (sc/status-from-rec (rc/RecInconsistentManifest))))
+        ((null logs) (stream-fail (sc/status-from-rec (rc/RecInconsistentManifest)) eng ls lmap))
         (t
          (let* ((cur (car logs)) (rest (cdr logs)) (is-last (null rest))
                 (sq (sg/logentry-seq cur)) (salt (sg/logentry-salt cur)) (fl (sg/logentry-first-lsn cur))
@@ -465,7 +497,7 @@
              ((fx= exp-in -3)
               (if (not is-eof) (stream-suspend eng sfrs ls iv0 nil lmap lbytes)
                 (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -9 0 0 nil
-                                  (cons (cons rest (cdr (car ls))) (cons (put (car (cdr ls)) sq tot) (vec sq pl0 cm0 -3 0 0 0)))
+                                  (next-log ls sq (cdr (car ls)) tot pl0 cm0 -3)
                                   pl0 cm0 nil "" 0 t nil lmap lbytes)))
              ((and (fx= exp-in -2)
                    (or (fx<= sq (vec-ref iv0 0)) (fx< fl 1) (fx< re 0)
@@ -473,8 +505,9 @@
                        (not (sg/log-filename-valid-p sq (sg/logentry-name cur)))
                        (if is-last (not (fx= re 0)) (or (fx< req-end (fx- fl 1)) (and (fx> re 0) (not (fx= re req-end)))))
                        (and (fx> (fx- fl 1) cut) (not (fx= (fx- fl 1) pl0)))))
-              (res/Err (sc/status-from-rec (rc/RecInconsistentManifest))))
-             ((and (fx= exp-in -2) (fx> tot (lg/ADML-MAX-LOG-BYTES))) (res/Err (sc/status-from-rec (rc/RecLogCorrupt))))
+              (stream-fail (sc/status-from-rec (rc/RecInconsistentManifest)) eng ls lmap))
+             ((and (fx= exp-in -2) (fx> tot (lg/ADML-MAX-LOG-BYTES)))
+              (stream-fail (sc/status-from-rec (rc/RecLogCorrupt)) eng ls lmap))
              ((fx= exp-in -1)
               (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -1 (fx+ (vec-ref iv0 4) 0) 0 nil ls pl0 cm0 nil "" tot is-eof nil lmap lbytes))
              (t
@@ -486,14 +519,14 @@
                    (if (not is-eof)
                      (stream-suspend eng sfrs ls (vec (vec-ref iv0 0) pl0 cm0 exp0 (fx- rem0 clen) 0 0) nil lmap lbytes)
                      (let ((eff-req (cond ((fx= need-lsn -1) (fx- fl 1)) ((and end-rec (fx>= end-lsn 0)) end-lsn) ((fx> need-lsn cut) need-lsn) (t (fx- fl 1)))))
-                       (if (fx<= exp0 eff-req) (res/Err (sc/status-from-rec (rc/RecLogTruncated)))
+                       (if (fx<= exp0 eff-req) (stream-fail (sc/status-from-rec (rc/RecLogTruncated)) eng ls lmap)
                          (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs nil "" -1 (fx- exp0 1) 0 t ls pl0 cm0 nil "" tot t nil lmap lbytes)))))
                   ((and (not (null cparts)) (not is-eof) (fx< (fx+ have0 clen) need0))
                    (let* ((have (fx+ have0 clen)) (pc1 (fx+ (vec-ref iv0 6) 1))
                           (c0 (cd/add-u60 (ad/heapledger-live-bytes (en/engine-heap-ledger eng)) (if (fx> need0 24) (fx- need0 24) 0)))
                           (c1 (if (fx< c0 0) -1 (cd/add-u60 c0 (fx* pc1 64)))))
                      (if (or (fx< c1 0) (fx> c1 (sg/manifest-heap-budget m0)))
-                       (res/Err (sc/status-from-eng (en/EngAdmitCapacityExceeded)))
+                       (stream-fail (sc/status-from-eng (en/EngAdmitCapacityExceeded)) eng ls lmap)
                        (stream-suspend eng sfrs ls
                                        (vec (vec-ref iv0 0) pl0 cm0 exp0 0 (fxor have (fxshl need0 25)) pc1)
                                        (cons ch cparts) lmap lbytes))))
@@ -506,8 +539,9 @@
                        (match (lg/adml-scan-chunk buf (if skip-done rem0 0) sq salt fl (if skip-done (fx+ exp0 1) exp0)
                                                   cut need-lsn end-lsn end-rec (fxshr cm0 25) is-eof)
                          ((res/Err le)
-                          (res/Err (sc/status-from-rec (match le ((lg/LogTruncated) (rc/RecLogTruncated))
-                                                              ((lg/LogOverBudget) (rc/RecOverBudget)) (_ (rc/RecLogCorrupt))))))
+                          (stream-fail (sc/status-from-rec (match le ((lg/LogTruncated) (rc/RecLogTruncated))
+                                                                     ((lg/LogOverBudget) (rc/RecOverBudget)) (_ (rc/RecLogCorrupt))))
+                                       eng ls lmap))
                          ((res/Ok spr)
                           (let ((sc (car spr)))
                             (stream-and-drain profile m0 eng want-sync allow-cmp rescue sfrs (lg/scan-frames sc) buf (fx+ (cdr spr) 0)
@@ -515,113 +549,106 @@
                                               ls pl0 cm0 nil "" tot is-eof nil lmap lbytes))))))))))))))))
 
   ;; Build the shared reply for a received chunk and its mapping status.
-  (defmacro load-chunk-reply (n mapped)
-    `(pr/MvList (vec (pr/MvInt ,n) (pr/MvBool ,mapped))))
+  (def- load-chunk-reply ((n i64) (mapped bool)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt n) (pr/MvBool mapped))))
 
-  ;; 100% monomorphic streaming log init + feed + drain + optional finalize (0 polymorphic clones, 0 closures!).
+  ;; OP-LOAD reply: last replayed LSN, count of replayed frames, and whether the load is finalized (0 0 nil before that).
+  (def- load-reply ((lsn i64) (n i64) (fin bool)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt lsn) (pr/MvInt n) (pr/MvBool fin))))
+
+  ;; Keep loaded files smap and lmap, charged nb bytes in all, and reply.
+  (def- (keep-loaded r m) ((st (ss/CoreState r m)) (smap (map str ext-bytes)) (lmap (map str str)) (nb i64)
+                           (r2 ss/R2ExtState) (reply pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
+    (ss/core-ok-out (ss/core-state-with-load st (ss/corestate-eng st) smap lmap nb nil (ss/corestate-cut-tbls st) r2) reply))
+
+  ;; Streaming log init + feed + drain + optional finalize. The first call verifies the segments, opens the engine and
+  ;; builds the log cursor that later calls resume.
   ;; mode: 0 = OP-LOAD-CHUNK stream, 1 = OP-LOAD stream (fin=nil), 2 = OP-LOAD stream+finalize, 3 = finalize-only.
-  (def- advance-open-logs-core ((prof i64) (gch i64) (sel-slot i64) (max-ckpt i64) (max-log i64)
-                                (m0 sg/Manifest) (e-cur (? en/Engine)) (smap (map str ext-bytes))
-                                (lmap (map str str)) (lbytes i64) (ct-cur (map i64 en/TableSnap)) (r2 ss/R2ExtState)
-                                (ch str) (tot i64) (eof bool) (next-cn str) (next-cb i64) (mode i64))
-      -> (res/Result (pair (pair en/Engine (map str ext-bytes))
-                           (pair (pair (map str str) i64) (pair (map i64 en/TableSnap) (pair ss/R2ExtState pr/Mv)))) i64)
-    (if (fx< mode -1)
-      (advance-open-logs-core prof gch sel-slot max-ckpt max-log m0 e-cur smap lmap lbytes ct-cur r2 ch tot eof next-cn next-cb mode)
-      (let* ((ls-cur (ss/r2extstate-log-stream r2)) (rescue (fx= (ss/r2extstate-open-verify r2) 3))
-             (init-res
-               (if (and (not (null ls-cur)) (not (null e-cur)))
-                 (res/Ok (cons e-cur (cons ls-cur (cons smap ct-cur))))
-                 (let ((ov (ss/r2extstate-open-verify r2)) (logs (sg/manifest-logs m0))
-                       (cut (sg/manifest-cut-lsn m0)) (fr (sg/manifest-durable-frontier m0)))
-                   (match (rc/verify-segments-ext-v2-views-vc m0 smap ov (ss/r2extstate-verified-blocks r2))
-                     ((res/Err re) (res/Err (sc/status-from-rec re)))
-                     ((res/Ok vpr)
-                      (cond
-                        ((null logs) (res/Err (sc/status-from-rec (rc/RecBadArg))))
-                        ((or (fx< fr cut) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) cut)
-                             (null (rc/active-log logs (sg/manifest-active-log-seq m0))))
-                         (res/Err (sc/status-from-rec (rc/RecInconsistentManifest))))
-                        (t
-                         (let* ((vviews (car (cdr vpr))) (vc0 (cdr (cdr vpr)))
-                                (gen-eb (get smap "genesis.adms")))
-                           (match (en/eng-open-for-recovery-v2 m0 (ext-bytes-to-str gen-eb 0 (ext-bytes-len gen-eb)) gch
-                                                               sel-slot max-ckpt max-log (ss/r2extstate-seg-format r2) vc0)
-                             ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-                             ((res/Ok er)
-                              (let* ((e0 (en/eng-owning-state er)) (mts0 (en/dbsnap-mobile-tables (en/engine-pub-snap e0))))
-                                (if (not (tables-supported-for-profile-p prof mts0))
-                                  (res/Err (sc/STATUS-UNSUPPORTED-PROFILE))
-                                  (match (load-row-segs-loop e0 (sg/manifest-segs m0) smap (ss/r2extstate-loaded-mapped r2) ov vviews)
-                                    ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-                                    ((res/Ok lpr)
-                                     (let* ((e1 (car lpr)) (ct (en/dbsnap-tables (en/engine-pub-snap e1)))
-                                            (has-sy (and (fx>= prof (sc/PROFILE-CORE))
-                                                         (not (tables-supported-for-profile-p
-                                                                (sc/PROFILE-LOCAL) mts0))))
-                                            (ct-keep (cond
-                                                       ((and has-sy (null (rc/find-seg-by-kind (sg/manifest-segs m0) (sg/SEG-KIND-REGISTERS)))) ct)
-                                                       ((or has-sy (not (null (sg/manifest-structs m0)))) (en/eng-strip-table-views ct))
-                                                       (t (map))))
-                                            (cm0 (fxor (if has-sy 2 0) (fxshl (replay-frame-budget m0 0) 25)))
-                                            (ls1 (cons (cons logs nil) (cons (map) (vec 0 cut cm0 -2 0 0 0)))))
-                                       (res/Ok (cons e1 (cons ls1 (cons (cdr lpr) ct-keep))))))))))))))))))))
-        (match init-res
-          ((res/Err ec) (res/Err ec))
-          ((res/Ok ir)
-           (let* ((e0 (car ir)) (ls0 (car (cdr ir))) (smap1 (car (cdr (cdr ir))))
-                  (ct1 (cdr (cdr (cdr ir))))
-                  (iv0 (cdr (cdr ls0))) (cm0 (vec-ref iv0 2)) (ws (fx= (fxand cm0 2) 2))
-                  (allow-cmp (not (tbls-has-rsv-p (map-keys ct1) ct1))))
-             (match (stream-and-drain prof m0 e0 ws allow-cmp rescue nil nil "" -9 0 0 nil ls0 (vec-ref iv0 1) cm0 (ss/r2extstate-chunk-parts r2) ch tot eof
-                                      (not (fx= mode 3)) lmap lbytes)
-               ((res/Err ec) (res/Err ec))
-               ((res/Ok dr)
-                (let* ((e1 (car (car dr))) (sfrs1 (cdr (car dr))) (ls1 (car (cdr dr)))
-                       (cp1 (car (cdr (cdr dr)))) (lmap1 (car (cdr (cdr (cdr dr)))))
-                       (lb1 (cdr (cdr (cdr (cdr dr))))) (iv1 (cdr (cdr ls1))) (fin? (fx>= mode 2)))
-                  (cond
-                    ((and fin? (or (not (null (car (car ls1)))) (fx> (vec-ref iv1 3) -2)))
-                     (res/Err (sc/status-from-rec (rc/RecMissingFile))))
-                    ((and fin? (not rescue) (fx< (vec-ref iv1 1) (sg/manifest-durable-frontier m0)))
-                     (res/Err (sc/status-from-rec (rc/RecLogTruncated))))
-                    ((and fin? (fx< prof (sc/PROFILE-CORE))
-                          (not (tables-supported-for-profile-p
-                                 prof (en/dbsnap-mobile-tables (en/engine-pub-snap e1)))))
-                     (res/Err (sc/STATUS-UNSUPPORTED-PROFILE)))
-                    (t
-                     (let* ((r2n (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) (if (or eof fin?) "" next-cn)
-                                                 (if (or eof fin?) nil cp1) (if (or eof fin?) 0 next-cb)
-                                                 (ss/r2extstate-open-search-defs r2) (ss/r2extstate-seg-format r2)
-                                                 (en/engine-vcache e1) (ss/r2extstate-corrupt-segs r2) ls1 sfrs1))
-                            (resp (cond
-                                    (fin? (pr/MvList (vec (pr/MvInt (vec-ref iv1 1))
-                                                          (pr/MvInt (fxand (fxshr (vec-ref iv1 2) 2) 8388607))
-                                                          (pr/MvBool t))))
-                                    ((fx= mode 0) (load-chunk-reply (fxand next-cb 4294967295) nil))
-                                    (t (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil)))))))
-                       (res/Ok (cons (cons e1 smap1) (cons (cons lmap1 lb1) (cons ct1 (cons r2n resp)))))))))))))))))
-
-  ;; Thin polymorphic wrapper calling monomorphic advance-open-logs-core (ZERO polymorphic clones!).
   (def- (advance-open-logs r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (smap (map str ext-bytes))
                                  (lmap (map str str)) (lbytes i64) (ch str) (tot i64) (eof bool)
                                  (next-cn str) (next-cb i64) (mode i64)) -> (ss/StepOut (ss/CoreState r m))
-    (match (advance-open-logs-core (ss/corestate-profile st) (ss/corestate-gc-headroom st)
-                                   (ss/corestate-sel-slot st) (ss/corestate-max-seen-ckpt-id st)
-                                   (ss/corestate-max-seen-log-seq st) m0 (ss/corestate-eng st) smap lmap lbytes
-                                   (ss/corestate-cut-tbls st) (ss/corestate-r2 st) ch tot eof next-cn next-cb mode)
-      ((res/Err ec) (ss/core-fail-code st ec))
-      ((res/Ok okp)
-       (let* ((es (car okp)) (lm (car (cdr okp))) (rest (cdr (cdr okp))) (ct (car rest)) (rr (cdr rest)))
-         (ss/core-ok-out (ss/core-state-with-load st (car es) (cdr es) (car lm) (cdr lm) (fx>= mode 2) ct (car rr))
-                         (cdr rr))))))
+    (let* ((r2 (ss/corestate-r2 st)) (ls-cur (ss/r2extstate-log-stream r2)) (e-cur (ss/corestate-eng st)))
+      (if (and (not (null ls-cur)) (not (null e-cur)))
+        (drain-open-logs st m0 e-cur ls-cur smap (ss/corestate-cut-tbls st) lmap lbytes ch tot eof next-cn next-cb mode)
+        (with-ok vpr fail-rec st
+            (rc/verify-segments-ext-v2-views-vc m0 smap (ss/r2extstate-open-verify r2) (ss/r2extstate-verified-blocks r2))
+          (let ((logs (sg/manifest-logs m0)) (cut (sg/manifest-cut-lsn m0)) (prof (ss/corestate-profile st)))
+            (cond
+              ((null logs) (ss/core-fail-code st (sc/status-from-rec (rc/RecBadArg))))
+              ((or (fx< (sg/manifest-durable-frontier m0) cut) (fx> (fx- (sg/logentry-first-lsn (car logs)) 1) cut)
+                   (null (rc/active-log logs (sg/manifest-active-log-seq m0))))
+               (ss/core-fail-code st (sc/status-from-rec (rc/RecInconsistentManifest))))
+              (t
+               (let ((gen-eb (get smap "genesis.adms")))
+                 (with-ok er fail-eng st
+                     (en/eng-open-for-recovery-v2 m0 (ext-bytes-to-str gen-eb 0 (ext-bytes-len gen-eb))
+                                                  (ss/corestate-gc-headroom st) (ss/corestate-sel-slot st)
+                                                  (ss/corestate-max-seen-ckpt-id st) (ss/corestate-max-seen-log-seq st)
+                                                  (ss/r2extstate-seg-format r2) (cdr (cdr vpr)))
+                   (let* ((e0 (en/eng-owning-state er)) (mts0 (en/dbsnap-mobile-tables (en/engine-pub-snap e0))))
+                     (if (not (tables-supported-for-profile-p prof mts0))
+                       (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE))
+                       (with-ok lpr fail-eng st
+                           (load-row-segs-loop e0 (sg/manifest-segs m0) smap (ss/r2extstate-loaded-mapped r2)
+                                               (ss/r2extstate-open-verify r2) (car (cdr vpr)))
+                         (let* ((e1 (car lpr)) (ct (en/dbsnap-tables (en/engine-pub-snap e1)))
+                                (has-sy (and (fx>= prof (sc/PROFILE-CORE))
+                                             (not (tables-supported-for-profile-p (sc/PROFILE-LOCAL) mts0))))
+                                (ct-keep (cond
+                                           ((and has-sy (null (rc/find-seg-by-kind (sg/manifest-segs m0) (sg/SEG-KIND-REGISTERS)))) ct)
+                                           ((or has-sy (not (null (sg/manifest-structs m0)))) (en/eng-strip-table-views ct))
+                                           (t (map))))
+                                (cm0 (fxor (if has-sy 2 0) (fxshl (replay-frame-budget m0) 25))))
+                           (drain-open-logs st m0 e1 (cons (cons logs nil) (cons (map) (vec 0 cut cm0 -2 0 0 0))) (cdr lpr)
+                                            ct-keep lmap lbytes ch tot eof next-cn next-cb mode))))))))))))))
+
+  ;; Feed one chunk to the log cursor ls0 of engine e0, then keep the advanced cursor or, in modes 2 and 3, finalize.
+  (def- (drain-open-logs r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (e0 en/Engine)
+                               (ls0 (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64))))
+                               (smap (map str ext-bytes)) (ct (map i64 en/TableSnap)) (lmap (map str str)) (lbytes i64)
+                               (ch str) (tot i64) (eof bool) (next-cn str) (next-cb i64) (mode i64))
+      -> (ss/StepOut (ss/CoreState r m))
+    (let* ((r2 (ss/corestate-r2 st))
+           (prof (ss/corestate-profile st))
+           (rescue (fx= (ss/r2extstate-open-verify r2) 3))
+           (iv0 (cdr (cdr ls0)))
+           (cm0 (vec-ref iv0 2))
+           (dr (stream-and-drain prof m0 e0 (fx= (fxand cm0 2) 2) (not (tbls-has-rsv-p (map-keys ct) ct)) rescue nil nil ""
+                          -9 0 0 nil ls0 (vec-ref iv0 1) cm0 (ss/r2extstate-chunk-parts r2) ch tot eof
+                          (not (fx= mode 3)) lmap lbytes))
+           (code (drained-code dr))
+           (e1 (drained-eng dr))
+           (ls1 (drained-ls dr))
+           (iv1 (cdr (cdr ls1)))
+           (lsn (vec-ref iv1 1))
+           (fin? (fx>= mode 2))
+           (idle? (or eof fin?)))
+      (cond
+        ((not (fx= code 0)) (ss/core-fail-code st code))
+        ((and fin? (or (not (null (car (car ls1)))) (fx> (vec-ref iv1 3) -2)))
+         (ss/core-fail-code st (sc/status-from-rec (rc/RecMissingFile))))
+        ((and fin? (not rescue) (fx< lsn (sg/manifest-durable-frontier m0)))
+         (ss/core-fail-code st (sc/status-from-rec (rc/RecLogTruncated))))
+        ((and fin? (fx< prof (sc/PROFILE-CORE))
+              (not (tables-supported-for-profile-p prof (en/dbsnap-mobile-tables (en/engine-pub-snap e1)))))
+         (ss/core-fail-code st (sc/STATUS-UNSUPPORTED-PROFILE)))
+        (t
+         (ss/core-ok-out
+           (ss/core-state-with-load st e1 smap (drained-lmap dr) (drained-lbytes dr) fin? ct
+             (ss/r2-upd-meta r2 (ss/r2extstate-loaded-mapped r2) (if idle? "" next-cn) (if idle? nil (drained-parts dr))
+                             (if idle? 0 next-cb) (ss/r2extstate-open-search-defs r2) (ss/r2extstate-seg-format r2)
+                             (en/engine-vcache e1) (ss/r2extstate-corrupt-segs r2) ls1 (drained-frs dr)))
+           (cond
+             (fin? (load-reply lsn (fxand (fxshr (vec-ref iv1 2) 2) 8388607) t))
+             ((fx= mode 0) (load-chunk-reply (fxand next-cb 4294967295) nil))
+             (t (load-reply 0 0 nil))))))))
 
   ;; Check incoming segment header kind against profile before accepting into load map (ext-bytes version).
   (def- check-load-seg-profile-ext ((profile i64) (eb ext-bytes)) -> i64
     (match (sg/adms-header-decode-ext eb)
-      ((res/Err _) 0)
       ((res/Ok sh)
-       (if (ss/core-profile-allows-seg-p profile (sg/segheader-kind sh)) 0 (sc/STATUS-UNSUPPORTED-PROFILE)))))
+       (if (ss/core-profile-allows-seg-p profile (sg/segheader-kind sh)) 0 (sc/STATUS-UNSUPPORTED-PROFILE)))
+      (_ 0)))
 
   ;; Join retained chunks in arrival order, then append the final chunk without a list node.
   (def- push-chunks! ((xs (list str)) (last str) (sb !strbuf)) -> str
@@ -638,6 +665,19 @@
              (bm (if (fx< bm0 1) 1 bm0)))
         (fx+ 128 (fx+ (fx* nb 4) bm)))
       0))
+
+  ;; Total loaded bytes once st also keeps base bytes for a file of sz bytes, plus the lazy v2 metadata of its segment se.
+  ;; Returns -1 when the total is past the heap budget of m0.
+  (def- (charge-file r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (se (? sg/SegEntry)) (base i64) (sz i64)) -> i64
+    (let* ((add (cd/add-u60 base (lazy-v2-meta-charge se m0 (ss/r2extstate-open-verify (ss/corestate-r2 st)) sz)))
+           (all (if (fx< add 0) -1 (cd/add-u60 (ss/corestate-loaded-bytes st) add))))
+      (if (fx> all (sg/manifest-heap-budget m0)) -1 all)))
+
+  ;; True iff log nm was loaded before: st still keeps it, or the cursor ls has read it.
+  (def- (log-loaded-p r m) ((st (ss/CoreState r m))
+                            (ls (? (pair (pair (list sg/LogEntry) (list rc/ClosedLog)) (pair (map i64 i64) (vec i64)))))
+                            (nm str)) -> bool
+    (or (has (ss/corestate-loaded-logs st) nm) (and (not (null ls)) (has (car (cdr ls)) (rc/parse-log-seq nm)))))
 
   ;; True iff nm is the next manifest log eligible for immediate zero-retention streaming replay.
   (def- next-stream-log-p ((m0 sg/Manifest) (smap (map str ext-bytes))
@@ -661,18 +701,15 @@
          (let ((se (rc/find-seg-by-name (sg/manifest-segs m0) nm)))
            (if (null se) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
              (let* ((pchk (check-load-seg-profile-ext (ss/corestate-profile st) eb))
-                    (v2-ov (lazy-v2-meta-charge se m0 (ss/r2extstate-open-verify r2) (ext-bytes-len eb)))
-                    (charge (cd/add-u60 (if host-mapped 64 (ext-bytes-len eb)) v2-ov))
-                    (nb (if (fx< charge 0) -1 (cd/add-u60 (ss/corestate-loaded-bytes st) charge))))
+                    (sz (ext-bytes-len eb)) (nb (charge-file st m0 se (if host-mapped 64 sz) sz)))
                (cond
                  ((not (fx= pchk 0)) (ss/core-fail-code st pchk))
-                 ((or (fx< nb 0) (fx> nb (sg/manifest-heap-budget m0)))
+                 ((fx< nb 0)
                   (ss/core-eng-fail st (en/EngAdmitCapacityExceeded)))
                  (t
-                  (let ((st1 (ss/core-state-with-load st (ss/corestate-eng st) (put (ss/corestate-loaded-segs st) nm eb)
-                                                      (ss/corestate-loaded-logs st) nb nil (ss/corestate-cut-tbls st)
-                                                      (ss/r2-with-loaded-mapped r2 nm host-mapped))))
-                    (ss/core-ok-out st1 (load-chunk-reply (ext-bytes-len eb) host-mapped))))))))))))
+                  (keep-loaded st (put (ss/corestate-loaded-segs st) nm eb) (ss/corestate-loaded-logs st) nb
+                               (ss/r2-with-loaded-mapped r2 nm host-mapped)
+                               (load-chunk-reply sz host-mapped)))))))))))
 
   ;; Compare a positive length to the key's canonical decimal suffix without building a temporary string.
   (def- chunk-length-matches-p ((key str) (start i64) (i i64) (length i64)) -> bool
@@ -689,66 +726,59 @@
     (let ((m0 (ss/corestate-sel-manifest st)))
       (if (or (not (fx= (ss/corestate-phase st) (ss/PHASE-OPEN-LOADING))) (null m0))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (not (fx= (vec-len xs) 5))) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-            (let ((nm (sc/mv-as-str (vec-ref xs 0))) (off (sc/mv-as-int (vec-ref xs 1)))
-                  (tot (sc/mv-as-int (vec-ref xs 2))) (ch (sc/mv-as-bytes (vec-ref xs 3)))
-                  (sealed (sc/mv-as-bool-tag (vec-ref xs 4))))
-              (if (or (null nm) (null off) (null tot) (null ch) (fx< sealed 0) (equal nm "")
+        (let ((xs (args-of body 5 5)))
+          (if (null xs) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
+            (let ((nm (sc/mv-as-str (vec-ref xs 0))) (off (nat-at xs 1)) (tot (nat-at xs 2))
+                  (ch (sc/mv-as-bytes (vec-ref xs 3))) (sealed (sc/mv-as-bool-tag (vec-ref xs 4))))
+              (if (or (null nm) (null ch) (fx< sealed 0) (equal nm "")
                       (fx< off 0) (fx< tot 1) (fx= (len ch) 0) (fx> (len ch) 1048576))
                 (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
                 (let* ((se (rc/find-seg-by-name (sg/manifest-segs m0) nm))
                        (is-log (and (null se) (fx= sealed 0) (listed-log-p (sg/manifest-logs m0) nm)))
-                       (v2-rows (and (not (null se)) (not (fx= (fxand (sg/manifest-feat-flags m0) (sg/ADMN-FEAT-ADMS-V2)) 0))
-                                     (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS))))
-                       (max-sz (cond (is-log 16777216) ((fx= sealed 1) 67371192) (v2-rows (sg/ADMS-V2-MAX-FILE-BYTES)) (t (sg/ADMS-MAX-FILE-BYTES))))
-                       (r2 (ss/corestate-r2 st)) (clen (len ch)) (cname (ss/r2extstate-chunk-name r2))
+                       (r2 (ss/corestate-r2 st)) (ls0 (ss/r2extstate-log-stream r2)) (smap (ss/corestate-loaded-segs st))
+                       (clen (len ch)) (cname (ss/r2extstate-chunk-name r2))
                        (name-len (len nm)) (active? (not (equal cname "")))
                        (same? (and active? (string-eq-at cname 0 nm) (string-eq-at cname name-len ":")
                                    (chunk-length-matches-p cname (fx+ name-len 1) (fx- (len cname) 1) tot)))
-                       (ckey (if (or active? (fx>= clen tot)) cname (sl/dbm-cat3 nm ":" (cd/u60-to-dec tot))))
-                       (cparts (if same? (ss/r2extstate-chunk-parts r2) nil))
                        (cb-raw (if same? (ss/r2extstate-chunk-bytes r2) 0))
-                       (cbytes (fxand cb-raw 4294967295)) (ccnt (fxshr cb-raw 32))
-                       (ls0 (ss/r2extstate-log-stream r2))
-                       (stream-log (and is-log (next-stream-log-p m0 (ss/corestate-loaded-segs st) ls0 nm)))
-                       (v2-ov (lazy-v2-meta-charge se m0 (ss/r2extstate-open-verify r2) tot))
-                       (nbytes (fx+ cbytes clen))
-                       (peak0 (cd/add-u60 (ss/corestate-loaded-bytes st) tot))
-                       (peak1 (if (fx< peak0 0) -1 (cd/add-u60 peak0 v2-ov)))
-                       (peak (if (fx< peak1 0) -1 (cd/add-u60 peak1 (fx* (fx+ ccnt 1) 64)))))
+                       (cbytes (fxand cb-raw 4294967295)) (cnt (fx+ (fxshr cb-raw 32) 1)) (nbytes (fx+ cbytes clen)))
                   (cond
-                    ((or (and (not is-log) (or (null se) (not (null ls0)) (has (ss/corestate-loaded-segs st) nm)))
-                         (and is-log (or (has (ss/corestate-loaded-logs st) nm)
-                                         (and (not (null ls0)) (has (car (cdr ls0)) (rc/parse-log-seq nm)))))
-                         (and active? (not same?))
-                         (and (not is-log) (fx> tot max-sz)) (not (fx= off cbytes)) (fx> (fx+ off clen) tot))
+                    ((or (if is-log (log-loaded-p st ls0 nm) (or (null se) (not (null ls0)) (has smap nm)))
+                         (and active? (not same?)) (not (fx= off cbytes)) (fx> nbytes tot)
+                         ;; The largest segment file: sealed, v2 rows or v1.
+                         (and (not is-log)
+                              (fx> tot (cond ((fx= sealed 1) 67371192)
+                                             ((and (not (null se)) (fx= (sg/segentry-kind se) (sg/SEG-KIND-ROWS))
+                                                   (not (fx= (fxand (sg/manifest-feat-flags m0) (sg/ADMN-FEAT-ADMS-V2)) 0)))
+                                              (sg/ADMS-V2-MAX-FILE-BYTES))
+                                             (t (sg/ADMS-MAX-FILE-BYTES))))))
                      (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
                     ;; The host passes the size of the file.
-                    ((if (null se) (fx> tot max-sz) (not (fx= tot (sg/segentry-length se))))
+                    ((if (null se) (fx> tot 16777216) (not (fx= tot (sg/segentry-length se))))
                      (ss/core-fail-code st (sc/STATUS-CORRUPT)))
-                    (stream-log
-                     (advance-open-logs st m0 (ss/corestate-loaded-segs st) (ss/corestate-loaded-logs st)
-                                        (ss/corestate-loaded-bytes st) ch (fx+ tot 0) (fx= nbytes tot) ckey
-                                        (fxor nbytes (fxshl (fx+ ccnt 1) 32)) 0))
-                    ((or (fx< peak 0) (fx> peak (sg/manifest-heap-budget m0)))
-                     (ss/core-eng-fail st (en/EngAdmitCapacityExceeded)))
-                    ((fx= nbytes tot)
-                     (let* ((buf1 (if (null cparts) ch (push-chunks! (reverse cparts) ch (strbuf-new tot))))
-                            (r2b (ss/r2-with-chunk r2 "" nil 0)))
-                       (if is-log
-                         (let ((st1 (ss/core-state-with-load st (ss/corestate-eng st) (ss/corestate-loaded-segs st)
-                                                             (put (ss/corestate-loaded-logs st) nm buf1)
-                                                             peak0 nil (ss/corestate-cut-tbls st) r2b)))
-                           (ss/core-ok-out st1 (load-chunk-reply nbytes nil)))
-                         (let ((st0 (ss/core-state-with-r2 st r2b)) (eb (ext-bytes-from-str buf1)))
-                           (if (and (fx= sealed 1) (not (null se))
-                                    (res/err-p (rc/verify-sealed-outer-ext eb (sg/segentry-length se) (sg/segentry-crc32c se))))
-                             (ss/core-fail-code st0 (sc/status-from-rec (rc/RecSegmentCorrupt)))
-                             (step-load-ext st0 nm eb nil))))))
                     (t
-                     (let ((st1 (ss/core-state-with-r2 st (ss/r2-with-chunk r2 ckey (cons ch cparts) (fxor nbytes (fxshl (fx+ ccnt 1) 32))))))
-                       (ss/core-ok-out st1 (load-chunk-reply nbytes nil)))))))))))))
+                     (let ((ckey (if (or active? (fx>= clen tot)) cname (sl/dbm-cat3 nm ":" (cd/u60-to-dec tot))))
+                           (cb1 (fxor nbytes (fxshl cnt 32))) (cparts (if same? (ss/r2extstate-chunk-parts r2) nil)))
+                       (cond
+                         ((and is-log (next-stream-log-p m0 smap ls0 nm))
+                          (advance-open-logs st m0 smap (ss/corestate-loaded-logs st) (ss/corestate-loaded-bytes st)
+                                             ch tot (fx= nbytes tot) ckey cb1 0))
+                         ((fx< (charge-file st m0 se (fx+ tot (fx* cnt 64)) tot) 0)
+                          (ss/core-eng-fail st (en/EngAdmitCapacityExceeded)))
+                         ((fx< nbytes tot)
+                          (ss/core-ok-out (ss/core-state-with-r2 st (ss/r2-with-chunk r2 ckey (cons ch cparts) cb1))
+                                          (load-chunk-reply nbytes nil)))
+                         (t
+                          (let ((buf (if (null cparts) ch (push-chunks! (reverse cparts) ch (strbuf-new tot))))
+                                (r2b (ss/r2-with-chunk r2 "" nil 0)))
+                            (if is-log
+                              (keep-loaded st smap (put (ss/corestate-loaded-logs st) nm buf)
+                                           (fx+ (ss/corestate-loaded-bytes st) tot) r2b (load-chunk-reply tot nil))
+                              (let ((st0 (ss/core-state-with-r2 st r2b)) (eb (ext-bytes-from-str buf)))
+                                (if (and (fx= sealed 1) (not (null se))
+                                         (res/err-p (rc/verify-sealed-outer-ext eb (sg/segentry-length se) (sg/segentry-crc32c se))))
+                                  (ss/core-fail-code st0 (sc/status-from-rec (rc/RecSegmentCorrupt)))
+                                  (step-load-ext st0 nm eb nil))))))))))))))))))
 
   ;; OP-OPEN-DEFS body: [search-def-mv-list] delivered between OP-OPEN-BEGIN and OP-OPEN-END before replay.
   (def (handle-open-defs r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
@@ -784,36 +814,31 @@
         ((not (equal (ss/r2extstate-chunk-name (ss/corestate-r2 st)) ""))
          (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
         (t
-         (let ((xs (sc/mv-as-list body)))
-           (if (or (null xs) (not (fx= (vec-len xs) 4)))
+         (let ((xs (args-of body 4 4)))
+           (if (null xs)
              (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
-             (let* ((fk (sc/mv-as-int (vec-ref xs 0))) (nm0 (sc/mv-as-str (vec-ref xs 1)))
+             (let* ((fk (nat-at xs 0)) (nm0 (sc/mv-as-str (vec-ref xs 1)))
                     (nm (if (null nm0) "" nm0))
                     (bs (sc/mv-as-bytes (vec-ref xs 2))) (fin (sc/mv-as-bool-tag (vec-ref xs 3)))
                     (named (not (equal nm "")))
-                    (seg? (and named (not (null fk)) (fx= fk 0)))
-                    (log? (and named (not (null fk)) (fx= fk 1)))
+                    (seg? (and named (fx= fk 0))) (log? (and named (fx= fk 1)))
                     (r2 (ss/corestate-r2 st)) (ls (ss/r2extstate-log-stream r2))
                     (se (if seg? (rc/find-seg-by-name (sg/manifest-segs m0) nm) nil)))
                (cond
-                 ((or (null fk) (null nm0) (null bs) (fx< fin 0) (and (not (fx= fk 0)) (not (fx= fk 1)))
+                 ((or (null nm0) (null bs) (fx< fin 0) (fx< fk 0) (fx> fk 1)
                       (and (not named) (not (fx= fin 1)))
                       (and seg? (or (null se) (not (null ls)) (has (ss/corestate-loaded-segs st) nm)))
-                      (and log? (or (not (listed-log-p (sg/manifest-logs m0) nm)) (has (ss/corestate-loaded-logs st) nm)
-                                    (and (not (null ls)) (has (car (cdr ls)) (rc/parse-log-seq nm))))))
+                      (and log? (or (not (listed-log-p (sg/manifest-logs m0) nm)) (log-loaded-p st ls nm))))
                   (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
                  ((and log? (next-stream-log-p m0 (ss/corestate-loaded-segs st) ls nm))
                   (advance-open-logs st m0 (ss/corestate-loaded-segs st) (ss/corestate-loaded-logs st)
                                      (ss/corestate-loaded-bytes st) bs (len bs) t "" 0 (if (fx= fin 1) 2 1)))
                  (t
-                  (let* ((eb (if seg? (ext-bytes-from-str bs) nil))
-                         (v2-ov (lazy-v2-meta-charge se m0 (ss/r2extstate-open-verify r2) (len bs)))
-                         (ch0 (cd/add-u60 (len bs) v2-ov))
-                         (nb (if (fx< ch0 0) -1 (cd/add-u60 (ss/corestate-loaded-bytes st) ch0)))
+                  (let* ((eb (if seg? (ext-bytes-from-str bs) nil)) (nb (charge-file st m0 se (len bs) (len bs)))
                          (pchk (if (null eb) 0 (check-load-seg-profile-ext (ss/corestate-profile st) eb))))
                     (cond
                       ((not (fx= pchk 0)) (ss/core-fail-code st pchk))
-                      ((or (fx< nb 0) (fx> nb (sg/manifest-heap-budget m0)))
+                      ((fx< nb 0)
                        (ss/core-eng-fail st (en/EngAdmitCapacityExceeded)))
                       (t
                        (let* ((smap (if (null eb) (ss/corestate-loaded-segs st) (put (ss/corestate-loaded-segs st) nm eb)))
@@ -821,40 +846,26 @@
                                       (put (ss/corestate-loaded-logs st) nm bs) (ss/corestate-loaded-logs st))))
                          (if (fx= fin 1)
                            (advance-open-logs st m0 smap lmap nb "" 0 t "" 0 3)
-                           (let ((st1 (ss/core-state-with-load st (ss/corestate-eng st) smap lmap nb nil
-                                                               (ss/corestate-cut-tbls st) (ss/corestate-r2 st))))
-                             (ss/core-ok-out st1 (pr/MvList (vec (pr/MvInt 0) (pr/MvInt 0) (pr/MvBool nil)))))))))))))))))))
+                           (keep-loaded st smap lmap nb r2 (load-reply 0 0 nil))))))))))))))))
 
-  ;; OP-OPEN-END reply [writable, degraded, no slot, empty manifest, log name and header, no files, no fence].
-  (def- open-end-no-files-mv ((writable bool) (degraded bool)) -> pr/Mv
-    (pr/MvList (vec (pr/MvBool writable) (pr/MvBool degraded) (pr/MvInt -1) (pr/MvBytes "") (pr/MvStr "")
-                    (pr/MvBytes "") (sc/mv-list-0) (pr/MvBool nil))))
+  ;; OP-OPEN-END reply [writable, degraded, slot, manifest, log name, log header, newly obsolete files, fence].
+  (def- open-end-mv ((writable bool) (degraded bool) (slot i64) (manifest str) (log str) (header str) (obs (list str))
+                     (fence bool)) -> pr/Mv
+    (pr/MvList (vec (pr/MvBool writable) (pr/MvBool degraded) (pr/MvInt slot) (pr/MvBytes manifest) (pr/MvStr log)
+                    (pr/MvBytes header) (sc/str-list-to-mv obs) (pr/MvBool fence))))
 
   ;; Build read-only finished CoreState + non-mutating ADMR response (non-acyclic: keeps 1 copy at -O2).
   (def- (finish-ro-open r m) ((st (ss/CoreState r m)) (m0 sg/Manifest) (eng en/Engine) (degraded bool))
       -> (ss/StepOut (ss/CoreState r m))
     (if (fx< (len (sg/manifest-schema-fp m0)) 0)
       (finish-ro-open st m0 eng degraded)
-      (match (en/eng-finish-open-phase eng)
-        ((res/Err ee) (ss/core-eng-fail st ee))
-        ((res/Ok eng1)
-         (let* ((srep (ss/corestate-staged-sync-rep st))
-                (st1 (ss/cs-finish-open st (ss/PHASE-READY) eng1 srep (fx+ (ss/corestate-sel-slot st) 0) m0
-                                        (ss/corestate-require-writable st) t degraded
-                                        (fx+ (ss/corestate-max-seen-log-seq st) 0) nil
-                                        (ss/corestate-obsolete-files st) 0 (map))))
-           (ss/core-ok-out st1 (open-end-no-files-mv nil degraded)))))))
-
-  ;; Promote already-opened Engine from finalize-load directly to writable open-end Engine (ZERO vv-open-lazy
-  ;; reminting, ZERO duplicate gen-tags, preserving all verified-blocks bits and RowSegViews across OPEN-END).
-  (def- (build-writable-open-engine r m) ((st (ss/CoreState r m)) (eng en/Engine) (plan rc/OpenEndPlan)
-                                          (lsz0 (map i64 i64)) (nseq i64)) -> (res/Result en/Engine i64)
-    (let* ((nm-m (rc/openendplan-manifest plan))
-           (lsz1 (put lsz0 nseq (len (rc/openendplan-new-log-header plan)))))
-      (match (en/eng-promote-writable-open eng nm-m lsz1 (rc/openendplan-target-slot plan)
-                                           (ss/corestate-max-seen-ckpt-id st) (rc/openendplan-fence-required plan))
-        ((res/Err ee) (res/Err (sc/status-from-eng ee)))
-        ((res/Ok e1) (res/Ok e1)))))
+      (with-ok eng1 fail-eng st (en/eng-finish-open-phase eng)
+        (let* ((srep (ss/corestate-staged-sync-rep st))
+               (st1 (ss/cs-finish-open st (ss/PHASE-READY) eng1 srep (fx+ (ss/corestate-sel-slot st) 0) m0
+                                       (ss/corestate-require-writable st) t degraded
+                                       (fx+ (ss/corestate-max-seen-log-seq st) 0) nil
+                                       (ss/corestate-obsolete-files st) 0 (map))))
+          (ss/core-ok-out st1 (open-end-mv nil degraded -1 "" "" "" nil nil))))))
 
   ;; True iff status code is an explicit capacity/storage/durability admission refusal eligible for RO fallback.
   (def- open-ro-fallback-allowed-p ((code i64)) -> bool
@@ -872,13 +883,13 @@
       (if (or (fx< free-b 0) (fx< mand-w 0))
         (sc/status-from-eng (en/EngAdmitStorageFull))
         (match (ad/admit-open-mandatory-peak sl free-b mand-w post-ckpt)
-          ((res/Err _) (sc/status-from-eng (en/EngAdmitStorageFull)))
           ((res/Ok _)
            (if (not need-fence)
              0
              (match (en/eng-ckpt-start eng-w (fx+ (en/engine-last-ckpt-id eng-w) 1) free-b)
                ((res/Ok _) 0)
-               ((res/Err ee) (sc/status-from-eng ee)))))))))
+               ((res/Err ee) (sc/status-from-eng ee)))))
+          (_ (sc/status-from-eng (en/EngAdmitStorageFull)))))))
 
   ;; OP-OPEN-END body: [new-log-seq, new-log-salt, defer-bool-or-free-bytes?].
   ;; In PHASE-OPEN-LOADING, 3rd arg is optional defer-bool (enters PHASE-READY-DEFERRED when eligible, else fails closed).
@@ -891,17 +902,17 @@
       (if (or (and (not (fx= ph (ss/PHASE-OPEN-LOADING))) (not (fx= ph (ss/PHASE-READY-DEFERRED))))
               (null eng0) (null m0) (not (ss/corestate-load-verified st)) (null ls))
         (ss/core-fail-code st (sc/STATUS-NOT-OPEN))
-        (let ((xs (sc/mv-as-list body)))
-          (if (or (null xs) (and (not (fx= (vec-len xs) 2)) (not (fx= (vec-len xs) 3))))
+        (let ((xs (args-of body 2 3)))
+          (if (null xs)
             (ss/core-fail-code st (sc/STATUS-BAD-REQUEST))
             (let* ((eng (en/eng-with-vcache eng0 (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
-                   (nseq (sc/mv-as-int (vec-ref xs 0))) (nsalt (sc/mv-as-bytes (vec-ref xs 1)))
+                   (nseq (sc/mv-int-at xs 0)) (nsalt (sc/mv-as-bytes (vec-ref xs 1)))
                    (is-def (fx= ph (ss/PHASE-READY-DEFERRED)))
                    (has3 (fx= (vec-len xs) 3))
                    (def-tag (if (and has3 (not is-def)) (sc/mv-as-bool-tag (vec-ref xs 2)) 0))
-                   (fresh-fb (if (and has3 is-def) (sc/mv-as-int (vec-ref xs 2)) (ss/corestate-open-free-bytes st))))
+                   (fresh-fb (if (and has3 is-def) (nat-at xs 2) (ss/corestate-open-free-bytes st))))
               (cond
-                ((or (null nseq) (null nsalt) (fx< def-tag 0) (null fresh-fb) (fx< fresh-fb 0))
+                ((or (null nseq) (null nsalt) (fx< def-tag 0) (fx< fresh-fb 0))
                  (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
                 ((and is-def (ss/core-state-quarantined-p st))
                  (ss/core-fail-code st (sc/STATUS-CORRUPT)))
@@ -931,39 +942,37 @@
                                                 (ss/corestate-has-more-obsolete st) (ss/corestate-obsolete-files st)
                                                 nil (map) (map) 0 t (map) 0
                                                 (ss/corestate-active-structs st) (map) (ss/corestate-r2 st))))
-                     (ss/core-ok-out st1 (open-end-no-files-mv t nil)))
+                     (ss/core-ok-out st1 (open-end-mv t nil -1 "" "" "" nil nil)))
                    (ss/core-eng-fail st (en/EngInvalidState))))
                 (t
                  (let* ((iv (cdr (cdr ls)))
                         (rep-res (rc/make-replayresult nil (vec-ref iv 1) (reverse (cdr (car ls)))
                                                        (fx= (fxand (vec-ref iv 2) 1) 1))))
-                   (match (rc/build-open-end-manifest (ss/corestate-sel-slot st) m0 rep-res
-                                                      (ss/corestate-max-seen-log-seq st) nseq nsalt)
-                     ((res/Err re) (ss/core-fail-code st (sc/status-from-rec re)))
-                     ((res/Ok plan)
-                      (match (build-writable-open-engine st eng plan (car (cdr ls)) nseq)
-                        ((res/Err code) (ss/core-fail-code st code))
-                        ((res/Ok eng-w)
-                         (let* ((need-fence (or (rc/openendplan-fence-required plan)
-                                                (en/engine-rebuild-fence-pending eng-w)))
-                                (rsv-code (check-open-reserve st eng-w need-fence fresh-fb)))
-                           (if (not (fx= rsv-code 0))
-                             (if (or is-def (ss/corestate-require-writable st) (not (open-ro-fallback-allowed-p rsv-code)))
-                               (ss/core-fail-code st rsv-code)
-                               (finish-ro-open st m0 eng t))
-                             (let* ((srep (ss/corestate-staged-sync-rep st))
-                                    (nm-m (rc/openendplan-manifest plan))
-                                    (ogen (sg/manifest-generation nm-m))
-                                    (st1 (ss/cs-finish-open st (ss/PHASE-OPEN-FINISHING) eng-w srep
-                                                            (fx+ (rc/openendplan-target-slot plan) 0) nm-m nil
-                                                            nil nil (fx+ nseq 0)
-                                                            (ss/corestate-has-more-obsolete st)
-                                                            (rc/openendplan-newly-obsolete plan) (fx+ ogen 0) (map)))
-                                    (resp (pr/MvList (vec (pr/MvBool t) (pr/MvBool nil)
-                                                        (pr/MvInt (rc/openendplan-target-slot plan))
-                                                        (pr/MvBytes (rc/openendplan-manifest-bytes plan))
-                                                        (pr/MvStr (rc/openendplan-new-log-name plan))
-                                                        (pr/MvBytes (rc/openendplan-new-log-header plan))
-                                                        (sc/str-list-to-mv (rc/openendplan-newly-obsolete plan))
-                                                        (pr/MvBool need-fence)))))
-                               (ss/core-ok-out st1 resp))))))))))))))))))
+                   (with-ok plan fail-rec st (rc/build-open-end-manifest (ss/corestate-sel-slot st) m0 rep-res
+                                                                         (ss/corestate-max-seen-log-seq st) nseq nsalt)
+                     ;; Promote the engine that the load finalized. It keeps its verified blocks and segment views.
+                     (with-ok eng-w fail-eng st
+                         (en/eng-promote-writable-open eng (rc/openendplan-manifest plan)
+                                                       (put (car (cdr ls)) nseq (len (rc/openendplan-new-log-header plan)))
+                                                       (rc/openendplan-target-slot plan) (ss/corestate-max-seen-ckpt-id st)
+                                                       (rc/openendplan-fence-required plan))
+                       (let* ((need-fence (or (rc/openendplan-fence-required plan)
+                                              (en/engine-rebuild-fence-pending eng-w)))
+                              (rsv-code (check-open-reserve st eng-w need-fence fresh-fb)))
+                         (if (not (fx= rsv-code 0))
+                           (if (or is-def (ss/corestate-require-writable st) (not (open-ro-fallback-allowed-p rsv-code)))
+                             (ss/core-fail-code st rsv-code)
+                             (finish-ro-open st m0 eng t))
+                           (let* ((srep (ss/corestate-staged-sync-rep st))
+                                  (nm-m (rc/openendplan-manifest plan))
+                                  (ogen (sg/manifest-generation nm-m))
+                                  (st1 (ss/cs-finish-open st (ss/PHASE-OPEN-FINISHING) eng-w srep
+                                                          (fx+ (rc/openendplan-target-slot plan) 0) nm-m nil
+                                                          nil nil (fx+ nseq 0)
+                                                          (ss/corestate-has-more-obsolete st)
+                                                          (rc/openendplan-newly-obsolete plan) (fx+ ogen 0) (map))))
+                             (ss/core-ok-out st1 (open-end-mv t nil (rc/openendplan-target-slot plan)
+                                                              (rc/openendplan-manifest-bytes plan)
+                                                              (rc/openendplan-new-log-name plan)
+                                                              (rc/openendplan-new-log-header plan)
+                                                              (rc/openendplan-newly-obsolete plan) need-fence)))))))))))))))))
