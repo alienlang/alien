@@ -994,28 +994,12 @@
                c-err
                (xat-phase0-selftest-modlist-sync root mk-txt)))))))))
 
-;; Wave-T18 Stage-0 source guard: scans validated manifest module text in `mmap` for banned record/type patterns,
-;; optional binding forms, `pack-dyn`, or borrow types. Fails explicitly if any manifest module is absent from `mmap`.
-(def xat-phase0-t18-selfcheck (root mmap) !fs-ro
-  (if (not (xat-stat-exists (xat-path-join root "Makefile")))
-    nil
-    (xat-t18-mods-loop (xat-compiler-modules) mmap)))
-
-;; Scans each compiler module in turn from validated `mmap` for a Wave-T18 form.
-(def- xat-t18-mods-loop (mods mmap)
-  (if (null mods)
-    nil
-    (let* ((bname (xat-basename (cat (car mods) ".aln")))
-           (mr (xat-mod-lookup mmap bname)))
-      (if (not (car mr))
-        (cdr mr)
-        (let ((hit (xat-t18-scan (xa-std-parse-lisp (cdr (cdr mr))) 0)))
-          (if (null hit) (xat-t18-mods-loop (cdr mods) mmap) (cat "src/" (car (cdr mr)) ": " hit)))))))
-
-;; True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use.
+;; True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use, in any case. Only
+;; symbols whose first letter fits (& i w p) are compared.
 (def- xat-t18-bad-sym-p ((s str)) -> bool
-  (xat-member-str-p s (list "if-some" "when-some" "if-match" "when-match" "pack-dyn" "&vec" "&map" "&record"
-                            "&strbuf" "&i64-vec" "&f64-vec" "&f32-vec" "&i32-vec" "&u8-vec")))
+  (and (fx> (len s) 0) (let ((c (fxand (byte s 0) 223))) (or (fx= c 6) (fx= c 73) (fx= c 87) (fx= c 80)))
+    (xat-member-str-p (string-downcase s) (list "if-some" "when-some" "if-match" "when-match" "pack-dyn" "&vec" "&map" "&record"
+                            "&strbuf" "&i64-vec" "&f64-vec" "&f32-vec" "&i32-vec" "&u8-vec"))))
 
 ;; True when `s` is `equal` to an element of `xs`.
 (def- xat-member-str-p ((s str) (xs (list str))) -> bool
@@ -1047,17 +1031,21 @@
 
 ;; Explicit-stack scan of forms: a banned symbol anywhere outside quoted data, or a rich `match` clause pattern.
 (def- xat-t18-scan (stk n)
-  (cond
-    ((null stk) nil)
-    ((symbolp (car stk))
-     (if (and (not (null (car stk))) (xat-t18-bad-sym-p (string-downcase (str (car stk)))))
-       (cat "Wave-T18 form " (str (car stk)) " is not allowed in a Stage-0 compiler module")
-       (xat-t18-scan (cdr stk) n)))
-    ((null (pairp (car stk))) (xat-t18-scan (cdr stk) n))
-    ((xat-member-str-p (xat-t18-head (car stk)) (list "quote" "__xa_vec_lit")) (xat-t18-scan (cdr stk) n))
-    ((and (equal (xat-t18-head (car stk)) "match") (pairp (cdr (car stk))) (xat-t18-cls-rich-p (cdr (cdr (car stk)))))
-     "a record or type pattern is not allowed in a Stage-0 compiler module")
-    (t (xat-t18-scan (xat-t18-push (car stk) (cdr stk)) (+ n 1)))))
+  (let ((x (if (null stk) nil (car stk))))
+    (cond
+      ((null stk) nil)
+      ((symbolp x)
+       (if (and (not (null x)) (xat-t18-bad-sym-p (str x)))
+         (cat "Wave-T18 form " (str x) " is not allowed in a Stage-0 compiler module")
+         (xat-t18-scan (cdr stk) n)))
+      ((null (pairp x)) (xat-t18-scan (cdr stk) n))
+      (t
+       (let ((h (xat-t18-head x)))
+         (cond
+           ((or (equal h "quote") (equal h "__xa_vec_lit")) (xat-t18-scan (cdr stk) n))
+           ((and (equal h "match") (pairp (cdr x)) (xat-t18-cls-rich-p (cdr (cdr x))))
+            "a record or type pattern is not allowed in a Stage-0 compiler module")
+           (t (xat-t18-scan (xat-t18-push x (cdr stk)) (+ n 1)))))))))
 
 ;; Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text.
 (def- xat-sl-rt (maxw files funcs)
@@ -1696,7 +1684,8 @@
 (def- xat-phase0-auditor-selfchecks ()
   (let ((w12 (xat-phase0-wave12-selfcheck)) (t7 (xat-phase0-t7-selfcheck)) (t9a (xat-phase0-t9a-selfcheck))
         (t9b (xat-phase0-t9b-selfcheck)) (t9c (xat-phase0-t9c-selfcheck)) (t11 (xat-phase0-t11-selfcheck))
-        (sl (xat-phase0-size-lint-selfcheck)) (wp (xat-win-path-selfcheck)) (ps (xat-phase-select-selfcheck)))
+        (sl (xat-phase0-size-lint-selfcheck)) (wp (xat-win-path-selfcheck)) (ps (xat-phase-select-selfcheck))
+        (mf (xat-mod-forms-selfcheck)))
     (cond
       (wp (cat "Phase 0 Windows path self-check: " wp))
       (ps (cat "Phase 0 phase selection self-check: " ps))
@@ -1707,6 +1696,7 @@
       (t9c (cat "Phase 0 Wave T9C auditor self-check: " t9c))
       (t11 (cat "Phase 0 Wave T11 auditor self-check: " t11))
       (sl (cat "Phase 0 size-lint self-check: " sl))
+      (mf (cat "Phase 0 module forms self-check: " mf))
       (t nil))))
 
 ;; Phase 0: verify module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools
@@ -1737,7 +1727,8 @@
                       (str (len assembled)) " vs "
                       (str (len existing)) ")"))
       (t
-       (let* ((raw-forms (xa-std-parse-lisp assembled))
+       (let* ((mod-forms (xat-mod-forms (xat-compiler-modules) mmap nil))
+              (raw-forms (if mod-forms (xat-join-forms (reverse mod-forms) nil) (xa-std-parse-lisp assembled)))
               (has-mac (xat-forms-has-defmacro raw-forms))
               (bad-mns (if has-mac (xat-check-defmacro-ns raw-forms) nil)))
          (if (not (null bad-mns))
@@ -1804,7 +1795,7 @@
                                          (xat-phase0-modlist-sync root))))
                            (t18-err (if (or dups sc-err obj-err embed-err rg-err ml-err)
                                       nil
-                                      (xat-phase0-t18-selfcheck root mmap)))
+                                      (xat-phase0-t18-guard (xat-stat-exists (xat-path-join root "Makefile")) (xat-compiler-modules) mmap mod-forms)))
                            (size-err (if (or dups sc-err obj-err embed-err rg-err ml-err t18-err)
                                        nil
                                        (xat-phase0-size-lint root)))
