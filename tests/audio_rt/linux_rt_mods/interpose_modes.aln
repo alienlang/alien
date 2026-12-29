@@ -1,0 +1,145 @@
+;;; tests/audio_rt/linux_rt_mods/interpose_modes.aln -- LD_PRELOAD interposer modes and read-stub forwarding for linux_rt_test.aln.
+
+(module linux_rt_mods.interpose_modes
+  (export compile-read-stub-leaves run-interpose-modes run-periodic-oracle run-read-stubs)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_abi_build :as probe)
+  (import bridges.leaf_suite_helpers :only (each))
+  (import audio_rt_pool_helpers :only (Out SubJob job pool-check))
+  (import linux_rt_mods.rt_common :only (assert-true check-interpose-neg host-alien-target violation-of))
+
+  ;; The 32 negative interposer modes, each with the text its violation has to contain.
+  (def- interpose-modes ((strict-gcc bool)) -> (list (pair str str))
+    (list (cons "malloc" (violation-of "malloc"))
+          (cons "calloc" (violation-of "calloc"))
+          (cons "realloc" (violation-of "realloc"))
+          (cons "mutex" (violation-of "pthread_mutex_lock"))
+          (cons "mutex_timed" (violation-of "pthread_mutex_timedlock"))
+          (cons "sleep" (violation-of "nanosleep"))
+          (cons "yield" (violation-of "sched_yield"))
+          (cons "openat" "openat")
+          (cons "openat_dyn" (if strict-gcc "__openat_2" "openat"))
+          (cons "openat64" "openat64")
+          (cons "dprintf" "__dprintf_chk")
+          (cons "read" (if strict-gcc "__read_chk" "read"))
+          (cons "pread" (if strict-gcc "__pread_chk" "pread"))
+          (cons "pread64" "pread64")
+          (cons "pwrite64" (violation-of "pwrite64"))
+          (cons "fread_warm" "__fread_chk")
+          (cons "fread_unlocked_warm" (if strict-gcc "__fread_unlocked_chk" "fread_unlocked"))
+          (cons "poll_sized" (if strict-gcc "__poll_chk" "poll"))
+          (cons "ppoll_sized" (if strict-gcc "__ppoll_chk" "ppoll"))
+          (cons "chk_openat_2" (violation-of "__openat_2"))
+          (cons "chk_openat64_2" (violation-of "__openat64_2"))
+          (cons "chk_pread" (violation-of "__pread_chk"))
+          (cons "chk_pread64" (violation-of "__pread64_chk"))
+          (cons "chk_fread" (violation-of "__fread_chk"))
+          (cons "chk_fread_unlocked" (violation-of "__fread_unlocked_chk"))
+          (cons "chk_poll" (violation-of "__poll_chk"))
+          (cons "chk_ppoll" (violation-of "__ppoll_chk"))
+          (cons "write" (violation-of "write"))
+          (cons "puts" (violation-of "puts"))
+          (cons "printf" "printf")
+          (cons "fprintf" "fprintf")
+          (cons "putchar" "putc")))
+
+  ;; Run all 32 negative interposer modes plus ok and ok_forward, which want no violation and have to exit 0, on one compiled
+  ;; interpose_neg binary.
+  (def run-interpose-modes ((neg-bin str) (so-path str) (strict-gcc bool)) -> i64 (!io !fs-ro !exec !actors !try)
+    (pool-check (lambda ((m (pair str str))) -> SubJob (job (car m) (list neg-bin (car m)) (list (cons "LD_PRELOAD" so-path))))
+                (lambda ((m (pair str str)) (r Out)) -> i64
+                  (if (equal (cdr m) "")
+                    (assert-true (fx= (at r 0) 0) (cat "interpose_neg " (car m) " failed:\n" (at r 1) (at r 2)))
+                    (check-interpose-neg (car m) (cdr m) r)))
+                (cons (cons "ok" "") (cons (cons "ok_forward" "") (interpose-modes strict-gcc)))))
+
+  ;; Each symbol is tested with a zero count, a count of four without reading, and four zero bytes with a zero count.
+  (def- read-stub-cases ((rows (list (pair str str)))) -> (list ReadStub)
+    (if (null rows)
+      nil
+      (let ((sym (car (car rows))) (probe (cdr (car rows))))
+        (append (list (make-readstub sym probe "stub_zero" "0")
+                      (make-readstub sym probe "stub_four" "4")
+                      (make-readstub sym probe (if (s/contains sym "fread") "stub_fill_first" "stub_fill_second") "0"))
+                (read-stub-cases (cdr rows))))))
+
+  ;; Directory of one stub under one compiler.
+  (def- read-stub-dir ((tdir str) (name str) (c ReadStub)) -> str
+    (sh/path-join tdir (cat "read_stub_" name "_" (readstub-sym c) "_" (readstub-impl c))))
+
+  ;; Export only the read symbol being tested, using an alias for its selected stub behavior.
+  (def- write-read-stub-map ((dir str) (sym str)) -> bool (!fs !fs-ro)
+    (progn (assert-true (sh/mkdir-p dir) (cat "cannot create " dir))
+           (write-file (sh/path-join dir "read_stub.map") (cat "{ global: " sym "; local: *; };\n"))
+           t))
+
+  ;; Link each stub in its own directory, then run the forwarding probe with each one preloaded ahead of the interposer
+  ;; and require it to reject the stub with its count.
+  (def- check-read-stubs ((cc str) (name str) (tdir str) (neg-bin str) (so-path str) (cs (list ReadStub)))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((dir-of (lambda ((c ReadStub)) -> str (read-stub-dir tdir name c)))
+          (tag (lambda ((c ReadStub)) -> str (cat (readstub-sym c) "/" (readstub-impl c)))))
+      (each (lambda ((c ReadStub)) -> bool (write-read-stub-map (dir-of c) (readstub-sym c))) cs)
+      (pool-check (lambda ((c ReadStub)) -> SubJob
+                    (job (tag c) (list cc "-shared" "-nostdlib" "-Wl,-z,defs"
+                                       (cat "-Wl,--defsym," (readstub-sym c) "=" (readstub-impl c))
+                                       (cat "-Wl,--version-script=" (sh/path-join (dir-of c) "read_stub.map"))
+                                       (sh/path-join tdir "read_stub.o") "-o" (sh/path-join (dir-of c) "read_stub.so")) nil))
+                  (lambda ((c ReadStub) (link Out)) -> i64
+                    (assert-true (fx= (at link 0) 0) (cat "link read stub " (tag c) " failed:\n" (at link 2))))
+                  cs)
+      (pool-check (lambda ((c ReadStub)) -> SubJob
+                    (job (tag c) (list neg-bin "ok_forward")
+                         (list (cons "LD_PRELOAD" (cat (sh/path-join (dir-of c) "read_stub.so") ":" so-path)))))
+                  (lambda ((c ReadStub) (r Out)) -> i64
+                    (assert-true (and (fx= (at r 0) 7)
+                                      (s/contains (at r 2) (cat "interposer forwarded " (readstub-probe c) " wrongly: " (readstub-count c) "\n")))
+                                 (cat "ok_forward accepted " (tag c) ":\n" (at r 1) (at r 2))))
+                  cs)))
+
+  ;; Run the read stubs that apply to one compiler's binary. GCC turns the sized calls into their checked
+  ;; forms and Clang keeps most plain, so the probe that reaches a symbol first differs.
+  (def run-read-stubs ((cc str) (name str) (tdir str) (neg-bin str) (so-path str) (strict-gcc bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((rows (if strict-gcc
+                  (list (cons "__read_chk" "read") (cons "__pread_chk" "pread") (cons "__pread64_chk" "pread64")
+                        (cons "__fread_chk" "fread_warm") (cons "__fread_unlocked_chk" "fread_unlocked_warm"))
+                  (list (cons "read" "read") (cons "pread" "pread") (cons "pread64" "pread64") (cons "__pread_chk" "chk_pread")
+                        (cons "__pread64_chk" "chk_pread64") (cons "__fread_chk" "fread_warm") (cons "fread_unlocked" "fread_unlocked_warm")
+                        (cons "__fread_unlocked_chk" "chk_fread_unlocked")))))
+      (check-read-stubs cc name tdir neg-bin so-path (read-stub-cases rows))
+      (print (cat "[OK] linux_rt_test: ok_forward under " name " rejected " (str (len rows)) " stubbed read symbols, each with a wrong count or an unread buffer"))
+      0))
+
+  ;; Build the stubs once, then use the same object for the Clang and GCC forwarding probes.
+  (def compile-read-stub-leaves ((root str) (tdir str)) -> i64 !exec
+    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "-O2" "--verify-ir"
+                               "--target" (host-alien-target)
+                               "--file" (sh/path-join root "tests/audio_rt/linux_rt_test.aln")
+                               "--quoted-def" "read-stub-leaves" "--out-obj" (sh/path-join tdir "read_stub.o")) "")))
+      (assert-true (fx= (at r 0) 0) (cat "compile read stubs failed:\n" (at r 1) (at r 2)))))
+
+  ;; Compare 4,408 incremental steps and 33 full-sort cases with the linked periodic leaf.
+  (def run-periodic-oracle ((root str) (clang str) (tdir str) (periodic-obj str)) -> i64 (!io !fs-ro !exec)
+    (let ((obj (sh/path-join tdir "periodic_oracle.o"))
+          (bin (sh/path-join tdir "periodic_oracle"))
+          (probe (probe/build-probe root tdir clang "periodic_oracle"
+                   (list "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step"
+                         "adsp_s_sh_periodic_stats"))))
+      (let ((rc (sh/exec-cmd (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                          "-include" (sh/path-join tdir "adsp_linux_periodic_leaf_s.h")
+                                          "-x" "c" "/dev/null" "-x" "none" obj periodic-obj "-o" bin)
+                                    probe) "")))
+        (assert-true (fx= (at rc 0) 0) (cat "compile periodic leaf header and link oracle failed:\n" (at rc 2))))
+      (let* ((rr (sh/exec-cmd (list bin) ""))
+             (out (s/rstrip-nl (at rr 1))))
+        (assert-true (and (fx= (at rr 0) 0)
+                          (equal out "[OK] periodic_oracle: 4408 O(1) schedule steps + 33 BFPRT O(n) stats oracle checks passed"))
+                     (cat "periodic_oracle failed rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+        (print out)
+        (probe/check-trap bin "periodic_oracle"))))
+
+  ;; One stubbed read symbol: the probe that reaches it first, the stub behind it and the count the probe has to report.
+  (struct ReadStub (sym str) (probe str) (impl str) (count str))
+
+)

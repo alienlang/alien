@@ -1,0 +1,136 @@
+;;; tests/audio_rt/linux_rt_mods/orchestrate.aln -- suite orchestration in a temp dir for linux_rt_test.aln.
+
+(module linux_rt_mods.orchestrate
+  (export run-in-tmp)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.periodic_abi :as abi)
+  (import bridges.leaf_suite_helpers :only (interposer-lib-cmd))
+  (import linux_rt_mods.rt_common :only (assert-true line-starting))
+  (import linux_rt_mods.emit :only (test-emit-neg test-emit-one test-emit-wasm verify-emitted-cert))
+  (import linux_rt_mods.drivers :only (compile-drivers compile-shim-leaf-obj))
+  (import linux_rt_mods.interpose_audit :only (audit-periodic-leaf))
+  (import linux_rt_mods.interpose_unit :only (compile-and-audit-interpose-s))
+  (import linux_rt_mods.abi_checks :only (build-kernel-inputs check-kernel-types))
+  (import linux_rt_mods.rt_build :only (check-bad-callback-clean check-rtsan link-rt-drivers rtsan-available-p))
+  (import linux_rt_mods.interpose_modes :only (compile-read-stub-leaves run-interpose-modes run-periodic-oracle run-read-stubs))
+  (import linux_rt_mods.probe_run :only (run-periodic-probe))
+  (import linux_rt_mods.fp_env :only (run-fp-env-parity))
+
+  ;; Run all Linux periodic harness + interposer + emit_kernel + probe tests inside temp dir `tdir`, after `run-abi-checks`,
+  ;; which leaves the fused kernels and the periodic leaf object there. All of these build with clang.
+  (def run-in-tmp ((root str) (clang str) (tdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((emit-dir (sh/path-join tdir "emitted"))
+           (ip-obj (sh/path-join tdir "adsp_interpose_s.o"))
+           (so-path (sh/path-join tdir "libadsp_rt_interpose.so"))
+           (neg-drv-obj (sh/path-join tdir "interpose_neg_driver.o"))
+           (neg-bin (sh/path-join tdir "interpose_neg"))
+           (neg-gcc-bin (sh/path-join tdir "interpose_neg_gcc"))
+           (drv-bin (sh/path-join tdir "linux_rt_driver"))
+           (gcc (sh/which "gcc")))
+      (progn
+        ;; 1. Test emit_kernel.aln on the unfused variant + negative CLI & symlink cases. `run-abi-checks` did the 4 fused kernels.
+        (test-emit-one root emit-dir "gain_mix_unfused" "adsp_w1_gain_mix_unfused")
+        (test-emit-wasm root emit-dir "biquad8_unfused" "adsp_w1_biquad8_unfused")
+        (test-emit-neg root tdir)
+        (print "[OK] linux_rt_test: emit_kernel.aln emitted and verified 5 C11 + 1 audited wasm32 bundle + 6 negative CLI/symlink cases")
+
+        ;; 2. Verify emitted standalone .cert.lean files (C11 and wasm bundles) directly through Lean 4.
+        (verify-emitted-cert root (sh/path-join emit-dir "adsp_w1_gain_mix_unfused.cert.lean"))
+        (verify-emitted-cert root (sh/path-join emit-dir "adsp_w1_biquad8_unfused.cert.lean"))
+
+        ;; 3. Build every Pure-Alien driver object, then compile & audit Typed Alien-S interposer leaves and build libadsp_rt_interpose.so with FORTIFY enabled.
+        (compile-drivers root tdir)
+        (compile-and-audit-interpose-s root clang tdir ip-obj)
+        (let ((r-so (sh/exec-cmd (interposer-lib-cmd clang (list "-D_FORTIFY_SOURCE=2")
+                                                     (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c") tdir so-path)
+                                 "")))
+          (assert-true (fx= (at r-so 0) 0) (cat "compile interposer failed:\n" (at r-so 1) (at r-so 2))))
+
+        ;; 4. Link interpose_neg_driver.o with fortified interpose_neg.c (-D_FORTIFY_SOURCE=2 -O2) with clang & gcc.
+        (let ((r-neg (sh/exec-cmd (list clang "-O2" "-D_FORTIFY_SOURCE=2" "-Wall" "-Wextra" "-Werror"
+                                        neg-drv-obj
+                                        (sh/path-join root "tests/audio_rt/interpose_neg.c")
+                                        "-ldl" "-pthread" "-o" neg-bin)
+                                  "")))
+          (assert-true (fx= (at r-neg 0) 0) (cat "compile interpose_neg (clang) failed:\n" (at r-neg 1) (at r-neg 2))))
+        (compile-read-stub-leaves root tdir)
+        (run-interpose-modes neg-bin so-path nil)
+        (run-read-stubs clang "clang" tdir neg-bin so-path nil)
+        (if (null gcc)
+          (print "[SKIP] linux_rt_test: gcc not found; fortified GCC interposer pass skipped")
+          (let ((r-gneg (sh/exec-cmd (list gcc "-O2" "-D_FORTIFY_SOURCE=2" "-Wall" "-Wextra" "-Werror"
+                                           neg-drv-obj
+                                           (sh/path-join root "tests/audio_rt/interpose_neg.c")
+                                           "-ldl" "-pthread" "-o" neg-gcc-bin)
+                                     "")))
+            (progn
+              (assert-true (fx= (at r-gneg 0) 0) (cat "compile interpose_neg (gcc) failed:\n" (at r-gneg 1) (at r-gneg 2)))
+              (run-interpose-modes neg-gcc-bin so-path t)
+              (run-read-stubs gcc "gcc" tdir neg-gcc-bin so-path t)
+              (print "[OK] linux_rt_test: fortified GCC (-O2 -D_FORTIFY_SOURCE=2) interposer pass caught all 32 RT violations"))))
+        (print "[OK] linux_rt_test: LD_PRELOAD interposer passed positive + forwarding checks and caught all 32 fortified RT violations")
+
+        ;; 4b. Compile shared Typed Alien-S shim leaf object and run NaN poisoning + span-overflow regression checks.
+        (let* ((shim-obj (sh/path-join tdir "adsp_shim_leaf_s.o"))
+               (periodic-obj (sh/path-join tdir "adsp_linux_periodic_leaf_s.o"))
+               (inputs (cons (sh/path-join tdir "linux_rt_driver.o") (cons periodic-obj (build-kernel-inputs root clang tdir))))
+               (rtsan (rtsan-available-p clang tdir)))
+          (compile-shim-leaf-obj root shim-obj)
+          (check-kernel-types root clang tdir (abi/kernels))
+          (audit-periodic-leaf clang tdir periodic-obj)
+          (run-periodic-oracle root clang tdir periodic-obj)
+          (run-periodic-probe root clang tdir shim-obj periodic-obj)
+          (run-fp-env-parity root clang tdir)
+
+          ;; 5. Build and run Pure-Alien linux_rt_driver.aln on all 4 emitted Wave 1 kernels + bracketing negative test.
+          (link-rt-drivers root clang tdir inputs drv-bin rtsan)
+          (check-bad-callback-clean drv-bin)
+          (let ((r-run (sh/exec-env (list (cons "LD_PRELOAD" so-path))
+                                    (list drv-bin "--require-interpose" "--periods" "48") ""))
+                (r-bad (sh/exec-env (list (cons "LD_PRELOAD" so-path))
+                                    (list drv-bin "--bad-callback") "")))
+            (progn
+              (print (s/rstrip-nl (at r-run 1)))
+              (assert-true (fx= (at r-run 0) 0)
+                           (cat "linux_rt_driver failed under LD_PRELOAD:\n" (at r-run 1) (at r-run 2)))
+              (assert-true (and (not (fx= (at r-bad 0) 0))
+                                (s/contains (cat (at r-bad 1) (at r-bad 2)) "[ADSP_RT_VIOLATION] malloc called inside audio callback"))
+                           (cat "periodic harness failed to catch --bad-callback malloc:\n" (at r-bad 1) (at r-bad 2)))
+              (print "[OK] linux_rt_test: periodic harness bracketing negative control caught malloc inside process")))
+
+          ;; 6. Smoke-check the section 3.2 probe reproducer (per-row checks + invalid --iters rejection).
+          (let* ((r-pr (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                          (sh/path-join root "bench/audio_rt/probe/run_probe.aln") "--iters" "5000")
+                                    ""))
+                 (r-neg1 (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                            (sh/path-join root "bench/audio_rt/probe/run_probe.aln") "--iters" "-1")
+                                      ""))
+                 (r-neg2 (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                            (sh/path-join root "bench/audio_rt/probe/run_probe.aln") "--iters" "0")
+                                      ""))
+                 (lines (s/split-lines (at r-pr 1)))
+                 (row-arg (line-starting lines "variant=arg_f64 "))
+                 (row-const (line-starting lines "variant=const_gain ")))
+            (progn
+              (assert-true (fx= (at r-pr 0) 0) (cat "run_probe.aln failed:\n" (at r-pr 1) (at r-pr 2)))
+              (assert-true (not (fx= (at r-neg1 0) 0)) "run_probe --iters -1 must fail")
+              (assert-true (not (fx= (at r-neg2 0) 0)) "run_probe --iters 0 must fail")
+              (assert-true (not (equal row-arg "")) "probe missing arg_f64 row")
+              (assert-true (not (equal row-const "")) "probe missing const_gain row")
+              (if (s/contains row-arg "objdump=unavailable")
+                (print "[SKIP] linux_rt_test: objdump not found; probe trampoline disassembly check skipped")
+                (progn
+                  (assert-true (and (s/contains row-arg "trampoline_rt_ffi_box_f64=no")
+                                    (s/contains row-arg "trampoline_syscall=no"))
+                               (cat "arg_f64 row trampoline mismatch: " row-arg))
+                  (assert-true (and (s/contains row-const "trampoline_rt_ffi_box_f64=no")
+                                    (s/contains row-const "trampoline_syscall=no"))
+                               (cat "const_gain row trampoline mismatch: " row-const))))
+              (print "[OK] linux_rt_test: bench/audio_rt/probe/run_probe.aln per-row and negative checks passed")))
+
+          ;; 7. Run RealtimeSanitizer positive + negative verification when runtime is present (section 6.7).
+          (check-rtsan tdir rtsan))
+        0)))
+
+)

@@ -1,0 +1,190 @@
+;;; tests/audio_rt/linux_rt_mods/interpose_unit.aln -- interpose leaf unit oracle and planted faults for linux_rt_test.aln.
+
+(module linux_rt_mods.interpose_unit
+  (export compile-and-audit-interpose-s)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.leaf_abi_build :as probe)
+  (import bridges.c_header_layout :as dwarf)
+  (import bridges.core_header_pins :as pins)
+  (import audio_rt_host_helpers :only (check-clang-prototypes))
+  (import bridges.leaf_suite_helpers :only (alien-s-cmd each interposer-flags plant!))
+  (import audio_rt_pool_helpers :only (Out SubJob job out-of pool-check pool-run))
+  (import linux_rt_mods.rt_common :only (assert-true host-alien-target))
+  (import linux_rt_mods.interpose_audit :only (interpose-s-syms interpose-s-types ip-audit-tools ip-check-hdr))
+
+  ;; The C flags of the builds that check which objects the interposer needs, as strict as the library's own.
+  (def- ip-interpose-c-flags ((cc str)) -> (list str)
+    (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC"))
+
+  ;; One fault per arena leaf, as (leaf anchor replacement want-exit). Each still passes `--verify-ir`, and the oracle has
+  ;; to reject it with the code of a check on that leaf.
+  (def- ip-leaf-faults () -> (list (vec str))
+    (list
+      (vec "boot_in_range" "(return (if (u< (- ptr_addr lo) cap) 1 0))" "(return (if (u<= (- ptr_addr lo) cap) 1 0))" "1")
+      (vec "boot_alloc" "(if (u> cur (- cap total)) (return -1))" "(if (u> cur cap) (return -1))" "16")
+      (vec "boot_size" "size arena (- rel (offsetof adsp_ip_block_t payload))" "size arena rel" "3")
+      (vec "copy_u8" "(while (< i n)\n      (ptr-put-u8!" "(while (< i (- n 1))\n      (ptr-put-u8!" "6")
+      (vec "mul_ovf" "(!= (umulh a b) 0)" "(!= (umulh a a) 0)" "20")
+      (vec "chk_bounds" "(!= (umulh count elem_sz) 0)" "(!= (umulh count 1) 0)" "8")
+      (vec "init_try" "(atomic-cas-u64! st (offsetof adsp_ip_gate_t state) 0 1)"
+           "(atomic-cas-u64! st (offsetof adsp_ip_gate_t state) 0 2)" "10")
+      (vec "init_finish" "(atomic-store-rel-u64! st (offsetof adsp_ip_gate_t state) 2)"
+           "(atomic-store-rel-u64! st (offsetof adsp_ip_gate_t state) 1)" "11")
+      (vec "init_is_ready" "(= (atomic-load-acq-u64 st (offsetof adsp_ip_gate_t state)) 2)"
+           "(!= (atomic-load-acq-u64 st (offsetof adsp_ip_gate_t state)) 0)" "10")
+      (vec "depth_step" "(if (< depth 2147483647) (+ depth 1) 2147483647)" "(+ depth 1)" "22")
+      (vec "should_trap" "(and (> depth 0) (= resolving 0))" "(or (> depth 0) (= resolving 0))" "13")
+      (vec "open_needs_mode" "(= (bit-and flags o_tmpfile) o_tmpfile)" "(!= (bit-and flags o_tmpfile) 0)" "23")
+      (vec "fmt_violation" "(if (< cap (sizeof adsp_ip_report_t)) (return 0))"
+           "(if (<= cap (sizeof adsp_ip_report_t)) (return 0))" "25")))
+
+  ;; The arguments of ip_leaf_driver.aln: O_CREAT, O_RDWR, O_DIRECTORY and O_TMPFILE, as <fcntl.h> defines them
+  ;; for the interposer.
+  (def- ip-open-flags ((cc str)) -> (list str) !exec
+    (let ((macros (dwarf/read-defines cc "/dev/null" "" (list "-D_GNU_SOURCE" "-include" "fcntl.h"))))
+      (list (str (pins/macro-flags macros "O_CREAT")) (str (pins/macro-flags macros "O_RDWR"))
+            (str (pins/macro-flags macros "O_DIRECTORY")) (str (pins/macro-flags macros "O_TMPFILE")))))
+
+  ;; The oracle's link inputs: the driver that `compile-drivers` built, and the register probe it calls every leaf through.
+  (def- ip-oracle-inputs ((root str) (clang str) (tdir str)) -> (list str) (!io !exec)
+    (cons (sh/path-join tdir "ip_leaf_driver.o") (probe/build-probe root tdir clang "ip_leaf" (interpose-s-syms))))
+
+  ;; Argv that links the oracle with one object that defines the leaves.
+  (def- ip-link-argv ((cc str) (oracle (list str)) (leaves str) (bin str)) -> (list str)
+    (cons cc (append oracle (list leaves "-Wl,-z,defs" "-ldl" "-pthread" "-o" bin))))
+
+  ;; Require that link to have succeeded. A failure here is a test failure rather than a code the caller can mistake for the
+  ;; oracle catching something.
+  (def- check-ip-link ((label str) (rc Out)) -> i64
+    (assert-true (fx= (at rc 0) 0) (cat "link the interposer oracle (" label ") failed:\n" (at rc 1) (at rc 2))))
+
+  ;; The binary of the arena leaf fault `row` in `tdir`. Its source and object add `.aln` and `.o` to that name.
+  (def- ip-fault-bin ((tdir str) (row (vec str))) -> str (sh/path-join tdir (cat "ip_fault_" (at row 0))))
+
+  ;; Compile a faulty copy of the arena leaves `src` for each fault, link the oracle with each, and return how many it rejected
+  ;; with the expected code. Each stage is one pool, checked in the order of the list before the next begins. A copy that
+  ;; doesn't compile or link, or a crashed pool worker, stops the test, so it can't pass for a caught fault.
+  (def- run-ip-leaf-faults ((root str) (cc str) (tdir str) (oracle (list str)) (flags (list str)) (src str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((rows (ip-leaf-faults)) (tgt (host-alien-target)))
+      (each (lambda ((row (vec str))) -> bool
+              (progn (write-file (cat (ip-fault-bin tdir row) ".aln")
+                                 (plant! (cat "[FAIL] linux_rt_test: arena leaf fault " (at row 0) " must match exactly once")
+                                         src (at row 1) (at row 2)))
+                     t))
+            rows)
+      (pool-check (lambda ((row (vec str))) -> SubJob
+                    (let ((bin (ip-fault-bin tdir row)))
+                      (job (at row 0) (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                            "--target" tgt "--file" (cat bin ".aln") "--out-obj" (cat bin ".o")) nil)))
+                  (lambda ((row (vec str)) (r Out)) -> i64
+                    (assert-true (fx= (at r 0) 0) (cat "compile arena leaf fault " (at row 0) " failed:\n" (at r 1) (at r 2))))
+                  rows)
+      (pool-check (lambda ((row (vec str))) -> SubJob
+                    (let ((bin (ip-fault-bin tdir row))) (job (at row 0) (ip-link-argv cc oracle (cat bin ".o") bin) nil)))
+                  (lambda ((row (vec str)) (r Out)) -> i64 (check-ip-link (cat "fault " (at row 0)) r))
+                  rows)
+      (pool-check (lambda ((row (vec str))) -> SubJob (job (at row 0) (cons (ip-fault-bin tdir row) flags) nil))
+                  (lambda ((row (vec str)) (r Out)) -> i64
+                    (assert-true (and (equal (str (at r 0)) (at row 3))
+                                      (not (s/contains (at r 2) "run-parallel: worker crashed:")))
+                                 (cat "arena leaf fault " (at row 0) " must fail with rc=" (at row 3) ", got rc=" (str (at r 0))
+                                      ":\n" (at r 1) (at r 2))))
+                  rows)
+      (len rows)))
+
+  ;; Check the leaves' C types in the generated header, since the Alien oracle declares them on its own.
+  (def- check-ip-types ((clang str) (tdir str)) -> i64 (!io !exec)
+    (let ((ast (sh/exec-cmd (list clang "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                  "-include" (sh/path-join tdir "adsp_interpose_s.h") "-x" "c" "/dev/null"
+                                  "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=adsp_s_ip_") "")))
+      (assert-true (and (fx= (at ast 0) 0) (check-clang-prototypes (s/split-lines (at ast 1)) (interpose-s-types)))
+                   (cat "generated adsp_interpose_s.h has the wrong prototypes:\n" (at ast 2)))))
+
+  ;; Run the oracle against Typed Alien-S `obj`, the only definition of these leaves, then against its planted faults.
+  (def- run-ip-leaf-unit ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((bin (sh/path-join tdir "ip_leaf_unit"))
+           (flags (ip-open-flags clang))
+           (oracle (ip-oracle-inputs root clang tdir))
+           (_ (check-ip-link "Typed Alien-S" (sh/exec-cmd (ip-link-argv clang oracle obj bin) "")))
+           (rc (at (sh/exec-cmd (cons bin flags) "") 0)))
+      (assert-true (fx= rc 0) (cat "ip_leaf_unit failed rc=" (str rc)))
+      (probe/check-trap bin "ip_leaf_unit")
+      (check-ip-types clang tdir)
+      (let ((killed (run-ip-leaf-faults root clang tdir oracle flags
+                      (read-file (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln")))))
+        (assert-true (fx= killed 13) (cat "expected all 13 arena leaf faults, got " (str killed)))
+        (print "[OK] linux_rt_test: 13 arena leaf faults rejected, one per leaf")
+        0)))
+
+  ;; Check that `cc` links the interposer only with all three Alien-S objects. Force-including the public header first must
+  ;; work too, also when fortified: that header can't pull libc in before the C file undefines _FORTIFY_SOURCE.
+  (def- check-interpose-needs-leaves ((root str) (cc str) (tdir str) (arena str)) -> i64 (!io !fs-ro !exec !actors !try)
+    (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
+           (pre (list "-include" (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.h")))
+           (dispatch (sh/path-join tdir "adsp_rt_interpose_leaf_s.o"))
+           (main (sh/path-join tdir "adsp_rt_interpose_s.o"))
+           (build (lambda ((id str) (flags (list str)) (objs (list str))) -> SubJob
+                    (job id (append (ip-interpose-c-flags cc) (list "-Wl,-z,defs" "-shared") flags (cons src objs)
+                                    (list "-ldl" "-pthread" "-o" (sh/path-join tdir (cat "ip_needs_leaves_" id ".so")))) nil)))
+           (rs (pool-run (list (build "no_interposer" nil (list arena dispatch))
+                               (build "no_arena" nil (list main dispatch))
+                               (build "no_dispatch" nil (list main arena))
+                               (build "plain" pre (list main arena dispatch))
+                               (build "fortified" (cons "-D_FORTIFY_SOURCE=2" pre) (list main arena dispatch)))))
+           (needs (lambda ((k i64) (name str) (sym str)) -> i64
+                    (let ((r (out-of (nth k rs))))
+                      (assert-true (and (not (fx= (at r 0) 0))
+                                        (or (s/contains (at r 2) (cat "undefined reference to `" sym "'"))
+                                            (s/contains (at r 2) (cat "undefined symbol: " sym))))
+                                   (cat cc ": omitting " name " must fail on " sym ":\n" (at r 2))))))
+           (plain (out-of (nth 3 rs))) (fortified (out-of (nth 4 rs))))
+      (needs 0 "adsp_rt_interpose_s.o" "adsp_ip_start")
+      (needs 1 "adsp_interpose_s.o" "adsp_s_ip_boot_in_range")
+      (needs 2 "adsp_rt_interpose_leaf_s.o" "adsp_rt_ip_alloc_route")
+      (assert-true (fx= (at plain 0) 0) (cat cc ": interposer with its header force-included failed:\n" (at plain 2)))
+      (assert-true (fx= (at fortified 0) 0) (cat cc ": fortified interposer with its header force-included failed:\n" (at fortified 2)))
+      (print (cat "[OK] linux_rt_test: interposer needs all three Alien-S objects under " (sh/basename cc)))
+      0))
+
+  ;; Compile and strictly audit `ext/audio_rt/native/adsp_interpose_s.aln` (host + AArch64, generated header
+  ;; 13/13, optional-tool ELF/disasm audits with honest `[SKIP]`, and the unit oracle over the leaves and their planted
+  ;; faults), and compile the dispatch leaves in `ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln` and the interposer itself
+  ;; beside it, since the library links all three objects.
+  (def compile-and-audit-interpose-s ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((tgt (host-alien-target))
+           (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
+           (src (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln"))
+           (gen-h (sh/path-join tdir "adsp_interpose_s.h"))
+           (a64-o (sh/path-join tdir "adsp_interpose_s_a64.o"))
+           (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                  "--target" tgt "--file" src "--out-obj" obj "--emit-header" gen-h) ""))
+           (r2 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                  "--target" "aarch64-linux" "--file" src "--out-obj" a64-o) ""))
+           (r3 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                  "--target" tgt "--file" (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln")
+                                  "--out-obj" (sh/path-join tdir "adsp_rt_interpose_leaf_s.o")
+                                  "--emit-header" (sh/path-join tdir "adsp_rt_interpose_leaf_s.h")) ""))
+           (r4 (sh/exec-cmd (alien-s-cmd root (cons "-O2" (cons "--verify-ir" (interposer-flags))) tgt
+                                         (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose_s.als")
+                                         (sh/path-join tdir "adsp_rt_interpose_s.o") nil) ""))
+           (want (interpose-s-syms)))
+      (progn
+        (assert-true (fx= (at r1 0) 0) (cat "compile adsp_interpose_s.aln failed:\n" (at r1 1) (at r1 2)))
+        (assert-true (fx= (at r2 0) 0) (cat "compile adsp_interpose_s.aln (aarch64) failed:\n" (at r2 1) (at r2 2)))
+        (assert-true (fx= (at r3 0) 0) (cat "compile adsp_rt_interpose_leaf_s.aln failed:\n" (at r3 1) (at r3 2)))
+        (assert-true (fx= (at r4 0) 0) (cat "compile adsp_rt_interpose_s.als failed:\n" (at r4 1) (at r4 2)))
+        (let* ((gen-txt (read-file gen-h))
+               (miss-h (ip-check-hdr (s/split-lines gen-txt) gen-txt want 0)))
+          (assert-true (equal miss-h "") miss-h))
+        (let ((ran (ip-audit-tools clang tdir obj a64-o want)))
+          (run-ip-leaf-unit root clang tdir obj)
+          (check-interpose-needs-leaves root clang tdir obj)
+          (if-some (gcc (sh/which "gcc"))
+            (check-interpose-needs-leaves root gcc tdir obj)
+            (print "[SKIP] linux_rt_test (interposer build under gcc): gcc not found"))
+          (print (cat "[OK] linux_rt_test: adsp_interpose_s.o audited ("
+                      (s/join-nonempty (append ran (list "generated header 13/13" "unit oracle (Alien-S + 13 planted faults)")) ", ") ")"))
+          0))))
+
+)

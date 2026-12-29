@@ -1,0 +1,55 @@
+;;; tests/audio_rt/linux_rt_mods/rt_common.aln -- shared fail/assert, root, and target helpers for linux_rt_test.aln.
+
+(module linux_rt_mods.rt_common
+  (export assert-true check-interpose-neg find-root host-alien-target line-starting violation-of)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (Out))
+
+  ;; Fail immediately with a diagnostic message.
+  (def- fail ((msg str)) -> i64
+    (error (cat "[FAIL] linux_rt_test: " msg)))
+
+  ;; Assert a boolean condition.
+  (def assert-true ((ok bool) (msg str)) -> i64
+    (if ok 0 (fail msg)))
+
+  ;; Locate repository root from env or cwd.
+  (def find-root () -> str (!fs-ro !exec)
+    (let ((env-root (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
+      (if (and (not (null env-root)) (sh/file-p (sh/path-join env-root "examples/audio_rt/emit_kernel.aln")))
+        env-root
+        (or (sh/cwd) "."))))
+
+  ;; Find the first line in `lines` starting with `prefix`, or "".
+  (def line-starting ((lines (list str)) (prefix str)) -> str
+    (cond
+      ((null lines) "")
+      ((s/starts-with (car lines) prefix) (car lines))
+      (t (line-starting (cdr lines) prefix))))
+
+  ;; Determine Linux Alien host target for --out-obj, or "" when unsupported.
+  (def host-alien-target () -> str !exec
+    (let* ((ros (sh/exec-cmd (list "uname" "-s") ""))
+           (rm (sh/exec-cmd (list "uname" "-m") ""))
+           (os (if (fx= (at ros 0) 0) (s/trim (at ros 1)) ""))
+           (m (if (fx= (at rm 0) 0) (s/trim (at rm 1)) "")))
+      (cond ((and (equal os "Linux") (equal m "x86_64")) "x86-64-linux")
+            ((and (equal os "Linux") (equal m "aarch64")) "aarch64-linux")
+            (t ""))))
+
+  ;; The whole violation line for `sym`. A mode whose call no compiler rewrites has to report exactly this, and not
+  ;; another symbol that contains `sym`.
+  (def violation-of ((sym str)) -> str
+    (cat "[ADSP_RT_VIOLATION] " sym " called inside audio callback"))
+
+  ;; Require one negative interposer probe mode, run under LD_PRELOAD, to have aborted with [ADSP_RT_VIOLATION].
+  (def check-interpose-neg ((mode str) (want-substr str) (r Out)) -> i64
+    (let ((comb (cat (at r 1) "\n" (at r 2))))
+      (progn
+        (assert-true (not (fx= (at r 0) 0)) (cat "interpose_neg " mode " unexpectedly exited 0"))
+        (assert-true (and (s/contains comb "[ADSP_RT_VIOLATION]") (s/contains comb want-substr))
+                     (cat "interpose_neg " mode " missing expected violation (" want-substr "):\n" comb))
+        0)))
+
+)

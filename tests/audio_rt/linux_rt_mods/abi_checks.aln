@@ -1,0 +1,154 @@
+;;; tests/audio_rt/linux_rt_mods/abi_checks.aln -- periodic ABI, layout, and kernel type checks for linux_rt_test.aln.
+
+(module linux_rt_mods.abi_checks
+  (export build-kernel-inputs check-kernel-types run-abi-checks)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.periodic_abi :as abi)
+  (import adsp_linux_abi :as linux)
+  (import bridges.leaf_abi_build :as probe)
+  (import bridges.c_header_layout :as dwarf)
+  (import bridges.core_header_pins :as pins)
+  (import audio_rt_host_helpers :only (c-callee-args))
+  (import bridges.leaf_suite_helpers :only (each))
+  (import audio_rt_pool_helpers :only (Out SubJob job pool-check))
+  (import linux_rt_mods.rt_common :only (assert-true host-alien-target))
+  (import linux_rt_mods.drivers :only (compile-periodic-leaf-obj))
+  (import linux_rt_mods.emit :only (test-emit-one))
+
+  ;; The value of a C constant: a plain integer macro, the null pointer, or an enumeration constant, which glibc also
+  ;; defines as a macro that names itself. Nil when it is none of these.
+  (def- constant-value (object (macros (map str str)) (name str)) -> (? i64)
+    (let ((text (map-get-or macros name name)))
+      (cond ((equal text name) (dwarf/enumerator-value object name))
+            ((equal text "((void *) 0)") 0)
+            (t (s/parse-uint text)))))
+
+  ;; The names in `rows` whose C value isn't the expected one moved by `shift`.
+  (def- constant-drift (object (macros (map str str)) (rows (list (pair str i64))) (shift i64)) -> (list str)
+    (if (null rows) nil
+      (let ((rest (constant-drift object macros (cdr rows) shift)) (name (car (car rows))))
+        (if (equal (constant-value object macros name) (fx+ (cdr (car rows)) shift)) rest (cons name rest)))))
+
+  ;; Require every libc typedef to hide the type that the harness's FFI signatures assume.
+  (def- check-typedefs (object (rows (list (pair str str)))) -> i64
+    (if (null rows) 0
+      (let ((type (dwarf/typedef-type object (car (car rows)))))
+        (assert-true (equal type (cdr (car rows))) (cat (car (car rows)) " is " type ", want " (cdr (car rows))))
+        (check-typedefs object (cdr rows)))))
+
+  ;; Require the exact macro text of every kernel status code.
+  (def- check-status-codes ((macros (map str str)) (rows (list (pair str str)))) -> i64
+    (if (null rows) 0
+      (progn
+        (assert-true (equal (map-get-or macros (car (car rows)) "") (cdr (car rows))) (cat (car (car rows)) " isn't " (cdr (car rows))))
+        (check-status-codes macros (cdr rows)))))
+
+  ;; The headers behind the periodic harness: libc's, the kernel vtable's and the one generated with the periodic leaf.
+  (def- periodic-headers () -> (list str)
+    (append (list "-D_GNU_SOURCE" "-include" "dlfcn.h" "-include" "errno.h" "-include" "pthread.h" "-include" "sched.h")
+            (list "-include" "semaphore.h" "-include" "signal.h" "-include" "sys/resource.h" "-include" "time.h")
+            (list "-include" "native/adsp_gate.h" "-include" "adsp_linux_periodic_leaf_s.h")))
+
+  ;; Require the alignment of every libc type that the harness places inside its own memory. A packed copy of each has to be
+  ;; rejected: it keeps the size and the member types, and only its alignment falls to 1. The macro packs `__align`, the
+  ;; member that gives glibc's unions their alignment, inside the real header.
+  (def- check-alignments ((cc str) (name str) (obj str) (flags (list str)) (rows (list (pair str i64)))) -> i64 (!io !exec)
+    (if (null rows) 0
+      (let* ((type (car (car rows))) (want (cdr (car rows)))
+             (got (dwarf/type-alignment cc obj flags type))
+             (packed (dwarf/type-alignment cc obj (cons "-D__align=__align __attribute__((packed))" flags) type)))
+        (assert-true (fx= got want) (cat "_Alignof(" type ") is " (str got) " under " name ", want " (str want)))
+        (assert-true (not (fx= packed want)) (cat "a packed " type " went unnoticed under " name))
+        (print (cat "[OK] linux_rt_test: _Alignof(" type ") is " (str want) " under " name ", a packed one with " (str packed) " rejected"))
+        (check-alignments cc name obj flags (cdr rows)))))
+
+  ;; Pool job that compiles `src` with debug info, as `dwarf/compile-object` does.
+  (def- debug-job ((id str) (cc str) (src str) (obj str) (flags (list str))) -> SubJob
+    (job id (cons cc (append flags (list "-g" "-c" src "-o" obj))) nil))
+
+  ;; Require that compile to have succeeded.
+  (def- check-debug ((id str) (r Out)) -> i64
+    (assert-true (fx= (at r 0) 0) (cat "compile " id " with debug info failed:\n" (at r 1) (at r 2))))
+
+  ;; The flags that the headers behind the periodic harness compile with.
+  (def- abi-flags ((root str) (tdir str)) -> (list str)
+    (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir))
+            (periodic-headers)))
+
+  ;; The object that holds their debug info under the compiler called `name`.
+  (def- abi-obj ((tdir str) (name str)) -> str (sh/path-join tdir (cat "periodic_abi_" name ".o")))
+
+  ;; Compile the headers under every (name . path) compiler in one pool. They have to compile cleanly.
+  (def- compile-abi-objects ((root str) (tdir str) (ccs (list (pair str str)))) -> i64 (!io !fs-ro !exec !actors !try)
+    (pool-check (lambda ((c (pair str str))) -> SubJob
+                  (debug-job (car c) (cdr c) "/dev/null" (abi-obj tdir (car c))
+                             (append (abi-flags root tdir) (list "-fno-eliminate-unused-debug-types" "-x" "c"))))
+                (lambda ((c (pair str str)) (r Out)) -> i64 (check-debug (cat "the periodic headers under " (car c)) r))
+                ccs))
+
+  ;; Compare the headers with what the harness and its drivers assume, under one compiler that `compile-abi-objects` ran.
+  ;; Every size, offset, field type and constant is then planted wrong, and each has to be noticed.
+  (def- check-periodic-abi ((root str) (cc str) (name str) (tdir str)) -> i64 (!io !exec)
+    (let* ((flags (abi-flags root tdir))
+           (obj (abi-obj tdir name))
+           (macros (dwarf/read-defines cc "/dev/null" "" flags)))
+      (check-status-codes macros (abi/status-codes))
+      (assert-true (pins/check-kernel-macros (cat "linux_rt_test (" name ")") cc flags) (cat "the kernel macros drifted under " name))
+      (check-alignments cc name (sh/path-join tdir (cat "alignment_" name ".o")) flags (linux/alignments))
+      (if (null (sh/which "readelf"))
+        (progn (print (cat "[SKIP] linux_rt_test (periodic ABI under " name "): readelf not found")) 0)
+        (let* ((object (dwarf/read-layouts obj)) (rows (abi/constants)) (drift (constant-drift object macros rows 0)))
+          (assert-true (pins/check-records (cat "periodic harness (" name ")") obj (abi/records)) (cat "periodic ABI drifted under " name))
+          (check-typedefs object (linux/typedefs))
+          (assert-true (null drift) (cat "constants drifted under " name ": " (string-join drift " ")))
+          (assert-true (fx= (len (constant-drift object macros rows 1)) (len rows)) "a shifted constant went unnoticed")
+          (print (cat "[OK] linux_rt_test: " (str (len rows)) " constants, " (str (len (linux/typedefs))) " typedefs and "
+                      (str (len (abi/status-codes))) " status codes match under " name ", every shifted constant rejected"))
+          0))))
+
+  ;; Every emitted function whose address goes into a vtable slot must have that slot's type. The kernels compile in one
+  ;; pool.
+  (def check-kernel-types ((root str) (clang str) (tdir str) (kernels (list str))) -> i64 (!io !fs-ro !exec !actors !try)
+    (let ((src-of (lambda ((k str)) -> str (sh/path-join tdir (cat "emitted/" k ".c"))))
+          (inc (list "-std=c11" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" (sh/path-join tdir "emitted")))))
+      (pool-check (lambda ((k str)) -> SubJob (debug-job k clang (src-of k) (sh/path-join tdir (cat k ".debug.o")) inc))
+                  (lambda ((k str) (r Out)) -> i64 (check-debug (src-of k) r))
+                  kernels)
+      (each (lambda ((k str)) -> bool
+              (fx= (assert-true (pins/check-pins clang (src-of k) (sh/path-join tdir (cat k ".debug.o")) inc (host-alien-target)
+                                                 (list (pins/kernel-function-pins k (linux/vtable-slots))))
+                                (cat "wrong types in " (src-of k)))
+                   0))
+            kernels)
+      0))
+
+  ;; Compile the allocating and the failing callback, and assemble the getters for their addresses and for every kernel
+  ;; function's. Returns the inputs that the periodic driver links besides its own object and the leaves.
+  (def build-kernel-inputs ((root str) (clang str) (tdir str)) -> (list str) (!io !fs-ro !exec)
+    (let* ((obj (sh/path-join tdir "periodic_bad_process.o"))
+           (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-static-mut" "-O2" "--verify-ir"
+                                 "--allow-extern-leaf" "malloc:1,free:1" "--target" (host-alien-target)
+                                 "--file" (sh/path-join root "tests/audio_rt/linux/periodic_bad_process_s.aln") "--out-obj" obj) "")))
+      (assert-true (fx= (at r 0) 0) (cat "compile the bad callbacks failed:\n" (at r 1) (at r 2)))
+      (cons obj (append (c-callee-args obj (list "malloc" "free")) (probe/build-probe root tdir clang "linux_rt" (abi/kernel-symbols))))))
+
+  ;; Check the ABI under every compiler in the PATH, which needs no more than one. That includes the header generated with
+  ;; the periodic leaf, so make the leaf first, and the emitted kernels that the rest of the suite links.
+  (def run-abi-checks ((root str) (clang (? str)) (gcc (? str)) (tdir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((emit-dir (sh/path-join tdir "emitted")))
+      (test-emit-one root emit-dir "gain_mix" "adsp_w1_gain_mix")
+      (test-emit-one root emit-dir "biquad8" "adsp_w1_biquad8")
+      (test-emit-one root emit-dir "svf16" "adsp_w2_svf16")
+      (test-emit-one root emit-dir "delay" "adsp_w1_delay")
+      (compile-periodic-leaf-obj root (sh/path-join tdir "adsp_linux_periodic_leaf_s.o"))
+      (compile-abi-objects root tdir (append (if (null clang) nil (list (cons "clang" clang))) (if (null gcc) nil (list (cons "gcc" gcc)))))
+      (if (null clang)
+        (print "[SKIP] linux_rt_test (periodic ABI under clang): clang not found")
+        (check-periodic-abi root clang "clang" tdir))
+      (if (null gcc)
+        (print "[SKIP] linux_rt_test (periodic ABI under gcc): gcc not found")
+        (check-periodic-abi root gcc "gcc" tdir))
+      0))
+
+)

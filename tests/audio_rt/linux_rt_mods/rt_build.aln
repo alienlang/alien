@@ -1,0 +1,85 @@
+;;; tests/audio_rt/linux_rt_mods/rt_build.aln -- periodic driver linkage, bad-callback, and RTSan checks for linux_rt_test.aln.
+
+(module linux_rt_mods.rt_build
+  (export check-bad-callback-clean check-rtsan link-rt-drivers rtsan-available-p)
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_pool_helpers :only (SubJob SubRes job out-of pool-run))
+  (import linux_rt_mods.rt_common :only (assert-true))
+
+  ;; Pool job that links `objs`, which start with the periodic driver that holds the harness, with the emitted kernels and
+  ;; `extra` flags.
+  (def- link-rt-job ((root str) (clang str) (tdir str) (objs (list str)) (extra (list str)) (out str)) -> SubJob
+    (let ((emit-dir (sh/path-join tdir "emitted")))
+      (job out (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+                             (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) (cat "-I" emit-dir))
+                       extra objs
+                       (list (sh/path-join emit-dir "adsp_w1_gain_mix.c") (sh/path-join emit-dir "adsp_w1_biquad8.c")
+                             (sh/path-join emit-dir "adsp_w2_svf16.c") (sh/path-join emit-dir "adsp_w1_delay.c")
+                             "-lm" "-ldl" "-pthread" "-o" out))
+           nil)))
+
+  ;; Require every link of the periodic driver to have succeeded.
+  (def- check-rt-links ((rs (list SubRes))) -> i64
+    (if (null rs) 0
+      (let ((r (out-of (car rs))))
+        (assert-true (fx= (at r 0) 0) (cat "compile linux_rt_driver failed:\n" (at r 1) (at r 2)))
+        (check-rt-links (cdr rs)))))
+
+  ;; Link the periodic driver at `drv-bin`, and beside it a RealtimeSanitizer build when `rtsan`.
+  (def link-rt-drivers ((root str) (clang str) (tdir str) (objs (list str)) (drv-bin str) (rtsan bool)) -> i64 (!io !fs-ro !exec !actors !try)
+    (check-rt-links
+      (pool-run (cons (link-rt-job root clang tdir objs nil drv-bin)
+                      (if rtsan
+                        (list (link-rt-job root clang tdir objs (list "-Wno-function-effects" "-fsanitize=realtime")
+                                           (sh/path-join tdir "linux_rt_driver_rtsan")))
+                        nil)))))
+
+  ;; Run `--bad-callback` with the driver's planted fault `f` and require exactly the outcome `want` on
+  ;; stderr along with exit code 1. `c` makes the callback itself fail in every timed period of the real
+  ;; harness. `r`, `e`, and `p` change only the status, the error count, or the period count, so each of
+  ;; the three checks stands alone.
+  (def- check-rt-fault ((bin str) (f str) (want str)) -> i64 (!io !fs-ro !exec)
+    (let ((r (sh/exec-cmd (list bin "--bad-callback" "--fault" f) "")))
+      (assert-true (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "[FAIL] linux_rt_driver: bad callback " want "\n")))
+                   (cat "--bad-callback with fault " f " must fail with " want ", got rc=" (str (at r 0)) ":\n" (at r 1) (at r 2)))
+      0))
+
+  ;; Prove that the clean `--bad-callback` run means something: it has to finish all 4 periods with status
+  ;; 0 and no callback error, and any one of those going wrong has to fail it.
+  (def check-bad-callback-clean ((drv-bin str)) -> i64 (!io !fs-ro !exec)
+    (let ((r (sh/exec-cmd (list drv-bin "--bad-callback") "")))
+      (assert-true (and (fx= (at r 0) 0) (equal (s/rstrip-nl (at r 1)) "[OK] bad callback rc=0 periods=4/4 errors=0"))
+                   (cat "--bad-callback did not finish cleanly without the interposer:\n" (at r 1) (at r 2)))
+      (check-rt-fault drv-bin "c" "rc=-17 periods=4/4 errors=4")
+      (check-rt-fault drv-bin "r" "rc=-8 periods=4/4 errors=0")
+      (check-rt-fault drv-bin "e" "rc=0 periods=4/4 errors=1")
+      (check-rt-fault drv-bin "p" "rc=0 periods=3/4 errors=0")
+      (print "[OK] linux_rt_test: --bad-callback finishes 4 periods without the interposer, and failed on all 4 planted faults")
+      0))
+
+  ;; True when clang can link the RealtimeSanitizer runtime on this host. The verified zero-return leaf is the probe's main.
+  (def rtsan-available-p ((clang str) (tdir str)) -> bool !exec
+    (fx= (at (sh/exec-cmd (list clang "-fsanitize=realtime" (sh/path-join tdir "read_stub.o")
+                                "-Wl,--defsym,main=stub_zero" "-o" (sh/path-join tdir "rtsan_probe")) "") 0) 0))
+
+  ;; Run full RealtimeSanitizer positive + negative verification on the driver that `link-rt-drivers` built when `rtsan`,
+  ;; otherwise emit an explicit [SKIP] per section 6.7.
+  (def check-rtsan ((tdir str) (rtsan bool)) -> i64 (!io !fs-ro !exec)
+    (if (not rtsan)
+      (progn
+        (print "[SKIP] linux_rt_test: clang -fsanitize=realtime runtime unavailable on this host (covered by LD_PRELOAD interposer)")
+        0)
+      (let* ((rt-bin (sh/path-join tdir "linux_rt_driver_rtsan"))
+             (r-ok (sh/exec-cmd (list rt-bin "--periods" "32") ""))
+             (r-bad (sh/exec-cmd (list rt-bin "--bad-callback") ""))
+             (bad-out (cat (at r-bad 1) "\n" (at r-bad 2))))
+        (assert-true (fx= (at r-ok 0) 0) (cat "RTSan positive run failed:\n" (at r-ok 1) (at r-ok 2)))
+        (assert-true (and (not (fx= (at r-bad 0) 0))
+                          (s/contains bad-out "RealtimeSanitizer")
+                          (s/contains bad-out "malloc"))
+                     (cat "RTSan negative --bad-callback did not report RealtimeSanitizer malloc:\n" bad-out))
+        (print "[OK] linux_rt_test: RealtimeSanitizer (-fsanitize=realtime + its realtime scope hooks) passed positive and caught negative callback")
+        0)))
+
+)

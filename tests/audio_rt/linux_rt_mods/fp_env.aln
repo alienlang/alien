@@ -1,0 +1,128 @@
+;;; tests/audio_rt/linux_rt_mods/fp_env.aln -- fp-env parity checks for linux_rt_test.aln.
+
+(module linux_rt_mods.fp_env
+  (export run-fp-env-parity)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.c_header_layout :as dwarf)
+  (import bridges.core_header_pins :as pins)
+  (import audio_rt_host_helpers :only (c-callee-args))
+  (import linux_rt_mods.rt_common :only (assert-true host-alien-target))
+  (import linux_rt_mods.probe_mutations :only (compile-verify-s-fp))
+  (import linux_rt_mods.probe_run :only (assert-zero-und))
+
+  ;; Link the parity driver's `parts` with the object `leaf` that defines the tested leaves.
+  (def- link-fp-env ((clang str) (parts (list str)) (leaf str) (bin str) (tag str)) -> i64 !exec
+    (let ((r (sh/exec-cmd (cons clang (append parts (list leaf "-o" bin))) "")))
+      (assert-true (fx= (at r 0) 0) (cat "link fp_env_parity " tag " failed:\n" (at r 2)))))
+
+  ;; Link the faulty leaf object `mo` with the parity driver and require exit code `lo` to `lo` + 6 (one per MXCSR
+  ;; state) and the diagnostic `want-err`.
+  (def- check-fp-env-mutant ((clang str) (tdir str) (parts (list str)) (mo str) (tag str) (lo i64) (want-err str)) -> i64 (!fs-ro !exec)
+    (let ((mb (sh/path-join tdir (cat "fp_env_mut_" tag "_bin"))))
+      (link-fp-env clang parts mo mb tag)
+      (let ((rr (sh/exec-cmd (list mb) "")))
+        (assert-true (and (fx>= (at rr 0) lo) (fx<= (at rr 0) (fx+ lo 6)) (s/contains (at rr 2) want-err))
+                     (cat "fp_env_parity mutation " tag " expected rc in " (str lo) ".." (str (fx+ lo 6)) " + '" want-err
+                          "', got rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+        0)))
+
+  ;; Copy the x86-64 object `raw`, changing the one `mov $0x1f80, %eax` that `fp-env-enter!` loads into MXCSR so that it
+  ;; selects another rounding mode (`mode-hex` is the second byte: 3f down, 5f up, 7f toward zero), and require the
+  ;; inexact products to catch it.
+  (def- check-fp-env-rounding ((clang str) (tdir str) (parts (list str)) (raw str) (tag str) (mode-hex str)) -> i64 (!fs !fs-ro !exec)
+    (let* ((pat (s/hex-to-bytes "b8801f0000"))
+           (p (s/index-of raw pat))
+           (_ (assert-true (fx>= p 0) "fp-env-enter! MXCSR load not found in fp_env_x64.o"))
+           (rest (sub raw (fx+ p 5) (len raw)))
+           (mo (sh/path-join tdir (cat "fp_env_mut_" tag ".o"))))
+      (assert-true (fx< (s/index-of rest pat) 0) "fp-env-enter! MXCSR load found more than once in fp_env_x64.o")
+      (write-file mo (cat (sub raw 0 p) (s/hex-to-bytes (cat "b880" mode-hex "0000")) rest))
+      (check-fp-env-mutant clang tdir parts mo tag 40 "[FAIL] fp_env_parity: rounding mismatch")))
+
+  ;; Everything the parity driver links but the leaf under test: its own object from `compile-drivers`, the Typed Alien-S
+  ;; code that runs one state, and the MXCSR functions of adsp_oracle_x64.h, which are static inlines, with external linkage.
+  (def- build-fp-env-parts ((root str) (clang str) (tdir str)) -> (list str) (!io !fs-ro !exec)
+    (let* ((drv (sh/path-join tdir "fp_env_parity_driver.o"))
+           (case-o (sh/path-join tdir "fp_env_parity_case.o"))
+           (hdr-o (sh/path-join tdir "fp_env_oracle_x64.o"))
+           (rs (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                                  "--allow-extern-leaf" "adsp_x64_get_mxcsr:0,adsp_x64_set_mxcsr:1,adsp_x64_fp_enter:0,adsp_x64_fp_leave:1,fp_guard_mul:2:fp:2"
+                                  "--target" "x86-64-linux" "--file" (sh/path-join root "tests/audio_rt/linux/fp_env_parity_s.aln")
+                                  "--out-obj" case-o) "")))
+      (assert-true (fx= (at rs 0) 0) (cat "compile fp_env_parity_s.aln failed:\n" (at rs 1) (at rs 2)))
+      (dwarf/compile-object clang "/dev/null" hdr-o
+        (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-frounding-math" "-Dstatic=" "-Dinline="
+              "-include" (sh/path-join root "ext/audio_rt/adsp_oracle_x64.h") "-x" "c"))
+      (assert-true (pins/check-pins clang "/dev/null" hdr-o (list "-include" (sh/path-join root "ext/audio_rt/adsp_oracle_x64.h"))
+                     "x86-64-linux"
+                     (list (list "adsp_x64_get_mxcsr: uint32_t (void)" "adsp_x64_set_mxcsr: void (uint32_t)"
+                                 "adsp_x64_fp_enter: uint32_t (void)" "adsp_x64_fp_leave: void (uint32_t)")))
+                   "adsp_oracle_x64.h has other MXCSR functions")
+      (append (list drv case-o hdr-o)
+              (c-callee-args case-o (list "adsp_x64_get_mxcsr" "adsp_x64_set_mxcsr" "adsp_x64_fp_enter" "adsp_x64_fp_leave" "fp_guard_mul")))))
+
+  ;; A reserved MXCSR bit in the save area has to kill the process inside `fp-env-leave!`, by SIGILL or SIGTRAP and
+  ;; only after the same call returned with a valid area.
+  (def- check-fp-env-reserved ((bin str)) -> i64 !exec
+    (let ((r (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" --reserved" "sh" bin) "")))
+      (assert-true (and (or (fx= (at r 0) 132) (fx= (at r 0) 133)) (equal (s/trim (at r 1)) "fp_env_parity: left with a valid MXCSR"))
+                   (cat "reserved MXCSR bit must trap in fp-env-leave!, got rc=" (str (at r 0)) ":\n" (at r 1) (at r 2)))))
+
+  ;; Verify hosted Typed Alien-S fp-env-enter!/leave!. On x86-64, run them against ext/audio_rt/adsp_oracle_x64.h. For
+  ;; AArch64, only inspect the emitted MIR for the mask and FPCR/FPSR ops of ext/audio_rt/adsp_fp_a64.h; that header isn't run.
+  (def run-fp-env-parity ((root str) (clang str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((fsrc (sh/path-join tdir "fp_env_parity_s.als"))
+           (x64-o (sh/path-join tdir "fp_env_x64.o"))
+           (x64-m (sh/path-join tdir "fp_env_x64.mir"))
+           (a64-o (sh/path-join tdir "fp_env_a64.o"))
+           (a64-m (sh/path-join tdir "fp_env_a64.mir"))
+           (als (cat "(def fp_guard_mul ((save (slice u8 mut)) (a f32) (b f32)) -> f32\n"
+                     "  (fp-env-enter! save)\n"
+                     "  (let ((r f32 (f32* a b)))\n"
+                     "    (fp-env-leave! save)\n"
+                     "    (return r)))\n"
+                     "(def fp_guard_leave ((save (slice u8))) -> i64\n"
+                     "  (fp-env-leave! save)\n"
+                     "  (return 0))\n")))
+      (write-file fsrc als)
+      (compile-verify-s-fp root "x86-64-linux" fsrc x64-o x64-m)
+      (compile-verify-s-fp root "aarch64-linux" fsrc a64-o a64-m)
+      (assert-zero-und x64-o "fp_env_x64.o")
+      (assert-zero-und a64-o "fp_env_a64.o")
+      ;; Inspect AArch64 MIR (no execution) for ADSP_A64_FPCR_CLEAR_MASK (0x07C8BF07 = 48903 | (1992 << 16)),
+      ;; FPCR (23072), and FPSR (23073), the constants ext/audio_rt/adsp_fp_a64.h uses.
+      (let ((a64-txt (read-file a64-m)))
+        (assert-true (and (s/contains a64-txt "(movz 16 48903 0)")
+                          (s/contains a64-txt "(movk 16 1992 1)")
+                          (s/contains a64-txt "(mrs-sysreg 17 23072)")
+                          (s/contains a64-txt "(mrs-sysreg 17 23073)")
+                          (s/contains a64-txt "(msr-sysreg 17 23072)")
+                          (s/contains a64-txt "(msr-sysreg 17 23073)"))
+                     "AArch64 fp-env-enter!/leave! MIR missing ADSP_A64_FPCR_CLEAR_MASK or FPCR/FPSR ops"))
+      (if (not (equal (host-alien-target) "x86-64-linux"))
+        (progn (print "[OK] fp_env_parity: dual-target strict MIR; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected, adsp_fp_a64.h not run") 0)
+        (let* ((bin (sh/path-join tdir "fp_env_parity_bin"))
+               (parts (build-fp-env-parts root clang tdir))
+               (_ (link-fp-env clang parts x64-o bin "driver"))
+               (rr (sh/exec-cmd (list bin) "")))
+          (assert-true (and (fx= (at rr 0) 0) (s/contains (at rr 1) "7/7 hostile MXCSR states bit-exact"))
+                       (cat "fp_env_parity failed:\n" (at rr 1) (at rr 2)))
+          (check-fp-env-reserved bin)
+          (print (cat (s/rstrip-nl (at rr 1)) ", + reserved-bit trap; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected only"))
+          ;; Planted faults: drop fp-env-enter!, which leaks exception flags to the caller, or make its enter path select
+          ;; each other rounding mode.
+          (let* ((msrc (sh/path-join tdir "fp_env_mut_s.als"))
+                 (mo (sh/path-join tdir "fp_env_mut.o"))
+                 (x64-raw (read-file x64-o)))
+            (write-file msrc (cat "(def fp_guard_mul ((save (slice u8 mut)) (a f32) (b f32)) -> f32 (return (f32* a b)))\n"
+                                  "(def fp_guard_leave ((save (slice u8))) -> i64 (fp-env-leave! save) (return 0))\n"))
+            (compile-verify-s-fp root "x86-64-linux" msrc mo (sh/path-join tdir "fp_env_mut.mir"))
+            (check-fp-env-mutant clang tdir parts mo "no_enter" 20 "[FAIL] fp_env_parity: mxcsr restore mismatch")
+            (check-fp-env-rounding clang tdir parts x64-raw "round_up" "5f")
+            (check-fp-env-rounding clang tdir parts x64-raw "round_down" "3f")
+            (check-fp-env-rounding clang tdir parts x64-raw "round_zero" "7f")
+            (print "[OK] fp_env_parity: 4/4 planted faults caught (no_enter, round_up, round_down, round_zero)"))
+          0))))
+
+)
