@@ -1701,7 +1701,8 @@ endif
 test-ml-dw-gpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	$(MAKE) -C ext/ml/dw_gpu ALIEN="$$PWD/build/alien" ALIEN_RUN="$$PWD/build/alien-run" line-gate c11-check host-test aln-test aln-ffi-check; \
-	build/alien-run --lib-dir lib tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln
+	build/alien-run --lib-dir lib tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln; \
+	build/alien-run --lib-dir lib tests/ml/llm/preload_hooks_test.aln
 
 ml-h100-vit-mm-check: build/alien-compiler build/alien build/alien-run $(ML_RT_BUILD)/alien-ml-rt
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \

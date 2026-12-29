@@ -277,13 +277,17 @@
                     (append flags (list "--strict-types" "--verify-ir" "--caps" caps
                                         "--file" src "--out-obj" out)))))
 
-;; Runs gate_z_preload.c under ThreadSanitizer with a mock next library, then without any next
-;; library under the address and undefined-behavior sanitizers. The C interposer is the one
-;; instrumented object in either binary, which is what makes its atomics and its memory accesses
-;; visible to the sanitizer the probe picked. Alien supplies the driver, the pthreads and the
-;; mock next library without any C sanitizer instrumentation, so a race inside those objects
-;; wouldn't be reported here, and neither gate plants callee-saved register sentinels that a
-;; C caller would have kept live across the calls.
+;; Builds the Gate Z interposer as one object, which reports its atomics to ThreadSanitizer when mode is "tsan".
+(def- build-interposer ((cc str) (out str) (mode (list str))) -> i64 (!io !fs-ro !exec)
+  (run-step (cat "build gate_z_preload.als " (str mode)) (list (cons "ALIEN" (alien-bin)) (cons "CC" cc))
+            (append (list "build/alien-run" "--lib-dir" "lib" "bench/ml/vlm/build_gate_z.aln" out) mode)))
+
+;; Runs the interposer under ThreadSanitizer with a mock next library, then without any next library beside the address
+;; and undefined-behavior sanitizers. It is the one object in the first binary that reports to ThreadSanitizer. In the
+;; second one nothing is instrumented: the interposer checks its own bounds and alignment, and AddressSanitizer watches
+;; the heap. The driver, the pthreads and the mock next library report nothing, so a race inside those objects wouldn't
+;; be found here, and neither gate plants callee-saved register sentinels that a C caller would have kept live across
+;; the calls.
 (def- run-gate-z-suite ((ctool CTool) (cxx (? CxxTool)) (dir str)) -> i64 (!io !fs-ro !exec)
   (let* ((cc (ctool-cc ctool))
          (ldx (ctool-ld-extra ctool))
@@ -320,9 +324,7 @@
                                  "bench/verify/vlm/check_gate_z.aln" "ffi,io" gz-o)
                1))
          (r4 (if (fx= r3 0)
-               (run-step "compile gate_z_preload.c (tsan)" nil
-                         (append (list cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
-                                 (append ts-flags (list "-c" "bench/ml/vlm/gate_z_preload.c" "-o" pre-ts))))
+               (build-interposer cc pre-ts (if tsan-p (list "tsan") nil))
                1))
          (r5 (if (fx= r4 0)
                (run-step "link check_gate_z_mt" nil
@@ -335,9 +337,7 @@
                1))
          (r6 (if (fx= r5 0) (run-step "run check_gate_z_mt" ts-env (list mt-bin)) 1))
          (r7 (if (fx= r6 0)
-               (run-step "compile gate_z_preload.c (no-next)" nil
-                         (append (list nn-cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
-                                 (append nn-san (list "-c" "bench/ml/vlm/gate_z_preload.c" "-o" pre-nn))))
+               (build-interposer nn-cc pre-nn nil)
                1))
          (r8 (if (fx= r7 0)
                (run-step "link check_gate_z_nonext" nil

@@ -1263,8 +1263,8 @@ Pure Alien without a file from the deletion set. Only `audio_gpu` does today.
   opens `libcuda` through `dlopen` and `dlsym` and keeps the helper names and error codes the packages call, so
   the C file isn't on the kept list.
 - **The shim alone doesn't reach `11/11`.** The Makefiles of `diffusion`, `dw_gpu`, `moe`, `rocm`, `serve`, `train`,
-  and `vlm` also build `*_leaves.aln` files, and `dw_gpu` links the C shim `ext/ml/dw_gpu/dw_gate_z_preload.c` into
-  its library. Those inputs need replacements outside the deletion set too.
+  and `vlm` also build `*_leaves.aln` files, and `dw_gpu` builds its Gate Z preload library from
+  `ext/ml/dw_gpu/dw_gate_z_preload.als`. Those inputs need replacements outside the deletion set too.
 - **Package headers need a decision.** Public headers such as `ext/ml/moe/alien_moe_cuda.h` aren't among the nine
   files. Each one gets a generated replacement or a reviewed entry in section 7.1 before the deletion.
 

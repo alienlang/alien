@@ -1,0 +1,334 @@
+;;; lib/devtools_mods/abi_thunks.aln -- The few instructions between a C ABI and Typed Alien-S leaves.
+;;;
+;;; Typed Alien-S has no caller's return address, no call through a pointer, no thread-local storage for shared objects
+;;; and no process entry. Each thunk here supplies one of these in a few instructions and leaves every decision to a
+;;; leaf. `object` encodes thunks for x86-64 and AArch64 as an ELF relocatable object without an assembler, and `build!`
+;;; compiles leaves, adds their thunks and links the result. Preload libraries and freestanding probes use it.
+;;;
+;;;   (th/build! ALIEN "cc" (th/target) DIR "lib.so" (list (th/leaves (list "hooks.als") FLAGS))
+;;;     (append (th/hooks "my_hook" (list "malloc" "free")) (list (th/call "my_call") (th/tls "my_tls" 8 nil)))
+;;;     (th/shared))
+;;;
+;;; Every maker fails on what its instructions can't hold, on both machines alike: a hook index outside 0 to 127, a wrap
+;;; of more than 6 arguments, thread-local storage outside 1 to 65536 bytes, a string of more than 63 bytes or with a zero
+;;; byte in it, no strings at all, and an empty symbol name or one with a zero byte. A maker can't see the C types behind
+;;; a name, so the rest is up to its caller: hook and call forward 6 integer or pointer words and one result word, which
+;;; leaves out variadic functions, structures by value and a seventh argument. Floating-point arguments pass a hook only
+;;; if no leaf on the way changes their registers.
+;;;
+;;; Known limits. Thunks have no landing pads for x86-64 CET or AArch64 BTI, and objects no property note for them, so a
+;;; process that has one of these on turns it off for the library or refuses it, and a library linked with -z force-bti
+;;; traps in its first hook. The initial-exec model of tls needs room in the static TLS block, which a late dlopen may no
+;;; longer find. LLD gives a library without tls an empty PT_TLS segment, since .tbss is always in the object.
+
+(module abi_thunks
+  (import elf :as elf)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (export Thunk hook hooks jump jumps wrap call addr tls names start leaf-call cpuid xgetbv
+          object target target? cc link! shared leaves objects! build!)
+
+  ;; Bytes, and the relocation at their start: its ELF type (0 for none), symbol and addend.
+  (struct Part (code str) (rtype i64) (sym str) (addend i64))
+  ;; A function in both encodings. A public one is exported from a shared object. `block` is the size of its
+  ;; thread-local block, or 0.
+  (struct Thunk (name str) (public bool) (block i64) (x64 (list Part)) (a64 (list Part)))
+
+  ;; ---- Encoding ----
+
+  ;; Value of a hexadecimal digit.
+  (def- digit ((b i64)) -> i64 (if (fx>= b 97) (fx- b 87) (fx- b 48)))
+  ;; Bytes that text spells in hexadecimal, two digits each with an optional space in between.
+  (def- hex-bytes ((text str) (i i64) (acc (list str))) -> str
+    (cond ((fx>= i (len text)) (bytes-concat (reverse acc)))
+          ((fx= (byte text i) 32) (hex-bytes text (fx+ i 1) acc))
+          (t (hex-bytes text (fx+ i 2)
+               (cons (bytes-byte (fx+ (fx* 16 (digit (byte text i))) (digit (byte text (fx+ i 1))))) acc)))))
+  ;; Unsigned value that text spells in hexadecimal.
+  (def- hex-word ((text str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len text)) acc (hex-word text (fx+ i 1) (fx+ (fx* acc 16) (digit (byte text i))))))
+
+  ;; A symbol name, unless ELF's string table can't hold it.
+  (def- symbol ((name str)) -> str
+    (if (or (fx= (len name) 0) (has-zero? name)) (error (cat "abi_thunks: not a symbol name: " (format-sexp name))) name))
+  (def- has-zero? ((text str)) -> bool (fx>= (bytes-find-byte text 0 0) 0))
+  ;; Fails unless lo <= v <= hi.
+  (def- in-range! ((what str) (v i64) (lo i64) (hi i64)) -> i64
+    (if (and (fx>= v lo) (fx<= v hi)) v
+      (error (cat "abi_thunks: " what " must be " (str lo) " to " (str hi) ", not " (str v)))))
+
+  ;; x86-64 bytes, and a 4-byte field relative to the next instruction, which follows it directly.
+  (def- x ((text str)) -> Part (make-part (hex-bytes text 0 nil) 0 "" 0))
+  (def- x-field ((rtype i64) (sym str)) -> Part (make-part (bytes-u32 0) rtype (symbol sym) -4))
+  ;; An AArch64 instruction, alone and with a relocation of its address field.
+  (def- a ((text str)) -> Part (make-part (bytes-u32 (hex-word text 0 0)) 0 "" 0))
+  (def- a-field ((text str) (rtype i64) (sym str)) -> Part (make-part (bytes-u32 (hex-word text 0 0)) rtype (symbol sym) 0))
+
+  ;; ---- Thunks ----
+
+  ;; NAME(a0..a5) calls TARGET(a0..a5, return address of NAME, index) and returns its result. NAME has at most 6 arguments,
+  ;; since x86-64 passes a seventh on the stack, where TARGET finds the return address. The index is 0 to 127, which is
+  ;; what a one-byte push can hold without a sign.
+  (def hook ((name str) (target str) (index i64)) -> Thunk
+    (let ((i (in-range! "a hook index" index 0 127)))
+      (make-thunk (symbol name) t 0
+        (list (x "48 83 ec 08")                                ;; sub $8, %rsp
+              (make-part (cat (bytes-byte 106) (bytes-byte i)) 0 "" 0) ;; push $index
+              (x "ff 74 24 10 e8") (x-field 4 target)          ;; push 16(%rsp); call target
+              (x "48 83 c4 18 c3"))                            ;; add $24, %rsp; ret
+        (list (a "aa1e03e6")                                   ;; mov x6, x30
+              (make-part (bytes-u32 (fx+ (hex-word "d2800007" 0 0) (fx* 32 i))) 0 "" 0) ;; mov x7, #index
+              (a-field "14000000" 282 target))))) ;; b target
+  ;; One hook to target for each name, with its position as the index. So there are at most 128.
+  (def hooks ((target str) (ns (list str))) -> (list Thunk) (hooks-from target ns 0))
+  (def- hooks-from ((target str) (ns (list str)) (i i64)) -> (list Thunk)
+    (if (null ns) nil (cons (hook (car ns) target i) (hooks-from target (cdr ns) (fx+ i 1)))))
+
+  ;; NAME is TARGET under another name, exported if public. It passes everything on, also arguments on the stack.
+  (def jump ((name str) (target str) (public bool)) -> Thunk
+    (make-thunk (symbol name) public 0 (list (x "e9") (x-field 4 target)) (list (a-field "14000000" 282 target))))
+  ;; Exports the leaf PREFIX + NAME as NAME for each name.
+  (def jumps ((prefix str) (ns (list str))) -> (list Thunk)
+    (if (null ns) nil (cons (jump (car ns) (cat prefix (car ns)) t) (jumps prefix (cdr ns)))))
+  ;; NAME calls TARGET with its own ARGS arguments from inside this object, so TARGET sees a return address in it. ARGS is
+  ;; 0 to 6: x86-64 passes a seventh argument on the stack, and TARGET would read it from the wrong place. AArch64 has
+  ;; registers for 8, but both machines get the same limit.
+  (def wrap ((name str) (target str) (args i64)) -> Thunk
+    (in-range! "the number of arguments of a wrap" args 0 6)
+    (make-thunk (symbol name) t 0
+      (list (x "48 83 ec 08 e8") (x-field 4 target) (x "48 83 c4 08 c3"))
+      (list (a "a9bf7bfd") (a "910003fd")                      ;; stp x29, x30, [sp, #-16]!; mov x29, sp
+            (a-field "94000000" 283 target) (a "a8c17bfd") (a "d65f03c0")))) ;; bl; ldp x29, x30, [sp], #16; ret
+
+  ;; NAME(fn, a0..a5) calls fn(a0..a5), which takes at most 6 arguments and isn't variadic: x86-64 wants the number of
+  ;; vector registers in al then, where this leaves a byte of the address.
+  (def call ((name str)) -> Thunk
+    (make-thunk (symbol name) nil 0
+      ;; Each argument register takes the next one's value, the last one the seventh argument, then jmp *%rax.
+      (list (x "48 89 f8 48 89 f7 48 89 d6 48 89 ca 4c 89 c1 4d 89 c8 4c 8b 4c 24 08 ff e0"))
+      (list (a "aa0003f0") (a "aa0103e0") (a "aa0203e1") (a "aa0303e2") (a "aa0403e3") (a "aa0503e4") (a "aa0603e5")
+            (a "d61f0200")))) ;; br x16
+
+  ;; NAME() returns the address of SYM, a function or object of any module.
+  (def addr ((name str) (sym str) (public bool)) -> Thunk
+    (make-thunk (symbol name) public 0
+      (list (x "48 8b 05") (x-field 9 sym) (x "c3"))           ;; mov sym@GOTPCREL(%rip), %rax
+      (list (a-field "90000000" 311 sym) (a-field "f9400000" 312 sym) (a "d65f03c0"))))
+  ;; NAME() returns the address of its own block of SIZE bytes in the calling thread, which starts zeroed and is aligned
+  ;; to 16. SIZE is 1 to 65536. The initial-exec model never allocates, so a malloc hook may use it.
+  (def tls ((name str) (size i64) (public bool)) -> Thunk
+    (let ((block (cat (symbol name) ".block")))
+      (make-thunk name public (fxand (fx+ (in-range! "the size of a tls block" size 1 65536) 15) -16)
+        (list (x "64 48 8b 04 25 00 00 00 00 48 03 05") (x-field 22 block) (x "c3")) ;; mov %fs:0, %rax; add @gottpoff
+        (list (a "d53bd041") (a-field "90000000" 541 block) (a-field "f9400000" 542 block) ;; mrs x1, tpidr_el0; ldr x0
+              (a "8b000020") (a "d65f03c0")))))
+  ;; NAME(i) returns the address of string i, which C can read. There is at least one string, each of at most 63 bytes and
+  ;; without a zero byte. NAME doesn't check i.
+  (def names ((name str) (strings (list str))) -> Thunk
+    (let ((table (make-part (bytes-concat (if (null strings) (error "abi_thunks: names needs a string") (rows strings))) 0 "" 0)))
+      (make-thunk (symbol name) nil 0
+        (list (x "48 89 f8 48 c1 e0 06 48 8d 15 04 00 00 00 48 01 d0 c3") table)
+        (list (a "10000061") (a "8b001820") (a "d65f03c0") table)))) ;; adr x1, .+12; add x0, x1, x0, lsl #6; ret
+  (def- rows ((strings (list str))) -> (list str)
+    (cond ((null strings) nil)
+          ((or (fx> (len (car strings)) 63) (has-zero? (car strings)))
+           (error (cat "abi_thunks: not a string of at most 63 bytes: " (format-sexp (car strings)))))
+          (t (cons (car strings) (cons (zeros (fx- 64 (len (car strings)))) (rows (cdr strings)))))))
+
+  ;; NAME is the entry of a static program. It calls TARGET(initial stack pointer, ELF machine number), which must not
+  ;; return.
+  (def start ((name str) (target str)) -> Thunk
+    (make-thunk (symbol name) t 0
+      (list (x "48 89 e7 48 83 e4 f0 be 3e 00 00 00 e8") (x-field 4 target) (x "f4"))
+      (list (a "910003e0") (a "d28016e1") (a-field "94000000" 283 target) (a "d4200000"))))
+  ;; NAME(fn, arg, context) calls the runtime leaf fn(arg) with x28, the runtime's context register on AArch64, set to
+  ;; context. The registers that C preserves keep their values.
+  (def leaf-call ((name str)) -> Thunk
+    (make-thunk (symbol name) nil 0
+      (list (x "48 89 f8 48 89 f7 ff e0"))
+      (list (a "a9bf7bfc") (a "aa0203fc") (a "aa0003e9") (a "aa0103e0") (a "d63f0120") ;; stp x28, x30; ...; blr x9
+            (a "a8c17bfc") (a "d65f03c0"))))
+  ;; NAME(leaf, subleaf) returns CPUID's EBX in the upper half and ECX in the lower one. 0 on AArch64.
+  (def cpuid ((name str)) -> Thunk
+    (make-thunk (symbol name) nil 0 (list (x "53 89 f8 89 f1 0f a2 89 c8 48 c1 e3 20 48 09 d8 5b c3"))
+      (list (a "d2800000") (a "d65f03c0"))))
+  ;; NAME() returns XCR0, which needs CPUID's OSXSAVE. 0 on AArch64.
+  (def xgetbv ((name str)) -> Thunk
+    (make-thunk (symbol name) nil 0 (list (x "31 c9 0f 01 d0 48 c1 e2 20 48 09 d0 c3")) (list (a "d2800000") (a "d65f03c0"))))
+
+  ;; ---- ELF object ----
+
+  ;; A symbol: name, st_info, st_other, section and offset, and size.
+  (struct ElfSym (name str) (info i64) (other i64) (sec i64) (off i64) (size i64))
+  ;; What laying out thunks produces, newest first.
+  (struct Laid (code (list str)) (size i64) (relocs (list (pair i64 Part))) (syms (list ElfSym)) (blocks (list ElfSym)) (tls i64))
+
+  (def- zeros ((n i64)) -> str (if (fx<= n 0) "" (cat (bytes-byte 0) (zeros (fx- n 1)))))
+  (def- pad ((n i64) (to i64)) -> str (zeros (fxand (fx- 0 n) (fx- to 1))))
+  (def- u16 ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxshr v 8))))
+  (def- u64 ((v i64)) -> str (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295))))
+
+  ;; Appends the parts of one thunk.
+  (def- lay-parts ((l Laid) (parts (list Part))) -> Laid
+    (if (null parts) l
+      (let* ((p (car parts)) (at-off (laid-size l)))
+        (lay-parts
+          (make-laid (cons (part-code p) (laid-code l)) (fx+ at-off (len (part-code p)))
+            (if (fx= (part-rtype p) 0) (laid-relocs l) (cons (cons at-off p) (laid-relocs l)))
+            (laid-syms l) (laid-blocks l) (laid-tls l))
+          (cdr parts)))))
+  ;; Appends all thunks, each at a multiple of 16.
+  (def- lay ((l Laid) (ts (list Thunk)) (arm bool)) -> Laid
+    (if (null ts) l
+      (let* ((th (car ts)) (gap (pad (laid-size l) 16)) (off (fx+ (laid-size l) (len gap)))
+             (l1 (lay-parts (laid-with-size (laid-with-code l (cons gap (laid-code l))) off) (if arm (thunk-a64 th) (thunk-x64 th))))
+             (y (make-elfsym (thunk-name th) 18 (if (thunk-public th) 0 2) 1 off (fx- (laid-size l1) off)))
+             (block (make-elfsym (cat (thunk-name th) ".block") 6 0 3 (laid-tls l1) (thunk-block th))))
+        (lay (make-laid (laid-code l1) (laid-size l1) (laid-relocs l1) (cons y (laid-syms l1))
+               (if (fx= (thunk-block th) 0) (laid-blocks l1) (cons block (laid-blocks l1))) (fx+ (laid-tls l1) (thunk-block th)))
+             (cdr ts) arm))))
+
+  ;; Position of each symbol, which must be defined once.
+  (def- index ((syms (list ElfSym)) (i i64) (m (map str i64))) -> (map str i64)
+    (cond ((null syms) m)
+          ((map-has m (elfsym-name (car syms))) (error (cat "abi_thunks: defined twice: " (elfsym-name (car syms)))))
+          (t (index (cdr syms) (fx+ i 1) (map-put m (elfsym-name (car syms)) i)))))
+  ;; Undefined symbols that the relocations name, newest first.
+  (def- undefined ((rs (list (pair i64 Part))) (known (map str i64)) (acc (list ElfSym))) -> (list ElfSym)
+    (cond ((null rs) acc)
+          ((map-has known (part-sym (cdr (car rs)))) (undefined (cdr rs) known acc))
+          (t (let ((name (part-sym (cdr (car rs)))))
+               (undefined (cdr rs) (map-put known name 0) (cons (make-elfsym name 16 0 0 0 0) acc))))))
+  ;; Symbol table entries, given each name's offset in the string table.
+  (def- sym-bytes ((syms (list ElfSym)) (name-off i64) (acc (list str))) -> str
+    (if (null syms) (bytes-concat (reverse acc))
+      (let ((y (car syms)))
+        (sym-bytes (cdr syms) (fx+ name-off (fx+ 1 (len (elfsym-name y))))
+          (cons (bytes-concat (list (bytes-u32 name-off) (bytes-byte (elfsym-info y)) (bytes-byte (elfsym-other y)) (u16 (elfsym-sec y))
+                                    (u64 (elfsym-off y)) (u64 (elfsym-size y))))
+                acc)))))
+  (def- sym-strings ((syms (list ElfSym)) (acc (list str))) -> str
+    (if (null syms) (bytes-concat (reverse acc)) (sym-strings (cdr syms) (cons (cat (elfsym-name (car syms)) (zeros 1)) acc))))
+  ;; Section names in the order of their headers. Section 0 has none, and ELF wants a string table to start with that.
+  (def- sections () -> (list str) (list "" ".text" ".rela.text" ".tbss" ".note.GNU-stack" ".symtab" ".strtab" ".shstrtab"))
+  (def- section-strings ((ns (list str))) -> str (if (null ns) "" (cat (car ns) (zeros 1) (section-strings (cdr ns)))))
+  ;; Offset of the name of section i in that table.
+  (def- name-at ((i i64) (ns (list str))) -> i64
+    (if (fx= i 0) 0 (fx+ (fx+ 1 (len (car ns))) (name-at (fx- i 1) (cdr ns)))))
+  (def- rela-bytes ((rs (list (pair i64 Part))) (m (map str i64)) (acc (list str))) -> str
+    (if (null rs) (bytes-concat acc)
+      (let ((p (cdr (car rs))))
+        (rela-bytes (cdr rs) m
+          (cons (bytes-concat (list (u64 (car (car rs))) (bytes-u32 (part-rtype p)) (bytes-u32 (or (map-get m (part-sym p)) 0))
+                                    (u64 (part-addend p))))
+                acc)))))
+  ;; Header of section i.
+  (def- shdr ((i i64) (type i64) (flags i64) (off i64) (size i64) (link i64) (info i64) (align i64) (entry i64)) -> str
+    (bytes-concat (list (bytes-u32 (name-at i (sections))) (bytes-u32 type) (u64 flags) (u64 0) (u64 off) (u64 size) (bytes-u32 link)
+                        (bytes-u32 info) (u64 align) (u64 entry))))
+
+  ;; True if target has thunks.
+  (def target? ((target str)) -> bool (or (equal target "aarch64-linux") (equal target "x86-64-linux")))
+  ;; True for AArch64. Fails for a target without ELF thunks.
+  (def- arm? ((target str)) -> bool
+    (cond ((equal target "aarch64-linux") t) ((equal target "x86-64-linux") nil)
+          (t (error (cat "abi_thunks: no ELF thunks for target " target)))))
+  ;; ELF object for target with the thunks ts and, for each name in sigs, a trap. A leaf that calls a function outside
+  ;; its module refers to the function's signature mark, xa_leafsig_*, from code that never runs. C functions and thunks
+  ;; have no such marks, so pass the ones that the leaves miss.
+  (def object ((target str) (ts (list Thunk)) (sigs (list str))) -> str
+    (let* ((arm (arm? target))
+           (l (lay (make-laid nil 0 nil nil nil 0) (append ts (traps sigs)) arm))
+           (locals (cons (make-elfsym "" 0 0 0 0 0) (reverse (laid-blocks l))))
+           (defs (append locals (reverse (laid-syms l))))
+           (syms (append defs (reverse (undefined (laid-relocs l) (index defs 0 (map)) nil))))
+           (text (cat (bytes-concat (reverse (laid-code l))) (pad (laid-size l) 8)))
+           (rela (rela-bytes (laid-relocs l) (index syms 0 (map)) nil)) (symtab (sym-bytes syms 0 nil))
+           (strtab (sym-strings syms nil))
+           (heads (section-strings (sections)))
+           (o-rela (fx+ 64 (len text))) (o-sym (fx+ o-rela (len rela))) (o-str (fx+ o-sym (len symtab)))
+           (o-heads (fx+ o-str (len strtab))) (end (fx+ o-heads (len heads))))
+      (bytes-concat
+        (list (hex-bytes "7f 45 4c 46 02 01 01" 0 nil) (zeros 9) (u16 1) (u16 (if arm 183 62)) (bytes-u32 1) (u64 0) (u64 0)
+              (u64 (fx+ end (len (pad end 8)))) (bytes-u32 0) (u16 64) (u16 0) (u16 0) (u16 64) (u16 8) (u16 7)
+              text rela symtab strtab heads (pad end 8)
+              (shdr 0 0 0 0 0 0 0 0 0)
+              (shdr 1 1 6 64 (laid-size l) 0 0 16 0)
+              (shdr 2 4 64 o-rela (len rela) 5 1 8 24)
+              (shdr 3 8 1027 o-rela (laid-tls l) 0 0 16 0)
+              (shdr 4 1 0 o-rela 0 0 0 1 0)
+              (shdr 5 2 0 o-sym (len symtab) 6 (len locals) 8 24)
+              (shdr 6 3 0 o-str (len strtab) 0 0 1 0)
+              (shdr 7 3 0 o-heads (len heads) 0 0 1 0)))))
+  (def- traps ((sigs (list str))) -> (list Thunk)
+    (if (null sigs) nil (cons (make-thunk (symbol (car sigs)) nil 0 (list (x "0f 0b")) (list (a "d4200000"))) (traps (cdr sigs)))))
+
+  ;; ---- Building ----
+
+  ;; Runs argv and returns its output, or fails with what it was for.
+  (def- step! ((what str) (argv (list str))) -> str (!fs-ro !exec) (step-in! what nil argv))
+  (def- step-in! ((what str) (env (list (pair str str))) (argv (list str))) -> str (!fs-ro !exec)
+    (let ((r (sh/exec-timeout 300 env argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "abi_thunks: " what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+  ;; The compiler's name for the system to build for: ALIEN_TARGET, or else this host. A host that the compiler has no
+  ;; name for gives uname's text. target? tells which have thunks.
+  (def target () -> str (!fs-ro !exec)
+    (let ((chosen (sh/getenv-or "ALIEN_TARGET" "")) (host (s/trim (step! "uname" (list "uname" "-sm")))))
+      (cond ((not (equal chosen "")) chosen)
+            ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin") (t host))))
+  ;; The C compiler driver to link with: the text of CC, or the full path of cc, gcc or clang. Nil if this host has none.
+  (def cc () -> (? str) (!fs-ro !exec)
+    (let ((chosen (sh/getenv-or "CC" "")))
+      (if (equal chosen "")
+        (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))
+        chosen)))
+  ;; Links with the compiler driver cc, a program and any arguments of its own, and the arguments args. A driver that isn't in
+  ;; a directory of PATH still finds the assembler and linker next to it.
+  (def link! ((cc (list str)) (args (list str))) -> str (!fs-ro !exec)
+    (if (null cc) (error "abi_thunks: no compiler driver") nil)
+    (step-in! (cat "link with " (car cc))
+      (if (s/contains (car cc) "/") (list (cons "PATH" (cat (sh/getenv-or "PATH" "/usr/bin:/bin") ":" (sh/dirname (car cc))))) nil)
+      (append cc args)))
+  ;; Linker arguments for a shared object without undefined symbols.
+  (def shared () -> (list str) (list "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack" "-ldl" "-lpthread"))
+
+  (def- join ((files (list str)) (acc str)) -> str !fs-ro (if (null files) acc (join (cdr files) (cat acc (read-file (car files))))))
+  ;; Signature marks that the objects refer to and don't define, each once.
+  (def- marks ((objs (list str)) (seen (map str bool))) -> (list str) !fs-ro
+    (if (null objs) nil
+      (match (elf/elf-parse (read-file (car objs)))
+        ((r/Ok file)
+         (let ((found (marks-in (elf/elffile-symtab file) 0 seen))) (append found (marks (cdr objs) (note found seen)))))
+        ((r/Err why) (error (cat "abi_thunks: " (car objs) ": " why))))))
+  (def- marks-in ((syms (vec elf/ElfSym)) (i i64) (seen (map str bool))) -> (list str)
+    (if (fx>= i (len syms)) nil
+      (let* ((y (at syms i)) (name (elf/elfsym-name y)))
+        (if (and (fx= (elf/elfsym-shndx y) 0) (s/starts-with name "xa_leafsig_") (not (map-has seen name)))
+          (cons name (marks-in syms (fx+ i 1) (map-put seen name t)))
+          (marks-in syms (fx+ i 1) seen)))))
+  (def- note ((names (list str)) (seen (map str bool))) -> (map str bool)
+    (if (null names) seen (note (cdr names) (map-put seen (car names) t))))
+  ;; Files that form one Typed Alien-S module, and compiler flags for it.
+  (struct Leaves (srcs (list str)) (flags (list str)))
+  (def leaves ((srcs (list str)) (flags (list str))) -> Leaves
+    (if (null srcs) (error "abi_thunks: leaves needs a source file") (make-leaves srcs flags)))
+
+  ;; Compiles each module, with every symbol hidden, to an object in dir. Returns the objects.
+  (def- compile! ((alien str) (target str) (dir str) (ms (list Leaves)) (i i64)) -> (list str) (!fs !fs-ro !exec)
+    (if (null ms) nil
+      (let* ((m (car ms)) (src (sh/path-join dir (cat "leaves" (str i) ".als"))) (obj (cat src ".o")))
+        (write-file src (join (leaves-srcs m) ""))
+        (step! (cat "compile " (str (leaves-srcs m)))
+          (append (list alien "--target" target "-O2" "--hidden") (append (leaves-flags m) (list "--file" src "--out-obj" obj))))
+        (cons obj (compile! alien target dir (cdr ms) (fx+ i 1))))))
+  ;; Compiles the modules ms and encodes the thunks ts in dir. Returns the objects, which link together.
+  (def objects! ((alien str) (target str) (dir str) (ms (list Leaves)) (ts (list Thunk))) -> (list str) (!fs !fs-ro !exec)
+    (let* ((_arm (arm? target)) (objs (compile! alien target dir ms 0)) (thunks (sh/path-join dir "thunks.o")))
+      (write-file thunks (object target ts (marks objs (map))))
+      (append objs (list thunks))))
+  ;; Links those objects to out with the arguments link. cc is a compiler driver and any arguments of its own.
+  (def build! ((alien str) (cc str) (target str) (dir str) (out str) (ms (list Leaves)) (ts (list Thunk)) (link (list str)))
+      -> bool (!fs !fs-ro !exec)
+    (progn (link! (s/split-ws cc) (append (objects! alien target dir ms ts) (append link (list "-o" out)))) t)))

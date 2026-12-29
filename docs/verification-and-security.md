@@ -1851,7 +1851,7 @@ the approved recovery process.
     [`bench/verify/vlm/run_vlm_host_gates.aln`](../bench/verify/vlm/run_vlm_host_gates.aln) running the live
     `vlm_ffi.aln` Alien driver `check_vlm_ffi.aln`, which calls a separate `--lib` object's
     `export-c` trampolines against Pure-Alien `libalien_vlm_cuda.so`, and the Alien
-    `check_gate_z.aln` MT/NULL-next checks for `gate_z_preload.c` (paired with
+    `check_gate_z.aln` MT/NULL-next checks for `gate_z_preload.als` (paired with
     [`tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`](../tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln) for
     Pure-Alien PTX zero-spill + mock-driver C11 ABI whitebox checks). Lean 4 proves 256-byte static slab
     alignment, non-overlapping region disjointness, admission-bound soundness, macro-patch bijection lift

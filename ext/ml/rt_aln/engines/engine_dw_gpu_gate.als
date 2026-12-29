@@ -1,5 +1,5 @@
 ;;; Freestanding accounting of the DW-GPU Gate Z preload: armed host and CUDA counters, the caller log, the CUPTI buffer
-;;; pool, callback and MEMORY2 classification, and fail-closed flush and drop errors. ext/ml/dw_gpu/dw_gate_z_preload.c
+;;; pool, callback and MEMORY2 classification, and fail-closed flush and drop errors. ext/ml/dw_gpu/dw_gate_z_preload.als
 ;;; calls it from inside malloc and CUPTI callbacks, so nothing here may allocate, call out or take a lock.
 ;;; State words (u64) in the 256-byte slice: [0] armed, [1] host allocs, [2] CUDA allocs, [3] CUPTI on, [4] CUPTI ok,
 ;;; [5] callbacks, [6] MEMORY2 records, [7] CUPTI errors, [8..15] host callers, [16..23] host sizes, [24..27] buffer used

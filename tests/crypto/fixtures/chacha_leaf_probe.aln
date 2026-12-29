@@ -1,6 +1,6 @@
 ;;; Typed Alien-S direct probe of fused ChaCha20-Poly1305 machine-code leaves.
-;;; Compiles freestanding under `build/alien --target {x86-64-none,aarch64-none} -O2 --verify-ir --out-obj`
-;;; and links with the <50 LOC syscall/leaf-call bridge in tests/crypto/fixtures/chacha_leaf_probe.c.
+;;; A state machine without system calls. chacha_leaf_probe_main.als serves its requests, and build_chacha_probe.aln
+;;; builds both for x86-64-linux and aarch64-linux with --verify-ir.
 ;;; Preserves every RFC 8439 reference check, ELF64 symbol/LOAD segment lookup, xorshift64 PRNG stream,
 ;;; disjoint/in-place seal/open/tamper/0xA5 canary assertion, CPUID/XGETBV gating, and --dump-tags output.
 
@@ -1005,7 +1005,7 @@
       (put-u64! ws 296 0)
       (return (call-leaf start-level ws a1)))))
 
-;; Main coroutine entry called by chacha_leaf_probe.c bridge: returns 1(syscall), 2(leaf call), 0(done).
+;; Main coroutine entry called by chacha_leaf_probe_main.als: returns 1(syscall), 2(leaf call), 0(done).
 (def probe_step ((ws (slice u8 mut)) (elf (ptr u8)) (code (ptr u8 mut)) (a1 (ptr u8)) (a2 (ptr u8))) -> i64
   (if (< (len ws) 131072) (return 0))
   (let ((st i64 (load-u64 ws 80)))

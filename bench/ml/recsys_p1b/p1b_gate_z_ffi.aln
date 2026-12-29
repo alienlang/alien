@@ -1,5 +1,5 @@
-;;; bench/ml/p1b_gate_z_ffi.aln -- Harness-only Gate Z FFI bindings to frozen
-;;; bench/ml/vlm/gate_z_preload.c exports (vlm_gate_z_arm, vlm_gate_z_counts,
+;;; bench/ml/p1b_gate_z_ffi.aln -- Harness-only Gate Z FFI bindings to the
+;;; bench/ml/vlm/gate_z_preload.als exports (vlm_gate_z_arm, vlm_gate_z_counts,
 ;;; vlm_gate_z_hook_counts). Linked exclusively into bench_p1b_frontier_pure_aln
 ;;; via --link-exe <bin> --link-dir <dir> --link-lib gate_z_vlm --link-lib cuda
 ;;; --link-lib cublasLt so non-Gate-Z binaries stay 100% free of Gate Z symbols.

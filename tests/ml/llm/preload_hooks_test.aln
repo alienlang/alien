@@ -1,0 +1,177 @@
+#!/usr/bin/env alien-run
+;;; Preload hooks of the diffusion allocation audit, the DW-GPU Gate Z and the VLM Gate Z, run live with LD_PRELOAD.
+;;;   build/alien-run --lib-dir lib tests/ml/llm/preload_hooks_test.aln [DIR]
+;;; With DIR, the libraries and the driver stay there. preload_drivers/hooks_want.txt holds the expected output. It was
+;;; recorded from the C libraries that these replaced, except for what those got wrong or left open: the DW-GPU gate without a
+;;; real function or during a lookup, and the arguments after a CUDA function's own. A host that can't build the libraries
+;;; gets a [SKIP] line.
+
+(import abi_thunks :as th)
+(import elf :as elf)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+
+(def- here () -> str "tests/ml/llm/preload_drivers/")
+(def- step! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-timeout 120 nil argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "preload_hooks: " what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Exported names of the stand-ins, each with the leaf that it is.
+(def- aliases ((prefix str) (rows (list (pair str str)))) -> (list th/Thunk)
+  (if (null rows) nil (cons (th/jump (cat prefix (car (car rows))) (cdr (car rows)) t) (aliases prefix (cdr rows)))))
+(def- cuda () -> (list str)
+  (list "cudaMalloc" "cudaMallocAsync" "cudaHostAlloc" "cudaMallocHost" "cudaHostRegister" "cudaMallocManaged" "cudaMallocPitch"
+        "cuMemAlloc_v2" "cuMemAllocAsync" "cuMemAllocHost_v2" "cuMemHostAlloc" "cuMemHostRegister_v2" "cuMemAllocManaged"
+        "cuMemAllocPitch_v2" "cuMemCreate" "cuMemMap" "cuMemAddressReserve" "cuModuleLoadData" "cuModuleLoadDataEx"))
+(def- cupti () -> (list (pair str str))
+  (list (cons "cuptiSubscribe" "si_subscribe") (cons "cuptiEnableDomain" "si_enable")
+        (cons "cuptiActivityRegisterCallbacks" "si_register") (cons "cuptiActivityEnable" "si_activity")
+        (cons "cuptiActivityGetNextRecord" "si_next") (cons "cuptiActivityFlushAll" "si_flush")
+        (cons "cuptiActivityGetNumDroppedRecords" "si_dropped") (cons "cupti_fire" "si_fire") (cons "cupti_request" "si_request")
+        (cons "cupti_complete" "si_complete")))
+;; What standins.als imports besides C functions. The C library exports its allocator under other names too.
+;; The last name is the version of dlsym in the C library.
+(def- imports () -> (list th/Thunk) (!fs-ro !exec)
+  (append (reals (list (cons "malloc" "__libc_malloc") (cons "calloc" "__libc_calloc") (cons "realloc" "__libc_realloc")
+                       (cons "free" "__libc_free") (cons "memalign" "__libc_memalign") (cons "mmap" "mmap64") (cons "sbrk" "__sbrk")))
+    (list (th/call "si_call") (th/jump "si_errno_at" "__errno_location" nil)
+          (th/addr "si_words_at" "si_words" nil) (th/addr "si_work_at" "si_work" nil) (th/addr "si_get_at" "si_get" nil)
+          (th/names "si_name" (list "malloc" "calloc" "realloc" "free" "aligned_alloc" "mmap" "sbrk" "dl_get" "dlsym" "FAKE_DLSYM" "none" "pool"
+                                    "calloc" "nested" (if (equal (th/target) "x86-64-linux") "GLIBC_2.2.5" "GLIBC_2.17"))))))
+(def- reals ((rows (list (pair str str)))) -> (list th/Thunk)
+  (if (null rows) nil (cons (th/addr (cat "si_real_" (car (car rows))) (cdr (car rows)) nil) (reals (cdr rows)))))
+
+;; Links the stand-ins once for each library, with the exports ts and the functions NAME_get, NAME_set and NAME_words.
+(def- standin! ((alien str) (cc str) (dir str) (file str) (name str) (ts (list th/Thunk))) -> str (!fs !fs-ro !exec)
+  (let ((tmp (sh/path-join dir name)) (out (sh/path-join dir file)))
+    (sh/mkdir-p tmp)
+    (th/build! alien cc (th/target) tmp out
+      (list (th/leaves (list (cat (here) "standins.als"))
+              (list "--verify-ir" "--allow-static-mut" "--allow-extern-leaf"
+                    (cat "si_call:7,si_words_at:0,si_name:1,si_errno_at:0,strcmp:2,getenv:1,dlvsym:3,malloc:1,calloc:2,realloc:2,free:1:void,posix_memalign:3,"
+                         "aligned_alloc:2,mmap:6,sbrk:1,si_real_malloc:0,si_real_calloc:0,si_real_realloc:0,si_real_free:0,"
+                         "si_real_memalign:0,si_real_mmap:0,si_real_sbrk:0,si_work_at:0,si_get_at:0,pthread_create:4,pthread_join:2"))))
+      (append ts (append (aliases name (list (cons "_get" "si_get") (cons "_set" "si_set") (cons "_words" "si_words_at"))) (imports)))
+      (cons (cat "-Wl,-soname," file) (th/shared)))
+    out))
+
+;; Builds the driver, which calls through a thunk like a C program calls through a pointer.
+(def- driver! ((alien str) (cc str) (dir str) (cuda-lib str)) -> str (!fs !fs-ro !exec)
+  (let ((obj (sh/path-join dir "driver.o")) (thunk (sh/path-join dir "driver_call.o")) (exe (sh/path-join dir "hooks_driver")))
+    (step! "compile the driver"
+      (list alien "--target" (th/target) "-O2" "--lib-dir" "lib" "--file" (cat (here) "hooks_driver.aln") "--out-obj" obj))
+    (write-file thunk (th/object (th/target) (list (th/call "drv_call")) nil))
+    (th/link! (s/split-ws cc) (list obj thunk cuda-lib "-Wl,-rpath,$ORIGIN" "-lpthread" "-ldl" "-lm" "-o" exe))
+    exe))
+(def- hooks! ((alien str) (cc str) (script str) (out str)) -> str !exec
+  (progn (step! script (list "env" (cat "ALIEN=" alien) (cat "CC=" cc) "build/alien-run" "--lib-dir" "lib" script out)) out))
+
+;; A run: driver mode, libraries to preload, FAKE_DLSYM, and whether the directory with the stand-in CUPTI is searched.
+(struct Run (label str) (mode str) (preload (list str)) (fake str) (cupti bool))
+(def- runs () -> (list Run)
+  (list (make-run "diffusion audit" "ad" (list "ad.so") "" nil)
+        (make-run "diffusion audit without real functions" "ad-missing" (list "ad.so" "libfakedl.so") "none" nil)
+        (make-run "diffusion audit during the lookup" "ad-lookup" (list "ad.so" "libfakedl.so") "pool" nil)
+        (make-run "diffusion audit, malloc that calls calloc" "ad-nested" (list "ad.so" "libnested.so") "" nil)
+        (make-run "DW-GPU gate" "dw" (list "dw.so") "" nil)
+        (make-run "DW-GPU gate without real functions" "dw-missing" (list "dw.so" "libfakedl.so") "none" nil)
+        (make-run "DW-GPU gate, calloc during its lookup" "dw-lookup" (list "dw.so" "libfakedl.so") "calloc" nil)
+        (make-run "DW-GPU gate, a lookup inside a lookup" "dw-lookup" (list "dw.so" "libfakedl.so") "nested" nil)
+        (make-run "DW-GPU gate without CUPTI" "dw-inject" (list "dw.so") "" nil)
+        (make-run "DW-GPU gate with CUPTI" "dw-cupti" (list "dw.so") "" t)
+        (make-run "VLM gate" "vlm" (list "vlm.so") "" nil)
+        (make-run "VLM gate without real functions" "vlm-missing" (list "vlm.so" "libfakedl.so") "none" nil)))
+(def- in-dir ((dir str) (files (list str))) -> str
+  (if (null files) "" (cat (sh/path-join dir (car files)) (if (null (cdr files)) "" ":") (in-dir dir (cdr files)))))
+(def- command ((dir str) (r Run)) -> (list str)
+  (append (list "env" "-u" "LD_LIBRARY_PATH")
+    (append (if (run-cupti r) (list (cat "LD_LIBRARY_PATH=" (sh/path-join dir "cupti"))) nil)
+      (append (if (equal (run-fake r) "") nil (list (cat "FAKE_DLSYM=" (run-fake r))))
+        (list (cat "LD_PRELOAD=" (in-dir dir (run-preload r))) (sh/path-join dir "hooks_driver") (run-mode r))))))
+
+(def- line-diff ((want (list str)) (got (list str))) -> str
+  (cond ((and (null want) (null got)) "")
+        ((null got) (cat "missing: " (car want)))
+        ((null want) (cat "unexpected: " (car got)))
+        ((equal (car want) (car got)) (line-diff (cdr want) (cdr got)))
+        (t (cat "\n  want " (car want) "\n  got  " (car got)))))
+(def- check! ((dir str) (rs (list Run)) (wants (list str))) -> i64 (!io !exec)
+  (cond ((not (fx= (len rs) (len wants))) (error "preload_hooks: hooks_want.txt doesn't have one part for each run"))
+        ((null rs) 0)
+        (t (let* ((r (car rs)) (got (cons (run-label r) (s/split-lines (s/trim (step! (run-label r) (command dir r))))))
+                  (d (line-diff (s/split-lines (s/trim (car wants))) got)))
+             (if (equal d "") nil (error (cat "preload_hooks: " (run-label r) ": " d)))
+             (print (cat "[PASS] " (run-label r) ": " (str (fx- (len got) 1)) " lines"))
+             (check! dir (cdr rs) (cdr wants))))))
+
+;; ---- the finished libraries ----
+
+;; Some hooks of each library.
+(def- hooked () -> (list (pair str (list str)))
+  (list (cons "ad.so" (list "malloc" "calloc" "realloc" "posix_memalign" "aligned_alloc" "mmap" "sbrk" "free"))
+        (cons "dw.so" (append (list "malloc" "calloc" "mmap" "ag_gatez_arm") (cuda)))
+        (cons "vlm.so" (list "cudaMalloc" "cuMemMap" "vlm_gate_z_arm"))))
+;; Requires that every section with code or data in the library so has a name, and that its .text holds each function of names.
+;; Tools find a hook by the name of its section.
+(def- check-text! ((so str) (names (list str))) -> nil !fs-ro
+  (match (elf/elf-parse (read-file so))
+    ((r/Err why) (error (cat "preload_hooks: " so ": " why)))
+    ((r/Ok file)
+     (progn (each-section! so (elf/elffile-shdrs file) 1)
+            (each-hook! so (elf/elffile-shdrs file) (elf/elffile-symtab file) names)))))
+(def- each-section! ((so str) (hs (vec elf/ElfShdr)) (i i64)) -> nil
+  (cond ((fx>= i (len hs)) nil)
+        ((equal (elf/elfshdr-name (at hs i)) "") (error (cat "preload_hooks: " so ": section " (str i) " has no name")))
+        (t (each-section! so hs (fx+ i 1)))))
+(def- each-hook! ((so str) (hs (vec elf/ElfShdr)) (syms (vec elf/ElfSym)) (names (list str))) -> nil
+  (if (null names) nil
+    (let ((sec (section-of syms (car names) 0)))
+      (if (and (fx> sec 0) (fx< sec (len hs)) (equal (elf/elfshdr-name (at hs sec)) ".text")) nil
+        (error (cat "preload_hooks: " so ": " (car names) " isn't in .text")))
+      (each-hook! so hs syms (cdr names)))))
+;; Section number of the function name, or 0.
+(def- section-of ((syms (vec elf/ElfSym)) (name str) (i i64)) -> i64
+  (cond ((fx>= i (len syms)) 0)
+        ((and (equal (elf/elfsym-name (at syms i)) name) (fx= (elf/elfsym-type (at syms i)) 2)) (elf/elfsym-shndx (at syms i)))
+        (t (section-of syms name (fx+ i 1)))))
+;; Requires that objdump -d -j .text shows each function of names in the library so.
+(def- check-objdump! ((objdump str) (so str) (names (list str))) -> nil !exec
+  (all-shown! so (step! "objdump" (list objdump "-d" "-j" ".text" so)) names))
+(def- all-shown! ((so str) (text str) (names (list str))) -> nil
+  (cond ((null names) nil)
+        ((s/contains text (cat "<" (car names) ">:\n")) (all-shown! so text (cdr names)))
+        (t (error (cat "preload_hooks: objdump -j .text of " so " doesn't show " (car names))))))
+(def- check-libraries! ((dir str) (libs (list (pair str (list str)))) (objdump (? str))) -> nil (!io !fs-ro !exec)
+  (if (null libs)
+    (print (if (null objdump) "[SKIP] preload_hooks: hooks in the output of objdump: objdump not found"
+             "[PASS] objdump -j .text shows the hooks of all three libraries"))
+    (let ((so (sh/path-join dir (car (car libs)))) (names (cdr (car libs))))
+      (check-text! so names)
+      (if (null objdump) nil (check-objdump! objdump so names))
+      (check-libraries! dir (cdr libs) objdump))))
+
+(def- build! ((alien str) (cc str) (dir str)) -> str (!fs !fs-ro !exec)
+  (sh/mkdir-p (sh/path-join dir "cupti"))
+  (hooks! alien cc "ext/ml/diffusion/build_interpose.aln" (sh/path-join dir "ad.so"))
+  (hooks! alien cc "ext/ml/dw_gpu/build_gate_z.aln" (sh/path-join dir "dw.so"))
+  (hooks! alien cc "bench/ml/vlm/build_gate_z.aln" (sh/path-join dir "vlm.so"))
+  (standin! alien cc dir "cupti/libcupti.so" "cupti" (aliases "" (cupti)))
+  (standin! alien cc dir "libfakedl.so" "dl" (list (th/jump "dlsym" "si_dlsym" t)))
+  (standin! alien cc dir "libnested.so" "nested" (list (th/jump "malloc" "si_nested" t)))
+  (driver! alien cc dir
+    (standin! alien cc dir "libcudastandin.so" "cuda" (cons (th/jump "si_run_threads" "si_threads" t) (th/hooks "si_cuda" (cuda))))))
+
+;; Builds everything in dir with the compiler driver cc, and runs all modes.
+(def- suite! ((cc str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (build! (sh/getenv-or "ALIEN" "build/alien") cc dir)
+  (check-libraries! dir (hooked) (sh/which "objdump"))
+  (check! dir (runs) (cdr (s/split-str (cat "\n" (read-file (cat (here) "hooks_want.txt"))) "\n== ")))
+  (print "PRELOAD_HOOKS_OK")
+  0)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (th/cc)) (args (cdr (sys-argv))))
+    (cond ((not (th/target? (th/target))) (progn (print (cat "[SKIP] preload_hooks: no thunks for " (th/target))) 0))
+          ((null cc) (progn (print "[SKIP] preload_hooks: cc, gcc and clang not found") 0))
+          ((null args) (sh/with-temp-dir "preload_hooks" (lambda ((dir str)) -> i64 (suite! cc dir))))
+          (t (suite! cc (car args))))))

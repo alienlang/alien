@@ -1,0 +1,24 @@
+#!/usr/bin/env alien-run
+;;; Builds the objects of the ChaCha20-Poly1305 leaf probe, a program without a C library. Run it from the repository root:
+;;;   build/alien-run --lib-dir lib tests/crypto/fixtures/build_chacha_probe.aln TARGET DIR
+;;; TARGET is x86-64-linux or aarch64-linux. Afterwards link every .o file in DIR with -nostdlib -static. ALIEN
+;;; names the compiler.
+
+(import abi_thunks :as th)
+(import sh :as sh)
+
+(def- thunks () -> (list th/Thunk)
+  (list (th/start "_start" "probe_main") (th/leaf-call "probe_call") (th/cpuid "probe_cpuid") (th/xgetbv "probe_xcr0")
+        (th/addr "probe_ws_at" "probe_ws" nil) (th/addr "probe_tc_at" "probe_tc" nil)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (fx= (len args) 2) nil (error "usage: build_chacha_probe.aln TARGET DIR"))
+    (sh/mkdir-p (nth 1 args))
+    (th/objects! (sh/getenv-or "ALIEN" "build/alien") (nth 0 args) (nth 1 args)
+      (list (th/leaves (list "tests/crypto/fixtures/chacha_leaf_probe.aln") (list "--verify-ir"))
+            (th/leaves (list "tests/crypto/fixtures/chacha_leaf_probe_main.als")
+              (list "--verify-ir" "--allow-static-mut" "--allow-syscall" "--allow-extern-leaf"
+                    "probe_step:6,probe_call:3,probe_cpuid:2,probe_xcr0:0,probe_ws_at:0,probe_tc_at:0")))
+      (thunks))
+    0))

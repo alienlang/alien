@@ -1,15 +1,13 @@
-;;; check_gate_z.aln -- GPU-free whitebox checks for bench/ml/vlm/gate_z_preload.c.
+;;; check_gate_z.aln -- GPU-free whitebox checks for bench/ml/vlm/gate_z_preload.als.
 ;;;
-;;; run_vlm_host_gates.aln compiles the interposer itself with ThreadSanitizer or with
-;;; AddressSanitizer and UndefinedBehaviorSanitizer, then links this driver against it twice.
+;;; run_vlm_host_gates.aln builds the interposer so that ThreadSanitizer sees its atomics, or
+;;; plainly for a binary with AddressSanitizer, and links this driver against it twice.
 ;;; The multithreaded binary also links the mock-next shared library, and its workers live in
 ;;; check_gate_z_workers.aln because foreign pthreads need a library object. The other binary
 ;;; links no next library at all and takes the "no-next" argument, so every hook must fail
-;;; closed there. Nothing about the interposer moves into Alien: it's still the same C object,
-;;; carrying the same sanitizer instrumentation, resolving the same symbols at run time. That
-;;; instrumentation covers the interposer alone, because the Alien driver, workers and mock next
-;;; library carry none of it and a race inside those objects wouldn't be reported. Neither side
-;;; plants callee-saved register sentinels either, so these checks don't prove that a hook or a
+;;; closed there. ThreadSanitizer covers the interposer alone, because the Alien driver, workers
+;;; and mock next library carry none of it and a race inside those objects wouldn't be reported.
+;;; Neither side plants callee-saved register sentinels either, so these checks don't prove that a hook or a
 ;;; trampoline hands a C caller's saved registers back intact. The old C driver kept no sentinels
 ;;; of its own, which means the loss is the incidental coverage its compiler supplied.
 

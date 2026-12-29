@@ -1,0 +1,42 @@
+#!/usr/bin/env alien-run
+;;; Builds the allocation audit of ad_malloc_interpose.als. Run it from the repository root:
+;;;   build/alien-run --lib-dir lib ext/ml/diffusion/build_interpose.aln OUT.so [PREFIX INSIDE]
+;;; With prefixes it makes a copy for test_interpose.aln. The names of all exported functions start with PREFIX, so the
+;;; copy replaces nothing, and names that start with INSIDE export its state, its pool, its thread-local depth, its caller
+;;; filter and a malloc call from inside it. ALIEN and CC name the tools.
+
+(import abi_thunks :as th)
+(import sh :as sh)
+
+;; The 7 families in the order of their numbers.
+(def- families () -> (list str) (list "malloc" "calloc" "realloc" "posix_memalign" "aligned_alloc" "mmap" "sbrk"))
+
+(def- prefixed ((p str) (ns (list str))) -> (list str) (if (null ns) nil (cons (cat p (car ns)) (prefixed p (cdr ns)))))
+;; Exported functions, under names that start with p, or with guard for the audit's own.
+(def- exports ((p str) (guard str)) -> (list th/Thunk)
+  (append (th/hooks "ad_hook" (prefixed p (families)))
+    (list (th/jump (cat p "free") "ad_s_free" t) (th/jump (cat guard "reset_and_arm") "ad_s_reset_and_arm" t)
+          (th/jump (cat guard "disarm") "ad_s_disarm" t) (th/jump (cat guard "hits") "ad_s_hits" t))))
+;; What the leaves import besides C functions.
+(def- imports () -> (list th/Thunk)
+  (list (th/jump "ad_errno_at" "__errno_location" nil) (th/call "ad_call") (th/tls "ad_tls" 40 nil)
+        (th/addr "ad_pool_at" "ad_pool" nil) (th/names "ad_name" (append (families) (list "free")))))
+;; What a copy exports besides.
+(def- inside ((p str) (malloc str)) -> (list th/Thunk)
+  (list (th/addr (cat p "state") "ad_state" t) (th/addr (cat p "pool") "ad_pool" t) (th/jump (cat p "tls_hook") "ad_tls" t)
+        (th/jump (cat p "is_driver_lib") "ad_ia_is_driver_lib" t) (th/wrap (cat p "malloc_here") malloc 1)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (n (len args))
+         (ths (cond ((fx= n 1) (exports "" "ad_host_alloc_guard_"))
+                    ((fx= n 3) (append (exports (nth 1 args) (nth 1 args)) (inside (nth 2 args) (cat (nth 1 args) "malloc"))))
+                    (t (error "usage: build_interpose.aln OUT.so [PREFIX INSIDE]")))))
+    (sh/with-temp-dir "ad_interpose"
+      (lambda ((dir str)) -> i64
+        (th/build! (sh/getenv-or "ALIEN" "build/alien") (sh/getenv-or "CC" "cc") (th/target) dir (car args)
+          (list (th/leaves (list "ext/ml/rt_aln/engines/engine_diffusion_interpose.als" "ext/ml/diffusion/ad_malloc_interpose.als")
+                  (list "--verify-ir" "--allow-static-mut" "--allow-extern-leaf"
+                        "dlsym:2,dladdr:2,strlen:1,ad_errno_at:0,ad_call:7,ad_tls:0,ad_pool_at:0,ad_name:1")))
+          (append ths (imports))
+          (th/shared))
+        0))))

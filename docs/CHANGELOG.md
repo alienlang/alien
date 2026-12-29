@@ -22,6 +22,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - A C function may overwrite the words that carried its stack arguments, so `--verify-ir` forgets them at the call and refuses to read
     one back, also as a saved register. They may not reach the saved frame pointer or the return address. A frame address in a register
     that a called leaf leaves alone still counts as one after the call.
+- **Preload libraries without C:** The allocation audits of diffusion, DW-GPU and VLM and the ChaCha20-Poly1305 leaf probe are
+  Typed Alien-S now. `lib/devtools_mods/abi_thunks.aln` encodes the few instructions that a leaf can't express as an ELF
+  object for x86-64 and AArch64 Linux, and refuses what they can't hold. The DW-GPU gate no longer calls a null pointer when
+  `dlsym` doesn't find a function, and a `calloc` during a lookup gets a block of its own size or fails. As in the C version,
+  the DW-GPU gate doesn't intercept `free` or `realloc` on such a block, so `dlsym` must not pass one to them. The diffusion
+  audit takes its blocks back.
 - The AlienDB guide says that `db.storage` can't take a checkpoint of more than 64 MiB, which can be 15 MiB of text in
   small rows, and that such a database doesn't open again after a crash in the middle of a WAL write. It shows how to
   read the complete transactions from it. The database design points to the known problems of change streams and

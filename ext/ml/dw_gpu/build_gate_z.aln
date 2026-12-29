@@ -1,0 +1,46 @@
+#!/usr/bin/env alien-run
+;;; Builds the Gate Z preload library of dw_gate_z_preload.als. Run it from the repository root:
+;;;   build/alien-run --lib-dir lib ext/ml/dw_gpu/build_gate_z.aln OUT.so
+;;; ALIEN and CC name the tools.
+
+(import abi_thunks :as th)
+(import sh :as sh)
+
+;; Hooked functions: 9 of the C library, then 19 of CUDA.
+(def- hooked () -> (list str)
+  (list "malloc" "calloc" "realloc" "posix_memalign" "aligned_alloc" "memalign" "valloc" "pvalloc" "mmap"
+        "cudaMalloc" "cudaMallocAsync" "cudaHostAlloc" "cudaMallocHost" "cudaHostRegister" "cudaMallocManaged" "cudaMallocPitch"
+        "cuMemAlloc_v2" "cuMemAllocAsync" "cuMemAllocHost_v2" "cuMemHostAlloc" "cuMemHostRegister_v2" "cuMemAllocManaged"
+        "cuMemAllocPitch_v2" "cuMemCreate" "cuMemMap" "cuMemAddressReserve" "cuModuleLoadData" "cuModuleLoadDataEx"))
+;; What the CUPTI monitor loads and looks up, and the name of an unknown caller.
+(def- lookups () -> (list str)
+  (list "libcupti.so" "libcupti.so.13" "libcupti.so.12"
+        "cuptiSubscribe" "cuptiEnableDomain" "cuptiActivityRegisterCallbacks" "cuptiActivityEnable"
+        "cuptiActivityGetNextRecord" "cuptiActivityFlushAll" "cuptiActivityGetNumDroppedRecords" "?"))
+;; The gate's own functions, which are ag_gatez_NAME for leaf dw_s_NAME.
+(def- controls ((ns (list str))) -> (list th/Thunk)
+  (if (null ns) nil (cons (th/jump (cat "ag_gatez_" (car ns)) (cat "dw_s_" (car ns)) t) (controls (cdr ns)))))
+
+(def- thunks () -> (list th/Thunk)
+  (append (th/hooks "dw_hook" (hooked))
+    (append (controls (list "arm" "host_allocs" "cuda_allocs" "host_caller" "host_size" "host_caller_so" "cupti_init" "cupti_arm"
+                            "cupti_inject_rc" "cupti_cbs" "cupti_mem2" "cupti_errs"))
+      (list (th/call "dw_call") (th/tls "dw_tls" 40 nil) (th/jump "dw_errno_at" "__errno_location" nil)
+            (th/names "dw_name" (append (hooked) (lookups)))
+            (th/addr "dw_boot_at" "dw_boot" nil) (th/addr "dw_bufs_at" "dw_bufs" nil)
+            (th/addr "dw_on_request_at" "dw_on_request" nil) (th/addr "dw_on_complete_at" "dw_on_complete" nil)
+            (th/addr "dw_on_call_at" "dw_on_call" nil)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (sh/with-temp-dir "dw_gate_z"
+      (lambda ((dir str)) -> i64
+        (th/build! (sh/getenv-or "ALIEN" "build/alien") (sh/getenv-or "CC" "cc") (th/target) dir
+          (if (fx= (len args) 1) (car args) (error "usage: build_gate_z.aln OUT.so"))
+          (list (th/leaves (list "ext/ml/rt_aln/engines/engine_dw_gpu_gate.als" "ext/ml/dw_gpu/dw_gate_z_preload.als")
+                  (list "--verify-ir" "--allow-static-mut" "--allow-extern-leaf"
+                        (cat "dlsym:2,dlopen:2,dladdr:2,dw_call:7,dw_tls:0,dw_errno_at:0,dw_name:1,dw_boot_at:0,dw_bufs_at:0,"
+                             "dw_on_request_at:0,dw_on_complete_at:0,dw_on_call_at:0"))))
+          (thunks)
+          (th/shared))
+        0))))

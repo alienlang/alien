@@ -1,8 +1,8 @@
-;;; ext/ml/diffusion/test_interpose.aln -- Pure-Alien host unit & LD_PRELOAD tests for ad_malloc_interpose.c.
+;;; ext/ml/diffusion/test_interpose.aln -- Pure-Alien host unit & LD_PRELOAD tests for ad_malloc_interpose.als.
 ;;;
-;;; Retires test_interpose.c (152 C LOC). Links against libad_interpose_ut.so, a copy of the interposer compiled with
-;;; AD_INTERPOSE_UT and its libc symbols renamed (malloc -> ad_ut_malloc, ...), so bootstrap overflow, re-entrancy and
-;;; boot-pool realloc behavior are tested directly through the real wrappers while white-box accessors expose the
+;;; Retires test_interpose.c (152 C LOC). Links against libad_interpose_ut.so, a copy of the interposer that
+;;; build_interpose.aln makes with its libc symbols renamed (malloc -> ad_ut_malloc, ...), so bootstrap overflow,
+;;; re-entrancy and boot-pool realloc behavior are tested directly through the real wrappers while white-box accessors expose the
 ;;; state words (armed@0, init@8, boot_off@16, hits@24..), the 64 KiB boot pool and the thread-local recursion guard.
 ;;; Section 7 drives the PRODUCTION interposer (libad_malloc_interpose.so, LD_PRELOAD) through probe DSOs that call the real
 ;;; malloc/free: one named libcuda.probe.so (excluded, 0 hits) and one ordinary caller (1 hit), errno preserved in both.
@@ -202,7 +202,7 @@
 (def- chk-lib ((path str) (want i64)) -> i64 (!io !ffi)
   (chk (fx= (ut-is-driver-lib path (len path)) want) (cat "is_driver_lib(\"" path "\") == " (str want))))
 
-;; Section 5: libcuda/libcupti caller filter, called with exactly (path, len) like the C glue does.
+;; Section 5: libcuda/libcupti caller filter, called with exactly (path, len) like the hooks do.
 (def- sec-driver-filter () -> i64 (!io !ffi)
   (+ (chk-lib "libcuda.so.1" 1) (chk-lib "/usr/lib64/libcuda.so.1" 1) (chk-lib "libcuda.mock.so" 1)
      (chk-lib "libcuda." 1) (chk-lib "libcupti.so.12" 1) (chk-lib "/usr/lib64/libcupti.so.12" 1)

@@ -1,5 +1,5 @@
 ;;; Freestanding policy of the diffusion LD_PRELOAD allocation audit: one-time resolver state, the armed window, hit
-;;; counters, the bootstrap pool and the driver caller filter. ext/ml/diffusion/ad_malloc_interpose.c calls it from inside
+;;; counters, the bootstrap pool and the driver caller filter. ext/ml/diffusion/ad_malloc_interpose.als calls it from inside
 ;;; malloc, so nothing here may allocate, call out or take a lock.
 ;;; State words (u64) in the 128-byte slice: [0] armed, [1] init (0 uninit, 1 resolving, 2 ready), [2] boot_off, [3..9] hits.
 
@@ -114,19 +114,26 @@
   (return (* n sz)))
 
 ;; Copies a bootstrap realloc within the pool: at most sz bytes, and never past the new block when
-;; it follows the old one, nor past the pool end. Returns the byte count copied.
+;; it follows the old one, nor past the pool end. So no byte is written before it is read, in whatever order the blocks
+;; lie. Returns the byte count copied.
 (def ad_ia_boot_copy ((pool (slice u8 mut)) (p i64) (np i64) (sz i64)) -> i64
   (let* ((avail i64 (- (if (> np p) np (len pool)) p))
-         (n i64 (if (u< sz avail) sz avail)))
-    (slice-memmove! pool np pool p n)
+         (n i64 (if (u< sz avail) sz avail))
+         (i i64 0))
+    (while (< i n)
+      (put! pool (+ np i) (at pool (+ p i)))
+      (set! i (+ i 1)))
     (return n)))
 
-;; Copies a bootstrap block out to a real allocation, clamped unsigned to the pool end. The caller
-;; caps the destination slice at the pool size, so its length is always a valid non-negative bound.
-(def ad_ia_pool_copy_out ((dst (slice u8 mut)) (pool (slice u8)) (p i64)) -> i64
+;; Copies a bootstrap block at p out to the room bytes at dst, clamped unsigned to the pool end. dst is an address from the
+;; real allocator, so it arrives as a pointer: a leaf can't make a writable slice of one.
+(def ad_ia_pool_copy_out ((dst (ptr u8 mut)) (room i64) (pool (slice u8)) (p i64)) -> i64
   (if (or (< p 0) (> p (len pool)))
     (return 0))
   (let* ((avail i64 (- (len pool) p))
-         (n i64 (if (u< (len dst) avail) (len dst) avail)))
-    (slice-memmove! dst 0 pool p n)
+         (n i64 (if (u< room avail) room avail))
+         (i i64 0))
+    (while (< i n)
+      (ptr-put-u8! dst i (at pool (+ p i)))
+      (set! i (+ i 1)))
     (return n)))
