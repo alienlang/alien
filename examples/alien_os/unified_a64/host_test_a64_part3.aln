@@ -799,13 +799,15 @@
   ;; 7=truncated 24B RESP_OK_DISPLAY_INFO(-10), 8=24B RESP_ERR_UNSPEC on DISPLAY_INFO(-10).
   (def- mock-vgpu-loop ((mmio int) (dma int) (ctrl int) (seen i64)) -> i64 !ffi
     (cond
-      ((not (fx= (a/rd32 ctrl 0) 0)) seen)
+      ((not (fx= (ffi-atomic-load-acq-u32 ctrl 0) 0)) seen)
       ((fx= (a/rd32 mmio 68) 0) (mock-vgpu-loop mmio dma ctrl seen))
       (t
        (let ((aidx (a/rd16 dma 258)))
          (if (fx= aidx seen)
            (mock-vgpu-loop mmio dma ctrl seen)
-           (let* ((cmd (a/rd32 dma 1024))
+           (let* (;; Read command and mode only after observing the published avail.idx.
+                  (_ (ffi-atomic-fence!))
+                  (cmd (a/rd32 dma 1024))
                   (fl (a/rd32 dma 1028))
                   (fid (a/rd64 dma 1032))
                   (mode (a/rd32 ctrl 8))
@@ -839,14 +841,27 @@
              (a/wr32 dma uoff 0)
              (a/wr32 dma (fx+ uoff 4) rlen)
              (a/wr32 mmio 96 1)
+             ;; Publish the response and used entry before advancing used.idx.
+             (ffi-atomic-fence!)
              (ffi-write-u16 dma 514 nseen)
              (mock-vgpu-loop mmio dma ctrl nseen)))))))
 
-  ;; Actor entry point for mock VirtIO-GPU worker thread.
+  ;; Fail instead of waiting forever if a device mock exits without reporting.
+  (def- await-mock-report ((what str)) -> i64 !actors
+    (let ((reply (recv-timeout 5000)))
+      (if (null reply) (error (cat "timed out waiting for " what)) (cdr reply))))
+
+  ;; Signal readiness before accepting requests, then report the count at shutdown.
   (def- mock-vgpu-actor ((parent (pid i64)) (mmio int) (dma int) (ctrl int)) -> i64 (!ffi !actors)
+    (send parent -1)
     (let ((n (mock-vgpu-loop mmio dma ctrl 0)))
       (send parent n)
       n))
+
+  ;; Keep actor startup out of the production poll budget.
+  (def- start-mock-vgpu ((mmio int) (dma int) (ctrl int)) -> bool (!ffi !actors)
+    (spawn mock-vgpu-actor (list (self) mmio dma ctrl))
+    (if (fx= (await-mock-report "GPU mock readiness") -1) t (error "expected GPU mock readiness")))
 
   ;; Writes one 36-byte VIRTIO_SND_R_PCM_INFO response at dma[off..off+36) per mode:
   ;; 0/7/10=valid, 1..5=invalid cap fields, 8=4B NOT_SUPP(0x8002), 9=4B OK with zeroed payload.
@@ -918,7 +933,7 @@
   ;; Actor startup is not part of the production device's bounded poll budget.
   (def- start-mock-vsnd ((mmio int) (dma int) (ctrl int)) -> bool (!ffi !actors)
     (spawn mock-vsnd-actor (list (self) mmio dma ctrl))
-    (if (= (recv) -1) t (error "expected sound mock readiness")))
+    (if (fx= (await-mock-report "sound mock readiness") -1) t (error "expected sound mock readiness")))
 
   ;; Tail-recursive spin helper before clearing mmio[112] (Status) to 0.
   (def- spin-clear-mmio ((mmio int) (rem i64)) -> i64 !ffi
@@ -1068,7 +1083,7 @@
            (_ (ffi-memset mmio 0 512)) (_ (ffi-memset dma 0 8192))
            (_ (ffi-memset st 0 16)) (_ (ffi-memset ctrl 0 64))
            (_ (a/wr32 mmio 16 1)) (_ (a/wr32 mmio 52 8)) (_ (a/wr32 ctrl 24 1))
-           (_ (spawn mock-vgpu-actor (list (self) mmio dma ctrl)))
+           (_ (start-mock-vgpu mmio dma ctrl))
            (n (a/chk! n (and (= (a/vgpu-init-and-scanout mmio 512 dma 8192 dpa fb 4096 fpa st 16 16 16) 0)
                              (= (a/rd16 st 0) 6) (= (a/rd16 st 2) 6) (= (a/rd32 st 4) 5)
                              (= (ffi-read-u8 st 12) 0) (= (a/rd32 ctrl 24) 1))
@@ -1102,8 +1117,8 @@
                              (= (a/rd16 st 0) 17) (= (a/rd16 st 2) 17))
                       "22e2: mismatched fence_id in response rejected (-16)"))
            ;; Stop mock GPU actor and verify timeout poisons state (-3 -> -5)
-           (_ (a/wr32 ctrl 0 1))
-           (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! ctrl 0 1))
+           (_ (await-mock-report "GPU mock shutdown"))
            (n (a/chk! n (and (= (a/vgpu-flush-rect mmio 512 dma 8192 dpa st 16 0 0 4 4 16 16) -3)
                              (= (ffi-read-u8 st 12) 1)
                              (= (a/vgpu-flush-rect mmio 512 dma 8192 dpa st 16 0 0 4 4 16 16) -5))
@@ -1247,7 +1262,7 @@
                              (= (a/rd16 st 8) 2) (= (a/rd16 st 10) 2))
                       "22e4: production vsnd_tx_frame rejects non-OK TX status 0x8003 (-24) & commits state"))
            (_ (ffi-atomic-store-rel-u32! ctrl 0 1))
-           (_ (recv))
+           (_ (await-mock-report "sound mock shutdown"))
            ;; media_probe_all: rejects short 64B out_counts / short out_evt; K0 no-op; 2 Inputs get live state + idle poll
            (_ (ffi-memset mwin 0 16384)) (_ (ffi-memset rdma 170 262144))
            (_ (ffi-memset fb 170 262144)) (_ (ffi-memset cnts 255 208)) (_ (ffi-memset pevt 0 8))
@@ -1304,23 +1319,23 @@
            ;; Truncated 24B RESP_OK_DISPLAY_INFO rejected (-10) + reset + poisoned; 24B error -> -10
            (_ (ffi-memset mmio 0 512)) (_ (ffi-memset dma 0 8192))
            (_ (a/wr32 mmio 16 1)) (_ (a/wr32 mmio 52 8)) (_ (a/wr32 ctrl 8 7)) (_ (a/wr32 ctrl 24 1))
-           (_ (spawn mock-vgpu-actor (list (self) mmio dma ctrl)))
+           (_ (start-mock-vgpu mmio dma ctrl))
            (n (a/chk! n (and (= (a/vgpu-init-and-scanout mmio 512 dma 8192 dpa fb 4096 fpa st 16 16 16) -10)
                              (= (a/rd32 mmio 112) 0) (= (ffi-read-u8 st 12) 1)
                              (= (a/vgpu-flush-rect mmio 512 dma 8192 dpa st 16 0 0 4 4 16 16) -5))
                       "22e5: truncated 24B RESP_OK_DISPLAY_INFO fails GPU init (-10), resets, poisons"))
-           (_ (a/wr32 ctrl 0 1)) (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! ctrl 0 1)) (_ (await-mock-report "GPU mock shutdown"))
            (_ (ffi-memset mmio 0 512)) (_ (ffi-memset dma 0 8192)) (_ (ffi-memset ctrl 0 64))
            (_ (a/wr32 mmio 16 1)) (_ (a/wr32 mmio 52 8)) (_ (a/wr32 ctrl 8 8)) (_ (a/wr32 ctrl 24 1))
-           (_ (spawn mock-vgpu-actor (list (self) mmio dma ctrl)))
+           (_ (start-mock-vgpu mmio dma ctrl))
            (n (a/chk! n (and (= (a/vgpu-init-and-scanout mmio 512 dma 8192 dpa fb 4096 fpa st 16 16 16) -10)
                              (= (a/rd32 mmio 112) 0) (= (ffi-read-u8 st 12) 1))
                       "22e5: 24B RESP_ERR_UNSPEC on DISPLAY_INFO returns -10 cleanly, resets, poisons"))
-           (_ (a/wr32 ctrl 0 1)) (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! ctrl 0 1)) (_ (await-mock-report "GPU mock shutdown"))
            ;; Live GPU: unfenced error -> -16 (+1), wrong-fid error -> -16 (+1), fence wrap 0xfffffffe->0xffffffff->1
            (_ (ffi-memset mmio 0 512)) (_ (ffi-memset dma 0 8192)) (_ (ffi-memset ctrl 0 64))
            (_ (a/wr32 mmio 16 1)) (_ (a/wr32 mmio 52 8)) (_ (a/wr32 ctrl 24 1))
-           (_ (spawn mock-vgpu-actor (list (self) mmio dma ctrl)))
+           (_ (start-mock-vgpu mmio dma ctrl))
            (n (a/chk! n (= (a/vgpu-init-and-scanout mmio 512 dma 8192 dpa fb 4096 fpa st 16 16 16) 0)
                       "22e5: GPU happy init succeeds before live error/wrap tests"))
            (_ (a/wr32 ctrl 8 5))
@@ -1335,7 +1350,7 @@
            (n (a/chk! n (and (= (a/vgpu-flush-rect mmio 512 dma 8192 dpa st 16 0 0 4 4 16 16) 0)
                              (= (a/rd32 st 4) 1) (= (a/rd32 ctrl 24) 1))
                       "22e5: GPU fence_id wraps cleanly 0xfffffffe -> 0xffffffff -> 1 without skipping"))
-           (_ (a/wr32 ctrl 0 1)) (_ (recv)))
+           (_ (ffi-atomic-store-rel-u32! ctrl 0 1)) (_ (await-mock-report "GPU mock shutdown")))
       (ffi-free-buf ctrl 64) (ffi-free-buf st 16) (ffi-free-buf fb 8192)
       (ffi-free-buf dma 8192) (ffi-free-buf mmio 512)
       n))
@@ -1343,7 +1358,7 @@
   ;; Tight loop clearing flat-RAM QueueReady (mmio[68]) until ctrl[0] != 0 so Sound's q0/q1/q2 setup
   ;; sees banked-register QueueReady == 0 during host-RAM media_probe_all tests.
   (def- qready-clear-loop ((mmio int) (ctrl int)) -> i64 !ffi
-    (if (not (fx= (ffi-read-u16 ctrl 0) 0)) 1
+    (if (not (fx= (ffi-atomic-load-acq-u32 ctrl 0) 0)) 1
       (progn
         (ffi-write-u16 mmio 68 0) (ffi-write-u16 mmio 68 0)
         (ffi-write-u16 mmio 68 0) (ffi-write-u16 mmio 68 0)
@@ -1387,7 +1402,9 @@
            (_ (start-mock-vsnd smmio sdma pctrl))
            (rc7 (probe-vsnd-until-pcm-info mwin rdma fb cnts pevt pctrl 50000))
            (pcm7 (a/rd32 pctrl 16))
-           (_ (ffi-atomic-store-rel-u32! pctrl 0 1)) (_ (recv)) (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! pctrl 0 1))
+           (_ (await-mock-report "first sound test worker shutdown"))
+           (_ (await-mock-report "second sound test worker shutdown"))
            (n (a/chk! n0 (and (= rc7 0) (= pcm7 1) (= (a/rd64 cnts 16) 0)
                               (= (a/rd64 cnts 40) 1) (= (ffi-read-u8 cnts 204) 1))
                       (cat "22e6b: live media_probe_all rejects streams=1 4B S_OK PCM_INFO on QEMU VendorID (rc7="
@@ -1399,7 +1416,9 @@
            (_ (start-mock-vsnd smmio sdma pctrl))
            (rc0 (probe-vsnd-until-pcm-info mwin rdma fb cnts pevt pctrl 50000))
            (pcm0 (a/rd32 pctrl 16))
-           (_ (ffi-atomic-store-rel-u32! pctrl 0 1)) (_ (recv)) (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! pctrl 0 1))
+           (_ (await-mock-report "first sound test worker shutdown"))
+           (_ (await-mock-report "second sound test worker shutdown"))
            (n (a/chk! n (and (= rc0 1) (= pcm0 1) (= (a/rd64 cnts 16) 1)
                              (= (a/rd64 cnts 40) 1) (= (ffi-read-u8 cnts 204) 0))
                       (cat "22e6b: live media_probe_all accepts streams=1 36B PCM_INFO on QEMU VendorID (rc0="
@@ -1462,7 +1481,7 @@
            (n (a/chk! n (and (= (a/vsnd-run-pcm mmio 512 dma 8192 dpa st 16) -29)
                              (= (ffi-read-u8 st 12) 2))
                       "22e6b: opt-in state[12]=2 + non-QEMU VendorID rejects used.len=4 S_OK (-29)"))
-           (_ (ffi-atomic-store-rel-u32! ctrl 0 1)) (_ (recv))
+           (_ (ffi-atomic-store-rel-u32! ctrl 0 1)) (_ (await-mock-report "sound mock shutdown"))
            ;; Failed init (arg error or streams==0) with opt-in bit set leaves clean state[12]==1 (bit 1 cleared)
            (_ (ffi-write-u8 st 12 2))
            (n (a/chk! n (and (= (a/vsnd-init-and-tx mmio 512 dma 8192 0 st 16) -1)
