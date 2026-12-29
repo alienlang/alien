@@ -748,7 +748,8 @@
       (check "handle-top-bit" nil (c/resolve-slot (car edge) 1152921504606846976))
       (check "handle-wide-input" nil (c/resolve-slot (car edge) 18446744073709551615))
       (check "handle-closed" -6 (cdr (c/alloc-buffer d (c/close-session a) 1)))
-      (check "handle-more-than-2^20-allocations" t (> n 1048576)))))
+      (check "handle-more-than-2^20-allocations" t (> n 1048576))
+      (check "dummy-physical" 16 (c/slot-physical (c/resolve-dummy a))))))
 
 ;; Run isolated fault tapes and the C parity matrix for both backends.
 (def- test-round-two ((file str) (raw str)) -> i64 (!fs !fs-ro)

@@ -269,7 +269,12 @@
     (same "enc copy" (enc 12 nil '(2 5 33 1 2 3 4 5 6) nil 9 0 nil 0) '(15 (2 5 33 0 1 0 2 0 3 0 4 0 5 0 6 0) #(2 2 2) #(32 4 1)))
     (same "enc empty" (enc 9 nil '(0) nil 0 0 nil 0) '(1))
     (same "metal sizes" (list (c/mtl-round-alloc 0) (c/mtl-round-alloc 17) (c/mtl-round-alloc 4096) (c/mtl-round-alloc 4097)) '(16 32 4096 8192))
-    (same "copy extents" (car (c/mtl-copy-extents #(2 1 1 18446744073709551615 1 0 0 1 0) 9 9)) -7)))
+    (same "copy extents" (car (c/mtl-copy-extents #(2 1 1 18446744073709551615 1 0 0 1 0) 9 9)) -7)
+    (same "split first boundary" (c/mtl-sdpa-split 640 1) 1)
+    (same "split second boundary" (c/mtl-sdpa-split 320 1) 2)
+    (same "split below boundary" (c/mtl-sdpa-split 318 1) 4)
+    (same "enc rope overflow" (car (enc 5 nil '(4294966784 2 2) nil 40 0 nil 0)) -7)
+    (same "mtl add plan" (mplan 9 #(1 2 3 0) #(0 0 0 0) #(5 5 5 0) (quote (5))) (list 5 5 0 5 0))))
 
 ;; Runs the driver of this file at an optimization level.
 (def- drive ((dir str) (cc str) (opt str)) -> bool (!io !fs !exec)

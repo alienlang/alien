@@ -450,11 +450,18 @@
                     '(0 0 0) "failed optional queries read as 0")))
     (chk-eq n (mock-state m) '(0 0) "a probe retains no context")))
 
+;; Error-code mapping for driver return codes.
+(def- test-cuda-rc ((n0 Tally)) -> Tally (!io)
+  (let* ((n (chk-eq n0 (e/cuda-rc-code 2) (e/ERR-OOM) "cuda rc 2"))
+         (n (chk-eq n (e/cuda-rc-code 100) (e/ERR-NO-CUDA) "cuda rc 100"))
+         (n (chk-eq n (e/cuda-rc-code 999) (e/ERR-CUDA) "cuda rc other")))
+    n))
+
 ;; Runs every group and returns the exit status: 0 when all checks pass, else 1.
 (def main () -> i64 (!io !fs-ro !ffi !try)
   (let* ((m (libc-calloc 1 (MOCK-BYTES)))
          (n (test-poison (test-cpu (test-env (test-digits (test-specs (cons 0 0)))))))
-         (n (test-probe (test-faults (test-destroy-handover (test-destroy-other (test-destroy (test-cuda n m) m) m) m) m) m)))
+         (n (test-probe (test-cuda-rc (test-faults (test-destroy-handover (test-destroy-other (test-destroy (test-cuda n m) m) m) m) m)) m)))
     (libc-free m)
     (print (cat (if (fx= (cdr n) 0) "[PASS]" "[FAIL]") " p1_core_dev: " (str (car n)) " checks passed, "
                 (str (cdr n)) " failed"))

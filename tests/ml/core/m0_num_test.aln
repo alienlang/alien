@@ -1186,6 +1186,17 @@
     (assert-pzero "u32-to-uniform-f32(0)" (ph/u32-to-uniform-f32 0))
     (assert-true "u32-to-uniform-f32(max) < 1.0" (f64< (ph/u32-to-uniform-f32 4294967295) 1.0))
     (assert-true "u32-to-uniform-f32(max) > 0.999999" (f64> (ph/u32-to-uniform-f32 4294967295) 0.999999))
+    ;; Exact split values; lower bounds for uniform and normal.
+    (assert-eq "rng-key mask" (cons 0 0) (ph/rng-key 4294967296 8589934592))
+    (assert-eq "rng-key hi bits" (cons 305419896 2596069104) (ph/rng-key 4600387192 2596069104))
+    (assert-eq "rng-split non-zero" (cons 4172989553 2358722399) (ph/rng-split (cons 305419896 2596069104) 42))
+    (assert-true "rng-split ignores key fails" (not (equal (ph/rng-split (cons 0 0) 42) (ph/rng-split (cons 305419896 2596069104) 42))))
+    (let ((u (ph/rng-uniform-f32-vec (cons 305419896 2596069104) 4)))
+      (assert-true "uniform0 non-zero key" (f64> (f32-vec-ref u 0) 0.0096694))
+      (assert-true "uniform1 non-zero key" (f64> (f32-vec-ref u 1) 0.924648)))
+    (let ((nv (ph/rng-normal-f32-vec (cons 305419896 2596069104) 4)))
+      (assert-true "normal0 non-zero key" (f64> (f32-vec-ref nv 0) 2.38896))
+      (assert-true "normal lanes ordered" (f64> (f32-vec-ref nv 0) (f32-vec-ref nv 2))))
     ;; Edge lengths 0..7
     (check-rng-edge-lengths k0 (list 0 1 2 3 4 5 7))
     ;; Uniform 4096-sample mean/var + determinism
