@@ -60,7 +60,14 @@
                                            "distDir" dist-dir)
                                       "synthDir" synth-dir)
                                  "fxDir" fx-dir)))
-             (res (sh/exec-cmd (list js-bin "-e" (build-js-observer)) cfg))
+             ;; Bun 1.3.11 (JavaScriptCore) defaults to maxNumWasmFastMemories=8 and enters
+             ;; SyncTryToReclaimMemory once hit; subsequent memory.grow and WebAssembly.Instance
+             ;; calls can throw/return OOM at ~102 MiB total Wasm bytes with zero failed syscalls.
+             ;; Disable fast memory by default for the observer child (no-op on V8/Node).
+             (obs-env (if (null (sh/getenv "JSC_useWasmFastMemory"))
+                        (list (cons "JSC_useWasmFastMemory" "0"))
+                        nil))
+             (res (sh/exec-env obs-env (list js-bin "-e" (build-js-observer)) cfg))
              (_ (chk (fx= (at res 0) 0) (cat "ESM observer failed (rc=" (str (at res 0)) "): " (at res 2) (at res 1))))
              (dec (j/decode (s/trim (at res 1))))
              (_ (chk (eq (car dec) 'ok) (cat "invalid JSON from ESM observer: " (at res 1))))
