@@ -87,16 +87,22 @@
   (def load-value ((b rt/Buffer) (i int)) -> f64
     (let* ((dt (rt/buffer-dtype b)) (off (* i (rt/dtype-bytes dt)))
            (u (rt/read-int (rt/buffer-data b) off (rt/dtype-bytes dt))))
-      (cond ((= dt 7) (half-decode u))
+      (cond ((= dt 6) (if (= u 0) 0.0 1.0))
+            ((= dt 7) (half-decode u))
             ((= dt 8) (let ((bits (* u 65536))) (if (fixnump bits) (f32-bits->f64 bits) 0.0)))
             ((= dt 9) (f64 (if (>= u 128) (- u 256) u)))
             (t (if (fixnump u) (f32-bits->f64 u) 0.0)))))
 
   ;; Output rounding is direct f64 RN for halfs, not f32 RN followed by half RN.
+  ;; Unknown dtype codes encode to zero bytes, matching the C scalar writer.
   (def store-value ((v f64) (dt int)) -> str
-    (cond ((= dt 7) (rt/wire-int (half-encode v) 2))
-          ((= dt 8) (rt/wire-int (bf16-encode v) 2))
-          ((= dt 9) (rt/wire-int (round-i8 v) 1)) (t (f32-wire v))))
+    (cond
+      ((= (rt/dtype-bytes dt) 0) "")
+      ((= dt 6) (rt/wire-int (if (f64= v 0.0) 0 1) 1))
+      ((= dt 7) (rt/wire-int (half-encode v) 2))
+      ((= dt 8) (rt/wire-int (bf16-encode v) 2))
+      ((= dt 9) (rt/wire-int (round-i8 v) 1))
+      (t (f32-wire v))))
 
   ;; Deterministic signed int8 RN-even, clamped to [-127,127], NaN maps to zero.
   (def round-i8 ((x f64)) -> int

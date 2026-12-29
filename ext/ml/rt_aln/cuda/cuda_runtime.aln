@@ -134,30 +134,45 @@
 
   ;; Byte widths are runtime dtype codes pinned by the native C wire ABI.
   (def dtype-bytes ((dt int)) -> int
-    (cond ((or (= dt 7) (= dt 8)) 2) ((= dt 9) 1)
-          ((or (= dt 1) (= dt 4) (= dt 5)) 8) (t 4)))
+    (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4)
+          ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+          ((or (= dt 7) (= dt 8)) 2)
+          ((or (= dt 6) (= dt 9)) 1)
+          (t 0)))
 
   ;; Invalid backing, non-contiguous stride, or forbidden backend flags fail before a driver call.
   (def buffers-code ((bs (list Buffer))) -> int
     (if (null bs) 0
       (let ((b (car bs)))
         (if (or (<= (buffer-handle b) 0) (<= (buffer-sid b) 0)
-                (< (buffer-count b) 0) (< (buffer-bytes b) (* (buffer-count b) (dtype-bytes (buffer-dtype b))))
+                (< (buffer-count b) 0) (= (dtype-bytes (buffer-dtype b)) 0)
+                (< (buffer-bytes b) (* (buffer-count b) (dtype-bytes (buffer-dtype b))))
                 (not (= (buffer-stride b) 1)) (not (= (buffer-flags b) 0))
                 (not (range-ok? (buffer-addr b) (buffer-bytes b))))
           1004 (buffers-code (cdr bs))))))
 
-  ;; Attach external tensor metadata without touching a driver, issuing a session-qualified token.
-  (def register-buffer ((s Session) (addr int) (count int) (dt int) (data str)) -> (tuple Session Buffer)
-    (let* ((h (+ (* (session-id s) 4294967296) (session-next s)))
-           (b (make-buffer h (session-id s) addr count (* count (dtype-bytes dt)) dt 1 0 -1 data)))
-      (vec (make-session (session-id s) (session-owner s) (session-poison s) (session-first s)
-               (session-capture s) (session-stuck s) (session-stream s) (session-streams s)
-               (cons b (session-buffers s)) (session-owned s) (session-modules s) (+ (session-next s) 1)) b)))
+  ;; The refused handle -1 serializes to 2^64-1 on the wire, so that token is never issued live.
+  (def- token-exhausted? ((s Session)) -> bool
+    (= (+ (* (session-id s) 4294967296) (session-next s)) 18446744073709551615))
 
-  ;; Lookup rejects zero and cross-session tokens without consulting the driver.
+  ;; Attach external tensor metadata without touching a driver, issuing a session-qualified token.
+  ;; Unknown dtype codes are refused without creating a live buffer. The refused handle is -1,
+  ;; never 0, because 0 is the sentinel for an omitted optional operand. The next token 2^64-1 is
+  ;; refused the same way, without advancing the session, so no live handle ever serializes to it.
+  (def register-buffer ((s Session) (addr int) (count int) (dt int) (data str)) -> (tuple Session Buffer)
+    (if (or (= (dtype-bytes dt) 0) (token-exhausted? s))
+      (vec s (make-buffer -1 (session-id s) addr count 0 dt 1 0 -1 data))
+      (let* ((h (+ (* (session-id s) 4294967296) (session-next s)))
+             (b (make-buffer h (session-id s) addr count (* count (dtype-bytes dt)) dt 1 0 -1 data)))
+        (vec (make-session (session-id s) (session-owner s) (session-poison s) (session-first s)
+                 (session-capture s) (session-stuck s) (session-stream s) (session-streams s)
+                 (cons b (session-buffers s)) (session-owned s) (session-modules s) (+ (session-next s) 1)) b))))
+
+  ;; Lookup rejects non-positive and cross-session tokens without consulting the driver.
+  ;; Both 0 (omitted optional) and -1 (refused register) never resolve. The refused wire
+  ;; value 2^64-1 never resolves either, even against a stale record.
   (def lookup-buffer ((s Session) (handle int)) -> (? Buffer)
-    (if (or (= handle 0) (not (= (/ handle 4294967296) (session-id s)))) nil
+    (if (or (<= handle 0) (= handle 18446744073709551615) (not (= (/ handle 4294967296) (session-id s)))) nil
       (find-buffer (session-buffers s) handle (session-id s))))
 
   ;; A generation/session check is kept even after decoding the token prefix.
@@ -179,9 +194,10 @@
       (session-buffers s) (session-owned s) (cons mod (session-modules s)) (session-next s)))
 
   ;; Allocation validates the returned full-width pointer before registering it.
+  ;; An exhausted token is refused before any driver call, so no device memory leaks.
   (def (allocate! d !e :where (CudaDriver d !e))
       ((s Session) (driver d) (count int) (dt int)) -> (tuple Session d int any) !e
-    (if (or (< count 0) (> (* count (dtype-bytes dt)) 18446744073709551615))
+    (if (or (< count 0) (= (dtype-bytes dt) 0) (token-exhausted? s) (> (* count (dtype-bytes dt)) 18446744073709551615))
       (vec s driver 1004 nil)
       (let ((r (invoke! s driver 'alloc (list (* count (dtype-bytes dt))))))
         (cond ((not (= (at r 2) 0)) r)
