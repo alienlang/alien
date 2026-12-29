@@ -1,0 +1,182 @@
+(import os.net_h3_access :as h3)
+(import observe :as o)
+
+;; Name a constant and show its value.
+(def- constant ((name str) (value i64)) -> nil !io (o/row (cat "constant-" name) (str value)))
+
+;; The exported constants.
+(def- constant-rows () -> nil !io
+  (progn
+    (constant "hi30-max" (h3/H3-VLQ-HI30-MAX)) (constant "lo32-max" (h3/H3-VLQ-LO32-MAX))
+    (constant "hi20-max" (h3/H3-VLQ-HI20-MAX)) (constant "id-max" (h3/H3-MAX-ID))
+    (constant "invalid" (h3/H3-VLQ-INVALID)) (constant "unknown" (h3/H3-VLQ-UNKNOWN-SENTINEL))
+    (o/row "constant-frames"
+      (o/numbers (list (h3/H3-ACC-FRAME-DATA) (h3/H3-ACC-FRAME-HEADERS) (h3/H3-ACC-FRAME-CANCEL-PUSH)
+                      (h3/H3-ACC-FRAME-SETTINGS) (h3/H3-ACC-FRAME-PUSH-PROMISE) (h3/H3-ACC-FRAME-GOAWAY)) nil))
+    (o/row "constant-streams" (o/numbers (list (h3/H3-ACC-STREAM-CTRL) (h3/H3-ACC-STREAM-REQ)) nil))
+    (o/row "constant-uni"
+      (o/numbers (list (h3/H3-ACC-UNI-CONTROL) (h3/H3-ACC-UNI-PUSH) (h3/H3-ACC-UNI-QPACK-ENC) (h3/H3-ACC-UNI-QPACK-DEC)) nil))
+    (constant "unknown-uni-max" (h3/H3-ACC-MAX-UNKNOWN-UNI))))
+
+;; Upper limbs around 0, 2^20 and 2^30.
+(def- uppers () -> (list i64) (list -1073741824 -2 -1 0 1 2 1048574 1048575 1048576 1048577 1073741822 1073741823 1073741824 1073741825))
+
+;; Lower limbs around 0, 16 and 2^32.
+(def- lowers () -> (list i64)
+  (list -4294967296 -2 -1 0 1 2 3 4 5 6 7 8 9 10 11 12 4294967292 4294967293 4294967294 4294967295 4294967296 4294967297))
+
+;; Small numbers around the flags and codepoints.
+(def- small () -> (list i64) (list -4 -3 -2 -1 0 1 2 3 4 5 6 7 8 9 10 11 12))
+
+;; Values around the two flag digits.
+(def- flags () -> (list i64) (list -2 -1 0 1 2 3))
+
+;; Which limb pairs are in range, and their projections, with one limb held.
+(def- limb-rows () -> nil !io
+  (progn
+    (o/row "flag" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-flag-p x))) (small) nil))
+    (o/row "limbs-upper" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-vlq-limbs-ok x 7))) (uppers) nil))
+    (o/row "limbs-lower" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-vlq-limbs-ok 7 x))) (lowers) nil))
+    (o/row "limbs-corner"
+      (o/numbers (list (o/flag (h3/os-net-h3-vlq-limbs-ok 0 0)) (o/flag (h3/os-net-h3-vlq-limbs-ok 1073741823 4294967295))
+                      (o/flag (h3/os-net-h3-vlq-limbs-ok -1 -1)) (o/flag (h3/os-net-h3-vlq-limbs-ok 1073741824 4294967296))) nil))
+    (o/row "stream-upper" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-stream-id x 7)) (uppers) nil))
+    (o/row "stream-lower" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-stream-id 0 x)) (lowers) nil))
+    (o/row "stream-lower-end" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-stream-id 1048575 x)) (lowers) nil))
+    (o/row "id-upper" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-vlq-id-ok x 7))) (uppers) nil))
+    (o/row "id-lower" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-vlq-id-ok 0 x))) (lowers) nil))
+    (o/row "goaway-id-upper" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-goaway x 8)) (uppers) nil))
+    (o/row "goaway-id-lower" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-goaway 0 x)) (lowers) nil))
+    (o/row "goaway-id-lower-end" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-goaway 1048575 x)) (lowers) nil))
+    (o/row "type-upper" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-type x 4)) (uppers) nil))
+    (o/row "type-lower" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-type 0 x)) (lowers) nil))
+    (o/row "type-lower-end" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-type 1073741823 x)) (lowers) nil))
+    (o/row "frame-type-lower" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-frame-type-proj 0 x)) (lowers) nil))))
+
+;; Lengths against one maximum.
+(def- lengths ((name str) (hi i64) (cap i64) (xs (list i64))) -> nil !io
+  (progn
+    (o/row (cat "length-" name) (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-len hi x cap)) xs nil))
+    (o/row (cat "length-ok-" name) (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-vlq-len-ok hi x cap))) xs nil))))
+
+;; Lengths around the caller's maximum, and maxima around their own ends.
+(def- length-rows () -> nil !io
+  (progn
+    (lengths "cap-0" 0 0 (list -1 0 1))
+    (lengths "cap-1" 0 1 (list 0 1 2))
+    (lengths "cap-16384" 0 16384 (list 0 1 16383 16384 16385))
+    (lengths "cap-2-32" 1 4294967297 (list 0 1 2 4294967295))
+    (lengths "cap-end" 1048575 4503599627370495 (list 0 4294967294 4294967295 4294967296))
+    (lengths "cap-below-end" 1048575 4503599627370494 (list 4294967293 4294967294 4294967295))
+    (lengths "upper-past" 1048576 4503599627370495 (list 0 4294967295))
+    (o/row "length-cap" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-len 0 5 x))
+      (list -2 -1 0 4 5 6 4503599627370494 4503599627370495 4503599627370496 4503599627370497) nil))
+    (o/row "length-cap-zero" (o/swept (lambda ((x i64)) -> i64 (h3/os-net-h3-vlq-proj-len 0 0 x)) (list -2 -1 0 1) nil))))
+
+;; Key equality when one of the four limbs moves.
+(def- key-rows () -> nil !io
+  (progn
+    (o/row "key-first-upper" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-settings-key-eq x 6 1 6))) (uppers) nil))
+    (o/row "key-first-lower" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-settings-key-eq 1 x 1 6))) (lowers) nil))
+    (o/row "key-same-upper" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-settings-key-eq x 6 x 6))) (uppers) nil))
+    (o/row "key-same-lower" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-settings-key-eq 1 x 1 x))) (lowers) nil))
+    (o/row "key-other-upper" (str (o/flag (h3/os-net-h3-settings-key-eq 1 6 2 6))))))
+
+;; Opening a stream of each type, for one count of unknown streams.
+(def- open-rows ((seen i64) (counts (list i64))) -> i64 !io
+  (if (null counts) 0
+    (let ((c (car counts)))
+      (o/row (cat "open-seen-" (str seen) "-unknown-" (str c))
+        (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-uni-stream-ok x seen c))) (small) nil))
+      (open-rows seen (cdr counts)))))
+
+;; Opening and closing streams.
+(def- stream-rows () -> nil !io
+  (progn
+    (open-rows 0 (list -2 -1 0 1 2 3 4 5 6))
+    (open-rows 1 (list -1 0 3 4 5))
+    (o/row "open-seen" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-uni-stream-ok 0 x 0))) (flags) nil))
+    (o/row "close" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-uni-close-ok x))) (flags) nil))
+    (o/row "critical-open" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-crit-uni-ok x 0 3 0))) (small) nil))
+    (o/row "critical-open-full" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-crit-uni-ok x 0 4 0))) (small) nil))
+    (o/row "critical-open-seen" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-crit-uni-ok x 1 3 0))) (small) nil))
+    (o/row "critical-close" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-crit-uni-ok x 1 4 1))) (small) nil))
+    (o/row "critical-mode" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-crit-uni-ok 9 0 0 x))) (flags) nil))))
+
+;; Stream IDs around 0, around 100 and around 2^52.
+(def- ids () -> (list i64)
+  (list -8 -4 -1 0 1 2 3 4 92 96 99 100 101 102 103 104 108 4503599627370488 4503599627370492 4503599627370495 4503599627370496 4503599627370500))
+
+;; One row per earlier GOAWAY ID.
+(def- goaway-rows ((ps (list i64))) -> i64 !io
+  (if (null ps) 0
+    (let ((p (car ps)))
+      (o/row (cat "goaway-after-" (str p)) (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-goaway-ok p x))) (ids) nil))
+      (goaway-rows (cdr ps)))))
+
+;; One row per GOAWAY ID in force.
+(def- admit-rows ((gs (list i64))) -> i64 !io
+  (if (null gs) 0
+    (let ((g (car gs)))
+      (o/row (cat "admit-under-" (str g)) (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-goaway-admit-ok g x))) (ids) nil))
+      (admit-rows (cdr gs)))))
+
+;; One row per value of the first field of a prefix.
+(def- prefix-rows ((rs (list i64))) -> i64 !io
+  (if (null rs) 0
+    (let ((r (car rs)))
+      (o/row (cat "prefix-" (str r)) (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-qpack-prefix-ok r x))) (flags) nil))
+      (prefix-rows (cdr rs)))))
+
+;; A static prefix with one field moving and two held at 0, and with two fields set.
+(def- static-rows () -> nil !io
+  (progn
+    (o/row "static-count" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-qpack-static-ok x 0 0))) (flags) nil))
+    (o/row "static-sign" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-qpack-static-ok 0 x 0))) (flags) nil))
+    (o/row "static-base" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-qpack-static-ok 0 0 x))) (flags) nil))
+    (o/row "static-two" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-qpack-static-ok x x 0))) (flags) nil))))
+
+;; Forbidden keys and admitted settings for one upper limb.
+(def- settings-rows ((hs (list i64))) -> i64 !io
+  (if (null hs) 0
+    (let ((h (car hs)))
+      (o/row (cat "forbidden-" (str h)) (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-settings-key-forbidden-p h x))) (small) nil))
+      (o/row (cat "settings-" (str h)) (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-settings-ok 0 0 h x))) (small) nil))
+      (settings-rows (cdr hs)))))
+
+;; Frame types on one kind of stream.
+(def- frame-rows ((ks (list i64))) -> i64 !io
+  (if (null ks) 0
+    (let ((k (car ks)))
+      (o/row (cat "frame-on-" (str k)) (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-frame-allowed-ok k x))) (small) nil))
+      (frame-rows (cdr ks)))))
+
+;; Credit release for one state of the worker.
+(def- credit-rows ((ws (list i64))) -> i64 !io
+  (if (null ws) 0
+    (let ((w (car ws)))
+      (o/row (cat "credit-" (str w)) (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-k7-credit-ok w x))) (flags) nil))
+      (credit-rows (cdr ws)))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (constant-rows)
+    (limb-rows)
+    (length-rows)
+    (key-rows)
+    (stream-rows)
+    (goaway-rows (list -5 -4 -2 -1 0 4 98 100 4503599627370492 4503599627370496))
+    (o/row "goaway-settings" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-goaway-step-ok x -1 8))) (flags) nil))
+    (o/row "goaway-settings-later" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-goaway-step-ok 1 8 x))) (small) nil))
+    (admit-rows (list -4 -2 -1 0 1 4 96 99 100 101 104 4503599627370495 4503599627370496))
+    (prefix-rows (list -1 0 1))
+    (static-rows)
+    (settings-rows (list -1 0 1 1073741823 1073741824))
+    (o/row "settings-seen" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-settings-ok x 0 0 6))) (flags) nil))
+    (o/row "settings-duplicate" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-settings-ok 0 x 0 6))) (flags) nil))
+    (o/row "reserved" (o/swept (lambda ((x i64)) -> i64 (o/flag (h3/os-net-h3-frame-reserved-acc-p x))) (small) nil))
+    (frame-rows (list -1 0 1 2))
+    (credit-rows (flags))
+    (print "complete")
+    0))

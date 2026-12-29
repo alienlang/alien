@@ -1,0 +1,230 @@
+(import webp_vp8_loop :as lf)
+(import observe :as o)
+(import str :as s)
+
+;; Integers from i to n.
+(def- upto ((i i64) (n i64)) -> (list i64) (if (fx> i n) nil (cons i (upto (fx+ i 1) n))))
+
+;; Show packed parameters as level.interior.threshold.
+(def- parts ((pk i64)) -> str
+  (cat (str (fxshr pk 16)) "." (str (fxand (fxshr pk 8) 255)) "." (str (fxand pk 255))))
+
+;; Parameters of consecutive levels at one sharpness.
+(def- level-cells ((sharp i64) (ls (list i64)) (acc (list str))) -> str
+  (if (null ls) (s/join-nonempty (reverse acc) ",")
+    (level-cells sharp (cdr ls) (cons (parts (lf/vp8-lf-params (car ls) sharp nil nil 0 nil 0 0 nil)) acc))))
+
+;; One row per sharpness, each with levels on both sides of the clamp.
+(def- sharp-rows ((ks (list i64))) -> i64 !io
+  (if (null ks) 0
+    (progn (o/row (cat "sharp-" (str (car ks))) (level-cells (car ks) (upto -2 66) nil)) (sharp-rows (cdr ks)))))
+
+;; Parameters with a segment value; the switches come from the low bits of `mode`.
+(def- segment ((mode i64) (base i64) (seg i64)) -> nil !io
+  (o/row (cat "segment-" (str mode) "-" (str base) "-" (str seg))
+    (parts (lf/vp8-lf-params base 0 (not (fx= (fxand mode 1) 0)) (not (fx= (fxand mode 2) 0)) seg nil 0 0 nil))))
+
+;; Parameters with deltas; bit 0 of `mode` turns them on and bit 1 marks a macroblock with 4x4 prediction.
+(def- deltas ((mode i64) (base i64) (ref i64) (md i64)) -> nil !io
+  (o/row (cat "delta-" (str mode) "-" (str base) "-" (str ref) "-" (str md))
+    (parts (lf/vp8-lf-params base 0 nil nil 0 (not (fx= (fxand mode 1) 0)) ref md (not (fx= (fxand mode 2) 0))))))
+
+;; Segment and delta combinations.
+(def- mix-rows () -> nil !io
+  (progn
+    (segment 0 20 9) (segment 1 20 9) (segment 2 20 9) (segment 3 20 9)
+    (segment 1 20 -9) (segment 3 20 0) (segment 1 20 -20) (segment 1 20 -21) (segment 1 60 3) (segment 1 60 4) (segment 3 20 64)
+    (deltas 0 20 5 7) (deltas 1 20 5 7) (deltas 2 20 5 7) (deltas 3 20 5 7)
+    (deltas 3 20 -5 -7) (deltas 1 20 -20 7) (deltas 3 20 -20 7) (deltas 3 60 -5 10)
+    (o/row "segment-delta" (parts (lf/vp8-lf-params 11 3 t nil 17 t -6 14 t)))
+    (o/row "segment-delta-absolute" (parts (lf/vp8-lf-params 11 6 t t 17 t -6 14 t)))))
+
+;; Fill the table between marker bytes, starting at entry i.
+(def- lut ((name str) (off i64) (level i64) (sharp i64) (mode i64) (ref i64) (md i64) (i i64)) -> nil !io
+  (o/row (cat "lut-" name)
+    (o/hex (lf/vp8-init-lf-lut! (u8-vec-make 104 173) off level sharp
+             (not (fx= (fxand mode 1) 0)) (not (fx= (fxand mode 2) 0)) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 3) 1 -8) 2 21) 3 40)
+             (not (fx= (fxand mode 4) 0)) ref md i))))
+
+;; Tables with and without segments and deltas, and from start entries around the end.
+(def- lut-rows () -> nil !io
+  (progn
+    (lut "plain" 0 24 0 0 0 0 0)
+    (lut "relative" 4 24 0 1 0 0 0)
+    (lut "absolute" 4 24 5 3 0 0 0)
+    (lut "delta" 8 24 2 4 5 -9 0)
+    (lut "both" 1 24 0 5 -3 6 0)
+    (lut "odd-interior" 0 31 0 0 0 0 0)
+    (lut "level-0" 0 0 0 7 9 9 0)
+    (lut "level-1" 0 1 0 7 9 9 0)
+    (lut "level-negative" 0 -1 0 7 9 9 0)
+    (lut "from-7" 0 24 0 1 0 0 7)
+    (lut "from-8" 0 24 0 1 0 0 8)
+    (lut "from-9" 0 24 0 1 0 0 9)))
+
+;; Store four pixels across an edge at p; `tap` is the distance between them.
+(def- put-quad ((v !u8-vec) (p i64) (tap i64) (q (list i64)) (k i64)) -> !u8-vec
+  (if (null q) v (put-quad (u8-vec-set v (fx+ p (fx* tap (fx- k 2))) (car q)) p tap (cdr q) (fx+ k 1))))
+
+;; Store consecutive lines of four pixels.
+(def- put-quads ((v !u8-vec) (p i64) (tap i64) (step i64) (qs (list (list i64)))) -> !u8-vec
+  (if (null qs) v (put-quads (put-quad v p tap (car qs) 0) (fx+ p step) tap step (cdr qs))))
+
+;; Write level, interior limit, threshold and skip mark of the macroblocks named by index.
+(def- put-meta ((m !u8-vec) (ms (list (list i64)))) -> !u8-vec
+  (if (null ms) m
+    (let* ((e (car ms)) (at (fx* 4 (car e))))
+      (put-meta
+        (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set m at (nth 1 e)) (fx+ at 1) (nth 2 e)) (fx+ at 2) (nth 3 e)) (fx+ at 3) (nth 4 e))
+        (cdr ms)))))
+
+;; Metadata for n macroblocks; the ones without an entry have level 0.
+(def- meta ((n i64) (ms (list (list i64)))) -> u8-vec (put-meta (u8-vec-make (fx* 4 n) 0) ms))
+
+;; A plane for two macroblocks with lines of four pixels across the edge between them.
+(def- edge-plane ((tall bool) (qs (list (list i64)))) -> !u8-vec
+  (if tall (put-quads (u8-vec-make 512 128) 256 16 1 qs) (put-quads (u8-vec-make 512 128) 16 1 32 qs)))
+
+;; Run the simple filter over that edge alone, once as a left edge and once as a top edge.
+(def- edge ((name str) (lvl i64) (il i64) (qs (list (list i64)))) -> nil !io
+  (let ((m (meta 2 (list (list 1 lvl il 0 1)))))
+    (o/row (cat "left-" name) (o/delta (edge-plane nil qs) (lf/vp8-loop-filter-y! (edge-plane nil qs) m 2 1 t) 32))
+    (o/row (cat "top-" name) (o/delta (edge-plane t qs) (lf/vp8-loop-filter-y! (edge-plane t qs) m 1 2 t) 16))))
+
+;; Four pixels whose inner step is d and whose outer step is e.
+(def- quad ((d i64) (e i64)) -> (list i64) (list (fx+ 120 e) 120 (fx+ 120 d) 120))
+
+;; Lines whose outer step grows by one, for one inner step.
+(def- outer ((d i64) (es (list i64))) -> (list (list i64)) (if (null es) nil (cons (quad d (car es)) (outer d (cdr es)))))
+
+;; Lines whose filter value is each of ws.
+(def- weights ((ws (list i64))) -> (list (list i64))
+  (if (null ws) nil
+    (let* ((w (car ws)) (d (fx- (fx/ (fx+ w 121) 3) 40))) (cons (quad d (fx- w (fx* 3 d))) (weights (cdr ws))))))
+
+;; One plane for a macroblock with the same four pixels on 16 lines across inner edge k.
+(def- inner-plane ((tall bool) (k i64) (q (list i64))) -> !u8-vec
+  (let ((qs (list q q q q q q q q q q q q q q q q)))
+    (if tall (put-quads (u8-vec-make 256 128) (fx* 64 k) 16 1 qs) (put-quads (u8-vec-make 256 128) (fx* 4 k) 1 16 qs))))
+
+;; Run the simple filter over the inner edges of a lone macroblock.
+(def- inner ((name str) (k i64) (lvl i64) (il i64) (q (list i64))) -> nil !io
+  (let ((m (meta 1 (list (list 0 lvl il 0 0)))))
+    (o/row (cat "inner-left-" name) (o/delta (inner-plane nil k q) (lf/vp8-loop-filter-y! (inner-plane nil k q) m 1 1 t) 16))
+    (o/row (cat "inner-top-" name) (o/delta (inner-plane t k q) (lf/vp8-loop-filter-y! (inner-plane t k q) m 1 1 t) 16))))
+
+;; Simple edges at their limits, at the rounding steps and at both clamps.
+(def- edge-rows () -> nil !io
+  (progn
+    ;; Level 10 and interior 5 give the limit 59 on an outer edge and 51 on an inner one.
+    (edge "limit-59" 10 5 (append (outer 12 (upto 9 13)) (append (outer -12 (upto -13 -9)) (outer 14 (upto 1 5)))))
+    (edge "limit-15" 1 1 (append (outer 3 (upto 1 5)) (append (outer -3 (upto -5 -1)) (outer 2 (upto 5 9)))))
+    (edge "limit-387" 63 63 (append (outer 80 (upto 65 69)) (outer -80 (upto -69 -65))))
+    (edge "weight-low" 63 63 (weights (upto -28 -13)))
+    (edge "weight-middle" 63 63 (weights (upto -12 3)))
+    (edge "weight-high" 63 63 (weights (upto 4 19)))
+    (edge "clamp" 63 63
+      (list (quad 42 0) (quad 42 1) (quad 42 2) (quad -43 2) (quad -43 1) (quad -43 0) (list 200 100 80 73) (list 200 100 80 72)
+            (list 60 100 120 188) (list 60 100 120 189) (list 255 250 255 100) (list 0 5 0 150) (list 0 250 255 150) (list 150 0 5 0)
+            (list 140 1 0 0) (list 0 254 255 140)))
+    (inner "50" 1 10 5 (quad 12 2))
+    (inner "51" 1 10 5 (quad 12 3))
+    (inner "52" 1 10 5 (quad 12 4))
+    (inner "second" 2 10 5 (quad -9 1))
+    (inner "third" 3 10 5 (quad -9 1))))
+
+;; Metadata with mixed levels, a level of 0 and skipped inner edges.
+(def- grid () -> (list (list i64))
+  (list (list 0 20 9 1 0) (list 1 33 12 1 1) (list 2 48 20 2 0) (list 3 0 7 1 0) (list 4 12 3 0 0) (list 5 63 63 2 0)
+        (list 6 25 10 1 0) (list 7 40 8 2 1) (list 8 9 9 0 0)))
+
+;; Show a filtered luma plane.
+(def- luma ((name str) (simple bool) (mw i64) (mh i64) (seed i64) (block i64) (grain i64)) -> nil !io
+  (o/row (cat (if simple "simple-" "normal-") name)
+    (o/hex (lf/vp8-loop-filter-y! (o/texture (fx* 16 mw) (fx* 16 mh) seed block grain) (meta 9 (grid)) mw mh simple))))
+
+;; Show a filtered chroma plane.
+(def- chroma ((name str) (mw i64) (mh i64) (seed i64) (block i64) (grain i64)) -> nil !io
+  (o/row (cat "chroma-" name)
+    (o/hex (lf/vp8-loop-filter-uv! (o/texture (fx* 8 mw) (fx* 8 mh) seed block grain) (meta 9 (grid)) mw mh))))
+
+;; Planes of a few macroblocks.
+(def- frame-rows () -> nil !io
+  (progn
+    (luma "3x1" t 3 1 1 24 4) (luma "1x3" t 1 3 2 24 4) (luma "2x2" t 2 2 3 40 9) (luma "3x3" t 3 3 4 16 3)
+    (luma "3x1" nil 3 1 1 24 4) (luma "1x3" nil 1 3 2 24 4) (luma "2x2" nil 2 2 3 40 9) (luma "3x3" nil 3 3 4 16 3)
+    (chroma "3x1" 3 1 5 24 4) (chroma "1x3" 1 3 6 24 4) (chroma "2x2" 2 2 7 40 9) (chroma "3x3" 3 3 8 16 3)))
+
+;; Changes in a luma plane; the module filters it itself when an axis has more than 1024 macroblocks.
+(def- wide-luma ((name str) (simple bool) (mw i64) (mh i64) (ms (list (list i64)))) -> nil !io
+  (o/row (cat "large-luma-" name)
+    (o/delta (o/texture (fx* 16 mw) (fx* 16 mh) 9 24 4)
+             (lf/vp8-loop-filter-y! (o/texture (fx* 16 mw) (fx* 16 mh) 9 24 4) (meta (fx* mw mh) ms) mw mh simple) (fx* 16 mw))))
+
+;; The same for chroma.
+(def- wide-chroma ((name str) (mw i64) (mh i64) (ms (list (list i64)))) -> nil !io
+  (o/row (cat "large-chroma-" name)
+    (o/delta (o/texture (fx* 8 mw) (fx* 8 mh) 10 24 4)
+             (lf/vp8-loop-filter-uv! (o/texture (fx* 8 mw) (fx* 8 mh) 10 24 4) (meta (fx* mw mh) ms) mw mh) (fx* 8 mw))))
+
+;; A flat plane of 1025 macroblocks with lines of four pixels across the edge at column x.
+(def- limit-plane ((size i64) (x i64) (qs (list (list i64)))) -> !u8-vec
+  (put-quads (u8-vec-make (fx* 1025 (fx* size size)) 128) x 1 (fx* 1025 size) qs))
+
+;; Run the normal filter at level 10 and interior limit 20 over one edge: 89 is the limit outside and 81 inside.
+(def- limit ((name str) (luma bool) (x i64) (ms (list (list i64))) (qs (list (list i64)))) -> nil !io
+  (let* ((size (if luma 16 8)) (m (meta 1025 ms)))
+    (o/row (cat "large-limit-" name)
+      (o/delta (limit-plane size x qs)
+               (if luma (lf/vp8-loop-filter-y! (limit-plane size x qs) m 1025 1 nil) (lf/vp8-loop-filter-uv! (limit-plane size x qs) m 1025 1))
+               (fx* 1025 size)))))
+
+;; Outer steps around both limits, and steps of 20 and 21 around the interior limit.
+(def- limit-rows () -> nil !io
+  (let ((outside (list (list 1 10 20 1 1))) (inside (list (list 0 10 20 1 0))))
+    (limit "luma-outside" t 16 outside (append (outer 20 (upto 7 11)) (append (outer -20 (upto -11 -7)) (outer 2 (upto 18 22)))))
+    (limit "luma-inside" t 4 inside (append (outer 20 (upto -1 3)) (append (outer -20 (upto -3 1)) (outer 2 (upto 18 22)))))
+    (limit "chroma-outside" nil 8 outside (append (outer 20 (upto 8 10)) (append (outer -20 (upto -10 -9)) (outer 2 (upto 19 21)))))
+    (limit "chroma-inside" nil 4 inside (append (outer 20 (upto 0 2)) (append (outer -20 (upto -2 -1)) (outer 2 (upto 19 21)))))))
+
+;; Planes of 1024 and 1025 macroblocks along one axis.
+(def- large-rows () -> nil !io
+  (progn
+    (wide-luma "wide" nil 1025 2 (list (list 0 20 9 1 0) (list 1 33 12 1 1) (list 1025 25 10 1 1) (list 1026 48 20 2 0)))
+    (wide-luma "wide-end" nil 1025 1 (list (list 1024 30 14 1 0)))
+    (wide-luma "wide-1024" nil 1024 1 (list (list 1023 30 14 1 0)))
+    (wide-luma "tall" nil 2 1025 (list (list 0 20 9 1 1) (list 1 33 12 1 1) (list 2048 25 10 1 1) (list 2049 18 6 1 0)))
+    (wide-luma "simple" t 1025 2 (list (list 1024 30 14 1 0) (list 1025 25 10 1 1) (list 1026 48 20 2 0)))
+    (wide-chroma "wide" 1025 2 (list (list 0 20 9 1 0) (list 1 33 12 1 1) (list 1025 25 10 1 1) (list 1026 48 20 2 0)))
+    (wide-chroma "wide-1024" 1024 1 (list (list 1023 30 14 1 0)))
+    (wide-chroma "tall" 2 1025 (list (list 0 20 9 1 1) (list 1 33 12 1 1) (list 2048 25 10 1 1) (list 2049 18 6 1 0)))))
+
+;; A buffer for two macroblocks with three luma slots, three U slots and three V slots.
+(def- slots () -> !u8-vec (o/texture 32 72 11 24 4))
+
+;; Changes made by the row filters at slot 1.
+(def- slot-rows () -> nil !io
+  (let ((m (meta 2 (list (list 0 20 9 1 0) (list 1 33 12 1 0)))) (gap (meta 2 (list (list 1 33 12 1 1)))))
+    (o/row "slot-simple-top" (o/delta (slots) (lf/vp8-lpf-s3-simple-slot1! (slots) m 2 t) 32))
+    (o/row "slot-simple-first" (o/delta (slots) (lf/vp8-lpf-s3-simple-slot1! (slots) m 2 nil) 32))
+    (o/row "slot-simple-gap" (o/delta (slots) (lf/vp8-lpf-s3-simple-slot1! (slots) gap 2 t) 32))
+    (o/row "slot-luma-top" (o/delta (slots) (lf/vp8-lpf-s3-slot1! (slots) 1 m 2 t) 32))
+    (o/row "slot-luma-first" (o/delta (slots) (lf/vp8-lpf-s3-slot1! (slots) 1 m 2 nil) 32))
+    (o/row "slot-chroma-top" (o/delta (slots) (lf/vp8-lpf-s3-slot1! (slots) 0 m 2 t) 16))
+    (o/row "slot-chroma-first" (o/delta (slots) (lf/vp8-lpf-s3-slot1! (slots) 0 m 2 nil) 16))
+    (o/row "slot-pair-top" (o/delta (slots) (lf/vp8-lpf-s3-slot1! (slots) 3 m 2 t) 16))
+    (o/row "slot-pair-first" (o/delta (slots) (lf/vp8-lpf-s3-slot1! (slots) 3 m 2 nil) 16))))
+
+;; Emit the transcript in a fixed order so it can be compared as bytes.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (sharp-rows (list 0 1 2 3 4 5 6 7 8 10))
+    (mix-rows)
+    (lut-rows)
+    (edge-rows)
+    (frame-rows)
+    (large-rows)
+    (limit-rows)
+    (slot-rows)
+    (print "complete")
+    0))
