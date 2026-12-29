@@ -320,6 +320,16 @@
     (check! m "dense-zero-epsilon"
       (diagnostic (f/feature-exec m t rs "DENSE_TRANSFORM" '("r:6" "r:5"))) invalid)))
 
+;; Monotonic nonzero-start offsets still miss the required zero origin.
+(def- feature-gap-checks! ((m Mock)) -> any (!actors !net)
+  (let* ((s0 (host-entry (cons (map) (map)) 12 4 (raw64 '(1 2 2 4))))
+         (s1 (host-entry s0 13 9 "abcd"))
+         (rs (vec 10 11 12 13))
+         (hash-invalid "ERR_INVALID_ARG:invalid hash dtype, offsets, shape or buckets"))
+    (ask m 'reset (map 'slots (car s1) 'data (cdr s1)))
+    (check! m "hash-nonzero-start-offset"
+      (diagnostic (f/feature-exec m t rs "HASH_BYTES" '("xxh64" "0" "r:2" "r:3"))) hash-invalid)))
+
 ;; Device fixtures may encode unsigned addresses as either positive integers or negative i64 bits.
 (def- cuda-inputs ((dn i64) (sn i64) (gn i64) (addr int) (statuses any)) -> any
   (map 'backend 'cuda 'status statuses 'slots
@@ -488,6 +498,7 @@
     (cpu-cases! m)
     (feature-ref-rejections! m)
     (feature-data-rejections! m)
+    (feature-gap-checks! m)
     (dot-rejections! m nil "cpu")
     (dot-rejections! m t "cuda")
     (cuda-case! m "cuda-fwd-shared" nil nil 2 2 2)

@@ -995,9 +995,24 @@
         (+ n (check (cat "linked probe exits successfully: " (at run 2)) 0 (at run 0))
            (check "linked probe reports all checks" "54" (s/trim (at run 1))) 54)))))
 
+;; Slot 0 pinned as LRU tail must survive its own hit and evict the other slot.
+(def- cache-slot0-checks () -> i64
+  (let* ((cfg (unwrap (a/parse-create #("4" "1" "2" "f32" "ram" "-" "-"))))
+         (c0 (c/empty-cache 2))
+         (p1 (unwrap (c/prepare cfg (a/u32s '(0)) 4 1 (a/u32s '(0 1)) 4 2)))
+         (c1 (c/commit c0 (c/reserve c0 p1) (list "")))
+         (p2 (unwrap (c/prepare cfg (a/u32s '(1)) 4 1 (a/u32s '(0 1)) 4 2)))
+         (c2 (c/commit c1 (c/reserve c1 p2) (list "")))
+         (p3 (unwrap (c/prepare cfg (a/u32s '(0)) 4 1 (a/u32s '(0 1)) 4 2)))
+         (c3 (c/commit c2 (c/reserve c2 p3) nil))
+         (p4 (unwrap (c/prepare cfg (a/u32s '(1 2)) 4 2 (a/u32s '(0 2)) 4 2)))
+         (r4 (c/reserve c3 p4)))
+    (check "pinned slot 0 stays while evicting unpinned victim" (list 0 1)
+      (list (pvec-ref (c/Batch-slots r4) 0) (pvec-ref (c/Batch-slots r4) 1)))))
+
 (def xa-cli-main () -> i64 (!ffi !fs !io !exec !try)
   (let* ((p (ffi-alloc-buf 8))
-         (n (+ (math-checks) (wire-checks) (cap-checks) (cpu-workflow p) (gpu-checks p)
+         (n (+ (math-checks) (wire-checks) (cap-checks) (cache-slot0-checks) (cpu-workflow p) (gpu-checks p)
                (pin-checks p) (multi-bag-checks p) (bf16-checks p) (poison-checks p)
                (fsync-checks p 'fsync "weights") (fsync-checks p 'acc-fsync "accumulator")
                (gpu-pin-checks p) (gpu-flush-checks p) (deadline-checks p "SYNC") (deadline-checks p "FLUSH")

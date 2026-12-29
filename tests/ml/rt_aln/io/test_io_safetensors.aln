@@ -328,6 +328,7 @@
       (list "shape product" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}" 0 "product overflows")
       (list "byte size" "{\"a\":{\"dtype\":\"F64\",\"shape\":[1152921504606846975],\"data_offsets\":[0,4]}}" 4 "byte size overflows")
       (list "span" "{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,4]}}" 4 "shape needs 16")
+      (list "span above shape" "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,8]}}" 8 "shape needs 4")
       (list "reversed" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[4,0]}}" 4 "outside the data section")
       (list "past the end" "{\"a\":{\"dtype\":\"U8\",\"shape\":[5],\"data_offsets\":[0,5]}}" 4 "outside the data section")
       (list "one offset" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0]}}" 4 "exactly two")
@@ -444,6 +445,7 @@
     (bad-index! e "{\"weight_map\":{\"q\":\"m-1.safetensors\",\"r\":\"gone.safetensors\"}}" "ERR_IO" "reachable")
     (bad-index! e "{\"weight_map\":{\"q\":\"../m-1.safetensors\"}}" "ERR_INVALID_ARG" "unsafe")
     (bad-index! e "{\"weight_map\":{\"q\":\"\\u002e\\u002e\"}}" "ERR_INVALID_ARG" "unsafe")
+    (bad-index! e "{\"weight_map\":{\"q\":\".\"}}" "ERR_INVALID_ARG" "unsafe")
     (bad-index! e "{\"weight_map\":{\"q\":\"a\\\\b\"}}" "ERR_INVALID_ARG" "unsafe")
     (bad-index! e "{\"weight_map\":{\"q\":\"\"}}" "ERR_INVALID_ARG" "unsafe")
     (bad-index! e "{\"weight_map\":{\"q\":1}}" "ERR_INVALID_ARG" "unsafe")
@@ -455,7 +457,7 @@
     (bad-index! e "{\"weight_map\":[]}" "ERR_INVALID_ARG" "must be an object")
     (bad-index! e "[1,2]" "ERR_INVALID_ARG" "must be an object")
     (bad-index! e "{\"weight_map\":{\"q\":\"m-1.safetensors\"}} x" "ERR_INVALID_ARG" "RFC 8259")
-    (print "[PASS] sharded index: three tensors over two shards, 15 refusals")
+    (print "[PASS] sharded index: three tensors over two shards, 16 refusals")
     t))
 
 ;; ---- Paths, writers and sessions ----

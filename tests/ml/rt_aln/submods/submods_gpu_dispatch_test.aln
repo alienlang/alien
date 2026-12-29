@@ -624,6 +624,7 @@
          (_clear (write-file file ""))
          (count (+ (check "v-negative-alloc" -2 (cdr (c/alloc-buffer mem s -1)))
                   (check "v-round-overflow" -7 (cdr (c/alloc-buffer mem s 18446744073709551615)))
+                  (check "v-round-overflow-bound" -7 (cdr (c/alloc-buffer mem s 18446744073709551601)))
                   (check "v-round-overflow-edge" -3 (cdr (c/alloc-buffer mem s 18446744073709551600)))
                   (check "v-api-range" -3 (cdr (c/alloc-buffer mem s 4294967281)))
                   (check-tape d "v-invalid-alloc-no-driver" "")))
