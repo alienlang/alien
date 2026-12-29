@@ -1,0 +1,2835 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check-ml-phase3-cutover.aln -- Readiness gate for deleting the legacy ML runtime.
+;;;
+;;; The Pure Alien runtime in ext/ml/rt_aln/ replaces the C sources of ext/ml/ and the
+;;; quoted-AST *_leaves.aln files that go with them. Before the bulk deletion, this gate puts
+;;; every file under ext/ml/ in one class and proves that the deletion spares the GPU kernel
+;;; emitters and that the new runtime does not need what is deleted. After it, the strict mode
+;;; proves that the deletion is complete and took nothing else.
+;;;
+;;; What the build needs is answered by the real tools, not by scanning text. Strict mode copies the
+;;; checkout, without any deletion candidate, to a private temporary folder and there parses every ML
+;;; Makefile with make, checks every kept Alien source with the compiler, and builds the SDK adapters with
+;;; make -C ext/ml sdk-adapters, the target that SDK users run, with the CC, CFLAGS and LDFLAGS of the caller. The gate
+;;; has no copy of that recipe. nm then reads the symbols of both libraries and of the helper objects that make built,
+;;; and they must be those of a fixed contract for each library and platform (sdk-contract). No function name is taken
+;;; from the text of a C declaration, and no C code is generated.
+;;; Strict mode needs alien, alien-run, cc, make, nm and tar: a missing one is a violation, never a skip.
+;;; Off macOS no compiler can type-check the Apple branch of rt_metal_ops.m, so there it gets a check
+;;; of its declarations and delimiters only, and the verdict says so.
+;;;
+;;; The checkout is only read. The programs of build/ are copied into the scratch copy, not linked, so a
+;;; Makefile that runs ../../../build/alien-run while make parses it works there, and one that writes to such
+;;; a path changes only the copy. $ALIEN_RUN_BIN, when set, becomes the build/alien-run of the copy and is
+;;; there under its own file name too. This is no sandbox: a Makefile that writes to a fixed absolute path, or
+;;; to a relative one that leads out of the copy, still writes there.
+;;;
+;;; What a [PASS] of strict mode does NOT prove, and the commands that do:
+;;;   1. That emitters and tests succeed when they run. Kept sources are compiled, but only the shader emitter
+;;;      runs. The PTX of the kernels and the results of the tests are not checked. Proof:
+;;;        make test-ml-cpu                                      (the fast CPU subset: every CPU suite except
+;;;                                                              m2a and m8, in 2 of the 3 build modes, and
+;;;                                                              the trailing checks)
+;;;        build/alien-run --lib-dir lib tests/ml/run_ml_tests.aln --full cpu     (every CPU suite with m2a and
+;;;                                                              m8, in all 3 build modes)
+;;;        make -C ext/ml/moe ptx-check                          (PTX of one package; also in diffusion, embed,
+;;;                                                              serve and vlm)
+;;;   2. That the SDK adapters work when they are called. They are linked but never loaded. Proof:
+;;;        build/alien --lib-dir lib --file tests/ml/rt_aln/p3_sdk_adapter_link_test.aln --link-exe /tmp/sdk-test && /tmp/sdk-test
+;;;   3. The Objective-C (Apple) branch of rt_metal_ops.m when this script runs off macOS. Neither its types, nor
+;;;      the functions that it defines, nor the helpers that only it calls are checked: the symbols are those of
+;;;      the C stubs. All helpers of the contract must be defined on every platform. Proof, on macOS:
+;;;        build/alien-run --lib-dir lib tools/scripts/check-ml-phase3-cutover.aln --strict-post-cutover
+;;;                                                              (there it compiles and links that branch)
+;;;        make -C ext/ml sdk-adapters
+;;;   4. Makefile forms that need a real goal other than sdk-adapters. Make parses each Makefile with -qp and a goal
+;;;      of its own, so the recipes of the other goals do not run. It can still run a recipe that remakes an included
+;;;      makefile which is missing or out of date, and every $(shell ...) that it expands, all inside the copy. A missing
+;;;      input behind a pattern rule, a built-in suffix rule after a generated include, a prerequisite that only
+;;;      another goal adds, or an absolute one such as $(CURDIR)/x.c goes unnoticed. Proof:
+;;;        make ml-runtime                                       (daemon and library)
+;;;        make -C ext/ml/PACKAGE all                            (PACKAGE: diffusion, dw_gpu, embed, moe, ...)
+;;;   5. That a function which a kept header newly declares has a definition. No symbol shows a declaration that
+;;;      nothing calls, so add each new public function to sdk-contract: then its definition must exist. The
+;;;      compiler does find a public function that has a definition but no declaration. Proof: a program that
+;;;      calls the function and links with the library.
+;;;
+;;; The manifest of ext/ml/rt_aln/ (rt-aln-groups) has one contract before the deletion and a stricter one after it:
+;;;   --check-rt-aln         one direction: every listed file exists and is not empty. A file that is not listed is only
+;;;                          a note, because work on the runtime goes on and each new file would fail this check on main.
+;;;                          A change that deletes or renames a listed file must update the list.
+;;;   --strict-post-cutover  both directions: the .aln and .als files of the folder are exactly those of the list, so
+;;;                          a file that is not listed fails as [RT-ALN-UNEXPECTED]. Add new files to the list before the
+;;;                          deletion. Of other files only *.md notes may be there.
+;;; The lists of the emitters and of the SDK adapters are exact in strict mode too.
+;;;
+;;; Some tests write a leaf module when they run and import it, such as w50_leaves in tests/ml/ffi/cuda_leaves/. That
+;;; import is not dangling if a source in the same folder of tests/ml/ as the importer, or in one above it, calls
+;;; write-file or write-atomic with a path that ends in the literal name MODULE.aln, directly or through a let binding.
+;;; To name the file without writing it is not enough, and nothing excuses the import of a module that the deletion takes.
+;;; Limitation: let-bound written paths are resolved by a whole-source name lookup rather than per-function scope, so an
+;;; unrelated binding with the same variable name elsewhere in the same source file can hide a missing module.
+;;;
+;;; Names that a source builds from literals with cat or path-join count as references in tests/ as everywhere else. Only
+;;; the eight fixture names that built-name-fixtures lists are exempt, and only in tests/ml/rt_aln/core/p3_cutover_gate_test.aln,
+;;; which plants them in a scratch tree. Limitation: those eight names are exempt everywhere in that one test file,
+;;; including if anything in that file genuinely reads one of them.
+;;;
+;;; Scope of a [PASS]: a PASS from this gate is only a first static check, not proof that the cutover is complete.
+;;; The cutover is complete only after every affected test suite (not just the fast CPU subset) has run and passed.
+;;;
+;;; Classes:
+;;;   legacy_c           deleted: *.c *.h *.m *.mm *.cpp, except the SDK adapters and generated overlays
+;;;   legacy_leaves      deleted: *_leaves.aln (with build_rt_lib_leaves.aln) and *_leaves_* / *_leaves<N>
+;;;   retained_emitters  kept: emit_*.aln (or .als) in any folder outside rt_aln/
+;;;   retained_sdk       kept: ext/ml/rt_metal_ops.{m,h}, ext/ml/rt_vulkan_ops.{c,h}, ext/ml/rt_vulkan_spirv.h
+;;;   retained_build     kept: ext/ml/kernels/build_fs_leaf_obj.aln
+;;;   pure_alien_rt      kept: ext/ml/rt_aln/**/*.{aln,als}
+;;;   rt_aln_other       any other file in ext/ml/rt_aln/
+;;;   other              the rest (tests, Makefiles, generators, build artifacts)
+;;;
+;;; Usage: tools/scripts/check-ml-phase3-cutover.aln [--root DIR] [--alien BIN] [--dry-run] MODE...
+;;;   --report              print file and byte counts of each class, SDK leaf deps, and whole-checkout refs
+;;;   --check-rt-aln        verify ext/ml/rt_aln/ has every listed file, stands alone and passes real checks when
+;;;                         alien is available
+;;;   --check-tests         classify tests/ml/ for cutover impact and catch missing leaf sources
+;;;   --strict-post-cutover verify deletion is complete, exact retained manifests exist and pass real tools,
+;;;                         ext/ml/ obeys a strict post-cutover allowlist, no retained file references deleted
+;;;                         inputs, and no Markdown/HTML link is broken (directory links are accepted).
+;;;   --dry-run             lets --strict-post-cutover skip checks whose tool is missing. It names each skipped
+;;;                         check and prints [DRY-RUN] in place of [PASS]. $CC, $MAKE and $NM select those tools.
+;;; The modes can be combined. A usage error exits 2. Symlinks, special files and unreadable dirs fail.
+
+(import sh :as sh)
+(import str :as s)
+(import path :as path)
+
+;; Tail-folds a small inventory with a pure accumulator, keeping membership construction linear.
+(def- (foldl a b) ((f (fn (a b) a)) (acc a) (xs (list b))) -> a
+  (if (null xs) acc (foldl f (funcall f acc (car xs)) (cdr xs))))
+
+;; Folder of the Pure Alien runtime.
+(def- rt-dir () -> str "ext/ml/rt_aln")
+
+;; Most files one directory of the runtime may hold.
+(def- max-dir-files () -> i64 50)
+
+;; Files of the Pure Alien runtime that must stay, grouped by folder. Never derive the list from the tree being checked.
+;; The header says how each mode compares the tree with it.
+(def- rt-aln-groups () -> (list (pair str str))
+  (list
+    (cons "ext/ml/rt_aln/bridge" "libalien_ml_rt_exports.aln libalien_ml_rt_storage.aln")
+    (cons "ext/ml/rt_aln/builder"
+      (cat "abba_stats.aln diff_oracle.aln runtime_build.aln runtime_build_elf.aln runtime_build_pure.aln "
+           "so_contract_gate.aln valgrind_gate.aln"))
+    (cons "ext/ml/rt_aln/core"
+      (cat "context.aln device.aln dist_io_ops.aln dlpack_own.aln error.aln exact_f32_parse.aln fork_guard.aln "
+           "kernel_launch.aln mem_pool.aln metal_as_helpers.als plan_ptr_patch.aln ptx_disk_cache.aln ptx_module.aln "
+           "tensor_table.aln vulkan_as_helpers.als"))
+    (cons "ext/ml/rt_aln/cpu"
+      (cat "ann_pq.aln bf16.aln buf_arena.aln compat_hybrid_optim.aln compat_paged_fused_emb.aln compat_plan_ops.aln "
+           "compat_tensor_quant.aln cpu_fused.aln dyn_emb.aln fast_lowbit_gemm.aln featprep.aln fp8.aln gemm.aln "
+           "hstu.aln interact.aln linalg_fft.aln lora.aln moe_ssm.aln mt_accel.aln mt_accel_ml.aln ops.aln "
+           "optim_sched.aln q4_simd_fast.als qdecode.aln quant_extra.aln rl_grpo.aln rt_iface.aln sampling.aln "
+           "simd_kernels.aln simd_portable_v128.als simd_v512_attn.als simd_v512_bmm.als simd_v512_f32.als "
+           "simd_v512_geom3d.als simd_v512_optim.als simd_v512_stats.als simd_wide_f32.als sparse_csr.aln "
+           "static_dispatch.aln tbe.aln thread_pool.aln vision_audio.aln"))
+    (cons "ext/ml/rt_aln/cpu/simd"
+      (cat "simd_v512_audio.als simd_v512_conv.als simd_v512_diffusion.als simd_v512_elem.als simd_v512_fft.als "
+           "simd_v512_fp8_w8a8.als simd_v512_gnn.als simd_v512_kmeans.als simd_v512_kv_cache.als "
+           "simd_v512_layout.als simd_v512_lora.als simd_v512_loss.als simd_v512_metrics.als simd_v512_ml_ops.als "
+           "simd_v512_pool.als simd_v512_quant_cast.als simd_v512_rl.als simd_v512_signal.als simd_v512_sparse.als "
+           "simd_v512_tbe.als simd_v512_topk.als simd_v512_vision.als simd_v512_vnni_q4.als"))
+    (cons "ext/ml/rt_aln/cuda"
+      (cat "cuda_core_vision.aln cuda_core_vision_ctx.aln cuda_core_vision_lt.aln cuda_core_vision_ops.aln "
+           "cuda_core_vision_ops_plan.aln cuda_core_vision_plan.aln cuda_core_vision_ptx.aln "
+           "cuda_core_vision_tune.aln cuda_ffi_ops_bridge.aln cuda_ffi_ops_optim_dw.aln cuda_ffi_ops_plans.aln "
+           "cuda_ffi_swish_ln.aln cuda_kernels_pool.aln cuda_mock_driver.aln "
+           "cuda_mock_driver_capture.aln cuda_mock_driver_libs.aln cuda_mock_driver_math.aln "
+           "cuda_mock_driver_ptx.aln cuda_mock_driver_state.aln cuda_mock_driver_work.aln cuda_multi_step.aln "
+           "cuda_multi_step_common.aln cuda_multi_step_kv.aln cuda_multi_step_launch.aln cuda_numeric.aln "
+           "cuda_optim.aln cuda_optim_core.aln cuda_optim_state.aln cuda_ptx_catalog.aln cuda_quant.aln "
+           "cuda_quant_awq.aln cuda_quant_core.aln cuda_quant_emit.aln cuda_quant_families.aln cuda_quant_matmul.aln "
+           "cuda_quant_suite.aln cuda_runtime.aln cuda_streams_graphs.aln cuda_streams_graphs_wire.aln"))
+    (cons "ext/ml/rt_aln/cuda_ann_ops"
+      (cat "ann_cpu_contract.aln ann_cpu_file.aln ann_cpu_index.aln ann_cpu_router.aln ann_gpu_launch.aln "
+           "ann_gpu_plan.aln ann_gpu_runtime.aln ann_graph.aln ann_rank.aln"))
+    (cons "ext/ml/rt_aln/cuda_async_ckpt"
+      (cat "cuda_async_ckpt.aln cuda_async_ckpt_core.aln cuda_async_ckpt_format.aln cuda_async_ckpt_load.aln "
+           "cuda_async_ckpt_save.aln"))
+    (cons "ext/ml/rt_aln/cuda_attn"
+      "cuda_attn.aln cuda_attn_ctx.aln cuda_attn_flash.aln cuda_attn_jagged.aln cuda_attn_ops.aln")
+    (cons "ext/ml/rt_aln/cuda_awq_gptq"
+      "cuda_awq_driver.aln cuda_awq_gptq.aln cuda_awq_load.aln cuda_awq_math.aln cuda_awq_plan.aln")
+    (cons "ext/ml/rt_aln/cuda_cublas" "cuda_cublas_classic.aln cuda_cublaslt_fp4.aln")
+    (cons "ext/ml/rt_aln/cuda_cublaslt"
+      "cuda_cublaslt.aln cuda_cublaslt_cache.aln cuda_cublaslt_fp8.aln cuda_cublaslt_model.aln")
+    (cons "ext/ml/rt_aln/cuda_dcn_prod"
+      "cuda_dcn_prod.aln dcn_prod_driver.aln dcn_prod_plan.aln dcn_prod_wire.aln")
+    (cons "ext/ml/rt_aln/cuda_dlpack" "cuda_dlpack_ops.aln")
+    (cons "ext/ml/rt_aln/cuda_dyn_emb"
+      "cuda_dyn_emb.aln cuda_dyn_emb_driver.aln cuda_dyn_emb_math.aln cuda_dyn_emb_table.aln cuda_dyn_emb_wire.aln")
+    (cons "ext/ml/rt_aln/cuda_featprep_interact"
+      (cat "recprep_buffer.aln recprep_dense.aln recprep_driver.aln recprep_feat.aln recprep_hash.aln "
+           "recprep_interact.aln recprep_lists.aln recprep_ptx.aln"))
+    (cons "ext/ml/rt_aln/cuda_ffi_abi"
+      "cuda_ffi_abi.aln cuda_ffi_abi_dw.aln cuda_ffi_abi_ops.aln cuda_ffi_abi_status.aln cuda_ffi_abi_tensor.aln")
+    (cons "ext/ml/rt_aln/cuda_frontier_llms"
+      (cat "cuda_frontier_llms.aln cuda_frontier_llms_core.aln cuda_frontier_llms_engine.aln "
+           "cuda_frontier_llms_loaders.aln cuda_frontier_llms_tables.aln"))
+    (cons "ext/ml/rt_aln/cuda_hybrid_tbe"
+      "ht_abi.aln ht_cache.aln ht_cpu.aln ht_io.aln ht_native.aln ht_runtime.aln ht_store.aln")
+    (cons "ext/ml/rt_aln/cuda_kv"
+      (cat "cuda_kv.aln cuda_kv_ctx.aln cuda_kv_deltanet.aln cuda_kv_float.aln cuda_kv_grammar.aln cuda_kv_graph.aln "
+           "cuda_kv_quant.aln cuda_kv_serve.aln cuda_kv_ssm.aln cuda_kv_streams.aln cuda_kv_xfer.aln"))
+    (cons "ext/ml/rt_aln/cuda_kv_xfer" "kvx_backend.aln kvx_engine.aln kvx_layout.aln kvx_runtime.aln")
+    (cons "ext/ml/rt_aln/cuda_llm" "cuda_llm.aln cuda_llm_plan.aln cuda_llm_ptx.aln")
+    (cons "ext/ml/rt_aln/cuda_moe" "cuda_moe.aln cuda_moe_ctx.aln cuda_moe_serving.aln")
+    (cons "ext/ml/rt_aln/cuda_pretrain"
+      (cat "cuda_pretrain.aln pretrain_driver.aln pretrain_embedding.aln pretrain_lt.aln pretrain_ops.aln "
+           "pretrain_ready.aln pretrain_state.aln pretrain_stream.aln pretrain_wire.aln"))
+    (cons "ext/ml/rt_aln/cuda_qdecode"
+      (cat "qdecode_block.aln qdecode_driver.aln qdecode_file.aln qdecode_num.aln qdecode_ops.aln qdecode_plan.aln "
+           "qdecode_worker.aln"))
+    (cons "ext/ml/rt_aln/cuda_recsys_ext"
+      "cuda_recsys_ext.aln cuda_recsys_ext_ctx.aln cuda_recsys_ext_host.aln cuda_recsys_ext_kernels.aln")
+    (cons "ext/ml/rt_aln/cuda_shampoo"
+      "cuda_shampoo.aln cuda_shampoo_core.aln cuda_shampoo_math.aln cuda_shampoo_optim.aln cuda_shampoo_roots.aln")
+    (cons "ext/ml/rt_aln/dist"
+      (cat "dist_fast_audit.aln dist_fast_exchange.aln dist_hostred.aln dist_hostred_codec.aln dist_hostred_shm.aln "
+           "dist_hostred_staging.aln dist_hostred_state.aln dist_hostred_transport.aln dist_io_columnar.aln "
+           "dist_io_columnar_fmt.aln dist_io_core.aln dist_io_wire.aln dist_io_wire_fmt.aln dist_io_wire_mixed.aln "
+           "dist_nccl_4d_p2p.aln dist_nccl_core.aln dist_nccl_host.aln dist_nccl_plan.aln dist_oneshot_graph.aln "
+           "dist_oneshot_graph_capture.aln dist_oneshot_graph_channel.aln dist_oneshot_graph_state.aln"))
+    (cons "ext/ml/rt_aln/dist_graph"
+      "dg_collective.aln dg_model.aln dg_replay.aln dg_wire.aln dist_graph.aln")
+    (cons "ext/ml/rt_aln/dist_shm_dma" "dist_shm_dma_codec.aln dist_shm_dma_plan.aln")
+    (cons "ext/ml/rt_aln/engines"
+      (cat "engine_diffusion.aln engine_diffusion_cupti.als engine_diffusion_gpu.aln engine_diffusion_interpose.als "
+           "engine_diffusion_ops.aln engine_diffusion_plan.aln engine_diffusion_weights.aln engine_dw_gpu.aln "
+           "engine_dw_gpu_gate.als engine_dw_gpu_ops.aln engine_dw_gpu_plan.aln engine_ext_multi.aln engine_fsm.aln "
+           "engine_moe_plan.als engine_rocm.aln engine_rocm_abi.aln engine_serve.aln engine_serve_fsm.als "
+           "engine_serve_plan.als engine_train_arena.als engine_vlm_arena.als engine_vlm_embed.aln "
+           "engine_vlm_embed_core.aln engine_vlm_embed_cuda.aln engine_vlm_embed_emb.aln engine_vlm_embed_vlm.aln"))
+    (cons "ext/ml/rt_aln/ffi" "cublaslt.aln cuda_driver.aln cuda_vmm_ipc.aln dl_loader.aln nccl.aln")
+    (cons "ext/ml/rt_aln/hopper"
+      (cat "hopper_blackwell.aln hopper_blackwell_ctx.aln hopper_blackwell_moe.aln hopper_ffi_fp8_lt.aln "
+           "hopper_ffi_wgmma.aln hopper_float.aln hopper_ptx_catalog.aln hopper_registry.aln hopper_wgmma_ctx.aln "
+           "hopper_wgmma_h100.aln hopper_wgmma_tma.aln"))
+    (cons "ext/ml/rt_aln/io"
+      (cat "bulk_io.aln checkpoint.aln compat_arrow_ckpt_bulk.aln dlpack.aln gguf.aln ledger.aln npy.aln "
+           "path_guard.aln register.aln safetensors.aln safetensors_w4.aln shm.aln static_dispatch.aln "
+           "tokenizer_io.aln wire_codec.aln wire_reply_v1.aln"))
+    (cons "ext/ml/rt_aln/submods"
+      (cat "submods_args.aln submods_contract_shim.aln submods_daemon_cli.aln submods_daemon_loop.aln "
+           "submods_dw_ctx.aln submods_dw_ctx_api.aln submods_dw_stream.aln submods_dw_stream_core.aln "
+           "submods_dw_stream_sources.aln submods_dw_stream_wire.aln submods_dw_train.aln submods_media_serve.aln "
+           "submods_registry.aln submods_vk_core.aln submods_vk_drv.aln submods_vk_metal.aln"))
+    (cons "ext/ml/rt_aln/submods_gpu_dispatch"
+      (cat "gpu_dispatch_core.aln gpu_dispatch_execute.aln gpu_dispatch_metal.aln gpu_dispatch_plan.aln "
+           "gpu_dispatch_vk.aln"))
+    (cons "ext/ml/rt_aln/wire" "shm_ring.aln transport.aln")))
+
+;; Exact paths of the 349 files of the Pure Alien runtime manifest.
+(def- rt-aln-files () -> (list str) (manifest-paths (rt-aln-groups) "" nil))
+
+;; Frozen emitter paths, grouped only to keep the inventory readable. Never derive it from the tree being checked.
+(def- emitter-groups () -> (list (pair str str))
+  (list
+    (cons "ext/ml/diffusion" "emit_diffusion_ptx")
+    (cons "ext/ml/dw_gpu" "emit_dw_gpu_ptx")
+    (cons "ext/ml/embed" "emit_embed_ptx")
+    (cons "ext/ml/fsm" "emit_fsm_ptx")
+    (cons "ext/ml/hopper" "emit_h100_b1_ptx emit_h100_b2_ptx emit_hopper_soc_ptx")
+    (cons "ext/ml/kernels/emit_core_mods"
+      (cat "emit_8gpu_scale emit_ann emit_ann_ivf emit_ann_rag emit_ann_util emit_awq_gptq emit_awq_gptq_gemm "
+           "emit_awq_gptq_repack emit_awq_gptq_util emit_bulk_io emit_conv1d_direct emit_cublaslt_fp4 "
+           "emit_cublaslt_fp8_ptx emit_cublaslt_silu emit_cuda_cast emit_cuda_kernels emit_cuda_kernels_half "
+           "emit_cuda_optim emit_dcn_prod emit_dcn_prod_attn emit_dcn_prod_elem emit_dcn_prod_util emit_deepseek_mla "
+           "emit_deltanet emit_deltanet_attn emit_deltanet_moe emit_deltanet_norm emit_deltanet_util emit_dist_fast "
+           "emit_dist_oneshot emit_dist_oneshot_p2p emit_dist_twoshot emit_elastic_tbe emit_ep8_train emit_flash_attn "
+           "emit_flash_attn_bwd emit_flash_attn_common emit_flash_attn_decode emit_flash_attn_fwd emit_flash_attn_tc_gqa "
+           "emit_flash_attn_train_bwd emit_flash_b128 emit_flash_b128_bf16 emit_flash_b128_fp8 emit_flash_b128_gqa emit_flash_bwd_v2"))
+    (cons "ext/ml/kernels/emit_flash_mods"
+      (cat "emit_flash_det emit_flash_det_bf16 emit_flash_det_f32 emit_flash_fa4_cg2_sm100 emit_flash_fa4_sm100 "
+           "emit_flash_fa4_sm100_bwd emit_flash_fa4_sm100_fwd128 emit_flash_fa4_sm100_fwd256 emit_flash_fa4_sm100_util "
+           "emit_fp8_qgemm emit_grammar emit_hstu_fast emit_hstu_fast_ff emit_hstu_fast_red emit_hstu_fast_tc "
+           "emit_hstu_fast_util emit_hstu_prefix emit_hstu_prefix_attn emit_hstu_prefix_norm emit_hstu_prefix_pipe "
+           "emit_hstu_prefix_util emit_hybrid_tbe emit_interact_bmm emit_jagged_attn emit_jagged_attn_bwd5 "
+           "emit_jagged_attn_bwd emit_jagged_attn_core emit_jagged_attn_fwd emit_jagged_attn_util emit_jagged_bmm_attn "
+           "emit_jagged_bmm_attn_bmm emit_jagged_bmm_attn_bwd emit_jagged_bmm_attn_fwd emit_jagged_bmm_attn_util "
+           "emit_kimi_fp8 emit_kv_quant emit_kv_quant_base emit_kv_xfer emit_llama3 emit_llama3_argmax emit_llama3_ops "
+           "emit_llama3_pp emit_llama3_tp4 emit_llama3_tp4_ops emit_llama3_util emit_llama4"))
+    (cons "ext/ml/kernels/emit_flux_mods"
+      (cat "emit_colred emit_dist_shm_dma emit_dist_shm_dma_util emit_dw_stream emit_flux emit_flux_attn emit_flux_conv "
+           "emit_flux_mmdit emit_flux_util emit_flux_vae emit_kv_quant_decode emit_llama3_fast emit_llama3_w4 "
+           "emit_p1b_util emit_quant_suite_util emit_recsys_e2e emit_shampoo"))
+    (cons "ext/ml/kernels/emit_llm_mods"
+      (cat "emit_lora emit_lora_sgmv emit_mamba2 emit_metal_msl emit_mla_fp8 emit_mla_fp8_attn emit_mla_fp8_moe "
+           "emit_mla_fp8_tc emit_mla_fp8_util emit_ml_ptx_path emit_ml_ptx_w3e emit_moe emit_moe_ops emit_moe_route "
+           "emit_moe_util emit_moe_w4_tc emit_mxfp4 emit_mxfp4_moe emit_mxfp4_util emit_nccl_opt emit_nccl_p2p "
+           "emit_nvfp4 emit_nvfp4_attn_pf emit_nvfp4_attn_qk emit_nvfp4_g4 emit_nvfp4_gemm emit_nvfp4_gemv "
+           "emit_nvfp4_util emit_omni emit_omni_talker emit_omni_talker_dec emit_omni_talker_io emit_omni_talker_moe "
+           "emit_omni_talker_util emit_optim_guard emit_paged_attn emit_paged_attn_base emit_paged_attn_decode "
+           "emit_plan_ops emit_plan_ops_base emit_plan_ops_hstu emit_plan_ops_multi emit_plan_ops_pr emit_plan_ops_pr_tbe emit_plan_ops_util"))
+    (cons "ext/ml/kernels" "emit_gir_table emit_ml_ptx emit_ptx_common")
+    (cons "ext/ml/kernels/emit_serve_mods"
+      (cat "emit_serve_ext_attn emit_serve_ext_core emit_serve_ext_lora emit_serve_ext_util emit_serve_ext_w4 "
+           "emit_skinny_gemm emit_skinny_gemm_base emit_skinny_gemm_f32 emit_skinny_gemm_swiglu emit_skinny_gemm_util "
+           "emit_sm90a_wgmma emit_sm90a_wgmma_attn emit_sm90a_wgmma_fb_attn emit_sm90a_wgmma_fb_gemm emit_sm90a_wgmma_gemm "
+           "emit_sparse24 emit_sparse24_codec emit_sparse24_gemm emit_sparse24_util emit_streams emit_swish_ln "
+           "emit_swish_ln_fast emit_swish_ln_util emit_tbe_fast emit_tbe_fast_fwd emit_tbe_fast_sort emit_tbe_fast_upd "
+           "emit_tbe_sr emit_topk_fast emit_topk_fast_util emit_train_fused emit_tts emit_tts_attn_sample emit_tts_codec "
+           "emit_tts_common emit_tts_gemv emit_tts_mega emit_tts_ops emit_video_dit emit_video_dit_conv emit_video_dit_dit"))
+    (cons "ext/ml/kernels" "emit_shaders_cli emit_sm90a_f16_gemm_acc emit_sm90a_wgmma_attn_d128 emit_sm90a_wgmma_attn_d128_ops emit_sm90a_wgmma_common")
+    (cons "ext/ml/kernels/emit_train_mods"
+      (cat "emit_pretrain emit_pretrain_basic emit_pretrain_common emit_pretrain_emb emit_pretrain_norm emit_pretrain_xent_rope "
+           "emit_q3_bf16_moe emit_quant emit_quant_base emit_quant_matmul emit_quant_mma emit_quant_suite "
+           "emit_quant_suite_chol emit_quant_suite_eval emit_quant_suite_mxfp4 emit_quant_suite_prune emit_quant_suite_quant "
+           "emit_quant_util emit_quant_w4_turbo emit_quant_w4_turbo_core emit_qwen3_moe emit_qwen3_moe_direct "
+           "emit_qwen3_moe_norm emit_qwen3_moe_tc emit_qwen3_moe_tcw emit_qwen3_moe_util emit_qwen3_tp8 emit_qwen3_vl_tp8 "
+           "emit_recsys emit_recsys_e2e_fp8 emit_recsys_part2 emit_recsys_part2_ops emit_recsys_quant emit_recsys_v2 "
+           "emit_recsys_v2_tbe emit_rl emit_rl_decode emit_rl_loss emit_rl_util emit_safetensors emit_sampling "
+           "emit_sampling_topk emit_sampling_tp emit_sampling_util emit_serve_ext"))
+    (cons "ext/ml/kernels/emit_vision_mods"
+      (cat "emit_video_dit_util emit_video_dit_vae emit_vision_vit emit_vision_vit_fa2 emit_vision_vit_ln emit_vision_vit_ops "
+           "emit_vision_vit_util emit_vit_fused emit_vit_fused_attn_bf16 emit_vit_fused_attn_f32_bwd emit_vit_fused_attn_f32_fwd "
+           "emit_vit_fused_elem emit_vit_fused_train emit_vit_fused_util emit_vlm emit_vulkan_spirv emit_vulkan_spirv_core "
+           "emit_w8a8 emit_w8a8_gemm emit_w8a8_quant emit_w8a8_util emit_whisper emit_xform_ops emit_xform_ops_attn "
+           "emit_xform_ops_elem emit_xform_ops_fast emit_xform_ops_norm emit_xform_ops_opt emit_xform_ops_rope emit_xform_ops_util"))
+    (cons "ext/ml/moe" "emit_moe_ptx")
+    (cons "ext/ml/serve" "emit_serve_ptx")
+    (cons "ext/ml/train" "emit_train_ptx")
+    (cons "ext/ml/vlm" "emit_vlm_ptx")))
+
+;; Adds the path in folder dir of each name, with a suffix.
+(def- group-paths ((dir str) (names (list str)) (suffix str) (acc (list str))) -> (list str)
+  (if (null names) acc (group-paths dir (cdr names) suffix (cons (cat dir "/" (car names) suffix) acc))))
+
+;; Expands a fixed manifest of (folder . names) to exact paths, without filesystem access.
+(def- manifest-paths ((groups (list (pair str str))) (suffix str) (acc (list str))) -> (list str)
+  (if (null groups) acc
+    (manifest-paths (cdr groups) suffix (group-paths (car (car groups)) (s/split-char (cdr (car groups)) 32) suffix acc))))
+
+;; Exact paths of the emitters that must stay.
+(def- emitter-files () -> (list str) (manifest-paths (emitter-groups) ".aln" nil))
+
+;; Generated overlays used by the retained SDK. They are outputs, not deleted runtime inputs.
+(def- generated-sdk-names () -> (list str) (list "rt_metal_msl_gen.h" "rt_vulkan_spirv_gen.h"))
+
+;; Only these exact generated SDK header paths are exempt from the legacy source ban.
+(def- generated-sdk-path-p ((rel str)) -> bool
+  (member rel (list "ext/ml/build/rt_metal_msl_gen.h" "ext/ml/build/rt_vulkan_spirv_gen.h")))
+
+;; Programs, stamps and generated sources that an ML build writes directly to ext/ml/build/.
+(def- build-output-names () -> (list str)
+  (list ".gen_ptx_stamp" ".pack_mode" ".sdk_config.stamp" ".rt_src.sha256" ".rt_src_asan.sha256" "alien-recsys-e2e"
+        "p8-vulkan-ffi-smoke" "rt_cuda_hopper_soc_ptx.c" "rt_metal_msl_gen.h" "rt_vulkan_spirv_gen.h"))
+
+;; True when every byte of s from i is a letter, digit, _, + or -.
+(def- plain-bytes-p ((s str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) t)
+    ((or (ident-byte-p (byte s i)) (fx= (byte s i) 43) (fx= (byte s i) 45)) (plain-bytes-p s (fx+ i 1)))
+    (t nil)))
+
+;; True for a name without an extension; a hidden stamp may start with a dot.
+(def- plain-stem-p ((s str)) -> bool
+  (and (fx> (len s) 0) (not (equal s ".")) (plain-bytes-p s (if (fx= (byte s 0) 46) 1 0))))
+
+;; True when nm is a plain stem followed by one of the suffixes.
+(def- stem-suffix-p ((nm str) (exts (list str))) -> bool
+  (cond
+    ((null exts) nil)
+    ((and (s/ends-with nm (car exts)) (plain-stem-p (sub nm 0 (fx- (len nm) (len (car exts)))))) t)
+    (t (stem-suffix-p nm (cdr exts)))))
+
+;; Drops the sidecar suffixes that the build adds to the name of an output.
+(def- drop-sidecars ((nm str)) -> str
+  (cond
+    ((s/ends-with nm ".sha256") (drop-sidecars (sub nm 0 (fx- (len nm) 7))))
+    ((s/ends-with nm ".lock") (drop-sidecars (sub nm 0 (fx- (len nm) 5))))
+    (t nm)))
+
+;; True for a file that an ML build writes to one folder: programs, libraries, objects, generated headers
+;; and their stamps. A backup or renamed source (rt_a.c.orig.txt) has a second extension and is not one.
+(def- build-output-p ((nm str)) -> bool
+  (let* ((core (drop-sidecars nm)) (runtime (if (s/ends-with core ".pure") (sub core 0 (fx- (len core) 5)) core)))
+    (or (if (member nm (build-output-names)) t nil)
+        (and (s/starts-with core "alien-ml-rt") (plain-stem-p runtime))
+        (and (s/starts-with nm "rt_") (stem-suffix-p nm (list "_ptx.h" "_ptx_gen.h")))
+        (stem-suffix-p core (list ".o" ".a" ".so" ".dylib"))
+        (stem-suffix-p nm (list ".d" ".o.d" ".tools" ".stamp")))))
+
+;; True for a file of the packed source overlay in ext/ml/build/ptx_z/.
+(def- ptx-overlay-p ((nm str)) -> bool
+  (or (equal nm ".stamp") (equal nm "MANIFEST.txt") (stem-suffix-p nm (list ".c" ".h" ".m"))))
+
+;; The outputs of a real ML build in ext/ml/build/. Every other file there is a stray one.
+(def- ml-build-artifact-p ((rel str)) -> bool
+  (if (not (s/starts-with rel "ext/ml/build/"))
+    nil
+    (let* ((parts (s/split-char (sub rel 13 (len rel)) 47)) (n (length parts)) (top (car parts))
+           (nm (nth (fx- n 1) parts)))
+      (cond
+        ((fx= n 1) (build-output-p nm))
+        ((and (fx= n 2) (equal top "ptx_z")) (ptx-overlay-p nm))
+        ((and (fx= n 2) (member top (list "w2_leaves" "sdk-adapters"))) (build-output-p nm))
+        ((and (fx= n 3) (equal top "cpu_leaves") (plain-stem-p (nth 1 parts)))
+         (or (equal nm "MANIFEST") (build-output-p nm)))
+        (t nil)))))
+
+;; Exact pre-cutover leaf inventory, including all non-rt names. Stems avoid mistaking the inventory for a use.
+(def- leaf-stems () -> (list str)
+  (list
+    "build_rt_lib_leaves" "ad_cupti_leaves" "ad_interpose_leaves" "test_cupti_leaves"
+    "test_interpose_leaves" "dw_gate_z_leaves" "test_gate_z_leaves" "vulkan_spirv_leaves"
+    "rt_ann_leaves" "rt_ann_ops_leaves" "rt_bulk_io_leaves" "rt_c7b_interact_leaves"
+    "rt_c7b_recsys_e2e_leaves" "rt_c8b_audio_omni_leaves" "rt_c8b_tts_leaves" "rt_c9d_dw_arena_guards_leaves"
+    "rt_c9e_leaves" "rt_ckpt_e2e_leaves" "rt_common_leaves" "rt_cpu_bf16_ffi_leaves"
+    "rt_cpu_bf16_leaves" "rt_cpu_pr1_istft_leaves" "rt_cpu_pr1_leaves" "rt_cublas_leaves"
+    "rt_cublaslt_fp4_leaves" "rt_cublaslt_fp8_leaves" "rt_cublaslt_leaves" "rt_cuda_cg_patch_leaves"
+    "rt_cuda_flash_attn_leaves" "rt_cuda_graph_leaves" "rt_cuda_kernels_leaves" "rt_cuda_kv_leaves"
+    "rt_hopper_soc_leaves" "rt_hstu_ops_leaves" "rt_hstu_prefix_leaves" "rt_hybrid_tbe_leaves"
+    "rt_jagged_attn_leaves" "rt_llama3_tp4_leaves" "rt_neon_leaves" "rt_nvfp4_leaves"
+    "rt_parquet_arrow_leaves" "rt_parquet_wire_leaves" "rt_path_wire_leaves" "rt_qdecode_leaves"
+    "rt_qdecode_loop_leaves" "rt_quant_suite_leaves" "rt_recsys_math_leaves" "rt_safetensors_leaves"
+    "rt_safetensors_parse_leaves" "rt_sampling_leaves" "rt_skinny_gemm_leaves" "rt_st_bulkio_leaves"
+    "rt_streams_leaves" "rt_tbe_cpu_leaves" "rt_tts_leaves" "rt_video_dit_leaves"
+    "rt_vit_leaves" "rt_vk_metal_leaves" "rt_vulkan_ops_leaves" "rt_w10b_path_cluster_leaves_a"
+    "rt_w10b_path_cluster_leaves_c" "rt_w10d_cuda_shampoo_cg_leaves_a" "rt_w10d_cuda_shampoo_cg_leaves_b" "rt_w10_flash_leaves"
+    "rt_w10_paged_mla_leaves" "rt_w10_wgmma_leaves" "rt_w11_dist_graph_leaves" "rt_cuda_mxfp4_leaves"
+    "rt_cuda_recsys_fast_leaves" "rt_cuda_shampoo_leaves" "rt_cuda_xform_leaves" "rt_daemon_leaves_batch"
+    "rt_daemon_leaves_compute" "rt_daemon_leaves_rpc" "rt_daemon_leaves_wire" "rt_deltanet_leaves"
+    "rt_dist_graph_leaves" "rt_dist_hostred_8gpu_leaves" "rt_dist_llm_leaves" "rt_dist_oneshot_leaves"
+    "rt_dist_shm_dma_leaves" "rt_dlpack_leaves" "rt_dw_stream_leaves" "rt_dyn_emb_leaves"
+    "rt_ep8_train_leaves" "rt_flux_leaves" "rt_gemm_leaves" "rt_lib_ffi_leaves"
+    "rt_ops_plan_leaves" "rt_plan_leaves_exec" "rt_plan_leaves_graph" "rt_plan_leaves_parse"
+    "rt_plan_leaves_valid" "rt_plan_multi_leaves" "rt_c8b_conv1d_leaves" "rt_dist_leaves"
+    "rt_llama3_leaves" "rt_nccl_p2p_leaves" "rt_w10b_path_cluster_leaves_b" "rt_w10c_cuda_attn_opt_leaves_a"
+    "rt_w10c_cuda_attn_opt_leaves_b" "rt_w10c_cuda_attn_opt_leaves_c" "rt_w2g_awq_leaves" "rt_w4c_mig_recsysv2_leaves"
+    "rt_w4c_omni_mamba2_leaves" "rt_w4e_cuda_ops_leaves" "rt_w7_ann_leaves_a" "rt_w7_ann_leaves_b"
+    "rt_w8c_dist_leaves_b" "rt_w8d_nccl_tp_ep_leaves_a" "rt_whisper_leaves" "w5a_cuda_plan_leaves"
+    "rt_w10a_plan_p2_leaves_a" "rt_w10a_plan_p2_leaves_b" "rt_w10a_plan_p2_leaves_c" "rt_w11_fp8_kv_graph_leaves"
+    "rt_w11_optim_etbe_leaves" "rt_w2g_ffi_leaves" "rt_w2g_moe_leaves" "rt_w2g_pretrain_leaves"
+    "rt_w3_common_leaves" "rt_w4c_mla_serve_leaves" "rt_w4c_qwen3_dcn_leaves" "rt_w4d_fa4_shm_rq_leaves"
+    "rt_w4d_quant_fp8_leaves" "rt_w4d_vlm_vit_rl_leaves" "rt_w4e_metal_ffi_leaves" "rt_w7_cpufused_core_leaves"
+    "rt_w7_cpufused_llama_leaves" "rt_w7_cpufused_verbs_leaves" "rt_w7_cpufused_wpack_leaves" "rt_w7_dlpack_leaves"
+    "rt_w7_etbe_leaves" "rt_w7_featprep_leaves" "rt_w7_interact_leaves" "rt_w7_optim_leaves"
+    "rt_w7_planops_leaves" "rt_w7_tbe_leaves_a" "rt_w7_tbe_leaves_b" "rt_w8a8_leaves"
+    "rt_w8a_cublas_leaves_a" "rt_w8a_cublas_leaves_b" "rt_w8a_cublas_leaves_c" "rt_w8b_cuda_core_leaves_a"
+    "rt_w8b_cuda_core_leaves_b" "rt_w8b_cuda_core_leaves_c" "rt_w8c_dist_leaves_a" "rt_w8c_dist_leaves_c"
+    "rt_w8d_nccl_tp_ep_leaves_b" "rt_w8d_nccl_tp_ep_leaves_c" "rt_w8e_io_ckpt_leaves_a" "rt_w8e_io_ckpt_leaves_b"
+    "rt_w8e_io_ckpt_leaves_c" "rt_w8f_shampoo_pretrain_leaves_a" "rt_w8f_shampoo_pretrain_leaves_b" "rt_w8f_shampoo_pretrain_leaves_c"
+    "w5a_llama3_dist_leaves" "w5a_metal_dw_recsys_leaves" "moe_plan_leaves" "rocm_leaves"
+    "rt_ptx_codec_leaves" "rt_recsys_e2e_leaves" "as_fsm_leaves" "as_plan_leaves"
+    "at_arena_leaves" "vlm_arena_leaves"))
+
+;; Adds missing leaf inventory entries (both .aln filename and bare stem) for checkout reference checks.
+(def- seed-leaf-refs ((stems (list str)) (m (map str str))) -> (map str str)
+  (if (null stems) m
+    (let* ((st (car stems)) (nm (cat st ".aln")))
+      (seed-leaf-refs (cdr stems) (put-new (put-new m nm (cat "R" nm)) st (cat "R" nm))))))
+
+;; Pre-cutover C basenames, grouped by suffix. Bare includes must still be found after their files are gone.
+(def- c-groups () -> (list (pair str str))
+  (list
+    (cons ".c" "ad_malloc_interpose ae_cuda_host_stub alien_ml_dlpack alien_ml_rt alien_ml_rt_lib alien_recsys_e2e dw_gate_z_preload h100_cu_driver mock_libcublas mock_libcuda mock_libnccl rt_cuda_hopper_soc rt_dw_stream rt_vulkan_dispatch")
+    (cons ".cpp" "ad_cupti_gate")
+    (cons ".h"
+      (cat "alien_diffusion_cuda alien_dw_gpu_cuda alien_embed_cuda alien_h100_batch1 alien_h100_batch2 alien_moe_cuda "
+           "alien_serve_cuda alien_train_cuda alien_vlm_cuda dw_abi_types dw_guards q3_bf16_dispatch q3_bf16_moe_ptx "
+           "rt_ann_ops rt_bulk_io rt_common rt_cpu_bf16 rt_cpu_fused_ops rt_cpu_fused_verbs rt_cpu_pr1_ops rt_cublas "
+           "rt_cublaslt_fp4 rt_cublaslt_fp8 rt_cublaslt rt_cuda_4d_parallel rt_cuda_8gpu_scale rt_cuda_ann "
+           "rt_cuda_async_ckpt rt_cuda_awq_gptq rt_cuda_bf16_gemv rt_cuda_cast rt_cuda_cg_patch rt_cuda_cluster_migrate "
+           "rt_cuda_colred rt_cuda_conv1d_direct rt_cuda_dcn_prod rt_cuda_deepseek_mla rt_cuda_deltanet rt_cuda_elastic_tbe "
+           "rt_cuda_ep8_train rt_cuda_flash_attn rt_cuda_flash_b128 rt_cuda_flash_bwd_v2 rt_cuda_flash_det "
+           "rt_cuda_flash_fa4_cg2_sm100 rt_cuda_flash_fa4_sm100 rt_cuda_flux rt_cuda_fp8_ptx rt_cuda_fsdp_overlap "
+           "rt_cuda_gemm_sym rt_cuda_grammar rt_cuda_graph rt_cuda_hopper_soc rt_cuda_hstu_fast rt_cuda_hstu_prefix "
+           "rt_cuda_interact_bmm rt_cuda_jagged_attn rt_cuda_jagged_bmm_attn rt_cuda_kernels rt_cuda_kimi_fp8 "
+           "rt_cuda_kv_quant rt_cuda_kv_xfer rt_cuda_llama3_argmax rt_cuda_llama3 rt_cuda_llama3_overlap rt_cuda_llama3_pp "
+           "rt_cuda_llama3_tp4 rt_cuda_llama3_tp4_hf rt_cuda_llama3_tp4_kernels rt_cuda_llama3_tp4_turbo rt_cuda_llama4 "
+           "rt_cuda_lora rt_cuda_mamba2 rt_cuda_mla_fp8 rt_cuda_moe rt_cuda_moe_w4_tc rt_cuda_mxfp4 rt_cuda_nvfp4 "
+           "rt_cuda_omni rt_cuda_omni_talker rt_cuda_optim_guard rt_cuda_optim rt_cuda_paged_attn rt_cuda_plan_ops "
+           "rt_cuda_pretrain rt_cuda_quant rt_cuda_quant_mma rt_cuda_quant_suite rt_cuda_quant_w4_turbo rt_cuda_qwen3_moe "
+           "rt_cuda_qwen3_tp8 rt_cuda_qwen3_vl_tp8 rt_cuda_recsys_e2e rt_cuda_recsys rt_cuda_recsys_quant rt_cuda_recsys_v2 "
+           "rt_cuda_rl rt_cuda_sampling rt_cuda_serve_ext rt_cuda_shampoo rt_cuda_shampoo_ptx rt_cuda_skinny_gemm "
+           "rt_cuda_sm90a_wgmma rt_cuda_sparse24 rt_cuda_streams rt_cuda_swish_ln rt_cuda_tbe_fast rt_cuda_topk_fast "
+           "rt_cuda_train_fused rt_cuda_tts rt_cuda_video_dit rt_cuda_vision_vit rt_cuda_vit_fused rt_cuda_vlm rt_cuda_w8a8 "
+           "rt_cuda_whisper rt_cuda_xform_ops rt_device_abi rt_dist_fast rt_dist_graph rt_dist rt_dist_hostred "
+           "rt_dist_oneshot rt_dist_oneshot_ptx rt_dist_shm_dma rt_dist_twoshot_ptx rt_dlpack rt_dw_stream_cuda "
+           "rt_dw_stream rt_dw_stream_ptx rt_dyn_emb rt_featprep_ops rt_ffi_api rt_ffi_dist rt_ffi_dw rt_ffi_fp8_lt "
+           "rt_ffi_jagged rt_ffi_quant rt_ffi_shampoo rt_ffi_sm90a_wgmma rt_ffi_swish_ln rt_fp8 rt_gemm rt_hstu_ops "
+           "rt_hybrid_tbe rt_interact_ops rt_metal_dispatch rt_nccl_opt rt_nccl_p2p rt_neon_ops rt_ops rt_parquet_ops "
+           "rt_path_guard rt_plan rt_ptx_codec rt_qdecode rt_qdecode_loop rt_qgemm_fp8 rt_quant_matmul rt_quant_matmul_ptx "
+           "rt_recsys_e2e_checkpoint rt_recsys_e2e_config rt_recsys_e2e_cuda rt_recsys_e2e_fp8 rt_recsys_e2e_ptx "
+           "rt_recsys_e2e_shard rt_safetensors rt_shm rt_tbe_ops rt_vulkan_dispatch vlm_arena_manifest"))))
+
+;; Adds missing inventory entries after live files have been indexed.
+(def- seed-leaves ((stems (list str)) (m (map str str))) -> (map str str)
+  (if (null stems) m
+    (let ((nm (cat (car stems) ".aln")))
+      (seed-leaves (cdr stems) (put-new m nm (cat "D" nm))))))
+
+;; Indexes deleted C names for the whole-checkout reference scan (and deleted .o stems).
+(def- seed-c ((groups (list (pair str str))) (m (map str str))) -> (map str str)
+  (if (null groups) m
+    (let ((suffix (car (car groups))))
+      (seed-c (cdr groups)
+        (foldl (lambda ((acc (map str str)) (stem str)) -> (map str str)
+                 (let ((nm (cat stem suffix)))
+                   (map-put acc nm (cat "R" nm)))) m (s/split-char (cdr (car groups)) 32))))))
+
+;; Indexes deleted C (.c/.cpp) and leaf .o basenames for Makefile rule checking.
+(def- deleted-obj-map ((groups (list (pair str str))) (lstems (list str)) (files (list (pair str i64))))
+  -> (map str str)
+  (let* ((m0 (foldl (lambda ((acc (map str str)) (st str)) -> (map str str)
+                      (map-put acc (cat st ".o") (cat st ".aln"))) (map) lstems))
+         (m1 (foldl (lambda ((acc (map str str)) (g (pair str str))) -> (map str str)
+                      (if (or (equal (car g) ".c") (equal (car g) ".cpp"))
+                        (foldl (lambda ((a (map str str)) (st str)) -> (map str str)
+                                 (map-put a (cat st ".o") (cat st (car g))))
+                               acc (s/split-char (cdr g) 32))
+                        acc)) m0 groups)))
+    (foldl (lambda ((acc (map str str)) (f (pair str i64))) -> (map str str)
+             (let ((rel (car f)) (cls (class-of (car f))))
+               (if (or (equal cls "legacy_leaves")
+                       (and (equal cls "legacy_c") (any-suffix-p rel (list ".c" ".cpp" ".m" ".mm"))))
+                 (let ((st (drop-ext (sh/basename rel))))
+                   (map-put acc (cat (string-downcase st) ".o") (sh/basename rel)))
+                 acc))) m1 files)))
+
+;; The leaf build script that stays, because the mobile runtime and the VLM arena proof use it.
+(def- leaf-builder () -> str "ext/ml/kernels/build_fs_leaf_obj.aln")
+
+;; The symbols of the SDK libraries that ext/ml/Makefile builds, as #(library part platforms names). The part exports
+;; is what the shared library defines for its callers, and helpers is what its Alien-S source defines for the adapter.
+;; Platforms are linux and darwin. A function that only macOS has gets a row of its own for darwin, so that Linux
+;; does not ask for it. Never derive a name from the tree being checked. Update a row with the API that it describes.
+(def- sdk-contract () -> (list (tuple str str str str))
+  (list
+    (vec "vulkan" "exports" "linux darwin"
+         (cat "rt_vulkan_active_handles rt_vulkan_add_f32 rt_vulkan_alloc rt_vulkan_cast_f16_to_f32 "
+              "rt_vulkan_cast_f32_to_f16 rt_vulkan_copy_strided_f32 rt_vulkan_destroy rt_vulkan_download "
+              "rt_vulkan_embed_f32 rt_vulkan_embed_ids_ok rt_vulkan_free rt_vulkan_gemm_f32 rt_vulkan_gemv_f32 "
+              "rt_vulkan_info rt_vulkan_init rt_vulkan_init_ex rt_vulkan_is_available rt_vulkan_kernel_name "
+              "rt_vulkan_last_error rt_vulkan_q4_g32_gemm rt_vulkan_q4_g32_gemv rt_vulkan_q8_0_gemv "
+              "rt_vulkan_rmsnorm_f32 rt_vulkan_rope_f32 rt_vulkan_sdpa_f32 rt_vulkan_softmax_f32 "
+              "rt_vulkan_swiglu_f32 rt_vulkan_upload"))
+    (vec "vulkan" "helpers" "linux darwin"
+         (cat "spv_as_verify_flow spv_as_verify_interface spv_as_verify_layout vkops_buf_size vkops_check_limits "
+              "vkops_compute_family vkops_copy_err vkops_dev_score vkops_embed_ids_ok vkops_format_vk_err "
+              "vkops_has_ext vkops_job_check vkops_pack_info vkops_pick_memory vkops_prepare_op vkops_slot_commit "
+              "vkops_slot_find vkops_slot_free vkops_slot_pop vkops_validate_xfer"))
+    (vec "metal" "exports" "linux darwin"
+         (cat "rt_metal_active_handles rt_metal_add_f32 rt_metal_alloc rt_metal_buffer_contents "
+              "rt_metal_cast_f16_to_f32 rt_metal_cast_f32_to_f16 rt_metal_causal_sdpa_f32 rt_metal_copy_strided_f32 "
+              "rt_metal_destroy rt_metal_download rt_metal_embed_f32 rt_metal_free rt_metal_gemm_f16 "
+              "rt_metal_gemm_f32 rt_metal_gemv_f16 rt_metal_gemv_f32 rt_metal_info rt_metal_init "
+              "rt_metal_is_available rt_metal_last_error rt_metal_pool_trim rt_metal_q4_g32_gemv rt_metal_q8_0_gemv "
+              "rt_metal_rmsnorm_f32 rt_metal_rope_ex_f32 rt_metal_rope_f32 rt_metal_sdpa_strided_f32 "
+              "rt_metal_set_sdpa_split rt_metal_set_simdgroup rt_metal_simdgroup_active rt_metal_softmax_f32 "
+              "rt_metal_swiglu_f32 rt_metal_sync rt_metal_upload"))
+    (vec "metal" "helpers" "linux darwin"
+         (cat "mtl_as_alloc_slot mtl_as_make_handle mtl_as_plan_op mtl_as_pool_can_admit mtl_as_pool_find "
+              "mtl_as_resolve_slot mtl_as_round_alloc w5a_md_metal_copy3d_check w5a_md_metal_embed_ids_ok "
+              "w5a_md_metal_sdpa_auto_split"))))
+
+;; The names of one part of the contract of a library on a platform.
+(def- contract-names ((lib str) (part str) (os str)) -> (list str)
+  (foldl (lambda ((acc (list str)) (r (tuple str str str str))) -> (list str)
+           (if (and (equal (at r 0) lib) (equal (at r 1) part) (s/contains (at r 2) os)) (append (s/split-ws (at r 3)) acc) acc))
+         nil (sdk-contract)))
+
+;; The platform SDK adapters. They stay C, with each header that they include.
+(def- sdk-files () -> (list str)
+  (list "ext/ml/rt_metal_ops.m" "ext/ml/rt_metal_ops.h" "ext/ml/rt_vulkan_ops.c" "ext/ml/rt_vulkan_ops.h"
+        "ext/ml/rt_vulkan_spirv.h"))
+
+;; Retained top-level and ML build manifests required post-cutover.
+(def- required-build-files () -> (list str)
+  (list "Makefile" "ext/ml/Makefile" (leaf-builder)))
+
+;; ===========================================================================
+;; Pure classification by path
+;; ===========================================================================
+
+;; True when s ends with any suffix in exts.
+(def- any-suffix-p ((s str) (exts (list str))) -> bool
+  (cond ((null exts) nil) ((s/ends-with s (car exts)) t) (t (any-suffix-p s (cdr exts)))))
+
+;; Finds the last index of '.' in nm strictly after 0, or -1.
+(def- last-dot ((nm str) (i i64)) -> i64
+  (cond
+    ((fx<= i 0) -1)
+    ((fx= (byte nm i) 46) i)
+    (t (last-dot nm (fx- i 1)))))
+
+;; Drops the final .ext suffix from a basename.
+(def- drop-ext ((nm str)) -> str
+  (let ((i (last-dot nm (fx- (len nm) 1))))
+    (if (fx> i 0) (sub nm 0 i) nm)))
+
+;; True for Alien source, regular or Typed Alien-S.
+(def- alien-src-p ((rel str)) -> bool (any-suffix-p (string-downcase rel) (list ".aln" ".als")))
+
+;; True for paths inside ext/ml/rt_aln/.
+(def- in-rt-p ((rel str)) -> bool (s/starts-with rel (cat (rt-dir) "/")))
+
+;; True for the files of the SDK adapters.
+(def- sdk-adapter-p ((rel str)) -> bool (if (member rel (sdk-files)) t nil))
+
+;; The C sources the cutover deletes (excluding generated SDK headers under ext/ml/build/).
+(def- legacy-c-p ((rel str)) -> bool
+  (and (not (generated-sdk-path-p rel))
+       (any-suffix-p rel (list ".c" ".h" ".m" ".mm" ".cpp"))))
+
+;; C-family source, including alternate suffixes and backup copies, in either case.
+(def- c-family-p ((rel str)) -> bool
+  (let ((nm (string-downcase (sh/basename rel))))
+    (any-suffix-p (before nm ".bak")
+      (list ".c" ".h" ".m" ".mm" ".cpp" ".cc" ".cxx" ".cp" ".c++" ".h++" ".metal"
+            ".hpp" ".hh" ".hxx" ".inl" ".inc" ".cu" ".cuh"))))
+
+;; Drops an Alien source suffix.
+(def- drop-suffix ((nm str)) -> str
+  (if (alien-src-p nm) (sub nm 0 (fx- (len nm) 4)) nm))
+
+;; True when every byte of s is an ASCII digit.
+(def- digits-only-p ((s str) (i i64)) -> bool
+  (cond
+    ((fx= (len s) 0) nil)
+    ((fx>= i (len s)) t)
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-only-p s (fx+ i 1)))
+    (t nil)))
+
+;; True when a module or file stem names a leaf file, whole, split, or numerically suffixed (e.g. rt_leaves2).
+(def- leaves-stem-p ((stem str)) -> bool
+  (let* ((nm (string-downcase stem))
+         (idx (string-find nm "_leaves" 0)))
+    (or (equal nm "leaves")
+        (s/ends-with nm "_leaves")
+        (s/contains nm "_leaves_")
+        (and (fx>= idx 0) (digits-only-p (sub nm (fx+ idx 7) (len nm)) 0)))))
+
+;; True when the path is the Alien source of a leaf file.
+(def- leaves-file-p ((rel str)) -> bool
+  (and (alien-src-p rel) (leaves-stem-p (drop-suffix (sh/basename rel)))))
+
+;; True for GPU kernel emitters, wherever they are.
+(def- emitter-p ((rel str)) -> bool
+  (and (alien-src-p rel) (s/starts-with (sh/basename rel) "emit_")))
+
+;; Tests the deletion rules alone. It ignores emitter-p so that an overlap can show.
+(def- deletable-p ((rel str)) -> bool
+  (and (not (in-rt-p rel)) (or (legacy-c-p rel) (leaves-file-p rel))))
+
+;; True when an emitter also matches a deletion rule.
+(def- overlap-p ((rel str)) -> bool
+  (and (not (in-rt-p rel)) (emitter-p rel) (deletable-p rel)))
+
+;; The class of one path. Emitters come first, so an overlap is never counted for deletion.
+(def- class-of ((rel str)) -> str
+  (cond
+    ((in-rt-p rel) (if (alien-src-p rel) "pure_alien_rt" "rt_aln_other"))
+    ((emitter-p rel) "retained_emitters")
+    ((sdk-adapter-p rel) "retained_sdk")
+    ((equal rel (leaf-builder)) "retained_build")
+    ((ml-build-artifact-p rel) "other")
+    ((legacy-c-p rel) "legacy_c")
+    ((leaves-file-p rel) "legacy_leaves")
+    (t "other")))
+
+;; True for the files of ext/ml/ that the cutover deletes.
+(def- candidate-p ((rel str)) -> bool
+  (and (s/starts-with rel "ext/ml/") (if (member (class-of rel) (list "legacy_c" "legacy_leaves")) t nil)))
+
+;; Retained ML subpackages permitted post-cutover.
+(def- ml-subpkg-p ((pkg str)) -> bool
+  (member pkg (list "audio_gpu" "diffusion" "dw_gpu" "embed" "fsm" "hopper"
+                    "moe" "rocm" "serve" "train" "vlm")))
+
+;; Strict post-cutover allowlist for every file under ext/ml/.
+(def- ext-ml-allowed-p ((rel str) (em (map str bool))) -> bool
+  (let* ((subp (sub rel 7 (len rel)))
+         (slash (string-find subp "/" 0))
+         (top (if (fx< slash 0) "" (sub subp 0 slash)))
+         (nm (sh/basename rel))
+         (low (string-downcase nm)))
+    (cond
+      ((sdk-adapter-p rel) t)
+      ((ml-build-artifact-p rel) t)
+      ((equal rel (leaf-builder)) t)
+      ((map-has em rel) t)
+      ((s/ends-with low ".md") (not (equal top "build")))
+      ((in-rt-p rel) (and (alien-src-p rel) (not (leaves-file-p rel))))
+      ((equal top "") (equal rel "ext/ml/Makefile"))
+      ((equal top "kernels")
+       (or (equal rel "ext/ml/kernels/TOPIC-FOLDERS")
+           (and (alien-src-p rel) (not (leaves-file-p rel)) (not (emitter-p rel)))))
+      ((ml-subpkg-p top)
+       (or (member nm (list "Makefile" ".gitignore"))
+           (any-suffix-p low (list ".map" ".lean"))
+           (and (alien-src-p rel) (not (leaves-file-p rel)) (not (emitter-p rel)))))
+      (t nil))))
+
+;; ===========================================================================
+;; Directory walk
+;; ===========================================================================
+
+;; Reads the file type bits of a path without following links: 0 when missing, -1 on an error.
+(def- entry-stat ((p str)) -> (pair i64 i64) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> any (sys-lstat p)))))
+    (cond
+      ((not (eq (at r 0) 'ok)) (cons -1 0))
+      ((null (at r 1)) (cons 0 0))
+      (t (cons (fxand (nth 2 (at r 1)) 61440) (nth 0 (at r 1)))))))
+
+;; Only root checkout metadata and tool output are excluded. No source, ML or docs subdirectory is skipped.
+(def- skip-dir-p ((rel str)) -> bool
+  (member rel (list ".git" ".build_cache" "build")))
+
+;; Refuses a file with no read bits even for a privileged runner; the actual read still catches ACL errors.
+(def- readable-p ((p str) (dir bool)) -> bool (!fs-ro !try)
+  (let ((st (xa-try (lambda () -> any (sys-lstat p)))))
+    (and (eq (at st 0) 'ok) (pairp (at st 1))
+         (fx> (fxand (nth 2 (at st 1)) 292) 0)
+         (or (not dir) (fx> (fxand (nth 2 (at st 1)) 73) 0)))))
+
+;; Sorts the entries of one directory into files (with sizes), subdirectories and errors.
+(def- sort-entries ((root str) (dir str) (names (list str)) (files (list (pair str i64)))
+                    (dirs (list str)) (errs (list str)) (n i64))
+  -> (values (list (pair str i64)) (list str) (list str) i64) (!fs-ro !try)
+  (if (null names)
+    (values files dirs errs n)
+    (let* ((rel (if (equal dir "") (car names) (cat dir "/" (car names))))
+           (st (entry-stat (sh/path-join root rel)))
+           (kind (car st)))
+      (cond
+        ((fx= kind 32768)
+         (sort-entries root dir (cdr names) (cons (cons rel (cdr st)) files) dirs errs (fx+ n 1)))
+        ((fx= kind 16384)
+         (sort-entries root dir (cdr names) files
+                       (if (skip-dir-p rel) dirs (cons rel dirs)) errs n))
+        (t
+         (let ((why (cond ((fx= kind 40960) "[SYMLINK] ") ((fx<= kind 0) "[IO] cannot stat ")
+                          (t "[SPECIAL-FILE] "))))
+           (sort-entries root dir (cdr names) files dirs (cons (cat why rel) errs) (fx+ n 1))))))))
+
+;; Walks the pending directories. Returns #(files errors).
+(def- walk ((root str) (pending (list str)) (files (list (pair str i64))) (errs (list str)))
+  -> (vec any) (!fs-ro !try)
+  (if (null pending)
+    (vec files errs)
+    (let* ((dir (car pending))
+           (p (sh/path-join root dir))
+           (kind (car (entry-stat p)))
+           (es (cond ((fx= kind 0) -2)
+                     ((and (fx= kind 16384) (readable-p p t)) (sys-readdir-result p))
+                     (t -13))))
+      (if (numberp es)
+        (walk root (cdr pending) files (cons (cat "[IO] cannot list " dir " (error " (str es) ")") errs))
+        (bind (fs ds er n) (sort-entries root dir es files (cdr pending) errs 0)
+          (walk root ds fs
+                (if (and (in-rt-p (cat dir "/")) (fx> n (max-dir-files)))
+                  (cons (cat "[RT-ALN-DIR-CAP] " dir " has " (str n) " files (maximum "
+                             (str (max-dir-files)) ")") er)
+                  er)))))))
+
+;; Walks ext/ml/ after checking that it and its parent are real directories.
+(def- scan ((root str)) -> (vec any) (!fs-ro !try)
+  (if (and (fx= (car (entry-stat (sh/path-join root "ext"))) 16384)
+           (fx= (car (entry-stat (sh/path-join root "ext/ml"))) 16384))
+    (walk root (list "ext/ml") nil nil)
+    (vec nil (list (cat "[IO] no directory ext/ml under " root)))))
+
+;; ===========================================================================
+;; Uses of leaf files in the runtime
+;; ===========================================================================
+
+;; Last part of a module name (a.b.c) or path (a/b/c), without the source suffix.
+(def- module-stem ((nm str)) -> str
+  (let ((parts (s/split-char (drop-suffix (sh/basename nm)) 46)))
+    (string-downcase (nth (fx- (length parts) 1) parts))))
+
+;; The module named by an (import ...) form, or "" for any other form.
+(def- import-name ((x (pair any any))) -> str
+  (if (and (symbolp (car x)) (equal (string-downcase (str (car x))) "import")
+           (pairp (cdr x)) (or (symbolp (car (cdr x))) (stringp (car (cdr x)))))
+    (str (car (cdr x)))
+    ""))
+
+;; True for the stem of a leaf file or of the leaf build script that stays.
+(def- rt-banned-stem-p ((stem str)) -> bool
+  (or (leaves-stem-p stem) (equal stem (drop-suffix (sh/basename (leaf-builder))))))
+
+;; Puts the elements of a vector literal on the worklist.
+(def- push-items ((v (vec any)) (i i64) (work (list any))) -> (list any)
+  (if (fx>= i (len v)) work (push-items v (fx+ i 1) (cons (at v i) work))))
+
+;; Collects imports of leaf modules and strings that are paths of leaf files. The suffix alone is no path.
+(def- leaf-uses ((work (list any)) (rel str) (acc (list str))) -> (list str)
+  (if (null work)
+    acc
+    (let ((x (car work)) (rest (cdr work)))
+      (cond
+        ((pairp x)
+         (let ((m (import-name x)))
+           (leaf-uses (cons (car x) (cons (cdr x) rest)) rel
+                      (if (rt-banned-stem-p (module-stem m))
+                        (cons (cat "[RT-ALN-LEAVES-IMPORT] " rel " imports " m) acc)
+                        acc))))
+        ((vecp x) (leaf-uses (push-items x 0 rest) rel acc))
+        ((and (stringp x) (alien-src-p x) (not (s/starts-with (sh/basename x) "_leaves.")) (rt-banned-stem-p (drop-suffix (sh/basename x))))
+         (leaf-uses rest rel (cons (cat "[RT-ALN-LEAVES-PATH] " rel " names " x) acc)))
+        (t (leaf-uses rest rel acc))))))
+
+;; Blanks a leading #! line, which the parser does not accept.
+(def- drop-shebang ((src str)) -> str
+  (if (s/starts-with src "#!")
+    (let ((nl (string-find src "\n" 0))) (if (fx< nl 0) "" (sub src nl (len src))))
+    src))
+
+;; Violations of one Alien source of the runtime.
+(def- source-errs ((root str) (rel str)) -> (list str) (!fs-ro !try)
+  (let ((src (read-or-nil root rel)))
+    (if (null src)
+      (list (cat "[IO] cannot read " rel))
+      (let ((pr (try-parse-lisp (drop-shebang src))))
+        (if (eq (at pr 0) 'ok)
+          (leaf-uses (list (at pr 1)) rel nil)
+          (list (cat "[RT-ALN-PARSE] " rel ": " (str (at pr 1)))))))))
+
+;; ===========================================================================
+;; File reading, comment stripping, binary & URL helpers
+;; ===========================================================================
+
+;; Reads a file, or gives nil when it cannot be read.
+(def- read-or-nil ((root str) (rel str)) -> (? str) (!fs-ro !try)
+  (let ((p (sh/path-join root rel)))
+    (if (not (readable-p p nil))
+      nil
+      (let ((rd (xa-try (lambda () -> str (read-file p)))))
+        (if (eq (at rd 0) 'ok) (at rd 1) nil)))))
+
+;; Suffixes of binary files that should never be scanned for text references.
+(def- binary-ext-p ((rel str)) -> bool
+  (any-suffix-p (string-downcase rel)
+    (list ".gif" ".png" ".jpg" ".jpeg" ".webp" ".bmp" ".ico" ".svgz" ".pdf" ".zip" ".gz" ".bz2" ".xz"
+          ".zst" ".tar" ".woff" ".woff2" ".ttf" ".otf" ".wasm" ".o" ".a" ".so" ".dylib" ".dll" ".exe"
+          ".bin" ".elf" ".spv" ".ptxbin" ".npy" ".safetensors" ".gguf")))
+
+;; True when src contains a NUL byte.
+(def- has-nul-p ((src str)) -> bool
+  (fx>= (bytes-find-byte src 0 0) 0))
+
+;; Strips /* ... */ and // ... comments from C-family source in O(N).
+(def- strip-c-comments-loop ((s str) (i i64) (n i64) (mode i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)) (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0)))
+      (cond
+        ((fx= mode 1)
+         (if (fx= b 10)
+           (strip-c-comments-loop s (fx+ i 1) n 0 (strbuf-push-byte! sb 10))
+           (strip-c-comments-loop s (fx+ i 1) n 1 sb)))
+        ((fx= mode 2)
+         (if (and (fx= b 42) (fx= b1 47))
+           (strip-c-comments-loop s (fx+ i 2) n 0 (strbuf-push-byte! sb 32))
+           (strip-c-comments-loop s (fx+ i 1) n 2 (if (fx= b 10) (strbuf-push-byte! sb 10) sb))))
+        ((fx= mode 3)
+         (if (and (fx= b 92) (fx< (fx+ i 1) n))
+           (strip-c-comments-loop s (fx+ i 2) n 3 (strbuf-push-byte! (strbuf-push-byte! sb b) b1))
+           (strip-c-comments-loop s (fx+ i 1) n (if (fx= b 34) 0 3) (strbuf-push-byte! sb b))))
+        ((and (fx= b 47) (fx= b1 47)) (strip-c-comments-loop s (fx+ i 2) n 1 sb))
+        ((and (fx= b 47) (fx= b1 42)) (strip-c-comments-loop s (fx+ i 2) n 2 sb))
+        ((fx= b 34) (strip-c-comments-loop s (fx+ i 1) n 3 (strbuf-push-byte! sb b)))
+        (t (strip-c-comments-loop s (fx+ i 1) n 0 (strbuf-push-byte! sb b)))))))
+
+;; Strips C comments while preserving line breaks and string literals.
+(def- strip-c-comments ((src str)) -> str
+  (if (fx< (bytes-find-byte src 0 47) 0)
+    src
+    (strip-c-comments-loop src 0 (len src) 0 (strbuf-new (len src)))))
+
+;; Strips # comment from one Makefile/shell/YAML line (respecting quotes and \# escapes).
+(def- strip-hash-line ((line str) (i i64) (n i64) (q i64)) -> str
+  (cond
+    ((and (fx= i 0) (fx< (bytes-find-byte line 0 35) 0)) line)
+    ((fx>= i n) line)
+    (t
+     (let ((b (byte line i)))
+       (cond
+         ((and (fx= b 92) (fx< (fx+ i 1) n)) (strip-hash-line line (fx+ i 2) n q))
+         ((and (fx= q 0) (or (fx= b 34) (fx= b 39))) (strip-hash-line line (fx+ i 1) n b))
+         ((and (fx> q 0) (fx= b q)) (strip-hash-line line (fx+ i 1) n 0))
+         ((and (fx= q 0) (fx= b 35)) (sub line 0 i))
+         (t (strip-hash-line line (fx+ i 1) n q)))))))
+
+;; True for Makefile paths.
+(def- makefile-p ((rel str)) -> bool
+  (let ((nm (sh/basename rel)))
+    (or (if (member nm (list "Makefile" "GNUmakefile" "makefile")) t nil) (s/ends-with nm ".mk"))))
+
+;; True for shell/YAML/Python scripts using # line comments.
+(def- hash-script-p ((rel str)) -> bool
+  (any-suffix-p (string-downcase rel) (list ".sh" ".yml" ".yaml" ".py")))
+
+;; Strips comments appropriate for rel before scanning text references.
+(def- strip-comments-for ((rel str) (src str)) -> str
+  (cond
+    ((c-family-p rel) (strip-c-comments src))
+    ((or (makefile-p rel) (hash-script-p rel))
+     (string-join (map-lines-hash (s/split-lines src) nil) "\n"))
+    (t src)))
+
+;; Strips # comments across lines in tail-recursive order.
+(def- map-lines-hash ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (map-lines-hash (cdr lines) (cons (strip-hash-line (car lines) 0 (len (car lines)) 0) acc))))
+
+;; True when a URL scheme starts at index i (zero-alloc fast path on first byte).
+(def- url-at-p ((s str) (i i64) (n i64)) -> bool
+  (let ((b (byte s i)) (rem (fx- n i)))
+    (cond
+      ((fx= b 104)
+       (or (and (fx>= rem 7) (equal (sub s i (fx+ i 7)) "http://"))
+           (and (fx>= rem 8) (equal (sub s i (fx+ i 8)) "https://"))))
+      ((fx= b 102) (and (fx>= rem 6) (equal (sub s i (fx+ i 6)) "ftp://")))
+      ((fx= b 109) (and (fx>= rem 7) (equal (sub s i (fx+ i 7)) "mailto:")))
+      (t nil))))
+
+;; Advances past a URL token ending at whitespace or delimiter.
+(def- skip-url ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx<= (byte s i) 32) (member (byte s i) (list 34 39 41 62 93)))
+    i
+    (skip-url s (fx+ i 1) n)))
+
+;; ===========================================================================
+;; What the SDK adapters need
+;; ===========================================================================
+
+;; Parses an #include / #import line into (raw-target . quoted-p), or nil.
+(def- parse-include ((line str)) -> (? (pair str bool))
+  (let* ((l (s/trim line))
+         (d (if (s/starts-with l "#") (s/trim (sub l 1 (len l))) ""))
+         (is-inc (or (s/starts-with d "include") (s/starts-with d "import")))
+         (q (if is-inc (string-find d "\"" 0) -1))
+         (a (if is-inc (string-find d "<" 0) -1))
+         (use-q (and (fx>= q 0) (or (fx< a 0) (fx< q a))))
+         (from (if use-q q a))
+         (to (if (fx< from 0) -1 (string-find d (if use-q "\"" ">") (fx+ from 1)))))
+    (if (and is-inc (fx> to from))
+      (cons (s/trim (sub d (fx+ from 1) to)) use-q)
+      nil)))
+
+;; Maps the base name of each C deletion candidate to its path.
+(def- legacy-c-names ((files (list (pair str i64))) (m (map str str))) -> (map str str)
+  (cond
+    ((null files) m)
+    ((equal (class-of (car (car files))) "legacy_c")
+     (legacy-c-names (cdr files) (map-put m (sh/basename (car (car files))) (car (car files)))))
+    (t (legacy-c-names (cdr files) m))))
+
+;; True when a quoted #include target resolves to an existing regular file in the checkout.
+(def- include-exists-p ((root str) (rel str) (raw str)) -> bool (!fs-ro !try)
+  (let* ((d1 (path/normalize-lexical (cat (sh/dirname rel) "/" raw)))
+         (d2 (path/normalize-lexical (cat "ext/ml/" raw)))
+         (d3 (path/normalize-lexical raw)))
+    (or (fx= (car (entry-stat (sh/path-join root d1))) 32768)
+        (fx= (car (entry-stat (sh/path-join root d2))) 32768)
+        (fx= (car (entry-stat (sh/path-join root d3))) 32768))))
+
+;; Violations of one adapter: includes of deletion candidates or missing quoted/rt_* headers.
+(def- include-errs ((root str) (rel str) (lines (list str)) (dead (map str str)) (strict bool) (acc (list str)))
+  -> (list str) (!fs-ro !try)
+  (if (null lines)
+    acc
+    (let ((inc (parse-include (car lines))))
+      (if (null inc)
+        (include-errs root rel (cdr lines) dead strict acc)
+        (let* ((raw (car inc)) (quoted (cdr inc)) (nm (sh/basename raw)))
+          (include-errs root rel (cdr lines) dead strict
+            (cond
+              ((member nm (generated-sdk-names)) acc)
+              ((map-has dead nm)
+               (cons (cat "[SDK-INCLUDE] " rel " includes " (map-get-or dead nm "")) acc))
+              ((and strict (or quoted (s/starts-with nm "rt_")) (not (include-exists-p root rel raw)))
+               (cons (cat "[SDK-INCLUDE] " rel " includes " nm ", which does not exist") acc))
+              (t acc))))))))
+
+;; Reads each adapter without its comments and returns the violations of its includes.
+(def- sdk-scan ((root str) (files (list (pair str i64))) (dead (map str str)) (strict bool) (errs (list str)))
+  -> (list str) (!fs-ro !try)
+  (cond
+    ((null files) errs)
+    ((not (equal (class-of (car (car files))) "retained_sdk")) (sdk-scan root (cdr files) dead strict errs))
+    (t
+     (let* ((rel (car (car files))) (src (read-or-nil root rel)))
+       (sdk-scan root (cdr files) dead strict
+         (if (null src)
+           (cons (cat "[IO] cannot read " rel) errs)
+           (include-errs root rel (s/split-lines (strip-c-comments src)) dead strict errs)))))))
+
+;; How many of the functions fns a leaf source defines.
+(def- count-defs ((src str) (fns (list str)) (n i64)) -> i64
+  (cond
+    ((null fns) n)
+    ((s/contains src (cat "(def " (car fns) " ")) (count-defs src (cdr fns) (fx+ n 1)))
+    (t (count-defs src (cdr fns) n))))
+
+;; A line for each leaf file that defines helpers of the adapters. fns are the helpers of the symbol contract.
+(def- sdk-leaf-deps ((root str) (files (list (pair str i64))) (fns (list str)) (acc (list str)))
+  -> (list str) (!fs-ro !try)
+  (cond
+    ((or (null files) (null fns)) acc)
+    ((not (equal (class-of (car (car files))) "legacy_leaves")) (sdk-leaf-deps root (cdr files) fns acc))
+    (t
+     (let* ((rel (car (car files))) (n (count-defs (or (read-or-nil root rel) "") fns 0)))
+       (sdk-leaf-deps root (cdr files) fns
+         (if (fx> n 0)
+           (cons (cat "note: deletion candidate defines " (str n) " functions of the SDK adapters: " rel) acc)
+           acc))))))
+
+;; ===========================================================================
+;; Real tool verification (alien, cc, make, sync-doc-links)
+;; ===========================================================================
+
+;; Finds the checkout root holding a prebuilt build/alien relative to dir.
+(def- find-tool-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/exec-p (sh/path-join dir "build/alien")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-tool-root p))))))
+
+;; Discovers alien binary via --alien, $ALIEN_BIN, <root>/build/alien, script/cwd repo, or PATH.
+(def- discover-alien ((root str) (explicit str)) -> (? str) (!fs-ro !exec)
+  (if (not (equal explicit ""))
+    explicit
+    (let* ((env (sh/getenv "ALIEN_BIN"))
+           (sc (sh/getenv "ALIEN_SCRIPT_PATH"))
+           (r1 (sh/path-join root "build/alien"))
+           (sroot (if (null sc) nil (find-tool-root (sh/dirname (sh/abs-path sc)))))
+           (croot (find-tool-root (sh/cwd))))
+      (cond
+        ((and (not (null env)) (sh/exec-p env)) env)
+        ((sh/exec-p r1) r1)
+        ((and (not (null sroot)) (sh/exec-p (sh/path-join sroot "build/alien"))) (sh/path-join sroot "build/alien"))
+        ((and (not (null croot)) (sh/exec-p (sh/path-join croot "build/alien"))) (sh/path-join croot "build/alien"))
+        (t (sh/which "alien"))))))
+
+;; Discovers alien-run binary beside alien or in PATH.
+(def- discover-alien-run ((root str) (alien-bin (? str))) -> (? str) (!fs-ro !exec)
+  (let* ((env (sh/getenv "ALIEN_RUN_BIN"))
+         (r1 (sh/path-join root "build/alien-run"))
+         (beside (if (null alien-bin) "" (sh/path-join (sh/dirname alien-bin) "alien-run"))))
+    (cond
+      ((and (not (null env)) (sh/exec-p env)) env)
+      ((sh/exec-p r1) r1)
+      ((and (not (equal beside "")) (sh/exec-p beside)) beside)
+      (t (sh/which "alien-run")))))
+
+;; Appends --lib-dir <root>/<rel> for each existing directory in extra.
+(def- lib-dir-loop ((root str) (extra (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null extra)
+    acc
+    (let ((d (sh/path-join root (car extra))))
+      (lib-dir-loop root (cdr extra) (if (sh/dir-p d) (append acc (list "--lib-dir" d)) acc)))))
+
+;; Builds the --lib-dir args for checking an Alien source under root (falling back to tool repo lib/ when root has none).
+(def- lib-dir-args ((root str) (alien-bin str) (extra (list str))) -> (list str) !fs-ro
+  (let* ((lib-p (sh/path-join root "lib"))
+         (tlib (sh/path-join (sh/dirname (sh/dirname alien-bin)) "lib"))
+         (base (cond
+                 ((sh/dir-p lib-p) (list "--lib-dir" lib-p))
+                 ((sh/dir-p tlib) (list "--lib-dir" tlib))
+                 (t nil))))
+    (lib-dir-loop root extra base)))
+
+;; First non-empty line of stderr/stdout for compact error diagnostics.
+(def- first-line ((text str)) -> str
+  (let ((t0 (s/trim text)))
+    (if (equal t0 "") "" (before t0 "\n"))))
+
+;; The line that says why a tool failed: the first with any of the marks, or else the first line.
+(def- cause-line ((text str) (marks (list str))) -> str
+  (if (null marks)
+    (first-line text)
+    (let ((ls (keep-lines (s/split-lines text) (car marks))))
+      (if (null ls) (cause-line text (cdr marks)) (s/trim (car ls))))))
+
+;; The lines that contain a mark, in order.
+(def- keep-lines ((lines (list str)) (mark str)) -> (list str)
+  (reverse (foldl (lambda ((acc (list str)) (l str)) -> (list str) (if (s/contains l mark) (cons l acc) acc)) nil lines)))
+
+;; Runs alien --check-only on one file if it exists as a regular file.
+(def- check-one-aln ((alien-bin str) (root str) (rel str) (extras (list str))) -> (list str) (!fs-ro !exec !try)
+  (let ((p (sh/path-join root rel)))
+    (if (not (fx= (car (entry-stat p)) 32768))
+      nil
+      (let* ((cmd (append (cons alien-bin (lib-dir-args root alien-bin extras)) (list "--check-only" "--file" p)))
+             (r (sh/exec-cmd cmd "")))
+        (if (fx= (at r 0) 0)
+          nil
+          (list (cat "[ALIEN-CHECK] " rel ": " (first-line (cat (at r 2) "\n" (at r 1))))))))))
+
+;; Runs alien --alien-s --out-obj <tmp.o> on one Typed Alien-S helper file.
+(def- check-one-als ((alien-bin str) (root str) (tmp str) (rel str)) -> (list str) (!fs !fs-ro !exec !try)
+  (let ((p (sh/path-join root rel)))
+    (if (not (fx= (car (entry-stat p)) 32768))
+      nil
+      (let* ((out (sh/path-join tmp (cat (sh/basename rel) ".o")))
+             (r (sh/exec-cmd (list alien-bin "--alien-s" "--allow-fp-simd" "--out-obj" out "--file" p) "")))
+        (if (fx= (at r 0) 0)
+          nil
+          (list (cat "[ALIEN-CHECK] " rel ": " (first-line (cat (at r 2) "\n" (at r 1))))))))))
+
+;; Runs real alien --check-only / --alien-s on key runtime helpers for --check-rt-aln. Strict mode checks every source.
+(def- alien-check-errs ((root str) (alien-bin (? str)) (explicit-p bool)) -> (list str) (!io !fs !fs-ro !exec !try)
+  (cond
+    ((and explicit-p (or (null alien-bin) (not (sh/exec-p alien-bin))))
+     (list (cat "[TOOL-MISSING] alien binary not executable: " (or alien-bin ""))))
+    ((null alien-bin)
+     (progn (print-err "[SKIP] alien --check-only: alien not found") nil))
+    (t
+     (let ((rt (list "ext/ml/rt_aln")))
+       (append (check-one-aln alien-bin root "ext/ml/kernels/emit_ptx_common.aln" (list "ext/ml/kernels"))
+         (append (check-one-aln alien-bin root "ext/ml/rt_aln/core/exact_f32_parse.aln" rt)
+           (append (check-one-aln alien-bin root "ext/ml/rt_aln/core/error.aln" rt)
+             (sh/with-temp-dir "p3-als-check"
+               (lambda ((tmp str)) -> (list str)
+                 (append (check-one-als alien-bin root tmp "ext/ml/rt_aln/core/vulkan_as_helpers.als")
+                         (check-one-als alien-bin root tmp "ext/ml/rt_aln/core/metal_as_helpers.als")))))))))))
+
+;; Paths of the tools as #(alien alien-run cc make tar nm), with "" for a missing one.
+(type Tools (tuple str str str str str str))
+
+;; Tools that strict mode needs: the SDK compiler, make and nm, by $CC, $MAKE and $NM or by their usual names.
+(def- find-tool ((var str) (name str)) -> str (!fs-ro !exec)
+  (let* ((env (s/trim (or (sh/getenv var) ""))) (word (if (equal env "") name (car (s/split-ws env)))))
+    (if (s/contains word "/")
+      (if (sh/exec-p word) word "")
+      (or (sh/which word) ""))))
+
+;; Arguments that follow the program in $CC, as in "ccache cc".
+(def- cc-args () -> (list str) !exec
+  (let ((ws (s/split-ws (or (sh/getenv "CC") "")))) (if (null ws) nil (cdr ws))))
+
+;; The absolute path of the runner that $ALIEN_RUN_BIN names, relative to the working directory of the caller, or "".
+(def- env-run () -> str (!fs-ro !exec)
+  (let ((p (sh/getenv "ALIEN_RUN_BIN"))) (if (and (not (null p)) (sh/exec-p p)) (sh/abs-path p) "")))
+
+;; Finds the tools. Alien tools get absolute paths, because the builds run in other folders.
+(def- find-tools ((root str) (alien-bin (? str))) -> Tools (!fs-ro !exec)
+  (let ((run (discover-alien-run root alien-bin)))
+    (vec (if (and (not (null alien-bin)) (sh/exec-p (sh/abs-path alien-bin))) (sh/abs-path alien-bin) "")
+         (if (null run) "" (sh/abs-path run))
+         (find-tool "CC" "cc")
+         (find-tool "MAKE" "make")
+         (or (sh/which "tar") "")
+         (find-tool "NM" "nm"))))
+
+;; One line for each missing tool, with the checks that need it.
+(def- missing-tools ((tl Tools)) -> (list str)
+  (foldl (lambda ((acc (list str)) (p (tuple str str str))) -> (list str)
+           (if (equal (at p 0) "") (cons (cat (at p 1) " not found, needed for " (at p 2)) acc) acc))
+         nil
+         (list (vec (at tl 0) "alien" "the check of every kept Alien source and the SDK build")
+               (vec (at tl 1) "alien-run" "the SDK build and the document link check")
+               (vec (at tl 2) "cc" "the SDK adapters and headers")
+               (vec (at tl 3) "make" "the ML Makefiles and the SDK build")
+               (vec (at tl 4) "tar" "the scratch copy that every real build runs in")
+               (vec (at tl 5) "nm" "the symbols of the SDK adapters"))))
+
+;; Environment of a real build: nothing of an outer make may leak in, and messages are plain ASCII.
+(def- build-env () -> (list (pair str str))
+  (list (cons "MAKEFLAGS" "") (cons "MFLAGS" "") (cons "MAKEFILES" "") (cons "MAKELEVEL" "") (cons "LC_ALL" "C")))
+
+;; ---- Scratch copy without the deletion candidates ----
+
+;; True for a file that the scratch copy leaves out: a deletion candidate or an old build output.
+(def- scratch-skip-p ((rel str)) -> bool
+  (or (s/starts-with rel "ext/ml/build/") (s/contains rel "\n")
+      (candidate-p rel)))
+
+;; The readable files that the scratch copy takes.
+(def- scratch-list ((root str) (files (list (pair str i64))) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null files)
+    acc
+    (let ((rel (car (car files))))
+      (scratch-list root (cdr files)
+        (if (and (not (scratch-skip-p rel)) (readable-p (sh/path-join root rel) nil)) (cons rel acc) acc)))))
+
+;; Copies the files to the folder dst. Everything that a build writes stays there.
+(def- scratch-copy ((root str) (dst str) (tar str) (rels (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (let* ((names (string-join (foldl (lambda ((acc (list str)) (r str)) -> (list str) (cons (cat "./" r) acc)) nil rels) (bytes-byte 0)))
+         (mk (sh/mkdir-p dst))
+         (r (sh/exec-cmd (list "sh" "-c" "\"$1\" -C \"$2\" --null -T - -cf - | \"$1\" -C \"$3\" -xf -" "sh" tar root dst)
+                         (cat names (bytes-byte 0))))
+         (got (length (at (walk dst (list "") nil nil) 0))) (want (length rels)))
+    (if (and mk (fx= (at r 0) 0) (fx= got want))
+      nil
+      (list (cat "[SCRATCH] copied " (str got) " of " (str want) " files: " (first-line (at r 2)))))))
+
+;; Tools that the Makefiles run by relative path, such as ../../../build/alien-run.
+(def- make-tools () -> (list str) (list "alien" "alien-compiler" "alien-fmt" "alien-run" "alien-ir-verify"))
+
+;; Adds #(path name) for each name in the folder dir that is a program.
+(def- dir-programs ((dir str) (names (list str)) (acc (list (tuple str str)))) -> (list (tuple str str)) !fs-ro
+  (if (null names) acc
+    (let ((p (sh/path-join dir (car names))))
+      (dir-programs dir (cdr names) (if (and (sh/file-p p) (sh/exec-p p)) (cons (vec p (car names)) acc) acc)))))
+
+;; The programs for build/ of the scratch copy, as #(path name): the runner of $ALIEN_RUN_BIN, the programs of the
+;; checkout, those beside the alien in use, and the tools in use. The first one with a name counts.
+(def- tool-copies ((root str) (tl Tools)) -> (list (tuple str str)) (!fs-ro !exec !try)
+  (let* ((own (sh/path-join root "build")) (es (sys-readdir-result own)) (alien (at tl 0)) (run (at tl 1)) (env (env-run))
+         (all (append (if (equal env "") nil (list (vec env "alien-run")))
+                (append (dir-programs own (if (numberp es) nil es) nil)
+                  (append (if (equal alien "") nil (append (dir-programs (sh/dirname alien) (make-tools) nil) (list (vec alien "alien"))))
+                          (if (equal run "") nil (list (vec run "alien-run") (vec run (sh/basename run)))))))))
+    (at (foldl (lambda ((r (tuple (list (tuple str str)) (map str bool))) (c (tuple str str)))
+                       -> (tuple (list (tuple str str)) (map str bool))
+                 (if (map-has (at r 1) (at c 1)) r (vec (cons c (at r 0)) (map-put (at r 1) (at c 1) t))))
+               (vec nil (map)) all) 0)))
+
+;; Copies those programs into build/ of the scratch copy, read-only. A link would let a Makefile that writes to
+;; build/ change the program of the checkout itself.
+(def- copy-tools ((root str) (tree str) (tl Tools)) -> (list str) (!fs !fs-ro !exec !try)
+  (let ((dir (sh/path-join tree "build")))
+    (sh/mkdir-p dir)
+    (let ((r (sh/exec-cmd (append (list "sh" "-c" (cat "d=$1; shift; while [ $# -gt 0 ]; do cp -p -- \"$1\" \"$d/$2\" && "
+                                                       "chmod 0555 \"$d/$2\" || exit 1; shift 2; done") "sh" dir)
+                                  (foldl (lambda ((acc (list str)) (c (tuple str str))) -> (list str) (cons (at c 0) (cons (at c 1) acc)))
+                                         nil (tool-copies root tl))) "")))
+      (if (fx= (at r 0) 0) nil (list (cat "[SCRATCH] cannot copy the tools of build/: " (first-line (at r 2))))))))
+
+;; ---- Makefiles ----
+
+;; The goal that a real make reaches: it has no prerequisite and no recipe. make -q and make -n still run
+;; recipe lines that start with + or name $(MAKE), so a goal of the Makefile itself would run commands.
+(def- probe-goal () -> str "__p3_cutover_probe__")
+
+;; Adds the folders and names of a Makefile database: #(rules prerequisites), each a path as written.
+(def- db-scan ((lines (list str)) (on bool) (rule bool) (rules (map str bool)) (deps (map str bool)))
+  -> (tuple (map str bool) (map str bool))
+  (if (null lines)
+    (vec rules deps)
+    (let* ((l (car lines)) (colon (string-find l ":" 0)))
+      (cond
+        ((equal l "# Files") (db-scan (cdr lines) t t rules deps))
+        ((equal l "# Not a target:") (db-scan (cdr lines) on nil rules deps))
+        ((or (not on) (equal l "") (fx< colon 1) (member (byte l 0) (list 9 32 35)) (s/starts-with l ".SUFFIXES:")) (db-scan (cdr lines) on t rules deps))
+        (t
+         (db-scan (cdr lines) on t (if rule (put-words rules (s/split-ws (sub l 0 colon))) rules)
+                  (put-words deps (s/split-ws (sub l (fx+ colon 1) (len l))))))))))
+
+;; Adds words to a set.
+(def- put-words ((m (map str bool)) (ws (list str))) -> (map str bool)
+  (foldl (lambda ((acc (map str bool)) (w str)) -> (map str bool) (map-put acc w t)) m ws))
+
+;; The checkout path of a name in a Makefile in dir ("" for the root), or "" for one outside.
+(def- from-dir ((dir str) (w str)) -> str
+  (cond ((or (equal w "") (s/starts-with w "/")) "")
+        ((equal dir "") (path/normalize-lexical w))
+        (t (path/normalize-lexical (cat dir "/" w)))))
+
+;; Adds the prerequisites below ext/ml/ or tests/ml/ that neither exist in the scratch copy nor have a rule.
+(def- db-errs ((tree str) (mk str) (dir str) (rules (map str bool)) (deps (list str)) (acc (list str)))
+  -> (list str) (!fs-ro !try)
+  (if (null deps)
+    acc
+    (let* ((w (car deps)) (p (from-dir dir w)))
+      (db-errs tree mk dir rules (cdr deps)
+        (if (and (prefixed-p p (list "ext/ml/" "tests/ml/")) (source-ext-p p) (not (s/contains p "/build/"))
+                 (not (map-has rules w)) (fx= (car (entry-stat (sh/path-join tree p))) 0))
+          (cons (cat "[MAKE-CHECK] " mk " has a prerequisite " p ", which does not exist") acc)
+          acc)))))
+
+;; One setting of an environment. The value nil unsets the variable.
+(def- env-pair ((k str) (v (? str))) -> (pair str (? str)) (cons k v))
+
+;; Environment in which make parses a Makefile. A variable of the caller that names an Alien tool may not lead out of
+;; the copy, so $ALIEN_BIN and $ALIEN_RUN_BIN name the programs there and the others keep the defaults of the Makefile.
+(def- parse-env ((tree str)) -> (list (pair str (? str)))
+  (foldl (lambda ((acc (list (pair str (? str)))) (e (pair str str))) -> (list (pair str (? str))) (cons (env-pair (car e) (cdr e)) acc))
+         (list (env-pair "ALIEN" nil) (env-pair "ALIEN_RUN" nil) (env-pair "ALIEN_IR_VERIFY" nil)
+               (env-pair "ALIEN_BIN" (sh/path-join tree "build/alien")) (env-pair "ALIEN_RUN_BIN" (sh/path-join tree "build/alien-run")))
+         (build-env)))
+
+;; Parses one Makefile of the scratch copy with the real make and checks its database.
+(def- make-one ((tree str) (make-bin str) (probe str) (mk str)) -> (list str) (!fs-ro !exec !try)
+  (let ((dir (if (s/contains mk "/") (sh/dirname mk) "")))
+    (if (not (fx= (car (entry-stat (sh/path-join tree mk))) 32768))
+      nil
+      (let ((r (sh/exec-in-dir (if (equal dir "") tree (sh/path-join tree dir)) (parse-env tree)
+                               (list make-bin "-qp" "--no-print-directory" "-f" (sh/basename mk) "-f" probe (probe-goal)) "")))
+        (if (fx= (at r 0) 0)
+          (let ((db (db-scan (s/split-lines (at r 1)) nil t (map) (map))))
+            (db-errs tree mk dir (at db 0) (map-keys (at db 1)) nil))
+          (list (cat "[MAKE-CHECK] " mk ": " (cause-line (at r 2) (list "***" "rror")))))))))
+
+;; The Makefiles that make must parse: that of the root, that of ext/ml/, and those of its packages.
+(def- ml-makefiles ((rels (list str))) -> (list str)
+  (foldl (lambda ((acc (list str)) (r str)) -> (list str)
+           (if (and (or (fx< (string-find r "/" 0) 0) (s/starts-with r "ext/ml/"))
+                    (member (sh/basename r) (list "Makefile" "GNUmakefile" "makefile"))) (cons r acc) acc))
+         nil rels))
+
+;; Checks each Makefile in turn.
+(def- make-errs ((tree str) (make-bin str) (probe str) (mks (list str)) (acc (list str))) -> (list str) (!fs-ro !exec !try)
+  (if (null mks) acc
+    (make-errs tree make-bin probe (cdr mks) (append (make-one tree make-bin probe (car mks)) acc))))
+
+;; ---- Alien sources ----
+
+;; Name of the module that a source declares, or "" for a program without one.
+(def- module-name ((forms any)) -> str
+  (if (and (pairp forms) (pairp (car forms)) (equal (str (car (car forms))) "module")
+           (pairp (cdr (car forms))) (symbolp (car (cdr (car forms)))))
+    (str (car (cdr (car forms))))
+    ""))
+
+;; Adds the modules that the top-level forms, or the forms of their module, import.
+(def- import-names ((forms any) (acc (list str))) -> (list str)
+  (if (not (pairp forms))
+    acc
+    (let* ((x (car forms)) (nm (if (pairp x) (import-name x) "")))
+      (import-names (cdr forms)
+        (cond ((not (equal nm "")) (cons nm acc))
+              ((and (pairp x) (equal (str (car x)) "module")) (import-names (cdr x) acc))
+              (t acc))))))
+
+;; A kept source is #(path module folder imports calls-c). The folder is where a --lib-dir finds the module. A source
+;; without a module, or in another place than its module name says, has module "" and is checked as a file.
+(type KeptSrc (tuple str str str (list str) bool))
+
+;; True for the runtime source that is Typed Alien-S although its suffix is .aln. The runtime builder compiles it so too.
+(def- alien-s-aln-p ((rel str)) -> bool (equal rel "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"))
+
+;; Reads every kept Alien source of the scratch copy, except Typed Alien-S.
+(def- kept-srcs ((tree str) (rels (list str)) (seen (map str bool)) (acc (list KeptSrc))) -> (list KeptSrc) (!fs-ro !try)
+  (if (null rels)
+    acc
+    (let ((rel (car rels)))
+      (if (or (not (and (s/starts-with rel "ext/ml/") (s/ends-with (string-downcase rel) ".aln"))) (alien-s-aln-p rel))
+        (kept-srcs tree (cdr rels) seen acc)
+        (let* ((src (or (read-or-nil tree rel) "")) (pr (try-parse-lisp (drop-shebang src)))
+               (ok (eq (at pr 0) 'ok))
+               (nm (if ok (module-name (at pr 1)) ""))
+               (tail (cat "/" (s/replace-all nm "." "/") ".aln"))
+               (as-mod (and (not (equal nm "")) (s/ends-with rel tail) (not (map-has seen nm)))))
+          (kept-srcs tree (cdr rels) (if as-mod (map-put seen nm t) seen)
+            (cons (vec rel (if as-mod nm "") (if as-mod (sub rel 0 (fx- (len rel) (len tail))) "")
+                       (if ok (import-names (at pr 1) nil) nil)
+                       (or (s/contains src "(extern-c ") (s/contains src "(export-c "))) acc)))))))
+
+;; The --lib-dir arguments for the kept sources: their module folders, then the standard library.
+(def- kept-lib-dirs ((tree str) (alien-bin str) (srcs (list KeptSrc))) -> (list str) !fs-ro
+  (let* ((dirs (map-keys (foldl (lambda ((m (map str bool)) (k KeptSrc)) -> (map str bool)
+                                  (if (equal (at k 1) "") m (map-put m (at k 2) t))) (map) srcs)))
+         (mods (foldl (lambda ((acc (list str)) (d str)) -> (list str)
+                        (cons "--lib-dir" (cons (sh/path-join tree d) acc))) nil (reverse (s/sort-strings dirs)))))
+    (append mods (lib-dir-args tree alien-bin nil))))
+
+;; A program that imports the modules and calls none. The compiler still checks each definition in them.
+(def- union-src ((srcs (list KeptSrc)) (i i64) (acc (list str))) -> str
+  (if (null srcs)
+    (cat "(module p3_cutover_union\n" (string-join acc "") "  (export xa-cli-main)\n  (def xa-cli-main () -> i64 0))\n")
+    (union-src (cdr srcs) (fx+ i 1) (cons (cat "  (import " (at (car srcs) 1) " :as m" (str i) ")\n") acc))))
+
+;; Job specs that check each source alone. A module that calls C needs --lib, and a program needs its entry
+;; point, so a source passes when either way of checking it does.
+(def- single-specs ((tree str) (tmp str) (cmd (list str)) (srcs (list KeptSrc)) (i i64)
+                    (acc (list (tuple str (list str) (? (list (pair str str))) str (? i64)))))
+  -> (list (tuple str (list str) (? (list (pair str str))) str (? i64))) (!fs !fs-ro !try)
+  (if (null srcs)
+    acc
+    (let* ((k (car srcs)) (w (sh/path-join tmp (cat "p3_cutover_one" (str i) ".aln")))
+           (f (if (equal (at k 1) "") (sh/path-join tree (at k 0)) w)))
+      (if (equal (at k 1) "") t (sh/write-atomic w (union-src (list k) 0 nil) 420))
+      (single-specs tree tmp cmd (cdr srcs) (fx+ i 1)
+        (cons (vec (at k 0)
+                   (append (list "sh" "-c" (cat "f=$1; shift; \"$@\" --check-only --file \"$f\" >/dev/null 2>&1 || "
+                                                "exec \"$@\" --check-only --lib --file \"$f\"") "sh" f) cmd)
+                   nil tree nil) acc)))))
+
+;; Runs jobs in parallel and names each that failed.
+(def- run-specs ((tag str) (specs (list (tuple str (list str) (? (list (pair str str))) str (? i64)))))
+  -> (list str) (!io !fs-ro !exec !actors !try)
+  (foldl (lambda ((acc (list str)) (r (tuple str i64 str str i64))) -> (list str)
+           (if (fx= (at r 1) 0) acc
+             (cons (cat "[" tag "] " (at r 0) ": " (cause-line (cat (at r 3) "\n" (at r 2)) (list "rror"))) acc)))
+         nil (sh/run-parallel (sh/nproc) specs)))
+
+;; The sources that a checked source reaches through imports, from the pending names.
+(def- reach ((pending (list str)) (by-name (map str KeptSrc)) (seen (map str bool))) -> (map str bool)
+  (if (null pending)
+    seen
+    (let ((nm (car pending)))
+      (if (or (map-has seen nm) (not (map-has by-name nm)))
+        (reach (cdr pending) by-name seen)
+        (reach (append (at (map-get by-name nm) 3) (cdr pending)) by-name (map-put seen nm t))))))
+
+;; Splits sources into #(roots rest). Checking the roots checks the rest, which they import directly or not.
+(def- split-roots ((srcs (list KeptSrc))) -> (tuple (list KeptSrc) (list KeptSrc))
+  (let* ((by-name (foldl (lambda ((m (map str KeptSrc)) (k KeptSrc)) -> (map str KeptSrc)
+                           (if (equal (at k 1) "") m (map-put m (at k 1) k))) (map) srcs))
+         (used (foldl (lambda ((m (map str bool)) (k KeptSrc)) -> (map str bool) (put-words m (at k 3))) (map) srcs))
+         (top (foldl (lambda ((acc (list str)) (k KeptSrc)) -> (list str)
+                       (if (or (equal (at k 1) "") (not (map-has used (at k 1)))) (append (at k 3) acc) acc)) nil srcs))
+         (seen (reach top by-name (map))))
+    (foldl (lambda ((r (tuple (list KeptSrc) (list KeptSrc))) (k KeptSrc)) -> (tuple (list KeptSrc) (list KeptSrc))
+             (if (map-has seen (at k 1)) (vec (at r 0) (cons k (at r 1))) (vec (cons k (at r 0)) (at r 1))))
+           (vec nil nil) srcs)))
+
+;; True when some source of the group binds C symbols.
+(def- calls-c-p ((srcs (list KeptSrc))) -> bool
+  (cond ((null srcs) nil) ((at (car srcs) 4) t) (t (calls-c-p (cdr srcs)))))
+
+;; Checks a group of kept sources. One program that imports all of them is fastest, but it can't hold modules that
+;; bind C symbols, and its failure proves nothing about a single source. Then each root is checked alone, and after
+;; a failure of a root each other source as well.
+(def- group-errs ((tree str) (tmp str) (cmd (list str)) (mods (list KeptSrc)) (files (list KeptSrc)))
+  -> (list str) (!io !fs !fs-ro !exec !actors !try)
+  (let ((w (sh/path-join tmp "p3_cutover_union.aln")))
+    (sh/write-atomic w (union-src mods 0 nil) 420)
+    (let* ((ok (or (null mods) (and (not (calls-c-p mods)) (fx= (at (sh/exec-in-dir tree nil (append cmd (list "--check-only" "--file" w)) "") 0) 0))))
+           (sp (if ok (vec files nil) (split-roots (append files mods))))
+           (errs (run-specs "ALIEN-CHECK" (single-specs tree tmp cmd (at sp 0) 0 nil))))
+      (if (null errs) nil
+        (append errs (run-specs "ALIEN-CHECK" (single-specs tree tmp cmd (at sp 1) 0 nil)))))))
+
+;; Keeps the emitter modules, the other modules, or the sources without a module.
+(def- pick-srcs ((srcs (list KeptSrc)) (kind str)) -> (list KeptSrc)
+  (foldl (lambda ((acc (list KeptSrc)) (k KeptSrc)) -> (list KeptSrc)
+           (if (equal kind (cond ((equal (at k 1) "") "file") ((emitter-p (at k 0)) "emitter") (t "module"))) (cons k acc) acc))
+         nil srcs))
+
+;; Checks every kept Alien source with the compiler, Typed Alien-S sources included.
+(def- alien-errs ((tree str) (tmp str) (alien-bin str) (rels (list str)) (srcs (list KeptSrc)))
+  -> (list str) (!io !fs !fs-ro !exec !actors !try)
+  (let ((cmd (cons alien-bin (kept-lib-dirs tree alien-bin srcs))))
+    (append (group-errs tree tmp cmd (pick-srcs srcs "emitter") nil)
+      (append (group-errs tree tmp cmd (pick-srcs srcs "module") (pick-srcs srcs "file"))
+        (run-specs "ALIEN-CHECK"
+          (foldl (lambda ((acc (list (tuple str (list str) (? (list (pair str str))) str (? i64)))) (rel str))
+                         -> (list (tuple str (list str) (? (list (pair str str))) str (? i64)))
+                   (if (not (and (s/starts-with rel "ext/ml/") (or (s/ends-with (string-downcase rel) ".als") (alien-s-aln-p rel))))
+                     acc
+                     (cons (vec rel (append (list alien-bin "--alien-s" "--allow-fp-simd" "--file" (sh/path-join tree rel) "--out-obj"
+                                                  (sh/path-join tmp (cat (s/replace-all rel "/" "_") ".o")))
+                                            (if (alien-s-aln-p rel) (list "--allow-static-mut") nil)) nil tree nil) acc)))
+                 nil rels))))))
+
+;; ---- SDK adapters ----
+
+;; Words that may stand before another word in C or Objective-C, apart from type names.
+(def- c-words () -> (list str)
+  (s/split-char (cat "void bool char short int long float double signed unsigned const static inline extern struct enum union "
+                     "typedef volatile id return else case goto do in sizeof BOOL _Bool _Static_assert interface implementation "
+                     "protocol property class") 32))
+
+;; True for a word that may stand before another word: a keyword, or a type name of C, Apple or the adapters.
+(def- type-word-p ((w str)) -> bool
+  (or (if (member w (c-words)) t nil) (s/ends-with w "_t") (prefixed-p w (list "Rt" "NS" "MTL" "CF" "__"))))
+
+;; Index after the string or character literal that opens at i - 1 with the quote q.
+(def- skip-literal ((s str) (i i64) (n i64) (q i64)) -> i64
+  (cond ((fx>= i n) n)
+        ((fx= (byte s i) 92) (skip-literal s (fx+ i 2) n q))
+        ((fx= (byte s i) q) (fx+ i 1))
+        (t (skip-literal s (fx+ i 1) n q))))
+
+;; Index after a word that starts at i.
+(def- word-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ident-byte-p (byte s i))) (word-end s (fx+ i 1) n) i))
+
+;; Checks the declarations and delimiters of preprocessed Objective-C. open is the stack of the closing bytes that
+;; are due, prev the last word when only space follows it, or } after a top-level block, and fresh says that a
+;; top-level declaration must start here.
+;; Returns "" or what is wrong. It can't check types, which only an Objective-C compiler with the Apple SDK can.
+(def- objc-scan ((s str) (i i64) (n i64) (open (list i64)) (prev str) (fresh bool)) -> str
+  (if (fx>= i n)
+    (if (null open) "" "unclosed delimiter at the end")
+    (let ((b (byte s i)))
+      (cond
+        ((fx<= b 32) (objc-scan s (fx+ i 1) n open prev fresh))
+        ((and (ident-byte-p b) (not (digits-only-p (sub s i (fx+ i 1)) 0)))
+         (let* ((e (word-end s i n)) (w (sub s i e)))
+           (cond
+             ((and fresh (not (type-word-p w))) (cat "unexpected '" w "' at the top level"))
+             ((and (not (member prev (list "" "}"))) (not (type-word-p prev)) (or (null open) (not (fx= (car open) 93))))
+              (cat "unexpected '" w "' after '" prev "'"))
+             (t (objc-scan s e n open w nil)))))
+        ((ident-byte-p b) (objc-scan s (word-end s i n) n open "" nil))
+        ((or (fx= b 34) (fx= b 39)) (objc-scan s (skip-literal s (fx+ i 1) n b) n open "" nil))
+        ((member b (list 40 91 123))
+         (objc-scan s (fx+ i 1) n (cons (if (fx= b 40) 41 (fx+ b 2)) open) "" nil))
+        ((member b (list 41 93 125))
+         (if (or (null open) (not (fx= (car open) b)))
+           (cat "unexpected '" (sub s i (fx+ i 1)) "'")
+           (objc-scan s (fx+ i 1) n (cdr open) (if (and (fx= b 125) (null (cdr open))) "}" "") nil)))
+        ((or (and fresh (not (member b (list 59 64)))) (and (equal prev "}") (not (member b (list 42 43 44 45 59 61 64))))) (cat "unexpected '" (sub s i (fx+ i 1)) "' at the top level"))
+        (t (objc-scan s (fx+ i 1) n open "" (and (fx= b 59) (null open))))))))
+
+;; The lines of preprocessed text that come from the file itself, not from its headers.
+(def- own-lines ((lines (list str)) (file str) (on bool) (acc (list str))) -> str
+  (cond
+    ((null lines) (string-join (reverse acc) "\n"))
+    ((s/starts-with (car lines) "# ") (own-lines (cdr lines) file (s/contains (car lines) (cat file "\"")) acc))
+    (t (own-lines (cdr lines) file on (if (and on (not (s/starts-with (car lines) "#"))) (cons (car lines) acc) acc)))))
+
+;; Adds the functions that the output of nm -P defines. A line is NAME TYPE VALUE SIZE, where T is code and W is weak
+;; code. Data does not define a function. macOS puts a _ before each C name. Older linkers export _init and _fini.
+(def- defined-fns ((lines (list str)) (mac bool) (m (map str bool))) -> (map str bool)
+  (if (null lines)
+    m
+    (let* ((ws (s/split-ws (car lines)))
+           (code (and (fx>= (length ws) 2) (member (nth 1 ws) (list "T" "W")) (not (member (car ws) (list "_init" "_fini")))))
+           (nm (if code (car ws) "")) (cut (if (and mac (s/starts-with nm "_")) 1 0)))
+      (defined-fns (cdr lines) mac (if code (map-put m (sub nm cut (len nm)) t) m)))))
+
+;; A violation for each name of the contract that a binary does not define, and for each function that it defines
+;; beyond the contract. nm is the command that lists the symbols, and what names the binary or its source.
+(def- symbol-errs ((tree str) (nm (list str)) (file str) (what str) (lib str) (part str) (mac bool)) -> (list str) !exec
+  (let ((r (sh/exec-in-dir tree (build-env) (append nm (list file)) "")) (os (if mac "darwin" "linux")))
+    (if (not (fx= (at r 0) 0))
+      (list (cat "[SDK-SYMBOLS] nm of " what ": exit " (str (at r 0)) " " (first-line (at r 2))))
+      (let* ((want (contract-names lib part os)) (need (put-words (map) want))
+             (have (defined-fns (s/split-lines (at r 1)) mac (map))) (rule (cat ", which the " os " contract of libalien_ml_" lib)))
+        (append
+          (foldl (lambda ((acc (list str)) (f str)) -> (list str)
+                   (if (map-has have f) acc (cons (cat "[SDK-SYMBOLS] " what " does not define " f rule " requires") acc)))
+                 nil want)
+          (foldl (lambda ((acc (list str)) (f str)) -> (list str)
+                   (if (map-has need f) acc (cons (cat "[SDK-SYMBOLS] " what " defines " f rule " does not list") acc)))
+                 nil (map-keys have)))))))
+
+;; Runs steps #(tag subject argv) in order and stops at the first that fails, because later ones need its output.
+(def- run-steps ((dir str) (steps (list (tuple str str (list str))))) -> (list str) !exec
+  (if (null steps)
+    nil
+    (let* ((st (car steps)) (r (sh/exec-in-dir dir (build-env) (at st 2) "")))
+      (if (fx= (at r 0) 0)
+        (run-steps dir (cdr steps))
+        (list (cat "[" (at st 0) "] " (at st 1) ": exit " (str (at r 0)) " "
+                   (cause-line (cat (at r 2) "\n" (at r 1)) (list "undefined" "Undefined" "error:" "rror"))))))))
+
+;; True when the host is macOS.
+(def- mac-p () -> bool !exec
+  (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin"))
+
+;; Checks the Apple branch of rt_metal_ops.m where no compiler can: the C preprocessor selects the branch and expands
+;; its macros, with empty files in place of the Apple headers.
+(def- apple-branch-errs ((tree str) (tmp str) (cc (list str)) (flags (list str))) -> (list str) (!fs !exec !try)
+  (let* ((stub (sh/path-join tmp "stub")) (rel "ext/ml/rt_metal_ops.m"))
+    (sh/mkdir-p (sh/path-join stub "Foundation"))
+    (sh/mkdir-p (sh/path-join stub "Metal"))
+    (sh/write-atomic (sh/path-join stub "Foundation/Foundation.h") "" 420)
+    (sh/write-atomic (sh/path-join stub "Metal/Metal.h") "" 420)
+    (let* ((r (sh/exec-in-dir tree nil (append cc (append flags (list "-w" "-D__APPLE__=1" (cat "-I" stub) "-E" "-x" "c" rel))) ""))
+           (src (own-lines (s/split-lines (at r 1)) "rt_metal_ops.m" nil nil))
+           (why (cond ((not (fx= (at r 0) 0)) (cause-line (at r 2) (list "error:")))
+                      ((not (s/contains src "MTLDevice")) "the Apple branch is empty")
+                      (t (objc-scan src 0 (len src) nil "" t)))))
+      (if (equal why "") nil (list (cat "[SDK-SYNTAX] " rel " (Apple branch): " why))))))
+
+;; Step that compiles one kept SDK header by itself as plain C, as a caller of the SDK does. rt_metal_ops.h gets one
+;; more with the prototypes that callers on macOS see.
+(def- header-steps ((cc (list str)) (hdrs (list str)) (acc (list (tuple str str (list str))))) -> (list (tuple str str (list str)))
+  (if (null hdrs)
+    acc
+    (let* ((h (car hdrs)) (args (list "-fsyntax-only" "-x" "c" h)) (one (vec "SDK-SYNTAX" h (append cc args))))
+      (header-steps cc (cdr hdrs)
+        (cond ((not (s/ends-with h ".h")) acc)
+              ((equal h "ext/ml/rt_metal_ops.h")
+               (cons one (cons (vec "SDK-SYNTAX" (cat h " without stubs") (append cc (cons "-DRT_METAL_NO_INLINE_STUBS" args))) acc)))
+              (t (cons one acc)))))))
+
+;; Folder below ext/ml/ of the scratch copy where make puts the libraries. It is new, because the copy leaves out the
+;; build/ of the checkout, and relative, because the Makefile allows no spaces in it.
+(def- sdk-out () -> str "build/p3-cutover-sdk")
+
+;; Builds both libraries in the scratch copy with the real target of ext/ml/Makefile, whose variable SDK_OUT names the
+;; output folder. The other variables of the caller, such as CC and CFLAGS, count as they do for an SDK user. The Alien
+;; tools are those in build/ of the copy, the default of that Makefile.
+(def- sdk-build-errs ((tree str) (make-bin str)) -> (list str) !exec
+  (let ((r (sh/exec-in-dir tree (parse-env tree)
+                           (list make-bin "--no-print-directory" "-C" "ext/ml" "sdk-adapters" (cat "SDK_OUT=" (sdk-out))) "")))
+    (if (fx= (at r 0) 0)
+      nil
+      (list (cat "[SDK-BUILD] make -C ext/ml sdk-adapters: exit " (str (at r 0)) " "
+                 (cause-line (at r 2) (list "undefined" "Undefined" "error:")))))))
+
+;; Flags of the checks that only read the sources and headers. They build nothing, so no symbol depends on them. clang
+;; also warns of a static inline function that a header defines and the file does not call, which is no fault here.
+(def- check-flags ((mac bool) (out str)) -> (list str)
+  (append (if mac (list "-mmacosx-version-min=14.0") nil)
+          (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES"
+                "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_C1_METAL_LEAVES" (cat "-I" out) "-Iext/ml")))
+
+;; Compares the symbols of one library that make built, and of its helper object, with the contract. On Linux nothing
+;; calls the Metal helpers, so only their own object shows that one is gone.
+(def- library-errs ((tree str) (out str) (nm str) (mac bool) (lib str)) -> (list str) !exec
+  (let ((so (cat "libalien_ml_" lib)))
+    (append (symbol-errs tree (list nm "-g" "-P") (sh/path-join out (cat lib "_as_helpers.o"))
+                         (cat "ext/ml/rt_aln/core/" lib "_as_helpers.als") lib "helpers" mac)
+            (symbol-errs tree (list nm (if mac "-g" "-D") "-P") (sh/path-join out (cat so (if mac ".dylib" ".so"))) so lib "exports" mac))))
+
+;; Runs one check of the compiler on an adapter.
+(def- syntax-errs ((tree str) (what str) (argv (list str))) -> (list str) !exec
+  (run-steps tree (list (vec "SDK-SYNTAX" what argv))))
+
+;; Builds the libraries as an SDK user does and compares their symbols with the contract. The compiler then checks what
+;; that build does not: the Vulkan adapter without the shader headers, each header by itself, and with
+;; -Wmissing-prototypes that the header of an adapter declares each public function under its name.
+(def- sdk-errs ((tree str) (tmp str) (tl Tools)) -> (list str) (!fs !exec !try)
+  (let ((built (sdk-build-errs tree (at tl 3))))
+    (if (not (null built))
+      built
+      (let* ((mac (mac-p)) (out (cat "ext/ml/" (sdk-out))) (cc (cons (at tl 2) (cc-args))) (base (check-flags mac out))
+             (flags (append (list "-DALIEN_ML_HAVE_GENERATED_SPIRV" "-DALIEN_ML_HAVE_GENERATED_MSL") base))
+             (objc (if mac (list "-x" "objective-c" "-fobjc-arc") (list "-x" "c")))
+             (proto (append cc (append flags (list "-Wmissing-prototypes" "-fsyntax-only"))))
+             (errs (append
+                     (append (library-errs tree out (at tl 5) mac "vulkan") (library-errs tree out (at tl 5) mac "metal"))
+                     (append
+                       (append (syntax-errs tree "ext/ml/rt_vulkan_ops.c without shader headers"
+                                            (append cc (append base (list "-DALIEN_ML_NO_GEN_MSL" "-fsyntax-only" "ext/ml/rt_vulkan_ops.c"))))
+                               (run-steps tree (header-steps (append cc flags) (sdk-files) nil)))
+                       (append (syntax-errs tree "ext/ml/rt_vulkan_ops.c against its header" (append proto (list "ext/ml/rt_vulkan_ops.c")))
+                               (syntax-errs tree "ext/ml/rt_metal_ops.m against its header"
+                                            (append proto (append objc (list "ext/ml/rt_metal_ops.m")))))))))
+        (if (or mac (not (null errs))) errs (apple-branch-errs tree tmp cc flags))))))
+
+;; ---- All real builds ----
+
+;; Drops a text, such as the path of the scratch copy, from each line.
+(def- drop-text ((text str) (lines (list str))) -> (list str)
+  (foldl (lambda ((acc (list str)) (l str)) -> (list str) (cons (s/replace-all l text "") acc)) nil lines))
+
+;; Copies the checkout without its deletion candidates and runs every real build there whose tools exist. Returns
+;; #(errors makefiles alien-sources).
+(def- real-build-errs ((root str) (files (list (pair str i64))) (tl Tools))
+  -> (tuple (list str) i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (at tl 4) "")
+    (vec nil 0 0)
+    (sh/with-temp-dir "p3-cutover-build"
+      (lambda ((work str)) -> (tuple (list str) i64 i64)
+        (let* ((tree (sh/path-join work "tree")) (tmp (sh/path-join work "tmp"))
+               (probe (sh/path-join tmp "probe.mk"))
+               (rels (scratch-list root files nil))
+               (copied (let ((errs (scratch-copy root tree (at tl 4) rels))) (if (null errs) (copy-tools root tree tl) errs)))
+               (mks (ml-makefiles rels))
+               (srcs (kept-srcs tree (s/sort-strings rels) (map) nil))
+               (alien (not (equal (at tl 0) "")))
+               (sdk (and alien (not (equal (at tl 1) "")) (not (equal (at tl 2) "")) (not (equal (at tl 3) "")) (not (equal (at tl 5) "")))))
+          (sh/mkdir-p tmp)
+          (sh/write-atomic probe (cat ".PHONY: " (probe-goal) "\n" (probe-goal) ": ;\n") 420)
+          ;; The SDK build comes first: a Makefile that make parses may change the tools of the copy.
+          (if (not (null copied))
+            (vec copied 0 0)
+            (let ((sdk-found (if sdk (sdk-errs tree tmp tl) nil)))
+              (vec (drop-text (cat work "/") (drop-text (cat tree "/") (append (if (equal (at tl 3) "") nil (make-errs tree (at tl 3) probe mks nil))
+                           (append (if alien (alien-errs tree tmp (at tl 0) rels srcs) nil) sdk-found))))
+                   (length mks) (length srcs)))))))))
+
+;; Delegates full-repo doc link check to tools/scripts/sync-doc-links.aln when present.
+(def- sync-doc-links-errs ((root str) (alien-run str)) -> (list str) (!fs-ro !exec !try)
+  (let ((script (sh/path-join root "tools/scripts/sync-doc-links.aln")))
+    (if (or (equal alien-run "") (not (fx= (car (entry-stat script)) 32768))
+            (not (sh/dir-p (sh/path-join root "lib"))))
+      nil
+      (let ((r (sh/exec-cmd (list alien-run "--lib-dir" (sh/path-join root "lib")
+                                  script "--root" root "--check" "--quiet") "")))
+        (if (fx= (at r 0) 0)
+          nil
+          (list (cat "[DOC-LINK] sync-doc-links.aln --check: "
+                     (cause-line (cat (at r 2) "\n" (at r 1)) (list "FAIL" "rror")))))))))
+
+;; ===========================================================================
+;; Tests that need deletion candidates
+;; ===========================================================================
+
+;; Suffixes of the test sources that the deletion can take along.
+(def- test-src-p ((rel str)) -> bool
+  (any-suffix-p rel (list ".aln" ".als" ".c" ".h" ".cpp" ".m" ".py" ".sh")))
+
+;; True for scripts that run many tests.
+(def- runner-p ((rel str)) -> bool
+  (let ((stem (drop-suffix (sh/basename rel))))
+    (and (s/starts-with stem "run_") (not (s/ends-with stem "_test")))))
+
+;; Adds a key without replacing an older value.
+(def- put-new ((m (map str str)) (k str) (v str)) -> (map str str) (if (map-has m k) m (map-put m k v)))
+
+;; Maps the names in ext/ml/ to what they mean: L leaf, M leaf stem, C deleted C, E emitter.
+(def- ext-names ((files (list (pair str i64))) (m (map str str))) -> (map str str)
+  (if (null files)
+    (seed-leaves (leaf-stems) m)
+    (let* ((rel (car (car files))) (nm (sh/basename rel)) (cls (class-of rel)))
+      (ext-names (cdr files)
+        (cond
+          ((equal cls "legacy_leaves") (put-new (put-new m nm "L") (drop-suffix nm) "M"))
+          ((equal cls "legacy_c") (put-new m nm "C"))
+          ((equal cls "retained_emitters") (put-new (put-new m nm "E") (drop-suffix nm) "E"))
+          ((equal cls "retained_sdk") (put-new m nm ""))
+          (t m))))))
+
+;; Adds the path of a test to the meaning of a name.
+(def- put-test ((m (map str str)) (k str) (v str)) -> (map str str)
+  (let ((old (map-get-or m k "")))
+    (cond ((equal old "") (map-put m k v)) ((s/starts-with old "T") (map-put m k (cat old " " v))) (t m))))
+
+;; Adds the names of the test sources.
+(def- test-names ((files (list (pair str i64))) (m (map str str))) -> (map str str)
+  (if (null files)
+    m
+    (let* ((rel (car (car files))) (nm (sh/basename rel)) (v (cat "T" rel)))
+      (test-names (cdr files)
+        (cond
+          ((alien-src-p nm) (put-test (put-test m nm v) (drop-suffix nm) v))
+          ((test-src-p nm) (put-test m nm v))
+          (t m))))))
+
+;; True for the bytes of a file name: letters, digits, _, dot, + and -.
+(def- name-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+      (fx= b 95) (fx= b 46) (fx= b 43) (fx= b 45)))
+
+;; Index of the first byte at or after i that is (or is not) part of a name.
+(def- skip-bytes ((s str) (i i64) (n i64) (in bool)) -> i64
+  (if (and (fx< i n) (eq (name-byte-p (byte s i)) in)) (skip-bytes s (fx+ i 1) n in) i))
+
+;; Drops dots at the end, as in a file name that ends a sentence.
+(def- drop-dots ((w str)) -> str
+  (if (s/ends-with w ".") (drop-dots (sub w 0 (fx- (len w) 1))) w))
+
+;; Index of the first byte at or after i, but before to, that is not a dash. It drops the dashes of an option.
+(def- skip-dashes ((s str) (i i64) (to i64)) -> i64
+  (if (and (fx< i to) (fx= (byte s i) 45)) (skip-dashes s (fx+ i 1) to) i))
+
+;; Index of the first byte of the path that ends at i.
+(def- path-start ((s str) (i i64)) -> i64
+  (if (and (fx> i 0) (or (name-byte-p (byte s (fx- i 1))) (fx= (byte s (fx- i 1)) 47)))
+    (path-start s (fx- i 1))
+    i))
+
+;; Generated overlays may be named bare (SDK includes) or at their exact retained build path.
+(def- generated-reference-p ((src str) (i i64) (nm str)) -> bool
+  (and (member nm (generated-sdk-names))
+       (let ((dir (sub src (path-start src i) i)))
+         (or (equal dir "") (equal dir "build/") (s/ends-with dir "ext/ml/build/")))))
+
+;; True when a file's path scope should treat bare deleted C basenames as ML references.
+(def- ml-scope-p ((rel str)) -> bool
+  (or (equal rel "") (s/starts-with rel "ext/ml/") (s/starts-with rel "tests/ml/")
+      (equal rel "Makefile") (s/starts-with rel ".github/")))
+
+;; True when a file belongs to the parts of the checkout that may name an ML file without its folder. Any other
+;; file, such as one of an unrelated package with sources of the same name, needs a path into ext/ml/.
+(def- bare-scope-p ((rel str)) -> bool
+  (or (fx< (string-find rel "/" 0) 0)
+      (prefixed-p rel (list "ext/ml/" "tests/ml/" "lib/" "tools/" "bench/ml/" "docs/" ".github/"))))
+
+;; True when s starts with any of the prefixes.
+(def- prefixed-p ((s str) (ps (list str))) -> bool
+  (cond ((null ps) nil) ((s/starts-with s (car ps)) t) (t (prefixed-p s (cdr ps)))))
+
+;; True when dir names a package folder below ext/.
+(def- ext-package-p ((dir str) (from i64)) -> bool
+  (let ((i (string-find dir "ext/" from)))
+    (cond ((fx< i 0) nil)
+          ((and (or (fx= i 0) (not (ident-byte-p (byte dir (fx- i 1))))) (fx> (len dir) (fx+ i 4))) t)
+          (t (ext-package-p dir (fx+ i 1))))))
+
+;; True when a word of rel with the folder text dir before it can't name a file of ext/ml/.
+(def- foreign-path-p ((rel str) (dir str)) -> bool
+  (cond
+    ((or (s/contains dir "ext/ml/") (s/contains dir "../ml/")) nil)
+    ((ext-package-p dir 0) t)
+    (t (not (bare-scope-p rel)))))
+
+;; True when s contains any ASCII uppercase byte ('A'..'Z').
+(def- has-upper-p ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((b (byte s i))) (and (fx>= b 65) (fx<= b 90))) t)
+    (t (has-upper-p s (fx+ i 1) n))))
+
+;; Lowercases s only when it contains an ASCII uppercase byte (avoids allocation on lowercase tokens).
+(def- lower-fast ((s str)) -> str
+  (if (has-upper-p s 0 (len s)) (string-downcase s) s))
+
+;; The meaning of a word in text, respecting path scope to avoid unrelated packages' rt_common.h.
+(def- word-use-scoped ((names (map str str)) (rel str) (s str) (i i64) (w str)) -> str
+  (let ((lw (lower-fast w)))
+    (cond
+      ((generated-reference-p s i w) "")
+      ((map-has names lw)
+       (let ((v (map-get-or names lw "")))
+         (if (or (and (member (sub (cat v " ") 0 1) (list "C" "D" "L" "M" "R"))
+                      (foreign-path-p rel (sub s (path-start s i) i)))
+                 (and (or (equal v "C") (s/starts-with v "R")) (c-family-p lw)
+                  (or (not (ml-scope-p rel)) (s/ends-with rel ".md"))
+                  (let ((dir (sub s (path-start s i) i)))
+                    (and (not (s/contains dir "ext/ml/")) (not (s/starts-with dir "ml/"))))))
+           ""
+           v)))
+      ((or (fx< (bytes-find-byte lw 0 46) 0) (emitter-p lw)
+           (s/contains (sub s (path-start s i) i) (cat (rt-dir) "/"))) "")
+      ((leaves-file-p lw)
+       (let ((dir (sub s (path-start s i) i)))
+         (if (and (not (foreign-path-p rel dir))
+                  (or (s/contains dir "ext/ml/") (s/contains dir "kernels/")
+                      (and (equal dir "") (s/starts-with lw "rt_") (s/ends-with lw ".aln")
+                           (not (generated-p names rel (drop-suffix lw))))))
+           (cat "D" w)
+           "")))
+      ((c-family-p lw)
+       (let ((dir (sub s (path-start s i) i)))
+         (if (s/contains dir "ext/ml/") (cat "H" w) "")))
+      (t
+       (let ((dot (bytes-find-byte lw 0 46)))
+         (if (and (fx> dot 0) (equal (map-get-or names (sub w 0 dot) "") "M")) "M" ""))))))
+
+;; Adds the meanings in u, which has a space between them. With imp, T becomes I.
+(def- add-uses ((uses (map str bool)) (us (list str)) (imp bool)) -> (map str bool)
+  (cond
+    ((null us) uses)
+    ((equal (car us) "") (add-uses uses (cdr us) imp))
+    ((and imp (s/starts-with (car us) "T"))
+     (add-uses (map-put uses (cat "I" (sub (car us) 1 (len (car us)))) t) (cdr us) imp))
+    (t (add-uses (map-put uses (car us) t) (cdr us) imp))))
+
+;; Collects the meanings of all words in a text, skipping URLs cleanly.
+(def- text-uses-scoped ((s str) (i i64) (n i64) (rel str) (names (map str str)) (uses (map str bool)))
+  -> (map str bool)
+  (let ((from (skip-bytes s i n nil)))
+    (cond
+      ((fx>= from n) uses)
+      ((url-at-p s from n) (text-uses-scoped s (skip-url s from n) n rel names uses))
+      (t
+       (let* ((to (skip-bytes s from n t))
+              (st (skip-dashes s from to))
+              (u (word-use-scoped names rel s st (drop-dots (sub s st to)))))
+         (text-uses-scoped s to n rel names (if (equal u "") uses (add-uses uses (s/split-char u 32) nil))))))))
+
+;; Key of a generated module in a map of names. No word of a source has a colon.
+(def- gen-key ((stem str)) -> str (cat "gen:" stem))
+
+;; True when a test that is in the folder of rel or above it writes the leaf module stem at run time.
+(def- generated-p ((names (map str str)) (rel str) (stem str)) -> bool
+  (let ((dirs (map-get-or names (gen-key stem) "")))
+    (and (not (equal dirs "")) (prefixed-p rel (s/split-lines dirs)))))
+
+;; The literal text at the end of a path expression, "" when it ends in anything else.
+(def- tail-text ((x any)) -> str
+  (cond
+    ((stringp x) x)
+    ((and (pairp x) (concat-head-p (car x))) (join-tail (cdr x) (if (equal (str (car x)) "cat") "" "/") ""))
+    (t "")))
+
+;; Joins the literals after the last argument that is not one.
+(def- join-tail ((args any) (sep str) (run str)) -> str
+  (if (not (pairp args))
+    run
+    (let ((v (literal-text (car args))))
+      (join-tail (cdr args) sep (cond ((null v) (tail-text (car args))) ((equal run "") v) (t (cat run sep v)))))))
+
+;; The leaf module whose source a path expression names outside ext/ml/, or "".
+(def- leaf-target ((x any)) -> str
+  (let* ((p (tail-text x)) (nm (sh/basename p)))
+    (if (and (leaves-file-p nm) (not (s/contains p "ext/ml/"))) (string-downcase (drop-suffix nm)) "")))
+
+;; Maps each variable that a form (NAME PATH) binds to the leaf module that the path names.
+(def- leaf-binds ((work (list any)) (m (map str str))) -> (map str str)
+  (if (null work)
+    m
+    (let ((x (car work)) (rest (cdr work)))
+      (cond
+        ((pairp x)
+         (let ((nm (if (and (symbolp (car x)) (pairp (cdr x)) (null (cdr (cdr x)))) (leaf-target (car (cdr x))) "")))
+           (leaf-binds (cons (car x) (cons (cdr x) rest)) (if (equal nm "") m (map-put m (str (car x)) nm)))))
+        ((vecp x) (leaf-binds (push-items x 0 rest) m))
+        (t (leaf-binds rest m))))))
+
+;; True for the functions that write a whole file.
+(def- write-head-p ((h any)) -> bool
+  (and (symbolp h) (if (member (sh/basename (str h)) (list "write-file" "write-atomic")) t nil)))
+
+;; Collects the leaf modules that the forms write.
+(def- written-leaves ((work (list any)) (binds (map str str)) (acc (map str bool))) -> (map str bool)
+  (if (null work)
+    acc
+    (let ((x (car work)) (rest (cdr work)))
+      (cond
+        ((pairp x)
+         (let* ((p (if (and (write-head-p (car x)) (pairp (cdr x))) (car (cdr x)) nil))
+                (nm (if (symbolp p) (map-get-or binds (str p) "") (leaf-target p))))
+           (written-leaves (cons (car x) (cons (cdr x) rest)) binds (if (equal nm "") acc (map-put acc nm t)))))
+        ((vecp x) (written-leaves (push-items x 0 rest) binds acc))
+        (t (written-leaves rest binds acc))))))
+
+;; Adds the leaf modules that the tests write when they run, each with the folders whose tests may import it.
+(def- generated-names ((root str) (files (list (pair str i64))) (m (map str str))) -> (map str str) (!fs-ro !try)
+  (if (null files)
+    m
+    (let* ((rel (car (car files))) (src (if (alien-src-p rel) (or (read-or-nil root rel) "") ""))
+           (pr (if (and (s/contains src "write-") (s/contains (string-downcase src) "leaves")) (try-parse-lisp (drop-shebang src)) (vec 'none nil)))
+           (forms (if (eq (at pr 0) 'ok) (list (at pr 1)) nil)) (dir (cat (sh/dirname rel) "/")))
+      (generated-names root (cdr files)
+        (foldl (lambda ((acc (map str str)) (stem str)) -> (map str str)
+                 (let ((old (map-get-or acc (gen-key stem) ""))) (map-put acc (gen-key stem) (if (equal old "") dir (cat old "\n" dir)))))
+               m (map-keys (written-leaves forms (leaf-binds forms (map)) (map))))))))
+
+;; The meaning of a module that the file rel imports. A test finds a generated module by its bare name only, and no
+;; generated module may have the name of a file that the deletion takes.
+(def- import-use ((names (map str str)) (bridges (map str bool)) (rel str) (m str)) -> str
+  (let* ((stem (module-stem m)) (u (map-get-or names stem "")))
+    (cond
+      ((equal stem "") "")
+      ((equal u "M") "L")
+      ((not (equal u "")) u)
+      ((map-has bridges stem) "B")
+      ((and (equal (string-downcase m) stem) (not (map-has names (cat stem ".aln"))) (generated-p names rel stem)) "")
+      ((leaves-stem-p stem) (cat "D" m))
+      (t ""))))
+
+;; Collects the meanings of imports and strings of parsed Alien source.
+(def- form-uses ((work (list any)) (rel str) (names (map str str)) (bridges (map str bool)) (uses (map str bool)))
+  -> (map str bool)
+  (if (null work)
+    uses
+    (let ((x (car work)) (rest (cdr work)))
+      (cond
+        ((pairp x)
+         (let ((u (import-use names bridges rel (import-name x))))
+           (form-uses (cons (car x) (cons (cdr x) rest)) rel names bridges
+                      (if (equal u "") uses (add-uses uses (s/split-char u 32) t)))))
+        ((vecp x) (form-uses (push-items x 0 rest) rel names bridges uses))
+        ((stringp x) (form-uses rest rel names bridges (text-uses-scoped x 0 (len x) rel names uses)))
+        (t (form-uses rest rel names bridges uses))))))
+
+;; Reads one file. Returns #(path size uses error). Comments of Alien source do not count.
+(def- file-uses ((root str) (f (pair str i64)) (names (map str str)) (bridges (map str bool)))
+  -> (vec any) (!fs-ro !try)
+  (let* ((rel (car f)) (src (read-or-nil root rel)))
+    (cond
+      ((null src) (vec rel (cdr f) (map) (cat "[IO] cannot read " rel)))
+      ((not (alien-src-p rel)) (vec rel (cdr f) (text-uses-scoped src 0 (len src) rel names (map)) ""))
+      (t
+       (let ((pr (try-parse-lisp (drop-shebang src))))
+         (if (eq (at pr 0) 'ok)
+           (vec rel (cdr f) (form-uses (list (at pr 1)) rel names bridges (map)) "")
+           (vec rel (cdr f) (map) (cat "[TEST-PARSE] " rel ": " (str (at pr 1))))))))))
+
+;; Reads all files.
+(def- all-uses ((root str) (files (list (pair str i64))) (names (map str str)) (bridges (map str bool))
+                (acc (list (vec any))))
+  -> (list (vec any)) (!fs-ro !try)
+  (if (null files)
+    acc
+    (all-uses root (cdr files) names bridges (cons (file-uses root (car files) names bridges) acc))))
+
+;; The errors of all records.
+(def- use-errs ((recs (list (vec any))) (acc (list str))) -> (list str)
+  (cond
+    ((null recs) acc)
+    ((equal (at (car recs) 3) "") (use-errs (cdr recs) acc))
+    (t (use-errs (cdr recs) (cons (at (car recs) 3) acc)))))
+
+;; Stems of the modules that name a leaf source.
+(def- bridge-stems ((recs (list (vec any))) (acc (map str bool))) -> (map str bool)
+  (if (null recs)
+    acc
+    (bridge-stems (cdr recs)
+      (if (map-has (at (car recs) 2) "L") (map-put acc (module-stem (at (car recs) 0)) t) acc))))
+
+;; True when a file imports a companion.
+(def- imports-companion-p ((uses (list str)) (comps (map str bool))) -> bool
+  (cond
+    ((null uses) nil)
+    ((and (s/starts-with (car uses) "I") (map-has comps (sub (car uses) 1 (len (car uses))))) t)
+    (t (imports-companion-p (cdr uses) comps))))
+
+;; Adds each test source that names a leaf source or imports a companion, but no runner.
+(def- companion-pass ((recs (list (vec any))) (comps (map str bool))) -> (map str bool)
+  (if (null recs)
+    comps
+    (let* ((r (car recs)) (rel (at r 0)))
+      (companion-pass (cdr recs)
+        (if (and (not (map-has comps rel)) (test-src-p rel) (not (runner-p rel))
+                 (or (map-has (at r 2) "L") (imports-companion-p (map-keys (at r 2)) comps)))
+          (map-put comps rel t)
+          comps)))))
+
+;; Repeats the pass until no file is new.
+(def- companions ((recs (list (vec any))) (comps (map str bool))) -> (map str bool)
+  (let ((next (companion-pass recs comps)))
+    (if (fx= (len next) (len comps)) comps (companions recs next))))
+
+;; The class of one test file.
+(def- test-class ((r (vec any)) (comps (map str bool))) -> str
+  (let ((uses (at r 2)))
+    (cond
+      ((map-has comps (at r 0)) (if (map-has uses "E") "companion_split" "companion_delete"))
+      ((map-has uses "L") "companion_edit")
+      ((map-has uses "C") "legacy_c_tests")
+      ((or (map-has uses "M") (map-has uses "B")) "review")
+      (t "independent"))))
+
+;; Lines for companions that a remaining file names or imports, and for missing leaf sources.
+(def- use-lines ((uses (list str)) (self str) (stays bool) (comps (map str bool)) (notes (list str))
+                 (errs (list str)))
+  -> (vec any)
+  (if (null uses)
+    (vec notes errs)
+    (let* ((u (car uses)) (kind (sub u 0 1)) (p (sub u 1 (len u))))
+      (cond
+        ((or (equal kind "D") (and (equal kind "H") (s/starts-with self "tests/ml/rt_aln/")))
+         (use-lines (cdr uses) self stays comps notes
+                    (cons (cat "[TEST-DANGLING] " self " needs " p ", which does not exist") errs)))
+        ((and stays (or (equal kind "T") (equal kind "I")) (not (equal p self)) (map-has comps p))
+         (use-lines (cdr uses) self stays comps
+                    (cons (cat "dangling " self (if (equal kind "I") " imports " " names ") p) notes) errs))
+        (t (use-lines (cdr uses) self stays comps notes errs))))))
+
+;; Sorts the records. Returns #(files-by-class class-lines dangling-lines errors).
+(def- sort-tests ((recs (list (vec any))) (comps (map str bool)) (files (list (pair str i64)))
+                  (lines (list str)) (notes (list str)) (errs (list str)))
+  -> (vec any)
+  (if (null recs)
+    (vec files lines notes errs)
+    (let* ((r (car recs)) (cls (test-class r comps))
+           (ul (use-lines (map-keys (at r 2)) (at r 0) (not (equal cls "companion_delete")) comps notes errs)))
+      (sort-tests (cdr recs) comps (cons (cons cls (at r 1)) files)
+                  (if (equal cls "independent") lines (cons (cat cls " " (at r 0)) lines))
+                  (at ul 0) (at ul 1)))))
+
+;; ===========================================================================
+;; Reports
+;; ===========================================================================
+
+;; Overlaps between emitters and the deletion rules.
+(def- overlap-errs ((files (list (pair str i64))) (acc (list str))) -> (list str)
+  (cond
+    ((null files) acc)
+    ((overlap-p (car (car files)))
+     (overlap-errs (cdr files) (cons (cat "[EMITTER-OVERLAP] " (car (car files))) acc)))
+    (t (overlap-errs (cdr files) acc))))
+
+;; C files and leaf uses in the runtime.
+(def- rt-errs ((root str) (files (list (pair str i64))) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null files)
+    acc
+    (let ((rel (car (car files))))
+      (rt-errs root (cdr files)
+               (cond
+                 ((not (in-rt-p rel)) acc)
+                 ((c-family-p rel) (cons (cat "[RT-ALN-C-FILE] " rel) acc))
+                 ((alien-src-p rel) (append (source-errs root rel) acc))
+                 (t acc))))))
+
+;; File and byte totals of one class.
+(def- tally ((files (list (pair str i64))) (cls str) (n i64) (bytes i64)) -> (pair i64 i64)
+  (cond
+    ((null files) (cons n bytes))
+    ((equal (car (car files)) cls) (tally (cdr files) cls (fx+ n 1) (fx+ bytes (cdr (car files)))))
+    (t (tally (cdr files) cls n bytes))))
+
+;; Replaces the path of each file with its class.
+(def- by-class ((files (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null files)
+    acc
+    (by-class (cdr files) (cons (cons (class-of (car (car files))) (cdr (car files))) acc))))
+
+;; Prints one line of totals.
+(def- print-total ((label str) (c (pair i64 i64))) -> nil !io
+  (print (cat label " files=" (str (car c)) " bytes=" (str (cdr c)))))
+
+;; Prints the totals of each class and returns their sum.
+(def- print-classes ((files (list (pair str i64))) (classes (list str)) (n i64) (bytes i64))
+  -> (pair i64 i64) !io
+  (if (null classes)
+    (cons n bytes)
+    (let ((c (tally files (car classes) 0 0)))
+      (print-total (car classes) c)
+      (print-classes files (cdr classes) (fx+ n (car c)) (fx+ bytes (cdr c))))))
+
+;; Lists leaf files that sit in a folder of emitters.
+(def- emitter-folder-leaves ((files (list (pair str i64))) (acc (list str))) -> (list str)
+  (if (null files)
+    acc
+    (let ((rel (car (car files))))
+      (emitter-folder-leaves (cdr files)
+        (if (and (equal (class-of rel) "legacy_leaves")
+                 (s/starts-with (sh/basename (sh/dirname rel)) "emit_"))
+          (cons (cat "note: deletion candidate in an emitter folder: " rel) acc)
+          acc)))))
+
+;; Prints lines to stdout.
+(def- print-lines ((xs (list str))) -> nil !io
+  (if (null xs) nil (progn (print (car xs)) (print-lines (cdr xs)))))
+
+;; Prints violations to stderr.
+(def- print-fails ((xs (list str))) -> nil !io
+  (if (null xs) nil (progn (print-err (cat "[FAIL] " (car xs))) (print-fails (cdr xs)))))
+
+;; Prints sorted violations of one mode with a verdict and returns its exit code.
+(def- verdict ((mode str) (errs (list str)) (ok-text str)) -> i64 !io
+  (if (null errs)
+    (progn (print (cat "[PASS] check-ml-phase3-cutover " mode ": " ok-text)) 0)
+    (progn
+      (print-fails (s/sort-strings errs))
+      (print-err (cat "[FAIL] check-ml-phase3-cutover " mode ": " (str (length errs)) " violation(s)"))
+      1)))
+
+;; Keeps errors that make counts wrong (not the directory cap).
+(def- count-errs ((errs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null errs) acc)
+    ((s/starts-with (car errs) "[RT-ALN-DIR-CAP]") (count-errs (cdr errs) acc))
+    (t (count-errs (cdr errs) (cons (car errs) acc)))))
+
+;; --report: exact totals for each class, SDK leaf deps, and whole-checkout references.
+(def- run-report ((root str) (files (list (pair str i64))) (errs (list str)) (sdk (list str)))
+  -> i64 (!io !fs-ro !try)
+  (let* ((cf (by-class files nil))
+         (del (print-classes cf (list "legacy_c" "legacy_leaves") 0 0))
+         (keep (print-classes cf (list "retained_emitters" "retained_sdk" "retained_build"
+                                       "pure_alien_rt" "rt_aln_other" "other") 0 0))
+         (over (overlap-errs files nil))
+         (deps (sdk-leaf-deps root files (append (contract-names "vulkan" "helpers" "") (contract-names "metal" "helpers" "")) nil)))
+    (print-total "deletion_candidates" del)
+    (print-total "total" (cons (fx+ (car del) (car keep)) (fx+ (cdr del) (cdr keep))))
+    (print (cat "emitter_overlaps=" (str (length over))))
+    (print (cat "sdk_leaf_dependencies=" (str (length deps))))
+    (print-lines (s/sort-strings (emitter-folder-leaves files nil)))
+    (print-lines (s/sort-strings deps))
+    (let* ((whole (walk root (list "") nil nil))
+           (refs (find-refs root (at whole 0) files)))
+      (print (cat "checkout_references=" (str (length refs))))
+      (print-lines (s/sort-strings refs))
+      (verdict "--report" (append (reference-io-errs refs nil)
+                                  (append over (append sdk (count-errs (append errs (checked-errs (at whole 1))) nil))))
+               "every file has one class"))))
+
+;; Shared runtime validation for --check-rt-aln and --strict-post-cutover.
+(def- check-errs ((root str) (files (list (pair str i64))) (errs (list str)) (sdk (list str)))
+  -> (list str) (!fs-ro !try)
+  (let* ((n (car (tally (by-class files nil) "pure_alien_rt" 0 0)))
+         (e0 (if (fx= n 0) (cons (cat "[RT-ALN-EMPTY] no Alien source in " (rt-dir)) errs) errs)))
+    (rt-errs root files (overlap-errs files (append sdk e0)))))
+
+;; A violation for each listed runtime file that is missing or empty. A tree without any runtime source has its own error.
+(def- rt-lost-errs ((files (list (pair str i64)))) -> (list str)
+  (let ((have (foldl (lambda ((m (map str bool)) (f (pair str i64))) -> (map str bool)
+                       (if (and (in-rt-p (car f)) (alien-src-p (car f)) (fx> (cdr f) 0)) (map-put m (car f) t) m)) (map) files)))
+    (if (fx= (len have) 0) nil
+      (foldl (lambda ((acc (list str)) (rel str)) -> (list str)
+               (if (map-has have rel) acc (cons (cat "[RETAINED-LOST] " rel " is missing or empty") acc))) nil (rt-aln-files)))))
+
+;; The Alien sources of the runtime that its manifest does not list.
+(def- rt-extra-files ((files (list (pair str i64)))) -> (list str)
+  (let ((listed (put-words (map) (rt-aln-files))))
+    (foldl (lambda ((acc (list str)) (f (pair str i64))) -> (list str)
+             (if (and (in-rt-p (car f)) (alien-src-p (car f)) (not (map-has listed (car f)))) (cons (car f) acc) acc)) nil files)))
+
+;; Puts a text before each line.
+(def- each-with ((text str) (xs (list str))) -> (list str)
+  (foldl (lambda ((acc (list str)) (x str)) -> (list str) (cons (cat text x) acc)) nil xs))
+
+;; --check-rt-aln: the new runtime has every listed file, stands alone and passes real checks when alien is available.
+;; Files that are not listed yet are notes.
+(def- run-check ((root str) (files (list (pair str i64))) (errs (list str)) (sdk (list str))
+                 (alien-bin (? str)) (explicit-alien bool))
+  -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((all (append (rt-lost-errs files)
+               (append (check-errs root files errs sdk) (alien-check-errs root alien-bin explicit-alien)))))
+    (print-lines (s/sort-strings (each-with "note: not in the runtime manifest, which --strict-post-cutover requires: " (rt-extra-files files))))
+    (verdict "--check-rt-aln" all
+             (cat (str (car (tally (by-class files nil) "pure_alien_rt" 0 0)))
+                  " Alien files, 0 C files, 0 leaf uses, 0 emitter overlaps, 0 deleted SDK includes"))))
+
+;; Reads and sorts the files under tests/ml/.
+(def- scan-tests ((root str) (files (list (pair str i64)))) -> (vec any) (!fs-ro !try)
+  (let* ((tests (walk root (list "tests/ml") nil nil))
+         (libs (if (sh/dir-p (sh/path-join root "lib/ml")) (walk root (list "lib/ml") nil nil) (vec nil nil)))
+         (ext (ext-names files (map)))
+         (lib-recs (all-uses root (at libs 0) ext (map) nil))
+         (names (generated-names root (at tests 0) (test-names (at tests 0) ext)))
+         (recs (all-uses root (at tests 0) names (bridge-stems lib-recs (map)) nil)))
+    (sort-tests recs (companions recs (map)) nil nil nil
+                (append (at libs 1) (use-errs lib-recs (use-errs recs (at tests 1)))))))
+
+;; --check-tests: what the deletion does to each file under tests/ml/.
+(def- run-tests ((root str) (files (list (pair str i64))) (errs (list str))) -> i64 (!io !fs-ro !try)
+  (let* ((r (scan-tests root files))
+         (comp (print-classes (at r 0) (list "companion_delete" "companion_split") 0 0))
+         (rest (print-classes (at r 0) (list "companion_edit" "legacy_c_tests" "review" "independent") 0 0)))
+    (print-total "companions" comp)
+    (print-total "tests_total" (cons (fx+ (car comp) (car rest)) (fx+ (cdr comp) (cdr rest))))
+    (print (cat "dangling_references=" (str (length (at r 2)))))
+    (print-lines (s/sort-strings (at r 1)))
+    (print-lines (s/sort-strings (at r 2)))
+    (verdict "--check-tests" (append (count-errs errs nil) (at r 3)) "every test has one class")))
+
+;; ===========================================================================
+;; O(N) Markdown / HTML link checker (accepts directory links)
+;; ===========================================================================
+
+;; Index of the first byte at or after i that ends a link target.
+(def- target-end ((s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx<= (byte s i) 32) (member (byte s i) (list 34 39 41 62))) i (target-end s (fx+ i 1) n)))
+
+;; Skips ASCII whitespace (including newlines for multi-line targets) starting at i.
+(def- skip-ws-all ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx<= (byte s i) 32)) (skip-ws-all s (fx+ i 1) n) i))
+
+;; The part of s before the first mark, or all of s.
+(def- before ((s str) (mark str)) -> str
+  (let ((i (string-find s mark 0))) (if (fx< i 0) s (sub s 0 i))))
+
+;; True when raw has an external URI scheme or is a pure fragment anchor.
+(def- external-link-p ((raw str)) -> bool
+  (let ((l (string-downcase raw)))
+    (or (equal raw "") (s/starts-with raw "#")
+        (s/starts-with l "http://") (s/starts-with l "https://")
+        (s/starts-with l "ftp://") (s/starts-with l "mailto:")
+        (s/starts-with l "data:"))))
+
+;; True when raw contains a #L<digit> line anchor (which requires a regular file, not a directory).
+(def- line-anchor-p ((raw str)) -> bool
+  (let ((i (string-find raw "#L" 0)))
+    (and (fx>= i 0) (fx< (fx+ i 2) (len raw))
+         (fx>= (byte raw (fx+ i 2)) 48) (fx<= (byte raw (fx+ i 2)) 57))))
+
+;; Value of an ASCII hex digit, or -1.
+(def- hex-val ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t -1)))
+
+;; Decodes each %XX of a link path as a browser does. Any other % stays.
+(def- percent-decode ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i)) (pct (and (fx= b 37) (fx< (fx+ i 2) n)))
+           (hi (if pct (hex-val (byte s (fx+ i 1))) -1)) (lo (if pct (hex-val (byte s (fx+ i 2))) -1)))
+      (if (and (fx>= hi 0) (fx>= lo 0))
+        (percent-decode s (fx+ i 3) n (strbuf-push-byte! sb (fx+ (fx* hi 16) lo)))
+        (percent-decode s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+;; Code of the character reference whose digits start at i and end with ';', or -1. Returns #(code end).
+(def- char-ref ((s str) (i i64) (n i64) (base i64) (acc i64) (digits i64)) -> (vec i64)
+  (let ((d (if (fx< i n) (hex-val (byte s i)) -1)))
+    (cond
+      ((and (fx>= d 0) (fx< d base) (fx< digits 7)) (char-ref s (fx+ i 1) n base (fx+ (fx* acc base) d) (fx+ digits 1)))
+      ((and (fx> digits 0) (fx< i n) (fx= (byte s i) 59) (fx< acc 128)) (vec acc (fx+ i 1)))
+      (t (vec -1 i)))))
+
+;; Decodes numeric references to ASCII characters (&#109; or &#x6d;), which HTML and Markdown accept in links.
+(def- decode-char-refs ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    ((and (fx= (byte s i) 38) (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 1)) 35))
+     (let* ((hex (or (fx= (byte s (fx+ i 2)) 120) (fx= (byte s (fx+ i 2)) 88)))
+            (r (char-ref s (fx+ i (if hex 3 2)) n (if hex 16 10) 0 0)))
+       (if (fx< (at r 0) 0)
+         (decode-char-refs s (fx+ i 1) n (strbuf-push-byte! sb 38))
+         (decode-char-refs s (at r 1) n (strbuf-push-byte! sb (at r 0))))))
+    (t (decode-char-refs s (fx+ i 1) n (strbuf-push-byte! sb (byte s i))))))
+
+;; Normalized checkout path for a link inside doc, or "" for external/fragment links.
+(def- link-path ((doc str) (raw0 str)) -> str
+  (let* ((raw (decode-char-refs raw0 0 (len raw0) (strbuf-new (len raw0))))
+         (p0 (before (before (s/replace-all raw "\\" "") "#") "?"))
+         (p (if (external-link-p raw) "" (percent-decode p0 0 (len p0) (strbuf-new (len p0))))))
+      (if (equal p "")
+        ""
+        (path/normalize-lexical (if (s/starts-with p "/") (sub p 1 (len p)) (cat (sh/dirname doc) "/" p))))))
+
+;; True when a resolved ML link target is valid (regular file, or directory when no #L<digit> anchor).
+(def- link-target-ok-p ((root str) (p str) (raw str)) -> bool (!fs-ro !try)
+  (let ((kind (car (entry-stat (sh/path-join root p)))))
+    (or (fx= kind 32768)
+        (and (fx= kind 16384) (not (line-anchor-p raw))))))
+
+;; True when b is an ASCII identifier byte.
+(def- ident-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90)) (fx= b 95)))
+
+;; Checks one extracted target raw against root and adds a violation when missing.
+(def- check-link-target ((root str) (doc str) (raw str) (acc (map str bool)))
+  -> (map str bool) (!fs-ro !try)
+  (let ((p (link-path doc raw)))
+    (if (and (or (s/starts-with p "ext/ml/") (s/starts-with p "tests/ml/"))
+             (not (link-target-ok-p root p raw)))
+      (map-put acc (cat "[DOC-LINK] " doc " links to " p ", which does not exist") t)
+      acc)))
+
+;; Scans Markdown inline "](" or reference "]:" links in O(N), handling multi-line targets.
+(def- md-link-errs ((root str) (doc str) (s str) (open str) (from i64) (acc (map str bool)))
+  -> (map str bool) (!fs-ro !try)
+  (let ((i (string-find s open from)))
+    (if (fx< i 0)
+      acc
+      (let* ((n (len s))
+             (a0 (skip-ws-all s (fx+ i (len open)) n))
+             (a (if (and (fx< a0 n) (fx= (byte s a0) 60)) (fx+ a0 1) a0))
+             (raw (sub s a (target-end s a n))))
+        (md-link-errs root doc s open (fx+ i (len open)) (check-link-target root doc raw acc))))))
+
+;; Scans HTML href/src attributes using a pre-lowercased copy (O(N)), supporting spaces, quotes, unquoted, multi-line.
+(def- html-attr-errs ((root str) (doc str) (s str) (low str) (attr str) (from i64) (acc (map str bool)))
+  -> (map str bool) (!fs-ro !try)
+  (let ((i (string-find low attr from)))
+    (if (fx< i 0)
+      acc
+      (let* ((n (len s))
+             (after (fx+ i (len attr)))
+             (prev-ok (or (fx= i 0) (not (ident-byte-p (byte low (fx- i 1))))))
+             (eqp (skip-ws-all s after n)))
+        (if (or (not prev-ok) (fx>= eqp n) (not (fx= (byte s eqp) 61)))
+          (html-attr-errs root doc s low attr after acc)
+          (let* ((v0 (skip-ws-all s (fx+ eqp 1) n))
+                 (ch (if (fx< v0 n) (byte s v0) 0))
+                 (a (if (or (fx= ch 34) (fx= ch 39) (fx= ch 60)) (fx+ v0 1) v0))
+                 (raw (sub s a (target-end s a n))))
+            (html-attr-errs root doc s low attr a (check-link-target root doc raw acc))))))))
+
+;; Dead links of all documents. Lowercases each file AT MOST ONCE (O(N) total).
+(def- docs-errs ((root str) (docs (list str)) (acc (map str bool))) -> (list str) (!fs-ro !try)
+  (if (null docs)
+    (map-keys acc)
+    (let* ((doc (car docs)) (src (read-or-nil root doc)))
+      (if (null src)
+        (docs-errs root (cdr docs) (map-put acc (cat "[IO] cannot read " doc) t))
+        (let ((low (string-downcase src)))
+          (docs-errs root (cdr docs)
+            (md-link-errs root doc src "](" 0
+              (md-link-errs root doc src "]:" 0
+                (html-attr-errs root doc src low "href" 0
+                  (html-attr-errs root doc src low "src" 0 acc))))))))))
+
+;; ===========================================================================
+;; State after the deletion
+;; ===========================================================================
+
+;; Paths of the files that the deletion should have removed: C-family files, or leaf files.
+(def- left-files ((files (list (pair str i64))) (c bool) (acc (list str))) -> (list str)
+  (if (null files)
+    (s/sort-strings acc)
+    (let ((rel (car (car files))))
+      (left-files (cdr files) c
+        (if (if c (and (c-family-p rel) (not (sdk-adapter-p rel)) (not (ml-build-artifact-p rel)))
+                  (leaves-file-p rel))
+          (cons rel acc)
+          acc)))))
+
+;; One violation with the number of files that are left and the first of them.
+(def- left-err ((tag str) (what str) (rels (list str))) -> (list str)
+  (if (null rels)
+    nil
+    (list (cat "[" tag "] " (str (length rels)) " " what " left in ext/ml/, first " (car rels)))))
+
+;; Checks that retained Alien source parses and contains actual forms.
+(def- retained-source-errs ((src str) (rel str)) -> (list str)
+  (let ((pr (try-parse-lisp (drop-shebang src))))
+    (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (pairp (car (at pr 1)))) nil
+      (list (cat "[RETAINED-INVALID] " rel " has no valid Alien forms")))))
+
+;; A violation for each file in rels that is missing, empty, or not a regular file.
+(def- lost-errs ((root str) (rels (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null rels)
+    acc
+    (let* ((rel (car rels)) (st (entry-stat (sh/path-join root rel)))
+           (src (if (and (fx= (car st) 32768) (fx> (cdr st) 0)) (read-or-nil root rel) nil)))
+      (lost-errs root (cdr rels)
+        (cond
+          ((or (not (fx= (car st) 32768)) (fx<= (cdr st) 0))
+           (cons (cat "[RETAINED-LOST] " rel " is missing or empty") acc))
+          ((null src) (cons (cat "[IO] cannot read " rel) acc))
+          ((alien-src-p rel) (append (retained-source-errs src rel) acc))
+          (t acc))))))
+
+;; Counts regular files below a required subtree.
+(def- subtree-count ((files (list (pair str i64))) (dir str)) -> i64
+  (foldl (lambda ((n i64) (f (pair str i64))) -> i64
+           (if (s/starts-with (car f) (cat dir "/")) (fx+ n 1) n)) 0 files))
+
+;; A required directory must be real, readable and hold at least its minimum inventory.
+(def- required-dir-errs ((root str) (dir str) (n i64) (minimum i64)) -> (list str) (!fs-ro !try)
+  (cond
+    ((not (fx= (car (entry-stat (sh/path-join root dir))) 16384))
+     (list (cat "[REQUIRED-DIR] " dir " is not a real directory")))
+    ((fx< n minimum) (list (cat "[MIN-FILES] " dir " has " (str n) " files, expected at least " (str minimum))))
+    (t nil)))
+
+;; Extracts every regular Markdown file, including root documents and case-insensitive suffixes.
+(def- markdown-files ((files (list (pair str i64)))) -> (list str)
+  (foldl (lambda ((acc (list str)) (f (pair str i64))) -> (list str)
+           (if (s/ends-with (string-downcase (car f)) ".md") (cons (car f) acc) acc)) nil files))
+
+;; An emitter with an unexpected path cannot substitute for any entry in the frozen manifest.
+(def- extra-emitter-errs ((files (list (pair str i64))) (expected (map str bool))) -> (list str)
+  (foldl (lambda ((acc (list str)) (f (pair str i64))) -> (list str)
+           (if (and (equal (class-of (car f)) "retained_emitters") (not (map-has expected (car f))))
+             (cons (cat "[EMITTER-UNEXPECTED] " (car f)) acc) acc)) nil files))
+
+;; Flags every file under ext/ml/ outside the strict post-cutover allowlist (excluding already-classified legacy/emitter files).
+(def- allowlist-errs ((files (list (pair str i64))) (expected (map str bool))) -> (list str)
+  (foldl (lambda ((acc (list str)) (f (pair str i64))) -> (list str)
+           (let ((rel (car f)))
+             (if (and (s/starts-with rel "ext/ml/")
+                      (not (ext-ml-allowed-p rel expected))
+                      (not (c-family-p rel))
+                      (not (leaves-file-p rel))
+                      (not (emitter-p rel)))
+               (cons (cat "[UNEXPECTED-EXT-ML] " rel) acc)
+               acc))) nil files))
+
+;; Read failures are errors even before the deletion; live references alone are readiness notes.
+(def- reference-io-errs ((refs (list str)) (acc (list str))) -> (list str)
+  (if (null refs) acc
+    (reference-io-errs (cdr refs) (if (s/starts-with (car refs) "[IO]") (cons (car refs) acc) acc))))
+
+;; Converts live inventory meanings into named references.
+(def- reference-names ((names (map str str))) -> (map str str)
+  (foldl (lambda ((m (map str str)) (k str)) -> (map str str)
+           (let ((v (map-get-or names k "")))
+             (cond ((member v (list "L" "C")) (map-put m k (cat "R" k)))
+                   ((equal v "M") (map-put m k (cat "R" k ".aln")))
+                   (t m)))) names (map-keys names)))
+
+;; ---- Paths in Makefiles and scripts ----
+
+;; True for the suffix of a source that a build reads.
+(def- source-ext-p ((p str)) -> bool
+  (or (alien-src-p p) (c-family-p p) (any-suffix-p p (list ".py" ".sh" ".lean" ".mk"))))
+
+;; What the path scan compares with: #(live-paths deleted-names deleted-objects). Live paths are all files that
+;; stay, with each of their folders, and */NAME for the name of each one outside ext/ml/.
+(type RefIndex (tuple (map str bool) (map str str) (map str str)))
+
+;; Adds the folder of a path, and each folder above it.
+(def- put-dirs ((m (map str bool)) (rel str)) -> (map str bool)
+  (let ((i (string-rfind-slash rel (fx- (len rel) 1))))
+    (if (fx< i 0) m
+      (let ((d (sub rel 0 i))) (if (map-has m d) m (put-dirs (map-put m d t) d))))))
+
+;; Index of the last slash at or before i, or -1.
+(def- string-rfind-slash ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte s i) 47) i) (t (string-rfind-slash s (fx- i 1)))))
+
+;; Paths of the files that stay after the deletion, and their folders.
+(def- live-paths ((files (list (pair str i64)))) -> (map str bool)
+  (foldl (lambda ((m (map str bool)) (f (pair str i64))) -> (map str bool)
+           (cond ((candidate-p (car f)) m)
+                 ((s/starts-with (car f) "ext/ml/") (map-put (put-dirs m (car f)) (car f) t))
+                 (t (map-put (map-put (put-dirs m (car f)) (car f) t) (cat "*/" (sh/basename (car f))) t))))
+         (map) files))
+
+;; True for the bytes of a path or glob.
+(def- path-byte-p ((b i64)) -> bool
+  (or (name-byte-p b) (fx= b 47) (fx= b 42) (fx= b 37)))
+
+;; Index of the first byte at or after i that is (or is not) part of a path.
+(def- skip-path ((s str) (i i64) (n i64) (in bool)) -> i64
+  (if (and (fx< i n) (eq (path-byte-p (byte s i)) in)) (skip-path s (fx+ i 1) n in) i))
+
+;; Drops the option letters before a path, as in -Iext/ml, and the dots after it.
+(def- bare-path ((w str)) -> str
+  (let* ((n (len w)) (from (skip-dashes w 0 n))
+         (opt (and (fx= from 1) (fx> n 2) (member (byte w 1) (list 73 76)))))
+    (drop-dots (sub w (if opt 2 from) n))))
+
+;; The path below ext/ml/ or tests/ml/ that w names in a file of folder dir, or "". Recipes also use paths from
+;; the root of the checkout.
+(def- ml-path ((dir str) (w str)) -> str
+  (let* ((ml (list "ext/ml/" "tests/ml/")) (p (from-dir dir w)))
+    (cond ((prefixed-p w ml) (path/normalize-lexical w)) ((prefixed-p p ml) p) (t ""))))
+
+;; What a bare file name needs that the deletion took, or "".
+(def- name-need ((nm str) (ix RefIndex)) -> str
+  (let ((low (lower-fast nm)))
+    (cond ((and (s/ends-with low ".o") (map-has (at ix 2) low))
+           (cat " needs " (map-get-or (at ix 2) low "") " (via " low ")"))
+          ((and (source-ext-p low) (prefixed-p (map-get-or (at ix 1) low "") (list "R" "D"))) (cat " needs " nm))
+          (t ""))))
+
+;; What the path w in a file of folder dir needs that the deletion took, or "".
+(def- path-need ((dir str) (w str) (ix RefIndex)) -> str
+  (let* ((p (ml-path dir w)) (nm (sh/basename p)) (low (lower-fast nm)) (slash (string-find w "/" 0)))
+    (cond
+      ((equal p "")
+       (if (and (equal dir "") (fx< slash 0) (c-family-p w) (not (map-has (at ix 0) (cat "*/" w)))) (name-need w ix) ""))
+      ((or (s/contains nm "*") (s/contains nm "%"))
+       (if (and (s/contains low "_leaves") (any-suffix-p low (list ".aln" ".als" ".o"))) " uses deleted *_leaves.aln glob" ""))
+      ((or (map-has (at ix 0) p) (s/contains p "*")) "")
+      ((s/contains p "/build/") (if (s/ends-with low ".o") (name-need nm ix) ""))
+      ((not (equal (name-need nm ix) "")) (name-need nm ix))
+      ((and (source-ext-p low) (fx>= slash 0)
+            (or (prefixed-p w (list "ext/ml/" "tests/ml/" "../")) (map-has (at ix 0) (from-dir dir (sub w 0 slash)))))
+       (cat " needs " p ", which does not exist"))
+      (t ""))))
+
+;; Scans text for such paths. A path after $, ) or } starts with an unknown folder. In a Makefile of ext/ml/ its file
+;; name alone counts, and elsewhere only make itself can judge it.
+(def- path-refs ((rel str) (dir str) (s str) (i i64) (n i64) (ix RefIndex) (acc (map str bool))) -> (map str bool)
+  (let ((from (skip-path s i n nil)))
+    (if (fx>= from n)
+      acc
+      (let* ((to (skip-path s from n t)) (before-b (if (fx> from 0) (byte s (fx- from 1)) 32))
+             (url (and (fx< (fx+ to 2) n) (equal (sub s to (fx+ to 3)) "://"))) (w (bare-path (sub s from to)))
+             (need (cond (url "")
+                         ((not (member before-b (list 36 41 125))) (path-need dir w ix))
+                         ((s/starts-with (cat dir "/") "ext/ml/") (name-need (sh/basename w) ix))
+                         (t ""))))
+        (path-refs rel dir s (if url (skip-url s to n) to) n ix
+                   (if (equal need "") acc (map-put acc (cat "[CHECKOUT-REFERENCE] " rel need) t)))))))
+
+;; ---- Make variables with a plain value ----
+
+;; The name that a Makefile line assigns, or "".
+(def- assigned-name ((lhs str)) -> str
+  (let* ((t0 (s/trim (if (any-suffix-p lhs (list ":" "?")) (sub lhs 0 (fx- (len lhs) 1)) lhs)))
+         (ws (s/split-ws t0)) (nm (if (null ws) "" (nth (fx- (length ws) 1) ws))))
+    (if (and (fx>= (length ws) 1) (or (fx= (length ws) 1) (member (car ws) (list "export" "override"))) (plain-stem-p nm)) nm "")))
+
+;; Replaces each $(NAME) or ${NAME} whose value is known.
+(def- expand-vars ((s str) (i i64) (n i64) (vars (map str str)) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i)) (b1 (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) 0))
+           (e (if (and (fx= b 36) (or (fx= b1 40) (fx= b1 123))) (word-end s (fx+ i 2) n) -1))
+           (nm (if (and (fx> e 0) (fx< e n) (fx= (byte s e) (if (fx= b1 40) 41 125))) (sub s (fx+ i 2) e) "")))
+      (if (and (not (equal nm "")) (map-has vars nm))
+        (expand-vars s (fx+ e 1) n vars (strbuf-push-str! sb (map-get-or vars nm "")))
+        (expand-vars s (fx+ i 1) n vars (strbuf-push-byte! sb b))))))
+
+;; Collects the variables whose value is one word. The last assignment counts.
+(def- make-vars ((lines (list str)) (vars (map str str))) -> (map str str)
+  (if (null lines)
+    vars
+    (let* ((l (car lines)) (e (string-find l "=" 0))
+           (nm (if (or (fx< e 1) (s/starts-with l "\t")) "" (assigned-name (sub l 0 e))))
+           (raw (if (equal nm "") "" (s/trim (sub l (fx+ e 1) (len l)))))
+           (v (expand-vars raw 0 (len raw) vars (strbuf-new (len raw)))))
+      (make-vars (cdr lines)
+        (if (or (equal v "") (fx> (length (s/split-ws v)) 1) (s/contains v "$")) vars (map-put vars nm v))))))
+
+;; ---- Names built from parts ----
+
+;; Joins string literals that a script puts together: "a""b" and "a" + "b".
+(def- join-quotes ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((b (byte s i)) (q (or (fx= b 34) (fx= b 39)))
+           (a (if q (skip-ws-all s (fx+ i 1) n) i)) (plus (and q (fx< a n) (fx= (byte s a) 43)))
+           (e (if plus (skip-ws-all s (fx+ a 1) n) (fx+ i 1))))
+      (if (and q (fx> i 0) (fx< e n) (or (fx= (byte s e) 34) (fx= (byte s e) 39)))
+        (join-quotes s (fx+ e 1) n sb)
+        (join-quotes s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+;; Text of a string literal, or of a (cat ...) or path-join of literals only; nil for anything else.
+(def- literal-text ((x any)) -> (? str)
+  (cond
+    ((stringp x) x)
+    ((and (pairp x) (concat-head-p (car x)))
+     (let ((runs (literal-runs (cdr x) (if (equal (str (car x)) "cat") "" "/") nil nil)))
+       (if (and (at runs 1) (fx= (length (at runs 0)) 1)) (car (at runs 0)) nil)))
+    (t nil)))
+
+;; True for the functions that build a path from parts.
+(def- concat-head-p ((h any)) -> bool
+  (and (symbolp h) (or (equal (str h) "cat") (equal (str h) "path-join") (s/ends-with (str h) "/path-join"))))
+
+;; Joins each run of literal arguments. Returns #(runs whole), where whole says that all arguments are literals.
+(def- literal-runs ((args any) (sep str) (run (? str)) (acc (list str))) -> (tuple (list str) bool)
+  (if (not (pairp args))
+    (vec (if (null run) acc (cons run acc)) t)
+    (let ((v (literal-text (car args))))
+      (if (null v)
+        (vec (at (literal-runs (cdr args) sep nil (if (null run) acc (cons run acc))) 0) nil)
+        (literal-runs (cdr args) sep (if (null run) v (cat run sep v)) acc)))))
+
+;; Collects the meanings of names that Alien source builds with cat or path-join.
+(def- concat-uses ((work (list any)) (rel str) (names (map str str)) (uses (map str bool))) -> (map str bool)
+  (if (null work)
+    uses
+    (let ((x (car work)) (rest (cdr work)))
+      (cond
+        ((pairp x)
+         (concat-uses (cons (car x) (cons (cdr x) rest)) rel names
+           (if (concat-head-p (car x))
+             (foldl (lambda ((m (map str bool)) (r str)) -> (map str bool) (text-uses-scoped r 0 (len r) rel names m)) uses
+                    (at (literal-runs (cdr x) (if (equal (str (car x)) "cat") "" "/") nil nil) 0))
+             uses)))
+        ((vecp x) (concat-uses (push-items x 0 rest) rel names uses))
+        (t (concat-uses rest rel names uses))))))
+
+;; The only names of deleted or missing files that tests may build from parts, as (file . names). Such a file plants them
+;; in a scratch tree and never reads them from the checkout. Any other name that it builds still counts. Keep the list
+;; short: a test that needs a deleted file must be edited, not listed.
+(def- built-name-fixtures () -> (list (pair str str))
+  (list
+    (cons "tests/ml/rt_aln/core/p3_cutover_gate_test.aln"
+          (cat "ad_cupti_leaves.aln rt_gone_leaves.aln rt_x_leaves.aln rt_y_leaves_b.aln w5a_cuda_plan_leaves.aln "
+               "alien_ml_rt.c rt_common.h rt_ops.h"))))
+
+;; True when the file rel may build the name of the use u.
+(def- fixture-name-p ((rel str) (u str)) -> bool
+  (foldl (lambda ((ok bool) (f (pair str str))) -> bool
+           (or ok (and (equal (car f) rel) (if (member (sub u 1 (len u)) (s/split-ws (cdr f))) t nil))))
+         nil (built-name-fixtures)))
+
+;; Meanings of the names that an Alien source, tests included, builds from parts.
+(def- built-names ((rel str) (src str) (names (map str str))) -> (list str)
+  (if (or (not (alien-src-p rel))
+          (not (or (s/contains src "(cat ") (s/contains src "path-join ")))
+          (not (or (s/contains src "ml") (s/contains src "_lea") (s/contains src "aves"))))
+    nil
+    (let ((pr (try-parse-lisp (drop-shebang src))))
+      (foldl (lambda ((acc (list str)) (u str)) -> (list str) (if (fixture-name-p rel u) acc (cons u acc)))
+             nil (if (eq (at pr 0) 'ok) (map-keys (concat-uses (list (at pr 1)) rel names (map))) nil)))))
+
+;; True for a file whose unreadable copy could hide a use of the deleted files. Scratch files elsewhere could not.
+(def- checked-path-p ((rel str)) -> bool
+  (or (prefixed-p rel (list "ext/ml/" "tests/ml/" "docs/"))
+      (and (bare-scope-p rel)
+           (or (makefile-p rel) (hash-script-p rel) (source-ext-p rel) (s/ends-with (string-downcase rel) ".md")))))
+
+;; True for a folder that has checked files below it, or could have.
+(def- checked-dir-p ((dir str)) -> bool
+  (or (member dir (list "" "ext" "tests" "bench")) (prefixed-p (cat dir "/") (list "ext/ml/" "tests/ml/" "docs/" "lib/" "tools/" "bench/ml/" ".github/"))))
+
+;; Keeps the walk errors that concern a checked path.
+(def- checked-errs ((errs (list str))) -> (list str)
+  (foldl (lambda ((acc (list str)) (e str)) -> (list str)
+           (let* ((ls (if (s/starts-with e "[IO] cannot list ") (before (sub e 17 (len e)) " (error") nil))
+                  (sp (string-find e (if (s/starts-with e "[IO] cannot stat ") "stat " "] ") 0))
+                  (rel (sub e (fx+ sp (if (s/starts-with e "[IO] cannot stat ") 5 2)) (len e))))
+             (if (if (null ls) (or (checked-path-p rel) (checked-dir-p rel)) (checked-dir-p ls)) (cons e acc) acc))) nil errs))
+
+;; True for a file that the reference scan leaves out: binaries, changelogs, which name what was deleted, this
+;; script with its inventory, build outputs, and the deletion candidates.
+(def- unscanned-p ((rel str)) -> bool
+  (or (binary-ext-p rel)
+      (and (s/ends-with (string-downcase rel) ".md")
+           (or (s/starts-with rel "docs/changelog/") (s/starts-with (string-downcase (sh/basename rel)) "changelog")))
+      (equal rel "tools/scripts/check-ml-phase3-cutover.aln")
+      (ml-build-artifact-p rel)
+      (and (s/starts-with rel "ext/ml/") (deletable-p rel) (not (sdk-adapter-p rel)))))
+
+;; References of a Makefile, whose paths count from its folder, with its plain variables replaced.
+(def- makefile-refs ((rel str) (src str) (ix RefIndex) (acc (map str bool))) -> (map str bool)
+  (let* ((text (strip-comments-for rel src)) (joined (join-quotes text 0 (len text) (strbuf-new (len text))))
+         (vars (make-vars (s/split-lines text) (map))) (dir (if (s/contains rel "/") (sh/dirname rel) ""))
+         (s1 (expand-vars text 0 (len text) vars (strbuf-new (len text))))
+         (s2 (expand-vars joined 0 (len joined) vars (strbuf-new (len joined)))))
+    (path-refs rel dir s2 0 (len s2) ix (path-refs rel dir s1 0 (len s1) ix acc))))
+
+;; References of any other file: names of deleted files, and in scripts also paths that do not exist.
+(def- file-refs ((rel str) (src str) (names (map str str)) (ix RefIndex) (acc (map str bool))) -> (map str bool)
+  (let* ((script (hash-script-p rel)) (text (if script (strip-comments-for rel src) ""))
+         (joined (if script (join-quotes text 0 (len text) (strbuf-new (len text))) ""))
+         (whole (append (checkout-file-uses rel src names) (if script (checkout-file-uses rel joined names) nil)))
+         (add (lambda ((kinds (list str))) -> (fn ((map str bool) str) (map str bool))
+                (lambda ((m (map str bool)) (u str)) -> (map str bool)
+                  (if (prefixed-p u kinds) (map-put m (cat "[CHECKOUT-REFERENCE] " rel " needs " (sub u 1 (len u))) t) m)))))
+    ;; --check-tests reports whole names of other missing files in tests/ml/, but it does not join parts, so built names
+    ;; count here by its rules: a missing leaf source in every test, a missing C file only in a test of the runtime.
+    (foldl (funcall add (if (and (s/starts-with rel "tests/ml/") (not (s/starts-with rel "tests/ml/rt_aln/"))) (list "R" "D") (list "R" "D" "H")))
+           (foldl (funcall add (if (s/starts-with rel "tests/ml/") (list "R") (list "R" "D" "H")))
+                  (if script (path-refs rel "" text 0 (len text) ix acc) acc) whole)
+           (built-names rel src names))))
+
+;; Live references to deleted files in the whole checkout.
+(def- checkout-refs ((root str) (files (list (pair str i64))) (names (map str str)) (ix RefIndex) (acc (map str bool)))
+  -> (list str) (!fs-ro !try)
+  (if (null files)
+    (map-keys acc)
+    (let* ((rel (car (car files))) (src (if (unscanned-p rel) "" (read-or-nil root rel))))
+      (checkout-refs root (cdr files) names ix
+        (cond
+          ((null src) (if (checked-path-p rel) (map-put acc (cat "[IO] cannot read " rel) t) acc))
+          ((or (equal src "") (has-nul-p src)) acc)
+          ((makefile-p rel) (makefile-refs rel src ix acc))
+          (t (file-refs rel src names ix acc)))))))
+
+;; Finds the live references in the files of a whole-checkout walk.
+(def- find-refs ((root str) (wf (list (pair str i64))) (files (list (pair str i64)))) -> (list str) (!fs-ro !try)
+  (let ((names (seed-leaf-refs (leaf-stems) (seed-c (c-groups) (reference-names (ext-names files (map)))))))
+    (checkout-refs root wf names
+      (vec (live-paths wf) names (deleted-obj-map (c-groups) (leaf-stems) files)) (map))))
+
+;; Strips leading/inline ; comments from Alien source for fast reference scanning outside rt_aln/tests.
+(def- strip-lisp-comments ((s str) (i i64) (n i64) (mode i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (cond
+        ((fx= mode 1)
+         (if (fx= b 10)
+           (strip-lisp-comments s (fx+ i 1) n 0 (strbuf-push-byte! sb 10))
+           (strip-lisp-comments s (fx+ i 1) n 1 sb)))
+        ((fx= mode 2)
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n))
+            (strip-lisp-comments s (fx+ i 2) n 2 (strbuf-push-byte! (strbuf-push-byte! sb b) (byte s (fx+ i 1)))))
+           ((fx= b 34) (strip-lisp-comments s (fx+ i 1) n 0 (strbuf-push-byte! sb b)))
+           (t (strip-lisp-comments s (fx+ i 1) n 2 (strbuf-push-byte! sb b)))))
+        ((fx= b 59) (strip-lisp-comments s (fx+ i 1) n 1 sb))
+        ((fx= b 34) (strip-lisp-comments s (fx+ i 1) n 2 (strbuf-push-byte! sb b)))
+        (t (strip-lisp-comments s (fx+ i 1) n 0 (strbuf-push-byte! sb b)))))))
+
+;; True when src could possibly mention any deleted ML file (SIMD prefilter before word tokenization).
+(def- might-ref-ml-p ((rel str) (src str)) -> bool
+  (or (s/starts-with rel "ext/ml/")
+      (s/starts-with rel "tests/ml/")
+      (fx>= (bytes-find-byte src 0 95) 0)
+      (s/contains src "ext/ml/")
+      (s/contains src "leaves")
+      (s/contains src "LEAVES")))
+
+;; Extracts reference use tags for one non-binary source/doc file.
+(def- checkout-file-uses ((rel str) (src str) (names (map str str))) -> (list str)
+  (cond
+    ((not (might-ref-ml-p rel src)) nil)
+    ((and (alien-src-p rel) (or (s/starts-with rel "ext/ml/") (s/starts-with rel "tests/ml/")))
+     (let ((pr (try-parse-lisp (drop-shebang src))))
+       (map-keys (if (eq (at pr 0) 'ok)
+                   (form-uses (list (at pr 1)) rel names (map) (map))
+                   (text-uses-scoped src 0 (len src) rel names (map))))))
+    (t
+     (let ((clean (if (alien-src-p rel)
+                    (if (fx< (bytes-find-byte src 0 59) 0)
+                      src
+                      (strip-lisp-comments src 0 (len src) 0 (strbuf-new (len src))))
+                    (strip-comments-for rel src))))
+       (map-keys (text-uses-scoped clean 0 (len clean) rel names (map)))))))
+
+;; Violations of the state after the deletion that the files of the checkout show by themselves.
+(def- static-errs ((root str) (files (list (pair str i64))) (errs (list str)) (sdk (list str)) (whole (vec any)) (docs (list str)))
+  -> (list str) (!fs-ro !try)
+  (let* ((wf (at whole 0))
+         (expected (emitter-files))
+         (em (put-words (map) expected))
+         (required (append (rt-aln-files) (append (required-build-files) (append (sdk-files) expected)))))
+    (foldl (lambda ((acc (list str)) (es (list str))) -> (list str) (append es acc))
+           (check-errs root files errs sdk)
+           (list
+             (left-err "LEGACY-C" "C files" (left-files files t nil))
+             (left-err "LEGACY-LEAVES" "leaf files" (left-files files nil nil))
+             (extra-emitter-errs files em)
+             (each-with "[RT-ALN-UNEXPECTED] " (rt-extra-files files))
+             (allowlist-errs files em)
+             (required-dir-errs root "ext/ml/rt_aln" (car (tally (by-class files nil) "pure_alien_rt" 0 0)) (length (rt-aln-files)))
+             (required-dir-errs root "tests/ml" (subtree-count wf "tests/ml") 1)
+             (required-dir-errs root "docs" (subtree-count wf "docs") 1)
+             (checked-errs (at whole 1))
+             (lost-errs root required nil)
+             (at (scan-tests root files) 3)
+             (docs-errs root docs (map))
+             (find-refs root wf files)))))
+
+;; --strict-post-cutover: full post-cutover verification with manifests, allowlist, O(N) links and the real builds.
+;; A missing tool is a violation. Only a dry run may skip its checks, and that never prints [PASS].
+(def- run-strict ((root str) (files (list (pair str i64))) (errs (list str)) (alien-bin (? str)) (dry bool))
+  -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((mode "--strict-post-cutover")
+         (whole (walk root (list "") nil nil))
+         (docs (markdown-files (at whole 0)))
+         (sdk (sdk-scan root files (legacy-c-names files (map)) t nil))
+         (tl (find-tools root alien-bin))
+         (missing (missing-tools tl))
+         (real (real-build-errs root (at whole 0) tl))
+         (all (append (static-errs root files errs sdk whole docs)
+                (append (sync-doc-links-errs root (at tl 1))
+                  (append (at real 0)
+                    (if dry nil (foldl (lambda ((acc (list str)) (m str)) -> (list str) (cons (cat "[TOOL-MISSING] " m) acc)) nil missing))))))
+         (sorted (s/uniq-sorted (s/sort-strings all))))
+    (if (and dry (null sorted) (not (null missing)))
+      (progn
+        (print-lines (foldl (lambda ((acc (list str)) (m str)) -> (list str) (cons (cat "[SKIP] " m) acc)) nil missing))
+        (print (cat "[DRY-RUN] check-ml-phase3-cutover " mode ": no violation found, but the checks of "
+                    (str (length missing)) " missing tool(s) did not run"))
+        0)
+      (verdict mode sorted
+               (cat "0 legacy C files, 0 leaf files, " (str (length (emitter-files))) " emitters, "
+                    (str (length (sdk-files))) " SDK adapter files, build_fs_leaf_obj.aln, 0 dangling test references, "
+                    "0 dead links in " (str (length docs)) " documents; real builds: " (str (at real 1)) " Makefiles parsed, "
+                    (str (at real 2)) " Alien sources checked, SDK adapters built by make, their symbols match the contract"
+                    (if (mac-p) "" " (Apple branch of rt_metal_ops.m: declarations and delimiters only, its symbols not checked)")
+                    (if (sh/file-p (sh/path-join root "tools/scripts/sync-doc-links.aln")) ", sync-doc-links.aln passed" ""))))))
+
+;; ===========================================================================
+;; Command line
+;; ===========================================================================
+
+;; Finds the checkout that contains dir: the nearest folder with a Makefile and ext/ml/.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((and (sh/file-p (sh/path-join dir "Makefile")) (sh/dir-p (sh/path-join dir "ext/ml"))) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; The modes, in the order in which they run.
+(def- modes () -> (list str) (list "--report" "--check-rt-aln" "--check-tests" "--strict-post-cutover"))
+
+;; Parses the arguments into #(error root modes help-p alien-bin dry-run).
+(def- parse-args ((args (list str)) (root str) (on (list str)) (alien str) (dry bool)) -> (vec any)
+  (if (null args)
+    (vec (if (null on) "pass at least one mode" "") root on nil alien dry)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((or (equal a "--help") (equal a "-h")) (vec "" root on t alien dry))
+        ((member a (modes)) (parse-args rest root (cons a on) alien dry))
+        ((equal a "--dry-run") (parse-args rest root on alien t))
+        ((equal a "--root")
+         (if (or (null rest) (equal (car rest) "") (s/starts-with (car rest) "--"))
+           (vec "missing value after --root" root on nil alien dry)
+           (parse-args (cdr rest) (car rest) on alien dry)))
+        ((equal a "--alien")
+         (if (or (null rest) (equal (car rest) "") (s/starts-with (car rest) "--"))
+           (vec "missing value after --alien" root on nil alien dry)
+           (parse-args (cdr rest) root on (car rest) dry)))
+        (t (vec (cat "unknown argument: " a) root on nil alien dry))))))
+
+;; Scans once, runs each mode asked for and returns the worst exit code.
+(def- run-modes ((root str) (on (list str)) (alien-arg str) (dry bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((r (scan root))
+         (files (at r 0))
+         (explicit (not (equal alien-arg "")))
+         (alien-bin (discover-alien root alien-arg))
+         (sdk (sdk-scan root files (legacy-c-names files (map)) nil nil))
+         (rc1 (if (member "--report" on) (run-report root files (at r 1) sdk) 0))
+         (rc2 (if (member "--check-rt-aln" on) (run-check root files (at r 1) sdk alien-bin explicit) 0))
+         (rc3 (if (member "--check-tests" on) (run-tests root files (at r 1)) 0))
+         (rc4 (if (member "--strict-post-cutover" on) (run-strict root files (at r 1) alien-bin dry) 0)))
+    (if (fx= (fx+ (fx+ rc1 rc2) (fx+ rc3 rc4)) 0) 0 1)))
+
+;; Entry point: finds the checkout and runs the modes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((p (parse-args (cdr (sys-argv)) "" nil "" nil))
+         (usage (cat "usage: tools/scripts/check-ml-phase3-cutover.aln [--root DIR] [--alien BIN] [--dry-run] MODE...\nmodes: "
+                     (string-join (modes) " "))))
+    (cond
+      ((at p 3) (progn (print usage) 0))
+      ((not (equal (at p 0) ""))
+       (progn (print-err (cat "[FAIL] check-ml-phase3-cutover: " (at p 0))) (print-err usage) 2))
+      (t
+       (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+              (root (cond
+                      ((not (equal (at p 1) "")) (sh/abs-path (at p 1)))
+                      ((find-root (sh/cwd)) (find-root (sh/cwd)))
+                      ((null script) nil)
+                      (t (find-root (sh/dirname (sh/abs-path script)))))))
+         (if (null root)
+           (progn (print-err "[FAIL] check-ml-phase3-cutover: run from a checkout or pass --root DIR") 2)
+           (run-modes root (at p 2) (at p 4) (at p 5))))))))
