@@ -266,10 +266,8 @@
 
   ;; Push canonical unsigned LEB128 for `u` in [0, 2^32 - 1] onto `sb`.
   (def- sb-u32-loop! ((sb !strbuf) (u i64)) -> !strbuf
-    (let* ((r (fxshr u 7))
-           (more (not (fx= r 0)))
-           ((next !strbuf) (strbuf-push-byte! sb (fxor (fxand u 127) (if more 128 0)))))
-      (if more (sb-u32-loop! next r) next)))
+    (if (fx< u 128) (strbuf-push-byte! sb u)
+      (sb-u32-loop! (strbuf-push-byte! sb (fxor (fxand u 127) 128)) (fxshr u 7))))
 
   ;; Push canonical unsigned 32-bit LEB128 (masked to low 32 bits so negative or oversized inputs stay bounded).
   (def sb-u32! ((sb !strbuf) (v i64)) -> !strbuf
@@ -279,16 +277,21 @@
   (def- sb-sleb! ((sb !strbuf) (v int)) -> !strbuf
     (let* ((m (mod v 128))
            (b (if (fixnump m) m 0))
-           (r (/ (- v m) 128))
-           (more (not (= r (if (fx< b 64) 0 -1))))
-           ((next !strbuf) (strbuf-push-byte! sb (fxor b (if more 128 0)))))
-      (if more (sb-sleb! next r) next)))
+           (r (/ (- v m) 128)))
+      (if (= r (if (fx< b 64) 0 -1)) (strbuf-push-byte! sb b)
+        (sb-sleb! (strbuf-push-byte! sb (fxor b 128)) r))))
+
+  ;; Push canonical signed LEB128 for a machine integer.
+  (def- sb-sleb-fx! ((sb !strbuf) (v i64)) -> !strbuf
+    (let* ((b (fxand v 127)) (r (fxshr v 7)))
+      (if (fx= r (if (fx< b 64) 0 -1)) (strbuf-push-byte! sb b)
+        (sb-sleb-fx! (strbuf-push-byte! sb (fxor b 128)) r))))
 
   ;; Normalize any exact integer into signed 32-bit range [-2^31, 2^31 - 1] and push signed LEB128.
   (def sb-s32! ((sb !strbuf) (v int)) -> !strbuf
-    (let* ((u (mod v 4294967296))
-           (s (if (>= u 2147483648) (- u 4294967296) u)))
-      (sb-sleb! sb s)))
+    (let* ((m (if (fixnump v) v (mod v 4294967296)))
+           (u (if (fixnump m) (fxand m 4294967295) 0)))
+      (sb-sleb-fx! sb (if (fx>= u 2147483648) (fx- u 4294967296) u))))
 
   ;; Normalize any exact integer into signed 64-bit range [-2^63, 2^63 - 1] and push signed LEB128.
   (def sb-s64! ((sb !strbuf) (v int)) -> !strbuf
@@ -322,7 +325,9 @@
   (def sb-op! ((sb !strbuf) (op i64)) -> !strbuf (strbuf-push-byte! sb op))
 
   ;; Push a single-byte opcode followed by a u32 LEB128 immediate.
-  (def sb-op-u32! ((sb !strbuf) (op i64) (u i64)) -> !strbuf (sb-u32! (strbuf-push-byte! sb op) u))
+  (def sb-op-u32! ((sb !strbuf) (op i64) (u i64)) -> !strbuf
+    (if (and (fx>= u 0) (fx< u 128)) (strbuf-push-u16! sb (fxor (fxand op 255) (fxshl u 8)))
+      (sb-u32-loop! (strbuf-push-byte! sb op) (fxand u 4294967295))))
 
   ;; Push a single-byte opcode followed by a signed s32 LEB128 immediate.
   (def sb-op-s32! ((sb !strbuf) (op i64) (v int)) -> !strbuf (sb-s32! (strbuf-push-byte! sb op) v))
@@ -333,6 +338,9 @@
   ;; Push a memory immediate pair `(align-log2, offset)`.
   (def sb-memarg! ((sb !strbuf) (align-log2 i64) (offset i64)) -> !strbuf
     (sb-u32! (sb-u32! sb align-log2) offset))
+
+  ;; Push a single-byte load/store opcode with memarg `(al, off)`.
+  (def- sb-mem! ((sb !strbuf) (op i64) (al i64) (off i64)) -> !strbuf (sb-u32! (sb-op-u32! sb op al) off))
 
   ;; Push a `0xFD` SIMD128 instruction with LEB128 u32 sub-opcode `sub`.
   (def sb-simd! ((sb !strbuf) (sub i64)) -> !strbuf (sb-u32! (strbuf-push-byte! sb 253) sub))
@@ -386,19 +394,19 @@
   (def sb-f64-c! ((sb !strbuf) (bits int)) -> !strbuf (sb-f64-bits! (strbuf-push-byte! sb 68) bits))
 
   ;; Scalar memory load/store emitters.
-  (def sb-i32-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 40) al off))
-  (def sb-i64-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 41) al off))
-  (def sb-f32-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 42) al off))
-  (def sb-f64-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 43) al off))
-  (def sb-i32-ld8u! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 45) al off))
-  (def sb-i32-ld16s! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 46) al off))
-  (def sb-i32-ld16u! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 47) al off))
-  (def sb-i32-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 54) al off))
-  (def sb-i64-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 55) al off))
-  (def sb-f32-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 56) al off))
-  (def sb-f64-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 57) al off))
-  (def sb-i32-st8! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 58) al off))
-  (def sb-i32-st16! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-memarg! (strbuf-push-byte! sb 59) al off))
+  (def sb-i32-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 40 al off))
+  (def sb-i64-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 41 al off))
+  (def sb-f32-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 42 al off))
+  (def sb-f64-ld! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 43 al off))
+  (def sb-i32-ld8u! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 45 al off))
+  (def sb-i32-ld16s! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 46 al off))
+  (def sb-i32-ld16u! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 47 al off))
+  (def sb-i32-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 54 al off))
+  (def sb-i64-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 55 al off))
+  (def sb-f32-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 56 al off))
+  (def sb-f64-st! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 57 al off))
+  (def sb-i32-st8! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 58 al off))
+  (def sb-i32-st16! ((sb !strbuf) (al i64) (off i64)) -> !strbuf (sb-mem! sb 59 al off))
 
   ;; Threads atomic i32 load/store (natural alignment `align=2`, seq-cst in WebAssembly Threads).
   (def sb-i32-at-ld! ((sb !strbuf) (off i64)) -> !strbuf (sb-atomic! sb 16 2 off))

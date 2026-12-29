@@ -87,6 +87,7 @@
 
   ;; Rebuild an expression under `bindings`. Modes: 0 lexical rename, 1 rename that also replaces loop
   ;; counter `vn` with `k`, 2 substitution without index folding, 3 constant-index and 4 affine slot promotion.
+  ;; The frequent float operators keep the original node when no operand changed (`eq` only tests sharing).
   (def- rewrite-expr ((e ir/Expr) (mode i64) (vn str) (k i64) (bindings (map str str))) -> ir/Expr
     (match e
       ((ir/XVar nm)
@@ -102,8 +103,11 @@
       ((ir/XIdx idx) (if (fx< mode 3) (ir/XIdx (rewrite-ix idx mode vn k bindings)) e))
       ((ir/XBlockIn pt j) (if (fx< mode 3) (ir/XBlockIn pt (rewrite-ix j mode vn k bindings)) e))
       ((ir/XDelayRead ln d) (if (fx= mode 4) e (ir/XDelayRead ln (rewrite-expr d mode vn k bindings))))
-      ((ir/XFBin op ty a b) (ir/XFBin op ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings)))
-      ((ir/XFUn op ty a) (ir/XFUn op ty (rewrite-expr a mode vn k bindings)))
+      ((ir/XFBin op ty a b)
+       (let ((a1 (rewrite-expr a mode vn k bindings)) (b1 (rewrite-expr b mode vn k bindings)))
+         (if (and (eq a1 a) (eq b1 b)) e (ir/XFBin op ty a1 b1))))
+      ((ir/XFUn op ty a)
+       (let ((a1 (rewrite-expr a mode vn k bindings))) (if (eq a1 a) e (ir/XFUn op ty a1))))
       ((ir/XFma ty a b c) (ir/XFma ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings) (rewrite-expr c mode vn k bindings)))
       ((ir/XFCmp op ty a b) (ir/XFCmp op ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings)))
       ((ir/XIBin op ty a b) (ir/XIBin op ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings)))
@@ -196,11 +200,13 @@
       (mutated-vars-map (cdr ss)
         (match (car ss)
           ((ir/SSet nm _) (map-put acc nm t))
-          (_ (ir/fold-stmt (car ss) acc e acc b (mutated-vars-map b acc)))))))
+          ((ir/SIf _ th el) (mutated-vars-map el (mutated-vars-map th acc)))
+          ((or (ir/SFor _ _ b) (ir/SLoopExit _ _ _ b)) (mutated-vars-map b acc))
+          (_ acc)))))
 
-  ;; True when any binder name in `ss` starts with prefix `pfx`.
+  ;; True when `s` starts with the nonempty prefix `pfx` (the first byte rules out nearly every source name).
   (def- starts-p ((s str) (pfx str)) -> bool
-    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+    (and (fx>= (len s) (len pfx)) (fx= (byte s 0) (byte pfx 0)) (equal (sub s 0 (len pfx)) pfx)))
 
   ;; True when any `SLet`/`SFor`/`SLoopExit` binder in `ss` starts with `pfx`.
   (def- any-binder-starts ((ss (list ir/Stmt)) (pfx str)) -> bool
@@ -212,9 +218,9 @@
                    (_ nil))))
         (or hit (any-binder-starts (cdr ss) pfx)))))
 
-  ;; Choose a guaranteed-fresh binder prefix disjoint from every binder in `ss`.
-  (def- fresh-prefix ((ss (list ir/Stmt)) (cand str)) -> str
-    (if (any-binder-starts ss cand) (fresh-prefix ss (cat cand "_")) cand))
+  ;; Choose a guaranteed-fresh nonempty binder prefix disjoint from every binder in `hoist` and `ss`.
+  (def- fresh-prefix ((hoist (list ir/Stmt)) (ss (list ir/Stmt)) (cand str)) -> str
+    (if (or (any-binder-starts hoist cand) (any-binder-starts ss cand)) (fresh-prefix hoist ss (cat cand "_")) cand))
 
   ;; Remove `nm` from string list `xs`.
   (def- remove-str ((xs (list str)) (nm str) (acc (list str))) -> (list str)
@@ -498,20 +504,20 @@
       -> (pair (pair (list ir/Stmt) (list ir/Stmt)) i64)
     (let* ((raw (ir/step-body st))
            (irm (inv-region-map (ir/kernel-regions k) (map)))
-           (bpfx (fresh-prefix raw "%l_"))
+           (bpfx (fresh-prefix nil raw "%l_"))
            (ur (unroll-top raw bpfx 0 rem-budget nil))
            (u (car ur))
            (mut (mutated-vars-map u (map)))
            (pr0 (partition-licm irm u mut (map) (map) nil nil))
            (bd0 (cdr pr0))
-           (bd-b (collect-binders bd0 (map)))
+           (bd-b (if (null (car pr0)) (map) (collect-binders bd0 (map))))
            (dd (dedup-hoist-loop (car pr0) (map) (map) bd-b nil))
            (hs1 (car dd))
            (seen1 (car (cdr dd)))
            (ren1 (cdr (cdr dd)))
            (bd1 (if (fx= (len ren1) 0) bd0 (subst-ren-stmts bd0 ren1 nil)))
            (inv1 (hoist-names hs1 (map)))
-           (hpfx (fresh-prefix u "%h_"))
+           (hpfx (fresh-prefix nil u "%h_"))
            (sr (hoist-sub-body irm bd1 inv1 hpfx (make-SubHState (reverse hs1) seen1 0) nil))
            (hs2 (reverse (SubHState-hoist (cdr sr)))))
       (cons (cons hs2 (car sr)) (cdr ur))))
@@ -524,7 +530,9 @@
 
   ;; Only non-EI16 `KState` regions are promotable.
   (def- promotable-p ((r ir/Region)) -> bool
-    (and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16)))))
+    (match (ir/region-kind r)
+      ((ir/KState) (match (ir/region-elem r) ((ir/EI16) nil) (_ t)))
+      (_ nil)))
 
   ;; Evaluate a compile-time constant `IExpr` matching `audio_rt.eval` i32 semantics.
   (def- eval-const-ix ((ix ir/IExpr)) -> i64
@@ -566,9 +574,9 @@
   (def excl-kstate-rns ((k ir/Kernel) (self-si i64) (delay-rns (list str))) -> (list str)
     (other-step-rns (ir/kernel-steps k) 0 self-si delay-rns))
 
-  ;; Scan state record: `(bad-rns . (rn-ty-map . (slots-rev . dirty-keys)))`.
+  ;; Scan state: regions still eligible for promotion, their access type, slots (newest first), and written slot keys.
   (struct KsScan
-    (bad (list str))
+    (live (map str ir/Region))
     (tys (map str ir/Ty))
     (slots (list (pair (pair str i64) ir/Ty)))
     (dirty (list str)))
@@ -583,41 +591,50 @@
       ((and (equal (car (car (car slots))) rn) (fx= (cdr (car (car slots))) c)) t)
       (t (has-slot-p (cdr slots) rn c))))
 
+  ;; Index the promotable regions of `rs` (given in reverse, so the first declaration of a name wins) outside `excl`.
+  (def- live-ks-regions ((rs (list ir/Region)) (excl (list str)) (acc (map str ir/Region))) -> (map str ir/Region)
+    (if (null rs) acc
+      (let* ((r (car rs)) (rn (ir/region-name r)))
+        (live-ks-regions (cdr rs) excl
+          (if (and (promotable-p r) (null (member rn excl))) (map-put acc rn r) (map-del acc rn))))))
+
   ;; Record one `KState` access `(rn, ty, idx, is-write)` into `sc`, disqualifying `rn` on any dynamic/aliasing hazard.
-  (def- scan-access ((k ir/Kernel) (excl (list str)) (sc KsScan) (rn str) (ty ir/Ty) (idx ir/IExpr) (is-wr bool))
-      -> KsScan
-    (if-some (r (ir/kernel-find-region k rn))
-      (if (or (not (promotable-p r)) (not (null (member rn (KsScan-bad sc))))) sc
-        (let* ((slots (KsScan-slots sc)) (dirty (KsScan-dirty sc)) (lns (ir/ty-lanes ty))
-               (prev-ty (map-get (KsScan-tys sc) rn))
-               (c (if (and (null (member rn excl)) (iexpr-const-p idx)) (eval-const-ix idx) -1)))
-          (if (and (fx>= c 0) (fx<= (fx+ c lns) (ir/region-count r))
-                   (or (fx<= lns 1) (fx= (fxmod c lns) 0))
-                   (or (null prev-ty) (equal prev-ty ty)))
-            (let ((sk (if is-wr (slot-key rn c) "")))
-              (make-KsScan (KsScan-bad sc)
+  (def- scan-access ((sc KsScan) (rn str) (ty ir/Ty) (idx ir/IExpr) (is-wr bool)) -> KsScan
+    (if-some (r (map-get (KsScan-live sc) rn))
+      (let* ((slots (KsScan-slots sc)) (dirty (KsScan-dirty sc)) (lns (ir/ty-lanes ty))
+             (prev-ty (map-get (KsScan-tys sc) rn))
+             (c (if (iexpr-const-p idx) (eval-const-ix idx) -1)))
+        (if (and (fx>= c 0) (fx<= (fx+ c lns) (ir/region-count r))
+                 (or (fx<= lns 1) (fx= (fxmod c lns) 0))
+                 (or (null prev-ty) (equal prev-ty ty)))
+          (let* ((known (and (not (null prev-ty)) (has-slot-p slots rn c)))
+                 (sk (if is-wr (slot-key rn c) ""))
+                 (fresh-wr (and is-wr (null (member sk dirty)))))
+            (if (and known (not fresh-wr)) sc
+              (make-KsScan (KsScan-live sc)
                            (if (null prev-ty) (map-put (KsScan-tys sc) rn ty) (KsScan-tys sc))
-                           (if (has-slot-p slots rn c) slots (cons (cons (cons rn c) ty) slots))
-                           (if (and is-wr (null (member sk dirty))) (cons sk dirty) dirty)))
-            (KsScan-with-bad sc (cons rn (KsScan-bad sc))))))
+                           (if known slots (cons (cons (cons rn c) ty) slots))
+                           (if fresh-wr (cons sk dirty) dirty))))
+          (KsScan-with-live sc (map-del (KsScan-live sc) rn))))
       sc))
 
   ;; Scan expression `e` for `KState` accesses.
-  (def- scan-ks-expr ((k ir/Kernel) (excl (list str)) (sc KsScan) (e ir/Expr)) -> KsScan
+  (def- scan-ks-expr ((sc KsScan) (e ir/Expr)) -> KsScan
     (match e
-      ((ir/XLoad ty rn idx) (scan-access k excl sc rn ty idx nil))
-      (_ (ir/fold-sub (x sc) e (scan-ks-expr k excl sc x)))))
+      ((or (ir/XVar _) (ir/XF32 _)) sc)
+      ((ir/XLoad ty rn idx) (scan-access sc rn ty idx nil))
+      (_ (ir/fold-sub (x sc) e (scan-ks-expr sc x)))))
 
   ;; Scan statement list `ss` for `KState` accesses.
-  (def- scan-ks-stmts ((k ir/Kernel) (excl (list str)) (sc KsScan) (ss (list ir/Stmt))) -> KsScan
+  (def- scan-ks-stmts ((sc KsScan) (ss (list ir/Stmt))) -> KsScan
     (if (null ss) sc
       (let ((sc1 (match (car ss)
-                   ((ir/SStore ty rn idx v) (scan-access k excl (scan-ks-expr k excl sc v) rn ty idx t))
-                   (_ (ir/fold-stmt (car ss) sc e (scan-ks-expr k excl sc e) b (scan-ks-stmts k excl sc b))))))
-        (scan-ks-stmts k excl sc1 (cdr ss)))))
+                   ((ir/SStore ty rn idx v) (scan-access (scan-ks-expr sc v) rn ty idx t))
+                   (_ (ir/fold-stmt (car ss) sc e (scan-ks-expr sc e) b (scan-ks-stmts sc b))))))
+        (scan-ks-stmts sc1 (cdr ss)))))
 
   ;; Build promotion map `slot-key -> local-name`, pre-loop `SLet`s, and post-loop `SStore`s (up to `max-slots`). When `prom-ro` is true, read-only `KState` slots are also promoted (with no post-loop flush).
-  (def- build-promos ((slots (list (pair (pair str i64) ir/Ty))) (bad (list str)) (dirty (list str))
+  (def- build-promos ((slots (list (pair (pair str i64) ir/Ty))) (live (map str ir/Region)) (dirty (list str))
                       (prom-ro bool) (pfx str) (id i64) (max-slots i64)
                       (pmap (map str str)) (pre (list ir/Stmt)) (post (list ir/Stmt)))
       -> (pair (map str str) (pair (list ir/Stmt) (list ir/Stmt)))
@@ -627,13 +644,13 @@
              (rn (car (car it))) (c (cdr (car it))) (ty (cdr it))
              (sk (slot-key rn c))
              (is-dirty (not (null (member sk dirty)))))
-        (if (or (not (null (member rn bad))) (and (not prom-ro) (not is-dirty)))
-          (build-promos (cdr slots) bad dirty prom-ro pfx id max-slots pmap pre post)
+        (if (or (null (map-get live rn)) (and (not prom-ro) (not is-dirty)))
+          (build-promos (cdr slots) live dirty prom-ro pfx id max-slots pmap pre post)
           (let* ((nm (cat pfx (str id)))
                  (ld (ir/SLet nm ty (ir/XLoad ty rn (ir/IConst c))))
                  (post1 (if (not is-dirty) post
                           (cons (ir/SStore ty rn (ir/IConst c) (ir/XVar nm)) post))))
-            (build-promos (cdr slots) bad dirty prom-ro pfx (fx+ id 1) max-slots
+            (build-promos (cdr slots) live dirty prom-ro pfx (fx+ id 1) max-slots
                           (map-put pmap sk nm) (cons ld pre) post1))))))
 
   ;; Replace eligible constant-index state loads with segment locals.
@@ -664,18 +681,17 @@
   (def- step-promote-kstate-core ((k ir/Kernel) (excl-rns (list str)) (hoist (list ir/Stmt)) (body (list ir/Stmt))
                                   (max-slots i64) (prom-ro bool))
       -> (pair (list ir/Stmt) (pair (list ir/Stmt) (list ir/Stmt)))
-    (if (fx<= max-slots 0)
-      (cons nil (cons body nil))
-      (let* ((sc (scan-ks-stmts k excl-rns (make-KsScan nil (map) nil nil) body))
-             (pfx (fresh-prefix (append hoist body) "%ks_"))
-             (pr (build-promos (reverse (KsScan-slots sc)) (KsScan-bad sc) (KsScan-dirty sc)
-                               prom-ro pfx 0 max-slots (map) nil nil))
-             (pmap (car pr))
-             (pre (car (cdr pr)))
-             (post (cdr (cdr pr))))
-        (if (null pre)
-          (cons nil (cons body nil))
-          (cons pre (cons (rw-ks-stmts pmap body nil) post))))))
+    (let* ((live (if (fx<= max-slots 0) (map) (live-ks-regions (reverse (ir/kernel-regions k)) excl-rns (map))))
+           (sc (if (fx= (len live) 0) nil (scan-ks-stmts (make-KsScan live (map) nil nil) body))))
+      (if (or (null sc) (null (KsScan-slots sc)))
+        (cons nil (cons body nil))
+        (let* ((pfx (fresh-prefix hoist body "%ks_"))
+               (pr (build-promos (reverse (KsScan-slots sc)) (KsScan-live sc) (KsScan-dirty sc)
+                                 prom-ro pfx 0 max-slots (map) nil nil))
+               (pre (car (cdr pr))))
+          (if (null pre)
+            (cons nil (cons body nil))
+            (cons pre (cons (rw-ks-stmts (car pr) body nil) (cdr (cdr pr)))))))))
 
   ;; Promote eligible dirty constant-index `KState` slots inside `body` into segment-scoped locals (up to `max-slots`).
   (def step-promote-kstate ((k ir/Kernel) (excl-rns (list str)) (hoist (list ir/Stmt)) (body (list ir/Stmt))
@@ -965,7 +981,7 @@
                    (if (or (null sr) (not (fx= (len (cdr sr)) (len accs))))
                      nil
                      (let* ((slots (car sr))
-                            (pfx (fresh-prefix (append hoist body) "%vs_"))
+                            (pfx (fresh-prefix hoist body "%vs_"))
                             (vp (build-vg-promos vn slots pfx 0 (map) nil nil))
                             (pmap (car vp))
                             (vpre (car (cdr vp)))
@@ -1023,6 +1039,9 @@
         ((ir/XDelayRead la d1) (match b ((ir/XDelayRead lb d2) (and (equal la lb) (expr-bit-eq-p d1 d2))) (_ nil)))
         ((ir/XBlockIn pa ja) (match b ((ir/XBlockIn pb jb) (and (fx= pa pb) (iexpr-bit-eq-p ja jb))) (_ nil))))))
 
+  ;; True for the two value types the non-NaN analysis covers.
+  (def- f32-ty-p ((ty ir/Ty)) -> bool (match ty ((or (ir/TF32) (ir/TF32x4)) t) (_ nil)))
+
   ;; True when `e` (`TF32` or `TF32x4`) is statically guaranteed non-NaN given `nn` (immutable non-NaN `TF32`/`TF32x4` vars).
   (def expr-nonnan-f32-p ((nn (map str bool)) (e ir/Expr)) -> bool
     (match e
@@ -1030,18 +1049,18 @@
       ((ir/XVar nm) (map-has nn nm))
       ((ir/XSplat ty a) (and (equal ty (ir/TF32x4)) (expr-nonnan-f32-p nn a)))
       ((ir/XExtract ty _ a) (and (equal ty (ir/TF32x4)) (expr-nonnan-f32-p nn a)))
-      ((ir/XGuard ty _ r) (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4))) (expr-nonnan-f32-p nn r)))
+      ((ir/XGuard ty _ r) (and (f32-ty-p ty) (expr-nonnan-f32-p nn r)))
       ((ir/XFUn op ty a)
-       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
-            (or (equal op (ir/FFlush)) (equal op (ir/FNeg)) (equal op (ir/FAbs)))
+       (and (f32-ty-p ty)
+            (match op ((or (ir/FFlush) (ir/FNeg) (ir/FAbs)) t) (_ nil))
             (expr-nonnan-f32-p nn a)))
       ((ir/XFBin op ty a b)
-       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
-            (or (equal op (ir/FPmin)) (equal op (ir/FPmax)))
+       (and (f32-ty-p ty)
+            (match op ((or (ir/FPmin) (ir/FPmax)) t) (_ nil))
             (expr-nonnan-f32-p nn a)
             (expr-nonnan-f32-p nn b)))
       ((ir/XSelect ty m a b)
-       (and (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))
+       (and (f32-ty-p ty)
             (or (and (expr-nonnan-f32-p nn a) (expr-nonnan-f32-p nn b))
                 (and (expr-nonnan-f32-p nn b)
                      (match m
@@ -1061,7 +1080,7 @@
     (if (null ss) pm
       (match (car ss)
         ((ir/SLet nm ty e)
-         (let ((nn1 (if (and (equal ty (ir/TF32)) (not (map-has mut nm)) (port-fact-p safe nn e))
+         (let ((nn1 (if (and (match ty ((ir/TF32) t) (_ nil)) (not (map-has mut nm)) (port-fact-p safe nn e))
                       (map-put nn nm t) (map-del nn nm))))
            (stmts-port-facts safe (cdr ss) mut nn1 pm)))
         ((ir/SOut pt e)
@@ -1349,7 +1368,7 @@
              (hoist (car ph))
              (rest (cdr ph))
              (hnms (slet-names hoist nil))
-             (pfx (fresh-prefix raw-body "%cs_"))
+             (pfx (fresh-prefix nil raw-body "%cs_"))
              (chans (parse-cas-chans k ci co hnms pfx 0 rest nil nil nil)))
         (if (null chans) nil (make-CascadePlan hoist chans)))))
 

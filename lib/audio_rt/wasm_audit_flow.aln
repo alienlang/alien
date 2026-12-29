@@ -37,38 +37,22 @@
   ;; O(1)-index, O(1)-stack control-frame stack paired with descending indices of unmarked active loops.
   (struct CStk (frames (pvec CFrm)) (depth i64) (unmarked (list i64)))
 
-  ;; Precomputed O(N) loop-end and local-write tables for strictly O(N log N) flow auditing.
-  (struct FlowTables (match-end i32-vec) (next-write i32-vec) (wmap (map i64 i32-vec)))
+  ;; O(N) tables: `next[i]` is the matching end of a loop, or the next write of the local a write or `br_if` at `i`
+  ;; tracks (`n` if none); `writes[heads[k] .. heads[k + 1])` holds the ascending write PCs of local `k`.
+  (struct FlowTables (next i32-vec) (heads i32-vec) (writes i32-vec))
 
-  ;; Accumulated audit state threaded across instructions of one function.
+  ;; Per-function constants: entry role, permitted writes, the end of the parameter records, and every pointer or
+  ;; interval the transfer rules consult.
+  (struct FlowCtx
+    (nm str) (role i64) (tot-locs i64) (shared bool) (wml wl/WasmMemLayout) (wivs (list (pair i64 i64)))
+    (pm-end i64) (bases (list AVal)) (regions (list (pair i64 i64))) (hists (list (pair i64 i64))) (tabs (? FlowTables)))
+
+  ;; Accumulated audit state. `run-flow` keeps the live stack and provenance in its own parameters, so `astk` and
+  ;; `lprov` here only carry the result of a control step back to it. `published` records the release store of the entry's
+  ;; role, and `seen` the observed accesses as bits.
   (struct FSt
-    (astk (list AVal)) (lprov LPState) (cstk CStk)
-    (loop-d i64) (if-d i64) (blk-d i64) (dead bool) (drain-2back-used bool)
-    (saw-pub-init bool) (saw-pub-prod bool) (saw-pub-pos bool) (seen i64)
-    (errs (list str)))
-
-  ;; Expand field overrides in constructor order without allocating intermediate records.
-  (def- fst-copy-args (fields accessors st edits)
-    (if (null fields) nil
-      (let ((edit (assoc (car fields) edits)))
-        (cons (if edit (cadr edit) (list (car accessors) st))
-              (fst-copy-args (cdr fields) (cdr accessors) st edits)))))
-
-  ;; Reject malformed, duplicate or misspelled overrides at expansion time.
-  (def- fst-check-edits (fields edits)
-    (if (null edits) t
-      (let* ((edit (car edits)) (key (car edit)))
-        (if (and (member key fields) (not (assoc key (cdr edits))) (= (len edit) 2))
-          (fst-check-edits fields (cdr edits)) (error (cat "fst-with: invalid override " (str key)))))))
-
-  ;; Rebuild FSt once, copying every field not overridden by a (field value) pair.
-  (defmacro fst-with (st &rest edits)
-    (let ((fields '(astk lprov cstk loop-d if-d blk-d dead drain-2back-used saw-pub-init saw-pub-prod saw-pub-pos seen errs)))
-      (progn (fst-check-edits fields edits)
-        (cons `make-fst
-          (fst-copy-args fields
-            `(fst-astk fst-lprov fst-cstk fst-loop-d fst-if-d fst-blk-d fst-dead fst-drain-2back-used
-              fst-saw-pub-init fst-saw-pub-prod fst-saw-pub-pos fst-seen fst-errs) st edits)))))
+    (astk (list AVal)) (lprov LPState) (cstk CStk) (dead bool) (drain-2back-used bool)
+    (published bool) (seen i64) (errs (list str)))
 
   ;; Summary returned to `audio_rt.wasm_audit` for entry-role binding checks.
   (struct FlowRes
@@ -93,17 +77,29 @@
   ;; 2^al for `0 <= al <= 4`.
   (def- align-bytes ((al i64)) -> i64 (if (fx<= al 0) 1 (fxshl 1 al)))
 
-  ;; The scalar allowlist is split by stack arity. A zero result rejects the opcode.
+  ;; Entry roles with their own access rules; every other export has role 0.
+  (def- R-INIT () -> i64 1)
+  (def- R-PARAM () -> i64 2)
+  (def- R-RING () -> i64 3)
+  (def- R-PROCESS () -> i64 4)
+  (def- R-POSITION () -> i64 5)
+
+  ;; Resolve the entry name once, so no instruction compares strings.
+  (def- role-of ((nm str)) -> i64
+    (cond ((equal nm "process") (R-PROCESS)) ((equal nm "init") (R-INIT)) ((equal nm "param_set") (R-PARAM))
+          ((equal nm "ring_push_n") (R-RING)) ((equal nm "position") (R-POSITION)) (t 0)))
+
+  ;; Closed scalar allowlist by stack arity, partitioned by opcode range. A zero result rejects the opcode.
   (def- core-op-pops ((op i64)) -> i64
     (cond
-      ((or (fx= op 69) (fx= op 80) (fx= op 103) (fx= op 121)
-           (and (fx>= op 139) (fx<= op 140)) (fx= op 145)
-           (and (fx>= op 153) (fx<= op 154)) (fx= op 159)
-           (fx= op 167) (fx= op 172) (fx= op 173) (and (fx>= op 178) (fx<= op 191)) (fx= op 193)) 1)
-      ((or (and (fx>= op 70) (fx<= op 102)) (and (fx>= op 106) (fx<= op 109))
-           (and (fx>= op 111) (fx<= op 118)) (and (fx>= op 124) (fx<= op 126))
-           (and (fx>= op 131) (fx<= op 136)) (and (fx>= op 146) (fx<= op 149))
-           (and (fx>= op 160) (fx<= op 163))) 2)
+      ((fx< op 103) (cond ((fx< op 69) 0) ((or (fx= op 69) (fx= op 80)) 1) (t 2)))
+      ((fx< op 119) (cond ((fx= op 103) 1) ((or (fx< op 106) (fx= op 110)) 0) (t 2)))
+      ((fx< op 137) (cond ((or (and (fx>= op 124) (fx<= op 126)) (fx>= op 131)) 2) ((fx= op 121) 1) (t 0)))
+      ((fx< op 164)
+       (cond ((or (and (fx>= op 146) (fx<= op 149)) (fx>= op 160)) 2)
+             ((or (fx= op 139) (fx= op 140) (fx= op 145) (fx= op 153) (fx= op 154) (fx= op 159)) 1)
+             (t 0)))
+      ((or (and (fx>= op 178) (fx<= op 191)) (fx= op 167) (fx= op 172) (fx= op 173) (fx= op 193)) 1)
       (t 0)))
 
   ;; The SIMD128 arithmetic/splat/compare/bitwise allowlist is likewise split by stack arity.
@@ -166,12 +162,14 @@
   (def- lp-get ((lps LPState) (k i64)) -> AVal
     (or (map-get (lpstate-lp lps) k) (AOth)))
 
-  ;; Update local `k` in sparse provenance state, pushing its next-write PC onto `wheap` when non-`AOth`.
-  (def- lp-set ((lps LPState) (k i64) (v AVal) (nw i64) (n i64)) -> LPState
+  ;; Write local `k` at `idx`, recording its next write for loop havoc. Writing `AOth` to an absent key changes nothing.
+  (def- lp-set ((lps LPState) (k i64) (v AVal) (idx i64) (tabs (? FlowTables)) (n i64)) -> LPState
     (match v
-      ((AOth) (make-lpstate (map-del (lpstate-lp lps) k) (lpstate-wh lps)))
-      (_ (make-lpstate (map-put (lpstate-lp lps) k v)
-                       (if (fx< nw n) (wh-push (lpstate-wh lps) nw k) (lpstate-wh lps))))))
+      ((AOth) (if (null (map-get (lpstate-lp lps) k)) lps
+                (make-lpstate (map-del (lpstate-lp lps) k) (lpstate-wh lps))))
+      (_ (let ((nw (if (null tabs) n (i32-vec-ref (flowtables-next tabs) idx))))
+           (make-lpstate (map-put (lpstate-lp lps) k v)
+                         (if (fx< nw n) (wh-push (lpstate-wh lps) nw k) (lpstate-wh lps)))))))
 
   ;; Intersect keys `ks` of `src` against `other`, keeping equal non-`AOth` bindings in `acc`.
   (def- join-lp-keys ((ks (list i64)) (src (map i64 AVal)) (other (map i64 AVal))
@@ -185,17 +183,19 @@
                         (map-put acc k va) acc)))))
 
   ;; Sparse elementwise join of two local-provenance states (O(min(|a|,|b|) log max(|a|,|b|)), zero heap duplication).
+  ;; Branches that wrote no local still share one map, so their join is free.
   (def- join-lprov ((a LPState) (b LPState)) -> LPState
     (let* ((ma (lpstate-lp a))
            (mb (lpstate-lp b)) (la (len ma))
            (lb (len mb)))
-      (if (or (fx= la 0) (fx= lb 0))
-        (make-lpstate (map) (WHEmpty))
-        (let* ((small (if (fx<= la lb) ma mb)) (other (if (fx<= la lb) mb ma))
+      (cond
+        ((eq ma mb) a)
+        ((or (fx= la 0) (fx= lb 0)) (make-lpstate (map) (WHEmpty)))
+        (t (let* ((small (if (fx<= la lb) ma mb)) (other (if (fx<= la lb) mb ma))
                (inter (join-lp-keys (map-keys small) small other (map))))
-          (if (fx= (len inter) 0)
-            (make-lpstate (map) (WHEmpty))
-            (make-lpstate inter (lpstate-wh a)))))))
+             (if (fx= (len inter) 0)
+               (make-lpstate (map) (WHEmpty))
+               (make-lpstate inter (lpstate-wh a))))))))
 
   ;; Join optional accumulated provenance `acc` with incoming `lp` (ignoring `lp` when `dead`).
   (def- opt-join-lp ((acc (? LPState)) (lp LPState) (dead bool)) -> (? LPState)
@@ -204,24 +204,23 @@
       ((null acc) lp)
       (t (join-lprov acc lp))))
 
-  ;; Binary-search sorted write-PC vector `ws` for the smallest entry strictly greater than `idx`, or `n`.
-  (def- bsearch-gt ((ws i32-vec) (idx i64) (lo i64) (hi i64) (n i64)) -> i64
+  ;; Binary-search `ws[lo .. end)` for the smallest entry strictly greater than `idx`, or `n`.
+  (def- bsearch-gt ((ws i32-vec) (idx i64) (lo i64) (hi i64) (end i64) (n i64)) -> i64
     (if (fx>= lo hi)
-      (if (fx< lo (i32-vec-len ws)) (i32-vec-ref ws lo) n)
+      (if (fx< lo end) (i32-vec-ref ws lo) n)
       (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
         (if (fx<= (i32-vec-ref ws mid) idx)
-          (bsearch-gt ws idx (fx+ mid 1) hi n)
-          (bsearch-gt ws idx lo mid n)))))
+          (bsearch-gt ws idx (fx+ mid 1) hi end n)
+          (bsearch-gt ws idx lo mid end n)))))
 
-  ;; Return the first write PC `> idx` for local `k` from `wmap`, or `n` if none.
-  (def- first-write-after ((wmap (map i64 i32-vec)) (k i64) (idx i64) (n i64)) -> i64
-    (if-some (ws (map-get wmap k))
-      (bsearch-gt ws idx 0 (i32-vec-len ws) n)
-      n))
+  ;; Return the first write PC `> idx` of an in-range local `k`, or `n` if none.
+  (def- first-write-after ((ft FlowTables) (k i64) (idx i64) (n i64)) -> i64
+    (let ((end (i32-vec-ref (flowtables-heads ft) (fx+ k 1))))
+      (bsearch-gt (flowtables-writes ft) idx (i32-vec-ref (flowtables-heads ft) k) end end n)))
 
   ;; Havoc every live local written inside loop `(idx, end-idx)` in amortized O(log N) per write via `WHeap`.
   (def- havoc-loop-lp ((lp (map i64 AVal)) (wh WHeap) (idx i64) (end-idx i64) (n i64)
-                       (wmap (map i64 i32-vec))) -> LPState
+                       (ft FlowTables)) -> LPState
     (if (fx= (len lp) 0)
       (make-lpstate lp (WHEmpty))
       (match wh
@@ -231,37 +230,14 @@
            (make-lpstate lp wh)
            (let ((rest (wh-merge l r)))
              (cond
-               ((null (map-get lp k)) (havoc-loop-lp lp rest idx end-idx n wmap))
-               ((fx> w idx) (havoc-loop-lp (map-del lp k) rest idx end-idx n wmap))
+               ((null (map-get lp k)) (havoc-loop-lp lp rest idx end-idx n ft))
+               ((fx> w idx) (havoc-loop-lp (map-del lp k) rest idx end-idx n ft))
                (t
-                (let ((w2 (first-write-after wmap k idx n)))
+                (let ((w2 (first-write-after ft k idx n)))
                   (cond
-                    ((fx< w2 end-idx) (havoc-loop-lp (map-del lp k) rest idx end-idx n wmap))
-                    ((fx< w2 n) (havoc-loop-lp lp (wh-push rest w2 k) idx end-idx n wmap))
-                    (t (havoc-loop-lp lp rest idx end-idx n wmap))))))))))))
-
-  ;; Precompute matching `WiEnd` index for every structured block/loop/if in ONE O(N) stack pass.
-  (def- build-match-end ((v (vec wd/WInsn)) (i i64) (n i64) (stk (list i64)) (out !i32-vec)) -> i32-vec
-    (if (fx>= i n) out
-      (match (at v i)
-        ((or (wd/WiBlock _) (wd/WiLoop _) (wd/WiIf _))
-         (build-match-end v (fx+ i 1) n (cons i stk) out))
-        ((wd/WiEnd)
-         (if (null stk)
-           (build-match-end v (fx+ i 1) n nil out)
-           (build-match-end v (fx+ i 1) n (cdr stk) (i32-vec-set out (car stk) i))))
-        (_ (build-match-end v (fx+ i 1) n stk out)))))
-
-  ;; Fill sorted `i32-vec` from ascending list `xs`.
-  (def- list-to-i32v ((xs (list i64)) (i i64) (out !i32-vec)) -> i32-vec
-    (if (null xs) out (list-to-i32v (cdr xs) (fx+ i 1) (i32-vec-set out i (car xs)))))
-
-  ;; Convert per-local ascending write lists into `i32-vec`s for O(log N) binary search.
-  (def- finalize-wmap ((ks (list i64)) (wlists (map i64 (list i64))) (acc (map i64 i32-vec))) -> (map i64 i32-vec)
-    (if (null ks) acc
-      (let* ((k (car ks))
-             (xs (or (map-get wlists k) nil)))
-        (finalize-wmap (cdr ks) wlists (map-put acc k (list-to-i32v xs 0 (i32-vec-make (len xs) 0)))))))
+                    ((fx< w2 end-idx) (havoc-loop-lp (map-del lp k) rest idx end-idx n ft))
+                    ((fx< w2 n) (havoc-loop-lp lp (wh-push rest w2 k) idx end-idx n ft))
+                    (t (havoc-loop-lp lp rest idx end-idx n ft))))))))))))
 
   ;; Return the local index narrowed by `br_if` at `idx` (`local.get k; i32.const c; i32.ge_u/gt_u`), or `-1`.
   (def- brif-narrow-local ((v (vec wd/WInsn)) (idx i64)) -> i64
@@ -270,28 +246,57 @@
         ((wd/WiLocalGet lk) lk)
         (_ -1))))
 
-  ;; Backward O(N) scan building `next-write[i]` and ascending per-local write lists `wlists`.
-  (def- build-writes-rev ((v (vec wd/WInsn)) (i i64) (n i64) (last-w (map i64 i64))
-                          (wlists (map i64 (list i64))) (nw !i32-vec)) -> (pair i32-vec (map i64 i32-vec))
-    (if (fx< i 0)
-      (cons nw (finalize-wmap (map-keys wlists) wlists (map)))
-      (match (at v i)
-        ((or (wd/WiLocalSet k) (wd/WiLocalTee k))
-         (let ((nxt (or (map-get last-w k) n))
-               (cur (or (map-get wlists k) nil)))
-           (build-writes-rev v (fx- i 1) n (map-put last-w k i) (map-put wlists k (cons i cur)) (i32-vec-set nw i nxt))))
-        ((wd/WiBrIf _)
-         (let ((lk (brif-narrow-local v i)))
-           (if (fx>= lk 0)
-             (build-writes-rev v (fx- i 1) n last-w wlists (i32-vec-set nw i (or (map-get last-w lk) n)))
-             (build-writes-rev v (fx- i 1) n last-w wlists nw))))
-        (_ (build-writes-rev v (fx- i 1) n last-w wlists nw)))))
+  ;; Which precomputed facts the body can consult: 1 = loops (tables), 2 = `ABound` sources (region intervals),
+  ;; 4 = pointer promotion by `i32.add` or `select` (recognized bases).
+  (def- flow-needs ((v (vec wd/WInsn)) (i i64) (n i64) (acc i64)) -> i64
+    (if (or (fx>= i n) (fx= acc 7)) acc
+      (flow-needs v (fx+ i 1) n
+        (match (at v i)
+          ((wd/WiOp op)
+           (cond ((fx= op (we/OP-I32-ADD)) (fxor acc 4))
+                 ((or (fx= op (we/OP-I32-AND)) (fx= op (we/OP-I32-GE-U)) (fx= op (we/OP-I32-GT-U))) (fxor acc 2))
+                 (t acc)))
+          ((wd/WiLoop _) (fxor acc 1))
+          ((wd/WiSelect) (fxor acc 4))
+          (_ acc)))))
 
-  ;; Build precomputed O(N) `FlowTables` for function body `v[0..n)`.
-  (def- build-flow-tables ((v (vec wd/WInsn)) (n i64)) -> FlowTables
-    (let* ((me (build-match-end v 0 n nil (i32-vec-make n n)))
-           (wr (build-writes-rev v (fx- n 1) n (map) (map) (i32-vec-make n n))))
-      (make-flowtables me (car wr) (cdr wr))))
+  ;; One backward O(N) scan: match loop ends through the stack `ends`, and link each write or `br_if` to the next
+  ;; write of its local through `heads` (which holds the first write seen so far; `n` when none).
+  (def- link-writes ((v (vec wd/WInsn)) (i i64) (n i64) (tot i64) (ends (list i64)) (cnt i64)
+                     (heads !i32-vec) (next !i32-vec)) -> FlowTables
+    (if (fx< i 0)
+      (if (fx<= tot 0) (make-flowtables next heads (i32-vec-make 0 0))
+        (let ((w (i32-vec-ref heads 0)))
+          (group-writes next 0 w 0 tot n (i32-vec-set heads 0 0) (i32-vec-make cnt 0))))
+      (match (at v i)
+        ((or (wd/WiLocalGet _) (wd/WiOp _)) (link-writes v (fx- i 1) n tot ends cnt heads next))
+        ((or (wd/WiLocalSet k) (wd/WiLocalTee k))
+         (if (or (fx< k 0) (fx>= k tot))
+           (link-writes v (fx- i 1) n tot ends cnt heads next)
+           (let ((nw (i32-vec-ref heads k)))
+             (link-writes v (fx- i 1) n tot ends (fx+ cnt 1) (i32-vec-set heads k i) (i32-vec-set next i nw)))))
+        ((wd/WiBrIf _)
+         (let ((k (brif-narrow-local v i)))
+           (if (or (fx< k 0) (fx>= k tot))
+             (link-writes v (fx- i 1) n tot ends cnt heads next)
+             (let ((nw (i32-vec-ref heads k)))
+               (link-writes v (fx- i 1) n tot ends cnt heads (i32-vec-set next i nw))))))
+        ((wd/WiEnd) (link-writes v (fx- i 1) n tot (cons i ends) cnt heads next))
+        ((wd/WiLoop _)
+         (link-writes v (fx- i 1) n tot (cdr ends) cnt heads (if (null ends) next (i32-vec-set next i (car ends)))))
+        ((or (wd/WiBlock _) (wd/WiIf _)) (link-writes v (fx- i 1) n tot (cdr ends) cnt heads next))
+        (_ (link-writes v (fx- i 1) n tot ends cnt heads next)))))
+
+  ;; Follow each local's write chain once, packing its PCs into `writes` and replacing its head by its start offset.
+  (def- group-writes ((next i32-vec) (k i64) (w i64) (pos i64) (tot i64) (n i64)
+                      (heads !i32-vec) (writes !i32-vec)) -> FlowTables
+    (if (fx< w n)
+      (group-writes next k (i32-vec-ref next w) (fx+ pos 1) tot n heads (i32-vec-set writes pos w))
+      (let ((k1 (fx+ k 1)))
+        (if (fx>= k1 tot)
+          (make-flowtables next (i32-vec-set heads tot pos) writes)
+          (let ((w1 (i32-vec-ref heads k1)))
+            (group-writes next k1 w1 pos tot n (i32-vec-set heads k1 pos) writes))))))
 
   ;; Collect byte intervals `[addr, addr + bytes)` for all regions of `p` matching predicate `pred`.
   (def- region-ivs ((p sc/Program) (wml wl/WasmMemLayout) (rs (list ir/Region))
@@ -340,40 +345,82 @@
     (let ((r (ir/kernel-find-region (sc/program-kernel p) rn)))
       (fx+ base (if (null r) 0 (ir/region-bytes r)))))
 
-  ;; Recognize only metadata, mailbox, ring and event staging for unbounded addends.
+  ;; The metadata, mailbox, ring and event-stage pointers that promote an unbounded addend.
   ;; Priority matters if a layout gives more than one interval the same base.
-  (def- ptr-from-base ((u i64) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
-    (let ((pm (wl/wasmmemlayout-param-meta-off wml)) (bm (wl/wasmmemlayout-bank-meta-off wml))
-          (mb (wl/wasmmemlayout-mailbox-off wml)))
-      (cond
-        ((and (fx>= pm 0) (fx= u pm)) (APtr pm (fx+ pm (fx* (len (sc/program-params p)) 32)) 0))
-        ((and (fx>= bm 0) (fx= u bm)) (APtr bm (fx+ bm (fx* (len (sc/program-banks p)) 16)) 0))
-        ((fx= u mb) (APtr mb (fx+ mb (wl/wasmmemlayout-mailbox-bytes wml)) 0))
-        ((fx= u (wl/wasm-region-addr p wml (sc/program-ring p)))
-         (APtr u (named-region-end p (sc/program-ring p) u) 0))
-        ((fx= u (wl/wasm-region-addr p wml (sc/program-event-stage p)))
-         (APtr u (named-region-end p (sc/program-event-stage p) u) 0))
-        (t (AOth)))))
+  (def- base-ptrs ((p sc/Program) (wml wl/WasmMemLayout)) -> (list AVal)
+    (let* ((bm (wl/wasmmemlayout-bank-meta-off wml)) (mb (wl/wasmmemlayout-mailbox-off wml))
+           (ring (wl/wasm-region-addr p wml (sc/program-ring p)))
+           (stage (wl/wasm-region-addr p wml (sc/program-event-stage p)))
+           (rest (list (APtr mb (fx+ mb (wl/wasmmemlayout-mailbox-bytes wml)) 0)
+                       (APtr ring (named-region-end p (sc/program-ring p) ring) 0)
+                       (APtr stage (named-region-end p (sc/program-event-stage p) stage) 0)))
+           (banks (if (fx< bm 0) rest (cons (APtr bm (fx+ bm (fx* (len (sc/program-banks p)) 16)) 0) rest)))
+           (pm (wl/wasmmemlayout-param-meta-off wml)))
+      (if (fx< pm 0) banks (cons (APtr pm (param-meta-end p pm) 0) banks))))
+
+  ;; Exclusive end of the 32-byte parameter records at `pm`.
+  (def- param-meta-end ((p sc/Program) (pm i64)) -> i64 (fx+ pm (fx* (len (sc/program-params p)) 32)))
+
+  ;; The recognized pointer based exactly at `u`, or unknown.
+  (def- ptr-from-base ((u i64) (bases (list AVal))) -> AVal
+    (if (null bases) (AOth)
+      (match (car bases)
+        ((APtr lo _ _) (if (fx= lo u) (car bases) (ptr-from-base u (cdr bases))))
+        (_ (ptr-from-base u (cdr bases))))))
 
   ;; Keep the true region ceiling when attaching a proven upper bound to a pointer.
   (def- bound-pointer ((lo i64) (hi i64) (bound i64)) -> AVal
     (if (and (fx>= bound 0) (fx< (fx+ lo bound) hi)) (APtr lo hi bound) (AOth)))
 
   ;; A proven bound also admits other slab/constant regions, without widening their ceilings.
-  (def- ptr-from-base-bounded ((u i64) (hi i64) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
-    (match (ptr-from-base u p wml)
+  (def- ptr-from-base-bounded ((u i64) (hi i64) (c FlowCtx)) -> AVal
+    (match (ptr-from-base u (flowctx-bases c))
       ((APtr lo rhi _) (bound-pointer lo rhi hi))
-      (_ (if-some (iv (find-region-iv p wml (ir/kernel-regions (sc/program-kernel p)) u t))
+      (_ (if-some (iv (find-region-iv (flowctx-regions c) u t))
            (bound-pointer (car iv) (cdr iv) hi) (AOth)))))
 
-  ;; Find the first region at the requested base or containing the requested byte.
-  (def- find-region-iv ((p sc/Program) (wml wl/WasmMemLayout) (rs (list ir/Region)) (u i64) (exact bool))
-      -> (? (pair i64 i64))
-    (if (null rs) nil
-      (let* ((r (car rs)) (lo (wl/wasm-region-addr p wml (ir/region-name r)))
-             (hi (fx+ lo (ir/region-bytes r))))
-        (if (if exact (fx= lo u) (and (fx>= u lo) (fx< u hi))) (cons lo hi)
-          (find-region-iv p wml (cdr rs) u exact)))))
+  ;; Find the first region interval at the requested base or containing the requested byte.
+  (def- find-region-iv ((ivs (list (pair i64 i64))) (u i64) (exact bool)) -> (? (pair i64 i64))
+    (if (null ivs) nil
+      (let* ((iv (car ivs)) (lo (car iv)))
+        (if (if exact (fx= lo u) (and (fx>= u lo) (fx< u (cdr iv)))) iv
+          (find-region-iv (cdr ivs) u exact)))))
+
+  ;; Index the first placement of every region name by its linear-memory address.
+  (def- placed-addrs ((wml wl/WasmMemLayout) (ps (list lay/Placed)) (acc (map str i64))) -> (map str i64)
+    (if (null ps) acc
+      (let* ((pl (car ps)) (nm (ir/region-name (lay/placed-region pl))))
+        (placed-addrs wml (cdr ps)
+          (if (map-has acc nm) acc
+            (map-put acc nm (fx+ (if (lay/placed-const-p pl) (wl/wasmmemlayout-const-base wml) (wl/wasmmemlayout-slab-base wml))
+                                 (lay/placed-offset pl))))))))
+
+  ;; Intervals of all regions in declaration order; an unplaced region starts at -1, as in `wasm-region-addr`.
+  (def- all-region-ivs ((rs (list ir/Region)) (addrs (map str i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rs) (reverse acc)
+      (let ((a (or (map-get addrs (ir/region-name (car rs))) -1)))
+        (all-region-ivs (cdr rs) addrs (cons (cons a (fx+ a (ir/region-bytes (car rs)))) acc)))))
+
+  ;; Address intervals of the crossfade history regions `hist_*` of `bs` (accesses must use a proven bounded offset).
+  (def- xf-hist-ivs ((p sc/Program) (wml wl/WasmMemLayout) (bs (list sc/BankSpec))) -> (list (pair i64 i64))
+    (if (null bs) nil
+      (let ((sh (sc/bank-xf-hist-region (car bs))))
+        (if (equal sh "") (xf-hist-ivs p wml (cdr bs))
+          (let ((a (wl/wasm-region-addr p wml sh)))
+            (cons (cons a (named-region-end p sh a)) (xf-hist-ivs p wml (cdr bs))))))))
+
+  ;; Build the per-function constants, computing region facts only when the body can consult them.
+  (def- make-ctx ((nm str) (v (vec wd/WInsn)) (n i64) (tot i64) (p sc/Program) (wml wl/WasmMemLayout) (shared bool)) -> FlowCtx
+    (let ((role (role-of nm)) (needs (flow-needs v 0 n 0)))
+      (make-flowctx nm role tot shared wml (entry-write-ivs nm p wml)
+        (param-meta-end p (wl/wasmmemlayout-param-meta-off wml))
+        (if (seen-p needs 4) (base-ptrs p wml) nil)
+        (if (seen-p needs 2)
+          (all-region-ivs (ir/kernel-regions (sc/program-kernel p))
+                          (placed-addrs wml (lay/layout-placed (sc/program-layout p)) (map)) nil) nil)
+        (if (fx= role (R-PROCESS)) (xf-hist-ivs p wml (sc/program-banks p)) nil)
+        (if (seen-p needs 1)
+          (link-writes v (fx- n 1) n tot nil 0 (i32-vec-make (fx+ tot 1) n) (i32-vec-make n n)) nil))))
 
   ;; True when control stack `cs` has zero active frames.
   (def- cstk-empty-p ((cs CStk)) -> bool (fx<= (cstk-depth cs) 0))
@@ -436,10 +483,10 @@
                           (cfrm-with-merge-lp f1 (opt-join-lp (cfrm-merge-lp f1) lp dead)))))
               (cons (make-cstk fs2 cd (cdr pr)) "")))))))
 
-  ;; Prepend error `msg` onto `st` when non-empty.
-  (def- add-err ((st FSt) (msg str)) -> FSt
+  ;; Prepend error `msg`, prefixed by the entry name, onto `st` when non-empty.
+  (def- add-err ((c FlowCtx) (st FSt) (msg str)) -> FSt
     (if (equal msg "") st
-      (fst-with st (errs (cons msg (fst-errs st))))))
+      (fst-with-errs st (cons (cat (flowctx-nm c) ": " msg) (fst-errs st)))))
 
   ;; True when half-open interval `[a0, a1)` overlaps any of the 3 header atomic words (`prod`, `cons`, `pos`).
   (def- overlaps-hdr-atomics ((a0 i64) (a1 i64) (sbase i64)) -> bool
@@ -450,185 +497,172 @@
           (iv-overlaps a0 a1 co (fx+ co 4))
           (iv-overlaps a0 a1 qo (fx+ qo 4)))))
 
-  ;; True when `off` lies inside any crossfade history region `hist_*` of `p` (must always use proven bounded offset).
-  (def- in-xf-hist-p ((p sc/Program) (wml wl/WasmMemLayout) (bs (list sc/BankSpec)) (off i64)) -> bool
-    (if (null bs) nil
-      (let* ((b (car bs)) (sh (sc/bank-xf-hist-region b)))
-        (if (equal sh "")
-          (in-xf-hist-p p wml (cdr bs) off)
-          (let* ((a (wl/wasm-region-addr p wml sh))
-                 (e (named-region-end p sh a)))
-            (or (and (fx>= off a) (fx< off e)) (in-xf-hist-p p wml (cdr bs) off)))))))
+  ;; True when slab offset `o` is one of the 3 header atomic words (`prod`, `cons`, `pos`).
+  (def- hdr-atomic-p ((o i64)) -> bool
+    (or (fx= o (lay/HDR-PROD-OFF)) (fx= o (lay/HDR-CONS-OFF)) (fx= o (lay/HDR-POS-OFF))))
 
   ;; Check abstract address `addr-v` bounds, alignment, atomicity, shared header exclusivity, and entry permissions.
-  (def- check-mem-addr ((nm str) (is-st bool) (is-at bool) (al i64) (off i64) (w i64) (addr-v AVal)
-                        (p sc/Program) (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64)))) -> str
-    (let* ((sbase (wl/wasmmemlayout-slab-base wml))
-           (send (fx+ sbase (wl/wasmmemlayout-slab-bytes wml)))
+  (def- check-mem-addr ((c FlowCtx) (is-st bool) (is-at bool) (al i64) (off i64) (w i64) (addr-v AVal)) -> str
+    (let* ((role (flowctx-role c)) (shared (flowctx-shared c)) (wivs (flowctx-wivs c))
+           (wml (flowctx-wml c)) (sbase (wl/wasmmemlayout-slab-base wml)) (send (fx+ sbase (wl/wasmmemlayout-slab-bytes wml)))
            (mem-end (fx* (wl/wasmmemlayout-pages wml) (wl/WASM-PAGE-BYTES)))
-           (prod-o (fx+ sbase (lay/HDR-PROD-OFF)))
-           (cons-o (fx+ sbase (lay/HDR-CONS-OFF)))
-           (pos-o (fx+ sbase (lay/HDR-POS-OFF)))
            (ab (align-bytes al)))
       (match addr-v
         ((AConst u)
          (let* ((eff (fx+ u off))
                 (eff-end (fx+ eff w))
-                (is-hdr-at (and (fx= w 4) (or (fx= eff prod-o) (fx= eff cons-o) (fx= eff pos-o)))))
+                (is-hdr-at (and (fx= w 4) (hdr-atomic-p (fx- eff sbase)))))
            (cond
              ((or (fx< eff 0) (fx> eff-end mem-end))
-              (cat nm ": static memory access [" (str eff) "," (str eff-end) ") out of memory bounds"))
+              (cat "static memory access [" (str eff) "," (str eff-end) ") out of memory bounds"))
              ((not (fx= (fxmod eff ab) 0))
-              (cat nm ": static memory access at offset " (str eff) " is not aligned to " (str ab)))
+              (cat "static memory access at offset " (str eff) " is not aligned to " (str ab)))
              ((and is-at (not is-hdr-at))
-              (cat nm ": atomic access outside the 3 header atomic words (offset=" (str eff) ")"))
+              (cat "atomic access outside the 3 header atomic words (offset=" (str eff) ")"))
              ((and (not is-at) shared (overlaps-hdr-atomics eff eff-end sbase))
-              (cat nm ": plain non-atomic access overlaps header atomic word in shared module (offset=" (str eff) ")"))
+              (cat "plain non-atomic access overlaps header atomic word in shared module (offset=" (str eff) ")"))
              ((and is-st (fx< eff sbase))
-              (cat nm ": static store targets read-only constant/metadata area [0, slab_base) at offset " (str eff)))
+              (cat "static store targets read-only constant/metadata area [0, slab_base) at offset " (str eff)))
              ((and is-st (not (iv-in-any eff eff-end wivs)))
-              (cat nm ": static store [" (str eff) "," (str eff-end) ") outside permitted entry write regions"))
-             ((and (not is-st) (equal nm "process") (fx> eff-end send))
-              (cat nm ": process must not read host staging areas >= slab_end"))
-             ((and (not is-st) (equal nm "position")
+              (cat "static store [" (str eff) "," (str eff-end) ") outside permitted entry write regions"))
+             ((and (not is-st) (fx= role (R-PROCESS)) (fx> eff-end send))
+              "process must not read host staging areas >= slab_end")
+             ((and (not is-st) (fx= role (R-POSITION))
                    (or (fx< eff sbase) (fx> eff-end (fx+ sbase (lay/HDR-BYTES)))))
-              (cat nm ": position must only read slab header"))
+              "position must only read slab header")
              (t ""))))
         ((APtr lo hi dyn-hi)
          (let ((eff-lo (fx+ lo off))
                (eff-end (fx+ lo (fx+ dyn-hi (fx+ off w)))))
            (cond
-             (is-at (cat nm ": atomic access must use static base 0"))
+             (is-at "atomic access must use static base 0")
              ((or (fx< off 0) (fx< dyn-hi 0) (fx> eff-end hi) (fx> hi mem-end))
-              (cat nm ": pointer access + offset exceeds target region bounds"))
+              "pointer access + offset exceeds target region bounds")
              ((and (not is-at) shared (overlaps-hdr-atomics eff-lo hi sbase))
-              (cat nm ": plain pointer access overlaps header atomic word in shared module"))
+              "plain pointer access overlaps header atomic word in shared module")
              ((and is-st (not (iv-in-any eff-lo hi wivs)))
-              (cat nm ": computed-pointer store outside permitted entry write regions"))
-             ((and (not is-st) (equal nm "process") (fx> hi send))
-              (cat nm ": process computed-pointer load reads host staging"))
+              "computed-pointer store outside permitted entry write regions")
+             ((and (not is-st) (fx= role (R-PROCESS)) (fx> hi send))
+              "process computed-pointer load reads host staging")
              (t ""))))
         ((AParamDst)
          (cond
-           (is-at (cat nm ": atomic access must use static base 0"))
-           ((not (fx= off 0)) (cat nm ": param_meta dst access must use offset 0"))
-           ((and is-st (not (or (equal nm "init") (equal nm "param_set") (equal nm "process"))))
-            (cat nm ": param_meta dst store disallowed in this entry"))
+           (is-at "atomic access must use static base 0")
+           ((not (fx= off 0)) "param_meta dst access must use offset 0")
+           ((and is-st (not (or (fx= role (R-INIT)) (fx= role (R-PARAM)) (fx= role (R-PROCESS)))))
+            "param_meta dst store disallowed in this entry")
            (t "")))
         ((ABound hi)
          (let* ((eff-end (fx+ off (fx+ hi w)))
                 (reg-iv (if (and (fx>= off sbase) (fx< off send))
-                          (find-region-iv p wml (ir/kernel-regions (sc/program-kernel p)) off nil)
+                          (find-region-iv (flowctx-regions c) off nil)
                           nil)))
            (cond
-             (is-at (cat nm ": atomic access must use static base 0"))
+             (is-at "atomic access must use static base 0")
              ((or (fx< off 0) (fx< hi 0) (fx> eff-end mem-end))
-              (cat nm ": bounded dynamic access [" (str off) "," (str eff-end) ") out of memory bounds"))
+              (cat "bounded dynamic access [" (str off) "," (str eff-end) ") out of memory bounds"))
              ((and (fx>= off sbase) (not (fx= (fxmod off ab) 0)))
-              (cat nm ": bounded dynamic access base " (str off) " is not aligned to " (str ab)))
+              (cat "bounded dynamic access base " (str off) " is not aligned to " (str ab)))
              ((and (not is-at) shared (overlaps-hdr-atomics off eff-end sbase))
-              (cat nm ": plain bounded access overlaps header atomic word in shared module"))
+              "plain bounded access overlaps header atomic word in shared module")
              ((and is-st (fx< off sbase))
-              (cat nm ": bounded store targets read-only area [0, slab_base)"))
+              "bounded store targets read-only area [0, slab_base)")
              ((and is-st (not (iv-in-any off eff-end wivs)))
-              (cat nm ": bounded store [" (str off) "," (str eff-end) ") outside permitted entry write regions"))
-             ((and (not (equal nm "init")) (not (null reg-iv)) (fx> eff-end (cdr reg-iv)))
-              (cat nm ": bounded dynamic access [" (str off) "," (str eff-end) ") exceeds target region bounds"))
-             ((and (not is-st) (equal nm "process") (fx> eff-end send))
-              (cat nm ": process bounded load reads host staging"))
+              (cat "bounded store [" (str off) "," (str eff-end) ") outside permitted entry write regions"))
+             ((and (not (fx= role (R-INIT))) (not (null reg-iv)) (fx> eff-end (cdr reg-iv)))
+              (cat "bounded dynamic access [" (str off) "," (str eff-end) ") exceeds target region bounds"))
+             ((and (not is-st) (fx= role (R-PROCESS)) (fx> eff-end send))
+              "process bounded load reads host staging")
              (t ""))))
         ((AOth)
          (cond
-           (is-at (cat nm ": atomic access must use static base 0"))
+           (is-at "atomic access must use static base 0")
            ((or (fx< off 0) (fx> (fx+ off w) mem-end))
-            (cat nm ": dynamic memory base offset " (str off) " out of memory bounds"))
+            (cat "dynamic memory base offset " (str off) " out of memory bounds"))
            ((and (fx>= off sbase) (not (fx= (fxmod off ab) 0)))
-            (cat nm ": dynamic region base offset " (str off) " is not aligned to " (str ab)))
+            (cat "dynamic region base offset " (str off) " is not aligned to " (str ab)))
            ((and (not is-at) shared (overlaps-hdr-atomics off (fx+ off w) sbase))
-            (cat nm ": plain dynamic access base overlaps header atomic word in shared module (offset=" (str off) ")"))
-           ((and (equal nm "process") (in-xf-hist-p p wml (sc/program-banks p) off))
-            (cat nm ": unproven dynamic offset into crossfade history region (missing mask/bound)"))
+            (cat "plain dynamic access base overlaps header atomic word in shared module (offset=" (str off) ")"))
+           ((and (fx= role (R-PROCESS)) (not (null (find-region-iv (flowctx-hists c) off nil))))
+            "unproven dynamic offset into crossfade history region (missing mask/bound)")
            ((and is-st (fx< off sbase))
-            (cat nm ": unproven dynamic store with base offset " (str off) " < slab_base"))
+            (cat "unproven dynamic store with base offset " (str off) " < slab_base"))
            ((and is-st (not (iv-in-any off (fx+ off w) wivs)))
-            (cat nm ": dynamic store base " (str off) " outside permitted entry write regions"))
-           ((and (not is-st) (equal nm "process") (fx>= off send))
-            (cat nm ": process dynamic load reads host staging"))
+            (cat "dynamic store base " (str off) " outside permitted entry write regions"))
+           ((and (not is-st) (fx= role (R-PROCESS)) (fx>= off send))
+            "process dynamic load reads host staging")
            (t ""))))))
 
-  ;; Record top-level unconditional release publication (`init` flag, `prod`, or `pos`) on `st1`.
-  (def- record-pub ((nm str) (is-st bool) (eff-opt i64) (init-o i64) (prod-o i64) (pos-o i64)
-                    (uncond bool) (st1 FSt)) -> FSt
-    (cond
-      ((not is-st) st1)
-      ((and (equal nm "init") (fx= eff-opt init-o))
-       (add-err (fst-with st1 (saw-pub-init t)) (cond ((fst-saw-pub-init st1) "init: duplicate HDR-INIT-OFF store")
-                      ((not uncond) "init: HDR-INIT-OFF store must be unconditional at top level") (t ""))))
-      ((and (equal nm "ring_push_n") (fx= eff-opt prod-o))
-       (add-err (fst-with st1 (saw-pub-prod t) (seen (fxor (fst-seen st1) 2))) (cond ((fst-saw-pub-prod st1) "ring_push_n: duplicate prod publish store")
-                      ((not uncond) "ring_push_n: prod publish store must be unconditional at top level") (t ""))))
-      ((and (equal nm "process") (fx= eff-opt pos-o))
-       (add-err (fst-with st1 (saw-pub-pos t) (seen (fxor (fst-seen st1) 32))) (cond ((fst-saw-pub-pos st1) "process: duplicate pos publish store")
-                      ((not uncond) "process: pos publish store must be unconditional at top level") (t ""))))
-      (t st1)))
+  ;; Record the release publication (`init` flag, `prod`, or `pos`) of the entry's role by a store to slab offset `o`.
+  (def- record-pub ((c FlowCtx) (o i64) (st FSt)) -> FSt
+    (let ((role (flowctx-role c)))
+      (cond
+        ((and (fx= role (R-INIT)) (fx= o (lay/HDR-INIT-OFF))) (publish c st 0 "HDR-INIT-OFF"))
+        ((and (fx= role (R-RING)) (fx= o (lay/HDR-PROD-OFF))) (publish c st 2 "prod publish"))
+        ((and (fx= role (R-PROCESS)) (fx= o (lay/HDR-POS-OFF))) (publish c st 32 "pos publish"))
+        (t st))))
+
+  ;; Mark the release store, which must be unique, reachable and outside every block, loop and `if`.
+  (def- publish ((c FlowCtx) (st FSt) (mask i64) (what str)) -> FSt
+    (add-err c (fst-with-seen (fst-with-published st t) (fxor (fst-seen st) mask))
+      (cond ((fst-published st) (cat "duplicate " what " store"))
+            ((or (fst-dead st) (fx> (cstk-depth (fst-cstk st)) 1))
+             (cat what " store must be unconditional at top level"))
+            (t ""))))
 
   ;; True when a provenance value is exactly the registered parameter-table base and ceiling.
-  (def- param-meta-p ((av AVal) (p sc/Program) (wml wl/WasmMemLayout)) -> bool
+  (def- param-meta-p ((av AVal) (c FlowCtx)) -> bool
     (match av
       ((APtr lo hi dyn-hi)
-       (let ((pm (wl/wasmmemlayout-param-meta-off wml)))
-         (and (fx>= pm 0) (fx= lo pm) (fx= dyn-hi 0) (fx= hi (fx+ pm (fx* (len (sc/program-params p)) 32))))))
+       (let ((pm (wl/wasmmemlayout-param-meta-off (flowctx-wml c))))
+         (and (fx>= pm 0) (fx= lo pm) (fx= dyn-hi 0) (fx= hi (flowctx-pm-end c)))))
       (_ nil)))
 
   ;; Named masks are ordered like the corresponding FlowRes fields (init has its own flag).
   ;; Loads/stores of prod, cons, pos occupy paired bits; remaining bits mark magic and metadata.
-  (def- mem-observations ((is-st bool) (eff i64) (prod i64) (cons-o i64) (pos i64) (magic i64)
-                          (off i64) (av AVal) (p sc/Program) (wml wl/WasmMemLayout) (seen i64)) -> i64
-    (let ((header (cond ((fx= eff prod) (if is-st 2 1))
-                        ((fx= eff cons-o) (if is-st 8 4))
-                        ((fx= eff pos) (if is-st 32 16))
-                        ((fx= eff magic) (if is-st 64 2048)) (t 0)))
-          (pm (if (and (not (seen-p seen 128)) (param-meta-p av p wml)) 128 0)))
+  ;; `o` is the static slab offset of the access, or -1.
+  (def- mem-observations ((c FlowCtx) (is-st bool) (o i64) (off i64) (av AVal) (seen i64)) -> i64
+    (let ((header (cond ((fx= o (lay/HDR-PROD-OFF)) (if is-st 2 1))
+                        ((fx= o (lay/HDR-CONS-OFF)) (if is-st 8 4))
+                        ((fx= o (lay/HDR-POS-OFF)) (if is-st 32 16))
+                        ((fx= o (lay/HDR-MAGIC-OFF)) (if is-st 64 2048)) (t 0)))
+          (pm (if (and (not (seen-p seen 128)) (param-meta-p av c)) 128 0)))
       (if is-st (fxor header pm)
-        (fxor header (fxor pm
-          (fxor (stage-observation seen 256 off (wl/wasmmemlayout-table-stages wml))
-                (fxor (stage-observation seen 512 off (wl/wasmmemlayout-bank-stages wml))
-                      (stage-observation seen 1024 off (wl/wasmmemlayout-bank-l2p wml)))))))))
+        (let ((wml (flowctx-wml c)))
+          (fxor header (fxor pm
+            (fxor (stage-observation seen 256 off (wl/wasmmemlayout-table-stages wml))
+                  (fxor (stage-observation seen 512 off (wl/wasmmemlayout-bank-stages wml))
+                        (stage-observation seen 1024 off (wl/wasmmemlayout-bank-l2p wml))))))))))
 
   ;; Once a stage was observed, do not rescan its offsets.
   (def- stage-observation ((seen i64) (mask i64) (off i64) (ps (list (pair i64 i64)))) -> i64
     (if (and (not (seen-p seen mask)) (in-stage-offs off ps)) mask 0))
 
+  ;; Violation of the store-after-release, alignment, atomicity and read-only-entry rules, which take priority over the
+  ;; address rules.
+  (def- mem-op-error ((c FlowCtx) (is-st bool) (is-at bool) (al i64) (w i64) (st FSt)) -> str
+    (let ((role (flowctx-role c)))
+      (cond
+        ((and is-st (fx= role (R-INIT)) (fst-published st)) "store occurs after HDR-INIT-OFF release write")
+        ((and is-st (fx= role (R-RING)) (fst-published st)) "store occurs after prod release write")
+        ((and is-st (fx= role (R-PROCESS)) (fst-published st)) "store occurs after pos release write")
+        ((or (fx< al 0) (fx> al (width-log2 w)))
+         (cat "memory access alignment 2^" (str al) " exceeds natural width " (str w)))
+        ((and is-at (not (flowctx-shared c))) (cat "atomic " (if is-st "store" "load") " present in unshared wasm32 module"))
+        ((and is-at (not (fx= al 2))) "atomic alignment must be 2 (4 bytes)")
+        ((and is-st (fx= role (R-POSITION))) "position must not perform memory stores")
+        (t ""))))
+
   ;; Check one memory load/store against abstract address `addr-v`, alignment, bounds, atomicity, and entry permissions.
-  (def- check-mem-op ((nm str) (is-st bool) (is-at bool) (al i64) (off i64) (w i64) (addr-v AVal)
-                      (p sc/Program) (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64)))
-                      (st FSt) (out-stack (list AVal))) -> FSt
-    (let* ((sbase (wl/wasmmemlayout-slab-base wml))
-           (prod-o (fx+ sbase (lay/HDR-PROD-OFF)))
-           (cons-o (fx+ sbase (lay/HDR-CONS-OFF)))
-           (pos-o (fx+ sbase (lay/HDR-POS-OFF)))
-           (init-o (fx+ sbase (lay/HDR-INIT-OFF)))
-           (magic-o (fx+ sbase (lay/HDR-MAGIC-OFF)))
-           (base-err
-             (cond
-               ((and is-st (equal nm "init") (fst-saw-pub-init st)) (cat nm ": store occurs after HDR-INIT-OFF release write"))
-               ((and is-st (equal nm "ring_push_n") (fst-saw-pub-prod st)) (cat nm ": store occurs after prod release write"))
-               ((and is-st (equal nm "process") (fst-saw-pub-pos st)) (cat nm ": store occurs after pos release write"))
-               ((or (fx< al 0) (fx> al (width-log2 w)))
-                (cat nm ": memory access alignment 2^" (str al) " exceeds natural width " (str w)))
-               ((and is-at (not shared)) (cat nm ": atomic " (if is-st "store" "load") " present in unshared wasm32 module"))
-               ((and is-at (not (fx= al 2))) (cat nm ": atomic alignment must be 2 (4 bytes)"))
-               ((and is-st (equal nm "position")) (cat nm ": position must not perform memory stores"))
-               (t "")))
-           (addr-err (if (not (equal base-err "")) base-err
-                       (check-mem-addr nm is-st is-at al off w addr-v p wml shared wivs)))
-           (st1 (add-err st addr-err))
-           (eff-opt (match addr-v ((AConst u) (fx+ u off)) (_ -1)))
-           (uncond (and (fx= (fst-loop-d st1) 0) (fx= (fst-if-d st1) 0) (fx= (fst-blk-d st1) 0) (not (fst-dead st1))))
-           (st2 (record-pub nm is-st eff-opt init-o prod-o pos-o uncond st1))
+  ;; A valid access that shows nothing new returns `st` itself.
+  (def- check-mem-op ((c FlowCtx) (is-st bool) (is-at bool) (al i64) (off i64) (w i64) (addr-v AVal) (st FSt)) -> FSt
+    (let* ((base-err (mem-op-error c is-st is-at al w st))
+           (st1 (add-err c st (if (equal base-err "") (check-mem-addr c is-st is-at al off w addr-v) base-err)))
+           (o (match addr-v ((AConst u) (fx- (fx+ u off) (wl/wasmmemlayout-slab-base (flowctx-wml c)))) (_ -1)))
+           (st2 (if is-st (record-pub c o st1) st1))
            (seen (fst-seen st2))
-           (new (if (fst-dead st2) 0 (mem-observations is-st eff-opt prod-o cons-o pos-o magic-o off addr-v p wml seen))))
-      (fst-with st2 (astk out-stack) (seen (fxor seen new)))))
+           (now (if (fst-dead st2) seen (fxor seen (mem-observations c is-st o off addr-v seen)))))
+      (if (fx= now seen) st2 (fst-with-seen st2 now))))
 
   ;; True when `off` equals any staging/l2p base offset in `ps` (or base+24/+32 for biquad stage checks).
   (def- in-stage-offs ((off i64) (ps (list (pair i64 i64)))) -> bool
@@ -636,14 +670,10 @@
       (let ((o (cdr (car ps))))
         (or (fx= off o) (fx= off (fx+ o 24)) (fx= off (fx+ o 32)) (in-stage-offs off (cdr ps))))))
 
-  ;; Update abstract stack `astk` inside `st`.
-  (def- with-astk ((st FSt) (a (list AVal))) -> FSt
-    (fst-with st (astk a)))
-
   ;; Merge abstract provenance across `select(v1, v2, cond)` without widening across distinct regions.
-  (def- merge-select-val ((v1 AVal) (v2 AVal) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
-    (let ((p1 (match v1 ((AConst a) (ptr-from-base a p wml)) (_ v1)))
-          (p2 (match v2 ((AConst b) (ptr-from-base b p wml)) (_ v2))))
+  (def- merge-select-val ((v1 AVal) (v2 AVal) (bases (list AVal))) -> AVal
+    (let ((p1 (match v1 ((AConst a) (ptr-from-base a bases)) (_ v1)))
+          (p2 (match v2 ((AConst b) (ptr-from-base b bases)) (_ v2))))
       (match p1
         ((APtr l1 h1 d1)
          (match p2
@@ -655,63 +685,62 @@
         (_ (AOth)))))
 
   ;; Narrow local provenance on br_if fall-through only for an unsigned comparison with a positive literal.
-  (def- narrow-brif-lp ((v (vec wd/WInsn)) (idx i64) (n i64) (tot-locs i64) (ft FlowTables)
-                        (lp LPState) (dead bool)) -> LPState
+  (def- narrow-brif-lp ((c FlowCtx) (v (vec wd/WInsn)) (idx i64) (n i64) (lp LPState) (dead bool)) -> LPState
     (if dead lp
       (let ((k (brif-narrow-local v idx)))
-        (if (or (fx< k 0) (fx>= k tot-locs)) lp
+        (if (or (fx< k 0) (fx>= k (flowctx-tot-locs c))) lp
           (match (at v (fx- idx 2))
-            ((wd/WiI32Const _ c)
-             (if (fx<= c 0) lp
+            ((wd/WiI32Const _ u)
+             (if (fx<= u 0) lp
                (match (at v (fx- idx 1))
                  ((wd/WiOp op)
-                  (let ((nw (i32-vec-ref (flowtables-next-write ft) idx)))
-                    (cond ((fx= op (we/OP-I32-GE-U)) (lp-set lp k (ABound (fx- c 1)) nw n))
-                          ((fx= op (we/OP-I32-GT-U)) (lp-set lp k (ABound c) nw n))
-                          (t lp))))
+                  (cond ((fx= op (we/OP-I32-GE-U)) (lp-set lp k (ABound (fx- u 1)) idx (flowctx-tabs c) n))
+                        ((fx= op (we/OP-I32-GT-U)) (lp-set lp k (ABound u) idx (flowctx-tabs c) n))
+                        (t lp)))
                  (_ lp))))
             (_ lp))))))
 
+  ;; Enter a block, loop or `if` (frame `kind` 1, 2 or 3) with stack `astk` and provenance `lps`.
+  (def- enter-frame ((st FSt) (kind i64) (astk (list AVal)) (bt i64) (lps LPState)) -> FSt
+    (make-fst astk lps (cstk-push (fst-cstk st) (make-cfrm kind 0 nil astk bt lps nil (fst-dead st)) (fx= kind 2))
+              (fst-dead st) (fst-drain-2back-used st) (fst-published st) (fst-seen st) (fst-errs st)))
+
   ;; Handle structured control-flow instructions with sound local-provenance save/merge/havoc and unreachable tracking.
-  (def- step-ctrl ((nm str) (v (vec wd/WInsn)) (idx i64) (n i64) (tot-locs i64) (ft FlowTables)
-                   (ins wd/WInsn) (st FSt)) -> FSt
-    (let ((astk (fst-astk st)) (lprov (fst-lprov st)) (cstk (fst-cstk st)) (dead (fst-dead st)))
+  ;; The live stack `astk` and provenance `lprov` come from the caller; the result carries their next values.
+  (def- step-ctrl ((c FlowCtx) (v (vec wd/WInsn)) (idx i64) (n i64) (ins wd/WInsn)
+                   (astk (list AVal)) (lprov LPState) (st FSt)) -> FSt
+    (let ((cstk (fst-cstk st)) (dead (fst-dead st)) (used2 (fst-drain-2back-used st))
+          (pub (fst-published st)) (seen (fst-seen st)) (errs (fst-errs st)))
       (match ins
         ((wd/WiBlock bt)
-         (fst-with st (cstk (cstk-push cstk (make-cfrm 1 0 nil astk bt lprov nil dead) nil))
-                              (blk-d (fx+ (fst-blk-d st) 1))))
+         (enter-frame st 1 astk bt lprov))
         ((wd/WiLoop bt)
-         (let* ((no-loop-err (if (or (equal nm "position") (equal nm "param_set"))
-                               (cat nm ": loop disallowed in loop-free entry") ""))
-                (end-idx (i32-vec-ref (flowtables-match-end ft) idx))
-                (lp-hav (havoc-loop-lp (lpstate-lp lprov) (lpstate-wh lprov) idx end-idx n (flowtables-wmap ft))))
-           (add-err
-             (fst-with st (lprov lp-hav)
-                              (cstk (cstk-push cstk (make-cfrm 2 0 nil astk bt lp-hav nil dead) t))
-                              (loop-d (fx+ (fst-loop-d st) 1)))
-             no-loop-err)))
+         (let ((lp-hav (if-some (ft (flowctx-tabs c))
+                         (havoc-loop-lp (lpstate-lp lprov) (lpstate-wh lprov) idx (i32-vec-ref (flowtables-next ft) idx) n ft)
+                         (make-lpstate (map) (WHEmpty)))))
+           (add-err c
+             (enter-frame st 2 astk bt lp-hav)
+             (if (or (fx= (flowctx-role c) (R-POSITION)) (fx= (flowctx-role c) (R-PARAM)))
+               "loop disallowed in loop-free entry" ""))))
         ((wd/WiIf bt)
-         (let ((s1 (cdr astk)))
-           (fst-with st (astk s1)
-                              (cstk (cstk-push cstk (make-cfrm 3 0 nil s1 bt lprov nil dead) nil))
-                              (if-d (fx+ (fst-if-d st) 1)))))
+         (enter-frame st 3 (cdr astk) bt lprov))
         ((wd/WiElse)
          (let ((top (cstk-top cstk)))
            (if (not (fx= (cfrm-kind top) 3))
-             (add-err st (cat nm ": misplaced 'else'"))
+             (add-err c (make-fst astk lprov cstk dead used2 pub seen errs) "misplaced 'else'")
              (let* ((ml (opt-join-lp (cfrm-merge-lp top) lprov dead))
                     (stack (cfrm-astk top)) (saved (cfrm-saved-lp top)) (was-dead (cfrm-saved-dead top))
                     (next (make-cfrm 4 (cfrm-backs top) (cfrm-has-exit top) stack (cfrm-bt top) saved ml was-dead)))
-               (fst-with st (astk stack) (lprov saved) (cstk (cstk-set-top cstk next)) (dead was-dead))))))
+               (make-fst stack saved (cstk-set-top cstk next) was-dead used2 pub seen errs)))))
         ((wd/WiEnd)
          (let* ((top (cstk-top cstk)) (kd (cfrm-kind top)) (bks (cfrm-backs top))
-                (used2 (fst-drain-2back-used st)) (allow2 (and (equal nm "process") (not used2)))
+                (allow2 (and (fx= (flowctx-role c) (R-PROCESS)) (not used2)))
                 (l-err
                   (cond
                     ((and (fx= kd 2) (fx> bks 0) (not (cfrm-has-exit top)))
-                     (cat nm ": loop has backward branch without any exit branch (unbounded)"))
+                     "loop has backward branch without any exit branch (unbounded)")
                     ((and (fx= kd 2) (fx> bks (if allow2 2 1)))
-                     (cat nm ": loop has " (str bks) " backward branches"))
+                     (cat "loop has " (str bks) " backward branches"))
                     (t "")))
                 (used2-next (or used2 (and (fx= kd 2) (fx= bks 2) allow2)))
                 (out-astk (if (fx= (cfrm-bt top) (we/WT-VOID)) (cfrm-astk top) (cons (AOth) (cfrm-astk top))))
@@ -719,24 +748,17 @@
                 (m1 (opt-join-lp (cfrm-merge-lp top) lprov dead))
                 (m2 (if (fx= kd 3) (opt-join-lp m1 (cfrm-saved-lp top) (cfrm-saved-dead top)) m1))
                 (out-lp (if (null m2) (cfrm-saved-lp top) m2))
-                (out-dead (if (fx= kd 0) t (null m2)))
-                (ld2 (if (fx= kd 2) (fx- (fst-loop-d st) 1) (fst-loop-d st)))
-                (id2 (if (or (fx= kd 3) (fx= kd 4)) (fx- (fst-if-d st) 1) (fst-if-d st)))
-                (bd2 (if (fx= kd 1) (fx- (fst-blk-d st) 1) (fst-blk-d st))))
-           (add-err
-             (fst-with st (astk out-astk) (lprov out-lp) (cstk (cstk-pop cstk))
-                              (loop-d ld2) (if-d id2) (blk-d bd2) (dead out-dead) (drain-2back-used used2-next))
-             l-err)))
+                (out-dead (if (fx= kd 0) t (null m2))))
+           (add-err c (make-fst out-astk out-lp (cstk-pop cstk) out-dead used2-next pub seen errs) l-err)))
         ((or (wd/WiBr d) (wd/WiBrIf d))
          (let* ((cond-p (match ins ((wd/WiBrIf _) t) (_ nil)))
                 (pr (mark-branch cstk d cond-p lprov dead))
                 (st1 (if cond-p
-                       (fst-with st (astk (cdr astk)) (lprov (narrow-brif-lp v idx n tot-locs ft lprov dead)) (cstk (car pr)))
-                       (fst-with st (cstk (car pr)) (dead t)))))
-           (add-err st1 (if (equal (cdr pr) "") "" (cat nm ": " (cdr pr))))))
-        ((wd/WiReturn)
-         (fst-with st (astk (cdr astk)) (cstk (mark-all-loop-exits cstk)) (dead t)))
-        (_ st))))
+                       (make-fst (cdr astk) (narrow-brif-lp c v idx n lprov dead) (car pr) dead used2 pub seen errs)
+                       (make-fst astk lprov (car pr) t used2 pub seen errs))))
+           (add-err c st1 (cdr pr))))
+        ;; The caller passes only control instructions, so `return` is left.
+        (_ (make-fst (cdr astk) lprov (mark-all-loop-exits cstk) t used2 pub seen errs)))))
 
   ;; Multiply a proven bounded offset by a small nonnegative constant without overflow.
   (def- bounded-mul ((hi i64) (c i64)) -> AVal
@@ -751,16 +773,16 @@
       (_ (AOth))))
 
   ;; Abstract evaluation of `i32.add`: only promotes general slab regions when paired with a proven `ABound`.
-  (def- eval-i32-add ((a AVal) (b AVal) (p sc/Program) (wml wl/WasmMemLayout)) -> AVal
+  (def- eval-i32-add ((a AVal) (b AVal) (c FlowCtx)) -> AVal
     (match a
       ((AConst u)
        (match b
          ((AConst k) (AConst (fxand (fx+ u k) 4294967295)))
-         ((ABound hi) (ptr-from-base-bounded u hi p wml))
-         (_ (ptr-from-base u p wml))))
+         ((ABound hi) (ptr-from-base-bounded u hi c))
+         (_ (ptr-from-base u (flowctx-bases c)))))
       ((ABound hi)
-       (match b ((AConst u) (ptr-from-base-bounded u hi p wml)) (_ (AOth))))
-      (_ (match b ((AConst u) (ptr-from-base u p wml)) (_ (AOth))))))
+       (match b ((AConst u) (ptr-from-base-bounded u hi c)) (_ (AOth))))
+      (_ (match b ((AConst u) (ptr-from-base u (flowctx-bases c))) (_ (AOth))))))
 
   ;; Abstract `i32.and`: a constant operand can establish a nonnegative mask bound.
   (def- eval-i32-and ((a AVal) (b AVal)) -> AVal
@@ -781,102 +803,111 @@
          (_ (AOth))))
       (_ (AOth))))
 
-  ;; Audit the scalar opcode and apply its stack effect; only these four ops have address transfer rules.
-  (def- step-core ((nm str) (op i64) (astk (list AVal)) (p sc/Program) (wml wl/WasmMemLayout) (st FSt)) -> FSt
-    (let ((np (core-op-pops op)))
-      (cond
-        ((fx= np 0) (add-err st (cat nm ": forbidden core opcode " (str op))))
-        ((or (fx= op (we/OP-I32-AND)) (fx= op (we/OP-I32-SHL)) (fx= op (we/OP-I32-MUL)) (fx= op (we/OP-I32-ADD)))
-         (let* ((pa (cdr astk)) (a (peek-val pa)) (b (peek-val astk))
-                (rv (cond ((fx= op (we/OP-I32-AND)) (eval-i32-and a b))
-                          ((fx= op (we/OP-I32-SHL)) (eval-i32-shl a b))
-                          ((fx= op (we/OP-I32-MUL)) (eval-i32-mul a b))
-                          ((fx= op (we/OP-I32-ADD)) (eval-i32-add a b p wml))
-                          (t (AOth)))))
-           (with-astk st (cons rv (cdr pa)))))
-        (t (with-astk st (cons (AOth) (popk astk np)))))))
+  ;; Provenance of a binary scalar result: only these four ops have address transfer rules.
+  (def- eval-core ((c FlowCtx) (op i64) (a AVal) (b AVal)) -> AVal
+    (cond ((fx= op (we/OP-I32-ADD)) (eval-i32-add a b c))
+          ((fx= op (we/OP-I32-SHL)) (eval-i32-shl a b))
+          ((fx= op (we/OP-I32-MUL)) (eval-i32-mul a b))
+          ((fx= op (we/OP-I32-AND)) (eval-i32-and a b))
+          (t (AOth))))
 
-  ;; Local writes advance provenance unless unreachable; tee keeps the operand on the stack.
-  (def- step-local-write ((nm str) (st FSt) (astk (list AVal)) (lp LPState) (dead bool) (k i64) (tot-locs i64)
-                           (ft FlowTables) (idx i64) (n i64) (tee bool)) -> FSt
-    (if (or (fx< k 0) (fx>= k tot-locs))
-      (add-err st (cat nm (if tee ": local.tee index out of range" ": local.set index out of range")))
-      (fst-with st (astk (if tee astk (cdr astk)))
-                   (lprov (if dead lp (lp-set lp k (peek-val astk) (i32-vec-ref (flowtables-next-write ft) idx) n))))))
+  ;; Diagnostic for a forbidden instruction, or for an operator or local index the caller rejected.
+  (def- insn-error ((ins wd/WInsn)) -> str
+    (match ins
+      ((wd/WiOp op) (cat "forbidden core opcode " (str op)))
+      ((wd/WiTruncSat sub) (cat "disallowed 0xFC sub-opcode " (str sub)))
+      ((wd/WiSimdOp sub) (cat "disallowed SIMD128 sub-opcode " (str sub)))
+      ((wd/WiSimdLane sub lane) (cat "disallowed SIMD128 lane op/index " (str sub) "/" (str lane)))
+      ((wd/WiLocalGet _) "local.get index out of range")
+      ((wd/WiLocalSet _) "local.set index out of range")
+      ((wd/WiLocalTee _) "local.tee index out of range")
+      ((wd/WiUnreachable) "forbidden 'unreachable' instruction")
+      ((wd/WiCall _) "forbidden 'call' instruction (entries must be leaf)")
+      ((wd/WiCallIndirect) "forbidden 'call_indirect' instruction")
+      ((wd/WiBrTable) "forbidden 'br_table' indirect branch")
+      ((wd/WiGlobalOp _) "forbidden global access")
+      ((wd/WiMemSize) "forbidden 'memory.size' instruction")
+      ((wd/WiMemGrow) "forbidden 'memory.grow' instruction")
+      ((wd/WiAtomicOther sub) (cat "forbidden atomic sub-opcode " (str sub)))
+      ((wd/WiUnknown b) (cat "unknown or disallowed opcode byte " (str b)))
+      (_ "unsupported instruction")))
 
-  ;; All stores consume value and address, independent of their width and atomicity.
-  (def- step-store ((nm str) (atom bool) (al i64) (off i64) (w i64) (astk (list AVal))
-                    (p sc/Program) (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64))) (st FSt)) -> FSt
-    (let ((addr (cdr astk)))
-      (check-mem-op nm t atom al off w (peek-val addr) p wml shared wivs st (cdr addr))))
+  ;; Check the load at `i` and continue. Only an exact scalar read of `param_meta[id].dst` has a known result.
+  (def- run-load ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)
+                  (is-at bool) (al i64) (off i64) (w i64)) -> FSt
+    (let ((av (peek-val astk)))
+      (run-flow c v (fx+ i 1) n
+        (cons (if (and (fx= off 0) (fx= w 4) (not is-at) (param-meta-p av c)) (AParamDst) (AOth)) (cdr astk))
+        lps (check-mem-op c nil is-at al off w av st))))
 
-  ;; SIMD and atomic loads return unknown provenance even from a known address.
-  (def- step-wide-load ((nm str) (atom bool) (al i64) (off i64) (w i64) (astk (list AVal))
-                        (p sc/Program) (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64))) (st FSt)) -> FSt
-    (check-mem-op nm nil atom al off w (peek-val astk) p wml shared wivs st (cons (AOth) (cdr astk))))
+  ;; Check the store at `i`, whose address lies below the value, and continue.
+  (def- run-store ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)
+                   (is-at bool) (al i64) (off i64) (w i64)) -> FSt
+    (let ((below (cdr astk)))
+      (run-flow c v (fx+ i 1) n (cdr below) lps (check-mem-op c t is-at al off w (peek-val below) st))))
 
-  ;; Step one decoded instruction `ins` updating abstract stack, local provenance, CFG stack, and access checks.
-  (def- step-insn ((nm str) (v (vec wd/WInsn)) (idx i64) (n i64) (tot-locs i64) (ft FlowTables) (p sc/Program)
-                   (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64))) (st FSt)) -> FSt
-    (if (cstk-empty-p (fst-cstk st))
-      (add-err st (cat nm ": trailing instruction after function closing end"))
-      (let* ((ins (at v idx))
-             (astk (fst-astk st)) (lprov (fst-lprov st)) (cstk (fst-cstk st)) (dead (fst-dead st)))
-        (match ins
-          ((wd/WiNop) st)
-          ((wd/WiUnreachable) (add-err st (cat nm ": forbidden 'unreachable' instruction")))
-          ((wd/WiCall _) (add-err st (cat nm ": forbidden 'call' instruction (entries must be leaf)")))
-          ((wd/WiCallIndirect) (add-err st (cat nm ": forbidden 'call_indirect' instruction")))
-          ((wd/WiBrTable) (add-err st (cat nm ": forbidden 'br_table' indirect branch")))
-          ((wd/WiGlobalOp _) (add-err st (cat nm ": forbidden global access")))
-          ((wd/WiMemSize) (add-err st (cat nm ": forbidden 'memory.size' instruction")))
-          ((wd/WiMemGrow) (add-err st (cat nm ": forbidden 'memory.grow' instruction")))
-          ((wd/WiAtomicOther sub) (add-err st (cat nm ": forbidden atomic sub-opcode " (str sub))))
-          ((wd/WiUnknown b) (add-err st (cat nm ": unknown or disallowed opcode byte " (str b))))
-          ((wd/WiI32Const _ u) (with-astk st (cons (AConst u) astk)))
-          ((or (wd/WiI64Const _) (wd/WiF32Const _) (wd/WiF64Const _) (wd/WiSimdConst))
-           (with-astk st (cons (AOth) astk)))
-          ((wd/WiDrop) (with-astk st (cdr astk)))
-          ((wd/WiSelect)
-           (let* ((p1 (cdr astk)) (p2 (cdr p1)))
-             (with-astk st (cons (merge-select-val (peek-val p2) (peek-val p1) p wml) (cdr p2)))))
-          ((wd/WiLocalGet k)
-           (if (or (fx< k 0) (fx>= k tot-locs))
-             (add-err st (cat nm ": local.get index out of range"))
-             (with-astk st (cons (lp-get lprov k) astk))))
-          ((wd/WiLocalSet k) (step-local-write nm st astk lprov dead k tot-locs ft idx n nil))
-          ((wd/WiLocalTee k) (step-local-write nm st astk lprov dead k tot-locs ft idx n t))
-          ((wd/WiMemLoad _ al off w)
-           (let* ((av (peek-val astk))
-                  (rv (if (and (fx= off 0) (fx= w 4) (param-meta-p av p wml)) (AParamDst) (AOth))))
-             (check-mem-op nm nil nil al off w av p wml shared wivs st (cons rv (cdr astk)))))
-          ((wd/WiMemStore _ al off w) (step-store nm nil al off w astk p wml shared wivs st))
-          ((wd/WiSimdStore al off) (step-store nm nil al off 16 astk p wml shared wivs st))
-          ((wd/WiAtomicStore al off) (step-store nm t al off 4 astk p wml shared wivs st))
-          ((wd/WiSimdLoad al off) (step-wide-load nm nil al off 16 astk p wml shared wivs st))
-          ((wd/WiAtomicLoad al off) (step-wide-load nm t al off 4 astk p wml shared wivs st))
-          ((wd/WiOp op) (step-core nm op astk p wml st))
-          ((wd/WiTruncSat sub)
-           (if (or (fx= sub 0) (fx= sub 2))
-             (with-astk st (cons (AOth) (popk astk 1)))
-             (add-err st (cat nm ": disallowed 0xFC sub-opcode " (str sub)))))
-          ((wd/WiSimdOp sub)
-           (let ((np (simd-op-pops sub)))
-             (if (fx= np 0) (add-err st (cat nm ": disallowed SIMD128 sub-opcode " (str sub)))
-               (with-astk st (cons (AOth) (popk astk np))))))
-          ((wd/WiSimdLane sub lane)
-           (let ((np (lane-op-pops sub lane)))
-             (if (fx= np 0) (add-err st (cat nm ": disallowed SIMD128 lane op/index " (str sub) "/" (str lane)))
-               (with-astk st (cons (AOth) (popk astk np))))))
-          (_ (step-ctrl nm v idx n tot-locs ft ins st))))))
+  ;; Replace the `np` operands of the instruction at `i` by one unknown value and continue; zero operands reject it.
+  (def- run-pure ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt) (np i64)) -> FSt
+    (if (fx= np 0) (skip-bad c v i n astk lps st)
+      (run-flow c v (fx+ i 1) n (cons (AOth) (popk astk np)) lps st)))
 
-  ;; Walk all instructions `v[i..n)` threading `FSt`.
-  (def- run-flow ((nm str) (v (vec wd/WInsn)) (i i64) (n i64) (tot-locs i64) (ft FlowTables) (p sc/Program)
-                  (wml wl/WasmMemLayout) (shared bool) (wivs (list (pair i64 i64))) (st FSt)) -> FSt
-    (if (fx>= i n)
-      (if (cstk-empty-p (fst-cstk st)) st (add-err st (cat nm ": unclosed control frame at end of function")))
-      (run-flow nm v (fx+ i 1) n tot-locs ft p wml shared wivs
-                (step-insn nm v i n tot-locs ft p wml shared wivs st))))
+  ;; Write the top value to local `k` and continue with the stack `rest`.
+  (def- run-set ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)
+                 (k i64) (rest (list AVal))) -> FSt
+    (if (or (fx< k 0) (fx>= k (flowctx-tot-locs c))) (skip-bad c v i n astk lps st)
+      (run-flow c v (fx+ i 1) n rest
+                (if (fst-dead st) lps (lp-set lps k (peek-val astk) i (flowctx-tabs c) n)) st)))
+
+  ;; Apply the control instruction at `i` and continue with the stack and provenance it returns.
+  (def- run-ctrl ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)) -> FSt
+    (let ((s (step-ctrl c v i n (at v i) astk lps st))) (run-flow c v (fx+ i 1) n (fst-astk s) (fst-lprov s) s)))
+
+  ;; Report a rejected instruction and continue after it with the state unchanged.
+  (def- skip-bad ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)) -> FSt
+    (run-flow c v (fx+ i 1) n astk lps (add-err c st (insn-error (at v i)))))
+
+  ;; Walk `v[i..n)`, threading the abstract stack, local provenance and the rarely changing audit state `st`.
+  ;; Instructions that only move values never rebuild `st`; control steps return the new stack and provenance in it.
+  (def- run-flow ((c FlowCtx) (v (vec wd/WInsn)) (i i64) (n i64) (astk (list AVal)) (lps LPState) (st FSt)) -> FSt
+    (cond
+      ((fx>= i n)
+       (if (cstk-empty-p (fst-cstk st)) st
+         (add-err c st "unclosed control frame at end of function")))
+      ((cstk-empty-p (fst-cstk st))
+       (run-flow c v (fx+ i 1) n astk lps
+                 (add-err c st "trailing instruction after function closing end")))
+      (t
+       (let ((ins (at v i)) (i1 (fx+ i 1)))
+         (match ins
+           ((wd/WiLocalGet k)
+            (if (or (fx< k 0) (fx>= k (flowctx-tot-locs c))) (skip-bad c v i n astk lps st)
+              (run-flow c v i1 n (cons (lp-get lps k) astk) lps st)))
+           ((wd/WiI32Const _ u) (run-flow c v i1 n (cons (AConst u) astk) lps st))
+           ((wd/WiOp op)
+            (let ((np (core-op-pops op)) (pa (cdr astk)))
+              (if (fx= np 2) (run-flow c v i1 n (cons (eval-core c op (peek-val pa) (peek-val astk)) (cdr pa)) lps st)
+                (run-pure c v i n astk lps st np))))
+           ((wd/WiLocalSet k) (run-set c v i n astk lps st k (cdr astk)))
+           ((wd/WiLocalTee k) (run-set c v i n astk lps st k astk))
+           ((wd/WiSimdOp sub) (run-pure c v i n astk lps st (simd-op-pops sub)))
+           ((wd/WiSimdLane sub lane) (run-pure c v i n astk lps st (lane-op-pops sub lane)))
+           ((wd/WiMemLoad _ al off w) (run-load c v i n astk lps st nil al off w))
+           ((wd/WiMemStore _ al off w) (run-store c v i n astk lps st nil al off w))
+           ((wd/WiSimdLoad al off) (run-load c v i n astk lps st nil al off 16))
+           ((wd/WiSimdStore al off) (run-store c v i n astk lps st nil al off 16))
+           ((wd/WiAtomicLoad al off) (run-load c v i n astk lps st t al off 4))
+           ((wd/WiAtomicStore al off) (run-store c v i n astk lps st t al off 4))
+           ((or (wd/WiF32Const _) (wd/WiI64Const _) (wd/WiSimdConst) (wd/WiF64Const _))
+            (run-flow c v i1 n (cons (AOth) astk) lps st))
+           ((wd/WiSelect)
+            (let* ((p1 (cdr astk)) (p2 (cdr p1)))
+              (run-flow c v i1 n (cons (merge-select-val (peek-val p2) (peek-val p1) (flowctx-bases c)) (cdr p2)) lps st)))
+           ((wd/WiDrop) (run-flow c v i1 n (cdr astk) lps st))
+           ((wd/WiNop) (run-flow c v i1 n astk lps st))
+           ((wd/WiTruncSat sub) (run-pure c v i n astk lps st (if (or (fx= sub 0) (fx= sub 2)) 1 0)))
+           ((or (wd/WiEnd) (wd/WiBrIf _) (wd/WiIf _) (wd/WiBr _) (wd/WiBlock _) (wd/WiLoop _) (wd/WiElse) (wd/WiReturn))
+            (run-ctrl c v i n astk lps st))
+           (_ (skip-bad c v i n astk lps st)))))))
 
   ;; Test one accumulated observation without unpacking any records.
   (def- seen-p ((seen i64) (mask i64)) -> bool (not (fx= (fxand seen mask) 0)))
@@ -884,18 +915,15 @@
   ;; Run the complete abstract-stack, allowlist, interval-permission, atomic, release-ordering, and CFG audit on `v`.
   (def audit-fn-flow ((nm str) (v (vec wd/WInsn)) (n i64) (tot-locs i64) (p sc/Program)
                       (wml wl/WasmMemLayout) (shared bool)) -> FlowRes
-    (let* ((wivs (entry-write-ivs nm p wml))
-           (ft (build-flow-tables v n))
-           (init-lp (make-lpstate (map) (WHEmpty)))
+    (let* ((init-lp (make-lpstate (map) (WHEmpty)))
            (fn-frm (make-cfrm 0 0 nil nil (we/WT-I32) init-lp nil nil))
            (cs0 (make-cstk (pvec-push (pvec-empty) fn-frm) 1 nil))
-           (st0 (make-fst nil init-lp cs0
-                          0 0 0 nil nil nil nil nil 0 nil))
-           (stf (run-flow nm v 0 n tot-locs ft p wml shared wivs st0))
+           (stf (run-flow (make-ctx nm v n tot-locs p wml shared) v 0 n nil init-lp
+                          (make-fst nil init-lp cs0 nil nil nil 0 nil)))
            (seen (fst-seen stf)))
       (make-flowres (reverse (fst-errs stf))
                     (seen-p seen 1) (seen-p seen 2)
                     (seen-p seen 4) (seen-p seen 8)
                     (seen-p seen 16) (seen-p seen 32)
-                    (seen-p seen 64) (fst-saw-pub-init stf)
+                    (seen-p seen 64) (and (fst-published stf) (equal nm "init"))
                     (seen-p seen 128) (seen-p seen 256) (seen-p seen 512) (seen-p seen 1024) (seen-p seen 2048)))))
