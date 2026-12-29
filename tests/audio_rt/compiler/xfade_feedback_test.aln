@@ -467,8 +467,46 @@
       ((list (put1 "pp" (ld0 "sb"))) nil (list "sb") nil) ((list (put1 "pp" (ir/XFma (ir/TF32) zero (ld0 "sa") (fadd (ld0 "sb") (ld0 "ba"))))) nil (list "sa" "sb") t)
       ((list (put1 "ba" (ld0 "pp"))) nil nil t) ((list (ir/SFor "i" 2 (list (put1 "pp" (ir/XGuard (ir/TF32) (ld0 "ba") (ld0 "sa")))))) nil (list "sa") t))))
 
+;; Compare the widened binary32 result bit for bit, including the sign of zero.
+(def- same-fp-bits ((a f64) (b f64)) -> bool (= (f64->bits a) (f64->bits b)))
+
+;; IEEE 754 round-to-nearest, ties-to-even where u=2^-149 is one binary32 subnormal unit.
+;; The midpoint rounds each 1.5u product to 2u, and each -0.5u product to negative zero.
+;; At large frame counts, 2^24+1 rounds to 2^24 before the division.
+(def- t-xf-blend-ieee () -> bool
+  (let* ((u 1.401298464324817e-45) (neg-u (f64- 0.0 u)) (three-u (f64* 3.0 u)))
+    (check-cases same-fp-bits xf/xf-blend-f32
+      (-1 4 -0.0 1.0 -0.0)
+      (3 4 1.0 -0.0 -0.0)
+      (-1 4 neg-u 1.0 neg-u)
+      (3 4 1.0 u u)
+      (0 2 three-u three-u (f64* 4.0 u))
+      (0 2 neg-u neg-u -0.0)
+      (0 16777217 0.0 16777216.0 1.0)
+      (16777216 33554436 0.0 1.0 (f64/ 8388607.0 16777216.0)))))
+
+;; A bank at steps 1 and 3 must retain its physical positions among independent delay steps.
+;; The ownership scan excludes the specified step and distinguishes reads and writes of different lines.
+(def- t-sparse-access () -> bool
+  (let* ((bank (ir/make-step "bank" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ld0 "ba")))))
+         (read (ir/make-step "reader" (ir/SKFrame) 1 1
+                 (list (ir/SOut 0 (ir/XDelayRead "a" (ir/XInt (ir/TI32) 1))))))
+         (write (ir/make-step "writer" (ir/SKFrame) 1 1 (list (ir/SDelayWrite "b" (ir/XIn 0)))))
+         (steps (list read bank write bank))
+         (k (kern "sparse" 16 1 1 4 8 8 32768 (bank-regs) steps)))
+    (and (equal (xf/bank-step-indices k "ba") (list 1 3))
+         (xf/any-other-step-uses-region steps "ba" 1 0)
+         (xf/any-other-step-uses-region steps "ba" 3 0)
+         (xf/any-other-step-uses-region steps "a" 2 0)
+         (xf/any-other-step-uses-region steps "b" 0 0)
+         (not (xf/any-other-step-uses-region steps "a" 0 0))
+         (not (xf/any-other-step-uses-region steps "b" 2 0))
+         (not (xf/any-other-step-uses-region steps "unused" -1 0))
+         (not (xf/any-other-step-uses-region (list read) "a" 5 5)))))
+
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-crossfade-core) (t-highq-and-phase2-order) (t-delayed-feedback-cycles)
                     (t-negatives) (t-opt-licm) (t-xf-blend-bounds) (t-mutation-walls)
-                    (t-xf-blend-ends) (t-subst-forms) (t-access-alone)) 1))
+                    (t-xf-blend-ends) (t-subst-forms) (t-access-alone)
+                    (t-xf-blend-ieee) (t-sparse-access)) 1))
