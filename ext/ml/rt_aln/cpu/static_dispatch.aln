@@ -1,11 +1,24 @@
 ;;; First-order dispatch for the CPU runtime's exact wire verbs. The high bits of a
 ;;; tag select a module; its low seven bits select a handler within that module.
 ;;; Tags are process-local identifiers, not part of the wire protocol.
+;;; Families: 1 bf16, 2 fast_lowbit_gemm, 3 fp8, 4 mt_accel, 5 ops, 6 quant_extra,
+;;; 7 tbe, 8 thread_pool, 9 gemm, 10 cpu_fused, 11 lora, 12 moe_ssm, 13 interact,
+;;; 14 hstu, 15 linalg_fft, 16 featprep, 17 dyn_emb, 18 ann_pq.
 
 (module cpu.static_dispatch
   (import cpu.rt_iface :as rt)
   (import cpu.bf16 :as bf)
   (import cpu.fast_lowbit_gemm :as fast)
+  (import cpu.gemm :as gemm)
+  (import cpu.cpu_fused :as fused)
+  (import cpu.lora :as lora)
+  (import cpu.moe_ssm :as moe)
+  (import cpu.interact :as ix)
+  (import cpu.hstu :as hstu)
+  (import cpu.linalg_fft :as lf)
+  (import cpu.featprep :as feat)
+  (import cpu.dyn_emb :as dyn)
+  (import cpu.ann_pq :as pq)
   (import cpu.fp8 :as fp8)
   (import cpu.mt_accel :as mt)
   (import cpu.ops :as ops)
@@ -25,7 +38,8 @@
   ;; Return the tag for an exact CPU wire name, or 0 for an unknown verb.
   (def cpu-verb-tag ((verb str)) -> i64
     (first-tag verb ops/verb-tag bf/verb-tag fast/verb-tag fp8/verb-tag mt/verb-tag
-      quant/verb-tag tbe/verb-tag tp/verb-tag))
+      quant/verb-tag tbe/verb-tag tp/verb-tag gemm/verb-tag fused/verb-tag lora/verb-tag
+      moe/verb-tag ix/verb-tag hstu/verb-tag lf/verb-tag feat/verb-tag dyn/verb-tag pq/verb-tag))
 
   ;; Recover a tag's wire name on the poisoned-session path only.
   (def- tag-name ((tag i64)) -> (? str)
@@ -38,6 +52,16 @@
       (6 (quant/tag-name tag))
       (7 (tbe/tag-name tag))
       (8 (tp/tag-name tag))
+      (9 (gemm/tag-name tag))
+      (10 (fused/tag-name tag))
+      (11 (lora/tag-name tag))
+      (12 (moe/tag-name tag))
+      (13 (ix/tag-name tag))
+      (14 (hstu/tag-name tag))
+      (15 (lf/tag-name tag))
+      (16 (feat/tag-name tag))
+      (17 (dyn/tag-name tag))
+      (18 (pq/tag-name tag))
       (else nil)))
 
   ;; Call the selected module without any stored handlers. Only MT verbs need a pool.
@@ -51,6 +75,16 @@
       (6 (quant/dispatch-tag st tag args))
       (7 (tbe/dispatch-tag st tag args))
       (8 (tp/dispatch-tag st tag args))
+      (9 (gemm/dispatch-tag st tag args))
+      (10 (fused/dispatch-tag st tag args))
+      (11 (lora/dispatch-tag st tag args))
+      (12 (moe/dispatch-tag st tag args))
+      (13 (ix/dispatch-tag st tag args))
+      (14 (hstu/dispatch-tag st tag args))
+      (15 (lf/dispatch-tag st tag args))
+      (16 (feat/dispatch-tag st tag args))
+      (17 (dyn/dispatch-tag st tag args))
+      (18 (pq/dispatch-tag st tag args))
       (else (rt/err-val "ERR_UNKNOWN_VERB" (str tag)))))
 
   ;; Match the legacy dispatcher: poison wins over unknown names and argument errors.

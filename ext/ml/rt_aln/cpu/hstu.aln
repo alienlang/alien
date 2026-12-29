@@ -69,7 +69,7 @@
 
 (module cpu.hstu
   (import cpu.rt_iface :as rt)
-  (export register-hstu-verbs!
+  (export register-hstu-verbs! verb-tag tag-name dispatch-tag
           hstu-fwd-handler hstu-bwd-handler
           hstu-jagged-to-padded-handler hstu-padded-to-jagged-handler
           hstu-rel-bias-handler)
@@ -955,15 +955,31 @@
             slots-r
             (rel-run st (cdr slots-r) xs))))))
 
-  ;; Registers every HSTU verb. The registry is functional, so callers keep the
-  ;; returned value and dispatch handlers as (st args) -> (pair sym any) !ffi.
-  (def register-hstu-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (rt/verb-register!
-      (rt/verb-register!
-        (rt/verb-register!
-          (rt/verb-register!
-            (rt/verb-register! reg "HSTU_FWD" hstu-fwd-handler)
-            "HSTU_BWD" hstu-bwd-handler)
-          "HSTU_JAGGED_TO_PADDED" hstu-jagged-to-padded-handler)
-        "HSTU_PADDED_TO_JAGGED" hstu-padded-to-jagged-handler)
-      "HSTU_REL_BIAS" hstu-rel-bias-handler)))
+  ;; Exact HSTU tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 14 ,mode ,key
+       ("HSTU_FWD" (hstu-fwd-handler ,st ,args))
+       ("HSTU_BWD" (hstu-bwd-handler ,st ,args))
+       ("HSTU_JAGGED_TO_PADDED" (hstu-jagged-to-padded-handler ,st ,args))
+       ("HSTU_PADDED_TO_JAGGED" (hstu-padded-to-jagged-handler ,st ,args))
+       ("HSTU_REL_BIAS" (hstu-rel-bias-handler ,st ,args))))
+
+  ;; Resolve an exact HSTU verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected HSTU handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Register every HSTU verb without taking ownership of the caller's registry.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-hstu-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "HSTU_FWD" hstu-fwd-handler))
+            (r2# (rt/verb-register! r1# "HSTU_BWD" hstu-bwd-handler))
+            (r3# (rt/verb-register! r2# "HSTU_JAGGED_TO_PADDED" hstu-jagged-to-padded-handler))
+            (r4# (rt/verb-register! r3# "HSTU_PADDED_TO_JAGGED" hstu-padded-to-jagged-handler)))
+       (rt/verb-register! r4# "HSTU_REL_BIAS" hstu-rel-bias-handler))))

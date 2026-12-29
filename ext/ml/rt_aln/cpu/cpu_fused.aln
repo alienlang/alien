@@ -1,7 +1,11 @@
 ;;; Host-only fused kernels. Wire operands are plain handles (h:<id> also accepted).
 ;;; Each call returns one fresh handle. Packed results are flat, in the documented order.
 (module cpu.cpu_fused
-  (export register-cpu-fused-verbs!)
+  (export register-cpu-fused-verbs! verb-tag tag-name dispatch-tag
+          rms-fwd rms-bwd rms-dx rms-dw layer-fwd layer-bwd layer-dx soft-fwd soft-bwd
+          ce-fwd ce-bwd gelu-fwd gelu-bwd silu-fwd silu-bwd swiglu-fwd swiglu-bwd
+          swiglu-gate swiglu-up relu-bwd bias-add chain-args gather-args adam-args
+          sdpa-fwd sdpa-bwd sdpa-q sdpa-kv block-args)
   (import cpu.rt_iface :as rt)
   (import ml.math_pure :as math)
 
@@ -944,78 +948,119 @@
               (eps (float-arg args 16 "eps")) (base (float-arg args 17 "rope_base")))
       (block-run st (make-blockgeom (rt/tensorslot-dtype x) seq m h kv ff pos eps base) x pre q k v o post gate up down)))
 
-  ;; Bind each public wire name to a handler with the frozen signature.
-  (defmacro fused-handler (name call &rest extra)
-    `(def- ,name ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (,call st args ,@extra)))
-
+  ;; Bind each public wire name to a handler with the frozen signature. Literal defs so the export list can name
+  ;; them for the macro registrar; direct calls from cpu.static_dispatch see the same functions.
   ;; Normalization and softmax handlers bind their kernel variant.
-  (fused-handler rms-fwd norm-fwd-args nil)
-  (fused-handler rms-bwd norm-bwd-args nil 'packed)
-  (fused-handler rms-dx norm-bwd-args nil 'dx)
-  (fused-handler rms-dw norm-bwd-args nil 'dw)
-  (fused-handler layer-fwd norm-fwd-args t)
-  (fused-handler layer-bwd norm-bwd-args t 'packed)
-  (fused-handler layer-dx norm-bwd-args t 'dx)
-  (fused-handler soft-fwd softmax-args nil)
-  (fused-handler soft-bwd softmax-args t)
+  (def rms-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (norm-fwd-args st args nil))
+  (def rms-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (norm-bwd-args st args nil 'packed))
+  (def rms-dx ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (norm-bwd-args st args nil 'dx))
+  (def rms-dw ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (norm-bwd-args st args nil 'dw))
+  (def layer-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (norm-fwd-args st args t))
+  (def layer-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (norm-bwd-args st args t 'packed))
+  (def layer-dx ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (norm-bwd-args st args t 'dx))
+  (def soft-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (softmax-args st args nil))
+  (def soft-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (softmax-args st args t))
 
   ;; Loss handlers select scalar reduction or gradient output.
-  (fused-handler ce-fwd ce-args nil)
-  (fused-handler ce-bwd ce-args t)
+  (def ce-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (ce-args st args nil))
+  (def ce-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (ce-args st args t))
 
   ;; Activation handlers select the derivative and its required tensor operands.
-  (fused-handler gelu-fwd activation-args 'gelu nil nil)
-  (fused-handler gelu-bwd activation-args 'dgelu t nil)
-  (fused-handler silu-fwd activation-args 'silu nil nil)
-  (fused-handler silu-bwd activation-args 'dsilu t nil)
-  (fused-handler swiglu-fwd activation-args 'swiglu nil t)
-  (fused-handler swiglu-bwd activation-args 'swiglu-bwd t t)
-  (fused-handler swiglu-gate activation-args 'gate t t)
-  (fused-handler swiglu-up activation-args 'up t nil)
-  (fused-handler relu-bwd activation-args 'relu t nil)
+  (def gelu-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'gelu nil nil))
+  (def gelu-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'dgelu t nil))
+  (def silu-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'silu nil nil))
+  (def silu-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'dsilu t nil))
+  (def swiglu-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'swiglu nil t))
+  (def swiglu-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'swiglu-bwd t t))
+  (def swiglu-gate ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'gate t t))
+  (def swiglu-up ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'up t nil))
+  (def relu-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (activation-args st args 'relu t nil))
 
   ;; Attention handlers share recomputation and retain the legacy split return forms.
-  (fused-handler sdpa-fwd attention-args 'forward)
-  (fused-handler sdpa-bwd attention-args 'packed)
-  (fused-handler sdpa-q attention-args 'q)
-  (fused-handler sdpa-kv attention-args 'kv)
+  (def sdpa-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (attention-args st args 'forward))
+  (def sdpa-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (attention-args st args 'packed))
+  (def sdpa-q ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (attention-args st args 'q))
+  (def sdpa-kv ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (attention-args st args 'kv))
 
-  ;; Install exact names, storing the effectful functions for dispatch.
-  (def register-cpu-fused-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (->> reg
-         (register "CPU_RMSNORM_FWD" rms-fwd)
-         (register "CPU_RMSNORM_BWD" rms-bwd)
-         (register "CPU_RMSNORM_BWD_DX" rms-dx)
-         (register "CPU_RMSNORM_BWD_DW" rms-dw)
-         (register "CPU_LAYERNORM_FWD" layer-fwd)
-         (register "CPU_LAYERNORM_BWD" layer-bwd)
-         (register "CPU_LAYERNORM_BWD_DX" layer-dx)
-         (register "CPU_SOFTMAX_FWD" soft-fwd)
-         (register "CPU_SOFTMAX_BWD" soft-bwd)
-         (register "CPU_CROSS_ENTROPY_FWD" ce-fwd)
-         (register "CPU_CROSS_ENTROPY_BWD" ce-bwd)
-         (register "CPU_CE_FWD" ce-fwd)
-         (register "CPU_CE_BWD" ce-bwd)
-         (register "CPU_GELU_FWD" gelu-fwd)
-         (register "CPU_GELU_TANH_FWD" gelu-fwd)
-         (register "CPU_GELU_BWD" gelu-bwd)
-         (register "CPU_SILU_FWD" silu-fwd)
-         (register "CPU_SILU_BWD" silu-bwd)
-         (register "CPU_SWIGLU_FWD" swiglu-fwd)
-         (register "CPU_SWIGLU_BWD" swiglu-bwd)
-         (register "CPU_SWIGLU_BWD_GATE" swiglu-gate)
-         (register "CPU_SWIGLU_BWD_UP" swiglu-up)
-         (register "CPU_RELU_BWD" relu-bwd)
-         (register "CPU_BIAS_ADD" bias-add)
-         (register "CPU_ELEMWISE_CHAIN" chain-args)
-         (register "CPU_STRIDED_GATHER" gather-args)
-         (register "CPU_ADAMW_STEP" adam-args)
-         (register "CPU_SDPA_FWD" sdpa-fwd)
-         (register "CPU_SDPA_BWD" sdpa-bwd)
-         (register "CPU_SDPA_BWD_Q" sdpa-q)
-         (register "CPU_SDPA_BWD_KV" sdpa-kv)
-         (register "CPU_LLAMA_BLOCK_FWD" block-args)))
+  ;; Exact fused tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 10 ,mode ,key
+       ("CPU_RMSNORM_FWD" (rms-fwd ,st ,args))
+       ("CPU_RMSNORM_BWD" (rms-bwd ,st ,args))
+       ("CPU_RMSNORM_BWD_DX" (rms-dx ,st ,args))
+       ("CPU_RMSNORM_BWD_DW" (rms-dw ,st ,args))
+       ("CPU_LAYERNORM_FWD" (layer-fwd ,st ,args))
+       ("CPU_LAYERNORM_BWD" (layer-bwd ,st ,args))
+       ("CPU_LAYERNORM_BWD_DX" (layer-dx ,st ,args))
+       ("CPU_SOFTMAX_FWD" (soft-fwd ,st ,args))
+       ("CPU_SOFTMAX_BWD" (soft-bwd ,st ,args))
+       ("CPU_CROSS_ENTROPY_FWD" (ce-fwd ,st ,args))
+       ("CPU_CROSS_ENTROPY_BWD" (ce-bwd ,st ,args))
+       ("CPU_CE_FWD" (ce-fwd ,st ,args))
+       ("CPU_CE_BWD" (ce-bwd ,st ,args))
+       ("CPU_GELU_FWD" (gelu-fwd ,st ,args))
+       ("CPU_GELU_TANH_FWD" (gelu-fwd ,st ,args))
+       ("CPU_GELU_BWD" (gelu-bwd ,st ,args))
+       ("CPU_SILU_FWD" (silu-fwd ,st ,args))
+       ("CPU_SILU_BWD" (silu-bwd ,st ,args))
+       ("CPU_SWIGLU_FWD" (swiglu-fwd ,st ,args))
+       ("CPU_SWIGLU_BWD" (swiglu-bwd ,st ,args))
+       ("CPU_SWIGLU_BWD_GATE" (swiglu-gate ,st ,args))
+       ("CPU_SWIGLU_BWD_UP" (swiglu-up ,st ,args))
+       ("CPU_RELU_BWD" (relu-bwd ,st ,args))
+       ("CPU_BIAS_ADD" (bias-add ,st ,args))
+       ("CPU_ELEMWISE_CHAIN" (chain-args ,st ,args))
+       ("CPU_STRIDED_GATHER" (gather-args ,st ,args))
+       ("CPU_ADAMW_STEP" (adam-args ,st ,args))
+       ("CPU_SDPA_FWD" (sdpa-fwd ,st ,args))
+       ("CPU_SDPA_BWD" (sdpa-bwd ,st ,args))
+       ("CPU_SDPA_BWD_Q" (sdpa-q ,st ,args))
+       ("CPU_SDPA_BWD_KV" (sdpa-kv ,st ,args))
+       ("CPU_LLAMA_BLOCK_FWD" (block-args ,st ,args))))
 
-  ;; Thread-last registration keeps the wire inventory in reading order.
-  (def- register ((name str) (handler any) (reg rt/VerbRegistry)) -> rt/VerbRegistry
-    (rt/verb-register! reg name handler)))
+  ;; Resolve an exact fused verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected fused handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Install exact names without taking ownership of the caller's registry.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-cpu-fused-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "CPU_RMSNORM_FWD" rms-fwd))
+            (r2# (rt/verb-register! r1# "CPU_RMSNORM_BWD" rms-bwd))
+            (r3# (rt/verb-register! r2# "CPU_RMSNORM_BWD_DX" rms-dx))
+            (r4# (rt/verb-register! r3# "CPU_RMSNORM_BWD_DW" rms-dw))
+            (r5# (rt/verb-register! r4# "CPU_LAYERNORM_FWD" layer-fwd))
+            (r6# (rt/verb-register! r5# "CPU_LAYERNORM_BWD" layer-bwd))
+            (r7# (rt/verb-register! r6# "CPU_LAYERNORM_BWD_DX" layer-dx))
+            (r8# (rt/verb-register! r7# "CPU_SOFTMAX_FWD" soft-fwd))
+            (r9# (rt/verb-register! r8# "CPU_SOFTMAX_BWD" soft-bwd))
+            (r10# (rt/verb-register! r9# "CPU_CROSS_ENTROPY_FWD" ce-fwd))
+            (r11# (rt/verb-register! r10# "CPU_CROSS_ENTROPY_BWD" ce-bwd))
+            (r12# (rt/verb-register! r11# "CPU_CE_FWD" ce-fwd))
+            (r13# (rt/verb-register! r12# "CPU_CE_BWD" ce-bwd))
+            (r14# (rt/verb-register! r13# "CPU_GELU_FWD" gelu-fwd))
+            (r15# (rt/verb-register! r14# "CPU_GELU_TANH_FWD" gelu-fwd))
+            (r16# (rt/verb-register! r15# "CPU_GELU_BWD" gelu-bwd))
+            (r17# (rt/verb-register! r16# "CPU_SILU_FWD" silu-fwd))
+            (r18# (rt/verb-register! r17# "CPU_SILU_BWD" silu-bwd))
+            (r19# (rt/verb-register! r18# "CPU_SWIGLU_FWD" swiglu-fwd))
+            (r20# (rt/verb-register! r19# "CPU_SWIGLU_BWD" swiglu-bwd))
+            (r21# (rt/verb-register! r20# "CPU_SWIGLU_BWD_GATE" swiglu-gate))
+            (r22# (rt/verb-register! r21# "CPU_SWIGLU_BWD_UP" swiglu-up))
+            (r23# (rt/verb-register! r22# "CPU_RELU_BWD" relu-bwd))
+            (r24# (rt/verb-register! r23# "CPU_BIAS_ADD" bias-add))
+            (r25# (rt/verb-register! r24# "CPU_ELEMWISE_CHAIN" chain-args))
+            (r26# (rt/verb-register! r25# "CPU_STRIDED_GATHER" gather-args))
+            (r27# (rt/verb-register! r26# "CPU_ADAMW_STEP" adam-args))
+            (r28# (rt/verb-register! r27# "CPU_SDPA_FWD" sdpa-fwd))
+            (r29# (rt/verb-register! r28# "CPU_SDPA_BWD" sdpa-bwd))
+            (r30# (rt/verb-register! r29# "CPU_SDPA_BWD_Q" sdpa-q))
+            (r31# (rt/verb-register! r30# "CPU_SDPA_BWD_KV" sdpa-kv)))
+       (rt/verb-register! r31# "CPU_LLAMA_BLOCK_FWD" block-args))))

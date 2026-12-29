@@ -82,7 +82,8 @@
 (module cpu.ann_pq
   (import cpu.rt_iface :as rt)
   (import io.path_guard :as pg)
-  (export register-ann-pq-verbs! ann-pq-call ann-pq-teardown!)
+  (export register-ann-pq-verbs! ann-pq-call ann-pq-teardown! verb-tag tag-name dispatch-tag
+          g-create g-train g-add g-search g-search-filtered g-count g-delete g-save g-load g-free)
 
   ;; The file boundary uses the same thin foreign-function surface as the runtime interface. All
   ;; format logic, validation, and checksums remain in Alien below.
@@ -1919,38 +1920,105 @@
 
   ;; Registered handlers need the same session gates ann-pq-call applies, since
   ;; the registry reaches them without going through the direct dispatcher and
-  ;; the exact poisoned result shouldn't depend on the entry point.
-  (defmacro cpu-only (name handler)
-    `(def- ,name ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
-       (cond
-         ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
-         ((rt/rt-is-cuda st)
-          (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
-         (t (,handler st args)))))
+  ;; the exact poisoned result shouldn't depend on the entry point. Literal defs
+  ;; so the export list can name them for the macro registrar.
+  (def g-create ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-create st args))))
 
-  (cpu-only g-create h-create)
-  (cpu-only g-train h-train)
-  (cpu-only g-add h-add)
-  (cpu-only g-search h-search)
-  (cpu-only g-search-filtered h-search-filtered)
-  (cpu-only g-count h-count)
-  (cpu-only g-delete h-delete)
-  (cpu-only g-save h-save)
-  (cpu-only g-load h-load)
-  (cpu-only g-free h-free)
+  (def g-train ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-train st args))))
 
-  ;; Registers every ANN_PQ verb and returns the extended registry. Indexes live
-  ;; behind their own handles rather than in the registry, so a registry and the
-  ;; direct ann-pq-call path always see the same indexes.
-  (def register-ann-pq-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((reg (rt/verb-register! reg "ANN_PQ_CREATE" g-create))
-           (reg (rt/verb-register! reg "ANN_PQ_TRAIN" g-train))
-           (reg (rt/verb-register! reg "ANN_PQ_ADD" g-add))
-           (reg (rt/verb-register! reg "ANN_PQ_SEARCH" g-search))
-           (reg (rt/verb-register! reg "ANN_PQ_SEARCH_FILTERED" g-search-filtered))
-           (reg (rt/verb-register! reg "ANN_PQ_COUNT" g-count))
-           (reg (rt/verb-register! reg "ANN_PQ_DELETE" g-delete))
-           (reg (rt/verb-register! reg "ANN_PQ_SAVE" g-save))
-           (reg (rt/verb-register! reg "ANN_PQ_LOAD" g-load)))
-      (rt/verb-register! reg "ANN_PQ_FREE" g-free)))
-)
+  (def g-add ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-add st args))))
+
+  (def g-search ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-search st args))))
+
+  (def g-search-filtered ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-search-filtered st args))))
+
+  (def g-count ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-count st args))))
+
+  (def g-delete ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-delete st args))))
+
+  (def g-save ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-save st args))))
+
+  (def g-load ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-load st args))))
+
+  (def g-free ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      (t (h-free st args))))
+
+  ;; Exact ANN_PQ tags and their direct calls, separate from the compatibility registry. The gated g-* wrappers
+  ;; run here as in the registry, so the poisoned and CUDA-backend results match on both paths.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 18 ,mode ,key
+       ("ANN_PQ_CREATE" (g-create ,st ,args))
+       ("ANN_PQ_TRAIN" (g-train ,st ,args))
+       ("ANN_PQ_ADD" (g-add ,st ,args))
+       ("ANN_PQ_SEARCH" (g-search ,st ,args))
+       ("ANN_PQ_SEARCH_FILTERED" (g-search-filtered ,st ,args))
+       ("ANN_PQ_COUNT" (g-count ,st ,args))
+       ("ANN_PQ_DELETE" (g-delete ,st ,args))
+       ("ANN_PQ_SAVE" (g-save ,st ,args))
+       ("ANN_PQ_LOAD" (g-load ,st ,args))
+       ("ANN_PQ_FREE" (g-free ,st ,args))))
+
+  ;; Resolve an exact ANN_PQ verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected ANN_PQ handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Register every ANN_PQ verb without taking ownership of the caller's registry. Indexes live behind their own
+  ;; handles rather than in the registry, so a registry and the direct ann-pq-call path always see the same
+  ;; indexes. A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct
+  ;; calls from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-ann-pq-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "ANN_PQ_CREATE" g-create))
+            (r2# (rt/verb-register! r1# "ANN_PQ_TRAIN" g-train))
+            (r3# (rt/verb-register! r2# "ANN_PQ_ADD" g-add))
+            (r4# (rt/verb-register! r3# "ANN_PQ_SEARCH" g-search))
+            (r5# (rt/verb-register! r4# "ANN_PQ_SEARCH_FILTERED" g-search-filtered))
+            (r6# (rt/verb-register! r5# "ANN_PQ_COUNT" g-count))
+            (r7# (rt/verb-register! r6# "ANN_PQ_DELETE" g-delete))
+            (r8# (rt/verb-register! r7# "ANN_PQ_SAVE" g-save))
+            (r9# (rt/verb-register! r8# "ANN_PQ_LOAD" g-load)))
+       (rt/verb-register! r9# "ANN_PQ_FREE" g-free))))

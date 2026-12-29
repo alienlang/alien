@@ -80,7 +80,9 @@
 ;;; explicit matrix dimensions checked against the stored trailing shapes.
 
 (module cpu.gemm
-  (export register-gemm-verbs! packed-panel-width)
+  (export register-gemm-verbs! packed-panel-width verb-tag tag-name dispatch-tag
+          verb-matmul verb-gemm verb-bmm verb-gemv verb-cpu-gemm-f32 verb-cpu-gemm-f64
+          verb-cpu-gemm-pack verb-cpu-gemm-packed verb-transpose-2d)
 
   (import cpu.rt_iface :as rt)
   (import cpu.simd_kernels :as sk)
@@ -1229,16 +1231,39 @@
                            (at (rt/tensorslot-shape (cdr ra)) 0)
                            (at (rt/tensorslot-shape (cdr ra)) 1)))))))))
 
-  ;; Register every GEMM verb and return the new registry, since the Frozen
-  ;; Contract registry is functional rather than mutable. Handlers carry
-  ;; !ffi with them, which is why registration itself needs !dyn.
-  (def register-gemm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((r1 (rt/verb-register! reg "MATMUL" verb-matmul))
-           (r2 (rt/verb-register! r1 "GEMM" verb-gemm))
-           (r3 (rt/verb-register! r2 "BMM" verb-bmm))
-           (r4 (rt/verb-register! r3 "GEMV" verb-gemv))
-           (r5 (rt/verb-register! r4 "CPU_GEMM_F32" verb-cpu-gemm-f32))
-           (r6 (rt/verb-register! r5 "CPU_GEMM_F64" verb-cpu-gemm-f64))
-           (r7 (rt/verb-register! r6 "CPU_GEMM_PACK" verb-cpu-gemm-pack))
-           (r8 (rt/verb-register! r7 "CPU_GEMM_PACKED" verb-cpu-gemm-packed)))
-      (rt/verb-register! r8 "TRANSPOSE_2D" verb-transpose-2d))))
+  ;; Exact GEMM tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 9 ,mode ,key
+       ("MATMUL" (verb-matmul ,st ,args))
+       ("GEMM" (verb-gemm ,st ,args))
+       ("BMM" (verb-bmm ,st ,args))
+       ("GEMV" (verb-gemv ,st ,args))
+       ("CPU_GEMM_F32" (verb-cpu-gemm-f32 ,st ,args))
+       ("CPU_GEMM_F64" (verb-cpu-gemm-f64 ,st ,args))
+       ("CPU_GEMM_PACK" (verb-cpu-gemm-pack ,st ,args))
+       ("CPU_GEMM_PACKED" (verb-cpu-gemm-packed ,st ,args))
+       ("TRANSPOSE_2D" (verb-transpose-2d ,st ,args))))
+
+  ;; Resolve an exact GEMM verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected GEMM handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Install every GEMM verb without taking ownership of the caller's registry.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-gemm-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "MATMUL" verb-matmul))
+            (r2# (rt/verb-register! r1# "GEMM" verb-gemm))
+            (r3# (rt/verb-register! r2# "BMM" verb-bmm))
+            (r4# (rt/verb-register! r3# "GEMV" verb-gemv))
+            (r5# (rt/verb-register! r4# "CPU_GEMM_F32" verb-cpu-gemm-f32))
+            (r6# (rt/verb-register! r5# "CPU_GEMM_F64" verb-cpu-gemm-f64))
+            (r7# (rt/verb-register! r6# "CPU_GEMM_PACK" verb-cpu-gemm-pack))
+            (r8# (rt/verb-register! r7# "CPU_GEMM_PACKED" verb-cpu-gemm-packed)))
+       (rt/verb-register! r8# "TRANSPOSE_2D" verb-transpose-2d))))

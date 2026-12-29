@@ -1,4 +1,14 @@
-;;; Differential wire-dispatch coverage for all eight CPU families, co-linked with real CAST PTX generation.
+;;; Differential wire-dispatch coverage for all CPU families covered by cpu.static_dispatch, co-linked with real
+;;; CAST PTX generation: the original eight (130 verbs, including the four GGML QUANT verbs) plus batch 1, the ten zero-!dyn families added by the
+;;; CPU defmacro follow-up (122 verbs, families 9-18).
+;;;
+;;; Round 2 oracle: every batch-1 verb has a live success fixture below (or a stateful
+;;; create/call/free flow) plus absolute malformed and poison checks, so swapping
+;;; two handlers or dropping a leading argument fails here even though both
+;;; dispatch paths share one handler table. Sibling value/shape anchors and
+;;; alias identities pin exact values where an anchor exists (GELU/SILU, FFT/IFFT,
+;;; LORA_MERGE direction, GEMV and QR/SVD); test_cpu_linalg_fft and test_cpu_ops
+;;; cover the remaining symmetric pairs.
 
 (import cpu.rt_iface :as rt)
 (import cpu.static_dispatch :as cpu)
@@ -10,8 +20,22 @@
 (import cpu.quant_extra :as quant)
 (import cpu.tbe :as tbe)
 (import cpu.thread_pool :as tp)
+(import cpu.gemm :as gemm)
+(import cpu.cpu_fused :as fused)
+(import cpu.lora :as lora)
+(import cpu.moe_ssm :as moe)
+(import cpu.interact :as ix)
+(import cpu.hstu :as hstu)
+(import cpu.linalg_fft :as lf)
+(import cpu.featprep :as feat)
+(import cpu.dyn_emb :as dyn)
+(import cpu.ann_pq :as pq)
 (import emit_cuda_cast :as cast)
 (import str :as s)
+
+;; Per-process temp file plumbing for the ANN_PQ save/load flow, so parallel runs never share one path.
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-remove "remove" ((path c-str)) -> i32)
 
 ;; Each symbol in an argument list refers to a fixture tensor; strings are literal wire arguments.
 (def- fixed-cases () -> (list (pair str any))
@@ -89,7 +113,51 @@
     ;; Two rows of one GGML block: a binary16 scale (1.0, then 2.0) and the weights 1 2 and 3 -4.
     (q4w 9 (2 18) 0 60 9 10 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 64 11 4) (gout 0 (2))
     (q8w 9 (2 34) 0 60 1 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
-                  0 64 3 252)))
+                  0 64 3 252)
+    (la 0 (2 2) 0.5 -0.5 1.0 2.0) (lb 0 (2 2) 1.0 0.5 -1.0 2.0) (ly 0 (2 2))
+    (spd 0 (2 2) 4.0 1.0 1.0 4.0) (ids64 4 (4) 5 9 3 7) (idx64 4 (2) 0 4)
+    (hd 0 (6) 1.0 2.0 3.0 4.0 5.0 6.0) (hs 0 (6) 1.0 0.5 2.0 1.5 0.25 3.0)
+    (hq 0 (4 1 1) 1.0 1.0 1.0 1.0) (hk 0 (4 1 1) 1.0 1.0 1.0 1.0)
+    (hv 0 (4 1 1) 1.0 2.0 4.0 8.0) (hoff 4 (2) 0 4) (w2 0 (2) 1.0 0.5)
+    (nb 0 (2) 0.5 -0.5) (z 0 (2 2) 0.5 -0.5 1.5 -1.5)
+    (u 0 (2 2) 0.1 0.2 0.3 0.4) (v 0 (2 2) 0.5 0.6 0.7 0.8)
+    (v2 0 (2) 2.0 1.0) (f64a 1 (2 2) 1.0 2.0 3.0 4.0) (f64b 1 (2 2) 4.0 3.0 2.0 1.0)
+    (l1 0 (2 2)) (l2 0 (2 2)) (mg 0 (2) 1.0 1.0)
+    (ab3 0 (2 2 2) 0.5 1.0 -1.0 2.0 -0.5 0.25 0.3 0.4)
+    (bb3 0 (2 2 2) 1.0 -0.5 -1.5 2.0 0.1 0.2 0.3 0.4)
+    (lx 0 (3 4) 0.2 -0.4 0.5 0.3 0.7 0.1 -0.2 0.6 -0.5 0.8 0.4 -0.1)
+    (lpre 0 (4) 1.2 0.8 1.1 0.9) (lpost 0 (4) 0.7 1.3 0.6 1.0)
+    (lid 0 (4 4) 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 1.0)
+    (lk 0 (2 4) 0.3 -0.4 0.5 0.2 0.1 0.6 0.2 -0.3)
+    (lv 0 (2 4) 0.8 0.1 0.3 -0.4 -0.2 0.2 0.6 0.5)
+    (lg 0 (3 4) 0.4 -0.5 0.6 0.2 0.5 0.1 0.2 -0.3 -0.1 0.8 -0.7 0.2)
+    (lu 0 (3 4) 0.1 0.2 0.3 0.4 -0.3 0.7 0.2 0.3 0.8 -0.2 0.3 0.2)
+    (ld 0 (4 3) 0.2 0.4 0.1 -0.2 0.2 0.8 0.5 -0.3 0.4 -0.4 0.1 0.3)
+    (sq 0 (1 3 3) 0.2 0.5 0.3 -0.2 0.6 0.9 0.7 -0.8 0.1)
+    (sk 0 (1 2 3) 0.8 0.4 -0.6 0.2 0.3 0.9) (sv 0 (1 2 3) 1.0 -2.0 3.0 0.5 0.2 -0.3)
+    (sdy 0 (1 3 3) 2.0 -1.0 0.5 0.3 0.4 -0.2 -0.8 0.6 0.7) (sout 0 (1 3 3) 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5)
+    (map 2 (2 1) 0 1) (mw 0 (2 1) 1.0 0.5) (off 2 (3) 0 1 2)
+    (gu 0 (2 2 2) 1.0 0.5 0.2 -0.1 0.3 0.4 -0.2 0.1)
+    (dn 0 (2 2 1) 1.0 0.5 0.2 -0.1)
+    (mx 0 (1 1 1) 1.0) (mdt 0 (1 1) 0.5) (ma 0 (1) 0.5)
+    (mb 0 (1 1 1) 0.5) (mc 0 (1 1 1) 0.5) (md 0 (1) 1.0) (ms 0 (1 1 1 1) 0.0)
+    (pk 0 (1 1 1) 1.0) (pc1 0 (1 1 1 1) 0.0) (pc2 0 (1 1 1 1) 0.0)
+    (pb 2 (1 1) 0) (pp 2 (1) 0) (po 0 (1 1 1) 0.0) (pl 2 (1) 0)
+    (hg 0 (6) 1.0 1.0 1.0 1.0 1.0 1.0)
+    (cx0 0 (2) 2.0 3.0) (cxl 0 (2) 1.0 -1.0) (cw 0 (4) 1.0 2.0 3.0 4.0)
+    (cb 0 (2) 0.5 -0.5) (cdout 0 (2) 1.0 1.0)
+    (pg 0 (2) 2.0 5.0) (cg 0 (8) 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)
+    (gi 2 (3) 2 0 2) (gg 0 (6) 1.0 10.0 2.0 20.0 4.0 40.0)
+    (gt 0 (15) 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0)
+    (gd 2 (6) 4 0 2 2 1 4) (gdg 0 (21) 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)
+    (dout 0 (4 1 1) 1.0 1.0 1.0 1.0) (off2 4 (2) 0 2) (xp 0 (1 2 2) 1.0 2.0 3.0 4.0)
+    (off3 4 (3) 0 3 4) (pos 0 (1 7) 0.0 0.1 0.2 0.3 0.4 0.5 0.6)
+    (ts 4 (4) 0 10 35 100) (tsw 0 (2 5) 1.0 2.0 3.0 4.0 5.0 10.0 20.0 30.0 40.0 50.0)
+    (tri 0 (2 2) 4.0 0.0 1.0 4.0) (rh 0 (2 1) 1.0 2.0)
+    (fftre 0 (4) 1.0 0.0 0.0 0.0) (fftim 0 (4) 0.0 0.0 0.0 0.0)
+    (irf 0 (3) 1.0 0.0 0.0) (sig 0 (8) 1.0 0.5 0.0 -0.5 -1.0 -0.5 0.0 0.5)
+    (ids2 4 (4) 9 3 7 5) (bo 4 (2) 0 4) (by 9 (4) 104 105 120 121)
+    (cfg 1 (8) 0.0 -10.0 10.0 0.0 0.0 0.0 1.0 0.00001) (ft 0 (4) 1.0 2.0 3.0 4.0)))
 
 ;; Raise with the exact code and message if the named success fixture fails.
 (def- require-ok ((verb str) (r (pair sym any))) -> any
@@ -102,7 +170,9 @@
     (progn
       (case dt
         (0 (ffi-write-f32 p (fx* i 4) (car xs)))
+        (1 (ffi-write-f64 p (fx* i 8) (car xs)))
         (2 (ffi-write-i32 p (fx* i 4) (car xs)))
+        (4 (ffi-write-i64 p (fx* i 8) (car xs)))
         (8 (ffi-write-u16 p (fx* i 2) (car xs)))
         (else (ffi-write-u8 p i (car xs))))
       (seed! p dt (cdr xs) (fx+ i 1)))))
@@ -127,9 +197,16 @@
     (list (fx- h base) (rt/tensorslot-dtype x) (rt/tensorslot-shape x)
           (if (fx= n 0) nil (ffi-read-bytes (rt/tensorslot-host-ptr x) n)))))
 
+;; Numeric strings are decimal handles (gemm returns them so); otherwise a handle arrives as i64.
+(def- handle-num ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc (handle-num s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
 ;; Normalize returned tensor handles recursively (SPLIT returns a list, TBE can return a pair).
+;; A 0 handle is the null acknowledgement, never a live tensor.
 (def- tensor-results ((st rt/RtState) (base i64) (v any)) -> any !ffi
   (cond ((null v) nil)
+        ((integerp v) (if (equal (str v) "0") 0 (tensor-result st base (handle-num (str v) 0 0))))
+        ((stringp v) (let ((h (handle-num v 0 0))) (if (fx= h 0) 0 (tensor-result st base h))))
         ((pairp v) (cons (tensor-results st base (car v)) (tensor-results st base (cdr v))))
         (t (tensor-result st base v))))
 
@@ -139,7 +216,10 @@
     (list 'ok
       (cond
         ((or (equal verb "TBE_VALIDATE_CSR") (equal verb "CPU_SET_THREADS")
-             (equal verb "CPU_GET_THREADS") (equal verb "CPU_POOL_INFO") (s/starts-with verb "QUANT_")) (cdr r))
+             (equal verb "CPU_GET_THREADS") (equal verb "CPU_POOL_INFO")
+             (equal verb "DYN_EMB_TEARDOWN_ALL")
+             (s/starts-with verb "QUANT_") (s/starts-with verb "LORA_")
+             (s/starts-with verb "DORA_")) (cdr r))
         (t (tensor-results st base (cdr r)))))))
 
 ;; Compare the exact bytes of all argument tensors, including caller-owned quantization outputs.
@@ -164,11 +244,33 @@
             pool))))))
 
 ;; Packed GEMM needs a pack in each runtime's own handle space; obtain it through the corresponding wire path.
+(def- as-handle ((v any)) -> i64
+  (if (stringp v) (handle-num v 0 0) (handle-num (str v) 0 0)))
+
 (def- add-pack ((reg rt/VerbRegistry) (st rt/RtState) (hs (map sym i64)) (static? bool)) -> (map sym i64)
     (!actors !ffi !try !dyn)
   (let* ((args (list (str (map-get hs 'x)))) (verb "CPU_BF16_WPACK")
          (r (if static? (cpu/cpu-dispatch-verb st verb args) (rt/verb-dispatch reg st verb args))))
-    (put hs 'bfpack (require-ok verb r))))
+    (put hs 'bfpack (as-handle (require-ok verb r)))))
+
+;; CPU_GEMM_PACKED needs a gemm pack in each runtime's own handle space (b=y, N=2, K=2, tb=0).
+(def- add-pack-gemm ((reg rt/VerbRegistry) (st rt/RtState) (hs (map sym i64)) (static? bool)) -> (map sym i64)
+    (!actors !ffi !try !dyn)
+  (let* ((args (list (str (map-get hs 'y)) "2" "2" "0")) (verb "CPU_GEMM_PACK")
+         (r (if static? (cpu/cpu-dispatch-verb st verb args) (rt/verb-dispatch reg st verb args))))
+    (put hs 'gpack (as-handle (require-ok verb r)))))
+
+;; VOCAB_REMAP/LOOKUP need the vocabulary table built from ids64 in each runtime's own handle space.
+(def- add-vocab ((reg rt/VerbRegistry) (st rt/RtState) (hs (map sym i64)) (static? bool)) -> (map sym i64)
+    (!actors !ffi !try !dyn)
+  (let* ((args (list (str (map-get hs 'ids64)) "none" "1")) (verb "VOCAB_BUILD")
+         (r (if static? (cpu/cpu-dispatch-verb st verb args) (rt/verb-dispatch reg st verb args))))
+    (put hs 'vtable (as-handle (require-ok verb r)))))
+
+;; Require a failed call: only an agreed-by-both-paths error is not enough, the shared
+;; handler must also actually refuse (this is what catches a dropped argument).
+(def- require-err ((verb str) (r (pair sym any))) -> bool
+  (if (eq (car r) 'err) t (error (cat verb ": malformed call unexpectedly succeeded"))))
 
 ;; Compare a malformed call on both paths. Configuration getters intentionally ignore the arguments.
 (def- check-malformed ((reg rt/VerbRegistry) (a rt/RtState) (b rt/RtState) (verb str) (tag i64)
@@ -182,8 +284,14 @@
 (def- check-verb ((reg rt/VerbRegistry) (verb str) (tag i64) (args (list any))) -> i64 (!actors !ffi !try !dyn)
   (let* ((a (rt/rt-state-new 1)) (b (rt/rt-state-new 1))
          (ha (fixture! a (tensors) (map))) (hb (fixture! b (tensors) (map)))
-         (pa (if (equal verb "CPU_BF16_GEMM_PACKED") (add-pack reg a ha t) ha))
-         (pb (if (equal verb "CPU_BF16_GEMM_PACKED") (add-pack reg b hb nil) hb))
+         (pa (cond ((equal verb "CPU_BF16_GEMM_PACKED") (add-pack reg a ha t))
+                   ((equal verb "CPU_GEMM_PACKED") (add-pack-gemm reg a ha t))
+                   ((or (equal verb "VOCAB_REMAP") (equal verb "VOCAB_LOOKUP")) (add-vocab reg a ha t))
+                   (t ha)))
+         (pb (cond ((equal verb "CPU_BF16_GEMM_PACKED") (add-pack reg b hb nil))
+                   ((equal verb "CPU_GEMM_PACKED") (add-pack-gemm reg b hb nil))
+                   ((or (equal verb "VOCAB_REMAP") (equal verb "VOCAB_LOOKUP")) (add-vocab reg b hb nil))
+                   (t hb)))
          (ba (map-get pa 'x)) (bb (map-get pb 'x))
          (r (cpu/cpu-dispatch-verb a verb (wire-args args pa nil)))
          (q (rt/verb-dispatch reg b verb (wire-args args pb nil))))
@@ -193,10 +301,24 @@
     (check verb "operands" (operand-results a ba pa args nil) (operand-results b bb pb args nil))
     (check verb "thread count" (rt/rt-num-threads a) (rt/rt-num-threads b))
     (check-malformed reg a b verb tag nil nil)
+    ;; Zero-argument getters succeed on nil by design; every other verb must refuse it.
+    (if (not (or (equal verb "CPU_GET_THREADS") (equal verb "CPU_POOL_INFO")
+                 (equal verb "DYN_EMB_TEARDOWN_ALL")))
+      (progn
+        (require-err verb (rt/verb-dispatch reg b verb nil))
+        (require-err verb (cpu/cpu-dispatch-verb a verb nil))
+        (require-err verb (cpu/cpu-dispatch-tag a tag nil))) t)
     (if (not (null args))
-      (check-malformed reg a b verb tag
-        (cons "not-an-arg" (wire-args (cdr args) pa nil))
-        (cons "not-an-arg" (wire-args (cdr args) pb nil))) t)
+      (progn
+        (check-malformed reg a b verb tag
+          (cons "not-an-arg" (wire-args (cdr args) pa nil))
+          (cons "not-an-arg" (wire-args (cdr args) pb nil)))
+        (require-err verb
+          (rt/verb-dispatch reg b verb (cons "not-an-arg" (wire-args (cdr args) pb nil))))
+        (require-err verb
+          (cpu/cpu-dispatch-verb a verb (cons "not-an-arg" (wire-args (cdr args) pa nil))))
+        (require-err verb
+          (cpu/cpu-dispatch-tag a tag (cons "not-an-arg" (wire-args (cdr args) pa nil))))) t)
     (rt/rt-set-poisoned! a)
     (rt/rt-set-poisoned! b)
     (let* ((bad '("not-an-arg")) (want (list 'err "ERR_SESSION_POISONED" (cat "session poisoned: " verb))))
@@ -226,7 +348,312 @@
       (check v "static unknown" (result st 0 v (cpu/cpu-dispatch-verb st v nil)) want)
       (check-unknown reg st (cdr verbs)))))
 
-;; Compile the real vector-narrowing code, emit PTX, and check both FP32 narrowing directions.
+;; Batch 1: the ten defmacro families (9-18). The registry below is the legacy oracle; cpu.static_dispatch is the
+;; direct caller. The macro registrars expand at this call site, in exactly the program that now needs !dyn.
+(def- batch1-registry () -> rt/VerbRegistry (!ffi !dyn)
+  (pq/register-ann-pq-verbs!
+    (dyn/register-dyn-emb-verbs!
+      (feat/register-featprep-verbs!
+        (lf/register-linalg-fft-verbs!
+          (hstu/register-hstu-verbs!
+            (ix/register-interact-verbs!
+              (moe/register-moe-ssm-verbs!
+                (lora/register-lora-verbs!
+                  (fused/register-cpu-fused-verbs! (gemm/register-gemm-verbs! (rt/verb-registry-new))))))))))))
+
+;; Every batch-1 verb, in registration order.
+(def- batch1-names () -> (list str)
+  '("MATMUL" "GEMM" "BMM" "GEMV" "CPU_GEMM_F32" "CPU_GEMM_F64" "CPU_GEMM_PACK"
+    "CPU_GEMM_PACKED" "TRANSPOSE_2D"
+    "CPU_RMSNORM_FWD" "CPU_RMSNORM_BWD" "CPU_RMSNORM_BWD_DX" "CPU_RMSNORM_BWD_DW"
+    "CPU_LAYERNORM_FWD" "CPU_LAYERNORM_BWD" "CPU_LAYERNORM_BWD_DX" "CPU_SOFTMAX_FWD"
+    "CPU_SOFTMAX_BWD" "CPU_CROSS_ENTROPY_FWD" "CPU_CROSS_ENTROPY_BWD" "CPU_CE_FWD" "CPU_CE_BWD"
+    "CPU_GELU_FWD" "CPU_GELU_TANH_FWD" "CPU_GELU_BWD" "CPU_SILU_FWD" "CPU_SILU_BWD"
+    "CPU_SWIGLU_FWD" "CPU_SWIGLU_BWD" "CPU_SWIGLU_BWD_GATE" "CPU_SWIGLU_BWD_UP" "CPU_RELU_BWD"
+    "CPU_BIAS_ADD" "CPU_ELEMWISE_CHAIN" "CPU_STRIDED_GATHER" "CPU_ADAMW_STEP" "CPU_SDPA_FWD"
+    "CPU_SDPA_BWD" "CPU_SDPA_BWD_Q" "CPU_SDPA_BWD_KV" "CPU_LLAMA_BLOCK_FWD"
+    "LORA_FWD" "LORA_BWD" "LORA_MERGE" "LORA_UNMERGE" "LORA_MULTI_FWD" "DORA_FWD"
+    "MOE_TOPK_GATE" "MOE_SCATTER_TOKENS" "MOE_COMBINE_EXPERTS" "MOE_SWIGLU_EXPERTS"
+    "SSM_MAMBA2_STEP" "SSM_DELTANET_STEP" "PAGED_KV_APPEND" "PAGED_ATTN_DECODE"
+    "INTERACT_DOT_FWD" "INTERACT_DOT_BWD" "INTERACT_CROSS_FWD" "INTERACT_CROSS_BWD"
+    "INTERACT_CROSS_V1_FWD" "INTERACT_CROSS_V1_BWD" "INTERACT_POOL_FWD" "INTERACT_POOL_BWD"
+    "INTERACT_CONCAT_FWD" "INTERACT_CONCAT_BWD" "INTERACT_GATHER_FWD" "INTERACT_GATHER_BWD"
+    "INTERACT_GATHER_DOT_FWD" "INTERACT_GATHER_DOT_BWD"
+    "HSTU_FWD" "HSTU_BWD" "HSTU_JAGGED_TO_PADDED" "HSTU_PADDED_TO_JAGGED" "HSTU_REL_BIAS"
+    "LINALG_CHOLESKY" "LINALG_TRIANGULAR_SOLVE" "LINALG_LU_SOLVE" "LINALG_INV" "LINALG_QR"
+    "LINALG_EIGH" "LINALG_SVD" "LINALG_DET" "LINALG_TRACE" "FFT_1D" "IFFT_1D" "RFFT_1D"
+    "IRFFT_1D" "STFT_1D"
+    "HASH_IDS" "HASH_BYTES" "HASH_BUCKET" "HASHED_CROSS" "VOCAB_BUILD" "VOCAB_REMAP"
+    "VOCAB_LOOKUP" "DENSE_TRANSFORM" "DENSE_STATS" "QUANTILE_BOUNDARIES" "LIST_SLICE"
+    "LOAD_FEATURE"
+    "DYN_EMB_CREATE" "DYN_EMB_DESTROY" "DYN_EMB_FREE" "DYN_EMB_LOOKUP" "DYN_EMB_INSERT"
+    "DYN_EMB_IMPORT" "DYN_EMB_UPDATE_ADAGRAD" "DYN_EMB_BWD_ADAGRAD" "DYN_EMB_EVICT"
+    "DYN_EMB_STATS" "DYN_EMB_EXPORT" "DYN_EMB_TEARDOWN_ALL"
+    "ANN_PQ_CREATE" "ANN_PQ_TRAIN" "ANN_PQ_ADD" "ANN_PQ_SEARCH" "ANN_PQ_SEARCH_FILTERED"
+    "ANN_PQ_COUNT" "ANN_PQ_DELETE" "ANN_PQ_SAVE" "ANN_PQ_LOAD" "ANN_PQ_FREE"))
+
+;; One live success fixture per stateless batch-1 verb (101 rows), on the shared tensors.
+;; Stateless verbs run through check-verb, which compares bytes, operands, thread
+;; count, absolute malformed refusal and name/tag poison against the registry.
+(def- batch1-cases () -> (list (pair str any))
+  '(("MATMUL" x y) ("GEMM" x y "2" "2" "2" "0" "0") ("BMM" x y "1" "2" "2" "2" "0" "0")
+    ("GEMV" x v2 "2" "2" "0") ("CPU_GEMM_F32" x y "2" "2" "2" "0" "0")
+    ("CPU_GEMM_F64" f64a f64b "2" "2" "2" "0" "0") ("CPU_GEMM_PACK" y "2" "2" "0")
+    ("CPU_GEMM_PACKED" x gpack "2" "2" "2" "0") ("TRANSPOSE_2D" x)
+    ("CPU_RMSNORM_FWD" x w2 "2" "2" "1e-5") ("CPU_RMSNORM_BWD" y x w2 "2" "2" "1e-5")
+    ("CPU_RMSNORM_BWD_DX" y x w2 "2" "2" "1e-5") ("CPU_RMSNORM_BWD_DW" y x w2 "2" "2" "1e-5")
+    ("CPU_LAYERNORM_FWD" x w2 nb "2" "2" "1e-5") ("CPU_LAYERNORM_BWD" y x w2 "2" "2" "1e-5")
+    ("CPU_LAYERNORM_BWD_DX" y x w2 "2" "2" "1e-5")
+    ("CPU_SOFTMAX_FWD" x "2" "2") ("CPU_SOFTMAX_BWD" y x "2" "2")
+    ("CPU_CROSS_ENTROPY_FWD" x idx "2" "2" "-100") ("CPU_CROSS_ENTROPY_BWD" scale x idx "2" "2" "-100")
+    ("CPU_CE_FWD" x idx "2" "2" "-100") ("CPU_CE_BWD" scale x idx "2" "2" "-100")
+    ("CPU_GELU_FWD" x) ("CPU_GELU_TANH_FWD" x) ("CPU_GELU_BWD" y x)
+    ("CPU_SILU_FWD" x) ("CPU_SILU_BWD" y x)
+    ("CPU_SWIGLU_FWD" x y) ("CPU_SWIGLU_BWD" y x z) ("CPU_SWIGLU_BWD_GATE" y x z)
+    ("CPU_SWIGLU_BWD_UP" y x) ("CPU_RELU_BWD" y x)
+    ("CPU_BIAS_ADD" x w2) ("CPU_ELEMWISE_CHAIN" x "1" "relu")
+    ("CPU_STRIDED_GATHER" x "0" "2,2" "1,2")
+    ("CPU_ADAMW_STEP" x y u v "0.01" "0.9" "0.99" "1e-8" "0.01" "1")
+    ("CPU_SDPA_FWD" sq sk sv "1" "3" "2" "3" "1" "0.4")
+    ("CPU_SDPA_BWD" sdy sq sk sv "1" "3" "2" "3" "1" "0.4")
+    ("CPU_SDPA_BWD_Q" sdy sq sk sv sout "1" "3" "2" "3" "1" "0.4")
+    ("CPU_SDPA_BWD_KV" sdy sq sk sv sout "1" "3" "2" "3" "1" "0.4" "0")
+    ("CPU_LLAMA_BLOCK_FWD" lx lpre lid lk lv lid lpost lg lu ld "3" "4" "2" "1" "3" "1" "0.015" "10000")
+    ("LORA_FWD" x la lb ly "1.0") ("LORA_BWD" x la lb y ly l1 l2 "1.0")
+    ("LORA_MERGE" x la lb "1.0") ("LORA_UNMERGE" x la lb "1.0")
+    ("LORA_MULTI_FWD" x ab3 bb3 idx ly "1.0") ("DORA_FWD" x x la lb mg ly "2")
+    ("MOE_TOPK_GATE" x "1" "softmax" "0") ("MOE_SCATTER_TOKENS" x map)
+    ("MOE_COMBINE_EXPERTS" x map mw) ("MOE_SWIGLU_EXPERTS" x off gu dn map mw)
+    ("SSM_MAMBA2_STEP" mx mdt ma mb mc md ms) ("SSM_DELTANET_STEP" mx mx mb mdt mdt ms)
+    ("PAGED_KV_APPEND" pk pk pc1 pc2 pb pp)
+    ("PAGED_ATTN_DECODE" po pk pc1 pc2 pb pl "1" "1" "1" "1" "1" "1" "1")
+    ("INTERACT_DOT_FWD" hd hs "1" "2" "3") ("INTERACT_DOT_BWD" hg hd hs "1" "2" "3")
+    ("INTERACT_CROSS_FWD" cx0 cxl cw cb "1" "2") ("INTERACT_CROSS_BWD" cdout cx0 cxl cw cb "1" "2")
+    ("INTERACT_CROSS_V1_FWD" cx0 cxl cw cb "1" "2") ("INTERACT_CROSS_V1_BWD" cdout cx0 cxl cw cb "1" "2")
+    ("INTERACT_POOL_FWD" hd "1" "3" "2" "0") ("INTERACT_POOL_BWD" pg hd "1" "3" "2" "0")
+    ("INTERACT_CONCAT_FWD" hd w2 "2" "3" "1") ("INTERACT_CONCAT_BWD" cg "2" "3" "1")
+    ("INTERACT_GATHER_FWD" hd gi "3" "1" "3" "2") ("INTERACT_GATHER_BWD" gg gi "3" "1" "3" "2")
+    ("INTERACT_GATHER_DOT_FWD" hd gt gd "5" "2" "3" "3" "1" "1" "0")
+    ("INTERACT_GATHER_DOT_BWD" gdg hd gt gd "5" "2" "3" "3" "1" "1" "0")
+    ("HSTU_FWD" hq hk hv hoff "-1" "1" "4" "1" "1" "4" "0" "1.0" "2" "1" "0" "0")
+    ("HSTU_BWD" dout hq hk hv hoff "-1" "1" "4" "1" "1" "4" "0" "1.0" "2" "1" "0" "0")
+    ("HSTU_JAGGED_TO_PADDED" x off2 "1" "2" "2" "2") ("HSTU_PADDED_TO_JAGGED" xp off2 "1" "2" "2" "2")
+    ("HSTU_REL_BIAS" off3 pos ts tsw "2" "4" "2" "4" "1" "2" "5" "10")
+    ("LINALG_CHOLESKY" spd) ("LINALG_TRIANGULAR_SOLVE" tri rh) ("LINALG_LU_SOLVE" spd rh)
+    ("LINALG_INV" spd) ("LINALG_QR" la) ("LINALG_EIGH" spd) ("LINALG_SVD" la)
+    ("LINALG_DET" la) ("LINALG_TRACE" la)
+    ("FFT_1D" fftre fftim) ("IFFT_1D" fftre fftim) ("RFFT_1D" fftre)
+    ("IRFFT_1D" irf irf) ("STFT_1D" sig "4" "2")
+    ("HASH_IDS" "murmur32" "0" ids64) ("HASH_BYTES" "murmur32" "0" bo by)
+    ("HASH_BUCKET" "xxh64" "23" "997" ids64) ("HASHED_CROSS" "23" "997" ids64 ids2)
+    ("VOCAB_BUILD" ids64 "none" "1") ("VOCAB_REMAP" ids64 vtable "7" "23")
+    ("VOCAB_LOOKUP" ids64 vtable "7" "23")
+    ("DENSE_TRANSFORM" cfg ft) ("DENSE_STATS" x) ("QUANTILE_BOUNDARIES" x "4")
+    ("LIST_SLICE" ids64 bo "4" "1" "1") ("LOAD_FEATURE" "f32" "1" "0000803f")
+    ("DYN_EMB_TEARDOWN_ALL")))
+
+;; Tags for every batch-1 name are nonzero and alias nothing, including the 130 known tags.
+(def- check-batch1-tags ((seen (map i64 str)) (names (list str))) -> (map i64 str) (!actors !ffi !try !dyn)
+  (if (null names) seen
+    (let* ((verb (car names)) (tag (cpu/cpu-verb-tag verb)))
+      (check verb "nonzero unique tag"
+        (and (fx> tag 0) (or (not (map-has seen tag)) (equal (map-get seen tag) verb))) t)
+      (check-batch1-tags (put seen tag verb) (cdr names)))))
+
+;; Malformed-call parity for each stateful batch-1 name (the 11 handle-taking DYN_EMB
+;; verbs and all 10 ANN_PQ verbs): both paths must refuse nil arguments, and poison
+;; must win by name and by tag. Live handle flows run in the sequences below.
+(def- check-batch1-stateful ((reg rt/VerbRegistry) (names (list str))) -> i64 (!actors !ffi !try !dyn)
+  (if (null names) 0
+    (let* ((verb (car names)) (a (rt/rt-state-new 1)) (b (rt/rt-state-new 1))
+           (tag (cpu/cpu-verb-tag verb)))
+      (check-malformed reg a b verb tag nil nil)
+      (require-err verb (rt/verb-dispatch reg b verb nil))
+      (require-err verb (cpu/cpu-dispatch-verb a verb nil))
+      (require-err verb (cpu/cpu-dispatch-tag a tag nil))
+      (rt/rt-set-poisoned! a)
+      (rt/rt-set-poisoned! b)
+      (let* ((bad '("not-an-arg")) (want (list 'err "ERR_SESSION_POISONED" (cat "session poisoned: " verb))))
+        (check verb "legacy stateful poison" (result b 0 verb (rt/verb-dispatch reg b verb bad)) want)
+        (check verb "name stateful poison" (result a 0 verb (cpu/cpu-dispatch-verb a verb bad)) want)
+        (check verb "tag stateful poison" (result a 0 verb (cpu/cpu-dispatch-tag a tag bad)) want))
+      (rt/rt-state-destroy! a)
+      (rt/rt-state-destroy! b)
+      (+ 1 (check-batch1-stateful reg (cdr names))))))
+
+;; The 21 batch-1 verbs whose live form needs an opaque handle (all DYN_EMB except
+;; TEARDOWN_ALL, plus every ANN_PQ verb). They run through check-batch1-stateful for
+;; malformed/poison parity and through the sequences below for live handle parity.
+(def- batch1-stateful-names () -> (list str)
+  '("DYN_EMB_CREATE" "DYN_EMB_DESTROY" "DYN_EMB_FREE" "DYN_EMB_LOOKUP" "DYN_EMB_INSERT"
+    "DYN_EMB_IMPORT" "DYN_EMB_UPDATE_ADAGRAD" "DYN_EMB_BWD_ADAGRAD" "DYN_EMB_EVICT"
+    "DYN_EMB_STATS" "DYN_EMB_EXPORT"
+    "ANN_PQ_CREATE" "ANN_PQ_TRAIN" "ANN_PQ_ADD" "ANN_PQ_SEARCH" "ANN_PQ_SEARCH_FILTERED"
+    "ANN_PQ_COUNT" "ANN_PQ_DELETE" "ANN_PQ_SAVE" "ANN_PQ_LOAD" "ANN_PQ_FREE"))
+
+;; Allocate + seed one tensor for the sequence flows.
+(def- seq-tensor! ((st rt/RtState) (dt i64) (shape (list i64)) (xs (list any))) -> any !ffi
+  (let ((slot (require-ok "sequence tensor" (rt/rt-tensor-alloc! st dt shape nil))))
+    (seed! (rt/tensorslot-host-ptr slot) dt xs 0)
+    slot))
+
+;; A stateful DYN_EMB flow through one dispatcher covering CREATE, INSERT, LOOKUP,
+;; STATS, EXPORT, IMPORT, both Adagrad spellings, EVICT, DESTROY and FREE.
+(def- dyn-sequence ((reg rt/VerbRegistry) (via-static bool)) -> (list any) (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (call (if via-static
+                   (lambda ((verb str) (args (list str))) (cpu/cpu-dispatch-verb st verb args))
+                   (lambda ((verb str) (args (list str))) (rt/verb-dispatch reg st verb args))))
+         (hs (str (require-ok "DYN_EMB_CREATE"
+                    (call "DYN_EMB_CREATE" '("8" "2" "f32" "lru" "0" "7")))))
+         (h (handle-num hs 0 0))
+         (keys (seq-tensor! st (rt/DT-I64) (list 2) (list -7 4)))
+         (vals (seq-tensor! st (rt/DT-F32) (list 4) (list 1.0 2.0 3.0 4.0)))
+         (kh (str (rt/tensorslot-handle keys)))
+         (vh (str (rt/tensorslot-handle vals)))
+         (ins (require-ok "DYN_EMB_INSERT" (call "DYN_EMB_INSERT" (list hs kh vh))))
+         (stats1 (require-ok "DYN_EMB_STATS" (call "DYN_EMB_STATS" (list hs))))
+         (ids (seq-tensor! st (rt/DT-I32) (list 3) (list 999 -7 4)))
+         (offs (seq-tensor! st (rt/DT-I64) (list 2) (list 0 3)))
+         (ih (str (rt/tensorslot-handle ids)))
+         (oh (str (rt/tensorslot-handle offs)))
+         (lk (drop-handle (tensor-result st 0 (require-ok "DYN_EMB_LOOKUP"
+               (call "DYN_EMB_LOOKUP" (list hs ih oh "0" "0"))))))
+         (exp (require-ok "DYN_EMB_EXPORT" (call "DYN_EMB_EXPORT" (list hs))))
+         (exp-keys (drop-handle (tensor-result st 0 (car exp))))
+         (exp-vals (drop-handle (tensor-result st 0 (cdr exp))))
+         (imp (require-ok "DYN_EMB_IMPORT" (call "DYN_EMB_IMPORT" (list hs kh vh))))
+         (g (seq-tensor! st (rt/DT-F32) (list 2) (list 1.0 1.0)))
+         (bids (seq-tensor! st (rt/DT-I64) (list 2) (list -7 4)))
+         (bofs (seq-tensor! st (rt/DT-I32) (list 2) (list 0 2)))
+         (gh (str (rt/tensorslot-handle g)))
+         (bh (str (rt/tensorslot-handle bids)))
+         (boh (str (rt/tensorslot-handle bofs)))
+         (uga (list hs gh bh boh "0.5" "1" "0" "0"))
+         (upd (require-ok "DYN_EMB_UPDATE_ADAGRAD" (call "DYN_EMB_UPDATE_ADAGRAD" uga)))
+         (bwd (require-ok "DYN_EMB_BWD_ADAGRAD" (call "DYN_EMB_BWD_ADAGRAD" uga)))
+         (ev (require-ok "DYN_EMB_EVICT" (call "DYN_EMB_EVICT" (list hs "1"))))
+         (stats2 (require-ok "DYN_EMB_STATS" (call "DYN_EMB_STATS" (list hs))))
+         (des (require-ok "DYN_EMB_DESTROY" (call "DYN_EMB_DESTROY" (list hs))))
+         (hs2 (str (require-ok "DYN_EMB_CREATE"
+                  (call "DYN_EMB_CREATE" '("8" "2" "f32" "lru" "0" "7")))))
+         (fre (require-ok "DYN_EMB_FREE" (call "DYN_EMB_FREE" (list hs2))))
+         (td (require-ok "DYN_EMB_TEARDOWN_ALL" (call "DYN_EMB_TEARDOWN_ALL" nil))))
+    (rt/rt-state-destroy! st)
+    (list ins stats1 lk exp-keys exp-vals imp upd bwd ev stats2 des fre td)))
+
+;; A stateful ANN_PQ flow through one dispatcher covering CREATE, TRAIN, ADD, SEARCH,
+;; SEARCH_FILTERED, DELETE, COUNT, SAVE, LOAD and FREE.
+(def- ann-sequence ((reg rt/VerbRegistry) (via-static bool)) -> (list any) (!actors !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (call (if via-static
+                   (lambda ((verb str) (args (list str))) (cpu/cpu-dispatch-verb st verb args))
+                   (lambda ((verb str) (args (list str))) (rt/verb-dispatch reg st verb args))))
+         (ix (require-ok "ANN_PQ_CREATE" (call "ANN_PQ_CREATE" '("FLAT" "IP" "2"))))
+         (row (seq-tensor! st (rt/DT-F32) (list 4) (list 1.0 2.0 3.0 4.0)))
+         (rh (str (rt/tensorslot-handle row)))
+         (tr (require-ok "ANN_PQ_TRAIN" (call "ANN_PQ_TRAIN" (list (str ix) rh "2"))))
+         (ad (require-ok "ANN_PQ_ADD" (call "ANN_PQ_ADD" (list (str ix) rh "2" "none"))))
+         (q (seq-tensor! st (rt/DT-F32) (list 2) (list 1.0 2.0)))
+         (qh (str (rt/tensorslot-handle q)))
+         (se (require-ok "ANN_PQ_SEARCH" (call "ANN_PQ_SEARCH" (list (str ix) qh "1" "1"))))
+         (se-pair (s/split-ws se))
+         (se-snap (list (drop-handle (tensor-result st 0 (handle-num (car se-pair) 0 0)))
+                        (drop-handle (tensor-result st 0 (handle-num (cadr se-pair) 0 0)))))
+         (allow (seq-tensor! st (rt/DT-I64) (list 2) (list 0 1)))
+         (ah (str (rt/tensorslot-handle allow)))
+         (sef (require-ok "ANN_PQ_SEARCH_FILTERED"
+                (call "ANN_PQ_SEARCH_FILTERED" (list (str ix) qh "1" "1" (cat "allow=" ah)))))
+         (sef-pair (s/split-ws sef))
+         (sef-snap (list (drop-handle (tensor-result st 0 (handle-num (car sef-pair) 0 0)))
+                         (drop-handle (tensor-result st 0 (handle-num (cadr sef-pair) 0 0)))))
+         (cnt (require-ok "ANN_PQ_COUNT" (call "ANN_PQ_COUNT" (list (str ix)))))
+         (del (require-ok "ANN_PQ_DELETE" (call "ANN_PQ_DELETE" (list (str ix) "0"))))
+         (cnt2 (require-ok "ANN_PQ_COUNT" (call "ANN_PQ_COUNT" (list (str ix)))))
+         (pth (cat "/tmp/test_cpu_static_dispatch_ann_" (str (c-getpid)) ".bin"))
+         (sv (require-ok "ANN_PQ_SAVE" (call "ANN_PQ_SAVE" (list (str ix) pth))))
+         (ldh (require-ok "ANN_PQ_LOAD" (call "ANN_PQ_LOAD" (list pth))))
+         (ld-count (require-ok "ANN_PQ_COUNT" (call "ANN_PQ_COUNT" (list (str ldh)))))
+         (ld-free (require-ok "ANN_PQ_FREE" (call "ANN_PQ_FREE" (list (str ldh)))))
+         (free (require-ok "ANN_PQ_FREE" (call "ANN_PQ_FREE" (list (str ix)))))
+         (gone (c-remove pth)))
+    (rt/rt-state-destroy! st)
+    (list tr ad se-snap sef-snap cnt del cnt2 sv ld-count ld-free free gone)))
+
+;; Absolute sibling anchors, independent of the shared handler table: same-signature
+;; pairs with different math pin to distinct values, alias pairs must agree, and
+;; structural results (output counts) pin QR/SVD. A handler swap in either
+;; registry or direct table fails here because parity alone could not see it.
+(def- result-handle ((v any)) -> any
+  (cond ((integerp v) v)
+        ((stringp v) (handle-num v 0 0))
+        ((pairp v) (result-handle (car v)))
+        (t 0)))
+
+(def- call-elt-f32 ((st rt/RtState) (verb str) (args (list str)) (i i64)) -> f64 (!actors !ffi !try)
+  (let* ((r (require-ok verb (cpu/cpu-dispatch-verb st verb args)))
+         (slot (require-ok "anchor slot" (rt/rt-tensor-get st (result-handle r)))))
+    (ffi-read-f32 (rt/tensorslot-host-ptr slot) (fx* i 4))))
+
+(def- call-first-f32 ((st rt/RtState) (verb str) (args (list str))) -> f64 (!actors !ffi !try)
+  (let* ((r (require-ok verb (cpu/cpu-dispatch-verb st verb args)))
+         (slot (require-ok "anchor slot" (rt/rt-tensor-get st (result-handle r)))))
+    (ffi-read-f32 (rt/tensorslot-host-ptr slot) 0)))
+
+;; Normalized static result bytes for distinctness and alias checks.
+;; Compare dtype/shape/bytes only: successive outputs share no handle identity.
+(def- drop-handle ((t any)) -> any
+  (cond ((null t) nil)
+        ((pairp t) (if (integerp (car t)) (cdr t) (cons (drop-handle (car t)) (drop-handle (cdr t)))))
+        (t t)))
+
+(def- call-snap ((st rt/RtState) (verb str) (args (list str)) (base i64)) -> any (!actors !ffi !try)
+  (let ((r (cpu/cpu-dispatch-verb st verb args)))
+    (require-ok verb r)
+    (drop-handle (result st base verb r))))
+
+;; First f32 lane within 1e-6 of want.
+(def- call-near ((got f64) (want f64)) -> bool
+  (let ((d (f64- got want)))
+    (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 0.000001)))
+
+(def- check-batch1-anchors () -> i64 (!actors !ffi !try)
+  (let* ((a (rt/rt-state-new 1))
+         (hs (fixture! a (tensors) (map)))
+         (bx (map-get hs 'x)) (wargs (lambda ((xs (list any))) (wire-args xs hs nil))))
+    (check "CPU_GELU_FWD" "anchor value"
+      (call-near (call-first-f32 a "CPU_GELU_FWD" (wargs '(x))) 0.8411920070648193) t)
+    (check "CPU_SILU_FWD" "anchor value"
+      (call-near (call-first-f32 a "CPU_SILU_FWD" (wargs '(x))) 0.7310585975646973) t)
+    (check "FFT_1D" "anchor value" (f64= (call-first-f32 a "FFT_1D" (wargs '(fftre fftim))) 1.0) t)
+    (check "IFFT_1D" "anchor value" (f64= (call-first-f32 a "IFFT_1D" (wargs '(fftre fftim))) 0.25) t)
+    (check "CPU_GELU_FWD" "distinct from silu"
+      (not (equal (call-snap a "CPU_GELU_FWD" (wargs '(x)) bx) (call-snap a "CPU_SILU_FWD" (wargs '(x)) bx))) t)
+    (check "CPU_GELU_TANH_FWD" "alias identity"
+      (equal (call-snap a "CPU_GELU_TANH_FWD" (wargs '(x)) bx) (call-snap a "CPU_GELU_FWD" (wargs '(x)) bx)) t)
+    (check "CPU_CE_FWD" "alias identity"
+      (equal (call-snap a "CPU_CE_FWD" (wargs '(x idx "2" "2" "-100")) bx)
+             (call-snap a "CPU_CROSS_ENTROPY_FWD" (wargs '(x idx "2" "2" "-100")) bx)) t)
+    (check "LINALG_QR" "two outputs" (length (cadr (call-snap a "LINALG_QR" (wargs '(la)) bx))) 2)
+    (check "LINALG_SVD" "three outputs" (length (cadr (call-snap a "LINALG_SVD" (wargs '(la)) bx))) 3)
+    (check "GEMV" "first argument sensitive"
+      (not (equal (call-snap a "GEMV" (wargs '(x v2 "2" "2" "0")) bx)
+                  (call-snap a "GEMV" (wargs '(y v2 "2" "2" "0")) bx))) t)
+    (check "GEMV" "absolute value" (f64= (call-first-f32 a "GEMV" (wargs '(x v2 "2" "2" "0"))) 4.0) t)
+    (check "GEMV" "absolute value lane 1" (f64= (call-elt-f32 a "GEMV" (wargs '(x v2 "2" "2" "0")) 1) 10.0) t)
+    ;; Scale is alpha/R = 1.0/2 = 0.5, so merged W[0,0] = 1.0 + 0.5*(B A)[0,0] = 1.5;
+    ;; an unmerge (or swapped handlers) would leave 0.5, so this pins the sign.
+    (let* ((before (operand-results a bx hs '(x) nil))
+           (merged (progn (call-snap a "LORA_MERGE" (wargs '(x la lb "1.0")) bx)
+                          (operand-results a bx hs '(x) nil)))
+           (merged-first (ffi-read-f32 (rt/tensorslot-host-ptr (require-ok "anchor slot" (rt/rt-tensor-get a bx))) 0))
+           (unmerge-back (progn (call-snap a "LORA_UNMERGE" (wargs '(x la lb "1.0")) bx)
+                                (operand-results a bx hs '(x) nil))))
+      (check "LORA_MERGE" "distinct from unmerge" (and (not (equal before merged)) (not (equal merged unmerge-back))) t)
+      (check "LORA_MERGE" "merged first lane" (call-near merged-first 1.5) t))
+    (rt/rt-state-destroy! a)
+    0))
+
 (def- check-ptx () -> bool
   (let ((ptx (cast/emit-cuda-cast-ptx)))
     (check "CAST PTX" "emitted code" (and (s/contains ptx ".target sm_80") (s/contains ptx "prmt.b32")
@@ -238,7 +665,15 @@
          (st (rt/rt-state-new 1)) (unknown '("" "NO_SUCH_VERB" "CPU_BF16_GEMM_" "add" "SHUTDOWN")))
     (check "CPU" "legacy wire set" (s/sort-strings (rt/verb-names reg)) (s/sort-strings (case-names rows nil)))
     (check "CPU" "verb count" (length rows) 130)
-    (check "CPU" "unique tag count" (map-len (check-cases reg rows (map))) 130)
+    (let* ((seen (check-cases reg rows (map))) (breg (batch1-registry)) (bnames (batch1-names)))
+      (check "CPU batch 1" "legacy wire set" (s/sort-strings (rt/verb-names breg)) (s/sort-strings bnames))
+      (check "CPU batch 1" "verb count" (length bnames) 122)
+      (check "CPU batch 1" "unique tag count" (map-len (check-batch1-tags seen bnames)) 252)
+      (check "CPU batch 1" "live cases (101 generic)" (map-len (check-cases breg (batch1-cases) seen)) 231)
+      (check "CPU batch 1" "stateful malformed+poison (21)" (check-batch1-stateful breg (batch1-stateful-names)) 21)
+      (check-batch1-anchors)
+      (check "CPU batch 1" "dyn sequence (12 verbs)" (dyn-sequence breg t) (dyn-sequence breg nil))
+      (check "CPU batch 1" "ann sequence (10 verbs)" (ann-sequence breg t) (ann-sequence breg nil)))
     (check-unknown reg st unknown)
     (check "CPU" "unknown numeric tag" (result st 0 "" (cpu/cpu-dispatch-tag st 767 nil)) '(err "ERR_UNKNOWN_VERB" "767"))
     (rt/rt-set-poisoned! st)
@@ -246,5 +681,5 @@
     (rt/rt-state-destroy! st)
     (tp/cpu-pool-destroy! pool)
     (check-ptx)
-    (print "[PASS] CPU static dispatch: 130/130 success, error and poison parity; CAST PTX co-linked")
+    (print "[PASS] CPU static dispatch: 252/252 (130 original + 101 batch-1 live; 21 batch-1 stateful; anchors, poison and CAST PTX)")
     0))

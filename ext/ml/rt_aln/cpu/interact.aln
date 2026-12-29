@@ -51,8 +51,10 @@
 
 (module cpu.interact
   (import cpu.rt_iface :as rt)
-  (export register-interact-verbs! interact-verb-names
-          interact-dot-fwd-handler interact-pool-fwd-handler interact-gather-fwd-handler)
+  (export register-interact-verbs! interact-verb-names verb-tag tag-name dispatch-tag
+          interact-dot-fwd-handler interact-pool-fwd-handler interact-gather-fwd-handler
+          h-dot-bwd h-cross-fwd h-cross-bwd h-cross-v1-fwd h-cross-v1-bwd h-pool-bwd
+          h-concat-fwd h-concat-bwd h-gather-bwd h-gather-dot-fwd h-gather-dot-bwd)
 
   ;; Element counts stop here so byte offsets can't overflow the fixnum range.
   ;; Every size product goes through the division-first checks below (or the
@@ -1084,20 +1086,49 @@
           "INTERACT_GATHER_FWD" "INTERACT_GATHER_BWD"
           "INTERACT_GATHER_DOT_FWD" "INTERACT_GATHER_DOT_BWD"))
 
-  ;; Registers all interaction verbs. The registry is functional, so this
-  ;; returns the extended registry rather than changing the one passed in.
-  (def register-interact-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((r1 (rt/verb-register! reg "INTERACT_DOT_FWD" interact-dot-fwd-handler))
-           (r2 (rt/verb-register! r1 "INTERACT_DOT_BWD" h-dot-bwd))
-           (r3 (rt/verb-register! r2 "INTERACT_CROSS_FWD" h-cross-fwd))
-           (r4 (rt/verb-register! r3 "INTERACT_CROSS_BWD" h-cross-bwd))
-           (r5 (rt/verb-register! r4 "INTERACT_CROSS_V1_FWD" h-cross-v1-fwd))
-           (r6 (rt/verb-register! r5 "INTERACT_CROSS_V1_BWD" h-cross-v1-bwd))
-           (r7 (rt/verb-register! r6 "INTERACT_POOL_FWD" interact-pool-fwd-handler))
-           (r8 (rt/verb-register! r7 "INTERACT_POOL_BWD" h-pool-bwd))
-           (r9 (rt/verb-register! r8 "INTERACT_CONCAT_FWD" h-concat-fwd))
-           (r10 (rt/verb-register! r9 "INTERACT_CONCAT_BWD" h-concat-bwd))
-           (r11 (rt/verb-register! r10 "INTERACT_GATHER_FWD" interact-gather-fwd-handler))
-           (r12 (rt/verb-register! r11 "INTERACT_GATHER_BWD" h-gather-bwd))
-           (r13 (rt/verb-register! r12 "INTERACT_GATHER_DOT_FWD" h-gather-dot-fwd)))
-      (rt/verb-register! r13 "INTERACT_GATHER_DOT_BWD" h-gather-dot-bwd))))
+  ;; Exact interaction tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 13 ,mode ,key
+       ("INTERACT_DOT_FWD" (interact-dot-fwd-handler ,st ,args))
+       ("INTERACT_DOT_BWD" (h-dot-bwd ,st ,args))
+       ("INTERACT_CROSS_FWD" (h-cross-fwd ,st ,args))
+       ("INTERACT_CROSS_BWD" (h-cross-bwd ,st ,args))
+       ("INTERACT_CROSS_V1_FWD" (h-cross-v1-fwd ,st ,args))
+       ("INTERACT_CROSS_V1_BWD" (h-cross-v1-bwd ,st ,args))
+       ("INTERACT_POOL_FWD" (interact-pool-fwd-handler ,st ,args))
+       ("INTERACT_POOL_BWD" (h-pool-bwd ,st ,args))
+       ("INTERACT_CONCAT_FWD" (h-concat-fwd ,st ,args))
+       ("INTERACT_CONCAT_BWD" (h-concat-bwd ,st ,args))
+       ("INTERACT_GATHER_FWD" (interact-gather-fwd-handler ,st ,args))
+       ("INTERACT_GATHER_BWD" (h-gather-bwd ,st ,args))
+       ("INTERACT_GATHER_DOT_FWD" (h-gather-dot-fwd ,st ,args))
+       ("INTERACT_GATHER_DOT_BWD" (h-gather-dot-bwd ,st ,args))))
+
+  ;; Resolve an exact interaction verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected interaction handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Register all interaction verbs without taking ownership of the caller's registry.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-interact-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "INTERACT_DOT_FWD" interact-dot-fwd-handler))
+            (r2# (rt/verb-register! r1# "INTERACT_DOT_BWD" h-dot-bwd))
+            (r3# (rt/verb-register! r2# "INTERACT_CROSS_FWD" h-cross-fwd))
+            (r4# (rt/verb-register! r3# "INTERACT_CROSS_BWD" h-cross-bwd))
+            (r5# (rt/verb-register! r4# "INTERACT_CROSS_V1_FWD" h-cross-v1-fwd))
+            (r6# (rt/verb-register! r5# "INTERACT_CROSS_V1_BWD" h-cross-v1-bwd))
+            (r7# (rt/verb-register! r6# "INTERACT_POOL_FWD" interact-pool-fwd-handler))
+            (r8# (rt/verb-register! r7# "INTERACT_POOL_BWD" h-pool-bwd))
+            (r9# (rt/verb-register! r8# "INTERACT_CONCAT_FWD" h-concat-fwd))
+            (r10# (rt/verb-register! r9# "INTERACT_CONCAT_BWD" h-concat-bwd))
+            (r11# (rt/verb-register! r10# "INTERACT_GATHER_FWD" interact-gather-fwd-handler))
+            (r12# (rt/verb-register! r11# "INTERACT_GATHER_BWD" h-gather-bwd))
+            (r13# (rt/verb-register! r12# "INTERACT_GATHER_DOT_FWD" h-gather-dot-fwd)))
+       (rt/verb-register! r13# "INTERACT_GATHER_DOT_BWD" h-gather-dot-bwd))))

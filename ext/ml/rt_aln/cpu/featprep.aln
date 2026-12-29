@@ -24,7 +24,10 @@
 ;;; stay legal because the handlers only read them.
 (module cpu.featprep
   (import cpu.rt_iface :as rt)
-  (export register-featprep-verbs!
+  (export register-featprep-verbs! verb-tag tag-name dispatch-tag
+          verb-hash-ids verb-hash-bytes verb-hash-bucket verb-hashed-cross verb-vocab-build
+          verb-vocab-remap verb-dense-transform verb-dense-stats verb-quantile-boundaries
+          verb-list-slice verb-load-feature
           murmur3-32-id murmur3-128-id xxh64-id featprep-bucket
           featprep-log1p featprep-variance featprep-stddev)
 
@@ -1272,18 +1275,46 @@
 
   ;; --- Registration ---
 
-  ;; Registers every feature preprocessing verb, plus VOCAB_LOOKUP as an alias
-  ;; for the remap, and returns the extended registry.
-  (def register-featprep-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((reg (rt/verb-register! reg "HASH_IDS" verb-hash-ids))
-           (reg (rt/verb-register! reg "HASH_BYTES" verb-hash-bytes))
-           (reg (rt/verb-register! reg "HASH_BUCKET" verb-hash-bucket))
-           (reg (rt/verb-register! reg "HASHED_CROSS" verb-hashed-cross))
-           (reg (rt/verb-register! reg "VOCAB_BUILD" verb-vocab-build))
-           (reg (rt/verb-register! reg "VOCAB_REMAP" verb-vocab-remap))
-           (reg (rt/verb-register! reg "VOCAB_LOOKUP" verb-vocab-remap))
-           (reg (rt/verb-register! reg "DENSE_TRANSFORM" verb-dense-transform))
-           (reg (rt/verb-register! reg "DENSE_STATS" verb-dense-stats))
-           (reg (rt/verb-register! reg "QUANTILE_BOUNDARIES" verb-quantile-boundaries))
-           (reg (rt/verb-register! reg "LIST_SLICE" verb-list-slice)))
-      (rt/verb-register! reg "LOAD_FEATURE" verb-load-feature))))
+  ;; Exact feature-preprocessing tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 16 ,mode ,key
+       ("HASH_IDS" (verb-hash-ids ,st ,args))
+       ("HASH_BYTES" (verb-hash-bytes ,st ,args))
+       ("HASH_BUCKET" (verb-hash-bucket ,st ,args))
+       ("HASHED_CROSS" (verb-hashed-cross ,st ,args))
+       ("VOCAB_BUILD" (verb-vocab-build ,st ,args))
+       ("VOCAB_REMAP" (verb-vocab-remap ,st ,args))
+       ("VOCAB_LOOKUP" (verb-vocab-remap ,st ,args))
+       ("DENSE_TRANSFORM" (verb-dense-transform ,st ,args))
+       ("DENSE_STATS" (verb-dense-stats ,st ,args))
+       ("QUANTILE_BOUNDARIES" (verb-quantile-boundaries ,st ,args))
+       ("LIST_SLICE" (verb-list-slice ,st ,args))
+       ("LOAD_FEATURE" (verb-load-feature ,st ,args))))
+
+  ;; Resolve an exact feature-preprocessing verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected feature-preprocessing handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Register every feature preprocessing verb, plus VOCAB_LOOKUP as an alias for the remap,
+  ;; without taking ownership of the caller's registry. A macro, so only a program that registers verbs stores the
+  ;; effectful handlers and needs !dyn. Direct calls from cpu.static_dispatch link with code that calls untyped
+  ;; closures.
+  (defmacro register-featprep-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "HASH_IDS" verb-hash-ids))
+            (r2# (rt/verb-register! r1# "HASH_BYTES" verb-hash-bytes))
+            (r3# (rt/verb-register! r2# "HASH_BUCKET" verb-hash-bucket))
+            (r4# (rt/verb-register! r3# "HASHED_CROSS" verb-hashed-cross))
+            (r5# (rt/verb-register! r4# "VOCAB_BUILD" verb-vocab-build))
+            (r6# (rt/verb-register! r5# "VOCAB_REMAP" verb-vocab-remap))
+            (r7# (rt/verb-register! r6# "VOCAB_LOOKUP" verb-vocab-remap))
+            (r8# (rt/verb-register! r7# "DENSE_TRANSFORM" verb-dense-transform))
+            (r9# (rt/verb-register! r8# "DENSE_STATS" verb-dense-stats))
+            (r10# (rt/verb-register! r9# "QUANTILE_BOUNDARIES" verb-quantile-boundaries))
+            (r11# (rt/verb-register! r10# "LIST_SLICE" verb-list-slice)))
+       (rt/verb-register! r11# "LOAD_FEATURE" verb-load-feature))))

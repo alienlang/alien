@@ -8,7 +8,8 @@
   (import ml.num :as num)
   (import ml.philox :as ph)
   (import swiss_map :as swiss)
-  (export dispatch-dyn-emb register-dyn-emb-verbs! teardown-dyn-emb!)
+  (export dispatch-dyn-emb register-dyn-emb-verbs! teardown-dyn-emb! verb-tag tag-name dispatch-tag
+          h-create h-destroy h-lookup h-import h-update h-evict h-stats h-export h-teardown)
 
   ;; Keep the BF16 option and exact seed bits of the legacy create protocol.
   (struct Config (limit i64) (dim i64) (dtype i64) (width i64) (lfu bool) (scale f64) (seed (pair i64 i64)))
@@ -774,17 +775,45 @@
       ((equal verb "DYN_EMB_TEARDOWN_ALL") (h-teardown st args))
       (t (rt/err-val "ERR_UNKNOWN_VERB" verb))))
 
-  ;; Install exact names, including compatibility aliases and session teardown.
-  (def register-dyn-emb-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (let* ((reg (rt/verb-register! reg "DYN_EMB_CREATE" h-create))
-           (reg (rt/verb-register! reg "DYN_EMB_DESTROY" h-destroy))
-           (reg (rt/verb-register! reg "DYN_EMB_FREE" h-destroy))
-           (reg (rt/verb-register! reg "DYN_EMB_LOOKUP" h-lookup))
-           (reg (rt/verb-register! reg "DYN_EMB_INSERT" h-import))
-           (reg (rt/verb-register! reg "DYN_EMB_IMPORT" h-import))
-           (reg (rt/verb-register! reg "DYN_EMB_UPDATE_ADAGRAD" h-update))
-           (reg (rt/verb-register! reg "DYN_EMB_BWD_ADAGRAD" h-update))
-           (reg (rt/verb-register! reg "DYN_EMB_EVICT" h-evict))
-           (reg (rt/verb-register! reg "DYN_EMB_STATS" h-stats))
-           (reg (rt/verb-register! reg "DYN_EMB_EXPORT" h-export)))
-      (rt/verb-register! reg "DYN_EMB_TEARDOWN_ALL" h-teardown))))
+  ;; Exact DYN_EMB tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 17 ,mode ,key
+       ("DYN_EMB_CREATE" (h-create ,st ,args))
+       ("DYN_EMB_DESTROY" (h-destroy ,st ,args))
+       ("DYN_EMB_FREE" (h-destroy ,st ,args))
+       ("DYN_EMB_LOOKUP" (h-lookup ,st ,args))
+       ("DYN_EMB_INSERT" (h-import ,st ,args))
+       ("DYN_EMB_IMPORT" (h-import ,st ,args))
+       ("DYN_EMB_UPDATE_ADAGRAD" (h-update ,st ,args))
+       ("DYN_EMB_BWD_ADAGRAD" (h-update ,st ,args))
+       ("DYN_EMB_EVICT" (h-evict ,st ,args))
+       ("DYN_EMB_STATS" (h-stats ,st ,args))
+       ("DYN_EMB_EXPORT" (h-export ,st ,args))
+       ("DYN_EMB_TEARDOWN_ALL" (h-teardown ,st ,args))))
+
+  ;; Resolve an exact DYN_EMB verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected DYN_EMB handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Install exact names, including compatibility aliases and session teardown, without taking ownership of the
+  ;; caller's registry. A macro, so only a program that registers verbs stores the effectful handlers and needs
+  ;; !dyn. Direct calls from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-dyn-emb-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "DYN_EMB_CREATE" h-create))
+            (r2# (rt/verb-register! r1# "DYN_EMB_DESTROY" h-destroy))
+            (r3# (rt/verb-register! r2# "DYN_EMB_FREE" h-destroy))
+            (r4# (rt/verb-register! r3# "DYN_EMB_LOOKUP" h-lookup))
+            (r5# (rt/verb-register! r4# "DYN_EMB_INSERT" h-import))
+            (r6# (rt/verb-register! r5# "DYN_EMB_IMPORT" h-import))
+            (r7# (rt/verb-register! r6# "DYN_EMB_UPDATE_ADAGRAD" h-update))
+            (r8# (rt/verb-register! r7# "DYN_EMB_BWD_ADAGRAD" h-update))
+            (r9# (rt/verb-register! r8# "DYN_EMB_EVICT" h-evict))
+            (r10# (rt/verb-register! r9# "DYN_EMB_STATS" h-stats))
+            (r11# (rt/verb-register! r10# "DYN_EMB_EXPORT" h-export)))
+       (rt/verb-register! r11# "DYN_EMB_TEARDOWN_ALL" h-teardown))))

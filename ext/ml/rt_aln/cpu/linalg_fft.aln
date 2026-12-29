@@ -32,7 +32,9 @@
   (import cpu.rt_iface :as rt)
   (import macros :as m)
   (import ml.math_pure :as mp)
-  (export register-linalg-fft-verbs!)
+  (export register-linalg-fft-verbs! verb-tag tag-name dispatch-tag
+          h-cholesky h-triangular-solve h-lu-solve h-inv h-qr h-eigh h-svd h-det h-trace
+          h-fft h-ifft h-rfft h-irfft h-stft)
 
   ;; ---- Results and scratch memory ----
 
@@ -1152,20 +1154,49 @@
 
   ;; ---- Registration ----
 
-  ;; Adds the nine linear algebra and five spectral verbs, leaving other entries alone.
-  (def register-linalg-fft-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
-    (m/-> reg
-      (rt/verb-register! "LINALG_CHOLESKY" h-cholesky)
-      (rt/verb-register! "LINALG_TRIANGULAR_SOLVE" h-triangular-solve)
-      (rt/verb-register! "LINALG_LU_SOLVE" h-lu-solve)
-      (rt/verb-register! "LINALG_INV" h-inv)
-      (rt/verb-register! "LINALG_QR" h-qr)
-      (rt/verb-register! "LINALG_EIGH" h-eigh)
-      (rt/verb-register! "LINALG_SVD" h-svd)
-      (rt/verb-register! "LINALG_DET" h-det)
-      (rt/verb-register! "LINALG_TRACE" h-trace)
-      (rt/verb-register! "FFT_1D" h-fft)
-      (rt/verb-register! "IFFT_1D" h-ifft)
-      (rt/verb-register! "RFFT_1D" h-rfft)
-      (rt/verb-register! "IRFFT_1D" h-irfft)
-      (rt/verb-register! "STFT_1D" h-stft))))
+  ;; Exact linalg/FFT tags and their direct calls, separate from the compatibility registry.
+  (defmacro verbs (mode key st args)
+    `(rt/cpu-verb-case 15 ,mode ,key
+       ("LINALG_CHOLESKY" (h-cholesky ,st ,args))
+       ("LINALG_TRIANGULAR_SOLVE" (h-triangular-solve ,st ,args))
+       ("LINALG_LU_SOLVE" (h-lu-solve ,st ,args))
+       ("LINALG_INV" (h-inv ,st ,args))
+       ("LINALG_QR" (h-qr ,st ,args))
+       ("LINALG_EIGH" (h-eigh ,st ,args))
+       ("LINALG_SVD" (h-svd ,st ,args))
+       ("LINALG_DET" (h-det ,st ,args))
+       ("LINALG_TRACE" (h-trace ,st ,args))
+       ("FFT_1D" (h-fft ,st ,args))
+       ("IFFT_1D" (h-ifft ,st ,args))
+       ("RFFT_1D" (h-rfft ,st ,args))
+       ("IRFFT_1D" (h-irfft ,st ,args))
+       ("STFT_1D" (h-stft ,st ,args))))
+
+  ;; Resolve an exact linalg/FFT verb name, or 0 when not owned here.
+  (def verb-tag ((verb str)) -> i64 (verbs lookup verb nil nil))
+
+  ;; Recover the wire name for error reporting.
+  (def tag-name ((tag i64)) -> (? str) (verbs name tag nil nil))
+
+  ;; Call the selected linalg/FFT handler directly.
+  (def dispatch-tag ((st rt/RtState) (tag i64) (args (list str))) -> (pair sym any) !ffi
+    (verbs dispatch tag st args))
+
+  ;; Add the nine linear algebra and five spectral verbs without owning the caller's registry.
+  ;; A macro, so only a program that registers verbs stores the effectful handlers and needs !dyn. Direct calls
+  ;; from cpu.static_dispatch link with code that calls untyped closures.
+  (defmacro register-linalg-fft-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "LINALG_CHOLESKY" h-cholesky))
+            (r2# (rt/verb-register! r1# "LINALG_TRIANGULAR_SOLVE" h-triangular-solve))
+            (r3# (rt/verb-register! r2# "LINALG_LU_SOLVE" h-lu-solve))
+            (r4# (rt/verb-register! r3# "LINALG_INV" h-inv))
+            (r5# (rt/verb-register! r4# "LINALG_QR" h-qr))
+            (r6# (rt/verb-register! r5# "LINALG_EIGH" h-eigh))
+            (r7# (rt/verb-register! r6# "LINALG_SVD" h-svd))
+            (r8# (rt/verb-register! r7# "LINALG_DET" h-det))
+            (r9# (rt/verb-register! r8# "LINALG_TRACE" h-trace))
+            (r10# (rt/verb-register! r9# "FFT_1D" h-fft))
+            (r11# (rt/verb-register! r10# "IFFT_1D" h-ifft))
+            (r12# (rt/verb-register! r11# "RFFT_1D" h-rfft))
+            (r13# (rt/verb-register! r12# "IRFFT_1D" h-irfft)))
+       (rt/verb-register! r13# "STFT_1D" h-stft))))

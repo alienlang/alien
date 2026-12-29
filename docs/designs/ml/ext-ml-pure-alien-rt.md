@@ -636,10 +636,12 @@ Planned files: `verb_registry`, `wire_protocol`, `plan_exec`, `transport`, `core
 Dispatch maps a verb name to an integer tag and matches on it statically, so handlers stay ordinary
 definitions with their own effects and the dispatcher needs no `!dyn`.
 
-`cpu/static_dispatch.aln` has landed that shape for `130` CPU verbs in eight modules (`bf16`,
-`fast_lowbit_gemm`, `fp8`, `mt_accel`, `ops`, `quant_extra`, `tbe`, and `thread_pool`). It stores no handler
-closures, and its differential test matches the registry on `130/130` verbs for success, errors, and poison. The
-other CPU verb modules still register closures through `cpu/rt_iface.aln` and have to move to tags before that
+`cpu/static_dispatch.aln` has landed that shape for `252` CPU verbs in eighteen modules (`bf16`,
+`fast_lowbit_gemm`, `fp8`, `mt_accel`, `ops`, `quant_extra`, `tbe`, `thread_pool`, `gemm`, `cpu_fused`,
+`lora`, `moe_ssm`, `interact`, `hstu`, `linalg_fft`, `featprep`, `dyn_emb`, and `ann_pq`). It stores no handler
+closures, and its differential test matches the registry on `252/252` verbs for success, errors, and poison. The
+remaining CPU verb modules (compat, optim_sched, sampling, vision_audio and similar families outside the
+eighteen) still register closures through `cpu/rt_iface.aln` and have to move to tags before that
 adapter goes away.
 
 The Q4_0 and Q8_0 verbs of `fast_lowbit_gemm` run the SIMD leaves of `cpu/q4_simd_fast.als` when
