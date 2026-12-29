@@ -94,6 +94,18 @@
 (def- slot-take ((n i64) (acc (list i64))) -> (list i64)
   (if (fx<= n 0) acc (slot-take (fx- n 1) (cons (secret-slot-from-bytes "x") acc))))
 
+;; Length of a slot handle list (counter loop).
+(def- slot-count-100 ((hs (list i64)) (n i64)) -> i64
+  (if (null hs) n (slot-count-100 (cdr hs) (fx+ n 1))))
+
+;; True iff hs holds exactly 4093 live handles.
+(def- held-intact? ((hs (list i64))) -> bool
+  (if (not (fx= (slot-count-100 hs 0) 4093)) nil (slot-all-live? hs)))
+
+;; True iff every handle in hs is live.
+(def- slot-all-live? ((hs (list i64))) -> bool
+  (if (null hs) t (and (secret-slot-live-p (car hs)) (slot-all-live? (cdr hs)))))
+
 ;; Wipe every slot in hs.
 (def- slot-drop-all ((hs (list i64))) -> bool
   (if (null hs) t (progn (secret-slot-wipe! (car hs)) (slot-drop-all (cdr hs)))))
@@ -641,7 +653,7 @@
 ;; Slot contexts have the same sequence limits as plain contexts. The plain path is covered by
 ;; t-hpke-seq-and-roles; the slot path is tested here. Check the last allowed message,
 ;; the first refused one, that a refusal changes neither the context nor the slots, limits 0 and out of
-;; range, for both seal and open.
+;; range, seal on the sender and open on the receiver.
 (def- t-hpke-slot-seq-and-roles ((tl Tally)) -> Tally
   (let* ((s (hpke/hpke-suite 32 1 3))
          (kpr (ok-kp "slot seq dkp" (hpke/hpke-derive-keypair 32 (pat 32 7))))
@@ -664,6 +676,7 @@
          (u2 (ok-slot-step "slot seq seal2 uncapped" (hpke/hpke-slot-ctx-seal (car u1) "a2" "m2")))
          (r2 (hpke/hpke-slot-ctx-open (car r1) "a2" (cdr u2)))
          (tight1 (match (hpke/hpke-slot-ctx-with-max-seq (car s0) 1) ((res/Ok v) v) ((res/Err e) (error e))))
+         (rtight1 (match (hpke/hpke-slot-ctx-with-max-seq (car r0) 1) ((res/Ok v) v) ((res/Err e) (error e))))
          (cap0-s (match (hpke/hpke-slot-ctx-with-max-seq cs0 0) ((res/Ok v) v) ((res/Err e) (error e))))
          (cap0-r (match (hpke/hpke-slot-ctx-with-max-seq cr1 0) ((res/Ok v) v) ((res/Err e) (error e)))))
   (->> tl
@@ -676,6 +689,7 @@
     (ckb "slot sender fail-closed on seq overflow" (err-eq s2 "hpke: message limit reached (nonce sequence overflow)"))
     (ckb "slot forged at limit still limit error" (err-eq (hpke/hpke-slot-ctx-open (car r1) "a2" (cat (sub (cdr u2) 0 5) (bytes-byte (fxxor (byte (cdr u2) 5) 1)) (sub (cdr u2) 6 (len (cdr u2))))) "hpke: message limit reached (nonce sequence overflow)"))
     (ckb "slot tightened to 1 refuses message 1" (err-eq (hpke/hpke-slot-ctx-seal tight1 "a1" "m1") "hpke: message limit reached (nonce sequence overflow)"))
+    (ckb "slot receiver tightened to 1 refuses message 1" (err-eq (hpke/hpke-slot-ctx-open rtight1 "a1" (cdr s1)) "hpke: message limit reached (nonce sequence overflow)"))
     (ckb "slot receiver fail-closed on seq overflow" (err-eq r2 "hpke: message limit reached (nonce sequence overflow)"))
     (ckb "slot refused seal keeps seq and slots" (and (fx= (hpke/hpkeslotctx-seq (car s1)) 2) (hpke/hpke-slot-ctx-live? (car s1)) (err-eq (hpke/hpke-slot-ctx-seal (car s1) "a2" "m2") "hpke: message limit reached (nonce sequence overflow)")))
     (ckb "slot refused open keeps seq and slots" (and (fx= (hpke/hpkeslotctx-seq (car r1)) 2) (hpke/hpke-slot-ctx-live? (car r1)) (err-eq (hpke/hpke-slot-ctx-open (car r1) "a2" (cdr u2)) "hpke: message limit reached (nonce sequence overflow)")))
@@ -688,7 +702,7 @@
 ;; Decapsulate with an all-zero enc. RFC 9180 requires the X25519 low-order check after DH.
 ;; The check lives in crypto/x25519, so cover plain and slot plus X-Wing (not in RFC 9180),
 ;; and that a failed slot setup leaves no slot in use. X-Wing needs 1120 bytes
-;; (32 X25519 plus 1088 ML-KEM, which does not refuse zeros).
+;; (1088 ML-KEM bytes first, then 32 X25519 bytes; ML-KEM does not refuse zeros).
 (def- t-hpke-zero-enc ((tl Tally)) -> Tally
   ;; Held and probe slots are dropped when the body errors; an error ends the run.
   (let* ((held (slot-take 4093 nil)))
@@ -721,7 +735,8 @@
           (ckb "zero enc XWing plain setup refused" (err-eq plainx "crypto: low-order point"))
           (ckb "zero enc X25519 slot setup refused" (err-eq slot32 "crypto: low-order point"))
           (ckb "zero enc XWing slot setup refused" (err-eq slotx "crypto: low-order point"))
-          (ckb "zero enc slot setup leaves 3 free" good))
+          (ckb "zero enc slot setup leaves 3 free" good)
+          (ckb "zero enc held slots are really held" (held-intact? held)))
           (slot-drop-all probe)))
       (slot-drop-all held))))
 
