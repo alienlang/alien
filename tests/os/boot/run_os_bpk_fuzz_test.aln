@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/os/boot/run_os_bpk_fuzz_test.aln -- Seeded 12-decoder adversarial wire-codec fuzzer + live C11 differential parity (Wave M12)
+;;; tests/os/boot/run_os_bpk_fuzz_test.aln -- Seeded 12-decoder adversarial wire-codec fuzzer + reference parity (Wave M12)
 ;;;
 ;;; Exercises ALL 11 Boot, Packages & Keystore binary wire formats (12 decoders including TPM2 session responses) with
 ;;; deterministic seeded adversarial mutations + field-directed overflow/52-bit boundary attacks (> 3,100 hostile inputs
@@ -17,12 +17,14 @@
 ;;;  10. AOSKW1        (os.wasm_opfs_env/opfs-open-envelope, AES-256-GCM-SIV authenticated)
 ;;;  11a. TPM2-RSP     (os.keystore_tpm_wire/tpm-parse-rsp)
 ;;;  11b. TPM2-SESS    (os.keystore_tpm_wire/tpm-parse-rsp + tpm-split-session-rsp)
-;;; Plus real cross-language C11/OpenSSL differential wire parity feeding identical Alien-encoded + mutated AOSA1,
-;;; BlobRef, and HKDF-SHA256 inputs to both Alien and C11 (probing gcc/OpenSSL separately so C regressions fail closed!).
+;;; Plus differential parity on identical inputs: Alien-encoded + mutated AOSA1 against a second decoder in this file that
+;;; shares no code with os.boot_codec, and BlobRef and HKDF-SHA256 against libcrypto (bpk_openssl_driver.aln). Only the C
+;;; compiler and OpenSSL are probed, with their own tools, so a build failure of the driver or of bpk_c_ref.c is a failure.
 
 (import result :as res)
 (import str :as s)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import crypto :as c)
 (import crypto_safe :as cs)
 (import crypto_mldsa :as ml)
@@ -146,171 +148,162 @@
                   (cat name ": valid=" (str v-rc) " crashes=" (str crashes) " false_accepts=" (str facc) " cases=" (str tot)) t)))
     (cons ok tot)))
 
-;; Independent C11 + OpenSSL 3.5 differential verifier source reading Alien-generated fixtures + hostile AOSA1 corpus.
-(def- c11-diff-src () -> str
-  (cat
-    "#include <openssl/evp.h>\n#include <openssl/kdf.h>\n#include <openssl/core_names.h>\n"
-    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-    "static uint16_t u16(const uint8_t*p){return (uint16_t)p[0]|((uint16_t)p[1]<<8);}\n"
-    "static uint32_t u32(const uint8_t*p){return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);}\n"
-    "static int64_t u64_52(const uint8_t*p){uint32_t hi=u32(p+4); return hi>=1048576?-1:((int64_t)u32(p)|((int64_t)hi<<32));}\n"
-    "static int print_ok(const uint8_t*s,size_t n){for(size_t i=0;i<n;i++){if(s[i]<32||s[i]>126)return 0;}return 1;}\n"
-    "static int app_id_ok(const uint8_t*s,size_t n){\n"
-    "  if(n<3||n>96){return 0;}\n"
-    "  size_t st=0,lbs=0;\n"
-    "  for(size_t i=0;i<=n;i++){\n"
-    "    if(i==n||s[i]=='.'){ if(i==st||s[st]=='-'||s[i-1]=='-'){return 0;} lbs++; st=i+1; }\n"
-    "    else if(!((s[i]>='a'&&s[i]<='z')||(s[i]>='0'&&s[i]<='9')||s[i]=='-')){return 0;}\n"
-    "  }\n"
-    "  return lbs>=2;\n"
-    "}\n"
-    "static int aosa1_ok(const uint8_t*b, size_t n){\n"
-    "  if(n<10||n>65536||memcmp(b,\"AOSA1\\0\",6)!=0||u16(b+6)!=1){return 0;}\n"
-    "  size_t idl=u16(b+8);\n"
-    "  if(10+idl+64+2>n||!app_id_ok(b+10,idl)){return 0;}\n"
-    "  size_t q=10+idl; uint32_t chk=u32(b+q+20);\n"
-    "  if(!(chk>=64&&chk<=65536&&(chk&(chk-1))==0)){return 0;}\n"
-    "  uint8_t tm=b[q+24],sp=b[q+25],tc=b[q+58],iso=b[q+59],sc=b[q+60],sk=b[q+61];\n"
-    "  if(tm>127||sp>7||iso>2||sc>1||sk>63||!(tc==1||tc==2||tc==4||tc==8)){return 0;}\n"
-    "  size_t p=q+64; uint16_t ne=u16(b+p); p+=2;\n"
-    "  if(ne!=1||p+43>n){return 0;}\n"
-    "  uint8_t k=b[p];\n"
-    "  if(!(k==1||k==2||k==4||k==8||k==16)){return 0;}\n"
-    "  int64_t sz=u64_52(b+p+33);\n"
-    "  if(sz<1){return 0;}\n"
-    "  uint16_t sl=u16(b+p+41); p+=43;\n"
-    "  if(p+sl+13>n||!print_ok(b+p,sl)){return 0;}\n"
-    "  p+=sl;\n"
-    "  for(int i=0;i<11;i++){if(b[p+i]!=0){return 0;}}\n"
-    "  p+=11; uint16_t dl=u16(b+p); p+=2;\n"
-    "  return (dl>=1&&dl<=64&&p+dl==n&&print_ok(b+p,dl))?1:0;\n"
-    "}\n"
-    "static int sha256_one(const uint8_t*b,size_t n,uint8_t o[32]){\n"
-    "  unsigned ol=0; return EVP_Digest(b,n,o,&ol,EVP_sha256(),NULL)==1&&ol==32;\n"
-    "}\n"
-    "int main(int argc,char**argv){\n"
-    "  if(argc<4) return 2;\n"
-    "  FILE*f=fopen(argv[1],\"rb\"); if(!f) return 3;\n"
-    "  uint8_t buf[65537]; size_t n=fread(buf,1,sizeof(buf),f); int err=ferror(f); fclose(f); if(err) return 3;\n"
-    "  if(strcmp(argv[2],\"aosa1\")==0){ printf(\"%d\\n\", aosa1_ok(buf,n)); return 0; }\n"
-    "  if(strcmp(argv[2],\"blob4k\")==0){\n"
-    "    if(n>4096) return 4;\n"
-    "    uint8_t msg[4110], cid[32]; memcpy(msg,\"AOSB1\\0\",6);\n"
-    "    uint64_t L=(uint64_t)n; for(int i=0;i<8;i++){ msg[6+i]=(uint8_t)((L>>(8*i))&0xffu); }\n"
-    "    memcpy(msg+14,buf,n);\n"
-    "    if(!sha256_one(msg,14+n,cid)) return 4;\n"
-    "    for(int i=0;i<32;i++){ printf(\"%02x\",cid[i]); }\n    printf(\"\\n\"); return 0;\n"
-    "  }\n"
-    "  if(strcmp(argv[2],\"hkdf\")==0){\n"
-    "    EVP_KDF*k=EVP_KDF_fetch(NULL,\"HKDF\",NULL); EVP_KDF_CTX*c=k?EVP_KDF_CTX_new(k):NULL;\n"
-    "    uint8_t out[32]; const char*md=\"SHA256\"; const char*salt=\"alien.crypto_safe.v1\";\n"
-    "    const uint8_t info[17]={'g','c','m','-','s','i','v','2','5','6',0,'s','l','o','t','-','a'};\n"
-    "    OSSL_PARAM ps[5]={OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST,(char*)md,0),\n"
-    "      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,buf,n),\n"
-    "      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,(void*)salt,strlen(salt)),\n"
-    "      OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO,(void*)info,17),OSSL_PARAM_construct_end()};\n"
-    "    int ok=c&&EVP_KDF_derive(c,out,32,ps)==1; EVP_KDF_CTX_free(c); EVP_KDF_free(k); if(!ok) return 5;\n"
-    "    for(int i=0;i<32;i++){ printf(\"%02x\",out[i]); }\n    printf(\"\\n\"); return 0;\n"
-    "  }\n"
-    "  return 6;\n"
-    "}\n"))
+;; Little-endian u16 and u32 at p of the reference decoder.
+(def- ref-u16 ((b str) (p i64)) -> i64 (fx+ (byte b p) (fx* 256 (byte b (fx+ p 1)))))
+(def- ref-u32 ((b str) (p i64)) -> i64 (fx+ (ref-u16 b p) (fx* 65536 (ref-u16 b (fx+ p 2)))))
 
-;; Compare Alien vs C11 accept/reject verdict against expected verdict ("1" for case 0, "0" for every hostile case).
-(def- diff-aosa1-loop ((bin str) (td str) (xs (list str)) (i i64) (ok bool)) -> bool (!io !fs !exec !try)
-  (if (null xs) ok
-    (let* ((w (car xs))
-           (want (if (fx= i 0) "1" "0"))
-           (fp (sh/path-join td (cat "c" (str i) ".bin")))
-           (_w (write-file fp w))
-           (aln-v (if (res/ok-p (bc/bpk-aosa1-decode w)) "1" "0"))
-           (cr (sh/exec-cmd (list bin fp "aosa1" "-") ""))
-           (c-v (s/trim (at cr 1))))
-      (diff-aosa1-loop bin td (cdr xs) (fx+ i 1)
-                       (chk (and (fx= (at cr 0) 0) (equal aln-v want) (equal c-v want))
-                            (cat "C11 diff AOSA1 case #" (str i) ": want=" want " alien=" aln-v " c11=" c-v) ok)))))
+;; Little-endian u64 at p, or -1 when it needs more than 52 bits.
+(def- ref-u52 ((b str) (p i64)) -> i64
+  (let ((hi (ref-u32 b (fx+ p 4))))
+    (if (fx>= hi 1048576) -1 (fx+ (ref-u32 b p) (fx* hi 4294967296)))))
 
-;; Real cross-language C11/OpenSSL differential wire parity (probes gcc/OpenSSL separately so C regressions fail closed!).
-(def- test-c11-wire-parity ((root str) (aosa1-w str) (pay4k str) (cid4k str)) -> (pair bool bool) (!io !fs !fs-ro !exec !try)
-  (let* ((gcc (sh/which "gcc"))
-         (td0 (sh/mktemp-dir "bpk-cdiff"))
-         (td (if (null td0) nil (sh/realpath-existing td0))))
+;; True when bytes [i, end) of b all lie in [lo, hi].
+(def- ref-all-in-p ((b str) (i i64) (end i64) (lo i64) (hi i64)) -> bool
+  (or (fx>= i end)
+      (and (fx>= (byte b i) lo) (fx<= (byte b i) hi) (ref-all-in-p b (fx+ i 1) end lo hi))))
+
+;; True when bytes [i, end) of b are labels of a-z, 0-9 and inner hyphens, joined by dots, that make at least two labels
+;; with the n before them. The current label starts at st.
+(def- ref-labels-p ((b str) (i i64) (end i64) (st i64) (n i64)) -> bool
+  (let ((c (if (fx= i end) 46 (byte b i))))
     (cond
-      ((null gcc)
-       (progn (if (not (null td)) (sh/rm-rf td) nil)
-              (print "[SKIP] C11 differential wire parity: gcc unavailable") (cons t t)))
-      ((null td)
-       (cons (chk nil "C11 differential wire parity: mktemp-dir failed" t) nil))
-      (t (let* ((probe-c (sh/path-join td "probe.c"))
-                (probe-b (sh/path-join td "probe"))
-                (_pw (write-file probe-c
-                       (cat "#include <openssl/evp.h>\n#include <openssl/kdf.h>\n#include <openssl/core_names.h>\n"
-                            "int main(void){\n"
-                            "  uint8_t d[32], o[32], k[4]={1,2,3,4}; unsigned dl=0;\n"
-                            "  int ok_sha=(EVP_Digest(k,4,d,&dl,EVP_sha256(),NULL)==1 && dl==32);\n"
-                            "  EVP_KDF*kf=EVP_KDF_fetch(NULL,\"HKDF\",NULL); EVP_KDF_CTX*kc=kf?EVP_KDF_CTX_new(kf):NULL;\n"
-                            "  const char*md=\"SHA256\"; const char*s=\"s\"; const char*info=\"i\";\n"
-                            "  OSSL_PARAM ps[5]={OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST,(char*)md,0),\n"
-                            "    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,k,4),\n"
-                            "    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,(void*)s,1),\n"
-                            "    OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO,(void*)info,1),OSSL_PARAM_construct_end()};\n"
-                            "  int ok_kdf=(kc && EVP_KDF_derive(kc,o,32,ps)==1); EVP_KDF_CTX_free(kc); EVP_KDF_free(kf);\n"
-                            "  EVP_SIGNATURE*m=EVP_SIGNATURE_fetch(NULL,\"ML-DSA-65\",NULL); int ok_ml=(m!=NULL); EVP_SIGNATURE_free(m);\n"
-                            "  return (ok_sha && ok_kdf && ok_ml)?0:77;\n"
-                            "}\n")))
-                (pr (sh/exec-cmd (list "env" "LC_ALL=C" gcc probe-c "-lcrypto" "-o" probe-b) ""))
-                (pr-err (at pr 2))
-                (pr-miss (and (not (fx= (at pr 0) 0))
-                              (or (s/contains pr-err "openssl/evp.h: No such file")
-                                  (s/contains pr-err "openssl/kdf.h: No such file")
-                                  (s/contains pr-err "openssl/core_names.h: No such file")
-                                  (s/contains pr-err "cannot find -lcrypto")
-                                  (s/contains pr-err "unable to find library -lcrypto")
-                                  (s/contains pr-err "EVP_KDF_fetch")
-                                  (s/contains pr-err "EVP_SIGNATURE_fetch"))))
-                (pr-run (if (fx= (at pr 0) 0) (sh/exec-cmd (list probe-b) "") (vec 77 "" ""))))
-           (cond
-             ((or pr-miss (and (fx= (at pr 0) 0) (fx= (at pr-run 0) 77)))
-              (progn (sh/rm-rf td)
-                     (print "[SKIP] C11 differential wire parity: OpenSSL 3.5 (HKDF+ML-DSA-65) unavailable") (cons t t)))
-             ((not (fx= (at pr 0) 0))
-              (progn (sh/rm-rf td)
-                     (cons (chk nil (cat "C11 probe compiler/linker infrastructure error (rc=" (str (at pr 0)) "): " pr-err) t) nil)))
-             ((not (fx= (at pr-run 0) 0))
-              (progn (sh/rm-rf td)
-                     (cons (chk nil (cat "C11 probe execution infrastructure error (rc=" (str (at pr-run 0)) "): " (at pr-run 2)) t) nil)))
-             (t (let* ((dsrc (sh/path-join td "diff.c")) (dbin (sh/path-join td "diff"))
-                    (cref (sh/path-join root "bench/alien_os/bpk_c_ref.c"))
-                    (cref-b (sh/path-join td "bpk_c_ref"))
-                    (_dw (write-file dsrc (c11-diff-src)))
-                    (rc1 (sh/exec-cmd (list gcc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" dsrc "-lcrypto" "-o" dbin) ""))
-                    (rc2 (sh/exec-cmd (list gcc "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror" cref "-lcrypto" "-o" cref-b) "")))
-               (if (or (not (fx= (at rc1 0) 0)) (not (fx= (at rc2 0) 0)))
-                   (progn (sh/rm-rf td)
-                          (cons (chk nil (cat "C11 differential or bpk_c_ref.c compile regression: " (at rc1 2) (at rc2 2)) t) nil))
-                 (let* ((cases (list aosa1-w "" "X" (sub aosa1-w 0 40) (sub aosa1-w 0 (fx- (len aosa1-w) 1))
-                                     (cat aosa1-w "Z") (patch-bytes aosa1-w 0 "BAD!")
-                                     (patch-bytes aosa1-w 6 (cat (bytes-byte 2) (bytes-byte 0)))
-                                     (patch-bytes aosa1-w 10 "BAD_ID")
-                                     (patch-bytes aosa1-w 50 (cat (bytes-byte 32) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
-                                     (patch-bytes aosa1-w 50 (cat (bytes-byte 96) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
-                                     (patch-bytes aosa1-w 54 (bytes-byte 128))
-                                     (patch-bytes aosa1-w 96 (bytes-byte 3))
-                                     (patch-bytes aosa1-w 135 (bytes-byte 16))
-                                     (patch-bytes aosa1-w 136 (bytes-byte 128))
-                                     (patch-bytes aosa1-w (fx- (len aosa1-w) 1) (bytes-byte 7))
-                                     (cat aosa1-w (mk-fill 65 (fx- 65537 (len aosa1-w)) (strbuf-new 65537)))))
-                        (ok1 (diff-aosa1-loop dbin td cases 0 t))
-                        (p4f (sh/path-join td "p4.bin")) (_w4 (write-file p4f pay4k))
-                        (rb4 (sh/exec-cmd (list dbin p4f "blob4k" "-") ""))
-                        (ok2 (chk (and (fx= (at rb4 0) 0) (equal (s/trim (at rb4 1)) (bc/bpk-hex cid4k)))
-                                  (cat "C11 diff BlobRef 4KiB CID mismatch: got " (s/trim (at rb4 1))) ok1))
-                        (ikm (c/sha256 "DIFF-IKM")) (kf (sh/path-join td "k.bin")) (_wk (write-file kf ikm))
-                        (rk (sh/exec-cmd (list dbin kf "hkdf" "-") ""))
-                        (ak (bc/bpk-hex (res/ok-val (kdf/bpk-kdf-derive ikm "slot-a"))))
-                        (ok3 (chk (and (fx= (at rk 0) 0) (equal (s/trim (at rk 1)) ak))
-                                  (cat "C11 diff HKDF-SHA256 mismatch: alien=" ak " c11=" (s/trim (at rk 1))) ok2))
-                        (_rm (sh/rm-rf td)))
-                   (cons ok3 nil)))))))))))
+      ((fx= c 46)
+       (and (fx> i st) (not (fx= (byte b st) 45)) (not (fx= (byte b (fx- i 1)) 45))
+            (if (fx= i end) (fx>= n 1) (ref-labels-p b (fx+ i 1) end (fx+ i 1) (fx+ n 1)))))
+      ((or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 45))
+       (ref-labels-p b (fx+ i 1) end st n))
+      (t nil))))
+
+;; Reference check of the one-entry manifest tail at p: the entry (kind, size and name), eleven zero counts, and the display
+;; name, which ends the document.
+(def- ref-aosa1-tail-p ((b str) (p i64) (n i64)) -> bool
+  (and (fx<= (fx+ p 45) n) (fx= (ref-u16 b p) 1)
+       (not (null (member (byte b (fx+ p 2)) (list 1 2 4 8 16)))) (fx>= (ref-u52 b (fx+ p 35)) 1)
+       (let* ((q (fx+ p 45)) (z (fx+ q (ref-u16 b (fx+ p 43)))))
+         (and (fx<= (fx+ z 13) n) (ref-all-in-p b q z 32 126) (ref-all-in-p b z (fx+ z 11) 0 0)
+              (let ((dl (ref-u16 b (fx+ z 11))))
+                (and (fx>= dl 1) (fx<= dl 64) (fx= (fx+ z (fx+ 13 dl)) n) (ref-all-in-p b (fx+ z 13) n 32 126)))))))
+
+;; Second AOSA1 decoder: true when b is a canonical manifest with one entry and no resource, capability or other row, which
+;; is all that the corpus of diff-aosa1-loop holds.
+(def- ref-aosa1-p ((b str)) -> bool
+  (let ((n (len b)))
+    (and (fx>= n 10) (fx<= n 65536) (equal (sub b 0 6) (cat "AOSA1" (bytes-byte 0))) (fx= (ref-u16 b 6) 1)
+         (let* ((idl (ref-u16 b 8)) (q (fx+ 10 idl)))
+           (and (fx<= (fx+ q 66) n) (fx>= idl 3) (fx<= idl 96) (ref-labels-p b 10 q 10 0)
+                (let ((chunk (ref-u32 b (fx+ q 20))))
+                  (and (fx>= chunk 64) (fx<= chunk 65536) (fx= (fxand chunk (fx- chunk 1)) 0)))
+                (fx<= (byte b (fx+ q 24)) 127) (fx<= (byte b (fx+ q 25)) 7)
+                (not (null (member (byte b (fx+ q 58)) (list 1 2 4 8)))) (fx<= (byte b (fx+ q 59)) 2)
+                (fx<= (byte b (fx+ q 60)) 1) (fx<= (byte b (fx+ q 61)) 63)
+                (ref-aosa1-tail-p b (fx+ q 64) n))))))
+
+;; Compare the verdicts of os.boot_codec and of the reference decoder with the expected one: accept case 0, reject the rest.
+(def- diff-aosa1-loop ((xs (list str)) (i i64) (ok bool)) -> bool !io
+  (if (null xs) ok
+    (let* ((want (fx= i 0)) (aln-v (res/ok-p (bc/bpk-aosa1-decode (car xs)))) (ref-v (ref-aosa1-p (car xs))))
+      (diff-aosa1-loop (cdr xs) (fx+ i 1)
+                       (chk (and (equal aln-v want) (equal ref-v want))
+                            (cat "reference diff AOSA1 case #" (str i) ": want=" (str want) " alien=" (str aln-v)
+                                 " reference=" (str ref-v)) ok)))))
+
+;; The hostile corpus of diff-aosa1-loop behind the valid manifest w.
+(def- aosa1-corpus ((w str)) -> (list str)
+  (let ((n (len w)) (b1 (lambda ((v i64)) -> str (bytes-byte v))))
+    (list w "" "X" (sub w 0 40) (sub w 0 (fx- n 1)) (cat w "Z") (patch-bytes w 0 "BAD!")
+          (patch-bytes w 6 (cat (b1 2) (b1 0)))
+          (patch-bytes w 10 "BAD_ID")
+          (patch-bytes w 50 (cat (b1 32) (b1 0) (b1 0) (b1 0)))
+          (patch-bytes w 50 (cat (b1 96) (b1 0) (b1 0) (b1 0)))
+          (patch-bytes w 54 (b1 128))
+          (patch-bytes w 96 (b1 3))
+          (patch-bytes w 135 (b1 16))
+          (patch-bytes w 136 (b1 128))
+          (patch-bytes w (fx- n 1) (b1 7))
+          (cat w (mk-fill 65 (fx- 65537 n) (strbuf-new 65537))))))
+
+;; Compare both decoders on every single-byte change of w, from value v of byte p on. The fuzzer above accepts either verdict
+;; for such a change, so only this check sees a field limit that got weaker. Returns "" or the first difference.
+(def- diff-aosa1-bytes ((w str) (p i64) (v i64)) -> str
+  (cond
+    ((fx= p (len w)) "")
+    ((fx= v 256) (diff-aosa1-bytes w (fx+ p 1) 0))
+    (t (let* ((m (patch-bytes w p (bytes-byte v))) (aln-v (res/ok-p (bc/bpk-aosa1-decode m))))
+         (if (equal aln-v (ref-aosa1-p m)) (diff-aosa1-bytes w p (fx+ v 1))
+           (cat "byte " (str p) "=" (str v) " alien=" (str aln-v)))))))
+
+;; True when err says that an OpenSSL header or libcrypto is missing, in the words of GCC, Clang, GNU ld or lld.
+(def- openssl-missing-p ((err str)) -> bool
+  (or (and (s/contains err "openssl/") (or (s/contains err "No such file") (s/contains err "file not found")))
+      (s/contains err "cannot find -lcrypto") (s/contains err "unable to find library -lcrypto")))
+
+;; The number that macro name has in the lines of `cc -E -dM`, or -1.
+(def- macro-number ((lines (list str)) (name str)) -> i64
+  (if (null lines) -1
+    (let ((ws (s/split-ws (car lines))))
+      (if (and (fx= (length ws) 3) (equal (nth 1 ws) name))
+        (let ((v (s/parse-int-strict (nth 2 ws)))) (if (fixnump v) v -1))
+        (macro-number (cdr lines) name)))))
+
+;; Look for OpenSSL 3.5 or later with the C compiler alone, on an empty input: its headers must preprocess and libcrypto must
+;; link. No Alien tool or object takes part. Returns 'ok, 'missing or the message of another failure.
+(def- probe-openssl ((cc (list str)) (td str)) -> any !exec
+  (let* ((env (list (cons "LC_ALL" "C")))
+         (pp (sh/exec-env env
+               (append cc (list "-E" "-dM" "-include" "openssl/evp.h" "-include" "openssl/kdf.h"
+                                "-include" "openssl/core_names.h" "-x" "c" "/dev/null")) ""))
+         (ld (if (fx= (at pp 0) 0)
+               (sh/exec-env env (append cc (list "-shared" "-x" "c" "/dev/null" "-x" "none" "-lcrypto"
+                                                 "-o" (sh/path-join td "probe.so"))) "")
+               pp))
+         (lines (s/split-lines (at pp 1)))
+         (major (macro-number lines "OPENSSL_VERSION_MAJOR")))
+    (cond
+      ((not (fx= (at ld 0) 0))
+       (if (openssl-missing-p (at ld 2)) 'missing (cat "rc=" (str (at ld 0)) ": " (at ld 2))))
+      ((or (fx> major 3) (and (fx= major 3) (fx>= (macro-number lines "OPENSSL_VERSION_MINOR") 5))) 'ok)
+      (t 'missing))))
+
+;; Run one mode of the driver on data and compare its line with want.
+(def- diff-openssl ((exe str) (td str) (mode str) (data str) (want str) (prev bool)) -> bool (!io !fs !exec)
+  (let* ((fp (sh/path-join td (cat mode ".bin"))) (_w (write-file fp data))
+         (r (sh/exec-cmd (list exe fp mode) "")))
+    (chk (and (fx= (at r 0) 0) (equal (at r 1) (cat want "\n")))
+         (cat "libcrypto diff " mode ": alien=" want " libcrypto=" (s/trim (at r 1)) " rc=" (str (at r 0)) " " (at r 2)) prev)))
+
+;; Build the libcrypto driver and the C benchmark twin bench/alien_os/bpk_c_ref.c (which must keep compiling), then compare
+;; the content id of the 4 KiB blob and one derived key.
+(def- test-openssl-parity ((root str) (cc (list str)) (td str) (pay4k str) (cid4k str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((obj (sh/path-join td "driver.o")) (exe (sh/path-join td "driver")) (ikm (c/sha256 "DIFF-IKM"))
+         (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (ch/host-target) "-O2" "--verify-ir"
+                                "--file" (sh/path-join root "tests/os/boot/bpk_openssl_driver.aln") "--out-obj" obj) ""))
+         (r2 (if (fx= (at r1 0) 0) (sh/exec-cmd (append cc (list obj "-lcrypto" "-lm" "-lpthread" "-o" exe)) "") r1))
+         (r3 (sh/exec-cmd (append cc (list "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                           (sh/path-join root "bench/alien_os/bpk_c_ref.c") "-lcrypto"
+                                           "-o" (sh/path-join td "bpk_c_ref"))) ""))
+         (ok1 (chk (fx= (at r2 0) 0) (cat "libcrypto driver build: " (at r2 1) (at r2 2)) t))
+         (ok2 (chk (fx= (at r3 0) 0) (cat "bpk_c_ref.c compile regression: " (at r3 2)) ok1)))
+    (if (not ok2) nil
+      (diff-openssl exe td "hkdf" ikm (bc/bpk-hex (res/ok-val (kdf/bpk-kdf-derive ikm "slot-a")))
+                    (diff-openssl exe td "blob4k" pay4k (bc/bpk-hex cid4k) t)))))
+
+;; Reference parity: the AOSA1 corpus on every host, and libcrypto where a C compiler and OpenSSL 3.5 are present. Returns
+;; (ok . skipped).
+(def- test-reference-parity ((root str) (aosa1-w str) (pay4k str) (cid4k str)) -> (pair bool bool)
+  (!io !fs !fs-ro !exec !try)
+  (let* ((d (diff-aosa1-bytes aosa1-w 0 0))
+         (ok (diff-aosa1-loop (aosa1-corpus aosa1-w) 0 (chk (equal d "") (cat "reference diff AOSA1: " d) t)))
+         (cc (ch/cc-command)))
+    (if (null cc)
+      (progn (print "[SKIP] libcrypto parity: C compiler not found") (cons ok t))
+      (sh/with-temp-dir "bpk-cdiff"
+        (lambda ((td str)) -> (pair bool bool)
+          (let ((found (probe-openssl cc td)))
+            (cond
+              ((eq found 'ok) (cons (and (test-openssl-parity root cc td pay4k cid4k) ok) nil))
+              ((eq found 'missing)
+               (progn (print "[SKIP] libcrypto parity: OpenSSL 3.5 headers or libcrypto not found") (cons ok t)))
+              (t (cons (chk nil (cat "OpenSSL probe with the C compiler failed: " (str found)) ok) nil)))))))))
 
 ;; Execute pkg-bin with args under `timeout 10` when timeout is present on PATH (preflighted once).
 (def- run-pkg-cmd ((to-bin (? str)) (pkg-bin str) (args (list str))) -> i64 !exec
@@ -494,7 +487,7 @@
              (_rm (sh/rm-rf td)))
         (cons ok2 (if (null mkf-bin) 74 75))))))
 
-;; Build all 12 canonical golden fixtures + field-directed overflow vectors and fuzz every decoder + C11 differential parity + CLI fuzzer.
+;; Build all 12 canonical golden fixtures + field-directed overflow vectors and fuzz every decoder + reference parity + CLI fuzzer.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
          (z32 (bc/bpk-zero32)) (ff4 (mk-fill 255 4 (strbuf-new 4)))
@@ -596,15 +589,15 @@
                      (res/err-p (tw/tpm-split-session-rsp valid-0h 576460752303423488))
                      (equal (tw/tpm-kdfa-sha256 "k" "L" "u" "v" 1152921504606846975) ""))
                 "TPM2 wire 61-bit wraparound OOB/handle-count/KDFa seals" t))
-         (c11 (test-c11-wire-parity root aosa1-w pay4k cid4k))
+         (refs (test-reference-parity root aosa1-w pay4k cid4k))
          (cli-fz (fuzz-alien-pkg-cli root aosa1-w aosu1-w aost1-w aosi1-w aospr1-w aosupd1-w aosuf1-w aoskw1-w))
          (ok (and (car f1) (car f2) (car f3) (car f4) (car f5) (car f6)
-                  (car f7) (car f8) (car f9) (car f10) (car f11a) (car f11b) tpm-61b-ok (car c11) (car cli-fz)))
+                  (car f7) (car f8) (car f9) (car f10) (car f11a) (car f11b) tpm-61b-ok (car refs) (car cli-fz)))
          (tot (fx+ (cdr f1) (fx+ (cdr f2) (fx+ (cdr f3) (fx+ (cdr f4) (fx+ (cdr f5)
                 (fx+ (cdr f6) (fx+ (cdr f7) (fx+ (cdr f8) (fx+ (cdr f9)
                   (fx+ (cdr f10) (fx+ (cdr f11a) (fx+ (cdr f11b) (cdr cli-fz)))))))))))))))
     (cond
       ((not ok) 1)
-      ((cdr c11)
-       (progn (print (cat "[PASS-WITH-SKIPS] run_os_bpk_fuzz_test: 12/12 wire decoders + build/alien-pkg CLI fuzzed (" (str tot) " hostile inputs, 0 crashes, 0 false accepts); C11 diff parity skipped")) 0))
-      (t (progn (print (cat "[PASS] run_os_bpk_fuzz_test: 12/12 wire decoders + build/alien-pkg CLI (8 positive + " (str (cdr cli-fz)) " hostile runs) fuzzed (" (str tot) " hostile inputs, 0 crashes, 0 false accepts) + live C11/OpenSSL differential wire parity OK")) 0)))))
+      ((cdr refs)
+       (progn (print (cat "[PASS-WITH-SKIPS] run_os_bpk_fuzz_test: 12/12 wire decoders + build/alien-pkg CLI fuzzed (" (str tot) " hostile inputs, 0 crashes, 0 false accepts); libcrypto parity skipped")) 0))
+      (t (progn (print (cat "[PASS] run_os_bpk_fuzz_test: 12/12 wire decoders + build/alien-pkg CLI (8 positive + " (str (cdr cli-fz)) " hostile runs) fuzzed (" (str tot) " hostile inputs, 0 crashes, 0 false accepts) + reference decoder and libcrypto parity OK")) 0)))))

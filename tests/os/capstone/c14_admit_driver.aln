@@ -1,0 +1,96 @@
+;;; tests/os/capstone/c14_admit_driver.aln -- Calls the native cap_dyn_pkg_admit leaf for run_os_capstone_dyn_pkg_test.aln.
+;;; Usage: c14_admit_driver FLOOR_SVN
+;;; Compares the leaf with a second decision model on eight named packages at the live TPM floor and on 10,000 seeded records.
+;;; Prints the verdicts of the named packages. Exit 5 or 6 on a difference, 7 for bad arguments, and 8 when fewer than 1000
+;;; records were admitted, because the comparison would then say little.
+
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c leaf-admit "cap_dyn_pkg_admit" ((record c-ptr) (n i64)) -> i64)
+
+;; Fields of a record, in order: signature ok, Merkle root ok, package SVN, floor SVN, requested capabilities, allowed
+;; capabilities, package class, highest domain class, hardware frozen, AOSW4 bound.
+(type Fields (vec int))
+
+;; Second model of the decision: 1 admits a record of n bytes and 0 denies it.
+(def- model-admit ((r Fields) (n i64)) -> i64
+  (let ((within (lambda ((lo int) (x int) (hi int)) -> bool (and (<= lo x) (<= x hi)))))
+    (if (and (fx>= n 80) (= (at r 8) 0) (= (at r 0) 1) (= (at r 1) 1) (= (at r 9) 1)
+             (>= (at r 3) 0) (>= (at r 2) (at r 3))
+             (>= (at r 4) 0) (>= (at r 5) 0) (= (u64-and (at r 4) (u64-not (at r 5))) 0)
+             (within 0 (at r 6) 3) (within 0 (at r 7) 3) (<= (at r 6) (at r 7)))
+      1 0)))
+
+;; First n bytes of record r in a block of exactly that size, so that Memcheck sees any read past them.
+(def- native-admit ((r Fields) (n i64)) -> i64 !ffi
+  (let* ((whole (ffi-alloc-buf 80)) (p (c-malloc (if (fx= n 0) 1 n))))
+    (if (ffi-ptr-null? p) (error "malloc failed") nil)
+    (put-fields whole r 0)
+    (if (fx> n 0) (ffi-copy-at p 0 whole 0 n) nil)
+    (let ((got (leaf-admit p n)))
+      (c-free p)
+      (ffi-free-buf whole 80)
+      got)))
+(def- put-fields ((p int) (r Fields) (i i64)) -> i64 !ffi
+  (if (fx= i 10) 0
+    (progn (ffi-write-i64 p (fx* i 8) (at r i)) (put-fields p r (fx+ i 1)))))
+
+;; An admissible package at floor f, and one change for each reason to deny it.
+(def- named ((f i64)) -> (list (pair str Fields))
+  (let ((ok (vec 1 1 f f 5 7 1 2 0 1)))
+    (list (cons "pos" ok) (cons "neg_svn" (vec-set ok 2 (fx- f 1))) (cons "neg_sig" (vec-set ok 0 0))
+          (cons "neg_mk" (vec-set ok 1 0)) (cons "neg_aosw" (vec-set ok 9 0)) (cons "neg_cap" (vec-set ok 4 8))
+          (cons "neg_cls" (vec-set ok 6 3)) (cons "neg_hwf" (vec-set ok 8 1)))))
+
+;; Verdict text of the named packages, or "" after a difference, which goes to stderr.
+(def- run-named ((cs (list (pair str Fields))) (acc str)) -> str (!io !ffi)
+  (if (null cs) acc
+    (let ((got (native-admit (cdr (car cs)) 80)))
+      (if (= got (model-admit (cdr (car cs)) 80))
+        (run-named (cdr cs) (cat acc (car (car cs)) "=" (str got) " "))
+        (progn (print-err (cat "matrix mismatch " (car (car cs)) " got=" (str got))) "")))))
+
+;; One step of xorshift64*.
+(def- next ((st int)) -> int
+  (let* ((a (u64-xor st (u64-shr st 12))) (b (u64-xor a (u64-shl a 25)))) (u64-xor b (u64-shr b 27))))
+
+;; Ten fields from -2 to 13 and the state after them.
+(def- random-fields ((st int) (i i64) (acc (list int))) -> (pair int Fields)
+  (if (fx= i 10) (cons st (apply vec (reverse acc)))
+    (let ((s1 (next st)))
+      (random-fields s1 (fx+ i 1) (cons (- (u64-rem (u64* s1 2685821657736338717) 16) 2) acc)))))
+
+;; Record i: every even one is admissible, and the last two hold the extreme values of each field.
+(def- shaped ((r Fields) (i i64) (st int)) -> Fields
+  (let* ((min64 -9223372036854775808) (max64 9223372036854775807) (cls (fxmod i 4)) (floor (fxmod i 5))
+         (even (if (fx= (fxmod i 2) 1) r
+                 (vec 1 1 (fx+ floor (fxmod i 4)) floor (u64-and st 2147483647) 2147483647
+                      (if (fx> cls 0) (fx- cls 1) 0) cls 0 1))))
+    (cond
+      ((fx= i 9998) (vec-set (vec-set (vec-set (vec-set even 2 min64) 3 0) 4 4611686018427387904) 5 max64))
+      ((fx= i 9999) (vec 1 1 max64 max64 max64 max64 3 3 0 1))
+      (t even))))
+
+;; Compares records i to 9999. Every seventeenth has fewer than 80 bytes. Returns the number admitted, or -1 after a
+;; difference.
+(def- run-random ((i i64) (st int) (admits i64)) -> i64 (!io !ffi)
+  (if (fx= i 10000) admits
+    (let* ((g (random-fields st 0 nil)) (r (shaped (cdr g) i (car g)))
+           (n (if (fx= (fxmod i 17) 0) (fxmod i 80) 80)) (got (native-admit r n)) (want (model-admit r n)))
+      (if (= got want)
+        (run-random (fx+ i 1) (car g) (fx+ admits want))
+        (progn (print-err (cat "fuzz mismatch " (str i) " got=" (str got) " exp=" (str want))) -1)))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv)))
+         (f (if (fx= (length args) 1) (s/parse-int-strict (car args)) nil)))
+    (if (not (fixnump f)) 7
+      (let* ((named-text (run-named (named f) ""))
+             (admits (if (equal named-text "") 0 (run-random 0 11400714819323198485 0))))
+        (cond
+          ((equal named-text "") 5)
+          ((fx< admits 0) 6)
+          ((fx< admits 1000) (progn (print-err (cat "too few admits: " (str admits))) 8))
+          (t (progn (print (cat named-text "fuzz=10000/10000")) 0)))))))

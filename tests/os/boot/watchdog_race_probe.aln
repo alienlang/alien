@@ -1,0 +1,31 @@
+;;; tests/os/boot/watchdog_race_probe.aln -- Checks watchdog_race_shim.als without KVM, through ioctl on a bad descriptor.
+;;; Usage: LD_PRELOAD=watchdog-race-shim.so watchdog_race_probe ignore|default
+;;;   ignore  : SIGALRM is ignored. Only the first KVM_RUN may fire the shim, it must cancel the armed alarm, and every call
+;;;             must still reach the kernel and fail with EBADF. Exit 0, or the number of the first failed check.
+;;;   default : SIGALRM keeps its default action, so the first KVM_RUN must end the process with that signal.
+
+(extern-c c-ioctl "ioctl" ((fd i32) (req u64) (arg u64)) -> i32)
+(extern-c c-alarm "alarm" ((secs u32)) -> u32)
+(extern-c c-signal "signal" ((sig i32) (handler u64)) -> u64)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+
+;; True when ioctl req on descriptor -1 returns -1 with errno EBADF (9).
+(def- bad-fd-p ((req i64)) -> bool !ffi
+  (ffi-write-i32 (c-errno) 0 0)
+  (and (= (c-ioctl -1 req 0) -1) (= (ffi-read-i32 (c-errno) 0) 9)))
+
+;; 44672 is KVM_RUN and 44544 is KVM_GET_API_VERSION. alarm(0) returns the seconds that were left.
+(def- probe ((ignore bool)) -> i64 !ffi
+  (c-signal 14 (if ignore 1 0))
+  (c-alarm 100)
+  (cond
+    ((not (bad-fd-p 44544)) 1)
+    ((= (c-alarm 100) 0) 2)
+    ((not (bad-fd-p 44672)) 3)
+    ((not (= (c-alarm 100) 0)) 4)
+    ((not (bad-fd-p 44672)) 5)
+    ((= (c-alarm 0) 0) 6)
+    (t 0)))
+
+(def main () -> i64 (!io !ffi)
+  (probe (equal (cdr (sys-argv)) (list "ignore"))))
