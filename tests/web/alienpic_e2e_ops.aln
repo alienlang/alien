@@ -30,7 +30,7 @@
                   (b/jeq (b/rp (list "ent" 1 "el")) el-expr))))
 
   ;; Find first [id, rec] whose committed node matches pred over (id, rec, node).
-  (def- find-node-by-bind ((as str) (bk i64) (bv i64) (bmin i64) (bmax i64) (nk i64)) -> (list any)
+  (def- find-node-by-bind ((as str) (bk i64) (bv any) (bmin i64) (bmax i64) (nk i64)) -> (list any)
     (let* ((bk-s (str bk))
            (v-expr (b/jor (list (b/ropt (list "ent" 1 "node" "b" bk-s)) 0)))
            (b-pred (if (fx>= bmin 0)
@@ -531,6 +531,45 @@
                 (cons "sameLike" (b/jor (list (b/ropt (list "_lik" 1 "el" "textContent")) "")))))
         (step-nav-pop "meta"))))
 
+  ;; Swipe photos 0 to 63 to save them, which fills the list of the page. Then swipe each one off, compare its card with
+  ;; the store, and swipe it back. The page doesn't get the answers of the store here: they would hide a photo it kept.
+  (def- step-full-saves () -> (list any)
+    (let* ((find (append
+                   (list (b/s-set (list "_feed" 1 "el") "scrollTop" (b/jmul (b/r "_p") 390))
+                         (b/s-call0 (list "_feed" 1 "el" "dispatchEvent") (list (b/jmap (list (cons "type" "scroll"))))))
+                   (flush-steps 0)
+                   (find-node-by-bind "_row" 11 (b/jadd 500000 (b/r "_p")) -1 -1 -1)))
+           (swipe (append
+                    (list (b/s-call "_ep" (list "host" "epoch") nil)
+                          (b/s-call0 (list "host" "enqueue")
+                            (list (b/jmap (list (cons "kind" 11) (cons "target" (b/rp (list "_row" 0)))
+                                                (cons "handler" (b/jadd 500000 (b/r "_p"))) (cons "arg0" -1200) (cons "arg1" 1)
+                                                (cons "arg2" 0) (cons "arg3" (b/r "_ep")) (cons "arg4" 120))))))
+                    (flush-steps 0)))
+           (card (b/s-call "_txt" (list "_row" 1 "el" "collectText") nil))
+           ;; The card shows "* #12" for a saved photo 12, and "#12" for another one.
+           (want (lambda ((saved any))
+                   (list card
+                         (b/s-call "_sv" (list "dbSess" "state") nil)
+                         (b/s-let "_got" (b/jlist (list (b/jinc (b/r "_txt") "* #") (b/jinc (b/rp (list "_sv" "saved")) (b/r "_p")))))
+                         (b/s-if (b/jne (b/jstr (b/r "_got")) (b/jstr (b/jlist (list saved saved))))
+                           (list (b/s-push "_stuck" (b/jlist (list (b/r "_p") saved (b/r "_got"))))))))))
+      (append
+        (find-node-by-bind "_feed" 12 2 -1 -1 -1)
+        (list
+          (b/s-let "_enq" (b/jbind (list "host" "enqueue")))
+          (b/s-set "host" "enqueue"
+            (b/jfn (list "e") (list (b/s-if (b/jne (b/rp (list "e" "kind")) 18) (list (b/s-call0 "_enq" (list (b/r "e"))))))
+              (b/jundef)))
+          (b/s-let "_stuck" (b/jvec))
+          ;; Earlier flows saved some, and photo 1 before the store was there.
+          (b/s-for "_p" 0 64
+            (append find (list card (b/s-if (b/jinc (b/r "_txt") "* #") swipe)) swipe (want (b/jt))))
+          (b/s-call "_full" (list "dbSess" "state") nil)
+          (b/s-for "_p" 0 64 (append find swipe (want (b/jf)) swipe (want (b/jt))))
+          (b/s-call "_again" (list "dbSess" "state") nil)
+          (b/s-del "host" "enqueue")))))
+
   ;; Build Flows 28..62 (viewport/kbd through AlienDB + destroy + bridge hardening).
   (def- flows-part-b ((assets-rel str)) -> (list any)
     (list
@@ -596,10 +635,13 @@
         (snap-out (b/rp (list "env" "mount")) "full"
           (list (cons "before" (b/r "_bef")) (cons "ar" (b/r "_ar")) (cons "bad" (b/r "_bad"))
                 (cons "after" (b/r "_aft")) (cons "k1" (b/r "_k1")) (cons "k2" (b/r "_k2")) (cons "empty" (b/r "_emp")))))
-      ;; 60: destroy
-      (list (b/s-let "_f" (b/jlen (b/r "faults")))
-            (b/s-call0 (list "host" "destroy") nil)
-            (b/s-outs (list (cons "ok" (b/jt)) (cons "faults" (b/r "_f")))))
+      ;; 60: a full list of saves, then destroy
+      (append
+        (step-full-saves)
+        (list (b/s-let "_f" (b/jlen (b/r "faults")))
+              (b/s-call0 (list "host" "destroy") nil)
+              (b/s-outs (list (cons "ok" (b/jt)) (cons "faults" (b/r "_f")) (cons "stuck" (b/r "_stuck"))
+                              (cons "full" (b/jlen (b/rp (list "_full" "saved")))) (cons "again" (b/jlen (b/rp (list "_again" "saved"))))))))
       ;; 61..62: alienpic_db.wasm bridge hardening (fake faulty cores, then real routing)
       (step-db-hardening-fakes)
       (step-db-hardening-real)))
