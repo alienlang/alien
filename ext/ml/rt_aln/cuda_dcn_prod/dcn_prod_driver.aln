@@ -103,8 +103,8 @@
       (make-session backend stream (put (map) stream 1) 1 (map) 0 nil 0 0 nil nil nil nil nil 0 nil)))
 
   ;; Registers a tensor. A device tensor needs a range inside the address space that holds all its elements. Gives
-  ;; nil for a null handle, an unknown dtype or a bad range. dtype-bytes of cuda_runtime doesn't fit here: it gives 4
-  ;; for an unknown dtype and for bool.
+  ;; nil for a null handle, an unknown dtype or a bad range. The local width table matches cuda_runtime dtype-bytes
+  ;; exactly (0 for an unknown dtype, 1 for bool); the local call keeps the fixnump guard and i64 width.
   (def bind-tensor ((s Session) (h int) (ptr int) (nbytes int) (numel int) (dtype int) (cuda bool)) -> (? Session)
     (let ((size (if (fixnump dtype) (oc/dtype-size dtype) 0)))
       (if (and (handle? h) (> size 0) (>= numel 0) (>= nbytes (* numel size)) (or (not cuda) (span? ptr nbytes)))
