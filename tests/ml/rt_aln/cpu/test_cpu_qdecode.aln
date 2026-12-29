@@ -4,6 +4,7 @@
 ;;; weights, and the decode fixtures are small enough to predict by hand.
 (import cpu.rt_iface :as rt)
 (import cpu.qdecode :as qd)
+(import cpu.compat_tensor_quant :as tq)
 
 ;; Fixture plumbing the confined verb must refuse to follow.
 (extern-c c-getpid "getpid" () -> i32)
@@ -246,6 +247,44 @@
         (check-eq "pack survives its source"
                   (ffi-read-u32 (rt/tensorslot-host-ptr out) 0)
                   (ffi-read-u32 (rt/tensorslot-host-ptr again) 0))))))
+
+;; Dispatch a compat verb (without the QDECODE_ prefix) and keep its handle.
+(def- crun ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)))
+    -> rt/TensorSlot (!ffi !dyn)
+  (ok (rt/rt-tensor-get st (ok (rt/verb-dispatch reg st verb args)))))
+
+;; Byte-level QD_PACK layout checks for the two ggml formats: packed chunks sit
+;; at 64-byte strides, and every packed Q8_0 code carries a +128 bias. The
+;; fixtures are chosen so each expectation holds by hand: x = (1, -2, ..., -8)
+;; quantizes with scale 8/127 to codes (16, -32, 48, -64, 79, -95, 111, -127).
+(def- test-qd-pack-layout ((st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((reg (tq/register-compat-tensor-quant-verbs! (rt/verb-registry-new)))
+         (x (alloc st (rt/DT-F32) (list 1 32)))
+         (y (alloc st (rt/DT-F32) (list 1 32))))
+    (putfs! x (list 1.0 -2.0 3.0 -4.0 5.0 -6.0 7.0 -8.0) 0)
+    (putfs! y (list 8.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0) 0)
+    (let* ((raw (crun reg st "QD_QUANTIZE" (list "ggml_q8_0" (handle x) "1" "32")))
+           (pack (crun reg st "QD_PACK_W" (list "ggml_q8_0" (handle raw) "1" "32" "0")))
+           (rp (rt/tensorslot-host-ptr raw)) (wp (rt/tensorslot-host-ptr pack)))
+      ;; Chunk 0 is the +128 bias of the codes at byte 2..5.
+      (check-bytes "q8 pack chunk0" pack (list 144 96 176 64) 0)
+      ;; Chunk 1 sits at byte 64, not right behind the first chunk.
+      (check-bytes "q8 pack chunk1" pack (list 207 33 239 1) 64)
+      ;; The scale tensor holds the raw binary16 scale at the panel lane.
+      (let ((ps (crun reg st "QD_PACK_S" (list "ggml_q8_0" (handle raw) "1" "32" "0"))))
+        (check-eq "q8 pack scale lo" (ffi-read-u8 rp 0) (ffi-read-u8 (rt/tensorslot-host-ptr ps) 0))
+        (check-eq "q8 pack scale hi" (ffi-read-u8 rp 1) (ffi-read-u8 (rt/tensorslot-host-ptr ps) 1))))
+    ;; Q4_0 nibble chunks move verbatim, so every 4-byte chunk should recur
+    ;; at the matching 64-byte stride (byte 64 holds the raw byte 6).
+    (let* ((raw (crun reg st "QD_QUANTIZE" (list "ggml_q4_0" (handle y) "1" "32")))
+           (pack (crun reg st "QD_PACK_W" (list "ggml_q4_0" (handle raw) "1" "32" "0")))
+           (rp (rt/tensorslot-host-ptr raw)) (wp (rt/tensorslot-host-ptr pack)))
+      (check-eq "q4 pack chunk0" (ffi-read-u8 rp 2) (ffi-read-u8 wp 0))
+      (check-eq "q4 pack stride" (ffi-read-u8 rp 6) (ffi-read-u8 wp 64))
+      (check-eq "q4 pack stride2" (ffi-read-u8 rp 7) (ffi-read-u8 wp 65))
+      (check-eq "q4 pack stride3" (ffi-read-u8 rp 8) (ffi-read-u8 wp 66))
+      (check-eq "q4 pack stride4" (ffi-read-u8 rp 9) (ffi-read-u8 wp 67)))
+    0))
 
 ;; Copy tensor bytes into a string buffer.
 (def- push-bytes! ((sb !strbuf) (p i64) (i i64) (n i64)) -> !strbuf !ffi
@@ -814,6 +853,7 @@
     (check-eq "registered verb count" 7 (length (rt/verb-names reg)))
     (test-f16)
     (test-known-blocks reg st)
+(test-qd-pack-layout st)
     (pipeline-case reg st "q8_0" 3 17 65 0.02)
     (pipeline-case reg st "q4_0" 3 17 65 0.27)
     (pipeline-case reg st "q4_g32" 3 17 65 0.17)
