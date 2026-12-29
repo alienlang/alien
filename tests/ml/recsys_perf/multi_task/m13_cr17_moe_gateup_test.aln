@@ -14,8 +14,9 @@
 ;;;   * Alternating A/B/A CUDA Graph replay (forward + backward) verifying A2 == A1 bit-identical
 ;;;     and zero GPU handle leaks.
 ;;;   * Live 719 trap guards across all 5 new kernel families -> ERR_SESSION_POISONED.
-;;;   * Private-temp-dir CUDA driver-API alignment probe verifying all 5 unaligned scalar-fallback
-;;;     paths (+2B bf16/f16, +4B f32) match aligned outputs bit-identically + odd-byte 719 traps.
+;;;   * CUDA driver-API alignment probe (w55_pure_drivers/align_probe.aln) verifying all 5 unaligned scalar-fallback
+;;;     paths (+2B bf16/f16, +4B f32) match aligned outputs bit-identically + odd-byte 719 traps. Without a GPU the
+;;;     same probe runs against a strict stand-in for libcuda, under Valgrind, and must make the recorded calls.
 ;;;   * Batched-replay sanity timing (no per-iter free RPC inside timed window).
 ;;; Gate 3 (ALIEN_CR17_SANITIZE=1):
 ;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors).
@@ -26,6 +27,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml_common_helpers :as mh)
+(import multi_task.w55_pure_drivers.native_build :as nb)
 (import ml_recsys_perf_common_pure_helpers :only (gen-f32))
 (import ml_recsys_perf_math_pure_helpers :only (my-sqrt rel-l2-f64))
 (import ml_recsys_perf_pure_helpers :only (cpu-prefix! dt-tol dummy-refs f32->f64-loop f64-exp f64-sig f64<= i32-eq ref-best-e))
@@ -641,142 +643,96 @@
   t)
 
 ;; ---------------------------------------------------------------------------
-;; Gate 2d-align: Private-temp-dir CUDA driver-API alignment & odd-byte trap probe
+;; Gate 2d-align: CUDA driver-API alignment & odd-byte trap probe (w55_pure_drivers/align_probe.aln)
 ;; ---------------------------------------------------------------------------
 
-;; First half of self-contained C driver-API alignment probe (dlopen libcuda.so.1).
-(def- probe-c-part1 () -> str
-  (string-join
-    (list
-      "#include <dlfcn.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "typedef unsigned long long DP;"
-      "static int (*pInit)(unsigned);"
-      "static int (*pDevGet)(int*, int);"
-      "static int (*pCtxCr)(void**, unsigned, int);"
-      "static int (*pModLd)(void**, const void*);"
-      "static int (*pGetFn)(void**, void*, const char*);"
-      "static int (*pAlloc)(DP*, size_t);"
-      "static int (*pFree)(DP);"
-      "static int (*pH2D)(DP, const void*, size_t);"
-      "static int (*pD2H)(void*, DP, size_t);"
-      "static int (*pMemset)(DP, unsigned char, size_t);"
-      "static int (*pLaunch)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);"
-      "static int (*pSync)(void);"
-      "static void *load_lib(void){"
-      "  void *h = dlopen(\"libcuda.so.1\", RTLD_LAZY);"
-      "  if (!h) h = dlopen(\"libcuda.so\", RTLD_LAZY);"
-      "  if (!h) { fprintf(stderr, \"dlopen libcuda failed\\n\"); exit(10); }"
-      "  pInit=dlsym(h,\"cuInit\"); pDevGet=dlsym(h,\"cuDeviceGet\"); pCtxCr=dlsym(h,\"cuCtxCreate_v2\");"
-      "  pModLd=dlsym(h,\"cuModuleLoadData\"); pGetFn=dlsym(h,\"cuModuleGetFunction\");"
-      "  pAlloc=dlsym(h,\"cuMemAlloc_v2\"); pFree=dlsym(h,\"cuMemFree_v2\");"
-      "  pH2D=dlsym(h,\"cuMemcpyHtoD_v2\"); pD2H=dlsym(h,\"cuMemcpyDtoH_v2\");"
-      "  pMemset=dlsym(h,\"cuMemsetD8_v2\"); pLaunch=dlsym(h,\"cuLaunchKernel\");"
-      "  pSync=dlsym(h,\"cuCtxSynchronize\"); return h; }"
-      "static char *read_all(const char *p){"
-      "  FILE *f=fopen(p,\"rb\"); if(!f) exit(11); fseek(f,0,SEEK_END); long n=ftell(f); rewind(f);"
-      "  char *b=malloc((size_t)n+1); if(fread(b,1,(size_t)n,f)!=(size_t)n) exit(12); b[n]=0; fclose(f); return b; }"
-      "static void fill_vals(unsigned char *buf, size_t n, int esz){"
-      "  if (esz==4){ float *f=(float*)buf; for(size_t i=0;i<n;i++) f[i]=0.25f*(float)((int)(i%7)-3); }"
-      "  else { uint16_t *h=(uint16_t*)buf; for(size_t i=0;i<n;i++) h[i]=(uint16_t)(0x3c00+(i%16)); } }")
-    "\n"))
+;; One probe run: mode, kernel kind, element type, and the words and hash of its calls to the stand-in driver. The unmodified
+;; C program that align_probe.aln replaced made exactly these calls.
+(struct AlignRow (mode str) (kind i64) (dt sym) (words i64) (hash int))
 
-;; Second half of self-contained C driver-API alignment probe.
-(def- probe-c-part2 () -> str
-  (string-join
-    (list
-      "static int run_one(void *fn, int kind, int esz, size_t off, unsigned char *out, size_t *out_b){"
-      "  DP a=0,b=0,c=0,d=0; int rc=0;"
-      "  uint32_t M=8,H=16,T=4,D=16,K=2,E=4,C=4,TK=16,inR=16;"
-      "  uint64_t l0,l1,l2,l3; DP p0,p1,p2,p3;"
-      "  unsigned char hbuf[4096];"
-      "  if (kind==0){"
-      "    pAlloc(&a, 256*esz+32); pAlloc(&b, 128*esz+32); fill_vals(hbuf,256,esz);"
-      "    pH2D(a+off, hbuf, 256*esz); pMemset(b, 0xAB, 128*esz+32);"
-      "    p0=a+off; p1=b+off; l0=256; l1=128;"
-      "    void *ps[]={&p0,&l0,&p1,&l1,&M,&H};"
-      "    rc=pLaunch(fn,1,1,1,128,1,1,0,0,ps,0); if(!rc) rc=pSync();"
-      "    *out_b=128*esz; if(!rc&&out) pD2H(out, p1, *out_b); pFree(a); pFree(b); return rc; }"
-      "  if (kind==1){"
-      "    pAlloc(&a,256*esz+32); pAlloc(&b,128*esz+32); pAlloc(&c,256*esz+32);"
-      "    fill_vals(hbuf,256,esz); pH2D(a+off,hbuf,256*esz); pH2D(b+off,hbuf,128*esz); pMemset(c,0xAB,256*esz+32);"
-      "    p0=a+off; p1=b+off; p2=c+off; l0=256; l1=128; l2=256;"
-      "    void *ps[]={&p0,&l0,&p1,&l1,&p2,&l2,&M,&H};"
-      "    rc=pLaunch(fn,1,1,1,128,1,1,0,0,ps,0); if(!rc) rc=pSync();"
-      "    *out_b=256*esz; if(!rc&&out) pD2H(out, p2, *out_b); pFree(a); pFree(b); pFree(c); return rc; }"
-      "  if (kind==2){"
-      "    int32_t sidx[8]={0,1,2,4,5,12,13,14}, cnt[4]={3,2,0,3};"
-      "    pAlloc(&a,64*esz+32); pAlloc(&b,64); pAlloc(&c,64); pAlloc(&d,256*esz+32);"
-      "    fill_vals(hbuf,64,esz); pH2D(a+off,hbuf,64*esz); pH2D(b,sidx,32); pH2D(c,cnt,16); pMemset(d,0xAB,256*esz+32);"
-      "    p0=a+off; p1=b; p2=c; p3=d+off; l0=64; l1=8; l2=4; l3=256;"
-      "    void *ps[]={&p0,&l0,&p1,&l1,&p2,&l2,&p3,&l3,&T,&D,&K,&E,&C};"
-      "    rc=pLaunch(fn,24,1,1,128,1,1,0,0,ps,0); if(!rc) rc=pSync();"
-      "    *out_b=256*esz; if(!rc&&out) pD2H(out, p3, *out_b); pFree(a); pFree(b); pFree(c); pFree(d); return rc; }"
-      "  if (kind==3){"
-      "    int32_t sidx[8]={0,1,2,-1,5,12,-1,14}; float ws[8]={0.6f,0.4f,0.7f,0.3f,0.5f,0.5f,0.8f,0.2f};"
-      "    pAlloc(&a,256*esz+32); pAlloc(&b,64); pAlloc(&c,64); pAlloc(&d,64*esz+32);"
-      "    fill_vals(hbuf,256,esz); pH2D(a+off,hbuf,256*esz); pH2D(b,sidx,32); pH2D(c,ws,32); pMemset(d,0xAB,64*esz+32);"
-      "    p0=a+off; p1=b; p2=c; p3=d+off; l0=256; l1=8; l2=8; l3=64;"
-      "    void *ps[]={&p0,&l0,&p1,&l1,&p2,&l2,&p3,&l3,&T,&D,&K,&inR};"
-      "    rc=pLaunch(fn,1,1,1,128,1,1,0,0,ps,0); if(!rc) rc=pSync();"
-      "    *out_b=64*esz; if(!rc&&out) pD2H(out, p3, *out_b); pFree(a); pFree(b); pFree(c); pFree(d); return rc; }"
-      "  pAlloc(&a,64); pAlloc(&b,128); pAlloc(&c,64); pAlloc(&d,128);"
-      "  pMemset(a,0,64); pMemset(b,0,128); pMemset(c,0,64); pMemset(d,0,128);"
-      "  p0=a+off; p1=b; p2=c; p3=d; l0=4; l1=16; l2=5; l3=16; uint32_t cap8=8;"
-      "  void *ps[]={&p0,&l0,&p1,&l1,&p2,&l2,&p3,&l3,&TK,&E,&cap8};"
-      "  rc=pLaunch(fn,1,1,1,256,1,1,0,0,ps,0); if(!rc) rc=pSync();"
-      "  pFree(a); pFree(b); pFree(c); pFree(d); return rc; }"
-      "int main(int argc, char **argv){"
-      "  if (argc<6) return 1;"
-      "  load_lib(); int dev=0; void *ctx=0,*mod=0,*fn=0;"
-      "  if(pInit(0)||pDevGet(&dev,0)||pCtxCr(&ctx,0,dev)) return 13;"
-      "  char *ptx=read_all(argv[2]);"
-      "  if(pModLd(&mod,ptx)||pGetFn(&fn,mod,argv[3])) return 14;"
-      "  int kind=atoi(argv[4]), esz=atoi(argv[5]); size_t nb=0;"
-      "  if (strcmp(argv[1],\"trap\")==0){ int rc=run_one(fn,kind,esz,1,0,&nb);"
-      "    if(rc==719) return 0; fprintf(stderr,\"trap expected 719 got %d\\n\",rc); return 3; }"
-      "  unsigned char o0[4096], o1[4096];"
-      "  if(run_one(fn,kind,esz,0,o0,&nb)!=0) return 4;"
-      "  if(run_one(fn,kind,esz,(size_t)esz,o1,&nb)!=0) return 5;"
-      "  if(memcmp(o0,o1,nb)!=0){ fprintf(stderr,\"unaligned mismatch\\n\"); return 2; }"
-      "  if(kind==2){ for(size_t i=0;i<nb;i++) if(o1[i]==0xAB){ fprintf(stderr,\"sentinel left\\n\"); return 6; } }"
-      "  return 0; }")
-    "\n"))
+;; Entry name and PTX of kernel kind for type dt.
+(def- align-kernel ((kind i64) (dt sym)) -> (pair str str)
+  (cond ((fx= kind 0) (cons (mg/moe-swiglu-split-name dt) (mg/moe-swiglu-split-ptx dt)))
+        ((fx= kind 1) (cons (mg/moe-swiglu-split-bwd-name dt) (mg/moe-swiglu-split-bwd-ptx dt)))
+        ((fx= kind 2) (cons (mg/moe-permute-scatter-zero-name dt) (mg/moe-permute-scatter-zero-ptx dt)))
+        ((fx= kind 3) (cons (mg/moe-unpermute-fast-name dt) (mg/moe-unpermute-fast-ptx dt)))
+        (t (cons (mg/moe-fast-scan-slots-name) (mg/moe-fast-scan-slots-ptx)))))
 
-;; Runs one alignment or odd-byte trap check using the compiled private-temp-dir probe.
-(def- run-probe-one! ((bin str) (dir str) (mode str) (nm str) (ptx str) (kind i64) (esz i64)) -> bool (!fs !exec !try)
-  (let* ((ptx-p (sh/path-join dir (cat "prb_" nm ".ptx")))
-         (_w (write-file ptx-p ptx))
-         (r (sh/exec-cmd (list bin mode ptx-p nm (str kind) (str esz)) "")))
-    (check (cat "align-probe " mode " " nm " rc=" (str (at r 0)) " err=" (at r 2)) (fx= (at r 0) 0))
+;; Unaligned scalar-fallback runs for every type, then an odd-byte trap for every kernel.
+(def- align-rows () -> (list AlignRow)
+  (list
+    (make-alignrow "unalign" 0 'f32 120 3611500796529613330)
+    (make-alignrow "unalign" 1 'f32 148 788599663770281201)
+    (make-alignrow "unalign" 2 'f32 182 6756931866969008088)
+    (make-alignrow "unalign" 3 'f32 180 5713185809754769635)
+    (make-alignrow "unalign" 0 'bf16 120 10104707917859638828)
+    (make-alignrow "unalign" 1 'bf16 148 9267252613475353751)
+    (make-alignrow "unalign" 2 'bf16 182 5072358121875450815)
+    (make-alignrow "unalign" 3 'bf16 180 2121748234354790671)
+    (make-alignrow "unalign" 0 'f16 120 9319248748546294173)
+    (make-alignrow "unalign" 1 'f16 148 7903585178564459420)
+    (make-alignrow "unalign" 2 'f16 182 11829765846929240534)
+    (make-alignrow "unalign" 3 'f16 180 3197947367597623564)
+    (make-alignrow "trap" 0 'f32 66 7044627412474042182)
+    (make-alignrow "trap" 1 'bf16 80 12823933324010960722)
+    (make-alignrow "trap" 2 'bf16 97 17267053621101609328)
+    (make-alignrow "trap" 3 'f16 96 8064302191807463883)
+    (make-alignrow "trap" 4 'f32 95 14485882506916821235)))
+
+;; Runs the probe bin on row r with note before its PTX. Under the stand-in, want ends the output of a run that succeeds, or
+;; is the message of one that must fail.
+(def- run-align-row! ((bin str) (dir str) (stand-in bool) (r AlignRow) (note str) (want str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((k (align-kernel (alignrow-kind r) (alignrow-dt r))) (path (sh/path-join dir "align_probe.ptx"))
+         (_w (write-file path (cat note (cdr k))))
+         (out (nb/run-checked! (if stand-in (nb/library-env dir) nil) (if (and stand-in (equal note "")) dir "")
+                (list bin (alignrow-mode r) path (car k) (str (alignrow-kind r)) (if (eq (alignrow-dt r) 'f32) "4" "2")))))
+    (check (cat "align-probe " (alignrow-mode r) " " (car k) " " note "rc=" (str (at out 0)) " out=" (at out 1) " err=" (at out 2))
+           (if (equal note "") (and (fx= (at out 0) 0) (or (not stand-in) (equal (s/trim (at out 1)) want)))
+             (and (not (fx= (at out 0) 0)) (s/contains (at out 2) want))))))
+
+;; Runs every row.
+(def- run-align-rows! ((bin str) (dir str) (stand-in bool) (rows (list AlignRow))) -> bool (!fs !fs-ro !exec !try)
+  (if (null rows) t
+    (let ((r (car rows)))
+      (run-align-row! bin dir stand-in r "" (cat "calls " (str (alignrow-words r)) " " (str (alignrow-hash r))))
+      (run-align-rows! bin dir stand-in (cdr rows)))))
+
+;; Builds the probe in dir, or returns "" after saying why it can't.
+(def- build-align-probe! ((dir str)) -> str (!io !fs-ro !exec !try)
+  (let* ((cc (str (or (sh/which "cc") (sh/which "gcc") "")))
+         (target (nb/cuda-target)))
+    (cond
+      ((equal cc "") (print "[SKIP] Gate 2d-align: cc/gcc not found") "")
+      ((null target) (print "[SKIP] Gate 2d-align: CUDA has no driver for this host") "")
+      (t
+       (let ((src "tests/ml/recsys_perf/multi_task/w55_pure_drivers/") (obj (sh/path-join dir "align_probe.o")) (mock (sh/path-join dir "mock_cuda.o")))
+         (nb/compile! (str target) (cat src "mock_cuda.als") mock (list "-O2" "--allow-static-mut" "--allow-extern-c"))
+         (nb/link! cc (list "-shared" mock) (sh/path-join dir "libcuda.so.1"))
+         (nb/compile! (str target) (cat src "align_probe.aln") obj (list "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/recsys_perf"))
+         (nb/link! cc (list obj) (sh/path-join dir "align_probe")))))))
+
+;; Runs the probe against the stand-in driver: every row makes the recorded calls, and the probe notices a kernel that reads
+;; stale data, leaves an output byte alone or doesn't trap, and a download that is one byte short at either end.
+(def- test-align-stand-in! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((odd (lambda ((mode str) (note str) (want str))
+               (run-align-row! bin dir t (make-alignrow mode 2 'bf16 0 0) (cat "//fault:" note "\n") want))))
+    (run-align-rows! bin dir t (align-rows))
+    (odd "unalign" "stale" "unaligned mismatch")
+    (odd "unalign" "sentinel" "sentinel left")
+    (odd "trap" "notrap" "trap expected 719 got 0")
+    (odd "unalign" "nofirst" "unaligned mismatch")
+    (odd "unalign" "nolast" "unaligned mismatch")
+    (if (null (sh/which "valgrind")) (print "[SKIP] Gate 2d-align Valgrind Memcheck: valgrind not found") nil)
+    (print "[PASS] Gate 2d-align stand-in: 17 probe runs make the recorded driver calls, 3 broken kernels and 2 short downloads are caught")
     t))
 
-;; Runs unaligned scalar-fallback bit-exact checks and odd-byte 719 trap checks via private temp dir.
-(def- test-align-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc (let ((p (sh/which "cc"))) (if (not (null p)) p (let ((g (sh/which "gcc"))) (if (not (null g)) g ""))))))
-    (if (equal cc "")
-      (progn (print "[SKIP] Gate 2d-align: cc/gcc not found") t)
-      (let* ((src-p (sh/path-join dir "align_probe.c"))
-             (bin-p (sh/path-join dir "align_probe"))
-             (_w (write-file src-p (cat (probe-c-part1) "\n" (probe-c-part2) "\n")))
-             (rc (sh/exec-cmd (list cc "-O2" src-p "-ldl" "-o" bin-p) "")))
-        (check (cat "compile align_probe failed: " (at rc 2)) (fx= (at rc 0) 0))
-        (run-dts! (list 'f32 'bf16 'f16) (lambda ((dt sym))
-          (let ((esz (if (eq dt 'f32) 4 2)))
-            (run-probe-one! bin-p dir "unalign" (mg/moe-swiglu-split-name dt) (mg/moe-swiglu-split-ptx dt) 0 esz)
-            (run-probe-one! bin-p dir "unalign" (mg/moe-swiglu-split-bwd-name dt) (mg/moe-swiglu-split-bwd-ptx dt) 1 esz)
-            (run-probe-one! bin-p dir "unalign" (mg/moe-permute-scatter-zero-name dt) (mg/moe-permute-scatter-zero-ptx dt) 2 esz)
-            (run-probe-one! bin-p dir "unalign" (mg/moe-unpermute-fast-name dt) (mg/moe-unpermute-fast-ptx dt) 3 esz))))
-        (run-probe-one! bin-p dir "trap" (mg/moe-swiglu-split-name 'f32) (mg/moe-swiglu-split-ptx 'f32) 0 4)
-        (run-probe-one! bin-p dir "trap" (mg/moe-swiglu-split-bwd-name 'bf16) (mg/moe-swiglu-split-bwd-ptx 'bf16) 1 2)
-        (run-probe-one! bin-p dir "trap" (mg/moe-permute-scatter-zero-name 'bf16) (mg/moe-permute-scatter-zero-ptx 'bf16) 2 2)
-        (run-probe-one! bin-p dir "trap" (mg/moe-unpermute-fast-name 'f16) (mg/moe-unpermute-fast-ptx 'f16) 3 2)
-        (run-probe-one! bin-p dir "trap" (mg/moe-fast-scan-slots-name) (mg/moe-fast-scan-slots-ptx) 4 4)
-        (print "[PASS] Gate 2d-align: all 5 unaligned scalar-fallback paths bit-identical (+2B/+4B) + odd-byte 719 traps")
-        t))))
+;; Runs unaligned scalar-fallback bit-exact checks and odd-byte 719 trap checks on the GPU.
+(def- test-align-probe! ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (equal bin "") t
+    (progn
+      (run-align-rows! bin dir nil (align-rows))
+      (print "[PASS] Gate 2d-align: all 5 unaligned scalar-fallback paths bit-identical (+2B/+4B) + odd-byte 719 traps")
+      t)))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2e: Batched-replay sanity timing (no per-iter free RPC in timed window)
@@ -868,11 +824,8 @@
 ;; Entry point
 ;; ---------------------------------------------------------------------------
 
-;; Runs all gates inside dir (invoked under xa-try so main always cleans up dir).
-(def- run-all-gates! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
-  (gate1a-caps!)
-  (gate1b-fail-closed!)
-  (gate1c-ptxas! dir)
+;; Gates 2 and 3, which need a GPU. probe is the alignment probe, or "" on hosts that can't build it.
+(def- run-gpu-gates! ((dir str) (probe str)) -> any (!io !fs !fs-ro !net !exec !try)
   (if (and (mh/cuda-masked-p) (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
     (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
     (let* ((bin (mh/daemon-bin))
@@ -889,8 +842,17 @@
           (bench-suite! sess)
           (rt/rt-stop sess)
           (test-traps! launcher)
-          (test-align-probe! dir)
-          (gate3! dir bin)))))
+          (test-align-probe! probe dir)
+          (gate3! dir bin))))))
+
+;; Runs all gates inside dir (invoked under xa-try so main always cleans up dir).
+(def- run-all-gates! ((dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (gate1a-caps!)
+  (gate1b-fail-closed!)
+  (gate1c-ptxas! dir)
+  (let ((probe (build-align-probe! dir)))
+    (if (equal probe "") nil (test-align-stand-in! probe dir))
+    (run-gpu-gates! dir probe))
   0)
 
 ;; Main test entrypoint (always removes private temp dir on both success and error exits).

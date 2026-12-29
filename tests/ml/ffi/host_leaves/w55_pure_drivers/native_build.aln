@@ -1,0 +1,59 @@
+;;; Builds and runs the native programs of this directory: Alien drivers, Typed Alien-S leaves and headers of ext/ml.
+
+(module w55_pure_drivers.native_build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (export Kit kit-alien kit-cc kit-target kit-tmp host-kit driver! header! drop-unused link! run!)
+
+  ;; The compilers, the --target of this host and the scratch directory.
+  (struct Kit (alien str) (cc str) (target str) (tmp str))
+
+  ;; A kit for this host. A host that Alien has no native target for is an error.
+  (def host-kit ((alien str) (cc str) (tmp str)) -> Kit !exec
+    (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+      (make-kit alien cc
+        (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux")
+              ((equal host "Darwin arm64") "aarch64-apple-darwin") (t (error (cat "no native Alien target for " host))))
+        tmp)))
+
+  ;; Runs argv and returns out. Any other end than status 0 is an error.
+  (def- must-run! ((argv (list str)) (out str)) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) out (error (cat "building " out " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Compiles src, an Alien driver or a verified Typed Alien-S file, to an object in the scratch directory.
+  (def driver! ((k Kit) (src str)) -> str !exec
+    (let ((obj (sh/path-join (kit-tmp k) (cat (sh/basename src) ".o"))))
+      (must-run! (append (list (kit-alien k) "--target" (kit-target k) "-O2" "--file" src "--out-obj" obj)
+                         (if (s/ends-with src ".als") (list "--allow-static-mut" "--verify-ir")
+                           (list "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi/host_leaves" "--lib-dir" "tests/ml/runtime_leaves")))
+                 obj)))
+
+  ;; Compiles headers of ext/ml with C compiler cc to the object name. The functions in them lose static and inline, so that a
+  ;; driver can call them, and get new names from the "old=new" pairs, because Alien reserves the prefix rt_.
+  (def header! ((k Kit) (cc str) (name str) (headers (list str)) (renames (list str)) (flags (list str))) -> str !exec
+    (let ((obj (sh/path-join (kit-tmp k) name)))
+      (must-run! (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-Dstatic=" "-Dinline=")
+                         (prefixed "-D" renames) flags (options "-include" headers) (list "-x" "c" "-c" "/dev/null" "-o" obj))
+                 obj)))
+  ;; xs with prefix p.
+  (def- prefixed ((p str) (xs (list str))) -> (list str) (if (null xs) nil (cons (cat p (car xs)) (prefixed p (cdr xs)))))
+  ;; Option o before each of xs.
+  (def- options ((o str) (xs (list str))) -> (list str) (if (null xs) nil (cons o (cons (car xs) (options o (cdr xs))))))
+
+  ;; Linker option that drops the functions a driver doesn't reach, with what they call outside the headers.
+  (def drop-unused ((k Kit)) -> str (if (equal (kit-target k) "aarch64-apple-darwin") "-Wl,-dead_strip" "-Wl,--gc-sections"))
+
+  ;; Links args to the program name.
+  (def link! ((k Kit) (name str) (args (list str))) -> str !exec
+    (let ((exe (sh/path-join (kit-tmp k) name)))
+      (must-run! (append (list (kit-cc k)) args (list "-o" exe "-lm" "-pthread")) exe)))
+
+  ;; Runs argv, under Valgrind's leak check when it is there.
+  (def run! ((k Kit) (argv (list str))) -> (vec any) (!fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (sh/exec-cmd (if (null vg) argv
+                     (vgs/valgrind-argv (str vg) (kit-tmp k)
+                       (append (list "-q" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                                 "--errors-for-leak-kinds=all") argv))) ""))))

@@ -1,0 +1,359 @@
+;;; Checks the freestanding W4E leaves (Metal dispatch, JBA, SM90A WGMMA, FlashB128, LoRA, MLA FP8, Llama-4, Omni Talker and
+;;; Sparse24) and rs_as_emb_name through their C ABI. The half conversions of ext/ml/rt_common.h, built with trapping UBSan
+;;; under the names c_f16_to_f32 and c_f32_to_f16, are the reference for the casts.
+;;;
+;;; Every buffer is a heap block of the size that the leaf is told, so Valgrind sees an access past it.
+
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c parse-dev "w4e_as_mtl_parse_dev" ((s c-ptr) (n i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c sanitize "w4e_as_mtl_sanitize_name" ((b c-ptr) (n i64)) -> i64)
+(extern-c verb-id "w4e_as_mtl_verb_id" ((s c-ptr) (n i64)) -> i64)
+(extern-c ids-ok "w4e_as_mtl_embed_ids_ok" ((p c-ptr) (n i64) (t i64) (v i64) (kind i64)) -> i64)
+(extern-c copy3d "w4e_as_mtl_copy3d_check" ((c c-ptr) (cl i64) (se i64) (de i64)) -> i64)
+(extern-c copy-extents "w4e_as_mtl_copy_extents" ((c c-ptr) (cl i64) (src i64) (dst i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c wire-schema "w4e_as_mtl_wire_schema" ((op i64)) -> i64)
+(extern-c status-class "w4e_as_mtl_status_class" ((status i64) (vulkan i64)) -> i64)
+(extern-c vk-plan "w4e_as_mtl_vk_plan" ((op i64) (p c-ptr) (pl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c mtl-plan "w4e_as_mtl_plan_op" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c cpu-cast "w4e_as_mtl_cpu_cast" ((s c-ptr) (sl i64) (d c-ptr) (dl i64) (n i64) (to16 i64)) -> i64)
+(extern-c embed4 "w4e_as_mtl_cpu_embed4" ((t c-ptr) (tl i64) (i c-ptr) (il i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c embed8 "w4e_as_mtl_cpu_embed8" ((t c-ptr) (tl i64) (i c-ptr) (il i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c jba-format "w4e_as_jba_fmt_id" ((s c-ptr) (n i64)) -> i64)
+(extern-c jba-grid "w4e_as_jba_grid_ok" ((b i64) (c i64) (l i64) (t i64)) -> i64)
+(extern-c jba-scan "w4e_as_jba_scan_chunk" ((b c-ptr) (bl i64) (s c-ptr) (sl i64)) -> i64)
+(extern-c jba-bmm "w4e_as_jba_plan_bmm" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c sm90-smem "w4e_as_sm90_smem" ((kind i64) (f i64) (hd i64)) -> i64)
+(extern-c sm90-jagged "w4e_as_sm90_plan_jagged" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c sm90-dense "w4e_as_sm90_plan_dense" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c fb128-bf16 "w4e_as_fb128_plan_bf16" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c fb128-cap "w4e_as_fb128_retire_cap" ((c i64)) -> i64)
+(extern-c lora-grid "w4e_as_lora_grid256" ((n i64)) -> i64)
+(extern-c lora-qlora "w4e_as_lora_plan_qlora" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c lora-sgmv "w4e_as_lora_plan_sgmv" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c mla-plan "w4e_as_mla_plan_op" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c l4-prefix "w4e_as_l4_prefix_ok" ((s c-ptr) (n i64)) -> i64)
+(extern-c l4-plan "w4e_as_l4_plan_op" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c ot-plan "w4e_as_ot_plan_op" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c sp24-plan "w4e_as_sp24_plan_op" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)
+(extern-c put-hex8 "rs_as_put_hex8" ((v i64) (d c-ptr) (dl i64) (pos i64)) -> i64)
+(extern-c emb-name "rs_as_emb_name" ((p c-ptr) (pl i64) (d c-ptr) (dl i64)) -> i64)
+(extern-c c-widen "c_f16_to_f32" ((h i32)) -> f32)
+(extern-c c-narrow "c_f32_to_f16" ((x f32)) -> i32)
+
+;; ---- Requests, slots and results ----
+
+;; n words that are zero except for the (index value) pairs in vs.
+(def- words ((n i64) (vs (list (list int)))) -> int !ffi
+  (let ((p (k/zbuf (fx* 8 n)))) (k/each (v vs) (k/w! p (car v) (nth 1 v))) p))
+
+;; n tensor slots of 40 bytes: address, elements, bytes, allocated bytes, type and flags. Slots past the rows are zero.
+(def- slots ((n i64) (rows (list (list any)))) -> int !ffi
+  (let ((p (k/zbuf (fx* 40 n))))
+    (k/times (i 0 (len rows))
+      (let ((r (nth i rows)))
+        (k/times (j 0 4) (k/w! p (fx+ (fx* 5 i) j) (nth j r)))
+        (k/w32! p (fx+ (fx* 10 i) 8) (nth 4 r))
+        (k/w32! p (fx+ (fx* 10 i) 9) (nth 5 r))))
+    p))
+
+;; 11 slots with two buffers of 1,024 elements. The first one wraps around the address space.
+(def- wrapping-slots () -> int !ffi (slots 11 '((18446744073709551607 1024 4096 0 2 3) (65536 1024 4096 0 2 3))))
+
+;; Runs planner f on a request, slots and a buffer for its result. Checks the status and the (index value) words of the result.
+(def- planned ((what str) (f (fn (int int int int int int) int !ffi)) (req int) (sl int) (nout i64) (rc int)
+               (want (list (list int)))) -> bool !ffi
+  (let* ((o (k/dirty (fx* 8 nout) 165)) (got (f req (k/size req) sl (k/size sl) o (fx* 8 nout))))
+    (k/chk! (cat what ": status " (str got)) (= got rc))
+    (k/each (w want) (k/chk! (cat what ": word " (str (car w)) " is " (str (k/w o (car w)))) (= (k/w o (car w)) (nth 1 w))))))
+
+;; (plan! name leaf request slots result-words status want): planned for a leaf that takes slots.
+(defmacro plan! (what f &rest xs)
+  `(planned ,what (lambda ((r int) (rl int) (s int) (sl int) (o int) (ol int)) -> int (,f r rl s sl o ol)) ,@xs))
+;; (plan3! name leaf request result-words status want): the same for a leaf without slots.
+(defmacro plan3! (what f req &rest xs)
+  `(planned ,what (lambda ((r int) (rl int) (s int) (sl int) (o int) (ol int)) -> int (,f r rl o ol)) ,req 0 ,@xs))
+
+;; ---- Metal dispatch ----
+
+;; Device names, sanitized names and verb ids.
+(def- check-names () -> bool !ffi
+  (k/each (r '(("cpu" 0 0) ("cuda:7" 2 7) ("metal:0" 3 0) ("vulkan:2" 4 2) ("cpu:0" -1 nil) ("cuda:2147483648" -1 nil)))
+    (k/scope
+      (let ((o (k/i64s (list 99))))
+        (k/chk! (cat "device " (car r))
+          (and (= (parse-dev (k/bytes-of (car r)) (len (car r)) o 8) (nth 1 r))
+            (or (null (nth 2 r)) (= (k/w o 0) (nth 2 r))))))))
+  (let ((b (k/zbuf 64)))
+    (ffi-write-bytes b 5 "A=B C")
+    (sanitize b 64)
+    (k/chk! "sanitized name" (equal (k/cstr-at b 64) "A_B_C")))
+  (k/each (r '(("GEMM" 9 0) ("Q4_G32_GEMV" 7 3) ("SIMDGROUP" 1 13) ("BOGUS" -1 255)))
+    (k/scope
+      (k/chk! (cat "verb " (car r)) (= (verb-id (k/bytes-of (car r)) (len (car r))) (fx+ (fx* 256 (nth 1 r)) (nth 2 r)))))))
+
+;; Token id ranges and strided copies.
+(def- check-ids-and-copies () -> bool !ffi
+  (k/chk! "u32 ids" (= (ids-ok (k/u32s (list 0 9)) 8 2 10 0) 1))
+  (k/chk! "negative i32 id" (= (ids-ok (k/u32s (list 0 4294967295)) 8 2 3000000000 1) 0))
+  (k/chk! "i64 ids past the slice" (= (ids-ok (k/u32s (list 0 4294967295)) 8 2305843009213693952 10 2) 0))
+  (let ((c (words 8 '((0 12884901890) (1 4) (3 12) (4 4) (6 12) (7 4))))) ; 2 x 3 rows of 4 elements
+    (k/chk! "copy" (= (copy3d c 64 24 24) 0))
+    (k/chk! "copy past the source" (= (copy3d c 64 23 24) -2))
+    (k/w! c 7 3)
+    (k/chk! "copy onto itself" (= (copy3d c 64 24 24) -2))
+    (k/w! c 7 4)
+    (k/w! c 3 -1)
+    (k/chk! "copy overflow" (= (copy3d c 64 24 24) -7))))
+
+;; The GEMM plan, and casts and lookups on the CPU.
+(def- check-metal-ops () -> bool !ffi
+  (let ((gemm '((2 1) (3 2) (4 3) (10 64) (11 64) (12 64) (14 4) (15 4) (16 4))))
+    (plan3! "GEMM" mtl-plan (words 24 gemm) 6 0 '((3 16)))
+    (plan3! "GEMM alias" mtl-plan (words 24 (append gemm '((4 1)))) 6 -3 nil)
+    (k/chk! "GEMM short request" (= (mtl-plan (words 23 gemm) 184 (k/buf 48) 48) -2)))
+  (let ((f (k/u32s (list 1065353216 3221225472))) (h (k/buf 4)) (g (k/buf 8)))
+    (k/chk! "cast to f16" (and (= (cpu-cast f 8 h 4 2 1) 1) (fx= (k/w32 h 0) 3221240832))) ; 1.0 and -2.0
+    (k/chk! "cast to f32" (and (= (cpu-cast h 4 g 8 2 0) 1) (k/same-bytes? f g 8))))
+  (let ((t (k/u32s (list 11 22 33 44))) (o (k/buf 16)))
+    (k/chk! "embed u32 ids" (and (= (embed4 t 16 (k/u32s (list 1 0)) 8 o 16) 1)
+                              (k/same-bytes? o (k/u32s (list 33 44 11 22)) 16)))
+    (k/chk! "embed i64 ids" (and (= (embed8 t 16 (k/i64s (list 1 0)) 16 o 16) 1)
+                              (k/same-bytes? o (k/u32s (list 33 44 11 22)) 16)))))
+
+;; Arguments, then slot of the destination, for each of the 14 wire verbs. A schema has 13 argument kinds of 4 bits.
+(def- check-schemas () -> bool !ffi
+  (let ((args (list 9 7 6 7 6 9 4 4 13 4 6 3 5 1)) (dst (list 2 2 3 3 2 3 1 2 3 2 2 1 1 0)))
+    (k/times (op 0 14)
+      (let ((s (wire-schema op)))
+        (k/chk! "schema destination" (= (/ s 4503599627370496) (nth op dst)))
+        (k/times (i 0 13)
+          (let ((kind (mod (/ s (fxshl 1 (fx* 4 i))) 16)))
+            (k/chk! "schema kind" (if (fx< i (nth op args)) (and (> kind 0) (< kind 10)) (= kind 0)))))))
+    (k/chk! "schema of an unknown verb" (and (= (wire-schema -1) -1) (= (wire-schema 14) -1)))
+    (k/each (r '((-6 0 2) (-6 1 5) (-2 0 1) (-7 1 1) (-3 1 3) (-1 0 4)))
+      (k/chk! "status class" (= (status-class (car r) (nth 1 r)) (nth 2 r))))))
+
+;; Vulkan plan of each verb with sizes 3 5 7 11 13 17 19, then of the cast to f32: Vulkan op, 3 counts, 3 offsets, m n k g b h
+;; hkv cap.
+(def- vk-rows () -> (list (list i64))
+  '((5 101 103 107 0 0 0 3 5 7 0 0 0 0 0)      ; GEMM: M N K
+    (6 101 103 107 0 0 0 0 3 5 0 0 0 0 0)      ; GEMV: N K
+    (7 101 103 107 0 0 0 0 3 5 0 0 0 0 0)      ; Q8_0_GEMV: N K
+    (9 101 103 107 0 0 0 0 3 5 7 0 0 0 0)      ; Q4_G32_GEMV: N K group
+    (2 101 103 107 0 0 0 3 5 0 0 0 0 0 0)      ; RMSNORM: rows D
+    (4 101 103 103 0 2 2 3 7 5 0 0 0 0 0)      ; ROPE: rows D S, table offset
+    (3 101 103 107 0 0 0 3 5 0 0 0 0 0 0)      ; SOFTMAX: rows D
+    (1 101 3 107 0 0 0 0 3 0 0 0 0 0 0)        ; SWIGLU: n
+    (10 101 103 103 0 0 0 11 13 19 0 3 5 7 17) ; SDPA: Sq Sk D, B H Hkv Skcap
+    (0 101 3 107 0 0 0 0 3 0 0 0 0 0 0)        ; ADD: n
+    (8 101 103 107 0 0 0 3 5 7 2 0 0 0 0)      ; EMBED: T D V, id kind
+    (11 3 103 107 0 0 0 0 3 0 0 0 0 0 0)       ; CAST f32 -> f16
+    (13 101 103 107 0 0 0 0 0 0 0 0 0 0 0)     ; COPY
+    (12 3 103 107 0 0 0 0 3 0 0 0 0 0 0)))     ; CAST f16 -> f32
+
+;; Every Vulkan plan. A rejected request leaves the job untouched.
+(def- check-vk-plans () -> bool !ffi
+  (let ((dims (k/i64s (list 3 5 7 11 13 17 19))) (rows (vk-rows)))
+    (k/times (r 0 14)
+      (let ((job (k/dirty 112 165)) (row (nth r rows)))
+        (k/chk! (cat "vk_plan row " (str r))
+          (and (= (vk-plan (if (fx= r 13) 11 r) dims 56 (k/i64s (list 101 103 107 109 (if (fx= r 13) 0 2) 0)) 48 job 112)
+                 (car row))
+               (k/same-words? job (cdr row))))))
+    (let ((plan (k/i64s (list 101 103 107 109 2 0))) (job (k/dirty 112 165)))
+      (k/each (r (list (list -1 dims 56 plan 48 job 112) (list 13 dims 56 plan 48 job 112) (list 5 dims 55 plan 48 job 112)
+                       (list 5 dims 56 plan 47 job 112) (list 5 dims 56 plan 48 job 111) (list 5 0 56 plan 48 job 112)
+                       (list 5 dims 56 0 48 job 112) (list 5 dims 56 plan 48 0 112)))
+        (k/chk! (cat "vk_plan rejects " (str r))
+          (and (< (vk-plan (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 5 r) (nth 6 r)) 0)
+            (k/filled? job 165 0 112)))))))
+
+;; Checks the status of copy c between buffers of src and dst elements.
+(def- extents! ((c int) (o int) (rc int) (src int) (dst int)) -> bool !ffi
+  (k/chk! (cat "copy extents " (str src) " " (str dst) " want " (str rc)) (= (copy-extents c 64 src dst o 16) rc)))
+
+;; Extents of a copy of 2 x 2 rows of 3 elements. Only an accepted copy writes them.
+(def- check-copy-extents () -> bool !ffi
+  (let* ((c (k/i64s (list 8589934594 3 1 10 4 2 11 3))) (o (k/zbuf 16)))
+    (extents! c o 0 18 19)
+    (k/chk! "copy extents" (k/same-words? o (list 18 19)))
+    (k/each (r (list (list 17 19) (list 18 18) (list -1 19) (list 18 -1) (list (k/imin) 19) (list 18 (k/imin))))
+      (extents! c o -2 (car r) (nth 1 r)))
+    (k/chk! "copy extents short or null slices"
+      (and (= (copy-extents c 63 18 19 o 16) -2) (= (copy-extents c 64 18 19 o 15) -2) (= (copy-extents 0 64 18 19 o 16) -2)
+           (= (copy-extents c 64 18 19 0 16) -2)))
+    (k/w! c 7 2) ; destination rows overlap
+    (extents! c o -2 18 19)
+    (k/w! c 7 3)
+    (k/w! c 2 (k/u64max))
+    (extents! c o -7 18 19)
+    (k/w! c 1 0) ; an empty copy is a no-op, but negative extents still fail
+    (extents! c o 1 0 0)
+    (extents! c o -2 -1 0)
+    (extents! c o -2 0 -1)
+    (k/chk! "copy extents stay" (k/same-words? o (list 18 19)))))
+
+;; ---- JBA, SM90A and FlashB128 ----
+
+;; JBA formats, grids, offset scans and batched products.
+(def- check-jba () -> bool !ffi
+  (k/each (r '(("bf16" 0) ("e4m3" 1) ("e5m2" 2) ("fp16" -1)))
+    (k/scope (k/chk! (cat "jba format " (car r)) (= (jba-format (k/bytes-of (car r)) 4) (nth 1 r)))))
+  (k/chk! "jba grid" (and (= (jba-grid 4 8 128 64) 1) (= (jba-grid 100000 100000 128 64) 0)))
+  (let ((s (k/i64s (list 3 5 0 0 1))))
+    (k/chk! "jba scan" (and (= (jba-scan (k/u32s (list 0 2 5)) 12 s 40) 0) (= (k/w s 2) 5) (= (k/w s 3) 3)))
+    (k/w! s 2 0)
+    (k/chk! "jba scan past the total" (= (jba-scan (k/u32s (list 0 6 5)) 12 s 40) 2))
+    (k/chk! "jba scan ends past the total" (= (jba-scan (k/u32s (list 0 2 6)) 12 (k/i64s (list 3 5 0 0 1)) 40) 2)))
+  (let ((req (words 6 '((2 4) (3 8)))) (head '((4096 12 24 24 8 3) (8192 64 128 128 8 3) (12288 3 12 12 2 3))))
+    (plan! "jba bmm" jba-bmm req (slots 4 (append head '((16384 24 48 48 8 3)))) 4 0 '((0 2) (1 3)))
+    (plan! "jba bmm alias" jba-bmm req (slots 4 (append head '((4096 24 48 48 8 3)))) 4 -9 nil)))
+
+;; SM90A shared memory and attention plans, and FlashB128 plans.
+(def- check-attention () -> bool !ffi
+  (k/each (r '((0 0 128 1) (0 0 96 -1) (1 0 128 230400) (1 1 128 148480) (3 0 0 148480)))
+    (k/chk! "sm90 smem" (= (sm90-smem (nth 0 r) (nth 1 r) (nth 2 r)) (nth 3 r))))
+  (let ((jag '((1 3) (4 65536) (5 131072) (6 196608) (7 262144) (8 327680) (9 393216) (11 2) (12 128) (13 128) (14 128) (15 8)
+               (16 2) (17 128)))
+        (dense '((1 7) (4 65536) (5 131072) (6 196608) (7 262144) (11 2) (12 256) (13 256) (14 8) (15 2) (16 132)))
+        (fb '((1 2) (2 16) (3 2) (4 128) (5 128) (6 128))))
+    (plan3! "sm90 jagged TMA" sm90-jagged (words 18 jag) 18 1 '((0 1) (8 384)))
+    (plan3! "sm90 jagged unaligned" sm90-jagged (words 18 (append jag '((4 65538)))) 18 1 '((0 0)))
+    (plan3! "sm90 dense 4D" sm90-dense (words 18 dense) 18 2 nil)
+    (plan3! "sm90 dense 3D" sm90-dense (words 18 (append dense '((1 6)))) 18 1 nil)
+    (plan3! "fb128 cc10" fb128-bf16 (words 14 (append fb '((9 10)))) 7 1 '((4 8)))
+    (plan3! "fb128 cc9" fb128-bf16 (words 14 (append fb '((9 9)))) 7 0 nil))
+  ;; A large batch is allowed at cc=0 and skipped at cc=10.
+  (let ((big '((1 1024) (2 128) (3 16) (4 128) (5 128) (6 128) (10 4096))))
+    (plan3! "fb128 large batch" fb128-bf16 (words 14 big) 7 1 nil)
+    (plan3! "fb128 large batch cc10" fb128-bf16 (words 14 (append big '((9 10)))) 7 0 nil))
+  (k/each (r '((0 8) (8 16) (1073741824 0) (-1 0))) (k/chk! "fb128 capacity" (= (fb128-cap (car r)) (nth 1 r)))))
+
+;; ---- LoRA, MLA, Llama-4, Omni Talker and Sparse24 ----
+
+;; LoRA grids and plans. The output of the expansion may be its base, but no other input.
+(def- check-lora () -> bool !ffi
+  (k/each (r '((0 0) (256 1) (257 2) (5000000000 16777216))) (k/chk! "lora grid" (= (lora-grid (car r)) (nth 1 r))))
+  (let ((req (words 12 '((2 16) (3 64) (4 128) (5 32) (6 8))))
+        (head '((4096 2048 4096 4096 8 3) (16384 1024 4096 4096 3 3) (32768 256 1024 1024 0 3) (49152 256 1024 1024 0 3)
+                (65536 1024 2048 2048 8 3) (81920 512 1024 1024 8 3) (98304 128 512 512 0 3))))
+    (plan! "qlora" lora-qlora req (slots 12 (append head '((114688 1024 2048 2048 8 3)))) 8 0 '((2 1)))
+    (plan! "qlora alias" lora-qlora req (slots 12 (append head '((4096 1024 2048 2048 8 3)))) 8 -2 nil))
+  (let* ((req (words 12 '((0 1) (2 4) (3 2) (4 64) (5 8) (6 1)))) (base '(20480 256 512 512 8 3))
+         (with (lambda ((s (list int))) -> int
+                 (slots 5 (list '(4096 32 128 128 0 3) '(8192 1024 2048 2048 8 3) '(16384 4 16 16 2 3) s base)))))
+    (plan! "sgmv in place" lora-sgmv req (with base) 8 0 '((0 1) (1 4)))
+    (plan! "sgmv input alias" lora-sgmv req (with '(4096 256 512 512 8 3)) 8 -4 nil)))
+
+;; MLA copies and reductions.
+(def- check-mla () -> bool !ffi
+  (let ((same (slots 11 '((4096 32 128 128 2 3) (4096 32 128 128 2 3)))))
+    (plan! "mla disjoint copy" mla-plan (words 12 '((0 9) (2 4) (3 8) (4 4))) same 8 0 nil)
+    (plan! "mla overlapping copy" mla-plan (words 12 '((0 9) (2 4) (3 6) (4 4))) same 8 -3 nil))
+  (plan! "mla tiled reduction" mla-plan (words 12 '((0 8) (2 1024) (3 256)))
+         (slots 11 '((4096 1024 2048 2048 8 3) (8192 1024 2048 2048 8 3))) 8 0 '((0 4)))
+  (plan! "mla copy that wraps" mla-plan (words 12 '((0 9) (2 4) (4 4))) (wrapping-slots) 8 -2 nil)
+  (plan! "mla copy without slots" mla-plan (words 12 '((0 9))) (slots 11 nil) 8 -2 nil))
+
+;; Llama-4 names and routing, and Omni Talker steps.
+(def- check-models () -> bool !ffi
+  (k/chk! "llama4 prefix" (= (l4-prefix (k/bytes-of "model.layers.0.mlp-exp_1") 24) 1))
+  (k/chk! "llama4 prefix with a slash" (= (l4-prefix (k/bytes-of "bad/path") 8) 0))
+  (plan! "llama4 route" l4-plan (words 12 '((0 5) (2 4) (3 16) (4 64) (5 1)))
+         (slots 8 '((4096 64 256 256 0 3) (8192 256 512 512 8 3) (12288 256 512 512 8 3) (16384 4 16 16 2 3)
+                    (20480 4 16 16 0 3))) 8 0 '((0 4)))
+  (plan! "talker combine" ot-plan (words 12 '((0 7) (2 4) (3 512) (4 2)))
+         (slots 11 '((4096 4096 16384 16384 0 3) (32768 8 32 32 2 3) (40960 2048 4096 4096 8 3) (49152 4 16 16 0 3)
+                     (57344 2048 4096 4096 8 3))) 8 0 '((0 2) (1 4)))
+  (plan! "talker sample with a seen list in mode 0" ot-plan (words 12 '((0 10) (2 64) (3 8) (4 1234) (10 10) (11 16)))
+         (slots 11 '((4096 64 128 128 8 3) (8192 64 256 256 2 3) (12288 16 64 64 2 3))) 8 -2 nil)
+  ;; Sizes whose products overflow.
+  (k/each (r '(((0 2) (2 2305843009213693960) (3 8) (4 64) (5 8) (6 8))
+               ((0 5) (2 1) (3 4611686018427387936) (4 128) (5 8) (6 1))
+               ((0 8) (2 1) (3 1152921504606846976) (5 64)) ((0 9) (2 1) (3 1152921504606846976) (4 1) (5 64))
+               ((0 11) (2 64) (3 9223372036854775807) (4 16) (5 1152921504606846976) (6 4) (7 64))))
+    (k/chk! (cat "talker overflow in op " (str (nth 1 (car r))))
+      (< (ot-plan (words 12 r) 96 (wrapping-slots) 440 (k/buf 64) 64) 0))))
+
+;; Sparse24 products: kernel kind in word 1, splits in word 4, shared memory in word 5.
+(def- check-sparse24 () -> bool !ffi
+  (let ((req '((0 2) (2 64) (3 512) (4 2048) (5 8) (6 108) (7 102400) (8 4194304) (9 1)))
+        (mid '((524288 524288 1048576 1048576 8 35) (2097152 32768 131072 131072 3 35))) (o (k/buf 64)))
+    (let ((sl (slots 4 (cons '(65536 131072 262144 262144 8 35) (append mid '((3145728 32768 65536 65536 8 35)))))))
+      (k/chk! "sparse24 split-K" (and (= (sp24-plan (words 12 req) 96 sl 160 o 64) 0) (= (k/w o 1) 3) (>= (k/w o 4) 2))))
+    (plan! "sparse24 128x128" sp24-plan (words 12 (append req '((2 1536))))
+           (slots 4 (cons '(65536 3145728 6291456 6291456 8 35)
+                      (append mid '((16777216 786432 1572864 1572864 8 35))))) 8 0 '((1 2) (5 76800))))
+  (let* ((req '((0 2) (2 64) (3 128) (4 1024) (5 8) (6 128) (7 65536) (8 4096) (9 1))) (o (k/buf 64))
+         (slot (lambda ((i i64) (dt i64)) -> (list int) (list (fx+ 1048576 (fx* i 16777216)) 1048576 4194304 0 dt 35))))
+    (plan! "sparse24 unknown op" sp24-plan (words 12 (append req '((0 99)))) (wrapping-slots) 8 -2 nil)
+    (plan! "sparse24 unknown type" sp24-plan (words 12 (append req '((5 0)))) (wrapping-slots) 8 -1 nil)
+    (k/chk! "sparse24 negative skeleton never splits"
+      (and (= (sp24-plan (words 12 (append req '((8 -1)))) 96
+                (slots 4 (list (slot 0 8) (slot 1 8) (slot 2 3) (slot 3 8))) 160 o 64) 0)
+           (not (= (k/w o 1) 3))))))
+
+;; ---- Names, casts and hostile lengths ----
+
+;; v as 8 hexadecimal digits.
+(def- hex8 ((v i64) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc (hex8 (fxshr v 4) (fx- n 1) (cat (sub "0123456789abcdef" (fxand v 15) (fx+ (fxand v 15) 1)) acc))))
+
+;; Names of embedding tables: four sizes, then the bits of two floats.
+(def- check-emb-names () -> bool !ffi
+  (k/each (r '((16 64 32 4 1065353216 1073741824) (128 512 256 16 3204448256 1065353216)))
+    (k/scope
+      (let* ((want (cat "embedding.d" (str (nth 0 r)) ".h" (str (nth 1 r)) ".f" (str (nth 2 r)) ".p" (str (nth 3 r))
+                        ".m" (hex8 (nth 4 r) 8 "") ".s" (hex8 (nth 5 r) 8 "") ".weight"))
+             (d (k/dirty 120 165)) (n (emb-name (k/u32s r) 24 d 120)))
+        (k/chk! (cat "embedding name " want)
+          (and (= n (len want)) (fx= (ffi-read-u8 d (len want)) 0) (equal (k/cstr-at d 120) want)))
+        (k/chk! "embedding name without room" (= (emb-name (k/u32s r) 24 (k/buf 16) 16) -1))))))
+
+;; All 65,536 halves to f32 and back, and f32 values at the edges of the half range, against the C conversions.
+(def- check-casts () -> bool !ffi
+  (let ((h (k/buf 131072)) (f (k/buf 262144)) (back (k/buf 131072)))
+    (k/times (i 0 65536) (ffi-write-u16 h (fx* 2 i) i))
+    (k/chk! "all halves to f32" (= (cpu-cast h 131072 f 262144 65536 0) 1))
+    (k/chk! "all halves back" (= (cpu-cast f 262144 back 131072 65536 1) 1))
+    (k/times (i 0 65536)
+      (let ((want (f64->f32-bits (c-widen i))) (half (c-narrow (f32-bits->f64 (k/w32 f i)))))
+        (if (and (fx= (k/w32 f i) want) (fx= (ffi-read-u16 back (fx* 2 i)) half)) t
+          (k/chk! (cat "half " (str i) ": f32 bits " (str (k/w32 f i)) " want " (str want) ", back "
+                    (str (ffi-read-u16 back (fx* 2 i)))) nil))))
+    (k/chk! "all halves" t))
+  ;; Subnormal limits, ties to even, overflow, signed zeros and NaNs.
+  (let* ((edges '(0 2147483648 1 855638016 864026624 864026625 947904512 947908608 947912704 947916800 947924992 1199562752 1199566848
+                  1199570944 2139095040 4286578688 2139095041 2143294004 4290816973))
+         (n (len edges)) (h (k/buf (fx* 2 n))))
+    (k/chk! "edges to f16" (= (cpu-cast (k/u32s edges) (fx* 4 n) h (fx* 2 n) n 1) 1))
+    (k/times (i 0 n)
+      (k/chk! (cat "edge " (str i)) (fx= (ffi-read-u16 h (fx* 2 i)) (c-narrow (f32-bits->f64 (nth i edges))))))
+    (k/chk! "signalling NaN" (fx= (ffi-read-u16 h 32) 32256))))
+
+;; Buffers one byte off their alignment, and slices with negative or wrapping lengths.
+(def- check-hostile () -> bool !ffi
+  (let ((raw (k/zbuf 40)))
+    (ffi-write-i64 (+ raw 1) 0 5)
+    (k/chk! "unaligned i64 id" (and (= (ids-ok (+ raw 1) 8 1 6 2) 1) (= (ids-ok (+ raw 1) 8 1 5 2) 0)))
+    (ffi-write-i32 (+ raw 1) 0 1065353216)
+    (k/chk! "unaligned cast" (and (= (cpu-cast (+ raw 1) 4 (+ raw 17) 2 1 1) 1) (fx= (ffi-read-u16 raw 17) 15360))))
+  (let ((z (k/zbuf 1)))
+    (k/chk! "casts of negative length" (and (= (cpu-cast z -4 z -2 1 1) 0) (= (cpu-cast z -2 z -4 1 0) 0)))
+    (k/chk! "lookups of negative length" (and (= (embed4 z 16 z -4 z -4) 0) (= (embed8 z 16 z -8 z -4) 0)))
+    (k/chk! "scan of negative length" (= (jba-scan z -4 (words 5 '((0 1))) 40) 2)))
+  (k/chk! "hex digits at a wrapping position" (= (put-hex8 3735928559 (k/buf 16) 16 (k/imax)) -1)))
+
+;; Runs every group in a scope of its own.
+(def main () -> i64 (!io !ffi)
+  (k/scope (check-names) (check-ids-and-copies) (check-metal-ops) (check-schemas) (check-vk-plans) (check-copy-extents))
+  (print "[PASS] Metal dispatch freestanding leaves (parse_dev, sanitize, verb_id, ids, copy3d, plan_op, cast/embed, wire schema, Vulkan plans)")
+  (k/scope (check-jba) (check-attention))
+  (print "[PASS] JBA FFI + SM90A WGMMA + FlashB128 freestanding leaves")
+  (k/scope (check-lora) (check-mla) (check-models) (check-sparse24) (check-emb-names))
+  (print "[PASS] LoRA + MLA FP8 + Llama-4 + Omni Talker + Sparse24 + RecSys E2E freestanding leaves")
+  (k/scope (check-casts) (check-hostile))
+  (print (cat "[PASS] exhaustive 65536 f16<->f32 parity with rt_common.h, hostile bounds and lengths: " (str (k/checks))
+           " checks"))
+  0)

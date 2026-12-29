@@ -1,0 +1,43 @@
+;;; Builds and runs the native programs of this directory and of dcn_dlrm/w55_pure_drivers.
+
+(module multi_task.w55_pure_drivers.native_build
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (import valgrind_support :as vgs)
+  (export cuda-target compile! link! library-env run-checked!)
+
+  ;; The --target of this host if CUDA has a driver library for it, else nil.
+  (def cuda-target () -> (? str) !exec
+    (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux") (t nil))))
+
+  ;; Runs argv and returns out. Any other end than status 0 is an error.
+  (def- must-run! ((argv (list str)) (out str)) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) out (error (cat "building " out " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Compiles src to the object obj for target and returns obj. ALIEN_BIN names another compiler.
+  (def compile! ((target str) (src str) (obj str) (flags (list str))) -> str (!fs-ro !exec !try)
+    (must-run! (append (list (str (or (ch/find-tool "ALIEN_BIN" "build/alien" "alien") "alien")) "--target" target
+                         "--file" src "--out-obj" obj) flags)
+               obj))
+
+  ;; Links args into out with the C compiler cc and returns out.
+  (def link! ((cc str) (args (list str)) (out str)) -> str !exec
+    (must-run! (append (list cc) (append args (list "-o" out "-ldl" "-lm" "-pthread"))) out))
+
+  ;; An environment whose loader looks in dir first.
+  (def library-env ((dir str)) -> (list (pair str (? str))) !exec
+    (let ((old (sh/getenv-or "LD_LIBRARY_PATH" "")))
+      (list (cons "LD_LIBRARY_PATH" (if (equal old "") dir (cat dir ":" old))) (cons "DEBUGINFOD_URLS" nil))))
+
+  ;; Runs argv in env, under Valgrind's leak check when there is a Valgrind and tmp, its scratch directory, is not "".
+  (def run-checked! ((env (list (pair str (? str)))) (tmp str) (argv (list str))) -> (vec any) (!fs-ro !exec)
+    (let ((vg (if (equal tmp "") nil (sh/which "valgrind"))))
+      (sh/exec-env env
+        (if (null vg) argv
+          (vgs/valgrind-argv (str vg) tmp
+            (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                      "--errors-for-leak-kinds=all") argv)))
+        ""))))

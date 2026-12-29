@@ -1,0 +1,156 @@
+;;; Sessions of libalien_ml_rt for dcn_driver.aln: tensors, kernels, plans and test data. A failed call stops the program with
+;;; the runtime's own message. Handles are unsigned 64-bit words.
+
+(module dcn_dlrm.w55_pure_drivers.session
+  (import multi_task.w55_pure_drivers.cuda_api :only (must bytes! cell!))
+  (import ml.cuda_dcn_tc_dyn :as d)
+  (import ml_recsys_perf_pure_helpers :only (p-refs ints-to-strs))
+  (export open-session! close-session! weight-scale seed! data! put! take! readable? drop! drop-all! exec-ok? exec! kernel! plan! run-plan!
+          free-plan! widen code-of)
+
+  (extern-c rt-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+  (extern-c rt-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+  (extern-c rt-error "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c rt-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (out c-ptr)) -> i32)
+  (extern-c rt-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (out-n c-ptr)) -> i32)
+  (extern-c rt-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+  (extern-c rt-exec "alien_ml_ffi_exec_cmd" ((st c-ptr) (cmd c-str) (n u64) (resp c-ptr) (cap u64)) -> i64)
+  (extern-c rt-run "alien_ml_ffi_plan_run_handles"
+            ((st c-ptr) (plan i32) (ins c-ptr) (n-in i32) (outs c-ptr) (max-out i32) (out-n c-ptr) (flags u32)) -> i32)
+  (extern-c rt-load "alien_ml_dlpack_load_ptx"
+            ((st c-ptr) (name c-str) (bx u32) (by u32) (bz u32) (smem u32) (ptx c-str) (n u64) (out c-ptr)) -> i32)
+  (extern-c c-sqrt "sqrt" ((x f64)) -> f64)
+  (extern-c halves-seed "halves_seed" ((s i64)) -> i64)
+  (extern-c halves-fill "halves_fill" ((p c-ptr) (q c-ptr) (n i64) (code i64) (sp f64) (sq f64)) -> i64)
+
+  ;; Stops the program unless ok, with the runtime's last message.
+  (def- check ((what str) (ok bool)) -> bool !ffi
+    (if ok t
+      (let ((p (rt-error))) (error (cat what " failed: " (if (= p 0) "no message" (str (ffi-read-cstr p 512))))))))
+
+  ;; A CUDA session, or 0 without a GPU.
+  (def open-session! () -> int !ffi (rt-create "cuda" 0))
+  ;; Ends session st.
+  (def close-session! ((st int)) -> bool !ffi (check "destroy" (fx= (rt-destroy st) 0)))
+
+  ;; Runtime code of an element type.
+  (def code-of ((dt sym)) -> i64 (cond ((eq dt 'f32) 0) ((eq dt 'f16) 7) (t 8)))
+  ;; Bytes per element.
+  (def- width ((dt sym)) -> i64 (if (eq dt 'f32) 4 2))
+
+  ;; Scale of random weights with k inputs, 1 / sqrt(k).
+  (def weight-scale ((k i64)) -> f64 !ffi (f64/ 1.0 (c-sqrt (f64 k))))
+
+  ;; Starts the pseudo-random sequence s.
+  (def seed! ((s i64)) -> i64 !ffi (halves-seed s))
+
+  ;; n random elements of type dt below scale, as bytes. The second element is another such list, below scale2, whose elements
+  ;; alternate with those of the first in the sequence, or an empty one without scale2.
+  (def data! ((dt sym) (n i64) (scale f64) (scale2 f64)) -> (pair u8-vec u8-vec) !ffi
+    (let* ((nb (fx* n (width dt))) (two (f64< 0.0 scale2)))
+      (bytes! (fx* 2 nb) (lambda ((p int)) -> (pair u8-vec u8-vec)
+        (progn
+          (halves-fill p (if two (+ p nb) 0) n (code-of dt) scale scale2)
+          (cons (ffi-read-bytes p nb) (ffi-read-bytes (+ p nb) (if two nb 0))))))))
+
+  ;; Uploads raw as a tensor of type dt.
+  (def put! ((st int) (dt sym) (raw u8-vec)) -> int !ffi
+    (bytes! (len raw) (lambda ((p int)) -> int
+      (progn
+        (ffi-write-bytes p (len raw) raw)
+        (cell! "upload" (lambda ((c int)) -> i64 (rt-upload st (code-of dt) p (fx/ (len raw) (width dt)) c)))))))
+
+  ;; The bytes of tensor h, which must have n elements of type dt.
+  (def take! ((st int) (h int) (dt sym) (n i64)) -> u8-vec !ffi
+    (let ((nb (fx* n (width dt))))
+      (bytes! nb (lambda ((p int)) -> u8-vec
+        (let ((got (cell! "download" (lambda ((c int)) -> i64 (rt-download st h p nb c)))))
+          (must (cat "download: " (str got) " bytes, want " (str nb)) (= got nb))
+          (ffi-read-bytes p nb))))))
+
+  ;; Whether tensor h of nb bytes can still be downloaded.
+  (def readable? ((st int) (h int) (nb i64)) -> bool !ffi
+    (bytes! (fx+ nb 8) (lambda ((p int)) -> bool (fx= (rt-download st h p nb (+ p nb)) 0))))
+
+  ;; Frees tensor h.
+  (def drop! ((st int) (h int)) -> bool !ffi (check "free" (fx= (rt-free st h) 0)))
+  ;; Frees the tensors hs in order.
+  (def drop-all! ((st int) (hs (list int))) -> bool !ffi
+    (if (null hs) t (progn (drop! st (car hs)) (drop-all! st (cdr hs)))))
+
+  ;; Runs one command. Returns the reply "OK id value", or "" after an error.
+  (def- reply! ((st int) (cmd str)) -> str !ffi
+    (bytes! 4096 (lambda ((p int)) -> str
+      (let ((n (rt-exec st cmd (len cmd) p 4095)))
+        (if (<= n 0) "" (let ((r (ffi-read-str p n))) (if (and (fx> n 5) (equal (sub r 0 3) "OK ")) r "")))))))
+
+  ;; Whether the runtime accepts cmd.
+  (def exec-ok? ((st int) (cmd str)) -> bool !ffi (not (equal (reply! st cmd) "")))
+  ;; Runs cmd, which must succeed.
+  (def exec! ((st int) (cmd str)) -> bool !ffi (check cmd (exec-ok? st cmd)))
+
+  ;; Loads the kernel of spec k and returns its id.
+  (def kernel! ((st int) (k d/DcnTcDynKSpec)) -> i64 !ffi
+    (let ((ptx (d/dcntcdynkspec-ptx k)) (nm (d/dcntcdynkspec-name k)))
+      (bytes! 8 (lambda ((c int)) -> i64
+        (progn
+          (check nm (fx= (rt-load st nm (d/dcntcdynkspec-block k) 1 1 0 ptx (len ptx) c) 0))
+          (ffi-read-i32 c 0))))))
+
+  ;; Loads the kernels ks in order and returns their ids by name.
+  (def- kernels! ((st int) (ks (list d/DcnTcDynKSpec)) (ids (map str i64))) -> (map str i64) !ffi
+    (if (null ks) ids
+      (let ((id (kernel! st (car ks)))) (kernels! st (cdr ks) (put ids (d/dcntcdynkspec-name (car ks)) id)))))
+
+  ;; Compiles the plan of configuration c on st and returns its id. Mode: 'full, 'det-dx or 'params-only.
+  (def plan! ((st int) (c d/DcnTcDynCfg) (mode sym)) -> i64 !ffi
+    (let* ((po (eq mode 'params-only)) (det (eq mode 'det-dx)) (keys (d/dcn-tc-dyn-input-keys c)) (refs (p-refs keys 0 (map)))
+           (ids (kernels! st (if po (d/dcn-tc-dyn-kernels-params-only c) (d/dcn-tc-dyn-kernels-ex c det)) (map)))
+           (p (if po (d/dcn-tc-dyn-plan-compile-params-only! c ids refs) (d/dcn-tc-dyn-plan-compile-ex! c ids refs det)))
+           (outs (d/dcntcdynplan-out-regs p))
+           (head (list (cat "PLAN_CREATE_INLINE INPUTS " (str (len keys)))
+                       (cat "OUTPUTS " (str (len outs)) " " (string-join (ints-to-strs outs nil) " "))
+                       (cat "NOPS " (str (d/dcntcdynplan-n-ops p)))))
+           (r (reply! st (string-join (append head (d/dcntcdynplan-lines p)) ";"))))
+      (check "PLAN_CREATE_INLINE" (not (equal r "")))
+      (int (sub r 5 (fx- (len r) 1)))))
+
+  ;; Frees plan id.
+  (def free-plan! ((st int) (id i64)) -> bool !ffi (exec! st (cat "PLAN_FREE " (str id))))
+
+  ;; Stores the words hs from word i of p on.
+  (def- put-words! ((p int) (i i64) (hs (list int))) -> bool !ffi
+    (if (null hs) t (progn (ffi-write-u64 p (fx* 8 i) (car hs)) (put-words! p (fx+ i 1) (cdr hs)))))
+  ;; Words i to n - 1 at p.
+  (def- words-at ((p int) (i i64) (n i64)) -> (list int) !ffi
+    (if (fx>= i n) nil (let ((w (ffi-read-u64 p (fx* 8 i)))) (cons w (words-at p (fx+ i 1) n)))))
+
+  ;; Runs plan id on the tensors ins with room for cap outputs and returns its n outputs.
+  (def run-plan! ((st int) (id i64) (ins (list int)) (n i64) (cap i64)) -> (list int) !ffi
+    (bytes! 256 (lambda ((p int)) -> (list int)
+      (let ((outs (+ p 128)))
+        (put-words! p 0 ins)
+        (bytes! 8 (lambda ((c int)) -> bool
+          (progn
+            (check "plan run" (fx= (rt-run st id p (len ins) outs cap c 0) 0))
+            (must (cat "plan has " (str (ffi-read-i32 c 0)) " outputs, want " (str n)) (fx= (ffi-read-i32 c 0) n)))))
+        (words-at outs 0 n)))))
+
+  ;; Element i of raw as f64. An f16 is built from its fields: 2^-24 scales a subnormal.
+  (def- element ((raw u8-vec) (dt sym) (i i64)) -> f64
+    (if (eq dt 'f32)
+      (let ((o (fx* 4 i)))
+        (f32-bits->f64 (+ (at raw o) (fxshl (at raw (fx+ o 1)) 8) (fxshl (at raw (fx+ o 2)) 16) (fxshl (at raw (fx+ o 3)) 24))))
+      (let* ((h (fx+ (at raw (fx* 2 i)) (fxshl (at raw (fx+ (fx* 2 i) 1)) 8))) (s (fxshl (fxand h 32768) 16))
+             (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+        (cond
+          ((eq dt 'bf16) (f32-bits->f64 (fxshl h 16)))
+          ((fx= e 0) (f64* (if (fx= s 0) 1.0 -1.0) (f64* (f64 m) 0.000000059604644775390625)))
+          (t (f32-bits->f64 (+ s (fxshl (if (fx= e 31) 255 (fx+ e 112)) 23) (fxshl m 13))))))))
+
+  ;; Elements i to n - 1 of raw, widened into v.
+  (def- widen-into ((raw u8-vec) (dt sym) (v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) v (let (((v1 !f64-vec) (put v i (element raw dt i)))) (widen-into raw dt v1 (fx+ i 1) n))))
+  ;; The elements of raw, which have type dt.
+  (def widen ((raw u8-vec) (dt sym)) -> f64-vec
+    (let ((n (fx/ (len raw) (width dt)))) (widen-into raw dt (f64-vec-make n 0.0) 0 n))))

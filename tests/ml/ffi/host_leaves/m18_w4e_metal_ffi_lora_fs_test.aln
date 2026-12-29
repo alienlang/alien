@@ -5,636 +5,16 @@
 ;;;   - ext/ml/kernels/rt_wave_mods/rt_w4e_metal_ffi_leaves.aln (Metal dispatch, JBA FFI, SM90A WGMMA, FlashB128)
 ;;;   - ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln (LoRA, MLA FP8, Llama-4, Omni Talker, Sparse24)
 ;;;   - ext/ml/rt_recsys_e2e_leaves.aln (rs_as_emb_name)
+;;; The native drivers are in w55_pure_drivers: leaf_driver.aln for the leaves, dispatch_driver.aln for the production
+;;; dispatcher of rt_metal_dispatch.h and plain_dims.aln for the header without the leaves.
 
 (import sh :as sh)
-(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime_build :as rb)
+(import w55_pure_drivers.native_build :as nb)
 (import ml_ffi_test_helpers :only (find-tool))
 (import ml_ffi_str_effect_helpers :only (check-elf-all-hidden! collect-objs-syms obj-global-syms))
 (import ml_ffi_str_pure_helpers :only (parse-nm-posix-syms))
-
-;; Pure-Alien C-ABI externs and low-level memory helpers for Wave 4E leaves.
-(def- driver-preamble () -> str
-  (string-join
-    (list
-      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
-      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
-      "(extern-c w-mtl-dev \"w4e_as_mtl_parse_dev\" ((s c-ptr) (n i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-mtl-san \"w4e_as_mtl_sanitize_name\" ((b c-ptr) (n i64)) -> i64)"
-      "(extern-c w-mtl-vid \"w4e_as_mtl_verb_id\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c w-mtl-ids \"w4e_as_mtl_embed_ids_ok\" ((p c-ptr) (n i64) (t i64) (v i64) (k i64)) -> i64)"
-      "(extern-c w-mtl-c3d \"w4e_as_mtl_copy3d_check\" ((c c-ptr) (cl i64) (se i64) (de i64)) -> i64)"
-      "(extern-c w-mtl-plan \"w4e_as_mtl_plan_op\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-mtl-cast \"w4e_as_mtl_cpu_cast\" ((s c-ptr) (sl i64) (d c-ptr) (dl i64) (n i64) (t16 i64)) -> i64)"
-      "(extern-c w-mtl-emb4 \"w4e_as_mtl_cpu_embed4\" ((t c-ptr) (tl i64) (i c-ptr) (il i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-mtl-emb8 \"w4e_as_mtl_cpu_embed8\" ((t c-ptr) (tl i64) (i c-ptr) (il i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-jba-fmt \"w4e_as_jba_fmt_id\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c w-jba-grd \"w4e_as_jba_grid_ok\" ((b i64) (c i64) (l i64) (t i64)) -> i64)"
-      "(extern-c w-jba-scn \"w4e_as_jba_scan_chunk\" ((b c-ptr) (bl i64) (s c-ptr) (sl i64)) -> i64)"
-      "(extern-c w-jba-atn \"w4e_as_jba_plan_attn\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-jba-bmm \"w4e_as_jba_plan_bmm\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-sm-smem \"w4e_as_sm90_smem\" ((k i64) (f i64) (hd i64)) -> i64)"
-      "(extern-c w-sm-jag \"w4e_as_sm90_plan_jagged\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-sm-den \"w4e_as_sm90_plan_dense\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-sm-gg \"w4e_as_sm90_plan_ggemm\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-fb-bf \"w4e_as_fb128_plan_bf16\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-fb-fp8 \"w4e_as_fb128_plan_fp8\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-fb-cap \"w4e_as_fb128_retire_cap\" ((c i64)) -> i64)"
-      "(extern-c w-lr-g256 \"w4e_as_lora_grid256\" ((n i64)) -> i64)"
-      "(extern-c w-lr-ql \"w4e_as_lora_plan_qlora\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-lr-sg \"w4e_as_lora_plan_sgmv\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-mla-p \"w4e_as_mla_plan_op\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-l4-pfx \"w4e_as_l4_prefix_ok\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c w-l4-p \"w4e_as_l4_plan_op\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-ot-p \"w4e_as_ot_plan_op\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-sp-p \"w4e_as_sp24_plan_op\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c w-rs-emb \"rs_as_emb_name\" ((p c-ptr) (pl i64) (d c-ptr) (dl i64)) -> i64)"
-      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
-      "(def- zero64! ((p i64) (i i64) (n i64)) -> bool !ffi"
-      "  (if (fx>= i n) t (progn (ffi-write-i64 p (fx* i 8) 0) (zero64! p (fx+ i 1) n))))"
-      "(def- pu32! ((p i64) (o i64) (u i64)) -> bool !ffi"
-      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255))"
-      "  (ffi-write-u8 p (fx+ o 2) (fxand (fxshr u 16) 255)) (ffi-write-u8 p (fx+ o 3) (fxand (fxshr u 24) 255)) t)"
-      "(def- pu16! ((p i64) (o i64) (u i64)) -> bool !ffi"
-      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255)) t)"
-      "(def- pstr! ((p i64) (s str) (i i64) (n i64)) -> i64 !ffi"
-      "  (if (fx>= i n) n (progn (ffi-write-u8 p i (byte s i)) (pstr! p s (fx+ i 1) n))))"
-      "(def- pslot! ((sl i64) (idx i64) (ptr i64) (num i64) (nb i64) (ab i64) (dt i64) (fl i64)) -> bool !ffi"
-      "  (let ((o (fx* idx 40)))"
-      "    (ffi-write-i64 sl o ptr) (ffi-write-i64 sl (fx+ o 8) num)"
-      "    (ffi-write-i64 sl (fx+ o 16) nb) (ffi-write-i64 sl (fx+ o 24) ab)"
-      "    (pu32! sl (fx+ o 32) dt) (pu32! sl (fx+ o 36) fl) t))")
-    "\n"))
-
-;; Metal dispatch + JBA FFI + SM90A WGMMA + FlashB128 direct C-ABI checks.
-(def- driver-part1 () -> str
-  (string-join
-    (list
-      "(def- test-metal-leaves! () -> bool (!io !ffi)"
-      "  (let ((sb (c-calloc 1 64)) (ob (c-calloc 1 64)) (rq (c-calloc 24 8)) (po (c-calloc 6 8)))"
-      "    (pstr! sb \"cpu\" 0 3) (chk! \"dev cpu\" (and (fx= (w-mtl-dev sb 3 ob 8) 0) (fx= (ffi-read-i64 ob 0) 0)))"
-      "    (pstr! sb \"cuda:7\" 0 6) (chk! \"dev cuda:7\" (and (fx= (w-mtl-dev sb 6 ob 8) 2) (fx= (ffi-read-i64 ob 0) 7)))"
-      "    (pstr! sb \"metal:0\" 0 7) (chk! \"dev metal:0\" (and (fx= (w-mtl-dev sb 7 ob 8) 3) (fx= (ffi-read-i64 ob 0) 0)))"
-      "    (pstr! sb \"vulkan:2\" 0 8) (chk! \"dev vulkan:2\" (and (fx= (w-mtl-dev sb 8 ob 8) 4) (fx= (ffi-read-i64 ob 0) 2)))"
-      "    (pstr! sb \"cpu:0\" 0 5) (chk! \"dev cpu:0 reject\" (fx= (w-mtl-dev sb 5 ob 8) -1))"
-      "    (pstr! sb \"cuda:2147483648\" 0 15) (chk! \"dev ord>INT_MAX reject\" (fx= (w-mtl-dev sb 15 ob 8) -1))"
-      "    (pstr! sb \"A=B C\" 0 5) (ffi-write-u8 sb 5 0) (w-mtl-san sb 64)"
-      "    (chk! \"sanitize A_B_C\" (and (fx= (ffi-read-u8 sb 1) 95) (fx= (ffi-read-u8 sb 3) 95)))"
-      "    (pstr! sb \"GEMM\" 0 4) (chk! \"vid GEMM\" (fx= (w-mtl-vid sb 4) (fxor (fxshl 9 8) 0)))"
-      "    (pstr! sb \"Q4_G32_GEMV\" 0 11) (chk! \"vid Q4_G32_GEMV\" (fx= (w-mtl-vid sb 11) (fxor (fxshl 7 8) 3)))"
-      "    (pstr! sb \"SIMDGROUP\" 0 9) (chk! \"vid SIMDGROUP\" (fx= (w-mtl-vid sb 9) (fxor (fxshl 1 8) 13)))"
-      "    (pstr! sb \"BOGUS\" 0 5) (chk! \"vid BOGUS\" (fx= (w-mtl-vid sb 5) -1))"
-      "    ;; Embed IDs + Copy3D + Plan op"
-      "    (pu32! sb 0 0) (pu32! sb 4 9) (chk! \"mtl ids u32 ok\" (fx= (w-mtl-ids sb 8 2 10 0) 1))"
-      "    (pu32! sb 4 4294967295) (chk! \"mtl ids i32 -1 reject\" (fx= (w-mtl-ids sb 8 2 3000000000 1) 0))"
-      "    (chk! \"mtl ids short i64 no-trap\" (fx= (w-mtl-ids sb 8 2305843009213693952 10 2) 0))"
-      "    (zero64! ob 0 8) (pu32! ob 0 2) (pu32! ob 4 3) (pu32! ob 8 4)"
-      "    (ffi-write-i64 ob 24 12) (ffi-write-i64 ob 32 4) (ffi-write-i64 ob 48 12) (ffi-write-i64 ob 56 4)"
-      "    (chk! \"copy3d ok\" (fx= (w-mtl-c3d ob 64 24 24) 0))"
-      "    (chk! \"copy3d oob\" (fx= (w-mtl-c3d ob 64 23 24) -2))"
-      "    (ffi-write-i64 ob 56 3) (chk! \"copy3d dst overlap\" (fx= (w-mtl-c3d ob 64 24 24) -2))"
-      "    (ffi-write-i64 ob 56 4) (ffi-write-i64 ob 24 -1) (chk! \"copy3d overflow\" (fx= (w-mtl-c3d ob 64 24 24) -7))"
-      "    ;; Plan GEMM valid & alias, SDPA valid & bad Hkv, CAST f32->f16, EMBED"
-      "    (zero64! rq 0 24) (ffi-write-i64 rq 0 0)"
-      "    (ffi-write-i64 rq 16 1) (ffi-write-i64 rq 24 2) (ffi-write-i64 rq 32 3)"
-      "    (ffi-write-i64 rq 80 64) (ffi-write-i64 rq 88 64) (ffi-write-i64 rq 96 64)"
-      "    (ffi-write-i64 rq 112 4) (ffi-write-i64 rq 120 4) (ffi-write-i64 rq 128 4)"
-      "    (chk! \"mtl plan GEMM ok\" (and (fx= (w-mtl-plan rq 192 po 48) 0) (fx= (ffi-read-i64 po 24) 16)))"
-      "    (ffi-write-i64 rq 32 1) (chk! \"mtl plan GEMM alias\" (fx= (w-mtl-plan rq 192 po 48) -3))"
-      "    (chk! \"mtl plan short slice\" (fx= (w-mtl-plan rq 184 po 48) -2))"
-      "    ;; CPU cast f32->f16->f32 round-trip (1.0f = 0x3F800000 -> 0x3C00; -2.0f = 0xC0000000 -> 0xC000)"
-      "    (pu32! sb 0 1065353216) (pu32! sb 4 3221225472)"
-      "    (chk! \"mtl cpu cast to16\" (and (fx= (w-mtl-cast sb 8 ob 4 2 1) 1)"
-      "                                   (fx= (ffi-read-u16 ob 0) 15360) (fx= (ffi-read-u16 ob 2) 49152)))"
-      "    (chk! \"mtl cpu cast to32\" (and (fx= (w-mtl-cast ob 4 rq 8 2 0) 1)"
-      "                                   (fx= (ffi-read-u32 rq 0) 1065353216) (fx= (ffi-read-u32 rq 4) 3221225472)))"
-      "    ;; CPU embed4 + embed8"
-      "    (pu32! sb 0 11) (pu32! sb 4 22) (pu32! sb 8 33) (pu32! sb 12 44)"
-      "    (pu32! ob 0 1) (pu32! ob 4 0)"
-      "    (chk! \"mtl cpu embed4\" (and (fx= (w-mtl-emb4 sb 16 ob 8 rq 16) 1)"
-      "                                (fx= (ffi-read-u32 rq 0) 33) (fx= (ffi-read-u32 rq 12) 22)))"
-      "    (ffi-write-i64 ob 0 1) (ffi-write-i64 ob 8 0)"
-      "    (chk! \"mtl cpu embed8\" (and (fx= (w-mtl-emb8 sb 16 ob 16 rq 16) 1)"
-      "                                (fx= (ffi-read-u32 rq 0) 33) (fx= (ffi-read-u32 rq 8) 11)))"
-      "    (c-free sb) (c-free ob) (c-free rq) (c-free po))"
-      "  (print \"[PASS] Metal dispatch freestanding leaves (parse_dev, sanitize, verb_id, ids, copy3d, plan_op, cast/embed)\") t)"
-      "(def- test-jba-sm90-fb128! () -> bool (!io !ffi)"
-      "  (let ((sb (c-calloc 1 64)) (sl (c-calloc 12 40)) (rq (c-calloc 24 8)) (po (c-calloc 24 8)))"
-      "    (pstr! sb \"bf16\" 0 4) (chk! \"jba bf16\" (fx= (w-jba-fmt sb 4) 0))"
-      "    (pstr! sb \"e4m3\" 0 4) (chk! \"jba e4m3\" (fx= (w-jba-fmt sb 4) 1))"
-      "    (pstr! sb \"e5m2\" 0 4) (chk! \"jba e5m2\" (fx= (w-jba-fmt sb 4) 2))"
-      "    (pstr! sb \"fp16\" 0 4) (chk! \"jba fp16 bad\" (fx= (w-jba-fmt sb 4) -1))"
-      "    (chk! \"jba grid ok\" (fx= (w-jba-grd 4 8 128 64) 1))"
-      "    (chk! \"jba grid ovf\" (fx= (w-jba-grd 100000 100000 128 64) 0))"
-      "    (pu32! sb 0 0) (pu32! sb 4 2) (pu32! sb 8 5)"
-      "    (ffi-write-i64 rq 0 3) (ffi-write-i64 rq 8 5) (ffi-write-i64 rq 16 0) (ffi-write-i64 rq 24 0) (ffi-write-i64 rq 32 1)"
-      "    (chk! \"jba scan ok\" (and (fx= (w-jba-scn sb 12 rq 40) 0) (fx= (ffi-read-i64 rq 16) 5) (fx= (ffi-read-i64 rq 24) 3)))"
-      "    (pu32! sb 4 6) (ffi-write-i64 rq 16 0) (chk! \"jba scan >total\" (fx= (w-jba-scn sb 12 rq 40) 2))"
-      "    ;; JBA BMM plan ok + alias reject"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 16 4) (ffi-write-i64 rq 24 8)"
-      "    (pslot! sl 0 4096 12 24 24 8 3) (pslot! sl 1 8192 64 128 128 8 3)"
-      "    (pslot! sl 2 12288 3 12 12 2 3) (pslot! sl 3 16384 24 48 48 8 3)"
-      "    (chk! \"jba bmm ok\" (and (fx= (w-jba-bmm rq 48 sl 160 po 32) 0) (fx= (ffi-read-i64 po 0) 2) (fx= (ffi-read-i64 po 8) 3)))"
-      "    (pslot! sl 3 4096 24 48 48 8 3) (chk! \"jba bmm alias\" (fx= (w-jba-bmm rq 48 sl 160 po 32) -9))"
-      "    ;; SM90A smem + jagged + dense + ggemm planners"
-      "    (chk! \"sm90 dim 128\" (and (fx= (w-sm-smem 0 0 128) 1) (fx= (w-sm-smem 0 0 96) -1)))"
-      "    (chk! \"sm90 attn smem\" (and (fx= (w-sm-smem 1 0 128) 230400) (fx= (w-sm-smem 1 1 128) 148480)))"
-      "    (chk! \"sm90 ggemm smem\" (fx= (w-sm-smem 3 0 0) 148480))"
-      "    (zero64! rq 0 18) (ffi-write-i64 rq 8 3)"
-      "    (ffi-write-i64 rq 32 65536) (ffi-write-i64 rq 40 131072) (ffi-write-i64 rq 48 196608)"
-      "    (ffi-write-i64 rq 56 262144) (ffi-write-i64 rq 64 327680) (ffi-write-i64 rq 72 393216)"
-      "    (ffi-write-i64 rq 88 2) (ffi-write-i64 rq 96 128) (ffi-write-i64 rq 104 128) (ffi-write-i64 rq 112 128)"
-      "    (ffi-write-i64 rq 120 8) (ffi-write-i64 rq 128 2) (ffi-write-i64 rq 136 128)"
-      "    (chk! \"sm90 jagged TMA ok\" (and (fx= (w-sm-jag rq 144 po 144) 1) (fx= (ffi-read-i64 po 0) 1) (fx= (ffi-read-i64 po 64) 384)))"
-      "    (ffi-write-i64 rq 32 65538) (chk! \"sm90 jagged unaligned -> fb\" (and (fx= (w-sm-jag rq 144 po 144) 1) (fx= (ffi-read-i64 po 0) 0)))"
-      "    ;; SM90A dense BSHD (4D HSoC rc=2 vs legacy 3D rc=1)"
-      "    (zero64! rq 0 18) (ffi-write-i64 rq 8 7)"
-      "    (ffi-write-i64 rq 32 65536) (ffi-write-i64 rq 40 131072) (ffi-write-i64 rq 48 196608) (ffi-write-i64 rq 56 262144)"
-      "    (ffi-write-i64 rq 88 2) (ffi-write-i64 rq 96 256) (ffi-write-i64 rq 104 256) (ffi-write-i64 rq 112 8)"
-      "    (ffi-write-i64 rq 120 2) (ffi-write-i64 rq 128 132)"
-      "    (chk! \"sm90 dense HSoC 4D\" (fx= (w-sm-den rq 144 po 144) 2))"
-      "    (ffi-write-i64 rq 8 6) (chk! \"sm90 dense legacy 3D\" (fx= (w-sm-den rq 144 po 144) 1))"
-      "    ;; FlashB128 BF16/GQA + FP8 + retire_cap"
-      "    (zero64! rq 0 14) (ffi-write-i64 rq 8 2) (ffi-write-i64 rq 16 16) (ffi-write-i64 rq 24 2)"
-      "    (ffi-write-i64 rq 32 128) (ffi-write-i64 rq 40 128) (ffi-write-i64 rq 48 128) (ffi-write-i64 rq 72 10)"
-      "    (chk! \"fb128 bf16 cc10 ok\" (and (fx= (w-fb-bf rq 112 po 56) 1) (fx= (ffi-read-i64 po 32) 8)))"
-      "    (ffi-write-i64 rq 72 9) (chk! \"fb128 bf16 cc9 skip\" (fx= (w-fb-bf rq 112 po 56) 0))"
-      "    (chk! \"fb128 retire_cap\" (and (fx= (w-fb-cap 0) 8) (fx= (w-fb-cap 8) 16) (fx= (w-fb-cap 1073741824) 0) (fx= (w-fb-cap -1) 0)))"
-      "    (c-free sb) (c-free sl) (c-free rq) (c-free po))"
-      "  (print \"[PASS] JBA FFI + SM90A WGMMA + FlashB128 freestanding leaves\") t)")
-    "\n"))
-
-;; LoRA + MLA FP8 + Llama-4 + Omni Talker + Sparse24 + RecSys E2E direct C-ABI checks.
-(def- driver-part2 () -> str
-  (string-join
-    (list
-      "(def- test-cuda-ops-leaves! () -> bool (!io !ffi)"
-      "  (let ((sb (c-calloc 1 128)) (sl (c-calloc 12 40)) (rq (c-calloc 12 8)) (po (c-calloc 8 8)))"
-      "    ;; LoRA grid256 + QLoRA + SGMV"
-      "    (chk! \"lora grid256\" (and (fx= (w-lr-g256 0) 0) (fx= (w-lr-g256 256) 1) (fx= (w-lr-g256 257) 2) (fx= (w-lr-g256 5000000000) 16777216)))"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 16 16) (ffi-write-i64 rq 24 64) (ffi-write-i64 rq 32 128) (ffi-write-i64 rq 40 32) (ffi-write-i64 rq 48 8)"
-      "    (pslot! sl 0 4096 2048 4096 4096 8 3) (pslot! sl 1 16384 1024 4096 4096 3 3)"
-      "    (pslot! sl 2 32768 256 1024 1024 0 3) (pslot! sl 3 49152 256 1024 1024 0 3)"
-      "    (pslot! sl 4 65536 1024 2048 2048 8 3) (pslot! sl 5 81920 512 1024 1024 8 3)"
-      "    (pslot! sl 6 98304 128 512 512 0 3) (pslot! sl 7 114688 1024 2048 2048 8 3)"
-      "    (chk! \"lora qlora fwd TC ok\" (and (fx= (w-lr-ql rq 96 sl 480 po 64) 0) (fx= (ffi-read-i64 po 16) 1)))"
-      "    (pslot! sl 7 4096 1024 2048 2048 8 3) (chk! \"lora qlora alias\" (fx= (w-lr-ql rq 96 sl 480 po 64) -2))"
-      "    ;; SGMV shrink ok + expand base alias allowed vs non-base rejected"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 0 1) (ffi-write-i64 rq 16 4) (ffi-write-i64 rq 24 2) (ffi-write-i64 rq 32 64) (ffi-write-i64 rq 40 8) (ffi-write-i64 rq 48 1)"
-      "    (pslot! sl 0 4096 32 128 128 0 3) (pslot! sl 1 8192 1024 2048 2048 8 3)"
-      "    (pslot! sl 2 16384 4 16 16 2 3) (pslot! sl 3 20480 256 512 512 8 3) (pslot! sl 4 20480 256 512 512 8 3)"
-      "    (chk! \"lora sgmv expand base alias ok\" (and (fx= (w-lr-sg rq 96 sl 200 po 64) 0) (fx= (ffi-read-i64 po 0) 1) (fx= (ffi-read-i64 po 8) 4)))"
-      "    (pslot! sl 3 4096 256 512 512 8 3) (chk! \"lora sgmv input alias reject\" (fx= (w-lr-sg rq 96 sl 200 po 64) -4))"
-      "    ;; MLA FP8: op=9 COPY_I32 ok + overlap reject, op=8 AR_TILED ok"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 0 9) (ffi-write-i64 rq 16 4) (ffi-write-i64 rq 24 8) (ffi-write-i64 rq 32 4)"
-      "    (pslot! sl 0 4096 32 128 128 2 3) (pslot! sl 1 4096 32 128 128 2 3)"
-      "    (chk! \"mla copy_i32 disjoint\" (fx= (w-mla-p rq 96 sl 440 po 64) 0))"
-      "    (ffi-write-i64 rq 24 6) (chk! \"mla copy_i32 overlap\" (fx= (w-mla-p rq 96 sl 440 po 64) -3))"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 0 8) (ffi-write-i64 rq 16 1024) (ffi-write-i64 rq 24 256)"
-      "    (pslot! sl 0 4096 1024 2048 2048 8 3) (pslot! sl 1 8192 1024 2048 2048 8 3)"
-      "    (chk! \"mla ar_tiled ok\" (and (fx= (w-mla-p rq 96 sl 440 po 64) 0) (fx= (ffi-read-i64 po 0) 4)))"
-      "    ;; Llama-4 prefix + ROUTE + LOAD_W4"
-      "    (pstr! sb \"model.layers.0.mlp-exp_1\" 0 24) (chk! \"l4 pfx ok\" (fx= (w-l4-pfx sb 24) 1))"
-      "    (pstr! sb \"bad/path\" 0 8) (chk! \"l4 pfx slash reject\" (fx= (w-l4-pfx sb 8) 0))"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 0 5) (ffi-write-i64 rq 16 4) (ffi-write-i64 rq 24 16) (ffi-write-i64 rq 32 64) (ffi-write-i64 rq 40 1)"
-      "    (pslot! sl 0 4096 64 256 256 0 3) (pslot! sl 1 8192 256 512 512 8 3) (pslot! sl 2 12288 256 512 512 8 3)"
-      "    (pslot! sl 3 16384 4 16 16 2 3) (pslot! sl 4 20480 4 16 16 0 3)"
-      "    (chk! \"l4 route ok\" (and (fx= (w-l4-p rq 96 sl 320 po 64) 0) (fx= (ffi-read-i64 po 0) 4)))"
-      "    ;; Omni Talker: op=7 COMBINE + op=10 SAMPLE mode=0&&seen reject"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 0 7) (ffi-write-i64 rq 16 4) (ffi-write-i64 rq 24 512) (ffi-write-i64 rq 32 2)"
-      "    (pslot! sl 0 4096 4096 16384 16384 0 3) (pslot! sl 1 32768 8 32 32 2 3) (pslot! sl 2 40960 2048 4096 4096 8 3)"
-      "    (pslot! sl 3 49152 4 16 16 0 3) (pslot! sl 4 57344 2048 4096 4096 8 3)"
-      "    (chk! \"ot combine ok\" (and (fx= (w-ot-p rq 96 sl 440 po 64) 0) (fx= (ffi-read-i64 po 0) 2) (fx= (ffi-read-i64 po 8) 4)))"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 0 10) (ffi-write-i64 rq 16 64) (ffi-write-i64 rq 24 8) (ffi-write-i64 rq 32 1234)"
-      "    (ffi-write-i64 rq 56 0) (ffi-write-i64 rq 64 0) (ffi-write-i64 rq 72 0) (ffi-write-i64 rq 80 10) (ffi-write-i64 rq 88 16)"
-      "    (pslot! sl 0 4096 64 128 128 8 3) (pslot! sl 1 8192 64 256 256 2 3) (pslot! sl 2 12288 16 64 64 2 3) (pslot! sl 3 0 0 0 0 0 0)"
-      "    (chk! \"ot sample mode0+seen reject\" (fx= (w-ot-p rq 96 sl 440 po 64) -2))"
-      "    ;; Sparse24: op=0 prune, op=2 GEMM GEN/G64/G128/SPLIT-K"
-      "    (zero64! rq 0 12) (ffi-write-i64 rq 0 2) (ffi-write-i64 rq 16 64) (ffi-write-i64 rq 24 512) (ffi-write-i64 rq 32 2048)"
-      "    (ffi-write-i64 rq 40 8) (ffi-write-i64 rq 48 108) (ffi-write-i64 rq 56 102400) (ffi-write-i64 rq 64 4194304) (ffi-write-i64 rq 72 1)"
-      "    (pslot! sl 0 65536 131072 262144 262144 8 35) (pslot! sl 1 524288 524288 1048576 1048576 8 35)"
-      "    (pslot! sl 2 2097152 32768 131072 131072 3 35) (pslot! sl 3 3145728 32768 65536 65536 8 35)"
-      "    (chk! \"sp24 gemm split-K\" (and (fx= (w-sp-p rq 96 sl 160 po 64) 0) (fx= (ffi-read-i64 po 8) 3) (fx>= (ffi-read-i64 po 32) 2)))"
-      "    (ffi-write-i64 rq 16 1536) (pslot! sl 0 65536 3145728 6291456 6291456 8 35) (pslot! sl 3 16777216 786432 1572864 1572864 8 35)"
-      "    (chk! \"sp24 gemm 128x128\" (and (fx= (w-sp-p rq 96 sl 160 po 64) 0) (fx= (ffi-read-i64 po 8) 2) (fx= (ffi-read-i64 po 40) 76800)))"
-      "    ;; RecSys E2E rs_as_emb_name"
-      "    (pu32! sb 0 16) (pu32! sb 4 64) (pu32! sb 8 32) (pu32! sb 12 4) (pu32! sb 16 1065353216) (pu32! sb 20 1073741824)"
-      "    (let ((n (w-rs-emb sb 24 (fx+ sb 32) 96)))"
-      "      (chk! \"rs_as_emb_name len\" (fx= n 51))"
-      "      (chk! \"rs_as_emb_name exact\" (equal (ffi-read-cstr (fx+ sb 32) 96) \"embedding.d16.h64.f32.p4.m3f800000.s40000000.weight\")))"
-      "    (chk! \"rs_as_emb_name short reject\" (fx= (w-rs-emb sb 24 (fx+ sb 32) 16) -1))"
-      "    (c-free sb) (c-free sl) (c-free rq) (c-free po))"
-      "  (print \"[PASS] LoRA + MLA FP8 + Llama-4 + Omni Talker + Sparse24 + RecSys E2E freestanding leaves\") t)"
-      "(def main () -> i64 (!io !ffi) (test-metal-leaves!) (test-jba-sm90-fb128!) (test-cuda-ops-leaves!) 0)")
-    "\n"))
-
-;; C11 expected-value tables for the Metal wire schema, status, Vulkan plan and copy-extent leaves.
-(def- metal-policy-c-src () -> str
-  (string-join
-    (list
-      "static int mtl_schema(void) {"
-      "  const int narg[] = {9, 7, 6, 7, 6, 9, 4, 4, 13, 4, 6, 3, 5, 1};"
-      "  const int dst[] = {2, 2, 3, 3, 2, 3, 1, 2, 3, 2, 2, 1, 1, 0};"
-      "  for (int op = 0; op < 14; ++op) {"
-      "    uint64_t schema = (uint64_t)w4e_as_mtl_wire_schema(op);"
-      "    if (schema >> 52 != (uint64_t)dst[op]) return 33;"
-      "    for (int i = 0; i < 13; ++i) {"
-      "      uint64_t kind = (schema >> (i * 4)) & 15u;"
-      "      if (i < narg[op] ? (kind == 0 || kind > 9) : kind != 0) return 34;"
-      "    }"
-      "  }"
-      "  if (w4e_as_mtl_wire_schema(-1) != -1 || w4e_as_mtl_wire_schema(14) != -1) return 35;"
-      "  if (w4e_as_mtl_status_class(-6, 0) != 2 || w4e_as_mtl_status_class(-6, 1) != 5 ||"
-      "      w4e_as_mtl_status_class(-2, 0) != 1 || w4e_as_mtl_status_class(-7, 1) != 1 ||"
-      "      w4e_as_mtl_status_class(-3, 1) != 3 || w4e_as_mtl_status_class(-1, 0) != 4) return 36;"
-      "  return 0;"
-      "}"
-      "/* Expected plan for each verb, then the reverse cast: Vulkan op, 3 counts, 3 offsets, m n k g b h hkv cap. */"
-      "static const uint64_t vk_want[14][15] = {"
-      "  {5, 101, 103, 107, 0, 0, 0, 3, 5, 7, 0, 0, 0, 0, 0},     /* GEMM: M N K */"
-      "  {6, 101, 103, 107, 0, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0},     /* GEMV: N K */"
-      "  {7, 101, 103, 107, 0, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0},     /* Q8_0_GEMV: N K */"
-      "  {9, 101, 103, 107, 0, 0, 0, 0, 3, 5, 7, 0, 0, 0, 0},     /* Q4_G32_GEMV: N K group */"
-      "  {2, 101, 103, 107, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0, 0},     /* RMSNORM: rows D */"
-      "  {4, 101, 103, 103, 0, 2, 2, 3, 7, 5, 0, 0, 0, 0, 0},     /* ROPE: rows D S, table offset */"
-      "  {3, 101, 103, 107, 0, 0, 0, 3, 5, 0, 0, 0, 0, 0, 0},     /* SOFTMAX: rows D */"
-      "  {1, 101, 3, 107, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0},       /* SWIGLU: n */"
-      "  {10, 101, 103, 103, 0, 0, 0, 11, 13, 19, 0, 3, 5, 7, 17}, /* SDPA: Sq Sk D, B H Hkv Skcap */"
-      "  {0, 101, 3, 107, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0},       /* ADD: n */"
-      "  {8, 101, 103, 107, 0, 0, 0, 3, 5, 7, 2, 0, 0, 0, 0},     /* EMBED: T D V id-kind */"
-      "  {11, 3, 103, 107, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0},      /* CAST f32 -> f16 */"
-      "  {13, 101, 103, 107, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},    /* COPY */"
-      "  {12, 3, 103, 107, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0}};     /* CAST f16 -> f32 */"
-      "static int mtl_vk_plan(void) {"
-      "  const uint64_t dims[7] = {3, 5, 7, 11, 13, 17, 19};"
-      "  const uint8_t *p = (const uint8_t *)dims;"
-      "  uint64_t job[14], fill[14];"
-      "  memset(fill, 0xa5, sizeof(fill));"
-      "  for (int row = 0; row < 14; ++row) {"
-      "    uint64_t plan[6] = {101, 103, 107, 109, row == 13 ? 0 : 2, 0};"
-      "    memcpy(job, fill, sizeof(job));"
-      "    int64_t vk = w4e_as_mtl_vk_plan(row == 13 ? 11 : row, p, 56, (const uint8_t *)plan, 48, (uint8_t *)job, 112);"
-      "    if (vk != (int64_t)vk_want[row][0] || memcmp(job, vk_want[row] + 1, sizeof(job))) {"
-      "      fprintf(stderr, \"vk_plan row %d mismatch\\n\", row);"
-      "      return 41;"
-      "    }"
-      "  }"
-      "  /* A rejected request leaves the job untouched. */"
-      "  const uint64_t plan[6] = {101, 103, 107, 109, 2, 0};"
-      "  const uint8_t *q = (const uint8_t *)plan;"
-      "  uint8_t *o = (uint8_t *)job;"
-      "  memcpy(job, fill, sizeof(job));"
-      "  if (w4e_as_mtl_vk_plan(-1, p, 56, q, 48, o, 112) >= 0 || w4e_as_mtl_vk_plan(13, p, 56, q, 48, o, 112) >= 0 ||"
-      "      w4e_as_mtl_vk_plan(5, p, 55, q, 48, o, 112) >= 0 || w4e_as_mtl_vk_plan(5, p, 56, q, 47, o, 112) >= 0 ||"
-      "      w4e_as_mtl_vk_plan(5, p, 56, q, 48, o, 111) >= 0 || w4e_as_mtl_vk_plan(5, NULL, 56, q, 48, o, 112) >= 0 ||"
-      "      w4e_as_mtl_vk_plan(5, p, 56, NULL, 48, o, 112) >= 0 || w4e_as_mtl_vk_plan(5, p, 56, q, 48, NULL, 112) >= 0 ||"
-      "      memcmp(job, fill, sizeof(job))) return 42;"
-      "  return 0;"
-      "}"
-      "static int mtl_copy_extents(void) {"
-      "  /* RtMetalCopy3D: n0 n1 | n2 | src_off s0 s1 | dst_off s0 s1. */"
-      "  uint64_t c[8] = {UINT64_C(2) << 32 | 2, 3, 1, 10, 4, 2, 11, 3}, ext[2] = {0};"
-      "  const uint8_t *cp = (const uint8_t *)c;"
-      "  uint8_t *o = (uint8_t *)ext;"
-      "  if (w4e_as_mtl_copy_extents(cp, 64, 18, 19, o, 16) != 0 || ext[0] != 18 || ext[1] != 19) return 37;"
-      "  /* Exact bounds, negative element counts, short or null slices. Outputs stay untouched. */"
-      "  if (w4e_as_mtl_copy_extents(cp, 64, 17, 19, o, 16) != -2 || w4e_as_mtl_copy_extents(cp, 64, 18, 18, o, 16) != -2 ||"
-      "      w4e_as_mtl_copy_extents(cp, 64, -1, 19, o, 16) != -2 || w4e_as_mtl_copy_extents(cp, 64, 18, -1, o, 16) != -2 ||"
-      "      w4e_as_mtl_copy_extents(cp, 64, INT64_MIN, 19, o, 16) != -2 ||"
-      "      w4e_as_mtl_copy_extents(cp, 64, 18, INT64_MIN, o, 16) != -2 ||"
-      "      w4e_as_mtl_copy_extents(cp, 63, 18, 19, o, 16) != -2 || w4e_as_mtl_copy_extents(cp, 64, 18, 19, o, 15) != -2 ||"
-      "      w4e_as_mtl_copy_extents(NULL, 64, 18, 19, o, 16) != -2 || w4e_as_mtl_copy_extents(cp, 64, 18, 19, NULL, 16) != -2) return 38;"
-      "  c[7] = 2; /* destination rows overlap */"
-      "  if (w4e_as_mtl_copy_extents(cp, 64, 18, 19, o, 16) != -2) return 39;"
-      "  c[7] = 3; c[2] = UINT64_MAX;"
-      "  if (w4e_as_mtl_copy_extents(cp, 64, 18, 19, o, 16) != -7) return 40;"
-      "  c[1] = 0; /* an empty copy is a no-op, but negative extents still fail */"
-      "  if (w4e_as_mtl_copy_extents(cp, 64, 0, 0, o, 16) != 1 || w4e_as_mtl_copy_extents(cp, 64, -1, 0, o, 16) != -2 ||"
-      "      w4e_as_mtl_copy_extents(cp, 64, 0, -1, o, 16) != -2 || ext[0] != 18 || ext[1] != 19) return 43;"
-      "  return 0;"
-      "}")
-    "\n"))
-
-;; Production rt_metal_dispatch.h harness, part 1: daemon hooks, a recording Vulkan backend and a wire-line runner.
-(def- dispatch-c-hooks () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include \"rt_common.h\""
-      "#include <math.h>"
-      "#include \"rt_vulkan_dispatch.h\""
-      "#include \"rt_metal_dispatch.h\""
-      "/* Daemon hooks that rt_metal_dispatch.h declares but these verbs never reach. */"
-      "static void send_err(int f, uint64_t r, int o, const char *c, const char *m) { (void)f; (void)r; (void)o; (void)c; (void)m; }"
-      "static void send_ok(int f, uint64_t r, const char *p) { (void)f; (void)r; (void)p; }"
-      "static void send_ok_u64(int f, uint64_t r, uint64_t v) { (void)f; (void)r; (void)v; }"
-      "static bool resolve_ref(RtState *s, const char *t, bool b, const uint64_t *r, int c, uint64_t *o, char *e, char *m, size_t z) {"
-      "  (void)s; (void)t; (void)b; (void)r; (void)c; (void)o; (void)e; (void)m; (void)z; return false;"
-      "}"
-      "static int rt_alloc_slot(RtState *s, RtDtype d, int64_t n, uint64_t *o, char *e, size_t z) {"
-      "  (void)s; (void)d; (void)n; (void)o; (void)e; (void)z; return -1;"
-      "}"
-      "static void rt_free_slot_idx(RtState *s, int i) { (void)s; (void)i; }"
-      "/* Recording Vulkan backend: keeps the job that the production dispatcher built. */"
-      "static RtVulkanJob g_job;"
-      "static int g_jobs;"
-      "static RtVulkanStatus g_status;"
-      "RtVulkanStatus rt_vulkan_run_job(RtVulkanCtx *c, const RtVulkanJob *j) { (void)c; g_job = *j; ++g_jobs; return g_status; }"
-      "const char *rt_vulkan_last_error(const RtVulkanCtx *c) { (void)c; return \"mock\"; }"
-      "RtVulkanStatus rt_vulkan_info(const RtVulkanCtx *c, RtVulkanInfo *i) { (void)c; memset(i, 0, sizeof(*i)); return RT_VULKAN_OK; }"
-      "#define CHK(ok, ...) do { if (!(ok)) { fprintf(stderr, \"FAIL: \" __VA_ARGS__); fputc('\\n', stderr); exit(1); } } while (0)"
-      "enum { NSLOT = 9, NELEM = 512 };"
-      "static RtState *g_st;"
-      "static uint64_t g_mem[NSLOT][NELEM];"
-      "static uint64_t g_out;"
-      "static char g_code[32], g_msg[256];"
-      "/* @1..@4 f32, @5 u8, @6 i32, @7 f16, @8 f64 (never a legal operand). */"
-      "static void reset(bool vulkan) {"
-      "  static const RtDtype dt[NSLOT] = {DT_F32, DT_F32, DT_F32, DT_F32, DT_F32, DT_U8, DT_I32, DT_F16, DT_F64};"
-      "  memset(g_mem, 0, sizeof(g_mem));"
-      "  memset(&g_job, 0, sizeof(g_job));"
-      "  g_jobs = 0;"
-      "  g_status = RT_VULKAN_OK;"
-      "  g_st->vulkan = vulkan ? (struct RtVulkanCtx *)(void *)g_mem : NULL;"
-      "  for (int i = 1; i < NSLOT; ++i)"
-      "    g_st->slots[i] = (RtSlot){.in_use = true, .gen = 1, .dtype = dt[i], .numel = NELEM,"
-      "                              .nbytes = NELEM * rt_dtype_size(dt[i]), .host_ptr = g_mem[i]};"
-      "}"
-      "/* Runs one wire line through rt_mtl_exec_verb. swap >= 0 replaces the swap-th @operand with @8. */"
-      "static bool run(const char *line, int swap) {"
-      "  char buf[256], hs[4][24], *tok[16], *save = NULL;"
-      "  int n = 0, nh = 0;"
-      "  snprintf(buf, sizeof(buf), \"%s\", line);"
-      "  for (char *t = strtok_r(buf, \" \", &save); t && n < 16; t = strtok_r(NULL, \" \", &save)) {"
-      "    if (*t == '@') {"
-      "      snprintf(hs[nh], sizeof(hs[nh]), \"%\" PRIu64, rt_make_handle(nh == swap ? 8 : t[1] - '0', 1));"
-      "      t = hs[nh++];"
-      "    }"
-      "    tok[n++] = t;"
-      "  }"
-      "  RtMtlErr e = {g_code, g_msg, sizeof(g_msg)};"
-      "  g_out = 0;"
-      "  g_code[0] = g_msg[0] = 0;"
-      "  return rt_mtl_exec_verb(g_st, tok[0], tok + 1, n - 1, &g_out, &e);"
-      "}"
-      "static void reject(const char *line, const char *why) {"
-      "  uint64_t before[NSLOT][NELEM];"
-      "  memcpy(before, g_mem, sizeof(before));"
-      "  g_jobs = 0;"
-      "  CHK(!run(line, -1) && !strcmp(g_code, \"ERR_INVALID_ARG\") && strstr(g_msg, why), \"%s: want '%s', got %s '%s'\", line, why, g_code, g_msg);"
-      "  CHK(g_jobs == 0 && !memcmp(before, g_mem, sizeof(before)), \"%s: rejected verb had effects\", line);"
-      "}")
-    "\n"))
-
-;; Production harness, part 2: the exact Vulkan job for every verb, plus dtype rejection for every operand.
-(def- dispatch-c-jobs () -> str
-  (string-join
-    (list
-      "typedef struct {"
-      "  const char *line;"
-      "  int op, in[3][3], out, out_bytes; /* in: slot, byte offset, bytes */"
-      "  uint32_t dim[8];                  /* m n k g b h h_kv kv_cap */"
-      "  bool ta, tb;"
-      "  float scalar;"
-      "} Row;"
-      "static const Row rows[] = {"
-      "  {\"GEMM f32 @1 @2 @3 3 5 7 1 0\", RT_VK_GEMM, {{1, 0, 84}, {2, 0, 140}}, 3, 60, {3, 5, 7}, true, false, 0},"
-      "  {\"GEMM f32 @1 @2 @3 3 5 7 0 1\", RT_VK_GEMM, {{1, 0, 84}, {2, 0, 140}}, 3, 60, {3, 5, 7}, false, true, 0},"
-      "  {\"GEMV f32 @1 @2 @3 5 7 1\", RT_VK_GEMV, {{1, 0, 28}, {2, 0, 140}}, 3, 20, {0, 5, 7}, false, true, 0},"
-      "  {\"GEMV f32 @1 @2 @3 5 7 0\", RT_VK_GEMV, {{1, 0, 28}, {2, 0, 140}}, 3, 20, {0, 5, 7}, false, false, 0},"
-      "  {\"Q8_0_GEMV @1 @5 @2 @3 5 7\", RT_VK_Q8_GEMV, {{1, 0, 28}, {5, 0, 35}, {2, 0, 20}}, 3, 20, {0, 5, 7}, false, false, 0},"
-      "  {\"Q4_G32_GEMV @1 @5 @2 @3 5 8 4\", RT_VK_Q4_GEMV, {{1, 0, 32}, {5, 0, 20}, {2, 0, 40}}, 3, 20, {0, 5, 8, 4}, false, false, 0},"
-      "  {\"RMSNORM @1 @2 @3 3 5 0.5\", RT_VK_RMSNORM, {{1, 0, 60}, {2, 0, 20}}, 3, 60, {3, 5}, false, false, 0.5f},"
-      "  {\"RMSNORM @1 0 @3 3 5 0.5\", RT_VK_RMSNORM, {{1, 0, 60}}, 3, 60, {3, 5}, false, false, 0.5f},"
-      "  {\"ROPE @1 @2 @3 @4 6 3 4 2 1\", RT_VK_ROPE, {{1, 0, 96}, {2, 16, 24}, {3, 16, 24}}, 4, 96, {6, 4, 3}, false, true, 0},"
-      "  {\"SOFTMAX @1 @2 3 5\", RT_VK_SOFTMAX, {{1, 0, 60}}, 2, 60, {3, 5}, false, false, 0},"
-      "  {\"SWIGLU @1 @2 @3 9\", RT_VK_SWIGLU, {{1, 0, 36}, {2, 0, 36}}, 3, 36, {0, 9}, false, false, 0},"
-      "  {\"SDPA @1 @2 @3 @4 2 4 2 3 5 7 6 0.25 1\", RT_VK_SDPA, {{1, 0, 576}, {2, 0, 672}, {3, 0, 672}}, 4, 576, {3, 5, 6, 0, 2, 4, 2, 7}, false, true, 0.25f},"
-      "  {\"ADD @1 @2 @3 9\", RT_VK_ADD, {{1, 0, 36}, {2, 0, 36}}, 3, 36, {0, 9}, false, false, 0},"
-      "  {\"EMBED @1 @6 @2 3 5 7\", RT_VK_EMBED, {{1, 0, 140}, {6, 0, 12}}, 2, 60, {3, 5, 7, RT_VULKAN_ID_I32}, false, false, 0},"
-      "  {\"CAST @1 @7 9\", RT_VK_CAST_F32_F16, {{1, 0, 36}}, 7, 18, {0, 9}, false, false, 0},"
-      "  {\"CAST @7 @1 9\", RT_VK_CAST_F16_F32, {{7, 0, 18}}, 1, 36, {0, 9}, false, false, 0},"
-      "  {\"COPY @1 @2 2 3 4 1 20 5 2 25 6\", RT_VK_COPY_STRIDED, {{1, 0, 140}}, 2, 172, {0}, false, false, 0}};"
-      "static void vulkan_jobs(void) {"
-      "  for (size_t r = 0; r < sizeof(rows) / sizeof(rows[0]); ++r) {"
-      "    const Row *w = &rows[r];"
-      "    reset(true);"
-      "    CHK(run(w->line, -1) && g_jobs == 1, \"%s: %s %s\", w->line, g_code, g_msg);"
-      "    const RtVulkanJob *j = &g_job;"
-      "    CHK(j->op == (RtVulkanOp)w->op, \"%s: op %d\", w->line, (int)j->op);"
-      "    for (int i = 0; i < 3; ++i) {"
-      "      const char *base = (const char *)g_mem[w->in[i][0]];"
-      "      bool on = w->in[i][0] != 0;"
-      "      CHK(j->in[i].present == on && j->in[i].bytes == (size_t)w->in[i][2] &&"
-      "          j->in[i].data == (on ? base + w->in[i][1] : NULL), \"%s: input %d\", w->line, i);"
-      "    }"
-      "    CHK(g_out == rt_make_handle(w->out, 1) && j->out == g_mem[w->out] && j->out_bytes == (size_t)w->out_bytes, \"%s: output\", w->line);"
-      "    const uint32_t d[8] = {j->m, j->n, j->k, j->g, j->b, j->h, j->h_kv, j->kv_cap};"
-      "    CHK(!memcmp(d, w->dim, sizeof(d)), \"%s: dims %u %u %u %u %u %u %u %u\", w->line, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);"
-      "    CHK(j->ta == w->ta && j->tb == w->tb, \"%s: flags %d %d\", w->line, j->ta, j->tb);"
-      "    CHK((w->op == RT_VK_SDPA ? j->scale : j->eps) == w->scalar, \"%s: scalar\", w->line);"
-      "    /* No verb takes an f64 operand, whichever slot it lands in. */"
-      "    int nh = 0;"
-      "    for (const char *s = w->line; *s; ++s) nh += *s == '@';"
-      "    for (int i = 0; i < nh; ++i) {"
-      "      g_jobs = 0;"
-      "      CHK(!run(w->line, i) && !strcmp(g_code, \"ERR_INVALID_ARG\") && g_jobs == 0, \"%s: accepted f64 operand %d\", w->line, i);"
-      "    }"
-      "  }"
-      "  const RtVulkanCopy3D *c = &g_job.copy; /* COPY is the last row */"
-      "  CHK(c->n0 == 2 && c->n1 == 3 && c->n2 == 4 && c->src_off == 1 && c->src_s0 == 20 && c->src_s1 == 5 &&"
-      "      c->dst_off == 2 && c->dst_s0 == 25 && c->dst_s1 == 6, \"COPY descriptor\");"
-      "  static const struct { RtVulkanStatus status; const char *code; } err[] = {"
-      "    {RT_VULKAN_ERR_INVALID_ARG, \"ERR_INVALID_ARG\"}, {RT_VULKAN_ERR_OVERFLOW, \"ERR_INVALID_ARG\"},"
-      "    {RT_VULKAN_ERR_OOM, \"ERR_OOM\"}, {RT_VULKAN_ERR_BAD_HANDLE, \"ERR_VULKAN\"}, {RT_VULKAN_ERR_EXEC, \"ERR_VULKAN\"}};"
-      "  for (size_t i = 0; i < sizeof(err) / sizeof(err[0]); ++i) {"
-      "    g_status = err[i].status;"
-      "    CHK(!run(\"ADD @1 @2 @3 9\", -1) && !strcmp(g_code, err[i].code), \"status %d -> %s\", (int)g_status, g_code);"
-      "  }"
-      "}")
-    "\n"))
-
-;; Production harness, part 3: rejected verbs have no effect, and CPU copy / transpose results are exact.
-(def- dispatch-c-main () -> str
-  (string-join
-    (list
-      "static void rejections(bool vulkan) {"
-      "  reset(vulkan);"
-      "  /* Quantized weights must be u8, even when the slot is large enough. */"
-      "  reject(\"Q8_0_GEMV @1 @2 @3 @4 5 7\", \"wrong dtype\");"
-      "  reject(\"Q8_0_GEMV @1 @6 @3 @4 5 7\", \"wrong dtype\");"
-      "  reject(\"Q8_0_GEMV @1 @7 @3 @4 5 7\", \"wrong dtype\");"
-      "  reject(\"Q4_G32_GEMV @1 @2 @3 @4 5 8 4\", \"wrong dtype\");"
-      "  reject(\"GEMM f32 @7 @2 @3 2 2 2 0 0\", \"wrong dtype\");"
-      "  reject(\"COPY @1 @1 1 1 4 0 0 0 8 0 0\", \"must not alias\");"
-      "  reject(\"COPY @1 @2 1 1 513 0 0 0 0 0 0\", \"out of bounds\");"
-      "  reject(\"COPY @1 @2 1 2 4 0 0 4 0 0 3\", \"overlapping (-2)\");"
-      "  g_st->slots[1].numel = -1;"
-      "  reject(\"COPY @1 @2 1 1 4 0 0 0 0 0 0\", \"out of bounds or overlapping (-2)\");"
-      "  g_st->slots[1].numel = NELEM;"
-      "  g_st->slots[2].numel = -1;"
-      "  reject(\"COPY @1 @2 1 1 4 0 0 0 0 0 0\", \"out of bounds or overlapping (-2)\");"
-      "  reject(\"COPY @1 @2 0 1 4 0 0 0 0 0 0\", \"out of bounds or overlapping (-2)\");"
-      "}"
-      "static void cpu_verbs(void) {"
-      "  reset(false);"
-      "  uint32_t *src = (uint32_t *)g_mem[1], *dst = (uint32_t *)g_mem[2], want[2 * NELEM];"
-      "  /* NaN payloads survive, and holes between destination rows keep their old bytes. */"
-      "  for (uint32_t i = 0; i < 2 * NELEM; ++i) { src[i] = 0x7fa00000u + i; dst[i] = want[i] = 0xdead0000u + i; }"
-      "  for (int i = 0; i < 2; ++i) for (int j = 0; j < 3; ++j) for (int k = 0; k < 4; ++k)"
-      "    want[2 + i * 25 + j * 6 + k] = src[1 + i * 20 + j * 5 + k];"
-      "  CHK(run(\"COPY @1 @2 2 3 4 1 20 5 2 25 6\", -1) && g_out == rt_make_handle(2, 1) && !memcmp(dst, want, sizeof(want)), \"CPU COPY: %s\", g_msg);"
-      "  CHK(run(\"COPY @1 @2 2 0 4 1 20 5 2 25 6\", -1) && !memcmp(dst, want, sizeof(want)), \"CPU empty COPY\");"
-      "  memcpy(want + 100, src, NELEM / 2 * sizeof(*src));"
-      "  CHK(run(\"COPY @1 @2 1 1 256 0 0 0 100 0 0\", -1) && !memcmp(dst, want, sizeof(want)), \"CPU single-row COPY\");"
-      "  /* y = a B and y = a B^T differ for a non-symmetric B. */"
-      "  memcpy(g_mem[1], (const float[]){1, 2}, 8);"
-      "  memcpy(g_mem[2], (const float[]){1, 2, 3, 4}, 16);"
-      "  const float *y = (const float *)g_mem[3];"
-      "  CHK(run(\"GEMV f32 @1 @2 @3 2 2 0\", -1) && y[0] == 7 && y[1] == 10, \"CPU GEMV\");"
-      "  CHK(run(\"GEMV f32 @1 @2 @3 2 2 1\", -1) && y[0] == 5 && y[1] == 11, \"CPU GEMV transposed\");"
-      "  CHK(g_jobs == 0, \"CPU session reached Vulkan\");"
-      "}"
-      "int main(void) {"
-      "  g_st = (RtState *)calloc(1, sizeof(*g_st));"
-      "  CHK(g_st != NULL, \"alloc\");"
-      "  vulkan_jobs();"
-      "  rejections(true);"
-      "  rejections(false);"
-      "  cpu_verbs();"
-      "  free(g_st);"
-      "  puts(\"W4E_DISPATCH_OK\");"
-      "  return 0;"
-      "}")
-    "\n"))
-
-;; C11 parity + Clang trapping alignment/UBSan probe (exhaustive 65,536 f16<->f32 parity + unaligned +1B safety).
-(def- ubsan-parity-c-src () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include \"ext/ml/rt_common.h\""
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <string.h>"
-      "extern int64_t w4e_as_mtl_wire_schema(int64_t op);"
-      "extern int64_t w4e_as_mtl_status_class(int64_t status, int64_t vulkan);"
-      "extern int64_t w4e_as_mtl_copy_extents(const uint8_t *s, int64_t sl, int64_t src, int64_t dst, uint8_t *o, int64_t ol);"
-      "extern int64_t w4e_as_mtl_vk_plan(int64_t op, const uint8_t *p, int64_t pl, const uint8_t *s, int64_t sl, uint8_t *o, int64_t ol);"
-      "extern int64_t w4e_as_mtl_cpu_cast(const uint8_t *s, int64_t sl, uint8_t *d, int64_t dl, int64_t n, int64_t to16);"
-      "extern int64_t w4e_as_mtl_cpu_embed4(const uint8_t *t, int64_t tl, const uint8_t *i, int64_t il, uint8_t *o, int64_t ol);"
-      "extern int64_t w4e_as_mtl_cpu_embed8(const uint8_t *t, int64_t tl, const uint8_t *i, int64_t il, uint8_t *o, int64_t ol);"
-      "extern int64_t w4e_as_jba_scan_chunk(const uint8_t *b, int64_t bl, uint8_t *st, int64_t sl);"
-      "extern int64_t w4e_as_mtl_embed_ids_ok(const uint8_t *p, int64_t n, int64_t t, int64_t v, int64_t k);"
-      "extern int64_t w4e_as_mla_plan_op(const uint8_t *r, int64_t rl, const uint8_t *s, int64_t sl, uint8_t *o, int64_t ol);"
-      "extern int64_t w4e_as_ot_plan_op(const uint8_t *r, int64_t rl, const uint8_t *s, int64_t sl, uint8_t *o, int64_t ol);"
-      "extern int64_t w4e_as_sp24_plan_op(const uint8_t *r, int64_t rl, const uint8_t *s, int64_t sl, uint8_t *o, int64_t ol);"
-      "extern int64_t w4e_as_fb128_plan_bf16(const uint8_t *r, int64_t rl, uint8_t *o, int64_t ol);"
-      "extern int64_t rs_as_put_hex8(int64_t v, uint8_t *d, int64_t dl, int64_t pos);"
-      "extern int64_t rs_as_emb_name(const uint8_t *p, int64_t pl, uint8_t *d, int64_t dl);"
-      (metal-policy-c-src)
-      "int main(void) {"
-      "  int policy = mtl_schema(); if (!policy) policy = mtl_vk_plan(); if (!policy) policy = mtl_copy_extents();"
-      "  if (policy) return policy;"
-      "  /* 1. Exhaustive 65,536-value f16 -> f32 and f32 -> f16 bit-exact parity vs rt_common.h */"
-      "  static uint16_t all_h[65536], rt_h[65536];"
-      "  static float all_f[65536];"
-      "  for (uint32_t i = 0; i < 65536u; ++i) all_h[i] = (uint16_t)i;"
-      "  if (!w4e_as_mtl_cpu_cast((const uint8_t *)all_h, (int64_t)sizeof(all_h), (uint8_t *)all_f, (int64_t)sizeof(all_f), 65536, 0)) return 1;"
-      "  for (uint32_t i = 0; i < 65536u; ++i) {"
-      "    float want = rt_f16_to_f32((uint16_t)i);"
-      "    uint32_t wa, wb; memcpy(&wa, &want, 4u); memcpy(&wb, &all_f[i], 4u);"
-      "    if (wa != wb) { fprintf(stderr, \"f16->f32 mismatch h=0x%04x want=0x%08x got=0x%08x\\n\", i, wa, wb); return 2; }"
-      "  }"
-      "  if (!w4e_as_mtl_cpu_cast((const uint8_t *)all_f, (int64_t)sizeof(all_f), (uint8_t *)rt_h, (int64_t)sizeof(rt_h), 65536, 1)) return 3;"
-      "  for (uint32_t i = 0; i < 65536u; ++i) {"
-      "    uint16_t want = rt_f32_to_f16(all_f[i]);"
-      "    if (want != rt_h[i]) { fprintf(stderr, \"f32->f16 rt mismatch h=0x%04x want=0x%04x got=0x%04x\\n\", i, want, rt_h[i]); return 4; }"
-      "  }"
-      "  /* 2. Adversarial f32 -> f16 cases: subnormal boundaries, RNE ties, overflow, negative zero, sNaN/qNaN */"
-      "  static const uint32_t edge_u[] = {0u, 0x80000000u, 0x00000001u, 0x33000000u, 0x33800000u, 0x33800001u,"
-      "    0x387fe000u, 0x387ff000u, 0x38800000u, 0x38801000u, 0x38803000u, 0x477fe000u, 0x477ff000u,"
-      "    0x47800000u, 0x7f800000u, 0xff800000u, 0x7f800001u, 0x7fc01234u, 0xffc0abcdu};"
-      "  const int ne = (int)(sizeof(edge_u) / sizeof(edge_u[0]));"
-      "  uint16_t edge_h[32];"
-      "  if (!w4e_as_mtl_cpu_cast((const uint8_t *)edge_u, (int64_t)sizeof(edge_u), (uint8_t *)edge_h, (int64_t)sizeof(edge_h), ne, 1)) return 5;"
-      "  for (int i = 0; i < ne; ++i) {"
-      "    float fv; memcpy(&fv, &edge_u[i], 4u);"
-      "    uint16_t want = rt_f32_to_f16(fv);"
-      "    if (want != edge_h[i]) { fprintf(stderr, \"edge f32->f16 mismatch i=%d u=0x%08x want=0x%04x got=0x%04x\\n\", i, edge_u[i], want, edge_h[i]); return 6; }"
-      "  }"
-      "  /* 3. Unaligned +1B buffers under Clang trapping alignment UBSan */"
-      "  _Alignas(8) uint8_t raw[40]; memset(raw, 0, sizeof(raw));"
-      "  int64_t id64 = 5; memcpy(raw + 1, &id64, 8u);"
-      "  if (!w4e_as_mtl_embed_ids_ok(raw + 1, 8, 1, 6, 2)) return 7;"
-      "  if (w4e_as_mtl_embed_ids_ok(raw + 1, 8, 1, 5, 2)) return 8;"
-      "  uint32_t fone = 0x3f800000u; memcpy(raw + 1, &fone, 4u);"
-      "  if (!w4e_as_mtl_cpu_cast(raw + 1, 4, raw + 17, 2, 1, 1)) return 9;"
-      "  uint16_t hgot = 0; memcpy(&hgot, raw + 17, 2u); if (hgot != 0x3c00u) return 10;"
-      "  /* 4. rs_as_emb_name parity vs snprintf */"
-      "  uint32_t p[6] = {128u, 512u, 256u, 16u, 0xbf000000u, 0x3f800000u};"
-      "  char a[120], b[120];"
-      "  if (rs_as_emb_name((const uint8_t *)p, 24, (uint8_t *)a, 120) < 0) return 11;"
-      "  snprintf(b, sizeof(b), \"embedding.d%u.h%u.f%u.p%u.m%08x.s%08x.weight\", p[0], p[1], p[2], p[3], p[4], p[5]);"
-      "  if (strcmp(a, b) != 0) return 12;"
-      "  /* 5. R2 hostile bounds: negative slice lengths, rs_as_put_hex8 INT64_MAX wrap, MLA wrap, OT overflows */"
-      "  uint8_t z = 0, st40[40] = {0}, req96[96] = {0}, sl440[440] = {0}, po64[64] = {0};"
-      "  if (w4e_as_mtl_cpu_cast(&z, -4, &z, -2, 1, 1) != 0) return 13;"
-      "  if (w4e_as_mtl_cpu_cast(&z, -2, &z, -4, 1, 0) != 0) return 14;"
-      "  if (w4e_as_mtl_cpu_embed4(&z, 16, &z, -4, &z, -4) != 0) return 15;"
-      "  if (w4e_as_mtl_cpu_embed8(&z, 16, &z, -8, &z, -4) != 0) return 16;"
-      "  int64_t cnt1 = 1; memcpy(st40, &cnt1, 8);"
-      "  if (w4e_as_jba_scan_chunk(&z, -4, st40, 40) != 2) return 18;"
-      "  if (rs_as_put_hex8(0xdeadbeefULL, (uint8_t *)a, 16, INT64_MAX) != -1) return 19;"
-      "  /* Wrapped MLA op 9 copy start/end address rejected (CudaOpReq: op, flags, d0..d9) */"
-      "  int64_t mla9[12] = {9, 0, 4, 0, 4, 0, 0, 0, 0, 0, 0, 0};"
-      "  uint64_t wrap_p = UINT64_MAX - 8ULL, ok_p = 0x10000ULL, big_n = 1024ULL, nb = 4096ULL;"
-      "  uint32_t dt2 = 2u, fl3 = 3u;"
-      "  memcpy(sl440 + 0, &wrap_p, 8); memcpy(sl440 + 8, &big_n, 8); memcpy(sl440 + 16, &nb, 8); memcpy(sl440 + 32, &dt2, 4); memcpy(sl440 + 36, &fl3, 4);"
-      "  memcpy(sl440 + 40, &ok_p, 8); memcpy(sl440 + 48, &big_n, 8); memcpy(sl440 + 56, &nb, 8); memcpy(sl440 + 72, &dt2, 4); memcpy(sl440 + 76, &fl3, 4);"
-      "  if (w4e_as_mla_plan_op((const uint8_t *)mla9, 96, sl440, 440, po64, 64) != -2) return 20;"
-      "  /* Omni Talker intermediate overflow bypasses (ops 2, 5, 8, 9, 11) */"
-      "  int64_t ot2[12] = {2, 0, (1LL << 61) + 8, 8, 64, 8, 8, 0, 0, 0, 0, 0};"
-      "  if (w4e_as_ot_plan_op((const uint8_t *)ot2, 96, sl440, 440, po64, 64) >= 0) return 21;"
-      "  int64_t ot5[12] = {5, 0, 1, (1LL << 62) + 32, 128, 8, 1, 0, 0, 0, 0, 0};"
-      "  if (w4e_as_ot_plan_op((const uint8_t *)ot5, 96, sl440, 440, po64, 64) >= 0) return 22;"
-      "  int64_t ot8[12] = {8, 0, 1, (1LL << 60), 0, 64, 0, 0, 0, 0, 0, 0};"
-      "  if (w4e_as_ot_plan_op((const uint8_t *)ot8, 96, sl440, 440, po64, 64) >= 0) return 23;"
-      "  ot8[0] = 9; ot8[4] = 1; ot8[5] = 64;"
-      "  if (w4e_as_ot_plan_op((const uint8_t *)ot8, 96, sl440, 440, po64, 64) >= 0) return 24;"
-      "  int64_t ot11[12] = {11, 0, 64, INT64_MAX, 16, (1LL << 60), 4, 64, 0, 0, 0, 0};"
-      "  if (w4e_as_ot_plan_op((const uint8_t *)ot11, 96, sl440, 440, po64, 64) >= 0) return 25;"
-      "  /* MLA op 9 absent/zeroed slots rejected */"
-      "  uint8_t sl_zero[440] = {0};"
-      "  int64_t mla9_z[12] = {9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};"
-      "  if (w4e_as_mla_plan_op((const uint8_t *)mla9_z, 96, sl_zero, 440, po64, 64) != -2) return 26;"
-      "  /* Sparse24 R3 hardening: invalid op -> -2, invalid edt -> -1, negative skel never triggers Split-K */"
-      "  int64_t sp_badop[12] = {99, 0, 64, 128, 1024, 8, 128, 65536, 4096, 1, 0, 0};"
-      "  if (w4e_as_sp24_plan_op((const uint8_t *)sp_badop, 96, sl440, 440, po64, 64) != -2) return 27;"
-      "  int64_t sp_badedt[12] = {2, 0, 64, 128, 1024, 0, 128, 65536, 4096, 1, 0, 0};"
-      "  if (w4e_as_sp24_plan_op((const uint8_t *)sp_badedt, 96, sl440, 440, po64, 64) != -1) return 28;"
-      "  uint8_t sp_sl[160] = {0}; uint32_t dt8 = 8u, dt3 = 3u, fl35 = 35u;"
-      "  for (int i = 0; i < 4; ++i) {"
-      "    uint64_t sp = 0x100000ULL + (uint64_t)i * 0x1000000ULL, sn = 1048576ULL, sb = 4194304ULL;"
-      "    uint32_t sdt = (i == 2) ? dt3 : dt8;"
-      "    memcpy(sp_sl + i * 40 + 0, &sp, 8); memcpy(sp_sl + i * 40 + 8, &sn, 8);"
-      "    memcpy(sp_sl + i * 40 + 16, &sb, 8); memcpy(sp_sl + i * 40 + 32, &sdt, 4); memcpy(sp_sl + i * 40 + 36, &fl35, 4);"
-      "  }"
-      "  int64_t sp_negsk[12] = {2, 0, 64, 128, 1024, 8, 128, 65536, -1, 1, 0, 0};"
-      "  if (w4e_as_sp24_plan_op((const uint8_t *)sp_negsk, 96, sp_sl, 160, po64, 64) != 0) return 29;"
-      "  int64_t sp_kind = 0; memcpy(&sp_kind, po64 + 8, 8); if (sp_kind == 3) return 30;"
-      "  /* Blackwell FA4 large-batch gating: b=1024, hq=128, sq=128, sk=128 allowed at cc=0, skipped at cc=10 */"
-      "  int64_t fb_big[14] = {0, 1024, 128, 16, 128, 128, 128, 0, 0, 0, 0x1000, 0, 0, 0};"
-      "  uint8_t fb_po[56] = {0};"
-      "  if (w4e_as_fb128_plan_bf16((const uint8_t *)fb_big, 112, fb_po, 56) != 1) return 31;"
-      "  fb_big[9] = 10;"
-      "  if (w4e_as_fb128_plan_bf16((const uint8_t *)fb_big, 112, fb_po, 56) != 0) return 32;"
-      "  (void)req96;"
-      "  puts(\"[PASS] C11 exhaustive 65536 f16<->f32 parity, rs_as_emb_name parity, R2/R3 hostile bounds & Clang trapping UBSan\");"
-      "  return 0;"
-      "}")
-    "\n"))
 
 ;; Builds a hash set of dynamic symbol names for O(1) leak lookups.
 (def- sym-set-from ((syms (list str)) (acc (map str bool))) -> (map str bool)
@@ -802,148 +182,97 @@
                     t))))))))))
 
 ;; Verifies each W4E CUDA header fails closed with #error under -DALIEN_ML_HAVE_GENERATED_PTX without -DALIEN_ML_HAVE_W4E_LEAVES.
-(def- verify-ptx-compile-fail-loop! ((cc str) (tmp str) (hdrs (list str))) -> bool (!io !fs !exec)
+(def- verify-ptx-compile-fail-loop! ((cc str) (hdrs (list str))) -> bool (!io !exec)
   (if (null hdrs)
     t
     (let* ((h (car hdrs))
-           (csrc (sh/path-join tmp "w4e_ptx_guard_check.c"))
-           (_w (write-file csrc (cat "#include \"" h "\"\nint x;\n")))
-           (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_C8B_LEAVES" "-Iext/ml" "-E" csrc "-o" "/dev/null") ""))
+           (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_C8B_LEAVES" "-Iext/ml" "-E" "-include" h "-x" "c" "/dev/null" "-o" "/dev/null") ""))
            (msg (cat (at r 1) (at r 2))))
       (if (and (not (fx= (at r 0) 0)) (s/contains msg "ALIEN_ML_HAVE_W4E_LEAVES"))
-        (verify-ptx-compile-fail-loop! cc tmp (cdr hdrs))
+        (verify-ptx-compile-fail-loop! cc (cdr hdrs))
         (progn (print-err (cat "[FAIL] expected #error guard for " h " under PTX without W4E: rc=" (str (at r 0)) " " msg)) nil)))))
 
-(def- verify-ptx-compile-fail! ((cc str) (tmp str)) -> bool (!io !fs !exec)
+(def- verify-ptx-compile-fail! ((cc str)) -> bool (!io !exec)
   (let ((hdrs (list "rt_cuda_sm90a_wgmma.h" "rt_cuda_lora.h" "rt_cuda_mla_fp8.h" "rt_cuda_flash_b128.h"
                     "rt_cuda_recsys_e2e.h" "rt_cuda_llama4.h" "rt_cuda_omni_talker.h" "rt_cuda_sparse24.h")))
-    (if (verify-ptx-compile-fail-loop! cc tmp hdrs)
+    (if (verify-ptx-compile-fail-loop! cc hdrs)
       (progn (print "[PASS] Option C PTX compile-fail #error verified across all 8 W4E CUDA headers") t)
       nil)))
 
-;; Runs the Clang trapping UBSan + alignment + exhaustive f16<->f32 parity + R2 hostile bounds probe.
-(def- run-clang-ubsan-parity! ((tmp str) (o1 str) (o2 str) (ors str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (or (sh/which "clang") (sh/which "cc") (sh/which "gcc"))))
-    (if (null cc)
-      (progn (print-err "[FAIL] no C compiler found for UBSan parity probe") nil)
-      (let* ((csrc (sh/path-join tmp "w4e_ubsan_parity.c"))
-             (exe (sh/path-join tmp "w4e_ubsan_parity"))
-             (_w (write-file csrc (ubsan-parity-c-src)))
-             (cmn (rb/emit-ptx-overlays-into "." tmp "common"))
-             (cmn-f (if (eq (car cmn) 'ok) (cdr cmn) (error (cat "emit common leaf failed: " (str (cdr cmn))))))
-             (r1 (sh/exec-cmd (append (list (str cc) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                            "-fsanitize=undefined,alignment" "-fsanitize-trap=undefined,alignment"
-                                            "-I." csrc o1 o2 ors)
-                                      cmn-f (list "-o" exe "-lm")) ""))
-             (rc (if (fx= (at r1 0) 0)
-                   r1
-                   (sh/exec-cmd (append (list (str cc) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                              "-fsanitize=undefined,alignment" "-fsanitize-undefined-trap-on-error"
-                                              "-I." csrc o1 o2 ors)
-                                        cmn-f (list "-o" exe "-lm")) ""))))
-        (if (not (fx= (at rc 0) 0))
-          (progn (print-err (cat "[FAIL] Clang trapping UBSan parity build failed: " (at rc 2))) nil)
-          (let ((rr (sh/exec-cmd (list exe) "")))
-            (if (fx> (len (at rr 1)) 0) (print (s/trim-right (at rr 1))) nil)
-            (if (fx= (at rr 0) 0)
-              t
-              (progn (print-err (cat "[FAIL] Clang trapping UBSan parity run failed: " (at rr 2))) nil))))))))
+;; Flags and objects of the leaf overlays sels, emitted into tmp in order.
+(def- overlays! ((tmp str) (sels (list str))) -> (list str) (!fs !fs-ro !exec)
+  (if (null sels) nil
+    (let ((r (rb/emit-ptx-overlays-into "." tmp (car sels))))
+      (if (eq (car r) 'ok) (append (cdr r) (overlays! tmp (cdr sels))) (error (cat "emit leaves " (car sels) ": " (str (cdr r))))))))
 
-;; Runs the production dispatcher with a recording Vulkan backend under Clang trapping UBSan, then Valgrind Memcheck.
-(def- run-dispatch-mock! ((cc str) (tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((csrc (sh/path-join tmp "w4e_dispatch.c"))
-         (_w (write-file csrc (cat (dispatch-c-hooks) "\n" (dispatch-c-jobs) "\n" (dispatch-c-main) "\n")))
-         (cmn (rb/emit-ptx-overlays-into "." tmp "common"))
-         (w5a (if (eq (car cmn) 'ok) (rb/emit-ptx-overlays-into "." tmp "w5a") cmn))
-         (clang (sh/which "clang"))
-         (vg (sh/which "valgrind"))
-         (build! (lambda ((c str) (exe str) (san (list str)))
-                   (sh/exec-cmd (append (list c "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                                              "-Wno-unused-function" "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_HAVE_W4E_LEAVES"
-                                              "-Iext/ml" csrc o1)
-                                        san (cdr cmn) (cdr w5a) (list "-o" exe "-lm"))
-                                "")))
-         (plain (sh/path-join tmp "w4e_dispatch"))
-         (ubsan (sh/path-join tmp "w4e_dispatch_ubsan"))
-         (ok-p (lambda ((r (vec any))) (and (fx= (at r 0) 0) (s/contains (str (at r 1)) "W4E_DISPATCH_OK")))))
-    (if (not (eq (car w5a) 'ok))
-      (progn (print-err (cat "[FAIL] dispatcher leaves: " (str (cdr w5a)))) nil)
-      (let* ((bp (build! cc plain nil))
-             (rp (cond ((not (fx= (at bp 0) 0)) bp)
-                       ((null vg) (sh/exec-cmd (list plain) ""))
-                       (t (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                         (list "-q" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" plain)) ""))))
-             (bu (if (null clang) nil
-                   (build! (str clang) ubsan (list "-fsanitize=undefined,alignment" "-fsanitize-trap=undefined,alignment"))))
-             (ru (cond ((null bu) nil) ((fx= (at bu 0) 0) (sh/exec-cmd (list ubsan) "")) (t bu))))
-        (if (null vg) (print "[SKIP] dispatcher Valgrind Memcheck: valgrind not found (plain run)") nil)
-        (if (null clang) (print "[SKIP] dispatcher Clang trapping UBSan: clang not found") nil)
-        (if (and (ok-p rp) (or (null ru) (ok-p ru)))
-          (progn (print "[PASS] Production Metal dispatcher: 17 exact Vulkan jobs, operand dtypes, rejections without effects, CPU copy") t)
-          (progn (print-err (cat "[FAIL] production Metal dispatcher: " (at rp 2) (if (null ru) "" (str (at ru 2))))) nil))))))
+;; Prints the output of run r. False with the error output when r failed or lacks marker.
+(def- passed? ((what str) (r (vec any)) (marker str)) -> bool !io
+  (if (fx> (len (at r 1)) 0) (print (s/trim-right (at r 1))) nil)
+  (if (and (fx= (at r 0) 0) (s/contains (at r 1) marker)) t
+    (progn (print-err (cat "[FAIL] " what " (rc=" (str (at r 0)) "): " (at r 2))) nil)))
 
-;; Verifies plain-C (no W4E leaves) rt_sm90_dim_idx D=64/128/192/256 parity, explicit Metal rejection
-;; without W4E, and emit-ptx-overlays "metal-msl" W4E leaf inclusion.
-(def- verify-r2-plain-c-and-msl! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((csrc (sh/path-join tmp "w4e_plain_c.c"))
-         (exe (sh/path-join tmp "w4e_plain_c"))
-         (_w (write-file csrc
-               (string-join
-                 (list "#define _GNU_SOURCE"
-                       "#define main alien_ml_rt_disabled_main"
-                       "#include \"ext/ml/alien_ml_rt.c\""
-                       "#undef main"
-                       "#include \"ext/ml/rt_cuda_sm90a_wgmma.h\""
-                       "int main(void) {"
-                       "  if (rt_sm90_dim_idx(64) != 0) return 1;"
-                       "  if (rt_sm90_dim_idx(128) != 1) return 2;"
-                       "  if (rt_sm90_dim_idx(192) != 2) return 3;"
-                       "  if (rt_sm90_dim_idx(256) != 3) return 4;"
-                       "  if (rt_sm90_dim_idx(96) != -1) return 5;"
-                       "  RtState *st = (RtState *)calloc(1, sizeof(*st)); if (!st) return 8; char eb[128] = {0};"
-                       "  bool ok_m = rt_mtl_init(st, 0, eb, sizeof(eb)); free(st);"
-                       "  if (ok_m) return 6;"
-                       "  if (!strstr(eb, \"ALIEN_ML_HAVE_W4E_LEAVES\")) return 7;"
-                       "  return 0; }") "\n")))
-         (w2b1 (rb/emit-ptx-overlays-into "." tmp "w2b1"))
-         (w5a (if (eq (car w2b1) 'ok) (rb/emit-ptx-overlays-into "." tmp "w5a") w2b1))
-         (w3 (if (eq (car w5a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w3") w5a))
-         (w1b (if (eq (car w3) 'ok) (rb/emit-ptx-overlays-into "." tmp "w1b") w3))
-         (w7a (if (eq (car w1b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7a") w1b))
-         (w7b (if (eq (car w7a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7b") w7a))
-         (w7c (if (eq (car w7b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7c") w7b))
-         (w9b (if (eq (car w7c) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9b") w7c))
-         (w9a (if (eq (car w9b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9a") w9b))
-         (w6p (if (eq (car w9a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w6-plan") w9a))
-         (w7cf (if (eq (car w6p) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-cpufused") w6p))
-         (w7co (if (eq (car w7cf) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-cuda-ops") w7cf))
-         (w7rt (if (eq (car w7co) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7rt") w7co))
-         (w7ta (if (eq (car w7rt) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-tbe-ann") w7rt))
-         (w9c (if (eq (car w7ta) 'ok) (rb/emit-ptx-overlays-into "." tmp "w9c") w7ta))
-         (w8b (if (eq (car w9c) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8b-cuda-core") w9c))
-         (w8a (if (eq (car w8b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8a-cublas") w8b))
-         (w8c (if (eq (car w8a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8c-dist") w8a))
-         (c9e (if (eq (car w8c) 'ok) (rb/emit-ptx-overlays-into "." tmp "c9e") w8c))
-         (w9d (if (eq (car c9e) 'ok) (rb/emit-ptx-overlays-into "." tmp "dist-llm") c9e))
-         (w8f (if (eq (car w9d) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8f") w9d))
-         (w8e (if (eq (car w8f) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8e-io-ckpt") w8f))
-         (w7dl (if (eq (car w8e) 'ok) (rb/emit-ptx-overlays-into "." tmp "w7-dlpack-feat") w8e))
-         (w10 (if (eq (car w7dl) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10-hopper-flash") w7dl))
-         (c7b (if (eq (car w10) 'ok) (rb/emit-ptx-overlays-into "." tmp "c7b-interact") w10))
-         (w8d (if (eq (car c7b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w8d-nccl-tp-ep") c7b))
-         (w11 (if (eq (car w8d) 'ok) (rb/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph") w8d))
-         (w10a (if (eq (car w11) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10a-plan-p2") w11))
-         (w10b (if (eq (car w10a) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10b-path-cluster") w10a))
-         (w10c (if (eq (car w10b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10c-cuda-attn-opt") w10b))
-         (w10d (if (eq (car w10c) 'ok) (rb/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg") w10c))
-         (c7a (if (eq (car w10d) 'ok) (rb/emit-ptx-overlays-into "." tmp "c7a") w10d))
-         (c8b (if (eq (car c7a) 'ok) (rb/emit-ptx-overlays-into "." tmp "c8b") c7a))
-         (w2d (if (eq (car c8b) 'ok) (rb/emit-ptx-overlays-into "." tmp "w2d") c8b))
-         (rc (if (eq (car w2d) 'ok)
-               (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" csrc)
-                                    (cdr w2b1) (cdr w5a) (cdr w3) (cdr w1b) (cdr w7a) (cdr w7b) (cdr w7c) (cdr w9b) (cdr w9a) (cdr w6p) (cdr w7cf) (cdr w7co) (cdr w7rt) (cdr w7ta) (cdr w9c) (cdr w8b) (cdr w8a) (cdr w8c) (cdr c9e) (cdr w9d) (cdr w8f) (cdr w8e) (cdr w7dl) (cdr w10) (cdr c7b) (cdr w8d) (cdr w11) (cdr w10a) (cdr w10b) (cdr w10c) (cdr w10d) (cdr c7a) (cdr c8b) (cdr w2d) (list "-o" exe "-pthread" "-ldl" "-lm")) "")
-               (list 1 "" (str (cdr w2d)))))
-         (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc))
+;; Builds the half conversions of rt_common.h for leaf_driver.aln, with UBSan that traps. trap is the option for that.
+(def- half-reference! ((kit nb/Kit) (defs (list str)) (trap str)) -> str (!fs-ro !exec)
+  (nb/header! kit (str (or (sh/which "clang") (nb/kit-cc kit))) "half_ref.o" (list "rt_common.h")
+              (list "rt_f16_to_f32=c_f16_to_f32" "rt_f32_to_f16=c_f32_to_f16")
+              (append (list "-O2" "-fsanitize=undefined,alignment" trap) defs)))
+
+;; Runs leaf_driver.aln on the three leaf objects.
+(def- run-leaf-driver! ((kit nb/Kit) (o1 str) (o2 str) (ors str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((sp (split-defs-objs (overlays! (nb/kit-tmp kit) (list "common")) nil nil))
+         (new (xa-try (lambda () (half-reference! kit (car sp) "-fsanitize-trap=undefined,alignment"))))
+         (half (if (eq (at new 0) 'ok) (at new 1) (half-reference! kit (car sp) "-fsanitize-undefined-trap-on-error"))))
+    (passed? "W4E leaf driver"
+      (nb/run! kit (list (nb/link! kit "leaf_driver"
+        (append (list (nb/driver! kit "tests/ml/ffi/host_leaves/w55_pure_drivers/leaf_driver.aln")
+                      (nb/driver! kit "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als") o1 o2 ors (str half)) (cdr sp)))))
+      "hostile bounds and lengths: 370 checks")))
+
+;; Runs dispatch_driver.aln on the production dispatcher, which C compiler cc builds with the flags san.
+(def- dispatch-with! ((kit nb/Kit) (cc str) (name str) (san (list str)) (sp (pair (list str) (list str))) (drivers (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((obj (nb/header! kit cc (cat name ".o") (list "rt_common.h" "math.h" "rt_vulkan_dispatch.h" "rt_metal_dispatch.h")
+                (list "rt_mtl_exec_verb=mtl_exec_verb" "rt_make_handle=slot_handle" "rt_vulkan_run_job=hook_run_job"
+                      "rt_vulkan_last_error=hook_last_error" "rt_vulkan_info=hook_vulkan_info" "rt_alloc_slot=hook_alloc_slot"
+                      "rt_free_slot_idx=hook_free_slot")
+                (append (list "-O2" "-g" "-ffp-contract=off" "-DALIEN_ML_WITH_VULKAN" "-DALIEN_ML_HAVE_W4E_LEAVES") (append san (car sp)))))
+         (dump (sh/path-join (nb/kit-tmp kit) (cat name ".dwarf")))
+         (r (sh/exec-cmd (list "readelf" "-W" "--debug-dump=info" obj) "")))
+    (write-file dump (if (fx= (at r 0) 0) (at r 1) (error (cat "readelf failed: " (at r 2)))))
+    (passed? (cat "production Metal dispatcher " name)
+      (nb/run! kit (list (nb/link! kit name (append drivers (cons obj (cdr sp)))) dump)) "W4E_DISPATCH_OK")))
+
+;; Runs the production dispatcher with a recording Vulkan backend, as cc builds it and again with Clang's trapping UBSan.
+(def- run-dispatch-mock! ((kit nb/Kit) (o1 str)) -> bool (!io !fs !fs-ro !exec)
+  (if (or (null (sh/which "readelf")) (equal (nb/kit-target kit) "aarch64-apple-darwin"))
+    (progn (print "[SKIP] production Metal dispatcher: readelf for this host's objects not found") t)
+    (let* ((sp (split-defs-objs (overlays! (nb/kit-tmp kit) (list "common" "w5a")) nil nil)) (clang (sh/which "clang"))
+           (drivers (list (nb/driver! kit "tests/ml/ffi/host_leaves/w55_pure_drivers/dispatch_driver.aln")
+                          (nb/driver! kit "tests/ml/ffi/host_leaves/w55_pure_drivers/dispatch_hooks.als")
+                          (nb/driver! kit "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als") o1)))
+      (if (null (sh/which "valgrind")) (print "[SKIP] dispatcher Valgrind Memcheck: valgrind not found (plain run)") nil)
+      (if (null clang) (print "[SKIP] dispatcher Clang trapping UBSan: clang not found") nil)
+      (if (and (dispatch-with! kit (nb/kit-cc kit) "w4e_dispatch" nil sp drivers)
+               (or (null clang)
+                   (dispatch-with! kit (str clang) "w4e_dispatch_ubsan" (list "-fsanitize=undefined,alignment" "-fsanitize-trap=undefined,alignment") sp drivers)))
+        (progn (print "[PASS] Production Metal dispatcher: 17 exact Vulkan jobs, operand dtypes, rejections without effects, CPU copy") t)
+        nil))))
+
+;; Verifies the runtime without W4E leaves: it builds without warnings, its daemon refuses --device metal and names the
+;; missing leaves, rt_sm90_dim_idx knows D=64/128/192/256, and emit-ptx-overlays "metal-msl" includes the W4E leaves.
+(def- verify-r2-plain-c-and-msl! ((kit nb/Kit)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((leaves (overlays! (nb/kit-tmp kit)
+           (list "w2b1" "w5a" "w3" "w1b" "w7a" "w7b" "w7c" "w9b" "w9a" "w6-plan" "w7-cpufused" "w7-cuda-ops" "w7rt" "w7-tbe-ann" "w9c"
+                 "w8b-cuda-core" "w8a-cublas" "w8c-dist" "c9e" "dist-llm" "w8f" "w8e-io-ckpt" "w7-dlpack-feat" "w10-hopper-flash"
+                 "c7b-interact" "w8d-nccl-tp-ep" "w11-cuda-dist-graph" "w10a-plan-p2" "w10b-path-cluster" "w10c-cuda-attn-opt"
+                 "w10d-shampoo-cg" "c7a" "c8b" "w2d")))
+         (sp (split-defs-objs leaves nil nil))
+         (daemon (nb/link! kit "w4e_plain_daemon"
+                   (append (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "ext/ml/alien_ml_rt.c") (append leaves (list "-ldl")))))
+         (metal (sh/exec-cmd (list daemon "--device" "metal") ""))
+         (dims (nb/header! kit (nb/kit-cc kit) "plain_dims_ref.o" (list "rt_common.h" "rt_cublas.h" "rt_cuda_sm90a_wgmma.h")
+                           (list "rt_sm90_dim_idx=plain_dim_idx") (append (list "-O1" "-ffunction-sections") (car sp))))
+         (rr (sh/exec-cmd (list (nb/link! kit "plain_dims"
+               (append (list (nb/driver! kit "tests/ml/ffi/host_leaves/w55_pure_drivers/plain_dims.aln") dims (nb/drop-unused kit) "-ldl") (cdr sp)))) ""))
          (ov (rb/emit-ptx-overlays "." "metal-msl"))
          (ov-ok (if (eq (car ov) 'ok)
                   (let* ((d (car (cdr ov))) (fl (cdr (cdr ov)))
@@ -952,8 +281,10 @@
                     has-def)
                   nil)))
     (cond
-      ((not (and (fx= (at rc 0) 0) (fx= (at rr 0) 0)))
-       (print-err (cat "[FAIL] R2 plain-C W4E check failed: " (at rc 2) (at rr 2))) nil)
+      ((not (and (fx= (at metal 0) 3) (s/contains (at metal 1) "ERR_NO_METAL") (s/contains (at metal 1) "ALIEN_ML_HAVE_W4E_LEAVES")))
+       (print-err (cat "[FAIL] R2 leafless daemon --device metal: rc=" (str (at metal 0)) " " (at metal 1) (at metal 2))) nil)
+      ((not (fx= (at rr 0) 0))
+       (print-err (cat "[FAIL] R2 plain-C rt_sm90_dim_idx: " (at rr 2))) nil)
       ((not ov-ok)
        (print-err "[FAIL] R2 emit-ptx-overlays metal-msl did not include -DALIEN_ML_HAVE_W4E_LEAVES") nil)
       (t
@@ -973,7 +304,7 @@
 
 ;; Entrypoint: compiles host + AArch64 Mach-O leaves, runs direct C-ABI suite, symbol hygiene, and Clang UBSan parity.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((al (find-tool "alien"))
+  (let ((al (let ((bin (sh/getenv-or "ALIEN_BIN" ""))) (if (equal bin "") (find-tool "alien") bin)))
         (ar (find-tool "alien-run"))
         (vf (find-tool "alien-ir-verify"))
         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
@@ -987,9 +318,6 @@
                  (ors (sh/path-join tmp "rt_recsys_e2e_leaves.o"))
                  (a1 (sh/path-join tmp "rt_w4e_metal_ffi_a64.o"))
                  (a2 (sh/path-join tmp "rt_w4e_cuda_ops_a64.o"))
-                 (drv-aln (sh/path-join tmp "w4e_drv.aln"))
-                 (drv-o (sh/path-join tmp "w4e_drv.o"))
-                 (drv-exe (sh/path-join tmp "w4e_drv"))
                  (ok-b (and (build-leaf! ar al vf "ext/ml/kernels/rt_wave_mods/rt_w4e_metal_ffi_leaves.aln" "xa-w4e-metal-ffi-leaves-src" o1 nil)
                             (build-leaf! ar al vf "ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln" "xa-w4e-cuda-ops-leaves-src" o2 nil)
                             (build-leaf! ar al vf "ext/ml/rt_recsys_e2e_leaves.aln" "xa-rs-e2e-leaves-src" ors nil)
@@ -997,20 +325,12 @@
                             (build-leaf! ar al vf "ext/ml/kernels/rt_tail_mods/rt_w4e_cuda_ops_leaves.aln" "xa-w4e-cuda-ops-leaves-src" a2 (list "--target" "aarch64-none" "--format" "macho64")))))
             (if (not ok-b)
               1
-              (let* ((_pa (print "[PASS] Built & --strict-unpriv verified host ELF64 + AArch64 Mach-O64 W4E freestanding leaf objects"))
-                     (_w (write-file drv-aln (cat (driver-preamble) "\n" (driver-part1) "\n" (driver-part2) "\n")))
-                     (rc1 (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
-                     (rc2 (if (fx= (at rc1 0) 0)
-                            (sh/exec-cmd (list (str cc) drv-o o1 o2 ors "-o" drv-exe "-lm" "-lpthread") "")
-                            rc1))
-                     (rc3 (if (fx= (at rc2 0) 0) (sh/exec-cmd (list drv-exe) "") rc2)))
-                (if (fx> (len (at rc3 1)) 0) (print (s/trim-right (at rc3 1))) nil)
-                (if (not (fx= (at rc3 0) 0))
-                  (progn (print-err (cat "[FAIL] Pure-Alien W4E C-ABI driver failed: " (at rc3 2))) 1)
-                  (if (and (verify-symbol-hygiene! (str cc) ar al tmp o1 o2 ors)
-                           (verify-ptx-compile-fail! (str cc) tmp)
-                           (run-clang-ubsan-parity! tmp o1 o2 ors)
-                           (run-dispatch-mock! (str cc) tmp o1)
-                           (verify-r2-plain-c-and-msl! (str cc) tmp))
-                    (progn (print "M18_W4E_METAL_FFI_LORA_FS_OK") 0)
-                    1))))))))))
+              (let ((kit (nb/host-kit al (str cc) tmp)))
+                (print "[PASS] Built & --strict-unpriv verified host ELF64 + AArch64 Mach-O64 W4E freestanding leaf objects")
+                (if (and (run-leaf-driver! kit o1 o2 ors)
+                         (verify-symbol-hygiene! (str cc) ar al tmp o1 o2 ors)
+                         (verify-ptx-compile-fail! (str cc))
+                         (run-dispatch-mock! kit o1)
+                         (verify-r2-plain-c-and-msl! kit))
+                  (progn (print "M18_W4E_METAL_FFI_LORA_FS_OK") 0)
+                  1)))))))))

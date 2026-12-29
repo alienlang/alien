@@ -1,0 +1,83 @@
+;;; FP64 reference of the DCN-V2 cross layers x[l+1] = x0 * (x[l] op(W[l]) + b[l]) + x[l] and of their gradients. Matrices are
+;;; stored by row. Every inner loop adds a multiple of one row to another, which the compiler turns into SIMD code.
+
+(module dcn_dlrm.w55_pure_drivers.reference
+  (export Grads grads-out grads-dx grads-dws grads-dbs cross max-abs max-error linear mul-add)
+
+  ;; What the layers compute: the output, the gradient for x0, and per layer those for W and b.
+  (struct Grads (out f64-vec) (dx f64-vec) (dws (list f64-vec)) (dbs (list f64-vec)))
+
+  ;; Adds s times elements wo on of w to elements yo on of y, n of them.
+  (def- add-row! ((y !f64-vec) (yo i64) (s f64) (w f64-vec) (wo i64) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= j n) y
+      (let (((y1 !f64-vec) (put y (fx+ yo j) (f64+ (at y (fx+ yo j)) (f64* s (at w (fx+ wo j)))))))
+        (add-row! y1 yo s w wo n (fx+ j 1)))))
+
+  ;; Adds the m x n product of x (m x k) and w (k x n) to y. i counts the elements of x.
+  (def- add-product! ((y !f64-vec) (x f64-vec) (w f64-vec) (k i64) (n i64) (i i64)) -> !f64-vec
+    (if (fx>= i (len x)) y
+      (let (((y1 !f64-vec) (add-row! y (fx* (fx/ i k) n) (at x i) w (fx* (fxmod i k) n) n 0)))
+        (add-product! y1 x w k n (fx+ i 1)))))
+
+  ;; Adds the transpose of a (m x k) times b (m x n) to y (k x n). i counts the elements of a.
+  (def- add-outer! ((y !f64-vec) (a f64-vec) (b f64-vec) (k i64) (n i64) (i i64)) -> !f64-vec
+    (if (fx>= i (len a)) y
+      (let (((y1 !f64-vec) (add-row! y (fx* (fxmod i k) n) (at a i) b (fx* (fx/ i k) n) n 0)))
+        (add-outer! y1 a b k n (fx+ i 1)))))
+
+  ;; Copies the transpose of w (n x k) into v (k x n), from element i on.
+  (def- transpose-into ((v !f64-vec) (w f64-vec) (n i64) (k i64) (i i64)) -> !f64-vec
+    (if (fx>= i (len w)) v
+      (let (((v1 !f64-vec) (put v (fx+ (fx* (fxmod i k) n) (fx/ i k)) (at w i)))) (transpose-into v1 w n k (fx+ i 1)))))
+  ;; The transpose of w, which has rows of k elements.
+  (def- transpose ((w f64-vec) (k i64)) -> f64-vec
+    (transpose-into (f64-vec-make (len w) 0.0) w (fx/ (len w) k) k 0))
+
+  ;; n elements x.
+  (def- fill-of ((n i64) (x f64)) -> f64-vec (f64-vec-make n x))
+
+  ;; Stores a * b + c by element in y, from element i on.
+  (def- mul-add-into ((y !f64-vec) (a f64-vec) (b f64-vec) (c f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i (len a)) y
+      (let (((y1 !f64-vec) (put y i (f64+ (f64* (at a i) (at b i)) (at c i))))) (mul-add-into y1 a b c (fx+ i 1)))))
+  ;; a * b + c by element.
+  (def mul-add ((a f64-vec) (b f64-vec) (c f64-vec)) -> f64-vec (mul-add-into (f64-vec-make (len a) 0.0) a b c 0))
+
+  ;; m rows b.
+  (def- rows-of ((b f64-vec) (m i64)) -> !f64-vec
+    (add-product! (f64-vec-make (fx* m (len b)) 0.0) (fill-of m 1.0) b 1 (len b) 0))
+
+  ;; x op(w) + b for x of rows of k elements. w is k x n, or n x k when tb.
+  (def linear ((x f64-vec) (w f64-vec) (b f64-vec) (k i64) (tb bool)) -> f64-vec
+    (add-product! (rows-of b (fx/ (len x) k)) x (if tb (transpose w k) w) k (len b) 0))
+
+  ;; The sums of the columns of a, which has rows of n elements.
+  (def- column-sums ((a f64-vec) (n i64)) -> f64-vec
+    (add-outer! (f64-vec-make n 0.0) (fill-of (fx/ (len a) n) 1.0) a 1 n 0))
+
+  ;; Runs layer x with weights ws and biases bs, then the layers after it, for the output gradient g0. Returns the gradients of
+  ;; the layers and the gradient that reaches x. dxr is the part of dx that comes from the factors x0.
+  (def- layers ((x f64-vec) (x0 f64-vec) (g0 f64-vec) (ws (list f64-vec)) (bs (list f64-vec)) (d i64) (tb bool)) -> (vec any)
+    (if (null ws) (vec x g0 (fill-of (len x) 0.0) nil nil)
+      (let* ((w (car ws)) (y (linear x w (car bs) d tb)) (next (layers (mul-add x0 y x) x0 g0 (cdr ws) (cdr bs) d tb))
+             (g (at next 1)) (dy (mul-add g x0 (fill-of (len g) 0.0)))
+             (dw (if tb (add-outer! (f64-vec-make (len w) 0.0) dy x d d 0) (add-outer! (f64-vec-make (len w) 0.0) x dy d d 0))))
+        (vec (at next 0)
+             (mul-add (linear dy w (fill-of d 0.0) d (not tb)) (fill-of (len g) 1.0) g)
+             (mul-add g y (at next 2))
+             (cons dw (at next 3))
+             (cons (column-sums dy d) (at next 4))))))
+
+  ;; The cross layers for input x0 and output gradient g0, with rows of d elements.
+  (def cross ((x0 f64-vec) (g0 f64-vec) (ws (list f64-vec)) (bs (list f64-vec)) (d i64) (tb bool)) -> Grads
+    (let ((r (layers x0 x0 g0 ws bs d tb)))
+      (make-grads (at r 0) (mul-add (at r 1) (fill-of (len x0) 1.0) (at r 2)) (at r 3) (at r 4))))
+
+  ;; Largest |a[i] - b[i]| from i on, or infinity when a difference is a NaN or the lengths differ.
+  (def- worst ((a f64-vec) (b f64-vec) (i i64) (m f64)) -> f64
+    (if (fx>= i (len a)) m
+      (let* ((e (f64- (at a i) (at b i))) (e (if (f64< e 0.0) (f64- 0.0 e) e)))
+        (if (not (f64= e e)) (f64/ 1.0 0.0) (worst a b (fx+ i 1) (if (f64< m e) e m))))))
+  (def max-error ((a f64-vec) (b f64-vec)) -> f64 (if (fx= (len a) (len b)) (worst a b 0 0.0) (f64/ 1.0 0.0)))
+  ;; Largest |a[i]|.
+  (def max-abs ((a f64-vec)) -> f64 (max-error a (fill-of (len a) 0.0))))
