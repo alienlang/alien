@@ -1,7 +1,7 @@
 ;;; ext/ml/rt_aln/io/static_dispatch.aln -- IO verb dispatch with direct calls instead of stored handlers
 ;;;
 ;;; The IO counterpart of cpu.static_dispatch: a verb name maps to an integer tag, and the tag selects a direct
-;;; call. It covers all 72 verbs io.register installs:
+;;; call. It covers all 79 verbs io.register installs:
 ;;;   safetensors    28, 14 ST_* verbs and their SAFETENSORS_* aliases
 ;;;   safetensors_w4  4
 ;;;   gguf            8
@@ -12,14 +12,16 @@
 ;;;   bulk_io         4, planned
 ;;;   checkpoint      4, planned
 ;;;   tokenizer_io    6, planned
+;;;   parquet         7
 ;;; A planned verb returns (ok . IoCommand), as in io.register, and the caller runs the command with run-bulk-io!,
 ;;; run-checkpoint! or run-tokenizer-io!. None of those needs !dyn either. Any other name returns
 ;;; ERR_UNKNOWN_VERB, so a caller can try another dispatcher next. A poisoned session refuses everything but
 ;;; SHUTDOWN, as verb-dispatch does.
 ;;;
-;;; The effects are !ffi, and !try for DLPACK_EXPORT, SHM_CREATE and SHM_ATTACH, which trap handle exhaustion.
-;;; Nothing this module links stores an effectful handler, so a program can also link code that calls untyped
-;;; closures without !dyn, such as the PTX emitters under ext/ml/kernels. Linking io.register rules that out.
+;;; The effects are !ffi, and !try for DLPACK_EXPORT, SHM_CREATE and SHM_ATTACH, which trap handle exhaustion,
+;;; plus !fs for PARQUET_WRITE. Nothing this module links stores an effectful handler, so a program can also link
+;;; code that calls untyped closures without !dyn, such as the PTX emitters under ext/ml/kernels. Linking
+;;; io.register rules that out.
 ;;;
 ;;; Safetensors files live in a context that belongs to the RtState. File and writer IDs therefore can't be
 ;;; shared with a registry on the same state, which refuses them as unknown; all other handles can. No ID is ever
@@ -28,7 +30,7 @@
 ;;;
 ;;; Each module has a block of 100 tags, and tags never change:
 ;;;   100 safetensors  200 safetensors_w4  300 gguf     400 npy         500 dlpack
-;;;   600 shm          700 wire_codec      800 bulk_io  900 checkpoint  1000 tokenizer_io
+;;;   600 shm          700 wire_codec      800 bulk_io  900 checkpoint  1000 tokenizer_io  1100 parquet
 
 (module io.static_dispatch
   (import cpu.rt_iface :as rt)
@@ -37,6 +39,7 @@
   (import io.gguf :as gguf)
   (import io.ledger :as ledger)
   (import io.npy :as npy)
+  (import io.parquet :as pq)
   (import io.safetensors :as st)
   (import io.safetensors_w4 :as w4)
   (import io.shm :as shm)
@@ -76,7 +79,9 @@
     ("BULK_FILE_READ" 801) ("BULK_FILE_WRITE" 802) ("BULK_COPY_SLOTS" 803) ("BULK_STAGE_STATS" 804)
     ("CKPT_SAVE" 901) ("CKPT_LOAD" 902) ("CKPT_VERIFY" 903) ("CKPT_MANIFEST" 904)
     ("TOK_LOAD_BPE" 1001) ("TOK_LOAD_TIKTOKEN" 1002) ("TOK_ENCODE" 1003) ("TOK_DECODE" 1004)
-    ("TOK_VOCAB_SIZE" 1005) ("TOK_CLOSE" 1006))
+    ("TOK_VOCAB_SIZE" 1005) ("TOK_CLOSE" 1006)
+    ("PARQUET_OPEN" 1101) ("PARQUET_CLOSE" 1102) ("PARQUET_SCHEMA" 1103) ("PARQUET_ROW_GROUPS" 1104)
+    ("PARQUET_READ_COL" 1105) ("PARQUET_READ_BATCH" 1106) ("PARQUET_WRITE" 1107))
 
   ;; Collects rows into a map.
   (def- rows->map ((rows (list (pair str i64))) (acc (map str i64))) -> (map str i64)
@@ -147,10 +152,17 @@
         (t (run-st-or-w4 tag (cdr r) st args)))))
 
   ;; Runs the verb with this tag.
-  (def- run-tag ((tag i64) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !try)
+  (def- run-tag ((tag i64) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !fs !try)
     (case tag
       ((101 102 103 104 105 106 107 108 109 110 111 112 113 114 201 202) (with-context tag st args))
       ((151 152 153 154 155 156 157 158 159 160 161 162 163 164 251 252) (with-context (fx- tag 50) st args))
+      (1101 (pq/parquet-verb-open st args))
+      (1102 (pq/parquet-verb-close st args))
+      (1103 (pq/parquet-verb-schema st args))
+      (1104 (pq/parquet-verb-row-groups st args))
+      (1105 (pq/parquet-verb-read-col st args))
+      (1106 (pq/parquet-verb-read-batch st args))
+      (1107 (pq/parquet-verb-write st args))
       (301 (ledger/io-open-gguf! st args))
       (302 (gguf/close-verb st args))
       (303 (gguf/list-verb st args))
@@ -181,10 +193,17 @@
       (else (rt/err-val "ERR_UNKNOWN_VERB" verb))))
 
   ;; Runs one verb. The result is ('ok . value) or ('err . RtErr), exactly as the registered handler returns it.
-  (def io-dispatch-verb ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !try)
+  (def io-dispatch-verb ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !fs !try)
     (if (and (rt/rt-poisoned? st) (not (equal verb "SHUTDOWN")))
       (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb))
       (run-tag (io-verb-tag verb) st verb args)))
 
-  ;; Closes everything a state holds open, poisoned or not. See io.ledger for what stays and when to retry.
-  (def io-teardown-all! ((state rt/RtState)) -> (pair sym any) !ffi (ledger/io-teardown-all! state)))
+  ;; Closes everything a state holds open, poisoned or not. The Parquet readers live in their own ledger word, so
+  ;; they close after the safetensors ledger, and they close even when the
+  ;; safetensors ledger fails so no descriptor survives a partial teardown.
+  ;; See io.ledger for what stays and when to retry.
+  (def io-teardown-all! ((state rt/RtState)) -> (pair sym any) !ffi
+    (let ((files (ledger/io-teardown-all! state))
+          (pq (pq/parquet-teardown! state)))
+      (if (eq (car files) 'err) files pq)))
+)

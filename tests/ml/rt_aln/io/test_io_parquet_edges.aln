@@ -1,0 +1,692 @@
+;;; tests/ml/rt_aln/io/test_io_parquet_edges.aln -- Parquet edge regressions
+;;;
+;;; Run from the repository root with:
+;;;   build/alien -O1 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/io/test_io_parquet_edges.aln \
+;;;     --link-exe /tmp/test_pq_edges --link-lib dl --link-lib pthread --link-lib m
+;;;   /tmp/test_pq_edges
+;;;
+;;; This file imports io.parquet and io.static_dispatch but never io.register,
+;;; so the program stores no escaping effectful handler and links with zero
+;;; dynamic closure calls. Every verb runs through io/io-dispatch-verb.
+;;; It pins the wrong data shapes reviewers flagged, where a buggy
+;;; reader returned silently wrong bytes: a batch starting inside a row
+;;; group, a distinct dictionary on a later group, a second data page
+;;; reusing one dictionary, RLE booleans with nulls, nulls with a byte
+;;; array dictionary past the hole, and nulls with a fixed width
+;;; dictionary. It also pins every Round 7 fix: the RtState word 376
+;;; ledger coexisting with the hybrid accumulator at 368, ambiguous
+;;; batch tokens and comma column names, CUDA refusal on all seven
+;;; verbs, C error parity past the page and cell limits, the writer
+;;; per column budget at real sizes, and a page with zero present
+;;; values. Fixtures live in a mkdtemp directory, removed after the run.
+
+(import cpu.rt_iface :as rt)
+(import io.parquet :as pq)
+(import io.static_dispatch :as io)
+(import cpu.compat_hybrid_optim :as ho)
+(import str :as s)
+
+(extern-c c-mkdtemp "mkdtemp" ((t c-ptr)) -> c-ptr)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+
+(def- temp-dir! () -> str !ffi
+  (let* ((tmpl "/tmp/alien_ml_pqedge_XXXXXX") (buf (ffi-alloc-buf 64)))
+    (progn
+      (ffi-write-bytes buf (len tmpl) tmpl)
+      (ffi-write-u8 buf (len tmpl) 0)
+      (let* ((made (c-mkdtemp buf))
+             (path (if (= made 0) (error "FAIL: mkdtemp") (ffi-read-cstr buf 64))))
+        (progn (ffi-free-buf buf 64) (if (null path) (error "FAIL: mkdtemp path") path))))))
+
+(def- check ((ok bool) (what str)) -> i64
+  (if ok 1 (error (cat "FAIL: " what))))
+
+(def- must-ok ((r any) (what str)) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (bytes-concat (list "FAIL: " what " -> " (rt/rterr-code (cdr r))
+                               ": " (rt/rterr-msg (cdr r)))))))
+
+(def- must-err ((r any) (code str) (what str)) -> i64
+  (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)) what))
+
+(def- sum-checks ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-checks (cdr xs) (fx+ acc (car xs)))))
+
+(def- bytes32 ((xs (list int)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (bytes32 (cdr xs) (cons (bytes-u32 (car xs)) acc))))
+
+(def- bytes64 ((xs (list int)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (bytes64 (cdr xs) (cons (bytes-u64 (car xs)) acc))))
+
+(def- bytes8 ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (bytes8 (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+(def- verb ((st rt/RtState) (name str) (args (list str))) -> (pair sym any) (!io !ffi !fs !try)
+  (io/io-dispatch-verb st name args))
+
+(def- tensor! ((st rt/RtState) (dtype i64) (n i64) (data str)) -> i64 !ffi
+  (let ((r (rt/rt-tensor-alloc-from-bytes! st dtype (list n) data)))
+    (if (eq (car r) 'err) (error "FAIL: tensor allocation") (rt/tensorslot-handle (cdr r)))))
+
+(def- tensor-bytes ((st rt/RtState) (h i64)) -> str !ffi
+  (let* ((r (rt/rt-tensor-get st h))
+         (slot (if (eq (car r) 'err) (error "FAIL: unknown tensor") (cdr r))))
+    (if (fx= (rt/tensorslot-nbytes slot) 0)
+      ""
+      (ffi-read-str (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot)))))
+
+(def- alloc! ((st rt/RtState) (dtype i64) (n i64)) -> i64 !ffi
+  (let ((r (rt/rt-tensor-alloc! st dtype (list n) nil)))
+    (if (eq (car r) 'err) (error "FAIL: scale tensor") (rt/tensorslot-handle (cdr r)))))
+
+(def- tensor-ptr ((st rt/RtState) (h i64)) -> i64 !ffi
+  (rt/tensorslot-host-ptr (cdr (rt/rt-tensor-get st h))))
+
+(def- fill-i32! ((ptr i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n)
+    0
+    (progn (ffi-write-i32 ptr (fx* i 4) i) (fill-i32! ptr (fx+ i 1) n))))
+
+(def- put! ((path str) (data str)) -> i64 !fs
+  (progn (bytes-write-file data path 420) 0))
+
+(def- open! ((st rt/RtState) (path str)) -> i64 (!io !ffi !fs !try)
+  (must-ok (verb st "PARQUET_OPEN" (list path)) "PARQUET_OPEN"))
+
+(def- slot-count ((st rt/RtState)) -> i64 !ffi
+  (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+(def- set-cuda! ((st rt/RtState)) -> i64 !ffi
+  (let* ((raw (rt/rtstate-raw st)) (fl (ffi-read-i64-fx raw 32)))
+    (progn (ffi-write-i64 raw 32 (fxor fl 1)) 0)))
+
+(def- file-exists? ((path str)) -> bool !ffi
+  (let ((fd (c-open path 0 0)))
+    (if (fx< fd 0) nil (progn (c-close fd) t))))
+
+;; --- Hand built Thrift files ---
+
+(def- varint-out ((n i64)) -> str
+  (if (fx< n 128)
+    (bytes-byte n)
+    (cat (bytes-byte (fxor (fxand n 127) 128)) (varint-out (fxshr n 7)))))
+
+(def- zz ((n i64)) -> str
+  (varint-out (if (fx>= n 0) (fx* n 2) (fx- (fx* (fx- 0 n) 2) 1))))
+
+(def- tf ((type i64) (id i64)) -> str
+  (cat (bytes-byte type) (zz id)))
+
+(def- tf-i32 ((id i64) (v i64)) -> str (cat (tf 5 id) (zz v)))
+(def- tf-i64 ((id i64) (v i64)) -> str (cat (tf 6 id) (zz v)))
+(def- tf-bin ((id i64) (v str)) -> str
+  (bytes-concat (list (tf 8 id) (varint-out (len v)) v)))
+(def- st-out ((fields (list str))) -> str
+  (bytes-concat (append fields (list (bytes-byte 0)))))
+(def- tf-st ((id i64) (v str)) -> str (cat (tf 12 id) v))
+(def- tf-list ((id i64) (etype i64) (items (list str))) -> str
+  (bytes-concat (append (list (tf 9 id) (bytes-byte (fxor (fxshl (length items) 4) etype))) items)))
+
+(def- page ((kind i64) (detail i64) (header str) (body str) (uncomp i64)) -> str
+  (cat (st-out (list (tf-i32 1 kind) (tf-i32 2 uncomp) (tf-i32 3 (len body)) (tf-st detail header)))
+       body))
+
+(def- data-head ((n i64) (enc i64)) -> str
+  (st-out (list (tf-i32 1 n) (tf-i32 2 enc) (tf-i32 3 3) (tf-i32 4 3))))
+
+(def- file1 ((pages str) (codec i64) (data-off i64) (dict-off i64) (rows i64)
+             (ptype i64) (rep i64) (version str) (schema-extra (list str))
+             (footer-extra (list str))) -> str
+  (let* ((meta (st-out (append (list (tf-i32 1 ptype)
+                                     (tf-list 2 5 (list (zz 0) (zz 3) (zz 8)))
+                                     (tf-list 3 8 (list (cat (varint-out 2) "id")))
+                                     (tf-i32 4 codec) (tf-i64 5 rows)
+                                     (tf-i64 6 (len pages)) (tf-i64 7 (len pages))
+                                     (tf-i64 9 data-off))
+                               (if (fx> dict-off 0) (list (tf-i64 11 dict-off)) (list)))))
+         (chunk (st-out (list (tf-i64 2 4) (tf-st 3 meta))))
+         (group (st-out (list (tf-list 1 12 (list chunk)) (tf-i64 2 (len pages)) (tf-i64 3 rows))))
+         (schema (list (st-out (list (tf-bin 4 "schema") (tf-i32 5 1)))
+                       (st-out (append (list (tf-i32 1 ptype) (tf-i32 3 rep) (tf-bin 4 "id"))
+                                       schema-extra))))
+         (footer (st-out (append (list version (tf-list 2 12 schema) (tf-i64 3 rows)
+                                       (tf-list 4 12 (list group)))
+                                 footer-extra))))
+    (bytes-concat (list "PAR1" pages footer (bytes-u32 (len footer)) "PAR1"))))
+
+;; Batch starting inside a row group: ten rows in groups of four, so a
+;; window at five crosses the second group boundary exactly.
+(def- batch-inside ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/inside.parquet"))
+         (id (tensor! st (rt/DT-I32) 10 (bytes32 (list 0 1 2 3 4 5 6 7 8 9) (list)))))
+    (progn
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "4" "uncompressed" "plain" (cat "id:INT32:" (str id))))
+               "inside write")
+      (let* ((reader (open! st path))
+             (b (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "5" "4" "id"))
+                         "inside batch"))
+             (c (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "6" "2" "0,raw"))
+                         "inside client batch"))
+             (w (s/split-ws c))
+             (n (sum-checks
+                  (list (check (fx= (car b) 4) "inside batch count")
+                        (check (equal (tensor-bytes st (car (cdr b)))
+                                      (bytes32 (list 5 6 7 8) (list)))
+                               "inside batch bytes")
+                        (check (equal (nth 0 w) "2") "inside client count")
+                        (check (equal (tensor-bytes st (cdr (rt/arg-i64 w 3 "handle")))
+                                      (bytes32 (list 6 7) (list)))
+                               "inside client bytes"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "inside close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; Distinct dictionary on a later group: two groups hold different
+;; values, so reading group one must use group one dictionary.
+(def- dict-later ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/later.parquet"))
+         (id (tensor! st (rt/DT-I32) 6 (bytes32 (list 1 1 2 2 9 9) (list)))))
+    (progn
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "3" "uncompressed" "dict" (cat "id:INT32:" (str id))))
+               "later write")
+      (let* ((reader (open! st path))
+             (g0 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id" "0")) "later g0"))
+             (g1 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id" "1")) "later g1"))
+             (n (sum-checks
+                  (list (check (equal (tensor-bytes st g0) (bytes32 (list 1 1 2) (list)))
+                               "later group zero dictionary")
+                        (check (equal (tensor-bytes st g1) (bytes32 (list 2 9 9) (list)))
+                               "later group one dictionary"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "later close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; One chunk, two data pages, one dictionary: the second page reuses the
+;; dictionary and only its own rows read. Breaking later page reuse
+;; returns first page values for the second window.
+(def- dict-second-page ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/second.parquet"))
+         (dict-page (page 2 7 (st-out (list (tf-i32 1 3) (tf-i32 2 0)))
+                          (bytes32 (list 100 200 300) (list)) 12))
+         (body1 (bytes-concat (list (bytes-byte 2)
+                                    (pq/parquet-rle-encode (list 0 1) 2))))
+         (body2 (bytes-concat (list (bytes-byte 2)
+                                    (pq/parquet-rle-encode (list 2 0) 2))))
+         (page1 (page 0 5 (data-head 2 8) body1 (len body1)))
+         (page2 (page 0 5 (data-head 2 8) body2 (len body2)))
+         (pages (bytes-concat (list dict-page page1 page2)))
+         (v1 (tf-i32 1 1)))
+    (progn
+      (put! path (file1 pages 0 (fx+ 4 (len dict-page)) 4 4 1 0 v1 (list) (list)))
+      (let* ((reader (open! st path))
+             (first (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "2" "id"))
+                             "second page first window"))
+             (second (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "2" "2" "id"))
+                              "second page second window"))
+             (n (sum-checks
+                  (list (check (equal (tensor-bytes st (car (cdr first)))
+                                      (bytes32 (list 100 200) (list)))
+                               "first page window bytes")
+                        (check (equal (tensor-bytes st (car (cdr second)))
+                                      (bytes32 (list 300 100) (list)))
+                               "second page window bytes"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "second page close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; RLE booleans with nulls: a hand-built encoding 3 page (the writer emits
+;; encoding 0), so the hybrid vector path really runs. Present bits around
+;; the nulls pin the bit order, and a window over a null refuses.
+(def- bools-rle ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/bools.parquet"))
+         (levels (pq/parquet-rle-encode (list 1 1 0 1 1 1 0 1) 1))
+         (vals (pq/parquet-rle-encode (list 1 0 1 0 1 0) 1))
+         (body (bytes-concat (list (bytes-u32 (len levels)) levels
+                                   (bytes-u32 (len vals)) vals)))
+         (data-page (page 0 5 (data-head 8 3) body (len body)))
+         (v1 (tf-i32 1 1)))
+    (progn
+      (put! path (file1 data-page 0 4 0 8 0 1 v1 (list) (list)))
+      (let* ((reader (open! st path))
+             (whole (verb st "PARQUET_READ_COL" (list (str reader) "id")))
+             (head (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "2" "id"))
+                            "bools head window"))
+             (tail (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "3" "3" "id"))
+                            "bools tail window"))
+             (hole (verb st "PARQUET_READ_BATCH" (list (str reader) "2" "1" "id")))
+             (n (sum-checks
+                  (list (must-err whole "ERR_UNSUPPORTED" "bools whole column")
+                        (check (equal (tensor-bytes st (car (cdr head)))
+                                      (bytes8 (list 1 0) (list)))
+                               "bools head bytes")
+                        (check (equal (tensor-bytes st (car (cdr tail)))
+                                      (bytes8 (list 1 0 1) (list)))
+                               "bools tail bytes")
+                        (must-err hole "ERR_UNSUPPORTED" "bools null window"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "bools close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; Nulls with a fixed width dictionary: middle row null, so the whole
+;; column refuses as unsupported while the row after the null reads.
+(def- null-fixed ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/nullfixed.parquet"))
+         (dict-page (page 2 7 (st-out (list (tf-i32 1 2) (tf-i32 2 0)))
+                          (bytes32 (list 10 30) (list)) 8))
+         (levels (pq/parquet-rle-encode (list 1 0 1) 1))
+         (body (bytes-concat (list (bytes-u32 (len levels)) levels
+                                   (bytes-byte 1)
+                                   (pq/parquet-rle-encode (list 0 1) 1))))
+         (data-page (page 0 5 (data-head 3 8) body (len body)))
+         (pages (cat dict-page data-page))
+         (v1 (tf-i32 1 1)))
+    (progn
+      (put! path (file1 pages 0 (fx+ 4 (len dict-page)) 4 3 1 1 v1 (list) (list)))
+      (let* ((reader (open! st path))
+             (whole (verb st "PARQUET_READ_COL" (list (str reader) "id")))
+             (win (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "2" "1" "id"))
+                           "fixed null window"))
+             (n (sum-checks
+                  (list (must-err whole "ERR_UNSUPPORTED" "fixed null whole column")
+                        (check (equal (tensor-bytes st (car (cdr win)))
+                                      (bytes32 (list 30) (list)))
+                               "fixed null window bytes"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "fixed null close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; Nulls with a byte array dictionary: middle row null beside a
+;; dictionary of two strings.
+(def- null-bytes ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/nullbytes.parquet"))
+         (dict-page (page 2 7 (st-out (list (tf-i32 1 2) (tf-i32 2 0)))
+                          (bytes-concat (list (bytes-u32 2) "hi" (bytes-u32 3) "bye")) 13))
+         (levels (pq/parquet-rle-encode (list 1 0 1) 1))
+         (body (bytes-concat (list (bytes-u32 (len levels)) levels
+                                   (bytes-byte 1)
+                                   (pq/parquet-rle-encode (list 0 1) 1))))
+         (data-page (page 0 5 (data-head 3 8) body (len body)))
+         (pages (cat dict-page data-page))
+         (v1 (tf-i32 1 1)))
+    (progn
+      (put! path (file1 pages 0 (fx+ 4 (len dict-page)) 4 3 6 1 v1 (list) (list)))
+      (let* ((reader (open! st path))
+             (whole (verb st "PARQUET_READ_COL" (list (str reader) "id")))
+             (win (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "1" "id"))
+                           "bytes null window"))
+             (after (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "2" "1" "id"))
+                             "bytes after null window"))
+             (n (sum-checks
+                  (list (must-err whole "ERR_UNSUPPORTED" "bytes null whole column")
+                        (check (equal (tensor-bytes st (car (car (cdr win))))
+                                      (bytes64 (list 0 2) (list)))
+                               "bytes null offsets")
+                        (check (equal (tensor-bytes st (car (cdr (car (cdr win)))))
+                                      "hi")
+                               "bytes null record")
+                        (check (equal (tensor-bytes st (car (car (cdr after))))
+                                      (bytes64 (list 0 3) (list)))
+                               "bytes after null offsets")
+                        (check (equal (tensor-bytes st (car (cdr (car (cdr after)))))
+                                      "bye")
+                               "bytes after null record"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "bytes null close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; Zero present values: every row null, so the page carries levels only
+;; and the window past the hole is still unsupported, never wrong bytes.
+(def- zero-present ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/zero.parquet"))
+         (dict-page (page 2 7 (st-out (list (tf-i32 1 1) (tf-i32 2 0)))
+                          (bytes32 (list 7) (list)) 4))
+         (levels (pq/parquet-rle-encode (list 0 0 0) 1))
+         (body (bytes-concat (list (bytes-u32 (len levels)) levels)))
+         (data-page (page 0 5 (data-head 3 8) body (len body)))
+         (pages (cat dict-page data-page))
+         (v1 (tf-i32 1 1)))
+    (progn
+      (put! path (file1 pages 0 (fx+ 4 (len dict-page)) 4 3 1 1 v1 (list) (list)))
+      (let* ((reader (open! st path))
+             (whole (verb st "PARQUET_READ_COL" (list (str reader) "id")))
+             (n (must-err whole "ERR_UNSUPPORTED" "zero present whole column")))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "zero close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; H1: word 376 Parquet ledger coexists with the hybrid accumulator root.
+(struct Cache (rows i64) (dim i64) (capacity i64) (backing i64) (dirty (map i64 i64)))
+
+(def- cache-key ((ix i64) (i i64) (dim i64)) -> i64 !ffi
+  (fx+ (fx* (ffi-read-i64-fx ix (fx* (fx/ i dim) 8)) dim) (fxmod i dim)))
+
+(def- cache-view ((c Cache) (backing i64) (ix i64) (out i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let ((key (cache-key ix i (cache-dim c))))
+      (ffi-write-i32 out (fx* i 4) (map-get-or (cache-dirty c) key (ffi-read-u32 backing (fx* key 4))))
+      (cache-view c backing ix out n (fx+ i 1)))))
+
+(def- cache-update ((ix i64) (src i64) (dim i64) (n i64) (i i64) (dirty (map i64 i64))) -> (map i64 i64) !ffi
+  (if (fx= i n) dirty
+    (cache-update ix src dim n (fx+ i 1)
+      (map-put dirty (cache-key ix i dim) (ffi-read-u32 src (fx* i 4))))))
+
+(def- cache-flush ((p i64) (dirty (map i64 i64)) (keys (list i64))) -> i64 !ffi
+  (if (null keys) 0
+    (progn
+      (ffi-write-i32 p (fx* (car keys) 4) (map-get dirty (car keys)))
+      (cache-flush p dirty (cdr keys)))))
+
+(def- ho-ok ((r (pair sym any)) (what str)) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL: " what))))
+
+(def- cache-call ((h i64) (st rt/RtState) (verb str) (a (list str))) -> (pair sym any) !ffi
+  (let* ((tables (ffi-handle-get h)) (id (string-to-number (car a))) (c (map-get-or tables id nil)))
+    (cond
+      ((equal verb "HYBRID_TBE_CREATE")
+       (let ((new (rt/rt-next-handle! st)))
+         (ffi-handle-set h (map-put tables new (make-cache id (string-to-number (nth 1 a)) (string-to-number (nth 2 a))
+                                                        (string-to-number (nth 3 a)) (map))))
+         (rt/ok-val new)))
+      ((null c) (rt/err-val "ERR_STALE_HANDLE" "missing fixture cache"))
+      ((equal verb "HYBRID_TBE_STATS")
+       (rt/ok-val (map "id" id "rows" (cache-rows c) "dim" (cache-dim c) "capacity" (cache-capacity c))))
+      ((equal verb "HYBRID_TBE_DESTROY")
+       (if (null (cdr a))
+         (let ((back (rt/rt-tensor-get st (cache-backing c))))
+           (cache-flush (rt/tensorslot-host-ptr (cdr back)) (cache-dirty c) (map-keys (cache-dirty c))))
+         0)
+       (ffi-handle-set h (map-del tables id))
+       (rt/ok-val 0))
+      (t
+       (let* ((idx (ho-ok (rt/arg-tensor st a 1 "indices") "indices")) (n (rt/tensorslot-numel idx))
+              (dim (cache-dim c)) (lanes (fx* n dim))
+              (back (rt/rt-tensor-get st (cache-backing c))))
+         (if (equal verb "HYBRID_TBE_LOOKUP")
+           (let ((out (ho-ok (rt/rt-tensor-alloc! st 0 (list lanes) nil) "lookup")))
+             (cache-view c (rt/tensorslot-host-ptr (cdr back)) (rt/tensorslot-host-ptr idx)
+                         (rt/tensorslot-host-ptr out) lanes 0)
+             (rt/ok-val (rt/tensorslot-handle out)))
+           (let* ((src (ho-ok (rt/arg-tensor st a 2 "values") "values"))
+                  (dirty (cache-update (rt/tensorslot-host-ptr idx) (rt/tensorslot-host-ptr src)
+                                       dim lanes 0 (cache-dirty c))))
+             (ffi-handle-set h (map-put tables id (cache-with-dirty c dirty)))
+             (rt/ok-val n))))))))
+
+(def- h1-acc ((st rt/RtState) (id str)) -> (? f64) !ffi
+  (let ((root (ffi-read-i64-fx (rt/rtstate-raw st) 368)))
+    (if (fx> root 0) (map-get-or (map-get-or (ffi-handle-get root) (string-to-number id) (map)) 0 nil) nil)))
+
+(def- h1-bwd ((st rt/RtState) (cache i64) (id str) (i i64) (o i64) (g i64)) -> any (!io !ffi !fs !try !dyn)
+  (ho-ok (ho/compat-ho-call-with st "HYBRID_TBE_BWD_ADAGRAD"
+        (list id (str i) (str o) "0" (str g) "1" "1")
+        (lambda ((owner rt/RtState) (name str) (tokens (list str))) -> (pair sym any)
+          (cache-call cache owner name tokens))) "h1 bwd"))
+
+(def- h1-coexist ((dir str)) -> i64 (!io !ffi !fs !try !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (path (cat dir "/h1.parquet"))
+         (cache (ffi-handle-new (map)))
+         (w (alloc! st (rt/DT-F32) 8))
+         (i (alloc! st (rt/DT-I32) 3))
+         (o (alloc! st (rt/DT-I64) 4))
+         (g (alloc! st (rt/DT-F32) 12))
+         (gptr (tensor-ptr st g))
+         (iptr (tensor-ptr st i))
+         (optr (tensor-ptr st o))
+         (wptr (tensor-ptr st w)))
+    (progn
+      (ffi-write-i64 optr 0 0)
+      (ffi-write-i64 optr 8 1)
+      (ffi-write-i64 optr 16 2)
+      (ffi-write-i64 optr 24 3)
+      (ffi-write-i32 iptr 0 0)
+      (ffi-write-i32 iptr 4 0)
+      (ffi-write-i32 iptr 8 0)
+      (ffi-write-f32 wptr 0 8.0)
+      (ffi-write-f32 gptr 0 6.0)
+      (let ((id (str (ho-ok (cache-call cache st "HYBRID_TBE_CREATE"
+                                      (list "1" "4" "1" (str w))) "h1 create"))))
+        (progn
+          (h1-bwd st cache id i o g)
+          (let ((first (h1-acc st id)))
+            (progn
+              (let ((pid (tensor! st (rt/DT-I32) 1 (bytes32 (list 1) (list)))))
+                (must-ok (verb st "PARQUET_WRITE"
+                               (list path "1" "uncompressed" "plain" (cat "id:INT32:" (str pid))))
+                         "h1 parquet write"))
+              (let ((reader (open! st path)))
+                (progn
+                  (ffi-write-f32 gptr 0 6.0)
+                  (h1-bwd st cache id i o g)
+                  (let ((second (h1-acc st id)))
+                    (progn
+                      (must-ok (io/io-teardown-all! st) "h1 teardown")
+                      (let* ((after (h1-acc st id))
+                             (n (sum-checks
+                                  (list (check (equal after second) "h1 teardown keeps acc")
+                                        (must-err (verb st "PARQUET_SCHEMA" (list (str reader)))
+                                                  "ERR_STALE_HANDLE" "h1 teardown closes parquet")
+                                        (check (equal second 18.0) "h1 history is 18.0 not 9.0")
+                                        (check (equal first 9.0) "h1 first is 9.0"))
+                                  0)))
+                        (progn
+                          (ho/compat-ho-close-all! st)
+                          (ffi-handle-free cache)
+                          (sys-unlink path)
+                          (rt/rt-state-destroy! st)
+                          n)))))))))))))
+
+(def- m2-ambiguous ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (path (cat dir "/amb.parquet"))
+         (a (tensor! st (rt/DT-I32) 2 (bytes32 (list 1 2) (list))))
+         (b (tensor! st (rt/DT-I32) 2 (bytes32 (list 3 4) (list)))))
+    (progn
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "2" "uncompressed" "plain"
+                           (cat "0,raw:INT32:" (str a)) (cat "x:INT32:" (str b))))
+               "amb write")
+      (let* ((reader (open! st path))
+             (before (slot-count st))
+             (r1 (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "2" "0,raw" "0,dense")))
+             (r2 (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "2" "0,raw")))
+             (n (sum-checks
+                  (list (must-err r1 "ERR_INVALID_ARG" "amb pair refuses")
+                        (must-err r2 "ERR_INVALID_ARG" "amb single refuses")
+                        (check (fx= (slot-count st) before) "amb leaks no slots"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "amb close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; A column name holding a comma reads as a named batch token, never a
+;; client projection, even though the token carries a comma.
+(def- comma-named ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/comma.parquet"))
+         (v (tensor! st (rt/DT-I32) 2 (bytes32 (list 11 22) (list)))))
+    (progn
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "2" "uncompressed" "plain" (cat "price,usd:INT32:" (str v))))
+               "comma write")
+      (let* ((reader (open! st path))
+             (row (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "2" "price,usd"))
+                           "comma batch"))
+             (n (check (equal (tensor-bytes st (car (cdr row)))
+                              (bytes32 (list 11 22) (list)))
+                       "comma batch bytes")))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "comma close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; M3: all seven verbs refuse CUDA before touching state or files.
+(def- m3-cuda ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/cuda.parquet")))
+    (progn
+      (set-cuda! st)
+      (let ((n (sum-checks
+                 (list (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_UNSUPPORTED" "cuda open")
+                       (must-err (verb st "PARQUET_CLOSE" (list "1")) "ERR_UNSUPPORTED" "cuda close")
+                       (must-err (verb st "PARQUET_SCHEMA" (list "1")) "ERR_UNSUPPORTED" "cuda schema")
+                       (must-err (verb st "PARQUET_ROW_GROUPS" (list "1")) "ERR_UNSUPPORTED" "cuda groups")
+                       (must-err (verb st "PARQUET_READ_COL" (list "1" "id")) "ERR_UNSUPPORTED" "cuda col")
+                       (must-err (verb st "PARQUET_READ_BATCH" (list "1" "0" "1" "0,raw"))
+                                 "ERR_UNSUPPORTED" "cuda batch")
+                       (must-err (verb st "PARQUET_WRITE"
+                                        (list path "1" "uncompressed" "plain" "id:INT32:1"))
+                                 "ERR_UNSUPPORTED" "cuda write")
+                       (check (not (file-exists? path)) "cuda write creates no file"))
+                 0)))
+        (progn (rt/rt-state-destroy! st) n)))))
+
+;; M4: footer and page sizes past the limits are unsupported.
+(def- m4-unsupported ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1)) (path (cat dir "/m4.parquet"))
+         (id (tensor! st (rt/DT-I32) 1 (bytes32 (list 1) (list)))))
+    (progn
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "1" "uncompressed" "plain" (cat "id:INT32:" (str id))))
+               "m4 write")
+      (let ((data (read-file path)))
+        (progn
+          (put! path (bytes-concat (list (sub data 0 (fx- (len data) 8))
+                                         (bytes-u32 67108865) "PAR1")))
+          (let ((n1 (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_UNSUPPORTED"
+                              "footer past 64 MiB is unsupported")))
+            (progn
+              (put! path data)
+              (let ((reader (open! st path)))
+                (progn
+                  (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "m4 close")
+                  (let* ((v1 (tf-i32 1 1))
+                         (big-page (page 0 5 (data-head 8388609 0)
+                                         (bytes32 (list 1) (list)) 4)))
+                    (progn
+                      (put! path (file1 big-page 0 4 0 8388609 1 0 v1 (list) (list)))
+                      (let* ((r2 (open! st path))
+                             (n2 (must-err (verb st "PARQUET_READ_COL" (list (str r2) "id"))
+                                           "ERR_UNSUPPORTED" "page past cells is unsupported")))
+                        (progn
+                          (must-ok (verb st "PARQUET_CLOSE" (list (str r2))) "m4 page close")
+                          (let* ((wide-page (page 0 5 (data-head 1 0)
+                                                  (bytes32 (list 1) (list)) 67108865)))
+                            (progn
+                              (put! path (file1 wide-page 0 4 0 1 1 0 v1 (list) (list)))
+                              (let* ((r3 (open! st path))
+                                     (n3 (must-err (verb st "PARQUET_READ_COL" (list (str r3) "id"))
+                                                   "ERR_UNSUPPORTED" "page past 64 MiB is unsupported")))
+                                (progn
+                                  (must-ok (verb st "PARQUET_CLOSE" (list (str r3))) "m4 wide close")
+                                  (sys-unlink path)
+                                  (rt/rt-state-destroy! st)
+                                  (fx+ n1 (fx+ n2 n3)))))))))))))))))))
+
+;; M5: the reader budget is per column, not per file. Twenty optional
+;; INT64 columns of half a million rows fit per column but exceed the
+;; budget together, while one huge column exceeds it alone. Groups of
+;; 50000 rows keep every chunk inside the page ceiling, so only the
+;; whole column cost can refuse.
+(def- m5-wide ((dir str)) -> i64 (!io !ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (path (cat dir "/wide.parquet"))
+         (handles (m5-handles st 0 20 (list)))
+         (specs (m5-specs handles 0 (list))))
+    (progn
+      (must-ok (verb st "PARQUET_WRITE" (append (list path "50000" "snappy" "dict") specs))
+               "wide write")
+      (let* ((reader (open! st path))
+             (col (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "c0")) "wide read"))
+             (n (sum-checks
+                  (list (check (fx= (ffi-read-i64 (tensor-ptr st col) 0) (m5-mix 0))
+                               "wide first value")
+                        (check (fx= (ffi-read-i64 (tensor-ptr st col) (fx* 499999 8)) (m5-mix 499999))
+                               "wide last value"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "wide close")
+          (let* ((big (m5-alloc-fill st 12000000))
+                 (m (must-err (verb st "PARQUET_WRITE"
+                                    (list (cat dir "/huge.parquet") "1000000" "snappy" "dict"
+                                          (cat "c0:INT64:" (str big) ":optional")))
+                               "ERR_INVALID_ARG" "huge column refuses")))
+            (progn (sys-unlink path) (sys-unlink (cat dir "/huge.parquet"))
+                   (rt/rt-state-destroy! st) (fx+ n m))))))))
+
+(def- m5-mix ((i i64)) -> i64
+  (let* ((a (fx* (fx+ i 1) 2654435761))
+         (b (fxxor a (fxshr a 29)))
+         (c (fx* b 1140071481932319848)))
+    (fxxor c (fxshr c 32))))
+
+(def- m5-fill-mix! ((ptr i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n)
+    0
+    (progn (ffi-write-i64 ptr (fx* i 8) (m5-mix i))
+           (m5-fill-mix! ptr (fx+ i 1) n))))
+
+(def- m5-handles ((st rt/RtState) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx= i n) (reverse acc)
+    (let ((h (alloc! st (rt/DT-I64) 500000)))
+      (progn (m5-fill-mix! (tensor-ptr st h) 0 500000)
+             (m5-handles st (fx+ i 1) n (cons h acc))))))
+
+(def- m5-alloc-fill ((st rt/RtState) (n i64)) -> i64 !ffi
+  (let ((h (alloc! st (rt/DT-I64) n)))
+    (progn (m5-fill-mix! (tensor-ptr st h) 0 n) h)))
+
+(def- m5-specs ((hs (list i64)) (i i64) (acc (list str))) -> (list str)
+  (if (null hs) (reverse acc)
+    (m5-specs (cdr hs) (fx+ i 1)
+              (cons (cat "c" (cat (cat (str i) ":INT64:") (cat (str (car hs)) ":optional"))) acc))))
+
+(def main () -> i64 (!io !ffi !fs !try !dyn)
+  (let* ((dir (temp-dir!))
+         (n (sum-checks
+              (list (batch-inside dir)
+                    (dict-later dir)
+                    (dict-second-page dir)
+                    (bools-rle dir)
+                    (null-fixed dir)
+                    (null-bytes dir)
+                    (zero-present dir)
+                    (h1-coexist dir)
+                    (m2-ambiguous dir)
+                    (comma-named dir)
+                    (m3-cuda dir)
+                    (m4-unsupported dir)
+                    (m5-wide dir))
+              0)))
+    (progn
+      (print (cat "[PASS] parquet edges (" (str n) " checks)"))
+      (c-rmdir dir)
+      0)))

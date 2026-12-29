@@ -5,6 +5,12 @@
 ;;; of them opened. It uses one ffi-handle per state, shared by the ledger and io.static_dispatch's safetensors
 ;;; root. Handles belong to a thread, so all of a state's IO verbs and its teardown must run on one.
 ;;;
+;;; The RtState header word map lives in cpu.rt_iface above RtState, which owns the
+;;; canonical table. This file uses word 336 only. Word 368 must never be reused: an
+;;; earlier Parquet ledger at 368 collided with the hybrid root there and silently
+;;; reset Adagrad history, which the word 376 test in test_io_parquet_edges pins.
+;;; Parquet uses word 376 from that canonical map.
+;;;
 ;;; This module stores no handlers. A program without !dyn can link it, unlike io.register.
 
 (module io.ledger

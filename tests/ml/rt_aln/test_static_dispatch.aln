@@ -3,7 +3,7 @@
 ;;; Compile with --lib-dir for lib, ext/ml/rt_aln, ext/ml/kernels and its subdirectories, then run the linked test
 ;;; from the repo root. No function compiled here declares the dynamic-call effect, so this file stops compiling if
 ;;; a dispatcher ever needs it. The program also links two PTX emitters. emit_llama3_w4 calls untyped closures, so
-;;; it doesn't compile either if any linked IO module stores an effectful handler. All 72 IO verbs run and must
+;;; it doesn't compile either if any linked IO module stores an effectful handler. All 79 IO verbs run and must
 ;;; succeed in this program.
 ;;;
 ;;; Calling the registry does need that effect, so the comparison with io.register is a second program. It is the
@@ -436,6 +436,34 @@
              (after (tok/run-tokenizer-io! closed st (plan r "TOK_VOCAB_SIZE" (list a)))))
         (fails "closed tokenizer" "ERR_NOT_FOUND" "unknown tokenizer handle" (cdr after))))))
 
+;; Runs all seven Parquet verbs on one small file, so the static table
+;; is exercised with equal results and no !dyn.
+(def- test-parquet ((r Run) (dir str)) -> i64 (!ffi !try)
+  (let* ((st (run-st r)) (path (cat dir "/static.parquet"))
+         (slot (must "parquet tensor" (rt/rt-tensor-alloc! st (rt/DT-I32) (list 4) nil)))
+         (h (str (rt/tensorslot-handle slot))))
+    (progn
+      (ffi-write-i32 (rt/tensorslot-host-ptr slot) 0 1)
+      (ffi-write-i32 (rt/tensorslot-host-ptr slot) 4 2)
+      (ffi-write-i32 (rt/tensorslot-host-ptr slot) 8 3)
+      (ffi-write-i32 (rt/tensorslot-host-ptr slot) 12 4))
+    (progn
+      (io-ok r "PARQUET_WRITE" (list path "4" "uncompressed" "plain" (cat "id:INT32:" h)))
+      (let* ((id (str (io-ok r "PARQUET_OPEN" (list path))))
+             (schema (io-ok r "PARQUET_SCHEMA" (list id)))
+             (groups (io-ok r "PARQUET_ROW_GROUPS" (list id)))
+             (col (io-ok r "PARQUET_READ_COL" (list id "id")))
+             (batch (io-ok r "PARQUET_READ_BATCH" (list id "0" "4" "id"))))
+        (progn
+          (io-ok r "PARQUET_CLOSE" (list id))
+          (same "parquet schema" "4 1 6964 i32 0" (sub schema 0 14))
+          (same "parquet groups" "groups=1" (sub groups 0 8))
+          (same "parquet column" (list 1.0 2.0 3.0 4.0)
+                (let ((slot (slot-of st col))) (same "parquet dtype" (rt/DT-I32) (rt/tensorslot-dtype slot))
+                    (list (f64 (ffi-read-i32 (rt/tensorslot-host-ptr slot) 0)) (f64 (ffi-read-i32 (rt/tensorslot-host-ptr slot) 4))
+                          (f64 (ffi-read-i32 (rt/tensorslot-host-ptr slot) 8)) (f64 (ffi-read-i32 (rt/tensorslot-host-ptr slot) 12)))))
+          (same "parquet batch count" 4 (car batch)))))))
+
 ;; ---- Teardown ----
 
 ;; Leaves a file of every kind open in a new session and poisons it. Teardown must still close them all and free
@@ -678,7 +706,29 @@
 
 ;; Second part: successful calls of every direct verb except the safetensors ones.
 (def- parity-files () -> (list any)
-  '(;; GGUF: each side closes the file the other one opened.
+  '(;; Parquet: one small file through all seven verbs on both sides.
+    (def- parquet ((e Env) (dir str) (h str)) -> i64 (!ffi !dyn !fs-ro !try)
+      (let* ((pa (cat dir "/a.parquet")) (pb (cat dir "/b.parquet"))
+             (slot (cdr (rt/rt-tensor-alloc! (env-st e) 2 (list 4) nil)))
+             (hh (str (rt/tensorslot-handle slot))))
+        (progn
+          (ffi-write-i32 (rt/tensorslot-host-ptr slot) 0 1)
+          (ffi-write-i32 (rt/tensorslot-host-ptr slot) 4 2)
+          (ffi-write-i32 (rt/tensorslot-host-ptr slot) 8 3)
+          (ffi-write-i32 (rt/tensorslot-host-ptr slot) 12 4)
+          (alike e "PARQUET_WRITE" (list pa "4" "uncompressed" "plain" (cat "id:INT32:" hh))
+                 (list pb "4" "uncompressed" "plain" (cat "id:INT32:" hh)))
+          (same "PARQUET_WRITE file" (read-file pa) (read-file pb))
+          (let* ((ids (two e "PARQUET_OPEN" (list pa) (list pa))) (id (str (cdr ids))))
+            (both e "PARQUET_SCHEMA" (list id))
+            (both e "PARQUET_ROW_GROUPS" (list id))
+            (tensors e "PARQUET_READ_COL" (two e "PARQUET_READ_COL" (list id "id") (list id "id")))
+            (let ((bs (two e "PARQUET_READ_BATCH" (list id "0" "4" "id") (list id "0" "4" "id")))) (tensors e "PARQUET_READ_BATCH" (cons (car (cdr (car bs))) (car (cdr (cdr bs))))))
+            (alike e "PARQUET_CLOSE" (list id) (list (str (car ids))))
+            (both e "PARQUET_CLOSE" (list id))
+            0))))
+
+;; GGUF: each side closes the file the other one opened.
     (def- gguf ((e Env) (dir str) (h str)) -> i64 (!ffi !dyn !fs-ro !try)
       (let* ((pa (cat dir "/a.gguf")) (pb (cat dir "/b.gguf")) (tail (list "w" h "--meta" "k" "u32" "7")))
         (alike e "GGUF_SAVE" (cons pa tail) (cons pb tail))
@@ -864,6 +914,7 @@
              (m (str (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc-from-bytes! st (rt/DT-F32) (list 64) (ramp 64 nil))))))
              (rows (list nil (list "../x") (list "-1") (list "99999" "x") (list "1" "2" "PING" "body")
                          (list "x" "2" "PING" "body") (list "1" "-2" "PING" "body") (list "/etc/hosts" "b" "c" "d" "e"))))
+        (parquet e dir h)
         (gguf e dir h)
         (npy e dir m)
         (transport e (sub dir (fx- (len dir) 6) (len dir)) m)
@@ -893,8 +944,8 @@
   (let ((r (sh/exec-in-dir cwd nil argv "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) (error (cat label " exits with " (str (at r 0)) ": " (at r 1) (at r 2))))))
 
-;; Builds the comparison and runs it inside dir. It must report all 72 verbs as static, all 72 successful with equal
-;; results, 72 times 8 argument lists, the same again with 0 and 1 free handles, and all 72 names plus 2 others
+;; Builds the comparison and runs it inside dir. It must report all 79 verbs as static, all 79 successful with equal
+;; results, 79 times 8 argument lists, the same again with 0 and 1 free handles, and all 79 names plus 2 others
 ;; refused by the gate.
 (def- test-parity ((dir str)) -> i64 (!fs !exec)
   (let ((src (cat dir "/parity.aln")) (bin (cat dir "/parity")))
@@ -903,7 +954,7 @@
     (run "parity build" "."
          (list (sh/getenv-or "ALIEN_BIN" "build/alien") "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln" "--file" src
                "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m"))
-    (same "parity" "static 72 of 72, succeeded 72, sweep 576 and 1152 with few handles, poisoned 74"
+    (same "parity" "static 79 of 79, succeeded 79, sweep 632 and 1264 with few handles, poisoned 81"
           (run "parity run" dir (list bin dir)))))
 
 ;; ---- Suite ----
@@ -934,9 +985,10 @@
     (test-bulk r dir)
     (test-ckpt r dir)
     (test-tok r dir)
-    (print "[PASS] planned IO verbs, dispatched and run: 4 BULK, 4 CKPT, 6 TOK")
-    (same "verbs that succeeded" 72 (len (ffi-handle-get log)))
-    (print "[PASS] all 72 IO verbs succeeded without the dynamic-call effect")
+    (test-parquet r dir)
+    (print "[PASS] planned IO verbs, dispatched and run: 4 BULK, 4 CKPT, 6 TOK, plus 7 PARQUET")
+    (same "verbs that succeeded" 79 (len (ffi-handle-get log)))
+    (print "[PASS] all 79 IO verbs succeeded without the dynamic-call effect")
     (test-id-blocks)
     (test-ids log dir)
     (print "[PASS] safetensors IDs: never reused by another state or after a teardown, no block past the last one")
@@ -954,7 +1006,7 @@
     (ffi-handle-free log)
     (rt/rt-state-destroy! st)
     (test-parity dir)
-    (print "[PASS] io.register parity: 72 of 72 verbs with equal results, equal errors, equal poison gate")
+    (print "[PASS] io.register parity: 79 of 79 verbs with equal results, equal errors, equal poison gate")
     0))
 
 ;; Runs the whole suite. The effects beyond !ffi and !try are for running planned commands, files, the compiler and
@@ -993,8 +1045,8 @@
 
 (def main () -> i64 (!ffi !fs !fs-ro !exec !try !io)
   (progn
-    (check-table "IO" 72 (io/io-static-verb-count) (io/io-static-verb-names) (io/io-static-verb-tags))
-    (print "[PASS] tables: 0 CPU and 72 IO verbs, no repeated name or tag")
+    (check-table "IO" 79 (io/io-static-verb-count) (io/io-static-verb-names) (io/io-static-verb-tags))
+    (print "[PASS] tables: 0 CPU and 79 IO verbs, no repeated name or tag")
     (test-gate)
     (print "[PASS] session gate: ERR_SESSION_POISONED for all but SHUTDOWN, ERR_UNKNOWN_VERB otherwise")
     (test-emitters)

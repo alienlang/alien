@@ -280,12 +280,12 @@
          (h (str (rt/tensorslot-handle f32))) (name (cat "/alien_ml_reg_" (sub root (fx- (len root) 6) (len root)))))
     (unwind-protect
       (progn
-        (check (fx= (length (rt/verb-names r)) 72) "combined registry has exactly 72 distinct verb names")
+        (check (fx= (length (rt/verb-names r)) 79) "combined registry has exactly 79 distinct verb names")
         (safetensors r st h)
         (formats r st h)
         (transport r st name h)
         (token-wire r st root)
-        (print "[PASS] unified IO registry: 72 verbs, all families linked and dispatched; no collision-path handle leaks")
+        (print "[PASS] unified IO registry: 79 verbs, all families linked and dispatched; no collision-path handle leaks")
         (poisoned-teardown r)
         (print "[PASS] teardown: poisoned state closes every descriptor, and a failed step is retried")
         (write-file (cat root "/vocab.json") "{\"a\":0}")

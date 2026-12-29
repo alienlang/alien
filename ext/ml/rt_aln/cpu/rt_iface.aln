@@ -174,8 +174,13 @@
   ;;     then their four addresses,
   ;;   +176 free for this module,
   ;;   +184 dyn_emb root (FFI handle or 0), owned by the state and freed by rt-state-destroy!,
-  ;;   +192..+511 sibling IO anchors, which io-teardown-all! releases before the destroy:
-  ;;     +192 io.dlpack ledger, +200 io.shm ledger, +336 io.register ledger, others unassigned
+  ;;   +192..+511 sibling anchors, which io-teardown-all! releases before the destroy:
+  ;;     +192 io.dlpack ledger, +200 io.shm ledger, +216..+279 cpu.compat_hybrid_optim guard,
+  ;;     +288 verdict bits, +336 io.ledger ledger, +344 cpu.compat_paged_fused_emb session,
+  ;;     +352 io.compat_arrow_ckpt_bulk session, +360 cpu.ann_pq ledger,
+  ;;     +368 cpu.compat_hybrid_optim accumulator root, +376 io.parquet ledger,
+  ;;     +504 cpu.compat_plan_ops ledger; this table is the canonical word map,
+  ;;     claim a free word here before any module uses it with raw offsets
   ;; Each slot at slots_ptr + idx*144:
   ;;   +0 handle, +8 host_ptr, +16 dev_ptr, +24 dtype, +32 numel, +40 nbytes,
   ;;   +48 ndim, +56 flags (bit0=alive, bit1=is_cuda, bit2=pinned, bit3=borrowed),
