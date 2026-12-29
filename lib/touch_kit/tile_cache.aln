@@ -48,14 +48,14 @@
         (fxshl 1 (fx- 63 (i64-clz x))))))
   ;; True when an entry belongs on the later side of a fork. The key has no bit above the 56 of its mask.
   (def- later? ((bit i64) (used i64) (k i64)) -> bool (not (fx= (fxand bit (if (fx> bit 0) used k)) 0)))
-  ;; Add an entry that is not in the trie yet, above the first fork on a lower bit than the one that parts them.
+  ;; Add a new entry at its parting bit. The later side keeps the oldest entry; the earlier side supplies it.
   (def- add ((a (? Ages)) (used i64) (k i64)) -> Ages
     (if (null a) (make-ages -72057594037927936 used k nil nil)
-      (let* ((bit (ages-bit a)) (p (parting a used k)) (late (later? p used k)) (u (if late (ages-used a) used))
-             (j (if late (ages-key a) k)))
-        (cond ((fx> p bit) (let ((leaf (make-ages -72057594037927936 used k nil nil))) (if late (make-ages p u j a leaf) (make-ages p u j leaf a))))
-              ((later? bit used k) (make-ages bit u j (ages-lo a) (add (ages-hi a) used k)))
-              (t (make-ages bit u j (add (ages-lo a) used k) (ages-hi a)))))))
+      (let* ((bit (ages-bit a)) (p (parting a used k)))
+        (cond ((fx> p bit) (let ((leaf (make-ages -72057594037927936 used k nil nil)))
+                           (if (later? p used k) (make-ages p (ages-used a) (ages-key a) a leaf) (make-ages p used k leaf a))))
+              ((later? bit used k) (make-ages bit (ages-used a) (ages-key a) (ages-lo a) (add (ages-hi a) used k)))
+              (t (let ((lo (add (ages-lo a) used k))) (make-ages bit (ages-used lo) (ages-key lo) lo (ages-hi a))))))))
   ;; Take out an entry that is in the trie. Its sibling takes the place of their fork.
   (def- prune ((a (? Ages)) (used i64) (k i64)) -> (? Ages)
     (cond ((null a) nil)
