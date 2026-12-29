@@ -11,7 +11,7 @@
 
 (import touch_ffi_core :as fc)
 (import touch_vnode_helper :as vh)
-(import errpaths_common :as ec)
+(import errpaths.errpaths_common :as ec)
 (import touch_anim_ffi :only (c-anim-init c-anim-active-cnt c-anim-tick c-anim-rubber c-anim-proj c-anim-pick-det
                               c-anim-to-fixed c-anim-dc-def c-anim-hero-eval c-anim-sp-start c-anim-dc-start
                               c-anim-snap-det c-anim-hero-start c-anim-get-state c-anim-retarget c-anim-hero-rect))
@@ -504,8 +504,8 @@
     (fc/c-am-destroy app))
   0)
 
-;; Entrypoint: animation, then layout, then reconcile.
-(def main () -> i64 (!io !ffi)
+;; Animation cases keep their original ordering and engine resets within one private worker.
+(def- check-animation () -> i64 (!io !ffi)
   (let ((eng (fc/xalloc (abi-size "AmAnimEngine"))) (cfg (fc/xalloc (abi-size "AmSpringConfig")))
         (dcfg (fc/xalloc (abi-size "AmDecayConfig"))) (out (fc/xalloc (fx* 4 (abi-size "AmAnimOut")))))
     (c-anim-init eng)
@@ -515,12 +515,23 @@
     (c-anim-init eng)
     (check-anim-pure eng cfg out)
     (fc/xfree out) (fc/xfree dcfg) (fc/xfree cfg) (fc/xfree eng))
+  0)
+
+;; Presentation roots need only their own fresh app.
+(def- check-roots () -> i64 (!io !ffi)
   (let ((app (ec/fresh-app)))
     (check-layout-roots app)
     (fc/c-am-destroy app))
-  (check-layout-forged)
-  (check-layout-native)
-  (check-layout-oom)
-  (check-reconcile)
+  0)
+
+;; Six independent groups; animation keeps its resets and each layout group creates its own app.
+(def- check-case ((k i64)) -> i64 (!io !ffi)
+  (cond ((fx= k 0) (check-animation)) ((fx= k 1) (check-roots))
+        ((fx= k 2) (check-layout-forged)) ((fx= k 3) (check-layout-native))
+        ((fx= k 4) (check-layout-oom)) (t (check-reconcile))))
+
+;; Entrypoint: bounded independent cases, with the same native runner verdict.
+(def main () -> i64 (!io !ffi)
+  (ec/run-cases "limits" 6 check-case)
   (print "[PASS] errpaths limits")
   0)

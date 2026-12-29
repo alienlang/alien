@@ -21,6 +21,7 @@
 ;;; reconcile, the room of the tree buffer, a compaction that fails, and a node in a damaged arena.
 
 (import touch_ffi_core :as fc)
+(import errpaths.errpaths_common :as ec)
 (import touch_anim_ffi :only (c-anim-init c-anim-tick c-anim-sp-start c-anim-dc-start c-anim-snap-det c-anim-hero-start
                               c-anim-cancel))
 (import touch_abi :only (abi-field abi-set abi-size abi-off extern-abi))
@@ -28,6 +29,7 @@
 (extern-c c-poison "allocfail_poison" ((p c-ptr) (n u64)) -> void)
 (extern-c c-unpoison "allocfail_unpoison" ((p c-ptr) (n u64)) -> void)
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
+(extern-c c-pid "getpid" () -> i32)
 (extern-c c-reload-live "am_app_hot_reload_live"
   ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
 (extern-c c-tape-init "am_dev_tape_init" ((t c-ptr)) -> void)
@@ -49,7 +51,8 @@
   (fill int)
   (tape int)
   (rep int)
-  (edges int))
+  (edges int)
+  (edge-end i64))
 
 ;; One turn to repeat: kind 0 steps the event batch ev, 1 reloads module `code` with `flags`, 2 replays the tape on it
 ;; and 3 emits a recovery reset.
@@ -327,8 +330,12 @@
 ;; and keeps the last one at which each allocation fails, one step short of enough, plus the first that succeeds. A
 ;; replaying run, under a slow checker, tries only those.
 (def- replaying? ((env Env)) -> bool !ffi (fx> (fc/rd-u32 (Env-edges env) 0) 0))
-(def- edge-at ((env Env) (i i64)) -> i64 !ffi (fc/rd-u32 (Env-edges env) (fx+ 8 (fx* 4 i))))
-(def- edge-put! ((env Env) (i i64) (v i64)) -> i64 !ffi (fc/wr-u32! (Env-edges env) (fx+ 8 (fx* 4 i)) v))
+(def- edge-at ((env Env) (i i64)) -> i64 (!io !ffi)
+  (need! env (and (fx>= i 0) (fx< i (Env-edge-end env))) "edge read within the recording")
+  (fc/rd-u32 (Env-edges env) (fx+ 8 (fx* 4 i))))
+(def- edge-put! ((env Env) (i i64) (v i64)) -> i64 (!io !ffi)
+  (need! env (and (fx>= i 0) (fx< i 16382)) "edge write within the recording buffer")
+  (fc/wr-u32! (Env-edges env) (fx+ 8 (fx* 4 i)) v))
 (def- edge-pos ((env Env)) -> i64 !ffi (fc/rd-u32 (Env-edges env) 4))
 (def- edge-pos! ((env Env) (i i64)) -> i64 !ffi (fc/wr-u32! (Env-edges env) 4 i))
 
@@ -354,7 +361,7 @@
         (t (limited-boot! env vt tn l v))))
 
 ;; Add an edge to a sweep whose edges start at `at` and number n; returns their new number.
-(def- edge! ((env Env) (at i64) (n i64) (v i64)) -> i64 !ffi
+(def- edge! ((env Env) (at i64) (n i64) (v i64)) -> i64 (!io !ffi)
   (edge-put! env (fx+ (fx+ at n) 1) v)
   (fx+ n 1))
 
@@ -391,6 +398,7 @@
   (if (fx>= i end)
     0
     (let ((v (edge-at env i)))
+      (need! env (and (fx>= v (Limit-lo l)) (fx<= v (Limit-full l))) "recorded limit within the configured range")
       (need! env (fx= (attempt! env vt tn l v epoch) (if (fx= i (fx- end 1)) 0 1))
              (cat (Turn-name tn) " with " (Limit-name l) " " (str v) " differs from the recording"))
       (replay env vt tn l epoch (fx+ i 1) end))))
@@ -400,6 +408,7 @@
   (let ((at (edge-pos env)))
     (if (replaying? env)
       (let ((n (edge-at env at)))
+        (need! env (and (fx> n 0) (fx<= (fx+ (fx+ at 1) n) (Env-edge-end env))) "nonempty complete sweep recording")
         (replay env vt tn l epoch (fx+ at 1) (fx+ (fx+ at 1) n))
         (edge-pos! env (fx+ (fx+ at 1) n))
         (if (fx= n 0) 0 (fx- n 1)))
@@ -654,6 +663,7 @@
 (def- replay-good ((env Env) (tn Turn) (l Limit) (i i64) (end i64)) -> i64 (!io !ffi)
   (if (fx>= i end) 0
     (let ((v (edge-at env i)))
+      (need! env (and (fx>= v (Limit-lo l)) (fx<= v 4096)) "recorded good scratch within the checked range")
       (need! env (fx= (limited-stage! env l v) 0) (cat (Turn-name tn) " reconcile fails again with scratch " (str v)))
       (replay-good env tn l (fx+ i 1) end))))
 
@@ -722,11 +732,11 @@
     (fc/xfree (car auto))))
 
 ;; All of it on one engine: vt is the AOT module, or 0 for bytecode.
-(def- check-engine ((dir str) (vt int) (label str) (edges int)) -> i64 (!io !ffi)
+(def- check-engine ((dir str) (vt int) (label str) (edges int) (end i64)) -> i64 (!io !ffi)
   (let* ((cfg (small-config))
          (env (make-Env label cfg (fc/c-calloc 1 (fc/c-am-req-bytes-for cfg)) (fc/xalloc 72) (fc/xalloc 32)
                         (fc/xalloc 16384) (fc/xalloc 2568) (fc/xalloc 16384) (fc/xalloc (abi-size "AmDevTape"))
-                        (fc/xalloc 24) edges))
+                        (fc/xalloc 24) edges end))
          (code (module-of dir "app")) (app (Env-app env)))
     (fc/c-memset (Env-fill env) 165 16384)
     (check-boot! env vt code)
@@ -922,19 +932,49 @@
       (fc/require! (and (not (fx= (start eng cfg 0 99) 65535)) (fx= (start eng cfg 0 99) 65535)) "a cancelled slot is free once"))
     (free-all! (list eng was cfg out want))))
 
+;; Start the node-room worker and return only in the parent, before any sibling is forked.
+(def- start-node-case ((edges int)) -> (tuple str i64 str) (!io !ffi)
+  (let ((job (ec/spawn-case "allocation node room")))
+    (if (fx= (at job 1) 0) (progn (fc/xfree edges) (ec/finish-case (check-node-room))) nil)
+    job))
+
+;; Animation owns its heap and scratch directory independently of both engines and the node-room worker.
+(def- start-animation-case ((edges int)) -> (tuple str i64 str) (!io !ffi)
+  (let ((job (ec/spawn-case "allocation animation")))
+    (if (fx= (at job 1) 0) (progn (fc/xfree edges) (ec/finish-case (check-animation))) nil)
+    job))
+
 ;; Entrypoint. Without a second argument every limit is tried and the edges go to <dir>/edges.bin. With "edges" only
 ;; those of that file are, and with "fast" the turn is also repeated less often.
 (def main () -> i64 (!io !ffi !fs !fs-ro)
-  (let* ((av (sys-argv)) (dir (nth 1 av)) (path (cat dir "/edges.bin")) (edges (fc/xalloc 65536)))
-    (if (fx= (len av) 2) nil
-      (let ((b (read-file path)))
-        (ffi-write-bytes edges (len b) b)
-        (fc/wr-u32! edges 0 (if (equal (nth 2 av) "fast") 2 1)) (fc/wr-u32! edges 4 0)))
-    (check-engine dir 0 "bytecode" edges)
-    (check-engine dir (c-vtable 0) "C11 AOT" edges)
-    (if (fx= (len av) 2) (write-file path (ffi-read-str edges (fx+ 8 (fx* 4 (fc/rd-u32 edges 4))))) nil)
-    (fc/xfree edges)
-    (check-node-room)
-    (check-animation)
+  (let* ((av (sys-argv)) (dir (nth 1 av)) (path (cat dir "/edges.bin")) (edges (fc/xalloc 65536))
+         (recording (fx= (len av) 2))
+         (end (if recording 16382
+                (let* ((b (read-file path)) (n (len b)))
+                  (fc/require! (and (fx>= n 12) (fx<= n 65536) (fx= (fxand n 3) 0)) "complete bounded edges file")
+                  (ffi-write-bytes edges n b)
+                  (fc/require! (and (fx= (fc/rd-u32 edges 0) 0) (fx= (fx+ 8 (fx* 4 (fc/rd-u32 edges 4))) n))
+                               "edges header matches the recording")
+                  (fc/wr-u32! edges 0 (if (equal (nth 2 av) "fast") 2 1)) (fc/wr-u32! edges 4 0)
+                  (fx/ (fx- n 8) 4))))
+         (vt (c-vtable 0)) (parent (c-pid)))
+    (fc/require! (not (= vt 0)) "C11 AOT vtable exists")
+    ;; Nested ownership scopes cover a failed second spawn, either engine, edge I/O/validation and child joins.
+    (unwind-protect
+      (let ((node (start-node-case edges)))
+        (unwind-protect
+          (let ((anim (start-animation-case edges)))
+            (unwind-protect
+              (progn
+                (check-engine dir 0 "bytecode" edges end)
+                (check-engine dir vt "C11 AOT" edges end)
+                (if recording
+                  (write-file path (ffi-read-str edges (fx+ 8 (fx* 4 (fc/rd-u32 edges 4)))))
+                  (fc/require! (fx= (fc/rd-u32 edges 4) end) "all recorded edges consumed"))
+                (ec/eq! (ec/join-cases (list node anim)) 0 "allocation independent cases completed"))
+              (ec/cleanup-cases (list anim))))
+          (ec/cleanup-cases (list node))))
+      ;; A child already freed its inherited edges; do not free them again if its check unwinds through main.
+      (if (fx= (c-pid) parent) (fc/xfree edges) nil))
     (print "[PASS] allocation failure")
     0))

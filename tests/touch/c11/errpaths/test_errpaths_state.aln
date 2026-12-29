@@ -10,7 +10,7 @@
 ;;; of exactly the length it is told, so Valgrind sees the first byte past either.
 
 (import touch_ffi_core :as fc)
-(import errpaths_common :as ec)
+(import errpaths.errpaths_common :as ec)
 (import touch_abi :only (abi-field abi-set abi-size extern-abi))
 
 (extern-abi c-sd-index "am_sd_index")
@@ -337,8 +337,8 @@
 (def- fill-ints ((vals int) (i i64) (n i64)) -> i64 !ffi
   (if (fx>= i n) 0 (progn (ffi-write-u64 vals (fx* i 8) (fc/val-from-i59 i)) (fill-ints vals (fx+ i 1) n))))
 
-;; Entrypoint: one app for every case, with the frame-filling one last.
-(def main () -> i64 (!io !ffi)
+;; Value cases share an app; the frame-filling decode case runs separately in check-scratch.
+(def- check-values () -> i64 (!io !ffi)
   (let* ((app (ec/fresh-app)) (ctx (ec/app-ctx app)))
     (check-scalars ctx)
     (check-embedded ctx)
@@ -346,8 +346,22 @@
     (check-adt-bytes ctx)
     (check-mismatches ctx)
     (check-edges ctx)
+    (fc/c-am-destroy app)
+    0))
+
+;; Index and attacker-sized scratch checks get a separate app, so they can run beside the value cases.
+(def- check-scratch () -> i64 (!io !ffi)
+  (let* ((app (ec/fresh-app)) (ctx (ec/app-ctx app)))
     (check-index ctx)
     (check-decode-oom app ctx)
     (fc/c-am-destroy app)
-    (print "[PASS] errpaths state")
     0))
+
+;; Both state groups are independent, including their frame usage.
+(def- check-case ((k i64)) -> i64 (!io !ffi) (if (fx= k 0) (check-values) (check-scratch)))
+
+;; Entrypoint preserves the native runner's status and last-line contract.
+(def main () -> i64 (!io !ffi)
+  (ec/run-cases "state" 2 check-case)
+  (print "[PASS] errpaths state")
+  0)
