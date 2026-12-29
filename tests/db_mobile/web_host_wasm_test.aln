@@ -120,7 +120,51 @@
     "    (if (fx= rc 0) (ffi-read-u32 o 0) rc)))\n"
     "(def- sync-word ((o int) (role i64)) -> i64 !ffi\n"
     "  (let ((rc (ws/web-check-sync-policy 1 0 role -2 -2 o 2)))\n"
-    "    (if (fx= rc 0) (ffi-read-u16 o 0) rc)))\n"))
+    "    (if (fx= rc 0) (ffi-read-u16 o 0) rc)))\n"
+    "(def- ed-plan ((b int) (is-open i64) (xs (list i64)) (i i64)) -> i64 !ffi\n"
+    "  (if (null xs) (ws/web-plan-editions is-open b i)\n"
+    "    (progn (ffi-write-u8 b i (car xs)) (ed-plan b is-open (cdr xs) (fx+ i 1)))))\n"
+    "(def- open-dur-carry ((b int) (o int) (dur i64) (gcls i64) (acls i64)) -> i64 !ffi\n"
+    "  (ffi-zeroize! b 12) (ffi-zeroize! o 32)\n"
+    "  (ffi-write-u8 b 0 0) (ffi-write-u8 b 8 dur) (ffi-write-u8 b 9 gcls)\n"
+    "  (let ((rc (wo/web-opfs-plan-lifecycle 1 acls 1 b 12 0 0 0 t o 128)))\n"
+    "    (if (fx= rc 16) (ffi-read-i64-fx o 8) rc)))\n"
+    "(def- fill-byte ((b int) (n i64) (c i64) (i i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) n (progn (ffi-write-u8 b i c) (fill-byte b n c (fx+ i 1)))))\n"
+    "(def- seg-kind-hdr ((b int) (k i64) (fb i64)) -> i64 !ffi\n"
+    "  (u32s! b 0 (list 1397572673 1 k)) (wc/web-seg-kind 1 b 12 fb))\n"
+    ;; Each line pairs a refusal with a neighbour that changes one argument, one state byte, or one field.
+    ;; State 5 is garbage, so [0 5] is the control for the second edition in [0 2]. The durability line
+    ;; flips the durable bit alone, then the adapter class alone. Checkpoint totals use exp-tot -1 where
+    ;; an expected total would otherwise have to move with the total being tested.
+    "(def- logged-lows-web-pairs ((b int) (o int)) -> i64 (!io !ffi)\n"
+    "  (show \"ed-open-state0\" (list (ed-plan b 1 (list 0) 0) (ed-plan b 1 (list 5 5 0) 0)\n"
+    "                              (ed-plan b 1 (list 5 0 5) 0) (ed-plan b 1 (list 5 5 5) 0)\n"
+    "                              (ed-plan b 1 (list 5 1) 0) (ed-plan b 1 (list 5 2) 0)\n"
+    "                              (ed-plan b 1 (list 5 3) 0) (ed-plan b 1 (list 5 4) 0)\n"
+    "                              (ed-plan b 1 (list 0 5) 0) (ed-plan b 1 (list 0 2) 0)) \"\")\n"
+    "  (show \"ed-create-states\" (list (ed-plan b 0 (list 0) 0) (ed-plan b 0 (list 1) 0)\n"
+    "                                 (ed-plan b 0 (list 2) 0) (ed-plan b 0 (list 3) 0)\n"
+    "                                 (ed-plan b 0 (list 4) 0) (ed-plan b 0 (list 5) 0)) \"\")\n"
+    "  (show \"opfs-dur-bit\" (list (open-dur-carry b o 1 1 2) (open-dur-carry b o 0 1 2)\n"
+    "                            (open-dur-carry b o 1 2 1) (open-dur-carry b o 1 2 2)) \"\")\n"
+    "  (show \"ckpt-edges\" (list (ws/web-check-ckpt-chunk 1024 1023 2048 2048 65536 1)\n"
+    "                          (ws/web-check-ckpt-chunk 1024 1024 2048 2048 65536 1)\n"
+    "                          (ws/web-check-ckpt-chunk 0 1 0 -1 65536 1)\n"
+    "                          (ws/web-check-ckpt-chunk 0 1 1 -1 65536 1)\n"
+    "                          (ws/web-check-ckpt-chunk 65536 1 65537 -1 65536 1)\n"
+    "                          (ws/web-check-ckpt-chunk 65536 1 65537 -1 65537 1)) \"\")\n"
+    "  (show \"adm-need-neg\" (list (ws/web-admission-check 0 4 0 1000 -1 0)\n"
+    "                            (ws/web-admission-check 0 4 0 1000 0 0)\n"
+    "                            (ws/web-admission-check 0 4 0 1000 -1 1)\n"
+    "                            (ws/web-admission-check 0 4 0 1000 0 1)\n"
+    "                            (ws/web-admission-check 0 4 0 1000 1000 1)\n"
+    "                            (ws/web-admission-check 0 4 0 1000 1001 1)) \"\")\n"
+    "  (fill-byte b 121 97 0)\n"
+    "  (show \"raw-name-121\" (list (wc/web-check-str 0 b 120) (wc/web-check-str 0 b 121)\n"
+    "                            (wc/web-encode-name b 120 o 128) (wc/web-encode-name b 121 o 128)) \"\")\n"
+    "  (show \"seg-kind-7\" (list (seg-kind-hdr b 0 99) (seg-kind-hdr b 1 99)\n"
+    "                          (seg-kind-hdr b 6 99) (seg-kind-hdr b 7 99)) \"\") 0)\n"))
 
 ;; Driver helpers for the planners, then one line per check: label, accepted case, refused case.
 (def- pair-driver-src () -> str
@@ -258,6 +302,7 @@
     "      (let ((rc (seal-selection large o 1 16 0 0 66344)))\n"
     "        (show \"seal-select-fields\" (list rc (ffi-read-u32 o 0) (ffi-read-u32 o 4)) \"\"))\n"
     "      (ffi-free-buf large 66392))\n"
+    "    (logged-lows-web-pairs b o)\n"
     "    (ffi-free-buf st 4608) (ffi-free-buf b 512) (ffi-free-buf o 128) 0))\n"))
 
 ;; Expected driver output. An accepted segment ends on the end-of-file probe (2).
@@ -299,7 +344,14 @@
         "adms-65536 2 -4"
         "adms-65537 2 -4"
         "seal-select-geometry 0 0 -1 -1 -1 -1 -1 -1"
-        "seal-select-fields 0 1 16"))
+        "seal-select-fields 0 1 16"
+        "ed-open-state0 -100 -102 -101 -3 -1 1 1 -4 -100 -4"
+        "ed-create-states 0 -1 -2 -2 -2 0"
+        "opfs-dur-bit 3 2 -5 3"
+        "ckpt-edges -5 0 -1 0 -1 0"
+        "adm-need-neg -2 0 -2 0 0 -2"
+        "raw-name-121 1 0 120 -1"
+        "seg-kind-7 99 1 6 99"))
 
 ;; Compare the driver's lines with the expected ones and report the first that differs.
 (def- check-lines ((tier str) (got (list str)) (want (list str))) -> i64 !io
