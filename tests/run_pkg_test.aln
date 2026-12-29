@@ -3137,6 +3137,77 @@
         (print (cat (if ok "[PASS] " "[FAIL] ") note))
         (if ok (cons (fx+ (car built) 1) (cdr built)) (cons (car built) (fx+ (cdr built) 1)))))))
 
+;; The kernel probe as (state rc out): state is 1 when the row kernels run and 0 when they do
+;; not. The comparison is exact, on the trimmed output, against what --call prints for the
+;; string a probe returns, quotes included, so "JPEG_KERNELS=01" or two lines never match.
+;; Any other outcome (non-zero exit, missing case, empty output, crash) is -1, which the
+;; guard treats as a failure rather than as kernels being absent.
+(def- jpeg-enc-kernels (repo-dir bin) !exec
+  (let* ((result (sh/exec-in-dir repo-dir nil (list bin "--call" "jpeg-alloc-kernels") ""))
+         (rc (at result 0))
+         (out (cat (at result 1) (at result 2)))
+         (line (s/trim out)))
+    (list (cond ((and (fx= rc 0) (equal line "\"JPEG_KERNELS=1\"")) 1)
+                ((and (fx= rc 0) (equal line "\"JPEG_KERNELS=0\"")) 0)
+                (t -1))
+          rc out)))
+
+;; The probe case fn as (ALLOC_BYTES . ran?), where ran? holds when it exited 0 with JPEG_ALLOC_OK.
+(def- jpeg-enc-alloc-case (repo-dir bin fn) !exec
+  (let* ((result (sh/exec-in-dir repo-dir nil (list bin "--gc-stats" "--call" fn) ""))
+         (out (cat (at result 1) (at result 2)))
+         (alloc (stat-figure out "ALLOC_BYTES=")))
+    (cons alloc (and (fx= (at result 0) 0) (s/contains out "JPEG_ALLOC_OK") (fx> alloc 0)))))
+
+;; Runs the remaining probe cases: each must run and print JPEG_ALLOC_OK, and when bound-on
+;; each must also satisfy ALLOC_BYTES in (0, bound]. A case run without its bound is a skip,
+;; which prints [SKIP] and is counted as neither pass nor fail. As a backstop against a
+;; false 0 from the kernel probe, opts-std allocating at most its kernel bound fails.
+(def- run-jpeg-enc-alloc-cases (repo-dir bin cases bound-on tally) (!io !exec)
+  (if (null cases)
+    tally
+    (let* ((c (car cases))
+           (fn (nth 0 c))
+           (bound (nth 1 c))
+           (r (jpeg-enc-alloc-case repo-dir bin fn))
+           (alloc (car r))
+           (ran (cdr r))
+           (false0 (and (not bound-on) (equal fn "jpeg-alloc-opts-std") ran (fx<= alloc 900000)))
+           (ok (and ran (not false0) (or (not bound-on) (fx<= alloc bound))))
+           (note (cond (false0 (cat "jpeg_alloc kernel probe reported 0 but opts-std used <= 900000 bytes (false 0)"))
+                       (bound-on (cat "jpeg_alloc " fn " ALLOC_BYTES=" (str alloc) " <= " (str bound)))
+                       (t (cat "jpeg_alloc " fn " ALLOC_BYTES=" (str alloc) " (row kernels unavailable)")))))
+      (print (cat (if ok (if bound-on "[PASS] " "[SKIP] ") "[FAIL] ") note))
+      (run-jpeg-enc-alloc-cases repo-dir bin (cdr cases) bound-on
+        (cond ((not ok) (cons (car tally) (fx+ (cdr tally) 1)))
+              (bound-on (cons (fx+ (car tally) 1) (cdr tally)))
+              (t tally))))))
+
+;; Builds tests/media/jpeg_enc/alloc_probe.aln at -O2 with the default nursery and runs the
+;; public-entry cases: jpeg-encode-opts (both table modes) and jpeg-encode-optimal must take
+;; the row kernels, which allocate far less than the portable encoders they replace. Where
+;; the row kernels do not run (no AVX2, or ALIEN_NO_HW_MEDIA=1) the portable encoder runs
+;; as intended, so only the completion checks apply; a missing output stays a failure.
+(def run-jpeg-enc-alloc-guard (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "jpeg_enc_alloc_probe"))
+         (built (run-marker-check repo-dir "jpeg_enc alloc probe build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "tests/media"
+                        "--file" "tests/media/jpeg_enc/alloc_probe.aln" "--bin" bin)
+                  nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((cases (list (list "jpeg-alloc-opts-opt" 1900000)
+                          (list "jpeg-alloc-opts-std" 900000)
+                          (list "jpeg-alloc-optimal" 1900000)))
+             (k (jpeg-enc-kernels repo-dir bin))
+             (state (nth 0 k)))
+        (cond
+          ((fx> state 0) (run-jpeg-enc-alloc-cases repo-dir bin cases t built))
+          ((fx= state 0) (run-jpeg-enc-alloc-cases repo-dir bin cases nil built))
+          (t (progn
+               (print (cat "[FAIL] jpeg_alloc kernel probe: rc=" (str (nth 1 k))
+                           " output=" (str (s/rstrip-nl (nth 2 k))) " (expected JPEG_KERNELS=1 or JPEG_KERNELS=0)"))
+               (cons (car built) (fx+ (cdr built) 1)))))))))
+
 ;; Runs the remaining --gc-stats peak-live modes of one row, threading its shared-binary cache.
 (def- run-peak-live-modes-in (repo-dir alien label file extra marker max-live modes tmp cache tally) (!io !fs-ro !exec)
   (if (null modes)
@@ -5951,7 +6022,8 @@
       (ra run-opt-fallback-dual-names "jpeg_color_prog" "lib/image_mods/jpeg_color_prog.aln"
         ("jpeg_color_prog/prog-copy-dc-loop!" "jpeg_color_prog/prog-scatter-dc-loop!"
               "jpeg_color_prog/prog-skip-ac-loop"))
-      (ra run-opt-fallback-dual "jpeg_thumb" "lib/image_mods/jpeg_thumb.aln")))
+      (ra run-opt-fallback-dual "jpeg_thumb" "lib/image_mods/jpeg_thumb.aln")
+      (rat run-jpeg-enc-alloc-guard)))
     (sec (list "jpeg" "jpeg_checked") '((rat run-checked-codec "jpeg_checked" "tests/stdlib/media/jpeg_checked_test.aln"
                                           "JPEG_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section image: zero-caps strict compile of image, pure suite across all modes and AArch64, plus resize/normalize scale gate.

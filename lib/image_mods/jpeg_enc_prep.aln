@@ -19,35 +19,33 @@
 
   ;; Strip preparation (chunked or contiguous img/Image, zero flattening)
 
-  ;; Returns (src-u8-vec . byte-offset) for row y, clamping y >= h to bottom row h - 1.
-  (def- row-slice ((im img/Image) (y i64) (h i64) (row-b i64)) -> (pair u8-vec i64)
+  ;; Returns the pixel vector and byte offset of row y, clamping y >= h to bottom row h - 1.
+  (def- row-slice ((im img/Image) (y i64) (h i64) (row-b i64)) -> (values u8-vec i64)
     (let ((ry (if (fx< y h) y (fx- h 1))))
       (if (not (img/image-chunked-p im))
-        (cons (img/image-bytes im) (fx* ry row-b))
+        (values (img/image-bytes im) (fx* ry row-b))
         (let* ((cr (img/image-chunk-rows im))
                (ci (fx/ ry cr))
                (ly (fx- ry (fx* ci cr))))
-          (cons (vec-ref (img/image-chunks im) ci) (fx* ly row-b))))))
+          (values (vec-ref (img/image-chunks im) ci) (fx* ly row-b))))))
 
   ;; Fills 8-row Gray8 MCU strip at strip[0 .. 8*pw).
   (def- prep-gray-strip! ((im img/Image) (w i64) (h i64) (row-b i64) (pw i64)
                           (y0 i64) (r i64) (strip !u8-vec)) -> !u8-vec
     (if (fx>= r 8)
       strip
-      (let ((sl (row-slice im (fx+ y0 r) h row-b)))
-        (prep-gray-strip! im w h row-b pw y0 (fx+ r 1)
-                          (fdct/copy-row-padded! strip (fx* r pw) (car sl) (cdr sl) w pw)))))
+      (bind ((src u8-vec) (o i64)) (row-slice im (fx+ y0 r) h row-b)
+        (prep-gray-strip! im w h row-b pw y0 (fx+ r 1) (fdct/copy-row-padded! strip (fx* r pw) src o w pw)))))
 
   ;; Fills 8-row Y444 MCU strip (Y at 0, Cb at 8*pw, Cr at 16*pw).
   (def- prep-y444-strip! ((im img/Image) (w i64) (h i64) (row-b i64) (pw i64)
                           (y0 i64) (r i64) (strip !u8-vec)) -> !u8-vec
     (if (fx>= r 8)
       strip
-      (let* ((sl (row-slice im (fx+ y0 r) h row-b))
-             (yoff (fx* r pw)))
-        (prep-y444-strip! im w h row-b pw y0 (fx+ r 1)
-                          (fdct/rgb-row-to-ycc! (car sl) (cdr sl) w pw strip yoff
-                                                (fx+ (fx* 8 pw) yoff) (fx+ (fx* 16 pw) yoff))))))
+      (bind ((src u8-vec) (o i64)) (row-slice im (fx+ y0 r) h row-b)
+        (let ((yoff (fx* r pw)))
+          (prep-y444-strip! im w h row-b pw y0 (fx+ r 1)
+                            (fdct/rgb-row-to-ycc! src o w pw strip yoff (fx+ (fx* 8 pw) yoff) (fx+ (fx* 16 pw) yoff)))))))
 
   ;; Zero-alloc 16-row direct RGB24->Y420 strip call (flt=11 bpp=11: ZERO u8-vec-make, ZERO u8-vec-copy!).
   (def- prep-y420-strip-r5! ((strip !u8-vec) (pw i64) (im-bytes &u8-vec) (y0 i64) (row-b i64) (w i64)) -> !u8-vec
@@ -75,11 +73,10 @@
                                   strip))
                   ((s2 !u8-vec) (u8-vec-copy s1 cb-ds s1 (fx- cb-ds cw) cw)))
              (prep-y420-strip! im w h row-b pw y0 (fx+ cr 1) (u8-vec-copy s2 cr-ds s2 (fx- cr-ds cw) cw)))
-           (let* ((sl0 (row-slice im (fx+ y0 r0) h row-b))
-                  (sl1 (row-slice im (fx+ y0 r1) h row-b)))
-             (prep-y420-strip! im w h row-b pw y0 (fx+ cr 1)
-                               (fdct/rgb-pair-to-y420! (car sl0) (cdr sl0) (car sl1) (cdr sl1)
-                                                       w pw strip (fx* r0 pw) (fx* r1 pw) cb-ds cr-ds))))))))
+           (bind ((src0 u8-vec) (o0 i64)) (row-slice im (fx+ y0 r0) h row-b)
+             (bind ((src1 u8-vec) (o1 i64)) (row-slice im (fx+ y0 r1) h row-b)
+               (prep-y420-strip! im w h row-b pw y0 (fx+ cr 1)
+                                 (fdct/rgb-pair-to-y420! src0 o0 src1 o1 w pw strip (fx* r0 pw) (fx* r1 pw) cb-ds cr-ds)))))))))
 
   ;; Dispatches strip fill for sub ('gray, 'y444, or 'y420) starting at image row y0.
   (def prep-strip-im! ((sub sym) (im img/Image) (w i64) (h i64) (row-b i64) (pw i64)
@@ -109,13 +106,11 @@
         (and (fx> cr 0) (fx> (vec-len chs) 0) (check-chunks chs 0 (vec-len chs) h cr row-b)))
       (fx= (u8-vec-len (img/image-bytes im)) (fx* h row-b))))
 
-  ;; Populates 4096-entry encoder LUT: [0..2047]=mag-cat from src, [2048..4095]=packed AC tokens for v in [-1024..1023].
-  (def fill-ac-tok-lut! ((src i32-vec) (dst !i32-vec) (i i64)) -> i32-vec
+  ;; Populates the 2048-entry encoder LUT of packed AC tokens for v in [-1024..1023].
+  (def fill-ac-tok-lut! ((dst !i32-vec) (i i64)) -> i32-vec
     (if (fx>= i 2048)
       dst
       (let* ((v (fx- i 1024))
-             (av (if (fx< v 0) (fx- 0 v) v))
-             (cat (i32-vec-ref src av))
-             (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 cat) 1)) v))
-             (pk (fxor (fxshl cat 16) (fxor (fxshl cat 12) amp))))
-        (fill-ac-tok-lut! src (i32-vec-set (i32-vec-set dst i (i32-vec-ref src i)) (fx+ 2048 i) pk) (fx+ i 1))))))
+             (cat (fx- 64 (i64-clz (if (fx< v 0) (fx- 0 v) v))))
+             (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 cat) 1)) v)))
+        (fill-ac-tok-lut! (i32-vec-set dst i (fxor (fxshl cat 16) (fxor (fxshl cat 12) amp))) (fx+ i 1))))))

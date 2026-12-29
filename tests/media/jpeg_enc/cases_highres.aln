@@ -5,7 +5,10 @@
   (import jpeg_enc.cases_highres_mods.m1h :as m1h)
   (import jpeg_enc.cases_highres_mods.sizing :as sizing)
   (import jpeg_enc.cases_highres_mods.portable :as port)
-  (export test-m1h-u8-vec-highres test-opt-sizing-regressions test-portable-parity test-portable-min-size test-portable-errors)
+  (import jpeg_enc.cases_highres_mods.direct_paths :as direct)
+  (import jpeg_enc.cases_highres_mods.limits :as lim)
+  (export test-m1h-u8-vec-highres test-opt-sizing-regressions test-portable-parity test-portable-min-size test-portable-errors
+          test-direct-paths test-direct-routes test-opts-routes test-opts-refused-routes test-token-limits)
 
   ;; Verifies Wave M1H zero-copy u8-vec JPEG encode entrypoints, negative guards, 48 MP RGB8 encode, and opt-tb-budget! fallback.
   (def test-m1h-u8-vec-highres () -> i64 (m1h/test-m1h-u8-vec-highres))
@@ -21,5 +24,20 @@
 
   ;; Both encoders reject the same bad options and images with the same text.
   (def test-portable-errors () -> i64 (port/test-portable-errors))
+
+  ;; The direct 4:4:4, partial-MCU and row-restart encoders give the bytes of the block-by-block encoder, at exact caps too.
+  (def test-direct-paths () -> i64 (direct/test-direct-paths))
+
+  ;; The direct encoders run for the scans that they are made for, and report their caps instead of falling back.
+  (def test-direct-routes () -> i64 (direct/test-direct-routes))
+
+  ;; jpeg-encode-opts itself takes the direct encoders for those scans, for both table modes.
+  (def test-opts-routes () -> i64 (direct/test-opts-routes))
+
+  ;; A refused image or option takes no encoder: route 1 with the entry's error.
+  (def test-opts-refused-routes () -> i64 (direct/test-opts-refused-routes))
+
+  ;; Range errors, the token limit and their texts.
+  (def test-token-limits () -> i64 (lim/test-token-limits))
 
 )

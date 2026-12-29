@@ -1,0 +1,113 @@
+;;; Coefficient range and token limits of the JPEG encoder, with the error code or text of each.
+
+(module jpeg_enc.cases_highres_mods.limits
+  (export test-token-limits)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc :as je)
+  (import jpeg_enc_core :as jc)
+  (import jpeg_enc_r5 :as jr)
+  (import jpeg_enc.common :as h)
+
+  ;; Validated configuration of im.
+  (def- cfg-of ((im img/Image) (sb sym) (q i64) (dri i64) (cap i64)) -> jc/EncCfg
+    (match (jc/image-enccfg im sb q dri cap) ((res/Ok cfg) (jc/ensure-cat-lut cfg)) ((res/Err e) (error e))))
+
+  ;; Text of an error result.
+  (def- err-of ((r (res/Result str str))) -> str
+    (match r ((res/Err e) e) ((res/Ok _) (error "limits: expected an error"))))
+
+  ;; Magnitude category of v, by counting bits.
+  (def- cat-of ((v i64) (n i64)) -> i64 (if (fx= v 0) n (cat-of (fxshr v 1) (fx+ n 1))))
+
+  ;; Checks the tokens of a block with v as its only AC coefficient, for v up to 1100: DC, the coefficient and EOB, or the
+  ;; range error beyond 1023 on both sides.
+  (def- chk-ac ((v i64)) -> i64
+    (if (fx> v 1100)
+      0
+      (let* ((ft (jc/tok-coefs-ft (i64-vec-set (i64-vec-set (i64-vec-make 65 0) 0 1) 2 v))) (tag (cat "AC " (str v)))
+             (av (if (fx< v 0) (fx- 0 v) v)) (k (cat-of av 0)) (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 k) 1)) v)))
+        (cond
+          ((fx= v 0) 0)
+          ((fx> av 1023) (h/chk (fx= (i32-vec-ref ft 2) 2) (cat tag ": range error")))
+          (t
+           (h/chk (and (fx= (i32-vec-ref ft 2) 0) (fx= (i32-vec-ref ft 0) 19)) (cat tag ": three tokens"))
+           (h/chk (and (fx= (i32-vec-ref ft 16) 0) (fx= (i32-vec-ref ft 18) 33554432)) (cat tag ": DC and EOB"))
+           (h/chk (fx= (i32-vec-ref ft 17) (fx+ (fxshl (fx+ 512 k) 16) (fx+ (fxshl k 12) amp))) (cat tag ": token"))))
+        (chk-ac (fx+ v 1)))))
+
+  ;; State header whose DC predictors are pred for component comp and 0 for the others.
+  (def- pred-state ((comp i64) (pred i64)) -> !u8-vec
+    (let (((s0 !u8-vec) (jc/reset-dc! (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 4096 0) 0 64) 4 4096) 8 4096))))
+      (u8-vec-set-u32 s0 (fx+ 28 (fxshl comp 2)) (fx+ 2048 pred))))
+
+  ;; Checks the DC range with a mid-gray 24x8 picture, whose DC values are 0: a predictor of 2047 on either side fits, and
+  ;; one more is a range error, after which no token of that MCU or the next is made.
+  (def- chk-dc ((sb sym) (comp i64)) -> i64
+    (let* ((ch (if (eq sb 'gray) 1 3))
+           (im (match (img/image-make 24 8 ch 8 (u8-vec-make (fx* 192 ch) 128)) ((res/Ok im) im) ((res/Err e) (error e))))
+           (cfg (cfg-of im sb 75 0 65536)) ((strip !u8-vec) (jc/prep-cfg-strip! cfg 0 (jc/cfg-strip-buf cfg)))
+           (tag (cat "DC " (str sb) " " (str comp)))
+           (a (jc/tok-row-fallback-ft cfg strip 0 0 (pred-state comp 2047))) (b (jc/tok-row-fallback-ft cfg strip 0 0 (pred-state comp -2047)))
+           (c (jc/tok-row-fallback-ft cfg strip 0 1 (pred-state comp 2048))) (d (jc/tok-row-fallback-ft cfg strip 0 1 (pred-state comp -2048)))
+           (n (fx+ 16 (fx* 6 ch))) (stop (fx+ 16 (fx* 2 comp))))
+      (h/chk (and (fx= (i32-vec-ref a 2) 0) (fx= (i32-vec-ref a 0) n)) (cat tag ": -2047"))
+      (h/chk (and (fx= (i32-vec-ref b 2) 0) (fx= (i32-vec-ref b 0) n)) (cat tag ": 2047"))
+      (h/chk (and (fx= (i32-vec-ref c 2) 2) (fx= (i32-vec-ref c 0) stop)) (cat tag ": -2048 stops at once"))
+      (h/chk (and (fx= (i32-vec-ref d 2) 2) (fx= (i32-vec-ref d 0) stop)) (cat tag ": 2048 stops at once"))
+      (h/chk (and (fx= (i32-vec-ref c 13) 1) (fx= (i32-vec-ref d 13) 1)) (cat tag ": stops in MCU 1"))
+      (h/chk (equal (err-of (jc/finish-jpeg-out! (jc/encode-row-fallback! cfg strip 0 0 (i32-vec-make 1024 0) (u8-vec-make 4096 0)
+                                                                           (pred-state comp 2048))))
+                    "jpeg: internal coefficient range invariant violated")
+             (cat tag ": text"))))
+
+  ;; Fills the picture of the strongest AC coefficients: each 8x8 block has 255 where the sign pattern s of a cosine product
+  ;; is positive and 0 elsewhere. The blocks run through both signs of the patterns (0,4), (4,0) and (4,4).
+  (def- fill-peaks! ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 4096)
+      v
+      (let* ((x (fxand i 63)) (y (fxshr i 6)) (b (fx+ (fxshr x 3) (fxshr y 3))) (k (fxmod b 6))
+             (px (fxand (fxshr (fx+ (fxand x 7) 1) 1) 1)) (py (fxand (fxshr (fx+ (fxand y 7) 1) 1) 1))
+             (s (cond ((fx< k 2) px) ((fx< k 4) py) (t (fxxor px py)))))
+        (fill-peaks! (u8-vec-set v i (if (fx= (fxxor s (fxand k 1)) 0) 255 0)) (fx+ i 1)))))
+
+  ;; Pictures with AC values up to 1020 on both sides encode at quality 100, the same on every route.
+  (def- chk-peaks () -> i64
+    (match (img/image-make 64 64 1 8 (fill-peaks! (u8-vec-make 4096 0) 0))
+      ((res/Err e) (error e))
+      ((res/Ok im)
+       (match (je/jpeg-encode-portable im 100 65536)
+         ((res/Err e) (error (cat "AC peaks: " e)))
+         ((res/Ok s) (h/chk (equal (res/result-unwrap-or (je/jpeg-encode-opts im (je/jpeg-enc-opts 100 'gray t 0 65536)) "") s) "AC peaks"))))))
+
+  ;; Checks the limit of the portable token buffer at the smallest cap that keeps tokens, 65,536 bytes: 1024x576 pixels of
+  ;; noise have more than 8 tokens per byte, so growth has to fail with the cap error. A larger cap has room for them.
+  (def- chk-growth () -> i64
+    (let* ((im (h/make-rand-img 1024 576 1 77)) (small (cfg-of im 'gray 100 0 65536)) (big (cfg-of im 'gray 100 0 1048576))
+           (a (jc/bandres-toks (jc/encode-band-worker small 0 72 nil))) (b (jc/bandres-toks (jc/encode-band-worker big 0 72 nil))))
+      (h/chk (jc/bounded-cfg? small) "growth: keeps tokens")
+      (h/chk (and (fx= (i32-vec-ref a 2) 1) (fx<= (i32-vec-ref a 0) (i32-vec-len a)) (fx<= (i32-vec-len a) 524695)) "growth: cap error at the limit")
+      (h/chk (and (fx= (i32-vec-ref b 2) 0) (fx> (i32-vec-ref b 0) 524304)) "growth: room under a larger cap")
+      (h/chk-err (je/jpeg-encode-portable im 100 65536) "jpeg: encoded output exceeds max-output-bytes" "growth: portable text")
+      (h/chk-err (je/jpeg-encode-opts im (je/jpeg-enc-opts 100 'gray t 9 65536)) "jpeg: encoded output exceeds max-output-bytes"
+                 "growth: restart text")))
+
+  ;; Text of error code k of a token buffer.
+  (def- code-text ((k i64)) -> str
+    (err-of (jc/scan-err k)))
+
+  ;; Verifies the DC and AC ranges at their last value, the token limit, and that each error keeps its own text.
+  (def test-token-limits () -> i64
+    (chk-ac -1100)
+    (chk-dc 'gray 0) (chk-dc 'y444 0) (chk-dc 'y444 1) (chk-dc 'y444 2)
+    (chk-peaks)
+    (chk-growth)
+    (h/chk (equal (code-text 1) "jpeg: encoded output exceeds max-output-bytes") "code 1")
+    (h/chk (equal (code-text 2) "jpeg: internal coefficient range invariant violated") "code 2")
+    (h/chk (equal (code-text 3) "") "code 3")
+    ;; A table error in the direct encoder asks for the portable one, which reports it, and is no range error.
+    (h/chk (equal (err-of (jc/finish-jpeg-out! (jr/emit-opt-direct (cfg-of (h/make-rand-img 8 8 1 1) 'gray 75 0 65536)
+                                                                   (jc/je-err "table") (i64-vec-make 1024 0) (u8-vec-make 4160 0))))
+                  "")
+           "table error"))
+)
