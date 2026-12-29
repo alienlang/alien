@@ -1,4 +1,4 @@
-;;; Groups 1 to 4: round trips, version 1 segments, overlay merges and forged buffers.
+;;; Groups 1 to 4 and 33: round trips, version 1 segments, overlay merges, forged buffers and mutation gaps.
 
 (module query.row_seg_view_format
   (import result :as res)
@@ -10,7 +10,8 @@
   (import query.row_seg_view_checks :only (check-steps all-of ok= bad-record-p ok-str u32s patch))
   (import query.row_seg_view_fixtures :only (mk-tbl1 mk-tbl2 mk-row1 mk-row2 adsc-of v2-of rows-hdr rows-adms
       load-segment commit-ops))
-  (export g-v2-roundtrip-lookup g-v1-compat-and-engine g-overlay-range-merge g-hostile-forged)
+  (export g-v2-roundtrip-lookup g-v1-compat-and-engine g-overlay-range-merge g-hostile-forged
+    g-mutation-gaps)
 
   ;; Group 1: ADRS v2 multi-table round-trip, O(log N) lookup, range scan, and materialize.
   (def g-v2-roundtrip-lookup () -> bool
@@ -119,4 +120,22 @@
               (patch v2 off1 (bytes-u32 (fx+ dend 5))) (patch v2 off1 (bytes-u32 (fx- dstart 1)))
               ;; Unsorted keys, duplicate keys and a trailing byte.
               (patch v2 (fx+ pk-off 8) (u32s (list 30 0 20 0))) (patch v2 pk-off (u32s (list 5 0 5 0))) (cat v2 "X"))
-            (lambda (payload) (bad-record-p (rsv/row-seg-open-view payload)))))))))
+            (lambda (payload) (bad-record-p (rsv/row-seg-open-view payload))))))))
+
+  ;; Group 33: mutation gaps. Each check pairs a control with a damaged edge; exact code.
+  (def g-mutation-gaps () -> bool
+    (let* ((good (cat "ADRS" (u32s (list 2 0 0 0 0))))
+           (adsc (adsc-of (mk-tbl1)))
+           (r10 (mk-row1 10 1.0 t "a" nil))
+           (r20 (mk-row1 20 2.0 t "b" nil))
+           (sorted (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (list r10 r20)))))
+           (dup (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (list r10 r10)))))
+           (desc (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 (list r20 r10))))))
+      (and (rsv/adrs-v2-payload-p good)
+           (not (rsv/adrs-v2-payload-p (sub good 0 23)))
+           (not (rsv/adrs-v2-payload-p (cat "ADRS" (u32s (list 1 0 0 0 0)))))
+           (not (rsv/adrs-v2-payload-p (cat "ADRS" (u32s (list 3 0 0 0 0)))))
+           (not (rsv/adrs-v2-payload-p (cat "XXXX" (u32s (list 2 0 0 0 0)))))
+           (res/ok-p sorted)
+           (match dup ((res/Err e) (fx= (cd/codec-err-code e) 1)) ((res/Ok _) nil))
+           (match desc ((res/Err e) (fx= (cd/codec-err-code e) 1)) ((res/Ok _) nil))))))

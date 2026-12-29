@@ -1188,10 +1188,46 @@
        (err= (ad/admit-stage-txn (stage 0 100 1 100) 1) 5)
        (res/ok-p (ad/stage-published st0 0 0)) (err= (ad/stage-published st0 -1 0) 5)))
 
+;; Group 16: mutation gaps. Each check pairs a control with a damaged edge; exact code or state.
+(def- g-mutation-gaps () -> bool
+  (let ((bad-unw (ad/make-storageledger 0 0 0 0 nil 1 0 100000 36 1 1 0 nil 0 0))
+        (bad-partial (ad/make-storageledger 0 0 0 0 nil 0 1 100000 36 1 1 0 nil 0 0))
+        (valid-idle (idle 0 100000 36 1 0 nil 0))
+        (hl-eq (ad/make-heapledger 1000000 1000000 0 0 0 0 0 0))
+        (hl-lt (ad/make-heapledger 1000000 999999 0 0 0 0 0 0))
+        (hl-gt (ad/make-heapledger 1000000 1000001 0 0 0 0 0 0))
+        (ready (active 0 0 0 0 500000 4 2 0 0 0))
+        (obs-ledger (idle 0 100000 36 1 200000 nil 0)))
+    (and (fx= (ad/available-space valid-idle 200000) 200000)
+         (fx= (ad/available-space bad-unw 200000) -1)
+         (fx= (ad/available-space bad-partial 200000) -1)
+         (fx= (ad/storage-deficit bad-unw 200000) -1)
+         (fx= (ad/storage-reserve bad-unw 100000) -1)
+         (err= (frame bad-unw 200000) 5)
+         (fx= (ad/heap-used hl-eq) 0) (ok= (ad/heap-admit-delta hl-eq 0 0) 0)
+         (ok= (ad/heap-admit-delta hl-lt 0 0) 1)
+         (fx= (ad/heap-used hl-gt) -1)
+         (err= (ad/ledger-complete-ckpt ready 0 1 0 0 0) 5)
+         (err= (ad/ledger-complete-ckpt ready 1 0 0 0 0) 5)
+         (match (ad/ledger-complete-ckpt ready 1 1 0 0 0)
+           ((res/Ok x) (and (fx= (ad/storageledger-listed-logs x) 1)
+                            (fx= (ad/storageledger-known-obsolete-bytes x) 0)))
+           ((res/Err _) nil))
+         (match (ad/ledger-delete-obsolete obs-ledger 100000 nil)
+           ((res/Ok x) (fx= (ad/storageledger-known-obsolete-bytes x) 100000))
+           ((res/Err _) nil))
+         (match (ad/ledger-delete-obsolete obs-ledger 200000 nil)
+           ((res/Ok x) (fx= (ad/storageledger-known-obsolete-bytes x) 0))
+           ((res/Err _) nil))
+         (match (ad/ledger-delete-obsolete obs-ledger 300000 nil)
+           ((res/Ok x) (and (fx= (ad/storageledger-known-obsolete-bytes x) 0)
+                            (fx= (ad/available-space x 200000) 200000)))
+           ((res/Err _) nil)))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-normal-misc
                     g-frame-error-order g-stage-ledger-fields g-ledger-overflow
                     g-sync-heap-monotonic g-ledger-frame-limit g-search-add-limit
                     g-search-byte-overflow g-ledger-segment-min g-normal-tail-bytes
-                    g-exact-limits) 1))
+                    g-exact-limits g-mutation-gaps) 1))

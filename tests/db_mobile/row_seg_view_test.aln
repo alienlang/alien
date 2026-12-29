@@ -5,7 +5,7 @@
 ;;; The groups live in query/row_seg_view_*.aln.
 
 (import query.row_seg_view_format :only (g-v2-roundtrip-lookup g-v1-compat-and-engine g-overlay-range-merge
-    g-hostile-forged))
+    g-hostile-forged g-mutation-gaps))
 (import query.row_seg_view_budgets :only (g-hostile-schema-and-budgets g-exact-budgets))
 (import query.row_seg_view_encode :only (g-m5-fused-ckpt-and-wal-parity g-multi-chunk-ckpt-stack g-zero-table-adrs-v2
     g-v2-text-boundaries))
@@ -45,4 +45,6 @@
     (g-merge-across-blocks) (g-merge-corrupt-blocks) (g-sweep-order) (g-merge-forged-spans)
     (g-merge-forged-order) (g-merge-progress) (g-merge-span-limits)
     ;; 31 and 32: exact budgets, raw columns and the lazy empty-table endpoint.
-    (g-exact-budgets) (g-raw-columns-and-empty-lazy)))
+    (g-exact-budgets) (g-raw-columns-and-empty-lazy)
+    ;; 33: the payload sniff and the key order that the encoder requires.
+    (g-mutation-gaps)))
