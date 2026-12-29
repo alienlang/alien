@@ -390,7 +390,9 @@
       ;; 0xBFFFFC00 leaves out bit 30, the size (0=W, 1=X)
       (and (not (x18? rt rn)) (masked? u 3221224448 2296380416 2292186112 3099574272))))
 
-  ;; Check common GPR operand fields of C11 Clang AArch64 instructions for forbidden `x18`.
+  ;; True when a GPR operand of a C11 AArch64 instruction is the forbidden `x18`. A field counts only where it
+  ;; names a GPR: 18 in a vector register, immediate, or prefetch hint is fine. SVE/SME (`op0` in 0..3) are
+  ;; not decoded here: `a64-c11-word-forbidden-err` rejects those classes whole.
   (def- c11-uses-x18-p ((u i64)) -> bool
     (let ((op0 (field u 25 4))
           (rd (fxand u 31))
@@ -400,37 +402,61 @@
         ;; Data processing immediate (`op0` in 8..9): `adr`/`adrp` (bits[28:24] 10000), `add/sub imm`, `logical imm`, `mov wide`, `bitfield`, `extract`. Note `adr`/`adrp` & `mov wide` have no `rn`!
         ((in? op0 8 9)
          (let ((k (field u 23 3)))
-           (if (in? k 0 1 5) (x18? rd) (x18? rd rn))))
-        ;; Branches (`op0` in 10..11): `cbz/cbnz/tbz/tbnz` use `rt=rd`; `br/blr/ret` use `rn`.
+           (cond
+             ((in? k 0 1 5) (x18? rd))
+             ;; `extr rd, rn, rm` (0x7F800000 -> 0x13800000); the rest of `k == 7` has no GPR field
+             ((fx= k 7) (and (fx= (fxand u 2139095040) 327155712) (x18? rd rn rm)))
+             (t (x18? rd rn)))))
+        ;; Branches & system (`op0` in 10..11): `cbz/cbnz/tbz/tbnz` use `rt=rd`; `br/blr/ret` use `rn`.
         ((in? op0 10 11)
          (cond
            ((masked? u 2113929216 872415232 905969664) (x18? rd))
-           ((fx= (fxand u 4261412864) 3590324224) (fx= rn 18)) ;; unconditional branch reg
+           ;; `cb<cc>` (0x7E000000 -> 0x74000000): `rt`, and `rm` unless bit 24 selects the immediate form
+           ((fx= (fxand u 2113929216) 1946157056) (or (x18? rd) (and (fx= (field u 24 1) 0) (x18? rm))))
+           ;; `hinte` (0xFFD8F000 -> 0xD5002000): bits 11:0 are an immediate
+           ((fx= (fxand u 4292407296) 3573555200) nil)
+           ;; `tchangef`/`tchangeb` (0xFF900000 -> 0xD5800000): `rt` and `rn`; bit 20 makes `rn` an immediate
+           ((fx= (fxand u 4287627264) 3581935616) (x18? rd rn))
+           ;; System words left by the system-register check (`wfet`, `tstart`, `mrrs`): `rt`, 31 when unused
+           ((fx= (fxand u 4278190080) 3573547008) (x18? rd))
+           ;; Unconditional branch reg: `rd` holds the `braa`/`brab` modifier, and is 0 or 31 when unused
+           ((fx= (fxand u 4261412864) 3590324224) (x18? rd rn))
            (t nil)))
         ;; Loads & Stores (`op0` in {4, 6, 12, 14}): check base `rn`, transfer regs, AdvSIMD ld/st1..4, ldapur/stlur, acq/rel
         ((in? op0 4 6 12 14)
          (let ((vbit (field u 26 1)))
            (cond
-             ;; AdvSIMD structure load/store (`ld1..ld4` / `st1..st4`, `(u & 0xBF000000) == 0x0C000000`)
-             ((fx= (fxand u 3204448256) 201326592)
+             ;; AdvSIMD structure load/store (`ld1..ld4` / `st1..st4`, `(u & 0xBE000000) == 0x0C000000`):
+             ;; bit 24 selects the single-lane and `ld1r..ld4r` forms
+             ((fx= (fxand u 3187671040) 201326592)
               (or (x18? rn) (and (fx= (field u 23 1) 1) (x18? rm))))
-             ;; `ldapur`/`stlur` (`(u & 0x3F200C00) == 0x19000000`)
-             ((fx= (fxand u 1059064832) 419430400) (x18? rd rn))
+             ;; `(u & 0x2B000000) == 0x09000000`: only the forms with an imm9 or a vector `rt` spare a field
+             ((fx= (fxand u 721420288) 150994944)
+              (cond
+                ;; `ldapur`/`stlur` (0x3F200C00 -> 0x19000000), `stg`/`ldg` tags (0xFF200000 -> 0xD9200000)
+                ((or (fx= (fxand u 1059064832) 419430400) (fx= (fxand u 4280287232) 3642753024)) (x18? rd rn))
+                ;; SIMD `ldapur`/`stlur` (0x3F200C00 -> 0x1D000800)
+                ((fx= (fxand u 1059064832) 486541312) (x18? rn))
+                ;; `cpy*`/`set*`, `ldiapp`/`stilp`, 128-bit and unprivileged atomics
+                (t (x18? rd rn rm))))
              ;; `ldar`/`stlr`/`ldapr` (`(u & 0x3F000000) == 0x08000000` or `ldapr`)
              ((or (fx= (fxand u 1056964608) 134217728) (fx= (fxand u 3221224448) 3099574272))
               (x18? rd rn))
-             ;; Load literal (`0x18000000` / `0x58000000` / `0x98000000`, V=0): only `rt`
-             ((and (fx= vbit 0) (fx= (fxand u 989855744) 402653184)) (fx= rd 18))
+             ;; Load literal (0x18000000 / 0x58000000 / 0x98000000, V=0): only `rt` (a hint in `prfm`, 0xD8)
+             ((and (fx= vbit 0) (fx= (fxand u 989855744) 402653184)) (and (fx< u 3623878656) (fx= rd 18)))
              ;; Load/store pair (`(u & 0x3A000000) == 0x28000000`): base `rn`, and if V=0 also `rt1`/`rt2`
              ((fx= (fxand u 973078528) 671088640)
               (if (fx= vbit 1) (fx= rn 18) (x18? rd rn (field u 10 5))))
-             ;; Single load/store reg/imm (`(u & 0x3B000000) == 0x38000000` or `0x39000000`)
-             ((fx= (fxand u 989855744) 939524096)
-              (let ((is-reg (and (fx= (field u 24 1) 0) (fx= (field u 21 1) 1)
-                                 (fx= (field u 10 2) 2))))
+             ;; Single load/store reg/imm (0x3A000000 -> 0x38000000): bit 24 selects the unsigned offset form
+             ((fx= (fxand u 973078528) 939524096)
+              (let* ((uoff (fx= (field u 24 1) 1))
+                     (is-reg (and (not uoff) (fx= (field u 21 1) 1) (fx= (field u 10 2) 2)))
+                     ;; `prfm`/`prfum` (0xC4C00000 -> 0xC0800000) keep a hint in `rt`; bit 10 set is `ldrab`
+                     (prf (and (fx= (fxand u 3300917248) 3229614080) (or uoff (fx= (field u 10 1) 0))))
+                     (no-rt (or (fx= vbit 1) prf)))
                 (cond
-                  ((and (fx= vbit 1) is-reg) (x18? rn rm))
-                  ((fx= vbit 1) (fx= rn 18))
+                  ((and no-rt is-reg) (x18? rn rm))
+                  (no-rt (fx= rn 18))
                   (is-reg (x18? rd rn rm))
                   (t (x18? rd rn)))))
              (t nil))))
@@ -438,28 +464,33 @@
         ((in? op0 5 13)
          (cond
            ((fx= (fxand u 534775808) 440403968) (fx= rn 18)) ;; ccmp/ccmn imm (0x1FE00800 -> 0x1A400800)
+           ((fx= (fxand u 4292901904) 3120563200) (fx= rn 18)) ;; rmif imm6 (0xFFE07C10 -> 0xBA000400)
            ((fx= (fxand u 1608515584) 1522532352) (x18? rd rn)) ;; dp1 (0x5FE00000 -> 0x5AC00000)
            ((fx= (fxand u 520093696) 452984832) (x18? rd rn rm (field u 10 5))) ;; 3-src
            (t (x18? rd rn rm))))
         ;; FP/SIMD GPR transfers (`op0` in {7, 15}): full ARMv8 FP<->int conversions/fmov + AdvSIMD dup/ins/umov/smov
         ((in? op0 7 15)
          (cond
-           ;; Conversion between FP and integer (including `fcvtzs/u`, `fcvtas/u`, `fcvtns/u`, `scvtf`, `ucvtf`, `fmov` & `v.d[1]`): `(u & 0x5F20FC00) == 0x1E200000`
-           ((fx= (fxand u 1595997184) 505413632)
+           ;; FP <-> integer (0x5F20FC00 -> 0x1E200000: `fcvt*`, `scvtf`, `ucvtf`, `fmov`, `v.d[1]`) and
+           ;; FP <-> fixed-point (0x5F200000 -> 0x1E000000): `rn` is the GPR of `scvtf`/`ucvtf`/`fmov` to FP
+           ((or (fx= (fxand u 1595997184) 505413632) (fx= (fxand u 1595932672) 503316480))
             (let ((opc (field u 16 3))) (if (in? opc 2 3 7) (x18? rn) (x18? rd))))
-           ;; AdvSIMD `dup gpr` / `ins gpr` (`(u & 0xBF20EC00) == 0x0E000C00`)
-           ((fx= (fxand u 3206573056) 234884096) (fx= rn 18))
-           ;; AdvSIMD `umov` / `smov` (`(u & 0xBF20EC00) == 0x0E002C00`)
-           ((fx= (fxand u 3206573056) 234892288) (fx= rd 18))
+           ;; AdvSIMD `dup gpr` / `ins gpr` (0xBFE0EC00 -> 0x0E000C00): bits 23:22 are 0, unlike FP16 `fmla`
+           ((fx= (fxand u 3219188736) 234884096) (fx= rn 18))
+           ;; AdvSIMD `umov` / `smov` (0xBFE0EC00 -> 0x0E002C00)
+           ((fx= (fxand u 3219188736) 234892288) (fx= rd 18))
            (t nil)))
         (t nil))))
 
   ;; Check one 32-bit word of a Clang-compiled C11 AArch64 release object against section 6.5 forbidden classes.
+  ;; SVE, SME, and the unallocated top-level classes are rejected whole, with or without `x18`.
   (def a64-c11-word-forbidden-err ((w i64)) -> (? str)
     (let* ((u (fxand w 4294967295))
            (fe (enc/a64-insn-forbidden-err u)))
       (cond
         ((not (null fe)) fe)
+        ;; Fail closed on `op0` in 0..3 (bits 28:27 clear), not decoded for `x18`: SVE, SME, and unallocated
+        ((fx= (fxand u 402653184) 0) "forbidden SVE/SME or unallocated instruction class")
         ;; System-register `mrs`/`msr` (reg/imm) and `SYS`/`SYSL` (`dc`/`ic`/`at`/`tlbi`, 0xD5080000..0xD50FFFFF)
         ((and (or (fx= (fxand u 4291821568) 3574595584) ;; msr/mrs reg: 0xD5100000 / 0xD5300000
                   (fx= (fxand u 4294504479) 3573563423) ;; msr pstate imm: 0xFFF8F01F -> 0xD500401F

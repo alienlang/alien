@@ -1,6 +1,6 @@
 ;;; tests/audio_rt/compiler/a64_c11_audit_test.aln -- live Clang 5-triple section 6.5 audit for freestanding C11 AArch64
 ;;; objects (aarch64-linux-gnu, aarch64-linux-android29, arm64-apple-macos14.0, arm64-apple-ios17.0,
-;;; arm64-apple-ios17.0-simulator), 15 live Clang negative controls, and end-to-end `emit_kernel.aln ... a64`
+;;; arm64-apple-ios17.0-simulator), 19 live Clang negative controls, and end-to-end `emit_kernel.aln ... a64`
 ;;; CLI bundle verification (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 6.5, 7.2, and 7.4).
 ;;; Prints `[SKIP]` if `clang` is unavailable; returns 0 on pass.
 ;;; Implementation lives by topic under tests/audio_rt/a64_c11_audit_test_mods/; this file keeps the original entry point.
@@ -12,6 +12,7 @@
 (import audio_rt_host_helpers :only (find-root-at find-tool))
 (import a64_c11_audit_test_mods.a64_c11_audits :only (check-kernel-5-triples run-c11-negatives))
 (import a64_c11_audit_test_mods.a64_c11_bundle :only (test-cli-a64-bundle test-c11-pins))
+(import a64_c11_audit_test_mods.a64_c11_x18 :only (test-x18-table))
 
 ;; Sum exit codes that were already produced, so every check in a list still runs.
 (def- sum-ints ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (sum-ints (cdr xs)))))
@@ -22,7 +23,7 @@
          (inc-dir (sh/path-join root "ext/audio_rt")))
     (sh/with-temp-dir "adsp-c11-a64-audit"
       (lambda ((tmp str)) -> i64
-        (let ((rc-cli (test-cli-a64-bundle root tmp)))
+        (let ((rc-cli (fx+ (test-x18-table) (test-cli-a64-bundle root tmp))))
           (if (not (fx= rc-cli 0))
             rc-cli
             (if-some (clang (find-tool "clang"))
