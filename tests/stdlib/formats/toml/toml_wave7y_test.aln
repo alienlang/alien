@@ -1135,7 +1135,7 @@
           (equal (toml/toml-format (toml/toml-table (cons (cons "s" none) (append (shape-kvs "k" 26 nil) (list (cons "a b" one))))))
                  (res/Ok (cat (kv-lines 0 26 "") "\"a b\" = 1\n\n[s]\n"))))
       (ck "every key of 16 repeated" (every-dup? 0 16)) (ck "every key of 17 repeated" (every-dup? 0 17)) (ck "every key of 24 repeated" (every-dup? 0 24))
-      (ck "every key of 26 repeated" (every-dup? 0 26))
+      (ck "every key of 25 repeated" (every-dup? 0 25)) (ck "every key of 26 repeated" (every-dup? 0 26)) (ck "every key of 40 repeated" (every-dup? 0 40))
       (ck-err-w "parse 26th inline key duplicate" "duplicate key" (toml/toml-parse (cat "a = { " (num-lines "k" " = 1, " 0 25 "") "k24 = 2, z = 1 }\n")))
       (ck-err-w "parse last inline key duplicate" "duplicate key" (toml/toml-parse (cat "a = { " (num-lines "k" " = 1, " 0 25 "") "k3 = 2 }\n")))
       (ck-err-w "parse 24th inline key duplicate" "duplicate key" (toml/toml-parse (cat "a = { " (num-lines "k" " = 1, " 0 23 "") "k22 = 2 }\n")))
@@ -1328,6 +1328,156 @@
       (ck-err-w "CR inside a comment after CRLF lines" "bare carriage return" (toml/toml-parse "a = 1\r\n# x\ry\r\nb = 2\r\n"))
       (ck-both-err (reopen-rows))
       (ck-both-err (bad-value-rows)))))
+;; Appends rows i..n-1 of an array of tables to acc. Each row counts as 13 keys and has containers down to depth 5;
+;; the row at index odd also gets the line extra.
+(def- rec-rows ((i i64) (n i64) (odd i64) (extra str) (acc str)) -> str
+  (if (fx>= i n) acc
+    (rec-rows (fx+ i 1) n odd extra
+              (cat acc "[[rec]]\nid = " (str i) "\ntags = [\"edge\", \"t" (str (fxmod i 3)) "\"]\non = " (if (fx= (fxmod i 5) 3) "false" "true") "\nown = { a = [1, [" (str i) "], {}], b = \"x\" }\n" (if (fx= i odd) extra "")))))
+
+;; Builds the values of rows i..n-1 in the same order.
+(def- rec-vals ((i i64) (n i64) (odd i64) (extra (list (pair str toml/TomlVal))) (acc (list toml/TomlVal))) -> (list toml/TomlVal)
+  (if (fx< n (fx+ i 1)) acc
+    (let* ((j (fx- n 1)) (num (toml/toml-int j)))
+      (rec-vals i j odd extra
+        (cons (toml/toml-table
+                (append (list (cons "id" num) (cons "tags" (toml/toml-array (list (toml/toml-str "edge") (toml/toml-str (cat "t" (str (fxmod j 3))))))) (cons "on" (toml/toml-bool (not (fx= (fxmod j 5) 3))))
+                              (cons "own" (toml/toml-table (list (cons "a" (toml/toml-array (list (toml/toml-int 1) (toml/toml-array (list num)) (toml/toml-table nil)))) (cons "b" (toml/toml-str "x"))))))
+                        (if (fx= j odd) extra nil)))
+              acc)))))
+
+;; Returns t when documents of n down to 1 rows, with extra in the last row or the row before it, parse to exactly the expected value.
+(def- rec-docs-ok? ((n i64) (head str) (head-kvs (list (pair str toml/TomlVal))) (extra str) (extra-kvs (list (pair str toml/TomlVal)))) -> bool
+  (or (fx<= n 0)
+      (and (equal (toml/toml-parse (rec-rows 0 n (fx- n 1) extra head)) (res/Ok (toml/toml-table (append head-kvs (list (cons "rec" (toml/toml-array (rec-vals 0 n (fx- n 1) extra-kvs nil))))))))
+           (equal (toml/toml-parse (rec-rows 0 n (fx- n 2) extra head)) (res/Ok (toml/toml-table (append head-kvs (list (cons "rec" (toml/toml-array (rec-vals 0 n (fx- n 2) extra-kvs nil))))))))
+           (rec-docs-ok? (fx- n 1) head head-kvs extra extra-kvs))))
+
+;; Tests arrays of tables of every size around the choice between the two document parsers, with rows, heads and tails that
+;; only one of them accepts, and the depth and key limits inside the containers of such rows.
+(def- test-aot-parser-choice ((fails (list str))) -> (list str)
+  (let* ((one (toml/toml-int 1)) (ab (toml/toml-array (list (toml/toml-str "a") (toml/toml-str "b")))) (doc (rec-rows 0 40 -1 "" "")) (vals (rec-vals 0 40 -1 nil nil))
+         (lim (lambda ((s str) (d i64) (k i64)) (toml/toml-parse-opts s (toml/make-tomlopts d k 100000)))) (depth-err (res/Err "toml: nesting exceeds max-depth limit")))
+    (->> fails
+      (ck "aot rows alone" (rec-docs-ok? 40 "" nil "" nil))
+      (ck "aot rows with a multi-line array" (rec-docs-ok? 40 "" nil "m = [\n  \"a\",\n  \"b\",\n]\n" (list (cons "m" ab))))
+      (ck "aot rows with a late line break in an array" (rec-docs-ok? 24 "" nil "m = [\"a\",\n  \"b\"] # c\n" (list (cons "m" ab))))
+      (ck "aot rows with a sub-table" (rec-docs-ok? 40 "" nil "[rec.sub]\nz = 1\n" (list (cons "sub" (toml/toml-table (list (cons "z" one)))))))
+      (ck "aot rows after brackets in a string" (rec-docs-ok? 24 "s = \"\"\"\n[\n[a b]\n[c.d]\n\"\"\"\n" (list (cons "s" (toml/toml-str "[\n[a b]\n[c.d]\n"))) "" nil))
+      (ck "aot rows after a dotted header" (rec-docs-ok? 24 "[w.x]\ny = [1]\n" (list (cons "w" (toml/toml-table (list (cons "x" (toml/toml-table (list (cons "y" (toml/toml-array (list one)))))))))) "" nil))
+      (ck "aot rows after eight plain headers"
+          (rec-docs-ok? 24 "[h1]\n[h2]\n[h3]\n[h4]\n[h5]\n[h6]\n[h7]\n[h8]\n"
+            (list (cons "h1" (toml/toml-table nil)) (cons "h2" (toml/toml-table nil)) (cons "h3" (toml/toml-table nil)) (cons "h4" (toml/toml-table nil))
+                  (cons "h5" (toml/toml-table nil)) (cons "h6" (toml/toml-table nil)) (cons "h7" (toml/toml-table nil)) (cons "h8" (toml/toml-table nil))) "" nil))
+      (ck "aot rows then a repeated table name" (equal (toml/toml-parse (cat doc "[rec]\n")) (res/Err "toml: cannot redefine existing value as table")))
+      (ck "aot rows then a repeated key in an inline table" (dup-doc? (cat doc "own2 = { a = 1, a = 2 }\n")))
+      (ck "aot rows with text after a container"
+          (let ((rows (num-lines "[[e]]\nx = [" "]\ny = {}\n" 0 60 "")))
+            (and (equal (toml/toml-parse (cat rows "[[e]]\nx = [2] z = 3\ny = {}\n")) (res/Err "toml: expected newline or comment after statement"))
+                 (equal (toml/toml-parse (cat rows "[[e]]\nx = [2]\ny = {} z = 3\n")) (res/Err "toml: expected newline or comment after statement"))
+                 (equal (toml/toml-parse (cat rows "[[e]]\nx = [2] # 3\ny = {}# 4\n")) (toml/toml-parse (cat rows "[[e]]\nx = [2]\ny = {}\n"))))))
+      (ck "aot rows then an open array" (equal (toml/toml-parse (cat doc "z = [1,")) (res/Err "toml: unterminated array")))
+      (ck "aot containers at the depth limit" (equal (lim doc 5 1000) (res/Ok (toml/toml-table (list (cons "rec" (toml/toml-array vals)))))))
+      (ck "aot containers past the depth limit" (and (equal (lim doc 4 1000) depth-err) (equal (lim doc 3 1000) depth-err) (equal (lim doc 2 1000) depth-err)))
+      (ck "aot container past the depth limit in a late row"
+          (let ((rows (num-lines "[[e]]\nx = [" "]\ny = 1\n" 0 60 "")))
+            (and (res/ok-p (lim (cat rows "[[e]]\nx = [[2]]\ny = 1\n") 4 1000)) (equal (lim (cat rows "[[e]]\nx = [[2]]\ny = 1\n") 3 1000) depth-err)
+                 (equal (lim (cat rows "[[e]]\nx = [{ a = [2] }]\ny = 1\n") 4 1000) depth-err))))
+      (ck "root and section containers at and past the depth limit"
+          (let ((d2 (cat "r = [[1]]\n" (rep "[[e]]\n" 200))) (d3 (cat "[w]\nr = [{ a = 1 }]\n" (rep "[[e]]\n" 200))))
+            (and (res/ok-p (lim d2 2 1000)) (equal (lim d2 1 1000) depth-err) (res/ok-p (lim d3 3 1000)) (equal (lim d3 2 1000) depth-err))))
+      (ck "aot rows at the key limit" (res/ok-p (lim doc 64 520)))
+      (ck-err-w "aot rows past the key limit" "max-keys" (lim doc 64 519))
+      (ck "aot caps outside their hard limits"
+          (and (equal (toml/toml-parse-opts "a = 1\n" (toml/make-tomlopts 64 10 -1)) (res/Err "toml: input exceeds max-bytes limit"))
+               (res/ok-p (toml/toml-parse-opts "" (toml/make-tomlopts -5 -5 -5)))
+               (equal (toml/toml-parse-opts "a = 1\n" (toml/make-tomlopts 64 -1 99)) (res/Err "toml: key count exceeds max-keys limit"))
+               (equal (toml/toml-parse-opts "a = []\n" (toml/make-tomlopts -1 9 99999999999)) depth-err)
+               (res/ok-p (toml/toml-parse-opts (cat "a = " (rep "[" 1024) (rep "]" 1024) "\n") (toml/make-tomlopts 5000 9000 9000)))
+               (res/ok-p (toml/toml-parse (cat "a = " (rep "[" 64) (rep "]" 64) "\n"))) (equal (toml/toml-parse (cat "a = " (rep "[" 65) (rep "]" 65) "\n")) depth-err)
+               (equal (toml/toml-parse-opts (cat "a = " (rep "[" 1025) (rep "]" 1025) "\n") (toml/make-tomlopts 5000 9000 9000)) depth-err))))))
+
+;; Reuses the same literal at root and in a deeper table, with LF and CRLF and enough rows to enable the caches.
+(def- cache-depth-ok? ((lit str) (hdr str) (d i64)) -> bool
+  (let* ((src (cat "a = " lit "\n" hdr "x = " lit "\n" (rep "[[e]]\nv = 1\n" 90)))
+         (crlf (to-crlf src 0 (strbuf-new 2048)))
+         (parse (lambda ((s str) (md i64)) (toml/toml-parse-opts s (toml/make-tomlopts md 1000 100000)))))
+    (and (equal (parse src d) (res/Err "toml: nesting exceeds max-depth limit"))
+         (res/ok-p (parse src (fx+ d 1)))
+         (equal (parse crlf d) (res/Err "toml: nesting exceeds max-depth limit"))
+         (res/ok-p (parse crlf (fx+ d 1))))))
+
+;; A cacheable literal with 16 used keys must not wrap its packed count to zero, at root or on repeated rows.
+(def- cache-sixteen-ok? ((src str) (k i64)) -> bool
+  (let ((crlf (to-crlf src 0 (strbuf-new 4096)))
+        (parse (lambda ((s str) (mk i64)) (toml/toml-parse-opts s (toml/make-tomlopts 6 mk 100000)))))
+    (and (res/ok-p (parse src k)) (res/ok-p (parse crlf k))
+         (equal (parse src (fx- k 1)) (res/Err "toml: key count exceeds max-keys limit"))
+         (equal (parse crlf (fx- k 1)) (res/Err "toml: key count exceeds max-keys limit")))))
+
+;; Kills missing cached depth/key checks and a wrong container depth in the repeated-row path.
+(def- test-container-cache-limits ((fails (list str))) -> (list str)
+  (let* ((parse (lambda ((s str) (d i64) (k i64)) (toml/toml-parse-opts s (toml/make-tomlopts d k 100000))))
+         (keys-doc (rep "[[e]]\nx = [1, 2, 3, 4, 5, 6]\n" 60))
+         (sixteen "[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]")
+         (rows-doc (cat "[[e]]\nx = [1]\n[[e]]\nx = [[[1]]]\n" (rep "[[e]]\nx = [1]\n" 90)))
+         (tail (cat "\n[[e]]\nv = 1\n# " (rep "p" 1024) "\n")))
+    (->> fails
+      (ck "cache empty array in row max-depth=2" (cache-depth-ok? "[]" "[[s]]\n" 2))
+      (ck "cache empty inline table in row max-depth=2" (cache-depth-ok? "{}" "[[s]]\n" 2))
+      (ck "cache deeper neighbouring arrays in section max-depth=3" (cache-depth-ok? "[[[1]], [1]]" "[s]\n" 3))
+      (ck "cache nested then scalar array sibling max-depth=2" (cache-depth-ok? "[[1], 1]" "[s]\n" 2))
+      (ck "cache nested then scalar table sibling max-depth=2" (cache-depth-ok? "{p = {q = 1}, r = 1}" "[s]\n" 2))
+      (ck "cache sixteen used keys at root max-keys=214"
+          (cache-sixteen-ok? (cat "a = " sixteen "\nx = " sixteen "\n" (rep "[[e]]\nv = 1\n" 90)) 214))
+      (ck "cache sixteen used keys in rows max-keys=1080" (cache-sixteen-ok? (rep (cat "[[e]]\nx = " sixteen "\n") 60) 1080))
+      (ck "cache nested array in section max-depth=2" (cache-depth-ok? "[[1]]" "[s]\n" 2))
+      (ck "cache nested array in row max-depth=3" (cache-depth-ok? "[[1]]" "[[s]]\n" 3))
+      (ck "cache nested inline table in section max-depth=2" (cache-depth-ok? "{a = {b = 1}}" "[s]\n" 2))
+      (ck "cache nested inline table in row max-depth=3" (cache-depth-ok? "{a = {b = 1}}" "[[s]]\n" 3))
+      (ck "cache 60 rows at 480 keys" (res/ok-p (parse keys-doc 6 480)))
+      (ck "cache 60 rows reject max-keys=479"
+          (equal (parse keys-doc 6 479) (res/Err "toml: key count exceeds max-keys limit")))
+      (ck "repeated row counts container depth=2"
+          (and (equal (parse rows-doc 4 1000) (res/Err "toml: nesting exceeds max-depth limit"))
+               (res/ok-p (parse rows-doc 5 1000))))
+      (ck "aot header at EOF" (res/ok-p (toml/toml-parse (cat tail "[[z]]"))))
+      (ck "aot header with final LF" (res/ok-p (toml/toml-parse (cat tail "[[z]]\n"))))
+      (ck "section header at EOF" (res/ok-p (toml/toml-parse (cat tail "[z]"))))
+      (ck "section header with final LF" (res/ok-p (toml/toml-parse (cat tail "[z]\n")))))))
+
+;; Returns t when `v = <text>` alone, before a comment and inside an array and an inline table gives v, and when no
+;; shorter or longer spelling of text does.
+(def- literal-ok? ((text str) (v toml/TomlVal)) -> bool
+  (let ((n (len text)) (one (lambda ((x toml/TomlVal)) (res/Ok (toml/toml-table (list (cons "v" x)))))))
+    (and (equal (toml/toml-parse (cat "v = " text)) (one v)) (equal (toml/toml-parse (cat "v = " text "# c\n")) (one v))
+         (equal (toml/toml-parse (cat "v = [" text "," text "]")) (one (toml/toml-array (list v v))))
+         (equal (toml/toml-parse (cat "v = {k = " text "}")) (one (toml/toml-table (list (cons "k" v)))))
+         (not (res/ok-p (toml/toml-parse (cat "v = " (sub text 0 (fx- n 1)))))) (not (res/ok-p (toml/toml-parse (cat "v = " text "x\n"))))
+         (not (res/ok-p (toml/toml-parse (cat "v = " (sub text 0 (fx- n 1)) "?\n")))))))
+
+;; Tests the spelling of literal values, number prefixes, separators and empty strings, with their exact errors.
+(def- test-literals ((fails (list str))) -> (list str)
+  (let* ((err (lambda ((text str)) (match (toml/toml-parse (cat "v = " text)) ((res/Err e) e) (_ "parsed")))) (inf (f64 "inf")))
+    (->> fails
+      (ck "true and false" (and (literal-ok? "true" (toml/toml-bool t)) (literal-ok? "false" (toml/toml-bool nil))))
+      (ck "infinities" (and (literal-ok? "inf" (toml/toml-float inf)) (literal-ok? "+inf" (toml/toml-float inf)) (literal-ok? "-inf" (toml/toml-float (f64 "-inf")))))
+      (ck "nan" (toml/toml-equal? (toml/toml-table (list (cons "v" (toml/toml-array (list (toml/toml-float (f64 "nan")) (toml/toml-float (f64 "nan")))))))
+                                  (match (toml/toml-parse "v = [nan, -nan]") ((res/Ok v) v) (_ (toml/toml-empty-table)))))
+      (ck "misspelled literals" (and (equal (err "tru") "toml: invalid value") (equal (err "trux") "toml: invalid value") (equal (err "fals") "toml: invalid value") (equal (err "falsx") "toml: invalid value")
+                                     (equal (err "falsee") "toml: invalid value") (equal (err "inx") "toml: invalid number literal") (equal (err "nab") "toml: invalid number literal")
+                                     (equal (err "in") "toml: invalid number literal") (equal (err "infx") "toml: invalid number literal") (equal (err "-nan_") "toml: invalid number literal") (equal (err "-") "toml: unexpected end of number")))
+      (ck "number prefixes" (and (equal (toml/toml-parse "v = [0x1f, 0o17, 0b101, 0, -0]") (res/Ok (toml/toml-table (list (cons "v" (toml/toml-array (list (toml/toml-int 31) (toml/toml-int 15) (toml/toml-int 5) (toml/toml-int 0) (toml/toml-int 0))))))))
+                                 (equal (err "00") "toml: leading zero in number") (equal (err "0_1") "toml: leading zero in number") (equal (err "-01") "toml: leading zero in number")
+                                 (equal (err "+0x1") "toml: trailing characters after number") (equal (err "0X1") "toml: trailing characters after number") (equal (err "0a") "toml: trailing characters after number")))
+      (ck "separators after a nested value" (and (equal (err "[[[[[1] 2]]]]") "toml: expected ',' or ']' in array") (equal (err "[[[[[1] # c\n") "toml: unterminated array") (equal (err "[[[[[1]\r]]]]") "toml: bare carriage return is not allowed")
+                                                 (equal (toml/toml-parse "v = [[[[[1] , ] # c\n,],],]\n") (toml/toml-parse "v = [[[[[1]]]]]"))))
+      (ck "deep siblings at the depth limit"
+          (let ((s (cat "v = [[[[[[1], [2]], [[3], [4]]], [[[5]]]]]]\n" "w = [[[[[{ a = [1] }, { a = [2] }]]]]]\nx = { a = [[[[[[1]]]]]], b = [[[[[[2]]]]]] }\n")))
+            (and (res/ok-p (toml/toml-parse-opts s (toml/make-tomlopts 7 100 1000))) (equal (toml/toml-parse-opts s (toml/make-tomlopts 6 100 1000)) (res/Err "toml: nesting exceeds max-depth limit")))))
+      (ck "equal compares string bytes" (and (toml/toml-equal? (toml/toml-str "abc") (toml/toml-str (cat "ab" "c"))) (not (toml/toml-equal? (toml/toml-str "abc") (toml/toml-str "abd")))))
+      (ck "strings that start like multi-line ones" (equal (toml/toml-parse (cat "v = [\"\", '', \"\\\"\", " (rep "\"" 6) ", " (rep "'" 6) ", \"a\", 'a']"))
+            (res/Ok (toml/toml-table (list (cons "v" (toml/toml-array (list (toml/toml-str "") (toml/toml-str "") (toml/toml-str "\"") (toml/toml-str "") (toml/toml-str "") (toml/toml-str "a") (toml/toml-str "a"))))))))))))
 
 ;; Runs all Wave-7Y TOML tests.
 (def main () -> str
@@ -1349,7 +1499,10 @@
                  (test-open-table-reuse)
                  (test-format-shapes)
                  (test-depth-and-duplicate-boundaries)
-                 (test-crlf-documents))))
+                 (test-crlf-documents)
+                 (test-aot-parser-choice)
+                 (test-container-cache-limits)
+                 (test-literals))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "toml_wave7y_test failed: " (car fails))))))
