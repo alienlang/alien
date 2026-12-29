@@ -39,34 +39,12 @@ const rawAddonPath = process.env.AM_NAPI_ADDON || path.join(__dirname, '..', '..
 const addonPath = path.resolve(process.cwd(), rawAddonPath);
 const addon = require(addonPath);
 
-/* ------------------------------------------------------------------------- */
-/* Protocol constants (must match ext/touch/core/am_protocol.h).            */
-/* ------------------------------------------------------------------------- */
-
-const AM_AMEV_HDR_SIZE = 20;
-const AM_AMEV_REC_HDR_SIZE = 44;
-const AM_AMBP_HDR_SIZE = 20;
-const AM_AMMQ_HDR_SIZE = 24;
-const AM_AMMR_HDR_SIZE = 24;
-
-const AM_EV_VIEWPORT = 1;
-const AM_EV_TAP = 2;
-const AM_EV_SCROLL = 6;
-
-const AM_BP_BIND_EVENT = 0x0B;
-const AM_BP_LIST_WINDOW = 0x0D;
-const AM_STATUS_MEASURE_PENDING = 1;
-const AM_STATUS_PATCH_PENDING = 2;
-
-const AM_VIEW_VSTACK = 1;
-const AM_VIEW_HSTACK = 2;
-const AM_VIEW_TEXT = 4;
-const AM_VIEW_BUTTON = 5;
-const AM_VIEW_SCROLL_VIEW = 8;
-const AM_VIEW_LAZY_LIST = 9;
-
-const AM_PROP_TEXT = 100;
-const AM_Q4_MAX = 536870911;
+/* Bound once from the generated touch.proto_ids mirror before measured runs. */
+let AM_AMEV_HDR_SIZE, AM_AMEV_REC_HDR_SIZE, AM_AMBP_HDR_SIZE, AM_AMMQ_HDR_SIZE, AM_AMMR_HDR_SIZE;
+let AM_EV_VIEWPORT, AM_EV_TAP, AM_EV_SCROLL, AM_BP_BIND_EVENT, AM_BP_LIST_WINDOW;
+let AM_STATUS_MEASURE_PENDING, AM_STATUS_PATCH_PENDING;
+let AM_VIEW_VSTACK, AM_VIEW_HSTACK, AM_VIEW_TEXT, AM_VIEW_BUTTON, AM_VIEW_SCROLL_VIEW, AM_VIEW_LAZY_LIST;
+let AM_PROP_TEXT, AM_Q4_MAX;
 
 function writeU16LE(buf, off, v) { buf[off] = v & 0xff; buf[off + 1] = (v >>> 8) & 0xff; }
 function writeU32LE(buf, off, v) {
@@ -296,22 +274,11 @@ function vLazyList(key, style, listId, total, itemH, baseOv, maxOv, scrollToY, s
     };
 }
 
-/* Styles matching workloads/w1..w5.aln exactly */
-const W1_HSTACK_STYLE = mkStyle(-1, 240, 0, 0, 0, 0, 8, 1, 0, -1, 3, 0, 255);
-const W1_ROOT_STYLE = mkStyle(-1, -1, 0, 0, 0, 0, 8, 1, 0, -1, 3, 0, 255);
-const W1_BTN_STYLE = mkStyle(1600, 240, 0, 0, 0, 0, 0, 0, 0, -1, 3, 0, 255);
-
-const W2_ROW_STYLE = mkStyle(-1, 48, 0, 0, 0, 0, 0, 0, 0, -1, 3, 0, 255);
-const W2_STACK_STYLE = mkStyle(-1, -1, 0, 0, 0, 0, 0, 1, 0, -1, 3, 0, 255);
-const W2_BTN_STYLE = mkStyle(-1, 48, 0, 0, 0, 0, 0, 0, 0, -1, 3, 0, 255);
-
-const W4_BTN_STYLE = mkStyle(-1, 48, 0, 0, 0, 0, 0, 0, 0, -1, 3, 0, 255);
-const W4_LIST_STYLE = mkStyle(-1, -1, 0, 0, 0, 0, 0, 1, 1, -1, 3, 0, 255);
-
-const W5_MSG_STYLE = mkStyle(-1, 48, 8, 8, 8, 8, 0, 0, 0, -1, 3, 0, 255);
-const W5_VSTACK_STYLE = mkStyle(-1, -1, 8, 8, 8, 8, 4, 1, 0, -1, 3, 0, 255);
-const W5_SCROLL_STYLE = mkStyle(-1, -1, 0, 0, 0, 0, 0, 1, 0, -1, 3, 0, 255);
-const W5_BTN_STYLE = mkStyle(-1, 48, 8, 8, 8, 8, 0, 0, 0, -1, 3, 0, 255);
+/* Styles matching workloads/w1..w5.aln, initialized after the protocol loads. */
+let W1_HSTACK_STYLE, W1_ROOT_STYLE, W1_BTN_STYLE;
+let W2_ROW_STYLE, W2_STACK_STYLE, W2_BTN_STYLE;
+let W4_BTN_STYLE, W4_LIST_STYLE;
+let W5_MSG_STYLE, W5_VSTACK_STYLE, W5_SCROLL_STYLE, W5_BTN_STYLE;
 
 function viewW1(state) {
     const tick = state.tick;
@@ -533,7 +500,30 @@ function runOnce(spec, warm, samples, endToEnd) {
     return { trace, frameNs, stats };
 }
 
-function main() {
+function initializeProtocol(proto) {
+    ({
+        AM_AMEV_HDR_SIZE, AM_AMEV_REC_HDR_SIZE, AM_AMBP_HDR_SIZE, AM_AMMQ_HDR_SIZE, AM_AMMR_HDR_SIZE,
+        AM_EV_VIEWPORT, AM_EV_TAP, AM_EV_SCROLL, AM_BP_BIND_EVENT, AM_BP_LIST_WINDOW,
+        AM_STATUS_MEASURE_PENDING, AM_STATUS_PATCH_PENDING,
+        AM_VIEW_VSTACK, AM_VIEW_HSTACK, AM_VIEW_TEXT, AM_VIEW_BUTTON, AM_VIEW_SCROLL_VIEW, AM_VIEW_LAZY_LIST,
+        AM_PROP_TEXT, AM_Q4_COORD_MAX: AM_Q4_MAX,
+    } = proto);
+    W1_HSTACK_STYLE = mkStyle(-1, 240, 0, 0, 0, 0, 8, 1, 0, -1, 3, 0, 255);
+    W1_ROOT_STYLE = mkStyle(-1, -1, 0, 0, 0, 0, 8, 1, 0, -1, 3, 0, 255);
+    W1_BTN_STYLE = mkStyle(1600, 240, 0, 0, 0, 0, 0, 0, 0, -1, 3, 0, 255);
+    W2_ROW_STYLE = mkStyle(-1, 48, 0, 0, 0, 0, 0, 0, 0, -1, 3, 0, 255);
+    W2_STACK_STYLE = mkStyle(-1, -1, 0, 0, 0, 0, 0, 1, 0, -1, 3, 0, 255);
+    W2_BTN_STYLE = mkStyle(-1, 48, 0, 0, 0, 0, 0, 0, 0, -1, 3, 0, 255);
+    W4_BTN_STYLE = mkStyle(-1, 48, 0, 0, 0, 0, 0, 0, 0, -1, 3, 0, 255);
+    W4_LIST_STYLE = mkStyle(-1, -1, 0, 0, 0, 0, 0, 1, 1, -1, 3, 0, 255);
+    W5_MSG_STYLE = mkStyle(-1, 48, 8, 8, 8, 8, 0, 0, 0, -1, 3, 0, 255);
+    W5_VSTACK_STYLE = mkStyle(-1, -1, 8, 8, 8, 8, 4, 1, 0, -1, 3, 0, 255);
+    W5_SCROLL_STYLE = mkStyle(-1, -1, 0, 0, 0, 0, 0, 1, 0, -1, 3, 0, 255);
+    W5_BTN_STYLE = mkStyle(-1, 48, 8, 8, 8, 8, 0, 0, 0, -1, 3, 0, 255);
+}
+
+async function main() {
+    initializeProtocol(await import('../../ext/touch/web/am_web_protocol.mjs'));
     const args = process.argv.slice(2);
     if (args.length < 9) {
         console.error('usage: node [--jitless] js_boundary_bench.js <id> <name> <drive> <lazy> <vp-w> <vp-h> <warm> <frames> <runs> [--end-to-end]');
@@ -559,4 +549,7 @@ function main() {
     console.log(lines.join('\n'));
 }
 
-main();
+main().catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+});

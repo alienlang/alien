@@ -1,11 +1,11 @@
 ;;; Results that arrive in the middle of a turn, or that the app can't take, on the live reconciler. Runs with and without sanitizers.
 (module ios_receipt_cases
   (import touch_ffi_core :as fc)
+  (import touch.proto_ids :as p)
   (import ios_reentry :as reentry)
   (export run)
 
   (extern-c c-exit "exit" ((code i32)) -> void)
-  (extern-c prop-default "am_prop_i32_default" ((prop u32)) -> i32)
   (extern-c mock-open "am_ios_mock_open" () -> c-ptr)
   (extern-c mock-close "am_ios_mock_close" ((m c-ptr)) -> void)
 
@@ -15,6 +15,6 @@
 
   ;; The allocation wrappers of ios_oom use the first 32 bytes of the state; ios_reentry has the rest.
   (def run () -> i64 (!io !ffi)
-    (ck 193 (= (prop-default 17) 0))
+    (ck 193 (= (p/am-prop-i32-default (p/AM-PROP-SCROLL-CONTENT-H)) 0))
     (let ((s (fc/xalloc 440)) (m (mock-open)))
       (ffi-write-i64 s 0 -1) (ffi-state-set s) (reentry/run m) (ffi-state-set 0) (mock-close m) (fc/xfree s) 0)))

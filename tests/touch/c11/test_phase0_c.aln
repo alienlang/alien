@@ -2,6 +2,7 @@
 ;;; and golden vectors, calling the shipped Typed Alien-S leaves through native ABI adapters.
 
 (import touch_abi :only (abi-const call-built built-fn))
+(import touch.proto_ids :as p)
 
 ;; Libc and the Typed Alien-S test adapters, with no am_*.c dependency.
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
@@ -482,6 +483,13 @@
              (cat "prop range " (str id)))
       (check-prop-ranges (cdr rs)))))
 
+;; The C helper and the Alien source of truth agree for the entire uint16_t domain, including unset IDs.
+(def- check-prop-defaults ((id i64)) -> i64 (!io !ffi)
+  (if (= id 65536) 0
+    (progn
+      (need! (= (p0 "am_prop_i32_default" id) (p/am-prop-i32-default id)) (cat "property default " (str id)))
+      (check-prop-defaults (+ id 1)))))
+
 ;; Verify protocol profile admission matrices and UI_V1 constants.
 (def- test-profiles-and-ui-v1 () -> i64 (!io !ffi)
   (progn
@@ -585,6 +593,7 @@
         (test-crypto-boundaries)
         (test-crypto-lengths)
         (check-traps (refused-calls))
+        (check-prop-defaults 0)
         (test-profiles-and-ui-v1)
         (print "[PASS] Phase 0 C11 contracts, I_MOB math, AmVal, UTF-8, SHA-256/HMAC, UI_V1 profiles")
         0))))
