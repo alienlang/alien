@@ -922,6 +922,19 @@
 ;; except on a single core. sh/run-parallel clamps each pool to 1..16.
 (def- cross-width ((cores i64)) -> i64 (cond ((fx< cores 4) 1) ((fx< cores 16) (/ cores 2)) (t 8)))
 
+;; Compare the size of one fault list of jni_mutants.aln with its pin.
+(def- check-case-count ((name str) (got i64) (want i64)) -> i64 !io
+  (if (fx= got want)
+    0
+    (progn (print-err (cat "[FAIL] packaged_consumer_smoke " name ": " (str got) " cases, pinned at " (str want))) 1)))
+
+;; The checks above walk these lists, so a deleted case would only make them do less. Pin each size, also on hosts that
+;; skip the bridge. Adding or removing a case must change its pin. Returns the number of lists with another size.
+(def- check-case-counts () -> i64 !io
+  (fx+ (check-case-count "host-cases" (len (mutants/host-cases)) 165)
+       (fx+ (check-case-count "trap-cases" (len (mutants/trap-cases)) 19)
+            (check-case-count "decl-cases" (len (mutants/decl-cases)) 52))))
+
 ;; Run every job, then every check in report order. Returns the number of failures.
 (def- run-checks ((root0 str) (wd str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((cores (sh/nproc)) (cw (cross-width cores)) (w (fx- cores cw))
@@ -947,8 +960,9 @@
          (f4 (check-cross-targets wd cross))
          (f5 (check-optional-host-tools root0 tools runs2))
          (f6 (check-open-defs-golden node runs2))
-         (f7 (check-swift-wire runs2)))
-    (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 (fx+ f6 f7)))))
+         (f7 (check-swift-wire runs2))
+         (f8 (check-case-counts)))
+    (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
 
 ;; CLI entrypoint: run all packaged consumer smoke checks and print 0 on pass.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
