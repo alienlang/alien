@@ -244,7 +244,7 @@
 
 ;; Plan S9 destroy over AdmEdClass[0..ed_cnt): writes out_mc[i*2..+1]={mode,cls}; adp_cls<0 returns 1 iff class probe needed.
 (def adm_s_destroy_plan_editions ((classes (slice u8)) (ed_cnt i64) (adp_cls i64) (strong_cls i64) (out_mc (ptr u8 mut))) -> i64
-  (if (or (ptr-null? out_mc) (< ed_cnt 0) (> ed_cnt 64) (> adp_cls 255) (< (len classes) (* ed_cnt 944))) (return -1))
+  (if (or (ptr-null? out_mc) (u> ed_cnt 64) (> adp_cls 255) (< (len classes) (* ed_cnt 944))) (return -1))
   (let ((i i64 0) (base i64 0) (any_needs i64 0) (any_unr i64 0))
     (while (< i ed_cnt)
       (let ((st i64 (load-u32 classes base)) (oi i64 (shl i 1)))
@@ -561,17 +561,16 @@
 ;; Parse canonical positive u60 log sequence from "log-<u60>..." prefix; returns seq > 0 or 0 on mismatch.
 (def adm_s_parse_log_prefix ((buf (slice u8))) -> i64
   (let ((n i64 (len buf)))
-    (if (or (< n 5) (> n 64) (!= (load-u32 buf 0) 761753452)) (return 0))
+    (if (or (u> (- n 5) 59) (!= (load-u32 buf 0) 761753452)) (return 0))
     (let ((i i64 4) (acc i64 0))
       (while (< i n)
-        (let ((c i64 (at buf i)))
-          (if (or (< c 48) (> c 57)) (break))
-          (let ((d i64 (- c 48)))
-            (if (> acc 115292150460684697) (return 0))
-            (if (and (= acc 115292150460684697) (> d 5)) (return 0))
-            (set! acc (+ (* acc 10) d))))
+        (let ((d i64 (- (at buf i) 48)))
+          (if (u> d 9) (break))
+          ;; One more digit of a valid u60 still fits in u64.
+          (set! acc (+ (* acc 10) d))
+          (if (u> acc 1152921504606846975) (return 0)))
         (set! i (+ i 1)))
-      (return (if (> acc 0) acc 0)))))
+      (return acc))))
 
 ;; OPEN_SELECT returns 0/1 for one slot, 2 for both. Cache lengths use -1 for missing, not a short read.
 ;; Hints: key present, cached pick, single-send status. Verified ranks: -17 sealed, 0 invalid, else generation.
@@ -701,7 +700,7 @@
       (if (= sub 2)
         (let ((dm i64 (ptr-load-i64 vals 1)) (rl i64 (ptr-load-i64 vals 2))
               (hb i64 (ptr-load-i64 vals 3)) (oc i64 (ptr-load-i64 vals 4)))
-          (if (or (< dm 0) (> dm 2) (u< rl 21) (u> rl 16777216) (and (= hb 0) (!= oc 0))) (return -1))
+          (if (or (u> dm 2) (u< rl 21) (u> rl 16777216) (and (= hb 0) (!= oc 0))) (return -1))
           (return 0)))))
   (return -1))
 
@@ -763,7 +762,7 @@
           (return 1)))))
   (if (= mode 2)
     (let ((pv i64 (ptr-load-i64 io 0)) (cnt i64 (ptr-load-i64 io 1)) (hp i64 (ptr-load-i64 io 2)))
-      (if (or (< cnt 0) (> cnt 1000000) (> (shl cnt 3) n0)
+      (if (or (u> cnt 1000000) (> (shl cnt 3) n0)
               (and (!= hp 0) (or (< pv -1152921504606846976) (> pv 1152921504606846975)))) (return 0))
       (let-mv ((ks (ptr i64)) (i i64)) (call-leaf adm_s_word_span (ptr-addr p0))
         (while (< i cnt)
@@ -777,7 +776,7 @@
   (if (= mode 3)
     (let ((pv i64 (ptr-load-i64 io 0)) (ds i64 (ptr-load-i64 io 1)) (cnt i64 (ptr-load-i64 io 2))
           (eo i64 (ptr-load-i64 io 3)) (f0 i64 (ptr-load-i64 io 4)))
-      (if (or (< cnt 0) (> cnt 1000001) (> (shl cnt 2) n0) (< ds 0) (< eo 0) (> ds eo)
+      (if (or (u> cnt 1000001) (> (shl cnt 2) n0) (< ds 0) (< eo 0) (> ds eo)
               (and (!= f0 0) (= cnt 0)) (and (= f0 0) (or (< pv ds) (> pv eo)))) (return 0))
       (let-mv ((os (ptr u32)) (i i64)) (call-leaf adm_s_off_span (ptr-addr p0))
         (while (< i cnt)
@@ -989,7 +988,7 @@
 
 ;; Check classified AdmEdClass[0..ed_cnt) array (944B stride) for S4 create conflicts; returns 0=OK, -7=UNREADABLE, -4=EXISTS.
 (def adm_s_create_check_editions ((classes (ptr u8)) (clen i64) (ed_cnt i64)) -> i64
-  (if (or (< ed_cnt 0) (> ed_cnt 64) (and (> ed_cnt 0) (or (ptr-null? classes) (< clen (* ed_cnt 944))))) (return -1))
+  (if (or (u> ed_cnt 64) (and (> ed_cnt 0) (or (ptr-null? classes) (< clen (* ed_cnt 944))))) (return -1))
   (let ((i i64 0))
     (while (< i ed_cnt)
       (let ((st i64 (call-leaf adm_s_pu32 classes (* i 944))))
@@ -1042,17 +1041,17 @@
   (let ((a i64 (ptr-load-i64 vals 0)) (b i64 (ptr-load-i64 vals 1)) (c i64 (ptr-load-i64 vals 2)))
     (if (= mode 0)
       (progn
-        (if (or (< a 0) (> a 16)) (return -1))
+        (if (u> a 16) (return -1))
         (ptr-put-i64! out 0 (+ (+ 28 (* a 32)) 65536)) (ptr-put-i64! out 1 65536) (ptr-put-i64! out 2 (* a 32))
         (return 0)))
     (if (= mode 1)
       (progn
-        (if (or (< a 1) (> a 6) (< b 0) (> b 67371192) (< c 1) (> c 255)) (return -1))
+        (if (or (< a 1) (> a 6) (u> b 67371192) (< c 1) (> c 255)) (return -1))
         (ptr-put-i64! out 0 (+ (+ 32 c) b)) (ptr-put-i64! out 1 (+ (+ b 262244) 1024)) (ptr-put-i64! out 2 (+ 32 c))
         (return 0)))
     (if (= mode 2)
       (progn
-        (if (or (< a 24) (< b 0) (> b 16777216) (!= (+ b 24) a)) (return -2))
+        (if (or (< a 24) (u> b 16777216) (!= (+ b 24) a)) (return -2))
         (ptr-put-i64! out 0 (+ 52 b)) (ptr-put-i64! out 1 (+ 64 b)) (ptr-put-i64! out 2 b)
         (return 0))))
   (return -1))
