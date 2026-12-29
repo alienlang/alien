@@ -1,0 +1,149 @@
+(module native.duplex_shim_aaudio_guards
+  (export test-aaudio-hardening test-duplex-guard-pins test-h3-m2-m5)
+  (import native.duplex_shim_ffi)
+  (import native.duplex_shim_memory :only (b-new chk suite-status))
+  (import native.duplex_shim_callbacks :only (b-aa-acct b-aa-cb-rt b-aa-init b-aa-mock-get b-aa-mock-new b-aa-mock-set b-aa-stop-pair b-ca-init b-ca-render-rt b-make-bad-fifo clean-stop-p shim-frames-p stop-u))
+
+  ;; Loop n callbacks on AAudio duplex context.
+  (def- aa-cb-loop ((ctx int) (spk int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx= (b-aa-cb-rt ctx spk 128) 0) (aa-cb-loop ctx spk (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when 128-frame AAudio init rejects this rate, watermark pair and FIFO triple.
+  (def- aa-init-rejects ((ctx int) (slab int) (mi int) (sr i64) (lo i64) (hi i64) (cf int) (ff int) (sf int)) -> bool !ffi
+    (rejected? (b-aa-init ctx slab sr 128 1 1 mi lo hi cf ff sf 0 0 0)))
+
+  ;; Test 4: AAudio duplex hardening (overread clamp, drain bound, account reads during callbacks, init guards).
+  (def test-aaudio-hardening () -> i64 (!io !ffi)
+    (with-duplex slab cf ff sf ready
+      (with-mem ((uf (b-new 0)) (mi (b-aa-mock-new 1)) ((bad ctx) (b-new 5)) (acct (b-new 4)) (a13 13 8) (spk 128 4))
+        (suite-status
+          (if (not (and ready (live? mi uf bad ctx acct a13)))
+            (chk nil "aa hardening setup")
+            (let* ((_ (b-make-bad-fifo uf 0 a13))
+                   (_ (b-aa-mock-set mi 7 512))
+                   (e0 (chk (and (aa-init-rejects bad slab mi 0 0 0 cf ff sf) (aa-init-rejects bad slab mi 16000 0 0 cf cf sf)
+                                 (aa-init-rejects bad slab mi 16000 0 0 uf ff sf) (aa-init-rejects bad slab mi 16000 200 100 cf ff sf)
+                                 (aa-init-rejects bad slab mi 16000 0 2048 cf ff sf)) "aa hardening bad inits")))
+              (if (not (zeros? (b-aa-init ctx slab 16000 128 1 1 mi 0 0 cf ff sf 0 acct 1)))
+                (fx+ e0 (chk nil "aa hardening init"))
+                (let* ((rth (b-acct-start acct 4))
+                       (_ (b-aa-mock-set mi 3 1))
+                       (e2 (chk (and (live? rth) (fx= (b-aa-cb-rt ctx spk 128) 0)) "aa hardening xrun cb"))
+                       (_ (b-aa-acct acct a13))
+                       (e3 (chk (and (fx= (b-aa-mock-get mi 1) 3) (= (ffi-read-u64 a13 56) 384)) "aa overread clamp 3 calls / 384 disc"))
+                       (e4 (chk (aa-cb-loop ctx spk 0 64) "aa 64 callbacks"))
+                       ;; An input that gives one frame per call and never runs dry: the drain stops after 16 reads, plus one read for the block
+                       (_ (b-aa-mock-set mi 7 1)) (c0 (b-aa-mock-get mi 1)) (_ (b-aa-mock-set mi 4 1))
+                       (e5 (chk (and (fx= (b-aa-cb-rt ctx spk 128) 0) (fx= (fx- (b-aa-mock-get mi 1) c0) 17)) "aa drain stops after 16 reads")))
+                  (if (live? rth) (b-acct-stop rth) nil)
+                  (c-aa-destroy ctx)
+                  (total e0 e2 e3 e4 e5)))))
+          "test_aaudio_duplex_hardening (overread clamp, drain bound, account reads during callbacks, init guards)"))))
+
+  ;; Helper checking all 5 malformed FIFOs rejected in all AA/CA slots.
+  (def- check-malformed-fifos ((i i64) (slab int) (mi int) (cap int) (bad-ctx int) (bad-ca int)
+                                (cf int) (ff int) (sf int) (bf int) (bk int)) -> bool !ffi
+    (or (fx> i 5)
+        (progn
+          (b-make-bad-fifo bf i bk)
+          (and (aa-init-rejects bad-ctx slab mi 16000 0 0 bf ff sf) (aa-init-rejects bad-ctx slab mi 16000 0 0 cf bf sf)
+               (aa-init-rejects bad-ctx slab mi 16000 0 0 cf ff bf)
+               (rejected? (b-ca-init bad-ca 0 slab 16000 1 1 cap ff bf 0 0) (b-ca-init bad-ca 0 slab 16000 1 1 cap bf sf 0 0))
+               (check-malformed-fifos (fx+ i 1) slab mi cap bad-ctx bad-ca cf ff sf bf bk)))))
+
+  ;; 40-iteration alternating loop exercising all 12 AAudio accounting counters under concurrent reader.
+  (def- pin-40-loop ((ctx int) (mi int) (cf int) (prime int) (spk int) (it i64)) -> bool !ffi
+    (if (fx>= it 40)
+      t
+      (let* ((m (fxand it 3))
+             (push-ok
+               (cond
+                 ((fx= m 0) (progn (b-aa-mock-set mi 7 -1) t))
+                 ((fx= m 1) (progn (b-aa-mock-set mi 7 50) t))
+                 ((fx= m 2) (let ((p (c-fifo-push cf prime 400))) (b-aa-mock-set mi 7 -1) (fx= p 400)))
+                 (t (progn (b-aa-mock-set mi 4 1) (b-aa-mock-set mi 7 -1) t)))))
+        (if (and push-ok (fx= (b-aa-cb-rt ctx spk 128) 0))
+          (pin-40-loop ctx mi cf prime spk (fx+ it 1))
+          nil))))
+
+  (def- check-12-nonzero ((a13 int) (i i64)) -> bool !ffi
+    (cond
+      ((fx>= i 12) t)
+      ((> (ffi-read-u64 a13 (fx* i 8)) 0) (check-12-nonzero a13 (fx+ i 1)))
+      (t nil)))
+
+  ;; Test 5: Duplex guard pins (aliasing, malformed FIFOs, watermark bounds, all 12 counters move under a concurrent
+  ;; reader). In the TSan build, TSan sees the C shims and the reader's atomic loads. It does not see the counter adds
+  ;; in the Alien-S leaves, which carry no TSan hooks. The two-thread race in aaudio_duplex_leaf_s_test.aln checks
+  ;; that the duplex leaf's adds are atomic.
+  (def test-duplex-guard-pins () -> i64 (!io !ffi)
+    (with-duplex slab cf ff sf ready
+      (with-mem ((sb2 256 4) (bk 1024 4) (t4 4 4) ((sf2 cf2 bf) (b-new 0)) (mi (b-aa-mock-new 2)) (cap 2 4)
+                 ((bad-ctx ctx) (b-new 5)) (bad-ca (b-new 3)) (acct (b-new 4)) (a13 13 8) (spk 128 4) (prime 400 4))
+        (suite-status
+          (if (not (and ready (live? mi bf bad-ctx bad-ca ctx cap t4 bk acct a13)
+                        (zeros? (c-fifo-init sf2 sb2 256 1) (c-fifo-init cf2 bk 512 2))))
+            (chk nil "pin setup")
+            (let* ((_ (b-make-bad-fifo bf 1 bk))
+                   (e0 (chk (and (zeros? (c-fifo-push bf t4 4) (c-fifo-pop bf t4 4))
+                                 (rejected? (c-fifo-init 0 bk 512 1) (c-fifo-init bf 0 512 1) (c-fifo-init bf bk 1 1)
+                                            (c-fifo-init bf bk 1000 1) (c-fifo-init bf bk 512 0) (c-fifo-init bf bk 512 33)))
+                            "pin fifo init/null-buf"))
+                   (_ (b-aa-mock-set mi 7 -1))
+                   (e1 (chk (and (aa-init-rejects bad-ctx slab mi 16000 0 0 cf ff cf) (aa-init-rejects bad-ctx slab mi 16000 0 0 cf ff ff)
+                                 (aa-init-rejects bad-ctx slab mi 16000 0 0 cf2 ff sf) (aa-init-rejects bad-ctx slab mi 16000 2048 0 cf ff sf)
+                                 (zeros? (b-aa-init bad-ctx slab 16000 128 1 1 mi 100 300 cf ff sf 0 0 0))) "pin aliasing + wm"))
+                   (_ (c-aa-destroy bad-ctx))
+                   (e2 (chk (check-malformed-fifos 1 slab mi cap bad-ctx bad-ca cf ff sf bf bk) "pin 5 malformed FIFOs")))
+              (if (not (zeros? (b-aa-init ctx slab 16000 128 1 1 mi 100 300 cf ff sf2 0 acct 1)))
+                (total e0 e1 e2 (chk nil "pin 12-counter init"))
+                (let* ((rth (b-acct-start acct 12))
+                       (e4 (chk (and (live? rth) (pin-40-loop ctx mi cf prime spk 0)) "pin 40-iter loop"))
+                       (_ (if (live? rth) (b-acct-stop rth) nil))
+                       (_ (b-aa-acct acct a13))
+                       (e5 (chk (check-12-nonzero a13 0) "pin all 12 counters > 0")))
+                  (c-aa-destroy ctx)
+                  (total e0 e1 e2 e4 e5)))))
+          "test_duplex_guard_pins (aliasing, malformed FIFOs, watermark bounds, 12 counters move under a concurrent reader)"))))
+
+  ;; H3 drift loop: 10 callbacks, feeding +160 frames each (first cb=64, rest=128).
+  (def- h3-drift-loop ((ctx int) (mi int) (spk int) (k i64)) -> bool !ffi
+    (if (fx>= k 10)
+      t
+      (progn
+        (b-aa-mock-set mi 2 160)
+        (if (fx= (b-aa-cb-rt ctx spk (if (fx= k 0) 64 128)) 0)
+          (h3-drift-loop ctx mi spk (fx+ k 1))
+          nil))))
+
+  ;; Test 6: H3 drift drop, M2 non-disconnect fault, M5 stats + non-owned ctx + paused prod_gate.
+  (def test-h3-m2-m5 () -> i64 (!io !ffi)
+    (with-duplex slab cf ff sf ready
+      (with-mem ((mi (b-aa-mock-new 0)) (stats (b-new 1)) (dstats (b-new 2)) (acct (b-new 4)) (ctx (b-new 5)) (ca-ctx (b-new 3))
+                 (cap 2 4) (spk 256 4) (a13 13 8) (obs 1 72))
+        (c-shim-stats-init stats)
+        (let* ((e0 (chk (and ready (zeros? (b-aa-init ctx slab 16000 512 1 1 mi 32 180 cf ff sf stats acct 1))) "h3m2m5 init"))
+               (e1 (chk (h3-drift-loop ctx mi spk 0) "h3 10 drift cbs"))
+               (_ (b-aa-acct acct a13))
+               (e2 (chk (and (> (ffi-read-u64 a13 48) 0) (shim-frames-p stats (fx+ 64 (fx* 9 128)) 64 128)) "h3 drop + m5 aa stats"))
+               ;; M2: non-disconnect ADSP_AA_ERR_INVALID_STATE (-895)
+               (_ (b-aa-mock-set mi 0 1)) (_ (b-aa-mock-set mi 7 -895))
+               (c-err (b-aa-cb-rt ctx spk 128))
+               (_ (b-aa-acct acct a13))
+               (e3 (chk (and (fx= c-err 1) (fx= (b-aa-td-req ctx) 1) (= (ffi-read-u64 a13 96) 1)) "m2 non-disconn fault"))
+               ;; M5: non-owned ctx (owned=0) must NOT be freed by stop_pair; prod_gate must be paused (0).
+               (e4 (chk (clean-stop-p (b-aa-stop-pair ctx 0 1 0 obs) obs) "m5 non-owned stop_pair + prod_gate"))
+               (_ (if (= (stop-u obs 3) ctx) (c-aa-destroy ctx) nil))
+               ;; M5: CoreAudio duplex updates frames_rendered=256, min=64, max=192.
+               (_ (c-shim-stats-init stats))
+               (_ (c-fifo-reset ff)) (_ (c-fifo-reset sf))
+               (e5 (chk (zeros? (b-ca-init ca-ctx 0 slab 16000 1 1 cap ff sf stats dstats)
+                                (b-ca-render-rt ca-ctx 0.0 1 64 spk 1024) (b-ca-render-rt ca-ctx 64.0 1 192 spk 1024)) "m5 ca render 64+192"))
+               (e6 (chk (shim-frames-p stats 256 64 192) "m5 ca stats")))
+          (c-ca-destroy ca-ctx)
+          (suite-status (total e0 e1 e2 e3 e4 e5 e6)
+            "test_duplex_h3_m2_m5_regressions (H3 drift drop, M2 non-disconn fault, M5 stats+ownership+gate)")))))
+)

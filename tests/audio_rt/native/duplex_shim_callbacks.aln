@@ -1,0 +1,168 @@
+(module native.duplex_shim_callbacks
+  (export b-aa-acct b-aa-cb-rt b-aa-init b-aa-mock-get b-aa-mock-new b-aa-mock-set b-aa-stop-pair b-ca-init b-ca-render-rt b-make-bad-fifo b-spy-val-check b-spy-val-len ca-block clean-stop-p close-order-p shim-frames-p stop-i stop-u)
+  (import native.duplex_shim_ffi)
+
+  ;; Direct `adsp_ca_duplex_ctx_init` over the spy (`is-w9` 0) or W9 vtable with the mock sine capture pull and 512-frame
+  ;; blocks, opening the gate on success.
+  (def b-ca-init ((ctx int) (is-w9 i64) (slab int) (sr i64) (cc i64) (fc i64)
+                   (cap int) (ff int) (sf int) (st int) (dst int)) -> i64 !ffi
+    (let ((rc (c-ca-dup-init ctx (b-get-vt is-w9) slab sr 512 cc fc 1 1 (b-fn 0) cap ff sf st dst)))
+      (if (fx= rc 0) (b-gate-open ctx) 0)
+      rc))
+
+  ;; Direct 19-arg `adsp_aa_duplex_ctx_init` over the spy vtable with mock input ops `{mi, read, xrun, frames_read
+  ;; (mode 0 only)}` (copied by init), stream 0x1111, a 256-frame input, and `sc` and `nc` for the send and speaker widths,
+  ;; opening the gate on success when `open-g` != 0.
+  (def b-aa-init ((ctx int) (slab int) (sr i64) (hmax i64) (sc i64) (nc i64) (mi int) (lo i64) (hi i64)
+                   (cf int) (ff int) (sf int) (st int) (acct int) (open-g i64)) -> i64 !ffi
+    (let ((ops (if (or (= ctx 0) (= slab 0) (= mi 0)) 0 (c-calloc 1 32))))
+      (if (= ops 0)
+        -1
+        (progn
+          (ffi-write-ptr ops 0 mi) (ffi-write-ptr ops 8 (b-fn 1)) (ffi-write-ptr ops 16 (b-fn 2))
+          (ffi-write-ptr ops 24 (if (fx= (ffi-read-i32 mi 0) 0) (b-fn 3) (ffi-null-ptr)))
+          (let ((rc (c-aa-dup-init ctx (b-get-vt 0) slab sr hmax 1 1 sc nc 4369 ops 256 lo hi cf ff sf st acct)))
+            (c-free ops)
+            (if (and (fx= rc 0) (not (fx= open-g 0))) (b-gate-open ctx) 0)
+            rc)))))
+
+  ;; Paired teardown over streams in=4369 and out=8738, failing `fail` when nonzero, then retrying once.
+  ;; `obs` gets u64 closes, streams in call order, active ctx/in/out and closes after the retry at 0..48.
+  (def b-aa-stop-pair ((ctx int) (owned i64) (has-cl i64) (fail int) (obs int)) -> i64 !ffi
+    (let ((mgr (c-calloc 1 336))
+          (log (c-calloc 1 48)))
+      (if (or (= mgr 0) (= log 0) (= obs 0))
+        (progn (c-free mgr) (c-free log) -1)
+        (progn
+          (ffi-memset obs 0 72)
+          (if (not (fx= has-cl 0))
+            (progn (ffi-write-ptr mgr 0 log) (ffi-write-ptr mgr 24 (b-fn 4)) (ffi-write-ptr log 8 fail))
+            nil)
+          (ffi-write-ptr mgr 280 ctx)
+          (ffi-write-i32 mgr 288 owned)
+          (ffi-write-ptr mgr 296 (if (not (fx= has-cl 0)) 4369 (ffi-null-ptr)))
+          (ffi-write-ptr mgr 304 8738)
+          (let* ((rc1 (c-aa-stop-pair mgr 100000000))
+                 ;; Snapshot the manager before the retry, which must not close or clear anything else.
+                 (_ (progn
+                      (ffi-write-u64 obs 0 (ffi-read-i32 log 0))
+                      (ffi-write-ptr obs 8 (ffi-read-ptr log 16))
+                      (ffi-write-ptr obs 16 (ffi-read-ptr log 24))
+                      (ffi-write-ptr obs 24 (ffi-read-ptr mgr 280))
+                      (ffi-write-ptr obs 32 (ffi-read-ptr mgr 296))
+                      (ffi-write-ptr obs 40 (ffi-read-ptr mgr 304))
+                      (ffi-write-i32 obs 60 (ffi-read-i32 mgr 328))
+                      (ffi-write-i32 obs 68 (ffi-read-i32 mgr 288))
+                      0))
+                 (rc2 (c-aa-stop-pair mgr 100000000)))
+            (ffi-write-u64 obs 48 (ffi-read-i32 log 0))
+            (ffi-write-i32 obs 56 rc2)
+            (ffi-write-i32 obs 64 (b-prod-try (+ mgr 64)))
+            (c-free log)
+            (c-free mgr)
+            rc1)))))
+
+  ;; Read teardown observation u64 `i`: closes, close order, active ctx/in/out, closes after retry.
+  (def stop-u ((o int) (i i64)) -> int !ffi
+    (ffi-read-u64 o (fx* i 8)))
+
+  ;; Read teardown observation i32 `i` at 56..68: retry result, fatal flag, producer try, ownership.
+  (def stop-i ((o int) (i i64)) -> i64 !ffi
+    (ffi-read-i32 o (fx+ 56 (fx* i 4))))
+
+  ;; Both streams closed exactly once, output first, and the retry closed nothing more.
+  (def close-order-p ((o int)) -> bool !ffi
+    (and (= (stop-u o 0) 2) (= (stop-u o 1) 8738) (= (stop-u o 2) 4369) (= (stop-u o 6) 2)))
+
+  ;; A teardown that returned `rc` 0 closed both streams in order, cleared the manager's context and streams, and left
+  ;; its retry result, fatal flag, producer gate and ownership at 0.
+  (def clean-stop-p ((rc i64) (o int)) -> bool !ffi
+    (and (fx= rc 0) (close-order-p o) (= (stop-u o 3) 0) (= (stop-u o 4) 0) (= (stop-u o 5) 0)
+         (zeros? (stop-i o 0) (stop-i o 1) (stop-i o 2) (stop-i o 3))))
+
+  ;; Read `spy_slab.val_len` at offset 16384.
+  (def b-spy-val-len ((s int)) -> i64 !ffi
+    (if (= s 0) 0 (ffi-read-u32 s 16384)))
+
+  ;; Check `spy_slab.last_val[lo..hi)` bit-exactly equals `expect` u32 bits.
+  (def b-spy-val-check ((s int) (lo i64) (hi i64) (expect i64)) -> i64 !ffi
+    (cond
+      ((or (= s 0) (fx> lo hi) (fx> hi 2048)) 0)
+      ((fx= lo hi) 1)
+      ((fx= (ffi-read-u32 s (fx* lo 4)) expect) (b-spy-val-check s (fx+ lo 1) hi expect))
+      (t 0)))
+
+  ;; Construct malformed SPSC FIFO variant `kind` directly in Pure Alien.
+  (def b-make-bad-fifo ((f int) (kind i64) (bk int)) -> i64 !ffi
+    (if (= f 0) 0
+      (let* ((row (case kind   ; capacity, channels, mask
+                    (0 (vec 0 1 0)) (1 (vec 1024 1 1023)) (2 (vec 1 1 0)) (3 (vec 1000 1 999)) (4 (vec 512 1 1023))
+                    (else (vec 512 0 511)))))
+        (ffi-memset f 0 384)
+        (if (fx< kind 2) nil (ffi-write-ptr f 0 bk))
+        (ffi-write-i32 f 8 (at row 0)) (ffi-write-i32 f 12 (at row 1)) (ffi-write-i32 f 16 (at row 2))
+        (if (fx= kind 1) (progn (ffi-write-i32 f 128 600) (ffi-write-i32 f 256 596)) nil)
+        0)))
+
+  ;; Invoke CoreAudio duplex render callback inside RT-interposer scope directly from Pure Alien.
+  (def b-ca-render-rt ((ctx int) (ts-v f64) (ts-fl i64) (nf i64) (spk int) (bytes i64)) -> i64 !ffi
+    (let ((buf (c-calloc 1 64)))
+      (if (= buf 0)
+        -1
+        (progn
+          ;; [0..16): adsp_ca_buffer, [16..32): adsp_ca_buffer_list, [32..48): adsp_ca_timestamp, [48..52): flags
+          (ffi-write-i32 buf 0 1) (ffi-write-i32 buf 4 bytes) (ffi-write-ptr buf 8 spk)
+          (ffi-write-i32 buf 16 1) (ffi-write-ptr buf 24 buf)
+          (ffi-write-f64 buf 32 ts-v) (ffi-write-i32 buf 40 ts-fl)
+          (b-rt-scope 1)
+          (let ((rc (c-ca-render ctx (+ buf 48) (+ buf 32) nf (+ buf 16))))
+            (b-rt-scope 0)
+            (c-free buf)
+            rc)))))
+
+  ;; One 128-frame render at sample time `ts` with a full-size buffer, whose timestamp is valid when `ts-fl` is 1.
+  (def ca-block ((ctx int) (ts f64) (ts-fl i64) (spk int)) -> i64 !ffi (b-ca-render-rt ctx ts ts-fl 128 spk 512))
+
+  ;; Check shim stats frames_rendered@72 (u64), min_callback_frames@88 and max_callback_frames@92 (u32).
+  (def shim-frames-p ((s int) (rendered i64) (lo i64) (hi i64)) -> bool !ffi
+    (and (= (ffi-read-u64 s 72) rendered) (fx= (ffi-read-u32 s 88) lo) (fx= (ffi-read-u32 s 92) hi)))
+
+  ;; Populate mock_aa_in.src[0..4096) with `(i + 1) * 0.0001f`.
+  (def- init-mock-src ((m int) (i i64)) -> i64 !ffi
+    (if (fx>= i 4096)
+      0
+      (progn
+        (ffi-write-f32 m (fx+ 40 (fx* i 4)) (f64* (f64 (fx+ i 1)) 0.0001))
+        (init-mock-src m (fx+ i 1)))))
+
+  ;; Allocate and initialize `struct mock_aa_in` (16424 B) in Pure Alien.
+  (def b-aa-mock-new ((mode i64)) -> int !ffi
+    (let ((m (c-calloc 1 16424)))
+      (if (= m 0) 0 (progn (ffi-write-i32 m 0 mode) (init-mock-src m 0) m))))
+
+  ;; Mutate one field of `struct mock_aa_in` in Pure Alien: 0 mode, 1 available frames, 3 xruns, 5 xruns after a drain,
+  ;; 6 disconnect, 7 read limit. Fields 2 and 4 add to the available frames and the xruns.
+  (def b-aa-mock-set ((m int) (fld i64) (val i64)) -> i64 !ffi
+    (if (= m 0) 0
+      (let ((off (at (vec 0 8 8 16 16 20 24 28) fld)))
+        (ffi-write-i32 m off (if (or (fx= fld 2) (fx= fld 4)) (fx+ (ffi-read-i32 m off) val) val))
+        0)))
+
+  ;; Read `frames_read_R` (fld=0) or `calls` (fld=1) from `struct mock_aa_in`.
+  (def b-aa-mock-get ((m int) (fld i64)) -> i64 !ffi
+    (cond
+      ((= m 0) 0)
+      ((fx= fld 0) (ffi-read-i64 m 32))
+      (t (ffi-read-u32 m 12))))
+
+  ;; Invoke AAudio duplex data callback inside RT-interposer scope directly from Pure Alien.
+  (def b-aa-cb-rt ((ctx int) (spk int) (nf i64)) -> i64 !ffi
+    (b-rt-scope 1)
+    (let ((rc (c-aa-cb ctx spk nf)))
+      (b-rt-scope 0)
+      rc))
+
+  ;; Read all 13 fields of `adsp_aa_duplex_account` into `out13` via Typed Alien-S relaxed atomic loads.
+  (def b-aa-acct ((a int) (out13 int)) -> i64 !ffi
+    (if (or (= a 0) (= out13 0)) 0 (progn (b-aa-acct-raw a out13) 0)))
+)

@@ -1,0 +1,87 @@
+(module native.native_shim_test_compile
+  (export build-objects)
+  (import audio_rt_host_helpers :only (find-tool compile-aa-duplex-leaf))
+  (import sh :as sh)
+  (import audio_rt_pool_helpers :only (Job all-passed pool-by-label))
+  (import native.native_shim_test_support :only (fail run-out))
+  (import native.native_shim_test_build :only (Modes inline-jobs promote-inlines))
+  (import native.native_shim_test_units :only (audit-cb-s-obj))
+  (import native.native_shim_test_headers :only (audit-headers))
+
+  ;; One verified Alien compile of `rel` to `out` in `tmp`. `driver-job` compiles a checked-in driver with the shared leaf
+  ;; ABI modules available. `leaf-job` compiles a hidden Typed Alien-S module and generates its header next to the object, so
+  ;; the C shims use prototypes from the compile that made the object.
+  (def- alien-job ((root str) (tmp str) (target str) (rel str) (out str) (flags (list str))) -> Job
+    (cons (cat "compile " out)
+          (append (list (sh/path-join root "build/alien") "-O2" "--verify-ir" "--target" target
+                        "--file" (sh/path-join root rel) "--out-obj" (sh/path-join tmp out))
+                  flags)))
+  (def- driver-job ((root str) (tmp str) (target str) (rel str) (out str)) -> Job
+    (alien-job root tmp target (cat "tests/audio_rt/" rel) out
+               (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                     "--lib-dir" (sh/path-join root "tests/audio_rt/bridges") "--strict-types" "--caps" "ffi,io")))
+  (def- leaf-job ((root str) (tmp str) (target str) (rel str) (name str) (flags (list str))) -> Job
+    (alien-job root tmp target rel (cat name ".o")
+               (append (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp (cat name ".h"))) flags)))
+
+  ;; Every Alien object of the suite, longest first: the drivers, the bridge and its atomics, and the leaves, with TSan
+  ;; builds of the ones that synchronize. `cxx` and `glibc` tell whether the comparator and the lazy-binding runs, which
+  ;; link the two Oboe drivers, can run here.
+  (def- alien-jobs ((root str) (tmp str) (target str) (cxx bool) (glibc bool)) -> (list Job)
+    (let ((leaf (lambda ((rel str) (name str) (flags (list str))) -> Job (leaf-job root tmp target rel name flags)))
+          (driver (lambda ((rel str) (out str)) -> Job (driver-job root tmp target rel out)))
+          (atomics "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
+          (atomic-flags (list "--alien-s" "--hidden" "--allow-static-mut"))
+          (core "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
+          (ca "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln")
+          (fp "--allow-fp-simd"))
+      (append
+        (list
+          (driver "bridges/native_shim_driver.aln" "native_shim_driver.o")
+          (alien-job root tmp target "tests/audio_rt/bridges/native_shim_bridge.aln" "nsb_bridge.o"
+                     (list "--lib-dir" (sh/path-join root "lib") "--strict-types" "--lib" "--lib-prefix" "nsb_" "--caps" "ffi"))
+          (driver "bridges/native_mobile_leaf_driver.aln" "mobile_leaf_driver.o"))
+        (if cxx (list (driver "android/oboe_comparator_driver.aln" "oboe_driver.o")) nil)
+        (list
+          (driver "bridges/coreaudio_absent_capture_driver.aln" "ca_absent_cap_reg.o")
+          (leaf "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s" (list fp "--emit-leaf-sigs"))
+          (driver "bridges/native_timestamp_driver.aln" "fp_leaf_parity.o")
+          (leaf "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
+          (leaf "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln" "adsp_coreaudio_core_leaf_s" nil)
+          (leaf ca "adsp_coreaudio_duplex_leaf_s" nil)
+          (leaf ca "adsp_coreaudio_duplex_leaf_s_tsan" (list "--tsan-atomics"))
+          (leaf core "adsp_native_core_leaf_s" (list fp))
+          (leaf core "adsp_native_core_leaf_s_tsan" (list fp "--tsan-atomics"))
+          (driver "bridges/native_host_policy_driver.aln" "host_policy_unit.o"))
+        (if glibc (list (driver "android/oboe_lazy_driver.aln" "oboe-lazy.o")) nil)
+        (list
+          (leaf "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s" (list fp))
+          (leaf "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln" "adsp_aaudio_core_leaf_s" nil)
+          (leaf "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s" nil)
+          (leaf "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s" nil)
+          (leaf "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln" "adsp_oboe_host_leaf_s" nil)
+          (leaf "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln" "adsp_coreaudio_host_leaf_s" (list fp))
+          (leaf "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln" "adsp_aaudio_host_leaf_s" nil)
+          (alien-job root tmp target atomics "audio_bridge_atomic.o" atomic-flags)
+          (alien-job root tmp target atomics "audio_bridge_atomic_tsan.o" (append atomic-flags (list "--tsan-atomics")))))))
+
+  ;; Build the LD_PRELOAD interposer at `so`, or report why it couldn't be built.
+  (def- build-interposer ((clang str) (root str) (tmp str) (so str)) -> bool (!io !exec)
+    (not (null (run-out (list clang "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" (cat "-I" tmp)
+                              (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
+                              (sh/path-join tmp "adsp_interpose_s.o") (sh/path-join tmp "adsp_rt_interpose_leaf_s.o")
+                              "-ldl" "-pthread" "-o" so) "interposer compile"))))
+
+  ;; Compile every object of the suite in `tmp` and check the headers behind them. False when a step failed.
+  (def build-objects ((clang str) (root str) (tmp str) (target str) (so str) (rows Modes) (cxx bool) (glibc bool))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (if-some (objcopy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
+      (let* ((jobs (append (alien-jobs root tmp target cxx glibc) (inline-jobs clang root tmp rows)))
+             (built (all-passed (pool-by-label "native_shim_test compile" jobs nil) jobs))
+             (dup (compile-aa-duplex-leaf root tmp target
+                    (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als") "adsp_aaudio_duplex_leaf_s")))
+        (and built (not (null dup)) (promote-inlines objcopy tmp rows)
+             (audit-cb-s-obj (sh/path-join tmp "audio_test_cb_s.o")) (audit-headers clang root tmp)
+             (build-interposer clang root tmp so)))
+      (progn (fail "native shim header inlines: objcopy not found") nil)))
+)

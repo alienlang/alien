@@ -304,7 +304,8 @@
          (core "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
          (ca "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"))
     (list
-      (alien-job root tmp target driver-src "duplex_shim_driver.o" (append lib (list "--caps" "ffi,io")))
+      (alien-job root tmp target driver-src "duplex_shim_driver.o"
+                 (append lib (list "--lib-dir" (sh/path-join root "tests/audio_rt") "--caps" "ffi,io")))
       (alien-job root tmp target (sh/path-join root "tests/audio_rt/bridges/duplex_shim_bridge.aln") "dpb_bridge.o"
                  (append lib (list "--lib" "--lib-prefix" "dpb_" "--caps" "ffi")))
       (leaf-job root tmp target "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s" (list "--allow-fp-simd" "--emit-leaf-sigs"))
