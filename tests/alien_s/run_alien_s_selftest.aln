@@ -40,11 +40,11 @@
         (and (fx= (proper-list-len res 0) 8)
              (exact-entry-ok-p (nth 0 res) "rt_w1d_eq_bytes_raw" "x86-64" 2)
              (exact-entry-ok-p (nth 1 res) "rt_w1x_eq_bytes" "x86-64" 1)
-             (exact-entry-ok-p (nth 2 res) "rt_w1d_eq_bytes_raw" "aarch64" 1)
+             (exact-entry-ok-p (nth 2 res) "rt_w1d_eq_bytes_raw" "aarch64" 2)
              (exact-entry-ok-p (nth 3 res) "rt_w1d_find_byte_raw" "x86-64" 1)
              (exact-entry-ok-p (nth 4 res) "rt_w1d_find_byte_raw" "aarch64" 1)
-             (exact-entry-ok-p (nth 5 res) "rt_w1d_cmp_bytes" "x86-64" 1)
-             (exact-entry-ok-p (nth 6 res) "rt_w1d_cmp_bytes" "aarch64" 1)
+             (exact-entry-ok-p (nth 5 res) "rt_w1d_cmp_bytes" "x86-64" 2)
+             (exact-entry-ok-p (nth 6 res) "rt_w1d_cmp_bytes" "aarch64" 2)
              (equal (nth 7 res) '(t t t t t t)))))))
 
 ;; Invoke a typed Alien-S ELF emitter function on the compiled selftest binary and assert it prints "ok".
@@ -97,7 +97,7 @@
                        0)))
       (map-call4-cases arch q-elf (cdr specs) (cons entry acc)))))
 
-;; Build the 65 SWAR and 16-byte SIMD data-leaf native cases on 24/40-byte fixtures for arch and quoted elf-path.
+;; Build native data-leaf cases for arch and quoted elf-path, including SIMD thresholds and tails.
 (def build-call4-cases (arch q-elf)
   (map-call4-cases arch q-elf
     (list
@@ -127,6 +127,11 @@
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 16 (\"buf_xc\" 0) 16 1")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 40 (\"buf_xd\" 0) 40 0")
       (vec "rt_w1d_eq_bytes_raw" "(\"buf_xa\" 0) 39 (\"buf_xd\" 0) 39 1")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_ya\" 0) 129 (\"buf_yb\" 0) 129 0")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_ya\" 0) 128 (\"buf_yb\" 0) 128 1")
+      (vec "rt_w1d_eq_bytes_raw" "(\"buf_ya\" 0) 127 (\"buf_yb\" 0) 127 1")
+      (vec "rt_w1d_cmp_bytes" "(\"buf_xa\" 0) 40 (\"buf_xc\" 0) 40 1")
+      (vec "rt_w1d_cmp_bytes" "(\"buf_xa\" 0) 40 (\"buf_xd\" 0) 40 -1")
       (vec "rt_w1d_cmp_bytes" "(\"buf_la\" 0) 24 (\"buf_lb\" 0) 24 0")
       (vec "rt_w1d_cmp_bytes" "(\"buf_la\" 0) 24 (\"buf_lb\" 0) 20 1")
       (vec "rt_w1d_cmp_bytes" "(\"buf_la\" 0) 20 (\"buf_lb\" 0) 24 -1")
@@ -168,7 +173,7 @@
       (vec "rt_w1d_find_byte_raw" "(\"buf_lb\" 0) -1 0 1 -1"))
     nil))
 
-;; Build all 117 typed Alien-S and migrated SWAR/SIMD data-leaf native test cases for arch and scratch elf-path.
+;; Build the typed Alien-S and migrated data-leaf native cases for arch and scratch elf-path.
 (def build-target-cases (arch elf-path)
   (let ((q-elf (format-sexp elf-path)))
     (append
