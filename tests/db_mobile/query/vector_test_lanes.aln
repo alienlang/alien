@@ -88,4 +88,10 @@
         (and (with-ok ((got (tagged limit))) (fx= (len got) 1))
              (same-hits-p (vc/vec-search vs limit 1 8 t nil) (tagged limit))
              (code-is-p (tagged (vec 1073741824.0000002 0.0 0.0 0.0)) 3)
-             (code-is-p (tagged (vec 8.88e-16 0.0 0.0 0.0)) 4))))))
+             (code-is-p (tagged (vec 8.88e-16 0.0 0.0 0.0)) 4)
+             ;; A zero beam and a dimension on either side fail; this query works at ef=1.
+             (code-is-p (vc/vec-search-mv-reals vs (mv-query limit) 0 4 1 0 t) 1)
+             (with-ok ((one (vc/vec-search-mv-reals vs (mv-query limit) 0 4 1 1 t)))
+               (and (fx= (len one) 1) (fx= (vc/vechit-pk (car one)) 12)))
+             (code-is-p (vc/vec-search-mv-reals vs (mv-query (vec-make 5 1.0)) 0 5 1 8 t) 2)
+             (code-is-p (vc/vec-search-mv-reals vs (mv-query (vec 1.0 0.0 0.0)) 0 3 1 8 t) 2))))))

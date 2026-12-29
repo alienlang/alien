@@ -4,6 +4,7 @@
 (module vector_test_segment
   (import db.types :as dbt)
   (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vseg)
   (import vector_test_fixtures :only (with-ok code-is-p all-cases-p restore-sidecar sidecar has-token-p))
   (export with-crc g-segment-codec-and-recovery)
 
@@ -86,10 +87,28 @@
            (body (sub raw 0 (fx- (len raw) 4)))
            (version (with-crc (cat (sub body 0 4) (bytes-byte 2) (sub body 5 (len body)))))
            (token-a (with-crc (bytes-patch-u32 body 24 268435456)))
-           (token-b (with-crc (bytes-patch-u32 body 32 268435456))))
+           (token-b (with-crc (bytes-patch-u32 body 32 268435456)))
+           (trailing (with-crc (cat body (bytes-byte 0)))))
       (and (one-segment-p raw) (code-is-p (vc/vec-seg-decode version) 6)
            (one-segment-p raw) (code-is-p (vc/vec-seg-decode token-a) 6)
-           (one-segment-p raw) (code-is-p (vc/vec-seg-decode token-b) 6))))
+           (one-segment-p raw) (code-is-p (vc/vec-seg-decode token-b) 6)
+           ;; A fresh CRC doesn't make a trailing body byte part of the counted segment.
+           (one-segment-p raw) (code-is-p (vc/vec-seg-decode trailing) 6))))
+
+  ;; The eager ADMH decoder owns its layout checks. Five nodes leave level padding, and a
+  ;; nonzero byte there must fail even though the valid control decodes all five rows.
+  (def- eager-level-padding-p () -> bool
+    (with-ok ((idx (vseg/admv-index-build 1 1 (vc/MetricL2) 4 4 16 (vec 1 2 3 4 5)
+                                          (vec-make 5 (vec 1.0 0.0 0.0 0.0))
+                                          (vec-make 5 (vc/make-vectoken 1 1)))))
+      (let* ((raw (vseg/admv-encode idx)) (body (sub raw 0 (fx- (len raw) 4)))
+             (pad (fx+ (bytes-u32-at raw 52) 5))
+             (bad (with-crc (cat (sub body 0 pad) (bytes-byte 1)
+                                 (sub body (fx+ pad 1) (len body))))))
+        (and (with-ok ((got (vseg/admv-decode-eager raw)))
+               (and (fx= (vseg/admv-index-n-nodes got) 5) (fx= (vseg/admv-index-live-count got) 5)
+                    (not (null (vseg/admv-index-get got 5)))))
+             (code-is-p (vseg/admv-decode-eager bad) 6)))))
 
   ;; Supply a fixed token to each hand-built canonical entry.
   (def- entry ((pk i64) (v f32-vec)) -> (pair i64 (pair vc/VecToken f32-vec))
@@ -98,7 +117,8 @@
   ;; Group 4: ADMV round-trip and exact decoder and recovery error codes.
   (def g-segment-codec-and-recovery () -> bool
     (let ((unit (f32-vec-set (f32-vec-make 2 0.0) 0 1.0)))
-      (and (structural-edges-p) (segment-roundtrip-p) (rejects-crafted-segments-p)
+      (and (structural-edges-p) (eager-level-padding-p) (segment-roundtrip-p)
+           (rejects-crafted-segments-p)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 5 unit) (entry 5 unit))) 1)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 3 1.0)))) 2)
            (code-is-p (vc/vec-sidecar-from-entries (vc/MetricL2) 2 1048576 (list (entry 1 (f32-vec-make 2 -0.0)))) 3)
