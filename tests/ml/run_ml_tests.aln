@@ -2987,12 +2987,13 @@
 
 ;; First index of each part of the two list-shaped sections; the last part runs to the end. Cut by measured 4-vCPU CI
 ;; time (runs 52338741275 & 52356146122): cpu_a..cpu_d hold the first 70 of the 76 workers. cpu_e and cpu_f share the last
-;; six, which outgrew one part. With two workers on 4 CPUs both take about 20 min, cpu_f with ML_TEST_TAIL=1 included.
+;; six, which outgrew one part: four and two of them, because a part runs two side by side, and a third one would leave a slot
+;; idle at the end. With two workers on 4 CPUs both take about 20 min, cpu_f with ML_TEST_TAIL=1 included.
 ;; pure_gpu splits the 88 jobs into 32 parts (a..z, aa..af), breaking the
 ;; former pure_gpu_t (1166s -> 3 parts <= 498s) and pure_gpu_z (>1500s timeout -> 5 parts <= 472s) well below the 1500s
 ;; worker limit. The table is data rather than a cond, so check-part-cuts catches a merge keeping two entries.
 (def- part-cut-table () -> (list (pair str (list i64)))
-  (list (cons "cpu" '(0 28 47 61 70 73))
+  (list (cons "cpu" '(0 28 47 61 70 74))
         (cons "pure_gpu"
               '(0 3 23 27 30 32 40 42 43 46 47 48 50 51 52 53 54 55 57
                 58 60 62 64 65 67 68 70 72 77 79 82 84))))
