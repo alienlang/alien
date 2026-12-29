@@ -385,7 +385,9 @@
                           (ffi-read-i64 buf 24) (ffi-read-i64 buf 32)) (list 9 4 13 44 999)))
       (check "ranked binary decode round-trip" (equal (value "ranked decode" (cdr (tcall next r st "TOK_DECODE" (list id h "4")))) text))
       (check "ranked empty encode" (= (get (value "ranked empty" (cdr (tcall next r st "TOK_ENCODE" (list id "i64" "" h)))) "count") 0))
-      (check "ranked empty encode leaves the slot alone" (equal (list (ffi-read-i64 buf 0) (ffi-read-i64 buf 32)) (list 9 999)))
+      (check "ranked empty encode leaves the slot alone"
+             (equal (list (ffi-read-i64 buf 0) (ffi-read-i64 buf 8) (ffi-read-i64 buf 16)
+                          (ffi-read-i64 buf 24) (ffi-read-i64 buf 32)) (list 9 4 13 44 999)))
       (expect-err "ERR_TOKENIZER_OOV" (cdr (tcall next r st "TOK_DECODE" (list id h))))
       (expect-err "ERR_INVALID_ARG" (cdr (tcall next r st "TOK_DECODE" (list id h "6"))))
       (expect-err "ERR_INVALID_ARG" (cdr (tcall next r st "TOK_ENCODE" (list id "i32" text h))))
