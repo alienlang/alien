@@ -254,6 +254,9 @@
       (chk "fp8 bias refused" (not (a/rocm-fp8-gemm-valid 28 28 28 0 1.0 nil)))
       (chk "fp8 silu refused" (not (a/rocm-fp8-gemm-valid 28 28 0 6 1.0 nil)))
       (chk "fp8 alpha" (not (a/rocm-fp8-gemm-valid 28 28 0 0 1.0e+38 t)))
+      (chk "fp8 negative alpha ok" (a/rocm-fp8-gemm-valid 28 28 0 0 -1.0 nil))
+      ;; The limit binds the magnitude, so a negative alpha past it is refused like a positive one.
+      (chk "fp8 negative alpha past limit refused" (not (a/rocm-fp8-gemm-valid 28 28 0 0 -1.0e+38 t)))
       (same "span high" (a/rocm-span-check 9223372036854775808 16 8) 0)
       (same "span 2^62" (a/rocm-span-check 4611686018427387904 16 8) 0)
       (same "span last representable end" (a/rocm-span-check 18446744073709551600 15 8) 0)

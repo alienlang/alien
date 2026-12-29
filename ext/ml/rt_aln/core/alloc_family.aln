@@ -3,7 +3,8 @@
 ;;; Family of a symbol that the zero-allocation replay gate audits, or -1. Host families run 0..6 as the interposer
 ;;; numbered them, and those of the CUPTI table k_tab in ext/ml/diffusion/ad_cupti_gate.cpp come back offset by ten,
 ;;; so one integer names either side without colliding. A CUDA name may carry its ABI version, as in cuMemAlloc_v2.
-;;; The table below copies k_tab symbol for symbol: 7 libc names plus 37 CUDA names. Works under --caps none.
+;;; The table below holds the 37 CUDA names of k_tab, copied symbol for symbol, plus the 7 libc names from
+;;; ext/ml/diffusion/ad_malloc_interpose.als. Works under --caps none.
 
 (module core.alloc_family
   (import str :as s)
@@ -30,6 +31,6 @@
   ;; Family of an audited allocator name, or -1.
   (def alloc-family ((sym str)) -> i64
     (let* ((n (len sym)) (v (bytes-find-byte sym 0 95))
-           (versioned (and (s/starts-with sym "cu") (fx> v 0) (fx< (fx+ v 1) n) (fx= (byte sym (fx+ v 1)) 118)
+           (versioned (and (s/starts-with sym "cu") (fx< (fx+ v 1) n) (fx= (byte sym (fx+ v 1)) 118)
                            (digits-from? sym (fx+ v 2) n))))
       (alloc-family-of (if versioned (sub sym 0 v) sym) (alloc-families)))))

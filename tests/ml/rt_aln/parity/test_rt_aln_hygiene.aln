@@ -271,6 +271,8 @@
              (list "c-emitter" rel "(def bad (cc obj tmp) (list cc \"-shared\" \"fixture.c\" \"-o\" tmp))\n")
              (list "c-emitter" rel "(def bad (cc obj tmp) (list \"cc\" \"-shared\" obj \"-o\" tmp))\n")
              (list "c-emitter" rel "(def bad (cc obj tmp) (list cc \"-shared\" \"-dynamiclib\" obj \"-o\" tmp))\n")
+             ;; Append form, so only the builder flag allowlist can refuse "-dynamiclib" here.
+             (list "c-emitter" rel "(def bad (cc obj tmp extra) (append (list cc \"-shared\" \"-dynamiclib\" obj) extra (list \"-o\" tmp \"-pthread\" \"-ldl\" \"-lm\")))\n")
              (list "c-emitter" rel "(def bad () \"cc -shared fixture.c\")\n")
              (list "c-emitter" rel (data-form "#include <stdio.h>\n"))
              (list "c-emitter" rel "(def bad () \"-shared\")\n")
