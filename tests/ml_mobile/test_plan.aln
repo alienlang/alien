@@ -18,6 +18,7 @@
 (import ml_mobile.ampk_format :as af)
 (import ml_mobile.ampk_plan_check :as pc)
 (import ml_mobile.ampk_plan_ops_check :as poc)
+(import ml_mobile.ref_numerics :as rn)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
 (import mlm_leg_pool :as pool)
@@ -77,6 +78,27 @@
 ;; Packages indexed by expected-role-sizes.
 (def- role-size-packages () -> (list str) !io
   (list (fx/base-package) (fx/text-tok-package) (fx/whisper-package) (fx/whisper16-package) (fx/vad-package) (fx/vision-package)))
+
+;; Lib reference boundary pins: unknown kinds and roles must be 0, and signed-zero ties follow the contract.
+(def- check-libref-plan-boundaries () -> i64 !io
+  (let* ((p (fx/pre (fx/base-package)))
+         (kp5 (pc/kind-programs 5))
+         (kp0 (pc/kind-programs 0))
+         (r99 (pc/role-size p 99))
+         (r0 (pc/role-size p 0))
+         (fmx (rn/f32-bits (rn/fmax32 -0.0 0.0)))
+         (rl (rn/f32-bits (rn/relu32 -1.0)))
+         (rl0 (rn/f32-bits (rn/relu32 -0.0))))
+    (if (and (fx= kp5 0) (fx= kp0 0) (fx= r99 0) (fx= r0 0) (fx= fmx 0) (fx= rl 0) (fx= rl0 0))
+      (progn (print "[PASS] plan boundary pins: unknown kind and role are 0, fmax32 and relu32 signed-zero ties are +0") 0)
+      (progn (print-err (cat "[FAIL] plan boundary pins: kp5=" (str kp5)))
+        (print-err (cat "[FAIL] plan boundary pins: kp0=" (str kp0)))
+        (print-err (cat "[FAIL] plan boundary pins: r99=" (str r99)))
+        (print-err (cat "[FAIL] plan boundary pins: r0=" (str r0)))
+        (print-err (cat "[FAIL] plan boundary pins: fmax=" (str fmx)))
+        (print-err (cat "[FAIL] plan boundary pins: relu-1=" (str rl)))
+        (print-err (cat "[FAIL] plan boundary pins: relu-0=" (str rl0)))
+        1))))
 
 ;; The plan checker's role sizes must equal the hand-computed Appendix A.6 values; returns failures.
 (def- check-role-sizes () -> i64 !io
@@ -599,7 +621,7 @@
                      ((equal id "archive") (fx/run-archive "plan" hosted fix want dir))
                      ((equal id "valgrind") (view/valgrind (at args 5) fix expected))
                      ((equal id "pure") (pool/add-counts (pool/add-counts (check-kind-sets) (pool/add-counts (check-role-sizes) (check-constants)))
-                                             (pool/add-counts (check-encoder-refusals) (check-plan-refusals (plan-refusals) 0))))
+                                             (pool/add-counts (pool/add-counts (check-encoder-refusals) (check-libref-plan-boundaries)) (check-plan-refusals (plan-refusals) 0))))
                      ((or (equal id "clang") (equal id "gcc")) (fx/run-native "plan" id opts hosted fix want dir))
                      ((equal id "ubsan") (fx/run-ubsan "plan" hosted fix want dir))
                      ((equal id "asan") (fx/run-asan "plan" hosted fix want dir))
