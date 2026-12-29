@@ -803,7 +803,7 @@ The registry currently fingerprints the package, service and registered method I
 For a native raw TCP server/client and a local schema-mismatch check, run the [ACR integration suite](../tests/web/server/acr_web_test.aln):
 
 ```bash
-./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/acr_web_test.aln --run main
+./build/alien --acr --strict-types --lib-dir lib --lib-dir tests/web --file tests/web/server/acr_web_test.aln --run main
 # ALL ACR WEB INTEGRATION & SECURITY TESTS PASSED!
 # 42
 ```
