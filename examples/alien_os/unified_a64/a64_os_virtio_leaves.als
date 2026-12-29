@@ -125,17 +125,20 @@
         (fence-seq)
         (let ((cur_u i64 (load-u16 dma 514)))
           (if (!= cur_u last_u)
-            (let ((delta i64 (bit-and (- cur_u last_u) 65535))
-                  (uid i64 (load-u32 dma (+ 516 (* (bit-and last_u 7) 8))))
-                  (isr i64 (mmio-load-u32 mmio 96)))
-              (put-u16! ring 10 cur_u)
-              (if (!= isr 0)
-                (progn
-                  (mmio-put-u32! mmio 100 isr)
-                  (fence-seq)))
-              (if (or (!= delta 1) (!= uid 0)) (return -3))
-              (if (!= (at dma 832) 0) (return -4))
-              (return 0))))
+            (progn
+              ;; Order used.idx before the device's used entry, status and read data.
+              (fence-acq)
+              (let ((delta i64 (bit-and (- cur_u last_u) 65535))
+                    (uid i64 (load-u32 dma (+ 516 (* (bit-and last_u 7) 8))))
+                    (isr i64 (mmio-load-u32 mmio 96)))
+                (put-u16! ring 10 cur_u)
+                (if (!= isr 0)
+                  (progn
+                    (mmio-put-u32! mmio 100 isr)
+                    (fence-seq)))
+                (if (or (!= delta 1) (!= uid 0)) (return -3))
+                (if (!= (at dma 832) 0) (return -4))
+                (return 0)))))
         (set! spin (+ spin 1)))
       (return -3))))
 

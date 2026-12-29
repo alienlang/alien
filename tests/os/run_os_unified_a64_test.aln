@@ -346,7 +346,8 @@
 ;; True when `ins` is a non-stack load forbidden in state `init` (before the first used->idx poll).
 ;; In `indexed-h` (vq_xfer_step), NO non-stack loads occur pre-poll; in `offset-514` (vinp_poll_event),
 ;; only narrow unsigned state[0..16) loads (ldur-b/ldr-b/ldur-h/ldr-h with imm in 0..15 and base in
-;; stmask, an alias of incoming x5 `state` ptr) occur pre-poll; all other ring/DMA loads are rejected.
+;; stmask, an alias of incoming x5 `state` ptr) occur pre-poll. Block mode admits only its own
+;; request header (x2) and private queue state (x4) loads, not device-written completion data.
 (def- mir-pre-poll-forbidden-load? ((ins any) (mode str) (stmask i64)) -> bool
   (cond
     ((not (mir-non-stack-load? ins)) nil)
@@ -357,6 +358,12 @@
                (fx>= (len ins) 4) (numberp (nth 2 ins)) (numberp (nth 3 ins))
                (mir-rmask-has? stmask (nth 2 ins))
                (fx>= (nth 3 ins) 0) (fx< (nth 3 ins) 16))))
+    ((equal mode "block")
+     ;; Destination register allocation is immaterial to these fixed input accesses.
+     (not (and (fx= (len ins) 4)
+               (member (cons (car ins) (cddr ins))
+                 '((ldrsw-x 2 768) (ldrsw-x 2 772) (ldr-x 2 776)
+                   (ldur-x 4 16) (ldur-h 4 8) (ldur-h 4 10))))))
     (t t)))
 
 ;; Returns single-bit mask for GPR r in 0..30, or 0 for SP/XZR/non-number.
@@ -428,7 +435,7 @@
     (mir-rmask-set r514 (nth 1 ins))
     (mir-update-alias-mask ins r514)))
 
-;; True iff `ins` is a valid non-stack used->idx load for `mode` ("offset-514" or "indexed-h").
+;; True iff `ins` loads used.idx, including block's signed load followed by zero extension.
 (def- mir-used-idx-load? ((ins any) (mode str) (r514 i64)) -> bool
   (if (not (pairp ins)) nil
     (let ((op (car ins)))
@@ -437,6 +444,9 @@
          (and (or (eq op 'ldr-h) (eq op 'ldur-h)) (fx>= (len ins) 4)
               (equal (nth 3 ins) 514)
               (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31))))
+        ((equal mode "block")
+         (and (member op '(ldr-h ldrsh-x)) (fx= (len ins) 4)
+              (equal (nth 2 ins) 2) (equal (nth 3 ins) 514)))
         ((equal mode "indexed-h")
          (and (eq op 'ldr-rh) (fx>= (len ins) 5)
               (not (equal (nth 2 ins) 29)) (not (equal (nth 2 ins) 31))
@@ -698,7 +708,7 @@
     ((and (pairp (car fns)) (equal (car (car fns)) name)) (nth 4 (car fns)))
     (t (mir-find-fn-insts (cdr fns) name))))
 
-;; Verifies emitted AArch64 MIR for both media virtqueue consumers enforces (dmb-oshld) along EVERY
+;; Verifies emitted AArch64 MIR for block and both media virtqueue consumers enforces (dmb-oshld) along EVERY
 ;; CFG path from entry through used->idx to used->ring/DMA loads, checks dev_fail_reset path-exact CFG + x0
 ;; base binding, and runs all 36 negative mutant controls across offset-514, indexed-h, and fail-reset.
 (def- check-media-mir-acq-barrier ((hal-dir str)) -> i64 (!fs-ro !io)
@@ -706,15 +716,18 @@
          (fns (nth 4 dump))
          (xf-insts (mir-find-fn-insts fns "aos_a64_media_vq_xfer_step"))
          (vp-insts (mir-find-fn-insts fns "aos_a64_vinp_poll_event"))
+         (blk-insts (mir-find-fn-insts fns "aos_a64_vio_v2_xfer"))
          (fr-insts (mir-find-fn-insts fns "aos_a64_media_dev_fail_reset")))
     (cond
       ((not (mir-negative-mutants-all-rejected?))
        (progn (print-err "FAIL K1 AArch64 MIR CFG negative self-test accepted an invalid barrier or fail-reset mutant") 1))
+      ((not (mir-cfg-acq-barriers-all-paths? blk-insts "block"))
+       (progn (print-err "FAIL K1 block MIR CFG: missing acquire between used.idx and completion loads") 1))
       ((and (pairp xf-insts) (pairp vp-insts) (pairp fr-insts)
             (mir-cfg-acq-barriers-all-paths? xf-insts "indexed-h")
             (mir-cfg-acq-barriers-all-paths? vp-insts "offset-514")
             (mir-fail-reset-seq? fr-insts))
-       (progn (print "PASS K1 AArch64 MIR CFG acquire barrier + fail-reset: entry-rooted CFG verifies (dmb-oshld) on all paths from used->idx (offset 514 / +514 indexed) to used->ring/DMA loads (36 negative mutants rejected) and dev_fail_reset CFG verifies Status -> 0 -> wait_reset(x0==base)") 0))
+       (progn (print "PASS K1 AArch64 MIR CFG acquire barrier (block, media, input) + fail-reset: entry-rooted CFG verifies (dmb-oshld) on all paths from used->idx (offset 514 / +514 indexed) to used->ring/DMA loads (36 negative mutants rejected) and dev_fail_reset CFG verifies Status -> 0 -> wait_reset(x0==base)") 0))
       (t
        (progn (print-err (cat "FAIL K1 AArch64 MIR CFG acquire barrier / fail-reset: xf="
                               (str (len xf-insts)) " vp=" (str (len vp-insts))
@@ -1254,6 +1267,35 @@
               (print "PASS L2 a64_elf_linker.aln: out-of-range R_AARCH64_PREL32 rejected cleanly")
               (check-linker-hardening clang work))))))))
 
+;; Match the emitted DMA loads, ignoring allocated destination and index registers.
+;; The MIR CFG check separately proves no branch skips the barrier or reads a completion early.
+(def- block-opcodes-ordered? ((b str) (off i64) (end i64) (stage i64)) -> bool
+  (if (fx= off end) (fx= stage 4)
+    (let* ((w (rd-u32 b off))
+           (imm (fxand w 4294967264))
+           (idx? (or (fx= imm 2038694976) (fx= imm 2034500672))) ;; ldrsh/ldrh [x2, #514]
+           (entry? (fx= (fxand w 4292935648) 3093325888)) ;; ldr wN, [x2, xM]
+           (status? (fx= imm 961347648)) ;; ldrb [x2, #832]
+           (next (cond (idx? (if (fx= stage 0) 1 -1))
+                       ((and (fx= stage 1) (fx= w 3573756351)) 2) ;; dmb oshld
+                       (entry? (if (fx= stage 2) 3 -1))
+                       (status? (if (fx= stage 3) 4 -1))
+                       (t stage))))
+      (and (fx>= next 0) (block-opcodes-ordered? b (fx+ off 4) end next)))))
+
+;; Inspect the block leaf in the assembled AArch64 HAL object, not a source or MIR string.
+(def- check-block-opcodes ((obj str)) -> bool (!fs-ro !io)
+  (let* ((b (read-file obj)) (text (elf-find-text-sec b)) (syms (elf-parse-all-syms b))
+         (sym (get syms "aos_a64_vio_v2_xfer")))
+    (if (and (pairp text) (pairp sym) (fx= (rd-u16 b 18) 183)
+             (fx= (nth 2 sym) (nth 0 text)) (fx> (nth 4 sym) 0)
+             (fx= (fxand (nth 4 sym) 3) 0) (fx>= (nth 3 sym) 0)
+             (fx<= (fx+ (nth 3 sym) (nth 4 sym)) (nth 3 text))
+             (let ((off (fx+ (nth 2 text) (nth 3 sym))))
+               (block-opcodes-ordered? b off (fx+ off (nth 4 sym)) 0)))
+      (progn (print "PASS K1 block AArch64 opcodes: used.idx -> dmb oshld -> used entry -> status") t)
+      (progn (print-err "FAIL K1 block AArch64 opcodes: missing or misordered completion acquire") nil))))
+
 ;; Links ONE real ZERO-STUB combined unified_a64_full.elf combining entry/mmu/gicv3/virtio_mmio/kernel
 ;; + REAL a64_hal_leaves.o + REAL a64_tier2_leaves.o + REAL mldsa65-leaf.a64.o using ld.lld/GNU ld
 ;; when available or pure-Alien a64_elf_linker.aln (--mode el1), verifying 64/64 Tier-2 + 20/20 ML-DSA-65
@@ -1276,6 +1318,7 @@
          (r-ld (cond
                  ((not (fx= (at r-as 0) 0))
                   (vec 1 "" (cat "a64_hal_leaves.S assemble failed: " (at r-as 2))))
+                 ((not (check-block-opcodes hal-o)) (vec 1 "" "block completion opcode check failed"))
                  ((not (fx= (verify-undef-refs (list "a64_s1_cap_act" "a64_mmu_pte_act" "cap_mldsa65_verify")
                               (elf-parse-all-syms (read-file hal-o)) "kcore") 0))
                   (vec 1 "" "missing kcore references"))
