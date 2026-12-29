@@ -17,11 +17,22 @@
 ;;; rt_wave_mods/rt_w4d_fa4_shm_rq_leaves.aln (w4d_shm_*). The harness output was
 ;;; diffed twice and matched byte for byte; the harness itself was deleted
 ;;; before commit, and its outputs are pinned below.
-;;; Rows marked [C] compare a shipped Alien call against its pinned C value,
-;;; so a change on either side fails loudly. Rows marked [A] assert Alien-only
-;;; contracts with no shipped C twin. Test-local helpers only format bytes
-;;; for comparison; they implement no parser, clamp, or header logic, and no
-;;; row transcribes a literal without a shipped twin.
+;;; Rows marked [C] verify a shipped Alien call against a pinned C value
+;;; captured offline, so a change on either side fails without invoking C
+;;; at test time. Rows marked [A] assert Alien-only contracts with no shipped
+;;; C twin, including diagnostic text checked as literal expectations.
+;;; Test-local helpers only format bytes for comparison; they implement no
+;;; parser, clamp, or header logic. The short-request
+;;; plus bad-dtype precedence row follows the check order in
+;;; w4d_shm_check_upload itself, which refuses a request below 12 bytes
+;;; before it reads the dtype byte.
+;;;
+;;; The suite runs only on Linux on x86-64 or aarch64, because
+;;; wire.transport pins the open flags and struct offsets for those ABIs.
+;;; It checks the uname sysname and machine before it touches the transport,
+;;; so it refuses any other host by name rather than guessing flags or
+;;; offsets for it. The check verifies the Linux kernel ABI names only and
+;;; does not distinguish libc flavors.
 ;;;
 ;;; Deliberate deviations kept on purpose (Alien is the contract owner):
 ;;;   - C parse wrappers using strlen truncate at an embedded NUL ("7" before
@@ -110,55 +121,71 @@
              (s (if (eq (at r 0) 'err) (rep-str "t" 600) (or (at r 1) ""))))
         (if (equal s "") "/tmp" s)))))
 
-;; Private directory under $TMPDIR via mkdtemp; empty when creation fails.
-;; The template length is guarded before mkdtemp: a 512-byte read cap means a
-;; template of 512 or more bytes could create a directory whose name no read
-;; can return, leaving it behind with no cleanup installed. Refusing upfront
-;; keeps every path leak-free.
-(def- make-private-dir ((prefix str)) -> str (!ffi !try)
+;; Private directory under $TMPDIR via mkdtemp, as (status . dir): 0 means
+;; the directory exists, 1 means the template is too long, 2 means the
+;; template allocation failed, and 3 means mkdtemp failed. The length guard
+;; runs before mkdtemp because the 512-byte read cap cannot return a name of
+;; 512 or more bytes plus its NUL. Creating such a directory would leave it
+;; behind with no name to clean up by, so refusing upfront is the only
+;; leak-free answer. Keeping the causes apart also lets the caller name the
+;; real failure instead of blaming every refusal on mkdtemp.
+(def- make-private-dir ((prefix str)) -> (pair i64 str) (!ffi !try)
   (let* ((tmpl (cat (tmp-base) "/" prefix "XXXXXX"))
          (n (len tmpl)))
-    (if (fx>= n 512) ""
+    (if (fx>= n 512) (cons 1 "")
       (let ((buf (c-malloc (fx+ n 1))))
-        (if (fx= buf 0) ""
+        (if (fx= buf 0) (cons 2 "")
           (progn (ffi-write-bytes buf n tmpl)
                  (ffi-write-u8 buf n 0)
                  (let ((made (c-mkdtemp buf)))
-                   (if (fx= made 0) (progn (c-free buf) "")
+                   (if (fx= made 0) (progn (c-free buf) (cons 3 ""))
                      (let ((dir (or (ffi-read-cstr made 512) "")))
                        (c-free buf)
-                       dir)))))))))
+                       (cons 0 dir))))))))))
 
-;; Unprivileged host kind for O_NOFOLLOW, matching wire.transport.
-(def- host-is-a64 () -> bool !ffi
-  (let* ((ub (c-malloc 1024)))
-    (if (fx= ub 0) nil
-      (let ((rc (c-uname ub)))
-        (if (fx= rc 0)
-          (let ((machine (or (ffi-read-cstr (u64+ ub 260) 65) "")))
-            (progn (c-free ub) (equal machine "aarch64")))
-          (progn (c-free ub) nil))))))
-
-;; True on Darwin, from sysname at offset 0 of struct utsname.
-(def- host-is-darwin () -> bool !ffi
-  (let* ((ub (c-malloc 1024)))
-    (if (fx= ub 0) nil
-      (let ((rc (c-uname ub)))
-        (if (fx= rc 0)
-          (let ((sys (or (ffi-read-cstr ub 65) "")))
-            (progn (c-free ub) (equal sys "Darwin")))
-          (progn (c-free ub) nil))))))
-
-;; O_RDONLY | O_NOFOLLOW | O_CLOEXEC for the readback open. Linux x86-64
-;; uses 131072 for NOFOLLOW, Linux aarch64 uses 32768, and Darwin uses 256
-;; for NOFOLLOW with 16777216 for CLOEXEC; CLOEXEC is 524288 on Linux.
-(def- read-flags () -> i64 !ffi
+;; Diagnostic for a nonzero make-private-dir status. A length refusal names
+;; TMPDIR and the 511-byte template limit, since mkdtemp never ran there.
+(def- private-dir-error ((status i64)) -> str
   (cond
-    ((host-is-darwin) 16777472)
-    ((host-is-a64) 557056)
-    (t 655360)))
+    ((fx= status 1)
+     "wire-oracle: TMPDIR too long: private directory template exceeds 511 bytes")
+    ((fx= status 2) "wire-oracle: private directory template allocation failed")
+    ((fx= status 3) "wire-oracle: mkdtemp failed")
+    (t (cat "wire-oracle: private directory failed with status " (str status)))))
 
-;; O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC for exclusive files.
+;; True on Linux aarch64 and false on Linux x86-64. Any other sysname or
+;; machine fails by name, because wire.transport pins Linux x86-64 and Linux
+;; aarch64 open flags and struct offsets. The uname check verifies Linux and
+;; the machine name only and does not distinguish glibc from musl or probe
+;; any other operating system beyond refusing it. Linux puts machine at
+;; offset 260, four 65-byte fields in.
+(def- host-is-a64 () -> bool !ffi
+  (let ((ub (c-malloc 2048)))
+    (if (fx= ub 0)
+      (error "wire-oracle: uname buffer allocation failed")
+      (let ((rc (c-uname ub)))
+        (if (not (fx= rc 0))
+          (progn (c-free ub) (error "wire-oracle: uname failed"))
+          (let ((sys (or (ffi-read-cstr ub 256) "")))
+            (if (not (equal sys "Linux"))
+              (progn
+                (c-free ub)
+                (error (cat "wire-oracle: Linux on x86-64 or aarch64 only, got " sys)))
+              (let ((machine (or (ffi-read-cstr (ffi-ptr-add ub 260) 65) "")))
+                (c-free ub)
+                (cond
+                  ((equal machine "aarch64") t)
+                  ((equal machine "x86_64") nil)
+                  (t (error (cat "wire-oracle: Linux on x86-64 or aarch64 only, got Linux "
+                                 machine))))))))))))
+
+;; O_RDONLY | O_NOFOLLOW | O_CLOEXEC for the readback open. O_NOFOLLOW is
+;; 131072 on x86-64 and 32768 on aarch64, while O_CLOEXEC is 524288 on both.
+(def- read-flags () -> i64 !ffi
+  (if (host-is-a64) 557056 655360))
+
+;; O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC for exclusive files,
+;; matching the exclusive job in wire.transport.
 (def- excl-flags () -> i64 !ffi
   (if (host-is-a64) 557250 655554))
 
@@ -184,13 +211,32 @@
                        (c-unlink path)
                        (if (fx< rfd 0) -1 rfd))))))))))
 
-;; Best-effort removal of the private directory and its known files.
-(def- cleanup-dir ((dir str)) -> i64 !ffi
+;; Removes the private directory's known files, then the directory itself.
+;; The suite creates no socket, so those three names are everything a check
+;; can leave behind. A nonzero rmdir names what still sits inside, so a
+;; leaked file can't pass as a clean run. Callers run this under xa-try and
+;; combine the outcome with the body outcome, so a body failure stays first
+;; even when cleanup also fails.
+(def- cleanup-dir ((dir str)) -> i64 (!ffi !fs-ro)
   (progn (c-unlink (cat dir "/linebuf.bin"))
          (c-unlink (cat dir "/rpc.shm"))
          (c-unlink (cat dir "/b1"))
-         (c-rmdir dir)
-         0))
+         (let ((rc (c-rmdir dir)))
+           (if (fx= rc 0) 0
+             (error (cat "wire-oracle: A/cleanup/rmdir: rmdir returned " (str rc)
+                         ", entries " (format-sexp (sys-readdir dir))))))))
+
+;; Combines a body xa-try outcome with a cleanup xa-try outcome. The body
+;; outcome decides the check count or the first failure. A cleanup failure
+;; is raised only when the body succeeded, except that when both fail the
+;; combined error starts with the body error and appends the cleanup detail.
+(def- rethrow-combined ((body any) (clean any)) -> any
+  (cond
+    ((and (eq (at body 0) 'err) (eq (at clean 0) 'err))
+     (error (cat (str (at body 1)) " [cleanup: " (str (at clean 1)) "]")))
+    ((eq (at body 0) 'err) (error (str (at body 1))))
+    ((eq (at clean 0) 'err) (error (str (at clean 1))))
+    (t (at body 1))))
 
 ;; Saved TMPDIR value or nil when unset. Reads with a 4096 cap under xa-try
 ;; so a hostile long value never traps the saver itself.
@@ -234,92 +280,179 @@
               (error (cat "wire-oracle: A/tmpdir/mkdir3: " p3))))
       (t p3))))
 
-;; 78-byte existing TMPDIR must allow make-private-dir. Swaps TMPDIR under
-;; unwind-protect, removes the private dir and the 78-byte parent checking
-;; rmdir codes, and restores TMPDIR even when a check fails.
+;; 78-byte existing TMPDIR must allow make-private-dir. Swaps TMPDIR,
+;; removes the private dir and the 78-byte parent checking rmdir codes,
+;; and restores TMPDIR even when a check fails. The body outcome stays
+;; first when both body and cleanup fail.
 (def- tmpdir-success-78 () -> i64 (!io !try !ffi !fs-ro)
   (let* ((tdir (make-tmpdir-78))
-         (old (tmpdir-save-old)))
-    (unwind-protect
-      (let ((setrc (c-setenv "TMPDIR" tdir 1)))
-        (if (not (fx= setrc 0))
-          (error "wire-oracle: A/tmpdir78/setenv")
-          (let ((got (make-private-dir "wire-oracle-")))
-            (if (equal got "")
-              (error "wire-oracle: A/tmpdir78/refused")
-              (let ((rm1 (c-rmdir got)))
-                (+ (same "A/tmpdir78/len" (len tdir) 78)
-                   (same "A/tmpdir78/rm-private" rm1 0)))))))
-      (progn (tmpdir-restore-old old)
-             (if (not (fx= (c-rmdir tdir) 0))
-               (error "wire-oracle: A/tmpdir78/rmdir") 0)))))
+         (old (tmpdir-save-old))
+         (body (xa-try (lambda ()
+                         (let ((setrc (c-setenv "TMPDIR" tdir 1)))
+                           (if (not (fx= setrc 0))
+                             (error "wire-oracle: A/tmpdir78/setenv")
+                             (let* ((made (make-private-dir "wire-oracle-"))
+                                    (got (cdr made)))
+                               (if (not (fx= (car made) 0))
+                                 (error (cat "wire-oracle: A/tmpdir78/refused status "
+                                             (str (car made))))
+                                 (let ((rm1 (c-rmdir got)))
+                                   (+ (same "A/tmpdir78/len" (len tdir) 78)
+                                      (same "A/tmpdir78/private-len" (len got) 97)
+                                      (same "A/tmpdir78/rm-private" rm1 0))))))))))
+         (clean (xa-try (lambda ()
+                          (progn (tmpdir-restore-old old)
+                                 (if (not (fx= (c-rmdir tdir) 0))
+                                   (error "wire-oracle: A/tmpdir78/rmdir") 0))))))
+    (rethrow-combined body clean)))
 
 ;; Existing n-byte TMPDIR (407 + last-n) must allow make-private-dir.
-;; Removes the private dir plus all three levels checking rmdir codes.
+;; Removes the private dir plus all three levels checking rmdir codes. The
+;; body outcome stays first when both body and cleanup fail.
 (def- tmpdir-success-3 ((last-n i64) (want-len i64) (label str)) -> i64 (!io !try !ffi !fs-ro)
   (let* ((tdir (make-tmpdir-3 last-n))
-         (old (tmpdir-save-old)))
-    (unwind-protect
-      (let ((setrc (c-setenv "TMPDIR" tdir 1)))
-        (if (not (fx= setrc 0))
-          (error (cat "wire-oracle: " label "/setenv"))
-          (let ((got (make-private-dir "wire-oracle-")))
-            (if (equal got "")
-              (error (cat "wire-oracle: " label "/refused"))
-              (let ((rm1 (c-rmdir got)))
-                (+ (same (cat label "/len") (len tdir) want-len)
-                   (same (cat label "/rm-private") rm1 0)))))))
-      (progn
-        (tmpdir-restore-old old)
-        (let ((p2 (sub tdir 0 406))
-              (p1 (sub tdir 0 205)))
-          (cond
-            ((not (fx= (c-rmdir tdir) 0))
-             (error (cat "wire-oracle: " label "/rmdir3")))
-            ((not (fx= (c-rmdir p2) 0))
-             (error (cat "wire-oracle: " label "/rmdir2")))
-            ((not (fx= (c-rmdir p1) 0))
-             (error (cat "wire-oracle: " label "/rmdir1")))
-            (t 0)))))))
+         (old (tmpdir-save-old))
+         (body (xa-try (lambda ()
+                         (let ((setrc (c-setenv "TMPDIR" tdir 1)))
+                           (if (not (fx= setrc 0))
+                             (error (cat "wire-oracle: " label "/setenv"))
+                             (let* ((made (make-private-dir "wire-oracle-"))
+                                    (got (cdr made)))
+                               (if (not (fx= (car made) 0))
+                                 (error (cat "wire-oracle: " label "/refused status "
+                                             (str (car made))))
+                                 (let ((rm1 (c-rmdir got)))
+                                   (+ (same (cat label "/len") (len tdir) want-len)
+                                      (same (cat label "/private-len") (len got)
+                                            (fx+ want-len 19))
+                                      (same (cat label "/rm-private") rm1 0))))))))))
+         (clean (xa-try (lambda ()
+                          (progn
+                            (tmpdir-restore-old old)
+                            (let ((p2 (sub tdir 0 406))
+                                  (p1 (sub tdir 0 205)))
+                              (cond
+                                ((not (fx= (c-rmdir tdir) 0))
+                                 (error (cat "wire-oracle: " label "/rmdir3")))
+                                ((not (fx= (c-rmdir p2) 0))
+                                 (error (cat "wire-oracle: " label "/rmdir2")))
+                                ((not (fx= (c-rmdir p1) 0))
+                                 (error (cat "wire-oracle: " label "/rmdir1")))
+                                (t 0))))))))
+    (rethrow-combined body clean)))
 
 ;; Long existing TMPDIR (407 + last-n) must refuse before mkdtemp and leave
 ;; its listing equal. Restores TMPDIR and removes all three levels checking
-;; rmdir codes under unwind-protect.
+;; rmdir codes. The body outcome stays first when both body and cleanup
+;; fail, so a refusal stays visible even if a created private directory
+;; makes the first rmdir fail and leaves the parents behind.
 (def- tmpdir-refusal-3 ((last-n i64) (want-len i64) (label str)) -> i64 (!io !try !ffi !fs-ro)
   (let* ((tdir (make-tmpdir-3 last-n))
-         (old (tmpdir-save-old)))
-    (unwind-protect
-      (let ((setrc (c-setenv "TMPDIR" tdir 1)))
-        (if (not (fx= setrc 0))
-          (error (cat "wire-oracle: " label "/setenv"))
-          (let* ((before (sys-readdir tdir))
-                 (got (make-private-dir "wire-oracle-"))
-                 (after (sys-readdir tdir)))
-            (+ (same (cat label "/len") (len tdir) want-len)
-               (same (cat label "/refused") got "")
-               (same (cat label "/no-leak") after before)))))
-      (progn
-        (tmpdir-restore-old old)
-        (let ((p2 (sub tdir 0 406))
-              (p1 (sub tdir 0 205)))
-          (cond
-            ((not (fx= (c-rmdir tdir) 0))
-             (error (cat "wire-oracle: " label "/rmdir3")))
-            ((not (fx= (c-rmdir p2) 0))
-             (error (cat "wire-oracle: " label "/rmdir2")))
-            ((not (fx= (c-rmdir p1) 0))
-             (error (cat "wire-oracle: " label "/rmdir1")))
-            (t 0)))))))
+         (old (tmpdir-save-old))
+         (body (xa-try (lambda ()
+                         (let ((setrc (c-setenv "TMPDIR" tdir 1)))
+                           (if (not (fx= setrc 0))
+                             (error (cat "wire-oracle: " label "/setenv"))
+                             (let* ((before (sys-readdir tdir))
+                                    (got (make-private-dir "wire-oracle-"))
+                                    (after (sys-readdir tdir)))
+                               (+ (same (cat label "/len") (len tdir) want-len)
+                                  (same (cat label "/refused") got (cons 1 ""))
+                                  (same (cat label "/no-leak") after before))))))))
+         (clean (xa-try (lambda ()
+                          (progn
+                            (tmpdir-restore-old old)
+                            (let ((p2 (sub tdir 0 406))
+                                  (p1 (sub tdir 0 205)))
+                              (cond
+                                ((not (fx= (c-rmdir tdir) 0))
+                                 (error (cat "wire-oracle: " label "/rmdir3")))
+                                ((not (fx= (c-rmdir p2) 0))
+                                 (error (cat "wire-oracle: " label "/rmdir2")))
+                                ((not (fx= (c-rmdir p1) 0))
+                                 (error (cat "wire-oracle: " label "/rmdir1")))
+                                (t 0))))))))
+    (rethrow-combined body clean)))
+
+;; Too-long TMPDIR must refuse with status 1 before mkdtemp runs, and the
+;; diagnostic must name the length cause, not mkdtemp.
+(def- diag-too-long () -> i64 (!io !try !ffi !fs-ro)
+  (let* ((old (tmpdir-save-old))
+         (body (xa-try (lambda ()
+                         (let ((setrc (c-setenv "TMPDIR" (rep-str "a" 600) 1)))
+                           (if (not (fx= setrc 0))
+                             (error "wire-oracle: A/tmpdir/diag-too-long/setenv")
+                             (let ((got (make-private-dir "wire-oracle-")))
+                               (+ (same "A/tmpdir/diag-too-long/status" (car got) 1)
+                                  (same "A/tmpdir/diag-too-long/diag"
+                                        (private-dir-error (car got))
+                                        "wire-oracle: TMPDIR too long: private directory template exceeds 511 bytes"))))))))
+         (clean (xa-try (lambda () (tmpdir-restore-old old)))))
+    (rethrow-combined body clean)))
+
+;; TMPDIR pointing at a missing directory must fail mkdtemp with status 3
+;; and the mkdtemp diagnostic, not the length diagnostic. Returning the
+;; length status here must fail.
+(def- diag-missing-dir () -> i64 (!io !try !ffi !fs-ro)
+  (let* ((old (tmpdir-save-old))
+         (missing (cat "/tmp/wire-oracle-missing-" (str (tr/daemon-pid))))
+         (body (xa-try (lambda ()
+                         (let ((setrc (c-setenv "TMPDIR" missing 1)))
+                           (if (not (fx= setrc 0))
+                             (error "wire-oracle: A/tmpdir/diag-missing/setenv")
+                             (let ((got (make-private-dir "wire-oracle-")))
+                               (+ (same "A/tmpdir/diag-missing/status" (car got) 3)
+                                  (same "A/tmpdir/diag-missing/diag"
+                                        (private-dir-error (car got))
+                                        "wire-oracle: mkdtemp failed"))))))))
+         (clean (xa-try (lambda () (tmpdir-restore-old old)))))
+    (rethrow-combined body clean)))
+
+;; Unset TMPDIR must fall back to /tmp and create the private directory
+;; there, distinct from both refusal causes above.
+(def- diag-unset () -> i64 (!io !try !ffi !fs-ro)
+  (let* ((old (tmpdir-save-old))
+         (body (xa-try (lambda ()
+                         (if (not (fx= (c-unsetenv "TMPDIR") 0))
+                           (error "wire-oracle: A/tmpdir/diag-unset/unsetenv")
+                           (let* ((got (make-private-dir "wire-oracle-"))
+                                  (rm (if (fx= (car got) 0) (c-rmdir (cdr got)) -1)))
+                             (+ (same "A/tmpdir/diag-unset/status" (car got) 0)
+                                (same "A/tmpdir/diag-unset/prefix" (sub (cdr got) 0 5) "/tmp/")
+                                (same "A/tmpdir/diag-unset/rmdir" rm 0)))))))
+         (clean (xa-try (lambda () (tmpdir-restore-old old)))))
+    (rethrow-combined body clean)))
+
+;; Diagnostics name their own cause, so a length refusal can't read as an
+;; mkdtemp failure and a missing-parent mkdtemp failure can't read as a
+;; length refusal. The length and missing cases call make-private-dir under
+;; the real TMPDIR values, so swapping the returned status fails here. The
+;; allocation mapping can't be forced, so it stays a direct text check.
+(def- private-dir-diagnostics () -> i64 (!io !try !ffi !fs-ro)
+  (+ (diag-too-long)
+     (diag-missing-dir)
+     (diag-unset)
+     (same "A/tmpdir/diag-alloc" (private-dir-error 2)
+           "wire-oracle: private directory template allocation failed")
+     (same "A/tmpdir/diag-unknown" (private-dir-error 9)
+           "wire-oracle: private directory failed with status 9")))
 
 ;; Long-TMPDIR guard: fixed-length TMPDIRs under /tmp refuse or succeed
-;; without depending on the caller's TMPDIR length. A 78-byte and a 485-byte
-;; TMPDIR must succeed; 493 bytes (493 + 19 == 512) is the exact refusal
-;; boundary; 512 and 600 bytes must refuse cleanly instead of trapping on an
-;; unterminated C string. Every TMPDIR swap runs under unwind-protect with
-;; rmdir codes checked, so nothing leaks even on error.
-(def- tmpdir-guard-no-leak ((dir str)) -> i64 (!io !try !ffi !fs-ro)
-  (+ (tmpdir-success-78)
+;; without depending on the caller's TMPDIR length. The template appends 19
+;; bytes (a slash, "wire-oracle-" and "XXXXXX"), so a 492-byte TMPDIR gives
+;; a 511-byte template whose NUL is the last byte the 512-byte read can see,
+;; while 493 bytes gives 512 and is the first refusal. Pinning both sides
+;; means moving the cap by even one byte fails here. Shorter cases plus 512-
+;; and 600-byte refusals cover the ordinary path and the unterminated-string
+;; trap. Every TMPDIR swap restores TMPDIR and removes the created levels
+;; with checked rmdir codes. The body outcome stays first when both body and
+;; cleanup fail, so a refusal stays visible even if a created private
+;; directory makes a rmdir fail and leaves the parents behind.
+(def- tmpdir-guard-no-leak () -> i64 (!io !try !ffi !fs-ro)
+  (+ (private-dir-diagnostics)
+     (tmpdir-success-78)
      (tmpdir-success-3 78 485 "A/tmpdir485")
+     (tmpdir-success-3 85 492 "A/tmpdir492")
      (tmpdir-refusal-3 86 493 "A/tmpdir493")
      (tmpdir-refusal-3 105 512 "A/tmpdir512")
      (tmpdir-refusal-3 193 600 "A/tmpdir600")))
@@ -448,6 +581,12 @@
      (upchk-code-only "C/up/short" (c/check-upload (up-head 0 2) 11) -1)
      (upchk-code-only "C/up/mismatch" (c/check-upload (up-head 0 2) 21) -4)
      (upchk-code-only "C/up/baddt" (c/check-upload (up-head 10 1) 13) -2)
+     ;; A request that is both short and bad-dtype is truncated, never an
+     ;; unknown dtype: w4d_shm_check_upload refuses req_len below 12 before
+     ;; it reads the dtype byte, and the C caller maps -1 and -2 to different
+     ;; wire text. Swapping those checks answers -2 here.
+     (upchk-code-only "C/up/short-baddt" (c/check-upload (up-head 10 1) 11) -1)
+     (upchk-code-only "C/up/short-baddt255" (c/check-upload (up-head 255 1) 11) -1)
      (upchk "C/up/bool" (c/check-upload (up-head 6 3) 15) 0 6 3 3)
      (upchk "C/up/f64" (c/check-upload (up-head 1 1) 20) 0 1 1 8)
      (upchk-code-only "C/up/f64short" (c/check-upload (up-head 1 1) 12) -4)
@@ -721,9 +860,6 @@
 
 ;; C init bytes for a 65536 header (flags 2 in C, 10 in Alien); geometry must
 ;; agree byte for byte apart from that deliberately extended word.
-(def- A-hdr-bytes ((base i64)) -> str (!ffi)
-  (hexptr base 64 0))
-
 (def- ring-header-exact ((base i64)) -> i64 (!ffi)
   (+ (same "A/hdr/magic-lo" (ffi-read-u32 base 0) 1313620312)
      (same "A/hdr/magic-hi" (ffi-read-u32 base 4) 827148371)
@@ -737,7 +873,7 @@
      (same "A/hdr/req-len" (ffi-atomic-load-acq-u32 base 36) 0)
      (same "A/hdr/resp-seq" (ffi-atomic-load-acq-u32 base 44) 0)
      (same "A/hdr/resp-len" (ffi-atomic-load-acq-u32 base 48) 0)
-     (same "A/hdr/bytes" (A-hdr-bytes base)
+     (same "A/hdr/bytes" (hexptr base 64 0)
            (cat "58414c4e53484d31020000000a00000040000000000001004000010000000100"
                 "0000000000000000000000000000000000000000000000000000000000000000"))))
 
@@ -856,7 +992,7 @@
                  (C-parse-i64)
                  (C-parse-int)
                  (C-parse-f64)
-                 (tmpdir-guard-no-leak dir)
+                 (tmpdir-guard-no-leak)
                  (wire-line-reader dir)
                  (wire-line-adversarial dir)
                  (wire-line-cr-and-priority dir)
@@ -864,16 +1000,31 @@
                  (wire-line-pipelined dir)))
            (ring-ok (ring-exchange dir))
            (blob-ok (blob-smoke dir)))
-      (+ n ring-ok blob-ok)))
+      ;; Every row unlinks what it made, so the directory must be empty
+      ;; before cleanup runs. The directory is checked with lstat before
+      ;; the listing, so a missing directory cannot read as an empty one.
+      ;; Cleanup still removes the known names on the error path, where
+      ;; this check never gets a chance to run.
+      (+ n ring-ok blob-ok
+         (check "A/cleanup/dir-exists" (not (null (sys-lstat dir))))
+         (check "A/cleanup/dir-is-dir"
+                (let ((st (sys-lstat dir)))
+                  (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))))
+         (same "A/cleanup/no-leak" (sys-readdir dir) nil))))
 
+;; Checks the host first, then runs the rows and the cleanup separately.
+;; The cleanup therefore runs whether the rows pass, a check fails, or a
+;; call traps, and the pass line prints only after the checked rmdir
+;; inside it has succeeded. The body outcome stays first when both fail.
 (def xa-cli-main () -> i64 (!io !try !ffi !fs-ro)
+  (host-is-a64)
   (tr/install-daemon-signals!)
-  (let ((dir (make-private-dir "wire-oracle-")))
-    (if (equal dir "")
-      (error "wire-oracle: mkdtemp failed")
-      (let ((out (xa-try (lambda () (run-wire-oracle dir)))))
-        (cleanup-dir dir)
-        (if (eq (at out 0) 'err)
-          (error (at out 1))
-          (progn (print (cat "[PASS] wire oracle: " (str (at out 1)) " checks"))
-                 0))))))
+  (let ((made (make-private-dir "wire-oracle-")))
+    (if (not (fx= (car made) 0))
+      (error (private-dir-error (car made)))
+      (let* ((dir (cdr made))
+             (body (xa-try (lambda () (run-wire-oracle dir))))
+             (clean (xa-try (lambda () (cleanup-dir dir))))
+             (n (rethrow-combined body clean)))
+        (print (cat "[PASS] wire oracle: " (str n) " checks"))
+        0))))
