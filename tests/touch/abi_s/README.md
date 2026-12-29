@@ -2,8 +2,10 @@
 
 `tests/touch/abi_objs.aln` builds all native test adapters. Call
 `objects(modes, target, directory)` from a runner; the parent directory must
-exist. Each call creates a private child. Compiler failures remove that child;
+exist. Each call creates a private child. A failed build removes that child;
 the caller owns parent cleanup and separately links the engine and driver.
+The builder finds the repository root at or above the current folder and uses
+absolute paths, so a suite may start in any folder of the repository.
 `objects-opt` selects `-O2` or `-Os`. `sha256-objects` serves tagged drivers that
 already link the codec and provide their own slots. `cli-main` returns the
 object paths as JSON.

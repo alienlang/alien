@@ -6,7 +6,26 @@
   (import sjson :as json)
   (import touch.layout_build :as layout)
   (import touch.proto_ids :as pid)
-  (export objects objects-opt sha256-objects host-target phase0-object anim-source cli-main)
+  (export objects objects-opt sha256-objects host-target phase0-object anim-source cli-main in-root start-at-root)
+
+  ;; The nearest folder at or above dir that holds this file, or an empty string.
+  (def- root-above ((dir str)) -> str !fs-ro
+    (let ((up (sh/dirname dir)))
+      (cond ((sh/file-p (sh/path-join dir "tests/touch/abi_objs.aln")) dir)
+            ((equal up dir) "")
+            (t (root-above up)))))
+
+  ;; Every compiler and source path below starts here, so a suite may run in any folder of the repository.
+  (def- root () -> str !fs-ro
+    (let* ((dir (or (sh/cwd) "/")) (found (root-above dir)))
+      (if (equal found "") (error (cat "Touch test ABI: start inside the repository, " dir " is outside")) found)))
+
+  ;; The absolute path of a file that the repository names.
+  (def in-root ((path str)) -> str !fs-ro (sh/path-join (root) path))
+
+  ;; For a runner whose own commands use paths relative to the root: say so instead of failing at the first of them.
+  (def start-at-root ((what str)) -> i64 !fs-ro
+    (let ((dir (root))) (if (equal (sh/cwd) dir) 0 (error (cat what ": start in the repository root, " dir)))))
 
   ;; The caller supplies the existing parent; mktemp atomically allocates a private child.
   (def- private-dir ((parent str)) -> str (!exec !fs-ro)
@@ -15,6 +34,13 @@
            (out (at r 1)))
       (if (and (= (at r 0) 0) (> (len out) 1)) (sub out 0 (- (len out) 1))
         (error (cat "Touch test ABI mktemp: " (at r 2))))))
+
+  ;; Only a finished build keeps its private child. Any error on the way removes the child, never the caller's parent.
+  (def- in-child ((parent str) (build (fn (str) (list str) (!exec !fs !fs-ro)))) -> (list str) (!exec !fs !fs-ro)
+    (let* ((dir (private-dir parent)) (done (sh/path-join dir "finished")))
+      (unwind-protect
+        (let ((objs (funcall build dir))) (write-file done "") objs)
+        (if (sh/file-p done) nil (sh/exec-cmd (list "rm" "-rf" "--" dir) "")))))
 
   ;; Use the same native target as the caller's C compiler on the supported hosts.
   (def host-target () -> str !exec
@@ -25,27 +51,24 @@
             ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
             (t (error (cat "unsupported Touch test ABI host: " os "/" arch))))))
 
-  ;; A compiler failure removes only the builder's private child, never a caller's fault directory.
+  ;; Return the object of a successful command, or fail with everything that the compiler said.
   (def- checked ((args (list str)) (obj str)) -> str !exec
-    (let ((r (sh/exec-cmd args "")) (dir (sh/dirname obj)))
-      (if (= (at r 0) 0) obj
-        (progn
-          (if (s/starts-with (sh/basename dir) "touch-abi.") (sh/exec-cmd (list "rm" "-rf" "--" dir) "") nil)
-          (error (cat "Touch test ABI " obj ":\n" (at r 1) (at r 2)))))))
+    (let ((r (sh/exec-cmd args "")))
+      (if (= (at r 0) 0) obj (error (cat "Touch test ABI " obj ":\n" (at r 1) (at r 2))))))
 
   ;; Keep each leaf's required opt-ins explicit. Address imports cannot use --verify-ir.
-  (def- compile-leaf ((target str) (opt str) (file str) (flags (list str)) (obj str)) -> str !exec
-    (checked (append (list "build/alien" "--target" target opt) flags (list "--file" file "--out-obj" obj)) obj))
+  (def- compile-leaf ((target str) (opt str) (file str) (flags (list str)) (obj str)) -> str (!exec !fs-ro)
+    (checked (append (list (in-root "build/alien") "--target" target opt) flags (list "--file" file "--out-obj" obj)) obj))
 
   ;; Only composed or mode-dependent sources need to pass through the scratch directory.
-  (def- emit ((target str) (opt str) (dir str) (stem str) (src str) (flags (list str))) -> str (!exec !fs)
+  (def- emit ((target str) (opt str) (dir str) (stem str) (src str) (flags (list str))) -> str (!exec !fs !fs-ro)
     (let ((base (sh/path-join dir stem)))
       (write-file (cat base ".als") src)
       (compile-leaf target opt (cat base ".als") flags (cat base ".o"))))
 
   ;; Report the path when an adapter source file is missing.
   (def- source ((name str)) -> str !fs-ro
-    (let ((path (cat "tests/touch/abi_s/" name ".als")))
+    (let ((path (in-root (cat "tests/touch/abi_s/" name ".als"))))
       (if (sh/file-p path) (cat (read-file path) "\n") (error (cat "missing Touch test ABI source: " path)))))
 
   ;; Allow exactly C identifiers in mode operands before inserting them into an Alien-S string.
@@ -225,7 +248,7 @@
   ;; Core values share the engine's layouts; these other leaves need no runtime headers.
   (def- hosted ((modes (list str)) (target str) (opt str) (dir str)) -> (list str) (!exec !fs !fs-ro)
     (let* ((vtables (vtables-source modes))
-           (layouts (read-file "ext/touch/core/am_layouts.als"))
+           (layouts (read-file (in-root "ext/touch/core/am_layouts.als")))
            (ffi '("--allow-extern-c" "--verify-ir"))
            (threaded (if (member "pthread" modes) t nil)))
       (append
@@ -333,8 +356,8 @@
 
   ;; Select the current value, VM and codec bodies behind the canonical layouts.
   (def- phase-source ((adapters str)) -> str !fs-ro
-    (let* ((core "ext/touch/core/")
-           (protocol (parse-lisp (read-file "lib/touch/am_core_leaf_s.aln")))
+    (let* ((core (in-root "ext/touch/core/"))
+           (protocol (parse-lisp (read-file (in-root "lib/touch/am_core_leaf_s.aln"))))
            (forms (append (parse-lisp (read-file (cat core "am_vm_leaf_s.als")))
                           (parse-lisp (read-file (cat core "am_rt_leaf_s.als")))
                           (parse-lisp (read-file (cat core "am_codec_leaf_s.als"))) protocol))
@@ -357,8 +380,8 @@
   (def- phase-zero ((modes (list str)) (target str) (opt str) (dir str)) -> (list str) (!exec !fs !fs-ro)
     (let ((codec (sh/path-join dir "codec.o")))
       (append (list (phase0-object modes target opt dir "phase0" (source "phase0"))
-                    (checked (layout/args "." (list "build/alien" "--target" target "--hidden" opt "--verify-ir"
-                                                    "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)) codec))
+                    (checked (layout/args (root) (list (in-root "build/alien") "--target" target "--hidden" opt "--verify-ir"
+                                                       "--file" (in-root "ext/touch/core/am_codec_leaf_s.als") "--out-obj" codec)) codec))
               (if (member "release" modes) nil
                 (list (emit target opt dir "phase0_dev" (source "phase0_dev") '("--allow-extern-c" "--verify-ir"))))
               (list (emit target opt dir "core_codec" (source "core_codec") '("--allow-extern-c" "--verify-ir"))))))
@@ -384,13 +407,13 @@
           '("--allow-extern-c" "--verify-ir")))
 
   ;; The freestanding tagged tests already link the codec and provide their own tagged slots.
-  (def- sha256 ((target str) (opt str) (dir str)) -> str !exec
-    (compile-leaf target opt "tests/touch/abi_s/core_sha256.als" '("--allow-extern-c" "--verify-ir")
+  (def- sha256 ((target str) (opt str) (dir str)) -> str (!exec !fs-ro)
+    (compile-leaf target opt (in-root "tests/touch/abi_s/core_sha256.als") '("--allow-extern-c" "--verify-ir")
                   (sh/path-join dir "core_sha256.o")))
 
   ;; Return the single adapter object for drivers that already build the codec.
-  (def sha256-objects ((target str) (dir str)) -> (list str) (!exec !fs-ro)
-    (list (sha256 target "-O2" (private-dir dir))))
+  (def sha256-objects ((target str) (dir str)) -> (list str) (!exec !fs !fs-ro)
+    (in-child dir (lambda ((build str)) -> (list str) (list (sha256 target "-O2" build)))))
 
   ;; The caller links the usual engine and test leaves, and owns the entire existing parent directory.
   (def objects ((modes (list str)) (target str) (dir str)) -> (list str) (!exec !fs !fs-ro)
@@ -406,13 +429,12 @@
       (if (and (not (libc-target? target))
                (or (member "posix" modes) (not (or (member "phase0" modes) (member "only-anim" modes)))))
         (error (cat "Touch test ABI requires a supported Linux or Apple host libc: " target)) nil)
-      (let* ((build (private-dir dir))
-             (core (cond ((member "only-anim" modes) nil)
-                         ((member "phase0" modes) (phase-zero modes target opt build))
-                         (t (hosted modes target opt build)))))
-        (append core
+      (in-child dir (lambda ((build str)) -> (list str)
+        (append (cond ((member "only-anim" modes) nil)
+                      ((member "phase0" modes) (phase-zero modes target opt build))
+                      (t (hosted modes target opt build)))
                 (if (member "posix" modes) (list (posix-object target opt build)) nil)
-                (if (member "anim" modes) (list (anim-object target opt build)) nil)))))
+                (if (member "anim" modes) (list (anim-object target opt build)) nil))))))
 
   ;; JSON transport lets other test roots use this same builder without importing test modules into tools.
   (def cli-main ((target str) (directory str) (modes (list str))) -> str (!fs !fs-ro !exec)

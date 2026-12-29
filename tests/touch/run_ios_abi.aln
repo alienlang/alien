@@ -118,6 +118,7 @@
 
 ;; No new C is emitted. Both helpers and their mutants use native Alien objects.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (abi/start-at-root "run_ios_abi.aln")
   (if-some (cc (find-clang))
     (sh/with-temp-dir "touch-ios-abi" (lambda ((dir str)) -> i64
       (let* ((specs (drivers dir)) (abi-objs (abi/objects (list "ios" "pthread") (dbm-host-alien-target) dir))

@@ -174,7 +174,7 @@
 
 ;; The runner is Linux-only; Apple compilation is explicitly not an Apple runtime test.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro !fs-rw !fs)
-  (let* ((args (cdr (sys-argv))) (dir (if (= (len args) 1) (car args) "/tmp/touch-posix-tests"))
+  (let* ((_ (abi/start-at-root "test_posix_faults.aln")) (args (cdr (sys-argv))) (dir (if (= (len args) 1) (car args) "/tmp/touch-posix-tests"))
          (cc (sh/which "clang")))
     (if (or (null cc) (not (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Linux")))
       (progn (print "[SKIP] Linux POSIX fault suite: requires Linux and clang") 77)
