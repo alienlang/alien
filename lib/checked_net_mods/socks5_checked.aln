@@ -1,0 +1,424 @@
+;;; RFC 1928 and RFC 1929 checked SOCKS5 wire packets. No networking or imports.
+;;; Exclusive [start,end) spans; 0 success, -1 arguments, -2 need more bytes,
+;;; -3 version, -4 length, -5 method duplicate, -6 credential, -7 command/reply,
+;;; -8 reserved, -9 address type, -10 hostname, -11 port, -12 fragment, -13 cap.
+;;; Kinds: 1 greeting, 2 selection, 3 auth request, 4 auth reply, 5 request,
+;;; 6 reply, 7 UDP. Flags: 1 unique methods, 2 allow empty username, 4 UTF-8,
+;;; 8 no credential NUL, 16 DNS hostname, 32 allow unassigned REP,
+;;; 64 reject CONNECT port zero, 128 allow UDP fragments. Unknown bits fail.
+;;; Exactly one frame must fill [start,end); greeting/selection/auth/request/reply
+;;; trailing bytes fail with -4. UDP consumes all remaining bytes as opaque payload.
+;;; Zero greeting methods fail with -4. RFC 1929 empty username fails with -6
+;;; unless flag 2 opts in; empty password always fails with -6 (lengths 1..255).
+;;; Method and credential contents are checked only after the full frame is
+;;; available (at most 513 bytes), so [5,5,7,7] with flag 1 and [1,5,0,97] with
+;;; flag 8 return -2 while truncated.
+;;; Flag 16: ASCII alnum/hyphen labels of 1..63 bytes, alnum endpoints, no empty
+;;; labels, underscores or trailing dot. Numeric and hex-looking last labels are
+;;; accepted as names, not interpreted as IPv4. Without flag 16 domains are opaque.
+;;; Flag 16 accepts well-formed names of 254 and 255 bytes under the SOCKS5
+;;; one-byte wire length limit instead of enforcing the DNS limit of 253 bytes.
+;;; Metadata slots 0..13: rc, wire length, kind, code, atyp, address offset/length,
+;;; port, payload offset/length, username offset/length, password offset/length.
+;;; Code is NMETHODS/method/ULEN/status/CMD/REP/FRAG for kinds 1..7 respectively.
+;;; Unused slots are zero; failures clear slots 1..13; tail slots are untouched.
+;;; Short records are cleared within their length, with -1 in slot 0 if present.
+;;; Offsets are absolute; lengths count bytes. No iterator or retained continuation.
+;;; socks5-error-offset returns -1 on success or invalid arguments, end for -2,
+;;; start for -13, the version/reserved/code/ATYP/port/FRAG byte for -3/-8/-7/-9/-11/-12,
+;;; the offending length octet or first trailing byte for -4, first repeated method
+;;; for -5, empty length octet or invalid scalar/NUL start for -6, and the first
+;;; invalid hostname byte (last byte for a trailing dot/hyphen) for -10.
+;;; Slot readers guard signed fixnum range [-2^60,2^60-1] before boxing foreign
+;;; i64 slots. u64-lt? compares raw unsigned bits; lim must fit signed i64 or u64.
+;;; Writers are transactional: run matching -check first with identical sources,
+;;; scalars, flags, wp and dlen <= (u8-vec-len dst). A nonnegative size permits -into;
+;;; -into repeats checks and leaves every destination byte unchanged on refusal.
+;;; Source and destination buffers must be distinct; no networking is performed.
+(module socks5_checked
+  (export socks5-meta-new socks5-meta-slot socks5-meta-rc socks5-meta-s61?
+          socks5-meta-u64-lt? socks5-validate-into socks5-error-offset
+          socks5-greeting-validate socks5-greeting-has-method? socks5-method-select-validate
+          socks5-auth-req-validate socks5-auth-reply-validate socks5-request-validate
+          socks5-reply-validate socks5-udp-validate socks5-greeting-check socks5-greeting-into
+          socks5-method-select-check socks5-method-select-into socks5-auth-req-check
+          socks5-auth-req-into socks5-auth-reply-check socks5-auth-reply-into
+          socks5-request-check socks5-request-into socks5-reply-check socks5-reply-into
+          socks5-udp-check socks5-udp-into)
+
+  ;; Allocate outside hot paths; validators reuse this caller-owned record.
+  (def socks5-meta-new () -> !i64-vec (i64-vec-make 14 0))
+
+  ;; Guard raw integer operands before 64-bit operations.
+  (def- fits-i64-or-u64? ((x int)) -> bool
+    (and (>= x -9223372036854775808) (<= x 18446744073709551615)))
+
+  ;; Raw range predicate never boxes extreme signed 64-bit slot contents.
+  (def socks5-meta-s61? ((m &i64-vec) (i i64)) -> bool
+    (and (fx>= i 0) (fx< i (i64-vec-len m))
+         (u64< (u64+ (i64-vec-ref m i) 1152921504606846976) 2305843009213693952)))
+
+  ;; Reject integers wider than 64 bits before invoking the raw comparison.
+  (def socks5-meta-u64-lt? ((m &i64-vec) (i i64) (lim int)) -> bool
+    (and (fx>= i 0) (fx< i (i64-vec-len m)) (fits-i64-or-u64? lim)
+         (u64< (i64-vec-ref m i) lim)))
+
+  ;; Short records and wide raw values cannot masquerade as codec metadata.
+  (def socks5-meta-slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 14) (fx< i 14) (socks5-meta-s61? m i))
+      (i64-vec-ref m i) -1))
+
+  ;; Status accessor is total for empty or forged records.
+  (def socks5-meta-rc ((m &i64-vec)) -> i64 (socks5-meta-slot m 0))
+
+  ;; Check ordering and capacity before subtraction or scanning.
+  (def- span? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx>= s 0) (fx>= e s) (fx<= e (u8-vec-len b))))
+
+  ;; One mask check shared by every validator and emitter.
+  (def- flags? ((f i64)) -> bool (and (fx>= f 0) (fx<= f 255)))
+
+  ;; A single policy bit, always evaluated after flags?.
+  (def- bit? ((f i64) (v i64)) -> bool (not (fx= (fxand f v) 0)))
+
+  ;; Bounded lookahead cannot borrow a continuation from behind end.
+  (def- peek ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (and (fx>= p 0) (fx< p e)) (u8-vec-ref b p) -1))
+
+  ;; Inclusive octet classification.
+  (def- between? ((x i64) (a i64) (z i64)) -> bool (and (fx>= x a) (fx<= x z)))
+
+  ;; RFC 3629 width excludes overlongs, surrogates and values above U+10FFFF.
+  (def- width ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (cond ((between? a 0 127) 1)
+      ((and (between? a 194 223) (between? b 128 191)) 2)
+      ((and (between? a 224 239) (between? b (if (fx= a 224) 160 128) (if (fx= a 237) 159 191))
+            (between? c 128 191)) 3)
+      ((and (between? a 240 244) (between? b (if (fx= a 240) 144 128) (if (fx= a 244) 143 191))
+            (between? c 128 191) (between? d 128 191)) 4) (t 0)))
+
+  ;; One self-tail loop checks the entire bounded credential field.
+  (def- credential? ((b &u8-vec) (p i64) (e i64) (f i64)) -> bool
+    (if (fx= p e) t
+      (let* ((a (peek b p e))
+             (n (if (bit? f 4) (width a (peek b (fx+ p 1) e) (peek b (fx+ p 2) e) (peek b (fx+ p 3) e)) 1)))
+        (and (fx> n 0) (not (and (bit? f 8) (fx= a 0)))
+             (credential? b (fx+ p n) e f)))))
+
+  ;; DNS labels are 1..63 ASCII alnum/hyphen, with alnum endpoints; no root dot.
+  (def- hostname? ((b &u8-vec) (p i64) (e i64) (n i64) (hyphen bool)) -> bool
+    (cond ((fx= p e) (and (fx> n 0) (not hyphen)))
+      (t (let ((x (u8-vec-ref b p)))
+        (cond ((fx= x 46) (and (fx> n 0) (not hyphen) (hostname? b (fx+ p 1) e 0 nil)))
+          ((fx= x 45) (and (fx> n 0) (fx< n 63) (hostname? b (fx+ p 1) e (fx+ n 1) t)))
+          (t (and (fx< n 63) (or (between? x 48 57) (between? x 65 90) (between? x 97 122))
+                  (hostname? b (fx+ p 1) e (fx+ n 1) nil))))))))
+
+  ;; One 52-bit group per pass keeps register pressure bounded and costs O(n).
+  (def- method-group? ((b &u8-vec) (p i64) (e i64) (group i64) (seen i64)) -> bool
+    (if (fx= p e) t
+      (let* ((x (u8-vec-ref b p)) (v (if (fx= (fx/ x 52) group) (fxshl 1 (fxmod x 52)) 0)))
+        (and (fx= (fxand seen v) 0) (method-group? b (fx+ p 1) e group (fxor seen v))))))
+
+  ;; Five constant passes cover every method without heap or mutual recursion.
+  (def- methods? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (method-group? b s e 0 0) (method-group? b s e 1 0) (method-group? b s e 2 0)
+         (method-group? b s e 3 0) (method-group? b s e 4 0)))
+
+  ;; Common refusal gate precedes length arithmetic and all wire reads.
+  (def- preflight ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f)) (fx< max-len 0)) -1)
+          ((fx> (fx- e s) max-len) -13) (t 0)))
+
+  ;; Greeting is exactly NMETHODS+2, with a nonempty method list.
+  (def socks5-greeting-validate ((b &u8-vec) (s i64) (e i64) (f i64) (max-len i64)) -> i64
+    (let ((rc (preflight b s e f max-len)))
+      (cond ((not (fx= rc 0)) rc) ((fx= s e) -2) ((not (fx= (peek b s e) 5)) -3)
+        ((fx< (fx- e s) 2) -2) ((fx= (peek b (fx+ s 1) e) 0) -4)
+        (t (let ((n (fx+ 2 (peek b (fx+ s 1) e))))
+          (cond ((fx< (fx- e s) n) -2) ((fx> (fx- e s) n) -4)
+                ((and (bit? f 1) (not (methods? b (fx+ s 2) e))) -5) (t 0)))))))
+
+  ;; Exact two-byte selection and authentication replies share only framing.
+  (def- two ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64) (ver i64)) -> i64
+    (let ((rc (preflight b s e f cap)))
+      (cond ((not (fx= rc 0)) rc) ((fx= s e) -2) ((not (fx= (peek b s e) ver)) -3)
+            ((fx< (fx- e s) 2) -2) ((fx> (fx- e s) 2) -4) (t 0))))
+
+  ;; RFC 1928 selection permits any method byte, including 0xff refusal.
+  (def socks5-method-select-validate ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (two b s e f cap 5))
+
+  ;; RFC 1929 status is an opaque byte, not a SOCKS reply code.
+  (def socks5-auth-reply-validate ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (two b s e f cap 1))
+
+  ;; Credential lengths are checked before reading PLEN or scanning either field.
+  (def socks5-auth-req-validate ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (let ((rc (preflight b s e f cap)))
+      (cond ((not (fx= rc 0)) rc) ((fx= s e) -2) ((not (fx= (peek b s e) 1)) -3)
+        ((fx< (fx- e s) 2) -2)
+        (t (let* ((u (peek b (fx+ s 1) e)) (q (fx+ (fx+ s 2) u)))
+          (cond ((and (fx= u 0) (not (bit? f 2))) -6) ((fx>= q e) -2)
+            ((fx= (peek b q e) 0) -6)
+            (t (let ((stop (fx+ (fx+ q 1) (peek b q e))))
+              (cond ((fx> stop e) -2) ((fx< stop e) -4)
+                ((not (and (credential? b (fx+ s 2) q f) (credential? b (fx+ q 1) stop f))) -6)
+                (t 0))))))))))
+
+  ;; Address end excludes the port; domain length zero is always malformed.
+  (def- address-end ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
+    (let ((a (peek b p e)))
+      (cond ((fx>= p e) -2)
+        ((or (fx= a 1) (fx= a 4))
+         (let ((q (fx+ p (if (fx= a 1) 5 17)))) (if (fx> q e) -2 q)))
+        ((fx= a 3)
+         (cond ((fx>= (fx+ p 1) e) -2) ((fx= (peek b (fx+ p 1) e) 0) -4)
+           (t (let ((q (fx+ (fx+ p 2) (peek b (fx+ p 1) e))))
+             (cond ((fx> q e) -2)
+               ((and (bit? f 16) (not (hostname? b (fx+ p 2) q 0 nil))) -10) (t q))))))
+        (t -9))))
+
+  ;; Big-endian extraction is called only after two bytes have been reserved.
+  (def- port ((b &u8-vec) (p i64)) -> i64
+    (fx+ (fx* 256 (u8-vec-ref b p)) (u8-vec-ref b (fx+ p 1))))
+
+  ;; Request/reply/UDP share address framing, never share a recursive dispatcher.
+  (def- relay ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64) (k i64)) -> i64
+    (let ((rc (preflight b s e f cap)))
+      (cond ((not (fx= rc 0)) rc) ((fx= s e) -2)
+        ((and (not (fx= k 7)) (not (fx= (peek b s e) 5))) -3)
+        ((and (fx= k 7) (not (fx= (peek b s e) 0))) -8)
+        ((fx< (fx- e s) 2) -2)
+        ((and (fx= k 7) (not (fx= (peek b (fx+ s 1) e) 0))) -8)
+        ((and (fx= k 5) (not (between? (peek b (fx+ s 1) e) 1 3))) -7)
+        ((and (fx= k 6) (fx> (peek b (fx+ s 1) e) 8) (not (bit? f 32))) -7)
+        ((fx< (fx- e s) 3) -2)
+        ((and (not (fx= k 7)) (not (fx= (peek b (fx+ s 2) e) 0))) -8)
+        ((and (fx= k 7) (not (fx= (peek b (fx+ s 2) e) 0)) (not (bit? f 128))) -12)
+        (t (let ((q (address-end b (fx+ s 3) e f)))
+          (cond ((fx< q 0) q) ((fx< (fx- e q) 2) -2)
+            ((and (not (fx= k 7)) (not (fx= (fx- e q) 2))) -4)
+            ((and (fx= k 5) (fx= (peek b (fx+ s 1) e) 1) (bit? f 64) (fx= (port b q) 0)) -11)
+            (t 0)))))))
+
+  ;; Strict client command and zero reserved byte.
+  (def socks5-request-validate ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (relay b s e f cap 5))
+
+  ;; Strict assigned server reply codes unless flag 32 explicitly opts out.
+  (def socks5-reply-validate ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (relay b s e f cap 6))
+
+  ;; UDP payload is opaque; only the bounded relay header is scanned.
+  (def socks5-udp-validate ((b &u8-vec) (s i64) (e i64) (f i64) (cap i64)) -> i64
+    (relay b s e f cap 7))
+
+  ;; Lookup requires a valid complete greeting and an octet method argument.
+  (def socks5-greeting-has-method? ((b &u8-vec) (s i64) (e i64) (method i64)) -> bool
+    (and (between? method 0 255) (fx= (socks5-greeting-validate b s e 0 257) 0)
+         (find-method? b (fx+ s 2) e method)))
+
+  ;; Linear self-tail lookup never reads outside the validated method list.
+  (def- find-method? ((b &u8-vec) (p i64) (e i64) (x i64)) -> bool
+    (and (fx< p e) (or (fx= (u8-vec-ref b p) x) (find-method? b (fx+ p 1) e x))))
+
+  ;; Clear only the codec-owned slots, preserving tail canaries and short records.
+  (def- clear ((m !i64-vec) (i i64)) -> !i64-vec
+    (if (or (fx= i 14) (fx>= i (i64-vec-len m))) m (clear (i64-vec-set m i 0) (fx+ i 1))))
+
+  ;; Share wire dispatch between metadata and diagnostic entry points.
+  (def- packet-rc ((b &u8-vec) (s i64) (e i64) (k i64) (f i64) (cap i64)) -> i64
+    (cond ((not (between? k 1 7)) -1)
+      ((fx= k 1) (socks5-greeting-validate b s e f cap))
+      ((fx= k 2) (socks5-method-select-validate b s e f cap))
+      ((fx= k 3) (socks5-auth-req-validate b s e f cap))
+      ((fx= k 4) (socks5-auth-reply-validate b s e f cap)) (t (relay b s e f cap k))))
+
+  ;; A failed credential reports the lead byte, never a borrowed continuation.
+  (def- credential-offset ((b &u8-vec) (p i64) (e i64) (f i64)) -> i64
+    (if (fx= p e) e
+      (let* ((a (peek b p e))
+             (n (if (bit? f 4) (width a (peek b (fx+ p 1) e) (peek b (fx+ p 2) e) (peek b (fx+ p 3) e)) 1)))
+        (if (or (fx= n 0) (and (bit? f 8) (fx= a 0))) p
+          (credential-offset b (fx+ p n) e f)))))
+
+  ;; Locate the first bad label byte in one bounded pass.
+  (def- hostname-offset ((b &u8-vec) (p i64) (e i64) (n i64) (hyphen bool)) -> i64
+    (if (fx= p e) (if (or (fx= n 0) hyphen) (fx- p 1) e)
+      (let ((x (u8-vec-ref b p)))
+        (cond ((fx= x 46) (if (or (fx= n 0) hyphen) p (hostname-offset b (fx+ p 1) e 0 nil)))
+          ((fx= x 45) (if (or (fx= n 0) (fx>= n 63)) p (hostname-offset b (fx+ p 1) e (fx+ n 1) t)))
+          ((or (fx>= n 63) (not (or (between? x 48 57) (between? x 65 90) (between? x 97 122)))) p)
+          (t (hostname-offset b (fx+ p 1) e (fx+ n 1) nil))))))
+
+  ;; The first repeated byte in a group, or end when no repetition exists.
+  (def- method-offset ((b &u8-vec) (p i64) (e i64) (g i64) (seen i64)) -> i64
+    (if (fx= p e) e
+      (let* ((x (u8-vec-ref b p)) (v (if (fx= (fx/ x 52) g) (fxshl 1 (fxmod x 52)) 0)))
+        (if (not (fx= (fxand seen v) 0)) p (method-offset b (fx+ p 1) e g (fxor seen v))))))
+
+  ;; Five fixed passes preserve linear work and select the earliest duplicate.
+  (def- duplicate-offset ((b &u8-vec) (s i64) (e i64) (g i64) (best i64)) -> i64
+    (if (fx= g 5) best
+      (let ((p (method-offset b s e g 0)))
+        (duplicate-offset b s e (fx+ g 1) (if (fx< p best) p best)))))
+
+  ;; Exact diagnostics do not allocate metadata or read outside a validated span.
+  (def socks5-error-offset ((b &u8-vec) (s i64) (e i64) (k i64) (f i64) (cap i64)) -> i64
+    (let ((rc (packet-rc b s e k f cap)))
+      (cond ((or (fx= rc 0) (fx= rc -1)) -1) ((fx= rc -13) s) ((fx= rc -2) e)
+        ((fx= rc -3) s) ((fx= rc -7) (fx+ s 1)) ((fx= rc -9) (fx+ s 3))
+        ((fx= rc -12) (fx+ s 2))
+        ((fx= rc -8) (if (fx= k 7) (if (fx= (peek b s e) 0) (fx+ s 1) s) (fx+ s 2)))
+        ((fx= rc -5) (duplicate-offset b (fx+ s 2) e 0 e))
+        ((or (fx= k 2) (fx= k 4)) (fx+ s 2))
+        ((fx= k 1) (if (fx= (peek b (fx+ s 1) e) 0) (fx+ s 1)
+                        (fx+ s (fx+ 2 (peek b (fx+ s 1) e)))))
+        ((fx= k 3)
+         (let* ((u (peek b (fx+ s 1) e)) (q (fx+ (fx+ s 2) u)) (pn (peek b q e)))
+           (cond ((and (fx= u 0) (not (bit? f 2))) (fx+ s 1)) ((fx= pn 0) q)
+             ((fx= rc -4) (fx+ q (fx+ 1 pn)))
+             (t (let ((p (credential-offset b (fx+ s 2) q f)))
+                  (if (fx< p q) p (credential-offset b (fx+ q 1) e f)))))))
+        (t (let* ((at (peek b (fx+ s 3) e)) (p (fx+ s (if (fx= at 3) 5 4)))
+                  (q (fx+ p (cond ((fx= at 1) 4) ((fx= at 4) 16) (t (peek b (fx+ s 4) e))))))
+             (cond ((fx= rc -10) (hostname-offset b p q 0 nil)) ((fx= rc -11) q)
+               ((and (fx= at 3) (fx= (peek b (fx+ s 4) e) 0)) (fx+ s 4)) (t (fx+ q 2))))))))
+
+  ;; Dispatch once, then commit all metadata only on success.
+  (def socks5-validate-into ((b &u8-vec) (s i64) (e i64) (k i64) (f i64) (cap i64) (m !i64-vec)) -> !i64-vec
+    (let* (((z !i64-vec) (clear m 0))
+           (rc (if (fx< (i64-vec-len z) 14) -1 (packet-rc b s e k f cap))))
+      (cond ((fx= (i64-vec-len z) 0) z) ((not (fx= rc 0)) (i64-vec-set z 0 rc))
+        (t (let* (((a !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set z 1 (fx- e s)) 2 k) 3 (peek b (fx+ s 1) e)))
+                 (q (if (fx= k 3) (fx+ (fx+ s 2) (peek b (fx+ s 1) e)) 0)))
+          (cond ((fx= k 3)
+                 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 10 (fx+ s 2)) 11 (peek b (fx+ s 1) e))
+                                        12 (fx+ q 1)) 13 (peek b q e)))
+            ((fx>= k 5)
+             (let* ((at (peek b (fx+ s 3) e)) (p (fx+ s (if (fx= at 3) 5 4)))
+                    (end (address-end b (fx+ s 3) e f))
+                    ((c !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set a 4 at) 5 p) 6 (fx- end p)) 7 (port b end))))
+               (if (fx= k 7)
+                 (i64-vec-set (i64-vec-set (i64-vec-set c 3 (peek b (fx+ s 2) e)) 8 (fx+ end 2)) 9 (fx- e (fx+ end 2))) c)))
+            (t a)))))))
+
+  ;; Destination checks precede all wire-size subtraction. Returns byte count.
+  (def- room ((wp i64) (dlen i64) (n i64)) -> i64
+    (cond ((or (fx< wp 0) (fx< dlen wp) (fx< n 0)) -1)
+          ((fx> n (fx- dlen wp)) -13) (t n)))
+
+  ;; Source and destination are distinct affine buffers; copy in one self-tail loop.
+  (def- copy ((b &u8-vec) (p i64) (e i64) (d !u8-vec) (wp i64)) -> !u8-vec
+    (if (fx= p e) d (copy b (fx+ p 1) e (u8-vec-set d wp (u8-vec-ref b p)) (fx+ wp 1))))
+
+  ;; Check count, flags, bounds and capacity before duplicate scanning.
+  (def socks5-greeting-check ((b &u8-vec) (s i64) (e i64) (f i64) (wp i64) (dlen i64)) -> i64
+    (cond ((or (not (span? b s e)) (not (flags? f)) (fx< wp 0) (fx< dlen wp)) -1)
+      (t (let ((n (fx- e s)))
+        (cond ((not (between? n 1 255)) -4) ((fx< (room wp dlen (fx+ n 2)) 0) -13)
+          ((and (bit? f 1) (not (methods? b s e))) -5) (t (fx+ n 2)))))))
+
+  ;; Matching socks5-greeting-check MUST run first with identical wp and dlen <= (u8-vec-len dst).
+  (def socks5-greeting-into ((b &u8-vec) (s i64) (e i64) (f i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (socks5-greeting-check b s e f wp dlen) 0)) dst
+      (copy b s e (u8-vec-set (u8-vec-set dst wp 5) (fx+ wp 1) (fx- e s)) (fx+ wp 2))))
+
+  ;; Check a method octet and exact destination capacity.
+  (def socks5-method-select-check ((method i64) (wp i64) (dlen i64)) -> i64
+    (if (between? method 0 255) (room wp dlen 2) -1))
+
+  ;; Matching socks5-method-select-check MUST run first with identical wp and dlen <= (u8-vec-len dst).
+  (def socks5-method-select-into ((method i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (socks5-method-select-check method wp dlen) 0)) dst
+      (u8-vec-set (u8-vec-set dst wp 5) (fx+ wp 1) method)))
+
+  ;; Check a status octet, without applying the unrelated SOCKS REP range.
+  (def socks5-auth-reply-check ((status i64) (wp i64) (dlen i64)) -> i64
+    (if (between? status 0 255) (room wp dlen 2) -1))
+
+  ;; Matching socks5-auth-reply-check MUST run first with identical wp and dlen <= (u8-vec-len dst).
+  (def socks5-auth-reply-into ((status i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (socks5-auth-reply-check status wp dlen) 0)) dst
+      (u8-vec-set (u8-vec-set dst wp 1) (fx+ wp 1) status)))
+
+  ;; Reserve the complete auth image before credential scans, including behind-end checks.
+  (def socks5-auth-req-check ((u &u8-vec) (us i64) (ue i64) (p &u8-vec) (ps i64) (pe i64)
+                             (f i64) (wp i64) (dlen i64)) -> i64
+    (cond ((or (not (span? u us ue)) (not (span? p ps pe)) (not (flags? f)) (fx< wp 0) (fx< dlen wp)) -1)
+      (t (let ((un (fx- ue us)) (pn (fx- pe ps)))
+        (cond ((or (not (between? un (if (bit? f 2) 0 1) 255)) (not (between? pn 1 255))) -6)
+          ((fx< (room wp dlen (fx+ 3 (fx+ un pn))) 0) -13)
+          ((not (and (credential? u us ue f) (credential? p ps pe f))) -6) (t (fx+ 3 (fx+ un pn))))))))
+
+  ;; Matching socks5-auth-req-check MUST run first with identical wp and dlen <= (u8-vec-len dst).
+  (def socks5-auth-req-into ((u &u8-vec) (us i64) (ue i64) (p &u8-vec) (ps i64) (pe i64)
+                            (f i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (socks5-auth-req-check u us ue p ps pe f wp dlen) 0)) dst
+      (let* ((q (fx+ (fx+ wp 2) (fx- ue us)))
+             ((a !u8-vec) (copy u us ue (u8-vec-set (u8-vec-set dst wp 1) (fx+ wp 1) (fx- ue us)) (fx+ wp 2))))
+        (copy p ps pe (u8-vec-set a q (fx- pe ps)) (fx+ q 1)))))
+
+  ;; Validate an address image and scalar policies after bounds, before hostname scans.
+  (def- relay-check ((a &u8-vec) (s i64) (e i64) (at i64) (pt i64) (code i64) (k i64)
+                     (f i64) (wp i64) (dlen i64) (data-len i64)) -> i64
+    (cond ((or (not (span? a s e)) (not (flags? f)) (fx< wp 0) (fx< dlen wp) (fx< data-len 0)) -1)
+      ((not (between? pt 0 65535)) -11)
+      ((and (fx= k 5) (not (between? code 1 3))) -7)
+      ((and (fx= k 6) (not (between? code 0 (if (bit? f 32) 255 8)))) -7)
+      ((and (fx= k 7) (not (between? code 0 (if (bit? f 128) 255 0)))) -12)
+      ((and (fx= k 5) (fx= code 1) (bit? f 64) (fx= pt 0)) -11)
+      (t (let ((n (fx- e s)))
+        (cond ((not (or (fx= at 1) (fx= at 3) (fx= at 4))) -9)
+          ((not (cond ((fx= at 1) (fx= n 4)) ((fx= at 4) (fx= n 16)) (t (between? n 1 255)))) -4)
+          ((fx> data-len (fx- dlen wp)) -13)
+          ((fx< (room wp (fx- dlen data-len) (fx+ n (if (fx= at 3) 7 6))) 0) -13)
+          ((and (fx= at 3) (bit? f 16) (not (hostname? a s e 0 nil))) -10)
+          (t (fx+ data-len (fx+ n (if (fx= at 3) 7 6)))))))))
+
+  ;; Checked canonical CONNECT/BIND/UDP ASSOCIATE request size.
+  (def socks5-request-check ((a &u8-vec) (s i64) (e i64) (at i64) (pt i64) (cmd i64)
+                            (f i64) (wp i64) (dlen i64)) -> i64
+    (relay-check a s e at pt cmd 5 f wp dlen 0))
+
+  ;; Checked canonical server reply size.
+  (def socks5-reply-check ((a &u8-vec) (s i64) (e i64) (at i64) (pt i64) (rep i64)
+                          (f i64) (wp i64) (dlen i64)) -> i64
+    (relay-check a s e at pt rep 6 f wp dlen 0))
+
+  ;; UDP header plus payload capacity is checked before any address scan.
+  (def socks5-udp-check ((a &u8-vec) (s i64) (e i64) (at i64) (pt i64) (frag i64)
+                        (data &u8-vec) (ds i64) (de i64) (f i64) (wp i64) (dlen i64)) -> i64
+    (if (and (span? data ds de) (span? a s e) (flags? f) (fx>= wp 0) (fx>= dlen wp))
+      (relay-check a s e at pt frag 7 f wp dlen (fx- de ds)) -1))
+
+  ;; Emit a prechecked fixed prefix, address and big-endian port.
+  (def- relay-into ((a &u8-vec) (s i64) (e i64) (at i64) (pt i64) (code i64) (k i64)
+                    (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let* ((p (fx+ wp (if (fx= at 3) 5 4))) (q (fx+ p (fx- e s)))
+           ((d !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set dst wp (if (fx= k 7) 0 5))
+                          (fx+ wp 1) (if (fx= k 7) 0 code)) (fx+ wp 2) (if (fx= k 7) code 0)) (fx+ wp 3) at))
+           ((c !u8-vec) (copy a s e (if (fx= at 3) (u8-vec-set d (fx+ wp 4) (fx- e s)) d) p)))
+      (u8-vec-set (u8-vec-set c q (fx/ pt 256)) (fx+ q 1) (fxmod pt 256))))
+
+  ;; Matching socks5-request-check MUST run first with identical wp and dlen <= (u8-vec-len dst).
+  (def socks5-request-into ((a &u8-vec) (s i64) (e i64) (at i64) (pt i64) (cmd i64)
+                           (f i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (socks5-request-check a s e at pt cmd f wp dlen) 0)) dst
+      (relay-into a s e at pt cmd 5 dst wp)))
+
+  ;; Matching socks5-reply-check MUST run first with identical wp and dlen <= (u8-vec-len dst).
+  (def socks5-reply-into ((a &u8-vec) (s i64) (e i64) (at i64) (pt i64) (rep i64)
+                         (f i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (or (fx> dlen (u8-vec-len dst)) (fx< (socks5-reply-check a s e at pt rep f wp dlen) 0)) dst
+      (relay-into a s e at pt rep 6 dst wp)))
+
+  ;; Matching socks5-udp-check MUST run first with identical wp and dlen <= (u8-vec-len dst).
+  (def socks5-udp-into ((a &u8-vec) (s i64) (e i64) (at i64) (pt i64) (frag i64)
+                       (data &u8-vec) (ds i64) (de i64) (f i64) (dst !u8-vec) (wp i64) (dlen i64)) -> !u8-vec
+    (if (fx> dlen (u8-vec-len dst)) dst
+      (let ((n (socks5-udp-check a s e at pt frag data ds de f wp dlen)))
+        (if (fx< n 0) dst
+          (copy data ds de (relay-into a s e at pt frag 7 dst wp) (fx+ wp (fx- n (fx- de ds))))))))
+)

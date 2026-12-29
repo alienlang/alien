@@ -386,6 +386,10 @@
 ;;;   tiff_checked tiff_checked TIFF 6.0 & EXIF IFD cycle-free hardened validator and canonical baseline LE encoder
 ;;;         (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64,
 ;;;         and Wasm32 compact).
+;;;   socks5_checked RFC 1928/1929 strict zero-GC codec, exact probes and error offsets,
+;;;         60000-case independent Python oracle, six-shape timed resource gates, AArch64,
+;;;         and compact Wasm32 5000-batch stress on a 200 KiB host stack.
+;;;         Optional python3, qemu-aarch64 and node checks emit [SKIP] when absent from PATH.
 ;;;   mqtt_checked mqtt_checked OASIS MQTT 3.1.1 and 5.0 checked framing and canonical encoders.
 ;;;   parquet_checked parquet_checked Apache Parquet (PAR1) File Footer + Thrift TCompactProtocol
 ;;;         FileMetaData + PageHeader (v1/v2) validator and canonical minimal Parquet 1.0
@@ -2223,6 +2227,7 @@
     ((equal name "pdf_checked") '(("329" "gc-probe-warm") ("3290329" "gc-probe-hot")))
     ((equal name "jpeg_checked") '(("146" "probe-zero-alloc-1") ("146000" "probe-zero-alloc-1000")))
     ((equal name "bech32_checked") '(("\"BECH32_GC_OK\"" "gc-probe-0") ("\"BECH32_GC_OK\"" "gc-probe-10000") ("0" "gc-probe" "--args" "(0)")))
+    ((equal name "socks5_checked") '(("\"SOCKS5_GC_OK\"" "gc-probe-0") ("\"SOCKS5_GC_OK\"" "gc-probe-2000")))
     ((equal name "baggage_checked") '(("0" "gc-probe" "--args" "(0)") ("0" "gc-probe" "--args" "(2000)")))
     ((equal name "sri_checked") '(("\"SRI_ALLOC_OK\"" "gc-probe-0000") ("\"SRI_ALLOC_OK\"" "gc-probe-2000")))
     ((equal name "host_header_checked") '(("0" "gc-probe" "--args" "(0)") ("14" "gc-probe" "--args" "(2000)")))
@@ -2496,6 +2501,300 @@
         (print (cat (if ok "[PASS] " "[FAIL] ") name " 0 vs 10000 rounds GC64K zero-alloc: alloc0=" (str a0)
                     ", alloc10000=" (str an)))
         (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1)))))))
+
+;; Count a fail-closed gate once, never hiding a skip as a success.
+(def- socks5-gate (ok desc tally) (!io)
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") desc))
+    (if ok (cons (fx+ (car tally) 1) (cdr tally)) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; Every native probe must match its entire stdout, not a success substring.
+(def- run-socks5-probes (repo bin label probes tally) (!io !exec)
+  (if (null probes) tally
+    (let* ((sp (car probes)) (rr (sh/exec-in-dir repo nil (append (list bin "--call") (cdr sp)) ""))
+           (ok (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) (car sp)))))
+      (run-socks5-probes repo bin label (cdr probes)
+        (socks5-gate ok (cat label " exact stdout " (nth 1 sp)) tally)))))
+
+;; Identical setup in both processes makes any allocation delta a hard failure.
+(def- run-socks5-gc (repo bin label tally) (!io !exec)
+  (let* ((a (sh/exec-in-dir repo nil (list bin "--call" "gc-probe-0" "--gc-size" "65536" "--gc-stats") ""))
+         (b (sh/exec-in-dir repo nil (list bin "--call" "gc-probe-2000" "--gc-size" "65536" "--gc-stats") ""))
+         (n0 (stat-figure (cat (at a 1) (at a 2)) "ALLOC_BYTES="))
+         (n2 (stat-figure (cat (at b 1) (at b 2)) "ALLOC_BYTES="))
+         (ok (and (fx= (at a 0) 0) (fx= (at b 0) 0) (fx> n0 0) (fx= n0 n2)
+                  (equal (s/trim (at a 1)) "\"SOCKS5_GC_OK\"")
+                  (equal (s/trim (at b 1)) "\"SOCKS5_GC_OK\""))))
+    (socks5-gate ok (cat label " GC64K exact 0 B delta: " (str n0) " -> " (str n2)) tally)))
+
+;; Reuse each native binary for exact probes, GC64K tests and allocation evidence.
+(def- run-socks5-native (repo alien tmp file modes tally) (!io !fs-ro !exec)
+  (if (null modes) tally
+    (let* ((opt (car modes)) (label (cat "socks5_checked " opt)) (bin (sh/path-join tmp (cat "socks5" opt)))
+           (built (run-marker-check repo (cat label " build")
+                    (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin) nil nil tally))
+           (ran (if (sh/file-p bin)
+                  (run-socks5-gc repo bin label
+                    (run-socks5-probes repo bin label
+                      (append '(("\"SOCKS5_CHECKED_OK ALL_TESTS_PASSED\"" "main") ("\"SOCKS5_GC_OK\"" "stress"))
+                        (checked-codec-probes "socks5_checked"))
+                      (run-line-check repo (cat label " GC64K main")
+                        (list bin "--call" "main" "--gc-size" "65536") nil "\"SOCKS5_CHECKED_OK ALL_TESTS_PASSED\"" built))) built)))
+      (run-socks5-native repo alien tmp file (cdr modes) ran))))
+
+;; Real monotonic-clock gates time only production validation, not buffer setup.
+(def- socks5-timing-source () -> str
+  (cat "\n;; Measure best of five independently timed early refusals.\n"
+       "(def early-best ((b &u8-vec) (n i64) (best i64)) -> i64 !io\n"
+       " (if (= n 0) best (let* ((t0 (sys-time-ns)) (ok (early-work b 1)) (dt (- (sys-time-ns) t0)))\n"
+       "  (if ok (early-best b (- n 1) (if (< dt best) dt best)) -1))))\n"
+       ";; Measure every packet in each stream, best of five.\n"
+       "(def linear-best ((b &u8-vec) (n i64) (best i64)) -> i64 !io\n"
+       " (if (= n 0) best (let* ((t0 (sys-time-ns)) (ok (stream-work b 0)) (dt (- (sys-time-ns) t0)))\n"
+       "  (if ok (linear-best b (- n 1) (if (< dt best) dt best)) -1))))\n"
+       ";; Time six accepted protocol shapes, with setup outside each interval.\n"
+       "(def shape-best ((b &u8-vec) (w i64) (k i64) (n i64) (best i64)) -> i64 !io\n"
+       " (if (= n 0) best (let* ((t0 (sys-time-ns)) (ok (shape-work b 0 w k)) (dt (- (sys-time-ns) t0)))\n"
+       "  (if ok (shape-best b w k (- n 1) (if (< dt best) dt best)) -1))))\n"
+       ";; Four times the packet count must cost less than eight times the work.\n"
+       "(def shapes-gate ((ks (list i64))) -> bool !io\n"
+       " (or (null ks) (let* ((k (car ks)) (a (shape-wire k)) (w (u8-vec-len a))\n"
+       " (small (shape-fill (u8-vec-make (* w 16384) 0) a 0))\n"
+       " (large (shape-fill (u8-vec-make (* w 65536) 0) a 0))\n"
+       " (lo (shape-best small w k 5 1152921504606846975)) (hi (shape-best large w k 5 1152921504606846975)))\n"
+       " (and (> lo 0) (> hi 0) (< hi (* lo 8)) (shapes-gate (cdr ks))))))\n"
+       ";; Setup 1 MiB and 64 MiB refusal and accepted streams outside timing.\n"
+       "(def timing-values () -> (list i64) !io\n"
+       " (let* ((one (u8-vec-make 1048576 97)) (huge (u8-vec-make 67108864 97))\n"
+       " (small (stream-fill (u8-vec-make 65536 0) 0)) (large (stream-fill (u8-vec-make 262144 0) 0))\n"
+       " (early (early-best huge 5 1152921504606846975))\n"
+       " (lo (linear-best small 5 1152921504606846975)) (hi (linear-best large 5 1152921504606846975)))\n"
+       " (list early lo hi (early-best one 5 1152921504606846975))))\n"
+       ";; Fail closed on clock, validation, absolute latency or scaling failure.\n"
+       "(def timing-gate () -> str !io\n"
+       " (let* ((v (timing-values)) (early (car v)) (lo (cadr v)) (hi (nth 2 v)))\n"
+       " (if (and (>= early 0) (<= early 25000000) (>= (nth 3 v) 0) (<= (nth 3 v) 25000000)\n"
+       " (> lo 0) (> hi 0) (< hi (* lo 8)) (shapes-gate (list 1 3 5 6 7 8)))\n"
+       "  \"SOCKS5_TIMING_OK\" \"SOCKS5_TIMING_FAIL\")))\n"))
+
+;; Time both required resource gates directly in the package runner.
+(def- run-socks5-timing (repo alien tmp file tally) (!io !fs !exec)
+  (let* ((src (sh/path-join tmp "socks5_timing.aln")) (bin (sh/path-join tmp "socks5_timing"))
+         (_ (write-file src (cat (read-file (sh/path-join repo file)) (socks5-timing-source)))))
+    (->> tally
+      (run-marker-check repo "socks5_checked real timed gates build"
+        (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" src "--bin" bin) nil nil)
+      (run-line-check repo "socks5_checked 1/64 MiB <=25 ms refusal and six-shape <8x scaling, best-of-5"
+        (list bin "--call" "timing-gate") nil "\"SOCKS5_TIMING_OK\""))))
+
+;; Respect PATH for optional tools, then verify the selected executable's ownership.
+(def- socks5-tool (name) (!fs-ro !exec)
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "command -v \"$1\"" "_" name) ""))
+         (p (s/trim (at r 1))))
+    (if (and (= (at r 0) 0) (sh/safe-exe-p p)) p nil)))
+
+;; Compact Wasm must survive 5000 batches on Node's 200 KiB host stack.
+(def- run-socks5-wasm (repo alien tmp file tally) (!io !fs !fs-ro !exec)
+  (let* ((node (socks5-tool "node")) (src (sh/path-join tmp "socks5_wasi.aln"))
+         (wasm (sh/path-join tmp "socks5.wasm")) (runner (sh/path-join tmp "socks5_wasi.cjs"))
+         (_ (write-file src (cat (s/replace-all (read-file (sh/path-join repo file))
+                                  "(def main () -> str" "(def wasm-test-main () -> str")
+                                "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (_ (write-file runner (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
+              "const w=new WASI({version:'preview1',args:[p],env:{}});" (wasi-safe-imports-js)
+              "WebAssembly.instantiate(fs.readFileSync(p),imps).then(({instance})=>{w.start(instance);"
+              "const e=instance.exports,lp=e.alien_last_error?e.alien_last_error():0;if(lp)process.exit(2);})"
+              ".catch(e=>{console.error(e);process.exit(3);});\n"))))
+    (if (null node) (progn (print "[SKIP] socks5_checked compact Wasm32: node not found") tally)
+      (->> tally
+        (run-marker-check repo "socks5_checked compact/no-tail-call Wasm32 build"
+          (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" src "--out-obj" wasm) nil nil)
+        (run-line-check repo "socks5_checked compact Wasm32 5000 batches, node --stack-size=200"
+          (list node "--stack-size=200" runner wasm) nil "SOCKS5_CHECKED_OK ALL_TESTS_PASSED")))))
+
+;; Both strict check-only and actual object emission require zero fallbacks per target.
+(def- run-socks5-targets (repo alien tmp targets tally) (!io !exec)
+  (if (null targets) tally
+    (let* ((target (car targets)) (file "lib/checked_net_mods/socks5_checked.aln")
+           (opts (list alien "-O2" "--target" target "--strict-types" "--caps" "none"
+                       "--fail-on-opt-fallback" "--opt-notes" "--file" file)))
+      (run-socks5-targets repo alien tmp (cdr targets)
+        (->> tally
+          (run-marker-check repo (cat "socks5_checked " target " check-only 0 fallbacks")
+            (append opts (list "--check-only")) nil "0 fallback(s)")
+          (run-marker-check repo (cat "socks5_checked " target " out-obj 0 fallbacks")
+            (append opts (list "--out-obj" (sh/path-join tmp (cat "socks5_" target ".o")))) nil "0 fallback(s)"))))))
+
+;; Require the complete AArch64 stdout, or report an uncounted optional-tool skip.
+(def- run-socks5-a64 (repo alien tmp file tally) (!io !fs-ro !exec)
+  (let ((qemu (socks5-tool "qemu-aarch64")) (bin (sh/path-join tmp "socks5_a64")))
+    (if (null qemu) (progn (print "[SKIP] socks5_checked AArch64: qemu-aarch64 not found") tally)
+      (->> tally
+        (run-marker-check repo "socks5_checked build AArch64"
+          (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none"
+                "--lib-dir" "lib" "--file" file "--bin" bin) nil nil)
+        (run-line-check repo "socks5_checked AArch64 exact suite" (list qemu bin "--call" "main")
+          nil "\"SOCKS5_CHECKED_OK ALL_TESTS_PASSED\"")))))
+
+;; Python's strict UTF-8 decoder and set-based methods are independent references.
+(def- socks5-oracle-reference () -> str
+  (cat "import random,struct,sys\n"
+       "R=random.Random(19281929)\n"
+       "def ref(b,k,f,cap,base):\n"
+       " m=[0]*14; off=-1\n"
+       " def bad(rc,p): return [rc]+[0]*13,base+p if p>=0 else -1\n"
+       " if len(b)>cap: return bad(-13,0)\n"
+       " if not b: return bad(-2,len(b))\n"
+       " if k<=4:\n"
+       "  if b[0]!=(1 if k in (3,4) else 5): return bad(-3,0)\n"
+       "  if len(b)<2: return bad(-2,len(b))\n"
+       "  if k==1:\n"
+       "   n=b[1]\n"
+       "   if not n: return bad(-4,1)\n"
+       "   if len(b)<n+2: return bad(-2,len(b))\n"
+       "   if len(b)>n+2: return bad(-4,n+2)\n"
+       "   seen=set()\n"
+       "   for p,x in enumerate(b[2:],2):\n"
+       "    if f&1 and x in seen: return bad(-5,p)\n"
+       "    seen.add(x)\n"
+       "  elif k in (2,4):\n"
+       "   if len(b)>2: return bad(-4,2)\n"
+       "  else:\n"
+       "   n=b[1]; q=2+n\n"
+       "   if not n and not f&2: return bad(-6,1)\n"
+       "   if q>=len(b): return bad(-2,len(b))\n"
+       "   pn=b[q]; stop=q+1+pn\n"
+       "   if not pn: return bad(-6,q)\n"
+       "   if stop>len(b): return bad(-2,len(b))\n"
+       "   if stop<len(b): return bad(-4,stop)\n"
+       "   for a,z in ((2,q),(q+1,stop)):\n"
+       "    field=b[a:z]; errs=[]\n"
+       "    if f&8 and 0 in field: errs.append(field.index(0))\n"
+       "    if f&4:\n"
+       "     try: field.decode('utf-8','strict')\n"
+       "     except UnicodeDecodeError as e: errs.append(e.start)\n"
+       "    if errs: return bad(-6,a+min(errs))\n"
+       "   m[10:14]=[base+2,n,base+q+1,pn]\n"
+       " else:\n"
+       "  if k!=7 and b[0]!=5: return bad(-3,0)\n"
+       "  if k==7 and b[0]!=0: return bad(-8,0)\n"
+       "  if len(b)<2: return bad(-2,len(b))\n"
+       "  if k==7 and b[1]!=0: return bad(-8,1)\n"
+       "  if k==5 and b[1] not in (1,2,3): return bad(-7,1)\n"
+       "  if k==6 and b[1]>8 and not f&32: return bad(-7,1)\n"
+       "  if len(b)<3: return bad(-2,len(b))\n"
+       "  if k!=7 and b[2]!=0: return bad(-8,2)\n"
+       "  if k==7 and b[2]!=0 and not f&128: return bad(-12,2)\n"
+       "  if len(b)<4: return bad(-2,len(b))\n"
+       "  at=b[3]\n"
+       "  if at in (1,4):\n"
+       "   p=4; q=p+(4 if at==1 else 16)\n"
+       "   if q>len(b): return bad(-2,len(b))\n"
+       "  elif at==3:\n"
+       "   if len(b)<5: return bad(-2,len(b))\n"
+       "   if not b[4]: return bad(-4,4)\n"
+       "   p=5; q=p+b[4]\n"
+       "   if q>len(b): return bad(-2,len(b))\n"
+       "   if f&16:\n"
+       "    pos=p\n"
+       "    for label in b[p:q].split(b'.'):\n"
+       "     if not label: return bad(-10,min(pos,q-1))\n"
+       "     for j,x in enumerate(label):\n"
+       "      if j>=63 or not (48<=x<=57 or 65<=x<=90 or 97<=x<=122 or x==45): return bad(-10,pos+j)\n"
+       "      if x==45 and j==0: return bad(-10,pos+j)\n"
+       "     if label[-1]==45: return bad(-10,pos+len(label) if pos+len(label)<q else q-1)\n"
+       "     pos+=len(label)+1\n"
+       "  else: return bad(-9,3)\n"
+       "  if len(b)-q<2: return bad(-2,len(b))\n"
+       "  if k!=7 and len(b)-q!=2: return bad(-4,q+2)\n"
+       "  pt=int.from_bytes(b[q:q+2],'big')\n"
+       "  if k==5 and b[1]==1 and f&64 and not pt: return bad(-11,q)\n"
+       "  m[4:8]=[at,base+p,q-p,pt]\n"
+       "  if k==7: m[8:10]=[base+q+2,len(b)-q-2]\n"
+       " m[1:4]=[len(b),k,b[2] if k==7 else b[1]]\n"
+       " return m,off\n"))
+
+;; Enumerate byte borders, flags and slices before deterministic structured fuzzing.
+(def- socks5-oracle-corpus () -> str
+  (cat "seeds=[]\n"
+       "gold={1:bytes([5,2,0,2]),2:bytes([5,255]),3:bytes([1,1,97,1,98]),4:bytes([1,255]),"
+       "5:bytes([5,1,0,1,127,0,0,1,1,187]),6:bytes([5,8,0,3,1,97,255,255]),7:bytes([0,0,0,1,127,0,0,1,0,53,4,5])}\n"
+       "def add(k,f,b,s=0,e=None,cap=1000): seeds.append((k,f,b,s,len(b) if e is None else e,cap))\n"
+       "add(3,4,bytes([1,1,97,1,194,128]),e=5,cap=5)\n"
+       "for k,g in gold.items():\n"
+       " for f in range(256): add(k,f,g)\n"
+       " for e in range(len(g)+1): add(k,255,g+bytes([128]*3),0,e)\n"
+       " for p in range(len(g)):\n"
+       "  for x in range(256): add(k,0,g[:p]+bytes([x])+g[p+1:])\n"
+       " for s in range(4):\n"
+       "  for e in range(len(g)+1): add(k,255,bytes([99])*s+g+bytes([128]*3),s,s+e)\n"
+       "for x in range(256):\n"
+       " add(1,1,bytes([5,2,x,x])); add(1,0,bytes([5,2,x,x]))\n"
+       "for n in (0,1,52,63,64,254,255):\n"
+       " add(1,1,bytes([5,n])+bytes(range(n)))\n"
+       " for pn in (0,1,255):\n"
+       "  for f in (0,2,4,8,12,14): add(3,f,bytes([1,n])+b'a'*n+bytes([pn])+b'b'*pn)\n"
+       "names=[b'',b'a',b'A'*63,b'A'*64,b'A'*255,b'.'.join([b'a'*63]*4),b'a_b',b'a.',b'-a',b'a-',b'a..b',b'a-.b',b'123',b'0xFF',b'a.123',b'a.0xFF']\n"
+       "for name in names:\n"
+       " for k in (5,6,7):\n"
+       "  for f in (0,16,255):\n"
+       "   for pt in (0,65535): add(k,f,(bytes([0,0,0]) if k==7 else bytes([5,1,0]))+bytes([3,len(name)])+name+pt.to_bytes(2,'big'))\n"
+       "utf=[b'',b'a',b'\\0',bytes([127]),bytes([128]),bytes([193,191]),bytes([194,128]),bytes([223,191]),"
+       "bytes([224,159,191]),bytes([224,160,128]),bytes([237,159,191]),bytes([237,160,128]),bytes([239,191,191]),"
+       "bytes([240,143,191,191]),bytes([240,144,128,128]),bytes([244,143,191,191]),bytes([244,144,128,128]),bytes([245,128,128,128])]\n"
+       "for field in utf:\n"
+       " for f in (0,2,4,8,12,14):\n"
+       "  for u,p in ((field,b'a'),(b'a',field)): add(3,f,bytes([1,len(u)])+u+bytes([len(p)])+p)\n"
+       "while len(seeds)<60000:\n"
+       " k=R.randrange(1,8); f=R.randrange(256)\n"
+       " if k==1:\n"
+       "  n=R.choice([0,1,2,52,255]); b=bytes([5,n])+bytes(R.randrange(256) for _ in range(n))\n"
+       " elif k in (2,4): b=bytes([5 if k==2 else 1,R.randrange(256)])\n"
+       " elif k==3:\n"
+       "  u,p=R.choice(utf),R.choice(utf); b=bytes([1,len(u)])+u+bytes([len(p)])+p\n"
+       " else:\n"
+       "  at=R.choice([1,3,4]); a=R.choice(names) if at==3 else bytes(R.randrange(256) for _ in range(4 if at==1 else 16))\n"
+       "  b=(bytes([0,0,R.randrange(256)]) if k==7 else bytes([5,R.randrange(1,4) if k==5 else R.randrange(10),0]))+bytes([at])\n"
+       "  b+=(bytes([len(a)]) if at==3 else b'')+a+R.choice([0,1,53,255,256,443,65535]).to_bytes(2,'big')\n"
+       "  if k==7: b+=bytes(R.randrange(256) for _ in range(R.randrange(20)))\n"
+       " mode=R.randrange(6)\n"
+       " if mode==0: b=bytes(R.randrange(256) for _ in range(R.randrange(40)))\n"
+       " if mode==1 and b:\n"
+       "  p=R.randrange(len(b)); b=b[:p]+bytes([R.randrange(256)])+b[p+1:]\n"
+       " if mode==2: b+=bytes([255])\n"
+       " s=R.randrange(4); b=bytes([99])*s+b; e=len(b)\n"
+       " if mode in (3,4): e=R.randrange(s,e+1)\n"
+       " if mode==4: b=b[:e]+bytes([128]*3)\n"
+       " add(k,f,b,s,e,R.choice([max(0,e-s-1),e-s,1000]))\n"
+       "records=bytearray()\n"
+       "for k,f,b,s,e,cap in seeds:\n"
+       " base=len(records)+76; m,off=ref(b[s:e],k,f,cap,base+s)\n"
+       " records+=struct.pack('<BBHiiii14i',k,f,len(b),s,e,cap,off,*m)+b\n"
+       "open(sys.argv[1],'wb').write(records)\n"
+       "print('SOCKS5_ORACLE_CORPUS_OK',len(seeds))\n"))
+
+;; Invoke the independent reference and verify all fourteen slots and error offsets.
+(def- run-socks5-oracle (repo alien tmp file tally) (!io !fs-ro !exec)
+  (let ((python (socks5-tool "python3")) (corpus (sh/path-join tmp "socks5_corpus.bin"))
+        (bin (sh/path-join tmp "socks5-O2")))
+    (if (null python) (progn (print "[SKIP] socks5_checked independent oracle: python3 not found") tally)
+      (->> tally
+        (run-line-check repo "socks5_checked independent Python RFC corpus 60000 cases"
+          (list python "-c" (cat (socks5-oracle-reference) (socks5-oracle-corpus)) corpus)
+          nil "SOCKS5_ORACLE_CORPUS_OK 60000")
+        (run-line-check repo "socks5_checked independent oracle: 60000 cases, 0 mismatches"
+          (list bin "--call" "oracle" "--file-arg" corpus) nil "-1")))))
+
+;; Run all local targets and resource gates without the fast-mode skip path.
+(def- run-socks5-checked (repo alien tmp tally) (!io !fs !fs-ro !exec)
+  (let ((file "tests/stdlib/checked/net/socks5_checked_test.aln"))
+    (->> tally
+      (run-socks5-native repo alien tmp file (list "-O1" "-O2" "-Os"))
+      (run-socks5-targets repo alien tmp (list "x86-64-linux" "aarch64-linux"))
+      (run-socks5-a64 repo alien tmp file)
+      (run-socks5-oracle repo alien tmp file)
+      (run-socks5-timing repo alien tmp file)
+      (run-socks5-wasm repo alien tmp file))))
 
 ;; Checked codec suites shared by their parent section and their own `<name>` section: (name test-file marker).
 (def- checked-codec-specs () -> (list (list str))
@@ -8944,6 +9243,7 @@
         nil "BROTLI_MALFORMED_MATRIX_CI_OK")))
     ;; Section tiff_checked: checked TIFF 6.0 & EXIF IFD cycle-free hardened codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/stdlib/checked/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec "socks5_checked" '((rat run-socks5-checked)))
     (sec "mqtt_checked" '((rat run-checked-codec "mqtt_checked" "tests/stdlib/checked/mqtt_checked_test.aln" "MQTT_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/stdlib/checked/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section resp_checked: RESP2/RESP3 framing and byte-exact encoder conformance. The exact 512-continuation
@@ -9775,7 +10075,7 @@
            (list "prometheus_text_checked" "sqlite" "git" "flatbuffers" "arrow" "server_timing_checked"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "link_header_checked" "url_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "link_header_checked" "url_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -9870,7 +10170,7 @@
    (append (media-sections)
            (list "prometheus_text_checked" "automata" "raft" "cryptoproto" "server_timing_checked"
     "ropecrdt" "tls13" "http2" "jwt" "link_header_checked" "url_checked" "range_header_checked" "sip_uri_checked" "data_uri_checked" "ssh_checked" "elf_checked" "elf_checked_edges" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "sdp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "socks5_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "bech32_checked" "x509_dn_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "email_checked" "urn_checked" "dns_name_checked" "netstring_checked" "spdx_checked" "logfmt_checked" "base58_checked" "dotenv_checked" "bencode_checked" "iban_checked" "semver_range_checked" "duration_checked" "basic_auth_checked" "sri_checked" "baggage_checked" "permissions_policy_checked" "punycode_checked" "etag_checked" "traceparent_checked" "http_date_checked" "content_disp_checked" "content_range_checked" "via_header_checked" "x_forwarded_for_checked" "hsts_checked" "retry_after_checked" "host_header_checked" "cookie_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
