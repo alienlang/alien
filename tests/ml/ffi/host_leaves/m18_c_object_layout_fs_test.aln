@@ -4,6 +4,9 @@
 ;;; A C file has a structure, a typedef and an enumerator at file level, and a function whose own ones have the same names and
 ;;; other values. Every installed reader and the one in c_object.aln must return the values of the file level, and must refuse
 ;;; names that are missing, belong to a function only or stand for two structures.
+;;;
+;;; c-object! must also give static functions second names under -Werror, also one with an attribute, drop a renamed main function
+;;; and what only that reaches, and refuse a name that is missing or no C name and a main function without parameters.
 
 (import sh :as sh)
 (import str :as s)
@@ -99,11 +102,35 @@ Twin outer;
     (refused! "C text" "debug information: " src)
     (print (cat "[OK] " (sh/basename cc) ", unusable inputs refused"))))
 
+;; A static function with an attribute, and a main function that alone reaches another one.
+(def- names-source () -> str
+  "static __attribute__((noinline, const)) int twice(int n) { return 2 * n; }
+static __attribute__((noinline)) int only_main(int n) { return n + 1; }
+int main(int argc, char **argv) { return only_main(argc) + twice(argc) + (argv == 0); }
+")
+;; What c-object! makes of file with these flags and names: the symbols that nm lists, or the error.
+(def- named! ((dir str) (cc str) (file str) (flags (list str)) (names (list str))) -> str (!fs !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () -> str (co/c-object! dir "named" cc (append (list "-Wall" "-Wextra" "-Werror") flags) file names)))))
+    (if (eq (at r 0) 'ok) (at (sh/exec-cmd (list "nm" (str (at r 1))) "") 1) (str (at r 1)))))
+(def- second-names! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "names.c")) (void (sh/path-join dir "void.c")) (label (sh/basename cc)) (renamed "-Dmain=renamed")
+         (try! (lambda ((what str) (want str) (got str)) -> bool (check! (cat label ", " what ": got " got) (s/contains got want)))))
+    (write-file src (names-source))
+    (write-file void "int main(void) { return 0; }\n")
+    (let ((symbols (named! dir cc src (list "-O2" renamed) (list "other=twice"))))
+      (funcall try! "second name" " T other\n" symbols)
+      (check! (cat label ", renamed main dropped: got " symbols) (not (or (s/contains symbols "renamed") (s/contains symbols "only_main")))))
+    (funcall try! "types without a use" " T other\n" (named! dir cc src (list "-O0" "-g" renamed) (list "other=twice")))
+    (funcall try! "missing name" "absent" (named! dir cc src (list "-O2") (list "other=absent")))
+    (funcall try! "no C name" "with two C names" (named! dir cc src (list "-O2") (list "has\"quote=twice")))
+    (funcall try! "main without parameters" "a renamed main takes (int, char **)" (named! dir cc void (list "-O2" renamed) nil))
+    (print (cat "[OK] " label ", second names"))))
+
 (def- each-compiler! ((dir str) (names (list str))) -> bool (!io !fs !fs-ro !exec !try)
   (if (null names) t
     (let ((cc (sh/which (car names))))
       (if (not (stringp cc)) (print (cat "[SKIP] " (car names) ": not found"))
-        (progn (object! dir (str cc) "-gdwarf-4") (object! dir (str cc) "-gdwarf-5") (bad-inputs! dir (str cc))))
+        (progn (object! dir (str cc) "-gdwarf-4") (object! dir (str cc) "-gdwarf-5") (bad-inputs! dir (str cc)) (second-names! dir (str cc))))
       (each-compiler! dir (cdr names)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
