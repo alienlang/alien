@@ -70,7 +70,7 @@
                (was (if (or (null old) (not (equal o2 (pin)))) o2
                       (run-linked ld node (sh/path-join dir "old.wasm")
                                   (cons plan (build-core root old (sh/path-join dir "old")
-                                               (list cc "--target=wasm32" "-O2" "-ffreestanding" "-ffunction-sections" "-DAM_NO_HOST_ALLOC") "wasm32-none"))))))
+                                               (list cc "--target=wasm32" "-mbulk-memory" "-O2" "-ffreestanding" "-ffunction-sections" "-DAM_NO_HOST_ALLOC") "wasm32-none"))))))
           (cond ((not (and (equal o2 (pin)) (equal os (pin)))) (fail (cat "Wasm32 values at -O2 and -Os: " o2 ", " os)))
                 ((not (equal was (pin))) (fail (cat "Wasm32 values with am_vm.c: " was)))
                 ((> (mutant-loop root ld node dir plan (read-file rt) (mutants) 0) 0) -1)
