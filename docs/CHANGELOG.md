@@ -12,6 +12,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   through the sandbox a second time, because their helpers used `vec` and `string-join`, which the host evaluator does not
   have, and because a whole wave had the 64 MiB allocation allowance of one sandbox batch. A wave may now allocate 256
   MiB there, and each form in it at most 64 MiB.
+- The AlienDB guide warns that an older handle of a `db.storage` database must
+  [never be used again](db.md#known-problem-older-handles-arent-refused-dbstorage): it can remove acknowledged commits
+  without an error.
 - **Typed Alien-S objects with `v256` constants are reproducible:** A loop with two or more constant splats, such as
   `v256-set1-i32`, could compile to a different object each time, because the compiler moved them in front of the loop in
   the order of a map walk. They now keep their order in the source. The generated code was correct in every order.
