@@ -1,0 +1,112 @@
+(import doc.markdown_inline :as m)
+(import str :as s)
+
+;; Hex preserves whitespace, NUL and UTF-8 bytes in the transcript.
+(def- code ((name str) (raw str)) -> nil !io
+  (print (cat name "|" (s/bytes-to-hex (m/normalize-code-span raw)))))
+
+;; Print ordered backtick spans from a length bucket.
+(def- spans ((rows (list (pair i64 i64)))) -> str
+  (if (null rows) ""
+    (let ((p (car rows)))
+      (cat (str (car p)) ":" (str (cdr p)) (if (null (cdr rows)) "" ",") (spans (cdr rows))))))
+
+;; Read the bucket from the implementation and apply an absolute start cutoff.
+(def- bucket ((name str) (text str) (width i64) (cutoff i64)) -> nil !io
+  (let ((index (m/build-bt-map text (len text))))
+    (print (cat name "|" (spans (m/drop-bt-before (get-or index width nil) cutoff))))))
+
+;; Return the match fields and byte at which parsing resumes.
+(def- span-fields ((opener str) (tail str) (cached bool)) -> str
+  (let* ((text (cat opener tail))
+         (after (len opener))
+         (index (if cached (m/build-bt-map text (len text)) nil)))
+    (bind (hit payload resume cache) (m/match-backtick-span text after (len text) after index)
+      (cat (if hit "1" "0") "," (s/bytes-to-hex payload) "," (str resume)))))
+
+;; Print the normalized match with its test case label.
+(def- match-span ((label str) (opener str) (tail str) (cached bool)) -> nil !io
+  (print (cat label "|" (span-fields opener tail cached))))
+
+;; Print both forward scans, syntax classification and the reverse search from a byte window.
+(def- scan ((name str) (text str) (start i64) (needle i64)) -> nil !io
+  (let ((n (len text)))
+    (print (cat name "|" (str (m/scan-plain-inline text start n)) "," (str (m/scan-flat-clean text start n))
+                "," (if (m/has-inline-syntax-p text start n) "1" "0") "," (str (m/rfind-byte text (fx- n 1) needle))))))
+
+;; Sweep the byte tables in byte order and pack their answers into two ASCII fields.
+(def- specials ((i i64) (flat bool)) -> str
+  (if (fx= i 256) ""
+    (cat (if (if flat (m/flat-clean-special-p i) (m/inline-special-p i)) "1" "0")
+         (specials (fx+ i 1) flat))))
+
+;; Count trailing spaces with an explicit initial accumulator.
+(def- trailing ((name str) (text str) (acc i64)) -> nil !io
+  (print (cat name "|" (str (m/count-trailing-spaces text (len text) acc)))))
+
+;; Normalize boundary spaces and line feeds with independently varied neighbours.
+(def- code-rows () -> nil !io
+  (progn
+    (code "code-empty" "")
+    (code "code-single" " ")
+    (code "code-lf-only" "\n")
+    (code "code-paired" " x ")
+    (code "code-missing-left" "zx ")
+    (code "code-missing-right" " xz")
+    (code "code-blank" "   ")
+    (code "code-two-pairs" "  x  ")
+    (code "code-lf-middle" "a\nb")
+    (code "code-lf-first" "\nxz")
+    (code "code-lf-last" "xz\n")
+    (code "code-lf-paired" "\nx\n")
+    (code "code-neighbors" (cat "A\t" (bytes-byte 11) "\n\rZ"))
+    (code "code-nul-utf8" (cat " " (s/hex-to-bytes "c3a900") "\nX "))
+    (code "code-long" (cat " " (m/repeat-byte-loop (strbuf-new 0) 120 513) "\nZ "))))
+
+;; Use the same bucket and move only the cutoff across a run's starting byte.
+(def- backtick-rows () -> nil !io
+  (let ((text "ab`c``d`e```f``g`h"))
+    (progn
+      (bucket "bucket-before" text 2 3)
+      (bucket "bucket-equal" text 2 4)
+      (bucket "bucket-after" text 2 5)
+      (bucket "bucket-second-equal" text 2 13)
+      (bucket "bucket-second-after" text 2 14)
+      (bucket "bucket-width-one" text 1 3)
+      (bucket "bucket-width-three" text 3 3)
+      (bucket "bucket-missing-width" text 4 3)
+      (bucket "bucket-no-ticks" "plain" 2 4)
+      (match-span "match-simple" "`" " one `more" nil)
+      (match-span "match-skip-width" "``" " a`b ``tail" nil)
+      (match-span "match-cached" "``" " a`b ``tail" t)
+      (match-span "match-no-close" "``" " text" nil)
+      (match-span "match-wrong-width" "``" "x`y```z" t)
+      (match-span "match-lf" "`" "\nx\n`end" nil))))
+
+;; Sample both scanners around their fast windows and with a nonzero start.
+(def- scan-rows () -> nil !io
+  (progn
+    (scan "scan-empty" "" 0 120)
+    (scan "scan-short" "a*bc" 0 99)
+    (scan "scan-before-word" "abcdef*yz" 0 97)
+    (scan "scan-after-word" "abcdefg*yz" 0 121)
+    (scan "scan-html" "abcdefg\"a>b<c" 0 97)
+    (scan "scan-offset" "*01234567\nplain" 1 112)
+    (scan "scan-high" (cat "abc" (s/hex-to-bytes "c3a9ff") "def\\" "x") 2 255)
+    (scan "scan-long" (cat "*" (m/repeat-byte-loop (strbuf-new 0) 97 513) "&z") 1 97)
+    (print (cat "byte-table-inline|" (specials 0 nil)))
+    (print (cat "byte-table-flat|" (specials 0 t)))
+    (trailing "trail-empty" "" 7)
+    (trailing "trail-pair" "a  " 7)
+    (trailing "trail-tab" "a  \t" 7)
+    (trailing "trail-blank" "   " 7)
+    (trailing "trail-mixed" "a \t " 7)))
+
+;; Emit the markdown transcript in a fixed order.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (code-rows)
+    (backtick-rows)
+    (scan-rows)
+    (print "complete")
+    0))
