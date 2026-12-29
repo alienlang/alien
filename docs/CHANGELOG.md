@@ -174,9 +174,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The iOS reconciler host now implements its existing C ABI in [Typed Alien-S](alien-s.md). The verified host calls the
   same UIKit callbacks; reload and gesture recording stay in a separate object omitted from release links.
 - Explicit module exports expose `def-` and `defun-local` at XAO and interface boundaries without changing whole-program roots or binary bytes. Provider signature edits invalidate cached callers, old scanner caches rescan, and exported constrained generics retain their templates.
+- A durable HTAP table with more than 2,048 rows could not be flushed any more after an update or a delete. `dw-htap-durable-flush` or the push that triggered the flush failed with "non-canonical
+  chunk grid", and the files kept the old rows until the next start. Such changes are now written.
 - A durable HTAP table (`dw-htap-durable-start`, `mvc-dw-durable-start`) could keep the rows of an old history on disk when its database had been restored and had reached the same
-  transaction number again. A flush and `dw-verify-table!` didn't notice it. The start now compares the files with the database and writes the whole table again when they differ, which
-  is also the case once after a flush. An unchanged table is not written. The comparison takes time: 0.6 s for a million rows with two columns. A database table with a column segment and more than
+  transaction number again. A flush and `dw-verify-table!` didn't notice it. The start now compares the files with the database and writes the whole table again when they differ. An unchanged
+  table is not written. The comparison takes time: 0.6 s for a million rows with two columns. A database table with a column segment and more than
   2,048 rows can now be written; such a start failed before when it had to write.
 - Typed Alien-S freestanding leaves gain over-aligned stack buffers, slot addresses, borrowed pointers and pointer tables, C functions
   and callbacks (`--allow-extern-c`) on x86-64, AArch64 and Wasm32, all covered by `--verify-ir`
