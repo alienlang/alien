@@ -276,7 +276,67 @@
     (and (equal (xf/bank-step-indices (kern (list (st "z" 1) (st "y" 1)) sts) "z") (list 1 3 4))
          (bool-cases is (0 nil t) (1 t t) (2 nil t) (3 t t) (4 t nil) (5 nil nil)))))
 
+;; The set of the names `xs`.
+(def- names->set ((xs (list str))) -> (map str bool) (if (null xs) (map) (map-put (names->set (cdr xs)) (car xs) t)))
+
+;; Group 15: the set helpers return exact sets when both operands have the same number of names (no operand is the smaller one)
+;; and also when they do not, in either operand order. The free and the assigned names of a block join such ties from its branches.
+(def- t-set-ties () -> bool
+  (let* ((is (lambda ((xs (list str)) (ys (list str)) (both (list str)) (common (list str)) (rest (list str))) -> bool
+               (let ((a (names->set xs)) (b (names->set ys)))
+                 (and (equal (map-keys (rc/map-union-s2l a b)) both) (equal (map-keys (rc/map-union-s2l b a)) both)
+                      (equal (map-keys (rc/intersect-bool-maps a b)) common) (equal (map-keys (rc/intersect-bool-maps b a)) common)
+                      (equal (map-keys (rc/del-bool-keys a b)) rest)))))
+         (set2 (lambda ((p str) (q str)) -> (list ir/Stmt) (list (ir/SSet p (vr (cat p "0"))) (ir/SSet q (vr (cat q "0"))))))
+         (b (map-get (rc/precompute-block-info (list (ir/SIf (less (ir/XIn 0) (ir/XF32 0)) (set2 "p" "q") (set2 "r" "s")) (ir/SFor "i" 2 (set2 "t" "u")))) 0)))
+    (and (bool-cases is
+           ((list "a") (list "b") (list "a" "b") nil (list "a"))
+           ((list "a" "b") (list "c" "d") (list "a" "b" "c" "d") nil (list "a" "b"))
+           ((list "a" "b") (list "b" "c") (list "a" "b" "c") (list "b") (list "a"))
+           ((list "a" "b" "c") (list "a" "b" "c") (list "a" "b" "c") (list "a" "b" "c") nil)
+           ((list "a" "b" "c") (list "c" "d") (list "a" "b" "c" "d") (list "c") (list "a" "b"))
+           (nil (list "a") (list "a") nil nil) ((list "a") nil (list "a") nil (list "a")) (nil nil nil nil nil))
+         (if-some (bi b)
+           (and (equal (map-keys (rc/BlockInfo-wm bi)) (list "p" "q" "r" "s" "t" "u"))
+                (equal (map-keys (rc/BlockInfo-fv bi)) (list "p" "p0" "q" "q0" "r" "r0" "s" "s0" "t" "t0" "u" "u0")))
+           nil))))
+
+;; Group 16: the peak of a counted loop is the peak of its body on top of the locals live across the loop, plus one general
+;; register for the counter. Locals the loop does not keep alive, and earlier loops, add nothing.
+(def- t-for-peak () -> bool
+  (let* ((is (lambda ((ss (list ir/Stmt)) (v i64) (g i64)) -> bool (equal (rc/stmts-peak-regs ss) (cons v g))))
+         (x (dcl "x" (ld "a"))) (k (ir/SLet "k" (ir/TI32) (ir/XInt (ir/TI32) 1))) (use (lambda ((n str)) -> ir/Stmt (stow "a" (vr n))))
+         (two (list (dcl "y" (ld "b")) (dcl "z" (ld "c")) (stow "a" (sum (vr "y") (vr "z")))))
+         (loop (lambda ((ss (list ir/Stmt))) -> ir/Stmt (ir/SFor "i" 2 ss))))
+    (bool-cases is
+      ((list (loop nil)) 0 1)
+      ((list (loop two)) 2 1)
+      ((list x (loop (list (use "x")))) 1 1)
+      ((list x (loop two) (use "x")) 3 1)
+      ((list x (loop (cons (use "x") two))) 3 1)
+      ((list x (loop two)) 2 1)
+      ((list x (loop (list (use "x"))) (loop two)) 2 1)
+      ((list x k (loop two) (use "x") (use "k")) 3 2)
+      ((list (loop (list x (loop two) (use "x")))) 3 2)
+      ((list (loop two) (dcl "u" (ld "a")) (dcl "v" (ld "a")) (dcl "w" (ld "a")) (stow "a" (sum (vr "u") (sum (vr "v") (vr "w"))))) 3 1)
+      ((list (ir/SIf (less (ir/XIn 0) (ir/XF32 0)) (list (loop two)) (list (loop (list x (use "x")))))) 2 1))))
+
+;; Group 17: a query about the other steps skips exactly the step whose number is given, counting from the number of the first
+;; step, and takes delay lines too. The number -1 skips none.
+(def- t-xfade-skip () -> bool
+  (let* ((y (frame (list (stow "y" (ir/XIn 0))))) (z (frame (list (stow "z" (ir/XIn 0)))))
+         (d (frame (list (ir/SDelayWrite "z" (ir/XIn 0)))))
+         (is (lambda ((sts (list ir/Step)) (skip i64) (first i64) (want bool)) -> bool
+               (equal (xf/any-other-step-uses-region sts "z" skip first) want))))
+    (bool-cases is
+      ((list z y) 0 0 nil) ((list z y) 1 0 t) ((list z y) -1 0 t) ((list z y) 2 0 t)
+      ((list y z) 0 0 t) ((list y z) 1 0 nil) ((list y y z) 2 0 nil) ((list y y z) 1 0 t)
+      ((list z y z) 0 0 t) ((list z y z) 2 0 t) ((list z y z) 1 0 t)
+      ((list y z) 6 5 nil) ((list y z) 1 5 t) ((list y z) 5 5 t)
+      ((list y d) 1 0 nil) ((list y d) 0 0 t) (nil -1 0 nil))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow) (t-pin)
-                    (t-guard-union) (t-guard-names) (t-last-use-ext) (t-free-names) (t-xfade-names)) 1))
+                    (t-guard-union) (t-guard-names) (t-last-use-ext) (t-free-names) (t-xfade-names)
+                    (t-set-ties) (t-for-peak) (t-xfade-skip)) 1))

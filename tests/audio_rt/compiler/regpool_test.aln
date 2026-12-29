@@ -7,6 +7,9 @@
 ;;; 4. Random histories of allocations, releases, resets and limit changes on the x86-64 pool against a list of the registers in use.
 ;;; 5. Shared helpers (max, map counters, last use, spill slots, top-k) with exact oracles (mutation gates).
 ;;;    The register tables here are written out from the calling conventions, not computed.
+;;; 6. Last uses with repeated names, names in index expressions, and loop counters or nested locals that hide a local.
+;;; 7. top-k and the constant collection: least score, skipped keys, and order when fewer keys than asked for qualify.
+;;; 8. Loop counters in the register peaks.
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import audio_rt.ir :as ir)
@@ -15,6 +18,7 @@
 (import audio_rt.x64_regalloc :as x64)
 (import audio_rt_ref_helpers :only (lcg lcg-below))
 (import audio_rt_test_helpers :only (first-fail))
+(import compiler.check_helpers :only (bool-cases))
 
 ;; ---- 1. Bit scans ----
 
@@ -189,5 +193,150 @@
          (equal (rc/top-k-i64 (list 2 1) sm 1 1 nil nil) (list 2))
          (equal (rc/top-k-i64 (list 1 2) sm 2 1 nil nil) (list 1 2)))))
 
+;; ---- 6. Last uses ----
+
+;; An f32 local with value e.
+(def- dcl ((n str) (e ir/Expr)) -> ir/Stmt (ir/SLet n (ir/TF32) e))
+;; An i32 local.
+(def- ilet ((n str)) -> ir/Stmt (ir/SLet n (ir/TI32) (ir/XInt (ir/TI32) 1)))
+;; A store of local n.
+(def- use ((n str)) -> ir/Stmt (ir/SStore (ir/TF32) "a" (ir/IConst 0) (ir/XVar n)))
+;; A store of zero at index ix.
+(def- put-at ((ix ir/IExpr)) -> ir/Stmt (ir/SStore (ir/TF32) "a" ix (ir/XF32 0)))
+;; A condition that names no local.
+(def- cnd () -> ir/Expr (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0)))
+
+;; The entries of m for statements i..n-1, with -1 for a statement that is no declaration.
+(def- entries ((m (map i64 i64)) (i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons (map-get-or m i -1) (entries m (fx+ i 1) n))))
+
+;; The last uses of the declarations in ss, from the plain scan and from the block metadata, are exactly want.
+(def- last-uses-are ((ss (list ir/Stmt)) (want (list i64))) -> bool
+  (let ((n (len ss))
+        (b (map-get (rc/precompute-block-info ss) 0)))
+    (and (equal (entries (rc/compute-last-use ss) 0 n) want)
+      (if-some (bi b) (equal (entries (rc/BlockInfo-lu bi) 0 n) want) nil))))
+
+;; Every index form that names i.
+(def- forms ((i str)) -> (list ir/IExpr)
+  (let ((v (ir/IVar i)) (c (ir/IConst 1)))
+    (list v (ir/IAdd v c) (ir/IAdd c v) (ir/IMulc 2 v) (ir/IMask 3 v) (ir/IClamp 0 3 v) (ir/IClamp 0 3 (ir/IMask 3 (ir/IMulc 2 (ir/IAdd c v)))))))
+;; Every expression with an index: a load, an index value, and a block input.
+(def- readers ((ix ir/IExpr)) -> (list ir/Expr)
+  (list (ir/XLoad (ir/TF32) "a" ix) (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XIdx ix)) (ir/XBlockIn 0 ix)))
+;; Every place an index occurs in: a store, and an output of each such expression.
+(def- places ((ix ir/IExpr)) -> (list ir/Stmt)
+  (let ((es (readers ix))) (list (put-at ix) (ir/SOut 0 (nth 0 es)) (ir/SOut 0 (nth 1 es)) (ir/SOut 0 (nth 2 es)))))
+
+;; A use as an index is a use, in the block itself and in a nested body. Under a counter or a nested local of the same name it is not.
+(def- index-uses-ok ((ss (list ir/Stmt))) -> bool
+  (or (null ss)
+      (let ((s (list (car ss))))
+        (and (last-uses-are (append (list (ilet "i") (ilet "j")) s) (list 2 1 -1))
+             (last-uses-are (list (ilet "i") (ilet "j") (ir/SFor "k" 2 s) (ilet "j")) (list 2 1 -1 3))
+             (last-uses-are (list (ilet "i") (ilet "j") (ir/SIf (cnd) nil s)) (list 2 1 -1))
+             (last-uses-are (list (ilet "i") (ir/SFor "i" 2 s)) (list 0 -1))
+             (last-uses-are (list (ilet "i") (ir/SFor "k" 2 (cons (ilet "i") s))) (list 0 -1))
+             (index-uses-ok (cdr ss))))))
+;; The same for every place of each index form.
+(def- all-index-uses-ok ((fs (list ir/IExpr))) -> bool
+  (or (null fs) (and (index-uses-ok (places (car fs))) (all-index-uses-ok (cdr fs)))))
+;; The free names of an expression include those of its index.
+(def- index-names-ok ((es (list ir/Expr))) -> bool
+  (or (null es) (and (equal (map-keys (rc/expr-fvs (car es) (map))) (list "i")) (index-names-ok (cdr es)))))
+;; The same for each index form.
+(def- all-index-names-ok ((fs (list ir/IExpr))) -> bool
+  (or (null fs) (and (index-names-ok (readers (car fs))) (all-index-names-ok (cdr fs)))))
+
+;; Group 6: a declaration ends the life of an earlier local of the same name, after reading its own operands.
+(def- t-last-use () -> bool
+  (let* ((zero (ir/XF32 0)) (x (dcl "x" zero)) (at-i (put-at (ir/IVar "i"))) (inc (dcl "x" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "x") zero)))
+         (test (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (ir/XInt (ir/TI32) 1)))
+         (ext (lambda ((hs (list ir/Stmt)) (body (list ir/Stmt)) (want (list i64))) -> bool
+                (equal (entries (rc/compute-last-use-ext hs body) 0 (len hs)) want)))
+         (nested (rc/nested-uses (list (use "p") (use "q") (ir/SFor "r" 2 (list (use "r") (use "s")))) 4 (list "p") (map-put (map) "s" 9))))
+    (and (bool-cases last-uses-are
+           ((list x (use "x") x (use "x")) (list 1 -1 3 -1))
+           ((list x x (use "x")) (list 0 2 -1))
+           ((list x inc (use "x")) (list 1 2 -1))
+           ((list x inc) (list 1 1))
+           ((list x (ir/SSet "x" zero) x (use "x")) (list 1 -1 3 -1))
+           ;; A counter hides a local only in its own loop, where the exit test sees the counter too.
+           ((list (ilet "i") (ir/SFor "i" 2 (list at-i)) at-i) (list 2 -1 -1))
+           ((list (ilet "i") (ir/SFor "k" 2 (list (ir/SFor "i" 2 (list at-i)) at-i))) (list 1 -1))
+           ((list (ilet "i") (ir/SFor "k" 2 (list (ir/SFor "i" 2 (list at-i)))) (ilet "i")) (list 0 -1 2))
+           ((list (ilet "i") (ir/SLoopExit "i" 2 test (list at-i))) (list 0 -1))
+           ((list (ilet "i") (ir/SLoopExit "k" 2 test nil)) (list 1 -1))
+           ;; A nested local hides an outer one from its declaration to the end of its body, for assignments too.
+           ((list x (ir/SFor "k" 2 (list x (use "x") (ir/SSet "x" zero)))) (list 0 -1))
+           ((list x (ir/SFor "k" 2 (list (use "x") x))) (list 1 -1))
+           ;; It stays hidden inside deeper loops and after further declarations, and so does a local behind a counter.
+           ((list x (ir/SFor "k" 2 (list x (ir/SFor "j" 2 (list (use "x")))))) (list 0 -1))
+           ((list x (ir/SFor "k" 2 (list x (ir/SLoopExit "j" 2 (cnd) (list (use "x")))))) (list 0 -1))
+           ((list x (ir/SFor "k" 2 (list x (dcl "y" zero) (use "x")))) (list 0 -1))
+           ((list (ilet "i") (ir/SFor "i" 2 (list (dcl "y" zero) at-i))) (list 0 -1))
+           ((list x (ir/SFor "k" 2 (list inc))) (list 1 -1))
+           ((list x (ir/SFor "k" 2 (list (ir/SSet "x" zero)))) (list 1 -1))
+           ((list x (ir/SIf (cnd) (list x (use "x")) (list (use "x")))) (list 1 -1))
+           ((list x (ir/SIf (cnd) (list x (use "x")) (list x (use "x")))) (list 0 -1)))
+         (all-index-uses-ok (forms "i")) (all-index-names-ok (forms "i"))
+         (equal (map-keys (rc/expr-fvs (ir/XIdx (ir/IAdd (ir/IVar "i") (ir/IVar "j"))) (map))) (list "i" "j"))
+         (bool-cases ext
+           ((list (ilet "i") (ilet "j")) (list at-i) (list 2 1))
+           ((list (ilet "i") (ilet "j")) (list (ir/SFor "i" 2 (list at-i))) (list 0 1))
+           ((list (ilet "i") (ilet "i")) (list at-i) (list 0 2)))
+         (equal (map-keys nested) (list "q" "s")) (fx= (map-get-or nested "q" -1) 4) (fx= (map-get-or nested "s" -1) 9))))
+
+;; ---- 7. Highest scores ----
+
+;; A statement that uses the f32x4 constant with bits u once.
+(def- splat ((u i64)) -> ir/Stmt (ir/SLet "v" (ir/TF32x4) (ir/XSplat (ir/TF32x4) (ir/XF32 u))))
+
+;; Group 7: keys come out by falling score, ties in the order given, whether the count or the lack of keys ends the search. A
+;; score equal to the least one counts, a score of zero or less never does, and skipped or already taken keys do not come again.
+(def- t-top-k () -> bool
+  (let* ((m (map-put (map-put (map-put (map-put (map-put (map-put (map) 1 5) 2 5) 3 9) 4 2) 5 0) 6 -3)) (up (list 1 2 3 4 5 6 7))
+         (is (lambda ((ks (list i64)) (cap i64) (least i64) (skip (list i64)) (acc (list i64)) (want (list i64))) -> bool
+               (equal (rc/top-k-i64 ks m cap least skip acc) want)))
+         (body (list (splat 7) (splat 9) (splat 0) (ir/SFor "i" 2 (list (splat 7) (splat 5))) (ir/SIf (cnd) (list (splat 0)) (list (splat 0) (splat 11)))
+                     (ir/SLet "s" (ir/TF32) (ir/XF32 13)) (ir/SLet "n" (ir/TI32x4) (ir/XSplat (ir/TI32x4) (ir/XInt (ir/TI32) 13)))))
+         (consts (lambda ((skip (map i64 i64)) (cap i64) (least i64) (want (list i64))) -> bool
+                   (equal (rc/collect-v4-consts (lambda ((u i64)) -> i64 (cond ((fx= u 0) 1) ((fx= u 11) 5) (t 4))) body skip cap least) want))))
+    (and (bool-cases is
+           (up 3 1 nil nil (list 3 1 2)) (up 2 1 nil nil (list 3 1)) (up 1 1 nil nil (list 3))
+           (up 9 1 nil nil (list 3 1 2 4)) ((list 7 6 5 4 3 2 1) 9 1 nil nil (list 3 2 1 4))
+           (up 9 2 nil nil (list 3 1 2 4)) (up 9 3 nil nil (list 3 1 2)) (up 9 5 nil nil (list 3 1 2)) (up 9 6 nil nil (list 3)) (up 9 9 nil nil (list 3))
+           (up 9 10 nil nil nil) (up 9 -9 nil nil (list 3 1 2 4)) ((list 5 6 7) 9 -9 nil nil nil)
+           (up 2 1 (list 3) nil (list 1 2)) (up 9 1 (list 1 3) nil (list 2 4)) (up 9 1 (list 4 2 3 1) nil nil)
+           (up 0 1 nil nil nil) (up 0 1 nil (list 8 9) (list 9 8)) (up -1 1 nil (list 8 9) (list 9 8))
+           (up 2 1 nil (list 3) (list 3 1 2)) (up 9 5 (list 1) (list 8 3) (list 3 8 2)) (nil 3 1 nil (list 8 9) (list 9 8)))
+         (bool-cases consts
+           ((map) 9 1 (list 7 11 5 9 0)) ((map) 3 1 (list 7 11 5)) ((map) 9 4 (list 7 11 5 9)) ((map) 9 5 (list 7 11)) ((map) 0 1 nil)
+           ((map-put (map) 7 0) 9 1 (list 11 5 9 0)) ((map-put (map-put (map) 11 2) 5 1) 2 1 (list 7 9))))))
+
+;; ---- 8. Loop counters ----
+
+;; Group 8: a counted loop and an early-exit loop each hold one general register for their counter while the body runs, on top of
+;; the enclosing counters and live locals. Loops side by side or in two branches share it.
+(def- t-counters () -> bool
+  (let* ((for (lambda ((n str) (ss (list ir/Stmt))) -> ir/Stmt (ir/SFor n 2 ss)))
+         (exit (lambda ((n str) (ss (list ir/Stmt))) -> ir/Stmt (ir/SLoopExit n 2 (cnd) ss)))
+         (is
+           (lambda ((ss (list ir/Stmt)) (v i64) (g i64)) -> bool
+             (let ((b (map-get (rc/precompute-block-info ss) 0)))
+               (and (equal (rc/stmts-peak-regs ss) (cons v g))
+                 (if-some (bi b)
+                   (and (fx= (rc/BlockInfo-pk-v bi) v) (fx= (rc/BlockInfo-pk-g bi) g))
+                   nil)))))
+         (x (dcl "x" (ir/XF32 0)))
+         (at-k (put-at (ir/IVar "k"))))
+    (bool-cases is
+      (nil 0 0) ((list (for "i" nil)) 0 1) ((list (exit "i" nil)) 0 1)
+      ((list (for "i" (list (for "j" nil)))) 0 2) ((list (for "i" (list (exit "j" nil)))) 0 2) ((list (exit "i" (list (for "j" (list (exit "k" nil)))))) 0 3)
+      ((list (for "i" nil) (exit "j" nil) (for "k" nil)) 0 1)
+      ((list (ir/SIf (cnd) (list (for "i" nil)) nil)) 0 1) ((list (ir/SIf (cnd) nil (list (exit "i" nil)))) 0 1)
+      ((list (ir/SIf (cnd) (list (for "i" nil)) (list (for "i" (list (for "j" nil)))))) 0 2)
+      ((list (ilet "k") (for "i" (list at-k))) 0 2) ((list (ilet "k") (exit "i" (list at-k))) 0 2) ((list (ilet "k") (for "i" nil)) 0 1)
+      ((list (exit "i" (list (ilet "k") at-k))) 0 2) ((list (exit "i" (list x (use "x")))) 1 1) ((list x (exit "i" (list x (use "x"))) (use "x")) 2 1))))
+
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0) (t-helpers)) 1))
+(def main () -> i64 (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0) (t-helpers) (t-last-use) (t-top-k) (t-counters)) 1))
