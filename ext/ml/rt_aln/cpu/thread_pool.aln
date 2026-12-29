@@ -18,14 +18,16 @@
 ;;; nested in a running kernel or comes from another thread, runs its whole range on the calling thread. No
 ;;; dispatch therefore waits for a worker that waits for it, and closing a pool never strands a dispatch.
 ;;;
-;;; For the same reason, create one pool per process and keep it, not one per operation.
+;;; For the same reason, create one pool per process and keep it, not one per operation. Shutdown has two
+;;; phases: cpu-pool-destroy! seals the pool against new dispatches and joins the workers, then
+;;; cpu-pool-release! waits out every dispatch that entered before the seal and frees the pool state.
 ;;; Capture raw host pointers and scalars in a body, not large lists or vectors, which would
 ;;; be copied for every worker. A body must not call `recv`: replies share the mailbox.
 
 (module cpu.thread_pool
   (export CPU-MAX-THREADS
           cpu-hw-threads cpu-resolve-threads cpu-num-threads
-          CpuPool cpu-pool-create cpu-pool-for-state cpu-pool-destroy! cpu-pool-threads
+          CpuPool cpu-pool-create cpu-pool-for-state cpu-pool-destroy! cpu-pool-release! cpu-pool-threads
           cpu-pool-open?
           cpu-chunk-count cpu-chunk-lo
           cpu-parallel-for! cpu-parallel-for-c!
@@ -38,6 +40,7 @@
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
   (extern-c c-sched-yield "sched_yield" () -> i32)
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
 
   ;; Upper bound on the width of any pool, whatever the host or the environment says.
   (def CPU-MAX-THREADS () -> i64 64)
@@ -55,7 +58,13 @@
   (def- SENDING () -> i64 2)
   (def- RUNNING () -> i64 3)
 
-  ;; `state` points to two i64 words, the phase and the last job id, or is 0 for a pool with no parked workers.
+  ;; The users word at +16 counts the dispatches that may still touch the state. Destroy adds SEALED, which
+  ;; bars every later dispatch without losing that count, and the single owner calling release marks RELEASED
+  ;; once the count reaches zero before freeing the state.
+  (def- SEALED () -> i64 4294967296)
+  (def- RELEASED () -> i64 8589934592)
+
+  ;; `state` points to three i64 words, the phase, the last job id and the users, or is 0 with no parked workers.
   (struct CpuPool
     (threads i64)
     (workers (list pid))
@@ -219,10 +228,11 @@
   ;; ---- Pool lifecycle ----
 
   ;; Create a pool of nthreads (clamped to [1, 64]): the caller plus nthreads-1 parked workers.
-  ;; The width shrinks if the host refuses threads. Pair with cpu-pool-destroy!.
+  ;; The width shrinks if the host refuses threads. Pair with cpu-pool-destroy! to stop the workers, then
+  ;; cpu-pool-release! to free the pool state once no thread will start another call on the handle.
   (def cpu-pool-create ((nthreads i64)) -> CpuPool (!actors !ffi !try)
     (let* ((n (clamp-threads nthreads))
-           (state (if (fx= n 1) 0 (c-calloc 2 8))))
+           (state (if (fx= n 1) 0 (c-calloc 3 8))))
       (if (= state 0)
         (make-cpupool 1 nil 0)
         (let ((ws (spawn-parked (fx- n 1) nil)))
@@ -238,10 +248,48 @@
   (def cpu-pool-threads ((pool CpuPool)) -> i64
     (cpupool-threads pool))
 
-  ;; False once the pool has been destroyed.
+  ;; False once destroying the pool has begun: the seal comes before the phase closes, so neither word
+  ;; can still look open to a caller that arrives while the workers are being joined.
   (def cpu-pool-open? ((pool CpuPool)) -> bool !ffi
     (let ((state (cpupool-state pool)))
-      (or (= state 0) (not (= (ffi-atomic-load-acq-i64 state 0) (CLOSED))))))
+      (or (= state 0)
+          (and (< (ffi-atomic-load-acq-i64 state 16) (SEALED))
+               (not (= (ffi-atomic-load-acq-i64 state 0) (CLOSED)))))))
+
+  ;; Count this dispatch as a user of the state unless destroy has sealed the pool. The count is the first
+  ;; thing a dispatch touches and the last thing it gives back, so release can never free the state under a
+  ;; caller that is still running a chunk or collecting replies.
+  (def- admit-dispatch! ((state int)) -> bool !ffi
+    (let ((users (ffi-atomic-load-acq-i64 state 16)))
+      (cond
+        ((>= users (SEALED)) nil)
+        ((= (ffi-atomic-cas-i64! state 16 users (+ users 1)) users) t)
+        (t (admit-dispatch! state)))))
+
+  ;; Give back the count admit-dispatch! took. Nested dispatches each hold their own count, and a seal that
+  ;; landed in between stays in place because this only subtracts one. The dispatches run it under
+  ;; unwind-protect, so a trap outside the chunks themselves cannot strand the count and hang release.
+  (def- leave-dispatch! ((state int)) -> int !ffi
+    (ffi-atomic-xadd-i64! state 16 -1))
+
+  ;; Bar every later dispatch and claim the destroy; false when another caller claimed it first. Dispatches
+  ;; already counted keep their count until they leave.
+  (def- seal! ((state int)) -> bool !ffi
+    (let ((users (ffi-atomic-load-acq-i64 state 16)))
+      (cond
+        ((>= users (SEALED)) nil)
+        ((= (ffi-atomic-cas-i64! state 16 users (+ users (SEALED))) users) t)
+        (t (seal! state)))))
+
+  ;; Wait without a time limit until the destroyer has closed the phase and every sealed-in dispatch has left
+  ;; (if an actor dies inside a dispatch, the count never drops). False if the state was already marked
+  ;; released; concurrent or repeated release on a handle is undefined (see cpu-pool-release!).
+  (def- await-drained! ((state int)) -> bool !ffi
+    (let ((users (ffi-atomic-load-acq-i64 state 16)))
+      (cond
+        ((>= users (RELEASED)) nil)
+        ((and (= users (SEALED)) (= (ffi-atomic-load-acq-i64 state 0) (CLOSED))) t)
+        (t (progn (c-usleep 1000) (await-drained! state))))))
 
   ;; Close the pool for good; false if it was closed already. The sending phase only queues messages, so the wait
   ;; for it is short, and it cannot be the caller's own.
@@ -277,18 +325,42 @@
       ((equal (car ws) me) (cdr ws))
       (t (cons (car ws) (others (cdr ws) me)))))
 
-  ;; Stop and join the parked workers; returns how many exited (0 for a repeated call). Queued jobs finish first,
-  ;; and a dispatch on another thread either completes or gets ERR_POOL_CLOSED. A kernel may close its own pool:
-  ;; its worker cannot join itself, so it stops after the kernel returns and is not counted. The state words are
-  ;; kept for the life of the process, so using a destroyed pool is a clean error and not a read of freed memory.
+  ;; Stop and join the parked workers; returns how many exited (a concurrent or repeated call returns 0 immediately, before the first finishes joining). The seal comes first,
+  ;; so no dispatch can enter afterwards, while the ones already counted either complete or get
+  ;; ERR_POOL_CLOSED. Queued jobs finish before a worker stops. A kernel may close its own pool from any
+  ;; chunk: destroy does not wait for the dispatches it sealed in, since waiting for its own caller would
+  ;; deadlock, and a worker cannot join itself, so that worker stops after the kernel returns and is not
+  ;; counted. The state words stay valid until cpu-pool-release!, so probing a destroyed pool is a clean
+  ;; error rather than a read of freed memory. A kernel must never call cpu-pool-release! on its own pool.
   (def cpu-pool-destroy! ((pool CpuPool)) -> i64 (!actors !ffi)
     (let ((state (cpupool-state pool)))
-      (if (or (= state 0) (not (close! state)))
+      (if (or (= state 0) (not (seal! state)))
         0
-        (let* ((me (self)) (ws (cpupool-workers pool)) (rest (others ws me)))
-          (stop-workers! rest)
-          (if (fx< (length rest) (length ws)) (send me 'cpu-pool-stop) 0)
-          (join-workers! rest 0)))))
+        (progn
+          (close! state)
+          (let* ((me (self)) (ws (cpupool-workers pool)) (rest (others ws me)))
+            (stop-workers! rest)
+            (if (fx< (length rest) (length ws)) (send me 'cpu-pool-stop) 0)
+            (join-workers! rest 0))))))
+
+  ;; Free the 24 state bytes of a destroyed pool, waiting first for every dispatch that entered before the
+  ;; seal. The wait covers both dispatch paths, nested dispatches, and the caller's own chunk, which destroy
+  ;; does not join: no thread can still touch the state when the bytes are freed. Returns 0 without freeing
+  ;; anything for a pool that is still open, and 0 for a pool with no state (width 1, or one from
+  ;; cpu-pool-for-state); an open pool stays
+  ;; fully usable. Call it once the handle is finished with. Dispatches already in flight are drained
+  ;; safely, but no thread may start another call on the handle while release runs or afterwards, and any
+  ;; later use, including a second release, is undefined. A kernel or body must never release its own pool:
+  ;; on a closed pool the wait would be for its own dispatch, which cannot leave until the kernel returns.
+  ;; This second phase exists so destroyed pools stay safe to probe while a clean shutdown reclaims them.
+  (def cpu-pool-release! ((pool CpuPool)) -> i64 !ffi
+    (let ((state (cpupool-state pool)))
+      (cond
+        ((= state 0) 0)
+        ((< (ffi-atomic-load-acq-i64 state 16) (SEALED)) 0)
+        ((not (await-drained! state)) 0)
+        ((= (ffi-atomic-cas-i64! state 16 (SEALED) (RELEASED)) (SEALED)) (progn (c-free state) 1))
+        (t 0))))
 
   ;; ---- Dispatch ----
 
@@ -348,10 +420,8 @@
       ((fx< total 0) (cons "ERR_INVALID_ARG" "parallel-for total is negative"))
       (t nil)))
 
-  ;; Call (body lo hi) over balanced chunks that cover [0, total) exactly once. One chunk runs
-  ;; on the caller. Returns (ok . chunks) after all chunks end, or the first chunk's error:
-  ;; the body's own rt error, or ERR_WORKER for a trap.
-  (def cpu-parallel-for! ((pool CpuPool) (total i64) (grain i64) (body any)) -> (pair sym any) (!actors !ffi !try !dyn)
+  ;; The closure dispatch itself, once the caller has been counted as a user of the state.
+  (def- parallel-for-admitted ((pool CpuPool) (total i64) (grain i64) (body any)) -> (pair sym any) (!actors !ffi !try !dyn)
     (let ((bad (dispatch-error pool total))
           (k (cpu-chunk-count (cpupool-threads pool) total grain)))
       (cond
@@ -363,6 +433,37 @@
                 (ws (spawn-chunks! job body total k 1 (self) nil))
                 (s0 (run-nth body total k 0)))
            (finish k (collect-chunks! job ws body total k 1 s0)))))))
+
+  ;; Multi-chunk closure dispatch after admission (runs inside unwind-protect).
+  (def- parallel-for-multi ((pool CpuPool) (total i64) (k i64) (body any)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (let* ((job (next-job! (cpupool-state pool)))
+           (ws (spawn-chunks! job body total k 1 (self) nil))
+           (s0 (run-nth body total k 0)))
+      (finish k (collect-chunks! job ws body total k 1 s0))))
+
+  ;; Call (body lo hi) over balanced chunks that cover [0, total) exactly once. One chunk runs
+  ;; on the caller. Returns (ok . chunks) after all chunks end, or the first chunk's error:
+  ;; the body's own rt error, or ERR_WORKER for a trap. Zero- and one-chunk dispatches already run
+  ;; inside xa-try, so they return the count directly without paying for unwind-protect.
+  (def cpu-parallel-for! ((pool CpuPool) (total i64) (grain i64) (body any)) -> (pair sym any) (!actors !ffi !try !dyn)
+    (let ((state (cpupool-state pool)))
+      (cond
+        ((= state 0) (parallel-for-admitted pool total grain body))
+        ((not (admit-dispatch! state)) (finish 0 (pool-closed)))
+        (t
+         (let ((k (cpu-chunk-count (cpupool-threads pool) total grain)))
+           (cond
+             ((fx< total 0)
+              (let ((res (finish 0 (cons "ERR_INVALID_ARG" "parallel-for total is negative"))))
+                (leave-dispatch! state)
+                res))
+             ((fx= k 0) (leave-dispatch! state) (finish 0 nil))
+             ((fx= k 1)
+              (let ((res (finish 1 (run-chunk body 0 total))))
+                (leave-dispatch! state)
+                res))
+             (t (unwind-protect (parallel-for-multi pool total k body)
+                  (leave-dispatch! state)))))))))
 
   ;; A transient worker receives only integers and its parent's pid, never a kernel closure.
   (def- kernel-worker ((parent pid) (job int) (kernel int) (ctx int) (lo i64) (hi i64)) -> any (!actors !ffi !try)
@@ -398,10 +499,8 @@
         (ffi-atomic-cas-i64! state 0 (RUNNING) (IDLE))
         (finish k err))))
 
-  ;; As cpu-parallel-for!, for a C-callable kernel (i64 lo, i64 hi, void* ctx) -> i64 that
-  ;; returns nonzero on success, such as (ffi-callback f ...). Parked workers run it when
-  ;; available; when they are busy the whole range runs here. A pool with no workers starts threads.
-  (def cpu-parallel-for-c! ((pool CpuPool) (total i64) (grain i64) (kernel int) (ctx int)) -> (pair sym any) (!actors !ffi !try)
+  ;; The kernel dispatch itself, once the caller has been counted as a user of the state.
+  (def- parallel-for-c-admitted ((pool CpuPool) (total i64) (grain i64) (kernel int) (ctx int)) -> (pair sym any) (!actors !ffi !try)
     (let ((bad (dispatch-error pool total))
           (k (cpu-chunk-count (cpupool-threads pool) total grain)))
       (cond
@@ -419,6 +518,44 @@
              ((= phase (IDLE)) (run-on-parked pool kernel ctx total k))
              ((= phase (CLOSED)) (finish 0 (pool-closed)))
              (t (finish 1 (run-kernel kernel ctx 0 total)))))))))
+
+  ;; Multi-chunk C-kernel dispatch after admission (runs inside unwind-protect).
+  (def- parallel-for-c-multi ((pool CpuPool) (total i64) (k i64) (kernel int) (ctx int)) -> (pair sym any) (!actors !ffi !try)
+    (if (null (cpupool-workers pool))
+      (let* ((job (next-job! (cpupool-state pool)))
+             (ws (spawn-kernels! job kernel ctx total k 1 (self) nil))
+             (s0 (run-kernel-nth kernel ctx total k 0)))
+        (finish k (collect-kernels! job ws kernel ctx total k 1 s0)))
+      (let ((phase (ffi-atomic-cas-i64! (cpupool-state pool) 0 (IDLE) (SENDING))))
+        (cond
+          ((= phase (IDLE)) (run-on-parked pool kernel ctx total k))
+          ((= phase (CLOSED)) (finish 0 (pool-closed)))
+          (t (finish 1 (run-kernel kernel ctx 0 total)))))))
+
+  ;; As cpu-parallel-for!, for a C-callable kernel (i64 lo, i64 hi, void* ctx) -> i64 that
+  ;; returns nonzero on success, such as (ffi-callback f ...). Parked workers run it when
+  ;; available; when they are busy the whole range runs here. A pool with no workers starts threads.
+  ;; Zero- and one-chunk dispatches already run inside xa-try, so they return the count directly
+  ;; without paying for unwind-protect.
+  (def cpu-parallel-for-c! ((pool CpuPool) (total i64) (grain i64) (kernel int) (ctx int)) -> (pair sym any) (!actors !ffi !try)
+    (let ((state (cpupool-state pool)))
+      (cond
+        ((= state 0) (parallel-for-c-admitted pool total grain kernel ctx))
+        ((not (admit-dispatch! state)) (finish 0 (pool-closed)))
+        (t
+         (let ((k (cpu-chunk-count (cpupool-threads pool) total grain)))
+           (cond
+             ((fx< total 0)
+              (let ((res (finish 0 (cons "ERR_INVALID_ARG" "parallel-for total is negative"))))
+                (leave-dispatch! state)
+                res))
+             ((fx= k 0) (leave-dispatch! state) (finish 0 nil))
+             ((fx= k 1)
+              (let ((res (finish 1 (run-kernel kernel ctx 0 total))))
+                (leave-dispatch! state)
+                res))
+             (t (unwind-protect (parallel-for-c-multi pool total k kernel ctx)
+                  (leave-dispatch! state)))))))))
 
   ;; ---- Verbs ----
 

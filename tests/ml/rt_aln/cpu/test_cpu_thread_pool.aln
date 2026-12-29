@@ -150,6 +150,7 @@
            (a (cover-sizes nil pool 50))
            (b (cover-sizes t pool 200)))
       (check-eq "workers joined" (fx- w 1) (tp/cpu-pool-destroy! pool))
+      (check-eq "coverage state released" (if (fx= w 1) 0 1) (tp/cpu-pool-release! pool))
       (print (cat "  width " (str w) ": " (str a) " closure and " (str b) " kernel dispatches"))
       (cover-widths (cdr widths) (fx+ acc (fx+ a b))))))
 
@@ -364,6 +365,12 @@
   (if (fx< lo 3) 1
     (progn (check-eq "close from a worker" 2 (tp/cpu-pool-destroy! (car (context ctx)))) 1)))
 
+;; Close the pool from the caller's own chunk instead. The queued jobs still finish, so all three
+;; workers are joined and the dispatch itself returns normally rather than deadlocking on its caller.
+(def- closing-caller-kernel ((lo i64) (_hi i64) (ctx int)) -> i64 (!actors !ffi !try !dyn !net)
+  (if (fx> lo 0) 1
+    (progn (check-eq "close from the caller" 3 (tp/cpu-pool-destroy! (car (context ctx)))) 1)))
+
 ;; Drop n forged replies left in the mailbox.
 (def- drain-forged ((n i64)) -> i64 !actors
   (if (fx= n 0) 0
@@ -399,7 +406,23 @@
           (check-eq "closed by its worker" '(err "ERR_POOL_CLOSED")
             (outcome (tp/cpu-parallel-for-c! pool 4 1 (bump-fn) (ffi-ptr-add p 64)))))))
     (check-eq "already closed" 0 (tp/cpu-pool-destroy! pool))
+    (check-eq "nested state released" 1 (tp/cpu-pool-release! pool))
     (check-eq "nested mailbox empty" nil (recv-timeout 0))))
+
+;; A pool closed from the dispatching thread's own chunk must still finish that dispatch, then release.
+(def- test-close-from-caller () -> i64 (!actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 4)))
+    (with-broker pool
+      (lambda ((p int))
+        (progn
+          (check-eq "caller closes inside a dispatch" '(ok 4)
+            (outcome (tp/cpu-parallel-for-c! pool 4 1
+                       (ffi-callback closing-caller-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) p)))
+          (check-eq "closed by its caller" '(err "ERR_POOL_CLOSED")
+            (outcome (tp/cpu-parallel-for-c! pool 4 1 (bump-fn) (ffi-ptr-add p 64)))))))
+    (check-eq "caller-closed already closed" 0 (tp/cpu-pool-destroy! pool))
+    (check-eq "caller-closed state released" 1 (tp/cpu-pool-release! pool))
+    (check-eq "caller-closed mailbox empty" nil (recv-timeout 0))))
 
 ;; ---- Closing against submitting ----
 
@@ -441,7 +464,103 @@
              (b (recv-match ((list 'joined n) n) ((:after 20000) (error "a closer hung"))))
              (done (collect-submitters ws 0)))
         (check-eq "one closer joins" 3 (fx+ a b))
+        (check-eq "raced state released" 1 (tp/cpu-pool-release! pool))
         (close-race (fx- rounds 1) (fx+ total done))))))
+
+;; ---- Releasing a pool that another thread is still using ----
+;;
+;; Every pool in this suite is released after its last probe, including the 300 close races and the 50
+;; lifecycle cycles. That is what makes the Valgrind run of this binary a leak check: a release that
+;; returned 1 without freeing would leave kilobytes definitely lost, however clean its return values look.
+
+;; Wait until the flag at p+off is set, or fail at the deadline.
+(def- await-flag ((p int) (off i64) (deadline i64)) -> i64 (!ffi !io)
+  (cond
+    ((not (= (ffi-atomic-load-acq-i64 p off) 0)) 0)
+    ((> (sys-time-ns) deadline) (error "a release handshake flag was never set"))
+    (t (progn (c-sched-yield) (await-flag p off deadline)))))
+
+;; The context words are +0 the caller's chunk has started, +8 destroy has returned, +16 release has
+;; returned, +24 that last flag as the caller's chunk saw it, and +32 the chunks that ran. Chunk 0 waits
+;; for destroy, then stays inside the dispatch for another 150 ms. Destroy joins the workers during that
+;; window but cannot join this caller, whose dispatch still has to collect its replies and give the pool
+;; back afterwards.
+(def- slow-chunk ((lo i64) (ctx int)) -> i64 (!ffi !io)
+  (progn
+    (ffi-atomic-xadd-i64! ctx 32 1)
+    (if (fx> lo 0) 1
+      (progn
+        (ffi-atomic-store-rel-i64! ctx 0 1)
+        (await-flag ctx 8 (+ (sys-time-ns) 20000000000))
+        (c-usleep 150000)
+        (ffi-atomic-store-rel-i64! ctx 24 (ffi-atomic-load-acq-i64 ctx 16))
+        1))))
+
+;; The same slow chunk in the C-callable form.
+(def- slow-kernel ((lo i64) (_hi i64) (ctx int)) -> i64 (!ffi !io) (slow-chunk lo ctx))
+
+;; Destroy a pool while another thread is in chunk 0, then release it from a third thread. Release has to
+;; wait for that dispatch, so chunk 0 must observe release as not yet returned even after its 150 ms. The
+;; releaser then allocates the pool state's own 24 bytes and writes 3, the value the dispatch would have
+;; compared against on its way out: freeing early would let a stale caller find 3 in reused memory and
+;; turn it into 1, and Valgrind would report the freed read either way.
+(def- test-release-drains ((c-path bool)) -> i64 (!actors !ffi !try !dyn !io)
+  (let* ((pool (tp/cpu-pool-create 4)) (ctx (c-malloc 64)) (me (self))
+         (label (if c-path "kernel" "closure")))
+    (ffi-memset ctx 0 64)
+    (ffi-write-i64 ctx 24 -1)
+    (spawn (lambda ()
+             (send me (list 'slow-dispatch
+                            (outcome (if c-path
+                                       (tp/cpu-parallel-for-c! pool 4 1
+                                         (ffi-callback slow-kernel ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx)
+                                       (tp/cpu-parallel-for! pool 4 1
+                                         (lambda ((lo i64) (_hi i64)) (slow-chunk lo ctx)))))))) nil)
+    (spawn (lambda ()
+             (progn
+               (await-flag ctx 8 (+ (sys-time-ns) 20000000000))
+               (let* ((rc (tp/cpu-pool-release! pool)) (again (c-malloc 24)))
+                 (ffi-write-i64 again 0 3)
+                 (ffi-atomic-store-rel-i64! ctx 16 1)
+                 (send me (list 'slow-release rc again))))) nil)
+    (await-flag ctx 0 (+ (sys-time-ns) 20000000000))
+    (check-eq (cat label " workers joined under a slow caller") 3 (tp/cpu-pool-destroy! pool))
+    (ffi-atomic-store-rel-i64! ctx 8 1)
+    (let* ((done (recv-match ((list 'slow-dispatch r) r)
+                   ((:after 20000) (error "the slow dispatch hung"))))
+           (rel (recv-match ((list 'slow-release rc again) (list rc again))
+                  ((:after 20000) (error "the release hung")))))
+      (check-eq (cat label " slow dispatch completes") '(ok 4) done)
+      (check-eq (cat label " slow pool released") 1 (car rel))
+      (check-eq (cat label " release waited for chunk 0") 0 (ffi-read-i64 ctx 24))
+      (check-eq (cat label " slow chunks ran") 4 (ffi-read-i64 ctx 32))
+      (check-eq (cat label " reused bytes untouched") 3 (ffi-read-i64 (nth 1 rel) 0))
+      (c-free (nth 1 rel))
+      (c-free ctx)
+      0)))
+
+;; Repeat the slow-caller release on both dispatch paths, since only one of them parks its workers.
+(def- release-drain-rounds ((n i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (if (fx= n 0) 0
+    (progn (test-release-drains t) (test-release-drains nil) (release-drain-rounds (fx- n 1)))))
+
+;; Release must refuse a pool that was never destroyed, and the refusal must cost the pool nothing.
+(def- test-release-open () -> i64 (!actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 3)) (p (c-malloc (fx* 7 8))))
+    (ffi-memset p 0 (fx* 6 8))
+    (ffi-write-i64 p (fx* 6 8) -1)
+    (check-eq "release of an open pool" 0 (tp/cpu-pool-release! pool))
+    (check-eq "open after a refused release" t (tp/cpu-pool-open? pool))
+    (check-eq "kernel after a refused release" '(ok 3)
+      (outcome (tp/cpu-parallel-for-c! pool 6 1 (bump-fn) p)))
+    (check-eq "closure after a refused release" '(ok 3)
+      (outcome (tp/cpu-parallel-for! pool 6 1 (lambda ((lo i64) (hi i64)) (bump-range p lo hi)))))
+    (check-counters "refused release" p 0 6 2)
+    (check-eq "a second open release" 0 (tp/cpu-pool-release! pool))
+    (check-eq "join after refused releases" 2 (tp/cpu-pool-destroy! pool))
+    (check-eq "release once destroyed" 1 (tp/cpu-pool-release! pool))
+    (c-free p)
+    0))
 
 ;; ---- Lifecycle ----
 
@@ -451,6 +570,7 @@
     (let ((pool (tp/cpu-pool-create 4)))
       (repeat-dispatch t pool p 64 1 1)
       (check-eq "cycle join" 3 (tp/cpu-pool-destroy! pool))
+      (check-eq "cycle state released" 1 (tp/cpu-pool-release! pool))
       (cycle-pools (fx- n 1) p))))
 
 ;; Clamping, repeated destroy, use after destroy, and pool churn.
@@ -461,8 +581,10 @@
         (p (c-malloc (fx* 65 8))))
     (check-eq "low clamp" 1 (tp/cpu-pool-threads one))
     (check-eq "nothing to join" 0 (tp/cpu-pool-destroy! one))
+    (check-eq "no state to release" 0 (tp/cpu-pool-release! one))
     (check-eq "high clamp" 64 (tp/cpu-pool-threads wide))
     (check-eq "wide join" 63 (tp/cpu-pool-destroy! wide))
+    (check-eq "wide state released" 1 (tp/cpu-pool-release! wide))
     (check-eq "open" t (tp/cpu-pool-open? pool))
     (check-eq "join" 2 (tp/cpu-pool-destroy! pool))
     (check-eq "closed" nil (tp/cpu-pool-open? pool))
@@ -471,6 +593,7 @@
       (outcome (tp/cpu-parallel-for! pool 9 1 (lambda ((lo i64) (hi i64)) 0))))
     (check-eq "kernel on closed pool" '(err "ERR_POOL_CLOSED")
       (outcome (tp/cpu-parallel-for-c! pool 9 1 1 0)))
+    (check-eq "probed state released" 1 (tp/cpu-pool-release! pool))
     (ffi-memset p 0 (fx* 64 8))
     (ffi-write-i64 p (fx* 64 8) -1)
     (cycle-pools 50 p)
@@ -505,7 +628,8 @@
       (check-eq "state pool width" 4 (tp/cpu-pool-threads pool))
       (cover-case nil pool 1009 1 20)
       (cover-case t pool 1009 1 20)
-      (check-eq "state pool owns nothing" 0 (tp/cpu-pool-destroy! pool)))
+      (check-eq "state pool owns nothing" 0 (tp/cpu-pool-destroy! pool))
+      (check-eq "state pool releases nothing" 0 (tp/cpu-pool-release! pool)))
     (rt/rt-state-destroy! st)
     0))
 
@@ -592,6 +716,7 @@
       (print "  empty dispatch latency checks passed"))
     (tp/cpu-pool-destroy! p1)
     (tp/cpu-pool-destroy! p8)
+    (check-eq "speed state released" '(0 1) (list (tp/cpu-pool-release! p1) (tp/cpu-pool-release! p8)))
     (c-free x)
     (c-free y)
     0))
@@ -607,13 +732,19 @@
     (test-concurrent pool)
     (test-gc pool8 5)
     (check-eq "gc pool joined" 7 (tp/cpu-pool-destroy! pool8))
+    (check-eq "gc state released" 1 (tp/cpu-pool-release! pool8))
     (test-errors pool)
     (test-nested pool)
     (test-nested-replies pool)
     (test-nested-parked)
+    (test-close-from-caller)
     (close-race 300 0)
     (print "  300 close races completed")
+    (release-drain-rounds 3)
+    (print "  releases waited out slow callers on both paths")
+    (test-release-open)
     (check-eq "main pool joined" 3 (tp/cpu-pool-destroy! pool))
+    (check-eq "main state released" 1 (tp/cpu-pool-release! pool))
     (test-lifecycle)
     (test-verbs)
     (test-poisoned (tp/register-thread-pool-verbs! (rt/verb-registry-new)))
