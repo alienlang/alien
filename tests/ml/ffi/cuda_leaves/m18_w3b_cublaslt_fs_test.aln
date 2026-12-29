@@ -245,7 +245,7 @@
     (print "[OK] Non-PTX CPU/Metal runtime with W3B+W8A leaves compiles without warnings")
     (if (null missing)
       (progn
-        (db/bind-runtime! tmp ar cc ub-o link (argv ub-cc ub-flags (list "-E" "-dM") macros) macros)
+        (db/bind-runtime! tmp ar "w50_pure_drivers/bind_runtime.aln" cc ub-o link (argv ub-cc ub-flags (list "-E" "-dM") macros) macros)
         (run-runtime-builds! tmp cc link ub-o (if (null gcc) "" ssp-o)))
       (progn (print (cat "[SKIP] host-integration + parity: " missing)) t))))
 

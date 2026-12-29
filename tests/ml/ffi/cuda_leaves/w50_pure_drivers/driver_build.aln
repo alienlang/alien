@@ -42,12 +42,13 @@
 
   ;; -O2 for compiler cc, but static functions keep the C calling convention and every argument, so a driver can call them.
   ;; Clang has no option to spare them from its interprocedural passes, which drop constant arguments, so it runs no passes on
-  ;; its intermediate code. For GCC there are options. Without inlining, it no longer sees that two of its warnings are false in
+  ;; its intermediate code. For GCC there are options, one of which keeps variables that only a driver sets. Without inlining, it no longer sees that two of its warnings are false in
   ;; parts of the runtime that are not tested here. Nothing here needs the place of each variable, which takes it long to find.
   (def whole-functions ((cc (list str))) -> (list str) !exec
     (if (s/contains (must-run! "compiler version" (append cc (list "--version"))) "clang")
       (list "-O2" "-Xclang" "-disable-llvm-passes")
-      (list "-O2" "-fno-inline" "-fno-ipa-sra" "-fno-ipa-cp" "-fno-ipa-icf" "-fkeep-static-functions" "-fno-var-tracking"
+      (list "-O2" "-fno-inline" "-fno-ipa-sra" "-fno-ipa-cp" "-fno-ipa-icf" "-fkeep-static-functions"
+            "-fno-ipa-reference-addressable" "-fno-var-tracking"
             "-Wno-error=nonnull" "-Wno-error=maybe-uninitialized")))
 
   ;; Runs the compiler commands, whose last word is the output, at the same time.
@@ -72,26 +73,26 @@
   (def missing-tool () -> (? str) (!fs-ro !exec !try)
     (cond ((s/contains (target!) "darwin") "Mach-O objects are not supported") ((null (objcopy)) "objcopy not found") (t nil)))
 
-  ;; Runs script file of this directory, which reads debug information, with alien-run tool ar.
+  ;; Runs script file of tests/ml/ffi/cuda_leaves, which reads debug information, with alien-run tool ar.
   (def- run-script! ((ar str) (file str) (args (list str))) -> str !exec
     (must-run! file
       (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
-                    (sh/path-join "tests/ml/ffi/cuda_leaves/w50_pure_drivers" file)) args)))
+                    (sh/path-join "tests/ml/ffi/cuda_leaves" file)) args)))
 
   ;; Checks that the generator of the bindings refuses what it cannot bind.
   (def check-bindings! ((ar str)) -> bool !exec
-    (if (s/contains (run-script! ar "c_bindings_selftest.aln" nil) "C_BINDINGS_SELFTEST_OK") t
+    (if (s/contains (run-script! ar "w50_pure_drivers/c_bindings_selftest.aln" nil) "C_BINDINGS_SELFTEST_OK") t
       (error "c_bindings_selftest.aln did not finish")))
 
-  ;; Writes module w50_c for runtime object obj to dir. dwarf_reader.aln needs final offsets, so obj is linked with its leaves
+  ;; Writes module w50_c for runtime object obj to dir with script, which names what the driver uses. dwarf_reader.aln needs final offsets, so obj is linked with its leaves
   ;; link first; that program never runs, so what the driver defines may be missing. listing is the runtime-argv command that
   ;; lists the macros into file macros. ar is the alien-run tool.
-  (def bind-runtime! ((dir str) (ar str) (cc (list str)) (obj str) (link (list str)) (listing (list str)) (macros str)) -> str !exec
+  (def bind-runtime! ((dir str) (ar str) (script str) (cc (list str)) (obj str) (link (list str)) (listing (list str)) (macros str)) -> str !exec
     (let ((image (cat obj ".linked")))
       (must-run! "link for debug information"
         (append cc (cons obj (append link (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image)))))
       (must-run! "preprocessor" listing)
-      (run-script! ar "bind_runtime.aln" (list image macros (target!) (sh/path-join dir "w50_c.aln")))))
+      (run-script! ar script (list image macros (target!) (sh/path-join dir "w50_c.aln")))))
 
   ;; Makes the static functions fns of obj global as w50_name. A name that is missing fails the link of the driver. These are two
   ;; runs, because llvm-objcopy looks up --globalize-symbol under the old name and GNU objcopy under the new one.

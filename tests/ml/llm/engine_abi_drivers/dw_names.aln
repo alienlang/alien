@@ -1,0 +1,15 @@
+;;; The structs and constants of ext/ml/dw_gpu/alien_dw_gpu_cuda.h that dw_driver.aln uses.
+
+(module engine_abi_drivers.dw_names
+  (export dw-structs dw-constants)
+
+  (def dw-structs () -> (list str)
+    '("DwConfig" "DwArenaPlan" "DwOpMetrics" "DwVramStats" "DwFilterSpec" "DwSortSpec" "DwJoinBuildSpec" "DwJoinProbeSpec"
+      "DwAggSpec" "DwQuerySpec" "DwVecExactSpec" "DwIvfPqSearchSpec" "DwGraphSearchSpec"))
+
+  (def dw-constants () -> (list str)
+    '("DW_OK" "DW_ERR_INVALID_ARG" "DW_ERR_PLAN_INVALID" "DW_ERR_VRAM_BUDGET" "DW_ERR_UNSUPPORTED"
+      "DW_ERR_OUT_CAPACITY" "DW_ERR_BUSY"
+      "DW_ERR_POISONED" "DW_ERR_CUDA" "DW_TYPE_I32" "DW_TYPE_U32" "DW_TYPE_F32" "DW_TYPE_F64" "DW_PRED_LT"
+      "DW_AGG_COUNT_STAR"
+      "DW_QUERY_TPCH_Q6" "DW_METRIC_L2" "DW_IVF_DIRECT" "DW_NULL_ROW")))

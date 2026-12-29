@@ -1,0 +1,551 @@
+;;; Calls all 46 exports of libalien_dw_gpu_cuda.so on the CUDA stand-in dw_mock_cuda.als, under the Gate-Z interposer:
+;;; plans against the header's inline planner, every operator, repeated operators without an allocation, failed launches and
+;;; transfers with their quarantine, threads, and the 64 slots of the handle registry.
+;;; m38_dw_gpu_cuda_pure_aln_test.aln builds it, runs it and pins the number of checks. The first argument is ordinary
+;;; or tagged, the kind of device addresses that the stand-in gives out. With --memcheck, the comparisons of anonymous
+;;; memory are left out, because Valgrind maps some of its own, and pvalloc, which it does not have.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import engine_abi_drivers.driver_words :only (hx is unset word spec address-base! retag))
+(import engine_api :as dw)
+
+;; Exports for Alien callers, which the header does not declare.
+(extern-c aln-create "dw_ffi_engine_create_rel_aln" ((dev i64) (cols i64) (rows i64) (bytes i64)) -> i64)
+(extern-c aln-destroy "dw_ffi_engine_destroy_aln" ((h i64)) -> i64)
+(extern-c aln-acquire "dw_ffi_stage_acquire_lease_aln" ((h i64)) -> i64)
+(extern-c aln-abort "dw_ffi_stage_abort_lease_aln" ((h i64) (token i64)) -> i64)
+(extern-c aln-write "dw_ffi_stage_write_i32_aln" ((h i64) (token i64) (at i64) (v i64)) -> i64)
+(extern-c aln-read "dw_ffi_stage_read_i32_aln" ((h i64) (token i64) (at i64)) -> i64)
+(extern-c aln-begin "dw_ffi_stage_begin_col_aln" ((h i64) (token i64) (col i64) (rows i64) (dtype i64) (valid i64)) -> i64)
+(extern-c aln-commit "dw_ffi_stage_commit_chunk_aln" ((h i64) (token i64) (col i64) (at i64) (rows i64) (mask i64)) -> i64)
+(extern-c aln-finalize "dw_ffi_stage_finalize_col_aln" ((h i64) (token i64) (col i64)) -> i64)
+
+;; The planner that dw_guards.h defines for C callers.
+(extern-c plan-inline "dw_compute_plan_inline" ((cfg c-ptr) (out c-ptr)) -> i32)
+
+;; Controls and counters of the stand-in and the registry.
+(extern-c reset! "dw_mock_reset" () -> i64)
+(extern-c set-sm! "dw_mock_set_sm" ((major i32) (smem i32)) -> i64)
+(extern-c fail-record! "dw_mock_fail_ev_rec" ((on i32)) -> i64)
+(extern-c fail-sync! "dw_mock_fail_sync" ((on i32)) -> i64)
+(extern-c fail-push! "dw_mock_fail_push" ((on i32)) -> i64)
+(extern-c fail-context-sync! "dw_mock_fail_ctxsync" ((on i32)) -> i64)
+(extern-c fail-launch! "dw_mock_fail_launch" ((status i32)) -> i64)
+(extern-c sync-calls "dw_mock_sync_calls" () -> i64)
+(extern-c host-frees "dw_mock_freed_host" () -> i64)
+(extern-c launches "dw_mock_launches" () -> i64)
+(extern-c sm80-modules "dw_mock_mod_sm80" () -> i64)
+(extern-c sm90-modules "dw_mock_mod_sm90" () -> i64)
+(extern-c unloads "dw_mock_mod_unloads" () -> i64)
+(extern-c slab-allocs "dw_mock_dev_allocs" () -> i64)
+(extern-c slab-frees "dw_mock_dev_frees" () -> i64)
+(extern-c pushed "dw_mock_pushed" () -> i64)
+(extern-c registry "h100_cu_reg_buf" () -> c-ptr)
+(extern-c guard-word "registry_guard" () -> u64)
+(extern-c refused "cu_refused" () -> i64)
+(extern-c forgive! "cu_forgive" () -> i64)
+(extern-c digest "cu_digest" () -> u64)
+(extern-c live-blocks "cu_live_blocks" ((kind i64)) -> i64)
+(extern-c reclaim! "cu_reclaim" () -> i64)
+
+(extern-c cu-stream "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+(extern-c cu-stream-end "cuStreamDestroy_v2" ((s c-ptr)) -> i32)
+(extern-c cu-stream-sync "cuStreamSynchronize" ((s c-ptr)) -> i32)
+(extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+(extern-c cu-free "cuMemFree_v2" ((p u64)) -> i32)
+(extern-c cu-fill "cuMemsetD8Async" ((p u64) (v u32) (n u64) (s c-ptr)) -> i32)
+
+;; The Gate-Z interposer.
+(extern-c arm! "ag_gatez_arm" ((on i32)) -> void)
+(extern-c host-allocs "ag_gatez_host_allocs" () -> u64)
+(extern-c cuda-allocs "ag_gatez_cuda_allocs" () -> u64)
+(extern-c cupti-arm! "ag_gatez_cupti_arm" ((on i32)) -> void)
+(extern-c cupti-inject! "ag_gatez_cupti_inject_rc" ((on i32) (flush i32) (drop i32) (dropped u64)) -> void)
+(extern-c cupti-errors "ag_gatez_cupti_errs" () -> u64)
+
+;; dw_threads.als.
+(extern-c anonymous-bytes "dw_anonymous_bytes" () -> i64)
+(extern-c race "dw_race" () -> i64)
+(extern-c race-poisoned! "dw_race_poisoned" () -> i64)
+(extern-c thread-body "dw_thread_body" ((i i64)) -> c-ptr)
+
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((at c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((at c-ptr) (n u64)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (v c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-valloc "valloc" ((n u64)) -> c-ptr)
+(extern-c c-pvalloc "pvalloc" ((n u64)) -> c-ptr)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-thread "pthread_create" ((t c-ptr) (attr c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((t u64) (result c-ptr)) -> i32)
+
+;; The word that guards the registry.
+(def- intact () -> int (hx "cafebabe12345678"))
+
+;; ---- Stand-in, registry and plans ----
+
+;; The stand-in counts its handles up from base and gives out device addresses of the same kind. It refuses a handle that
+;; ended, and memory outside a live block.
+(def- check-stand-in ((base int)) -> bool !ffi
+  (k/scope
+    (let* ((p (unset 8)) (q (unset 8)) (_s (cu-stream p 0)) (_m (cu-alloc q 16)) (stream (word p)) (memory (word q)))
+      (k/chk! "first handle" (= stream (+ base (hx "10000"))))
+      (k/chk! "device address has the top byte of the handles"
+        (= (/ memory (hx "100000000000000")) (/ base (hx "100000000000000"))))
+      (k/chk! "address with the other top byte is refused" (fx= (cu-fill (retag memory) 1 16 stream) 1))
+      (k/chk! "whole block" (fx= (cu-fill memory 1 16 stream) 0))
+      (k/chk! "byte past a block is refused"
+              (and (fx= (cu-fill memory 1 17 stream) 1) (fx= (cu-fill (+ memory 16) 1 1 stream) 1)))
+      (k/chk! "end of a stream" (fx= (cu-stream-end stream) 0))
+      (k/chk! "ended stream is refused" (and (fx= (cu-stream-sync stream) 400) (fx= (cu-stream-end stream) 400)))
+      (k/chk! "end of a block" (and (fx= (cu-free (+ memory 1)) 400) (fx= (cu-free memory) 0)))
+      (k/chk! "ended block is refused" (and (fx= (cu-fill memory 1 1 0) 1) (fx= (cu-free memory) 400)))
+      (k/chk! "refusals counted" (fx= (refused) 8))
+      (forgive!)
+      t)))
+
+;; Reading the registry never repairs its guard word.
+(def- check-registry-guard () -> bool !ffi
+  (k/chk! "canary before first registry access" (= (guard-word) (intact)))
+  (let ((p (registry)))
+    (ffi-write-u64 p 8192 0)
+    (registry)
+    (k/chk! "registry access must not hide canary corruption" (= (guard-word) 0))
+    (ffi-write-u64 p 8192 (intact))
+    t))
+
+;; A DwConfig for columns and joins, and with vectors also for the vector operators.
+(def- config ((vectors bool)) -> int !ffi
+  (let ((cfg (spec "DwConfig" 1 "max_col_slots" 12 "max_rows_per_slot" 64
+                    "max_col_elem_bytes" 8 "max_hash_tables" 2 "max_hash_partitions" 16 "max_hash_key_bytes" 4
+                   "max_groups" 32
+                    "max_build_rows[0]" 64 "staging_bytes" 4096)))
+    (if vectors
+      (c/fill! cfg "DwConfig" "vec_dtype" (c/enum "DW_TYPE_F32") "max_vec_n" 32 "max_vec_d" 16 "max_queries" 4 "max_k"
+               4 "max_r" 8
+               "max_nlist" 2 "max_m_sub" 4 "max_graph_deg" 32 "max_graph_visited_cap" 64 "max_itopk" 16 "max_search_width" 2
+               "rerank_fp32_enabled" 1)
+      cfg)))
+
+;; A config whose header claims 8 bytes ends at an unreadable page, so nothing past the header may be read. The numbers are
+;; Linux's: page size 30, read and write 3, private anonymous mapping 34.
+(def- check-short-config () -> bool !ffi
+  (let* ((page (c-sysconf 30)) (p (c-mmap 0 (fx* 2 page) 3 34 -1 0)) (cfg (+ p (fx- page 8))))
+    (k/chk! "guard page" (and (not (= p (k/u64max))) (fx= (c-mprotect (+ p page) page 0) 0)))
+    (k/w32! cfg 0 1)
+    (k/w32! cfg 1 8)
+    (k/scope
+      (k/chk! "short cfg plan" (is (dw/dw_compute_plan cfg (k/buf (c/size "DwArenaPlan"))) "DW_ERR_INVALID_ARG"))
+      (k/chk! "short cfg create" (is (dw/dw_engine_create cfg (unset 8)) "DW_ERR_INVALID_ARG")))
+    (k/chk! "unmap" (fx= (c-munmap p (fx* 2 page)) 0))))
+
+;; The library plans like the header's inline function, byte for byte. A plan over budget leaves the output alone. Returns
+;; the slab size of the plan with vectors.
+(def- check-plans ((c0 int) (c1 int)) -> int !ffi
+  (k/scope
+    (let* ((n (c/size "DwArenaPlan")) (a (k/buf n)) (b (k/buf n))
+           (over (k/copy! (k/buf (c/size "DwConfig")) c1 (c/size "DwConfig")))
+           (kept (unset n)))
+      (k/chk! "rel plan parity"
+        (and (is (dw/dw_compute_plan c0 a) "DW_OK") (is (plan-inline c0 b) "DW_OK") (fx= (dw/dw_arena_plan_equal a b) 1)))
+      (k/chk! "hyb plan memcmp parity"
+        (and (is (dw/dw_compute_plan c1 a) "DW_OK") (is (plan-inline c1 b) "DW_OK") (k/same-bytes? a b n)))
+      (c/put! over "DwConfig.vram_budget_bytes" 1)
+      (k/chk! "budget reject preserves out_plan"
+        (and (is (dw/dw_compute_plan over kept) "DW_ERR_VRAM_BUDGET") (k/filled? kept 165 0 n)))
+      (c/get a "DwArenaPlan.total_slab_bytes"))))
+
+;; ---- Engine creation ----
+
+;; Status of create, which stores the engine in cell e.
+(def- create ((cfg int) (e int)) -> i64 !ffi (dw/dw_engine_create cfg e))
+
+;; DW_SPLIT_ALLOC_MODE=1 allocates each of the five regions on its own.
+(def- check-split-allocation ((c1 int)) -> bool !ffi
+  (reset!)
+  (set-sm! 9 232448)
+  (k/chk! "set DW_SPLIT_ALLOC_MODE" (fx= (c-setenv "DW_SPLIT_ALLOC_MODE" "1" 1) 0))
+  (k/scope
+    (let ((e (unset 8)))
+      (k/chk! "split-alloc 5 regions" (and (is (create c1 e) "DW_OK") (fx= (slab-allocs) 5)))
+      (dw/dw_engine_destroy (word e))
+      (k/chk! "split-alloc 5 frees" (fx= (slab-frees) 5))))
+  (k/chk! "unset DW_SPLIT_ALLOC_MODE" (fx= (c-unsetenv "DW_SPLIT_ALLOC_MODE") 0)))
+
+;; Creates an engine on the architecture (major shared-memory-bytes) and checks that modules, a counter, is 3 then.
+(defmacro creates-3 (what cfg e sm modules)
+  `(progn (set-sm! ,(nth 0 sm) ,(nth 1 sm)) (k/chk! ,what (and (is (create ,cfg ,e) "DW_OK") (fx= (,modules) 3)))))
+
+;; Architectures before sm_80 are refused, and engines on sm_80 and sm_90a live side by side in either order.
+(def- check-architectures ((c0 int) (c1 int)) -> bool !ffi
+  (k/scope
+    (let ((old (unset 8)) (a (unset 8)) (b (unset 8)))
+      (set-sm! 7 65536)
+      (k/chk! "sm70 rejected" (is (create c1 old) "DW_ERR_UNSUPPORTED"))
+      (reset!)
+      (creates-3 "mix1 sm90" c0 a (9 232448) sm90-modules)
+      (creates-3 "mix1 sm80 after sm90" c0 b (8 166912) sm80-modules)
+      (dw/dw_engine_destroy (word a))
+      (dw/dw_engine_destroy (word b))
+      (k/chk! "mix1 unloads" (fx= (unloads) 6))
+      (reset!)
+      (creates-3 "mix2 sm80" c0 a (8 166912) sm80-modules)
+      (creates-3 "mix2 sm90 after sm80" c0 b (9 232448) sm90-modules)
+      (dw/dw_engine_destroy (word a))
+      (dw/dw_engine_destroy (word b))
+      (k/chk! "mix2 unloads" (fx= (unloads) 6)))))
+
+;; ---- Operators ----
+
+;; The descriptions of the operators that run again later: filter, sort, join build and probe, group-by, query, exact, IVF-PQ
+;; and graph search. count and metrics are their outputs.
+(struct Ops (filter int) (sort int) (build int) (probe int) (group int) (query int) (exact int) (ivf int) (graph int)
+  (count int) (metrics int))
+(def- operators () -> Ops !ffi
+  (make-Ops
+    (spec "DwFilterSpec" 1 "n_preds" 1 "out_idx_col" 1 "col_ids[0]" 0 "op_codes[0]" (c/enum "DW_PRED_LT") "n_rows" 8
+          "out_cap" 8 "u_lo[0]" 5)
+    (spec "DwSortSpec" 1 "in_key_col" 0 "out_key_col" 2 "n_rows" 8)
+    (spec "DwJoinBuildSpec" 1 "table_slot" 0 "build_key_col" 0 "n_build" 8)
+    (spec "DwJoinProbeSpec" 1 "table_slot" 0 "probe_key_col" 0 "out_probe_row_col" 3 "out_build_row_col" 4 "n_probe" 8
+          "out_cap" 8)
+    (spec "DwAggSpec" 1 "key_col" 0 "out_key_col" 5 "n_aggs" 1 "out_val_cols[0]" 6 "agg_ops[0]"
+          (c/enum "DW_AGG_COUNT_STAR") "n_rows" 8
+          "out_cap" 8)
+    (spec "DwQuerySpec" 1 "query_id" (c/enum "DW_QUERY_TPCH_Q6") "in_cols[0]" 7 "in_cols[1]" 8 "in_cols[2]" 9
+          "in_cols[3]" 10
+          "out_cols[0]" 11 "n_rows" 4 "out_cap" 1)
+    (spec "DwVecExactSpec" 1 "n" 32 "q" 4 "dim" 16 "k" 4)
+    (spec "DwIvfPqSearchSpec" 1 "n" 32 "q" 4 "dim" 16 "k" 4 "r" 4 "nprobe" 2)
+    (spec "DwGraphSearchSpec" 1 "n" 32 "q" 4 "dim" 16 "k" 4 "itopk" 16 "search_width" 2 "max_steps" 4)
+    (unset 8) (spec "DwOpMetrics" 1)))
+
+;; Statistics of engine e, whose slab has slab bytes, then uploads and downloads of columns. u32v is the first column.
+(def- check-columns ((e int) (slab int) (u32v int)) -> bool !ffi
+  (let ((stats (c/fill! (unset (c/size "DwVramStats")) "DwVramStats" "abi_version" 1 "struct_size" (c/size "DwVramStats")))
+        (back (unset 32)) (rows (unset 8)) (dtype (unset 4)) (f64v (k/f64s '(0.06 0.06 0.06 0.06 10.0 10.0 10.0 10.0)))
+        (u32 (c/enum "DW_TYPE_U32")) (f64 (c/enum "DW_TYPE_F64")))
+    (k/chk! "vram stats"
+      (and (is (dw/dw_engine_get_vram_stats e stats) "DW_OK") (fx= (c/get stats "DwVramStats.sm_major") 9)
+           (= (c/get stats "DwVramStats.total_slab_bytes") slab)))
+    (k/chk! "sync+graph_invalidate" (and (is (dw/dw_engine_sync e) "DW_OK") (is (dw/dw_graph_invalidate e) "DW_OK")))
+    (k/chk! "col_upload" (is (dw/dw_col_upload e 0 u32v 32 0 0 8 u32) "DW_OK"))
+    (k/chk! "col_download"
+      (and (is (dw/dw_col_download e 0 back 32 0 0 rows dtype) "DW_OK") (= (word rows) 8) (fx= (k/w32 dtype 0) u32)
+           (k/same-bytes? back u32v 32)))
+    (k/chk! "set_dict_meta" (and (is (dw/dw_col_set_dict_meta e 0 9 1 16) "DW_OK")
+                                 (is (dw/dw_col_set_dict_meta e 0 0 0 0) "DW_OK")))
+    (k/chk! "q6 cols" (and (is (dw/dw_col_upload e 7 u32v 32 0 0 4 (c/enum "DW_TYPE_I32")) "DW_OK")
+                           (is (dw/dw_col_upload e 8 f64v 32 0 0 4 f64) "DW_OK")))
+    (k/chk! "q6 cols2" (and (is (dw/dw_col_upload e 9 f64v 32 0 0 4 f64) "DW_OK")
+                            (is (dw/dw_col_upload e 10 f64v 32 0 0 4 f64) "DW_OK")))))
+
+;; Every relational operator once, and a sort whose value column does not exist.
+(def- check-relational ((e int) (o Ops)) -> bool !ffi
+  (let ((n (Ops-count o)) (m (Ops-metrics o)))
+    (k/chk! "filter_scan" (is (dw/dw_op_filter_scan e (Ops-filter o) n m) "DW_OK"))
+    (k/chk! "sort bad in_val_col"
+      (is (dw/dw_op_radix_sort e
+                               (spec "DwSortSpec" 1 "in_key_col" 0 "out_key_col" 2 "n_rows" 8 "has_val" 1 "in_val_col"
+                                     999999 "out_val_col" 3) m)
+          "DW_ERR_INVALID_ARG"))
+    (k/chk! "radix_sort" (is (dw/dw_op_radix_sort e (Ops-sort o) m) "DW_OK"))
+    (k/chk! "join_build" (is (dw/dw_op_hash_join_build e (Ops-build o) m) "DW_OK"))
+    (k/chk! "join_probe" (is (dw/dw_op_hash_join_probe e (Ops-probe o) n m) "DW_OK"))
+    (k/chk! "hash_groupby" (is (dw/dw_op_hash_groupby e (Ops-group o) n m) "DW_OK"))
+    (k/chk! "tpch_query" (and (is (dw/dw_op_tpch_query e (Ops-query o) n m) "DW_OK") (= (word n) 1)))
+    (k/chk! "col_clear" (is (dw/dw_col_clear e 11) "DW_OK"))))
+
+;; Every vector operator once: 32 base vectors and 4 queries of 16 floats, two lists with one member each, and a graph where
+;; every node has all 32 as neighbours.
+(def- check-vectors ((e int) (o Ops)) -> bool !ffi
+  (let ((m (Ops-metrics o)) (base (k/zbuf 2048)) (queries (k/zbuf 256)) (f32 (c/enum "DW_TYPE_F32"))
+        (l2 (c/enum "DW_METRIC_L2"))
+        (direct (c/enum "DW_IVF_DIRECT")) (null-row (c/enum "DW_NULL_ROW")) (dists (unset 64)) (ids (unset 64))
+        (q (unset 4)) (kk (unset 4))
+        (adjacent (k/u32s (k/listing (lambda ((i i64)) -> any (fxmod i 32)) 1024))))
+    (k/chk! "vec_upload_base" (is (dw/dw_vec_upload_base e base 2048 32 16 16 f32 0 0) "DW_OK"))
+    (k/chk! "vec_upload_queries" (is (dw/dw_vec_upload_queries e queries 256 4 16 16 f32 0 0) "DW_OK"))
+    (k/chk! "vec_upload_base_fp32" (is (dw/dw_vec_upload_base_fp32 e base 2048 32 16 16) "DW_OK"))
+    (k/chk! "vec_upload_queries_fp32" (is (dw/dw_vec_upload_queries_fp32 e queries 256 4 16 16) "DW_OK"))
+    (k/chk! "exact+dl"
+      (and (is (dw/dw_vec_exact_search e (Ops-exact o) m) "DW_OK")
+           (is (dw/dw_vec_download_results e dists 16 ids 16 q kk) "DW_OK")
+           (fx= (k/w32 q 0) 4) (fx= (k/w32 kk 0) 4)))
+    (k/chk! "ivf_load 18-arg"
+      (is (dw/dw_vec_ivfpq_load_prebuilt e 2 4 l2 0 direct (k/zbuf 128) 32 (k/zbuf 16384) 4096 (k/u32s '(0 32 64)) 3
+                                         (k/u32s '(1 1)) 2
+            (k/zbuf 256) 256 (k/u32s (k/listing
+                                       (lambda ((i i64)) -> any (cond ((fx= i 0) 0) ((fx= i 32) 1) (t null-row))) 64)) 64)
+          "DW_OK"))
+    (k/chk! "ivf_build plan_invalid" (is (dw/dw_vec_ivfpq_build e 2 4 l2 0 direct 5 1 0) "DW_ERR_PLAN_INVALID"))
+    (k/chk! "ivf_search" (is (dw/dw_vec_ivfpq_search e (Ops-ivf o) m) "DW_OK"))
+    (k/chk! "graph_load 18-arg" (is (dw/dw_vec_graph_load e 32 0 0 0 0 adjacent 1024 0 0 0 0 0 0 0 0 0 0) "DW_OK"))
+    (k/chk! "graph_search" (is (dw/dw_vec_graph_search e (Ops-graph o) m) "DW_OK"))))
+
+;; Runs all nine operators, and returns the digest of the CUDA calls that they made.
+(def- run-operators ((e int) (o Ops) (filter int)) -> int !ffi
+  (let ((n (Ops-count o)) (m (Ops-metrics o)))
+    (digest)
+    (k/chk! "50r f/s" (and (is (dw/dw_op_filter_scan e filter n m) "DW_OK")
+                           (is (dw/dw_op_radix_sort e (Ops-sort o) m) "DW_OK")))
+    (k/chk! "50r j"
+      (and (is (dw/dw_op_hash_join_build e (Ops-build o) m) "DW_OK")
+           (is (dw/dw_op_hash_join_probe e (Ops-probe o) n m) "DW_OK")))
+    (k/chk! "50r g/q" (and (is (dw/dw_op_hash_groupby e (Ops-group o) n m) "DW_OK")
+                           (is (dw/dw_op_tpch_query e (Ops-query o) n m) "DW_OK")))
+    (k/chk! "50r v" (and (is (dw/dw_vec_exact_search e (Ops-exact o) m) "DW_OK")
+                         (is (dw/dw_vec_ivfpq_search e (Ops-ivf o) m) "DW_OK")
+                         (is (dw/dw_vec_graph_search e (Ops-graph o) m) "DW_OK")))
+    (digest)))
+
+;; The interposer sees an engine's allocations, and 50 rounds of the operators make none: no host or CUDA allocation, and no
+;; growth of anonymous memory. Every round makes the same CUDA calls on the same handles.
+(def- check-no-allocations ((e int) (c0 int) (o Ops) (memcheck bool)) -> bool !ffi
+  (let ((h (unset 8)))
+    (arm! 1)
+    (k/chk! "posctrl create" (is (dw/dw_ffi_engine_create c0 h) "DW_OK"))
+    (arm! 0)
+    (k/chk! "DSO positive control MUST observe host+cuda allocs" (and (> (host-allocs) 0) (> (cuda-allocs) 0)))
+    (k/chk! "posctrl destroy" (is (dw/dw_ffi_engine_destroy (word h)) "DW_OK")))
+  (let* ((filter (k/copy! (k/buf (c/size "DwFilterSpec")) (Ops-filter o) (c/size "DwFilterSpec")))
+         (_f (c/fill! filter "DwFilterSpec" "col_ids[0]" 7 "u_lo[0]" (- (k/u64max) 99) "n_rows" 4))
+         (before (anonymous-bytes)))
+    (arm! 1)
+    (let ((first (run-operators e o filter)))
+      (k/times (i 1 50) (k/chk! "50r same CUDA calls" (= (run-operators e o filter) first))))
+    (arm! 0)
+    (k/chk! "50-rep 450 op calls 0 host/cuda/raw-mmap allocs"
+      (and (= (host-allocs) 0) (= (cuda-allocs) 0) (fx> before 0) (or memcheck (fx= (anonymous-bytes) before))))))
+
+;; ---- Failing launches ----
+
+;; A new engine with one column, for the check called what.
+(def- engine-with-column ((what str) (c0 int) (u32v int)) -> int !ffi
+  (reset!)
+  (k/scope
+    (let ((e (unset 8)))
+      (k/chk! (cat what " create") (is (create c0 e) "DW_OK"))
+      (k/chk! (cat what " up") (is (dw/dw_col_upload (word e) 0 u32v 32 0 0 8 (c/enum "DW_TYPE_U32")) "DW_OK"))
+      (word e))))
+
+;; A launch that fails with either status poisons the engine, in a filter and in a join.
+(def- check-launch-failures ((c0 int) (u32v int) (o Ops)) -> bool !ffi
+  (k/each (status '(700 999))
+    (let ((e (engine-with-column "ef" c0 u32v)))
+      (fail-launch! status)
+      (k/chk! "filter launch fail poisons"
+        (and (is (dw/dw_op_filter_scan e (Ops-filter o) (Ops-count o) 0) "DW_ERR_CUDA")
+             (is (dw/dw_engine_sync e) "DW_ERR_POISONED")))
+      (fail-launch! 0)
+      (dw/dw_engine_destroy e))
+    (let ((e (engine-with-column "ej" c0 u32v)))
+      (k/chk! "ej build" (is (dw/dw_op_hash_join_build e (Ops-build o) 0) "DW_OK"))
+      (fail-launch! status)
+      (k/chk! "join launch fail poisons"
+        (and (is (dw/dw_op_hash_join_probe e (Ops-probe o) (Ops-count o) 0) "DW_ERR_CUDA")
+             (is (dw/dw_engine_sync e) "DW_ERR_POISONED")))
+      (fail-launch! 0)
+      (dw/dw_engine_destroy e))))
+
+;; Runs every operator on one engine with vectors, which stays alive while launches on other engines fail.
+(def- check-operators ((c0 int) (c1 int) (slab int) (u32v int) (o Ops) (memcheck bool)) -> bool !ffi
+  (reset!)
+  (set-sm! 9 232448)
+  (k/scope
+    (let ((cell (unset 8)))
+      (k/chk! "sm90 create+38 warmup+1 slab"
+        (and (is (create c1 cell) "DW_OK") (not (= (word cell) 0)) (fx>= (launches) 38) (fx= (slab-allocs) 1)))
+      (let ((e (word cell)))
+        (check-columns e slab u32v)
+        (check-relational e o)
+        (check-vectors e o)
+        (check-no-allocations e c0 o memcheck)
+        (check-launch-failures c0 u32v o)
+        (dw/dw_engine_destroy e)
+        t))))
+
+;; ---- Failing transfers ----
+
+;; An engine handle whose lease has one row written and a column begun, as (handle . lease token).
+(def- staged ((what str) (c0 int) (value int)) -> (pair int int) !ffi
+  (reset!)
+  (k/scope
+    (let ((h (unset 8)) (token (unset 8)))
+      (k/chk! what (and (is (dw/dw_ffi_engine_create c0 h) "DW_OK")
+                        (is (dw/dw_ffi_stage_acquire_lease (word h) token) "DW_OK")))
+      (k/chk! (cat what " beg")
+        (and (is (dw/dw_ffi_stage_write (word h) (word token) 0 value 4) "DW_OK")
+             (is (dw/dw_ffi_stage_begin_col (word h) (word token) 0 1 (c/enum "DW_TYPE_I32") 0) "DW_OK")))
+      (cons (word h) (word token)))))
+;; Status of committing that row.
+(def- commit ((s (pair int int))) -> i64 !ffi (dw/dw_ffi_stage_commit_chunk (car s) (cdr s) 0 0 1 0))
+
+;; A transfer whose event cannot be recorded is drained, so its buffers can be freed. One that cannot be drained may still
+;; run, so destroy keeps the five pinned buffers when the drain fails too, by a context switch or by a wait.
+(def- check-transfer-failures ((c0 int) (value int)) -> bool !ffi
+  (let* ((s (staged "fi1" c0 value)) (syncs (sync-calls)))
+    (fail-record! 1)
+    (k/chk! "fi1 drain" (and (is (commit s) "DW_ERR_CUDA") (fx= (sync-calls) (fx+ syncs 1))))
+    (fail-record! 0)
+    (k/chk! "fi1 poisoned"
+      (and (is (dw/dw_ffi_stage_write (car s) (cdr s) 0 value 4) "DW_ERR_POISONED")
+           (is (k/scope (dw/dw_ffi_stage_read (car s) (cdr s) 0 (unset 4) 4)) "DW_ERR_POISONED")))
+    (k/chk! "fi1 frees 5 pinned bufs on clean dev_sync"
+            (and (is (dw/dw_ffi_engine_destroy (car s)) "DW_OK") (fx= (host-frees) 5))))
+  (k/each (what '("fi2" "fi3"))
+    (let ((s (staged what c0 value)))
+      (fail-sync! 1)
+      (k/chk! (cat what " sync fail") (is (commit s) "DW_ERR_CUDA"))
+      (if (equal what "fi2") (fail-push! 1) (fail-context-sync! 1))
+      (k/chk! (cat what " quarantined 0 host frees")
+              (and (is (dw/dw_ffi_engine_destroy (car s)) "DW_OK") (fx= (host-frees) 0))))))
+
+;; ---- Exports for Alien callers, and threads ----
+
+;; Writes and reads values through the exports for Alien callers. Their lease tokens and those of the C exports never
+;; collide, so an old one is refused.
+(def- check-aln-exports ((h i64)) -> bool !ffi
+  (let ((a (aln-acquire h)))
+    (k/chk! "aln wr/rd" (and (fx>= a 1) (fx= (aln-write h a 0 99) 0) (fx= (aln-read h a 0) 99)))
+    (k/chk! "aln tx"
+      (and (fx= (aln-begin h a 0 1 (c/enum "DW_TYPE_I32") 0) 0) (fx= (aln-commit h a 0 0 1 0) 0)
+           (fx= (aln-finalize h a 0) 0))))
+  (let ((b (aln-acquire h)) (cell (unset 8)))
+    (k/chk! "aln abort" (and (fx>= b 1) (fx= (aln-write h b 0 12345) 0) (fx= (aln-abort h b) 0)))
+    (k/chk! "_aln vs C-ABI token distinct"
+            (and (is (dw/dw_ffi_stage_acquire_lease h cell) "DW_OK") (not (= (word cell) b))))
+    (k/chk! "stale _aln token rejected" (not (fx= (aln-write h b 0 55) 0)))
+    (k/chk! "abort tc" (is (dw/dw_ffi_stage_abort_lease h (word cell)) "DW_OK"))
+    (arm! 1)
+    (let ((z (aln-acquire h)))
+      (k/chk! "aln zero-alloc"
+        (and (fx>= z 1) (not (= z (word cell))) (fx= (aln-write h z 0 77) 0) (fx= (aln-read h z 0) 77)
+             (fx= (aln-abort h z) 0))))
+    (arm! 0)
+    (k/chk! "_aln lease/write/read 0 DSO allocs" (and (= (host-allocs) 0) (= (cuda-allocs) 0)))))
+
+;; Starts thread body i of dw_threads.als on block. Its handle goes to cell t.
+(def- start ((i i64) (t int) (block int)) -> bool !ffi (fx= (c-thread t 0 (thread-body i) block) 0))
+;; Waits for the thread in cell t and stores its result.
+(def- join ((t int) (result int)) -> bool !ffi (fx= (c-join (word t) result) 0))
+
+;; A new thread maps at least its 128 KiB of Alien context on the first call, and nothing on later ones.
+(def- check-attach ((h i64) (memcheck bool)) -> bool !ffi
+  (let ((t (unset 8)) (r (k/i64s (list h -1 -1 -1 0))))
+    (k/chk! "thr attach run" (and (start 1 t r) (join t 0) (= (k/w r 4) 1)))
+    (k/chk! "posctrl raw mmap>=128KiB on attach + 0 host/raw-mmap post-attach"
+      (and (= (k/w r 3) 0) (or memcheck (and (>= (k/w r 1) 131072) (= (k/w r 2) 0)))))))
+
+;; Waits until the racing thread runs, then takes a lease as soon as that thread has none. Returns its status.
+(def- await-racer () -> bool !ffi (if (fx= (race) 1) t (progn (c-yield) (await-racer))))
+(def- acquire-between ((h int) (cell int)) -> i64 !ffi
+  (let ((rc (dw/dw_ffi_stage_acquire_lease h cell))) (if (is rc "DW_ERR_BUSY") (acquire-between h cell) rc)))
+
+;; One thread takes and gives back leases while this one poisons the engine, which the other must notice.
+(def- check-poison-race ((c0 int) (value int)) -> bool !ffi
+  (let ((h (unset 8)) (token (unset 8)) (t (unset 8)))
+    (k/chk! "hr create" (is (dw/dw_ffi_engine_create c0 h) "DW_OK"))
+    (let* ((e (word h)) (r (k/i64s (list e 0 0))))
+      (k/chk! "DW_ERR_POISONED of dw_threads.als" (is 10 "DW_ERR_POISONED"))
+      (k/chk! "race start" (start 2 t r))
+      (await-racer)
+      (k/chk! "race setup"
+        (and (is (acquire-between e token) "DW_OK") (is (dw/dw_ffi_stage_write e (word token) 0 value 4) "DW_OK")
+             (is (dw/dw_ffi_stage_begin_col e (word token) 0 1 (c/enum "DW_TYPE_I32") 0) "DW_OK")))
+      (fail-sync! 1)
+      (k/chk! "race poison" (is (commit (cons e (word token))) "DW_ERR_CUDA"))
+      (race-poisoned!)
+      (fail-sync! 0)
+      (k/chk! "race saw poison" (and (is (dw/dw_ffi_stage_abort_lease e (word token)) "DW_OK") (join t 0) (= (k/w r 1) 1)))
+      (k/chk! "hr destroy" (is (dw/dw_ffi_engine_destroy e) "DW_OK")))))
+
+;; A pending cancellation waits until the library returns, and then ends the thread. PTHREAD_CANCELED is -1.
+(def- check-pending-cancel ((h i64)) -> bool !ffi
+  (let ((t (unset 8)) (result (k/zbuf 8)) (r (k/i64s (list h 0 0))))
+    (k/chk! "pending cancel" (and (start 0 t r) (join t result) (= (k/w r 1) 1) (= (word result) (k/u64max))))))
+
+;; One row of a column through the C exports of the staging lease. Finalizing ends the lease, so its token is refused then.
+(def- check-c-stage ((h i64) (value int)) -> bool !ffi
+  (let* ((cell (unset 8)) (rc (dw/dw_ffi_stage_acquire_lease h cell)) (token (word cell)) (back (unset 4)))
+    (k/chk! "C stage"
+      (and (is rc "DW_OK") (is (dw/dw_ffi_stage_write h token 0 value 4) "DW_OK")
+           (is (dw/dw_ffi_stage_read h token 0 back 4) "DW_OK")
+           (k/same-bytes? back value 4) (is (dw/dw_ffi_stage_begin_col h token 0 1 (c/enum "DW_TYPE_I32") 0) "DW_OK")
+           (is (commit (cons h token)) "DW_OK")
+           (is (dw/dw_ffi_stage_finalize_col h token 0) "DW_OK")))
+    (k/chk! "finalized lease refused" (not (is (dw/dw_ffi_stage_abort_lease h token) "DW_OK")))))
+
+;; ---- Registry and interposer ----
+
+;; The registry has 64 slots, and filling it writes nothing behind them.
+(def- check-slots ((c0 int)) -> bool !ffi
+  (let ((hs (unset 512)))
+    (k/times (i 0 64) (k/chk! "slot 0..63" (is (dw/dw_ffi_engine_create c0 (+ hs (fx* 8 i))) "DW_OK")))
+    (k/chk! "65th slot full" (is (dw/dw_ffi_engine_create c0 (unset 8)) "DW_ERR_OUT_CAPACITY"))
+    (k/times (i 0 64) (k/chk! "destroy 0..63" (is (dw/dw_ffi_engine_destroy (ffi-read-u64 hs (fx* 8 i))) "DW_OK")))
+    (k/chk! "8192B reg_buf canary intact" (= (guard-word) (intact)))))
+
+;; Whether the interposer counts the one allocation that made p, which this frees.
+(def- counts-1 ((what str) (p int)) -> bool !ffi
+  (arm! 0)
+  (k/chk! what (and (not (= p 0)) (= (host-allocs) 1) (= (cuda-allocs) 0)))
+  (k/take-back! p)
+  t)
+;; Arms CUPTI after an injected flush status, disarms it after the three of off, and checks the number of errors.
+(def- cupti-errors? ((what str) (flush i64) (off (list i64)) (want i64)) -> bool !ffi
+  (cupti-inject! 1 flush 0 0)
+  (cupti-arm! 1)
+  (if (null off) nil (progn (cupti-inject! 1 (nth 0 off) (nth 1 off) (nth 2 off)) (cupti-arm! 0)))
+  (k/chk! what (= (cupti-errors) want)))
+
+;; valloc and pvalloc are counted, and every CUPTI error or dropped record is one.
+(def- check-gate-hooks ((memcheck bool)) -> bool !ffi
+  (arm! 1)
+  (counts-1 "valloc hook counts 1" (c-valloc 128))
+  (arm! 1)
+  (counts-1 "pvalloc hook counts 1" (if memcheck (c-valloc 128) (c-pvalloc 128)))
+  (cupti-errors? "cupti clean arm+disarm" 0 '(0 0 0) 0)
+  (cupti-errors? "cupti arm flush error fails closed" 1 nil 1)
+  (cupti-errors? "cupti disarm flush error fails closed" 0 '(1 0 0) 1)
+  (cupti-errors? "cupti drop-query error fails closed" 0 '(0 1 0) 1)
+  (cupti-errors? "cupti dropped records fail closed" 0 '(0 0 3) 3)
+  (cupti-inject! 0 0 0 0)
+  t)
+
+;; Every group in turn. The suite pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (let ((kind (nth 1 (sys-argv))) (memcheck (equal (nth 2 (sys-argv)) "--memcheck")))
+    (k/chk! "the header declares every export but those for Alien callers" (fx= (dw/api-count) (fx- 46 9)))
+    (check-stand-in (address-base! kind))
+    (check-registry-guard)
+    (check-short-config)
+    (k/scope
+      (let* ((c0 (config nil)) (c1 (config t)) (u32v (k/u32s '(1 2 3 4 5 6 7 8))) (value (k/i32s '(42)))
+             (slab (check-plans c0 c1)) (o (operators)))
+        (check-split-allocation c1)
+        (check-architectures c0 c1)
+        (check-operators c0 c1 slab u32v o memcheck)
+        (check-transfer-failures c0 value)
+        (reset!)
+        (let ((h (aln-create 0 8 64 8)))
+          (k/chk! "aln create" (fx>= h 1))
+          (check-aln-exports h)
+          (check-attach h memcheck)
+          (check-poison-race c0 value)
+          (check-pending-cancel h)
+          (check-c-stage h value)
+          (k/chk! "aln destroy" (fx= (aln-destroy h) 0)))
+        (check-slots c0)))
+    (check-gate-hooks memcheck)
+    (k/chk! "the stand-in refused no call" (fx= (refused) 0))
+    (k/chk! "every pushed context was popped" (fx= (pushed) 0))
+    ;; Neither fi2 nor fi3 could free its five pinned buffers. fi3 freed its slab, because its context still worked.
+    (k/chk! "only fi2 and fi3 left pinned buffers" (fx= (live-blocks 2) 10))
+    (k/chk! "only fi2 left its slab" (fx= (live-blocks 1) 1))
+    (reclaim!)
+    (print (cat "DW_ABI_OK checks=" (str (k/checks)) " " kind))
+    0))

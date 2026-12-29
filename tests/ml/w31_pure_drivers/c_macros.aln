@@ -85,11 +85,18 @@
     (cond ((equal op "*") (* a b)) ((equal op "+") (+ a b)) ((equal op "-") (- a b)) ((equal op "<<") (* a (u64-shl 1 b)))
           ((equal op ">>") (u64-shr a b)) ((equal op "&") (u64-and a b)) (t (u64-or a b))))
 
-  ;; Parses a primary: literal, name, parenthesis or minus. The UINT64_C family, with __ in front in glibc,
+  ;; Tokens after a cast to size_t or uint64_t at the start of ts, or nil.
+  (def- after-cast ((ts (list str))) -> (list str)
+    (if (and (fx> (len ts) 3) (equal (nth 0 ts) "(") (not (null (member (nth 1 ts) (list "size_t" "uint64_t")))) (equal (nth 2 ts) ")"))
+      (cdr (cdr (cdr ts))) nil))
+
+  ;; Parses a primary: literal, name, cast, parenthesis or minus. The UINT64_C family, with __ in front in glibc,
   ;; only adds a suffix, so its name is skipped.
+  ;; A cast changes no value in range; a negative one would wrap, so it has none here.
   (def- primary ((ts (list str)) (look (fn (str) (? int)))) -> (? Val)
     (cond
       ((null ts) nil)
+      ((not (null (after-cast ts))) (let ((r (primary (after-cast ts) look))) (if (or (null r) (< (val-v r) 0)) nil r)))
       ((equal (car ts) "(")
        (let ((r (binary (cdr ts) look 1))) (if (or (null r) (null (val-rest r)) (not (equal (car (val-rest r)) ")"))) nil (make-val (val-v r) (cdr (val-rest r))))))
       ((equal (car ts) "-") (let ((r (primary (cdr ts) look))) (if (null r) nil (make-val (- 0 (val-v r)) (val-rest r)))))

@@ -1,0 +1,325 @@
+;;; Checks of ext/ml/alien_ml_rt.c around the leaves of rt_c9e_leaves.o, linked with the unmodified runtime: top-k, HSTU
+;;; launches, cuBLASLt tokens, epilogues and captured routes, pool reclaim, strided copies, the order of DMA events in
+;;; captures, and quantized all-to-all between two processes. The device calls are callbacks of c9e_mocks.aln.
+;;; m18_c9e_pass2_cuda_dist_fs_test.aln builds it with trapping UBSan and pins the number of checks. With --overflow it adds 1
+;;; to INT_MAX in the runtime instead, which must end it with a trap.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import cuda_leaves.c9e_drivers.c9e_mocks :as m)
+(import w50_c :as rt)
+
+(extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limit c-ptr)) -> i32)
+(extern-c c-socketpair "socketpair" ((domain i32) (type i32) (protocol i32) (fds c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+
+;; Address of the runtime's static variable nm, which the build made public. A thread-local one has its own in each thread.
+(def- variable ((nm str)) -> int !ffi
+  (let ((p (c-dlsym (c-dlopen 0 2) (cat "w50_" nm)))) (k/chk! (cat "address of " nm) (not (= p 0))) p))
+
+;; ---- Error reports ----
+
+;; Where the runtime stores an error code and its text: 128 and 512 bytes.
+(struct Diag (code int) (text int))
+;; (with e f arg ...): calls f with these buffers behind the arguments. Both are full of 0x5a first, so a report that lacks
+;; its end does not compare equal.
+(defmacro with (e f &rest args)
+  `(progn (k/fill-byte! (Diag-code ,e) 90 128) (k/fill-byte! (Diag-text ,e) 90 512)
+    (,f ,@args (Diag-code ,e) (Diag-text ,e) 512)))
+(def- code? ((e Diag) (want str)) -> bool !ffi (equal (k/cstr-at (Diag-code e) 128) want))
+(def- text? ((e Diag) (want str)) -> bool !ffi (equal (k/cstr-at (Diag-text e) 512) want))
+
+;; ---- Two processes ----
+
+;; Six floats per rank go through each quantized mode, half of them to the other rank, and come back exactly: rank * 10 plus
+;; the number of the target rank. bytes are 6 for FP8 and 11 for FP4 with a scale.
+(def- check-collective ((st int) (rank i64)) -> bool !ffi
+  (k/scope
+    (let* ((h (k/dirty 8 165)) (out (k/dirty 8 165)) (bytes (k/dirty 8 165)) (e (make-Diag (k/buf 128) (k/buf 512)))
+           (splits (k/i64s '(3 3)))
+           (slot (rt/rt_alloc_slot st (c/enum "DT_F32") 6 h (Diag-text e) 512)))
+      (k/chk! "input slot" (fx> slot 0))
+      (let ((v (c/get (c/at st "RtState.slots" slot) "RtSlot.host_ptr")))
+        (k/times (i 0 6) (k/f32! v i (f64 (fx+ (fx* 10 rank) (fx/ i 3))))))
+      (k/times (mode 1 4)
+        (k/chk! "all_to_all_v_quant"
+                (with e rt/rt_dist_all_to_all_v_quant st 0 mode (ffi-read-u64 h 0) mode 3 2 splits splits out bytes))
+        (k/chk! "wire bytes" (= (ffi-read-u64 bytes 0) (if (fx= mode 3) 11 6)))
+        (let ((r (c/get (rt/rt_lookup_handle st (ffi-read-u64 out 0)) "RtSlot.host_ptr")))
+          (k/times (i 0 6) (k/chk! "received value" (f64= (ffi-read-f32 r (fx* 4 i)) (f64 (fx+ (fx* 10 (fx/ i 3)) rank))))))
+        (rt/rt_free_slot_idx st (rt/rt_handle_slot (ffi-read-u64 out 0))))
+      (rt/rt_free_slot_idx st slot)
+      t)))
+
+;; Makes this process rank 0 and a forked one rank 1 of group 0. The child reports success as /bin/true, because Valgrind
+;; would look for leaks at its exit. The numbers are Linux's: 1 for AF_UNIX and SOCK_STREAM.
+(def- check-two-ranks ((st int)) -> bool !ffi
+  (let ((fds (k/i32s '(-1 -1))) (status (k/i32s '(-1))) (groups (variable "g_dist_groups")))
+    (k/chk! "socketpair" (fx= (c-socketpair 1 1 0 fds) 0))
+    (let* ((pid (c-fork)) (rank (if (fx= pid 0) 1 0)) (fd (k/i32-at fds rank)))
+      (k/chk! "fork" (fx>= pid 0))
+      (k/chk! "close the other end" (fx= (c-close (k/i32-at fds (fx- 1 rank))) 0))
+      (c/fill! (k/fill-byte! groups 0 (c/size "RtDistGroup")) "RtDistGroup" "active" 1 "rank" rank "world_size" 2
+               "timeout_ms" 5000
+               "owner" (ffi-read-ptr (variable "g_rt_reg_owner") 0) "send_fd" fd "recv_fd" fd)
+      (check-collective st rank)
+      (k/chk! "close" (fx= (c-close fd) 0))
+      (if (fx= rank 1) (progn (c-execv "/bin/true" (k/i64s (list (k/cstr "true") 0))) (c-exit 96)) nil)
+      (k/chk! "rank 1" (and (fx= (c-waitpid pid status 0) pid) (fx= (k/i32-at status 0) 0))))))
+
+;; ---- Host operators, tokens and the pool ----
+
+;; A float tensor at a host or device address, and an i64 one.
+(def- slot ((dtype i64) (member-is-device bool) (address int) (n i64) (bytes i64)) -> int !ffi
+  (let ((s (c/new "RtSlot" "in_use" 1 "dtype" dtype "numel" n "nbytes" bytes)))
+    (if member-is-device (c/fill! s "RtSlot" "is_cuda" 1 "dev_ptr" address) (c/fill! s "RtSlot" "host_ptr" address))))
+
+;; Top 2 of 4, and 5 of 4. Then an HSTU launch without any row, which does nothing.
+(def- check-host-operators ((st int) (e Diag)) -> bool !ffi
+  (let* ((f32 (c/enum "DT_F32")) (x (slot f32 nil (k/f32s '(1.0 4.0 2.0 3.0)) 4 16)) (indices (k/dirty 16 165))
+         (h (k/dirty 8 165))
+         (index (slot (c/enum "DT_I64") nil indices 2 16)))
+    (k/chk! "topk" (with e rt/rt_op_topk_f32 st x 1 4 2 index h))
+    (k/chk! "topk indices" (k/same-words? indices '(1 3)))
+    (rt/rt_free_slot_idx st (rt/rt_handle_slot (ffi-read-u64 h 0)))
+    (k/chk! "topk k>n" (and (not (with e rt/rt_op_topk_f32 st x 1 4 5 index h)) (code? e "ERR_INVALID_ARG")))
+    (k/chk! "empty HSTU"
+      (with e rt/rt_pr_hstu_launch_ref st (c/new "RtHstuFastArgs" "g" (c/new "RtPrHstuGeo")) (c/new "RtSlot") 0 0 0 nil))))
+
+;; Shape tokens lose leading zeros, and one of 25 digits stays out. Verbs that only start like known ones, in 32 bytes without
+;; an end, belong to nobody.
+(def- check-text ((st int) (e Diag)) -> bool !ffi
+  (let ((buf (k/dirty 128 165)) (spans (k/dirty (fx* 4 (c/size "RtLtTokSpan")) 165)) (lt (k/dirty 32 120))
+        (shm (k/dirty 32 120)))
+    (k/chk! "packed tokens"
+      (fx= (rt/rt_lt_pack_tok_spans
+             (k/i64s (list (k/cstr "-0003") (k/cstr "-0") (k/cstr "0001") (k/cstr "1234567890123456789012345"))) 0 4
+             buf 128 spans) 5))
+    (k/chk! "packed text" (and (equal (ffi-read-str buf 5) "-3-01")
+                               (fx= (c/get (+ spans (fx* 3 (c/size "RtLtTokSpan"))) "RtLtTokSpan.slen") 0)))
+    (k/copy! lt (k/bytes-of "LT_") 3)
+    (k/chk! "unknown LT verb" (fx= (with e rt/rt_cublaslt_try_dispatch st lt 0 14) 0))
+    (k/copy! shm (k/bytes-of "SHM_") 4)
+    (k/chk! "unknown SHM verb" (fx= (with e rt/rt_dma_try_dispatch st shm 0 5 buf 128) 0))))
+
+;; An algorithm fits up to the workspace limit. Then a pool with one idle block gives it back.
+(def- check-algorithm-and-pool ((st int)) -> bool !ffi
+  (let* ((lt (c/hooks! (c/new "struct RtCublasLt") "struct RtCublasLt" "algo_check" m/on-check-algo))
+         (entry (c/new "RtLtEntry")) (ws (k/dirty 8 165))
+         (algo (c/at entry "RtLtEntry.algo")))
+    (k/chk! "algorithm at the limit"
+      (and (rt/rt_lt_algo_fits lt entry algo ws) (= (ffi-read-u64 ws 0) (c/enum "RT_LT_WORKSPACE_BYTES"))))
+    (m/fault! 1)
+    (k/chk! "algorithm past the limit" (not (rt/rt_lt_algo_fits lt entry algo ws))))
+  (c/fill! (c/hooks! st "RtState" "cu.cuMemFree_v2" m/on-free) "RtState" "is_cuda" 1 "cu.loaded" 1)
+  (k/chk! "reclaimable pool" (rt/rt_cu_pool_reclaimable st))
+  (c/fill! st "RtState" "cu_pool_len" 1 "cu_pool[0].dev_ptr" (m/dev 256))
+  (rt/rt_cu_pool_drain st nil 0 t)
+  (k/chk! "drained pool" (and (= (m/calls) 1) (= (c/get st "RtState.cu_pool_len") 0))))
+
+;; ---- Strided copies ----
+
+;; Whether a copy of rows from a to b with these sizes and strides works.
+(def- copies? ((st int) (e Diag) (a int) (b int) (from int) (dims (list int)) (from-strides (list int)) (to int)
+               (to-strides (list int))) -> bool !ffi
+  (with e rt/rt_cuda_vec_copy_row_strided_into st a b (len dims) from (k/i64s dims) (k/i64s from-strides) to
+        (k/i64s to-strides)))
+;; Sets elements and bytes of both tensors.
+(def- resize! ((a int) (b int) (n int) (bytes i64)) -> bool !ffi
+  (k/each (s (list a b)) (c/fill! s "RtSlot" "numel" n "nbytes" bytes)))
+(def- launches ((st int)) -> int !ffi (c/get st "RtState.cuda_launches"))
+
+;; A dense row is one copy, and rows with gaps launch a kernel. Sizes past 32 bits reach the kernel whole. Offsets and sizes
+;; whose byte counts overflow are refused before the driver sees them.
+(def- check-strided-copies ((st int) (e Diag) (a int) (b int)) -> bool !ffi
+  (let ((b61 2305843009213693952))
+    (c/hooks! st "RtState" "cu.cuMemcpyDtoDAsync_v2" m/on-copy)
+    (k/chk! "dense copy" (and (copies? st e a b 0 '(4) '(1) 0 '(1)) (= (m/calls) 2)))
+    (c/put! a "RtSlot.numel" 5)
+    (c/put! a "RtSlot.nbytes" 20)
+    (c/fill! (c/hooks! st "RtState" "cu.cuLaunchKernel" m/on-launch) "RtState" "cu.vec_mod" (m/dev 16)
+             "cu.fn_vec_copy_row_strided_u32_f32" (m/kernel 1))
+    (k/chk! "u32 row copy" (and (copies? st e a b 0 '(2 2) '(3 1) 0 '(2 1)) (= (launches st) 1)))
+    (let ((wa (k/copy! (k/buf (c/size "RtSlot")) a (c/size "RtSlot")))
+          (wb (k/copy! (k/buf (c/size "RtSlot")) b (c/size "RtSlot"))))
+      (resize! wa wb 1 4)
+      (c/put! st "RtState.cu.fn_vec_copy_row_strided_f32" (m/kernel 2))
+      (k/chk! "row of 2^61 elements" (copies? st e wa wb 0 (list b61 1) '(0 1) 0 '(0 1)))
+      (resize! wa wb 9 36)
+      (k/chk! "rows of 2^32 + 1 elements" (copies? st e wa wb 1 '(4294967297 2 3) '(0 5 1) 2 '(0 4 1)))
+      (k/chk! "wide launches" (= (launches st) 3))
+      (resize! wa wb (k/imax) 36)
+      (k/each (r (list (list b61 0 0) (list 1 b61 0) (list 1 0 b61)))
+        (k/chk! "DMA byte overflow refused"
+          (and (not (copies? st e wa wb (nth 1 r) (list (nth 0 r)) '(1) (nth 2 r) '(1))) (code? e "ERR_BOUNDS")
+               (fx>= (string-find (k/cstr-at (Diag-text e) 512) "CUDA_COPY_STRIDED_F32" 0) 0)))))
+    (k/chk! "refused copies call nothing" (and (= (m/calls) 2) (= (launches st) 3)))))
+
+;; ---- HSTU and cuBLASLt ----
+
+;; A forward launch, then the two backward ones, each after its output is cleared.
+(def- check-hstu ((st int) (e Diag)) -> bool !ffi
+  (let* ((bf16 (c/enum "DT_BF16")) (f32 (c/enum "DT_F32"))
+         (at (lambda ((dtype i64) (n i64)) -> int (slot dtype t (m/dev n) 0 0)))
+         (geo (c/new "RtPrHstuGeo" "lgG" 1 "threads" 64 "smem_tiles" 4096 "smem_red" 512 "gx" 3 "bmode" 2 "biasH" 1
+                     "dBb" 2 "dHb" 4 "n_qkv" 8))
+         (args (c/new "RtHstuFastArgs" "dO" (at bf16 768) "Q" (at bf16 128) "K" (at bf16 256) "V" (at bf16 384) "offs"
+                      (at (c/enum "DT_I64") 512)
+                      "bias" (at f32 640) "g" geo "B" 2 "total_L" 5 "H" 4 "D" 16 "max_S" 3 "scale" 0.5 "norm_mode" 1
+                      "causal" 1))
+         (out (slot f32 t (m/dev 1024) 4 16)))
+    (c/fill! (c/hooks! st "RtState" "cu.cuMemsetD32Async" m/on-clear) "RtState" "cu.fn_pr_hstu_fwd" (m/kernel 3)
+             "cu.fn_pr_hstu_dq" (m/kernel 4)
+             "cu.fn_pr_hstu_dkv" (m/kernel 5))
+    (k/chk! "HSTU forward" (with e rt/rt_pr_hstu_launch_ref st args out 0 0 0 nil))
+    (k/chk! "one HSTU kernel" (and (= (m/hstu-kernels) 1) (= (m/clears) 1) (= (launches st) 4)))
+    (k/chk! "HSTU backward" (with e rt/rt_pr_hstu_launch_ref st args out 12 9 768 t))
+    (k/chk! "three HSTU kernels" (and (= (m/hstu-kernels) 7) (= (m/clears) 2) (= (launches st) 6)))))
+
+;; A product of a and b with accumulator acc into the armed output at 768. Its route and its output handle go to cells.
+(def- product? ((st int) (e Diag) (a int) (b int) (acc int) (route int) (h int)) -> bool !ffi
+  (let ((f32 (c/enum "DT_F32")))
+    (c/fill! st "RtState" "dlpack_out_target_armed" 1 "dlpack_out_target_bytes" 16 "dlpack_out_target_ptr" (m/dev 768))
+    (with e rt/rt_cuda_op_lt_gemm st (c/enum "RT_LT_NONE") 0 f32 a b 0 acc 0 t 2 2 2 nil nil nil route 0 h)))
+;; Whether a product is refused with this code: no handle, the same route, and no library call after the second.
+(def- keeps-route? ((st int) (e Diag) (a int) (b int) (acc int) (route int) (h int) (code str)) -> bool !ffi
+  (let ((was (k/i32-at route 0)))
+    (and (not (product? st e a b acc route h)) (= (ffi-read-u64 h 0) 0) (fx= (k/i32-at route 0) was) (code? e code)
+         (= (m/products) 2)
+         (= (m/epilogues) 2) (= (m/workspaces) 2))))
+
+;; A capture must take the route that the plan took before it, and runs it on the plan's workspace. Without the accumulator,
+;; or with one at another alignment, the route would change.
+(def- check-captured-routes ((st int) (e Diag) (a int) (b int)) -> bool !ffi
+  (let ((route (k/i32s '(1))) (h (k/dirty 8 165))
+        (lt (c/new "struct RtCublasLt" "handle" (m/dev 32) "plan_ws" (m/dev 4096)))
+        (acc (k/copy! (k/buf (c/size "RtSlot")) b (c/size "RtSlot"))))
+    (c/fill! st "RtState" "cu.is_mock" 1 "cu.is_capturing" 1 "cublas.loaded" 1)
+    (k/chk! "route changed inside capture"
+      (and (not (product? st e a b 0 route h)) (= (ffi-read-u64 h 0) 0) (code? e "ERR_CAPTURE")
+           (text? e "LT_GEMM cuBLASLt route changed inside capture")))
+    (c/hooks! st "RtState" "cublas.cublasSgemm_v2" m/on-sgemm "cublas.cublasSetWorkspace_v2" m/on-workspace)
+    (c/fill! st "RtState" "cublaslt" lt "plan_own_capture" 1 "cublas.n_ws" 1 "cublas.ws[0].stream" 0 "cublas.ws[0].ptr"
+             (m/dev 8192)
+             "cu.plan_recsys_mod" (m/dev 16) "cu.fn_pr_gemm_epi" (m/kernel 6) "cu.is_capturing" 0)
+    (c/put! acc "RtSlot.dev_ptr" (m/dev 1024))
+    (k/w32! route 0 0)
+    (k/chk! "planned product" (product? st e a b acc route h))
+    (let ((cached (k/i32-at route 0)))
+      (k/chk! "planned route"
+        (and (not (= (ffi-read-u64 h 0) 0)) (fx= (fxand cached 3) 2) (not (fx= (fxshr cached 2) 0)) (= (m/products) 1)
+             (= (m/epilogues) 1)
+             (= (m/workspaces) 0)))
+      (rt/rt_free_slot_idx st (rt/rt_handle_slot (ffi-read-u64 h 0)))
+      (c/fill! st "RtState" "cu.is_mock" 0 "cu.is_capturing" 1)
+      (k/chk! "captured product" (product? st e a b acc route h))
+      (k/chk! "captured route"
+        (and (not (= (ffi-read-u64 h 0) 0)) (fx= (k/i32-at route 0) cached) (= (m/products) 2) (= (m/epilogues) 2)
+             (= (m/workspaces) 2)))
+      (rt/rt_free_slot_idx st (rt/rt_handle_slot (ffi-read-u64 h 0))))
+    (k/chk! "missing accumulator refused" (keeps-route? st e a b 0 route h "ERR_CAPTURE"))
+    (c/put! acc "RtSlot.dev_ptr" (m/dev 1040))
+    (k/chk! "unaligned accumulator refused" (keeps-route? st e a b acc route h "ERR_INVALID_ARG"))
+    (c/fill! st "RtState" "cublaslt" 0 "plan_own_capture" 0 "cublas.n_ws" 0 "cu.is_mock" 1)
+    t))
+
+;; ---- DMA events ----
+
+;; A capture records its order event and marks the graph. An event that fails to record, an aborted group and an eager
+;; failure each leave the session in the right state.
+(def- check-dma-capture ((st int) (e Diag) (pg int) (ch int)) -> bool !ffi
+  (let ((prep? (lambda () -> bool (with e rt/rt_dma_cap_prep st pg ch 0)))
+        (record? (lambda () -> bool (with e rt/rt_dma_cap_record_order st pg ch 0)))
+        (previous? (lambda () -> bool (not (fx= (c/get ch "RtDmaCap.cap_has_prev") 0))))
+        (poisoned? (lambda () -> bool (not (fx= (c/get st "RtState.poisoned") 0)))))
+    (c/fill! (c/hooks! st "RtState" "cu.cuEventRecord" m/on-record "cu.cuStreamWaitEvent" m/on-wait) "RtState"
+             "cu.is_capturing" 1 "cu.capturing_gid" 1)
+    (k/chk! "captured pool is not reclaimable" (not (rt/rt_cu_pool_reclaimable st)))
+    (k/chk! "prepare without a previous event" (and (prep?) (= (m/calls) 2)))
+    (k/chk! "record failure" (and (not (record?)) (not (poisoned?)) (not (previous?))
+                                  (text? e "SHM DMA cap ev_cap_order event record failed")))
+    (m/fault! 0)
+    (k/chk! "record" (and (record?) (previous?) (= (c/get st "RtState.cgraphs[1].dma_gen[3]") 7)))
+    (k/chk! "group of the graph" (fx= (c/get st "RtState.cgraphs[1].dma_pg_mask") 8))
+    (k/chk! "prepare after an event" (and (prep?) (= (m/calls) 5)))
+    (c/put! pg "RtDistGroup.aborted" 1)
+    (k/chk! "aborted group" (and (not (record?)) (code? e "ERR_CAPTURE")))
+    (c/put! pg "RtDistGroup.aborted" 0)
+    (c/put! st "RtState.cu.is_capturing" 0)
+    (m/fault! 1)
+    (k/chk! "eager failure poisons" (and (not (record?)) (poisoned?) (code? e "ERR_SESSION_POISONED")))))
+
+;; A missing eager event, a revoked capture, a generation of 0, and an abort that comes before the wait.
+(def- check-dma-faults ((st int) (e Diag) (pg int) (ch int)) -> bool !ffi
+  (let ((prep? (lambda () -> bool (with e rt/rt_dma_cap_prep st pg ch 0)))
+        (record? (lambda () -> bool (with e rt/rt_dma_cap_record_order st pg ch 0)))
+        (mask (c/get st "RtState.cgraphs[1].dma_pg_mask")))
+    (m/fault! 0)
+    (m/calls! 0)
+    (c/put! st "RtState.poisoned" 0)
+    (c/fill! ch "RtDmaCap" "has_ev_done" 1 "ev_done" 0)
+    (k/chk! "missing event stops prepare" (and (not (prep?)) (= (m/calls) 0) (text? e "SHM DMA ev_done wait failed")))
+    (k/chk! "missing event stops record" (and (not (record?)) (= (m/calls) 0) (not (fx= (c/get st "RtState.poisoned") 0))))
+    (c/fill! st "RtState" "poisoned" 0 "cu.is_capturing" 1 "cgraphs[1].dma_pg_mask" (fxor mask (fxshl 1 19)))
+    (rt/rt_revoke_captures st 3)
+    (k/chk! "revoked capture stays revoked" (and (record?) (= (c/get st "RtState.cgraphs[1].dma_gen[3]") 0)))
+    (c/put! ch "RtDmaCap.dma_gen" 0)
+    (k/chk! "generation 0" (and (not (record?)) (code? e "ERR_DIST_INVALID")))
+    (c/put! ch "RtDmaCap.map" (c/new "RtDmaCapCtl" "abort_flag" (c/enum "RT_DMA_CAP_FAULT")))
+    (m/calls! 0)
+    (k/chk! "abort before the wait" (and (not (prep?)) (= (m/calls) 0) (code? e "ERR_DIST_TIMEOUT")))))
+
+;; Group 3 with a DMA channel of generation 7 that is ready.
+(def- check-dma ((st int) (e Diag)) -> bool !ffi
+  (let* ((pg (+ (variable "g_dist_groups") (fx* 3 (c/size "RtDistGroup"))))
+         (ch (+ (variable "g_dma_cap") (fx* 3 (c/size "RtDmaCap"))))
+         (owner (variable "g_rt_reg_owner")))
+    (ffi-write-ptr owner 0 st)
+    (c/fill! (k/fill-byte! pg 0 (c/size "RtDistGroup")) "RtDistGroup" "pg_id" 3 "active" 1 "owner" st "is_nccl" 1
+             "world_size" 2 "timeout_ms" 1000
+             "send_fd" -1 "recv_fd" -1)
+    (c/fill! (k/fill-byte! ch 0 (c/size "RtDmaCap")) "RtDmaCap" "st" st "state" (c/enum "RT_DMA_READY") "gen"
+             (ffi-read-u64 (variable "g_dist_close_gen") 24) "tried" 1 "ev_cap_order" (m/dev 1) "ev_done" (m/dev 2)
+             "dma_gen" 7)
+    (check-dma-capture st e pg ch)
+    (check-dma-faults st e pg ch)
+    (k/fill-byte! pg 0 (c/size "RtDistGroup"))
+    (k/fill-byte! ch 0 (c/size "RtDmaCap"))
+    (ffi-write-ptr owner 0 0)
+    t))
+
+;; ---- Entry ----
+
+;; Every group in turn on one session. The suite pins the count in the last line.
+(def- check-runtime () -> any (!io !ffi)
+  (k/scope
+    (let ((st (c/new "RtState")) (e (make-Diag (k/buf 128) (k/buf 512))) (a (slot (c/enum "DT_F32") t (m/dev 256) 4 16))
+          (b (slot (c/enum "DT_F32") t (m/dev 512) 4 16)))
+      (check-two-ranks st)
+      (check-host-operators st e)
+      (check-text st e)
+      (check-algorithm-and-pool st)
+      (check-strided-copies st e a b)
+      (check-hstu st e)
+      (check-captured-routes st e a b)
+      (check-dma st e)
+      (rt/rt_host_pool_drain st)))
+  (print (cat "C9E_RUNTIME_OK checks=" (str (k/checks)))))
+
+;; Packs two tokens from number INT_MAX on, so the runtime looks for the second at INT_MAX + 1. The array of tokens starts
+;; 16 GiB before the first of them, which is in a block so large that malloc maps it at a high address. No core file is
+;; wanted: 4 is RLIMIT_CORE.
+(def- overflow () -> any (!io !ffi)
+  (k/scope
+    (k/chk! "setrlimit" (fx= (c-setrlimit 4 (k/zbuf 16)) 0))
+    (let ((tokens (k/copy! (k/zbuf 1048576) (k/i64s (list (k/cstr "1") (k/cstr "2"))) 16)) (last 2147483647))
+      (rt/rt_lt_pack_tok_spans (- tokens (fx* 8 last)) last 2 (k/buf 128) 128 (k/buf (fx* 2 (c/size "RtLtTokSpan"))))))
+  (print "C9E_OVERFLOW_UNTRAPPED"))
+
+(def main () -> i64 (!io !ffi) (progn (if (equal (nth 1 (sys-argv)) "--overflow") (overflow) (check-runtime)) 0))

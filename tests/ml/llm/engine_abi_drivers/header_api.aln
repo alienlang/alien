@@ -1,0 +1,66 @@
+;;; Writes the module engine_api, which binds the functions that a C header declares, so no prototype is copied by hand. A
+;;; parameter or result type that has no FFI type is an error that names the function.
+
+(module engine_abi_drivers.header_api
+  (import str :as s)
+  (export api-source)
+
+  ;; FFI type of the words of a C type, or nil. Every pointer is an address.
+  (def- ffi-type ((words (list str))) -> (? str)
+    (let ((ws (without "const" (without "extern" words))))
+      (cond
+        ((s/contains (string-join ws " ") "*") "c-ptr")
+        ((or (null ws) (not (null (cdr ws)))) nil)
+        (t (let ((r (assoc (car ws)
+                           '(("void" . "void") ("int" . "i32") ("int32_t" . "i32") ("uint32_t" . "u32") ("int64_t" . "i64")
+                                      ("uint64_t" . "u64") ("size_t" . "u64") ("float" . "f32") ("double" . "f64")))))
+             (if (null r) nil (cdr r)))))))
+
+  ;; ws without the word w.
+  (def- without ((w str) (ws (list str))) -> (list str)
+    (cond ((null ws) nil) ((equal (car ws) w) (without w (cdr ws))) (t (cons (car ws) (without w (cdr ws))))))
+
+  ;; The words of C text, with each * as a word of its own.
+  (def- words ((text str)) -> (list str) (s/split-ws (s/replace-all text "*" " * ")))
+
+  ;; ffi-type of the words of function nm, or an error.
+  (def- must-type ((nm str) (ws (list str))) -> str
+    (let ((ty (ffi-type ws))) (if (null ty) (error (cat nm ": no FFI type for '" (string-join ws " ") "'")) ty)))
+
+  ;; Name and FFI type of each parameter. The last word of a parameter is its name.
+  (def- params ((nm str) (ps (list str))) -> (list (pair str str))
+    (if (null ps) nil
+      (let ((r (reverse (words (car ps)))))
+        (cons (cons (car r) (must-type nm (reverse (cdr r)))) (params nm (cdr ps))))))
+
+  ;; "(name type)" or "name" for each parameter.
+  (def- typed ((ps (list (pair str str)))) -> (list str)
+    (if (null ps) nil (cons (cat "(" (car (car ps)) " " (cdr (car ps)) ")") (typed (cdr ps)))))
+  (def- names ((ps (list (pair str str)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names (cdr ps)))))
+
+  ;; Name and binding of a declaration "result name(parameters)", or nil for any other text. A module cannot export an
+  ;; extern, so a function of the same name passes the arguments on.
+  (def- binding ((decl str) (prefix str)) -> (? (pair str str))
+    (let* ((open (s/index-of decl "(")) (close (s/index-of decl ")"))
+           (head (if (fx< open 0) nil (reverse (words (sub decl 0 open))))))
+      (if (or (null head) (fx< close open) (not (s/starts-with (car head) prefix))) nil
+        (let* ((nm (car head)) (list-of (s/trim (sub decl (fx+ open 1) close)))
+               (ps (if (equal list-of "void") nil (params nm (s/split-char list-of 44)))))
+          (cons nm (cat "(extern-c c-" nm " \"" nm "\" (" (string-join (typed ps) " ") ") -> "
+                        (must-type nm (reverse (cdr head))) ")\n"
+                        "(def " nm " (" (string-join (names ps) " ") ") !ffi (c-" nm " " (string-join (names ps) " ")
+                        "))\n"))))))
+
+  ;; The bindings in the declarations ds.
+  (def- bindings ((ds (list str)) (prefix str)) -> (list (pair str str))
+    (if (null ds) nil
+      (let ((b (binding (car ds) prefix)) (rest (bindings (cdr ds) prefix))) (if (null b) rest (cons b rest)))))
+  (def- texts ((bs (list (pair str str)))) -> (list str) (if (null bs) nil (cons (cdr (car bs)) (texts (cdr bs)))))
+
+  ;; Text of module engine_api for every function in the preprocessed header whose name starts with prefix. api-count is how
+  ;; many there are.
+  (def api-source ((header str) (prefix str)) -> str
+    (let ((bs (bindings (s/split-char (s/replace-all header "}" ";") 59) prefix)))
+      (cat "(module engine_api\n(export api-count " (string-join (names bs) " ") ")\n(def api-count () -> i64 "
+           (str (len bs)) ")\n"
+           (string-join (texts bs) "") ")\n"))))

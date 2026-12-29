@@ -1,0 +1,42 @@
+;;; The matmul cache of the training engine keeps two shapes apart that differ only by 2^28, with every other field of the
+;;; key equal: matrix size, scales, operand addresses and flags. The CUDA stand-in counts the layouts and products of the
+;;; small and the big shape. m37_train_cuda_pure_aln_test.aln links it with the stand-in and needs status 0.
+
+(import at_cuda_ffi :as cu)
+(import at_state :as st)
+(import at_gemm :as gm)
+
+(extern-c reset! "at_mock_set_virt_huge" ((on i32)) -> i64)
+(extern-c fp8-layouts-256 "at_mock_fp8_lay_256" () -> i64)
+(extern-c fp8-layouts-big "at_mock_fp8_lay_big" () -> i64)
+(extern-c fp8-products-256 "at_mock_fp8_mm_256" () -> i64)
+(extern-c fp8-products-big "at_mock_fp8_mm_big" () -> i64)
+(extern-c bf16-layouts-256 "at_mock_lay_saw_256" () -> i64)
+(extern-c bf16-layouts-big "at_mock_lay_saw_big" () -> i64)
+(extern-c bf16-products-256 "at_mock_mm_saw_256" () -> i64)
+(extern-c bf16-products-big "at_mock_mm_saw_big" () -> i64)
+(extern-c refused "cu_refused" () -> i64)
+
+;; 2^28 + 256.
+(def- big () -> i64 (fx+ (fxshl 1 28) 256))
+
+;; Statuses of an FP8 and of a BF16 product with n output rows on the default stream.
+(def- fp8 ((eng int) (n i64)) -> i64 !ffi (gm/at-lt-run-fp8-tn eng 16 n 64 0 4096 8192 12288 16384 20480 0 1.0 0.0 1 0))
+(def- bf16 ((eng int) (n i64)) -> i64 !ffi (gm/at-lt-run-rowmajor eng 1 n 64 0 4096 64 1 12288 64 20480 (big) 0 1.0 0.0 0))
+
+;; Runs each type with 256, 2^28 + 256 and 256 rows again: the third must find the entry of the first.
+(def main () -> i64 !ffi
+  (let ((eng (cu/c-calloc 1 (st/ENG_BYTES))))
+    (reset! 0)
+    (gm/at-lt-init eng 0 0)
+    (let* ((a (fp8 eng 256)) (b (fp8 eng (big))) (c (fp8 eng 256))
+           (fp8-ok (and (fx= a 0) (fx= b 0) (fx= c 0) (fx= (fp8-layouts-256) 1) (fx= (fp8-layouts-big) 1)
+                        (fx= (fp8-products-256) 2)
+                        (fx= (fp8-products-big) 1)))
+           (_r (reset! 0)) (d (bf16 eng 256)) (e (bf16 eng (big))) (f (bf16 eng 256))
+           (bf16-ok (and (fx= d 0) (fx= e 0) (fx= f 0) (fx= (bf16-layouts-256) 2) (fx= (bf16-layouts-big) 2)
+                         (fx= (bf16-products-256) 2)
+                         (fx= (bf16-products-big) 1))))
+      (gm/at-lt-destroy eng)
+      (cu/c-free eng)
+      (if (and fp8-ok bf16-ok (fx= (refused) 0)) 0 1))))

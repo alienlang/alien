@@ -1,0 +1,12 @@
+;;; The structs and constants of ext/ml/train/alien_train_cuda.h that train_driver.aln uses.
+
+(module engine_abi_drivers.train_names
+  (export train-structs train-constants)
+
+  (def train-structs () -> (list str) '("AtConfig" "AtArenaPlan" "AtStepMetrics" "AtVramStats"))
+
+  (def train-constants () -> (list str)
+    '("AT_ABI_VERSION" "AT_OK" "AT_ERR_INVALID_ARG" "AT_ERR_PLAN_INVALID" "AT_ERR_UNSUPPORTED" "AT_ERR_CUDA"
+      "AT_ERR_HANDLE" "AT_ERR_BUSY"
+      "AT_MODE_PRETRAIN" "AT_MODE_LORA_SFT" "AT_MODE_GRPO" "AT_CKPT_NONE" "AT_CKPT_FULL_LAYER" "AT_PRESET_TINY_TEST"
+      "AT_FFI_BUF_INPUT_IDS" "AT_FFI_VRAM_STATIC_SLAB" "AT_FFI_METRIC_LOSS")))

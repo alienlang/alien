@@ -1,0 +1,226 @@
+;;; The nine leaves of rt_c9e_leaves.o, called through the C ABI and compared with the same formulas on exact integers: top-k
+;;; scratch sizes, HSTU shared memory, cuBLASLt tags, eligibility and tokens, pool reclaim, stride routes, the order of DMA
+;;; events, and QComms wire offsets. m18_c9e_pass2_cuda_dist_fs_test.aln builds it, runs it and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c topk-scratch "c9e_topk_scratch" ((b i64) (n i64) (k i64) (out c-ptr) (size i64)) -> i64)
+(extern-c hstu-smem "c9e_hstu_smem" ((b i64) (n i64) (tiles i64) (red i64) (bwd i64)) -> i64)
+(extern-c lt-tag "c9e_lt_tag"
+  ((dt i64) (odt i64) (bias i64) (acc i64) (bp i64) (op i64) (accp i64) (cast i64) (half i64)) -> i64)
+(extern-c lt-eligible "c9e_lt_eligible" ((a i64) (b i64) (n i64) (limit i64)) -> i64)
+(extern-c lt-token "c9e_lt_token" ((src c-ptr) (n i64) (minus i64) (dst c-ptr) (size i64) (at i64)) -> i64)
+(extern-c reclaim "c9e_reclaim" ((cuda i64) (loaded i64) (free i64) (capturing i64) (poisoned i64) (limit i64)) -> i64)
+(extern-c stride-route "c9e_stride_route" ((n i64) (in-stride i64) (out-stride i64)) -> i64)
+(extern-c dma-order "c9e_dma_order" ((capturing i64) (recording i64) (previous i64) (done i64)) -> i64)
+(extern-c wire-offsets "c9e_wire_offsets" ((x c-ptr) (size i64) (n i64) (mode i64) (row i64) (total i64)) -> i64)
+
+;; Stores an unsigned size, and reads one.
+(def- put! ((p int) (i i64) (v int)) -> any !ffi (ffi-write-u64 p (fx* 8 i) (if (< v 0) (+ v (k/u64max) 1) v)))
+(def- word ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+;; Whether every status in xs is negative.
+(def- all-negative? ((xs (list int))) -> bool (or (null xs) (and (< (car xs) 0) (all-negative? (cdr xs)))))
+;; Whether every status in xs is v.
+(def- all= ((v int) (xs (list int))) -> bool (or (null xs) (and (= (car xs) v) (all= v (cdr xs)))))
+
+;; ---- Top-k scratch and HSTU shared memory ----
+
+(def- topk-tasks ((b i64) (n i64)) -> i64 (if (and (fx>= b 2) (fx>= (fx* b n) 65536)) (if (fx< b 16) b 16) 1))
+(def- smem-want ((b i64) (n i64) (bwd i64)) -> i64 (if (or (fx= b 0) (fx= n 0)) -2 (fx+ 4096 (fx* (fx+ bwd 1) 512))))
+
+;; Batches of 0 to 32 rows with 0 to 65536 values.
+(def- check-size-grid () -> bool !ffi
+  (let ((out (k/buf 8)))
+    (k/times (b 0 33)
+      (k/times (i 0 65)
+        (let* ((n (fx* 1024 i)) (kk (fx/ n 4)) (tasks (topk-tasks b n)))
+          (put! out 0 -1)
+          (k/chk! "topk grid nt" (= (topk-scratch b n kk out 8) tasks))
+          (k/chk! "topk grid bytes" (= (word out 0) (fx* 8 (fx* tasks (if (fx= kk 0) 1 kk)))))
+          (k/chk! "hstu grid fwd" (= (hstu-smem b n 4096 512 0) (smem-want b n 0)))
+          (k/chk! "hstu grid bwd" (= (hstu-smem b n 4096 512 1) (smem-want b n 1))))))))
+
+;; Top-k arguments that must be refused, and sizes at the limits of 32 and 64 bits.
+(def- check-topk-limits () -> bool !ffi
+  (let ((out (k/buf 8)) (i32max 2147483647))
+    (put! out 0 777)
+    (k/chk! "topk imax b" (< (topk-scratch (k/imax) 2 1 out 8) 0))
+    (k/chk! "topk neg n" (< (topk-scratch 1 -1 0 out 8) 0))
+    (k/chk! "topk k>n" (< (topk-scratch 1 1 2 out 8) 0))
+    (k/chk! "topk null out" (< (topk-scratch 1 1 1 0 8) 0))
+    (k/chk! "topk short out" (< (topk-scratch 1 1 1 out 7) 0))
+    (k/chk! "topk width/neg"
+      (all-negative? (list (topk-scratch -1 1 0 out 8) (topk-scratch (k/two31) 1 0 out 8) (topk-scratch 1 (k/two31) 0 out 8)
+                           (topk-scratch 1 1 -1 out 8) (topk-scratch 1 1 1 out -1) (topk-scratch 1 1 1 out (k/imin)))))
+    (k/chk! "topk reject untouched" (= (word out 0) 777))
+    (k/chk! "topk full 64b bytes" (and (= (topk-scratch 16 i32max i32max out 8) 16) (= (word out 0) (* 128 i32max))))
+    (k/chk! "topk i32max b k=0" (and (= (topk-scratch i32max 0 0 out 8) 1) (= (word out 0) 8)))
+    (k/chk! "topk 65535 vs 65536"
+      (and (= (topk-scratch 3 21845 1 out 8) 1) (= (word out 0) 8) (= (topk-scratch 3 21846 1 out 8) 3)
+           (= (word out 0) 24)))))
+
+;; HSTU arguments outside their ranges, and sums at the largest unsigned 32-bit value.
+(def- check-hstu-limits () -> bool !ffi
+  (let ((top (fx- (k/two32) 1)))
+    (k/chk! "hstu u32max ovf" (= (hstu-smem 1 1 top 1 1) -1))
+    (k/chk! "hstu neg qkv" (= (hstu-smem 1 -1 1 1 0) -1))
+    (k/chk! "hstu bounds"
+      (all= -1 (list (hstu-smem -1 1 1 1 0) (hstu-smem 65536 1 1 1 0) (hstu-smem 1 1 -1 1 0)
+                     (hstu-smem 1 1 (k/two32) 1 0) (hstu-smem 1 1 1 -1 0)
+                     (hstu-smem 1 1 1 (k/two32) 0) (hstu-smem 1 1 1 1 -1) (hstu-smem 1 1 1 1 2))))
+    (k/chk! "hstu exact u32max"
+      (and (= (hstu-smem 65535 (k/imax) (fx- top 1) 1 0) top) (= (hstu-smem 65535 (k/imax) (fx- top 1) 1 1) -1)
+           (= (hstu-smem 1 1 1 2147483647 1) top) (= (hstu-smem 1 1 0 (k/two31) 1) -1)))))
+
+;; ---- cuBLASLt tags, routes and orders ----
+
+;; Bits of the tag of a product: types in four bits each, then the alignment of the bias and output addresses, two
+;; conversions, and whether the accumulator address is a multiple of 256. A bias or accumulator of -1 is absent.
+(def- tag-want ((dt i64) (odt i64) (bias i64) (acc i64) (bp int) (op int) (accp int) (cast int) (half int)) -> int
+  (let ((when (lambda ((on bool) (v i64)) -> i64 (if on v 0))) (has-bias (not (fx= bias -1))))
+    (+ (mod dt 16) (* 16 (mod odt 16)) (* 256 (mod bias 16)) (* 4096 (mod acc 16))
+       (when (and has-bias (= (mod bp 256) 0)) 65536)
+       (when (and has-bias (= (mod bp 16) 0)) 131072) (when (= (mod op 16) 0) 262144) (when (not (= cast 0)) 524288)
+       (when (not (= half 0)) 1048576)
+       (when (= (mod accp 256) 0) 2097152))))
+
+;; Addresses around the alignments that count, also with the top bit set.
+(def- address ((i i64)) -> int (nth i (list 0 1 16 128 256 (k/imin) (+ (k/imin) 16) (+ (k/imin) 1))))
+
+;; Bit n of i.
+(def- bit ((i i64) (n i64)) -> i64 (fxand (fxshr i n) 1))
+
+;; Every leaf that takes flags, for all values of eight bits, and the tag of a product with each accumulator type.
+(def- check-flags () -> bool !ffi
+  (k/times (i 0 256)
+    (let* ((a (bit i 0)) (b (bit i 1)) (c (bit i 2)) (d (bit i 3)) (e (bit i 4))
+           (bp (address (fxand (fxshr i 1) 7))) (op (address (fxand (fxshr i 4) 7))) (accp (address (fxshr i 5)))
+           (bias (if (fx= a 1) 8 -1)))
+      (k/chk! "reclaim" (= (reclaim a b c d e (fxshr i 5))
+                           (if (and (fx= (fx+ a (fx+ b c)) 3) (fx= (fx+ d e) 0) (fx< i 32)) 1 0)))
+      (k/chk! "dma order" (= (dma-order a b c d) (cond ((fx= a 1) (if (fx> (fx+ b c) 0) 2 0)) ((fx> (fx+ b d) 0) 1) (t 0))))
+      (k/chk! "lt eligible" (= (lt-eligible a b i 64) (if (and (fx= (fx+ a b) 0) (fx<= i 64)) 1 0)))
+      (k/times (f 0 3)
+        (k/chk! "stride route grid"
+                (= (stride-route i f a) (cond ((fx= i 0) 0) ((fx= f 2) 2) ((and (fx= f 1) (fx= a 1)) 1) (t 3)))))
+      (k/chk! "lt tag acc-absent" (= (lt-tag 8 7 bias -1 bp op accp d e) (tag-want 8 7 bias -1 bp op accp d e)))
+      (k/each (acc '(0 1 2 7 8 9))
+        (let* ((dt (if (fx= b 1) 2 8)) (odt (if (fx= c 1) 0 7)) (got (lt-tag dt odt bias acc bp op accp d e)))
+          (k/chk! "lt tag acc-present" (= got (tag-want dt odt bias acc bp op accp d e)))
+          (k/chk! "lt tag acc distinct from absent" (not (= got (lt-tag dt odt bias -1 bp op accp d e)))))))))
+
+;; The tag of a product with the arguments x, or nil when it is wrong.
+(def- right-tag ((x (list any))) -> (? int) !ffi
+  (let ((tag (lt-tag (nth 0 x) (nth 1 x) (nth 2 x) (nth 3 x) (nth 4 x) (nth 5 x) (nth 6 x) (nth 7 x) (nth 8 x))))
+    (if (= tag (tag-want (nth 0 x) (nth 1 x) (nth 2 x) (nth 3 x) (nth 4 x) (nth 5 x) (nth 6 x) (nth 7 x) (nth 8 x)))
+      tag nil)))
+;; Whether the tags for x and y are right and differ by this much.
+(def- tag= ((x (list any)) (y (list any)) (difference i64)) -> bool !ffi
+  (let ((a (right-tag x)) (b (right-tag y))) (and (not (null a)) (not (null b)) (= (- a b) difference))))
+
+;; Single bits of the tag, and the other leaves at the limits of 64 bits.
+(def- check-flag-limits () -> bool !ffi
+  (let ((imax (k/imax)) (imin (k/imin)) (b61 2305843009213693952))
+    (k/chk! "lt tag acc ptr alignment"
+      (and (tag= '(2 0 8 0 256 16 256 1 1) '(2 0 8 0 256 16 272 1 1) 2097152)
+           (tag= (list 8 7 -1 7 0 16 imin 0 0) (list 8 7 -1 7 0 16 (+ imin 1) 0 0) 2097152)))
+    (k/chk! "lt tag bias=0 vs -1"
+      (and (tag= '(8 7 0 0 0 16 256 0 0) '(8 7 0 0 1 16 256 0 0) 196608)
+           (tag= '(8 7 -1 0 0 16 256 0 0) '(8 7 -1 0 1 16 256 0 0) 0)))
+    (k/chk! "lt tag bias=15 distinct from -1"
+      (and (tag= (list 8 7 15 2 256 16 256 2 imin) (list 8 7 15 2 256 16 256 2 imin) 0)
+           (tag= '(8 7 15 2 256 16 256 0 0) '(8 7 -1 2 256 16 256 0 0) 196608)))
+    (k/chk! "lt eligible neg/64b"
+      (and (all= 0 (list (lt-eligible 0 0 -1 0) (lt-eligible 0 0 1 -1) (lt-eligible 0 0 imax (- imax 1))
+                         (lt-eligible 0 0 imin imax)
+                         (lt-eligible 0 0 0 imin)))
+           (= (lt-eligible 0 0 imax imax) 1)))
+    (k/chk! "stride route bounds"
+      (and (all-negative? (list (stride-route -1 0 0) (stride-route 1 3 1) (stride-route imin 0 0)
+                                (stride-route 1 -1 0) (stride-route b61 1 1)))
+           (= (stride-route (- b61 1) 1 1) 1)
+           (all= 3 (list (stride-route b61 0 1) (stride-route imax 1 0) (stride-route imax 0 0) (stride-route imax 0 1)))
+           (all= 2 (list (stride-route imax 2 0) (stride-route imax 2 1)))))
+    (k/chk! "reclaim edges" (all= 0 (list (reclaim 1 1 1 0 0 -1) (reclaim 1 1 1 0 0 imin) (reclaim 2 1 1 0 0 0))))))
+
+;; ---- Tokens ----
+
+;; Packs n bytes of src behind byte 8 of dst, with a minus sign in front when minus is 1. At most 24 bytes fit.
+(def- check-token ((src int) (dst int) (n i64) (minus i64)) -> bool !ffi
+  (k/fill-byte! dst 0 32)
+  (let ((what (cat " minus=" (str minus))) (rc (lt-token src n minus dst 32 8)) (at (fx+ 8 minus))
+        (fits (fx<= (fx+ n minus) 24)))
+    (k/chk! (cat "lt token" what) (= rc (if fits (fx+ at n) -1)))
+    (if fits
+      (k/chk! (cat "lt token bytes" what)
+        (and (k/filled? dst 0 0 8) (or (fx= minus 0) (fx= (ffi-read-u8 dst 8) 45)) (k/same-bytes? src (+ dst at) n)
+             (k/filled? dst 0 (fx+ at n) 32)))
+      (k/chk! (cat "lt token untouched" what) (k/filled? dst 0 0 32)))))
+
+;; Tokens of 0 to 25 bytes, and arguments that must be refused.
+(def- check-tokens () -> bool !ffi
+  (let ((dst (k/buf 32)) (src (k/zbuf 25)))
+    (k/times (i 0 3) (ffi-write-u8 src i (fx+ i 1)))
+    (k/times (n 0 26) (check-token src dst n 1) (check-token src dst n 0))
+    (k/chk! "lt token 24B limit decoupled"
+      (and (all= 24 (list (lt-token src 23 1 dst 32 0) (lt-token src 24 0 dst 32 0)))
+           (all= -1 (list (lt-token src 24 1 dst 32 0) (lt-token src 25 0 dst 32 0)))))
+    (k/chk! "lt token edges"
+      (all-negative? (list (lt-token src -1 0 dst 32 0) (lt-token src 2 1 dst 32 (k/imax)) (lt-token src 2 0 dst -1 0)
+                           (lt-token src 2 0 0 2 0)
+                           (lt-token 0 2 0 dst 32 0) (lt-token src 2 -1 dst 32 0) (lt-token src 2 2 dst 32 0)
+                           (lt-token src 2 0 dst 32 -1)
+                           (lt-token src 2 0 dst 32 33) (lt-token src (k/imin) 0 dst 32 0)
+                           (lt-token src 2 0 dst (k/imin) 0))))))
+
+;; ---- Wire offsets ----
+
+;; Writes n split sizes to x and the offsets that they must become to want, from byte at on. Mode 3 sends 11 bytes for three
+;; elements, and the others two bytes for each. Returns the end.
+(def- fill-splits! ((x int) (want int) (mode i64) (i i64) (n i64) (at i64)) -> i64 !ffi
+  (if (fx= i n) at
+    (let ((split (fx* 3 (fxmod i 7))))
+      (put! x i split)
+      (put! want i (if (fx= split 0) 0 at))
+      (fill-splits! x want mode (fx+ i 1) n (fx+ at (if (fx= mode 3) (fx* 11 (fx/ split 3)) (fx* 2 split)))))))
+
+;; Status of one split v, with these other arguments.
+(def- split-status ((x int) (v int) (size int) (n i64) (mode i64) (row int) (total int)) -> int !ffi
+  (put! x 0 v)
+  (wire-offsets x size n mode row total))
+
+;; Up to 256 splits in each mode, and splits, sizes and rows that must be refused.
+(def- check-wire () -> bool !ffi
+  (let ((x (k/buf 2048)) (want (k/buf 2048)) (imax (k/imax)) (top 9223372036854775800))
+    (k/times (mode 1 4)
+      (k/times (n 1 257)
+        (let ((end (fill-splits! x want mode 0 n (fx* 8 n))))
+          (k/chk! "wire offsets rc" (= (wire-offsets x (fx* 8 n) n mode 3 end) 0))
+          (k/chk! "wire offsets words" (k/same-bytes? x want (fx* 8 n))))))
+    (k/each (v (list -1 imax 4611686018427387904 6917529027641081856 (k/imin)))
+      (k/chk! "wire bad split" (< (split-status x v 8 1 1 0 imax) 0)))
+    (k/chk! "wire edges"
+      (and (all-negative? (k/listing (lambda ((i i64)) -> any
+                                       (let ((a (nth i '((8 1 3 0 19) (8 1 3 -1 19) (8 1 3 3 18) (7 1 3 3 19)
+                                                         (8 -1 1 0 19) (8 257 3 3 19) (-1 1 3 3 19)
+                                                         (8 1 3 3 20) (8 1 0 3 19) (8 1 4 3 19) (8 0 3 3 19)))))
+                                         (split-status x 3 (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a)))) 11))
+           (< (wire-offsets 0 8 1 1 0 14) 0) (< (split-status x 3 (k/imin) 1 3 3 19) 0)))
+    (k/chk! "wire non-multiple row" (< (split-status x 4 8 1 3 3 19) 0))
+    (k/chk! "wire imax row ovf" (< (split-status x imax 8 1 3 imax 8) 0))
+    (k/chk! "wire stride ovf" (< (split-status x top 8 1 3 top 8) 0))
+    (k/chk! "wire umulh wrap ovf" (< (split-status x 5030930201920786806 8 1 3 3 14) 0))
+    (k/chk! "wire empty split imax row" (and (= (split-status x 0 8 1 3 imax 8) 0) (= (word x 0) 0)))))
+
+;; Every group in turn. The suite pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (check-size-grid)
+    (check-topk-limits)
+    (check-hstu-limits)
+    (check-flags)
+    (check-flag-limits)
+    (check-tokens)
+    (check-wire))
+  (print (cat "C9E_LEAVES_OK checks=" (str (k/checks))))
+  0)

@@ -262,7 +262,10 @@
   (expect! "a tab after the name" (macro! (list "#define N\t7") "N") "7")
   (expect! "tabs and spaces around a value" (macro! (list "#define \tN \t (1\t<< 4)\t") "N") "16")
   (expect! "a tab after a name that A starts with" (macro! (list "#define AB\t5" "#define A\t6") "A") "6")
-  (expect! "a function-like macro alone" (macro! (list "#define N(x) 7") "N") "nil"))
+  (expect! "a function-like macro alone" (macro! (list "#define N(x) 7") "N") "nil")
+  (expect! "a cast of the first factor" (macro! (list "#define N ((size_t)32 * 1024 + 1)") "N") "32769")
+  (expect! "a cast of a negative value" (macro! (list "#define N ((size_t)-1)") "N") "nil")
+  (expect! "a cast to another type" (macro! (list "#define N ((int32_t)1)") "N") "nil"))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
