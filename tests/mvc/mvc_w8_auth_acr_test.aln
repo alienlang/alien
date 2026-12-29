@@ -1192,7 +1192,8 @@
          (m-anon (must "w18 anon marker" (as/st-begin s "stepup-ok" sid-anon 0 1 ""
                                            (lambda ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok sealed)) 1800000100 (mf/plan-empty))))
          (m-bad-bind (mf/make-chalobs (mf/chalobs-pk m) (mf/chalobs-rv m) (mf/chalobs-owner m)
-                       (cat "X" (sub (mf/chalobs-bind m) 1 (len (mf/chalobs-bind m))))
+                       ;; The tag is random, so change a bit: a fixed byte may be the one that is there.
+                       (cat (bytes-byte (fxxor (byte (mf/chalobs-bind m) 0) 1)) (sub (mf/chalobs-bind m) 1 (len (mf/chalobs-bind m))))
                        (mf/chalobs-nonce m) (mf/chalobs-purpose m) (mf/chalobs-uid m) (mf/chalobs-epoch m)
                        (mf/chalobs-hash m) (mf/chalobs-sealed m) (mf/chalobs-exp m)))
          (m-bad-pk (mf/make-chalobs (fx+ (mf/chalobs-pk m) 1) (mf/chalobs-rv m) (mf/chalobs-owner m) (mf/chalobs-bind m)
