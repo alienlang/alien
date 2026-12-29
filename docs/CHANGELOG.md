@@ -658,6 +658,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     whose database files are `0640`. Set the rights again after each checkpoint, or let the group read through the program that
     has the database open. On Windows rights are not kept.
   - A `LOCK` of `WalDb` or `wal_fast` that is a link, or no regular file, is refused now.
+- **A private `db.pager` stays private:** `pager-vacuum` and `pschema-vacuum` wrote all rows into a new `pager.db` with mode
+  `0644`, so everybody could read a file that had `0600`. It now keeps its rights, and so does `schema.aps` after a new index.
+  A file that is missing (`pager.wal`, `heap.dat`) was made again with `0644`; now it gets the tightest rights of the others.
+  **Check the rights of files that you vacuumed** ([details](db.md#opt-in-online-vacuum-dbpager_vacuum)).
 - The database design points to the known problems of change streams and rejoins.
 - **A TCP Raft node looks at the length of its metadata and of a stored snapshot before it reads them:** with a `raft_meta.bin` or
   `raft_snap.bin` of 100 MB, `db.acr_raft_tcp` took 202 MB of memory before it refused to start. It now takes 1.6 and 3 MB. A named pipe in the place of these files or of

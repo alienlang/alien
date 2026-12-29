@@ -8,7 +8,7 @@
 ;;; pager-open-wb adds a bounded write buffer, pager-nowal adds crash-atomic no-WAL ingest, and db.pager_{gap,mmap} layer gap/mmap reads.
 
 (module db.pager
-  (export pager-open pager-open-dep pager-open-held pager-named pager-id-match pager-get pager-put pager-del pager-scan-range pager-commit pager-checkpoint pager-close
+  (export pager-open pager-open-dep pager-open-held pager-named pager-id-match pager-mode pager-get pager-put pager-del pager-scan-range pager-commit pager-checkpoint pager-close
     pager-crash-close pager-ix-val pager-ix-found pager-ix-err pager-ix-scan-n pager-ix-scan-key pager-ix-scan-val
     pager-ix-rows pager-ix-reads pager-ix-writes pager-ix-evicts pager-ix-wal-bytes pager-ix-height pager-ix-npages
     pager-ix-flushes pager-scan-max pager-page-bytes PG-ERR-IO PG-ERR-CRC PG-ERR-FULL PG-ERR-WAL PG-ERR-CORRUPT
@@ -17,6 +17,7 @@
     pager-open-wb pager-wb-flush pager-wb-count pager-wb-active-p pager-wb-probe pager-nowal)
   (import db.pager_wb :as wb)
   (import db.pager_gap :as gp)
+  (import db.wal :as wal)
   ;; == 1. Layout constants (compile-time macros, so hot paths index the state with literals) ==
   ;; Header register index of a named state field (fd numbers, counters, result registers, region bases). The no-WAL registers (flag, page count at the last checkpoint, pre-checkpoint pages dirtied since), the write-buffer registers (entries, borrowed frames, borrowed flag, bypass count, update-dominant & zigzag flags, 304..305, 310..319) and db.pager_mmap leaf-header cache metadata (306..309) sit in the unused pin tail (max pins = 2 * 31 + 7 = 69 -> 261).
   (defmacro hx (name)
@@ -1507,14 +1508,14 @@
       (pager-checkpoint (pager-checkpoint s2))))
   ;; == 12. Open and close ==
   ;; Open/create pager in dir with cap 4 KiB frames (>= 8) under exclusive flock (sync 1 fdatasyncs WAL; recovers existing DB).
-  (def pager-open ((dir str) (cap i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try) (open-in dir (st-new (if (fx< cap 8) 8 cap)) sync "" -1))
+  (def pager-open ((dir str) (cap i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try) (open-in dir (st-new (if (fx< cap 8) 8 cap)) sync "" (own-mode dir) -1))
   ;; pager-open for a module whose log records point into the file dep of dir (see pager-ix-dep). Recovery makes the records
   ;; durable, so with a log it syncs that file first, under the lock: a killed process with sync 0 can leave both unsynced. A log
-  ;; without that file is PG-ERR-CORRUPT, before anything is replayed.
-  (def pager-open-dep ((dir str) (cap i64) (sync i64) (dep str)) -> !i64-vec (!fs !fs-ro !try) (open-in dir (st-new (if (fx< cap 8) 8 cap)) sync dep -1))
+  ;; without that file is PG-ERR-CORRUPT, before anything is replayed. m: the rights for a file that is missing (see pager-mode).
+  (def pager-open-dep ((dir str) (cap i64) (sync i64) (dep str) (m i64)) -> !i64-vec (!fs !fs-ro !try) (open-in dir (st-new (if (fx< cap 8) 8 cap)) sync dep m -1))
   ;; pager-open with bounded write buffer inside cap frames (<= cap/8 borrowed frames; pools < 64 frames run unbuffered).
   (def pager-open-wb ((dir str) (cap i64) (sync i64) (rows i64)) -> !i64-vec (!fs !fs-ro !try)
-    (open-in dir (new-wb (if (fx< cap 8) 8 cap) rows) sync "" -1))
+    (open-in dir (new-wb (if (fx< cap 8) 8 cap) rows) sync "" (own-mode dir) -1))
   ;; The state of a handle with cap frames, some of them lent to a write buffer for rows rows.
   (def- new-wb ((cap i64) (rows i64)) -> !i64-vec
     (let* ((s (wb/stage-size cap rows)) (k (fx/ (fx+ (gp/stage-words s) 511) 512)))
@@ -1523,7 +1524,14 @@
   ;; with it, also when the open fails); else as pager-open-wb, without a write buffer for rows 0. No other opener gets the
   ;; lock in between.
   (def pager-open-held ((dir str) (cap i64) (sync i64) (rows i64) (dbfd i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let ((c (if (fx< cap 8) 8 cap))) (open-in dir (if (fx> rows 0) (new-wb c rows) (st-new c)) sync "" dbfd)))
+    (let ((c (if (fx< cap 8) 8 cap))) (open-in dir (if (fx> rows 0) (new-wb c rows) (st-new c)) sync "" (own-mode dir) dbfd)))
+  ;; The rights for a file of dir that an open has to make: the tightest of those that the files names have (see wal/wal-mode-like),
+  ;; so that a lost file never opens a private store. -1 when none of them is there: a new store, where the umask decides.
+  (def pager-mode ((dir str) (names (list str)) (acc i64)) -> i64 (!fs-ro)
+    (if (null names) acc
+      (let* ((p (cat dir "/" (car names))) (s (fd-fstatat -100 p 1)))
+        (pager-mode dir (cdr names) (if (and (not (vecp s)) (fx= s -2)) acc (fxand (wal/wal-mode-like dir p) (if (fx< acc 0) 511 acc)))))))
+  (def- own-mode ((dir str)) -> i64 (!fs-ro) (pager-mode dir (list "pager.db" "pager.wal") -1))
   ;; 1 when two files with these device and file numbers are the same one, 0 when not, 2 when a number can't say: a Windows file
   ;; system without file numbers gives 0, or all ones, for every file.
   (def pager-id-match ((dev-a int) (ino-a int) (dev-b int) (ino-b int)) -> i64
@@ -1540,18 +1548,18 @@
   ;; held the name has to mean this file still; else the one of the name is opened and locked, n times at most, and then it counts
   ;; as locked (-11). Where it can't be told (2), the file is taken as it is: no vacuum renames there. Where there is no flock (-38)
   ;; nothing keeps a second opener away, and this looks at the name only.
-  (def- lock-named ((path str) (fd i64) (n i64)) -> (pair i64 i64) (!fs !fs-ro)
+  (def- lock-named ((path str) (fd i64) (m i64) (n i64)) -> (pair i64 i64) (!fs !fs-ro)
     (let ((lk (if (fx>= fd 0) (fd-flock fd 6) -1)))
       (if (or (fx< fd 0) (and (fx< lk 0) (not (fx= lk -38)))) (cons fd lk)
         (let ((same (pager-named fd path)))
           (cond ((or (fx= same 1) (fx= same 2)) (cons fd lk)) ((fx< same 0) (cons fd -5)) ((fx= n 0) (cons fd -11))
-                (t (let ((_c (fd-close fd))) (lock-named path (fd-open path 6 420) (fx- n 1)))))))))
-  ;; Open the files of dir for the fresh state s0, then format or recover. held: -1, or the locked fd of pager.db to take over.
+                (t (let ((_c (fd-close fd))) (lock-named path (fd-open path 6 m) m (fx- n 1)))))))))
+  ;; Open the files of dir for the fresh state s0, making a missing one with the rights m0 (see pager-mode), then format or recover. held: -1, or the locked fd of pager.db to take over.
   ;; pager.wal belongs to whoever has the lock, so it is opened, or made, only then: of the folder that the locked file is in.
-  (def- open-in ((dir str) (s0 !i64-vec) (sync i64) (dep str) (held i64)) -> !i64-vec (!fs !fs-ro !try)
-    (let* ((_d (wb/ensure-dir dir)) (path (cat dir "/pager.db"))
-           (got (if (fx>= held 0) (cons held 0) (lock-named path (fd-open path 6 420) 8))) (dbfd (car got)) (lk (cdr got))
-           (lk-ok (or (fx>= lk 0) (fx= lk -38))) (wfd (if (and (fx>= dbfd 0) lk-ok) (fd-open (cat dir "/pager.wal") 6 420) -1))
+  (def- open-in ((dir str) (s0 !i64-vec) (sync i64) (dep str) (m0 i64) (held i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((_d (wb/ensure-dir dir)) (m (if (fx< m0 0) 420 m0)) (path (cat dir "/pager.db"))
+           (got (if (fx>= held 0) (cons held 0) (lock-named path (fd-open path 6 m) m 8))) (dbfd (car got)) (lk (cdr got))
+           (lk-ok (or (fx>= lk 0) (fx= lk -38))) (wfd (if (and (fx>= dbfd 0) lk-ok) (fd-open (cat dir "/pager.wal") 6 m) -1))
            (ring (if (fx>= wfd 0) (uring-open 64) -1)) (dl (if (fx<= (len dir) 3584) (len dir) 0))
            ((s1 !i64-vec) (wr* (wb/dir-store s0 (sub dir 0 dl) 0 (rx dpath)) (hx dirlen) dl (hx dbfd) dbfd (hx walfd) wfd
                                (hx ring) (if (fx> ring 0) ring -1) (hx sync) (if (fx= sync 0) 0 1))))

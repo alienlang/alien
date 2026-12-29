@@ -449,7 +449,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 ### Variable-Schema Larger-than-RAM Paged Tables (`db.pager_schema`)
 
 - **Layout**: one directory per table holds `pager.db` / `pager.wal` (a single [`db.pager`](../lib/db/pager.aln) B+Tree, so the primary index and every secondary index commit atomically through one WAL).
-  - Row payloads live in `heap.dat` (append-only 4 KiB pages of `[u32 len][u32 CRC32C][i64 pk][row bytes]` records) and `schema.aps` (columns and indexes, written atomically).
+  - Row payloads live in `heap.dat` (append-only 4 KiB pages of `[u32 len][u32 CRC32C][i64 pk][row bytes]` records) and `schema.aps` (columns and indexes, written atomically). A new index keeps the rights of `schema.aps`. When a file of a table is missing and an open makes it again, it gets the tightest rights that the other files have, under the [rules of `WalDb`](#3-tier-walwriter-durability-dbwal).
 - **Columns**: `i64`, `f64`, `str`, `bool` and `jsonb`, all nullable, encoded as compact tagged values.
 - **Up to 7 disk secondary indexes** (`pschema-idx-create`, `pschema-idx-lookup`, `pschema-idx-range`):
   - Each entry is keyed by slot, a 26-bit order-preserving prefix of the value and the pk, and maps to the row location.
@@ -583,6 +583,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
     the disk and does see numbers isn't noticed either.
 - **`pv/pschema-vacuum st`**: compacts a [`db.pager_schema`](../lib/db/pager_schema.aln) table's primary rows and covering/secondary indexes in one pass while preserving schema registers, heap fd, and heap mapping (`heap.dat` is append-only).
 - **Crash contract**: `pager.db` is untouched until the atomic rename. Crashes before rename leave only an unused `pager.db.vac`; crashes after rename leave the `fdatasync`ed compact file beside an empty WAL. Failed `sys-rename` (`EIO`) rolls back to the original cleanly.
+- **File rights** (Linux and macOS): the new `pager.db` has the rights of the old one, under the [rules of `WalDb`](#3-tier-walwriter-durability-dbwal). Before, a vacuum made it with `0644`, so everybody could read the rows of a private one (`0600`): check the rights of tables that you vacuumed. A `pager.db.vac` that an interrupted vacuum left can have `0644` too; the next vacuum replaces it, or delete it while no vacuum runs. On Windows rights are not kept.
 - **Measured compaction** ([`results_pager_w11.json`](../bench/db/results/results_pager_w11.json)): a 50,000-row inline table with 80% of rows deleted shrinks from `2,478,080` to **`528,384 B`** (**78.7%** smaller, **4.69x**) with full row, index, and scan parity across reopen and subsequent mutations.
 - Verified by [`tests/db/storage/w14_pager_vacuum_test.aln`](../tests/db/storage/w14_pager_vacuum_test.aln) (including 20 `strace` fault-injection children covering `fdatasync` `EIO`, `pwrite` `ENOSPC`, and `rename` `EIO`/`SIGKILL`), Lean section 39, and 700 chaos-swarm trials.
 

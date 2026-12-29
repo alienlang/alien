@@ -1,0 +1,99 @@
+#!/usr/bin/env alien-run
+;;; tests/db/storage/pager_rights_test.aln -- db.pager_vacuum, db.pager_schema: a new file has the rights of the one it replaces.
+;;; Run with: build/alien-run --lib-dir lib tests/db/storage/pager_rights_test.aln
+;;;
+;;; A vacuum writes all rows into a new pager.db, and a new index writes schema.aps anew. Both files were made with 0644, so
+;;; everybody could read a table whose files had 0600. wal_rights_test.aln has the rule and its limits. Each case makes a table,
+;;; gives its files a mode, does one thing under a umask in a new process, and looks at the rights of every file:
+;;; - vacuum: a table with its rows in pager.db (inline), and plain: db.pager alone   - index: a new index
+;;; - heap: heap.dat is gone, and an open makes it again.   Under strace each new file is made with 0600, also when the rights can't
+;;;   be set afterwards. An interrupted vacuum of an older version can have left pager.db.vac with 0644; the next one replaces it.
+;;; - files that are gone: what an open makes in their place beside a table with 0600 has 0600. A new table follows the umask.
+;;; It needs strace and fails without it.
+
+(import db.types :as dbt)
+(import db.pager :as pg)
+(import db.pager_schema :as ps)
+(import db.pager_vacuum :as pv)
+(import sh :as sh)
+(import str :as s)
+
+(def- open-at ((what str) (dir str)) -> !i64-vec (!fs !fs-ro !try)
+  (cond ((equal what "plain") (pg/pager-open dir 64 1)) ((or (equal what "index") (equal what "empty")) (ps/pschema-open dir (list (ps/make-pcol "v" 'i64)) 64 1)) (t (ps/pschema-open-inline dir (list (ps/make-pcol "v" 'i64)) 64 1 nil))))
+(def- puts ((st !i64-vec) (plain bool) (i i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx= i 2000) st (puts (if plain (pg/pager-put st i i) (ps/pschema-put st (dbt/make-dbrow i (vec (dbt/DbInt i))))) plain (fx+ i 1))))
+(def- dels ((st !i64-vec) (plain bool) (i i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx= i 1900) st (dels (if plain (pg/pager-del st i) (ps/pschema-del st i)) plain (fx+ i 1))))
+(def- close-at ((st !i64-vec) (plain bool)) -> i64 (!fs !fs-ro !try) (if plain (pg/pager-close st) (ps/pschema-close st)))
+(def- child ((what str) (step str) (dir str)) -> i64 (!fs !fs-ro !try)
+  (let ((plain (equal what "plain")))
+    (cond ((equal step "touch") (let (((s !i64-vec) (open-at what dir))) (if plain (pg/pager-crash-close (pg/pager-commit (pg/pager-put s 1 1))) (ps/pschema-close (ps/pschema-put s (dbt/make-dbrow 1 (vec (dbt/DbInt 1))))))))
+      ((and (equal step "make") (equal what "empty")) (close-at (open-at what dir) nil))
+      ((equal step "make") (close-at (dels (puts (open-at what dir) plain 0) plain 0) plain))
+      (t (let* (((s0 !i64-vec) (open-at what dir)) ((s1 !i64-vec) (cond (plain (pv/pager-vacuum s0)) ((equal what "vacuum") (pv/pschema-vacuum s0)) ((equal what "index") (ps/pschema-idx-create s0 0)) (t s0)))
+             (ok (or (not (equal what "vacuum")) (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1))) (rows (i64-vec-ref s1 (pg/pager-ix-rows))) (rc (close-at s1 plain)))
+        (cond ((not ok) 90) ((fx= rows 0) 91) (t rc)))))))
+
+(def- say ((id str) (why str)) -> bool !io (if (equal why "") (progn (print (cat "[PASS] " id)) t) (progn (print (cat "[FAIL] " id ": " why)) nil)))
+(def- sh-do ((script str) (args (list str))) -> (list any) (!fs-ro !exec) (sys-exec (append (list "/bin/sh" "-c" script (or (sys-readlink "/proc/self/exe") "")) args) ""))
+(def- mode-at ((path str)) -> i64 (!fs-ro) (let ((st (sys-lstat path))) (if (null st) -1 (fxand (nth 2 st) 511))))
+(def- modes ((d str) (fs (list str))) -> (list i64) (!fs-ro) (if (null fs) nil (cons (mode-at (cat d "/" (car fs))) (modes d (cdr fs)))))
+(def- all-of ((fs (list str)) (m i64)) -> (list i64) (if (null fs) nil (cons m (all-of (cdr fs) m))))
+;; The line of the trace that makes the new file, or "".
+(def- made ((ls (list str)) (name str)) -> str (cond ((null ls) "") ((and (s/contains (car ls) "O_CREAT") (s/contains (car ls) (cat "/" name "\""))) (made-last (cdr ls) name (car ls))) (t (made (cdr ls) name))))
+(def- made-last ((ls (list str)) (name str) (l str)) -> str (cond ((null ls) l) ((and (s/contains (car ls) "O_CREAT") (s/contains (car ls) (cat "/" name "\""))) (made-last (cdr ls) name (car ls))) (t (made-last (cdr ls) name l))))
+(def- new-name ((what str)) -> str (cond ((equal what "index") "schema.aps.tmp") ((equal what "heap") "heap.dat") (t "pager.db.vac")))
+
+(def- kept ((root str) (what str) (folder str) (was str) (umask str) (fault str) (want i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/kept"))
+         (traced (not (equal fault "")))
+         (fs (if (equal what "plain") (list "pager.db" "pager.wal") (list "pager.db" "pager.wal" "heap.dat" "schema.aps")))
+         (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" \"$2\" make \"$1\" && echo old > \"$1/pager.db.vac\" && chmod 644 \"$1/pager.db.vac\" && chmod \"$4\" \"$1\"/pager.db \"$1\"/pager.wal && if [ \"$2\" != plain ]; then chmod \"$4\" \"$1\"/heap.dat \"$1\"/schema.aps; fi && "
+                        (if (equal what "heap") "rm \"$1/heap.dat\" && " "") "chmod \"$3\" \"$1\" && umask " umask " && " (if traced (cat "strace -f -qq -o \"$1.log\" -e trace=openat,fchmod " (if (equal fault "none") "" (cat "-e \"inject=" fault "\" "))) "") "\"$0\" \"$2\" step \"$1\"") (list d what folder was)))
+         (got (modes d fs))
+         (l (if traced (made (s/split-lines (read-file (cat d ".log"))) (new-name what)) "")))
+    (say
+      (cat what " " was " in " folder ", umask " umask (if traced (cat ", under strace, fault: " fault) ""))
+      (cond
+        ((not (fx= (car r) 0)) (cat "status " (str (car r)) ": " (nth 1 r) (nth 2 r)))
+        ((and (not (equal fault "fchmod:error=EPERM")) (not (equal got (all-of fs want)))) (cat "the files have " (str got) ", not " (str want)))
+        ((and (equal fault "fchmod:error=EPERM")
+           (not
+             (fx=
+               (mode-at
+                 (cat d
+                   "/"
+                   (cond
+                     ((equal what "index") "schema.aps")
+                     ((equal what "heap") "heap.dat")
+                     (t "pager.db"))))
+               384)))
+         (cat "without fchmod the files have " (str got)))
+        ((and traced (not (s/contains l "O_CLOEXEC, 0600)"))) (cat "the new file is made otherwise: " l))
+        (t "")))))
+;; Files of a table with 0600 are gone, and the next open makes them again (or is refused): no file may have more than 0600 then.
+(def- gone ((root str) (what str) (names str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/gone")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" \"$2\" make \"$1\" && chmod 600 \"$1\"/* && cd \"$1\" && rm " names " && umask 022 && { \"$0\" \"$2\" touch \"$1\"; stat -c '%n %a' *; }") (list d what))) (ls (s/split-lines (s/rstrip-nl (nth 1 r)))))
+    (say (cat what " without " names) (cond ((null (filter-has ls "pager.db ")) (cat "no pager.db: " (nth 1 r) (nth 2 r))) ((not (fx= (len (filter-has ls " 600")) (len ls))) (cat "the files are " (nth 1 r))) (t "")))))
+(def- filter-has ((ls (list str)) (x str)) -> (list str) (cond ((null ls) nil) ((s/contains (car ls) x) (cons (car ls) (filter-has (cdr ls) x))) (t (filter-has (cdr ls) x))))
+;; A new table: the umask decides, as before.
+;; Only one file of the table is private: the tightest rights count for the one that is gone.
+(def- tightest ((root str) (private str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/tightest")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" index make \"$1\" && chmod 644 \"$1\"/* && chmod 600 \"$1/" private "\" && rm \"$1/heap.dat\" && umask 022 && \"$0\" index touch \"$1\"") (list d))) (m (mode-at (cat d "/heap.dat"))))
+    (say (cat "heap.dat is gone, " private " is private") (if (fx= m 384) "" (cat "heap.dat has " (str m) (nth 2 r))))))
+(def- first ((root str) (what str) (umask str) (want i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/first")) (fs (if (equal what "plain") (list "pager.db" "pager.wal") (list "pager.db" "pager.wal" "heap.dat" "schema.aps"))) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && umask " umask " && \"$0\" \"$2\" make \"$1\"") (list d what))) (got (modes d fs)))
+    (say (cat "a new table, " what ", umask " umask) (if (and (fx= (car r) 0) (equal got (all-of fs want))) "" (cat "the files have " (str got) ", not " (str want) (nth 2 r))))))
+(def- more-part ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (all-true (list (gone root "plain" "pager.wal") (gone root "plain" "pager.db") (gone root "index" "pager.wal") (gone root "index" "pager.db") (gone root "index" "heap.dat") (gone root "index" "schema.aps") (gone root "index" "heap.dat schema.aps") (gone root "index" "pager.wal heap.dat")
+                  (gone root "vacuum" "pager.db pager.wal") (gone root "vacuum" "pager.db heap.dat schema.aps") (gone root "empty" "heap.dat schema.aps") (gone root "empty" "pager.wal heap.dat schema.aps")
+                  (tightest root "pager.db") (tightest root "schema.aps") (first root "plain" "022" 420) (first root "plain" "027" 416) (first root "plain" "002" 420) (first root "index" "022" 420) (first root "index" "027" 416) (first root "vacuum" "077" 384) (first root "index" "002" 420))))
+(def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
+(def- part ((root str) (what str)) -> bool (!io !fs !fs-ro !exec)
+  (all-true (list (kept root what "0755" "0600" "022" "" 384) (kept root what "0755" "0644" "077" "" 420) (kept root what "02755" "0640" "077" "" 416) (kept root what "0755" "0600" "022" "none" 384) (kept root what "0755" "0644" "022" "none" 420)
+                  (kept root what "0755" "0644" "022" "fchmod:error=EPERM" 384))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((a (cdr (sys-argv))))
+    (cond ((fx= (len a) 3) (child (nth 0 a) (nth 1 a) (nth 2 a)))
+          ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] pager_rights_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
+          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_pager_rights" (lambda ((root str)) -> bool (all-true (list (part root "vacuum") (part root "plain") (part root "index") (part root "heap") (more-part root))))) 0 1)))))

@@ -48,6 +48,7 @@
   (import db.pager_mmap :as mm)
   (import db.pager_inline :as il)
   (import db.types :as dbt)
+  (import db.wal :as wal)
 
   ;; A column: its name and type, one of 'i64 'f64 'str 'bool 'jsonb (every column also accepts DbNull).
   (struct PCol (name str) (type sym))
@@ -412,11 +413,11 @@
        (let ((b (fxand (fxshr (car ws) (fx* (fxmod i 7) 8)) 255)))
          (dir-unpack (if (fx= (fxmod i 7) 6) (cdr ws) ws) (strbuf-push-byte! sb b) (fx+ i 1) n)))))
 
-  ;; Write the schema file atomically: unlink any stale staging name, create schema.aps.tmp exclusively with
-  ;; O_CREAT|O_EXCL|O_NOFOLLOW (flags 78) so a symlink cannot truncate an arbitrary file, write and fdatasync it,
+  ;; Write the schema file atomically: unlink any stale staging name, create schema.aps.tmp exclusively with the rights mode
+  ;; (wal/wal-open-new) so a symlink cannot truncate an arbitrary file, write and fdatasync it,
   ;; rename over schema.aps, then fsync the directory.
-  (def- schema-write ((dir str) (text str)) -> bool (!fs !try)
-    (let* ((tmp (cat dir "/schema.aps.tmp")) (_u0 (xa-try (lambda () (sys-unlink tmp)))) (fd (fd-open tmp 78 420))
+  (def- schema-write ((dir str) (m i64) (text str)) -> bool (!fs !try)
+    (let* ((tmp (cat dir "/schema.aps.tmp")) (fd (wal/wal-open-new tmp m))
            (ok (and (fx>= fd 0) (fx= (fd-pwrite fd text 0) (len text)) (fx= (fd-fdatasync fd) 0)))
            (_c (if (fx>= fd 0) (fd-close fd) 0))
            (rn (and ok (let ((rr (xa-try (lambda () (sys-rename tmp (cat dir "/schema.aps")))))) (and (eq (at rr 0) 'ok) (not (null (at rr 1)))))))
@@ -472,20 +473,25 @@
   ;; Open error of a well-shaped table: 0, PS-ERR-IO, or PS-ERR-SCHEMA when schema.aps is empty, malformed or names
   ;; other columns, or is missing beside stored rows or heap bytes. Only a missing schema.aps of an empty table is
   ;; (re)written, so an existing table's index metadata is never overwritten.
-  (def- open-code ((dir str) (cols (list PCol)) (rs (pair i64 str)) (empty bool) (inl bool)) -> i64 (!fs !try)
+  (def- open-code ((dir str) (cols (list PCol)) (rs (pair i64 str)) (empty bool) (inl bool) (m i64)) -> i64 (!fs !try)
     (let ((code (car rs)))
       (cond
         ((fx= code 0) (if (fx< (schema-idx (cdr rs) cols) 0) (PS-ERR-SCHEMA) 0))
         ((not (fx= code 1)) code)
         ((not empty) (PS-ERR-SCHEMA))
-        ((schema-write dir (schema-text cols 0 inl)) 0)
+        ((schema-write dir m (schema-text cols 0 inl)) 0)
         (t (PS-ERR-IO)))))
 
-  ;; Open heap.dat, or create it. Its name has to be on the disk before a commit counts on it, so the directory is synced then.
-  (def- heap-open ((dir str)) -> i64 (!fs)
+  ;; The files of a table: when an open finds one of them missing, the others say which rights it gets (see pg/pager-mode).
+  (def- table-files () -> (list str) (list "schema.aps" "pager.db" "pager.wal" "heap.dat"))
+
+  ;; Open heap.dat, or create it with the rights m. Its name has to be on the disk before a commit counts on it, so the directory is
+  ;; synced then.
+  (def- heap-open ((dir str) (m i64)) -> i64 (!fs)
     (let* ((p (cat dir "/heap.dat")) (fd (fd-open p 2 0)))
       (if (not (fx= fd -2)) fd
-        (let* ((new (fd-open p 6 420)) (rc (if (fx>= new 0) (fd-fsync-dir dir) 0)))
+        (let* ((new (fd-open p 6 (if (fx< m 0) 420 384))) (_m (if (or (fx< new 0) (fx< m 0)) 0 (fd-fchmod new m)))
+               (rc (if (fx>= new 0) (fd-fsync-dir dir) 0)))
           (if (or (fx>= rc 0) (fx= rc -38)) new (let ((_c (fd-close new))) -1))))))
 
   ;; Open the pager, then the heap, then validate (or, for a new table, create with layout inl) schema.aps; the sync
@@ -493,11 +499,11 @@
   ;; failure the heap fd and the pager are closed without a flush.
   (def- open-checked ((dir str) (cols (list PCol)) (frames i64) (sync i64) (types i64) (inl bool)) -> !i64-vec
     (!fs !fs-ro !try)
-    (let* (((s0 !i64-vec) (pg/pager-open-dep dir frames sync "heap.dat")) (pok (fx= (rd s0 (pg/pager-ix-err)) 0))
-           (hfd (if pok (heap-open dir) -1)) (tail (if (fx>= hfd 0) (fd-size hfd) -1))
+    (let* ((m (pg/pager-mode dir (table-files) -1)) ((s0 !i64-vec) (pg/pager-open-dep dir frames sync "heap.dat" m)) (pok (fx= (rd s0 (pg/pager-ix-err)) 0))
+           (hfd (if pok (heap-open dir m) -1)) (tail (if (fx>= hfd 0) (fd-size hfd) -1))
            (rs (if (fx>= tail 0) (schema-read dir) (cons (PS-ERR-IO) "")))
            (empty (and (fx= tail 0) (fx= (rd s0 (pg/pager-ix-rows)) 0)))
-           (e (cond ((not pok) 0) ((fx< tail 0) (PS-ERR-IO)) (t (open-code dir cols rs empty inl))))
+           (e (cond ((not pok) 0) ((fx< tail 0) (PS-ERR-IO)) (t (open-code dir cols rs empty inl m))))
            (idx (if (and pok (fx= e 0)) (schema-idx (cdr rs) cols) 0))
            (mode (if (if (fx= (car rs) 1) inl (schema-inl-p (cdr rs))) 2 0))
            ((s1 !i64-vec) (wr (wr (wr (wr (wr s0 (ux magic) (if pok 1 0)) (ux hfd) hfd) (ux htail) tail) (ux sync)
@@ -953,7 +959,7 @@
     (let* ((dir (st-dir st)) (rs (schema-read dir)) (ls (if (fx= (car rs) 0) (lines (cdr rs) 0 nil) nil))
            (head (keep-col-lines ls (strbuf-new 256)))
            (out (cat head (strbuf-to-str (idx-lines (strbuf-new 64) (rd st (ux idx)) 1)))))
-      (if (and (not (null ls)) (equal (car ls) "APS1") (schema-write dir out)) st (set-err st (PS-ERR-IO)))))
+      (if (and (not (null ls)) (equal (car ls) "APS1") (schema-write dir (wal/wal-mode-like dir (cat dir "/schema.aps")) out)) st (set-err st (PS-ERR-IO)))))
 
   ;; The "APS1", layout and column lines of ls, newline-terminated.
   (def- keep-col-lines ((ls (list str)) (sb !strbuf)) -> str
