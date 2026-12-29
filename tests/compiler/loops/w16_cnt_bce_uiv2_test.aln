@@ -554,15 +554,16 @@
              (fx>= (string-find die (cat "(" (cat (str want-line) ")")) lp) 0))))))
 
 ;; Capturing-lambda object fixture: `outer-cap` is strictly on line 5 (non-fallback `DW_AT_decl_line (5)`).
+;; Dynamic dispatch from a vector makes both closures escape HOF specialization, so -O2 keeps their code.
 (def- w16-lam-obj-src () -> str
   (join-lines
     (list
       ";; line 1: capturing-lambda DWARF object regression fixture"
       ";; line 2: spacer"
-      "(def- apply-rec ((f any) (n i64) (acc i64)) -> i64"
-      "  (if (fx<= n 0) acc (apply-rec f (fx- n 1) (fx+ acc (funcall f n)))))"
+      "(def- apply-rec ((fs any) (n i64) (acc i64)) -> i64"
+      "  (if (fx<= n 0) acc (apply-rec fs (fx- n 1) (fx+ acc (funcall (vec-ref fs (fxand n 1)) n)))))"
       "(def outer-cap ((k i64) (n i64)) -> i64"
-      "  (apply-rec (lambda ((x i64)) (fx+ x k)) n 0))"
+      "  (apply-rec (vec (lambda ((x i64)) (fx+ x k)) (lambda ((x i64)) (fx- x k))) n 0))"
       "(def main () -> i64 !io"
       "  (let ((k (if (fx> (len (sys-argv)) 99) 7 3)))"
       "    (print (str (outer-cap k 5)))"
@@ -837,9 +838,9 @@
                         (cat (at rc 1) " " (at rc 2)))))
              ((no-skip-p)
               (report nil "W16 white-box _cntf selftest binary present"
-                      (cat "missing: " st-bin " (ALIEN_NO_SKIP=1)")))
+                      (cat "missing or not executable: " st-bin " (ALIEN_NO_SKIP=1)")))
              (t
-              (progn (print "[SKIP] W16 white-box _cntf selftest: build/alien-compiler-selftest not found") 0))))
+              (progn (print (cat "[SKIP] W16 white-box _cntf selftest: " st-bin " not found or not executable")) 0))))
          (f5 (w16-check-perf-guard-gates alien work))
          (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f3b)) (fx+ (fx+ f3c f3d) (fx+ (fx+ f4 f-cntf) f5)))))
     (if (fx= fails 0)
