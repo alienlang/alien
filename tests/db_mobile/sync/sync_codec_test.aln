@@ -453,7 +453,67 @@
          (f/chk "responder silent on pass 0" (null (answer 0 1)))
          (f/chk "responder silent on sequence 0" (null (answer 1 0))))))
 
+;; A frame without items of this kind (1 request, 2 response) whose pass and sequence are these
+;; 8 raw bytes each.
+(def- numbered ((kind i64) (pass str) (seq str)) -> str
+  (with-crc (cat (sub (head 1 kind 0) 0 48) pass seq (u16 0))))
+
+;; A response item with n entries encodes to a frame that decodes again, and one entry more is over
+;; the encoder's limit.
+(def- cap-exact ((name str) (n i64) (item (fn (i64) sy/SyncRespItem))) -> bool
+  (let ((enc (lambda ((k i64)) -> (res/Result str sc/AdmcErr)
+               (sc/admc-encode-resp (sy/make-syncresp (hdr) (sy/RespOk) (list (item k)))))))
+    (and (f/want (cat name ": the most") 0 (resp-code (f/must (cat name ": the most") (enc n))))
+         (f/want (cat name ": one more") 7 (code (enc (fx+ n 1)))))))
+
+;; Group 9: pass and sequence over 60 bits on the wire, the kind and state byte of a row, and the
+;; count limits of the encoder, each with its valid control. The numbers over the limit are 2^60 + 1
+;; and a decoder that masks the top bits would read them as a valid 1.
+(def- g-wire-and-caps () -> bool
+  (let* ((u60 (dbt/DB-U60-MAX)) (top (u64 u60)) (over (cat (u32 1) (u32 268435456)))
+         (root (ft/prefix-root)) (s0 (ft/fpsummary-empty))
+         (h (sy/make-syncmsghdr 1 1 (fp32 65) u60 u60))
+         (wire (resp-wire (sy/make-syncresp h (sy/RespOk) (list (sy/AnsPushOk 1 1)))))
+         (back (to-resp wire))
+         (ask (lambda ((k i64)) -> (res/Result str sc/AdmcErr)
+                (sc/admc-encode-req
+                 (sy/make-syncreq (hdr) (list (sy/ReqRowsFor 1 (f/visit-order 1 k))))))))
+    (and (f/want "request with both numbers at 2^60 - 1" 0 (req-code (numbered 1 top top)))
+         (f/want "request pass over 60 bits" 1 (req-code (numbered 1 over (u64 1))))
+         (f/want "request sequence over 60 bits" 1 (req-code (numbered 1 (u64 1) over)))
+         (f/want "response pass over 60 bits" 1 (resp-code (numbered 2 over (u64 1))))
+         (f/want "response sequence over 60 bits" 1 (resp-code (numbered 2 (u64 1) over)))
+         (f/want "response keeps the last pass" u60 (sy/syncmsghdr-pass-id (sy/syncresp-hdr back)))
+         (f/want "response keeps the last sequence" u60
+                 (sy/syncmsghdr-req-seq (sy/syncresp-hdr back)))
+         (f/chk "response with the last numbers: same bytes again" (equal wire (resp-wire back)))
+         (f/want "deleted row of kind 2" 0 (req-code (req (cat (one-row 2) (u8 0)))))
+         (f/want "deleted row of kind 0" 5 (req-code (req (cat (one-row 0) (u8 0)))))
+         (f/want "row of kind 2 in state 1" 0 (req-code (req (cat (one-row 2) (u8 1) (u16 0)))))
+         (f/want "row of kind 2 in state 2" 6 (req-code (req (cat (one-row 2) (u8 2) (u16 0)))))
+         (f/want "64 keys asked for" 0 (req-code (f/must "64 keys asked for" (ask 64))))
+         (f/want "65 keys asked for" 7 (code (ask 65)))
+         (cap-exact "roots" 256
+                    (lambda ((k i64)) -> sy/SyncRespItem
+                      (sy/AnsRoots (f/tabulate 1 k (lambda ((i i64)) -> (pair i64 ft/FpSummary)
+                                                     (cons i s0))))))
+         (cap-exact "children" 16
+                    (lambda ((k i64)) -> sy/SyncRespItem
+                      (sy/AnsChildren 1 root
+                                      (f/tabulate 1 k (lambda ((_i i64)) -> ft/FpSummary s0)))))
+         (cap-exact "leaf keys" 64
+                    (lambda ((k i64)) -> sy/SyncRespItem
+                      (sy/AnsKeys 1 root nil
+                                  (f/tabulate 1 k (lambda ((i i64)) -> ft/LeafEntry
+                                                    (ft/make-leafentry (rg/mix-pk i) i
+                                                                       (rg/make-rowdigest 1 2)))))))
+         (cap-exact "rows-for answers" 64
+                    (lambda ((k i64)) -> sy/SyncRespItem
+                      (sy/AnsRowsFor 1 (f/tabulate 1 k (lambda ((i i64)) -> sy/SyncRowOrAbsent
+                                                         (sy/SyncGotAbsent i))) nil))))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-requests) (g-responses) (g-over-wire) (g-hostile-scalars) (g-hostile-counts) (g-encode-fields) (g-encode-budgets)
-           (g-utf8) (g-mutation-gaps) (g-more-mutation-gaps)) 0 1))
+           (g-utf8) (g-mutation-gaps) (g-more-mutation-gaps)
+           (g-wire-and-caps)) 0 1))
