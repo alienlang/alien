@@ -215,7 +215,8 @@
 (def- noisy-checks () -> i64
   (let* ((bs (spread 0 24 1.01 0.239)) (first (run bs 'latency-median)) (quiet (spread 0 24 1.01 0.05))
          (again (run (spread 0 48 1.01 0.239) 'latency-median)) (good (run (spread 0 48 1.01 0.05) 'latency-median))
-         (bad (run (spread 0 48 1.06 0.05) 'latency-median)) (close (run (spread 0 48 1.0222 0.05) 'latency-median)))
+         (bad (run (spread 0 48 1.06 0.05) 'latency-median)) (close (run (spread 0 48 1.0222 0.05) 'latency-median))
+         (odd (run (spread 0 49 1.01 0.05) 'latency-median)))
     (total
       (list (expect "noisy" bs 'latency-median 1.01 0.9530691810087402 1.0694050916754587 "INCONCLUSIVE_RERUN_ONCE")
             (expect "noisy throughput" bs 'throughput 1.01 0.9530691810087402 1.0694050916754587 "INCONCLUSIVE_RERUN_ONCE")
@@ -240,6 +241,9 @@
                           "RERUN_REFUSED: the first run is already FAIL"))
             (check "a rerun doubles the blocks"
                    (equal (settled first (list (run quiet 'latency-median))) "RERUN_REFUSED: the rerun needs 48 blocks, got 24"))
+            (check "a rerun takes exactly twice the blocks, not one more"
+                   (and (equal (settled first (list good)) "PASS")
+                        (equal (settled first (list odd)) "RERUN_REFUSED: the rerun needs 48 blocks, got 49")))
             (check "a rerun keeps the metric"
                    (equal (settled first (list (run (spread 0 48 1.01 0.05) 'throughput)))
                           "RERUN_REFUSED: the rerun must keep the metric and the seed"))
@@ -275,6 +279,17 @@
             (check "NaN never passes"
                    (and (eq (ab/judge nan 1.0 1.0 1.03) 'fail) (eq (ab/judge 1.0 nan 1.0 1.03) 'fail)
                         (eq (ab/judge 1.0 1.0 nan 1.03) 'inconclusive-rerun-once) (eq (ab/judge 1.0 1.0 1.0 1.03) 'pass)))
+            (check "a point past the limit fails on its own, and one on it doesn't"
+                   (and (eq (ab/judge 1.0305 1.0 1.06 1.03) 'fail)
+                        (eq (ab/judge 1.03 1.0 1.06 1.03) 'inconclusive-rerun-once)))
+            (check "an upper bound on the limit passes, and one just past it doesn't"
+                   (and (eq (ab/judge 1.0 1.0 1.03 1.03) 'pass)
+                        (eq (ab/judge 1.0 1.0 1.03005 1.03) 'inconclusive-rerun-once)))
+            (check "finite arms whose ratio overflows, beside a huge ratio that fits"
+                   (and (bad? (ab/make-Arm 1.0e-308 200.0 100.0) (ab/make-Arm 1.0e308 200.0 100.0))
+                        (equal (refusal (append rest (list (ab/make-Block (ab/make-Arm 1.0e-150 200.0 100.0)
+                                                                            (ab/make-Arm 1.0e150 200.0 100.0))))
+                                        'latency-median) "")))
             (check "zero latency" (bad? good (arm 0.0 200.0 100.0)))
             (check "negative p99" (bad? (arm 100.0 -1.0 100.0) good))
             (check "infinite throughput" (bad? good (ab/make-Arm 100.0 200.0 inf)))
