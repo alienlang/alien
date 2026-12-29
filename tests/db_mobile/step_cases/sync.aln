@@ -1,11 +1,16 @@
-;;; Step peer sync, persistence, quarantine and memory-accounting cases.
+;;; Step peer sync, persistence, quarantine and memory-accounting cases, with the engine and handle
+;;; state that they rely on: which files a checkpoint releases under a mapped view, and what a
+;;; quarantined handle keeps.
 
 (module step_cases.sync
   (import result :as res)
+  (import macros :only (let-result))
   (import db_mobile.proto :as pr)
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
   (import db_mobile.admit :as ad)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.codec :as cd)
   (import db_mobile.engine :as en)
   (import db_mobile.registers :as rg)
   (import db_mobile.sync :as sy)
@@ -15,6 +20,11 @@
   (import db_mobile.step_core :as core)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
+  (import step_cases.engine_rows
+    :only (Eng? steps err= mk-tbl mk-row2 put1 row-is-p tbl-in pub-live))
+  (import step_cases.engine_kit
+    :only (create eng0 gen0 full-db open-listed write ck-eng seg-of log-of))
+  (import step_cases.adms_v2_kit :only (flip-at mk-adms-v2-seg))
   (export test-two-peer-sync test-sync-persist-hardening test-sync-merge-quarantine-replay
           test-sync-heap-clamp-accounting test-sync-capacity-refusal test-group-confirm-replay)
 
@@ -147,6 +157,89 @@
            (fx/check-ok "ckpt-reopen-group-confirmed" (cdr cb-pass))
            (fx/chk "abort-0" (fx= (fx/list-int (cdr cb-ab) 0) 0)))))
 
+  ;; Start checkpoint cid in ADMS v1 and move the log to a new file, so that the old log is always
+  ;; obsolete.
+  (def- start-ckpt ((eng en/Engine) (cid i64) (seq i64) (salt str)) -> (Eng? en/CkptStartResult)
+    (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot eng cid 8388608 1 seq salt)))
+
+  ;; Validate bytes as the segment of checkpoint ck, on a host mapping or on the heap.
+  (def- attach ((ck en/CkptStartResult) (bytes str) (mapped bool)) -> (Eng? en/DbSnap)
+    (en/eng-validate-ckpt-row-view (ck-eng ck) (en/ckptstartresult-seg-name ck)
+                                   (ext-bytes-from-str bytes) mapped))
+
+  ;; Settle and publish checkpoint ck, moving every reader to snapshot next unless it is nil.
+  (def- publish-rebase ((ck en/CkptStartResult) (next (? en/DbSnap))) -> (Eng? en/ManifestPubResult)
+    (let-result ((ew (en/eng-ckpt-seg-written (ck-eng ck))))
+      (en/eng-on-manifest-published-rebase ew (en/ckptstartresult-manifest-gen ck) next)))
+
+  ;; True iff a second checkpoint releases exactly the files want. Readers use the segment of the
+  ;; first one, host-mapped or on the heap, and the second one moves them to its own segment or not.
+  (def- releases-p ((mapped bool) (rebase bool) (want (list str))) -> bool
+    (steps ((cr (full-db (mk-tbl 1 "notes" 'local 256) 2097152))
+            (e1 (write (eng0 cr) (put1 1 "alpha")))
+            (c1 (start-ckpt e1 1 2 "SALT0002"))
+            (s1 (attach c1 (seg-of c1) mapped))
+            (p1 (publish-rebase c1 s1))
+            (:check (equal (en/manifestpubresult-obsolete-files p1) (list "log-1.adml")))
+            (e2 (write (en/manifestpubresult-engine p1) (put1 2 "beta")))
+            (c2 (start-ckpt e2 2 3 "SALT0003"))
+            (s2 (attach c2 (seg-of c2) mapped))
+            (p2 (publish-rebase c2 (if rebase s2 nil)))
+            (:let e3 (en/manifestpubresult-engine p2)))
+      (and (equal (en/manifestpubresult-obsolete-files p2) want)
+           (row-is-p e3 1 (mk-row2 1 "alpha")) (row-is-p e3 1 (mk-row2 2 "beta")))))
+
+  ;; A segment with one flipped payload byte keeps its valid envelope header, and reports a bad
+  ;; payload.
+  (def- attach-corrupt-p () -> bool
+    (steps ((cr (full-db (mk-tbl 1 "notes" 'local 256) 2097152))
+            (e1 (write (eng0 cr) (put1 1 "alpha")))
+            (ck (start-ckpt e1 1 2 "SALT0002"))
+            (:let good (seg-of ck)))
+      (and (err= (attach ck good t) 0) (err= (attach ck (flip-at good (fx- (len good) 5)) t) 12))))
+
+  ;; True iff table tid of snap has no rows and no view.
+  (def- bare-p ((snap en/DbSnap) (tid i64)) -> bool
+    (and (has (en/dbsnap-tables snap) tid)
+         (let ((ts (tbl-in snap tid)))
+           (and (null (en/tablesnap-seg-view ts)) (fx= (en/tablesnap-row-count ts) 0)))))
+
+  ;; Open a mapped segment whose directory lists only the middle one of three tables. The others
+  ;; stay empty without a view, the total equals that of a plain write, and a checkpoint finds the
+  ;; view behind the empty first table.
+  (def- absent-tables-p () -> bool
+    (let* ((mts (list (mk-tbl 1 "a" 'local 256) (mk-tbl 2 "b" 'local 256)
+                      (mk-tbl 3 "c" 'local 256)))
+           (seg (mk-adms-v2-seg mts 2 (list (mk-row2 1 "alpha")) 1 1)) (raw (car seg))
+           (row-seg (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (len raw) (cdr seg) 1 0 0)))
+      (steps ((cr (create mts 2 2097152 7 "SALT0001"))
+              (:let e0 (eng0 cr))
+              (r0 (open-listed (gen0 cr) 0 e0 (list (log-of 1 "SALT0001" 2 0))
+                               (append (en/engine-listed-segs e0) (list row-seg)) (map 1 36)
+                               1 0 1 nil))
+              (r1 (en/eng-load-row-segment-ext-v2-pre r0 "seg-1-0.adms" (ext-bytes-from-str raw)
+                                                      (cdr seg) t 1 nil))
+              (:let snap (en/engine-pub-snap r1))
+              (:let ts (tbl-in snap 2))
+              (:check (and (bare-p snap 1) (bare-p snap 3) (not (null (en/tablesnap-seg-view ts)))
+                           (fx= (en/tablesnap-row-count ts) 1)))
+              (written (write e0 (list (cd/OpPut 2 (mk-row2 1 "alpha")))))
+              (:check (fx= (pub-live r1) (pub-live written)))
+              (ck (en/eng-ckpt-start r1 2 8388608))
+              (mp (publish-rebase ck nil)))
+        (and (null (en/manifestpubresult-obsolete-files mp))
+             (row-is-p (en/manifestpubresult-engine mp) 2 (mk-row2 1 "alpha"))))))
+
+  ;; A mapped file may be deleted only after its last reader has moved away. A heap copy does
+  ;; not need its file.
+  (def- mapped-release-p () -> bool
+    (let ((both (list "seg-1-0.adms" "log-2.adml")))
+      (and (fx/chk "mapped segment with readers is kept" (releases-p t nil (list "log-2.adml")))
+           (fx/chk "mapped segment without readers is released" (releases-p t t both))
+           (fx/chk "heap segment is released under its readers" (releases-p nil nil both))
+           (fx/chk "corrupt replacement segment reports its codec error" (attach-corrupt-p))
+           (fx/chk "tables missing from a mapped segment stay empty" (absent-tables-p)))))
+
   ;; Verify S6 manifest-failed does not mark pending ADRG obsolete, ADRG restore preserves exact HLC (empty & counter),
   ;; OP-SYNC-STEP rejects negative pt-ms and records the raw ADSM pt-ms, and no duplicate obs on reopen ckpt2.
   (def test-sync-persist-hardening () -> bool
@@ -182,9 +275,57 @@
                      (list "log-1.adml") (list (wire/load 1 "log-1.adml" (cdr pa2) t))))
            (ck2 (fx/run-steps fx/c-call loaded (wire/end-open 2 "saltH003") (list (wire/publish 3) (wire/checkpoint 2))))
            (ck2-p (fx/finish-checkpoint fx/c-call (car ck2) 4)))
-      (and (fx/check-count "mfail-no-delete-adrg" (cdr mfail) 0 0) (fx/chk "adrg-restore-exact-hlc" restored-hlc-ok)
+      (and (mapped-release-p)
+           (fx/check-count "mfail-no-delete-adrg" (cdr mfail) 0 0) (fx/chk "adrg-restore-exact-hlc" restored-hlc-ok)
            (fx/check-status "sync-step-neg-pt-rej" (cdr neg-pt) (sc/STATUS-BAD-REQUEST))
            (fx/chk "adsm-merge-pt-raw" adsm-pt-ok) (fx/check-count "reopen-ckpt2-no-dup-obs" (cdr ck2-p) 0 2))))
+
+  ;; Open a one-row lazy segment named name in cache vc.
+  (def- lazy-seg ((name str) (cid i64) (vc vv/VerifiedCache))
+      -> (pair vv/VerifiedView vv/VerifiedCache)
+    (let ((seg (mk-adms-v2-seg (list (mk-tbl 1 "notes" 'local 256)) 1 (list (mk-row2 1 "alpha"))
+                               cid cid)))
+      (match (vv/vv-open-lazy (ext-bytes-from-str (car seg)) name (cdr seg) vc)
+        ((res/Ok pr) (cdr pr)) ((res/Err _) (error "lazy-seg")))))
+
+  ;; True iff the caches of st, in its engine and in its R2 state, hold n segments each.
+  (def- cached-p ((st core/CoreState) (n i64)) -> bool
+    (let ((eng (ss/corestate-eng st)))
+      (and (not (null eng)) (fx= (vv/vv-cache-entry-count (en/engine-vcache eng)) n)
+           (fx= (vv/vv-cache-entry-count (ss/r2extstate-verified-blocks (ss/corestate-r2 st))) n))))
+
+  ;; Commit a read that found segment 2 corrupt to a handle in format 2 that has segment 1 in
+  ;; quarantine, a chunk in flight, a log stream and buffered sync frames. Only the caches and the
+  ;; quarantine set may change.
+  (def- quarantine-keeps-state-p () -> bool
+    (let* ((st0 (car (create-peer 403 "saltQ004" 23)))
+           (a (lazy-seg "seg-1-0.adms" 1 (vv/vv-cache-new 7)))
+           (b (lazy-seg "seg-2-0.adms" 2 (cdr a)))
+           (id-a (vv/vv-id (car a))) (id-b (vv/vv-id (car b)))
+           (stream (cons (cons (list (log-of 1 "SALT0001" 1 0)) nil) (cons (map 1 36) (vec 1 2 3))))
+           (frames (list (cons 4 (cons 9 "merge-frame"))))
+           (r2 (lambda ((vc vv/VerifiedCache) (bad (map vv/VerifiedSegId bool))) -> ss/R2ExtState
+                 (ss/r2-upd-meta (ss/r2-init-open 7 2 2) (map "seg-1-0.adms" t) "log-1.adml"
+                                 (list "part") 4 (list (pr/MvInt 5)) 2 vc bad stream frames))))
+      (if (or (null id-a) (null id-b)) nil
+        (let* ((bad-a (put (map) id-a t)) (held (ss/core-state-with-r2 st0 (r2 (cdr a) bad-a)))
+               (st (ss/core-state-commit-vcache held (cdr b) t id-b)) (got (ss/corestate-r2 st))
+               (clean (ss/core-state-commit-vcache held (cdr b) t nil)))
+          (and (fx/chk "quarantine commits the verified blocks" (cached-p st 2))
+               (fx/chk "commit keeps the verified blocks" (cached-p clean 2))
+               (fx/chk "commit keeps the quarantine set"
+                       (equal (ss/r2extstate-corrupt-segs (ss/corestate-r2 clean)) bad-a))
+               (fx/chk "quarantine adds to the earlier one"
+                       (equal (ss/r2extstate-corrupt-segs got) (put bad-a id-b t)))
+               (fx/chk "quarantine keeps the format and policy"
+                       (and (fx= (ss/r2extstate-seg-format got) 2)
+                            (fx= (ss/r2extstate-open-verify got) 2)))
+               (fx/chk "quarantine keeps the log stream"
+                       (equal (ss/r2extstate-log-stream got) stream))
+               (fx/chk "quarantine keeps the sync frames"
+                       (equal (ss/r2extstate-sync-frs got) frames))
+               (fx/chk "quarantine keeps every other field"
+                       (equal got (r2 (cdr b) (put bad-a id-b t)))))))))
 
   ;; True when both replicas exist and carry the identical HLC `(ms, counter)`.
   (def- same-hlc-p ((a (? sy/SyncReplica)) (b (? sy/SyncReplica))) -> bool
@@ -203,7 +344,8 @@
            (d2 (pass pa2 (Pass-b d1) 9302 1100000000 1000000000)) (live (core/corestate-sync-rep (car (Pass-b d2))))
            (loaded (load-first-log (fx/list-bytes (cdr crb) 2) 57 (fx/list-bytes (cdr crb) 0) (cdr (Pass-b d2))))
            (re (car (fx/run-steps fx/c-call loaded (wire/end-open 2 "saltQ003") (list (wire/publish 2))))))
-      (and (fx/chk "q-passes-done" (and (Pass-done d1) (Pass-done d2)))
+      (and (quarantine-keeps-state-p)
+           (fx/chk "q-passes-done" (and (Pass-done d1) (Pass-done d2)))
            (fx/chk "q-live-clock-not-advanced" (and (not (null live)) (fx= (rg/hlc-ms (sy/syncreplica-hlc live)) 1050000000)))
            (fx/chk "q-replay-equals-live" (same-hlc-p live (core/corestate-sync-rep re))))))
 
