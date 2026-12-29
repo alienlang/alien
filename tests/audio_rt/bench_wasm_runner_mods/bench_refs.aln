@@ -1,0 +1,88 @@
+;;; tests/audio_rt/bench_wasm_runner_mods/bench_refs.aln -- reference parser probes against Node.
+
+(module bench_wasm_runner_mods.bench_refs
+  (export refs-source refs-probe-source check-refs-probe)
+
+  (import bench_wasm_runner_mods.bench_common :only (Ctx SubRes chk ctx-node pass))
+  (import sh :as sh)
+
+
+  ;; ---- Reference files against Node ----
+
+  ;; Node program for the reference parser. With a file name it writes reference files there, each before a byte 255,
+  ;; which UTF-8 never holds. They hold one character at a time in, around and between lines: every one below 256, all
+  ;; that \s matches, and some that look like them, also cut short. Otherwise it checks the probe's output against the
+  ;; parser of the JavaScript runner that bench_wasm.aln replaced. Only the refusal of duplicate names is new.
+  (def refs-source () -> str
+    (string-join
+      (list "const fs = require('fs');"
+            "const codes = [...Array(65536).keys()].filter((c) =>"
+            "  c < 256 || c >> 8 === 32 || c === 0x180e || c === 0xfffd || /\\s/.test(String.fromCharCode(c)));"
+            "const cut = ['c2', 'c220', 'e19a', 'e280', 'efbb', 'e1c2a0', 'e280c2a0', 'a0'];"
+            "const gaps = [...codes.map((c) => Buffer.from(String.fromCharCode(c))),"
+            "  ...cut.map((s) => Buffer.from(s, 'hex'))];"
+            "const hex = Array.from({ length: 128 }, (_, i) => (i * 0x1234567 >>> 0).toString(16).padStart(8, '0'));"
+            "const row = (name) => [name, ...hex].join(' '), half = hex.slice(64).join(' ');"
+            "const parts = gaps.flatMap((g) => [[row('A').slice(0, -half.length - 1), g, half], [g, row('A')],"
+            "  [row('A'), g, '\\n', g, row('B'), g, '\\n', g, '\\n'], [row('A'), '\\n', g, '\\n', row('B')],"
+            "  [row('A'), ' ', g, ' \\r\\n', row('B')], [g]]);"
+            "const files = parts.map((list) => Buffer.concat(list.map((part) => Buffer.from(part))));"
+            "const end = Buffer.from([255]);"
+            "function parent(text) {"
+            "  const map = new Map();"
+            "  for (const line of text.trim().split(/\\r?\\n/)) {"
+            "    const parts = line.trim().split(/\\s+/);"
+            "    if (parts.length !== 129) return `malformed ref line for ${parts[0]}`;"
+            "    const bad = parts.slice(1).find((h) => !/^[0-9a-fA-F]{8}$/.test(h));"
+            "    if (bad !== undefined) return `invalid hex word '${bad}' in ref line ${parts[0]}`;"
+            "    if (map.has(parts[0])) return `duplicate ref line for ${parts[0]}`;"
+            "    map.set(parts[0], parts.slice(1).reduce((h, word) => (h * 31 + parseInt(word, 16)) % 2 ** 32, 0));"
+            "  }"
+            "  return ['A', 'B'].map((name) => map.get(name) ?? '-').concat(map.size).join(' ');"
+            "}"
+            "if (process.argv[1]) fs.writeFileSync(process.argv[1], Buffer.concat(files.flatMap((file) => [file, end])));"
+            "else {"
+            "  const want = files.map((file) => parent(file.toString('utf8')));"
+            "  const got = fs.readFileSync(0, 'utf8').split('\\n').slice(0, -1);"
+            "  const bad = want.findIndex((line, i) => line !== got[i]);"
+            "  const passed = want.filter((line) => /^\\S+ \\S+ [12]$/.test(line)).length;"
+            "  console.log(bad >= 0 || got.length !== want.length"
+            "    ? `file ${bad} ${JSON.stringify(files[bad]?.toString('latin1'))}: got ${got[bad]}, want ${want[bad]}`"
+            "    : `${got.length} files, ${passed} accepted`);"
+            "}")
+      "\n"))
+
+
+  ;; Program that parses each part of refs.bin before a byte 255. It prints the error, or a hash of the words of A and
+  ;; of B and the number of names.
+  (def refs-probe-source () -> str
+    (string-join
+      (list "(import result :as res)"
+            "(import wasm_bench_input :as in)"
+            ";; Hash of words after h."
+            "(def- hash ((words (list i64)) (h i64)) -> i64"
+            "  (if (null words) h (hash (cdr words) (fxand (fx+ (fx* h 31) (car words)) 4294967295))))"
+            ";; Hash of the words of name, or - when it is absent."
+            "(def- hash-of ((refs in/Refs) (name str)) -> str"
+            "  (let ((words (get refs name))) (if (null words) \"-\" (str (hash words 0)))))"
+            ";; Every file from pos on."
+            "(def- each ((text str) (pos i64)) -> i64 !io"
+            "  (let ((stop (bytes-find-byte text pos 255)))"
+            "    (if (fx< stop 0) 0"
+            "      (progn"
+            "        (match (in/parse-refs (sub text pos stop))"
+            "          ((res/Err e) (print e))"
+            "          ((res/Ok refs)"
+            "           (print (cat (hash-of refs \"A\") \" \" (hash-of refs \"B\") \" \" (str (len (map-keys refs)))))))"
+            "        (each text (fx+ stop 1))))))"
+            "(def xa-cli-main () -> i64 (!io !fs-ro) (each (read-file (nth 1 (sys-argv))) 0))")
+      "\n"))
+
+
+  ;; Reference files are split into lines and words exactly as JavaScript's trim and split do.
+  (def check-refs-probe ((ctx Ctx) (made-rc i64) (made-err str) (r SubRes)) -> bool (!io !exec)
+    (let ((o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (refs-source)) (at r 2))))
+      (and (chk (and (fx= made-rc 0) (fx= (at r 1) 0)) (cat "reference probe: " made-err (at r 3)))
+           (chk (equal (at o 1) "3150 files, 594 accepted\n")
+                (cat "references differ from JavaScript: " (at o 1) (at o 2)))
+           (pass "3150 reference files parse as in JavaScript, 594 of them without error")))))
