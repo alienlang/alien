@@ -184,6 +184,24 @@
         nil))))
 
 ;; Entry point: 0 when every group passes.
+;; Add unrelated names to reach both sides of the region-index cutoff.
+(def- index-padding ((n i64)) -> (list ir/Region)
+  (if (fx<= n 0) nil
+    (cons (ir/make-region (cat "pad" (str n)) (ir/EF32) 1 4 (ir/KScratch) "n") (index-padding (fx- n 1)))))
+
+;; A duplicate, though invalid, must resolve to the first declaration for diagnostic parity.
+(def- region-index-case ((pad i64)) -> bool
+  (let* ((first (ir/make-region "dup" (ir/EF32) 1 4 (ir/KScratch) "n"))
+         (later (ir/make-region "dup" (ir/EI16) 2 4 (ir/KState) "m"))
+         (k (ir/make-kernel "index" 32 1 1 (list 48000) 6 16 4 t 1000
+                            (cons first (cons later (index-padding pad))) nil))
+         (idx (ir/kernel-region-index k)))
+    (and (equal (ir/region-index-find idx "dup") first)
+         (null (ir/region-index-find idx "missing")))))
+
+;; Exercise the list and map lookups at 12 and 13 regions.
+(def- t-region-index () -> bool (and (region-index-case 10) (region-index-case 11)))
+
 (def main () -> i64
   (first-fail (list (t-types) (t-elems) (t-regions) (t-vars) (t-kernel) (t-walk) (t-mutation-walls)
-                    (t-region-order)) 1))
+                    (t-region-order) (t-region-index)) 1))

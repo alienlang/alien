@@ -26,6 +26,7 @@
     Kernel make-kernel kernel-name kernel-max-frames kernel-chans-in kernel-chans-out kernel-rates kernel-ring-log2
     kernel-budget-e kernel-group-g kernel-fused kernel-ceiling kernel-regions kernel-steps
     kernel-find-region kernel-slab-regions kernel-const-regions
+    RegionIndex kernel-region-index region-index-find name-equal-p name-member-p
     fold-sub any-sub-p all-sub-p fold-stmt)
 
   ;; Value types (section 5.1): scalars, vectors, and masks. A mask has the lane shape of what produced it.
@@ -216,8 +217,33 @@
   ;; The region with this name in rs, or nil.
   (def- find-region ((rs (list Region)) (name str)) -> (? Region)
     (cond ((null rs) nil)
-          ((equal (region-name (car rs)) name) (car rs))
+          ((name-equal-p (region-name (car rs)) name) (car rs))
           (t (find-region (cdr rs) name))))
+
+  ;; A lookup shared by the accesses in a validation pass. Small kernels keep the declaration list.
+  (struct RegionIndex (regions (list Region)) (by-name (? (map str Region))))
+
+  ;; Index the regions in reverse declaration order so duplicate names still resolve to the first one.
+  (def- index-regions ((rs (list Region)) (by-name (!map str Region))) -> (map str Region)
+    (if (null rs) by-name (index-regions (cdr rs) (put by-name (region-name (car rs)) (car rs)))))
+
+  ;; Build a region index once for a validation pass over the kernel.
+  (def kernel-region-index ((k Kernel)) -> RegionIndex
+    (let ((rs (kernel-regions k)))
+      (make-regionindex rs (if (fx> (len rs) 12) (index-regions (reverse rs) (map)) nil))))
+
+  ;; Find the first declaration of a region, including in kernels with duplicate names.
+  (def region-index-find ((idx RegionIndex) (name str)) -> (? Region)
+    (if-some (m (regionindex-by-name idx))
+      (map-get m name)
+      (find-region (regionindex-regions idx) name)))
+
+  ;; Compare names, checking for the same string object first.
+  (def name-equal-p ((a str) (b str)) -> bool (or (eq a b) (equal a b)))
+
+  ;; Test membership in a set of names using string equality.
+  (def name-member-p ((name str) (names (list str))) -> bool
+    (and (not (null names)) (or (name-equal-p name (car names)) (name-member-p name (cdr names)))))
 
   ;; The slab regions of a kernel, in declaration order.
   (def kernel-slab-regions ((k Kernel)) -> (list Region) (filter-const (kernel-regions k) nil nil))

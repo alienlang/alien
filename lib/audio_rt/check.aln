@@ -17,19 +17,17 @@
 (module audio_rt.check
   (export step-check kernel-check-violations mask-of)
 
-  (import result :as res)
   (import audio_rt.ir :as ir)
   (import audio_rt.internal_helpers :as ih)
 
-  ;; A name in scope: its value type, and whether it is a loop counter (read only through index expressions).
-  (struct Local (name str) (ty ir/Ty) (counter bool))
+  ;; A binding records its value type and whether it is a loop counter (read only through index expressions).
+  (struct Local (ty ir/Ty) (counter bool))
+
+  ;; The innermost binding of each name in a statement list. Nested scopes share their parent environment.
+  (type Env (map str Local))
 
   ;; The checking context of one step: the kernel, the step, its label for messages, and the regions the kernel uses as delay lines.
-  (struct Ctx (k ir/Kernel) (st ir/Step) (label str) (lines (list str)))
-
-  ;; The name in scope, or nil.
-  (def- lookup ((env (list Local)) (n str)) -> (? Local)
-    (cond ((null env) nil) ((equal (local-name (car env)) n) (car env)) (t (lookup (cdr env) n))))
+  (struct Ctx (regions ir/RegionIndex) (fused bool) (st ir/Step) (label str) (lines (list str)))
 
   ;; The mask type of comparisons and selects over values of type ty (a mask type is its own).
   (def mask-of ((ty ir/Ty)) -> ir/Ty
@@ -43,35 +41,38 @@
   ;; True for a block step.
   (def- block-p ((c Ctx)) -> bool (match (ir/step-kind (ctx-st c)) ((ir/SKBlock _) t) (_ nil)))
 
+  ;; The inferred type, or the first typing diagnostic.
+  (type Typing (or ir/Ty str))
+
   ;; Prefix a message with the step's label.
-  (def- err ((c Ctx) (m str)) -> (res/Result ir/Ty str) (res/Err (cat (ctx-label c) ": " m)))
+  (def- err ((c Ctx) (m str)) -> str (cat (ctx-label c) ": " m))
 
   ;; Why a step may not read region rn, or "": its own state or scratch, or a param, bank, table, or constant region, and never a delay line.
   (def- read-error ((c Ctx) (rn str)) -> str
-    (let ((r (ir/kernel-find-region (ctx-k c) rn)))
+    (let ((r (ir/region-index-find (ctx-regions c) rn)))
       (cond
         ((null r) (cat "unknown region '" rn "'"))
-        ((not (null (member rn (ctx-lines c)))) (cat "delay line '" rn "' is reached only through the delay primitives"))
+        ((ir/name-member-p rn (ctx-lines c)) (cat "delay line '" rn "' is reached only through the delay primitives"))
         (t
         (match (ir/region-kind r)
-          ((ir/KState) (if (equal (ir/region-owner r) (ir/step-node (ctx-st c))) "" (cat "reads another node's state '" rn "'")))
-          ((ir/KScratch) (if (equal (ir/region-owner r) (ir/step-node (ctx-st c))) "" (cat "reads another node's scratch '" rn "'")))
+          ((ir/KState) (if (ir/name-equal-p (ir/region-owner r) (ir/step-node (ctx-st c))) "" (cat "reads another node's state '" rn "'")))
+          ((ir/KScratch) (if (ir/name-equal-p (ir/region-owner r) (ir/step-node (ctx-st c))) "" (cat "reads another node's scratch '" rn "'")))
           ((or (ir/KParam) (ir/KBank) (ir/KTable) (ir/KConst)) "")
           (kd (cat "a step may not read " (ir/rkind-name kd) " region '" rn "'")))))))
 
   ;; Why a step may not write region rn, or "": only its own state and scratch.
   (def- write-error ((c Ctx) (rn str)) -> str
-    (let ((r (ir/kernel-find-region (ctx-k c) rn)))
+    (let ((r (ir/region-index-find (ctx-regions c) rn)))
       (cond ((null r) (cat "unknown region '" rn "'"))
-            ((not (null (member rn (ctx-lines c)))) (cat "delay line '" rn "' is reached only through the delay primitives"))
-            ((and (ir/rkind-node-owned-p (ir/region-kind r)) (equal (ir/region-owner r) (ir/step-node (ctx-st c)))) "")
+            ((ir/name-member-p rn (ctx-lines c)) (cat "delay line '" rn "' is reached only through the delay primitives"))
+            ((and (ir/rkind-node-owned-p (ir/region-kind r)) (ir/name-equal-p (ir/region-owner r) (ir/step-node (ctx-st c)))) "")
             (t (cat "a step may write only its own state and scratch, not '" rn "'")))))
 
   ;; Why region rn is not a delay line of this step's node, or "": its own state region of f32 elements whose count is a positive power of two.
   (def- line-error ((c Ctx) (rn str)) -> str
-    (let ((r (ir/kernel-find-region (ctx-k c) rn)))
+    (let ((r (ir/region-index-find (ctx-regions c) rn)))
       (cond ((null r) (cat "unknown delay line '" rn "'"))
-            ((not (and (equal (ir/region-kind r) (ir/KState)) (equal (ir/region-owner r) (ir/step-node (ctx-st c)))))
+            ((not (and (equal (ir/region-kind r) (ir/KState)) (ir/name-equal-p (ir/region-owner r) (ir/step-node (ctx-st c)))))
              (cat "delay line '" rn "' is not this node's state"))
             ((not (equal (ir/region-elem r) (ir/EF32))) (cat "delay line '" rn "' does not hold f32 samples"))
             ((not (and (fx> (ir/region-count r) 0) (fx= (fxand (ir/region-count r) (fx- (ir/region-count r) 1)) 0)))
@@ -79,20 +80,19 @@
             (t ""))))
 
   ;; Check that e has type want.
-  (def- expect ((c Ctx) (env (list Local)) (e ir/Expr) (want ir/Ty)) -> (res/Result ir/Ty str)
-    (match (expr-type c env e)
-      ((res/Err m) (res/Err m))
-      ((res/Ok got) (if (equal got want) (res/Ok got)
-                      (err c (cat "expected " (ir/ty-name want) ", got " (ir/ty-name got)))))))
+  (def- expect ((c Ctx) (env Env) (e ir/Expr) (want ir/Ty)) -> Typing
+    (let ((got (expr-type c env e)))
+      (cond ((stringp got) got)
+            ((equal got want) want)
+            (t (err c (cat "expected " (ir/ty-name want) ", got " (ir/ty-name got)))))))
 
-  ;; Check that every expression in es has type want; the result is want.
-  (def- expect-all ((c Ctx) (env (list Local)) (es (list ir/Expr)) (want ir/Ty)) -> (res/Result ir/Ty str)
-    (if (null es) (res/Ok want)
-      (match (expect c env (car es) want) ((res/Err m) (res/Err m)) ((res/Ok _) (expect-all c env (cdr es) want)))))
+  ;; Check two operands from left to right, preserving the first diagnostic.
+  (def- expect-two ((c Ctx) (env Env) (a ir/Expr) (b ir/Expr) (want ir/Ty)) -> Typing
+    (let ((r (expect c env a want)))
+      (if (stringp r) r (expect c env b want))))
 
-  ;; Then: when r is Ok, the result ty.
-  (def- then ((r (res/Result ir/Ty str)) (ty ir/Ty)) -> (res/Result ir/Ty str)
-    (match r ((res/Err m) (res/Err m)) ((res/Ok _) (res/Ok ty))))
+  ;; Give a successfully typed expression its enclosing operation's type.
+  (def- then ((r Typing) (ty ir/Ty)) -> Typing (if (stringp r) r ty))
 
   ;; True when v fits type ty (i32 or i64).
   (def- int-fits-p ((ty ir/Ty) (v int)) -> bool
@@ -136,7 +136,7 @@
 
   ;; True when region rn holds i16 elements.
   (def- i16-region-p ((c Ctx) (rn str)) -> bool
-    (if-some (r (ir/kernel-find-region (ctx-k c) rn))
+    (if-some (r (ir/region-index-find (ctx-regions c) rn))
       (equal (ir/region-elem r) (ir/EI16))
       nil))
 
@@ -144,33 +144,33 @@
   (def- canon-p ((e ir/Expr)) -> bool (match e ((ir/XFUn (ir/FCanon) _ _) t) (_ nil)))
 
   ;; The type of an expression in the step dialect, or why it is ill formed.
-  (def- expr-type ((c Ctx) (env (list Local)) (e ir/Expr)) -> (res/Result ir/Ty str)
+  (def- expr-type ((c Ctx) (env Env) (e ir/Expr)) -> Typing
     (match e
-      ((ir/XF32 b) (if (and (fx>= b 0) (fx<= b 4294967295)) (res/Ok (ir/TF32)) (err c "an f32 constant needs 32 bits")))
-      ((ir/XF64 _) (res/Ok (ir/TF64)))
-      ((ir/XInt ty v) (if (int-fits-p ty v) (res/Ok ty) (err c (cat "integer constant " (str v) " does not fit " (ir/ty-name ty)))))
+      ((ir/XF32 b) (if (and (fx>= b 0) (fx<= b 4294967295)) (ir/TF32) (err c "an f32 constant needs 32 bits")))
+      ((ir/XF64 _) (ir/TF64))
+      ((ir/XInt ty v) (if (int-fits-p ty v) ty (err c (cat "integer constant " (str v) " does not fit " (ir/ty-name ty)))))
       ((ir/XVar n)
-       (let ((l (lookup env n)))
+       (let ((l (map-get env n)))
          (cond ((null l) (err c (cat "unknown local '" n "'")))
                ((local-counter l) (err c (cat "loop counter '" n "' is read only through an index expression")))
-               (t (res/Ok (local-ty l))))))
-      ((ir/XLoad ty rn _) (let ((m (read-error c rn))) (if (equal m "") (res/Ok ty) (err c m))))
-      ((ir/XIdx _) (res/Ok (ir/TI32)))
-      ((ir/XFBin _ ty a b) (if (ir/ty-float-p ty) (expect-all c env (list a b) ty) (err c "a float operation on a non-float type")))
+               (t (local-ty l)))))
+      ((ir/XLoad ty rn _) (let ((m (read-error c rn))) (if (equal m "") ty (err c m))))
+      ((ir/XIdx _) (ir/TI32))
+      ((ir/XFBin _ ty a b) (if (ir/ty-float-p ty) (expect-two c env a b ty) (err c "a float operation on a non-float type")))
       ((ir/XFUn _ ty a) (if (ir/ty-float-p ty) (expect c env a ty) (err c "a float operation on a non-float type")))
       ((ir/XFma ty a b d)
-       (cond ((not (ir/kernel-fused (ctx-k c))) (err c "fma is allowed only in the fused profile"))
+       (cond ((not (ctx-fused c)) (err c "fma is allowed only in the fused profile"))
              ((not (or (equal ty (ir/TF32)) (equal ty (ir/TF32x4)))) (err c "fma exists only on f32 and f32x4"))
-             (t (expect-all c env (list a b d) ty))))
-      ((ir/XFCmp _ ty a b) (if (ir/ty-float-p ty) (then (expect-all c env (list a b) ty) (mask-of ty)) (err c "a float comparison on a non-float type")))
+             (t (let ((r (expect-two c env a b ty))) (if (stringp r) r (expect c env d ty))))))
+      ((ir/XFCmp _ ty a b) (if (ir/ty-float-p ty) (then (expect-two c env a b ty) (mask-of ty)) (err c "a float comparison on a non-float type")))
       ((ir/XIBin op ty a b)
-       (if (ibin-type-ok-p op ty) (then (expect-all c env (list a b) ty) (ibin-result op ty))
+       (if (ibin-type-ok-p op ty) (then (expect-two c env a b ty) (ibin-result op ty))
          (err c (cat "an integer operation on " (ir/ty-name ty)))))
       ((ir/XIUn op ty a) (iun-type c env op ty a))
-      ((ir/XICmp _ ty a b) (if (scalar-int-p ty) (then (expect-all c env (list a b) ty) (mask-of ty)) (err c "integer comparisons take scalar i32 or i64")))
+      ((ir/XICmp _ ty a b) (if (scalar-int-p ty) (then (expect-two c env a b ty) (mask-of ty)) (err c "integer comparisons take scalar i32 or i64")))
       ((ir/XSelect ty m a b)
-       (match (expect c env m (mask-of ty)) ((res/Err x) (res/Err x)) ((res/Ok _) (expect-all c env (list a b) ty))))
-      ((ir/XGuard ty a r) (if (ir/ty-float-p ty) (expect-all c env (list a r) ty) (err c "a guard on a non-float type")))
+       (let ((r (expect c env m (mask-of ty)))) (if (stringp r) r (expect-two c env a b ty))))
+      ((ir/XGuard ty a r) (if (ir/ty-float-p ty) (expect-two c env a r ty) (err c "a guard on a non-float type")))
       ((ir/XCvt op from to a)
        (cond ((not (cvt-ok-p op from to)) (err c (cat "no conversion from " (ir/ty-name from) " to " (ir/ty-name to))))
              ((and (equal op (ir/BitsFI)) (not (canon-p a))) (err c "a float-to-integer bit cast must take a canon value"))
@@ -178,7 +178,7 @@
       (_ (lane-type c env e))))
 
   ;; The type of a lane, input, or primitive expression.
-  (def- lane-type ((c Ctx) (env (list Local)) (e ir/Expr)) -> (res/Result ir/Ty str)
+  (def- lane-type ((c Ctx) (env Env) (e ir/Expr)) -> Typing
     (match e
       ((ir/XSplat ty a)
        (cond ((not (ir/ty-vector-p ty)) (err c "splat to a scalar type"))
@@ -189,42 +189,42 @@
          (err c "extract needs a vector type and a lane inside it")))
       ((ir/XInsert ty lane a v)
        (if (and (ir/ty-vector-p ty) (fx>= lane 0) (fx< lane (ir/ty-lanes ty)) (or (not (equal ty (ir/TI16x8))) (sat16-p v)))
-         (match (expect c env a ty) ((res/Err m) (res/Err m)) ((res/Ok _) (then (expect c env v (ir/ty-scalar ty)) ty)))
+         (let ((r (expect c env a ty))) (if (stringp r) r (then (expect c env v (ir/ty-scalar ty)) ty)))
          (err c "insert needs a vector type, a lane inside it, and for i16x8 a sat16 value or an i16 constant")))
       ((ir/XHadd ty a)
        (if (and (ir/ty-vector-p ty) (not (ir/ty-mask-p ty))) (then (expect c env a ty) (ir/ty-scalar ty)) (err c "horizontal add needs a vector")))
-      ((ir/XIn p) (if (and (frame-p c) (fx>= p 0) (fx< p (ir/step-ins (ctx-st c)))) (res/Ok (ir/TF32))
+      ((ir/XIn p) (if (and (frame-p c) (fx>= p 0) (fx< p (ir/step-ins (ctx-st c)))) (ir/TF32)
                     (err c "a frame input outside a frame step or its declared ports")))
       ((ir/XDelayRead ln d)
        (let ((m (if (frame-p c) (line-error c ln) "a delay read outside a frame step")))
          (if (equal m "") (then (expect c env d (ir/TI32)) (ir/TF32)) (err c m))))
-      ((ir/XBlockIn p _) (if (and (block-p c) (fx>= p 0) (fx< p (ir/step-ins (ctx-st c)))) (res/Ok (ir/TF32))
+      ((ir/XBlockIn p _) (if (and (block-p c) (fx>= p 0) (fx< p (ir/step-ins (ctx-st c)))) (ir/TF32)
                            (err c "a block-buffer read outside a block step or its declared ports")))
       (_ (err c "unknown expression"))))
 
   ;; The type of an integer unary operation.
-  (def- iun-type ((c Ctx) (env (list Local)) (op ir/IUn) (ty ir/Ty) (a ir/Expr)) -> (res/Result ir/Ty str)
+  (def- iun-type ((c Ctx) (env Env) (op ir/IUn) (ty ir/Ty) (a ir/Expr)) -> Typing
     (match op
       ((ir/ISat16) (if (equal ty (ir/TI32)) (expect c env a ty) (err c "sat16 takes i32")))
       ((ir/IClz) (if (scalar-int-p ty) (expect c env a ty) (err c "clz takes i32 or i64")))
       ((ir/INot) (if (ir/ty-int-p ty) (expect c env a ty) (err c "not takes an integer type")))))
 
   ;; Prepend the error of a typing result to acc, the violations so far newest first (step-check reverses them once).
-  (def- note ((r (res/Result ir/Ty str)) (acc (list str))) -> (list str)
-    (match r ((res/Err m) (cons m acc)) ((res/Ok _) acc)))
+  (def- note ((r Typing) (acc (list str))) -> (list str)
+    (if (stringp r) (cons r acc) acc))
 
   ;; Prepend a violation message, prefixed with the step's label, to acc.
   (def- note-msg ((c Ctx) (m str) (acc (list str))) -> (list str) (cons (cat (ctx-label c) ": " m) acc))
 
   ;; The typing violations of a statement list, prepended to acc.
-  (def- stmts-types ((c Ctx) (env (list Local)) (ss (list ir/Stmt)) (acc (list str))) -> (list str)
+  (def- stmts-types ((c Ctx) (env Env) (ss (list ir/Stmt)) (acc (list str))) -> (list str)
     (if (null ss)
       acc
       (match (car ss)
         ((ir/SLet n ty e)
-         (let ((acc2 (if (null (lookup env n)) (note (expect c env e ty) acc)
+         (let ((acc2 (if (null (map-get env n)) (note (expect c env e ty) acc)
                        (note-msg c (cat "'" n "' is declared twice") acc))))
-           (stmts-types c (cons (make-local n ty nil) env) (cdr ss) acc2)))
+           (stmts-types c (map-put env n (make-local ty nil)) (cdr ss) acc2)))
         ((ir/SFor v n body) (stmts-types c env (cdr ss) (trips-note c v n (loop-types c env v body nil acc))))
         ((ir/SLoopExit v m ex body) (stmts-types c env (cdr ss) (trips-note c v m (loop-types c env v body (list ex) acc))))
         (s (stmts-types c env (cdr ss) (stmt-types c env s acc))))))
@@ -235,24 +235,24 @@
       (note-msg c (cat "loop '" v "' has trip limit " (str n) ", outside 1 .. 2^31 - 1") acc)))
 
   ;; The typing violations of a loop over counter v with optional exit tests (checked with v in scope).
-  (def- loop-types ((c Ctx) (env (list Local)) (v str) (body (list ir/Stmt)) (exits (list ir/Expr)) (acc (list str))) -> (list str)
-    (if (not (null (lookup env v)))
+  (def- loop-types ((c Ctx) (env Env) (v str) (body (list ir/Stmt)) (exits (list ir/Expr)) (acc (list str))) -> (list str)
+    (if (not (null (map-get env v)))
       (note-msg c (cat "loop counter '" v "' shadows a name in scope") acc)
-      (let ((env2 (cons (make-local v (ir/TI32) t) env)))
+      (let ((env2 (map-put env v (make-local (ir/TI32) t))))
         (stmts-types c env2 body (if (null exits) acc (note (expect c env2 (car exits) (ir/TMask)) acc))))))
 
   ;; The typing violations of a statement that declares nothing.
-  (def- stmt-types ((c Ctx) (env (list Local)) (s ir/Stmt) (acc (list str))) -> (list str)
+  (def- stmt-types ((c Ctx) (env Env) (s ir/Stmt) (acc (list str))) -> (list str)
     (match s
       ((ir/SSet n e)
-       (let ((l (lookup env n)))
+       (let ((l (map-get env n)))
          (cond ((null l) (note-msg c (cat "assignment to unknown local '" n "'") acc))
                ((local-counter l) (note-msg c (cat "loop counter '" n "' is assigned") acc))
                (t (note (expect c env e (local-ty l)) acc)))))
       ((ir/SStore ty rn _ v)
        (let ((m (write-error c rn)))
          (cond ((not (equal m "")) (note-msg c m acc))
-               ((and (i16-region-p c rn) (equal ty (ir/TI32)) (not (sat16-p v)))
+               ((and (equal ty (ir/TI32)) (i16-region-p c rn) (not (sat16-p v)))
                 (note-msg c (cat "a store into i16 region '" rn "' takes a sat16 value or an i16 constant") acc))
                (t (note (expect c env v ty) acc)))))
       ((ir/SIf cnd th el)
@@ -267,26 +267,26 @@
          (if (equal m "") (note (expect c env v (ir/TF32)) acc) (note-msg c m acc))))
       (_ acc)))
 
-  ;; A scratch write: the region, the index expression (naming only loop counters in scope), and its lanes.
-  (struct Wr (region str) (idx ir/IExpr) (w i64))
+  ;; A scratch write: the region, the index expression (naming only loop counters in scope), its lane width, and the region element count.
+  (struct Wr (region str) (idx ir/IExpr) (w i64) (count i64))
 
   ;; Facts that hold on every path at a program point: the scratch writes seen, the scratch regions written in full, and the output ports written.
   (struct Facts (writes (list Wr)) (full (list str)) (outs (list i64)))
 
   ;; True when region rn is a scratch region (the permission table already limits a step to its own).
   (def- scratch-p ((c Ctx) (rn str)) -> bool
-    (if-some (r (ir/kernel-find-region (ctx-k c) rn))
+    (if-some (r (ir/region-index-find (ctx-regions c) rn))
       (equal (ir/region-kind r) (ir/KScratch))
       nil))
 
   ;; True when every name in vs is a loop counter in scope.
   (def- counters-only-p ((vs (list str)) (counters (list str))) -> bool
-    (cond ((null vs) t) ((null (member (car vs) counters)) nil) (t (counters-only-p (cdr vs) counters))))
+    (cond ((null vs) t) ((not (ir/name-member-p (car vs) counters)) nil) (t (counters-only-p (cdr vs) counters))))
 
   ;; True when some constant-index write of region rn covers element j.
   (def- const-covered-p ((ws (list Wr)) (rn str) (j i64)) -> bool
     (cond ((null ws) nil)
-          ((and (equal (wr-region (car ws)) rn)
+          ((and (ir/name-equal-p (wr-region (car ws)) rn)
                 (match (wr-idx (car ws)) ((ir/IConst c0) (and (fx<= c0 j) (fx< j (fx+ c0 (wr-w (car ws)))))) (_ nil)))
            t)
           (t (const-covered-p (cdr ws) rn j))))
@@ -298,12 +298,12 @@
   ;; True when an earlier write of region rn at exactly index idx covers at least w lanes.
   (def- same-index-p ((ws (list Wr)) (rn str) (idx ir/IExpr) (w i64)) -> bool
     (cond ((null ws) nil)
-          ((and (equal (wr-region (car ws)) rn) (equal (wr-idx (car ws)) idx) (fx>= (wr-w (car ws)) w)) t)
+          ((and (ir/name-equal-p (wr-region (car ws)) rn) (equal (wr-idx (car ws)) idx) (fx>= (wr-w (car ws)) w)) t)
           (t (same-index-p (cdr ws) rn idx w))))
 
   ;; True when a w-lane read of scratch region rn at index idx is dominated by same-invocation writes.
   (def- dominated-p ((f Facts) (counters (list str)) (rn str) (idx ir/IExpr) (w i64)) -> bool
-    (or (not (null (member rn (facts-full f))))
+    (or (ir/name-member-p rn (facts-full f))
         (match idx ((ir/IConst c0) (lanes-covered-p (facts-writes f) rn c0 w)) (_ nil))
         (and (counters-only-p (ir/iexpr-vars idx) counters) (same-index-p (facts-writes f) rn idx w))))
 
@@ -325,43 +325,70 @@
     (match s
       ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SDelayWrite _ e)) (cons f (expr-reads c cs f e acc)))
       ((ir/SStore ty rn idx v)
-       (cons (if (and (scratch-p c rn) (counters-only-p (ir/iexpr-vars idx) cs))
-               (facts-with-writes f (cons (make-wr rn idx (ir/ty-lanes ty)) (facts-writes f))) f)
-             (expr-reads c cs f v acc)))
+       (let ((r (ir/region-index-find (ctx-regions c) rn)))
+         (cons (if (and (not (null r)) (equal (ir/region-kind r) (ir/KScratch)) (counters-only-p (ir/iexpr-vars idx) cs))
+                 (facts-with-writes f (cons (make-wr rn idx (ir/ty-lanes ty) (ir/region-count r)) (facts-writes f))) f)
+               (expr-reads c cs f v acc))))
       ((ir/SOut p e) (cons (facts-with-outs f (cons p (facts-outs f))) (expr-reads c cs f e acc)))
       ((ir/SIf cnd th el)
        (let* ((rt (flow c cs f th (expr-reads c cs f cnd acc)))
               (re (flow c cs f el (cdr rt))))
          (cons (meet (car rt) (car re)) (cdr re))))
       ((ir/SFor v n body)
-       (let ((r (flow c (cons v cs) f body acc))) (cons (if (fx>= n 1) (after-loop c (car r) v n) f) (cdr r))))
+       (let ((r (flow c (cons v cs) f body acc))) (cons (if (fx>= n 1) (after-loop (car r) v n) f) (cdr r))))
       ((ir/SLoopExit v _ ex body)
        (let ((cs2 (cons v cs))) (cons f (cdr (flow c cs2 f body (expr-reads c cs2 f ex acc))))))))
 
   ;; The facts that hold after both arms of an `if`: those holding after each.
   (def- meet ((a Facts) (b Facts)) -> Facts
-    (make-facts (keep-in (facts-writes a) (facts-writes b) nil) (keep-in (facts-full a) (facts-full b) nil)
-                (keep-in (facts-outs a) (facts-outs b) nil)))
+    (if (eq a b) a
+      (make-facts (keep-in (facts-writes a) (facts-writes b)) (keep-in (facts-full a) (facts-full b))
+                  (keep-in (facts-outs a) (facts-outs b)))))
 
-  ;; The elements of xs that are also in ys, in order.
-  (def- (keep-in a) ((xs (list a)) (ys (list a)) (acc (list a))) -> (list a)
-    (cond ((null xs) (reverse acc))
-          ((not (null (member (car xs) ys))) (keep-in (cdr xs) ys (cons (car xs) acc)))
-          (t (keep-in (cdr xs) ys acc))))
+  ;; Prepend a reversed prefix to a suffix that can be shared.
+  (def- (rev-onto a) ((pre (list a)) (tail (list a))) -> (list a)
+    (if (null pre) tail (rev-onto (cdr pre) (cons (car pre) tail))))
+
+  ;; Walk two lists with the same length until they share a suffix.
+  (def- (shared-suffix a) ((xs (list a)) (ys (list a))) -> (list a)
+    (if (eq xs ys) xs (shared-suffix (cdr xs) (cdr ys))))
+
+  ;; Drop n entries from a list.
+  (def- (drop-n a) ((xs (list a)) (n i64)) -> (list a)
+    (if (fx<= n 0) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; The elements of xs that are also in ys, in order. A shared suffix is already in both lists.
+  (def- (keep-in a) ((xs (list a)) (ys (list a))) -> (list a)
+    (cond ((eq xs ys) xs)
+          ((or (null xs) (null ys)) nil)
+          (t (let ((d (fx- (len xs) (len ys))))
+               (keep-prefix xs ys (shared-suffix (drop-n xs d) (drop-n ys (fx- 0 d))) nil)))))
+
+  ;; Test just the prefix that may be absent from the other arm's facts.
+  (def- (keep-prefix a) ((xs (list a)) (ys (list a)) (tail (list a)) (acc (list a))) -> (list a)
+    (cond ((eq xs tail) (rev-onto acc tail))
+          ((not (null (member (car xs) ys))) (keep-prefix (cdr xs) ys tail (cons (car xs) acc)))
+          (t (keep-prefix (cdr xs) ys tail acc))))
 
   ;; The facts after a constant-trip loop over counter v with n >= 1 iterations, given the facts after one
   ;; iteration of its body: writes at indexes that do not name v survive, writes that sweep the counter fill
   ;; the regions they cover, and outputs written by the body are written.
-  (def- after-loop ((c Ctx) (body Facts) (v str) (n i64)) -> Facts
-    (let* ((ws (facts-writes body))
-           (cmap (build-chunk-map ws v (map))))
-      (make-facts (survivors ws v nil) (fills c cmap ws v n (facts-full body)) (facts-outs body))))
+  (def- after-loop ((body Facts) (v str) (n i64)) -> Facts
+    (let ((ws (facts-writes body)))
+      (if (null ws) body
+        (let ((cmap (build-chunk-map ws v (map))) (tail (last-survivors ws v ws)))
+          (make-facts (survivors ws v tail nil) (fills cmap ws v n (facts-full body)) (facts-outs body))))))
 
-  ;; The writes whose index does not name v.
-  (def- survivors ((ws (list Wr)) (v str) (acc (list Wr))) -> (list Wr)
-    (cond ((null ws) (reverse acc))
-          ((null (member v (ir/iexpr-vars (wr-idx (car ws))))) (survivors (cdr ws) v (cons (car ws) acc)))
-          (t (survivors (cdr ws) v acc))))
+  ;; The suffix after the last write naming v can be shared with the pre-loop facts.
+  (def- last-survivors ((ws (list Wr)) (v str) (tail (list Wr))) -> (list Wr)
+    (if (null ws) tail
+      (last-survivors (cdr ws) v (if (ih/iexpr-uses-var-p (wr-idx (car ws)) v) (cdr ws) tail))))
+
+  ;; Keep writes whose index does not name v; share the unchanged suffix.
+  (def- survivors ((ws (list Wr)) (v str) (tail (list Wr)) (acc (list Wr))) -> (list Wr)
+    (cond ((eq ws tail) (rev-onto acc tail))
+          ((ih/iexpr-uses-var-p (wr-idx (car ws)) v) (survivors (cdr ws) v tail acc))
+          (t (survivors (cdr ws) v tail (cons (car ws) acc)))))
 
   ;; Key of the unconditional stride-chunk write `(rn, s, w, off)`.
   (def- chunk-key ((rn str) (s i64) (w i64) (off i64)) -> str (cat rn ":" (str s) ":" (str w) ":" (str off)))
@@ -374,7 +401,7 @@
         (build-chunk-map (cdr ws) v
           (match (wr-idx x)
             ((or (ir/IAdd (ir/IMulc s (ir/IVar u)) (ir/IConst c)) (ir/IAdd (ir/IConst c) (ir/IMulc s (ir/IVar u))))
-             (if (and (equal u v) (fx> s w) (fx<= s 64) (fx> c 0) (fx< c s))
+             (if (and (ir/name-equal-p u v) (fx> s w) (fx<= s 64) (fx> c 0) (fx< c s))
                (map-put acc (chunk-key (wr-region x) s w c) t)
                acc))
             (_ acc))))))
@@ -390,10 +417,10 @@
   (def- sweep ((cmap (map str bool)) (x Wr) (v str) (n i64)) -> i64
     (let ((w (wr-w x)))
       (match (wr-idx x)
-        ((ir/IVar u) (if (equal u v) (fx- (fx+ n w) 1) 0))
+        ((ir/IVar u) (if (ir/name-equal-p u v) (fx- (fx+ n w) 1) 0))
         ((ir/IMulc s (ir/IVar u))
          (cond
-           ((not (equal u v)) 0)
+           ((not (ir/name-equal-p u v)) 0)
            ((fx= s w) (fx* w n))
            ((and (fx> w 0) (fx> s w) (fx<= s 64) (fx= (fxmod s w) 0)
                  (has-all-chunks-p cmap (wr-region x) s w w))
@@ -402,13 +429,12 @@
         (_ 0))))
 
   ;; Add to full every scratch region that a write sweeping counter v covers entirely.
-  (def- fills ((c Ctx) (cmap (map str bool)) (ws (list Wr)) (v str) (n i64) (full (list str))) -> (list str)
+  (def- fills ((cmap (map str bool)) (ws (list Wr)) (v str) (n i64) (full (list str))) -> (list str)
     (if (null ws)
       full
-      (let* ((rn (wr-region (car ws)))
-             (r (ir/kernel-find-region (ctx-k c) rn))
-             (hit (and (not (null r)) (fx>= (sweep cmap (car ws) v n) (ir/region-count r)))))
-        (fills c cmap (cdr ws) v n (if (and hit (null (member rn full))) (cons rn full) full)))))
+      (let* ((w (car ws)) (rn (wr-region w))
+             (hit (fx>= (sweep cmap w v n) (wr-count w))))
+        (fills cmap (cdr ws) v n (if (and hit (not (ir/name-member-p rn full))) (cons rn full) full)))))
 
   ;; The first port in i .. n - 1 missing from outs, or -1.
   (def- first-missing ((outs (list i64)) (i i64) (n i64)) -> i64
@@ -422,12 +448,12 @@
 
   ;; Every structure violation of one step, using the kernel-wide delay primitive set.
   (def step-check ((k ir/Kernel) (st ir/Step)) -> (list str)
-    (step-check-lines k st (kernel-lines (ir/kernel-steps k) nil)))
+    (step-check-lines (ir/kernel-region-index k) (ir/kernel-fused k) st (kernel-lines (ir/kernel-steps k) nil)))
 
   ;; Share the delay scan across kernel checks without changing diagnostic order or port-limit precedence.
-  (def- step-check-lines ((k ir/Kernel) (st ir/Step) (lines (list str))) -> (list str)
-    (let* ((c (make-ctx k st (cat (ir/step-node st) " (" (ir/stepkind-name (ir/step-kind st)) " step)") lines))
-           (fl (flow c nil (make-facts nil nil nil) (ir/step-body st) (stmts-types c nil (ir/step-body st) nil)))
+  (def- step-check-lines ((regions ir/RegionIndex) (fused bool) (st ir/Step) (lines (list str))) -> (list str)
+    (let* ((c (make-ctx regions fused st (cat (ir/step-node st) " (" (ir/stepkind-name (ir/step-kind st)) " step)") lines))
+           (fl (flow c nil (make-facts nil nil nil) (ir/step-body st) (stmts-types c (map) (ir/step-body st) nil)))
            (vs (cdr fl)) (outs (ir/step-outs st)))
       (reverse
         ;; The port limit is checked before first-missing, which is quadratic in the port count.
@@ -441,13 +467,13 @@
 
   ;; Every structure violation of every step of a kernel, in order, with one kernel-wide delay scan.
   (def kernel-check-violations ((k ir/Kernel)) -> (list str)
-    (all-steps k (ir/kernel-steps k) (kernel-lines (ir/kernel-steps k) nil) nil))
+    (all-steps (ir/kernel-region-index k) (ir/kernel-fused k) (ir/kernel-steps k) (kernel-lines (ir/kernel-steps k) nil) nil))
 
   ;; Prepend one step's diagnostics in reverse instead of copying the growing kernel prefix.
   (def- reverse-notes ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) acc (reverse-notes (cdr xs) (cons (car xs) acc))))
 
   ;; Accumulate diagnostics in O(steps + violations), then restore their exact public order once.
-  (def- all-steps ((k ir/Kernel) (sts (list ir/Step)) (lines (list str)) (acc (list str))) -> (list str)
+  (def- all-steps ((regions ir/RegionIndex) (fused bool) (sts (list ir/Step)) (lines (list str)) (acc (list str))) -> (list str)
     (if (null sts) (reverse acc)
-      (all-steps k (cdr sts) lines (reverse-notes (step-check-lines k (car sts) lines) acc)))))
+      (all-steps regions fused (cdr sts) lines (reverse-notes (step-check-lines regions fused (car sts) lines) acc)))))

@@ -33,9 +33,9 @@
   ;; Persistent deps of each step's output ports, by step index.
   (type StepOuts (list (pair i64 (list (pair i64 (list str))))))
 
-  ;; Read-only context shared across statement and expression walks: region metadata (large kernels also index `rmeta` by name in `rmap`), the step's wire refs, the port deps of the steps walked so far, the step's index and node, whether the kernel has bit casts, and its region count.
+  ;; Read-only context shared across statement and expression walks: region metadata (large kernels also index `rmeta` by name in `rmap`), the step's wire refs, the port deps of the steps walked so far, the step's index and node, whether the kernel uses BitsFI, whether this step uses BitsIF, and the region count.
   (struct Ctx (rmeta (list RegMeta)) (rmap (? (map str RegMeta))) (wires (list (? (pair i64 i64)))) (outs StepOuts)
-    (step-idx i64) (step-node str) (has-casts bool) (nr i64))
+    (step-idx i64) (step-node str) (has-bitsfi bool) (has-bitsif bool) (nr i64))
 
   ;; Walk state at a program point: locals, scratch deps, persistent raw-fbits set, persistent writes (most recent first), `BitsIF` errors (reversed), and output-port dependencies. Within a statement list the current locals travel beside the state, whose `env` is set when the list ends.
   (struct Walk (env Env) (sdeps Env) (rpers (list str)) (writes (list Write)) (errs (list str))
@@ -47,7 +47,7 @@
       (let* ((r (car rs))
              (acc1 (match (ir/region-kind r)
                      ((ir/KState)
-                      (if (equal (ir/region-owner r) "_sched") acc
+                      (if (ir/name-equal-p (ir/region-owner r) "_sched") acc
                         (let ((is-f (match (ir/region-elem r) ((ir/EF32) t) ((ir/EF64) t) (_ nil))))
                           (cons (make-regmeta (ir/region-name r) t is-f (ir/region-count r)) acc))))
                      ((ir/KScratch) (cons (make-regmeta (ir/region-name r) nil nil (ir/region-count r)) acc))
@@ -55,8 +55,8 @@
         (build-reg-meta (cdr rs) acc1))))
 
   ;; Index region metadata by name, later entries replacing earlier ones.
-  (def- index-reg-meta ((rm (list RegMeta)) (acc (map str RegMeta))) -> (map str RegMeta)
-    (if (null rm) acc (index-reg-meta (cdr rm) (map-put acc (regmeta-name (car rm)) (car rm)))))
+  (def- index-reg-meta ((rm (list RegMeta)) (acc (!map str RegMeta))) -> (map str RegMeta)
+    (if (null rm) acc (index-reg-meta (cdr rm) (put acc (regmeta-name (car rm)) (car rm)))))
 
   ;; Precomputed metadata for a persistent or scratch region by name, or nil.
   (def- ctx-region ((ctx Ctx) (rn str)) -> (? RegMeta)
@@ -64,40 +64,43 @@
 
   ;; First metadata entry named `rn`, or nil.
   (def- reg-find ((rm (list RegMeta)) (rn str)) -> (? RegMeta)
-    (cond ((null rm) nil) ((equal (regmeta-name (car rm)) rn) (car rm)) (t (reg-find (cdr rm) rn))))
+    (cond ((null rm) nil) ((ir/name-equal-p (regmeta-name (car rm)) rn) (car rm)) (t (reg-find (cdr rm) rn))))
 
-  ;; True when an expression has a `BitsIF` or `BitsFI` cast.
-  (def- expr-casts-p ((e ir/Expr)) -> bool
-    (match e
-      ((or (ir/XCvt (ir/BitsIF) _ _ _) (ir/XCvt (ir/BitsFI) _ _ _)) t)
-      (_ (ir/any-sub-p x e (expr-casts-p x)))))
+  ;; Accumulate the cast directions present in an expression.
+  (def- expr-casts ((e ir/Expr) (seen i64)) -> i64
+    (if (fx= seen 3) seen
+      (match e
+        ((ir/XCvt (ir/BitsIF) _ _ a) (expr-casts a (fxor seen 1)))
+        ((ir/XCvt (ir/BitsFI) _ _ a) (expr-casts a (fxor seen 2)))
+        (_ (ir/fold-sub (x seen) e (expr-casts x seen))))))
 
-  ;; True when some statement has a bit cast.
-  (def- stmts-cast-p ((ss (list ir/Stmt))) -> bool
-    (and (not (null ss))
-         (or (let ((acc nil)) (ir/fold-stmt (car ss) acc e (or acc (expr-casts-p e)) b (or acc (stmts-cast-p b))))
-             (stmts-cast-p (cdr ss)))))
+  ;; Accumulate the cast directions present in a statement list.
+  (def- stmts-casts ((ss (list ir/Stmt)) (seen i64)) -> i64
+    (if (or (null ss) (fx= seen 3)) seen
+      (stmts-casts (cdr ss) (ir/fold-stmt (car ss) seen e (expr-casts e seen) b (stmts-casts b seen)))))
 
-  ;; True when some step has a bit cast; without one, no value carries raw float bits and no `BitsIF` can go unguarded.
-  (def- steps-cast-p ((sts (list ir/Step))) -> bool
-    (and (not (null sts)) (or (stmts-cast-p (ir/step-body (car sts))) (steps-cast-p (cdr sts)))))
+  ;; Record separately whether each step needs BitsIF checks and whether any step can introduce raw float bits.
+  (def- step-casts ((sts (list ir/Step)) (raw bool) (acc (list bool))) -> (pair bool (list bool))
+    (if (null sts) (cons raw (reverse acc))
+      (let ((seen (stmts-casts (ir/step-body (car sts)) (if raw 2 0))))
+        (step-casts (cdr sts) (or raw (not (fx= (fxand seen 2) 0))) (cons (not (fx= (fxand seen 1) 0)) acc)))))
 
   ;; Insert string `s` into set `ys` if absent.
   (def- sadd ((s str) (ys (list str))) -> (list str)
-    (if (null (member s ys)) (cons s ys) ys))
+    (if (not (ir/name-member-p s ys)) (cons s ys) ys))
 
   ;; Set union of string lists, returning one operand when the other is empty or its tail.
   (def- sunion ((xs (list str)) (ys (list str))) -> (list str)
     (cond ((null ys) xs)
           ((or (null xs) (eq xs ys) (eq xs (cdr ys))) ys)
           ((null (cdr ys)) (sadd (car ys) xs))
-          ((not (null (member (car xs) ys))) (sunion (cdr xs) ys))
+          ((ir/name-member-p (car xs) ys) (sunion (cdr xs) ys))
           ((eq (cdr xs) ys) xs)
           (t (sunion (cdr xs) (cons (car xs) ys)))))
 
   ;; Facts of local or scratch region `n`, or nil.
   (def- facts-of ((env Env) (n str)) -> (? Facts)
-    (cond ((null env) nil) ((equal (car (car env)) n) (cdr (car env))) (t (facts-of (cdr env) n))))
+    (cond ((null env) nil) ((ir/name-equal-p (car (car env)) n) (cdr (car env))) (t (facts-of (cdr env) n))))
 
   ;; Persistent regions named by the facts `f`.
   (def- deps-of ((f (? Facts))) -> (list str) (if-some (v f) (facts-deps v) nil))
@@ -114,8 +117,14 @@
 
   ;; True when joining `y` into `x` leaves `x` unchanged: `y.deps <= x.deps`, `x.guarded => y.guarded`, `y.raw-fbits => x.raw-fbits`.
   (def- facts-cover-p ((x (? Facts)) (y (? Facts))) -> bool
-    (or (eq x y)
-        (and (or (not (guarded-of x)) (guarded-of y)) (or (raw-of x) (not (raw-of y))) (subset-p (deps-of y) (deps-of x)))))
+    (if (eq x y) t
+      (if-some (a x)
+        (if-some (b y)
+          (and (or (not (facts-guarded a)) (facts-guarded b))
+               (or (facts-raw-fbits a) (not (facts-raw-fbits b)))
+               (subset-p (facts-deps b) (facts-deps a)))
+          (not (facts-guarded a)))
+        (if-some (b y) (and (not (facts-raw-fbits b)) (null (facts-deps b))) t))))
 
   ;; Join two facts of one name (union deps, intersect guarded flags, union raw-fbits taint): `x` itself when `y` adds nothing.
   (def- facts-join ((x (? Facts)) (y (? Facts))) -> (? Facts)
@@ -126,8 +135,10 @@
   (def- env-put ((env Env) (n str) (f (? Facts)) (replace bool) (add bool)) -> Env
     (if (null env) (if add (list (cons n f)) nil)
       (let* ((x (car env)) (old (cdr x)))
-        (if (equal (car x) n)
-          (let ((new (if (and replace (not (facts-cover-p f old))) f (facts-join old f))))
+        (if (ir/name-equal-p (car x) n)
+          (let ((new (if replace
+                       (if (and (facts-cover-p old f) (facts-cover-p f old)) old f)
+                       (facts-join old f))))
             (if (eq new old) env (cons (cons n new) (cdr env))))
           (let ((rest (env-put (cdr env) n f replace add))) (if (eq rest (cdr env)) env (cons x rest)))))))
 
@@ -144,7 +155,7 @@
     (cond ((or (null b) (eq a b)) a)
           ((null a) b)
           (t (let ((x (car a)) (y (car b)))
-               (if (equal (car x) (car y))
+               (if (ir/name-equal-p (car x) (car y))
                  (let ((m (facts-join (cdr x) (cdr y))) (rest (env-merge (cdr a) (cdr b))))
                    (if (and (eq m (cdr x)) (eq rest (cdr a))) a (cons (if (eq m (cdr x)) x (cons (car x) m)) rest)))
                  (env-merge (env-put a (car y) (cdr y) nil t) (cdr b)))))))
@@ -152,7 +163,7 @@
   ;; True when merging `a` into `b` leaves the facts of `b` unchanged.
   (def- env-cover-p ((b Env) (a Env)) -> bool
     (cond ((or (null a) (eq a b)) t)
-          ((and (not (null b)) (equal (car (car a)) (car (car b))))
+          ((and (not (null b)) (ir/name-equal-p (car (car a)) (car (car b))))
            (and (facts-cover-p (cdr (car b)) (cdr (car a))) (env-cover-p (cdr b) (cdr a))))
           (t (and (facts-cover-p (facts-of b (car (car a))) (cdr (car a))) (env-cover-p b (cdr a))))))
 
@@ -200,7 +211,7 @@
       ((ir/XCvt (ir/BitsFI) _ _ (ir/XFUn (ir/FCanon) _ inner)) (not (guarded-expr-p env inner)))
       ((ir/XCvt (ir/BitsFI) _ _ inner) (not (guarded-expr-p env inner)))
       ((ir/XVar n) (raw-of (facts-of env n)))
-      ((ir/XLoad _ rn _) (or (raw-of (facts-of (walk-sdeps w) rn)) (not (null (member rn (walk-rpers w))))))
+      ((ir/XLoad _ rn _) (or (raw-of (facts-of (walk-sdeps w) rn)) (ir/name-member-p rn (walk-rpers w))))
       ((or (ir/XSelect _ _ a b) (ir/XIBin _ _ a b) (ir/XInsert _ _ a b))
        (or (expr-raw-fbits-p env w a) (expr-raw-fbits-p env w b)))
       ((or (ir/XIUn _ _ a) (ir/XSplat _ a) (ir/XExtract _ _ a) (ir/XHadd _ a)) (expr-raw-fbits-p env w a))
@@ -256,9 +267,20 @@
                  er))))
       (_ (ir/fold-sub (x er) e (check-bitsif-acc ctx env w x nil er)))))
 
+  ;; Gather the facts of a local initializer or assignment. A variable read needs one environment lookup.
+  (def- assigned-facts ((ctx Ctx) (env Env) (w Walk) (e ir/Expr) (cd (list str))) -> (? Facts)
+    (match e
+      ((ir/XVar n)
+       (if-some (f (facts-of env n))
+         (let ((ds (sunion (facts-deps f) cd)))
+           (if (eq ds (facts-deps f)) f (facts ds (facts-guarded f) (facts-raw-fbits f))))
+         (facts cd nil nil)))
+      (_ (facts (expr-deps-acc ctx env w e cd) (guarded-expr-p env e)
+                (and (ctx-has-bitsfi ctx) (expr-raw-fbits-p env w e))))))
+
   ;; Record the `BitsIF` violations of `e` in `w`.
   (def- note-bitsif ((ctx Ctx) (env Env) (w Walk) (e ir/Expr)) -> Walk
-    (let ((er (if (ctx-has-casts ctx) (check-bitsif-acc ctx env w e nil (walk-errs w)) (walk-errs w))))
+    (let ((er (if (ctx-has-bitsif ctx) (check-bitsif-acc ctx env w e nil (walk-errs w)) (walk-errs w))))
       (if (eq er (walk-errs w)) w (walk-with-errs w er))))
 
   ;; True when an index expression is the literal constant zero.
@@ -276,12 +298,12 @@
   ;; True when `vn` is an enclosing unconditional `SFor` counter with trip count `want`.
   (def- loop-trips-eq ((ls (list (pair str i64))) (vn str) (want i64)) -> bool
     (cond ((null ls) nil)
-          ((equal (car (car ls)) vn) (fx= (cdr (car ls)) want))
+          ((ir/name-equal-p (car (car ls)) vn) (fx= (cdr (car ls)) want))
           (t (loop-trips-eq (cdr ls) vn want))))
 
   ;; True when every element of `xs` is a member of `ys`.
   (def- subset-p ((xs (list str)) (ys (list str))) -> bool
-    (or (null xs) (eq xs ys) (and (not (null (member (car xs) ys))) (subset-p (cdr xs) ys))))
+    (or (null xs) (eq xs ys) (and (ir/name-member-p (car xs) ys) (subset-p (cdr xs) ys))))
 
   ;; `w` with the locals, scratch deps and raw-fbits of a loop head or branch.
   (def- walk-at ((w Walk) (env Env) (sd Env) (rp (list str))) -> Walk
@@ -297,7 +319,7 @@
            (w0 (if counted w (note-bitsif ctx env w (car exits))))
            (r (walk-stmts ctx cd (or is-cond (not counted)) for-loops body env w0)) (out (outer-env r (len env)))
            (stable (and (env-cover-p env out) (env-cover-p sd (walk-sdeps r))
-                        (or (not (ctx-has-casts ctx)) (subset-p (walk-rpers r) (walk-rpers w))))))
+                        (or (not (ctx-has-bitsfi ctx)) (subset-p (walk-rpers r) (walk-rpers w))))))
       (if stable
         (if counted r (walk-at r env sd (walk-rpers r)))
         (let ((next (walk-at r (env-merge env out) (env-merge sd (walk-sdeps r)) (walk-rpers r))))
@@ -314,7 +336,7 @@
     (if (null ss) (if (eq env (walk-env w)) w (walk-with-env w env))
       (match (car ss)
         ((or (ir/SLet n _ e) (ir/SSet n e))
-         (let ((f (facts (expr-deps-acc ctx env w e cond-deps) (guarded-expr-p env e) (and (ctx-has-casts ctx) (expr-raw-fbits-p env w e)))))
+         (let ((f (assigned-facts ctx env w e cond-deps)))
            (walk-stmts ctx cond-deps is-cond for-loops (cdr ss)
                        (match (car ss) ((ir/SLet _ _ _) (cons (cons n f) env)) (_ (env-put env n f t nil))) (note-bitsif ctx env w e))))
         (s (let ((r (walk-stmt ctx cond-deps is-cond for-loops s env w)))
@@ -339,7 +361,7 @@
                 (r1 (walk-stmts ctx cd t for-loops th env (note-bitsif ctx env w c)))
                 (r2 (walk-stmts ctx cd t for-loops el env (walk-at r1 env sd rp))))
            (walk-at r2 (env-merge (outer-env r1 n) (outer-env r2 n)) (env-merge (walk-sdeps r1) (walk-sdeps r2))
-                    (if (ctx-has-casts ctx) (sunion (walk-rpers r1) (walk-rpers r2)) rp))))
+                    (if (ctx-has-bitsfi ctx) (sunion (walk-rpers r1) (walk-rpers r2)) rp))))
         ((ir/SFor vn n body)
          (if (fx<= n 0) (walk-at w env sd rp)
            (let* ((fl2 (cons (cons vn n) for-loops)) (env2 (cons (cons vn nil) env)) (elen (len env))
@@ -358,7 +380,7 @@
                     (ty ir/Ty) (rn str) (ix ir/IExpr) (v ir/Expr) (env Env) (w Walk)) -> Walk
     (if-some (rm (ctx-region ctx rn))
       (let* ((ds (iexpr-deps-acc env ix (expr-deps-acc ctx env w v cond-deps)))
-             (rf (and (ctx-has-casts ctx) (expr-raw-fbits-p env w v))) (is-f (regmeta-is-float rm)))
+             (rf (and (ctx-has-bitsfi ctx) (expr-raw-fbits-p env w v))) (is-f (regmeta-is-float rm)))
         (if (regmeta-is-persist rm)
           (make-walk env (walk-sdeps w) (if (and rf (not is-f)) (sadd rn (walk-rpers w)) (walk-rpers w))
                      (cons (make-write rn (if (and (not is-cond) (full-rewrite-p (regmeta-count rm) ty ix for-loops)) ds (sadd rn ds))
@@ -388,39 +410,39 @@
     (cond ((null ps) nil) ((fx= (car (car ps)) pt) (cdr (car ps))) (t (lookup-pt (cdr ps) pt))))
 
   ;; Walk all steps matching `only-frame` (frame steps first produce output deps, then block/control steps consume them), carrying raw-fbits, writes and errors in `w` from step to step.
-  (def- walk-all-steps ((c Ctx) (sts (list ir/Step)) (wrs (list (list (? (pair i64 i64))))) (si i64) (only-frame bool)
-                        (all-outs StepOuts) (w Walk)) -> (pair StepOuts Walk)
+  (def- walk-all-steps ((c Ctx) (sts (list ir/Step)) (wrs (list (list (? (pair i64 i64))))) (bitsifs (list bool))
+                        (si i64) (only-frame bool) (all-outs StepOuts) (w Walk)) -> (pair StepOuts Walk)
     (if (null sts) (cons all-outs w)
       (let* ((st (car sts))
              (is-f (match (ir/step-kind st) ((ir/SKFrame) t) (_ nil))))
         (if (not (equal is-f only-frame))
-          (walk-all-steps c (cdr sts) (cdr wrs) (fx+ si 1) only-frame all-outs w)
+          (walk-all-steps c (cdr sts) (cdr wrs) (cdr bitsifs) (fx+ si 1) only-frame all-outs w)
           (let* ((ctx (make-ctx (ctx-rmeta c) (ctx-rmap c) (car wrs) all-outs si (ir/step-node st)
-                                (ctx-has-casts c) (ctx-nr c)))
+                                (ctx-has-bitsfi c) (car bitsifs) (ctx-nr c)))
                  (r (walk-stmts ctx nil nil nil (ir/step-body st) nil
                                 (make-walk nil nil (walk-rpers w) (walk-writes w) (walk-errs w) nil))))
-            (walk-all-steps c (cdr sts) (cdr wrs) (fx+ si 1) only-frame
+            (walk-all-steps c (cdr sts) (cdr wrs) (cdr bitsifs) (fx+ si 1) only-frame
                             (if is-f (cons (cons si (walk-out-deps r)) all-outs) all-outs) r))))))
 
   ;; Walk all steps to a monotone fixpoint over persistent integer regions carrying unguarded `BitsFI` float bits.
-  (def- walk-kernel-fp ((c Ctx) (sts (list ir/Step)) (wrs (list (list (? (pair i64 i64))))) (rp (list str)) (fuel i64))
-      -> Walk
-    (let* ((p1 (walk-all-steps c sts wrs 0 t nil (make-walk nil nil rp nil nil nil)))
-           (w (cdr (walk-all-steps c sts wrs 0 nil (car p1) (cdr p1)))))
-      (if (or (not (ctx-has-casts c)) (fx<= fuel 1) (subset-p (walk-rpers w) rp)) w
-        (walk-kernel-fp c sts wrs (walk-rpers w) (fx- fuel 1)))))
+  (def- walk-kernel-fp ((c Ctx) (sts (list ir/Step)) (wrs (list (list (? (pair i64 i64))))) (bitsifs (list bool))
+                        (rp (list str)) (fuel i64)) -> Walk
+    (let* ((p1 (walk-all-steps c sts wrs bitsifs 0 t nil (make-walk nil nil rp nil nil nil)))
+           (w (cdr (walk-all-steps c sts wrs bitsifs 0 nil (car p1) (cdr p1)))))
+      (if (or (not (ctx-has-bitsfi c)) (fx<= fuel 1) (subset-p (walk-rpers w) rp)) w
+        (walk-kernel-fp c sts wrs bitsifs (walk-rpers w) (fx- fuel 1)))))
 
   ;; Regions written from a value that depends on `u`.
   (def- next-nodes ((ws (list Write)) (u str) (acc (list str))) -> (list str)
     (if (null ws) acc
-      (next-nodes (cdr ws) u (if (null (member u (write-srcs (car ws)))) acc (sadd (write-dst (car ws)) acc)))))
+      (next-nodes (cdr ws) u (if (not (ir/name-member-p u (write-srcs (car ws)))) acc (sadd (write-dst (car ws)) acc)))))
 
   ;; BFS reachability from `frontier` to `target`.
   (def- reaches-p ((ws (list Write)) (target str) (frontier (list str)) (visited (list str))) -> bool
     (cond
       ((null frontier) nil)
-      ((equal (car frontier) target) t)
-      ((not (null (member (car frontier) visited))) (reaches-p ws target (cdr frontier) visited))
+      ((ir/name-equal-p (car frontier) target) t)
+      ((ir/name-member-p (car frontier) visited) (reaches-p ws target (cdr frontier) visited))
       (t (reaches-p ws target (append (cdr frontier) (next-nodes ws (car frontier) nil)) (cons (car frontier) visited)))))
 
   ;; Check that every float write (or raw encoded float write) in `ws` to a persistent region on a cycle of the writes `all` is guarded.
@@ -435,6 +457,7 @@
   ;; Return every recurrence-guard and state-dependent BitsIF violation of `k` given step wire links (`wire-refs`, one list per step where each element is `nil` for a kernel input or `(step-idx . port)` for a frame step).
   (def guard-violations ((k ir/Kernel) (wire-refs (list (list (? (pair i64 i64)))))) -> (list str)
     (let* ((rs (ir/kernel-regions k)) (sts (ir/kernel-steps k)) (nr (len rs)) (rm (build-reg-meta rs nil))
-           (c (make-ctx rm (if (fx> nr 12) (index-reg-meta (reverse rm) (map)) nil) nil nil 0 "" (steps-cast-p sts) nr))
-           (w (walk-kernel-fp c sts wire-refs nil (fx+ nr 2))))
+           (casts (step-casts sts nil nil))
+           (c (make-ctx rm (if (fx> nr 12) (index-reg-meta (reverse rm) (map)) nil) nil nil 0 "" (car casts) nil nr))
+           (w (walk-kernel-fp c sts wire-refs (cdr casts) nil (fx+ nr 2))))
       (append (reverse (walk-errs w)) (check-cyclic-writes (walk-writes w) (walk-writes w) nil)))))
