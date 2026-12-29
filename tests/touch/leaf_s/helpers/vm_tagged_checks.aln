@@ -43,7 +43,7 @@
           (if (equal bad "") (ok "AArch64 constructors and sorted insertion never test the sign of an address") (fail bad))))))
 
   ;; Build the driver and what stands in for a C library: their objects, or nil after a report.
-  (def- program ((root str) (dir str)) -> (list str) (!io !exec !fs-ro)
+  (def- program ((root str) (dir str)) -> (list str) (!io !exec !fs !fs-ro)
     (let* ((alien (sh/path-join root "build/alien")) (drv (sh/path-join dir "driver.o"))
            (leaf (lambda ((src str) (obj str) (flags (list str))) -> (list str)
                    (append (list alien "--alien-s" "--hidden" "--target" "aarch64-linux" "--file" (sh/path-join root (cat "tests/touch/" src))
