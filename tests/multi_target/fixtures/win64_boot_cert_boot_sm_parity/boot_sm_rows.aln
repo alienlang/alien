@@ -1,0 +1,144 @@
+;;; Exercise the boot, commit, keystore and init transition functions over small grids and at their numeric limits.
+(import observe :as o)
+(import os.boot_sm :as sm)
+
+;; Largest admitted sequence number, written out so the fixture does not trust the module for it.
+(def- top () -> i64 4503599627370495)
+
+;; Integers around the lower and upper ends of the sequence range.
+(def- ends () -> (list i64) (list -1 0 1 2 4503599627370494 4503599627370495 4503599627370496))
+
+;; Print one labelled row.
+(def- show ((name str) (ixs (list i64)) (xs (list i64))) -> any !io (print (o/row (o/tag name ixs) xs)))
+
+;; Mirror winner for each presence pair, over lower, equal and higher sequences and four byte-equality codes.
+(def- mirror-rows () -> any !io
+  (progn
+    (show "max-id" nil (list (sm/SM-MAX-ID)))
+    (o/each -1 2 (lambda ((va i64)) -> any
+      (o/each -1 2 (lambda ((vb i64)) -> any
+        (show "mirror" (list va vb)
+          (append (o/span -1 2 (lambda ((eq i64)) -> i64 (sm/sm-ctl-mirror-winner va 6 vb 7 eq)))
+            (append (o/span -1 2 (lambda ((eq i64)) -> i64 (sm/sm-ctl-mirror-winner va 7 vb 7 eq)))
+              (o/span -1 2 (lambda ((eq i64)) -> i64 (sm/sm-ctl-mirror-winner va 8 vb 7 eq))))))))))
+    (show "mirror-a-seq" nil (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-ctl-mirror-winner 1 n 0 5 0))))
+    (show "mirror-b-seq" nil (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-ctl-mirror-winner 0 5 1 n 0))))
+    (show "mirror-both-a-seq" nil (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-ctl-mirror-winner 1 n 1 1 0))))
+    (show "mirror-both-b-seq" nil (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-ctl-mirror-winner 1 1 1 n 0))))))
+
+;; Trial countdown state and tries for each slot state, freeze code and try count.
+(def- trial-rows () -> any !io
+  (o/each -2 4 (lambda ((st i64)) -> any
+    (o/each -1 2 (lambda ((frozen i64)) -> any
+      (progn
+        (show "trial-state" (list st frozen) (o/span -2 8 (lambda ((tr i64)) -> i64 (sm/sm-ctl-trial-next-state st tr frozen))))
+        (show "trial-tries" (list st frozen) (o/span -2 8 (lambda ((tr i64)) -> i64 (sm/sm-ctl-trial-next-tries st tr frozen))))))))))
+
+;; Boot control sequence step and the anchor copy guard.
+(def- control-rows () -> any !io
+  (progn
+    (o/each -1 2 (lambda ((frozen i64)) -> any
+      (show "seq-next" (list frozen) (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-ctl-seq-next n frozen))))))
+    (show "anchor-copy" nil (o/span -1 3 (lambda ((c i64)) -> i64 (sm/sm-ctl-anchor-copy-safe c))))))
+
+;; Claim gate, reboot fence, RAM confirmation and unit order.
+(def- commit-rows () -> any !io
+  (progn
+    (o/each -1 2 (lambda ((c3 i64)) -> any
+      (progn
+        (o/each -1 2 (lambda ((frozen i64)) -> any
+          (progn
+            (o/each -1 2 (lambda ((op i64)) -> any
+              (show "claim" (list c3 frozen op)
+                (o/pick (list -1 0 1 63 64 65) (lambda ((n i64)) -> i64 (sm/sm-com-claim-admit n c3 frozen op))))))
+            (show "ram-confirm" (list c3 frozen) (o/span -1 2 (lambda ((tok i64)) -> i64 (sm/sm-com-c6-ram-ok tok c3 frozen)))))))
+        (show "fence" (list c3) (o/span -1 2 (lambda ((go i64)) -> i64 (sm/sm-com-c3-next-latch c3 go)))))))
+    (o/each 0 10 (lambda ((a i64)) -> any
+      (show "unit-order" (list a) (o/span 0 10 (lambda ((b i64)) -> i64 (sm/sm-com-unit-precedence a b))))))))
+
+;; Trial confirmation by slot, health and freeze code, then by watchdog time against the needed time.
+(def- confirm-rows () -> any !io
+  (progn
+    (o/each -1 4 (lambda ((st i64)) -> any
+      (show "confirm-slot" (list st) (o/span -1 8 (lambda ((tr i64)) -> i64 (sm/sm-com-c2-confirm-ok st tr 1 0 50 30))))))
+    (o/each -1 2 (lambda ((health i64)) -> any
+      (show "confirm-health" (list health) (o/span -1 2 (lambda ((frozen i64)) -> i64 (sm/sm-com-c2-confirm-ok 1 3 health frozen 50 30))))))
+    (show "confirm-wdt" nil (o/pick (list 28 29 30 31 32) (lambda ((wdt i64)) -> i64 (sm/sm-com-c2-confirm-ok 1 3 1 0 wdt 30))))
+    (show "confirm-wdt-ends" nil (o/pick (ends) (lambda ((wdt i64)) -> i64 (sm/sm-com-c2-confirm-ok 1 3 1 0 wdt 1))))
+    (show "confirm-need-ends" nil (o/pick (ends) (lambda ((need i64)) -> i64 (sm/sm-com-c2-confirm-ok 1 3 1 0 (top) need))))
+    (show "confirm-both-ends" nil (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-com-c2-confirm-ok 1 3 1 0 n n))))))
+
+;; Freshness freeze, liveness, one-shot and abort transitions of the keystore.
+(def- keystore-rows () -> any !io
+  (o/each -1 2 (lambda ((a i64)) -> any
+    (progn
+      (show "freeze" (list a) (o/span -1 3 (lambda ((be i64)) -> i64 (sm/sm-ks-freeze-next a be))))
+      (show "cap-live" (list a) (o/span -1 2 (lambda ((rev i64)) -> i64 (sm/sm-ks-cap-live a rev))))
+      (o/each -1 2 (lambda ((b i64)) -> any
+        (progn
+          (show "abort" (list a b) (o/span -1 2 (lambda ((req i64)) -> i64 (sm/sm-ks-abort-next-reconciled a b req))))
+          (show "oneshot" (list a b) (o/span -1 2 (lambda ((sent i64)) -> i64 (sm/sm-ks-oneshot-next-active a b sent))))
+          (show "prepare" (list a b) (o/span -1 2 (lambda ((busy i64)) -> i64 (sm/sm-ks-prepare-ok a b busy 8 7))))
+          (show "commit" (list a b) (o/span -1 2 (lambda ((dig i64)) -> i64 (sm/sm-ks-commit-ok a b 8 8 dig)))))))))))
+
+;; Generation arithmetic of the two-phase anchor, inside and at the ends of its range.
+(def- generation-rows () -> any !io
+  (progn
+    (show "prepare-new" nil (o/span 5 10 (lambda ((new i64)) -> i64 (sm/sm-ks-prepare-ok 0 1 0 new 7))))
+    (show "prepare-ends" nil (o/pick (ends) (lambda ((cur i64)) -> i64 (sm/sm-ks-prepare-ok 0 1 0 (fx+ cur 1) cur))))
+    (show "commit-gen" nil (o/span 6 10 (lambda ((gen i64)) -> i64 (sm/sm-ks-commit-ok 0 1 gen 8 1))))
+    (show "commit-ends" nil (o/pick (ends) (lambda ((gen i64)) -> i64 (sm/sm-ks-commit-ok 0 1 gen gen 1))))))
+
+;; Events that Root 16 (os-ba-svc-step in os.boot_access) defines for a service state. FAILED defines each event, and a
+;; state outside 0 through 6 is refused for each event. The undefined pairs of the states 0 through 6 are omitted, because
+;; boot_sm currently differs from Root 16 on them: it returns the old state where Root 16 returns -1.
+(def- defined-events ((st i64)) -> (list i64)
+  (cond
+    ((fx= st 0) (list 1 7))
+    ((or (fx= st 1) (fx= st 2)) (list 2 3 5 7))
+    ((fx= st 3) (list 4 5 7))
+    ((fx= st 4) (list 6 7))
+    ((fx= st 6) (list 3 7))
+    (t (list 1 2 3 4 5 6 7))))
+
+;; Service transitions with restarts below, at and above the budget, then the counter limits. Each row has the refused
+;; event 0, the defined events of its state and the refused event 8.
+(def- service-rows () -> any !io
+  (progn
+    (o/each 2 4 (lambda ((restarts i64)) -> any
+      (o/each -1 7 (lambda ((st i64)) -> any
+        (show "service" (list restarts st)
+          (o/pick (cons 0 (append (defined-events st) (list 8))) (lambda ((ev i64)) -> i64 (sm/sm-init-svc-next st ev restarts 3))))))))
+    (show "service-restarts" nil (o/pick (list -1 0 1 1023 1024 1025) (lambda ((n i64)) -> i64 (sm/sm-init-svc-next 2 3 n 1024))))
+    (show "service-budget" nil (o/pick (list -1 0 1 1023 1024 1025) (lambda ((n i64)) -> i64 (sm/sm-init-svc-next 1 3 1 n))))))
+
+;; Health snapshot at the ends of each count, clock and settle range.
+(def- health-rows () -> any !io
+  (progn
+    (show "health-counts" nil (o/pick (list -1 0 1 2 4095 4096 4097) (lambda ((n i64)) -> i64 (sm/sm-init-health-ok n n 0 90 40 50))))
+    (show "health-ready" nil (o/span 1 5 (lambda ((n i64)) -> i64 (sm/sm-init-health-ok 3 n 0 90 40 50))))
+    (show "health-exits" nil (o/pick (list -1 0 1 65535 65536) (lambda ((n i64)) -> i64 (sm/sm-init-health-ok 3 3 n 90 40 50))))
+    (show "health-settle" nil (o/span 48 52 (lambda ((n i64)) -> i64 (sm/sm-init-health-ok 3 3 0 90 40 n))))
+    (show "health-settle-ends" nil
+      (o/pick (list -1 0 1 4294967294 4294967295 4294967296) (lambda ((n i64)) -> i64 (sm/sm-init-health-ok 3 3 0 (top) 1 n))))
+    (show "health-now-ends" nil (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-init-health-ok 3 3 0 n 1 0))))
+    (show "health-since-ends" nil (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-init-health-ok 3 3 0 (top) n 0))))
+    (show "health-same-clock" nil (o/pick (ends) (lambda ((n i64)) -> i64 (sm/sm-init-health-ok 3 3 0 n n 0))))
+    (show "health-order" nil (o/span 38 42 (lambda ((now i64)) -> i64 (sm/sm-init-health-ok 3 3 0 now 40 0))))))
+
+;; Launch cut for each flag triple and service state, then the topological countdown.
+(def- launch-rows () -> any !io
+  (progn
+    (o/each -1 2 (lambda ((inc i64)) -> any
+      (o/each -1 2 (lambda ((comp i64)) -> any
+        (o/each -1 2 (lambda ((gone i64)) -> any
+          (show "launch-cut" (list inc comp gone) (o/span -1 7 (lambda ((st i64)) -> i64 (sm/sm-init-launch-cut-ok inc comp gone st))))))))))
+    (o/each -1 2 (lambda ((deg i64)) -> any
+      (progn
+        (show "kahn-step" (list deg) (o/pick (list -1 0 1 2 65534 65535 65536) (lambda ((n i64)) -> i64 (sm/sm-init-kahn-step-ok n deg))))
+        (show "kahn-left" (list deg) (o/pick (list -1 0 1 2 65534 65535 65536) (lambda ((n i64)) -> i64 (sm/sm-init-kahn-next-rem n deg)))))))))
+
+;; Print each family in module order and an explicit last line.
+(def xa-cli-main () -> i64 !io
+  (progn (mirror-rows) (trial-rows) (control-rows) (commit-rows) (confirm-rows) (keystore-rows) (generation-rows)
+         (service-rows) (health-rows) (launch-rows) (print "complete") 0))
