@@ -83,16 +83,17 @@
       (skip-blanks buf n (fx+ i 1))
       i))
 
-  ;; Decimal digits from i on as a KiB count, or -1 where there are none or the count would overflow
-  ;; uint64 bytes. The loop stops at the first count past the limit, so a long run of digits can't
-  ;; grow an arbitrary-precision integer without bound.
+  ;; Decimal digits from i on as a KiB count followed by " kB", or -1 where there are none, the
+  ;; line is truncated/wrong-unit, or the count would overflow uint64 bytes.
   (def- parse-kib-digits ((buf int) (n i64) (i i64) (acc int) (seen bool)) -> int !ffi
     (let ((b (if (fx< i n) (ffi-read-u8 buf i) 0)))
       (cond
         ((> acc 18014398509481983) -1)
         ((and (fx>= b 48) (fx<= b 57))
          (parse-kib-digits buf n (fx+ i 1) (+ (* acc 10) (fx- b 48)) t))
-        (seen acc)
+        ((and seen (key-at-p buf i n " kB" 0)
+              (or (fx= (fx+ i 3) n) (fx= (ffi-read-u8 buf (fx+ i 3)) 10) (fx= (ffi-read-u8 buf (fx+ i 3)) 13)))
+         acc)
         (t -1))))
 
   ;; Bytes that the key field of buf[0..n) states in KiB, or -1 where the field is absent or malformed.

@@ -20,6 +20,7 @@
 (import bench_protocol.git_history :as hist)
 (import bench_protocol.adversarial :as adv)
 (import bench_protocol.drivers :as drivers)
+(import bench_protocol.tools_adv :as tadv)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
@@ -29,6 +30,10 @@
         (cons "numeric-probe" (list "tests/ml_mobile/bench_protocol/numeric_probe.aln"))
         (cons "driver" (list "bench/ml_mobile/ampk_bench_driver.aln"))
         (cons "driver-vectors" (list "tests/ml_mobile/bench_protocol/driver_vectors.aln"))
+        (cons "size-report" (list "bench/ml_mobile/size_report.aln"))
+        (cons "bench-os" (list "bench/ml_mobile/ampk_bench_os.aln"))
+        (cons "bench-mem" (list "bench/ml_mobile/ampk_bench_mem.aln"))
+        (cons "unicode-gen" (list "bench/ml_mobile/gen_unicode_table.aln"))
         (cons "pure-mods" (list "bench/ml_mobile/bench_jcs.aln" "bench/ml_mobile/bench_quality.aln"
                                 "bench/ml_mobile/bench_pins.aln" "bench/ml_mobile/bench_screens.aln"
                                 "bench/ml_mobile/bench_replay.aln" "bench/ml_mobile/bench_cohorts.aln"
@@ -47,6 +52,7 @@
                             "tests/ml_mobile/bench_protocol/on_disk.aln"
                             "tests/ml_mobile/bench_protocol/adversarial.aln"
                             "tests/ml_mobile/bench_protocol/numeric_probe.aln"
+                            "tests/ml_mobile/bench_protocol/tools_adv.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_base.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_cohorts.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_pairing.aln"
@@ -110,7 +116,8 @@
     (t (job-limit-loop (cdr args) limit))))
 
 ;; One existing fixture group per worker, in the baseline reporting order.
-(def- worker-ids () -> (list str) (list "disk" "history" "pairing" "quality" "cohorts" "screens" "adversarial"))
+(def- worker-ids () -> (list str)
+  (list "disk" "history" "pairing" "quality" "cohorts" "screens" "adversarial" "tools"))
 
 ;; The parent predicts history skips using the same preflight as the history suite.
 (def- worker-markers ((id str)) -> (list str) (!fs-ro !exec)
@@ -125,6 +132,7 @@
     ((equal id "cohorts") "[PASS] bench_protocol stats, JCS,")
     ((equal id "screens") "[PASS] bench_protocol paging, memory,")
     ((equal id "adversarial") "[PASS] bench_protocol adversarial chart boundaries:")
+    ((equal id "tools") "[PASS] bench_protocol tools adversarial:")
     (t (error "unknown bench_protocol worker")))))
 
 ;; Freeze all expectations before any worker executes.
@@ -193,6 +201,9 @@
            ((equal id "cohorts") (fcoh/run-cohort-and-exec-fixtures gen-bin scratch))
            ((equal id "screens") (fscr/run-screens-and-manifest-fixtures gen-bin scratch))
            ((equal id "adversarial") (adv/check-adversarial gen-bin scratch (input-of "numeric-probe")))
+           ((equal id "tools")
+            (tadv/check-tools-adv scratch (input-of "size-report") (input-of "driver")
+                                  (input-of "bench-os") (input-of "bench-mem") (input-of "unicode-gen")))
            (t (error "unknown bench_protocol worker")))))
     (print (cat "job tally " id " " (str fails) " checks " (str (len markers))
                 " skips " (str (planned-skips markers))))

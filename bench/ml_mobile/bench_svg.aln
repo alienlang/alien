@@ -58,27 +58,35 @@
   (def xml-esc ((s str)) -> str
     (xml-esc-loop s 0 (len s) (strbuf-new (fx+ (len s) 16))))
 
-  ;; Format non-negative f64 with 2 decimal places (`x.yy`).
+  ;; True iff opt holds a strictly positive finite f64 value.
+  (def- pos-finite? ((opt (res/Option f64))) -> bool
+    (match opt ((res/Some x) (and (bj/finite-f64? x) (f64> x 0.0))) ((res/None) nil)))
+
+  ;; Format non-negative finite f64 with 2 decimal places (`x.yy`), falling back safely on non-finite or >= 9e16 values.
   (def- fmt2 ((x f64)) -> str
-    (let* ((ax (if (f64< x 0.0) 0.0 x))
-           (n (int (f64+ (f64* ax 100.0) 0.5)))
-           (ip (fx/ n 100))
-           (fp (fxmod n 100)))
-      (cat (str ip) "." (if (fx< fp 10) "0" "") (str fp))))
+    (cond
+      ((not (and (bj/finite-f64? x) (bj/f64-ge? x 0.0))) "0.00")
+      ((bj/f64-ge? x 9.0e16)
+       (match (bj/jcs-encode (bj/JF64 x)) ((res/Ok s) s) ((res/Err _) "0.00")))
+      (t
+       (let* ((n (int (f64+ (f64* x 100.0) 0.5)))
+              (ip (/ n 100))
+              (fp (mod n 100)))
+         (cat (str ip) "." (if (< fp 10) "0" "") (str fp))))))
 
   ;; Clamp bar width into [10, max-w].
   (def- bar-w ((val f64) (vmax f64) (max-w i64)) -> i64
-    (let* ((r (if (f64> vmax 0.0) (f64/ val vmax) 0.0))
+    (let* ((r0 (if (and (bj/finite-f64? val) (bj/finite-f64? vmax) (f64> vmax 0.0)) (f64/ val vmax) 0.0))
+           (r (cond ((not (bj/finite-f64? r0)) 0.0) ((f64< r0 0.0) 0.0) ((f64> r0 1.0) 1.0) (t r0)))
            (w (int (f64* r (f64 max-w)))))
       (cond ((fx< w 10) 10) ((fx> w max-w) max-w) (t w))))
 
   ;; Render one two-bar metric group at vertical offset y inside a 386-wide viewBox.
   ;; Effective CSS px on 358px iPhone 13 column: heading 16.5 -> 15.30px, label 14.5 -> 13.45px, note/badge 13.5 -> 12.52px.
   (def- render-row ((th Theme) (y i64) (row SvgRow)) -> str
-    (let* ((has-vals (and (match (svgrow-val-a row) ((res/Some x) (f64> x 0.0)) ((res/None) nil))
-                          (match (svgrow-val-c row) ((res/Some x) (f64> x 0.0)) ((res/None) nil))))
-           (va (match (svgrow-val-a row) ((res/Some x) x) ((res/None) 0.0)))
-           (vc (match (svgrow-val-c row) ((res/Some x) x) ((res/None) 0.0)))
+    (let* ((has-vals (and (pos-finite? (svgrow-val-a row)) (pos-finite? (svgrow-val-c row))))
+           (va (match (svgrow-val-a row) ((res/Some x) (if has-vals x 0.0)) ((res/None) 0.0)))
+           (vc (match (svgrow-val-c row) ((res/Some x) (if has-vals x 0.0)) ((res/None) 0.0)))
            (vmax (f64* (if (f64> va vc) va vc) 1.08))
            (bw-a (if has-vals (bar-w va vmax 168) 0))
            (bw-c (if has-vals (bar-w vc vmax 168) 0))
@@ -87,12 +95,18 @@
            (y2 (fx+ y 75))
            (y3 (fx+ y 106))
            (badge (match (svgrow-ratio row)
-                    ((res/Some r) (cat (fmt2 r) "x " (svgrow-verdict row)))
+                    ((res/Some r)
+                     (if (and (bj/finite-f64? r) (f64> r 0.0))
+                       (cat (fmt2 r) "x " (svgrow-verdict row))
+                       (svgrow-verdict row)))
                     ((res/None) (svgrow-verdict row))))
            (band-txt (match (svgrow-band-lo row)
                        ((res/Some lo)
                         (match (svgrow-band-hi row)
-                          ((res/Some hi) (cat "order-statistic band: [" (fmt2 lo) "x, " (fmt2 hi) "x]"))
+                          ((res/Some hi)
+                           (if (and (bj/finite-f64? lo) (bj/finite-f64? hi) (f64> lo 0.0) (bj/f64-le? lo hi))
+                             (cat "order-statistic band: [" (fmt2 lo) "x, " (fmt2 hi) "x]")
+                             "order-statistic band: n/a"))
                           ((res/None) "order-statistic band: n/a")))
                        ((res/None) "order-statistic band: n/a")))
            (lbl-a (if has-vals (cat (svgrow-arm-a row) ": " (fmt2 va) " " (svgrow-unit row))
@@ -227,29 +241,68 @@
   (def- ascii-only? ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((fx> (byte s i) 127) nil) (t (ascii-only? s (fx+ i 1) n))))
 
-  ;; Parse simple positive decimal float (digits + optional .digits) from s[i..n).
-  (def- parse-simple-f64 ((s str) (i i64) (n i64) (ip i64) (fp i64) (fdiv f64) (in-frac bool)) -> f64
+  ;; Parse non-negative decimal float (`digits` or `digits.digits`) from s[i..n), or -1.0 if malformed.
+  (def- parse-simple-f64-loop ((s str) (i i64) (n i64) (val f64) (fscale f64)
+                               (in-frac bool) (has-int bool) (has-frac bool)) -> f64
     (if (fx>= i n)
-      (f64+ (f64 ip) (f64/ (f64 fp) fdiv))
+      (if (and has-int (or (not in-frac) has-frac) (bj/finite-f64? val)) val -1.0)
       (let ((c (byte s i)))
         (cond
-          ((and (fx= c 46) (not in-frac)) (parse-simple-f64 s (fx+ i 1) n ip fp fdiv t))
+          ((and (fx= c 46) (not in-frac) has-int)
+           (parse-simple-f64-loop s (fx+ i 1) n val 0.1 t has-int nil))
           ((and (fx>= c 48) (fx<= c 57))
-           (let ((d (fx- c 48)))
+           (let ((d (f64 (fx- c 48))))
              (if in-frac
-               (parse-simple-f64 s (fx+ i 1) n ip (fx+ (fx* fp 10) d) (f64* fdiv 10.0) t)
-               (parse-simple-f64 s (fx+ i 1) n (fx+ (fx* ip 10) d) fp fdiv nil))))
+               (parse-simple-f64-loop s (fx+ i 1) n (f64+ val (f64* d fscale)) (f64* fscale 0.1) t has-int t)
+               (parse-simple-f64-loop s (fx+ i 1) n (f64+ (f64* val 10.0) d) fscale nil t nil))))
           (t -1.0)))))
+
+  ;; Parse simple non-negative decimal float from s, or -1.0 on empty/malformed syntax.
+  (def- parse-simple-f64 ((s str) (i i64) (n i64) (ip i64) (fp i64) (fdiv f64) (in-frac bool)) -> f64
+    (let ((_unused (fx+ ip (fx+ fp (if in-frac 1 0)))))
+      (if (f64> fdiv 0.0) (parse-simple-f64-loop s i n 0.0 0.1 nil nil nil) (f64 _unused))))
+
+  ;; True iff byte b is XML whitespace (space, tab, LF, CR).
+  (def- xml-ws-byte? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Advance index past XML whitespace in tag[i..n).
+  (def- skip-xml-ws ((tag str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (xml-ws-byte? (byte tag i))) (skip-xml-ws tag (fx+ i 1) n) i))
+
+  ;; Advance index to end of attribute/tag token (stopping at whitespace, '=', '>', '/', or quote).
+  (def- scan-xml-name ((tag str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte tag i)))
+        (if (or (xml-ws-byte? b) (fx= b 61) (fx= b 62) (fx= b 47) (fx= b 34) (fx= b 39))
+          i
+          (scan-xml-name tag (fx+ i 1) n)))))
+
+  ;; Scan attributes inside `<elem ...>` skipping quoted values so suffix names (`stroke-width` vs `width`) never collide.
+  (def- extract-attr-loop ((tag str) (i i64) (n i64) (attr str)) -> str
+    (let ((k (skip-xml-ws tag i n)))
+      (if (or (fx>= k n) (fx= (byte tag k) 62) (fx= (byte tag k) 47))
+        ""
+        (let* ((ne (scan-xml-name tag k n))
+               (nm (sub tag k ne))
+               (eqp (skip-xml-ws tag ne n)))
+          (if (or (fx<= ne k) (fx>= eqp n) (not (fx= (byte tag eqp) 61)))
+            ""
+            (let ((qp (skip-xml-ws tag (fx+ eqp 1) n)))
+              (if (or (fx>= qp n) (not (or (fx= (byte tag qp) 34) (fx= (byte tag qp) 39))))
+                ""
+                (let* ((qch (byte tag qp))
+                       (ve (bytes-find-byte tag (fx+ qp 1) qch)))
+                  (cond
+                    ((fx< ve 0) "")
+                    ((equal nm attr) (sub tag (fx+ qp 1) ve))
+                    (t (extract-attr-loop tag (fx+ ve 1) n attr)))))))))))
 
   ;; Extract string attribute value for attr="val" inside tag substring tag, or "" if absent.
   (def- extract-attr ((tag str) (attr str)) -> str
-    (let* ((pat (cat attr "=\""))
-           (hit (string-find tag pat 0)))
-      (if (fx< hit 0)
-        ""
-        (let* ((st (fx+ hit (len pat)))
-               (en (bytes-find-byte tag st 34)))
-          (if (fx< en 0) "" (sub tag st en))))))
+    (let* ((n (len tag))
+           (i0 (if (and (fx> n 0) (fx= (byte tag 0) 60)) (scan-xml-name tag 1 n) 0)))
+      (extract-attr-loop tag i0 n attr)))
 
   ;; Return required iPhone 13 effective CSS pixel floor by validated text role + font-weight (BP-28).
   ;; Returns -1.0 if data-role is missing or unknown; bold non-label/non-badge text MUST meet heading floor (>= 15.0px).
@@ -313,14 +366,28 @@
                        (w (parse-simple-f64 wstr 0 (len wstr) 0 0 1.0 nil))
                        (ts (find-next-text-tag svg (fx+ gt 1)))
                        (tgt (if (fx>= ts 0) (bytes-find-byte svg ts 62) -1))
+                       (ttag (if (fx>= tgt 0) (sub svg ts (fx+ tgt 1)) ""))
                        (tend (if (fx>= tgt 0) (string-find svg "</text>" (fx+ tgt 1)) -1)))
-                  (if (or (bj/f64-le? w 0.0) (fx< tgt 0) (fx< tend 0))
+                  (if (or (bj/f64-le? w 0.0) (fx< tgt 0) (fx< tend 0)
+                          (not (equal (extract-attr ttag "data-role") "badge")))
                     (res/Err "svg: missing badge text")
                     (let* ((btxt (sub svg (fx+ tgt 1) tend))
                            (need (f64+ (f64* (f64 (len btxt)) 8.0) 16.0)))
                       (if (f64> need w)
                         (res/Err (cat "svg: badge text overflows pill width: " btxt))
                         (check-badge-fit svg (fx+ tend 7)))))))))))))
+
+  ;; Validate root `<svg ... viewBox="0 0 386 H">` has exact 386 width and positive finite height H.
+  (def- valid-svg-viewbox? ((svg str)) -> bool
+    (let ((gt (bytes-find-byte svg 0 62)))
+      (if (fx< gt 0)
+        nil
+        (let ((vb (extract-attr (sub svg 0 (fx+ gt 1)) "viewBox")))
+          (if (not (bj/str-starts-with vb "0 0 386 "))
+            nil
+            (let* ((hs (sub vb 8 (len vb)))
+                   (hv (parse-simple-f64 hs 0 (len hs) 0 0 1.0 nil)))
+              (f64> hv 0.0)))))))
 
   ;; Validate generated SVG card: 386-wide viewBox, per-role iPhone 13 effective_px floors (15/13/12px),
   ;; badge pill fit, ASCII-only, labeled "order-statistic band", and zero forbidden "95% CI" / "confidence interval" text.
@@ -330,7 +397,7 @@
         ((not (ascii-only? svg 0 (len svg))) (res/Err "svg: contains non-ASCII bytes"))
         ((not (bj/str-starts-with svg "<svg ")) (res/Err "svg: missing <svg root"))
         ((not (bj/str-contains svg "</svg>")) (res/Err "svg: missing </svg>"))
-        ((not (bj/str-contains svg "viewBox=\"0 0 386 ")) (res/Err "svg: viewBox width must be 386"))
+        ((not (valid-svg-viewbox? svg)) (res/Err "svg: viewBox width must be 386 with positive height"))
         ((not (bj/str-contains low "order-statistic band")) (res/Err "svg: must label order-statistic band"))
         ((or (bj/str-contains low "95% ci") (bj/str-contains low "confidence interval"))
          (res/Err "svg: forbidden 95% CI / confidence interval label"))

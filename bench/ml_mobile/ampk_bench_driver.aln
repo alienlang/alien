@@ -255,18 +255,16 @@
 ;; Parse argv[1..] and enforce cross-flag constraints (--model required unless --adapter-only; --fixed >= --gen).
 (def- parse-args ((av (list str))) -> BenchCfg
   (let* ((init (make-BenchCfg t nil "" "warm" "copy" "auto" "any" "" 0 0 2 (k-default-ceiling) 8 -1 nil nil))
-         (c (parse-args-loop av init)))
+         (c (parse-args-loop av init))
+         (fx (BenchCfg-fixed c)))
     (cond
       ((not (BenchCfg-ok c)) c)
+      ((and (not (null fx)) (fx< (len fx) (BenchCfg-gen c))) (bad-cfg))
       ((fx= (BenchCfg-adapter-only c) 1) c)
+      ((not (BenchCfg-has-model c)) (bad-cfg))
       (t
-       (let* ((pr (BenchCfg-prompt c))
-              (pr2 (if (null pr) (list 1 2 3) pr))
-              (fx (BenchCfg-fixed c))
-              (gn (BenchCfg-gen c)))
-         (if (or (not (BenchCfg-has-model c)) (and (not (null fx)) (fx< (len fx) gn)))
-           (bad-cfg)
-           (BenchCfg-with-prompt c pr2)))))))
+       (let ((pr (BenchCfg-prompt c)))
+         (BenchCfg-with-prompt c (if (null pr) (list 1 2 3) pr)))))))
 
 ;; Write a list of i64 tokens into a native int32_t buffer starting at index i.
 (def- write-i32-list ((p int) (i i64) (xs (list i64))) -> i64 (!ffi)

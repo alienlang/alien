@@ -150,6 +150,7 @@
            (list "bench_protocol ci git-history" "bench_protocol git history")
            (list "bench_protocol pairing") (list "bench_protocol quality gates")
            (list "bench_protocol stats") (list "bench_protocol paging")
+           (list "bench_protocol tools adversarial")
            (list "bench_protocol:")))
     ((equal id "suite_pool")
      (list (list "suite_pool hung workers") (list "suite_pool pool deadline") (list "suite_pool lost supervisor")

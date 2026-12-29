@@ -650,18 +650,26 @@
                            " bytes (stripped .so)"))
                (emit-a64-comps cm lm tsecs (cdr cps)))))))
 
+;; Zero-based index of nm in names, or -1 if absent.
+(def- sym-name-idx ((nm str) (names (list str)) (i i64)) -> i64
+  (cond ((null names) -1) ((equal nm (car names)) i) (t (sym-name-idx nm (cdr names) (fx+ i 1)))))
+
 ;; Read the symbol sizes of the shared encoder dispatch and the two functions of the attention adapter.
+;; Scans all lines and tracks seen symbols as a bitmask so missing, duplicate, or <4-column lines fail closed.
 (def- encoder-symbol-bytes ((lines (list str)) (names (list str)) (total i64) (seen i64)) -> i64
-  (cond
-    ((fx= seen (len names)) total)
-    ((null lines) -1)
-    (t (let ((cols (s/split-ws (car lines))))
-         (if (and (pairp cols) (member (car cols) names))
-           (let ((sz (s/parse-uint (nth 3 cols))))
-             (if (and sz (fx> sz 0))
-               (encoder-symbol-bytes (cdr lines) names (fx+ total sz) (fx+ seen 1))
-               -1))
-           (encoder-symbol-bytes (cdr lines) names total seen))))))
+  (if (null lines)
+    (if (fx= seen (fx- (fxshl 1 (len names)) 1)) total -1)
+    (let* ((cols (s/split-ws (car lines)))
+           (idx (if (pairp cols) (sym-name-idx (car cols) names 0) -1)))
+      (if (fx< idx 0)
+        (encoder-symbol-bytes (cdr lines) names total seen)
+        (let ((bit (fxshl 1 idx)))
+          (if (or (not (fx= (fxand seen bit) 0)) (fx< (len cols) 4))
+            -1
+            (let ((sz (s/parse-uint (nth 3 cols))))
+              (if (and sz (fx> sz 0))
+                (encoder-symbol-bytes (cdr lines) names (fx+ total sz) (fxor seen bit))
+                -1))))))))
 
 ;; Emit the shared encoder dispatch and attention pool adapter size measured in parallel.
 (def- emit-encoder-share ((plan A64Plan) (cm SrMap) (lm SrMap) (tsecs i64)) -> i64 (!io)
@@ -1158,17 +1166,22 @@
                                 -1))))))))
       (collect-wasm-prof-sizes cm lm tsecs (cdr pps) (cons sz acc)))))
 
-;; Read unsigned LEB128 from raw Wasm binary bytes at pos; returns (val . next-pos) or (-1 . pos).
+;; Read unsigned u32 LEB128 from raw Wasm binary bytes at pos; returns (val . next-pos) or (-1 . pos).
 (def- wasm-uleb ((bs str) (pos i64) (lim i64) (acc i64) (sh i64)) -> (pair i64 i64)
   (if (or (fx>= pos lim) (fx> sh 28)) (cons -1 pos)
-    (let* ((b (byte bs pos)) (v (fxor acc (fxshl (fxand b 127) sh))))
-      (if (fx= (fxand b 128) 0) (cons v (fx+ pos 1)) (wasm-uleb bs (fx+ pos 1) lim v (fx+ sh 7))))))
+    (let ((b (byte bs pos)))
+      (if (and (fx= sh 28) (fx>= b 16))
+        (cons -1 pos)
+        (let ((v (fxor acc (fxshl (fxand b 127) sh))))
+          (if (fx= (fxand b 128) 0) (cons v (fx+ pos 1)) (wasm-uleb bs (fx+ pos 1) lim v (fx+ sh 7))))))))
 
 ;; Count declared imports in a Wasm v1 binary (0 when Import section 2 is absent, -1 on malformed).
 (def- wasm-import-count ((bs str)) -> i64
   (let ((n (len bs)))
     (if (or (fx< n 8) (not (fx= (byte bs 0) 0)) (not (fx= (byte bs 1) 97))
-            (not (fx= (byte bs 2) 115)) (not (fx= (byte bs 3) 109)))
+            (not (fx= (byte bs 2) 115)) (not (fx= (byte bs 3) 109))
+            (not (fx= (byte bs 4) 1)) (not (fx= (byte bs 5) 0))
+            (not (fx= (byte bs 6) 0)) (not (fx= (byte bs 7) 0)))
       -1 (wasm-imp-walk bs 8 n))))
 
 ;; Walk top-level Wasm sections looking for Import section (id == 2).
@@ -1279,11 +1292,11 @@
     (let ((ln (s/trim (car lines))))
       (if (s/starts-with ln "Section ")
         (let ((ci (string-find ln ": " 0)))
-          (if (fx< ci 0) (parse-apple-size-m (cdr lines) acc seen)
+          (if (fx< ci 0) -1
             (let* ((rest (s/trim (sub ln (fx+ ci 2) (len ln))))
                    (toks (s/split-ws rest))
                    (v (if (null toks) nil (s/parse-uint (car toks)))))
-              (if (null v) (parse-apple-size-m (cdr lines) acc seen)
+              (if (null v) -1
                 (parse-apple-size-m (cdr lines) (fx+ acc v) (fx+ seen 1))))))
         (parse-apple-size-m (cdr lines) acc seen)))))
 
@@ -1593,24 +1606,29 @@
   (if (or (fx< (len s0) 3) (not (or (s/starts-with s0 "0x") (s/starts-with s0 "0X")))) -1
     (parse-hex-loop s0 2 (len s0) 0)))
 
-;; Loop for parse-hex-u64.
+;; Loop for parse-hex-u64 (rejecting non-hex digits and >56-bit fixnum overflow).
 (def- parse-hex-loop ((s0 str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n) acc
     (let* ((c (byte s0 i))
            (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
                     ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
                     ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65))) (t -1))))
-      (if (fx< d 0) -1 (parse-hex-loop s0 (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+      (if (or (fx< d 0) (fx> acc 72057594037927935)) -1
+        (parse-hex-loop s0 (fx+ i 1) n (fx+ (fx* acc 16) d))))))
 
 ;; Return last token in a non-empty whitespace-split list.
 (def- last-tok ((ts (list str))) -> str (if (null (cdr ts)) (car ts) (last-tok (cdr ts))))
 
-;; Verify EVERY PT_LOAD line in `llvm-readelf -lW` output has alignment >= 0x4000 (at least 1 LOAD required).
+;; Verify EVERY PT_LOAD line in `llvm-readelf -lW` output has power-of-two alignment >= 0x4000 (at least 1 LOAD required).
 (def- check-load-lines ((lines (list str)) (cnt i64)) -> bool
   (if (null lines) (fx> cnt 0)
     (let ((toks (s/split-ws (s/trim (car lines)))))
-      (if (and (fx>= (len toks) 7) (equal (car toks) "LOAD"))
-        (if (fx>= (parse-hex-u64 (last-tok toks)) 16384) (check-load-lines (cdr lines) (fx+ cnt 1)) nil)
+      (if (and (pairp toks) (equal (car toks) "LOAD"))
+        (if (fx< (len toks) 7) nil
+          (let ((aln (parse-hex-u64 (last-tok toks))))
+            (if (and (fx>= aln 16384) (fx= (fxand aln (fx- aln 1)) 0))
+              (check-load-lines (cdr lines) (fx+ cnt 1))
+              nil)))
         (check-load-lines (cdr lines) cnt)))))
 
 ;; Locate Android NDK binary from ANDROID_NDK_HOME / ANDROID_NDK.
