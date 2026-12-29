@@ -73,8 +73,11 @@
          (many-headers (cat "--b\r\n" (headers 70 nil) "\r\nv\r\n--b--"))
          (qp-bad (cat "=ZZ" (rep "a" 67108861)))
          (full (rep "x" 67108864))
-         (ff (rep (bytes-byte 255) 67108864)))
-    (and (report "100k empty parts rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct flood))) "parts" 5 1000000000) 1000000)
+         (ff (rep (bytes-byte 255) 67108864))
+         (oversized (header-part (cat "abc" (rep " " 33554432)))))
+    (and (report "32 MiB padded emitter header rejected before trimming"
+           (best-reject (lambda () (str-len (m/multipart-encode (list oversized) "Xy: abc"))) "valid parts" 5 1000000000) 1000000)
+         (report "100k empty parts rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct flood))) "parts" 5 1000000000) 1000000)
          ;; Here the first 1,000 parts are valid named fields that must be fully parsed before the limit applies.
          (report "100k named parts: 1,000 parsed, then rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct named))) "parts" 5 1000000000) 5000000)
          (report "1 MiB header line rejected" (best-reject (lambda () (count-parts (m/multipart-parse ct long-header))) "header byte budget" 5 1000000000) 1000000)
@@ -162,11 +165,40 @@
 (def- rep-list ((x str) (n i64) (acc (list str))) -> (list str)
   (if (fx= n 0) acc (rep-list x (fx- n 1) (cons x acc))))
 
+;; Recasts a checked struct tag to build hostile but shape-valid parts outside timed regions.
+(def- (shape-cast a b) ((x a)) -> b (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+;; Reads the genuine backing tag without trusting the forged part's fields.
+(def- (shape-tag a b) ((x a)) -> b (vec-ref (let ((i 1)) (vec-ref (vec 0 x) i)) 0))
+
+;; Builds a dash-prefixed header part; the caller controls the otherwise unchecked header value.
+(def- header-part ((v str)) -> m/Part
+  (let ((p (res/result-unwrap-or (m/multipart-part-new "a" nil nil "body") (shape-cast 0))))
+    (shape-cast (vec (shape-tag p) (list (cons "--xy" v)) nil nil nil "body"))))
+
+;; Times repeated encoding of a valid long dash-prefixed header that does not collide with the boundary.
+(def- header-ops ((p m/Part) (n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (match (m/multipart-encode (list p) "Xy: abc")
+      ((res/Ok s) (header-ops p (fx- n 1) (fx+ sum (len s))))
+      (_ -1))))
+
+;; Keeps an explicit throughput ceiling alongside the separate allocation regression gate.
+(def- header-ns ((p m/Part)) -> i64 !io
+  (let* ((start (sys-time-ns)) (sum (header-ops p 4000 0)) (ns (fx- (sys-time-ns) start)))
+    (if (fx= sum (fx* 4000 16340)) ns -1)))
+
+;; Runs alone under --gc-stats: boundary checks must not allocate full copies of each header value.
+(def header-budget () -> str
+  (if (fx= (header-ops (header-part (cat "abcX" (rep "v" 16296))) 4000 0) (fx* 4000 16340))
+    "MIME_HEADER_OK" "FAIL mime header encoding"))
+
 ;; Warms the native path, then requires the throughput, bomb and ceiling gates.
 (def main () -> str !io
   (let* ((body (form)) (warm (run-ops 4000 0 body 0))
          (ns (if (fx> warm 0) (best-ops body 7 1152921504606846975) -1))
          (fast (report "50,000 mixed media-type/Accept/multipart/QP ops" ns 250000000))
          (safe (bombs?))
-         (caps (ceilings?)))
-    (if (and fast safe caps) "MIME_SCALE_OK" "FAIL mime scale, bomb or ceiling gate")))
+         (caps (ceilings?))
+         (header (report "4,000 long-header multipart encodes" (header-ns (header-part (cat "abcX" (rep "v" 16296)))) 500000000)))
+    (if (and fast safe caps header) "MIME_SCALE_OK" "FAIL mime scale, bomb or ceiling gate")))

@@ -5525,6 +5525,12 @@
     (sec "mime" '((rat run-pdf-compiles ("http.mime"))
       (ra run-modes "mime --strict-types --caps none" "tests/stdlib/net/mime_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "mime" "tests/stdlib/net/mime_test.aln")
+      (rat run-tsdb-wasm32-fc "mime" "tests/stdlib/net/mime_test.aln" "ALL_TESTS_PASSED" nil t)
+      (r run-marker-check "mime bounded header validation hot paths"
+        (alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/net/mime_test.aln"
+          "--check-only" "--fail-on-opt-fallback" "--opt-notes-fn" "http.mime/line-collides-dash?,http.mime/headers-size") nil nil)
+      (rat run-peak-live-cases "mime boundary-sized header checks" "tests/stdlib/net/mime_scale_test.aln"
+        ("--strict-types" "--caps" "io") ("header-budget") "MIME_HEADER_OK" (mem 1048576 80000000 0) (o1 o2))
       (ra run-modes "mime 50k ops in <250 ms and bombs rejected in <1 ms" "tests/stdlib/net/mime_scale_test.aln" ("--strict-types" "--caps" "io")
         "MIME_SCALE_OK" (o2))
       (r run-marker-check "mime refuses a bad first Quoted-Printable escape without a second buffer"

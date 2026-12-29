@@ -1582,14 +1582,13 @@
     (cond ((equal n "content-disposition") "Content-Disposition")
           ((equal n "content-type") "Content-Type")
           (t (canon-into! n 0 (len n) (strbuf-new (fx+ (len n) 1))))))
-  ;; True when emitting "Canon-Name: value\r\n" starts with dash followed by a delimiter-next byte.
+  ;; Checks only the boundary-sized header prefix. The ": " separator leaves room for both suffix bytes.
   (def- line-collides-dash? ((cn str) (v str) (dash str)) -> bool
-    (let ((line (cat cn ": " v)))
+    (let ((line (cat cn ": " (sub v 0 (len dash)))))
       (and (string-eq-at line 0 dash) (delim-next? line (len dash) (len line)))))
-  ;; True when header (name . v) would emit or re-parse (after lowercasing and OWS trimming) as a boundary delimiter line for dash.
+  ;; True when a canonical or trimmed header would emit as a delimiter; the newline sentinel cannot match a dash-prefixed line.
   (def- header-collides-dash? ((name str) (v str) (dash str)) -> bool
     (and (string-eq-at name 0 "--")
-         (string-eq-at dash 0 "--")
          (let* ((cn (canon-name name))
                 (cl (canon-name (lower-str name)))
                 (vlen (len v))
@@ -1601,7 +1600,7 @@
   ;; True when lowercase name already appears in the small seen list.
   (def- str-in? ((xs (list str)) (k str)) -> bool
     (and (not (null xs)) (or (equal (car xs) k) (str-in? (cdr xs) k))))
-  ;; Validates the headers of a part and returns n plus the size of "Name: value\r\n" lines, or -1.
+  ;; Validates headers and totals "Name: value\r\n" bytes, or -1. Reject oversized values before trimming or copying them.
   (def- (headers-size a) ((hs a) (dash str) (cap i64) (k i64) (small (list str)) (seen (? (map str bool))) (n i64)) -> i64
     (cond
       ((null hs) n)
@@ -1609,8 +1608,8 @@
       (t (let* (((p (pair a a)) (narrow hs)) (h (car p)))
            (if (not (str-pair? h)) -1
              (let ((name (car (as-sp h))) (v (cdr (as-sp h))))
-               (if (and (fx<= (len name) 256) (token? name 0 (len name)) (not (header-collides-dash? name v dash))
-                        (fx<= (len v) 16384) (field-text? v 0 (len v)))
+               (if (and (fx<= (len name) 256) (fx<= (len v) 16384) (token? name 0 (len name))
+                        (not (header-collides-dash? name v dash)) (field-text? v 0 (len v)))
                  (let ((lname (lower-str name)))
                    (if (if (null seen) (str-in? small lname) (has seen lname))
                      -1
