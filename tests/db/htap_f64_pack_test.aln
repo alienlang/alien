@@ -1,0 +1,122 @@
+(import result :as r)
+(import db.types :as dt)
+(import db.store :as st)
+(import db.dw_htap_delta :as hd)
+(import dw.schema :as s)
+(import dw.aql :as da)
+(import dw.db_bridge :as dwb)
+(def- check ((ok bool) (label str)) -> bool
+  (if ok t (error label)))
+(def- (dw-ok a) ((rr (r/Result a s/DwErr))) -> a
+  (match rr ((r/Ok x) x) ((r/Err e) (error (s/dw-err-msg e)))))
+(def- (db-ok a) ((rr (r/Result a dt/DbErr))) -> a
+  (match rr ((r/Ok x) x) ((r/Err e) (error (dt/db-err-msg e)))))
+(def- f64-schema () -> dt/TableSchema
+  (dt/make-tableschema 1 "f64t" 1 "id"
+    (list (dt/make-coldef "id" 'i64 nil "")
+          (dt/make-coldef "a" 'f64 nil "")
+          (dt/make-coldef "b" 'f64 nil ""))
+    nil 'full))
+;; Diverse f64 test value by index.
+(def- diverse-f64 ((i i64)) -> dt/DbVal
+  (let ((m (fxmod i 12)))
+    (cond
+      ((fx= m 0) (dt/DbReal 0.0))
+      ((fx= m 1) (dt/DbReal (f64* 0.0 -1.0)))
+      ((fx= m 2) (dt/DbReal 1.5))
+      ((fx= m 3) (dt/DbReal -123.456))
+      ((fx= m 4) (dt/DbInt (fxmod (fx* i 37) 1000)))
+      ((fx= m 5) (dt/DbReal 1.0e300))
+      ((fx= m 6) (dt/DbReal 1.0e-300))
+      ((fx= m 7) (dt/DbReal 3.141592653589793))
+      ((fx= m 8) (dt/DbInt (fx- 0 (fxmod (fx* i 13) 500))))
+      ((fx= m 9) (dt/DbInt 1152921504606846975))
+      ((fx= m 10) (dt/DbReal -0.0))
+      (t (dt/DbReal (f64/ (f64 (fxmod (fx* i 7) 100)) 7.0))))))
+;; Build one row with diverse f64 columns a and b.
+(def- f64-row ((pk i64)) -> dt/DbRow
+  (dt/make-dbrow pk (vec (dt/DbInt pk) (diverse-f64 pk) (diverse-f64 (fx+ pk 500000)))))
+;; Put rows [i..n) into snap.
+(def- put-loop ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n) snap
+    (match (st/db-snap-put snap 1 (f64-row i))
+      ((r/Ok s2) (put-loop s2 (fx+ i 1) n))
+      ((r/Err e) (error (dt/db-err-msg e))))))
+;; Build a snap with nrows diverse f64 rows.
+(def- build-snap ((nrows i64)) -> st/DbSnap
+  (let* ((s0 (st/db-empty-snap "0123456789abcdef"))
+         (s1 (db-ok (st/db-create-table s0 (f64-schema)))))
+    (put-loop s1 0 nrows)))
+;; Open HTAP over snap, failing the test on unexpected errors.
+(def- open-ok ((snap st/DbSnap)) -> hd/HtapDeltaSession
+  (match (hd/htap-delta-open snap (f64-schema) 1024)
+    ((r/Ok sess) sess)
+    ((r/Err e) (error (cat "open failed: " (s/dw-err-msg e))))))
+;; True when HTAP global aggregates match the independent stock rebuild.
+(def- agg-matches-stock-p ((sess hd/HtapDeltaSession) (snap st/DbSnap)) -> bool
+  (let* ((q "(query :from f64t :select ((count *) (sum a) (min a) (max a) (avg b)))")
+         (a-htap (da/dwaqlresult-rows (dw-ok (hd/htap-delta-query-aql sess q))))
+         (stock (car (dw-ok (dwb/dw-db-ingest-snap (s/dw-sbbf-make-table) snap "f64t"))))
+         (a-stock (da/dwaqlresult-rows (dw-ok (da/dw-aql-query (s/dw-default-config) (put (map) "f64t" stock) q)))))
+    (equal a-htap a-stock)))
+;; Open over nrows diverse rows and check row counts plus stock parity for small sizes.
+;; Large sizes check row counts only to avoid floating-point summation-order differences
+;; across builders; value parity at scale is covered by the packing micro parity sweep.
+(def- test-nrows ((nrows i64) (label str)) -> bool
+  (let* ((snap (build-snap nrows))
+         (sess (open-ok snap)))
+    (if (fx<= nrows 100)
+      (and (check (fx= (hd/htap-delta-total-rows sess) nrows) (cat label ": row count"))
+           (check (agg-matches-stock-p sess snap) (cat label ": stock parity")))
+      (check (fx= (hd/htap-delta-total-rows sess) nrows) (cat label ": row count")))))
+;; Empty control: no rows must open with zero total rows.
+(def- test-empty () -> bool
+  (let* ((s0 (st/db-empty-snap "0123456789abcdef"))
+         (s1 (db-ok (st/db-create-table s0 (f64-schema))))
+         (sess (open-ok s1)))
+    (check (fx= (hd/htap-delta-total-rows sess) 0) "empty: row count")))
+;; Single negative-zero row must preserve the sign through packing and queries.
+;; Selecting the stored value directly keeps negative zero, so 1.0 divided by it is negative infinity.
+(def- test-neg-zero () -> bool
+  (let* ((s0 (st/db-empty-snap "0123456789abcdef"))
+         (s1 (db-ok (st/db-create-table s0 (f64-schema))))
+         (row (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbReal (f64* 0.0 -1.0)) (dt/DbReal 0.0))))
+         (s2 (db-ok (st/db-snap-put s1 1 row)))
+         (sess (open-ok s2))
+         (q "(query :from f64t :select (a))")
+         (rows (da/dwaqlresult-rows (dw-ok (hd/htap-delta-query-aql sess q))))
+         (v (if (null rows) (s/DwValNull) (pvec-ref (at rows 0) 0))))
+    (match v
+      ((s/DwValF64 x) (check (f64< (f64/ 1.0 x) 0.0) "neg-zero: sign"))
+      (_ (check nil "neg-zero: expected f64")))))
+;; Hostile wrong-type text in f64 column must fail with the schema error text.
+(def- test-hostile-text () -> bool
+  (let* ((s0 (st/db-empty-snap "0123456789abcdef"))
+         (s1 (db-ok (st/db-create-table s0 (f64-schema))))
+         (bad (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbText "oops") (dt/DbReal 1.0))))
+         (s2 (match (st/db-snap-put s1 1 bad) ((r/Ok x) x) ((r/Err _) s1))))
+    (match (hd/htap-delta-open s2 (f64-schema) 1024)
+      ((r/Ok _) (check nil "hostile-text: expected failure"))
+      ((r/Err e) (check (fx>= (string-find (s/dw-err-msg e) "does not match schema" 0) 0) "hostile-text: error text")))))
+;; Hostile NULL in non-nullable f64 column must fail with the schema error text.
+(def- test-hostile-null () -> bool
+  (let* ((s0 (st/db-empty-snap "0123456789abcdef"))
+         (s1 (db-ok (st/db-create-table s0 (f64-schema))))
+         (bad (dt/make-dbrow 0 (vec (dt/DbInt 0) (dt/DbNull) (dt/DbReal 1.0))))
+         (s2 (match (st/db-snap-put s1 1 bad) ((r/Ok x) x) ((r/Err _) s1))))
+    (match (hd/htap-delta-open s2 (f64-schema) 1024)
+      ((r/Ok _) (check nil "hostile-null: expected failure"))
+      ((r/Err e) (check (fx>= (string-find (s/dw-err-msg e) "does not match schema" 0) 0) "hostile-null: error text")))))
+;; Entry: runs every section and returns 0 on success.
+(def main () -> i64 !io
+  (let* ((_ (check (test-empty) "empty"))
+         (_ (check (test-nrows 1 "single") "single"))
+         (_ (check (test-nrows 100 "small") "small"))
+         (_ (check (test-nrows 2048 "chunk") "chunk"))
+         (_ (check (test-nrows 2049 "split") "split"))
+         (_ (check (test-nrows 5000 "large") "large"))
+         (_ (check (test-neg-zero) "neg-zero"))
+         (_ (check (test-hostile-text) "hostile-text"))
+         (_ (check (test-hostile-null) "hostile-null")))
+    (print "HTAP_F64_PACK_OK\n")
+    0))

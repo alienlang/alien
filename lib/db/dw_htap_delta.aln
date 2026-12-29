@@ -145,12 +145,12 @@
       (let ((v (match (at (dt/dbrow-vals (car rows)) c) ((dt/DbInt x) x) (_ 0))))
         (pack-col-i64-loop (cdr rows) c (fx+ i 1) n (i64-vec-set out i v)))))
 
-  ;; Pack column c of n DbRows into an f64 list for f64-vec-from-list.
-  (def- pack-col-f64-loop ((rows (list dt/DbRow)) (c i64) (rem i64) (acc (list f64))) -> (list f64)
-    (if (or (null rows) (fx<= rem 0))
-      (reverse acc)
+  ;; @opt-hot Pack column c of n DbRows directly into an f64-vec without boxing or lists.
+  (def- pack-col-f64-loop ((rows (list dt/DbRow)) (c i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (or (null rows) (fx>= i n))
+      out
       (let ((v (match (at (dt/dbrow-vals (car rows)) c) ((dt/DbReal r) r) ((dt/DbInt x) (f64 x)) (_ 0.0))))
-        (pack-col-f64-loop (cdr rows) c (fx- rem 1) (cons v acc)))))
+        (pack-col-f64-loop (cdr rows) c (fx+ i 1) n (f64-vec-set out i v)))))
 
   ;; @opt-hot Pack column c of n DbRows into a u8-vec boolean column.
   (def- pack-col-bool-loop ((rows (list dt/DbRow)) (c i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
@@ -212,7 +212,7 @@
            (bm (if has-null (rows-col-bitmap-loop rows c 0 n (i64-vec-make (c/dw-valid-words n) 0)) nil)))
       (match ty
         (s/DwI64 (c/ChunkI64 (pack-col-i64-loop rows c 0 n (i64-vec-make n 0)) bm))
-        (s/DwF64 (c/ChunkF64 (f64-vec-from-list (pack-col-f64-loop rows c n nil)) bm))
+        (s/DwF64 (c/ChunkF64 (pack-col-f64-loop rows c 0 n (f64-vec-make n 0.0)) bm))
         (s/DwBool (c/ChunkBool (pack-col-bool-loop rows c 0 n (u8-vec-make n 0)) bm))
         (s/DwStrDict
          (if (null sdict)
