@@ -1,0 +1,945 @@
+;;; Linux tests for the portable v128 ML kernels. From the root on x86-64:
+;;;   build/alien --file tests/ml/rt_aln/simd/test_simd_v128_ml.aln --lib-dir lib
+;;;     --lib-dir ext/ml/rt_aln --link-lib m -Os --link-exe /tmp/test-v128-ml
+;;;   /tmp/test-v128-ml
+;;; ALIEN_NO_SIMD=1 runs the scalar arm alone (mutations still exercise SIMD).
+;;; ALIEN_V128_ML_BENCH=1 adds unpinned, interleaved 1T/8T GEMM and RMSNorm
+;;; timings. All timed arms are checked independently, every output cell.
+;;; For cross execution, ALIEN_V128_ML_DSO names the prebuilt target kernel
+;;; with probe-source appended. This runs correctness without native controls.
+
+(import cpu.thread_pool :as tp)
+(import ml.math_pure :as math)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-close "dlclose" ((lib c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-page "sysconf" ((name i32)) -> i64)
+(extern-c c-map "mmap" ((addr c-ptr) (size u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-protect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-unmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-wait "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-limit "setrlimit" ((key i32) (value c-ptr)) -> i32)
+(extern-c c-prctl "prctl" ((key i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-enable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-flags "fetestexcept" ((mask i32)) -> i32)
+
+;; Addresses of the fourteen public entries, in the order used by the adapters.
+(struct Api (lib i64) (fns (vec i64)))
+
+;; Test buffers have an independently protected page at each end.
+(struct Guard (base i64) (page i64) (body i64))
+
+;; Fail the suite on false; include the case name rather than only a line number.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "v128 ML: " what))))
+
+;; Iteration with typed index and effects inferred from the caller.
+(def- (each! !e) ((i i64) (n i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0 (progn (f i) (each! (fx+ i 1) n f))))
+
+;; Evaluate body at every index from zero to n exclusive.
+(defmacro times (range &rest body)
+  `(each! 0 ,(cadr range) (lambda ((,(car range) i64)) -> i64 (progn ,@body 0))))
+
+;; Resolve the source under test relative to the checkout root.
+(def- kernel () -> str "ext/ml/rt_aln/cpu/simd/simd_v128_ml.als")
+
+;; Fail closed on missing symbols, including in a mutant.
+(def- symbol! ((h i64) (s str)) -> i64 !ffi
+  (let ((p (c-sym h s))) (must! (not (= p 0)) (cat "missing symbol " s)) p))
+
+;; Load one ELF shared object and assert that all expected exports are present.
+(def- load-api ((path str)) -> Api !ffi
+  (let ((h (c-open path 2)))
+    (must! (not (= h 0)) (cat "dlopen " path))
+    (make-api h
+      (vec (symbol! h "v128_ml_init") (symbol! h "v128_ml_has_simd") (symbol! h "v128_ml_check_overlap")
+           (symbol! h "v128_gemm_f32") (symbol! h "v128_rmsnorm_f32") (symbol! h "v128_f32_to_f16_rne")
+           (symbol! h "v128_f16_to_f32") (symbol! h "v128_dot_f32") (symbol! h "v128_saxpy_f32")
+           (symbol! h "v128_relu_f32") (symbol! h "v128_silu_f32") (symbol! h "v128_gelu_f32")
+           (symbol! h "v128_layernorm_f32") (symbol! h "v128_softmax_f32")))))
+
+;; Look up an entry by adapter index.
+(def- entry ((a Api) (i i64)) -> i64 (at (api-fns a) i))
+
+;; Query whether a caller-owned mode token explicitly enables SIMD.
+(def- has-simd ((a Api) (v i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) (entry a 1) v))
+
+;; Verify initialization as well as recognition of its exact return token.
+(def- mode! ((a Api) (off i64)) -> i64 !ffi
+  (let ((v (call-c-fn (c-fn (i64) -> i64) (entry a 0) off)))
+    (must! (and (fx= v (if (fx= off 0) 1 0)) (fx= v (has-simd a v))) "dispatch token")
+    v))
+
+;; u64 address arguments allow non-dereferenced near-2^64 test addresses.
+(def- ovl ((a Api) (p int) (pn int) (q int) (qn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (entry a 2) p pn q qn))
+
+;; The wrappers retain the order of the freestanding entry points.
+(def- gemm ((a Api) (m i64) (n i64) (k i64) (x int) (y int) (d int) (v i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 u64 u64 u64 i64) -> i64) (entry a 3) m n k x y d v))
+
+;; Call RMSNorm with f64 epsilon.
+(def- rms ((a Api) (r i64) (n i64) (d int) (x int) (w int) (e f64) (v i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 u64 u64 u64 f64 i64) -> i64) (entry a 4) r n d x w e v))
+
+;; Shared signature for conversions and the scalar unary activations.
+(def- unary ((a Api) (op i64) (n i64) (d int) (x int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 u64 u64) -> i64) (entry a op) n d x))
+
+;; Dot writes a single f64.
+(def- dot ((a Api) (n i64) (d int) (x int) (y int) (v i64)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 i64 u64 i64) -> i64) (entry a 7) x y n d v))
+
+;; SAXPY accepts an ABI f32 coefficient, not f64.
+(def- sax ((a Api) (n i64) (d int) (x int) (alpha f64) (v i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 u64 u64 f32 i64) -> i64) (entry a 8) n d x alpha v))
+
+;; ReLU covers both dispatch paths.
+(def- relu ((a Api) (n i64) (d int) (x int) (v i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 u64 u64 i64) -> i64) (entry a 9) n d x v))
+
+;; Call LayerNorm with explicit gamma, beta and epsilon.
+(def- layer ((a Api) (r i64) (n i64) (d int) (x int) (g int) (b int) (e f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 u64 u64 u64 u64 f64) -> i64) (entry a 12) r n d x g b e))
+
+;; Call row-major softmax.
+(def- soft ((a Api) (r i64) (n i64) (d int) (x int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 u64 u64) -> i64) (entry a 13) r n d x))
+
+;; Allocate anonymous memory, checking the unsigned MAP_FAILED representation.
+(def- map! ((n i64) (prot i64)) -> i64 !ffi
+  (let ((p (c-map 0 n prot 34 -1 0)))
+    (must! (not (or (= p 18446744073709551615) (= p -1) (= p 0))) "mmap/MAP_FAILED")
+    p))
+
+;; Check cleanup rather than silently overlooking an invalid range.
+(def- unmap! ((p i64) (n i64)) -> i64 !ffi (must! (fx= (c-unmap p n) 0) "munmap"))
+
+;; Map PROT_NONE first, then give only the middle pages read/write access.
+(def- guard! () -> Guard !ffi
+  (let* ((page (c-page 30)) (body (fx* 4 page)))
+    (must! (fx>= page 4096) "_SC_PAGESIZE")
+    (let ((p (map! (fx+ body (fx* 2 page)) 0)))
+      (must! (fx= (c-protect (fx+ p page) body 3) 0) "mprotect body")
+      (make-guard p page body))))
+
+;; Side 0 places the first byte against the lower guard, side 1 the last
+;; byte against the upper guard (at length zero, its pointer is inaccessible).
+(def- at-end ((g Guard) (n i64) (side i64)) -> i64
+  (must! (and (fx>= n 0) (fx<= n (guard-body g))) "guard capacity")
+  (fx+ (fx+ (guard-base g) (guard-page g)) (if (fx= side 0) 0 (fx- (guard-body g) n))))
+
+;; Placement 2 deliberately misaligns scalar and vector accesses by one byte.
+(def- at-buffer ((g Guard) (n i64) (place i64)) -> i64
+  (if (fx= place 2) (fx+ (at-end g (fx+ n 1) 0) 1) (at-end g n place)))
+
+;; Free a guard allocation including both inaccessible ends.
+(def- unguard! ((g Guard)) -> i64 !ffi
+  (unmap! (guard-base g) (fx+ (guard-body g) (fx* 2 (guard-page g)))))
+
+;; f32 element and bit access; halfword writes avoid any sNaN conversion in Alien.
+(def- f@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* 4 i)))
+
+;; Read the exact stored word, including NaN payload and zero sign.
+(def- b@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* 4 i)))
+
+;; Write one raw f32 word without evaluating it as a floating point value.
+(def- b! ((p i64) (i i64) (bits i64)) -> i64 !ffi
+  (let ((off (fx* 4 i)))
+    (ffi-write-u16 p off (fxand bits 65535))
+    (ffi-write-u16 p (fx+ off 2) (fxshr bits 16)) 0))
+
+;; Fill with binary-exact, nonuniform values. Odd seeds change the sign/stride mix.
+(def- fill! ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (times (i n)
+    (ffi-write-f32 p (fx* 4 i) (f64* 0.25 (f64 (fx- (fxmod (fx+ (fx* i seed) seed) 23) 11))))))
+
+;; Relative down to tiny probabilities; a zero reference requires exact zero.
+(def- near? ((got f64) (want f64)) -> bool
+  (if (f64= want 0.0) (f64= got 0.0)
+    (let* ((mag (if (f64< want 0.0) (f64- 0.0 want) want))
+           (tol (f64* 0.000002 mag)) (err (f64- got want)))
+      (and (f64< err tol) (f64< (f64- 0.0 tol) err)))))
+
+;; Scalar stride-dot oracle derived directly from row-major matrix multiplication.
+(def- ref-dot ((x i64) (y i64) (ia i64) (ib i64) (stride i64) (k i64) (i i64) (sum f64)) -> f64 !ffi
+  (if (fx= i k) sum
+    (ref-dot x y ia ib stride k (fx+ i 1)
+      (f64+ sum (f64* (f@ x (fx+ ia i)) (f@ y (fx+ ib (fx* stride i))))))))
+
+;; First differing GEMM cell, or count if all cells are correct.
+(def- gemm-prefix ((x i64) (y i64) (d i64) (m i64) (n i64) (k i64) (i i64)) -> i64 !ffi
+  (if (or (fx>= i (fx* m n))
+          (not (near? (f@ d i) (ref-dot x y (fx* (fx/ i n) k) (fxmod i n) n k 0 0.0)))) i
+    (gemm-prefix x y d m n k (fx+ i 1))))
+
+;; Sum f64 elements or centered squares, depending on the reference pass.
+(def- moment ((p i64) (o i64) (n i64) (i i64) (mean f64) (sq bool) (acc f64)) -> f64 !ffi
+  (if (fx= i n) acc
+    (let ((z (f64- (f@ p (fx+ o i)) mean)))
+      (moment p o n (fx+ i 1) mean sq (f64+ acc (if sq (f64* z z) z))))))
+
+;; Per-cell normalization reference. `beta == 0` selects RMSNorm.
+(def- norm-row? ((x i64) (w i64) (beta i64) (d i64) (o i64) (n i64) (i i64) (mean f64) (r f64)) -> bool !ffi
+  (or (fx= i n)
+      (and (near? (f@ d (fx+ o i))
+              (f64+ (f64* (f64* (f64- (f@ x (fx+ o i)) mean) r) (f@ w i)) (if (fx= beta 0) 0.0 (f@ beta i))))
+           (norm-row? x w beta d o n (fx+ i 1) mean r))))
+
+;; Compute each row's stats independently of the production vector reduction.
+(def- norms? ((x i64) (w i64) (beta i64) (d i64) (r i64) (n i64) (i i64) (eps f64)) -> bool !ffi
+  (if (or (fx= i r) (fx= n 0)) t
+    (let* ((o (fx* i n)) (nf (f64 n)) (mean (if (fx= beta 0) 0.0 (f64/ (moment x o n 0 0.0 nil 0.0) nf)))
+           (den (f64+ eps (f64/ (moment x o n 0 mean t 0.0) nf))) (scale (if (f64= den 0.0) 0.0 (math/rsqrt den))))
+      (and (norm-row? x w beta d o n 0 mean scale) (norms? x w beta d r n (fx+ i 1) eps)))))
+
+;; The reference uses the existing Pure Alien exponential, not the kernel polynomial.
+(def- act-ref ((x f64) (op i64)) -> f64
+  (cond
+    ((fx= op 9) (if (f64> x 0.0) x 0.0))
+    ((fx= op 10) (f64/ x (f64+ 1.0 (math/exp (f64- 0.0 x)))))
+    (t (f64* (f64* 0.5 x) (f64+ 1.0 (math/tanh (f64* 0.7978845608028654
+                        (f64+ x (f64* 0.044715 (f64* x (f64* x x)))))))))))
+
+;; Check every activation output through the scalar oracle.
+(def- acts? ((op i64) (x i64) (d i64) (n i64) (i i64)) -> bool !ffi
+  (or (fx= i n) (and (near? (f@ d i) (act-ref (f@ x i) op)) (acts? op x d n (fx+ i 1)))))
+
+;; Inputs are modest in this independent softmax oracle, so no max shift is needed.
+(def- exp-sum ((x i64) (o i64) (n i64) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx= i n) acc (exp-sum x o n (fx+ i 1) (f64+ acc (math/exp (f@ x (fx+ o i)))))))
+
+;; First check each softmax row against the reference, not just its sum.
+(def- soft-row? ((x i64) (d i64) (o i64) (n i64) (i i64) (z f64)) -> bool !ffi
+  (or (fx= i n) (and (near? (f@ d (fx+ o i)) (f64/ (math/exp (f@ x (fx+ o i))) z))
+                    (soft-row? x d o n (fx+ i 1) z))))
+
+;; Test GEMM with independent M, N and K tails, including zero K writes.
+(def- gemm-shape! ((a Api) (m i64) (n i64) (k i64) (x i64) (y i64) (d i64) (v i64)) -> i64 !ffi
+  (fill! x (fx* m k) 3) (fill! y (fx* n k) 7)
+  (ffi-memset d 165 (fx* 4 (fx* m n)))
+  (must! (fx= 0 (gemm a m n k x y d v)) "guard GEMM status")
+  (must! (fx= (fx* m n) (gemm-prefix x y d m n k 0)) "guard GEMM values")
+  (if (fx= k 0) (times (i (fx* m n)) (must! (fx= (b@ d i) 0) "GEMM K=0 must write +0")) 0))
+
+;; Every numeric leaf runs over the same two-ended length sweep. GEMM shape
+;; permutations visit 0..33 on all three axes without a cubic outer sweep.
+(def- shape! ((a Api) (v i64) (gs (vec Guard)) (n i64) (side i64)) -> i64 !ffi
+  (let* ((m (fxmod (fx+ n 5) 34)) (k (fxmod (fx+ (fx* 3 n) 10) 34))
+         (xg (at gs 0)) (wg (at gs 1)) (bg (at gs 2)) (dg (at gs 3))
+         (x (at-buffer xg (fx* 8 n) side)) (w (at-buffer wg (fx* 4 n) side))
+         (b (at-buffer bg (fx* 4 n) side)) (d (at-buffer dg (fx* 8 n) side))
+         (q (at-buffer dg 8 side)) (h (at-buffer bg (fx* 2 n) side)))
+    (gemm-shape! a m n k (at-buffer xg (fx* 4 (fx* m k)) side) (at-buffer wg (fx* 4 (fx* k n)) side)
+      (at-buffer dg (fx* 4 (fx* m n)) side) v)
+    (fill! x (fx* 2 n) 3) (fill! w n 7) (fill! b n 11)
+    (ffi-memset d 165 (fx* 8 n))
+    (must! (and (fx= 0 (rms a 2 n d x w 0.75 v)) (norms? x w 0 d 2 n 0 0.75)) "guard RMSNorm")
+    (ffi-memset d 165 (fx* 8 n))
+    (must! (and (fx= 0 (layer a 2 n d x w b 0.75)) (norms? x w b d 2 n 0 0.75)) "guard LayerNorm")
+    (ffi-memset d 165 (fx* 8 n))
+    (must! (fx= 0 (soft a 2 n d x)) "guard softmax status")
+    (times (r 2) (let ((o (fx* r n))) (must! (soft-row? x d o n 0 (exp-sum x o n 0 0.0)) "guard softmax values")))
+    (ffi-write-f64 q 0 -123.0)
+    (must! (and (fx= 0 (dot a n q x w v)) (near? (ffi-read-f64 q 0) (if (fx= n 0) -123.0 (ref-dot x w 0 0 1 n 0 0.0))))
+      "guard dot")
+    (must! (fx= 0 (sax a n w x 0.75 v)) "guard SAXPY status")
+    (times (i n) (must! (near? (f@ w i) (f64+ (f64* 0.75 (f@ x i))
+                        (f64* 0.25 (f64 (fx- (fxmod (fx+ (fx* i 7) 7) 23) 11))))) "guard SAXPY values"))
+    (let ((x1 (at-buffer xg (fx* 4 n) side)) (d1 (at-buffer dg (fx* 4 n) side)))
+      (fill! x1 n 5)
+      (times (j 3)
+        (let ((op (fx+ 9 j)))
+          (ffi-memset d1 165 (fx* 4 n))
+          (must! (and (fx= 0 (if (fx= j 0) (relu a n d1 x1 v) (unary a op n d1 x1))) (acts? op x1 d1 n 0))
+            (cat "guard activation " (str op)))))
+      (must! (and (fx= 0 (unary a 5 n h x1)) (fx= 0 (unary a 6 n d1 h))) "guard conversions status")
+      (times (i n) (must! (fx= (b@ x1 i) (b@ d1 i)) "guard conversions values")))
+    0))
+
+;; Independent binary16 widening via exact f64 scaling for finite values.
+(def- half-wide ((h i64)) -> i64
+  (let* ((sg (if (fx>= h 32768) 2147483648 0)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+    (cond
+      ((fx= e 31) (fx+ sg (fx+ 2139095040 (if (fx= m 0) 0 (fxor 4194304 (fxshl m 13))))))
+      ((fx= e 0) (fx+ sg (f64->f32-bits (f64* (f64 m) 5.9604644775390625e-8))))
+      (t (fx+ sg (fx+ (fxshl (fx+ e 112) 23) (fxshl m 13)))))))
+
+;; Exhaust every binary16 bit pattern, including signed NaN payloads. Also test
+;; nearest-even at every positive finite adjacent midpoint and the overflow tie.
+(def- exhaust! ((a Api)) -> i64 !ffi
+  (let* ((n 65536) (ib (fx* 2 n)) (fb (fx* 4 n)) (h (map! ib 3)) (d (map! ib 3)) (f (map! fb 3)))
+    (times (i n) (ffi-write-u16 h (fx* 2 i) i))
+    (must! (fx= 0 (unary a 6 n f h)) "exhaustive widen status")
+    (times (i n) (must! (fx= (b@ f i) (half-wide i)) (cat "widen bits " (str i))))
+    (must! (fx= 0 (unary a 5 n d f)) "exhaustive narrow status")
+    (times (i n)
+      (let ((want (if (fx> (fxand i 32767) 31744) (fxor i 512) i)))
+        (must! (fx= (ffi-read-u16 d (fx* 2 i)) want) (cat "roundtrip bits " (str i)))))
+    (times (i 31743) (ffi-write-f32 f (fx* 4 i) (f64* 0.5 (f64+ (f@ f i) (f@ f (fx+ i 1))))))
+    (ffi-write-f32 f (fx* 4 31743) 65520.0)
+    (must! (fx= 0 (unary a 5 31744 d f)) "midpoints narrow status")
+    (times (i 31744) (must! (fx= (ffi-read-u16 d (fx* 2 i)) (fx+ i (fxand i 1))) "half RNE tie"))
+    (unmap! f fb) (unmap! h ib) (unmap! d ib)))
+
+;; Raw +/-Inf/NaN/subnormal/-0 fixtures are rotated through all four lanes, both
+;; in the vector prefix and in different sizes of scalar tail.
+(def- lane! ((a Api) (v i64) (x i64) (d i64) (w i64) (lane i64) (n i64) (bits i64)) -> i64 !ffi
+  (let* ((ab (fxand bits 2147483647))
+         (neg (fx>= bits 2147483648))
+         (nan (fx> ab 2139095040))
+         (want
+           (cond
+             (nan (fxor bits 4194304))
+             (neg 0)
+             (t bits))))
+    (times (i n) (b! x i 1073741824)) ; finite, nonzero neighbors
+    (b! x lane bits)
+    (must! (fx= 0 (relu a n d x v)) "ReLU special lane status")
+    (times (i n) (must! (fx= (b@ d i) (if (fx= i lane) want 1073741824)) "ReLU lane bits"))
+    (times (j 2)
+      (let* ((op (fx+ 10 j))
+             (expect (cond (nan (fxor bits 4194304)) ((fx= bits 4286578688) 2147483648)
+                           ((fx= ab 1) (if neg 2147483648 0)) (t bits))))
+        (must! (fx= 0 (unary a op n d x)) "SiLU/GELU special lane status")
+        (times (i n)
+          (must! (if (fx= i lane) (fx= (b@ d i) expect) (near? (f@ d i) (act-ref 2.0 op))) "SiLU/GELU lane values"))))
+    (must! (and (fx= 0 (unary a 5 n w x)) (fx= 0 (unary a 6 n d w))) "half special lane status")
+    (let ((want16 (fx+ (if neg 32768 0)
+                    (cond (nan (fx+ 31744 (fxor 512 (fxand (fxshr bits 13) 1023))))
+                          ((fx= ab 2139095040) 31744) (t 0)))))
+      (times (i n)
+        (let ((h (if (fx= i lane) want16 16384)))
+          (must! (and (fx= (ffi-read-u16 w (fx* 2 i)) h) (fx= (b@ d i) (half-wide h))) "half lane bits"))))
+    (must! (fx= (soft a 1 n d x) 0) "softmax special lane status")
+    (times (i n)
+      (if nan (must! (fx= (b@ d i) 2143289344) "softmax NaN must poison row")
+        (must! (near? (f@ d i)
+            (cond ((fx= bits 2139095040) (if (fx= i lane) 1.0 0.0))
+                  ((fx= bits 4286578688) (if (fx= i lane) 0.0 (f64/ 1.0 (f64 (fx- n 1)))))
+                  (t (let ((e (math/exp -2.0))) (f64/ (if (fx= i lane) e 1.0) (f64+ (f64 (fx- n 1)) e))))))
+          "softmax special lane value")))
+    0))
+
+;; Test classification without imposing one target's arithmetic NaN payload.
+(def- nan32? ((bits i64)) -> bool (fx> (fxand bits 2147483647) 2139095040))
+
+;; Feed the same lane grid through arithmetic kernels, where NaN/Inf have IEEE
+;; arithmetic semantics and subnormal products must survive the wide path.
+(def- arithmetic-lane! ((a Api) (v i64) (x i64) (d i64) (w i64) (lane i64) (n i64) (bits i64)) -> i64 !ffi
+  (let* ((ab (fxand bits 2147483647)) (nan (nan32? bits)) (inf (fx= ab 2139095040))
+         (one 1065353216) (want (if (fx= ab 0) 0 bits)) (neighbors (f64 (fx- n 1))))
+    (times (i n) (b! x i one) (b! w i one))
+    (b! x lane bits)
+    (must! (fx= 0 (gemm a 1 n 1 w x d v)) "special GEMM status")
+    (times (i n)
+      (must! (if (and (fx= i lane) nan) (nan32? (b@ d i)) (fx= (b@ d i) (if (fx= i lane) want one))) "special GEMM value"))
+    (b! d 2 123)
+    (must! (fx= 0 (dot a n d x w v)) "special DOT status")
+    (let ((got (ffi-read-f64 d 0)))
+      (must! (and (fx= (b@ d 2) 123)
+                  (if nan (not (f64= got got)) (f64= got (f64+ neighbors (f@ x lane))))) "special DOT value and output extent"))
+    (ffi-memset d 0 40)
+    (must! (fx= 0 (sax a n d x 1.0 v)) "special SAXPY status")
+    (times (i n)
+      (must! (if (and (fx= i lane) nan) (nan32? (b@ d i)) (fx= (b@ d i) (if (fx= i lane) want one))) "special SAXPY value"))
+    (must! (fx= 0 (rms a 1 n d x w 0.0 v)) "special RMS status")
+    (times (i n)
+      (must! (cond ((or nan (and inf (fx= i lane))) (nan32? (b@ d i)))
+                   (inf (fx= (b@ d i) 0))
+                   ((fx= i lane) (fx= (b@ d i) bits))
+                   (t (near? (f@ d i) (math/rsqrt (f64/ neighbors (f64 n)))))) "special RMS value"))
+    (ffi-memset d 0 40)
+    (must! (fx= 0 (layer a 1 n d x w d 0.0)) "special LayerNorm status")
+    (let ((r (math/rsqrt neighbors)))
+      (times (i n)
+        (must! (if (or nan inf) (nan32? (b@ d i)) (near? (f@ d i) (if (fx= i lane) (f64/ -1.0 r) r))) "special LayerNorm value")))
+    0))
+
+;; Softmax has a documented policy for tied infinities and all -Inf rows. A
+;; large but finite gap must not round the smaller probability prematurely.
+(def- soft-edges! ((a Api) (x i64) (d i64)) -> i64 !ffi
+  (times (i 10) (b! x i 4286578688))
+  (b! x 2 2139095040) (b! x 4 2139095040)
+  (must! (fx= 0 (soft a 2 5 d x)) "softmax ties status")
+  (times (i 5) (must! (f64= (f@ d i) (if (or (fx= i 2) (fx= i 4)) 0.5 0.0)) "softmax tied winners"))
+  (times (i 5) (must! (near? (f@ d (fx+ i 5)) 0.2) "softmax all -Inf uniform"))
+  (b! x 0 0) (ffi-write-f32 x 4 -103.0)
+  (must! (and (fx= (soft a 1 2 d x) 0) (fx= (b@ d 0) 1065353216) (fx= (b@ d 1) 1)) "softmax subnormal probability"))
+
+;; Dummy addresses 1 TiB apart keep 4 GiB + 4 byte spans disjoint.
+(def- oversized-gemm ((a Api) (m i64) (n i64) (k i64) (v i64)) -> i64 !ffi
+  (gemm a m n k 1099511627776 2199023255552 3298534883328 v))
+
+;; Check every numeric export at 2^30 + 1. For row operators, zero the
+;; other dimension so a product-limit check cannot hide a missing axis check.
+(def- dimension-limits! ((a Api) (v i64)) -> i64 !ffi
+  (let ((big 1073741825) (x 1099511627776) (w 2199023255552) (b 3298534883328) (d 4398046511104))
+    (must! (fx= -1 (dot a big d x w v)) "dot n upper bound")
+    (must! (fx= -1 (sax a big d x 2.0 v)) "SAXPY n upper bound")
+    (must! (fx= -1 (relu a big d x v)) "ReLU n upper bound")
+    (must! (fx= -1 (unary a 5 big d x)) "f32_to_f16_rne n upper bound")
+    (must! (fx= -1 (unary a 6 big d x)) "f16_to_f32 n upper bound")
+    (must! (fx= -1 (unary a 10 big d x)) "SiLU n upper bound")
+    (must! (fx= -1 (unary a 11 big d x)) "GELU n upper bound")
+    (must! (fx= -1 (rms a big 0 d x w 0.0 v)) "RMSNorm rows upper bound")
+    (must! (fx= -1 (rms a 0 big d x w 0.0 v)) "RMSNorm n upper bound")
+    (must! (fx= -1 (layer a big 0 d x w b 0.0)) "LayerNorm rows upper bound")
+    (must! (fx= -1 (layer a 0 big d x w b 0.0)) "LayerNorm n upper bound")
+    (must! (fx= -1 (soft a big 0 d x)) "softmax rows upper bound")
+    (must! (fx= -1 (soft a 0 big d x)) "softmax n upper bound")
+    (must! (fx= -1 (oversized-gemm a big 1 1 v)) "GEMM M upper bound")
+    (must! (fx= -1 (oversized-gemm a 1 big 1 v)) "GEMM N upper bound")
+    (must! (fx= -1 (oversized-gemm a 1 1 big v)) "GEMM K upper bound")))
+
+;; The cancellation row rounds differently on fused lanes and unfused tails.
+;; Compare all result bytes for M=5 and M=1 + M=4, not just the witness cell.
+(def- row-split? ((a Api) (v i64) (n i64) (x i64) (w i64) (d i64)) -> bool !ffi
+  (let* ((split (fx+ d 128)) (stride (fx* 4 n)) (wide-residual 679477248)) ; 0x28800000 = 2^-46
+    (b! x 0 1400897537) (b! x 1 0) ; 0x53800001, just above the fast screen
+    (times (r 4) (b! x (fx+ 2 (fx* 2 r)) 3212836866) (b! x (fx+ 3 (fx* 2 r)) 1065353217))
+    (times (i n) (b! w i 1065353216) (b! w (fx+ i n) 1065353217))
+    (and (fx= (gemm a 5 n 2 x w d v) 0)
+         (fx= (gemm a 1 n 2 x w split v) 0)
+         (fx= (gemm a 4 n 2 (fx+ x 8) w (fx+ split stride) v) 0)
+         (ffi-memeq d 0 split 0 (fx* 5 stride))
+         (or (fx= (b@ d n) 0) (and (fx= n 4) (fx= v 1) (fx= (b@ d n) wide-residual))))))
+
+;; Report exact bits for the requested shape plus the unfused-tail control.
+(def- row-split! ((a Api) (v i64) (x i64) (w i64) (d i64)) -> i64 (!ffi !io)
+  (must! (row-split? a v 3 x w d) "GEMM row-split parity, unfused tail")
+  (must! (row-split? a v 4 x w d) "GEMM row-split parity, M=5 N=4 K=2")
+  (print (cat "[PASS] M=5 N=4 K=2 GEMM row split, C[1,0] in both: "
+              (if (fx= (b@ d 4) 0) "0x00000000" "0x28800000")))
+  0)
+
+;; Fast runs of 4, 2 and 4 rows surround two wide cancellation rows.
+;; Five columns exercise both a vector group and a scalar tail in each run.
+(def- mixed-rows? ((a Api) (v i64) (x i64) (w i64) (d i64)) -> bool !ffi
+  (let* ((m 12) (n 5) (stride (fx* 4 n)) (bytes (fx* m stride)) (split (fx+ d bytes)))
+    (fill! x (fx* 2 m) 3)
+    (b! x 8 2139095039) (b! x 9 4286578687)
+    (b! x 14 4286578687) (b! x 15 2139095039)
+    (times (i 10) (b! w i 1073741824)) (b! w 9 1065353216)
+    (ffi-memset d 165 bytes) (ffi-memset split 90 bytes)
+    (times (r m)
+      (must! (fx= (gemm a 1 n 2 (fx+ x (fx* r 8)) w (fx+ split (fx* r stride)) v) 0) "GEMM single mixed row status"))
+    (and (fx= (gemm a m n 2 x w d v) 0)
+         (ffi-memeq d 0 split 0 bytes)
+         (fx= (b@ d 20) 0) (fx= (b@ d 24) 2139095039)
+         (fx= (b@ d 35) 0) (fx= (b@ d 39) 4286578687))))
+
+;; B alone requires wide products: f32 would overflow before cancellation.
+(def- wide-b? ((a Api) (v i64) (x i64) (w i64) (d i64)) -> bool !ffi
+  (b! x 0 1073741824) (b! x 1 3221225472) ; [2, -2]
+  (b! w 0 2139095039) (b! w 1 2139095039) ; [FLT_MAX, FLT_MAX]
+  (b! d 0 2143289344)
+  (and (fx= (gemm a 1 1 2 x w d v) 0) (fx= (b@ d 0) 0)))
+
+;; All multi-input kernels allow partial input/input aliasing, never with dst.
+(def- partial-inputs! ((a Api) (v i64) (x i64) (d i64)) -> i64 !ffi
+  (let ((w (fx+ x 4)) (b (fx+ x 8)))
+    (fill! x 32 3)
+    (must! (and (fx= (gemm a 3 5 4 x w d v) 0) (fx= (gemm-prefix x w d 3 5 4 0) 15)) "GEMM partial input overlap")
+    (must! (and (fx= (dot a 7 d x w v) 0) (near? (ffi-read-f64 d 0) (ref-dot x w 0 0 1 7 0 0.0))) "dot partial input overlap")
+    (must! (and (fx= (rms a 2 7 d x w 0.75 v) 0) (norms? x w 0 d 2 7 0 0.75)) "RMSNorm partial input overlap")
+    (must! (and (fx= (layer a 2 7 d x w b 0.75) 0) (norms? x w b d 2 7 0 0.75)) "LayerNorm partial input overlap")))
+
+;; Declared weight spans stay valid at rows=0, and the output stays untouched.
+(def- norm-shapes! ((a Api) (v i64) (x i64) (w i64) (b i64) (d i64)) -> i64 !ffi
+  (b! d 0 165) (b! d 1 90)
+  (must! (and (fx= (rms a 0 5 d x w 0.0 v) 0) (fx= (layer a 0 5 d x w b 0.0) 0)
+              (fx= (soft a 0 5 d x) 0) (fx= (b@ d 0) 165) (fx= (b@ d 1) 90)) "zero rows leave output untouched")
+  (fill! x 2 3) (fill! w 1 7) (fill! b 1 9)
+  (must! (and (fx= (layer a 2 1 d x w b 0.0) 0) (fx= (b@ d 0) (b@ b 0)) (fx= (b@ d 1) (b@ b 0)))
+    "single-cell LayerNorm at eps=0 returns beta"))
+
+;; Reject invalid lengths, wrap and overlap before touching memory. A zero row
+;; count still declares B or a full per-column weight span where applicable.
+(def- args! ((a Api) (v i64) (x i64) (w i64) (b i64) (d i64)) -> i64 !ffi
+  (let ((last 18446744073709551615))
+    (ffi-memset d 90 256)
+    (must! (and (fx= 0 (ovl a 18446744073709551612 4 0 1)) (fx= 1 (ovl a 18446744073709551612 5 0 1))
+                (fx= 0 (ovl a last 2 0 0)) (fx= 0 (ovl a 10 4 14 7))
+                (fx= 1 (ovl a 10 4 13 7)) (fx= 1 (ovl a 13 7 10 4))
+                (fx= 1 (ovl a 4294967296 4294967297 8589934592 1))) "u64 overlap boundaries")
+    (dimension-limits! a v)
+    (must! (fx= 0 (gemm a 0 1 1 x 18446744073709551612 d v)) "exact one-past-2^64 declared span")
+    (must! (and (fx= -1 (gemm a 0 1 2 x last d v)) (fx= -1 (gemm a 1 0 2 last w d v))
+                (fx= -1 (gemm a 1 1 0 x w last v)) (fx= -1 (gemm a 0 0 0 0 w d v))
+                (fx= -1 (gemm a -1 1 1 x w d v))
+                (fx= -1 (gemm a 1 1 1 d w d v)) (fx= -1 (gemm a 1 1 1 x (fx+ d 3) d v))) "GEMM bad ranges")
+    (must! (and (fx= -1 (rms a 0 2 d x last 0.0 v)) (fx= -1 (rms a 32768 32769 d x w 0.0 v))
+                (fx= -1 (rms a 0 0 d x w -0.0 v)) (fx= -1 (rms a 0 0 d x w -1.0 v))
+                (fx= -1 (rms a 0 0 d x w (bits->f64 9223372036854775809) v))
+                (fx= -1 (rms a 0 0 d x w (bits->f64 9218868437227405312) v))
+                (fx= -1 (rms a 2 2 d x d 0.0 v)) (fx= -1 (rms a 2 2 d (fx+ d 15) w 0.0 v))) "RMSNorm bad ranges")
+    (must! (and (fx= -1 (layer a 0 2 d x w last 0.0)) (fx= -1 (layer a 0 2 d x last b 0.0))
+                (fx= -1 (layer a 32768 32769 d x w b 0.0)) (fx= -1 (layer a 0 0 d x w b -0.0))
+                (fx= -1 (layer a 2 2 d x d b 0.0)) (fx= -1 (layer a 2 2 d x w d 0.0))) "LayerNorm bad ranges")
+    (must! (and (fx= -1 (dot a 0 last x w v)) (fx= -1 (dot a 0 d x 0 v))
+                (fx= -1 (dot a 1 d (fx+ d 7) w v)) (fx= -1 (dot a 1 d x last v))) "dot bad ranges")
+    (must! (and (fx= -1 (soft a 1 4 d last)) (fx= -1 (soft a 32768 32769 d x)) (fx= -1 (soft a 1 4 d (fx+ d 15)))
+                (fx= -1 (sax a 0 d 0 2.0 v)) (fx= -1 (sax a 4 d last 2.0 v))
+                (fx= -1 (sax a 4 d (fx+ d 15) 2.0 v))
+                (fx= -1 (sax a 0 d x (bits->f64 9218868437227405312) v)) (fx= -1 (relu a 4 d last v))
+                (fx= -1 (relu a 4 d (fx+ d 15) v))) "softmax/SAXPY/ReLU bad ranges")
+    (times (i 4)
+      (let ((op (nth i '(5 6 10 11))))
+        (must! (and (fx= -1 (unary a op 4 d last)) (fx= -1 (unary a op 0 0 x))
+                    (fx= -1 (unary a op 4 d (fx+ d 7))) (fx= -1 (unary a op -1 d x))) "unary bad ranges")))
+    (times (i 256) (must! (fx= (ffi-read-u8 d i) 90) "rejected call wrote destination"))))
+
+;; Compare exact alias results against independent, disjoint calls on the same input.
+(def- inplace! ((a Api) (v i64) (x i64) (w i64) (b i64) (d i64)) -> i64 !ffi
+  (let ((n 17) (nb 68))
+    (times (j 3)
+      (fill! x n 3)
+      (let ((op (fx+ 9 j)))
+        (must! (if (fx= j 0) (and (fx= 0 (relu a n d x v)) (fx= 0 (relu a n x x v)))
+                 (and (fx= 0 (unary a op n d x)) (fx= 0 (unary a op n x x)))) "in-place activation status")
+        (must! (ffi-memeq d 0 x 0 nb) "in-place activation parity")))
+    (fill! x n 3) (ffi-memcpy w x nb)
+    (must! (and (fx= 0 (sax a n w x 0.75 v)) (fx= 0 (sax a n x x 0.75 v)) (ffi-memeq w 0 x 0 nb)) "in-place SAXPY")
+    (fill! x (fx* 2 n) 3) (fill! w n 7) (fill! b n 11)
+    (must! (and (fx= 0 (layer a 1 n d x w b 0.75)) (fx= 0 (layer a 1 n b x w b 0.75)) (ffi-memeq d 0 b 0 nb)) "in-place beta")
+    (must! (and (fx= 0 (rms a 1 n d x w 0.75 v)) (fx= 0 (rms a 1 n w x w 0.75 v)) (ffi-memeq d 0 w 0 nb)) "in-place RMS weight")
+    (must! (and (fx= 0 (soft a 2 n d x)) (fx= 0 (soft a 2 n x x)) (ffi-memeq d 0 x 0 (fx* 2 nb))) "in-place softmax")))
+
+;; Masked/native extreme cases still assert values. This witness also runs in
+;; the child with live FP traps: no overflowing f32 intermediate is permitted.
+(def- extremes? ((a Api) (v i64) (x i64) (w i64) (b i64) (d i64)) -> bool !ffi
+  (ffi-memset x 0 128) (ffi-memset w 0 128) (ffi-memset b 0 128)
+  (b! x 0 2139095039) (b! x 1 2139095039)
+  (b! w 0 1073741824) (b! w 1 3221225472)
+  (let ((base (and (fx= 0 (gemm a 1 1 5 x w d v)) (fx= (b@ d 0) 0)
+                   (fx= 0 (dot a 5 d x w v)) (f64= (ffi-read-f64 d 0) 0.0))))
+    (ffi-memset d 0 128) (b! d 0 4286578687) (b! d 1 4286578687)
+    (let ((sax-ok (and (fx= 0 (sax a 5 d x 2.0 v)) (fx= (b@ d 0) 2139095039) (fx= (b@ d 1) 2139095039))))
+      (ffi-memset x 0 128) (b! x 4 2139095039) (fill! w 5 7)
+      ;; For [0,0,0,0,F], the exact normalized last cell is sqrt(5) for
+      ;; RMSNorm. Centering gives [-0.5,-0.5,-0.5,-0.5,2] for LayerNorm.
+      (let* ((rms-ok (and (fx= 0 (rms a 1 5 d x w 0.0 v)) (f64= (f@ d 0) 0.0) (near? (f@ d 4) 0.5590169943749475)))
+             (layer-ok (and (fx= 0 (layer a 1 5 d x w b 0.0)) (near? (f@ d 0) 0.5) (near? (f@ d 1) -0.375)
+                            (near? (f@ d 2) -1.25) (near? (f@ d 3) 0.75) (near? (f@ d 4) 0.5))))
+        (b! x 0 4286578687)
+        (let ((soft-ok (and (fx= 0 (soft a 1 5 d x)) (fx= (b@ d 4) 1065353216) (fx= (b@ d 0) 0))))
+          (ffi-memset x 0 128) (b! x 4 1)
+          (let ((tiny (and (fx= 0 (rms a 1 5 d x w 0.0 v)) (near? (f@ d 4) (f64* 2.23606797749979 (f@ w 4))))))
+            (times (i 5) (b! x i 1065353216) (b! w i 1065353216))
+            (and base sax-ok rms-ok layer-ok soft-ok tiny (fx= 0 (rms a 1 5 d x w 1.0e80 v))
+                 (fx= (b@ d 0) 71362) (fx= (b@ d 4) 71362))))))))
+
+;; Standard linker and compiler invocations; no C source, auxiliary oracle or shim.
+(def- step! ((argv (list str))) -> i64 (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= 0 (at r 0)) (cat (format-sexp argv) "\n" (at r 1) (at r 2)))))
+
+;; Build a verified kernel variant; link failures never count as test catches.
+(def- build! ((src str) (out str)) -> str (!exec !fs-ro)
+  (let ((alien (sh/getenv-or "ALIEN" "build/alien")) (ld (or (sh/which "ld") "ld")) (o (cat out ".o")) (so (cat out ".so")))
+    (step! (list alien "--file" src "--target" "x86-64-linux" "-Os" "--allow-fp-simd" "--verify-ir" "--out-obj" o))
+    (step! (list ld "-shared" "-z" "defs" "-Bsymbolic" "-o" so o))
+    so))
+
+;; Test-only bridges preserve ABI sNaNs and expose the f64 exponential result
+;; before it rounds to zero in the public f32 outputs.
+(def- probe-source () -> str
+  "\n(def exp_probe ((z f64)) -> f64\n  (return (call-leaf ml-exp-neg z)))\n(def trap_alpha ((n i64) (d (ptr f32 mut)) (x (ptr f32)) (v i64)) -> i64\n  (return (call-leaf v128_saxpy_f32 n d x (bits->f32 0x7f800001) v)))\n(def trap_eps ((n i64) (d (ptr f32 mut)) (x (ptr f32)) (w (ptr f32)) (v i64)) -> i64\n  (return (call-leaf v128_rmsnorm_f32 1 n d x w (bits->f64 0x7ff0000000000001) v)))\n(def trap_invalid ((d (ptr f32 mut)) (x (ptr f32))) -> i64\n  (ptr-put-f32! d 0 (f32+ (ptr-load-f32 x 0) 1.0))\n  (return 0))\n")
+
+;; Disable dumps both ways, even when the invoking shell has unlimited core size.
+(def- no-dumps! ((zero i64)) -> i64 !ffi
+  (ffi-memset zero 0 16)
+  (must! (and (fx= 0 (c-prctl 4 0 0 0 0)) (fx= 0 (c-limit 4 zero))) "PR_SET_DUMPABLE / RLIMIT_CORE"))
+
+;; Prove FE_OVERFLOW and FE_INVALID delivery separately from the safe cases.
+;; The child exits with code 2 if an expected trap is missing.
+(def- child! ((a Api) (v i64) (p i64) (kind i64)) -> i64 !ffi
+  (let ((pid (c-fork)) (x (fx+ p 128)) (d (fx+ p 256)) (w (fx+ p 384)) (b (fx+ p 512)))
+    (must! (fx> pid -1) "fork failed")
+    (if (fx= pid 0)
+      (progn
+        (if (fx= kind 3) (c-exit (if (fx= (oversized-gemm a 1 1073741825 1 v) -1) 0 2)) 0)
+        (if (or (not (fx= (c-clear 61) 0)) (fx< (c-enable (if (fx= kind 1) 8 (if (fx= kind 2) 1 13))) 0)) (c-exit 3) 0)
+        (cond
+          ((fx= kind 1) (b! x 0 2139095039) (sax a 1 d x 2.0 v) (c-exit 2))
+          ((fx= kind 2) (b! x 0 2139095041)
+           (call-c-fn (c-fn (c-ptr c-ptr) -> i64) (symbol! (api-lib a) "trap_invalid") d x) (c-exit 2))
+          (t
+           (let* ((alpha (symbol! (api-lib a) "trap_alpha")) (eps (symbol! (api-lib a) "trap_eps"))
+                  (rej (and (fx= -1 (call-c-fn (c-fn (i64 c-ptr c-ptr i64) -> i64) alpha 0 d x v))
+                            (fx= -1 (call-c-fn (c-fn (i64 c-ptr c-ptr i64) -> i64) alpha 5 d x v))
+                            (fx= -1 (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) eps 0 d x w v))
+                            (fx= -1 (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr i64) -> i64) eps 5 d x w v)))))
+             (b! x 3 2139095041)
+             (let ((ok (and rej (fx= 0 (relu a 5 d x v)) (fx= (b@ d 3) 2143289345)
+                            (fx= 0 (soft a 1 5 d x)) (fx= (b@ d 4) 2143289344)
+                            (wide-b? a v x w d) (extremes? a v x w b d) (fx= (c-flags 13) 0))))
+               ;; Release the child's inherited handle before _exit.
+               (c-exit (if (and (fx= 0 (c-close (api-lib a))) ok) 0 1))))))
+        999)
+      (progn
+        (must! (fx= (c-wait pid p 0) pid) "waitpid did not reap the child")
+        (ffi-read-i32 p 0)))))
+
+;; Skip intentional crash controls under Memcheck; still run safe children.
+(def- memcheck? () -> bool !ffi
+  (s/contains (or (ffi-read-cstr (c-getenv "LD_PRELOAD") 65536) "") "/vgpreload_memcheck"))
+
+;; Memcheck does not emulate unmasked FP trap delivery. On native Linux
+;; a non-signaling control is a hard failure.
+(def- traps! ((a Api) (v i64)) -> i64 (!io !ffi)
+  (let ((p (map! 4096 3)))
+    (no-dumps! p)
+    (let ((status (child! a v p 0)))
+      (must! (fx= status 0) (cat "safe extreme/parameter FP child, wait status=" (str status))))
+    (if (memcheck?)
+      (print "[SKIP] Memcheck does not deliver unmasked FP exceptions (safe child ran)")
+      (progn
+        (must! (fx= (child! a v p 1) 8) "FE_OVERFLOW control did not die of SIGFPE")
+        (must! (fx= (child! a v p 2) 8) "real sNaN control did not die of SIGFPE")
+        (print "[PASS] live FE_INVALID/FE_DIVBYZERO/FE_OVERFLOW; both positive controls trapped")))
+    (unmap! p 4096)))
+
+;; A mutation names its function, exact old/new text and the numeric witness.
+(struct Fault (fn str) (old str) (new str) (witness i64) (label str))
+
+;; Edit only within a unique definition; no global or silent first-match substitution.
+(def- mutate ((src str) (f Fault)) -> str
+  (let* ((marker (cat (if (s/starts-with (fault-fn f) "ml-") "\n(def- " "\n(def ") (fault-fn f) " "))
+         (start (string-find src marker 0)))
+    (must! (fx>= start 0) (cat "missing function " (fault-fn f)))
+    (must! (fx< (string-find src marker (fx+ start 1)) 0) "duplicate function")
+    (let* ((next (string-find src "\n(def" (fx+ start 1))) (end (if (fx< next 0) (len src) next))
+           (body (sub src start end)) (pos (string-find body (fault-old f) 0)))
+      (must! (fx>= pos 0) (cat "missing fault site " (fault-label f)))
+      (must! (fx< (string-find body (fault-old f) (fx+ pos 1)) 0) (cat "ambiguous fault site " (fault-label f)))
+      (cat (sub src 0 (fx+ start pos)) (fault-new f)
+           (sub src (fx+ start (fx+ pos (len (fault-old f)))) (len src))))))
+
+;; Each numerical or ABI fault must compile and differ from the original ELF.
+(def- faults () -> (list Fault)
+  (list
+    (make-fault "ml-gemm-tile" "(put-v128-f32! c (+ co n) s1)" "(put-v128-f32! c (+ co n) s0)" 0 "GEMM tile repeats row")
+    (make-fault "ml-gemm-cell" "(f32* (ptr-load-f32 a (+ ao i)) (ptr-load-f32 b (+ (* i n) col)))"
+      "(f32* (ptr-load-f32 a (+ ao i)) (ptr-load-f32 b (* i n)))" 0 "GEMM tail wrong column")
+    (make-fault "ml-gemm-row4" "(+ (* i n) col)" "(* i n)" 0 "GEMM residual row wrong vector")
+    (make-fault "ml-rms-fast" "(i64->f64 n)) eps" "(i64->f64 n)) 0.0" 1 "RMS vector drops epsilon")
+    (make-fault "ml-rms-wide" "(i64->f64 n)) eps" "(i64->f64 n)) 0.0" 2 "RMS scalar drops epsilon")
+    (make-fault "v128_f32_to_f16_rne" "(f32->f16-bits (ptr-load-f32 x i))" "(f32->f16-bits (ptr-load-f32 x 0))" 3 "half narrow repeats element")
+    (make-fault "v128_f16_to_f32" "(f16-bits->f32 (ptr-load-u16 x i))" "(f16-bits->f32 (ptr-load-u16 x 0))" 4 "half widen repeats element")
+    (make-fault "ml-dot-fast" "(v128-f32x4-extract s 3)" "(v128-f32x4-extract s 2)" 5 "dot drops lane 3")
+    (make-fault "v128_saxpy_f32" "(v128-splat-f32 alpha)" "(v128-splat-f32 1.0)" 6 "SAXPY wrong vector coefficient")
+    (make-fault "v128_relu_f32" "(v128-f32x4-max" "(v128-f32x4-min" 9 "ReLU gives negatives")
+    (make-fault "v128_silu_f32" "(call-leaf ml-activation d x n 0)" "(call-leaf ml-activation d x n 1)" 10 "SiLU uses GELU")
+    (make-fault "v128_gelu_f32" "(call-leaf ml-activation d x n 1)" "(call-leaf ml-activation d x n 0)" 11 "GELU uses SiLU")
+    (make-fault "ml-layer-row" "(ptr-load-f32 b i)" "(ptr-load-f32 g i)" 7 "LayerNorm uses gamma as beta")
+    (make-fault "ml-softmax-row" "(f64/ p sum)" "(f64/ p (f64+ sum 1.0))" 8 "softmax wrong normalizer")
+    (make-fault "ml-fast-span" "(v128-splat-i32 0x28000000)" "(v128-splat-i32 0x54000000)" 12 "vector screen admits overflow")
+    (make-fault "ml-dot-fast" "(f64+ total (f32->f64 (v128-f32x4-extract s 0)))"
+      "(f64+ 0.0 (f32->f64 (v128-f32x4-extract s 0)))" 13 "dot forgets previous blocks")
+    (make-fault "ml-fast-span" "(let ((i i64 0))" "(let ((i i64 0) (n i64 (if (< n 256) n 256)))" 14 "screen skips index 256 onward")
+    (make-fault "ml-rms-fast" "(f64-le r 1073741824.0)" "(f64-le r 1099511627776.0)" 15 "RMS treats high reciprocal as fast")
+    (make-fault "ml-exp-neg" "(f64-le z -112.0)" "(f64-lt z -112.0)" 16 "exp cutoff excludes -112")
+    (make-fault "ml-softmax-row" "((= nan 1) (bits->f32 0x7fc00000))"
+      "((and (= nan 1) (= infs 0)) (bits->f32 0x7fc00000))" 17 "softmax prefers +Inf to NaN")
+    (make-fault "v128_ml_has_simd" "(= simd 1)" "(not (= simd 0))" 18 "has_simd accepts arbitrary tokens")
+    (make-fault "v128_dot_f32" "  (if (= (call-leaf ml-dim-ok n) 0)"
+      "  (if (= n 0) (return 0))\n  (if (= (call-leaf ml-dim-ok n) 0)" 19 "empty dot skips null checks")
+    (make-fault "v128_relu_f32" "  (if (= (call-leaf ml-dim-ok n) 0)"
+      "  (if (= n 0) (return 0))\n  (if (= (call-leaf ml-dim-ok n) 0)" 20 "empty ReLU skips null checks")
+    (make-fault "v128_softmax_f32" "  (if (or (= (call-leaf ml-dim-ok rows) 0)"
+      "  (if (= n 0) (return 0))\n  (if (or (= (call-leaf ml-dim-ok rows) 0)" 21 "empty softmax skips null checks")
+    (make-fault "v128_saxpy_f32" "(f32->f64 alpha)"
+      "(if (< (bit-and bits 0x7fffffff) 0x00800000) 0.0 (f32->f64 alpha))" 22 "SAXPY flushes subnormal alpha")
+    (make-fault "v128_gemm_f32" "(call-leaf ml-fast-span a (* hi k) k simd)"
+      "(call-leaf ml-fast-span a 0 (* m k) simd)" 23 "GEMM screens all of A as one span")
+    (make-fault "ml-softmax-row" "(f64/ p sum)"
+      "(f64/ (if (= (f64-lt p 0.001) 1) (f64* p 1.016) p) sum)" 24 "softmax biases small probabilities")
+    (make-fault "v128_gemm_f32" "(call-leaf ml-gemm-tail a b c hi 0 n k 1)"
+      "(call-leaf ml-gemm-tail a b c r 0 n k 1)" 25 "GEMM wide row uses run start")
+    (make-fault "ml-gemm-run" "(set! r lo)\n        (while (<= r" "(set! r 0)\n        (while (<= r" 25 "GEMM vector run starts at zero")
+    (make-fault "ml-gemm-run" "(set! r lo)\n        (while (< r hi)" "(set! r 0)\n        (while (< r hi)" 25 "GEMM tail run starts at zero")
+    (make-fault "v128_gemm_f32" "(call-leaf ml-fast-span a (* hi k) k simd)"
+      "(call-leaf ml-fast-span a (* r k) k simd)" 25 "GEMM screens the start of the run repeatedly")
+    (make-fault "v128_gemm_f32" "(b-fast i64 (call-leaf ml-fast-span b 0 (* k n) simd))"
+      "(b-fast i64 1)" 26 "GEMM skips wide B screening")))
+
+;; These use spans that exceed the vector block limits and would make a
+;; single-block dot or a truncated input screen observably wrong.
+(def- long-dot? ((a Api) (kind i64) (x i64) (w i64) (d i64)) -> bool !ffi
+  (if (fx= kind 13)
+    (progn
+      (times (i 260) (b! x i 1065353216) (b! w i 1073741824))
+      (and (fx= (dot a 260 d x w 1) 0) (f64= (ffi-read-f64 d 0) 520.0)))
+    (progn
+      (ffi-memset x 0 1240) (ffi-memset w 0 1240)
+      (b! x 300 2139095039) (b! w 300 1073741824)
+      (and (fx= (dot a 310 d x w 1) 0) (f64= (ffi-read-f64 d 0) (f64* 2.0 (f@ x 300)))))))
+
+;; Exact f32 bits distinguish the required wide scale from a rounded f32 scale.
+(def- large-rms-scale? ((a Api) (x i64) (w i64) (d i64)) -> bool !ffi
+  (times (i 4)
+    (ffi-write-f32 x (fx* 4 i) (f64* (f64 (fx+ 1 (fx* 2 i))) 1.4551915228366852e-11)) ; [1,3,5,7] * 2^-36
+    (b! w i 1065353216))
+  (and (fx= (rms a 1 4 d x w 0.0 1) 0) (fx= (b@ d 3) 1069778418))) ; fast gives 0x3fc385f3
+
+;; The bridge tests the exact -112 boundary before f32 underflow hides it.
+(def- exp-cutoff? ((a Api)) -> bool !ffi
+  (let* ((p (symbol! (api-lib a) "exp_probe"))
+         (at-boundary (call-c-fn (c-fn (f64) -> f64) p -112.0))
+         (above (call-c-fn (c-fn (f64) -> f64) p -111.999)))
+    (and (f64= at-boundary 0.0) (near? above 2.287980513623284e-49))))
+
+;; NaN must win over +Inf, regardless of position or signaling status.
+(def- mixed-softmax? ((a Api) (x i64) (d i64)) -> bool !ffi
+  (b! x 0 2139095040) (b! x 1 2143289345) (b! x 2 0)
+  (b! x 3 0) (b! x 4 4286578689) (b! x 5 2139095040)
+  (and (fx= (soft a 2 3 d x) 0) (fx= (b@ d 0) 2143289344) (fx= (b@ d 1) 2143289344)
+       (fx= (b@ d 2) 2143289344) (fx= (b@ d 3) 2143289344) (fx= (b@ d 4) 2143289344) (fx= (b@ d 5) 2143289344)))
+
+;; Mutation IDs for dispatch, empty calls, and numerically sensitive scalars.
+(def- edge-witness? ((a Api) (kind i64) (x i64) (w i64) (d i64)) -> bool !ffi
+  (cond
+    ((or (fx= kind 13) (fx= kind 14)) (long-dot? a kind x w d))
+    ((fx= kind 15) (large-rms-scale? a x w d))
+    ((fx= kind 16) (exp-cutoff? a))
+    ((fx= kind 17) (mixed-softmax? a x d))
+    ((fx= kind 18) (and (fx= (has-simd a 1) 1) (fx= (has-simd a 0) 0) (fx= (has-simd a -1) 0)
+                       (fx= (has-simd a 2) 0) (fx= (has-simd a 4294967297) 0)))
+    ((fx= kind 19) (and (fx= (dot a 0 0 x w 1) -1) (fx= (dot a 0 d 0 w 1) -1) (fx= (dot a 0 d x 0 1) -1)))
+    ((fx= kind 20) (and (fx= (relu a 0 0 x 1) -1) (fx= (relu a 0 d 0 1) -1)))
+    ((fx= kind 21) (and (fx= (soft a 1 0 0 x) -1) (fx= (soft a 1 0 d 0) -1)))
+    ((fx= kind 22)
+     (times (i 5) (b! x i 1400897536) (b! d i 0)) ; smallest positive alpha times 2^40 = 2^-109
+     (and (fx= (sax a 5 d x 1.401298464324817e-45 1) 0) (fx= (b@ d 0) 150994944) (fx= (b@ d 4) 150994944)))
+    ((fx= kind 23) (and (row-split? a 1 3 x w d) (row-split? a 1 4 x w d)))
+    ((fx= kind 24)
+     (b! x 0 0) (ffi-write-f32 x 4 -9.0)
+     (and (fx= (soft a 1 2 d x) 0) (near? (f@ d 1) 0.00012339457598623172)))
+    ((fx= kind 25) (mixed-rows? a 1 x w d))
+    ((fx= kind 26) (wide-b? a 1 x w d))
+    (t nil)))
+
+;; Targeted independent witnesses return false only on a status/value mismatch.
+(def- witness? ((a Api) (kind i64) (x i64) (w i64) (b i64) (d i64)) -> bool !ffi
+  (fill! x 85 3) (fill! w 85 7) (fill! b 85 11) (ffi-memset d 165 512)
+  (cond
+    ((fx= kind 0) (and (fx= 0 (gemm a 5 9 7 x w d 1)) (fx= 45 (gemm-prefix x w d 5 9 7 0))))
+    ((or (fx= kind 1) (fx= kind 2))
+     (and (fx= 0 (rms a 2 17 d x w 3.0 (if (fx= kind 1) 1 0))) (norms? x w 0 d 2 17 0 3.0)))
+    ((fx= kind 3) (b! x 0 1065353216) (b! x 1 1073741824)
+     (and (fx= 0 (unary a 5 2 d x)) (fx= 15360 (ffi-read-u16 d 0)) (fx= 16384 (ffi-read-u16 d 2))))
+    ((fx= kind 4) (ffi-write-u16 x 0 15360) (ffi-write-u16 x 2 16384)
+     (and (fx= 0 (unary a 6 2 d x)) (fx= 1065353216 (b@ d 0)) (fx= 1073741824 (b@ d 1))))
+    ((fx= kind 5) (and (fx= 0 (dot a 17 d x w 1)) (near? (ffi-read-f64 d 0) (ref-dot x w 0 0 1 17 0 0.0))))
+    ((fx= kind 6) (ffi-memcpy d w 68)
+     (and (fx= 0 (sax a 17 d x 0.5 1)) (near? (f@ d 0) (f64+ (f@ w 0) (f64* 0.5 (f@ x 0))))))
+    ((fx= kind 7) (and (fx= 0 (layer a 2 17 d x w b 0.75)) (norms? x w b d 2 17 0 0.75)))
+    ((fx= kind 8) (and (fx= 0 (soft a 1 17 d x)) (soft-row? x d 0 17 0 (exp-sum x 0 17 0 0.0))))
+    ((fx= kind 12) (extremes? a 1 x w b d))
+    ((fx>= kind 13) (edge-witness? a kind x w d))
+    (t (and (fx= 0 (if (fx= kind 9) (relu a 17 d x 1) (unary a kind 17 d x))) (acts? kind x d 17 0)))))
+
+;; Each fixture region has room for both the short cases and the long scans.
+(def- fixture-witness? ((a Api) (kind i64) (p i64)) -> bool !ffi
+  (witness? a kind p (fx+ p 2048) (fx+ p 4096) (fx+ p 6144)))
+
+;; Check every witness for baseline and the semantic no-op.
+(def- witnesses! ((a Api) (p i64) (label str)) -> i64 !ffi
+  (times (i 27) (must! (fixture-witness? a i p) (cat label " failed witness " (str i)))))
+
+;; Check ELF digests so repeated/no-change machine code cannot count as a fault.
+(def- digest! ((path str)) -> str (!exec !fs-ro)
+  (let* ((sum (or (sh/which "sha256sum") "sha256sum")) (r (sh/exec-timeout 60 nil (list sum path) "")))
+    (must! (and (fx= (at r 0) 0) (fx>= (len (at r 1)) 64)) "sha256sum failed")
+    (sub (at r 1) 0 64)))
+
+;; Compile, load and exercise one byte-distinct variant. The semantic no-op
+;; must survive all witnesses, not just the one for its changed function.
+(def- mutant! ((src str) (out str) (f Fault) (seen (list str)) (p i64) (noop bool)) -> str (!io !exec !ffi !fs !fs-ro)
+  (let* ((path (cat out ".als")) (changed (mutate src f)))
+    (must! (not (equal changed src)) "variant source matches baseline")
+    (write-file path changed)
+    (let ((a (load-api (build! path out))) (hash (digest! (cat out ".o"))))
+      (must! (not (member hash seen)) (cat "duplicate ELF: " (fault-label f)))
+      (cond
+        (noop (witnesses! a p "no-op"))
+        ((fx= (fault-witness f) -1) (must! (fx= (child! a 1 p 3) 11) "relaxed dimension limit did not reach dummy memory"))
+        (t (must! (not (fixture-witness? a (fault-witness f) p)) (cat "survived: " (fault-label f)))))
+      (must! (fx= (c-close (api-lib a)) 0) "close mutant")
+      (print (cat "[PASS] " (if noop "no-op survived: " "fault caught: ") (fault-label f)))
+      hash)))
+
+;; Accumulate hashes of all distinct compiled variants.
+(def- mutants! ((src str) (dir str) (fs (list Fault)) (seen (list str)) (p i64)) -> (list str) (!io !exec !ffi !fs !fs-ro)
+  (if (null fs) seen
+    (let ((h (mutant! src (cat dir "/mutant-" (str (len seen))) (car fs) seen p nil)))
+      (mutants! src dir (cdr fs) (cons h seen) p))))
+
+;; Test the relaxed dimension gate separately: only this mutant must crash.
+(def- dim-control! ((src str) (dir str) (seen (list str)) (p i64)) -> i64 (!io !exec !ffi !fs !fs-ro)
+  (if (memcheck?) (progn (print "[SKIP] Memcheck: deliberate SIGSEGV for relaxed GEMM dimension gate") 0)
+    (progn
+      (mutant! src (cat dir "/dim-control")
+        (make-fault "ml-dim-ok" "(<= n 1073741824)" "(<= n 2147483647)" -1 "relaxed GEMM dimension gate reached dummy memory")
+        seen p nil)
+      0)))
+
+;; Validate the harness against the original and an independently compiled no-op.
+(def- mutation-suite! ((a Api) (src str) (dir str)) -> i64 (!io !exec !ffi !fs !fs-ro)
+  (let ((p (map! 8192 3)) (baseline (digest! (cat dir "/base.o"))) (fs (faults)))
+    (witnesses! a p "baseline")
+    (let* ((noop (make-fault "ml-activation" "(= gelu 1)" "(> gelu 0)" 11 "equivalent 0/1 GELU predicate"))
+           (h (mutant! src (cat dir "/noop") noop (list baseline) p t))
+           (seen (mutants! src dir fs (list h baseline) p)) (caught (fx- (len seen) 2)))
+      (must! (fx= caught (len fs)) "not all faults were caught")
+      (print (cat "[PASS] " (str caught) "/" (str (len fs)) " byte-distinct numerical/ABI mutants"))
+      (dim-control! src dir seen p))
+    (unmap! p 8192)))
+
+;; Job layout: function, SIMD token, M, N, K (0 means RMSNorm), X, W, DST.
+(def- word ((p int) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* 8 i)))
+
+;; Workers receive only a raw job block and split disjoint output rows.
+(def- bench-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (let* ((f (word job 0)) (simd (word job 1)) (n (word job 3)) (k (word job 4))
+         (d (fx+ (word job 7) (fx* 4 (fx* lo n)))) (w (word job 6)) (m (fx- hi lo)))
+    (if (fx= k 0)
+      (let ((x (fx+ (word job 5) (fx* 4 (fx* lo n)))))
+        (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr f64 i64) -> i64) f m n d x w 0.75 simd))
+      (let ((x (fx+ (word job 5) (fx* 4 (fx* lo k)))))
+        (call-c-fn (c-fn (i64 i64 i64 c-ptr c-ptr c-ptr i64) -> i64) f m n k x w d simd)))))
+
+;; The pool's C callback reports nonzero on success, unlike the ML ABI.
+(def- bench-worker ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (if (fx= (bench-chunk lo hi job) 0) 1 0))
+
+;; Do not include setup, oracle checks, or output formatting in the timing.
+(def- timed! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!io !actors !ffi !try)
+  (let* ((m (word job 2)) (start (sys-time-ns)))
+    (if (null pool) (must! (fx= (bench-chunk 0 m job) 0) "benchmark 1T status")
+      (let ((r (tp/cpu-parallel-for-c! pool m 1
+                 (ffi-callback bench-worker ((lo i64) (hi i64) (job c-ptr)) -> i64) job)))
+        (must! (and (eq (car r) 'ok) (equal (cdr r) 8)) (cat "benchmark 8T status " (format-sexp r)))))
+    (fx- (sys-time-ns) start)))
+
+;; Write a fresh destination and mode before each run. Verify ALL cells against
+;; an independent f64 RMSNorm or a closed-form exact GEMM outer product.
+(def- verified-time! ((pool (? tp/CpuPool)) (job i64) (v i64)) -> i64 (!io !actors !ffi !try)
+  (let* ((m (word job 2)) (n (word job 3)) (k (word job 4))
+         (x (word job 5)) (w (word job 6)) (d (word job 7)))
+    (ffi-write-i64 job 8 v) (ffi-memset d 165 (fx* 4 (fx* m n)))
+    (let ((dt (timed! pool job)))
+      (if (fx= k 0) (must! (norms? x w 0 d m n 0 0.75) "bench RMSNorm output")
+        (times (i (fx* m n))
+          (let ((want (fx* k (fx* (fx+ 1 (fxmod (fx/ i n) 13)) (fx+ 1 (fxmod (fxmod i n) 11))))))
+            (must! (f64= (f@ d i) (f64 want)) "bench GEMM output"))))
+      dt)))
+
+;; Alternate which mode goes first; keep each best time over five rounds.
+(def- best! ((pool (? tp/CpuPool)) (job i64) (i i64) (v i64) (s i64)) -> (pair i64 i64) (!io !actors !ffi !try)
+  (if (fx= i 5) (cons v s)
+    (let* ((first (fxand i 1)) (a (verified-time! pool job first)) (b (verified-time! pool job (fx- 1 first)))
+           (v1 (if (fx= first 1) a b)) (s1 (if (fx= first 1) b a)))
+      (best! pool job (fx+ i 1) (if (fx< v1 v) v1 v) (if (fx< s1 s) s1 s)))))
+
+;; Build the fixture and report timings for both modes at both thread counts.
+(def- bench-op! ((a Api) (pool tp/CpuPool) (m i64) (n i64) (k i64)) -> i64 (!io !actors !ffi !try)
+  (let* ((is-rms (fx= k 0)) (ab (fx* 4 (fx* m (if is-rms n k))))
+         (bb (fx* 4 (fx* n (if is-rms 1 k)))) (cb (fx* 4 (fx* m n)))
+         (x (map! ab 3)) (w (map! bb 3)) (d (map! cb 3)) (job (map! 64 3))
+         (words (vec (entry a (if is-rms 4 3)) 0 m n k x w d)))
+    (times (i 8) (ffi-write-i64 job (fx* 8 i) (at words i)))
+    (if is-rms (fill! x (fx* m n) 3)
+      (times (i (fx* m k)) (ffi-write-f32 x (fx* 4 i) (f64 (fx+ 1 (fxmod (fx/ i k) 13))))))
+    (times (i (fx/ bb 4)) (ffi-write-f32 w (fx* 4 i) (f64 (fx+ 1 (fxmod (fxmod i n) 11)))))
+    (let* ((limit 1152921504606846975) (one (best! nil job 0 limit limit)) (eight (best! pool job 0 limit limit)))
+      (print (cat "[BENCH] " (if is-rms "RMSNorm " "GEMM ") (str m) "x" (str n) (if is-rms "" (cat "x" (str k)))
+                  " unpinned best of 5, SIMD/scalar ns: 1T " (str (car one)) "/" (str (cdr one))
+                  "; 8T " (str (car eight)) "/" (str (cdr eight)))))
+    (unmap! x ab) (unmap! w bb) (unmap! d cb) (unmap! job 64)))
+
+;; Prepare seven parked workers plus the caller and verify all seven join.
+(def- bench! ((a Api)) -> i64 (!io !actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 8)))
+    (must! (fx= (tp/cpu-pool-threads pool) 8) "could not create 8T pool")
+    (bench-op! a pool 256 257 259)
+    (bench-op! a pool 512 513 0)
+    (must! (fx= (tp/cpu-pool-destroy! pool) 7) "7 workers did not join")))
+
+;; Test each dispatch mode at both guard ends and on unaligned buffers.
+(def- arm! ((a Api) (v i64)) -> i64 (!io !ffi)
+  (let* ((gs (vec (guard!) (guard!) (guard!) (guard!)))
+         (x (at-end (at gs 0) 512 0)) (w (at-end (at gs 1) 512 0)) (b (at-end (at gs 2) 512 0)) (d (at-end (at gs 3) 512 0))
+         (edges '(2139095041 2143289345 4286578689 4290772993 2139095040 4286578688 1 2147483649 2147483648)))
+    (times (side 3) (times (n 34) (shape! a v gs n side)))
+    (times (j 4)
+      (times (i (len edges))
+        (let ((bits (nth i edges)))
+          (lane! a v x d w j 7 bits) (lane! a v x d w (fx+ j 4) 9 bits)
+          (arithmetic-lane! a v x d w j 7 bits) (arithmetic-lane! a v x d w (fx+ j 4) 9 bits))))
+    (soft-edges! a x d)
+    (args! a v x w b d)
+    (inplace! a v x w b d)
+    (partial-inputs! a v x d)
+    (norm-shapes! a v x w b d)
+    (row-split! a v x w d)
+    (must! (mixed-rows? a v x w d) "GEMM mixed fast/wide rows must match single-row calls")
+    (must! (wide-b? a v x w d) "GEMM wide B cancellation must return +0")
+    (must! (extremes? a v x w b d) "extreme inputs")
+    (times (i 4) (unguard! (at gs i)))
+    (print (cat "[PASS] " (if (fx= v 1) "SIMD" "scalar") " guard and misaligned 0..33 sweeps, per-lane bits, validation and extreme repair"))
+    0))
+
+;; Correctness shared by the native and prebuilt cross-target runners.
+(def- checks! ((a Api) (v i64)) -> i64 (!io !ffi)
+  (arm! a v)
+  (if (fx= v 1) (arm! a (mode! a 1)) 0)
+  (mode! a -1) (mode! a 2)
+  (exhaust! a)
+  (print "[PASS] all 65,536 binary16 encodings and 31,744 nearest-even ties")
+  0)
+
+;; Only the exact environment value "1" disables the normal SIMD arm.
+(def- configured-mode! ((a Api)) -> i64 !ffi
+  (let ((p (c-getenv "ALIEN_NO_SIMD")))
+    (mode! a (if (and (not (= p 0)) (fx= (ffi-read-u8 p 0) 49) (fx= (ffi-read-u8 p 1) 0)) 1 0))))
+
+;; Native builds stay in a scratch directory.
+(def- suite! ((dir str)) -> i64 (!io !exec !ffi !fs !fs-ro !try !actors !dyn)
+  (let* ((src (cat (read-file (kernel)) (probe-source))) (path (cat dir "/base.als")))
+    (write-file path src)
+    (let* ((a (load-api (build! path (cat dir "/base")))) (v (configured-mode! a)))
+      (checks! a v)
+      (traps! a v)
+      (if (fx= v 1) (traps! a 0) 0)
+      (mutation-suite! a src dir)
+      (if (equal (sh/getenv "ALIEN_V128_ML_BENCH") "1") (bench! a) 0)
+      (must! (fx= (c-close (api-lib a)) 0) "close baseline"))))
+
+;; A prebuilt target DSO exercises the same correctness checks without tooling.
+(def- prebuilt! ((path str)) -> i64 (!io !fs-ro !ffi)
+  (let ((a (load-api path)) (p (map! 8192 3)))
+    (checks! a (configured-mode! a))
+    (witnesses! a p "prebuilt")
+    (unmap! p 8192)
+    (must! (fx= (c-close (api-lib a)) 0) "close prebuilt DSO")
+    (print "[SKIP] prebuilt mode: native traps, mutation builds and timings")
+    0))
+
+;; Entry point for the -Os linked test executable.
+(def main () -> i64 (!io !exec !ffi !fs !fs-ro !try !actors !dyn)
+  (let ((prebuilt (or (ffi-read-cstr (c-getenv "ALIEN_V128_ML_DSO") 4096) "")))
+    (if (equal prebuilt "") (sh/with-temp-dir "v128ml" (lambda ((dir str)) -> i64 (suite! dir))) (prebuilt! prebuilt))
+    (print "[PASS] simd_v128_ml")
+    0))
