@@ -638,6 +638,18 @@
       (free-row! r)
       (bench! on off n (fx+ mode 1)))))
 
+;; A lone +inf in the scalar tail must still set the Min-P maximum, and u = 1 is outside [0, 1) even for a
+;; well-formed CDF, so no other argument check can reject it first.
+(def- tail-edges! ((a Api)) -> i64 !ffi
+  (let* ((r (row 5)) (x (row-x r)) (y (row-out r)))
+    (set-bits! x 0 (list 1065353216 1073741824 1056964608 0 2139095040))
+    (must! (fx= (unary! (api-minp a) y x 5 0.5) 0) "tail infinity status")
+    (must! (all-bits? y 0 (list 4286578688 4286578688 4286578688 4286578688 2139095040)) "Min-P maximum sees tail infinity")
+    (set-bits! x 0 (list 0 1048576000 1056964608 1065353216 1065353216))
+    (must! (fx= (draw! a x 5 0.5) 3) "draw from a well-formed CDF")
+    (must! (fx= (draw! a x 5 1.0) -1) "draw rejects u = 1")
+    (free-row! r)))
+
 ;; Check fp environment on unexceptional inputs, then all numerical and structural cases.
 (def- suite! ((a Api) (target str)) -> i64 (!io !ffi)
   (let ((page (c-sysconf 30)) (zero (buf 16)) (mask (if (equal target "aarch64-linux") 7 13)))
@@ -650,7 +662,7 @@
   (let ((ns (list 1 2 3 4 5 6 7 8 9 15 16 17 31 33 127 129 4101)))
     (numeric-sweep! a ns 0) (numeric-sweep! a ns 1) (numeric-sweep! a ns 2) (numeric-sweep! a ns 3))
   (lanes! a (list 2143289344 2139095041 2139095040 4286578688 1 2147483649 2147483648 2139095039 4286578687))
-  (aliases! a) (extremes! a) (rejections! a) (limits! a) (check-fault-oracles! a 0 (len (faults)))
+  (aliases! a) (extremes! a) (rejections! a) (limits! a) (tail-edges! a) (check-fault-oracles! a 0 (len (faults)))
   (print (cat "[PASS] oracles, IEEE lanes/tails, aliases, rejections and dual guards (SIMD=" (str (api-mode a)) ")")) 0)
 
 ;; Native child entry: use checked wait statuses and a real SIGFPE for both positive controls.

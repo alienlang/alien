@@ -330,6 +330,20 @@
       (check (= (call-abi api nil q4 1 2 0 1 4096 0 8192 0 out 8 ws 32 0) -1) "ldc below n")))
     (unguard g)))
 
+;; Each input span is one byte short while every other argument is valid, so its own check must refuse the call.
+(def- short-spans! ((api Api)) -> i64 (!ffi !dyn)
+  (each '(t nil) (lambda ((vec bool)) -> i64
+    (each '(t nil) (lambda ((q4 bool)) -> i64
+      (let* ((f (fixture vec q4 0 1 2 33 0 nil)) (j (fixture-job f)) (al (job-al j)) (wl (job-wl j))
+             (go (lambda ((an i64) (wn i64)) -> i64
+                   (call-abi api vec q4 1 2 33 2 (job-a j) an (job-w j) wn (job-c j) (job-cl j) (job-ws j) 32 0))))
+        (init-job! j)
+        (check (= (go al (fx- wl 1)) -1) "weight span one byte short")
+        (check (= (go (fx- al 1) wl) -1) "input span one byte short")
+        (check (and (= (bits@ (job-c j) 0) (canary)) (= (bits@ (job-c j) 1) (canary))) "short spans leave output untouched")
+        (check (= (go al wl) 0) "exact spans accepted")
+        (release! f)))))))
+
 ;; Disable core files in this process and all children, even for unexpected signals.
 (def- disable-cores! () -> i64 !ffi
   (let ((g (guard 16 nil)))
@@ -456,7 +470,7 @@
 (def- suite! ((api Api) (label str) (memcheck bool)) -> i64 (!ffi !dyn !io)
   (print (cat "[LOADED] " label " has_avx2=" (if (api-wide api) "1" "0")))
   (let* ((g (guard 4 t)) (p (guard-ptr g)))
-    (shapes! api p) (unaligned! api p) (extrema! api p) (lanes! api p) (overlap! api) (rejects! api)
+    (shapes! api p) (unaligned! api p) (extrema! api p) (lanes! api p) (overlap! api) (rejects! api) (short-spans! api)
     (overflow-edge-case! api p t) (overflow-edge-case! api p nil) (exact-window! api p)
     (if memcheck (print "[SKIP] deliberate signals under Memcheck; numerical sweeps used both guard edges")
       (progn (guard-witness! p) (traps! api p) (print "[PASS] both guard witnesses and live SIGFPE controls")))

@@ -648,12 +648,34 @@
     (c-free p)
     0))
 
+;; Values i - 8 at p, for the FLT_MAX rows below.
+(def- ramp! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) 0 (progn (f32! p i (f64 (fx- i 8))) (ramp! p (fx+ i 1) n))))
+
+;; True when each element at p is within 1e-43 of (i - 8) / den, or is exactly zero for den = 0.
+(def- ramp-over? ((p i64) (i i64) (n i64) (den f64)) -> bool !ffi
+  (or (= i n)
+      (and (if (f64= den 0.0) (f64= (f32@ p i) 0.0)
+             (f64< (absf (f64- (f32@ p i) (f64/ (f64 (fx- i 8)) den))) 1.0e-43))
+           (ramp-over? p (fx+ i 1) n den))))
+
+;; FLT_MAX is finite, so it is a valid beta and a valid epsilon on both the wide blocks and the tail.
+(def- largest-params! ((api Api)) -> i64 !ffi
+  (let* ((n 17) (d (alloc! 1024)) (g (fx+ d 128)) (a (fx+ d 256)) (b (fx+ d 384)) (top 3.4028234663852886e38))
+    (ramp! a 0 n) (ramp! b 0 n)
+    (must! (= (kl! api n d n g n a n b n top) 0) "KL accepts beta FLT_MAX")
+    (must! (and (ramp-over? d 0 n 0.0) (ramp-over? g 0 n 0.0)) "KL of equal inputs at beta FLT_MAX")
+    (must! (= (norm! api 1 n d n a n top) 0) "norm accepts epsilon FLT_MAX")
+    (must! (ramp-over? d 0 n top) "norm at epsilon FLT_MAX")
+    (c-free d) 0))
+
 ;; Run every gate on one compiled, cached-dispatch arm.
 (def- check-arm! ((api Api) (label str) (page i64)) -> i64 (!io !ffi !fs-ro)
   (must! (and (f64> (worst-gap 0.0 (f64/ 0.0 0.0) 1.0) 1.0)
               (f64> (worst-gap 0.0 1.0 (f64/ 0.0 0.0)) 1.0)) "worst-gap accepted NaN")
   (overlap! api)
   (args! api)
+  (largest-params! api)
   (let* ((e (accuracy! api (list 1 7 8 9 15 16 17) page 0.0))
          (e (accuracy! api (list 1 7 8 9 17) (fx- 0 page) e))
          (e (accuracy! api (list 0 1 2 3 4 5 6 7 8 9 15 16 17 31 64 1025) 0 e))

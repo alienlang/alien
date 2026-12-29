@@ -456,6 +456,14 @@
     (split! a 6 x whole part)
     (free-all! (list x whole part))))
 
+;; tanh(x) rounds to x for tiny inputs, down to the smallest subnormal. A fallback that forms 1 - exp(-2|x|) gives 0.
+(def- tiny-tanh! ((a Api)) -> i64 !ffi
+  (let ((x (buf 20)) (d (buf 20)))
+    (put! x 0 1.0e-17) (put! x 1 -1.0e-17) (put! x 2 1.0e-30) (put! x 3 1.0e-12) (put-bits! x 16 2147483649)
+    (must! (= (unary! a 6 d x 5 0.0 0.0) 0) "tiny tanh call")
+    (must! (= (c-memcmp d x 20) 0) "tiny tanh identity")
+    (free-all! (list x d))))
+
 ;; Builds the dense f32 grid deterministically, independently of the kernel polynomial.
 (def- dense-fill! ((x i64) (i i64) (n i64)) -> i64 !ffi
   (if (fx>= i n) 0 (progn (put! x i (f64/ (f64 (fx- i 8000)) 400.0)) (dense-fill! x (fx+ i 1) n))))
@@ -620,6 +628,7 @@
     (overlap-matrix! a)
     (fp-regressions! a)
     (activation-regressions! a)
+    (tiny-tanh! a)
     (elem-sweep! a (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32 33 63 64 65 1025))
     (zero-pairs! a)
     (params! a)
@@ -745,8 +754,9 @@
     (list "tanh-negative-zero-wide" "(v512-or-i512 (v512-cast-f32->i512 mag) sgn)"
           "(v512-or-i512 (v512-cast-f32->i512 mag) (v512-and-i512 sgn (v512-cast-f32->i512 (v512-sub-f32 (v512-setzero-f32) mag))))"
           "tanh negative zero sign")
-    (list "tanh-negative-zero-fallback" "(bit-or (f32->bits (f64->f32 m)) sgn)"
-          "(if (= (f64-eq m 0.0) 1) 0 (bit-or (f32->bits (f64->f32 m)) sgn))" "tanh negative zero sign")
+    (list "tanh-negative-zero-fallback" "(bit-or (f32->bits (f64->f32 (f64- ax (f64/ (f64* ax (f64* ax ax)) 3.0)))) sgn)"
+          "(if (= (f64-eq ax 0.0) 1) 0 (bit-or (f32->bits (f64->f32 (f64- ax (f64/ (f64* ax (f64* ax ax)) 3.0)))) sgn))"
+          "tanh negative zero sign")
     (list "fused-large-weight-register" "(< top 0x53800000)" "(= 1 1)" "fenv fused large weight n=16")
     (list "fused-large-weight-block" "(if (and (< top 0x53800000) (= (f64-ge sum 1.0e-24) 1) (= (f64-lt sum 1.298074214633707e33) 1))\n      (let ((r"
           "(if (and (= (f64-ge sum 1.0e-24) 1) (= (f64-lt sum 1.298074214633707e33) 1))\n      (let ((r"

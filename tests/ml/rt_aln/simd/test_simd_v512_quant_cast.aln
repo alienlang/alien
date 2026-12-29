@@ -306,6 +306,19 @@
       (must! (fx= (ffi-read-u16 q 0) (half-ref (scale-ref (f32@ x 0) 127.0))) "Q8 half rounding boundary")
       (free-all! (list x q)) (q8-half-edges! api (cdr xs)))))
 
+;; Block scales between 2^-25 and 2^-24 round up to 2^-24, the smallest f16 subnormal; 2^-25 itself ties to zero.
+(def- q8-smallest-half! ((api Api)) -> i64 (!ffi !dyn)
+  (let* ((x (buf 128)) (q (buf 34))
+         (h-of (lambda ((s f64)) -> i64
+                 (let ((loop (lambda (self i)
+                               (if (fx>= i 32) 0 (progn (f32! x i (f64* s 127.0)) (self self (fx+ i 1)))))))
+                   (loop loop 0))
+                 (must! (fx= (call3 (api-q8 api) q x 32) 0) "Q8 smallest half status")
+                 (ffi-read-u16 q 0))))
+    (must! (fx= (h-of 2.9802322387695312e-8) 0) "Q8 scale 2^-25 ties to zero")
+    (must! (fx= (h-of 4.470348358154297e-8) 1) "Q8 scale above 2^-25 keeps the smallest half")
+    (free-all! (list x q))))
+
 ;; Exercise every short tail and all required shapes for all numerical fixture families.
 (def- shapes! ((api Api) (ns (list i64))) -> i64 (!ffi !dyn)
   (if (null ns) 0
@@ -638,6 +651,7 @@
   (odd-pack-overlap! api) (args! api) (specials! api) (raw-i8! api)
   (q8-half-edges! api (list 0.0 1e-10 2.9802322387695312e-8 5.960464477539063e-8 8.940696716308594e-8
                            0.000061005353927612305 0.00006103515625 1.00048828125 1.00146484375 65504.0 65520.0 98304.0))
+  (q8-smallest-half! api)
   (shapes! api (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 31 32 33 63 64 65 127 257))
   (let ((loop (lambda (self mode)
                 (if (fx>= mode 6) 0
