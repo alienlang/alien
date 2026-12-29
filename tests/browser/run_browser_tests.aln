@@ -1054,6 +1054,13 @@
   (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir bench/browser/render_quality $o --strict-types --file tests/browser/render/test_browser_w11a_render_bench.aln --bin "
        tmp "/tw11a && " (run-bin-zero (cat tmp "/tw11a") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'W11A_RENDER_BENCH_OK' || exit 1; done"))
 
+;; Run the pure js_web_apis suite at -O2 and -O1 with contracts, plus its strict pure module check.
+(def- js-web-apis-cmd ((d str)) -> str
+  (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types "
+       "--file tests/browser/js/test_js_web_apis.aln --bin " d "/tjwa && "
+       "out=$(" d "/tjwa) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qxF 'ALL_TESTS_PASSED' || exit 1; done && "
+       "./build/alien --check-only --caps none --strict-types --lib-dir lib --file lib/browser/js_mods/js_web_apis.aln >/dev/null"))
+
 ;; The AML/CSS checks reuse the identical Full, Media and Shell builds, retaining isolated Node execution.
 (def- w10p-cmd ((tmp str) (w str)) -> str
   (cat "out=$(ALIEN_FULL_WASM=" w "/ab.wasm ALIEN_MEDIA_WASM=" w "/ab_media.wasm ALIEN_SHELL_WASM=" w
@@ -1142,7 +1149,8 @@
     (job-in tmp 8 "g04-render-math" (lambda ((d str)) -> str
       (bin-cmd d "--lib-dir lib -O2 --strict-types " "tests/browser/test_browser_render_math.aln" "trm" "--call main" "")))
     (job-timed tmp 3 "g04-w12a-full-w12a" (lambda ((d str)) -> str (w10-full-cmd d 0)))
-    (job-timed tmp 3 "g04-w12a-full-full" (lambda ((d str)) -> str (w10-full-cmd d 1)))))
+    (job-timed tmp 3 "g04-w12a-full-full" (lambda ((d str)) -> str (w10-full-cmd d 1)))
+    (job-in tmp 3 "g04-js-web-apis" (lambda ((d str)) -> str (js-web-apis-cmd d)))))
 
 ;; The Wasm32 bundles more than one gate reads, each built once in the first phase. The image decoder used to be
 ;; built again, byte for byte, inside gate 23, and the demo race used to compile the shell bundle for itself part
