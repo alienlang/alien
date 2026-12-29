@@ -29,6 +29,8 @@
   (import dw.plan :as dwp)
   (import dw.db_bridge :as dwb)
   (import dw.db_cdc_actor :as dwact)
+  (import dw.format :as dwf)
+  (import dw.storage :as dst)
   (import dw.aql :as aql)
   (import dw.sql_render :as sqlr)
   (import privacy.policy :as pol)
@@ -302,8 +304,17 @@
                 (res/Ok t)
                 (res/Err "mvc-dw-durable: failed to persist .mvc_dw_projection.sha256"))))))))
 
+  ;; x with the transaction number of the table tdir on disk, if there is one. A projected snapshot has the number 0 and pushes count on
+  ;; from there, so after a flush the table would be ahead of every new snapshot. With equal numbers the start compares the rows.
+  (def- with-table-number ((x st/DbSnap) (tdir str)) -> st/DbSnap (!fs !fs-ro !try)
+    (match (dst/dw-open-head-manifest tdir (dwf/LOCK-MODE-M2))
+      ((res/Err _) x)
+      ((res/Ok m)
+       (st/make-dbsnap (st/dbsnap-db-uuid x) (dwf/dwmanifest-last-tx-id m) (st/dbsnap-lsn x) (st/dbsnap-tables x) (st/dbsnap-name-to-id x)))))
+
   ;; Start durable AlienDW HTAP actor strictly from a privacy-projected shadow DbSnap
-  ;; and verify/persist `.mvc_dw_projection.sha256`.
+  ;; and verify/persist `.mvc_dw_projection.sha256`. The table on disk follows raw-snap, which must be the current
+  ;; snapshot of the database: nothing here can tell that it is an old one.
   (def mvc-dw-durable-start ((warehouse-dir str) (raw-snap st/DbSnap) (policy pol/PrivacyPolicy)
                              (proj dwpj/DwProjectionSpec) (consent-lookup (fn (i64) i64))
                              (erased-lookup (fn (i64) bool)) (source-id i64) (incarnation i64)
@@ -323,7 +334,7 @@
                ((res/Ok _)
                 (let ((tname (dwpj/dwprojectionspec-table-name proj)))
                   (match (dwact/dw-htap-durable-start
-                           warehouse-dir tname shadow-snap (dwpj/dwprojectionspec-table-id proj)
+                           warehouse-dir tname (with-table-number shadow-snap (cat warehouse-dir "/" tname)) (dwpj/dwprojectionspec-table-id proj)
                            source-id incarnation flush-every)
                     ((res/Err e) (res/Err (dws/dw-err-msg e)))
                     ((res/Ok apid)

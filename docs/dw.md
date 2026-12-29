@@ -210,9 +210,13 @@ The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pur
       A table that still has delete vectors is refused then; it starts again when the disk can be written.
     - A flush writes the whole table as one new version. A change of a row or a new row at the end builds one chunk of 2,048 rows again; a deleted row, or a new one in the middle, all chunks behind it.
       With many such changes in a large table, choose a higher `flush-every`.
+    - After a refused push, for example on a full disk, the actor answers every other push, flush and query with an error that names the refused transaction, so that no answer hides the missing
+      change. Send the same transaction again. When it can't be accepted, start the table again from the current database. When only a flush failed, its changes are still in memory, and the next flush writes them.
     - One actor owns a table. When a second one writes the same table, the next flush of the first fails with a conflict.
     - The table remembers `source-id` and `incarnation`, not which database it came from. A different database with the same two numbers, the same schema and a transaction number that is not lower
       replaces the rows without a warning. Give each database its own `source-id` or its own warehouse directory.
+    - `mvc-dw-durable-start` of AlienMVC takes the transaction number from the files, because its own numbers don't come from the database. The table then follows the snapshot, also one with older rows.
+      Always pass the current snapshot of the database: nothing checks that. The refusal in the next point is only for a direct `dw-htap-durable-start`.
     - A database that is behind the table after a restore is refused until it has reached the transaction number of the table. To go on at once, use a new warehouse directory; another `incarnation` needs one too.
   - [`lib/dw/ml_bridge.aln`](../lib/dw/ml_bridge.aln) *(Pure `--caps none`)*: Zero-copy `2,048`-row `f32-vec` chunk sharing (`dw-chunk-share-f32`), 1-copy contiguous `[N, D]` `f32` matrix export (`dw-table-export-f32-matrix`), and filtered exact `ANN_TOPK` (`dw-ann-topk-filtered`).
   - [`lib/dw/multimodal.aln`](../lib/dw/multimodal.aln) *(Pure `--caps none`)*: Opaque `DwHybridTable` fusing structured predicates with `search` BM25 + AVX2 HNSW RRF and Gorilla `tsdb` downsampling/anomaly/causal ASOF joins.
