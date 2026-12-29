@@ -7,7 +7,7 @@
 (module acr_runner_helpers
   (import sh :as sh)
   (export mk-tally record-pass record-fail record-skip record-subskip record-subskips shard-own-p shard-next
-          parse-shard-spec shard-filter resolve-tool short-diag head-diag timed-exec script-args hook-negative-cases
+          parse-shard-spec shard-filter resolve-tool short-diag timed-exec script-args hook-negative-cases
           hook-negative-one fixture-lib-dirs add-counts Tally)
 
   ;; #(pass fail skip sub-skip seq shard-i shard-n index); index is the (map str bool) reg/preflight returns.
@@ -164,7 +164,7 @@
         s
         (cat "..." (sub s (fx- n (fx- max-len 3)) n)))))
 
-  ;; x86-64 runner failure detail: the stdout tail and the stderr head, each trimmed and truncated (280 bytes alone).
+  ;; Failure detail: the stdout tail and the stderr head, each trimmed and truncated (280 bytes alone).
   (def short-diag ((out str) (err str)) -> str
     (let ((o (trim out))
           (e (trim err)))
@@ -173,10 +173,6 @@
          (cat (tail-trunc o 160) " | " (head-trunc e 240)))
         ((fx> (len e) 0) (head-trunc e 280))
         (t (tail-trunc o 280)))))
-
-  ;; AArch64 runner failure detail: the first 280 bytes of stdout and stderr joined by " | " and trimmed.
-  (def head-diag ((out str) (err str)) -> str
-    (head-trunc (trim (cat out (if (and (fx> (len out) 0) (fx> (len err) 0)) " | " "") err)) 280))
 
   ;; Run argv with env-pairs under a tsecs timeout, returning #(rc out err ms).
   (def timed-exec ((tsecs i64) (env-pairs (list (pair str (? str)))) (argv (list str))) -> (tuple i64 str str i64)
@@ -195,7 +191,7 @@
           (cons "t08_reject_hook_first_class" "first-class value")))
 
   ;; Compile hook fixture name from source src with ACR entry at tier (O1/O2) and return "" when acr-pass rejects it with
-  ;; needle and leaves no ELF, else the failure detail (in the AArch64 runner's ELF naming and head-diag policy when a64).
+  ;; needle and leaves no ELF, else the failure detail (in the AArch64 runner's ELF naming when a64).
   (def hook-negative-one ((acr-comp str) (work-dir str) (name str) (src str) (needle str) (entry str) (tier str) (a64 bool))
     -> str (!io !fs !exec)
     (let* ((out-elf (sh/path-join work-dir (cat name "_" tier (if a64 "_a64" "") "_should_not_exist")))
@@ -208,7 +204,7 @@
                (fx>= (string-find diag needle 0) 0))
         ""
         (cat tier ": rc=" (str rc) " elf_exists=" (if elf-exists "true" "false") " expected \"" needle "\" "
-             (if a64 (head-diag (at res 1) (at res 2)) (short-diag (at res 1) (at res 2)))))))
+             (short-diag (at res 1) (at res 2))))))
 
   ;; Script argv after the program name, minus one leading `--` (alien-run and make pass options after it).
   (def script-args () -> (list str) !io

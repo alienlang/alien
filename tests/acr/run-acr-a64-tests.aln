@@ -13,7 +13,7 @@
 (import testkit :as tk)
 (import acr_fixture_registry :as reg)
 (import acr_runner_helpers :only (mk-tally record-pass record-fail record-skip record-subskips shard-own-p shard-next
-                                  parse-shard-spec resolve-tool head-diag timed-exec script-args hook-negative-cases
+                                  parse-shard-spec resolve-tool short-diag timed-exec script-args hook-negative-cases
                                   hook-negative-one fixture-lib-dirs))
 
 (type StrList (list str))
@@ -60,7 +60,7 @@
            (cr (compile-a64-fixture acr-comp entry src bin)))
       (if (not (fx= (at cr 0) 0))
         (record-fail tly (cat "compile " label)
-          (cat "rc=" (str (at cr 0)) " " (head-diag (at cr 1) (at cr 2))))
+          (cat "rc=" (str (at cr 0)) " " (short-diag (at cr 1) (at cr 2))))
         (let* ((rr (run-a64-bin qemu bin extra-args env-pairs tsecs))
                (rc (at rr 0))
                (out (at rr 1))
@@ -71,7 +71,7 @@
               (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
               (record-subskips (record-pass tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out))) label
                                (tk/skip-scan out) 2))
-            (record-fail tly label (cat "rc=" (str rc) " " (head-diag out err)))))))))
+            (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err)))))))))
 
 ;; Run AArch64 fairness ablation proof on t02 comparing preemptive vs --coop under ALIEN_ACR_WORKERS=1.
 ;; Always compiles both ELFs fresh in this shard so a reused --work-dir can never pick up a stale binary.
@@ -88,7 +88,7 @@
                  cp)))
       (if (not (fx= (at cc 0) 0))
         (record-fail tly "aarch64 fairness ablation: compile t02 --coop"
-          (cat "rc=" (str (at cc 0)) " " (head-diag (at cc 1) (at cc 2))))
+          (cat "rc=" (str (at cc 0)) " " (short-diag (at cc 1) (at cc 2))))
         (let* ((env1 (list (cons "ALIEN_ACR_WORKERS" "1")))
                (args (list "--" "200000000"))
                (r-pre (run-a64-bin qemu bin-pre args env1 30))
@@ -110,8 +110,8 @@
                    " ms vs --coop starved (rc=" (str coop-rc) " in " (str (at r-coop 3)) " ms)"))
             (record-fail tly "t02 fairness ablation [aarch64 W=1]"
               (cat "pre-rc=" (str (at r-pre 0)) " coop-rc=" (str coop-rc)
-                   " pre-out=" (head-diag (at r-pre 1) (at r-pre 2))
-                   " coop-out=" (head-diag (at r-coop 1) (at r-coop 2))))))))))
+                   " pre-out=" (short-diag (at r-pre 1) (at r-pre 2))
+                   " coop-out=" (short-diag (at r-coop 1) (at r-coop 2))))))))))
 
 ;; Run the AArch64 compiler selftest (xa-acr-selftest-a64).
 (def- run-a64-selftest ((tly Tally) (acr-comp str)) -> Tally (!io !fs-ro !exec)
@@ -126,7 +126,7 @@
       (if (fx= (at sr 0) 0)
         (record-pass tly (cat "xa-acr-selftest-a64 [" (str ms) " ms] -> " (s/rstrip-nl (at sr 1))))
         (record-fail tly "xa-acr-selftest-a64"
-          (cat "rc=" (str (at sr 0)) " " (head-diag (at sr 1) (at sr 2))))))))
+          (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2))))))))
 
 ;; Verify one forged hook stub fixture is rejected by the AArch64 ACR compile entries at -O1 and -O2. The tally
 ;; already owns the case, because the planner gave each case its own shard slot.
@@ -174,7 +174,7 @@
            (if verbose (print (cat "       " (s/rstrip-nl out))) nil)
            (record-skip tly (cat label " (" (str ms) " ms) -> " (s/rstrip-nl out)))))
         (t
-         (record-fail tly label (cat "rc=" (str rc) " " (head-diag out err))))))))
+         (record-fail tly label (cat "rc=" (str rc) " " (short-diag out err))))))))
 
 ;; Shell step for unshare -Urm: mount a private, empty binfmt_misc instance (namespaced since Linux 6.7), confirm it has
 ;; no qemu-aarch64 entry, then exec the remaining arguments.
@@ -209,7 +209,7 @@
           (if (and (fx= (at res 0) 0) (s/contains out "PASS t64_acr_dwarf_caps"))
             (record-subskips (record-pass tly (cat "t64_acr_dwarf_caps [aarch64 qemu] -> " (s/trim (car (reverse (s/split-lines out))))))
                              "t64_acr_dwarf_caps [aarch64]" (tk/skip-scan out) 2)
-            (record-fail tly "t64_acr_dwarf_caps [aarch64 qemu]" (head-diag out (at res 2)))))))))
+            (record-fail tly "t64_acr_dwarf_caps [aarch64 qemu]" (short-diag out (at res 2)))))))))
 
 ;; Verify AArch64 ELF runtime reachability and execute each specialized variant under QEMU.
 (def- run-a64-tree-shake ((tly Tally) (compiler str) (alien any) (qemu str)) -> Tally (!io !fs-ro !exec)
@@ -228,7 +228,7 @@
             ((and (fx= (at r 0) 0) (s/contains out "PASS t_w13b_tree_shake"))
              (record-subskips (record-pass tly name) name (tk/skip-scan out) 2))
             ((and (fx= (at r 0) 0) (s/contains out "[SKIP]")) (record-skip tly (s/trim out)))
-            (t (record-fail tly name (head-diag out (at r 2))))))))))
+            (t (record-fail tly name (short-diag out (at r 2))))))))))
 
 ;; Compile t73_acr_scale_500k_256w at -O2 and run its 1M-slot TCP handle table (> 4,096 open sockets, close/ABA) and the
 ;; 256-worker ceiling at W=96 under qemu-aarch64.
@@ -242,13 +242,13 @@
                          (list "--file" (fixture-src tly "t73_acr_scale_500k_256w") "--bin" bin)) "")))
       (if (not (fx= (at cc 0) 0))
         (record-fail tly "t73_acr_scale_500k_256w [aarch64 O2 W=96 compile]"
-          (cat "rc=" (str (at cc 0)) " " (head-diag (at cc 1) (at cc 2))))
+          (cat "rc=" (str (at cc 0)) " " (short-diag (at cc 1) (at cc 2))))
         (let ((rr (timed-exec 240 (list (cons "ALIEN_ACR_WORKERS" "96") (cons "T73_SOCKET_PAIRS" "2500")) (list qemu bin))))
           (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "PASS t73_acr_scale_500k_256w"))
             (record-pass tly (cat "t73_acr_scale_500k_256w [aarch64 O2 W=96] (" (str (at rr 3)) " ms) -> "
                                   (s/rstrip-nl (at rr 1))))
             (record-fail tly "t73_acr_scale_500k_256w [aarch64 O2 W=96]"
-              (cat "rc=" (str (at rr 0)) " " (head-diag (at rr 1) (at rr 2))))))))))
+              (cat "rc=" (str (at rr 0)) " " (short-diag (at rr 1) (at rr 2))))))))))
 
 ;; A precompiled single-file fixture step: compile name with the tier (O1/O2) entry, then run it under qemu with args, env
 ;; and a timeout.
