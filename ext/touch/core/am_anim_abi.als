@@ -64,18 +64,6 @@
       (return (f64* (f64* e 2.2250738585072014e-308) (bits->f64 (shl (+ k 2045) 52)))))
     (return (f64* e (bits->f64 (shl (+ k 1023) 52))))))
 
-;; ln x for a finite x > 0: split off the exponent, then the atanh series on [sqrt 1/2, sqrt 2].
-(def- log-pos ((x f64)) -> f64
-  (let* ((tiny i64 (f64-lt x 2.2250738585072014e-308))
-         (u i64 (f64->bits (if (= tiny 1) (f64* x 18014398509481984.0) x)))
-         (e i64 (- (bit-and (shr u 52) 2047) (if (= tiny 1) 1077 1023)))
-         (m f64 (bits->f64 (bit-or (bit-and u 0x000fffffffffffff) 0x3ff0000000000000))))
-    (if (= (f64-gt m 1.4142135623730951) 1)
-      (progn (set! m (f64* m 0.5)) (set! e (+ e 1))))
-    (let ((q f64 (f64/ (f64- m 1.0) (f64+ m 1.0))))
-      (return (f64+ (f64* (i64->f64 e) 0.6931471805599453)
-                    (f64* (f64* 2.0 q) (call-leaf polynomial 16 25 (f64* q q))))))))
-
 ;; sin x and cos x for x >= 0. Past 1e15 the angle carries no phase, so the oscillation reads as unshifted.
 (def- sincos ((x f64)) -> (values f64 f64)
   (if (= (f64-lt x 1.0e15) 0) (return (values 0.0 1.0)))
@@ -260,8 +248,19 @@
     (return 2)))
 
 ;; Decay rate per second for a speed that keeps `decel` of itself each millisecond.
+;; Inline ln decel for a finite decel > 0: split off the exponent, then the atanh series on [sqrt 1/2, sqrt 2], as the
+;; ln in -1000.0 * ln(decel), not the rate itself.
 (def- decay-rate ((decel f64)) -> f64
-  (return (f64* -1000.0 (call-leaf log-pos decel))))
+  (let* ((tiny i64 (f64-lt decel 2.2250738585072014e-308))
+         (u i64 (f64->bits (if (= tiny 1) (f64* decel 18014398509481984.0) decel)))
+         (e i64 (- (bit-and (shr u 52) 2047) (if (= tiny 1) 1077 1023)))
+         (m f64 (bits->f64 (bit-or (bit-and u 0x000fffffffffffff) 0x3ff0000000000000))))
+    (if (= (f64-gt m 1.4142135623730951) 1)
+      (progn (set! m (f64* m 0.5)) (set! e (+ e 1))))
+    (let ((q f64 (f64/ (f64- m 1.0) (f64+ m 1.0))))
+      (let ((ln f64 (f64+ (f64* (i64->f64 e) 0.6931471805599453)
+                          (f64* (f64* 2.0 q) (call-leaf polynomial 16 25 (f64* q q))))))
+        (return (f64* -1000.0 ln))))))
 
 ;; Advance a fling by dt seconds of free decay, or as the spring that brings it back. Returns 1 once it rests.
 (def- fling-step ((s (slice u8 mut)) (dt f64)) -> i64
@@ -474,34 +473,26 @@
 (def am_anim_s_spring_retarget ((eng (slice u8 mut)) (h i64) (target f64)) -> i64
   (let ((off i64 (call-leaf slot-at eng h 1)))
     (if (or (< off 0) (= (call-leaf finite target) 0)) (return 0))
-    (slice-sub fixed eng 0 7192)
-    (slice-sub s fixed (+ 24 (* (bit-and h 63) 112)) 112)
+    (slice-sub s eng off 112)
     (put-f64! s 16 target)
     (return 1)))
-
-;; 1 when a fling's rate, speed limit and, if it has them, bounds and rubber band are valid.
-(def- decay-ok ((cfg (slice u8))) -> i64
-  (if (or (slice-null? cfg) (< (len cfg) 56)) (return 0))
-  (slice-sub fixed cfg 0 56)
-  (let ((ve f64 (load-f64 fixed 8))
-        (lo f64 (load-f64 fixed 16))
-        (hi f64 (load-f64 fixed 24))
-        (dim f64 (load-f64 fixed 32))
-        (coeff f64 (load-f64 fixed 40)))
-    (if (or (= (call-leaf rate-ok (load-f64 fixed 0)) 0)
-            (= (call-leaf finite ve) 0) (= (f64-ge ve 0.0) 0)) (return 0))
-    (if (= (at fixed 48) 0) (return 1))
-    (if (or (= (call-leaf finite lo) 0) (= (call-leaf finite hi) 0) (= (f64-le lo hi) 0)) (return 0))
-    (if (= (at fixed 49) 0) (return 1))
-    (return (if (and (= (call-leaf finite dim) 1) (= (f64-gt dim 0.0) 1)
-                     (= (call-leaf finite coeff) 1) (= (f64-gt coeff 0.0) 1)) 1 0))))
 
 ;; Start a fling from pos at speed vel.
 (def am_anim_s_decay_start ((eng (slice u8 mut)) (node_id i64) (prop_kind i64) (value_format i64)
                           (pos f64) (vel f64) (cfg (slice u8))) -> i64
-  (if (or (= (call-leaf start-ok eng pos vel pos) 0) (= (call-leaf decay-ok cfg) 0)) (return 65535))
-  (let* ((bounce i64 (if (= (at cfg 49) 0) 0 2))
-         (flags i64 (if (= (at cfg 48) 0) 0 (+ bounce 1)))
+  (if (= (call-leaf start-ok eng pos vel pos) 0) (return 65535))
+  (if (or (slice-null? cfg) (< (len cfg) 56)) (return 65535))
+  (slice-sub fixed cfg 0 56)
+  (if (or (= (call-leaf rate-ok (load-f64 fixed 0)) 0)
+          (= (call-leaf finite (load-f64 fixed 8)) 0) (= (f64-ge (load-f64 fixed 8) 0.0) 0)) (return 65535))
+  (if (!= (at fixed 48) 0)
+    (if (or (= (call-leaf finite (load-f64 fixed 16)) 0) (= (call-leaf finite (load-f64 fixed 24)) 0)
+            (= (f64-le (load-f64 fixed 16) (load-f64 fixed 24)) 0)) (return 65535)))
+  (if (and (!= (at fixed 48) 0) (!= (at fixed 49) 0))
+    (if (or (= (call-leaf finite (load-f64 fixed 32)) 0) (= (f64-gt (load-f64 fixed 32) 0.0) 0)
+            (= (call-leaf finite (load-f64 fixed 40)) 0) (= (f64-gt (load-f64 fixed 40) 0.0) 0)) (return 65535)))
+  (let* ((bounce i64 (if (= (at fixed 49) 0) 0 2))
+         (flags i64 (if (= (at fixed 48) 0) 0 (+ bounce 1)))
          (h i64 (call-leaf claim eng node_id 2 prop_kind value_format flags pos vel pos)))
     ;; The slot keeps the six f64 fields, which lead AmDecayConfig.
     (return (if (= h 65535) h (call-leaf keep eng h 0 cfg 48)))))
