@@ -117,14 +117,14 @@
   ;; The u60 LSN in the 8-byte lane at off, or -1 if its high bits are set; integer reads only, no allocation.
   (def- lane-lsn ((raw str) (off i64)) -> i64
     (let ((hi (bytes-u32-at raw (fx+ off 4))))
-      (if (fx>= hi 268435456) -1 (fx+ (bytes-u32-at raw off) (fx* hi 4294967296)))))
+      (if (fx>= hi 268435456) -1 (fx+ (bytes-u32-at raw off) (fxshl hi 32)))))
 
   ;; Bytes followed by their little-endian CRC32C have residue 1214729159.
   ;; Check the full header against that residue before interpreting its fields.
   (def adml-header-decode ((raw str)) -> (res/Result LogHeader str)
     (cond
       ((fx< (len raw) (ADML-HEADER-BYTES)) (res/Err "truncated header"))
-      ((not (string-eq-at raw 0 "ADML")) (res/Err "bad magic"))
+      ((not (fx= (bytes-u32-at raw 0) 1280132161)) (res/Err "bad magic"))
       ((not (fx= (bytes-u32-at raw 4) (ADML-VERSION))) (res/Err "unsupported version"))
       ((not (fx= (crc32c-str 0 raw 0 36) 1214729159)) (res/Err "header CRC mismatch"))
       (t (let ((seq (lane-lsn raw 8)) (first (lane-lsn raw 24)))
@@ -162,21 +162,26 @@
             ((fx= lsn expected) (values n hcrc 0))
             (t (values 0 0 -5)))))))
 
+  ;; Check the shared frame opening, returning the payload length, header CRC and a tag.
+  ;; The tag is zero on success, -1 for short input, -2 for a clean end, or an error tag below -2.
+  (def- frame-head-at ((raw str) (off i64) (seed i64) (expected i64)) -> (values i64 i64 i64)
+    (let ((rlen (string-length raw)))
+      (cond
+        ((or (fx< (fxor off seed) 0) (fx> off rlen) (not (adml-lsn-valid-p expected))) (values 0 0 -3))
+        ((fx= off rlen) (values 0 0 -2))
+        ((fx< (fx- rlen off) 20) (values 0 0 -1))
+        (t (bind (n hcrc bad) (check-head raw off seed expected) (values n hcrc bad))))))
+
   ;; Return the next offset, -1 for short input, -2 for clean end, or an error tag below -2.
   (def- frame-boundary ((raw str) (off i64) (seed i64) (expected i64)) -> i64
-    (let ((rlen (len raw)))
-      (cond
-        ((or (fx< (fxor off seed) 0) (fx> off rlen) (not (adml-lsn-valid-p expected))) -3)
-        ((fx= off rlen) -2)
-        ((fx< (fx- rlen off) 20) -1)
-        (t (bind (n hcrc bad) (check-head raw off seed expected)
-             (if (fx< bad 0)
-               bad
-               (let* ((start (fx+ off 20)) (end (fx+ start n)))
-                 (cond
-                   ((fx> (fx+ end 4) rlen) -1)
-                   ((not (fx= (bytes-u32-at raw end) (crc32c-str hcrc raw start n))) -6)
-                   (t (fx+ end 4))))))))))
+    (bind (n hcrc bad) (frame-head-at raw off seed expected)
+      (if (fx< bad 0)
+        bad
+        (let* ((start (fx+ off 20)) (end (fx+ start n)))
+          (cond
+            ((fx> (fx+ end 4) (len raw)) -1)
+            ((not (fx= (bytes-u32-at raw end) (crc32c-str hcrc raw start n))) -6)
+            (t (fx+ end 4)))))))
 
   ;; Map an invalid-frame tag to the wire diagnostic, preserving header-first priority.
   (def- frame-error ((tag i64)) -> str
@@ -186,18 +191,13 @@
           (t "frame header invalid")))
 
   ;; Skip the frame at off by its header alone, for frames at or below the checkpoint cut.
-  ;; Uses the same negative boundary sentinels as frame-boundary.
+  ;; Uses the same negative boundary sentinels as frame-boundary, with every bad header reported as -3.
   (def- skip-at ((raw str) (off i64) (seed i64) (expected i64)) -> i64
-    (let ((rlen (len raw)))
+    (bind (n _hcrc bad) (frame-head-at raw off seed expected)
       (cond
-        ((or (fx< (fxor off seed) 0) (fx> off rlen) (not (adml-lsn-valid-p expected))) -3)
-        ((fx= off rlen) -2)
-        ((fx< (fx- rlen off) 20) -1)
-        (t (bind (n _hcrc bad) (check-head raw off seed expected)
-             (if (fx< bad 0)
-               -3
-               (let ((end (fx+ off (fx+ n 24))))
-                 (if (fx> end rlen) -1 end))))))))
+        ((fx< bad -2) -3)
+        ((fx< bad 0) bad)
+        (t (let ((end (fx+ off (fx+ n 24)))) (if (fx> end (len raw)) -1 end))))))
 
   ;; Materialize frame metadata once the header and payload have been verified.
   (def- decoded-frame ((raw str) (off i64) (end i64) (lsn i64)) -> Frame
