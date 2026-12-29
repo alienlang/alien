@@ -1,0 +1,140 @@
+;;; ADML header and frame bytes, damage, size limits and trailers.
+
+(module native_core_kit.log_case_frames
+  (import result :as res)
+  (import db_mobile.log :as lg)
+  (import native_core_kit.log_case_kit)
+  (export g-header g-frame g-decode g-limit g-frame-trailer g-gap-payload g-gap-seed g-gap-lsn g-gap-frame20)
+
+  ;; Value of one hexadecimal digit byte.
+  (def- hex-digit ((c i64)) -> i64 (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87))))
+
+  ;; Decode a lowercase hexadecimal string into bytes.
+  (def- unhex ((h str)) -> str (unhex-loop h 0 ""))
+
+  ;; Decode two hex digits at a time from position i.
+  (def- unhex-loop ((h str) (i i64) (acc str)) -> str
+    (if (fx>= i (len h)) acc
+      (unhex-loop h (fx+ i 2) (cat acc (bytes-byte (fx+ (fx* 16 (hex-digit (at h i))) (hex-digit (at h (fx+ i 1)))))))))
+
+  ;; Re-seal a header after editing its bytes 0..32 (recompute its CRC).
+  (def- reseal-header ((h str)) -> str (cat (sub h 0 32) (bytes-u32 (bytes-crc32c h 0 32))))
+
+  ;; Group 1: golden header bytes, round trip, and every header rejection (version, CRC, field ranges, salt).
+  (def g-header () -> bool
+    (let* ((h (header 3 (salt-a) 7)))
+      (and (equal h (unhex "41444d4c01000000030000000000000053414c542d41414107000000000000002ffa68b9"))
+           (ok-with (lg/adml-header-decode h)
+             (lambda (hd) (and (fx= (lg/logheader-seq hd) 3) (equal (lg/logheader-salt hd) (salt-a))
+                               (fx= (lg/logheader-first-lsn hd) 7)))) (res/err-p (lg/adml-header-encode 3 "short" 7))
+           (res/err-p (lg/adml-header-encode 3 "SALT-AAAX" 7)) (res/err-p (lg/adml-header-encode 0 (salt-a) 7))
+           (res/err-p (lg/adml-header-encode 3 (salt-a) 0))
+           (all-of (list (sub h 0 35) (poke h 0 88) (flip h 17) (flip h 33) (reseal-header (poke h 15 255))
+                         (reseal-header (poke h 31 255)) (reseal-header (cat (sub h 0 8) (bytes-u64 0) (sub h 16 36)))
+                         (reseal-header (cat (sub h 0 24) (bytes-u64 0) (sub h 32 36))))
+             (lambda (row) (res/err-p (lg/adml-header-decode row))))
+           (equal (lg/adml-header-decode (reseal-header (poke h 4 2))) (res/Err "unsupported version")))))
+
+  ;; True iff opcodes op..5 each encode and decode with their own value.
+  (def- all-ops-round-trip ((op i64)) -> bool
+    (if (fx> op 5) t
+      (and (match (lg/adml-next (frame (salt-a) op 7 "p") 0 (salt-a) 7)
+             ((lg/NextFrame fr) (fx= (lg/frame-opcode fr) op))
+             (_ nil)) (all-ops-round-trip (fx+ op 1)))))
+
+  ;; Group 2: golden frame bytes and a round trip with opcode, LSN, payload and byte range.
+  (def g-frame () -> bool
+    (let* ((f (frame (salt-a) (lg/ADML-OP-SYNC-MERGE) 42 "payload")))
+      (and (equal f (unhex "07000000030000002a0000000000000064647b787061796c6f61648fcec662"))
+           (match (lg/adml-next f 0 (salt-a) 42)
+             ((lg/NextFrame fr)
+              (and (fx= (lg/frame-opcode fr) (lg/ADML-OP-SYNC-MERGE)) (fx= (lg/frame-lsn fr) 42)
+                   (equal (lg/adml-frame-payload f fr) "payload") (fx= (lg/frame-start fr) 0)
+                   (fx= (lg/frame-end fr) (len f))))
+             (_ nil)) (res/ok-p (lg/adml-frame-encode (salt-a) (lg/ADML-OP-GROUP) 1 "")) (fx= (lg/ADML-OP-WRITE) 1)
+           (fx= (lg/ADML-OP-MIGRATE) 2) (fx= (lg/ADML-OP-SYNC-MERGE) 3) (fx= (lg/ADML-OP-GROUP) 4)
+           (fx= (lg/ADML-OP-CHECKPOINT-MARKER) 5) (all-ops-round-trip 1)
+           (res/err-p (lg/adml-frame-encode "SALT-AA" 1 1 "x")) (res/err-p (lg/adml-frame-encode "SALT-AAAX" 1 1 "x"))
+           (res/err-p (lg/adml-frame-encode (salt-a) 0 1 "x")) (res/err-p (lg/adml-frame-encode (salt-a) 6 1 "x"))
+           (res/err-p (lg/adml-frame-encode (salt-a) 1 0 "x"))
+           (match (lg/adml-next f (len f) (salt-a) 43) ((lg/NextEnd) t) (_ nil)))))
+
+  ;; Group 3: salt and LSN binding, damage detection, short input, and invalid decoder arguments.
+  (def g-decode () -> bool
+    (let* ((f (frame (salt-a) (lg/ADML-OP-WRITE) 5 "abc")))
+      (and (invalid-at f 0 (salt-b) 5) (invalid-at f 0 (salt-a) 6) (invalid-at (flip f 21) 0 (salt-a) 5)
+           (invalid-at (flip f 1) 0 (salt-a) 5)
+           (match (lg/adml-next (sub f 0 19) 0 (salt-a) 5) ((lg/NextShort) t) (_ nil))
+           (match (lg/adml-next (sub f 0 (fx- (len f) 1)) 0 (salt-a) 5) ((lg/NextShort) t) (_ nil))
+           (invalid-at f -1 (salt-a) 5) (invalid-at f (fx+ (len f) 1) (salt-a) 5) (invalid-at f 0 "" 5)
+           (invalid-at f 0 "SALT-AAAX" 5)
+           (let ((a (frame (salt-a) 1 10 "abc")) (b (frame (salt-b) 2 20 "xyz")))
+             (invalid-at (cat (sub a 0 20) (sub b 20 (len b))) 0 (salt-a) 10))
+           (invalid-at (raw-frame (salt-a) 1 1 (bytes-u64 0) "x") 0 (salt-a) 0)
+           (invalid-at (raw-frame (salt-a) 1 9 (bytes-u64 5) "x") 0 (salt-a) 5)
+           (invalid-at (raw-frame (salt-a) 1 1 (cat (bytes-u32 5) (bytes-u32 4026531840)) "x") 0 (salt-a) 5))))
+
+  ;; Group 4: the frame-size limit of 3.5 MiB, overhead included, on encode and on decode.
+  (def g-limit () -> bool
+    (let* ((max-payload (fx- (lg/ADML-MAX-FRAME-BYTES) (lg/ADML-FRAME-OVERHEAD)))
+           (oversized-head (raw-frame (salt-a) (fx+ max-payload 1) 1 (bytes-u64 1) "")))
+      (and (fx= (lg/ADML-MAX-FRAME-BYTES) 3670016) (fx= (lg/ADML-MAX-LOG-BYTES) 16777216)
+           (fx= (lg/ADML-HEADER-BYTES) 36) (fx= (lg/ADML-FRAME-OVERHEAD) 24)
+           (match (lg/adml-next (frame (salt-a) 1 1 (xs max-payload)) 0 (salt-a) 1)
+             ((lg/NextFrame fr) (fx= (lg/frame-end fr) 3670016))
+             (_ nil)) (match (lg/adml-next (frame (salt-a) 1 1 "") 0 (salt-a) 1)
+                        ((lg/NextFrame fr) (fx= (lg/frame-end fr) 24))
+                        (_ nil)) (res/ok-p (lg/adml-frame-encode (salt-a) 1 1 (xs max-payload)))
+           (res/err-p (lg/adml-frame-encode (salt-a) 1 1 (xs (fx+ max-payload 1))))
+           (invalid-at oversized-head 0 (salt-a) 1)
+           (match (lg/adml-next (raw-frame (salt-a) max-payload 1 (bytes-u64 1) "") 0 (salt-a) 1)
+             ((lg/NextShort) t)
+             (_ nil)))))
+
+  ;; Group 13: ADML frame trailer alone must be rejected while header, payload and LSN stay intact.
+  (def g-frame-trailer () -> bool
+    (let* ((f (frame (salt-a) (lg/ADML-OP-WRITE) 5 "abc")) (bad (flip f (fx- (len f) 1)))
+           (log (log-a 1 (list "one" "two"))) (badlog (flip log (fx- (len log) 1))))
+      (and (not (invalid-at f 0 (salt-a) 5)) (invalid-at bad 0 (salt-a) 5)
+           (equal (scan-error badlog 0 2 -1) "log-corrupt: frame CRC mismatch"))))
+
+  ;; Group 14: a payload ending exactly at the raw end must still return, the full frame must too.
+  (def g-gap-payload () -> bool
+    (let* ((f (frame (salt-a) 3 42 "payload")))
+      (match (lg/adml-next f 0 (salt-a) 42)
+        ((lg/NextFrame fr)
+         (and (equal (lg/adml-frame-payload f fr) "payload")
+              (equal (lg/adml-frame-payload (sub f 0 27) fr) "payload")
+              (equal (lg/adml-frame-payload "" fr) "")
+              (fx= (lg/frame-end fr) (len f))))
+        (_ nil))))
+
+  ;; Group 16: a seed 0 frame must stay invalid under an empty salt, the salted one decodes.
+  (def g-gap-seed () -> bool
+    (let* ((f (frame (salt-a) 1 5 "x")) (f0 (raw-seed-frame 1 1 (bytes-u64 5) "x")))
+      (and (match (lg/adml-next f 0 (salt-a) 5) ((lg/NextFrame _) t) (_ nil))
+           (match (lg/adml-next f 0 "" 5) ((lg/NextInvalid r)
+                                          (equal r "frame header invalid")) (_ nil))
+           (match (lg/adml-next f0 0 "" 5) ((lg/NextInvalid r)
+                                           (equal r "frame header invalid")) (_ nil))
+           (match (lg/adml-next f0 0 (salt-a) 5) ((lg/NextInvalid _) t) (_ nil)))))
+
+  ;; Group 17: a stored LSN above the expected one is nonconsecutive, the matching LSN must decode.
+  (def g-gap-lsn () -> bool
+    (let* ((f (frame (salt-a) 1 10 "a"))
+           (gap (cat (log-a 1 (list "a")) (frame (salt-a) 1 3 "c")))
+           (oklog (log-a 1 (list "a" "b"))))
+      (and (match (lg/adml-next f 0 (salt-a) 10) ((lg/NextFrame fr)
+                                                  (fx= (lg/frame-lsn fr) 10)) (_ nil))
+           (match (lg/adml-next f 0 (salt-a) 5) ((lg/NextInvalid r)
+                                                (equal r "nonconsecutive LSN")) (_ nil))
+           (equal (scan-x oklog 0 2 -1 nil 10) (ok-clean (len oklog)))
+           (equal (scan-x gap 0 3 -1 nil 10) "log-corrupt: nonconsecutive LSN"))))
+
+  ;; Group 18: a 20 byte header with a bad CRC is invalid, the same 20 byte header alone is short.
+  (def g-gap-frame20 () -> bool
+    (let* ((f (frame (salt-a) 1 5 "abc")) (h20 (sub f 0 20)) (bad20 (flip h20 1)))
+      (and (match (lg/adml-next h20 0 (salt-a) 5) ((lg/NextShort) t) (_ nil))
+           (match (lg/adml-next bad20 0 (salt-a) 5) ((lg/NextInvalid r)
+                                                    (equal r "frame header CRC mismatch")) (_ nil)))))
+)

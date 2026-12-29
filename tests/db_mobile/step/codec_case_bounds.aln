@@ -1,0 +1,160 @@
+;;; ASCII spans, i61 bytes, row ends and offset guards.
+
+(module step.codec_case_bounds
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.scalar :as sc)
+  (import db_mobile.codec :as cd)
+  (import step.codec_case_kit)
+  (import step.codec_case_migrate :only (admm-roundtrip-p))
+  (export g-wire-boundaries g-boundary-mutation-gaps g-bounds-wrap-guards)
+
+  ;; 24-byte string of 0x7F (highest ASCII) with the byte at p replaced by hi (p = 24 leaves it all ASCII).
+  (def- span-probe ((p i64) (hi i64) (k i64) (sb !strbuf)) -> str
+    (if (fx>= k 24) (strbuf-to-str sb) (span-probe p hi (fx+ k 1) (strbuf-push-byte! sb (if (fx= k p) hi 127)))))
+
+  ;; Every span [i,end) of s is ASCII exactly when the high byte at p lies outside it.
+  (def- span-sweep ((s str) (p i64) (i i64) (end i64)) -> bool
+    (cond ((fx> i 24) t)
+      ((fx> end 24) (span-sweep s p (fx+ i 1) (fx+ i 1)))
+      (t (and (equal (sc/dbm-ascii-span-p s i end) (or (fx< p i) (fx>= p end))) (span-sweep s p i (fx+ end 1))))))
+
+  ;; All high-byte positions across empty, short and word-boundary spans.
+  (def- ascii-spans-ok ((p i64)) -> bool
+    (or (fx> p 24) (and (span-sweep (span-probe p 128 0 (strbuf-new 24)) p 0 0)
+                        (span-sweep (span-probe p 255 0 (strbuf-new 24)) p 0 0) (ascii-spans-ok (fx+ p 1)))))
+
+  ;; A high byte in the second 16-byte scan block (offsets 16..23) ends a span crossing it.
+  (def- second-block-span-ok ((p i64)) -> bool
+    (or (fx> p 23)
+        (let ((s (set-b (rep-str "a" 66 (strbuf-new 66)) p 200)))
+          (and (sc/dbm-ascii-span-p s 0 p)
+               (not (sc/dbm-ascii-span-p s 0 24))
+               (not (sc/dbm-ascii-span-p s p 32))
+               (second-block-span-ok (fx+ p 1))))))
+
+  ;; Check both sides of the finder threshold with high bytes inside and past the slice.
+  (def- long-ascii-spans-ok () -> bool
+    (let* ((word "abcdefghijklmnop") (half (cat word word)) (ascii (cat half half)) (bad (bytes-byte 255))
+           (suffix (cat "a" ascii bad half half))
+           (split (cat "a" ascii (bytes-byte 195) (bytes-byte 169) bad half half)))
+      (and (sc/dbm-ascii-span-p suffix 0 64) (sc/dbm-ascii-span-p suffix 0 65) (not (sc/dbm-ascii-span-p suffix 0 66))
+           (sc/dbm-ascii-span-p split 0 65) (not (sc/dbm-utf8-range-p split 0 66)) (sc/dbm-utf8-range-p split 0 67)
+           (not (sc/dbm-utf8-range-p split 0 68)))))
+
+  ;; Every possible top byte: only sign-extended i61 values may decode, including at unaligned offsets.
+  (def- i61-high-bytes-ok ((hi i64) (lo i64) (tail str)) -> bool
+    (or (fx= hi 256)
+        (let* ((valid (or (fx< hi 16) (fx>= hi 240)))
+               (raw (cat "x" tail (bytes-byte hi) "suffix")))
+          (bind (n ok) (cd/read-i61 raw 1)
+                (and (equal valid ok)
+                     (fx= n (if valid (fx+ lo (fx* (if (fx< hi 16) hi (fx- hi 256)) 72057594037927936)) 0))
+                     (i61-high-bytes-ok (fx+ hi 1) lo tail))))))
+
+  ;; Decode a whole row payload: a little-endian u16 column count, then raw value bytes.
+  (def- dec-row ((nc i64) (vals str)) -> (res/Result (vec dbt/DbVal) cd/CodecErr)
+    (let ((raw (cat (sub (bytes-u32 nc) 0 2) vals))) (cd/dec-row-vals raw 0 (len raw))))
+
+  ;; Invalid counts must be rejected even when the payload contains exactly that many valid null values.
+  (def- row-count-bounds-ok () -> bool
+    (let* ((max-cols (val/MAX-COLS)) (over (fx+ max-cols 1)) (vals (bytes-from-tvec (u8-vec-make over 0) 0 over)))
+      (and (err= (dec-row 0 "") 3)
+           (ok-with (dec-row max-cols (sub vals 0 max-cols)) (lambda (vs) (fx= (vec-len vs) max-cols)))
+           (err= (dec-row over vals) 3))))
+
+  ;; A row payload must hold exactly its columns: valid rows decode; missing values, trailing bytes and a bad last value fail.
+  (def- row-ends-ok () -> bool
+    (let* ((b0 (bytes-byte 0)) (tru (cat (bytes-byte 3) (bytes-byte 1))) (bad-bool (cat (bytes-byte 3) (bytes-byte 2))))
+      (and (row-count-bounds-ok) (ok-with (dec-row 1 b0) (lambda (vs) (equal vs (vec (dbt/DbNull)))))
+           (ok-with (dec-row 2 (cat b0 tru)) (lambda (vs) (equal vs (vec (dbt/DbNull) (dbt/DbBool t)))))
+           (all-of (list (cons 1 "") (cons 2 b0) (cons 1 (cat b0 b0)) (cons 2 (cat b0 tru b0))
+                         (cons 2 (cat b0 (bytes-byte 9))) (cons 2 (cat b0 bad-bool)))
+             (lambda (row) (err= (dec-row (car row) (cdr row)) 3))))))
+
+  ;; Group 5: 61-bit fixnum wraparound and negative/OOB offset guards on codec and scalar range validators.
+  (def g-bounds-wrap-guards () -> bool
+    (let ((fxmax 1152921504606846975))
+      (and (not (cd/adsm-v2-chunks-valid-p "abcdefgh" (fx- fxmax 3) 8 1))
+           (not (cd/adsm-v2-chunks-valid-p "abcdefgh" -4 8 1)) (not (cd/adsm-v2-chunks-valid-p "abcdefgh" 0 100 1))
+           (res/err-p (cd/dec-row-vals "abcdefgh" (fx- fxmax 1) 8)) (res/err-p (cd/dec-row-vals "abcdefgh" -2 8))
+           (res/err-p (cd/dec-row-vals "abcdefgh" 0 100)) (row-ends-ok) (not (sc/dbm-utf8-range-p "abcd" -1 4))
+           (not (sc/dbm-utf8-range-p "abcd" 0 100)) (not (sc/dbm-utf8-range-p "abcd" 3 1))
+           (sc/dbm-utf8-range-p "abcd" 0 4) (ascii-spans-ok 0) (second-block-span-ok 16)
+           (long-ascii-spans-ok) (sc/dbm-ascii-span-p "" 0 0)
+           (i61-high-bytes-ok 0 12345678901234567 (sub (bytes-u64 12345678901234567) 0 7))
+           (all-of (list (dbt/DB-I61-MIN) -8589934593 -1 0 4294967297 fxmax)
+             (lambda (n) (equal (strbuf-to-str (cd/push-i61! (strbuf-new 8) n)) (bytes-u64 n))))
+           (equal (strbuf-to-str (cd/push-u16! (strbuf-new 2) -258)) (sub (bytes-u64 -258) 0 2))
+           (fx= (cd/u16-at (bytes-u32 16909060) 1) 515)
+           (bind (_ ok1) (cd/read-i61 "abc" 0) (not ok1)) (bind (_ ok2) (cd/read-i61 "12345678" -1) (not ok2))
+           (bind (_ ok3) (cd/read-i61 "12345678" 1) (not ok3)) (bind (_ ok4) (cd/read-i61 "12345678" fxmax) (not ok4))
+           (bind (v5 ok5) (cd/read-i61 (cat (bytes-u32 42) (bytes-u32 0)) 0) (and ok5 (fx= v5 42))))))
+
+  ;; Pin exact table ID limits, the middle ADMM padding byte and the signed-zero wire boundary.
+  (def g-wire-boundaries () -> bool
+    (let* ((max-tid 2147483647) (over-tid 2147483648)
+           (row (mk-row2 42 "limit")) (put-ops (list (cd/OpPut max-tid row)))
+           (schema (ok-str (cd/adsc-encode 1 nil)))
+           (migration (ok-str (cd/admm-encode t max-tid schema)))
+           (zero-row (dbt/make-dbrow 1 (vec (dbt/DbReal 0.0))))
+           (zero (ok-str (cd/admw-encode (list (cd/OpPut 1 zero-row)))))
+           ;; The last eight bytes of this one-column record hold the little-endian f64 bits.
+           (neg-zero (set-b zero (fx- (len zero) 1) 128))
+           (neg-subnormal (set-b neg-zero (fx- (len zero) 8) 1)))
+      (and
+        (ok-with (cd/admw-encode put-ops)
+          (lambda (raw)
+            (let ((over (cat (sub raw 0 13) (bytes-u32 over-tid) (sub raw 17 (len raw)))))
+              (and (fx= (bytes-u32-at raw 13) max-tid)
+                   (ok-with (cd/admw-decode raw) (lambda (ops) (equal ops put-ops)))
+                   (err= (cd/admw-decode over) 3)))))
+        (err= (cd/admw-encode (list (cd/OpPut over-tid row))) 1)
+        (admm-roundtrip-p t max-tid schema)
+        (err= (cd/admm-encode t over-tid schema) 1)
+        (err= (cd/admm-decode (cat (sub migration 0 12) (bytes-u32 over-tid) schema)) 3)
+        ;; Offset 10 is the second of three padding bytes after the rebuild flag.
+        (fx= (char-code-at migration 10) 0)
+        (err= (cd/admm-decode (set-b migration 10 1)) 3)
+        (ok-with (cd/admw-decode neg-subnormal)
+          (lambda (ops) (equal (ok-str (cd/admw-encode ops)) neg-subnormal)))
+        (err= (cd/admw-decode neg-zero) 3))))
+
+  ;; Group 9: boundary and damaged-record faults that the other groups miss. Each damaged case
+  ;; sits beside the valid record it came from, so a blanket rejection cannot pass either.
+  (def g-boundary-mutation-gaps () -> bool
+    (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell))
+           (adsc (ok-str (cd/adsc-encode 2 (list t1))))
+           (admm (ok-str (cd/admm-encode t 1 adsc)))
+           (empty (ok-str (cd/adsc-encode 1 nil)))
+           (ckpt (ok-str (cd/adrs-encode empty nil)))
+           (r0 (mk-row2 0 "zero")) (r1 (mk-row2 1 "stale")) (r200 (mk-row2 200 "sparse"))
+           (cv (let ((v (vec-make 64 nil))) (vec-set v 0 r0)))
+           (chunks (put (map) 0 cv)) (delta (put (put (map) 1 r1) 200 r200)))
+      (and ;; Byte 47 is the first column's nullable byte, just before its limit flags at 48.
+           (err= (cd/adsc-decode adsc) 0)
+           (fx= (char-code-at adsc 47) 0)
+           (err= (cd/adsc-decode (set-b adsc 47 2)) 3)
+           ;; A delete may name the largest table id, and the record comes back unchanged.
+           (ok-with (cd/admw-encode (list (cd/OpDel 2147483647 42)))
+             (lambda (raw)
+               (ok-with (cd/admw-decode raw)
+                 (lambda (ops) (equal ops (list (cd/OpDel 2147483647 42)))))))
+           (err= (cd/admw-encode (list (cd/OpDel 2147483648 42))) 1)
+           ;; The third ADMM padding byte matters as much as the first two.
+           (err= (cd/admm-decode admm) 0)
+           (err= (cd/admm-decode (set-b admm 11 1)) 3)
+           ;; An empty schema is the shortest ADSC, and an empty checkpoint around it is valid.
+           (fx= (len empty) 14) (fx= (len ckpt) 30)
+           (ok-with (cd/adrs-decode ckpt)
+             (lambda (p) (and (equal (cd/adrspayload-schema-bytes p) empty)
+                              (null (cd/adrspayload-table-rows p)))))
+           (err= (cd/adrs-decode (cat ckpt "X")) 3)
+           (err= (cd/adrs-decode (sub ckpt 0 29)) 3)
+           ;; A dense chunk owns its whole range. An empty slot there is a deletion, so a
+           ;; stale sparse row for the same key must not bring the row back.
+           (equal (cd/delta-lookup delta chunks 0) r0)
+           (null (cd/delta-lookup delta chunks 1))
+           (not (cd/delta-has delta chunks 1))
+           (equal (cd/delta-lookup delta chunks 200) r200)))))

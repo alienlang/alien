@@ -1,0 +1,131 @@
+;;; ADSC schema round trips and the faults that only exact comparisons see.
+
+(module step.codec_case_schema
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.log :as lg)
+  (import db_mobile.codec :as cd)
+  (import step.codec_case_kit)
+  (export g-adsc g-mutation-gaps g-l435-mutation-gaps)
+
+  ;; Group 1: ADSC v1 complete schema round-trip (local + synced), canonical sorting, distinct local bytes, rejections.
+  (def g-adsc () -> bool
+    (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell)) (t2a (mk-local-tbl 2 "cache_a"))
+           (t2b (mk-local-tbl 2 "cache_b")) (b1 (ok-str (cd/adsc-encode 1 (list t2a t1))))
+           (b1-sorted (ok-str (cd/adsc-encode 1 (list t1 t2a)))) (b2 (ok-str (cd/adsc-encode 1 (list t1 t2b))))
+           (b-one (ok-str (cd/adsc-encode 1 (list t1)))) (t1-body (sub b-one 14 (len b-one)))
+           (b-dup-tid (cat (set-b (sub b-one 0 14) 12 2) (cat t1-body t1-body)))
+           ;; Mutate col 0 flags in b-one from 2 (has-int-range) to 6 (bit2 set, preserving int-range layout):
+           ;; hdr(14)+tid(4)+name(7)+tver(4)+pk(4)+gran(1)+ext(2)+nc(2)+cid(4)+cname(4)+ty(1)+null(1) = offset 48!
+           (b-bad-flag (set-b b-one 48 6))
+           ;; Mutate index `ordered` byte near end of b-one (len - 6) to 2 (invalid bool):
+           (b-bad-idx (set-b b-one (fx- (len b-one) 6) 2))
+           ;; Syntactically valid ADSC whose schema fails val/schema-fingerprint (duplicate table name across tid 1 & 2):
+           (t1-dupname (cat (sub b-one 0 12) (cat (bytes-byte 2) (cat (bytes-byte 0) (cat t1-body (set-b t1-body 0 2)))))))
+      (and (fx= (cd/codec-err-code (cd/CodecBadArg)) 1) (fx= (cd/codec-err-code (cd/CodecSchemaErr)) 2)
+           (fx= (cd/codec-err-code (cd/CodecBadPayload)) 3) (fx> (len (cd/codec-err-msg (cd/CodecBadPayload))) 5)
+           (equal (cd/u60-to-dec 0) "0") (equal (cd/u60-to-dec (dbt/DB-U60-MAX)) "1152921504606846975")
+           (fx= (cd/add-u60 (dbt/DB-U60-MAX) 1) -1) (fx= (cd/add-u60 -1 5) -1) (fx= (cd/mul-u60 (dbt/DB-U60-MAX) 2) -1)
+           (fx= (cd/mul-u60 0 (dbt/DB-U60-MAX)) 0) (fx= (cd/mul-u60 100 17) 1700) (equal b1 b1-sorted)
+           (not (equal b1 b2))
+           (ok-with (cd/adsc-decode b1)
+             (lambda (sc) (and (fx= (cd/adscpayload-schema-version sc) 1) (fx= (len (cd/adscpayload-tables sc)) 2)
+                               (equal (ok-str (cd/adsc-encode 1 (cd/adscpayload-tables sc))) b1))))
+           (err= (cd/adsc-encode 0 (list t1)) 1) (err= (cd/adsc-decode "short") 3)
+           (err= (cd/adsc-decode (cat "BADS" (sub b1 4 (len b1)))) 3) (err= (cd/adsc-decode (set-b b1 4 2)) 3)
+           (err= (cd/adsc-decode (cat b1 "X")) 3) (err= (cd/adsc-decode b-dup-tid) 3)
+           (err= (cd/adsc-decode b-bad-flag) 3) (err= (cd/adsc-decode b-bad-idx) 3) (err= (cd/adsc-decode t1-dupname) 2)
+           (err= (cd/admm-encode t 1 t1-dupname) 2) (err= (cd/admm-encode t 1 b-bad-flag) 3)
+           (err= (cd/admm-encode t 0 t1-dupname) 1))))
+
+  ;; Local table with a unique unordered index before a plain ordered one.
+  (def- mk-indexed-tbl () -> val/MobileTable
+    (let* ((mt (mk-local-tbl 1 "notes")) (lims (val/mobiletable-limits mt))
+           (cols (dbt/tableschema-cols (val/mobiletable-schema mt)))
+           (u (dbt/make-indexdef "u_note" "note" nil)) (o (dbt/make-indexdef "o_score" "score" t))
+           (sch (dbt/make-tableschema 1 "notes" 1 "id" cols (list u o) 'local))
+           (mis (list (val/make-mobileindex u t 1) (val/make-mobileindex o nil 2))))
+      (val/make-mobiletable sch (val/mobiletable-col-ids mt) lims (val/SyncLocal) mis 0)))
+
+  ;; Group 7: single-site faults of codec.aln that no other group sees: the frame size of each value
+  ;; kind, a first primary key at or below zero, and schema flags that every re-encoding loses alike.
+  (def g-mutation-gaps () -> bool
+    (let* ((cafe (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+           (row (dbt/make-dbrow 7 (vec (dbt/DbInt 7) (dbt/DbNull) (dbt/DbReal 1.5) (dbt/DbBool t)
+                                       (dbt/DbText cafe) (dbt/DbBytes "raw"))))
+           (ops (list (cd/OpPut 1 row) (cd/OpDel 1 9))) (admw (ok-str (cd/admw-encode ops)))
+           (mt (mk-indexed-tbl)) (adsc (ok-str (cd/adsc-encode 1 (list mt))))
+           (synced (ok-str (cd/adsc-encode 1 (list (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell)))))
+           (ckpt (lambda ((rows (list dbt/DbRow))) -> (res/Result str cd/CodecErr)
+                   (cd/adrs-encode synced (list (cd/make-adrstablerows 1 rows)))))
+           (below (mk-row2 -5 "below")) (zero (mk-row2 0 "zero")) (above (mk-row2 7 "above")))
+      (and ;; A frame with every value kind matches the generic encoder at its exact size limit.
+           ;; A limit one byte lower refuses it.
+           (ok-with (lg/adml-frame-encode "SALT0001" (lg/ADML-OP-WRITE) 7 admw)
+             (lambda (want)
+               (and (ok-with (cd/adml-write-frame-encode "SALT0001" 7 ops (len want))
+                      (lambda (got) (equal got want)))
+                    (err= (cd/adml-write-frame-encode "SALT0001" 7 ops (fx- (len want) 1)) 1))))
+           (ok-with (cd/admw-decode admw) (lambda (dec) (equal (ok-str (cd/admw-encode dec)) admw)))
+           ;; The first key of a table has no predecessor, so it may be zero or less. Later keys ascend.
+           (all-of (list (list below zero above) (list zero above))
+             (lambda (rows)
+               (ok-with (ckpt rows)
+                 (lambda (raw)
+                   (ok-with (cd/adrs-decode raw)
+                     (lambda (p)
+                       (equal (cd/adrspayload-table-rows p)
+                              (list (cd/make-adrstablerows 1 rows)))))))))
+           (all-of (list (list zero below) (list zero zero)) (lambda (rows) (err= (ckpt rows) 1)))
+           ;; The decoded table equals its source, flags and index order included. The last index ends
+           ;; with its unique byte and a u32 version. A unique byte of 2 is refused.
+           (ok-with (cd/adsc-decode adsc)
+             (lambda (p) (cd/mt-exact-eq-p mt (car (cd/adscpayload-tables p)))))
+           (err= (cd/adsc-decode (set-b adsc (fx- (len adsc) 5) 2)) 3))))
+
+  ;; Group 8: ten surviving single-site faults of codec.aln and proto.aln split by file;
+  ;; each pair pins a valid control at the exact boundary and a damaged case beside it.
+  (def g-l435-mutation-gaps () -> bool
+    (let* ((t1 (mk-synced-tbl 1 "notes" (val/SyncCell) 'cell))
+           (adsc (ok-str (cd/adsc-encode 2 (list t1))))
+           (row (mk-row2 7 "x")) (ops1 (list (cd/OpPut 1 row)))
+           (s8150 (rep-str "a" 8150 (strbuf-new 8150)))
+           (s8151 (rep-str "a" 8151 (strbuf-new 8151)))
+           (r8150 (dbt/make-dbrow 10
+                    (vec (dbt/DbInt 10) (dbt/DbText s8150) (dbt/DbReal 0.0))))
+           (r8151 (dbt/make-dbrow 10
+                    (vec (dbt/DbInt 10) (dbt/DbText s8151) (dbt/DbReal 0.0))))
+           (mk-cv (lambda ((r dbt/DbRow)) -> (vec (? dbt/DbRow))
+                    (let* ((v (vec-make 64 nil)) (v (vec-set v 0 r))
+                           (v (vec-set v 1 r)) (v (vec-set v 2 r))
+                           (v (vec-set v 3 r)) (v (vec-set v 4 r))
+                           (v (vec-set v 5 r)) (v (vec-set v 6 r)))
+                      (vec-set v 7 r))))
+           (cv0 (mk-cv r8150)) (cv1 (mk-cv r8151))
+           (pc0 (cd/pack-chunk-mv cv0)) (pc1 (cd/pack-chunk-mv cv1))
+           (r0 (mk-row2 0 "zero")) (cvz (let ((v (vec-make 64 nil))) (vec-set v 0 r0)))
+           (chunks (put (map) 0 cvz)) (delta (map))
+           ((cv0 (!vec (? dbt/DbRow))) (vec-make 64 nil))
+           ((cvf (!vec (? dbt/DbRow))) (vec-set cv0 0 r0)))
+      (and (err= (cd/adsc-encode 4294967295 (list t1)) 0)
+           (err= (cd/adsc-encode 4294967296 (list t1)) 1)
+           (err= (cd/admw-encode (mk-dels 10000 nil)) 0)
+           (err= (cd/admw-encode (mk-dels 10001 nil)) 1)
+           (err= (cd/adml-write-frame-encode "SALT0001" 1 ops1 1048576) 0)
+           (err= (cd/adml-write-frame-encode "SALT0001" 0 ops1 1048576) 1)
+           (err= (cd/admm-encode t 2147483647 adsc) 0)
+           (err= (cd/admm-encode t 2147483648 adsc) 1)
+           (not (null pc0)) (fx= (len (cd/packedchunk-data pc0)) 65536)
+           (null pc1)
+           (cd/adsm-v2-chunks-valid-p "abcdefgh" 8 8 0)
+           (not (cd/adsm-v2-chunks-valid-p "abcdefgh" 0 8 0))
+           (cd/adsm-v2-chunks-valid-p (cat (bytes-u32 2) "ab") 0 6 1)
+           (not (cd/adsm-v2-chunks-valid-p (cat (bytes-u32 2) "ab") 0 6 2))
+           (equal (cd/delta-lookup delta chunks 0) r0)
+           (null (cd/delta-lookup delta chunks 1))
+           (cd/delta-has delta chunks 0)
+           (not (cd/delta-has delta chunks 1))
+           (bind (d2 c2 y2) (cd/flush-open-cid 0 cvf t 1 1 (map) (map) nil)
+             (and (has c2 0) (equal y2 (list (cons 0 1))))))))
+)

@@ -1,0 +1,102 @@
+;;; Step metadata and exact reply bytes of vector operations.
+
+(module step_cases_profiles.profiles_vectors
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (import db_mobile.step_search :as sstep)
+  (import db_mobile.step_full :as fstep)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (import step_cases_profiles.profiles_requests)
+  (export test-vector-step-clears-meta test-vector-reply-bytes)
+
+  ;; The core metadata that one step leaves for the layers above it.
+  (def- step-meta ((st fstep/FullState)) -> (vec i64)
+    (let ((c (sstep/searchstate-core (fstep/fullstate-search st))))
+      (vec (core/corestate-last-staged-lsn c) (len (core/corestate-last-published-ops c)) (len (core/corestate-last-dropped-pks c)))))
+
+  ;; Vector operations never reach the core, so the full profile itself has to clear what the step before left: the LSN of
+  ;; a staged write, or the operations and dropped keys of a published one. A search takes the fast path without a key
+  ;; filter and the general one with it, and a search refused for an unknown sidecar still clears what was left. Each setup
+  ;; step is checked, and each search must return the vectors it put, so a registration or put that quietly failed cannot pass.
+  (def test-vector-step-clears-meta () -> bool
+    (let* ((v (wire/vector4 1.0 0.0 0.0 0.0)) (nul (pr/MvNull))
+           (c0 (fx/f-call (fx/full-state) (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltF002" 45)))
+           (w0 (fx/f-call (car c0) (wire/write (vec (wire/note-insert 10 "a" 1) (wire/note-insert 20 "b" 2)))))
+           (p0 (fx/f-call (car w0) (wire/persisted 1)))
+           (reg (fx/f-call (car p0) (wire/maintain (list 20 2 2 4 4194304 1))))
+           (put1 (fx/f-call (car reg) (wire/put-vector 2 10 v 1)))
+           (put2 (fx/f-call (car put1) (wire/put-vector 2 20 v 1)))
+           (st (car put2)) (staged (car (fx/f-call st (wire/write-op (wire/note-delete 20)))))
+           (deleted (car (fx/f-call staged (wire/persisted 2))))
+           (inserted (car (fx/run-steps fx/f-call st (wire/write-op (wire/note-insert 30 "c" 3)) (list (wire/persisted 2)))))
+           (promote (fx/f-call st (wire/maintain (list 23 2))))
+           (fast (fx/f-call st (vec-search v 5 nul nul)))
+           (filt (fx/f-call st (vec-search v 5 (wire/one-int 10) nul)))
+           (cleared (lambda ((name str) (req wire/Request) (want i64)) -> bool
+                      (fx/cases (lambda ((from fstep/FullState)) -> bool
+                                  (let ((r (fx/f-call from req)))
+                                    (and (fx/check-status name (cdr r) want)
+                                         (fx/chk name (equal (step-meta (car r)) (vec 0 0 0))))))
+                                staged (list inserted deleted)))))
+      (and (fx/check-ok "vec-meta create" (cdr c0)) (fx/check-ok "vec-meta write" (cdr w0))
+           (fx/check-ok "vec-meta persisted" (cdr p0))
+           (fx/chk "vec register returns sidecar and dimension" (and (wire/ok (cdr reg))
+                     (fx= (fx/list-int (cdr reg) 0) 2) (fx= (fx/list-int (cdr reg) 1) 4)))
+           (fx/chk "vec put 10 returns one live vector" (and (wire/ok (cdr put1)) (fx= (fx/list-int (cdr put1) 0) 1)))
+           (fx/chk "vec put 20 returns two live vectors" (and (wire/ok (cdr put2)) (fx= (fx/list-int (cdr put2) 0) 2)))
+           (fx/check-count "unfiltered vector search returns both puts" (cdr fast) 0 2)
+           (fx/check-count "filtered vector search returns one put" (cdr filt) 0 1)
+           (fx/chk "a staged write leaves its LSN" (equal (step-meta staged) (vec 2 0 0)))
+           (fx/chk "a published insert leaves its operation" (equal (step-meta inserted) (vec 0 1 0)))
+           (fx/chk "a published delete leaves its operation and key" (equal (step-meta deleted) (vec 0 1 1)))
+           (fx/chk "vector promote returns shards and live vectors" (and (wire/ok (cdr promote))
+                     (fx= (fx/list-int (cdr promote) 1) 2)))
+           (cleared "vector maintenance clears step metadata" (wire/maintain (list 23 2)) (sc/STATUS-OK))
+           (cleared "fast vector search clears step metadata" (vec-search v 5 nul nul) (sc/STATUS-OK))
+           (cleared "filtered vector search clears step metadata" (vec-search v 5 (wire/one-int 10) nul) (sc/STATUS-OK))
+           (cleared "refused vector search clears step metadata" (vec-search-sid 3 v 5 nul nul) (sc/STATUS-INDEX-UNAVAILABLE)))))
+
+  ;; One [pk, score] element of an expected vector search reply.
+  (def- hit ((pk i64) (score f64)) -> pr/Mv (pr/MvList (vec (pr/MvInt pk) (pr/MvReal score))))
+
+  ;; Unwrap a protocol result, failing the test on an error.
+  (def- (proto-ok a) ((r (res/Result a pr/ProtoErr))) -> a
+    (match r ((res/Ok v) v) ((res/Err _) (error "vector reply codec failed"))))
+
+  ;; The raw and decoded forms of a search must both answer the generic encoding of these hits.
+  (def- check-reply ((label str) (st fstep/FullState) (req wire/Request) (hits (vec pr/Mv))) -> bool
+    (let* ((want (proto-ok (pr/admr-encode (sc/STATUS-OK) (pr/MvList (vec (pr/MvList hits))))))
+           (raw (fx/encode req)) (msg (proto-ok (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES))))
+           (by-raw (fstep/fullstepout-resp (fstep/full-step-raw st raw)))
+           (by-msg (fstep/fullstepout-resp (fstep/full-step-msg st msg))))
+      (and (fx/chk (cat label " raw") (equal by-raw want))
+           (fx/chk (cat label " msg") (equal by-msg want)))))
+
+  ;; Exact plain, filtered and hybrid replies: hit order, PKs below 0 and over 32 bits, score bits.
+  ;; Plain scores are negated products of two f32 lanes. Hybrid scores sum 1 / (60 + rank).
+  (def test-vector-reply-bytes () -> bool
+    (let* ((big 5000000007) (nul (pr/MvNull))
+           (created (fx/f-call (fx/full-state)
+                      (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltV001" 45)))
+           (rows (vec (wire/note-insert 40 "a" 1) (wire/note-insert -7 "b" 2)
+                      (wire/note-insert big "c" 3)))
+           (lane (lambda ((x f64)) -> pr/Mv (wire/vector4 x 0.0 0.0 0.0)))
+           (ready (fx/run-steps fx/f-call (car created) (wire/write rows)
+                    (list (wire/persisted 1) (wire/maintain (list 20 2 1 4 4194304 1))
+                          (wire/put-vector 2 40 (lane -1.4142135381698608) 1)
+                          (wire/put-vector 2 -7 (lane 1.7320507764816284) 1)
+                          (wire/put-vector 2 big (lane 0.3333333432674408) 1))))
+           (st (car ready)) (q (lane 1.4142135381698608))
+           (allow (sc/i64-list-to-mv (list big -7))) (keys (sc/i64-list-to-mv (list 40 -7)))
+           (hit1 (hit -7 -2.4494896568979385)) (hit2 (hit big -0.4714045267722362)))
+      (and (fx/check-ok "vector reply setup" (cdr ready))
+           (check-reply "plain reply" st (vec-search q 3 nul nul)
+             (vec hit1 hit2 (hit 40 1.9999999315429164)))
+           (check-reply "filtered reply" st (vec-search q 3 allow nul) (vec hit1 hit2))
+           (check-reply "hybrid reply" st (vec-search q 3 nul keys)
+             (vec (hit -7 0.03252247488101534) (hit 40 0.032266458495966696)
+                  (hit big 0.016129032258064516)))))))

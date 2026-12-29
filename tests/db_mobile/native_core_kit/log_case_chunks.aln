@@ -1,0 +1,165 @@
+;;; Streamed log chunks: pause, resume and stop.
+
+(module native_core_kit.log_case_chunks
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.log :as lg)
+  (import native_core_kit.log_case_kit)
+  (export g-overlap-resume g-chunk-end-floor g-precut-top-end g-ends-at-stop g-chunk g-precut-overlap-stream g-gap-chunk-end g-gap-recorded g-gap-chunk36)
+
+  ;; Stream raw through lg/adml-scan-chunk in fixed step-byte chunks, returning (count . last-lsn) or (-1 . 0) on error.
+  (def- stream-chunk-loop
+    ((raw str) (pos i64) (step i64) (first-lsn i64) (cut i64) (req i64) (end i64) (erec bool) (exp i64) (rem i64)
+     (tail str) (cnt i64) (last i64)) -> (pair i64 i64)
+    (let* ((n (len raw)) (e0 (fx+ pos step)) (e (if (fx> e0 n) n e0)) (eof? (fx>= e n)) (ch (sub raw pos e))
+           (clen (len ch)))
+      (cond ((fx= exp -1)
+             (if eof? (cons cnt last) (stream-chunk-loop raw e step first-lsn cut req end erec -1 0 "" cnt last)))
+        ((and (fx> exp 0) (fx> rem 0) (fx< clen rem))
+         (cond ((not eof?) (stream-chunk-loop raw e step first-lsn cut req end erec exp (fx- rem clen) "" cnt last))
+           ((fx<= exp (cond ((and erec (fx>= end 0)) end) ((fx> req cut) req) (t (fx- first-lsn 1)))) (cons -1 0))
+           (t (cons cnt (fx- exp 1)))))
+        (t (let* ((buf (if (equal tail "") ch (cat tail ch))) (sk (and (fx> exp 0) (fx> rem 0))))
+             (match (lg/adml-scan-chunk buf (if sk rem 0) 1 (salt-a) first-lsn (if sk (fx+ exp 1) exp) cut req end erec
+                      1000 eof?)
+               ((res/Err _) (cons -1 0))
+               ((res/Ok pr)
+                (let* ((sc (car pr)) (tag (cdr pr)) (nc (fx+ cnt (len (lg/scan-frames sc)))) (nl (lg/scan-last-lsn sc)))
+                  (cond ((fx= tag -1)
+                         (if eof? (cons nc nl) (stream-chunk-loop raw e step first-lsn cut req end erec -1 0 "" nc nl)))
+                    (eof? (cons -1 0))
+                    ((fx> tag 0) (stream-chunk-loop raw e step first-lsn cut req end erec nl tag "" nc last))
+                    (t (stream-chunk-loop raw e step first-lsn cut req end erec nl 0
+                         (sub buf (lg/scan-end-offset sc) (len buf)) nc last)))))))))))
+
+  ;; Group 10: streaming adml-scan-chunk pause/resume, O(1) pre-cut skip, overlap across boundary, and header guards.
+  (def g-chunk () -> bool
+    (let* ((log (log-a 10 (list "alpha-payload" "beta-payload-long" "gamma" "delta"))) (two (log-a 1 (list "a" "b")))
+           (mx (dbt/DB-U60-MAX)) (top (cat (header 1 (salt-a) mx) (frame (salt-a) 1 mx "z"))))
+      (and (ok-with (lg/adml-scan-chunk (sub log 0 20) 0 1 (salt-a) 10 0 0 10 -1 nil 100 nil)
+             (lambda (pr)
+               (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 0) (fx= (lg/scan-end-offset (car pr)) 0))))
+           (res/err-p (lg/adml-scan-chunk (sub log 0 20) 0 1 (salt-a) 10 0 0 10 -1 nil 100 t))
+           (res/err-p (lg/adml-scan-chunk log 0 2 (salt-a) 10 0 0 10 -1 nil 100 t))
+           (res/err-p (lg/adml-scan-chunk log 0 1 (salt-b) 10 0 0 10 -1 nil 100 t))
+           (res/err-p (lg/adml-scan-chunk log 0 1 (salt-a) 11 0 0 11 -1 nil 100 t))
+           (res/err-p (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 10 8 nil 100 t))
+           (res/err-p (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 12 11 nil 100 t))
+           (ok-with (lg/adml-scan-chunk (sub log 0 50) 0 1 (salt-a) 10 0 11 12 -1 nil 100 nil)
+             (lambda (pr)
+               (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 10) (fx= (lg/scan-end-offset (car pr)) 36))))
+           (let ((bad (flip log (fx+ 36 16))))
+             (and (ok-with (lg/adml-scan-chunk (sub bad 0 55) 0 1 (salt-a) 10 0 11 12 -1 nil 100 nil)
+                    (lambda (pr)
+                      (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 10) (fx= (lg/scan-end-offset (car pr)) 36))))
+                  (equal (stream-chunk-loop bad 0 55 10 11 12 -1 nil 0 0 "" 0 9) (cons -1 0))))
+           (ok-with (lg/adml-scan-chunk (sub log 0 60) 0 1 (salt-a) 10 0 11 12 -1 nil 100 nil)
+             (lambda (pr)
+               (and (fx= (cdr pr) 13) (fx= (lg/scan-last-lsn (car pr)) 10) (fx= (lg/scan-end-offset (car pr)) 60))))
+           (all-of (list 1 7 19 20 35 36 40)
+             (lambda (row) (equal (stream-chunk-loop log 0 row 10 11 13 -1 nil 0 0 "" 0 9) (cons 2 13))))
+           (equal (stream-chunk-loop two 0 (frame-off 1 1) 1 0 1 1 nil 0 0 "" 0 0) (cons -1 0))
+           (equal (stream-chunk-loop two 0 (fx+ (frame-off 1 1) 5) 1 0 1 1 nil 0 0 "" 0 0) (cons -1 0))
+           (equal (stream-chunk-loop two 0 (frame-off 1 1) 1 0 1 1 t 0 0 "" 0 0) (cons 1 1))
+           (ok-with (lg/adml-scan-chunk top 0 1 (salt-a) mx 0 0 mx -1 nil 100 nil)
+             (lambda (pr) (and (fx= (cdr pr) -1) (lg/scan-tail-ended (car pr)))))
+           (ok-with (lg/adml-scan-chunk top 0 1 (salt-a) mx 0 mx mx -1 nil 100 nil)
+             (lambda (pr) (and (fx= (cdr pr) -1) (lg/scan-tail-ended (car pr))))))))
+
+  ;; Group 12: a streamed chunk with more input to come ends at a damaged pre-cut frame beyond an unrecorded stop. It must
+  ;; not pause for more bytes: the frame is whole, and so is the one after it.
+  (def g-precut-overlap-stream () -> bool
+    (let* ((raw (log-a 1 (list "a" "b" "c"))) (off (frame-off 1 1))
+           (chunk (lambda ((s str)) -> (res/Result (pair lg/Scan i64) lg/LogErr)
+                    (lg/adml-scan-chunk s 0 1 (salt-a) 1 0 2 1 1 nil 10 nil))))
+      (and (res/err-p (chunk raw))
+           (ok-with (chunk (flip raw (fx+ off 20)))
+             (lambda (pr)
+               (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 1) (fx= (lg/scan-end-offset (car pr)) off)
+                    (not (lg/scan-tail-ended (car pr))))))
+           ;; Without its last payload byte and trailer, the same frame may still be good, so the scan does pause.
+           (ok-with (chunk (sub raw 0 (fx+ off 20)))
+             (lambda (pr) (and (fx= (cdr pr) 0) (fx= (lg/scan-end-offset (car pr)) off)))))))
+
+  ;; Group 20: a chunk end below the required LSN is a header mismatch, an open end must complete.
+  (def g-gap-chunk-end () -> bool
+    (let* ((log (log-a 10 (list "a" "b" "c" "d")))
+           (bad (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 12 11 nil 100 t))
+           (good (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 12 -1 nil 100 t)))
+      (and (equal (match bad ((res/Err e) (lg/log-err-msg e)) (_ "")) "adml: header mismatch")
+           (ok-with good
+             (lambda (pr)
+               (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 13)
+                    (fx= (len (lg/scan-frames (car pr))) 4)))))))
+
+  ;; Group 21: a recorded open end must not rescue a missing required frame, a lower frontier must.
+  (def g-gap-recorded () -> bool
+    (let* ((log (log-a 10 (list "a" "b" "c"))) (torn (sub log 0 (fx- (len log) 2)))
+           (need (lg/adml-scan-chunk torn 0 1 (salt-a) 10 0 0 12 -1 t 100 t))
+           (lower (lg/adml-scan-chunk torn 0 1 (salt-a) 10 0 0 11 -1 t 100 t)))
+      (and (equal (match need ((res/Err e) (lg/log-err-msg e)) (_ "")) "log-truncated")
+           (ok-with lower
+             (lambda (pr)
+               (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 11)
+                    (lg/scan-tail-ended (car pr))))))))
+
+  ;; Group 22: a chunk with exactly the 36 byte header must decode, a shorter one must pause.
+  (def g-gap-chunk36 () -> bool
+    (let* ((log (log-a 10 (list "alpha" "beta"))) (h36 (sub log 0 36)) (h20 (sub log 0 20))
+           (full (lg/adml-scan-chunk h36 0 1 (salt-a) 10 0 0 10 -1 nil 100 nil))
+           (short (lg/adml-scan-chunk h20 0 1 (salt-a) 10 0 0 10 -1 nil 100 nil)))
+      (and (ok-with short
+             (lambda (pr)
+               (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 0)
+                    (fx= (lg/scan-end-offset (car pr)) 0))))
+           (ok-with full
+             (lambda (pr)
+               (and (fx= (cdr pr) 0) (fx= (lg/scan-last-lsn (car pr)) 10)
+                    (fx= (lg/scan-end-offset (car pr)) 36)))))))
+
+  ;; Group 24: a pause in front of the frame after an unrecorded stop must resume at that frame's LSN.
+  (def g-overlap-resume () -> bool
+    (let* ((raw (log-a 1 (list "a" "b"))) (off (frame-off 1 1)) (rest (sub raw off (len raw)))
+           (chunk (lambda ((s str) (expected i64) (recorded? bool))
+                      -> (res/Result (pair lg/Scan i64) lg/LogErr)
+                    (lg/adml-scan-chunk s 0 1 (salt-a) 1 expected 0 1 1 recorded? 10 nil)))
+           (ends (lambda ((s str) (expected i64) (recorded? bool) (tag i64) (last i64)) -> bool
+                   (ok-with (chunk s expected recorded?)
+                     (lambda (pr) (and (fx= (cdr pr) tag) (fx= (lg/scan-last-lsn (car pr)) last)))))))
+      (and (ends (sub raw 0 off) 0 t -1 1) (ends (sub raw 0 off) 0 nil 0 2)
+           (res/err-p (chunk rest 2 nil)) (ends (flip rest 20) 2 nil -1 1))))
+
+  ;; Group 25: a streamed log may end just before its first LSN (an empty log), but no earlier.
+  (def g-chunk-end-floor () -> bool
+    (let* ((log (log-a 10 (list "a")))
+           (chunk (lambda ((end i64)) -> (res/Result (pair lg/Scan i64) lg/LogErr)
+                    (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 0 end t 10 t))))
+      (and (ok-with (chunk 9)
+             (lambda (pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 9)
+                               (null (lg/scan-frames (car pr))))))
+           (equal (match (chunk 8) ((res/Err e) (lg/log-err-msg e)) (_ ""))
+                  "adml: header mismatch"))))
+
+  ;; Group 26: bytes after the top LSN below the cut are a cut tail only when the end is not recorded.
+  (def g-precut-top-end () -> bool
+    (let* ((mx (dbt/DB-U60-MAX)) (top (cat (header 1 (salt-a) mx) (frame (salt-a) 1 mx "z")))
+           (junk (cat top "junk")))
+      (and (equal (scan-x top mx mx -1 nil 0) (ok-clean (len top)))
+           (equal (scan-x junk mx mx -1 nil 0) (ok-tail (len top)))
+           (equal (scan-x junk mx mx mx t 0) (ok-clean (len top))))))
+
+  ;; Group 27: a log that ends at an unrecorded stop is complete there, with its last frame above the
+  ;; cut or below it. Bytes after the top LSN are a cut tail only in a log without a stop.
+  (def g-ends-at-stop () -> bool
+    (let* ((two (log-a 1 (list "a" "b"))) (mx (dbt/DB-U60-MAX))
+           (top (cat (header 1 (salt-a) mx) (frame (salt-a) 1 mx "z"))) (junk (cat top "junk"))
+           (complete (lambda ((sc lg/Scan)) -> bool
+                       (and (fx= (lg/scan-last-lsn sc) 2) (fx= (lg/scan-end-offset sc) (len two))
+                            (not (lg/scan-tail-ended sc))))))
+      (and (all-of (list 0 2) (lambda (cut) (ok-with (scan-a two 1 cut 2 2 nil) complete)))
+           (ok-with (lg/adml-scan-chunk two 0 1 (salt-a) 1 0 0 2 2 nil 10 t)
+             (lambda (pr) (and (fx= (cdr pr) -1) (complete (car pr)))))
+           (all-of (list 0 mx)
+             (lambda (cut)
+               (and (equal (scan-x junk cut mx -1 nil 1) (ok-tail (len top)))
+                    (equal (scan-x junk cut mx mx nil 1) (ok-clean (len top))))))))))
