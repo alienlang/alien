@@ -24,7 +24,7 @@
   (let ((r (rt/verb-dispatch reg st verb args)))
     (if (eq (car r) 'ok)
       (check (= (cdr r) 0) (cat verb " success payload"))
-      (error (cat verb ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
+      (error (cat "FAIL: " verb ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
 
 ;; Negative tests require the expected status and a diagnostic.
 (def- reject ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)) (code str)) -> i64 (!ffi !dyn)
@@ -339,6 +339,135 @@
     (all-poisoned reg st (rt/verb-names reg) "ERR_SESSION_POISONED")
     (rt/rt-state-destroy! st)))
 
+;; Fill a whole activation row with one value so a dot product stays hand-checkable.
+(def- fill-const! ((ptr i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (ffi-write-f32 ptr (fx* i 4) v) (fill-const! ptr (fx+ i 1) n v))))
+
+;; Every value from i to n is this one.
+(def- all-f32 ((ptr i64) (i i64) (n i64) (v f64) (label str)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (check-f32 ptr i v label) (all-f32 ptr (fx+ i 1) n v label))))
+
+;; True when all n bytes are 90.
+(def- untouched? ((ptr i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n) (and (fx= (ffi-read-u8 ptr i) 90) (untouched? ptr (fx+ i 1) n))))
+(def- all-untouched? ((outs (list rt/TensorSlot))) -> bool !ffi
+  (or (null outs) (and (untouched? (p (car outs)) 0 (rt/tensorslot-nbytes (car outs))) (all-untouched? (cdr outs)))))
+(def- mark-all! ((outs (list rt/TensorSlot))) -> i64 !ffi
+  (if (null outs) 0 (progn (rt/rt-memset (p (car outs)) 90 (rt/tensorslot-nbytes (car outs))) (mark-all! (cdr outs)))))
+
+;; Checks a refusal with its exact error, and that it writes no byte of any output. Their bytes are 90 afterwards.
+(def- refused! ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)) (outs (list rt/TensorSlot)) (msg str)) -> i64 (!ffi !dyn)
+  (mark-all! outs)
+  (reject-msg reg st verb args "ERR_INVALID_ARG" msg)
+  (check (all-untouched? outs) (cat verb " refusal writes nothing: " msg)))
+
+;; Check the scale ends other cases stop short of: the top MX block scale, a subnormal
+;; and an infinite NV macro-scale, the encoder's subnormal macro-scale fallback, and
+;; INT4's largest zero-point beside a zero and a negative scale.
+(def- test-scale-limits ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((q (slot st (rt/DT-U8) (list 1 16))) (s (slot st (rt/DT-U8) (list 1 1)))
+         (w (slot st (rt/DT-F32) (list 1 32)))
+         (decode (list (h q) (h s) (h w) "1" "32")))
+    (ffi-write-u8 (p q) 0 33)
+    (ffi-write-u8 (p s) 0 254)
+    (fill-const! (p w) 0 32 17.0)
+    (call reg st "QUANT_MXFP4_DECODE" decode)
+    (check-f32 (p w) 0 (f32-bits->f64 2122317824) "UE8M0 code 254 halves to 2^126")
+    (check-f32 (p w) 1 (f32-bits->f64 2130706432) "UE8M0 code 254 is 2^127")
+    (all-f32 (p w) 2 32 0.0 "MX decode writes the zero codes")
+    (ffi-write-u8 (p s) 0 255)
+    (refused! reg st "QUANT_MXFP4_DECODE" decode (list w) "invalid FP4 block scale"))
+  (let* ((q (slot st (rt/DT-U8) (list 1 8))) (s (slot st (rt/DT-U8) (list 1 1)))
+         (s2 (slot st (rt/DT-F32) (list 1))) (w (slot st (rt/DT-F32) (list 1 16)))
+         (decode (list (h q) (h s) (h s2) (h w) "1" "16")))
+    (ffi-write-u8 (p q) 0 7)
+    (ffi-write-u8 (p s) 0 126)
+    (ffi-write-i32 (p s2) 0 1)
+    (fill-const! (p w) 0 16 17.0)
+    (call reg st "QUANT_NVFP4_DECODE" decode)
+    (check-f32 (p w) 0 (f32-bits->f64 2688) "smallest NV macro-scale still scales 448 by 6")
+    (all-f32 (p w) 1 16 0.0 "NV decode writes the zero codes")
+    (ffi-write-i32 (p s2) 0 2139095040)
+    (refused! reg st "QUANT_NVFP4_DECODE" decode (list w) "invalid NVFP4 macro-scale")
+    ;; A zero tensor takes macro-scale one, while the smallest nonzero weight would
+    ;; round that scale to zero and must keep the smallest subnormal instead. At that
+    ;; scale the weight equals the macro-scale, so the block scale nearest one sixth
+    ;; is E4M3FN code 35 (11/64) and the weight itself takes E2M1 code 7.
+    (let* ((v (slot st (rt/DT-F32) (list 1 16)))
+           (encode (list (h v) (h q) (h s) (h s2) "1" "16")))
+      (rt/rt-memset (p q) 255 8)
+      (rt/rt-memset (p s) 255 1)
+      (call reg st "QUANT_NVFP4_ENCODE" encode)
+      (check-f32 (p s2) 0 1.0 "zero tensor NV macro-scale")
+      (check-bytes (p s) 0 (list 0) "zero tensor NV block scale")
+      (check-bytes (p q) 0 (list 0 0 0 0 0 0 0 0) "zero tensor NV codes")
+      (rt/rt-memset (p q) 255 8)
+      (ffi-write-i32 (p v) 0 1)
+      (call reg st "QUANT_NVFP4_ENCODE" encode)
+      (check-f32 (p s2) 0 (f32-bits->f64 1) "subnormal NV macro-scale fallback")
+      (check-bytes (p s) 0 (list 35) "subnormal NV block scale")
+      (check-bytes (p q) 0 (list 7 0 0 0 0 0 0 0) "subnormal NV weight codes")))
+  (let* ((x (slot st (rt/DT-F32) (list 1 32))) (q (slot st (rt/DT-U8) (list 1 16)))
+         (z (slot st (rt/DT-U8) (list 1 1))) (s (slot st (rt/DT-F32) (list 1 1)))
+         (y (slot st (rt/DT-F32) (list 1 1)))
+         (gemm (list (h x) (h q) (h z) (h s) (h y) "1" "1" "32" "32")))
+    (fill-const! (p x) 0 32 1.0)
+    (rt/rt-memset (p q) 255 16)
+    (ffi-write-u8 (p q) 0 240)
+    (ffi-write-u8 (p z) 0 15)
+    (ffi-write-f32 (p s) 0 2.0)
+    (call reg st "QUANT_INT4_GEMM" gemm)
+    (check-f32 (p y) 0 -30.0 "INT4 zero-point 15 leaves only the zero code")
+    (ffi-write-u8 (p z) 0 16)
+    (refused! reg st "QUANT_INT4_GEMM" gemm (list y) "INT4 zero-points must be u4 codes")
+    (ffi-write-u8 (p z) 0 15)
+    (ffi-write-f32 (p s) 0 0.0)
+    (call reg st "QUANT_INT4_GEMM" gemm)
+    (check-f32 (p y) 0 0.0 "INT4 zero scale zeroes the group")
+    (ffi-write-i32 (p s) 0 -2147483647)
+    (refused! reg st "QUANT_INT4_GEMM" gemm (list y) "invalid INT4 scale")))
+
+;; Run the shortest sparse row and the widest W8A8 dot that fits signed i32, and
+;; reject a zero K and a nonfinite sparse weight or compressed survivor.
+(def- test-shape-limits ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((w (slot st (rt/DT-F32) (list 1 4))) (pruned (slot st (rt/DT-F32) (list 1 4)))
+         (prune (list (h w) (h pruned) "1" "4"))
+         (x (slot st (rt/DT-F32) (list 1 4))) (c (slot st (rt/DT-F32) (list 1 2)))
+         (meta (slot st (rt/DT-U8) (list 1 1))) (y (slot st (rt/DT-F32) (list 1 1)))
+         (gemm (list (h x) (h c) (h meta) (h y) "1" "1" "4")))
+    (put-floats! (p w) 0 (list 1.0 -3.0 2.0 0.0))
+    (fill-const! (p pruned) 0 4 9.0)
+    (call reg st "QUANT_SPARSE24_PRUNE" prune)
+    (check-floats (p pruned) 0 (list 0.0 -3.0 2.0 0.0) "one sparse group")
+    (reject-msg reg st "QUANT_SPARSE24_PRUNE"
+      (list (h (slot st (rt/DT-F32) (list 1 0))) (h (slot st (rt/DT-F32) (list 1 0))) "1" "0")
+      "ERR_SHAPE" "expected positive dimensions and K divisible by block size")
+    (ffi-write-i32 (p w) 0 2139095040)
+    (refused! reg st "QUANT_SPARSE24_PRUNE" prune (list pruned) "sparse weights must be finite")
+    (refused! reg st "QUANT_SPARSE24_COMPRESS" (list (h w) (h c) (h meta) "1" "4") (list c meta) "sparse weights must be finite")
+    (put-floats! (p x) 0 (list 1.0 2.0 3.0 4.0))
+    (put-floats! (p c) 0 (list 5.0 7.0))
+    (ffi-write-u8 (p meta) 0 4)
+    (call reg st "QUANT_SPARSE24_GEMM" gemm)
+    (check-f32 (p y) 0 19.0 "one sparse group dot")
+    (ffi-write-i32 (p c) 0 2139095040)
+    (refused! reg st "QUANT_SPARSE24_GEMM" gemm (list y) "sparse GEMM inputs must be finite"))
+  (let* ((k 131071) (a (slot st (rt/DT-U8) (list 1 k))) (w (slot st (rt/DT-U8) (list 1 k)))
+         (sa (slot st (rt/DT-F32) (list 1))) (sw (slot st (rt/DT-F32) (list 1)))
+         (y (slot st (rt/DT-F32) (list 1 1)))
+         (args (list (h a) (h w) (h sa) (h sw) (h y) "1" "1")))
+    (rt/rt-memset (p a) 128 k)
+    (rt/rt-memset (p w) 128 k)
+    (ffi-write-f32 (p sa) 0 1.0)
+    (ffi-write-f32 (p sw) 0 1.0)
+    (call reg st "QUANT_W8A8_GEMM" (append args (list "131071")))
+    (check-f32 (p y) 0 2147467264.0 "widest W8A8 dot of -128 by -128")
+    (refused! reg st "QUANT_W8A8_GEMM" (append args (list "131072")) (list y) "W8A8 K exceeds signed i32 accumulation bound")
+    (ffi-write-f32 (p sw) 0 -1.0)
+    (refused! reg st "QUANT_W8A8_GEMM" (append args (list "131071")) (list y) "invalid W8A8 scale")))
+
 ;; Run all codecs through dispatch, and free every remaining host tensor before printing success.
 (def main () -> i64 (!ffi !dyn !io)
   (let* ((st (rt/rt-state-new 1)) (reg (quant/register-quant-extra-verbs! (rt/verb-registry-new))))
@@ -356,6 +485,8 @@
     (test-sparse reg st)
     (print "[PASS] 2:4 pruning, all metadata pairs, and dense GEMM parity")
     (test-errors reg st)
+    (test-scale-limits reg st)
+    (test-shape-limits reg st)
     (test-poisoned reg)
     (print "[PASS] Quantization validation and error paths")
     (rt/rt-state-destroy! st)
