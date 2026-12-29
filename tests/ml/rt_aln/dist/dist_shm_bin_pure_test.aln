@@ -273,7 +273,7 @@
         (+ total (ok (equal (c/upload-capturable n) exp) (cat "capturable " (str n))))))))
 (def- capturables () -> int
   (cap-cases (list (vec 0 t) (vec 1 t) (vec 4 t) (vec 256 t) (vec 257 nil)
-            (vec 1024 t) (vec 1028 nil) (vec 1025 nil) (vec -1 nil)) 0))
+            (vec 255 t) (vec 1024 t) (vec 1025 nil) (vec 1028 nil) (vec -1 nil)) 0))
 (def- guards () -> int
   (+ (ok (c/handle? 1) "handle one") (ok (not (c/handle? 0)) "handle zero refused")
     (ok (c/handle? 9223372036854775808) "handle bit63 accepted")
