@@ -152,7 +152,7 @@
 
 ;; Usage: test_ports.aln SCRATCH CC, where CC is the explicit native Clang executable.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((args (cdr (sys-argv))) (dir (car args)) (cc (nth 1 args)) (_ (sh/mkdir-p dir))
+  (let* ((args (cdr (sys-argv))) (dir (car args)) (cc (nth 1 args)) (_ (bridge/start-at-root "test_ports.aln")) (_ (sh/mkdir-p dir))
          (_ (must (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/abi_s/test_modes.aln")))
          (_ (build dir))
          (objects (bridge/objects '("phase0") "x86-64-linux" dir))

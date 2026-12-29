@@ -450,6 +450,6 @@
       (progn (print-err "usage: touch_abi_check.aln [--facts | --animation | --dev | --release] <cc> ...") 2)
       (sh/with-temp-dir "touch-abi"
         (lambda ((dir str)) -> i64
-          (let ((bad (+ (check-unique tb) (check-proto (nth 1 tb)) (check-ccs dir ccs tb mode)
+          (let ((bad (+ (abi/start-at-root "touch_abi_check.aln") (check-unique tb) (check-proto (nth 1 tb)) (check-ccs dir ccs tb mode)
                         (if (eq mode 'all) (macro-controls dir (car ccs)) 0))))
             (if (= bad 0) 0 1)))))))

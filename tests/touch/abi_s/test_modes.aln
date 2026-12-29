@@ -20,12 +20,45 @@
         (error (cat "iOS exclusion retained host address rows: " (car flags) "\n" (at r 1) (at r 2))) nil)
       (ios-exclusions dir (cdr flags)))))
 
+;; The names of what a folder holds.
+(def- entries ((dir str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "find" dir "-mindepth" "1" "-maxdepth" "1") "")))
+    (if (= (at r 0) 0) (s/trim (at r 1)) (error (cat "cannot list " dir ": " (at r 2))))))
+
 ;; A nonexistent target reaches the compiler; its failed build must remove the allocated child.
 (def- failed-build ((dir str)) -> i64 (!fs !fs-ro !exec !try)
-  (let* ((r (xa-try (lambda () -> (list str) (abi/objects '("phase0") "invalid-target" dir))))
-         (remaining (sh/exec-cmd (list "find" dir "-mindepth" "1" "-maxdepth" "1") "")))
-    (if (or (eq (at r 0) 'ok) (not (= (at remaining 0) 0)) (not (equal (s/trim (at remaining 1)) "")))
-      (error (cat "failed ABI compile left artifacts: " (at remaining 1) (at remaining 2))) 0)))
+  (let ((r (xa-try (lambda () -> (list str) (abi/objects '("phase0") "invalid-target" dir)))))
+    (if (or (eq (at r 0) 'ok) (not (equal (entries dir) "")))
+      (error (cat "failed ABI compile left artifacts: " (entries dir))) 0)))
+
+;; A caller may give its own folder the name of a private child. A failed build there must keep that folder.
+(def- callers-folder ((dir str)) -> i64 (!fs !fs-ro !exec !try)
+  (let ((own (cat dir "/touch-abi.caller")))
+    (sh/mkdir-p own)
+    (let ((r (xa-try (lambda () -> str
+               (abi/phase0-object '("phase0") "invalid-target" "-O2" own "adapter" (read-file (abi/in-root "tests/touch/abi_s/phase0.als")))))))
+      (if (or (eq (at r 0) 'ok) (not (sh/file-p (cat own "/adapter.als")))) (error "failed ABI compile removed the caller's folder") 0))))
+
+;; Build the animation probe into out from another current folder, as the sanitizer run does. A nonempty want is the expected error.
+(def- from ((cwd str) (out str) (want str)) -> i64 (!fs !fs-ro !exec)
+  (sh/mkdir-p out)
+  (let* ((r (sh/exec-in-dir cwd nil
+              (list (abi/in-root "build/alien") "--lib-dir" (abi/in-root "lib") "--file" (abi/in-root "tests/touch/abi_objs.aln")
+                    "--run" "abi_objs/cli-main" "--raw" "--args" (str (list "x86-64-linux" out '("only-anim" "anim")))) ""))
+         (said (cat (at r 1) (at r 2))) (left (entries out)))
+    (if (if (equal want "") (and (= (at r 0) 0) (s/contains said "/anim.o") (not (equal left "")))
+          (and (not (= (at r 0) 0)) (s/contains said want) (equal left "")))
+      0 (error (cat "ABI build started in " cwd ", rc " (str (at r 0)) ", left " left ":\n" said)))))
+
+;; A build works in any folder of the repository and refuses one outside. A checkout that lacks a source fails before the
+;; first compiler call, and the private child must go then too.
+(def- start-folders ((dir str)) -> i64 (!fs !fs-ro !exec)
+  (let ((bare (cat dir "/bare")))
+    (sh/mkdir-p (cat bare "/tests/touch"))
+    (write-file (cat bare "/tests/touch/abi_objs.aln") "")
+    (from (abi/in-root "tests/touch") (cat dir "/below") "")
+    (from dir (cat dir "/outside") "start inside the repository")
+    (from bare (cat dir "/lacking") "missing Touch test ABI source")))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "touch-abi-modes" (lambda ((dir str)) -> i64
@@ -36,8 +69,10 @@
                  ("vtables" "vtable:foo" "vtable:foo") ("counter-aot" "counter-aot") ("oracle-aot" "oracle-ambc"))))
       (refused dir bad)
       (failed-build dir)
+      (callers-folder dir)
+      (start-folders dir)
       (ios-exclusions dir '("aot-only" "wasm-aot-only"))
       (if (not (= (len (abi/objects '("only-anim" "anim") "x86-64-linux" dir)) 1))
         (error "animation-only profile must return its one requested object") nil)
-      (print (cat "[PASS] test ABI modes: " (str (len bad)) " refused combinations, 2 iOS exclusions, clean failed build, animation-only"))
+      (print (cat "[PASS] test ABI modes: " (str (len bad)) " refused combinations, 2 iOS exclusions, clean failed builds, 3 start folders, animation-only"))
       0))))
