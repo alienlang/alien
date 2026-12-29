@@ -145,6 +145,29 @@
        (fx= (nviol (list (ir/make-region "k" (ir/EF32) 4194304 16 (ir/KConst) ""))) 0)
        (fx= (nviol (list (ir/make-region "o" (ir/EF32) 1 16 (ir/KState) "bad owner"))) 1)))
 
+;; Group 9: an 8-region layout (6 slab plus 2 constant) pins the exact description text, hash, sizes and offsets.
+;; The expected text lists every region in order, so dropping or reordering any region fails here rather than
+;; comparing the layout hash against itself.
+(def- t-pin () -> bool
+  (let* ((rs (list (st "s0" 4) (st "s1" 4) (st "s2" 4) (st "s3" 4) (st "s4" 4) (st "s5" 4)
+                   (shared "c0" (ir/EF32) 4 16 (ir/KConst)) (shared "c1" (ir/EF32) 4 16 (ir/KConst))))
+         (l (lay/layout-of rs))
+         (desc (lay/layout-description (lay/layout-placed l) (lay/layout-slab-bytes l) (lay/layout-slab-align l)
+                                       (lay/layout-const-bytes l) (lay/layout-const-align l)))
+         (want (cat "adsp-layout-v1\nheader:1347634241:0:4:8:16:128:256:260:384\nslab:512:128\nconst:32:16\n"
+                    "s0:state:f32:4:4:g@s384\ns1:state:f32:4:4:g@s400\ns2:state:f32:4:4:g@s416\n"
+                    "s3:state:f32:4:4:g@s432\ns4:state:f32:4:4:g@s448\ns5:state:f32:4:4:g@s464\n"
+                    "c0:const:f32:4:16:@c0\nc1:const:f32:4:16:@c16\n")))
+    (and (equal desc want)
+         (fx= (lay/layout-hash l) 426172071904778480)
+         (fx= (lay/layout-slab-bytes l) 512) (fx= (lay/layout-slab-align l) 128)
+         (fx= (lay/layout-const-bytes l) 32) (fx= (lay/layout-const-align l) 16)
+         (fx= (len (lay/layout-placed l)) 8)
+         (fx= (off l "s0") 384) (fx= (off l "s1") 400) (fx= (off l "s2") 416)
+         (fx= (off l "s3") 432) (fx= (off l "s4") 448) (fx= (off l "s5") 464)
+         (fx= (off l "c0") 0) (fx= (off l "c1") 16)
+         (null (lay/layout-violations rs l)))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow)) 1))
+  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow) (t-pin)) 1))

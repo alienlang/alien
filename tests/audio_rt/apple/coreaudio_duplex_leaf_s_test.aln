@@ -4,11 +4,25 @@
 (import str :as s)
 (import apple.macho_audit :as ma)
 (import audio_rt_host_helpers :only (ca-duplex-leaf ca-duplex-flags))
-(import bridges.leaf_suite_helpers :only (host-target cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant! kill-count count-p each need! in-dir))
+(import bridges.leaf_suite_helpers :only (host-target cmd-must alien-s-cmd verify-obj-cmd driver-cmd c-cmd plant! kill-count count-p each map-l need! in-dir))
+(import audio_rt_pool_helpers :only (SubJob SubRes Out out-of job job-in pool-run pool-check))
 
 ;; Stop at the failing build or link command, with both captured streams.
 (def- checked ((args (list str))) -> str (!io !exec)
   (cmd-must (cat (s/join-nonempty args " ") "\n") args))
+
+;; Require one pooled build or verify command to have succeeded, with the same label as `checked`.
+(def- check-build ((argv (list str)) (r Out)) -> i64
+  (if (fx= (at r 0) 0) 0
+    (error (cat (s/join-nonempty argv " ") "\n" (at r 1) (at r 2)))))
+
+;; Pooled job for one leaf target's Typed Alien-S build.
+(def- build-job ((root str) (src str) (target str) (obj str)) -> SubJob
+  (job target (alien-s-cmd root (append (list "--verify-ir" "--hidden" "-O2") (ca-duplex-flags)) target src obj (list "--emit-mir" (cat obj ".mir"))) nil))
+
+;; Pooled job for one leaf target's independent verifier.
+(def- verify-job ((root str) (target str) (obj str)) -> SubJob
+  (job target (verify-obj-cmd root (ca-duplex-flags) target (cat obj ".mir") obj nil) nil))
 
 ;; Every mutant must compile under the same strict verifier as production.
 (def- compile-leaf ((root str) (src str) (target str) (obj str)) -> str (!io !exec)
@@ -100,16 +114,56 @@
         (print (cat "[OK] mutation " (at fault 0) " (" (s/trim (at result 1)) ")"))
         t)) faults))
 
-;; Compile every leaf mutant under the production flags.
-(def- kill-mutants ((root str) (target str) (dir str) (source str) (cc str) (driver str) (shim str)) -> i64 (!io !fs !exec)
-  (let ((src (sh/path-join dir "mutant.als")) (obj (sh/path-join dir "mutant.o")))
-    (kill-faults src source (mutations)
-      (lambda () -> (tuple i64 str str)
-        (progn (compile-leaf root src target obj) (run-leaf cc driver obj shim (sh/path-join dir "mutant")))))))
+;; Paths of mutant `i` in `dir`, since each mutant builds and runs on its own files in the pools.
+(def- mut-src ((dir str) (i i64)) -> str (sh/path-join dir (cat "mutant-" (str i) ".als")))
+(def- mut-obj ((dir str) (i i64)) -> str (sh/path-join dir (cat "mutant-" (str i) ".o")))
+(def- mut-bin ((dir str) (i i64)) -> str (sh/path-join dir (cat "mutant-" (str i))))
+
+;; The fault rows paired with their pool index, in order.
+(def- indexed-mutants ((rows (list (tuple str str str str))) (i i64) (acc (list (pair i64 (tuple str str str str))))) -> (list (pair i64 (tuple str str str str)))
+  (if (null rows) (reverse acc) (indexed-mutants (cdr rows) (fx+ i 1) (cons (cons i (car rows)) acc))))
+
+;; Compile every leaf mutant under the production flags, in pooled build, verify, link and run stages.
+;; Each stage checks in submission order, so a build failure stops before any run, as before.
+(def- kill-mutants ((root str) (target str) (dir str) (source str) (cc str) (driver str) (shim str)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((rows (indexed-mutants (mutations) 0 nil)))
+    (each (lambda ((m (pair i64 (tuple str str str str)))) -> bool
+            (progn (write-file (mut-src dir (car m))
+                               (plant! (cat "Mutation requires exactly one source match for " (at (cdr m) 0))
+                                       source (at (cdr m) 2) (at (cdr m) 3))) t))
+          rows)
+    (pool-check (lambda ((m (pair i64 (tuple str str str str)))) -> SubJob
+                  (let ((i (car m))) (build-job root (mut-src dir i) target (mut-obj dir i))))
+                (lambda ((m (pair i64 (tuple str str str str))) (r Out)) -> i64
+                  (let ((i (car m))) (check-build (alien-s-cmd root (append (list "--verify-ir" "--hidden" "-O2") (ca-duplex-flags)) target (mut-src dir i) (mut-obj dir i) (list "--emit-mir" (cat (mut-obj dir i) ".mir"))) r)))
+                rows)
+    (pool-check (lambda ((m (pair i64 (tuple str str str str)))) -> SubJob
+                  (let ((i (car m))) (verify-job root target (mut-obj dir i))))
+                (lambda ((m (pair i64 (tuple str str str str))) (r Out)) -> i64
+                  (let ((i (car m))) (check-build (verify-obj-cmd root (ca-duplex-flags) target (cat (mut-obj dir i) ".mir") (mut-obj dir i) nil) r)))
+                rows)
+    (pool-check (lambda ((m (pair i64 (tuple str str str str)))) -> SubJob
+                  (let ((i (car m))) (job (str i) (list cc driver (mut-obj dir i) shim "-o" (mut-bin dir i)) nil)))
+                (lambda ((m (pair i64 (tuple str str str str))) (r Out)) -> i64
+                  (let ((i (car m))) (check-build (list cc driver (mut-obj dir i) shim "-o" (mut-bin dir i)) r)))
+                rows)
+    (let ((rs (pool-run (map-l (lambda ((m (pair i64 (tuple str str str str)))) -> SubJob
+                                  (job (str (car m)) (list (mut-bin dir (car m))) nil))
+                               rows))))
+      (each (lambda ((m (pair i64 (tuple str str str str)))) -> bool
+              (let* ((fault (cdr m)) (r (out-of (nth (car m) rs))) (result (vec (at r 0) (at r 1) (at r 2))))
+                (progn
+                  (need! (and (= (at result 0) 1) (s/starts-with (at result 1) (cat "mismatch " (at fault 1) " ")))
+                         (cat "Mutation " (at fault 0) " did not produce its expected mismatch\n"
+                              (str (at result 0)) "\n" (at result 1) (at result 2)))
+                  (print (cat "[OK] mutation " (at fault 0) " (" (s/trim (at result 1)) ")"))
+                  t)))
+            rows))
+    (len rows)))
 
 ;; Execute the host object and its mutants against the same oracle.
 (def- run-native ((root str) (target str) (dir str) (src str) (obj str) (shim str) (cc str))
-    -> i64 (!io !fs !fs-ro !exec)
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((drv (sh/path-join dir "driver.o"))
          (bin (sh/path-join dir "parity")))
     (checked (driver-cmd root (list "--verify-ir" "--strict-types" "--caps" "ffi,io" "-O2") target
@@ -136,20 +190,24 @@
                                (list "-lm" "-pthread" "-o" bin))))
     (sh/exec-cmd (list bin) "")))
 
-;; Build one shared leaf the C sources link and the header they include.
-(def- build-dep ((root str) (target str) (dir str) (src str) (obj str) (hdr str)) -> str (!io !exec)
-  (checked (alien-s-cmd root (list "--verify-ir" "--hidden" "-O2" "--allow-fp-simd") target
-                        (sh/path-join root src) (sh/path-join dir obj) (list "--emit-header" (sh/path-join dir hdr)))))
-
 ;; Check the real C shell over the real leaf, then over every leaf that reads too much.
-(def- run-shell-suite ((root str) (target str) (dir str) (src str) (leaf str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-  (checked (alien-s-cmd root (append (list "--verify-ir" "--hidden" "-O2") (ca-duplex-flags)) target src (sh/path-join dir "header.o")
-                        (list "--emit-header" (sh/path-join dir "adsp_coreaudio_duplex_leaf_s.h"))))
-  (build-dep root target dir "lib/audio_rt/adsp_native_leaf_s.aln" "native.o" "adsp_native_leaf_s.h")
-  (build-dep root target dir "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "native-core.o" "adsp_native_core_leaf_s.h")
-  (checked (driver-cmd root (list "--verify-ir" "--strict-types" "--caps" "ffi,io" "-O2" "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")) target
-                       (sh/path-join root "tests/audio_rt/apple/coreaudio_duplex_shell_driver.aln")
-                       (sh/path-join dir "shell_main.o")))
+(def- run-shell-suite ((root str) (target str) (dir str) (src str) (leaf str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((shell-flags (list "--verify-ir" "--strict-types" "--caps" "ffi,io" "-O2" "--lib-dir" (sh/path-join root "tests/audio_rt/bridges")))
+         (shell-argv (driver-cmd root shell-flags target
+                               (sh/path-join root "tests/audio_rt/apple/coreaudio_duplex_shell_driver.aln")
+                               (sh/path-join dir "shell_main.o")))
+         (dep-argv (lambda ((s str) (o str) (h str)) -> (list str)
+                     (alien-s-cmd root (list "--verify-ir" "--hidden" "-O2" "--allow-fp-simd") target
+                                  (sh/path-join root s) (sh/path-join dir o)
+                                  (list "--emit-header" (sh/path-join dir h)))))
+         (builds (list (cons "header" (alien-s-cmd root (append (list "--verify-ir" "--hidden" "-O2") (ca-duplex-flags)) target src (sh/path-join dir "header.o")
+                                                              (list "--emit-header" (sh/path-join dir "adsp_coreaudio_duplex_leaf_s.h"))))
+                       (cons "native" (funcall dep-argv "lib/audio_rt/adsp_native_leaf_s.aln" "native.o" "adsp_native_leaf_s.h"))
+                       (cons "native-core" (funcall dep-argv "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "native-core.o" "adsp_native_core_leaf_s.h"))
+                       (cons "shell_main" shell-argv))))
+    (pool-check (lambda ((b (pair str (list str)))) -> SubJob (job (car b) (cdr b) nil))
+                (lambda ((b (pair str (list str))) (r Out)) -> i64 (check-build (cdr b) r))
+                builds))
   (let ((result (run-shell root dir cc leaf)))
     (need! (and (= (at result 0) 0) (equal (s/trim (at result 1)) "6 invalid lists left unread"))
            (cat "CoreAudio duplex shell failed\n" (at result 1) (at result 2))))
@@ -161,11 +219,15 @@
   0)
 
 ;; Verify both Linux objects, audit the Apple object, and run native checks when cc is available.
-(def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((src (sh/path-join root (ca-duplex-leaf))) (shim (sh/path-join dir "shim.o")) (apple-shim (sh/path-join dir "shim-apple.o"))
         (obj (lambda ((tgt str)) -> str (sh/path-join dir (cat "duplex-" tgt ".o")))))
-    (each (lambda ((tgt str)) -> bool (progn (compile-leaf root src tgt (obj tgt)) t))
-          (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
+    (pool-check (lambda ((tgt str)) -> SubJob (build-job root src tgt (obj tgt)))
+                (lambda ((tgt str) (r Out)) -> i64 (check-build (alien-s-cmd root (append (list "--verify-ir" "--hidden" "-O2") (ca-duplex-flags)) tgt src (obj tgt) (list "--emit-mir" (cat (obj tgt) ".mir"))) r))
+                (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
+    (pool-check (lambda ((tgt str)) -> SubJob (verify-job root tgt (obj tgt)))
+                (lambda ((tgt str) (r Out)) -> i64 (check-build (verify-obj-cmd root (ca-duplex-flags) tgt (cat (obj tgt) ".mir") (obj tgt) nil) r))
+                (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
     (compile-shim root "aarch64-apple-darwin" apple-shim nil)
     (audit-apple (obj "aarch64-apple-darwin") apple-shim)
     (let ((cc (sh/which "cc")))
@@ -177,7 +239,7 @@
             (run-shell-suite root target dir src (obj target) cc))))))
 
 ;; This standalone driver also runs from the audio_rt suite's isolated directory.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((root (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") (sh/cwd) ".")) (target (host-target nil)))
     (if (equal target "")
         (progn (print "[SKIP] coreaudio_duplex_leaf_s_test: needs x86-64 or AArch64 Linux") 0)

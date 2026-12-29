@@ -6,32 +6,89 @@
 (import audio_rt_host_helpers :as chl-host)
 (import sh :as chl-sh)
 (import str :as chl-str)
+(import audio_rt_pool_helpers :only (SubJob Out job pool-check))
 
 ;; Fail with both the observed and expected values.
 (def- chl-assert-equal ((label str) (actual any) (expected any)) -> bool
   (if (equal actual expected) t
     (error (cat label " expected " (str expected) ", got " (str actual)))))
 
-;; Generate the existing Typed Alien-S bridge headers used by the compiled C sources.
-(def- chl-generate-headers ((root str) (dir str) (sources (list str))) -> bool !exec
-  (if (null sources) t
+;; One pooled subprocess: its label, the error context `chl-run` would use, and its argv.
+(def- chl-pool-spec ((label str) (context str) (argv (list str))) -> (vec any) (vec label context argv))
+
+;; Job for one pooled subprocess.
+(def- chl-mk ((x (vec any))) -> SubJob (job (at x 0) (at x 2) nil))
+
+;; Require one pooled subprocess to have succeeded, with `chl-run`'s exact error text on failure.
+(def- chl-check ((x (vec any)) (r Out)) -> i64
+  (if (fx= (at r 0) 0) 0
+    (error (cat (car (at x 2)) " failed for " (at x 1) "\n" (at r 2) (at r 1)))))
+
+;; Generate the existing Typed Alien-S bridge headers used by the compiled C sources, in one pool.
+(def- chl-generate-headers ((root str) (dir str) (sources (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (pool-check chl-mk chl-check
+              (chl-header-specs root dir sources nil))
+  t)
+
+;; Header build specs for `sources` in order.
+(def- chl-header-specs ((root str) (dir str) (sources (list str)) (acc (list (vec any)))) -> (list (vec any))
+  (if (null sources)
+    (reverse acc)
     (let* ((source (car sources))
            (stem (chl-sh/basename source))
-           (name (sub stem 0 (fx- (len stem) 4))))
-      (chl-run (list (chl-sh/path-join root "build/alien") "--alien-s" "-O2" "--allow-fp-simd"
-                     "--file" (chl-sh/path-join root source)
-                     "--out-obj" (chl-sh/path-join dir (cat name ".o"))
-                     "--emit-header" (chl-sh/path-join dir (cat name ".h"))) source)
-      (chl-generate-headers root dir (cdr sources)))))
+           (name (sub stem 0 (fx- (len stem) 4)))
+           (argv (list (chl-sh/path-join root "build/alien") "--alien-s" "-O2" "--allow-fp-simd"
+                       "--file" (chl-sh/path-join root source)
+                       "--out-obj" (chl-sh/path-join dir (cat name ".o"))
+                       "--emit-header" (chl-sh/path-join dir (cat name ".h")))))
+      (chl-header-specs root dir (cdr sources) (cons (chl-pool-spec source source argv) acc)))))
 
-;; Compile, inspect and link the same C object to exercise the public helper path.
-(def- chl-test-object ((cc str) (root str) (dir str) (relative str) (stem str)) !exec
-  (let* ((source (chl-sh/path-join root (cat "ext/audio_rt/" relative "/" stem ".c")))
-         (obj (layout/compile-object cc source (chl-sh/path-join dir (cat stem ".o"))
-                             (list "-std=c11" "-fPIC" (cat "-I" dir))))
-         (layout (layout/read-layouts obj)))
-    (chl-run (list cc "-r" obj "-o" (chl-sh/path-join dir (cat stem "-linked.o"))) obj)
-    layout))
+;; Argv that `layout/compile-object` runs for source to obj with flags, without duplicating its flags.
+;; All paths here are absolute, so the helper's dash guard leaves them unchanged.
+(def- chl-compile-argv ((cc str) (source str) (obj str) (flags (list str))) -> (list str)
+  (cons cc (append flags (list "-g" "-c" source "-o" obj))))
+
+;; Compile the four audio C objects in one pool, then link the same objects in a second pool.
+;; Each object is still read back with `layout/read-layouts` in order afterwards.
+(def- chl-test-objects ((cc str) (root str) (dir str)
+                        (specs (list (pair str str)))) -> (list any) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((compile-specs (chl-object-compile-specs cc root dir specs nil))
+         (link-specs (chl-object-link-specs cc dir specs nil)))
+    (pool-check chl-mk chl-check compile-specs)
+    (pool-check chl-mk chl-check link-specs)
+    (chl-object-reads dir specs nil)))
+
+;; Compile specs for the four audio objects.
+(def- chl-object-compile-specs ((cc str) (root str) (dir str)
+                               (specs (list (pair str str))) (acc (list (vec any)))) -> (list (vec any))
+  (if (null specs)
+    (reverse acc)
+    (let* ((stem (cdr (car specs)))
+           (source (chl-sh/path-join root (cat "ext/audio_rt/" (car (car specs)) "/" stem ".c")))
+           (obj (chl-sh/path-join dir (cat stem ".o"))))
+      (chl-object-compile-specs cc root dir (cdr specs)
+                                (cons (chl-pool-spec stem source
+                                                     (chl-compile-argv cc source obj (list "-std=c11" "-fPIC" (cat "-I" dir))))
+                                      acc)))))
+
+;; Link specs for the four audio objects.
+(def- chl-object-link-specs ((cc str) (dir str)
+                            (specs (list (pair str str))) (acc (list (vec any)))) -> (list (vec any))
+  (if (null specs)
+    (reverse acc)
+    (let* ((stem (cdr (car specs))) (obj (chl-sh/path-join dir (cat stem ".o"))))
+      (chl-object-link-specs cc dir (cdr specs)
+                             (cons (chl-pool-spec stem obj
+                                                  (list cc "-r" obj "-o" (chl-sh/path-join dir (cat stem "-linked.o"))))
+                                   acc)))))
+
+;; Read the four pooled objects back, in order.
+(def- chl-object-reads ((dir str) (specs (list (pair str str))) (acc (list any))) -> (list any) (!exec !try)
+  (if (null specs)
+    acc
+    (chl-object-reads dir (cdr specs)
+                      (append acc (list (layout/read-layouts
+                                          (chl-sh/path-join dir (cat (cdr (car specs)) ".o"))))))))
 
 ;; Invoke a test build tool and preserve its diagnostics.
 (def- chl-run ((argv (list str)) (context str)) -> str !exec
@@ -90,11 +147,18 @@
   (chl-reject (xa-try (lambda () (layout/assert-field-offset ca "adsp_ca_buffer" "missing_member" 0)))
               "missing C field missing_member"))
 
-;; Use Linux's IDE union and the opaque DIR record already present in system headers.
-(def- chl-compile-dwarf-fixture ((cc str) (dir str) (version str)) -> str !exec
-  (layout/compile-object cc "/dev/null" (chl-sh/path-join dir (cat "layout-" version ".o"))
-    (list "-x" "c" (cat "-gdwarf-" version) "-fno-eliminate-unused-debug-types"
-          "-include" "linux/hdreg.h" "-include" "dirent.h")))
+;; Compile both DWARF fixtures in one pool, with the same flags as the sequential helper.
+(def- chl-compile-dwarf-fixtures ((cc str) (dir str)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
+  (pool-check chl-mk chl-check
+              (list (chl-pool-spec "dwarf-4" "/dev/null"
+                                   (chl-compile-argv cc "/dev/null" (chl-sh/path-join dir "layout-4.o")
+                                                     (list "-x" "c" "-gdwarf-4" "-fno-eliminate-unused-debug-types"
+                                                           "-include" "linux/hdreg.h" "-include" "dirent.h")))
+                    (chl-pool-spec "dwarf-5" "/dev/null"
+                                   (chl-compile-argv cc "/dev/null" (chl-sh/path-join dir "layout-5.o")
+                                                     (list "-x" "c" "-gdwarf-5" "-fno-eliminate-unused-debug-types"
+                                                           "-include" "linux/hdreg.h" "-include" "dirent.h")))))
+  (list (chl-sh/path-join dir "layout-4.o") (chl-sh/path-join dir "layout-5.o")))
 
 ;; Pin a union bit-field and one at a nonzero byte offset in an outer struct.
 (def- chl-check-bitfields ((obj str)) -> bool (!exec !try)
@@ -227,9 +291,9 @@
   (chl-reject-bit-offset cc dir 7 ".8byte 0x7fffffffffffffff" "invalid DWARF bit offset"))
 
 ;; Link two compilation units with the same tag so ambiguity is tested on real DWARF.
-(def- chl-check-dwarf-fixtures ((cc str) (dir str)) -> bool (!exec !try)
-  (let* ((dwarf4 (chl-compile-dwarf-fixture cc dir "4"))
-         (dwarf5 (chl-compile-dwarf-fixture cc dir "5"))
+(def- chl-check-dwarf-fixtures ((cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((fixtures (chl-compile-dwarf-fixtures cc dir))
+         (dwarf4 (nth 0 fixtures)) (dwarf5 (nth 1 fixtures))
          (pair (chl-sh/path-join dir "layout-pair.o")))
     (chl-check-bitfields dwarf4)
     (chl-check-bitfields dwarf5)
@@ -298,15 +362,15 @@
                       (layout/type-alignment cc obj nil (cat "union __attribute__((aligned(64))) " body)) 64)))
 
 ;; Pin real audio records, including a nested callback and an array of inline structs.
-(def- chl-check-audio ((cc str) (root str) (dir str)) -> i64 (!io !exec !try)
+(def- chl-check-audio ((cc str) (root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (chl-generate-headers root dir
     (list "lib/audio_rt/adsp_native_leaf_s.aln" "ext/audio_rt/native/adsp_native_core_leaf_s.aln"
           "ext/audio_rt/native/adsp_shim_leaf_s.aln" "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln"
           "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"))
-  (let* ((aa (chl-test-object cc root dir "android" "adsp_aaudio_core"))
-         (ca (chl-test-object cc root dir "apple" "adsp_coreaudio_core"))
-         (gate (chl-test-object cc root dir "native" "adsp_gate"))
-         (rack (chl-test-object cc root dir "native" "adsp_swap_rack"))
+  (let* ((objects (chl-test-objects cc root dir
+                                  (list (cons "android" "adsp_aaudio_core") (cons "apple" "adsp_coreaudio_core")
+                                        (cons "native" "adsp_gate") (cons "native" "adsp_swap_rack"))))
+         (aa (nth 0 objects)) (ca (nth 1 objects)) (gate (nth 2 objects)) (rack (nth 3 objects))
          (aa-source (chl-sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c"))
          (defines (layout/read-defines cc aa-source "" (list "-std=c11" "-fPIC" (cat "-I" dir))))
          (producer (if (has defines "__clang__") "clang" "gcc")))
@@ -352,7 +416,7 @@
     (if (null path) (progn (print (cat "[SKIP] c_header_layout (" name "): " name " not found")) nil) (list path))))
 
 ;; Run the assertions under each compiler, isolating all generated files.
-(def- chl-check-each ((compilers (list str)) (root str)) -> i64 (!io !exec !fs-ro !try)
+(def- chl-check-each ((compilers (list str)) (root str)) -> i64 (!io !exec !fs-ro !actors !try)
   (if (null compilers) 0
     (progn
       (chl-sh/with-temp-dir "c-header-layout"
@@ -360,7 +424,7 @@
       (chl-check-each (cdr compilers) root))))
 
 ;; Check the macro and signed-constant parsers once, then everything else per compiler.
-(def- chl-check-suite () -> i64 (!io !exec !fs-ro !try)
+(def- chl-check-suite () -> i64 (!io !exec !fs-ro !actors !try)
   (let ((compilers (chl-compilers)))
     (cond
       ((null compilers) (print "[SKIP] c_header_layout: no C compiler found") 0)
@@ -371,7 +435,7 @@
        (chl-check-each compilers (chl-host/repo-root))))))
 
 ;; Re-read the compiled fixture in a child process with a different message locale.
-(def xa-cli-main () -> i64 (!io !exec !fs-ro !try)
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !actors !try)
   (let ((args (cdr (sys-argv))))
     (if (and (fx= (len args) 2) (equal (car args) "--locale-check"))
       (let ((aa (layout/read-layouts (cadr args))))
