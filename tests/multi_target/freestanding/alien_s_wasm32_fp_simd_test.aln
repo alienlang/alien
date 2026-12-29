@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+#!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/multi_target/freestanding/alien_s_wasm32_fp_simd_test.aln
 ;;; End-to-end verification of freestanding Typed Alien-S `wasm32-none --out-obj --allow-fp-simd`:
 ;;;   1. Binary LLVM Wasm32 `.o` audit across -O1, -O2, -Os: exact Clang wasm32 C-ABI TYPE signatures
@@ -27,7 +27,8 @@
 
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (env-file-or find-in-safe-dirs list-has-str-p missing-wasm-tools no-skip-strict-mode-p))
+(import ml.cabi_harness :as cabi)
+(import mt_fs_helpers :only (env-file-or find-in-safe-dirs list-has-str-p missing-wasm-tools no-skip-strict-mode-p))
 
 (def- fp32-check ((label str) (ok bool)) -> bool !io
   (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
@@ -50,22 +51,63 @@
 ;; Validated Host Tool Discovery (matching sh/safe-exe-p hygiene)
 ;; ---------------------------------------------------------------------------
 
-(def- fp32-clang-works-p ((cc str) (dir str)) -> bool (!fs !exec)
-  (if (or (fx= (len cc) 0) (not (sh/exec-p cc)))
-    nil
-    (let ((cf (cat dir "/probe_fpsimd.c")) (of (cat dir "/probe_fpsimd.o")))
-      (write-file cf "#include <stdint.h>\n#include <wasm_simd128.h>\nfloat f(float x){return x;}\n")
-      (let ((r (sys-exec (list cc "--target=wasm32-unknown-unknown" "-msimd128" "-ffreestanding" "-std=c11" "-O2" "-c" cf "-o" of) "")))
-        (fx= (at r 0) 0)))))
+;; True when argv runs (`argv --version` exits 0): distinguishes a broken
+;; compiler (/bin/false) from a merely wasm-incapable one (host gcc).
+(def- fp32-version-ok-p ((argv (list str))) -> bool (!fs-ro !exec)
+  (fx= (at (sys-exec (append argv (list "--version")) "") 0) 0))
 
-(def- fp32-find-clang ((dir str)) -> str (!fs !exec)
-  (let ((env (sh/getenv "WASM_CC")) (w (sh/which "clang")))
+;; True when argv compiles a trivial freestanding wasm32 -msimd128 C11 file.
+(def- fp32-probe-cc ((argv (list str)) (dir str)) -> bool (!fs !exec)
+  (let ((cf (cat dir "/probe_fpsimd.c")) (of (cat dir "/probe_fpsimd.o")))
+    (write-file cf "#include <stdint.h>\n#include <wasm_simd128.h>\nfloat f(float x){return x;}\n")
+    (fx= (at (sys-exec (append argv (list "--target=wasm32-unknown-unknown" "-msimd128" "-ffreestanding"
+                                          "-std=c11" "-O2" "-c" cf "-o" of)) "") 0) 0)))
+
+;; Default wasm32 clang when neither WASM_CC nor CC is set: nil when absent.
+(def- fp32-probe-host-cc ((argv (list str))) -> bool (!fs-ro !exec)
+  (fx= (at (sys-exec (append argv (list "-x" "c" "-" "-o" "/dev/null")) "int main(void){return 0;}\n") 0) 0))
+
+;; Host CC argv for the native reference link: explicit CC fails closed at
+;; use; a default-resolved compiler that cannot compile stdin counts absent.
+(def- fp32-host-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((argv (cabi/cc-command)))
+    (if (or (null argv) (stringp (sh/getenv "CC")) (fp32-probe-host-cc argv)) argv nil)))
+
+(def- fp32-default-clang ((dir str)) -> any (!io !fs !exec !try)
+  (let ((argv (cabi/compiler-command "WASM_CC" (list "clang" "cc"))))
+    (if (or (null argv) (not (fp32-probe-cc argv dir))) nil argv)))
+
+;; Resolve the wasm32 C compiler argv actually passed to every wasm C step
+;; (never a hardcoded `clang` string): explicit WASM_CC fails closed on any
+;; problem; explicit CC is tried first (broken fails closed via --version)
+;; with fallback to the default clang when merely wasm-incapable (keeps
+;; CC="gcc -pipe" green); unset CC with no clang on PATH returns nil.
+;; Clang is detected via --version, never by path substring.
+(def- fp32-explicit-cc ((raw str) (dir str) (tag str) (strict-probe bool)) -> any (!io !fs !exec !try)
+  (match (cabi/split-shell-words raw)
+    ((cabi/WordsErr msg) (error (cat "invalid " tag ": " msg)))
+    ((cabi/WordsOk ws)
+      (if (or (null ws) (fx= (len (car ws)) 0))
+        (error (cat "invalid " tag ": empty compiler command"))
+        (let ((exe (cabi/resolve-exe-path (car ws))))
+          (if (null exe)
+            (error (cat tag " executable not found: " (car ws)))
+            (let ((argv (cons exe (cdr ws))))
+              (cond
+                ((not (fp32-version-ok-p argv))
+                 (error (cat tag " cannot run --version (broken compiler): " (car ws))))
+                ((fp32-probe-cc argv dir) argv)
+                (strict-probe
+                 (error (cat tag " cannot compile wasm32 SIMD (need clang): " (car ws))))
+                (t (fp32-default-clang dir))))))))))
+
+(def- fp32-resolve-clang ((dir str)) -> any (!io !fs !exec !try)
+  (let ((wenv (sh/getenv "WASM_CC"))
+        (cenv (sh/getenv "CC")))
     (cond
-      ((and (stringp env) (fp32-clang-works-p env dir)) env)
-      ((fp32-clang-works-p "/usr/bin/clang" dir) "/usr/bin/clang")
-      ((and (stringp w) (fp32-clang-works-p w dir)) w)
-      (t ""))))
-
+      ((stringp wenv) (fp32-explicit-cc wenv dir "WASM_CC" t))
+      ((stringp cenv) (fp32-explicit-cc cenv dir "CC" nil))
+      (t (fp32-default-clang dir)))))
 (def- fp32-trim-slash-end ((d str) (n i64)) -> i64
   (if (and (fx> n 1) (fx= (byte d (fx- n 1)) 47)) (fp32-trim-slash-end d (fx- n 1)) n))
 
@@ -916,7 +958,7 @@
     "static uint8_t g_lx_buf[160];\n"
     "void fp_trap_hook(void) { g_hits++; }\n"
     "int64_t get_hits(void) { return g_hits; }\n"
-    "uint32_t get_canary_addr(void) { return (uint32_t)(uintptr_t)&g_canary[0]; }\n"
+    "uint64_t get_canary_u64(void) { return (uint64_t)(uintptr_t)&g_canary[0]; }\n"
     "uint64_t check_canary(void) { uint64_t s = 0; for (int i = 0; i < 8; ++i) s ^= g_canary[i]; return s; }\n"
     "float c_nl_f32(float x, int64_t idx) { return nl_ret_f32(x, idx); }\n"
     "double c_nl_f64(double x, int64_t idx) { return nl_ret_f64(x, idx); }\n"
@@ -961,7 +1003,7 @@
     "if (WebAssembly.Module.imports(mod).length !== 0) process.exit(1);\n"
     "const e = new WebAssembly.Instance(mod).exports;\n"
     "const sp = e.__stack_pointer, sp0 = sp.value, sp0u = sp0 >>> 0;\n"
-    "const canAddr = e.get_canary_addr() >>> 0;\n"
+    "const canAddr = Number(e.get_canary_u64());\n"
     "if (layout === 'stack-first' && !(sp0u <= canAddr)) process.exit(1);\n"
     "if (layout === 'stack-last' && !(sp0u > canAddr)) process.exit(1);\n"
     "const expCan = e.check_canary();\n"
@@ -1067,7 +1109,7 @@
 ;; Suite 2: Live Bit-Exact Parity (Node V8 Wasm32 vs Native x86-64-none)
 ;; ---------------------------------------------------------------------------
 
-(def- run-diff-live ((alien str) (cc str) (ld (list str)) (nd str) (dir str) (full-src str)) -> bool (!io !fs !exec)
+(def- run-diff-live ((alien str) (hcc (list str)) (cc (list str)) (ld (list str)) (nd str) (dir str) (full-src str)) -> bool (!io !fs !exec)
   (let* ((dn (cat dir "/s2_x64"))
          (x64-o (cat dn "/fp_mod.o")) (x64-h (cat dn "/fp_mod.h"))
          (x64-c (cat dn "/main.c")) (x64-bin (cat dn "/native_diff")))
@@ -1076,14 +1118,14 @@
       (list alien "--target" "x86-64-none" "--allow-fp-simd" "-O2"
             "--file" full-src "--out-obj" x64-o "--emit-header" x64-h))
     (write-file x64-c (native-diff-driver-c))
-    (fp32-ok "2a: build native x86-64 reference binary (C11 -Wall -Wextra -Werror -ffp-contract=off)"
-      (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-O2" (cat "-I" dn) x64-c x64-o "-o" x64-bin))
+    (fp32-ok "2a: build native x86-64 reference binary (resolved host CC argv)"
+      (append hcc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-O2" (cat "-I" dn) x64-c x64-o "-o" x64-bin)))
     ;; Also check C++20 header compatibility with -Wall -Wextra -Werror
     (let ((cpp-f (cat dn "/hdr_chk.cpp")) (cpp-o (cat dn "/hdr_chk.o")))
       (write-file cpp-f "#include \"fp_mod.h\"\nfloat cpp_ok(float a, float b) { auto p1 = &f32_arith; auto p2 = &ml_q8_0_dot_simd; (void)p2; return p1(a, b); }\n")
       (fp32-ok "2a: C++20 header check (-std=c++20 -Wall -Wextra -Werror)"
-        (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c++20" "-Wall" "-Wextra" "-Werror"
-              (cat "-I" dn) "-c" cpp-f "-o" cpp-o)))
+        (append cc (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c++20" "-Wall" "-Wextra" "-Werror"
+                         (cat "-I" dn) "-c" cpp-f "-o" cpp-o))))
     (let ((ref-out (fp32-ok "2a: execute native x86-64 reference oracle" (list x64-bin))))
       (fp32-check "2a: native reference produced 42 hex bit-pattern slots"
         (fx= (len (s/split-lines (s/trim ref-out))) 42))
@@ -1091,16 +1133,16 @@
       (run-diff-wasm-opt cc ld nd dir "-O2" ref-out)
       (run-diff-wasm-opt cc ld nd dir "-Os" ref-out))))
 
-(def- run-diff-wasm-opt ((cc str) (ld (list str)) (nd str) (dir str) (opt str) (ref-out str)) -> bool (!io !fs !exec)
+(def- run-diff-wasm-opt ((cc (list str)) (ld (list str)) (nd str) (dir str) (opt str) (ref-out str)) -> bool (!io !fs !exec)
   (let* ((tag (sub opt 1 (len opt)))
          (d (cat dir "/s1_" tag))
          (wo (cat d "/fp_mod.o")) (wc (cat d "/wdriver.c")) (wco (cat d "/wdriver.o"))
          (wasm (cat d "/diff.wasm")) (jsf (cat d "/diff.js")))
     (write-file wc (wasm-diff-driver-c))
     (write-file jsf (wasm-diff-js))
-    (fp32-ok (cat "2b: clang wasm32 -msimd128 C11 harness (" opt ")")
-      (list cc "--target=wasm32-unknown-unknown" "-msimd128" "-ffreestanding" "-std=c11"
-            "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-O2" (cat "-I" d) "-c" wc "-o" wco))
+    (fp32-ok (cat "2b: wasm32 -msimd128 C11 harness via resolved CC argv (" opt ")")
+      (append cc (list "--target=wasm32-unknown-unknown" "-msimd128" "-ffreestanding" "-std=c11"
+                       "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-O2" (cat "-I" d) "-c" wc "-o" wco)))
     (fp32-ok (cat "2b: wasm-ld --no-entry --gc-sections link (" opt ")")
       (append ld (list "--no-entry" "--gc-sections" "--export=wasm_run_diff" "--export=wasm_get_slot"
                        wco wo "-o" wasm)))
@@ -1140,7 +1182,7 @@
 ;; Suite 3: Traps, 0xFFFFFFFF Straddles, Non-Leaf local-buf SP, --hidden, --gc-sections
 ;; ---------------------------------------------------------------------------
 
-(def- run-traps-live ((alien str) (cc str) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
+(def- run-traps-live ((alien str) (cc (list str)) (ld (list str)) (nd str) (dir str)) -> bool (!io !fs !exec)
   (let* ((d (cat dir "/s3")) (src (cat d "/fp_trap.aln")) (cf (cat d "/fp_trap.c")) (jsf (cat d "/fp_trap.js"))
          (has-nsf (fp32-ld-has-no-stack-first-p ld)))
     (sh/mkdir-p d)
@@ -1173,12 +1215,12 @@
         (fp32-check "3h: linked .wasm with --export-dynamic does not export hid_f32"
           (not (s/contains hwb "hid_f32")))))))
 
-(def- run-traps-opt ((alien str) (cc str) (ld (list str)) (has-nsf bool) (nd str) (d str) (opt str) (src str) (cf str) (jsf str)) -> bool (!io !fs !exec)
+(def- run-traps-opt ((alien str) (cc (list str)) (ld (list str)) (has-nsf bool) (nd str) (d str) (opt str) (src str) (cf str) (jsf str)) -> bool (!io !fs !exec)
   (let* ((tag (sub opt 1 (len opt)))
          (obj (cat d "/t_" tag ".o")) (hdr (cat d "/fp_trap.h")) (co (cat d "/c_" tag ".o"))
          (w-sf (cat d "/sf_" tag ".wasm")) (w-sl (cat d "/sl_" tag ".wasm"))
          (exps (list "--no-entry" "--gc-sections" "--export=__stack_pointer"
-                     "--export=get_hits" "--export=get_canary_addr" "--export=check_canary"
+                     "--export=get_hits" "--export=get_canary_u64" "--export=check_canary"
                      "--export=c_nl_f32" "--export=c_nl_f64" "--export=c_nl_cvt"
                      "--export=c_oob_f32" "--export=c_oob_f64" "--export=c_oob_v128"
                      "--export=c_null_f32" "--export=c_null_f64" "--export=c_null_v128"
@@ -1196,9 +1238,9 @@
       (list alien "--target" "wasm32-none" "--allow-fp-simd" opt
             "--trap-mode" "sym:fp_trap_hook" "--file" src "--out-obj" obj "--emit-header" hdr))
     (if (equal opt "-O2") (audit-o2-fp-loadx-storex obj) t)
-    (fp32-ok (cat "3: clang trap C harness (" opt ")")
-      (list cc "--target=wasm32-unknown-unknown" "-msimd128" "-ffreestanding" "-std=c11"
-            "-Wall" "-Wextra" "-Werror" "-O2" (cat "-I" d) "-c" cf "-o" co))
+    (fp32-ok (cat "3: trap C harness via resolved CC argv (" opt ")")
+      (append cc (list "--target=wasm32-unknown-unknown" "-msimd128" "-ffreestanding" "-std=c11"
+                       "-Wall" "-Wextra" "-Werror" "-O2" (cat "-I" d) "-c" cf "-o" co)))
     (fp32-ok (cat "3: link --stack-first (" opt ")")
       (append ld (append (cons "--stack-first" exps) (list co obj "-o" w-sf))))
     (fp32-check (cat "3: Node --stack-first traps/straddles/SP (" opt ")")
@@ -1269,6 +1311,39 @@
       (fp32-fail lbl need av)
       (run-neg-loop alien d o (cdr cs) (fx+ i 1)))))
 
+;; Library-level planted-fault proof: rebuild the real FP/SIMD SUT with a live
+;; semantic fault (`f32_arith` subtracts 0.5 instead of 0.25), confirm the Node
+;; bit-exact run FAILS against the native reference, revert cleanly, and
+;; confirm it PASSES again.
+(def- fp32-fault-proof ((alien str) (cc (list str)) (ld (list str)) (nd str) (dir str) (full-src str)) -> bool (!io !fs !exec)
+  (let* ((src (cat dir "/fp_fault.aln")) (oo (cat dir "/fp_fault.o")) (ww (cat dir "/fp_fault.wasm"))
+         (good (read-file full-src))
+         (bad (s/replace-all good "(d f32 (f32- s (f32 0.25)))" "(d f32 (f32- s (f32 0.5)))"))
+         (ref-bin (cat dir "/s2_x64/native_diff"))
+         (jsf (cat dir "/s1_O2/diff.js")) (wco (cat dir "/s1_O2/wdriver.o")))
+    (if (equal good bad) (error "[FAIL] fault proof: SUT pattern not found") t)
+    (write-file src bad)
+    (fp32-ok "6: compile faulty FP/SIMD SUT (-O2)"
+      (list alien "--target" "wasm32-none" "--allow-fp-simd" "-O2" "--file" src "--out-obj" oo))
+    (fp32-ok "6: link faulty FP/SIMD .wasm"
+      (append ld (list "--no-entry" "--gc-sections" "--export=wasm_run_diff" "--export=wasm_get_slot"
+                       wco oo "-o" ww)))
+    (let* ((ref-out (at (sys-exec (list ref-bin) "") 1))
+           (r (sys-exec (list nd jsf ww) "")))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (s/trim ref-out)))
+        (error (cat "[FAIL] fault proof: faulty FP/SIMD SUT still matches native reference\n" (at r 1)))
+        (fp32-check "6: planted SUT fault (f32_arith 0.25->0.5) fails Node parity" t)))
+    (write-file src good)
+    (fp32-ok "6: rebuild reverted FP/SIMD SUT (-O2)"
+      (list alien "--target" "wasm32-none" "--allow-fp-simd" "-O2" "--file" src "--out-obj" oo))
+    (fp32-ok "6: relink reverted FP/SIMD .wasm"
+      (append ld (list "--no-entry" "--gc-sections" "--export=wasm_run_diff" "--export=wasm_get_slot"
+                       wco oo "-o" ww)))
+    (let* ((ref-out2 (at (sys-exec (list ref-bin) "") 1))
+           (r2 (sys-exec (list nd jsf ww) "")))
+      (fp32-check "6: reverted FP/SIMD SUT passes Node parity"
+        (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) (s/trim ref-out2)))))))
+
 ;; Suite entrypoint: run every wasm32-none FP/SIMD object, parity, and negative check; return the exit code.
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((alien (env-file-or "ALIEN_BIN" "build/alien"))
@@ -1283,19 +1358,24 @@
                          (audit-obj-compile alien dir "-O2" sc-src full-src)
                          (audit-obj-compile alien dir "-Os" sc-src full-src)
                          (run-negatives alien dir)
-                         (let* ((cc (fp32-find-clang dir))
+                         (let* ((hcc (fp32-host-cc))
+                                (cc (fp32-resolve-clang dir))
                                 (ld (fp32-find-ld))
                                 (nd (fp32-find-node))
-                                (miss (missing-wasm-tools cc ld nd)))
-                           (if (fx> (len miss) 0)
+                                (miss (missing-wasm-tools (if (null cc) "" "wasm32-clang") ld nd))
+                                (miss-hcc (if (null hcc) "host cc (CC/cc/gcc/clang)" ""))
+                                (miss-all (if (fx= (len miss-hcc) 0) miss
+                                            (cat miss (if (fx= (len miss) 0) "" ", ") miss-hcc))))
+                           (if (fx> (len miss-all) 0)
                              (if (no-skip-strict-mode-p)
-                               (error (cat "[FAIL] missing required optional host tool(s) under strict mode: " miss))
+                               (error (cat "[FAIL] missing required optional host tool(s) under strict mode: " miss-all))
                                (progn
-                                 (print (cat "[SKIP] wasm32-none FP/SIMD live clang/wasm-ld/Node checks: missing " miss))
+                                 (print (cat "[SKIP] wasm32-none FP/SIMD live clang/wasm-ld/Node/host-cc checks: missing " miss-all))
                                  'skipped))
                              (progn
-                               (run-diff-live alien cc ld nd dir full-src)
+                               (run-diff-live alien hcc cc ld nd dir full-src)
                                (run-traps-live alien cc ld nd dir)
+                               (fp32-fault-proof alien cc ld nd dir full-src)
                                'ok))))))))
     (sh/rm-rf dir)
     (cond

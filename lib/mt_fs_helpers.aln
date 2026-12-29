@@ -1,0 +1,196 @@
+;;; lib/mt_fs_helpers.aln -- Freestanding Batch-D multi-target test helpers living under lib/
+;;;
+;;; The six `tests/multi_target/freestanding` Batch-D suites
+;;; (`alien_s_win64_coff_test`, `alien_s_wasm32_addr_guard_test`,
+;;; `alien_s_wasm32_fp_simd_test`, `alien_s_wasm32_obj_test`,
+;;; `alien_s_wave_a_macho_test`, `alien_s_wave_b1_test`) run with
+;;; `--lib-dir lib` only, so they cannot import `mt_test_helpers` (which lives
+;;; under `tests/multi_target/`). This module vendors the exact subset those
+;;; suites need -- strict skip-mode checks, safe tool lookup, binary
+;;; readers/encoders, AArch64 emitters, ELF section search, wasm tool
+;;; reporting, and the `--lib` host link pipeline -- with identical semantics
+;;; to `tests/multi_target/mt_test_helpers.aln` and
+;;; `tests/multi_target/runner_fixtures.aln`.
+
+(module mt_fs_helpers
+  (import sh :as sh)
+  (export no-skip-strict-mode-p env-file-or
+          safe-home-exe has-substr-p count-substr-from list-has-str-p
+          find-qemu-usr-local find-in-safe-dirs missing-wasm-tools
+          cstr rd-u16 rd-u32 rd-u64 enc-u16 zero-bytes words-to-bytes
+          a64-movz a64-movk a64-emit a64-bl a64-movz-masked a64-load-imm a64-assert-eq
+          elf-find-sec
+          lib-host-call lib-host-call-flags lib-host-link lib-host-fill0 build-lib-host)
+
+  ;; True when SKIP must fail: --no-skip, or ALIEN_NO_SKIP, ALIEN_STRICT_TESTS, or CI set (not "0").
+  (def no-skip-strict-mode-p () -> bool (!io !exec)
+    (let ((ns (sh/getenv "ALIEN_NO_SKIP")) (st (sh/getenv "ALIEN_STRICT_TESTS")) (ci (sh/getenv "CI")))
+      (or (not (null (member "--no-skip" (sys-argv))))
+          (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+          (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+          (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+  ;; Path from environment variable `env` when it names an existing file, else the repo-relative `rel`.
+  (def env-file-or ((env str) (rel str)) -> str (!fs-ro !exec)
+    (let ((v (sh/getenv env)))
+      (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+  ;; First `home/rel` among `rels`, in order, that passes sh/safe-exe-p, or nil unless `home` is absolute.
+  (def- safe-exe-under ((home (? str)) (rels (list str))) -> (? str) (!fs-ro !exec)
+    (if (or (null home) (not (stringp home)) (fx= (len home) 0) (not (fx= (byte home 0) 47)) (null rels))
+      nil
+      (let ((p (sh/path-join home (car rels))))
+        (if (sh/safe-exe-p p) p (safe-exe-under home (cdr rels))))))
+
+  ;; First vetted `$HOME/rel` among `rels` (user-owned, not other-writable), or nil unless HOME is absolute.
+  (def safe-home-exe ((rels (list str))) -> (? str) (!fs-ro !exec)
+    (safe-exe-under (sh/getenv "HOME") rels))
+
+  ;; True when `needle` occurs in `haystack`.
+  (def has-substr-p ((haystack str) (needle str)) -> bool
+    (fx>= (string-find haystack needle 0) 0))
+
+  ;; Count non-overlapping occurrences of `needle` in `hay` from `pos`, added to `acc` (`acc` for an empty needle).
+  (def count-substr-from ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (if (fx= (len needle) 0)
+      acc
+      (let ((idx (string-find hay needle pos)))
+        (if (fx< idx 0) acc (count-substr-from hay needle (fx+ idx (len needle)) (fx+ acc 1))))))
+
+  ;; True when the string list `xs` contains `want`.
+  (def list-has-str-p ((xs (list str)) (want str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) want) t) (t (list-has-str-p (cdr xs) want))))
+
+  ;; Locate qemu-aarch64 via PATH, /usr/local/bin, or a vetted $HOME/bin, or nil.
+  (def find-qemu-usr-local () -> (? str) (!fs-ro !exec)
+    (let ((w (sh/which "qemu-aarch64")))
+      (cond
+        ((and (stringp w) (sh/exec-p w)) w)
+        ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+        (t (safe-home-exe (list "bin/qemu-aarch64"))))))
+
+  ;; Comma-separated names of missing wasm32 tools (clang, wasm-ld, node).
+  (def missing-wasm-tools ((cc str) (ld (list str)) (nd str)) -> str
+    (let* ((m0 nil)
+           (m1 (if (fx= (len nd) 0) (cons "node" m0) m0))
+           (m2 (if (null ld) (cons "wasm-ld/ld.lld" m1) m1))
+           (m3 (if (fx= (len cc) 0) (cons "wasm32-clang" m2) m2)))
+      (string-join m3 ", ")))
+
+  ;; First safe executable `dir/name` among `dirs`, or "".
+  (def find-in-safe-dirs ((name str) (dirs (list str))) -> str (!fs-ro !exec)
+    (if (null dirs) ""
+      (let* ((d (car dirs)) (p (if (equal d "/") (cat "/" name) (cat d "/" name))))
+        (if (sh/safe-exe-p p) p (find-in-safe-dirs name (cdr dirs))))))
+
+  ;; ---- Binary readers and encoders ----
+
+  ;; Offset of the NUL ending the C string at `p` in `b`, bounded by `lim`.
+  (def- cstr-end ((b str) (p i64) (lim i64)) -> i64
+    (cond ((fx>= p lim) lim) ((fx= (byte b p) 0) p) (t (cstr-end b (fx+ p 1) lim))))
+
+  ;; NUL-terminated C string at `off` in `b`, bounded by `lim`.
+  (def cstr ((b str) (off i64) (lim i64)) -> str
+    (if (or (fx< off 0) (fx>= off lim)) "" (sub b off (cstr-end b off lim))))
+
+  ;; Little-endian unsigned 16-bit integer at `p` in `b`.
+  (def rd-u16 ((b str) (p i64)) -> i64 (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+
+  ;; Little-endian unsigned 32-bit integer at `p` in `b`.
+  (def rd-u32 ((b str) (p i64)) -> i64 (fxor (rd-u16 b p) (fxshl (rd-u16 b (fx+ p 2)) 16)))
+
+  ;; Little-endian unsigned 64-bit integer at `p` in `b` (exact for the full range).
+  (def rd-u64 ((b str) (p i64)) -> i64 (+ (rd-u32 b p) (* (rd-u32 b (fx+ p 4)) 4294967296)))
+
+  ;; Two-byte little-endian encoding of `v`.
+  (def enc-u16 ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Push `n` zero bytes onto `sb` and return its contents.
+  (def- zero-bytes-loop ((sb any) (n i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (zero-bytes-loop (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; String of `n` zero bytes.
+  (def zero-bytes ((n i64)) -> str (zero-bytes-loop (strbuf-new n) n))
+
+  ;; Little-endian bytes of 32-bit words `ws` after the reversed prefix `acc`.
+  (def words-to-bytes ((ws (list i64)) (acc (list str))) -> str
+    (if (null ws) (bytes-concat (reverse acc)) (words-to-bytes (cdr ws) (cons (bytes-u32 (car ws)) acc))))
+
+  ;; Encode AArch64 MOVZ Xd, #imm16, LSL #(hw*16).
+  (def a64-movz ((rd i64) (imm i64) (hw i64)) -> i64
+    (fxor 3531603968 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm 65535) 5) rd))))
+
+  ;; Encode AArch64 MOVK Xd, #imm16, LSL #(hw*16).
+  (def a64-movk ((rd i64) (imm i64) (hw i64)) -> i64
+    (fxor 4068474880 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm 65535) 5) rd))))
+
+  ;; Append instruction words `ws` to the (reversed-words . byte-offset) emitter state.
+  (def a64-emit ((st (pair (list i64) i64)) (ws (list i64))) -> (pair (list i64) i64)
+    (if (null ws) st (a64-emit (cons (cons (car ws) (car st)) (fx+ (cdr st) 4)) (cdr ws))))
+
+  ;; Encode AArch64 BL from `pc` to `tgt`.
+  (def a64-bl ((pc i64) (tgt i64)) -> i64 (fxor 2483027968 (fxand (fxshr (fx- tgt pc) 2) 67108863)))
+
+  ;; Encode AArch64 MOVZ Xd, #imm16, LSL #(hw*16) with `rd` masked to 5 bits.
+  (def a64-movz-masked ((rd i64) (imm16 i64) (hw i64)) -> i64
+    (fxor 3531603968 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) (fxand rd 31)))))
+
+  ;; Encode AArch64 MOVK Xd, #imm16, LSL #(hw*16) with `rd` masked to 5 bits.
+  (def- a64-movk-masked ((rd i64) (imm16 i64) (hw i64)) -> i64
+    (fxor 4068474880 (fxor (fxshl hw 21) (fxor (fxshl (fxand imm16 65535) 5) (fxand rd 31)))))
+
+  ;; MOVZ/MOVK sequence loading the 64-bit immediate `v` into `rd`.
+  (def a64-load-imm ((rd i64) (v int)) -> (list i64)
+    (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
+           (c0 (mod u 65536)) (c1 (mod (/ u 65536) 65536))
+           (c2 (mod (/ u 4294967296) 65536)) (c3 (mod (/ u 281474976710656) 65536))
+           (ws (list (a64-movz-masked rd c0 0)))
+           (ws (if (not (= c1 0)) (append ws (list (a64-movk-masked rd c1 1))) ws))
+           (ws (if (not (= c2 0)) (append ws (list (a64-movk-masked rd c2 2))) ws)))
+      (if (not (= c3 0)) (append ws (list (a64-movk-masked rd c3 3))) ws)))
+
+  ;; Instruction words that exit with `code` unless x0 equals the immediate `want`.
+  (def a64-assert-eq ((want int) (code i64)) -> (list i64)
+    (append (a64-load-imm 11 want)
+            (list 3943366687 1409286272 (a64-movz-masked 0 code 0) (a64-movz-masked 8 94 0) 3556769793)))
+
+  ;; ELF64 section index matching type `wty` (> 0) or name `wnm`, or -1.
+  (def elf-find-sec ((b str) (shoff i64) (shnum i64) (sto i64) (ste i64) (wty i64) (wnm str) (i i64)) -> i64
+    (if (fx>= i shnum) -1
+      (let* ((h (fx+ shoff (fx* i 64))) (ty (rd-u32 b (fx+ h 4))) (nm (cstr b (fx+ sto (rd-u32 b h)) ste)))
+        (if (or (and (fx> wty 0) (fx= ty wty)) (and (fx> (len wnm) 0) (equal nm wnm))) i
+          (elf-find-sec b shoff shnum sto ste wty wnm (fx+ i 1))))))
+
+  ;; ---- Alien hosts for libraries under test (fixtures/lib_host_util.aln) ----
+
+  ;; Assembly with the lh_* call probes that every host for tgt links.
+  (def lib-host-call ((tgt str)) -> str
+    (cat "tests/multi_target/fixtures/leaf_cabi/" (if (has-substr-p tgt "aarch64") "cs_a64.S" "cs_x64.S")))
+
+  ;; Flags that the probe file for tgt needs: the AArch64 hosts want the full probe, not the small signal one.
+  (def lib-host-call-flags ((tgt str)) -> (list str) (if (has-substr-p tgt "aarch64") (list "-DCS_FULL_PROBE") nil))
+
+  ;; Command that links host object obj for tgt with rest into exe: cmd is a compiler and its flags. The host's export
+  ;; h_main becomes the C main.
+  (def lib-host-link ((cmd (list str)) (tgt str) (obj str) (rest (list str)) (exe str)) -> (list str)
+    (append cmd
+            (append (list (if (has-substr-p tgt "apple") "-Wl,-alias,_h_main,_main" "-Wl,--defsym=main=h_main"))
+                    (append (lib-host-call-flags tgt)
+                            (append (list (lib-host-call tgt) obj) (append rest (list "-o" exe)))))))
+
+  ;; argv with the probe's dead-stack fill set to 0. Drivers run a linked host once as built (junk fill) and once
+  ;; through this, because its library initializes only once per process and uninitialized locals don't all show
+  ;; under the same fill. Hosts that reload their library alternate fills across their own cycles instead.
+  (def lib-host-fill0 ((argv (list str))) -> (list str)
+    (append (list "/usr/bin/env" "ALIEN_LIB_HOST_FILL=0") argv))
+
+  ;; Compile the host tests/multi_target/<src> for tgt into out; t on success (compiler errors go to stderr). lib-tgt is
+  ;; the target of the library under test: when both keep their thread context in %gs, the host moves to r15.
+  (def build-lib-host ((tgt str) (lib-tgt str) (src str) (out str)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 300 nil
+               (append (list "build/alien" "--lib" "--lib-prefix" "h_" "--strict-types" "-O2" "--verify-ir" "--lib-dir"
+                             "tests/multi_target/fixtures" "--target" tgt "--file" (cat "tests/multi_target/" src)
+                             "--out-obj" out)
+                       (if (and (equal tgt "x86-64-linux") (equal lib-tgt tgt)) (list "--lib-tc=r15") nil))
+               "")))
+      (if (and (fx= (at r 0) 0) (sh/file-p out)) t (progn (print-err (cat "  [HOST] " src ": " (at r 1) (at r 2))) nil)))))

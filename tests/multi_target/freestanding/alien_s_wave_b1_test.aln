@@ -1,4 +1,4 @@
-#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+#!/usr/bin/env -S alien-run --lib-dir lib
 ;;; tests/multi_target/freestanding/alien_s_wave_b1_test.aln
 ;;; Typed Alien-S Wave B1 end-to-end multi-target verification suite:
 ;;;   1. `(local-buf name N)` -> `(slice u8 mut)` stack buffers (zero-init, nested, passed to call-leaf,
@@ -16,9 +16,9 @@
 
 (import sh :as sh)
 (import str :as s)
-(import runner_fixtures :only (count-substr-from))
-(import mt_test_helpers :only (a64-assert-eq a64-bl a64-emit a64-load-imm a64-movz-masked cstr elf-find-sec enc-u16
-                               env-file-or find-qemu-usr-local rd-u16 rd-u32 rd-u64 words-to-bytes zero-bytes))
+(import ml.cabi_harness :as cabi)
+(import mt_fs_helpers :only (a64-assert-eq a64-bl a64-emit a64-load-imm a64-movz-masked count-substr-from cstr elf-find-sec enc-u16
+                               env-file-or find-qemu-usr-local no-skip-strict-mode-p rd-u16 rd-u32 rd-u64 words-to-bytes zero-bytes))
 
 ;; Print PASS or abort immediately with a diagnostic message.
 (def- wb-check ((label str) (ok bool)) -> bool !io
@@ -30,6 +30,27 @@
     (if (fx= (at r 0) 0)
       (progn (wb-check label t) (cat (at r 1) (at r 2)))
       (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; Resolved host C compiler argv via lib/ml/cabi_harness (`cc-command`): honors
+;; CC (with shell-word splitting), falls back to cc/gcc/clang on PATH, returns
+;; nil when CC is unset and no compiler exists, and errors when CC is malformed.
+;; CC=/bin/false resolves to (/bin/false), so the first C step fails non-zero.
+(def- wb-probe-host-cc ((argv (list str))) -> bool (!fs-ro !exec)
+  (fx= (at (sys-exec (append argv (list "-x" "c" "-" "-o" "/dev/null")) "int main(void){return 0;}\n") 0) 0))
+
+(def- wb-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((argv (cabi/cc-command)))
+    ;; An explicitly configured CC fails closed at use; a default-resolved
+    ;; compiler that cannot even compile stdin (e.g. empty PATH) counts as
+    ;; absent so C-dependent checks skip cleanly (strict mode still fails).
+    (if (or (null argv) (stringp (sh/getenv "CC")) (wb-probe-host-cc argv)) argv nil)))
+
+;; Skip gate for a missing tool: fail closed (non-zero) under --no-skip,
+;; ALIEN_NO_SKIP=1 or CI=1, else print [SKIP] and return 1 skip.
+(def- wb-skip ((label str) (tool str)) -> i64 (!io !exec)
+  (if (no-skip-strict-mode-p)
+    (error (cat "[FAIL] " label " may not be skipped (--no-skip, ALIEN_NO_SKIP or CI): " tool " not found"))
+    (progn (print (cat "[SKIP] " label ": " tool " not found")) 1)))
 
 ;; Run command expecting non-zero exit code and required substring `need` in output.
 (def- wb-fail ((label str) (need str) (argv (list str))) -> bool (!io !exec)
@@ -353,7 +374,8 @@
     "    (put-u64! out 64 v8) (put-u64! out 72 v9) (put-u64! out 80 v10)\n"
     "    (return (+ (load-u64 out 0) (load-u64 out 80)))))\n"))
 
-;; C11 test driver compiled with `-Wall -Wextra -Werror -std=c11` using the generated `--emit-header` `.h`.
+;; Thin print-only C11 interop driver (0 assertions in C): prints every live
+;; value and trap status; all 28 assertions run here in Alien (`wb-live-check`).
 (def- src-c11-driver () -> str
   (cat
     "#define _POSIX_C_SOURCE 200809L\n"
@@ -366,12 +388,12 @@
     "#include <unistd.h>\n"
     "#include \"b1.h\"\n"
     "\n"
-    "static int expect_trap(void (*fn)(void)) {\n"
+    "static int trap_sig(void (*fn)(void)) {\n"
     "  pid_t pid = fork();\n"
     "  if (pid == 0) { fn(); _exit(0); }\n"
     "  int st = 0;\n"
-    "  if (waitpid(pid, &st, 0) < 0) return 0;\n"
-    "  return WIFSIGNALED(st) && WTERMSIG(st) == SIGILL;\n"
+    "  if (waitpid(pid, &st, 0) < 0) return -1;\n"
+    "  return WIFSIGNALED(st) ? (int)WTERMSIG(st) : 0;\n"
     "}\n"
     "static void t_lbuf_oob(void) { (void)local_buf_at(32); }\n"
     "static void t_ro_oob(void) { (void)ro_u32_at(4); }\n"
@@ -384,49 +406,99 @@
     "static void t_srem_min(void) { (void)op_srem(INT64_MIN, -1); }\n"
     "\n"
     "int main(void) {\n"
-    "  /* 1. local-buf: seed=5 -> mid=[15..34] sum=490, inner=18 -> 508 */\n"
-    "  if (test_local_buf(5) != 508) return 1;\n"
-    "  if (local_buf_at(3) != 99) return 2;\n"
-    "  if (test_dyn_sub_ro(5) != 78) return 17;\n"
-    "  /* 2. .rodata const-table / const-bytes / inline bytes */\n"
-    "  int64_t want_ro = (int64_t)(0x08ULL + 0x55667788ULL + 0x0123456789abcdefULL + 255ULL + (65+66+67) + 9ULL);\n"
-    "  if (test_rodata(3, 1, 0) != want_ro) return 3;\n"
-    "  if (ro_u32_at(3) != (int64_t)0xddeeff00ULL) return 4;\n"
-    "  if (test_priv_bytes() != 65) return 18;\n"
-    "  /* 3. udiv/urem/sdiv/srem + 0x hex + HW crc32c */\n"
-    "  if (op_udiv(0xffffffffffffffffULL, 3ULL) != 0x5555555555555555ULL) return 5;\n"
-    "  if (op_urem(0xffffffffffffffffULL, 10ULL) != 5ULL) return 6;\n"
-    "  if (op_sdiv(-100, 7) != -14) return 7;\n"
-    "  if (op_srem(-100, 7) != -2) return 8;\n"
-    "  if (test_hex() != 0xfffffffffffffff0ULL) return 9;\n"
-    "  if (test_crc32c_std() != 0xe3069283ULL) return 10;\n"
-    "  if (test_crc32c_split() != 0xe3069283ULL) return 11;\n"
-    "  if (test_crc32c_prim(0xffffffffULL, 0x3837363534333231ULL, 0x39ULL) != (0xe3069283ULL ^ 0xffffffffULL)) return 12;\n"
-    "  if (dead_wipe_leaf(42) != 0) return 13;\n"
-    "  /* 4. continue + cond + empty while: n=10 -> odds 1,3,5,7,9 -> 10+100+200+70+9 = 389 */\n"
-    "  if (test_continue_cond(10) != 389) return 14;\n"
-    "  /* 5. imm 28/18 + 11 stores */\n"
-    "  uint8_t out[88] = {0};\n"
-    "  if (test_imm28_18_and_11stores(out, 88, 28) != (1001 + (28 + 0x1c000) + (28 - 0x12000) + 11)) return 15;\n"
-    "  if (test_imm28_18_and_11stores(out, 88, 18) != (2001 + (18 + 0x1c000) + (18 - 0x12000) + 11)) return 16;\n"
-    "  /* 6. Traps: OOB local-buf, OOB rodata, div0, INT64_MIN/-1 */\n"
-    "  if (!expect_trap(t_lbuf_oob)) return 20;\n"
-    "  if (!expect_trap(t_ro_oob)) return 21;\n"
-    "  if (!expect_trap(t_ro_neg)) return 22;\n"
-    "  if (!expect_trap(t_udiv0)) return 23;\n"
-    "  if (!expect_trap(t_urem0)) return 24;\n"
-    "  if (!expect_trap(t_sdiv0)) return 25;\n"
-    "  if (!expect_trap(t_srem0)) return 26;\n"
-    "  if (!expect_trap(t_sdiv_min)) return 27;\n"
-    "  if (!expect_trap(t_srem_min)) return 28;\n"
+    "  printf(\"tlb=%lld\\n\", (long long)test_local_buf(5));\n"
+    "  printf(\"lba=%lld\\n\", (long long)local_buf_at(3));\n"
+    "  printf(\"dyn=%lld\\n\", (long long)test_dyn_sub_ro(5));\n"
+    "  printf(\"ro=%lld\\n\", (long long)test_rodata(3, 1, 0));\n"
+    "  printf(\"roat=%lld\\n\", (long long)ro_u32_at(3));\n"
+    "  printf(\"priv=%lld\\n\", (long long)test_priv_bytes());\n"
+    "  printf(\"udiv=%llu\\n\", (unsigned long long)op_udiv(0xffffffffffffffffULL, 3ULL));\n"
+    "  printf(\"urem=%llu\\n\", (unsigned long long)op_urem(0xffffffffffffffffULL, 10ULL));\n"
+    "  printf(\"sdiv=%lld\\n\", (long long)op_sdiv(-100, 7));\n"
+    "  printf(\"srem=%lld\\n\", (long long)op_srem(-100, 7));\n"
+    "  printf(\"hex=%llu\\n\", (unsigned long long)test_hex());\n"
+    "  printf(\"crc=%llu\\n\", (unsigned long long)test_crc32c_std());\n"
+    "  printf(\"crc2=%llu\\n\", (unsigned long long)test_crc32c_split());\n"
+    "  printf(\"crcp=%llu\\n\", (unsigned long long)test_crc32c_prim(0xffffffffULL, 0x3837363534333231ULL, 0x39ULL));\n"
+    "  printf(\"wipe=%lld\\n\", (long long)dead_wipe_leaf(42));\n"
+    "  printf(\"cont=%lld\\n\", (long long)test_continue_cond(10));\n"
+    "  { uint8_t out[88] = {0};\n"
+    "    long long v28 = (long long)test_imm28_18_and_11stores(out, 88, 28);\n"
+    "    long long v18 = (long long)test_imm28_18_and_11stores(out, 88, 18);\n"
+    "    printf(\"imm28=%lld imm18=%lld\\n\", v28, v18); }\n"
+    "  printf(\"trap_lbuf=%d\\n\", trap_sig(t_lbuf_oob));\n"
+    "  printf(\"trap_ro_oob=%d\\n\", trap_sig(t_ro_oob));\n"
+    "  printf(\"trap_ro_neg=%d\\n\", trap_sig(t_ro_neg));\n"
+    "  printf(\"trap_udiv0=%d\\n\", trap_sig(t_udiv0));\n"
+    "  printf(\"trap_urem0=%d\\n\", trap_sig(t_urem0));\n"
+    "  printf(\"trap_sdiv0=%d\\n\", trap_sig(t_sdiv0));\n"
+    "  printf(\"trap_srem0=%d\\n\", trap_sig(t_srem0));\n"
+    "  printf(\"trap_sdiv_min=%d\\n\", trap_sig(t_sdiv_min));\n"
+    "  printf(\"trap_srem_min=%d\\n\", trap_sig(t_srem_min));\n"
     "  return 0;\n"
     "}\n"))
 
+;; Exact expected stdout lines of the live C11 driver, in order.
+(def- wb-want-lines () -> (list str)
+  (list "tlb=508" "lba=99" "dyn=78" "ro=81985530649265997"
+        "roat=3723427584" "priv=65"
+        "udiv=6148914691236517205" "urem=5"
+        "sdiv=-14" "srem=-2"
+        "hex=18446744073709551600"
+        "crc=3808858755" "crc2=3808858755"
+        "crcp=486108540"
+        "wipe=0" "cont=389"
+        "imm28=42028 imm18=43008"
+        "trap_lbuf=4" "trap_ro_oob=4"
+        "trap_ro_neg=4" "trap_udiv0=4"
+        "trap_urem0=4" "trap_sdiv0=4"
+        "trap_srem0=4" "trap_sdiv_min=4"
+        "trap_srem_min=4"))
+
+;; True when `out` holds exactly the expected lines, once each, in exact
+;; order. Substring matching is banned here: a 10x value (`50` for `5`,
+;; `990` for `99`), a duplicated line, or a truncated line all change the
+;; split list and fail.
+(def- wb-lines-ok-p ((out str)) -> bool
+  (equal (s/split-lines out) (wb-want-lines)))
+
+;; Check one print-based live-C11 run: all 18 values + 9 SIGILL (4) traps (26 lines).
+(def- wb-live-check ((label str) (out str)) -> bool (!io)
+  (wb-check label (wb-lines-ok-p out)))
+
+;; Library-level planted-fault proof for B1: break the real compiled SUT
+;; (`test_continue_cond` gains +1), confirm the live run output FAILS the
+;; Alien-side check, revert cleanly, and confirm it PASSES again.
+(def- wb-fault-proof ((alien str) (irv str) (cc (list str)) (d str) (src-f str)) -> bool (!io !fs !exec)
+  (let* ((orig (read-file src-f))
+         (bad (s/replace-all orig "(set! acc (+ acc 100))" "(set! acc (+ acc 101))"))
+         (of (cat d "/b1_fault.o")) (exef (cat d "/drv_fault")))
+    (if (equal orig bad) (error "[FAIL] B1 fault proof: SUT pattern not found") t)
+    (write-file src-f bad)
+    (wb-ok "B1 fault proof: rebuild faulty SUT (-O2)"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-crc32" "--file" src-f "--out-obj" of
+            "--verify-ir" "--ir-verify-bin" irv))
+    (wb-ok "B1 fault proof: relink faulty SUT"
+      (append cc (list "-Wall" "-Wextra" "-Werror" "-std=c11" "-pedantic" "-O2" "-I" d (cat d "/drv.c") of "-o" exef)))
+    (let ((r (sys-exec (list exef) "")))
+      (if (and (fx= (at r 0) 0) (wb-lines-ok-p (at r 1)))
+        (error (cat "[FAIL] B1 fault proof: faulty SUT still reports the exact 26 expected lines\n" (at r 1)))
+        (wb-check "B1 fault proof: planted SUT fault (cont 389->390) fails live check" t)))
+    (write-file src-f orig)
+    (wb-ok "B1 fault proof: rebuild reverted SUT (-O2)"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-crc32" "--file" src-f "--out-obj" of
+            "--verify-ir" "--ir-verify-bin" irv))
+    (wb-ok "B1 fault proof: relink reverted SUT"
+      (append cc (list "-Wall" "-Wextra" "-Werror" "-std=c11" "-pedantic" "-O2" "-I" d (cat d "/drv.c") of "-o" exef)))
+    (let ((r2 (sys-exec (list exef) "")))
+      (wb-check "B1 fault proof: reverted SUT passes live check"
+        (and (fx= (at r2 0) 0) (wb-lines-ok-p (at r2 1)))))))
+
 ;; Verify via `objdump -d` that `dead_wipe_leaf` still contains a zero-byte store (`mov byte ptr` / `strb`) at `-O2` & `-Os`.
-(def- check-wipe-not-elided ((label str) (obj str) (is-x64 bool)) -> bool (!io !fs-ro !exec)
+(def- check-wipe-not-elided ((label str) (obj str) (is-x64 bool)) -> i64 (!io !fs-ro !exec)
   (let ((od (sh/which "objdump")))
     (if (not (stringp od))
-      (progn (print (cat "[SKIP] " label ": objdump not found")) t)
+      (wb-skip label "objdump")
       (let* ((args (if is-x64 (list od "-d" "-M" "intel" obj) (list od "-d" obj)))
              (out (wb-ok (cat label " objdump") args))
              (p0 (string-find out "<dead_wipe_leaf>:" 0))
@@ -439,13 +511,18 @@
              (has-zero-st (if is-x64
                             (or (s/contains fn-dis "BYTE PTR") (s/contains fn-dis "byte ptr"))
                             (or (s/contains fn-dis "strb") (s/contains fn-dis "sturb")))))
-        (wb-check (cat label " dead_wipe_leaf retains volatile zero-store loop") has-zero-st)))))
+        (wb-check (cat label " dead_wipe_leaf retains volatile zero-store loop") has-zero-st)
+        0))))
 
 ;; Run Suite 1: x86-64-none (`-O2` & `-Os`) build, ELF64 audit, C11 `-Wall -Wextra -Werror -std=c11` live exec + traps, wipe disasm.
-(def- run-suite-x64 ((alien str) (irv str) (d str) (src-f str)) -> bool (!io !fs !exec)
-  (let* ((o2 (cat d "/b1_x64_o2.o")) (os (cat d "/b1_x64_os.o"))
-         (hdr (cat d "/b1.h")) (drv (cat d "/drv.c")) (exe2 (cat d "/drv_o2")) (exes (cat d "/drv_os"))
-         (gcc (sh/which "gcc")))
+(def- run-suite-x64 ((alien str) (irv str) (d str) (src-f str)) -> i64 (!io !fs !exec !try)
+  (let* ((o2 (cat d "/b1_x64_o2.o"))
+         (os (cat d "/b1_x64_os.o"))
+         (hdr (cat d "/b1.h"))
+         (drv (cat d "/drv.c"))
+         (exe2 (cat d "/drv_o2"))
+         (exes (cat d "/drv_os"))
+         (cc (wb-cc)))
     (wb-ok "B1 x86-64-none -O2 --out-obj --emit-header --verify-ir --allow-crc32"
       (list alien "--target" "x86-64-none" "-O2" "--allow-crc32" "--file" src-f "--out-obj" o2 "--emit-header" hdr
             "--verify-ir" "--ir-verify-bin" irv))
@@ -456,28 +533,35 @@
            (is (audit-elf64-obj "B1 x86-64-none -Os" os 62)))
       (wb-check (cat "B1 x86-64-none -Os .text (" (str (len (at is 1))) " B) < -O2 .text (" (str (len (at i2 1))) " B)")
         (fx< (len (at is 1)) (len (at i2 1)))))
-    (check-wipe-not-elided "B1 x86-64-none -O2" o2 t)
-    (check-wipe-not-elided "B1 x86-64-none -Os" os t)
-    (let ((htxt (read-file hdr)) (gpp (sh/which "g++")))
-      (wb-check "B1 --emit-header includes <stdint.h>, <stddef.h>, uint64_t & slice prototypes"
-        (and (s/contains htxt "#include <stdint.h>") (s/contains htxt "#include <stddef.h>")
-             (s/contains htxt "uint64_t op_udiv(uint64_t a, uint64_t b);")
-             (s/contains htxt "int64_t sum_u8(const uint8_t *s_base, int64_t s_len);")))
-      (if (stringp gpp)
-        (wb-ok "B1 --emit-header parses cleanly under g++ -Wall -Wextra -Werror -std=c++20 -fsyntax-only"
-          (list gpp "-Wall" "-Wextra" "-Werror" "-std=c++20" "-x" "c++" "-fsyntax-only" hdr))
-        (print "[SKIP] B1 C++20 header check: g++ not found")))
-    (if (not (stringp gcc))
-      (progn (print "[SKIP] B1 x86-64 live C11 exec: gcc not found") t)
-      (progn
-        (write-file drv (src-c11-driver))
-        (wb-ok "B1 x86-64 -O2 C11 link (-Wall -Wextra -Werror -std=c11 -pedantic)"
-          (list gcc "-Wall" "-Wextra" "-Werror" "-std=c11" "-pedantic" "-O2" "-I" d drv o2 "-o" exe2))
-        (wb-ok "B1 x86-64 -O2 live C11 exec (all Wave B1 features + 9 traps)" (list exe2))
-        (wb-ok "B1 x86-64 -Os C11 link (-Wall -Wextra -Werror -std=c11 -pedantic)"
-          (list gcc "-Wall" "-Wextra" "-Werror" "-std=c11" "-pedantic" "-Os" "-I" d drv os "-o" exes))
-        (wb-ok "B1 x86-64 -Os live C11 exec (all Wave B1 features + 9 traps)" (list exes))
-        t))))
+    (let ((w1 (check-wipe-not-elided "B1 x86-64-none -O2" o2 t))
+          (w2 (check-wipe-not-elided "B1 x86-64-none -Os" os t)))
+      (let ((htxt (read-file hdr))
+            (gpp (sh/which "g++")))
+        (wb-check "B1 --emit-header includes <stdint.h>, <stddef.h>, uint64_t & slice prototypes"
+          (and (s/contains htxt "#include <stdint.h>") (s/contains htxt "#include <stddef.h>")
+               (s/contains htxt "uint64_t op_udiv(uint64_t a, uint64_t b);")
+               (s/contains htxt "int64_t sum_u8(const uint8_t *s_base, int64_t s_len);")))
+        (let* ((s-cxx (if (stringp gpp)
+                        (progn
+                          (wb-ok "B1 --emit-header parses cleanly under g++ -Wall -Wextra -Werror -std=c++20 -fsyntax-only"
+                            (list gpp "-Wall" "-Wextra" "-Werror" "-std=c++20" "-x" "c++" "-fsyntax-only" hdr))
+                          0)
+                        (wb-skip "B1 C++20 header check" "g++")))
+               (s-live (if (null cc)
+                         (wb-skip "B1 x86-64 live C11 exec" "C compiler (CC/cc/gcc/clang)")
+                         (progn
+                           (write-file drv (src-c11-driver))
+                           (wb-ok "B1 x86-64 -O2 C11 link (-Wall -Wextra -Werror -std=c11 -pedantic)"
+                             (append cc (list "-Wall" "-Wextra" "-Werror" "-std=c11" "-pedantic" "-O2" "-I" d drv o2 "-o" exe2)))
+                           (wb-live-check "B1 x86-64 -O2 live C11 exec (all Wave B1 features + 9 traps)"
+                             (wb-ok "B1 x86-64 -O2 live C11 run" (list exe2)))
+                           (wb-ok "B1 x86-64 -Os C11 link (-Wall -Wextra -Werror -std=c11 -pedantic)"
+                             (append cc (list "-Wall" "-Wextra" "-Werror" "-std=c11" "-pedantic" "-Os" "-I" d drv os "-o" exes)))
+                           (wb-live-check "B1 x86-64 -Os live C11 exec (all Wave B1 features + 9 traps)"
+                             (wb-ok "B1 x86-64 -Os live C11 run" (list exes)))
+                           (wb-fault-proof alien irv cc d src-f)
+                           0))))
+          (fx+ w1 (fx+ w2 (fx+ s-cxx s-live))))))))
 
 ;; Run one AArch64 trap case under `qemu-aarch64`, asserting exact `SIGTRAP` (`brk #1` -> -5 / 133, rejecting `SIGILL` udf #0).
 (def- a64-expect-trap ((label str) (qemu str) (d str) (tcode str) (robytes str)
@@ -494,7 +578,7 @@
       (wb-check (cat label " (rc=" (str rc) ")") (or (fx= rc -5) (fx= rc 133))))))
 
 ;; Run Suite 2: aarch64-none (`-O2` & `-Os`) build, ELF64 audit, wipe check, and live `qemu-aarch64` execution + traps.
-(def- run-suite-a64 ((alien str) (irv str) (qemu (? str)) (d str) (src-f str)) -> bool (!io !fs !exec)
+(def- run-suite-a64 ((alien str) (irv str) (qemu (? str)) (d str) (src-f str)) -> i64 (!io !fs !exec)
   (let* ((o2 (cat d "/b1_a64_o2.o")) (os (cat d "/b1_a64_os.o")) (hdr (cat d "/b1_a64.h")))
     (wb-ok "B1 aarch64-none -O2 --out-obj --emit-header --verify-ir --allow-crc32"
       (list alien "--target" "aarch64-none" "-O2" "--allow-crc32" "--file" src-f "--out-obj" o2 "--emit-header" hdr
@@ -513,7 +597,7 @@
         (wb-check "B1 aarch64-none -O2 dead_wipe_leaf retains volatile byte-store loop (> 16 B)"
           (fx> (fx- c-off w-off) 16)))
       (if (null qemu)
-        (progn (print "[SKIP] B1 aarch64-none live qemu-aarch64 exec: qemu-aarch64 not found") t)
+        (wb-skip "B1 aarch64-none live qemu-aarch64 exec" "qemu-aarch64")
         (let* ((obj (at info 0)) (tcode0 (at info 1)) (robytes (at info 2))
                (rtoff (at info 3)) (rtsz (at info 4)) (dm (at info 5))
                (tcode (apply-a64-ro-relas obj rtoff (fx+ rtoff rtsz) 4202496 4325376 tcode0))
@@ -566,19 +650,15 @@
           (a64-expect-trap "B1 aarch64-none live trap: op_udiv(100, 0) div0" qemu d tcode robytes (get dm "op_udiv") 100 0 t)
           (a64-expect-trap "B1 aarch64-none live trap: op_sdiv(INT64_MIN, -1)" qemu d tcode robytes (get dm "op_sdiv") -9223372036854775808 -1 t)
           (a64-expect-trap "B1 aarch64-none live trap: op_srem(INT64_MIN, -1)" qemu d tcode robytes (get dm "op_srem") -9223372036854775808 -1 t)
-          t)))))
+          0)))))
 
 ;; Run Suite 3: aarch64-apple-none Mach-O64 `.o` + `--emit-header` + `--verify-ir` + negative soundness rejections.
-(def- run-suite-apple-and-neg ((alien str) (irv str) (d str) (src-f str)) -> bool (!io !fs !exec)
-  (let* ((mo (cat d "/b1_apple.o")) (mh (cat d "/b1_apple.h")) (gcc (sh/which "gcc")))
+(def- run-suite-apple-and-neg ((alien str) (irv str) (d str) (src-f str)) -> i64 (!io !fs !exec !try)
+  (let* ((mo (cat d "/b1_apple.o")) (mh (cat d "/b1_apple.h")) (cc (wb-cc)))
     (wb-ok "B1 aarch64-apple-none -O2 --out-obj --emit-header --verify-ir"
       (list alien "--target" "aarch64-apple-none" "-O2" "--file" src-f "--out-obj" mo "--emit-header" mh
             "--verify-ir" "--ir-verify-bin" irv))
     (audit-macho-b1 "B1 aarch64-apple-none -O2" mo)
-    (if (stringp gcc)
-      (wb-ok "B1 aarch64-apple-none --emit-header parses under gcc -Wall -Wextra -Werror -std=c11 -fsyntax-only"
-        (list gcc "-Wall" "-Wextra" "-Werror" "-std=c11" "-fsyntax-only" mh))
-      (print "[SKIP] B1 apple header gcc check: gcc not found"))
     ;; Unit check on fixed MOVZ/MOVN/MOVK mask (`0x1F800000 == 0x12800000`): MOVN x0, #0x380 (`rn` bits 9:5 == 28) is NOT x28!
     (wb-check "B1 Wave-A mask unit: MOVN x0, #0x380 (imm bits 9:5==28) != x28, MOVK x28, #0 == x28"
       (and (not (a64-word-uses-reg-p (fxor 2457862144 (fxshl 896 5)) 28))
@@ -605,10 +685,32 @@
                 "(def h ((a (slice u8 mut)) (b (slice u8 mut))) -> i64 (return 0)) (def f () -> i64 (local-buf b 32) (slice-sub s b 0 16) (call-leaf h b s) (return 0))")
               (list "neg crc32c fails closed on x86-64-none without --allow-crc32" "--allow-crc32"
                 "(def f ((a u64) (b u64)) -> u64 (return (crc32c-u8 a b)))"))))
-      (run-neg-cases alien d cases 0))))
+      (run-neg-cases alien d cases 0)
+      ;; C header interop smoke last so the skip count is the suite result.
+      (if (null cc)
+        (wb-skip "B1 apple header check" "C compiler (CC/cc/gcc/clang)")
+        (progn
+          (wb-ok "B1 aarch64-apple-none --emit-header parses under $CC -Wall -Wextra -Werror -std=c11 -fsyntax-only"
+            (append cc (list "-Wall" "-Wextra" "-Werror" "-std=c11" "-fsyntax-only" mh)))
+          0)))))
+
+;; Live qemu-aarch64 exec of the flat --out-bin .rodata at non-page-aligned 0x402020.
+(def- wb-hardening-qemu ((qemu str) (d str) (ba str)) -> bool (!io !fs !exec)
+  (let* ((fbytes (read-file ba))
+         ;; Place flat binary at 0x402020 (+32 bytes non-page-aligned!) by prepending 32 bytes of zeros to code-b
+         (st (cons nil 0))
+         (st (a64-emit st (a64-load-imm 0 2)))
+         (st (a64-emit-bl-off st 32))
+         (st (a64-emit st (a64-assert-eq 33 1)))
+         (st (a64-emit st (list (a64-movz-masked 0 0 0) (a64-movz-masked 8 94 0) 3556769793)))
+         (elf (cat d "/a64_flat_pic32.elf")))
+    (write-a64-elf-ro elf (reverse (car st)) (cat (zero-bytes 32) fbytes) "" "")
+    (wb-ok "B1 aarch64-none live qemu-aarch64 exec of flat --out-bin .rodata at non-page-aligned 0x402020"
+      (list qemu elf))
+    t))
 
 ;; Run Suite 4: Hardened local-buf IRV (N=80/128/64K, crc32c-slice, ISR), stack-clash objdump, stddef.h rejection, and non-page-aligned flat PIC.
-(def- run-suite-hardening ((alien str) (irv str) (qemu (? str)) (d str)) -> bool (!io !fs !exec)
+(def- run-suite-hardening ((alien str) (irv str) (qemu (? str)) (d str)) -> i64 (!io !fs !exec)
   (let* ((f-hard (cat d "/hard.aln"))
          (f-crc-neg (cat d "/crc_neg.aln"))
          (f-hdr-neg (cat d "/hdr_neg.aln"))
@@ -642,7 +744,7 @@
         (let ((dx (wb-ok "B1 x86-64 lb64k objdump" (list od "-d" ox))))
           (wb-check "B1 x86-64 lb64k emits top-down 4 KiB probes (-0x1000(%rbp), -0x2000(%rbp), (%rsp))"
             (and (s/contains dx "-0x1000(%rbp)") (s/contains dx "-0x2000(%rbp)") (s/contains dx "(%rsp)"))))
-        (print "[SKIP] B1 x86-64 stack-clash objdump check: objdump not found"))
+        (wb-skip "B1 x86-64 stack-clash objdump check" "objdump"))
       (let* ((aod (sh/which "aarch64-linux-gnu-objdump"))
              (ab (read-file oa)))
         (wb-check "B1 aarch64 lb64k machine bytes contain top-down 4 KiB probes (sub x16,x29,#1<<12 + stur xzr,[x16] + stur xzr,[sp])"
@@ -652,41 +754,36 @@
           (let ((da (wb-ok "B1 aarch64 lb64k objdump" (list aod "-d" oa))))
             (wb-check "B1 aarch64 lb64k objdump confirms lsl #12 + stur xzr, [x16] + stur xzr, [sp]"
               (and (s/contains da "lsl #12") (s/contains da "stur") (s/contains da "[sp]"))))
-          (print "[SKIP] B1 aarch64 stack-clash objdump check: aarch64-linux-gnu-objdump not found"))))
-    ;; 5. Non-page-aligned (32B-offset) flat --out-bin .rodata PIC on x86-64 & AArch64 (ADR) + live qemu exec at 0x402020
-    (write-file f-pic "(const-table T4 (array u32 4) (11 22 33 44))\n(def get_t ((i i64)) -> i64 (return (table-ref T4 i)))\n")
-    (let ((bx (cat d "/pic_x64.bin")) (sx (cat d "/pic_x64.json"))
-          (ba (cat d "/pic_a64.bin")) (sa (cat d "/pic_a64.json"))
-          (bm (cat d "/pic_ap.bin")) (sm (cat d "/pic_ap.json")) (om (cat d "/pic_ap.o")))
-      (wb-ok "B1 x86-64-none flat --out-bin --emit-symmap .rodata PIC"
-        (list alien "--target" "x86-64-none" "-O2" "--file" f-pic "--out-bin" bx "--emit-symmap" sx "--verify-ir" "--ir-verify-bin" irv))
-      (wb-ok "B1 aarch64-none flat --out-bin --emit-symmap .rodata ADR PIC (32B-offset 2-base check)"
-        (list alien "--target" "aarch64-none" "-O2" "--file" f-pic "--out-bin" ba "--emit-symmap" sa "--verify-ir" "--ir-verify-bin" irv))
-      (wb-ok "B1 aarch64-apple-none --out-obj --out-bin --emit-symmap .rodata"
-        (list alien "--target" "aarch64-apple-none" "-O2" "--file" f-pic "--out-obj" om "--out-bin" bm "--emit-symmap" sm "--verify-ir" "--ir-verify-bin" irv))
-      (let* ((shx (sub (wb-ok "B1 sha256sum pic_x64.bin" (list "sha256sum" bx)) 0 64))
-             (sha (sub (wb-ok "B1 sha256sum pic_a64.bin" (list "sha256sum" ba)) 0 64))
-             (shm (sub (wb-ok "B1 sha256sum pic_ap.bin" (list "sha256sum" bm)) 0 64)))
-        (wb-check "B1 x86-64-none --emit-symmap flat_bin_sha256 matches sha256sum(--out-bin)"
-          (s/contains (read-file sx) (cat "\"flat_bin_sha256\": \"" shx "\"")))
-        (wb-check "B1 aarch64-none --emit-symmap flat_bin_sha256 matches sha256sum(--out-bin)"
-          (s/contains (read-file sa) (cat "\"flat_bin_sha256\": \"" sha "\"")))
-        (wb-check "B1 aarch64-apple-none --emit-symmap flat_bin_sha256 matches sha256sum(--out-bin)"
-          (s/contains (read-file sm) (cat "\"flat_bin_sha256\": \"" shm "\""))))
-      (if (null qemu)
-        (print "[SKIP] B1 aarch64 flat PIC 0x402020 exec: qemu-aarch64 not found")
-        (let* ((fbytes (read-file ba))
-               ;; Place flat binary at 0x402020 (+32 bytes non-page-aligned!) by prepending 32 bytes of zeros to code-b
-               (st (cons nil 0))
-               (st (a64-emit st (a64-load-imm 0 2)))
-               (st (a64-emit-bl-off st 32))
-               (st (a64-emit st (a64-assert-eq 33 1)))
-               (st (a64-emit st (list (a64-movz-masked 0 0 0) (a64-movz-masked 8 94 0) 3556769793)))
-               (elf (cat d "/a64_flat_pic32.elf")))
-          (write-a64-elf-ro elf (reverse (car st)) (cat (zero-bytes 32) fbytes) "" "")
-          (wb-ok "B1 aarch64-none live qemu-aarch64 exec of flat --out-bin .rodata at non-page-aligned 0x402020"
-            (list qemu elf)))))
-    t))
+          (wb-skip "B1 aarch64 stack-clash objdump check" "aarch64-linux-gnu-objdump"))))
+  ;; 5. Non-page-aligned (32B-offset) flat --out-bin .rodata PIC on x86-64 & AArch64 (ADR) + live qemu exec at 0x402020
+  (write-file f-pic "(const-table T4 (array u32 4) (11 22 33 44))\n(def get_t ((i i64)) -> i64 (return (table-ref T4 i)))\n")
+  (let ((bx (cat d "/pic_x64.bin")) (sx (cat d "/pic_x64.json"))
+        (ba (cat d "/pic_a64.bin")) (sa (cat d "/pic_a64.json"))
+        (bm (cat d "/pic_ap.bin")) (sm (cat d "/pic_ap.json")) (om (cat d "/pic_ap.o")))
+    (wb-ok "B1 x86-64-none flat --out-bin --emit-symmap .rodata PIC"
+      (list alien "--target" "x86-64-none" "-O2" "--file" f-pic "--out-bin" bx "--emit-symmap" sx "--verify-ir" "--ir-verify-bin" irv))
+    (wb-ok "B1 aarch64-none flat --out-bin --emit-symmap .rodata ADR PIC (32B-offset 2-base check)"
+      (list alien "--target" "aarch64-none" "-O2" "--file" f-pic "--out-bin" ba "--emit-symmap" sa "--verify-ir" "--ir-verify-bin" irv))
+    (wb-ok "B1 aarch64-apple-none --out-obj --out-bin --emit-symmap .rodata"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--file" f-pic "--out-obj" om "--out-bin" bm "--emit-symmap" sm "--verify-ir" "--ir-verify-bin" irv))
+    (let* ((shx (sub (wb-ok "B1 sha256sum pic_x64.bin" (list "/usr/bin/sha256sum" bx)) 0 64))
+           (sha (sub (wb-ok "B1 sha256sum pic_a64.bin" (list "/usr/bin/sha256sum" ba)) 0 64))
+           (shm (sub (wb-ok "B1 sha256sum pic_ap.bin" (list "/usr/bin/sha256sum" bm)) 0 64)))
+      (wb-check "B1 x86-64-none --emit-symmap flat_bin_sha256 matches sha256sum(--out-bin)"
+        (s/contains (read-file sx) (cat "\"flat_bin_sha256\": \"" shx "\"")))
+      (wb-check "B1 aarch64-none --emit-symmap flat_bin_sha256 matches sha256sum(--out-bin)"
+        (s/contains (read-file sa) (cat "\"flat_bin_sha256\": \"" sha "\"")))
+      (wb-check "B1 aarch64-apple-none --emit-symmap flat_bin_sha256 matches sha256sum(--out-bin)"
+        (s/contains (read-file sm) (cat "\"flat_bin_sha256\": \"" shm "\""))))
+    (let ((s-q (if (null qemu)
+                 (wb-skip "B1 aarch64 flat PIC 0x402020 exec" "qemu-aarch64")
+                 (progn
+                   (wb-hardening-qemu qemu d ba)
+                   0))))
+      ;; objdump presences are recounted here (their SKIP lines printed above):
+      ;; strict mode already failed closed there when a tool was missing.
+      (fx+ s-q (fx+ (if (stringp od) 0 1)
+                     (if (stringp (sh/which "aarch64-linux-gnu-objdump")) 0 1)))))))
 
 ;; Run Suite 5: Wave B1 soundness pins (3x local-buf canonical zinit, N=17 & N=80, call-leaf write->read & 0..64 write, .rodata collision, AArch64 -Os threshold).
 (def- run-suite-soundness-pins ((alien str) (irv str) (d str)) -> bool (!io !fs !exec)
@@ -1486,15 +1583,19 @@
       (lambda ((d str)) -> i64
         (let ((src-f (cat d "/wave_b1.aln")))
           (write-file src-f (src-wave-b1))
-          (run-suite-x64 alien irv d src-f)
-          (run-suite-a64 alien irv qemu d src-f)
-          (run-suite-apple-and-neg alien irv d src-f)
-          (run-suite-hardening alien irv qemu d)
-          (run-suite-soundness-pins alien irv d)
-          (run-suite-completeness-pins alien irv d)
-          (run-suite-macho-reloc-forgery alien comp irv d)
-          (run-suite-macho-linear-scaling alien comp d)
-          (run-suite-x64-leaf-count-scaling alien d)
-          (run-suite-macho-air-l-pin alien d)
-          (print "[PASS] ALL Wave B1 Typed Alien-S tests passed across x86-64-none, aarch64-none, and aarch64-apple-none!")
-          0)))))
+          (let ((b0 (run-suite-x64 alien irv d src-f))
+                (b1 (run-suite-a64 alien irv qemu d src-f))
+                (b2 (run-suite-apple-and-neg alien irv d src-f))
+                (b3 (run-suite-hardening alien irv qemu d)))
+            (run-suite-soundness-pins alien irv d)
+            (run-suite-completeness-pins alien irv d)
+            (run-suite-macho-reloc-forgery alien comp irv d)
+            (run-suite-macho-linear-scaling alien comp d)
+            (run-suite-x64-leaf-count-scaling alien d)
+            (run-suite-macho-air-l-pin alien d)
+            (let ((sk (fx+ b0 (fx+ b1 (fx+ b2 b3)))))
+              (print (if (fx= sk 0)
+                       "[PASS] ALL Wave B1 Typed Alien-S tests passed across x86-64-none, aarch64-none, and aarch64-apple-none! (0 skips)"
+                       (cat "[PASS] ALL Wave B1 Typed Alien-S tests passed across x86-64-none, aarch64-none, and aarch64-apple-none with "
+                            (str sk) " skips (missing optional tools; --no-skip/ALIEN_NO_SKIP/CI fail closed)")))
+              0)))))))

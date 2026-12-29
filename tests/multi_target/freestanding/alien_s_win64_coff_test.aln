@@ -21,6 +21,8 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as cabi)
+(import mt_fs_helpers :only (no-skip-strict-mode-p))
 
 ;; Print PASS or stop with a diagnostic.
 (def- w-check ((label str) (ok bool)) -> bool !io (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
@@ -715,7 +717,10 @@
     (w-ok "import called with r12 saved in the frame" (argv '("--allow-extern-leaf" "cf:1")))
     (w-fail "import outside the policy with r12 saved" "cf" (argv nil))
     (dump (body "rt_b_cons"))
-    (w-fail "runtime call with r12 saved" "R4 violation" (argv '("--allow-extern-leaf" "cf:1")))
+    ;; Since the raw-mode opcode policy (551365e1), runtime calls are refused
+    ;; up front (`forbids instruction`) before R4 root analysis runs, so the
+    ;; fail-closed pin names that refusal (R4 itself is pinned in ir_verify).
+    (w-fail "runtime call with r12 saved" "forbids instruction" (argv '("--allow-extern-leaf" "cf:1")))
     (dump "(18 12) (1 12 7) (9 \"cf\") (23 0 12) (19 12) (21)")
     (w-fail "import called with r12 pushed without a frame" "r12" (argv '("--allow-extern-leaf" "cf:1")))))
 
@@ -988,18 +993,32 @@
 ;; Regression test of the private prefix without Wine, for this file and for `wine-run` of mt_test_helpers.aln. The scratch
 ;; path goes through a link and "..", so its text without them names another directory. A child program calls `wine-run`
 ;; with stand-ins for Wine that report the prefix they get, and with a bare name in WINESERVER.
-(def- test-prefix ((al str) (d str)) -> bool (!io !fs !exec)
+(def- test-prefix ((al str) (d str)) -> i64 (!io !fs !exec)
   (let* ((top (cat (or (sh/realpath d) d) "/pfx")) (dir (cat top "/link/../s")) (real (cat top "/real/s")) (want (cat real "/wineprefix")) (bin (cat top "/bin")) (log (cat top "/log")) (src (cat top "/t.aln")))
-    (w-ok "prefix test directories" (list "/bin/sh" "-c" "mkdir -p \"$1/real/sub\" \"$1/real/s\" \"$1/bin\" && ln -s real/sub \"$1/link\"" "sh" top))
-    (w-check "private prefix stays in a scratch directory reached through a link and .." (equal (w-prefix dir) want))
-    (w-check "WINESERVER may be a bare name or a path" (and (equal (w-named "sh") (sh/which "sh")) (equal (w-named "/bin/sh") "/bin/sh") (null (w-named "alien-no-such-server")) (null (w-named (cat top "/none")))))
-    (write-file (cat bin "/fakewine") "#!/bin/sh\necho \"ran $2 in $WINEPREFIX\"\n") (write-file (cat bin "/fakeserver") (cat "#!/bin/sh\necho \"$1 $WINEPREFIX\" >>\"" log "\"\n"))
-    (write-file src (bytes-concat (list "(import mt_test_helpers :only (wine-run))\n(def main () (!io !fs-ro !exec) (progn (print (wine-run \"" bin "/fakewine\" \"" dir "\" \"x.exe\")) 0))\n")))
-    (w-ok "stand-ins for Wine" (list "chmod" "+x" (cat bin "/fakewine") (cat bin "/fakeserver")))
-    (let ((r (sys-exec (list "env" "WINESERVER=fakeserver" (cat "WINEPREFIX=" top "/caller") (cat "PATH=" bin ":" (or (sh/getenv "PATH") "/usr/bin:/bin")) al "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "--file" src "--run" "main") "")))
-      (if (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "in " want)) (sh/file-p log) (equal (read-file log) (bytes-concat (list "-k " want "\n-w " want "\n"))) (not (sh/exists-p (cat top "/s"))) (not (sh/exists-p (cat top "/caller"))))
-        (w-check "wine-run keeps its prefix in that directory and stops a server given by a bare name" t)
-        (error (bytes-concat (list "[FAIL] wine-run with a linked scratch directory, rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))))
+    ;; timeout/env/chmod must SPAWN (bare-name exec probe, not `which`: the
+    ;; lookup can find /usr/bin entries that an empty PATH cannot spawn), so
+    ;; empty-PATH skips cleanly (strict mode fails closed).
+    (if (or (not (fx= (at (sys-exec (list "timeout" "--version") "") 0) 0))
+            (not (fx= (at (sys-exec (list "env" "--version") "") 0) 0))
+            (not (fx= (at (sys-exec (list "chmod" "--version") "") 0) 0)))
+      (if (no-skip-strict-mode-p)
+        (error "[FAIL] Wine prefix test may not be skipped (--no-skip, ALIEN_NO_SKIP or CI): timeout/env/chmod not found")
+        (progn (print "[SKIP] Wine prefix test: timeout/env/chmod not found") 1))
+      (progn
+        (w-ok "prefix test directories" (list "/bin/sh" "-c" "/bin/mkdir -p \"$1/real/sub\" \"$1/real/s\" \"$1/bin\" && /bin/ln -s real/sub \"$1/link\"" "sh" top))
+        (w-check "private prefix stays in a scratch directory reached through a link and .." (equal (w-prefix dir) want))
+        (w-check "WINESERVER may be a bare name or a path" (and (equal (w-named "sh") (sh/which "sh")) (equal (w-named "/bin/sh") "/bin/sh") (null (w-named "alien-no-such-server")) (null (w-named (cat top "/none")))))
+        (write-file (cat bin "/fakewine") "#!/bin/sh\necho \"ran $2 in $WINEPREFIX\"\n") (write-file (cat bin "/fakeserver") (cat "#!/bin/sh\necho \"$1 $WINEPREFIX\" >>\"" log "\"\n"))
+        (write-file src (bytes-concat (list "(import mt_test_helpers :only (wine-run))\n(def main () (!io !fs-ro !exec) (progn (print (wine-run \"" bin "/fakewine\" \"" dir "\" \"x.exe\")) 0))\n")))
+        (w-ok "stand-ins for Wine" (list "chmod" "+x" (cat bin "/fakewine") (cat bin "/fakeserver")))
+        ;; The child PATH always carries the system dirs (not just the outer
+        ;; PATH, which may be empty): the test is about prefix isolation and
+        ;; bare-name servers, not about inheriting an empty PATH.
+        (let ((r (sys-exec (list "env" "WINESERVER=fakeserver" (cat "WINEPREFIX=" top "/caller") (cat "PATH=" bin ":/usr/bin:/bin") al "--lib-dir" "lib" "--lib-dir" "tests/multi_target" "--file" src "--run" "main") "")))
+          (if (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "in " want)) (sh/file-p log) (equal (read-file log) (bytes-concat (list "-k " want "\n-w " want "\n"))) (not (sh/exists-p (cat top "/s"))) (not (sh/exists-p (cat top "/caller"))))
+            (w-check "wine-run keeps its prefix in that directory and stops a server given by a bare name" t)
+            (error (bytes-concat (list "[FAIL] wine-run with a linked scratch directory, rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))
+        0))))
 ;; Assembly caller `w64_call(fn, args, n, &xmm0)`: fills every non-volatile register with a known value, calls `fn`, and
 ;; counts a mismatch in `w64_bad` when one changed.
 (def- w-thunk () -> str
@@ -1054,50 +1073,123 @@
       "#ifdef _WIN32\n" (bytes-concat (w-gen (lambda ((i i64)) -> str (let ((ks (nth i (fpn-sigs)))) (bytes-concat (list " printf(\"f" (str i) " %s\\n\", f" (str i) "(" (w-kinds ks "," at0) ") == want(a, " (str (len ks)) ") ? \"ok\" : \"BAD\");\n")))) 5 nil))
       "#else\n for (int i = 0; i < 6; i++) printf(\"f%d ok\\n\", i);\n#endif\n } return 0; }\n"))))
 ;; Compare the generated floating-point leaves under Wine with the Linux build at each optimization level.
-(def- w-live-fp ((al str) (cc str) (wine str) (host str) (d str)) -> bool (!io !fs !exec)
+;; Resolved host C argv (honors CC with shell-word splitting; nil when CC is
+;; unset and no compiler is on PATH; malformed CC errors). Passed to every
+;; native C compile/link step, never a hardcoded `cc`/`gcc` string.
+(def- w-probe-host-cc ((argv (list str))) -> bool (!fs-ro !exec)
+  (fx= (at (sys-exec (append argv (list "-x" "c" "-" "-o" "/dev/null")) "int main(void){return 0;}\n") 0) 0))
+
+(def- w-host-cc () -> (list str) (!fs-ro !exec !try)
+  (let ((argv (cabi/cc-command)))
+    ;; An explicitly configured CC fails closed at use; a default-resolved
+    ;; compiler that cannot even compile stdin (e.g. empty PATH) counts as
+    ;; absent so C-dependent checks skip cleanly (strict mode still fails).
+    (if (or (null argv) (stringp (sh/getenv "CC")) (w-probe-host-cc argv)) argv nil)))
+
+;; Resolved MinGW C argv for the Win64 cross links (honors ALIEN_WIN64_CC).
+(def- w-win-cc () -> (list str) (!fs-ro !exec !try)
+  (cabi/compiler-command "ALIEN_WIN64_CC" (list "x86_64-w64-mingw32-clang")))
+
+;; True when argv runs (`argv --version` exits 0).
+(def- w-version-ok-p ((argv (list str))) -> bool (!fs-ro !exec)
+  (fx= (at (sys-exec (append argv (list "--version")) "") 0) 0))
+
+(def- w-live-fp ((al str) (cc (list str)) (wine str) (host (list str)) (d str)) -> bool (!io !fs !exec)
   (let ((c (cat d "/fp.c")) (o (cat d "/fp.o")))
-    (write-file c (w-fp-harness)) (w-ok "live Linux compile f32" (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" (cat d "/f32.aln") "--out-obj" o)) (w-ok "live Linux link f32" (list host "-O1" "-w" c o "-o" (cat d "/fp")))
+    (write-file c (w-fp-harness)) (w-ok "live Linux compile f32" (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" (cat d "/f32.aln") "--out-obj" o)) (w-ok "live Linux link f32" (append host (list "-O1" "-w" c o "-o" (cat d "/fp"))))
     (let ((ref (at (sys-exec (list (cat d "/fp")) "") 1)))
       (w-check "live Linux floating-point reference" (s/contains ref "s161 "))
       (w-each (lambda ((opt str))
-          (w-ok (cat "live link of floating-point leaves " opt) (list cc "-O1" "-w" "-fuse-ld=lld" c (cat d (cat "/f32" (cat opt ".obj"))) (cat d (cat "/fpn" (cat opt ".obj"))) "-o" (cat d "/fp.exe")))
+          (w-ok (cat "live link of floating-point leaves " opt) (append cc (list "-O1" "-w" "-fuse-ld=lld" c (cat d (cat "/f32" (cat opt ".obj"))) (cat d (cat "/fpn" (cat opt ".obj"))) "-o" (cat d "/fp.exe"))))
           (let ((r (w-wine wine d (cat d "/fp.exe"))))
             (if (and (fx= (at r 0) 0) (equal (at r 1) ref)) (w-check (cat "live f32 leaves equal Linux, leaves with 9 to 16 floating-point parameters equal C, " opt) t) (error (cat "[FAIL] live floating-point run " opt " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))))
         '("-O1" "-O2" "-Os")))))
 ;; Tool from environment variable `env` or `PATH`, or nil.
 (def- w-tool ((env str) (name str)) -> (? str) (!fs-ro !exec) (let ((v (sh/getenv env)) (w (sh/which name))) (cond ((and (stringp v) (sh/exec-p v)) v) ((and (stringp w) (sh/exec-p w)) w) (t nil))))
 ;; Compare the Windows runs of each trap mode and optimization level with the Linux output `ref`.
-(def- w-live ((al str) (cc str) (wine str) (d str) (ref str) (rows (list (list str)))) -> bool (!io !fs !exec)
+(def- w-live ((al str) (cc (list str)) (wine str) (d str) (ref str) (rows (list (list str)))) -> bool (!io !fs !exec)
   (if (null rows) t
     (let* ((m (nth 0 (car rows))) (opt (nth 1 (car rows))) (exe (cat d "/live.exe")) (tag (cat "--trap-mode " m " " opt)) (o (lambda ((n str)) -> str (cat d "/live-" n ".obj"))))
       (w-each (lambda ((n str)) (w-ok (cat "live compile " n " " tag) (list al "--alien-s" "--target" "x86-64-windows" "--verify-ir" "--allow-fp-simd" "--trap-mode" m opt "--file" (cat d "/" n ".aln") "--out-obj" (o n)))) '("trap" "big"))
       (w-ok (cat "live link " tag)
-        (list cc "-O1" "-w" "-fms-extensions" "-fuse-ld=lld" (if (equal m "inline") "-DEXPECT=0xC000001D" "-DEXPECT=0xE0424242") (cat d "/live.c") (cat d "/thunk.s") (o "trap") (o "big") "-o" exe))
+        (append cc (list "-O1" "-w" "-fms-extensions" "-fuse-ld=lld" (if (equal m "inline") "-DEXPECT=0xC000001D" "-DEXPECT=0xE0424242") (cat d "/live.c") (cat d "/thunk.s") (o "trap") (o "big") "-o" exe)))
       (let* ((r (w-wine wine d exe)) (out (at r 1)))
         (if (and (fx= (at r 0) 0) (equal out ref)) (w-check (cat "live results, traps and unwinding equal the Linux run, " tag) t) (error (cat "[FAIL] live run " tag " rc=" (str (at r 0)) "\n" out (at r 2)))))
       (w-live al cc wine d ref (cdr rows)))))
-;; True when environment variable `n` is set, not empty and not "0".
-(def- w-on ((n str)) -> bool !exec (let ((v (sh/getenv n))) (and (stringp v) (fx> (len v) 0) (not (equal v "0")))))
-;; Whether missing tools fail the suite. `windows` means that Wine or the MinGW clang is among them. Only then does hosted CI
-;; (exactly CI=true) overrule ALIEN_NO_SKIP; the host `cc`, which every hosted machine has, plays no part in it.
-(def- w-strict ((windows bool)) -> bool (!io !exec)
-  (or (not (null (member "--no-skip" (sys-argv)))) (w-on "ALIEN_REQUIRE_WINE") (and (w-on "ALIEN_NO_SKIP") (not (and windows (equal (sh/getenv "CI") "true"))))))
-(def- test-live ((al str) (d str)) -> bool (!io !fs !exec)
-  (let ((cc (w-tool "ALIEN_WIN64_CC" "x86_64-w64-mingw32-clang")) (wine (w-tool "ALIEN_WINE" "wine")) (host (w-tool "CC" "cc")) (o (lambda ((n str)) -> str (cat d "/live-" n ".o"))))
+;; True when environment variable `n` is set, not empty, not "0", and not "false".
+(def- w-on ((n str)) -> bool !exec
+  (let ((v (sh/getenv n))) (and (stringp v) (fx> (len v) 0) (not (equal v "0")) (not (equal v "false")))))
+;; Exact mt_test_helpers.aln wine-skips-fail-p rule: --no-skip,
+;; ALIEN_REQUIRE_WINE, ALIEN_STRICT_TESTS, or any single switch (CI=1,
+;; CI=true, ALIEN_NO_SKIP=1) fails closed; ONLY the hosted-CI pair
+;; CI=true + ALIEN_NO_SKIP=1 (with no --no-skip/ALIEN_REQUIRE_WINE) skips.
+(def- w-strict () -> bool (!io !exec)
+  (let ((ci (or (sh/getenv "CI") "")) (ns (or (sh/getenv "ALIEN_NO_SKIP") "")))
     (cond
-      ((or (null cc) (null wine) (null host))
-       (let ((miss (w-join (append (if (null cc) '("x86_64-w64-mingw32-clang") nil) (append (if (null wine) '("wine") nil) (if (null host) '("cc") nil))) ", ")))
-         (if (w-strict (or (null cc) (null wine))) (error (cat "[FAIL] live Win64 run may not be skipped, not found: " miss))
-           (progn (print (cat "[SKIP] live Win64 run, not found: " miss)) nil))))
-      (t
-       (write-file (cat d "/live.c") (w-harness)) (write-file (cat d "/thunk.s") (w-thunk))
-       (w-each (lambda ((n str)) (w-ok (cat "live Linux compile " n) (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" (cat d "/" n ".aln") "--out-obj" (o n)))) '("trap" "big"))
-       (w-ok "live Linux link" (list host "-O1" "-w" (cat d "/live.c") (o "trap") (o "big") "-o" (cat d "/live")))
-       (let ((r (sys-exec (list (cat d "/live")) "")))
-         (w-check "live Linux reference" (and (fx= (at r 0) 0) (s/contains (at r 1) "bad 0")))
-         (w-with-wine wine d (lambda () -> bool
-           (progn (w-live-fp al cc wine host d)
-             (w-live al cc wine d (at r 1) '(("inline" "-O1") ("inline" "-O2") ("inline" "-Os") ("extern" "-O2") ("sym:my_trap" "-O2")))))))))))
+      ((or (not (null (member "--no-skip" (sys-argv)))) (w-on "ALIEN_REQUIRE_WINE") (w-on "ALIEN_STRICT_TESTS")) t)
+      ((and (equal ci "true") (equal ns "1")) nil)
+      (t (or (w-on "ALIEN_NO_SKIP") (w-on "CI"))))))
+;; Library-level planted-fault proof (Linux-only, needs just the host CC):
+;; rebuild the real trap leaf with a live semantic fault (`hh` multiplies by
+;; 4 instead of 3), confirm the relinked Linux run DIVERGES from the
+;; reference, revert cleanly, and confirm it MATCHES again.
+(def- w-fault-proof ((al str) (host (list str)) (d str) (ref str)) -> bool (!io !fs !exec)
+  (let* ((src (cat d "/trap.aln")) (good (read-file src))
+         (bad (w-sub good "(def- hh" "(+ a (* b 3))" "(+ a (* b 4))"))
+         (o-trap (cat d "/live-trap.o")) (exe (cat d "/live-fault")))
+    (if (equal good bad) (error "[FAIL] fault proof: SUT pattern not found") t)
+    (write-file src bad)
+    (w-ok "live fault proof: compile faulty trap leaf (Linux)"
+      (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" src "--out-obj" o-trap))
+    (w-ok "live fault proof: relink faulty Linux exe"
+      (append host (list "-O1" "-w" (cat d "/live.c") o-trap (cat d "/live-big.o") "-o" exe)))
+    (let ((r (sys-exec (list exe) "")))
+      (if (and (fx= (at r 0) 0) (equal (at r 1) ref))
+        (error (cat "[FAIL] fault proof: faulty trap leaf still matches Linux reference\n" (at r 1)))
+        (w-check "live fault proof: planted SUT fault (hh *3->*4) diverges from Linux reference" t)))
+    (write-file src good)
+    (w-ok "live fault proof: rebuild reverted trap leaf (Linux)"
+      (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" src "--out-obj" o-trap))
+    (w-ok "live fault proof: relink reverted Linux exe"
+      (append host (list "-O1" "-w" (cat d "/live.c") o-trap (cat d "/live-big.o") "-o" (cat d "/live"))))
+    (let ((r2 (sys-exec (list (cat d "/live")) "")))
+      (w-check "live fault proof: reverted trap leaf matches Linux reference"
+        (and (fx= (at r2 0) 0) (equal (at r2 1) ref))))))
+
+(def- test-live ((al str) (d str)) -> i64 (!io !fs !exec !try)
+  (let ((host (w-host-cc)) (cc-env (sh/getenv "CC")))
+    ;; An explicitly broken CC fails closed immediately, even when Wine is absent.
+    (if (and (stringp cc-env) (not (null host)) (not (w-version-ok-p host)))
+      (error (cat "CC cannot run --version (broken compiler): " cc-env))
+      (let ((cc (w-win-cc)) (wine (w-tool "ALIEN_WINE" "wine")) (o (lambda ((n str)) -> str (cat d "/live-" n ".o"))))
+        (cond
+          ((null host)
+           (if (w-strict)
+             (error "[FAIL] live Win64 run may not be skipped (--no-skip, ALIEN_NO_SKIP or CI): host cc (CC/cc/gcc/clang) not found")
+             (progn (print "[SKIP] live Win64 run, not found: host cc (CC/cc/gcc/clang)") 1)))
+          ((or (null cc) (null wine))
+           (let ((miss (w-join (append (if (null cc) '("x86_64-w64-mingw32-clang") nil) (append (if (null wine) '("wine") nil) nil)) ", ")))
+             ;; The Linux-only reference + fault proof still run on the host
+             ;; CC; only the Wine part skips (legacy Wine rule below).
+             (write-file (cat d "/live.c") (w-harness)) (write-file (cat d "/thunk.s") (w-thunk))
+             (w-each (lambda ((n str)) (w-ok (cat "live Linux compile " n) (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" (cat d "/" n ".aln") "--out-obj" (o n)))) '("trap" "big"))
+             (w-ok "live Linux link" (append host (list "-O1" "-w" (cat d "/live.c") (o "trap") (o "big") "-o" (cat d "/live"))))
+             (let ((r (sys-exec (list (cat d "/live")) "")))
+               (w-check "live Linux reference" (and (fx= (at r 0) 0) (s/contains (at r 1) "bad 0")))
+               (w-fault-proof al host d (at r 1)))
+             (if (w-strict) (error (cat "[FAIL] live Win64 run may not be skipped, not found: " miss))
+               (progn (print (cat "[SKIP] live Wine run (Linux reference + fault proof PASS), not found: " miss)) 1))))
+          (t
+           (write-file (cat d "/live.c") (w-harness)) (write-file (cat d "/thunk.s") (w-thunk))
+           (w-each (lambda ((n str)) (w-ok (cat "live Linux compile " n) (list al "--alien-s" "--target" "x86-64-linux" "--allow-fp-simd" "-O2" "--file" (cat d "/" n ".aln") "--out-obj" (o n)))) '("trap" "big"))
+           (w-ok "live Linux link" (append host (list "-O1" "-w" (cat d "/live.c") (o "trap") (o "big") "-o" (cat d "/live"))))
+           (let ((r (sys-exec (list (cat d "/live")) "")))
+             (w-check "live Linux reference" (and (fx= (at r 0) 0) (s/contains (at r 1) "bad 0")))
+             (w-fault-proof al host d (at r 1))
+             (w-with-wine wine d (lambda () -> bool
+               (progn (w-live-fp al cc wine host d)
+                 (w-live al cc wine d (at r 1) '(("inline" "-O1") ("inline" "-O2") ("inline" "-Os") ("extern" "-O2") ("sym:my_trap" "-O2"))))))
+             0)))))))
 
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((al (w-bin "ALIEN_BIN" "build/alien")) (irv (w-bin "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify")))
@@ -1108,6 +1200,9 @@
         (write-file (cat d "/acc.aln") (acc-src)) (write-file (cat d "/rec.aln") (rec-src)) (write-file (cat d "/code.aln") (code-src)) (write-file (cat d "/vec.aln") (vec-src))
         (write-file (cat d "/lay.aln") (lay-src)) (write-file (cat d "/f32.aln") (f32-src)) (write-file (cat d "/fpn.aln") (fpn-src))
         (test-positives al irv d '("-O1" "-O2" "-Os"))
-        (test-mir irv d) (test-precision irv d) (test-words irv d) (test-extents irv d) (test-residue irv d) (test-rmw-origin irv d) (test-partial irv d) (test-low32 irv d) (test-flags irv d) (test-fp-slots irv d) (test-frame-bits irv d) (test-names irv d) (test-budget irv d) (test-import-saves irv d) (test-objects irv d) (test-imports al irv d) (test-live-imports al irv d) (test-cli al irv d) (test-struct-arrays al irv d) (test-prefix al d)
-        (print (if (test-live al d) "alien_s_win64_coff_test: ALL PASSED" "alien_s_win64_coff_test: PASSED-WITH-SKIPS"))
-        0)))))
+        (test-mir irv d) (test-precision irv d) (test-words irv d) (test-extents irv d) (test-residue irv d) (test-rmw-origin irv d) (test-partial irv d) (test-low32 irv d) (test-flags irv d) (test-fp-slots irv d) (test-frame-bits irv d) (test-names irv d) (test-budget irv d) (test-import-saves irv d) (test-objects irv d) (test-imports al irv d) (test-live-imports al irv d) (test-cli al irv d) (test-struct-arrays al irv d)
+        (let ((sk (fx+ (test-prefix al d) (test-live al d))))
+          (print (if (fx= sk 0)
+                   "alien_s_win64_coff_test: ALL PASSED (0 skips)"
+                   (cat "alien_s_win64_coff_test: PASSED WITH " (str sk) " SKIP (missing Wine/MinGW; --no-skip/ALIEN_REQUIRE_WINE/ALIEN_NO_SKIP/CI fail closed)")))
+          0))))))
