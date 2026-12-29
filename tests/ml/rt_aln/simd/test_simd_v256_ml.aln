@@ -1,0 +1,1613 @@
+;;; tests/ml/rt_aln/simd/test_simd_v256_ml.aln -- Accuracy, safety and speed of cpu/simd/simd_v256_ml.als
+;;;
+;;; Compiles the Typed Alien-S kernels at -O1 and -O2 with --verify-ir and links each object into two shared
+;;; libraries. One is probed with the original environment and the other with ALIEN_NO_AVX2=1. Every arm is
+;;; checked against a hardware probe that ignores the environment and is taken from a freestanding target:
+;;;   - f32 <-> f16 conversions bit for bit: every one of the 65536 f16 values widened exactly, every f32 value
+;;;     that sits exactly halfway between two f16 values rounds to even, plus NaNs, infinities, subnormals and
+;;;     signed zeros against an integer reference
+;;;   - v256 GEMM bit for bit on exact inputs across odd, even and tail M, N and K (0..65, 127, 257),
+;;;     and with small relative error on general fractional inputs
+;;;   - v256 RMSNorm against an f64 oracle, including exact-zero rows, large and small rows,
+;;;     weighted rows, eps = 3.0 (ignoring eps gives 1.0 instead of 0.5), and overflow-result
+;;;     rows that legitimately produce Inf with FE_OVERFLOW on both paths
+;;;   - Finite extremes (largest finite values, cancelling rows, exact-zero rows) with no invalid, overflow
+;;;     or divide FP exception, and no exact-zero slowdown
+;;;   - Every invalid argument, for full and for empty calls, and every overlapping pair of operands in both
+;;;     directions, including one-byte last-element overlaps and byte counts above 2^32. No rejected call writes.
+;;;   - 39 planted faults in the kernel source, each required to be caught at compile time or by a witness
+;;; Every guarded operand sits between two PROT_NONE pages and touches one of them; the sweeps alternate
+;;; sides so both the leading and the trailing guard are exercised across cases. The suite reports a
+;;; column-1 [SKIP] only for two reasons: a host without AVX2 + FMA + F16C runs the scalar suite
+;;; only, and FMA overflow parity is skipped when ALIEN_NO_AVX2=1 forces fallback on a capable
+;;; host; every other check runs on both dispatch paths. The benchmark then times both paths of the -O2 build on one
+;;; and eight threads after checking its output against the scalar oracle, and prints GFLOP/s and GB/s.
+;;; Speed never fails the test. The benchmark is strictly opt-in: it runs ONLY when
+;;; ALIEN_V256_ML_BENCH=1 (default 0, for example under Valgrind). When unset or 0 the suite skips
+;;; timing entirely and never starts threads. Benchmark sizes and flags are named as measured.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c v256-c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c v256-c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c v256-c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c v256-c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c v256-c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c v256-c-feclearexcept "feclearexcept" ((mask i32)) -> i32)
+(extern-c v256-c-fetestexcept "fetestexcept" ((mask i32)) -> i32)
+(extern-c v256-c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c v256-c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c v256-c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c v256-c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c v256-c-fork "fork" () -> i32)
+(extern-c v256-c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c v256-c-exit "_exit" ((code i32)) -> void)
+(extern-c v256-c-setrlimit "setrlimit" ((resource i32) (rlim c-ptr)) -> i32)
+
+;; ---- Kernel library ----
+
+;; Startup probe wrapper: host entry point for the kernel module.
+;; (v256_ml_init is exported by the kernel module.)
+
+;; Entry points of one loaded library and its asserted dispatch path.
+(struct Arm (name str) (lib i64) (gemm i64) (rms i64) (f2h i64) (h2f i64) (ovl i64) (has i64) (init i64) (wide bool))
+
+;; Stops the suite with a message unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "test_simd_v256_ml: " what))))
+
+;; Path of the kernel source from the repository root.
+(def- src-path () -> str "ext/ml/rt_aln/cpu/simd/simd_v256_ml.als")
+
+;; Runs a build step under a 60-second timeout and stops with its output if it fails.
+(def- step! ((label str) (argv (list str))) -> i64 (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 60 nil argv "")))
+    (must! (fx= (at r 0) 0) (cat label " failed: " (at r 1) (at r 2)))))
+
+;; Resolves one exported kernel.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (v256-c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; 1 if the process environment has ALIEN_NO_AVX2 set to a non-zero value, else 0.
+(def- env-off () -> i64 (!exec !ffi)
+  (let ((v (sh/getenv "ALIEN_NO_AVX2")))
+    (if (and (stringp v) (not (equal v "")) (not (equal v "0"))) 1 0)))
+
+;; Calls a library init with an explicit off value.
+(def- call-init ((f i64) (off i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64) -> i64) f off))
+
+;; Uses a freestanding target for the independent hardware probe so it cannot see ALIEN_NO_AVX2.
+;; ALIEN_V256_ZERO_PROBE=1 forces the probe to report no hardware (live M6 verification).
+(def- hardware-v256? ((alien str) (lk (list str)) (dir str)) -> bool (!exec !ffi !fs)
+  (let ((forced (sh/getenv "ALIEN_V256_ZERO_PROBE")))
+    (if (and (stringp forced) (not (equal forced "")) (not (equal forced "0"))) nil
+      (let ((src (cat dir "/probe.als")) (obj (cat dir "/probe.o")) (so (cat dir "/probe.so")))
+    (write-file src "(def probe_init ((off i64)) -> i64 (cpu-features-init! off) (return 0))\n(def probe () -> i64 (if (cpu-has-avx2-fma) (return 1)) (return 0))\n")
+    (step! "compile hardware probe" (list alien "--file" src "--target" "x86-64-none" "--allow-fp-simd" "--verify-ir" "--out-obj" obj))
+    (step! "link hardware probe" (append lk (list "-shared" "-o" so obj)))
+    (let ((lib (v256-c-dlopen so 2)))
+      (must! (not (= lib 0)) "cannot load the hardware probe")
+      (let ((got (call-init (entry lib "probe_init") 0))
+            (has (call-c-fn (c-fn () -> i64) (entry lib "probe"))))
+        (v256-c-dlclose lib)
+        (must! (and (fx= got 0) (or (fx= has 0) (fx= has 1))) "invalid hardware probe result")
+        (fx= has 1)))))))
+
+;; Loads a private library copy and asserts its cached dispatch choice, then restores the exact original environment.
+(def- load-arm ((so str) (level str) (off bool) (old (? str)) (wide bool)) -> Arm (!io !exec !ffi)
+  (let* ((lib (v256-c-dlopen so 2)) (var "ALIEN_NO_AVX2") (mode (if off "forced off" "original env"))
+         (label (cat level " " mode)))
+    (must! (not (= lib 0)) (cat "cannot load " so))
+    (must! (equal (sh/getenv var) old) (cat label ": original environment changed"))
+    (let ((probe (entry lib "v256_ml_has_avx2_f16c")) (init (entry lib "v256_ml_init")) (want (if wide 1 0)))
+      (call-init init (if off 1 (env-off)))
+      (let ((got (call-c-fn (c-fn () -> i64) probe)))
+        (must! (equal (sh/getenv var) old) (cat label ": ALIEN_NO_AVX2 was not restored"))
+        (must! (fx= got want) (cat label ": expected dispatch " (str want) ", got " (str got)))
+        (print (cat "[PASS] " label ": dispatch=" (if wide "AVX2+FMA+F16C" "fallback")))
+        (make-arm (cat (if wide "v256" "fallback") level) lib (entry lib "v256_gemm_f32")
+                  (entry lib "v256_rmsnorm_f32") (entry lib "v256_f32_to_f16_rne")
+                  (entry lib "v256_f16_to_f32") (entry lib "v256_ml_check_overlap")
+                  (entry lib "v256_ml_has_avx2_f16c") init wide)))))
+
+;; Calls GEMM with (m n k a b c).
+(def- gemm! ((f i64) (m i64) (n i64) (k i64) (a i64) (b i64) (c i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 c-ptr c-ptr c-ptr) -> i64) f m n k a b c))
+
+;; Calls RMSNorm with (rows n dst x w eps).
+(def- rms! ((f i64) (rows i64) (n i64) (dst i64) (x i64) (w i64) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr f64) -> i64) f rows n dst x w eps))
+
+;; Calls a conversion with (n dst src).
+(def- cvt! ((f i64) (n i64) (dst i64) (src i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr) -> i64) f n dst src))
+
+;; Asks the exported range test about [a, a + an) and [b, b + bn), as unsigned 64-bit values.
+(def- ovl! ((f i64) (a int) (an int) (b int) (bn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) f a an b bn))
+
+;; Wrapping-pointer callers: heap addresses as u64 plus a wrapping u64 address.
+;; u64 is used instead of c-ptr so 2^64-4 is not rejected as a negative i64.
+(def- gemm-wrap! ((f i64) (m i64) (n i64) (k i64) (a int) (b int) (c int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 u64 u64 u64) -> i64) f m n k a b c))
+
+(def- rms-wrap! ((f i64) (rows i64) (n i64) (dst int) (x int) (w int) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 u64 u64 u64 f64) -> i64) f rows n dst x w eps))
+
+;; ---- Guarded memory ----
+
+;; Six buffers of body bytes, each between two inaccessible pages. slots holds their addresses.
+(struct Mem (page i64) (body i64) (slots (vec i64)))
+
+;; Maps one buffer of body bytes between two PROT_NONE pages and returns its address.
+(def- map-guarded ((page i64) (body i64)) -> i64 !ffi
+  (let ((p (v256-c-mmap 0 (fx+ body (fx* 2 page)) 0 34 -1 0)))
+    (must! (not (or (= p -1) (= p 18446744073709551615) (= p 0))) "mmap failed")
+    (must! (fx= (v256-c-mprotect (fx+ p page) body 3) 0) "mprotect failed") ;; freestanding probe
+    (fx+ p page)))
+
+;; Maps the six buffers. 30 is _SC_PAGESIZE. Bodies hold the 257x257 GEMM operands.
+(def- open-mem () -> Mem !ffi
+  (let* ((page (v256-c-sysconf 30)) (body (fx* page (fx/ (fx+ 1048575 page) page))))
+    (must! (fx> page 0) "sysconf(_SC_PAGESIZE) failed")
+    (make-mem page body (vec (map-guarded page body) (map-guarded page body) (map-guarded page body)
+                             (map-guarded page body) (map-guarded page body) (map-guarded page body)))))
+
+;; Unmaps buffers [i, 6).
+(def- close-mem! ((m Mem) (i i64)) -> i64 !ffi
+  (if (fx= i 6) 0
+    (progn
+      (v256-c-munmap (fx- (at (mem-slots m) i) (mem-page m)) (fx+ (mem-body m) (fx* 2 (mem-page m))))
+      (close-mem! m (fx+ i 1)))))
+
+;; Address of n bytes in buffer i, touching the page after it (side 0) or the one before it (side 1).
+(def- place ((m Mem) (i i64) (n i64) (side i64)) -> i64
+  (must! (fx<= n (mem-body m)) "operand is larger than its buffer")
+  (fx+ (at (mem-slots m) i) (if (fx= side 0) (fx- (mem-body m) n) 0)))
+
+;; ---- Values and references ----
+
+;; Reads f32 element i.
+(def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i.
+(def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Reads the bits of f32 element i.
+(def- bits@ ((p i64) (i i64)) -> i64 !ffi (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+;; Writes f32 bits at element i.
+(def- bits! ((p i64) (i i64) (b i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx> b 2147483647) (fx- b 4294967296) b)) 0))
+;; Reads i64 element i.
+(def- i64@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* i 8)))
+;; Reads f16 element i.
+(def- u16@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-u16 p (fx* i 2)))
+;; Writes f16 element i.
+(def- u16! ((p i64) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-u16 p (fx* i 2) v) 0))
+;; Quiet NaN and infinity.
+(def- nan () -> f64 (f32-bits->f64 2143289344))
+(def- inf () -> f64 (f32-bits->f64 2139095040))
+;; True when v is NaN.
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two gaps. NaN in either one gives infinity, so a NaN cell never passes a limit.
+(def- worse ((a f64) (b f64)) -> f64
+  (cond
+    ((or (nan? a) (nan? b)) (inf))
+    ((f64> a b) a)
+    (t b)))
+
+;; Hashes a 32-bit coordinate.
+(def- mix32 ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Writes a random small integer in [-8, 8) as f32 at element i of p. The values are exact in f32.
+(def- fill-exact! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64 (fx- (fxmod (mix32 (fx+ i seed)) 16) 8)))
+      (fill-exact! p (fx+ i 1) n seed))))
+
+;; Fills f32 elements [i, n) with full-mantissa values in [lo, lo + 2 * scale).
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (lo f64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (f64+ lo (f64* scale (f64/ (f64 (mix32 (fx+ i seed))) 2147483648.0))))
+      (fill! p (fx+ i 1) n seed lo scale))))
+
+;; Bit patterns of NaN, infinities, zeros, subnormals and values near the ends of the f32 range.
+(def- odd-bits () -> (vec i64)
+  #(2143289344 4290772992 2139095040 4286578688 0 2147483648 1 2147483649 8388607 8388608 2139095039 4286578687
+    1065353216 3212836864 2130706432 2143354880))
+
+;; Replaces about half of the f32 elements [i, n) with odd-bits.
+(def- fill-odd! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((h (mix32 (fx+ i seed))) (b (at (odd-bits) (fxand (fxshr h 8) 15))))
+      (if (fx= (fxand h 1) 0) (bits! p i b) 0)
+      (fill-odd! p (fx+ i 1) n seed))))
+
+;; Sets f32 elements [i, n) to v.
+(def- set-all! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (f32! p i v) (set-all! p (fx+ i 1) n v))))
+
+;; Sets f16 elements [i, n) to u16 value v.
+(def- set-all16! ((p i64) (i i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (u16! p i v) (set-all16! p (fx+ i 1) n v))))
+
+;; Gap between f32 element i of got and want: 0 for equal bits, else relative to scale. exact also accepts any two
+;; NaNs; otherwise NaN in either cell gives NaN.
+(def- cell-gap ((got i64) (i i64) (want f64) (scale f64) (exact bool)) -> f64 !ffi
+  (let ((g (f32@ got i)))
+    (cond
+      ((and exact (nan? g) (nan? want)) 0.0)
+      ((or (nan? g) (nan? want)) (nan))
+      ((fx= (bits@ got i) (f64->f32-bits want)) 0.0)
+      (exact (inf))
+      ((f64= g want) 0.0)
+      (t (f64/ (absf (f64- g want)) scale)))))
+
+;; f32 -> f16 RNE reference for f32 bits x, as an unsigned 16-bit value in an i64.
+(def- ref-to16 ((x i64)) -> i64
+  (let* ((sgn (fxand (fxshr x 16) 32768)) (e (fxand (fxshr x 23) 255)) (m (fxand x 8388607)))
+    (cond
+      ((fx= e 255)
+       (if (fx> m 0) (fxor sgn (fxor 32256 (fxshr m 13))) (fxor sgn 31744)))
+      ((fx= e 0) sgn)
+      (t
+       (let ((ue (fx- e 127)))
+         (cond
+           ((fx>= ue 16) (fxor sgn 31744))
+           ((fx>= ue -14)
+            (let* ((hi (fxshr m 13)) (dropped (fxand m 8191))
+                   (hi2 (if (or (fx> dropped 4096) (and (fx= dropped 4096) (fx= (fxand hi 1) 1))) (fx+ hi 1) hi))
+                   (ue2 (if (fx= hi2 1024) (fx+ ue 1) ue))
+                   (hi3 (if (fx= hi2 1024) 0 hi2)))
+              (if (fx> ue2 15) (fxor sgn 31744) (fxor sgn (fxor (fxshl (fx+ ue2 15) 10) hi3)))))
+           (t
+            (let* ((k (fx- (fx- 0 ue) 1)) (scaled (fx+ 8388608 m)))
+              (if (fx>= k 25) sgn
+                (let* ((half (fxshl 1 (fx- k 1))) (q (fxshr scaled k))
+                       (rem (fxand scaled (fx- (fxshl 1 k) 1)))
+                       (q2 (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1))) (fx+ q 1) q)))
+                  (if (fx= q2 1024) (fxor sgn 1024) (fxor sgn q2))))))))))))
+
+;; f16 bits h widened to f64, exactly.
+(def- from16f ((h i64)) -> f64
+  (let* ((sgn (fxand (fxshr h 15) 1)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023))
+         (mag (cond
+                ((fx= e 31) (if (fx= m 0) (inf) (nan)))
+                ((fx= e 0) (f64/ (f64 m) 16777216.0))
+                ((fx>= e 25) (f64* (f64 (fx+ 1024 m)) (f64 (fxshl 1 (fx- e 25)))))
+                (t (f64/ (f64 (fx+ 1024 m)) (f64 (fxshl 1 (fx- 25 e))))))))
+  (if (fx= sgn 1) (if (f64= mag 0.0) (f32-bits->f64 2147483648) (f64- 0.0 mag)) mag)))
+
+;; f64 sum of K f32 products from (ao, bo) with row stride n. Exact for small-integer operands.
+(def- dot-ref ((a i64) (ao i64) (b i64) (bo i64) (k i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx= k 0) acc
+    (dot-ref a (fx+ ao 1) b (fx+ bo n) (fx- k 1) n
+             (f64+ acc (f64* (f32@ a ao) (f32@ b bo))))))
+
+;; sum of squares of one RMSNorm row in f64.
+(def- sumsq-ref ((x i64) (off i64) (n i64) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc
+    (let ((v (f32@ x (fx+ off i))))
+      (sumsq-ref x off n (fx+ i 1) (f64+ acc (f64* v v))))))
+
+;; Worst exact gap over GEMM output cells [i, m * n).
+(def- gemm-gap ((a i64) (b i64) (c i64) (m i64) (n i64) (k i64) (exact bool)
+                (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i (fx* m n)) err
+    (let* ((r (fx/ i n)) (col (fxmod i n))
+           (want (dot-ref a (fx* r k) b col k n 0.0)))
+      (gemm-gap a b c m n k exact (fx+ i 1)
+                (worse err (cell-gap c i want (f64+ 1.0 (absf want)) exact))))))
+
+;; Worst gap over one RMSNorm row: row rr, element i, with the row sum computed once (O(n)).
+(def- rms-cell-gap ((x i64) (w i64) (dst i64) (rr i64) (n i64) (eps f64) (sum f64) (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (let* ((off (fx* rr n))
+           (want (if (f64= sum 0.0) 0.0
+                     (f64* (f64* (f32@ x (fx+ off i)) (f64/ 1.0 (f64sqrt (f64+ (f64/ sum (f64 n)) eps)))) (f32@ w i)))))
+      (rms-cell-gap x w dst rr n eps sum (fx+ i 1)
+                    (worse err (cell-gap dst (fx+ off i) want (if (f64= want 0.0) 1.0 (absf want)) nil))))))
+
+;; Worst gap over all RMSNorm cells [rr, rows). The row sum of squares is computed once per row.
+(def- rms-gap ((x i64) (w i64) (dst i64) (rows i64) (n i64) (eps f64) (rr i64) (err f64)) -> f64 !ffi
+  (if (fx>= rr rows) err
+    (let ((sum (sumsq-ref x (fx* rr n) n 0 0.0)))
+      (rms-gap x w dst rows n eps (fx+ rr 1)
+               (worse err (rms-cell-gap x w dst rr n eps sum 0 0.0))))))
+
+;; ---- GEMM and RMSNorm cases ----
+
+;; One GEMM call on fresh exact data. The 64 bytes on each side of the output must keep their value.
+(def- gemm-case ((arm Arm) (mem Mem) (m i64) (n2 i64) (k i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((mn (fx* m n2)) (ab (fx* (fx* m k) 4)) (bb (fx* (fx* k n2) 4)) (cb (fx* mn 4))
+         (a (place mem 1 ab side)) (b (place mem 2 bb side)) (c (place mem 0 cb side))
+         (pad (if (fx= side 0) (fx- c 64) (fx+ c cb))))
+    (fill-exact! a 0 (fx* m k) (fx+ seed 1))
+    (fill-exact! b 0 (fx* k n2) (fx+ seed 2))
+    (ffi-memset c 165 cb)
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (gemm! (arm-gemm arm) m n2 k a b c)) "GEMM rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "GEMM wrote outside its output")
+    (gemm-gap a b c m n2 k t 0 0.0)))
+
+;; One RMSNorm call on fresh exact data.
+(def- rms-case ((arm Arm) (mem Mem) (rows i64) (n i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((total (fx* rows n)) (tb (fx* total 4)) (wb (fx* n 4))
+         (x (place mem 1 tb side)) (w (place mem 2 wb side)) (dst (place mem 0 tb side))
+         (pad (if (fx= side 0) (fx- dst 64) (fx+ dst tb))))
+    (fill-exact! x 0 total (fx+ seed 1))
+    (fill-exact! w 0 n (fx+ seed 2))
+    (ffi-memset dst 165 tb)
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (rms! (arm-rms arm) rows n dst x w 1.0e-6)) "RMSNorm rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "RMSNorm wrote outside its output")
+    (rms-gap x w dst rows n 1.0e-6 0 0.0)))
+
+;; One GEMM call on fresh general fractional data. The gap is relative error against the f64
+;; oracle (exact nil), because FMA and mul+add paths legitimately differ in last bits here.
+(def- gemm-case-frac ((arm Arm) (mem Mem) (m i64) (n2 i64) (k i64) (side i64) (seed i64)) -> f64 !ffi
+  (let* ((mn (fx* m n2)) (ab (fx* (fx* m k) 4)) (bb (fx* (fx* k n2) 4)) (cb (fx* mn 4))
+         (a (place mem 1 ab side)) (b (place mem 2 bb side)) (c (place mem 0 cb side))
+         (pad (if (fx= side 0) (fx- c 64) (fx+ c cb))))
+    (fill! a 0 (fx* m k) (fx+ seed 11) -2.0 4.0)
+    (fill! b 0 (fx* k n2) (fx+ seed 12) -2.0 4.0)
+    (ffi-memset c 165 cb)
+    (ffi-memset pad 10 64)
+    (must! (fx= 0 (gemm! (arm-gemm arm) m n2 k a b c)) "fractional GEMM rejected a valid call")
+    (must! (and (fx= (i64@ pad 0) 723401728380766730) (ffi-memeq pad 0 pad 8 56))
+           "fractional GEMM wrote outside its output")
+    (gemm-gap a b c m n2 k nil 0 0.0)))
+
+;; Worst fractional GEMM gap over shapes that hit vector tiles, edges and sizes 127 and 257.
+(def- frac-gemm! ((arm Arm) (m Mem)) -> f64 !ffi
+  (worse (gemm-case-frac arm m 5 17 33 0 21)
+         (worse (gemm-case-frac arm m 17 31 31 1 22)
+                (worse (gemm-case-frac arm m 4 16 127 0 23)
+                       (worse (gemm-case-frac arm m 127 31 17 1 24)
+                              (worse (gemm-case-frac arm m 17 257 7 0 25)
+                                     (worse (gemm-case-frac arm m 33 65 65 1 26)
+                                            (gemm-case-frac arm m 9 33 257 0 27))))))))
+
+;; ---- Conversions ----
+
+;; Worst gap over widened elements [i, n): each result must equal its exact bits.
+(def- wide-gap ((dst i64) (src i64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (wide-gap dst src (fx+ i 1) n
+              (worse err (cell-gap dst i (from16f (u16@ src i)) (absf (from16f (u16@ src i))) t)))))
+
+;; Worst gap over narrowed elements [i, n): each result must equal the integer RNE reference.
+(def- narrow-gap ((dst i64) (src i64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (narrow-gap dst src (fx+ i 1) n
+                (if (fx= (u16@ dst i) (ref-to16 (bits@ src i))) err (inf)))))
+
+;; Fills f32 elements [i, n) of src with the exact tie midpoint of f16 value i.
+(def- fill-ties! ((src i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((v (from16f i)) (v2 (from16f (fx+ i 1)))
+           (mid (f64/ (f64+ v v2) 2.0)))
+      (bits! src i (f64->f32-bits mid))
+      (fill-ties! src (fx+ i 1) n))))
+
+;; Fills f32 elements [i, n) of src with hashed bits over the full f32 range.
+(def- fill-bits! ((src i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (bits! src i (mix32 (fx+ i seed))) (fill-bits! src (fx+ i 1) n seed))))
+
+;; ---- Rejected and empty calls ----
+
+;; One argument change: position and new value.
+(type Edit (pair i64 i64))
+
+;; Calls kernel f of kind 0 (GEMM), 1 (RMSNorm), 2 (narrow) or 3 (widen) with one of two argument layouts.
+(def- call-kind! ((kind i64) (f i64) (a (vec i64))) -> i64 !ffi
+  (cond ((fx= kind 0) (gemm! f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5)))
+        ((fx= kind 1) (rms! f (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) 1.0e-6))
+        ((fx= kind 2) (cvt! f (at a 0) (at a 1) (at a 2)))
+        (t (cvt! f (at a 0) (at a 1) (at a 2)))))
+
+;; Requires that a kernel returns want for args with each edit applied, and that buffer m0 keeps the bytes saved
+;; in m5.
+(def- edits! ((label str) (m Mem) (kind i64) (f i64) (args (vec i64)) (want i64) (edits (list Edit))) -> i64 !ffi
+  (if (null edits) 0
+    (let* ((e (car edits)) (got (call-kind! kind f (vec-set args (car e) (cdr e)))))
+      (must! (and (fx= got want) (ffi-memeq (at (mem-slots m) 0) 0 (at (mem-slots m) 5) 0 (mem-body m)))
+             (cat label ": argument " (str (car e)) " = " (str (cdr e)) " of " (str args) " gave " (str got)
+                  " or wrote memory"))
+      (edits! label m kind f args want (cdr edits)))))
+
+;; Edits of the dimension arguments that every kernel must refuse.
+(def- shape-edits () -> (list Edit)
+  '((0 . -1) (0 . 1073741825) (0 . 1152921504606846975)))
+
+;; Byte offsets of the operands inside buffer 0 for the argument tests.
+(def- arena ((m Mem) (i i64)) -> i64 (fx+ (at (mem-slots m) 0) (fx* i 8192)))
+
+;; Overlap edits of output argument pos (nb bytes) against an operand of n bytes at p: 4 bytes shared at either
+;; end, one byte shared at either end by backing the output up over the operand, and the same start.
+(def- overlaps ((pos i64) (nb i64) (p i64) (n i64)) -> (list Edit)
+  (list (cons pos p) (cons pos (fx+ p (fx- n 4))) (cons pos (fx- p (fx- nb 4)))
+        (cons pos (fx- p 1))))
+
+;; Fills buffer 0 with small values and saves it in buffer 5.
+(def- save-arena! ((m Mem)) -> i64 !ffi
+  (ffi-memcpy (at (mem-slots m) 5) (at (mem-slots m) 0) (mem-body m)))
+
+;; GEMM with every bad argument, with every operand pair that overlaps, and with empty dimensions. Adjacent
+;; operands on either side must be accepted.
+(def- gemm-args! ((label str) (m Mem) (f i64)) -> i64 !ffi
+  (let* ((c (arena m 1)) (a (arena m 3)) (b (arena m 5)) (cb 884) (ab 1156) (bb 884)
+         (args (vec 17 13 17 a b c))
+         (bad (append (shape-edits) '((1 . -1) (1 . 1073741825) (1 . 1073741825) (2 . -1) (2 . 1073741825)
+                                      (2 . 1152921504606846975) (3 . 0) (4 . 0) (5 . 0)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! label m 0 f args -1 bad)
+    (edits! (cat label ", empty m") m 0 f (vec-set args 0 0) -1
+            '((1 . -1) (2 . -1) (3 . 0) (4 . 0) (5 . 0)))
+    (edits! (cat label ", empty n") m 0 f (vec-set args 1 0) -1
+            '((0 . -1) (2 . -1) (3 . 0) (4 . 0) (5 . 0)))
+    (edits! (cat label ", empty k") m 0 f (vec-set args 2 0) -1
+            '((0 . -1) (1 . -1) (3 . 0) (4 . 0) (5 . 0)))
+    (edits! (cat label ", empty") m 0 f args 0 '((0 . 0) (1 . 0) (2 . 0)))
+    (edits! (cat label ", overlap") m 0 f args -1
+            (append (overlaps 5 cb a ab)
+                    (append (overlaps 5 cb b bb)
+                            (list (cons 5 (fx+ a 512)) (cons 5 (fx- b 1))))))
+    (must! (and (fx= 0 (call-kind! 0 f (vec-set args 5 (fx- a cb))))
+                (fx= 0 (call-kind! 0 f (vec-set args 5 (fx+ a ab))))
+                (fx= 0 (call-kind! 0 f (vec-set args 5 (fx- b cb))))
+                (fx= 0 (call-kind! 0 f (vec-set args 5 (fx+ b bb)))))
+           (cat label " must accept adjacent operands"))
+    (must! (fx= 0 (call-kind! 0 f (vec-set args 4 a))) (cat label " must accept A aliasing B"))
+    (must! (fx= 0 (call-kind! 0 f (vec 5 17 33 a a c))) (cat label " must accept GEMM with A and B sharing one buffer"))))
+
+;; RMSNorm with every bad argument and overlap, and with empty dimensions. The weight row gets n elements.
+(def- rms-args! ((label str) (m Mem) (f i64)) -> i64 !ffi
+  (let* ((dst (arena m 1)) (x (arena m 3)) (w (arena m 5)) (tb 136) (wb 68)
+         (args (vec 2 17 dst x w))
+         (bad (append (shape-edits) '((1 . -1) (1 . 1073741825) (2 . 0) (3 . 0) (4 . 0)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! label m 1 f args -1 bad)
+    (must! (fx= -1 (rms! f 2 17 x x w -1.0)) "RMSNorm must reject negative eps")
+    (must! (fx= -1 (rms! f 2 17 x x w (nan))) "RMSNorm must reject NaN eps")
+    (must! (fx= -1 (rms! f 2 17 x x w (inf))) "RMSNorm must reject infinite eps")
+    (edits! (cat label ", empty rows") m 1 f (vec-set args 0 0) -1 '((1 . -1) (2 . 0) (3 . 0) (4 . 0)))
+    (edits! (cat label ", empty n") m 1 f (vec-set args 1 0) -1 '((0 . -1) (2 . 0) (3 . 0) (4 . 0)))
+    (edits! (cat label ", empty") m 1 f args 0 '((0 . 0) (1 . 0)))
+    (edits! (cat label ", overlap") m 1 f args -1
+            (append (list (cons 2 (fx+ x (fx- tb 4))) (cons 2 (fx- x (fx- tb 4))) (cons 2 (fx- x 1)))
+                    (append (overlaps 2 tb w wb) (list (cons 2 (fx- w 1))))))
+    (must! (and (fx= 0 (call-kind! 1 f (vec-set args 2 (fx- x tb))))
+                (fx= 0 (call-kind! 1 f (vec-set args 2 (fx+ x tb))))
+                (fx= 0 (call-kind! 1 f (vec-set args 2 (fx- w tb))))
+                (fx= 0 (call-kind! 1 f (vec-set args 2 (fx+ w wb)))))
+           (cat label " must accept adjacent operands"))
+    (must! (fx= 0 (call-kind! 1 f (vec-set args 2 x))) (cat label " must accept dst==x"))
+    (must! (fx= 0 (call-kind! 1 f (vec 1 17 w x w))) (cat label " must accept dst==w when rows=1"))
+    (must! (fx= -1 (call-kind! 1 f (vec 2 17 w x w))) (cat label " must reject dst==w when rows>1"))
+    (must! (fx= -1 (call-kind! 1 f (vec-set args 2 (fx+ x 1)))) (cat label " must reject partial dst/x overlap"))))
+
+;; Conversions with every bad argument and overlap, and with empty dimensions.
+(def- cvt-args! ((m Mem) (f2h i64) (h2f i64)) -> i64 !ffi
+  (let* ((dst (arena m 1)) (src (arena m 3)) (args2 (vec 17 dst src)) (args3 (vec 17 dst src))
+         (bad2 (append (shape-edits) '((1 . 0) (2 . 0))))
+         (bad3 (append (shape-edits) '((1 . 0) (2 . 0))))
+         (ov2 (list (cons 1 src) (cons 1 (fx+ src 64)) (cons 1 (fx- src 33))))
+         (ov3 (list (cons 1 src) (cons 1 (fx+ src 30)) (cons 1 (fx- src 67)))))
+    (ffi-memset (at (mem-slots m) 0) 0 (mem-body m))
+    (save-arena! m)
+    (edits! "narrow" m 2 f2h args2 -1 bad2)
+    (edits! "narrow, empty" m 2 f2h args2 0 '((0 . 0)))
+    (edits! "narrow, empty with null" m 2 f2h (vec-set args2 0 0) -1 '((1 . 0) (2 . 0)))
+    (edits! "widen" m 3 h2f args3 -1 bad3)
+    (edits! "widen, empty" m 3 h2f args3 0 '((0 . 0)))
+    (edits! "widen, empty with null" m 3 h2f (vec-set args3 0 0) -1 '((1 . 0) (2 . 0)))
+    (edits! "narrow, overlap" m 2 f2h args2 -1 ov2)
+    (edits! "widen, overlap" m 3 h2f args3 -1 ov3)
+    (must! (and (fx= 0 (call-kind! 2 f2h (vec-set args2 1 (fx- src 34))))
+                (fx= 0 (call-kind! 2 f2h (vec-set args2 1 (fx+ src 68))))
+                (fx= 0 (call-kind! 3 h2f (vec-set args3 1 (fx- src 68))))
+                (fx= 0 (call-kind! 3 h2f (vec-set args3 1 (fx+ src 34)))))
+           "conversions must accept adjacent operands")))
+
+;; True when every element of xs is v.
+(def- all-are? ((v i64) (xs (list i64))) -> bool (or (null xs) (and (fx= (car xs) v) (all-are? v (cdr xs)))))
+
+;; Checks the range test on nested, partial, adjacent, empty and wrapping ranges, also above 2^32 and 2^63.
+;; A span ending exactly at 2^64 does not wrap: it overlaps only a span sharing a byte.
+(def- check-ovl! ((f i64)) -> i64 !ffi
+  (must! (all-are? 1 (list
+           (ovl! f 100 11 110 10) (ovl! f 110 10 100 11) (ovl! f 100 10 100 10) (ovl! f 100 100 150 1)
+           (ovl! f 150 1 100 100) (ovl! f 9223372036854775800 16 9223372036854775808 8)
+           (ovl! f 18446744073709551600 17 100 8) (ovl! f 100 8 18446744073709551600 32)
+           (ovl! f 18446744073709551600 8 18446744073709551607 1) (ovl! f 100 18446744073709551615 50 10)
+           (ovl! f 4294967296 4294967296 4294967296 4294967296) (ovl! f 4294967196 4294967296 0 4294967296)
+           (ovl! f 18446744073709551612 4 18446744073709551612 4) (ovl! f 18446744073709551612 4 18446744073709551615 1)))
+         "ranges that share a byte must overlap")
+  (must! (all-are? 0 (list
+           (ovl! f 100 10 110 10) (ovl! f 110 10 100 10) (ovl! f 100 0 100 10) (ovl! f 100 10 105 0) (ovl! f 0 0 0 0)
+           (ovl! f 9223372036854775800 8 9223372036854775808 8) (ovl! f 18446744073709551600 16 100 8)
+           (ovl! f 18446744073709551600 8 18446744073709551608 8) (ovl! f 16 8 9223372036854775824 8)
+           (ovl! f 4294967296 4294967296 8589934592 4294967296) (ovl! f 0 4294967296 4294967296 1)
+           (ovl! f 18446744073709551612 4 100 8) (ovl! f 100 8 18446744073709551612 4)))
+         "ranges that share no byte must not overlap"))
+
+;; Wrapping spans must return -1 before any access, checked first even when k is 0 or aliases exempt. C at 2^64-4 with 8 bytes wraps; a 2-cell RMSNorm row with all pointers at 2^64-4 wraps.
+;; A 4-byte span at 2^64-4 ends exactly at 2^64 and does not wrap: it is accepted and crashes on the wild pointer.
+(def- wrap-check! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((a (place m 1 64 0)) (b (place m 2 64 0)))
+    (fill-exact! a 0 16 123) (fill-exact! b 0 16 124)
+    (must! (fx= -1 (gemm-wrap! (arm-gemm arm) 1 2 0 (u64 a) (u64 b) 18446744073709551612))
+           (cat (arm-name arm) " GEMM (1,2,0) with wrapping C must return -1"))
+    (must! (fx= -1 (rms-wrap! (arm-rms arm) 1 2 18446744073709551612 18446744073709551612 18446744073709551612 1.0e-6))
+           (cat (arm-name arm) " RMSNorm row of 2 with wrapping pointers must return -1"))
+    (must! (fx= -1 (gemm-wrap! (arm-gemm arm) 1 2 1 (u64 a) (u64 b) 18446744073709551612))
+           (cat (arm-name arm) " GEMM with wrapping C and K>0 must return -1"))
+    (must! (fx= -1 (rms-wrap! (arm-rms arm) 1 17 18446744073709551612 (u64 a) (u64 b) 1.0e-6))
+           (cat (arm-name arm) " RMSNorm with wrapping dst must return -1"))
+    (must! (fx= 1 (exact-end-gemm! (arm-gemm arm) a b))
+           (cat (arm-name arm) " GEMM ending exactly at 2^64 must be accepted and fault"))
+    (must! (fx= 1 (exact-end-rms! (arm-rms arm) a b))
+           (cat (arm-name arm) " RMSNorm ending exactly at 2^64 must be accepted and fault"))
+    0))
+
+;; ---- Finite extremes and FP exceptions ----
+
+;; x86-64 Linux FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW. Inexact and underflow are not part of this check.
+(def- fp-exceptions () -> i64 13)
+
+;; Accepts (rc, flags) only when both parts are right; otherwise stops the suite with a label.
+(def- check-fenv! ((label str) (rc i64) (flags i64)) -> i64 !ffi
+  (must! (and (fx= rc 0) (fx= flags 0)) (cat label ": fetestexcept=" (str flags) ", rc=" (str rc))))
+
+;; One extreme GEMM: m, n, k are 3, 2 and 4 with largest finite and small lanes, one cancelling row and one
+;; exact-zero row. Every product and sum stays finite, so no listed exception may fire.
+(def- extreme-gemm! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((cb 24) (ab 48) (bb 32) (c (place m 0 cb 0)) (a (place m 1 ab 0)) (b (place m 2 bb 0))
+         (args (vec 3 2 4 a b c)))
+    (f32! a 0 1.0e30) (f32! a 1 1.0) (f32! a 2 0.0) (f32! a 3 0.0)
+    (f32! a 4 1.0e30) (f32! a 5 0.0) (f32! a 6 -1.0e30) (f32! a 7 0.0)
+    (f32! a 8 0.0) (f32! a 9 0.0) (f32! a 10 0.0) (f32! a 11 0.0)
+    (f32! b 0 1.0) (f32! b 1 1.0e-28) (f32! b 2 1.0) (f32! b 3 1.0)
+    (f32! b 4 1.0) (f32! b 5 1.0) (f32! b 6 1.0) (f32! b 7 1.0)
+    (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (call-kind! 0 (arm-gemm arm) args)))
+      (check-fenv! (cat (arm-name arm) " extreme GEMM") rc (v256-c-fetestexcept (fp-exceptions))))
+    (must! (and (f64= 0.0 (gemm-gap a b c 3 2 4 t 0 0.0))
+                (fx= (bits@ c 4) 0) (fx= (bits@ c 5) 0))
+           (cat (arm-name arm) " extreme GEMM gave a wrong value"))))
+
+;; One extreme RMSNorm pair plus a zero row: large cancelling values, then exact zeros.
+(def- extreme-rms! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((xb 136) (wb 68) (yb 136) (x (place m 1 xb 0)) (w (place m 2 wb 0)) (y (place m 0 yb 0))
+         (args (vec 2 17 y x w)))
+    (set-all! x 0 34 0.0)
+    (set-all! w 0 17 1.0)
+    (f32! x 0 1.0e20)
+    (f32! x 1 -1.0e20)
+    (f32! x 2 1.0)
+    (f32! x 3 -1.0)
+    (f32! x 17 0.0)
+    (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (call-kind! 1 (arm-rms arm) args)))
+      (check-fenv! (cat (arm-name arm) " extreme RMSNorm") rc (v256-c-fetestexcept (fp-exceptions))))
+    (must! (fx= (bits@ y 17) 0) (cat (arm-name arm) " extreme RMSNorm gave a wrong value"))))
+
+;; Conversions of finite in-range values: 60000, subnormals, signed zeros and ties, with no listed exception.
+;; Large finite values that exceed the f16 range are checked for values only, not for flags.
+(def- extreme-cvt! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((sb 64) (db 128) (src (place m 1 sb 0)) (dst (place m 2 db 0)) (wdst (place m 3 64 0))
+         (src16 (place m 4 32 0)))
+    (f32! src 0 60000.0)
+    (f32! src 1 -60000.0)
+    (f32! src 2 1.0e-4)
+    (f32! src 3 -1.0e-4)
+    (f32! src 4 0.0)
+    (f32! src 5 -0.0)
+    (f32! src 6 1.0)
+    (f32! src 7 1.5)
+    (f32! src 8 65504.0)
+    (f32! src 9 -65504.0)
+    (u16! src16 0 31743)
+    (u16! src16 1 1)
+    (u16! src16 2 32768)
+    (u16! src16 3 0)
+    (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (cvt! (arm-f2h arm) 10 dst src)))
+      (check-fenv! (cat (arm-name arm) " extreme narrowing") rc (v256-c-fetestexcept (fp-exceptions))))
+    (must! (and (fx= (u16@ dst 4) 0) (fx= (u16@ dst 5) 32768) (fx= (u16@ dst 6) 15360) (fx= (u16@ dst 7) 15872))
+           (cat (arm-name arm) " extreme narrowing gave a wrong value"))
+    (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((wide-rc (cvt! (arm-h2f arm) 4 wdst src16)))
+      (check-fenv! (cat (arm-name arm) " extreme widening") wide-rc (v256-c-fetestexcept (fp-exceptions))))
+    (must! (and (fx= (bits@ wdst 1) 864026624) (fx= (bits@ wdst 2) 2147483648))
+           (cat (arm-name arm) " extreme widening gave a wrong value"))))
+
+;; In-place RMSNorm: dst==x (multi-row non-uniform) and dst==w (rows==1) must return 0 with
+;; bit-exact parity versus out-of-place. Partial overlaps must still be rejected by rms-args!.
+(def- inplace-rms! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((rows 3) (n 17) (tb (fx* (fx* rows n) 4)) (wb (fx* n 4))
+         (x (place m 1 tb 0)) (w (place m 2 wb 0)) (dst (place m 0 tb 0)) (tmp (place m 3 tb 0)))
+    (fill-exact! x 0 (fx* rows n) 777)
+    (fill-exact! w 0 n 778)
+    (must! (fx= 0 (rms! (arm-rms arm) rows n dst x w 1.0e-6)) "in-place reference rejected")
+    (ffi-memcpy tmp dst tb)
+    (fill-exact! x 0 (fx* rows n) 777)
+    (must! (fx= 0 (rms! (arm-rms arm) rows n x x w 1.0e-6)) "dst==x must return 0")
+    (must! (ffi-memeq x 0 tmp 0 tb) "dst==x differs from out-of-place")
+    (fill-exact! x 0 (fx* rows n) 777)
+    (fill-exact! w 0 n 778)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n dst x w 1.0e-6)) "single-row reference rejected")
+    (ffi-memcpy tmp dst (fx* n 4))
+    (fill-exact! w 0 n 778)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n w x w 1.0e-6)) "dst==w rows=1 must return 0")
+    (must! (ffi-memeq w 0 tmp 0 (fx* n 4)) "dst==w differs from out-of-place")
+    0))
+
+;; Fills f32 elements [i, n) with eight 1.0 then 248 copies of 2^-12, repeated every 256.
+(def- fill-pattern! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (if (fx< (fxmod i 256) 8) 1.0 0.000244140625))
+      (fill-pattern! p (fx+ i 1) n))))
+
+;; Fills f32 elements [i, n) with eight 1.0 then 1016 copies of 2^-12, repeated every 1024.
+(def- fill-pattern-1024! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (f32! p i (if (fx< (fxmod i 1024) 8) 1.0 0.000244140625))
+      (fill-pattern-1024! p (fx+ i 1) n))))
+
+;; Long-row RMSNorm accuracy: n=131072 all 1.25 must give 1.0 and all 1.0 must give 1.0.
+;; n=262144 with all 0.1 and with eight 1.0 plus 248 copies of 2^-12 must match the f64
+;; oracle to below 1.3e-6 relative; a plain f32 sum without the 256-element f64 flush
+;; drifts above that bound here (small squares are lost once lanes grow, and 0.1 squares
+;; accumulate rounding), so removing the flush fails. A second pattern with eight 1.0 in
+;; each 1024 catches flushing after 1024 instead of 256 (error 3.8e-6). Uses large mmap buffers.
+(def- long-rms! ((arm Arm)) -> i64 !ffi
+  (let* ((n 262144) (tb (fx* n 4)) (x (big tb)) (w (big (fx* n 4))) (y (big tb)))
+    (set-all! x 0 n 0.1)
+    (set-all! w 0 n 1.0)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 0.0)) "long-row 0.1 rejected")
+    (must! (f64< (rms-gap x w y 1 n 0.0 0 0.0) 1.3e-6) "long-row 0.1 gap above 1.3e-6")
+    (fill-pattern! x 0 n)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 0.0)) "long-row pattern rejected")
+    (must! (f64< (rms-gap x w y 1 n 0.0 0 0.0) 1.3e-6) "long-row pattern gap above 1.3e-6")
+    (fill-pattern-1024! x 0 n)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 0.0)) "long-row 1024 pattern rejected")
+    (must! (f64< (rms-gap x w y 1 n 0.0 0 0.0) 1.3e-6) "long-row 1024 pattern gap above 1.3e-6")
+    (unmap-all! (list x tb w (fx* n 4) y tb))
+    (let* ((n1 131072) (tb1 (fx* n1 4)) (x1 (big tb1)) (w1 (big (fx* n1 4))) (y1 (big tb1)))
+      (set-all! x1 0 n1 1.25)
+      (set-all! w1 0 n1 1.0)
+      (must! (fx= 0 (rms! (arm-rms arm) 1 n1 y1 x1 w1 0.0)) "long-row 1.25 rejected")
+      (must! (f64< (rms-gap x1 w1 y1 1 n1 0.0 0 0.0) 1.0e-5) "long-row 1.25 gap above 1e-5")
+      (must! (and (f64= (f32@ y1 0) 1.0) (f64= (f32@ y1 (fx/ n1 2)) 1.0) (f64= (f32@ y1 (fx- n1 1)) 1.0))
+             "long-row 1.25 spot is not 1.0")
+      (set-all! x1 0 n1 1.0)
+      (must! (fx= 0 (rms! (arm-rms arm) 1 n1 y1 x1 w1 0.0)) "long-row 1.0 rejected")
+      (must! (f64< (rms-gap x1 w1 y1 1 n1 0.0 0 0.0) 1.0e-5) "long-row 1.0 gap above 1e-5")
+      (must! (and (f64= (f32@ y1 0) 1.0) (f64= (f32@ y1 (fx- n1 1)) 1.0)) "long-row 1.0 spot is not 1.0")
+      (unmap-all! (list x1 tb1 w1 (fx* n1 4) y1 tb1)))
+    0))
+
+;; Row splits must match a single call where the contract requires it. Splits 7 rows as
+;; 2+5 (exact small ints, both paths exact) and compares every bit, then repeats with
+;; FLT_MAX and -FLT_MAX lanes split on 4 (FMA tiles stay FMA). The 14x16 case (224
+;; cells) splits at the m-4 boundary as 10+4 to cover partial row groups on exact
+;; inputs, and 20x32 fractional splits at 4 and at 16 (the m-4 tile boundary) must
+;; match bit-for-bit because both chunks start on multiples of 4. The 23x32 fractional
+;; case splits at 4, 16 and 20 so a last partial group taken from the m-4 tile fails.
+(def- split-gemm! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((mm 7) (nn 32) (kk 33) (cb (fx* (fx* mm nn) 4)) (ab (fx* (fx* mm kk) 4)) (bb (fx* (fx* kk nn) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)) (ref (place m 3 cb 0)))
+    (fill-exact! a 0 (fx* mm kk) 901)
+    (fill-exact! b 0 (fx* kk nn) 902)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mm nn kk a b c)) "split reference rejected")
+    (ffi-memcpy ref c cb)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 2 nn kk a b c)) "split part 1 rejected")
+    (must! (fx= 0 (gemm! (arm-gemm arm) 5 nn kk (fx+ a (fx* (fx* 2 kk) 4)) b (fx+ c (fx* (fx* 2 nn) 4)))) "split part 2 rejected")
+    (must! (ffi-memeq c 0 ref 0 cb) "arbitrary row split differs from single call")
+    (fill-exact! a 0 (fx* mm kk) 903)
+    (fill-exact! b 0 (fx* kk nn) 904)
+    (bits! a 0 2139095039)
+    (bits! a 1 4286578687)
+    (bits! b 0 2139095039)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mm nn kk a b c)) "extreme split reference rejected")
+    (ffi-memcpy ref c cb)
+    (must! (fx= 0 (gemm! (arm-gemm arm) 4 nn kk a b c)) "extreme split part 1 rejected")
+    (must! (fx= 0 (gemm! (arm-gemm arm) 3 nn kk (fx+ a (fx* (fx* 4 kk) 4)) b (fx+ c (fx* (fx* 4 nn) 4)))) "extreme split part 2 rejected")
+    (must! (ffi-memeq c 0 ref 0 cb) "extreme row split on 4 differs from single call")
+    (let* ((mm2 14) (nn2 16) (kk2 19) (cb2 (fx* (fx* mm2 nn2) 4)) (ab2 (fx* (fx* mm2 kk2) 4)) (bb2 (fx* (fx* kk2 nn2) 4))
+           (a2 (place m 1 ab2 0)) (b2 (place m 2 bb2 0)) (c2 (place m 0 cb2 0)) (ref2 (place m 3 cb2 0)))
+      (fill-exact! a2 0 (fx* mm2 kk2) 905) (fill-exact! b2 0 (fx* kk2 nn2) 906)
+      (must! (fx= 0 (gemm! (arm-gemm arm) mm2 nn2 kk2 a2 b2 c2)) "224-cell split reference rejected")
+      (ffi-memcpy ref2 c2 cb2)
+      (must! (fx= 0 (gemm! (arm-gemm arm) 10 nn2 kk2 a2 b2 c2)) "224-cell split part 1 rejected")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 4 nn2 kk2 (fx+ a2 (fx* (fx* 10 kk2) 4)) b2 (fx+ c2 (fx* (fx* 10 nn2) 4)))) "224-cell split part 2 rejected")
+      (must! (ffi-memeq c2 0 ref2 0 cb2) "224-cell m-4 split differs from single call"))
+    (let* ((mm3 20) (nn3 32) (kk3 33) (cb3 (fx* (fx* mm3 nn3) 4)) (ab3 (fx* (fx* mm3 kk3) 4)) (bb3 (fx* (fx* kk3 nn3) 4))
+           (a3 (place m 1 ab3 0)) (b3 (place m 2 bb3 0)) (c3 (place m 0 cb3 0)) (ref3 (place m 3 cb3 0)))
+      (fill! a3 0 (fx* mm3 kk3) 907 -2.0 4.0) (fill! b3 0 (fx* kk3 nn3) 908 -2.0 4.0)
+      (must! (fx= 0 (gemm! (arm-gemm arm) mm3 nn3 kk3 a3 b3 c3)) "fractional split reference rejected")
+      (ffi-memcpy ref3 c3 cb3)
+      (must! (fx= 0 (gemm! (arm-gemm arm) 16 nn3 kk3 a3 b3 c3)) "fractional split part 1 rejected")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 4 nn3 kk3 (fx+ a3 (fx* (fx* 16 kk3) 4)) b3 (fx+ c3 (fx* (fx* 16 nn3) 4)))) "fractional split part 2 rejected")
+      (must! (ffi-memeq c3 0 ref3 0 cb3) "fractional multiple-of-4 split differs from single call")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 4 nn3 kk3 a3 b3 c3)) "fractional split part 1b rejected")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 16 nn3 kk3 (fx+ a3 (fx* (fx* 4 kk3) 4)) b3 (fx+ c3 (fx* (fx* 4 nn3) 4)))) "fractional split part 2b rejected")
+      (must! (ffi-memeq c3 0 ref3 0 cb3) "fractional split 4+16 differs from single call"))
+    (let* ((mm4 23) (nn4 32) (kk4 33) (cb4 (fx* (fx* mm4 nn4) 4)) (ab4 (fx* (fx* mm4 kk4) 4)) (bb4 (fx* (fx* kk4 nn4) 4))
+           (a4 (place m 1 ab4 0)) (b4 (place m 2 bb4 0)) (c4 (place m 0 cb4 0)) (ref4 (place m 3 cb4 0)))
+      (fill! a4 0 (fx* mm4 kk4) 909 -2.0 4.0) (fill! b4 0 (fx* kk4 nn4) 910 -2.0 4.0)
+      (must! (fx= 0 (gemm! (arm-gemm arm) mm4 nn4 kk4 a4 b4 c4)) "23-row fractional reference rejected")
+      (must! (f64< (gemm-gap a4 b4 c4 mm4 nn4 kk4 nil 0 0.0) 1.0e-3) "23-row fractional gap too large")
+      (ffi-memcpy ref4 c4 cb4)
+      (must! (fx= 0 (gemm! (arm-gemm arm) 4 nn4 kk4 a4 b4 c4)) "23-row split part 1 rejected")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 19 nn4 kk4 (fx+ a4 (fx* (fx* 4 kk4) 4)) b4 (fx+ c4 (fx* (fx* 4 nn4) 4)))) "23-row split part 2 rejected")
+      (must! (ffi-memeq c4 0 ref4 0 cb4) "23-row split 4+19 differs from single call")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 16 nn4 kk4 a4 b4 c4)) "23-row split part 1b rejected")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 7 nn4 kk4 (fx+ a4 (fx* (fx* 16 kk4) 4)) b4 (fx+ c4 (fx* (fx* 16 nn4) 4)))) "23-row split part 2b rejected")
+      (must! (ffi-memeq c4 0 ref4 0 cb4) "23-row split 16+7 differs from single call")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 20 nn4 kk4 a4 b4 c4)) "23-row split part 1c rejected")
+      (must! (fx= 0 (gemm! (arm-gemm arm) 3 nn4 kk4 (fx+ a4 (fx* (fx* 20 kk4) 4)) b4 (fx+ c4 (fx* (fx* 20 nn4) 4)))) "23-row split part 2c rejected")
+      (must! (ffi-memeq c4 0 ref4 0 cb4) "23-row split 20+3 differs from single call"))
+    0))
+
+;; Finite RMSNorm with large weights or large rows must raise no FE_OVERFLOW and match the f64 oracle.
+(def- large-fenv! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((rows 2) (n 4096) (tb (fx* (fx* rows n) 4)) (wb (fx* n 4))
+         (x (place m 1 tb 0)) (w (place m 2 wb 0)) (y (place m 0 tb 0)))
+    (set-all! x 0 (fx* rows n) 1.0)
+    (set-all! w 0 n 1.0e20)
+    (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (rms! (arm-rms arm) rows n y x w 1.0e-6)))
+      (check-fenv! (cat (arm-name arm) " large-weight RMSNorm") rc (v256-c-fetestexcept (fp-exceptions))))
+    (must! (f64< (rms-gap x w y rows n 1.0e-6 0 0.0) 1.0e-3) "large-weight gap too large")
+    (set-all! x 0 (fx* rows n) 1.0e12)
+    (set-all! w 0 n 1.0)
+    (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+    (let ((rc (rms! (arm-rms arm) rows n y x w 1.0e-6)))
+      (check-fenv! (cat (arm-name arm) " large-x RMSNorm") rc (v256-c-fetestexcept (fp-exceptions))))
+    (must! (f64< (rms-gap x w y rows n 1.0e-6 0 0.0) 1.0e-3) "large-x gap too large")
+    0))
+
+;; Negative subnormal and negative-zero eps must be rejected via the integer sign check.
+(def- eps-daz! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((dst (place m 0 136 0)) (x (place m 1 136 0)) (w (place m 2 68 0)))
+    (set-all! x 0 34 1.0)
+    (set-all! w 0 17 1.0)
+    (must! (fx= -1 (rms! (arm-rms arm) 1 17 dst x w (bits->f64 9223372036854775809))) "negative subnormal eps must be rejected")
+    (must! (fx= -1 (rms! (arm-rms arm) 1 17 dst x w (bits->f64 9223372036854775808))) "negative zero eps must be rejected")
+    (must! (fx= -1 (rms! (arm-rms arm) 1 17 dst x w (bits->f64 9218868437227405312))) "infinite eps must be rejected")
+    (must! (fx= 0 (rms! (arm-rms arm) 1 17 dst x w 0.0)) "zero eps must be accepted")
+    0))
+
+;; Out-of-range finite narrowing must agree bit-for-bit on both dispatch paths. Flags differ by
+;; design (see the kernel header): the hardware VCVTPS2PH path sets FE_OVERFLOW/FE_INEXACT
+;; while the integer-bit scalar path sets no FP flags, so only bits are compared here.
+(def- narrow-parity! ((wide Arm) (base Arm) (m Mem)) -> i64 !ffi
+  (let* ((src (place m 1 128 0)) (dw (place m 2 64 0)) (db (place m 3 64 0)))
+    (f32! src 0 70000.0)
+    (f32! src 1 -70000.0)
+    (f32! src 2 1.0e30)
+    (f32! src 3 -1.0e30)
+    (f32! src 4 65520.0)
+    (f32! src 5 -65520.0)
+    (f32! src 6 65504.0)
+    (f32! src 7 1.0)
+    (let ((rcw (cvt! (arm-f2h wide) 8 dw src)) (rcb (cvt! (arm-f2h base) 8 db src)))
+      (must! (and (fx= rcw 0) (fx= rcb 0)) "out-of-range narrowing rejected")
+      (must! (ffi-memeq dw 0 db 0 16) "narrowing bits differ between dispatch paths")))
+  0)
+
+;; FMA avoids intermediate overflow where scalar mul+add overflows (see kernel header).
+(def- fma-parity! ((wide Arm) (base Arm) (m Mem)) -> i64 !ffi
+  (let* ((mm 4) (nn 16) (kk 2) (cb (fx* (fx* mm nn) 4)) (ab (fx* (fx* mm kk) 4)) (bb (fx* (fx* kk nn) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (cw (place m 0 cb 0)) (cbv (place m 3 cb 0)))
+    (bits! a 0 4286578687) (f32! a 1 2.0)
+    (bits! a 2 4286578687) (f32! a 3 2.0)
+    (bits! a 4 4286578687) (f32! a 5 2.0)
+    (bits! a 6 4286578687) (f32! a 7 2.0)
+    (set-all! b 0 nn 1.0)
+    (bits! b 16 2139095039) (bits! b 17 2139095039) (bits! b 18 2139095039) (bits! b 19 2139095039)
+    (bits! b 20 2139095039) (bits! b 21 2139095039) (bits! b 22 2139095039) (bits! b 23 2139095039)
+    (bits! b 24 2139095039) (bits! b 25 2139095039) (bits! b 26 2139095039) (bits! b 27 2139095039)
+    (bits! b 28 2139095039) (bits! b 29 2139095039) (bits! b 30 2139095039) (bits! b 31 2139095039)
+    (must! (fx= 0 (gemm! (arm-gemm wide) mm nn kk a b cw)) "FMA parity wide rejected")
+    (must! (fx= 0 (gemm! (arm-gemm base) mm nn kk a b cbv)) "FMA parity base rejected")
+    (must! (fx= (bits@ cw 0) 2139095039) "FMA path must give FLT_MAX")
+    (must! (fx= (bits@ cbv 0) 2139095040) "scalar path must give +Inf"))
+  0)
+
+;; Narrow and widen between guard pages at both sides for n = 127 and 257, with exact gaps.
+(def- guarded-cvt! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (let* ((n127 127) (n257 257))
+    (let* ((side0 (place m 1 (fx* n127 4) 0)) (side1 (place m 1 (fx* n127 4) 1))
+           (d0 (place m 2 (fx* n127 2) 0)) (d1 (place m 2 (fx* n127 2) 1)))
+      (fill-bits! side0 0 n127 555) (fill-odd! side0 0 n127 556)
+      (must! (fx= 0 (cvt! (arm-f2h arm) n127 d0 side0)) "guarded narrow (end) rejected")
+      (must! (f64= 0.0 (narrow-gap d0 side0 0 n127 0.0)) "guarded narrow (end) differs from RNE")
+      (fill-bits! side1 0 n127 557) (fill-odd! side1 0 n127 558)
+      (must! (fx= 0 (cvt! (arm-f2h arm) n127 d1 side1)) "guarded narrow (start) rejected")
+      (must! (f64= 0.0 (narrow-gap d1 side1 0 n127 0.0)) "guarded narrow (start) differs from RNE"))
+    (let* ((s0 (place m 3 (fx* n257 4) 0)) (s1 (place m 3 (fx* n257 4) 1))
+           (e0 (place m 4 (fx* n257 2) 0)) (e1 (place m 4 (fx* n257 2) 1)))
+      (fill-bits! s0 0 n257 559) (fill-odd! s0 0 n257 560)
+      (must! (fx= 0 (cvt! (arm-f2h arm) n257 e0 s0)) "guarded narrow 257 (end) rejected")
+      (must! (f64= 0.0 (narrow-gap e0 s0 0 n257 0.0)) "guarded narrow 257 (end) differs from RNE")
+      (fill-bits! s1 0 n257 561) (fill-odd! s1 0 n257 562)
+      (must! (fx= 0 (cvt! (arm-f2h arm) n257 e1 s1)) "guarded narrow 257 (start) rejected")
+      (must! (f64= 0.0 (narrow-gap e1 s1 0 n257 0.0)) "guarded narrow 257 (start) differs from RNE")
+      (set-all16! e0 0 n257 12345)
+      (must! (fx= 0 (cvt! (arm-h2f arm) n257 s0 e0)) "guarded widen 257 rejected")
+      (must! (f64= 0.0 (wide-gap s0 e0 0 n257 0.0)) "guarded widen 257 differs from exact"))
+    0))
+
+;; eps must change the result: x = [1, ...], eps = 3 gives rms = 2 and output 0.5, while
+;; ignoring eps gives 1.0. Runs on this arm (wide or scalar) so both paths are killed at n = 17
+;; (vector rows) and counted in the suite; the planted faults also carry witness checks.
+(def- eps-kill! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((n 17) (tb (fx* n 4)) (x (place m 1 tb 0)) (w (place m 2 tb 0)) (y (place m 0 tb 0)))
+    (set-all! x 0 n 1.0)
+    (set-all! w 0 n 1.0)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 3.0)) "eps=3 RMSNorm rejected")
+    (must! (f64< (rms-gap x w y 1 n 3.0 0 0.0) 1.0e-6) "eps=3 gap above 1e-6")
+    (must! (and (f64= (f32@ y 0) 0.5) (f64= (f32@ y (fx- n 1)) 0.5))
+           "eps=3 output is not 0.5 (eps ignored?)")
+    0))
+
+;; True when FP exception flags are live on this host: a runtime f64 value of 1e160 (built by
+;; squaring a heap f32, so nothing is constant-folded) converted to f32 must give +Inf with
+;; FE_OVERFLOW. Valgrind does not emulate FP flags, so the flag half of overflow-rms! is
+;; skipped there; the +Inf value is still required.
+(def- fpenv-live! ((m Mem)) -> bool !ffi
+  (let* ((p (place m 5 4 0)))
+    (f32! p 0 1.0e10)
+    (let* ((v (f32@ p 0)) (v2 (f64* v v)) (v4 (f64* v2 v2)) (v8 (f64* v4 v4)) (v16 (f64* v8 v8)))
+      (v256-c-feclearexcept 45)
+      (f32! p 0 v16)
+      (and (fx= (bits@ p 0) 2139095040) (fx= (fxand (v256-c-fetestexcept 45) 8) 8)))))
+
+;; Finite inputs whose true RMSNorm result overflows f32 must produce Inf with FE_OVERFLOW on
+;; both paths where FP flags are live (the kernel header promises 0 flags only for the tested
+;; overflow-free cases). w = FLT_MAX with x = [3, 0, ...]: mean = 9/17, r = sqrt(17/9),
+;; x*r*w overflows f32.
+(def- overflow-rms! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((n 17) (tb (fx* n 4)) (x (place m 1 tb 0)) (w (place m 2 tb 0)) (y (place m 0 tb 0)))
+    (set-all! x 0 n 0.0)
+    (f32! x 0 3.0)
+    (set-all! w 0 n 3.4028235e38)
+    (let ((live (fpenv-live! m)))
+      (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+      (let ((rc (rms! (arm-rms arm) 1 n y x w 0.0)) (flags (v256-c-fetestexcept 45)))
+        (must! (fx= rc 0) "overflow-result RMSNorm rejected")
+        (must! (fx= (bits@ y 0) 2139095040) "overflow-result first cell is not +Inf")
+        (must! (fx= (bits@ y 1) 0) "overflow-result zero cell is not +0.0")
+        (must! (or (not live) (fx= (fxand flags 8) 8))
+               (cat (arm-name arm) " overflow-result must set FE_OVERFLOW, flags=" (str flags)))))
+    0))
+
+;; Non-finite GEMM: NaN and infinities in A and B must propagate, not become zero or finite.
+;; Every case also compares all cells against the f64 dot oracle so a dropped Inf or NaN fails.
+(def- nonfinite-gemm! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((mm 5) (nn 17) (kk 33) (cb (fx* (fx* mm nn) 4)) (ab (fx* (fx* mm kk) 4)) (bb (fx* (fx* kk nn) 4))
+         (a (place m 1 ab 0)) (b (place m 2 bb 0)) (c (place m 0 cb 0)))
+    (fill-exact! a 0 (fx* mm kk) 321) (fill-exact! b 0 (fx* kk nn) 322)
+    (bits! a 0 2143289344)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mm nn kk a b c)) "GEMM with NaN in A rejected")
+    (must! (nan? (f32@ c 0)) (cat (arm-name arm) " GEMM NaN in A gave finite"))
+    (must! (not (fx= (bits@ c 0) 0)) (cat (arm-name arm) " GEMM NaN in A gave +0.0"))
+    (must! (f64= 0.0 (gemm-gap a b c mm nn kk t 0 0.0)) (cat (arm-name arm) " GEMM NaN in A oracle differs"))
+    (fill-exact! a 0 (fx* mm kk) 321) (fill-exact! b 0 (fx* kk nn) 322)
+    (bits! b 0 2143289344)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mm nn kk a b c)) "GEMM with NaN in B rejected")
+    (must! (nan? (f32@ c 0)) (cat (arm-name arm) " GEMM NaN in B gave finite"))
+    (must! (f64= 0.0 (gemm-gap a b c mm nn kk t 0 0.0)) (cat (arm-name arm) " GEMM NaN in B oracle differs"))
+    (fill-exact! a 0 (fx* mm kk) 321) (fill-exact! b 0 (fx* kk nn) 322)
+    (bits! a 0 2139095040) (f32! b 0 1.0)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mm nn kk a b c)) "GEMM with Inf in A rejected")
+    (must! (fx= (bits@ c 0) 2139095040) (cat (arm-name arm) " GEMM Inf in A first cell is not +Inf"))
+    (must! (f64= 0.0 (gemm-gap a b c mm nn kk t 0 0.0)) (cat (arm-name arm) " GEMM Inf in A oracle differs"))
+    (fill-exact! a 0 (fx* mm kk) 321) (fill-exact! b 0 (fx* kk nn) 322)
+    (bits! b 0 4286578688) (f32! a 0 1.0)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mm nn kk a b c)) "GEMM with -Inf in B rejected")
+    (must! (fx= (bits@ c 0) 4286578688) (cat (arm-name arm) " GEMM -Inf in B first cell is not -Inf"))
+    (must! (f64= 0.0 (gemm-gap a b c mm nn kk t 0 0.0)) (cat (arm-name arm) " GEMM -Inf in B oracle differs"))
+    (fill-exact! a 0 (fx* mm kk) 321) (fill-exact! b 0 (fx* kk nn) 322)
+    (bits! a 0 2139095040) (bits! b 0 0)
+    (must! (fx= 0 (gemm! (arm-gemm arm) mm nn kk a b c)) "GEMM with Inf times zero rejected")
+    (must! (nan? (f32@ c 0)) (cat (arm-name arm) " GEMM Inf*0 must be NaN"))
+    (must! (f64= 0.0 (gemm-gap a b c mm nn kk t 0 0.0)) (cat (arm-name arm) " GEMM Inf*0 oracle differs"))
+    0))
+
+;; Non-finite RMSNorm: NaN and infinities in x and w must propagate, never become +0.0 for a NaN row.
+;; Every case compares chosen sampled cells against the f64 oracle and the 1e30 plus NaN max case pins the max order.
+(def- nonfinite-rms! ((arm Arm) (m Mem)) -> i64 !ffi
+  (let* ((n 17) (tb (fx* n 4)) (x (place m 1 tb 0)) (w (place m 2 tb 0)) (y (place m 0 tb 0)))
+    (set-all! x 0 n 1.0) (set-all! w 0 n 1.0)
+    (bits! x 5 2143289344)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 1.0e-6)) "RMSNorm with NaN in x rejected")
+    (must! (nan? (f32@ y 5)) (cat (arm-name arm) " RMSNorm NaN row did not stay NaN"))
+    (must! (not (fx= (bits@ y 5) 0)) (cat (arm-name arm) " RMSNorm NaN row became +0.0"))
+    (must! (and (nan? (f32@ y 0)) (nan? (f32@ y 16))) (cat (arm-name arm) " RMSNorm NaN sum must poison every cell"))
+    (set-all! x 0 n 1.0) (set-all! w 0 n 1.0)
+    (bits! x 0 2139095040)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 1.0e-6)) "RMSNorm with Inf in x rejected")
+    (must! (nan? (f32@ y 0)) (cat (arm-name arm) " RMSNorm Inf in x must give NaN"))
+    (must! (and (fx= (bits@ y 1) 0) (fx= (bits@ y 16) 0)) (cat (arm-name arm) " RMSNorm Inf in x zeroes must stay +0.0"))
+    (set-all! x 0 n 1.0) (set-all! w 0 n 1.0)
+    (bits! w 3 2143289344)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 1.0e-6)) "RMSNorm with NaN in w rejected")
+    (must! (nan? (f32@ y 3)) (cat (arm-name arm) " RMSNorm NaN in w gave finite"))
+    (must! (not (nan? (f32@ y 4))) (cat (arm-name arm) " RMSNorm NaN in w must not poison finite cells"))
+    (set-all! x 0 n 1.0) (set-all! w 0 n 1.0)
+    (bits! w 3 2139095040)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 1.0e-6)) "RMSNorm with Inf in w rejected")
+    (must! (fx= (bits@ y 3) 2139095040) (cat (arm-name arm) " RMSNorm Inf in w must give +Inf"))
+    (set-all! x 0 n 1.0) (set-all! w 0 n 1.0)
+    (bits! w 3 4286578688)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 1.0e-6)) "RMSNorm with -Inf in w rejected")
+    (must! (fx= (bits@ y 3) 4286578688) (cat (arm-name arm) " RMSNorm -Inf in w must give -Inf"))
+    (set-all! x 0 n 1.0) (set-all! w 0 n 1.0)
+    (f32! w 0 1.0e30) (bits! w 1 2143289344)
+    (must! (fx= 0 (rms! (arm-rms arm) 1 n y x w 0.0)) "RMSNorm 1e30 plus NaN rejected")
+    (must! (fx= (bits@ y 0) (f64->f32-bits 1.0e30)) (cat (arm-name arm) " RMSNorm 1e30 plus NaN first cell is not 1e30"))
+    (must! (nan? (f32@ y 1)) (cat (arm-name arm) " RMSNorm 1e30 plus NaN second cell must stay NaN"))
+    0))
+
+;; rows * n cap and tail exponent scan. 32768x32769 returns -1 cleanly in a forked guard; a large last tail element must route to slow.
+(def- cap-tail! ((arm Arm) (m Mem)) -> i64 !ffi
+  (progn
+    (let* ((base (huge-region!)) (hw (fx+ base 9663676416)))
+      (must! (fx= 1 (huge-child! (arm-rms arm) 32768 32769 base base hw))
+             (cat (arm-name arm) " RMSNorm 32768x32769 must return -1 without crashing"))
+      (must! (fx= 1 (huge-child! (arm-rms arm) 1073741824 2 base base hw))
+             (cat (arm-name arm) " RMSNorm 1073741824x2 must return -1 without crashing"))
+      (v256-c-munmap base 4096) (v256-c-munmap hw 4096))
+    (let* ((n 17) (tb (fx* n 4)) (x1 (place m 1 tb 0)) (w1 (place m 2 tb 0)) (y1 (place m 0 tb 0)))
+      (set-all! x1 0 n 1.0) (set-all! w1 0 n 1.0) (f32! x1 16 1.0e20)
+      (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+      (let ((rc (rms! (arm-rms arm) 1 n y1 x1 w1 0.0)))
+        (check-fenv! (cat (arm-name arm) " tail-exponent RMSNorm") rc (v256-c-fetestexcept (fp-exceptions))))
+      (must! (f64< (rms-gap x1 w1 y1 1 n 0.0 0 0.0) 1.0e-3) "tail-exponent gap too large")
+      (must! (not (fx= (bits@ y1 16) 0)) (cat (arm-name arm) " tail-exponent cell is zero"))
+      (must! (f64< (absf (f64- (f32@ y1 16) 4.123105625617661)) 0.5)
+             (cat (arm-name arm) " tail-exponent cell value wrong")))
+    (let* ((n 19) (tb (fx* n 4)) (x1 (place m 1 tb 0)) (w1 (place m 2 tb 0)) (y1 (place m 0 tb 0)))
+      (set-all! x1 0 n 1.0) (set-all! w1 0 n 1.0) (f32! x1 18 1.0e20)
+      (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+      (let ((rc (rms! (arm-rms arm) 1 n y1 x1 w1 0.0)))
+        (check-fenv! (cat (arm-name arm) " tail-exponent n=19 RMSNorm") rc (v256-c-fetestexcept (fp-exceptions))))
+      (must! (f64< (rms-gap x1 w1 y1 1 n 0.0 0 0.0) 1.0e-3) "tail-exponent n=19 gap too large")
+      (must! (not (fx= (bits@ y1 18) 0)) (cat (arm-name arm) " tail-exponent n=19 cell is zero")))
+    (let* ((n 4096) (tb (fx* n 4)) (x1 (big tb)) (w1 (big (fx* n 4))) (y1 (big tb)))
+      (set-all! x1 0 n 4.0e18) (set-all! w1 0 n 1.0)
+      (must! (fx= 0 (v256-c-feclearexcept (fp-exceptions))) "feclearexcept failed")
+      (let ((rc (rms! (arm-rms arm) 1 n y1 x1 w1 0.0)))
+        (check-fenv! (cat (arm-name arm) " 4e18 exponent-limit RMSNorm") rc (v256-c-fetestexcept (fp-exceptions))))
+      (must! (f64< (rms-gap x1 w1 y1 1 n 0.0 0 0.0) 1.0e-3) "4e18 exponent-limit gap too large")
+      (must! (f64= (f32@ y1 0) 1.0) "4e18 exponent-limit spot is not 1.0")
+      (unmap-all! (list x1 tb w1 (fx* n 4) y1 tb)))
+    0))
+
+;; ---- Threads and benchmark ----
+
+;; Makes one call n times. Returns 1, or 0 as soon as one fails.
+(def- repeat ((kind i64) (f i64) (args (vec i64)) (n i64)) -> i64 !ffi
+  (cond ((fx= n 0) 1) ((fx= 0 (call-kind! kind f args)) (repeat kind f args (fx- n 1))) (t 0)))
+
+;; Runs share [lo, hi) of the benchmark work. job layout: (kind f reps m n k a b c total).
+;; GEMM splits rows, RMSNorm splits rows, conversions split elements.
+(def- job-chunk ((lo i64) (hi i64) (job int)) -> i64 !ffi
+  (let* ((w (lambda ((i i64)) -> i64 (ffi-read-i64-fx job (fx* i 8)))) (kind (w 0)) (rows (fx- hi lo))
+         (args (cond
+                 ((fx= kind 0) (vec rows (w 4) (w 5) (fx+ (w 6) (fx* lo (fx* (w 5) 4))) (w 7) (fx+ (w 8) (fx* lo (fx* (w 4) 4)))))
+                 ((fx= kind 1) (vec rows (w 4) (fx+ (w 5) (fx* lo (fx* (w 4) 4))) (fx+ (w 6) (fx* lo (fx* (w 4) 4))) (w 7)))
+                 (t (vec rows (fx+ (w 6) (fx* lo 2)) (fx+ (w 7) (fx* lo 4)))))))
+    (repeat kind (w 1) args (w 2))))
+
+;; Runs a kernel split over a pool. Argument 9 is the number of rows or elements to split.
+(def- run-job! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (null pool)
+    (must! (fx= 1 (job-chunk 0 (i64@ job 9) job)) "benchmark kernel failed")
+    (let ((r (tp/cpu-parallel-for-c! pool (i64@ job 9) 1
+                                   (ffi-callback job-chunk ((lo i64) (hi i64) (job c-ptr)) -> i64) job)))
+      (must! (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool))) "benchmark kernel failed on a thread"))))
+
+;; Maps n bytes of zeros for a benchmark operand.
+(def- big ((n i64)) -> i64 !ffi
+  (let ((p (v256-c-mmap 0 n 3 34 -1 0))) (must! (not (or (= p -1) (= p 18446744073709551615) (= p 0))) "out of memory") p))
+
+;; Maps two PROT_NONE pages 9 GiB apart and returns the first. Huge-cap calls pass the
+;; first pointer for dst and x and the second (base plus 9663676416) for w, so any read
+;; or write faults at once. The pages must stay apart: dst spans about 4 GiB, so a shared
+;; pointer would be rejected by the dst==w overlap rule for rows > 1 and mask the rows*n cap.
+(def- huge-region! () -> i64 !ffi
+  (let ((base (v256-c-mmap 0 4096 0 34 -1 0)))
+    (must! (not (or (= base -1) (= base 18446744073709551615) (= base 0))) "huge-region mmap failed")
+    (let ((w (v256-c-mmap (fx+ base 9663676416) 4096 0 34 -1 0)))
+      (must! (not (or (= w -1) (= w 18446744073709551615) (= w 0))) "huge-region mmap w failed")
+      (must! (fx= w (fx+ base 9663676416)) "huge-region mmap hint not honored")
+      base)))
+
+;; Runs one huge RMSNorm in a forked child with guard pages. Returns 1 only when the child
+;; returns -1 cleanly; a segfault or a non -1 return gives 0, with tiny RSS.
+(def- huge-child! ((f i64) (rows i64) (n i64) (dst i64) (x i64) (w i64)) -> i64 !ffi
+  (let ((pid (v256-c-fork)))
+    (cond
+      ((fx< pid 0) 0)
+      ((fx= pid 0) (progn (let ((rc (rms! f rows n dst x w 1.0e-6))) (v256-c-exit (if (fx= rc -1) 0 1))) 0))
+      (t
+       (let* ((status (big 8))
+              (got (v256-c-waitpid pid status 0))
+              (ok (and (fx= got pid) (fx= (ffi-read-i32 status 0) 0))))
+         (v256-c-munmap status 8)
+         (if ok 1 0))))))
+
+;; Spans ending exactly at 2^64 do not wrap and are accepted: the kernel then crashes on the wild pointer.
+;; Returns 1 for a child killed by SIGSEGV, else 0. Inlined per kernel that needs it.
+(def- exact-end-gemm! ((f i64) (a i64) (b i64)) -> i64 !ffi
+  (let ((pid (v256-c-fork)))
+    (cond
+      ((fx< pid 0) 0)
+      ((fx= pid 0) (progn (v256-c-setrlimit 4 (big 16)) (gemm-wrap! f 1 1 1 (u64 a) (u64 b) 18446744073709551612) (v256-c-exit 0) 0))
+      (t
+       (let* ((status (big 8))
+              (got (v256-c-waitpid pid status 0))
+              (st (ffi-read-i32 status 0)))
+         (v256-c-munmap status 8)
+         (if (and (fx= got pid) (fx= (fxand st 127) 11)) 1 0))))))
+(def- exact-end-rms! ((f i64) (x i64) (w i64)) -> i64 !ffi
+  (let ((pid (v256-c-fork)))
+    (cond
+      ((fx< pid 0) 0)
+      ((fx= pid 0) (progn (v256-c-setrlimit 4 (big 16)) (rms-wrap! f 1 1 18446744073709551612 (u64 x) (u64 w) 1.0e-6) (v256-c-exit 0) 0))
+      (t
+       (let* ((status (big 8))
+              (got (v256-c-waitpid pid status 0))
+              (st (ffi-read-i32 status 0)))
+         (v256-c-munmap status 8)
+         (if (and (fx= got pid) (fx= (fxand st 127) 11)) 1 0))))))
+
+;; Times one call in nanoseconds.
+(def- time! ((pool (? tp/CpuPool)) (job i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let ((t0 (sys-time-ns)))
+    (run-job! pool job)
+    (fx- (sys-time-ns) t0)))
+
+;; Best time of each job over rounds [i, out). a goes first in even rounds and b in odd ones.
+(def- best2 ((pool (? tp/CpuPool)) (a i64) (b i64) (i i64) (out i64) (x i64) (y i64)) -> (pair i64 i64)
+    (!io !actors !ffi !try !dyn)
+  (if (fx= i out) (cons x y)
+    (let* ((odd (fx= (fxand i 1) 1)) (early (if odd (time! pool b) 0)) (p (time! pool a))
+           (q (if odd early (time! pool b))))
+      (best2 pool a b (fx+ i 1) out (if (fx< p x) p x) (if (fx< q y) q y)))))
+
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Prints 1T and 8T GFLOP/s and GB/s for the fast arm, with the fallback arm for context. Times are in
+;; nanoseconds, so flops and bytes per call over one nanosecond are already GFLOP/s and GB/s.
+(def- report! ((label str) (pool tp/CpuPool) (a i64) (b i64) (flops i64) (bytes i64) (rounds i64))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((huge 1152921504606846975) (r (best2 nil a b 0 rounds huge huge)) (q (best2 pool a b 0 rounds huge huge))
+         (fl (lambda ((p i64)) -> str (if (fx= flops 0) "" (cat (dec2 (f64/ (f64 flops) (f64 p))) " GFLOP/s, "))))
+         (bw (lambda ((p i64)) -> str (cat (dec2 (f64/ (f64 bytes) (f64 p))) " GB/s"))))
+    (print (cat "[BENCH] " label ": 1T " (fl (car r)) (bw (car r)) ", 8T " (fl (car q)) (bw (car q))
+                " (fallback 1T " (fl (cdr r)) (bw (cdr r)) ", 8T " (fl (cdr q)) (bw (cdr q)) ")"))
+    0))
+
+;; Writes xs starting at index i of the i64 array p.
+(def- put-job! ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-i64 p (fx* i 8) (car xs)) (put-job! p (fx+ i 1) (cdr xs)))))
+
+;; Writes a job block for arm function f.
+(def- job! ((p i64) (kind i64) (f i64) (reps i64) (args (list i64))) -> i64 !ffi
+  (progn (put-job! p 0 (cons kind (cons f (cons reps args)))) p))
+
+;; Runs job on one thread and then on the pool, each from the bytes saved at init, and requires equal results.
+(def- same-on-threads! ((label str) (pool tp/CpuPool) (job i64) (out i64) (init i64) (ref i64) (n i64)) -> i64
+    (!actors !ffi !try !dyn)
+  (ffi-memcpy out init n)
+  (run-job! nil job)
+  (ffi-memcpy ref out n)
+  (ffi-memcpy out init n)
+  (run-job! pool job)
+  (must! (ffi-memeq out 0 ref 0 n) (cat label ": eight threads differ from one")))
+
+;; GEMM benchmark with m, n, k and rounds. Operands are exact small ints whose products are
+;; non-zero, and outputs are checked against the scalar dot oracle before timing so a no-op
+;; GEMM fails loudly. Only sampled oracle cells are checked (full oracle on bench sizes would
+;; be O(m*n*k) in the harness); the full 1T versus 8T comparison needs no reference loop.
+;; The fallback run uses its own sentinel-filled output buffer (never the vector buffer),
+;; so a no-op fallback cannot pass by reusing the vector result.
+(def- bench-gemm! ((wide Arm) (base Arm) (pool tp/CpuPool) (m i64) (n i64) (k i64) (rounds i64) (note str))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((ab (fx* (fx* m k) 4)) (bb (fx* (fx* k n) 4)) (cb (fx* (fx* m n) 4))
+         (a (big ab)) (b (big bb)) (c (big cb)) (out (big cb)) (ref (big cb)) (zero (big cb))
+         (ja (big 4096)) (jb (big 4096))
+         (args (list m n k a b c m)) (args-b (list m n k a b out m)))
+    (fill-exact! a 0 (fx* m k) 12345)
+    (fill-exact! b 0 (fx* k n) 12346)
+    (ffi-memset c 0 cb)
+    (ffi-memset zero 0 cb)
+    (job! ja 0 (arm-gemm wide) 1 args)
+    (job! jb 0 (arm-gemm base) 1 args-b)
+    (same-on-threads! "gemm" pool ja c zero ref cb)
+    (ffi-memset out 165 cb)
+    (run-job! nil jb)
+    (must! (ffi-memeq out 0 ref 0 cb) "gemm: the two dispatch paths differ")
+    (must! (and (not (fx= (bits@ out 0) 0)) (not (fx= (bits@ out (fx- (fx* m n) 1)) 0)))
+           "gemm bench output is zero (no-op GEMM?)")
+    (must! (f64= 0.0 (cell-gap out 0 (dot-ref a 0 b 0 k n 0.0) 1.0 t)) "gemm bench oracle cell 0 differs")
+    (must! (f64= 0.0 (cell-gap out (fx- (fx* m n) 1) (dot-ref a (fx* (fx- m 1) k) b (fx- n 1) k n 0.0) 1.0 t))
+           "gemm bench oracle last cell differs")
+    (report! (cat "gemm " (str m) "x" (str n) "x" (str k) note) pool ja jb
+             (fx* 2 (fx* m (fx* n k))) (fx+ (fx+ ab bb) cb) rounds)
+    (unmap-all! (list a ab b bb c cb out cb ref cb zero cb ja 4096 jb 4096))))
+
+;; RMSNorm benchmark with rows of n elements. The fallback run uses its own sentinel-filled
+;; output buffer, and every row of both paths is checked against the f64 oracle.
+(def- bench-rms! ((wide Arm) (base Arm) (pool tp/CpuPool) (rows i64) (n i64) (rounds i64) (note str))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((tb (fx* (fx* rows n) 4)) (wb (fx* n 4))
+         (x (big tb)) (w (big wb)) (y (big tb)) (out (big tb)) (ref (big tb)) (zero (big tb))
+         (ja (big 4096)) (jb (big 4096))
+         (args (list rows n y x w rows rows)) (args-b (list rows n out x w rows rows)))
+    (fill-exact! x 0 (fx* rows n) 12345)
+    (fill-exact! w 0 n 12346)
+    (ffi-memset y 0 tb)
+    (ffi-memset zero 0 tb)
+    (job! ja 1 (arm-rms wide) 1 args)
+    (job! jb 1 (arm-rms base) 1 args-b)
+    (same-on-threads! "rmsnorm" pool ja y zero ref tb)
+    (must! (f64< (rms-gap x w ref rows n 1.0e-6 0 0.0) 1.0e-4)
+           "rmsnorm wide bench oracle differs")
+    (ffi-memset out 165 tb)
+    (run-job! nil jb)
+    (must! (f64< (rms-gap x w out rows n 1.0e-6 0 0.0) 1.0e-4)
+           "rmsnorm base bench oracle differs")
+    (report! (cat "rmsnorm " (str rows) "x" (str n) note) pool ja jb
+             0 (fx+ (fx* 2 tb) wb) rounds)
+    (unmap-all! (list x tb w wb y tb out tb ref tb zero tb ja 4096 jb 4096))))
+
+;; Conversion benchmark with n f32 values. The fallback run uses its own sentinel-filled
+;; output buffer so a no-op fallback cannot pass by reusing the vector result.
+(def- bench-cvt! ((wide Arm) (base Arm) (pool tp/CpuPool) (n i64) (rounds i64) (note str))
+    -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((sb (fx* n 4)) (db (fx* n 2))
+         (src (big sb)) (dst (big db)) (out (big db)) (ref (big db)) (zero (big db))
+         (ja (big 4096)) (jb (big 4096))
+         (args (list 0 0 0 dst src 0 n)) (args-b (list 0 0 0 out src 0 n)))
+    (fill! src 0 n 12345 -30.0 30.0)
+    (ffi-memset zero 0 db)
+    (job! ja 2 (arm-f2h wide) 1 args)
+    (job! jb 2 (arm-f2h base) 1 args-b)
+    (same-on-threads! "narrow" pool ja dst zero ref db)
+    (ffi-memset out 165 db)
+    (run-job! nil jb)
+    (must! (ffi-memeq out 0 ref 0 db) "narrow: the two dispatch paths differ")
+    (report! (cat "narrow n=" (str n) note) pool ja jb 0 (fx+ sb db) rounds)
+    (unmap-all! (list src sb dst db out db ref db zero db ja 4096 jb 4096))))
+
+;; Unmaps (address size) pairs of a flat list.
+(def- unmap-all! ((xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (v256-c-munmap (car xs) (cadr xs)) (unmap-all! (cddr xs)))))
+
+;; Times both arms on one and eight threads.
+(def- bench! ((wide Arm) (base Arm) (long bool)) -> i64 (!io !actors !ffi !try !dyn)
+  (let ((pool (tp/cpu-pool-create 8)))
+    (must! (fx= (tp/cpu-pool-threads pool) 8) "could not start eight threads")
+    (let* ((_none 0))
+      (print (cat "[BENCH] " (arm-name wide) " vs " (arm-name base)))
+      (bench-gemm! wide base pool 512 512 512 9 ", cache")
+      (bench-gemm! wide base pool 2048 1024 1024 (if long 5 3) ", DRAM")
+      (bench-rms! wide base pool 512 1024 9 ", cache")
+      (bench-rms! wide base pool 8192 1024 (if long 5 3) ", DRAM")
+      (bench-cvt! wide base pool 262144 9 ", cache")
+      (bench-cvt! wide base pool (if long 16777216 4194304) 5 ", DRAM"))
+    (must! (fx= (tp/cpu-pool-destroy! pool) 7) "the pool did not join its threads")))
+
+;; ---- Planted faults ----
+
+;; One planted fault: label, old text, new text, witness kind (0 = values, 1 = arguments).
+(type Fault (list str))
+
+;; Runs the strong witness on one loaded library: exact GEMM/RMSNorm cells on shapes that hit the
+;; 4x16 vector tiles, exact conversion cells, plus empty and overlap arguments for kind 1.
+;; GEMM shapes are 5x17 (M>=4, N>=16) so the vector tile runs; GEMM inputs are exact small ints
+;; and are never overwritten between the two GEMM checks. Ties live in a dedicated buffer t used
+;; only as the narrow source. Returns 1 when the library is caught (fails the witness), else 0.
+;; The unmodified baseline must return 0 (passes).
+(def- witness! ((lib i64) (kind i64)) -> i64 !ffi
+  (let* ((gemm (entry lib "v256_gemm_f32"))
+         (rms (entry lib "v256_rmsnorm_f32"))
+         (f2h (entry lib "v256_f32_to_f16_rne"))
+         (h2f (entry lib "v256_f16_to_f32"))
+         (ovl (entry lib "v256_ml_check_overlap"))
+         (has (entry lib "v256_ml_has_avx2_f16c"))
+         (init (entry lib "v256_ml_init"))
+         (a (big 8192))
+         (b (big 8192))
+         (c (big 8192))
+         (d (big 8192))
+         (w (big 8192))
+         (z (big 8192))
+         (ty (big 8192))
+         (nfA (big 8192))
+         (nfB (big 8192))
+         (nfC (big 8192))
+         (nfR (big 8192))
+         (capBase (huge-region!))
+         (capHW (fx+ capBase 9663676416))
+         (ok (progn (call-init init 0) (fx= (call-c-fn (c-fn () -> i64) has) 1))))
+    (fill-exact! a 0 1024 501)
+    (fill-exact! b 0 1024 502)
+    (fill-exact! d 0 64 503)
+    (fill-exact! z 0 64 504)
+    (fill! w 0 51 505 -2.0 2.0)
+    (fill-ties! ty 0 51)
+    (let* ((vals (and ok (fx= 0 (gemm! gemm 5 17 33 a b c)) (f64= 0.0 (gemm-gap a b c 5 17 33 t 0 0.0))
+                  (fx= 0 (gemm! gemm 5 17 31 a b c)) (f64= 0.0 (gemm-gap a b c 5 17 31 t 0 0.0))
+                  (fx= 0 (gemm! gemm 3 9 7 a b c)) (f64= 0.0 (gemm-gap a b c 3 9 7 t 0 0.0))
+                  (fx= 0 (rms! rms 2 17 c a d 1.0e-6)) (f64< (rms-gap a d c 2 17 1.0e-6 0 0.0) 1.0e-4)
+                  (fx= 0 (rms! rms 1 7 c a d 1.0e-6)) (f64< (rms-gap a d c 1 7 1.0e-6 0 0.0) 1.0e-4)
+                  (fx= 0 (gemm! gemm 1 1 0 a b c)) (fx= 0 (bits@ c 0))
+                  (fx= 0 (gemm! gemm 0 5 7 a b c)) (fx= 0 (cvt! f2h 51 w ty))
+                  (f64= 0.0 (narrow-gap w ty 0 51 0.0)) (fx= 0 (cvt! h2f 43 c z))
+                  (f64= 0.0 (wide-gap c z 0 43 0.0))
+                  (progn (set-all! a 0 17 0.0) (fx= 0 (rms! rms 1 17 c a d 1.0e-6)) (fx= 0 (bits@ c 0)))
+                  (progn (fill-exact! a 0 64 507) (f32! a 0 1.0e20) (fx= 0 (rms! rms 1 17 c a d 1.0e-6))
+                         (f64< (rms-gap a d c 1 17 1.0e-6 0 0.0) 1.0e-3))
+                  (progn (set-all! a 0 17 1.0) (set-all! d 0 17 1.0) (fx= 0 (rms! rms 1 17 c a d 3.0))
+                         (f64< (rms-gap a d c 1 17 3.0 0 0.0) 1.0e-6))
+                  (progn (set-all! a 0 7 1.0) (set-all! d 0 7 1.0) (fx= 0 (rms! rms 1 7 c a d 3.0))
+                         (f64< (rms-gap a d c 1 7 3.0 0 0.0) 1.0e-6))
+                  (progn (fill-exact! nfA 0 165 601) (fill-exact! nfB 0 561 602) (bits! nfA 0 2143289344)
+                         (fx= 0 (gemm! gemm 5 17 33 nfA nfB nfC)) (nan? (f32@ nfC 0)))
+                  (progn (fill-exact! nfA 0 165 601) (fill-exact! nfB 0 561 602) (bits! nfB 0 2143289344)
+                         (fx= 0 (gemm! gemm 5 17 33 nfA nfB nfC)) (nan? (f32@ nfC 0)))
+                  (progn (fill-exact! nfA 0 165 601) (fill-exact! nfB 0 561 602) (bits! nfA 0 2139095040) (bits! nfB 0 0)
+                         (fx= 0 (gemm! gemm 5 17 33 nfA nfB nfC)) (nan? (f32@ nfC 0)))
+                  (progn (set-all! nfA 0 17 1.0) (set-all! nfB 0 17 1.0) (bits! nfA 5 2143289344)
+                         (fx= 0 (rms! rms 1 17 nfC nfA nfB 1.0e-6)) (nan? (f32@ nfC 5)) (not (fx= (bits@ nfC 5) 0)))
+                  (progn (set-all! nfA 0 17 1.0) (set-all! nfB 0 17 1.0) (bits! nfA 0 2139095040)
+                         (fx= 0 (rms! rms 1 17 nfC nfA nfB 1.0e-6)) (nan? (f32@ nfC 0)))
+                  (progn (set-all! nfA 0 17 1.0) (set-all! nfB 0 17 1.0) (bits! nfB 3 2143289344)
+                         (fx= 0 (rms! rms 1 17 nfC nfA nfB 1.0e-6)) (nan? (f32@ nfC 3)))
+                  (progn (set-all! nfA 0 17 1.0) (set-all! nfB 0 17 1.0) (bits! nfB 3 2139095040)
+                         (fx= 0 (rms! rms 1 17 nfC nfA nfB 1.0e-6)) (fx= (bits@ nfC 3) 2139095040))
+                  (progn (set-all! nfA 0 17 1.0) (set-all! nfB 0 17 1.0) (f32! nfA 16 1.0e20)
+                         (v256-c-feclearexcept (fp-exceptions))
+                         (and (fx= 0 (rms! rms 1 17 nfC nfA nfB 0.0))
+                              (fx= (v256-c-fetestexcept (fp-exceptions)) 0)
+                              (f64< (rms-gap nfA nfB nfC 1 17 0.0 0 0.0) 1.0e-3) (not (fx= (bits@ nfC 16) 0))))
+                  (progn (set-all! nfA 0 19 1.0) (set-all! nfB 0 19 1.0) (f32! nfA 18 1.0e20)
+                         (v256-c-feclearexcept (fp-exceptions))
+                         (and (fx= 0 (rms! rms 1 19 nfC nfA nfB 0.0))
+                              (fx= (v256-c-fetestexcept (fp-exceptions)) 0)
+                              (f64< (rms-gap nfA nfB nfC 1 19 0.0 0 0.0) 1.0e-3) (not (fx= (bits@ nfC 18) 0))))
+                  (progn (set-all! nfA 0 1024 4.0e18) (set-all! nfB 0 1024 1.0)
+                         (v256-c-feclearexcept (fp-exceptions))
+                         (and (fx= 0 (rms! rms 1 1024 nfC nfA nfB 0.0))
+                              (fx= (v256-c-fetestexcept (fp-exceptions)) 0)
+                              (f64< (rms-gap nfA nfB nfC 1 1024 0.0 0 0.0) 1.0e-3)))
+                  (progn (bits! nfA 0 1399378911) (bits! nfA 1 1399378911) (bits! nfA 2 1399378911) (bits! nfA 3 1399378911)
+                         (bits! nfA 4 1399378911) (bits! nfA 5 1399378911) (bits! nfA 6 1399378911) (bits! nfA 7 1399378911)
+                         (bits! nfA 8 1444611937) (set-all! nfB 0 9 1.0)
+                         (and (fx= 0 (rms! rms 1 9 nfC nfA nfB 0.0)) (fx= (bits@ nfC 0) 1032838157)))
+                  (progn (set-all! nfA 0 17 1.0) (set-all! nfB 0 17 1.0) (f32! nfB 0 1.0e30) (bits! nfB 1 2143289344)
+                         (and (fx= 0 (rms! rms 1 17 nfC nfA nfB 0.0)) (fx= (bits@ nfC 0) (f64->f32-bits 1.0e30)) (nan? (f32@ nfC 1))))
+                  (progn (fill-exact! nfA 0 165 601) (fill-exact! nfB 0 561 602) (bits! nfA 0 2139095040) (f32! nfB 0 1.0)
+                         (fx= 0 (gemm! gemm 5 17 33 nfA nfB nfC)) (fx= (bits@ nfC 0) 2139095040))
+                  (progn (fill-exact! nfA 0 165 601) (fill-exact! nfB 0 561 602) (bits! nfB 0 4286578688) (f32! nfA 0 1.0)
+                         (fx= 0 (gemm! gemm 5 17 33 nfA nfB nfC)) (fx= (bits@ nfC 0) 4286578688))
+                  (progn (fill! nfA 0 759 611 -2.0 4.0) (fill! nfB 0 1056 612 -2.0 4.0)
+                         (fx= 0 (gemm! gemm 23 32 33 nfA nfB nfC))
+                         (f64< (gemm-gap nfA nfB nfC 23 32 33 nil 0 0.0) 1.0e-3)
+                         (ffi-memcpy nfR nfC 2944)
+                         (fx= 0 (gemm! gemm 4 32 33 nfA nfB nfC))
+                         (fx= 0 (gemm! gemm 19 32 33 (fx+ nfA (fx* (fx* 4 33) 4)) nfB (fx+ nfC (fx* (fx* 4 32) 4))))
+                         (ffi-memeq nfC 0 nfR 0 2944))
+                  (progn (fill! nfA 0 660 603 -2.0 4.0) (fill! nfB 0 1056 604 -2.0 4.0)
+                         (fx= 0 (gemm! gemm 20 32 33 nfA nfB nfC)) (ffi-memcpy nfR nfC 2560)
+                         (fx= 0 (gemm! gemm 16 32 33 nfA nfB nfC))
+                         (fx= 0 (gemm! gemm 4 32 33 (fx+ nfA (fx* (fx* 16 33) 4)) nfB (fx+ nfC (fx* (fx* 16 32) 4))))
+                         (ffi-memeq nfC 0 nfR 0 2560))))
+           (argok (and (fx= -1 (gemm! gemm 1 1 1 a b a))
+                       (fx= -1 (rms! rms 2 17 (fx+ a 4) a d 1.0e-6))
+                       (fx= -1 (gemm! gemm -1 1 1 a b c))
+                       (fx= -1 (rms! rms -1 17 a a d 1.0e-6))
+                       (fx= -1 (rms! rms 1 17 c a d -1.0))
+                       (fx= -1 (gemm-wrap! gemm 1 2 0 (u64 a) (u64 b) 18446744073709551612))
+                       (fx= -1 (rms-wrap! rms 1 2 18446744073709551612 18446744073709551612 18446744073709551612 1.0e-6))
+                       (fx= 1 (huge-child! rms 32768 32769 capBase capBase capHW))
+                       (fx= 1 (ovl! ovl 4294967296 4294967296 4294967296 1))))
+           (caught (if (fx= kind 0) (not vals) (not (and vals argok)))))
+      (v256-c-munmap capBase 4096) (v256-c-munmap capHW 4096)
+      (unmap-all! (list a 8192 b 8192 c 8192 d 8192 w 8192 z 8192 ty 8192 nfA 8192 nfB 8192 nfC 8192 nfR 8192))
+      (if caught 1 0))))
+
+;; Applies one fault to the kernel text, compiles and links it, and requires a witness or build failure. A skipped fault is never counted as caught.
+(def- fault-one! ((alien str) (lk (list str)) (dir str) (src-str str) (fl Fault) (n i64)) -> i64 (!io !exec !ffi !fs)
+  (let* ((label (nth 0 fl))
+         (old (nth 1 fl))
+         (new (nth 2 fl))
+         (kind (if (equal (nth 3 fl) "1") 1 0))
+         (i (string-find src-str old 0))
+         (f (cat dir (cat "/fault" (str n))))
+         (mutated (cat (sub src-str 0 i) new (sub src-str (fx+ i (len old)) (len src-str))))
+         (so (cat f ".so"))
+         (obj (cat f ".o")))
+    (must! (fx>= i 0) (cat "fault target missing: " label))
+    (write-file (cat f ".als") mutated)
+    (let ((c (sh/exec-timeout 60 nil (list alien "--file" (cat f ".als") "--target" "x86-64-linux" "-O1" "--allow-fp-simd" "--verify-ir"
+                                 "--out-obj" obj) "")))
+      (must! (fx= (at c 0) 0) (cat "fault failed to compile (never counted as caught): " label " " (at c 1) (at c 2)))
+      (let ((l (sh/exec-timeout 60 nil (append lk (list "-shared" "-o" so obj)) "")))
+        (must! (fx= (at l 0) 0) (cat "fault failed to link (never counted as caught): " label))
+        (let ((lib (v256-c-dlopen so 2)))
+          (must! (not (fx= lib 0)) (cat "fault library did not load (never counted as caught): " label))
+          (let ((caught (witness! lib kind)))
+            (v256-c-dlclose lib)
+            (must! (fx= caught 1) (cat "fault NOT caught: " label))
+            (print (cat "[PASS] fault caught by witness: " label))
+            1))))))
+
+;; Runs every fault in fl starting at n, then returns the count.
+(def- faults-run! ((alien str) (lk (list str)) (dir str) (src-str str) (fl (list Fault)) (n i64) (caught i64))
+    -> i64 (!io !exec !ffi !fs)
+  (if (null fl) caught
+    (faults-run! alien lk dir src-str (cdr fl) (fx+ n 1)
+                 (fx+ caught (fault-one! alien lk dir src-str (car fl) n)))))
+
+;; ---- Suite ----
+
+;; Prints a PASS line with the measured gap, or stops if it is above the limit.
+(def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
+  (must! (or (f64= err limit) (f64< err limit)) (cat label ": gap " (str err) " is above " (str limit)))
+  (print (cat "[PASS] " label ": worst gap " (str err) " (limit " (str limit) ")"))
+  0)
+
+;; Innermost GEMM loop over K for one (m, n). Restarts correctly for every (m, n) pair.
+;; Sides alternate with the case seed so each guard page is touched across cases.
+(def- gemm-sweep-ks ((arm Arm) (mem Mem) (m i64) (n2 i64) (ks (list i64)) (side i64) (seed i64) (err f64))
+    -> f64 !ffi
+  (if (null ks) err
+    (gemm-sweep-ks arm mem m n2 (cdr ks) side (fx+ seed 1)
+                   (worse err (gemm-case arm mem m n2 (car ks) (fxand (fx+ seed side) 1) seed)))))
+
+;; Middle GEMM loop over N for one m. Restarts K for every n.
+(def- gemm-sweep-ns ((arm Arm) (mem Mem) (m i64) (ns (list i64)) (ks (list i64)) (side i64) (seed i64) (err f64))
+    -> f64 !ffi
+  (if (null ns) err
+    (gemm-sweep-ns arm mem m (cdr ns) ks side (fx+ seed 1)
+                   (worse err (gemm-sweep-ks arm mem m (car ns) ks side seed 0.0)))))
+
+;; Worst exact GEMM gap over the full shape product ms x ns x ks; case number picks the buffer side.
+;; Every (m, n, k) triple runs and every output cell is compared. The full ns/ks lists restart
+;; for each m so no combination is skipped.
+(def- gemm-sweep ((arm Arm) (mem Mem) (ms (list i64)) (ns (list i64)) (ks (list i64)) (side i64) (seed i64) (err f64))
+    -> f64 !ffi
+  (if (null ms) err
+    (gemm-sweep arm mem (cdr ms) ns ks side (fx+ seed 1)
+                (worse err (gemm-sweep-ns arm mem (car ms) ns ks side seed 0.0)))))
+
+;; Inner RMSNorm loop over n for one rows value. Sides alternate with the case seed.
+(def- rms-sweep-ns ((arm Arm) (mem Mem) (rows1 i64) (ns (list i64)) (side i64) (seed i64) (err f64))
+    -> f64 !ffi
+  (if (null ns) err
+    (rms-sweep-ns arm mem rows1 (cdr ns) side (fx+ seed 1)
+                  (worse err (rms-case arm mem rows1 (car ns) (fxand (fx+ seed side) 1) seed)))))
+
+;; Worst RMSNorm gap over the full rows x ns product. The full ns list restarts for each rows value
+;; so every (rows, n) pair runs for rows >= 1 as well as for rows = 0.
+(def- rms-sweep ((arm Arm) (mem Mem) (rows (list i64)) (ns (list i64)) (side i64) (seed i64) (err f64))
+    -> f64 !ffi
+  (if (null rows) err
+    (rms-sweep arm mem (cdr rows) ns side (fx+ seed 1)
+               (worse err (rms-sweep-ns arm mem (car rows) ns side seed 0.0)))))
+
+;; Runs every accuracy, conversion, extreme and argument check on one arm.
+(def- check-arm! ((arm Arm) (m Mem)) -> i64 (!io !ffi)
+  (let ((nm (arm-name arm))
+        (ms '(0 1 2 3 4 5 7 9 13 16 17 31 32 33 63 64 65 127 257))
+        (ns '(0 1 2 3 7 16 17 31 32 33 65 127 257))
+        (ks '(0 1 2 3 7 15 16 31 32 33 64 65 127 257))
+        (rows '(0 1 2 3 4 5 7 16 17 32 127 257))
+        (rn '(0 1 2 3 7 8 9 15 16 17 31 32 33 63 64 65 127 257)))
+    (pass! (cat nm " GEMM, exact shapes 0..65, 127, 257 and tails") (gemm-sweep arm m ms ns ks 0 1 0.0) 0.0)
+    (pass! (cat nm " RMSNorm, exact shapes 0..65, 127, 257 and tails") (rms-sweep arm m rows rn 0 2 0.0) 1.0e-4)
+    (pass! (cat nm " GEMM, general fractional shapes (127, 257)") (frac-gemm! arm m) 1.0e-3)
+    (extreme-gemm! arm m)
+    (print (cat "[PASS] " nm " extreme GEMM (largest finite, cancelling and zero rows): fetestexcept=0"))
+    (extreme-rms! arm m)
+    (print (cat "[PASS] " nm " extreme RMSNorm: fetestexcept=0"))
+    (extreme-cvt! arm m)
+    (print (cat "[PASS] " nm " extreme conversions: fetestexcept=0"))
+    (cvt-args! m (arm-f2h arm) (arm-h2f arm))
+    (gemm-args! (cat nm " GEMM") m (arm-gemm arm))
+    (rms-args! (cat nm " RMSNorm") m (arm-rms arm))
+    (check-ovl! (arm-ovl arm))
+    (print (cat "[PASS] " nm " special, empty, rejected and overlapping calls"))
+    (wrap-check! arm m)
+    (print (cat "[PASS] " nm " wrapping spans return -1 before any access"))
+    (nonfinite-gemm! arm m)
+    (print (cat "[PASS] " nm " GEMM with NaN and infinities in A and B"))
+    (nonfinite-rms! arm m)
+    (print (cat "[PASS] " nm " RMSNorm with NaN and infinities in x and w"))
+    (cap-tail! arm m)
+    (print (cat "[PASS] " nm " rows*n cap and tail-exponent scan"))
+    (inplace-rms! arm m)
+    (print (cat "[PASS] " nm " in-place dst==x and dst==w with bit-exact parity"))
+    (guarded-cvt! arm m)
+    (print (cat "[PASS] " nm " guarded narrow/widen at both sides (127, 257)"))
+    (eps-kill! arm m)
+    (print (cat "[PASS] " nm " eps=3.0 kills ignoring eps (output is 0.5)"))
+    (overflow-rms! arm m)
+    (print (cat "[PASS] " nm " overflow-result RMSNorm gives Inf (FE_OVERFLOW where flags are live)"))
+    (long-rms! arm)
+    (print (cat "[PASS] " nm " long-row 262144 (0.1, pattern) below 1.3e-6, 131072 (1.25, 1.0)"))
+    (split-gemm! arm m)
+    (print (cat "[PASS] " nm " row splits match single call on exact inputs, and multiple-of-4 splits match bit-for-bit on fractional inputs including the m-4 boundary"))
+    (large-fenv! arm m)
+    (print (cat "[PASS] " nm " large-weight and large-x RMSNorm: fetestexcept=0"))
+    (eps-daz! arm m)
+    (print (cat "[PASS] " nm " negative subnormal/zero eps rejected, zero accepted"))
+    0))
+
+;; Fills f16 elements [i, n) of p with the value i.
+(def- fill-seq! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (u16! p i i) (fill-seq! p (fx+ i 1) n))))
+
+;; Exhaustive conversions on large buffers: every f16 widened, every tie rounded, hashed f32 values narrowed.
+(def- check-exhaustive! ((arm Arm) (n i64)) -> i64 (!io !ffi)
+  (let ((src (big (fx* n 4))) (dst (big (fx* n 2))) (wide (big (fx* n 4))) (seq (big (fx* n 2))))
+    (fill-seq! seq 0 n)
+    (must! (fx= 0 (cvt! (arm-h2f arm) n wide seq)) "widen of all values rejected")
+    (must! (f64= 0.0 (wide-gap wide seq 0 n 0.0)) "widen differs from exact")
+    (fill-ties! src 0 (fx- n 1))
+    (must! (fx= 0 (cvt! (arm-f2h arm) (fx- n 1) dst src)) "ties rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 (fx- n 1) 0.0)) "ties differ from RNE")
+    (fill-bits! src 0 n 777)
+    (fill-odd! src 0 n 999)
+    (must! (fx= 0 (cvt! (arm-f2h arm) n dst src)) "hashed narrowing rejected")
+    (must! (f64= 0.0 (narrow-gap dst src 0 n 0.0)) "hashed narrowing differs from RNE")
+    (print (cat "[PASS] " (arm-name arm) " all 65536 values and ties, hashed narrowing"))
+    (unmap-all! (list src (fx* n 4) dst (fx* n 2) wide (fx* n 4) seq (fx* n 2)))
+    0))
+
+;; Compiles the kernels at one level with the IR verifier on and links two copies of the library, one for each path.
+(def- build! ((alien str) (lk (list str)) (dir str) (level str) (old (? str)) (wide bool) (scalar bool)) -> (list Arm)
+    (!io !exec !ffi)
+  (let* ((obj (cat dir "/v256" level ".o")) (so (cat dir "/v256" level ".so")) (so2 (cat dir "/v256" level "-off.so")))
+    (step! (cat "compile " level)
+           (list alien "--file" (src-path) "--target" "x86-64-linux" level "--allow-fp-simd" "--verify-ir" "--out-obj"
+                 obj))
+    (step! "link" (append lk (list "-shared" "-o" so obj)))
+    (step! "link" (append lk (list "-shared" "-o" so2 obj)))
+    (print (cat "[PASS] " level " object passes the IR verifier"))
+    (list (load-arm so level scalar old wide) (load-arm so2 level t old nil))))
+
+;; Checks each arm and unloads those of xs.
+(def- check-arms! ((xs (list Arm)) (m Mem)) -> i64 (!io !ffi)
+  (if (null xs) 0 (progn (check-arm! (car xs) m) (check-arms! (cdr xs) m))))
+
+;; Unloads each library.
+(def- close-arms! ((xs (list Arm))) -> i64 !ffi
+  (if (null xs) 0 (progn (v256-c-dlclose (arm-lib (car xs))) (close-arms! (cdr xs)))))
+
+;; The 39 planted faults: label, old text, new text, witness kind ("0" = values, "1" = values and arguments).
+(def- faults () -> (list (list str))
+  (list
+    (list "GEMM row 1 reads wrong B" "(v256-loadu-f32 b (+ bo 8))" "(v256-loadu-f32 b bo)" "0")
+    (list "GEMM column shift" "(bo i64 (+ (* kk n) col))" "(bo i64 (+ (* kk n) (+ col 1)))" "0")
+    (list "GEMM A row 3 stale" "(+ (+ base (* 3 k)) kk)" "(+ (+ base (* 2 k)) kk)" "0")
+    (list "GEMM store column shifted" "(v256-storeu-f32 c (+ (* r n) col) c00)" "(v256-storeu-f32 c (+ (* r n) (+ col 1)) c00)" "0")
+    (list "GEMM row store row 0" "(v256-storeu-f32 c (+ (* (+ r 3) n) col) c30)" "(v256-storeu-f32 c (+ (* r n) col) c30)" "0")
+    (list "GEMM row 1 sums zero" "(set! c10 (v256-fmadd-f32 a1 b0 c10))" "(set! c10 (v256-fmadd-f32 a1 b1 c10))" "0")
+    (list "GEMM K step skips" "(set! kk (+ kk 1))" "(set! kk (+ kk 2))" "0")
+    (list "GEMM scalar B row" "(call-leaf ml-dot-scalar a (* r k) b col k n)" "(call-leaf ml-dot-scalar a (* r k) b 0 k n)" "0")
+    (list "scalar accumulator starts at 1" "(let* ((s f32 0.0) (i i64 0))" "(let* ((s f32 1.0) (i i64 0))" "0")
+    (list "GEMM tile step 32" "(set! col (+ col 16))" "(set! col (+ col 32))" "0")
+    (list "GEMM A broadcast frozen" "(v256-set1-f32 (ptr-load-f32 a (+ base kk)))" "(v256-set1-f32 (ptr-load-f32 a base))" "0")
+    (list "GEMM zero K skips zeroing" "(return (call-leaf ml-zero c (* m n)))" "(return 0)" "0")
+    (list "RMSNorm scale factor half" "(f64* r 18446744073709551616.0)" "(f64* r 9223372036854775808.0)" "0")
+    (list "RMSNorm mean divisor wrong" "(f64/ sum (i64->f64 n))" "(f64/ sum (i64->f64 1))" "0")
+    (list "RMSNorm sum wrong" "(set! sum (call-leaf ml-sumsq-fast x off n))" "(set! sum 1.0)" "0")
+    (list "RMSNorm scale zero" "(call-leaf ml-scale-w dst x off w n (f64->f32 (f64* r 18446744073709551616.0)))" "(call-leaf ml-scale-w dst x off w n 0.0)" "0")
+    (list "RMSNorm zero row divides" "(if (= (f64-eq sum 0.0) 1)" "(if (= (f64-eq sum -1.0) 1)" "0")
+    (list "RMSNorm eps negative allowed" "(= (call-leaf ml-f64-isfinite eps) 0) (< (f64->bits eps) 0) (= (f64-ge eps 0.0) 0)" "(= (call-leaf ml-f64-isfinite eps) 0) (= (f64->bits eps) 1) (= (f64-ge eps -2.0) 0)" "1")
+    (list "narrow tail scalar clobbers" "(ptr-put-u16! dst i (f32->f16-bits (ptr-load-f32 src i)))" "(ptr-put-u16! dst i 0)" "0")
+    (list "narrow vector lane frozen" "(v256-cvtps-ph (v256-loadu-f32 src i))" "(v256-cvtps-ph (v256-loadu-f32 src 0))" "0")
+    (list "widen vector lane frozen" "(v256-cvtph-f32 (ptr-load-v128 srcb (* i 2)))" "(v256-cvtph-f32 (ptr-load-v128 srcb 0))" "0")
+    (list "widen tail scalar dropped" "(ptr-put-f32! dst i (f16-bits->f32 (ptr-load-u16 src i)))" "(ptr-put-f32! dst i 0.0)" "0")
+    (list "GEMM overlap always absent" "(ptr-addr c) (* (* m n) 4) (ptr-addr a) (* (* m k) 4)) 1)" "(ptr-addr c) (* (* m n) 4) (ptr-addr a) (* (* m k) 4)) 0)" "1")
+    (list "RMSNorm overlap always absent" "(call-leaf v256_ml_check_overlap da bytes xa bytes) 1)" "(call-leaf v256_ml_check_overlap da bytes xa bytes) 0)" "1")
+    (list "zero dimension rejected" "(and (>= n 0) (<= n 1073741824))" "(and (>= n 1) (<= n 1073741824))" "1")
+    (list "narrow overlap always absent" "(ptr-addr dst) (* n 2) (ptr-addr src) (* n 4)) 1)" "(ptr-addr dst) (* n 2) (ptr-addr src) (* n 4)) 0)" "1")
+    (list "scalar dot stride dropped" "(ptr-load-f32 b (+ bo (* i n)))" "(ptr-load-f32 b (+ bo i))" "0")
+    (list "RMSNorm weight index" "(f32->f64 (ptr-load-f32 w i))" "(f32->f64 (ptr-load-f32 w (+ i 1)))" "0")
+    (list "RMSNorm fast eps ignored" "(set! r (f64/ 1.0 (f64-sqrt (f64+ (f64/ sum (i64->f64 n)) eps))))" "(set! r (f64/ 1.0 (f64-sqrt (f64/ sum (i64->f64 n)))))" "0")
+    (list "RMSNorm slow eps ignored" "(let ((r f64 (f64/ 1.0 (f64-sqrt (f64+ (f64/ sum (i64->f64 n)) eps)))))" "(let ((r f64 (f64/ 1.0 (f64-sqrt (f64/ sum (i64->f64 n))))))" "0")
+    (list "GEMM row tile threshold off by one" "(<= (+ r 4) m)" "(<= (+ r 5) m)" "0")
+    (list "GEMM NaN and Inf in A zeroed" "(v256-set1-f32 (ptr-load-f32 a (+ base kk)))" "(v256-set1-f32 (if (= (bit-and (shr (f32->bits (ptr-load-f32 a (+ base kk))) 23) 255) 255) 0.0 (ptr-load-f32 a (+ base kk))))" "0")
+    (list "RMSNorm NaN and Inf square zeroed" "(set! acc (f64+ acc (f64* v v)))" "(set! acc (f64+ acc (if (= (bit-and (shr (f64->bits (f64* v v)) 52) 2047) 2047) 0.0 (f64* v v))))" "0")
+    (list "RMSNorm NaN and Inf weight zeroed" "(f32->f64 (ptr-load-f32 w i))" "(f32->f64 (if (= (bit-and (shr (f32->bits (ptr-load-f32 w i)) 23) 255) 255) 0.0 (ptr-load-f32 w i)))" "0")
+    (list "RMSNorm rows times n cap removed" "(> (* rows n) 1073741824)" "(> (* rows n) 1152921504606846976)" "1")
+    (list "RMSNorm tail exponent scan removed" "(let ((q i64 (bit-and (shr (f32->bits (ptr-load-f32 x (+ off i))) 23) 255)))" "(let ((q i64 0))" "0")
+    (list "RMSNorm exponent limit raised to 188" "(if (and (>= top-exp 64) (<= top-exp 170))" "(if (and (>= top-exp 64) (<= top-exp 188))" "0")
+    (list "RMSNorm tail scan skips last value" "(if (> q top) (set! top q))" "(if (and (> q top) (< i (- n 1))) (set! top q))" "0")
+    (list "RMSNorm max operands swapped" "(set! m (f32-max q m))" "(set! m (f32-max m q))" "0")))
+
+;; Builds, checks and times the kernels in a scratch directory. When the hardware probe
+;; reports no AVX2 + FMA + F16C, the scalar suite still runs, the wide-path witness and
+;; faults are skipped, and the suite exits 0 with a column-1 [SKIP].
+(def- run-suite ((alien str) (lk (list str)) (dir str)) -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let* ((old (sh/getenv "ALIEN_NO_AVX2"))
+         (hw (hardware-v256? alien lk dir))
+         (wide (and hw (not (fx= (env-off) 1))))
+         (arms (append (build! alien lk dir "-O2" old wide (not hw)) (build! alien lk dir "-O1" old wide (not hw))))
+         (m (open-mem))
+         (mode (sh/getenv "ALIEN_V256_ML_BENCH")))
+    (if (not hw)
+      (progn
+        (check-arm! (car arms) m)
+        (check-exhaustive! (car arms) 65536)
+        (print "[SKIP] simd_v256_ml hardware paths: host lacks AVX2 + FMA + F16C")
+        (close-mem! m 0)
+        (close-arms! arms)
+        (print "[PASS] simd_v256_ml scalar-only")
+        0)
+      (progn
+        (check-arms! arms m)
+        (check-exhaustive! (car arms) 65536)
+        (narrow-parity! (car arms) (cadr arms) m)
+        (print "[PASS] out-of-range narrowing bit parity between dispatch paths")
+        (if wide
+          (progn (fma-parity! (car arms) (cadr arms) m)
+                 (print "[PASS] FMA avoids intermediate overflow versus scalar mul+add"))
+          (print "[SKIP] FMA overflow parity: ALIEN_NO_AVX2=1"))
+        (close-mem! m 0)
+        (cond
+          ((and hw (equal mode "1")) (bench! (car arms) (cadr arms) t))
+          ((equal mode "1")
+           (print "[SKIP] benchmark: host lacks AVX2 + FMA + F16C"))
+          (t (print "[PASS] benchmark off (ALIEN_V256_ML_BENCH unset or 0)")))
+        (let ((base (witness! (arm-lib (car arms)) 1)))
+          (must! (fx= base 0) "baseline witness failed on the unmodified kernel")
+          (print "[PASS] baseline witness passes on the unmodified kernel"))
+        (let ((caught (faults-run! alien lk dir (read-file (src-path)) (faults) 0 0)))
+          (must! (fx= caught 39) (cat "only " (str caught) " of 39 planted faults were caught (need 100%)"))
+          (print (cat "[PASS] " (str caught) " of 39 planted faults caught")))
+        (close-arms! arms)
+        (print "[PASS] simd_v256_ml")
+        0))))
+
+;; Entry point: runner links this file with --link-exe and calls main.
+(def main () -> i64 (!io !exec !actors !ffi !fs !fs-ro !try !dyn)
+  (let ((alien (or (sh/getenv "ALIEN") "build/alien")) (lk (ch/cc-command)))
+    (cond
+      ((not (equal (ch/host-target) "x86-64-linux")) (print "[SKIP-SUITE] simd_v256_ml: needs an x86-64 host") 0)
+      ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v256_ml: " alien " not found") 0)
+      ((null lk) (print "[SKIP-SUITE] simd_v256_ml: host linker not found") 0)
+      (t (sh/with-temp-dir "v256ml" (lambda ((dir str)) -> i64 (run-suite alien lk dir)))))))
