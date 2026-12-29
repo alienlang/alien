@@ -1,0 +1,62 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/pkg_run/elf_code.aln -- Reads the machine code of a compiled test for run_pkg_test.aln.
+;;;
+;;; Usage: elf_code.aln p256 BINARY | size BINARY SYMBOL. `p256` exits 0 when the AVX2 lookup leaf of P-256 and its CPUID
+;;; probe hold the expected instructions. `size` prints the bytes of a symbol, 0 when the binary has none of that name.
+;;; A script of its own, so that the runner, which is compiled on every start, needs no ELF reader.
+
+(import elf :as elf)
+(import result :as res)
+(import sh :as sh)
+
+;; Build a raw byte string from an explicit list of byte values `xs`.
+(def- pkg-mk-bytes ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (pkg-mk-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Find the machine bytes of named symbol `sym-name` in parsed ELF64 `ef`, or "".
+(def- pkg-elf-sym-loop ((img str) (ef elf/ElfFile) (syms (vec elf/ElfSym)) (i i64) (n i64) (sym-name str)) -> str
+  (if (fx>= i n)
+    ""
+    (let ((sym (at syms i)))
+      (if (equal (elf/elfsym-name sym) sym-name)
+        (let* ((off (elf/elf-vaddr-to-offset (elf/elffile-phdrs ef) (elf/elfsym-value sym)))
+               (rsz (elf/elfsym-size sym)))
+          (if (and (fx>= off 0) (> rsz 0) (<= rsz 1048576))
+            (let ((sz (f64->int (f64 rsz))))
+              (if (fx<= (fx+ off sz) (len img)) (sub img off (fx+ off sz)) ""))
+            ""))
+        (pkg-elf-sym-loop img ef syms (fx+ i 1) n sym-name)))))
+
+;; Extract machine bytes of symbol `sym-name` from ELF64 binary `path`, or "".
+(def- pkg-elf-sym-bytes ((path str) (sym-name str)) -> str !fs-ro
+  (let ((img (read-file path)))
+    (match (elf/elf-parse img)
+      ((res/Ok ef)
+       (let ((syms (elf/elffile-symtab ef)))
+         (pkg-elf-sym-loop img ef syms 0 (len syms) sym-name)))
+      ((res/Err _) ""))))
+
+;; Checks both symbols of the given binary and prints their sizes, or on stderr which one fails.
+(def- p256-dispatch ((bin str)) -> i64 (!io !fs-ro)
+  (let* ((lkp (pkg-elf-sym-bytes bin "rt_ecc_lookup_hw"))
+         (prb (pkg-elf-sym-bytes bin "rt_ecc_hw_probe"))
+         (lkp-ok (and (fx>= (len lkp) 200)
+                      (fx>= (string-find lkp (pkg-mk-bytes (list 73 131 248 8 77 15 66 208) (strbuf-new 8)) 0) 0)
+                      (fx>= (string-find lkp (pkg-mk-bytes (list 196 226 125 88 255) (strbuf-new 5)) 0) 0)
+                      (fx>= (string-find lkp (pkg-mk-bytes (list 197 252 119) (strbuf-new 3)) 0) 0)))
+         (prb-ok (and (fx>= (string-find prb "ALIE" 0) 0)
+                      (fx>= (string-find prb "ECC=" 0) 0)
+                      (fx>= (string-find prb (pkg-mk-bytes (list 15 162) (strbuf-new 2)) 0) 0)
+                      (fx>= (string-find prb (pkg-mk-bytes (list 15 1 208) (strbuf-new 3)) 0) 0)
+                      (fx>= (string-find prb (pkg-mk-bytes (list 32 1 8 0) (strbuf-new 4)) 0) 0))))
+    (if (and lkp-ok prb-ok)
+      (progn (print (cat "lookup=" (str (len lkp)) "B, probe=" (str (len prb)) "B")) 0)
+      (progn (print-err (cat "lkp-ok=" (if lkp-ok "t" "nil") " prb-ok=" (if prb-ok "t" "nil"))) 1))))
+
+;; Runs one mode on a binary.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let ((args (cdr (sys-argv))))
+    (cond ((and (fx> (len args) 1) (not (sh/file-p (nth 1 args)))) (progn (print-err (cat "no such binary: " (nth 1 args))) 1))
+          ((and (fx= (len args) 2) (equal (car args) "p256")) (p256-dispatch (nth 1 args)))
+          ((and (fx= (len args) 3) (equal (car args) "size")) (progn (print (str (len (pkg-elf-sym-bytes (nth 1 args) (nth 2 args))))) 0))
+          (t (progn (print-err "usage: elf_code.aln p256 BINARY | size BINARY SYMBOL") 2)))))

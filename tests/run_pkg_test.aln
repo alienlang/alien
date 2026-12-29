@@ -667,9 +667,6 @@
 ;;; still build per mode, because sharing there would make a counted check disappear.
 
 (import devtools.mod_path :as mp)
-(import elf :as elf)
-(import result :as res)
-(import sjson :as sj)
 (import str :as s)
 (import sh :as sh)
 (import testkit :as tk)
@@ -894,30 +891,38 @@
     (list alien "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none" "--check-only"
           "--opt-notes" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" file) nil nil tally))
 
-;; Converts the compiler's target inventory to exact selectors, including names containing commas or bars.
-(def- module-opt-selectors (names i acc)
-  (if (fx>= i (len names)) (reverse acc)
-    (let ((name (at names i)))
-      (if (not (stringp name)) (error "module opt inventory contains a non-string target")
-        (module-opt-selectors names (fx+ i 1)
-          (cons (cat "|" (s/replace-all (s/replace-all name "\\" "\\\\") "|" "\\|") "|")
-                (cons "--opt-notes-fn" acc)))))))
+;; Runs tests/tooling/pkg_run/<name>.aln with args: a script that needs a parser which the runner, compiled on every
+;; start, does without. The compiler under test builds it once into tmp-dir. A failed build is the result.
+(def- run-tool ((repo-dir str) (alien str) (tmp-dir str) (name str) (args (list str))) (!fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat "tool_" name)))
+         (b (if (sh/file-p bin) (vec 0 "" "")
+              (sh/exec-in-dir repo-dir nil (list alien "--lib-dir" "lib" "--file" (cat "tests/tooling/pkg_run/" name ".aln") "--bin" bin) ""))))
+    (cond ((not (fx= (at b 0) 0)) b)
+          ((not (sh/file-p bin)) (vec 1 "" (cat name ": the build exited 0 without a binary")))
+          (t (sh/exec-in-dir repo-dir nil (cons bin args) "")))))
+
+;; Runs a mode of opt_targets.aln on a compiler report.
+(def- opt-report-tool ((repo-dir str) (alien str) (tmp-dir str) (mode str) (report str)) (!fs !fs-ro !exec)
+  (let ((path (sh/path-join tmp-dir (cat "opt_report_" mode ".json"))))
+    (write-file path report)
+    (run-tool repo-dir alien tmp-dir "opt_targets" (list mode path))))
+
+;; Puts --opt-notes-fn before each selector.
+(def- selector-flags ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons "--opt-notes-fn" (cons (car xs) (selector-flags (cdr xs))))))
 
 ;; Discover targets with the compiler's own annotation scanner at -O1, not a frozen list of names. New @opt-hot
 ;; functions therefore join the folded -O2 gate automatically; a malformed or missing inventory fails closed.
-(def- module-opt-flags (repo-dir alien files) (!io !exec !try)
+(def- module-opt-flags (repo-dir alien tmp-dir files) (!io !fs !fs-ro !exec !try)
   (if (null files) nil
     (let* ((file (car files))
            (r (sh/exec-in-dir repo-dir nil
                 (list alien "-O1" "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--json"
                       "--lib-dir" "lib" "--file" file) ""))
-           (decoded (sj/decode (at r 1)))
-           (doc (if (eq (car decoded) 'ok) (cdr decoded) nil))
-           (notes (if (mapp doc) (get doc "opt_notes") nil))
-           (names (if (mapp notes) (get notes "targets") nil)))
-      (if (or (not (fx= (at r 0) 0)) (not (vecp names)) (fx= (len names) 0))
-        (error (cat "module opt inventory failed for " file ": " (at r 1) (at r 2)))
-        (append (module-opt-selectors names 0 nil) (module-opt-flags repo-dir alien (cdr files)))))))
+           (sel (if (fx= (at r 0) 0) (opt-report-tool repo-dir alien tmp-dir "selectors" (at r 1)) r)))
+      (if (or (not (fx= (at sel 0) 0)) (equal (at sel 1) ""))
+        (error (cat "module opt inventory failed for " file ": " (at r 1) (at r 2) (at sel 2)))
+        (append (selector-flags (s/split-str (s/rstrip-nl (at sel 1)) "\n")) (module-opt-flags repo-dir alien tmp-dir (cdr files)))))))
 
 ;; Runs tools/ci/check_opt_hot.aln with the compiler `alien`: its self-test, and the gate over ten AlienDW and AlienDB modules on
 ;; both targets. The gate also reads the report of each compile, and a line of its own must name this compiler. Two compiles at a time
@@ -1266,44 +1271,25 @@
   (run-modes-call repo-dir alien label file (list "--lib-dir" "tests/stdlib/growth" "--strict-types" "--caps" "io,fs,exec,try") "main"
                   (list "--args" (format-sexp (cons alien args))) marker (list 'o1) tally))
 
-;; Index JSON target statuses once, so checking every selected kernel is linear rather than quadratic.
-(def- opt-status-index (entries i acc)
-  (if (fx>= i (len entries)) acc
-    (let ((entry (at entries i)))
-      (if (not (mapp entry)) (error "invalid opt target status")
-        (opt-status-index entries (fx+ i 1) (put acc (get entry "function") (get entry "status")))))))
-
-;; True only when every requested target survived or was inlined, never when it was shaken or missing.
-(def- opt-targets-present-p (targets i statuses)
-  (or (fx>= i (len targets))
-      (and (member (get statuses (at targets i)) (list "active" "inlined"))
-           (opt-targets-present-p targets (fx+ i 1) statuses))))
-
 ;; JSON module gates also enforce target presence: --fail-on-opt-fallback alone need not fail a shaken target.
 ;; Non-JSON callers retain their original result; a malformed report fails before either -O2 run starts.
-(def- checked-opt-build-result (r opt-flags)
+(def- checked-opt-build-result ((repo-dir str) (alien str) (tmp-dir str) r opt-flags) (!fs !fs-ro !exec)
   (if (or (not (member "--json" opt-flags)) (not (fx= (at r 0) 0))) r
-    (let* ((parsed (sj/decode (at r 1)))
-           (doc (if (eq (car parsed) 'ok) (cdr parsed) nil))
-           (notes (if (mapp doc) (get doc "opt_notes") nil))
-           (targets (if (mapp notes) (get notes "targets") nil))
-           (entries (if (mapp notes) (get notes "target_status") nil)))
-      (if (and (vecp targets) (vecp entries) (fx> (len targets) 0)
-               (opt-targets-present-p targets 0 (opt-status-index entries 0 (map)))) r
-        (vec 1 (at r 1) (cat (at r 2) "folded opt gate: missing or shaken target, or invalid JSON report"))))))
+    (let ((v (opt-report-tool repo-dir alien tmp-dir "survive" (at r 1))))
+      (if (fx= (at v 0) 0) r (vec 1 (at r 1) (cat (at r 2) (at v 1) (at v 2)))))))
 
 ;; Runs file's main in -O1 modes with extra (shared binaries, as run-modes does) and in -O2 modes from one
 ;; -O2 --bin build carrying extra plus opt-flags. The CLI forbids --fail-on-opt-fallback with --run, so the -O2
 ;; build runs without --run and both -O2 runs execute the binary with --call. --fast runs only the -O2 pair,
 ;; matching all-modes. A fallback fails the build (exit 2, no binary) and therefore both -O2 modes.
-(def run-modes-o2opt (repo-dir alien tmp-dir label file extra opt-flags marker tally) (!io !fs-ro !exec !try)
+(def run-modes-o2opt (repo-dir alien tmp-dir label file extra opt-flags marker tally) (!io !fs !fs-ro !exec !try)
   (let* ((t1 (run-modes repo-dir alien label file extra marker
                         (if (equal (or (sh/getenv "ALIEN_PKG_FAST") "") "1") nil (list 'o1 'o1gc)) tally))
          (bin (sh/path-join tmp-dir (cat (sh/basename file) "_o2opt")))
          (raw (sh/exec-in-dir repo-dir nil
                 (append (list alien "-O2") (append extra (append opt-flags
                                                                  (list "--lib-dir" "lib" "--file" file "--bin" bin)))) ""))
-         (res (checked-opt-build-result raw opt-flags)))
+         (res (checked-opt-build-result repo-dir alien tmp-dir raw opt-flags)))
     (if (or (not (fx= (at res 0) 0)) (not (sh/file-p bin)))
       (let* ((out (cat (at res 1) (at res 2)))
              (t2 (progn (print (cat "[FAIL] " label " -O2: build with " (str opt-flags) " exited "
@@ -1318,10 +1304,10 @@
 
 ;; Fold module opt targets into the suite's existing -O2 binary. Discovery is -O1 only; AArch64 still uses
 ;; run-opt-fallback-a64 on the module, so all dual-target coverage remains independent of qemu availability.
-(def run-modes-modopt (repo-dir alien tmp-dir label file extra modules opt-flags marker tally) (!io !fs-ro !exec !try)
+(def run-modes-modopt (repo-dir alien tmp-dir label file extra modules opt-flags marker tally) (!io !fs !fs-ro !exec !try)
   (run-modes-o2opt repo-dir alien tmp-dir label file extra
     (append (list "--opt-notes" "--json" "--fail-on-opt-fallback")
-            (append opt-flags (module-opt-flags repo-dir alien modules))) marker tally))
+            (append opt-flags (module-opt-flags repo-dir alien tmp-dir modules))) marker tally))
 
 ;; Timing files that run alone. The pool runs more compiler threads than a CI runner has CPUs, so inside it these files
 ;; fail without any slowdown in the code. A file belongs here when a native CI run took it over its limit or a clock
@@ -3402,10 +3388,13 @@
 
 ;; Size in bytes of the scan loop of base64-decode-ct in crypto suite `suite`, built with -O1 -g for target, or 0. Helpers
 ;; that the compiler inlines make it more than twice as large.
-(def- base64-scan-size ((repo-dir str) (alien str) (tmp-dir str) (suite str) (target str)) -> i64 (!fs-ro !exec)
+(def- base64-scan-size ((repo-dir str) (alien str) (tmp-dir str) (suite str) (target str)) -> i64 (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir (cat suite "-size-" target)))
          (r (sh/exec-in-dir repo-dir nil (list alien "-O1" "-g" "--target" target "--lib-dir" "lib" "--file" (cat "tests/crypto/" suite ".aln") "--bin" bin) "")))
-    (if (fx= (at r 0) 0) (len (pkg-elf-sym-bytes bin "base64_ct/ct-scan")) 0)))
+    (if (fx= (at r 0) 0)
+      (let* ((v (run-tool repo-dir alien tmp-dir "elf_code" (list "size" bin "base64_ct/ct-scan"))) (n (s/rstrip-nl (at v 1))))
+        (if (and (fx= (at v 0) 0) (s/digits-p n)) (or (s/parse-uint n) 0) (progn (print (cat n (s/rstrip-nl (at v 2)))) 0)))
+      0)))
 
 ;; Check that -O1 inlines in base64_limits_test, a program with fewer than 64 functions, and not in the larger
 ;; crypto_builtin_guard_test. Otherwise the first gets ten times slower under qemu-aarch64, or no long run is left for the
@@ -3568,33 +3557,6 @@
             (list "--strict-types" "--caps" "none") marker (all-modes))
           (run-crypto-suite-a64 repo-dir alien tmp-dir name file marker))))))
 
-;; Build a raw byte string from an explicit list of byte values `xs`.
-(def- pkg-mk-bytes ((xs (list i64)) (sb !strbuf)) -> str
-  (if (null xs) (strbuf-to-str sb) (pkg-mk-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
-
-;; Find the machine bytes of named symbol `sym-name` in parsed ELF64 `ef`, or "".
-(def- pkg-elf-sym-loop ((img str) (ef elf/ElfFile) (syms (vec elf/ElfSym)) (i i64) (n i64) (sym-name str)) -> str
-  (if (fx>= i n)
-    ""
-    (let ((sym (at syms i)))
-      (if (equal (elf/elfsym-name sym) sym-name)
-        (let* ((off (elf/elf-vaddr-to-offset (elf/elffile-phdrs ef) (elf/elfsym-value sym)))
-               (rsz (elf/elfsym-size sym)))
-          (if (and (fx>= off 0) (> rsz 0) (<= rsz 1048576))
-            (let ((sz (f64->int (f64 rsz))))
-              (if (fx<= (fx+ off sz) (len img)) (sub img off (fx+ off sz)) ""))
-            ""))
-        (pkg-elf-sym-loop img ef syms (fx+ i 1) n sym-name)))))
-
-;; Extract machine bytes of symbol `sym-name` from ELF64 binary `path`, or "".
-(def- pkg-elf-sym-bytes ((path str) (sym-name str)) -> str !fs-ro
-  (let ((img (if (sh/file-p path) (read-file path) "")))
-    (match (elf/elf-parse img)
-      ((res/Ok ef)
-       (let ((syms (elf/elffile-symtab ef)))
-         (pkg-elf-sym-loop img ef syms 0 (len syms) sym-name)))
-      ((res/Err _) ""))))
-
 ;; True when host `/proc/cpuinfo` advertises x86-64 AVX2, BMI2, ADX, and XSAVE (matching `rt_ecc_hw_probe`).
 (def- host-x64-ecc-hw-p () -> bool !fs-ro
   (let ((ci (if (sh/file-p "/proc/cpuinfo") (read-file "/proc/cpuinfo") "")))
@@ -3616,26 +3578,11 @@
           (progn (print "[SKIP] crypto_p256_fast native AVX2 lookup dispatch: avx2/bmi2/adx CPU flags not found") t1)
           (let* ((t2 (run-line-check repo-dir "crypto_p256_fast native AVX2 lookup dispatch (auto)"
                        (list bin "--call" "main") (list (cons "ALIEN_NO_HW_ECC" nil)) "ALL_TESTS_PASSED" t1))
-                 (lkp (pkg-elf-sym-bytes bin "rt_ecc_lookup_hw"))
-                 (prb (pkg-elf-sym-bytes bin "rt_ecc_hw_probe"))
-                 (lkp-ok (and (fx>= (len lkp) 200)
-                              (fx>= (string-find lkp (pkg-mk-bytes (list 73 131 248 8 77 15 66 208) (strbuf-new 8)) 0) 0)
-                              (fx>= (string-find lkp (pkg-mk-bytes (list 196 226 125 88 255) (strbuf-new 5)) 0) 0)
-                              (fx>= (string-find lkp (pkg-mk-bytes (list 197 252 119) (strbuf-new 3)) 0) 0)))
-                 (prb-ok (and (fx>= (string-find prb "ALIE" 0) 0)
-                              (fx>= (string-find prb "ECC=" 0) 0)
-                              (fx>= (string-find prb (pkg-mk-bytes (list 15 162) (strbuf-new 2)) 0) 0)
-                              (fx>= (string-find prb (pkg-mk-bytes (list 15 1 208) (strbuf-new 3)) 0) 0)
-                              (fx>= (string-find prb (pkg-mk-bytes (list 32 1 8 0) (strbuf-new 4)) 0) 0))))
-            (if (and lkp-ok prb-ok)
-              (progn
-                (print (cat "[PASS] crypto_p256_fast ELF AVX2 leaf + CPUID probe attestation (lookup="
-                            (str (len lkp)) "B, probe=" (str (len prb)) "B)"))
-                (cons (fx+ (car t2) 1) (cdr t2)))
-              (progn
-                (print (cat "[FAIL] crypto_p256_fast ELF AVX2 leaf + CPUID probe attestation (lkp-ok="
-                            (if lkp-ok "t" "nil") " prb-ok=" (if prb-ok "t" "nil") ")"))
-                (cons (car t2) (fx+ (cdr t2) 1))))))))))
+                 (r (run-tool repo-dir alien tmp-dir "elf_code" (list "p256" bin)))
+                 (ok (and (fx= (at r 0) 0) (s/starts-with (at r 1) "lookup=")))
+                 (out (s/rstrip-nl (cat (at r 1) (at r 2)))))
+            (print (cat (if ok "[PASS]" "[FAIL]") " crypto_p256_fast ELF AVX2 leaf + CPUID probe attestation (" out ")"))
+            (if ok (cons (fx+ (car t2) 1) (cdr t2)) (cons (car t2) (fx+ (cdr t2) 1)))))))))
 
 ;; Compile and run one minimal standalone single-builtin crypto fixture at x86-64 -O1/-O2, AArch64 -O2, and Wasm32 -O2.
 (def- run-crypto-standalone-one ((repo-dir str) (alien str) (tmp-dir str) (name str) (src str) (want str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
