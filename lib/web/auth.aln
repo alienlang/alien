@@ -349,24 +349,27 @@
   ;; 4. OAuth2 PKCE S256 Helper (RFC 7636)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff byte b is an RFC 7636 unreserved PKCE verifier character [A-Za-z0-9._~-].
-  (def- pkce-char-p ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+  ;; -1 when lo <= c <= hi, else 0, without a branch on c.
+  (def- pkce-in ((c i64) (lo i64) (hi i64)) -> i64
+    (fxxor (fxshr (fxor (fx- c lo) (fx- hi c)) 60) -1))
 
-  ;; Scan verifier bytes to verify every byte is in the RFC 7636 unreserved charset.
-  (def- pkce-chars-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((pkce-char-p (byte s i)) (pkce-chars-loop s (fx+ i 1) n))
-      (t nil)))
+  ;; -1 when byte b is an RFC 7636 unreserved PKCE verifier character [A-Za-z0-9._~-], else 0; (fxor b 32) folds
+  ;; A-Z onto a-z, so one range check covers both cases.
+  (def- pkce-ok-mask ((b i64)) -> i64
+    (fxor (pkce-in (fxor b 32) 97 122)
+          (fxor (pkce-in b 48 57)
+                (fxor (pkce-in b 45 46) (fxor (pkce-in b 95 95) (pkce-in b 126 126))))))
+
+  ;; Scan every verifier byte, OR-ing a -1 mark for each byte outside the RFC 7636 set, and test the mark once at
+  ;; the end; the length and the final verdict are public, and nothing else is.
+  (def- pkce-chars-loop ((s str) (i i64) (n i64) (bad i64)) -> bool
+    (if (fx>= i n) (fx= bad 0)
+      (pkce-chars-loop s (fx+ i 1) n (fxor bad (fxxor (pkce-ok-mask (byte s i)) -1)))))
 
   ;; True iff verifier satisfies RFC 7636 length (43..128) and unreserved charset rules.
   (def pkce-verifier-valid-p ((verifier str)) -> bool
     (let ((n (len verifier)))
-      (and (fx>= n 43) (fx<= n 128) (pkce-chars-loop verifier 0 n))))
+      (and (fx>= n 43) (fx<= n 128) (pkce-chars-loop verifier 0 n 0))))
 
   ;; Compute RFC 7636 S256 code challenge BASE64URL-NOPAD(SHA256(verifier)) after strict validation.
   (def pkce-code-challenge-s256 ((verifier str)) -> (res/Result str str)

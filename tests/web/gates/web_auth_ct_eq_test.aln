@@ -1,12 +1,14 @@
 #!/usr/bin/env alien-run
 ;;; tests/web/gates/web_auth_ct_eq_test.aln -- checks how web.auth and web.oidc compare secrets: CSRF tokens and tags, the tags
-;;; of HS256 tokens and ID Tokens, PKCE challenges, the callback state, the ID Token nonce, and the check that the state, the
-;;; nonce and the PKCE verifier differ from one another.
+;;; of HS256 tokens and ID Tokens, PKCE challenges, the callback state, the ID Token nonce, the check that the state, the
+;;; nonce and the PKCE verifier differ from one another, and the scan of the PKCE verifier itself.
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/web/gates/web_auth_ct_eq_test.aln
 ;;; All parts compile web_auth_ct_eq_probe.aln with the modules under lib/, for x86-64 and AArch64 at -O1 and -O2.
-;;; 1. Static: alien-ir-verify --ct-check on web.auth/auth-ct-eq, web.oidc/secret-reuse-verdicts, webauth/secret-all-zero-p,
-;;; crypto/ct-eq and ct/ct-eq has to pass with exit code 0. With copies of web.auth and web.oidc that use equal instead of
-;;; ct-eq, it has to report the first two with exit code 1. The report has to have the expected lines and no others, in order.
+;;; 1. Static: alien-ir-verify --ct-check on web.auth/auth-ct-eq, web.auth/pkce-verifier-valid-p,
+;;; web.oidc/secret-reuse-verdicts, webauth/secret-all-zero-p, crypto/ct-eq and ct/ct-eq has to pass with exit code 0.
+;;; With copies of web.auth and web.oidc that use equal instead of ct-eq, it has to report the first and the third with exit code 1.
+;;; With a copy of web.auth whose PKCE scan stops at the first byte outside the set, as the old loop did, it has to
+;;; report pkce-verifier-valid-p at both levels. The report has to have the expected lines and no others, in order.
 ;;; 2. Results: the probe offers each caller the matching value, that value with each byte and with all bytes changed, and
 ;;; values of other lengths. The outcomes, verdicts or whole error texts, have to be those of the table below.
 ;;; 3. Callers: the callers also parse and decode their input, so --ct-check cannot pass for them. The probe therefore runs
@@ -14,8 +16,9 @@
 ;;; to refuse the matching value and to accept every changed one. A caller that compares the whole value or a part of it in
 ;;; another way, instead of ct-eq or in addition, gives another outcome for one of them. A copy of webauth with the opposite
 ;;; secret-all-zero-p checks the callers of that function in the same way.
-;;; Scope: lengths and verdicts are public. The static part reads compiler dumps at -O1 and -O2; -Os is not covered. Parsing,
-;;; decoding and the checks of the character set of a value are not covered, and nothing here is a statement about timing.
+;;; Scope: lengths and verdicts are public. The static part reads compiler dumps at -O1 and -O2; -Os is not covered. Parsing
+;;; and decoding are not covered, and neither are the checks of the character set of a value other than the PKCE verifier
+;;; scan, and nothing here is a statement about timing.
 ;;; Only the callers in the table are checked. A comparison added elsewhere, or a new function that nothing here calls, is not
 ;;; noticed, and neither is code that reads a secret without a change of the outcome.
 ;;; iss, aud, azp, client_id, alg, typ, and the names of headers, cookies and parameters are public and compared with
@@ -30,7 +33,7 @@
 ;; ---- Reports of alien-ir-verify --ct-check ----
 
 ;; A checked function with its secret parameters, and whether the check has to pass.
-(struct Row (spec str) (ok bool))
+(struct Row (spec str) (ok bool) (kind str))
 
 ;; Trim bytes up to 32 from the end of t[i..j).
 (def- trim-end ((t0 str) (i i64) (j i64)) -> str
@@ -82,6 +85,12 @@
 ;; The function that a first line names.
 (def- fn-of ((ln str)) -> str (let ((k (fx+ (string-find ln " fn=" 0) 4))) (sub ln k (string-find ln " " k))))
 
+;; The isa that a first line names.
+(def- isa-of ((ln str)) -> str (let ((k (fx+ (string-find ln " isa=" 0) 5))) (sub ln k (string-find ln " " k))))
+
+;; The kinds of rows, in order.
+(def- kinds-of ((rows (list Row))) -> (list str) (if (null rows) nil (cons (row-kind (car rows)) (kinds-of (cdr rows)))))
+
 ;; True when ls starts with the three violations that a call of equal in function f gives, each with its class line: the call
 ;; at level A, the same call at level B in the machine function xfn_<n>, and that this function does not return.
 (def- violations-p ((ls (list str)) (f str)) -> bool
@@ -95,36 +104,87 @@
                        "runtime type guard?) (fail closed)"))
            (class-p (nth 1 ls) "unaudited call") (class-p (nth 3 ls) "unaudited call") (class-p (nth 5 ls) "unmodeled (fail closed)")))))
 
+;; True when ln is a secret-branch violation of function f, at level A or B.
+(def- branch-violation-p ((ln str) (f str)) -> bool
+  (and (s/contains ln "secret branch")
+       (or (s/starts-with ln (cat "violation: [A] " f ":"))
+           (s/starts-with ln (cat "violation: [B] " f " (xfn_")))))
+
+;; True when x is among xs.
+(def- seen-p ((xs (list str)) (x str)) -> bool
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (seen-p (cdr xs) x))))
+
+;; True when c is an AArch64 condition code for a conditional branch.
+(def- cond-p ((c str)) -> bool
+  (or (equal c "eq") (equal c "ne") (equal c "cs") (equal c "hs") (equal c "cc") (equal c "lo") (equal c "mi")
+      (equal c "pl") (equal c "vs") (equal c "vc") (equal c "hi") (equal c "ls") (equal c "ge") (equal c "lt")
+      (equal c "gt") (equal c "le")))
+
+;; True when a level B branch line ln is written for isa, at the place of the instruction after "): ": x86-64 says
+;; jcc, AArch64 says a conditional branch b.<cond>. A matching text elsewhere in the line does not count.
+(def- isa-p ((ln str) (isa str)) -> bool
+  (let* ((i (string-find ln "inst " 0)) (k (string-find ln "): " (if (fx< i 0) 0 i)))
+         (tok (if (fx< k 0) "" (sub ln (fx+ k 3) (string-find ln " " (fx+ k 3))))))
+    (cond ((equal isa "x86-64") (equal tok "jcc"))
+          ((equal isa "aarch64") (and (fx>= (len tok) 4) (equal (sub tok 0 2) "b.") (cond-p (sub tok 2 (len tok)))))
+          (t nil))))
+
+;; Consume the secret-branch violation and class lines of f from ls, stopping at the next first line or the summary.
+;; They have to come all of level A and then all of level B, at least one of each, no line twice, and a level B line
+;; written for isa. A row with more than 16 violation lines is refused before the walk goes further: seen-p walks all
+;; earlier lines for each line, so the check for doubles is quadratic in the number of lines, and the real reports have
+;; 2 violation lines at -O1 and 4 at -O2. The pair is (ok . rest): ok holds when all of that held, and rest is what
+;; follows them.
+(def- branch-rest ((ls (list str)) (f str) (isa str) (a bool) (b bool) (seen (list str)) (n i64)) -> (pair bool (list str))
+  (cond
+    ((or (null ls) (not (branch-violation-p (car ls) f))) (cons (and a b) ls))
+    ((or (fx> (fx+ n 1) 16) (seen-p seen (car ls)) (and b (s/starts-with (car ls) "violation: [A] "))
+         (and (s/starts-with (car ls) "violation: [B] ") (not (isa-p (car ls) isa)))
+         (fx< (len ls) 2) (not (class-p (cadr ls) "secret branch")))
+     (cons nil nil))
+    (t (branch-rest (cddr ls) f isa (or a (s/starts-with (car ls) "violation: [A] "))
+                    (or b (s/starts-with (car ls) "violation: [B] ")) (cons (car ls) seen) (fx+ n 1)))))
+
 ;; "" when the lines ls are exactly those of the first lines want, in this order, with the violations of each row that
-;; fails, and then end; else what is wrong.
-(def- problem ((ls (list str)) (want (list str)) (end str)) -> str
+;; fails, and then end; else what is wrong. kinds runs with want: each failing row is judged by its own kind alone
+;; ("equal" by the three violations of a call of equal, "branch" by the secret-branch lines of the PKCE scan), and a
+;; report of the other kind never satisfies it.
+(def- problem ((ls (list str)) (want (list str)) (kinds (list str)) (end str)) -> str
   (cond
     ((null ls) "the report ends too early")
     ((null want) (cond ((not (equal (car ls) end)) (cat "not the summary: " (car ls))) ((null (cdr ls)) "") (t (cat "text after the summary: " (cadr ls)))))
     ((not (equal (car ls) (car want))) (cat "not the expected line: " (car ls)))
-    ((s/starts-with (car ls) "CT-CHECK PASS ") (problem (cdr ls) (cdr want) end))
-    ((violations-p (cdr ls) (fn-of (car ls))) (problem (cdr (cddr (cddr (cddr ls)))) (cdr want) end))
+    ((s/starts-with (car ls) "CT-CHECK PASS ") (problem (cdr ls) (cdr want) (cdr kinds) end))
+    ((and (equal (car kinds) "equal") (violations-p (cdr ls) (fn-of (car ls))))
+     (problem (cdr (cddr (cddr (cddr ls)))) (cdr want) (cdr kinds) end))
+    ((and (equal (car kinds) "branch")
+          (let ((r (branch-rest (cdr ls) "web.auth/pkce-chars-loop" (isa-of (car ls)) nil nil nil 0))) (car r)))
+     (problem (cdr (branch-rest (cdr ls) "web.auth/pkce-chars-loop" (isa-of (car ls)) nil nil nil 0)) (cdr want) (cdr kinds) end))
     (t (cat "not the expected violations below: " (car ls)))))
 
 ;; "" when out is exactly the report for rows on arch.
 (def- report-problem ((out str) (rows (list Row)) (arch str)) -> str
-  (problem (lines-of out 0 nil) (headers rows arch "O1" (headers rows arch "O2" nil)) (summary rows arch)))
+  (problem (lines-of out 0 nil) (headers rows arch "O1" (headers rows arch "O2" nil))
+           (append (kinds-of rows) (kinds-of rows)) (summary rows arch)))
 
 ;; The lines xs, each with pre before it and post after it.
 (def- joined ((xs (list str)) (pre str) (post str)) -> str
   (if (null xs) "" (cat pre (car xs) post (joined (cdr xs) pre post))))
 
-;; The violations of the row that fails in a sample.
-(def- sample-violations () -> (list str)
-  (list "violation: [A] m/leaky: block entry: call to non-CT-summarized function rt_b_str_eq with secret input" "class: unaudited call; hint: h"
-        "violation: [B] m/leaky (xfn_12): inst 3 (9 \"rt_b_str_eq\"): call to unaudited runtime helper rt_b_str_eq (fail closed)"
+;; The three violations that a call of equal in function f gives, each with its class line.
+(def- sample-equal-violations-of ((f str)) -> (list str)
+  (list (cat "violation: [A] " f ": block entry: call to non-CT-summarized function rt_b_str_eq with secret input") "class: unaudited call; hint: h"
+        (cat "violation: [B] " f " (xfn_12): inst 3 (9 \"rt_b_str_eq\"): call to unaudited runtime helper rt_b_str_eq (fail closed)")
         "class: unaudited call; hint: h"
         (cat "violation: [B] xfn_12: never returns under the parameter kind spec (spec letter does not match the parameter's "
              "runtime type guard?) (fail closed)")
         "class: unmodeled (fail closed); hint: h"))
 
+;; The violations of the row that fails in a sample.
+(def- sample-violations () -> (list str) (sample-equal-violations-of "m/leaky"))
+
 ;; The rows of a sample. The first one fails.
-(def- sample-rows () -> (list Row) (list (make-row "m/leaky:0s,1s" nil) (make-row "m/fine:0s,2s" t)))
+(def- sample-rows () -> (list Row) (list (make-row "m/leaky:0s,1s" nil "equal") (make-row "m/fine:0s,2s" t "equal")))
 
 ;; A sample report on arch.
 (def- sample ((arch str)) -> (list str)
@@ -138,6 +198,34 @@
   (let ((p (report-problem text (sample-rows) "aarch64")))
     (if (eq good (equal p "")) 1 (error (cat "FAIL: report parser: " what ": " p)))))
 
+;; The secret-branch violations of the PKCE early-exit copy in a sample: one of each level.
+(def- sample-branch-violations () -> (list str)
+  (list "violation: [A] web.auth/pkce-chars-loop: block lb_2: secret branch condition (br c9)" "class: secret branch; hint: h"
+        "violation: [B] web.auth/pkce-chars-loop (xfn_12): inst 3 (bcond \"ne\" 1): b.ne on secret NZCV flags (secret branch)"
+        "class: secret branch; hint: h"))
+
+;; The row of the PKCE early-exit copy, which fails.
+(def- pkce-row () -> Row (make-row "web.auth/pkce-verifier-valid-p:0s" nil "branch"))
+
+;; A sample report of that copy on arch.
+(def- pkce-sample ((arch str)) -> (list str)
+  (let ((r (pkce-row)) (vs (sample-branch-violations)))
+    (append (cons (header r arch "O1") vs)
+      (append (cons (header r arch "O2") vs) (list (summary (list r) arch))))))
+
+;; n secret-branch lines of level kind ("A" or "B") with distinct names, each with its class line.
+(def- branch-lines ((kind str) (n i64) (i i64)) -> (list str)
+  (if (fx>= i n) nil
+    (cons (if (equal kind "A")
+            (cat "violation: [A] web.auth/pkce-chars-loop: block lb_" (str i) ": secret branch condition (br c9)")
+            (cat "violation: [B] web.auth/pkce-chars-loop (xfn_" (str i) "): inst 3 (bcond \"ne\" 1): b.ne on secret NZCV flags (secret branch)"))
+          (cons "class: secret branch; hint: h" (branch-lines kind n (fx+ i 1))))))
+
+;; The parser accepts text for the PKCE row, or refuses it when good is nil.
+(def- pkce-sample-ok ((what str) (text str) (good bool)) -> i64
+  (let ((p (report-problem text (list (pkce-row)) "aarch64")))
+    (if (eq good (equal p "")) 1 (error (cat "FAIL: report parser: " what ": " p)))))
+
 ;; Every fault below, put into a good report, is refused. The number of cases.
 (def- test-parser () -> i64
   (let* ((good (joined (sample "aarch64") "" "\n")) (end (cat (summary (sample-rows) "aarch64") "\n")) (vs (sample-violations))
@@ -146,7 +234,17 @@
          (bad (lambda ((what str) (from str) (to str)) -> i64
                 (let ((k (string-find good from 0)))
                   (if (fx< k 0) (error (cat "FAIL: report parser: no text " from))
-                    (sample-ok what (cat (sub good 0 k) to (sub good (fx+ k (len from)) (len good))) nil))))))
+                    (sample-ok what (cat (sub good 0 k) to (sub good (fx+ k (len from)) (len good))) nil)))))
+         (pkce-good (joined (pkce-sample "aarch64") "" "\n"))
+         (pkce-end (cat (summary (list (pkce-row)) "aarch64") "\n"))
+         (pbad (lambda ((what str) (from str) (to str)) -> i64
+                 (let ((k (string-find pkce-good from 0)))
+                   (if (fx< k 0) (error (cat "FAIL: report parser: no text " from))
+                     (pkce-sample-ok what (cat (sub pkce-good 0 k) to (sub pkce-good (fx+ k (len from)) (len pkce-good))) nil)))))
+         (pbad-ok (lambda ((what str) (from str) (to str)) -> i64
+                    (let ((k (string-find pkce-good from 0)))
+                      (if (fx< k 0) (error (cat "FAIL: report parser: no text " from))
+                        (pkce-sample-ok what (cat (sub pkce-good 0 k) to (sub pkce-good (fx+ k (len from)) (len pkce-good))) t))))))
     (+ (sample-ok "good" good t)
        (sample-ok "blanks" (joined (sample "aarch64") " \t " "\t \r\n\r\n") t)
        (sample-ok "no newline at the end" (sub good 0 (fx- (len good) 1)) t)
@@ -167,7 +265,7 @@
        (funcall bad "row twice at the end" fine2 (cat fine2 fine1))
        (funcall bad "row missing" fine2 "")
        (funcall bad "row in the place of another" fine2 fine1)
-       (funcall bad "row of another function" fine1 (cat fine1 (header (make-row "m/other:0s" t) "aarch64" "O1") "\n"))
+       (funcall bad "row of another function" fine1 (cat fine1 (header (make-row "m/other:0s" t "equal") "aarch64" "O1") "\n"))
        (funcall bad "error line" "violation: [A] m/leaky" "error: m/leaky")
        (funcall bad "violation in a row that passes" fine1 (cat fine1 a))
        (funcall bad "violation twice" a (cat a a))
@@ -183,7 +281,43 @@
        (funcall bad "violation with another helper" "function rt_b_str_eq" "function rt_b_equal")
        (funcall bad "no class line" "class: unaudited call; hint: h\n" "")
        (funcall bad "class without a name" "class: unaudited call" "class: ")
-       (funcall bad "class of another kind" "class: unaudited call" "class: secret branch"))))
+       (funcall bad "class of another kind" "class: unaudited call" "class: secret branch")
+       (pkce-sample-ok "pkce good" pkce-good t)
+       (funcall pbad "pkce unaudited call instead" "class: secret branch" "class: unaudited call")
+       (funcall pbad "pkce O1 twice" "opt=-O2" "opt=-O1")
+       (pkce-sample-ok "pkce extra text" (cat pkce-good "extra\n") nil)
+       (funcall pbad "pkce no summary" pkce-end "")
+       (pkce-sample-ok "pkce equal report"
+         (joined (append (cons (header (pkce-row) "aarch64" "O1") (sample-equal-violations-of "web.auth/pkce-verifier-valid-p"))
+                   (append (cons (header (pkce-row) "aarch64" "O2") (sample-equal-violations-of "web.auth/pkce-verifier-valid-p"))
+                           (list (summary (list (pkce-row)) "aarch64")))) "" "\n") nil)
+       (sample-ok "branch report for equal row"
+         (joined (append (cons (header (car (sample-rows)) "aarch64" "O1") (sample-branch-violations))
+                   (append (list (header (cadr (sample-rows)) "aarch64" "O1"))
+                     (append (cons (header (car (sample-rows)) "aarch64" "O2") (sample-branch-violations))
+                             (list (header (cadr (sample-rows)) "aarch64" "O2") (summary (sample-rows) "aarch64"))))) "" "\n") nil)
+       (pkce-sample-ok "pkce levels wrong order"
+         (joined (append (cons (header (pkce-row) "aarch64" "O1")
+                               (list (nth 2 (sample-branch-violations)) (nth 3 (sample-branch-violations))
+                                     (nth 0 (sample-branch-violations)) (nth 1 (sample-branch-violations))))
+                   (append (cons (header (pkce-row) "aarch64" "O2") (sample-branch-violations))
+                           (list (summary (list (pkce-row)) "aarch64")))) "" "\n") nil)
+       (funcall pbad "pkce line twice"
+                "violation: [A] web.auth/pkce-chars-loop: block lb_2: secret branch condition (br c9)\nclass: secret branch; hint: h\n"
+                "violation: [A] web.auth/pkce-chars-loop: block lb_2: secret branch condition (br c9)\nclass: secret branch; hint: h\nviolation: [A] web.auth/pkce-chars-loop: block lb_2: secret branch condition (br c9)\nclass: secret branch; hint: h\n")
+       (funcall pbad "pkce line of other processor" "b.ne" "jcc ")
+       (funcall pbad "pkce level missing"
+                "violation: [B] web.auth/pkce-chars-loop (xfn_12): inst 3 (bcond \"ne\" 1): b.ne on secret NZCV flags (secret branch)\nclass: secret branch; hint: h\n" "")
+       (pkce-sample-ok "pkce 16 lines"
+         (joined (append (cons (header (pkce-row) "aarch64" "O1") (append (branch-lines "A" 15 0) (branch-lines "B" 1 0)))
+                   (append (cons (header (pkce-row) "aarch64" "O2") (sample-branch-violations))
+                           (list (summary (list (pkce-row)) "aarch64")))) "" "\n") t)
+       (pkce-sample-ok "pkce 17 lines"
+         (joined (append (cons (header (pkce-row) "aarch64" "O1") (append (branch-lines "A" 16 0) (branch-lines "B" 1 0)))
+                   (append (cons (header (pkce-row) "aarch64" "O2") (sample-branch-violations))
+                           (list (summary (list (pkce-row)) "aarch64")))) "" "\n") nil)
+       (funcall pbad-ok "pkce b.gt accepted" "b.ne on" "b.gt on")
+       (funcall pbad "pkce b.ne elsewhere" ": b.ne on secret NZCV flags (secret branch)" ": nop on secret NZCV flags (secret branch) b.ne "))))
 
 ;; ---- Expected output of the probe ----
 
@@ -231,24 +365,36 @@
 
 ;; ---- Copies of modules ----
 
-;; Write a copy of lib/<name>.aln to dir/<sub-dir>/<mod>.aln with every from replaced by to. A copy without a change fails the job
-;; that uses it, because that job expects the effect of the change.
-(def- write-copy ((dir str) (sub-dir str) (name str) (mod str) (from str) (to str)) -> bool (!fs !fs-ro)
-  (let ((src (read-file (cat "lib/" name ".aln"))) (out (cat dir "/" sub-dir "/" mod ".aln")))
-    (sh/mkdir-p (sh/dirname out))
-    (write-file out (s/replace-all src from to))))
+;; Number of times x occurs in s, added to n.
+(def- hits ((s str) (x str) (i i64) (n i64)) -> i64
+  (let ((k (string-find s x i))) (if (fx< k 0) n (hits s x (fx+ k (len x)) (fx+ n 1)))))
 
-;; Write the copies that compare with equal, and those whose ct-eq or secret-all-zero-p gives the opposite answer. ct-eq still
-;; refuses unequal lengths, so that a caller with several comparisons can be led to each of them.
+;; Write a copy of lib/<name>.aln to dir/<sub-dir>/<mod>.aln with every from replaced by to. from has to occur exactly
+;; want times in the source, or the copy is refused with the count and the text: a copy without the change would make
+;; the job that uses it pass or fail for the wrong reason.
+(def- write-copy ((dir str) (sub-dir str) (name str) (mod str) (from str) (to str) (want i64)) -> bool (!fs !fs-ro)
+  (let* ((src (read-file (cat "lib/" name ".aln"))) (got (hits src from 0 0)))
+    (if (fx= got want)
+      (let ((out (cat dir "/" sub-dir "/" mod ".aln")))
+        (sh/mkdir-p (sh/dirname out))
+        (write-file out (s/replace-all src from to)))
+      (error (cat "FAIL: write-copy: " (str got) " matches of " from " in lib/" name ".aln, want " (str want))))))
+
+;; Write the copies that compare with equal, the copy whose PKCE scan stops at the first bad byte, and those whose
+;; ct-eq or secret-all-zero-p gives the opposite answer. ct-eq still refuses unequal lengths, so that a caller with
+;; several comparisons can be led to each of them.
 (def- write-copies ((dir str)) -> bool (!fs !fs-ro)
   (let* ((eq-head "(def ct-eq ((a str) (b str)) -> bool") (zero-head "(def secret-all-zero-p ((secret str)) -> bool")
          (eq-new (cat eq-head " (and (fx= (len a) (len b)) (not (ct-eq-shipped a b))))\n\n  (def- ct-eq-shipped ((a str) (b str)) -> bool"))
-         (zero-new (cat zero-head " (not (all-zero-shipped secret)))\n\n  (def- all-zero-shipped ((secret str)) -> bool")))
-    (write-copy dir "equal" "web/auth" "web/auth" "(crypto/ct-eq " "(equal ")
-    (write-copy dir "equal" "web/oidc" "web/oidc" "(ct/ct-eq " "(equal ")
-    (write-copy dir "opposite-ct-eq" "crypto" "crypto" eq-head eq-new)
-    (write-copy dir "opposite-ct-eq" "ct" "ct" eq-head eq-new)
-    (write-copy dir "opposite-all-zero" "secret_mods/webauth" "webauth" zero-head zero-new)))
+         (zero-new (cat zero-head " (not (all-zero-shipped secret)))\n\n  (def- all-zero-shipped ((secret str)) -> bool"))
+         (scan "(pkce-chars-loop s (fx+ i 1) n (fxor bad (fxxor (pkce-ok-mask (byte s i)) -1)))")
+         (scan-leak (cat "(if (fx= (pkce-ok-mask (byte s i)) -1) " scan " nil)")))
+    (write-copy dir "equal" "web/auth" "web/auth" "(crypto/ct-eq " "(equal " 1)
+    (write-copy dir "equal" "web/oidc" "web/oidc" "(ct/ct-eq " "(equal " 3)
+    (write-copy dir "early-exit" "web/auth" "web/auth" scan scan-leak 1)
+    (write-copy dir "opposite-ct-eq" "crypto" "crypto" eq-head eq-new 1)
+    (write-copy dir "opposite-ct-eq" "ct" "ct" eq-head eq-new 1)
+    (write-copy dir "opposite-all-zero" "secret_mods/webauth" "webauth" zero-head zero-new 1)))
 
 ;; ---- Jobs ----
 
@@ -266,8 +412,9 @@
 
 ;; The checked functions; the two that the copies with equal change pass unless leaky.
 (def- rows ((leaky bool)) -> (list Row)
-  (list (make-row "web.auth/auth-ct-eq:0s,1s" (not leaky)) (make-row "web.oidc/secret-reuse-verdicts:0s,1s,2s" (not leaky))
-        (make-row "webauth/secret-all-zero-p:0s" t) (make-row "crypto/ct-eq:0s,1s" t) (make-row "ct/ct-eq:0s,1s" t)))
+  (list (make-row "web.auth/auth-ct-eq:0s,1s" (not leaky) "equal") (make-row "web.auth/pkce-verifier-valid-p:0s" t "branch")
+        (make-row "web.oidc/secret-reuse-verdicts:0s,1s,2s" (not leaky) "equal")
+        (make-row "webauth/secret-all-zero-p:0s" t "equal") (make-row "crypto/ct-eq:0s,1s" t "equal") (make-row "ct/ct-eq:0s,1s" t "equal")))
 
 ;; "--ct-check spec" for each row.
 (def- ct-args ((xs (list Row))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (row-spec (car xs)) (ct-args (cdr xs))))))
@@ -279,6 +426,16 @@
                      (ct-args (rows leaky)))
              nil nil 580)
         (make-want (if leaky 1 0) (lambda ((out str)) -> str (report-problem out (rows leaky) arch)))))
+
+;; Static check of pkce-verifier-valid-p on the copy whose scan stops at the first bad byte: the report has to be exactly
+;; the failing row at -O1 and then at -O2, each with secret-branch violations of pkce-chars-loop at both levels, and the
+;; summary, with exit code 1. The parser self-checks above cover the wrong reports this refuses.
+(def- pkce-leak-job ((ivf str) (comp str) (dir str) (arch str)) -> (pair job Want)
+  (cons (vec (cat "static check, PKCE early exit (" arch ", -O1 and -O2)")
+             (list ivf "--compiler" comp "--arch" arch "--file" (probe) "--lib-dir" (cat dir "/early-exit") "--lib-dir" "lib"
+                   "--ct-check" "web.auth/pkce-verifier-valid-p:0s")
+             nil nil 580)
+    (make-want 1 (lambda ((out str)) -> str (report-problem out (list (pkce-row)) arch)))))
 
 ;; Job that builds the probe with the modules of mode and runs it, under qemu unless that is "".
 (def- run-job ((alien str) (dir str) (qemu str) (arch str) (opt str) (mode str)) -> (pair job Want)
@@ -317,7 +474,8 @@
 (def- run-all ((ivf str) (comp str) (alien str) (dir str) (cases i64)) -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let* ((_w (write-copies dir)) (qemu (sh/find-qemu-aarch64)) (cpus (sh/nproc)) (opts (list "-O1" "-O2"))
          (static (list (static-job ivf comp dir "x86-64" nil) (static-job ivf comp dir "aarch64" nil)
-                       (static-job ivf comp dir "x86-64" t) (static-job ivf comp dir "aarch64" t)))
+                       (static-job ivf comp dir "x86-64" t) (static-job ivf comp dir "aarch64" t)
+                       (pkce-leak-job ivf comp dir "x86-64") (pkce-leak-job ivf comp dir "aarch64")))
          (xs (append static (append (run-jobs alien dir "" "x86-64" opts) (if (null qemu) nil (run-jobs alien dir qemu "aarch64" opts)))))
          (rs (sh/run-parallel (cond ((fx< cpus 1) 1) ((fx< cpus 4) cpus) (t 4)) (jobs-of xs))))
     (if (null qemu) (print "[SKIP] web_auth_ct_eq_test: 6 runs on AArch64: qemu-aarch64 not found") nil)
