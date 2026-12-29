@@ -1,7 +1,9 @@
 ;;; Pure end-to-end tests for reopening a synced database after a nullable column was added (sync_persist and
 ;;; step_core open path). A device keeps its files on the fault-injecting store; writes, checkpoints, rotations and
 ;;; opens go through the ADMQ core state machine, migrations through an engine-level session, as in an app.
-;;; Every case fails without migrations in the register replay, except that cases named "control" may pass.
+;;; Migration cases fail without migrations in the register replay, except that cases named "control"
+;;; may pass. Group 9 (schema_reopen_admission.aln) checks open admission separately, with labeled
+;;; checks on a migrated database, and does not go through register replay.
 ;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else the 1-based failing group index.
 ;;; Topic checks live beside this file in schema_reopen_*.aln.
 
@@ -12,6 +14,7 @@
 (import schema_reopen_sync :only (sync-cases))
 (import schema_reopen_crash :only (crash-cases))
 (import schema_reopen_damaged :only (damaged-cases))
+(import schema_reopen_admission :only (admission-cases))
 
 ;; Run every group.
 (def main () -> i64
@@ -20,6 +23,7 @@
              (3 (other-cases))
              (7 (refused-cases))
              (8 (extend-cases))
+             (9 (admission-cases))
              (4 (sync-cases))
              (5 (crash-cases))
              (6 (damaged-cases))
