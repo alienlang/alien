@@ -28,7 +28,7 @@
            (tb (i32-vec-make 4096 0))
            ;; Tight budget 19380 leaves 500 after streaming -> consolidate-clusters! must fail closed (< 1344).
            (mr-tight (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 19380))
-           ;; Budget 6081 exhausts inside meta-flush-tx! on band 0 tile 1 (rem1 = -1343); empty LUT traps any best-cluster! call.
+           ;; Budget 6081 exhausts inside meta-flush-tx! on band 0 tile 1 (rem1 = -1343); empty LUT traps any best-cluster call.
            (mr-flush (weh/build-meta-huff-opts "" ta tb 4096 64 64 0 5 1 6081))
            (mr-full (weh/build-meta-huff-opts lut ta tb 4096 64 64 0 5 100000 10000000))
            ;; 4096x1 flat image: budget 37000 passes preflight & LZ77, then exhausts during sim-cc-loop! match span!
