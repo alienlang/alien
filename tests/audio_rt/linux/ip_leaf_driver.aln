@@ -54,7 +54,11 @@
     ((and (= (mul-ovf 4294967296 4294967296) 1) (= (mul-ovf 4294967296 4294967295) 0)) 20)
     ((and (= (mul-ovf -1 1) 0) (= (mul-ovf 0 -1) 0)) 21)
     ((and (= (chk-bounds 4 8 32) 1) (= (chk-bounds 5 8 32) 0) (= (chk-bounds -1 2 100) 0)
-          (= (chk-bounds 4294967296 4294967296 100) 0)) 8)))
+          (= (chk-bounds 4294967296 4294967296 100) 0)) 8)
+    ;; UINT64_MAX is a valid capacity, not a signed negative. A true zero fits; a product that wraps to zero does not.
+    ((and (= (chk-bounds 1 1 -1) 1) (= (chk-bounds -1 1 32) 0)
+          (= (chk-bounds 0 -1 0) 1) (= (chk-bounds 1 1 0) 0)
+          (= (chk-bounds 4294967296 4294967296 0) 0)) 27)))
 
 ;; The three-state init gate, the saturating callback depth, and the trap decision.
 (def- check-state ((st int)) -> i64 !ffi
@@ -62,6 +66,8 @@
     ((and (= (init-ready st 8) 0) (= (init-try st 8) 0)) 9)
     ((and (= (init-try st 8) 1) (= (init-ready st 8) 0) (= (init-finish st 8) 0)) 10)
     ((and (= (init-ready st 8) 1) (= (init-try st 8) 2)) 11)
+    ;; The same ready word must be rejected when its slice is shorter than the eight-byte atomic gate.
+    ((and (= (init-ready st 8) 1) (= (init-ready st 7) 0) (= (init-ready st 0) 0)) 28)
     ((and (= (depth-step 0 1) 1) (= (depth-step 0 -1) 0) (= (depth-step 2 0) 1)) 12)
     ((and (= (depth-step 2147483647 1) 2147483647) (= (depth-step 2147483646 1) 2147483647)) 22)
     ((and (= (should-trap 1 0) 1) (= (should-trap 1 1) 0) (= (should-trap 0 0) 0)) 13)))
