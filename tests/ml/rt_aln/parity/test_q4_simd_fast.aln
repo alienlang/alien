@@ -884,6 +884,73 @@
             (lambda ((n i64)) -> i64
             (each '(1 3 32 45 513)
               (lambda ((k i64)) -> i64 (raises-none l (setup g (car c) q4 (cadr c) m n k nil nil) flags)))))))))))))
+
+;; Small x with an infinite or NaN scale must take the f64 row, not the SIMD sum. With x = 2^-10 and k = 1,
+;; scale_room is 258 for Q4_0, so a scale exponent of 255 would pass the pre-check and the padded lanes would form
+;; 0 * infinity, a spurious NaN that also raises FE_INVALID. In a full block with one zero weight the block sum is
+;; still nonzero, so the SIMD sum times the scale gives +Inf while the exact row is NaN (0 * infinity per element).
+;; Every non-finite scale must give the exact f64 result with no flag, in both weight formats and both scale widths.
+;; Finite controls with the same small x give the exact finite product, so finite values are unchanged. A single exact
+;; term gives the same bits on either path, so these controls check values only; that the finite fast path is still
+;; taken follows from exponent 254 being at most the capped room, and from the unchanged GEMV speed.
+(def- scale-room-case ((l Lib) (g Mem) (flags i64) (q4 bool) (wide i64) (e i64) (scale i64) (want i64) (label str)) -> i64 (!ffi !dyn)
+  (let ((x (fill-sparse g 'gemv q4 wide 1 scale 0 (list (list 0 (pow2 e) 1)))))
+    (check (fx= (invoke l x) 0) (cat label " status"))
+    (check-bits (rb (call-c x) 0) want label)
+    (raises-none l x flags)))
+;; Sparse entries for depths [p, k) with operand 2^e and weight 1 except depth z = 0 (z = -1 for none).
+(def- room-entries ((k i64) (e i64) (z i64) (p i64)) -> (list (list any))
+  (if (fx>= p k) nil (cons (list p (pow2 e) (if (fx= p z) 0 1)) (room-entries k e z (fx+ p 1)))))
+;; One multi-block GEMV row: all x = 2^e, all weights 1 except depth z = 0, all blocks base-scale except block
+;; bad-block = bad-scale (bits of the column wide). bad-block = -1 means uniform base-scale. When clean is set the
+;; row raises no flag; a zero weight with an infinite scale is a genuine 0 * infinity, so it checks bits only.
+(def- room-block-case ((l Lib) (g Mem) (flags i64) (q4 bool) (wide i64) (k i64) (e i64) (base-scale i64)
+                       (bad-block i64) (bad-scale i64) (z i64) (want i64) (clean bool) (label str)) -> i64 (!ffi !dyn)
+  (let* ((x (fill-sparse g 'gemv q4 wide k base-scale 0 (room-entries k e z 0))) (bb (block-bytes q4 wide)))
+    (if (fx>= bad-block 0)
+      (if (fx= wide 1) (wbits (fx+ (call-w x) (fx* bad-block bb)) bad-scale)
+        (ffi-write-u16 (call-w x) (fx* bad-block bb) bad-scale))
+      0)
+    (check (fx= (invoke l x) 0) (cat label " status"))
+    (check-bits (rb (call-c x) 0) want label)
+    (if clean (raises-none l x flags) 0)))
+;; Every weight format and scale width with small x and non-finite scales, plus finite fast-path controls.
+(def- scale-room-cases ((l Lib) (g Mem)) -> i64 (!ffi !dyn !exec)
+  (let ((flags (FLAGS)))
+    (each (list t nil)
+      (lambda ((q4 bool)) -> i64
+      (each (list 0 1)
+        (lambda ((wide i64)) -> i64
+        (let ((inf (if (fx= wide 1) 2139095040 31744)) (minus-inf (if (fx= wide 1) 4286578688 64512))
+              (nan (if (fx= wide 1) 2143289344 32256)) (one (if (fx= wide 1) 1065353216 15360)))
+          (scale-room-case l g flags q4 wide -10 inf 2139095040 (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "+Inf scale, x=2^-10"))
+          (scale-room-case l g flags q4 wide -10 minus-inf 4286578688 (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "-Inf scale, x=2^-10"))
+          (scale-room-case l g flags q4 wide -10 nan -1 (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "NaN scale, x=2^-10"))
+          (scale-room-case l g flags q4 wide -100 inf 2139095040 (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "+Inf scale, x=2^-100"))
+          (scale-room-case l g flags q4 wide -100 minus-inf 4286578688 (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "-Inf scale, x=2^-100"))
+          (scale-room-case l g flags q4 wide -100 nan -1 (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "NaN scale, x=2^-100"))
+          (scale-room-case l g flags q4 wide -10 one (pow2-bits -10) (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "finite scale 1, x=2^-10"))
+          (scale-room-case l g flags q4 wide -100 one (pow2-bits -100) (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "finite scale 1, x=2^-100"))
+          (if (fx= wide 1) (scale-room-case l g flags q4 wide -10 2130706432 (pow2-bits 117) (cat (if q4 "Q4_0 " "Q8_0 ") "binary32 scale 2^127, x=2^-10")) 0)
+          (room-block-case l g flags q4 wide 32 -40 inf -1 inf 0 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "+Inf k=32, x=2^-40"))
+          (room-block-case l g flags q4 wide 32 -40 minus-inf -1 minus-inf 0 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "-Inf k=32, x=2^-40"))
+          (room-block-case l g flags q4 wide 32 -40 nan -1 nan 0 -1 t (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "NaN k=32, x=2^-40"))
+          (room-block-case l g flags q4 wide 32 -100 inf -1 inf 0 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "+Inf k=32, x=2^-100"))
+          (room-block-case l g flags q4 wide 32 -100 minus-inf -1 minus-inf 0 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "-Inf k=32, x=2^-100"))
+          (room-block-case l g flags q4 wide 32 -100 nan -1 nan 0 -1 t (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "NaN k=32, x=2^-100"))
+          (room-block-case l g flags q4 wide 33 -40 one 0 inf 0 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "+Inf in block 0, k=33, x=2^-40"))
+          (room-block-case l g flags q4 wide 33 -40 one 0 minus-inf 0 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "-Inf in block 0, k=33, x=2^-40"))
+          (room-block-case l g flags q4 wide 33 -40 one 0 nan 0 -1 t (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "NaN in block 0, k=33, x=2^-40"))
+          (room-block-case l g flags q4 wide 33 -40 one 1 inf -1 2139095040 t (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "+Inf in tail, k=33, x=2^-40"))
+          (room-block-case l g flags q4 wide 33 -40 one 1 minus-inf -1 4286578688 t (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "-Inf in tail, k=33, x=2^-40"))
+          (room-block-case l g flags q4 wide 33 -40 one 1 nan -1 -1 t (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "NaN in tail, k=33, x=2^-40"))
+          (room-block-case l g flags q4 wide 4129 -40 one 0 inf 0 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "+Inf in block 0, k=4129, x=2^-40"))
+          (room-block-case l g flags q4 wide 4129 -40 one 0 minus-inf 0 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "-Inf in block 0, k=4129, x=2^-40"))
+          (room-block-case l g flags q4 wide 4129 -40 one 0 nan 0 -1 t (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "NaN in block 0, k=4129, x=2^-40"))
+          (room-block-case l g flags q4 wide 4129 -40 one 128 inf 4096 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "+Inf in last full block, k=4129, x=2^-40"))
+          (room-block-case l g flags q4 wide 4129 -40 one 128 minus-inf 4096 -1 nil (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "-Inf in last full block, k=4129, x=2^-40"))
+          (room-block-case l g flags q4 wide 4129 -40 one 128 nan 4096 -1 t (cat (if q4 "Q4_0 " "Q8_0 ") (if (fx= wide 1) "binary32 " "binary16 ") "NaN in last full block, k=4129, x=2^-40")))))))))
+
 ;; Number of f32 values [i, n) at p that are not 0.
 (def- count-nonzero ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
   (if (fx= i n) acc (count-nonzero p (fx+ i 1) n (if (f64= (rf p i) 0.0) acc (fx+ acc 1)))))
@@ -1192,6 +1259,8 @@
     (print "[PASS] all 65536 binary16 scales")
     (special-cases l g)
     (print "[PASS] subnormal, huge, infinite and NaN scales and operands; weights past k never matter")
+    (scale-room-cases l g)
+    (print "[PASS] small x with infinite or NaN scales takes the f64 row, finite values unchanged")
     (range-cases l g)
     (print "[PASS] products that leave the f32 range on the way to a finite result")
     (let ((count (fx+ (sweep l g '(1 2 3 5) '(1 2 3 4 5 9) '(1 2 3 4 5 31 32 33 63 65 97 130) 0)

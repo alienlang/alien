@@ -414,11 +414,13 @@
 ;; Largest exponent field that a row's scales may have for f32 sums to be safe, or -1 when none is. With exponent fields
 ;; ex and es, |x| < 2^(ex - 126) and |scale| < 2^(es - 126), and a weight is at most 2^wb. A lane adds 8 products per
 ;; block, which stay below 2^127 when ex + wb <= 250. The whole row, k <= 2^kb terms, stays below 2^126 when
-;; ex + es + wb + kb <= 378. The gap up to 2^128 covers rounding, fused or not.
+;; ex + es + wb + kb <= 378. The gap up to 2^128 covers rounding, fused or not. The result is capped at 254, because
+;; exponent 255 is an infinity or a NaN, which must always take the f64 row, and no finite scale exceeds 254.
 (def- scale_room ((x (ptr f32)) (k i64) (q4 i64)) -> i64
   (let ((ex i64 (call-leaf peak x k)) (wb i64 (if (= q4 1) 3 7)) (kb i64 0))
     (while (< (shl 1 kb) k) (set! kb (+ kb 1)))
-    (return (if (> (+ ex wb) 250) -1 (- (- (- 378 ex) wb) kb)))))
+    (let ((room i64 (if (> (+ ex wb) 250) -1 (- (- (- 378 ex) wb) kb))))
+      (return (if (> room 254) 254 room)))))
 
 ;; Sums x * (scale * weight) over the k weights of the row at byte `off` in f64, whose range every term fits, and
 ;; rounds once. s is the first scale slot of ws.
