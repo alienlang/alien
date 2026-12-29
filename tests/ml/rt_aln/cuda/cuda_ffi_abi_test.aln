@@ -618,6 +618,10 @@
   (let ((bad (lambda ((n i64)) -> str
                (cat (if (>= n 6) "-1 ERR_SHAPE" "-1 ERR_INVALID_ARG") " wgmma_jagged_attn_fwd invalid descriptor ("
                     (str n) ")"))))
+    (cons (same "attention refuses overflowing heads without rows"
+                (outcome (read-RtFfiWgmmaJaggedAttnDesc
+                           (make-AbiBytes (top) (edit (zero-bytes 128) (list (e8 88 144115188075855872) (e8 96 1) (e4 104 128)))) (top)))
+                (bad 6))
     (run-cases "attention"
       (edit (zero-bytes 128) (list (e8 56 2) (e8 64 10) (e8 72 12) (e8 80 6) (e8 88 8) (e8 96 4) (e4 104 128)
                                    (e4 112 1065353216) (e4 116 1065353216)))
@@ -652,7 +656,7 @@
             (c (bad 7) (list (e8 56 268435456) (e8 80 1)))
             (c "OK" (list (e8 56 2147483647) (e8 88 1) (e8 96 1)))
             (c "OK" (list (e8 56 268435455)))
-            (c (bad 7) (list (e8 56 268435456)))))))
+            (c (bad 7) (list (e8 56 268435456))))))))
 
 ;; Grouped GEMM: every rule and its limits.
 (def- gemm-checks () -> (list str)
@@ -740,6 +744,8 @@
               (c b1 (list (e4 28 2147483649)))
               (c b1 (list (e4 0 1602224128) (e4 16 1602224128))) (c "OK" (list (e4 0 1602224128) (e4 16 1593835520)))
               (c b1 (list (e4 0 2139095039) (e4 16 1065353217))) (c "OK" (list (e4 0 2139095039) (e4 16 one)))))
+      (list (same "adam refuses a negative weight decay"
+                  (outcome (read-RtFfiAdamClippyOpts (make-AbiBytes (top) (edit (sub base 0 40) (list (e4 16 3204448256)))) (top))) b1))
       (run-cases "adam v3" base (lambda ((m AbiBytes) (p int)) -> str (outcome (read-RtFfiAdamClippyV3Opts m p)))
         (list (c "OK" nil) (c "OK" (list (e4 40 1))) (c b3 (list (e4 40 2))) (c b3 (list (e4 44 1)))
               (c b3 (list (e8 32 0))) (c b3 (list (e4 28 nan)))))

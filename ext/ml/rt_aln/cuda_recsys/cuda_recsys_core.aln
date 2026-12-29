@@ -565,12 +565,6 @@
   ;; Opaque handle of a tensor argument, 0 when absent.
   (def t-handle ((a any)) -> any (if (t-present? a) (tensorslot-handle (targ-slot a)) 0))
 
-  ;; Allocated bytes behind a tensor argument.
-  (def- t-alloc ((a any)) -> any (if a (targ-alloc a) 0))
-
-  ;; Larger of two exact integers.
-  (def- max-of ((a any) (b any)) -> any (if (> a b) a b))
-
   ;; Builds a pointer kernel parameter.
   (def p-ptr ((v any)) -> any (list 'ptr v))
 

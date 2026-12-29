@@ -352,8 +352,8 @@
 (def- launch-pins () -> (list any)
   (list
     (cons "cuda_attn/cuda_attn_flash" "f8c47d786d54c4a2f466aaf7b91cdd025aa69da81b347e4bd3928b87a77440f2")
-    (cons "cuda_attn/cuda_attn_ops" "fee9948c60e7f2df6c456487713ab095e76e5bca3cc4d94340778fa445f51d81")
-    (cons "cuda_attn/cuda_attn_ctx" "125c1c0ec93763b7d2ccb899d44f48d65df24ca3adefdaccf1b4b566c1d9e87b")
+    (cons "cuda_attn/cuda_attn_ops" "9bff0f0f4923c78e5f0f1e7573f652f5803478d0594c7054cbab5ae515fe2c3b")
+    (cons "cuda_attn/cuda_attn_ctx" "e5a37bd2cf753cb0d5d16318eaa5a6ddb238b4dbec0d5180e3d81d86219f1422")
     (cons "hopper/hopper_wgmma_tma" "5e9be543acb0fd7ecd51c37c022ceb2ffff2b5ff23b1c386ef5b3dea4c2e5ade")))
 
 ;; Record the exact function attributes, including kernels that only loaded.

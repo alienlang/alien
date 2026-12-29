@@ -11,7 +11,7 @@
   (import cuda_awq_gptq :as g)
   (import cuda_awq_plan :as p)
   (import str :as s)
-  (export Mock mock-counts mock-live mock-hosts mock-events mock-log run-text run-lines World world-rt world-out world-with-out
+  (export Mock mock-counts mock-live mock-hosts mock-events mock-log mock-sigs run-text run-lines World world-rt world-out world-with-out
           world-with-rt new-world with-faults calm fnv)
 
   ;; mem maps segment starts to bytes. live holds allocated device addresses, hosts staging buffers with their contents and
