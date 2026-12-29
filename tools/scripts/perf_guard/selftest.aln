@@ -514,6 +514,21 @@
   ;; Builds a synthetic config map for test-solo-stage2.
   (def- mk-stage2-cfg ((td str) (work str) (comp str) (rss-h str) (tb str) (cs (list any))) -> any (map "root" td "work" work "compiler" comp "stage2" t "reps" 3
          "perf" nil "perf-full" nil "perf-bin" "" "rss-helper" rss-h "taskset-bin" tb "cpus" cs "timeout-secs" 30))
+  ;; What a CPU mask does here, asked once for each of `cpus`: 'works when every child of `taskset -c CPU` reports just that CPU, 'ignored when one reports
+  ;; something else, 'none when the probe fails, or without taskset or a CPU. Says [SKIP] with the reason, so that nobody takes the pinning for checked.
+  (def- pin-state ((tbin str) (cpus (list i64))) -> sym (!io !exec)
+    (if (or (equal tbin "") (null cpus)) 'none
+      (let* ((c (str (car cpus))) (r (sh/exec-cmd (list tbin "-c" c "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "awk" "/^Cpus_allowed_list:/{print $2}" "/proc/self/status") "")) (seen (s/trim (at r 1)))
+             (say (lambda ((why str)) -> bool (progn (print (cat "[SKIP] perf_guard CPU pinning: `taskset -c " c "` " why)) t))))
+        (cond ((or (not (fx= (at r 0) 0)) (equal seen "")) (say (cat "failed (exit " (str (at r 0)) "): " (s/trim (at r 2)))) 'none)
+              ((not (equal seen c)) (say (cat "has no effect on this host, the child may still use CPUs " seen ", so only the environment of pinned runs is checked")) 'ignored)
+              ((null (cdr cpus)) 'works) (t (pin-state tbin (cdr cpus)))))))
+  (def- first-cpus ((cpus (list i64)) (n i64)) -> (list i64) (if (or (null cpus) (fx= n 0)) nil (cons (car cpus) (first-cpus (cdr cpus) (fx- n 1)))))
+  ;; True when a stub logged all 7 single-compile-env vars, and the CPU `cpu` alone where a mask works.
+  (def- env-line-p ((ln str) (cpu i64) (pin sym)) -> bool (if (eq pin 'works) (equal ln (cat "1:1:1:1:1:1:1|" (str cpu))) (s/starts-with ln "1:1:1:1:1:1:1|")))
+  ;; Trace `NAME:CPUS:POOL:PAR` lines without the CPUs, for a host that ignores a mask.
+  (def- without-cpus ((ls (list str))) -> (list str) (if (null ls) nil (let ((f (s/split-char (car ls) 58))) (cons (if (fx= (len f) 4) (cat (nth 0 f) ":" (nth 2 f) ":" (nth 3 f)) (car ls)) (without-cpus (cdr ls))))))
+  (def- trace-ok-p ((got str) (want str) (pin sym)) -> bool (if (eq pin 'works) (equal got want) (equal (without-cpus (s/split-lines got)) (without-cpus (s/split-lines want)))))
   ;; Writes an executable stub compiler for test-solo-stage2 / test-stage2-phase: appends rep tag to trace, writes per-rep env + Cpus_allowed_list to envlog.r<rep> (and envlog for single-rep callers), and writes fixed-point-identical payload (cat "$0") unless mode is "fail1", "diff2", "badfp", or "fail-solo".
   (def- write-stage2-stub ((path str) (trace str) (envlog str) (mode str)) -> bool (!io !fs-ro !fs !exec !try) (let* ((body (cat "#!/bin/sh\n"
                       "out=\"\"; while [ $# -gt 0 ]; do if [ \"$1\" = \"--out-elf\" ]; then out=\"$2\"; shift 2; else shift; fi; done\n"
@@ -536,8 +551,8 @@
   (def- date-ns-ok-p () -> bool (!io !fs-ro !exec !try) (let ((dr (sh/exec-cmd (list "/usr/bin/env" "-i" "LC_ALL=C" "PATH=/usr/bin:/bin" "date" "+%s%N") "")))
       (and (fx= (at dr 0) 0) (ascii-digits-only-p (at dr 1)))))
   ;; Exercises production stage2 solo orchestration (stage2-rep-count, stage2-pin-ready-p, stage2-task-spec, parse-rss-kb, perf-sample-ok-p, run-stage2-solo): real CPU affinity on an allowed physical core, all 7 single-compile-env vars, portable .ns timing check, 3-rep solo path, 1-rep no-RSS path, unpinned fail-closed, rep-1 rc / missing-RSS / malformed-RSS / incomplete-4pmu early stop, and rep-2 output mismatch.
-  (def- test-solo-stage2 ((f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-solo"))) (pcpus (pgm/all-phys-cpus))
-           (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (can-pin (and (pairp pcpus) (not (equal tbin ""))))
+  (def- test-solo-stage2 ((pin sym) (f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-solo"))) (pcpus (pgm/all-phys-cpus))
+           (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (can-pin (not (eq pin 'none)))
            (cpu (if (pairp pcpus) (car pcpus) 0)) (st0 (map "samples" (make-map) "errors" nil)) (w0 (cat td "/w0")) (_m0 (sh/mkdir-p w0))
            (s-unpin (pgm/run-stage2-solo (mk-stage2-cfg td w0 "/bin/false" "" "" nil) st0))
            (s-nopin (pgm/run-stage2-solo (mk-stage2-cfg td w0 "/bin/false" "" "" (list cpu)) st0))
@@ -583,14 +598,14 @@
                (_skn (if have-ns nil (print "[SKIP] perf_guard test-solo-stage2 .ns check: date +%s%N unavailable")))
                (ns1-raw (if (sh/file-p (cat w3 "/c_stage2_self_1.ns")) (s/trim (read-file (cat w3 "/c_stage2_self_1.ns"))) "")) (ns1-u (pgm/scan-uint ns1-raw 0 0 0))
                (ns-ok (or (not have-ns) (and (fx> (at ns1-u 2) 0) (fx= (at ns1-u 1) (len ns1-raw)) (fx> (at ns1-u 0) 0))))
-               (want-env (cat "1:1:1:1:1:1:1|" (str cpu))) (ok-tr3 (and (fx= (at r3 2) 3) (equal (at r3 3) "") (sh/file-p tr3) (equal (read-file tr3) "1\n2\n3\n")))
+               (ok-tr3 (and (fx= (at r3 2) 3) (equal (at r3 3) "") (sh/file-p tr3) (equal (read-file tr3) "1\n2\n3\n")))
                (ok-tr1 (and (fx= (at r1 2) 1) (equal (at r1 3) "") (sh/file-p tr1) (equal (read-file tr1) "1\n")))
                (ok-trf (and (fx= (at rf 2) 1) (not (equal (at rf 3) "")) (sh/file-p trf) (equal (read-file trf) "1\n")))
                (ok-trt (and (fx= (at rt 2) 1) (not (equal (at rt 3) "")) (sh/file-p trt) (equal (read-file trt) "1\n")))
                (ok-trj (and (fx= (at rj 2) 1) (not (equal (at rj 3) "")) (sh/file-p trj) (equal (read-file trj) "1\n")))
                (ok-trp (and (fx= (at rp 2) 1) (not (equal (at rp 3) "")) (sh/file-p trp) (equal (read-file trp) "1\n")))
                (ok-trd (and (fx= (at rd 2) 2) (not (equal (at rd 3) "")) (sh/file-p trd) (equal (read-file trd) "1\n2\n"))) (_rm (sh/rm-rf td)))
-          (->> f1 (st-check (and o1 o2 o3 (null (get (at r3 0) "errors")) ok-tr3 (equal env-line want-env) ns-ok)
+          (->> f1 (st-check (and o1 o2 o3 (null (get (at r3 0) "errors")) ok-tr3 (env-line-p env-line cpu pin) ns-ok)
                       "run-stage2-solo executes 3 sequential reps pinned to an allowed CPU with all 7 single-compile-env vars and valid .ns timing")
             (st-check (and (null (get (at r1 0) "errors")) ok-tr1 ok-trf ok-trt ok-trj ok-trp ok-trd)
                       "run-stage2-solo runs 1 rep without RSS helper and stops early on rep-1 rc, missing/malformed RSS, incomplete 4-PMU, or rep-2 mismatch"))))))
@@ -602,11 +617,11 @@
                 "stage2-rss-limit" lim) "stage2-rss-tight" tight)))
   ;; Counts non-empty trimmed lines in trace file p (0 when missing).
   (def- trace-line-count ((p str)) -> i64 (!fs-ro !try) (if (sh/file-p p) (len (s/split-lines (s/trim (read-file p)))) 0))
-  ;; True when per-rep env logs el.r1..r3 all carry all 7 single-compile-env vars and cover all 3 distinct CPUs in c3.
-  (def- env3-distinct-p ((el str) (c3 (list any))) -> bool (!fs-ro !try) (let* ((e1 (if (sh/file-p (cat el ".r1")) (s/trim (read-file (cat el ".r1"))) ""))
-           (e2 (if (sh/file-p (cat el ".r2")) (s/trim (read-file (cat el ".r2"))) "")) (e3 (if (sh/file-p (cat el ".r3")) (s/trim (read-file (cat el ".r3"))) ""))
-           (got (list e1 e2 e3)) (w0 (cat "1:1:1:1:1:1:1|" (str (nth 0 c3)))) (w1 (cat "1:1:1:1:1:1:1|" (str (nth 1 c3))))
-           (w2 (cat "1:1:1:1:1:1:1|" (str (nth 2 c3))))) (and (pgc/member-str w0 got) (pgc/member-str w1 got) (pgc/member-str w2 got))))
+  ;; True when each of the env logs el.r1..r3 has all 7 single-compile-env vars, and where a mask works they cover the 3 CPUs in c3.
+  (def- env3-distinct-p ((el str) (c3 (list any)) (pin sym)) -> bool (!fs-ro !try)
+    (let* ((log (lambda ((r str)) -> str (if (sh/file-p (cat el r)) (s/trim (read-file (cat el r))) ""))) (got (list (log ".r1") (log ".r2") (log ".r3"))) (c0 (nth 0 c3)))
+      (and (env-line-p (nth 0 got) c0 'any) (env-line-p (nth 1 got) c0 'any) (env-line-p (nth 2 got) c0 'any)
+           (or (not (eq pin 'works)) (and (pgc/member-str (cat "1:1:1:1:1:1:1|" (str c0)) got) (pgc/member-str (cat "1:1:1:1:1:1:1|" (str (nth 1 c3))) got) (pgc/member-str (cat "1:1:1:1:1:1:1|" (str (nth 2 c3))) got))))))
   ;; Exercises Phase-1 backfill gating (Sol H1), 3-tier priority banding (Sol M1), rep-compiles partition, and JSON stage2_rss_mode / --baseline / --compare compatibility checks (Sol R2 H1).
   (def- test-phase1-and-mode-compat ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
     (let* ((td (sh/mktemp-dir "pg-st-p1")) (c-pin (map "taskset-bin" "/usr/bin/taskset" "cpus" (list 2 4))) (c-nots (map "taskset-bin" "" "cpus" (list 2 4)))
@@ -637,8 +652,8 @@
                        (fx= cmp-bad 2) (fx= cmp-ok 0) (fx= cmp-33 0) (fx= cmp-badm 2) (fx= cmp-intm 2))
                   "single-snapshot stage2_rss_mode validation rejects malformed/unknown modes and 3-core vs solo mismatches"))))
   ;; Exercises v3.0.6 run-stage2-phase: strict solo under --ratchet/--baseline/--stage2-solo/unbudgeted/low-RAM/<3 cores, verdict.aln boundary cross-check, quiet 3-core distinct-CPU pinning + single-compile-env, automatic solo-confirm on FAIL (> limit) and IMPROVED (< floor), proven cleanup of all 4 artifact types (.elf/.rss/.perf/.ns), cleanup-failure refusal with 0 solo runs, fixed-point & deterministic-PMU failure preservation, and fail-closed errors.
-  (def- test-stage2-phase ((f i64)) -> i64 (!io !fs-ro !fs !exec !actors !try) (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-s2p"))) (pcpus (pgm/all-phys-cpus))
-           (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (has3 (and (not (equal tbin "")) (fx>= (len pcpus) 3)))
+  (def- test-stage2-phase ((pin sym) (f i64)) -> i64 (!io !fs-ro !fs !exec !actors !try) (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-s2p"))) (pcpus (pgm/all-phys-cpus))
+           (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (has3 (and (not (eq pin 'none)) (fx>= (len pcpus) 3)))
            (c3 (if has3 (list (nth 0 pcpus) (nth 1 pcpus) (nth 2 pcpus)) nil)) (st0 (map "samples" (make-map) "errors" nil))
            (w0 (cat td "/w0")) (_m0 (sh/mkdir-p w0))
            (c-ok (mk-s2p-cfg td w0 "/bin/true" "/bin/true" (if (equal tbin "") "/usr/bin/taskset" tbin) (list 2 4 6) nil nil t 100000))
@@ -679,7 +694,7 @@
                (trfp (cat td "/trfp")) (elfp (cat td "/elfp")) (trpmu (cat td "/trpmu")) (elpmu (cat td "/elpmu")) (trsp (cat td "/trsp")) (elsp (cat td "/elsp"))
                (trrc (cat td "/trrc")) (elrc (cat td "/elrc")) (trd (cat td "/trd")) (eld (cat td "/eld")) (trro (cat td "/trro"))
                (_s1 (write-stage2-stub st-ok trp elp "ok")) (rp (pgm/run-stage2-phase (mk-s2p-cfg td wp st-ok rss-p tbin c3 nil nil t 100000) st0))
-               (ok-pin3 (env3-distinct-p elp c3)) (_s2 (write-stage2-stub st-ok trf elf "ok"))
+               (ok-pin3 (env3-distinct-p elp c3 pin)) (_s2 (write-stage2-stub st-ok trf elf "ok"))
                (rf (pgm/run-stage2-phase (mk-s2p-cfg td wf st-ok rss-hi tbin c3 nil nil t 100000) st0))
                (solo-el (if (sh/file-p (cat elf ".r1")) (s/trim (read-file (cat elf ".r1"))) "")) (_s3 (write-stage2-stub st-ok tri eli "ok"))
                (ri (pgm/run-stage2-phase (mk-s2p-cfg td wi st-ok rss-lo tbin c3 nil nil t 100000) st0)) (_s4 (write-stage2-stub st-ok trr elr "ok"))
@@ -711,7 +726,7 @@
                (_cro3 (sh/exec-cmd (list "chmod" "755" wro) "")) (ro-ok (if enforces-ro (and (equal (at rro 4) "3-core") (s/contains (at rro 3) "failed to clean")
                              (pairp (get (at rro 0) "errors")) (fx= (trace-line-count trro) 3)) t))
                (_skro (if enforces-ro nil (print "[SKIP] perf_guard test-stage2-phase cleanup-failure: chmod 555 does not restrict this user")))
-               (want-s0 (cat "1:1:1:1:1:1:1|" (str (nth 0 c3)))) (ln-p (trace-line-count trp)) (ln-f (trace-line-count trf)) (ln-i (trace-line-count tri))
+               (ln-p (trace-line-count trp)) (ln-f (trace-line-count trf)) (ln-i (trace-line-count tri))
                (ln-c (trace-line-count trc)) (ln-fp (trace-line-count trfp)) (ln-pmu (trace-line-count trpmu))
                (ln-sp (trace-line-count trsp)) (ln-rc (trace-line-count trrc)) (ln-d (trace-line-count trd)) (tr-r (if (sh/file-p trr) (read-file trr) ""))
                (tr-b (if (sh/file-p trb) (read-file trb) "")) (tr-u (if (sh/file-p tru) (read-file tru) "")) (_rm (sh/rm-rf td))) (->> f1
@@ -720,7 +735,7 @@
                            (equal (at rb 4) "solo") (equal (at rb 3) "") (equal tr-b "1\n2\n3\n")
                            (equal (at ru 4) "solo") (equal (at ru 3) "") (equal tr-u "1\n2\n3\n"))
                       "run-stage2-phase pins 3-core to 3 distinct CPUs with single-compile-env and routes --ratchet/--baseline/unbudgeted straight to solo")
-            (st-check (and (equal (at rf 4) "solo-confirm") (equal (at rf 3) "") (fx= ln-f 6) (equal solo-el want-s0)
+            (st-check (and (equal (at rf 4) "solo-confirm") (equal (at rf 3) "") (fx= ln-f 6) (env-line-p solo-el (nth 0 c3) pin)
                            (equal (at ri 4) "solo-confirm") (equal (at ri 3) "") (fx= ln-i 6)
                            (equal (at rc 4) "solo-confirm") (not (equal (at rc 3) "")) (fx= ln-c 4) cleaned-ok ro-ok
                            (equal (at rfp 4) "3-core") (equal (at rfp 3) "") (fx= ln-fp 3) (equal (at rpmu 4) "3-core") (equal (at rpmu 3) "") (fx= ln-pmu 3)
@@ -728,9 +743,9 @@
                            (equal (at rd 4) "3-core") (not (equal (at rd 3) "")) (fx= ln-d 3))
                       "run-stage2-phase verifies 4-file cleanup & cleanup-failure refusal, preserves fixed-point & PMU/spread failures, and fails closed without retry"))))))
   ;; Exercises v3.0.7 bimodal stage2_self RSS hardening: - rss-spread-within-p exact 10% (11/10) and 5% (21/20) integer boundary checks - adaptive 3->5 solo expansion when max/min > 1.10 (and staying at 3 reps when <= 1.10, early stop on rep-4 fail) - 3-core bimodal spread (> 10%) automatically escalating to solo-confirm even when 3-core median passes budget - 5% ratchet spread gate blocking both tightening and seeding (and suppressing false IMPROVED, never FAIL).
-  (def- test-stage2-bimodal ((f i64)) -> i64 (!io !fs-ro !fs !exec !actors !try)
+  (def- test-stage2-bimodal ((pin sym) (f i64)) -> i64 (!io !fs-ro !fs !exec !actors !try)
     (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-bim"))) (pcpus (pgm/all-phys-cpus)) (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 ""))
-           (has3 (and (not (equal tbin "")) (fx>= (len pcpus) 3))) (c3 (if has3 (list (nth 0 pcpus) (nth 1 pcpus) (nth 2 pcpus)) nil))
+           (has3 (and (not (eq pin 'none)) (fx>= (len pcpus) 3))) (c3 (if has3 (list (nth 0 pcpus) (nth 1 pcpus) (nth 2 pcpus)) nil))
            (st0 (map "samples" (make-map) "errors" nil)) (s2-id "mem.stage2_self.max_rss_kb")
            (d-b (map "profiles" (vec (map "host" "h1" "metrics" (map s2-id 100000))))) (d-e (map "profiles" (vec (map "host" "h1" "metrics" (make-map)))))
            (prof (map s2-id 100000)) (o-blk (map "perf-ok" t "quiet-ok" t "baseline" nil "once-wall-ids" nil "warn-only-wall-ids" nil "no-ratchet-ids" (list s2-id)))
@@ -801,7 +816,7 @@
                            (equal (at rb3 5) (list 100000 100000 115000)))
                       "run-stage2-phase expands bimodal solo 3->5, preserves 3-rep PMU FAIL, catches dangling symlinks via lstat, and preserves prior 3-core reps"))))))
   ;; Verifies v3.0.8 solo RSS compile partitioning against the REAL compile-catalog, solo-rss-rep-limit, production pgm/run-and-absorb-solo-rss (CPU affinity, single-compile-env, distinct chronological RSS note, confirm-walls start-rep=2 suppression, fail-closed unpinned refusal, early-stop on rc=0 empty output & rep-2 output mismatch), and pc_lib_os_rss_solo mode compatibility in report.aln & verdict.aln.
-  (def- test-solo-rss-compiles ((f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((sids (pgm/solo-rss-compile-ids)) (cat-all (pgc/compile-catalog))
+  (def- test-solo-rss-compiles ((pin sym) (f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((sids (pgm/solo-rss-compile-ids)) (cat-all (pgc/compile-catalog))
            (cat-ids (pgc/compile-ids cat-all)) (rss-ids (pgc/rss-compiles)) (sp-real (pgm/split-solo-rss-compiles cat-all)) (par-real (at sp-real 0))
            (solo-real (at sp-real 1)) (par-real-ids (pgc/compile-ids par-real)) (solo-real-ids (pgc/compile-ids solo-real))
            (rep-split (pgm/split-rep-compiles par-real rss-ids)) (c-pc (car solo-real)) (c-f1 (vec "media_os_a64" "full1" "d" "-Os" "aarch64-linux" "obj" nil))
@@ -828,7 +843,7 @@
                                 (pgm/baseline-pc-lib-os-compat-p cfg-bc-no bm-leg))
                            "pc_lib_os_rss_solo rejects legacy-vs-solo and malformed comparisons, while allowing no-CC non-RSS baseline runs")))
            ;; Live production pgm/run-and-absorb-solo-rss tests.
-           (pcpus (pgm/all-phys-cpus)) (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (can-pin (and (pairp pcpus) (not (equal tbin ""))))
+           (pcpus (pgm/all-phys-cpus)) (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (can-pin (not (eq pin 'none)))
            (cpu (if (pairp pcpus) (car pcpus) 0)) (rss-h (cat td "/fake_rss.sh")) (fake-al (cat td "/fake_alien.sh"))
            (w-ok (cat td "/w_ok")) (w-unp (cat td "/w_unp")) (w-emp (cat td "/w_emp")) (w-mis (cat td "/w_mis"))
            (_ms (progn (sh/mkdir-p w-ok) (sh/mkdir-p w-unp) (sh/mkdir-p w-emp) (sh/mkdir-p w-mis))) (_ws (progn
@@ -858,9 +873,9 @@
                (out1-ok (and (equal out1-p (cat w-ok "/pc_lib_os.o")) (sh/file-p out1-p) (fx= (sh/file-size out1-p) 7))) (_rm (sh/rm-rf td)))
           (->> f2 (st-check (and unp-ok out1-ok (null (get st-ok "errors")) (equal (reverse (get (get st-ok "samples") pc-id)) (list 84100 85428 84104))
                            (equal (get st-ok "notes") (list "solo RSS pc_lib_os (reps: 84100, 85428, 84104 KiB)")) (null (get st-cw "errors"))
-                           (equal (reverse (get (get st-cw "samples") pc-id)) (list 84100 85428 84104)) (null (get st-cw "notes")) (equal tr-ok exp-tr-ok)
-                           (fx= (len (get st-emp "errors")) 1) (equal tr-emp (cat (exp-line 1) "\n"))
-                           (fx= (len (get st-mis "errors")) 1) (equal tr-mis (cat (exp-line 1) "\n" (exp-line 2) "\n")))
+                           (equal (reverse (get (get st-cw "samples") pc-id)) (list 84100 85428 84104)) (null (get st-cw "notes")) (trace-ok-p tr-ok exp-tr-ok pin)
+                           (fx= (len (get st-emp "errors")) 1) (trace-ok-p tr-emp (cat (exp-line 1) "\n") pin)
+                           (fx= (len (get st-mis "errors")) 1) (trace-ok-p tr-mis (cat (exp-line 1) "\n" (exp-line 2) "\n") pin))
                       "run-and-absorb-solo-rss writes Phase-3 pc_lib_os.o, enforces CPU pinning, chronological notes, confirm-walls reps 2..3, and O(1) early-stop"))))))
   ;; True when any string in list xs contains substr sub.
   (def- any-str-contains-p ((xs (list any)) (sub str)) -> bool (cond ((null xs) nil) ((and (stringp (car xs)) (s/contains (car xs) sub)) t)
@@ -1664,5 +1679,5 @@
         (->> f (st-check ok "safe-json-out-p blocks bench/multicore/floors.json (direct, parse-error fail-early, and symlink) in isolated temp cwd without mutating it")))))
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let ((f (test-floors-json-out-guard (test-als-first-class-support (test-size-tiers (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))))))))))
+    (let* ((tbin (sh/which "taskset")) (pin (pin-state (if (stringp tbin) tbin "") (first-cpus (pgm/all-phys-cpus) 3))) (f (test-floors-json-out-guard (test-als-first-class-support (test-size-tiers (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles pin (test-stage2-bimodal pin (test-phase1-and-mode-compat (test-stage2-phase pin (test-solo-stage2 pin (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))))))))))
       (print (if (fx= f 0) "check_perf_guard self-test: ALL PASSED" (cat "check_perf_guard self-test: " (str f) " FAILED"))) f)) )
