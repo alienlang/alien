@@ -2465,10 +2465,10 @@
                                        "(def wasm-test-main () -> str")
                                   "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))))
     (->> tally
-      (run-modes repo-dir alien "bzip2/lzma/xz strict pure" suite pure "BZIP2_XZ_PURE_OK" (all-modes))
+      (run-modes repo-dir alien "bzip2 strict pure, regressions & golden wire pins" suite pure "BZIP2_XZ_PURE_OK" (all-modes))
       (run-a64-cases repo-dir alien tmp-dir "bzip2_xz" suite (list "main") "BZIP2_XZ_PURE_OK")
       (run-wasm32-compact-marker repo-dir alien tmp-dir "bzip2_xz" wsrc (list "--strict-types" "--caps" "io" "--verify-ir") "BZIP2_XZ_PURE_OK")
-      (run-modes repo-dir alien "bzip2/lzma/xz regressions & golden wire pins" regress pure "BZIP2_XZ_REGRESS_OK" (all-modes))
+      (run-modes repo-dir alien "lzma/xz strict pure, regressions & golden wire pins" regress pure "BZIP2_XZ_REGRESS_OK" (all-modes))
       (run-a64-cases repo-dir alien tmp-dir "bzip2_xz_regress" regress (list "main") "BZIP2_XZ_REGRESS_OK")
       (run-wasm32-compact-marker repo-dir alien tmp-dir "bzip2_xz_regress" wrsrc (list "--strict-types" "--caps" "io" "--verify-ir") "BZIP2_XZ_REGRESS_OK")
       (run-modes repo-dir alien "lzma decode parity and corrupt-range boundaries" parity pure
@@ -2481,9 +2481,9 @@
         (list "--strict-types" "--caps" "io" "--verify-ir") "LZMA_DECODE_PARITY_OK ALL_TESTS_PASSED")
       (run-modes repo-dir alien "bzip2/lzma/xz 60k malformed or truncated inputs" edge pure
         "BZIP2_XZ_EDGE_OK 60000 mutations, zero raises" (list 'o2 'o2gc))
-      (run-peak-live-cases repo-dir alien tmp-dir "lzma empty range model allocation" edge pure
+      (run-peak-live-cases repo-dir alien tmp-dir "lzma empty range model allocation" parity pure
         (list "lzma-empty-alloc") "LZMA_EMPTY_ALLOC_OK" (mem-limits 2097152 2097152 0) (list 'o2 'o2gc))
-      (run-peak-live-cases repo-dir alien tmp-dir "lzma 64 MiB dictionary claims on tiny streams" edge pure
+      (run-peak-live-cases repo-dir alien tmp-dir "lzma 64 MiB dictionary claims on tiny streams" parity pure
         (list "lzma-dict-alloc") "LZMA_DICT_ALLOC_OK" (mem-limits 8388608 16777216 0) (list 'o2 'o2gc))
       (run-marker-check repo-dir "bzip2/lzma/xz live compatibility and 100 MiB expansion caps"
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/compression/run_bzip2_xz_oracle.aln" alien tmp-dir)

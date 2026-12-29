@@ -1,19 +1,13 @@
-;;; Pure conformance and the compiled side of the Bzip2/XZ live-oracle harness.
+;;; Pure Bzip2 conformance and regression suite, and the compiled Bzip2 side of the live-oracle harness. Its LZMA and XZ
+;;; half is bzip2_xz_regress_test.aln: both run in the same modes and targets, and neither compiles the other's codecs.
 (import compress.bzip2 :as bz)
-(import compress.xz :as xz)
-(import compress.lzma :as lz)
+(import compress.bzip2_bwt :as bwt)
+(import compress.bzip2_rle :as bzr)
+(import compress.bzip2_sort :as sort)
 (import compress.codec_limits :as lim)
 (import compress_bytes :as b)
 (import crypto :as cr)
 (import result :as res)
-
-;; Test dispatch covers the four distinct wire interfaces.
-(def- decode ((kind i64) (s str)) -> (res/Result str str)
-  (cond ((fx= kind 0) (bz/bzip2-decode s))
-        ((fx= kind 1) (xz/xz-decode s))
-        ((fx= kind 2) (lz/lzma-decode s))
-        ((fx= kind 3) (lz/lzma2-decode s 8))
-        (t (res/Err "unknown oracle codec"))))
 
 ;; Reads length-framed compressed fixtures and verifies the exact digest of every decoded result.
 (def- fixtures ((s str) (p i64) (n i64)) -> str
@@ -21,7 +15,7 @@
         ((fx> (fx+ p 37) (len s)) "truncated oracle frame")
         (t (let* ((kind (byte s p)) (start (fx+ p 37)) (end (fx+ start (bytes-u32-at s (fx+ p 1)))))
              (if (fx> end (len s)) "truncated oracle payload"
-               (match (decode kind (sub s start end))
+               (match (if (fx= kind 0) (bz/bzip2-decode (sub s start end)) (res/Err "unknown oracle codec"))
                  ((res/Err msg) (cat "oracle fixture " (str n) ": " msg))
                  ((res/Ok data)
                   (if (not (string-eq-at s (fx+ p 5) (sha256 data))) (cat "oracle digest mismatch at " (str n))
@@ -32,81 +26,482 @@
 
 ;; Uses hex transport so NULs and newlines survive --call without a filesystem capability.
 (def oracle-encode ((s str)) -> str
-  (if (fx< (len s) 2) "truncated oracle request"
-    (let* ((kind (byte s 0)) (arg (byte s 1)) (source (sub s 2 (len s))) (options (lim/default-limits))
-           (encoded (cond ((fx= kind 0) (bz/bzip2-encode-opts source arg options))
-                          ((fx= kind 1) (if (fx= arg 128) (xz/xz-encode source)
-                                          (xz/xz-encode-opts source arg 8 80000 options)))
-                          ((fx= kind 2) (lz/lzma-encode source))
-                          ((fx= kind 3) (lz/lzma2-encode source))
-                          (t (res/Err "unknown oracle codec")))))
-      (match encoded
-        ((res/Err msg) msg)
-        ((res/Ok data) (cr/hex-encode data))))))
+  (cond ((fx< (len s) 2) "truncated oracle request")
+        ((not (fx= (byte s 0) 0)) "unknown oracle codec")
+        (t (match (bz/bzip2-encode-opts (sub s 2 (len s)) (byte s 1) (lim/default-limits))
+             ((res/Err msg) msg)
+             ((res/Ok data) (cr/hex-encode data))))))
 
-;; Verifies encoder output using a decoder and original binary bytes, not a display comparison.
-(def- roundtrip ((kind i64) (encoded (res/Result str str)) (plain str)) -> bool
+;; A live tool creates the 100 MiB source without ever materializing it in a core string.
+(def bomb-bzip2 ((s str)) -> str
+  (if (res/err-p (bz/bzip2-decode-opts s (lim/make-codeclimits 65536 33554432 67108864))) "BZIP2_XZ_BOMB_OK" "accepted Bzip2 bomb"))
+
+;; Verifies encoder output round-trips bit-exact against original binary bytes.
+(def- roundtrip ((encoded (res/Result str str)) (plain str)) -> bool
   (match encoded
     ((res/Err _) nil)
-    ((res/Ok data) (match (decode kind data) ((res/Ok s) (equal s plain)) ((res/Err _) nil)))))
+    ((res/Ok data) (match (bz/bzip2-decode data) ((res/Ok s) (equal s plain)) ((res/Err _) nil)))))
 
-;; Pins every standardized XZ Check against a multi-block stream and concatenation with padding.
-(def- check-xz ((s str) (checks (list i64))) -> bool
-  (if (null checks) t
-    (let ((wire (xz/xz-encode-opts s (car checks) 0 257 (lim/default-limits))))
-      (match wire
-        ((res/Err _) nil)
-        ((res/Ok data)
-         (and (roundtrip 1 (res/Ok (cat data (bytes-u32 0) data (bytes-u32 0))) (cat s s))
-              (check-xz s (cdr checks))))))))
-
-;; Covers empty, literal-only, repeating and overlapping-match streams without external tools.
+;; Covers empty, literal-only and repeating blocks without external tools.
 (def- check-sources ((xs (list str))) -> bool
-  (if (null xs) t
-    (let ((s (car xs)))
-      (and (roundtrip 0 (bz/bzip2-encode s) s) (roundtrip 2 (lz/lzma-encode s) s)
-           (roundtrip 3 (lz/lzma2-encode s) s) (check-xz s (list 0 1 4 10)) (check-sources (cdr xs))))))
-
-;; Pins lazy history-ring growth when a literal or a 20-byte match ends at exact 65,536 B (rpos wraps to 0
-;; right before growth, so both apply-lit and apply-match must pass dp rather than stale rpos).
-(def- check-ring-growth-boundary () -> bool
-  (let* ((lit-plain (cat "ABCD" (b/repeat-byte 120 65531) "QZ" "ZZZZZZZZ" "ABCDABCD" "!@#"))
-         (m20 "0123456789abcdefghij")
-         (match-plain (cat m20 (b/repeat-byte 121 65496) m20 m20 "!@#$%^&*()" m20)))
-    (and (roundtrip 1 (xz/xz-encode lit-plain) lit-plain)
-         (roundtrip 1 (xz/xz-encode match-plain) match-plain))))
-
-;; Pins a valid 10-byte liblzma declared-empty LZMA-Alone stream whose end marker encodes a general match length.
-(def- check-empty-alone-general () -> bool
-  (match (cr/hex-decode "5d000080000000000000000000008bfffbffffc0000000")
-    ((res/Err _) nil)
-    ((res/Ok wire) (match (lz/lzma-decode wire) ((res/Ok out) (equal out "")) ((res/Err _) nil)))))
+  (or (null xs) (and (roundtrip (bz/bzip2-encode (car xs)) (car xs)) (check-sources (cdr xs)))))
 
 ;; Deterministic xorshift32 byte stream with dense 4-byte matches to stress O(1)-stack Wasm32 --wasm-no-tail-call loops.
 (def- stress-payload ((i i64) (n i64) (x i64) (out !strbuf)) -> str
   (if (fx= i n) (strbuf-to-str out)
     (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
-           (b (fxxor a (fxshr a 17)))
-           (c (fxand (fxxor b (fxshl b 5)) 4294967295))
+           (b0 (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b0 (fxshl b0 5)) 4294967295))
            (tag (fxand c 3)))
       (stress-payload (fx+ i 1) n c
                       (if (fx= tag 0) (strbuf-push-str! out "ABCD") (strbuf-push-byte! out (fxand c 255)))))))
 
-;; Pins O(1) call-stack depth across LZMA1/LZMA2/XZ/Bzip2 (including 2,000-block small-block Bzip2 encode) on Wasm32 --wasm-no-tail-call.
+;; Pins O(1) call-stack depth on Wasm32 --wasm-no-tail-call, including 2,000-block small-block encode.
 (def- check-wasm-no-tail-call-stack () -> bool
   (let ((s (stress-payload 0 18000 305419896 (strbuf-new 32768)))
         (mb (b/repeat-pattern "abcdefgh" 16000))
         (small-lim (lim/make-codeclimits 67108864 67108864 10)))
-    (and (roundtrip 0 (bz/bzip2-encode s) s)
-         (roundtrip 0 (bz/bzip2-encode-opts mb 1 small-lim) mb)
-         (roundtrip 2 (lz/lzma-encode s) s)
-         (roundtrip 3 (lz/lzma2-encode s) s)
-         (roundtrip 1 (xz/xz-encode-opts s 4 8 4096 (lim/default-limits)) s))))
+    (and (roundtrip (bz/bzip2-encode s) s)
+         (roundtrip (bz/bzip2-encode-opts mb 1 small-lim) mb))))
 
-;; Returns a stable marker on success in every native and emulated backend mode.
+;; Deterministic LCG byte generator for golden wire and multi-member tests.
+(def- lcg-bytes ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let ((nx (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295)))
+      (lcg-bytes (fx+ i 1) n nx (strbuf-push-byte! out (fxand (fxshr nx 16) 255))))))
+
+;; Deterministic MTF-rank stress generator visiting ranks 1..200 across small and fast bzip2 paths.
+(def- mtf-ranks ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let ((c (fxmod (fx+ (fx* i 37) (fxshr i 3)) 200)))
+      (mtf-ranks (fx+ i 1) n (strbuf-push-byte! out c)))))
+
+;; Deterministic 3-level SA-IS tie-breaking payload hitting same-lms-vec-loop ta=1 boundary.
+(def- s4-payload ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let* ((k (fxand i 3))
+           (blk (cond ((fx= k 0) "cbaabbaabbaaccbaabbaabbaa")
+                      ((fx= k 1) "dbaabbaabbaaccbaabbaabbaa")
+                      ((fx= k 2) "cbaabbaabbaadbaabbaabbaaa")
+                      (t         "bbaabbaabbaaccbaabbaabbaa"))))
+      (s4-payload (fx+ i 1) n (strbuf-push-str! out blk)))))
+
+;; Checks that decoding a hex-encoded fixture returns Err with exact expected message.
+(def- expect-err ((hex-wire str) (want str)) -> bool
+  (match (cr/hex-decode hex-wire)
+    ((res/Err _) nil)
+    ((res/Ok wire)
+     (match (bz/bzip2-decode wire)
+       ((res/Ok _) nil)
+       ((res/Err msg) (equal msg want))))))
+
+;; Pins both 1-symbol-alphabet EOB reproducers (39 B single-block and 65 B 2-block cross-block leak) and tight multi-member limits.
+(def- check-bzip2-eob-and-limits () -> bool
+  (let* ((repro-a "425a6839314159265359ff489b8200000004002000200200000202110bb9229c28487fa44dc100")
+         (repro-b "425a683131415926535981b02d8b0000000600200000402002000002010198a0ac9329acbd443498000000020008001001000000a028d8bb9229c28483cf419138")
+         (m1 (cat (b/repeat-pattern "abcdefg" 3000) "!"))
+         (m2 (lcg-bytes 0 1024 9876543 (strbuf-new 1024)))
+         (plain (cat m1 m2)))
+    (match (bz/bzip2-encode m1)
+      ((res/Err _) nil)
+      ((res/Ok w1)
+       (match (bz/bzip2-encode m2)
+         ((res/Err _) nil)
+         ((res/Ok w2)
+          (let* ((mm (cat w1 w2))
+                 (exact-lim (lim/make-codeclimits (len plain) 900000 900000))
+                 (short-lim (lim/make-codeclimits (fx- (len plain) 1) 900000 900000)))
+            (and (expect-err repro-a "bzip2: invalid BWT primary row")
+                 (expect-err repro-b "bzip2: invalid BWT primary row")
+                 (match (bz/bzip2-decode-opts mm exact-lim)
+                   ((res/Ok out) (equal out plain))
+                   ((res/Err _) nil))
+                 (match (bz/bzip2-decode-opts mm short-lim)
+                   ((res/Ok _) nil)
+                   ((res/Err msg) (equal msg "bzip2: output exceeds limit")))))))))))
+
+;; Checks exact golden wire SHA-256 digest and round-trip decode for an encoded result.
+(def- check-golden-wire ((encoded (res/Result str str)) (plain str) (want-sha str)) -> bool
+  (match encoded
+    ((res/Err _) nil)
+    ((res/Ok wire)
+     (and (equal (cr/hex-encode (sha256 wire)) want-sha)
+          (roundtrip (res/Ok wire) plain)))))
+
+;; Pins golden wire SHA-256 digests and exercises SA-IS, SWAR RLE1 and MTF ranks 1..200.
+(def- check-golden-and-mutants () -> bool
+  (let* ((bzc (cat "abacabacbaabaaccbccbaabbaabbbbaabbaaabbbabbbabbbbaaaabaaaababaabaababababababa"
+                   (b/repeat-pattern "abacabadabacaba" 16)
+                   (b/repeat-pattern "mississippi" 32)
+                   (b/repeat-pattern "banana" 32)
+                   "A" "AA" "AAA" "AAAA" "AAAAA" "xAAAA" "xxAAAA" "xxxAAAA" "xxxxAAAA"
+                   (b/repeat-byte 90 260)
+                   (mtf-ranks 0 2400 (strbuf-new 2400))))
+         (sais-deep (cat (b/repeat-pattern "abbbabbbbaaaabaa" 24) (b/repeat-pattern "ccbccbbccb" 24)))
+         (big-rle (cat (lcg-bytes 0 18000 424242 (strbuf-new 18000))
+                       "AAAA" "xBBBBB" "xxCCCCCC" "xxxDDDDDDD" (b/repeat-byte 81 260) "tail"))
+         (small-mtf (mtf-ranks 0 180 (strbuf-new 180)))
+         (s4-in (s4-payload 0 12 (strbuf-new 512))))
+    (and (check-golden-wire (bz/bzip2-encode bzc) bzc
+           "994d53e6ca73541d3c74bb03028b74519d21c9a5138fb299e1dc08a271daf952")
+         (check-golden-wire (bz/bzip2-encode s4-in) s4-in
+           "db0068c0c22d41cea746cec01b4402759b26dc7b8e95934e578c93c5bb3175cc")
+         (roundtrip (bz/bzip2-encode sais-deep) sais-deep)
+         (roundtrip (bz/bzip2-encode big-rle) big-rle)
+         (roundtrip (bz/bzip2-encode small-mtf) small-mtf)
+         (match (bzr/decode (bzr/encode "xxAAAAyyBBBBBBzz01234567" 0 24) nil 64)
+           ((res/Ok s) (equal s "xxAAAAyyBBBBBBzz01234567"))
+           ((res/Err _) nil)))))
+
+;; Checks Result equality across T=1,2,3,4,8,16 against an expected Result.
+(def- all-threads-eq? ((ts (list i64)) (want (res/Result str str)) (f (fn (i64) (res/Result str str)))) -> bool
+  (if (null ts) t
+    (and (equal (funcall f (car ts)) want)
+         (all-threads-eq? (cdr ts) want f))))
+
+;; Patches one byte inside s at index idx with XOR mask m.
+(def- xor-byte-at ((s str) (idx i64) (m i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) m)) (sub s (fx+ idx 1) (len s))))
+
+;; Verifies parallel Bzip2 encode/decode parity (T=1,2,3,4,8,16), RLE1 boundaries, concatenated streams,
+;; false-positive magic resilience, exact first-error order, limits, and nested pmap-vec safety.
+(def- check-bzip2-par () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         (slim (lim/make-codeclimits 67108864 67108864 4096))
+         (s0 "")
+         (s1 (b/repeat-pattern "hello-bzip2-par-0123456789!" 5000))
+         (s-runs (cat (b/repeat-byte 65 258) (b/repeat-byte 66 259) (b/repeat-byte 67 512)
+                      (b/repeat-pattern "ABCD0123456789" 10000)))
+         ;; Include literal bytes 0x314159265359 (bzip2 block magic) inside plaintext.
+         (magic-lit (cat (bytes-byte 49) (bytes-byte 65) (bytes-byte 89)
+                         (bytes-byte 38) (bytes-byte 83) (bytes-byte 89)))
+         (s-multi (cat (stress-payload 0 12000 305419896 (strbuf-new 24000)) magic-lit
+                       (stress-payload 0 12000 987654321 (strbuf-new 24000))))
+         (seq-e0 (bz/bzip2-encode-opts s0 1 dlim))
+         (seq-e1 (bz/bzip2-encode-opts s1 1 slim))
+         (seq-er (bz/bzip2-encode-opts s-runs 1 slim))
+         (seq-em (bz/bzip2-encode-opts s-multi 1 slim))
+         (w1 (match seq-e1 ((res/Ok w) w) ((res/Err _) "")))
+         (wm (match seq-em ((res/Ok w) w) ((res/Err _) "")))
+         (wm2 (match (bz/bzip2-encode-opts s-runs 2 slim) ((res/Ok w) w) ((res/Err _) "")))
+         (concat-w (cat wm wm2 wm))
+         (concat-plain (cat s-multi s-runs s-multi))
+         (tight-lim (lim/make-codeclimits 1000 67108864 4096))
+         (seq-tight-e (bz/bzip2-encode-opts s-multi 1 tight-lim))
+         (seq-tight-d (bz/bzip2-decode-opts wm tight-lim))
+         ;; Build 4-member concatenated stream with corrupt member 1 CRC and corrupt member 3 header -> member 1 must win.
+         (m-ok (match (bz/bzip2-encode-opts (b/repeat-pattern "member-block-data-012345" 6000) 1 dlim)
+                 ((res/Ok w) w) ((res/Err _) "")))
+         (m-bad-crc (xor-byte-at m-ok 11 1))
+         (m-bad-hdr (xor-byte-at m-ok 2 1))
+         (err-stream (cat m-ok m-bad-crc m-ok m-bad-hdr))
+         (seq-err (bz/bzip2-decode-opts err-stream dlim))
+         ;; Nested pmap-vec safety check.
+         (nested-ok
+           (let ((resv (pmap-vec
+                         (lambda ((k i64)) -> bool
+                           (let ((ew (bz/bzip2-encode-opts-par s-multi 1 slim 4)))
+                             (and (equal ew seq-em)
+                                  (equal (bz/bzip2-decode-opts-par wm slim 4) (res/Ok s-multi)))))
+                         (vec 0 1 2 3))))
+             (and (vec-ref resv 0) (vec-ref resv 1) (vec-ref resv 2) (vec-ref resv 3)))))
+    (and (res/err-p (bz/bzip2-encode-par s1 0))
+         (res/err-p (bz/bzip2-encode-par s1 257))
+         (res/err-p (bz/bzip2-decode-par wm 0))
+         (res/err-p (bz/bzip2-decode-par wm 257))
+         (all-threads-eq? ts seq-e0 (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s0 1 dlim th)))
+         (all-threads-eq? ts seq-e1 (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s1 1 slim th)))
+         (all-threads-eq? ts seq-er (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s-runs 1 slim th)))
+         (all-threads-eq? ts seq-em (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s-multi 1 slim th)))
+         (all-threads-eq? ts seq-tight-e (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par s-multi 1 tight-lim th)))
+         (all-threads-eq? ts (res/Ok s1) (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par w1 slim th)))
+         (all-threads-eq? ts (res/Ok s-multi) (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par wm slim th)))
+         (all-threads-eq? ts (res/Ok concat-plain) (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par concat-w slim th)))
+         (all-threads-eq? ts seq-tight-d (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par wm tight-lim th)))
+         (res/err-p seq-err)
+         (all-threads-eq? ts seq-err (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par err-stream dlim th)))
+         nested-ok)))
+
+;; Deterministic pseudo-random incompressible bytes of length n (for high-entropy Bzip2/XZ blocks).
+(def- prng-bytes ((n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+           (b0 (fxxor a (fxshr a 17)))
+           (c (fxand (fxxor b0 (fxshl b0 5)) 2147483647)))
+      (prng-bytes (fx- n 1) c (strbuf-push-byte! sb (fxand c 255))))))
+
+;; Pins the parallel Bzip2 encoder where its boundary scan and joins are easiest to get wrong: a run split by the
+;; level 1 block limit, a short pattern whose blocks the block limit alone decides, and a large incompressible
+;; input at its exact output length and one byte short of it. The last input stays past 262,144 bytes, so the
+;; parallel path really runs instead of delegating to the sequential encoder.
+(def- check-bzip2-par-boundaries () -> bool
+  (let* ((dlim (lim/default-limits))
+         ;; 210 KiB of literals with "ZZZ" on bytes 99,999..100,001, so the 100,000-byte level 1 limit cuts inside it.
+         (zzz (cat (b/repeat-pattern "abcdefgh" 99999) "ZZZ" (b/repeat-pattern "abcdefgh" 115038)))
+         (seq-zzz (bz/bzip2-encode-opts zzz 1 dlim))
+         ;; "ABCCCCDE" 500 times under a 1,000-byte block limit, the smallest limit the parallel path accepts.
+         (small (b/repeat-pattern "ABCCCCDE" 4000))
+         (slim (lim/make-codeclimits 67108864 67108864 1000))
+         (seq-small (bz/bzip2-encode-opts small 9 slim))
+         (rand (prng-bytes 358400 2463534242 (strbuf-new 358400)))
+         (seq-rand (bz/bzip2-encode-opts rand 1 dlim))
+         (exact (match seq-rand ((res/Ok wire) (len wire)) ((res/Err _) 0))))
+    (and (fx= (len zzz) 215040)
+         (equal (sub zzz 99999 100002) "ZZZ")
+         (fx> exact 262144)
+         (equal (bz/bzip2-encode-opts-par zzz 1 dlim 4) seq-zzz)
+         (roundtrip seq-zzz zzz)
+         (equal (bz/bzip2-encode-opts-par small 9 slim 4) seq-small)
+         (roundtrip seq-small small)
+         (equal (bz/bzip2-encode-opts-par rand 1 (lim/make-codeclimits exact 67108864 67108864) 4) seq-rand)
+         (equal (bz/bzip2-encode-opts-par rand 1 (lim/make-codeclimits (fx- exact 1) 67108864 67108864) 4)
+                (res/Err "bzip2: output exceeds limit")))))
+
+;; Kills all 3 Bzip2 R2 mutants: main-path (n1>=16384) block CRC off, output-room check off,
+;; and >= 16,384 B compressed multi-block error-order stream exercising decode-waves.
+(def- check-bzip2-par-mutants () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         ;; Build a 26 KiB member (22 KiB high-entropy + 4 KiB 'A' runs -> n1 ~ 22,080 >= 16384 exercises cut12 paged
+         ;; main path, compressed wire ~ 22.5 KiB >= 16384 exercises decode-waves, and RLE1 expands 22.1K -> 26K so
+         ;; room=23000 passes bwt-lim=28750 and hits the exact output-room check in decode-one-cand/stitch-dec-wave!).
+         (big-p (cat (prng-bytes 22000 135792468 (strbuf-new 22000)) (b/repeat-byte 65 4000)))
+         (big-m (match (bz/bzip2-encode-opts big-p 1 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (big-2m (cat big-m big-m))
+         ;; Mutant 1 (main-path block CRC off): flip CRC byte at offset 11 of member 1 (passes member 0, hits member 1 CRC).
+         (big-bad-crc (cat big-m (xor-byte-at big-m 11 1)))
+         (seq-crc (bz/bzip2-decode-opts big-bad-crc dlim))
+         ;; Mutant 2 (output-room check off): max-output-bytes = 49000 -> member 1 room=23000, bwt-lim=28750 >= n1.
+         (room-lim (lim/make-codeclimits 49000 67108864 67108864))
+         (seq-room (bz/bzip2-decode-opts big-2m room-lim))
+         ;; Mutant 3 (>= 16384 B compressed multi-block error-order): member 1 bad CRC + member 3 bad header.
+         (big-err-order (cat big-m (xor-byte-at big-m 11 1) big-m (xor-byte-at big-m 2 1)))
+         (seq-order (bz/bzip2-decode-opts big-err-order dlim)))
+    (and (fx>= (len big-m) 16384)
+         (equal seq-crc (res/Err "bzip2: block CRC mismatch"))
+         (all-threads-eq? ts seq-crc (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par big-bad-crc dlim th)))
+         (equal seq-room (res/Err "bzip2: output exceeds limit"))
+         (all-threads-eq? ts seq-room (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par big-2m room-lim th)))
+         (equal seq-order (res/Err "bzip2: block CRC mismatch"))
+         (all-threads-eq? ts seq-order (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par big-err-order dlim th))))))
+
+;; Repeats string pat k times into sb.
+(def- rep-str-buf ((pat str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb)
+    (rep-str-buf pat (fx- k 1) (strbuf-push-str! sb pat))))
+
+;; R3 Bzip2 tests: (1) valid stream mixing normal + oversized 2 MB run-heavy sparse block + 16 normal blocks at T=16
+;; (kills out-room fatal-error AND dropped decode-one-seq-step CRC update mutants); (2) tight-cap encode guard.
+(def- check-bzip2-par-r3 () -> bool
+  (let* ((ts (list 1 2 3 4 8 16))
+         (dlim (lim/default-limits))
+         (norm0 (prng-bytes 20000 31415926 (strbuf-new 20000)))
+         ;; 2,000,000 'A's compresses into ONE Bzip2 L1 block (~39.2K RLE1 bytes), exceeding 16-worker wcap (1.57 MB)!
+         (sparse (b/repeat-byte 65 2000000))
+         (norm-tail (prng-bytes 2048 27182818 (strbuf-new 2048)))
+         (m-norm0 (match (bz/bzip2-encode-opts norm0 1 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (m-sparse (match (bz/bzip2-encode-opts sparse 1 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         (m-tail (match (bz/bzip2-encode-opts norm-tail 1 dlim) ((res/Ok w) w) ((res/Err _) "")))
+         ;; Single 18-block stream (1 normal + 1 oversized 2 MB sparse + 16 normal) so take=16 (wcap=1.57 MB < 2.0 MB)
+         ;; hits st=3 decode-one-seq-step, resumes parallel waves, and EOS verifies combined stream CRC across all 18!
+         (blk100 (b/repeat-pattern "ab12cd34ef56gh78ij90kl!@mn#$op%^" 100000))
+         (mixed-src (cat blk100 sparse (rep-str-buf blk100 16 (strbuf-new 1600000))))
+         (mixed-1s (match (bz/bzip2-encode-opts-par mixed-src 1 dlim 8) ((res/Ok w) w) ((res/Err _) "")))
+         ;; Also concatenated members (normal + 2 MB sparse + 16 normal members).
+         (mixed-cat (cat m-norm0 m-sparse (rep-str-buf m-tail 16 (strbuf-new 40960))))
+         (mixed-cat-want (cat norm0 sparse (rep-str-buf norm-tail 16 (strbuf-new 32768))))
+         ;; Tight-cap Bzip2 encode guard (GPT M1: max-block-bytes=5, max-output-bytes=14 must delegate without OOM).
+         (tight-lim (lim/make-codeclimits 14 67108864 5))
+         (tight-seq (bz/bzip2-encode-opts norm0 9 tight-lim)))
+    (and (equal (bz/bzip2-decode-opts mixed-1s dlim) (res/Ok mixed-src))
+         (all-threads-eq? ts (res/Ok mixed-src)
+                          (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par mixed-1s dlim th)))
+         (equal (bz/bzip2-decode-opts mixed-cat dlim) (res/Ok mixed-cat-want))
+         (all-threads-eq? ts (res/Ok mixed-cat-want)
+                          (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-decode-opts-par mixed-cat dlim th)))
+         (equal tight-seq (res/Err "bzip2: output exceeds limit"))
+         (all-threads-eq? ts tight-seq
+                          (lambda ((th i64)) -> (res/Result str str) (bz/bzip2-encode-opts-par norm0 9 tight-lim th))))))
+
+;; Three-way comparison of the rotations of s starting at a and b, by at most left more bytes.
+(def- rotation-cmp ((s str) (a i64) (b i64) (left i64)) -> i64
+  (if (fx= left 0) 0
+    (let* ((n (len s)) (d (fx- (byte s (fxmod a n)) (byte s (fxmod b n)))))
+      (if (fx= d 0) (rotation-cmp s (fx+ a 1) (fx+ b 1) (fx- left 1)) d))))
+
+;; Finds the next marked position after p, moving by step and wrapping at the block end.
+(def- next-mark ((marks str) (p i64) (step i64)) -> i64
+  (let ((q (fxmod (fx+ p step) (len marks)))) (if (fx= (byte marks q) 1) q (next-mark marks q step))))
+
+;; Marks the marked positions whose rotation sorts below both marked neighbors, as one SA-IS level picks its LMS suffixes.
+(def- valleys ((s str) (marks str) (i i64) (out !strbuf)) -> str
+  (let ((n (len s)))
+    (if (fx= i n) (strbuf-to-str out)
+      (valleys s marks (fx+ i 1)
+               (strbuf-push-byte! out (if (and (fx= (byte marks i) 1) (fx< (rotation-cmp s i (next-mark marks i 1) n) 0)
+                                               (fx< (rotation-cmp s i (next-mark marks i (fx- n 1)) n) 0)) 1 0))))))
+
+;; Lists the marks of each level until all marked rotations are equal.
+(def- mark-levels ((s str) (marks str)) -> (list str)
+  (let* ((n (len s)) (p (next-mark marks (fx- n 1) 1)))
+    (if (fx= (rotation-cmp s p (next-mark marks p 1) n) 0) nil
+      (let ((next (valleys s marks 0 (strbuf-new n)))) (cons next (mark-levels s next))))))
+
+;; Ranks position p among equal rotations: each level sorts it by the next LMS suffix, and the last one by position.
+(def- tie-rank ((levels (list str)) (p i64)) -> i64
+  (if (null levels) p (tie-rank (cdr levels) (next-mark (car levels) p 1))))
+
+;; Checks that order[0..n) holds every index in 0..n-1 exactly once.
+(def- permutation? ((order i32-vec) (i i64) (n i64) (seen !u8-vec)) -> bool
+  (if (fx= i n) t
+    (let ((p (i32-vec-ref order i)))
+      (if (and (fx>= p 0) (fx< p n) (fx= (u8-vec-ref seen p) 0))
+        (permutation? order (fx+ i 1) n (u8-vec-set seen p 1))
+        nil))))
+
+;; Checks each row against the one before it by plain rotation comparison, then by tie rank for equal rotations, and each
+;; packed entry against its byte and row.
+(def- rows-ok? ((s str) (plain i32-vec) (packed i32-vec) (i i64) (levels (list str))) -> bool
+  (let ((n (len s)))
+    (or (fx= i n)
+        (let* ((p (i32-vec-ref plain i)) (q (if (fx= i 0) p (i32-vec-ref plain (fx- i 1)))) (d (rotation-cmp s q p n)))
+          (and (fx= (i32-vec-ref packed i) (fxor (fxshl (byte s (fxmod (fx+ p (fx- n 1)) n)) 20) p))
+               (or (not (fx= p 0)) (fx= (i32-vec-ref packed n) i))
+               (or (fx= i 0) (fx< d 0) (and (fx= d 0) (fx< (tie-rank levels q) (tie-rank levels p))))
+               (rows-ok? s plain packed (fx+ i 1) levels))))))
+
+;; Sorts s into fresh and used buffers, then inverts its last column.
+(def- order-ok? ((s str)) -> bool
+  (let* ((n (len s)) (out (bwt/forward s)) (levels (mark-levels s (b/repeat-byte 1 n)))
+         (plain (sort/suffix-order-into s (i32-vec-make (fx+ n 18) 1610612735)))
+         (packed (sort/bwt-order-into s (i32-vec-make (fx+ n 25) 7)))
+         (fresh (sort/suffix-order s)))
+    (and (permutation? plain 0 n (u8-vec-make n 0))
+         (rows-ok? s plain packed 0 levels)
+         (permutation? fresh 0 n (u8-vec-make n 0))
+         (rows-ok? s fresh (sort/bwt-order s) 0 levels)
+         (equal (bwt/inverse (bwt/bwt-data out) (bwt/bwt-orig out)) s))))
+
+;; Writes code as n base-3 digits.
+(def- ternary ((code i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (ternary (fx/ code 3) (fx- n 1) (strbuf-push-byte! out (fx+ 97 (fxmod code 3))))))
+
+;; Sorts every ternary string of n bytes.
+(def- all-ternary-ok? ((code i64) (lim i64) (n i64)) -> bool
+  (or (fx= code lim) (and (order-ok? (ternary code n (strbuf-new 8))) (all-ternary-ok? (fx+ code 1) lim n))))
+
+;; Joins two long words that differ in one late byte, in the order of the bits of code.
+(def- word-mix ((code i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (word-mix (fxshr code 1) (fx- n 1) (strbuf-push-str! out (if (fx= (fxand code 1) 0) "abcdefghijkl" "abcdefghijmm")))))
+
+;; Sorts s rotated left by each amount in i..k, so equal LMS substrings also cross the block end.
+(def- rotations-ok? ((s str) (i i64) (k i64)) -> bool
+  (or (fx= i k) (and (order-ok? (cat (sub s i (len s)) (sub s 0 i))) (rotations-ok? s (fx+ i 1) k))))
+
+;; Pins cyclic order for all short ternary strings and for LMS substrings that are long, differ only past their first
+;; word, sit at the block end or repeat periodically, with every index present once and equal rotations in tie order.
+(def- check-cyclic-order () -> bool
+  (let ((run (b/repeat-byte 98 37)))
+    (and (all-ternary-ok? 0 3 1) (all-ternary-ok? 0 9 2) (all-ternary-ok? 0 81 4) (all-ternary-ok? 0 729 6) (all-ternary-ok? 0 2187 7)
+         (order-ok? (cat "a" run "a" run "a" run "c"))
+         (order-ok? (cat run "a" run "ca" run "ba" run))
+         (order-ok? (b/repeat-pattern "abcdefghijklmnoqabcdefghijklmnop" 330))
+         (order-ok? (b/repeat-pattern (cat "a" run "c") 390))
+         (order-ok? (b/repeat-pattern "ba" 301))
+         (rotations-ok? (b/repeat-pattern "abacabadab" 60) 0 10)
+         (rotations-ok? (word-mix 2899437 24 (strbuf-new 300)) 0 24)
+         (order-ok? (stress-payload 0 500 24680 (strbuf-new 2048))))))
+
+;; Compares the low bits kept by mask in two orders of n rows.
+(def- same-order? ((a i32-vec) (b i32-vec) (i i64) (n i64) (mask i64)) -> bool
+  (or (fx= i n)
+      (and (fx= (fxand (i32-vec-ref a i) mask) (i32-vec-ref b i)) (same-order? a b (fx+ i 1) n mask))))
+
+;; Checks bwt-order and forward around 2^20 bytes: the largest packed block, then plain rows once positions need 21 bits.
+(def- check-order-limit () -> bool
+  (let* ((over (prng-bytes 1048577 13579 (strbuf-new 1048577))) (full (sub over 0 1048576)) (run (b/repeat-byte 98 1048577))
+         (order (sort/suffix-order over)) (a (bwt/forward full)) (b (bwt/forward over)))
+    (and (permutation? order 0 1048577 (u8-vec-make 1048577 0))
+         (same-order? (sort/bwt-order over) order 0 1048577 -1)
+         (same-order? (sort/bwt-order run) (sort/suffix-order run) 0 1048577 -1)
+         (same-order? (sort/bwt-order full) (sort/suffix-order full) 0 1048576 1048575)
+         (equal (bwt/inverse (bwt/bwt-data a) (bwt/bwt-orig a)) full)
+         (equal (bwt/inverse (bwt/bwt-data b) (bwt/bwt-orig b)) over))))
+
+;; Writes 12 bytes of x or y picked by the bits of v, with eight distinct bytes after them so the word loop sees every one.
+(def- rle1-word ((v i64) (x i64) (y i64) (i i64) (sb !strbuf)) -> str
+  (if (fx= i 12) (strbuf-to-str (strbuf-push-str! sb "qrstuvwx"))
+    (rle1-word v x y (fx+ i 1) (strbuf-push-byte! sb (if (fx= (fxand (fxshr v i) 1) 0) x y)))))
+
+;; Expands raw at offset off of a dirty buffer into dst at base under cap, as the paged decoder does.
+(def- rle1-wide ((raw str) (off i64) (base i64) (cap i64)) -> (res/Result str str)
+  (let* ((n (len raw)) (u (u8-vec-copy-str (u8-vec-make (fx+ (fx+ n off) 8) 120) off raw))
+         ((d !u8-vec) (bwt/rle1-expand-at0 u off (fx+ off n) base (fx+ base cap) 8192 (u8-vec-make 0 0)))
+         (hdr (u8-vec-u56-at d (fx- (u8-vec-len d) 48))))
+    (cond ((fx= hdr 0) (res/Err "bzip2: output exceeds limit"))
+          ((fx= hdr 1) (res/Err "bzip2: truncated RLE count"))
+          (t (res/Ok (bytes-from-tvec d base (fx- (fx- hdr 2) base)))))))
+
+;; Every 12-byte word over x and y must expand like the byte-at-a-time decoder, whole and cut inside its last run.
+(def- rle1-words-ok? ((v i64) (x i64) (y i64)) -> bool
+  (if (fx= v 4096) t
+    (let* ((raw (rle1-word v x y 0 (strbuf-new 20))) (cut (sub raw 0 (fx+ 4 (fxand v 7)))))
+      (and (equal (rle1-wide raw (fxand v 7) (fxand v 3) 4096) (bzr/decode raw nil 4096))
+           (equal (rle1-wide cut 1 0 4096) (bzr/decode cut nil 4096))
+           (rle1-words-ok? (fx+ v 1) x y)))))
+
+;; A run of n bytes after lead literals expands under its exact cap and is refused one byte below it.
+(def- rle1-runs-ok? ((n i64) (lead i64)) -> bool
+  (if (fx> n 524) t
+    (let* ((plain (cat (sub "abcdefgh" 0 lead) (b/repeat-byte 65 n) "tail-bytes")) (raw (bzr/encode plain 0 (len plain))))
+      (and (equal (rle1-wide raw 0 0 (len plain)) (res/Ok plain))
+           (equal (rle1-wide raw 0 0 (fx- (len plain) 1)) (res/Err "bzip2: output exceeds limit"))
+           (rle1-runs-ok? (fx+ n 1) (fxand (fx+ lead 1) 7))))))
+
+;; Count bytes 0/1, 8/9, 16/17 and 4/255 sit on both sides of every width the word loop treats differently.
+(def- check-rle1-words () -> bool
+  (and (rle1-words-ok? 0 0 1) (rle1-words-ok? 0 8 9) (rle1-words-ok? 0 16 17) (rle1-words-ok? 0 4 255) (rle1-runs-ok? 0 0)))
+
+;; Every proper prefix of a stream, which includes each cut inside its Huffman tables, is refused.
+(def- prefixes-refused? ((w str) (n i64)) -> bool
+  (or (fx= n (len w)) (and (res/err-p (bz/bzip2-decode (sub w 0 n))) (prefixes-refused? w (fx+ n 1)))))
+
+;; Round-trips s at levels lv..9, where the parallel codec must agree with the sequential one.
+(def- levels-ok? ((s str) (lv i64)) -> bool
+  (if (fx> lv 9) t
+    (match (bz/bzip2-encode-opts s lv (lim/default-limits))
+      ((res/Err _) nil)
+      ((res/Ok w)
+       (and (fx= (byte w 3) (fx+ 48 lv)) (equal (bz/bzip2-decode w) (res/Ok s))
+            (equal (bz/bzip2-encode-opts-par s lv (lim/default-limits) 4) (res/Ok w))
+            (equal (bz/bzip2-decode-par w 4) (res/Ok s)) (levels-ok? s (fx+ lv 1)))))))
+
+;; Empty, one-byte, longest-run and multi-block streams at every level, then checksum and truncation damage.
+(def- check-bzip2-boundaries () -> bool
+  (let* ((mixed (cat (lcg-bytes 0 90000 97531 (strbuf-new 90000)) (b/repeat-byte 66 30000) (b/repeat-pattern "aaaab" 20000)))
+         (w (match (bz/bzip2-encode-opts mixed 1 (lim/default-limits)) ((res/Ok x) x) ((res/Err _) "")))
+         (small (match (bz/bzip2-encode "hello, block") ((res/Ok x) x) ((res/Err _) ""))))
+    (and (levels-ok? "" 1) (levels-ok? "x" 1) (levels-ok? (b/repeat-byte 0 259) 1) (levels-ok? (b/repeat-byte 255 260) 1)
+         (levels-ok? (b/repeat-byte 65 200000) 1) (levels-ok? mixed 1)
+         (fx> (len w) 14) (fx> (len small) 14) (prefixes-refused? small 0)
+         (equal (bz/bzip2-decode (xor-byte-at w 10 1)) (res/Err "bzip2: block CRC mismatch"))
+         (equal (bz/bzip2-decode (xor-byte-at small 13 128)) (res/Err "bzip2: block CRC mismatch")))))
+
+;; Returns a stable marker when every conformance, regression and mutant-killer check passes.
 (def main () -> str
   (if (and (check-sources (list "" (bytes-byte 0) (b/repeat-pattern (cat "abracadabra" (bytes-u32 4278190080)) 1234)))
-           (check-ring-growth-boundary)
-           (check-empty-alone-general)
-           (check-wasm-no-tail-call-stack))
+           (check-wasm-no-tail-call-stack)
+           (check-bzip2-eob-and-limits)
+           (check-rle1-words)
+           (check-bzip2-boundaries)
+           (check-golden-and-mutants)
+           (check-bzip2-par)
+           (check-bzip2-par-mutants)
+           (check-bzip2-par-r3)
+           (check-bzip2-par-boundaries)
+           (check-cyclic-order)
+           (check-order-limit))
     "BZIP2_XZ_PURE_OK" "BZIP2_XZ_PURE_FAILURE"))

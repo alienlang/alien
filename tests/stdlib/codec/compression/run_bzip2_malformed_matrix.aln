@@ -73,17 +73,16 @@
     (and (fx> (len (check (list bin "--call" "main") marker)) 0)
          (fx> (len (check (list bin "--gc-size" "65536" "--call" "main") marker)) 0))))
 
-;; Builds the suite for compact Wasm32 without tail calls and runs it under
-;; Node WASI. The pure suite returns its marker as a string, so the runner
-;; wraps a copy that prints it, and it requires that exact line back.
-(def- wasm ((alien str) (dir str) (node str)) -> bool (!fs !fs-ro !exec)
-  (let* ((src "tests/stdlib/codec/compression/bzip2_malformed_matrix_test.aln")
-         (wsrc (sh/path-join dir "bzip2_malformed_wasi.aln"))
-         (wout (sh/path-join dir "bzip2_malformed.wasm"))
-         (_w (write-file wsrc (cat (s/replace-all (read-file src) "(def main () -> str"
-                                     "(def wasm-test-main () -> str")
-                                "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
-         (js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
+;; Writes the copy of the suite that Node WASI runs. The pure suite returns
+;; its marker as a string, so the copy's main prints it.
+(def- write-wasi ((src str) (path str)) -> any (!fs !fs-ro)
+  (write-file path (cat (s/replace-all (read-file src) "(def main () -> str" "(def wasm-test-main () -> str")
+                        "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+
+;; Runs the compact Wasm32 build without tail calls under Node WASI and
+;; requires the suite's exact marker line back.
+(def- wasm ((node str) (wout str)) -> bool (!fs-ro !exec)
+  (let* ((js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
                   "const w=new WASI({version:'preview1',args:[p],env:{}});"
                   "const imps=w.getImportObject(),fw=imps.wasi_snapshot_preview1.fd_write;"
                   "imps.wasi_snapshot_preview1={...imps.wasi_snapshot_preview1,fd_write:(fd,iv,n,nw)=>fw(fd,iv,n,nw)};"
@@ -93,31 +92,42 @@
                   "if(lp){const m=new Uint8Array(e.memory.buffer);"
                   "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
                   "process.exitCode=rc;})"
-                  ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
-         (_b (check (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
-                          "--strict-types" "--caps" "io" "--verify-ir" "--lib-dir" "lib"
-                          "--file" wsrc "--out-obj" wout)
-                    nil)))
+                  ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});")))
     (fx> (len (check (list node "--single-threaded" "-e" js wout)
                      "BZIP2_MALFORMED_MATRIX_OK 106_NAMED_CASES ALL_TESTS_PASSED"))
          0)))
 
-;; Compiles the three native profiles and checks them, using the -O2 build
-;; for the reference streams when the tools are present.
-(def- suite ((alien str) (dir str) (bzip2 (? str)) (node (? str))) -> bool (!io !fs !fs-ro !exec !try)
+;; Requires every parallel build to have succeeded.
+(def- builds-ok ((xs (list (tuple str i64 str str i64)))) -> bool
+  (or (null xs)
+      (let ((r (car xs)))
+        (if (fx= (at r 1) 0) (builds-ok (cdr xs))
+          (error (cat "bzip2 malformed matrix build failed: " (at r 0) "\n" (at r 2) (at r 3)))))))
+
+;; Compiles the three native profiles and the Wasm32 one in parallel and
+;; checks them, using the -O2 build for the reference streams when the tools
+;; are present.
+(def- suite ((alien str) (dir str) (bzip2 (? str)) (node (? str))) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((src "tests/stdlib/codec/compression/bzip2_malformed_matrix_test.aln")
          (args (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin"))
          (b1 (sh/path-join dir "o1")) (b2 (sh/path-join dir "o2")) (bs (sh/path-join dir "os"))
-         (_b1 (check (append (list alien "-O1") args (list b1)) nil))
-         (_b2 (check (append (list alien "-O2") args (list b2)) nil))
-         (_bs (check (append (list alien "-Os") args (list bs)) nil)))
-    (and (profile b1) (profile b2) (profile bs)
-         (if (null node) t (wasm alien dir node))
+         (wsrc (sh/path-join dir "bzip2_malformed_wasi.aln")) (wout (sh/path-join dir "bzip2_malformed.wasm"))
+         (_w (write-wasi src wsrc))
+         (native (list (vec "-O1" (append (list alien "-O1") args (list b1)) nil nil 300)
+                       (vec "-O2" (append (list alien "-O2") args (list b2)) nil nil 300)
+                       (vec "-Os" (append (list alien "-Os") args (list bs)) nil nil 300)))
+         (wasi (vec "wasm32 -O2" (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                                       "--strict-types" "--caps" "io" "--verify-ir" "--lib-dir" "lib"
+                                       "--file" wsrc "--out-obj" wout)
+                    nil nil 300)))
+    (and (builds-ok (sh/run-parallel 4 (if (null node) native (cons wasi native))))
+         (profile b1) (profile b2) (profile bs)
+         (if (null node) t (wasm node wout))
          (if (null bzip2) t (reference b2 bzip2)))))
 
 ;; CLI entry point. The -O1, -O2 and -Os builds, both nursery sizes, the
 ;; compact Wasm32 run and the reference decoder together decide the verdict.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))) (bzip2 (sh/which "bzip2")) (node (sh/which "node"))
         (no-skip (equal (sh/getenv "ALIEN_NO_SKIP") "1")))
     (cond ((not (fx= (len args) 2))

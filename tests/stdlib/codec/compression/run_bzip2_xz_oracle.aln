@@ -13,6 +13,12 @@
 ;; Encoder test selection, including the Bzip2 level or XZ Check ID.
 (struct Pack (kind i64) (arg i64) (plain str))
 
+;; Stream counts of the reference-made decode batches in the scratch directory, one for each half of the codec harness.
+(struct Corpus (bz-n i64) (xz-n i64))
+
+;; Command prefixes that run the Bzip2 and the LZMA/XZ half of the harness in one mode.
+(struct Cmds (bz (list str)) (xz (list str)))
+
 ;; Selects the native reference implementations, with raw LZMA2 using the same external dictionary.
 (def- xz-flags ((kind i64)) -> (list str)
   (cond ((fx= kind 2) (list "--format=lzma"))
@@ -80,8 +86,9 @@
       (res/Ok (cat (at a 1) (if (fx= kind 1) (bytes-u32 0) "") (at b 1)))
       (res/Err "concatenated reference generation failed"))))
 
-;; Pins two independently generated concatenated fixtures and the legacy randomized stream.
-(def- all-fixtures ((bz str) (xz str) (sources (vec str))) -> (res/Result (pair str i64) str) (!fs-ro !exec)
+;; Writes both decode batches, which also pin two independently generated concatenated fixtures and the legacy randomized
+;; stream, and returns their counts.
+(def- all-fixtures ((bz str) (xz str) (dir str) (sources (vec str))) -> (res/Result Corpus str) (!fs !fs-ro !exec)
   (let* ((a (at sources 2)) (b (at sources 5)) (combined (cat a b)))
     (match (legacy)
       ((res/Err _) (res/Err "invalid embedded legacy Bzip2"))
@@ -92,9 +99,18 @@
           (match (concatenate 1 xz a b)
             ((res/Err e) (res/Err e))
             ((res/Ok xzcat)
-             (let (((out !strbuf) (fixture (strbuf-new 0) 0 old (b/repeat-pattern "ab" 768)))
-                   (cases (extra-cases sources (bz-level 0 1 sources (xz-matrix 0 (list "none" "crc32" "crc64" "sha256") sources 0 nil)))))
-               (generate cases bz xz (fixture (fixture out 0 bzcat combined) 1 xzcat combined) 3))))))))))
+             (let (((bz-bag !strbuf) (fixture (fixture (strbuf-new 0) 0 old (b/repeat-pattern "ab" 768)) 0 bzcat combined))
+                   (xz-cases (extra-cases sources (xz-matrix 0 (list "none" "crc32" "crc64" "sha256") sources 0 nil))))
+               (match (generate (bz-level 0 1 sources nil) bz xz bz-bag 2)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok bs)
+                  (match (generate xz-cases bz xz (fixture (strbuf-new 0) 1 xzcat combined) 1)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok xs)
+                     (if (and (bytes-write-file (car bs) (sh/path-join dir "decode-batch-bz") 384)
+                              (bytes-write-file (car xs) (sh/path-join dir "decode-batch-xz") 384))
+                       (res/Ok (make-corpus (cdr bs) (cdr xs)))
+                       (res/Err "cannot write the decode batches")))))))))))))))
 
 ;; Strips --call's string quotes; the transported body must consist entirely of valid hex.
 (def- parse-hex-display ((text str)) -> (res/Result str str)
@@ -104,40 +120,58 @@
         ((res/Ok data) (res/Ok data)) ((res/Err _) (res/Err z)))
       (res/Err z))))
 
-;; Invokes the matching Python standard-library decoder, with raw LZMA2 filter metadata supplied separately.
-(def- python-decodes? ((py (? str)) (kind i64) (coded str) (plain str)) -> bool (!fs-ro !exec)
-  (if (null py) t
-    (let* ((code (cond ((fx= kind 0) "import sys,bz2;sys.stdout.buffer.write(bz2.decompress(sys.stdin.buffer.read()))")
-                       ((fx= kind 3) "import sys,lzma;sys.stdout.buffer.write(lzma.decompress(sys.stdin.buffer.read(),format=lzma.FORMAT_RAW,filters=[{'id':lzma.FILTER_LZMA2,'dict_size':65536}]))")
-                       (t "import sys,lzma;sys.stdout.buffer.write(lzma.decompress(sys.stdin.buffer.read()))")))
-           (rr (sh/exec-timeout 30 nil (list py "-c" code) coded)))
-      (and (fx= (at rr 0) 0) (equal (at rr 1) plain)))))
+;; Appends one coded stream to the Python batch as its kind, length and bytes.
+(def- frame ((bag !strbuf) (kind i64) (coded str)) -> !strbuf
+  (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! bag kind) (len coded)) coded))
 
-;; The CLI and Python each decode Alien's bytes; equality is byte-exact before the digest comparison across modes.
-(def- tools-decode? ((k i64) (bz str) (xz str) (py (? str)) (coded str) (plain str)) -> bool (!fs-ro !exec)
+;; Finds the first case whose length-framed decoded bytes in out differ from its original, or -1 when all of them match.
+(def- first-mismatch ((out str) (p i64) (xs (list Pack)) (n i64)) -> i64
+  (if (null xs) (if (fx= p (len out)) -1 n)
+    (let* ((plain (pack-plain (car xs))) (start (fx+ p 4)) (end (fx+ start (len plain))))
+      (if (and (fx<= end (len out)) (fx= (bytes-u32-at out p) (len plain)) (equal (sub out start end) plain))
+        (first-mismatch out end (cdr xs) (fx+ n 1))
+        n))))
+
+;; Decodes a mode's whole batch in one Python process with the standard-library codecs, giving raw LZMA2 its filter metadata,
+;; and requires the exact original bytes of every case. Returns an error text, or an empty string.
+(def- python-batch ((py (? str)) (batch str) (xs (list Pack))) -> str (!fs-ro !exec)
+  (if (null py) ""
+    (let* ((code (cat "import sys,bz2,lzma\nd=sys.stdin.buffer.read();p=0;o=sys.stdout.buffer\nwhile p<len(d):\n"
+                      " k=d[p];e=p+5+int.from_bytes(d[p+1:p+5],'little');s=d[p+5:e];p=e\n"
+                      " if k==0: r=bz2.decompress(s)\n"
+                      " elif k==3: r=lzma.decompress(s,format=lzma.FORMAT_RAW,filters=[{'id':lzma.FILTER_LZMA2,'dict_size':65536}])\n"
+                      " else: r=lzma.decompress(s)\n"
+                      " o.write(len(r).to_bytes(4,'little')+r)\n"))
+           (rr (sh/exec-timeout 60 nil (list py "-c" code) batch)) (bad (if (fx= (at rr 0) 0) (first-mismatch (at rr 1) 0 xs 0) 0)))
+      (cond ((not (fx= (at rr 0) 0)) (cat "Python decode: " (at rr 2)))
+            ((fx>= bad 0) (cat "Python decode mismatch at case " (str bad)))
+            (t "")))))
+
+;; The CLI decodes Alien's bytes; equality is byte-exact before the digest comparison across modes.
+(def- cli-decodes? ((k i64) (bz str) (xz str) (coded str) (plain str)) -> bool (!fs-ro !exec)
   (let* ((argv (if (fx= k 0) (list bz "-dc") (append (list xz "-dc") (xz-flags k))))
          (rr (sh/exec-timeout 30 nil argv coded)))
-    (and (fx= (at rr 0) 0) (equal (at rr 1) plain) (python-decodes? py k coded plain))))
+    (and (fx= (at rr 0) 0) (equal (at rr 1) plain))))
 
 ;; Writes the first mode's digest; every other mode must produce identical wire bytes.
 (def- same-mode? ((s str) (base str) (first bool)) -> bool (!fs-ro !fs)
   (let ((h (sha256 s)))
     (if first (bytes-write-file h base 384) (equal h (read-file base)))))
 
-;; Runs all Alien encode jobs for the specified pure test binary.
-(def- reverse-oracle ((xs (list Pack)) (n i64) (cmd (list str)) (dir str) (first bool)
-                      (bz str) (xz str) (py (? str))) -> (res/Result i64 str) (!io !fs !fs-ro !exec)
-  (if (null xs) (res/Ok n)
-    (let* ((x (car xs)) (kind (pack-kind x)) (src (pack-plain x)) (path (sh/path-join dir "encode-input"))
+;; Runs all Alien encode jobs of the specified pure test binaries, then puts the batch of their streams to Python.
+(def- reverse-oracle ((xs (list Pack)) (n i64) (cmds Cmds) (dir str) (label str) (bz str) (xz str) (py (? str))
+                      (all (list Pack)) (batch !strbuf)) -> (res/Result i64 str) (!io !fs !fs-ro !exec)
+  (if (null xs) (let ((bad (python-batch py (strbuf-to-str batch) all))) (if (equal bad "") (res/Ok n) (res/Err bad)))
+    (let* ((x (car xs)) (kind (pack-kind x)) (src (pack-plain x)) (path (sh/path-join dir (cat "encode-input " label)))
            (_write (bytes-write-file (cat (bytes-byte kind) (bytes-byte (pack-arg x)) src) path 384))
-           (rr (sh/exec-timeout 45 nil (append cmd (list "--call" "oracle-encode" "--file-arg" path)) "")))
+           (rr (sh/exec-timeout 45 nil (append (if (fx= kind 0) (cmds-bz cmds) (cmds-xz cmds)) (list "--call" "oracle-encode" "--file-arg" path)) "")))
       (if (not (fx= (at rr 0) 0)) (res/Err (cat "Alien encode raised at case " (str n) ": " (at rr 2)))
         (match (parse-hex-display (at rr 1))
           ((res/Err e) (res/Err (cat "Alien encode case " (str n) ": " e)))
           ((res/Ok coded)
-           (if (and (tools-decode? kind bz xz py coded src)
-                    (same-mode? coded (sh/path-join dir (cat "wire-sha-" (str n))) first))
-             (reverse-oracle (cdr xs) (fx+ n 1) cmd dir first bz xz py)
+           (if (and (cli-decodes? kind bz xz coded src)
+                    (same-mode? coded (sh/path-join dir (cat "wire-sha-" (str n))) (equal label "-O1")))
+             (reverse-oracle (cdr xs) (fx+ n 1) cmds dir label bz xz py all (frame batch kind coded))
              (res/Err (cat "reverse or cross-mode digest mismatch at case " (str n))))))))))
 
 ;; Includes all checks, compressible and stored chunks, and nonempty multi-block output.
@@ -149,48 +183,109 @@
                                 (make-pack 1 0 s) (make-pack 1 1 s) (make-pack 1 4 s) (make-pack 1 10 s)
                                 (make-pack 2 0 s) (make-pack 3 0 s)) out)))))
 
-;; Builds one native or AArch64 pure codec harness at the selected optimization level.
-(def- build-mode ((alien str) (bin str) (mode str) (arch (list str))) -> bool (!io !fs-ro !exec)
-  (let ((r (sh/exec-timeout 60 nil (append (list alien mode "--strict-types" "--caps" "none")
-                                     (append arch (list "--lib-dir" "lib" "--file" "tests/stdlib/codec/compression/bzip2_xz_test.aln" "--bin" bin))) "")))
-    (if (fx= (at r 0) 0) t (progn (print (cat (at r 1) (at r 2))) nil))))
+;; Sources of the two harness halves. Each compiles only its own codecs.
+(def- bz-half () -> str "tests/stdlib/codec/compression/bzip2_xz_test.aln")
+
+;; The LZMA and XZ half, which also holds the oversized-input checks.
+(def- xz-half () -> str "tests/stdlib/codec/compression/bzip2_xz_regress_test.aln")
+
+;; Describes the build of one half of the pure codec harness for sh/run-parallel.
+(def- build-job ((alien str) (file str) (bin str) (mode str) (arch (list str))) -> (vec any)
+  (vec (cat mode " " file) (append (list alien mode "--strict-types" "--caps" "none")
+                             (append arch (list "--lib-dir" "lib" "--file" file "--bin" bin)))
+       nil nil 120))
+
+;; Reports the output of every parallel step that failed.
+(def- builds-ok ((xs (list (tuple str i64 str str i64)))) -> bool (!io)
+  (or (null xs)
+      (let* ((r (car xs)) (ok (fx= (at r 1) 0)))
+        (if ok nil (print (cat "failed: " (at r 0) "\n" (at r 2) (at r 3))))
+        (and (builds-ok (cdr xs)) ok))))
+
+;; Decodes one reference batch and requires the exact stream count back.
+(def- decodes? ((label str) (cmd (list str)) (path str) (n i64)) -> bool (!io !fs-ro !exec)
+  (let ((rr (sh/exec-timeout 90 nil (append cmd (list "--call" "oracle-decode" "--file-arg" path)) "")))
+    (if (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) (cat "\"BZIP2_XZ_ORACLE_DECODE_OK " (str n) "\""))) t
+      (progn (print (cat label ": failed decode oracle: " (at rr 1) (at rr 2))) nil))))
+
+;; The inputs that the reference tools and Alien each compress.
+(def- sources () -> (vec str) (!fs-ro)
+  (vec "" (bytes-byte 255) (b/repeat-byte 97 100000)
+       (b/repeat-pattern "{\"key\":[1,2,3],\"mode\":\"structured\"}\n" 320000)
+       (random-bytes 160000 12345 (strbuf-new 160000)) (read-file "src/air/rt/xa_air_rt_w1_data.aln")))
+
+;; Command prefix that runs a harness binary in the mode named by label.
+(def- prefix ((label str) (bin str)) -> (list str) (!fs-ro !exec)
+  (cond ((equal label "AArch64 -O2") (list (or (sh/find-qemu-aarch64) "qemu-aarch64") bin))
+        ((equal label "-O2 GC64K") (list bin "--gc-size" "65536"))
+        (t (list bin))))
 
 ;; Runs one mode's full decode and encode parity suite, failing closed on any missing marker.
-(def- one-mode ((label str) (cmd (list str)) (dir str) (n i64) (packs (list Pack))
+(def- one-mode ((label str) (dir str) (nb i64) (nx i64) (bz-bin str) (xz-bin str)
                 (bz str) (xz str) (py (? str))) -> bool (!io !fs !fs-ro !exec)
-  (let ((rr (sh/exec-timeout 90 nil (append cmd (list "--call" "oracle-decode" "--file-arg" (sh/path-join dir "decode-batch"))) "")))
-    (cond ((or (not (fx= (at rr 0) 0)) (not (equal (s/trim (at rr 1)) (cat "\"BZIP2_XZ_ORACLE_DECODE_OK " (str n) "\""))))
-           (progn (print (cat label ": failed decode oracle: " (at rr 1) (at rr 2))) nil))
-          (t (match (reverse-oracle packs 0 cmd dir (equal label "-O1") bz xz py)
-               ((res/Err e) (progn (print (cat label ": " e)) nil))
-               ((res/Ok k) (progn (print (cat "[PASS] " label " live oracle: " (str n) " CLI -> Alien; " (str k)
-                                                    (if (null py) " Alien -> CLI" " Alien -> CLI + Python") "; exact cross-mode wire parity")) t)))))))
+  (let ((cmds (make-cmds (prefix label bz-bin) (prefix label xz-bin))) (packs (pack-cases (sources) 0 nil)))
+    (and (decodes? label (cmds-bz cmds) (sh/path-join dir "decode-batch-bz") nb)
+         (decodes? label (cmds-xz cmds) (sh/path-join dir "decode-batch-xz") nx)
+         (match (reverse-oracle packs 0 cmds dir label bz xz py packs (strbuf-new 0))
+           ((res/Err e) (progn (print (cat label ": " e)) nil))
+           ((res/Ok k) (progn (print (cat "[PASS] " label " live oracle: " (str (fx+ nb nx)) " CLI -> Alien; " (str k)
+                                                (if (null py) " Alien -> CLI" " Alien -> CLI + Python") "; exact cross-mode wire parity")) t))))))
 
 ;; Exercises expansion guards with live compressed 100 MiB zero streams.
-(def- bomb ((tool str) (kind str) (alien str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+(def- bomb ((tool str) (kind str) (bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((wire (sh/exec-timeout 45 nil (list "/bin/sh" "-c" "head -c 104857600 /dev/zero | \"$1\" -1c" "sh" tool) ""))
          (path (sh/path-join dir (cat "bomb-" kind))))
     (and (fx= (at wire 0) 0) (fx> (len (at wire 1)) 0) (bytes-write-file (at wire 1) path 384)
-         (let ((r (sh/exec-timeout 30 nil (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                                              "--file" "tests/stdlib/codec/compression/bzip2_xz_edge_test.aln" "--run" (cat "bomb-" kind) "--file-arg" path) "")))
+         (let ((r (sh/exec-timeout 30 nil (list bin "--call" (cat "bomb-" kind) "--file-arg" path) "")))
            (if (and (fx= (at r 0) 0) (s/contains (at r 1) "\"BZIP2_XZ_BOMB_OK\""))
              (progn (print (cat "[PASS] " kind " rejects 100 MiB expansion (" (str (len (at wire 1))) " compressed bytes)")) t)
              (progn (print (cat "[FAIL] " kind " expansion guard: " (at r 1) (at r 2))) nil))))))
 
-;; Prepends AArch64 QEMU only when it is available and reports an explicit skip otherwise.
-(def- emulated ((alien str) (dir str) (n i64) (p (list Pack)) (bz str) (xz str) (py (? str))) -> bool (!io !fs !fs-ro !exec)
-  (let ((q (sh/find-qemu-aarch64)) (bin (sh/path-join dir "oracle-a64")))
-    (if (null q) (progn (print "[SKIP] AArch64 oracle: qemu-aarch64 not found") t)
-      (and (build-mode alien bin "-O2" (list "--target" "aarch64-linux"))
-           (one-mode "AArch64 -O2" (list q bin) dir n p bz xz py)))))
+;; Returns the AArch64 -O2 build of one half. The suite runner has already built both with these exact flags in the
+;; scratch directory it passes; any other caller gets a new build.
+(def- a64-half ((alien str) (dir str) (name str) (file str)) -> (? str) (!io !fs-ro !exec !actors !try)
+  (let ((built (sh/path-join dir (cat name "_cases_a64"))) (bin (sh/path-join dir (cat name "_oracle_a64"))))
+    (cond ((sh/file-p built) built)
+          ((builds-ok (sh/run-parallel 1 (list (build-job alien file bin "-O2" (list "--target" "aarch64-linux"))))) bin)
+          (t nil))))
 
-;; Runs the native oracle once per distinct binary and reruns -O2 with a 64 KiB GC heap.
-(def- modes ((alien str) (dir str) (n i64) (p (list Pack)) (bz str) (xz str) (py (? str))) -> bool (!io !fs !fs-ro !exec)
-  (let ((o1 (sh/path-join dir "oracle-o1")) (o2 (sh/path-join dir "oracle-o2")))
-    (and (build-mode alien o1 "-O1" nil) (build-mode alien o2 "-O2" nil)
-         (one-mode "-O1" (list o1) dir n p bz xz py) (one-mode "-O2" (list o2) dir n p bz xz py)
-         (one-mode "-O2 GC64K" (list o2 "--gc-size" "65536") dir n p bz xz py)
-         (emulated alien dir n p bz xz py))))
+;; Describes a child run of this script for one mode, which compares its wire bytes with the digests that -O1 wrote.
+(def- mode-job ((label str) (dir str) (corpus Corpus) (bz-bin str) (xz-bin str)) -> (vec any) (!io)
+  (vec label (list (car (sys-argv)) "mode" label dir (str (corpus-bz-n corpus)) (str (corpus-xz-n corpus)) bz-bin xz-bin) nil nil 600))
+
+;; Prints every child's output and requires each to have exited cleanly after its own [PASS] line.
+(def- modes-ok ((xs (list (tuple str i64 str str i64)))) -> bool (!io)
+  (or (null xs)
+      (let* ((r (car xs)) (out (at r 2)) (ok (and (fx= (at r 1) 0) (s/contains out (cat "[PASS] " (at r 0) " live oracle: ")))))
+        (print (s/trim (if ok out (cat "mode failed: " (at r 0) "\n" out (at r 3)))))
+        (and (modes-ok (cdr xs)) ok))))
+
+;; Returns the AArch64 job when QEMU is available, no job with an explicit skip otherwise, or None after a failed build.
+(def- a64-jobs ((alien str) (dir str) (corpus Corpus)) -> (res/Option (list (vec any))) (!io !fs-ro !exec !actors !try)
+  (if (null (sh/find-qemu-aarch64)) (progn (print "[SKIP] AArch64 oracle: qemu-aarch64 not found") (res/Some nil))
+    (let ((zb (a64-half alien dir "bzip2_xz" (bz-half))) (zx (a64-half alien dir "bzip2_xz_regress" (xz-half))))
+      (if (or (null zb) (null zx)) (res/None) (res/Some (list (mode-job "AArch64 -O2" dir corpus zb zx)))))))
+
+;; Reads the two stream counts that the fixtures child printed.
+(def- corpus-of ((out str)) -> Corpus
+  (let ((xs (s/split-str (s/trim out) " ")))
+    (if (fx= (length xs) 2) (make-corpus (or (s/parse-uint (car xs)) -1) (or (s/parse-uint (car (cdr xs))) -1)) (make-corpus -1 -1))))
+
+;; Builds the harness while a child makes the fixtures, then runs the native oracle once per distinct binary pair and reruns
+;; -O2 with a 64 KiB GC heap. The -O1 run writes the wire digests first, and the other modes then run beside each other.
+(def- modes ((alien str) (dir str) (bz str) (xz str) (py (? str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((b1 (sh/path-join dir "oracle-bz-o1")) (x1 (sh/path-join dir "oracle-xz-o1"))
+         (b2 (sh/path-join dir "oracle-bz-o2")) (x2 (sh/path-join dir "oracle-xz-o2"))
+         (made (sh/run-parallel 5 (list (vec "reference fixtures" (list (car (sys-argv)) "fixtures" dir) nil nil 600)
+                                        (build-job alien (bz-half) b1 "-O1" nil) (build-job alien (xz-half) x1 "-O1" nil)
+                                        (build-job alien (bz-half) b2 "-O2" nil) (build-job alien (xz-half) x2 "-O2" nil))))
+         (corpus (corpus-of (at (car made) 2))))
+    (and (builds-ok made)
+         (one-mode "-O1" dir (corpus-bz-n corpus) (corpus-xz-n corpus) b1 x1 bz xz py)
+         (match (a64-jobs alien dir corpus)
+           ((res/None) nil)
+           ((res/Some a64)
+            (modes-ok (sh/run-parallel 3 (cons (mode-job "-O2" dir corpus b2 x2) (cons (mode-job "-O2 GC64K" dir corpus b2 x2) a64)))))))))
 
 ;; Standard-library Python reference, preferring a configured real interpreter over wrappers.
 (def- find-python () -> (? str) (!fs-ro !exec)
@@ -232,7 +327,7 @@
           (progn (print (cat "[FAIL] xz 2x32MiB parity: " (at r 1) (at r 2))) nil))))))
 
 ;; Exercises >64 MiB (65 MiB) xz-encode + encode-block with p >= 64 MiB, checking xz -dc exit code independently, plus 256 MiB & 2x32MiB.
-(def- over64m-oracle ((xz str) (alien str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+(def- over64m-oracle ((xz str) (bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((path (sh/path-join dir "over64m.raw"))
          (tail-path (sh/path-join dir "over64m.tail"))
          (tail (b/repeat-pattern "ABCD0123456789xyz!@#" 1048576))
@@ -242,12 +337,7 @@
     (if (not (fx= (at mk 0) 0))
       (progn (print (cat "[FAIL] xz >64 MiB fixture setup: " (at mk 2))) nil)
       (let* ((want (sh/exec-timeout 30 nil (list "/bin/sh" "-c" "sha256sum \"$1\"" "sh" path) ""))
-             (bin (sh/path-join dir "over64m-bin"))
-             (bld (sh/exec-timeout 60 nil (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
-                                                "--file" "tests/stdlib/codec/compression/bzip2_xz_regress_test.aln" "--bin" bin) ""))
-             (r (if (fx= (at bld 0) 0)
-                  (sh/exec-timeout 60 nil (list bin "--call" "encode-over64m" "--file-arg" path) "")
-                  bld)))
+             (r (sh/exec-timeout 60 nil (list bin "--call" "encode-over64m" "--file-arg" path) "")))
         (if (or (not (fx= (at want 0) 0)) (not (fx= (at r 0) 0)))
           (progn (print (cat "[FAIL] xz >64 MiB encode: " (at r 1) (at r 2))) nil)
           (match (parse-hex-display (at r 1))
@@ -267,26 +357,31 @@
                    (and (at256m-oracle bin dir) (xz-2x32m-oracle xz bin dir)))
                  (progn (print (cat "[FAIL] xz >64 MiB xz -dc failed (rc=" (str (at dec 0)) "): " (at got 1) (at got 2))) nil))))))))))
 
-;; Builds reference fixtures from independent tools and runs all cross-mode comparisons.
-(def- run ((alien str) (dir str) (bz str) (xz str) (py (? str))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (read-file "src/air/rt/xa_air_rt_w1_data.aln"))
-         (sources (vec "" (bytes-byte 255) (b/repeat-byte 97 100000)
-                       (b/repeat-pattern "{\"key\":[1,2,3],\"mode\":\"structured\"}\n" 320000)
-                       (random-bytes 160000 12345 (strbuf-new 160000)) src)))
-    (match (all-fixtures bz xz sources)
-      ((res/Err e) (progn (print (cat "[FAIL] " e)) 1))
-      ((res/Ok corpus)
-       (if (and (bytes-write-file (car corpus) (sh/path-join dir "decode-batch") 384)
-                (modes alien dir (cdr corpus) (pack-cases sources 0 nil) bz xz py)
-                (if (null (sh/which "head")) (progn (print "[SKIP] expansion oracle: head not found") t)
-                  (and (bomb bz "bzip2" alien dir) (bomb xz "xz" alien dir)
-                       (if (null (sh/which "sha256sum")) t (over64m-oracle xz alien dir)))))
-         (progn (print "BZIP2_XZ_LIVE_ORACLE_OK") 0) 1)))))
+;; Runs all cross-mode comparisons, then the expansion guards and the oversized inputs on the -O2 build.
+(def- run ((alien str) (dir str) (bz str) (xz str) (py (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (and (modes alien dir bz xz py)
+           (if (null (sh/which "head")) (progn (print "[SKIP] expansion oracle: head not found") t)
+             (let ((bz-bin (sh/path-join dir "oracle-bz-o2")) (xz-bin (sh/path-join dir "oracle-xz-o2")))
+               (and (bomb bz "bzip2" bz-bin dir) (bomb xz "xz" xz-bin dir)
+                    (if (null (sh/which "sha256sum")) t (over64m-oracle xz xz-bin dir))))))
+    (progn (print "BZIP2_XZ_LIVE_ORACLE_OK") 0) 1))
 
-;; Accepts an explicit compiler and scratch directory from the library suite runner.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+;; Makes the reference fixtures from independent tools and prints their counts.
+(def- fixtures-child ((dir str) (bz str) (xz str)) -> i64 (!io !fs !fs-ro !exec)
+  (match (all-fixtures bz xz dir (sources))
+    ((res/Err e) (progn (print (cat "[FAIL] " e)) 1))
+    ((res/Ok c) (progn (print (cat (str (corpus-bz-n c)) " " (str (corpus-xz-n c)))) 0))))
+
+;; Runs the one mode that a mode-job names.
+(def- child ((a (vec str)) (bz str) (xz str) (py (? str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (one-mode (at a 1) (at a 2) (or (s/parse-uint (at a 3)) -1) (or (s/parse-uint (at a 4)) -1) (at a 5) (at a 6) bz xz py) 0 1))
+
+;; Accepts an explicit compiler and scratch directory from the library suite runner, or a child command from this script.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))) (bz (sh/which "bzip2")) (xz (sh/which "xz")))
-    (cond ((not (fx= (len args) 2)) (progn (print "usage: run_bzip2_xz_oracle.aln ALIEN SCRATCH") 2))
+    (cond ((and (fx= (len args) 7) (equal (car args) "mode") bz xz) (child (apply vec args) bz xz (find-python)))
+          ((and (fx= (len args) 2) (equal (car args) "fixtures") bz xz) (fixtures-child (car (cdr args)) bz xz))
+          ((not (fx= (len args) 2)) (progn (print "usage: run_bzip2_xz_oracle.aln ALIEN SCRATCH") 2))
           ((null bz) (progn (tk/skip-suite! "Bzip2/XZ live oracle" "bzip2 not found") 0))
           ((null xz) (progn (tk/skip-suite! "Bzip2/XZ live oracle" "xz not found") 0))
           (t (let ((py (find-python)))
