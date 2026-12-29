@@ -110,5 +110,94 @@
                           (equal (vv/vblkresult-val other) (res/Ok nil)))
                      (vv/vblkresult-corrupt-id same))))))))
 
+;; One 8-byte word outside the i61 fixnum range (2^60, LE): unreadable as a PK.
+(def- non-i61-word () -> str
+  (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 16)))
+
+;; Check the result and cache state of a cold PK search over canonical keys of any count.
+(def- pk-search-p ((keys str) (lower? bool) (target i64) (want (? i64))) -> bool
+  (let ((hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef" 1 0 0 1 (len keys) 1))
+        (nr (fxshr (len keys) 3)))
+    (match (sg/adms-encode-v2 hdr keys)
+      ((res/Ok raw)
+       (match (vv/vv-open-lazy (ext-bytes-from-str raw) "pks" (seg-crc raw) (vv/vv-cache-new 1))
+         ((res/Ok entry)
+          (let ((v (car (cdr entry))) (vc0 (cdr (cdr entry))))
+            (bind (idx ok vc dirty cid)
+                  (if lower? (vv/vv-bsearch-lower-i61 v vc0 0 nr target) (vv/vv-bsearch-exact-i61 v vc0 0 nr target))
+              (and dirty (vv/vv-cache-block-verified-p v vc 0)
+                   (if (null want)
+                     (and (not ok) (fx= idx -1) (equal cid (vv/vv-id v)))
+                     (and ok (fx= idx want) (null cid)))))))
+         (_ nil)))
+      (_ nil))))
+
+;; A lower bound uses the visited pivots. An exact hit still checks a neighbor inside the remaining window.
+;; Forged files with a bad left neighbor, a duplicate, or an unreadable word are refused. A pivot that
+;; equals the last bound, or a neighbor that equals its bound pivot, is also refused.
+(def- g-search-pivots () -> bool
+  (let ((good (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 5) (bytes-u64 8)))
+        (duplicate (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 3) (bytes-u64 8)))
+        (left-bad (cat (bytes-u64 20) (bytes-u64 10) (bytes-u64 30)))
+        (dup-left (cat (bytes-u64 3) (bytes-u64 3) (bytes-u64 8)))
+        (bad-word (cat (non-i61-word) (bytes-u64 3) (bytes-u64 8)))
+        (pivot-eq (cat (bytes-u64 1) (bytes-u64 3) (bytes-u64 3)))
+        (left-pivot-eq (cat (bytes-u64 1) (bytes-u64 2) (bytes-u64 3)
+                            (bytes-u64 3) (bytes-u64 5) (bytes-u64 6)))
+        (right-pivot-eq (cat (bytes-u64 1) (bytes-u64 2) (bytes-u64 8) (bytes-u64 8)
+                             (bytes-u64 9) (bytes-u64 10) (bytes-u64 11) (bytes-u64 12))))
+    (and (pk-search-p good t 0 0) (pk-search-p good t 3 1) (pk-search-p good t 4 2)
+         (pk-search-p good t 9 4) (pk-search-p good nil 8 3) (pk-search-p good nil 4 -1)
+         (pk-search-p duplicate nil 3 nil) (pk-search-p duplicate t 3 nil)
+         (pk-search-p left-bad nil 10 nil) (pk-search-p dup-left nil 3 nil) (pk-search-p bad-word nil 3 nil)
+         (pk-search-p pivot-eq nil 5 nil)
+         (pk-search-p left-pivot-eq nil 5 nil) (pk-search-p right-pivot-eq nil 2 nil))))
+
+;; Build a 16-byte offsets payload from four u32s.
+(def- offs4 ((a i64) (b i64) (c i64) (d i64)) -> str
+  (cat (bytes-u32 a) (bytes-u32 b) (bytes-u32 c) (bytes-u32 d)))
+
+;; True iff an eager monotonic offsets scan of the four words with nrows accepts.
+(def- offs-scan-ok ((a i64) (b i64) (c i64) (d i64) (nrows i64) (dstart i64) (end-off i64)) -> bool
+  (let* ((pay (offs4 a b c d))
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "0123456789abcdef0123456789abcdef" 1 0 0 1 (len pay) 1)))
+    (match (sg/adms-encode hdr pay)
+      ((res/Ok raw)
+       (let ((b (ext-bytes-from-str raw)) (crc (seg-crc raw)) (rows (sg/SEG-KIND-ROWS)))
+         (match (vv/vv-open-eager b crc rows)
+           ((res/Ok pr) (vv/vv-scan-offs-mono-eager (cdr pr) 0 nrows dstart end-off))
+           (_ nil))))
+      (_ nil))))
+
+;; Group 5: a monotonic offsets scan accepts only an exact final equality. One above, one below,
+;; and an intermediate overshoot that comes back are all refused.
+(def- g-scan-offs () -> bool
+  (and (offs-scan-ok 0 10 20 30 3 0 30)
+       (not (offs-scan-ok 0 10 20 31 3 0 30))
+       (not (offs-scan-ok 0 10 20 29 3 0 30))
+       (not (offs-scan-ok 0 35 40 30 3 0 30))))
+
+;; Push keys 1..n (1-based) into sb.
+(def- push-keys! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (push-keys! (strbuf-push-u64! sb (fx+ i 1)) (fx+ i 1) n)))
+
+;; Keys 1..n as a payload.
+(def- range-keys ((n i64)) -> str
+  (strbuf-to-str (push-keys! (strbuf-new (fx* n 8)) 0 n)))
+
+;; Group 6: across a 64 KiB block boundary (8194 keys in two blocks) a valid exact hit on either
+;; side succeeds, while a forged neighbor on the other side is refused. The left forge is an
+;; unreadable word at the last slot of block 0; the right forge is a small key at the first
+;; slot of block 1. An order-violating large left would miss cleanly instead of refusing, so
+;; the left uses the unreadable word that fails closed at the pivot.
+(def- g-cross-block () -> bool
+  (let* ((valid (range-keys 8194))
+         (forge-left (cat (sub valid 0 65528) (non-i61-word) (sub valid 65536 (len valid))))
+         (forge-right (cat (sub valid 0 65536) (bytes-u64 0) (sub valid 65544 (len valid)))))
+    (and (pk-search-p valid nil 8192 8191) (pk-search-p valid nil 8193 8192)
+         (pk-search-p forge-left nil 8193 nil) (pk-search-p forge-right nil 8192 nil))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
-(def main () -> i64 (run-groups (list g-lazy-crc g-eager-kind g-block-edge) 1))
+(def main () -> i64 (run-groups (list g-lazy-crc g-eager-kind g-block-edge g-search-pivots g-scan-offs g-cross-block) 1))

@@ -6,8 +6,9 @@
 (import db_mobile.ffi_lib :as fl)
 
 ;; Step callback bridging LocalState to local-step-raw-budget with wasm32 total-cap enforcement.
+;; wasm-adm-exec already checks the wire length and minimum remaining decode budget.
 (def- local-step-cb ((st loc/LocalState) (raw str)) -> (pair loc/LocalState (pair str bool))
-  (let* ((bud (pr/admq-wasm-budget (len raw) (pr/ADMP-WASM-TOTAL-CAP)))
+  (let* ((bud (fx- (pr/ADMP-WASM-TOTAL-CAP) (len raw)))
          (out (loc/local-step-raw-budget st raw bud)))
     (cons (loc/local-stepout-state out) (cons (loc/local-stepout-resp out) (loc/local-stepout-poisoned out)))))
 

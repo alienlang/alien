@@ -6,8 +6,9 @@
 (import db_mobile.ffi_lib :as fl)
 
 ;; Step callback bridging FullState to full-step-raw-budget with wasm32 total-cap enforcement.
+;; wasm-adm-exec already checks the wire length and minimum remaining decode budget.
 (def- full-step-cb ((st fstep/FullState) (raw str)) -> (pair fstep/FullState (pair str bool))
-  (let* ((bud (pr/admq-wasm-budget (len raw) (pr/ADMP-WASM-TOTAL-CAP)))
+  (let* ((bud (fx- (pr/ADMP-WASM-TOTAL-CAP) (len raw)))
          (out (fstep/full-step-raw-budget st raw bud)))
     (cons (fstep/fullstepout-state out) (cons (fstep/fullstepout-resp out) (fstep/fullstepout-poisoned out)))))
 

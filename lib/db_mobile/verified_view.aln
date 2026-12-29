@@ -390,12 +390,12 @@
               (and (fixnump pk0) (scan-pks-eager-loop raw (fx+ b0 8) (fx+ b0 (fxshl nrows 3)) (fx+ pk0 0)))))))
       (_ nil)))
 
-  ;; Zero-alloc monotonic row-offset scan directly over raw[pos..end-pos) ending at end-off (zero arena/GC growth).
+  ;; Scan offsets in order. The final equality also bounds every preceding offset.
   (def- scan-offs-eager-loop ((raw ext-bytes) (pos i64) (end-pos i64) (prev-o i64) (end-off i64)) -> bool
     (if (fx>= pos end-pos)
       (fx= prev-o end-off)
       (let ((oi (ext-bytes-u32-at raw pos)))
-        (if (or (fx< oi prev-o) (fx> oi end-off))
+        (if (fx< oi prev-o)
           nil
           (scan-offs-eager-loop raw (fx+ pos 4) end-pos oi end-off)))))
 
@@ -433,22 +433,20 @@
     (bind (ok bm1) (ensure-bm-span raw plen bcrcs bm off 8)
       (values (if ok (raw-i61-at raw (fx+ (sg/ADMS-HEADER-BYTES) off)) nil) bm1)))
 
-  ;; Verify boundary neighbors of an exact hit or lower bound at pos against the tightest visited pivots: lo-pk at
-  ;; index lo - 1 when lo > 0, and hi-pk at index hi when hi < nr.
-  (def- sess-neighbors ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (pos i64) (ref-pk i64)
-                        (exact? bool) (lo i64) (lo-pk i64) (hi i64) (hi-pk i64) (bm u8-vec))
+  ;; Check the neighbors of an exact hit that are still inside the search window. The search
+  ;; already verified the adjacent pivots outside the window and checked the hit against them.
+  (def- sess-neighbors ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (pos i64) (pk i64)
+                        (lo i64) (lo-pk i64) (hi i64) (hi-pk i64) (bm u8-vec))
       -> (values i64 bool u8-vec)
-    (bind (lpk bm1) (if (fx> pos 0) (sess-pk-at raw plen bcrcs (fx+ pk-off (fx* (fx- pos 1) 8)) bm) (values nil bm))
-      (if (and (fx> pos 0)
-               (or (null lpk) (fx>= lpk ref-pk)
-                   (and (fx> lo 0) (or (fx> lo-pk lpk) (and (fx= lo-pk lpk) (fx> pos lo))))))
+    (bind (lpk bm1) (if (fx> pos lo) (sess-pk-at raw plen bcrcs (fx+ pk-off (fx* (fx- pos 1) 8)) bm)
+                      (values nil bm))
+      (if (and (fx> pos lo) (or (null lpk) (fx>= lpk pk) (and (fx> lo 0) (fx<= lpk lo-pk))))
         (values -1 nil bm1)
-        (let ((r-idx (if exact? (fx+ pos 1) pos)))
-          (if (fx>= r-idx nr)
+        (let ((right (fx+ pos 1)))
+          (if (fx>= right hi)
             (values pos t bm1)
-            (bind (rpk bm2) (sess-pk-at raw plen bcrcs (fx+ pk-off (fx* r-idx 8)) bm1)
-              (if (or (null rpk) (fx> ref-pk rpk) (and exact? (fx= ref-pk rpk))
-                      (and (fx< hi nr) (or (fx> rpk hi-pk) (and (fx= rpk hi-pk) (fx< r-idx hi)))))
+            (bind (rpk bm2) (sess-pk-at raw plen bcrcs (fx+ pk-off (fx* right 8)) bm1)
+              (if (or (null rpk) (fx<= rpk pk) (and (fx< hi nr) (fx>= rpk hi-pk)))
                 (values -1 nil bm2)
                 (values pos t bm2))))))))
 
@@ -457,9 +455,8 @@
   (def- sess-bsearch ((raw ext-bytes) (plen i64) (bcrcs str) (pk-off i64) (nr i64) (target i64) (exact? bool)
                       (lo i64) (hi i64) (lo-pk i64) (hi-pk i64) (bm u8-vec)) -> (values i64 bool u8-vec)
     (if (fx>= lo hi)
-      (if exact?
-        (values -1 t bm)
-        (sess-neighbors raw plen bcrcs pk-off nr lo target nil lo lo-pk hi hi-pk bm))
+      ;; At a lower bound the adjacent visited pivots already bracket the target.
+      (values (if exact? -1 lo) t bm)
       (let* ((mid (fx+ lo (fxshr (fx- (if exact? (fx- hi 1) hi) lo) 1)))
              (off (fx+ pk-off (fx* mid 8)))
              (b0 (fxshr off 16)))
@@ -471,7 +468,7 @@
             ((or (null mpk) (and (fx> lo 0) (fx<= mpk lo-pk)) (and (fx< hi nr) (fx>= mpk hi-pk))) (values -1 nil bm1))
             ((fx< mpk target) (sess-bsearch raw plen bcrcs pk-off nr target exact? (fx+ mid 1) hi mpk hi-pk bm1))
             ((and exact? (fx= mpk target))
-             (sess-neighbors raw plen bcrcs pk-off nr mid mpk t lo lo-pk hi hi-pk bm1))
+             (sess-neighbors raw plen bcrcs pk-off nr mid mpk lo lo-pk hi hi-pk bm1))
             (t (sess-bsearch raw plen bcrcs pk-off nr target exact? lo mid lo-pk mpk bm1)))))))
 
   ;; Eager search of [lo, hi): bias 1 selects the lower midpoint for exact search, 0 keeps the upper midpoint.
