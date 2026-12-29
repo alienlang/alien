@@ -249,7 +249,9 @@
   ;; Compact 5-field emitter state with 7-byte in-register instruction packer:
   ;;   acc:  up to 7 pending bytes in bits 0..55 + byte count (0..7) in bits 56..58
   ;;   cfg:  nparams | (sp? << 16) | (tail? << 17)
-  ;;   curs: next-loc(0..11) | peak-loc(12..23) | max-slot(24..35) | bdepth(36..47)
+  ;;   curs: next-loc(0..15) | peak-loc(16..31) | max-slot(32..43) | bdepth(44..59)
+  ;; A local or a block that does not fit its field leaves peak-loc at CURS-MAX, and compile-one-fn refuses the function.
+  ;; sched-into-slots refuses more than 4095 slots.
   (struct WFnSt
     (code-rev (list str))
     (acc i64)
@@ -262,7 +264,11 @@
     (WLowErr (code i64) (msg str)))
 
   (def- pack-curs ((nl i64) (pk i64) (ms i64) (bd i64)) -> i64
-    (fxor nl (fxor (fxshl pk 12) (fxor (fxshl ms 24) (fxshl bd 36)))))
+    (fxor nl (fxor (fxshl pk 16) (fxor (fxshl ms 32) (fxshl bd 44)))))
+
+  (def- CURS-MAX () -> i64 65535)
+  ;; Limit of the JavaScript engines for the parameters and locals of one function.
+  (def- MAX-LOCALS () -> i64 50000)
 
   (def- wfnst-new ((np i64) (has-sp bool) (nl i64) (pk i64) (ms i64)
                    (bd i64) (has-tail bool) (wp WPool)) -> WFnSt
@@ -274,10 +280,10 @@
   (def- wfnst-nparams ((st WFnSt)) -> i64 (fxand (wfnst-cfg st) 65535))
   (def- wfnst-has-sp ((st WFnSt)) -> bool (not (fx= (fxand (wfnst-cfg st) 65536) 0)))
   (def- wfnst-has-tail ((st WFnSt)) -> bool (not (fx= (fxand (wfnst-cfg st) 131072) 0)))
-  (def- wfnst-next-loc ((st WFnSt)) -> i64 (fxand (wfnst-curs st) 4095))
-  (def- wfnst-peak-loc ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 12) 4095))
-  (def- wfnst-max-slot ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 24) 4095))
-  (def- wfnst-bdepth ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 36) 4095))
+  (def- wfnst-next-loc ((st WFnSt)) -> i64 (fxand (wfnst-curs st) 65535))
+  (def- wfnst-peak-loc ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 16) 65535))
+  (def- wfnst-max-slot ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 32) 4095))
+  (def- wfnst-bdepth ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-curs st) 44) 65535))
 
   (def- sp-slots ((st WFnSt)) -> i64 (fxand (fxshr (wfnst-cfg st) 16) 1))
   (def- l-sp ((st WFnSt)) -> i64 (wfnst-nparams st))
@@ -414,21 +420,24 @@
       (if (and (fx= (car m) (car m1)) (fx= (cdr m) (cdr m1))) m1 (expand-need m1))))
 
   (def- push-depth ((st WFnSt) (d i64)) -> WFnSt
-    (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st)
-                (fx+ (wfnst-curs st) (fxshl d 36)) (wfnst-pool st)))
+    (let* ((c (wfnst-curs st)) (nd (fx+ (wfnst-bdepth st) d)))
+      (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st)
+                  (if (and (fx>= nd 0) (fx<= nd (CURS-MAX))) (fx+ c (fxshl d 44))
+                    (fx+ c (fxshl (fx- (CURS-MAX) (wfnst-peak-loc st)) 16)))
+                  (wfnst-pool st))))
 
   (def- alloc-loc ((st WFnSt)) -> (pair WFnSt i64)
     (let* ((c (wfnst-curs st))
-           (id (fxand c 4095))
-           (pk (fxand (fxshr c 12) 4095))
-           (npk (if (>= id pk) (fx+ id 1) pk))
-           (nc (fxor (fx+ id 1) (fxor (fxshl npk 12) (fxand c -16777216)))))
+           (id (fxand c 65535))
+           (nx (if (fx< id (CURS-MAX)) (fx+ id 1) id))
+           (pk (fxand (fxshr c 16) 65535))
+           (nc (fxor nx (fxor (fxshl (if (fx> nx pk) nx pk) 16) (fxand c -4294967296)))))
       (cons (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st) nc (wfnst-pool st)) id)))
 
   ;; Make local IDs scratchable again after leaving their lexical scope.
   (def- rewind-locs ((st WFnSt) (next i64)) -> WFnSt
     (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st)
-                (fxor next (fxand (wfnst-curs st) -4096)) (wfnst-pool st)))
+                (fxor next (fxand (wfnst-curs st) -65536)) (wfnst-pool st)))
 
   ;; Track whether the function must load the shared scratch base on entry.
   (def- note-slots ((st WFnSt) (n i64)) -> WFnSt
@@ -437,7 +446,7 @@
         st
         (let ((c (wfnst-curs st)))
           (make-wfnst (wfnst-code-rev st) (wfnst-acc st) (wfnst-cfg st)
-                      (fxor (fxand c 16777215) (fxor (fxshl n 24) (fxshl (fxshr c 36) 36)))
+                      (fxor (fxand c 4294967295) (fxor (fxshl n 32) (fxshl (fxshr c 44) 44)))
                       (wfnst-pool st))))))
 
   ;; Emit addr = l_sp + slot*8 (i32).
@@ -1435,14 +1444,17 @@
       (match (w-run-loop st0 (list (WtExpr body-opt env t)))
         ((WLowErr c m) (res/Err (cons c m)))
         ((WLowOk st1)
-         (let* ((n-i64 (fx- (wfnst-peak-loc st1) base-i64))
-                (locs (encode-locals sp-cnt n-i64))
-                (pro (build-fn-prologue np (wfnst-max-slot st1) has-call has-tail))
-                (mid (wfnst-code-bytes st1))
-                (epi (build-fn-epilogue has-call has-tail))
-                (st2 (note-call (note-call st1 (if has-call (FN-LOCAL-ENTER) (FN-LOCAL-ENTER-LEAF)))
-                                (if has-call (FN-LOCAL-LEAVE) 0))))
-           (res/Ok (cons (wrap-code-body locs (cat pro (cat mid epi))) (wfnst-pool st2))))))))
+         (if (fx> (wfnst-peak-loc st1) (MAX-LOCALS))
+           (res/Err (cons (p/AM-ERR-VERIFY) (cat "aot_wasm32: function " (fe/mirfn-name f) " needs more than "
+                                                 (str (MAX-LOCALS)) " locals or " (str (CURS-MAX)) " nested blocks")))
+           (let* ((n-i64 (fx- (wfnst-peak-loc st1) base-i64))
+                  (locs (encode-locals sp-cnt n-i64))
+                  (pro (build-fn-prologue np (wfnst-max-slot st1) has-call has-tail))
+                  (mid (wfnst-code-bytes st1))
+                  (epi (build-fn-epilogue has-call has-tail))
+                  (st2 (note-call (note-call st1 (if has-call (FN-LOCAL-ENTER) (FN-LOCAL-ENTER-LEAF)))
+                                  (if has-call (FN-LOCAL-LEAVE) 0))))
+             (res/Ok (cons (wrap-code-body locs (cat pro (cat mid epi))) (wfnst-pool st2)))))))))
 
   ;; Fold live MirFn bodies once upfront for interprocedural analysis and lowering.
   (def- fold-live-bodies ((fns (list fe/MirFn)) (idx i64) (live u8-vec) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
