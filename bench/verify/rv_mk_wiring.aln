@@ -360,12 +360,12 @@
       (string-join (reverse acc) " ")
       (let* ((ln0 (car raws))
              (ln (if first ln0 (ltrim-ws ln0 0 (len ln0))))
-             (piece (if (odd-trailing-bs-p ln) (sub ln 0 (fx- (len ln) 1)) ln)))
+             (piece (if (and (pairp (cdr raws)) (odd-trailing-bs-p ln)) (sub ln 0 (fx- (len ln) 1)) ln)))
         (fold-cont-rhs-loop (cdr raws) nil (cons piece acc)))))
 
   ;; Apply GNU Make non-recipe RHS folding BEFORE stripping `#` comments (handles `# comment \` continuation accurately).
   (def- fold-mk-rhs ((raw-rhs str)) -> str
-    (let ((folded (fold-cont-rhs-loop (s/split-lines raw-rhs) t nil)))
+    (let ((folded (fold-cont-rhs-loop (s/split-char raw-rhs 10) t nil)))
       (strip-mk-lc folded 0 (len folded) nil nil)))
 
   ;; Digest of the contract freshness recipe with contracts_demo at its new path.
@@ -639,22 +639,40 @@
                         (eq (allowed-var-kind nm) 'lean-files))))
           (vec nm bad)))))
 
-  ;; Classify GNU Make conditional directives: 'open (ifeq/ifneq/ifdef/ifndef), 'else (else ...), 'endif, or 'none.
-  (def- classify-cond-dir ((t0 str)) -> sym
-    (cond
-      ((equal t0 "endif") 'endif)
-      ((or (equal t0 "else") (not (null (strip-kw-ws t0 "else")))) 'else)
-      ((or (not (null (strip-kw-ws t0 "ifeq"))) (s/starts-with t0 "ifeq(")
-           (not (null (strip-kw-ws t0 "ifneq"))) (s/starts-with t0 "ifneq(")
-           (not (null (strip-kw-ws t0 "ifdef"))) (not (null (strip-kw-ws t0 "ifndef"))))
-       'open)
-      (t 'none)))
+  ;; Positive conditional argument grammar: literal ASCII path/space bytes and balanced Make references,
+  ;; with exactly one top-level comma. Bare nested parentheses, quotes and directive/recipe punctuation are unsupported.
+  (def- cond-args-ok-p ((txt str) (i i64) (n i64) (commas i64)) -> bool
+    (if (fx>= i n)
+      (fx= commas 1)
+      (let ((b (byte txt i)) (b1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+        (cond
+          ((and (fx= b 36) (or (fx= b1 40) (fx= b1 123)))
+           (let ((next (skip-mk-ref txt (fx+ i 2) n b1 (if (fx= b1 40) 41 125) 1)))
+             (and (fx>= next 0) (cond-args-ok-p txt next n commas))))
+          ((fx= b 44) (and (fx= commas 0) (cond-args-ok-p txt (fx+ i 1) n 1)))
+          ((or (fx= b 32) (fx= b 9) (safe-path-p txt i (fx+ i 1)))
+           (cond-args-ok-p txt (fx+ i 1) n commas))
+          (t nil)))))
 
-  ;; True iff non-recipe line is a Makefile `include` / `-include` / `sinclude` directive.
-  (def- include-line-p ((t0 str)) -> bool
-    (or (not (null (strip-kw-ws t0 "include")))
-        (not (null (strip-kw-ws t0 "-include")))
-        (not (null (strip-kw-ws t0 "sinclude")))))
+  ;; Only parenthesized ifeq/ifneq with two arguments, or ifdef/ifndef with one literal variable name.
+  (def- condition-ok-p ((txt str)) -> bool
+    (let* ((eqs (or (strip-kw-ws txt "ifeq") (strip-kw-ws txt "ifneq")))
+           (defs (or (strip-kw-ws txt "ifdef") (strip-kw-ws txt "ifndef"))))
+      (or (and (not (null eqs)) (fx>= (len eqs) 3) (s/starts-with eqs "(") (s/ends-with eqs ")")
+               (cond-args-ok-p eqs 1 (fx- (len eqs) 1) 0))
+          (and (not (null defs)) (valid-mk-var-name-p defs)))))
+
+  ;; Conditional directives are recognized before rules. No keyword-shaped fallback can become a rule.
+  (def- classify-cond-dir ((t0 str)) -> sym
+    (let ((word (car (s/split-ws t0))))
+      (cond
+        ((equal t0 "endif") 'endif)
+        ((equal t0 "else") 'else)
+        ((equal word "else") (if (condition-ok-p (or (strip-kw-ws t0 "else") "")) 'else 'bad))
+        ((condition-ok-p t0) 'open)
+        ((or (member word '("endif" "ifeq" "ifneq" "ifdef" "ifndef"))
+             (s/starts-with t0 "ifeq(") (s/starts-with t0 "ifneq(")) 'bad)
+        (t 'none))))
 
   ;; True iff s ends with an ODD count of consecutive `\` bytes (GNU Make line continuation rule).
   (def- odd-trailing-bs-loop ((s str) (i i64) (odd bool)) -> bool
@@ -679,7 +697,7 @@
     (if (null raws)
       (string-join (reverse acc) " ")
       (let* ((ln (car raws))
-             (piece (if (odd-trailing-bs-p ln) (sub ln 0 (fx- (len ln) 1)) ln)))
+             (piece (if (and (pairp (cdr raws)) (odd-trailing-bs-p ln)) (sub ln 0 (fx- (len ln) 1)) ln)))
         (fold-cont-logical (cdr raws) (cons piece acc)))))
 
   ;; Join `\`-continued recipe lines using GNU Make semantics (strip at most one leading TAB on continuations, keep `\` + `\n`).
@@ -822,14 +840,28 @@
                    ((fx= (length base) 1) (list (norm-mk-target (cat (car base) rest))))
                    (t nil))))))))))
 
-  ;; True iff a literal rule target token contains unexpanded Make glob/tilde metacharacters (`*`, `?`, `[`, `]`, leading `~`).
-  (def- has-glob-byte-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((b (byte s i)))
-        (if (or (fx= b 42) (fx= b 63) (fx= b 91) (fx= b 93) (and (fx= i 0) (fx= b 126)))
-          t
-          (has-glob-byte-p s (fx+ i 1) n)))))
+  ;; Literal target allow-list: nonempty static path/name with an alphanumeric, dot or underscore first byte.
+  ;; The sole implicit pattern is the repository's non-verification build/aln/% tool rule.
+  (def- literal-target-ok-p ((txt str)) -> bool
+    (and (fx> (len txt) 0)
+         (or (equal txt "build/aln/%")
+             (and (safe-path-p txt 0 (len txt))
+                  (or (safe-ident-p (sub txt 0 1) 0 1) (digits-p txt 0 1) (fx= (byte txt 0) 46))))))
+
+  ;; A directive keyword before a colon stays a directive, even with no argument after it.
+  (def- make-directive-word-p ((word str)) -> bool
+    (not (null (member word '("include" "-include" "sinclude" "export" "unexport" "override" "vpath" "undefine" "private" "load" "-load" "define" "endef")))))
+
+  ;; Multiple literal targets must be verification names or file paths, not directive words and their arguments.
+  ;; Expanded ML target lists are independently resolved below; empty headers never form a rule.
+  (def- rule-target-form-ok-p ((tgts (list str)) (multi bool)) -> bool
+    (and (pairp tgts)
+         (let ((tg (car tgts)))
+           (and (not (make-directive-word-p tg))
+                (or (s/starts-with tg "$(")
+                    (and (literal-target-ok-p tg)
+                         (or (not multi) (verify-target-name-p tg) (s/contains tg "/"))))
+                (or (null (cdr tgts)) (rule-target-form-ok-p (cdr tgts) multi))))))
 
   ;; Resolve & normalize ALL rule targets (expanding bare `$(ML_*_LEAVES_O)` and allowed `$(ML_VAR)` targets against ml-defs);
   ;; returns nil on any glob/invalid/unexpanded `$` target, else (vec resolved-targets new-used-ml).
@@ -840,7 +872,7 @@
         (cond
           ((not (s/contains tg "$"))
            (let ((nt (norm-mk-target tg)))
-             (if (has-glob-byte-p nt 0 (len nt))
+             (if (not (literal-target-ok-p nt))
                nil
                (resolve-rule-targets (cdr tgts) ml-defs used-ml (cons nt acc)))))
           ((not (s/starts-with tg "$(")) nil)
@@ -1025,7 +1057,9 @@
                             (has seen nm) (not (has bad nm)))
                      (strict-verify-prereq-p s (fx+ rp 1) n seen bad)
                      nil))))))
-          (t (strict-verify-prereq-p s (fx+ i 1) n seen bad))))))
+          ((or (fx= c 32) (fx= c 9) (fx= c 124) (safe-path-p s i (fx+ i 1)))
+           (strict-verify-prereq-p s (fx+ i 1) n seen bad))
+          (t nil)))))
 
   ;; Record one unconditional rule in O(|tgts| + |prereqs|): stores rule-tgts[rid], and when record-edges is true,
   ;; stores rule-prereqs[rid] and indexes tgts -> rid. Returns (vec rid new-rg).
@@ -1108,8 +1142,12 @@
              (fx= eq-p (fx+ col-p 1))
              (and (fx= eq-p (fx+ col-p 2)) (fx= (byte s (fx+ col-p 1)) 58)))))
 
-  ;; Walk ALL raw physical Makefile lines in ONE closed-world pass tracking ml-st = (vec ml-defs used-ml),
-  ;; define/endef, cond-depth, in-rule, .PHONY, and O(T+P+R) rule graph; returns (vec seen bad pvars pall used-dbg tcounts recs rg phony).
+  ;; Positive line partition: blank/comment, complete conditional, literal variable assignment or define data,
+  ;; exact safe export/unexport, validated rule header, one reviewed mobile guard expansion, or attached recipe.
+  ;; No other directive is accepted. Rule targets and verification prerequisites have their own positive grammars;
+  ;; lazy macro bodies remain data until their exact reviewed hashes and transitive closure authorize expansion.
+  ;; Track ml-st = (vec ml-defs used-ml), macro/conditional depth and O(T+P+R) rule graph in one physical-line pass.
+  ;; Returns (vec seen bad pvars pall used-dbg tcounts recs rg phony).
   (def- scan-makefile ((lines (list str)) (in-def bool) (def-nm (? str)) (def-ps (list str))
                        (cond-depth i64) (in-rule bool) (cur-tgts (list str)) (cur-rid i64) (cur-has-rec bool)
                        (seen (map str i64)) (bad (map str bool)) (ml-st (vec any))
@@ -1122,15 +1160,23 @@
              (pa1 (or pall has-eval)))
         (cond
           (in-def
-           (cond
-             ((exact-endef-line-p ln)
-              (let ((r (if (null def-nm)
-                         (vec seen bad ml-st pa1)
-                         (record-mk-def def-nm (string-join (reverse def-ps) "\n") nil nil cond-depth seen bad ml-st pa1))))
-                (scan-makefile (cdr lines) nil nil nil cond-depth nil nil -1 nil (at r 0) (at r 1) (at r 2) pvars (at r 3) used-dbg tcounts recs rg phony)))
-             ((def-poison-body-line-p ln)
-              (scan-makefile (cdr lines) t def-nm (cons ln def-ps) cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony))
-             (t (scan-makefile (cdr lines) t def-nm (cons ln def-ps) cond-depth nil nil -1 nil seen bad ml-st pvars pa1 used-dbg tcounts recs rg phony))))
+           ;; Make folds continuations before recognizing define/endef, even in a closing-line comment.
+           ;; Keep the physical body bytes for the reviewed hashes, but never rescan a hidden physical line.
+           (let* ((blk (take-cont-block lines nil))
+                  (raws (at blk 0))
+                  (rest (at blk 1))
+                  (logical (fold-cont-logical raws nil))
+                  (ps (append (reverse raws) def-ps))
+                  (ev2 (or pa1 (s/contains logical "$(eval") (s/contains logical "${eval"))))
+             (cond
+               ((exact-endef-line-p logical)
+                (let ((r (if (null def-nm)
+                           (vec seen bad ml-st ev2)
+                           (record-mk-def def-nm (string-join (reverse def-ps) "\n") nil nil cond-depth seen bad ml-st ev2))))
+                  (scan-makefile rest nil nil nil cond-depth nil nil -1 nil (at r 0) (at r 1) (at r 2) pvars (at r 3) used-dbg tcounts recs rg phony)))
+               ((def-poison-body-line-p logical)
+                (scan-makefile rest t def-nm ps cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony))
+               (t (scan-makefile rest t def-nm ps cond-depth nil nil -1 nil seen bad ml-st pvars ev2 used-dbg tcounts recs rg phony)))))
           ((and (fx> (len ln) 0) (fx= (byte ln 0) 9))
            (if (not in-rule)
              (scan-makefile (cdr lines) nil nil nil cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony)
@@ -1155,25 +1201,28 @@
                   (lc (at spl 0))
                   (inline-raw (at spl 1))
                   (t0 (s/trim lc))
-                  (cd-kind (classify-cond-dir t0)))
+                  (cd-kind (classify-cond-dir (s/trim (strip-mk-lc logical 0 (len logical) nil nil)))))
              (cond
                ((equal t0 "")
                 (scan-makefile rest nil nil nil cond-depth in-rule cur-tgts cur-rid cur-has-rec seen bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
+               ((eq cd-kind 'bad)
+                (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony))
                ((eq cd-kind 'open)
                 ;; Make tests a condition where it stands, so HOST_OS must be defined before the macOS test.
                 (let* ((mac (and (equal t0 (darwin-cond)) (has seen "HOST_OS")))
-                       (seen1 (if (fx= cond-depth 0) (put seen (os-branch-key) (if mac 1 0)) seen)))
+                       (seen0 (put seen (cat "else " (str (fx+ cond-depth 1))) 0))
+                       (seen1 (if (fx= cond-depth 0) (put seen0 (os-branch-key) (if mac 1 0)) seen0)))
                   (scan-makefile rest nil nil nil (fx+ cond-depth 1) nil nil -1 nil seen1 bad ml-st pvars ev2 used-dbg tcounts recs rg phony)))
                ((eq cd-kind 'else)
-                (let* ((other (and (equal t0 "else") (has seen (os-branch-key)) (fx= (get seen (os-branch-key)) 1)))
-                       (seen1 (if (fx= cond-depth 1) (put seen (os-branch-key) (if other 2 0)) seen)))
-                  (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen1 bad ml-st pvars (or ev2 (fx= cond-depth 0)) used-dbg tcounts recs rg phony)))
+                (let* ((key (cat "else " (str cond-depth)))
+                       (dup (and (has seen key) (fx= (get seen key) 1)))
+                       (other (and (equal t0 "else") (has seen (os-branch-key)) (fx= (get seen (os-branch-key)) 1)))
+                       (seen0 (put seen key (if (equal t0 "else") 1 0)))
+                       (seen1 (if (fx= cond-depth 1) (put seen0 (os-branch-key) (if other 2 0)) seen0)))
+                  (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen1 bad ml-st pvars (or ev2 dup (fx= cond-depth 0)) used-dbg tcounts recs rg phony)))
                ((eq cd-kind 'endif)
                 (scan-makefile rest nil nil nil (if (fx> cond-depth 0) (fx- cond-depth 1) 0) nil nil -1 nil
                   seen bad ml-st pvars (or ev2 (fx<= cond-depth 0)) used-dbg tcounts recs rg phony))
-               ((or (include-line-p t0)
-                    (not (null (strip-kw-ws (strip-mk-qualifiers t0) "undefine"))))
-                (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony))
                ((not (null (parse-define-hdr lc)))
                 (let* ((dh (parse-define-hdr lc))
                        (bad1 (mark-form (at dh 0) (equal (strip-kw-ws t0 "define") (at dh 0)) bad)))
@@ -1210,6 +1259,10 @@
                                             (or (not is-eager) (pairp (member (allowed-var-kind nm) '(host-os tool-path db-job-values))))))
                                 (r (record-mk-def nm raw-rhs is-eager (or is-qeq is-peq) cond-depth seen (mark-form nm plain bad) ml-st ev2)))
                            (scan-makefile rest nil nil nil cond-depth nil nil -1 nil (at r 0) (at r 1) (at r 2) pvars (at r 3) used-dbg tcounts recs rg phony)))))
+                    ((and (fx= cond-depth 0) (equal t0 (cache-unexport)))
+                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil (put seen t0 1) bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
+                    ((safe-bare-export-p t0)
+                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
                     ((fx>= col-p 0)
                      (let* ((is-grouped (and (fx> col-p 0) (fx= (byte t0 (fx- col-p 1)) 38)))
                             (tgt-slice (sub t0 0 (if is-grouped (fx- col-p 1) col-p)))
@@ -1234,7 +1287,15 @@
                                 ((equal (at ri 0) lc) (at ri 1))
                                 (t nil)))
                             (is-vp (and (not (null tgts)) (any-verify-or-phony-p tgts)))
-                            (bad-t (or (null tgts) (any-special-tok-p tgts) has-eq u2 bad-bytes
+                            ;; Only ordinary single-colon rules, plus the exact non-verification mutant-suite static pattern.
+                            (static-slice (s/trim pslice))
+                            (static-mutants (and (equal tgt-slice "$(MUTANT_SUITE_TARGETS)")
+                                                 (s/starts-with static-slice "test-%-mutants:")
+                                                 (strict-verify-prereq-p static-slice 15 (len static-slice) seen bad)))
+                            (bad-t (or (not (rule-target-form-ok-p raw-tgts (pairp (cdr raw-tgts))))
+                                       is-grouped (not (fx= pstart (fx+ col-p 1)))
+                                       (and has-col (not static-mutants))
+                                       (null tgts) (any-special-tok-p tgts) has-eq u2 bad-bytes
                                        (and (not (null inline-raw)) (null raw-inl))
                                        (and (not (fx= cond-depth 0)) (not (null (member "verify" tgts))))
                                        (and is-vp (or is-grouped has-col (not (strict-verify-prereq-p pslice 0 (len pslice) seen bad)))))))
@@ -1259,10 +1320,6 @@
                            (scan-makefile rest nil nil nil cond-depth t tgts rid has-inl seen bad ml-next pvars ev2 used-dbg tc1 recs1 rg1 ph1)))))
                     ((equal t0 "$(DB_MOBILE_JOBS_GUARD)")
                      (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st pvars ev2 t tcounts recs rg phony))
-                    ((and (fx= cond-depth 0) (equal t0 (cache-unexport)))
-                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil (put seen t0 1) bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
-                    ((safe-bare-export-p t0)
-                     (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st pvars ev2 used-dbg tcounts recs rg phony))
                     (t
                      (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony))))))))))))
 
@@ -1722,18 +1779,28 @@
                              (kept (if (null stmts) nil (validate-mk-stmts root svars stmts nil nil 0 0 nil nil))))
                         (filter-recorded-recipes root svars eligible-rids (cdr recs) (append (reverse kept) acc)))))))))))))
 
-  ;; True iff every non-recipe mention of PRE_PUSH_BASE is the one canonical default, its bare export, or a comment.
-  ;; Checked on physical lines, so `:=`, `override`, `define`, target-specific and split spellings all fail.
+  ;; Check logical non-recipe lines: a TAB on a continuation does not turn an assignment into a recipe.
   (def- pre-push-base-ok-p ((lines (list str)) (defs i64)) -> bool
     (if (null lines)
       (fx<= defs 1)
-      (let ((ln (car lines)))
+      (let* ((blk (take-cont-block lines nil))
+             (rest (at blk 1))
+             (logical (fold-cont-logical (at blk 0) nil))
+             (ln (ltrim-ws logical 0 (len logical))))
         (cond
-          ((not (s/contains ln "PRE_PUSH_BASE")) (pre-push-base-ok-p (cdr lines) defs))
-          ((equal ln "PRE_PUSH_BASE ?= origin/main") (pre-push-base-ok-p (cdr lines) (fx+ defs 1)))
-          ((or (equal ln "export PRE_PUSH_BASE") (s/starts-with ln "#") (s/starts-with ln "\t"))
-           (pre-push-base-ok-p (cdr lines) defs))
+          ((or (s/starts-with (car lines) "\t") (not (s/contains ln "PRE_PUSH_BASE")))
+           (pre-push-base-ok-p rest defs))
+          ((equal ln "PRE_PUSH_BASE ?= origin/main") (pre-push-base-ok-p rest (fx+ defs 1)))
+          ((or (equal ln "export PRE_PUSH_BASE") (s/starts-with ln "#")) (pre-push-base-ok-p rest defs))
           (t nil)))))
+
+  ;; Raw byte allow-list runs BEFORE comments, trimming, tokenization or macro parsing.
+  ;; LF, TAB and non-control text bytes only (comments may contain UTF-8); CR is allowed solely in normalized CRLF.
+  (def- make-bytes-ok-p ((txt str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte txt i)))
+          (and (or (fx= b 9) (fx= b 10) (and (fx>= b 32) (not (fx= b 127))))
+               (make-bytes-ok-p txt (fx+ i 1) n)))))
 
   ;; Public API: parse raw Makefile content and return validated unconditional allowlisted command segments reachable from .PHONY `verify`.
   (def mkw-extract-recipe-lines ((root str) (mtxt str)) -> (list str) !fs-ro
@@ -1744,9 +1811,16 @@
   (def mkw-extract-base-recipe-lines ((root str) (mtxt str)) -> (list str) !fs-ro
     (recipe-lines root mtxt 'any))
 
-  ;; Recipe lines of mtxt, or nil when its contract recipe names other paths than contracts, the layout that its tree has.
+  ;; Reject unsupported raw bytes and a dangling EOF continuation before any line or token partitioning.
   (def- recipe-lines ((root str) (mtxt str) (contracts sym)) -> (list str) !fs-ro
-    (let* ((raw-lines (s/split-lines (s/replace-all mtxt "\r\n" "\n")))
+    (let ((normalized (s/replace-all mtxt "\r\n" "\n")))
+      (if (and (make-bytes-ok-p normalized 0 (len normalized)) (not (odd-trailing-bs-p normalized)))
+        (scan-recipe-lines root normalized contracts)
+        nil)))
+
+  ;; Scan safe text, refusing a contract recipe that names a layout other than the one in its tree.
+  (def- scan-recipe-lines ((root str) (normalized str) (contracts sym)) -> (list str) !fs-ro
+    (let* ((raw-lines (s/split-char normalized 10))
            (res (scan-makefile raw-lines nil nil nil 0 nil nil -1 nil (map) (map) (vec (map) (map)) nil nil nil (map) nil (vec 0 (map) (map) (map)) (map)))
            (seen (at res 0))
            (cache-st (cache-macro-state seen (at res 1)))
@@ -1914,7 +1988,9 @@
              (mkw-extract-preamble (at r 1) nil nil (at r 0))))
           ((or (equal t0 "define CACHE_PORTABLE_SH") (equal t0 "define CACHE_SH") (equal t0 "define SCRIPT_CACHE_SH"))
            (mkw-extract-preamble (cdr lines) t nil (cons ln acc)))
-          ((or (equal t0 (cache-unexport)) (s/starts-with t0 "HOST_OS :=") (s/starts-with t0 "NO_CACHE ?=") (s/starts-with t0 "BUILD_CACHE_DIR ?=")
+          ((equal t0 (cache-unexport))
+           (mkw-extract-preamble (cdr lines) nil (odd-trailing-bs-p ln) (cons ln acc)))
+          ((or (s/starts-with t0 "HOST_OS :=") (s/starts-with t0 "NO_CACHE ?=") (s/starts-with t0 "BUILD_CACHE_DIR ?=")
                (s/starts-with t0 "SCRIPT_CACHE_SH =") (s/starts-with t0 "TOOL_PATH :="))
            (mkw-extract-preamble (cdr lines) nil (odd-trailing-bs-p ln) (cons ln acc)))
           (t (mkw-extract-preamble (cdr lines) nil nil acc)))))))

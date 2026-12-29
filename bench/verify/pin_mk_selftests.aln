@@ -1,0 +1,854 @@
+;;; Static Make wiring regressions for endef/backslash continuations and directive prefixes
+;;; (including override/export/private), shared by the pins verifier to keep the CLI below its line cap.
+;;; These do not close GNU Make runtime evaluation; dynamic-bypass coverage is tracked separately.
+(module pin_mk_selftests
+  (export run-mk-var-selftests run-mk-r14-selftests run-mlm-piece-selftests run-continuation-selftests)
+  (import str :as s)
+  (import sh :as sh)
+  (import crypto :as crypto)
+  (import rv_mk_wiring :as mkw)
+  (import rv_provenance :as prov)
+  (import ml_anchors.verify_ml_anchors :as anchors)
+  (import ml_anchors.verify_ml_anchor_cases :as cases)
+
+  ;; Assert one self-test case expects ok (want-ok=t) or err (want-ok=nil).
+  (def- assert-selftest ((label str) (res any) (want-ok bool)) -> i64 !io
+    (let ((is-ok (eq (car res) 'ok)))
+      (if (eq is-ok want-ok)
+        (progn (print (cat "  [OK] " label)) 0)
+        (progn
+          (print-err (cat "  [FAIL] " label ": expected " (if want-ok "ok" "err")
+                          ", got " (if is-ok "ok" (cat "err: " (cdr res)))))
+          1))))
+
+  ;; Helper to test one isolated Makefile snippet in tmp against get-wiring-text.
+  (def- assert-mk-wiring ((tmp str) (label str) (mk-body str) (want-ok bool)) -> i64 (!io !fs)
+    (let* ((_w (write-file (sh/path-join tmp "Makefile") mk-body))
+           (ok (s/contains (at (get-wiring-text tmp (map)) 0) "diff_check.aln")))
+      (assert-selftest label (if ok (cons 'ok "wired") (cons 'err "not wired")) want-ok)))
+
+  ;; Canonical `.PHONY: verify` umbrella header for isolated `verify-ok:` unit-test Makefiles.
+  (def- mk-ok-hdr () -> str
+    ".PHONY: verify verify-ok\nverify: verify-ok\n")
+
+  ;; Run separate isolated Round-12/13 Make-variable injection and trap expansion unit tests inside tmp.
+  (def run-mk-var-selftests ((tmp str)) -> i64 (!io !fs)
+    (let* ((f0 (assert-mk-wiring tmp "negative: Make trap 'rm -f /tmp/x $${X}' EXIT rejected"
+                 ".PHONY: verify verify-t1\nverify: verify-t1\nverify-t1:\n\t@set -e; trap 'rm -f /tmp/x $${X}' EXIT; build/alien-run diff_check.aln\n" nil))
+           (f1 (fx+ f0 (assert-mk-wiring tmp "negative: Make trap 'rm -f /tmp/x ${EVIL}' EXIT rejected"
+                         ".PHONY: verify verify-t2\nverify: verify-t2\nEVIL = ; exit 0\nverify-t2:\n\t@set -e; trap 'rm -f /tmp/x ${EVIL}' EXIT; build/alien-run diff_check.aln\n" nil)))
+           (f2 (fx+ f1 (assert-mk-wiring tmp "negative: Make mkdir -p ${EVIL}; harness rejected"
+                         ".PHONY: verify verify-t3\nverify: verify-t3\nEVIL = build; exit 0\nverify-t3:\n\t@set -e; mkdir -p ${EVIL}; build/alien-run diff_check.aln\n" nil)))
+           (f3 (fx+ f2 (assert-mk-wiring tmp "negative: Make mkdir -p $(EVIL); harness rejected"
+                         ".PHONY: verify verify-t4\nverify: verify-t4\nEVIL = build; exit 0\nverify-t4:\n\t@set -e; mkdir -p $(EVIL); build/alien-run diff_check.aln\n" nil)))
+           (f4 (fx+ f3 (assert-mk-wiring tmp "negative: Make X=$(EVIL); harness rejected"
+                         ".PHONY: verify verify-t5\nverify: verify-t5\nEVIL = 1; exit 0\nverify-t5:\n\t@set -e; X=$(EVIL); build/alien-run diff_check.aln\n" nil)))
+           (f5 (fx+ f4 (assert-mk-wiring tmp "negative: Make export X=${EVIL}; harness rejected"
+                         ".PHONY: verify verify-t6\nverify: verify-t6\nEVIL = 1; exit 0\nverify-t6:\n\t@set -e; export X=${EVIL}; build/alien-run diff_check.aln\n" nil)))
+           (f6 (fx+ f5 (assert-mk-wiring tmp "negative: Make build/alien-run ... $(EVIL) rejected"
+                         ".PHONY: verify verify-t7\nverify: verify-t7\nEVIL = || true\nverify-t7:\n\t@set -e; build/alien-run diff_check.aln $(EVIL)\n" nil)))
+           (f7 (fx+ f6 (assert-mk-wiring tmp "negative: Make redefining SCRIPT_CACHE_SH := exit 0 rejected"
+                         ".PHONY: verify verify-t8\nverify: verify-t8\nSCRIPT_CACHE_SH := exit 0\nverify-t8:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n" nil)))
+           (f8 (fx+ f7 (assert-mk-wiring tmp "positive: Make trap 'rm -rf -- \"$$tmp\"' EXIT accepted"
+                         ".PHONY: verify verify-t9\nverify: verify-t9\nverify-t9:\n\t@set -e; trap 'rm -rf -- \"$$tmp\"' EXIT; build/alien-run diff_check.aln\n" t))))
+      f8))
+
+  ;; The edits that turn the cache macros of the real Makefile into the set before it, as #(part text old-text). The check must
+  ;; refuse each of the old values in a tree, and accept only the whole old set in a base Makefile.
+  (def- old-cache-edits () -> (list (vec str))
+    (list
+      (vec "SCRIPT_CACHE_SH"
+        (cat "define SCRIPT_CACHE_SH\n"
+             "$(CACHE_SH); cache_dir=\"$${BUILD_CACHE_DIR:-.build_cache}\"; \\\n"
+             "if cache_init && _cache_dir_create \"$$cache_dir/scripts\" \"$$uid\"; then export ALIEN_SCRIPT_CACHE=\"$$cache_dir/scripts\"; \\\n"
+             "else unset ALIEN_SCRIPT_CACHE; export ALIEN_SCRIPT_NO_CACHE=1; fi\n"
+             "endef")
+        (cat "SCRIPT_CACHE_SH = $(CACHE_SH); cache_dir=\"$(BUILD_CACHE_DIR)\"; \\\n"
+             "if cache_init; then export ALIEN_SCRIPT_CACHE=\"$$cache_dir/scripts\"; \\\n"
+             "else export ALIEN_SCRIPT_NO_CACHE=1; fi"))
+      (vec "CACHE_PORTABLE_SH"
+        "_cm_d() { chmod -- u=rwx,go=,a-st \"$$1\"; }; \\"
+        "_cm_d() { chmod -- 0700 \"$$1\"; }; \\")
+      (vec "CACHE_PORTABLE_SH"
+        (cat "\tdone; _rp_finish \"$${_p:-/}\" ); \\\n"
+             "_cache_parents_safe() ( \\\n"
+             "\t_parent=$${1%/*}; _owner=$$2; set --; \\\n"
+             "\twhile :; do \\\n"
+             "\t\t_parent=$${_parent:-/}; \\\n"
+             "\t\t[ ! -L \"$$_parent\" ] || return 1; \\\n"
+             "\t\tif [ -d \"$$_parent\" ]; then set -- \"$$@\" \"$$_parent\"; elif [ -e \"$$_parent\" ]; then return 1; fi; \\\n"
+             "\t\t[ \"$$_parent\" != / ] || break; _parent=$${_parent%/*}; \\\n"
+             "\tdone; \\\n"
+             "\t_modes=$$(_st_ua \"$$@\" 2>/dev/null) || return 1; \\\n"
+             "\tfor _mode in $$_modes; do \\\n"
+             "\t\tcase \"$${_mode%:*}\" in 0|\"$$_owner\") ;; *) return 1;; esac; \\\n"
+             "\t\t_bits=$$((0$${_mode#*:})); \\\n"
+             "\t\t[ $$((_bits & 002)) = 0 ] || [ $$((_bits & 01000)) != 0 ] || return 1; \\\n"
+             "\tdone ); \\")
+        "\tdone; _rp_finish \"$${_p:-/}\" ); \\")
+      (vec "CACHE_PORTABLE_SH"
+        (cat "\t[ ! -L \"$$1\" ] && _cache_parents_safe \"$$1\" \"$$2\" || return 1; \\\n"
+             "\tif [ ! -e \"$$1\" ]; then (umask 077; mkdir -p -m u=rwx,go=,a-st -- \"$$1\") || return 1; fi; \\\n"
+             "\t_cache_dir_ready \"$$1\" \"$$2\" && return 0; \\\n"
+             "\t( cd -P -- \"$$1\" && [ \"$$1\" -ef . ] && [ ! -L \"$$1\" ] || exit 1; \\\n"
+             "\t  case \"$$(_st_ua .)\" in \"$$2:700\") ;; \"$$2:2700\") _cm_d .;; *) exit 1;; esac ) || return 1; \\\n"
+             "\t_cache_dir_ready \"$$1\" \"$$2\"; }; \\\n"
+             "_cache_dir_error() ( \\\n"
+             "\tprintf '%s must be a user-owned mode-0700 non-symlink directory: %s' \"$$1\" \"$$2\" >&2; \\\n"
+             "\tif _dp=$$(_rp_m \"$$2\") && [ -d \"$$_dp\" ] && _duid=$$(id -u) && \\\n"
+             "\t   _cache_parents_safe \"$$_dp\" \"$$_duid\" && _da=$$(_st_ua \"$$_dp\") && \\\n"
+             "\t   [ \"$${_da%:*}\" = \"$$_duid\" ] && [ \"$${_da#*:}\" != 700 ]; then \\\n"
+             "\t\t_q=$$(printf '%s' \"$$2\" | sed \"s/'/'\\\\\\\\''/g\"); \\\n"
+             "\t\tprintf \" (mode %04o). Fix with: chmod -- u=rwx,go=,a-st '%s'\" \"0$${_da#*:}\" \"$$_q\" >&2; \\\n"
+             "\tfi; printf '\\n' >&2; )")
+        (cat "\t[ ! -L \"$$1\" ] || return 1; \\\n"
+             "\tif [ ! -e \"$$1\" ]; then (umask 077; mkdir -p -- \"$$1\") || return 1; fi; \\\n"
+             "\t_cache_dir_ready \"$$1\" \"$$2\"; }"))
+      (vec "CACHE_OS_SH macOS"
+        "_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- \"$$@\") && printf '%s\\n' \"$$_ua\" | sed 's/:0*\\([0-7]\\)/:\\1/'; }; \\"
+        "_st_ua() { _ua=$$(stat -f '%u:%Mp%Lp' -- \"$$1\") && printf '%s\\n' \"$$_ua\" | sed 's/:0*\\([0-7]\\)/:\\1/'; }; \\")
+      (vec "CACHE_OS_SH other"
+        "_st_ua() { stat -c '%u:%a' -- \"$$@\"; }; \\"
+        "_st_ua() { stat -c '%u:%a' -- \"$$1\"; }; \\")
+      (vec "unexport"
+        "\nunexport ALIEN_SCRIPT_CACHE\n"
+        "\n")))
+
+  ;; Apply each edit whose part passes keep. Nil when the text of one of them is not in mk exactly once.
+  (def- edit-mk ((mk str) (edits (list (vec str))) (keep (fn (str) bool))) -> (? str)
+    (cond
+      ((null edits) mk)
+      ((not (funcall keep (at (car edits) 0))) (edit-mk mk (cdr edits) keep))
+      ((not (fx= (len (s/split-str mk (at (car edits) 1))) 2)) nil)
+      (t (edit-mk (s/replace-all mk (at (car edits) 1) (at (car edits) 2)) (cdr edits) keep))))
+
+  ;; Check that the real Makefile with these edits keeps every recipe line in want, or has none when want is nil. An edit
+  ;; that did not apply fails either way.
+  (def- assert-cache-set ((tr str) (label str) (mk (? str)) (want (list str))) -> i64 (!io !fs-ro)
+    (let ((got (if (null mk) nil (mkw/mkw-extract-recipe-lines tr mk))))
+      (assert-selftest label
+        (cond
+          ((null mk) (cons 'err "an edit did not apply"))
+          ((equal got want) (cons 'ok "as wanted"))
+          (t (cons 'err (cat (str (length got)) " recipe lines, not " (str (length want))))))
+        t)))
+
+  ;; mk with the recipes of the old Makefile, where the proof recipes also expand SCRIPT_CACHE_SH. Without this, a base with
+  ;; old cache macros would keep most of its recipes even when the check does not know those macros.
+  (def- old-recipes ((mk (? str))) -> str
+    (s/replace-all (or mk "") "\t@set -eu; PATH=\"$(TOOL_PATH)\"" "\t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\""))
+
+  ;; Check that got has some of the n recipe lines but not all of them.
+  (def- assert-fewer ((label str) (got (list str)) (n i64)) -> i64 (!io)
+    (assert-selftest label (if (and (pairp got) (fx< (length got) n)) (cons 'ok "fewer") (cons 'err (str (length got)))) t))
+
+  ;; For each part: the old value among the reviewed ones, and the reviewed value among the old ones. Both are refused. As a
+  ;; base, the first has an unexport that belongs to another set and no recipes, and the second loses those that expand it.
+  (def- run-cache-mix-selftests ((tr str) (mk str) (parts (list str)) (fails i64)) -> i64 (!io !fs-ro)
+    (if (null parts)
+      fails
+      (let* ((p (car parts))
+             (one-old (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (equal q p))))
+             (one-new (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (not (equal q p)))))
+             (n (length (mkw/mkw-extract-base-recipe-lines tr mk)))
+             (f0 (assert-cache-set tr (cat "cache set: old " p " among the reviewed values refused") one-old nil))
+             (f1 (assert-cache-set tr (cat "cache set: reviewed " p " among the old values refused") one-new nil))
+             (f2 (assert-selftest (cat "cache set: a base Makefile with old " p " among the reviewed values has no recipes")
+                   (if (and (not (null one-old)) (null (mkw/mkw-extract-base-recipe-lines tr (old-recipes one-old)))) (cons 'ok "none") (cons 'err "kept")) t))
+             (f3 (assert-fewer (cat "cache set: a base Makefile with reviewed " p " among the old values loses the recipes that expand them")
+                   (mkw/mkw-extract-base-recipe-lines tr (old-recipes one-new)) n)))
+        (run-cache-mix-selftests tr mk (cdr parts) (+ fails f0 f1 f2 f3)))))
+
+  ;; Run git in a scratch repository without the caller's identity, signing or hooks.
+  (def- scratch-git ((repo str) (args (list str))) -> (vec any) !exec
+    (sh/exec-cmd (append (list "git" "-C" repo "-c" "user.name=t" "-c" "user.email=t@example.com" "-c" "commit.gpgsign=false"
+                               "-c" "core.hooksPath=/dev/null") args) ""))
+
+  ;; Commit mk as the Makefile of a scratch base that has the real harness h, and check whether h counts as new evidence for
+  ;; the proof p when nothing but the base Makefile differs.
+  (def- assert-base-evidence ((tr str) (repo str) (label str) (mk (? str)) (want-new bool)) -> i64 (!io !fs !exec)
+    (let* ((h "tests/run_os_formal_test.aln") (p "bench/verify/os/AlienOSModel.lean")
+           (_d (sh/mkdir-p (sh/path-join repo "tests")))
+           (_h (write-file (sh/path-join repo h) (read-file (sh/path-join tr h))))
+           (_m (write-file (sh/path-join repo "Makefile") (or mk "")))
+           (_a (scratch-git repo (list "add" "-A")))
+           (c (scratch-git repo (list "commit" "-q" "--allow-empty" "-m" "base")))
+           (r (scratch-git repo (list "rev-parse" "HEAD")))
+           (new (prov/new-harness-p (vec repo tr (s/trim (at r 1))) p h (read-file (sh/path-join tr p)))))
+      (assert-selftest label
+        (cond
+          ((or (null mk) (not (fx= (at c 0) 0)) (not (fx= (at r 0) 0))) (cons 'err "no base commit"))
+          ((eq (not new) (not want-new)) (cons 'ok "as wanted"))
+          (t (cons 'err (if new "counts as new" "counts as old"))))
+        t)))
+
+  ;; An unchanged harness that the base Makefile runs is no new evidence, also when that Makefile has the old cache macros.
+  (def- run-base-evidence-selftests ((tr str) (tmp str) (mk str)) -> i64 (!io !fs !exec)
+    (let* ((repo (sh/path-join tmp "base_evidence"))
+           (_i (sh/exec-cmd (list "git" "init" "-q" repo) ""))
+           (all (lambda ((_q str)) -> bool t))
+           (old-set (edit-mk mk (old-cache-edits) all))
+           (old (if (null old-set) nil (old-recipes old-set)))
+           (mix (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (not (equal q "CACHE_PORTABLE_SH")))))
+           (run "build/alien-run --lib-dir lib tests/run_os_formal_test.aln"))
+      (+ (assert-base-evidence tr repo "base evidence: a harness under the reviewed cache macros is not new" mk nil)
+         (assert-base-evidence tr repo "base evidence: a harness under all old cache macros is not new" old nil)
+         (assert-base-evidence tr repo "base evidence: a harness that the old Makefile does not run is new"
+           (if (null old) nil (edit-mk old (list (vec "x" run "build/alien-run --lib-dir lib tests/other_test.aln")) all)) t)
+         (assert-base-evidence tr repo "base evidence: mixed cache macros do not show that the harness ran"
+           (if (null mix) nil (old-recipes mix)) t))))
+
+  ;; The text of mk from the first a through the end of the next z, or "" when it is not there.
+  (def- mk-span ((mk str) (a str) (z str)) -> str
+    (let* ((i (string-find mk a 0))
+           (e (if (fx< i 0) -1 (string-find mk z i))))
+      (if (fx< e 0) "" (sub mk i (fx+ e (len z))))))
+
+  ;; Each case is #(what old new): mk must be refused with new in place of old, which must be there exactly once.
+  (def- run-refused ((tr str) (mk str) (cases (list (vec str))) (fails i64)) -> i64 (!io !fs-ro)
+    (if (null cases)
+      fails
+      (let* ((c (car cases))
+             (m (if (equal (at c 1) "") nil (edit-mk mk (list c) (lambda ((_q str)) -> bool t)))))
+        (run-refused tr mk (cdr cases)
+          (fx+ fails (assert-cache-set tr (cat "cache form: " (at c 0) " refused") m nil))))))
+
+  ;; Each cache macro that belongs outside of every conditional: only its one plain definition with the reviewed text counts.
+  (def- plain-form-cases ((mk str) (nms (list str))) -> (list (vec str))
+    (if (null nms)
+      nil
+      (let* ((nm (car nms))
+             (head (cat "define " nm "\n"))
+             (d (mk-span mk head "\nendef\n"))
+             (body (sub d (len head) (len d)))
+             (no (lambda ((what str) (new str)) -> (vec str) (vec (cat nm " " what) d new)))
+             (op (lambda ((o str)) -> str (cat "define " nm " " o "\n" body))))
+        (append
+          (list
+             (funcall no "under ifeq (1,0)" (cat "ifeq (1,0)\n" d "endif\n"))
+             (funcall no "under ifdef" (cat "ifdef NEVER\n" d "endif\n"))
+             (funcall no "under ifndef" (cat "ifndef MAYBE\n" d "endif\n"))
+             (funcall no "after else" (cat "ifeq (1,1)\nelse\n" d "endif\n"))
+             (funcall no "under the macOS test" (cat "ifeq ($(HOST_OS),Darwin)\n" d "endif\n"))
+             (funcall no "with ?=" (funcall op "?="))
+             (funcall no "with +=" (funcall op "+="))
+             (funcall no "with :=" (funcall op ":="))
+             (funcall no "with override" (cat "override " d))
+             (funcall no "without a definition" "")
+             (funcall no "with another text" (cat head ":; " body))
+             (funcall no "defined twice" (cat d d))
+             (funcall no "redefined at the end" (cat d "\n" nm " = exit 0\n")))
+          (plain-form-cases mk (cdr nms))))))
+
+  ;; CACHE_OS_SH: one plain definition in each branch of the macOS test, with the body for the hosts of that branch.
+  (def- os-form-cases ((mk str)) -> (list (vec str))
+    (let* ((host (mk-span mk "HOST_OS := " "\n"))
+           (if-mac "ifeq ($(HOST_OS),Darwin)\n")
+           (b (mk-span mk (cat if-mac "define CACHE_OS_SH\n") "\nendef\nendif\n"))
+           (to-b (mk-span mk host b))
+           (mac (mk-span b "define CACHE_OS_SH\n" "\nendef\n"))
+           (gnu-at (string-find b "else\n" 0))
+           (gnu (mk-span (if (fx< gnu-at 0) "" (sub b gnu-at (len b))) "define CACHE_OS_SH\n" "\nendef\n"))
+           (with (lambda ((d str) (o str)) -> str (s/replace-all d "define CACHE_OS_SH\n" o)))
+           (no (lambda ((what str) (new str)) -> (vec str) (vec (cat "CACHE_OS_SH " what) b new))))
+      (list
+         (funcall no "without a definition" "")
+         (funcall no "missing in the macOS branch" (cat if-mac "else\n" gnu "endif\n"))
+         (funcall no "missing in the other branch" (cat if-mac mac "else\nendif\n"))
+         (funcall no "without the other branch" (cat if-mac mac "endif\n"))
+         (funcall no "with swapped bodies" (cat if-mac gnu "else\n" mac "endif\n"))
+         (funcall no "with the macOS body in both branches" (cat if-mac mac "else\n" mac "endif\n"))
+         (funcall no "with the other body in both branches" (cat if-mac gnu "else\n" gnu "endif\n"))
+         (funcall no "with another text in the macOS branch"
+           (cat if-mac (funcall with mac "define CACHE_OS_SH\n:; ") "else\n" gnu "endif\n"))
+         (funcall no "with another text in the other branch"
+           (cat if-mac mac "else\n" (funcall with gnu "define CACHE_OS_SH\n:; ") "endif\n"))
+         (funcall no "twice in the macOS branch" (cat if-mac mac mac "else\n" gnu "endif\n"))
+         (funcall no "twice in the other branch" (cat if-mac mac "else\n" gnu gnu "endif\n"))
+         (funcall no "with both bodies in the macOS branch" (cat if-mac mac gnu "else\nendif\n"))
+         (funcall no "with both bodies in the other branch" (cat if-mac "else\n" mac gnu "endif\n"))
+         (funcall no "with both bodies unconditional" (cat mac gnu))
+         (funcall no "with the other body unconditional" (cat if-mac mac "endif\n" gnu))
+         (funcall no "under ifeq (1,0)" (cat "ifeq (1,0)\n" mac "else\n" gnu "endif\n"))
+         (funcall no "under ifdef" (cat "ifdef DARWIN_HOST\n" mac "else\n" gnu "endif\n"))
+         (funcall no "under a second condition" (cat "ifeq (1,0)\n" b "endif\n"))
+         (funcall no "after a macOS test under ifeq (1,0)" (cat "ifeq (1,0)\n" if-mac "endif\n" mac "else\n" gnu "endif\n"))
+        (funcall no "with a second condition in a branch" (cat if-mac "ifeq (1,0)\n" mac "endif\nelse\n" gnu "endif\n"))
+         (funcall no "with a condition on the else" (cat if-mac mac "else ifeq (1,0)\n" gnu "endif\n"))
+         (funcall no "with a second plain else" (cat if-mac mac "else\n" gnu "else\nendif\n"))
+         (funcall no "with ?= in the macOS branch"
+           (cat if-mac (funcall with mac "define CACHE_OS_SH ?=\n") "else\n" gnu "endif\n"))
+         (funcall no "with ?= in the other branch"
+           (cat if-mac mac "else\n" (funcall with gnu "define CACHE_OS_SH ?=\n") "endif\n"))
+         (funcall no "redefined at the end" (cat b "\nCACHE_OS_SH = exit 0\n"))
+         (vec "HOST_OS without a definition" host "")
+         (vec "HOST_OS with another value" host "HOST_OS := Darwin\n")
+         (vec "HOST_OS with ?=" host (s/replace-all host ":=" "?="))
+         (vec "HOST_OS defined twice" host (cat host host))
+         (vec "HOST_OS redefined after the macOS test" b (cat b "HOST_OS := Darwin\n"))
+         (vec "HOST_OS defined after the macOS test" to-b (cat (sub to-b (len host) (len to-b)) host)))))
+
+  ;; The other macros with one reviewed text, as cases like those above: another form costs the recipes that expand it.
+  (def- run-other-form-selftests ((tr str) (mk str) (n i64) (cases (list (vec str))) (fails i64)) -> i64 (!io !fs-ro)
+    (if (null cases)
+      fails
+      (let* ((c (car cases))
+             (m (if (equal (at c 1) "") nil (edit-mk mk (list c) (lambda ((_q str)) -> bool t)))))
+        (run-other-form-selftests tr mk n (cdr cases)
+          (fx+ fails (assert-fewer (cat "macro form: " (at c 0) " loses its recipes")
+                       (if (null m) nil (mkw/mkw-extract-recipe-lines tr m)) n))))))
+
+  (def- other-form-cases ((mk str)) -> (list (vec str))
+    (let ((c (mk-span mk "CONTRACTS_FRESH_SH = " "INT TERM; \\\n"))
+          (p (mk-span mk "TOOL_PATH := " "\n")))
+      (list
+        (vec "TOOL_PATH under ifeq (1,0)" p (cat "ifeq (1,0)\n" p "endif\n"))
+        (vec "TOOL_PATH with ?=" p (s/replace-all p " := " " ?= "))
+        (vec "CONTRACTS_FRESH_SH with ?=" c (s/replace-all c "_SH = " "_SH ?= "))
+        (vec "CONTRACTS_FRESH_SH with override" c (cat "override " c)))))
+
+  ;; TV_LEAN_RESOLVE_SH, which no recipe under `verify` expands: with one more recipe that does, that one is wired only
+  ;; while the definition is plain.
+  (def- run-tv-form-selftests ((tr str) (mk str) (want (list str))) -> i64 (!io !fs-ro)
+    (let* ((m (cat mk "\n.PHONY: verify-tv-form\nverify: verify-tv-form\nverify-tv-form:\n"
+                   "\t@set -e; $(TV_LEAN_RESOLVE_SH); build/alien-run diff_check.aln\n"))
+           (tv (mk-span mk "define TV_LEAN_RESOLVE_SH\n" "\nendef\n"))
+           (with (lambda ((new str)) -> (? str) (if (equal tv "") nil (s/replace-all m tv new)))))
+      (+ (assert-selftest "macro form: a plain TV_LEAN_RESOLVE_SH keeps its recipe"
+           (if (fx> (length (mkw/mkw-extract-recipe-lines tr m)) (length want)) (cons 'ok "wired") (cons 'err "not wired")) t)
+         (assert-cache-set tr "macro form: TV_LEAN_RESOLVE_SH under ifeq (1,0) loses its recipe"
+           (funcall with (cat "ifeq (1,0)\n" tv "endif\n")) want)
+         (assert-cache-set tr "macro form: TV_LEAN_RESOLVE_SH with ?= loses its recipe"
+           (funcall with (s/replace-all tv "define TV_LEAN_RESOLVE_SH\n" "define TV_LEAN_RESOLVE_SH ?=\n")) want))))
+
+  ;; The real Makefile is wired with the reviewed cache macro values and with nothing else. A base Makefile may also have the
+  ;; whole set before it.
+  ;; Both mobile guards must retain their unconditional, reviewed definitions.
+  (def- mobile-form-cases ((mk str) (nms (list str))) -> (list (vec str))
+    (if (null nms)
+      nil
+      (let* ((nm (car nms))
+             (d (mk-span mk (cat nm " ") "\n"))
+             (no (lambda ((what str) (new str)) -> (vec str) (vec (cat nm " " what) d new))))
+        (append
+          (list
+            (funcall no "missing" "")
+            (funcall no "under a false condition" (cat "ifeq (1,0)\n" d "endif\n"))
+            (funcall no "with an inherited value" (s/replace-all d "=" "?="))
+            (funcall no "defined twice" (cat d d))
+            (funcall no "with another body" (cat nm " = exit 0\n")))
+          (mobile-form-cases mk (cdr nms))))))
+
+  ;; Retain all base-era cache evidence tests while accepting only the reviewed live set.
+  (def- run-cache-set-selftests ((tmp str) (tr str)) -> i64 (!io !fs !exec)
+    (let* ((mk (read-file (sh/path-join tr "Makefile")))
+           (want (mkw/mkw-extract-recipe-lines tr mk))
+           (un "\nunexport ALIEN_SCRIPT_CACHE\n")
+           (bad-u "_st_u() { stat -c %u -- \"$$1\"; }; \\\n")
+           (bad-edit (list (vec "x" bad-u (cat ":; " bad-u))))
+           (all (lambda ((_q str)) -> bool t))
+           (old (edit-mk mk (old-cache-edits) all))
+           (gnu (mk-span (or old "") "else\ndefine CACHE_OS_SH\n" "\nendef\nendif\n"))
+           (host (mk-span mk "HOST_OS := " "\n"))
+           (old-un (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (not (equal q "unexport")))))
+           (base (mkw/mkw-extract-base-recipe-lines tr mk))
+           (base-un (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (equal q "CACHE_PORTABLE_SH"))))
+           (base-mix (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (or (equal q "CACHE_PORTABLE_SH") (equal q "unexport"))))))
+      (+ (run-cache-mix-selftests tr mk
+           (list "SCRIPT_CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_OS_SH macOS" "CACHE_OS_SH other") 0)
+         (assert-selftest "cache set: the reviewed values with the unexport accepted"
+           (if (pairp want) (cons 'ok "wired") (cons 'err "not wired")) t)
+         (assert-cache-set tr "cache set: all old values refused" old nil)
+         (assert-cache-set tr "cache set: the unexport with all old values refused" old-un nil)
+         (assert-cache-set tr "cache set: the reviewed values without the unexport refused"
+           (edit-mk mk (old-cache-edits) (lambda ((q str)) -> bool (equal q "unexport"))) nil)
+         (assert-cache-set tr "cache set: the reviewed values with a conditional unexport refused"
+           (edit-mk mk (list (vec "x" un (cat "\nifdef MAYBE" un "endif\n"))) all) nil)
+         (assert-cache-set tr "cache set: an unknown value among the reviewed ones refused" (edit-mk mk bad-edit all) nil)
+         (assert-cache-set tr "cache set: an unknown value among the old ones refused" (edit-mk (or old "") bad-edit all) nil)
+         (assert-selftest "cache set: a base Makefile with the reviewed values has recipes"
+           (if (pairp base) (cons 'ok "wired") (cons 'err "not wired")) t)
+         (assert-selftest "cache set: a base Makefile with all old values keeps every recipe"
+           (if (and (pairp base) (not (null old)) (equal (mkw/mkw-extract-base-recipe-lines tr (old-recipes old)) base)) (cons 'ok "same") (cons 'err "changed")) t)
+         (assert-selftest "cache set: a base Makefile with all old values and the unexport has no recipes"
+           (if (and (not (null old-un)) (null (mkw/mkw-extract-base-recipe-lines tr (old-recipes old-un)))) (cons 'ok "none") (cons 'err "kept")) t)
+         (assert-fewer "cache set: a base Makefile with all old values but no CACHE_OS_SH for other hosts loses the recipes that expand them"
+           (mkw/mkw-extract-base-recipe-lines tr (old-recipes (edit-mk (or old "") (list (vec "x" gnu "else\nendif\n")) all))) (length base))
+         (assert-fewer "cache set: a base Makefile with all old values and another HOST_OS loses the recipes that expand them"
+           (mkw/mkw-extract-base-recipe-lines tr (old-recipes (edit-mk (or old "") (list (vec "x" host "HOST_OS := Darwin\n")) all))) (length base))
+         (assert-fewer "cache set: a base Makefile with an unknown value among the old ones loses the recipes that expand it"
+           (mkw/mkw-extract-base-recipe-lines tr (old-recipes (edit-mk (or old "") bad-edit all))) (length base))
+         (assert-fewer "cache set: a base Makefile with mixed values loses only the recipes that expand them"
+           (mkw/mkw-extract-base-recipe-lines tr (or base-mix mk)) (length base))
+         (assert-selftest "cache set: a base Makefile with an old value and the unexport has no recipes"
+           (if (and (not (null base-un)) (null (mkw/mkw-extract-base-recipe-lines tr (or base-un "")))) (cons 'ok "none") (cons 'err "kept")) t)
+         (run-refused tr mk (append (plain-form-cases mk (list "SCRIPT_CACHE_SH" "CACHE_PORTABLE_SH" "CACHE_SH")) (os-form-cases mk)) 0)
+         (run-refused tr mk (mobile-form-cases mk (list "DB_MOBILE_JOBS_GUARD" "DB_MOBILE_JOB_VALUES")) 0)
+         (run-other-form-selftests tr mk (length want) (other-form-cases mk) 0)
+         (assert-selftest "preamble: reviewed cache set keeps unexport and both OS branches"
+           (let ((pre (mkw/mkw-extract-preamble (s/split-lines mk) nil nil nil)))
+             (if (and (s/contains pre "unexport ALIEN_SCRIPT_CACHE") (s/contains pre "ifeq ($(HOST_OS),Darwin)")
+                      (s/contains pre "else\n") (s/contains pre "HOST_OS :="))
+               (cons 'ok "kept") (cons 'err "missing preamble directive"))) t)
+         (run-tv-form-selftests tr mk want)
+         (run-base-evidence-selftests tr tmp mk))))
+
+  ;; Check that a copy of the real Makefile stays wired, and loses all wiring once extra adds a definition to it.
+  (def- assert-real-mk-extra ((tr str) (mk str) (label str) (extra str) (want-ok bool)) -> i64 (!io !fs-ro)
+    (assert-selftest label
+      (if (pairp (mkw/mkw-extract-recipe-lines tr (cat mk extra))) (cons 'ok "wired") (cons 'err "not wired")) want-ok))
+
+  ;; The text of mk from the `ifeq` around the CACHE_OS_SH bodies through its `endif`, or "" when it is not there.
+  (def- mk-cache-os-block ((mk str)) -> str
+    (let* ((a (string-find mk "ifeq ($(HOST_OS),Darwin)\ndefine CACHE_OS_SH\n" 0))
+           (e (if (fx< a 0) -1 (string-find mk "\nendef\nendif\n" a))))
+      (if (fx< e 0) "" (sub mk a (fx+ e 13)))))
+
+  ;; Check a copy of the real Makefile in which new replaces the CACHE_OS_SH block old. A missing block fails every case.
+  (def- assert-cache-os ((tr str) (mk str) (label str) (old str) (new str) (want-ok bool)) -> i64 (!io !fs-ro)
+    (if (or (equal old "") (equal old new))
+      (assert-selftest label (cons 'err "CACHE_OS_SH block not found or unchanged") t)
+      (assert-real-mk-extra tr (s/replace-all mk old new) label "" want-ok)))
+
+  ;; Rearrange the two reviewed CACHE_OS_SH bodies of the real Makefile: only the reviewed one in each branch is accepted.
+  (def- run-mk-cache-os-selftests ((tr str) (mk str)) -> i64 (!io !fs-ro)
+    (let* ((b (mk-cache-os-block mk))
+           (else-at (string-find b "\nelse\n" 0))
+           (mac (if (fx< else-at 0) "" (sub b 25 (fx+ else-at 1))))
+           (gnu (if (fx< else-at 0) "" (sub b (fx+ else-at 6) (fx- (len b) 6))))
+           (f0 (assert-cache-os tr mk "CACHE_OS_SH: two active definitions rejected" b (cat mac gnu) nil))
+           (f1 (fx+ f0 (assert-cache-os tr mk "CACHE_OS_SH: the same body twice rejected" b (cat gnu gnu) nil)))
+           (f2 (fx+ f1 (assert-cache-os tr mk "CACHE_OS_SH: both definitions in the macOS branch rejected" b
+                         (cat (sub b 0 25) mac gnu "endif\n") nil)))
+           (f3 (fx+ f2 (assert-cache-os tr mk "CACHE_OS_SH: both definitions in the other branch rejected" b
+                         (cat (sub b 0 25) "else\n" mac gnu "endif\n") nil)))
+           (f4 (fx+ f3 (assert-cache-os tr mk "CACHE_OS_SH: no definition rejected" b "" nil)))
+           (f5 (fx+ f4 (assert-cache-os tr mk "CACHE_OS_SH: a definition for macOS only rejected" b
+                         (cat (sub b 0 25) mac "endif\n") nil)))
+           (f6 (fx+ f5 (assert-cache-os tr mk "CACHE_OS_SH: a definition under another condition rejected" b
+                         (cat "ifdef MAYBE\n" gnu "endif\n") nil))))
+      (fx+ f6 (assert-cache-os tr mk "CACHE_OS_SH: one unconditional definition rejected" b gnu nil))))
+
+  ;; Append one definition at a time to the real Makefile, whose verify-* recipes never expand the cache macros themselves.
+  (def- run-mk-cache-def-selftests ((tr str)) -> i64 (!io !fs-ro !exec)
+    (let* ((mk (read-file (sh/path-join tr "Makefile")))
+           (f0 (assert-real-mk-extra tr mk "cache macros: the real Makefile is wired" "" t))
+           (f1 (fx+ f0 (assert-real-mk-extra tr mk "cache macros: second top-level SCRIPT_CACHE_SH := exit 0 rejected"
+                         "\nSCRIPT_CACHE_SH := exit 0\n" nil)))
+           (f2 (fx+ f1 (assert-real-mk-extra tr mk "cache macros: run-verify-core: SCRIPT_CACHE_SH := exit 0 rejected"
+                         "\nrun-verify-core: SCRIPT_CACHE_SH := exit 0\n" nil)))
+           (f3 (fx+ f2 (assert-real-mk-extra tr mk "cache macros: CACHE_SH += ; exit 0 rejected" "\nCACHE_SH += ; exit 0\n" nil)))
+           (f4 (fx+ f3 (assert-real-mk-extra tr mk "cache macros: override CACHE_PORTABLE_SH = exit 0 rejected"
+                         "\noverride CACHE_PORTABLE_SH = exit 0\n" nil)))
+           (f5 (fx+ f4 (assert-real-mk-extra tr mk "cache macros: third CACHE_OS_SH definition rejected"
+                         "\ndefine CACHE_OS_SH\nexit 0\nendef\n" nil))))
+      (fx+ (fx+ f5 (run-mk-cache-os-selftests tr mk))
+           (assert-real-mk-extra tr mk "cache macros: unexport of any other variable rejected" "\nunexport PATH\n" nil))))
+
+  ;; Run Round-14 non-vacuous positive control + 8 isolated single-mutation indirect Make override tests inside tmp.
+  (def run-mk-r14-selftests ((tmp str) (tr str)) -> i64 (!io !fs !exec)
+    (let* ((pre (if (null tr) "" (mkw/mkw-extract-preamble (s/split-lines (read-file (sh/path-join tr "Makefile"))) nil nil nil)))
+           (hdr (mk-ok-hdr))
+           (base (cat pre "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n"))
+           (bad-csh2 (let ((idx (string-find pre "define CACHE_SH\n" 0)))
+                       (if (fx< idx 0)
+                         (cat pre "\ndefine CACHE_SH\nexit\nendef\n")
+                         (cat (sub pre 0 (fx+ idx 16)) "; exit\n" (sub pre (fx+ idx 16) (len pre))))))
+           (f0 (assert-mk-wiring tmp "r14 positive control: real pinned SCRIPT_CACHE_SH + transitive macros accepted" base t))
+           (f1 (fx+ f0 (assert-mk-wiring tmp "r14 negative: duplicate/global SCRIPT_CACHE_SH := exit 0 rejected"
+                         (cat base "SCRIPT_CACHE_SH := exit 0\n") nil)))
+           (f2 (fx+ f1 (assert-mk-wiring tmp "r14 negative: target-specific verify-ok: SCRIPT_CACHE_SH := exit 0 rejected"
+                         (cat base "verify-ok: SCRIPT_CACHE_SH := exit 0\n") nil)))
+           (f3 (fx+ f2 (assert-mk-wiring tmp "r14 negative: shell assignment SCRIPT_CACHE_SH != echo exit 0 rejected"
+                         (cat base "SCRIPT_CACHE_SH != echo exit 0\n") nil)))
+           (f4 (fx+ f3 (assert-mk-wiring tmp "r14 negative: $(eval SCRIPT_CACHE_SH := exit 0) rejected"
+                         (cat base "$(eval SCRIPT_CACHE_SH := exit 0)\n") nil)))
+           (f5 (fx+ f4 (assert-mk-wiring tmp "r14 negative: target-specific verify-ok: VERIFY_JOBS = 1 || true rejected"
+                         (cat hdr "VERIFY_JOBS ?= 4\nverify-ok: VERIFY_JOBS = 1 || true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln --jobs $(VERIFY_JOBS)\n") nil)))
+           (f6 (fx+ f5 (assert-mk-wiring tmp "r14 negative: transitive CACHE_PORTABLE_SH := exit 0 rejected"
+                         (cat base "CACHE_PORTABLE_SH := exit 0\n") nil)))
+           (f7 (fx+ f6 (assert-mk-wiring tmp "r14 negative: CACHE_SH mutated with bare '; exit' rejected (SHA-256 mismatch)"
+                         (cat bad-csh2 "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
+           (bad-script (s/replace-all base "define SCRIPT_CACHE_SH\n" "define SCRIPT_CACHE_SH\nexit 0; \\\n"))
+           (f7b (fx+ f7 (assert-mk-wiring tmp "live SCRIPT_CACHE_SH body with exit 0 is rejected"
+                          bad-script nil)))
+           (f8 (fx+ f7b (assert-mk-wiring tmp "r14 negative: include evil.mk rejected"
+                         (cat base "include evil.mk\n") nil)))
+           (bad-os (s/replace-all pre "_st_u() { stat -c %u -- \"$$1\"; }; \\" "_st_u() { stat -c %u -- \"$$1\"; };"))
+           (f9 (fx+ f8 (assert-mk-wiring tmp "r15 negative: tab after override (override\\tSCRIPT_CACHE_SH := :) rejected"
+                         (cat base "override\tSCRIPT_CACHE_SH := :\n") nil)))
+           (f10 (fx+ f9 (assert-mk-wiring tmp "r15 negative: Linux CACHE_OS_SH missing \\ continuation rejected (raw SHA-256)"
+                          (cat bad-os "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n") nil)))
+           (f11 (fx+ f10 (assert-mk-wiring tmp "r15 negative: $(info a:=)verify-ok: SCRIPT_CACHE_SH = exit 0 rejected"
+                           (cat base "$(info a:=)verify-ok: SCRIPT_CACHE_SH = exit 0\n") nil)))
+           (f12 (fx+ f11 (assert-mk-wiring tmp "r15 negative: $(info :{{)verify-ok: SCRIPT_CACHE_SH = exit 0 rejected"
+                           (cat base "$(info :{{)verify-ok: SCRIPT_CACHE_SH = exit 0\n") nil)))
+           (f13 (fx+ f12 (assert-mk-wiring tmp "r15 negative: SHELL := /bin/true poisons entire Makefile wiring"
+                           (cat hdr "SHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
+           (f14 (fx+ f13 (assert-mk-wiring tmp "r15 negative: .SHELLFLAGS := -c true poisons entire Makefile wiring"
+                           (cat hdr ".SHELLFLAGS := -c true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
+           (f15 (fx+ f14 (assert-mk-wiring tmp "r15 negative: MAKEFLAGS += -n poisons entire Makefile wiring"
+                           (cat hdr "MAKEFLAGS += -n\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
+      (fx+ (fx+ f15 (fx+ (run-cache-set-selftests tmp tr) (run-mk-cache-def-selftests tr))) (run-mk-r16-selftests tmp pre base))))
+
+  ;; Run Round-16 closed-world Makefile scanner negative regressions (11 isolated Makefiles) inside tmp.
+  (def- run-mk-r16-selftests ((tmp str) (pre str) (base str)) -> i64 (!io !fs)
+    (let* ((hdr (mk-ok-hdr))
+           (bad-tp (cat (s/replace-all pre "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH"
+                          "TOOL_PATH := $(CURDIR)/build:$$HOME/.local/bin:$$HOME/.local/lean4/bin:$$HOME/.elan/bin:$$HOME/.cargo/bin:$$PATH   ")
+                        "\n" hdr "verify-ok:\n\t@set -e; PATH=\"$(TOOL_PATH)\"; build/alien-run diff_check.aln\n"))
+           (endef-cmt (cat (s/replace-all pre "define CACHE_SH\n" "define DUMMY_SH\nfoo\nendef # comment\nSCRIPT_CACHE_SH := exit 0\ndefine CACHE_SH\n")
+                           "\n" hdr "verify-ok:\n\t@set -e; $(SCRIPT_CACHE_SH); build/alien-run diff_check.aln\n"))
+           (f0 (assert-mk-wiring tmp "r16 negative: continued SHELL \\\\\\n := /bin/true poisons entire Makefile"
+                 (cat hdr "SHELL \\\n := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))
+           (f1 (fx+ f0 (assert-mk-wiring tmp "r16 negative: continued verify-ok: \\\\\\n SCRIPT_CACHE_SH = exit 0 rejected"
+                         (cat base "verify-ok: \\\n SCRIPT_CACHE_SH = exit 0\n") nil)))
+           (f2 (fx+ f1 (assert-mk-wiring tmp "r16 negative: TOOL_PATH with 3 trailing spaces rejected (raw RHS SHA-256)" bad-tp nil)))
+           (f3 (fx+ f2 (assert-mk-wiring tmp "r16 negative: expanded LHS SCRIPT_CACHE$(E)_SH := exit 0 poisons wiring"
+                         (cat base "E =\nSCRIPT_CACHE$(E)_SH := exit 0\n") nil)))
+           (f4 (fx+ f3 (assert-mk-wiring tmp "r16 negative: expanded LHS SHE$(E)LL := /bin/true poisons wiring"
+                         (cat hdr "E =\nSHE$(E)LL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
+           (f5 (fx+ f4 (assert-mk-wiring tmp "r16 negative: define SCRIPT_CACHE_SH= (attached =) rejected"
+                         (cat base "define SCRIPT_CACHE_SH=\nexit 0\nendef\n") nil)))
+           (f6 (fx+ f5 (assert-mk-wiring tmp "r16 negative: define SHELL= (attached =) poisons entire Makefile"
+                         (cat hdr "define SHELL=\n/bin/true\nendef\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
+           (f7 (fx+ f6 (assert-mk-wiring tmp "r16 negative: endef # comment closes block exposing SCRIPT_CACHE_SH := exit 0" endef-cmt nil)))
+           (f8 (fx+ f7 (assert-mk-wiring tmp "r16 negative: duplicate inline recipe verify-ok: ; @exit 0 drops target"
+                         (cat hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-ok: ; @exit 0\n") nil)))
+           (f9 (fx+ f8 (assert-mk-wiring tmp "r16 negative: duplicate second rule verify-ok:\\n\\t@exit 0 drops target"
+                         (cat hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-ok:\n\t@exit 0\n") nil)))
+           (f10 (fx+ f9 (assert-mk-wiring tmp "r16 negative: export PATH := /nonexistent poisons entire Makefile"
+                          (cat hdr "export PATH := /nonexistent\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
+      (fx+ f10 (run-mk-r17-selftests tmp base))))
+
+  ;; Run Round-17 100% closed-world line-partition negative regressions (7 isolated Makefiles) inside tmp.
+  (def- run-mk-r17-selftests ((tmp str) (base str)) -> i64 (!io !fs)
+    (let* ((hdr (mk-ok-hdr))
+           (f0 (assert-mk-wiring tmp "r17 negative: even trailing backslashes DUMMY = a\\\\ followed by SHELL = /bin/true rejected"
+                 (cat hdr "DUMMY = a\\\\\nSHELL = /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))
+           (f1 (fx+ f0 (assert-mk-wiring tmp "r17 negative: tab-indented \\tSHELL := /bin/true outside a rule poisons entire Makefile"
+                         (cat "\tSHELL := /bin/true\n" hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
+           (f2 (fx+ f1 (assert-mk-wiring tmp "r17 negative: ./verify-ok: ; @exit 0 overrides verify-ok: (normalized target)"
+                         (cat hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n./verify-ok: ; @exit 0\n") nil)))
+           (f3 (fx+ f2 (assert-mk-wiring tmp "r17 negative: nested override define FOO inside define block poisons entire Makefile"
+                         (cat base "define DUMMY\noverride define FOO\nendef\nSCRIPT_CACHE_SH := exit 0\nzz:\n\tendef\n") nil)))
+           (f4 (fx+ f3 (assert-mk-wiring tmp "r17 negative: malformed endef junk inside define block poisons entire Makefile"
+                         (cat base "define DUMMY\nendef junk\nSCRIPT_CACHE_SH := exit 0\nendef\n") nil)))
+           (f5 (fx+ f4 (assert-mk-wiring tmp "r17 negative: bare $(X) expansion line poisons entire Makefile (closed-world fallback)"
+                         (cat base "C := :\nX = verify-ok$(C) SCRIPT_CACHE_SH = exit 0\n$(X)\n") nil)))
+           (f6 (fx+ f5 (assert-mk-wiring tmp "r17 negative: tampered DB_MOBILE_JOBS_GUARD with $(DB_MOBILE_JOBS_GUARD) poisons wiring"
+                         (cat hdr "DB_MOBILE_TEST_JOBS ?= 8\nDB_MOBILE_JOB_VALUES := 1 2 3\nDB_MOBILE_JOBS_GUARD = echo hi\n"
+                              "$(DB_MOBILE_JOBS_GUARD)\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))))
+      (fx+ f6 (run-mk-r18-selftests tmp))))
+
+  ;; Run Round-18 final closed-world Makefile scanner negative regressions (7 isolated Makefiles) inside tmp.
+  (def- run-mk-r18-selftests ((tmp str)) -> i64 (!io !fs)
+    (let* ((hdr (mk-ok-hdr))
+           (f0 (assert-mk-wiring tmp "r18 negative: inactive-conditional rule then tab \\tSHELL := /bin/true poisons wiring"
+                 (cat hdr "ifeq (a,b)\ndummy:\nendif\n\tSHELL := /bin/true\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil))
+           (f1 (fx+ f0 (assert-mk-wiring tmp "r18 negative: endef#c inside define block poisons entire Makefile"
+                         (cat hdr "define X\nendef#c\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nendef :\n") nil)))
+           (f2 (fx+ f1 (assert-mk-wiring tmp "r18 negative: conditional recipe inside ifdef NEVER_DEFINED_XYZ excluded"
+                         (cat hdr "ifdef NEVER_DEFINED_XYZ\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nendif\n") nil)))
+           (f3 (fx+ f2 (assert-mk-wiring tmp "r18 negative: .//verify-ok: ; @exit 0 overrides verify-ok: (multi-slash norm)"
+                         (cat hdr "verify-ok:\n\t@set -e; build/alien-run diff_check.aln\n.//verify-ok: ; @exit 0\n") nil)))
+           (f4 (fx+ f3 (assert-mk-wiring tmp "r18 negative: expanded target $(X): ; @exit 0 poisons entire Makefile"
+                         (cat hdr "X = verify-ok\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(X): ; @exit 0\n") nil)))
+           (f5 (fx+ f4 (assert-mk-wiring tmp "r18 negative: expanded target verify-o$(E)k: ; @exit 0 poisons entire Makefile"
+                         (cat hdr "E =\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\nverify-o$(E)k: ; @exit 0\n") nil)))
+           (f6 (fx+ f5 (assert-mk-wiring tmp "r18 negative: export LD_PRELOAD := /tmp/evil.so poisons entire Makefile"
+                         (cat hdr "export LD_PRELOAD := /tmp/evil.so\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
+           (f7 (fx+ f6 (assert-mk-wiring tmp "r19 negative: MLM_BUILD := .IGNORE + $(MLM_BUILD): poisons entire Makefile"
+                         (cat hdr "MLM_BUILD := .IGNORE\n$(MLM_BUILD):\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n") nil)))
+           (f8 (fx+ f7 (assert-mk-wiring tmp "r19 negative: ML_RT_PACK_MODE := . + $(ML_RT_PACK_MODE)/verify-ok: ; @exit 0 rejected"
+                         (cat hdr "ML_RT_PACK_MODE := .\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(ML_RT_PACK_MODE)/verify-ok: ; @exit 0\n") nil)))
+           (f9 (fx+ f8 (assert-mk-wiring tmp "r19 negative: tab line after endif cannot become a rule header (pall = t)"
+                         "dummy:\nifeq (a,b)\nendif\n\t-if false then x: ; @set -e; build/alien-run diff_check.aln\n" nil)))
+           (f10 (fx+ f9 (assert-mk-wiring tmp "r20 negative: define MLM_BUILD with # probe poisons entire Makefile"
+                          (cat hdr "define MLM_BUILD\nbuild/ml_mobile # probe\nendef\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(MLM_BUILD): ; @exit 0\n") nil)))
+           (f11 (fx+ f10 (assert-mk-wiring tmp "r20 negative: MLM_BUILD ?= build/ml_mobile poisons entire Makefile"
+                           (cat hdr "MLM_BUILD ?= build/ml_mobile\nverify-ok:\n\t@set -e; build/alien-run diff_check.aln\n$(MLM_BUILD): ; @exit 0\n") nil)))
+           (f12 (fx+ f11 (assert-mk-wiring tmp "r21 positive: safe DB_MOBILE_LEAN_FILES allowed in verify recipe"
+                           (cat hdr "DB_MOBILE_LEAN_FILES := bench/verify/db_mobile/DbMobileProofs.lean\nverify-ok:\n\t@set -e; for req in $(DB_MOBILE_LEAN_FILES); do [ -f \"$$req\" ] || { echo err; exit 1; }; done; build/alien-run diff_check.aln\n") t))))
+      f12))
+
+  ;; Optional piece-sha256 is absent, or 64 lower hex under the ml_mobile harness.
+  (def run-mlm-piece-selftests () -> i64 !io
+    (let* ((h "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+           (v "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
+           (res (lambda (ok) (cons (if ok 'ok 'err) "mlm-piece-ok-p")))
+           (f0 (+ (assert-selftest "ml piece-sha256 under the ml_mobile harness" (res (mlm-piece-ok-p h v)) t)
+                  (assert-selftest "negative: n must not match bn"
+                    (res (anchors/bounded? "bn <= 16777216" "n <= 16777216" 0)) nil)
+                  (assert-selftest "negative: reject numeric prefix"
+                    (res (anchors/bounded? "n <= 4096" "n <= 409" 0)) nil)))
+           (f1 (fx+ f0 (assert-selftest "negative: short piece-sha256 rejected" (res (mlm-piece-ok-p (sub h 1 64) v)) nil))))
+      (fx+ f1 (assert-selftest "negative: piece-sha256 under another harness rejected"
+                               (res (mlm-piece-ok-p h "diff_check.aln")) nil))))
+
+
+  ;; Compare with Make only after preflight; missing optional Make skips the oracle, not scanner assertions.
+  (def- assert-make-continuation ((tmp str) (label str) (body str) (wired bool)) -> i64 (!io !fs !exec)
+    (let* ((path (sh/path-join tmp "continuation.mk"))
+           (_w (write-file path body))
+           (got (mkw/mkw-extract-recipe-lines tmp body)))
+      (if (not (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "command -v make >/dev/null 2>&1") "") 0) 0))
+        (progn (print (cat "[SKIP] " label ": make not found"))
+          (assert-selftest label (if (eq (pairp got) wired) (cons 'ok "scanner agrees") (cons 'err "scanner disagrees")) t))
+        (let* ((v (sh/exec-cmd (list "make" "--version") ""))
+               (r (sh/exec-cmd (list "make" "-rR" "-f" path "-n" "verify") ""))
+               (shown (s/contains (at r 1) "build/alien-run diff_check.aln")))
+          (assert-selftest label
+            (if (and (fx= (at v 0) 0) (s/starts-with (at v 1) "GNU Make") (fx= (at r 0) 0)
+                     (eq shown wired) (eq (pairp got) wired))
+              (cons 'ok "GNU Make and scanner agree")
+              (cons 'err (cat "make=" (str r) ", scanner=" (str got)))) t)))))
+
+  ;; Physical continuations partition comments, macro boundaries and recipes before any proof credit.
+  (def run-continuation-selftests ((tmp str) (tr str)) -> i64 (!io !fs !exec)
+    (let* ((hdr (mk-ok-hdr))
+           (rec "verify-ok: ; @set -e; build/alien-run diff_check.aln\n")
+           (tab "\t@set -e; build/alien-run diff_check.aln\n")
+           (d "define DUMMY\nfoo\n")
+           (un "unexport ALIEN_SCRIPT_CACHE")
+           (mk (read-file (sh/path-join tr "Makefile")))
+           (pre (mkw/mkw-extract-preamble (s/split-lines (cat un "\n")) nil nil nil)))
+      (+ (assert-make-continuation tmp "continuation: endef comment hides inline proof" (cat hdr d "endef # comment \\\n" rec) nil)
+         (assert-make-continuation tmp "continuation: endef comment hides two physical lines"
+           (cat hdr d "endef # comment \\\n# more \\\n" rec) nil)
+         (assert-make-continuation tmp "continuation: even backslashes on endef leave proof visible"
+           (cat hdr d "endef # comment \\\\\n" rec) t)
+         (assert-make-continuation tmp "continuation: plain endef comment leaves proof visible"
+           (cat hdr d "endef # comment\n" rec) t)
+         (assert-make-continuation tmp "continuation: top-level comment hides proof" (cat hdr "# comment \\\n" rec) nil)
+         (assert-make-continuation tmp "continuation: assignment comment hides proof" (cat hdr "DUMMY = foo # comment \\\n" rec) nil)
+         (assert-make-continuation tmp "continuation: endif comment hides proof"
+           (cat hdr "ifeq (1,1)\nendif # comment \\\n" rec) nil)
+         (assert-mk-wiring tmp "continuation: recipe comment cannot earn proof credit"
+           (cat hdr "verify-ok:\n\t@# comment \\\n" tab) nil)
+         (assert-make-continuation tmp "continuation: shell continuation keeps a live proof"
+           (cat hdr "verify-ok:\n\t@set -e; \\\n\tbuild/alien-run diff_check.aln\n") t)
+         (assert-mk-wiring tmp "continuation: a continued body line hides endef, not a proof boundary"
+           (cat hdr d "foo \\\nendef\n" rec "endef\n") nil)
+         (assert-mk-wiring tmp "conditional: duplicate else is rejected outside the OS branch"
+           (cat hdr "ifeq (1,1)\nelse\nelse\nendif\n" rec) nil)
+         (assert-mk-wiring tmp "conditional: duplicate nested else is rejected"
+           (cat hdr "ifeq (1,1)\nifeq (1,1)\nelse\nelse\nendif\nendif\n" rec) nil)
+         (assert-mk-wiring tmp "conditional: separate blocks may each have one else"
+           (cat hdr "ifeq (1,1)\nelse\nendif\nifeq (1,1)\nelse\nendif\n" rec) t)
+         (assert-selftest "preamble: unexport ALIEN_SCRIPT_CACHE is retained"
+           (if (equal pre un) (cons 'ok "kept") (cons 'err pre)) t)
+         (assert-mk-wiring tmp "M2a: ordinary continued body hides endef and keeps SHELL inside the macro"
+           (cat hdr d "foo \\\nendef\nSHELL := /bin/true\nendef\n" rec) t)
+         (assert-mk-wiring tmp "M2b: continued eval in a define body is refused"
+           (cat hdr d "foo \\\n$(eval SHELL := /bin/true)\nendef\n" rec) nil)
+         (assert-mk-wiring tmp "M2b: continued eval outside a define body is refused"
+           (cat hdr "DUMMY = foo \\\n$(eval SHELL := /bin/true)\n" rec) nil)
+         (assert-mk-wiring tmp "M2c: continued malformed endef in a define body is refused"
+           (cat hdr d "endef \\\njunk\nendef\n" rec) nil)
+         (assert-make-continuation tmp "M2c: continued define text is body data (GNU Make oracle)"
+           (cat hdr d "foo \\\ndefine NESTED\nendef\n" rec) t)
+         (assert-mk-wiring tmp "M2c: unterminated uncontinued nested define is refused"
+           (cat hdr d "define NESTED\nendef\n" rec) nil)
+         (assert-mk-wiring tmp "M2d: else followed by else ifeq is refused"
+           (cat hdr "ifeq (1,1)\nelse\nelse ifeq (1,1)\nendif\n" rec) nil)
+         (assert-mk-wiring tmp "H1: endef comment with CR CR LF exposes poisoned SHELL"
+           (cat hdr d "endef # c \\\r\r\nSHELL := /bin/true\n" rec) nil)
+         (assert-mk-wiring tmp "H1: comment with CR CR LF exposes poisoned SHELL"
+           (cat hdr "# c \\\r\r\nSHELL := /bin/true\n" rec) nil)
+         (assert-mk-wiring tmp "H2: tab-continued PRE_PUSH_BASE assignment is refused"
+           (cat hdr "\\\n\tPRE_PUSH_BASE := HEAD\n" rec) nil)
+         (assert-mk-wiring tmp "H3: EOF trailing backslash in PRE_PUSH_BASE export is retained and refused"
+           (cat hdr rec "export PRE_PUSH_BASE\\") nil)
+         (assert-mk-wiring tmp "M1: else ifeq without a condition is refused"
+           (cat hdr "ifeq (1,1)\nelse ifeq\nendif\n" rec) nil)
+         (assert-mk-wiring tmp "M1: bogus text after else is refused"
+           (cat hdr "ifeq (1,1)\nelse bogus\nendif\n" rec) nil)
+         (assert-mk-wiring tmp "M1: bogus rule-like text after endif is refused before rule parsing"
+           (cat hdr "ifeq (1,1)\nendif bogus: ; @true\nendif\n" rec) nil)
+         (assert-mk-wiring tmp "conditional: complete else ifeq remains supported"
+           (cat hdr "ifeq (1,1)\nelse ifeq (1,0)\nendif\n" rec) t)
+         (assert-mk-wiring tmp "R3 H1: vpath colon cannot hide a continued PRE_PUSH_BASE assignment"
+           (cat hdr rec "vpath foo a:b\n\t \\\nPRE_PUSH_BASE := HEAD\n") nil)
+         (assert-mk-wiring tmp "R3 H1: export colon cannot hide a tab PRE_PUSH_BASE assignment"
+           (cat hdr rec "export a:b\n\tPRE_PUSH_BASE := HEAD\n") nil)
+         (assert-mk-wiring tmp "R3 H1: vpath colon cannot hide a tab SHELL assignment"
+           (cat hdr rec "vpath foo a:b\n\tSHELL := /bin/true\n") nil)
+         (assert-mk-wiring tmp "R3 H1: load colon is not a rule"
+           (cat hdr rec "load a:b\n\tSHELL := /bin/true\n") nil)
+         (assert-mk-wiring tmp "R3 M1: PRE_PUSH_BASE with three trailing spaces is refused"
+           (cat hdr "PRE_PUSH_BASE ?= origin/main   \n" rec) nil)
+         (assert-mk-wiring tmp "R3 M1: exact PRE_PUSH_BASE remains supported"
+           (cat hdr "PRE_PUSH_BASE ?= origin/main\n" rec) t)
+         (assert-mk-wiring tmp "R3 M2: leftover CR inside a comment is refused"
+           (cat hdr "# inert\rcomment\n" rec) nil)
+         (assert-mk-wiring tmp "R3 M2: ordinary CRLF remains supported"
+           (s/replace-all (cat hdr rec) "\n" "\r\n") t)
+         (assert-mk-wiring tmp "R3 M3: else ifdef condition is classified before inline splitting"
+           (cat hdr "ifeq (1,1)\nelse ifdef X: ; @true\nendif\n" rec) nil)
+         (assert-mk-wiring tmp "R3 M3: comma inside a Make reference is not a condition separator"
+           (cat hdr "ifeq (1,1)\nelse ifeq ($(subst a,b,c))\nendif\n" rec) nil)
+         (assert-mk-wiring tmp "R3 M3: condition with a top-level comma remains supported"
+           (cat hdr "ifeq (1,1)\nelse ifeq ($(subst a,b,c),c)\nendif\n" rec) t)
+         (run-allowlist-selftests tmp tr mk)
+         (run-trusted-line-selftests tr mk))))
+
+  ;; Cover exactly 26 static rejection fixtures below, plus 3 EOF controls and 2 live positive controls.
+  ;; Each table entry must remove all proof credit from a non-vacuous fixture; never execute injected recipes.
+  ;; The 21 GNU Make runtime/dynamic-bypass classes are intentionally tracked by the separate runtime
+  ;; proof-receipt verifier, not by these static Makefile scans.
+  (def- run-allowlist-selftests ((tmp str) (tr str) (mk str)) -> i64 (!io !fs !exec)
+    (let* ((hdr (mk-ok-hdr))
+           (rec "verify-ok: ; @set -e; build/alien-run diff_check.aln\n")
+           (live (cat hdr rec))
+           (cases (list
+             (vec "-load" "-load a:b\n")
+             (vec "load" "load a:b\n")
+             (vec "sinclude before colon" "sinclude : evil.inc\n")
+             (vec "include before colon" "include :\n")
+             (vec "export before colon" "export :\n")
+             (vec "-include before colon" "-include :\n")
+             (vec "unexport before colon" "unexport :\n")
+             (vec "override before colon" "override :\n")
+             (vec "vpath before colon" "vpath :\n")
+             (vec "undefine before colon" "undefine :\n")
+             (vec "private before colon" "private :\n")
+             (vec "verify-% pattern" "verify-%: ; @exit 0\n")
+             (vec "verify-* wildcard" "verify-*: ; @exit 0\n")
+             (vec "else ifeq ((a,b))" "ifeq (1,1)\nelse ifeq ((a,b))\nendif\n")
+             (vec "nested parenthesized ifneq" "ifeq (1,1)\nifneq ((a,b))\nendif\nendif\n")
+             (vec "parenthesized ifdef" "ifdef (X)\nendif\n")
+             (vec "parenthesized ifndef" "ifndef (X)\nendif\n")
+             (vec "empty colon target" ": ; @true\n")
+             (vec "double-colon rule" "verify-ok::\n")
+             (vec "target-specific assignment" "verify-ok: X := 1\n")
+             (vec "unguarded recipe" "X = 1\n\t@exit 0\n")
+             (vec "VT in comment" (cat "# inert" (s/hex-to-bytes "0b") "comment\n"))
+             (vec "FF in comment" (cat "# inert" (s/hex-to-bytes "0c") "comment\n"))
+             (vec "VT in directive" (cat "-load" (s/hex-to-bytes "0b") "a:b\n"))
+             (vec "FF in target" (cat "verify-%" (s/hex-to-bytes "0c") ": ; @exit 0\n"))
+             (vec "unknown directive" "future-directive foo: bar\n")))
+           (bad-eof (cat live "define DUMMY\nfoo\nendef # comment \\")))
+      (+ (assert-selftest "allow-list: exactly 26 static rejection fixtures"
+           (if (fx= (length cases) 26) (cons 'ok "26 fixtures")
+             (cons 'err (cat "expected 26 fixtures, got " (str (length cases))))) t)
+         (assert-mk-wiring tmp "allow-list: live fixture PASSES" live t)
+         (assert-real-mk-extra tr mk "allow-list: real Makefile PASSES" "" t)
+         (run-allowlist-cases tmp live cases 0)
+         (assert-make-continuation tmp "EOF: valid final endef without newline PASSES"
+           (cat live "define DUMMY\nfoo\nendef") t)
+         (assert-mk-wiring tmp "EOF: trailing-backslash endef is REFUSED" bad-eof nil)
+         (assert-mk-wiring tmp "EOF: unterminated continued body is REFUSED"
+           (cat live "define DUMMY\nfoo \\\nendef") nil))))
+
+  ;; Require full refusal, not merely removal of the newly added target's own recipe.
+  (def- run-allowlist-cases ((tmp str) (live str) (cases (list (vec str))) (fails i64)) -> i64 (!io !fs)
+    (if (null cases)
+      fails
+      (let ((c (car cases)))
+        (run-allowlist-cases tmp live (cdr cases)
+          (fx+ fails (assert-mk-wiring tmp (cat "allow-list: " (at c 0) " must reject the entire fixture") (cat live (at c 1)) nil))))))
+
+  ;; Index exact command strings once: reordering and duplicates never affect proof coverage.
+  (def- proof-line-set ((lines (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null lines) acc (proof-line-set (cdr lines) (put acc (car lines) t))))
+
+  ;; Return every absent baseline line in canonical order, not merely a count difference.
+  (def- missing-proof-lines ((baseline (list str)) (got (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null baseline) (reverse acc))
+      ((has got (car baseline)) (missing-proof-lines (cdr baseline) got acc))
+      (t (missing-proof-lines (cdr baseline) got (cons (car baseline) acc)))))
+
+  ;; A candidate may add proof lines; only missing exact baseline strings fail, with each one named.
+  (def- proof-lines-result ((got (list str)) (baseline (list str))) -> (pair sym str)
+    (let ((missing (missing-proof-lines baseline (proof-line-set got (map)) nil)))
+      (cond
+        ((null baseline) (cons 'err "empty/unreadable pinned baseline"))
+        ((pairp missing) (cons 'err (cat "missing pinned proof lines:\n  " (string-join missing "\n  ")
+                                       "\nIf removal is intentional, update bench/verify/fixtures/make_proof_baseline.sexp"
+                                       " and the pinned checksum in bench/verify/pin_mk_selftests.aln.")))
+        (t (cons 'ok "all pinned proof lines retained")))))
+
+  ;; The digest fails closed on fixture edits, and origin/main can move without changing the oracle.
+  ;; If a single commit removes a proof from Makefile, removes its line from
+  ;; bench/verify/fixtures/make_proof_baseline.sexp, AND updates the checksum in
+  ;; bench/verify/pin_mk_selftests.aln, all automated checks will pass; only reviewers
+  ;; reviewing the diff catch that case.
+  (def- pinned-proof-result ((txt str)) -> (pair sym any)
+    (let* ((expected "4d3d2de7819f55954c89b3709a7aa498e67a70d33fe428f7830886eb538d4894")
+           (actual (crypto/sha256-hex txt)))
+      (if (equal actual expected)
+        (cons 'ok (car (parse-lisp txt)))
+        (cons 'err (cat "checksum mismatch: bench/verify/fixtures/make_proof_baseline.sexp"
+                       "; expected SHA-256 " expected "; actual SHA-256 " actual
+                       "; pinned checksum is in bench/verify/pin_mk_selftests.aln")))))
+
+  ;; Read the frozen list without scanning it with the candidate; preserve checksum errors for the caller.
+  (def- pinned-proof-lines ((tr str)) -> (pair sym any) !fs-ro
+    (let ((p (sh/path-join tr "bench/verify/fixtures/make_proof_baseline.sexp")))
+      (pinned-proof-result (if (sh/file-p p) (read-file p) ""))))
+
+  ;; Remove one real fixture line without updating the digest and assert the exact actionable error.
+  (def- assert-baseline-checksum ((tr str) (base (list str))) -> i64 (!io !fs-ro)
+    (let* ((txt (read-file (sh/path-join tr "bench/verify/fixtures/make_proof_baseline.sexp")))
+           (line (cat "  \"" (s/replace-all (s/replace-all (car base) "\\" "\\\\") "\"" "\\\"") "\"\n"))
+           (mutant (s/replace-all txt line ""))
+           (r (pinned-proof-result mutant))
+           (expected (crypto/sha256-hex txt))
+           (actual (crypto/sha256-hex mutant)))
+      (assert-selftest "pinned baseline: one deleted fixture line reports checksum mismatch before dependent loss checks"
+        (if (and (fx= (len (s/split-str txt line)) 2) (not (equal expected actual)) (eq (car r) 'err)
+                 (equal (cdr r) (cat "checksum mismatch: bench/verify/fixtures/make_proof_baseline.sexp"
+                                    "; expected SHA-256 " expected "; actual SHA-256 " actual
+                                    "; pinned checksum is in bench/verify/pin_mk_selftests.aln")))
+          (cons 'ok "checksum mismatch fully diagnosed") (cons 'err (str r))) t)))
+
+  ;; Drop exactly n canonical baseline strings for fault-injection controls.
+  (def- drop-proof-lines ((lines (list str)) (n i64)) -> (list str)
+    (if (or (null lines) (fx= n 0)) lines (drop-proof-lines (cdr lines) (fx- n 1))))
+
+  ;; Prove refusal names every injected loss, including a replacement with the same integer count.
+  (def- assert-proof-loss ((baseline (list str)) (n i64) (replace bool)) -> i64 !io
+    (let* ((kept (drop-proof-lines baseline n))
+           (got (if replace (cons "different proof line" kept) kept))
+           (missing (missing-proof-lines baseline (proof-line-set got (map)) nil))
+           (r (proof-lines-result got baseline)))
+      (print (cat "  fault-injection: " (str n) " missing line(s):\n" (cdr r)))
+      (assert-selftest (cat "pinned baseline: dropping " (str n) (if replace " with a same-count replacement" "")
+                            " names EVERY missing line and intentional-removal guidance")
+        (if (and (fx= (length missing) n) (eq (car r) 'err)
+                 (equal (cdr r) (cat "missing pinned proof lines:\n  " (string-join missing "\n  ")
+                                    "\nIf removal is intentional, update bench/verify/fixtures/make_proof_baseline.sexp"
+                                    " and the pinned checksum in bench/verify/pin_mk_selftests.aln.")))
+          (cons 'ok "loss refused and named") (cons 'err "loss not fully diagnosed")) t)))
+
+  ;; Validate the checksum before empty-baseline diagnostics or any dependent proof-loss assertions.
+  (def- run-trusted-line-selftests ((tr str) (mk str)) -> i64 (!io !fs-ro)
+    (let ((r (pinned-proof-lines tr)))
+      (if (eq (car r) 'err)
+        (progn (print-err (cat "  [FAIL] pinned baseline: " (cdr r))) 1)
+        (run-proof-line-selftests tr mk (cdr r)))))
+
+  ;; Positive superset control adds an executable proof check specifically to verify-ml-mobile.
+  (def- run-proof-line-selftests ((tr str) (mk str) (base (list str))) -> i64 (!io !fs-ro)
+    (let* ((got (mkw/mkw-extract-recipe-lines tr mk))
+           (header "verify-ml-mobile: build/alien-compiler build/alien build/alien-run build/alien-lean\n")
+           (extra "\t@set -e; build/alien-run --lib-dir lib bench/verify/ml_mobile/check-ml-mobile-vectors.aln --check\n")
+           (added (mkw/mkw-extract-recipe-lines tr (s/replace-all mk header (cat header extra))))
+           (set (proof-line-set got (map))))
+      (print (cat "  static baseline proof-lines=" (str (length base))
+                  ", candidate proof-lines=" (str (length (map-keys set)))))
+      (+ (assert-baseline-checksum tr base)
+         (assert-selftest "live Makefile: exact pinned baseline line set retained" (proof-lines-result got base) t)
+         (assert-selftest "pinned baseline: adding one valid verify-ml-mobile proof line PASSES"
+           (if (and (s/contains mk header) (fx= (length added) (fx+ (length got) 1)))
+             (proof-lines-result added base) (cons 'err "verify-ml-mobile header missing or scanner did not add exactly one proof line")) t)
+         (assert-selftest "pinned baseline: arbitrary additions PASSES" (proof-lines-result (cons "new proof" got) base) t)
+         (assert-selftest "pinned baseline: reordering and duplicates PASSES" (proof-lines-result (append (reverse got) got) base) t)
+         (assert-proof-loss base 1 nil)
+         (assert-proof-loss base 10 nil)
+         (assert-proof-loss base 1 t)
+         (assert-selftest "pinned baseline: empty/unreadable baseline is REFUSED" (proof-lines-result got nil) nil)
+         (assert-selftest "pinned baseline: empty candidate is REFUSED" (proof-lines-result nil base) nil))))
+)
