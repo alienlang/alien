@@ -151,56 +151,137 @@
     (print "[PASS] PTX SwishLN rsqrt NR finite + non-subnormal ssq guard pins (positive + 6 mutant guards)")
     t))
 
-;; Builds (or reuses via ALIEN_ML_RT_LIBDIR) libalien_ml_rt.so, mock_libcuda.so, and Pure-Alien m16_swish_ln_cabi_test.
-(def- build-c-artifacts! ((cc str) (alien-bin str) (tmp str) (ptx-dir str)) -> (pair bool (list str)) (!io !fs !fs-ro !exec !try)
+;; Reports one sh/run-parallel result #(label rc out err ms) and returns t iff rc == 0.
+(def- report-par-step! ((r any)) -> bool !io
+  (let* ((label (str (at r 0)))
+         (ok (fx= (at r 1) 0)))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if (not ok)
+      (progn
+        (relay "  [out] " (str (at r 2)))
+        (relay "  [err] " (str (at r 3))))
+      nil)
+    ok))
+
+;; Reports a list of sh/run-parallel results in submission order and returns t iff every step succeeded.
+(def- report-par-all! ((rs (list any))) -> bool !io
+  (if (null rs)
+    t
+    (let ((ok1 (report-par-step! (car rs))))
+      (and ok1 (report-par-all! (cdr rs))))))
+
+;; Returns the build_driver.aln argv for building program or library out from src.
+(def- driver-build-argv ((out str) (src str) (cc str) (c-args (list str)) (link (list str))) -> (list str)
+  (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "--lib-dir"
+                "tests/ml/ffi"
+                "tests/ml/c_abi_drivers/build_driver.aln" out src "--cc" cc)
+          c-args (list "--link") link))
+
+;; Resolves ALIEN_ML_RT_LIBDIR (nil when unset/empty; fails closed when set but missing libalien_ml_rt.so).
+(def- resolve-rt-libdir! () -> (? str) (!fs-ro !exec)
   (let* ((raw-lib (sh/getenv "ALIEN_ML_RT_LIBDIR"))
-         (env-lib (if (stringp raw-lib) raw-lib ""))
-         (reuse-lib (and (fx> (len env-lib) 0)
-                         (sh/file-p (sh/path-join env-lib "libalien_ml_rt.so"))))
-         (lib-dir (if reuse-lib env-lib (sh/path-join tmp "lib")))
-         (_mk (if reuse-lib nil (sh/exec-cmd (list "mkdir" "-p" lib-dir) "")))
+         (env-lib (if (stringp raw-lib) raw-lib "")))
+    (if (fx= (len env-lib) 0)
+      nil
+      (let ((so (sh/path-join env-lib "libalien_ml_rt.so")))
+        (if (sh/file-p so)
+          env-lib
+          (error (cat "m16_swish_ln_ffi_test: ALIEN_ML_RT_LIBDIR set but missing " so)))))))
+
+;; Spec for compiling Pure-Alien m16_swish_ln_cabi_test against lib-dir.
+(def- cabi-test-spec ((alien-bin str) (lib-dir str) (test-bin str)) -> any
+  (vec "build Pure-Alien m16_swish_ln_cabi_test"
+       (list alien-bin "-O2" "--lib-dir" "lib"
+             "--file" "tests/ml/ffi/m16_swish_ln_cabi_test.aln"
+             "--link-exe" test-bin
+             "--link-lib" "alien_ml_rt"
+             "--link-dir" lib-dir)
+       nil nil nil))
+
+;; Spec for compiling the Alien --link-exe driver (ml.cuda_swish_ln) against lib-dir.
+(def- alien-drv-spec ((alien-bin str) (lib-dir str) (src str) (bin str)) -> any
+  (vec "compile Alien --link-exe driver (ml.cuda_swish_ln)"
+       (list alien-bin "--lib-dir" "lib" "--file" src
+             "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
+       nil nil nil))
+
+;; Spec for building the SM80 software FP8 codec probe against lib-dir.
+(def- codec-probe-spec ((cc str) (lib-dir str) (cbin str)) -> any
+  (vec "build SwishLN SM80 software FP8 codec probe"
+       (driver-build-argv cbin "tests/ml/c_abi_drivers/swishln_codec_probe.aln" cc
+                          (list "--c" "-O2" "-std=c11" "-D_GNU_SOURCE" "-Iext/ml" "-include" "dlfcn.h"
+                                "-include" "rt_device_abi.h"
+                                "-include" "rt_ffi_api.h" "-include" "rt_dlpack.h")
+                          (list "-L" lib-dir "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir)))
+       nil nil nil))
+
+;; Argv for linking mock_libcuda.so from mock-dir/mock_libcuda_fs.o.
+(def- mock-cu-link-argv ((cc str) (mock-dir str) (mock-cu str)) -> (list str)
+  (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+        "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
+        (sh/path-join mock-dir "mock_libcuda_fs.o") "-o" mock-cu "-ldl" "-lm"))
+
+;; Spec for linking mock_libcuda.so from mock-dir/mock_libcuda_fs.o.
+(def- mock-cu-link-spec ((cc str) (mock-dir str) (mock-cu str)) -> any
+  (vec "build mock_libcuda.so" (mock-cu-link-argv cc mock-dir mock-cu) nil nil nil))
+
+;; Emits PTX overlays (swish-ln only when reusing ALIEN_ML_RT_LIBDIR), verifies NR guards, and builds all test binaries.
+(def- build-all-artifacts! ((cc str) (alien-bin str) (tmp str) (canon-tmp str) (ptx-dir str) (drv-src str) (drv-bin str) (cbin str))
+    -> (pair bool (list str)) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((env-lib (resolve-rt-libdir!))
+         (reuse-lib (stringp env-lib))
+         (lib-dir (if reuse-lib (str env-lib) (sh/path-join tmp "lib")))
+         (mock-dir (sh/path-join tmp "mock"))
+         (_mk1 (if reuse-lib nil (sh/mkdir-p lib-dir)))
+         (_mk2 (sh/mkdir-p mock-dir))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
          (mock-cu (sh/path-join tmp "mock_libcuda.so"))
          (test-bin (sh/path-join tmp "m16_swish_ln_cabi_test"))
          (dlp-o (sh/path-join tmp "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join tmp "rt_dw_stream_leaves.o"))
-         (ok-lf (if reuse-lib
-                  t
-                  (run-step! "compile freestanding rt_lib leaves"
-                             (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                   "--alien" alien-bin "--out-dir" tmp)
-                             nil nil)))
-         (ok1 (if reuse-lib
-                t
-                (and ok-lf
-                     (let* ((w2g-r (rt-build/emit-ptx-overlays-into "." ptx-dir "w2+w4"))
-                            (w2g-flags (if (eq (car w2g-r) 'ok) (cdr w2g-r) (error (cat "w2g leaf build failed: " (str (cdr w2g-r)))))))
-                       (run-step! "build libalien_ml_rt.so"
-                                  (append (list cc "-O2")
-                                          (append (c-flags)
-                                                  (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
-                                                                "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                                "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o)
-                                                          (append w2g-flags (append (list "-o" so-path) (c-libs))))))
-                                  nil nil)))))
-         (ok2a (run-step! "build mock_libcuda_fs.o"
-                          (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                "--out-dir" (sh/dirname mock-cu) "--leaf" "mock_libcuda_fs")
-                          nil nil))
-         (ok2 (and ok2a
-                   (run-step! "build mock_libcuda.so"
-                              (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                    "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
-                                    (sh/path-join (sh/dirname mock-cu) "mock_libcuda_fs.o") "-o" mock-cu "-ldl" "-lm")
-                              nil nil)))
-         (ok3 (run-step! "build Pure-Alien m16_swish_ln_cabi_test"
-                         (list alien-bin "-O2" "--lib-dir" "lib"
-                               "--file" "tests/ml/ffi/m16_swish_ln_cabi_test.aln"
-                               "--link-exe" test-bin
-                               "--link-lib" "alien_ml_rt"
-                               "--link-dir" lib-dir)
-                         nil nil)))
-    (cons (and ok1 ok2 ok3) (list lib-dir mock-cu test-bin))))
+         (ptx-argv (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
+                                 "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
+                           (if reuse-lib (list "--only" "swish-ln") nil)))
+         (ptx-spec (vec "emit Pure-Alien PTX overlays" ptx-argv (list (cons "TMPDIR" canon-tmp)) nil nil))
+         (mock-fs-spec (vec "build mock_libcuda_fs.o"
+                            (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                  "--out-dir" mock-dir "--leaf" "mock_libcuda_fs")
+                            nil nil nil)))
+    (if reuse-lib
+      (let* ((ok-par (report-par-all!
+                       (sh/run-parallel 4
+                         (list ptx-spec mock-fs-spec
+                               (cabi-test-spec alien-bin lib-dir test-bin)
+                               (alien-drv-spec alien-bin lib-dir drv-src drv-bin)
+                               (codec-probe-spec cc lib-dir cbin)))))
+             (_pin (if ok-par (ptx-nr-guard-pin! ptx-dir) nil))
+             (ok-mock (and ok-par (run-step! "build mock_libcuda.so" (mock-cu-link-argv cc mock-dir mock-cu) nil nil))))
+        (cons ok-mock (list lib-dir mock-cu test-bin)))
+      (let* ((lf-spec (vec "compile freestanding rt_lib leaves"
+                           (list "build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--alien" alien-bin "--out-dir" tmp)
+                           nil nil nil))
+             (ok-prep (report-par-all! (sh/run-parallel 3 (list ptx-spec lf-spec mock-fs-spec))))
+             (_pin (if ok-prep (ptx-nr-guard-pin! ptx-dir) nil))
+             (ok-so (and ok-prep
+                         (let* ((w2g-r (rt-build/emit-ptx-overlays-into "." ptx-dir "w2+w4"))
+                                (w2g-flags (if (eq (car w2g-r) 'ok) (cdr w2g-r) (error (cat "w2g leaf build failed: " (str (cdr w2g-r)))))))
+                           (run-step! "build libalien_ml_rt.so"
+                                      (append (list cc "-O1")
+                                              (append (c-flags)
+                                                      (append (list "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" ptx-dir)
+                                                                    "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
+                                                                    "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o)
+                                                              (append w2g-flags (append (list "-o" so-path) (c-libs))))))
+                                      nil nil))))
+             (ok-bins (and ok-so
+                           (report-par-all!
+                             (sh/run-parallel 4
+                               (list (mock-cu-link-spec cc mock-dir mock-cu)
+                                     (cabi-test-spec alien-bin lib-dir test-bin)
+                                     (alien-drv-spec alien-bin lib-dir drv-src drv-bin)
+                                     (codec-probe-spec cc lib-dir cbin)))))))
+        (cons ok-bins (list lib-dir mock-cu test-bin))))))
 
 ;; Extracts the full shipped RT_CUDA_SWISH_LN_SM80_PTX module from ext/ml/rt_cuda_swish_ln.h
 ;; (including _sw_f32_to_e4m3, _sw_f32_to_e5m2, generic BF16, and fast D=256 BF16 kernels).
@@ -587,12 +668,7 @@
 ;; Builds program or library out from src with tests/ml/c_abi_drivers/build_driver.aln. c-args are its --c flags, or nothing.
 (def- build-with-driver! ((label str) (out str) (src str) (cc str) (c-args (list str)) (link (list str))) -> bool
       (!io !exec)
-  (run-step! label
-             (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers" "--lib-dir"
-                           "tests/ml/ffi"
-                           "tests/ml/c_abi_drivers/build_driver.aln" out src "--cc" cc)
-                     c-args (list "--link") link)
-             nil nil))
+  (run-step! label (driver-build-argv out src cc c-args link) nil nil))
 
 ;; Every fourth byte of bs from i on.
 (def- every-fourth ((sb !strbuf) (bs str) (i i64)) -> str
@@ -617,45 +693,82 @@
         (ln (s/trim err)))
     (if (s/starts-with ln pre) (sub ln (len pre) (len ln)) "")))
 
-;; Runs the codec probe as on a GPU, but with the strict stand-in in dir as libcuda.so.1, and prefix, such as Valgrind, in front.
-;; Returns the trace of its CUDA calls, or "" when a call was refused, a handle leaked or an output is wrong.
-(def- run-stand-in-probe! ((label str) (prefix (list str)) (tagged str) (dir str) (lib-dir str) (argv (list str))) -> str
-      (!io !fs !fs-ro !exec)
-  (let* ((outs (list (nth 4 argv) (nth 5 argv) (nth 7 argv) (nth 8 argv) (nth 10 argv)))
-         (_rm (sh/exec-cmd (append (list "rm" "-f") outs) ""))
-         (r (sh/exec-env (list (cons "LD_LIBRARY_PATH" (cat dir ":" lib-dir)) (cons "ALIEN_ML_ALLOW_MOCK" "")
-                               (cons "ALIEN_ML_CUDA_LIB" "")
-                               (cons "STRICT_LIBCUDA_TAG" (if (equal tagged "1") "1" nil)))
-                         (append prefix argv) ""))
-         (trace (stand-in-trace (str (at r 2)) tagged))
-         (ok (and (fx= (at r 0) 0) (not (equal trace "")) (equal (at r 1) "LIVE_CODEC_DONE 65582\n")
-                  (files-hold? outs (stand-in-outputs (read-file (nth 3 argv)) (read-file (nth 6 argv)))))))
+;; Builds one isolated stand-in probe spec (with its own output dir so probes can run in parallel without contention).
+(def- make-stand-in-spec! ((label str) (prefix (list str)) (tagged str) (dir str) (lib-dir str)
+                           (cbin str) (ptx-path str) (in-path str) (un-in str) (cs-in str) (sub-dir str))
+    -> (pair any (list str)) (!fs !exec)
+  (let* ((_mk (sh/mkdir-p sub-dir))
+         (e4 (sh/path-join sub-dir "e4.bin"))
+         (e5 (sh/path-join sub-dir "e5.bin"))
+         (un-out (sh/path-join sub-dir "un_out.bin"))
+         (nm-out (sh/path-join sub-dir "nm_out.bin"))
+         (cs-out (sh/path-join sub-dir "cs_out.bin"))
+         (outs (list e4 e5 un-out nm-out cs-out))
+         (argv (append prefix (list cbin (cat cbin ".facts") ptx-path in-path e4 e5 un-in un-out nm-out cs-in cs-out)))
+         (env (list (cons "LD_LIBRARY_PATH" (cat dir ":" lib-dir)) (cons "ALIEN_ML_ALLOW_MOCK" "")
+                    (cons "ALIEN_ML_CUDA_LIB" "")
+                    (cons "STRICT_LIBCUDA_TAG" (if (equal tagged "1") "1" nil)))))
+    (cons (vec (cons label tagged) argv env nil nil) outs)))
+
+;; Validates one parallel stand-in probe result against want-outs, prints its PASS/FAIL line, and returns its trace or "".
+(def- check-stand-in-result! ((res any) (outs (list str)) (want-outs (list str))) -> str (!io !fs-ro)
+  (let* ((meta (at res 0))
+         (label (car meta))
+         (tagged (cdr meta))
+         (trace (stand-in-trace (str (at res 3)) tagged))
+         (ok (and (fx= (at res 1) 0) (not (equal trace "")) (equal (at res 2) "LIVE_CODEC_DONE 65582\n")
+                  (files-hold? outs want-outs))))
     (print (cat (if ok "[PASS] " "[FAIL] ") "run SwishLN SM80 codec probe on the strict libcuda stand-in, " label
                 " (no GPU)"))
-    (if ok trace (progn (relay "  [out] " (str (at r 1))) (relay "  [err] " (str (at r 2))) ""))))
+    (if ok trace (progn (relay "  [out] " (str (at res 2))) (relay "  [err] " (str (at res 3))) ""))))
+
+;; Validates parallel stand-in probe results in submission order, returning their traces.
+(def- check-stand-in-all! ((rs (list any)) (outs-list (list (list str))) (want-outs (list str))) -> (list str) (!io !fs-ro)
+  (if (null rs)
+    nil
+    (cons (check-stand-in-result! (car rs) (car outs-list) want-outs)
+          (check-stand-in-all! (cdr rs) (cdr outs-list) want-outs))))
 
 ;; Runs the codec probe on the stand-in with ordinary and with tagged addresses, and again under Memcheck where Valgrind exists.
-;; Every run must make the same CUDA calls. paths are the arguments of the probe behind its facts.
-(def- run-stand-in-probes! ((cc str) (cbin str) (lib-dir str) (mock-cu str) (tmp str) (paths (list str))) -> bool
-      (!io !fs !fs-ro !exec)
-  (let* ((dir (sh/path-join tmp "stand_in")) (argv (cons cbin (cons (cat cbin ".facts") paths))) (vg (sh/which "valgrind")))
+;; Every run executes in its own isolated output directory in parallel and must make the exact same CUDA calls.
+(def- run-stand-in-probes! ((cc str) (cbin str) (lib-dir str) (mock-cu str) (tmp str)
+                            (ptx-path str) (in-path str) (un-in str) (cs-in str)) -> bool
+      (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (sh/path-join tmp "stand_in")) (vg (sh/which "valgrind")))
     (sh/mkdir-p dir)
     (if (not (build-with-driver! "build strict libcuda stand-in" (sh/path-join dir "libcuda.so.1")
                "tests/ml/c_abi_drivers/strict_libcuda.als" cc nil
                                  (list mock-cu)))
       nil
-      (let* ((run (lambda ((label str) (prefix (list str)) (tagged str)) -> str
-                          (run-stand-in-probe! label prefix tagged dir lib-dir argv)))
-             (check (if (null vg) nil
-                      (vgs/valgrind-argv vg tmp
-                        (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
-                              "--show-leak-kinds=all"))))
-             (plain (run "ordinary addresses" nil "0"))
-             (others (append (list (run "addresses with the top byte 0xb4" nil "1"))
-                             (if (null vg) nil (list (run "ordinary addresses, Memcheck" check "0")
-                                                     (run "addresses with the top byte 0xb4, Memcheck" check "1"))))))
+      (let* ((vg-flags (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all"
+                             "--show-leak-kinds=all"))
+             (d0 (sh/path-join dir "r0"))
+             (d1 (sh/path-join dir "r1"))
+             (d2 (sh/path-join dir "r2"))
+             (d3 (sh/path-join dir "r3"))
+             (_m2 (if (null vg) nil (sh/mkdir-p d2)))
+             (_m3 (if (null vg) nil (sh/mkdir-p d3)))
+             (p0 (make-stand-in-spec! "ordinary addresses" nil "0" dir lib-dir cbin ptx-path in-path un-in cs-in d0))
+             (p1 (make-stand-in-spec! "addresses with the top byte 0xb4" nil "1" dir lib-dir cbin ptx-path in-path un-in cs-in d1))
+             (mc-pairs (if (null vg)
+                         nil
+                         (list (make-stand-in-spec! "ordinary addresses, Memcheck"
+                                 (vgs/valgrind-argv vg d2 vg-flags) "0" dir lib-dir cbin ptx-path in-path un-in cs-in d2)
+                               (make-stand-in-spec! "addresses with the top byte 0xb4, Memcheck"
+                                 (vgs/valgrind-argv vg d3 vg-flags) "1" dir lib-dir cbin ptx-path in-path un-in cs-in d3))))
+             (pairs (append (list p0 p1) mc-pairs))
+             (specs (map-list car pairs))
+             (outs-list (map-list cdr pairs))
+             (rs (sh/run-parallel 4 specs))
+             (want-outs (stand-in-outputs (read-file in-path) (read-file un-in)))
+             (traces (check-stand-in-all! rs outs-list want-outs))
+             (plain (car traces))
+             (others (cdr traces)))
         (if (null vg) (print "[INFO] SwishLN SM80 codec probe: valgrind not found: no Memcheck runs") nil)
         (and (not (equal plain "")) (all-equal? others plain))))))
+;; Maps f over xs.
+(def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
 ;; Whether each of xs is x.
 (def- all-equal? ((xs (list str)) (x str)) -> bool (or (null xs) (and (equal (car xs) x) (all-equal? (cdr xs) x))))
 
@@ -1175,12 +1288,10 @@
     )
     "\n"))
 
-;; Compiles and executes the Alien --link-exe driver and SM80 codec + raw unaligned/neg-M probe for ml.cuda_swish_ln.
-(def- run-alien-driver! ((cc str) (alien-bin str) (lib-dir str) (mock-cu str) (ptx-dir str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join tmp "m16_swish_ln_ffi_driver.aln"))
-         (bin (sh/path-join tmp "m16_swish_ln_ffi_driver"))
-         (cbin (sh/path-join tmp "live_swishln_codec_probe"))
-         (ptx-path (sh/path-join tmp "swishln_sm80_codec.ptx"))
+;; Executes the prebuilt Alien --link-exe driver and SM80 codec + raw unaligned/neg-M probe for ml.cuda_swish_ln.
+(def- run-alien-driver! ((cc str) (alien-bin str) (lib-dir str) (mock-cu str) (ptx-dir str) (tmp str) (bin str) (cbin str))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ptx-path (sh/path-join tmp "swishln_sm80_codec.ptx"))
          (in-path (sh/path-join tmp "swishln_sm80_in.bin"))
          (e4-path (sh/path-join tmp "swishln_sm80_e4.bin"))
          (e5-path (sh/path-join tmp "swishln_sm80_e5.bin"))
@@ -1191,35 +1302,22 @@
          (cs-out (sh/path-join tmp "swishln_sm80_cast_out.bin"))
          (_chk (self-check-codec-oracles!))
          (_chk-v (self-check-codec-verifier! tmp))
-         (_w (write-file src (alien-driver-source)))
          (_wp (write-file ptx-path (build-sm80-codec-ptx tmp alien-bin ptx-dir)))
          (_wi (write-file in-path (strbuf-to-str (push-edge-corpus-in (push-bf16-corpus-in (strbuf-new 262328) 0) (codec-edge-bits)))))
          (_wui (write-file un-in (build-unaligned-bf16-in)))
          (_wci (write-file cs-in (build-bf16-cast-in)))
          (ld (prepend-ld lib-dir))
-         (ok1 (run-step! "compile Alien --link-exe driver (ml.cuda_swish_ln)"
-                         (list alien-bin "--lib-dir" "lib" "--file" src
-                               "--link-exe" bin "--link-lib" "alien_ml_rt" "--link-dir" lib-dir)
-                         nil nil))
-         (ok2 (and ok1
-                   (let* ((dr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld)
-                                                 (cons "ALIEN_ML_ALLOW_MOCK" "")
-                                                 (cons "ALIEN_ML_CUDA_LIB" ""))
-                                           (list bin) ""))
-                          (dok (and (fx= (at dr 0) 0)
-                                    (s/contains (str (at dr 1)) "[PASS] Alien ml.cuda_swish_ln end-to-end driver"))))
-                     (print (cat (if dok "[PASS] " "[FAIL] ") "run Alien ml.cuda_swish_ln end-to-end driver"))
-                     (relay "  " (str (at dr 1)))
-                     (if (not dok) (relay "  [err] " (str (at dr 2))) nil)
-                     dok)))
-         (ok3 (and ok2
-                   (build-with-driver! "build SwishLN SM80 software FP8 codec probe" cbin
-                     "tests/ml/c_abi_drivers/swishln_codec_probe.aln" cc
-                                       (list "--c" "-O2" "-std=c11" "-D_GNU_SOURCE" "-Iext/ml" "-include" "dlfcn.h"
-                                             "-include" "rt_device_abi.h"
-                                             "-include" "rt_ffi_api.h" "-include" "rt_dlpack.h")
-                                       (list "-L" lib-dir "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir)))))
-         (ok4 (and ok3
+         (ok2 (let* ((dr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld)
+                                            (cons "ALIEN_ML_ALLOW_MOCK" "")
+                                            (cons "ALIEN_ML_CUDA_LIB" ""))
+                                      (list bin) ""))
+                     (dok (and (fx= (at dr 0) 0)
+                               (s/contains (str (at dr 1)) "[PASS] Alien ml.cuda_swish_ln end-to-end driver"))))
+                (print (cat (if dok "[PASS] " "[FAIL] ") "run Alien ml.cuda_swish_ln end-to-end driver"))
+                (relay "  " (str (at dr 1)))
+                (if (not dok) (relay "  [err] " (str (at dr 2))) nil)
+                dok))
+         (ok4 (and ok2
                    (let* ((mr (sh/exec-env (list (cons "LD_LIBRARY_PATH" ld)
                                                  (cons "ALIEN_ML_ALLOW_MOCK" "1")
                                                  (cons "ALIEN_ML_CUDA_LIB" mock-cu))
@@ -1254,13 +1352,12 @@
                           (if (fx> (len berr) 0) (print (cat "  [err] " (s/trim berr))) nil))
                         nil)
                       bok)))
-         (ok4c (and ok4b (run-stand-in-probes! cc cbin lib-dir mock-cu tmp
-                           (list ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out))))
+         (ok4c (and ok4b (run-stand-in-probes! cc cbin lib-dir mock-cu tmp ptx-path in-path un-in cs-in)))
          (ok5 (and ok4c (run-live-codec-probe! cbin ptx-path in-path e4-path e5-path un-in un-out nm-out cs-in cs-out ld))))
     ok5))
 
 ;; Runs C + mock CUDA/capture + Alien FFI SwishLN suites in an isolated temp directory.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
          (env-alien (sh/getenv "ALIEN_BIN"))
          (alien-bin (if (and (stringp env-alien) (fx> (len env-alien) 0)) env-alien "build/alien")))
@@ -1275,12 +1372,11 @@
            (let* ((cr (fs-safe/realpath-m tmp))
                   (canon-tmp (if (car cr) (cdr cr) (error (cat "canonicalizing temp dir failed: " (cdr cr)))))
                   (ptx-dir (sh/path-join canon-tmp "ptx"))
-                  (ok-ptx (run-step! "emit Pure-Alien PTX overlays"
-                                     (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
-                                           "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" ptx-dir)
-                                     (list (cons "TMPDIR" canon-tmp)) nil))
-                  (_pin (if ok-ptx (ptx-nr-guard-pin! ptx-dir) nil))
-                  (built (if ok-ptx (build-c-artifacts! cc alien-bin tmp ptx-dir) (cons nil (list "" "" ""))))
+                  (drv-src (sh/path-join tmp "m16_swish_ln_ffi_driver.aln"))
+                  (drv-bin (sh/path-join tmp "m16_swish_ln_ffi_driver"))
+                  (cbin (sh/path-join tmp "live_swishln_codec_probe"))
+                  (_w (write-file drv-src (alien-driver-source)))
+                  (built (build-all-artifacts! cc alien-bin tmp canon-tmp ptx-dir drv-src drv-bin cbin))
                   (ok-build (car built))
                   (paths (cdr built))
                   (lib-dir (at paths 0))
@@ -1291,7 +1387,7 @@
                                         (list test-bin mock-cu)
                                         (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
                                         t)))
-                  (ok-aln (and ok-c (run-alien-driver! cc alien-bin lib-dir mock-cu ptx-dir tmp))))
+                  (ok-aln (and ok-c (run-alien-driver! cc alien-bin lib-dir mock-cu ptx-dir tmp drv-bin cbin))))
              (check! "m16_swish_ln_ffi_test failed" ok-aln)
              (print "M16_SWISH_LN_FFI_OK")
              0)))))))
