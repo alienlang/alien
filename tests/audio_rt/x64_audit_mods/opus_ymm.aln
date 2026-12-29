@@ -1,0 +1,156 @@
+;;; tests/audio_rt/x64_audit_mods/opus_ymm.aln -- Opus, YMM256, widen and bulk readout soundness for x64_audit_test.aln.
+
+(module x64_audit_mods.opus_ymm
+  (export t-mutants-opus-h3-h5 t-mutants-ymm256 t-ymm-widen-soundness t-bulk-readout-soundness)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.emit_x64_vec :as vec)
+  (import compiler.check_helpers :only (bool-cases bytes-of))
+  (import x64_audit_mods.x64_common :only (sym-of span-insns sym-insns find-insn-off))
+  (import x64_audit_mods.patch :only (must-reject rejects patch-text patch-rodata with-elf str-to-bytes patch-span-nop))
+
+  ;; 10. Opus H3/H5 seals: VEX `vmovd esp, xmm0`, mid-body `mov rbx, rax`, and `_ring_push_n` header store `[rbx+0]`.
+  (def t-mutants-opus-h3-h5 () -> bool
+    (let* ((p (kw1/w1-gain-mix t))
+           (pfx (ir/kernel-name (sc/program-kernel p))))
+      (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let* ((s-proc (sym-of obj (cat pfx "_process")))
+               (s-rpn (sym-of obj (cat pfx "_ring_push_n")))
+               (text (od/decobj-text obj)))
+          (if (or (null s-proc) (null s-rpn)) nil
+            (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                   (ins-r (sym-insns text s-rpn (dec/MODE-DIRECT)))
+                   ;; VEX `vmovd esp, xmm0` (4B: C5 F9 7E C4) inside `_process` (must trigger rsp mod rejection)
+                   (m-vmovd-esp (patch-span-nop bs obj ins-p 18 19 (list 197 249 126 196)))
+                   ;; Mid-body `mov rbx, rax` (3B: 48 89 C3) at idx 19 (must trigger rbx mod rejection)
+                   (m-mov-rbx (patch-span-nop bs obj ins-p 18 19 (list 72 137 195)))
+                   ;; Forbidden header store `mov [rbx+0], eax` (2B: 89 03) inside `_ring_push_n`
+                   (m-rpn-hdr (patch-span-nop bs obj ins-r 14 15 (list 137 3)))
+                   ;; R332 H5 bypass: SIB-indexed header store `mov [rbx + rcx*1 + 0], eax` (3B: 89 04 0B) in `_ring_push_n`
+                   (m-rpn-sib (patch-span-nop bs obj ins-r 14 15 (list 137 4 11)))
+                   ;; R332 H5 bypass: `lea r10, [rbx + 0]` (3B: 4C 8D 13) header-pointer leak in `_ring_push_n`
+                   (m-rpn-lea (patch-span-nop bs obj ins-r 14 15 (list 76 141 19)))
+                   ;; R332 H3 bypass: clobber `rdi` then reload `rbx` (`31 FF 48 89 FB`: `xor edi,edi; mov rbx,rdi`) at idx<=18
+                   (m-rbx-clob (patch-span-nop bs obj ins-p 14 16 (list 49 255 72 137 251))))
+              (rejects p (list m-vmovd-esp m-mov-rbx m-rpn-hdr m-rpn-sib m-rpn-lea m-rbx-clob)))))))))
+
+  ;; 11. 256-bit YMM (`VEX.L=1`) auditor seals: upper-128 `.rodata` lane corruption, YMM in non-FP entry,
+  ;;     and 32-byte out-of-frame `[rsp + frame_sz - 16]` YMM stack overflow!
+  (def t-mutants-ymm256 () -> bool
+    (let* ((p (kw1/w2-svf16 t))
+           (pfx (ir/kernel-name (sc/program-kernel p))))
+      (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let* ((s-abs (sym-of obj "Lx64_abs_f32"))
+               (s-c1 (sym-of obj "Lx64_c32_3f800000"))
+               (s-abi (sym-of obj (cat pfx "_abi_version")))
+               (s-proc (sym-of obj (cat pfx "_process")))
+               (text (od/decobj-text obj)))
+          (if (or (null s-abs) (null s-c1) (null s-abi) (null s-proc)) nil
+            (let* ((ins-p (sym-insns text s-proc (dec/MODE-DIRECT)))
+                   (fbytes (dec/decinsn-imm (nth 2 ins-p)))
+                   ;; YMM1: corrupt lane 4 (upper 128-bit half, +16) of `Lx64_abs_f32`!
+                   (m-ro-abs (patch-rodata bs obj (fx+ (od/decsym-val s-abs) 16) (bytes-of (list 254 255 255 127))))
+                   ;; YMM2: corrupt lane 7 (+28) of `Lx64_c32_3f800000`!
+                   (m-ro-lit (patch-rodata bs obj (fx+ (od/decsym-val s-c1) 28) (bytes-of (list 1 0 128 63))))
+                   ;; YMM3: inject `vaddps ymm0, ymm0, ymm1` (`C5 FC 58 C1`) into non-FP `_abi_version`!
+                   (m-nonfp (patch-text bs obj (od/decsym-val s-abi) (bytes-of (list 197 252 88 193))))
+                   ;; YMM4: inject 32-byte `vmovups [rsp + frame_sz - 16], ymm0` (fits 16B, overflows 32B!)
+                   (oob-bs (car (enc/buf-finish (enc/x-vmov256-mr (enc/buf-new) 16 (enc/RSP) (fx- fbytes 16) 0) 0)))
+                   (m-oob32 (patch-span-nop bs obj ins-p 18 20 (str-to-bytes oob-bs 0 9 nil)))
+                   ;; YMM5: inject aligned 32-byte `vmovaps [rsp + 64], ymm0` (in-bounds, `#GP` on 16B ABI stack!)
+                   (alg-bs (car (enc/buf-finish (enc/x-vmov256-mr (enc/buf-new) 17 (enc/RSP) 64 0) 0)))
+                   (m-alg32 (patch-span-nop bs obj ins-p 18 20 (str-to-bytes alg-bs 0 6 nil))))
+              (rejects p (list m-ro-abs m-ro-lit m-nonfp m-oob32 m-alg32)))))))))
+
+  ;; 12. YMM widening soundness regressions: reject loop-invariant `TF32x4` load, loop-carried RAW dependence,
+  ;;     duplicate accumulator `SSet`, shadowed accumulator, and 16B pinned `xmm14/15` read by 32B YMM op!
+  (def t-ymm-widen-soundness () -> bool
+    (let* ((v4 (ir/TF32x4))
+           (z4 (ir/XSplat v4 (ir/XF32 0)))
+           (o4 (ir/XSplat v4 (ir/XF32 1065353216)))
+           (acc-step (lambda ((body (list ir/Stmt))) -> ir/Step
+                       (ir/make-step "n0" (ir/SKFrame) 0 1
+                         (list (ir/SLet "acc" v4 z4) (ir/SFor "i" 2 body)
+                               (ir/SOut 0 (ir/XHadd v4 (ir/XVar "acc")))))))
+           ;; Reject loop-invariant vector load (`XLoad TF32x4 p4 (IConst 0)`) inside widened loop
+           (st-inv (funcall acc-step (list (ir/SLet "a" v4 (ir/XLoad v4 "p4" (ir/IConst 0)))
+                                           (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "a"))))))
+           ;; Reject loop-carried RAW dependence (`SStore st[4*i+4]` + `XLoad st[4*i]`)
+           (st-raw (funcall acc-step (list (ir/SLet "v" v4 (ir/XLoad v4 "st" (ir/IMulc 4 (ir/IVar "i"))))
+                                           (ir/SStore v4 "st" (ir/IAdd (ir/IMulc 4 (ir/IVar "i")) (ir/IConst 4)) (ir/XVar "v"))
+                                           (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "v"))))))
+           ;; Reject duplicate `SSet` to same accumulator (breaks 0-ULP addition order!)
+           (st-dup (funcall acc-step (list (ir/SLet "v" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                           (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "v")))
+                                           (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") o4)))))
+           ;; Reject inner `SLet` shadowing outer accumulator name
+           (st-shd (funcall acc-step (list (ir/SLet "acc" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                           (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") o4)))))
+           ;; Pinned-YMM (`pin-p=t`, `ymm-p=t`) kernel using `FAbs` emits 32B `vmovdqa ymm14/15` and passes audit;
+           ;; mutating `vmovdqa ymm14` (`VEX.L=1`) down to 16B `vmovdqa xmm14` (`VEX.L=0`) MUST be rejected!
+           (p-pin (let* ((regs (list (ir/make-region "p8" (ir/EF32) 8 16 (ir/KConst) "")))
+                         (vals (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0)
+                                     (ev/VF -5.0) (ev/VF -6.0) (ev/VF -7.0) (ev/VF -8.0)))
+                         (st (funcall acc-step (list (ir/SLet "v" v4 (ir/XLoad v4 "p8" (ir/IMulc 4 (ir/IVar "i"))))
+                                             (ir/SLet "a" v4 (ir/XFUn (ir/FAbs) v4 (ir/XVar "v")))
+                                             (ir/SSet "acc" (ir/XFBin (ir/FAdd) v4 (ir/XVar "acc") (ir/XVar "a"))))))
+                         (k (ir/make-kernel "adsp_ymm_pin" 16 0 1 (list 48000) 4 8 4 t 16384 regs (list st))))
+                    (sc/program-build k 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil
+                                      (list (sc/make-constinit "p8" vals)) nil)))
+           (pin-ok
+             (with-elf (ex64/emit-x64-elf p-pin) (lambda ((bs str) (obj od/DecObj)) -> bool
+               (let* ((s-proc (sym-of obj "adsp_ymm_pin_process"))
+                      (ins-p (if (null s-proc) nil
+                               (span-insns (od/decobj-text obj) (od/decsym-val s-proc)
+                                                       (fx+ (od/decsym-val s-proc) (od/decsym-size s-proc))
+                                                       (dec/MODE-DIRECT))))
+                      ;; Locate the 32B `vmovdqa ymm14, [rip+Lx64_abs_f32]` and flip VEX.L bit (byte +1 bit 2) 1 -> 0!
+                      (p14-off (find-insn-off ins-p
+                                 (lambda ((i dec/DecInsn)) -> bool
+                                   (and (fx= (dec/decinsn-op i) (dec/OP-VMOV)) (fx= (dec/decinsn-width i) 32)
+                                        (fx= (dec/decinsn-dst i) 14) (fx= (dec/decinsn-mem-base i) -2)))))
+                      (b1 (if (fx< p14-off 0) 0 (byte (od/decobj-text obj) (fx+ p14-off 1))))
+                      (m-pin16 (if (fx< p14-off 0) ""
+                                 (patch-text bs obj (fx+ p14-off 1) (bytes-of (list (fxxor b1 4)))))))
+                 (and (fx>= p14-off 0) (must-reject p-pin m-pin16)))))))
+      (and (bool-cases (lambda ((st ir/Step)) -> bool (null (vec/step-try-widen-vec8 st)))
+                      (st-inv) (st-raw) (st-dup) (st-shd))
+           pin-ok)))
+
+  ;; M6-6 MEDIUM regression: verify `try-bulk-readout` accepts clean clamp-mode ring readout, rejects when another step
+  ;; mutates the clamp cursor (e.g. `idx := -2`), rejects `io_out` aliasing, and produces clean audited ELF!
+  (def t-bulk-readout-soundness () -> bool
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (regs (list (ir/make-region "ring" (ir/EF32) 16 16 (ir/KState) "n0")
+                       (ir/make-region "idx" (ir/EI32) 1 16 (ir/KState) "n0")))
+           (fr-body (list (ir/SLet "ri" i32 (ir/XLoad i32 "idx" (ir/IConst 0)))
+                          (ir/SOut 0 (ir/XLoad f32 "ring" (ir/IClamp 0 15 (ir/IVar "ri"))))
+                          (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
+                          (ir/SStore i32 "idx" (ir/IConst 0)
+                                     (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ir/XInt i32 16))
+                                                 (ir/XVar "rn") (ir/XInt i32 0)))))
+           (blk-clean (list (ir/SFor "i" 16
+                              (list (ir/SStore f32 "ring" (ir/IVar "i")
+                                               (ir/XFUn (ir/FFlush) f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (ir/XF32 0))))))))
+           (blk-dirty (append blk-clean (list (ir/SStore i32 "idx" (ir/IConst 0) (ir/XInt i32 -2)))))
+           (mk-p (lambda ((nm str) (b-blk (list ir/Stmt))) -> sc/Program
+                   (let ((k (ir/make-kernel nm 16 1 1 (list 48000) 4 4 4 t 16384 regs
+                              (list (ir/make-step "n0" (ir/SKBlock 16) 1 0 b-blk)
+                                    (ir/make-step "n0" (ir/SKFrame) 0 1 fr-body)))))
+                     (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0)) nil)
+                                       (list (sc/WireOut 1 0)) nil nil nil))))
+           (p-ok (funcall mk-p "adsp_ro_clean" blk-clean))
+           (p-bad (funcall mk-p "adsp_ro_dirty" blk-dirty))
+           (aud-ok (res/ok-p (ex64/emit-x64-elf p-ok)))
+           (aud-bad (res/ok-p (ex64/emit-x64-elf p-bad))))
+      (and (not (null (vec/try-bulk-readout p-ok)))
+           (null (vec/try-bulk-readout p-bad))
+           aud-ok aud-bad)))
+)

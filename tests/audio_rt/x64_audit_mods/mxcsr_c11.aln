@@ -1,0 +1,147 @@
+;;; tests/audio_rt/x64_audit_mods/mxcsr_c11.aln -- MXCSR flow and C11 displacement mutants for x64_audit_test.aln.
+
+(module x64_audit_mods.mxcsr_c11
+  (export t-mutants-mxcsr-flow mutate-mid-body-ins t-mutants-c11-disp mutate-probe-fail-store2 mutate-combined-leak)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_elf :as oe)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.emit_x64_rt :as rt)
+  (import audio_rt.x64_audit :as au)
+  (import compiler.check_helpers :only (with-ok bytes-of patch-bytes))
+  (import x64_audit_mods.x64_common :only (nops sh-field sym-of sec-of span-insns find-insn find-insn-off op-pred find-mov-eax idiv-test-prog))
+  (import x64_audit_mods.patch :only (rejects must-reject-c11 rejects-c11 patch-text patch-rodata with-elf str-to-bytes))
+  (import x64_audit_mods.positive_core :only (mutate-reloc-field rebuild-appended))
+
+  ;; 3. Negative MXCSR, `KParam` slab write, spill clobbering saved `MXCSR`, unguarded `idiv`, ring-order, & loop mutants.
+  (def t-mutants-mxcsr-flow () -> bool
+    (let ((p (idiv-test-prog)))
+      (with-elf (ex64/emit-x64-elf p)
+        (lambda ((bs str) (obj od/DecObj)) -> bool
+          (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+                 (s-proc (sym-of obj (cat pfx "_process")))
+                 (s-mx (sym-of obj "Lx64_mxcsr_1f80"))
+                 (text (od/decobj-text obj)))
+            (if (or (null s-proc) (null s-mx))
+              nil
+              (let* ((poff (od/decsym-val s-proc))
+                     (ins-p (span-insns text poff (fx+ poff (od/decsym-size s-proc)) (dec/MODE-DIRECT)))
+                     ;; M11: unguarded `idiv` (NOP out `test`/`cmp` guard right before `idiv`)
+                     (idiv-off (find-insn-off ins-p (op-pred (dec/OP-IDIV))))
+                     (i-idiv-prev (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
+                                                     (and (fx= (dec/decinsn-op i) (dec/OP-CDQ))
+                                                          (fx< (dec/decinsn-off i) idiv-off)))))
+                     (m11 (if (null i-idiv-prev) bs
+                            (patch-text bs obj (dec/decinsn-off i-idiv-prev) (nops 1))))
+                     ;; M12: inverted MXCSR setup branch polarity (`je` 0F 84 -> `jne` 0F 85 at `ins-p[12]`)
+                     (i12 (nth 12 ins-p))
+                     (m12 (patch-text bs obj (fx+ (dec/decinsn-off i12) 1) (bytes-of (list 133))))
+                     ;; M13: wrong canonical MXCSR constant in `.rodata` (`0x1F80` -> `0x9FC0`: `C0 9F 00 00`)
+                     (m13 (patch-rodata bs obj (od/decsym-val s-mx) (bytes-of (list 192 159 0 0))))
+                     ;; M14: intervening mid-body `vldmxcsr [rsp+40]` (`C5 F8 AE 54 24 28`) replacing a mid-body span
+                     (m14 (mutate-mid-body-ins p (enc/x-vldmxcsr-m (enc/buf-new) (enc/RSP) 40)))
+                     ;; M15: missing `vzeroupper` before `ret` (`C5 F8 77` -> 3 NOPs)
+                     (vz-off (find-insn-off ins-p (op-pred (dec/OP-VZEROUPPER))))
+                     (m15 (patch-text bs obj vz-off (nops 3)))
+                     ;; M16: missing MXCSR restore (`vldmxcsr [rsp+40]` right after `vzeroupper` -> 6 NOPs)
+                     (m16 (patch-text bs obj (fx+ vz-off 3) (nops 6)))
+                     ;; M9: illegal write into `KParam` (`pr`) inside `_process`
+                     (pr-off
+                       (if-some
+                         (pl (lay/layout-find (sc/program-layout p) "pr"))
+                         (lay/placed-offset pl)
+                         272))
+                     (m9 (mutate-mid-body-ins p (enc/x-mov-mr (enc/buf-new) 0 (enc/RBX) pr-off (enc/RAX))))
+                     ;; M10: spill clobbering saved `MXCSR` `[rsp + 40]` inside `_process` body
+                     (m10 (mutate-mid-body-ins p (enc/x-mov-mr (enc/buf-new) 0 (enc/RSP) 40 (enc/RAX))))
+                     ;; M19: wrong `cons @ 256` publication order (NOP out `cons @ 256` store so cons missing/reordered)
+                     (i-cons (find-insn ins-p (lambda ((i dec/DecInsn)) -> bool
+                                                (and (dec/decinsn-mem-write i) (fx= (dec/decinsn-mem-base i) 3)
+                                                     (fx= (dec/decinsn-mem-disp i) 256)))))
+                     (m19 (if (null i-cons) bs
+                            (patch-text bs obj (dec/decinsn-off i-cons)
+                                        (nops (dec/decinsn-len i-cons)))))
+                     ;; M21: non-advancing infinite loop (`jmp -5`, `E9 FB FF FF FF`)
+                     (m21 (mutate-mid-body-ins p (enc/buf-emit-bytes (enc/buf-new) (list 233 251 255 255 255)))))
+                (rejects p (list m9 m10 m11 m12 m13 m14 m15 m16 m19 m21)))))))))
+
+  ;; Build a mutant ELF where `_process` has canonical prologue + MXCSR setup + injected instruction `bad-ins` + epilogue.
+  (def mutate-mid-body-ins ((p sc/Program) (bad-ins enc/X64Buf)) -> str
+    (with-ok (ex64/emit-x64-parts p)
+             (lambda ((pt ex64/X64Parts)) -> str
+               (let* ((nm (cat (ir/kernel-name (sc/program-kernel p)) "_process"))
+                      (bfin (enc/buf-finish bad-ins 0))
+                      (b1 (enc/buf-emit-bytes (rt/emit-fp-prologue (enc/buf-new) 64)
+                                              (str-to-bytes (car bfin) 0 (len (car bfin)) nil)))
+                      (fin (enc/buf-finish (rt/emit-fp-epilogue b1 64) (len (ex64/x64parts-text pt)))))
+                 (rebuild-appended pt nm (car fin)
+                   (append (filter-rels-outside (ex64/x64parts-rels pt) (ex64/x64parts-syms pt) nm nil) (cdr fin)))))
+             ""))
+
+  ;; Drop relocations inside symbol `nm` when replacing `nm`'s code span.
+  (def- filter-rels-outside ((rels (list oe/ObjReloc)) (syms (list oe/ObjSym)) (nm str)
+                             (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
+    (let ((sp (find-objsym syms nm)))
+      (if (null sp) rels
+        (filter-rels-loop rels (oe/objsym-offset sp) (fx+ (oe/objsym-offset sp) (oe/objsym-size sp)) acc))))
+
+  ;; Lookup `ObjSym` by name.
+  (def- find-objsym ((syms (list oe/ObjSym)) (nm str)) -> (? oe/ObjSym)
+    (cond ((null syms) nil) ((equal (oe/objsym-name (car syms)) nm) (car syms)) (t (find-objsym (cdr syms) nm))))
+
+  ;; Keep relocs outside `[lo, hi)`.
+  (def- filter-rels-loop ((rels (list oe/ObjReloc)) (lo i64) (hi i64) (acc (list oe/ObjReloc))) -> (list oe/ObjReloc)
+    (if (null rels) (reverse acc)
+      (let ((o (oe/objreloc-offset (car rels))))
+        (if (and (fx>= o lo) (fx< o hi))
+          (filter-rels-loop (cdr rels) lo hi acc)
+          (filter-rels-loop (cdr rels) lo hi (cons (car rels) acc))))))
+
+  ;; 4. Negative section 6.5 baseline-SSE2 dispatcher / wrapper / combined mutants (M22a..M22f).
+  (def t-mutants-c11-disp () -> bool
+    (let* ((p (kw1/w1-gain-mix t))
+           (pfx (ir/kernel-name (sc/program-kernel p))))
+      (with-elf (ex64/emit-x64-dispatcher-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let* (;; M22a: turn `.bss` `SHT_NOBITS` (8) into `SHT_PROGBITS` (1) (pre-initialized `2` cache!)
+               (s-bss (sec-of obj ".bss"))
+               (m22a (if (null s-bss) bs
+                       (patch-bytes bs (sh-field bs (od/decsec-idx s-bss) 4)
+                                    (bytes-of (list 1 0 0 0)))))
+               ;; M22b: wrong `.bss` access addend (`-4` -> `-5`)
+               (m22b (mutate-bss-addend bs obj))
+               ;; M22c: inverted probe store (`mov eax, 1` -> `mov eax, 2` on fail path!)
+               (m22c (mutate-probe-fail-store2 bs obj))
+               ;; M22d: inject SSE4.1 `roundss` (`66 0F 3A 0A C0 00`) into `.text`
+               (m22d (patch-text bs obj 0 (bytes-of (list 102 15 58 10 192 0))))
+               ;; M22e: inject `mfence` (`0F AE F0`) into `.text`
+               (m22e (patch-text bs obj 0 (bytes-of (list 15 174 240))))
+               ;; M22f: promote a local symbol to `STB_GLOBAL` `<pfx>_x64_init` in combined mode
+               (m22f (mutate-combined-leak bs obj pfx)))
+          (and (rejects-c11 p (au/C11-MODE-DISP) pfx (list m22a m22b m22c m22d m22e))
+               (must-reject-c11 p m22f (au/C11-MODE-COMBINED) pfx)))))))
+
+  ;; Mutate first `adsp_x64_isa_state` relocation addend from `-4` to `-5`.
+  (def- mutate-bss-addend ((bs str) (obj od/DecObj)) -> str
+    (mutate-reloc-field bs obj 0 -1 "adsp_x64_isa_state" 16 (bytes-of (list 251 255 255 255 255 255 255 255))))
+
+  ;; Mutate probe fail path `mov eax, 1` (`B8 01 00 00 00` after `off > 100`) into `mov eax, 2` (`B8 02 00 00 00`).
+  (def mutate-probe-fail-store2 ((bs str) (obj od/DecObj)) -> str
+    (let* ((text (od/decobj-text obj))
+           (insns (span-insns text 0 (len text) (dec/MODE-DISP)))
+           (hit (find-mov-eax insns 1 100)))
+      (if (null hit) bs (patch-text bs obj (fx+ (dec/decinsn-off hit) 1) (bytes-of (list 2))))))
+
+  ;; Build a mutant where `<pfx>_x64_init` is leaked as `STB_GLOBAL` in combined mode.
+  (def mutate-combined-leak ((bs str) (obj od/DecObj) (pfx str)) -> str
+    (let ((s-x64 (sym-of obj (cat pfx "_x64_init")))
+          (ss (sec-of obj ".symtab")))
+      (if (or (null s-x64) (null ss)) bs
+        ;; Change `st_shndx` from 0 (`SHN_UNDEF`) to 1 (`.text`) while keeping `STB_GLOBAL`!
+        (patch-bytes bs (fx+ (od/decsec-off ss) (fx+ (fx* (od/decsym-idx s-x64) 24) 6))
+                     (bytes-of (list 1 0))))))
+)

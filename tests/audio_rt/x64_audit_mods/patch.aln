@@ -1,0 +1,137 @@
+;;; tests/audio_rt/x64_audit_mods/patch.aln -- patch, reject and emit/elf check helpers for x64_audit_test.aln.
+
+(module x64_audit_mods.patch
+  (export must-reject rejects must-reject-c11 rejects-c11 patch-text patch-rodata with-elf neg-elf neg-c11 neg-coff must-accept patch-insn patch-sym patch-shdr swap-text sym-idx fn-insns str-to-bytes poke over-insns op-idx slab-store-idx span-bytes patch-span-nop find-be-span)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.x64_audit :as au)
+  (import audio_rt_test_helpers :only (any-has))
+  (import compiler.check_helpers :only (must-ok bytes-of patch-bytes patch-u32-le))
+  (import x64_audit_mods.x64_common :only (padded sh-field sym-of sec-of sym-insns find-idx-ins))
+
+  ;; Assert that `audit-x64-elf p bs` REJECTS `bs` (returns non-empty errors).
+  (def must-reject ((p sc/Program) (bs str)) -> bool (not (null (au/audit-x64-elf p bs))))
+
+  ;; Assert that the direct auditor rejects already-built mutants in order, stopping at the first failure.
+  (def rejects ((p sc/Program) (ms (list str))) -> bool
+    (or (null ms) (and (must-reject p (car ms)) (rejects p (cdr ms)))))
+
+  ;; Assert that `audit-x64-c11-elf p bs mode pfx` REJECTS `bs`.
+  (def must-reject-c11 ((p sc/Program) (bs str) (mode i64) (pfx str)) -> bool
+    (not (null (au/audit-x64-c11-elf p bs mode pfx))))
+
+  ;; Assert that the C11 auditor rejects already-built mutants in order, stopping at the first failure.
+  (def rejects-c11 ((p sc/Program) (mode i64) (pfx str) (ms (list str))) -> bool
+    (or (null ms) (and (must-reject-c11 p (car ms) mode pfx) (rejects-c11 p mode pfx (cdr ms)))))
+
+  ;; Patch a named section inside ELF64 `bs`, leaving `bs` alone when the section is absent.
+  (def- patch-sec ((bs str) (obj od/DecObj) (nm str) (off i64) (rep str)) -> str
+    (let ((st (sec-of obj nm))) (if (null st) bs (patch-bytes bs (fx+ (od/decsec-off st) off) rep))))
+
+  ;; Patch `.text` inside ELF64 `bs` at `.text`-relative offset `toff` with bytes `rep`.
+  (def patch-text ((bs str) (obj od/DecObj) (toff i64) (rep str)) -> str (patch-sec bs obj ".text" toff rep))
+
+  ;; Patch `.rodata` inside ELF64 `bs` at `.rodata`-relative offset `roff` with bytes `rep`.
+  (def patch-rodata ((bs str) (obj od/DecObj) (roff i64) (rep str)) -> str (patch-sec bs obj ".rodata" roff rep))
+
+  ;; Run `f` on emitted ELF bytes and their decoded object, failing the check if either step returns Err.
+  (def with-elf ((r (res/Result str str)) (f (fn (str od/DecObj) bool))) -> bool
+    (must-ok r (lambda ((bs str)) -> bool
+                 (must-ok (od/decode-x64-elf64 bs) (lambda ((obj od/DecObj)) -> bool (funcall f bs obj))))))
+
+  ;; Convert byte string `s[i..n)` to list of byte values.
+  (def str-to-bytes ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (str-to-bytes s (fx+ i 1) n (cons (byte s i) acc))))
+
+  ;; Replace the instruction at `idx` of `insns` with same-length bytes `xs` (exact-length patch, no spill-over).
+  (def patch-insn ((bs str) (obj od/DecObj) (insns (list dec/DecInsn)) (idx i64) (xs (list i64))) -> str
+    (let ((i (nth idx insns)))
+      (if (fx= (dec/decinsn-len i) (len xs)) (patch-text bs obj (dec/decinsn-off i) (bytes-of xs)) "")))
+
+  ;; Assert that `audit-x64-elf p bs` ACCEPTS `bs` (control for an exact-length patch site).
+  (def must-accept ((p sc/Program) (bs str)) -> bool
+    (and (not (equal bs "")) (null (au/audit-x64-elf p bs))))
+
+  ;; Find first back-edge `(hidx . jidx)` in `ins` whose `jidx - hidx` lies in `[min-sp, max-sp]`, else `(-1 . -1)`.
+  (def find-be-span ((ins (list dec/DecInsn)) (idx i64) (min-sp i64) (max-sp i64)) -> (pair i64 i64)
+    (if (fx>= idx (len ins)) (cons -1 -1)
+      (let ((cur (nth idx ins)))
+        (if (and (fx= (dec/decinsn-op cur) (dec/OP-JMP)) (fx< (dec/decinsn-target cur) (dec/decinsn-off cur)))
+          (let* ((tgt (dec/decinsn-target cur))
+                 (hidx (find-idx-ins ins 0 (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-off i) tgt))))
+                 (sp (fx- idx hidx)))
+            (if (and (fx>= hidx 0) (fx>= sp min-sp) (fx<= sp max-sp))
+              (cons hidx idx)
+              (find-be-span ins (fx+ idx 1) min-sp max-sp)))
+          (find-be-span ins (fx+ idx 1) min-sp max-sp)))))
+
+  ;; Byte span covering instructions `[lo .. hi]` inclusive in `ins`.
+  (def span-bytes ((ins (list dec/DecInsn)) (lo i64) (hi i64)) -> i64
+    (let ((a (nth lo ins)) (b (nth hi ins)))
+      (fx- (fx+ (dec/decinsn-off b) (dec/decinsn-len b)) (dec/decinsn-off a))))
+
+  ;; Patch `xs` padded with NOPs to exact byte length `tot` at instruction `lo` in `ins`.
+  (def patch-span-nop ((bs str) (obj od/DecObj) (ins (list dec/DecInsn)) (lo i64) (hi i64) (xs (list i64))) -> str
+    (let ((tot (span-bytes ins lo hi)))
+      (if (fx< tot (len xs)) ""
+        (patch-text bs obj (dec/decinsn-off (nth lo ins))
+                    (padded xs tot)))))
+
+  ;; Assert that the direct ELF auditor rejects `bs` with a diagnostic containing `why` ("" marks a failed patch).
+  (def neg-elf ((p sc/Program) (bs str) (why str)) -> bool (and (fx> (len bs) 64) (any-has (au/audit-x64-elf p bs) why)))
+
+  ;; Assert that the C11 auditor rejects `bs` in `mode` with a diagnostic containing `why`.
+  (def neg-c11 ((p sc/Program) (mode i64) (bs str) (why str)) -> bool
+    (and (fx> (len bs) 64) (any-has (au/audit-x64-c11-elf p bs mode (ir/kernel-name (sc/program-kernel p))) why)))
+
+  ;; Assert that the Windows object auditor rejects `bs` with a diagnostic containing `why`.
+  (def neg-coff ((p sc/Program) (bs str) (why str)) -> bool (and (fx> (len bs) 64) (any-has (au/audit-x64-coff p bs) why)))
+
+  ;; Last instruction of the shortest run from `lo` that holds `need` bytes, or -1 past the end of `ins`.
+  (def- run-end ((ins (list dec/DecInsn)) (lo i64) (hi i64) (need i64)) -> i64
+    (cond ((fx>= hi (len ins)) -1) ((fx>= (span-bytes ins lo hi) need) hi) (t (run-end ins lo (fx+ hi 1) need))))
+
+  ;; Bytes `xs` padded with NOPs over whole instructions of `ins` from index `lo`: `(offset . bytes)`, or `(-1 . "")`.
+  (def over-insns ((ins (list dec/DecInsn)) (lo i64) (xs (list i64))) -> (pair i64 str)
+    (let ((hi (if (fx< lo 0) -1 (run-end ins lo lo (len xs)))))
+      (if (fx< hi 0) (cons -1 "") (cons (dec/decinsn-off (nth lo ins)) (padded xs (span-bytes ins lo hi))))))
+
+  ;; Write `xs` over whole instructions of `ins` from index `lo` in ELF64 `bs`, or "" when they do not fit.
+  (def poke ((bs str) (obj od/DecObj) (ins (list dec/DecInsn)) (lo i64) (xs (list i64))) -> str
+    (let ((w (over-insns ins lo xs))) (if (fx< (car w) 0) "" (patch-text bs obj (car w) (cdr w)))))
+
+  ;; Index of the first `op` instruction of `ins` past index `min-i` with destination `dst` (-1: any) and immediate `imm`, or -1.
+  (def op-idx ((ins (list dec/DecInsn)) (min-i i64) (op i64) (dst i64) (imm i64)) -> i64
+    (let ((lo (if (fx< min-i (len ins)) (dec/decinsn-off (nth min-i ins)) 0)))
+      (find-idx-ins ins 0 (lambda ((i dec/DecInsn)) -> bool
+                            (and (fx>= (dec/decinsn-off i) lo) (fx= (dec/decinsn-op i) op) (or (fx< dst 0) (fx= (dec/decinsn-dst i) dst))
+                                 (fx= (dec/decinsn-imm i) imm))))))
+
+  ;; Index of the first store of `ins` to `[rbx + disp]`, or -1.
+  (def slab-store-idx ((ins (list dec/DecInsn)) (disp i64)) -> i64
+    (find-idx-ins ins 0 (lambda ((i dec/DecInsn)) -> bool
+                          (and (dec/decinsn-mem-write i) (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-disp i) disp)))))
+
+  ;; Replace the first `old` in `bs` with the same-length `rep`, or "" when it is absent.
+  (def swap-text ((bs str) (old str) (rep str)) -> str
+    (let ((i (string-find bs old 0))) (if (or (fx< i 0) (not (fx= (len old) (len rep)))) "" (patch-bytes bs i rep))))
+
+  ;; Write `rep` at byte `delta` of the ELF64 symbol-table entry of `nm`, or "" when it is absent.
+  (def patch-sym ((bs str) (obj od/DecObj) (nm str) (delta i64) (rep str)) -> str
+    (let ((s (sym-of obj nm)) (tab (sec-of obj ".symtab")))
+      (if (or (null s) (null tab)) "" (patch-bytes bs (fx+ (od/decsec-off tab) (fx+ (fx* (od/decsym-idx s) 24) delta)) rep))))
+
+  ;; Write `v` at byte `delta` of the ELF64 section header of `nm`, or "" when it is absent.
+  (def patch-shdr ((bs str) (obj od/DecObj) (nm str) (delta i64) (v i64)) -> str
+    (let ((s (sec-of obj nm))) (if (null s) "" (patch-u32-le bs (sh-field bs (od/decsec-idx s) delta) v))))
+
+  ;; Index of symbol `nm`, or 0.
+  (def sym-idx ((obj od/DecObj) (nm str)) -> i64 (let ((s (sym-of obj nm))) (if (null s) 0 (od/decsym-idx s))))
+
+  ;; Decoded body of ELF64 function `nm`, or nil.
+  (def fn-insns ((obj od/DecObj) (nm str) (mode i64)) -> (list dec/DecInsn)
+    (let ((s (sym-of obj nm))) (if (null s) nil (sym-insns (od/decobj-text obj) s mode))))
+)

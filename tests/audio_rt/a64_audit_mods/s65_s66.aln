@@ -1,0 +1,188 @@
+;;; tests/audio_rt/a64_audit_mods/s65_s66.aln -- section 6.5 and 6.6 negative controls for a64_audit_test.aln.
+
+(module a64_audit_mods.s65_s66
+  (export t-neg-s65 t-neg-s66-a t-neg-s66-b)
+  (import result :as res)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.obj_macho :as om)
+  (import audio_rt.a64_obj_dec :as od)
+  (import audio_rt.a64_audit :as au)
+  (import audio_rt_test_helpers :only (any-has u32-at))
+  (import compiler.check_helpers :only (bool-cases byte-str))
+  (import a64_audit_mods.a64_common :only (patch-byte patch-u32 patch-insn-in elf-fn-span find-sec find-sym find-pair-off neg-elf neg-macho patch-br-cc elf-shdr-off elf-sym-file-off elf-retarget-sym))
+
+  ;; Group 3: section 6.5 negative controls (undef, W+X, GNU-stack, unwind, visibility, arm64e, entry retargeting).
+  (def t-neg-s65 ((p sc/Program) (eb str) (mb str) (bq sc/Program) (bq-e str)) -> bool
+    (let* ((sh-txt (elf-shdr-off eb ".text"))
+           (sh-stk (elf-shdr-off eb ".note.GNU-stack"))
+           (sh-shs (elf-shdr-off eb ".shstrtab"))
+           (sy-proc (elf-sym-file-off eb "adsp_feat_a64_process"))
+           (sy-ro (elf-sym-file-off eb "Lconst_ct64"))
+           ;; 1. ELF W+X `.text` (SHF_WRITE|SHF_ALLOC|SHF_EXECINSTR = 7)
+           (e-wx (patch-u32 eb (fx+ sh-txt 8) 7))
+           ;; 2. ELF executable `.note.GNU-stack` (flags = 4)
+           (e-execstk (patch-u32 eb (fx+ sh-stk 8) 4))
+           ;; 3. ELF renamed `.note.GNU-stack` -> `.eh_frame` (missing GNU-stack + forbidden unwind!)
+           (shs-off (u32-at eb (fx+ sh-shs 24)))
+           (idx-stk (string-find eb ".note.GNU-stack" shs-off))
+           (e-ehf (if (fx< idx-stk 0) ""
+                    (cat (sub eb 0 idx-stk) ".eh_frame" (byte-str 0 6) (sub eb (fx+ idx-stk 15) (len eb)))))
+           ;; 4. ELF undefined symbol (`st_shndx = 0` on `process`)
+           (e-undef (patch-byte (patch-byte eb (fx+ sy-proc 6) 0) (fx+ sy-proc 7) 0))
+           ;; 5. ELF non-hidden exported visibility (`st_other = 0` STV_DEFAULT)
+           (e-vis (patch-byte eb (fx+ sy-proc 5) 0))
+           ;; 6. ELF exported `.rodata` symbol (`st_info = (1<<4)|1 = 17` STB_GLOBAL)
+           (e-exp-ro (patch-byte eb (fx+ sy-ro 4) 17))
+           ;; 7. Section 6.5 explicit fixture: retarget ONLY planar `process` to `process_interleaved` body!
+           (e-swap-pi (elf-retarget-sym eb "adsp_feat_a64_process" "adsp_feat_a64_process_interleaved" t))
+           (e-retgt-p (elf-retarget-sym eb "adsp_feat_a64_process" "adsp_feat_a64_process_interleaved" nil))
+           ;; 8. Swap two getters (`_channels_in` <-> `_max_frames`) & swap `table_set` <-> `bank_set`
+           (e-swap-g (elf-retarget-sym eb "adsp_feat_a64_channels_in" "adsp_feat_a64_max_frames" t))
+           (e-swap-tb (elf-retarget-sym bq-e "adsp_w1_biquad8_table_set" "adsp_w1_biquad8_bank_set" t))
+           ;; 9. Mach-O `arm64e` subtype (offset 8 -> 2), wrong platform, non-PEXT symbol, N_UNDF, __LD,__compact_unwind
+           (m-arm64e (patch-u32 mb 8 2))
+           (m-plat (patch-u32 mb 272 (om/PLAT-IOS)))
+           (idx-cu (string-find mb (cat "__const" (byte-str 0 9) "__TEXT") 0))
+           (m-cu (if (fx< idx-cu 0) ""
+                   (cat (sub mb 0 idx-cu) "__compact_unwind__LD" (byte-str 0 2) (sub mb (fx+ idx-cu 22) (len mb)))))
+           ;; Patch last Mach-O nlist_64 `n_type` from `0x1F` (PEXT) -> `0x0F` (default global) and `0x01` (N_UNDF)
+           (symoff (u32-at mb 296))
+           (nsyms (u32-at mb 300))
+           (last-sym (fx+ symoff (fx* (fx- nsyms 1) 16)))
+           (m-vis (patch-byte mb (fx+ last-sym 4) 15))
+           (m-undef (patch-byte mb (fx+ last-sym 4) 1))
+           ;; 10. Duplicate `.text` section name shadowing attack (patch `.rodata` sh_name -> `.text` sh_name!)
+           (sh-ro (elf-shdr-off eb ".rodata"))
+           (e-duptxt (patch-u32 eb sh-ro (u32-at eb sh-txt))))
+      (and (any-has (au/audit-a64-elf p "bad") "decode failed")
+           (any-has (au/audit-a64-macho p (om/PLAT-MACOS) "bad") "decode failed")
+           (bool-cases (lambda ((mut str) (want str)) -> bool (neg-elf p mut want))
+                       (e-wx "writable+executable") (e-execstk ".note.GNU-stack") (e-ehf ".eh_frame")
+                       (e-undef "undefined symbol") (e-vis "hidden") (e-exp-ro "must be local")
+                       (e-duptxt "duplicate section name") (e-swap-pi "invalid host") (e-retgt-p "gap or overlap")
+                       (e-swap-g "getter body"))
+           (neg-elf bq e-swap-tb "bank_set")
+           (bool-cases (lambda ((mut str) (want str)) -> bool (neg-macho p (om/PLAT-MACOS) mut want))
+                       (m-arm64e "arm64e") (m-plat "LC_BUILD_VERSION") (m-cu "invalid __TEXT,__const")
+                       (m-vis "hidden") (m-undef "undefined symbol")))))
+
+  ;; ---- Group 4: Section 6.6 Access, Dataflow, Relocation, Alignment, Ring & CFG Negative Controls ----
+
+  ;; Group 4A: over-aligned `.rodata` table, retargeted reloc, added reloc on branch, forbidden insn, frame record x30,
+  ;;           inverted frame admission, seg_len MAX, off-by-one loop exit, clobbered NZCV flags, extra backward branch.
+  (def t-neg-s66-a ((p sc/Program) (eb str) (mb str)) -> bool
+    (let* ((sh-ro (elf-shdr-off eb ".rodata"))
+           (sh-rela (elf-shdr-off eb ".rela.text"))
+           (ro-al-off (fx+ sh-ro 48))
+           ;; 10. Over-aligned `.rodata` table (ELF `sh_addralign` shrunk 64 -> 16; Mach-O `__const` align log2 6 -> 4)
+           (e-overal (patch-u32 eb ro-al-off 16))
+           (m-overal (patch-u32 mb (fx+ 184 52) 4)) ;; section_64 #2 (`__const`) starts at byte 184, `align` at +52
+           ;; 11. Retargeted constant-table relocation (change first RELA `r_sym` to point to `Ltbl_def_0` instead of `Lconst_ct64`)
+           (rela-off (u32-at eb (fx+ sh-rela 24)))
+           (old-si (u32-at eb (fx+ rela-off 12)))
+           (alt-sy (find-sym (match (od/decode-elf64-reloc eb) ((res/Ok o) (od/decobj-syms o)) (_ nil)) "Ltbl_def_0"))
+           (alt-si (if (null alt-sy) (fx+ old-si 1) (od/decsym-idx alt-sy)))
+           (e-retgt-rel (patch-u32 eb (fx+ rela-off 12) (if (fx= alt-si old-si) (fx+ old-si 1) alt-si)))
+           ;; 12. Added/moved relocation onto frame-admission branch with instruction bytes unchanged!
+           (psp (elf-fn-span eb "adsp_feat_a64_process"))
+           (p-lo (car psp)) (p-hi (cdr psp))
+           (pin (lambda ((o i64) (n i64)) -> str (patch-insn-in eb p-lo p-hi o n)))
+           (adm-off (find-pair-off eb p-lo p-hi
+                      (lambda ((w0 i64) (w1 i64)) -> bool
+                        (and (fx= w0 (enc/enc-subs-reg 0 (enc/REG-ZR) 22 10))
+                             (fx= (fxand w1 4278190095) (fxor 1409286144 (enc/CC-HI)))))))
+           (txt-foff (match (od/decode-elf64-reloc eb) ((res/Ok o) (od/decsec-offset (or (find-sec (od/decobj-secs o) ".text") (car (od/decobj-secs o))))) (_ 64)))
+           (e-br-rel (if (fx< adm-off 0) "" (patch-u32 eb rela-off (fx- (fx+ adm-off 4) txt-foff))))
+           ;; 13. Frame record saves `x28` in place of `x30` (`stp x29, x28, [sp, #0]`)
+           (e-bad-fp (pin (enc/enc-stp-off 29 30 (enc/REG-SP) 0) (enc/enc-stp-off 29 28 (enc/REG-SP) 0)))
+           ;; 14. Inverted frame-admission branch (`b.hi` -> `b.ls`)
+           (e-inv-adm (patch-br-cc eb adm-off (enc/CC-LS)))
+           ;; 15. Clobbered flags: `subs xzr, x0, x0` at `adm-off+4` leaves a dead compare at `adm-off`
+           (e-clob-nz (if (fx< adm-off 0) ""
+                        (patch-u32 eb (fx+ adm-off 4) (enc/enc-subs-reg 1 (enc/REG-ZR) 0 0))))
+           ;; 16. Segment length computed as MAX (`csel w24, w0, w24, hi` instead of `cc`)
+           (e-seg-max (pin (enc/enc-csel 0 24 0 24 (enc/CC-CC)) (enc/enc-csel 0 24 0 24 (enc/CC-HI))))
+           ;; 17. Off-by-one loop exit predicate (`b.ge` -> `b.gt` on `SFor` loop in `process`: `cmp w[r], #imm; b.ge`)
+           (sfor-br (find-pair-off eb p-lo p-hi
+                      (lambda ((w0 i64) (w1 i64)) -> bool
+                        (and (or (fx= w0 (enc/enc-subs-reg 0 (enc/REG-ZR) 0 1))
+                                 (fx= (fxand w0 4286578719) 1895825439))
+                             (fx= (fxand w1 4278190095) (fxor 1409286144 (enc/CC-GE)))))))
+           (e-obo-ge (patch-br-cc eb sfor-br (enc/CC-GT)))
+           ;; 18. Extra backward branch (`b #-1` infinite self-loop replacing `nop`/first mov in `prefault`)
+           (pf-sp (elf-fn-span eb "adsp_feat_a64_prefault"))
+           (e-extra-bwd (patch-u32 eb (car pf-sp) (enc/enc-b 0)))
+           ;; 19. Cross-function branch (`b #-4` from `prefault` entry into preceding function!)
+           (e-cross-fn (patch-u32 eb (car pf-sp) (enc/enc-b -4)))
+           ;; 20. Forbidden `svc #0` injected into `.text`
+           (e-svc (patch-u32 eb (car pf-sp) 3556769793))
+           ;; 21. Forbidden `x18` register injected into `.text`
+           (e-x18 (patch-u32 eb (car pf-sp) 2432700434)))
+      (and (neg-elf p e-overal "alignment") (neg-macho p (om/PLAT-MACOS) m-overal "alignment")
+           (bool-cases (lambda ((mut str) (want str)) -> bool (neg-elf p mut want))
+                       (e-retgt-rel "invalid adrp/add relocation pair")
+                       (e-br-rel "invalid adrp/add relocation pair") (e-bad-fp "frame-record")
+                       (e-inv-adm "inverted frame-admission") (e-clob-nz "clobbered condition flags")
+                       (e-seg-max "seg_len update computes max") (e-obo-ge "off-by-one")
+                       (e-extra-bwd "infinite loop") (e-cross-fn "cross-function branch")
+                       (e-svc "forbidden exception") (e-x18 "x18")))))
+
+  ;; Group 4B: delay mask removal / wrong mask / wrong reg / mask-after-shift / wrong stride /
+  ;;           spill into safety-critical slot / release-store source / read-only write / vec remainder base / non-header atomic.
+  (def t-neg-s66-b ((p sc/Program) (eb str) (dl sc/Program) (dl-e str)) -> bool
+    (let* ((psp (elf-fn-span eb "adsp_feat_a64_process"))
+           (p-lo (car psp)) (p-hi (cdr psp))
+           (rsp (elf-fn-span eb "adsp_feat_a64_ring_push_n"))
+           (r-lo (car rsp)) (r-hi (cdr rsp))
+           (pf-sp (elf-fn-span eb "adsp_feat_a64_prefault"))
+           (dl-sp (elf-fn-span dl-e "adsp_w1_delay_process"))
+           (d-lo (car dl-sp)) (d-hi (cdr dl-sp))
+           (pin (lambda ((o i64) (n i64)) -> str (patch-insn-in eb p-lo p-hi o n)))
+           (rin (lambda ((o i64) (n i64)) -> str (patch-insn-in eb r-lo r-hi o n)))
+           ;; 22. Removed delay-line mask in `delay` (`and w8, w8, #4095` -> `nop`)
+           (e-nomask (patch-insn-in dl-e d-lo d-hi (enc/enc-and-imm-mask 0 8 8 12) (enc/enc-nop)))
+           ;; 23. Wrong delay-line mask immediate (`and w8, w8, #15` -> `#63` in `feat`, where `dl0` cap=16!)
+           (dl-mask-off (find-pair-off eb p-lo p-hi
+                          (lambda ((w0 i64) (w1 i64)) -> bool
+                            (and (fx= w0 (enc/enc-and-imm-mask 0 8 8 4)) (fx= w1 (enc/enc-lsl-imm 1 17 8 2))))))
+           (e-badmask (if (fx< dl-mask-off 0) "" (patch-u32 eb dl-mask-off (enc/enc-and-imm-mask 0 8 8 6))))
+           ;; 24. Mask applied on wrong register (`and w8, w8, #15` -> `and w3, w8, #15` in `feat`)
+           (e-wrongreg (if (fx< dl-mask-off 0) "" (patch-u32 eb dl-mask-off (enc/enc-and-imm-mask 0 3 8 4))))
+           ;; 25. Mask applied AFTER shift (`lsl x17, x8, #2` then `and x17, x17, #15` swapped in `feat`)
+           (e-maskafter (if (fx< dl-mask-off 0) ""
+                          (patch-u32 (patch-u32 eb dl-mask-off (enc/enc-lsl-imm 1 17 8 2))
+                                     (fx+ dl-mask-off 4) (enc/enc-and-imm-mask 1 17 17 4))))
+           ;; 26. Wrong stride constant (`lsl x17, x8, #2` -> `lsl x17, x8, #3` in `feat` delay write)
+           (e-badstride (if (fx< dl-mask-off 0) "" (patch-u32 eb (fx+ dl-mask-off 4) (enc/enc-lsl-imm 1 17 8 3))))
+           ;; 27. Spill redirected into safety-critical stack slot (`str w10, [sp, #200]` -> clobber `[sp, #8]` saved x30!)
+           ;;     and `seg_end` register (`add w28, w23, w24` -> `mov w28, w14` with `AVTop`!).
+           (e-spill-lr (pin (enc/enc-str-imm 0 10 (enc/REG-SP) 200) (enc/enc-str-imm 1 10 (enc/REG-SP) 8)))
+           (e-spill-end (pin (enc/enc-add-reg 0 28 23 24) (enc/enc-orr-reg 0 28 (enc/REG-ZR) 14)))
+           ;; 28. Release store source operand changed: `ring_push_n` `stlr w3, [x10]` -> `stlr w2, [x10]`
+           (e-rel-prod (rin (enc/enc-stlr-w 3 10) (enc/enc-stlr-w 2 10)))
+           ;; 29. Release store source operand changed: `process` `cons` `stlr w1, [x10]` -> `stlr w0, [x10]`
+           (e-rel-cons (pin (enc/enc-stlr-w 1 10) (enc/enc-stlr-w 0 10)))
+           ;; 30. Release store source operand changed: `process` `pos` `stlr w10, [x11]` -> `stlr w22, [x11]`
+           (e-rel-pos (pin (enc/enc-stlr-w 10 11) (enc/enc-stlr-w 22 11)))
+           ;; 31. Write to read-only `.rodata` (flip `ldrsh w13, [x10, x11]` -> `strh w13, [x10, x11]` in `prefault`)
+           (e-ro-wr (patch-insn-in eb (car pf-sp) (cdr pf-sp) (enc/enc-ldrsh-reg 13 10 11) (enc/enc-strh-reg 13 10 11)))
+           ;; 32. Non-header atomic (`add x10, x0, #128` -> `#64` before `stlr` in `ring_push_n`)
+           (e-bad-at (rin (enc/enc-add-imm 1 10 0 128 0) (enc/enc-add-imm 1 10 0 64 0)))
+           ;; 33. Mismatched vector remainder base: `add w3, w2, #4` -> `#2` breaks the vector guard
+           (e-bad-vec (pin (enc/enc-add-imm 0 3 2 4 0) (enc/enc-add-imm 0 3 2 2 0)))
+           ;; 34. Plain non-atomic write to `HDR_PROD` inside `process` (replace `ldr w0, [x19, #260]` -> `str w0, [x19, #128]`)
+           (e-plain-hd (pin (enc/enc-ldr-imm 0 23 19 260) (enc/enc-str-imm 0 23 19 128))))
+      (and (neg-elf dl e-nomask "unproven")
+           (bool-cases (lambda ((mut str) (want str)) -> bool (neg-elf p mut want))
+                       (e-badmask "delay-line") (e-wrongreg "unproven")
+                       (e-maskafter "misaligned dynamic slab access") (e-badstride "delay-line")
+                       (e-spill-lr "callee-saved/frame") (e-spill-end "unproven")
+                       (e-rel-prod "source operand is not prod+n") (e-rel-cons "source operand is not drain cur")
+                       (e-rel-pos "source operand is not pos+frames") (e-ro-wr "read-only .rodata")
+                       (e-bad-at "outside the 3 header atomic words")
+                       (e-bad-vec "off-by-one or invalid loop exit")
+                       (e-plain-hd "outside permitted entry regions")))))
+
+  ;; ---- Group 5: Audited `A64Bundle` Manifest Verification ----
+)

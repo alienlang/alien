@@ -1,0 +1,161 @@
+;;; tests/audio_rt/x64_audit_mods/positive_core.aln -- positive audits and core SIMD reloc mutants for x64_audit_test.aln.
+
+(module x64_audit_mods.positive_core
+  (export t-positive-audits t-mutants-core mutate-reloc-field mutate-reloc-sym rebuild-appended)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.kernels_w2 :as kw2)
+  (import audio_rt.kernels_w4 :as kw4)
+  (import audio_rt.x64_enc :as enc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_elf :as oe)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.emit_x64_rt :as rt)
+  (import compiler.check_helpers :only (bool-cases with-ok bytes-of patch-bytes))
+  (import x64_audit_mods.x64_common :only (le32 sh-field sym-of sec-of span-insns sym-insns idiv-test-prog))
+  (import x64_audit_mods.patch :only (rejects patch-text patch-rodata with-elf))
+
+  ;; 1. Positive audits across W1 (`biquad8`), W2 (`svf16`), W3 (`synth64`), W5 (`freeverb`), W6 (`comp_lim`),
+  ;;    `idiv-test-prog`, plus baseline-SSE2 cached dispatcher & always-fallback wrapper objects, and unfused rejection.
+  (def t-positive-audits () -> bool
+    (let* ((p-gm (kw1/w1-gain-mix t)) (p-bq (kw1/w1-biquad8 t))
+           (p-sv (kw1/w2-svf16 t)) (p-sy (kw2/w3-synth64 t))
+           (p-fv (kw4/w5-freeverb t)) (p-cl (kw2/w6-comp-lim t))
+           (p-id (idiv-test-prog)) (p-unf (kw1/w1-gain-mix nil)))
+      (and (bool-cases res/ok-p ((ex64/emit-x64-elf p-gm)) ((ex64/emit-x64-elf p-bq))
+                      ((ex64/emit-x64-elf p-sv)) ((ex64/emit-x64-elf p-sy))
+                      ((ex64/emit-x64-elf p-fv)) ((ex64/emit-x64-elf p-cl))
+                      ((ex64/emit-x64-elf p-id)))
+           ;; Unfused profile MUST be rejected fail-closed!
+           (res/err-p (ex64/emit-x64-elf p-unf))
+           ;; Baseline-SSE2 cached dispatcher and always-fallback wrapper MUST pass section 6.5 audit!
+           (bool-cases res/ok-p ((ex64/emit-x64-dispatcher-elf p-gm))
+                      ((ex64/emit-x64-fallback-wrapper-elf p-gm))))))
+
+  ;; 2. Negative opcode/control-flow/reloc/getter/role mutants on direct ELF64 `.o` (M1..M8).
+  (def t-mutants-core () -> bool
+    (let ((p (idiv-test-prog)))
+      (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+               (s-proc (sym-of obj (cat pfx "_process")))
+               (s-int (sym-of obj (cat pfx "_process_interleaved")))
+               (s-pos (sym-of obj (cat pfx "_position")))
+               (s-lh (sym-of obj (cat pfx "_layout_hash")))
+               (s-pre (sym-of obj (cat pfx "_prefault")))
+               (text (od/decobj-text obj)))
+          (if (or (null s-proc) (null s-int) (null s-pos) (null s-lh) (null s-pre)) nil
+            (let* ((poff (od/decsym-val s-proc))
+                   (ins-p (span-insns text poff (fx+ poff (od/decsym-size s-proc)) (dec/MODE-DIRECT)))
+                   (ins-pos (sym-insns text s-pos (dec/MODE-DIRECT)))
+                   ;; M1: inject `syscall` (`0F 05`) into `_process`
+                   (m1 (patch-text bs obj poff (bytes-of (list 15 5))))
+                   ;; M2: inject `call rel32` (`E8 00 00 00 00`) into `_process`
+                   (m2 (patch-text bs obj poff (bytes-of (list 232 0 0 0 0))))
+                   ;; M3: inject indirect `jmp rax` (`FF E0`) into `_process`
+                   (m3 (patch-text bs obj poff (bytes-of (list 255 224))))
+                   ;; M4: mutate first `.rela.text` addend (`-4` -> `-8`)
+                   (s-rel (sec-of obj ".rela.text"))
+                   (m4 (if (null s-rel) bs
+                         (patch-bytes bs (fx+ (od/decsec-off s-rel) 16)
+                                      (bytes-of (list 248 255 255 255 255 255 255 255)))))
+                   ;; M5: swap relocation symbols on SIMD `w2-svf16` (`Lx64_sub_bias` -> `Lx64_neg_f32`,
+                   ;;     `Lx64_span_m1_f32` -> `Lx64_sub_bias`, and corrupt `Lx64_c32_3f800000` literal)!
+                   (m5-ok (t-mutants-simd-relocs))
+                   ;; M6: flip byte in `_layout_hash` 64-bit `movabs` immediate
+                   (lh-off (fx+ (od/decsym-val s-lh) 2))
+                   (m6 (patch-text bs obj lh-off (bytes-of (list (fxxor (byte text lh-off) 1)))))
+                   ;; M7: swap `_process` and `_process_interleaved` st_value/st_size in `.symtab`
+                   (m7 (swap-sym-spans bs obj s-proc s-int))
+                   ;; M8: `_position` OOB store `[rsi+0]` -> `[rsi+4]` (`89 06` -> `89 46 04` via rebuild, or mutate disp!)
+                   (m8 (mutate-position-oob p))
+                   ;; M17: inject VEX `vzeroupper` (`C5 F8 77`) into non-FP `_prefault`
+                   (m17 (patch-text bs obj (od/decsym-val s-pre) (bytes-of (list 197 248 119))))
+                   ;; M18: inject `movntps [rdi], xmm0` (`0F 2B 07`)
+                   (m18 (patch-text bs obj poff (bytes-of (list 15 43 7))))
+                   ;; M20: executable `.note.GNU-stack` (`sh_flags = 4`)
+                   (m20 (mutate-exec-stack bs obj)))
+              (and (rejects p (list m1 m2 m3 m4)) m5-ok
+                   (rejects p (list m6 m7 m8 m17 m18 m20))))))))))
+
+  ;; Verify SIMD `w2-svf16` rejects `Lx64_sub_bias`, `Lx64_span_m1_f32` swaps and `Lx64_c32_*` `.rodata` corruption.
+  (def- t-mutants-simd-relocs () -> bool
+    (let ((p2 (kw1/w2-svf16 t)))
+      (with-elf (ex64/emit-x64-elf p2) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let* ((s-neg (sym-of obj "Lx64_neg_f32"))
+               (s-sub (sym-of obj "Lx64_sub_bias"))
+               (s-c1 (sym-of obj "Lx64_c32_3f800000")))
+          (if (or (null s-neg) (null s-sub) (null s-c1)) nil
+            (let* ((m5a (mutate-reloc-sym bs obj "Lx64_sub_bias" (od/decsym-idx s-neg)))
+                   (m5b (mutate-reloc-sym bs obj "Lx64_span_m1_f32" (od/decsym-idx s-sub)))
+                   (m5c (patch-rodata bs obj (od/decsym-val s-c1) (bytes-of (list 1 0 128 63)))))
+              (rejects p2 (list m5a m5b m5c)))))))))
+
+  ;; Patch one field of the first `.rela.text` relocation targeting `want`, optionally within `[lo, hi)`.
+  (def mutate-reloc-field ((bs str) (obj od/DecObj) (lo i64) (hi i64) (want str) (delta i64) (patch str)) -> str
+    (let ((s-rel (sec-of obj ".rela.text")))
+      (if (null s-rel) bs
+        (mutate-reloc-loop bs (od/decsec-off s-rel) (od/decobj-relocs obj) 0 lo hi want delta patch))))
+
+  ;; Scan relocations in order; a negative `hi` means the search has no range restriction.
+  (def- mutate-reloc-loop ((bs str) (base i64) (rels (list od/DecReloc)) (i i64) (lo i64) (hi i64)
+                           (want str) (delta i64) (patch str)) -> str
+    (cond
+      ((null rels) bs)
+      ((and (or (fx< hi 0) (and (fx>= (od/decreloc-off (car rels)) lo) (fx< (od/decreloc-off (car rels)) hi)))
+            (equal (od/decreloc-sym-name (car rels)) want))
+       (patch-bytes bs (fx+ base (fx+ (fx* i 24) delta)) patch))
+      (t (mutate-reloc-loop bs base (cdr rels) (fx+ i 1) lo hi want delta patch))))
+
+  ;; Rewrite `r_info`'s symbol index (`r_sym` at +12) for the first relocation targeting `want-sym`.
+  (def mutate-reloc-sym ((bs str) (obj od/DecObj) (want-sym str) (new-sidx i64)) -> str
+    (mutate-reloc-field bs obj 0 -1 want-sym 12 (le32 new-sidx)))
+
+  ;; Swap `st_value` + `st_size` (16 bytes @ +8..+23) between two symbols in `.symtab`.
+  (def- swap-sym-spans ((bs str) (obj od/DecObj) (sa od/DecSym) (sb od/DecSym)) -> str
+    (let ((ss (sec-of obj ".symtab")))
+      (if (null ss) bs
+        (let* ((oa (fx+ (od/decsec-off ss) (fx+ (fx* (od/decsym-idx sa) 24) 8)))
+               (ob (fx+ (od/decsec-off ss) (fx+ (fx* (od/decsym-idx sb) 24) 8)))
+               (va (sub bs oa (fx+ oa 16)))
+               (vb (sub bs ob (fx+ ob 16))))
+          (patch-bytes (patch-bytes bs oa vb) ob va)))))
+
+  ;; Set `SHF_EXECINSTR` (`4`) on `.note.GNU-stack`'s section header `sh_flags`.
+  (def- mutate-exec-stack ((bs str) (obj od/DecObj)) -> str
+    (let ((sg (sec-of obj ".note.GNU-stack")))
+      (if (null sg) bs (patch-bytes bs (sh-field bs (od/decsec-idx sg) 8) (bytes-of (list 4 0 0 0 0 0 0 0))))))
+
+  ;; Append `code` to emitted parts, point `nm` at it, and re-emit the ELF ("" on any Err).
+  (def rebuild-appended ((pt ex64/X64Parts) (nm str) (code str) (rels (list oe/ObjReloc))) -> str
+    (with-ok (oe/emit-x64-elf64-reloc (cat (ex64/x64parts-text pt) code) (ex64/x64parts-rodata pt)
+                                      (ex64/x64parts-rodata-align pt)
+                                      (replace-sym-span (ex64/x64parts-syms pt) nm
+                                                        (len (ex64/x64parts-text pt)) (len code) nil)
+                                      rels)
+             (lambda ((bs str)) -> str bs) ""))
+
+  ;; Construct a valid-ELF mutant where `_position` stores to `[rsi + 4]` (OOB) instead of `[rsi + 0]`.
+  (def- mutate-position-oob ((p sc/Program)) -> str
+    (with-ok (ex64/emit-x64-parts p)
+             (lambda ((pt ex64/X64Parts)) -> str
+               (rebuild-appended pt (cat (ir/kernel-name (sc/program-kernel p)) "_position")
+                 (car (enc/buf-finish
+                        (rt/emit-nonfp-epilogue
+                          (enc/x-alu-rr (enc/x-mov-mr (enc/x-mov-rm (rt/emit-nonfp-prologue (enc/buf-new) 48)
+                                                                    0 (enc/RAX) (enc/RDI) 260)
+                                                      0 (enc/RSI) 4 (enc/RAX))
+                                        6 0 (enc/RAX) (enc/RAX)) 48) 0))
+                 (ex64/x64parts-rels pt)))
+             ""))
+
+  ;; Replace offset/size of `nm` in `ObjSym` list.
+  (def- replace-sym-span ((syms (list oe/ObjSym)) (nm str) (off i64) (sz i64) (acc (list oe/ObjSym))) -> (list oe/ObjSym)
+    (if (null syms) (reverse acc)
+      (let ((s (car syms)))
+        (if (equal (oe/objsym-name s) nm)
+          (replace-sym-span (cdr syms) nm off sz (cons (oe/make-objsym nm (oe/SEC-TEXT) off sz t) acc))
+          (replace-sym-span (cdr syms) nm off sz (cons s acc))))))
+)

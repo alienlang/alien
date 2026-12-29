@@ -1,0 +1,132 @@
+;;; tests/audio_rt/a64_audit_mods/a64_common.aln -- emit, patch, symbol and span lookup helpers for a64_audit_test.aln.
+
+(module a64_audit_mods.a64_common
+  (export must-elf must-macho u32-str patch-byte patch-u32 patch-insn-in elf-fn-span find-sec find-sym find-insn-off find-pair-off neg-elf neg-macho insns-bs adrp-rels err-has flip-byte patch-br-cc elf-shdr-off find-sec-idx elf-sym-file-off elf-retarget-sym)
+  (import result :as res)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.a64_obj_dec :as od)
+  (import audio_rt.a64_audit :as au)
+  (import audio_rt_test_helpers :only (has any-has u32-at))
+  (import compiler.check_helpers :only (patch-bytes))
+
+  ;; Unwrap emitted ELF64 bytes.
+  (def must-elf ((p sc/Program)) -> str
+    (match (ea/emit-a64-elf p) ((res/Ok bs) bs) ((res/Err m) (error m))))
+
+  ;; Unwrap emitted Mach-O bytes.
+  (def must-macho ((p sc/Program) (plat i64)) -> str
+    (match (ea/emit-a64-macho p plat) ((res/Ok bs) bs) ((res/Err m) (error m))))
+
+  ;; Encode 32-bit LE word as 4-byte string.
+  (def u32-str ((w i64)) -> str
+    (strbuf-to-str (enc/emit-u32! (strbuf-new 4) (fxand w 4294967295))))
+
+  ;; Patch 1 byte at `off` in `bs`.
+  (def patch-byte ((bs str) (off i64) (v i64)) -> str
+    (patch-bytes bs off (bytes-byte (fxand v 255))))
+
+  ;; Patch 4-byte LE word at `off` in `bs`.
+  (def patch-u32 ((bs str) (off i64) (w i64)) -> str
+    (patch-bytes bs off (u32-str w)))
+
+  ;; Replace first exact occurrence of 4-byte instruction `old-w` inside file span `[lo, hi)` of `bs` with `new-w`.
+  (def patch-insn-in ((bs str) (lo i64) (hi i64) (old-w i64) (new-w i64)) -> str
+    (let* ((pat (u32-str old-w))
+           (idx (string-find (sub bs lo hi) pat 0)))
+      (if (fx< idx 0) "" (patch-u32 bs (fx+ lo idx) new-w))))
+
+  ;; Find byte file span `(file-off . file-end)` of exported ELF64 function `sym-name` inside `elf`.
+  (def elf-fn-span ((elf str) (sym-name str)) -> (pair i64 i64)
+    (match (od/decode-elf64-reloc elf)
+      ((res/Err _) (cons -1 -1))
+      ((res/Ok obj)
+       (let ((ts (find-sec (od/decobj-secs obj) ".text"))
+             (sy (find-sym (od/decobj-syms obj) sym-name)))
+         (if (or (null ts) (null sy))
+           (cons -1 -1)
+           (let ((st (fx+ (od/decsec-offset ts) (od/decsym-offset sy))))
+             (cons st (fx+ st (od/decsym-size sy)))))))))
+
+  ;; Lookup section by name.
+  (def find-sec ((ss (list od/DecSec)) (nm str)) -> (? od/DecSec)
+    (cond ((null ss) nil) ((equal (od/decsec-name (car ss)) nm) (car ss)) (t (find-sec (cdr ss) nm))))
+
+  ;; Lookup symbol by exact name.
+  (def find-sym ((ss (list od/DecSym)) (nm str)) -> (? od/DecSym)
+    (cond ((null ss) nil) ((equal (od/decsym-name (car ss)) nm) (car ss)) (t (find-sym (cdr ss) nm))))
+
+  ;; Find first file offset matching predicate over 32-bit instructions in `[lo, hi)` (4-byte aligned), or `-1`.
+  (def find-insn-off ((bs str) (p i64) (hi i64) (pred (fn (i64) bool))) -> i64
+    (cond
+      ((fx> (fx+ p 4) hi) -1)
+      ((funcall pred (u32-at bs p)) p)
+      (t (find-insn-off bs (fx+ p 4) hi pred))))
+
+  ;; Find first file offset where consecutive instructions `(w0, w1)` match `pred`, or `-1`.
+  (def find-pair-off ((bs str) (p i64) (hi i64) (pred (fn (i64 i64) bool))) -> i64
+    (cond
+      ((fx> (fx+ p 8) hi) -1)
+      ((funcall pred (u32-at bs p) (u32-at bs (fx+ p 4))) p)
+      (t (find-pair-off bs (fx+ p 4) hi pred))))
+
+  ;; Assert ELF64 audit rejects `mut` with a diagnostic containing `want`.
+  (def neg-elf ((p sc/Program) (mut str) (want str)) -> bool
+    (and (fx> (len mut) 64) (any-has (au/audit-a64-elf p mut) want)))
+
+  ;; Assert Mach-O audit rejects `mut` with a diagnostic containing `want`.
+  (def neg-macho ((p sc/Program) (plat i64) (mut str) (want str)) -> bool
+    (and (fx> (len mut) 64) (any-has (au/audit-a64-macho p plat mut) want)))
+
+  ;; Encode an instruction list as little-endian words.
+  (def insns-bs ((ws (list i64))) -> str (strbuf-to-str (enc/emit-insns! (strbuf-new 256) ws)))
+
+  ;; ADRP/ADD relocation pair at `off`/`off+4`; indices stay separate for the mismatch mutants.
+  (def adrp-rels ((off i64) (sym str) (i0 i64) (i1 i64)) -> (list od/DecReloc)
+    (list (od/make-DecReloc ".text" off i0 sym 275 0 t 2 t) (od/make-DecReloc ".text" (fx+ off 4) i1 sym 277 0 nil 2 t)))
+
+  ;; True when a result is an Err whose message contains `want`.
+  (def (err-has a) ((r (res/Result a str)) (want str)) -> bool (match r ((res/Err m) (has m want)) (_ nil)))
+
+  ;; Flip every bit of the byte at `off` (object-level tamper).
+  (def flip-byte ((bs str) (off i64)) -> str (patch-byte bs off (fxxor (byte bs off) 255)))
+
+  ;; Rewrite the condition of the branch after the pair at `off`, or "" when the search failed.
+  (def patch-br-cc ((bs str) (off i64) (cc i64)) -> str
+    (if (fx< off 0) "" (patch-u32 bs (fx+ off 4) (fxor (fxand (u32-at bs (fx+ off 4)) 4294967280) cc))))
+
+  ;; ---- Synthetic Comprehensive Kernel (64B-aligned KConst, TableSpec, SFor, SLoopExit, IMask, IClamp, EI16, IDivS) ----
+
+  ;; Locate ELF64 section header table offset (`e_shoff`) and index of section `nm`.
+  (def elf-shdr-off ((elf str) (nm str)) -> i64
+    (match (od/decode-elf64-reloc elf)
+      ((res/Err _) -1)
+      ((res/Ok obj)
+       (let ((shoff (u32-at elf 40))
+             (idx (find-sec-idx (od/decobj-secs obj) nm 0)))
+         (if (fx< idx 0) -1 (fx+ shoff (fx* idx 64)))))))
+
+  ;; Find section index by name.
+  (def find-sec-idx ((ss (list od/DecSec)) (nm str) (i i64)) -> i64
+    (cond ((null ss) -1) ((equal (od/decsec-name (car ss)) nm) i) (t (find-sec-idx (cdr ss) nm (fx+ i 1)))))
+
+  ;; Locate ELF64 `.symtab` file offset of symbol `nm`.
+  (def elf-sym-file-off ((elf str) (nm str)) -> i64
+    (match (od/decode-elf64-reloc elf)
+      ((res/Err _) -1)
+      ((res/Ok obj)
+       (let ((st (find-sec (od/decobj-secs obj) ".symtab"))
+             (sy (find-sym (od/decobj-syms obj) nm)))
+         (if (or (null st) (null sy)) -1 (fx+ (od/decsec-offset st) (fx* (od/decsym-idx sy) 24)))))))
+
+  ;; Swap `st_value` and `st_size` of two ELF64 symbols `nm1` and `nm2` (or redirect `nm1` to `nm2` when `retarget`).
+  (def elf-retarget-sym ((elf str) (nm1 str) (nm2 str) (swap bool)) -> str
+    (let ((o1 (elf-sym-file-off elf nm1))
+          (o2 (elf-sym-file-off elf nm2)))
+      (if (or (fx< o1 0) (fx< o2 0)) ""
+        (let* ((v1 (u32-at elf (fx+ o1 8))) (s1 (u32-at elf (fx+ o1 16)))
+               (v2 (u32-at elf (fx+ o2 8))) (s2 (u32-at elf (fx+ o2 16)))
+               (e1 (patch-u32 (patch-u32 elf (fx+ o1 8) v2) (fx+ o1 16) s2)))
+          (if swap (patch-u32 (patch-u32 e1 (fx+ o2 8) v1) (fx+ o2 16) s1) e1)))))
+)

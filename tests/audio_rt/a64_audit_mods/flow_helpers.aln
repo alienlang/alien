@@ -1,0 +1,73 @@
+;;; tests/audio_rt/a64_audit_mods/flow_helpers.aln -- CFG/flow audit and instruction builder helpers for a64_audit_test.aln.
+
+(module a64_audit_mods.flow_helpers
+  (export neg-fn-flow clean-fn-flow proc-fn set-word rel-errs landed admitted af-errs region-off stack-load ro-errs)
+  (import audio_rt.layout :as lay)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.a64_obj_dec :as od)
+  (import audio_rt.a64_audit_cfg :as cfg)
+  (import audio_rt.a64_audit_val :as av)
+  (import audio_rt.a64_audit_flow :as af)
+  (import audio_rt_test_helpers :only (any-has))
+  (import a64_audit_mods.a64_common :only (insns-bs adrp-rels))
+  (import a64_audit_mods.a64_programs :only (framed))
+
+  ;; Diagnostics from the direct CFG audit, then the flow audit, on instruction list `ws` under `role`.
+  (def- fn-errs ((nm str) (role str) (p sc/Program) (ws (list i64))) -> (list str)
+    (let* ((ci (cfg/audit-fn-cfg nm role (insns-bs ws) 0 t nil (map) p))
+           (fr (af/audit-fn-flow nm role ci (map) (map) p)))
+      (append (cfg/cfginfo-errs ci) (av/a64flowres-errs fr))))
+
+  ;; Run direct CFG + flow audit on synthetic instruction list `ws` under `role` and check diagnostic `want`.
+  (def neg-fn-flow ((role str) (p sc/Program) (ws (list i64)) (want str)) -> bool
+    (any-has (fn-errs "neg_rt" role p ws) want))
+
+  ;; True when Pass A/B and Pass C report no diagnostic for `ws` in `role`.
+  (def clean-fn-flow ((role str) (p sc/Program) (ws (list i64))) -> bool (null (fn-errs "pos_rt" role p ws)))
+
+  ;; `_process` function: exact prologue, body `b`, 20 counted loops, a landing `nop` (index `len(b) + 80`), exact epilogue.
+  (def proc-fn ((b (list i64))) -> (list i64)
+    (let* ((lp (list (enc/enc-movz 1 6 0 0) (enc/enc-add-imm 1 6 6 1 0) (enc/enc-subs-imm 1 31 6 4 0)
+                     (enc/enc-bcond (enc/CC-CC) -2)))
+           (l5 (append lp (append lp (append lp (append lp lp))))))
+      (framed (append b (append l5 (append l5 (append l5 (append l5 (list (enc/enc-nop))))))))))
+
+  ;; Replace word `i` of `ws` with `w`.
+  (def set-word ((ws (list i64)) (i i64) (w i64)) -> (list i64)
+    (cond ((null ws) nil) ((fx= i 0) (cons w (cdr ws))) (t (cons (car ws) (set-word (cdr ws) (fx- i 1) w)))))
+
+  ;; CFG diagnostics of a leaf `ws` whose `.text` relocations are `rels`, with symbol #1 the only certified table.
+  (def rel-errs ((p sc/Program) (ws (list i64)) (rels (list od/DecReloc))) -> (list str)
+    (cfg/cfginfo-errs (cfg/audit-fn-cfg "neg_rel" "_prefault" (insns-bs ws) 0 t rels (map 1 "Lconst_ct64") p)))
+
+  ;; `_process` frame around `b` and a landing `nop`, which branches of `b` out of the body reach.
+  (def landed ((b (list i64))) -> (list i64) (framed (append b (list (enc/enc-nop)))))
+
+  ;; `landed` body `b` behind the frame admission check of `mf` frames.
+  (def admitted ((mf i64) (b (list i64))) -> (list i64)
+    (landed (append (list (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond (enc/CC-HI) (fx+ (len b) 1))) b)))
+
+  ;; Flow diagnostics alone, for bodies whose loop count the CFG audit rejects.
+  (def af-errs ((role str) (p sc/Program) (ws (list i64))) -> (list str)
+    (let ((ci (cfg/audit-fn-cfg "ctl" role (insns-bs ws) 0 t nil (map) p)))
+      (av/a64flowres-errs (af/audit-fn-flow "ctl" role ci (map) (map) p))))
+
+  ;; Slab byte offset of region `nm` in `p`, or -1.
+  (def region-off ((p sc/Program) (nm str)) -> i64
+    (if-some (pl (lay/layout-find (sc/program-layout p) nm))
+      (lay/placed-offset pl)
+      -1))
+
+  ;; Verdict of the access checker on a 4-byte load at `[sp, #off]` in `_process`. The decoder scales every offset by the
+  ;; access width, so only a direct call reaches a misaligned one.
+  (def stack-load ((p sc/Program) (off i64)) -> str
+    (av/check-mem-access (av/build-audit-ctx "sp" "_process" p 224 16 (map) (map))
+                         (av/make-BState (vec-make 31 (av/AVTop)) nil nil (av/NZNone) 0 -1 -1 0) t 4 t (av/AVTop) off 17))
+
+  ;; Flow diagnostics of `adrp x10; add x10; b; ret` over a `sz`-byte certified table `sym`.
+  (def ro-errs ((p sc/Program) (role str) (sym str) (sz i64) (b (list i64))) -> (list str)
+    (let ((ci (cfg/audit-fn-cfg "ro" role (insns-bs (append (list (enc/enc-adrp 10 0) (enc/enc-add-imm 1 10 10 0 0)) (append b (list (enc/enc-ret 30)))))
+                                0 t (adrp-rels 0 sym 1 1) (map 1 sym) p)))
+      (append (cfg/cfginfo-errs ci) (av/a64flowres-errs (af/audit-fn-flow "ro" role ci (map sym sz) (map) p)))))
+)

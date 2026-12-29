@@ -1,0 +1,91 @@
+;;; tests/audio_rt/x64_audit_mods/c11_rules.aln -- C11 dispatcher and auditor rule checks for x64_audit_test.aln.
+
+(module x64_audit_mods.c11_rules
+  (export t-auditor-rules)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.kernels_w1 :as kw1)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_dec :as od)
+  (import audio_rt.x64_obj_coff_dec :as cd)
+  (import audio_rt.emit_x64 :as ex64)
+  (import audio_rt.x64_audit :as au)
+  (import compiler.check_helpers :only (bool-cases must-ok bytes-of byte-str patch-u32-le))
+  (import x64_audit_mods.coff_rules :only (t-rules-coff-object t-rules-coff-bodies))
+  (import x64_audit_mods.x64_common :only (nops le32 sym-of sec-of))
+  (import x64_audit_mods.elf_rules :only (t-rules-elf-object t-rules-elf-constants t-rules-elf-bodies))
+  (import x64_audit_mods.h1_h5 :only (mutate-reloc-sym-in))
+  (import x64_audit_mods.mxcsr_c11 :only (mutate-probe-fail-store2 mutate-combined-leak))
+  (import x64_audit_mods.patch :only (patch-text with-elf neg-c11 patch-sym patch-shdr swap-text sym-idx fn-insns op-idx))
+  (import x64_audit_mods.positive_core :only (mutate-reloc-field))
+
+  ;; Point every `.rela.text` relocation against `want` at symbol `sidx`; entries start at file offset `p`.
+  (def- retarget-rels ((bs str) (p i64) (rels (list od/DecReloc)) (want str) (sidx i64)) -> str
+    (if (null rels) bs
+      (retarget-rels (if (equal (od/decreloc-sym-name (car rels)) want) (patch-u32-le bs (fx+ p 12) sidx) bs) (fx+ p 24) (cdr rels) want sidx)))
+
+  ;; 17. Section, symbol, relocation, probe and per-entry rules of the C11 auditor on dispatcher and wrapper objects.
+  (def- t-rules-c11 ((p sc/Program) (bs str) (obj od/DecObj)) -> bool
+    (let* ((f (lambda ((sfx str)) -> str (cat "adsp_w1_gain_mix" sfx))) (pos (f "_position")) (st "adsp_x64_isa_state")
+           (pi (fn-insns obj "__adsp_w1_gain_mix_x64_probe_isa" (dec/MODE-DISP))) (ie (fn-insns obj pos (dec/MODE-DISP)))
+           (s-pos (sym-of obj pos)) (bss (sec-of obj ".bss"))
+           (gnu (cat ".note.GNU-stack" (byte-str 0 1)))
+           (eh (swap-text bs gnu (cat ".eh_frame" (byte-str 0 7))))
+           ;; Immediate field `delta` bytes into the first probe instruction `op dst, imm`
+           (imm (lambda ((op i64) (dst i64) (v i64) (delta i64) (rep str)) -> str
+                  (let ((k (op-idx pi 0 op dst v))) (if (fx< k 0) "" (patch-text bs obj (fx+ (dec/decinsn-off (nth k pi)) delta) rep)))))
+           ;; Redirect the `from` relocation of `_position` to symbol `to`
+           (edge (lambda ((from str) (to str)) -> str
+                   (if (null s-pos) ""
+                     (mutate-reloc-sym-in bs obj (od/decsym-val s-pos) (fx+ (od/decsym-val s-pos) (od/decsym-size s-pos)) (f from) (sym-idx obj (f to))))))
+           (seq "probe predicate sequence or branch polarity invalid") (flow "does not depend directly on loaded isa_state == 2"))
+      (if (or (null pi) (null ie) (null s-pos) (null bss)) nil
+        (and
+          (neg-c11 p (au/C11-MODE-WRAP) bs "writable .bss section forbidden in this mode")
+          (neg-c11 p (au/C11-MODE-COMBINED) (mutate-combined-leak bs obj (f "")) "combined object leaks STB_GLOBAL backend symbol")
+          (bool-cases (lambda ((mut str) (why str)) -> bool (neg-c11 p (au/C11-MODE-DISP) mut why))
+            ((patch-shdr bs obj ".text" 8 7) "writable+executable section: .text")
+            (eh "unwind/exception section forbidden: .eh_frame") (eh "missing non-executable .note.GNU-stack")
+            ((swap-text bs gnu (cat ".init_array" (byte-str 0 5))) "startup/teardown constructor section forbidden: .init_array")
+            ((patch-shdr bs obj ".note.GNU-stack" 8 1) ".note.GNU-stack must be non-executable")
+            ((patch-shdr bs obj ".rodata" 8 3) "writable non-NOBITS section forbidden (pre-initialized data): .rodata")
+            ((patch-shdr bs obj ".bss" 32 8) ".bss probe cache must be strictly 4 bytes")
+            ((swap-text bs (f "_x64_position") (f "_y64_position")) (cat "forbidden UND symbol: " (f "_y64_position")))
+            ((patch-sym bs obj pos 5 (byte-str 0 1)) (cat "global symbol must be STV_HIDDEN: " pos))
+            ((patch-sym bs obj st 16 (le32 8)) "adsp_x64_isa_state must be 4 bytes at offset 0")
+            ((patch-sym bs obj "Lx64_mxcsr_1f80" 6 (bytes-of (list (od/decsec-idx bss) 0))) "unexpected .bss symbol: Lx64_mxcsr_1f80")
+            ((patch-text bs obj (fx+ (od/decsym-val s-pos) (od/decsym-size s-pos)) (byte-str 1 1)) "unaudited non-NOP gap bytes before")
+            ((patch-sym bs obj pos 8 (le32 (fx- (od/decsym-val s-pos) 16))) "overlapping .text symbol span")
+            ((mutate-reloc-field bs obj 0 -1 (f "_c11_position") 8 (le32 9)) "call/jmp reloc must be PC32/PLT32 addend -4")
+            ;; `mov eax, [state]` at the head of an entry becomes `mov [state], eax`
+            ((patch-text bs obj (od/decsym-val s-pos) (byte-str 137 1)) "store to adsp_x64_isa_state outside probe")
+            ((mutate-probe-fail-store2 bs obj) "failing probe branch can reach store-2") ((mutate-probe-fail-store2 bs obj) "must have exactly one store-2")
+            ((patch-text bs obj (dec/decinsn-off (nth (fx- (len pi) 1) pi)) (nops 1)) "probe missing terminal ret/jmp")
+            ;; Global state word that no relocation names, so only the symbol-table rule can refuse its binding
+            ((retarget-rels (patch-shdr (patch-sym (patch-sym bs obj st 4 (byte-str 17 1)) obj "__adsp_w1_gain_mix_x64_probe_isa" 4 (byte-str 18 1))
+                                        obj ".symtab" 44 (sym-idx obj st))
+                            (if-some (rl (sec-of obj ".rela.text")) (od/decsec-off rl) 0) (od/decobj-relocs obj) st (sym-idx obj "Lx64_mxcsr_1f80"))
+             "adsp_x64_isa_state must be STB_LOCAL")
+            ((imm (dec/OP-MOV) 0 2 1 (byte-str 3 1)) "unverified adsp_x64_isa_state store value")
+            ((imm (dec/OP-CMP) 0 7 2 (byte-str 1 1)) seq) ((imm (dec/OP-ALU) 1 402657280 2 (le32 134221824)) seq)
+            ((imm (dec/OP-ALU) 0 6 2 (byte-str 2 1)) seq) ((imm (dec/OP-TEST) 3 32 2 (byte-str 16 1)) seq)
+            ((edge "_c11_position" "_c11_process") (cat "entry " (cat pos " illegally targets adsp_w1_gain_mix_c11_process")))
+            ((edge "_c11_position" "_x64_position") (cat "missing edge to " (f "_c11_position")))
+            ((edge "_x64_position" "_c11_position") (cat "missing edge to " (f "_x64_position")))
+            ;; `test ecx, ecx`, `je` past the probe call, and `add rsp, 16` after `sub rsp, 8`
+            ((patch-text bs obj (fx+ (dec/decinsn-off (nth 1 ie)) 1) (byte-str 201 1)) flow)
+            ((patch-text bs obj (fx+ (dec/decinsn-off (nth 2 ie)) 1) (byte-str 132 1)) flow)
+            ((patch-text bs obj (fx+ (dec/decinsn-off (nth 5 ie)) 3) (byte-str 16 1)) flow)
+            ((patch-text bs obj (fx+ (dec/decinsn-off (nth 6 ie)) 2) (byte-str 1 1)) flow)
+            ((patch-text bs obj (fx+ (dec/decinsn-off (nth 7 ie)) 1) (byte-str 132 1)) flow))))))
+
+  ;; Run the per-rule tables over one emitted object of each kind.
+  (def t-auditor-rules () -> bool
+    (let ((p (kw1/w1-gain-mix t)))
+      (and (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+             (and (t-rules-elf-object p bs obj) (t-rules-elf-bodies p bs obj))))
+           (t-rules-elf-constants)
+           (with-elf (ex64/emit-x64-dispatcher-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool (t-rules-c11 p bs obj)))
+           (must-ok (ex64/emit-x64-coff p) (lambda ((bs str)) -> bool
+             (must-ok (cd/decode-x64-coff bs) (lambda ((obj cd/CoffDecObj)) -> bool
+               (and (t-rules-coff-object p bs obj) (t-rules-coff-bodies p bs obj)))))))))
+)

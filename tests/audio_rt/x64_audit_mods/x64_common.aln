@@ -1,0 +1,113 @@
+;;; tests/audio_rt/x64_audit_mods/x64_common.aln -- byte, symbol and instruction lookup helpers for x64_audit_test.aln.
+
+(module x64_audit_mods.x64_common
+  (export nops padded le32 sh-field sym-of sec-of span-insns sym-insns find-insn find-insn-off op-pred find-test-r14 find-mov-eax two-const-prog idiv-test-prog find-idx-ins)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.x64_dec :as dec)
+  (import audio_rt.x64_obj_dec :as od)
+  (import compiler.check_helpers :only (bytes-of byte-str u16-at))
+
+  ;; Build `n` `0x90` NOP bytes.
+  (def nops ((n i64)) -> str (byte-str 144 n))
+
+  ;; Pad `xs` with NOPs to exactly `tot` bytes.
+  (def padded ((xs (list i64)) (tot i64)) -> str (cat (bytes-of xs) (nops (fx- tot (len xs)))))
+
+  ;; Encode the low 32 bits of `v` as four little-endian bytes.
+  (def le32 ((v i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) v)))
+
+  ;; Read the low 32 bits of the ELF64 section-header offset (`e_shoff` at byte 40).
+  (def- elf-shoff ((bs str)) -> i64 (fxor (u16-at bs 40) (fxshl (u16-at bs 42) 16)))
+
+  ;; Locate a field inside the 64-byte section header for section `idx`.
+  (def sh-field ((bs str) (idx i64) (delta i64)) -> i64 (fx+ (elf-shoff bs) (fx+ (fx* idx 64) delta)))
+
+  ;; Find symbol by exact name in a symbol list.
+  (def- find-sym ((syms (list od/DecSym)) (nm str)) -> (? od/DecSym)
+    (cond ((null syms) nil) ((equal (od/decsym-name (car syms)) nm) (car syms)) (t (find-sym (cdr syms) nm))))
+
+  ;; Find symbol by exact name in a decoded object.
+  (def sym-of ((obj od/DecObj) (nm str)) -> (? od/DecSym) (find-sym (od/decobj-syms obj) nm))
+
+  ;; Find section by exact name in a section list.
+  (def- find-sec ((secs (list od/DecSec)) (nm str)) -> (? od/DecSec)
+    (cond ((null secs) nil) ((equal (od/decsec-name (car secs)) nm) (car secs)) (t (find-sec (cdr secs) nm))))
+
+  ;; Find section by exact name in a decoded object.
+  (def sec-of ((obj od/DecObj) (nm str)) -> (? od/DecSec) (find-sec (od/decobj-secs obj) nm))
+
+  ;; Decode `text[lo..hi)` in `mode`, or nil when decoding fails.
+  (def span-insns ((text str) (lo i64) (hi i64) (mode i64)) -> (list dec/DecInsn)
+    (match (dec/decode-span text lo hi mode) ((res/Ok xs) xs) (_ nil)))
+
+  ;; Decode symbol `s`'s `[st_value, st_value + st_size)` span of `text` in `mode`.
+  (def sym-insns ((text str) (s od/DecSym) (mode i64)) -> (list dec/DecInsn)
+    (span-insns text (od/decsym-val s) (fx+ (od/decsym-val s) (od/decsym-size s)) mode))
+
+  ;; Find the first instruction matching `pred`, or nil.
+  (def find-insn ((insns (list dec/DecInsn)) (pred (fn (dec/DecInsn) bool))) -> (? dec/DecInsn)
+    (cond ((null insns) nil) ((funcall pred (car insns)) (car insns)) (t (find-insn (cdr insns) pred))))
+
+  ;; Find the byte offset of the first instruction matching `pred`, or `-1`.
+  (def find-insn-off ((insns (list dec/DecInsn)) (pred (fn (dec/DecInsn) bool))) -> i64
+    (let ((i (find-insn insns pred))) (if (null i) -1 (dec/decinsn-off i))))
+
+  ;; Build a predicate matching one decoded opcode.
+  (def op-pred ((op i64)) -> (fn (dec/DecInsn) bool)
+    (lambda ((i dec/DecInsn)) -> bool (fx= (dec/decinsn-op i) op)))
+
+  ;; Find the canonical `test r14d, r14d` frame-count check, or nil.
+  (def find-test-r14 ((insns (list dec/DecInsn))) -> (? dec/DecInsn)
+    (find-insn insns (lambda ((i dec/DecInsn)) -> bool
+                       (and (fx= (dec/decinsn-op i) (dec/OP-TEST)) (fx= (dec/decinsn-dst i) 14)
+                            (fx= (dec/decinsn-src1 i) 14)))))
+
+  ;; Find `mov eax, imm` with no memory operand past `min-off`, or nil.
+  (def find-mov-eax ((insns (list dec/DecInsn)) (imm i64) (min-off i64)) -> (? dec/DecInsn)
+    (find-insn insns (lambda ((i dec/DecInsn)) -> bool
+                       (and (fx= (dec/decinsn-op i) (dec/OP-MOV)) (not (dec/decinsn-has-mem i))
+                            (fx= (dec/decinsn-dst i) 0) (fx= (dec/decinsn-imm i) imm) (fx> (dec/decinsn-off i) min-off)))))
+
+  ;; Build a tiny checked kernel with two identically-sized `KConst` tables (`ca`, `cb`) plus `FNeg TF64`
+  ;; and `FCanon TF64` to test H1 same-class constant/table swap rejection (`Lconst_ca <-> Lconst_cb`, `neg_f64`).
+  (def two-const-prog () -> sc/Program
+    (let* ((f32 (ir/TF32)) (f64 (ir/TF64))
+           (ca (ir/make-region "ca" (ir/EF32) 4 16 (ir/KConst) ""))
+           (cb (ir/make-region "cb" (ir/EF32) 4 16 (ir/KConst) ""))
+           (body (list (ir/SLet "a" f32 (ir/XLoad f32 "ca" (ir/IConst 0)))
+                       (ir/SLet "b" f32 (ir/XLoad f32 "cb" (ir/IConst 0)))
+                       (ir/SLet "d" f64 (ir/XFUn (ir/FNeg) f64 (ir/XCvt (ir/CvtF32F64) f32 f64 (ir/XVar "a"))))
+                       (ir/SLet "dc" f64 (ir/XFUn (ir/FCanon) f64 (ir/XVar "d")))
+                       (ir/SOut 0 (ir/XFBin (ir/FAdd) f32 (ir/XCvt (ir/CvtF64F32) f64 f32 (ir/XVar "dc")) (ir/XVar "b")))))
+           (step (ir/make-step "n0" (ir/SKFrame) 0 1 body))
+           (k (ir/make-kernel "adsp_two_const" 32 0 1 (list 48000) 4 4 4 t 8192 (list ca cb) (list step)))
+           (c1 (sc/make-constinit "ca" (list (ev/VF 1.0) (ev/VF 2.0) (ev/VF 3.0) (ev/VF 4.0))))
+           (c2 (sc/make-constinit "cb" (list (ev/VF 5.0) (ev/VF 6.0) (ev/VF 7.0) (ev/VF 8.0)))))
+      (sc/program-build k 0 nil nil nil nil (list nil) (list (sc/WireOut 0 0)) nil (list c1 c2) nil)))
+
+  ;; Build a tiny checked kernel containing `IDivS` + `KParam` + `safe32` for direct `idiv` / `KParam` mutant tests.
+  (def idiv-test-prog () -> sc/Program
+    (let* ((st-r (ir/make-region "st" (ir/EF32) 4 16 (ir/KState) "n0"))
+           (pr-r (ir/make-region "pr" (ir/EF32) 2 16 (ir/KParam) ""))
+           (body (list (ir/SLet "x" (ir/TF32) (ir/XIn 0))
+                       (ir/SLet "p" (ir/TF32) (ir/XLoad (ir/TF32) "pr" (ir/IConst 0)))
+                       (ir/SLet "a" (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar "x")))
+                       (ir/SLet "b" (ir/TI32) (ir/XCvt (ir/CvtFI32) (ir/TF32) (ir/TI32) (ir/XVar "p")))
+                       (ir/SLet "q" (ir/TI32) (ir/XIBin (ir/IDivS) (ir/TI32) (ir/XVar "a") (ir/XVar "b")))
+                       (ir/SLet "qf" (ir/TF32) (ir/XCvt (ir/CvtS) (ir/TI32) (ir/TF32) (ir/XVar "q")))
+                       (ir/SLet "sf" (ir/TF32)
+                                (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) (ir/XVar "qf") (ir/XF32 0))))
+                       (ir/SStore (ir/TF32) "st" (ir/IConst 0) (ir/XVar "sf"))
+                       (ir/SOut 0 (ir/XVar "sf"))))
+           (step (ir/make-step "n0" (ir/SKFrame) 1 1 body))
+           (k (ir/make-kernel "adsp_idiv_audit" 64 1 1 (list 48000) 5 8 4 t 8192 (list st-r pr-r) (list step)))
+           (pm (sc/make-paramspec 0 "div" "pr" 0 0.0 100.0 2.0 t 0.0)))
+      (sc/program-build k 0 (list pm) nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+
+  ;; Find instruction index matching `pred`, or `-1`.
+  (def find-idx-ins ((insns (list dec/DecInsn)) (idx i64) (pred (fn (dec/DecInsn) bool))) -> i64
+    (cond ((null insns) -1) ((funcall pred (car insns)) idx) (t (find-idx-ins (cdr insns) (fx+ idx 1) pred))))
+)
