@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The AlienMVC guide warns about two problems of the live sync (`mvc.sync`, `mvc.sync_broker`, `mvc.sync_http`, `touch.offline_sync`). Unsent changes of a client can be lost when its session
+  ends or after a full reload, and after a restore of the server a client can keep old rows and miss new ones without an error. The guide says what an app has to do in both cases.
 - The AlienMVC guide warns that an app with more than 64 MiB of rows gets no checkpoints any more and reports no error.
   The server then doesn't start after a crash in the middle of a WAL write, or, once the WAL is above 256 MiB, even
   after a clean stop. The rows are still in the files, and the guide shows how to get them out. It also said that a

@@ -700,6 +700,18 @@ Those definitions then compile directly to target-native view and runtime backen
 - **[`lib/mvc/sync_broker.aln`](../lib/mvc/sync_broker.aln)** (`--acr --strict-types`):
   - Additive serialized `!actors` pub/sub broker supporting both session cookie `sid` and Bearer `"jwt:" + jti` `SyncAttachGrant` tickets.
   - Handles generation-qualified Cases A-D attach replay, periodic credential-expiry disconnection, generation-first watermark sweeps (`db-gen < broker-gen` fails closed), and synchronous revocation.
+- **Unsent changes can be lost, also without a restore.** The library doesn't guard against these cases yet:
+  - **A `401` that only ends the session:** `sync-client-revoke-atomic` empties the outbox and the list of rejected changes. Before the call, store what `syncoutbox-pending` and `syncoutbox-rejected` return on the device, together with the user who made it. When the same user has signed in again, build each unsent change with the new `session-gen` and with its old `idem-key`, `body-hash` and content, and enqueue it. With a new `idem-key`, a change that the server had applied before the `401` runs twice.
+  - **Another user signs in:** `sync-outbox-enqueue` refuses the changes of another principal. `touch.offline_sync` has no such check, and `offline-pending-ops` returns the changes of all users on the device. The app has to separate them itself and must never send one for another user.
+  - **After a reload,** don't save a lower `next-client-seq` than the one that `offline-get-cursor` returns. `offline-put-cursor` takes it without an error, and the next change overwrites an unsent one or is dropped.
+  - `sync-outbox-quarantine` keeps only the key, the status and the reason of a rejected change. Copy its content first if the user should see it.
+- **A restore can leave sync clients wrong without an error.** This affects apps that use `mvc.sync_broker`, `mvc.sync_http` or `touch.offline_sync`, after a restore, after going on with a copy of the database directory, and after a power failure in `DurableWalBuffered` mode. A client that had seen later changes keeps rows that the server no longer has and misses the new ones.
+  - **On the server:** before clients connect again, choose a `db-gen` that is higher than every one ever used, and use it for all deltas, sweeps and snapshots. Store the highest one outside the database and add at least 1 to it each time (up to `4503599627370495`). The clock alone isn't enough: two restores can fall into one second, and a clock can be set back. With an equal `db-gen` clients drop the new changes as duplicates, and a broker ignores a lower one.
+  - **Never go back to a lower `db-gen`,** also not at the next start of the server. A client that has loaded a snapshot with the higher one refuses every snapshot with the lower one. Others take it, for example after a cold start without a saved `db-gen`, and are wrong again.
+  - **In each client:** the snapshot replaces the rows and the place, both in one local transaction. The place is the number that the server read together with the rows of the snapshot, also when it is lower than the old one. If the old number stays, the client gets no change until the server has passed it. Ignore replies to requests from before the snapshot.
+  - **`mvc.sync_http` has no `db-gen`:** send it as an extra field with every reply. If it isn't the one that the client has saved, the client drops the reply, loads the snapshot, and pulls again from the number of the snapshot.
+  - **`touch.offline_sync` has no field for the `db-gen` either.** Save it in the app's own data in the same transaction. Set the place with `offline-put-cursor`: the number of the snapshot, `needs-resync` off, and the same `next-client-seq` as before.
+  - Changes with an `expected-ver` from before the restore can overwrite newer rows, because version numbers are given out again. Show them to the user instead of sending them.
 
 ### 9.3 AlienTouch (iOS/Android) & Web PWA Reuse
 
@@ -766,6 +778,7 @@ Before deploying an AlienMVC binary to production, verify every item below:
 - [ ] **HKDF nonce epoch & backup/restore/clone key rotation**:
   - In durable disk modes, `mvc-serve` locks `<db-dir>` via `flock`, atomically increments and `fdatasync`s `.mvc_nonce_epoch.<key-id>`, and records every used `key-id` in `.mvc_key_ids`.
   - **If you ever restore a backup, clone a disk volume, or run multiple hosts against copies of `<db-dir>`, you MUST rotate to a brand-new `key-id` (with `provision-key-id = t` once) or mint a fresh `db-uuid` before sealing any cookie.** Never delete `.mvc_nonce_epoch.<key-id>` under a previously used `key-id` (startup will fail closed).
+  - After any restore, also raise the `db-gen` of the live sync, never go back to a lower one, and let the clients replace their rows and their place ([section 9.2](#92-authenticated-multi-platform-live-sync-mvcsync--mvcsync_broker)).
 - [ ] **Same-origin TLS termination for live streams**:
   - Terminate HTTPS/TLS at a **same-origin reverse proxy** (such as nginx, Envoy, or [`web.proxy`](../lib/web/proxy.aln)) forwarding HTTP/1.1 to `mvc-serve` on the same canonical origin (`MvcAppCfg.origin = "https://app.example.com"`).
   - Configure `TrustedProxyCfg` explicitly; when socket `peer-addr` is empty or untrusted, `X-Forwarded-*` headers are ignored fail-closed.
