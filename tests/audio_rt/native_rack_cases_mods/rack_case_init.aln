@@ -1,0 +1,65 @@
+;;; tests/audio_rt/native_rack_cases_mods/rack_case_init.aln -- swap-rack cases for init.
+
+(module native_rack_cases_mods.rack_case_init
+  (export case-init)
+
+  ;; Init: its calls in order, the rack it leaves, every refusal, and what each failure gives back.
+  (def case-init () -> (list any)
+    '((def- init-cases () -> i64 !ffi
+        (let* ((f (fixture)) (r (Fix-r f)) (v (Fix-v f)))
+          (ffi-memset r 165 496)
+          (want "init status" 0 (rack-init r v 48000 64) 0)
+          (let ((buf (buf-mem)) (ptrs (ptrs-mem)))
+            (want-calls "init calls" 0
+              (append (list (list 'vtable-ok v 4096) (list 'init-check 48000 64 256 1 4) (list 'c-memset r 0 496) (list 'c-calloc 256 4)
+                            (list 'c-calloc 4 8) (list 'prefault buf 1024 0))
+                      (append (start-calls r 0 640 128) (list (list 'finish-init r 496 ptrs (+ 64 65536 17179869184) buf ptrs)))))
+            (want "init slot" 0 (slot-words r 0) (list (slab-mem) 640 640 128 5 48000 256 1 4 1))
+            (want "init vtable" 0 (longs r 0 18) (longs v 0 18))
+            (want "init standby" 0 (longs r 192 24) (longs (aligned 192) 0 24))
+            (want "init rack" 0 (append (words r 384 3) (longs r 400 2)) (list 64 1 4 buf ptrs))
+            (want "init fade rows" 0 (longs ptrs 0 4) (list buf (ffi-ptr-add buf 256) (ffi-ptr-add buf 512) (ffi-ptr-add buf 768)))
+            (want "init control" 0 (append (control r) (counters r)) (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))))
+
+      ;; Bad arguments are refused before anything is touched, a bad kernel after the check that finds it.
+      (def- init-refusals () -> i64 !ffi
+        (let* ((f (fixture)) (r (Fix-r f)) (v (Fix-v f)))
+          (dotimes (i 5)
+            (want "init refusal" i (rack-init (if (= i 0) 0 r) (if (= i 1) 0 v) (if (= i 2) 0 48000) (at (vec 64 64 64 0 4097) i)) -2)
+            (want-calls "init refusal calls" i nil))
+          (cfg! 'abi 2)
+          (want "init bad kernel" 0 (rack-init r v 48000 64) -2)
+          (want-calls "init bad kernel calls" 0 (list (list 'vtable-ok v 4096)))
+          (cfg! 'abi 1)
+          (cfg! 'out 257)
+          (want "init bad channels" 0 (rack-init r v 48000 64) -2)
+          (want-calls "init bad channels calls" 0 (list (list 'vtable-ok v 4096) (list 'init-check 48000 64 256 1 257)))
+          (want "init refusal rack" 0 (longs r 0 62) (longs (aligned 496) 0 62))
+          (cfg! 'out 4)
+          (cfg! 'frames 4096)
+          (want "init largest block" 0 (rack-init r v 1 4096) 0)
+          (want "init largest rack" 0 (words r 384 3) (list 4096 1 4))))
+
+      ;; A failed allocation or kernel frees what init has so far, and leaves the rack clear.
+      (def- init-failure ((i i64) (rc i64) (plan any) (tail (fn (int int int int) (list any) !ffi))) -> i64 !ffi
+        (let* ((f (fixture)) (r (Fix-r f)))
+          (cfg! 'plan plan)
+          (if (= i 3) (cfg! 'init-rc -9) 0)
+          (if (= i 4) (cfg! 'prefault-rc -4) 0)
+          (want "init failure status" i (rack-init r (Fix-v f) 48000 64) rc)
+          (let ((log (calls)))
+            (want "init failure calls" i (drop-calls log 5) (tail r (buf-mem) (ptrs-mem) (if (< i 3) 0 (slab-mem)))))
+          (want "init failure rack" i (longs r 0 62) (longs (aligned 496) 0 62))))
+      (def- drop-calls ((xs (list any)) (n i64)) -> (list any) (if (= n 0) xs (drop-calls (cdr xs) (- n 1))))
+      (def- init-failures () -> i64 !ffi
+        (init-failure 0 -1 '(c-calloc 0) (lambda ((r int) (buf int) (ptrs int) (slab int)) -> (list any) (list (list 'c-free 0) (list 'c-free ptrs))))
+        (init-failure 1 -1 (list 'c-calloc nil 0) (lambda ((r int) (buf int) (ptrs int) (slab int)) -> (list any) (list (list 'c-free buf) (list 'c-free 0))))
+        (dotimes (k 3)
+          (let ((i (+ k 2)))
+            (init-failure i (at (vec -1 -9 -4) k) (if (= k 0) '(slab-alloc 0) nil)
+              (lambda ((r int) (buf int) (ptrs int) (slab int)) -> (list any)
+                (append (list (list 'prefault buf 1024 0) (list 'slot-begin r 192 640 128) (list 'slab-alloc 640 128 0))
+                        (append (if (= k 0) nil (list (list 'k-init slab 48000 0 t)))
+                                (append (if (= k 2) (list (list 'k-prefault slab)) nil)
+                                        (append (if (= k 0) nil (list (list 'slab-free slab 640 5)))
+                                                (list (list 'c-memset r 0 192) (list 'c-free buf) (list 'c-free ptrs))))))))))))))

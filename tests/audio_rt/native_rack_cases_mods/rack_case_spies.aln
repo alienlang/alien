@@ -1,0 +1,99 @@
+;;; tests/audio_rt/native_rack_cases_mods/rack_case_spies.aln -- the spies that stand in for the C functions of the swap-rack leaf, and the state they record into.
+
+(module native_rack_cases_mods.rack_case_spies
+  (export externs spied-source spies case-state)
+  (import str :as s)
+
+  ;; The leaf's extern-c forms.
+  (def externs ((forms (list any))) -> (list any)
+    (cond ((null forms) nil) ((eq (car (car forms)) 'extern-c) (cons (car forms) (externs (cdr forms)))) (t (externs (cdr forms)))))
+
+  ;; `src` with the C symbol of each extern renamed to its spy.
+  (def- rename ((src str) (exts (list any))) -> str
+    (if (null exts) src
+      (let ((sym (nth 5 (car exts)))) (rename (s/replace-all src (cat "\"" sym "\")") (cat "\"spy_" sym "\")")) (cdr exts)))))
+
+  ;; `src`, which may hold a fault, with the C functions of the `shipped` leaf renamed to their spies.
+  (def spied-source ((shipped str) (src str)) -> str (rename src (externs (parse-lisp shipped))))
+
+  ;; The parameters of an extern with host FFI types, with Alien types, and by name alone.
+  (def- ffi-params ((ps (list any))) -> (list any)
+    (if (null ps) nil (cons (list (car (car ps)) (if (pairp (nth 1 (car ps))) 'c-ptr (nth 1 (car ps)))) (ffi-params (cdr ps)))))
+  (def- alien-type ((ty any)) -> sym (if (or (pairp ty) (eq ty 'u64)) 'int 'i64))
+  (def- int-params ((ps (list any))) -> (list any)
+    (if (null ps) nil (cons (list (car (car ps)) (alien-type (nth 1 (car ps)))) (int-params (cdr ps)))))
+  (def- param-names ((ps (list any))) -> (list any) (if (null ps) nil (cons (car (car ps)) (param-names (cdr ps)))))
+
+  ;; The spy of each extern: the real binding, the recording function, and the exported symbol.
+  (def spies ((exts (list any))) -> (list any)
+    (if (null exts) nil
+      (let* ((x (car exts)) (name (nth 1 x)) (ps (nth 2 x)) (ret (nth 4 x)) (args (param-names ps))
+             (real (sym (cat "real-" (str name)))) (spy (sym (cat "spy-" (str name)))))
+        (append (list `(extern-c ,real ,(nth 5 x) ,(ffi-params ps) -> ,ret)
+                      `(def- ,spy ,(int-params ps) -> ,(alien-type ret) !ffi
+                         (note (list ',name ,@args))
+                         (let* ((plan (planned ',name)) (r (if (null plan) ,(cons real args) plan)))
+                           (settle ',name r ,(if (eq name 'slab-alloc) (nth 2 args) 0))
+                           ,(if (eq ret 'void) 0 'r)))
+                      `(export-c ,(cat "spy_" (nth 5 x)) ,spy ,(ffi-params ps) -> ,ret))
+                (spies (cdr exts))))))
+
+  ;; State kept in one map: the log of calls, planned results, earlier results, and the kernel's settings.
+  (def case-state () -> (list any)
+    '((def- cfg ((k sym)) -> any !ffi (map-get-or (ffi-state-get) k nil))
+      (def- cfg! ((k sym) (v any)) -> i64 !ffi (ffi-state-set (put (ffi-state-get) k v)) 0)
+      ;; Record a call. The stack address that slab-alloc gets for its lock flag varies, so the flag itself is logged.
+      (def- note ((call (list any))) -> i64 !ffi
+        (cfg! 'log (cons (if (eq (car call) 'slab-alloc) (list 'slab-alloc (nth 1 call) (nth 2 call) (ffi-read-i32 (nth 3 call) 0)) call) (cfg 'log))))
+      ;; The calls since the last look, in order.
+      (def- calls () -> (list any) !ffi (let ((log (reverse (cfg 'log)))) (cfg! 'log nil) log))
+      ;; The next planned result of a function, or nil for the real call. A plan is (name result ...).
+      (def- planned ((name sym)) -> any !ffi
+        (let ((plan (cfg 'plan)))
+          (if (or (null plan) (not (eq (car plan) name))) nil
+            (progn (cfg! 'plan (if (null (cddr plan)) nil (cons name (cddr plan)))) (cadr plan)))))
+      ;; Keep a function's results, newest first. The lock flag of a slab is set, so that it doesn't depend on the host.
+      (def- settle ((name sym) (r int) (lock int)) -> i64 !ffi
+        (if (or (= lock 0) (= r 0)) 0 (ffi-write-i32 lock 0 (cfg 'lock)))
+        (cfg! name (cons r (cfg name))))
+      ;; Result `i` of a function, newest first, or 0. Init's crossfade buffer comes before its pointer rows.
+      (def- result ((name sym) (i i64)) -> int !ffi (let ((xs (cfg name))) (if (<= (len xs) i) 0 (nth i xs))))
+      (def- slab-mem () -> int !ffi (result 'slab-alloc 0))
+      (def- buf-mem () -> int !ffi (result 'c-calloc 1))
+      (def- ptrs-mem () -> int !ffi (result 'c-calloc 0))
+
+      ;; The atomics of a leaf built with --tsan-atomics, as (offset order) for a load, and with the operand before the
+      ;; order for a store or an add. Orders are C's: 0 relaxed, 2 acquire, 3 release. The link binds the hooks to these.
+      (def- atomic ((op (list any))) -> i64 !ffi (cfg! 'atomics (cons op (cfg 'atomics))))
+      (def- tsan-load ((p int) (order i64)) -> i64 !ffi (atomic (list (- p (cfg 'rack)) order)) (ffi-read-u32 p 0))
+      (def- tsan-store ((p int) (v i64) (order i64)) -> i64 !ffi (atomic (list (- p (cfg 'rack)) v order)) (ffi-write-i32 p 0 v) 0)
+      (def- tsan-add ((p int) (v i64) (order i64)) -> i64 !ffi
+        (let ((old (ffi-read-u32 p 0))) (atomic (list (- p (cfg 'rack)) v order)) (ffi-write-i32 p 0 (mod (+ old v) 4294967296)) old))
+      (export-c "spy_atomic32_load" tsan-load ((p c-ptr) (order i32)) -> u32)
+      (export-c "spy_atomic32_store" tsan-store ((p c-ptr) (v u32) (order i32)) -> void)
+      (export-c "spy_atomic32_fetch_add" tsan-add ((p c-ptr) (v u32) (order i32)) -> u32)
+      ;; Compare the atomics since the last look. A plain build has none to show, and runs without an argument.
+      (def- want-atomics ((label str) (i i64) (exp (list any))) -> i64 !ffi
+        (let ((got (reverse (cfg 'atomics))))
+          (cfg! 'atomics nil)
+          (want label i got (if (cfg 'hooked) exp nil))))
+
+      ;; Compare one observation, and show both sides when it differs.
+      (def- want ((label str) (i i64) (got any) (exp any)) -> i64
+        (if (equal got exp) 0 (error (cat "native core assertion " label " case " (str i) ": got " (str got) ", want " (str exp)))))
+      (def- want-calls ((label str) (i i64) (exp (list any))) -> i64 !ffi (want label i (calls) exp))
+
+      (extern-c c-fork "fork" () -> i32)
+      (extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opt i32)) -> i32)
+      (extern-c c-exit "_exit" ((rc i32)) -> void)
+      (extern-c c-alarm "alarm" ((secs u32)) -> u32)
+      ;; Run a group of cases in a child, so that a trap or a hang fails the group by name, as a wrong value would.
+      (def- group ((label str) (f (fn () i64 !ffi))) -> i64 !ffi
+        (let ((pid (c-fork)))
+          (if (= pid 0) (progn (c-alarm 60) (f) (c-exit 0) 0)
+            (let ((st (aligned 8)))
+              (check (= (c-waitpid pid st 0) pid) "child process" pid)
+              (let ((status (ffi-read-i32 st 0)))
+                (c-free st)
+                (cond ((= status 0) 0) ((= status 256) (c-exit 1) 1)
+                      (t (check nil (cat label " trapped") status)))))))))))

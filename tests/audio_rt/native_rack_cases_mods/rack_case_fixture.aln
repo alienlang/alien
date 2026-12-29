@@ -1,0 +1,122 @@
+;;; tests/audio_rt/native_rack_cases_mods/rack_case_fixture.aln -- the kernel that the directed swap-rack cases load, and the fixture they start from.
+
+(module native_rack_cases_mods.rack_case_fixture
+  (export case-kernel case-fixture)
+
+  ;; A kernel whose settings come from the state. It has one input and four outputs, so mixing them up with each other or with a
+  ;; state shows.
+  (def case-kernel () -> (list any)
+    '((def- k-abi () -> i64 !ffi (cfg 'abi))
+      (def- k-hash () -> int 1)
+      (def- k-bytes () -> i64 !ffi (cfg 'bytes))
+      (def- k-align () -> i64 !ffi (cfg 'align))
+      (def- k-frames () -> i64 !ffi (cfg 'frames))
+      (def- k-in () -> i64 !ffi (cfg 'in))
+      (def- k-out () -> i64 !ffi (cfg 'out))
+      (def- k-latency () -> i64 77)
+      (def- k-ring () -> i64 99)
+      ;; Whether n bytes at p are all zero.
+      (def- clear? ((p int) (i i64) (n i64)) -> bool !ffi (cond ((= i n) t) ((= (ffi-read-u8 p i) 0) (clear? p (+ i 1) n)) (t nil)))
+      ;; Record the rack's ready word and whether the slab is clear, and then dirty its last byte.
+      (def- k-init ((slab int) (rate i64)) -> i64 !ffi
+        (note (list 'k-init slab rate (ffi-read-i32 (cfg 'rack) 436) (clear? slab 0 (cfg 'bytes))))
+        (ffi-write-u8 slab (- (cfg 'bytes) 1) 165)
+        (cfg 'init-rc))
+      (def- k-prefault ((slab int)) -> i64 !ffi (note (list 'k-prefault slab)) (cfg 'prefault-rc))
+      ;; The status and output level set for a slab.
+      (def- rc-of ((slab int)) -> i64 !ffi (map-get-or (cfg 'rcs) slab 0))
+      (def- k-param ((slab int) (id i64) (v f64)) -> i64 !ffi (note (list 'k-param slab id (f64->f32-bits v))) (rc-of slab))
+      (def- k-push ((slab int) (evs int) (n i64)) -> i64 !ffi (note (list 'k-push slab evs n)) (rc-of slab))
+      (def- k-process ((slab int) (in int) (out int) (n i64)) -> i64 !ffi
+        (note (list 'k-process slab in out n))
+        (dotimes (c 4) (dotimes (f n) (ffi-write-f32 (ffi-read-ptr out (* c 8)) (* f 4) (f64 (+ c (map-get-or (cfg 'levels) slab 0))))))
+        (rc-of slab))
+      (def- k-blob ((slab int) (id i64) (p int) (n i64)) -> i64 (error "unexpected table_set, bank_set or process_interleaved"))
+      (def- k-position ((slab int) (pos int)) -> i64 (error "unexpected position"))
+
+      ;; The 18 entries of adsp_kernel_vtable.
+      (def- vtable () -> int !ffi
+        (let ((v (aligned 144)))
+          (ffi-write-ptr v 0 (ffi-callback k-abi () -> u32)) (ffi-write-ptr v 8 (ffi-callback k-hash () -> u64))
+          (ffi-write-ptr v 16 (ffi-callback k-bytes () -> u32)) (ffi-write-ptr v 24 (ffi-callback k-align () -> u32))
+          (ffi-write-ptr v 32 (ffi-callback k-frames () -> u32)) (ffi-write-ptr v 40 (ffi-callback k-in () -> u32))
+          (ffi-write-ptr v 48 (ffi-callback k-out () -> u32)) (ffi-write-ptr v 56 (ffi-callback k-latency () -> u32))
+          (ffi-write-ptr v 64 (ffi-callback k-ring () -> u32))
+          (ffi-write-ptr v 72 (ffi-callback k-init ((p c-ptr) (sr u32)) -> i32))
+          (ffi-write-ptr v 80 (ffi-callback k-param ((p c-ptr) (i u32) (v f64)) -> i32))
+          (ffi-write-ptr v 88 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 96 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 104 (ffi-callback k-prefault ((p c-ptr)) -> i32))
+          (ffi-write-ptr v 112 (ffi-callback k-position ((p c-ptr) (q c-ptr)) -> i32))
+          (ffi-write-ptr v 120 (ffi-callback k-push ((p c-ptr) (q c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 128 (ffi-callback k-process ((p c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+          (ffi-write-ptr v 136 (ffi-callback k-blob ((p c-ptr) (i u32) (q c-ptr) (n u32)) -> i32))
+          v))))
+
+  ;; The rack's API, the fixture, and readers for the rack's words.
+  (def case-fixture () -> (list any)
+    '((extern-c rack-init "adsp_swap_rack_init" ((r c-ptr) (vt c-ptr) (sr u32) (mf u32)) -> i32)
+      (extern-c rack-prepare "adsp_swap_rack_prepare" ((r c-ptr) (vt c-ptr) (sr u32)) -> i32)
+      (extern-c rack-param "adsp_swap_rack_prepare_param" ((r c-ptr) (id u32) (value f64)) -> i32)
+      (extern-c rack-commit "adsp_swap_rack_commit" ((r c-ptr) (n u32)) -> i32)
+      (extern-c rack-commit-warm "adsp_swap_rack_commit_warm" ((r c-ptr) (n u32)) -> i32)
+      (extern-c rack-abort "adsp_swap_rack_abort" ((r c-ptr)) -> i32)
+      (extern-c rack-reclaim "adsp_swap_rack_poll_reclaim" ((r c-ptr)) -> i32)
+      (extern-c rack-free-standby "adsp_swap_rack_free_standby" ((r c-ptr)) -> i32)
+      (extern-c rack-process "adsp_swap_rack_process" ((r c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+      (extern-c rack-push "adsp_swap_rack_push_events" ((r c-ptr) (e c-ptr) (n u32)) -> i32)
+      (extern-c rack-destroy "adsp_swap_rack_destroy" ((r c-ptr)) -> i32)
+
+      ;; The rack, a vtable, one with two entries swapped, the input and output rows, the samples behind them, and events.
+      (struct Fix (r int) (v int) (w int) (ip int) (op int) (in int) (out int) (ev int))
+      (def- fixture () -> Fix !ffi
+        (let ((f (make-Fix (aligned 496) (vtable) (vtable) (aligned 8) (aligned 32) (aligned 1024) (aligned 2048) (aligned 72))))
+          (ffi-write-ptr (Fix-w f) 56 (ffi-read-ptr (Fix-v f) 64))
+          (ffi-write-ptr (Fix-w f) 64 (ffi-read-ptr (Fix-v f) 56))
+          (channel-pointers (Fix-ip f) (Fix-in f) 1 256)
+          (channel-pointers (Fix-op f) (Fix-out f) 4 128)
+          (ffi-state-set (map 'hooked (cfg 'hooked) 'abi 1 'bytes 640 'align 128 'frames 256 'in 1 'out 4 'lock 5 'init-rc 0 'prefault-rc 0
+                              'rcs (map) 'levels (map) 'rack (Fix-r f)))
+          f))
+
+      ;; Bits of `n` words from `off`.
+      (def- words ((p int) (off i64) (n i64)) -> (list any) !ffi
+        (if (= n 0) nil (cons (ffi-read-i32 p off) (words p (+ off 4) (- n 1)))))
+      (def- longs ((p int) (off i64) (n i64)) -> (list any) !ffi
+        (if (= n 0) nil (cons (ffi-read-ptr p off) (longs p (+ off 8) (- n 1)))))
+      (def- slot ((r int) (i i64)) -> int !ffi (ffi-ptr-add r (* i 192)))
+      (def- slab-at ((r int) (i i64)) -> int !ffi (ffi-read-ptr (slot r i) 144))
+      ;; A slot after its vtable: slab, slab_bytes, slab_cap_bytes, slab_align, mlocked, sample_rate, max_frames, ch_in,
+      ;; ch_out and initialized.
+      (def- slot-words ((r int) (i i64)) -> (list any) !ffi (cons (slab-at r i) (words (slot r i) 152 9)))
+      ;; active_idx, swap_state, gen, req_xfade_frames, ctrl_active_idx, standby_ready, failed, xfade_total, xfade_pos and
+      ;; the producer gate.
+      (def- control ((r int)) -> (list any) !ffi (words r 416 10))
+      ;; swaps_completed, swap_errors, xfade_samples_rendered, process_calls and process_errors.
+      (def- counters ((r int)) -> (list any) !ffi (longs r 456 5))
+      (def- state! ((r int) (active i64) (state i64)) -> i64 !ffi (ffi-write-i32 r 416 active) (ffi-write-i32 r 420 state) 0)
+
+      ;; The calls that start a kernel in an empty slot, which end early when a step fails.
+      (def- start-calls ((r int) (i i64) (nb i64) (na i64)) -> (list any) !ffi
+        (let ((slab (slab-mem)))
+          (list (list 'slot-begin (slot r i) 192 nb na) (list 'slab-alloc nb na 0) (list 'k-init slab 48000 0 t) (list 'k-prefault slab))))
+      (def- pause-call ((r int)) -> (list any) !ffi (list 'producer-pause (ffi-ptr-add r 452) 50000000))
+      (def- resume-call ((r int)) -> (list any) !ffi (list 'producer-resume (ffi-ptr-add r 452)))
+      ;; The standby flags of a prepare with one input and four outputs.
+      (def- prepare-flags ((state i64)) -> int (+ 2 (* 256 state) 65536 17179869184))
+
+      ;; Start a rack, with a kernel in the standby slot too unless `bytes` is 0. The first slab plays level 2, the second 12.
+      (def- boot ((bytes i64)) -> Fix !ffi
+        (let* ((f (fixture)) (r (Fix-r f)))
+          (want "boot init" 0 (rack-init r (Fix-v f) 48000 64) 0)
+          (if (= bytes 0) 0
+            (progn (cfg! 'bytes bytes) (want "boot prepare" 0 (rack-prepare r (Fix-w f) 48000) 0)))
+          (cfg! 'levels (put (put (map) (slab-at r 1) 12) (slab-at r 0) 2))
+          (cfg! 'log nil)
+          (cfg! 'atomics nil)
+          f))
+      ;; The level of each output of a block, as one list per channel.
+      (def- audio ((out int) (c i64) (n i64)) -> (list any) !ffi (words out (* c 512) n))
+      (def- levels ((x i64) (n i64)) -> (list any) (if (= n 0) nil (cons (f64->f32-bits (f64 x)) (levels x (- n 1)))))
+      (def- want-level ((label str) (i i64) (f Fix) (x i64) (n i64)) -> i64 !ffi
+        (dotimes (c 4) (want label i (audio (Fix-out f) c n) (levels (if (= x 0) 0 (+ x c)) n)))))))

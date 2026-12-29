@@ -1,0 +1,73 @@
+;;; tests/audio_rt/native_rack_cases_mods/rack_case_slabs.aln -- swap-rack cases for the standby slab.
+
+(module native_rack_cases_mods.rack_case_slabs
+  (export case-slabs)
+
+  ;; How prepare keeps, grows and frees the standby slot's slab. `resize` prepares a kernel of `nb` bytes at `na`, and checks
+  ;; whether the slab is kept or replaced. `cap` is the old capacity.
+  (def case-slabs () -> (list any)
+    '((def- resize ((i i64) (f Fix) (cap i64) (nb i64) (na i64) (keep bool)) -> i64 !ffi
+        (let* ((r (Fix-r f)) (old (slab-at r 1)) (s1 (slot r 1)))
+          (cfg! 'bytes nb)
+          (cfg! 'align na)
+          (want "resize status" i (rack-prepare r (Fix-w f) 48000) 0)
+          (want-calls "resize calls" i
+            (append (prepare-calls r (Fix-w f) 0)
+              (append (list (pause-call r) (list 'slot-begin s1 192 nb na))
+                (append (if keep (list (list 'c-memset old 0 nb)) (list (list 'slab-free old cap 5) (list 'slab-alloc nb na 0)))
+                        (list (list 'k-init (slab-mem) 48000 0 t) (list 'k-prefault (slab-mem)) (resume-call r))))))
+          (want "resize slot" i (slot-words r 1) (list (slab-mem) nb (if keep cap nb) (if keep 128 na) 5 48000 256 1 4 1))))
+
+      ;; A used slab grows from 128 to 512 bytes, which frees 128. A smaller kernel keeps the slab and its capacity, and a
+      ;; stricter alignment replaces it. When the larger slab can't be had, the slot is left without one, so the later
+      ;; free_standby doesn't free the old one twice.
+      (def- resize-cases () -> i64 !ffi
+        (let* ((f (boot 128)) (r (Fix-r f)))
+          (resize 0 f 128 512 128 nil)
+          (resize 1 f 512 200 128 t)
+          (resize 2 f 512 512 128 t)
+          (resize 3 f 512 200 128 t)
+          (resize 4 f 512 513 128 nil)
+          (resize 5 f 513 513 256 nil)
+          (cfg! 'bytes 1024)
+          (cfg! 'plan '(slab-alloc 0))
+          (want "grow failure" 0 (rack-prepare r (Fix-w f) 48000) -1)
+          (want-calls "grow failure calls" 0
+            (append (prepare-calls r (Fix-w f) 0)
+                    (list (pause-call r) (list 'slot-begin (slot r 1) 192 1024 256) (list 'slab-free (result 'slab-alloc 1) 513 5) (list 'slab-alloc 1024 256 0) (resume-call r))))
+          (want "grow failure slot" 0 (slot-words r 1) (list 0 513 0 0 0 48000 256 1 4 0))
+          (want "grow failure control" 0 (control r) (list 0 0 0 0 0 0 0 0 0 0))
+          (want "free empty standby" 0 (rack-free-standby r) 0)
+          (want-calls "free empty standby calls" 0
+            (list (list 'ctrl-standby r 496 1 0 0) (pause-call r) (list 'c-memset (slot r 1) 0 192) (resume-call r)))))
+
+      ;; Only the slab word tells whether a slot has a slab: the other words may be stale, and a slab may be unlocked.
+      (def- stale-cases () -> i64 !ffi
+        (dotimes (i 2)
+          (let* ((f (boot 0)) (r (Fix-r f)) (s1 (slot r 1)))
+            (dotimes (k 9) (ffi-write-i32 s1 (+ 152 (* 4 k)) 3))
+            (if (= i 0)
+              (progn (want "stale free" 0 (rack-free-standby r) 0)
+                     (want-calls "stale free calls" 0
+                       (list (list 'ctrl-standby r 496 1 0 0) (pause-call r) (list 'c-memset s1 0 192) (resume-call r))))
+              (progn (want "stale prepare" 0 (rack-prepare r (Fix-w f) 48000) 0)
+                     (want-calls "stale prepare calls" 0
+                       (append (prepare-calls r (Fix-w f) 0) (append (list (pause-call r)) (append (start-calls r 1 640 128) (list (resume-call r)))))))))))
+      (def- unlocked-cases () -> i64 !ffi
+        (let* ((f (boot 128)) (r (Fix-r f)) (old (slab-at r 1)))
+          (ffi-write-i32 r 356 0)
+          (cfg! 'lock 0)
+          (cfg! 'bytes 256)
+          (want "unlocked grow" 0 (rack-prepare r (Fix-w f) 48000) 0)
+          (want "unlocked grow calls" 0 (nth 4 (calls)) (list 'slab-free old 128 0))
+          (want "unlocked slot" 0 (slot-words r 1) (list (slab-mem) 256 256 128 0 48000 256 1 4 1))
+          (want "unlocked free" 0 (rack-free-standby r) 0)
+          (want "unlocked free calls" 0 (nth 2 (calls)) (list 'slab-free (slab-mem) 256 0))))
+
+      ;; Any negative status of the standby check comes back as it is.
+      (def- standby-errors () -> i64 !ffi
+        (let* ((f (boot 640)) (r (Fix-r f)))
+          (dotimes (i 3)
+            (cfg! 'plan '(ctrl-standby -1))
+            (want "standby error" i (cond ((= i 0) (rack-prepare r (Fix-w f) 48000)) ((= i 1) (rack-param r 1 1.0)) (t (rack-free-standby r))) -1)
+            (want "standby error calls" i (len (calls)) (if (= i 0) 2 1))))))))
