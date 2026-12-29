@@ -1,0 +1,742 @@
+;;; W3C Trace Context codec suite: every error code and boundary behind non-NUL
+;;; sentinels, metadata, iterator, lookup, emitters, a 100,000-trial digest computed
+;;; by an independent Python reference, and per-export allocation and O(1) probes.
+(import traceparent_checked :as tc)
+
+;; ============================================================================
+;; 1. Helpers
+;; ============================================================================
+
+;; Stop with a named difference.
+(def- ck ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat name " got=" (str got) " want=" (str want)))))
+
+;; Stop unless `v` holds.
+(def- yes ((name str) (v bool)) -> i64 (if v 0 (error name)))
+
+;; Copy string bytes to `out` at `p`.
+(def- put-str ((s str) (i i64) (out !u8-vec) (p i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str s (fx+ i 1) (u8-vec-set out (fx+ p i) (byte s i)) p)))
+
+;; Bytes of `s` after `pre` and before 3 sentinel bytes `pad`. With pad 0 the buffer ends
+;; with the text, so that any read past the end of the field stops the program.
+(def- framed ((s str) (pre i64) (pad i64)) -> !u8-vec
+  (put-str s 0 (u8-vec-make (fx+ (len s) (fx+ pre (if (fx= pad 0) 0 3))) pad) pre))
+
+;; Bytes of `s` alone.
+(def- bytes ((s str)) -> !u8-vec (put-str s 0 (u8-vec-make (len s) 0) 0))
+
+;; The one-byte string `c`.
+(def- chr ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+;; `s` repeated `n` times, by halving so that long inputs do not use stack.
+(def- rep ((s str) (n i64)) -> str
+  (if (fx<= n 0) ""
+    (let ((h (rep s (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 0) "" s)))))
+
+;; True iff b[i..e) holds only `v`.
+(def- all? ((b &u8-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (u8-vec-ref b i) v) (all? b (fx+ i 1) e v))))
+
+;; True iff m[i..e) holds only `v`.
+(def- mall? ((m &i64-vec) (i i64) (e i64) (v i64)) -> bool
+  (or (fx>= i e) (and (fx= (i64-vec-ref m i) v) (mall? m (fx+ i 1) e v))))
+
+;; True iff b[p..] starts with the bytes of `s`.
+(def- text? ((b &u8-vec) (p i64) (s str) (i i64)) -> bool
+  (or (fx>= i (len s)) (and (fx= (u8-vec-ref b (fx+ p i)) (byte s i)) (text? b p s (fx+ i 1)))))
+
+;; Error code documented for each err-kind.
+(def- rc-of ((k i64)) -> i64
+  (cond ((fx<= k 2) (fx- 0 k)) ((fx<= k 4) -3) ((fx= k 5) -4) ((fx<= k 8) -5) ((fx= k 9) -6)
+        ((fx<= k 11) -7) ((fx<= k 13) -8) ((fx= k 14) -9) ((fx<= k 17) -10) ((fx= k 18) -11)
+        ((fx<= k 23) -12) ((fx<= k 27) -13) (t -14)))
+
+;; ============================================================================
+;; 2. Validation tables
+;; ============================================================================
+
+;; Validate bytes [st..st+n) as a tracestate when `state`, else as a traceparent.
+(def- run ((state bool) (b &u8-vec) (st i64) (n i64) (f i64) (ml i64) (mm i64) (m !i64-vec)) -> !i64-vec
+  (if state
+    (tc/tracestate-validate-into b st (fx+ st n) f ml mm m)
+    (tc/traceparent-validate-into b st (fx+ st n) f ml m)))
+
+;; Expect err-kind `k` at relative offset `off`, all counters reset and the tail kept.
+(def- bad-at ((state bool) (s str) (f i64) (ml i64) (mm i64) (k i64) (off i64) (st i64) (pad i64)) -> i64
+  (let* (((m !i64-vec) (run state (framed s st pad) st (len s) f ml mm (i64-vec-make 14 77)))
+         (name (cat "bad '" s "' start=" (str st) " pad=" (str pad))))
+    (progn
+      (ck (cat name " rc") (i64-vec-ref m 0) (rc-of k))
+      (ck (cat name " kind") (i64-vec-ref m 11) k)
+      (ck (cat name " off") (i64-vec-ref m 1) (if (fx< off 0) -1 (fx+ st off)))
+      (yes (cat name " reset") (mall? m 2 11 -1))
+      (yes (cat name " tail") (mall? m 12 14 77)))))
+
+;; Check one failure at start 0 and behind sentinels that could extend any field.
+(def- bad ((state bool) (s str) (f i64) (ml i64) (mm i64) (k i64) (off i64)) -> i64
+  (progn
+    (bad-at state s f ml mm k off 0 97) (bad-at state s f ml mm k off 3 48)
+    (bad-at state s f ml mm k off 5 45) (bad-at state s f ml mm k off 1 44)
+    (bad-at state s f ml mm k off 2 61) (bad-at state s f ml mm k off 4 32)
+    (bad-at state s f ml mm k off 0 0) (bad-at state s f ml mm k off 1 0)))
+
+;; Failing traceparent under the largest limit.
+(def- pbad ((s str) (f i64) (k i64) (off i64)) -> i64 (bad nil s f 32767 0 k off))
+
+;; Failing tracestate under the largest limits.
+(def- sbad ((s str) (f i64) (k i64) (off i64)) -> i64 (bad t s f 32767 32 k off))
+
+;; Fields after the version of the W3C example.
+(def- ids () -> str "-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-")
+
+;; Valid traceparent at start 0 and 3: version, flags byte, OWS length and flags-seen.
+(def- pok ((s str) (f i64) (v i64) (tf i64) (ows i64) (seen i64)) -> i64
+  (progn (pok-at s f v tf ows seen 0 48) (pok-at s f v tf ows seen 3 45) (pok-at s f v tf ows seen 0 0)))
+
+;; One start of `pok`, checking every slot and accessor.
+(def- pok-at ((s str) (f i64) (v i64) (tf i64) (ows i64) (seen i64) (st i64) (pad i64)) -> i64
+  (let (((m !i64-vec) (run nil (framed s st pad) st (len s) f (len s) 0 (i64-vec-make 13 77))))
+    (progn
+      (ck (cat "ok " s) (tc/trace-meta-rc m) 0) (ck "off" (i64-vec-ref m 1) -1)
+      (ck "version" (tc/trace-meta-version m) v)
+      (ck "trace-id" (tc/trace-meta-trace-id-off m) (fx+ st (fx+ ows 3)))
+      (ck "parent-id" (tc/trace-meta-parent-id-off m) (fx+ st (fx+ ows 36)))
+      (ck "trace-flags" (tc/trace-meta-trace-flags m) tf)
+      (ck "sampled" (tc/trace-meta-sampled m) (fxand tf 1))
+      (ck "random" (tc/trace-meta-random m) (fx/ (fxand tf 2) 2))
+      (ck "members" (i64-vec-ref m 7) -1) (ck "tenants" (i64-vec-ref m 8) -1)
+      (ck "canon" (tc/trace-meta-canon-len m) 55) (ck "seen" (tc/trace-meta-flags-seen m) seen)
+      (ck "kind" (tc/trace-meta-err-kind m) 0) (ck "tail" (i64-vec-ref m 12) 77))))
+
+;; Valid tracestate at start 0 and 3: members, tenants, canonical length, flags-seen.
+(def- sok ((s str) (f i64) (n i64) (tn i64) (cl i64) (seen i64)) -> i64
+  (progn (sok-at s f n tn cl seen 0 97) (sok-at s f n tn cl seen 3 61) (sok-at s f n tn cl seen 0 0)))
+
+;; One start of `sok` with exact limits.
+(def- sok-at ((s str) (f i64) (n i64) (tn i64) (cl i64) (seen i64) (st i64) (pad i64)) -> i64
+  (let (((m !i64-vec) (run t (framed s st pad) st (len s) f (len s) n (i64-vec-make 13 77))))
+    (progn
+      (ck (cat "ok " s) (tc/trace-meta-rc m) 0)
+      (yes "traceparent slots" (mall? m 1 7 -1))
+      (ck "members" (tc/trace-meta-member-count m) n) (ck "tenants" (tc/trace-meta-tenant-count m) tn)
+      (ck "canon" (tc/trace-meta-canon-len m) cl) (ck "seen" (tc/trace-meta-flags-seen m) seen)
+      (ck "kind" (tc/trace-meta-err-kind m) 0) (ck "tail" (i64-vec-ref m 12) 77))))
+
+;; Refused traceparents: versions, delimiters, identifiers, length and suffix.
+(def- parent-errors () -> i64
+  (let* ((z (cat "00" (ids) "01")) (v1 (cat "01" (ids) "01")))
+    (progn
+      (pbad z 16 1 -1) (pbad z -1 1 -1) (pbad "" 15 2 0) (pbad " \t" 1 2 2)
+      (bad nil z 15 54 0 3 0) (bad nil "" 0 -1 0 1 -1) (bad nil z 0 32768 0 1 -1)
+      (pbad (cat " " z) 14 5 0) (pbad (cat "\t" z) 0 5 0) (pbad (cat z " ") 14 5 55) (pbad (cat z "\t") 0 5 55)
+      (pbad (cat v1 "-a ") 2 5 57)
+      (pbad (cat "0g" (ids) "01") 0 6 1) (pbad (cat "g0" (ids) "01") 15 6 0)
+      (pbad (cat "0A" (ids) "01") 2 6 1) (pbad (cat "/0" (ids) "01") 15 6 0) (pbad (cat ":0" (ids) "01") 15 6 0)
+      (pbad (cat "@0" (ids) "01") 15 6 0) (pbad (cat "G0" (ids) "01") 15 6 0) (pbad (cat "`0" (ids) "01") 15 6 0)
+      (pbad (cat "ff" (ids) "01") 0 7 0) (pbad (cat "ff" (ids) "01") 15 7 0) (pbad (cat "FF" (ids) "01") 6 7 0)
+      (pbad v1 0 8 0) (pbad v1 13 8 0) (pbad (cat "fe" (ids) "01") 0 8 0) (pbad (cat "10" (ids) "01") 0 8 0)
+      (pbad (cat "00_" (rep "1" 52)) 0 9 2)
+      (pbad (cat "00-" (rep "1" 33) (rep "2" 19)) 0 9 35)
+      (pbad (cat "00-" (rep "1" 32) "-" (rep "2" 19)) 0 9 52)
+      (pbad (cat "00-" (rep "1" 31) "x-" (rep "2" 16) "-01") 0 10 34)
+      (pbad (cat "00-A" (rep "1" 31) "-" (rep "2" 16) "-01") 11 10 3)
+      (pbad (cat "00-" (rep "0" 32) "-" (rep "2" 16) "-01") 15 11 3)
+      (pbad (cat "00-" (rep "0" 32) "_") 15 11 3)
+      (pbad (cat "00-" (rep "1" 32) "-" (rep "2" 15) "g-01") 0 12 51)
+      (pbad (cat "00-" (rep "1" 32) "-F" (rep "2" 15) "-01") 11 12 36)
+      (pbad (cat "00-" (rep "1" 32) "-" (rep "0" 16) "-01") 15 13 36)
+      (pbad (cat "00-" (rep "1" 32) "-" (rep "0" 16) "x") 15 13 36)
+      (pbad (cat "00" (ids) "0A") 11 14 54) (pbad (cat "00" (ids) "-1") 15 14 53)
+      (pbad "0" 15 15 1) (pbad "00" 15 15 2) (pbad "00-" 15 15 3) (pbad (cat "00-" (rep "1" 32)) 15 15 35)
+      (pbad (cat "00-" (rep "1" 32) "-") 15 15 36) (pbad (cat "00-" (rep "1" 32) "-" (rep "2" 16)) 15 15 52)
+      (pbad (cat "00" (ids)) 15 15 53) (pbad (cat "00" (ids) "0") 15 15 54)
+      (pbad (cat "00" (ids) "0 ") 15 14 54)
+      (pbad (cat z "0") 15 16 55) (pbad (cat z "-") 15 16 55) (pbad (cat z "-x") 15 16 55)
+      (pbad (cat v1 ".x") 15 16 55) (pbad (cat z " x") 15 16 56) (pbad (cat v1 "\t-") 15 16 56)
+      (pbad (cat v1 "-a\n") 15 17 57) (pbad (cat v1 "-a b") 15 17 58) (pbad (cat v1 "- \tb") 15 17 58)
+      (pbad (cat v1 "-\r\nX: y") 2 17 56) (pbad (cat v1 "-" (chr 127)) 2 17 56) (pbad (cat v1 "-~" (chr 128)) 2 17 57)
+      (pbad (cat z (chr 0)) 15 16 55))))
+
+;; Accepted traceparents: every policy flag alone, and both ends of each range.
+(def- parent-accepts () -> i64
+  (progn
+    (pok (cat "00" (ids) "01") 0 0 1 0 0) (pok (cat "00" (ids) "00") 15 0 0 0 0)
+    (pok (cat "00" (ids) "ff") 0 0 255 0 0) (pok (cat "00" (ids) "02") 0 0 2 0 0)
+    (pok (cat "00" (ids) "9a") 0 0 154 0 0) (pok (cat "00" (ids) "03") 0 0 3 0 0)
+    (pok (cat "00-" (rep "0" 31) "1-" (rep "0" 15) "9-10") 0 0 16 0 0)
+    (pok (cat "00-a" (rep "0" 31) "-f" (rep "0" 15) "-fe") 0 0 254 0 0)
+    (pok (cat "00-A" (rep "0" 31) "-F" (rep "0" 15) "-00") 4 0 0 0 4)
+    (pok (cat "00-1" (rep "0" 31) "-F" (rep "0" 15) "-00") 4 0 0 0 4)
+    (pok (cat "00" (ids) "aF") 4 0 175 0 4) (pok (cat "0B" (ids) "00") 6 11 0 0 6)
+    (pok (cat " \t " "00" (ids) "01") 1 0 1 3 1) (pok (cat "00" (ids) "01" "\t ") 1 0 1 0 1)
+    (pok (cat " 00" (ids) "01 ") 1 0 1 1 1)
+    (pok (cat "01" (ids) "01") 2 1 1 0 2) (pok (cat "fe" (ids) "01") 2 254 1 0 2)
+    (pok (cat "cc" (ids) "01-") 2 204 1 0 2) (pok (cat "cc" (ids) "03-!~") 2 204 3 0 2)
+    (pok (cat " Ab" (ids) "FD-what ") 15 171 253 1 7) (pok (cat "01" (ids) "01-\t") 3 1 1 0 3)))
+
+;; Refused tracestates: list syntax, keys, values, duplicates and limits.
+(def- state-errors () -> i64
+  (progn
+    (sbad "a=b" 16 1 -1) (bad t "a=b" 0 3 33 1 -1) (bad t "a=b" 0 3 -1 1 -1) (bad t "a=b" 0 -1 1 1 -1)
+    (bad t "a=b" 0 32768 1 1 -1)
+    (sbad "" 0 2 0) (sbad " \t" 7 2 2) (bad t "a=b" 0 2 32 3 0) (bad t "a=b,c=d" 0 7 1 4 4)
+    (bad t "a=b" 0 3 0 4 0) (bad t "a=b , C" 1 32767 1 4 6) (bad t "a=b,,c=d" 8 32767 1 4 5)
+    (sbad " a=b" 14 5 0) (sbad "\ta=b" 0 5 0) (sbad "a=b, c=d" 14 5 4) (sbad " " 0 5 0) (sbad " " 8 5 0)
+    (sbad "," 0 18 0) (sbad ",a=b" 7 18 0) (sbad "a=b," 7 18 4) (sbad "a=b,,c=d" 7 18 4) (sbad "a=b, \t,c=d" 7 18 6)
+    (sbad "a=b, " 1 18 5) (sbad " ,a=b" 1 18 1)
+    (sbad "=b" 15 19 0) (sbad "A=b" 15 19 0) (sbad "_=b" 0 19 0) (sbad "@a=b" 0 19 0) (sbad "a=b,-=c" 0 19 4)
+    (sbad "`=b" 0 19 0) (sbad "{=b" 0 19 0) (sbad "/=b" 0 19 0) (sbad ":=b" 0 19 0)
+    (sbad "1a=b" 0 19 0) (sbad "a=b,9=b" 0 19 4)
+    (sbad "aB=c" 15 20 1) (sbad "a =c" 15 20 1) (sbad "a.b=c" 0 20 1) (sbad "a\t=c" 15 20 1) (sbad "1a=b" 15 19 0)
+    (sbad "a+=c" 0 20 1) (sbad "a)=c" 0 20 1) (sbad "a:=c" 0 20 1) (sbad "a^=c" 0 20 1) (sbad "a`=c" 0 20 1)
+    (sbad "a{=c" 0 20 1) (sbad "a@b@c=d" 0 20 3) (sbad "a@b.=d" 0 20 3) (sbad "1a.=b" 0 20 2)
+    (sbad (cat (rep "a" 257) "=b") 0 21 256) (sbad (cat (rep "a" 256) ".") 0 20 256)
+    (sbad (cat (rep "a" 242) "@b=c") 0 21 241) (sbad (cat (rep "1" 242) "@b=c") 0 21 241)
+    (sbad (cat (rep "a" 256) "@b=c") 0 21 241)
+    (sbad (cat (rep "a" 241) "@" (rep "b" 15) "=c") 0 21 256) (sbad (cat "a@" (rep "b" 15) "=c") 0 21 16)
+    (sbad "a" 15 22 1) (sbad "a,b=c" 15 22 1) (sbad "a@b" 0 22 3) (sbad "a@b,c=d" 0 22 3) (sbad "a@" 0 22 2)
+    (sbad "9" 0 22 1) (sbad (rep "a" 256) 0 22 256)
+    (sbad "a@=b" 0 23 2) (sbad "a@1=b" 0 23 2) (sbad "a@@b=c" 0 23 2) (sbad "a@,b=c" 0 23 2) (sbad "a@_=b" 0 23 2)
+    (sbad "a=" 0 24 2) (sbad "a=,b=c" 15 24 2) (sbad "a= " 1 24 2) (sbad "a=\t ,b=c" 1 24 2)
+    (sbad "a=b=c" 15 25 3) (sbad "a==" 0 25 2) (sbad "a=b\tc" 0 25 3) (sbad "a=b\tc" 1 25 3) (sbad "a=b\t\tc" 1 25 3)
+    (sbad "a=b \t =" 1 25 4) (sbad "a=\tb" 1 25 2) (sbad "a=b\t" 0 25 3) (sbad "a=b\r\nX: y" 15 25 3)
+    (sbad (cat "a=b" (chr 127)) 15 25 3) (sbad (cat "a=" (chr 128)) 15 25 2) (sbad (cat "a=b" (chr 0)) 15 25 3)
+    (sbad (cat "a=" (rep "b" 257)) 0 26 258) (sbad (cat "a=" (rep "b" 257)) 1 26 258)
+    (sbad (cat "a=" (rep "b" 256) " ") 0 26 258) (sbad (cat "a=" (rep "b" 256) "=") 0 26 258)
+    (sbad (cat "a=" (rep "b" 256) " c") 1 26 258) (sbad (cat "a=" (rep " " 300) "c") 1 26 258)
+    (sbad (cat "a=" (rep " " 255) "\tc") 1 25 257) (sbad (cat "a=" (rep " " 256) "\tc") 1 26 258)
+    (sbad (cat "a=" (rep " " 257)) 0 26 258)
+    (sbad "a=b " 0 27 3) (sbad "a=b  ,c=d" 14 27 3) (sbad "a= " 0 27 2) (sbad (cat "a=" (rep " " 256)) 0 27 2)
+    (sbad "a=b,a=c" 0 28 4) (sbad "a=b,a==" 15 28 4) (sbad "a=b , a=c" 1 28 6) (sbad "a@b=c,d=e,a@b=f" 0 28 10)
+    (sbad "a=b,ab=c,a=d,a" 0 28 9) (sbad "abc=1,abd=2,ab=3,abcd=4,abc=5" 0 28 24)))
+
+;; Accepted tracestates: exact length limits, leading spaces and each relaxation.
+(def- state-accepts () -> i64
+  (progn
+    (sok "a=b" 0 1 0 3 0) (sok "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE" 0 2 0 39 0)
+    (sok "a0_-*/z9=b" 15 1 0 10 0) (sok "z=!" 0 1 0 3 0) (sok "a= ~}b" 1 1 0 6 0) (sok "a=<>:;+-" 0 1 0 8 0)
+    (sok "fw529a3039@dt=FfAAAAGgAAA" 0 1 1 25 0) (sok "0@a=b,z/@z9_-*/=c,a=d" 0 3 2 21 0)
+    (sok (cat (rep "a" 256) "=b") 0 1 0 258 0) (sok (cat (rep "9" 241) "@" (rep "z" 14) "=b") 0 1 1 258 0)
+    (sok (cat "a=" (rep "b" 256)) 0 1 0 258 0) (sok (cat "a=" (rep " " 255) "b") 0 1 0 258 0)
+    (sok (cat "a=" (rep "b" 256) "  \t ") 1 1 0 258 1)
+    (sok "aa=1,ba=2" 0 2 0 9 0) (sok "a=b,ab=c,b=a,aa=b,a@a=b,aa@a=b,a@aa=b" 0 7 3 37 0)
+    (sok " a=b \t,\tc= d " 1 2 0 8 1) (sok "a=b ,c=d" 1 2 0 7 1) (sok "a=b, c=d" 1 2 0 7 1)
+    (sok "" 8 0 0 0 8) (sok "," 8 0 0 0 8) (sok " " 9 0 0 0 9) (sok ",a=b,,c=d," 8 2 0 7 8)
+    (sok " , a=b , " 9 1 0 3 9) (sok "a=b," 8 1 0 3 8)))
+
+;; Lowercase letter `i`.
+(def- letter ((i i64)) -> str (sub "abcdefghijklmnopqrstuvwxyz" i (fx+ i 1)))
+
+;; `n` members `ka=1,kb=1,...` with unique two-letter keys.
+(def- many ((i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (cat (if (fx> i 0) "," "") "k" (letter (fxmod i 26)) (if (fx< i 26) "" "x") "=1" (many (fx+ i 1) n))))
+
+;; One duplicate of member `i` appended to `n` members must be found from every register.
+(def- dup-each ((n i64) (i i64)) -> i64
+  (if (fx>= i n) 0
+    (let ((s (many 0 n)))
+      (progn
+        (sbad (cat s ",k" (letter (fxmod i 26)) (if (fx< i 26) "" "x") "=2") 0 28 (fx+ (len s) 1))
+        (dup-each n (fx+ i 1))))))
+
+;; Keys of every length 1..40: an equal key is found whatever its value, and a key that
+;; differs in one byte, at any position, is not.
+(def- key-lengths ((n i64) (i i64)) -> i64
+  (cond ((fx> n 40) 0) ((fx>= i n) (key-lengths (fx+ n 1) 0))
+        (t (let ((k (rep "k" n)) (d (cat (rep "k" i) "j" (rep "k" (fx- (fx- n i) 1)))))
+             (progn (sbad (cat k "=1," k "=2") 0 28 (fx+ n 3)) (sok (cat k "=1," d "=1") 0 2 0 (fx+ 5 (fx* n 2)) 0)
+               (item "near key" (find (cat k "=1," d "=2") d 0) 3 (fx+ n 3) n (fx+ (fx* n 2) 4) 1 0 (fx+ (fx* n 2) 5) 0)
+               (key-lengths n (fx+ i 1)))))))
+
+;; 32 members pass, the 33rd is refused before its key, and 31 earlier keys are kept.
+(def- member-limits () -> i64
+  (let* ((s (many 0 32)) (n (len s)))
+    (progn
+      (sok s 0 32 0 n 0) (sbad (cat s ",A") 0 4 (fx+ n 1)) (sbad (many 0 33) 0 4 (fx+ n 1))
+      (dup-each 31 0) (key-lengths 1 0)
+      (sbad (cat "a=1," (rep "," 32000) "a=2") 8 28 32004)
+      (sok (cat (rep "," 32764) "a=1") 8 1 0 3 8) (sbad (rep "," 32768) 8 3 0)
+      (sbad (cat (rep "," 32760) "a=1,a=2") 8 28 32764))))
+
+;; ============================================================================
+;; 3. Arguments, metadata and messages
+;; ============================================================================
+
+;; Every accessor in export order, over any vector.
+(def- accessor ((k i64) (m &i64-vec)) -> i64
+  (case k
+    (0 (tc/trace-meta-rc m)) (1 (tc/trace-meta-err-off m)) (2 (tc/trace-meta-version m))
+    (3 (tc/trace-meta-trace-id-off m)) (4 (tc/trace-meta-parent-id-off m))
+    (5 (tc/trace-meta-trace-flags m)) (6 (tc/trace-meta-sampled m)) (7 (tc/trace-meta-member-count m))
+    (8 (tc/trace-meta-tenant-count m)) (9 (tc/trace-meta-canon-len m)) (10 (tc/trace-meta-flags-seen m))
+    (11 (tc/trace-meta-err-kind m)) (else (tc/trace-meta-random m))))
+
+;; Slot behind each accessor.
+(def- slot-of ((k i64)) -> i64 (if (fx= k 12) 5 k))
+
+;; A success vector whose slot `k` holds `v`; the offset needs a failure status.
+(def- with-slot ((k i64) (v int)) -> !i64-vec
+  (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 (if (fx= k 1) -2 0)) (slot-of k) v))
+
+;; Largest value each accessor returns.
+(def- slot-max ((k i64)) -> i64
+  (case k (0 0) (1 72057594037927935) (2 254) (3 72057594037927935) (4 72057594037927935) (5 255) (6 1)
+    (7 32) (8 32) (9 32767) (10 15) (11 28) (else 255)))
+
+;; Range ends, one past them, 64-bit extremes, wrong status and short vectors.
+(def- accessor-ranges ((k i64)) -> i64
+  (if (fx> k 12) 0
+    (let ((name (cat "accessor " (str k))) (hi (slot-max k)))
+      (progn
+        (ck (cat name " max") (accessor k (with-slot k hi)) (if (fx= k 12) 1 hi))
+        (ck (cat name " min") (accessor k (with-slot k (if (fx= k 0) -14 0))) (if (fx= k 0) -14 0))
+        (ck (cat name " max+1") (accessor k (with-slot k (fx+ hi 1))) -1)
+        (ck (cat name " min-1") (accessor k (with-slot k (if (fx= k 0) -15 -1))) -1)
+        (ck (cat name " INT64_MAX") (accessor k (with-slot k 9223372036854775807)) -1)
+        (ck (cat name " INT64_MIN") (accessor k (with-slot k -9223372036854775808)) -1)
+        (ck (cat name " 2^60") (accessor k (with-slot k 1152921504606846976)) -1)
+        (ck (cat name " short") (accessor k (i64-vec-make 11 0)) -1)
+        (ck (cat name " empty") (accessor k (i64-vec-make 0 0)) -1)
+        (if (or (fx= k 0) (fx= k 11)) 0
+          (ck (cat name " status") (accessor k (i64-vec-set (i64-vec-make 12 0) 0 (if (fx= k 1) 0 -2))) -1))
+        (accessor-ranges (fx+ k 1))))))
+
+;; Bounds refused by all entry points, including a start of -2^60.
+(def- bounds ((b &u8-vec) (st i64) (e i64)) -> i64
+  (let* (((m !i64-vec) (tc/traceparent-validate-into b st e 0 100 (i64-vec-make 12 5)))
+         ((m2 !i64-vec) (tc/tracestate-validate-into b st e 0 100 32 (i64-vec-make 12 5)))
+         ((it !i64-vec) (tc/tracestate-next-member-into b st e st 0 (i64-vec-make 7 5)))
+         ((lk !i64-vec) (tc/tracestate-lookup-into b st e 0 b 0 1 (i64-vec-make 7 5))))
+    (progn
+      (ck "bounds parent" (i64-vec-ref m 0) -1) (ck "bounds parent off" (i64-vec-ref m 1) -1)
+      (ck "bounds state" (i64-vec-ref m2 0) -1) (ck "bounds state kind" (i64-vec-ref m2 11) 1)
+      (yes "bounds iterator" (mall? it 0 7 -1)) (yes "bounds lookup" (mall? lk 0 7 -1))
+      (ck "bounds size" (tc/tracestate-canonical-size b st e 0 100 32) -1)
+      (ck "bounds check" (tc/tracestate-emit-canonical-check b st e 0 100 32 3 100 0) -1)
+      (ck "bounds parent check" (tc/traceparent-emit-canonical-check b st e 0 100 100 0) -1))))
+
+;; Short metadata, reuse after an error, constants and messages.
+(def- arguments () -> i64
+  (let* ((b (bytes "a=b"))
+         ((m !i64-vec) (tc/tracestate-validate-into b 0 3 0 3 32 (tc/tracestate-validate-into b 0 2 0 3 32 (tc/trace-meta-new)))))
+    (progn
+      (bounds b -1 3) (bounds b 2 1) (bounds b 0 4) (bounds b -1152921504606846976 3)
+      (bounds b 1152921504606846975 1152921504606846975) (bounds b 0 1152921504606846975)
+      (bounds b 1152921504606846975 -1152921504606846976) (bounds b 0 -1)
+      (ck "reuse" (tc/trace-meta-rc m) 0) (ck "reuse members" (tc/trace-meta-member-count m) 1)
+      (yes "short parent" (mall? (tc/traceparent-validate-into b 0 3 0 3 (i64-vec-make 11 5)) 0 11 5))
+      (yes "short state" (mall? (tc/tracestate-validate-into b 0 3 0 3 32 (i64-vec-make 11 5)) 0 11 5))
+      (yes "short next" (mall? (tc/tracestate-next-member-into b 0 3 0 0 (i64-vec-make 6 5)) 0 6 5))
+      (yes "short lookup" (mall? (tc/tracestate-lookup-into b 0 3 0 b 0 1 (i64-vec-make 6 5)) 0 6 5))
+      (yes "new" (and (fx= (i64-vec-len (tc/trace-meta-new)) 12) (mall? (tc/trace-meta-new) 0 12 -1)
+                      (fx= (i64-vec-len (tc/tracestate-member-new)) 7) (mall? (tc/tracestate-member-new) 0 7 -1)))
+      (ck "wrapper parent" (tc/traceparent-validate b 0 3 0 3) -5)
+      (ck "wrapper parent ok" (tc/traceparent-validate (bytes (cat "00" (ids) "01")) 0 55 0 55) 0)
+      (yes "valid parent" (tc/traceparent-valid? (bytes (cat "00" (ids) "01")) 0 55 0 55))
+      (yes "invalid parent" (not (tc/traceparent-valid? b 0 3 0 3)))
+      (ck "wrapper state" (tc/tracestate-validate b 0 2 0 3 1) -13) (ck "wrapper ok" (tc/tracestate-validate b 0 3 0 3 1) 0)
+      (yes "valid state" (tc/tracestate-valid? b 0 3 0 3 1)) (yes "invalid state" (not (tc/tracestate-valid? b 0 3 0 3 0)))
+      (ck "flags" (fx+ (tc/FLAG-NONE) (fx+ (fx* 10 (tc/FLAG-ALLOW-OWS)) (fx+ (fx* 100 (tc/FLAG-ALLOW-FUTURE-VERSION))
+        (fx+ (fx* 1000 (tc/FLAG-ALLOW-UPPER-HEX)) (fx* 10000 (tc/FLAG-ALLOW-EMPTY-ELEMENTS)))))) 84210)
+      (ck "limits" (fx+ (tc/TRACE-MAX-LEN) (fx+ (tc/TRACE-MAX-MEMBERS) (tc/TRACEPARENT-LEN))) 32854)
+      (ck "max members" (tc/TRACE-MAX-MEMBERS) 32) (ck "parent len" (tc/TRACEPARENT-LEN) 55)
+      (messages 0) (accessor-ranges 0))))
+
+;; Exact message of every code.
+(def- message ((rc i64)) -> str
+  (at (vec "ok" "bad arguments, bounds, flags, limits or short metadata" "empty field"
+           "max-len, max-members or destination room exceeded" "optional whitespace is not allowed"
+           "invalid or unsupported version" "expected '-'" "invalid trace-id" "invalid parent-id" "invalid trace-flags"
+           "wrong traceparent length or suffix" "empty tracestate member" "invalid tracestate key"
+           "invalid tracestate value" "duplicate tracestate key" "unknown traceparent_checked error") (fx- 0 rc)))
+
+;; Compare messages 0..-15; both neighbours of the range are unknown.
+(def- messages ((rc i64)) -> i64
+  (if (fx< rc -15) (yes "message 1" (equal (tc/trace-err-msg 1) (message -15)))
+    (progn (yes (cat "message " (str rc)) (equal (tc/trace-err-msg rc) (message rc))) (messages (fx- rc 1)))))
+
+;; ============================================================================
+;; 4. Iterator and lookup
+;; ============================================================================
+
+;; Expect one result: key and value spans relative to `st`, tenant, next-pos and rc.
+(def- item ((name str) (o &i64-vec) (st i64) (ko i64) (kl i64) (vo i64) (vl i64) (tn i64) (next i64) (rc i64)) -> i64
+  (progn
+    (ck (cat name " rc") (i64-vec-ref o 6) rc) (ck (cat name " next") (i64-vec-ref o 5) (fx+ st next))
+    (if (fx= rc 0)
+      (progn (ck (cat name " key-off") (i64-vec-ref o 0) (fx+ st ko)) (ck (cat name " key-len") (i64-vec-ref o 1) kl)
+        (ck (cat name " val-off") (i64-vec-ref o 2) (fx+ st vo)) (ck (cat name " val-len") (i64-vec-ref o 3) vl)
+        (ck (cat name " tenant") (i64-vec-ref o 4) tn))
+      (yes (cat name " spans") (mall? o 0 5 -1)))
+    (if (fx> (i64-vec-len o) 7) (ck (cat name " tail") (i64-vec-ref o 7) 77) 0)))
+
+;; Iterate `s` from relative `pos` behind a prefix.
+(def- step ((s str) (pos i64) (f i64)) -> !i64-vec
+  (tc/tracestate-next-member-into (framed s 3 44) 3 (fx+ 3 (len s)) (fx+ 3 pos) f (i64-vec-make 8 77)))
+
+;; Look up `key`, itself surrounded by key bytes.
+(def- find ((s str) (key str) (f i64)) -> !i64-vec
+  (tc/tracestate-lookup-into (framed s 3 97) 3 (fx+ 3 (len s)) f (framed key 2 97) 2 (len key) (i64-vec-make 8 77)))
+
+;; Spans, exhaustion, trailing commas, cursor checks and every status source.
+(def- iteration () -> i64
+  (let ((s " a@b= c , d=ef"))
+    (progn
+      (item "first" (step s 0 1) 3 1 3 5 2 1 8 0) (item "second" (step s 8 1) 3 10 1 12 2 0 14 0)
+      (item "end" (step s 14 1) 3 0 0 0 0 0 14 1)
+      (item "strict trailing" (step "a=b," 3 0) 3 0 0 0 0 0 4 -11) (item "before trailing" (step "a=b," 0 0) 3 0 1 2 1 0 3 0)
+      (item "allowed trailing" (step "a=b," 3 8) 3 0 0 0 0 0 4 1) (item "trailing OWS" (step "a=b, " 3 1) 3 0 0 0 0 0 5 -11)
+      (item "skip empty" (step ",,a=b" 0 8) 3 2 1 4 1 0 5 0) (item "leading empty" (step ",a=b" 0 0) 3 0 0 0 0 0 0 -11)
+      (item "empty" (step "" 0 0) 3 0 0 0 0 0 0 -2) (item "empty allowed" (step "" 0 8) 3 0 0 0 0 0 0 1)
+      (item "OWS" (step " a=b" 0 0) 3 0 0 0 0 0 0 -4) (item "key" (step "a=b,A=c" 3 0) 3 0 0 0 0 0 4 -12)
+      (item "value" (step "a=b=" 0 0) 3 0 0 0 0 0 3 -13) (item "unread tail" (step "a=b,A" 0 0) 3 0 1 2 1 0 3 0)
+      (item "duplicate allowed" (step "a=b,a=c" 3 0) 3 4 1 6 1 0 7 0)
+      (item "max value" (step (cat "a=" (rep "b" 256)) 0 0) 3 0 1 2 256 0 258 0)
+      (item "cursor inside" (step "a=b,c=d" 1 0) -1 0 0 0 0 0 0 -1) (item "cursor flags" (step "a=b" 0 16) -1 0 0 0 0 0 0 -1)
+      (item "cursor before" (step "a=b" -1 0) -1 0 0 0 0 0 0 -1) (item "cursor after" (step "a=b" 4 0) -1 0 0 0 0 0 0 -1)
+      (item "longest" (step (cat (rep "," 32764) "a=b") 0 8) 3 32764 1 32766 1 0 32767 0)
+      (item "too long" (step (rep "," 32768) 0 8) 3 0 0 0 0 0 0 -3) (item "too long end" (step (rep "," 32768) 32768 8) 3 0 0 0 0 0 0 -3)
+      (item "find first" (find "a=b,ab=c,a@b=d" "a" 0) 3 0 1 2 1 0 3 0) (item "find middle" (find "a=b,ab=c,a@b=d" "ab" 0) 3 4 2 7 1 0 8 0)
+      (item "find last" (find "a=b,ab=c, a@b=d " "a@b" 1) 3 10 3 14 1 1 16 0) (item "find none" (find "a=b,ab=c" "b" 0) 3 0 0 0 0 0 8 1)
+      (item "find prefix" (find "abc=1" "ab" 0) 3 0 0 0 0 0 5 1) (item "find longer" (find "ab=1" "abc" 0) 3 0 0 0 0 0 4 1)
+      (item "find same length" (find "ab=1" "ac" 0) 3 0 0 0 0 0 4 1) (item "find case" (find "ab=1" "AB" 0) 3 0 0 0 0 0 4 1)
+      (item "find past ="  (find "a=b" "a=" 0) 3 0 0 0 0 0 3 1)
+      (item "find empty list" (find "," "a" 8) 3 0 0 0 0 0 1 1) (item "find error" (find "a=b,c" "d" 0) 3 0 0 0 0 0 5 -12)
+      (item "find before error" (find "a=b,c" "a" 0) 3 0 1 2 1 0 3 0) (item "find bad value" (find "a=" "a" 0) 3 0 0 0 0 0 2 -13)
+      (item "find trailing" (find "a=b," "d" 0) 3 0 0 0 0 0 4 -11)
+      (item "find at buffer end" (tc/tracestate-lookup-into (bytes "a=b") 0 3 0 (bytes "xa") 1 1 (i64-vec-make 7 5)) 0 0 1 2 1 0 3 0)
+      (item "find empty key" (find "a=b" "" 0) -1 0 0 0 0 0 0 -1) (item "find long key" (find "a=b" (rep "a" 257) 0) -1 0 0 0 0 0 0 -1)
+      (item "find max key" (find (cat (rep "a" 256) "=b") (rep "a" 256) 0) 3 0 256 257 1 0 258 0)
+      (key-span -1 1) (key-span 0 4) (key-span 3 1) (key-span 4 1) (key-span 2 -1)
+      (key-span 1152921504606846975 1) (key-span -1152921504606846976 1) (key-span 1 1152921504606846975))))
+
+;; A key span outside its 3-byte buffer is refused.
+(def- key-span ((off i64) (n i64)) -> i64
+  (yes "key span" (mall? (tc/tracestate-lookup-into (bytes "a=b") 0 3 0 (bytes "aaa") off n (i64-vec-make 7 5)) 0 7 -1)))
+
+;; ============================================================================
+;; 5. Emitters
+;; ============================================================================
+
+;; Emit a traceparent at `wp` of `room` bytes; `want` "" means untouched with `rc`.
+(def- pemit ((s str) (f i64) (room i64) (wp i64) (rc i64) (want str)) -> i64
+  (let* ((n (len s)) (b (framed s 3 48))
+         ((o !u8-vec) (tc/traceparent-emit-canonical-into b 3 (fx+ 3 n) f 32767 (u8-vec-make room 170) wp)))
+    (progn
+      (ck (cat "parent check " s) (tc/traceparent-emit-canonical-check b 3 (fx+ 3 n) f 32767 room wp) rc)
+      (if (fx< rc 0) (yes (cat "parent untouched " s) (all? o 0 room 170))
+        (yes (cat "parent emit " s) (and (text? o wp want 0) (fx= (len want) 55) (all? o 0 wp 170) (all? o (fx+ wp 55) room 170)))))))
+
+;; Emit a tracestate of claimed `size`; the rest is as in `pemit`.
+(def- semit ((s str) (f i64) (size i64) (room i64) (wp i64) (rc i64) (want str)) -> i64
+  (let* ((n (len s)) (b (framed s 3 97))
+         ((o !u8-vec) (tc/tracestate-emit-canonical-into b 3 (fx+ 3 n) f 32767 32 size (u8-vec-make room 170) wp)))
+    (progn
+      (ck (cat "state check " s) (tc/tracestate-emit-canonical-check b 3 (fx+ 3 n) f 32767 32 size room wp) rc)
+      (if (fx< rc 0) (yes (cat "state untouched " s) (all? o 0 room 170))
+        (yes (cat "state emit " s)
+          (and (fx= (tc/tracestate-canonical-size b 3 (fx+ 3 n) f 32767 32) size) (fx= (len want) size)
+               (text? o wp want 0) (all? o 0 wp 170) (all? o (fx+ wp size) room 170)))))))
+
+;; Exact fit, one byte short, cursors, wrong sizes and canonical content.
+(def- emitters () -> i64
+  (let* ((z (cat "00" (ids) "9a")) (big 1152921504606846975))
+    (progn
+      (pemit z 0 55 0 55 z) (pemit z 0 60 5 55 z) (pemit z 0 60 2 55 z) (pemit z 0 54 0 -3 "") (pemit z 0 60 6 -3 "")
+      (pemit z 0 60 60 -3 "") (pemit z 0 60 61 -1 "") (pemit z 0 60 -1 -1 "") (pemit z 16 60 0 -1 "") (pemit z 0 60 big -1 "")
+      (pemit z 0 60 -1152921504606846976 -1 "") (pemit z 16 54 0 -1 "") (pemit (cat "00" (ids) "00") 0 55 0 55 (cat "00" (ids) "00")) (pemit "x" 0 0 0 -3 "") (pemit "x" 0 55 0 -5 "") (pemit "" 0 55 0 -2 "")
+      (pemit (cat " 00-ABCDEFabcdef0123456789" (rep "0" 10) "-B" (rep "0" 15) "-FF\t") 5 57 1 55
+        (cat "00-abcdefabcdef0123456789" (rep "0" 10) "-b" (rep "0" 15) "-ff"))
+      (pemit (cat "ce" (ids) "ff-x") 2 57 1 55 (cat "00" (ids) "01")) (pemit (cat " Fe" (ids) "fE") 15 55 0 55 (cat "00" (ids) "00"))
+      (ck "parent dlen" (tc/traceparent-emit-canonical-check (bytes z) 0 55 0 55 -1 0) -1)
+      (ck "parent max dlen" (tc/traceparent-emit-canonical-check (bytes z) 0 55 0 55 big (fx- big 55)) 55)
+      (ck "parent limit" (tc/traceparent-emit-canonical-check (bytes z) 0 55 0 54 55 0) -3)
+      (semit "a=b" 0 3 3 0 3 "a=b") (semit "a=b" 0 3 6 3 3 "a=b") (semit "a=b" 0 3 6 4 -3 "") (semit "a=b" 0 3 2 0 -3 "")
+      (semit "a=b" 0 3 6 6 -3 "") (semit "a=b" 0 3 6 7 -1 "") (semit "a=b" 0 3 6 -1 -1 "") (semit "a=b" 0 2 6 0 -1 "")
+      (semit "a=b" 0 4 6 0 -1 "") (semit "a=b" 0 -1 6 0 -1 "") (semit "a=b" 0 big 6 0 -3 "") (semit "a=b" 0 3 6 big -1 "")
+      (semit "a=b" 16 3 6 0 -1 "") (semit "a=b" 16 3 2 0 -1 "") (semit "bad" 0 -1 3 0 -1 "") (semit "bad" 0 4 3 0 -3 "") (semit "bad" 0 3 3 0 -12 "") (semit "a=b,a=c" 0 7 9 1 -14 "")
+      (semit " ,\ta=b \t, , c@d= e f ,," 9 12 16 2 12 "a=b,c@d= e f") (semit "a=b, c=d,e=f" 1 11 12 1 11 "a=b,c=d,e=f")
+      (semit "" 8 0 2 2 0 "") (semit " , " 9 0 0 0 0 "") (semit "" 0 0 2 0 -2 "")
+      (ck "size error" (tc/tracestate-canonical-size (bytes "a=b") 0 3 0 2 1) -3)
+      (ck "size limit" (tc/tracestate-canonical-size (bytes "a=b") 0 3 0 3 33) -1)
+      (ck "size limit low" (tc/tracestate-canonical-size (bytes "a=b") 0 3 0 3 -1) -1)
+      (ck "check members" (tc/tracestate-emit-canonical-check (bytes "a=b") 0 3 0 3 33 3 3 0) -1)
+      (ck "check members low" (tc/tracestate-emit-canonical-check (bytes "a=b") 0 3 0 3 -1 4 3 0) -1)
+      (ck "check members before room" (tc/tracestate-emit-canonical-check (bytes "a=b") 0 3 0 3 33 3 2 0) -1)
+      (ck "check member limit" (tc/tracestate-emit-canonical-check (bytes "a=b") 0 3 0 3 0 3 3 0) -3)
+      (ck "check max dlen" (tc/tracestate-emit-canonical-check (bytes "a=b") 0 3 0 3 1 3 big (fx- big 3)) 3))))
+
+;; ============================================================================
+;; 6. Differential digest
+;; ============================================================================
+
+;; Generator state `w`: [0] seed, [1] length, [2] last draw, [3..6] trial, bytes from slot 8.
+;; Draw a value below `n`.
+(def- draw ((w !i64-vec) (n i64)) -> !i64-vec
+  (let ((s (fxand (fx+ (fx* (i64-vec-ref w 0) 1103515245) 12345) 2147483647))) (draw-slot w 0 s n)))
+
+;; Store the new seed in slot 0, then the draw in slot 2.
+(def- draw-slot ((w !i64-vec) (i i64) (s i64) (n i64)) -> !i64-vec
+  (cond ((fx= i 0) (draw-slot (i64-vec-set w 0 s) 2 s n)) (t (i64-vec-set w i (fxmod (fxshr s 12) n)))))
+
+;; Append one byte.
+(def- emit ((w !i64-vec) (c i64)) -> !i64-vec
+  (let ((n (i64-vec-ref w 1))) (i64-vec-set (i64-vec-set w (fx+ 8 n) c) 1 (fx+ n 1))))
+
+;; Append a string.
+(def- emits ((w !i64-vec) (s str) (i i64)) -> !i64-vec
+  (if (fx>= i (len s)) w (emits (emit w (byte s i)) s (fx+ i 1))))
+
+;; Append `n` bytes drawn from alphabet `a`.
+(def- chars ((w !i64-vec) (a str) (n i64)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* (((w1 !i64-vec) (draw w (len a))) (k (i64-vec-ref w1 2))) (chars (emit w1 (byte a k)) a (fx- n 1)))))
+
+;; Draw one string of `xs` and append it.
+(def- pick ((w !i64-vec) (xs (vec str))) -> !i64-vec
+  (let* (((w1 !i64-vec) (draw w (length xs))) (k (i64-vec-ref w1 2))) (emits w1 (at xs k) 0)))
+
+;; A hex field: all zero, with some uppercase, or lowercase.
+(def- hexes ((w !i64-vec) (n i64)) -> !i64-vec
+  (let* (((w1 !i64-vec) (draw w 16)) (k (i64-vec-ref w1 2)))
+    (chars w1 (cond ((fx= k 0) "0") ((fx= k 1) "0A1F") (t "0123456789abcdef")) n)))
+
+;; A traceparent built from near-valid parts.
+(def- gen-parent ((w !i64-vec)) -> !i64-vec
+  (let* (((a !i64-vec) (pick w #("" "" "" "" "" " " "\t" "  ")))
+         ((b !i64-vec) (pick a #("00-" "00-" "00-" "00-" "01-" "fe-" "ff-" "0A-")))
+         ((c !i64-vec) (emit (hexes b 32) 45)) ((d !i64-vec) (emit (hexes c 16) 45)))
+    (pick (hexes d 2) #("" "" "" "" "-" "-ab" ".x" " " "-a b" "\t " "-~\t"))))
+
+;; Draw a length: usually short, sometimes one of the grammar limits.
+(def- draw-len ((w !i64-vec) (short i64)) -> !i64-vec
+  (let* (((a !i64-vec) (draw w 12)) (k (i64-vec-ref a 2)) ((b !i64-vec) (draw a (if (fx= k 0) 9 short))) (j (i64-vec-ref b 2)))
+    (i64-vec-set b 2 (if (fx= k 0) (at #(13 14 15 240 241 242 255 256 257) j) (fx+ j 1)))))
+
+;; Append member `j` of `n`: key, optional unique suffix, value and separator.
+(def- gen-member ((w !i64-vec) (j i64) (n i64)) -> !i64-vec
+  (let* (((a !i64-vec) (pick w #("" "" "" "" "" "" "" "" "" " " "\t" ",")))
+         ((b !i64-vec) (draw a 24)) (any (i64-vec-ref b 2))
+         ((c !i64-vec) (chars b (if (fx= any 0) "ab9_*A" "abz") 1))
+         ((d !i64-vec) (draw-len c 3)) (kl (i64-vec-ref d 2)) ((e !i64-vec) (chars d "abz09_-*/" (fx- kl 1)))
+         ((f !i64-vec) (draw e 6)) (k (i64-vec-ref f 2))
+         ((g !i64-vec) (if (and (fx< n 9) (fx< k 2)) f (emit (emit f (fx+ 97 (fxmod j 26))) (fx+ 97 (fx/ j 26)))))
+         ((h !i64-vec) (if (and (fx< n 9) (fx= k 5))
+                         (let* (((x !i64-vec) (draw-len g 14)) (sl (i64-vec-ref x 2))) (chars (emits x "@s" 0) "a0_-*/" (fx- sl 1))) g))
+         ((q !i64-vec) (draw-len (emit h 61) 6)) (vl (i64-vec-ref q 2)))
+    (pick (chars q "aZ ~!09;:b" vl) #("" "" "" "" "" "" "" "" " " "\t" "  "))))
+
+;; A list of `n` members, sometimes with a trailing comma.
+(def- gen-state ((w !i64-vec) (j i64) (n i64)) -> !i64-vec
+  (if (fx>= j n) (pick w #("" "" "" "" "" "" "" "" "" ","))
+    (gen-state (gen-member (if (fx> j 0) (emit w 44) w) j n) (fx+ j 1) n)))
+
+;; Bytes at the edge of some character class.
+(def- edges () -> (vec i64)
+  #(0 9 13 32 33 43 44 45 47 48 57 58 61 64 65 70 71 95 96 97 102 103 122 123 126 127 128 255))
+
+;; Sometimes replace one byte, and sometimes cut the text.
+(def- mutate ((w !i64-vec)) -> !i64-vec
+  (let* ((n (i64-vec-ref w 1)) ((a !i64-vec) (draw w 4)) (k (i64-vec-ref a 2))
+         ((b !i64-vec) (draw a (fx+ n 1))) (p (i64-vec-ref b 2)) ((c !i64-vec) (draw b 28)) (v (i64-vec-ref c 2))
+         ((d !i64-vec) (draw c 8)) (cut (i64-vec-ref d 2)))
+    (patch d (if (and (fx= k 0) (fx< p n)) (fx+ 8 p) 7) (at (edges) v) (if (fx= cut 0) p n))))
+
+;; Store one byte at slot `i` (7 is unused) and the text length.
+(def- patch ((w !i64-vec) (i i64) (v i64) (n i64)) -> !i64-vec (i64-vec-set (i64-vec-set w i v) 1 n))
+
+;; Mix one value into a 29-bit digest.
+(def- mix ((h i64) (v i64)) -> i64 (fxand (fx+ (fx* h 33) (fx+ v 19)) 536870911))
+
+;; Mix m[i..n).
+(def- mix-vec ((m &i64-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (mix-vec m (fx+ i 1) n (mix h (i64-vec-ref m i)))))
+
+;; Mix b[i..n).
+(def- mix-bytes ((b &u8-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (mix-bytes b (fx+ i 1) n (mix h (u8-vec-ref b i)))))
+
+;; Copy the generated text after `st` sentinels.
+(def- text-of ((w &i64-vec) (i i64) (st i64) (o !u8-vec)) -> !u8-vec
+  (if (fx>= i (i64-vec-ref w 1)) o (text-of w (fx+ i 1) st (u8-vec-set o (fx+ st i) (i64-vec-ref w (fx+ 8 i))))))
+
+;; Mix every iterator result, then lookups of the last key and of its prefix.
+(def- walk ((b &u8-vec) (s i64) (e i64) (pos i64) (f i64) (ko i64) (kl i64) (o !i64-vec) (h i64)) -> i64
+  (let* (((r !i64-vec) (tc/tracestate-next-member-into b s e pos f o)) (h1 (mix-vec r 0 7 h)))
+    (if (fx= (i64-vec-ref r 6) 0)
+      (let ((k (i64-vec-ref r 0)) (n (i64-vec-ref r 1)) (next (i64-vec-ref r 5))) (walk b s e next f k n r h1))
+      (let* (((x !i64-vec) (tc/tracestate-lookup-into b s e f b ko kl r)) (h2 (mix-vec x 0 7 h1)))
+        (mix-vec (tc/tracestate-lookup-into b s e f b ko (fx- kl 1) x) 0 7 h2)))))
+
+;; Generate trial `i`: its text, then flags, start and the odds of each limit in slots 3..6.
+(def- trial ((i i64) (w !i64-vec)) -> !i64-vec
+  (let* ((state (fx= (fxand i 1) 1)) ((a !i64-vec) (draw (i64-vec-set w 0 (fx+ (fx* i 7919) 12345)) 16)) (f (i64-vec-ref a 2))
+         ((b !i64-vec) (draw a 16)) (big (i64-vec-ref b 2)) ((c !i64-vec) (draw b 5)) (few (i64-vec-ref c 2)))
+    (limits (mutate (if state (gen-state c 0 (if (fx= big 0) (fx+ 30 few) few)) (gen-parent c))) f)))
+
+;; Draw max-len, max-members, start and the sentinel byte.
+(def- limits ((w !i64-vec) (f i64)) -> !i64-vec
+  (let* ((n (i64-vec-ref w 1)) ((e !i64-vec) (draw w 8)) (lim (i64-vec-ref e 2))
+         ((g !i64-vec) (draw e (fx+ n 2))) (l (i64-vec-ref g 2)) ((j !i64-vec) (draw g 48)) (mk (i64-vec-ref j 2))
+         ((k !i64-vec) (draw j 4)) (st (i64-vec-ref k 2)) ((q !i64-vec) (draw k 28)))
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set q 3 f) 4 (if (fx= lim 0) l 32767)) 5 (if (fx< mk 6) mk 32)) 6 st)))
+
+;; Digest of a generated trial over metadata, iterator, lookups, canonical size and bytes.
+(def- measure ((state bool) (w &i64-vec)) -> i64
+  (let* ((n (i64-vec-ref w 1)) (st (i64-vec-ref w 6)) (pad (at (edges) (i64-vec-ref w 2))))
+    (results state (text-of w 0 st (u8-vec-make (fx+ (fx+ st n) 3) pad)) st n
+      (i64-vec-ref w 3) (i64-vec-ref w 4) (i64-vec-ref w 5))))
+
+;; Digest of every result for one generated field.
+(def- results ((state bool) (b &u8-vec) (st i64) (n i64) (f i64) (ml i64) (mm i64)) -> i64
+  (let* ((e (fx+ st n)) ((m !i64-vec) (run state b st n f ml mm (i64-vec-make 13 77)))
+         (h (mix-vec m 0 13 0)) (rc (i64-vec-ref m 0)) (cl (i64-vec-ref m 9)))
+    (if (not state)
+      (mix-bytes (tc/traceparent-emit-canonical-into b st e f ml (u8-vec-make 59 170) 2) 0 59 h)
+      (let* ((sz (tc/tracestate-canonical-size b st e f ml mm))
+             (h1 (mix (walk b st e st f 0 0 (i64-vec-make 7 0) h) sz)) (room (fx+ sz 4)))
+        (if (fx< rc 0) h1
+          (mix-bytes (tc/tracestate-emit-canonical-into b st e f ml mm cl (u8-vec-make room 170) 2) 0 room h1))))))
+
+;; Digest of trials [i..n); slot 1 of `w` is 0 before each one.
+(def- trials ((i i64) (n i64) (w !i64-vec) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* (((x !i64-vec) (trial i w)) (d (measure (fx= (fxand i 1) 1) x))) (trials (fx+ i 1) n (i64-vec-set x 1 0) (mix h d)))))
+
+;; Digest of trials [i..n), also used to bisect a difference from the reference.
+(def digest ((i i64) (n i64)) -> i64 (trials i n (i64-vec-make 20000 0) 0))
+
+;; ============================================================================
+;; 7. Allocation and early-refusal probes
+;; ============================================================================
+
+;; A vector with status `rc` whose other slots all hold `v`.
+(def- foreign ((rc int) (v int)) -> !i64-vec (i64-vec-set (flood (i64-vec-make 12 0) 1 v) 0 rc))
+
+;; Store `v`, possibly outside 61 bits, in m[i..12).
+(def- flood ((m !i64-vec) (i i64) (v int)) -> !i64-vec
+  (if (fx>= i 12) m (flood (i64-vec-set m i v) (fx+ i 1) v)))
+
+;; Real, short and foreign metadata. Slots behind a good status reach every range check.
+(def- metas () -> (vec i64-vec)
+  (let ((mx 9223372036854775807) (mn -9223372036854775808) (big 1152921504606846976)
+        (p (bytes (cat "00" (ids) "03"))) (s (bytes "a@b=c,d=e")))
+    (vec (run nil p 0 55 0 55 0 (tc/trace-meta-new)) (run t s 0 9 0 9 2 (tc/trace-meta-new))
+         (run t s 0 8 0 9 2 (tc/trace-meta-new)) (i64-vec-make 11 mx) (foreign 0 mx) (foreign 0 mn) (foreign 0 big)
+         (foreign -2 mx) (foreign -2 mn) (foreign -2 big) (foreign mx 0) (foreign mn 0) (foreign big 0))))
+
+;; Accepted and refused traceparents, one per policy and per kind of failure.
+(def- parents () -> (vec u8-vec)
+  (let ((z (cat "00" (ids) "01")))
+    (vec (bytes z) (bytes (cat " " z "\t")) (bytes (cat "Ab" (ids) "FD-what ")) (bytes (cat z "-")) (bytes "00-")
+         (bytes "zz") (bytes "") (bytes (cat "00-" (rep "0" 40))))))
+
+;; Accepted and refused tracestates, one per policy and per kind of failure.
+(def- states () -> (vec u8-vec)
+  (vec (bytes "a=b,c@d=e") (bytes " a= b , ,c=d ") (bytes (many 0 33)) (bytes "a=b,a=c") (bytes "a=b,") (bytes "A=b")
+       (bytes "a=\tb") (bytes "")))
+
+;; Start of probe round `n`: one round in 16 passes -2^60.
+(def- start-of ((n i64)) -> i64 (if (fx= (fxand n 15) 15) -1152921504606846976 0))
+
+;; Policy of probe round `n`: strict, everything allowed, or an unknown bit.
+(def- flags-of ((n i64)) -> i64
+  (cond
+    ((fx= (fxand n 31) 16) 16)
+    ((fx= (fxand n 8) 0) 0)
+    (t 15)))
+
+;; One call of scalar export `k`: 0..12 accessors, 13..20 constants, then the rest.
+(def- scalar ((k i64) (n i64) (ms (vec i64-vec)) (ps (vec u8-vec)) (ss (vec u8-vec))) -> i64
+  (let* ((p (at ps (fxand n 7))) (s (at ss (fxand n 7))) (e (u8-vec-len s)) (f (flags-of n)) (st (start-of n)))
+    (case k
+      (13 (tc/FLAG-NONE)) (14 (tc/FLAG-ALLOW-OWS)) (15 (tc/FLAG-ALLOW-FUTURE-VERSION)) (16 (tc/FLAG-ALLOW-UPPER-HEX))
+      (17 (tc/FLAG-ALLOW-EMPTY-ELEMENTS)) (18 (tc/TRACE-MAX-LEN)) (19 (tc/TRACE-MAX-MEMBERS)) (20 (tc/TRACEPARENT-LEN))
+      (21 (len (tc/trace-err-msg (fx- 1 (fxand n 15)))))
+      (22 (tc/traceparent-emit-canonical-check p st (u8-vec-len p) f 99 (fx+ 50 (fxand n 31)) (fx- (fxand n 3) 1)))
+      (23 (tc/tracestate-canonical-size s st e f 32767 32))
+      (24 (tc/tracestate-emit-canonical-check s st e f 32767 32 9 (fxand n 15) (fx- (fxand n 3) 1)))
+      (else (accessor k (at ms (fxmod n 13)))))))
+
+;; `n` calls of a scalar export.
+(def- spin-scalar ((k i64) (n i64) (ms (vec i64-vec)) (ps (vec u8-vec)) (ss (vec u8-vec)) (acc i64)) -> i64
+  (if (fx<= n 0) acc (spin-scalar k (fx- n 1) ms ps ss (fx+ acc (scalar k n ms ps ss)))))
+
+;; `n` calls of the traceparent (25) or tracestate (26) validator over one vector.
+(def- spin-meta ((k i64) (n i64) (ps (vec u8-vec)) (ss (vec u8-vec)) (m !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((b (at (if (fx= k 25) ps ss) (fxand n 7))) (e (u8-vec-len b)) (f (flags-of n)) (st (start-of n))
+           ((r !i64-vec) (if (fx= k 25) (tc/traceparent-validate-into b st e f 99 m)
+                           (tc/tracestate-validate-into b st e f 32767 32 m)))
+           (rc (i64-vec-ref r 0)))
+      (spin-meta k (fx- n 1) ps ss r (fx+ acc rc)))))
+
+;; `n` calls of the iterator (27) or the lookup (28) over one vector.
+(def- spin-item ((k i64) (n i64) (ss (vec u8-vec)) (o !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((b (at ss (fxand n 7))) (e (u8-vec-len b)) (f (flags-of n)) (st (start-of n))
+           ((r !i64-vec) (if (fx= k 27) (tc/tracestate-next-member-into b st e (if (fx= (fxand n 32) 0) st (fxand n 3)) f o)
+                           (tc/tracestate-lookup-into b st e f (at ss 0) 4 (fxand n 3) o)))
+           (rc (i64-vec-ref r 6)))
+      (spin-item k (fx- n 1) ss r (fx+ acc rc)))))
+
+;; `n` calls of the traceparent (29) or tracestate (30) emitter over one buffer.
+(def- spin-emit ((k i64) (n i64) (ps (vec u8-vec)) (ss (vec u8-vec)) (o !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((b (at (if (fx= k 29) ps ss) (fxand n 7))) (e (u8-vec-len b)) (f (flags-of n)) (st (start-of n))
+           (wp (fx- (fxand (fxshr n 4) 3) 1))
+           ((r !u8-vec) (if (fx= k 29) (tc/traceparent-emit-canonical-into b st e f 99 o wp)
+                          (tc/tracestate-emit-canonical-into b st e f 32767 32 (if (fx= (fxand n 7) 1) 8 9) o wp)))
+           (c (u8-vec-ref r 0)))
+      (spin-emit k (fx- n 1) ps ss r (fx+ acc c)))))
+
+;; `n` calls of non-allocating export `k` (0..30). The set-up and the result do not depend on
+;; `n`, so the runner requires equal ALLOC_BYTES for 1000 and 9000 rounds.
+(def gc-probe ((k i64) (n i64)) -> i64 (if (fx= (probe k n) 1234567) 1 0))
+
+;; Sum of the results of `n` calls of export `k`.
+(def- probe ((k i64) (n i64)) -> i64
+  (let ((ms (metas)) (ps (parents)) (ss (states)))
+    (cond ((fx< k 25) (spin-scalar k n ms ps ss 0)) ((fx< k 27) (spin-meta k n ps ss (i64-vec-make 12 0) 0))
+          ((fx< k 29) (spin-item k n ss (i64-vec-make 7 0) 0)) (t (spin-emit k n ps ss (u8-vec-make 57 0) 0)))))
+
+;; One round of refusals that must not read the field: 1 MiB inputs over max-len, bad
+;; arguments, and destinations too small for a valid 16 KiB list.
+(def- refuse ((n i64) (big &u8-vec) (list16 &u8-vec) (m !i64-vec) (o !i64-vec) (d !u8-vec) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let* ((e (u8-vec-len big)) (l (u8-vec-len list16))
+           ((m1 !i64-vec) (tc/traceparent-validate-into big 0 e 15 32767 m)) (a (i64-vec-ref m1 0))
+           ((m2 !i64-vec) (tc/tracestate-validate-into big 0 e 15 32767 32 m1)) (b (i64-vec-ref m2 0))
+           ((m3 !i64-vec) (tc/tracestate-validate-into list16 0 l 16 32767 32 m2)) (c (i64-vec-ref m3 0))
+           ((m4 !i64-vec) (tc/tracestate-validate-into list16 0 l 0 32767 33 m3)) (g (i64-vec-ref m4 0))
+           ((m5 !i64-vec) (tc/tracestate-validate-into list16 0 l 0 (fx- l 1) 32 m4)) (h (i64-vec-ref m5 0))
+           ((o1 !i64-vec) (tc/tracestate-next-member-into big 0 e 0 8 o)) (i (i64-vec-ref o1 6))
+           ((o2 !i64-vec) (tc/tracestate-lookup-into big 0 e 8 big 0 1 o1)) (j (i64-vec-ref o2 6))
+           (q (tc/tracestate-canonical-size big 0 e 15 32767 32))
+           (r (tc/tracestate-emit-canonical-check list16 0 l 0 32767 32 l (fx- l 1) 0))
+           (s (tc/tracestate-emit-canonical-check list16 0 l 0 32767 32 l l -1))
+           ((d1 !u8-vec) (tc/tracestate-emit-canonical-into list16 0 l 0 32767 32 l d 0))
+           ((d2 !u8-vec) (tc/traceparent-emit-canonical-into big 0 e 15 32767 d1 0)) (z (u8-vec-ref d2 0)))
+      (refuse (fx- n 1) big list16 m5 o2 d2
+        (fx+ acc (fx+ (fx+ (fx+ a b) (fx+ c g)) (fx+ (fx+ (fx+ h i) (fx+ j q)) (fx+ (fx+ r s) z))))))))
+
+;; Longest strict list: 32 members of 256 key and 256 value bytes, all keys nearly equal.
+(def- longest ((i i64)) -> str
+  (if (fx>= i 32) ""
+    (cat (if (fx> i 0) "," "") (rep "k" 254) (letter (fxmod i 26)) (if (fx< i 26) "a" "b") "=" (rep "v" 256) (longest (fx+ i 1)))))
+
+;; `n` rounds of `refuse`; the runner compares the time of 0 and many rounds.
+(def early-probe ((n i64)) -> str
+  (let ((b (bytes (longest 0))))
+    (if (fx= (refuse n (u8-vec-make 1048576 44) b (tc/trace-meta-new) (tc/tracestate-member-new) (u8-vec-make 54 0) 0) (fx* n -24))
+      "TRACE_EARLY_OK" (error "early refusal status"))))
+
+;; Run every table, the reference digest and one round of each probe.
+(def main () -> str
+  (progn
+    (parent-errors) (parent-accepts) (state-errors) (state-accepts) (member-limits) (arguments) (iteration) (emitters)
+    (let ((s (longest 0))) (sok s 0 32 0 16447 0))
+    (ck "oracle digest" (digest 0 120000) 524820899) (early-probe 1) (gc-probe 0 13)
+    "TRACEPARENT_CHECKED_OK ALL_TESTS_PASSED"))
