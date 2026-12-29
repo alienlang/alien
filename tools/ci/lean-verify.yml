@@ -11,13 +11,15 @@
 #     `docs-fast` instead. While GitHub queue-depth-1 may coalesce pending `main` runs without cancelling an in-progress
 #     `main` run, `lean-provenance-gate` compares directly against the newest green `multi-target.yml` `push` ancestor on
 #     `main` (fail-closed once any green run exists).
-#   - This workflow runs the full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) on a 4h schedule
+#   - This workflow runs the full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) once a day
 #     on `main`, `v*` release tags, proof-touching PRs, and manual `workflow_dispatch`,
 #     alongside an independent cold Stage-0 bootstrap (`cold-bootstrap-lean`). It pins one immutable ancestor
 #     base SHA per run in `bootstrap-lean-tools`, never cancels an in-progress `main`, tag, schedule, or
 #     dispatch run, and fails `lean-summary` closed unless `bootstrap-lean-tools`, `cold-bootstrap-lean`, all
 #     30/30 `lean-verify` shards, one shard plan that all 30 computed alike, and independent warm == cold SHA-256
 #     identity across every executable in `build/` all succeed.
+#   - The daily run is a matter of cost: a full run took 40 runner hours and outlasted the 4 hours between two runs. Go back
+#     to every 4 hours once a full run costs less than about 800 runner minutes.
 #   - Release gate (enforced fail-closed by `.github/workflows/release.yml`): BOTH `Multi-Target CI` and
 #     `Lean Verification` (30/30 shards + warm == cold provenance) MUST be green on the exact release SHA
 #     before any release cut.
@@ -40,7 +42,7 @@ on:
       - 'tools/ci/lean_shard_costs.txt'
       - 'lib/audit_mods/shard_plan.aln'
   schedule:
-    - cron: '17 */4 * * *'
+    - cron: '17 6 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -65,6 +67,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -74,13 +81,17 @@ jobs:
         shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         run: |
           set -euo pipefail
+          # A fetch that stays below 100 bytes/s for 120 s ends. The third failure fails the step.
+          fetch() { git fetch "$@" || { sleep 15; git fetch "$@"; } || { sleep 15; git fetch "$@"; }; }
           if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
-            git fetch --no-tags --depth=1 origin "$BASE"
+            fetch --no-tags --depth=1 origin "$BASE"
             base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
           else
-            git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+            fetch --no-tags --depth=2 origin "$GITHUB_SHA"
             base=$(git rev-parse --verify 'HEAD~1^{commit}')
           fi
           echo "base_sha=$base" >> "$GITHUB_OUTPUT"
@@ -88,8 +99,33 @@ jobs:
 
       - name: Install build tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang llvm zstd
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential clang llvm zstd
 
       - name: Restore compiler seed cache
         id: seed
@@ -171,13 +207,43 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           persist-credentials: false
 
       - name: Install C compiler
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential
 
       - name: Cold Stage-0 C VM bootstrap, Stage-2 == Stage-3 & full build/ executables digest
         shell: bash
@@ -222,6 +288,11 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # End a fetch that stays below 100 bytes/s for 120 s; the action makes up to three tries. A packing server sends only
+        # 5 bytes every 5 s, so the time must cover its packing too: a whole healthy fetch of one commit took at most 45 s.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         with:
           persist-credentials: false
 
@@ -253,8 +324,33 @@ jobs:
           ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential zstd iproute2 clang lld
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential zstd iproute2 clang lld
           echo 'MLM_REQUIRE_NATIVE=1' >> "$GITHUB_ENV"
           # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor by default,
           # blocking `unshare -Urn` in `verify-aliennet` (`run_aliennet_flow_exec_test`).
@@ -302,13 +398,17 @@ jobs:
         shell: bash
         env:
           BASE: ${{ needs.bootstrap-lean-tools.outputs.base_sha }}
+          GIT_HTTP_LOW_SPEED_LIMIT: 100
+          GIT_HTTP_LOW_SPEED_TIME: 120
         run: |
           set -euo pipefail
           if [[ ! "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
             echo "FAIL: invalid pinned base_sha from bootstrap-lean-tools: '$BASE'" >&2
             exit 1
           fi
-          git fetch --no-tags --depth=1 origin "$BASE"
+          # A fetch that stays below 100 bytes/s for 120 s ends. The third failure fails the step.
+          fetch() { git fetch "$@" || { sleep 15; git fetch "$@"; } || { sleep 15; git fetch "$@"; }; }
+          fetch --no-tags --depth=1 origin "$BASE"
           base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
           if [ "$base" != "$BASE" ]; then
             echo "FAIL: fetched base '$base' != expected '$BASE'" >&2
@@ -486,6 +586,33 @@ jobs:
               END { exit !(n == 1 ? seen == 0 : seen == 1 && good == 1) }
             ' "$4"
           }
+          # The strict Git audit in verify-os-whole-access needs every commit since main, and the checkout has only one. That target
+          # runs in a copy of the workspace with all commits and trees, but no old files, so the other targets of the shard see the
+          # checkout as it is. The audit redoes every merge and cannot fetch: redo them here first, with the same bases, parents and
+          # options and without the attributes of the work tree, which loads the files that they need. If anything of this fails,
+          # the target fails.
+          copy_with_history() {
+            local base left others right tree opts deep=()
+            cp -a . "$1" && cd "$1" || return
+            export GIT_HTTP_LOW_SPEED_LIMIT=100 GIT_HTTP_LOW_SPEED_TIME=120
+            [ "$(git rev-parse --is-shallow-repository)" != true ] || deep=(--unshallow)
+            set -- -q --no-tags --filter=blob:none "${deep[@]}" origin '+refs/heads/main:refs/remotes/origin/main' "$GITHUB_SHA"
+            git fetch "$@" || { sleep 15; git fetch "$@"; } || { sleep 15; git fetch "$@"; } || return
+            base=$(git merge-base refs/remotes/origin/main HEAD) || return
+            # Attributes come from the empty tree: the audit uses a bare repository without any.
+            export GIT_ATTR_SOURCE GIT_ATTR_NOSYSTEM=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+            GIT_ATTR_SOURCE=$(git hash-object -t tree /dev/null) || return
+            git rev-list --merges --parents "$base..HEAD" | while read -r _ left others; do
+              opts=(--write-tree --allow-unrelated-histories --no-messages --name-only)
+              [[ "$others" != *' '* ]] || opts+=(-Xno-renames)
+              for right in $others; do
+                tree=$(git -c core.attributesFile=/dev/null -c merge.renames=true -c diff.renames=true -c merge.conflictStyle=merge \
+                  merge-tree "${opts[@]}" "$left" "$right") || [ $? -eq 1 ] || exit 1
+                left=$(git -c user.name=ci -c user.email=ci@example.com commit-tree -p "$left" -p "$right" -m merge \
+                  "${tree%%$'\n'*}") || exit 1
+              done
+            done
+          }
           ITEM_LOG="$RUNNER_TEMP/lean-item-$SHARD.log"
           for item in "${SHARD_ITEMS[@]}"; do
             read -r tgt slice slices suite <<< "$item"
@@ -497,8 +624,18 @@ jobs:
             fi
             t0=$SECONDS
             echo "::group::[shard $SHARD/$NUM_SHARDS] make $label"
+            dir=.
+            if [ "$tgt" = verify-os-whole-access ]; then
+              dir="$RUNNER_TEMP/with-history"
+              if ! (copy_with_history "$dir"); then
+                echo "[FAIL] $label: no copy of the workspace with the history for its Git audit" >&2
+                FAILED+=("$label")
+                echo "::endgroup::"
+                continue
+              fi
+            fi
             # `pipefail` is on, so the status is that of make.
-            if ! env "${slice_env[@]}" UPDATE_BENCH_DOCS=0 make -- "$tgt" VERIFY_JOBS=4 2>&1 | tee "$ITEM_LOG"; then
+            if ! (cd "$dir" && env "${slice_env[@]}" UPDATE_BENCH_DOCS=0 make -- "$tgt" VERIFY_JOBS=4) 2>&1 | tee "$ITEM_LOG"; then
               echo "[FAIL] $label ($(( SECONDS - t0 ))s)" >&2
               FAILED+=("$label")
             elif receipt_ok "$slice" "$slices" "$suite" "$ITEM_LOG"; then
@@ -616,7 +753,33 @@ jobs:
 
           # Independently extract EVERY executable in build/ from linux-x64-build.tar.zst, assert
           # exact inventory match against cold-bootstrap-lean, and verify every SHA-256 digest.
-          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install zstd
           tar --zstd -xf warm-build/linux-x64-build.tar.zst -C warm-build build/
           (cd warm-build && find build -maxdepth 1 -type f -executable -printf 'build/%f\n' | LC_ALL=C sort) > warm-bins.txt
           awk '{print $2}' cold-sha/cold-lean-x64.sha256 | LC_ALL=C sort > cold-bins.txt
