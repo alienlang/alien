@@ -14,6 +14,7 @@
 (import dw.format :as f)
 (import dw.storage :as ds)
 (import dw.aql :as aql)
+(import dw.ref_eval :as rv)
 (import db.dw_bridge :as br)
 (import dw.db_cdc_actor :as cdc)
 (import privacy.policy :as pol)
@@ -170,21 +171,25 @@
       (chk "a start that loses a race for a commit looks again and writes nothing" (and (equal r "") (equal old "[10,10]") (equal r2 "") (equal rows "[10,406]") (fx= v2 (fx+ v 1))))
       (chk "a start that loses the race for a new table twice does too" (and (equal r3 "") (equal r4 "") (equal (on-disk w) "[10,406]") (fx= (version w) 1)))))))
 
-;; Rows whose ids fall while their row keys rise, or with ids that are texts, in files of another codec. Nothing can be written, and the rows are equal.
-(def- id-of ((typ sym) (i i64)) -> dbt/DbVal (if (eq typ 'text) (dbt/DbText (cat "id " (str (fxmod (fx* i 37) 101)))) (dbt/DbInt (fx- 1000 i))))
-(def- id-fill ((x st/DbSnap) (typ sym) (i i64) (n i64) (v i64)) -> st/DbSnap
-  (if (fx> i n) x (id-fill (ok-snap (st/db-snap-put x 1 (dbt/make-dbrow i (vec (id-of typ i) (dbt/DbInt (if (fx= i 50) v 1)))))) typ (fx+ i 1) n v)))
-(def- id-snap ((typ sym) (v i64)) -> st/DbSnap
+;; Rows whose ids fall while their row keys rise, or with ids that are texts. The files have them in the opposite order of the snapshot. The id is the
+;; second column. The first one rises with the row keys beside texts, and has each value many times beside integers. Nothing can be written.
+(def- id-of ((typ sym) (i i64)) -> dbt/DbVal (if (eq typ 'text) (dbt/DbText (cat "id " (str (fxmod (fx* i 37) 101)))) (dbt/DbInt (fx- 100000 i))))
+(def- id-fill ((x st/DbSnap) (typ sym) (i i64) (n i64) (at-i i64) (v i64)) -> st/DbSnap
+  (if (fx> i n) x (id-fill (ok-snap (st/db-snap-put x 1 (dbt/make-dbrow i (vec (dbt/DbInt (if (fx= i at-i) v (if (eq typ 'text) i (fxmod (fx* i 7) 50)))) (id-of typ i))))) typ (fx+ i 1) n at-i v)))
+;; n rows, and v in the row with row key at-i.
+(def- id-snap ((typ sym) (n i64) (at-i i64) (v i64)) -> st/DbSnap
   (let ((x (id-fill (ok-snap (st/db-create-table (st/db-empty-snap "0123456789abcdef")
-                      (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" typ nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'full))) typ 1 100 v)))
+                      (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "v" 'i64 nil "") (dbt/make-coldef "id" typ nil "")) nil 'full))) typ 1 n at-i v)))
     (st/make-dbsnap (st/dbsnap-db-uuid x) 11 11 (st/dbsnap-tables x) (st/dbsnap-name-to-id x))))
-(def- other-order ((w str) (typ sym)) -> bool (!io !fs !fs-ro !try !actors)
-  (let* ((_w (sys-mkdir (cat w "/wh"))) (x (id-snap typ 1)) (r (start-snap w x 1)) (lock (cat w "/wh/t/.commit.flock")) (tbl (br/htapview-dw-table (th/ok-or-err (br/htap-open-grid x 1))))
-         (c (why (ds/dw-commit-cdc-compact! (cat w "/wh") (cat w "/wh/t") (f/LOCK-MODE-M2) 1 (cl/dwtable-stripes tbl) (f/CODEC-NONE) t 7 1 11))) (_m (sys-rename lock (cat w "/lock"))) (_d (sys-mkdir lock)) (r2 (start-snap w x 1)) (bad (start-snap w (id-snap typ 2) 1)))
-    (chk (cat "ids of type " (str typ) " in another order than the row keys: equal rows start where nothing can be written, others don't")
-         (and (equal r "") (equal c "") (equal r2 "") (not (equal bad "")) (fx= (version w) 2) (equal (on-disk w) "[100,100]")))))
+;; The first and the last rows are in different stripes when n is above 65,536, so a row changed at each end shows that all of them are compared.
+(def- other-order ((w str) (typ sym) (n i64)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((_w (sys-mkdir (cat w "/wh"))) (x (id-snap typ n 0 0)) (r (start-snap w x 1)) (lock (cat w "/wh/t/.commit.flock")) (tbl (br/htapview-dw-table (th/ok-or-err (br/htap-open-grid x 1))))
+         (c (why (ds/dw-commit-cdc-compact! (cat w "/wh") (cat w "/wh/t") (f/LOCK-MODE-M2) 1 (cl/dwtable-stripes (cl/dw-build-table-from-rows (sc/dw-sbbf-make-table) (cl/dwtable-schema tbl) (sc/dw-pvec-from-list (reverse (rv/dw-table->rows tbl))) 0)) (f/CODEC-LZ4) t 7 1 11))) (_m (sys-rename lock (cat w "/lock"))) (_d (sys-mkdir lock))
+         (r2 (start-snap w x 1)) (first (start-snap w (id-snap typ n 1 99) 1)) (last (start-snap w (id-snap typ n n 99) 1)))
+    (chk (cat (str n) " rows, ids of type " (str typ) " in another order than the row keys: equal rows start where nothing can be written, others don't")
+         (and (equal r "") (equal c "") (equal r2 "") (not (equal first "")) (not (equal last "")) (fx= (version w) 2)))))
 (def- other-orders ((w str)) -> bool (!io !fs !fs-ro !try !actors)
-  (let* ((a (cat w "/a")) (b (cat w "/b")) (_a (sys-mkdir a)) (_b (sys-mkdir b))) (all-ok (list (other-order a 'i64) (other-order b 'text)))))
+  (let* ((a (cat w "/a")) (b (cat w "/b")) (c (cat w "/c")) (_a (sys-mkdir a)) (_b (sys-mkdir b)) (_c (sys-mkdir c))) (all-ok (list (other-order a 'i64 100) (other-order b 'text 100) (other-order c 'i64 65600)))))
 
 ;; Delete vectors hide rows of the files, so the same stripes are not enough.
 (def- hidden-row ((w str)) -> bool (!io !fs !fs-ro !try !actors)

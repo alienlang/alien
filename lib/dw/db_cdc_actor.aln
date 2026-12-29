@@ -337,14 +337,16 @@
       (c/dwtable-stripes (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc
                                                      (s/dw-pvec-from-list (dwea/dw-exec-sort-rows (dwr/dw-table->rows tbl) (pvec-push (pvec-empty) key))) 4))))
 
-  ;; Does version ver on disk have the same rows as tbl in any order and any stripes? A snapshot is in the order of its row keys, which
-  ;; need not be that of the key column, so both are sorted. Slower than dw-manifest-holds-p, so only for a table that can't be written.
+  ;; Does version ver on disk have the same rows as tbl, a table of htap-open-grid, in any order and any stripes? tbl is in the order of its row
+  ;; keys. Usually that is the order of the key column too, and its stripes can stay. Otherwise it is sorted like the files. Slower than
+  ;; dw-manifest-holds-p, so only for a table that can't be written.
   (def- same-rows-p ((tdir str) (ver i64) (tbl c/DwTable)) -> bool (!fs !fs-ro !try)
     (match (st/dw-open-table-version tdir (f/LOCK-MODE-M2) ver)
       ((res/Err _) nil)
       ((res/Ok old)
        (and (fx= (c/dwtable-total-rows old) (c/dwtable-total-rows tbl))
-            (let ((a (sorted-stripes old)) (b (sorted-stripes tbl)))
+            (let* ((sts (c/dwtable-stripes tbl)) (a (sorted-stripes old))
+                   (b (if (dbdw/stripes-ascend-p sts (pvec-ref (s/dwschema-pk-cols (c/dwtable-schema tbl)) 0) 0 (pvec-len sts) t 0) sts (sorted-stripes tbl))))
               (and (fx= (pvec-len a) (pvec-len b)) (same-stripes-p (c/dwtable-schema tbl) a b 0 (pvec-len b))))))))
 
   ;; Version hv, when it is still the head. What was read without the lock counts only then.
@@ -355,18 +357,26 @@
 
   ;; Bring the table on disk to the rows of view0 and return its version. Writes nothing when the files already hold them. A
   ;; restored database counts on from an earlier number and can reach the number of the manifest with other rows, so an equal
-  ;; number alone proves nothing.
-  (def- sync-table ((warehouse-dir str) (table-name str) (view0 dbdw/HtapView) (source-id i64) (incarnation i64))
+  ;; number alone proves nothing. Looks again, up to n times, when another start created or wrote the table between the look and the
+  ;; commit. On a new table that can happen twice, first with the folder and then with the first commit. A refusal is no race.
+  (def- sync-table ((warehouse-dir str) (table-name str) (view0 dbdw/HtapView) (source-id i64) (incarnation i64) (n i64))
                    -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
     (let* ((tdir (pjoin warehouse-dir table-name)) (tbl0 (dbdw/htapview-dw-table view0)) (sc (c/dwtable-schema tbl0))
-           (sts (c/dwtable-stripes tbl0)) (vtx (dbdw/htapview-last-tx-id view0)))
+           (sts (c/dwtable-stripes tbl0)) (vtx (dbdw/htapview-last-tx-id view0))
+           (or-again (lambda ((r (res/Result i64 s/DwErr))) -> (res/Result i64 s/DwErr)
+                       (match r
+                         ((res/Err e)
+                          (if (and (fx> n 0) (match e ((s/DwErrConflict _) t) ((s/DwErrExists _) t) (_ nil)))
+                            (sync-table warehouse-dir table-name view0 source-id incarnation (fx- n 1))
+                            r))
+                         (_ r)))))
       (match (safe-tdir-exists tdir)
         ((res/Err e) (res/Err e))
         ((res/Ok nil)
          (match (st/dw-create-table! warehouse-dir table-name sc (f/LOCK-MODE-M2))
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (or-again (res/Err e)))
            ((res/Ok _)
-            (st/dw-commit-cdc-delta! warehouse-dir tdir (f/LOCK-MODE-M2) 0 sts (pvec-empty) (f/CODEC-LZ4) t source-id incarnation vtx))))
+            (or-again (st/dw-commit-cdc-delta! warehouse-dir tdir (f/LOCK-MODE-M2) 0 sts (pvec-empty) (f/CODEC-LZ4) t source-id incarnation vtx)))))
         ((res/Ok _)
          (match (st/dw-open-head-manifest tdir (f/LOCK-MODE-M2))
            ((res/Err e) (res/Err e))
@@ -381,7 +391,7 @@
                  (res/Err (s/DwErrConflict "persisted HTAP table (source_id, incarnation) lineage mismatch")))
                 ((fx< vtx htx)
                  (res/Err (s/DwErrConflict "AlienDB snapshot tx_id is behind persisted HTAP manifest last_tx_id")))
-                ((and (fx> hv 0) (fx= vtx htx) (st/dw-manifest-holds-p tdir m sts (f/CODEC-LZ4))) (still-head tdir hv))
+                ((and (fx> hv 0) (fx= vtx htx) (st/dw-manifest-holds-p tdir m sts (f/CODEC-LZ4))) (or-again (still-head tdir hv)))
                 (t
                  (match (st/dw-commit-cdc-compact! warehouse-dir tdir (f/LOCK-MODE-M2) hv sts (f/CODEC-LZ4) t source-id incarnation vtx)
                    ;; A full or read-only disk. A flush leaves the right rows in other stripes, and those can stay.
@@ -389,20 +399,9 @@
                     (if (and (fx> hv 0) (fx= vtx htx) (same-rows-p tdir hv tbl0))
                       (progn
                         (print-err (cat "HTAP table " tdir ": can't write (" why "). The files have the rows of the database, so the start goes on."))
-                        (still-head tdir hv))
+                        (or-again (still-head tdir hv)))
                       (res/Err (s/DwErrIo why))))
-                   (r r)))))))))))
-
-  ;; sync-table, and up to n more tries when another start created or wrote the table between the look at it and the commit. On a
-  ;; new table that can happen twice, first with the folder and then with the first commit.
-  (def- sync-table-tries ((warehouse-dir str) (table-name str) (view0 dbdw/HtapView) (source-id i64) (incarnation i64) (n i64))
-                         -> (res/Result i64 s/DwErr) (!fs !fs-ro !io !try)
-    (match (sync-table warehouse-dir table-name view0 source-id incarnation)
-      ((res/Err e)
-       (if (and (fx> n 0) (match e ((s/DwErrConflict _) t) ((s/DwErrExists _) t) (_ nil)))
-         (sync-table-tries warehouse-dir table-name view0 source-id incarnation (fx- n 1))
-         (res/Err e)))
-      (r r)))
+                   (r (or-again r))))))))))))
 
   ;; Bootstrap a durable Zero-ETL AlienDB HTAP CDC actor backed by an ALNDWC1 LOCK-MODE-M2 table.
   ;; Validates table-name, lineage (source-id/incarnation >= 1), and flush-every >= 0 before touching disk!
@@ -424,7 +423,7 @@
        (match (dbdw/htap-open-grid snap table-id)
          ((res/Err e) (res/Err e))
          ((res/Ok view0)
-          (match (sync-table-tries warehouse-dir table-name view0 source-id incarnation 2)
+          (match (sync-table warehouse-dir table-name view0 source-id incarnation 2)
             ((res/Err e) (res/Err e))
             ((res/Ok ver0)
              (let* ((st0 (make-htapdurablest warehouse-dir (pjoin warehouse-dir table-name) view0 source-id incarnation ver0
