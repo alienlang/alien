@@ -179,14 +179,15 @@
           (or (s/starts-with low "--language")
               (ends-with-any? low (banned-builder-exts))))))
 
-  ;; The shared reader exposes escaped literals that a raw search would miss.
+  ;; The shared reader exposes escaped literals that a raw search would miss. The walk visits list elements,
+  ;; dotted tails and vector elements alike, so a shared flag is refused in any of them.
   ;; In the strict builder file even allowed scopes refuse banned literals.
   (def- atom-flags ((v any) (allow-shared bool)) -> i64
     (if (or (stringp v) (and (not (null v)) (symbolp v)))
       (let ((low (bytes-ascii-downcase (if (stringp v) v (symbol-to-string v)))))
         (fxor (if (and (stringp v) (leaf-path? low)) 1 0)
               (fxor (if (s/contains low "build_fs_leaf_obj") 2 0)
-                    (if (or (and (stringp v) (c-literal? v))
+                    (if (or (and (stringp v) (or (c-literal? v) (shared-arg? v)))
                             (and allow-shared (stringp v) (banned-builder-string? v))) 4 0))))
       0))
 
@@ -293,12 +294,6 @@
   (def- kernel-shared-call? ((form any)) -> bool
     (equal form '(run-grouped (list cc "-shared" obj "-pthread" "-lm" "-ldl" "-o" out) remaining rcf-l)))
 
-  ;; Check a vector holds a shared flag for the strict link rule.
-  (def- vec-shared? ((v any) (i i64)) -> bool
-    (if (fx>= i (len v)) nil
-      (let ((item (at v i)))
-        (or (and (stringp item) (shared-arg? item)) (vec-shared? v (fx+ i 1))))))
-
   ;; Check a not form that is not a valid leaf exclusion, to refuse nested guards.
   (def- bad-not-form? ((form any)) -> bool
     (and (pairp form) (sym-named? (car form) "not") (not (leaf-denylist-form? form))))
@@ -322,10 +317,8 @@
           ((pairp v)
            (let* ((next (fxor scope (if (bad-not-form? v) 1 0)))
                   (item-scope (fxor next (if (and (pairp item) (not (proper-source-list? item))) 2 0))))
-             (ast-flags (cons item (cons (cdr v) rest)) (cons item-scope (cons next rest-scopes))
-               (if (and (stringp item) (shared-arg? item)) (fxor flags 4) flags) allow-shared allow-kernel)))
-          ((vecp v) (ast-flags (queue-vector v (fx- (len v) 1) rest) (queue-scopes (fx- (len v) 1) rest-scopes (fxor scope 2))
-                        (if (vec-shared? v 0) (fxor flags 4) flags) allow-shared allow-kernel))
+             (ast-flags (cons item (cons (cdr v) rest)) (cons item-scope (cons next rest-scopes)) flags allow-shared allow-kernel)))
+          ((vecp v) (ast-flags (queue-vector v (fx- (len v) 1) rest) (queue-scopes (fx- (len v) 1) rest-scopes (fxor scope 2)) flags allow-shared allow-kernel))
           (t (ast-flags rest rest-scopes (fxor flags (atom-flags v (or allow-shared (> allow-kernel 0)))) allow-shared allow-kernel))))))
 
   ;; Remove only a leading script shebang before calling the shared reader.
