@@ -1,0 +1,288 @@
+;;; Exact wire, budget, SQL and auxiliary boundaries through the staged pure APIs.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.engine :as en)
+(import db_mobile.codec :as cd)
+(import db_mobile.validate :as val)
+(import db_mobile.segment :as sg)
+(import db_mobile.verified_view :as vv)
+(import db_mobile.sql_migrate :as sm)
+(import db_mobile.query :as qr)
+(import db_mobile.hybrid_search :as h)
+(import db_mobile.ffi_slot :as sl)
+(import aux_sync :as sy)
+(import aux_vec :as av)
+(import aux_obs :as ao)
+(import step.sql_migrate_fixtures :as fx)
+(import step.sql_migrate_plans :as mp)
+
+;; A failed rule must name itself and fail through both native and Wasm runners.
+(def- want ((name str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " name))))
+
+;; Build repeated bytes without recursive concatenation.
+(def- repeated ((s str) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (repeated s (fx- n 1) (strbuf-push-str! out s))))
+
+;; Change one byte and repair the frame CRC so magic checks are independently observable.
+(def- changed-frame ((raw str) (i i64) (byte i64)) -> str
+  (let ((pre (cat (sub raw 0 i) (bytes-byte byte) (sub raw (fx+ i 1) (fx- (len raw) 4)))))
+    (cat pre (bytes-u32 (crc32c-str 0 pre 0 (len pre))))))
+
+;; A single insert with two outer fields reaches the checked one-pass decoder.
+(def- write-frame ((vals (vec pr/Mv))) -> str
+  (fx/need-ok (pr/admq-encode (pr/OP-WRITE)
+    (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1)
+      (pr/MvList (vec (pr/MvInt 9) (pr/MvList vals))))))) (pr/MvInt 17)))) "encode write"))
+
+;; Compare the complete fast result, including rows, table IDs, drops and tail fields.
+(def- write-is ((eng en/Engine) (raw str) (budget i64) (vals (vec dbt/DbVal))) -> bool
+  (bind (ops tids drops free time status _vr)
+      (sc/fast-decode-write-req-vcache eng raw budget (vv/vv-cache-new 0))
+    (and (fx= status 0) (equal ops (list (cd/OpPut 1 (dbt/make-dbrow 9 vals))))
+         (equal tids (list 1)) (null drops) (fx= free 17) (fx= time 0))))
+
+;; A malformed or over-budget frame must return the clean empty failure tuple.
+(def- write-bad ((eng en/Engine) (raw str) (budget i64)) -> bool
+  (bind (ops tids drops free time status _vr)
+      (sc/fast-decode-write-req-vcache eng raw budget (vv/vv-cache-new 0))
+    (and (fx= status -1) (null ops) (null tids) (null drops) (fx= free 0) (fx= time 0))))
+
+;; The header is the last charge for a boolean row; the specialized row's text charges eight more bytes.
+(def- codec-boundaries () -> bool
+  (let* ((eng (en/createresult-engine (fx/create (fx/mk-test-tables) 1 2 "SALT0001" "codec create")))
+         (yes (write-frame (vec (pr/MvBool t)))) (no (write-frame (vec (pr/MvBool nil))))
+         (text (write-frame (vec (pr/MvInt 9) (pr/MvInt -7) (pr/MvStr "x"))))
+         (row (vec (dbt/DbInt 9) (dbt/DbInt -7) (dbt/DbText "x"))))
+    (and (want "last op header accepts exactly 800 bytes"
+           (write-is eng yes 800 (vec (dbt/DbBool t))))
+         (want "last op header refuses 799 bytes" (write-bad eng yes 799))
+         (want "true and false decode distinctly" (write-is eng no 800 (vec (dbt/DbBool nil))))
+         (want "three-column text row accepts exactly 936 bytes" (write-is eng text 936 row))
+         (want "three-column text row refuses 935 bytes" (write-bad eng text 935))
+         (want "ADMQ Q magic byte is required even with repaired CRC"
+           (write-bad eng (changed-frame yes 3 82) 800)))))
+
+;; Adjacent upper words distinguish the largest u60 from its first out-of-range encoding.
+(def- segment-boundary () -> bool
+  (and (want "u60 upper word 2^28 - 1 is accepted"
+         (fx= (sg/read-u60-ext (ext-bytes-from-str (cat (bytes-u32 4294967295) (bytes-u32 268435455))) 0)
+              1152921504606846975))
+       (want "u60 upper word 2^28 is refused"
+         (fx= (sg/read-u60-ext (ext-bytes-from-str (cat (bytes-u32 0) (bytes-u32 268435456))) 0) -1))))
+
+;; Golden pass frame for ["peer", 3, 4], with an independently fixed CRC32C trailer.
+(def- pass-frame () -> str
+  (cat "ADMQ" (bytes-u32 1) (bytes-u32 52) (bytes-u32 50)
+       (bytes-byte 7) (bytes-u32 3) (bytes-byte 5) (bytes-u32 4) "peer"
+       (bytes-byte 3) (bytes-u64 3) (bytes-byte 3) (bytes-u64 4)
+       (bytes-u32 3340498628)))
+
+;; Golden kind-1 notification for [11], with an independently fixed CRC32C trailer.
+(def- small-frame () -> str
+  (cat "ADMQ" (bytes-u32 1) (bytes-u32 34) (bytes-u32 64)
+       (bytes-byte 7) (bytes-u32 1) (bytes-byte 3) (bytes-u64 11)
+       (bytes-u32 3498874577)))
+
+;; Golden checks compare all bytes and verify each fixed trailer against the independent CRC primitive.
+(def- golden-crc ((frame str)) -> bool
+  (let ((end (fx- (len frame) 4)))
+    (fx= (bytes-u32-at frame end) (crc32c-str 0 frame 0 end))))
+
+;; Binding names are checked at the 95/96-byte edge and consumed on both outcomes.
+(def- bind-name ((n i64) (expected i64)) -> bool
+  (let* ((name (repeated "a" n (strbuf-new n)))
+         (meta (av/vec-encode-meta 200 7 3 2 100 0 name))
+         (out (av/vec-consume-pending-bind (av/make-pendingbind 77 7 name) 77 7 meta)))
+    (and meta (fx= (cdr out) expected) (equal (car out) (av/make-pendingbind 77 7 nil)))))
+
+;; Full bytes catch field order, tag, length and CRC regressions in the sized-buffer builders.
+(def- auxiliary-boundaries () -> bool
+  (and (want "sync pass golden frame has independently verified CRC" (golden-crc (pass-frame)))
+       (want "sync pass request matches every golden byte"
+         (equal (sy/sync-pass-request "peer" 3 4) (pass-frame)))
+       (want "sync kind-1 golden frame has independently verified CRC" (golden-crc (small-frame)))
+       (want "sync kind-1 request matches every golden byte"
+         (equal (sy/sync-small-request 64 1 11) (small-frame)))
+       (want "95-byte vector binding is accepted and consumed" (bind-name 95 1))
+       (want "96-byte vector binding is refused and consumed" (bind-name 96 0))
+       (want "leading NUL ends a C string at byte zero"
+         (equal (ao/aux-cstr (cat (bytes-byte 0) "tail")) ""))
+       (want "C string control retains bytes before NUL"
+         (and (equal (ao/aux-cstr (cat "head" (bytes-byte 0) "tail")) "head")
+              (equal (ao/aux-cstr "head") "head")))))
+
+;; Repeated SELECT items reach the exact projection cap, preserving every label and value.
+(def- items ((n i64)) -> str
+  (cat "SELECT id" (repeated ",id" (fx- n 1) (strbuf-new 1024)) " FROM users ORDER BY id"))
+
+;; Check every repeated projection cell rather than just its width.
+(def- int-cells ((row (vec dbt/DbVal)) (i i64) (n i64) (v i64)) -> bool
+  (or (fx= i n) (and (equal (vec-ref row i) (dbt/DbInt v)) (int-cells row (fx+ i 1) n v))))
+
+;; A successful projection retains every repeated label and all three original rows.
+(def- projection-256 ((snap en/DbSnap)) -> bool
+  (match (sm/sql-exec-snap snap (items 256) 1000)
+    ((res/Ok r)
+     (let ((rows (sm/sqlresult-rows r)) (cols (sm/sqlresult-cols r)))
+       (and (equal cols (vec-make 256 "id")) (fx= (len rows) 3)
+            (fx= (vec-len (car rows)) 256) (int-cells (car rows) 0 256 1)
+            (fx= (vec-len (nth 1 rows)) 256) (int-cells (nth 1 rows) 0 256 2)
+            (fx= (vec-len (nth 2 rows)) 256) (int-cells (nth 2 rows) 0 256 3))))
+    (_ nil)))
+
+;; Exact rows distinguish stable tie order from an unstable merge or reversed comparison.
+(def- sql-order-and-limits ((snap en/DbSnap)) -> bool
+  (and (want "second ORDER BY key is refused"
+         (fx/sql-error-p snap "SELECT id FROM users ORDER BY id, id DESC" 1000 1))
+       (want "ASC ties retain scan order"
+         (fx/query-rows-p snap "SELECT id, region FROM users ORDER BY region ASC" rows
+           (equal rows (list (vec (dbt/DbInt 3) (dbt/DbText "eu"))
+                            (vec (dbt/DbInt 1) (dbt/DbText "us")) (vec (dbt/DbInt 2) (dbt/DbText "us"))))))
+       (want "DESC ties retain scan order"
+         (fx/query-rows-p snap "SELECT id, region FROM users ORDER BY region DESC" rows
+           (equal rows (list (vec (dbt/DbInt 1) (dbt/DbText "us"))
+                            (vec (dbt/DbInt 2) (dbt/DbText "us")) (vec (dbt/DbInt 3) (dbt/DbText "eu"))))))
+       (want "bare LIMIT needs a number" (fx/sql-error-p snap "SELECT id FROM users LIMIT" 1000 1))
+       (want "256 SELECT items retain all values" (projection-256 snap))
+       (want "257 SELECT items exceed the cap" (fx/sql-error-p snap (items 257) 1000 4))))
+
+;; Fixture text values expose empty and doubled-quote decoding through exact row IDs.
+(def- quoted-snapshot () -> en/DbSnap
+  (let* ((eng (en/createresult-engine (fx/create (fx/mk-test-tables) 1 2 "SALT0001" "quoted create")))
+         (seeded (fx/commit-ops eng
+           (list (fx/put-row 1 1 (dbt/DbText "") (dbt/DbText "x"))
+                 (fx/put-row 1 2 (dbt/DbText "a''b") (dbt/DbText "x"))))))
+    (en/engine-pub-snap seeded)))
+
+;; Invalid identifier bytes must fail at tokenization; Z is a valid but unknown column.
+(def- sql-lexical ((snap en/DbSnap)) -> bool
+  (let ((quoted (quoted-snapshot)))
+    (and (want "empty SQL string stays empty"
+           (fx/query-rows-p quoted "SELECT id FROM users WHERE region = ''" rows
+             (equal rows (list (vec (dbt/DbInt 1))))))
+         (want "two doubled quotes decode to two quote bytes"
+           (fx/query-rows-p quoted "SELECT id FROM users WHERE region = 'a''''b'" rows
+             (equal rows (list (vec (dbt/DbInt 2))))))
+         (want "unclosed doubled quote is refused"
+           (fx/sql-error-p quoted "SELECT id FROM users WHERE region = 'a''" 1000 1))
+         (want "at-sign identifier is refused" (fx/sql-error-p snap "SELECT @ FROM users" 1000 1))
+         (want "Z remains a valid identifier" (fx/sql-error-p snap "SELECT Z FROM users" 1000 3))
+         (want "backtick identifier is refused" (fx/sql-error-p snap "SELECT ` FROM users" 1000 1))
+         (want "non-ASCII identifier is refused"
+           (fx/sql-error-p snap (cat "SELECT " (bytes-byte 128) " FROM users") 1000 1))
+         (want "plus sign is not a SQL integer sign"
+           (fx/sql-error-p snap "SELECT id FROM users WHERE id = +1" 1000 1))
+         (want "largest signed decimal is accepted"
+           (fx/sql-count-p snap "SELECT id FROM users WHERE id <= 1152921504606846975" 1000 3))
+         (want "smallest signed decimal is accepted"
+           (fx/sql-count-p snap "SELECT id FROM users WHERE id >= -1152921504606846976" 1000 3))
+         (want "negative decimal overflow is refused"
+           (fx/sql-error-p snap "SELECT id FROM users WHERE id = -1152921504606846977" 1000 5)))))
+
+;; A partly applied plan must compare the stored column's nullability and active limits.
+(def- partial-engine ((nullable bool) (ty sym) (lim val/ColLimit)) -> en/Engine
+  (let* ((tbl (fx/local-table 1 "users" "id" (vec 1 2 3 4)
+                (list (fx/col "id" 'i64 nil) (fx/col "region" 'str nil)
+                      (fx/col "tier" 'str nil) (fx/col "note" ty nullable))
+                (vec (val/col-limit-none) (val/col-limit-bytes 64) (val/col-limit-bytes 32) lim)))
+         (cr (fx/create (list tbl) 2 2 "SALT0001" "partial create")))
+    (mp/reopen-checkpoint (en/createresult-genesis-bytes cr) (en/createresult-engine cr) "")))
+
+;; Keep the next pending operation fixed while changing only the skipped column's limit.
+(def- partial-plan ((ty sym) (lim val/ColLimit)) -> (list sm/MigrationStep)
+  (mp/one-step 3 "partial" (mp/nullable-column 1 "note" 4 ty lim) (mp/add-column 1 "age" 5)))
+
+;; Verify exact bad-plan results rather than treating an unrelated engine error as rejection.
+(def- bad-plan ((eng en/Engine) (plan (list sm/MigrationStep))) -> bool
+  (match (mp/apply-resumable eng plan) ((res/Err (sm/MigBadPlan)) t) (_ nil)))
+
+;; Matching persisted columns resume, but a required column and each single-field limit edit do not.
+(def- migration-boundaries () -> bool
+  (let* ((range (val/col-limit-int-range 0 10))
+         (int-eng (partial-engine t 'i64 range))
+         (text-eng (partial-engine t 'str (val/col-limit-bytes 64)))
+         (newer (mp/empty-engine-at-version 5)) (op (mp/add-column 1 "note" 4)))
+    (and (want "matching integer range resumes"
+           (mp/complete-progress-p (mp/plan-complete int-eng (partial-plan 'i64 range)) 3 1 1))
+         (want "lower-bound-only change is a bad plan"
+           (bad-plan int-eng (partial-plan 'i64 (val/col-limit-int-range 1 10))))
+         (want "matching byte limit resumes"
+           (mp/complete-progress-p (mp/plan-complete text-eng (partial-plan 'str (val/col-limit-bytes 64))) 3 1 1))
+         (want "byte-limit-only change is a bad plan"
+           (bad-plan text-eng (partial-plan 'str (val/col-limit-bytes 63))))
+         (want "stored required column cannot satisfy nullable plan"
+           (bad-plan (partial-engine nil 'i64 range) (partial-plan 'i64 range)))
+         (want "empty step name is a bad plan"
+           (equal (sm/migrate-validate-plan (mp/one-step 2 "" op)) (res/Err (sm/MigBadPlan))))
+         (want "step without operations is a bad plan"
+           (equal (sm/migrate-validate-plan (list (sm/make-migrationstep 2 "empty" nil)))
+                  (res/Err (sm/MigBadPlan))))
+         (want "empty plan preserves newer engine and returns no progress"
+           (match (mp/apply-resumable newer nil)
+             ((res/Ok (sm/MigPlanComplete r))
+              (and (equal (sm/migplanresult-eng r) newer) (fx= (sm/migplanresult-version r) 5)
+                   (fx= (sm/migplanresult-applied r) 0) (null (sm/migplanresult-frames r))))
+             (_ nil))))))
+
+;; Each negative aggregate index is paired with a valid numeric column on the same table.
+(def- aggregate-boundaries ((snap en/DbSnap)) -> bool
+  (let ((sid (qr/make-snapid 1 1)) (budget (qr/qry-default-budget)))
+    (and (want "valid GROUP BY column is accepted"
+           (match (qr/qry-exec-group snap sid 2 (qr/AccScan) (qr/QPredTrue) 1
+                      (list (qr/AggCountStar)) budget) ((res/Ok _) t) (_ nil)))
+         (want "negative GROUP BY column is refused"
+           (equal (qr/qry-exec-group snap sid 2 (qr/AccScan) (qr/QPredTrue) -1
+                    (list (qr/AggCountStar)) budget) (res/Err (qr/QryBadPlan))))
+         (agg-pair snap sid budget "COUNT" (qr/AggCountCol 2) (qr/AggCountCol -1))
+         (agg-pair snap sid budget "SUM int" (qr/AggSumInt 2) (qr/AggSumInt -1))
+         (agg-pair snap sid budget "SUM real" (qr/AggSumReal 2) (qr/AggSumReal -1))
+         (agg-pair snap sid budget "AVG" (qr/AggAvg 2) (qr/AggAvg -1)))))
+
+;; Assert the error variant before evaluation can attempt an out-of-range row access.
+(def- agg-pair ((snap en/DbSnap) (sid qr/SnapId) (budget qr/QryBudget) (name str)
+                (valid qr/AggOp) (invalid qr/AggOp)) -> bool
+  (and (want (cat "valid " name " column is accepted")
+         (match (qr/qry-exec-agg snap sid 2 (qr/AccScan) (qr/QPredTrue) (list valid) budget)
+           ((res/Ok _) t) (_ nil)))
+       (want (cat "negative " name " column is refused")
+         (equal (qr/qry-exec-agg snap sid 2 (qr/AccScan) (qr/QPredTrue) (list invalid) budget)
+                (res/Err (qr/QryBadPlan))))))
+
+;; A negative requested slot capacity clamps to one, with a usable first slot and a refused second.
+(def- shell-boundary () -> bool
+  (let* ((opened (sl/ffi-table-open (sl/ffi-table-empty -1) 42))
+         (full (sl/ffi-table-open (car opened) 43))
+         (control (sl/ffi-table-open (sl/ffi-table-empty 1) 42)))
+    (want "negative table capacity clamps to one"
+      (and (equal opened control) (fx= (cdr opened) 1) (fx= (cdr full) -9)
+           (equal (car full) (car opened))))))
+
+;; Compare display, full hydration and overflow independently for a remote-only page.
+(def- remote-page ((remote (list (h/HybridHit i64))) (limit i64)
+                   (display (list (h/HybridHit i64))) (overflow (list (h/HybridHit i64)))) -> bool
+  (let* ((q (h/make-hybridquery 1 "query" "notes" 0)) (p (h/hybrid-merge q q nil remote limit)))
+    (and p (equal (h/hybridpage-hits p) display) (equal (h/hybridpage-hydrate p) remote)
+         (equal (h/hybridpage-overflow p) overflow))))
+
+;; A display cut never truncates hydration, and a negative limit hides all hits without dropping overflow.
+(def- hybrid-boundaries () -> bool
+  (let* ((a (h/make-hybridhit "a" 1 nil)) (b (h/make-hybridhit "b" 2 nil))
+         (c (h/make-hybridhit "c" 3 nil)) (remote (list a b c)))
+    (and (want "remote-only limit cuts display and retains ordered overflow"
+           (remote-page remote 1 (list a) (list b c)))
+         (want "remote-only negative limit retains every remote hit in overflow"
+           (remote-page remote -1 nil remote))
+         (want "remote-only exact limit has empty overflow" (remote-page remote 3 remote nil))
+         (want "remote-only larger limit has empty overflow" (remote-page remote 4 remote nil))
+         (want "empty remote page has empty overflow" (remote-page nil -1 nil nil)))))
+
+;; The directory runner requires exactly zero from a passing pure suite.
+(def main () -> i64
+  (let ((snap (en/engine-pub-snap (fx/mk-seeded-engine))))
+    (if (and (codec-boundaries) (segment-boundary) (auxiliary-boundaries) (sql-order-and-limits snap) (sql-lexical snap)
+             (migration-boundaries) (aggregate-boundaries snap) (shell-boundary) (hybrid-boundaries)) 0 1)))
