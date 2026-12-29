@@ -319,7 +319,135 @@
        (fx= (bd/iexpr-stride (ir/IConst -1)) 1)
        (fx= (bd/iexpr-stride (ir/IConst -12)) 4)))
 
+;; True when a step of kind k with body b has exactly the violations want, each without its step label.
+(def- says ((k ir/StepKind) (b (list ir/Stmt)) (want (list str))) -> bool
+  (equal (bd/kernel-bounds-violations (kern (list (ir/make-step "n" k 1 1 b))))
+         (label-all (cat "n (" (ir/stepkind-name k) " step): ") want nil)))
+
+;; Put the prefix pre before every string of xs.
+(def- label-all ((pre str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (label-all pre (cdr xs) (cons (cat pre (car xs)) acc))))
+
+;; True when range analysis of e in env fails with exactly the message msg.
+(def- range-says ((e ir/IExpr) (msg str)) -> bool
+  (match (bd/iexpr-range (env) e) ((res/Ok _) nil) ((res/Err m) (equal m msg))))
+
+;; Group 15: sums over several variables. Every variable and every modular node keeps its own term, so the range of a
+;; sum is the sum of the ranges, and that range may reach the signed 32-bit limits but not pass them.
+(def- t-sums () -> bool
+  (let ((i (ir/IVar "i")) (j (ir/IVar "j")) (mask (lambda ((k i64)) -> ir/IExpr (ir/IMask k (ir/IVar "p"))))
+        (neg (lambda ((e ir/IExpr)) -> ir/IExpr (ir/IMulc -1 e))))
+    ;; i lies in [0, 7], j in [0, 2], mask(k, p) in [0, 2^k - 1], and clamp(-4, 9, p) in [-4, 9].
+    (and (range-is (ir/IAdd i j) 0 9)
+         (range-is (ir/IAdd j (funcall mask 3)) 0 9)
+         (range-is (ir/IAdd (funcall mask 1) (ir/IAdd (funcall mask 1) i)) 0 9)
+         (range-is (ir/IAdd (funcall mask 3) (funcall neg (funcall mask 3))) -7 7)
+         (range-is (ir/IAdd i (ir/IClamp -4 9 (ir/IVar "p"))) -4 16)
+         ;; 7 + 2 + 2147483638 = 2147483647, and -7 - 2 - 2147483639 = -2147483648.
+         (range-is (ir/IAdd i (ir/IAdd j (ir/IConst 2147483638))) 2147483638 2147483647)
+         (range-says (ir/IAdd i (ir/IAdd j (ir/IConst 2147483639)))
+                     "a node ranges over [2147483639, 2147483648], outside the 32-bit range")
+         (range-is (ir/IAdd (funcall neg i) (ir/IAdd (funcall neg j) (ir/IConst -2147483639))) -2147483648 -2147483639)
+         (range-says (ir/IAdd (funcall neg i) (ir/IAdd (funcall neg j) (ir/IConst -2147483640)))
+                     "a node ranges over [-2147483649, -2147483640], outside the 32-bit range"))))
+
+;; Group 16: each refusal names its cause: a data integer, the first bad part of a modular operand, a vector wider than
+;; its region, or a constant that is not a 32-bit word.
+(def- t-causes () -> bool
+  (let ((fr (ir/SKFrame)) (p (ir/IVar "p")) (c0 (ir/IConst 0))
+        (dp (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 3)))))
+    (and (range-says p "data integer 'p' is used outside mask or clamp_s")
+         (range-says (ir/IMask 3 (ir/IAdd (ir/IConst 2147483648) p)) "constant 2147483648 is not a 32-bit value")
+         (range-is (ir/IMask 3 (ir/IAdd (ir/IConst 2147483647) p)) 0 7)
+         (range-says (ir/IMask 31 p) "mask width 31 is outside 0..30")
+         (range-says (ir/IClamp 5 4 p) "clamp bounds 5 4 are not 32-bit values with lo <= hi")
+         (says fr (list dp (ir/SOut 0 (ld (ir/TF32) "tab" p)))
+               (list "index into 'tab': data integer 'p' is used outside mask or clamp_s"))
+         (says fr (list (ir/SOut 0 (ld (ir/TF32x4) "gain" c0))) (list "a 4-lane access to 2-element region 'gain'"))
+         (says fr (list (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst 2147483648))))
+               (list "index into 'tab': constant 2147483648 is not a 32-bit value"))
+         (says fr (list (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst 2147483647))))
+               (list "index into 'tab' can reach 2147483647 with 1 lanes, past its 8 elements"))
+         (says fr (list (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst 8))) (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst -1))))
+               (list "index into 'tab' can reach 8 with 1 lanes, past its 8 elements" "index into 'tab' can be -1, below 0")))))
+
+;; Group 17: a masked vector index is found on either side of a sum and keeps its whole offset on either side, and the
+;; rule covers two-lane vectors.
+(def- t-straddle-forms () -> bool
+  (let* ((c1 (ir/IConst 1)) (m2 (ir/IMask 2 (ir/IVar "p"))) (d2 (ir/TF64x2))
+         (dp (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 3))))
+         (quad (ir/IMulc 4 (ir/IMask 1 (ir/IVar "p"))))
+         (rule (lambda ((w i64)) -> str
+                 (cat ": a masked vector index must be c * mask(k, e) + d with 0 <= d and d + " (str w) " <= c")))
+         (dbl (lambda ((e ir/IExpr)) -> (list str)
+                (bd/kernel-bounds-violations
+                  (ir/make-kernel "td" 256 1 1 (list 48000) 6 16 4 t 1000000
+                                  (list (ir/make-region "d8" (ir/EF64) 8 16 (ir/KState) "n"))
+                                  (list (ir/make-step "n" (ir/SKFrame) 1 1
+                                          (list dp (ir/SStore d2 "d8" e (ir/XSplat d2 (ir/XF64 0.0))))))))))
+         (d8-msg (list (cat "n (frame step): vector access to 'd8'" (funcall rule 2)))))
+    ;; k + mask(2, p) lies in [0, 4] and 4 + 4 <= 12, so only the wrap rule refuses this in-bounds access.
+    (and (says (ir/SKFrame) (list dp (ir/SFor "k" 2 (list (vst "ring12" (ir/IAdd (ir/IVar "k") m2)))))
+               (list (cat "vector access to 'ring12'" (funcall rule 4))))
+         ;; 0 + (1 + 4 * mask) starts at 1, and 1 + 4 > 4.
+         (says (ir/SKFrame) (list dp (vst "ring12" (ir/IAdd (ir/IConst 0) (ir/IAdd c1 quad))))
+               (list (cat "vector access to 'ring12'" (funcall rule 4))))
+         ;; Two lanes at 2 * mask or 4 * mask + 2 stay inside one stride; at 4 * mask + 3, mask, or 2 * mask + 1 they leave it.
+         (null (funcall dbl (ir/IMulc 2 m2)))
+         (null (funcall dbl (ir/IAdd quad (ir/IConst 2))))
+         (equal (funcall dbl (ir/IAdd quad (ir/IConst 3))) d8-msg)
+         (equal (funcall dbl m2) d8-msg)
+         (equal (funcall dbl (ir/IAdd (ir/IMulc 2 (ir/IMask 1 (ir/IVar "p"))) c1)) d8-msg))))
+
+;; Group 18: strides are exact powers of two up to 2^30, and the cap holds for the largest 32-bit magnitude.
+(def- t-stride-cap () -> bool
+  (and (fx= (bd/iexpr-stride (ir/IConst 536870912)) 536870912)
+       (fx= (bd/iexpr-stride (ir/IConst 1073741824)) 1073741824)
+       (fx= (bd/iexpr-stride (ir/IConst -2147483648)) 1073741824)
+       (fx= (bd/iexpr-stride (ir/IMulc 268435456 (ir/IConst 2))) 536870912)
+       (fx= (bd/iexpr-stride (ir/IMulc 536870912 (ir/IConst 2))) 1073741824)
+       (fx= (bd/iexpr-stride (ir/IMulc 536870912 (ir/IConst 4))) 1073741824)))
+
+;; Group 19: the smallest loop and block are valid, a data integer may be assigned but a counter may not, and a block
+;; read outside a block step is named as such.
+(def- t-smallest () -> bool
+  (let* ((fr (ir/SKFrame)) (i (ir/IVar "i")) (one (ir/XInt (ir/TI32) 1))
+         (put (ir/SStore (ir/TF32) "st" i (ir/XF32 0)))
+         (hot (ir/XFCmp (ir/FLt) (ir/TF32) (ld (ir/TF32) "st" i) (ir/XF32 0)))
+         (blk (lambda ((j i64)) -> (list ir/Stmt) (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst j)))))))
+    (and (says fr (list (ir/SFor "i" 1 (list put))) nil)
+         (says fr (list (ir/SFor "i" 0 (list put))) (list "loop 'i' has 0 iterations"))
+         (says fr (list (ir/SLoopExit "i" 1 hot (list put))) nil)
+         ;; With no valid trip count the counter has no range, so the exit test adds no second report.
+         (says fr (list (ir/SLoopExit "i" 0 hot (list put))) (list "loop 'i' has 0 iterations"))
+         (says fr (list (ir/SLet "p" (ir/TI32) one) (ir/SSet "p" one)) nil)
+         (says fr (list (ir/SFor "i" 1 (list (ir/SSet "i" one)))) (list "loop counter 'i' is assigned"))
+         (says (ir/SKBlock 1) (funcall blk 0) nil)
+         (says (ir/SKBlock 1) (funcall blk 1) (list "block-buffer index ranges over [1, 1], outside the block of 1"))
+         (says fr (funcall blk 0) (list "a block-buffer read outside a block step")))))
+
+;; Group 20: site collection knows data integers from other locals, visits an exit test before the loop body, and
+;; accepts a block of one sample.
+(def- t-site-scope () -> bool
+  (let* ((i (ir/IVar "i")) (m3 (ir/IMask 3 (ir/IVar "p"))) (c1 (ir/IConst 1)) (f (ir/TF32)) (ls (list (cons "i" 2)))
+         (use (ir/SOut 0 (ld f "tab" m3)))
+         (data (sites (list (ir/SLet "p" (ir/TI32) (ir/XInt (ir/TI32) 5)) use)))
+         (hot (ir/XFCmp (ir/FLt) f (ld f "gain" i) (ir/XF32 0)))
+         (exit (sites (list (ir/SLoopExit "i" 2 hot (list (ir/SStore f "st" i (ir/XF32 0))))))))
+    (and (fx= (len data) 1)
+         (site-is (car data) nil m3 1 8 4)
+         (null (sites (list (ir/SLet "p" f (ir/XF32 0)) use)))
+         (fx= (len exit) 2)
+         (site-is (car exit) ls i 1 2 4)
+         (site-is (nth 1 exit) ls i 1 8 4)
+         (match (bd/kernel-access-sites
+                  (kern (list (ir/make-step "n" (ir/SKBlock 1) 1 0
+                                (list (ir/SStore f "st" c1 (ir/XBlockIn 0 (ir/IConst 0))))))))
+           ((res/Ok xs) (and (fx= (len xs) 2) (site-is (car xs) nil c1 1 8 4) (site-is (nth 1 xs) nil (ir/IConst 0) 1 1 4)))
+           ((res/Err _) nil)))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle) (t-deep-o1-stack)
-                    (t-operands) (t-sites) (t-limits) (t-edges) (t-trip1-stride)) 1))
+                    (t-operands) (t-sites) (t-limits) (t-edges) (t-trip1-stride)
+                    (t-sums) (t-causes) (t-straddle-forms) (t-stride-cap) (t-smallest) (t-site-scope)) 1))
