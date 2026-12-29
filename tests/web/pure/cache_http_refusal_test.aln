@@ -1,0 +1,176 @@
+;;; Pure HTTP cache admission bounds, isolation, and envelope rejection regressions.
+;;; The exported refusal cases also run under --gc-stats in tests/run_pkg_test.aln.
+(import result :as res)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.cache_http :as ch)
+(import web.cache_core :as cc)
+
+;; Fail with the name of the violated cache boundary.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL cache_http_refusal: " label))))
+
+;; Materialize a body once, without a list of individual bytes.
+(def- fill ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill (fx- n 1) (strbuf-push-byte! sb 88))))
+
+;; A shared or authenticated plan with a configurable byte ceiling.
+(def- plan ((limit i64) (private bool) (tenant bool)) -> ch/ResponseCachePlan
+  (match (ch/response-cache-validate
+           (ch/make-responsecachecfg (if private (ch/CachePerPrincipal) (ch/CacheShared))
+             "pages" "https" 60000 (list "accept-language") tenant limit nil
+             (list (ch/make-cacheroute "/api" t) (ch/make-cacheroute "/api/private" nil))
+             (if private "realm" "")
+             (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> (? str) "read")) nil 67108864)
+    ((res/Ok p) p) ((res/Err e) (error e))))
+
+;; A bodyless GET, with wire-order request fields preserved.
+(def- req ((headers (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) "GET" "/api/items" "a=1" "example.test" headers #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; A plain response whose nonempty header list survives envelope filtering.
+(def- resp ((body str) (extra (list (pair str str)))) -> wt/WebResp
+  (wt/make-webresp 200 (cons (cons "Content-Type" "text/plain") extra) nil (wt/RespBytes body) nil))
+
+;; Both body kinds must be admitted at the exact envelope ceiling, and refused one byte below it.
+(def- bounds ((body wt/RespBody) (headers (list (pair str str))) (label str)) -> bool
+  (let* ((r (wt/make-webresp 200 headers nil body nil))
+         (raw (ch/resp-envelope-encode r)))
+    (and (chk (cat label " encodes") (not (null raw)))
+         (if (null raw) nil
+           (let* ((n (len raw)) (a (ch/response-cache-admit (plan n nil nil) (req nil) r)))
+             (and (chk (cat label " exact ceiling") (and (not (null a)) (equal (car a) raw) (fx= (cdr a) 60000)))
+                  (chk (cat label " below ceiling") (null (ch/response-cache-admit (plan (fx- n 1) nil nil) (req nil) r)))
+                  (chk (cat label " above ceiling") (not (null (ch/response-cache-admit (plan (fx+ n 1) nil nil) (req nil) r))))))))))
+
+;; Render two text operands through the view path, which retains large output as chunks.
+(def- chunk-doc ((piece str)) -> html/SafeHtml
+  (html/html-dx-render-flat "t#t$" (list piece piece) nil nil 256))
+
+;; Header wire bytes still count; small limits never admit even an empty body.
+(def- test-bounds () -> bool
+  (let* ((plain (list (cons "Content-Type" "text/plain")))
+         (doc (html/html-render-safe (html/HText "hello"))))
+    (and (bounds (wt/RespBytes "") plain "empty bytes")
+         (bounds (wt/RespBytes "hello") plain "small bytes")
+         (bounds (wt/RespBytes (fill 16384 (strbuf-new 16384))) plain "16 KiB bytes")
+         (bounds (wt/RespHtml doc) (list (cons "Content-Type" "text/html")) "single-part HTML")
+         (let ((chunks (chunk-doc (fill 4096 (strbuf-new 4096)))))
+           (and (chk "chunk fixture is not flat" (null (html/safehtml-flat-bytes chunks)))
+                (chk "chunk fixture has two chunks" (fx= (len (html/safehtml-chunks-list chunks)) 2))
+                (chk "chunk fixture has stored length" (fx= (html/safehtml-byte-len chunks) 8192))
+                (bounds (wt/RespHtml chunks) (list (cons "Content-Type" "text/html")) "chunked HTML")))
+         (chk "prefix and headers count" (null (ch/response-cache-admit (plan 13 nil nil) (req nil) (resp "" nil))))
+         (chk "tiny ceiling" (null (ch/response-cache-admit (plan 1 nil nil) (req nil) (resp "x" nil)))))))
+
+;; Security metadata refuses independently of body size or directive ordering.
+(def- test-refusals () -> bool
+  (let* ((p (plan 4096 nil nil)) (pp (plan 4096 t nil)) (q (req nil))
+         (admit (lambda ((pl ch/ResponseCachePlan) (extra (list (pair str str)))) -> (? (pair str i64))
+                  (ch/response-cache-admit pl q (resp "hello" extra)))))
+    (and (chk "private shared" (null (admit p (list (cons "Cache-Control" "public, private=\"Authorization\"")))))
+         (chk "private per-principal" (not (null (admit pp (list (cons "Cache-Control" "private, max-age=60"))))))
+         (chk "no-store shared and per-principal" (and (null (admit p (list (cons "Cache-Control" "no-store"))))
+           (null (admit pp (list (cons "Cache-Control" "private, no-store"))))))
+         (chk "no-cache" (null (admit p (list (cons "Cache-Control" "no-cache=\"Authorization\"")))))
+         (chk "quoted no-store is not a directive" (not (null (admit p (list (cons "Cache-Control" "ext=\"no-store\", max-age=60"))))))
+         (chk "cookies" (and (null (admit p (list (cons "Set-Cookie" "a=b")))) (null (admit pp (list (cons "Set-Cookie" "a=b"))))))
+         (chk "Vary star and unlisted field" (and (null (admit p (list (cons "Vary" "*")))) (null (admit p (list (cons "Vary" "Authorization"))))))
+         (chk "Vary allowed" (not (null (admit p (list (cons "Vary" "Accept-Language"))))))
+         (chk "trailer no-store" (null (ch/response-cache-admit p q
+           (wt/make-webresp 200 (list (cons "Content-Type" "text/plain")) (list (cons "Cache-Control" "no-store")) (wt/RespBytes "hello") nil))))
+         (chk "nonce body" (null (ch/response-cache-admit p q (resp "NONCE=x" nil))))
+         (chk "CSP nonce header" (null (admit p (list (cons "Content-Security-Policy" "script-src 'nonce-abc'")))))
+         (chk "CSP report-only nonce header" (null (admit p (list (cons "Content-Security-Policy-Report-Only" "script-src 'nonce-abc'")))))
+         (chk "CSP mixed case" (null (admit p (list (cons "cOnTeNt-SeCuRiTy-PoLiCy" "script-src 'NoNcE-abc'")))))
+         (chk "CSP nonce trailer" (null (ch/response-cache-admit p q
+           (wt/make-webresp 200 (list (cons "Content-Type" "text/plain"))
+             (list (cons "Content-Security-Policy" "script-src 'nonce-abc'")) (wt/RespBytes "hello") nil))))
+         (chk "CSP report-only nonce trailer" (null (ch/response-cache-admit p q
+           (wt/make-webresp 200 (list (cons "Content-Type" "text/plain"))
+             (list (cons "Content-Security-Policy-Report-Only" "script-src 'nonce-abc'")) (wt/RespBytes "hello") nil))))
+         (chk "CSP non-nonce value" (not (null (admit p (list (cons "Content-Security-Policy" "report-uri /nonce-test")))))))))
+
+;; Keys separate tenants and principals, and shared keys never accept credentials.
+(def- test-isolation () -> bool
+  (let* ((p (plan 4096 nil nil)) (pt (plan 4096 nil t)) (pp (plan 4096 t nil)) (q (req nil))
+         (e (wt/make-reqenv 0 0 "" nil "" ""))
+         (a (wt/make-reqenv 0 0 "" nil "" "a")) (b (wt/make-reqenv 0 0 "" nil "" "b"))
+         (alice (wt/make-reqenv 0 0 "" t "alice" "a")) (bob (wt/make-reqenv 0 0 "" t "bob" "a")))
+    (and (chk "Authorization shared bypass" (null (ch/response-cache-lookup-key p (req (list (cons "Authorization" "Bearer x"))) e)))
+         (chk "tenant required" (null (ch/response-cache-lookup-key pt q e)))
+         (chk "tenants stay distinct" (not (equal (ch/response-cache-lookup-key p q a) (ch/response-cache-lookup-key p q b))))
+         (chk "principals stay distinct" (not (equal (ch/response-cache-lookup-key pp q alice) (ch/response-cache-lookup-key pp q bob))))
+         (chk "per-principal needs authentication" (null (ch/response-cache-lookup-key pp q a)))
+         (chk "shared refuses authenticated principal" (null (ch/response-cache-lookup-key p q alice))))))
+
+;; Every truncation of a valid envelope refuses, as do forged magic and reserved flags.
+(def- truncations ((raw str) (n i64)) -> bool
+  (or (fx>= n (len raw)) (and (null (ch/resp-envelope-decode (sub raw 0 n))) (truncations raw (fx+ n 1)))))
+
+;; Pin decoded body bytes as well as encoded framing.
+(def- test-envelopes () -> bool
+  (let ((raw (ch/resp-envelope-encode (resp "hello" nil))))
+    (and (chk "valid envelope" (not (null raw)))
+         (if (null raw) nil
+           (let ((r (ch/resp-envelope-decode raw)))
+             (and (chk "decoded body" (and (not (null r)) (equal (wt/webresp-body r) (wt/RespBytes "hello"))))
+                  (chk "all truncations" (truncations raw 0))
+                  (chk "forged magic" (null (ch/resp-envelope-decode (cat "AWC2" (sub raw 4 (len raw))))))
+                  (chk "forged flags" (null (ch/resp-envelope-decode (cat (sub raw 0 6) (bytes-byte 2) (sub raw 7 (len raw))))))))))))
+
+;; Forty refusals must not allocate a body-sized temporary for each response.
+(def- refusal-loop ((n i64) (p ch/ResponseCachePlan) (r wt/WebResp)) -> str
+  (cond
+    ((fx<= n 0) "CACHE_HTTP_REFUSAL_MEM_OK")
+    ((null (ch/response-cache-admit p (req nil) r))
+     (refusal-loop (fx- n 1) p r))
+    (t (error "refusal admitted"))))
+
+;; Over-limit bytes must bypass the body scans and envelope builder.
+(def oversized-bytes () -> str
+  (refusal-loop 40 (plan 1048576 nil nil) (resp (fill 2097152 (strbuf-new 2097152)) nil)))
+
+;; A single-part SafeHtml response must use the same conservative bound.
+(def oversized-html () -> str
+  (refusal-loop 40 (plan 1048576 nil nil)
+    (wt/make-webresp 200 (list (cons "Content-Type" "text/html")) nil
+      (wt/RespHtml (html/html-render-safe (html/HText (fill 2097152 (strbuf-new 2097152))))) nil)))
+
+;; The stored length must refuse chunked HTML without joining it or building an envelope.
+(def oversized-chunked-html () -> str
+  (refusal-loop 40 (plan 1048576 nil nil)
+    (wt/make-webresp 200 (list (cons "Content-Type" "text/html")) nil
+      (wt/RespHtml (chunk-doc (fill 1048576 (strbuf-new 1048576)))) nil)))
+
+;; A secret header refuses a fitting chunked page without allocating a size-check copy.
+(def secret-chunked-html () -> str
+  (refusal-loop 40 (plan 4194304 nil nil)
+    (wt/make-webresp 200 (list (cons "Content-Type" "text/html") (cons "WWW-Authenticate" "Basic")) nil
+      (wt/RespHtml (chunk-doc (fill 1048576 (strbuf-new 1048576)))) nil)))
+
+;; Consume admitted wire sizes so the allocation gate exercises the complete admitted path.
+(def- admission-loop ((n i64) (p ch/ResponseCachePlan) (r wt/WebResp)) -> str
+  (if (fx<= n 0) "CACHE_HTTP_ADMISSION_MEM_OK"
+    (let ((a (ch/response-cache-admit p (req nil) r)))
+      (if (and (not (null a)) (fx= (len (car a)) 8230) (fx= (cdr a) 60000))
+        (admission-loop (fx- n 1) p r)
+        (error "chunked page not admitted")))))
+
+;; A fitting page held in two chunks must not allocate an additional size-check copy.
+(def admitted-chunked-html () -> str
+  (admission-loop 400 (plan 16384 nil nil)
+    (wt/make-webresp 200 (list (cons "Content-Type" "text/html")) nil
+      (wt/RespHtml (chunk-doc (fill 4096 (strbuf-new 4096)))) nil)))
+
+;; A refusing shared directive must bypass body scans even when the body fits.
+(def private-body () -> str
+  (refusal-loop 40 (plan 4194304 nil nil) (resp (fill 2097152 (strbuf-new 2097152)) (list (cons "Cache-Control" "private")))))
+
+;; no-store refuses in both cache scopes before allocating a lowered body.
+(def no-store-body () -> str
+  (refusal-loop 40 (plan 4194304 t nil) (resp (fill 2097152 (strbuf-new 2097152)) (list (cons "Cache-Control" "no-store")))))
+
+;; Run every value-level regression without capabilities.
+(def main () -> str
+  (if (and (test-bounds) (test-refusals) (test-isolation) (test-envelopes)) "ALL_TESTS_PASSED cache_http_refusal" (error "cache HTTP test failed")))

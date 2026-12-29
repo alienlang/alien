@@ -6997,7 +6997,21 @@
       (ra run-modes "r18_audit" "tests/core/r18_audit_test.aln" nil "ALL_TESTS_PASSED" all)))
     ;; Section pure: str/sjson/cli, prof and stdlib regression tests, in every mode, plus the str and
     ;; prof heap bounds (each case in its own process, PEAK_LIVE <= 96 MiB, folded stacks in a 29 MiB heap).
-    (sec "pure" '((ra run-modes "script_pure --caps none" "tests/core/script_pure_test.aln" ("--caps" "none") "wave1-cli-ok)" all)
+    (sec "pure" '((ra run-modes "cache_http_refusal --strict-types --caps none"
+        "tests/web/pure/cache_http_refusal_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "cache_http_refusal" "tests/web/pure/cache_http_refusal_test.aln")
+      (rat run-pure-wasm32-compact "cache_http_refusal" "tests/web/pure/cache_http_refusal_test.aln")
+      (rat run-peak-live-cases-rt "cache_http_refusal" "tests/web/pure/cache_http_refusal_test.aln" strict
+        ("oversized-bytes" "oversized-html" "oversized-chunked-html" "secret-chunked-html" "private-body" "no-store-body") "CACHE_HTTP_REFUSAL_MEM_OK"
+        (mem 16777216 12582912 0) (o1 o2 o1gc o2gc os))
+      ;; Each allocation ceiling is the measured unchanged path plus less than 0.5%.
+      (rat run-peak-live-cases-rt "cache_http_admission" "tests/web/pure/cache_http_refusal_test.aln" strict
+        ("admitted-chunked-html") "CACHE_HTTP_ADMISSION_MEM_OK" (mem 16777216 13749008 0) (o1 o1gc))
+      (rat run-peak-live-cases-rt "cache_http_admission" "tests/web/pure/cache_http_refusal_test.aln" strict
+        ("admitted-chunked-html") "CACHE_HTTP_ADMISSION_MEM_OK" (mem 16777216 13729720 0) (o2 o2gc))
+      (rat run-peak-live-cases-rt "cache_http_admission" "tests/web/pure/cache_http_refusal_test.aln" strict
+        ("admitted-chunked-html") "CACHE_HTTP_ADMISSION_MEM_OK" (mem 16777216 13729768 0) (os))
+      (ra run-modes "script_pure --caps none" "tests/core/script_pure_test.aln" ("--caps" "none") "wave1-cli-ok)" all)
       (ra run-opt-fallback-dual "db.embed_wasm_accounts (9 @opt-hot)" "lib/db/embed_wasm_accounts.aln")
       (ra run-modes "script_pure --caps none --check-contracts" "tests/core/script_pure_test.aln" ("--caps" "none" "--check-contracts") "wave1-cli-ok)"
         (o1))

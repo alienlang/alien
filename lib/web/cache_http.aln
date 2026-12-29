@@ -501,11 +501,14 @@
   ;; 5. Conservative Response Admission & TTL Calculation
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff any CSP header line contains "'nonce-" (ASCII case-insensitive).
-  (def- csp-nonce-hdr-p ((hs (list str))) -> bool
+  ;; Inspect both CSP field names in one pass without building intermediate value lists.
+  (def- csp-nonce-hdr-p ((hs (list (pair str str)))) -> bool
     (and (not (null hs))
-         (or (fx>= (string-find (bytes-ascii-downcase (car hs)) "'nonce-" 0) 0)
-             (csp-nonce-hdr-p (cdr hs)))))
+         (let* ((h (car hs)) (k (car h)) (n (len k))
+                (csp (and (or (fx= n 23) (fx= n 35))
+                          (hc/ascii-ci-at-p k 0 (if (fx= n 23) "content-security-policy" "content-security-policy-report-only")))))
+           (or (and csp (fx>= (string-find (bytes-ascii-downcase (cdr h)) "'nonce-" 0) 0))
+               (csp-nonce-hdr-p (cdr hs))))))
 
   ;; True iff some '=' of s at or after p follows "nonce" (ASCII case-insensitive). After a miss at e the next possible
   ;; match ends at e + 6 or later, because "nonce" itself holds no '='.
@@ -634,18 +637,23 @@
     (let* ((cfg (responsecacheplan-cfg plan)) (hdrs (wt/webresp-headers resp)) (trl (wt/webresp-trailers resp))
            (shared (match (responsecachecfg-scope cfg) ((CacheShared) t) (_ nil)))
            (cc-res (scan-cc-lines (append (hc/header-values hdrs "cache-control") (hc/header-values trl "cache-control")) shared -1 -1))
-           (csp-lines (append (hc/header-values hdrs "content-security-policy")
-                        (append (hc/header-values hdrs "content-security-policy-report-only")
-                          (append (hc/header-values trl "content-security-policy")
-                            (hc/header-values trl "content-security-policy-report-only")))))
            (allowed-vary (responsecacheplan-vary-headers plan)))
       (cond
         ((or (not (equal (wt/webreq-method req) "GET")) (req-has-body-p req) (not (fx= (wt/webresp-status resp) 200))) nil)
         ((or (hc/has-field-in-p hdrs '("set-cookie" "set-cookie2" "content-encoding"))
              (hc/has-field-in-p trl '("set-cookie" "set-cookie2" "content-encoding"))) nil)
-        ((or (cmpc/compress-secret-signal-p resp) (csp-nonce-hdr-p csp-lines) (body-nonce-p (wt/webresp-body resp))) nil)
+        ((car cc-res) nil)
+        ;; Every encoded body costs at least its bytes plus the 13-byte envelope prefix.
+        ;; Use SafeHtml's stored length, not materialized bytes, before secret scans or envelope allocation.
+        ((match (wt/webresp-body resp)
+           ((wt/RespBytes s) (fx> (len s) (fx- (responsecachecfg-max-entry-bytes cfg) 13)))
+           ((wt/RespHtml d)
+            (and (fx= (html/safehtml-part-count d) 1)
+                 (fx> (html/safehtml-byte-len d) (fx- (responsecachecfg-max-entry-bytes cfg) 13))))
+           (_ nil)) nil)
+        ((or (cmpc/compress-secret-signal-p resp) (csp-nonce-hdr-p hdrs) (csp-nonce-hdr-p trl) (body-nonce-p (wt/webresp-body resp))) nil)
         ((or (not (vary-admissible-p (hc/vary-tokens hdrs) allowed-vary))
-             (not (vary-admissible-p (hc/vary-tokens trl) allowed-vary)) (car cc-res)) nil)
+             (not (vary-admissible-p (hc/vary-tokens trl) allowed-vary))) nil)
         (t
          (let ((env-bytes (resp-envelope-encode resp)))
            (if (or (null env-bytes) (fx> (len env-bytes) (responsecachecfg-max-entry-bytes cfg))) nil
