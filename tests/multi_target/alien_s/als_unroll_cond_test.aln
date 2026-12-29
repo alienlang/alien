@@ -2,6 +2,7 @@
 ;;; Check Typed Alien-S source unrolling before AIR lowering and execute the same
 ;;; leaves on x86-64, AArch64 and Wasm32 with independent expected results.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 
@@ -360,7 +361,7 @@
       (progn (print "[SKIP] AArch64 execution: assembler, linker or runner not found") nil))))
 
 ;; Link and run already verified objects using only a thin C-ABI or module-loader boundary.
-(def- run-target ((target str) (obj str) (d str) (host str)) -> bool (!fs-ro !exec !io)
+(def- run-target ((target str) (obj str) (d str) (host str)) -> bool (!fs-ro !exec !io !try)
   (let ((exe (cat obj ".exe")))
     (cond
       ((equal target "wasm32-none")
@@ -372,13 +373,13 @@
            (progn (print "[SKIP] Wasm32 execution: wasm-ld or Node not found") nil))))
       ((equal target "aarch64-linux") (run-aarch64 obj exe d host))
       (else
-       (let ((cc (sh/which "cc")))
-         (if (and (equal host "x86_64") cc)
-           (progn (run-ok (list cc (cat d "/run.c") obj "-o" exe)) (run-ok (list exe)) t)
+       (let ((cc (ch/compiler-command "CC" (list "gcc" "cc" "clang"))))
+         (if (and (equal host "x86_64") (pairp cc))
+           (progn (run-ok (append cc (list (cat d "/run.c") obj "-o" exe))) (run-ok (list exe)) t)
            (progn (print "[SKIP] x86-64 execution: x86-64 host or cc not found") nil)))))))
 
 ;; Build each profile with the independent verifier, and execute when tools are present.
-(def- matrix-target ((alien str) (src str) (d str) (host str) (target str) (opts (list str)) (ran i64)) -> i64 (!fs-ro !exec !io)
+(def- matrix-target ((alien str) (src str) (d str) (host str) (target str) (opts (list str)) (ran i64)) -> i64 (!fs-ro !exec !io !try)
   (if (null opts) ran
     (let* ((opt (car opts)) (obj (cat d "/" target opt ".o")))
       (run-ok (list alien "--target" target opt "--allow-fp-simd" "--verify-ir" "--file" src "--out-obj" obj))
@@ -392,7 +393,7 @@
   (if (null forms) (reverse acc) (source-lines (cdr forms) (cons (format-sexp (car forms)) acc))))
 
 ;; Run structural and live checks in isolated scratch storage.
-(def- suite ((d str)) -> i64 (!fs !exec !io)
+(def- suite ((d str)) -> i64 (!fs !exec !io !try)
   (let* ((src (cat d "/unroll.als"))
          (scans (list (scan-form 'stride-scan '(load-u64 s i))
                       (scan-form 'field-scan '(+ (load-u64 s i) (field-at Box xs s 0 0)))))
@@ -411,7 +412,7 @@
         ((set! acc (v128-extract-i32 (v128-splat-i32 i) acc)) "bad v128 imm")
         ((set! acc (v128-extract-i32 (v128-insert-i32 (v128-splat-i32 0) acc i) 0)) "bad v128 imm")))
     (write-file (cat d "/run.c")
-      "#include <stdint.h>\n#include <stdio.h>\nextern int64_t check_all(uint8_t *, int64_t);\nint main(void) { uint64_t sc[8] = {0}; int64_t rc = check_all((uint8_t *)sc, 64); if (rc) fprintf(stderr, \"unroll case %lld\\n\", (long long)rc); return rc != 0; }\n")
+      "#include <stdint.h>\n#include <stdio.h>\nextern int64_t check_all(uint8_t *, int64_t);\nint main(void) {\n  uint64_t sc[8] = {0};\n  int64_t rc = check_all((uint8_t *)sc, 64);\n  if (rc) fprintf(stderr, \"unroll case %lld\\n\", (long long)rc);\n  return rc != 0;\n}\n")
     (write-file (cat d "/start-a64.s")
       ".text\n.globl _start\n_start:\n sub sp, sp, #64\n mov x0, sp\n mov x1, #64\n bl check_all\n mov x8, #93\n svc #0\n.section .note.GNU-stack,\"\",%progbits\n")
     (write-file (cat d "/run.cjs")

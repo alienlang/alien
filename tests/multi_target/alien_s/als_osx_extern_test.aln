@@ -8,6 +8,7 @@
 ;;; multi-signature extern-c compiles with --lib --out-obj and proves
 ;;; one UND symbol for three bindings.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 
@@ -241,9 +242,9 @@
 
 ;; Live x86-64 execution of hosted multi-signature extern-c.
 (def- test-live-multi ((alien str) (d str)) -> bool (!io !fs !exec !try)
-  (let* ((cc (or (sh/which "gcc") (sh/which "cc")))
+  (let* ((cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
          (host (s/rstrip-nl (run-ok (list "uname" "-m"))))
-         (skip (or (null cc) (not (s/contains host "x86_64")))))
+         (skip (or (not (pairp cc)) (not (s/contains host "x86_64")))))
     (if skip
       (progn (print "[SKIP] live hosted multi-signature execution: x86-64 host or compiler not found") t)
       (let* ((src (cat d "/multi-live.aln"))
@@ -283,7 +284,7 @@
                          "  puts(\"OSX_EXTERN_OK\");\n"
                          "}\n")))
              (exe (cat d "/multi-live"))
-             (c (sys-exec (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread") ""))
+             (c (sys-exec (append cc (list "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread")) ""))
              (x (if (fx= (at c 0) 0) (sys-exec (list "timeout" "60" exe) "") (vec 1 "" "link failed"))))
 
         (chk (and (ok-p r) (fx= (at c 0) 0) (fx= (at x 0) 0)
@@ -457,7 +458,7 @@
          "extern-data `$` and L-prefixed identifiers emit on x86-64-windows")))
 
 ;; Serialize and run every group in isolated scratch storage.
-(def- suite ((d str)) -> i64 (!fs !exec !io)
+(def- suite ((d str)) -> i64 (!fs !exec !io !try)
   (let* ((alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
          (ok (and (test-dollar alien d)
                   (test-dollar-win alien d)

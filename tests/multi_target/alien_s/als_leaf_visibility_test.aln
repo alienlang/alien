@@ -12,6 +12,7 @@
 ;;;   7. Compile-time errors, in the compiler and in `alien-lean`, which otherwise ignores the attribute.
 ;;; Missing optional host tools print `[SKIP]`.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 
@@ -41,11 +42,13 @@
 (def- t-tool ((names (list str))) -> str (!fs-ro !exec)
   (if (null names) ""
     (let ((w (sh/which (car names)))) (if (and (stringp w) (sh/exec-p w)) w (t-tool (cdr names))))))
-;; Clang if it finds the C headers, or "": the one that comes with Lean 4 has none of its own.
-(def- t-clang ((d str)) -> str (!io !fs !exec)
-  (let ((cc (t-tool '("clang"))) (f (cat d "/probe.c")))
-    (write-file f "#include <stddef.h>\n#include <stdint.h>\n")
-    (if (and (not (equal cc "")) (fx= (at (sys-exec (list cc "-fsyntax-only" f) "") 0) 0)) cc "")))
+;; Clang if it finds the C headers, or nil: the one that comes with Lean 4 has none of its own.
+(def- t-clang ((d str)) -> (list str) (!io !fs !exec !try)
+  (let* ((cc (ch/compiler-command "" (list "clang"))) (f (cat d "/probe.c")))
+    (if (not (pairp cc))
+      nil
+      (progn (write-file f "#include <stddef.h>\n#include <stdint.h>\n")
+        (if (fx= (at (sys-exec (append cc (list "-fsyntax-only" f)) "") 0) 0) cc nil)))))
 ;; `src` with its first `old` replaced by `new`; a missing `old` stops the test, so a mutant can never be a no-op.
 (def- t-sub1 ((src str) (old str) (new str)) -> str
   (let ((i (string-find src old 0)))
@@ -271,15 +274,15 @@
 ;; The declaration of `nm` with attribute `v` in header text.
 (def- hdr-decl ((nm str) (v str)) -> str
   (cat "#if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)\n__attribute__((visibility(\"" v "\")))\n#endif\nint64_t " nm "("))
-;; Compile the header under `-Werror` with `cc` in both languages.
-(def- hdr-cc ((d str) (cc str)) -> bool (!io !fs !exec)
+;; Compile the header under `-Werror` with `cc` in both languages. Minimal C11 header smoke.
+(def- hdr-cc ((d str) (cc (list str))) -> bool (!io !fs !exec)
   (progn
     ;; A second declaration must agree with the first, so a wrong attribute is an error.
     (write-file (cat d "/u.c") "#include \"v.h\"\nextern __attribute__((visibility(\"default\"))) int64_t pub_add(int64_t a, int64_t b);\nint64_t use(void);\nint64_t use(void) { return pub_add(1, 2) + hid_sub(3, 4) + plain(5); }\n")
-    (t-ok (cat cc ": C, -fvisibility=hidden -Werror") (list cc "-x" "c" "-std=c11" "-Wall" "-Wextra" "-Wattributes" "-Werror" "-fvisibility=hidden" "-I" d "-c" (cat d "/u.c") "-o" (cat d "/u.o")))
-    (t-ok (cat cc ": C++, -fvisibility=hidden -Werror") (list cc "-x" "c++" "-std=c++17" "-Wall" "-Wextra" "-Wattributes" "-Werror" "-fvisibility=hidden" "-I" d "-c" (cat d "/u.c") "-o" (cat d "/u.o"))) t))
+    (t-ok (cat (car cc) ": C, -fvisibility=hidden -Werror") (append cc (list "-x" "c" "-std=c11" "-Wall" "-Wextra" "-Wattributes" "-Werror" "-fvisibility=hidden" "-I" d "-c" (cat d "/u.c") "-o" (cat d "/u.o"))))
+    (t-ok (cat (car cc) ": C++, -fvisibility=hidden -Werror") (append cc (list "-x" "c++" "-std=c++17" "-Wall" "-Wextra" "-Wattributes" "-Werror" "-fvisibility=hidden" "-I" d "-c" (cat d "/u.c") "-o" (cat d "/u.o")))) t))
 ;; Header text, C compilers, and the live library; returns the number of skips.
-(def- dso-suite ((al str) (d str) (gcc str) (clang str) (lld str)) -> i64 (!io !fs !exec)
+(def- dso-suite ((al str) (d str) (gcc (list str)) (clang (list str)) (lld str)) -> i64 (!io !fs !exec)
   (let* ((f (cat d "/v.als")) (o (cat d "/v.o")) (h (cat d "/v.h")) (so (cat d "/libv.so")))
     (write-file f (src-mod (at-def) (at-hid) nil))
     (t-ok "x86-64-linux: object and header" (c-argv al "x86-64-linux" nil f o (list "--hidden" "--verify-ir" "--emit-header" h)))
@@ -288,13 +291,13 @@
       (t-check "header: hidden attribute" (s/contains x (hdr-decl "hid_sub" "hidden")))
       (t-check "header: no attribute without the clause" (s/contains x ";\nint64_t plain(int64_t a);")))
     (write-file (cat d "/host.c") (c-host))
-    (fx+ (if (equal gcc "") (t-skip "C compilers and live dlsym" "gcc")
+    (fx+ (if (not (pairp gcc)) (t-skip "C compilers and live dlsym" "gcc")
            (progn
              (hdr-cc d gcc)
-             (t-ok "link libv.so" (list gcc "-shared" "-nostdlib" "-Wl,-z,defs" "-o" so o))
-             (t-ok "build host" (list gcc "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden" "-I" d (cat d "/host.c") "-o" (cat d "/host") so (cat "-Wl,-rpath," d) "-ldl"))
+             (t-ok "link libv.so" (append gcc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" so o)))
+             (t-ok "build host" (append gcc (list "-Wall" "-Wextra" "-Werror" "-fvisibility=hidden" "-I" d (cat d "/host.c") "-o" (cat d "/host") so (cat "-Wl,-rpath," d) "-ldl")))
              (t-ok "live dlsym: pub_add found, hid_sub, plain and triple not" (list (cat d "/host") so)) 0))
-      (fx+ (if (equal clang "") (t-skip "header under clang" "clang with C headers") (progn (hdr-cc d clang) 0))
+      (fx+ (if (not (pairp clang)) (t-skip "header under clang" "clang with C headers") (progn (hdr-cc d clang) 0))
         (if (equal lld "") (t-skip "AArch64 dynamic symbols" "ld.lld")
           (progn (dyn-suite al d lld '("x86-64-linux" "aarch64-linux" "aarch64-linux-android")) 0))))))
 ;; Dynamic symbols of a linked library for each target.
@@ -394,5 +397,5 @@
         (pass-suite al irv d t) (pass-suite al irv d nil)
         (image-suite al irv (t-bin "ALIEN_COMPILER" "build/alien-compiler") d '("x86-64-none" "aarch64-none")) (win-suite al d) (neg-suite al lean d (neg-rows))
         (lean-suite lean d (list (list both none) (list both none "--roots" "pub_add" "--slice-roots") (list (t-sub1 isr "(attrs isr)" "(attrs (visibility default) isr)") isr)))
-        (let ((n (fx+ (dso-suite al d (t-tool '("gcc" "cc")) (t-clang d) (t-tool '("ld.lld"))) (wasm-suite al d (t-tool '("wasm-ld")) (t-tool '("node"))))))
+        (let ((n (fx+ (dso-suite al d (ch/compiler-command "CC" (list "gcc" "cc" "clang")) (t-clang d) (t-tool '("ld.lld"))) (wasm-suite al d (t-tool '("wasm-ld")) (t-tool '("node"))))))
           (print (cat "als_leaf_visibility_test: " (if (fx= n 0) "ALL PASSED" (cat "PASSED-WITH-SKIPS (" (str n) ")")))) 0)))))
