@@ -2082,7 +2082,7 @@
   (cond
     ((or (eq hd 'field-get) (eq hd 'field-put!) (eq hd 'field-at) (eq hd 'field-at-put!)) 3)
     ((eq hd 'set!) 2)
-    ((or (eq hd 'extern-blob) (eq hd 'static-get) (eq hd 'static-set!) (eq hd 'static-addr) (eq hd 'static-atomic-load) (eq hd 'extern-addr)) 2)
+    ((or (eq hd 'static-get) (eq hd 'static-set!) (eq hd 'static-addr) (eq hd 'extern-addr) (and (symbolp hd) (let ((nm (symbol-to-string hd))) (and (fx>= (len nm) 14) (string-eq-at nm 0 "static-atomic-"))))) 2)
     (t 1)))
 ;; Pushes `('lit . elem)` for the first `keep` items of `xs` and `('down . elem)` for the remaining expression items.
 (def- xa-air-rt-s-push-form (xs (keep i64) rest) (xa-obj-wasm-bs (reverse (xa-air-rt-s-tag-form xs keep nil)) rest))

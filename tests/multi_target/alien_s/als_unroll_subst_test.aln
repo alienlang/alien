@@ -10,7 +10,13 @@
 ;;; `(extern-blob i)`, `(static-get s)` and `(static-set! s ...)` with a matching
 ;;; loop variable failed to build ("expected an identifier"); `at`, `len`,
 ;;; `load-i32`, 1/9-trip controls and the shadowed inner `let` already passed on
-;;; main and stay green as controls (atomics and SIMD have no live case here).
+;;; main and stay green as controls. P1 covers the 8 remaining static atomic
+;;; forms (`static-atomic-load-acq`, `static-atomic-store!`,
+;;; `static-atomic-store-rel!`, `static-atomic-cas!`, `static-atomic-xchg!`,
+;;; `static-atomic-xadd!`, `static-atomic-fetch-or!`, `static-atomic-fetch-and!`)
+;;; the same way: each loop variable matches its `:atomic` static (2/4/8 turns),
+;;; operand 1 must stay the static identifier while the value/expected/desired/
+;;; delta/mask operands still substitute the loop variable (SIMD has no case here).
 
 (import sh :as sh)
 (import str :as s)
@@ -278,6 +284,97 @@
         (static-set! s acc)
         (return acc)))))
 
+;; Static-atomic identifier-name leaves (P1): every loop variable matches its
+;; `:atomic` static, so substitution must keep operand 1 verbatim while still
+;; substituting the value/expected/desired/delta/mask operands. Without the fix
+;; every leaf below fails to build ("expected an identifier"). Static names
+;; avoid the blob (`i`) and plain-static (`s`) names used above.
+(def- atomic-forms ()
+  '((static-i64 a 0 :atomic)
+    (static-i64 b 0 :atomic)
+    (static-i64 c 0 :atomic)
+    (static-i64 e 0 :atomic)
+    (static-i64 f 0 :atomic)
+    (static-i64 g 0 :atomic)
+    (static-i64 h 0 :atomic)
+    (static-i64 u 0 :atomic)))
+
+;; `load-acq` over stored (t+10): acc = 10n + n(n-1)/2 (21/46/108), final n+9.
+(def- atomic-load-leaf (name n)
+  `(def- ,name () -> i64
+     (static-atomic-store! a 0)
+     (let ((acc i64 0) (a i64 0))
+       (while (< a ,n)
+         (static-atomic-store! a (+ a 10))
+         (set! acc (+ acc (static-atomic-load-acq a)))
+         (set! a (+ a 1)))
+       (return acc))))
+;; `store!` of (t+10): final = n+9 (11/13/17).
+(def- atomic-store-leaf (name n)
+  `(def- ,name () -> i64
+     (let ((b i64 0))
+       (while (< b ,n)
+         (static-atomic-store! b (+ b 10))
+         (set! b (+ b 1))))
+     (return (static-atomic-load-acq b))))
+;; `store-rel!` of (t + current): the value stays symbolic through a load so the
+;; release store keeps its atomic marking under --verify-ir (a constant value
+;; would take the elided plain-store path); final = triangular (1/6/28).
+(def- atomic-store-rel-leaf (name n)
+  `(def- ,name () -> i64
+     (static-atomic-store! c 0)
+     (let ((c i64 0))
+       (while (< c ,n)
+         (static-atomic-store-rel! c (+ c (static-atomic-load-acq c)))
+         (set! c (+ c 1))))
+     (return (static-atomic-load-acq c))))
+;; `cas!` re-stores t then swaps in (t+100): acc = n(n-1)/2 (1/6/28), final n+99.
+(def- atomic-cas-leaf (name n)
+  `(def- ,name () -> i64
+     (static-atomic-store! e 0)
+     (let ((acc i64 0) (e i64 0))
+       (while (< e ,n)
+         (static-atomic-store! e e)
+         (set! acc (+ acc (static-atomic-cas! e e (+ e 100))))
+         (set! e (+ e 1)))
+       (return acc))))
+;; `xchg!` of (t+100) from 0: acc olds sum (100/303/721), final n+99.
+(def- atomic-xchg-leaf (name n)
+  `(def- ,name () -> i64
+     (static-atomic-store! f 0)
+     (let ((acc i64 0) (f i64 0))
+       (while (< f ,n)
+         (set! acc (+ acc (static-atomic-xchg! f (+ f 100))))
+         (set! f (+ f 1)))
+       (return acc))))
+;; `xadd!` of (t+1) from 0: acc olds sum (1/10/84), final n(n+1)/2 (3/10/36).
+(def- atomic-xadd-leaf (name n)
+  `(def- ,name () -> i64
+     (static-atomic-store! g 0)
+     (let ((acc i64 0) (g i64 0))
+       (while (< g ,n)
+         (set! acc (+ acc (static-atomic-xadd! g (+ g 1))))
+         (set! g (+ g 1)))
+       (return acc))))
+;; `fetch-or!` of (t+1) from 0: acc olds sum (1/7/35), final (3/7/15).
+(def- atomic-or-leaf (name n)
+  `(def- ,name () -> i64
+     (static-atomic-store! h 0)
+     (let ((acc i64 0) (h i64 0))
+       (while (< h ,n)
+         (set! acc (+ acc (static-atomic-fetch-or! h (+ h 1))))
+         (set! h (+ h 1)))
+       (return acc))))
+;; `fetch-and!` of (t+240) from 255: acc olds sum (495/975/1935), final 240.
+(def- atomic-and-leaf (name n)
+  `(def- ,name () -> i64
+     (static-atomic-store! u 255)
+     (let ((acc i64 0) (u i64 0))
+       (while (< u ,n)
+         (set! acc (+ acc (static-atomic-fetch-and! u (+ u 240))))
+         (set! u (+ u 1)))
+       (return acc))))
+
 ;; Shadowed inner `let` keeps the outer IV for the address while the inner name hides it.
 ;; Per-iteration inner (i+100) plus buf (i+1): 101+103+105+107 = 416.
 (def- shadow-leaf ()
@@ -300,6 +397,14 @@
     (store-leaf 'ps8-2 'ptr-put-u8! 2) (store-leaf 'ps8-4 'ptr-put-u8! 4) (store-leaf 'ps8-8 'ptr-put-u8! 8)
     (addr-leaf 'ad-2 2) (addr-leaf 'ad-4 4) (addr-leaf 'ad-8 8)
     (null-leaf 'nu-4 4)
+    (atomic-load-leaf 'aload-2 2) (atomic-load-leaf 'aload-4 4) (atomic-load-leaf 'aload-8 8)
+    (atomic-store-leaf 'astore-2 2) (atomic-store-leaf 'astore-4 4) (atomic-store-leaf 'astore-8 8)
+    (atomic-store-rel-leaf 'astrel-2 2) (atomic-store-rel-leaf 'astrel-4 4) (atomic-store-rel-leaf 'astrel-8 8)
+    (atomic-cas-leaf 'acas-2 2) (atomic-cas-leaf 'acas-4 4) (atomic-cas-leaf 'acas-8 8)
+    (atomic-xchg-leaf 'axchg-2 2) (atomic-xchg-leaf 'axchg-4 4) (atomic-xchg-leaf 'axchg-8 8)
+    (atomic-xadd-leaf 'axadd-2 2) (atomic-xadd-leaf 'axadd-4 4) (atomic-xadd-leaf 'axadd-8 8)
+    (atomic-or-leaf 'aor-2 2) (atomic-or-leaf 'aor-4 4) (atomic-or-leaf 'aor-8 8)
+    (atomic-and-leaf 'aand-2 2) (atomic-and-leaf 'aand-4 4) (atomic-and-leaf 'aand-8 8)
     (wload32-leaf 'ld32-4 4) (wstore32-leaf 'st32-4 4)
     (wload64-leaf 'ld64-4 4) (wstore64-leaf 'st64-4 4)))
 
@@ -378,6 +483,54 @@
      (if (!= (call-leaf blob-sum) 548) (return 49))
      (if (!= (call-leaf static-name-sum) 50) (return 50))
      (if (!= (static-get s) 50) (return 51))
+     (if (!= (call-leaf aload-2) 21) (return 52))
+     (if (!= (static-atomic-load-acq a) 11) (return 53))
+     (if (!= (call-leaf aload-4) 46) (return 54))
+     (if (!= (static-atomic-load-acq a) 13) (return 55))
+     (if (!= (call-leaf aload-8) 108) (return 56))
+     (if (!= (static-atomic-load-acq a) 17) (return 57))
+     (if (!= (call-leaf astore-2) 11) (return 58))
+     (if (!= (static-atomic-load-acq b) 11) (return 59))
+     (if (!= (call-leaf astore-4) 13) (return 60))
+     (if (!= (static-atomic-load-acq b) 13) (return 61))
+     (if (!= (call-leaf astore-8) 17) (return 62))
+     (if (!= (static-atomic-load-acq b) 17) (return 63))
+     (if (!= (call-leaf astrel-2) 1) (return 64))
+     (if (!= (static-atomic-load-acq c) 1) (return 65))
+     (if (!= (call-leaf astrel-4) 6) (return 66))
+     (if (!= (static-atomic-load-acq c) 6) (return 67))
+     (if (!= (call-leaf astrel-8) 28) (return 68))
+     (if (!= (static-atomic-load-acq c) 28) (return 69))
+     (if (!= (call-leaf acas-2) 1) (return 70))
+     (if (!= (static-atomic-load-acq e) 101) (return 71))
+     (if (!= (call-leaf acas-4) 6) (return 72))
+     (if (!= (static-atomic-load-acq e) 103) (return 73))
+     (if (!= (call-leaf acas-8) 28) (return 74))
+     (if (!= (static-atomic-load-acq e) 107) (return 75))
+     (if (!= (call-leaf axchg-2) 100) (return 76))
+     (if (!= (static-atomic-load-acq f) 101) (return 77))
+     (if (!= (call-leaf axchg-4) 303) (return 78))
+     (if (!= (static-atomic-load-acq f) 103) (return 79))
+     (if (!= (call-leaf axchg-8) 721) (return 80))
+     (if (!= (static-atomic-load-acq f) 107) (return 81))
+     (if (!= (call-leaf axadd-2) 1) (return 82))
+     (if (!= (static-atomic-load-acq g) 3) (return 83))
+     (if (!= (call-leaf axadd-4) 10) (return 84))
+     (if (!= (static-atomic-load-acq g) 10) (return 85))
+     (if (!= (call-leaf axadd-8) 84) (return 86))
+     (if (!= (static-atomic-load-acq g) 36) (return 87))
+     (if (!= (call-leaf aor-2) 1) (return 88))
+     (if (!= (static-atomic-load-acq h) 3) (return 89))
+     (if (!= (call-leaf aor-4) 7) (return 90))
+     (if (!= (static-atomic-load-acq h) 7) (return 91))
+     (if (!= (call-leaf aor-8) 35) (return 92))
+     (if (!= (static-atomic-load-acq h) 15) (return 93))
+     (if (!= (call-leaf aand-2) 495) (return 94))
+     (if (!= (static-atomic-load-acq u) 240) (return 95))
+     (if (!= (call-leaf aand-4) 975) (return 96))
+     (if (!= (static-atomic-load-acq u) 240) (return 97))
+     (if (!= (call-leaf aand-8) 1935) (return 98))
+     (if (!= (static-atomic-load-acq u) 240) (return 99))
      (return 0)))
 
 (def- run-aarch64 ((obj str) (exe str) (d str) (host str)) -> bool (!fs-ro !exec !io)
@@ -412,8 +565,10 @@
 
 (def- matrix-target ((alien str) (src str) (d str) (host str) (target str) (opts (list str)) (ran i64)) -> i64 (!fs-ro !exec !io)
   (if (null opts) ran
-    (let* ((opt (car opts)) (obj (cat d "/" target opt ".o")))
-      (run-ok (list alien "--target" target opt "--allow-extern-c" "--allow-static-mut" "--embed-blob" (cat "i=" d "/i.bin") "--verify-ir" "--file" src "--out-obj" obj))
+    (let* ((opt (car opts)) (obj (cat d "/" target opt ".o"))
+           (extra (if (equal target "wasm32-none") (list "--allow-wasm-atomics") nil)))
+      (run-ok (append (list alien "--target" target opt "--allow-extern-c" "--allow-static-mut")
+                      (append extra (list "--embed-blob" (cat "i=" d "/i.bin") "--verify-ir" "--file" src "--out-obj" obj))))
       (let ((live (run-target target obj d host)))
         (print (cat "[PASS] " target " " opt (if live ": subst 2/4/8 + controls" ": verified object only")))
         (matrix-target alien src d host target (cdr opts) (if live (fx+ ran 1) ran))))))
@@ -423,7 +578,7 @@
 
 (def- suite ((d str)) -> i64 (!fs !exec !io)
   (let* ((src (cat d "/subst.als"))
-         (forms (append (leaves) (slice-forms) (width-forms) (ptr-forms) (blob-forms) (static-forms) (list (shadow-leaf)) (list (driver))))
+         (forms (append (leaves) (slice-forms) (width-forms) (ptr-forms) (blob-forms) (static-forms) (atomic-forms) (list (shadow-leaf)) (list (driver))))
          (alien (sh/getenv-or "ALIEN_BIN" "build/alien")))
     (write-file (cat d "/i.bin") "ABCD")
     (write-file src (cat (string-join (source-lines forms nil) "\n") "\n"))
