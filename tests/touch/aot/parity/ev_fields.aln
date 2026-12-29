@@ -1,19 +1,21 @@
-;;; tests/touch/aot/parity/ev_fields.aln -- Emitted event-record field parity for
-;;; NATIVE_EVENT(18) across the Swift and Kotlin builders.
+;;; tests/touch/aot/parity/ev_fields.aln -- What `update` receives from the generated Swift and Kotlin, per event kind.
 ;;;
-;;; The engine contract (ext/touch/core/am_codec_leaf_s.als `event`, checked by
-;;; tests/touch/unit/test_wave3_amev_validation.aln) leaves NATIVE_EVENT arg1
-;;; and arg2 free for two caller int parameters. The Swift generator used to
-;;; drop both (hard zeros); the slot now carries (code, arg1, arg2, payload)
-;;; with arg1 as UInt32, matching the handwritten bridge, and Kotlin masks to
-;;; the same u32 bits. iOS and web order are covered at run time by
-;;; tests/touch/ios_host/tree_probe.aln ("an event") and
-;;; tests/web/slice_w_host_test.aln ("exact NATIVE_EVENT + bind_gen").
-;;;
-;;; This test interprets the records the generators emit: it parses the slot
-;;; values out of the emitted kind-18 constructors and compares them as data,
-;;; so a repair that only moved text around (or a planted fault that puts the
-;;; zeros back) fails here. Runs with no Swift/Kotlin toolchain.
+;;; No Swift or Kotlin compiler is needed. The test cuts the emitted source into its functions once, gives every
+;;; host value (a touch position, a text revision, ...) a number, and follows each event from the place that
+;;; creates it to the place that hands it over, through every call and record in between:
+;;;   Swift:  AmEvRec -> the put sequence of `encodeAmev` -> bytes, which the engine's own decoder
+;;;           (touch.codec) must accept and read back. The signed `arg1` never gets there, only `arg1U` does.
+;;;   Kotlin: dispatchUI -> dispatchUIInner -> executeEventTurn -> the field array of the Event, masks applied.
+;;; The numbers that arrive must be exactly those of `expected-events`, which is one table for both languages.
+;;; A second check holds every constructor call in the Swift Store against the properties of its struct.
+;;; From the source: which variable, parameter, field or literal stands in each slot on the way. The text goes the whole way
+;;; too: the length and the bytes that `encodeAmev` puts, and the branch that builds the text field of the Event.
+;;; From this file: the host values themselves (`shared-values`, `swift-values`, `kotlin-values`) and what the
+;;; hand-written native view passes to its callback (`callback-values`). The three texts differ: 'typed' of a field, 'res' of an
+;;; effect result and 'nat' of a native view, so none stands in for another. That a string becomes the right UTF-8 is not
+;;; shown (`Array(x.utf8)` and `encodeUtf8Strict(x)` count as x).
+;;; Not covered: how the host values are computed, and the Swift and Kotlin record decoders (the ATOB suite). The store
+;;; probes of ui_store.aln let the compiled code run where there is a compiler, and want the text of a native event.
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --no-cache --lib-dir lib --lib-dir tests/touch
@@ -22,345 +24,709 @@
 (import parity.assertions)
 (import parity.probes)
 (import parity.ui_store)
-(import arm64_min_mods.support :only (sum-fails))
+(import parity.wire)
+(import touch.codec :as cod)
+(import result :as res)
 (import str :as s)
 
-;; Probe app: one NATIVE view bound to event 18; update observes arg1+arg2.
-(def- probe-src () -> str
-  (cat "(caps timer native)\n"
-       "(struct State (n i64))\n"
-       "(def init () -> State (make-State 0))\n"
-       "(def update ((s State) (ev Event)) -> (pair State (list Effect))\n"
-       "  (cons (make-State (+ (ev-arg1 ev) (ev-arg2 ev))) nil))\n"
-       "(def view ((s State)) -> VNode\n"
-       "  (v-node 12 1 (vec (make-prop 108 \"db_bridge\") (make-prop 109 \"cfg\")) (vec (make-bind 18 80)) nil (default-style) nil))\n"))
+;; ---- The contract ----
 
-;; Text between the first MARK at/after the SKIP-th ANCHOR occurrence and the
-;; next comma. Empty string when either is missing, so callers fail closed.
-(def- slot-after-n ((hay str) (anchor str) (mark str) (skip i64)) -> str
-  (let* ((a (nth-idx hay anchor 0 skip)))
-    (if (< a 0)
-      ""
-      (let* ((m (str-find-idx hay mark (+ a (len anchor)))))
-        (if (< m 0)
-          ""
-          (let* ((e (str-find-idx hay "," (+ m (len mark)))))
-            (if (< e 0) "" (sub hay (+ m (len mark)) e))))))))
+;; Every event the generated code delivers: its name, its numbers, and how many places in the Swift and in the
+;; Kotlin source deliver it. The numbers are `kind target handler arg0 arg1 arg2 arg3 arg4 'text'`, then from
+;; Swift the timestamp and the sample sequence where they are not 0. Only viewport and insets set a timestamp; all
+;; others must send the default of the wire struct, 0. Negative focal points and native ints arrive in arg1 as u32; the native
+;; event is also that of case native_args in test_native_codegen_parity.aln, which the bytecode and C11 engines
+;; run. SCROLL carries no viewport height from Swift, and from Kotlin no velocity and no generation: that is what the
+;; generators send today, not what the protocol asks for. A new place that sends an event raises its count here.
+;; Two counts depend on the Kotlin source KT. When its scroll functions take the height of the viewport, both must pass on
+;; the 8000 of the views. When it has a refresh box of its own, that one place serves the list and the scroll view.
+(def- expected-events ((kt str)) -> (list (tuple str str i64 i64))
+  (let ((tall (str-contains? kt "viewportHQ4: Long")) (box (str-contains? kt "fun EvTPullToRefreshBox(")))
+   (list
+    (vec "default viewport" "1 0 0 32 6240 13504 944 544 '' time 1 seq 1" 1 0)
+    (vec "viewport" "1 0 0 40 5000 9000 800 500 '' time 5 seq 5" 1 0)
+    (vec "default insets" "13 0 0 0 0 0 0 0 '' time 1 seq 1" 1 0)
+    (vec "insets with a sequence" "13 0 0 0 60 70 4000 0 '' time 5 seq 5" 1 0)
+    (vec "insets" "13 0 0 0 60 70 4000 0 ''" 0 1)
+    (vec "tap" "2 21 31 0 0 0 7 0 ''" 2 5)
+    (vec "long press" "3 21 31 0 0 0 7 0 ''" 1 3)
+    (vec "text" "4 21 31 0 44 0 7 0 'typed'" 1 1)
+    (vec "toggle" "5 21 31 0 1 0 7 0 ''" 2 2)
+    (vec "scroll" "6 21 31 1600 0 0 7 0 ''" 1 (if tall 0 2))
+    (vec "scroll with a height" "6 21 31 1600 8000 0 7 0 ''" 0 (if tall 2 0))
+    (vec "lazy scroll" "6 21 31 1600 0 -70 7 4 '' seq 6" 1 0)
+    (vec "nav pop" "7 0 0 0 3 0 7 0 ''" 3 1)
+    (vec "timer" "8 0 0 0 12 0 9 0 ''" 1 1)
+    (vec "effect result" "9 0 0 0 12 -4 9 0 'res'" 1 1)
+    (vec "swipe" "11 21 31 -800 1 300 7 120 ''" 1 1)
+    (vec "refresh" "12 21 31 1024 0 0 7 0 ''" 1 (if box 1 2))
+    (vec "pinch begin" "15 21 31 256 4294967248 52 7 0 ''" 1 1)
+    (vec "pinch move" "15 21 31 350 4294967248 52 7 1 ''" 1 1)
+    (vec "pinch end" "15 21 31 350 4294967248 52 7 2 ''" 1 1)
+    (vec "pinch cancel" "15 21 31 350 4294967248 52 7 3 ''" 3 2)
+    (vec "pan begin" "16 21 31 0 0 0 7 0 ''" 1 1)
+    (vec "pan move" "16 21 31 -800 0 300 7 1 ''" 1 1)
+    (vec "pan end" "16 21 31 -800 0 300 7 2 ''" 1 2)
+    (vec "pan cancel" "16 21 31 -800 0 300 7 3 ''" 3 2)
+    (vec "double tap" "17 21 31 -40 0 72 7 0 ''" 4 1)
+    (vec "accessibility double tap" "17 21 31 0 0 0 7 0 ''" 3 5)
+    (vec "native event" "18 21 31 -5 4294967293 -6 7 0 'nat'" 1 1))))
 
-;; Index of the SKIP-th occurrence (0-based) of NEEDLE at/after I, or -1.
-(def- nth-idx ((hay str) (needle str) (i i64) (skip i64)) -> i64
-  (let* ((a (str-find-idx hay needle i)))
-    (cond ((< a 0) -1)
-          ((= skip 0) a)
-          (t (nth-idx hay needle (+ a (len needle)) (- skip 1))))))
+;; ---- Reading calls and declarations ----
 
-;; Text between the first MARK at/after the first ANCHOR and the next comma.
-(def- slot-after ((hay str) (anchor str) (mark str)) -> str
-  (slot-after-n hay anchor mark 0))
+;; F of every element of XS.
+(def- (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+;; The elements of XS that satisfy OK.
+(def- (keep a) ((ok (fn (a) bool)) (xs (list a))) -> (list a)
+  (cond ((null xs) nil)
+        ((ok (car xs)) (cons (car xs) (keep ok (cdr xs))))
+        (t (keep ok (cdr xs)))))
+;; All lists of XSS in one.
+(def- (append-all a) ((xss (list (list a)))) -> (list a)
+  (if (null xss) nil (append (car xss) (append-all (cdr xss)))))
 
-;; One contract-table row: the slot MARK of the SKIP-th ANCHOR record in HAY
-;; must hold WANT. Prints the first failing line; returns 0/1.
-(def- chk ((label str) (hay str) (anchor str) (mark str) (want str) (skip i64)) -> i64 !io
-  (let* ((got (slot-after-n hay anchor mark skip)))
-    (if (equal got want)
-      0
-      (progn
-        (print-err (cat "[FAIL] ev-fields " label ": got \"" got "\" want \"" want "\""))
-        1))))
+;; Environment: a name or a whole source expression -> the value it stands for. The first entry wins.
+(type Env (list (pair str str)))
 
-;; Expect the kind-18 Swift record to deliver the caller params: code in
-;; arg0, arg1 in arg1U (arg1 itself never reaches the wire), arg2, text.
-(def- sw-kind18-fields ((sw str)) -> i64 !io
-  (let* ((a0 (slot-after sw "AmEvRec(kind: 18," "arg0: "))
-        (a1u (slot-after sw "AmEvRec(kind: 18," "arg1U: "))
-        (a2 (slot-after sw "AmEvRec(kind: 18," "arg2: "))
-        (tx (slot-after sw "AmEvRec(kind: 18," "strBytes: ")))
-    (if (and (equal a0 "Swift.Int64(code)")
-             (equal a1u "arg1")
-             (equal a2 "arg2")
-             (equal tx "bs)"))
-      0
-      (progn
-        (print-err (cat "[FAIL] ev-fields swift native slots: got arg0=\"" a0
-                        "\" arg1U=\"" a1u "\" arg2=\"" a2 "\" text=\"" tx "\""))
-        1))))
+;; A parameter or stored property. `fixed` marks a `let` with a value, which no initializer accepts.
+(struct Prop (name str) (default str) (fixed bool))
 
-;; Text between the first START at/after the first ANCHOR and the next END.
-;; Assert HAY holds PREFIX right after the first ANCHOR. Returns 0/1.
-(def- prefix-after ((label str) (hay str) (anchor str) (prefix str)) -> i64 !io
-  (let* ((a (str-find-idx hay anchor 0)))
-    (if (< a 0)
-      (progn (print-err (cat "[FAIL] ev-fields " label ": anchor missing")) 1)
-      (let* ((got (sub hay (+ a (len anchor)) (+ (+ a (len anchor)) (len prefix)))))
-        (if (equal got prefix)
-          0
-          (progn (print-err (cat "[FAIL] ev-fields " label ": got \"" got "\"")) 1))))))
+;; True for a byte of an identifier: a letter, a digit or an underscore.
+(def- name-byte? ((c i64)) -> bool
+  (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90)) (and (>= c 48) (<= c 57)) (= c 95)))
 
-;; Text between the first START at/after the first ANCHOR and the next END.
-(def- between-after ((hay str) (anchor str) (start str) (end str)) -> str
-  (let* ((a (str-find-idx hay anchor 0)))
-    (if (< a 0)
-      ""
-      (let* ((s (str-find-idx hay start (+ a (len anchor)))))
-        (if (< s 0)
-          ""
-          (let* ((e (str-find-idx hay end (+ s (len start)))))
-            (if (< e 0) "" (sub hay (+ s (len start)) e))))))))
+;; End of the identifier that starts at I.
+(def- name-end ((x str) (i i64)) -> i64
+  (if (and (< i (len x)) (name-byte? (byte x i))) (name-end x (+ i 1)) i))
 
-;; Expect the slot protocol and the view call site to carry all four values,
-;; and the call to forward each closure value to its own parameter.
-(def- sw-native-plumbing ((sw str)) -> i64 !io
-  (let* ((emit4 (str-contains? sw "emitEvent: @escaping @MainActor (Swift.Int32, Swift.UInt32, Swift.Int32, Swift.String) -> Void"))
-        (emit2 (str-contains? sw "(Swift.Int32, Swift.String) -> Void"))
-        (params (between-after sw "makeNativeView(kind: nkind, config: ncfg" ") {" " in"))
-        (fwd (between-after sw "store.dispatchNativeEvent(wireId: wireId, handlerId: hid" "code: " ", payload: ")))
-    (if (and emit4 (not emit2) (equal params " code, a1, a2, payload")
-             (equal fwd "code, arg1: a1, arg2: a2"))
-      0
-      (progn
-        (print-err (cat "[FAIL] ev-fields swift native plumbing: emit4=" (str emit4)
-                        " stale-emit2=" (str emit2) " call-params=\"" params "\" call-fwd=\"" fwd "\""))
-        1))))
-
-;; Expect the Kotlin kind-18 dispatch to pass a1/a2 through (regression guard).
-(def- kt-kind18-fields ((kt str)) -> i64 !io
-  (let* ((a1 (slot-after kt "dispatchUI(18" "arg1 = "))
-        (a2 (slot-after kt "dispatchUI(18" "arg2 = ")))
-    (if (and (equal a1 "a1.toLong()") (equal a2 "a2")
-             (str-contains? kt "onNativeEvent: (Int, Int, Int, String)"))
-      0
-      (progn
-        (print-err (cat "[FAIL] ev-fields kotlin native arg1/arg2: got arg1=\"" a1
-                        "\" arg2=\"" a2 "\""))
-        1))))
-
-;; Expect the emitted Kotlin runtime to mask arg1 to u32 bits, so values
-;; above 2^31 arrive as the same u32 the Swift slot carries.
-(def- kt-arg1-mask ((rt str)) -> i64 !io
-  (if (str-contains? rt "val a1u = a1 and 0xFFFFFFFFL")
-    0
-    (progn (print-err "[FAIL] ev-fields kotlin arg1 u32 mask missing") 1)))
-
-;; ---- Emitted-struct constructor checks (Swift memberwise-init rules) ----
-;; A let with a value is not a parameter of the memberwise initializer, so a
-;; call that passes it is an "extra argument" error; a var with a value is
-;; an optional parameter in declaration order. For every constructed call the
-;; labels must name stored properties in declaration order, required ones
-;; all present. Only pure-property structs are listed; structs with an
-;; explicit init (RevisionSnapshot, WireTree, WireScreen) are not checked.
-;; Assumes call arguments carry no string literals or depth-0 ternaries.
-;; Trim leading spaces.
-(def- trim-left ((s str)) -> str
-  (cond
-    ((equal s "") "")
-    ((str-contains? " \n\t\r" (sub s 0 1)) (trim-left (sub s 1 (len s))))
-    (t s)))
-(def- trim-right ((s str)) -> str
-  (cond
-    ((equal s "") "")
-    ((str-contains? " \n\t\r" (sub s (- (len s) 1) (len s))) (trim-right (sub s 0 (- (len s) 1))))
-    (t s)))
-;; True iff trimmed line starts with WORD plus space or end.
-(def- starts-word ((line str) (word str)) -> bool
-  (let* ((t (trim-left line)))
-    (and (>= (len t) (len word))
-         (equal (sub t 0 (len word)) word)
-         (or (= (len t) (len word)) (equal (sub t (len word) (+ (len word) 1)) " ")))))
-;; Drop one access modifier.
-(def- strip-access ((t str)) -> str
-  (cond ((starts-word t "public") (trim-left (sub t 6 (len t))))
-        ((starts-word t "fileprivate") (trim-left (sub t 11 (len t))))
-        ((starts-word t "private") (trim-left (sub t 7 (len t))))
-        ((starts-word t "internal") (trim-left (sub t 8 (len t))))
-        (t t)))
-;; Name up to the first space, colon or paren.
-(def- head-name ((s str)) -> str
-  (sub s 0 (name-end s 0)))
-(def- name-end ((s str) (i i64)) -> i64
-  (if (>= i (len s)) i
-    (let ((c (sub s i (+ i 1))))
-      (if (or (equal c " ") (equal c ":") (equal c "(")) i
-        (name-end s (+ i 1))))))
-;; Encode one property line: "L/V name", "LD/VD name" (has value),
-;; "SKIP" (blank), "END" (closing brace), "" (anything else: fail closed).
-(def- prop-of ((line str)) -> str
-  (let* ((t (strip-access (trim-left line))))
-    (cond
-      ((equal t "") "SKIP")
-      ((equal (sub t 0 1) "}") "END")
-      ((starts-word t "let")
-       (let* ((rest (trim-left (sub t 3 (len t)))) (nm (head-name rest)))
-         (if (equal nm "") ""
-           (if (= (str-find-idx rest "=" 0) -1) (cat "L " nm) (cat "LD " nm)))))
-      ((starts-word t "var")
-       (let* ((rest (trim-left (sub t 3 (len t)))) (nm (head-name rest)))
-         (if (equal nm "") ""
-           (if (= (str-find-idx rest "=" 0) -1) (cat "V " nm) (cat "VD " nm)))))
-      (t ""))))
-(def- prop-name ((p str)) -> str (sub p (+ (str-find-idx p " " 0) 1) (len p)))
-(def- is-defaulted ((p str)) -> bool
-  (or (equal (sub p 0 2) "LD") (equal (sub p 0 2) "VD")))
-(def- is-excluded ((p str)) -> bool (equal (sub p 0 2) "LD"))
-;; Property lines from I until the closing brace; nil when a line is foreign.
-(def- body-props ((lines (list str)) (i i64) (acc (list str))) -> (? (list str))
-  (if (>= i (len lines)) nil
-    (let ((p (prop-of (at lines i))))
+;; Top-level comma-separated items of the bracket at O, trimmed. Source without its end gives "UNTERMINATED".
+(def- items-at ((hay str) (o i64)) -> (list str)
+  (items-loop hay (+ o 1) 0 (+ o 1) nil))
+;; The same from byte I on, DEPTH brackets deep in the item that starts at FROM; ACC holds the items before it.
+(def- items-loop ((hay str) (i i64) (depth i64) (from i64) (acc (list str))) -> (list str)
+  (if (>= i (len hay))
+    (list "UNTERMINATED")
+    (let ((c (byte hay i)))
       (cond
-        ((equal p "END") (reverse acc))
-        ((equal p "SKIP") (body-props lines (+ i 1) acc))
-        ((equal p "") nil)
-        (t (body-props lines (+ i 1) (cons p acc)))))))
-(def- find-line ((lines (list str)) (needle str) (i i64)) -> i64
-  (cond
-    ((>= i (len lines)) -1)
-    ((str-contains? (at lines i) needle) i)
-    (t (find-line lines needle (+ i 1)))))
-;; True iff single-char C names a word character.
-(def- is-name-char ((c str)) -> bool
-  (str-contains? "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" c))
-;; Label of a segment: trimmed text before its first colon.
-(def- label-of ((seg str)) -> str
-  (trim-right (trim-left (label-raw seg))))
-(def- label-raw ((seg str)) -> str
-  (let ((c (str-find-idx seg ":" 0)))
-    (if (< c 0) seg (trim-left (sub seg 0 c)))))
-;; Labels of the call opening at O (index of "("); unterminated text fails.
-(def- call-labels ((hay str) (o i64)) -> (list str)
-  (labels-loop hay (+ o 1) 0 "" nil))
-(def- labels-loop ((hay str) (i i64) (depth i64) (seg str) (acc (list str))) -> (list str)
-  (if (>= i (len hay)) (cons "UNTERMINATED" acc)
-    (let ((c (sub hay i (+ i 1))))
-      (cond
-        ((or (equal c "(") (equal c "[") (equal c "{"))
-         (labels-loop hay (+ i 1) (+ depth 1) (cat seg c) acc))
-        ((or (equal c ")") (equal c "]") (equal c "}"))
-         (if (= depth 0)
-           (reverse (cons (label-of seg) acc))
-           (labels-loop hay (+ i 1) (- depth 1) (cat seg c) acc)))
-        ((and (equal c ",") (= depth 0)) (labels-loop hay (+ i 1) 0 "" (cons (label-of seg) acc)))
-        (t (labels-loop hay (+ i 1) depth (cat seg c) acc))))))
-;; Missing required property, or "" when complete.
-(def- missing-of ((props (list str))) -> str
-  (cond
-    ((null props) "")
-    ((is-defaulted (car props)) (missing-of (cdr props)))
-    (t (cat "missing " (prop-name (car props))))))
-;; Walk labels against props in order; "" when they agree, else a reason.
-(def- walk-labels ((props (list str)) (labs (list str))) -> str
-  (cond
-    ((null labs) (missing-of props))
-    ((null props) (cat "unknown label " (car labs)))
-    ((equal (prop-name (car props)) (car labs))
-     (if (is-excluded (car props)) (cat "extra argument " (car labs))
-       (walk-labels (cdr props) (cdr labs))))
-    ((is-defaulted (car props)) (walk-labels (cdr props) labs))
-    (t (cat "missing " (prop-name (car props)) " before " (car labs)))))
-;; Check every NAME( call in hay; return the failure count.
-(def- check-calls ((hay str) (name str) (props (list str)) (from i64) (n i64)) -> i64 !io
-  (let ((a (str-find-idx hay (cat name "(") from)))
-    (cond
-      ((< a 0) 0)
-      ((and (> a 0) (is-name-char (sub hay (- a 1) a)))
-       (check-calls hay name props (+ a 1) n))
-      (t
-       (let ((why (walk-labels props (call-labels hay (+ a (len name))))))
-         (if (equal why "")
-           (check-calls hay name props (+ a 1) (+ n 1))
-           (progn
-             (print-err (cat "[FAIL] ev-fields struct " name " call " (str n) ": " why))
-             (+ 1 (check-calls hay name props (+ a 1) (+ n 1))))))))))
-;; Check one struct's declaration and all its constructed calls.
-(def- check-struct ((sw str) (name str)) -> i64 !io
-  (let* ((lines (s/split-lines sw))
-         (li (find-line lines (cat "struct " name) 0)))
-    (if (< li 0)
-      (progn (print-err (cat "[FAIL] ev-fields struct " name ": declaration missing")) 1)
-      (let ((props (body-props lines (+ li 1) nil)))
-        (if (null props)
-          (progn (print-err (cat "[FAIL] ev-fields struct " name ": body not plain properties")) 1)
-          (check-calls sw name props 0 0))))))
-;; The memberwise structs the generated Store constructs.
-(def- struct-checks ((sw str)) -> i64 !io
-  (sum-fails (list
-    (check-struct sw "AmEvRec")
-    (check-struct sw "AmEvHdr")
-    (check-struct sw "BindKey")
-    (check-struct sw "GestureKey")
-    (check-struct sw "ActiveGesture")
-    (check-struct sw "RowMountState")
-    (check-struct sw "DismissReconcile")
-    (check-struct sw "PendingJump")
-    (check-struct sw "StaleJumpEntry")
-    (check-struct sw "QueuedEvent"))))
-;; Contract table over the full probe: every pinned slot must hold its value.
-;; Swift and Kotlin send no viewport height on scroll records and Kotlin sends
-;; no scroll generation on lazy scrolls; those gap slots stay unpinned (an
-;; ordinary scroll view carries arg4U 0 on every path, which stays pinned).
-(def- table-checks ((sw str) (kt str)) -> i64 !io
-  (sum-fails (list
-    (chk "sw viewport scale" sw "AmEvRec(kind: 1," "arg0: " "scQ4" 1)
-    (chk "sw viewport w" sw "AmEvRec(kind: 1," "arg1: " "wQ4" 1)
-    (chk "sw viewport h" sw "AmEvRec(kind: 1," "arg2: " "hQ4" 1)
-    (chk "sw viewport safe-top" sw "AmEvRec(kind: 1," "arg3U: " "stQ4" 1)
-    (chk "sw viewport safe-bot" sw "AmEvRec(kind: 1," "arg4U: " "sbQ4" 1)
-    (chk "sw viewport gen" sw "AmEvRec(kind: 1," "auxSeq: " "nextGen" 1)
-    (chk "sw text rev" sw "AmEvRec(kind: 4," "arg1: " "Swift.Int32(bitPattern: nextR)" 0)
-    (chk "sw text bytes" sw "AmEvRec(kind: 4," "strBytes: " "bs)" 0)
-    (chk "sw toggle" sw "AmEvRec(kind: 5," "arg1: " "Swift.Int32(bitPattern: v)" 1)
-    (chk "sw switch toggle" sw "AmEvRec(kind: 5," "arg1: " "Swift.Int32(bitPattern: v)" 0)
-    (chk "sw lazy scroll offset" sw "AmEvRec(kind: 6," "arg0: " "clamped" 0)
-    (chk "sw lazy scroll velocity" sw "AmEvRec(kind: 6," "arg2: " "velocityQ4" 0)
-    (chk "sw lazy scroll gen" sw "AmEvRec(kind: 6," "arg4U: " "scrollGen" 0)
-    (chk "sw lazy scroll seq" sw "AmEvRec(kind: 6," "auxSeq: " "nextSeq" 0)
-    (chk "sw scrollview no-gen" sw "AmEvRec(kind: 6," "arg4U: " "0" 1)
-    (chk "sw navpop depth" sw "AmEvRec(kind: 7," "arg1: " "depth" 0)
-    (chk "sw timer id" sw "AmEvRec(kind: 8," "arg1: " "Swift.Int32(bitPattern: receipt.effectId)" 0)
-    (chk "sw refresh pull" sw "AmEvRec(kind: 12," "arg0: " "1024" 0)
-    (chk "sw insets left" sw "AmEvRec(kind: 13," "arg1: " "slQ4" 1)
-    (chk "sw insets right" sw "AmEvRec(kind: 13," "arg2: " "srQ4" 1)
-    (chk "sw insets keyboard" sw "AmEvRec(kind: 13," "arg3U: " "kbQ4" 1)
-    (chk "sw gesture arg0" sw "AmEvRec(kind: kind" "arg0: " "arg0" 0)
-    (chk "sw gesture arg1" sw "AmEvRec(kind: kind" "arg1: " "arg1" 0)
-    (chk "sw gesture arg4" sw "AmEvRec(kind: kind" "arg4U: " "arg4" 0)
-    (chk "kt text rev" kt "dispatchUI(4" "arg1 = " "rev" 0)
-    (chk "kt text bytes" kt "dispatchUI(4" "text = " "nv" 0)
-    (chk "kt toggle" kt "dispatchUI(5" "arg1 = " "if (v) 1L else 0L" 0)
-    (chk "kt swipe dir" kt "dispatchUI(11" "arg1 = " "dir" 0)
-    (chk "kt swipe dy" kt "dispatchUI(11" "arg2 = " "dyQ4" 0)
-    (chk "kt swipe elapsed" kt "dispatchUI(11" "arg4 = " "rawElapsed" 0)
-    (prefix-after "kt gesture passthrough" kt "dispatchUIInner(evKind, targetMountId, handlerId" ", arg0, arg1, arg2, arg4, text, strBytes")
-  )))
+        ((or (= c 40) (= c 91) (= c 123)) (items-loop hay (+ i 1) (+ depth 1) from acc))
+        ((and (= depth 0) (or (= c 41) (= c 93) (= c 125))) (reverse (cons (s/trim (sub hay from i)) acc)))
+        ((or (= c 41) (= c 93) (= c 125)) (items-loop hay (+ i 1) (- depth 1) from acc))
+        ((and (= depth 0) (= c 44)) (items-loop hay (+ i 1) 0 (+ i 1) (cons (s/trim (sub hay from i)) acc)))
+        (t (items-loop hay (+ i 1) depth from acc))))))
 
-;; Run every field check; return the number of failures.
-(def check-ev-field-parity () -> i64 (!io !fs !fs-ro)
-  (let* ((sw (sw-emit-ui (probe-src) "EvN" 2))
-         (fs (kt-emit-ui (probe-src) "EvN" "ev.n"))
-         (kt (find-kt-content fs "EvNUi.kt"))
-         (rt (find-kt-content fs "EvNRuntime.kt"))
-         (f1 (sw-kind18-fields sw))
-         (f2 (sw-native-plumbing sw))
-         (f3 (if (equal kt "") 1 (kt-kind18-fields kt))))
-    (if (equal kt "")
-      (print-err "[FAIL] ev-fields kotlin emission empty"))
-    (let* ((f4 (if (equal rt "") 1 (kt-arg1-mask rt))))
-      (if (equal rt "")
-        (print-err "[FAIL] ev-fields kotlin runtime emission empty"))
-      (let* ((f5 (struct-checks sw))
-             (sw2 (sw-emit-ui (ui-store-probe-src) "EvT" 2))
-             (fs2 (kt-emit-ui (ui-store-probe-src) "EvT" "ev.t"))
-             (kt2 (find-kt-content fs2 "EvTUi.kt"))
-             (f6 (if (equal kt2 "") 1 (table-checks sw2 kt2))))
-        (if (equal kt2 "")
-          (print-err "[FAIL] ev-fields full-probe kotlin emission empty"))
-        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 f6)))))))))
+;; Split `label: value` (Swift) or `label = value` (Kotlin); a plain argument has the label "".
+(def- split-label ((arg str)) -> (pair str str)
+  (let* ((e (name-end arg 0)) (rest (sub arg e (len arg))))
+    (cond ((= e 0) (cons "" arg))
+          ((s/starts-with rest ": ") (cons (sub arg 0 e) (sub arg (+ e 2) (len arg))))
+          ((s/starts-with rest " = ") (cons (sub arg 0 e) (sub arg (+ e 3) (len arg))))
+          (t (cons "" arg)))))
+
+;; Read `[words] name: Type[ = value]`.
+(def- prop-of ((decl str)) -> Prop
+  (let* ((c (str-find-idx decl ":" 0))
+         (e (str-find-idx decl " = " 0))
+         (words (s/trim (sub decl 0 (if (< c 0) (len decl) c)))))
+    (make-Prop (sub words (+ (s/last-index-of words " ") 1) (len words))
+               (if (< e 0) "" (sub decl (+ e 3) (len decl)))
+               (and (>= e 0) (str-contains? (cat " " words) " let ")))))
+
+;; Parameters of the class declared as DECL, which ends in "(".
+(def- params-of ((hay str) (decl str)) -> (list Prop)
+  (let ((a (str-find-idx hay decl 0)))
+    (if (< a 0) nil (each prop-of (items-at hay (+ a (- (len decl) 1)))))))
+
+;; Where the locals of a function get a value: name -> offsets of the expressions behind `name = `, in rising order.
+(type Locals (map str (pvec i64)))
+
+;; A function of the source. `body` runs from its name to the next declaration, so it holds the parameter list and
+;; every local. Code after a nested function counts as that function's: its names are then unknown and the test fails.
+(struct Func (name str) (params (list Prop)) (body str) (locals Locals))
+
+;; A function without text, in which nothing is found: where a default or a constant is evaluated.
+(def- nowhere ((name str)) -> Func (make-Func name nil "" (map)))
+
+;; Start of the word that ends before I: an identifier, or a path with dots.
+(def- word-start ((x str) (i i64)) -> i64
+  (if (and (> i 0) (or (name-byte? (byte x (- i 1))) (= (byte x (- i 1)) 46))) (word-start x (- i 1)) i))
+
+;; Name that gets a value at the ` = ` at EQ, or "": that of ` name = `, and of `let name: Type = ` with let, val or var.
+;; A parameter with a default is no local.
+(def- assigned ((body str) (eq i64)) -> str
+  (let* ((a (word-start body eq)) (typed (and (> a 1) (string-eq-at body (- a 2) ": ")))
+         (e (if typed (- a 2) eq)) (b (if typed (word-start body e) a)))
+    (cond ((or (= b e) (< b 1) (not (= (byte body (- b 1)) 32))) "")
+          ((and typed (not (and (> b 3) (member (sub body (- b 4) b) (list "let " "val " "var "))))) "")
+          (t (sub body b e)))))
+
+;; All assignments in BODY from I on, added to ACC. One pass: a word lies behind only one ` = `.
+(def- locals-of ((body str) (i i64) (acc Locals)) -> Locals
+  (let* ((eq (str-find-idx body " = " i)) (name (if (< eq 0) "" (assigned body eq))))
+    (cond ((< eq 0) acc)
+          ((equal name "") (locals-of body (+ eq 2) acc))
+          (t (locals-of body (+ eq 2) (put acc name (pvec-push (map-get-or acc name (pvec-empty)) (+ eq 3))))))))
+
+;; A call: the function around it and the offset of its "(" in there.
+(struct Site (fn Func) (at i64))
+;; The text around a call.
+(def- site-body ((s Site)) -> str (Func-body (Site-fn s)))
+
+;; True when A and B are the same call.
+(def- same-site? ((a Site) (b Site)) -> bool
+  (and (= (Site-at a) (Site-at b)) (equal (site-body a) (site-body b))))
+
+;; All functions of HAY in one pass; KW is "func " or "fun ". What comes before the first one is an entry too.
+(def- functions ((hay str) (kw str)) -> (list Func)
+  (functions-loop hay kw 0 nil))
+;; The same from offset FROM on, which is behind a KW; ACC holds the functions before it, last first.
+(def- functions-loop ((hay str) (kw str) (from i64) (acc (list Func))) -> (list Func)
+  (let* ((next (str-find-idx hay kw from))
+         (body (sub hay from (if (< next 0) (len hay) next)))
+         (e (name-end body 0))
+         (params (if (and (< e (len body)) (= (byte body e) 40)) (each prop-of (items-at body e)) nil))
+         (all (cons (make-Func (sub body 0 e) params body (locals-of body 0 (map))) acc)))
+    (if (< next 0) (reverse all) (functions-loop hay kw (+ next (len kw)) all))))
+
+;; The first of FNS called NAME, or one without text, in which nothing is found.
+(def- fn-named ((fns (list Func)) (name str)) -> Func
+  (cond ((null fns) (nowhere name))
+        ((equal (Func-name (car fns)) name) (car fns))
+        (t (fn-named (cdr fns) name))))
+
+;; The first call PAT (which ends in "(") in F from I on, or a call without text, whose arguments match nothing.
+(def- first-call ((f Func) (pat str) (i i64)) -> Site
+  (let ((a (str-find-idx (Func-body f) pat i)))
+    (if (< a 0) (make-Site (nowhere "") 0) (make-Site f (+ a (- (len pat) 1))))))
+
+;; The first call PAT behind the first MARK in FNS.
+(def- site-behind ((fns (list Func)) (mark str) (pat str)) -> Site
+  (if (null fns) (make-Site (nowhere "") 0)
+    (let ((a (str-find-idx (Func-body (car fns)) mark 0)))
+      (if (< a 0) (site-behind (cdr fns) mark pat) (first-call (car fns) pat a)))))
+
+;; Arguments of the call at S.
+(def- args-at ((s Site)) -> (list str)
+  (items-at (site-body s) (Site-at s)))
+
+;; ---- Evaluating ----
+
+;; Value that ENV has for E, or nil.
+(def- lookup ((env Env) (e str)) -> (? str)
+  (cond ((null env) nil)
+        ((equal (car (car env)) e) (cdr (car env)))
+        (t (lookup (cdr env) e))))
+
+;; Value of a name that ENV must hold; one that it lacks comes back as "?E" and matches no row.
+(def- known ((env Env) (e str)) -> str
+  (or (lookup env e) (cat "?" e)))
+
+;; Value V as an unsigned or a signed 32-bit number.
+(def- wrap32 ((v str) (signed bool)) -> str
+  (let ((n (s/parse-int-strict v)))
+    (if (null n) v
+      (let ((u (fxand n 4294967295)))
+        (str (if (and signed (>= u 2147483648)) (- u 4294967296) u))))))
+
+;; What is left of E inside the first matching `prefix ... )`, or nil.
+(def- unwrap ((e str) (prefixes (list str))) -> (? str)
+  (cond ((null prefixes) nil)
+        ((s/starts-with e (car prefixes)) (sub e (len (car prefixes)) (- (len e) 1)))
+        (t (unwrap e (cdr prefixes)))))
+
+;; F of the value V, or V when it is unknown.
+(def- on-known ((v str) (f (fn (str) str))) -> str (if (s/starts-with v "?") v (f v)))
+
+;; The condition and the two branches of `if (c) a else b` (Kotlin, with or without braces) or `c ? a : b` (Swift), or nil.
+(def- branches ((e str)) -> (list str)
+  (let* ((kotlin (s/starts-with e "if (")) (mid (if kotlin ") " " ? ")) (last (if kotlin " else " " : "))
+         (a (str-find-idx e mid 0)) (b (if (< a 0) -1 (str-find-idx e last (+ a (len mid))))))
+    (if (< b 0) nil
+      (let ((then (s/trim (sub e (+ a (len mid)) b))))
+        (list (sub e (if kotlin 4 0) a)
+              (if (and kotlin (s/starts-with then "{") (s/ends-with then "}")) (s/trim (sub then 1 (- (len then) 1))) then)
+              (sub e (+ b (len last)) (len e)))))))
+
+;; "true" or "false" for a condition: parts joined by ` || `, each an `a == b`, an `a > b` or a name. With an unknown
+;; part it is unknown itself.
+(def- truth ((in Func) (pos i64) (env Env) (parts (list str)) (seen str)) -> str
+  (if (null parts) seen
+    (let* ((e (car parts)) (eq (str-find-idx e " == " 0)) (gt (str-find-idx e " > " 0)) (i (if (< eq 0) gt eq))
+           (a (value in pos env (if (< i 0) e (sub e 0 i))))
+           (b (if (< i 0) "true" (value in pos env (sub e (+ i (if (< eq 0) 3 4)) (len e)))))
+           (x (s/parse-int-strict a)) (y (s/parse-int-strict b))
+           (is (if (< eq 0) (and (>= gt 0) (not (null x)) (not (null y)) (> x y)) (equal a b))))
+      (cond ((s/starts-with a "?") a)
+            ((s/starts-with b "?") b)
+            ((and (< eq 0) (>= gt 0) (or (null x) (null y))) (cat "?" e))
+            ((and (< i 0) (not (member a (list "true" "false")))) (cat "?" e))
+            (t (truth in pos env (cdr parts) (if (or is (and (< i 0) (equal a "true"))) "true" seen)))))))
+
+;; Value of the text E of a string or byte expression: a length, a slice from 0, the smaller of two, the string object
+;; that `mkStr` makes; nil when E is none of them.
+(def- text-value ((in Func) (pos i64) (env Env) (e str)) -> (? str)
+  (let ((slice (str-find-idx e "[0..<" 0)) (str-of (unwrap e (list "EvTRuntime.mkStr(" "mkStr("))) (least (unwrap e (list "Swift.min("))))
+    (cond
+      ((s/starts-with e "try ") (value in pos env (sub e 4 (len e))))
+      ((s/ends-with e ".count") (on-known (value in pos env (sub e 0 (- (len e) 6))) (lambda ((v str)) (str (len v)))))
+      ((and (> slice 0) (s/ends-with e "]"))
+       (let ((n (s/parse-int-strict (value in pos env (sub e (+ slice 5) (- (len e) 1))))))
+         (on-known (value in pos env (sub e 0 slice))
+                   (lambda ((v str)) (if (or (null n) (< n 0) (> n (len v))) (cat "?" e) (sub v 0 n))))))
+      ((not (null str-of)) (let ((xs (items-at e (str-find-idx e "(" 0)))) (if (< (len xs) 2) (cat "?" e) (value in pos env (at xs 1)))))
+      ((not (null least))
+       (let ((xs (each (lambda ((x str)) (s/parse-int-strict (value in pos env x))) (items-at e (str-find-idx e "(" 0)))))
+         (if (or (not (= (len xs) 2)) (null (at xs 0)) (null (at xs 1))) (cat "?" e) (str (if (< (at xs 0) (at xs 1)) (at xs 0) (at xs 1))))))
+      (t nil))))
+
+;; Value of source expression E at offset POS of the function IN: a known name or expression, a literal, a conversion, a
+;; choice whose condition is known, or a local variable, whose nearest assignment above POS is read. Anything else comes back
+;; as "?E" and matches no row.
+(def- value ((in Func) (pos i64) (env Env) (e str)) -> str
+  (let ((v (lookup env e))
+        (bits-s (unwrap e (list "Swift.Int32(bitPattern: ")))
+        (bits-u (unwrap e (list "Swift.UInt32(bitPattern: ")))
+        (inner (unwrap e (list "Swift.Int64(" "Swift.UInt32(" "Swift.Int32(" "Swift.UInt16(" "Swift.Array(" ".intVal(" "AlienVal.IntVal("
+                               "EvTRuntime.AlienVal.IntVal(" "EvTRuntime.encodeUtf8Strict(")))
+        (literal (if (s/ends-with e "L") (sub e 0 (- (len e) 1)) e)))
+    (cond
+      ((not (null v)) v)
+      ((not (null (s/parse-int-strict literal))) literal)
+      ((not (null bits-s)) (wrap32 (value in pos env bits-s) t))
+      ((not (null bits-u)) (wrap32 (value in pos env bits-u) nil))
+      ((not (null inner)) (value in pos env inner))
+      ((s/ends-with e " and 0xFFFFFFFFL") (wrap32 (value in pos env (sub e 0 (- (len e) 16))) nil))
+      ((s/ends-with e ".toLong()") (value in pos env (sub e 0 (- (len e) 9))))
+      ((s/ends-with e ".toInt()") (value in pos env (sub e 0 (- (len e) 8))))
+      ((s/ends-with e ".utf8") (value in pos env (sub e 0 (- (len e) 5))))
+      (t (let ((made (text-value in pos env e)) (three (branches e)))
+           (cond ((not (null made)) made)
+                 ((not (null three)) (let ((c (truth in pos env (s/split-str (car three) " || ") "false")))
+                                       (on-known c (lambda ((c str)) (value in pos env (at three (if (equal c "true") 1 2)))))))
+                 ((or (str-contains? e " == ") (str-contains? e " || ")) (truth in pos env (s/split-str e " || ") "false"))
+                 (t (local-value in pos env e))))))))
+
+;; Index of the last of the rising OFFS that is at most POS, or -1; it lies between LO and HI - 1.
+(def- last-before ((offs (pvec i64)) (pos i64) (lo i64) (hi i64)) -> i64
+  (if (>= lo hi) (- lo 1)
+    (let ((mid (/ (+ lo hi) 2)))
+      (if (<= (pvec-get-or offs mid 0) pos) (last-before offs pos (+ mid 1) hi) (last-before offs pos lo mid)))))
+
+;; End of the expression at I: the first line end or semicolon that is not inside of DEPTH brackets.
+(def- expr-end ((x str) (i i64) (depth i64)) -> i64
+  (if (>= i (len x)) i
+    (let ((c (byte x i)))
+      (cond ((and (<= depth 0) (or (= c 10) (= c 59))) i)
+            ((or (= c 40) (= c 123)) (expr-end x (+ i 1) (+ depth 1)))
+            ((or (= c 41) (= c 125)) (expr-end x (+ i 1) (- depth 1)))
+            (t (expr-end x (+ i 1) depth))))))
+
+;; First line end or semicolon from I on.
+(def- line-end ((x str) (i i64)) -> i64
+  (if (or (>= i (len x)) (= (byte x i) 10) (= (byte x i) 59)) i (line-end x (+ i 1))))
+
+;; Value of the local variable E at POS: what its nearest assignment above POS gives it. The index of the function names the
+;; place, and only that statement is read: one line, or a whole `if` with its branches.
+(def- local-value ((in Func) (pos i64) (env Env) (e str)) -> str
+  (let* ((offs (map-get-or (Func-locals in) e (pvec-empty)))
+         (k (last-before offs pos 0 (pvec-len offs)))
+         (from (if (< k 0) 0 (pvec-get-or offs k 0))) (x (Func-body in)))
+    (if (< k 0) (cat "?" e)
+      (value in (- from (+ (len e) 4)) env
+             (sub x from (if (string-eq-at x from "if (") (expr-end x from 0) (line-end x from)))))))
+
+;; Parameters PS bound to the values of ARGS, by label or by position, then the others to their defaults. A default
+;; can not see the locals of the caller. A parameter with neither becomes "?NAME", which matches no row.
+(def- bound ((in Func) (pos i64) (env Env) (ps (list Prop)) (args (list str))) -> Env
+  (let* ((given (bound-args in pos env ps args))
+         (others (keep (lambda ((p Prop)) (null (lookup given (Prop-name p)))) ps)))
+    (append given (each (lambda ((p Prop))
+                          (cons (Prop-name p)
+                                (if (equal (Prop-default p) "") (cat "?" (Prop-name p)) (value (nowhere "") 0 env (Prop-default p)))))
+                        others))))
+;; The part of `bound` that ARGS give.
+(def- bound-args ((in Func) (pos i64) (env Env) (ps (list Prop)) (args (list str))) -> Env
+  (if (null args) nil
+    (let ((a (split-label (car args))))
+      (cons (cons (if (and (equal (car a) "") (not (null ps))) (Prop-name (car ps)) (car a))
+                  (value in pos env (cdr a)))
+            (bound-args in pos env (if (null ps) nil (cdr ps)) (cdr args))))))
+
+;; Env with every name of ENV behind PREFIX.
+(def- prefixed ((prefix str) (env Env)) -> Env
+  (each (lambda ((b (pair str str))) (cons (cat prefix (car b)) (cdr b))) env))
+
+;; All NAMES stand for V.
+(def- all-are ((v str) (names (list str))) -> Env
+  (each (lambda ((n str)) (cons n v)) names))
+
+;; ---- Following an event to its delivery ----
+
+;; Every call PAT (which ends in "(") in FNS, except in the functions named in SKIP.
+(def- calls ((fns (list Func)) (pat str) (skip (list str))) -> (list Site)
+  (append-all (each (lambda ((f Func)) (if (member (Func-name f) skip) nil (calls-in f pat 1))) fns)))
+;; The calls PAT in F from I on. The declaration of a function is at offset 0 of its body and no call.
+(def- calls-in ((f Func) (pat str) (i i64)) -> (list Site)
+  (let ((a (str-find-idx (Func-body f) pat i)))
+    (if (< a 0) nil (cons (make-Site f (+ a (- (len pat) 1))) (calls-in f pat (+ a 1))))))
+
+;; A function that passes an event on: its parameters and the call in it that does so.
+(struct Hop (params (list Prop)) (next Site))
+
+;; Function NAME of FNS as a hop whose next call is PAT.
+(def- hop ((fns (list Func)) (name str) (pat str)) -> Hop
+  (let ((f (fn-named fns name)))
+    (make-Hop (Func-params f) (first-call f pat 0))))
+
+;; Enter the call at S through each of HOPS; return the last call and what it can see.
+(def- follow ((s Site) (env Env) (hops (list Hop))) -> (pair Site Env)
+  (if (null hops) (cons s env)
+    (follow (Hop-next (car hops)) (append (bound (Site-fn s) (Site-at s) env (Hop-params (car hops)) (args-at s)) env)
+            (cdr hops))))
+
+;; " NAME V", or nothing when V is 0.
+(def- unless-zero ((name str) (v i64)) -> str
+  (if (= v 0) "" (cat " " name " " (str v))))
+
+;; One delivered event as a row of `expected-events`; FS are the eight fields of the Event, text last, and MORE is
+;; what the record has besides.
+(def- event-row ((kind str) (fs (list str)) (more str)) -> str
+  (cat kind " " (s/join-nonempty (reverse (cdr (reverse fs))) " ") " '" (car (reverse fs)) "'" more))
+
+;; Row of the first record in AMEV packet BYTES as the engine reads it under UI_V1, or why it refuses it.
+(def- engine-row ((bytes str)) -> str
+  (match (cod/decode-amev-profile 2 bytes)
+    ((res/Err e) (cat "refused by the engine: " (str e)))
+    ((res/Ok p)
+     (let ((r (car (cod/amevpacket-events p))))
+       (event-row (str (cod/amevrecord-kind r))
+         (list (str (cod/amevrecord-target-node-id r)) (str (cod/amevrecord-handler-id r)) (str (cod/amevrecord-arg0 r))
+               (str (cod/amevrecord-arg1 r)) (str (cod/amevrecord-arg2 r)) (str (cod/amevrecord-arg3 r))
+               (str (cod/amevrecord-arg4 r)) (cod/amevrecord-text r))
+         (cat (unless-zero "time" (cod/amevrecord-timestamp-ms r)) (unless-zero "seq" (cod/amevrecord-aux-seq r))))))))
+
+;; Low N bytes of V, least first.
+(def- le-bytes ((v i64) (n i64)) -> str
+  (if (= n 0) "" (cat (bytes-byte (fxand v 255)) (le-bytes (fxshr v 8) (- n 1)))))
+
+;; One `b.TYPE(EXPR)` of `encodeAmev` at AT. `guard` is the condition of an `if` on its line, or "".
+(struct Put (type str) (expr str) (guard str) (at i64))
+
+;; Offset behind the last line end before I.
+(def- line-start ((x str) (i i64)) -> i64
+  (if (or (<= i 0) (= (byte x (- i 1)) 10)) i (line-start x (- i 1))))
+
+;; All puts of the emitted `encodeAmev` F from I on.
+(def- puts-of ((f Func) (i i64)) -> (list Put)
+  (let* ((body (Func-body f)) (a (str-find-idx body "try? b." i)))
+    (if (< a 0) nil
+      (let* ((o (str-find-idx body "(" a)) (head (s/trim (sub body (line-start body a) a))) (brace (str-find-idx head " {" 0)))
+        (cons (make-Put (sub body (+ a 7) o) (s/join-nonempty (items-at body o) ", ")
+                        (if (and (s/starts-with head "if ") (> brace 0)) (sub head 3 brace) "") a)
+              (puts-of f o))))))
+
+;; Bytes that PUTS of F write for a record whose fields are in ENV; "" when a value, a condition or a type is unknown.
+(def- run-puts ((f Func) (puts (list Put)) (env Env) (acc str)) -> str
+  (if (null puts) acc
+    (let* ((p (car puts))
+           (n (lookup (list (cons "u8" "1") (cons "u16" "2") (cons "u32" "4") (cons "i32" "4") (cons "i64" "8") (cons "put" "0")) (Put-type p)))
+           (go (if (equal (Put-guard p) "") "true" (truth f (Put-at p) env (s/split-str (Put-guard p) " || ") "false")))
+           (v (value f (Put-at p) env (Put-expr p))) (num (s/parse-int-strict v)))
+      (cond ((equal go "false") (run-puts f (cdr puts) env acc))
+            ((or (null n) (s/starts-with go "?") (s/starts-with v "?")) "")
+            ((equal n "0") (run-puts f (cdr puts) env (cat acc v)))
+            ((null num) "")
+            (t (run-puts f (cdr puts) env (cat acc (le-bytes num (s/parse-int-strict n)))))))))
+
+;; The writer of the Swift Store: its function, the puts of one record, and the constants that it names.
+(struct Writer (fn Func) (puts (list Put)) (known Env))
+;; Read the Writer from the source SW, cut into FNS.
+(def- writer-of ((sw str) (fns (list Func))) -> Writer
+  (let* ((f (fn-named fns "encodeAmev")) (a (str-find-idx (Func-body f) "for r in recs {" 0)))
+    (make-Writer f (if (< a 0) nil (puts-of f a))
+                 (list (cons "EvTRuntime.strMaxBytes" (Prop-default (prop-of (line-at sw "static let strMaxBytes"))))))))
+
+;; Row of the AmEvRec constructed at S, written by W. What the engine can not read or refuses is shown as it was
+;; constructed.
+(def- swift-row ((props (list Prop)) (w Writer) (s Site) (env Env)) -> str
+  (let* ((rec (bound (Site-fn s) (Site-at s) env props (args-at s)))
+         (bytes (run-puts (Writer-fn w) (Writer-puts w) (append (prefixed "r." rec) (Writer-known w)) ""))
+         (row (if (equal bytes "") "refused: unknown value" (engine-row (amev-packet 0 7 1 (list bytes))))))
+    (if (s/starts-with row "refused")
+      (cat row " in" (s/join-nonempty (each (lambda ((p Prop)) (cat " " (Prop-name p) "=" (known rec (Prop-name p)))) props) ""))
+      row)))
+
+;; Text from the first MARK in HAY to the end of its line, or "".
+(def- line-at ((hay str) (mark str)) -> str
+  (let ((a (str-find-idx hay mark 0)))
+    (if (< a 0) "" (sub hay a (str-find-idx hay "\n" a)))))
+
+;; What the Kotlin `executeEventTurn` does: its parameters, and where it lists the eight Event fields.
+(struct Turn (params (list Prop)) (fields Site))
+
+;; Read the Turn from FNS.
+(def- turn-of ((fns (list Func))) -> Turn
+  (let ((f (fn-named fns "executeEventTurn")))
+    (make-Turn (Func-params f) (first-call f "Runtime.AlienVal>(" 0))))
+
+;; The eight Event fields listed at S, whose function knows ENV. The text field is the local `f7` or `sv`, so its value is
+;; that of the branch which the kind takes.
+(def- event-fields ((s Site) (env Env)) -> (list str)
+  (each (lambda ((e str)) (value (Site-fn s) (Site-at s) env e)) (args-at s)))
+
+;; Row of the executeEventTurn call at S. The engine must accept the same event too.
+(def- kotlin-row ((turn Turn) (s Site) (env Env)) -> str
+  (let* ((args (bound (Site-fn s) (Site-at s) env (Turn-params turn) (args-at s)))
+         (kind (known args "evKind"))
+         (fs (event-fields (Turn-fields turn) (append args (no-text)))))
+    (if (not (= (len fs) 8)) (cat "refused: " (str (len fs)) " fields")
+      (let* ((nums (each (lambda ((v str)) (or (s/parse-int-strict v) -1)) (cons kind fs)))
+             (engine (engine-row (amev-packet 0 7 1
+                       (list (amev-rec (at nums 0) (at nums 1) (at nums 2) 0 (at nums 3) (at nums 4) (at nums 5)
+                                       (at nums 6) (at nums 7) (if (equal kind "13") 1 0) (at fs 7)))))))
+        (cat (if (s/starts-with engine "refused") (cat engine ": ") "") (event-row kind fs ""))))))
+
+;; ---- The two generators ----
+
+;; What stands for no text: no bytes, or no string object.
+(def- no-text () -> Env
+  (all-are "" (list "[]" "\"\"" "EvTRuntime.AlienVal.NilVal" "AlienVal.NilVal" ".nilVal")))
+
+;; Host values with the same name in both languages. `payload` is that of an effect result.
+(def- shared-values () -> Env
+  (append-all (list
+    (all-are "31" (list "handlerId" "hid" "tapHid" "k.handlerId"))
+    (all-are "9" (list "receipt.codeEpoch" "committedCodeEpoch"))
+    (all-are "typed" (list "text" "nv"))
+    (no-text)
+    (list (cons "payload" "res") (cons "receipt.effectId" "12") (cons "status" "-4") (cons "dir" "1") (cons "clamped" "1600")
+          (cons "slQ4" "60") (cons "srQ4" "70") (cons "kbQ4" "4000")))))
+
+;; Swift host values. The gesture that loses its target is KIND (15 or 16): `g` is what the Store kept of it.
+(def- swift-values ((fns (list Func)) (kind str)) -> Env
+  (let* ((base (append-all (list (shared-values)
+           (all-are "21" (list "wireId" "listWireId" "k.wireId"))
+           (all-are "31" (list "th" "tapH" "dhid"))
+           (all-are "7" (list "ve" "ve2" "snapshot.viewEpoch" "session.viewEpoch"))
+           (all-are "3" (list "depth" "Swift.max(0, snapshot.screens.count - 1)"))
+           (list (cons "v" "1") (cons "nextR" "44") (cons "k.kind" kind)
+                 (cons "self.vpGen" "1") (cons "nextGen" "5") (cons "scQ4" "40") (cons "wQ4" "5000") (cons "hQ4" "9000")
+                 (cons "stQ4" "800") (cons "sbQ4" "500")
+                 (cons "velocityQ4" "-70") (cons "scrollGen" "4") (cons "nextSeq" "6")
+                 (cons "s" "350") (cons "elapsedMs" "120")
+                 (cons "Self.q4(val.startLocation.x)" "-48") (cons "Self.q4(val.startLocation.y)" "52")
+                 (cons "Self.q4(val.translation.width)" "-800") (cons "Self.q4(val.translation.height)" "300")
+                 (cons "Self.q4(val.location.x)" "-40") (cons "Self.q4(val.location.y)" "72")))))
+         (last (if (equal kind "15")
+                 (list (cons "q.rec.arg0" "350") (cons "q.rec.arg1U" "4294967248") (cons "q.rec.arg2" "52"))
+                 (list (cons "q.rec.arg0" "-800") (cons "q.rec.arg1U" "0") (cons "q.rec.arg2" "300"))))
+         (kept (site-behind fns "= ActiveGesture(" "ActiveGesture(")))
+    (append (prefixed "g." (bound (Site-fn kept) (Site-at kept) last nil (args-at kept))) base)))
+
+;; Values of the parameters of the native view callback, whose head ends in MARK and whose names end at END.
+(def- callback-values ((hay str) (mark str) (end str) (a1 str)) -> Env
+  (let* ((a (+ (str-find-idx hay mark 0) (len mark)))
+         (names (each (lambda ((n str)) (make-Prop (s/trim n) "" nil)) (s/split-char (sub hay a (str-find-idx hay end a)) ","))))
+    (bound (nowhere "") 0 (list (cons "'nat'" "nat")) names (list "-5" a1 "-6" "'nat'"))))
+
+;; Rows that ROW gives for each place in PLACES. Both of ENVS are tried, because a gesture can end in two ways and
+;; the lost one can be a pinch or a pan; a place where that makes no difference counts once.
+(def- place-rows ((row (fn (Site Env) str)) (places (list Site)) (envs (list Env))) -> (list str)
+  (append-all (each (lambda ((s Site))
+                      (let ((a (row s (at envs 0))) (b (row s (at envs 1))))
+                        (if (equal a b) (list a) (list a b))))
+                    places)))
+
+;; Rows of every event in the Swift source; PROPS are the properties of AmEvRec.
+(def- swift-rows ((sw str) (props (list Prop))) -> (list str)
+  (let* ((native (callback-values sw "config: ncfg, wireId: wireId) {" " in\n" "4294967293"))
+         (fns (functions sw "func "))
+         (envs (list (swift-values fns "15") (swift-values fns "16")))
+         (writer (writer-of sw fns))
+         (via (lambda ((hops (list Hop)))
+                (lambda ((s Site) (env Env)) (let ((c (follow s env hops))) (swift-row props writer (car c) (cdr c)))))))
+    (append-all
+      (list
+        (place-rows (via nil) (calls fns "AmEvRec(" (list "amevDecodeProfile" "dispatchGesture" "dispatchNativeEvent")) envs)
+        (place-rows (via (list (hop fns "send" "dispatchGesture(") (hop fns "dispatchGesture" "AmEvRec(")))
+                    (calls fns " send(" nil) envs)
+        (place-rows (via (list (hop fns "dispatchNativeEvent" "AmEvRec("))) (calls fns "store.dispatchNativeEvent(" nil)
+                    (each (lambda ((e Env)) (append native e)) envs))))))
+
+;; Kotlin host values; PHASE is how a gesture ends, and KIND the gesture that loses its target.
+(def- kotlin-values ((kt str) (fns (list Func)) (kind str) (phase str)) -> Env
+  (let* ((base (append-all (list (shared-values)
+           (all-are "21" (list "mountId" "targetMountId" "k.targetMountId"))
+           (all-are "31" (list "toggleHid" "scHid" "dtHid" "lpHid" "pinchHid" "panHid" "swipeHid" "refHid" "nhid" "swTap" "swDt" "swLp"))
+           (all-are "7" (list "a3" "committedViewEpoch"))
+           (all-are "1" (list "if (v) 1L else 0L" "nextChecked"))
+           (list (cons "rev" "44") (cons "k.evKind" kind)
+                 (cons "(snap.tree.screens.size - 1)" "3") (cons "sQ8" "350") (cons "rawElapsed" "120")
+                 (cons "if (cancelled) 3L else 2L" phase)
+                 (cons "EvTClampQ4((c.x / curDensity) * 16.0)" "-48") (cons "EvTClampQ4((c.y / curDensity) * 16.0)" "52")
+                 (cons "EvTClampQ4((panOnlyX / curDensity) * 16.0)" "-800")
+                 (cons "EvTClampQ4((panOnlyY / curDensity) * 16.0)" "300")
+                 (cons "EvTClampQ4((cumPanX / curDensity) * 16.0)" "-800")
+                 (cons "EvTClampQ4((cumPanY / curDensity) * 16.0)" "300")
+                 (cons "EvTPxToQ4(scrollState.viewportSize, curDensity)" "8000")
+                 (cons "EvTPxToQ4(listState.layoutInfo.viewportSize.height, curDensity)" "8000")
+                 (cons "EvTClampQ4((off.x / curDensity) * 16.0)" "-40")
+                 (cons "EvTClampQ4((off.y / curDensity) * 16.0)" "72")))))
+         (last (if (equal kind "15") (list (cons "arg0" "350") (cons "arg1" "-48") (cons "arg2" "52"))
+                 (list (cons "arg0" "-800") (cons "arg1" "0") (cons "arg2" "300"))))
+         (kept (site-behind fns "= ActiveGesture(" "ActiveGesture(")))
+    (append (prefixed "lostG." (bound (Site-fn kept) (Site-at kept) last (params-of kt "class ActiveGesture(") (args-at kept))) base)))
+
+;; Rows of every event in the Kotlin source. A double tap first passes through the `fireDt` lambda.
+(def- kotlin-rows ((kt str)) -> (list str)
+  (let* ((fns (functions kt "fun "))
+         (envs (list (kotlin-values kt fns "15" "2") (kotlin-values kt fns "16" "3")))
+         (native (callback-values kt "nativeSlot(nk, nc) {" " ->" "-3"))
+         (with-native (each (lambda ((e Env)) (append native e)) envs))
+         (turn (turn-of fns))
+         (inner (list (hop fns "dispatchUIInner" "executeEventTurn(")))
+         (ui (cons (hop fns "dispatchUI" "dispatchUIInner(") inner))
+         ;; The call inside the lambda `fireDt`.
+         (fire-dt (site-behind fns "val fireDt: (Long, Int) -> Unit = { xQ4, yQ4 ->" "holder.dispatchUI("))
+         (tapped (cons (make-Hop (list (make-Prop "xQ4" "" nil) (make-Prop "yQ4" "" nil)) fire-dt) ui))
+         (via (lambda ((hops (list Hop)))
+                (lambda ((s Site) (env Env)) (let ((c (follow s env hops))) (kotlin-row turn (car c) (cdr c))))))
+         ;; A scroll starts in the view that observes it, which knows the height of the viewport.
+         (scroll-rows (lambda ((name str))
+                        (place-rows (via (cons (hop fns name " dispatchUIInner(") inner)) (calls fns (cat "holder." name "(") nil) envs))))
+    (append-all
+      (list
+        (place-rows (via nil) (calls fns "executeEventTurn(" (list "dispatchUIInner")) envs)
+        (place-rows (via inner) (calls fns " dispatchUIInner(" (list "dispatchUI" "dispatchLazyScroll" "dispatchScrollViewScroll")) envs)
+        (scroll-rows "dispatchLazyScroll") (scroll-rows "dispatchScrollViewScroll")
+        (place-rows (via ui) (keep (lambda ((s Site)) (not (same-site? s fire-dt))) (calls fns "holder.dispatchUI(" nil)) with-native)
+        (place-rows (via tapped) (calls fns "ireDt(" nil) envs)))))
+
+;; Compare the delivered ROWS of language WHO, whose counts are in column COL, with the contract WANTED.
+(def- row-errors ((who str) (col i64) (wanted (list (tuple str str i64 i64))) (rows (list str))) -> (list str)
+  (let ((unknown (keep (lambda ((r str)) (null (keep (lambda ((w (tuple str str i64 i64))) (equal (at w 1) r)) wanted)))
+                       (s/uniq-sorted (s/sort-strings rows)))))
+    (append (each (lambda ((r str)) (cat who " delivers " r ", which is no expected event")) unknown)
+            (append-all (each (lambda ((w (tuple str str i64 i64)))
+                                (let ((n (len (keep (lambda ((r str)) (equal r (at w 1))) rows))) (want (if (= col 2) (at w 2) (at w 3))))
+                                  (if (= n want) nil
+                                    (list (cat who " delivers " (at w 0) " (" (at w 1) ") from " (str n) " places, want " (str want))))))
+                              wanted)))))
+
+;; Headless sessions build the Event from the decoded record, whose fields are behind REC and whose text is called TEXT: ARRAY
+;; opens the field list. Kinds 4, 9, 14 and 18 have a text, the others none.
+(def- session-errors ((who str) (hay str) (kw str) (array str) (rec str) (text str)) -> (list str)
+  (let ((s (site-behind (functions hay kw) array array)))
+    (append-all (each (lambda ((kind str))
+      (let* ((env (append (prefixed rec (list (cons "kind" kind) (cons text "wire") (cons "targetNodeId" "1") (cons "handlerId" "2")
+                                              (cons "arg0" "3") (cons "arg1" "-4") (cons "arg1U" "4294967292") (cons "arg2" "-5")
+                                              (cons "arg3U" "6") (cons "arg4U" "7"))) (no-text)))
+             (got (event-row kind (event-fields s env) ""))
+             (want (cat kind " 1 2 3 4294967292 -5 6 7 '" (if (equal kind "2") "" "wire") "'")))
+        (if (equal got want) nil (list (cat who " session hands over " got ", want " want)))))
+      (list "2" "4" "9" "14" "18")))))
+
+;; Type of the callback that a hand-written native view gets: every "NAME: " in HAY that is one must be TYPE.
+(def- callback-errors ((who str) (hay str) (name str) (type str)) -> (list str)
+  (let ((rest (s/replace-all hay (cat name ": " type) "")))
+    (if (or (= (len rest) (len hay)) (str-contains? rest (cat name ": "))) (list (cat who " " name " is not " type)) nil)))
+
+;; ---- Constructor calls against struct properties (Swift memberwise initializers) ----
+;; A `let` with a value is no parameter, a `var` with a value is an optional one. The labels of a call must
+;; name properties in the order of the declaration and leave out none that has no value.
+
+;; The memberwise structs that the generated Store constructs. Structs with an `init` of their own are not here.
+(def- store-structs () -> (list str)
+  (list "AmEvRec" "AmEvHdr" "BindKey" "GestureKey" "ActiveGesture" "RowMountState" "DismissReconcile" "PendingJump"
+        "StaleJumpEntry" "QueuedEvent"))
+
+;; Name of the struct that LINE declares, or "".
+(def- struct-name ((line str)) -> str
+  (let ((a (str-find-idx line "struct " 0)))
+    (if (or (< a 0) (not (s/ends-with line "{"))) "" (sub line (+ a 7) (name-end line (+ a 7))))))
+
+;; Name and properties of each struct found.
+(type Decls (list (pair str (list Prop))))
+
+;; Properties of the struct NAME in DECLS, or nil.
+(def- props-of ((name str) (decls Decls)) -> (list Prop)
+  (cond ((null decls) nil)
+        ((equal (car (car decls)) name) (cdr (car decls)))
+        (t (props-of name (cdr decls)))))
+
+;; Properties of every struct of `store-structs`, in one walk over the lines. OPEN names the struct whose body the
+;; walk is in, or "". A line that is no stored property becomes the property "?LINE", which no call can satisfy.
+(def- struct-props ((lines (list str)) (open str) (props (list Prop)) (acc Decls)) -> Decls
+  (if (null lines) acc
+    (let ((l (s/trim (car lines))))
+      (cond
+        ((equal open "") (struct-props (cdr lines) (if (member (struct-name l) (store-structs)) (struct-name l) "") nil acc))
+        ((equal l "}") (struct-props (cdr lines) "" nil (cons (cons open (reverse props)) acc)))
+        ((equal l "") (struct-props (cdr lines) open props acc))
+        ((or (str-contains? (cat " " l) " let ") (str-contains? (cat " " l) " var "))
+         (struct-props (cdr lines) open (cons (prop-of l) props) acc))
+        (t (struct-props (cdr lines) open (cons (make-Prop (cat "?" l) "" nil) props) acc))))))
+
+;; Compare the labels LABS of a call with the properties PS; "" when they agree, else the first difference.
+(def- label-error ((ps (list Prop)) (labs (list str))) -> str
+  (cond
+    ((null ps) (if (null labs) "" (cat "unknown label " (car labs))))
+    ((and (not (null labs)) (equal (Prop-name (car ps)) (car labs)))
+     (if (Prop-fixed (car ps)) (cat "extra argument " (car labs)) (label-error (cdr ps) (cdr labs))))
+    ((not (equal (Prop-default (car ps)) "")) (label-error (cdr ps) labs))
+    (t (cat "missing " (Prop-name (car ps)) (if (null labs) "" (cat " before " (car labs)))))))
+
+;; Every NAME( call from offset I on whose labels disagree with PS.
+(def- call-errors ((sw str) (name str) (ps (list Prop)) (i i64)) -> (list str)
+  (let ((a (str-find-idx sw (cat name "(") i)))
+    (cond
+      ((< a 0) nil)
+      ((name-byte? (byte sw (- a 1))) (call-errors sw name ps (+ a 1)))
+      (t (let* ((args (items-at sw (+ a (len name))))
+                (why (label-error ps (each (lambda ((x str)) (car (split-label x))) args)))
+                (rest (call-errors sw name ps (+ a 1))))
+           (if (equal why "") rest (cons (cat "struct " name "(" (car args) ", ...): " why) rest)))))))
+
+;; Errors of every constructor call of every struct of `store-structs`, declared as DECLS.
+(def- struct-errors ((sw str) (decls Decls)) -> (list str)
+  (append-all (each (lambda ((name str))
+                     (let ((ps (props-of name decls)))
+                       (if (null ps) (list (cat "struct " name " is not declared")) (call-errors sw name ps 0))))
+                   (store-structs))))
+
+;; ---- Entry ----
+
+;; Every fault found over the UI probe app, whose two scrollers get a pull to refresh.
+(def- ev-field-errors () -> (list str)
+  (let* ((src (s/replace-all (ui-store-probe-src) "(vec (make-bind 6 " "(vec (make-bind 12 12) (make-bind 6 "))
+         (sw (sw-emit-ui src "EvT" 2))
+         (fs (kt-emit-ui src "EvT" "ev.t"))
+         (kt (find-kt-content fs "EvTUi.kt"))
+         (decls (struct-props (s/split-lines sw) "" nil nil))
+         (rec (props-of "AmEvRec" decls))
+         (wanted (expected-events kt)))
+    (append-all (list
+      (row-errors "swift" 2 wanted (swift-rows sw rec))
+      (row-errors "kotlin" 3 wanted (kotlin-rows kt))
+      (session-errors "swift" sw "func " "Swift.UInt32(rec.kind), [" "rec." "strBytes")
+      (session-errors "kotlin" (find-kt-content fs "EvTRuntime.kt") "fun " "val evFs = arrayOf<AlienVal>(" "r." "str")
+      (callback-errors "swift" sw "emitEvent"
+        "@escaping @MainActor (Swift.Int32, Swift.UInt32, Swift.Int32, Swift.String) -> Void")
+      (callback-errors "kotlin" kt "onNativeEvent" "(Int, Int, Int, String) -> Unit")
+      (struct-errors sw decls)))))
+
+;; Print every error; return their number.
+(def- report ((errors (list str)) (n i64)) -> i64 !io
+  (if (null errors) n
+    (progn (print-err (cat "[FAIL] ev-fields " (car errors))) (report (cdr errors) (+ n 1)))))
 
 ;; Entry point: exit 0 on all-pass.
-(def main () -> i64 (!io !fs !fs-ro)
-  (let ((f (check-ev-field-parity)))
-    (if (= f 0)
-      (progn (print "[PASS] ev-fields: emitted event-record slots match the contract") 0)
-      (progn (print-err (cat "[FAIL] ev-fields: " (str f) " failing check(s)")) 1))))
+(def main () -> i64 !io
+  (let ((n (report (ev-field-errors) 0)))
+    (if (= n 0)
+      (progn (print "[PASS] ev-fields: every generated event reaches update with the expected values") 0)
+      (progn (print-err (cat "[FAIL] ev-fields: " (str n) " failing check(s)")) 1))))
 
 ;; Standalone alien-run must execute the same gate as the consolidated --call main runner.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+(def xa-cli-main () -> i64 !io
   (main))
