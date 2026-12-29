@@ -1232,12 +1232,36 @@
           (+ (chk "enter no fd" (no-fd m))
              (+ (same "enter destroy" (g/agrt-rc gone) 0)
                 (clean-count (g/agrt-world gone))))))))
+;; Statuses no other check covers: a wrong ABI number in a load, mel, transcribe or features request
+;; gives -2, and a poisoned engine answers -100 until it is destroyed.
+(def- test-status-codes () -> i64 !try
+  (let* ((cfg (p/ag-cfg 0 1 1 224 447 1)) (a (create (runtime cfg 80) cfg)) (h (g/agrt-out a))
+         (loaded (g/ag-engine-load-model a h (load-req 2)))
+         (load-bad (g/ag-engine-load-model loaded h (p/agloadreq-with-abi (load-req 2) 2)))
+         (mel-bad (g/ag-engine-mel-global-max loaded h
+                    (p/agmelreq-with-abi
+                      (p/make-agmelreq 5242880 4194304 6291456 1 0 (p/make-agspan 33554432 160800)
+                                       (u8-vec-make 160800 0) 480000 0 40000 0 200 (p/ag-neg-1e30-bits) 0) 2)))
+         (dec-bad (g/ag-engine-transcribe loaded h (p/agtransreq-with-abi (pcm-req 1 1) 2) (out-spec 1 4)))
+         (feat-bad (g/ag-engine-transcribe-features-bench loaded h
+                     (p/make-agfeatreq 5242880 4194304 2 (p/make-agspan 33554432 768000)
+                                       (u8-vec-make 768000 0) (decode 1 1 0) 0 0) (out-spec 1 4)))
+         (poison-src (g/ag-engine-transcribe (inject loaded "sync" 1 999) h (pcm-req 1 1) (out-spec 1 4)))
+         (poisoned (g/ag-engine-transcribe poison-src h (pcm-req 1 1) (out-spec 1 4)))
+         (gone (g/ag-engine-destroy poisoned h 4194304)))
+    (+ (same "load abi" (g/agrt-rc load-bad) -2)
+       (+ (same "mel abi" (g/agrt-rc mel-bad) -2)
+          (+ (same "decode abi" (g/agrt-rc dec-bad) -2)
+             (+ (same "features abi" (g/agrt-rc feat-bad) -2)
+                (+ (same "poisoned" (g/agrt-rc poisoned) -100)
+                   (+ (same "poisoned destroy" (g/agrt-rc gone) 0)
+                      (clean-count (g/agrt-world gone))))))))))
 ;; Runs every suite and reports the exact check count.
 (def xa-cli-main () -> i64 (!io !try)
   (let* ((a (test-pure)) (b (test-lifecycle)) (c (test-create-edges)) (d (test-validation))
          (e (test-faults)) (f (test-mock)) (g (test-more)) (h (test-staging)) (i (test-kernel18))
          (j (test-graphs)) (k (test-io)) (l (test-lost)) (m (test-first)) (n1 (test-planmap)) (n2 (test-fd0)) (n3 (test-bursts))
          (o1 (test-fatal-close)) (o2 (test-stream-read)) (o3 (test-probe-query)) (o4 (test-fatal-scope)) (o5 (test-general-decode))
-         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail))
-         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 o8)))))))))))))))))))))))))
+         (o6 (test-syncs)) (o7 (test-audit-enc)) (o8 (test-enter-fail)) (o9 (test-status-codes))
+         (n (+ a (+ b (+ c (+ d (+ e (+ f (+ g (+ h (+ i (+ j (+ k (+ l (+ m (+ n1 (+ n2 (+ n3 (+ o1 (+ o2 (+ o3 (+ o4 (+ o5 (+ o6 (+ o7 (+ o8 o9))))))))))))))))))))))))))
     (print (cat "engine_audio_gpu_test PASS " (str n) " checks")) 0))
