@@ -328,23 +328,28 @@
               (str (checkstats-skipped st)) " skipped (mode=" (if use-chromium "node+chromium" "node") ")"))
   (if (fx= (checkstats-failed st) 0) 0 1))
 
+;; Standalone runs build both inputs. The web runner instead supplies the successful pool build outputs.
+(def- prepare-inputs ((root str) (srv-bin str) (wasm-out str) (prebuilt (? str))) -> str (!io !fs-ro !exec)
+  (if (null prebuilt)
+    (let* ((alien (sh/path-join root "build/alien")) (lib (sh/path-join root "lib"))
+           (r1 (sh/exec-cmd (list alien "--acr" "--strict-types" "-O2" "--lib-dir" lib
+                                 "--file" (sh/path-join root "examples/web/alienweb_fullstack.aln") "--bin" srv-bin) ""))
+           (r2 (sh/exec-cmd (list alien "--target" "wasm32-web" "--lib-dir" lib
+                                 "--file" (sh/path-join root "lib/web/wasm_rpc.aln") "--out-obj" wasm-out) "")))
+      (h/chk-eq-i (at r1 0) 0 (cat "fullstack compile failed: " (at r1 2)))
+      (h/chk-eq-i (at r2 0) 0 (cat "wasm_rpc compile failed: " (at r2 2)))) nil)
+  (h/chk (and (sh/file-p srv-bin) (sh/file-p wasm-out)) "outputs missing")
+  "ok")
+
 ;; Run full suite inside a clean temporary directory and ensure server teardown in all paths.
-(def- run-suite ((root str) (node-bin str) (use-chromium bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+(def- run-suite ((root str) (node-bin str) (use-chromium bool) (prebuilt (? str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "alienweb-browser-e2e"
     (lambda ((wdir str)) -> i64
-      (let* ((srv-bin (sh/path-join wdir "alienweb_fullstack")) (wasm-out (sh/path-join wdir "wasm_rpc.wasm"))
-             (dl-wasm (sh/path-join wdir "downloaded_wasm_rpc.wasm")) (alien-bin (sh/path-join root "build/alien"))
-             (lib-dir (sh/path-join root "lib")) (bridge (sh/path-join root "lib/web/wasm_bridge.mjs"))
+      (let* ((srv-bin (if (null prebuilt) (sh/path-join wdir "alienweb_fullstack") (sh/path-join prebuilt "browser-e2e-server")))
+             (wasm-out (if (null prebuilt) (sh/path-join wdir "wasm_rpc.wasm") (sh/path-join prebuilt "wasm-rpc-client.wasm")))
+             (dl-wasm (sh/path-join wdir "downloaded_wasm_rpc.wasm")) (bridge (sh/path-join root "lib/web/wasm_bridge.mjs"))
              (s1 (record-check (make-checkstats 0 0 0) "compile: alienweb_fullstack.aln (--acr --strict-types -O2) + wasm_rpc.aln (wasm32-web)"
-                   (xa-try (lambda () -> str
-                             (let* ((r1 (sh/exec-cmd (list alien-bin "--acr" "--strict-types" "-O2" "--lib-dir" lib-dir
-                                                           "--file" (sh/path-join root "examples/web/alienweb_fullstack.aln") "--bin" srv-bin) ""))
-                                    (r2 (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "--lib-dir" lib-dir
-                                                           "--file" (sh/path-join root "lib/web/wasm_rpc.aln") "--out-obj" wasm-out) "")))
-                               (h/chk-eq-i (at r1 0) 0 (cat "fullstack compile failed: " (at r1 2)))
-                               (h/chk-eq-i (at r2 0) 0 (cat "wasm_rpc compile failed: " (at r2 2)))
-                               (h/chk (and (sh/file-p srv-bin) (sh/file-p wasm-out)) "outputs missing")
-                               "ok"))))))
+                   (xa-try (lambda () -> str (prepare-inputs root srv-bin wasm-out prebuilt))))))
         (if (fx> (checkstats-failed s1) 0) (finish-stats s1 use-chromium)
           (let ((start-r (xa-try (lambda () -> SrvHandle (start-server srv-bin wasm-out bridge)))))
             (if (not (eq (at start-r 0) 'ok))
@@ -369,6 +374,13 @@
                            (xa-try (lambda () -> str (h/chk-eq-i (stop-server-clean srv) 143 "SIGTERM rc=143") "ok")))))
                 (finish-stats s8 use-chromium)))))))))
 
+;; The web runner passes the private pool directory explicitly. No inherited environment enables reuse.
+(def- prebuilt-dir ((args (list str))) -> (? str)
+  (cond ((null args) nil)
+        ((equal (car args) "--alien-web-prebuilt")
+         (or (cadr args) (error "missing --alien-web-prebuilt directory")))
+        (t (prebuilt-dir (cdr args)))))
+
 ;; CLI entrypoint supporting ALIEN_E2E_CHROMIUM=1 (and --chromium when compiled standalone).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((use-chromium (or (h/has-flag (cdr (sys-argv)) "--chromium") (equal (or (sh/getenv "ALIEN_E2E_CHROMIUM") "") "1")))
@@ -378,5 +390,5 @@
                ((null root) (print-err "[FAIL] browser_e2e_test: run from Alien repo root") 1)
                ((null node-bin) (print "[SKIP] browser_e2e_test: node not found") 0)
                ((not (h/valid-exec-path-p node-bin)) (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
-               (t (run-suite root node-bin use-chromium)))))
+               (t (run-suite root node-bin use-chromium (prebuilt-dir (cdr (sys-argv))))))))
     (if (not (fx= rc 0)) (error "browser_e2e_test failed") 0)))
