@@ -1016,11 +1016,9 @@ ret pick))))"))
 
 ;; Use the full wire encoding for nonempty arguments. No stack snapshots, slab offsets,
 ;; parent nursery pointers or Unix thread-start frames cross the Windows spawn boundary.
-(def- xa-acr-win-spawn-routines ()
-  (xa-acr-rt-core-expand
-    (xa-acr-rt-concat
-      (list (xa-acr-win-spawn-rollback) (xa-acr-win-spawn-commit)
-        '((routine "rt_acr_spawn_impl" ((fn val) (args val) (lnk i64)) -> (val)
+(def- xa-acr-win-spawn-form (try-p)
+  `(routine ,(if try-p "rt_acr_try_spawn" "rt_acr_spawn_impl")
+     ,(if try-p '((fn val) (args val)) '((fn val) (args val) (lnk i64))) -> (val)
             (call-void "rt_w1s_chk_cap" 32)
             (if (== (tc-load sandbox) 2) (progn (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err")) (ret (nil))))
             (if (!= (and (val->i64 fn) 7) 4) (progn (call-void "rt_err_notfn") (ret (nil))))
@@ -1031,6 +1029,8 @@ ret pick))))"))
             (call-void "rt_ext_bytes_prescan_no_host" (val->i64 fn))
             (call-void "rt_acr_ensure_sched")
             (if (!= (@gla "acr_inited") 1) (progn (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err")) (ret (nil))))
+            ;; Avoid allocating a pid or encoding arguments when admission is already full.
+            ,@(if try-p '((if (>= (@gla "acr_live_actors") (@gla "acr_max_live")) (ret (nil)))) nil)
             (let* ((lid i64 (call "rt_acr_lid_next")) (raw i64 (call "rt_alloc" 16)))
               (if (or (<= lid 0) (u>= lid 4294967295))
                 (progn (call-void "rt_fatal_str" (data "acr_d_msg_id_ovf")) (ret (nil))))
@@ -1042,19 +1042,26 @@ ret pick))))"))
                 (if (and (!= act 0) (== (@la act 192) 2))
                   (progn (if (!= msg 0) (call-void "rt_acr_msg_free" msg))
                     (call "rt_acr_win_force_refuse") (ret (nil))))
-                (let ((rc i64 (call "rt_acr_win_admit_spawn" fn pid msg lnk 0)))
+                (let ((rc i64 (call "rt_acr_win_admit_spawn" fn pid msg ,(if try-p 0 'lnk) 0)))
                   (if (== rc 0) (ret pid))
                   (if (!= msg 0) (call-void "rt_acr_msg_free" msg))
-                  (if (== rc -5) (call-void "rt_fatal_str" (data "acr_d_msg_max_live"))
+                  (if (== rc -5) ,(if try-p '(ret (nil)) '(call-void "rt_fatal_str" (data "acr_d_msg_max_live")))
                     (if (== rc -4) (call-void "rt_fatal_str" (data "acr_d_msg_id_ovf"))
                       (if (== rc -3) (call-void "rt_gc_oom")
                         (if (== rc -2) (call-void "rt_fatal_str" (data "acr_d_msg_cap_err"))
                           (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))))))
-                  (ret (nil)))))))))))
+                  (ret (nil)))))))
 
-;; Explicit ABI for pre-publication rollback, commit and the shared spawn-link entry.
+;; Keep the admitting variants on the same rollback and commit path.
+(def- xa-acr-win-spawn-routines ()
+  (xa-acr-rt-core-expand
+    (xa-acr-rt-concat
+      (list (xa-acr-win-spawn-rollback) (xa-acr-win-spawn-commit)
+        (list (xa-acr-win-spawn-form nil) (xa-acr-win-spawn-form t))))))
+
+;; Explicit ABI for pre-publication rollback, commit and the spawn entry points.
 (def- xa-acr-win-spawn-sigs ()
-  (xa-acr-parse-sigs "rt_acr_win_abort_spawn:iiiii: rt_acr_win_commit_spawn:vviii:i rt_acr_win_admit_spawn:vviii:i rt_acr_spawn_impl:vvi:v"))
+  (xa-acr-parse-sigs "rt_acr_win_abort_spawn:iiiii: rt_acr_win_commit_spawn:vviii:i rt_acr_win_admit_spawn:vviii:i rt_acr_spawn_impl:vvi:v rt_acr_try_spawn:vv:v"))
 
 ;;; Private Windows mailbox. One FIFO under the mailbox lock serves every producer: no delivery slot
 ;;; at TC+122960, lock-free lane, run-next word, worker+96 deferred unlock or node backoff. A receiver
@@ -1435,14 +1442,12 @@ ret pick))))"))
 ;; Closure entries are this fragment's only data relocations.
 (def- xa-acr-win-actor-reloc-targets ()
   '("rt_acr_self" "rt_acr_spawn" "rt_acr_send" "rt_acr_recv" "rt_acr_recv_timeout" "rt_acr_recv_mbox_raw" "rt_acr_monitor"))
-;; Assemble the actor spawn builtin with unchanged allocation and cleanup scopes.
-(def- xa-acr-rt-abi-spawn ()
-  `(
-    ;; (spawn fn args) -> spawn a preemptive green actor (tail call; lnk 0 means no link).
-    (routine "rt_acr_spawn" ((fn val) (args val)) -> (val) (tailcall "rt_acr_spawn_impl" fn args 0))
-    ;; Spawn a preemptive green actor with a private nursery, checked stack, power-of-two-choices worker
-    ;; placement, and full rollback on any pre-commit failure; a nonzero lnk links it to that parent first.
-    (routine "rt_acr_spawn_impl" ((fn val) (args val) (lnk i64)) -> (val)
+;; Keep ordinary spawn (including spawn-link) and try-spawn on the same allocation and
+;; rollback path. Instantiating separately leaves ordinary spawn unchanged and lets unused try-spawn shake out.
+(def- xa-acr-rt-abi-spawn-form (try-p)
+  (let ((publish (xa-acr-rt-abi-spawn-publish)))
+    `(routine ,(if try-p "rt_acr_try_spawn" "rt_acr_spawn_impl")
+       ,(if try-p '((fn val) (args val)) '((fn val) (args val) (lnk i64))) -> (val)
       (if (== (tc-load sandbox) 2)
         (progn
           (if (== (and (tc-load caps-mask) 32) 0) (tailcall "rt_w2p_sb_cap_err_val"))
@@ -1459,6 +1464,16 @@ ret pick))))"))
           (call-void "rt_ext_bytes_prescan_no_host" (val->i64 fn))
           (call-void "rt_ext_bytes_prescan_no_host" (val->i64 args))))
       (if (== (load-acq i64 (i64->ptr (sym-addr "acr_inited")) 0) 0) (call-void "rt_acr_ensure_sched"))
+      ;; This is only an early refusal, not a reservation. Reclaim idle worker credits before calling it full;
+      ;; rt_acr_live_take below still owns the admission decision if another worker fills the cap meanwhile.
+      ,@(if try-p
+          '((let ((lp ptr (i64->ptr (sym-addr "acr_live_actors")))
+                  (lim i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_live")) 0)))
+              (if (>= (load-acq i64 lp 0) lim)
+                (progn
+                  (let ((_reclaimed i64 (call "rt_acr_live_reclaim_all")))
+                    (if (>= (load-acq i64 lp 0) lim) (ret (nil))))))))
+          nil)
       (let* ((fn_keep val fn)
              (args_keep val args)
              (live0 i64 (load i64 (i64->ptr (sym-addr "acr_live_actors")) 0))
@@ -1488,7 +1503,7 @@ ret pick))))"))
                 (if (< prev_l 0)
                   (progn
                     (if (u> amsg 15) (call-void "rt_acr_msg_free" amsg))
-                    (call-void "rt_fatal_str" (data "acr_d_msg_max_live"))
+                    ,@(if try-p nil '((call-void "rt_fatal_str" (data "acr_d_msg_max_live"))))
                     (ret (nil))))
                 (let* ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0))
                        (warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0))
@@ -1549,7 +1564,12 @@ ret pick))))"))
                               (ret (nil)))))))
                     ;; Static closures return untouched without writing the child TC; captured heap closures are copied into
                     ;; a private block and register shared binaries/futures only in the child's TC tables (+69648/+69720).
-                    ,(xa-acr-rt-abi-spawn-publish)))))))))))
+                    ,(if try-p (xa-air-rt-pal-ffi-sub publish '((lnk . 0))) publish)))))))))))
+
+;; The spawn-link entry still calls the same raising implementation with a parent descriptor.
+(def- xa-acr-rt-abi-spawn ()
+  (cons '(routine "rt_acr_spawn" ((fn val) (args val)) -> (val) (tailcall "rt_acr_spawn_impl" fn args 0))
+    (list (xa-acr-rt-abi-spawn-form nil) (xa-acr-rt-abi-spawn-form t))))
 ;; Emit local and remote actor message delivery as a template over its symbolic failure forms. _ENC_ and _REMOTE_ name
 ;; the wire encoder and the cross-node sender; every other placeholder is one statement or one result value.
 (def- xa-acr-rt-abi-send-tmpl ()
@@ -2005,7 +2025,7 @@ ret(fix-word(shl ref 3)))))))"))
     (xa-append-fast
       (xa-append-fast (xa-acr-rt-expected-sigs-w9b) (xa-acr-rt-expected-sigs-wake))
       (xa-acr-parse-sigs "rt_acr_parse_env_u64:iiiii:i rt_acr_parse_sim_seed::i rt_acr_sim_rand::i rt_acr_scrub_qwords:ii: rt_acr_scrub_tc:i: rt_acr_tc_ffi_release:i: rt_acr_slab_cold_push_locked:i:i rt_acr_slab_cold_pop_locked::ii rt_acr_alloc_actor_region::iiii rt_acr_free_actor_region:iiiii: rt_acr_slab_warm_add_locked:i: rt_acr_slab_detach_excess:iii:i rt_acr_slab_reclaim_yield:iiii:i rt_acr_slab_reclaim_idle:iii: rt_acr_tc_get::i rt_acr_tc_alloc::i rt_acr_madvise_pages:iii:i rt_acr_pagesz::i rt_acr_madvise_inward:ii:i rt_acr_tc_drop_cold_pages:i: rt_acr_tc_put:i: rt_acr_tc_fresh::i rt_acr_fn_needs_tc:v:i rt_acr_tc_clean:i:i rt_acr_tc_snapshot:iii: rt_acr_cblk_alloc:i:i rt_acr_cblk_pop_free:i:i rt_acr_cblk_shrink:iiii: rt_acr_cblk_free:i: rt_acr_msg_mag:i:i rt_acr_msg_node_init:ii:i rt_acr_msg_refill:ii:i rt_acr_msg_spill:iii: rt_acr_msg_alloc::i rt_acr_msg_alloc_fresh:iii:i rt_acr_msg_free:i: rt_acr_msg_pool_drain:: rt_acr_msg_trim_ready::i rt_acr_msg_trim_due::i rt_acr_msg_trim_detach:i:i rt_acr_msg_pool_trim_idle:iiii: rt_acr_wire_encode:vi:i rt_acr_try_wire_encode:vi:i rt_acr_nz_range:ii:i rt_acr_snap_nnz:i:i rt_acr_spk_pack:iiiiii:i rt_acr_spk_unpack:iiiii:i rt_acr_snap_sparse:iiii:i rt_acr_stk_detach:iii:i rt_acr_snap_word:ii:i rt_acr_stk_drop:i: rt_acr_stk_attach:i:i rt_acr_glob_pop:iiii:i rt_acr_sarg_try_inline:v:iii rt_acr_sarg_compact:i:i rt_acr_sarg_free:i: rt_acr_mag_slot:i:i rt_acr_mag_pop:iiiii:i rt_acr_mag_push:iiiiii: rt_acr_desc_alloc::i rt_acr_desc_recycle:i: rt_acr_tbl_ensure::i rt_acr_tbl_insert:i: rt_acr_tbl_lookup:i:i rt_acr_tbl_alive_lf:i:i rt_acr_tbl_unlink:i: rt_acr_theap_up:iiii: rt_acr_theap_down:iiii: rt_acr_theap_delete:ii: rt_acr_timer_insert_locked:iii:i rt_acr_timer_update_locked:iii: rt_acr_timer_remove_locked:ii: rt_acr_runq_push_locked:ii: rt_acr_runq_dec_locked:ii: rt_acr_pop_ready:i:i rt_acr_wake_sleeping_peer:i: rt_acr_wake_sleeping_peer_io:i: rt_acr_rescue_wake:i: rt_acr_show_private:i: rt_acr_sleep_bit:ii: rt_acr_signal_sleeping_peer:i: rt_acr_peer_runnext_locked::i rt_acr_rn_tag:i:i rt_acr_try_steal:ii:i rt_acr_no_thp_main:: rt_acr_ensure_max_mbox::i rt_acr_ensure_main::i rt_acr_current_actor::i rt_acr_claim_worker_wake_ex:i:i rt_acr_claim_worker_wake:i:i rt_acr_reactor_shard_has_waiters:i:i rt_acr_reactor_kick_worker:i: rt_acr_signal_worker:ii: rt_acr_wake_local_io:iiiii:i rt_acr_wake_batch_on_worker:iii:i rt_acr_pool_pop:ii:iiii rt_acr_init_tc:iiii:i rt_acr_deliver_msg:iii:i rt_acr_finish_handoff:: rt_acr_try_recv_handoff:i:i rt_acr_decode_local_down:i:v rt_acr_deliver_local_down:iiii: rt_acr_deliver_down_to:iii: rt_acr_reap_actor:iii: rt_acr_slot_oom:ii: rt_acr_worker_entry:i: rt_acr_sim_release:: rt_acr_park_wait_io:i: rt_acr_wake_from_io:i: rt_acr_probe_fsgsbase::i rt_acr_probe_pagesz::i rt_acr_auxv_pagesz::i rt_acr_ensure_sched:: rt_acr_reclaim_heap_keep_rb:i: rt_acr_actor_catch:v: rt_acr_apply_list_entry::v rt_acr_actor_entry:: rt_acr_cleanup_left::i rt_acr_cleanup_end:: rt_acr_cleanup_check::i rt_acr_cleanup_grant::i rt_acr_cleanup_park:ii: rt_acr_cleanup_nap:ii: rt_acr_actor_finish:i: rt_acr_poll_slow:: rt_acr_park_gc_move:iiiiiiii:i rt_acr_park_evac:: rt_acr_park_restore:: rt_acr_clock_now:i:i rt_acr_dl_after:ii:i rt_acr_park_timer_locked:iii:i rt_acr_park_key:i:i rt_acr_arm_pending_locked:iiii:ii rt_acr_recv_mbox_impl:i:vi rt_acr_self::v rt_acr_make_ref::v rt_acr_spawn:vv:v rt_acr_spawn_impl:vvi:v rt_acr_send:vv:v rt_acr_try_send:vv:v rt_acr_mv_detach:v:i rt_acr_mv_drop:i: rt_acr_mv_pin_ok:i:i rt_acr_mv_old_bump:i:i rt_acr_mv_adopt:i:v rt_acr_send_move:vv:v rt_acr_recv_vec_kind:vi:v rt_acr_recv_i64_vec:v:v rt_acr_recv_f64_vec:v:v rt_acr_recv_slow::v rt_acr_recv_pbatch::v rt_acr_recv::v rt_acr_recv_timeout:v:v rt_acr_ok_cons:v:v rt_acr_recv_deadline:v:v rt_acr_recv_mbox_raw:v:v rt_acr_monitor:v:v"))
-    (xa-acr-links-expected-sigs)))
+    (cons '("rt_acr_try_spawn" ("val" "val") ("val")) (xa-acr-links-expected-sigs))))
 
 ;;; 5. Public Manifest, Builtin Closure Map & Self-Test Exports
 

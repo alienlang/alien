@@ -149,6 +149,7 @@
           "t81_acr_kill_cleanup"
           "t82_acr_kill_cleanup_bound"
           "t83_acr_kill_cleanup_shadow"
+          "t84_acr_try_spawn"
           "t_w11c_uring_p3_udp_sendzc"
           "t19_acr_bugs_regress"
           "t_bug_m4_acr_concurrency"

@@ -149,6 +149,21 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 - **Actor descriptors & lock-free liveness:**
   - 224-byte descriptors recycle only when all scheduler, lookup, and link references drop. Local ids are never reused while their actor lives: the 32-bit id wraps to 2 after about 4.29 billion allocations (see Local id wrap below). They live in a 262,144-bucket table (2 MiB demand-zero) behind 256 stripe locks.
   - `rt_acr_pid_alive` (`rt_acr_tbl_alive_lf`) checks liveness lock-free via acquire loads and a per-stripe even/odd unlink sequence counter, falling back to the locked path only on concurrent stripe unlinks. `ALIEN_ACR_MAX_LIVE` bounds live actors, while `ALIEN_ACR_MAX_MBOX` bounds ordinary queued messages (including user-initiated trapped `exit-actor` notices, which raise mailbox capacity exceeded at cap; runtime-generated linked `EXIT` and local/remote monitor `DOWN` notices are cap-exempt).
+- **Non-raising actor admission (`try-spawn`):** The ACR hook `(__acr_rt_try_spawn fn args-list)` takes two tagged
+  values, requires only `!actors`, and returns a `pid` or `nil` (`(? pid)`). Like `spawn`, it runs `fn` in a new
+  actor with the given proper argument list. Unlike `spawn`, refusal at `ALIEN_ACR_MAX_LIVE` returns `nil`
+  without starting an actor or holding a live slot. The caller can handle overload directly, including in a cleanup,
+  without catching an exception. The non-closure `fn` check and improper-list `args-list` check run before the
+  limit check and still raise, even at the cap. At `ALIEN_ACR_MAX_LIVE`, `nil` is returned before argument
+  encoding/serialization, so serialization errors (such as deeply nested or unserializable message values)
+  and later id/memory errors raise only when a slot is available (other spawn errors still raise when there is room).
+  Right after a `DOWN` message, a transient `nil` may still occur while an idle worker returns credits, so callers should retry.
+  This is an ACR hook, like `__acr_rt_try_send`: declare this non-inlinable effect-polymorphic stub in the caller's module
+  (matching `_f`'s parameter list to the worker's arity, e.g. `(fn (any any any) any !e)` as in `t84_acr_try_spawn.aln`, so
+  effectful `!actors` workers compile without `!dyn`) and use `--acr` to substitute the runtime entry:
+  `(def- (__acr_rt_try_spawn !e) ((_f (fn (any any any) any !e)) _args) -> (? pid) (!actors !e) (progn (self) nil))`.
+  Never use a bare `nil` body: it gets inlined away before the ACR pass replaces `__acr_rt_try_spawn`, silently
+  admitting 0 actors. There is no stock or Wasm32 `try-spawn` builtin.
 - **ETS tables under failing clients and shards ([`acr_ets`](../lib/acr_mods/acr_ets.aln), [`t78_acr_ets_failure_isolation`](../tests/acr/ets/t78_acr_ets_failure_isolation.aln)):**
   - A shard replies through the non-raising `rt_acr_try_send` hook (`nil` instead of an error when the receiver is at `ALIEN_ACR_MAX_MBOX`, its node is unreachable, or the message cannot be encoded), so an overloaded client loses only its own replies, never the shared shard.
   - Table-wide calls (`ets-size`, `ets-keys`, `ets-expire-now`, `ets-get-many`, `ets-put-many`, and their `ets-i64-*` twins) send nothing when a target shard is already dead, recheck shard liveness in slices of at most 250 ms, and return `nil` when a shard exits mid-call, never a partial result. `ets-size` and `ets-expire-now` are typed `(? i64)`: `0` means empty and `nil` means unavailable.
