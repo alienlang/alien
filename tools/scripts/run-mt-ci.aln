@@ -246,6 +246,7 @@
     "win64_protobuf_num_sqlite_num_parity_test.aln"
     "win64_pager_inline_sql_text_parity_test.aln"
     "win64_oidc_dns_parity_test.aln"
+    "win64_embed_wasm_wal_vector_1m_parity_test.aln"
 ))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.
