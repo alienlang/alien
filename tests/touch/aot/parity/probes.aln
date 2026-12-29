@@ -13,7 +13,7 @@
   (export sw-emit-ui kt-emit-ui find-kt-content kt-emit-ui-src write-kt-except write-kt-non-ui sw-obs-stub
           extract-swift-store-shim extract-swift-noop-shim sw-compile-run sw-run-noop-probe kt-extract-holder-shim
           kt-run-holder-probe aln-noop-app sw-typecheck sw-run-direct-probe run-kt-direct-stub-harness sw-noop-hooks
-          mk-simple-mir build-v-progn-app find-swiftc find-kotlinc find-kt-stdlib run-kt-driver find-jdk-tool
+          mk-simple-mir build-v-progn-app find-swiftc find-kotlinc kotlinc-argv find-kt-stdlib run-kt-driver find-jdk-tool
           write-kt-files check-jdk21-version find-arm64-runner)
 
   ;; Compile AlienTouch source to Swift UI source under profile prof and policy 63.
@@ -161,7 +161,7 @@
            (_ (write-file shim-p shim))
            (non-ui (write-kt-except sd kt-fs (cat app "Ui.kt")))
            (_ (write-file main-p main-code))
-           (_ (run-ok (append (list kotlinc "-include-runtime" "-d" jar shim-p main-p) non-ui)
+           (_ (run-ok (append (kotlinc-argv kotlinc (list "-include-runtime" "-d" jar shim-p main-p)) non-ui)
                       (cat "kotlinc " label))))
       (run-ok (list java-bin "-jar" jar) (cat "run " label))))
 
@@ -258,9 +258,9 @@
            (hp (cat kd "/" app "Harness.kt"))
            (jar (cat dd "/" sub-dir ".jar")))
       (write-file hp (cat (kt-direct-harness-head pkg extra-head) (sub ui-src idx (len ui-src)) "\n" main-code))
-      (run-ok (append (list kotlinc "-include-runtime" "-d" jar hp
+      (run-ok (append (kotlinc-argv kotlinc (list "-include-runtime" "-d" jar hp
                             (cat dd "/src/ComposeStubs.kt") (cat dd "/src/ColorStubs.kt")
-                            (cat dd "/src/BasicTextStubs.kt") (cat dd "/src/TextStyleStubs.kt"))
+                            (cat dd "/src/BasicTextStubs.kt") (cat dd "/src/TextStyleStubs.kt")))
                       non-ui) (cat "kotlinc " label))
       (run-ok (list java-bin "-jar" jar) (cat "run " label " on host JVM"))
       0))
@@ -324,6 +324,12 @@
                   (cand (if (null home) "" (cat home "/.local/bin/kotlinc"))))
              (if (and (not (equal cand "")) (sh/exec-p cand)) cand nil))))))
 
+  ;; Command line of an ordinary kotlinc start. Each start is a new JVM, and optimizing the compiler for one small app costs
+  ;; more CPU time than it saves, so the JVM stops at its first JIT tier. The classes are the same. The very large apps of
+  ;; kt_chunking run long enough to need the optimizing tier and start kotlinc without this.
+  (def kotlinc-argv ((kotlinc str) (args (list str))) -> (list str)
+    (cons kotlinc (cons "-J-XX:TieredStopAtLevel=1" args)))
+
   ;; Locate kotlin-stdlib.jar relative to resolved kotlinc, falling back to standard paths or nil (-include-runtime).
   (def find-kt-stdlib ((kotlinc str)) -> (? str) (!exec !fs-ro)
     (let* ((r-real (sh/exec-cmd (list "readlink" "-f" kotlinc) ""))
@@ -347,8 +353,8 @@
                        (main-cls str) (label str)) -> str (!exec !io !fs-ro)
     (let* ((kt-std (if (equal kotlinc "") nil (find-kt-stdlib kotlinc)))
            (_ (if (null kt-std)
-                (run-ok (list kotlinc "-include-runtime" "-cp" dep-jar drv-src "-d" out-jar) (cat label " compile"))
-                (run-ok (list kotlinc "-cp" dep-jar drv-src "-d" out-jar) (cat label " compile"))))
+                (run-ok (kotlinc-argv kotlinc (list "-include-runtime" "-cp" dep-jar drv-src "-d" out-jar)) (cat label " compile"))
+                (run-ok (kotlinc-argv kotlinc (list "-cp" dep-jar drv-src "-d" out-jar)) (cat label " compile"))))
            (cp (if (null kt-std) (cat out-jar ":" dep-jar) (cat out-jar ":" dep-jar ":" kt-std))))
       (run-ok (list java-bin "-cp" cp main-cls) (cat label " run"))))
 

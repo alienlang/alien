@@ -498,8 +498,8 @@
                      "  }"
                      "  println(\"KOTLIN_STRESS_OK\")"
                      "}")))
-      (run-ok (append (list kotlinc "-d" (cat d "/traparg.jar")) kt-tp) "kotlin METrap-in-arg compile")
-      (run-ok (append (list kotlinc "-d" (cat d "/adtmod.jar")) kt-ap) "kotlin same-name ADT + shadow compile")
+      (run-ok (append (kotlinc-argv kotlinc (list "-d" (cat d "/traparg.jar"))) kt-tp) "kotlin METrap-in-arg compile")
+      (run-ok (append (kotlinc-argv kotlinc (list "-d" (cat d "/adtmod.jar"))) kt-ap) "kotlin same-name ADT + shadow compile")
       (write-file (cat d "/KtStress.kt") kt-drv)
       (run-kt-driver kotlinc java-bin (cat d "/traparg.jar") (cat d "/KtStress.kt")
                      (cat d "/kt_stress.jar") "com.parity.traparg.KtStressKt"

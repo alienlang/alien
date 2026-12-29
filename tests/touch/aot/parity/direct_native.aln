@@ -10,12 +10,12 @@
   (import str :as s)
   (import parity.assertions)
   (import parity.probes)
-  (import parity.kt_chunking)
   (import parity.wave2)
-  (export check-dead-runtime-shaking check-direct-native-compact-kt)
+  (export check-dead-runtime-shaking check-shaken-alienpic-full check-shaking-soundness-probes check-wave3-direct-native
+          check-direct-native-compact-kt)
 
   ;; Verify lexical-shadowing, parallel-let, dynamic, and ScrollView-only MirFeatures soundness probes.
-  (def- check-shaking-soundness-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  (def check-shaking-soundness-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((dyn-src (lines!
                       "(struct State (x i64))" "(def init () -> State (make-State 0))"
                       "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))"
@@ -72,17 +72,14 @@
                              "    let s = SvOnlyStore(); let g = s.nextScrollMountGen()"
                              "    precondition(g == 1 && s.snapshot.revision == 1)" "  }" "}"))
                 nil "SvOnly nextScrollMountGen"))
-           ;; Memoized presentation chain + M2 fail-closed custom-hook validation across all paths on Swift 6 & Kotlin JVM
-           (_ (check-mf-chain-memo))
+           ;; M2 fail-closed custom-hook validation across all paths on Swift 6 & Kotlin JVM
            (m2-src (lines!
                      "(struct State (x i64))" "(def init () -> State (make-State 0))"
                      "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (+ (State-x s) 1)) nil))"
                      "(def render-row ((s State) (lid i64) (idx i64)) -> VNode (v-text (+ 100 idx) (default-style) \"row\"))"
                      "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-button 2 (default-style) \"Go\" 1) (v-lazy-list 3 (default-style) 1 5 640 2 4 0 0 0))))"))
            (_ (check-swift-m2-hook-rejection d m2-src swiftc))
-           (_ (check-kotlin-m2-hook-rejection d m2-src kotlinc java-bin))
-           (_ (check-wave2-m2-probes d swiftc kotlinc java-bin))
-           (_ (check-wave2-r3-probes d swiftc kotlinc java-bin)))
+           (_ (check-kotlin-m2-hook-rejection d m2-src kotlinc java-bin)))
       0))
 
   ;; Find ProjectFile content by exact path.
@@ -389,8 +386,8 @@
         kotlinc java-bin "wave3 Utf+cat40 DirectView")
       0))
 
-  ;; Verify Wave-3 direct-native lowering: PulseFeed + multi-widget Dash live Kotlin & Swift 6 execution + R1 seals + 12 fail-closed negatives.
-  (def- check-wave3-direct-native ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+  ;; Verify Wave-3 direct-native lowering: PulseFeed + multi-widget Dash live Kotlin & Swift 6 execution + R1 seals + 32 fail-closed negatives.
+  (def check-wave3-direct-native ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((pf-src (read-file "examples/touch/pulse_feed.aln"))
            (ap-src (read-file "examples/alienpic/alienpic.aln"))
            (pf-sw-dir0 (dn/aot-compile-swift-direct-eject pf-src (nc/make-swiftemitopts "PulseFeed" t nil 2 63)))
@@ -467,6 +464,7 @@
            (_ (check-w3-r2-audit-seals dd swiftc kotlinc java-bin))
            ;; 4. Fail-closed negative direct-native eligibility tests (32 cases must ALL fall back cleanly!)
            (_ (check-w3-neg-eligibility ap-src)))
+      (print "[PASS] dead-runtime shaking: PulseFeed/AlienPic(compact+full) + shadowing/ScrollView-only/M2 custom-hook + Wave-3 direct-native probes OK")
       0))
 
   ;; Verify all 32 fail-closed negative direct-native eligibility cases fall back cleanly.
@@ -559,21 +557,18 @@
            (_ (check-w3-neg-cases neg-cases 0)))
       0))
 
-  ;; Verify whole-program MirFeatures dead-runtime & dead-UI tree-shaking across PulseFeed, AlienPic compact, and full AlienPic.
+  ;; Verify whole-program MirFeatures dead-runtime & dead-UI tree-shaking across PulseFeed and compact AlienPic.
   (def check-dead-runtime-shaking ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((d (cat work-dir "/shake_reg"))
            (_ (run-ok (list "mkdir" "-p" d) "mkdir shake_reg"))
            (pf-src (read-file "examples/touch/pulse_feed.aln"))
            (ap-src (read-file "examples/touch/alienpic.aln"))
-           (apf-src (read-file "examples/alienpic/alienpic.aln"))
            (pf-kt (kt-emit-ui pf-src "PulseFeed" "com.shake.pf"))
            (pf-ui (find-kt-content pf-kt "PulseFeedUi.kt"))
            (pf-rt (find-kt-content pf-kt "PulseFeedRuntime.kt"))
            (pf-sw (sw-emit-ui pf-src "PulseFeed" 2))
            (ap-ui (kt-emit-ui-src ap-src "AlienPic" "com.shake.ap"))
-           (ap-sw (sw-emit-ui ap-src "AlienPic" 2))
-           (apf-ui (kt-emit-ui-src apf-src "AlienPicFull" "com.shake.apf"))
-           (apf-sw (sw-emit-ui apf-src "AlienPicFull" 2)))
+           (ap-sw (sw-emit-ui ap-src "AlienPic" 2)))
       ;; 1. PulseFeed: absent unused widgets/gestures/modals; Kotlin Runtime retains HeadlessSession/AtobSerializer for JVM oracles
       (check-subs! pf-ui
         (:no-pfx "shake pf kt "
@@ -592,7 +587,7 @@
           "PulseFeedOverlayLayout" "PulseFeedGestureModifier" "PulseFeedSlidePaneHost" "runAtscScript(")
         (:no-pfx "wave2: noop-update pf sw omits " "HeadlessSession" "HostWindowAnchor")
         (:has "LazyVStack(" "keep pf sw LazyVStack"))
-      ;; 2. Compact AlienPic (examples/touch/alienpic.aln) & Full AlienPic (examples/alienpic/alienpic.aln)
+      ;; 2. Compact AlienPic (examples/touch/alienpic.aln)
       (check-subs! ap-ui
         (:no-pfx "shake ap kt "
           "OutlinedTextField(" "ModalBottomSheet(" "PullToRefreshBox("
@@ -601,18 +596,23 @@
       (check-subs! ap-sw
         (:no-pfx "shake ap sw " "AlienPicTextFieldView" "AlienPicFlowLayout" "runAtscScript(")
         (:has "AlienPicImageLoader" "keep ap sw ImageLoader"))
+      ;; 3. Compile shaken PulseFeed and compact AlienPic Swift outputs under swiftc -Osize
+      (write-files! d ("pf.swift" pf-sw) ("ap.swift" ap-sw))
+      (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/pf.swift") "-o" (cat d "/pf.o")) "swiftc shaken PulseFeed")
+      (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/ap.swift") "-o" (cat d "/ap.o")) "swiftc shaken AlienPic compact")
+      0))
+
+  ;; The same for full AlienPic, a part of its own because its -Osize build is one of the two longest compiles of the suite.
+  (def check-shaken-alienpic-full ((d str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((apf-src (read-file "examples/alienpic/alienpic.aln"))
+           (apf-ui (kt-emit-ui-src apf-src "AlienPicFull" "com.shake.apf"))
+           (apf-sw (sw-emit-ui apf-src "AlienPicFull" 2)))
       (check-subs! apf-ui
         (:no-pfx "shake apf kt " "AlienPicFullRenderSwitch(" "AlertDialog(" "AlienPicFullRenderDoubleTapButton(" "snapshotFlow")
         (:has-pfx "keep apf kt " "OutlinedTextField(" "ModalBottomSheet(" "PullToRefreshBox("))
       (need (not (str-contains? apf-sw "runAtscScript(")) "shake apf sw runAtscScript")
-      ;; 3. Compile shaken PulseFeed, compact AlienPic, and full AlienPic Swift outputs under swiftc -Osize
-      (write-files! d ("pf.swift" pf-sw) ("ap.swift" ap-sw) ("apf.swift" apf-sw))
-      (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/pf.swift") "-o" (cat d "/pf.o")) "swiftc shaken PulseFeed")
-      (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/ap.swift") "-o" (cat d "/ap.o")) "swiftc shaken AlienPic compact")
+      (write-files! d ("apf.swift" apf-sw))
       (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/apf.swift") "-o" (cat d "/apf.o")) "swiftc shaken AlienPic full")
-      (check-shaking-soundness-probes d swiftc kotlinc java-bin)
-      (check-wave3-direct-native d swiftc kotlinc java-bin)
-      (print "[PASS] dead-runtime shaking: PulseFeed/AlienPic(compact+full) + shadowing/ScrollView-only/M2 custom-hook + Wave-3 direct-native probes OK")
       0))
 
   ;; Compile and execute the generated Dash DirectView Kotlin harness against BasicText/TextStyle stubs on the host JVM.

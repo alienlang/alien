@@ -298,9 +298,9 @@
                  (acc2 (if (not has-kt) acc1
                          (cons (sub-job (cat lbl " kotlinc")
                                  (if (null kt-std)
-                                   (append (list (ParityCtx-kotlinc ctx) "-include-runtime" "-d" (PreparedApp-kt-jar p))
+                                   (append (kotlinc-argv (ParityCtx-kotlinc ctx) (list "-include-runtime" "-d" (PreparedApp-kt-jar p)))
                                            (PreparedApp-kt-paths p))
-                                   (append (list (ParityCtx-kotlinc ctx) "-d" (PreparedApp-kt-jar p))
+                                   (append (kotlinc-argv (ParityCtx-kotlinc ctx) (list "-d" (PreparedApp-kt-jar p)))
                                            (PreparedApp-kt-paths p))))
                                acc1))))
             (build-wave1-heavy-jobs ctx (cdr apps) has-sw has-kt acc2))))))
@@ -446,7 +446,7 @@
                                "-emit-module" (cat d "/AlphaApp.swift") (cat d "/BetaApp.swift")
                                "-module-name" "DualModule" "-o" (cat d "/DualModule.swiftmodule")))
                        (sub-job "kotlin multi-unit coexistence"
-                         (append (list kotlinc "-d" (cat d "/dual.jar")) (append ps-a ps-b)))))))
+                         (append (kotlinc-argv kotlinc (list "-d" (cat d "/dual.jar"))) (append ps-a ps-b)))))))
       (require-job-ok rm "swift multi-unit coexistence")
       (require-job-ok rm "kotlin multi-unit coexistence")
       (print "[PASS] multi-unit coexistence: Swift DualModule + Kotlin com.parity.dual zero collisions")

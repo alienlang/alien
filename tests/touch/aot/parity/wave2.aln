@@ -1,5 +1,5 @@
 ;;; tests/touch/aot/parity/wave2.aln -- Wave 2 probes of the native codegen parity suite, rounds R1 to R6: no-op
-;;; turns, reused arenas, reconciler memos, and rejected custom hooks. Each round also runs the later ones.
+;;; turns, reused arenas, reconciler memos, and rejected custom hooks. The suite runs each round as a part of its own.
 
 (module parity.wave2
   (import touch.aot_native_common :as nc)
@@ -8,8 +8,8 @@
   (import touch.fe :as fe)
   (import parity.assertions)
   (import parity.probes)
-  (import parity.wave2_r12)
-  (export check-wave2-m2-probes check-wave2-r3-probes check-swift-m2-hook-rejection check-kotlin-m2-hook-rejection)
+  (export check-wave2-m2-probes check-wave2-r3-probes check-wave2-r4-probes check-wave2-r5-probes check-wave2-r6-probes
+          check-swift-m2-hook-rejection check-kotlin-m2-hook-rejection)
 
   ;; Verify Kotlin JVM noop-update PulseFeed public contract, frozen schemaDesc, and M2 rejection.
   (def- check-wave2-m2-kotlin ((d str) (pf-src str) (kotlinc str) (java-bin str)) -> str (!io !fs !fs-ro !exec)
@@ -611,17 +611,15 @@
       0))
 
   ;; Verify Wave-2 Round-6 guarantees on Swift noop Store: rollback/reentrancy, two-phase arena-order, and O(1) guard.
-  (def- check-wave2-r6-probes ((d str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+  (def check-wave2-r6-probes ((d str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
     (check-w2-r6-dual-arena d swiftc)
     (check-w2-r6-pfr6 d swiftc)
     (check-w2-r6-recm1 d swiftc)
     0)
 
-  ;; Verify Wave-2 Round-5 guarantees: Swift noop bounded visible+overscan row validation pre-commit
-  ;; (rollback on row overflow + errViewportRows + viewport rollback) and Kotlin noop viewport boundaries + dispatchUI validation.
-  (def- check-wave2-r5-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
-    (check-wave2-r6-probes d swiftc)
-    (check-wave2-r12-r16-probes d swiftc kotlinc java-bin)
+  ;; Verify Wave-2 Round-5 guarantees of the Swift noop Store: visible and overscan rows are validated before the commit
+  ;; (rollback on row overflow and errViewportRows, and viewport rollback). check-wave2-r4-probes has the Kotlin side.
+  (def check-wave2-r5-probes ((d str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
     ;; 1. Swift noop Store: 2-row list migrating to row layout overflow returns errOverflow, stays at rev 1, retains valid row 0
     (let ((row-src (lines!
                      "(struct State (bad i64))" "(def init () -> State (make-State 0))"
@@ -661,8 +659,7 @@
 
   ;; Verify Wave-2 Round-4 guarantees: atomic Observation commit (zero mixed revision), iterative O(1)-amortized FIFO
   ;; migration queue, wrapped HStack + child-position layout overflow parity, and Kotlin noop receipt/viewport parity.
-  (def- check-wave2-r4-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
-    (check-wave2-r5-probes d swiftc kotlinc java-bin)
+  (def check-wave2-r4-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
     (let (;; 1. Swift noop wrapped HStack exact limit (536870911 ok), overflow (536870912 errOverflow), and VStack child-pos overflow
           (wrap-src (lines!
                       "(struct State (mode i64))" "(def init () -> State (make-State 0))"
@@ -762,7 +759,6 @@
   ;; Verify Wave-2 Round-3 guarantees: Swift Observation reentrancy guard, layout overflow parity,
   ;; single-flight AMST memo, UI+parity-main mode cohesion, fileprivate hook witness, and host API compat.
   (def check-wave2-r3-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
-    (check-wave2-r4-probes d swiftc kotlinc java-bin)
     (let* ((pf-src (read-file "examples/touch/pulse_feed.aln"))
            ;; 1. Swift UI + parity-main combined option emits cohesive full Store + ordinary hooks (boots at rev 1)
            (both-sw (sw/swift-ok-src (sw/aot-compile-swift-src pf-src (nc/make-swiftemitopts "PfBoth" t t 2 63))))
@@ -845,6 +841,9 @@
            ;; Negative compile: separate file in SAME Swift module cannot forge isDefaultUpdate via extension!
            (_ (need-cmd-fail (list swiftc "-typecheck" "-parse-as-library" "-swift-version" "6"
                                    "-strict-concurrency=complete" (cat d "/PfR3Lib.swift") (cat d "/PfR3Forge.swift"))
+                             ;; What swiftc says of it differs by version, so this asks only for an error in that file about that
+                             ;; name. Another error about the same name would pass too.
+                             (list "PfR3Forge.swift:" "error: " "_noopWithNoCustomUpdate")
                              "same-target Swift extension must NOT call fileprivate _noopWithNoCustomUpdate"))
            ;; 4. Kotlin noop host API compat (updateViewport, dispatchUI, fireTimer, completeEffect)
            ;; R14/R15/R16 Sol M1/M2 + Neon M1 + Opus L1: noop Compose RootView scopes viewport/remember state to key(holder, me),

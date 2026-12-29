@@ -409,9 +409,9 @@
                   (cat (kt-r12-mnkt-main-part1) (kt-r12-mnkt-main-part2)))))
            (mn-non-ui (write-kt-except sd mn-kt "MnKtUi.kt"))
            (mn-jar (cat mnd "/mnkt.jar")))
-      (run-ok (append (list kotlinc "-include-runtime" "-d" mn-jar
+      (run-ok (append (kotlinc-argv kotlinc (list "-include-runtime" "-d" mn-jar
                             (cat sd "/MockAndroid.kt") (cat sd "/MockLifecycle.kt") (cat sd "/MockVmCompose.kt")
-                            (cat sd "/MnKtShim.kt") (cat sd "/MnKtMain.kt"))
+                            (cat sd "/MnKtShim.kt") (cat sd "/MnKtMain.kt")))
                       mn-non-ui) "kotlinc r12..r16 noop holder + AppEntry parity")
       (run-ok (list java-bin "-jar" mn-jar) "run kotlinc r12..r16 noop holder + AppEntry parity")
       0))
