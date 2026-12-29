@@ -1,0 +1,79 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_dev_live.aln -- two live dev-reload starts and the child process that runs them.
+(module web_oidc_token_ct_mods.oidc_ct_dev_live
+  (export dev-live-main check-dev-live)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import acr_net :as net)
+  (import web.dev_reload :as dr)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (chk verdict))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Live dev-reload session check (run in a child, see check-dev-live)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when every byte of s from i is a lowercase hex digit.
+  (def- lower-hex-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((c (byte s i)))
+          (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (lower-hex-p s (fx+ i 1))))))
+
+  ;; Write data[off..] to fd, looping over partial writes.
+  (def- dev-write-all ((fd i64) (data str) (off i64)) -> bool !io
+    (if (fx>= off (len data)) t
+      (let ((w (net/acr-tcp-write-opt fd (sub data off (len data)) 2000)))
+        (if (or (null w) (fx<= w 0)) nil (dev-write-all fd data (fx+ off w))))))
+
+  ;; Bytes from fd until needle appears in them, the peer closes, or dl-ns passes. The upgrade response and the
+  ;; unmasked hello frame that follows it can arrive in any number of TCP chunks, so neither boundary is assumed.
+  (def- dev-read-hello ((fd i64) (buf str) (needle str) (dl-ns i64)) -> str !io
+    (let ((rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (cond
+        ((s/contains buf needle) buf)
+        ((or (fx<= rem-ms 0) (fx>= (len buf) 8192)) buf)
+        (t (let ((chunk (net/acr-tcp-read-opt fd 4096 rem-ms)))
+             (if (or (null chunk) (fx= (len chunk) 0)) buf (dev-read-hello fd (cat buf chunk) needle dl-ns)))))))
+
+  ;; Start one real dev-reload server, join it as a WebSocket client, and return the session id the server reports
+  ;; after checking that the hello it sent carries that same id. A server that kept the make-session-id binding but
+  ;; sent clients a placeholder would fail the hello check here, where no source walk of the start function could
+  ;; see the swap.
+  (def- dev-live-one ((label str)) -> str (!io !fs-ro !actors)
+    (match (dr/dev-reload-start-with 0 "oidc-ct-probe" 0 "")
+      ((res/Err e) (error (cat "FAIL: " label "-start: " e)))
+      ((res/Ok srv)
+       (let* ((port (dr/dev-reload-port srv)) (sid (dr/dev-reload-session-id srv)) (ps (str port))
+              (needle (cat "\"sessionId\":\"" sid "\"")) (fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+         (if (null fd)
+           (progn (dr/dev-reload-stop srv) (error (cat "FAIL: " label "-connect")))
+           (let* ((wire (cat "GET /__alien_dev/ws HTTP/1.1\r\nHost: 127.0.0.1:" ps
+                             "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                             "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+                             "Origin: http://127.0.0.1:" ps "\r\nSec-WebSocket-Protocol: alien-dev-v1\r\n\r\n"))
+                  (sent (dev-write-all fd wire 0))
+                  (got (if sent (dev-read-hello fd "" needle (fx+ (net/acr-monotonic-ns) 5000000000)) ""))
+                  (_c (net/acr-tcp-close fd)) (_s (dr/dev-reload-stop srv)))
+             (chk (cat label "-bound-port") (fx> port 0))
+             (chk (cat label "-sid-32-lower-hex") (and (fx= (len sid) 32) (lower-hex-p sid 0)))
+             (chk (cat label "-hello-carries-generated-sid") (s/contains got needle))
+             sid))))))
+
+  ;; Child-process entry point: two starts send their own generated session ids, and the two ids differ, which a
+  ;; fixed placeholder in either the server record or the hello frame can't satisfy at the same time.
+  (def dev-live-main () -> i64 (!io !fs-ro !actors)
+    (let* ((one (dev-live-one "dev-live-first")) (two (dev-live-one "dev-live-second")))
+      (chk "dev-live-fresh-sid" (not (equal one two)))
+      (print "PASS web_oidc_token_ct dev-live: 2 starts sent their generated session ids")
+      0))
+
+  ;; Run the live dev-reload check in a child process with the actor runtime, which the script runner doesn't
+  ;; provide. The child prints its own marker and never the suite's, so an environment that leaks the flag into a
+  ;; suite run still can't produce a pass.
+  (def check-dev-live ((alien str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-env (list (cons "WEB_OIDC_TOKEN_CT_DEV_LIVE" "1"))
+               (list alien "--acr" "-O1" "--lib-dir" "lib" "--lib-dir" "tests/web" "--file"
+                     "tests/web/gates/web_oidc_token_ct_test.aln" "--run" "xa-cli-main") nil)))
+      (verdict (and (fx= (at r 0) 0)
+                    (s/contains (at r 1) "PASS web_oidc_token_ct dev-live: 2 starts sent their generated session ids"))
+               "2 live dev-reload sessions sent their generated session ids" (cat (at r 1) (at r 2)))))
+)

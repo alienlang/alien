@@ -1,0 +1,192 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_auth_plant.aln -- the caller driver and the planted copies of oidc-build-auth-url.
+(module web_oidc_token_ct_mods.oidc_ct_auth_plant
+  (export auth-spec auth-specs auth-leak-cases auth-driver auth-mutant-module test-auth-guard-reflow)
+  (import str :as s)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (chk specs-of))
+  (import web_oidc_token_ct_mods.oidc_ct_source_forms :only (swap-once form-of only-form))
+  (import web_oidc_token_ct_mods.oidc_ct_fixture :only (renamed))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Compiled check of the real oidc-build-auth-url
+  ;; ---------------------------------------------------------------------------
+
+  ;; The verifier spec that taints state, nonce and the verifier of one web.oidc authorization-URL builder.
+  (def auth-spec ((name str)) -> str
+    (cat "web.oidc/" name ":2s,3s,4s"))
+
+  ;; Specs for names, in order.
+  (def auth-specs ((names (list str))) -> (list str)
+    (if (null names) nil (cons (auth-spec (car names)) (auth-specs (cdr names)))))
+
+  ;; Planted copies of the shipped caller, each with the equality helper its leak must produce. Renamed copies,
+  ;; an extra direct comparison, a helper and a copy that never reaches the real verdicts all lower string equal
+  ;; to rt_b_str_eq, while wrapping a secret in a list takes the generic rt_b_equal and string-eq-at takes
+  ;; rt_b_string_eq_at. None of the three is in any shipped rt_ set below, and the last one matters most here,
+  ;; because a denylist that only named the two equal helpers would have let it through.
+  (def auth-leak-cases () -> (list (pair str str))
+    (list (cons "neg-auth-renamed-copies" "rt_b_str_eq") (cons "neg-auth-extra-equal" "rt_b_str_eq")
+          (cons "neg-auth-helper-equal" "rt_b_str_eq") (cons "neg-auth-helper-unreachable" "rt_b_str_eq")
+          (cons "neg-auth-wrapped-equal" "rt_b_equal") (cons "neg-auth-string-eq-at" "rt_b_string_eq_at")))
+
+  ;; One driver call per name, keeping every builder reachable with the same arguments.
+  (def- auth-calls ((names (list str))) -> str
+    (if (null names) ""
+      (cat "          (show (oidc/" (car names) " c d st no pk))\n" (auth-calls (cdr names)))))
+
+  ;; A program that builds a real client and discovery document, then calls every builder in names. The verifier
+  ;; compiles the module as it's shipped, so no cut, stub or re-typed copy can stand in for the caller.
+  (def auth-driver ((names (list str))) -> str
+    (cat "(import result :as res)\n(import web.oidc :as oidc)\n"
+         "(def show ((r (res/Result str str))) -> i64 !io\n"
+         "  (match r ((res/Ok u) (progn (print u) 0)) ((res/Err e) (progn (print e) 0))))\n"
+         "(def xa-cli-main () -> i64 !io\n"
+         "  (let ((doc \"{\\\"issuer\\\":\\\"https://id.example.com\\\""
+         ",\\\"authorization_endpoint\\\":\\\"https://id.example.com/authorize\\\""
+         ",\\\"token_endpoint\\\":\\\"https://id.example.com/token\\\""
+         ",\\\"jwks_uri\\\":\\\"https://id.example.com/jwks\\\""
+         ",\\\"response_types_supported\\\":[\\\"code\\\"]"
+         ",\\\"code_challenge_methods_supported\\\":[\\\"S256\\\"]}\")\n"
+         "        (st \"s-0123456789abcdef\") (no \"n-0123456789abcdef\")"
+         " (pk \"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk\"))\n"
+         "    (match (oidc/oidc-parse-discovery doc \"https://id.example.com\")\n"
+         "      ((res/Err _) 1)\n"
+         "      ((res/Ok d)\n"
+         "       (match (oidc/oidc-client-cfg-build \"client-abc\" \"https://app.example.com/cb\" (list \"profile\"))\n"
+         "         ((res/Err _) 1)\n"
+         "         ((res/Ok c) (progn\n"
+         (auth-calls names)
+         "          0)))))))\n"))
+
+  ;; The verdicts binding of the shipped caller, which every planted copy rewrites exactly once.
+  (def- auth-binding () -> str
+    "(let ((reuse (secret-reuse-verdicts state nonce pkce-verifier)))")
+
+  ;; The first reuse guard of the shipped caller, in its canonical spelling. Planted verdicts join this guard, so
+  ;; the compiler can't drop a comparison as dead code and leave the control looking clean for the wrong reason.
+  (def- auth-guard () -> str
+    "((or (at reuse 0) (at reuse 1))")
+
+  ;; The tokens of that guard, which is how replace-auth-guard finds it. Matching tokens rather than one line of
+  ;; text is the whole point, since alien-fmt happily leaves (at reuse 1) on a line of its own and a layout the
+  ;; formatter accepts shouldn't fail this suite.
+  (def- auth-guard-tokens () -> (list str)
+    (list "(" "(" "or" "(" "at" "reuse" "0" ")" "(" "at" "reuse" "1" ")" ")"))
+
+  ;; True when c is a blank that can sit between two source tokens.
+  (def- source-blank-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; The end of the comment starting at or before i, which is its newline or the end of src.
+  (def- skip-source-comment ((src str) (i i64)) -> i64
+    (if (or (fx>= i (len src)) (fx= (byte src i) 10)) i (skip-source-comment src (fx+ i 1))))
+
+  ;; The first byte of src at or after i that isn't a blank or part of a comment, so a comment between two guard
+  ;; tokens reads the same way the reader reads it.
+  (def- skip-source-blanks ((src str) (i i64)) -> i64
+    (cond
+      ((fx>= i (len src)) i)
+      ((source-blank-p (byte src i)) (skip-source-blanks src (fx+ i 1)))
+      ((fx= (byte src i) 59) (skip-source-blanks src (skip-source-comment src i)))
+      (t i)))
+
+  ;; True when a word token can end at i, which keeps reuse from matching the head of a longer symbol.
+  (def- source-delimiter-p ((src str) (i i64)) -> bool
+    (or (fx>= i (len src))
+        (let ((c (byte src i)))
+          (or (source-blank-p c) (fx= c 40) (fx= c 41) (fx= c 59) (fx= c 34)))))
+
+  ;; The end of token when it is the next token of src at or after i, or -1 when something else is.
+  (def- source-token-end ((src str) (i i64) (token str)) -> i64
+    (let* ((start (skip-source-blanks src i)) (end (fx+ start (len token))))
+      (cond
+        ((fx> end (len src)) -1)
+        ((not (equal (sub src start end) token)) -1)
+        ((and (not (or (equal token "(") (equal token ")"))) (not (source-delimiter-p src end))) -1)
+        (t end))))
+
+  ;; The end of the token sequence when tokens run in order from i, whatever blanks sit between them, or -1.
+  (def- source-tokens-end ((src str) (i i64) (tokens (list str))) -> i64
+    (if (null tokens) i
+      (let ((end (source-token-end src i (car tokens))))
+        (if (fx< end 0) -1 (source-tokens-end src end (cdr tokens))))))
+
+  ;; Every match of the reuse guard in src from i, as #(start of the last match, its end, how many matched). A
+  ;; copy of the guard inside a comment or a string counts as a match here, which is the safe direction, since
+  ;; the caller refuses anything but exactly one.
+  (def- auth-guard-matches ((src str) (i i64) (start i64) (end i64) (n i64)) -> (tuple i64 i64 i64)
+    (if (fx>= i (len src)) (vec start end n)
+      (let ((e (if (fx= (byte src i) 40) (source-tokens-end src i (auth-guard-tokens)) -1)))
+        (if (fx< e 0) (auth-guard-matches src (fx+ i 1) start end n)
+          (auth-guard-matches src (fx+ i 1) i e (fx+ n 1))))))
+
+  ;; src with its one reuse guard replaced by guard, whatever blanks or newlines the shipped layout put between
+  ;; the guard's tokens. It raises when the guard is missing or repeated, so a caller whose verdicts changed
+  ;; shape fails the suite instead of quietly planting a leak somewhere else.
+  (def- replace-auth-guard ((src str) (guard str)) -> str
+    (let ((m (auth-guard-matches src 0 -1 -1 0)))
+      (if (not (fx= (at m 2) 1))
+        (error (cat "web_oidc_token_ct_test: reuse guard missing or repeated (" (str (at m 2)) " matches)"))
+        (cat (sub src 0 (at m 0)) guard (sub src (at m 1) (len src))))))
+
+  ;; A copy of the shipped caller under name, with binding in place of its verdicts binding and guard in place of
+  ;; its first reuse guard.
+  (def- auth-variant ((form str) (name str) (binding str) (guard str)) -> str
+    (replace-auth-guard (swap-once (renamed form "oidc-build-auth-url" name) (auth-binding) binding) guard))
+
+  ;; The planted copies, plus the helper one of them hides its comparison in. The first copy is the evasion a
+  ;; source walk can't see: it keeps the real secret-reuse-verdicts call and also compares renamed copies va, sa
+  ;; and na with equal, so only the compiled report can object to it.
+  (def- auth-leak-forms ((form str)) -> str
+    (cat "  (def- neg-auth-equal-helper ((a str) (b str)) -> bool (equal a b))\n\n  "
+         (auth-variant form "neg-auth-renamed-copies"
+           (cat "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (va pkce-verifier) (sa state)"
+                " (na nonce) (aliased (vec (equal va sa) (equal va na) (equal sa na))))")
+           "((or (at aliased 0) (at aliased 1) (at aliased 2) (at reuse 0) (at reuse 1))") "\n\n  "
+         (auth-variant form "neg-auth-extra-equal"
+           "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (extra (equal state nonce)))"
+           "((or extra (at reuse 0) (at reuse 1))") "\n\n  "
+         (auth-variant form "neg-auth-helper-equal"
+           (cat "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier))"
+                " (hidden (neg-auth-equal-helper pkce-verifier state)))")
+           "((or hidden (at reuse 0) (at reuse 1))") "\n\n  "
+         (auth-variant form "neg-auth-helper-unreachable"
+           (cat "(let* ((va pkce-verifier) (sa state) (na nonce)"
+                " (reuse (vec (equal va sa) (equal va na) (equal sa na))))")
+           (auth-guard)) "\n\n  "
+         (auth-variant form "neg-auth-wrapped-equal"
+           (cat "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (va pkce-verifier) (sa state)"
+                " (wrapped (equal (list va) (list sa))))")
+           "((or wrapped (at reuse 0) (at reuse 1))") "\n\n  "
+         ;; string-eq-at compares state against nonce without going anywhere near equal, so this is the copy that
+         ;; a list of forbidden equal helpers would have waved through.
+         (auth-variant form "neg-auth-string-eq-at"
+           "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (eqat (string-eq-at state 0 nonce)))"
+           "((or eqat (at reuse 0) (at reuse 1))") "\n"))
+
+  ;; The whole web.oidc module with the planted copies exported beside the shipped caller. Keeping them inside
+  ;; the module matters, because they then reach the same private validation and URL building that the shipped
+  ;; caller reaches, and a copy can't look clean merely by living in a smaller program.
+  (def auth-mutant-module ((src str)) -> str
+    (let* ((form (form-of src "(def oidc-build-auth-url "))
+           (exports "oidc-state-valid-p oidc-nonce-valid-p oidc-build-auth-url"))
+      (only-form form "def" "oidc-build-auth-url")
+      (swap-once (swap-once src exports (cat exports " " (string-join (specs-of (auth-leak-cases)) " ")))
+                 form (cat form "\n\n" (auth-leak-forms form)))))
+
+  ;; The shipped caller still plants cleanly when alien-fmt has left (at reuse 1) on a line of its own, which is
+  ;; the harmless formatting the old single-line anchor used to break on. The layout here is the one the
+  ;; formatter accepts for lib/web/oidc.aln, down to its indentation, and the planted copy built from it has to
+  ;; parse as the one definition it claims to be.
+  (def test-auth-guard-reflow () -> bool !fs-ro
+    (let* ((form (form-of (read-file "lib/web/oidc.aln") "(def oidc-build-auth-url "))
+           (_f (only-form form "def" "oidc-build-auth-url"))
+           (reflowed (replace-auth-guard form "((or (at reuse 0)\n                  (at reuse 1))"))
+           (variant (auth-variant reflowed "neg-auth-reflow-probe"
+                      "(let* ((reuse (secret-reuse-verdicts state nonce pkce-verifier)) (extra (equal state nonce)))"
+                      "((or extra (at reuse 0) (at reuse 1))")))
+      (and
+        (chk "guard-reflow-own-line" (s/contains reflowed "\n                  (at reuse 1))"))
+        (chk "guard-reflow-plants"
+             (and (pairp (only-form variant "def" "neg-auth-reflow-probe"))
+                  (s/contains variant "((or extra (at reuse 0) (at reuse 1))"))))))
+)

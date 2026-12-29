@@ -1,0 +1,77 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_fixture.aln -- the shipped helper forms and their planted leaks as one fixture program.
+(module web_oidc_token_ct_mods.oidc_ct_fixture
+  (export renamed fixture pass-specs leak-cases leak-specs)
+  (import web_oidc_token_ct_mods.oidc_ct_common :only (specs-of))
+  (import web_oidc_token_ct_mods.oidc_ct_source_forms :only (swap-once swap-each form-of only-form))
+
+  ;; The shipped reuse comparisons, made public so the fixture can name them.
+  (def- oidc-form ((src str)) -> str
+    (let ((form (form-of src "(def- secret-reuse-verdicts ")))
+      (only-form form "def-" "secret-reuse-verdicts")
+      (swap-once form "(def- secret-reuse-verdicts " "(def secret-reuse-verdicts ")))
+
+  ;; The shipped session-id minting, with the OS randomness handed in as the secret parameter.
+  (def- dev-form ((src str)) -> str
+    (let ((form (form-of src "(def- make-session-id ")))
+      (only-form form "def-" "make-session-id")
+      (swap-each form
+        (list (cons "(def- make-session-id () -> str !fs-ro" "(def make-session-id ((raw str)) -> str")
+              (cons "(sys-random-bytes 16)" "raw")))))
+
+  ;; A copy of form under name, for planting one leak in.
+  (def renamed ((form str) (from str) (name str)) -> str
+    (swap-once form (cat "(def " from " ") (cat "(def " name " ")))
+
+  ;; Leaking copies: each reuse comparison reverted to equal in turn, the verdicts combined with or, and the
+  ;; random bytes encoded through a table or behind a branch on one of them.
+  (def- leak-forms ((oidc-f str) (dev-f str)) -> str
+    (cat "\n"
+         (swap-once (renamed oidc-f "secret-reuse-verdicts" "neg-equal-verifier-state")
+                    "(ct/ct-eq pkce-verifier state)" "(equal pkce-verifier state)") "\n"
+         (swap-once (renamed oidc-f "secret-reuse-verdicts" "neg-equal-verifier-nonce")
+                    "(ct/ct-eq pkce-verifier nonce)" "(equal pkce-verifier nonce)") "\n"
+         (swap-once (renamed oidc-f "secret-reuse-verdicts" "neg-equal-state-nonce")
+                    "(ct/ct-eq state nonce)" "(equal state nonce)") "\n"
+         (swap-once (renamed oidc-f "secret-reuse-verdicts" "neg-or-verdicts")
+                    "(vec (ct/ct-eq pkce-verifier state) (ct/ct-eq pkce-verifier nonce) (ct/ct-eq state nonce))"
+                    "(vec (or (ct/ct-eq pkce-verifier state) (ct/ct-eq pkce-verifier nonce)) nil (ct/ct-eq state nonce))") "\n"
+         (swap-once (renamed dev-f "make-session-id" "neg-table-hex")
+                    "(crypto/hex-encode raw)"
+                    "(bytes-byte (byte \"0123456789abcdef\" (fxand (byte raw 0) 15)))") "\n"
+         (swap-once (renamed dev-f "make-session-id" "neg-branch-hex")
+                    "(crypto/hex-encode raw)"
+                    "(if (fx= (byte raw 0) 0) \"\" (crypto/hex-encode raw))") "\n"))
+
+  ;; The fixture program: the shipped forms, the leaking copies and a main that keeps every one of them alive.
+  (def fixture () -> str !fs-ro
+    (let ((oidc-f (oidc-form (read-file "lib/web/oidc.aln")))
+          (dev-f (dev-form (read-file "lib/web/dev_reload.aln"))))
+      (cat "(import ct :as ct)\n(import crypto :as crypto)\n"
+           oidc-f "\n" dev-f "\n" (leak-forms oidc-f dev-f)
+           "(def xa-cli-main () -> i64 !io\n"
+           "  (let ((k \"0123456789abcdef0123456789abcdef\"))\n"
+           "    (progn (print (secret-reuse-verdicts k k k)) (print (make-session-id k))\n"
+           "           (print (neg-equal-verifier-state k k k)) (print (neg-equal-verifier-nonce k k k))\n"
+           "           (print (neg-equal-state-nonce k k k)) (print (neg-or-verdicts k k k))\n"
+           "           (print (neg-table-hex k)) (print (neg-branch-hex k)) 0)))\n")))
+
+  ;; Functions that must pass, with their secret parameters.
+  (def pass-specs () -> (list str)
+    (list "secret-reuse-verdicts:0s,1s,2s" "make-session-id:0s"))
+
+  ;; Planted leaks that must all be reported, each with the class the verifier must give that leak itself. The three
+  ;; equal leaks reach the verifier as a call to its unaudited string-equality helper, which is why their class
+  ;; isn't a branch, and check-arch looks for every class inside its own leak's rows rather than anywhere in the
+  ;; combined output, where a neighbouring leak could lend it one.
+  (def leak-cases () -> (list (pair str str))
+    (list (cons "neg-equal-verifier-state:0s,1s,2s" "unaudited call")
+          (cons "neg-equal-verifier-nonce:0s,1s,2s" "unaudited call")
+          (cons "neg-equal-state-nonce:0s,1s,2s" "unaudited call")
+          (cons "neg-or-verdicts:0s,1s,2s" "secret branch")
+          (cons "neg-table-hex:0s" "secret memory index")
+          (cons "neg-branch-hex:0s" "secret branch")))
+
+  ;; Planted-leak specs for the verifier command line.
+  (def leak-specs () -> (list str)
+    (specs-of (leak-cases)))
+)

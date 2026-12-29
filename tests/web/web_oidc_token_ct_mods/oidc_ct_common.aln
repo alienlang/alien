@@ -1,0 +1,16 @@
+;;; tests/web/web_oidc_token_ct_mods/oidc_ct_common.aln -- labelled checks, verdict lines and the specs of planted leaks.
+(module web_oidc_token_ct_mods.oidc_ct_common
+  (export chk specs-of verdict)
+
+  ;; Fail loudly with label when ok is nil.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; Print one verdict line and return 1 when it failed, keeping the verifier output in that case.
+  (def verdict ((ok bool) (what str) (out str)) -> i64 !io
+    (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" out)))) (if ok 0 1)))
+
+  ;; The specs of leak cases, in order.
+  (def specs-of ((xs (list (pair str str)))) -> (list str)
+    (if (null xs) nil (cons (car (car xs)) (specs-of (cdr xs)))))
+)
