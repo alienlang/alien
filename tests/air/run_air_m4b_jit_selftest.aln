@@ -735,14 +735,21 @@
          (_c5 (sh/chmod "700" (sh/path-join ad "sub")))
          (q-anc (sh/path-join ad "sub/q_anc"))
          (_w4 (bytes-write-file "#!/bin/sh\nexit 0\n" q-anc 493))
-         (probe (list (ctx-comp ctx) "--jit-aln" "build/xa_cli_all.aln" "--call" "xac-jit-safe-exec-p" "--args")))
+         (pkg-root (wpath ctx "pkg_a64"))
+         (pkg-bin (sh/path-join pkg-root "bin"))
+         (_mp (sh/mkdir-p pkg-bin))
+         (_wv (bytes-write-file "0.1.0\n" (sh/path-join pkg-root "VERSION") 420))
+         (probe (list (ctx-comp ctx) "--jit-aln" "build/xa_cli_all.aln" "--call" "xac-jit-safe-exec-p" "--args"))
+         (hprobe (list (ctx-comp ctx) "--jit-aln" "build/xa_cli_all.aln" "--call" "xac-host-opts-emach-selftest" "--args")))
     (run-checks
       (list
         (list "W6-4 safe user-owned exec accepted" (append probe (list (args-lit q-ok))) 'eq "t")
         (list "W6-4 world-writable exec rejected" (append probe (list (args-lit q-ww))) 'eq "nil")
         (list "W6-4 exec in world-writable dir rejected" (append probe (list (args-lit q-in))) 'eq "nil")
         (list "W6-4 exec under a world-writable non-sticky ancestor rejected" (append probe (list (args-lit q-anc))) 'eq "nil")
-        (list "W6-4 relative path rejected" (append probe (list (args-lit "qemu-aarch64"))) 'eq "nil"))
+        (list "W6-4 relative path rejected" (append probe (list (args-lit "qemu-aarch64"))) 'eq "nil")
+        (list "AArch64 Linux CLI auto-target works for unpackaged and packaged dirs"
+              (append hprobe (list (cat "(\"" pkg-bin "\" \"" sd "\")"))) 'eq "t"))
       pass)))
 
 ;; Escapes backslashes and double quotes in a single-string `--args` literal: ("text").
