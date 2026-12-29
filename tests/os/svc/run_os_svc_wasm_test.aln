@@ -119,7 +119,7 @@
           (digest-mix-src)
           "(def- run-audit () -> str\n"
           "  (let* ((hw \"0123456789abcdef0123456789abcdef\")\n"
-          "         (au (kc/kc-make-peer-auth nil 1 nil nil \"app.k\" t \"app.k\" 1 nil \"wasm-auth\"))\n"
+          "         (au (kc/kc-make-peer-auth nil 1 nil nil \"app.k\" t \"app.k\" 1 nil \"salt-wasm\" \"digest-wasm\" 1 1 1 1))\n"
           "         (s0 (kc/kcstateresult-state (kc/keychain-init hw \"pin-wasm-1234\" \"0123456789abcdef\" 1000 1000)))\n"
           "         (s1 (kc/kcstateresult-state (kc/keychain-unlock s0 au hw \"pin-wasm-1234\" 1100)))\n"
           "         (s2 (kc/kcstateresult-state (kc/keychain-register-app s1 au \"app.k\" 1)))\n"
