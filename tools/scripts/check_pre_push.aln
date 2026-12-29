@@ -1759,7 +1759,7 @@
   (par/reply parent (lambda () (if (equal (nth 0 args) "links") (doc-links-check (nth 1 args) (nth 2 args)) (provenance-check (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args))))))
 ;; Errors of the first result with any. Notes are printed up to there, as if the checks had run one after the other.
 (def- first-errs ((rs (list any))) -> (list str) !io (if (null rs) nil (let ((e (noted (car rs)))) (if (pairp e) e (first-errs (cdr rs))))))
-;; Runs `snapshot` with the proof ratchet and the doc links beside it, because together they take most of the time of a push. They start only when nothing has failed yet, so a push with a quick error is still refused at once. A check that gives no result is an error. The others always end first, because they own temporary directories.
+;; Runs `snapshot` with the proof ratchet and the doc links beside it, because together they take most of the time of a push. They start only when nothing has failed yet, so a push with a quick error is still refused at once. A check that gives no result is an error. Their programs end after 18 minutes, before the limit here. The others always end first, because they own temporary directories.
 (def- run-slow-checks ((trusted-sha str) (base str) (head str) (direct bool) (cmp (list str)) (errs (list str)) (snapshot (fn () (list str) (!io !fs-ro !fs !exec !try)))) -> (list str) (!io !fs-ro !fs !exec !actors !try)
   (if (pairp errs) errs (let* ((begun (par/begin slow-worker (list (list "proofs" trusted-sha base head direct) (list "links" trusted-sha cmp)) 1200000))
            (e (snapshot)) (r (xa-try (lambda () (par/finish begun)))))
@@ -1882,11 +1882,11 @@
        (let* ((cwd (or (sh/cwd) ".")) (td (or (sh/mktemp-dir "proof-trusted-") "")) (ready (and (fx> (len td) 0) (extract-trusted-provenance env trusted td) (sh/mkdir-p (cat td "/build")) (link-wt-trusted-build td (resolve-trusted-bin-dir cwd) (list "alien-compiler" "alien" "alien-run"))))
               (runner (resolve-run-bin cwd)) (index (and staged (sh/getenv "GIT_INDEX_FILE")))
               (args (and ready (append (if index (list (cat "GIT_INDEX_FILE=" index)) nil)
-                                 (list (cat "ALIEN_TRUSTED_TOOL_ROOT=" td) runner "--lib-dir" (cat td "/lib") (cat td "/bench/verify/run_verify.aln") "--provenance-ratchet" base "--head" head))))
+                                 (cons (cat "ALIEN_TRUSTED_TOOL_ROOT=" td) (par/killed-after 1080 (list runner "--lib-dir" (cat td "/lib") (cat td "/bench/verify/run_verify.aln") "--provenance-ratchet" base "--head" head))))))
               (r (and ready (clean-exec-in-dir env cwd (resolve-trusted-path cwd runner) args))) (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
          (cond
            ((not r) (vec (list "cannot materialize trusted proof auditor") ""))
-           ((not (fx= (at r 0) 0)) (vec (list (cat "trusted provenance ratchet failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))) ""))
+           ((not (fx= (at r 0) 0)) (vec (list (cat "trusted provenance ratchet failed (rc=" (str (at r 0)) ")" (par/killed-note (at r 0)) ": " (at r 1) (at r 2))) ""))
            ((not (s/contains (at r 1) "[PASS] provenance-ratchet (")) (vec (list "trusted provenance ratchet ended without a result") ""))
            (t (vec nil (s/trim (at r 1))))))))))
 ;; Prints the note of a check that returned `#(errors note)` and returns its errors. The two functions with `errs` run their check unless there are errors already.
@@ -1926,7 +1926,7 @@
       (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs)) (tf (cat td "/trusted.tar"))
              (ra (clean-git-cmd (ci-cov-archive-env) (append (list "archive" "--format=tar" "-o" tf trusted-sha "--" ":(glob)lib/*.aln") paths)))
              (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") ra))
-             (rr (if (fx= (at rx 0) 0) (clean-exec-in-dir nil repo-cwd path-val (append (list run-abs "--lib-dir" (cat td "/lib")) (append (if (sh/dir-p (cat td "/tools/scripts")) (list "--lib-dir" (cat td "/tools/scripts")) nil) (cons (cat td "/" script) args))))
+             (rr (if (fx= (at rx 0) 0) (clean-exec-in-dir nil repo-cwd path-val (par/killed-after 1080 (append (list run-abs "--lib-dir" (cat td "/lib")) (append (if (sh/dir-p (cat td "/tools/scripts")) (list "--lib-dir" (cat td "/tools/scripts")) nil) (cons (cat td "/" script) args)))))
                    (vec 1 "" (cat "cannot archive " script " from trusted ref " trusted-sha " (run 'git fetch origin'): " (at rx 2)))))
              (_rm (sh/rm-rf td))) rr))))
 ;; Audits CI coverage of the staged index (`rev == ""`) or commit `rev` with the trusted tools/ci engine, returning its errors.
@@ -1941,7 +1941,7 @@
 ;; Doc links of the index, the head tree or the merged pull request, judged by the helper and checker of the trusted ref. Any problem fails a change that touches documentation; other changes fail only for problems that they cause or whose file they touch.
 (def- doc-links-check ((trusted-sha str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((r (run-pre-push-helper trusted-sha "check-doc-links.aln" (append (list "--runner" (resolve-run-bin (or (sh/cwd) "."))) args))) (out (s/trim (cat (at r 1) (at r 2)))))
-    (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-doc-links: "))) (vec nil (if (s/contains out "[WARN] doc-links: ") out "")) (vec (list (cat "check-doc-links failed:\n" out)) ""))))
+    (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-doc-links: "))) (vec nil (if (s/contains out "[WARN] doc-links: ") out "")) (vec (list (cat "check-doc-links failed" (par/killed-note (at r 0)) ":\n" out)) ""))))
 (def- check-doc-links ((trusted-sha str) (args (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (if (pairp errs) errs (noted (doc-links-check trusted-sha args))))
 ;; Directory density: every directory stays at 50 direct files, or at its count on the comparison commit when that is higher.

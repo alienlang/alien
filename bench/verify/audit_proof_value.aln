@@ -4,7 +4,7 @@
 (import devtools.par_check :as par)
 
 ;; --records emits sorted path, category, role, closure digest, override count and obligation IDs as TSV.
-(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((equal args (list "--self-test")) (if (fx= (par/self-test) 0) (pv/self-test) 1))
