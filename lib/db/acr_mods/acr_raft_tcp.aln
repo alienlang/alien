@@ -59,8 +59,13 @@
   (def RAFT-ROW-LIMIT () -> i64 100000)
   ;; Exclusive upper bound on Raft terms and log indices so index + 1 / term + 1 never wraps 61-bit fixnums.
   (def- RAFT-MAX-IDX () -> i64 1152921504606846974)
+  ;; Bytes of an encoded AppendEntries request without its entries.
+  (def- AE-HEAD-BYTES () -> i64 53)
   ;; Bytes of an encoded log entry without its row, and of its raft_log.bin frame without the payload.
   (def- LOG-REC-BYTES () -> i64 37)
+  ;; Largest payload that a node takes: one more entry head than RAFT-TCP-MAX-FRAME. Versions that didn't compare the row of
+  ;; a client with this request took up to 69 bytes more than fit into it, and such an entry has to reach the followers.
+  (def- NODE-MAX-FRAME () -> i64 (fx+ (RAFT-TCP-MAX-FRAME) (fx+ (AE-HEAD-BYTES) (LOG-REC-BYTES))))
   (def- LOG-FRAME-BYTES () -> i64 8)
   ;; Bytes that the row WAL adds at most to the encoded row of one entry.
   (def- WAL-ENTRY-BYTES () -> i64 57)
@@ -190,11 +195,14 @@
     (match (dbt/enc-i61 n) ((res/Ok bs) bs) ((res/Err _) (cat (dbt/enc-u32 0) (dbt/enc-u32 0)))))
 
   ;; Wrap a raw RPC payload into a u32 BE length-prefixed frame with CRC32C trailer.
-  (def raft-tcp-encode-frame ((payload str)) -> (res/Result str str)
+  (def raft-tcp-encode-frame ((payload str)) -> (res/Result str str) (encode-frame-to payload (RAFT-TCP-MAX-FRAME)))
+
+  ;; raft-tcp-encode-frame for a payload of at most cap bytes.
+  (def- encode-frame-to ((payload str) (cap i64)) -> (res/Result str str)
     (let ((n (len payload)))
       (cond
         ((fx<= n 0) (res/Err "empty rpc frame"))
-        ((fx> n (RAFT-TCP-MAX-FRAME)) (res/Err "rpc frame exceeds 4 MiB cap"))
+        ((fx> n cap) (res/Err "rpc frame exceeds 4 MiB cap"))
         (t (res/Ok (bytes-concat (list (enc-be-u32 n) payload (dbt/enc-u32 (dbt/crc32c payload)))))))))
 
   ;; Validate length and CRC32C of a complete framed buffer, returning raw payload bytes.
@@ -470,12 +478,15 @@
         (cond ((or (null nw) (fx<= nw 0)) nil) ((fx>= nw (len s)) t) (t (write-all h (sub s nw (len s)) tmo-ms))))))
 
   ;; Read and CRC32C-verify one framed RaftTcpRpc from socket h within timeout-ms.
-  (def raft-tcp-read-frame ((h i64) (tmo-ms i64)) -> (res/Result RaftTcpRpc str) !io
+  (def raft-tcp-read-frame ((h i64) (tmo-ms i64)) -> (res/Result RaftTcpRpc str) !io (read-frame-to h tmo-ms (RAFT-TCP-MAX-FRAME)))
+
+  ;; raft-tcp-read-frame for a payload of at most cap bytes.
+  (def- read-frame-to ((h i64) (tmo-ms i64) (cap i64)) -> (res/Result RaftTcpRpc str) !io
     (let ((hdr (read-exact h 4 tmo-ms)))
       (if (null hdr)
         (res/Err "read header timeout/eof")
         (let ((plen (dec-be-u32 hdr 0)))
-          (if (or (fx<= plen 0) (fx> plen (RAFT-TCP-MAX-FRAME)))
+          (if (or (fx<= plen 0) (fx> plen cap))
             (res/Err "frame length out of bounds")
             (let ((rest (read-exact h (fx+ plen 4) tmo-ms)))
               (if (null rest)
@@ -1070,26 +1081,40 @@
 
   ;; == 6. Outbound Async Peer RPC Sender & Broadcast Helpers ==
 
-  ;; Spawned green actor: send one TCP RPC to peer-port and deliver reply (or nil) to core-pid.
+  ;; Send rpc to a peer on its own connection and return its reply, or nil. The connection is closed also after an error.
+  (def- peer-call ((peer-port i64) (rpc RaftTcpRpc)) -> (? RaftTcpRpc) (!io !try)
+    (match (encode-frame-to (raft-tcp-encode-rpc rpc) (NODE-MAX-FRAME))
+      ((res/Err _) nil)
+      ((res/Ok frame)
+       (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" peer-port 200)))
+         (if (null fd)
+           nil
+           (let* ((r (res/from-try (xa-try (lambda () (if (write-all fd frame 400) (raft-tcp-read-frame fd 400) (res/Err "write failed"))))))
+                  (_ (net/acr-tcp-close fd)))
+             (match r ((res/Err _) nil) ((res/Ok x) (match x ((res/Ok resp) resp) ((res/Err _) nil))))))))))
+
+  ;; Spawned green actor: send one RPC to peer-port and deliver the reply to core-pid. Without one, and also after an
+  ;; error in here, it delivers nil, since the core sends nothing more to this peer until it hears of this request.
   (def- peer-rpc-sender ((peer-id i64) (peer-port i64) (rpc RaftTcpRpc) (core-pid (pid CoreMsg)))
-      -> bool (!io !actors)
-    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" peer-port 200)))
-      (if (null fd)
-        (let ((_ (send core-pid (CorePeerReply peer-id nil)))) nil)
-        (let ((wok (raft-tcp-write-frame fd rpc 400)))
-          (if (not wok)
-            (let ((_c (net/acr-tcp-close fd)) (_s (send core-pid (CorePeerReply peer-id nil)))) nil)
-            (match (raft-tcp-read-frame fd 400)
-              ((res/Ok resp) (let ((_c (net/acr-tcp-close fd)) (_s (send core-pid (CorePeerReply peer-id resp)))) t))
-              ((res/Err _)
-               (let ((_c (net/acr-tcp-close fd)) (_s (send core-pid (CorePeerReply peer-id nil)))) nil))))))))
+      -> bool (!io !try !actors)
+    (let* ((resp (match (res/from-try (xa-try (lambda () (peer-call peer-port rpc)))) ((res/Ok x) x) ((res/Err _) nil)))
+           (_ (send core-pid (CorePeerReply peer-id resp))))
+      (not (null resp))))
+
+  ;; The first entries of es that fit into one request behind n bytes, onto acc (newest first). There is at least one, also
+  ;; when it is longer (see NODE-MAX-FRAME).
+  (def- fit-request ((es (list RaftLogRec)) (n i64) (acc (list RaftLogRec))) -> (list RaftLogRec)
+    (let ((n1 (if (null es) n (fx+ n (fx+ (LOG-REC-BYTES) (len (raftlogrec-row-bytes (car es))))))))
+      (if (or (null es) (and (not (null acc)) (fx> n1 (RAFT-TCP-MAX-FRAME))))
+        (reverse acc)
+        (fit-request (cdr es) n1 (cons (car es) acc)))))
 
   ;; Encode all rows of table 1 into raw byte strings for an InstallSnapshot RPC.
   (def- encode-snap-rows ((snap st/DbSnap)) -> (list str)
     (enc-rows-for-crc (st/db-pk-range snap 1 (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) -1) nil))
 
   ;; Dispatch one RequestVote RPC to every peer not already in-flight.
-  (def- broadcast-votes ((ns NodeState) (core-pid (pid CoreMsg)) (i i64) (n i64)) -> NodeState (!io !actors)
+  (def- broadcast-votes ((ns NodeState) (core-pid (pid CoreMsg)) (i i64) (n i64)) -> NodeState (!io !try !actors)
     (cond
       ((fx>= i n) ns)
       ((fx= i (nodestate-id ns)) (broadcast-votes ns core-pid (fx+ i 1) n))
@@ -1099,8 +1124,9 @@
               (_ (spawn peer-rpc-sender (list i (vec-ref (nodestate-ports ns) i) rpc core-pid))))
          (broadcast-votes (nodestate-with-in-flight ns (put (nodestate-in-flight ns) i t)) core-pid (fx+ i 1) n)))))
 
-  ;; Build and dispatch AppendEntries or InstallSnapshot to a single peer p.
-  (def- send-append-to-peer ((ns NodeState) (core-pid (pid CoreMsg)) (p i64)) -> NodeState (!io !actors)
+  ;; Build and dispatch AppendEntries or InstallSnapshot to a single peer p. One request carries at most 64 entries, and
+  ;; no more than fit into one frame.
+  (def- send-append-to-peer ((ns NodeState) (core-pid (pid CoreMsg)) (p i64)) -> NodeState (!io !try !actors)
     (if (and (has (nodestate-in-flight ns) p) (get (nodestate-in-flight ns) p))
       ns
       (let* ((nxt (if (has (nodestate-next-idx ns) p) (get (nodestate-next-idx ns) p) 1))
@@ -1111,14 +1137,14 @@
                                (nodestate-round ns) (raft-tcp-snap-rows-crc srows) srows))
                     (let* ((prev (fx- nxt 1)) (ptm (term-at ns prev))
                            (hi (min-i64 (nodestate-last-idx ns) (fx+ nxt 63)))
-                           (es (collect-log-range (nodestate-log ns) nxt hi nil)))
+                           (es (fit-request (collect-log-range (nodestate-log ns) nxt hi nil) (AE-HEAD-BYTES) nil)))
                       (AEReq (nodestate-term ns) (nodestate-id ns) prev ptm
                              (nodestate-commit-idx ns) (nodestate-round ns) es))))
              (_ (spawn peer-rpc-sender (list p (vec-ref (nodestate-ports ns) p) rpc core-pid))))
         (nodestate-with-in-flight ns (put (nodestate-in-flight ns) p t)))))
 
   ;; Broadcast AppendEntries/InstallSnapshot to all peers of leader ns.
-  (def- broadcast-append ((ns NodeState) (core-pid (pid CoreMsg)) (i i64) (n i64)) -> NodeState (!io !actors)
+  (def- broadcast-append ((ns NodeState) (core-pid (pid CoreMsg)) (i i64) (n i64)) -> NodeState (!io !try !actors)
     (cond
       ((fx>= i n) ns)
       ((fx= i (nodestate-id ns)) (broadcast-append ns core-pid (fx+ i 1) n))
@@ -1528,6 +1554,8 @@
        (let ((_ (send reply-to (ClientResp (RAFT-ST-NOT-LEADER) (nodestate-leader-id ns) "")))) ns))
       ((fx>= (nodestate-last-idx ns) (RAFT-MAX-IDX))
        (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "")))) ns))
+      ((fx> (fx+ (AE-HEAD-BYTES) (fx+ (LOG-REC-BYTES) (len rb))) (RAFT-TCP-MAX-FRAME))
+       (let ((_ (send reply-to (ClientResp (RAFT-ST-ERR) (nodestate-leader-id ns) "the row is too large for one request between nodes")))) ns))
       ((log-full-p ns (len rb))
        (let ((_ (send reply-to (ClientResp (RAFT-ST-FULL) (nodestate-leader-id ns) "the log is full: this cluster can only be read")))) ns))
       ((not (client-write-valid-p (stor/diskdb-snap (nodestate-ddb ns)) opk tid pk rb))
@@ -1628,7 +1656,7 @@
 
   ;; Handle one accepted TCP connection: read framed RPCs, forward to core actor, write replies.
   (def- conn-handler-loop ((cfd i64) (core-pid (pid CoreMsg))) -> bool (!io !actors)
-    (match (raft-tcp-read-frame cfd 2000)
+    (match (read-frame-to cfd 2000 (NODE-MAX-FRAME))
       ((res/Err _) (let ((_ (net/acr-tcp-close cfd))) nil))
       ((res/Ok rpc)
         (let ((_ (send core-pid (CoreRpc rpc (self)))) (rep (recv-timeout 4000)))
