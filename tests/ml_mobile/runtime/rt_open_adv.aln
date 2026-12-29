@@ -1,0 +1,273 @@
+;;; Compiled-leaf adversarial boundaries for open layout, proc, sizing and programs.
+;;; Directly executes shipping native objects; no source-text checks.
+
+(extern-c alloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c layout "ampk_open_layout"
+  ((out c-ptr) (on i64) (sizes c-ptr) (sn i64) (meta c-ptr) (mn i64)
+   (opts c-ptr) (opn i64) (budget c-ptr) (bn i64)) -> i64)
+(extern-c programs "ampk_open_programs"
+  ((p c-ptr) (pn i64) (idx c-ptr) (idxn i64) (kind i64)) -> i64)
+(extern-c parse-u64 "ampk_open_parse_u64"
+  ((src c-ptr) (sn i64) (pos i64) (mode i64) (out c-ptr) (on i64)) -> i64)
+(extern-c build-cg-dir "ampk_open_build_cg_dir"
+  ((rel c-ptr) (rn i64) (dir c-ptr) (dn i64) (mr c-ptr) (mn i64)) -> i64)
+(extern-c parse-cg2 "ampk_open_parse_cg2_mount"
+  ((line c-ptr) (ln i64) (mnt c-ptr) (mn i64) (root c-ptr) (rn i64)) -> i64)
+(extern-c validate-opts "ampk_open_e4_validate_opts"
+  ((opts c-ptr) (on i64) (flags i64) (ios i64)) -> i64)
+(extern-c slab-align "ampk_open_e4_slab_align" ((raw i64) (sz i64) (out c-ptr) (on i64)) -> i64)
+(extern-c prep-sizing "ampk_open_e8_prep_sizing"
+  ((pmin i64) (base i64) (model i64) (pool i64) (io c-ptr) (n i64)) -> i64)
+
+;; Report each failed property by name, retaining later checks.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] open leaves adversarial: " name)) 1)))
+
+;; Exact i64 expectation naming both values.
+(def- expect ((name str) (got int) (want int)) -> i64 !io
+  (if (= got want) 0
+    (progn (print-err (cat "[FAIL] open leaves adversarial: "
+                       (cat name (cat " got=" (cat (str got) (cat " want=" (str want))))))) 1)))
+
+;; Allocate an exact-size buffer and copy string bytes; 0 on allocation failure.
+(def- alloc-bytes ((s str)) -> int !ffi
+  (let* ((n (len s))
+         (p (alloc 1 (if (= n 0) 1 n))))
+    (if (= p 0) 0
+      (progn (if (> n 0) (ffi-write-bytes p n s) 0) p))))
+
+;; Minimal valid text layout: one worker, tiny context, zero section sizes.
+(def- init-text-layout ((l int) (s int) (m int) (o int)) -> i64 !ffi
+  (ffi-memset l 0 296)
+  (ffi-memset s 0 104)
+  (ffi-memset m 0 176)
+  (ffi-memset o 0 64)
+  (ffi-write-i32 m 0 1)
+  (ffi-write-i32 m 36 1)
+  (ffi-write-i32 m 56 1)
+  (ffi-write-i32 m 60 32)
+  (ffi-write-i32 m 68 1)
+  (ffi-write-i32 m 76 1)
+  (ffi-write-i32 m 172 1)
+  0)
+
+;; Minimal vision layout with Wasm ingress: context cleared, init nonzero.
+(def- init-vision-layout ((l int) (s int) (m int) (o int)) -> i64 !ffi
+  (ffi-memset l 0 296)
+  (ffi-memset s 0 104)
+  (ffi-memset m 0 176)
+  (ffi-memset o 0 64)
+  (ffi-write-i32 m 0 4)
+  (ffi-write-u64 s 88 1)
+  0)
+
+;; Short META slice must fail closed with code 4; a 175-byte limit would accept it.
+(def- layout-short-m () -> i64 (!io !ffi)
+  (let ((l (alloc 1 296)) (s (alloc 1 104)) (m (alloc 1 192)) (o (alloc 1 64)))
+    (if (or (= l 0) (= s 0) (= m 0) (= o 0))
+      (progn (release l) (release s) (release m) (release o)
+             (check "layout short m allocation" nil))
+      (progn (init-text-layout l s m o)
+             (ffi-write-u64 s 88 1)
+             (let ((a (expect "layout valid m176" (layout l 296 s 104 m 176 o 64 0 0) 0))
+                   (b (expect "layout short m175" (layout l 296 s 104 m 175 o 64 0 0) 4)))
+               (release l) (release s) (release m) (release o)
+               (fx+ a b))))))
+
+;; Weights mode 2 is invalid; a limit of 2 would map it as COPY or MAP.
+(def- layout-weights-mode () -> i64 (!io !ffi)
+  (let ((l (alloc 1 296)) (s (alloc 1 104)) (m (alloc 1 176)) (o (alloc 1 64)))
+    (if (or (= l 0) (= s 0) (= m 0) (= o 0))
+      (progn (release l) (release s) (release m) (release o)
+             (check "layout weights allocation" nil))
+      (progn (init-text-layout l s m o)
+             (let ((a (expect "layout weights copy" (layout l 296 s 104 m 176 o 64 0 0) 0)))
+               (ffi-write-i32 o 0 2)
+               (let ((b (expect "layout weights mode 2" (layout l 296 s 104 m 176 o 64 0 0) 1)))
+                 (release l) (release s) (release m) (release o)
+                 (fx+ a b)))))))
+
+;; Sixty-four workers are valid but sixty-five exceed the pool cap.
+(def- layout-thread-cap () -> i64 (!io !ffi)
+  (let ((l (alloc 1 296)) (s (alloc 1 104)) (m (alloc 1 176)) (o (alloc 1 64)))
+    (if (or (= l 0) (= s 0) (= m 0) (= o 0))
+      (progn (release l) (release s) (release m) (release o)
+             (check "layout thread allocation" nil))
+      (progn (init-text-layout l s m o)
+             (ffi-write-i32 m 172 64)
+             (let ((a (expect "layout 64 threads" (layout l 296 s 104 m 176 o 64 0 0) 0)))
+               (ffi-write-i32 m 172 65)
+               (let ((b (expect "layout 65 threads" (layout l 296 s 104 m 176 o 64 0 0) 4)))
+                 (release l) (release s) (release m) (release o)
+                 (fx+ a b)))))))
+
+;; Region 0 rounds the model size up to 64 bytes past the control block.
+(def- layout-r0-align () -> i64 (!io !ffi)
+  (let ((l (alloc 1 296)) (s (alloc 1 104)) (m (alloc 1 176)) (o (alloc 1 64)))
+    (if (or (= l 0) (= s 0) (= m 0) (= o 0))
+      (progn (release l) (release s) (release m) (release o)
+             (check "layout r0 allocation" nil))
+      (progn (init-text-layout l s m o)
+             (let ((r0 (layout l 296 s 104 m 176 o 64 0 0))
+                   (g0 (ffi-read-u64 l 16)))
+               (ffi-write-u64 s 48 1)
+               (let ((r1 (layout l 296 s 104 m 176 o 64 0 0))
+                     (g1 (ffi-read-u64 l 16)))
+                 (release l) (release s) (release m) (release o)
+                 (fx+ (expect "layout r0 empty rc" r0 0)
+                   (fx+ (expect "layout r0 empty gpu" g0 65536)
+                     (fx+ (expect "layout r0 one rc" r1 0)
+                          (expect "layout r0 one gpu" g1 65600))))))))))
+
+;; Wasm ingress defaults to a 2048 edge; 3 edge squared sizes the vision plane.
+(def- layout-wasm-edge () -> i64 (!io !ffi)
+  (let ((l (alloc 1 296)) (s (alloc 1 104)) (m (alloc 1 176)) (o (alloc 1 64)))
+    (if (or (= l 0) (= s 0) (= m 0) (= o 0))
+      (progn (release l) (release s) (release m) (release o)
+             (check "layout wasm allocation" nil))
+      (progn (init-vision-layout l s m o)
+             (ffi-write-i32 o 40 1024)
+             (let ((r0 (layout l 296 s 104 m 176 o 64 0 0))
+                   (v0 (ffi-read-u64 l 264)))
+               (ffi-write-i32 o 40 0)
+               (let ((r1 (layout l 296 s 104 m 176 o 64 0 0))
+                     (v1 (ffi-read-u64 l 264)))
+                 (release l) (release s) (release m) (release o)
+                 (fx+ (expect "layout wasm explicit rc" r0 0)
+                   (fx+ (expect "layout wasm explicit plane" v0 3145728)
+                     (fx+ (expect "layout wasm default rc" r1 0)
+                          (expect "layout wasm default plane" v1 12582912))))))))))
+
+;; Decimal 2^64 overflows u64; the digit past 18446744073709551615 must fail.
+(def- proc-parse-overflow () -> i64 (!io !ffi)
+  (let ((good (alloc-bytes "123")) (bad (alloc-bytes "18446744073709551616")) (out (alloc 1 8)))
+    (if (or (= good 0) (= bad 0) (= out 0))
+      (progn (release good) (release bad) (release out)
+             (check "proc parse allocation" nil))
+      (let ((r0 (parse-u64 good 3 0 0 out 8)) (v0 (ffi-read-u64 out 0)))
+        (ffi-memset out 0 8)
+        (let ((r1 (parse-u64 bad 20 0 0 out 8)))
+          (release good) (release bad) (release out)
+          (fx+ (expect "proc parse valid rc" r0 1)
+            (fx+ (expect "proc parse valid value" v0 123)
+                 (expect "proc parse 2pow64 rc" r1 0))))))))
+
+;; Cgroup directory join reserves 32 bytes past the joined path for file names.
+(def- proc-cg-truncation () -> i64 (!io !ffi)
+  (let ((dir0 (alloc 1 64)) (dir1 (alloc 1 64)) (short (alloc-bytes "a"))
+        (edge (alloc-bytes "12345678901234567890123456789")))
+    (if (or (= dir0 0) (= dir1 0) (= short 0) (= edge 0))
+      (progn (release dir0) (release dir1) (release short) (release edge)
+             (check "proc cg allocation" nil))
+      (progn (ffi-write-bytes dir0 2 "/a")
+             (ffi-write-bytes dir1 2 "/a")
+             (let ((r0 (build-cg-dir short 1 dir0 64 0 0))
+                   (r1 (build-cg-dir edge 29 dir1 64 0 0)))
+               (release dir0) (release dir1) (release short) (release edge)
+               (fx+ (expect "proc cg short join" r0 3)
+                    (expect "proc cg edge join" r1 31)))))))
+
+;; Mount point plus 32 bytes must fit; a 31-byte point fills a 64-byte buffer.
+(def- proc-mount-truncation () -> i64 (!io !ffi)
+  (let ((tiny (alloc-bytes "22 1 0:20 / / - cgroup2 cgroup2 rw"))
+        (edge (alloc-bytes "22 1 0:20 / /mnt/12345678901234567890123456 - cgroup2 cgroup2 rw"))
+        (mnt (alloc 1 64)) (root (alloc 1 64)))
+    (if (or (= tiny 0) (= edge 0) (= mnt 0) (= root 0))
+      (progn (release tiny) (release edge) (release mnt) (release root)
+             (check "proc mount allocation" nil))
+      (let ((r0 (parse-cg2 tiny 34 mnt 64 root 64)))
+        (ffi-memset mnt 0 64)
+        (ffi-memset root 0 64)
+        (let ((r1 (parse-cg2 edge 64 mnt 64 root 64)))
+          (release tiny) (release edge) (release mnt) (release root)
+          (fx+ (expect "proc mount tiny" r0 1)
+               (expect "proc mount edge" r1 1)))))))
+
+;; Backend ids stop at 3; id 4 must fail closed as unknown backend.
+(def- opts-backend-range () -> i64 (!io !ffi)
+  (let ((o (alloc 1 64)))
+    (if (= o 0) (check "opts backend allocation" nil)
+      (progn (ffi-memset o 0 64)
+             (ffi-write-i32 o 12 3)
+             (let ((a (expect "opts backend 3" (validate-opts o 64 2 0) 0)))
+               (ffi-write-i32 o 12 4)
+               (let ((b (expect "opts backend 4" (validate-opts o 64 2 0) 1)))
+                 (release o)
+                 (fx+ a b)))))))
+
+;; Static slab aligns the raw mapping up to 64 KiB; address 1 rounds to 65536.
+(def- slab-align-edge () -> i64 (!io !ffi)
+  (let ((out (alloc 1 24)))
+    (if (= out 0)
+      (check "slab align allocation" nil)
+      (let* ((r0 (slab-align 0 0 out 24))
+             (a0 (ffi-read-u64 out 0))
+             (r1 (slab-align 1 0 out 24))
+             (a1 (ffi-read-u64 out 0)))
+        (release out)
+        (fx+ (expect "slab align zero rc" r0 1)
+          (fx+ (expect "slab align zero addr" a0 0)
+            (fx+ (expect "slab align one rc" r1 1)
+                 (expect "slab align one addr" a1 65536))))))))
+
+;; Region 0 rounds the model up to 64 bytes; 65 bytes need 128.
+(def- sizing-model-round () -> i64 (!io !ffi)
+  (let ((io (alloc 1 24)))
+    (if (= io 0) (check "sizing allocation" nil)
+      (progn (ffi-memset io 165 24)
+             (ffi-write-u64 io 0 1)
+             (ffi-write-u64 io 8 1)
+             (let ((r0 (prep-sizing 0 65536 64 64 io 16))
+                   (v0 (ffi-read-u64 io 8)))
+               (ffi-memset io 165 24)
+               (ffi-write-u64 io 0 1)
+               (ffi-write-u64 io 8 1)
+               (let ((r1 (prep-sizing 0 65536 65 64 io 16))
+                     (v1 (ffi-read-u64 io 8))
+                     (c0 (ffi-read-u32 io 16))
+                     (c1 (ffi-read-u32 io 20)))
+                 (release io)
+                 (fx+ (expect "sizing aligned rc" r0 1)
+                   (fx+ (expect "sizing aligned r0" v0 64)
+                     (fx+ (expect "sizing unaligned rc" r1 1)
+                       (fx+ (expect "sizing unaligned r0" v1 128)
+                         (fx+ (expect "sizing canary low" c0 2779096485)
+                              (expect "sizing canary high" c1 2779096485))))))))))))
+
+;; Program table binds ids 1 to 4; id 4 selects the fourth slot.
+(def- programs-fourth-slot () -> i64 (!io !ffi)
+  (let ((p1 (alloc 1 32)) (p4 (alloc 1 32)) (idx (alloc 1 32)))
+    (if (or (= p1 0) (= p4 0) (= idx 0))
+      (progn (release p1) (release p4) (release idx)
+             (check "programs allocation" nil))
+      (progn (ffi-write-i32 p1 0 1)
+             (ffi-write-i32 p1 16 1)
+             (ffi-write-u64 p1 20 4294967296)
+             (ffi-write-i32 p4 0 1)
+             (ffi-write-i32 p4 16 4)
+             (ffi-write-u64 p4 20 4294967296)
+             (let ((r0 (programs p1 32 idx 32 1)))
+               (ffi-memset idx 0 32)
+               (let ((r1 (programs p4 32 idx 32 4)))
+                 (release p1) (release p4) (release idx)
+                 (fx+ (expect "programs first slot" r0 1)
+                      (expect "programs fourth slot" r1 1))))))))
+
+;; Evaluate every compiled-leaf boundary; any mismatch fails the binary.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((fails (fx+ (layout-short-m)
+                 (fx+ (layout-weights-mode)
+                   (fx+ (layout-thread-cap)
+                     (fx+ (layout-r0-align)
+                       (fx+ (layout-wasm-edge)
+                         (fx+ (proc-parse-overflow)
+                           (fx+ (proc-cg-truncation)
+                             (fx+ (proc-mount-truncation)
+                               (fx+ (opts-backend-range)
+                                 (fx+ (slab-align-edge)
+                                   (fx+ (sizing-model-round)
+                                        (programs-fourth-slot))))))))))))))
+    (if (= fails 0)
+      (progn (print "[PASS] open leaves adversarial: layout, proc, sizing, slab and programs boundaries") 0)
+      1)))

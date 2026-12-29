@@ -81,6 +81,7 @@
            (list "pool host probe: posix condvar" "hot-interval zero-alloc and sealed fd:")
            (list "open on ios:" "hot-interval zero-alloc and sealed fd:")
            (list "rt_kernel_unit refuses" "text-ops: unsupported host target") (list "math/text adversarial:")
+           (list "open leaves adversarial:")
            (list "xxh64 golden vectors:") (list "xxh64 leaf asan-ubsan:" "xxh64 leaf sanitizer:")
            (list "xxh64 leaf aarch64:") (list "runtime:")))
     ((equal id "packer")
