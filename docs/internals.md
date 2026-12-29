@@ -518,7 +518,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
   ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)) lowers each `impl` member to its
   `__xat_impl_<trait>_<type>_<method>` global and binds the bare method name to a synthesized forwarder that
   dispatches on the runtime type of its first argument
-  ([`s0_impl_emit_dispatcher`](../tools/bootstrap/stage0_vm.c#L9933)), which is enough to run the compiler's
+  ([`s0_impl_emit_dispatcher`](../tools/bootstrap/stage0_vm.c#L10002)), which is enough to run the compiler's
   own sources under the VM. Every compiler-produced binary, including Stage-1, uses full static
   monomorphization instead, so no dispatch forwarder survives into compiled code or into the verified Lean 4
   model.

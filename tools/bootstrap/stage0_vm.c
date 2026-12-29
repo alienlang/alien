@@ -572,6 +572,7 @@ typedef struct VM {
     PairSlab **dirty_slabs; size_t dirty_slabs_len, dirty_slabs_cap;
     Val *deser_objs;      size_t deser_objs_len, deser_objs_cap;
     size_t young_bytes, old_bytes, nursery_limit, major_limit;
+    size_t peak_bytes; /* largest young_bytes + old_bytes any collection has found */
     unsigned minor_count, max_minor;
     bool gc_stress;
     size_t gc_count, major_gc_count;
@@ -600,6 +601,7 @@ typedef struct VM {
     int xa_try_depth;
     bool in_sandbox, in_pmap_worker;
     int pmap_jobs; /* 0 = auto, 1 = serial, >1 = max fork() workers */
+    struct S0PmapReport *pmap_report; /* self-test only: filled by every parallel pmap that succeeds */
     bool has_fuel;
     uint64_t fuel_left;
     size_t mem_limit;         /* 0 = unlimited; sandbox cumulative allocation limit */
@@ -741,6 +743,10 @@ static inline void frames_ensure(VM *vm, size_t extra) {
 #define S0_NURSERY_LIMIT ((size_t)64u << 20)
 #define S0_MAJOR_MIN_LIMIT ((size_t)128u << 20)
 #define S0_MAX_MINOR_COUNT 16u
+/* Pmap workers run side by side, each with its own heap, so they keep a nursery that fits a CPU cache and
+   start a major collection from the bytes they hold instead of from a count of minor collections. */
+#define S0_WORKER_NURSERY ((size_t)1u << 20)
+#define S0_WORKER_MAJOR_MIN ((size_t)64u << 20)
 
 static PairSlab *new_pair_slab(VM *vm) {
     PairSlab *s = aligned_alloc(PAIR_SLAB_BYTES, PAIR_SLAB_BYTES);
@@ -993,6 +999,7 @@ static size_t gc_sweep_objects(VM *vm, ObjHdr *o, ObjHdr *stop) {
    unchanged. A major collection traces both generations and reclaims old garbage. */
 static void s0_pctx_prune_all(VM *vm);
 static void gc_collect(VM *vm, bool major) {
+    if (vm->young_bytes + vm->old_bytes > vm->peak_bytes) vm->peak_bytes = vm->young_bytes + vm->old_bytes;
     /* 1. Mark roots: major scans full registries; minor scans only O(dirty) newly-rooted values. */
     if (major) {
         for (uint32_t i = 0; i < vm->nsyms; i++) {
@@ -1072,6 +1079,7 @@ static void gc_collect(VM *vm, bool major) {
         vm->old_bytes = live_bytes;
         vm->major_limit = live_bytes > SIZE_MAX / 2 ? SIZE_MAX : live_bytes * 2u;
         size_t min_lim = vm->nursery_limit > S0_MAJOR_MIN_LIMIT ? vm->nursery_limit * 2u : S0_MAJOR_MIN_LIMIT;
+        if (vm->in_pmap_worker) min_lim = S0_WORKER_MAJOR_MIN;
         if (vm->major_limit < min_lim) vm->major_limit = min_lim;
         vm->minor_count = 0;
         vm->major_gc_count++;
@@ -1082,11 +1090,30 @@ static void gc_collect(VM *vm, bool major) {
     vm->gc_count++;
 }
 
+/* A worker counts young and old bytes together. One vector can be many times its nursery, so neither the
+   number of minor collections nor the promoted bytes alone say how much memory the worker holds. */
+static inline bool gc_major_due(const VM *vm) {
+    if (vm->gc_stress) return true;
+    if (vm->in_pmap_worker) return vm->young_bytes + vm->old_bytes >= vm->major_limit;
+    return vm->minor_count >= vm->max_minor || vm->old_bytes >= vm->major_limit;
+}
+
 static inline void gc_safepoint(VM *vm) {
-    if (__builtin_expect(vm->young_bytes >= vm->nursery_limit, 0)) {
-        gc_collect(vm, vm->gc_stress || vm->minor_count >= vm->max_minor ||
-                   vm->old_bytes >= vm->major_limit);
-    }
+    if (__builtin_expect(vm->young_bytes >= vm->nursery_limit, 0)) gc_collect(vm, gc_major_due(vm));
+}
+
+/* Turns a VM whose heap has just had a major collection into a pmap worker. What it holds now belongs to
+   the parent: the worker neither counts, marks nor frees it. New pairs and objects get slabs and pages of
+   their own, so the parent's copy-on-write pages stay shared. */
+static void gc_enter_worker(VM *vm) {
+    vm->in_pmap_worker = true;
+    vm->pf_old_objs = vm->old_objs;
+    vm->old_bytes = vm->peak_bytes = 0;
+    vm->pair_free = NULL;
+    (void)new_pair_slab(vm);
+    memset(vm->obj_free, 0, sizeof(vm->obj_free));
+    vm->nursery_limit = S0_WORKER_NURSERY;
+    vm->major_limit = S0_WORKER_MAJOR_MIN;
 }
 
 /* =========================================================================
@@ -6663,7 +6690,9 @@ enum {
 typedef struct { uint8_t *data; size_t len, cap; } S0SerBuf;
 typedef struct { Val v; uint32_t n; uint8_t op, shift; } S0SerItem;
 typedef struct { uint8_t tag, pad[3]; uint32_t idx, len; } S0PmapHdr;
-typedef struct { uint64_t next_idx; uint32_t err_idx; uint32_t active[S0_MAX_JOBS]; } S0PmapShared;
+typedef struct { uint64_t peak_bytes, nursery; int64_t pid; uint32_t items; bool finished; } S0WorkerStat; /* written once, as the worker ends */
+typedef struct { uint64_t next_idx; uint32_t err_idx, met; uint32_t active[S0_MAX_JOBS]; S0WorkerStat stat[S0_MAX_JOBS]; } S0PmapShared;
+typedef struct S0PmapReport { uint32_t sym_pid, sym_nth; int workers; S0WorkerStat stat[S0_MAX_JOBS]; } S0PmapReport;
 typedef struct { uint64_t hash; uint32_t entries; uint8_t shift; } S0HMeta;
 typedef struct { uint32_t entries; uint8_t shift; } S0VMeta;
 typedef struct { PairSlab *slab; uint64_t live[PAIR_SLAB_WORDS]; } S0PfSlab;
@@ -7487,6 +7516,18 @@ static bool s0_reap_worker(int w, pid_t *pids) {
     return wr == 0 && wp == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
+/* Self-test only, in a worker that has just taken its nth item (from 1). The Lisp code under test finds the
+   worker's process id and n in two globals, so a result shows who computed it. The first item waits until
+   every worker has one or has ended: on a busy machine the first worker could otherwise do all the work. */
+static void s0_pmap_report_item(VM *vm, S0PmapShared *sh, int nw, uint32_t nth) {
+    vm->globals[vm->pmap_report->sym_pid] = make_fix((int64_t)getpid());
+    vm->globals[vm->pmap_report->sym_nth] = make_fix((int64_t)nth);
+    if (nth > 1) return;
+    __atomic_fetch_add(&sh->met, 1u, __ATOMIC_ACQ_REL);
+    const struct timespec ms = { 0, 1000000 };
+    while (__atomic_load_n(&sh->met, __ATOMIC_ACQUIRE) < (uint32_t)nw) nanosleep(&ms, NULL);
+}
+
 /* Executes fn over elems[0..n-1] into ov->elems[0..n-1] across COW fork() workers with
    dynamic work-stealing, incremental decode, early cancellation, and impure-effect fallback. */
 static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec *ov) {
@@ -7527,13 +7568,9 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
             if (was_stage || inst_term) signal(SIGTERM, SIG_DFL);
             signal(SIGPIPE, SIG_IGN);
             sigprocmask(SIG_SETMASK, &oset, NULL);
-            vm->in_pmap_worker = true;
-            vm->pf_old_objs = vm->old_objs; vm->old_bytes = 0;
-            /* Isolate child allocations from pre-fork slabs/pools so parent COW pages stay untouched. */
-            vm->pair_free = NULL; (void)new_pair_slab(vm);
-            memset(vm->obj_free, 0, sizeof(vm->obj_free));
-            if (!vm->gc_stress) { vm->nursery_limit = (size_t)64u << 20; vm->major_limit = (size_t)256u << 20; vm->max_minor = 32u; }
+            gc_enter_worker(vm);
             S0SerBuf sb = { NULL, 0, 0 };
+            volatile uint32_t items = 0;
             for (;;) {
                 if (__atomic_load_n(&sh->next_idx, __ATOMIC_RELAXED) >=
                     (uint64_t)__atomic_load_n(&sh->err_idx, __ATOMIC_ACQUIRE)) break;
@@ -7542,6 +7579,8 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
                     raw_idx >= (uint64_t)__atomic_load_n(&sh->err_idx, __ATOMIC_ACQUIRE)) break;
                 volatile uint32_t v_idx = (uint32_t)raw_idx;
                 __atomic_store_n(&sh->active[w], (uint32_t)raw_idx, __ATOMIC_RELEASE);
+                items++;
+                if (vm->pmap_report) s0_pmap_report_item(vm, sh, nw, items);
                 TrapFrame tf;
                 vm_trap_push(vm, &tf);
                 switch (setjmp(tf.env)) {
@@ -7590,6 +7629,9 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
                 }
                 __atomic_store_n(&sh->active[w], UINT32_MAX, __ATOMIC_RELEASE);
             }
+            size_t held = vm->young_bytes + vm->old_bytes;
+            sh->stat[w] = (S0WorkerStat){ held > vm->peak_bytes ? held : vm->peak_bytes, vm->nursery_limit, (int64_t)getpid(), items, true };
+            if (items == 0) __atomic_fetch_add(&sh->met, 1u, __ATOMIC_ACQ_REL);
             free(sb.data); free(pctx.pf_slabs); close(pfd[1]); _exit(0);
         }
         close(pfd[1]); rfds[spawned] = pfd[0]; pids[spawned] = pid;
@@ -7713,6 +7755,10 @@ static bool s0_pmap_parallel(VM *vm, Val fn, const Val *elems, size_t n, ObjVec 
     __atomic_store_n(&g_pmap_npids, 0, __ATOMIC_RELEASE);
     if (inst_int) sigaction(SIGINT, &old_int, NULL);
     if (inst_term) sigaction(SIGTERM, &old_term, NULL);
+    if (vm->pmap_report && !saw_impure && !proto_err) {
+        vm->pmap_report->workers = spawned;
+        memcpy(vm->pmap_report->stat, sh->stat, sizeof(sh->stat));
+    }
     munmap(sh, sizeof(*sh));
     s0_pctx_free(&pctx);
     if (saw_impure || proto_err) { free(slot_state); return false; }
@@ -8554,9 +8600,10 @@ static Val pack_rest_args(VM *vm, const Proto *pr, const Val *args, uint32_t arg
     return rest;
 }
 
-static Val vm_run(VM *vm, size_t target_frame_top) {
-    if (vm->c_depth >= S0_MAX_C_DEPTH) vm_errorf(vm, "Call nesting depth limit exceeded");
-    vm->c_depth++;
+/* The interpreter proper: runs the top frame until the frame stack drops below target_frame_top. It must
+   not call setjmp itself. A compiler keeps every variable that is live across setjmp in memory, and here
+   that would be pc, sp, code and vstack, which each instruction reads and writes. */
+static __attribute__((noinline)) Val vm_loop(VM *vm, size_t target_frame_top) {
     Val T = make_sym(vm->sp_syms.t);
     Frame *fr;
     Proto *proto;
@@ -8578,43 +8625,7 @@ static Val vm_run(VM *vm, size_t target_frame_top) {
         pc = fr->pc; fp = fr->fp; \
         vstack = vm->vstack; sp = vm->sp; \
     } while (0)
-    TrapFrame run_tf;
-    vm_trap_push(vm, &run_tf);
-    int jcode = setjmp(run_tf.env);
-    if (jcode != 0) {
-        if (jcode == JMP_RETURN && vm->catch_top > 0 &&
-            vm->catches[vm->catch_top - 1].c_depth == run_tf.c_depth) {
-            CatchEntry ce = vm->catches[--vm->catch_top];
-            Val rv = vm->return_signal_val;
-            vm->return_signal_val = VAL_NIL;
-            vm->frame_top = ce.frame_top;
-            vm->sp = ce.sp;
-            vm->root_top = ce.root_top;
-            vm->c_depth = run_tf.c_depth;
-            vm->vstack[vm->sp++] = rv;
-            LOAD_ALL();
-            pc = ce.end_pc;
-            goto start_dispatch;
-        }
-        vm_trap_pop(vm, &run_tf);
-        vm->c_depth = run_tf.c_depth - 1;
-        vm->expand_lex_top = run_tf.expand_lex_top;
-        if (vm->trap_head) {
-            vm_cleanup_unwind(vm, vm->trap_head->cleanup_head);
-            vm->compile_depth = vm->trap_head->compile_depth;
-            vm->expand_depth = vm->trap_head->expand_depth;
-            vm->rec_depth = vm->trap_head->rec_depth;
-            longjmp(vm->trap_head->env, jcode);
-        }
-        if (jcode == JMP_RETURN) {
-            fprintf(stderr, "LispError: return-val outside catch-return\n");
-            exit(1);
-        }
-        fprintf(stderr, "LispError: %s\n", vm->err_msg);
-        exit(1);
-    }
     LOAD_ALL();
-start_dispatch:;
 
 #if defined(__GNUC__) || defined(__clang__)
     __extension__ static const void *const dispatch_tbl[] = {
@@ -8668,6 +8679,15 @@ start_dispatch:;
     #define CASE_OP(name) case name:
 #endif
 
+        /* Ends a predicate whose operands lie above stack height BASE. Most predicates feed an OP_JMP_FALSE:
+           take that branch here instead of pushing t or nil for the jump to pop. The bytecode is unchanged,
+           so a jump that lands on the OP_JMP_FALSE itself still finds its value on the stack. Plain braces,
+           not do/while: DISPATCH may be a `break` out of the switch. */
+        #define FINISH_PRED(BASE, COND) { \
+            bool _hit = (COND); uint32_t _next = code[pc]; sp = (BASE); \
+            if (dec_op(_next) == OP_JMP_FALSE) pc = _hit ? pc + 1u : dec_u(_next); \
+            else vstack[sp++] = _hit ? T : VAL_NIL; \
+            DISPATCH(); }
         CASE_OP(OP_NIL)       { vstack[sp++] = VAL_NIL; DISPATCH(); }
         CASE_OP(OP_T)         { vstack[sp++] = T; DISPATCH(); }
         CASE_OP(OP_INT)       { vstack[sp++] = make_fix((int64_t)dec_s(ins)); DISPATCH(); }
@@ -8751,8 +8771,7 @@ start_dispatch:;
             } else {
                 hit = key_equal(vm, key, datum);
             }
-            vstack[sp++] = hit ? T : VAL_NIL;
-            DISPATCH();
+            FINISH_PRED(sp, hit)
         }
         CASE_OP(OP_CLOSURE) {
             Proto *sub = proto->subprotos[dec_u(ins)];
@@ -8798,12 +8817,18 @@ start_dispatch:;
         } while (0)
         #define FAST_PRED1(OPN, EXPR) CASE_OP(OPN) { \
             if (!vm->builtins_pristine) FAST_FALLBACK(1); \
-            Val _x = vstack[sp - 1]; vstack[sp - 1] = (EXPR) ? T : VAL_NIL; DISPATCH(); }
+            Val _x = vstack[sp - 1]; FINISH_PRED(sp - 1, EXPR) }
         #define FAST_FX_BIN(OPN, BID, EXPR) CASE_OP(OPN) { \
             if (!vm->builtins_pristine) FAST_FALLBACK(2); \
             Val b = vstack[--sp], a = vstack[sp - 1]; \
             if (((a | b) & TAG_MASK) == 0) vstack[sp - 1] = (EXPR); \
             else { Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, BID, tmp, 2); } \
+            DISPATCH(); }
+        #define FAST_FX_CMP(OPN, BID, OP) CASE_OP(OPN) { \
+            if (!vm->builtins_pristine) FAST_FALLBACK(2); \
+            Val b = vstack[--sp], a = vstack[sp - 1]; \
+            if (((a | b) & TAG_MASK) == 0) FINISH_PRED(sp - 1, (int64_t)a OP (int64_t)b) \
+            Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, BID, tmp, 2); \
             DISPATCH(); }
         #define GLOCAL_PAIR(OPN, FOP, SIDF, FLD, WHO) CASE_OP(OPN) { \
             uint32_t u = dec_u(ins), sid = u & 0xffffu; Val v = vm->globals[sid], a0 = vstack[fp + (u >> 16)]; \
@@ -8820,7 +8845,7 @@ start_dispatch:;
         #define LOCAL_PRED(OPN, FOP, EXPR) CASE_OP(OPN) { \
             uint32_t u = dec_u(ins); Val a0 = vstack[fp + (u & 0xffu)]; \
             if (!vm->builtins_pristine) { vstack[sp++] = a0; ins = enc_u(FOP, u >> 8); FAST_FALLBACK(1); } \
-            vstack[sp++] = (EXPR) ? T : VAL_NIL; DISPATCH(); }
+            FINISH_PRED(sp, EXPR) }
         CASE_OP(OP_GLOBAL_LOCAL) {
             uint32_t u = dec_u(ins), sid = u & 0xffffu; Val v = vm->globals[sid];
             if (__builtin_expect(v == VAL_UNDEF, 0)) { SYNC_ALL(); vm_errorf(vm, "Unbound symbol: %s", vm->syms[sid].name); }
@@ -8848,31 +8873,31 @@ start_dispatch:;
         CASE_OP(OP_LOCAL_CONST_EQ) {
             uint32_t u = dec_u(ins); Val a = vstack[fp + (u & 0xffu)], b = consts[u >> 8];
             if (!vm->builtins_pristine) { vstack[sp++] = a; vstack[sp++] = b; ins = enc_u(OP_FAST_EQ, vm->sp_syms.sym_eq); FAST_FALLBACK(2); }
-            vstack[sp++] = (a == b) ? T : VAL_NIL; DISPATCH();
+            FINISH_PRED(sp, a == b)
         }
         CASE_OP(OP_LOCAL_CONST_EQUAL) {
             uint32_t u = dec_u(ins); Val a = vstack[fp + (u & 0xffu)], b = consts[u >> 8];
             if (!vm->builtins_pristine) { vstack[sp++] = a; vstack[sp++] = b; ins = enc_u(OP_FAST_EQUAL, vm->sp_syms.sym_equal); FAST_FALLBACK(2); }
-            vstack[sp++] = val_equal_fast(vm, a, b) ? T : VAL_NIL; DISPATCH();
+            FINISH_PRED(sp, val_equal_fast(vm, a, b))
         }
         CASE_OP(OP_LOCAL_INT_FX_EQ) {
             uint32_t u = dec_u(ins); Val a = vstack[fp + (u & 0xffu)], b = make_fix((int64_t)(int16_t)(uint16_t)(u >> 8));
             if (!vm->builtins_pristine) { vstack[sp++] = a; vstack[sp++] = b; ins = enc_u(OP_FAST_FX_EQ, vm->sp_syms.sym_fx_eq); FAST_FALLBACK(2); }
-            if (is_fix(a)) vstack[sp++] = (a == b) ? T : VAL_NIL;
-            else { Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp++] = call_builtin(vm, B_FX_EQ, tmp, 2); }
+            if (is_fix(a)) FINISH_PRED(sp, a == b)
+            Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp++] = call_builtin(vm, B_FX_EQ, tmp, 2);
             DISPATCH();
         }
         CASE_OP(OP_CONST_EQ) {
             Val b = consts[dec_u(ins)];
             if (!vm->builtins_pristine) { vstack[sp++] = b; ins = enc_u(OP_FAST_EQ, vm->sp_syms.sym_eq); FAST_FALLBACK(2); }
-            vstack[sp - 1] = (vstack[sp - 1] == b) ? T : VAL_NIL; DISPATCH();
+            FINISH_PRED(sp - 1, vstack[sp - 1] == b)
         }
         CASE_OP(OP_INT_FX_EQ) {
             Val b = make_fix((int64_t)dec_s(ins));
             if (!vm->builtins_pristine) { vstack[sp++] = b; ins = enc_u(OP_FAST_FX_EQ, vm->sp_syms.sym_fx_eq); FAST_FALLBACK(2); }
             Val a = vstack[sp - 1];
-            if (is_fix(a)) vstack[sp - 1] = (a == b) ? T : VAL_NIL;
-            else { Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, B_FX_EQ, tmp, 2); }
+            if (is_fix(a)) FINISH_PRED(sp - 1, a == b)
+            Val tmp[2] = { a, b }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, B_FX_EQ, tmp, 2);
             DISPATCH();
         }
         CASE_OP(OP_FAST_CAR) {
@@ -8910,6 +8935,9 @@ start_dispatch:;
         #define FAST_BIN2(OPN, EXPR) CASE_OP(OPN) { \
             if (!vm->builtins_pristine) FAST_FALLBACK(2); \
             Val b = vstack[--sp], a = vstack[sp - 1]; vstack[sp - 1] = (EXPR); DISPATCH(); }
+        #define FAST_PRED2(OPN, COND) CASE_OP(OPN) { \
+            if (!vm->builtins_pristine) FAST_FALLBACK(2); \
+            Val b = vstack[--sp], a = vstack[sp - 1]; FINISH_PRED(sp - 1, COND) }
         #define FAST_ARITH2(OPN, BID, OP) CASE_OP(OPN) { \
             if (!vm->builtins_pristine) FAST_FALLBACK(2); \
             Val b = vstack[--sp], a = vstack[sp - 1]; \
@@ -8926,8 +8954,8 @@ start_dispatch:;
             } \
             Val tmp[2] = { seq, idxv }; SYNC_ALL(); vstack[sp - 1] = call_builtin(vm, BID, tmp, 2); DISPATCH(); }
         FAST_BIN2(OP_FAST_CONS, alloc_pair(vm, a, b))
-        FAST_BIN2(OP_FAST_EQ, (a == b) ? T : VAL_NIL)
-        FAST_BIN2(OP_FAST_EQUAL, val_equal_fast(vm, a, b) ? T : VAL_NIL)
+        FAST_PRED2(OP_FAST_EQ, a == b)
+        FAST_PRED2(OP_FAST_EQUAL, val_equal_fast(vm, a, b))
         CASE_OP(OP_FAST_NTH) {
             if (!vm->builtins_pristine) FAST_FALLBACK(2);
             Val lst = vstack[--sp], idxv = vstack[sp - 1];
@@ -8942,11 +8970,11 @@ start_dispatch:;
         }
         FAST_FX_BIN(OP_FAST_FX_ADD, B_FX_ADD, a + b)
         FAST_FX_BIN(OP_FAST_FX_SUB, B_FX_SUB, a - b)
-        FAST_FX_BIN(OP_FAST_FX_EQ,  B_FX_EQ,  (a == b) ? T : VAL_NIL)
-        FAST_FX_BIN(OP_FAST_FX_LT,  B_FX_LT,  ((int64_t)a < (int64_t)b) ? T : VAL_NIL)
-        FAST_FX_BIN(OP_FAST_FX_GT,  B_FX_GT,  ((int64_t)a > (int64_t)b) ? T : VAL_NIL)
-        FAST_FX_BIN(OP_FAST_FX_LE,  B_FX_LE,  ((int64_t)a <= (int64_t)b) ? T : VAL_NIL)
-        FAST_FX_BIN(OP_FAST_FX_GE,  B_FX_GE,  ((int64_t)a >= (int64_t)b) ? T : VAL_NIL)
+        FAST_FX_CMP(OP_FAST_FX_EQ, B_FX_EQ, ==)
+        FAST_FX_CMP(OP_FAST_FX_LT, B_FX_LT, <)
+        FAST_FX_CMP(OP_FAST_FX_GT, B_FX_GT, >)
+        FAST_FX_CMP(OP_FAST_FX_LE, B_FX_LE, <=)
+        FAST_FX_CMP(OP_FAST_FX_GE, B_FX_GE, >=)
         FAST_FX_BIN(OP_FAST_FXAND,  B_FXAND,  a & b)
         FAST_FX_BIN(OP_FAST_FXOR,   B_FXOR,   a | b)
         CASE_OP(OP_FAST_FXSHL) {
@@ -9008,6 +9036,7 @@ start_dispatch:;
         }
         FAST_IDX(OP_FAST_CHAR_CODE_AT, B_CHAR_CODE_AT, OBJ_STR, ObjStr, make_fix((unsigned char)obj->data[idx]))
         #undef FAST_BIN2
+        #undef FAST_PRED2
         #undef FAST_ARITH2
         #undef FAST_IDX
         CASE_OP(OP_FAST_MAP_GET) {
@@ -9029,8 +9058,7 @@ start_dispatch:;
             Val k = vstack[--sp], mv = vstack[sp - 1];
             if (is_obj_kind(mv, OBJ_MAP)) {
                 ObjMap *m = (ObjMap *)as_obj(mv);
-                vstack[sp - 1] = (!is_nil(m->root) && hamt_get(vm, m->root, lisp_hash(vm, k), k, NULL)) ? T : VAL_NIL;
-                DISPATCH();
+                FINISH_PRED(sp - 1, !is_nil(m->root) && hamt_get(vm, m->root, lisp_hash(vm, k), k, NULL))
             }
             Val tmp[2] = { mv, k }; SYNC_ALL();
             vstack[sp - 1] = call_builtin(vm, B_MAP_HAS, tmp, 2);
@@ -9038,6 +9066,8 @@ start_dispatch:;
         }
         #undef FAST_PRED1
         #undef FAST_FX_BIN
+        #undef FAST_FX_CMP
+        #undef FINISH_PRED
         CASE_OP(OP_SHIFT_BIGLIT) {
             /* Stack: fn, x, bigint literal. Native masks a literal count to its low 6 bits only
                when the captured callee is fxshl/fxshr; any other callee receives the literal unchanged. */
@@ -9326,8 +9356,6 @@ start_dispatch:;
             vm->frame_top--;
             if (vm->frame_top < target_frame_top) {
                 vm->sp = ret_slot;
-                vm_trap_pop(vm, &run_tf);
-                vm->c_depth--;
                 return rv;
             }
             sp = ret_slot;
@@ -9363,7 +9391,7 @@ start_dispatch:;
                 vm->return_signal_val = rv;
                 vm->catches[vm->catch_top++] = ce;
                 SYNC_ALL();
-                vm_trap_pop(vm, &run_tf);
+                vm_trap_pop(vm, vm->trap_head); /* the trap vm_run pushed for this loop */
                 vm->c_depth--;
                 if (vm->trap_head) longjmp(vm->trap_head->env, JMP_RETURN);
                 vm_errorf(vm, "return-val outside catch-return");
@@ -9451,6 +9479,47 @@ start_dispatch:;
     #undef CASE_OP
     #undef SYNC_ALL
     #undef LOAD_ALL
+}
+
+/* Runs vm_loop under its own trap. A return-val that arrives by longjmp for a catch-return of this level
+   restarts the loop behind that catch-return; every other jump goes on to the next outer trap. */
+static Val vm_run(VM *vm, size_t target_frame_top) {
+    if (vm->c_depth >= S0_MAX_C_DEPTH) vm_errorf(vm, "Call nesting depth limit exceeded");
+    vm->c_depth++;
+    TrapFrame run_tf;
+    vm_trap_push(vm, &run_tf);
+    int jcode = setjmp(run_tf.env);
+    if (jcode != 0) {
+        if (jcode == JMP_RETURN && vm->catch_top > 0 &&
+            vm->catches[vm->catch_top - 1].c_depth == run_tf.c_depth) {
+            CatchEntry ce = vm->catches[--vm->catch_top];
+            vm->frame_top = ce.frame_top;
+            vm->sp = ce.sp;
+            vm->root_top = ce.root_top;
+            vm->c_depth = run_tf.c_depth;
+            vm->vstack[vm->sp++] = vm->return_signal_val;
+            vm->return_signal_val = VAL_NIL;
+            vm->frames[vm->frame_top - 1].pc = ce.end_pc;
+        } else {
+            vm_trap_pop(vm, &run_tf);
+            vm->c_depth = run_tf.c_depth - 1;
+            vm->expand_lex_top = run_tf.expand_lex_top;
+            if (vm->trap_head) {
+                vm_cleanup_unwind(vm, vm->trap_head->cleanup_head);
+                vm->compile_depth = vm->trap_head->compile_depth;
+                vm->expand_depth = vm->trap_head->expand_depth;
+                vm->rec_depth = vm->trap_head->rec_depth;
+                longjmp(vm->trap_head->env, jcode);
+            }
+            if (jcode == JMP_RETURN) fprintf(stderr, "LispError: return-val outside catch-return\n");
+            else fprintf(stderr, "LispError: %s\n", vm->err_msg);
+            exit(1);
+        }
+    }
+    Val rv = vm_loop(vm, target_frame_top);
+    vm_trap_pop(vm, &run_tf);
+    vm->c_depth--;
+    return rv;
 }
 
 /* Calls a Lisp function from C. funcall/apply wrappers are unwrapped in a loop (a C call per wrapper
@@ -12220,6 +12289,221 @@ static __attribute__((noinline)) bool s0_selftest_generations(void) {
     return ok;
 }
 
+/* What the two worker-heap tests demand, in their own numbers: a changed S0_WORKER_* must not move the goal. */
+#define S0_ST_MIB ((size_t)1u << 20)
+#define S0_ST_LIMIT (64u * S0_ST_MIB)
+#define S0_ST_WORKER "[stage0_vm --self-test] worker heap: "
+
+/* Allocates a small string that the collector counts as `bytes`, so the limit rule can be tested on
+   gigabytes of heap that take almost no memory. The real block is above the pool size and thus malloc'd. */
+static Val s0_st_counted_obj(VM *vm, size_t bytes) {
+    size_t real = OBJ_POOL_MAX + 1u;
+    ObjStr *s = alloc_obj(vm, OBJ_STR, real);
+    s->len = 0; s->hash = 0; s->has_hash = 0; s->data[0] = '\0';
+    s->h.alloc_bytes = bytes;
+    vm->young_bytes += bytes - real;
+    return make_obj_val(s);
+}
+
+/* The rule by which a pmap worker collects, checked in this process on a VM put into worker state. Nothing but
+   the counted objects is allocated, so every number below is exact. */
+static __attribute__((noinline)) bool s0_selftest_worker_limit(void) {
+    const size_t big = 4u * S0_ST_MIB;
+    VM vm;
+    vm_init(&vm, false);
+    gc_collect(&vm, true);
+    gc_enter_worker(&vm);
+    bool ok = true;
+    /* The nursery is 1 MiB: of objects of 64 KiB the 16th starts a collection, and none before it. */
+    size_t gcs = vm.gc_count;
+    for (int i = 1; i <= 16; i++) {
+        (void)s0_st_counted_obj(&vm, S0_ST_MIB / 16u); gc_safepoint(&vm);
+        if (vm.gc_count - gcs != (i == 16 ? 1u : 0u)) { fprintf(stderr, S0_ST_WORKER "the nursery is not 1 MiB: %zu collections after %d * 64 KiB\n", vm.gc_count - gcs, i); ok = false; break; }
+    }
+    /* 1 GiB of live data in steps of one nursery: a major when young and old bytes together reach 64 MiB, and
+       again at 128, 256, 512 and 1024 MiB, because the limit doubles with what survives. Bytes in the nursery
+       count, or each major would come one step late. */
+    size_t base = vm.root_top, majors = vm.major_gc_count, want = 0;
+    for (size_t i = 1; i <= 1024u; i++) {
+        root_push(&vm, s0_st_counted_obj(&vm, S0_ST_MIB)); gc_safepoint(&vm);
+        if (i >= 64u && (i & (i - 1u)) == 0) want++;
+        if (vm.major_gc_count - majors != want) {
+            fprintf(stderr, S0_ST_WORKER "the limit does not follow a live heap: %zu majors at %zu MiB, want %zu\n", vm.major_gc_count - majors, i, want);
+            ok = false; break;
+        }
+    }
+    /* That heap dies. Each object is dropped for the next one, but it was live at one safepoint and so got
+       old. The next major brings the limit back down to 64 MiB. */
+    vm.root_top = base;
+    root_push(&vm, VAL_NIL);
+    for (size_t i = 0, n = vm.major_limit / big + 1u; i < n; i++) { vm.roots[base] = s0_st_counted_obj(&vm, big); gc_safepoint(&vm); }
+    if (vm.major_limit != S0_ST_LIMIT) { fprintf(stderr, S0_ST_WORKER "the limit does not come back down: %zu\n", vm.major_limit); ok = false; }
+    /* From then on 2 GiB of such garbage pass through a heap that never holds more than those 64 MiB. */
+    vm.roots[base] = VAL_NIL;
+    gc_collect(&vm, true);
+    vm.peak_bytes = 0;
+    for (int i = 0; i < 512; i++) { vm.roots[base] = s0_st_counted_obj(&vm, big); gc_safepoint(&vm); }
+    if (vm.peak_bytes != S0_ST_LIMIT) { fprintf(stderr, S0_ST_WORKER "garbage is not bounded: peak %zu, want %zu\n", vm.peak_bytes, S0_ST_LIMIT); ok = false; }
+    vm_destroy(&vm);
+    return ok;
+}
+
+/* The four-worker test below. A worker may hold its 64 MiB limit, one vector, one nursery and a little. */
+enum { S0_ST_WORKERS = 4, S0_ST_ITEMS = 8, S0_ST_SECONDS = 60, S0_ST_PASS = 0, S0_ST_FAIL = 1, S0_ST_SKIP = 77 };
+#define S0_ST_VEC_BYTES ((size_t)900000u * sizeof(Val))
+#define S0_ST_PEAK_MAX (S0_ST_LIMIT + S0_ST_VEC_BYTES + 2u * S0_ST_MIB)
+#define S0_ST_WORKER_NEED (S0_ST_PEAK_MAX + 16u * S0_ST_MIB)
+
+static void s0_st_time_limit(int sig) {
+    static const char msg[] = S0_ST_WORKER "time limit reached, killing the test and its workers\n";
+    (void)sig;
+    ssize_t w = write(STDERR_FILENO, msg, sizeof(msg) - 1u); (void)w;
+    kill(0, SIGKILL); /* the process group that s0_st_isolated_child leads: only itself and its workers */
+}
+
+/* Only a lack of memory or processes is a reason to skip: for the first fork of the test or for its probes. */
+static int s0_st_no_resource(const char *call, int err) {
+    bool skip = err == ENOMEM || err == EAGAIN;
+    if (skip) printf("[SKIP] stage0_vm four-worker heap test: %s: %s\n", call, strerror(err));
+    else fprintf(stderr, S0_ST_WORKER "%s: %s\n", call, strerror(err));
+    fflush(stdout);
+    return skip ? S0_ST_SKIP : S0_ST_FAIL;
+}
+
+/* Asks the machine for what the test needs before any code under test runs: four processes at one time, each
+   with the memory of one worker, written to. After this has passed, nothing is skipped any more. */
+static int s0_st_probe_resources(void) {
+    int go[2], ready[2], n = 0, rc = S0_ST_PASS, st = 0, err = 0;
+    pid_t pids[S0_ST_WORKERS];
+    if (pipe(go) != 0 || pipe(ready) != 0) { fprintf(stderr, S0_ST_WORKER "pipe: %s\n", strerror(errno)); return S0_ST_FAIL; }
+    for (; n < S0_ST_WORKERS && rc == S0_ST_PASS; n++) {
+        pids[n] = fork();
+        if (pids[n] < 0) { rc = s0_st_no_resource("fork", errno); break; }
+        if (pids[n] == 0) {
+            char c;
+            close(go[1]); close(ready[0]);
+            volatile char *m = mmap(NULL, S0_ST_WORKER_NEED, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            err = (m == MAP_FAILED) ? errno : 0;
+            if (err == 0) for (size_t i = 0; i < S0_ST_WORKER_NEED; i += 4096u) m[i] = 1;
+            if (write(ready[1], &err, sizeof(err)) != (ssize_t)sizeof(err)) _exit(1);
+            close(ready[1]);
+            while (read(go[0], &c, 1) < 0 && errno == EINTR) {}
+            _exit(0);
+        }
+    }
+    close(go[0]); close(ready[1]);
+    ssize_t got;
+    while ((got = read(ready[0], &err, sizeof(err))) != 0) { /* ends when every probe has answered or died */
+        if (got < 0 && errno == EINTR) continue;
+        if (got != (ssize_t)sizeof(err)) { fprintf(stderr, S0_ST_WORKER "probe answer is broken\n"); rc = S0_ST_FAIL; break; }
+        if (err != 0 && rc == S0_ST_PASS) rc = s0_st_no_resource("mmap", err);
+    }
+    close(go[1]); close(ready[0]);
+    for (int i = 0; i < n; i++) {
+        pid_t wp; while ((wp = waitpid(pids[i], &st, 0)) < 0 && errno == EINTR) {}
+        if (wp == pids[i] && WIFEXITED(st) && WEXITSTATUS(st) == 0) continue;
+        if (rc != S0_ST_PASS) continue;
+        /* The kernel's answer to a page it can not back is SIGKILL. The probe runs no VM code. */
+        if (wp == pids[i] && WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL) rc = s0_st_no_resource("write to mmap memory (killed)", ENOMEM);
+        else { fprintf(stderr, S0_ST_WORKER "probe process failed (status %d)\n", st); rc = S0_ST_FAIL; }
+    }
+    return rc;
+}
+
+/* Checks the list of (process id, how many items that process had taken, value) that the four-worker program
+   returned: item i has the value i + 1, and each worker computed its items 1, 2, ... itself. A value that the
+   main process computed has the process id 0, which belongs to no worker. */
+static bool s0_st_check_results(Val res, const S0PmapReport *rep) {
+    uint32_t seen[S0_ST_WORKERS] = { 0 }; int64_t i = 0;
+    for (; is_pair(res); res = as_pair(res)->cdr) {
+        ObjVec *r = (ObjVec *)as_obj(as_pair(res)->car);
+        int64_t pid = unbox_fix(r->elems[0]), nth = unbox_fix(r->elems[1]), val = unbox_fix(r->elems[2]);
+        int w = 0; i++;
+        while (w < S0_ST_WORKERS && rep->stat[w].pid != pid) w++;
+        if (w == S0_ST_WORKERS || pid == 0 || nth != (int64_t)++seen[w] || val != i + 1) {
+            fprintf(stderr, S0_ST_WORKER "item %" PRId64 " is not the work of a worker: process %" PRId64 ", its item %" PRId64 ", value %" PRId64 "\n", i, pid, nth, val);
+            return false;
+        }
+    }
+    bool ok = is_nil(res) && i == S0_ST_ITEMS;
+    for (int w = 0; w < S0_ST_WORKERS; w++) ok = ok && seen[w] > 0 && seen[w] == rep->stat[w].items;
+    if (!ok) fprintf(stderr, S0_ST_WORKER "%" PRId64 " results; by worker %u %u %u %u, want %d and some from each\n", i, seen[0], seen[1], seen[2], seen[3], S0_ST_ITEMS);
+    return ok;
+}
+
+/* Four real pmap workers make 48 vectors of 7.2 MB per item, each live only until the next one is made. */
+static int s0_st_worker_heap_run(void) {
+    static const char src[] =
+        "(def st-churn (i k v) (if (fx= k 0) (vec-ref v i) (st-churn i (fx- k 1) (vec-make 900000 (fx+ i k)))))\n"
+        "(pmap (lambda (i) (vec st-pid st-nth (st-churn i 48 nil))) '(1 2 3 4 5 6 7 8))";
+    int rc = s0_st_probe_resources();
+    if (rc != S0_ST_PASS) return rc;
+    S0PmapReport rep; memset(&rep, 0, sizeof(rep));
+    VM vm;
+    vm_init(&vm, false);
+    vm.pmap_jobs = S0_ST_WORKERS;
+    rep.sym_pid = intern_sym(&vm, "st-pid"); rep.sym_nth = intern_sym(&vm, "st-nth");
+    vm.globals[rep.sym_pid] = vm.globals[rep.sym_nth] = make_fix(0);
+    vm.pmap_report = &rep;
+    Val res = vm_run_source(&vm, src, sizeof(src) - 1u, NULL);
+    /* A pmap that lost a worker still returns the right values, computed serially, so only the report and the
+       process ids show it. */
+    int finished = 0;
+    for (int w = 0; w < rep.workers; w++) {
+        const S0WorkerStat *ws = &rep.stat[w];
+        finished += ws->finished;
+        if (ws->peak_bytes > S0_ST_PEAK_MAX || (ws->items > 0 && ws->peak_bytes < S0_ST_LIMIT) || ws->nursery != S0_ST_MIB) {
+            fprintf(stderr, S0_ST_WORKER "worker %d held %" PRIu64 " bytes after %u items, want %zu to %zu; its nursery is %" PRIu64 "\n",
+                    w, ws->peak_bytes, ws->items, S0_ST_LIMIT, S0_ST_PEAK_MAX, ws->nursery);
+            rc = S0_ST_FAIL;
+        }
+    }
+    if (rep.workers != S0_ST_WORKERS || finished != S0_ST_WORKERS) {
+        fprintf(stderr, S0_ST_WORKER "pmap reports %d workers, %d finished, want %d (0 workers: it fell back to serial)\n", rep.workers, finished, S0_ST_WORKERS);
+        rc = S0_ST_FAIL;
+    } else if (!s0_st_check_results(res, &rep)) rc = S0_ST_FAIL;
+    vm_destroy(&vm);
+    return rc;
+}
+
+/* Body of the process the test runs in. fork() has cleared the caller's timers; its session, signal mask and
+   ignored signals are left behind here. */
+static int s0_st_isolated_child(void) {
+    static const int sigs[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGPIPE, SIGCHLD, SIGUSR1, SIGUSR2, SIGVTALRM, SIGPROF };
+    if (setsid() < 0) { fprintf(stderr, S0_ST_WORKER "setsid: %s\n", strerror(errno)); return S0_ST_FAIL; }
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], SIG_DFL);
+    struct sigaction sa; memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = s0_st_time_limit; sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGALRM, &sa, NULL) != 0) { fprintf(stderr, S0_ST_WORKER "sigaction: %s\n", strerror(errno)); return S0_ST_FAIL; }
+    sigprocmask(SIG_SETMASK, &sa.sa_mask, NULL);
+    alarm(S0_ST_SECONDS);
+    return s0_st_worker_heap_run();
+}
+
+/* Runs the four-worker test in its own process and returns its verdict. */
+static int s0_selftest_worker_heap(void) {
+    fflush(stdout); fflush(stderr);
+    /* With SIGCHLD ignored the kernel would drop the child's exit status. */
+    struct sigaction dfl, old_chld; memset(&dfl, 0, sizeof(dfl)); dfl.sa_handler = SIG_DFL; sigemptyset(&dfl.sa_mask);
+    if (sigaction(SIGCHLD, &dfl, &old_chld) != 0) { fprintf(stderr, S0_ST_WORKER "sigaction: %s\n", strerror(errno)); return S0_ST_FAIL; }
+    pid_t pid = fork();
+    if (pid == 0) _exit(s0_st_isolated_child());
+    int rc, st = 0;
+    if (pid < 0) rc = s0_st_no_resource("fork", errno);
+    else {
+        /* Look before reaping: while the leader is a zombie its process group number can not be reused, so
+           this kill reaches only workers that have outlived it. */
+        siginfo_t si; memset(&si, 0, sizeof(si));
+        while (waitid(P_PID, (id_t)pid, &si, WEXITED | WNOWAIT) < 0 && errno == EINTR) {}
+        kill(-pid, SIGKILL);
+        pid_t wp; while ((wp = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {}
+        if (wp == pid && WIFEXITED(st)) rc = WEXITSTATUS(st);
+        else { fprintf(stderr, S0_ST_WORKER "test process ended abnormally (status %d)\n", st); rc = S0_ST_FAIL; }
+    }
+    sigaction(SIGCHLD, &old_chld, NULL);
+    return rc;
+}
+
 /* Self-test helper: a lambda (or def) with 65536 parameters (including fixed + &rest) must fail to
    compile with "Too many parameters" instead of wrapping the 16-bit arity to 0. */
 static bool s0_selftest_wide_params_rejected(bool as_def, bool with_rest) {
@@ -12752,6 +13036,13 @@ static int run_self_test(bool gc_stress) {
     /* Negative defmacro registration tests (H3/R2-L2), empty progn (M2), & progn loop cap (R2-L3) */
     bool ok3 = s0_selftest_generations() && s0_selftest_pmap_and_codec(gc_stress);
     if (!ok3) fprintf(stderr, "[stage0_vm --self-test] generational GC / pmap / codec block FAILED\n");
+    bool limit_ok = s0_selftest_worker_limit();
+    int heap_rc = s0_selftest_worker_heap();
+    if (!limit_ok) heap_rc = S0_ST_FAIL;
+    if (heap_rc != S0_ST_PASS && heap_rc != S0_ST_SKIP) {
+        fprintf(stderr, "[stage0_vm --self-test] worker heap block FAILED\n");
+        ok3 = false;
+    }
     static const char *const bad_macros[] = {
         "(defmacro if (x) x)", "(defmacro match (x) x)", "(defmacro dup (x x) x)",
         "(defmacro badt (t) t)", "(defmacro duprest (x &rest x) x)", "(defmacro dupdot (x . x) x)",
@@ -13434,8 +13725,9 @@ static int run_self_test(bool gc_stress) {
 
     const char *smoke = s0_selftest_cold_compile_smoke(gc_stress);
     bool smoke_ok = strcmp(smoke, "FAIL") != 0;
-    printf("[stage0_vm --self-test] %s (core=%s GCs=%zu, macro=%s GCs=%zu, neg=%s, cold-smoke=%s)\n",
-           (ok && ok2 && ok3 && smoke_ok) ? "PASS" : "FAIL", res1, gcs1, res2s, gcs2, ok3 ? "ok" : "FAIL", smoke);
+    printf("[stage0_vm --self-test] %s (core=%s GCs=%zu, macro=%s GCs=%zu, neg=%s, worker-heap=%s, cold-smoke=%s)\n",
+           (ok && ok2 && ok3 && smoke_ok) ? "PASS" : "FAIL", res1, gcs1, res2s, gcs2, ok3 ? "ok" : "FAIL",
+           heap_rc == S0_ST_PASS ? "ok" : heap_rc == S0_ST_SKIP ? "SKIP" : "FAIL", smoke);
     return (ok && ok2 && ok3 && smoke_ok) ? 0 : 1;
 }
 
