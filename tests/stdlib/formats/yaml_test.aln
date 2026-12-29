@@ -1369,9 +1369,11 @@
   (match r ((res/Err e) e) ((res/Ok vs) (match (y/yaml-emit-all vs) ((res/Ok s) s) ((res/Err e) e)))))
 
 ;; Checks that doc gives the same documents or error under opts from the fast parser and from the general parser, which a
-;; %YAML directive selects.
+;; %YAML directive selects. A comment of 4 KiB turns on the fast parser's key cache, and one of 64 KiB its value and replay caches.
 (def- agree? ((doc str) (opts y/YamlOpts)) -> bool
-  (equal (outcome (y/yaml-parse-all-opts doc opts)) (outcome (y/yaml-parse-all-opts (cat "%YAML 1.2\n---\n" doc) opts))))
+  (let ((want (outcome (y/yaml-parse-all-opts (cat "%YAML 1.2\n---\n" doc) opts))) (padded (lambda ((n i64)) -> str (cat "#" (th/rep "." n) "\n" doc))))
+    (and (equal (outcome (y/yaml-parse-all-opts doc opts)) want) (equal (outcome (y/yaml-parse-all-opts (padded 4096) opts)) want)
+         (or (fx< (y/yamlopts-max-bytes opts) (fx+ (len doc) 65600)) (equal (outcome (y/yaml-parse-all-opts (padded 65536) opts)) want)))))
 
 ;; Compares both parsers on repeated items around the replay limit of nested nodes.
 (def- nested-item-tests ((ms (list i64))) -> bool
@@ -1615,6 +1617,166 @@
          (err-has? (y/yaml-parse (cat (strbuf-to-str (mk-wide-yaml-map 0 100 (strbuf-new 1024))) "last: 1e400\n")) "overflows")
          (hostile-anchor-boundaries))))
 
+;; Sequences whose scalar items the direct parser takes in one run, then every way a run can end: a deeper or shallower line, a
+;; comment, an alias, a collection, folded text, and errors.
+(def- run-docs () -> (list str)
+  (list "- a\n- b\n- 3\n- 4.5\n- true\n- ~\n- \"q\\n\"\n- 'it''s'\n- z\n"
+        "k:\n  - a\n  - b\n\n  - c # note\n  -   d\n  # gap\n  - e\n  - f\nm: 1\n"
+        "- a\n- b\n- c\n  folds\n- d\n- e\n" "- a\n- b\n- |\n  t\n\n- >-\n   u\n- c\n- d" "- a\n- b\n- |\n x\n- c\n" "- a\n- b\n- 'x\n  y'\n- c\n- d\n"
+        "- a\n- b\n- k: v\n- c\n- d\n- [1]\n- e\n- f\n-\n- g\n" "- &A a\n- b\n- c\n- *A\n- d\n- e\n" "- a\n- b\n- 'q' # c\n- \"r\"  \n- \"s\" t\n"
+        "- a\n- b\n - c\n" "- a\n- b\n   - c\n- d\n" "- a\n- b\nk: 1\n" "  - a\n  - b\n- c\n" "- a\n- b\n- @\n" "- a\n- b\n- \"open\n" "- a\n- b\n---\n- c\n- d\n...\n"
+        "- a\n- b\n- 1152921504606846976\n- c\n" "- a\n- b\n-\tc\n- d\n" "- - a\n  - b\n  - c\n- - - d\n    - e\n  - f\n- g\n"
+        "- - a\n  - - 1\n    - k: v\n      w: x\n    - 2\n - b\n" "- - a\n   - b\n" "- - a\n  b: 1\n" "- - - - a\n- - !!str b\n  - c\n" "- -\n  - a\n- - # c\n  - b\n" "- - a: 1\n    b: 2\n  - a: 3\n    b: 4\n- c\n"
+        "-   - a\n    - b\n    - c\n- d\n" "- a\n- b\n- |\nx\n- c\n" "k:\n  - a\n  - b\n  - |\n  x\n  - c\n" "k:\n  - a\n  - b\n  - |\n   x\n  - c\n" "- q:\n  - a: 1\n    b: 2\n  - a: 3\n    b: 4\n- - a: 5\n    b: 6\n  - a: 7\n    b: 8\n- - c: 9\n"))
+
+;; Compares both parsers on each document as it stands, under a key, and under each small node, byte, and depth limit.
+(def- scalar-run-tests ((k i64) (docs (list str))) -> bool
+  (cond
+    ((null docs) t)
+    ((fx> k 60) (scalar-run-tests 0 (cdr docs)))
+    (t (let ((d (car docs)) (c (y/yaml-opts 100000 64 1000 1000 10 t)))
+         (and (agree? d (y/yamlopts-with-max-nodes c k)) (agree? d (y/yamlopts-with-max-expanded-nodes c k)) (agree? d (y/yamlopts-with-max-depth c (fxand k 7)))
+              (equal (res/ok-p (y/yaml-parse-all-opts d (y/yamlopts-with-max-bytes c (fx+ (len d) (fxand k 1))))) (res/ok-p (y/yaml-parse-all-opts d c)))
+              (scalar-run-tests (fx+ k 1) docs))))))
+
+;; Checks long runs item by item, where cached strings and integers repeat, and nested first items around the fast depth limit.
+(def- long-run-tests ((d i64)) -> bool
+  (let* ((item (lambda ((i i64)) -> str (cat "- " (at (vec "same" "7" "300" "\"same\"" "0x1f" "falsey" "n" "-1.5e3" "'7'") (mod i 9)) (if (fx= (mod i 7) 0) (str i) "") "\n")))
+         (deep (cat (th/rep "- " d) "x\n" (th/rep "  " (fx- d 1)) "- y\n")))
+    (and (agree? (mk-rows 0 400 item "") (y/yaml-default-opts)) (agree? (cat "a: 1\nb:\n" (mk-rows 0 90 item "") "c: 2\n") (y/yaml-default-opts))
+         (ok-yval? (y/yaml-parse "- - 1\n  - - x\n- y\n") (y/YSeq (list (y/YSeq (list (y/YInt 1) (y/YSeq (list (y/YStr "x"))))) (y/YStr "y"))))
+         (agree? (mk-rows 0 200 (lambda ((i i64)) -> str (cat "- " (str (fx* i 13)) "\n")) "") (y/yaml-default-opts))
+         (agree? (mk-rows 0 160 (lambda ((i i64)) -> str (cat "a" (str i) ": s" (str (mod i 40)) "\nb" (str i) ": " (str (fx* i 13)) "\n")) "") (y/yaml-default-opts))
+         (agree? deep (y/yaml-default-opts)) (agree? deep (y/yamlopts-with-max-depth (y/yaml-default-opts) 20))
+         (or (fx> d 24) (long-run-tests (fx+ d 1))))))
+
+;; Repeated items whose values the learned shape reads as words, numbers, or text, with words that only start like null or true.
+(def- shape-value-tests () -> bool
+  (let ((d (mk-rows 0 60 (lambda ((i i64)) -> str
+             (cat "- id: " (str (fx* i 37)) "\n  on: " (at (vec "true" "false" "null" "truest" "nul" "t # c" "1x" "1.25" "-3" "0" "'q'" "|\n    b") (mod i (if (fx< i 45) 5 12)))
+                  "\n  opt: {a: " (str (mod i 3)) ", b: [x, 12, 300]}\n  end: n" (str i) "\n")) "")))
+    (and (res/ok-p (y/yaml-parse d)) (agree? d (y/yaml-default-opts)) (agree? (cat d "- id: 5\n  on: fa: 1\n  opt: 1\n  end: z\n") (y/yaml-default-opts))
+         (agree? (cat d "- id: 5\n  on: 1152921504606846976\n  end: z\n") (y/yaml-default-opts)))))
+
+;; Pins the byte charge of scalars in runs and in learned shapes. The alias text makes the expanded size exceed the source size,
+;; so the charge decides the limit.
+(def- run-charge-tests () -> bool
+  (let ((al (cat "- &b " (th/rep "x" 300) "\n- *b\n- *b\n")) (rows (mk-rows 0 30 (lambda ((i i64)) -> str "- on: truest\n  id: 7\n  z: w\n") "")))
+    (and (fx= (min-bytes (cat al "- ab\n- cd\n- 12\n- \"ef\"\n- 'gh'\n- |\n  ij\n- kl\n") 850) 913) (fx= (min-bytes (cat al "- ab\n- cd\n- ef\n- gh") 850) 908)
+         (fx= (min-bytes (cat "b: &b " (th/rep "x" 300) "\nc: [*b, *b]\nl:\n" rows) 1200) 1263))))
+
+;; Reused anchor names and repeated keys next to scalar runs, nested sequences that start on one line, merges, and repeated items.
+(def- reuse-docs () -> (list str)
+  (let ((run "- a\n- *x\n- b\n- c\n") (nest "- - *x\n  - v\n  - w\n") (row "- k: *x\n  <<: {k: 2, j: *x}\n  l: [*x, {m: *x}]\n"))
+    (list "- a\n- b\n- &x 1\n- c\n- d\n- *x\n- &x [2, &x 3, *x]\n- e\n- f\n- *x\n"
+          "- - &x a\n  - b\n  - c\n  - - *x\n    - &x d\n    - *x\n  - *x\n- *x\n"
+          "- &x\n  - - p\n    - &x q\n    - r\n    - *x\n  - *x\n- *x\n"
+          "a: &x\n  - p\n  - q\n  - &x r\n  - s\n  - t\n  - *x\nb: *x\n"
+          "a: &x\n  - p\n  - q\n  - &y r\n  - s\n  - *x\nb: *y\n"
+          "a: &x\n  - - &y\n      - &x 1\n      - *x\n    - *y\n  - *x\nb: [*x, *y]\n"
+          "m: &x\n  k1: 1\n  <<: &x {k1: 2, k2: 3}\n  k3: 4\nn:\n  <<: *x\n  k2: 5\n"
+          "a: &x\n  p: 1\n  q: &x 2\n  p: 3\n  r: *x\nb: *x\nb: 4\n"
+          "a: &x\n  p: &x {q: 1, q: &x 2}\n  p: *x\n  r: [*x, *x]\nb: *x\n"
+          "- a: &x 1\n  b: *x\n  a: &x 2\n  c: *x\n- *x\n- d: *x\n  d: &x\n    - *x\n"
+          (cat "- &x 7\n" (th/rep run 6) "- a\n- &x 9\n" (th/rep run 6)) (cat "- &x 7\n" (th/rep nest 6) "- - a\n  - &x 9\n" (th/rep nest 6))
+          (cat "- &x 7\n" (th/rep row 6) "- k: &x 9\n  <<: {k: 2, j: *x}\n  l: [*x, {m: *x}]\n" (th/rep row 6)))))
+
+;; Compares both parsers on each document with repeated keys refused and allowed, with and without a tight limit k.
+(def- reuse-parity? ((k i64) (docs (list str))) -> bool
+  (cond
+    ((null docs) t)
+    ((fx> k 40) (reuse-parity? 0 (cdr docs)))
+    (t (let* ((d (car docs)) (c (y/yaml-default-opts)) (o (y/yamlopts-with-reject-duplicate-keys c nil)))
+         (and (agree? d (y/yamlopts-with-max-expanded-nodes c k)) (agree? d (y/yamlopts-with-max-expanded-nodes o k)) (agree? d (y/yamlopts-with-max-anchors o (mod k 5)))
+              (or (fx< k 40) (and (agree? d c) (agree? d o))) (reuse-parity? (fx+ k 1) docs))))))
+
+;; Pins what the direct parser returns: an alias takes the latest declaration, a repeated key is refused, or keeps its place and takes
+;; its last value, a node cannot hold itself, and nested items charge no bytes beyond their text.
+(def- reuse-fast-tests () -> bool
+  (let* ((o (y/yamlopts-with-reject-duplicate-keys (y/yaml-default-opts) nil)) (dup "a: &x\n  p: 1\n  q: &x 2\n  p: 3\n  r: *x\nb: *x\n")
+         (ints (lambda ((xs (list i64))) -> y/YVal (y/YSeq (map-ints xs nil)))) (al (cat "- &b " (th/rep "x" 300) "\n- *b\n- *b\n")))
+    (and (reuse-parity? 0 (reuse-docs))
+         (ok-yval? (y/yaml-parse "- - 1\n  - &x 2\n  - - *x\n    - &x 3\n    - *x\n  - *x\n- *x\n")
+                   (y/YSeq (list (y/YSeq (list (y/YInt 1) (y/YInt 2) (ints (list 2 3 3)) (y/YInt 3))) (y/YInt 3))))
+         (ok-yval? (y/yaml-parse "a: &x\n  - 1\n  - 2\n  - &x 3\n  - 4\n  - *x\nb: *x\n") (y/YMap (list (cons "a" (ints (list 1 2 3 4 3))) (cons "b" (y/YInt 3)))))
+         (ok-yval? (y/yaml-parse "m: &x\n  k1: 1\n  <<: &x {k1: 2, k2: 3}\nn:\n  <<: *x\n  k2: 5\n")
+                   (y/YMap (list (cons "m" (y/YMap (list (cons "k1" (y/YInt 1)) (cons "k2" (y/YInt 3))))) (cons "n" (y/YMap (list (cons "k2" (y/YInt 5)) (cons "k1" (y/YInt 2))))))))
+         (err-has? (y/yaml-parse dup) "duplicate mapping key: p")
+         (ok-yval? (y/yaml-parse-opts dup o) (y/YMap (list (cons "a" (y/YMap (list (cons "p" (y/YInt 3)) (cons "q" (y/YInt 2)) (cons "r" (y/YInt 2))))) (cons "b" (y/YInt 2)))))
+         (err-has? (y/yaml-parse "- a\n- b\n- &x\n  - c\n  - d\n  - *x\n") "circular alias") (err-has? (y/yaml-parse "- &x 1\n- - &x\n    - *x\n") "circular alias")
+         (fx= (min-bytes (cat al "- - ab\n  - cd\n  - - ef\n    - gh\n- - ij\n") 850) 910))))
+
+;; Wraps each integer of xs in YInt.
+(def- map-ints ((xs (list i64)) (acc (list y/YVal))) -> (list y/YVal) (if (null xs) (reverse acc) (map-ints (cdr xs) (cons (y/YInt (car xs)) acc))))
+
+;; Checks merges into mappings on both sides of the 16-entry limit of the linear merge.
+(def- merge-size-tests ((n i64)) -> bool
+  (let ((d (cat "z: &A {k3: base, extra: 1, k15: base, k16: base, k17: base, last: 2}\nm:\n  <<: *A\n" (mk-rows 0 n (lambda ((i i64)) -> str (cat "  k" (str i) ": " (str i) "\n")) ""))))
+    (and (agree? d (y/yaml-default-opts)) (or (fx> n 18) (merge-size-tests (fx+ n 1))))))
+
+;; Appends n entries k<i> to acc in reverse.
+(def- mk-pairs ((i i64) (n i64) (acc (list (pair str y/YVal)))) -> (list (pair str y/YVal))
+  (if (fx>= i n) acc (mk-pairs (fx+ i 1) n (cons (cons (cat "k" (str i)) (y/YInt i)) acc))))
+
+;; Tests that a duplicate key is refused at every position of a small or large mapping, by both emitters, and that a shorter byte
+;; limit reports the limit first.
+(def- emit-dup-tests ((n i64)) -> bool
+  (let* ((ok (mk-pairs 0 n nil)) (dup (y/YSeq (list (y/YMap (append ok (list (car ok)))))))
+         (opts (y/yaml-emit-opts-make 2 12 nil)))
+    (and (res/ok-p (y/yaml-emit (y/YMap ok))) (res/ok-p (y/yaml-to-json-str (y/YMap ok)))
+         (err-has? (y/yaml-emit dup) (cat "duplicate mapping key on emit: k" (str (fx- n 1)))) (err-has? (y/yaml-to-json-str dup) "duplicate mapping key for JSON")
+         (if (fx> n 2) (err-has? (y/yaml-emit-opts dup opts) "max-bytes") (err-has? (y/yaml-emit-opts dup opts) (if (fx= n 1) "duplicate" "max-bytes")))
+         (or (fx>= n 70) (emit-dup-tests (fx+ n (if (fx< n 20) 1 10)))))))
+
+;; Tests that both emitters accept a scalar at depth 128 and refuse any collection there, even an empty one.
+(def- emit-depth-tests ((wrap (fn (i64 y/YVal) y/YVal))) -> bool
+  (let ((ok (lambda ((v y/YVal)) -> bool (and (res/ok-p (y/yaml-emit v)) (res/ok-p (y/yaml-to-json-str v)))))
+        (bad (lambda ((v y/YVal)) -> bool (and (err-has? (y/yaml-emit v) "maximum nesting depth exceeded on emit") (err-has? (y/yaml-to-json-str v) "nesting depth exceeds 128")))))
+    (and (ok (wrap 128 (y/YInt 1))) (ok (wrap 127 (y/YSeq nil))) (ok (wrap 127 (y/YMap nil))) (bad (wrap 128 (y/YSeq nil))) (bad (wrap 128 (y/YMap nil))) (bad (wrap 129 (y/YInt 1))))))
+
+;; Text of 1 to 34 bytes that differs from a plain name in one byte: plain or quoted, it must read back as the same string.
+(def- emit-name-tests ((n i64) (c i64)) -> bool
+  (let* ((base (sub "bcdeABZ_09-./ zxyw bcdeABZ_09-./ zxyw" 0 n)) (at-pos (mod (fx* c 7) n))
+         (s (cat (sub base 0 at-pos) (bytes-byte c) (sub base (fx+ at-pos 1) n))) (v (y/YMap (list (cons s (y/YSeq (list (y/YStr s) (y/YStr (cat s "e"))))) (cons "nn" (y/YNull))))))
+    (and (match (y/yaml-emit v) ((res/Ok e) (ok-yval? (y/yaml-parse e) v)) ((res/Err _) nil))
+         (if (fx< c 126) (emit-name-tests n (fx+ c 1)) (or (fx>= n 34) (emit-name-tests (fx+ n 1) 32))))))
+
+;; Pins which short words the emitter quotes, and the exact layout and byte limits of nested blocks at two indents.
+(def- emit-layout-tests () -> bool
+  (let* ((ss (map-strs (list "true" "nullx" "nullable" "Truest" "False" "falsehood" "name" "a_b.c/d-e f" "/usr/lib" "/a:b" "word:" "a #b" "a#b" "ends " "tab\there" "1st" "nul" "...x") nil))
+         (v (y/YMap (list (cons "tier" (y/YSeq (list (y/YSeq (list (y/YInt 1) (y/YSeq nil))) (y/YMap (list (cons "x" (y/YMap nil)) (cons "nested key" (y/YMap (list (cons "~" (y/YBool t))))))))))
+                          (cons "z" (y/YNull)))))
+         (want "tier:\n  -\n    - 1\n    - []\n  -\n    x: {}\n    nested key:\n      \"~\": true\nz: null\n"))
+    (and (equal (y/yaml-emit (y/YSeq ss)) (res/Ok "- \"true\"\n- nullx\n- nullable\n- Truest\n- \"False\"\n- falsehood\n- name\n- a_b.c/d-e f\n- /usr/lib\n- /a:b\n- \"word:\"\n- \"a #b\"\n- a#b\n- \"ends \"\n- \"tab\\there\"\n- 1st\n- nul\n- ...x\n"))
+         (equal (y/yaml-emit v) (res/Ok want))
+         (equal (y/yaml-emit (y/YSeq (map-strs (list "123456" "0x1f2f" "- abcdef" "[abcdef" (cat "word" (bytes-byte 194) (bytes-byte 160) "word")) nil)))
+                (res/Ok "- \"123456\"\n- \"0x1f2f\"\n- \"- abcdef\"\n- \"[abcdef\"\n- \"word\\_word\"\n"))
+         (err-has? (y/yaml-emit (y/YStr (cat "abcdef" (bytes-byte 225) "ghi"))) "cannot emit invalid UTF-8")
+         (equal (y/yaml-to-json-str v) (res/Ok "{\"tier\":[[1,[]],{\"x\":{},\"nested key\":{\"~\":true}}],\"z\":null}"))
+         (exact-budget? (lambda ((b i64)) -> (res/Result str str) (y/yaml-emit-opts v (y/yaml-emit-opts-make 2 b nil))) (len want))
+         (all-limits? v (fx- (len want) 1))
+         (match (y/yaml-emit-opts v (y/yaml-emit-opts-make 5 1000 t)) ((res/Ok s) (and (fx> (string-find s "\n               \"~\": true\n" 0) 0) (ok-yval? (y/yaml-parse s) v))) (_ nil)))))
+
+;; Wraps each string of xs in YStr.
+(def- map-strs ((xs (list str)) (acc (list y/YVal))) -> (list y/YVal) (if (null xs) (reverse acc) (map-strs (cdr xs) (cons (y/YStr (car xs)) acc))))
+
+;; Tests that every byte limit up to b fails with the limit error.
+(def- all-limits? ((v y/YVal) (b i64)) -> bool
+  (or (fx< b 0) (and (err-has? (y/yaml-emit-opts v (y/yaml-emit-opts-make 2 b nil)) "max-bytes") (all-limits? v (fx- b 1)))))
+
+;; Checks that JSON objects keep byte order, shorter prefix first, and that bad keys are refused.
+(def- json-key-order-tests () -> bool
+  (let ((ks (list "b" "a" "ab" "" "aa" "B" "a b" (u-e9) "~" "a10" "a9" (u-65e5) "abc")) (want (list "" "B" "a" "a b" "a10" "a9" "aa" "ab" "abc" "b" "~" (u-e9) (u-65e5))))
+    (and (equal (y/yaml-from-json (mk-json-map ks (map))) (res/Ok (y/YMap (mk-int-pairs want nil))))
+         (err-has? (y/yaml-from-json (put (map) (cat "a" (bytes-byte 195)) 1)) "invalid UTF-8 in JSON map key")
+         (err-has? (y/yaml-from-json (put (map) 5 1)) "JSON map key must be a string"))))
+
+;; Maps each key to its length.
+(def- mk-json-map ((ks (list str)) (m (map str i64))) -> (map str i64) (if (null ks) m (mk-json-map (cdr ks) (put m (car ks) (len (car ks))))))
+;; Pairs each key with its length, in order.
+(def- mk-int-pairs ((ks (list str)) (acc (list (pair str y/YVal)))) -> (list (pair str y/YVal))
+  (if (null ks) (reverse acc) (mk-int-pairs (cdr ks) (cons (cons (car ks) (y/YInt (len (car ks)))) acc))))
+
 ;; Runs every conformance group and returns ALL_TESTS_PASSED or the first failing section name.
 (def main () -> str
   (let ((dag40 (mk-yaml-dag 40 (y/YInt 1))))
@@ -1657,5 +1819,17 @@
        "FAIL: resume-budget")
       ((not (resume-charge-tests)) "FAIL: resume-charge")
       ((not (scalar-next-line-tests)) "FAIL: scalar-next-line")
+      ((not (scalar-run-tests 0 (run-docs))) "FAIL: scalar-run")
+      ((not (long-run-tests 1)) "FAIL: long-run")
+      ((not (shape-value-tests)) "FAIL: shape-value")
+      ((not (reuse-fast-tests)) "FAIL: anchor-reuse-fast")
+      ((not (run-charge-tests)) "FAIL: run-charge")
+      ((not (merge-size-tests 14)) "FAIL: merge-size")
+      ((not (emit-dup-tests 1)) "FAIL: emit-dup")
+      ((not (emit-depth-tests nest-yseq)) "FAIL: emit-depth-seq")
+      ((not (emit-depth-tests nest-ymap)) "FAIL: emit-depth-map")
+      ((not (emit-name-tests 1 32)) "FAIL: emit-name")
+      ((not (emit-layout-tests)) "FAIL: emit-layout")
+      ((not (json-key-order-tests)) "FAIL: json-key-order")
       ((not (and (y/yaml-equal? dag40 dag40) (not (y/yaml-equal? dag40 (mk-yaml-dag 40 (y/YInt 2)))))) "FAIL: dag-equal")
       (t "ALL_TESTS_PASSED"))))
