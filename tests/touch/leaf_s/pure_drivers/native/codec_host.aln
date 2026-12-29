@@ -1,7 +1,7 @@
 ;;; Codec calls whose C types depend on the target: size_t arguments, 64-bit extremes, junk above narrow arguments and the
 ;;; effect parser, which only hosts have. A size of -1 is SIZE_MAX.
 (module codec_host
-  (export decode route? name? nul? parse-effects parse-replies parse-patch wide-record bind-event narrow-arguments
+  (export decode route? name? nul? parse-effects parse-replies parse-patch write-replies wide-record bind-event narrow-arguments
           digest? address-end refuses-extremes? has-effect-parser write-event next-op)
 
   (extern-c c-decode "am_amev_decode_profile"
@@ -11,6 +11,8 @@
   (extern-c c-effects "am_amef_parse_header" ((buf c-ptr) (n i64) (epoch c-ptr) (count c-ptr)) -> i32)
   (extern-c c-replies "am_ammr_parse_header"
     ((buf c-ptr) (n i64) (round c-ptr) (token c-ptr) (gen c-ptr) (count c-ptr)) -> i32)
+  (extern-c c-write-replies "am_ammr_write_header"
+    ((buf c-ptr) (cap i64) (round u32) (token i64) (gen u32) (count u32)) -> i32)
   (extern-c c-patch "am_ambp_parse_header"
     ((buf c-ptr) (n i64) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (count c-ptr)) -> i32)
   (extern-c c-window "am_pw_list_window"
@@ -44,6 +46,8 @@
   (def parse-effects ((buf i64) (n i64) (epoch i64) (count i64)) -> i64 !ffi (c-effects buf n epoch count))
   (def parse-replies ((buf i64) (n i64) (round i64) (token i64) (gen i64) (count i64)) -> i64 !ffi
     (c-replies buf n round token gen count))
+  (def write-replies ((buf i64) (cap i64) (round i64) (token i64) (gen i64) (count i64)) -> i64 !ffi
+    (c-write-replies buf cap round token gen count))
   (def parse-patch ((buf i64) (n i64) (flags i64) (epoch i64) (seq i64) (count i64)) -> i64 !ffi
     (c-patch buf n flags epoch seq count))
 

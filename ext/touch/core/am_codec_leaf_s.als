@@ -304,11 +304,14 @@
 (def am_amev_write_record ((buf (ptr u32 mut)) (cap usize) (r (ptr u32))) -> i32
   (if (or (ptr-null? r) (ptr-null? buf)) (return -1))
   (let* ((head i64 (bit-and (ptr-load-u32 r 0) 0xffff00ff)) (n i64 (shr head 16))
-         (s i64 (call-leaf rdw (+ (ptr-addr r) 56))))
+         ;; The text address is the word at byte 56, read as the u32 pair it is.
+         (s i64 (if (= (sizeof AmCodecWord) 8)
+                  (bit-or (ptr-load-u32 r 14) (shl (ptr-load-u32 r 15) 32))
+                  (ptr-load-u32 r 14))))
     (if (or (and (!= n 0) (= s 0)) (u< cap (+ n 44))) (return -1))
     ;; The output may overlap the record, so read the scalars before any stores.
     (let ((id i64 (ptr-load-u32 r 1)) (handler i64 (ptr-load-u32 r 2)) (time i64 (ptr-load-u32 r 3))
-          (arg0 i64 (call-leaf rd64 (+ (ptr-addr r) 16))) (arg1 i64 (ptr-load-u32 r 6)) (arg2 i64 (ptr-load-u32 r 7))
+          (arg0 i64 (bit-or (ptr-load-u32 r 4) (shl (ptr-load-u32 r 5) 32))) (arg1 i64 (ptr-load-u32 r 6)) (arg2 i64 (ptr-load-u32 r 7))
           (arg3 i64 (ptr-load-u32 r 8)) (arg4 i64 (ptr-load-u32 r 9)) (aux i64 (ptr-load-u32 r 13)))
       (ptr-put-u32! buf 0 head)
       (ptr-put-u32! buf 1 id)
@@ -320,11 +323,13 @@
       (ptr-put-u32! buf 8 arg3)
       (ptr-put-u32! buf 9 arg4)
       (ptr-put-u32! buf 10 aux))
-    ;; The old writer copied text forward, byte by byte, including when the regions overlap.
-    (let ((i i64 0))
-      (while (< i n)
-        (call-leaf wr8 (+ (+ (ptr-addr buf) 44) i) (call-leaf rd8 (+ s i)))
-        (set! i (+ i 1))))
+    ;; The old writer copied text forward, byte by byte, including when the regions overlap, so this loop
+    ;; does the same through one pair of views instead of two calls per byte.
+    (let-mv ((d (ptr u8 mut)) (from (ptr u8 mut))) (call-leaf p8 (+ (ptr-addr buf) 44) s 0 0)
+      (let ((i i64 0))
+        (while (< i n)
+          (ptr-put-u8! d i (ptr-load-u8 from i))
+          (set! i (+ i 1)))))
     (return (call-leaf int (+ n 44)))))
 
 ;;; AMEF v1.
@@ -337,22 +342,29 @@
   (return))
 
 (def am_amef_add ((w (ptr u32 mut)) (effect_id u32) (kind u32) (payload (ptr u8)) (payload_len u32)) -> i32
-  (let ((buf i64 (call-leaf rdw (ptr-addr w))) (at i64 (ptr-load-u32 w (shr (offsetof AmEfWriter len) 2)))
+  (let ((buf i64 (if (= (sizeof AmCodecWord) 8)
+                   (bit-or (ptr-load-u32 w 0) (shl (ptr-load-u32 w 1) 32))
+                   (ptr-load-u32 w 0)))
+        (at i64 (ptr-load-u32 w (shr (offsetof AmEfWriter len) 2)))
         (count i64 (ptr-load-u32 w (shr (offsetof AmEfWriter count) 2))))
     (if (or (> payload_len 65535) (>= count 256) (= buf 0)
             (> (+ at (+ payload_len 8)) (ptr-load-u32 w (shr (offsetof AmEfWriter cap) 2)))
             (and (!= payload_len 0) (ptr-null? payload))) (return -19))
-    (call-leaf wr64 (+ buf at) (bit-or effect_id (shl (bit-or (bit-and kind 255) (shl payload_len 16)) 32)))
+    (let-mv ((o (ptr u64 mut)) (ow (ptr u64 mut))) (call-leaf p64 (+ buf at) 0 0 0)
+      (ptr-put-u64! o 0 (bit-or effect_id (shl (bit-or (bit-and kind 255) (shl payload_len 16)) 32))))
     (call-leaf copy (+ (+ buf at) 8) (ptr-addr payload) payload_len)
     (ptr-put-u32! w (shr (offsetof AmEfWriter len) 2) (+ at (+ payload_len 8)))
     (ptr-put-u32! w (shr (offsetof AmEfWriter count) 2) (+ count 1))
     (return 0)))
 
 (def am_amef_finish ((w (ptr u32)) (code_epoch u32)) -> void
-  (let ((buf i64 (call-leaf rdw (ptr-addr w))))
+  (let ((buf i64 (if (= (sizeof AmCodecWord) 8)
+                   (bit-or (ptr-load-u32 w 0) (shl (ptr-load-u32 w 1) 32))
+                   (ptr-load-u32 w 0))))
     (if (or (= buf 0) (< (ptr-load-u32 w (shr (offsetof AmEfWriter cap) 2)) 16)) (return))
-    (call-leaf wr64 buf 0x146454d41)
-    (call-leaf wr64 (+ buf 8) (bit-or code_epoch (shl (ptr-load-u32 w (shr (offsetof AmEfWriter count) 2)) 32)))
+    (let-mv ((o (ptr u64 mut)) (ow (ptr u64 mut))) (call-leaf p64 buf 0 0 0)
+      (ptr-put-u64! o 0 0x146454d41)
+      (ptr-put-u64! o 1 (bit-or code_epoch (shl (ptr-load-u32 w (shr (offsetof AmEfWriter count) 2)) 32))))
     (return)))
 
 ;; Check that exactly n effects fill the rest of the packet, without disturbing overlapping output slots.
@@ -360,7 +372,12 @@
   (if (> n 256) (return -1))
   (while (> n 0)
     (if (< (- end p) 8) (return -1))
-    (let ((w i64 (call-leaf rd32 (+ p 4))))
+    ;; The view stays a call on 32-bit targets, where the one-argument read is cheaper; native keeps it.
+    (let ((w i64 0))
+      (if (= (sizeof AmCodecWord) 8)
+        (let-mv ((pe (ptr u32 mut)) (pf (ptr u32 mut))) (call-leaf p32 (+ p 4) 0 0 0)
+          (set! w (ptr-load-u32 pe 0)))
+        (set! w (call-leaf rd32 (+ p 4))))
       (if (!= (bit-and w 65280) 0) (return -1))
       (set! p (+ (+ p 8) (shr w 16))))
     (if (< (- end p) 0) (return -1))
@@ -369,7 +386,10 @@
 
 ;; As in the C adapter, publish the fixed header even if a later record was refused.
 (def am_amef_parse_header ((buf (ptr u32)) (len usize) (code_epoch (ptr u32 mut)) (count (ptr u32 mut))) -> i32
-  (if (or (ptr-null? code_epoch) (ptr-null? count) (!= (call-leaf packet buf len 0x46454d41 16 262144) 0)) (return -1))
+  ;; The header carries no flags: the second word must equal 1, version and all.
+  (if (or (ptr-null? code_epoch) (ptr-null? count) (ptr-null? buf)
+          (u< len 16) (u> len 262144) (!= (ptr-load-u32 buf 0) 0x46454d41)
+          (!= (ptr-load-u32 buf 1) 1)) (return -1))
   (let* ((n i64 (ptr-load-u32 buf 3)) (rc i64 (call-leaf amef-records (+ (ptr-addr buf) 16) (+ (ptr-addr buf) len) n)))
     (ptr-put-u32! code_epoch 0 (ptr-load-u32 buf 2))
     (ptr-put-u32! count 0 n)
@@ -377,39 +397,46 @@
 
 ;;; AMMQ and AMMR v1 share one 24-byte header.
 
-(def- measure-header ((buf (ptr u64 mut)) (magic i64) (round i64) (token i64) (gen i64) (count i64)) -> i64
-  (ptr-put-u64! buf 0 (bit-or magic (shl (bit-and round 65535) 48)))
-  (ptr-put-u64! buf 1 token)
-  (ptr-put-u64! buf 2 (bit-or (bit-and gen 4294967295) (shl count 32)))
-  (return 24))
-
 (def am_ammq_write_header ((buf (ptr u64 mut)) (round u32) (token u64) (measure_env_gen u32) (req_count u32)) -> i32
   (if (ptr-null? buf) (return -1))
-  (return (call-leaf measure-header buf 0x1514d4d41 round token measure_env_gen req_count)))
+  ;; The header is three stores; the writer owns a u64 pointer already.
+  (ptr-put-u64! buf 0 (bit-or 0x1514d4d41 (shl (bit-and round 65535) 48)))
+  (ptr-put-u64! buf 1 token)
+  (ptr-put-u64! buf 2 (bit-or (bit-and measure_env_gen 4294967295) (shl req_count 32)))
+  (return 24))
 
 (def am_ammr_write_header ((buf (ptr u64 mut)) (cap usize) (round u32) (token u64) (measure_env_gen u32)
                            (res_count u32)) -> i32
   (if (or (ptr-null? buf) (u< cap 24)) (return -1))
-  (return (call-leaf measure-header buf 0x1524d4d41 round token measure_env_gen res_count)))
+  (ptr-put-u64! buf 0 (bit-or 0x1524d4d41 (shl (bit-and round 65535) 48)))
+  (ptr-put-u64! buf 1 token)
+  (ptr-put-u64! buf 2 (bit-or (bit-and measure_env_gen 4294967295) (shl res_count 32)))
+  (return 24))
 
 (def am_ammr_parse_header ((buf (ptr u32)) (len usize) (round (ptr u16 mut)) (token (ptr u64 mut))
                            (measure_env_gen (ptr u32 mut)) (res_count (ptr u32 mut))) -> i32
   (if (or (ptr-null? round) (ptr-null? token) (ptr-null? measure_env_gen) (ptr-null? res_count)) (return -1))
-  (let ((r i64 (call-leaf packet buf len 0x524d4d41 24 -1)))
-    (if (< r 0) (return -1))
-    (ptr-put-u16! round 0 r)
-    (ptr-put-u64! token 0 (call-leaf rd64 (+ (ptr-addr buf) 8)))
-    (ptr-put-u32! measure_env_gen 0 (ptr-load-u32 buf 4))
-    (let ((n i64 (ptr-load-u32 buf 5)))
-      (ptr-put-u32! res_count 0 n)
-      (return (if (or (> n 512) (!= len (+ 24 (* n 12)))) -1 0)))))
+  ;; Nulls, the length floor with its vacuous ceiling, the magic and the version, in that order.
+  (if (or (ptr-null? buf) (u< len 24) (!= (ptr-load-u32 buf 0) 0x524d4d41)
+          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))
+  (let ((w1 i64 (ptr-load-u32 buf 1)))
+    (ptr-put-u16! round 0 (shr w1 16))
+    (ptr-put-u64! token 0 (bit-or (ptr-load-u32 buf 2) (shl (ptr-load-u32 buf 3) 32))))
+  (ptr-put-u32! measure_env_gen 0 (ptr-load-u32 buf 4))
+  (let ((n i64 (ptr-load-u32 buf 5)))
+    (ptr-put-u32! res_count 0 n)
+    (return (if (or (> n 512) (!= len (+ 24 (* n 12)))) -1 0))))
 
 ;;; AMBP v1 writer. The count_only and overflow bytes of AmPw share the word after ops. Counting mode stores nothing but
 ;;; keeps measuring past cap and past the operation limit.
 
 (def am_pw_begin ((w (ptr u32 mut)) (buf (ptr u8 mut)) (cap u32) (count_only u32)) -> void
   (let ((only i64 (bit-and count_only 255)))
-    (call-leaf wrw (ptr-addr w) (ptr-addr buf))
+    (if (= (sizeof AmCodecWord) 8)
+      (progn
+        (ptr-put-u32! w 0 (bit-and (ptr-addr buf) 4294967295))
+        (ptr-put-u32! w 1 (shr (ptr-addr buf) 32)))
+      (ptr-put-u32! w 0 (bit-and (ptr-addr buf) 4294967295)))
     (ptr-put-u32! w (shr (offsetof AmPw cap) 2) cap)
     (ptr-put-u32! w (shr (offsetof AmPw len) 2) 20)
     (ptr-put-u32! w (shr (offsetof AmPw ops) 2) 0)
@@ -439,9 +466,12 @@
 
 (def am_pw_finish ((w (ptr u32)) (flags u32) (view_epoch u32) (frame_seq u32)) -> void
   (if (!= (bit-and (ptr-load-u32 w (+ (shr (offsetof AmPw ops) 2) 1)) 65535) 0) (return))
-  (let ((b i64 (call-leaf rdw (ptr-addr w))))
-    (call-leaf wr64 b (bit-or 0x150424d41 (shl flags 48)))
-    (call-leaf wr64 (+ b 8) (bit-or view_epoch (shl frame_seq 32)))
+  (let ((b i64 (if (= (sizeof AmCodecWord) 8)
+                   (bit-or (ptr-load-u32 w 0) (shl (ptr-load-u32 w 1) 32))
+                   (ptr-load-u32 w 0))))
+    (let-mv ((o (ptr u64 mut)) (ow (ptr u64 mut))) (call-leaf p64 b 0 0 0)
+      (ptr-put-u64! o 0 (bit-or 0x150424d41 (shl flags 48)))
+      (ptr-put-u64! o 1 (bit-or view_epoch (shl frame_seq 32))))
     (call-leaf wr32 (+ b 16) (ptr-load-u32 w (+ (shr (offsetof AmPw len) 2) 1)))
     (return)))
 
@@ -618,8 +648,9 @@
 (def am_ambp_parse_header ((buf (ptr u32)) (len usize) (flags (ptr u16 mut)) (view_epoch (ptr u32 mut))
                            (frame_seq (ptr u32 mut)) (op_count (ptr u32 mut))) -> i32
   (if (or (ptr-null? flags) (ptr-null? view_epoch) (ptr-null? frame_seq) (ptr-null? op_count)) (return -1))
-  (let ((f i64 (call-leaf packet buf len 0x50424d41 20 4194304)))
-    (if (< f 0) (return -1))
+  (if (or (ptr-null? buf) (u< len 20) (u> len 4194304) (!= (ptr-load-u32 buf 0) 0x50424d41)
+          (!= (bit-and (ptr-load-u32 buf 1) 65535) 1)) (return -1))
+  (let ((f i64 (shr (ptr-load-u32 buf 1) 16)))
     (ptr-put-u16! flags 0 f)
     (if (> f 1) (return -1))
     (ptr-put-u32! view_epoch 0 (ptr-load-u32 buf 2))
