@@ -2,6 +2,7 @@
 ;;; and --link-lib dl --link-lib pthread --link-lib m, then execute the binary.
 (import cpu.rt_iface :as rt)
 (import cpu.ops :as ops)
+(import cpu.simd_kernels :as sk)
 (import ml.philox :as ph)
 
 ;; One runtime with the verbs installed, as a session would hold them.
@@ -119,6 +120,18 @@
     (t (let* ((w (car want)) (d (f64- (car got) w)) (ad (if (f64< d 0.0) (f64- 0.0 d) d))
               (aw (if (f64< w 0.0) (f64- 0.0 w) w)))
          (if (f64> ad (f64* tol aw)) (check label w (car got)) (close-all label (cdr want) (cdr got) tol))))))
+
+;; axpy multiplies in binary64 and accumulates from y, so a shape that drops
+;; the accumulation term reads back as only the product.
+(def- test-axpy ((r Rig)) -> i64 (!ffi !dyn)
+  (let* ((y (tensor r (rt/DT-F32) (list 3) (list 2.0 1.0 0.5)))
+         (x (tensor r (rt/DT-F32) (list 3) (list 1.0 1.0 4.0))))
+    (check "axpy status" 0 (sk/simd-axpy-f32
+                               (rt/tensorslot-host-ptr (slot r y)) 2.5
+                               (rt/tensorslot-host-ptr (slot r x)) 3))
+    (check-tensor r "axpy keeps both terms" y (rt/DT-F32) (list 3) (list 4.5 3.5 10.5))
+    (free! r y)
+    (free! r x)))
 
 ;; ---- Creation ----
 
@@ -1182,6 +1195,7 @@
 (def main () -> i64 (!io !ffi !dyn)
   (let ((reg (ops/register-ops-verbs! (rt/verb-registry-new))))
     (group reg test-fill)
+    (group reg test-axpy)
     (group reg test-ranges)
     (group reg test-random)
     (group reg (lambda ((r Rig)) -> i64 (test-cast-pairs r 0 0)))
