@@ -78,8 +78,41 @@
         ((res/Err e) (if (equal e want) 0 (error (cat "wrong indexed rejection: " e))))
         ((res/Ok fr) (if (equal want "") (check-frame fr 32 40 1 2 pn an) (error "accepted invalid palette index"))))))
 
+  ;; Checks the PNG chunk-type predicate in every byte lane, including non-ASCII and both case boundaries.
+  (def- check-chunk-letters ((i i64) (idat str)) -> i64
+    (if (fx>= i 1024) 0
+      (let* ((lane (fxshr i 8)) (b (fxand i 255))
+             (tag (cat (sub "aaaa" 0 lane) (bytes-byte b) (sub "aaaa" (fx+ lane 1) 4)))
+             (png (make-raw-png 1 1 8 0 0 (list (png-chunk tag "") idat)))
+             (upper (and (fx>= b 65) (fx<= b 90)))
+             (want (cond ((and (fx= lane 0) upper) "tile: unknown critical PNG chunk")
+                         ((or upper (and (fx>= b 97) (fx<= b 122))) "")
+                         (t "tile: invalid PNG chunk type"))))
+        (match (mt/media-probe png (mt/tile-default-limits))
+          ((res/Ok _) (if (equal want "") 0 (error "accepted invalid PNG chunk type")))
+          ((res/Err e) (if (equal e want) 0 (error e))))
+        (check-chunk-letters (fx+ i 1) idat))))
+
   ;; Exercises tiny scalar copies, full and partial tRNS, RGB, wide palette validation and the scalar suffix.
   (def test-palette-tiles () -> i64
+    ;; RGBA scratch is 262466 bytes here (RGB is 262402). Refuse scratch before a bad IEND CRC.
+    (let* ((raw (cat (bytes-byte 0) (make-table 0 128 nil (strbuf-new 128))))
+           (png (make-raw-png 32 1 8 6 0 (list (png-chunk "IDAT" (defl/zlib-compress-level raw 0)))))
+           (bad-end (cat (sub png 0 (fx- (len png) 1)) (bytes-byte 0)))
+           (tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 262450 536870912 t))
+           (loose (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 67108864 536870912 nil))
+           (tail (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 67108864 536870912 t)))
+      (match (mt/media-decode-region bad-end 0 0 32 1 tight)
+        ((res/Err e) (if (equal e "tile: working memory budget exceeded") 0 (error e)))
+        ((res/Ok _) (error "RGBA scratch limit ignored")))
+      (match (mt/media-decode-region bad-end 0 0 32 1 loose)
+        ((res/Err e) (error e))
+        ((res/Ok fr) (if (and (eq (mf/frame-format fr) 'rgba8) (fx= (u8-vec-len (mf/frame-buffer fr 0)) 128))
+                       0 (error "RGBA scan context changed the frame"))))
+      (match (mt/media-decode-region bad-end 0 0 32 1 tail)
+        ((res/Err e) (if (equal e "tile: invalid PNG IEND CRC") 0 (error e)))
+        ((res/Ok _) (error "PNG scan context lost tail validation"))))
+    (check-chunk-letters 0 (png-chunk "IDAT" (defl/zlib-compress (cat (bytes-byte 0) (bytes-byte 0)))))
     (good 1 1 2 1 1 0 0)
     (good 3 2 4 0 1 1 1)
     (good 4 1 1 -1 1 0 0)
