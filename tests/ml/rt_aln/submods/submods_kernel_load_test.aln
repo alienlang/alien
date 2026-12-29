@@ -1,0 +1,616 @@
+;;; Pure engine regression suite. Same main runs under alien-run and --out-elf -O1/-O2/-Os.
+;;; Real FFI, pthread and fd stress runs in a separately linked Pure-Alien host fixture.
+;;; Runner: alien-run
+(import str :as s)
+(import sh :as sh)
+(import submods_kernel_load :as k)
+
+;; Fail immediately rather than printing a misleading success marker after an error.
+(def- check ((name str) (ok bool)) -> i64 (if ok 1 (error (cat "FAIL kernel-load: " name))))
+;; Sums independently named checks.
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+;; Stable mock configuration.
+(def- cfg () -> k/KernelLoadConfig (k/kernel-load-config "/cache" "/repo/build/alien" "tools-a" "isa-a"))
+;; Live CPU session.
+(def- cpu () -> k/KernelSession (k/make-kernelsession 1 "cpu" nil nil nil))
+;; Live CUDA session.
+(def- cuda () -> k/KernelSession (k/make-kernelsession 2 "cuda" nil nil t))
+;; Wire request for a registered blob.
+(def- args ((kind str) (name str) (blob str)) -> (list str) (list kind name "32" "1" "1" "0" "0" blob))
+;; Valid block and arity source. Comments alter the source identity without changing the ABI.
+(def- source ((tag str)) -> str
+  (cat ";; " tag "\n"
+    "(def block ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (p int) (n i64) (err int)) -> i64 0)\n"
+    "(def arity () -> i64 1)\n"
+    "(export-c \"alien_kernel_block\" block ((a u32) (b u32) (c u32) (d u32) (e u32) (f u32) (p c-ptr) (n i32) (err c-ptr)) -> void)\n"
+    "(export-c \"alien_kernel_nparams\" arity () -> i32)\n"))
+;; Optional grid has exactly eight parameters, not the block's nine.
+(def- grid () -> str
+  (cat (source "grid") "(def range ((a i64) (b i64) (c i64) (d i64) (e i64) (p int) (n i64) (err int)) -> i64 0)\n"
+    "(export-c \"alien_kernel_grid\" range ((a u32) (b u32) (c u32) (d u32) (e u32) (p c-ptr) (n i32) (err c-ptr)) -> void)\n"))
+;; Same digest as the host sidecar.
+(def- hash ((s str)) -> str (s/bytes-to-hex (sha256 s)))
+;; Strict driver with independent pins, native lifetime states and constant-time counters.
+(struct Mock
+  (blobs (map int str)) (files (map str str)) (pins (map str str)) (live (map int sym))
+  (log (list str)) (counts (map str i64)) (locked bool) (next i64) (fault sym) (arity i64))
+;; Fresh independent world.
+(def- mock () -> Mock (make-mock (map) (map) (map) (map) nil (map) nil 100 'none 1))
+;; Records operations without scanning the log for counts.
+(def- note ((d Mock) (name str)) -> Mock
+  (mock-with-counts (mock-with-log d (cons name (mock-log d))) (put (mock-counts d) name (fx+ (get-or (mock-counts d) name 0) 1))))
+;; Failure marker is separate from injected I/O failures.
+(def- bad ((d Mock)) -> Mock (note d "violation"))
+;; O(1) call count.
+(def- calls ((d Mock) (name str)) -> i64 (get-or (mock-counts d) name 0))
+;; Registered payload.
+(def- blob ((d Mock) (id int) (s str)) -> Mock (mock-with-blobs d (put (mock-blobs d) id s)))
+;; Plant an object independently of the engine.
+(def- file ((d Mock) (p str) (s str)) -> Mock (mock-with-files d (put (mock-files d) p s)))
+;; Outcome driver accessor.
+(def- driver ((o (k/KernelLoadOutcome Mock))) -> Mock (k/kernelloadoutcome-driver o))
+;; Outcome table accessor.
+(def- table ((o (k/KernelLoadOutcome Mock))) -> k/KernelTable (k/kernelloadoutcome-table o))
+;; Stable status shorthand.
+(def- code ((o (k/KernelLoadOutcome Mock))) -> str (if (k/kernelloadoutcome-ok o) "ok" (k/kernelloadoutcome-code o)))
+;; First n argv values for the independent compiler contract.
+(def- take ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+;; The mock implements native state transitions instead of returning unconditional success.
+(impl (k/KernelLoadDriver Mock)
+  ;; Blob consumption also happens on read failure.
+  (def kld-blob ((d Mock) (id int)) -> (pair k/KernelBlob Mock)
+    (let* ((d1 (note d "blob")) (bytes (get (mock-blobs d) id)))
+      (cons (cond ((null bytes) (k/make-kernelblob 1 ""))
+                  ((eq (mock-fault d) 'blob) (k/make-kernelblob 2 ""))
+                  (t (k/make-kernelblob 0 bytes))) (mock-with-blobs d1 (del (mock-blobs d1) id)))))
+  ;; Fingerprinting is required even on dedup hits.
+  (def kld-fingerprint ((d Mock) (c k/KernelLoadConfig)) -> (pair str Mock)
+    (cons (cond ((eq (mock-fault d) 'fingerprint) "")
+                ((and (eq (mock-fault d) 'upgrade) (fx> (calls d "fingerprint") 0)) "upgraded-toolchain")
+                (t (k/kernelloadconfig-compiler-fingerprint c))) (note d "fingerprint")))
+  ;; Nested lock or malformed cache lock is a protocol violation.
+  (def kld-lock ((d Mock) (path str)) -> (pair int Mock)
+    (let ((x (note d "lock")))
+      (cond ((or (mock-locked d) (not (equal path "/cache/.compile.lock"))) (cons 0 (bad x)))
+            ((eq (mock-fault d) 'lock) (cons 0 x))
+            (t (cons 99 (mock-with-locked x t))))))
+  ;; Unlock must match the held token and clears any unconsumed pin.
+  (def kld-unlock ((d Mock) (token int)) -> (pair bool Mock)
+    (if (and (= token 99) (mock-locked d)) (cons t (mock-with-locked (mock-with-pins (note d "unlock") (map)) nil))
+      (cons nil (bad d))))
+  ;; Verification snapshots the actual object bytes. Later path swaps cannot alter the pin.
+  (def kld-cache-verified ((d Mock) (so str) (sha str)) -> (pair i64 Mock)
+    (let* ((x (note d "verify")) (bytes (get (mock-files d) so)) (side (get (mock-files d) sha)))
+      (cond ((not (mock-locked d)) (cons -1 (bad x)))
+            ((eq (mock-fault d) 'insecure) (cons -1 x))
+            ((or (null bytes) (null side) (not (equal side (cat (hash bytes) "\n")))) (cons 0 x))
+            (t (cons 1 (mock-with-pins x (put (mock-pins x) so bytes)))))))
+  ;; Fixed token permits deterministic stale-temp tests.
+  (def kld-temp-token ((d Mock)) -> (pair str Mock)
+    (cons (if (eq (mock-fault d) 'token) "../escape" "mock") (note d "token")))
+  ;; Existing temp entries must not be overwritten or cleaned as if they were ours.
+  (def kld-path-exists ((d Mock) (p str)) -> (pair bool Mock) (cons (has (mock-files d) p) (note d "exists")))
+  ;; Exclusive creation never overwrites an entry and requires the lock.
+  (def kld-write-exclusive ((d Mock) (p str) (bytes str)) -> (pair bool Mock)
+    (let ((x (note d "write")))
+      (cond ((not (mock-locked d)) (cons nil (bad x)))
+            ((or (has (mock-files d) p) (eq (mock-fault d) 'write)
+                 (and (eq (mock-fault d) 'side) (s/ends-with p ".sha"))) (cons nil x))
+            (t (cons t (file x p bytes))))))
+  ;; Compiler must receive exactly the allowed argv and a positive bounded timeout.
+  (def kld-run ((d Mock) (argv (list str)) (seconds i64)) -> (pair i64 Mock)
+    (let* ((x (note d "run")) (src (if (fx= (len argv) 13) (get (mock-files d) (nth 10 argv)) nil)))
+      (cond ((or (not (mock-locked d)) (null src) (fx<= seconds 0) (fx> seconds 300)
+                 (not (equal (take argv 10) (list "/repo/build/alien" "-O2" "--compiler" "/repo/build/alien-compiler"
+                   "--lib" "--caps" "ffi" "--strict-c-abi" "--no-macro-cache" "--file")))
+                 (not (equal (nth 11 argv) "--link-shared"))) (cons 127 (bad x)))
+            ((eq (mock-fault d) 'timeout) (cons 124 (file x (nth 12 argv) "partial")))
+            ((eq (mock-fault d) 'compile) (cons 1 (file x (nth 12 argv) "partial")))
+            (t (cons 0 (file x (nth 12 argv) src))))))
+  ;; Object digest requires the cache lock and a present file.
+  (def kld-file-sha ((d Mock) (p str)) -> (pair str Mock)
+    (let ((bytes (get (mock-files d) p)))
+      (cons (if (or (null bytes) (eq (mock-fault d) 'sha)) "" (hash bytes)) (note d "sha"))))
+  ;; Both rename operations can independently fail.
+  (def kld-rename ((d Mock) (a str) (b str)) -> (pair bool Mock)
+    (let* ((x (note d "rename")) (bytes (get (mock-files d) a)))
+      (if (or (null bytes) (and (eq (mock-fault d) 'rename-so) (s/ends-with b ".so"))
+              (and (eq (mock-fault d) 'rename-sha) (s/ends-with b ".sha"))) (cons nil x)
+        (cons t (mock-with-files x (put (del (mock-files x) a) b bytes))))))
+  ;; Best-effort cleanup is still observed by the strict driver.
+  (def kld-unlink ((d Mock) (p str)) -> (pair bool Mock)
+    (cons t (mock-with-files (note d "unlink") (del (mock-files d) p))))
+  ;; Opening an unverified path is a violation. Handle state records the immutable pin.
+  (def kld-dlopen ((d Mock) (p str)) -> (pair int Mock)
+    (let ((x (note d "open")) (bytes (get (mock-pins d) p)))
+      (cond ((or (not (mock-locked d)) (null bytes)) (cons 0 (bad x)))
+            ((eq (mock-fault d) 'open) (cons 0 x))
+            (t (let ((h (fx+ (mock-next d) 1)))
+              (cons h (mock-with-next (mock-with-live x (put (mock-live x) h 'open)) h)))))))
+  ;; Symbols require a live CPU handle and can independently be absent.
+  (def kld-dlsym ((d Mock) (h int) (name str)) -> (pair int Mock)
+    (let ((x (note d "symbol")))
+      (if (not (eq (get (mock-live d) h) 'open)) (cons 0 (bad x))
+        (cons (cond ((and (equal name "alien_kernel_block") (eq (mock-fault d) 'block)) 0)
+                    ((and (equal name "alien_kernel_nparams") (eq (mock-fault d) 'nparams)) 0)
+                    ((equal name "alien_kernel_grid") (if (eq (mock-fault d) 'has-grid) (+ h 30) 0))
+                    ((equal name "alien_kernel_nparams") (+ h 20)) ((equal name "alien_kernel_block") (+ h 10)) (t 0)) x))))
+  ;; Models detach, shutdown and close in order. Busy shutdown retains native ownership.
+  (def kld-dlclose ((d Mock) (h int)) -> (pair bool Mock)
+    (let ((x (note d "detach")))
+      (cond
+        ((not (eq (get (mock-live d) h) 'open)) (cons nil (bad x)))
+        ((eq (mock-fault d) 'busy) (cons nil (note x "busy")))
+        (t
+         (cons t (mock-with-live (note (note x "shutdown") "close") (del (mock-live x) h)))))))
+  ;; Zero arity function must never be called.
+  (def kld-call-arity ((d Mock) (entry int)) -> (pair i64 Mock)
+    (let ((valid (eq (get (mock-live d) (- entry 20)) 'open)))
+      (cons (if valid (mock-arity d) -1) (if valid (note d "arity") (bad d)))))
+  ;; PTX module creates a distinct native lifetime.
+  (def kld-ptx-load ((d Mock) (name str) (bytes str) (dyn i64)) -> (pair k/PtxModule Mock)
+    (let* ((x (note d "ptx")) (h (fx+ (mock-next d) 1)))
+      (if (eq (mock-fault d) 'ptx) (cons (k/make-ptxmodule 0 0 -1 "failed\nnext") x)
+        (cons (k/make-ptxmodule h (+ h 10) (if (eq (mock-fault d) 'ptx-arity) 513 3) "")
+          (mock-with-next (mock-with-live x (put (mock-live x) h 'ptx)) h)))))
+  ;; PTX memory preparation is observable and can fail.
+  (def kld-ptx-prepare-smem ((d Mock) (entry int) (dyn i64)) -> (pair bool Mock)
+    (let ((valid (eq (get (mock-live d) (- entry 10)) 'ptx)))
+      (cons (and valid (not (eq (mock-fault d) 'smem))) (if valid (note d "smem") (bad d)))))
+  ;; Wrong-kind and double unloads are strict violations.
+  (def kld-ptx-unload ((d Mock) (h int)) -> (pair bool Mock)
+    (if (eq (get (mock-live d) h) 'ptx)
+      (if (eq (mock-fault d) 'captured) (cons nil (note d "capture busy"))
+        (cons t (mock-with-live (note d "unload") (del (mock-live d) h))))
+      (cons nil (bad d)))))
+;; Convenient wire load.
+(def- load ((d Mock) (tb k/KernelTable) (s str)) -> (k/KernelLoadOutcome Mock)
+  (k/kernel-load (blob d 7 s) (cfg) (cpu) tb (args "aln" "kernel" "7")))
+;; Every temp path must disappear, with no stale lock or native state violations.
+(def- clean ((d Mock)) -> bool (and (not (mock-locked d)) (fx= (calls d "violation") 0) (temps (map-keys (mock-files d)))))
+;; Temp filename scan is test-only, not a production table lookup.
+(def- temps ((xs (list str))) -> bool
+  (or (null xs) (and (not (s/contains (car xs) "/.tmp_")) (temps (cdr xs)))))
+;; Parser error shorthand.
+(def- parse-code ((a (list str))) -> str
+  (let ((p (k/parse-kernel-load a))) (if (eq (car p) 'ok) "ok" (k/kernelloaderror-code (cdr p)))))
+;; Wire boundaries and exact C error parity.
+(def- parser-tests () -> i64
+  (total (list
+    (check "short request" (equal (parse-code (list "aln")) "ERR_PARSE"))
+    (check "unknown kind" (equal (parse-code (args "bad" "k" "1")) "ERR_PARSE"))
+    (check "path name matches C length-only" (equal (parse-code (args "aln" "../k" "1")) "ok"))
+    (check "zero dimension" (equal (parse-code (list "aln" "k" "0" "1" "1" "0" "0" "1")) "ERR_INVALID_ARG"))
+    (check "u32 overflow" (equal (parse-code (list "aln" "k" "4294967296" "1" "1" "0" "0" "1")) "ERR_INVALID_ARG"))
+    (check "negative smem" (equal (parse-code (list "aln" "k" "1" "1" "1" "-1" "0" "1")) "ERR_INVALID_ARG"))
+    (check "u64 blob max" (equal (parse-code (args "aln" "k" "18446744073709551615")) "ok"))
+    (check "u64 blob overflow" (equal (parse-code (args "aln" "k" "18446744073709551616")) "ERR_PARSE"))
+    (check "self alias" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "1" "2:2" "1")) "ERR_PARSE"))
+    (check "duplicate alias matches C" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "2" "0:1" "0:1" "1")) "ok"))
+    (check "nonPTX DYN_SMEM zero" (equal (parse-code (append (args "aln" "k" "1") (list "DYN_SMEM=0"))) "ERR_UNSUPPORTED"))
+    (check "PTX DYN_SMEM zero" (equal (parse-code (append (args "ptx" "k" "1") (list "DYN_SMEM=0"))) "ok"))
+    (check "dynamic overflow" (equal (parse-code (append (args "ptx" "k" "1") (list "DYN_SMEM=4294967296"))) "ERR_INVALID_ARG")))))
+;; No policy refusal consumes a blob; CPU loads remain legal during CUDA capture.
+(def- gate-tests () -> i64
+  (let* ((d (blob (mock) 7 (source "a")))
+         (p (k/kernel-load d (cfg) (k/make-kernelsession 1 "cpu" t nil nil) (k/kernel-table-empty) nil))
+         (z (k/kernel-load d (cfg) (k/make-kernelsession 0 "cpu" nil nil nil) (k/kernel-table-empty) nil))
+         (gpu (k/kernel-load d (cfg) (cpu) (k/kernel-table-empty) (args "ptx" "k" "7")))
+         (cap (k/kernel-load d (cfg) (k/make-kernelsession 2 "cuda" nil t t) (k/kernel-table-empty) (args "ptx" "k" "7")))
+         (aln (k/kernel-load d (cfg) (k/make-kernelsession 2 "cuda" nil t t) (k/kernel-table-empty) (args "aln" "k" "7")))
+         (c11 (k/kernel-load d (cfg) (cpu) (k/kernel-table-empty) (args "c11" "k" "7"))))
+    (total (list (check "poisoned first" (equal (code p) "ERR_SESSION_POISONED"))
+      (check "zero first" (equal (code z) "ERR_INVALID_ARG")) (check "ERR_NO_CUDA exact" (equal (code gpu) "ERR_NO_CUDA"))
+      (check "PTX capture" (equal (code cap) "ERR_CAPTURE")) (check "cpu malformed ptx blob" (equal (code (k/kernel-load (mock) (cfg) (cpu) (k/kernel-table-empty) (args "ptx" "k" "not-a-blob"))) "ERR_NO_CUDA"))
+      (check "cpu malformed ptx bytes blob" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu) (k/kernel-table-empty)
+        (k/make-kernelrequest "ptx" "k" 1 1 1 0 0 nil -1) "ptx")) "ERR_NO_CUDA"))
+      (check "large dimension is invalid argument" (equal (code (k/kernel-load (mock) (cfg) (cpu) (k/kernel-table-empty)
+        (list "aln" "k" "100000000000" "1" "1" "0" "0" "7"))) "ERR_INVALID_ARG"))
+      (check "nul compiler path rejected" (equal (code (k/kernel-load (mock)
+        (k/kernelloadconfig-with-compiler (cfg) (cat "/compiler" (bytes-byte 0))) (cpu) (k/kernel-table-empty) (args "aln" "k" "7"))) "ERR_INTERNAL"))
+      (check "aln capture permitted" (equal (code aln) "ok"))
+      (check "c11 refusal" (equal (code c11) "ERR_UNSUPPORTED"))
+      (check "bytes CPU PTX refusal" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu)
+        (k/kernel-table-empty) (k/make-kernelrequest "ptx" "k" 1 1 1 0 0 nil 7) "ptx")) "ERR_NO_CUDA"))
+      (check "bytes PTX capture refusal" (equal (code (k/kernel-load-bytes (mock) (cfg)
+        (k/make-kernelsession 2 "cuda" nil t t) (k/kernel-table-empty)
+        (k/make-kernelrequest "ptx" "k" 1 1 1 0 0 nil 7) "ptx")) "ERR_CAPTURE"))
+      (check "bytes c11 refusal" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu)
+        (k/kernel-table-empty) (k/make-kernelrequest "c11" "k" 1 1 1 0 0 nil 7) "code")) "ERR_UNSUPPORTED"))
+      (check "policy preserves blobs" (and (fx= (calls (driver gpu) "blob") 0) (has (mock-blobs (driver cap)) 7)))))))
+;; Each malformed source is refused by wire and bytes before any compile/dlopen/arity call.
+(def- invalid-source ((s str)) -> i64
+  (let* ((r (k/make-kernelrequest "aln" "kernel" 32 1 1 0 0 nil 7))
+         (a (load (mock) (k/kernel-table-empty) s))
+         (b (k/kernel-load-bytes (mock) (cfg) (cpu) (k/kernel-table-empty) r s)))
+    (check "parsed ABI refusal parity" (and (equal (code a) "ERR_COMPILE") (equal (code b) "ERR_COMPILE")
+      (fx= (calls (driver a) "run") 0) (fx= (calls (driver b) "open") 0) (fx= (calls (driver b) "arity") 0)))))
+;; Adversarial whitespace, case, comments, dotted lists, duplicate and wrong export signatures.
+(def- source-tests () -> i64
+  (let ((s (source "a")))
+    (total (list
+      (check "valid block" (null (k/kernel-source-error (cfg) s)))
+      (check "valid eight-param grid" (null (k/kernel-source-error (cfg) (grid))))
+      (check "comments do not define exports" (null (k/kernel-source-error (cfg) (cat ";; export-c import extern-c\n" s))))
+      (check "string words do not trip gate" (null (k/kernel-source-error (cfg) (cat "(def words () -> str \"import export-c extern-c\")\n" s))))
+      (invalid-source (cat "( ImPoRt ; comment\n sh)\n" s))
+      (invalid-source (cat "( EXTERN-C x \"x\" () -> i32)\n" s))
+      (invalid-source (cat "(defmacro hidden () nil)\n" s))
+      (invalid-source (cat "(module wrapper " s ")"))
+      (invalid-source (cat "'(export-c \"alien_kernel_grid\" x () -> void)\n" s))
+      (invalid-source (s/replace-all s "(a u32)" "(a i32)"))
+      (invalid-source (s/replace-all s "(f u32)" ""))
+      (invalid-source (s/replace-all s "(p c-ptr)" "(p u64)"))
+      (invalid-source (s/replace-all s "-> void" "-> i32"))
+      (invalid-source (s/replace-all s "arity () -> i32" "arity ((x i32)) -> i32"))
+      (invalid-source (s/replace-all s "arity () -> i32" "arity () -> u32"))
+      (invalid-source (s/replace-all (grid) "(e u32) (p c-ptr)" "(e u32) (f u32) (p c-ptr)"))
+      (invalid-source (s/replace-all (grid) "range ((a u32)" "range ((a i32)"))
+      (invalid-source (s/replace-all (grid) "(err c-ptr)) -> void)" "(err c-ptr)) -> i32)"))
+      (check "parsed symbols fold case" (null (k/kernel-source-error (cfg)
+        (s/replace-all (s/replace-all s "export-c" "ExPoRt-C") "u32" "U32"))))
+      (check "bytes hard size cap" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu)
+        (k/kernel-table-empty) (k/make-kernelrequest "aln" "k" 1 1 1 0 0 nil 1)
+        (s/repeat "x" 16777217))) "ERR_COMPILE"))
+      (invalid-source (cat s "(export-c \"alien_kernel_block\" block () -> void)"))
+      (invalid-source (cat s "(export-c \"alien_lib_shutdown\" arity () -> i32)"))
+      (invalid-source (cat s "(export-c . bad)"))
+      (invalid-source (cat s "(def hidden () -> any (ExPoRt-C \"alien_kernel_grid\" hidden () -> void))"))
+      (invalid-source (cat s "(def hidden () -> any (DeFmAcRo synth (x) x))"))
+      (check "quoted declarations are data" (null (k/kernel-source-error (cfg) (cat s "(def data () -> any '(import x))")))) (invalid-source (cat s "("))
+      (invalid-source (cat s (bytes-byte 0))) (invalid-source "")
+      (check "max source config bound" (equal (code (k/kernel-load-bytes (mock)
+        (k/kernelloadconfig-with-max-aln-bytes (cfg) 32) (cpu) (k/kernel-table-empty)
+        (k/make-kernelrequest "aln" "k" 1 1 1 0 0 nil 1) s)) "ERR_COMPILE"))
+      (check "bytes dimensions fully validated" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu)
+        (k/kernel-table-empty) (k/make-kernelrequest "aln" "k" 0 1 1 0 0 nil 1) s)) "ERR_INVALID_ARG"))
+      (check "bytes aliases fully validated" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu)
+        (k/kernel-table-empty) (k/make-kernelrequest "aln" "k" 1 1 1 0 0 (list (cons 2 2)) 1) s)) "ERR_PARSE"))))))
+;; Declared grid resolution is required even after successful signature validation.
+(def- grid-tests () -> i64
+  (let* ((bad (load (mock) (k/kernel-table-empty) (grid)))
+         (good (load (mock-with-fault (mock) 'has-grid) (k/kernel-table-empty) (grid)))
+         (closed (k/kernel-table-close (driver good) (table good))))
+    (total (list (check "missing declared grid refused and closed" (and (equal (code bad) "ERR_COMPILE")
+      (fx= (len (mock-live (driver bad))) 0) (clean (driver bad))))
+      (check "exact grid accepted" (equal (code good) "ok"))
+      (check "grid close clean" (and (fx= (len (mock-live (cdr closed))) 0) (clean (cdr closed))))))))
+;; Stale output names belong to someone else, so refusal must preserve them exactly.
+(def- stale-temp ((suffix str)) -> i64
+  (let* ((path (cat "/cache/.tmp_mock_1." suffix)) (o (load (file (mock) path "old") (k/kernel-table-empty) (source "stale"))))
+    (total (list (check (cat "stale refused " suffix) (equal (code o) "ERR_COMPILE"))
+      (check "stale bytes preserved" (equal (get (mock-files (driver o)) path) "old"))
+      (check "own source cleaned" (not (has (mock-files (driver o)) "/cache/.tmp_mock_1.aln")))
+      (check "stale never compiled" (fx= (calls (driver o) "run") 0))
+      (check "stale lock released" (and (not (mock-locked (driver o))) (fx= (calls (driver o) "violation") 0)))))))
+;; Session close routes each lifetime once and preserves busy entry generations/refcounts.
+(def- mixed-tests () -> i64
+  (let* ((a (load (mock) (k/kernel-table-empty) (source "mixed")))
+         (b (load (driver a) (table a) (source "mixed")))
+         (p (k/kernel-load (blob (driver b) 7 "ptx") (cfg) (cuda) (table b) (args "ptx" "gpu" "7")))
+         (busy (k/kernel-table-close (mock-with-fault (driver p) 'busy) (table p)))
+         (end (k/kernel-table-close (mock-with-fault (cdr busy) 'none) (car busy))))
+    (total (list (check "mixed live kinds" (fx= (len (k/kerneltable-kernels (table p))) 2))
+      (check "busy CPU retained" (fx= (len (k/kerneltable-kernels (car busy))) 1))
+      (check "busy refs retained" (equal (get (k/kerneltable-refs (car busy)) 1) 2))
+      (check "PTX unloaded once" (fx= (calls (cdr busy) "unload") 1))
+      (check "busy CPU never closed" (fx= (calls (cdr busy) "close") 0))
+      (check "retry closes all references" (and (fx= (len (k/kerneltable-kernels (car end))) 0) (fx= (len (mock-live (cdr end))) 0)))
+      (check "mixed close routed once" (and (fx= (calls (cdr end) "close") 1) (fx= (calls (cdr end) "unload") 1) (clean (cdr end))))))))
+;; The loader retains the original launch/alias/source metadata contract.
+(def- metadata-tests () -> i64
+  (let* ((src (s/replace-all (source "metadata") "(def arity () -> i64 1)" "(def arity () -> i64 3)"))
+         (o (k/kernel-load (blob (mock-with-arity (mock) 3) 7 src) (cfg) (cpu) (k/kernel-table-empty)
+           (list "aln" "meta" "4" "2" "1" "16" "1" "0:1" "7")))
+         (found (k/kernel-table-find (table o) 1)) (v (if (null found) (error (k/kernel-load-reply o)) found))
+         (end (k/kernel-free (driver o) (table o) 1)))
+    (total (list (check "launch dims retained" (and (fx= (k/loadedkernel-bx v) 4) (fx= (k/loadedkernel-by v) 2) (fx= (k/loadedkernel-bz v) 1)))
+      (check "smem retained" (fx= (k/loadedkernel-smem v) 16))
+      (check "aliases retained" (equal (k/loadedkernel-aliases v) (list (cons 0 1))))
+      (check "source hash retained" (equal (k/loadedkernel-code-sha v) (hash src)))
+      (check "cache key retained" (equal (k/loadedkernel-cache-key v) (k/kernel-cache-key (cfg) "aln" src)))
+      (check "parameter count retained" (fx= (k/loadedkernel-nparams v) 3))
+      (check "metadata lifetime released" (and (equal (code end) "ok") (clean (driver end))))))))
+;; Each identity field independently prevents dedup; the compiled source still shares its cache.
+(def- identity-tests () -> i64
+  (let* ((src (source "identity")) (a (load (mock) (k/kernel-table-empty) src)))
+    (identity-rows a src (list
+        (list "aln" "kernel" "33" "1" "1" "0" "0" "8")
+        (list "aln" "kernel" "32" "2" "1" "0" "0" "8")
+        (list "aln" "kernel" "32" "1" "2" "0" "0" "8")
+        (list "aln" "kernel" "32" "1" "1" "16" "0" "8")
+        (list "aln" "kernel" "32" "1" "1" "0" "1" "0:1" "8")
+        (list "aln" "other" "32" "1" "1" "0" "0" "8")))))
+;; Each independent request starts from the same loaded snapshot, then releases both entries.
+(def- identity-rows ((a (k/KernelLoadOutcome Mock)) (src str) (rows (list (list str)))) -> i64
+  (if (null rows) 0
+    (let* ((b (k/kernel-load (blob (driver a) 8 src) (cfg) (cpu) (table a) (car rows)))
+           (closed (k/kernel-table-close (driver b) (table b))))
+      (fx+ (check "identity fields prevent dedup" (and (equal (code b) "ok")
+        (fx= (len (k/kerneltable-kernels (table b))) 2) (fx= (calls (driver b) "run") 1)
+        (fx= (len (k/kerneltable-kernels (car closed))) 0) (clean (cdr closed))))
+        (identity-rows a src (cdr rows))))))
+;; Fault matrix must release locks, temps and partial native handles.
+(def- fault-test ((fault sym)) -> i64
+  (let ((o (load (mock-with-fault (mock) fault) (k/kernel-table-empty) (source "fault"))))
+    (check (cat "failure cleanup " (str fault)) (and (equal (code o) "ERR_COMPILE") (clean (driver o))
+      (fx= (len (k/kerneltable-kernels (table o))) 0) (fx= (len (mock-live (driver o))) 0)))))
+;; Maps all independent failure points.
+(def- faults ((xs (list sym))) -> (list i64)
+  (if (null xs) nil (cons (fault-test (car xs)) (faults (cdr xs)))))
+;; Cache publication, dedup ownership, stale generations and busy teardown recovery.
+(def- lifecycle-tests () -> i64
+  (let* ((a (load (mock) (k/kernel-table-empty) (source "a")))
+         (b (load (driver a) (table a) (source "a")))
+         (one (k/kernel-free (driver b) (table b) 1))
+         (busy (k/kernel-free (mock-with-fault (driver one) 'busy) (table one) 1))
+         (end (k/kernel-free (mock-with-fault (driver busy) 'none) (table busy) 1))
+         (again (k/kernel-free (driver end) (table end) 1))
+         (new (load (driver end) (table end) (source "a")))
+         (stale (k/kernel-free (driver new) (table new) 1))
+         (full (k/kernel-load (blob (driver new) 7 (source "b")) (k/kernelloadconfig-with-max-kernels (cfg) 2)
+                 (cpu) (table new) (args "aln" "kernel" "7")))
+         (closed (k/kernel-table-close (driver new) (table new))))
+    (total (list (check "compile succeeds" (equal (k/kernel-load-reply a) "OK 1"))
+      (check "wire frame" (equal (k/kernel-load-wire-reply a 42) "OK 42 1\n"))
+      (check "miss verifies after publication" (fx= (calls (driver a) "verify") 2))
+      (check "dedup reference" (equal (k/kernel-load-reply b) "OK 1"))
+      (check "fingerprint before dedup" (fx= (calls (driver b) "fingerprint") 3))
+      (check "dedup no recompile" (fx= (calls (driver b) "run") 1))
+      (check "first free retains entry" (not (null (k/kernel-table-find (table one) 1))))
+      (check "first free no close" (fx= (calls (driver one) "close") 0))
+      (check "busy shutdown retained" (and (equal (code busy) "ERR_BUSY") (not (null (k/kernel-table-find (table busy) 1)))))
+      (check "final free releases" (and (equal (code end) "ok") (fx= (calls (driver end) "shutdown") 1) (fx= (calls (driver end) "close") 1)))
+      (check "double free rejected" (equal (code again) "ERR_INVALID_ARG"))
+      (check "new generation" (equal (k/kernel-load-reply new) "OK 2"))
+      (check "old generation never resurrects" (equal (code stale) "ERR_INVALID_ARG"))
+      (check "capacity bound" (equal (code full) "ERR_LIMIT"))
+      (check "cache hit no recompile" (fx= (calls (driver new) "run") 1))
+      (check "close all ownership" (and (fx= (len (k/kerneltable-kernels (car closed))) 0) (fx= (len (mock-live (cdr closed))) 0)))
+      (check "strict driver clean" (clean (cdr closed)))
+      (check "table uses maps" (and (mapp (k/kerneltable-kernels (table new))) (mapp (k/kerneltable-index (table new))) (mapp (k/kerneltable-refs (table new)))))
+      (check "timeout diagnostic" (s/contains (k/kernelloadoutcome-message (load (mock-with-fault (mock) 'timeout) (k/kernel-table-empty) (source "timeout"))) "timed out"))))))
+;; Strict mock negative controls prove it actually rejects unsafe driver operations.
+(def- mock-tests () -> i64
+  (let* (((zero int) 0) ((token int) 99)
+         (o (k/kld-dlopen (mock) "/cache/unverified.so")) (s (k/kld-dlsym (mock) zero "x"))
+         (u (k/kld-unlock (mock) token)) (f (k/kld-dlclose (mock) zero)) (p (k/kld-ptx-unload (mock) zero))
+         (a (k/kld-call-arity (mock) token)) (m (k/kld-ptx-prepare-smem (mock) token 1)))
+    (check "strict mock detects abuses" (and (fx= (calls (cdr o) "violation") 1) (fx= (calls (cdr s) "violation") 1)
+      (fx= (calls (cdr u) "violation") 1) (fx= (calls (cdr f) "violation") 1) (fx= (calls (cdr p) "violation") 1)
+      (fx= (car a) -1) (fx= (calls (cdr a) "violation") 1) (not (car m)) (fx= (calls (cdr m) "violation") 1)))))
+;; Captured PTX modules keep ownership until the driver releases its capture lease.
+(def- captured-tests () -> i64
+  (let* ((a (k/kernel-load (blob (mock) 7 "ptx") (cfg) (cuda) (k/kernel-table-empty) (args "ptx" "k" "7")))
+         (busy (k/kernel-free (mock-with-fault (driver a) 'captured) (table a) 1))
+         (end (k/kernel-free (mock-with-fault (driver busy) 'none) (table busy) 1)))
+    (total (list (check "captured PTX free refused" (and (equal (code busy) "ERR_BUSY") (fx= (len (k/kerneltable-kernels (table busy))) 1)))
+      (check "released PTX capture frees" (and (equal (code end) "ok") (fx= (calls (driver end) "unload") 1) (clean (driver end))))))))
+;; PTX dedup memory opt-in and error paths.
+(def- ptx-tests () -> i64
+  (let* ((a (k/kernel-load (blob (mock) 7 "ptx") (cfg) (cuda) (k/kernel-table-empty) (args "ptx" "k" "7")))
+         (b (k/kernel-load (blob (driver a) 8 "ptx") (cfg) (cuda) (table a) (append (args "ptx" "k" "8") (list "DYN_SMEM=128"))))
+         (f (k/kernel-load (blob (mock-with-fault (mock) 'ptx-arity) 7 "ptx") (cfg) (cuda) (k/kernel-table-empty) (args "ptx" "k" "7")))
+         (closed (k/kernel-table-close (driver b) (table b))))
+    (total (list (check "PTX loads" (equal (code a) "ok")) (check "PTX dedup" (equal (k/kernel-load-reply b) "OK 1"))
+      (check "PTX memory prepared" (and (fx= (calls (driver b) "smem") 1) (fx= (calls (driver b) "ptx") 1)))
+      (check "PTX bad arity released" (and (equal (code f) "ERR_COMPILE") (fx= (calls (driver f) "unload") 1)))
+      (check "PTX close no dlclose" (and (fx= (calls (cdr closed) "unload") 1) (fx= (calls (cdr closed) "close") 0)))))))
+;; Pure high-capacity exercise never compiles a source more than once.
+(def- map-loads ((d Mock) (tb k/KernelTable) (i i64) (n i64)) -> (k/KernelLoadOutcome Mock)
+  (let ((o (k/kernel-load (blob d 7 (source "large")) (cfg) (cpu) tb (args "aln" (cat "k" (str i)) "7"))))
+    (if (or (not (k/kernelloadoutcome-ok o)) (fx= i n)) o (map-loads (driver o) (table o) (fx+ i 1) n))))
+;; All slots are addressable by generation and indexed identity, with linear teardown only.
+(def- map-tests () -> i64
+  (let* ((o (map-loads (mock) (k/kernel-table-empty) 1 1500)) (closed (k/kernel-table-close (driver o) (table o))))
+    (total (list (check "1500 mapped kernels" (and (equal (code o) "ok") (fx= (len (k/kerneltable-kernels (table o))) 1500)))
+      (check "map lookup last generation" (not (null (k/kernel-table-find (table o) 1500))))
+      (check "map cache compiles once" (fx= (calls (driver o) "run") 1))
+      (check "map close releases 1500" (and (fx= (calls (cdr closed) "close") 1500) (clean (cdr closed))))))))
+;; Host fixture is Pure Alien, compiled separately because native FFI cannot live in --out-elf.
+;; Failure/timeout is fatal and the same host checks run in every outer compilation mode.
+(def- real-tests () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((where (sh/cwd)) (here (if (null where) (error "missing cwd") where)) (compiler (sh/getenv-or "ALIEN_BIN" (cat here "/build/alien")))
+         (dir (cat (sh/getenv-or "TMPDIR" "/tmp") "/kernel-load-suite-" (s/bytes-to-hex (sys-random-bytes 8))))
+         (_ (fd-mkdirat -100 dir 448)) (bin (cat dir "/host"))
+         (host-opt (sh/getenv-or "ALIEN_KERNEL_HOST_OPT" "-O2"))
+         (built (sh/exec-timeout 60 nil (list compiler host-opt "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln/submods"
+           "--file" "tests/ml/rt_aln/submods/kernel_load_host_fixture.aln" "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m") ""))
+         (ran (if (fx= (at built 0) 0) (sh/exec-timeout 180 (list (cons "ALIEN_BIN" compiler) (cons "ALIEN_KERNEL_TEST_DIR" dir) (cons "SHELLOPTS" "errexit:noclobber:monitor")) (list bin) "") built))
+         (parent (sh/getenv-or "TMPDIR" "/tmp")) (_pre (fd-unlinkat -100 "pwned" 0))
+         (hostile (cat parent "/kld-hostile-tmpdir-" (s/bytes-to-hex (sys-random-bytes 4)) "-a$(touch pwned)\"b\""))
+         (_hmade (if (and (fx= (at built 0) 0) (fx= (at ran 0) 0)) (fd-mkdirat -100 hostile 448) -1))
+         (ran2 (if (fx>= _hmade 0) (sh/exec-timeout 60 (list (cons "ALIEN_BIN" compiler) (cons "ALIEN_KERNEL_TEST_DIR" dir) (cons "SHELLOPTS" "errexit:noclobber:monitor") (cons "TMPDIR" hostile) (cons "ALIEN_KERNEL_TMPDIR_ONLY" "1")) (list bin) "") (vec 127 "" "hostile tmpdir setup failed")))
+         (_gone1 (fd-unlinkat -100 bin 0)) (_gone2 (fd-unlinkat -100 dir 512)) (_gone3 (if (fx>= _hmade 0) (fd-unlinkat -100 hostile 512) -1)))
+    (if (and (fx= (at ran 0) 0) (s/contains (at ran 1) "HOST_KERNEL_CHECKS="))
+      (if (and (fx= (at ran2 0) 0) (s/contains (at ran2 1) "HOST_KERNEL_CHECKS=") (equal (fd-fstatat -100 "pwned" 1) -2))
+        (progn (print (s/rstrip-nl (at ran 1))) (print (s/rstrip-nl (at ran2 1))) (fx+ (host-count (s/split-lines (at ran 1))) (host-count (s/split-lines (at ran2 1)))))
+        (error (cat "FAIL hostile TMPDIR fixture rc=" (str (at ran2 0)) "\n" (at ran2 1) (at ran2 2))))
+      (error (cat "FAIL real host fixture rc=" (str (at ran 0)) "\n" (at ran 1) (at ran 2))))))
+;; Exact child check count is included in the final total.
+(def- host-count ((lines (list str))) -> i64
+  (cond ((null lines) (error "missing host check count"))
+        ((s/starts-with (car lines) "HOST_KERNEL_CHECKS=") (let ((n (s/parse-pos-int (sub (car lines) 19 (len (car lines)))))) (if (null n) (error "invalid host count") n)))
+        (t (host-count (cdr lines)))))
+;; Every cache-key field is checked independently, not merely a changed compiler label.
+(def- key-tests () -> i64
+  (let* ((c (cfg)) (src (source "key")) (base (k/kernel-cache-key c "aln" src)))
+    (total (list (check "cache key deterministic" (equal base (k/kernel-cache-key c "aln" src)))
+      (check "cache key digest" (fx= (len base) 64))
+      (check "toolchain key binding" (not (equal base (k/kernel-cache-key (k/kernelloadconfig-with-compiler-fingerprint c "tools-b") "aln" src))))
+      (check "ISA key binding" (not (equal base (k/kernel-cache-key (k/kernelloadconfig-with-host-isa c "isa-b") "aln" src))))
+      (check "optimization key binding" (not (equal base (k/kernel-cache-key (k/kernelloadconfig-with-opt-level c "-O1") "aln" src))))
+      (check "kind key binding" (not (equal base (k/kernel-cache-key c "ptx" src))))
+      (check "source key binding" (not (equal base (k/kernel-cache-key c "aln" (source "other")))))))))
+;; Complexity is structural as well as exercised at capacity: hot paths never enumerate maps.
+;; This checks actual production definitions, not a second shadow implementation.
+(def- definition ((forms any) (name sym)) -> any
+  (cond ((null forms) nil)
+    ((and (pairp (car forms)) (or (eq (nth 1 (car forms)) name)
+      (and (pairp (nth 1 (car forms))) (eq (car (nth 1 (car forms))) name)))) (car forms))
+    (t (definition (cdr forms) name))))
+;; Detect an enumeration primitive anywhere in a production hot-path form.
+(def- enumerates ((form any)) -> bool
+  (cond ((eq form 'map-keys) t) ((eq form 'map-fold) t)
+    ((pairp form) (or (enumerates (car form)) (enumerates (cdr form)))) (t nil)))
+;; Six actual hot-path definitions remain bounded-depth HAMT operations.
+(def- complexity-tests () -> i64 !fs-ro
+  (let ((forms (cdr (cdr (car (parse-lisp (read-file "ext/ml/rt_aln/submods/submods_kernel_load.aln")))))))
+    (total (complexity-forms forms (list 'kernel-table-find 'dispatch 'kernel-free 'commit 'retain 'identity)))))
+;; Missing definitions or newly introduced full-table enumeration fail closed.
+(def- complexity-forms ((forms any) (names (list sym))) -> (list i64)
+  (if (null names) nil
+    (let ((form (definition forms (car names))))
+      (cons (check (cat "O(1) hot path " (str (car names))) (and (not (null form)) (not (enumerates form))))
+        (complexity-forms forms (cdr names))))))
+;; The real I/O regression verifies content; this structural assertion separately pins the bound.
+(def- bounded-chunk ((form any)) -> bool
+  (and (pairp form) (or (and (eq (car form) 'less) (eq (nth 1 form) 65536))
+    (bounded-chunk (car form)) (bounded-chunk (cdr form)))))
+;; Actual file reads additionally retain no-follow, nonblocking and regular-only open flags.
+(def- safe-source-open ((form any)) -> bool
+  (and (pairp form) (or (and (eq (car form) 'fd-open) (eq (nth 1 form) 'path) (eq (nth 2 form) 448))
+    (safe-source-open (car form)) (safe-source-open (cdr form)))))
+;; Private cache objects keep no-follow/nonblocking/regular-only flags even after lstat.
+(def- safe-cache-open ((form any)) -> bool
+  (and (pairp form) (or (and (eq (car form) 'fd-openat) (eq (nth 3 form) 448))
+    (safe-cache-open (car form)) (safe-cache-open (cdr form)))))
+;; Post-link deadline needs a third clock read after link, not just start/stop.
+(def- clock-count ((form any)) -> i64
+  (cond ((null form) 0)
+        ((eq form 'clock-ns) 1)
+        ((pairp form) (fx+ (clock-count (car form)) (clock-count (cdr form))))
+        (t 0)))
+;; Exact post-link final rc call: cc presence, both codes, then elapsed/total/span.
+(def- final-rc-exact ((form any)) -> bool
+  (cond ((null form) nil)
+    ((and (pairp form) (eq (car form) 'kernel-host-final-rc))
+      (and (equal (nth 1 form) (list 'not (list 'null 'cc)))
+        (equal (nth 2 form) (list 'at 'compiled 0)) (equal (nth 3 form) (list 'at 'linked 0))
+        (eq (nth 4 form) 'elapsed-ns) (eq (nth 5 form) 'total-ns)
+        (equal (nth 6 form) (list 'fx- 'end 'start))))
+    ((pairp form) (or (final-rc-exact (car form)) (final-rc-exact (cdr form))))
+    (t nil)))
+;; Deadline total is exactly seconds times one billion nanoseconds, not doubled.
+(def- total-ns-exact ((form any)) -> bool
+  (cond ((null form) nil)
+    ((and (pairp form) (pairp (car form)) (eq (car (car form)) 'total-ns))
+      (equal (nth 1 (car form)) (list 'fx* 'seconds 1000000000)))
+    ((pairp form) (or (total-ns-exact (car form)) (total-ns-exact (cdr form))))
+    (t nil)))
+;; Source/object and tool reads, and writes, each retain a 64 KiB chunk bound.
+(def- chunk-tests () -> i64 !fs-ro
+  (let ((forms (cdr (cdr (car (parse-lisp (read-file "ext/ml/rt_aln/submods/submods_kernel_load_host.aln")))))))
+    (total (list (check "safe nonblocking regular open" (safe-source-open (definition forms 'kernel-host-read-regular)))
+      (check "safe private cache open" (safe-cache-open (definition forms 'open-private)))
+      (check "bounded object chunks" (bounded-chunk (definition forms 'read-chunks)))
+      (check "bounded tool hash chunks" (bounded-chunk (definition forms 'hash-chunks)))
+      (check "bounded source writes" (bounded-chunk (definition forms 'write-chunks)))
+      (check "post-link deadline clock" (fx>= (clock-count (definition forms 'compile-and-link)) 3))
+      (check "post-link final rc exact call" (and (final-rc-exact (definition forms 'compile-and-link))
+        (total-ns-exact (definition forms 'compile-and-link))))))))
+;; Wire parity: names, aliases, dims and shared-memory bounds match C exactly.
+(def- parity-tests () -> i64
+  (let* ((src (source "parity"))
+         (ok-names (list "$x" "my.kernel" "a-b" "9abc" "../k" (s/repeat "a" 127)))
+         (bad-names (list "" (s/repeat "a" 128) (s/repeat "b" 200)))
+         (poisoned (k/make-kernelsession 1 "cpu" t nil nil))
+         (cap (k/make-kernelsession 2 "cuda" nil t t))
+         (cuda-ok (k/make-kernelsession 2 "cuda" nil nil t)))
+    (fx+ (fx+ (total (list
+      (check "dollar name parse" (equal (parse-code (args "aln" "$x" "1")) "ok"))
+      (check "dot name parse" (equal (parse-code (args "aln" "my.kernel" "1")) "ok"))
+      (check "dash name parse" (equal (parse-code (args "aln" "a-b" "1")) "ok"))
+      (check "digit lead parse" (equal (parse-code (args "aln" "9abc" "1")) "ok"))
+      (check "127 name parse" (equal (parse-code (args "aln" (s/repeat "a" 127) "1")) "ok"))
+      (check "128 name deferred to gate" (equal (parse-code (args "aln" (s/repeat "a" 128) "1")) "ok"))
+      (check "empty name deferred to gate" (equal (parse-code (args "aln" "" "1")) "ok"))
+      (check "127 name loads" (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) (cpu) (k/kernel-table-empty) (args "aln" (s/repeat "a" 127) "7"))) "ok"))
+      (check "128 name invalid" (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) (cpu) (k/kernel-table-empty) (args "aln" (s/repeat "a" 128) "7"))) "ERR_INVALID"))
+      (check "empty name invalid" (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) (cpu) (k/kernel-table-empty) (args "aln" "" "7"))) "ERR_INVALID"))
+      (check "dollar name loads" (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) (cpu) (k/kernel-table-empty) (args "aln" "$x" "7"))) "ok"))
+      (check "dot name loads" (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) (cpu) (k/kernel-table-empty) (args "aln" "my.kernel" "7"))) "ok"))
+      (check "dash name loads" (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) (cpu) (k/kernel-table-empty) (args "aln" "a-b" "7"))) "ok"))
+      (check "digit lead loads" (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) (cpu) (k/kernel-table-empty) (args "aln" "9abc" "7"))) "ok"))
+      (check "alias 63 ok" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "1" "63:62" "1")) "ok"))
+      (check "alias 64 left err" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "1" "64:0" "1")) "ERR_PARSE"))
+      (check "alias 64 right err" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "1" "0:64" "1")) "ERR_PARSE"))
+      (check "alias repeat twice ok" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "2" "0:1" "0:1" "1")) "ok"))
+      (check "alias repeat thrice ok" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "3" "0:1" "0:1" "0:1" "1")) "ok"))
+      (check "2^63 dims parse err" (equal (parse-code (list "aln" "k" "9223372036854775808" "1" "1" "0" "0" "1")) "ERR_PARSE"))
+      (check "2^63 smem parse err" (equal (parse-code (list "aln" "k" "1" "1" "1" "9223372036854775808" "0" "1")) "ERR_PARSE"))
+      (check "smem u32 max ok" (equal (parse-code (list "aln" "k" "1" "1" "1" "4294967295" "0" "1")) "ok"))
+      (check "smem u32 overflow arg" (equal (parse-code (list "aln" "k" "1" "1" "1" "4294967296" "0" "1")) "ERR_INVALID_ARG"))
+      (check "dyn u32 max ok" (equal (parse-code (append (args "ptx" "k" "1") (list "DYN_SMEM=4294967295"))) "ok"))
+      (check "dyn u32 overflow arg" (equal (parse-code (append (args "ptx" "k" "1") (list "DYN_SMEM=4294967296"))) "ERR_INVALID_ARG"))
+      (check "bad name capture wins" (equal (code (k/kernel-load (blob (mock) 7 "ptx") (cfg) cap (k/kernel-table-empty) (args "ptx" "" "7"))) "ERR_CAPTURE"))
+      (check "bad name oversize capture wins" (equal (code (k/kernel-load (blob (mock) 7 "ptx") (cfg) cap (k/kernel-table-empty) (args "ptx" (s/repeat "a" 128) "7"))) "ERR_CAPTURE"))
+      (check "bad name before cuda" (equal (code (k/kernel-load (blob (mock) 7 "ptx") (cfg) (cpu) (k/kernel-table-empty) (args "ptx" "" "7"))) "ERR_INVALID"))
+      (check "bad blob capture wins" (equal (code (k/kernel-load (mock) (cfg) cap (k/kernel-table-empty) (args "ptx" "k" "not-a-blob"))) "ERR_CAPTURE"))
+      (check "bad blob after name" (equal (code (k/kernel-load (mock) (cfg) cuda-ok (k/kernel-table-empty) (args "ptx" "" "not-a-blob"))) "ERR_INVALID"))
+      (check "poison before name" (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) poisoned (k/kernel-table-empty) (args "aln" "" "7"))) "ERR_SESSION_POISONED"))
+      (check "poison before capture" (equal (code (k/kernel-load (blob (mock) 7 "ptx") (cfg) (k/make-kernelsession 2 "cuda" t t t) (k/kernel-table-empty) (args "ptx" "k" "7"))) "ERR_SESSION_POISONED"))
+      (check "bytes bad name invalid" (equal (code (k/kernel-load-bytes (mock) (cfg) (cpu) (k/kernel-table-empty) (k/make-kernelrequest "aln" "" 1 1 1 0 0 nil 1) src)) "ERR_INVALID"))
+      (check "bytes bad name capture wins" (equal (code (k/kernel-load-bytes (mock) (cfg) cap (k/kernel-table-empty) (k/make-kernelrequest "ptx" "" 1 1 1 0 0 nil 1) "ptx")) "ERR_CAPTURE"))
+      )) (total (parity-names ok-names src))) (total (parity-names bad-names src)))))
+;; Loads every name against fresh mock state and checks the gate result.
+(def- parity-names ((names (list str)) (src str)) -> (list i64)
+  (if (null names) nil
+    (cons (check (cat "name load parity " (if (fx> (len (car names)) 20) "long" (car names)))
+      (equal (code (k/kernel-load (blob (mock) 7 src) (cfg) (cpu) (k/kernel-table-empty) (args "aln" (car names) "7")))
+        (if (and (fx> (len (car names)) 0) (fx< (len (car names)) 128)) "ok" "ERR_INVALID")))
+      (parity-names (cdr names) src))))
+;; N fx+ nest without reusing substring scans.
+(def- nest-expr ((n i64)) -> str (if (fx= n 0) "0" (cat "(fx+ 1 " (nest-expr (fx- n 1)) ")")))
+;; Valid kernel carrying an N-deep expression after the standard ABI.
+(def- nested-src ((s str) (n i64)) -> str (cat s "(def deep () -> i64 " (nest-expr n) ")\n"))
+;; Nesting counts actual levels once, so 33 compiles while 100 is refused.
+(def- depth-tests () -> i64
+  (let* ((s (source "depth")) (ok (nested-src s 33)) (bad (nested-src s 100))
+         (ok-load (load (mock) (k/kernel-table-empty) ok))
+         (bad-load (load (mock) (k/kernel-table-empty) bad)))
+    (total (list
+      (check "33 nested fx+ accepted" (null (k/kernel-source-error (cfg) ok)))
+      (check "33 nested fx+ loads" (equal (code ok-load) "ok"))
+      (check "100 nested fx+ refused" (not (null (k/kernel-source-error (cfg) bad))))
+      (check "100 nested fx+ never compiles" (fx= (calls (driver bad-load) "run") 0))))))
+;; Source hardening: depth limit, declaration words as variables, mutation guards.
+(def- hardening-tests () -> i64 !fs-ro
+  (let ((s (source "hard")))
+    (total (list
+      (check "deep nesting refused" (not (null (k/kernel-source-error (cfg)
+        (cat s "(def deep () -> i64 " (s/repeat "(" 5000) (s/repeat ")" 5000) ")")))))
+      (check "module variable accepted" (null (k/kernel-source-error (cfg)
+        (cat s "(def use-names ((module i64) (include i64) (macro i64)) -> i64 (fx+ (fx+ module include) macro))"))))
+      (check "module call arg accepted" (null (k/kernel-source-error (cfg)
+        (cat s "(def inner ((x i64)) -> i64 x)\n(def use-arg ((module i64) (include i64) (macro i64)) -> i64 (fx+ (inner module) (fx+ (inner include) (inner macro))))"))))
+      (check "nested import still refused" (not (null (k/kernel-source-error (cfg)
+        (cat s "(def bad () -> i64 (import sh))")))))
+      (check "nested module still refused" (not (null (k/kernel-source-error (cfg)
+        (cat s "(def bad () -> i64 (module foo bar))"))))) (mutation-tests)))))
+;; Mutation guards: sidecar, alias and shared-memory bounds must hold exactly.
+;; Host linker deadline and lock behaviors run in the real fixture via real-tests.
+(def- mutation-tests () -> i64 !fs-ro
+  (let* ((src (source "mut")) (key (k/kernel-cache-key (cfg) "aln" src))
+         (base (cat "/cache/k_" key)) (so (cat base ".so")) (shaf (cat base ".sha"))
+         (planted (file (file (mock) so "bogus") shaf "deadbeef\n"))
+         (o (load planted (k/kernel-table-empty) src)))
+    (total (list
+      (check "tampered sidecar recompiles" (and (equal (code o) "ok") (fx= (calls (driver o) "run") 1)))
+      (check "smem max mutation" (equal (parse-code (list "aln" "k" "1" "1" "1" "4294967295" "0" "1")) "ok"))
+      (check "alias 64 mutation" (equal (parse-code (list "aln" "k" "1" "1" "1" "0" "1" "64:1" "1")) "ERR_PARSE"))))))
+;; Full suite entry, shared by all requested modes.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((n (total (list (parser-tests) (gate-tests) (source-tests) (key-tests) (complexity-tests) (chunk-tests) (grid-tests) (mixed-tests) (metadata-tests) (identity-tests)
+    (stale-temp "so") (stale-temp "sha") (stale-temp "so.o")
+    (total (faults (list 'fingerprint 'upgrade 'lock 'insecure 'token 'write 'side 'compile 'timeout 'sha 'rename-so 'rename-sha 'open 'block 'nparams)))
+    (fault-test-arity) (lifecycle-tests) (mock-tests) (ptx-tests) (captured-tests) (map-tests) (parity-tests) (hardening-tests) (depth-tests) (real-tests)))))
+    (print (cat "[OK] submods_kernel_load checks=" (str n))) 0))
+;; Out-of-range nparams must close the loaded native library exactly once.
+(def- fault-test-arity () -> i64
+  (let ((o (load (mock-with-arity (mock) 65) (k/kernel-table-empty) (source "arity"))))
+    (total (list (check "nparams above 64" (and (equal (code o) "ERR_COMPILE") (fx= (calls (driver o) "close") 1) (clean (driver o))))
+      (check "negative nparams" (equal (code (load (mock-with-arity (mock) -1)
+        (k/kernel-table-empty) (source "negative"))) "ERR_COMPILE"))))))
+;; alien-run must actually execute the test rather than exit without calling main.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (main))
