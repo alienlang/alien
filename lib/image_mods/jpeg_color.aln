@@ -1,10 +1,11 @@
 ;;; lib/jpeg_color.aln -- JPEG EXIF APP1 parser, libjpeg-exact fancy upsampling, and YCbCr/CMYK/YCCK color conversion
 ;;; Internal shard imported by jpeg, jpeg_scan, jpeg_thumb, and media_tile; compiles with --caps none --strict-types.
 ;;; Reads 4-pixels-per-i32 packed component planes, uses static RO-data clamp768 + 2 packed YCbCr lookup tables,
-;;; unrolled x8 4:2:0 / x8 4:2:2 / x4 4:4:4 / x4 gray kernels with 6-byte packed strbuf writes and native u8-vec-copy-str.
+;;; SIMD row kernels for gray, 4:4:4, 4:2:2 and 4:2:0, and row-at-a-time upsampling and packing for every other sampling
+;;; ratio, RGB, CMYK and YCCK.
 
 (module jpeg_color
-  (export parse-exif-orientation YccTabs make-ycc-tabs pick-color-mode
+  (export parse-exif-orientation YccTabs make-ycc-tabs empty-ycc-tabs pick-color-mode
           render-color-strip-window render-color-strip-u8 concat-str-strips concat-u8-strips
           assemble-jpeg-image decode-420-r5-direct decode-420-r5-direct-work
           decode-444-r5-direct-work decode-422-r5-direct-work decode-gray-r5-direct-work
@@ -21,7 +22,7 @@
   (import jpeg_color_r5 :as r5)
   (import jpeg_color_prog :as jcp)
 
-  ;; Smaller of two fixnums (a private copy: upsample-px calls it out of line, where the exported ops/imin would add entry guards).
+  ;; Smaller of two fixnums (a private copy: the exported ops/imin would add entry guards).
   (def- imin ((a i64) (b i64)) -> i64
     (if (fx< a b) a b))
 
@@ -87,12 +88,9 @@
   (def make-ycc-tabs () -> YccTabs
     (make-ycctabs (fill-crt (i64-vec-make 256 0) 0) (fill-cbt (i64-vec-make 256 0) 0) (clamp768)))
 
-  ;; Reads one unsigned pixel byte (0..255) from a 4-px-per-i32 packed plane (non-inlined to keep upsample-px compact).
-  (def- px-at ((plane i32-vec) (stride4 i64) (ybase i64) (x i64) (y i64)) -> i64
-    (if (fx< (i32-vec-len plane) 0)
-      (px-at plane stride4 ybase x y)
-      (let ((w (i32-vec-ref plane (fx+ (fx* (fx- y ybase) stride4) (fxshr x 2)))))
-        (fxand (fxshr w (fxshl (fxand x 3) 3)) 255))))
+  ;; Empty tables for the tabs argument of the strip renderers, which no longer read it.
+  (def empty-ycc-tabs () -> YccTabs
+    (let ((none (i64-vec-make 0 0))) (make-ycctabs none none "")))
 
   ;; Computes neighbor chroma row index for vertical 2x fancy upsampling (clamped to [0, ch-1]).
   (def- up-ny ((y i64) (cy i64) (ch i64)) -> i64
@@ -101,97 +99,127 @@
       ((fx< (fx+ cy 1) ch) (fx+ cy 1))
       (t cy)))
 
-  ;; Samples one upsampled component value at global pixel (x, y) matching libjpeg fancy upsampling (h2v1, h1v2, h2v2). Note: h1v2 (4:4:0) always applies vertical smoothing regardless of ch (matching libjpeg jdsample.c).
-  (def- upsample-px ((plane i32-vec) (stride4 i64) (cw i64) (ch i64) (hs i64) (vs i64)
-                     (ybase i64) (x i64) (y i64)) -> i64
-    (cond
-      ((and (fx= hs 1) (fx= vs 1)) (px-at plane stride4 ybase x y))
-      ((and (fx= hs 2) (fx= vs 1) (fx> cw 2))
-       (let* ((cx (fxshr x 1))
-              (ev (fx= (fxand x 1) 0))
-              (nx
-                (cond
-                  (ev (if (fx> cx 0) (fx- cx 1) 0))
-                  ((fx< (fx+ cx 1) cw) (fx+ cx 1))
-                  (t cx)))
-              (cur (px-at plane stride4 ybase cx y)))
-         (if (fx= nx cx) cur
-           (fxshr (fx+ (fx+ (fx* cur 3) (px-at plane stride4 ybase nx y)) (if ev 1 2)) 2))))
-      ((and (fx= hs 1) (fx= vs 2))
-       (let* ((cy (fxshr y 1))
-              (ny (up-ny y cy ch))
-              (c0 (px-at plane stride4 ybase x cy))
-              (c1 (px-at plane stride4 ybase x ny)))
-         (fxshr (fx+ (fx+ (fx* c0 3) c1) (if (fx= (fxand y 1) 0) 1 2)) 2)))
-      ((and (fx= hs 2) (fx= vs 2) (fx> cw 2))
-       (let* ((cx (fxshr x 1))
-              (cy (fxshr y 1))
-              (ny (up-ny y cy ch))
-              (ev (fx= (fxand x 1) 0))
-              (nx
-                (cond
-                  (ev (if (fx> cx 0) (fx- cx 1) 0))
-                  ((fx< (fx+ cx 1) cw) (fx+ cx 1))
-                  (t cx)))
-              (vs0 (fx+ (fx* (px-at plane stride4 ybase cx cy) 3) (px-at plane stride4 ybase cx ny)))
-              (vsn (if (fx= nx cx) vs0
-                     (fx+ (fx* (px-at plane stride4 ybase nx cy) 3) (px-at plane stride4 ybase nx ny)))))
-         (fxshr (fx+ (fx+ (fx* vs0 3) vsn) (if ev 8 7)) 4)))
-      (t (let ((cx (imin (fx- cw 1)
-                         (if (fx> hs 0) (fx/ x hs) (let ((c (fx- 0 hs))) (fx/ (fx* x (fxshr c 3)) (fxand c 7))))))
-               (cy (imin (fx- ch 1)
-                         (if (fx> vs 0) (fx/ y vs) (let ((c (fx- 0 vs))) (fx/ (fx* y (fxshr c 3)) (fxand c 7)))))))
-           (px-at plane stride4 ybase cx cy)))))
+  ;; General row kernels: each component row is upsampled to bytes first, then the whole row is converted and packed.
 
-  ;; General scalar fallback color kernels + R5 SIMD strip kernels (4:2:0, 4:4:4, 4:2:2, gray)
+  ;; Component coordinate floor(v * ratio) of output coordinate v for scale code s: a positive integer factor, or
+  ;; -(hi * 8 + mh) for the ratio hi / mh.
+  (def- box-at ((v i64) (s i64)) -> i64
+    (if (fx> s 0) (fx/ v s) (let ((c (fx- 0 s))) (fx/ (fx* v (fxshr c 3)) (fxand c 7)))))
 
-  ;; Pushes one YCbCr pixel (yv, cb, cr) into affine strbuf sb using packed tables + static clamp768.
-  (def- push-ycc1 ((sb !strbuf) (yv i64) (cb i64) (cr i64) (cbt i64-vec) (crt i64-vec) (ctab str)) -> !strbuf
-    (let* ((ce (i64-vec-ref cbt cb))
-           (re (i64-vec-ref crt cr))
-           ((s1 !strbuf) (strbuf-push-byte! sb (byte ctab (fx+ yv (fxshr re 24)))))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (byte ctab (fx+ yv (fxshr (fx+ (fxand ce 16777215) (fxand re 16777215)) 16))))))
-      (strbuf-push-byte! s2 (byte ctab (fx+ yv (fxshr ce 24))))))
-
-  ;; Looks up one upsampled component sample ci at (x, y) from packed planes + geometry table.
-  (def- upsample-comp ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (ci i64) (x i64) (y i64)) -> i64
-    (let ((b (fx* ci 5)))
-      (upsample-px (vec-ref planes ci) (i64-vec-ref geom b) (i64-vec-ref geom (fx+ b 1))
-                   (i64-vec-ref geom (fx+ b 2)) (i64-vec-ref geom (fx+ b 3))
-                   (i64-vec-ref geom (fx+ b 4)) (i64-vec-ref ybases ci) x y)))
-
-  ;; Converts one fallback scanline y into affine strbuf: modes 1/2/3/7=YCbCr, 4=RGB, 5=Adobe CMYK, 6=YCCK, 8=raw CMYK.
-  (def- row-slow-sb ((sb !strbuf) (planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec)
-                     (tabs YccTabs) (mode i64) (w i64) (y i64) (x i64)) -> !strbuf
-    (if (fx>= x w)
-      sb
-      (let* ((s0 (upsample-comp planes geom ybases 0 x y))
-             (s1 (upsample-comp planes geom ybases 1 x y))
-             (s2 (upsample-comp planes geom ybases 2 x y)))
+  ;; @opt-hot Replicates source bytes buf[s..last] over buf[d..e), where v is byte s: the source advances whenever rem,
+  ;; which grows by n per output byte, reaches m (n <= m).
+  (def- box-row! ((buf !u8-vec) (s i64) (last i64) (d i64) (e i64) (v i64) (rem i64) (n i64) (m i64)) -> !u8-vec
+    (if (fx>= d e)
+      buf
+      (let ((r (fx+ rem n)) (d1 (fx+ d 1)) (s1 (fx+ s 1)))
         (cond
-          ((fx= mode 4)
-           (let* (((b1 !strbuf) (strbuf-push-byte! sb s0)) ((b2 !strbuf) (strbuf-push-byte! b1 s1)))
-             (row-slow-sb (strbuf-push-byte! b2 s2) planes geom ybases tabs 4 w y (fx+ x 1))))
-          ((fx= mode 6)
-           (let* ((s3 (upsample-comp planes geom ybases 3 x y))
-                  ((b3 !strbuf) (push-ycc1 sb s0 s1 s2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))))
-             (row-slow-sb (strbuf-push-byte! b3 (fx- 255 s3)) planes geom ybases tabs 6 w y (fx+ x 1))))
-          ((or (fx= mode 5) (fx= mode 8))
-           (let* ((s3 (upsample-comp planes geom ybases 3 x y)) (inv (fx= mode 5))
-                  ((b1 !strbuf) (strbuf-push-byte! sb (if inv (fx- 255 s0) s0)))
-                  ((b2 !strbuf) (strbuf-push-byte! b1 (if inv (fx- 255 s1) s1)))
-                  ((b3 !strbuf) (strbuf-push-byte! b2 (if inv (fx- 255 s2) s2))))
-             (row-slow-sb (strbuf-push-byte! b3 (if inv (fx- 255 s3) s3)) planes geom ybases tabs mode w y (fx+ x 1))))
-          (t (row-slow-sb (push-ycc1 sb s0 s1 s2 (ycctabs-cbt tabs) (ycctabs-crt tabs) (ycctabs-ctab tabs))
-                          planes geom ybases tabs mode w y (fx+ x 1)))))))
+          ((fx< r m) (box-row! (u8-vec-set buf d v) s last d1 e v r n m))
+          ((fx< s last) (let ((v1 (u8-vec-ref buf s1))) (box-row! (u8-vec-set buf d v) s1 last d1 e v1 (fx- r m) n m)))
+          (t (box-row! (u8-vec-set buf d v) s last d1 e v (fx- r m) n m))))))
 
-  ;; Renders fallback/general color modes (scalar YCbCr 1/2/3/7, RGB 4, Adobe CMYK 5, Adobe YCCK 6, raw CMYK 8) into affine strbuf.
-  (def- render-slow-sb-loop ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
-                             (mode i64) (w i64) (y i64) (ye i64) (sb !strbuf)) -> str
-    (if (fx>= y ye)
-      (strbuf-to-str sb)
-      (render-slow-sb-loop planes geom ybases tabs mode w (fx+ y 1) ye
-                           (row-slow-sb sb planes geom ybases tabs mode w y 0))))
+  ;; @opt-hot Triangle-filters the plane rows at words a (weight 3) and b (weight 1) into buf[d..e), four bytes per step.
+  (def- v2-row! ((buf !u8-vec) (p i32-vec) (a i64) (b i64) (d i64) (e i64) (bias i64)) -> !u8-vec
+    (if (fx>= d e)
+      buf
+      (let* ((wa (i32-vec-ref p a)) (wb (i32-vec-ref p b))
+             (lo (fx+ (fx+ (fx* (fxand wa 16711935) 3) (fxand wb 16711935)) bias))
+             (hi (fx+ (fx+ (fx* (fxand (fxshr wa 8) 16711935) 3) (fxand (fxshr wb 8) 16711935)) bias)))
+        (v2-row! (u8-vec-set-u32 buf d (fxor (fxand (fxshr lo 2) 16711935) (fxshl (fxand (fxshr hi 2) 16711935) 8)))
+                 p (fx+ a 1) (fx+ b 1) (fx+ d 4) e bias))))
+
+  ;; Copies n plane bytes from word a on into buf[d..], rounded up to whole words. Short rows, and rows above the plane,
+  ;; which index it from its end, take the filter: at equal rows it is the identity.
+  (def- src-row! ((buf !u8-vec) (p i32-vec) (a i64) (n i64) (d i64) (emp u8-vec)) -> !u8-vec
+    (if (or (fx< a 0) (fx< n 24))
+      (v2-row! buf p a a d (fx+ d n) 65537)
+      (copy-i32-row! p a (fx+ a (fxshr (fx+ n 3) 2)) buf d emp)))
+
+  ;; @opt-hot Triangle-filters samples horizontally into the byte pairs buf[d..e). Sample i is w1 * buf[s + i] plus, for
+  ;; w1 = 3, buf[s + i + t]; vl and vc are samples i - 1 and i, and samples from cl on repeat their neighbor.
+  (def- h2-row! ((buf !u8-vec) (s i64) (cl i64) (t i64) (d i64) (e i64) (vl i64) (vc i64) (w1 i64)) -> !u8-vec
+    (if (fx>= d e)
+      buf
+      (let* ((s1 (fx+ s 1)) (c3 (fx* vc 3)) (two (fx= w1 3))
+             (v1 (fx+ (fx* (u8-vec-ref buf s1) w1) (if two (u8-vec-ref buf (fx+ s1 t)) 0)))
+             (vr (if (fx< s1 cl) v1 vc))
+             (pr (if two
+                   (fxor (fxshr (fx+ (fx+ c3 vl) 8) 4) (fxshl (fxshr (fx+ (fx+ c3 vr) 7) 4) 8))
+                   (fxor (fxshr (fx+ (fx+ c3 vl) 1) 2) (fxshl (fxshr (fx+ (fx+ c3 vr) 2) 2) 8)))))
+        (h2-row! (u8-vec-set-u16 buf d pr) s1 cl t (fx+ d 2) e vc v1 w1))))
+
+  ;; Upsamples component ci of image row y into row ci of buf (st bytes each) as jdsample.c does: triangle filters for h2v1,
+  ;; h1v2 (at any height) and h2v2, else replication, also for h2 planes up to 2 pixels wide. Source rows go to 4 * st.
+  (def- comp-row! ((buf !u8-vec) (planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (ci i64)
+                   (w i64) (st i64) (y i64) (y0 i64) (emp u8-vec)) -> !u8-vec
+    (let* ((g (fx* ci 5)) (p (vec-ref planes ci)) (s4 (i64-vec-ref geom g))
+           (cw (i64-vec-ref geom (fx+ g 1))) (ch (i64-vec-ref geom (fx+ g 2)))
+           (hs (i64-vec-ref geom (fx+ g 3))) (vs (i64-vec-ref geom (fx+ g 4)))
+           (yb (i64-vec-ref ybases ci)) (o (fx* ci st)) (s (fx* st 4))
+           (fancy (and (fx= hs 2) (fx> cw 2)))
+           (cy (if (and (or fancy (fx= hs 1)) (or (fx= vs 1) (fx= vs 2)))
+                 (if (fx= vs 1) y (fxshr y 1)) (imin (fx- ch 1) (box-at y vs))))
+           (a (fx* (fx- cy yb) s4)))
+      (cond
+        ((and (fx= hs 1) (fx= vs 1)) (src-row! buf p a w o emp))
+        ((and (fx= hs 1) (fx= vs 2))
+         (v2-row! buf p a (fx* (fx- (up-ny y cy ch) yb) s4) o (fx+ o w) (if (fx= (fxand y 1) 0) 65537 131074)))
+        ((and fancy (or (fx= vs 1) (fx= vs 2)))
+         (let* ((n (imax (fxshr (fx+ w 1) 1) (imin cw (fx+ (fxshr w 1) 1))))
+                ((b1 !u8-vec) (src-row! buf p a n s emp))
+                (two (fx= vs 2)) (nb (fx* (fx- (up-ny y cy ch) yb) s4))
+                ((b2 !u8-vec) (if two (src-row! b1 p nb n (fx+ s st) emp) b1))
+                (v0 (if two (fx+ (fx* (u8-vec-ref b2 s) 3) (u8-vec-ref b2 (fx+ s st))) (u8-vec-ref b2 s))))
+           (h2-row! b2 s (fx+ s cw) st o (fx+ o w) v0 v0 (if two 3 1))))
+        ;; A replicated row that was already built for row y - 1 is still in place.
+        ((and (fx> y y0) (fx= cy (imin (fx- ch 1) (box-at (fx- y 1) vs)))) buf)
+        (t
+         (let* ((last (imin (fx- cw 1) (box-at (fx- w 1) hs)))
+                ((b1 !u8-vec) (src-row! buf p a (fx+ last 1) s emp))
+                (v (u8-vec-ref b1 s)))
+           (box-row! b1 s (fx+ s last) o (fx+ o w) v 0
+                     (if (fx> hs 0) 1 (fxshr (fx- 0 hs) 3)) (if (fx> hs 0) hs (fxand (fx- 0 hs) 7))))))))
+
+  ;; Upsamples components [ci..nc) of image row y.
+  (def- comp-rows! ((buf !u8-vec) (planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (ci i64) (nc i64)
+                    (w i64) (st i64) (y i64) (y0 i64) (emp u8-vec)) -> !u8-vec
+    (if (fx>= ci nc)
+      buf
+      (comp-rows! (comp-row! buf planes geom ybases ci w st y y0 emp) planes geom ybases (fx+ ci 1) nc w st y y0 emp)))
+
+  ;; @opt-hot Interleaves channels s, s + t and s + 2t, which advance by inc, and k (up to ke) of buf into nc-byte pixels at
+  ;; buf[d..]. Each pixel word is xored with inv and stored whole, so 3-byte pixels overlap.
+  (def- pack-px! ((buf !u8-vec) (s i64) (t i64) (inc i64) (k i64) (ke i64) (d i64) (nc i64) (inv i64)) -> !u8-vec
+    (if (fx>= k ke)
+      buf
+      (let ((s1 (fx+ s t)))
+        (pack-px! (u8-vec-set-u32 buf d (fxxor inv (fxor (fxor (u8-vec-ref buf s) (fxshl (u8-vec-ref buf s1) 8))
+                                                         (fxor (fxshl (u8-vec-ref buf (fx+ s1 t)) 16)
+                                                               (fxshl (u8-vec-ref buf k) 24)))))
+                  (fx+ s inc) t inc (fx+ k 1) ke (fx+ d nc) nc inv))))
+
+  ;; Converts the component rows of buf to output pixels at 8 * st: modes 1/2/3/7=YCbCr, 4=RGB, 5=Adobe CMYK, 6=YCCK (its
+  ;; inverted K joins the converted RGB), 8=raw CMYK.
+  (def- color-row! ((buf !u8-vec) (mode i64) (w i64) (st i64)) -> !u8-vec
+    (let ((o (fx* st 8)) (k (fx* st 3)))
+      (cond
+        ((fx= mode 4) (pack-px! buf 0 st 1 0 w o 3 0))
+        ((or (fx= mode 5) (fx= mode 8)) (pack-px! buf 0 st 1 k (fx+ k w) o 4 (if (fx= mode 5) 4294967295 0)))
+        ((fx= mode 6)
+         (let ((s (fx* st 4)))
+           (pack-px! (u8-vec-png-unfilter-row 9 3 buf s buf 0 buf st st) s 1 3 k (fx+ k w) o 4 4278190080)))
+        (t (u8-vec-png-unfilter-row 9 3 buf o buf 0 buf st st)))))
+
+  ;; Renders rows [y..y1) of any mode and geometry into affine !u8-vec dst through the scratch rows of buf: 4 component rows
+  ;; of st bytes, 4 * st bytes of source rows or RGB, and one output row.
+  (def- render-general-loop ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (mode i64) (w i64) (st i64)
+                             (nc i64) (row i64) (y i64) (y0 i64) (y1 i64) (doff i64) (emp u8-vec)
+                             (dst !u8-vec) (buf !u8-vec)) -> u8-vec
+    (if (fx>= y y1)
+      (ops/freeze-u8-local dst)
+      (let* (((b3 !u8-vec) (comp-rows! buf planes geom ybases 0 nc w st y y0 emp))
+             ((b4 !u8-vec) (color-row! b3 mode w st))
+             ((d1 !u8-vec) (u8-vec-copy dst doff b4 (fx* st 8) row)))
+        (render-general-loop planes geom ybases mode w st nc row (fx+ y 1) y0 y1 (fx+ doff row) emp d1 b4))))
 
   ;; Concatenates string strips into one contiguous u8-vec using native u8-vec-copy-str (memcpy speed).
   (def concat-str-strips ((dst !u8-vec) (strips (vec str)) (i i64) (n i64) (off i64)) -> u8-vec
@@ -376,7 +404,7 @@
              (uv (render-color-strip-u8 planes geom ybases tabs mode w drow y ye)))
         (strbuf-to-str (strbuf-push-str! sb (bytes-from-tvec uv 0 (u8-vec-len uv)))))))
 
-  ;; Renders rows [y0 .. y1) directly into a fresh u8-vec (zero strbuf overhead for gray and R5 SIMD 4:4:4/4:2:0/4:2:2).
+  ;; Renders rows [y0 .. y1) directly into a fresh u8-vec. tabs is unused (see empty-ycc-tabs).
   (def render-color-strip-u8 ((planes (vec i32-vec)) (geom i64-vec) (ybases i64-vec) (tabs YccTabs)
                               (mode i64) (w i64) (drow i64) (y0 i64) (y1 i64)) -> u8-vec
     (if (fx>= y0 y1)
@@ -384,9 +412,9 @@
       (let ((nb (fx* (fx- y1 y0) drow)))
         (if (color-strip-fast? planes geom ybases mode w drow y0 y1)
           (run-fast-color-strip planes geom ybases mode w drow y0 y1 nb)
-          (let* ((st (render-slow-sb-loop planes geom ybases tabs mode w y0 y1 (strbuf-new nb)))
-                 ((uv !u8-vec) (u8-vec-copy-str (u8-vec-make nb 0) 0 st)))
-            (ops/freeze-u8-local uv))))))
+          (let ((st (fxand (fx+ w 3) -4)) (nc (if (or (fx= mode 5) (fx= mode 6) (fx= mode 8)) 4 3)))
+            (render-general-loop planes geom ybases mode w st nc (fx* w nc) y0 y0 y1 0 (u8-vec-make 0 0)
+                                 (u8-vec-make nb 0) (u8-vec-make (fx+ (fx* st 12) 8) 0)))))))
 
   ;; Renders chunked output strips (each <= 32 MiB) for decoded JPEGs exceeding 256 MiB.
   (def- render-chunked ((planes (vec i32-vec)) (geom i64-vec) (yb0 i64-vec) (tabs YccTabs) (mode i64)
@@ -423,7 +451,7 @@
     (let* ((drow (fx* w ncomp))
            (tot (fx* h drow))
            (mode (pick-color-mode ncomp cs geom))
-           (tabs (make-ycc-tabs))
+           (tabs (empty-ycc-tabs))
            (yb0 (i64-vec-make 4 0))
            (max-srows (imax 1 (fx/ 33554432 drow))))
       (if (fx<= tot (ops/max-u8-vec-bytes))

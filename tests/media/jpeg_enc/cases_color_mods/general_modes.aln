@@ -1,0 +1,196 @@
+;;; tests/media/jpeg_enc/cases_color_mods/general_modes.aln -- General JPEG color modes against a per-pixel libjpeg reference.
+;;; Every sampling ratio hi/mh x vi/mv (1..4) runs in every general mode: YCbCr, RGB, Adobe CMYK, YCCK and raw CMYK.
+
+(module jpeg_enc.cases_color_mods.general_modes
+  (import jpeg_color :as jc)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_color_mods.modes_and_fixtures_planes :only (fill-rand-i32))
+  (export test-general-color-modes)
+
+  ;; Sampling factors of one component: hi of mh across and vi of mv down.
+  (struct Samp (hi i64) (mh i64) (vi i64) (mv i64))
+
+  ;; One strip case: component samplings, planes with their word strides, and image size.
+  (struct Case (samps (vec Samp)) (planes (vec i32-vec)) (strides i64-vec) (w i64) (h i64) (mode i64))
+
+  ;; Clamps v into 0..255.
+  (def- clamp255 ((v i64)) -> i64
+    (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
+
+  ;; Component size ceil(n * a / b).
+  (def- comp-size ((n i64) (a i64) (b i64)) -> i64
+    (fx/ (fx+ (fx* n a) (fx- b 1)) b))
+
+  ;; Scale code of jpeg_color geometry: b / a when whole, else -(a * 8 + b).
+  (def- scale-code ((a i64) (b i64)) -> i64
+    (if (fx= (fxmod b a) 0) (fx/ b a) (fx- 0 (fx+ (fx* a 8) b))))
+
+  ;; Neighbor of c that the triangle filter mixes in at output position v, repeated at the edges of 0..n-1.
+  (def- near ((v i64) (c i64) (n i64)) -> i64
+    (clamp-to (if (fx= (fxmod v 2) 0) (fx- c 1) (fx+ c 1)) (fx- n 1)))
+
+  ;; Clamps v into 0..hi.
+  (def- clamp-to ((v i64) (hi i64)) -> i64
+    (cond ((fx< v 0) 0) ((fx> v hi) hi) (t v)))
+
+  ;; Byte (x, y) of the plane of component ci.
+  (def- plane-px ((c Case) (ci i64) (x i64) (y i64)) -> i64
+    (let ((word (i32-vec-ref (vec-ref (case-planes c) ci) (fx+ (fx* y (i64-vec-ref (case-strides c) ci)) (fx/ x 4)))))
+      (fxand (fxshr word (fx* (fxmod x 4) 8)) 255)))
+
+  ;; One upsampled sample as jdsample.c computes it: h2v1, h1v2 and h2v2 use triangle filters (the horizontal ones only on
+  ;; planes over 2 pixels wide), any other ratio replicates.
+  (def- ref-sample ((c Case) (ci i64) (x i64) (y i64)) -> i64
+    (let* ((s (vec-ref (case-samps c) ci))
+           (cw (comp-size (case-w c) (samp-hi s) (samp-mh s))) (ch (comp-size (case-h c) (samp-vi s) (samp-mv s)))
+           (h1 (fx= (samp-hi s) (samp-mh s))) (v1 (fx= (samp-vi s) (samp-mv s)))
+           (h2 (and (fx= (fx* (samp-hi s) 2) (samp-mh s)) (fx> cw 2))) (v2 (fx= (fx* (samp-vi s) 2) (samp-mv s)))
+           (cx (fx/ (fx* x (samp-hi s)) (samp-mh s))) (cy (fx/ (fx* y (samp-vi s)) (samp-mv s)))
+           (nx (near x cx cw)) (ny (near y cy ch)) (odd-x (fxmod x 2)) (odd-y (fxmod y 2)))
+      (cond
+        ((and h2 v1)
+         (fx/ (fx+ (fx+ (fx* 3 (plane-px c ci cx y)) (plane-px c ci nx y)) (fx+ 1 odd-x)) 4))
+        ((and h1 v2)
+         (fx/ (fx+ (fx+ (fx* 3 (plane-px c ci x cy)) (plane-px c ci x ny)) (fx+ 1 odd-y)) 4))
+        ((and h2 v2)
+         (let ((near-col (fx+ (fx* 3 (plane-px c ci cx cy)) (plane-px c ci cx ny)))
+               (far-col (fx+ (fx* 3 (plane-px c ci nx cy)) (plane-px c ci nx ny))))
+           (fx/ (fx+ (fx+ (fx* 3 near-col) far-col) (fx- 8 odd-x)) 16)))
+        (t (plane-px c ci (clamp-to cx (fx- cw 1)) (clamp-to cy (fx- ch 1)))))))
+
+  ;; Output byte k of the pixel at (x, y): JFIF YCbCr conversion for modes 3 and 6, inverted channels for Adobe CMYK (5) and
+  ;; the K of YCCK (6), and plain channels for RGB (4) and raw CMYK (8).
+  (def- ref-byte ((c Case) (x i64) (y i64) (k i64)) -> i64
+    (let ((mode (case-mode c)))
+      (cond
+        ((or (fx= mode 4) (fx= mode 8)) (ref-sample c k x y))
+        ((or (fx= mode 5) (fx= k 3)) (fx- 255 (ref-sample c k x y)))
+        (t
+         (let ((yv (ref-sample c 0 x y)) (cb (fx- (ref-sample c 1 x y) 128)) (cr (fx- (ref-sample c 2 x y) 128)))
+           (clamp255
+             (fx+ yv (fxshr (fx+ (cond ((fx= k 0) (fx* 91881 cr))
+                                       ((fx= k 1) (fx- (fx* -22554 cb) (fx* 46802 cr)))
+                                       (t (fx* 116130 cb))) 32768) 16))))))))
+
+  ;; First output index in [i..n) where got differs from the reference, or -1; row 0 of got is image row y0.
+  (def- first-diff ((c Case) (got u8-vec) (y0 i64) (nc i64) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let* ((px (fx/ i nc)) (w (case-w c)))
+        (if (fx= (u8-vec-ref got i) (ref-byte c (fxmod px w) (fx+ y0 (fx/ px w)) (fxmod i nc)))
+          (first-diff c got y0 nc (fx+ i 1) n)
+          i))))
+
+  ;; Fills the 5 geometry words of components i.. from their samplings.
+  (def- fill-geom ((g !i64-vec) (c Case) (i i64)) -> i64-vec
+    (if (fx>= i 4)
+      g
+      (let* ((s (vec-ref (case-samps c) i)) (b (fx* i 5))
+             ((g1 !i64-vec) (i64-vec-set (i64-vec-set g b (i64-vec-ref (case-strides c) i))
+                                         (fx+ b 1) (comp-size (case-w c) (samp-hi s) (samp-mh s))))
+             ((g2 !i64-vec) (i64-vec-set (i64-vec-set g1 (fx+ b 2) (comp-size (case-h c) (samp-vi s) (samp-mv s)))
+                                         (fx+ b 3) (scale-code (samp-hi s) (samp-mh s)))))
+        (fill-geom (i64-vec-set g2 (fx+ b 4) (scale-code (samp-vi s) (samp-mv s))) c (fx+ i 1)))))
+
+  ;; First plane row that image rows y0.. need from component s, one row above their own for the triangle filter.
+  (def- first-row ((s Samp) (y0 i64)) -> i64
+    (let ((r (fx- (fx/ (fx* y0 (samp-vi s)) (samp-mv s)) 1)))
+      (if (fx< r 0) 0 r)))
+
+  ;; Drops the first rows of a plane, as strip decoders do.
+  (def- drop-rows ((p i32-vec) (from i64) (i i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= i (i32-vec-len out)) out (drop-rows p from (fx+ i 1) (i32-vec-set out i (i32-vec-ref p (fx+ from i))))))
+
+  ;; Plane of component i cut to the window that starts at image row y0.
+  (def- window-plane ((c Case) (i i64) (y0 i64)) -> i32-vec
+    (let* ((p (vec-ref (case-planes c) i)) (from (fx* (first-row (vec-ref (case-samps c) i) y0) (i64-vec-ref (case-strides c) i))))
+      (drop-rows p from 0 (i32-vec-make (fx- (i32-vec-len p) from) 0))))
+
+  ;; Renders rows [y0..y1) from planes cut to that window and compares them with the reference.
+  (def- check-window ((c Case) (tabs jc/YccTabs) (y0 i64) (y1 i64)) -> i64
+    (let* ((nc (if (fx>= (case-mode c) 5) 4 3)) (w (case-w c)) (ss (case-samps c))
+           ((b1 !i64-vec) (i64-vec-set (i64-vec-make 4 0) 0 (first-row (vec-ref ss 0) y0)))
+           ((b2 !i64-vec) (i64-vec-set (i64-vec-set b1 1 (first-row (vec-ref ss 1) y0)) 2 (first-row (vec-ref ss 2) y0)))
+           (ybases (i64-vec-set b2 3 (first-row (vec-ref ss 3) y0)))
+           (planes (vec (window-plane c 0 y0) (window-plane c 1 y0) (window-plane c 2 y0) (window-plane c 3 y0)))
+           (got (jc/render-color-strip-u8 planes (fill-geom (i64-vec-make 20 0) c 0) ybases tabs (case-mode c) w (fx* w nc) y0 y1))
+           (n (fx* (fx* w nc) (fx- y1 y0))))
+      (h/chk (and (fx= (u8-vec-len got) n) (fx= (first-diff c got y0 nc 0 n) -1))
+             (cat "jpeg_color general mode " (str (case-mode c)) " differs at " (str w) "x" (str (case-h c)) " rows " (str y0)
+                  ".." (str y1) " ratio " (str (samp-hi (vec-ref ss 1))) "/" (str (samp-mh (vec-ref ss 1))) " x "
+                  (str (samp-vi (vec-ref ss 1))) "/" (str (samp-mv (vec-ref ss 1)))))))
+
+  ;; Random plane of component s for a w x h image, with one spare word per row.
+  (def- make-plane ((s Samp) (w i64) (h i64) (seed i64)) -> i32-vec
+    (let ((n (fx* (fx+ (comp-size (comp-size w (samp-hi s) (samp-mh s)) 1 4) 1) (comp-size h (samp-vi s) (samp-mv s)))))
+      (fill-rand-i32 (i32-vec-make n 0) 0 n seed)))
+
+  ;; Checks one mode at w x h, whole and from the middle. Component 1 is sampled by s, component 2 by its transpose where the
+  ;; factors allow it, and components 0 and 3 are full size, or all of them are sampled by s in raw CMYK.
+  (def- check-case ((s Samp) (mode i64) (w i64) (h i64) (tabs jc/YccTabs)) -> i64
+    (let* ((full (make-samp 1 1 1 1)) (flip (make-samp (samp-vi s) (samp-mv s) (samp-hi s) (samp-mh s)))
+           (ss (if (fx= mode 8) (vec s s s s) (vec full s flip full)))
+           (seed (fx+ (fx* w 7919) (fx+ (fx* mode 104729) (fx+ (fx* (samp-hi s) 31) (samp-vi s)))))
+           (planes (vec (make-plane (vec-ref ss 0) w h seed) (make-plane (vec-ref ss 1) w h (fx+ seed 1))
+                        (make-plane (vec-ref ss 2) w h (fx+ seed 2)) (make-plane (vec-ref ss 3) w h (fx+ seed 3))))
+           ((st !i64-vec) (i64-vec-set (i64-vec-make 4 0) 0 (stride-of (vec-ref ss 0) w)))
+           ((st !i64-vec) (i64-vec-set (i64-vec-set st 1 (stride-of (vec-ref ss 1) w)) 2 (stride-of (vec-ref ss 2) w)))
+           (c (make-case ss planes (i64-vec-set st 3 (stride-of (vec-ref ss 3) w)) w h mode)))
+      (check-window c tabs 0 h)
+      (check-window c tabs (fx/ h 2) h)
+      (check-window c tabs (fx- h 1) h)))
+
+  ;; Row stride in words of a component sampled by s.
+  (def- stride-of ((s Samp) (w i64)) -> i64
+    (fx+ (comp-size (comp-size w (samp-hi s) (samp-mh s)) 1 4) 1))
+
+  ;; Runs ratio index i of 100 (a pair of hi/mh in 1/1, 1/2 .. 4/4) in the five general modes, cycling through edge widths.
+  (def- check-ratios ((ws i64-vec) (pairs (vec (pair i64 i64))) (i i64) (tabs jc/YccTabs)) -> i64
+    (if (fx>= i 500)
+      0
+      (let* ((r (fx/ i 5)) (a (vec-ref pairs (fxmod r 10))) (b (vec-ref pairs (fx/ r 10)))
+             (mode (i64-vec-ref (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 3) 1 4) 2 5) 3 6) 4 8) (fxmod i 5))))
+        (check-case (make-samp (car a) (cdr a) (car b) (cdr b)) mode
+                    (i64-vec-ref ws (fxmod (fx+ r (fx* 3 (fxmod i 5))) (i64-vec-len ws))) (fx+ 5 (fxmod i 7)) tabs)
+        (check-ratios ws pairs (fx+ i 1) tabs))))
+
+  ;; Checks every width of ws with the three triangle filters in YCbCr and YCCK.
+  (def- check-widths ((w i64) (hi i64) (tabs jc/YccTabs)) -> i64
+    (if (fx> w hi)
+      0
+      (progn
+        (check-case (make-samp 1 2 1 1) 3 w 4 tabs)
+        (check-case (make-samp 1 2 1 2) 6 w 5 tabs)
+        (check-widths (fx+ w 1) hi tabs))))
+
+  ;; First output index in [i..n) of a raw CMYK strip w pixels wide whose byte is not the replicated plane byte, or -1. All
+  ;; planes are p, 5 x 2 pixels in 2-word rows at ratio 1/3, so columns from 15 and rows from 6 repeat the last sample.
+  (def- short-diff ((p i32-vec) (got u8-vec) (w i64) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let* ((px (fx/ i 4)) (cx (clamp-to (fx/ (fxmod px w) 3) 4)) (cy (clamp-to (fx/ (fx/ px w) 3) 1))
+             (word (i32-vec-ref p (fx+ (fx* cy 2) (fx/ cx 4)))))
+        (if (fx= (u8-vec-ref got i) (fxand (fxshr word (fx* (fxmod cx 4) 8)) 255)) (short-diff p got w (fx+ i 1) n) i))))
+
+  ;; Fills all 4 components with the geometry of short-diff.
+  (def- short-geom ((g !i64-vec) (b i64)) -> i64-vec
+    (if (fx>= b 20)
+      g
+      (let* (((g1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set g b 2) (fx+ b 1) 5) (fx+ b 2) 2)))
+        (short-geom (i64-vec-set (i64-vec-set g1 (fx+ b 3) 3) (fx+ b 4) 3) (fx+ b 5)))))
+
+  ;; Planes too small for the image must repeat their last column and row instead of reading past them.
+  (def- check-short-planes ((tabs jc/YccTabs)) -> i64
+    (let* ((p (fill-rand-i32 (i32-vec-make 4 0) 0 4 90210)) (w 31) (h 12)
+           (got (jc/render-color-strip-u8 (vec p p p p) (short-geom (i64-vec-make 20 0) 0) (i64-vec-make 4 0) tabs 8 w (fx* w 4) 0 h)))
+      (h/chk (fx= (short-diff p got w 0 (fx* (fx* w h) 4)) -1) "jpeg_color replication past a short plane")))
+
+  ;; Checks general color modes over all sampling ratios, edge widths, row windows and short planes.
+  (def test-general-color-modes () -> i64
+    (let* ((tabs (jc/make-ycc-tabs))
+           ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 9 1) 1 2) 2 3) 3 7))
+           ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set ws 4 8) 5 23) 6 25))
+           (pairs (vec (cons 1 1) (cons 1 2) (cons 2 2) (cons 1 3) (cons 2 3) (cons 3 3) (cons 1 4) (cons 2 4) (cons 3 4) (cons 4 4))))
+      (check-ratios (i64-vec-set (i64-vec-set ws 7 40) 8 97) pairs 0 tabs)
+      (check-short-planes tabs)
+      (check-widths 1 66 tabs))))
