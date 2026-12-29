@@ -273,7 +273,8 @@
     "win64_webp_vp8_loop_net_h3_access_parity_test.aln"
     "win64_net_wl_dw_ptx_parity_test.aln"
     "win64_hsts_checked_socks5_checked_parity_test.aln"
-    "win64_audio_rt_ir_aot_kotlin_wire_parity_test.aln"))
+    "win64_audio_rt_ir_aot_kotlin_wire_parity_test.aln"
+    "win64_unicode_data_norm_ui_session_sm_parity_test.aln"))
 
 ;; Ordered list of slowest known multi-target suites (longest first). It stands in three parts, because a function has at most
 ;; 150 lines.

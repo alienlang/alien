@@ -1,0 +1,184 @@
+;;; Print the normalization data of single code points, and one checksum for each block of 4096 code points and each plane.
+(import observe :as o)
+(import str :as s)
+(import unicode_data_norm :as nd)
+
+;; Add one value to a running checksum.
+(def- mix ((h i64) (v i64)) -> i64 (fxmod (fx+ (fx* h 131) v) 1000000007))
+
+;; Add each value of a list to a running checksum.
+(def- mix-list ((h i64) (xs (list i64))) -> i64 (if (null xs) h (mix-list (mix h (car xs)) (cdr xs))))
+
+;; Checksum of the values that f lists for each integer from lo up to but not including hi.
+(def- sum-of ((lo i64) (hi i64) (f (fn (i64) (list i64))) (h i64)) -> i64
+  (if (fx>= lo hi) h (sum-of (fx+ lo 1) hi f (mix-list h (funcall f lo)))))
+
+;; Print a checksum for each block of 4096 code points of plane 0.
+(def- block-rows ((name str) (f (fn (i64) (list i64)))) -> any !io
+  (o/each 0 15 (lambda ((k i64)) -> any (o/row (cat name "-block") (list k) (list (sum-of (fx* k 4096) (fx* (fx+ k 1) 4096) f 1))))))
+
+;; Print a checksum for each of the planes 1 to 16.
+(def- plane-rows ((name str) (f (fn (i64) (list i64)))) -> any !io
+  (o/each 1 16 (lambda ((k i64)) -> any (o/row (cat name "-plane") (list k) (list (sum-of (fx* k 65536) (fx* (fx+ k 1) 65536) f 1))))))
+
+;; Print the values of f for each listed code point.
+(def- point-rows ((name str) (cps (list i64)) (f (fn (i64) (list i64)))) -> any !io
+  (if (null cps) nil (progn (o/row name (list (car cps)) (funcall f (car cps))) (point-rows name (cdr cps) f))))
+
+;; Combining class and quick check of cp in the forms NFC, NFD, NFKC and NFKD.
+(def- info ((cp i64)) -> (list i64) (o/span 0 3 (lambda ((f i64)) -> i64 (nd/norm-info f (nd/norm-class cp)))))
+
+;; Code points i and later of one decomposition.
+(def- decomposition ((r i64) (compat bool) (i i64)) -> (list i64)
+  (if (fx>= i (nd/decomp-len r compat)) nil (cons (nd/decomp-cp r compat i) (decomposition r compat (fx+ i 1)))))
+
+;; Second code point and composite of the composition pairs i and later.
+(def- pairs ((r i64) (i i64)) -> (list i64)
+  (if (fx>= i (nd/comp-count r)) nil (cons (nd/comp-second r i) (cons (nd/comp-composite r i) (pairs r (fx+ i 1))))))
+
+;; Lengths and code points of both decompositions of cp, then its pairs. Pairs below 16384 are in comp-tbl instead.
+(def- record ((cp i64)) -> (list i64)
+  (let ((r (nd/aux-of cp)))
+    (cons (nd/decomp-len r nil) (cons (nd/decomp-len r t) (cons (nd/comp-count r)
+      (append (decomposition r nil 0) (append (decomposition r t 0) (pairs r 0))))))))
+
+;; UTF-8 bytes of the decomposition that NFD can write directly, or none.
+(def- fast-text ((cp i64)) -> str
+  (let* ((v (nd/nfd-fast cp)) (at (fxshr v 5))) (sub (nd/nfd-utf8) at (fx+ at (fxand v 31)))))
+
+;; Length and bytes of the direct decomposition.
+(def- fast-bytes ((cp i64)) -> (list i64)
+  (let ((text (fast-text cp))) (cons (len text) (o/span 0 (fx- (len text) 1) (lambda ((i i64)) -> i64 (byte text i))))))
+
+;; Print the direct decomposition of each listed code point as hexadecimal bytes.
+(def- fast-rows ((cps (list i64))) -> any !io
+  (if (null cps) nil (progn (o/text-row "fast" (list (car cps)) (s/bytes-to-hex (fast-text (car cps)))) (fast-rows (cdr cps)))))
+
+;; Quick bits of a code point of plane 0.
+(def- bits ((cp i64)) -> (list i64) (list (nd/norm-qbits cp)))
+
+;; Code points below 16384 that compose with one before them. The vowels from 4449 on compose by arithmetic, so the table misses them.
+(def- seconds () -> (list i64)
+  (append (o/span 768 840 (lambda ((b i64)) -> i64 b))
+    (list 1619 1620 1621 2364 2494 2519 2878 2902 2903 3006 3031 3158 3266 3285 3286 3390 3415 3530 3535 3551 4142 4449 4450 4451 4452
+          4453 4454 4455 4456 4457 4458 4459 4460 4461 4462 4463 4464 4465 4466 4467 4468 4469 6965 12441 12442)))
+
+;; Second code point and packed composite for each b that composes with a. A miss adds nothing.
+(def- packed-pairs ((a i64) (bs (list i64))) -> (list i64)
+  (if (null bs) nil
+    (let ((v (nd/comp-utf8 a (car bs))) (rest (packed-pairs a (cdr bs)))) (if (fx= v -1) rest (cons (car bs) (cons v rest))))))
+
+;; Packed composite of each listed pair, with misses beside hits.
+(def- compose-rows ((xs (list (pair i64 i64)))) -> any !io
+  (if (null xs) nil
+    (progn (o/row "compose" (list (car (car xs)) (cdr (car xs))) (list (nd/comp-utf8 (car (car xs)) (cdr (car xs)))))
+           (compose-rows (cdr xs)))))
+
+;; Five key bytes as the number that comp-probe looks for.
+(def- key-of ((k str) (i i64)) -> i64 (if (fx>= i 5) 0 (fxor (byte k i) (fxshl (key-of k (fx+ i 1)) 8))))
+
+;; A table of empty slots with the given slots from slot at on.
+(def- table ((at i64) (slots str)) -> str
+  (cat (s/repeat "00000   " at) slots (s/repeat "00000   " (fx- (fx- 2048 at) (fx/ (len slots) 8)))))
+
+;; Look for the key ABCDE from slot h.
+(def- seek ((tbl str) (h i64)) -> i64 (nd/comp-probe tbl (key-of "ABCDE" 0) h))
+
+;; A slot with key ABCDE and a composite given as three hexadecimal bytes.
+(def- entry ((hex str)) -> str (cat "ABCDE" (or (s/hex-to-bytes hex) (error "bad hex fixture"))))
+
+;; Print the packed composite for each composite text.
+(def- lead-rows ((xs (list str))) -> any !io
+  (if (null xs) nil
+    (progn (o/text-row (cat "probe-lead:" (car xs)) nil (str (seek (table 7 (entry (car xs))) 7))) (lead-rows (cdr xs)))))
+
+;; Search across one slot with another key: the empty key ends the search, and other keys do not.
+(def- skip-rows ((xs (list str))) -> any !io
+  (if (null xs) nil
+    (progn (o/text-row (cat "probe-over:" (car xs)) nil (str (seek (table 5 (cat (car xs) "   " (entry "c3a920"))) 5)))
+           (skip-rows (cdr xs)))))
+
+;; Probe tables made here, so that the slot, key and composite are free.
+(def- probe-rows () -> any !io
+  (progn
+    (lead-rows (list "c28020" "c3a920" "debf20" "df8020" "dfbf20" "e08080" "e0a080" "e18080" "e1bfbf" "efbfbf"))
+    (skip-rows (list "00000" "10000" "/0000" "01000" "00100" "00010" "00001" "zBCDE" "AzCDE" "ABzDE" "ABCzE" "ABCDz"))
+    (o/row "probe-wrap" nil
+      (o/pick (list 0 1 2044 2045 2046 2047)
+        (lambda ((h i64)) -> i64 (seek (cat (entry "c3a920") (s/repeat "00000   " 2044) (s/repeat "zzzzz   " 3)) h))))
+    (o/row "probe-start" nil
+      (o/span 1020 1026 (lambda ((h i64)) -> i64 (seek (table 1021 (cat "zzzzz   zzzzz   zzzzz   " (entry "e1b8a9"))) h))))))
+
+;; First bytes of a word for a two-byte or three-byte code point, with other bits set above them.
+(def- word2 ((cp i64)) -> i64 (fxor (fxor (fxor 192 (fxshr cp 6)) (fxshl (fxor 128 (fxand cp 63)) 8)) 1520762880))
+
+;; The three-byte form of word2.
+(def- word3 ((cp i64)) -> i64
+  (fxor (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8))
+        (fxor (fxshl (fxor 128 (fxand cp 63)) 16) 1509949440)))
+
+;; One for true and zero for false.
+(def- flag ((b bool)) -> i64 (if b 1 0))
+
+;; Digits of f for each integer from lo up to but not including hi.
+(def- digits ((lo i64) (hi i64) (f (fn (i64) i64)) (acc (list str))) -> str
+  (if (fx>= lo hi) (string-join (reverse acc) "") (digits (fx+ lo 1) hi f (cons (str (funcall f lo)) acc))))
+
+;; Print states and compatibility bits of the 64 code points that share a two-byte lead.
+(def- two-byte-rows () -> any !io
+  (o/each 2 31 (lambda ((k i64)) -> any
+    (let ((lo (fx* k 64)))
+      (progn
+        (o/text-row "nfc-two" (list k) (digits lo (fx+ lo 64) (lambda ((cp i64)) -> i64 (fx- (nd/nfc-state-w2 (word2 cp)) 35)) nil))
+        (o/text-row "nfd-two" (list k) (digits lo (fx+ lo 64) (lambda ((cp i64)) -> i64 (fx- (nd/nfd-state-w2 (word2 cp)) 35)) nil))
+        (o/text-row "compat-two" (list k) (digits lo (fx+ lo 64) (lambda ((cp i64)) -> i64 (fxand (nd/compat-two-byte cp) 3)) nil))
+        (o/text-row "clean-two" (list k)
+          (digits lo (fx+ lo 64)
+            (lambda ((cp i64)) -> i64 (fx+ (flag (nd/nfc-clean-w2 (word2 cp))) (fx* 2 (flag (nd/nfd-clean-w2 (word2 cp)))))) nil)))))))
+
+;; States and clean flags of a three-byte code point. Surrogates and overlong forms count as stops.
+(def- three-byte ((cp i64)) -> (list i64)
+  (let ((w (word3 cp))) (list (nd/nfc-state-w3 w) (nd/nfd-state-w3 w) (flag (nd/nfc-clean-w3 w)) (flag (nd/nfd-clean-w3 w)))))
+
+;; Word of the first code point of region r of 4096 code points.
+(def- word4 ((r i64)) -> i64 (fxor (fxor 240 (fxshr r 6)) (fxor (fxshl (fxor 128 (fxand r 63)) 8) 2155872256)))
+
+;; Print the three region flags of the 16 regions of each plane.
+(def- region-rows () -> any !io
+  (o/each 0 16 (lambda ((p i64)) -> any
+    (let ((lo (fx* p 16)))
+      (o/text-row "regions" (list p)
+        (digits lo (fx+ lo 16)
+          (lambda ((r i64)) -> i64
+            (let ((w (word4 r)))
+              (fx+ (flag (nd/nfc-clean-w4 w)) (fx+ (fx* 2 (flag (nd/nfd-clean-w4 w))) (fx* 4 (flag (nd/starter-w4 w)))))))
+          nil))))))
+
+;; Print the ranks of the marks from U+0300, then the jamo bytes.
+(def- table-rows () -> any !io
+  (progn
+    (o/text-row "ranks" nil (digits 0 (len (nd/ccc-0300)) (lambda ((i i64)) -> i64 (fx- (byte (nd/ccc-0300) i) 35)) nil))
+    (o/each 0 18 (lambda ((k i64)) -> any
+      (o/text-row "jamo-lv" (list k) (s/bytes-to-hex (sub (nd/nfd-lv) (fx* k 126) (fx* (fx+ k 1) 126))))))
+    (o/text-row "jamo-t" nil (s/bytes-to-hex (sub (nd/nfd-t) 3 (len (nd/nfd-t)))))))
+
+;; Code points on both sides of table, script and plane limits.
+(def- points () -> (list i64)
+  (list 0 65 159 160 168 192 197 224 768 832 836 837 903 2364 2392 4352 4449 4519 4520 7835 8192 8486 8491 10972 12441 44032 55203
+        55204 64256 64285 65018 65535 65536 66045 69785 69786 69818 70597 70599 90401 119134 119141 194560 195101 195102 1114111))
+
+;; Print each family and an explicit last line.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (point-rows "info" (points) info) (block-rows "info" info) (plane-rows "info" info)
+    (point-rows "record" (points) record) (block-rows "record" record) (plane-rows "record" record)
+    (fast-rows (points)) (block-rows "fast" fast-bytes) (plane-rows "fast" fast-bytes)
+    (point-rows "bits" (list 0 159 160 161 192 768 837 4449 8192 44032 55203 55204 64256 65535) bits) (block-rows "bits" bits)
+    (compose-rows (list (cons 65 768) (cons 65 769) (cons 65 783) (cons 97 803) (cons 7841 770) (cons 2344 2364) (cons 2503 2494)
+                        (cons 12363 12441) (cons 12541 12441) (cons 12541 12442) (cons 8596 824) (cons 16383 16383) (cons 0 768)))
+    (let ((bs (seconds)))
+      (o/each 0 15 (lambda ((k i64)) -> any
+        (o/row "compose-block" (list k)
+          (list (sum-of (fx* k 1024) (fx* (fx+ k 1) 1024) (lambda ((a i64)) -> (list i64) (packed-pairs a bs)) 1))))))
+    (probe-rows) (two-byte-rows) (block-rows "three-byte" three-byte) (region-rows) (table-rows)
+    (print "complete") 0))
