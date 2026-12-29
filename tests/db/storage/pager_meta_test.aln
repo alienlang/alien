@@ -499,6 +499,81 @@
   (let* ((w (tower dir 20)) (_m (metas dir 21 22 20 1)) ((s !i64-vec) (dels (pg/pager-open dir 8 1) 0 2)) (e (i64-vec-ref s (pg/pager-ix-err))) (r (i64-vec-ref s (pg/pager-ix-rows))) (c (pg/pager-close s)) (k (key-of dir 50)))
     (chk (cat "count again, 20 levels, pool of 8: " (str (list e r k))) (and (fx= w 8192) (fx= e 0) (fx= r 98) (fx= c 0) (equal k (list 0 1 350 98))))))
 
+;; Counted again must be what a scan finds, whatever the tree looks like. Pages hold 252 entries, so small trees are made
+;; by hand: leaf i covers 10 i .. 10 i + 9 and has 0 to 2 keys, the inner pages have 1 to 3 children. mx: 1 the largest key
+;; is in the last leaf; 2 it is the lower bound of the last leaf, so a separator on the level where the last two leaves part;
+;; 3 leaf i covers the key i alone.
+;; A digit of code gives the size of a leaf, one of part the children of an inner page (3 once part is used up). Items are (lower bound, page).
+(def- MAXK () -> i64 1152921504606846975)
+(def- leaf ((pid i64) (right i64) (es (list i64))) -> str
+  (let ((n (fxshr (len es) 1)))
+    (wb/page-seal (bytes-concat (list (bytes-u32 826757185) (bytes-u32 2) (bytes-u64 pid) (bytes-u64 1) (bytes-u64 n) (bytes-u64 (wb/layout-word n 0)) (bytes-u64 0) (bytes-u64 right) (bytes-u64 0) (bytes-concat (map-u64 es)) (zeros (fx- 4032 (fx* 16 n))))))))
+(def- leaf-keys ((i i64) (n i64) (size i64) (mx i64)) -> (list i64)
+  (let ((last (fx= (fx+ i 1) n)))
+    (cond ((and last (fx= mx 2)) (if (fx= size 0) nil (list (MAXK) 7))) ((fx= mx 3) (if (fx= size 0) nil (list i 5)))
+      (t
+      (append (if (fx> size 0) (list (fx+ (fx* 10 i) 1) 5) nil) (append (if (fx> size 1) (list (fx+ (fx* 10 i) 2) 6) nil) (if (and last (fx= mx 1)) (list (MAXK) 7) nil)))))))
+(def- leaves ((i i64) (n i64) (code i64) (mx i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (leaves (fx+ i 1) n (fx/ code 3) mx (cons (leaf (fx+ i 2) (if (fx= (fx+ i 1) n) 0 (fx+ i 3)) (leaf-keys i n (fxmod code 3) mx)) acc))))
+(def- leaf-items ((i i64) (n i64) (mx i64)) -> (list (pair i64 i64))
+  (if (fx>= i n)
+    nil
+    (cons
+      (cons
+        (cond
+          ((and (fx= mx 2) (fx= (fx+ i 1) n)) (MAXK))
+          ((fx= mx 3) i)
+          (t (fx* 10 i)))
+        (fx+ i 2))
+      (leaf-items (fx+ i 1) n mx))))
+(def- entries ((xs (list (pair i64 i64))) (k i64)) -> (list i64) (if (or (null xs) (fx<= k 0)) nil (cons (car (car xs)) (cons (cdr (car xs)) (entries (cdr xs) (fx- k 1))))))
+(def- behind ((xs (list (pair i64 i64))) (k i64)) -> (list (pair i64 i64)) (if (or (null xs) (fx<= k 0)) xs (behind (cdr xs) (fx- k 1))))
+;; Inner pages over xs from page pid on, level by level: (pages in reverse, root, height). up: the items of the next level.
+(struct Built (pages (list str)) (root i64) (height i64))
+(def- build ((xs (list (pair i64 i64))) (up (list (pair i64 i64))) (pid i64) (part i64) (h i64) (acc (list str))) -> Built
+  (cond ((and (null xs) (null (cdr up))) (make-built acc (cdr (car up)) (fx+ h 1)))
+    ((null xs) (build (reverse up) nil pid part (fx+ h 1) acc))
+    (t (let ((k (if (fx= part 0) 3 (fx+ 1 (fxmod part 3)))))
+         (build (behind xs k) (cons (cons (car (car xs)) pid) up) (fx+ pid 1) (fx/ part 3) h (cons (inner pid 1 (cdr (car xs)) (entries (cdr xs) (fx- k 1))) acc))))))
+;; For each key of the tree in s: with a row count of 0, delete it; then the rows are as many as a scan finds, and left.
+(def- each-again ((s !i64-vec) (ks (list i64)) (left i64)) -> i64 (!fs !fs-ro !try)
+  (if (null ks) (let ((_c (pg/pager-crash-close s))) 0)
+    (let* (((s1 !i64-vec) (pg/pager-del (i64-vec-set s (pg/pager-ix-rows) 0) (car ks))) (e (i64-vec-ref s1 (pg/pager-ix-err))) (n (i64-vec-ref s1 (pg/pager-ix-rows))) ((s2 !i64-vec) (pg/pager-scan-range s1 (fx- -1 (MAXK)) (MAXK) (MAXK))) (m (i64-vec-ref s2 (pg/pager-ix-scan-n))))
+      (if (and (fx= e 0) (fx= n m) (fx= n left)) (each-again s2 (cdr ks) (fx- left 1)) (let ((_c (pg/pager-crash-close s2))) (fx+ 1 (fx+ (fx* 100 e) (fx* 100000 (fx+ n 1)))))))))
+(def- keys-of ((i i64) (n i64) (code i64) (mx i64)) -> (list i64)
+  (if (fx>= i n) nil (append (evens (leaf-keys i n (fxmod code 3) mx)) (keys-of (fx+ i 1) n (fx/ code 3) mx))))
+(def- evens ((xs (list i64))) -> (list i64) (if (null xs) nil (cons (car xs) (evens (cdr (cdr xs))))))
+(def- small-tree ((dir str) (n i64) (code i64) (part i64) (mx i64)) -> i64 (!fs !fs-ro !try)
+  (let* ((b (if (fx= n 1) (make-built nil 2 1) (build (leaf-items 0 n mx) nil (fx+ n 2) part 1 nil))) (np (fx+ (fx+ n 2) (len (built-pages b)))) (ks (keys-of 0 n code mx)) (m (lambda ((slot i64)) -> str (wb/meta-page-gen slot (fx+ 10 slot) 1 (built-root b) np (built-height b) 0 0))))
+    (if (null ks) 0
+      (let ((_w (put-files dir (bytes-concat (append (list (m 0) (m 1)) (append (leaves 0 n code mx nil) (reverse (built-pages b))))) "")))
+        (each-again (pg/pager-open dir 16 0) ks (fx- (len ks) 1))))))
+(def- power3 ((n i64)) -> i64 (if (fx<= n 0) 1 (fx* 3 (power3 (fx- n 1)))))
+;; Trees k, k + by, .. of n leaves with every size of a leaf, every mx and np ways to part them: (trees, first bad one or "").
+(def- small-trees ((dir str) (n i64) (np i64) (k i64) (by i64) (done i64)) -> (pair i64 str) (!fs !fs-ro !try)
+  (let ((c3 (power3 n)))
+    (if (fx>= k (fx* 4 (fx* c3 np))) (cons done "")
+      (let* ((mx (fxmod k 4)) (code (fxmod (fx/ k 4) c3)) (part (fx/ (fx/ k 4) c3)) (e (small-tree dir n code part mx)))
+        (if (fx= e 0) (small-trees dir n np (fx+ k by) by (fx+ done 1)) (cons done (cat (str n) " leaves, sizes " (str code) ", parts " (str part) ", largest key " (str mx) ": " (str e))))))))
+;; Real trees: 1 to 1,500 puts in runs that go up, down or anywhere, the largest key early, late or not at all, then deletes,
+;; so that some leaves have one row or none. x is the state of the random numbers.
+(def- next-x ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
+(def- shuffled ((s !i64-vec) (i i64) (n i64) (x i64) (at i64) (way i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) s
+    (let* ((y (next-x x)) (new (fx= 0 (fxmod (fxshr y 8) 97))) (a (if new (fxmod (fxshr y 4) 200000) at)) (w (if new (fxmod (fxshr y 16) 3) way)) (k (cond ((fx= w 0) (fx+ a 1)) ((fx= w 1) (fx- a 1)) (t (fxmod (fxshr y 4) 200000)))))
+      (shuffled (if (fx= 0 (fxmod (fxshr y 10) 700)) (pg/pager-put s (MAXK) i) (pg/pager-put s k i)) (fx+ i 1) n y k w))))
+(def- thinned ((s !i64-vec) (k i64) (x i64) (keep i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k 200000) s (let* ((y (next-x x)) (step (fx+ 1 (fxmod (fxshr y 12) keep))) ((s1 !i64-vec) (pg/pager-scan-range s k 200000 1)) (n (i64-vec-ref s1 (pg/pager-ix-scan-n))) (q (if (fx= n 0) 200000 (i64-vec-ref s1 (pg/pager-ix-scan-key 0)))))
+    (thinned (if (or (fx= n 0) (fx= step 1)) s1 (pg/pager-del s1 q)) (fx+ q 1) y keep))))
+(def- real-trees ((dir str) (i i64) (n i64)) -> str (!fs !fs-ro !try)
+  (if (fx>= i n) ""
+    (let* ((x (next-x (fx+ 7 (fx* i 7919)))) (_w (put-files dir "" "")) (first (fx= 0 (fxmod i 3))) ((s0 !i64-vec) (pg/pager-open dir (if (fx= 0 (fxmod i 2)) 8 64) 0)) ((s1 !i64-vec) (shuffled (if first (pg/pager-put s0 (MAXK) 1) s0) 0 (fx+ 1 (fxmod (fxshr x 5) 1500)) x 100000 0))
+           ((s2 !i64-vec) (pg/pager-put (thinned (if (fx= 1 (fxmod i 3)) (pg/pager-put s1 (MAXK) 2) s1) 0 x (fx+ 1 (fxmod i 5))) 100500 1)) ((s3 !i64-vec) (pg/pager-put s2 100501 1)) (left (i64-vec-ref s3 (pg/pager-ix-rows))) (e (each-again s3 (list 100500) (fx- left 1))))
+      (if (fx= e 0) (real-trees dir (fx+ i 1) n) (cat "tree " (str i) ": " (str e))))))
+(def- counts ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((_c (pg/pager-close (pg/pager-open dir 16 0))) (a (small-trees dir 1 1 0 1 0)) (b (small-trees dir 2 9 0 1 0)) (c (small-trees dir 3 81 0 1 0)) (d (small-trees dir 5 729 0 1999 0)) (e (small-trees dir 7 6561 0 199999 0)) (r (real-trees dir 0 60)))
+    (and (chk (cat "count again is what a scan finds, small trees: " (str (list a b c d e))) (and (equal (cdr a) "") (equal (cdr b) "") (equal (cdr c) "") (equal (cdr d) "") (equal (cdr e) ""))) (chk (cat "the same, 60 real trees " r) (equal r "")))))
+
 ;; Two leaves, the first one level deeper than the second: page 5 stands between it and the root.
 (def- mixed-levels ((dir str)) -> bool (!io !fs !fs-ro !try)
   (let* ((c (two-checkpoints dir 300 0 300 0)) (np (bytes-i64-at (page (content (db dir)) 0) 32)) (w (file-poke (db dir) (fx* np 4096) (inner np 1 2 nil))) (f (forge dir 4 40 (bytes-u64 np))) (m (metas dir 4 (fx+ np 1) 2 300)) (_h (hurt dir 0)))
@@ -741,7 +816,7 @@
                   (bad-page work 0) (bad-page work 1) (bad-page work 2) (bad-page work 3) (bad-page work 4)
                   (bad-page work 5) (bad-page work 6) (no-key (cat work "/nokey")) (two-damaged work) (no-wal (cat work "/nowal"))
                   (log-and-page work) (log-names-page (cat work "/names") 10) (log-names-page (cat work "/names0") 0) (old-image (cat work "/old-image")) (levels-limit work) (empty-root (cat work "/bulk")) (two-leaves (cat work "/twice") 0) (two-leaves (cat work "/twice1") 1) (low-count (cat work "/low"))
-                  (single-rules (cat work "/rules")) (mixed-levels (cat work "/mixed")) (recounted (cat work "/again64") 64) (recounted (cat work "/again8") 8) (recount-deep (cat work "/deep")) (wide (cat work "/wide")) (strays (cat work "/strays")) (big-log work) (small-records (cat work "/small") 290 0) (small-records (cat work "/small1") 126 1)
+                  (single-rules (cat work "/rules")) (mixed-levels (cat work "/mixed")) (recounted (cat work "/again64") 64) (recounted (cat work "/again8") 8) (recount-deep (cat work "/deep")) (counts (cat work "/counts")) (wide (cat work "/wide")) (strays (cat work "/strays")) (big-log work) (small-records (cat work "/small") 290 0) (small-records (cat work "/small1") 126 1)
                   (buffered (cat work "/buffered")) (taken-over (cat work "/taken") 0) (taken-over (cat work "/taken1") 1) (high-lsn (cat work "/high")) (gap-in-file (cat work "/gap"))
                   (walk-cases (cat work "/walk")) (log-cases work)
                   (bad-log (cat work "/badlog")) (old-record (cat work "/record"))
