@@ -13,6 +13,7 @@
 
 (import result :as res)
 (import db.types :as dbt)
+(import db.store :as st)
 (import db.wal :as wal)
 (import db.wal_fast :as w)
 (import sh :as sh)
@@ -53,7 +54,7 @@
 (def- must-log ((l (? w/WalFastLog))) -> w/WalFastLog (if (null l) (error "no log") l))
 (def- schema () -> dbt/TableSchema (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "")) nil 'wal))
 (def- store ((what str) (dir str)) -> i64 (!fs !fs-ro !try)
-  (cond ((equal what "make-db") (let ((_ (wal/wal-db-close (must-db (wal/wal-db-create-table (must-db (wal/wal-db-create dir "0123456789abcdef" (wal/WalSyncAlways) 0)) (schema)))))) 0))
+  (cond ((equal what "zero") (zero-child dir)) ((equal what "make-db") (let ((_ (wal/wal-db-close (must-db (wal/wal-db-create-table (must-db (wal/wal-db-create dir "0123456789abcdef" (wal/WalSyncAlways) 0)) (schema)))))) 0))
         ((equal what "db") (let ((_ (wal/wal-db-close (must-db (wal/wal-db-checkpoint (must-db (wal/wal-db-open dir (wal/WalSyncAlways) 0))))))) 0))
         ((equal what "make-log") (let ((l (must-log (w/wal-fast-create dir 64 (w/FastSync))))) (w/wal-fast-close l (w/wal-fast-put l (w/wal-fast-state l) 1 2 3 4))))
         (t (let ((l (must-log (w/wal-fast-open dir 64 (w/FastSync))))) (w/wal-fast-abort (must-log (w/wal-fast-checkpoint l (w/wal-fast-state l))))))))
@@ -86,14 +87,41 @@
 ;; The new WAL can't be opened for writing: the checkpoint fails, and the database of the old epoch opens.
 (def- locked-out ((root str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((d (cat root "/out")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" store make-db \"$1\" && cp \"$1/MANIFEST\" \"$1.m\" && strace -f -qq -o \"$1.log\" -P \"$1/wal.2.adbw\" -e inject=openat:error=EACCES:when=2 \"$0\" late db \"$1\" true; echo $?; cmp \"$1/MANIFEST\" \"$1.m\" && \"$0\" late db \"$1\" true && echo opens" (list d))) (o (nth 1 r)))
-    (say "a new WAL that can't be opened" (if (and (s/contains o "wal can't be opened: ") (s/contains o "errno=13\n96\nopens\n")) "" (cat "says " o (nth 2 r))))))
+    (say "a new WAL that can't be opened" (if (and (s/contains o "can't be opened: ") (s/contains o "errno=13\n96\nopens\n")) "" (cat "says " o (nth 2 r))))))
 ;; A new store has none to look at: the umask decides, as before.
 (def- first ((root str) (what str) (fs (list str)) (umask str) (want i64)) -> bool (!io !fs !fs-ro !exec)
   (let* ((d (cat root "/first")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && umask " umask " && \"$0\" store make-$2 \"$1\"") (list d what))) (got (modes d fs))) (say (cat "a new " what ", umask " umask) (if (and (fx= (car r) 0) (equal got (all-of fs want))) "" (cat "the files have " (str got) ", not " (str want) (nth 2 r))))))
+;; The umask takes rights from the owner too, and one fchmod fails (n: which one; "all"): what a checkpoint writes can't be opened again.
+;; It must fail before the rename, and the store opens as it was. The same for a store that is made.
+(def- shut ((root str) (what str) (umask str) (n str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/shut")) (first (if (equal what "db") "MANIFEST" "fast.adbw")) (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" store make-$2 \"$1\" && cp \"$1/$3\" \"$1.old\" && (umask " umask "; touch \"$1.log\"; chmod 600 \"$1.log\"; strace -f -qq -o \"$1.log\" -e inject=fchmod:error=EPERM" (if (equal n "all") "" (cat ":when=" n)) " \"$0\" store $2 \"$1\"); echo $?; cmp \"$1/$3\" \"$1.old\" && \"$0\" late $2 \"$1\" true && echo opens") (list d what first))) (o (nth 1 r)))
+    (say (cat what ", umask " umask ", fchmod " n " fails") (if (and (s/ends-with o "opens\n") (not (s/starts-with o "0\n"))) "" (cat "says " o (nth 2 r))))))
+(def- made-shut ((root str) (what str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/madeshut")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && (umask 0777; \"$0\" store make-$2 \"$1\"); echo $?; ls \"$1\"" (list d what))) (o (nth 1 r)))
+    (say (cat "a new " what " under umask 0777") (if (and (not (s/starts-with o "0\n")) (not (s/contains o (if (equal what "db") "MANIFEST\n" "fast.adbw\n")))) "" (cat "says " o)))))
+;; A database whose MANIFEST can't be read is no new one: wal-db-create refuses it and changes nothing.
+(def- unread ((root str) (how str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/unread")) (sum "stat -c '%n %a %s %i' *; cat ckpt.1.adbc wal.1.adbw | cksum")
+         (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" store make-db \"$1\" && cd \"$1\" && chmod 600 * && " how " && { " sum "; } > \"$1.a\"; \"$0\" store make-db \"$1\"; echo $?; { " sum "; } > \"$1.b\"; cmp \"$1.a\" \"$1.b\" && echo same") (list d))) (o (nth 1 r)))
+    (say (cat "a create over a database, " how) (if (and (s/ends-with o "same\n") (not (s/starts-with o "0\n"))) "" (cat "says " o (nth 2 r))))))
+;; A store whose epoch is 0, which only a program that writes the files itself makes: its first checkpoint gives epoch 1, and that is no
+;; new database.
+(def- zero-child ((dir str)) -> i64 (!fs)
+  (let* ((u "0123456789abcdef")
+         (m (res/result-unwrap-or (wal/manifest-encode (wal/make-manifest u 0 0 0)) ""))
+         (h (res/result-unwrap-or (wal/wal-header-encode u 0) ""))
+         (k (res/result-unwrap-or (wal/ckpt-encode (st/dbengine-snap (st/db-empty-engine u 0)) 0) "")))
+    (if (or (equal m "") (equal h "") (equal k ""))
+      97
+      (let ((_1 (bytes-write-file m (cat dir "/MANIFEST") 384)) (_2 (bytes-write-file h (cat dir "/wal.0.adbw") 384)) (_3 (bytes-write-file k (cat dir "/ckpt.0.adbc") 384))) 0))))
+(def- zero ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/zero")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && \"$0\" store zero \"$1\" && chmod 600 \"$1\"/* && umask 022 && \"$0\" store db \"$1\"" (list d))) (got (modes d (list "MANIFEST" "ckpt.1.adbc" "wal.1.adbw"))))
+    (say "a store of epoch 0 with 0600" (if (and (fx= (car r) 0) (equal got (list 384 384 384))) "" (cat "status " (str (car r)) ", the files have " (str got) (nth 1 r) (nth 2 r))))))
 (def- late-part ((root str)) -> bool (!io !fs !fs-ro !exec)
   (all-true (list (late root "db" "0600" "rm ckpt.1.adbc" (list 384 384 384)) (late root "db" "0600" "rm wal.1.adbw" (list 384 384 384)) (late root "db" "0600" "rm MANIFEST" (list 384 384 384)) (late root "db" "0644" "rm ckpt.1.adbc" (list 420 384 420)) (late root "db" "0600" "rm ckpt.1.adbc && ln -s gone ckpt.1.adbc" (list 384 384 384))
                   (late root "db" "0600" "chmod 0400 wal.1.adbw" (list 384 384 384)) (late root "db" "0644" "chmod 0000 wal.1.adbw ckpt.1.adbc MANIFEST" (list 384 384 384)) (late root "db" "0644" "chmod 0444 wal.1.adbw" (list 420 420 420))
-                  (late root "log" "0600" "rm fast.adbw" (list 384)) (late root "log" "0644" "chmod 0400 fast.adbw" (list 384)) (locked-out root) (collision root)
+                  (late root "log" "0600" "rm fast.adbw" (list 384)) (late root "log" "0644" "chmod 0400 fast.adbw" (list 384)) (locked-out root) (collision root) (zero root) (unread root "chmod 0000 MANIFEST") (unread root "chmod 0200 MANIFEST") (unread root "rm MANIFEST && ln -s MANIFEST MANIFEST")
+                  (shut root "db" "0777" "all") (shut root "db" "0400" "1") (shut root "db" "0400" "2") (shut root "db" "0400" "3") (shut root "db" "0200" "3") (shut root "log" "0777" "all") (shut root "log" "0400" "1") (made-shut root "db") (made-shut root "log")
                   (first root "db" (list "MANIFEST" "ckpt.1.adbc" "wal.1.adbw") "022" 420) (first root "db" (list "MANIFEST" "ckpt.1.adbc" "wal.1.adbw") "027" 416) (first root "log" (list "fast.adbw") "027" 416))))
 (def- store-part ((root str) (what str)) -> bool (!io !fs !fs-ro !exec)
   (all-true (list (kept root what "0755" "0600" "022" "" 384) (kept root what "0755" "0644" "077" "" 420) (kept root what "0755" "0640" "022" "" 384) (kept root what "02755" "0640" "077" "" 416)

@@ -226,7 +226,7 @@
           (vec "disk-batch" "fsync above" "a failed sync is not reported" (ABOVE))
           (vec "disk-batch" "power" "" "") (vec "disk-batch" "power, before the first commit" "" "")
           (vec "disk-batch" "power, refused by design" "refused by design" (BY-DESIGN))
-          (vec "waldb" "a failed sync, then a cut before the first acknowledged commit" "" "")
+          (vec "waldb" "a failed sync, then a cut before the first acknowledged commit" (cat "18 NOT OPENED: conflict: database already exists at: DIR, but its MANIFEST is missing. Its files were not changed. Restore the whole directory from a copy, or, if you don't need the rows, delete \"wal.1.adbw\" #23d9801d3824") (EARLY))
           (vec "waldb" "an open on a full disk" "" "")
           (vec "waldb" "an open, fdatasync" "2: 3 NOT OPENED: corrupt-wal@36532: frame header_crc32c mismatch #7a333b9d18da" (LOG))
           (vec "waldb" "an open, pwrite64" "" "") (vec "waldb" "fdatasync MANIFEST.tmp" "" "")
@@ -247,11 +247,12 @@
              "16: 3 NOT OPENED: corrupt-wal@36412: frame header_crc32c mismatch #d9905f8e5675; "
              "17: 6 NOT OPENED: corrupt-wal@45506: frame header_crc32c mismatch #5bb10c82872c") (LOG))
           (vec "waldb" "fdatasync wal.N.adbw, then a cut before the next acknowledged commit" "" "")
-          (vec "waldb" "fsync ." "2: 14 lose 1-7 (56) #130971e560c2; 4: 14 lose 8-14 (56) #94e6e64d10a6; 6: 4 lose 15 (4) #992c0f19096f" (NAMES))
+          (vec "waldb" "fsync ." (cat "2: 14 NOT OPENED: conflict: database already exists at: DIR, but its MANIFEST is missing. Its files were not changed. Restore the whole directory from a copy, or, if you don't need the rows, delete \"wal.1.adbw\" #73a73b53ba51; "
+             "4: 14 lose 8-14 (56) #94e6e64d10a6; 6: 4 lose 15 (4) #992c0f19096f") (NAMES))
           (vec "waldb" "fsync ., then a cut before the next acknowledged commit" "" "") (vec "waldb" "power" "" "")
           (vec "waldb" "power, before the first commit" "" "")
           (vec "waldb" "power, refused by design" "refused by design" (BY-DESIGN))
-          (vec "waldb-small" "a failed sync, then a cut before the first acknowledged commit" "" "")
+          (vec "waldb-small" "a failed sync, then a cut before the first acknowledged commit" (cat "21 NOT OPENED: conflict: database already exists at: DIR, but its MANIFEST is missing. Its files were not changed. Restore the whole directory from a copy, or, if you don't need the rows, delete \"wal.1.adbw\" #8225b30469c4") (EARLY))
           (vec "waldb-small" "an open on a full disk" "" "") (vec "waldb-small" "an open, fdatasync" "" "")
           (vec "waldb-small" "an open, pwrite64" "" "") (vec "waldb-small" "fdatasync MANIFEST.tmp" "" "")
           (vec "waldb-small" "fdatasync MANIFEST.tmp, then a cut before the next acknowledged commit" "" "")
@@ -259,7 +260,8 @@
           (vec "waldb-small" "fdatasync ckpt.N.adbc, then a cut before the next acknowledged commit" "" "")
           (vec "waldb-small" "fdatasync wal.N.adbw" "" "")
           (vec "waldb-small" "fdatasync wal.N.adbw, then a cut before the next acknowledged commit" "" "")
-          (vec "waldb-small" "fsync ." "2: 14 lose 1-7 (56) #fe13ab78c24c; 4: 14 lose 8-14 (56) #e058dab56e0c; 6: 4 lose 15 (4) #894732ab48c8" (NAMES))
+          (vec "waldb-small" "fsync ." (cat "2: 14 NOT OPENED: conflict: database already exists at: DIR, but its MANIFEST is missing. Its files were not changed. Restore the whole directory from a copy, or, if you don't need the rows, delete \"wal.1.adbw\" #69ffe10592a8; "
+             "4: 14 lose 8-14 (56) #e058dab56e0c; 6: 4 lose 15 (4) #894732ab48c8") (NAMES))
           (vec "waldb-small" "fsync ., then a cut before the next acknowledged commit" "" "") (vec "waldb-small" "power" "" "")
           (vec "waldb-small" "power, before the first commit" "" "")
           (vec "waldb-small" "power, refused by design" "refused by design" (BY-DESIGN))

@@ -1,0 +1,77 @@
+#!/usr/bin/env alien-run
+;;; tests/db/storage/wal_create_over_test.aln -- db.wal: wal-db-create never writes over a database whose MANIFEST is missing.
+;;; Run with: build/alien-run --lib-dir lib tests/db/storage/wal_create_over_test.aln
+;;;
+;;; The rule is wal-no-database, and wal_no_database_test.aln tests all of it. Here: wal-db-create asks, and under its lock.
+;;; 1. MANIFEST lost at epoch 1 and 2, with the WAL, the checkpoint or both: refused, the files named, no byte changed, and with
+;;;    MANIFEST back every row is there. An error of the look is returned. The look comes after the lock.
+;;; 2. A create killed at each of its writes, syncs, renames, unlinks and opens: a second create works, unless MANIFEST had got
+;;;    its name; then it is refused, and the database opens.
+;;; It needs strace and fails without it.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import sh :as sh)
+(import str :as s)
+
+(def- (must a) ((r (res/Result a dbt/DbErr))) -> a (match r ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+(def- schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "")) nil 'wal))
+(def- put-rows ((d wal/WalDb) (k i64) (n i64)) -> wal/WalDb (!fs !try)
+  (if (fx> k n) d (put-rows (must (wal/wal-db-put-row d 1 (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbInt (fx* k 7)))) nil)) (fx+ k 1) n)))
+(def- create ((dir str)) -> (res/Result wal/WalDb dbt/DbErr) (!fs !fs-ro !try) (wal/wal-db-create dir "0123456789abcdef" (wal/WalSyncAlways) 0))
+;; A database with rows 1 to 5, in epoch 2 when later.
+(def- fill ((dir str) (later bool)) -> bool (!fs !fs-ro !try)
+  (let* ((d0 (put-rows (must (wal/wal-db-create-table (must (create dir)) (schema))) 1 3)) (d1 (if later (must (wal/wal-db-checkpoint d0)) d0))) (must (wal/wal-db-close (put-rows d1 4 5)))))
+(def- said ((r (res/Result wal/WalDb dbt/DbErr))) -> str (!fs) (match r ((res/Ok d) (let ((_ (wal/wal-db-close d))) "created")) ((res/Err e) (dbt/db-err-msg e))))
+(def- count ((dir str)) -> i64 (!fs !fs-ro !try) (match (wal/wal-db-open dir (wal/WalSyncAlways) 0) ((res/Err _) -1) ((res/Ok d) (let ((n (st/db-snap-count (wal/waldb-snap d) 1)) (_ (wal/wal-db-close d))) n))))
+
+;; Every file of dir but LOCK, with its bytes.
+(def- files ((dir str) (ns (list str)) (acc (list (pair str str)))) -> (list (pair str str)) (!fs-ro)
+  (cond ((null ns) acc) ((equal (car ns) "LOCK") (files dir (cdr ns) acc)) (t (files dir (cdr ns) (cons (cons (car ns) (read-file (cat dir "/" (car ns)))) acc)))))
+(def- all-files ((dir str)) -> (list (pair str str)) (!fs-ro) (files dir (sort-strs (sys-readdir dir)) nil))
+(def- sort-strs ((xs (list str))) -> (list str) (if (null xs) nil (ins (car xs) (sort-strs (cdr xs)))))
+(def- ins ((x str) (xs (list str))) -> (list str) (if (or (null xs) (string-lt x (car xs))) (cons x xs) (cons (car xs) (ins x (cdr xs)))))
+(def- string-lt ((a str) (b str)) -> bool (lt-at a b 0))
+(def- lt-at ((a str) (b str) (i i64)) -> bool (cond ((fx>= i (len b)) nil) ((fx>= i (len a)) t) ((fx= (at a i) (at b i)) (lt-at a b (fx+ i 1))) (t (fx< (at a i) (at b i)))))
+
+(def- say ((id str) (why str)) -> bool !io (if (equal why "") (progn (print (cat "[PASS] " id)) t) (progn (print (cat "[FAIL] " id ": " why)) nil)))
+(def- fresh ((root str) (n str)) -> str (!fs !exec) (let* ((d (cat root "/" n)) (_ (sys-exec (list "rm" "-rf" "--" d) "")) (_m (sys-mkdir d))) d))
+
+;; Part 1. drop: files that are lost besides MANIFEST. named: what the refusal must name.
+(def- lost ((root str) (later bool) (drop str) (named (list str))) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (fresh root "lost")) (_f (fill dir later)) (mf (read-file (cat dir "/MANIFEST"))) (_u (sys-unlink (cat dir "/MANIFEST"))) (kept (if (equal drop "") "" (read-file (cat dir "/" drop)))) (_d (if (equal drop "") nil (sys-unlink (cat dir "/" drop))))
+         (a (all-files dir)) (r (said (create dir))) (b (all-files dir)) (_w (bytes-write-file mf (cat dir "/MANIFEST") 420)) (_w2 (if (equal drop "") nil (bytes-write-file kept (cat dir "/" drop) 420))))
+    (say (cat "lost at epoch " (if later "2" "1") (if (equal drop "") "" (cat " with " drop)))
+         (cond ((not (s/contains r "its MANIFEST is missing")) (cat "not refused: " r)) ((not (all-in named r)) (cat "names other files: " r)) ((not (equal a b)) "a file was changed") ((not (fx= (count dir) 5)) "with MANIFEST back the rows are not there") (t "")))))
+(def- all-in ((ns (list str)) (r str)) -> bool (or (null ns) (and (s/contains r (cat "\"" (car ns) "\"")) (all-in (cdr ns) r))))
+(def- strace ((dir str) (args (list str))) -> str (!fs-ro !exec)
+  (nth 1 (sys-exec (append (list "strace" "-f" "-qq" "-o" (cat dir ".log")) (append args (list (or (sys-readlink "/proc/self/exe") "") "child" dir))) "")))
+;; The look at the folder fails: the error, and nothing changed.
+(def- blind ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (fresh root "blind")) (_f (fill dir nil)) (_u (sys-unlink (cat dir "/MANIFEST"))) (a (all-files dir)) (r (strace dir (list "-P" dir "-e" "inject=getdents64:error=EIO"))) (b (all-files dir)))
+    (say "the look fails" (cond ((not (s/contains r "can't look at the files")) (cat "says " r)) ((not (equal a b)) "a file was changed") (t "")))))
+;; In a new folder the lock is taken before the folder is read, and a second create meanwhile finds it locked.
+(def- in-turn ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (fresh root "turn")) (_r (strace dir (list "-e" "trace=flock,getdents64"))) (l (car (s/split-lines (read-file (cat dir ".log"))))) (d2 (fresh root "turn2")) (d (must (create d2))) (r (said (create d2))) (_c (wal/wal-db-close d)))
+    (say "the lock comes first" (cond ((not (s/contains l "flock(")) (cat "the first call is " l)) ((not (s/contains r "locked")) (cat "an open database: " r)) (t "")))))
+;; Part 2. Killed at the n-th call of a kind, from 1 on until none is left.
+(def- killed ((root str) (call str) (least i64) (n i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (fresh root "killed")) (out (strace dir (list "-e" (cat "inject=" call ":signal=KILL:when=" (str n)))))
+         (named (not (null (sys-lstat (cat dir "/MANIFEST"))))) (r (said (create dir)))
+         (why (cond (named (cond ((not (s/contains r "database already exists")) (cat "MANIFEST is there: " r)) ((not (fx= (count dir) 0)) "it does not open") (t ""))) ((equal r "created") "") (t r))))
+    (cond ((not (equal why "")) (say (cat "killed at " call " " (str n)) why)) ((s/contains out "created") (say (cat "killed at each " call) (if (fx< (fx- n 1) least) (cat "only " (str (fx- n 1)) " calls") ""))) ((fx> n 200) (say "killed" "no end")) (t (killed root call least (fx+ n 1))))))
+
+(def- run ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (all-true (list (lost root nil "" (list "wal.1.adbw")) (lost root nil "ckpt.1.adbc" (list "wal.1.adbw")) (lost root t "" (list "wal.2.adbw" "ckpt.2.adbc")) (lost root t "wal.2.adbw" (list "ckpt.2.adbc")) (lost root t "ckpt.2.adbc" (list "wal.2.adbw"))
+                  (blind root) (in-turn root)
+                  (killed root "openat" 8 1) (killed root "pwrite64" 4 1) (killed root "fdatasync" 3 1) (killed root "fsync" 2 1) (killed root "?rename,?renameat,?renameat2" 1 1) (killed root "?unlink,?unlinkat" 3 1))))
+(def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((a (cdr (sys-argv))))
+    (cond ((and (fx= (len a) 2) (equal (car a) "child")) (progn (write-stdout (cat (said (create (nth 1 a))) "\n")) 0))
+          ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] wal_create_over_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
+          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_wal_create" (lambda ((root str)) -> bool (run root))) 0 1)))))

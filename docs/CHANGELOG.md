@@ -511,6 +511,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   fast path. The search now covers every helper. The CI gate for the HTML5 hot loops passes again.
   On x86-64, the compiler also runs this analysis for packed-vector loops in modules above 2,048 functions with no
   write-proof proposals. A reverse-call worklist replaces repeated full-module scans for single-value call summaries.
+- **`wal-db-create` no longer writes over a database whose `MANIFEST` is missing or can't be read.** It answered ok and wrote an
+  empty WAL over the rows of epoch 1. It now refuses a directory with files that hold rows, names them and changes nothing
+  ([details](db.md#3-tier-walwriter-durability-dbwal)).
 - **A private `WalDb` database and `wal_fast` log stay private:** each checkpoint made its files new with mode `0644`, so
   everybody could read a database with mode `0600` afterwards. New files now have the rights of those that they replace.
   **Check the rights of databases that you protected this way** ([details](db.md#3-tier-walwriter-durability-dbwal)).

@@ -12,7 +12,7 @@
     wal-writer-buffered-bytes wal-writer-disk-offset wal-writer-fenced-p wal-writer-append wal-writer-append-checked
     wal-writer-flush wal-writer-flush-checked wal-writer-sync wal-writer-close wal-db-create wal-db-open
     wal-db-create-table wal-db-put-row wal-db-put-row-checked disk-db-commit-buffered wal-db-flush
-    wal-db-flush-checked wal-db-checkpoint wal-db-checkpoint-checked wal-db-close wal-db-recover wal-mode-like wal-open-new
+    wal-db-flush-checked wal-db-checkpoint wal-db-checkpoint-checked wal-db-close wal-db-recover wal-no-database wal-mode-like wal-open-new wal-try-open
     Manifest
     make-manifest manifest-p manifest-db-uuid manifest-epoch manifest-ckpt-lsn manifest-ckpt-tx-id WalRecovery
     make-walrecovery walrecovery-p walrecovery-snap walrecovery-last-valid-off walrecovery-truncated-bytes
@@ -1392,6 +1392,11 @@
             ((fx= lk -11) (let ((_ (fd-close fd))) (dbt/db-err-conflict (cat "database locked: " dir))))
             (t (let ((_ (fd-close fd))) (dbt/db-err-io (cat "flock failed: errno=" (str (fx* lk -1)))))))))))
 
+  ;; 0 when the file at path opens for reading and writing, else -errno. To be asked for each new file by its name before the rename
+  ;; that counts: when rights could not be set, a umask can have taken them from the owner too, and what is published then can't
+  ;; be opened by anybody.
+  (def wal-try-open ((path str)) -> i64 (!fs) (let ((fd (fd-open path 2 0))) (if (fx< fd 0) fd (fd-close fd))))
+
   ;; Write file bytes durably, with the rights mode (see wal-mode-like), via wal-open-new + fd-pwrite + fd-fdatasync + fd-close (always fdatasynced).
   (def- wal-write-file-durable ((path str) (mode i64) (data str)) -> (res/Result bool dbt/DbErr) (!fs)
     (let ((fd (wal-open-new path mode)))
@@ -1401,7 +1406,8 @@
           (if (not (fx= rc (len data)))
             (let ((_ (fd-close fd))) (dbt/db-err-uncertain (cat "write failed: " path)))
             (let* ((src (fd-fdatasync fd)) (_ (fd-close fd)))
-              (if (fx< src 0) (dbt/db-err-uncertain (cat "fdatasync failed: " path)) (res/Ok t))))))))
+              (if (fx< src 0) (dbt/db-err-uncertain (cat "fdatasync failed: " path))
+                (let ((e (wal-try-open path))) (if (fx< e 0) (dbt/db-err-io (cat "can't be opened: " path ": errno=" (str (fx- 0 e)))) (res/Ok t))))))))))
 
   ;; Fsync parent directory dir after atomic MANIFEST rename, failing closed on error.
   (def- wal-fsync-dir ((dir str)) -> (res/Result bool dbt/DbErr) (!fs)
@@ -1415,23 +1421,21 @@
       ((res/Err msg) (dbt/db-err-range (cat "checkpoint encode failed: " msg)))))
 
   ;; Stage durable checkpoint, WAL header, MANIFEST.tmp, pre-rename dir fsync, rename MANIFEST, and post-rename fsync. Each file
-  ;; gets the rights of the one of the epoch before; epoch 1 has none, and there the umask decides. MANIFEST is renamed only
-  ;; when the new WAL can be opened for writing: nobody could open the database otherwise.
+  ;; gets the rights of the one of the epoch before; epoch 1 of a new database has none, and there the umask decides. MANIFEST is renamed only
+  ;; when each of them could be opened by its name (wal-write-file-durable): nobody could open the database otherwise.
   (def- wal-stage-epoch ((dir str) (snap st/DbSnap) (uuid str) (ep i64)) -> (res/Result bool dbt/DbErr) (!fs !fs-ro !try)
     (let ((ck-p (cat dir "/ckpt." (str ep) ".adbc")) (w-p (cat dir "/wal." (str ep) ".adbw")) (old (cat "." (str (fx- ep 1)) ".adb"))
           (mt-p (cat dir "/MANIFEST.tmp")) (m-p (cat dir "/MANIFEST"))
           (m (make-manifest uuid ep (st/dbsnap-lsn snap) (st/dbsnap-tx-id snap))))
       (try-ok ((ck-bs (wal-ckpt-encode-safe snap ep)) (wh-bs (wal-header-encode uuid ep)) (m-bs (manifest-encode m))
                (_ (wal-write-file-durable ck-p (stage-mode dir ep (cat dir "/ckpt" old "c")) ck-bs))
-               (_ (wal-write-file-durable w-p (stage-mode dir ep (cat dir "/wal" old "w")) wh-bs)) (_ (wal-opens w-p))
+               (_ (wal-write-file-durable w-p (stage-mode dir ep (cat dir "/wal" old "w")) wh-bs))
                (_ (wal-write-file-durable mt-p (stage-mode dir ep m-p) m-bs)) (_ (wal-fsync-dir dir)))
         (if (not (sys-rename mt-p m-p))
                              (dbt/db-err-uncertain "MANIFEST rename failed")
                              (wal-fsync-dir dir)))))
-  (def- stage-mode ((dir str) (ep i64) (old str)) -> i64 (!fs-ro) (if (fx= ep 1) -1 (wal-mode-like dir old)))
-  (def- wal-opens ((path str)) -> (res/Result bool dbt/DbErr) (!fs)
-    (let* ((fd (wal-open-write-fd path)) (_ (if (fx>= fd 0) (fd-close fd) 0)))
-      (if (fx< fd 0) (dbt/db-err-io (cat "wal can't be opened: " path ": errno=" (str (fx- 0 fd)))) (res/Ok t))))
+  (def- stage-mode ((dir str) (ep i64) (old str)) -> i64 (!fs-ro) 
+    (let ((s (if (fx= ep 1) (fd-fstatat -100 (cat dir "/MANIFEST") 1) 0))) (if (and (not (vecp s)) (fx= s -2)) -1 (wal-mode-like dir old))))
 
   ;; The rights of a new file in dir that takes the place of the file old: those of old, and its owner can always read and
   ;; write it. The new one belongs to whoever writes it, and to a group that can't be seen here. Only in a directory whose
@@ -1452,14 +1456,68 @@
            (_ (if (or (fx< fd 0) (fx< mode 0)) 0 (fd-fchmod fd mode))))
       (if (and (fx= fd -17) (fx< u 0) (not (fx= u -2))) u fd)))
 
-  ;; Create a new WalDb at existing directory dir with exclusive LOCK, rejecting existing MANIFEST.
+  ;; What is at path: 2 nothing, 0 a regular file of at most n bytes, 1 anything else, or -errno when that can't be
+  ;; told. No link is followed, and nothing is opened: opening a FIFO would wait.
+  (def- look-at ((path str) (n i64)) -> i64 (!fs-ro)
+    (let ((s (fd-fstatat -100 path 1)))
+      (cond ((vecp s) (if (and (fx= (fxand (at s 3) 61440) 32768) (fx<= (at s 4) n)) 0 1)) ((fx= s -2) 2) (t s))))
+
+  ;; Looks at the names xs of epoch 1: acc with those that hold more than a create or a restore leaves there that never
+  ;; finished (a log of 36 bytes, a checkpoint of 56), behind 1 when there is such a rest, else 0, or -errno.
+  (def- first-epoch ((dir str) (xs (list str)) (rest i64) (acc str)) -> (pair i64 str) (!fs-ro)
+    (if (null xs) (cons rest acc)
+      (let* ((f (car xs)) (k (look-at (cat dir "/" f) (if (fx= (at f 0) 119) 36 56))))
+        (if (fx< k 0) (cons k "")
+          (first-epoch dir (cdr xs) (if (fx= k 0) 1 rest) (if (fx= k 1) (cat acc " \"" f "\"") acc))))))
+
+  ;; True when f has p, in lower case, at i, in any case.
+  (def- has-at-p ((f str) (i i64) (p str) (k i64)) -> bool
+    (or (fx>= k (len p))
+        (and (fx< (fx+ i k) (len f))
+             (let ((c (at f (fx+ i k)))) (fx= (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c) (at p k)))
+             (has-at-p f i p (fx+ k 1)))))
+
+  ;; True when f[i..z) is a number without a leading zero, other than 1.
+  (def- later-epoch-p ((f str) (a i64) (i i64) (z i64)) -> bool
+    (if (fx< i z) (and (fx>= (at f i) (if (fx= i a) 49 48)) (fx<= (at f i) 57) (later-epoch-p f a (fx+ i 1) z))
+      (and (fx> z a) (not (and (fx= z (fx+ a 1)) (fx= (at f a) 49))))))
+
+  ;; acc and the names of checkpoints and logs of a later epoch than 1, spelled as db.storage does but for the case, or
+  ;; with .tmp behind it, as db.pitr writes them. Of more than three only the number is given; n is how many came before.
+  (def- later-files ((names (list str)) (acc str) (n i64)) -> str
+    (if (null names) (if (fx> n 3) (cat acc " and " (str (fx- n 3)) " more") acc)
+      (let* ((f (car names)) (e (fx- (len f) 4)) (z (fx- (if (and (fx> e 0) (has-at-p f e ".tmp" 0)) e (len f)) 5))
+             (hit (or (and (has-at-p f 0 "wal." 0) (has-at-p f z ".adbw" 0) (later-epoch-p f 4 4 z))
+                      (and (has-at-p f 0 "ckpt." 0) (has-at-p f z ".adbc" 0) (later-epoch-p f 5 5 z)))))
+        (later-files (cdr names) (if (and hit (fx< n 3)) (cat acc " \"" f "\"") acc) (if hit (fx+ n 1) n)))))
+
+  ;; For whoever writes a new database into dir, asked under its LOCK: refuse a directory with a database, also when
+  ;; only its MANIFEST is missing, so that a new one is not written over old rows. What a create or a restore leaves
+  ;; that never finished holds none: the checkpoint of epoch 1 without a table (56 bytes), and a log with its header
+  ;; only (36), or less. t when there is such a rest. What can't be looked at is an error, never taken for nothing.
+  (def wal-no-database ((dir str)) -> (res/Result bool dbt/DbErr) (!fs !fs-ro)
+    (let* ((names (sys-readdir-result dir)) (there (cat "database already exists at: " dir))
+           (k (look-at (cat dir "/MANIFEST") 0))
+           (r (cond ((not (fx= k 2)) (cons k "")) ((numberp names) (cons names ""))
+                    (t (first-epoch dir (list "wal.1.adbw" "ckpt.1.adbc" "wal.1.adbw.tmp" "ckpt.1.adbc.tmp") 0 ""))))
+           (fs (if (numberp names) "" (later-files names (cdr r) 0))))
+      (cond
+        ((fx< (car r) 0) (dbt/db-err-io (cat "can't look at the files in " dir ": errno=" (str (fx* (car r) -1)))))
+        ((fx< k 2) (dbt/db-err-conflict there))
+        ((fx= (len fs) 0) (res/Ok (fx= (car r) 1)))
+        (t (dbt/db-err-conflict
+             (cat there ", but its MANIFEST is missing. Its files were not changed. Restore the whole directory"
+                  " from a copy, or, if you don't need the rows, delete" fs))))))
+
+  ;; Create a new WalDb at existing directory dir with exclusive LOCK, rejecting a database that is there, also one whose
+  ;; MANIFEST is missing (see wal-no-database).
   (def wal-db-create ((dir str) (db-uuid str) (sync-mode WalSyncMode) (max-rows i64))
       -> (res/Result WalDb dbt/DbErr) (!fs !fs-ro !try)
     (try-ok ((lk (wal-open-lock-fd dir)))
-      (let* ((lkfd (car lk)) (ltok (cdr lk)) (mfd (fd-open (cat dir "/MANIFEST") 0 0)))
-         (if (fx>= mfd 0)
-           (let* ((_c (fd-close mfd)) (_r (wal-release-lock lkfd ltok)))
-             (dbt/db-err-conflict "wal-db already exists"))
+      (let* ((lkfd (car lk)) (ltok (cdr lk)))
+         (match (wal-no-database dir)
+           ((res/Err e) (let ((_ (wal-release-lock lkfd ltok))) (dbt/db-err e "")))
+           ((res/Ok _)
            (let* ((eng0 (st/db-empty-engine db-uuid max-rows)) (snap0 (st/dbengine-snap eng0))
                   (w-p (cat dir "/wal.1.adbw")))
              (match (wal-stage-epoch dir snap0 db-uuid 1)
@@ -1472,7 +1530,7 @@
                       (if (walwriter-fenced w0)
                         (let* ((_w (fd-close wfd)) (_r (wal-release-lock lkfd ltok)))
                           (dbt/db-err-io (cat "wal token failed: " w-p)))
-                        (res/Ok (make-waldb dir 1 lkfd ltok eng0 w0)))))))))))))
+                        (res/Ok (make-waldb dir 1 lkfd ltok eng0 w0))))))))))))))
 
   ;; Decode MANIFEST, ckpt.<E>, and stream-replay wal.<E> via bounded fd-pread returning (epoch . WalRecovery).
   (def- wal-recover-full ((dir str)) -> (res/Result (pair i64 WalRecovery) dbt/DbErr) (!fs !fs-ro !try)

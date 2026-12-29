@@ -1,0 +1,65 @@
+#!/usr/bin/env alien-run
+;;; tests/db/storage/wal_no_database_test.aln -- db.wal: wal-no-database, "is there a database in this folder, also without MANIFEST?"
+;;; Run with: build/alien-run --lib-dir lib tests/db/storage/wal_no_database_test.aln
+;;;
+;;; Whoever writes a new database asks it under LOCK. Asked here, without any create: which files count as a database (sizes and
+;;; names at the borders, FIFOs, folders and links, which are never opened), what a stopped create may leave, that a look which
+;;; fails (strace) is an error and never "nothing there", how many names the text has, and that nothing in the folder changes.
+;;; It needs strace and fails without it.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.wal :as wal)
+(import sh :as sh)
+(import str :as s)
+
+(def- answer ((dir str)) -> str (!fs !fs-ro) (match (wal/wal-no-database dir) ((res/Ok left) (if left "left" "free")) ((res/Err e) (s/replace-all (dbt/db-err-msg e) dir "DIR"))))
+(def- say ((id str) (why str)) -> bool !io (if (equal why "") (progn (print (cat "[PASS] " id)) t) (progn (print (cat "[FAIL] " id ": " why)) nil)))
+(def- sh-do ((script str) (args (list str))) -> (list any) (!fs-ro !exec) (sys-exec (append (list "/bin/sh" "-c" script (or (sys-readlink "/proc/self/exe") "")) args) ""))
+(def- there () -> str "conflict: database already exists at: DIR")
+(def- lost ((names str)) -> str (cat (there) ", but its MANIFEST is missing. Its files were not changed. Restore the whole directory from a copy, or, if you don't need the rows, delete" names))
+;; A folder that script fills. The answer has to come within 10 s, and the folder must look the same afterwards.
+(def- asked ((root str) (id str) (script str) (want str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/asked")) (ls "{ ls -lAni --time-style=full-iso \"$1\" 2>&1 || true; }") (r (sh-do (cat "rm -rf \"$1\" && mkdir \"$1\" && cd \"$1\" && " script " && " ls " > \"$1.a\" && timeout 10 \"$0\" ask \"$1\"; e=$?; " ls " > \"$1.b\"; cmp -s \"$1.a\" \"$1.b\" || echo changed; exit $e") (list d))))
+    (say id (if (and (fx= (car r) 0) (equal (nth 1 r) (cat want "\n"))) "" (cat "status " (str (car r)) ": " (nth 1 r) (nth 2 r) "not " want)))))
+(def- file ((n str) (size i64)) -> str (cat "head -c " (str size) " /dev/zero > '" n "'"))
+(def- q ((n str)) -> str (cat " \"" n "\""))
+(def- alone ((root str) (n str) (size i64) (want str)) -> bool (!io !fs !fs-ro !exec) (asked root (cat n " of " (str size) " bytes") (file n size) want))
+(def- refused ((root str) (n str) (size i64)) -> bool (!io !fs !fs-ro !exec) (alone root n size (lost (q n))))
+;; Each kind of thing that is no regular file, under the name n.
+(def- odd ((root str) (n str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((want (if (equal n "MANIFEST") (there) (lost (q n)))))
+    (all-true (list (asked root (cat "a FIFO named " n) (cat "mkfifo " n) want) (asked root (cat "a folder named " n) (cat "mkdir " n) want)
+                    (asked root (cat "a link named " n) (cat (file "small" 1) " && ln -s small " n) want) (asked root (cat "a link to nothing named " n) (cat "ln -s nothing " n) want)))))
+;; Every look fails once, from the first on until none is left: always an error, over a database that lost its MANIFEST.
+(def- blind ((root str) (call str) (n i64) (least i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/blind")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && head -c 99 /dev/zero > \"$1/wal.1.adbw\" && strace -f -qq -o \"$1.log\" -e \"trace=$2\" -e \"inject=$2:error=EIO:when=$3\" \"$0\" ask \"$1\"" (list d call (str n))))
+         (hits (filter-in (s/split-lines (read-file (cat d ".log"))) "(INJECTED)")) (ours (filter-in hits "/blind")) (o (nth 1 r)))
+    (cond ((null hits) (say (cat "each " call " fails") (if (fx< (fx- n 1) least) (cat "only " (str (fx- n 1)) " calls") "")))
+          ((and (or (not (null ours)) (equal call "getdents64")) (not (s/starts-with o "io: can't look at the files in DIR: errno=5"))) (say (cat call " " (str n) " fails") (cat "says " o)))
+          (t (blind root call (fx+ n 1) least)))))
+(def- filter-in ((ls (list str)) (x str)) -> (list str) (cond ((null ls) nil) ((s/contains (car ls) x) (cons (car ls) (filter-in (cdr ls) x))) (t (filter-in (cdr ls) x))))
+(def- all-true ((bs (list bool))) -> bool (or (null bs) (and (car bs) (all-true (cdr bs)))))
+
+(def- run ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (all-true (list (asked root "an empty folder" "true" "free") (asked root "LOCK and other files" (cat (file "LOCK" 1) " && " (file "notes" 99) " && " (file "MANIFEST.tmp" 64)) "free")
+                  (alone root "wal.1.adbw" 36 "left") (refused root "wal.1.adbw" 37) (alone root "ckpt.1.adbc" 56 "left") (refused root "ckpt.1.adbc" 57) (alone root "wal.1.adbw" 0 "left")
+                  (alone root "wal.1.adbw.tmp" 36 "left") (refused root "wal.1.adbw.tmp" 37) (alone root "ckpt.1.adbc.tmp" 56 "left") (refused root "ckpt.1.adbc.tmp" 57)
+                  (refused root "wal.2.adbw" 0) (refused root "ckpt.10.adbc" 1) (refused root "WAL.2.ADBW" 1) (refused root "Ckpt.3.adbC" 1) (refused root "ckpt.2.adbc.tmp" 1) (refused root "wal.19.adbw.TMP" 1)
+                  (alone root "wal.01.adbw" 99 "free") (alone root "ckpt.0.adbc" 99 "free") (alone root "wal.2x.adbw" 99 "free") (alone root "wal..adbw" 99 "free") (alone root "wal.2.adbc" 99 "free") (alone root "my-wal.2.adbw" 99 "free") (alone root "wal.daily.adbw" 99 "free")
+                  (alone root "wal." 99 "free") (alone root ".tmp" 99 "free") (alone root "wal.tmp" 99 "free") (alone root (cat "wal" (bytes-byte 14) "2" (bytes-byte 14) "adbw") 99 "free") (alone root "MANIFEST" 0 (there))
+                  (asked root "log and checkpoint" (cat (file "wal.1.adbw" 99) " && " (file "ckpt.1.adbc" 99)) (lost (cat (q "wal.1.adbw") (q "ckpt.1.adbc"))))
+                  (asked root "a file that can't be read" (cat (file "wal.1.adbw" 99) " && chmod 000 wal.1.adbw") (lost (q "wal.1.adbw")))
+                  (many root) (odd root "MANIFEST") (odd root "wal.1.adbw") (odd root "ckpt.1.adbc") (odd root "wal.2.adbw") (blind root "newfstatat" 1 5) (blind root "getdents64" 1 1)
+                  (asked root "a folder that is gone" "cd / && rmdir \"$1\"" "io: can't look at the files in DIR: errno=2"))))
+;; Many later files: at most three are named, and the number of the others.
+(def- many ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((d (cat root "/many")) (r (sh-do "rm -rf \"$1\" && mkdir \"$1\" && cd \"$1\" && i=2; while [ $i -lt 502 ]; do : > wal.$i.adbw; i=$((i+1)); done; \"$0\" ask \"$1\"" (list d))) (o (nth 1 r)))
+    (say "500 later files" (if (and (s/contains o ".adbw\" and 497 more\n") (fx= (count-in o ".adbw\"" 0 0) 3)) "" (cat "says " o)))))
+(def- count-in ((x str) (p str) (i i64) (n i64)) -> i64 (let ((k (string-find x p i))) (if (fx< k 0) n (count-in x p (fx+ k 1) (fx+ n 1)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((a (cdr (sys-argv))))
+    (cond ((and (fx= (len a) 2) (equal (car a) "ask")) (progn (print (answer (nth 1 a))) 0))
+          ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] wal_no_database_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
+          (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_no_db" (lambda ((root str)) -> bool (run root))) 0 1)))))

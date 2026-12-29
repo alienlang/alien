@@ -240,7 +240,7 @@
            (_u (sys-unlink tmp)) (fd (fd-open tmp 78 420)))
       (cond
         ((fx< fd 0) (let ((_ (fd-close lock))) nil))
-        ((not (and (fx= (fd-pwrite fd (header 0 0) 0) 24) (fx= (fd-fdatasync fd) 0) (sys-rename tmp path)))
+        ((not (and (fx= (fd-pwrite fd (header 0 0) 0) 24) (fx= (fd-fdatasync fd) 0) (fx= (wal/wal-try-open tmp) 0) (sys-rename tmp path)))
          (let ((_ (fd-close fd)) (_r (sys-unlink tmp)) (_lk (fd-close lock))) nil))
         ((not (fx= (fd-fsync-dir dir) 0))
          (let ((_ (fd-close fd)) (_r (sys-unlink path)) (_lk (fd-close lock))) nil))
@@ -299,7 +299,7 @@
   (def- publish ((log WalFastLog) (fd i64) (tmp str) (base i64) (count i64) (buf !u8-vec))
       -> (? WalFastLog) (!fs !fs-ro !try)
     (let* ((dir (walfastlog-dir log))
-           (renamed (and (fx= (fd-fdatasync fd) 0)
+           (renamed (and (fx= (fd-fdatasync fd) 0) (fx= (wal/wal-try-open tmp) 0)
                          (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp (cat dir "/fast.adbw")))))
                            ((res/Ok ok) ok) ((res/Err _) nil)))))
       (if (and renamed (fx= (fd-fsync-dir dir) 0))
