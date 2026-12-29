@@ -7,6 +7,7 @@
 (import result :as res)
 (import msgpack_checked :as mc)
 (import data.msgpack :as mp)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts from bytes-of behind rep same-bytes?))
 
 (def- hex-nib ((c i64)) -> i64
   (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
@@ -179,6 +180,82 @@
       (fx= (mc/msgpack-validate-stream (u8-hex "01c1") 0 2 16 10 7) -3)
       (match (mc/msgpack-validate-checked (u8-hex "c1") 0 1 16 10 7) ((res/Err _) t) (_ nil)))))
 
+;; Limits and edges. The answers come from the MessagePack specification and, where a row says so, from the module's own
+;; rules. The specification only recommends the shortest form; the module demands it when its canonical flag is set.
+
+;; Items with the canonical flag, one at a time, as some have 64 KB and more.
+(def- edge-canonical-items () -> str
+  (all-texts
+    (list
+      (edge-item (vec "the canonical flag takes a str 8 from 32 bytes on, as 31 are a fixstr"
+        (append (list 217 32) (rep 97 32 nil)) 34))
+      (edge-item (vec "the canonical flag refuses the longer form: 31 bytes are a fixstr" (append (list 217 31) (rep 97 31 nil)) -6))
+      (edge-item (vec "the canonical flag refuses the longer form: 255 bytes are a str 8" (append (list 218 0 255) (rep 97 255 nil)) -6))
+      (edge-item (vec "the canonical flag refuses the longer form: 65535 bytes are a str 16" (append (list 219 0 0 255 255) (rep 97 65535 nil)) -6))
+      (edge-item (vec "the canonical flag refuses the longer form: 255 bytes are a bin 8" (append (list 197 0 255) (rep 0 255 nil)) -6))
+      (edge-item (vec "the canonical flag refuses the longer form: 65535 bytes are a bin 16" (append (list 198 0 0 255 255) (rep 0 65535 nil)) -6))
+      (edge-item (vec "the canonical flag refuses the longer form: 255 bytes are an ext 8" (append (list 200 0 255 1) (rep 0 255 nil)) -6))
+      (edge-item (vec "the canonical flag refuses the longer form: 65535 bytes are an ext 16" (append (list 201 0 0 255 255 1) (rep 0 65535 nil)) -6))
+      (edge-item (vec "the canonical flag takes an array 16 from 16 items on, as 15 are a fixarray"
+        (append (list 220 0 16) (rep 0 16 nil)) 19))
+      (edge-item (vec "the canonical flag refuses the longer form: 15 items are a fixarray" (append (list 220 0 15) (rep 0 15 nil)) -6))
+      (edge-item (vec "the canonical flag refuses the longer form: 65535 items are an array 16" (append (list 221 0 0 255 255) (rep 0 65535 nil)) -6))
+      (edge-item (vec "the canonical flag refuses the longer form: 65535 pairs are a map 16" (append (list 223 0 0 255 255) (rep 0 131070 nil)) -6))
+      (edge-item (vec "65536 bytes are a str 32" (append (list 219 0 1 0 0) (rep 97 65536 nil)) 65541))
+      (edge-item (vec "65536 bytes are a bin 32" (append (list 198 0 1) (rep 0 65538 nil)) 65541))
+      (edge-item (vec "65536 bytes are an ext 32" (append (list 201 0 1 0 0 1) (rep 0 65536 nil)) 65542))
+      (edge-item (vec "65536 items are an array 32" (append (list 221 0 1) (rep 0 65538 nil)) 65541))
+      (edge-item (vec "65536 pairs are a map 32" (append (list 223 0 1) (rep 0 131074 nil)) 131077))
+      (edge-item (vec "a float 64 has 8 bytes" (list 203 63 248 0 0 0 0 0) -2)))))
+
+;; One item.
+(def- edge-item ((row (tuple str (list i64) i64))) -> str
+  (wrong-row (list row)
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (mc/msgpack-validate-exact b s (u8-vec-len b) 8 1000000 1)))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "the module's stack holds one item more than its depth, up to depth 1024"
+        (and (fx= (mc/msgpack-stack-len 1024) 1025) (fx= (mc/msgpack-stack-len 1025) -1)))
+      (cons "the module's budget counts the items of a stream"
+        (let ((b (bytes-of (list 1 2))))
+          (and (fx= (mc/msgpack-validate-stream b 0 2 8 2 0) 2)
+               (fx= (mc/msgpack-validate-stream b 0 2 8 1 0) -5))))
+      (cons "a span does not start before the buffer" (not (mc/msgpack-valid? (bytes-of (list 127)) -1 -1 8 10 0)))
+      (cons "31 bytes of text have a header of 1 byte"
+        (and (fx= (mc/msgpack-str-hdr-size 31) 1) (fx= (mc/msgpack-str-hdr-size 32) 2)))
+      (cons "false is c2 and true is c3"
+        (and (same-bytes? (mc/msgpack-encode-bool-into (u8-vec-make 1 0) 0 nil) (list 194) 0)
+             (same-bytes? (mc/msgpack-encode-bool-into (u8-vec-make 1 0) 0 t) (list 195) 0)))
+      (cons "128 is a uint 8"
+        (same-bytes? (mc/msgpack-encode-uint-into (u8-vec-make 2 0) 0 0 128) (list 204 128) 0))
+      (cons "text outside the buffer is not valid"
+        (and (not (mc/msgpack-utf8-valid-span? (bytes-of nil) 17 0))
+             (not (mc/msgpack-utf8-valid-span? (bytes-of (list 65)) -1 1))
+             (mc/msgpack-utf8-valid-span? (bytes-of nil) 0 0))))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "an item starts at its offset"
+        (let ((b (behind 10 (list 1))))
+          (and (fx= (mc/msgpack-validate-strict b 10 11 8 10) 11) (fx= (mc/msgpack-validate-stream b 10 11 8 10 7) 11)
+               (mc/msgpack-valid? b 10 11 8 10 7) (res/ok-p (mc/msgpack-validate-checked b 10 11 8 10 7)))))
+      (cons "text and bytes are read at their offset"
+        (let ((src (bytes-of (list 9 9 97 98))))
+          (and (same-bytes? (mc/msgpack-encode-str-into (u8-vec-make 3 170) 0 src 2 2) (list 162 97 98) 0)
+               (same-bytes? (mc/msgpack-encode-bin-into (u8-vec-make 4 170) 0 src 2 2) (list 196 2 97 98) 0))))
+      (cons "headers are written at their offset"
+        (and (same-bytes? (mc/msgpack-encode-array-hdr-into (u8-vec-make 2 170) 1 3) (list 170 147) 0)
+             (same-bytes? (mc/msgpack-encode-map-hdr-into (u8-vec-make 2 170) 1 3) (list 170 131) 0))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-canonical-items) (edge-checks) (edge-offsets))))
+
 (def- test-encoders-and-into-clean () -> bool
   (let* ((s-ok (u8-hex "68656c6c6f"))
          (s-bad (u8-hex "eda080"))
@@ -228,7 +305,10 @@
                                       (mp/mpopts-with-canonical? (mp/mp-default-opts) t))))))
 
 (def main () -> str
-  (if (and (test-all-format-families) (test-canonical-utf8-nan-errors)
-           (test-adversarial-depth-budget-stream) (test-encoders-and-into-clean))
-    "MSGPACK_CHECKED_OK all256+utf8+canon+nan+diff+enc ALL_TESTS_PASSED"
-    "MSGPACK_CHECKED_FAIL"))
+  (cond
+    ((not (equal (wrong-edge) ""))
+     (error (cat "msgpack_checked_test: " (wrong-edge))))
+    ((and (test-all-format-families) (test-canonical-utf8-nan-errors)
+          (test-adversarial-depth-budget-stream) (test-encoders-and-into-clean))
+     "MSGPACK_CHECKED_OK all256+utf8+canon+nan+diff+enc ALL_TESTS_PASSED")
+    (t "MSGPACK_CHECKED_FAIL")))

@@ -8,6 +8,77 @@
 (import png_checked :as png)
 (import png_checked_mods.validation :only (test-crc-flags-ihdr-primitives test-errors-1-to-7 test-chunk-ordering-and-plte-trns))
 (import png_checked_mods.limits_and_roundtrip :only (test-errors-9-to-13 test-boundary-accepts-and-0xaa-encoder spin-zero-alloc test-roundtrip-and-meta-reuse))
+(import checked_tables.rows :only (wrong-row wrong-check all-texts from bytes-of behind rep))
+
+;; Limits and edges. The answers come from the PNG specification and, where a row says so, from the module's own rules.
+;; The limits on size, chunks and bytes are arguments.
+
+;; An image of one pixel with three chunks, checked with a limit on the number of chunks.
+(def- pixel-with-limit ((max-chunks i64)) -> i64
+  (let ((b (bytes-of (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 1 0 0 0 1 8 6 0 0 0 31 21 196 137 0 0 0
+      16 73 68 65 84 120 1 1 5 0 250 255 0 0 0 0 0 0 5 0 1 100 120 149 56 0 0 0 0 73 69 78 68 174 66 96 130))))
+    (png/png-validate b 0 (u8-vec-len b) 0 16384 268435456 1073741824 max-chunks 16777216 4096)))
+
+;; Images.
+(def- edge-images () -> str
+  (wrong-row
+    (list
+      (vec "one pixel"
+        (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 1 0 0 0 1 8 6 0 0 0 31 21 196 137 0 0 0 16 73 68
+              65 84 120 1 1 5 0 250 255 0 0 0 0 0 0 5 0 1 100 120 149 56 0 0 0 0 73 69 78 68 174 66 96 130)
+        73)
+      (vec "a chunk type has letters only"
+        (list 137 80 78 71 13 10 26 10 0 0 0 13 96 72 68 82 0 0 0 1 0 0 0 1 8 6 0 0 0 80 0 114 174 0 0 0 16 73 68 65
+              84 120 1 1 5 0 250 255 0 0 0 0 0 0 5 0 1 100 120 149 56 0 0 0 0 73 69 78 68 174 66 96 130)
+        -3)
+      (vec "the last checksum is cut off"
+        (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 1 0 0 0 1 8 6 0 0 0 31 21 196 137 0 0 0 16 73 68
+              65 84 120 1 1 5 0 250 255 0 0 0 0 0 0 5 0 1 100 120 149 56 0 0 0 0 73 69 78 68 174 66 96)
+        -4)
+      (vec "the first checksum is cut off"
+        (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 1 0 0 0 1 8 6 0 0 0 31 21 196)
+        -4))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (png/png-validate b s (u8-vec-len b) 0 16384 268435456 1073741824 64 16777216 4096)))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "the chunk limit counts every chunk"
+        (and (fx= (pixel-with-limit 3) 73) (fx= (pixel-with-limit 256) 73) (fx= (pixel-with-limit 2) -10)
+             (fx= (pixel-with-limit 0) -10)))
+      (cons "a span does not end before it starts"
+        (fx= (png/png-validate (bytes-of nil) 1 0 0 16384 268435456 1073741824 64 16777216 4096) -1))
+      (cons "the module's limit of no chunks comes before every chunk error"
+        (fx=
+          (png/png-validate (bytes-of (append (list 137 80 78 71 13 10 26 10) (rep 0 12 nil))) 0 20 0 16384
+            268435456 1073741824 0 16777216 4096) -10))
+      (cons "a limit of one chunk reads one chunk"
+        (fx=
+          (png/png-validate (bytes-of (append (list 137 80 78 71 13 10 26 10) (rep 0 12 nil))) 0 20 0 16384
+            268435456 1073741824 1 16777216 4096) -3))
+      (cons "an image with as many rows as fit"
+        (fx= (png/png-decoded-bytes 1073741823 1073741823 0 8 0) 1152921503533105152))
+      (cons "seven bytes are no signature"
+        (let ((b (bytes-of (list 137 80 78 71 13 10 26 10))))
+          (and (png/png-has-sig? b 0 8) (not (png/png-has-sig? b 0 7)))))
+      (cons "bad arguments are not valid"
+        (not (png/png-valid? (bytes-of nil) 0 0 32 16384 268435456 1073741824 64 16777216 4096)))
+      (cons "the module counts up to 2^60 - 1 bytes in an image"
+        (fx= (png/png-decoded-bytes 1073741824 1073741823 0 8 0) 1152921504606846975)))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "a header starts at its offset"
+        (let (((m !i64-vec) (png/png-parse-ihdr-into (behind 10 (list 0 0 0 1 0 0 0 1 8 6 0 0 0)) 10 13 0 16 256 1024
+                              (png/png-meta-new))))
+          (fx>= (png/png-meta-rc m) 0))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-images) (edge-checks) (edge-offsets))))
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
@@ -24,4 +95,5 @@
     ((not (test-errors-9-to-13)) (error "png_checked_test: errors -9..-13 failed"))
     ((not (test-boundary-accepts-and-0xaa-encoder)) (error "png_checked_test: boundary accepts / 0xAA encoder failed"))
     ((not (test-roundtrip-and-meta-reuse)) (error "png_checked_test: roundtrip / meta reuse failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "png_checked_test: " (wrong-edge))))
     (t "PNG_CHECKED_OK ALL_TESTS_PASSED")))
