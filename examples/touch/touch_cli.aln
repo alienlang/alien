@@ -2143,6 +2143,9 @@
                                 "<meta name=\"theme-color\" content=\"#0b0d12\">\n"
                                 "<title>" app-name "</title>\n"
                                 "<link rel=\"manifest\" href=\"./manifest.webmanifest\">\n"
+                                ;; The HTML standard gives boot.mjs a preloaded file only when both name the same integrity.
+                                "<link rel=\"preload\" as=\"fetch\" href=\"./alien_touch_core.wasm\" integrity=\"" core-sri "\" crossorigin=\"anonymous\">\n"
+                                "<link rel=\"preload\" as=\"fetch\" href=\"./app.aot.wasm\" integrity=\"" app-sri "\" crossorigin=\"anonymous\">\n"
                                 "<link rel=\"modulepreload\" href=\"./alien_touch_web.mjs\" integrity=\"" js-sri "\" crossorigin=\"anonymous\">\n"
                                 "<style>html,body,#app{margin:0;padding:0;width:100%;height:100%;overflow:hidden;font-family:-apple-system,system-ui,sans-serif}</style>\n"
                                 "<script type=\"module\" src=\"./boot.mjs\" integrity=\"" boot-sri "\" crossorigin=\"anonymous\"></script>\n"

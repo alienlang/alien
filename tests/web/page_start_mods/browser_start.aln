@@ -1,0 +1,74 @@
+;;; tests/web/page_start_mods/browser_start.aln -- Starts a built page in a real headless browser, for alienpic_e2e_test.aln.
+;;; The server holds back the reply for the page's entry module until the browser has asked for every other file that the
+;;; start needs. A page that finds these files only by running the module before them cannot pass.
+
+(module page_start_mods.browser_start
+  (export find-browser check-start)
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as j)
+  (import web_bridge :as b)
+  (import web_test_helpers :as h)
+
+  ;; The first supported headless browser on PATH, or nil.
+  (def- first-browser ((names (list str))) -> (? str) (!fs-ro !exec)
+    (if (null names) nil (or (sh/which (car names)) (first-browser (cdr names)))))
+  (def find-browser () -> (? str) (!fs-ro !exec)
+    (first-browser (list "chromium" "chromium-browser" "google-chrome" "google-chrome-stable" "headless_shell")))
+
+  ;; Serve dir. Keep the request for gate in held until log has all of files, or for 10 s; missing is what log lacks then.
+  (def- server-steps ((dir str) (gate str) (files (list str))) -> (list any)
+    (list
+      (b/s-mk "srv" "static_server" (b/jmap (list (cons "rootDir" dir))))
+      (b/s-call "serve" (list "srv" "server" "listeners") (list "request"))
+      (b/s-let "serve" (b/rp (list "serve" 0)))
+      (b/s-call0 (list "srv" "server" "removeAllListeners") (list "request"))
+      (b/s-let "files" (b/jlist files))
+      (b/s-let "log" (b/jvec)) (b/s-let "held" (b/jvec)) (b/s-let "missing" (b/jn))
+      (b/s-let "lacks" (b/jfn nil nil (b/jfilter (b/r "files") "f" (b/jnot (b/jinc (b/r "log") (b/r "f"))))))
+      (b/s-let "release" (b/jfn nil
+        (list (b/s-if (b/jisnull (b/r "missing"))
+                (list (b/s-call "_m" "lacks" nil) (b/s-mut "missing" (b/r "_m"))
+                      (b/s-each "p" (b/r "held") (list (b/s-call0 "serve" (list (b/rp (list "p" 0)) (b/rp (list "p" 1)))))))))
+        (b/jundef)))
+      (b/s-call0 (list "srv" "server" "on") (list "request" (b/jfn (list "q" "s")
+        (list (b/s-push "log" (b/rp (list "q" "url")))
+              (b/s-if2 (b/jand (list (b/jisnull (b/r "missing")) (b/jeq (b/rp (list "q" "url")) gate)))
+                (list (b/s-push "held" (b/jlist (list (b/r "q") (b/r "s")))))
+                (list (b/s-call0 "serve" (list (b/r "q") (b/r "s")))))
+              (b/s-call "_l" "lacks" nil)
+              (b/s-if (b/jand (list (b/jgt (b/jlen (b/r "held")) 0) (b/jeq (b/jlen (b/r "_l")) 0))) (list (b/s-call0 "release" nil))))
+        (b/jundef))))
+      (b/s-call0 "setTimeout" (list (b/r "release") 10000))))
+
+  ;; Print the page's document after its start, and count each file's requests before the service worker reads them too.
+  (def- visit-steps ((browser str) (prof str)) -> (list any)
+    (list
+      (b/s-call "cp" (list "process" "getBuiltinModule") (list "node:child_process"))
+      (b/s-defer "ran")
+      (b/s-call0 (list "cp" "execFile")
+        (list browser
+              (b/jlist (list "--headless" "--disable-gpu" "--no-sandbox" (cat "--user-data-dir=" prof) "--virtual-time-budget=10000"
+                             "--dump-dom" (b/jcat (list (b/rp (list "srv" "baseUrl")) "/"))))
+              (b/jmap (list (cons "timeout" 60000) (cons "maxBuffer" 67108864)))
+              (b/jfn (list "e" "o") (list (b/s-resolve "ran" (b/jlist (list (b/sstr (b/r "e")) (b/r "o"))))) (b/jundef))))
+      (b/s-await "ran" (b/rp (list "ran" "promise")))
+      (b/s-let "sw" (b/jfindidx (b/r "log") "x" (b/jeq (b/r "x") "/sw.js")))
+      (b/s-let "page" (b/jcond (b/jlt (b/r "sw") 0) (b/r "log") (b/jslice (b/r "log") 0 (b/r "sw"))))
+      (b/s-outs (list (cons "err" (b/rp (list "ran" 0))) (cons "dom" (b/rp (list "ran" 1))) (cons "missing" (b/r "missing"))
+                      (cons "twice" (b/jfilter (b/r "files") "f" (b/jne 1 (b/jlen (b/jfilter (b/r "page") "x" (b/jeq (b/r "x") (b/r "f")))))))))))
+
+  ;; The page in dir, whose entry module is gate, asks at once for all of files and for each of them only once, and starts:
+  ;; its document then has a button with the text want.
+  (def check-start ((node str) (root str) (browser str) (dir str) (gate str) (files (list str)) (want str) (label str))
+      -> bool (!io !fs !fs-ro !exec !try)
+    (sh/with-temp-dir "page-start"
+      (lambda ((prof str)) -> bool
+        (let* ((r (b/run-steps (list node) root (append (server-steps dir gate files) (visit-steps browser prof)) label))
+               (missing (j/jget-vec r "missing" (vec "no request for the entry module"))) (twice (j/jget-vec r "twice" (vec))))
+          (h/chk-eq-s (j/jget-str r "err" "") "null" (cat label ": browser"))
+          (h/chk (fx= (len missing) 0) (cat label ": not requested before the entry module ran: " (j/encode missing)))
+          (h/chk (fx= (len twice) 0) (cat label ": not requested exactly once: " (j/encode twice)))
+          (h/chk (s/contains (j/jget-str r "dom" "") want) (cat label ": the page did not start"))
+          (print (cat "[PASS] " label ": all " (str (len files)) " files of the start are requested at once and used"))
+          t)))))
