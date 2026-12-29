@@ -265,31 +265,29 @@
 (def- active-slot ((app (ptr u8 mut))) -> (ptr u8 mut)
   (return (call-leaf slot-of app (call-leaf get32 app (offsetof AmApp code_active)))))
 
-;; Encode the committed State into the tape with its descriptor and schema hash, which change only if that succeeds.
-(def- encode-checkpoint ((tape (ptr u8 mut)) (app (ptr u8 mut))) -> i64
+;; Encode the committed State into the tape, then keep the running schema's hash and descriptor beside it. An encode that
+;; fails may have torn the old snapshot, so the tape has no checkpoint until the new one is complete.
+(def- write-checkpoint ((tape (ptr u8 mut)) (app (ptr u8 mut))) -> i64
   (let* ((slot (ptr u8 mut) (call-leaf active-slot app)) (ctx (ptr u8 mut) (call-leaf ctx-of app))
          (desc (ptr u8) (call-leaf getp slot (offsetof AmCodeSlot desc)))
+         (n i64 (call-leaf get32 slot (offsetof AmCodeSlot desc_len)))
          (out_len (ptr u32 mut) (call-leaf at32 tape (offsetof AmDevTape ckpt_len))))
+    (ptr-put-u8! tape (offsetof AmDevTape has_ckpt) 0)
     (c_ctx_setup app ctx slot)
     (call-leaf put64 ctx (offsetof AmExecCtx work) 1000000)
-    (let ((rc i64 (c_encode ctx (call-leaf get64 app (offsetof AmApp committed_state)) desc
-                            ;; ckpt_amst is the first field of AmDevTape.
-                            (call-leaf get32 slot (offsetof AmCodeSlot desc_len)) tape (countof AmDevTape ckpt_amst) out_len)))
+    ;; ckpt_amst is the first field of AmDevTape.
+    (let ((rc i64 (c_encode ctx (call-leaf get64 app (offsetof AmApp committed_state)) desc n tape
+                            (countof AmDevTape ckpt_amst) out_len)) (at0 i64 (offsetof AmDevTape ckpt_desc)) (i i64 0))
       (call-leaf putw app (+ (offsetof AmApp frame) (offsetof AmArena used)) 0)
       (call-leaf put32 ctx (offsetof AmExecCtx trap) 0)
-      (return rc))))
-
-;; Keep the running schema's hash and descriptor beside the snapshot.
-(def- keep-schema ((tape (ptr u8 mut)) (app (ptr u8 mut))) -> i64
-  (let* ((slot (ptr u8 mut) (call-leaf active-slot app)) (desc (ptr u8) (call-leaf getp slot (offsetof AmCodeSlot desc)))
-         (n i64 (call-leaf get32 slot (offsetof AmCodeSlot desc_len))) (at0 i64 (offsetof AmDevTape ckpt_desc)) (i i64 0))
-    (call-leaf put64 tape (offsetof AmDevTape ckpt_schema_hash) (call-leaf get64 slot (offsetof AmCodeSlot schema_hash)))
-    (call-leaf put32 tape (offsetof AmDevTape ckpt_desc_len) n)
-    (while (< i n)
-      (ptr-put-u8! tape (+ at0 i) (ptr-load-u8 desc i))
-      (set! i (+ i 1)))
-    (ptr-put-u8! tape (offsetof AmDevTape has_ckpt) 1)
-    (return 0)))
+      (if (!= rc 0) (return rc))
+      (call-leaf put64 tape (offsetof AmDevTape ckpt_schema_hash) (call-leaf get64 slot (offsetof AmCodeSlot schema_hash)))
+      (call-leaf put32 tape (offsetof AmDevTape ckpt_desc_len) n)
+      (while (< i n)
+        (ptr-put-u8! tape (+ at0 i) (ptr-load-u8 desc i))
+        (set! i (+ i 1)))
+      (ptr-put-u8! tape (offsetof AmDevTape has_ckpt) 1)
+      (return 0))))
 
 ;; Take a checkpoint of an app that this thread has entered.
 (def- checkpoint ((tape (ptr u8 mut)) (app (ptr u8 mut))) -> i64
@@ -297,9 +295,7 @@
     (if (!= rc 0) (return rc))
     (if (= (call-leaf get8 slot (offsetof AmCodeSlot loaded)) 0) (return -1))
     (if (> (call-leaf get32 slot (offsetof AmCodeSlot desc_len)) (countof AmDevTape ckpt_desc)) (return -9))
-    (set! rc (call-leaf encode-checkpoint tape app))
-    (if (= rc 0) (call-leaf keep-schema tape app))
-    (return rc)))
+    (return (call-leaf write-checkpoint tape app))))
 
 ;; Snapshot the committed State into a tape.
 (def am_dev_tape_checkpoint ((tape (ptr u8 mut)) (app (ptr u8 mut))) -> isize

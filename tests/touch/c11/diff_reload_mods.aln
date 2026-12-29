@@ -10,7 +10,7 @@
     desc-wrap-vec-theme2 desc-wrap-vec-theme3 desc-adt-st-a desc-adt-st-b
     desc-unused-i59 desc-list-i59 desc-rec-v1 desc-rec-v2 desc-mut-adt-v2 desc-mut-adt-wide-v2 desc-adt-struct-v2
     build-v2-schema build-v3-migrating build-v1-trap-view
-    build-theme-mod build-scalar-mod build-nested-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod
+    build-theme-mod build-tail-mod build-scalar-mod build-nested-mod build-wrap-mod build-adt-mod build-counter-mod build-rec-mod
     build-list-mod build-endless-mod build-timer-mod build-ret-ambc
     snap-take snap-assert-unchanged snap-free check-struct-i59-str
     amdp-hdr-init! amdp-append-fn)
@@ -179,6 +179,25 @@
         (bc/bc-ld! f 1 (fc/struct-tag 1 0))
         (emit-theme-fields f vals has-fg-str fg-str 0 fc-cnt)
         (bc/bc-emit! f (bc/enc-abc 32 0 1 fc-cnt)) (bc/bc-ret! f 0))
+      (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
+      (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
+      (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
+
+  ;; Build a module whose State is T{n: i59, s: str, t: texpr}, with t last in a snapshot. t is nil, true, the i59 `tail`,
+  ;; an empty vec or constructor `tail` of St, which are A and one with a 10-letter name.
+  (def build-tail-mod ((texpr (list i64)) (n i64) (s str) (tail i64)) -> (pair int i64) (!io !ffi)
+    (let ((b (bc/bc-new)) (tag (car texpr)))
+      (bc/bc-desc-list! b
+        (append (list 2 0 7 2 0 83 116 2 0 1 0 65 0 0 10 0 66 66 66 66 66 66 66 66 66 66 0 0
+                      6 1 0 84 3 0 1 0 110 2 1 0 115 3 1 0 116) (append texpr (list 8 1 0))))
+      (let ((f (bc/bc-fn b 0 12 0)))
+        (bc/bc-ld! f 1 (fc/struct-tag 2 0)) (bc/bc-ld! f 2 n) (bc/bc-lds! f 3 s)
+        (cond ((fx= tag 0) (bc/bc-nil! f 4))
+              ((fx= tag 1) (bc/bc-ldc! f 4 (bc/bc-const b 3 2)))
+              ((fx= tag 2) (bc/bc-ld! f 4 tail))
+              ((fx= tag 5) (bc/bc-mkvec! f 4 8 0))
+              (t (bc/bc-ld! f 5 (fc/struct-tag 1 tail)) (bc/bc-emit! f (bc/enc-abc 32 4 5 0))))
+        (bc/bc-emit! f (bc/enc-abc 32 0 1 3)) (bc/bc-ret! f 0))
       (bc/bc-emit-update-id! (bc/bc-fn b 2 8 1))
       (bc/bc-emit-box-view! (bc/bc-fn b 1 16 2) 100)
       (let ((out (bc/bc-build b))) (bc/bc-free b) out)))
