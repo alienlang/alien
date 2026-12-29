@@ -1,0 +1,142 @@
+(import spdx_checked :as p)
+(import observe :as o)
+(import str :as s)
+
+;; Exercise validate-into, meta-rc, validate, valid?, canonical-size, emit-check, and emit-canonical-into on a slice.
+(def- row-span ((name str) (text str) (start i64) (end i64) (max-len i64) (max-depth i64)
+                (max-terms i64) (flags i64) (cap i64) (wp i64) (slots i64) (seed i64)) -> any !io
+  (let* ((src (o/bytes (cat "#?!" text "z!")))
+         (meta (p/spdx-validate-into src start end max-len max-depth max-terms flags (i64-vec-make slots seed)))
+         (sz (p/spdx-canonical-size src start end max-len max-depth max-terms flags))
+         (chk (p/spdx-emit-check cap wp src start end max-len max-depth max-terms flags))
+         (dst (p/spdx-emit-canonical-into (u8-vec-make cap 181) wp src start end max-len max-depth max-terms flags)))
+    (print (cat name "=" (o/meta-image meta) ":" (str (p/spdx-meta-rc meta))
+             ":" (str (p/spdx-validate src start end max-len max-depth max-terms flags))
+             ":" (o/flag (p/spdx-valid? src start end max-len max-depth max-terms flags))
+             ":" (str sz) ":" (str chk) ":" (o/byte-image dst)))))
+
+;; Wrap text with fixed prefix and suffix canaries at offset 3.
+(def- row ((name str) (text str) (max-len i64) (max-depth i64) (max-terms i64)
+           (flags i64) (cap i64)) -> any !io
+  (row-span name text 3 (fx+ 3 (len text)) max-len max-depth max-terms flags cap 4 10 77))
+
+;; Check flag constants and error message lookup table boundaries.
+(def- meta-const-rows () -> any !io
+  (let* (((m0 !i64-vec) (i64-vec-make 11 99))
+         (good (o/bytes "GPL-2.0+ WITH Classpath-exception-2.0 AND (MIT OR LicenseRef-x)"))
+         (bad (o/bytes "MIT AND"))
+         ((m1 !i64-vec) (p/spdx-validate-into good 0 (u8-vec-len good) 128 8 16 0 m0))
+         (s1 (cat (o/meta-image m1) ":" (str (p/spdx-meta-rc m1))))
+         ((m2 !i64-vec) (p/spdx-validate-into bad 0 (u8-vec-len bad) 128 8 16 0 m1))
+         (s2 (cat (o/meta-image m2) ":" (str (p/spdx-meta-rc m2))))
+         ((m3 !i64-vec) (p/spdx-validate-into good 0 (u8-vec-len good) 128 8 16 0 m2))
+         (s3 (cat (o/meta-image m3) ":" (str (p/spdx-meta-rc m3))))
+         (mn (p/spdx-meta-new)))
+    (print (cat "flags-const=" (str (p/FLAG-ALLOW-DOCUMENT-REF)) ":"
+             (str (p/FLAG-CASE-INSENSITIVE-OPS)) ":" (str (p/FLAG-ALLOW-TABS))))
+    (print (cat "meta-reuse=" s1 "|" s2 "|" s3))
+    (row-span "meta-slots-10" "MIT" 3 6 64 4 4 0 12 4 10 77)
+    (row-span "meta-slots-9" "MIT" 3 6 64 4 4 0 12 4 9 -5)
+    (row-span "meta-slots-10-bad" "()" 3 5 64 4 4 0 12 4 10 77)
+    (row-span "meta-slots-9-bad" "()" 3 5 64 4 4 0 12 4 9 -5)
+    (print (cat "meta-new-len=" (str (i64-vec-len mn)) ":" (str (p/spdx-meta-rc mn))))
+    (print (cat "err-msg=" (p/spdx-err-msg 0) "|" (p/spdx-err-msg -1) "|" (p/spdx-err-msg -2) "|"
+             (p/spdx-err-msg -17) "|" (p/spdx-err-msg -18) "|" (p/spdx-err-msg -19)))))
+
+;; Grammar basics: identifiers, +, operators, casing, and whitespace.
+(def- syntax-rows () -> any !io
+  (progn
+    (row "simple-mit" "MIT" 64 4 4 0 12)
+    (row "simple-plus" "GPL-2.0+" 64 4 4 0 16)
+    (row "id-chars" "aZ09-." 64 4 4 0 14)
+    (row "addition-ref" "AdditionRef-x" 64 4 4 0 20)
+    (row "lower-licenseref" "licenseref-x" 64 4 4 0 20)
+    (row "plus-leading" "+MIT" 64 4 4 0 12)
+    (row "plus-double" "MIT++" 64 4 4 0 12)
+    (row "plus-followed-id" "MIT+x" 64 4 4 0 12)
+    (row "blank" "   " 64 4 4 0 12)
+    (row "empty" "" 64 4 4 0 12)
+    (row "bad-underscore" "MIT_1" 64 4 4 0 12)
+    (row "bad-slash" "MIT/ISC" 64 4 4 0 12)
+    (row "bad-colon" "MIT:1" 64 4 4 0 12)
+    (row "bad-lf" "MIT\n" 64 4 4 0 12)
+    (row "bad-cr" "MIT\r" 64 4 4 0 12)
+    (row "bad-high" (cat "MIT" (bytes-byte 128)) 64 4 4 0 12)
+    (row "tab-off" "MIT\tOR\tISC" 64 4 4 0 20)
+    (row "tab-on" "MIT\tOR\tISC" 64 4 4 4 20)
+    (row "ops-tight-parens" "(MIT)AND(ISC)" 64 4 4 0 24)
+    (row "ops-lower-off" "MIT and ISC" 64 4 4 0 20)
+    (row "ops-lower-on" "MIT and ISC or BSD-3-Clause with Ex-1" 64 4 8 2 46)
+    (row "ops-mixed-on" "MIT And ISC" 64 4 4 2 20)
+    (row "ops-lead" "AND MIT" 64 4 4 0 14)
+    (row "ops-missing" "MIT ISC" 64 4 4 0 14)
+    (row "ops-missing-paren" "MIT (ISC)" 64 4 4 0 16)
+    (row "ops-trail-or" "MIT OR" 64 4 4 0 14)
+    (row "with-ok" "MIT WITH Ex-1" 64 4 4 0 20)
+    (row "with-after-paren" "(MIT) WITH Ex-1" 64 4 4 0 22)
+    (row "with-double" "MIT WITH A WITH B" 64 4 4 0 24)
+    (row "with-paren-ex" "MIT WITH (Ex)" 64 4 4 0 20)
+    (row "with-lref-ex" "MIT WITH LicenseRef-x" 64 4 4 0 28)
+    (row "with-dref-ex" "MIT WITH DocumentRef-a:LicenseRef-x" 64 4 4 1 42)
+    (row "with-op-ex" "MIT WITH AND" 64 4 4 0 20)))
+
+;; DocumentRef and LicenseRef rules.
+(def- ref-rows () -> any !io
+  (progn
+    (row "lref-ok" "LicenseRef-a.1-b" 64 4 4 0 24)
+    (row "lref-empty" "LicenseRef-" 64 4 4 0 18)
+    (row "lref-plus" "LicenseRef-a+" 64 4 4 0 20)
+    (row "dref-off" "DocumentRef-a:LicenseRef-b" 64 4 4 0 34)
+    (row "dref-on" "DocumentRef-a:LicenseRef-b" 64 4 4 1 34)
+    (row "dref-empty-doc" "DocumentRef-:LicenseRef-b" 64 4 4 1 34)
+    (row "dref-no-colon" "DocumentRef-a" 64 4 4 1 20)
+    (row "dref-short-lref" "DocumentRef-a:LicenseRef" 64 4 4 1 34)
+    (row "dref-empty-lref" "DocumentRef-a:LicenseRef-" 64 4 4 1 34)
+    (row "dref-bad-lref" "DocumentRef-a:MIT" 64 4 4 1 24)))
+
+;; Parentheses, max-len, max-depth, max-terms, flags, bounds, and emit boundaries.
+(def- budget-emit-rows () -> any !io
+  (progn
+    (row "paren-empty" "()" 64 4 4 0 12)
+    (row "paren-unmatched-close" "MIT)" 64 4 4 0 12)
+    (row "paren-unclosed" "(MIT" 64 4 4 0 12)
+    (row "depth-exact" "((MIT))" 64 2 4 0 14)
+    (row "depth-over" "((MIT))" 64 1 4 0 14)
+    (row "depth-zero-ok" "MIT" 64 0 4 0 12)
+    (row "depth-zero-over" "(MIT)" 64 0 4 0 12)
+    (row "terms-exact" "MIT AND ISC" 64 4 2 0 18)
+    (row "terms-over" "MIT AND ISC" 64 4 1 0 18)
+    (row "terms-with-not-counted" "MIT WITH Ex-1" 64 4 1 0 20)
+    (row "terms-zero-over" "MIT" 64 4 0 0 12)
+    (row "maxlen-exact" "MIT" 3 4 4 0 12)
+    (row "maxlen-over" "MIT" 2 4 4 0 12)
+    (row "maxlen-first" "MIT%" 2 4 4 0 12)
+    (row "flags-neg1" "MIT" 64 4 4 -1 12)
+    (row "flags-0" "MIT" 64 4 4 0 12)
+    (row "flags-7" "DocumentRef-a:LicenseRef-b\tand\tMIT" 64 4 4 7 44)
+    (row "flags-8" "MIT" 64 4 4 8 12)
+    (row-span "bounds-neg-start" "MIT" -1 6 64 4 4 0 12 4 10 77)
+    (row-span "bounds-end-over" "MIT" 3 9 64 4 4 0 12 4 10 77)
+    (row-span "bounds-backwards" "MIT" 5 4 64 4 4 0 12 4 10 77)
+    (row-span "bounds-neg-maxlen" "MIT" 3 6 -1 4 4 0 12 4 10 77)
+    (row-span "bounds-neg-depth" "MIT" 3 6 64 -1 4 0 12 4 10 77)
+    (row-span "bounds-neg-terms" "MIT" 3 6 64 4 -1 0 12 4 10 77)
+    (row "emit-expand-exact" "(MIT)and(ISC)" 13 4 4 2 19)
+    (row "emit-expand-short" "(MIT)and(ISC)" 13 4 4 2 18)
+    (row "emit-expand-roomy" "(MIT)and(ISC)" 13 4 4 2 22)
+    (row "emit-bad-src" "MIT AND" 64 4 4 0 12)
+    (row-span "emit-wp-neg" "MIT" 3 6 64 4 4 0 12 -1 10 77)
+    (row-span "emit-wp-over" "MIT" 3 6 64 4 4 0 12 13 10 77)
+    (let ((src (o/bytes "#?!MITz!")))
+      (print (cat "emit-dst-neg=" (str (p/spdx-emit-check -1 0 src 3 6 64 4 4 0)) ":"
+               (str (p/spdx-emit-check 0 0 src 3 6 64 4 4 0)))))))
+
+;; Emit all rows followed by the closing sentinel.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (meta-const-rows)
+    (syntax-rows)
+    (ref-rows)
+    (budget-emit-rows)
+    (print "complete")
+    0))

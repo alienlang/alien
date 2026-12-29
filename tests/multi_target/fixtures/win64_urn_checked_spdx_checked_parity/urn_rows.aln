@@ -1,0 +1,171 @@
+(import urn_checked :as u)
+(import observe :as o)
+(import str :as s)
+
+;; Exercise validate-into, meta-rc, validate, valid?, canonical-size, emit-check, and emit-canonical-into on a slice.
+(def- row-span ((name str) (text str) (start i64) (end i64) (max-len i64) (flags i64)
+                (preserve bool) (cap i64) (wp i64) (slots i64) (seed i64)) -> any !io
+  (let* ((src (o/bytes (cat "#?!" text "z!")))
+         (meta (u/urn-validate-into src start end max-len flags (i64-vec-make slots seed)))
+         (sz (u/urn-canonical-size src start end max-len flags preserve))
+         (chk (u/urn-emit-check cap wp src start end max-len flags preserve))
+         (dst (u/urn-emit-canonical-into (u8-vec-make cap 181) wp src start end max-len flags preserve)))
+    (print (cat name "=" (o/meta-image meta) ":" (str (u/urn-meta-rc meta))
+             ":" (str (u/urn-validate src start end max-len flags))
+             ":" (o/flag (u/urn-valid? src start end max-len flags))
+             ":" (str sz) ":" (str chk) ":" (o/byte-image dst)))))
+
+;; Wrap text with fixed prefix and suffix canaries at offset 3.
+(def- row ((name str) (text str) (max-len i64) (flags i64) (preserve bool) (cap i64)) -> any !io
+  (row-span name text 3 (fx+ 3 (len text)) max-len flags preserve cap 4 12 77))
+
+;; Check flag constants once.
+(def- flags-const () -> any !io
+  (print (cat "flags-const=" (str (u/FLAG_ALLOW_RQ_COMPONENTS)) ":"
+           (str (u/FLAG_ALLOW_FRAGMENT)) ":" (str (u/FLAG_FORBID_PERCENT_ENC)) ":"
+           (str (u/FLAG_REQUIRE_LOWER_SCHEME_NID)) ":" (str (u/FLAG_FORBID_PCT_00)))))
+
+;; Verify equivalence between two sliced URNs with surrounding canaries.
+(def- eq-row ((name str) (a str) (b str) (max-len i64) (flags i64)) -> any !io
+  (let* ((sa (o/bytes (cat "!" a "!")))
+         (sb (o/bytes (cat "??" b "??"))))
+    (print (cat name "=" (o/flag (u/urn-equivalent? sa 1 (fx+ 1 (len a)) sb 2 (fx+ 2 (len b)) max-len flags))))))
+
+;; Exercise meta vector reuse (success -> error -> success) and slot 12 preservation.
+(def- meta-reuse-rows () -> any !io
+  (let* (((m0 !i64-vec) (i64-vec-make 13 99))
+         (good (o/bytes "urn:ab:x?+r?=q#f"))
+         (bad (o/bytes "urn:a:x"))
+         ((m1 !i64-vec) (u/urn-validate-into good 0 (u8-vec-len good) 64 3 m0))
+         (s1 (cat (o/meta-image m1) ":" (str (u/urn-meta-rc m1))))
+         ((m2 !i64-vec) (u/urn-validate-into bad 0 (u8-vec-len bad) 64 3 m1))
+         (s2 (cat (o/meta-image m2) ":" (str (u/urn-meta-rc m2))))
+         ((m3 !i64-vec) (u/urn-validate-into good 0 (u8-vec-len good) 64 3 m2))
+         (s3 (cat (o/meta-image m3) ":" (str (u/urn-meta-rc m3))))
+         (mn (u/urn-meta-new)))
+    (print (cat "meta-reuse=" s1 "|" s2 "|" s3))
+    (row-span "meta-slots-12" "urn:ab:x" 3 11 64 0 t 16 4 12 77)
+    (row-span "meta-slots-11" "urn:ab:x" 3 11 64 0 t 16 4 11 77)
+    (row-span "meta-slots-12-bad" "urn:a:x" 3 10 64 0 t 16 4 12 77)
+    (row-span "meta-slots-11-bad" "urn:a:x" 3 10 64 0 t 16 4 11 77)
+    (print (cat "meta-new-len=" (str (i64-vec-len mn)) ":" (str (u/urn-meta-rc mn))))))
+
+;; Scheme, NID length (1, 2, 32, 33), hyphen edges, and flag 8 lowercase enforcement.
+(def- scheme-nid-rows () -> any !io
+  (let ((n32 (s/repeat "a" 32))
+        (n33 (s/repeat "a" 33)))
+    (row "scheme-lower" "urn:ab:x" 64 0 t 16)
+    (row "scheme-upper" "URN:AB:x" 64 0 t 16)
+    (row "scheme-mixed" "Urn:aB:x" 64 0 t 16)
+    (row "scheme-upper-f8" "Urn:ab:x" 64 8 t 16)
+    (row "scheme-short" "ur" 64 0 t 16)
+    (row "scheme-nocolon" "urnx" 64 0 t 16)
+    (row "scheme-badchar" "urx:ab:x" 64 0 t 16)
+    (row "nid-len-1" "urn:a:x" 64 0 t 16)
+    (row "nid-len-2" "urn:ab:x" 64 0 t 16)
+    (row "nid-len-32" (cat "urn:" n32 ":x") 64 0 t 46)
+    (row "nid-len-33" (cat "urn:" n33 ":x") 64 0 t 47)
+    (row "nid-upper-f8" "urn:aB:x" 64 8 t 16)
+    (row "nid-lead-hyphen" "urn:-ab:x" 64 0 t 16)
+    (row "nid-trail-hyphen" "urn:ab-:x" 64 0 t 16)
+    (row "nid-mid-hyphen" "urn:a-b:x" 64 0 t 16)
+    (row "nid-digit-edges" "urn:0-9:x" 64 0 t 16)
+    (row "nid-empty" "urn::x" 64 0 t 16)
+    (row "nid-nocolon" "urn:abc" 64 0 t 16)
+    (row "nid-badbyte" "urn:a_b:x" 64 0 t 16)
+    (row "nid-end-eof" "urn:" 64 0 t 16)))
+
+;; NSS characters, percent escapes, flag 4, flag 16, rq-components, and fragments.
+(def- body-rows () -> any !io
+  (progn
+    (row "nss-empty" "urn:ab:" 64 0 t 16)
+    (row "nss-lead-slash" "urn:ab:/x" 64 0 t 16)
+    (row "nss-slash" "urn:ab:a/b/" 64 0 t 20)
+    (row "nss-pchar" "urn:ab:a-._~!$&'()*+,;=:@9" 64 0 t 34)
+    (row "nss-bad-space" "urn:ab:a b" 64 0 t 18)
+    (row "nss-bad-ctrl" (cat "urn:ab:" (bytes-byte 1)) 64 0 t 18)
+    (row "nss-bad-127" (cat "urn:ab:" (bytes-byte 127)) 64 0 t 18)
+    (row "nss-bad-128" (cat "urn:ab:" (bytes-byte 128)) 64 0 t 18)
+    (row "nss-bad-255" (cat "urn:ab:" (bytes-byte 255)) 64 0 t 18)
+    (row "nss-lone-q" "urn:ab:a?" 64 0 t 18)
+    (row "nss-bad-qx" "urn:ab:a?x" 64 0 t 18)
+    (row "pct-valid-lower" "urn:ab:%2f%a9" 64 0 t 22)
+    (row "pct-valid-upper" "urn:ab:%2F%AF" 64 0 t 22)
+    (row "pct-trunc-0" "urn:ab:%" 64 0 t 18)
+    (row "pct-trunc-1" "urn:ab:%2" 64 0 t 18)
+    (row "pct-bad-hi" "urn:ab:%g0" 64 0 t 18)
+    (row "pct-bad-lo" "urn:ab:%0g" 64 0 t 18)
+    (row "pct-forbid-f4" "urn:ab:%20" 64 4 t 18)
+    (row "pct-00-f0" "urn:ab:%00" 64 0 t 18)
+    (row "pct-00-f16" "urn:ab:%00" 64 16 t 18)
+    (row "pct-01-f16" "urn:ab:%01" 64 16 t 18)
+    (row "pct-00-f20" "urn:ab:%00" 64 20 t 18)
+    (row "rq-disabled" "urn:ab:x?+r" 64 0 t 20)
+    (row "q-disabled" "urn:ab:x?=q" 64 0 t 20)
+    (row "rq-r-only" "urn:ab:x?+r" 64 1 t 20)
+    (row "rq-q-only" "urn:ab:x?=q" 64 1 t 20)
+    (row "rq-both" "urn:ab:x?+r%2a?=q%2b" 64 1 t 28)
+    (row "rq-nopreserve" "urn:ab:x?+r%2a?=q%2b#f%2c" 64 3 nil 28)
+    (row "rq-r-qplus" "urn:ab:x?+a?+b?c?=" 64 1 t 28)
+    (row "rq-q-markers" "urn:ab:x?=a?+b?=c?d" 64 1 t 28)
+    (row "rq-r-empty" "urn:ab:x?+" 64 1 t 20)
+    (row "rq-q-empty" "urn:ab:x?=" 64 1 t 20)
+    (row "rq-r-lead-slash" "urn:ab:x?+/a" 64 1 t 20)
+    (row "rq-r-before-q-empty" "urn:ab:x?+?=q" 64 1 t 20)
+    (row "rq-r-before-f-empty" "urn:ab:x?+#f" 64 3 t 20)
+    (row "rq-q-before-f-empty" "urn:ab:x?=#f" 64 3 t 20)
+    (row "frag-disabled" "urn:ab:x#f" 64 0 t 20)
+    (row "frag-empty" "urn:ab:x#" 64 2 t 20)
+    (row "frag-rich" "urn:ab:x#/?a%2f?+=b" 64 2 t 28)
+    (row "frag-second-hash" "urn:ab:x#a#b" 64 2 t 20)))
+
+;; Flags 0..31 edges, bounds, max-len, and emit capacity boundaries.
+(def- policy-emit-rows () -> any !io
+  (let* ((sample "URN:AB:a%2f?+r%2a?=q#f%2b")
+         (n (len sample))
+         (wp 4))
+    (row "flags-neg1" "urn:ab:x" 64 -1 t 16)
+    (row "flags-0" "urn:ab:x" 64 0 t 16)
+    (row "flags-31" "urn:ab:x?+r?=q#f" 64 31 t 24)
+    (row "flags-32" "urn:ab:x" 64 32 t 16)
+    (row "maxlen-exact" "urn:ab:x" 8 0 t 16)
+    (row "maxlen-short" "urn:ab:x" 7 0 t 16)
+    (row "maxlen-neg" "urn:ab:x" -1 0 t 16)
+    (row-span "bounds-neg-start" "urn:ab:x" -1 11 64 0 t 16 wp 12 77)
+    (row-span "bounds-end-over" "urn:ab:x" 3 14 64 0 t 16 wp 12 77)
+    (row-span "bounds-backwards" "urn:ab:x" 6 5 64 0 t 16 wp 12 77)
+    (row-span "bounds-empty-span" "urn:ab:x" 3 3 64 0 t 16 wp 12 77)
+    (row "emit-exact" sample 64 3 t (fx+ wp n))
+    (row "emit-short" sample 64 3 t (fx+ wp (fx- n 1)))
+    (row "emit-roomy" sample 64 3 t (fx+ wp (fx+ n 2)))
+    (row "emit-nopreserve-exact" sample 64 3 nil (fx+ wp 11))
+    (row "emit-nopreserve-short" sample 64 3 nil (fx+ wp 10))
+    (row-span "emit-wp-neg" "urn:ab:x" 3 11 64 0 t 16 -1 12 77)
+    (row-span "emit-wp-over" "urn:ab:x" 3 11 64 0 t 16 17 12 77)
+    (let ((src (o/bytes "#?!urn:ab:xz!")))
+      (print (cat "emit-dst-neg=" (str (u/urn-emit-check -1 0 src 3 11 64 0 t)) ":"
+               (str (u/urn-emit-check 0 0 src 3 11 64 0 t)))))
+    (row "emit-bad-src" "urn:a:x" 64 0 t 16)))
+
+;; Equivalence comparisons covering NID fold, NSS pct fold, literal case, and r/q/f ignoring.
+(def- equiv-rows () -> any !io
+  (progn
+    (eq-row "eq-nid-case" "URN:AB:x" "urn:ab:x" 64 0)
+    (eq-row "eq-pct-case" "urn:ab:%2f" "urn:ab:%2F" 64 0)
+    (eq-row "eq-nss-case" "urn:ab:X" "urn:ab:x" 64 0)
+    (eq-row "eq-pct-decoded" "urn:ab:%41" "urn:ab:A" 64 0)
+    (eq-row "eq-ignore-rqf" "urn:ab:x?+r1?=q1#f1" "urn:ab:x?+r2?=q2#f2" 64 3)
+    (eq-row "eq-flag-refuse" "urn:ab:x#f" "urn:ab:x" 64 0)
+    (eq-row "eq-maxlen-refuse" "urn:ab:x" "urn:ab:x" 7 0)))
+
+;; Emit all rows followed by the closing sentinel.
+(def xa-cli-main () -> i64 !io
+  (progn
+    (flags-const)
+    (meta-reuse-rows)
+    (scheme-nid-rows)
+    (body-rows)
+    (policy-emit-rows)
+    (equiv-rows)
+    (print "complete")
+    0))
