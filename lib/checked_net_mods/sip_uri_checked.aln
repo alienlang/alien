@@ -1,0 +1,496 @@
+;;; RFC 3261 sections 19.1.1, 19.1.4 and 25.1 SIP/SIPS wire URI profile.
+;;; Own strict rules: port 1..65535; ttl 0..255 (1*3DIGIT); no leading zeros
+;;; in numeric fields; no empty parameter value after '='; no port in maddr.
+;;; transport/user/method/ttl/maddr require a value; lr=true is accepted.
+;;; Extra own rules: no raw backtick (`) or bare '%' in token values (RFC 3261
+;;; allows both); DNS labels are at most 63 bytes and hosts at most 255 bytes.
+;;; Pure, zero imports, fixnum-only arithmetic. All APIs except meta-new and the two
+;;; convenience wrappers allocate zero bytes; no hidden scratch or strings.
+;;; Passwords and headers require flags 1 and 4 respectively. Flags 2 and 8
+;;; require SIPS and userinfo. Unknown bits fail closed. Bounds/configuration
+;;; are checked before subtraction or scanning. max-len is 0..2^60-1;
+;;; max-params and max-headers are 0..256. These explicit resource limits bound
+;;; scratch-free duplicate comparison to at most 256 prior names per field.
+;;; Use small max-params (recommended <=32) on untrusted input: validation
+;;; costs O(N * max-params) time and O(1) memory/native stack. Parameter-name
+;;; comparison folds ASCII case and decodes ONLY RFC 3261 unreserved escapes;
+;;; reserved escapes such as %2B remain distinct from their raw '+' form.
+;;; '[' and '%5B' are distinct parameter names here; RFC 2396's list would
+;;; instead make them compare equal.
+;;;
+;;; Errors: -1 bounds/config/short meta/destination room, -2 scheme/SIPS policy,
+;;; -3 forbidden wire byte (<=32, >=127, backslash), -4 malformed percent triple,
+;;; -5 user syntax/required user, -6 password syntax/policy, -7 hostname/IPv4,
+;;; -8 IPv6, -9 port or non-digit ttl, -10 parameter syntax/well-known value,
+;;; -11 duplicate pname, -12 header syntax/policy, -13 max-len,
+;;; -14 parameter/header count limit.
+;;; Validation proceeds left to right by component, then byte within a field:
+;;; no global prescan can mask an earlier grammar error. Bounds/config win over
+;;; all wire errors; length budget wins before scanning. Count limits win at
+;;; the next field delimiter. Empty/structurally invalid hosts report host-off;
+;;; Every non-digit byte in a numeric port or ttl reports -9 at that EXACT
+;;; offending absolute byte, including '%' (not -4), even for malformed %XX.
+;;; Numeric range/leading-zero errors report number-off (-9 port, -10 ttl);
+;;; duplicates name-off; missing '=' reports field-end. Other errors report the offending absolute
+;;; byte. An invalid IPv6 structure reports '['. Success err-off is -1.
+;;;
+;;; Reusable meta, len >=14: rc, err-off, is-sips, user-off, user-len, pass-off,
+;;; pass-len, host-off, host-len (brackets included), host-kind (1 name,2 IPv4,
+;;; 3 IPv6), port (-1 absent), param-count, header-count, params-off (first ';',
+;;; or first '?' or end). Every call resets 0..13, including failures (2..13
+;;; become -1); tail slots remain untouched. A short meta is wholly untouched.
+;;; Readers return -1 for short meta or invalid raw values without boxing:
+;;; rc accepts -14..0; other slots accept 0..2^60-1, with -1 as the fallback.
+;;; Iterators take a delimiter position and exclusive end, write seven slots:
+;;; name-off,name-len,val-off,val-len,has-val,next-pos,rc. rc=1 means end of
+;;; this iterator, rc=0 one field, rc<0 error. A short (<7) output is untouched;
+;;; errors clear 0..5 to -1. Param iteration stops at '?'. Header iteration
+;;; starts at '?' or '&'. They validate only the current field, not URI-level
+;;; policy, duplicate names, or counts; first validate the complete URI.
+;;; Canonical emission preserves length/order/values, lowercases scheme, host
+;;; and pname, uppercases escape hex, and never decodes escapes. It does not
+;;; compress IPv6 or remove default ports. Size/check validate without meta.
+;;; Check/into reject destination bounds/room BEFORE reading source bytes;
+;;; into leaves the entire destination untouched on ANY error. Source must
+;;; remain immutable and must not alias the affine destination.
+(module sip_uri_checked
+  (export FLAG-NONE FLAG-ALLOW-PASSWORD FLAG-REQUIRE-SIPS FLAG-ALLOW-HEADERS FLAG-REQUIRE-USER
+          sip-meta-len sip-meta-new sip-meta-rc sip-meta-err-off sip-meta-is-sips
+          sip-meta-user-off sip-meta-user-len sip-meta-pass-off sip-meta-pass-len
+          sip-meta-host-off sip-meta-host-len sip-meta-host-kind sip-meta-port
+          sip-meta-param-count sip-meta-header-count sip-meta-params-off
+          sip-uri-validate-into sip-uri-validate sip-uri-valid?
+          sip-next-param-into sip-next-header-into
+          sip-canonical-size sip-emit-canonical-check sip-emit-canonical-into)
+
+  ;; Default policy: neither passwords nor headers.
+  (def FLAG-NONE () -> i64 0)
+  ;; Opt in to the RFC password component (not recommended for wire security).
+  (def FLAG-ALLOW-PASSWORD () -> i64 1)
+  ;; Require the secure SIPS scheme.
+  (def FLAG-REQUIRE-SIPS () -> i64 2)
+  ;; Opt in to URI headers; their interpretation remains the caller's job.
+  (def FLAG-ALLOW-HEADERS () -> i64 4)
+  ;; Require a nonempty user before the host.
+  (def FLAG-REQUIRE-USER () -> i64 8)
+
+  ;; Validate integers before any bounded comparison or subtraction.
+  (def- bounds? ((n i64) (s i64) (e i64)) -> bool
+    (and (fixnump s) (fixnump e) (fx>= s 0) (fx<= s e) (fx<= e n)))
+  ;; Policy/resource validation is O(1), independent of source length.
+  (def- config? ((f i64) (ml i64) (mp i64) (mh i64)) -> bool
+    (and (fixnump f) (fx>= f 0) (fx<= f 15)
+         (fixnump ml) (fx>= ml 0)
+         (fixnump mp) (fx>= mp 0) (fx<= mp 256)
+         (fixnump mh) (fx>= mh 0) (fx<= mh 256)))
+  ;; Read only a validated in-range index.
+  (def- at ((b &u8-vec) (i i64)) -> i64 (u8-vec-ref b i))
+  ;; ASCII lowercase without locale or allocation.
+  (def- lower ((c i64)) -> i64
+    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+  ;; Hex uppercase, leaving other bytes untouched.
+  (def- upper-hex ((c i64)) -> i64
+    (if (and (fx>= c 97) (fx<= c 102)) (fx- c 32) c))
+  ;; ASCII letter and decimal digit classifiers.
+  (def- alpha? ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+  ;; Decimal digit classifier.
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; Hex value, or -1, using bounded fixnums only.
+  (def- hex ((c i64)) -> i64
+    (cond ((digit? c) (fx- c 48))
+          ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+          ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
+  ;; RFC 3261 uses RFC 2396 mark, including !*'(), not just RFC 3986.
+  (def- unreserved? ((c i64)) -> bool
+    (or (alpha? c) (digit? c) (fx= c 45) (fx= c 46) (fx= c 95)
+        (fx= c 126) (fx= c 33) (fx= c 42) (fx= c 39) (fx= c 40) (fx= c 41)))
+  ;; Common hard wire exclusions, before the component-specific class.
+  (def- illegal? ((c i64)) -> bool (or (fx<= c 32) (fx>= c 127) (fx= c 92)))
+  ;; Shared user/password extras; user also permits ;?/.
+  (def- pw-extra? ((c i64)) -> bool
+    (or (fx= c 38) (fx= c 61) (fx= c 43) (fx= c 36) (fx= c 44)))
+  ;; Class 0 user, 1 password, 2 paramchar, 3 hnv.
+  (def- class? ((c i64) (kind i64)) -> bool
+    (or (unreserved? c)
+        (cond ((fx= kind 0) (or (pw-extra? c) (fx= c 59) (fx= c 63) (fx= c 47)))
+              ((fx= kind 1) (pw-extra? c))
+              ((fx= kind 2) (or (fx= c 91) (fx= c 93) (fx= c 47) (fx= c 58)
+                               (fx= c 38) (fx= c 43) (fx= c 36)))
+              (t (or (fx= c 91) (fx= c 93) (fx= c 47) (fx= c 63)
+                     (fx= c 58) (fx= c 43) (fx= c 36))))))
+  ;; Token intersection with already checked paramchar: no backtick path.
+  ;; SIP token excludes parentheses despite their presence in unreserved.
+  (def- token? ((c i64)) -> bool
+    (and (or (unreserved? c) (fx= c 43) (fx= c 37))
+         (not (or (fx= c 40) (fx= c 41)))))
+  ;; Strict percent triple; caller already bounded i < e.
+  (def- pct? ((b &u8-vec) (i i64) (e i64)) -> bool
+    (and (fx>= (fx- e i) 3) (fx>= (hex (at b (fx+ i 1))) 0)
+         (fx>= (hex (at b (fx+ i 2))) 0)))
+  ;; Return a code or an absolute offset, sharing the same parser branches.
+  (def- fail ((rc i64) (off i64) (mode i64)) -> i64 (if (fx= mode 1) off rc))
+  ;; Find one byte in a validated span; end means absent.
+  (def- find ((b &u8-vec) (i i64) (e i64) (c i64)) -> i64
+    (requires (fx>= i 0)) (requires (fx<= i e)) (decreases (fx- e i))
+    (cond ((fx>= i e) e) ((fx= (at b i) c) i) (t (find b (fx+ i 1) e c))))
+  ;; Find hostport/parameter boundary, respecting raw delimiters only.
+  (def- boundary ((b &u8-vec) (i i64) (e i64)) -> i64
+    (decreases (fx- e i))
+    (cond ((fx>= i e) e) ((or (fx= (at b i) 59) (fx= (at b i) 63)) i)
+          (t (boundary b (fx+ i 1) e))))
+  ;; Field end for params (;/?) or headers (&); '%' never masks delimiters.
+  (def- field-end ((b &u8-vec) (i i64) (e i64) (hdr bool)) -> i64
+    (decreases (fx- e i))
+    (cond ((fx>= i e) e)
+          ((if hdr (fx= (at b i) 38) (or (fx= (at b i) 59) (fx= (at b i) 63))) i)
+          (t (field-end b (fx+ i 1) e hdr))))
+  ;; First bad field byte, or -1. All percent triples are strict.
+  (def- bad-char ((b &u8-vec) (i i64) (e i64) (kind i64)) -> i64
+    (decreases (fx- e i))
+    (cond ((fx>= i e) -1)
+          ((fx= (at b i) 37) (if (pct? b i e) (bad-char b (fx+ i 3) e kind) i))
+          ((class? (at b i) kind) (bad-char b (fx+ i 1) e kind)) (t i)))
+  ;; Diagnose the same first bad byte without a second scanning algorithm.
+  (def- char-error ((b &u8-vec) (i i64) (rc i64) (mode i64)) -> i64
+    (fail (cond ((illegal? (at b i)) -3) ((fx= (at b i) 37) -4) (t rc)) i mode))
+  ;; First non-digit in a numeric field; later illegal bytes cannot mask it.
+  (def- digit-bad ((b &u8-vec) (i i64) (e i64)) -> i64
+    (decreases (fx- e i))
+    (cond ((fx>= i e) -1) ((not (digit? (at b i))) i) (t (digit-bad b (fx+ i 1) e))))
+  ;; Decimal number bounded at each step, so multiplication never overflows.
+  (def- decimal ((b &u8-vec) (i i64) (e i64) (v i64) (limit i64)) -> i64
+    (decreases (fx- e i))
+    (cond ((fx>= i e) v) ((not (digit? (at b i))) -1)
+          (t (let ((nv (fx+ (fx* v 10) (fx- (at b i) 48))))
+               (if (fx> nv limit) -1 (decimal b (fx+ i 1) e nv limit))))))
+  ;; Nonempty canonical decimal (single 0 allowed here).
+  (def- number ((b &u8-vec) (s i64) (e i64) (limit i64)) -> i64
+    (if (or (fx>= s e) (and (fx> (fx- e s) 1) (fx= (at b s) 48))) -1
+      (decimal b s e 0 limit)))
+  ;; IPv4 uses four canonical octets; each accumulated value is <=255.
+  (def- ipv4-loop ((b &u8-vec) (s i64) (e i64) (octets i64)) -> bool
+    (decreases (fx- e s))
+    (let* ((p (find b s e 46)) (v (number b s p 255)))
+      (and (fx>= v 0)
+           (if (fx= octets 3) (fx= p e)
+             (and (fx< p e) (ipv4-loop b (fx+ p 1) e (fx+ octets 1)))))))
+  ;; IPv4 fixed wire-length bounds prevent oversized octet work.
+  (def- ipv4? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx>= (fx- e s) 7) (fx<= (fx- e s) 15) (ipv4-loop b s e 0)))
+  ;; Numeric/dotted candidates must be strict IPv4, not a numeric hostname.
+  (def- numeric? ((b &u8-vec) (i i64) (e i64)) -> bool
+    (decreases (fx- e i))
+    (or (fx>= i e) (and (or (digit? (at b i)) (fx= (at b i) 46)) (numeric? b (fx+ i 1) e))))
+  ;; Host labels <=63, alphanum ends, alpha top label; one trailing dot allowed.
+  (def- name-loop ((b &u8-vec) (i i64) (e i64) (ls i64)) -> bool
+    (decreases (fx- e i))
+    (cond ((fx>= i e) (and (fx> i ls) (fx<= (fx- i ls) 63)
+                           (not (fx= (at b (fx- i 1)) 45)) (alpha? (at b ls))))
+          ((fx= (at b i) 46)
+           (and (fx> i ls) (fx<= (fx- i ls) 63) (not (fx= (at b (fx- i 1)) 45))
+                (if (fx= (fx+ i 1) e) (alpha? (at b ls)) (name-loop b (fx+ i 1) e (fx+ i 1)))))
+          ((or (alpha? (at b i)) (digit? (at b i)) (and (fx> i ls) (fx= (at b i) 45)))
+           (and (fx< (fx- i ls) 63) (name-loop b (fx+ i 1) e ls))) (t nil)))
+  ;; First non-hostname byte, preserving local illegal/percent precedence.
+  (def- host-bad ((b &u8-vec) (i i64) (e i64)) -> i64
+    (decreases (fx- e i))
+    (cond ((fx>= i e) -1)
+          ((or (alpha? (at b i)) (digit? (at b i)) (fx= (at b i) 45) (fx= (at b i) 46))
+           (host-bad b (fx+ i 1) e)) (t i)))
+  ;; Scan one IPv6 hex group, at most four digits checked by its caller.
+  (def- hex-end ((b &u8-vec) (i i64) (e i64)) -> i64
+    (decreases (fx- e i))
+    (if (or (fx>= i e) (fx< (hex (at b i)) 0)) i (hex-end b (fx+ i 1) e)))
+  ;; Full RFC 4291 groups, one :: compressing >=1 group, optional IPv4 tail.
+  (def- ipv6-loop ((b &u8-vec) (i i64) (e i64) (groups i64) (dc bool)) -> bool
+    (decreases (fx- e i))
+    (cond ((fx>= i e) (and dc (fx< groups 8))) ((fx>= groups 8) nil)
+          (t (let* ((j (hex-end b i e)) (n (fx- j i)) (ng (fx+ groups 1)))
+               (cond ((and (fx< j e) (fx= (at b j) 46))
+                      (and (ipv4? b i e) (if dc (fx< (fx+ groups 2) 8) (fx= (fx+ groups 2) 8))))
+                     ((or (fx= n 0) (fx> n 4)) nil)
+                     ((fx= j e) (if dc (fx< ng 8) (fx= ng 8)))
+                     ((not (fx= (at b j) 58)) nil)
+                     ((fx>= (fx+ j 1) e) nil)
+                     ((fx= (at b (fx+ j 1)) 58)
+                      (and (not dc) (fx< ng 8) (ipv6-loop b (fx+ j 2) e ng t)))
+                     (t (ipv6-loop b (fx+ j 1) e ng dc)))))))
+  ;; IPv6 without brackets, bounded to the longest embedded dotted form.
+  (def- ipv6? ((b &u8-vec) (s i64) (e i64)) -> bool
+    (and (fx< s e) (fx<= (fx- e s) 45)
+         (if (fx= (at b s) 58)
+           (and (fx>= (fx- e s) 2) (fx= (at b (fx+ s 1)) 58) (ipv6-loop b (fx+ s 2) e 0 t))
+           (ipv6-loop b s e 0 nil))))
+  ;; Host kind, or negative error (byte offset selected separately).
+  (def- host-kind ((b &u8-vec) (s i64) (e i64)) -> i64
+    (cond ((fx>= s e) -7)
+          ((fx= (at b s) 91)
+           (if (and (fx>= (fx- e s) 4) (fx= (at b (fx- e 1)) 93) (ipv6? b (fx+ s 1) (fx- e 1))) 3 -8))
+          ((fx> (fx- e s) 255) -7)
+          ((numeric? b s e) (if (ipv4? b s e) 2 -7))
+          ((name-loop b s e s) 1) (t -7)))
+  ;; Decode only unreserved escapes; disjoint atoms preserve reserved escapes.
+  ;; Input is percent-checked, and all raw bytes are <128.
+  (def- atom ((b &u8-vec) (i i64)) -> i64
+    (if (fx= (at b i) 37)
+      (let ((c (fx+ (fx* (hex (at b (fx+ i 1))) 16) (hex (at b (fx+ i 2))))))
+        (if (unreserved? c) c (fx+ c 256))) (at b i)))
+  ;; Move past one checked raw or escaped byte.
+  (def- advance ((b &u8-vec) (i i64)) -> i64 (fx+ i (if (fx= (at b i) 37) 3 1)))
+  ;; RFC 3261 name equality: fold case, decode unreserved, preserve reserved.
+  (def- same-name? ((b &u8-vec) (i i64) (e i64) (j i64) (je i64)) -> bool
+    (decreases (fx- e i))
+    (cond ((fx>= i e) (fx= j je)) ((fx>= j je) nil)
+          ((fx= (lower (atom b i)) (lower (atom b j))) (same-name? b (advance b i) e (advance b j) je)) (t nil)))
+  ;; Match a well-known name without constructing a decoded string.
+  (def- named? ((b &u8-vec) (i i64) (e i64) (s str) (j i64)) -> bool
+    (decreases (fx- e i))
+    (cond ((fx>= i e) (fx= j (len s))) ((fx>= j (len s)) nil)
+          ((fx= (lower (atom b i)) (byte s j)) (named? b (advance b i) e s (fx+ j 1))) (t nil)))
+  ;; Token scan uses the raw SIP token class after strict escape validation.
+  (def- token-span? ((b &u8-vec) (i i64) (e i64)) -> bool
+    (decreases (fx- e i))
+    (or (fx>= i e) (and (token? (at b i)) (token-span? b (fx+ i 1) e))))
+  ;; RFC well-known parameters: ttl numeric; transport/user/lr/method token;
+  ;; maddr host. Known params except lr require '=' and a nonempty value.
+  (def- known? ((b &u8-vec) (ns i64) (ne i64) (vs i64) (ve i64) (has bool)) -> bool
+    (cond ((named? b ns ne "ttl" 0) (and has (fx>= (number b vs ve 255) 0)))
+          ((or (named? b ns ne "transport" 0) (named? b ns ne "user" 0) (named? b ns ne "method" 0))
+           (and has (fx< vs ve) (token-span? b vs ve)))
+          ((named? b ns ne "lr" 0) (or (not has) (and (fx< vs ve) (token-span? b vs ve))))
+          ((named? b ns ne "maddr" 0) (and has (fx> (host-kind b vs ve) 0))) (t t)))
+  ;; Validate one field; shared verbatim by URI validation and streaming APIs.
+  (def- field ((b &u8-vec) (s i64) (e i64) (hdr bool) (mode i64)) -> i64
+    (let* ((eq (find b s e 61)) (has (fx< eq e))
+           (vs (if has (fx+ eq 1) e)) (rc (if hdr -12 -10))
+           (nb (bad-char b s eq (if hdr 3 2))))
+      (cond ((fx= s eq) (fail rc s mode))
+            ((fx>= nb 0) (char-error b nb rc mode))
+            ((and hdr (not has)) (fail -12 e mode))
+            ((and has (not hdr) (fx= vs e)) (fail -10 vs mode))
+            (t (let* ((ttl (and (not hdr) (named? b s eq "ttl" 0)))
+                      (vb (if ttl (digit-bad b vs e) (bad-char b vs e (if hdr 3 2)))))
+                 (cond ((fx>= vb 0) (if ttl (fail -9 vb mode) (char-error b vb rc mode)))
+                       ((and (not hdr) (not (known? b s eq vs e has))) (fail -10 (if has vs eq) mode))
+                       (t 0)))))))
+  ;; Compare a pname to previously accepted params, bounded by configured 256.
+  (def- duplicate? ((b &u8-vec) (p i64) (stop i64) (ns i64) (ne i64)) -> bool
+    (decreases (fx- stop p))
+    (if (fx>= p stop) nil
+      (let* ((s (fx+ p 1)) (e (field-end b s stop nil)) (eq (find b s e 61)))
+        (or (same-name? b s eq ns ne) (duplicate? b e stop ns ne)))))
+  ;; Header sequence with count checks at delimiters; empty values are legal.
+  (def- headers ((b &u8-vec) (p i64) (e i64) (count i64) (maxh i64) (mode i64)) -> i64
+    (decreases (fx- e p))
+    (cond ((fx>= p e) 0) ((fx>= count maxh) (fail -14 p mode))
+          (t (let* ((s (fx+ p 1)) (he (field-end b s e t)) (rc (field b s he t 0)))
+               (if (fx< rc 0) (field b s he t mode) (headers b he e (fx+ count 1) maxh mode))))))
+  ;; Parameter sequence checks name syntax/duplicates before the later value.
+  (def- params ((b &u8-vec) (first i64) (p i64) (e i64) (count i64)
+                (maxp i64) (maxh i64) (f i64) (mode i64)) -> i64
+    (decreases (fx- e p))
+    (cond ((fx>= p e) 0)
+          ((fx= (at b p) 63)
+           (if (fx= (fxand f 4) 0) (fail -12 p mode) (headers b p e 0 maxh mode)))
+          ((not (fx= (at b p) 59)) (char-error b p -10 mode))
+          ((fx>= count maxp) (fail -14 p mode))
+          (t (let* ((s (fx+ p 1)) (pe (field-end b s e nil)) (eq (find b s pe 61))
+                    (nb (bad-char b s eq 2)))
+               (cond ((fx= s eq) (fail -10 s mode))
+                     ((fx>= nb 0) (char-error b nb -10 mode))
+                     ((duplicate? b first p s eq) (fail -11 s mode))
+                     (t (let ((rc (field b s pe nil 0)))
+                          (if (fx< rc 0) (field b s pe nil mode)
+                            (params b first pe e (fx+ count 1) maxp maxh f mode)))))))))
+  ;; Parse hostport after already validated userinfo, then params/headers.
+  (def- hostport ((b &u8-vec) (s i64) (e i64) (f i64) (mp i64) (mh i64) (mode i64)) -> i64
+    (let* ((he (boundary b s e))
+           (bracket (and (fx< s he) (fx= (at b s) 91)))
+           (close (if bracket (find b s he 93) he))
+           (colon (if bracket (if (fx< close he) (fx+ close 1) he) (find b s he 58)))
+           (hk (host-kind b s colon))
+           (bad (if bracket -1 (host-bad b s colon))))
+      (cond ((fx>= bad 0)
+             (if (and (fx= (at b bad) 37) (pct? b bad colon)) (fail -7 bad mode) (char-error b bad -7 mode)))
+            ((fx< hk 0) (fail hk s mode))
+            ((fx< colon he)
+             (cond ((not (fx= (at b colon) 58))
+                    (if (and (fx= (at b colon) 37) (pct? b colon he))
+                      (fail -9 colon mode) (char-error b colon -9 mode)))
+                   (t (let* ((ps (fx+ colon 1)) (pv (number b ps he 65535))
+                             (pb (digit-bad b ps he)))
+                        (cond ((fx>= pb 0) (fail -9 pb mode))
+                              ((fx<= pv 0) (fail -9 ps mode))
+                              (t (params b he he e 0 mp mh f mode)))))))
+            (t (params b he he e 0 mp mh f mode)))))
+  ;; User/password parsing permits ;?/ only before '@', avoiding generic-URI splits.
+  (def- authority ((b &u8-vec) (s i64) (e i64) (f i64) (mp i64) (mh i64) (mode i64)) -> i64
+    (let* ((atp (find b s e 64)) (has (fx< atp e))
+           (colon (if has (find b s atp 58) atp))
+           (ub (if has (bad-char b s colon 0) -1)))
+      (cond ((and has (fx= s colon)) (fail -5 s mode))
+            ((fx>= ub 0) (char-error b ub -5 mode))
+            ((and (not has) (not (fx= (fxand f 8) 0))) (fail -5 s mode))
+            ((and has (fx< colon atp))
+             (if (fx= (fxand f 1) 0) (fail -6 colon mode)
+               (let ((pb (bad-char b (fx+ colon 1) atp 1)))
+                 (if (fx>= pb 0) (char-error b pb -6 mode) (hostport b (fx+ atp 1) e f mp mh mode)))))
+            (t (hostport b (if has (fx+ atp 1) s) e f mp mh mode)))))
+  ;; Match the scheme left to right; return its width (4/5), or -2/-3.
+  (def- scheme ((b &u8-vec) (s i64) (e i64) (j i64) (mode i64)) -> i64
+    (decreases (fx- 5 j))
+    (cond ((fx>= (fx- e s) (fx+ j 1))
+           (let* ((p (fx+ s j)) (c (lower (at b p)))
+                  (want (cond ((fx= j 0) 115) ((fx= j 1) 105) ((fx= j 2) 112) (t 58))))
+             (cond ((and (fx= j 3) (fx= c 115)) (scheme b s e 4 mode))
+                   ((fx= c want) (if (fx>= j 3) (fx+ j 1) (scheme b s e (fx+ j 1) mode)))
+                   (t (fail (if (illegal? c) -3 -2) p mode)))))
+          (t (fail -2 e mode))))
+  ;; Single production validation DAG, also used by zero-scratch size/check.
+  (def- validate ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (mh i64) (mode i64)) -> i64
+    (cond ((or (not (bounds? (u8-vec-len b) s e)) (not (config? f ml mp mh))) (fail -1 -1 mode))
+          ((fx> (fx- e s) ml) (fail -13 (fx+ s ml) mode))
+          (t (let ((sw (scheme b s e 0 0)))
+               (cond ((fx< sw 0) (scheme b s e 0 mode))
+                     ((and (fx= sw 4) (not (fx= (fxand f 2) 0))) (fail -2 s mode))
+                     (t (authority b (fx+ s sw) e f mp mh mode)))))))
+
+  ;; Required reusable metadata length.
+  (def sip-meta-len () -> i64 14)
+  ;; Allocate one reusable meta vector; unset rc is -1 (not success).
+  (def sip-meta-new () -> !i64-vec (i64-vec-make 14 -1))
+  ;; Compare raw unboxed slot bits before returning a representable valid rc.
+  (def sip-meta-rc ((m &i64-vec)) -> i64
+    (if (and (fx>= (i64-vec-len m) 14)
+             (or (u64< (i64-vec-ref m 0) 1) (u64< -15 (i64-vec-ref m 0))))
+      (i64-vec-ref m 0) -1))
+  ;; Slots are nonnegative fixnums or -1; one raw comparison rejects all else.
+  (def- slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (fx>= (i64-vec-len m) 14)
+             (u64< (i64-vec-ref m i) 1152921504606846976))
+      (i64-vec-ref m i) -1))
+  ;; Absolute error offset, -1 on success/bad arguments.
+  (def sip-meta-err-off ((m &i64-vec)) -> i64 (slot m 1))
+  ;; Secure-scheme marker, 0 or 1 on success.
+  (def sip-meta-is-sips ((m &i64-vec)) -> i64 (slot m 2))
+  ;; User span offset, -1 when absent.
+  (def sip-meta-user-off ((m &i64-vec)) -> i64 (slot m 3))
+  ;; Raw user length, -1 when absent.
+  (def sip-meta-user-len ((m &i64-vec)) -> i64 (slot m 4))
+  ;; Password offset, -1 when absent; an empty allowed password has length 0.
+  (def sip-meta-pass-off ((m &i64-vec)) -> i64 (slot m 5))
+  ;; Raw password length, -1 when absent.
+  (def sip-meta-pass-len ((m &i64-vec)) -> i64 (slot m 6))
+  ;; Host offset including IPv6 brackets.
+  (def sip-meta-host-off ((m &i64-vec)) -> i64 (slot m 7))
+  ;; Host raw length including IPv6 brackets.
+  (def sip-meta-host-len ((m &i64-vec)) -> i64 (slot m 8))
+  ;; Host kind 1=name, 2=IPv4, 3=IPv6.
+  (def sip-meta-host-kind ((m &i64-vec)) -> i64 (slot m 9))
+  ;; Parsed port value, -1 when absent.
+  (def sip-meta-port ((m &i64-vec)) -> i64 (slot m 10))
+  ;; Number of URI parameters.
+  (def sip-meta-param-count ((m &i64-vec)) -> i64 (slot m 11))
+  ;; Number of URI headers.
+  (def sip-meta-header-count ((m &i64-vec)) -> i64 (slot m 12))
+  ;; First tail delimiter or end (even with no params).
+  (def sip-meta-params-off ((m &i64-vec)) -> i64 (slot m 13))
+  ;; Reset exactly the promised prefix, not tail storage.
+  (def- reset ((m !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (decreases (fx- n i))
+    (if (fx>= i n) m (reset (i64-vec-set m i -1) (fx+ i 1) n)))
+  ;; Count raw delimiter bytes in an already validated tail.
+  (def- count-byte ((b &u8-vec) (i i64) (e i64) (c i64) (n i64)) -> i64
+    (decreases (fx- e i))
+    (if (fx>= i e) n (count-byte b (fx+ i 1) e c (if (fx= (at b i) c) (fx+ n 1) n))))
+  ;; Host end in a validated hostport.
+  (def- host-end ((b &u8-vec) (s i64) (he i64)) -> i64
+    (if (fx= (at b s) 91) (fx+ (find b s he 93) 1) (find b s he 58)))
+  ;; Snapshot spans after complete success; uses the same delimiter helpers.
+  (def- success-meta ((b &u8-vec) (s i64) (e i64) (m !i64-vec)) -> !i64-vec
+    (let* ((sw (scheme b s e 0 0)) (us (fx+ s sw)) (atp (find b us e 64))
+           (has (fx< atp e)) (colon (if has (find b us atp 58) atp))
+           (pw (and has (fx< colon atp))) (hs (if has (fx+ atp 1) us))
+           (he (boundary b hs e)) (hend (host-end b hs he)) (q (find b he e 63))
+           ((m0 !i64-vec) (i64-vec-set m 0 0))
+           ((m1 !i64-vec) (i64-vec-set m0 2 (if (fx= sw 5) 1 0)))
+           ((m2 !i64-vec) (i64-vec-set m1 3 (if has us -1)))
+           ((m3 !i64-vec) (i64-vec-set m2 4 (if has (fx- colon us) -1)))
+           ((m4 !i64-vec) (i64-vec-set m3 5 (if pw (fx+ colon 1) -1)))
+           ((m5 !i64-vec) (i64-vec-set m4 6 (if pw (fx- atp (fx+ colon 1)) -1)))
+           ((m6 !i64-vec) (i64-vec-set m5 7 hs))
+           ((m7 !i64-vec) (i64-vec-set m6 8 (fx- hend hs)))
+           ((m8 !i64-vec) (i64-vec-set m7 9 (host-kind b hs hend)))
+           ((m9 !i64-vec) (i64-vec-set m8 10 (if (fx< hend he) (number b (fx+ hend 1) he 65535) -1)))
+           ((m10 !i64-vec) (i64-vec-set m9 11 (count-byte b he q 59 0)))
+           ((m11 !i64-vec) (i64-vec-set m10 12 (if (fx< q e) (count-byte b (fx+ q 1) e 38 1) 0))))
+      (i64-vec-set m11 13 he)))
+  ;; Zero-allocation validator. Short metadata is never read or written.
+  (def sip-uri-validate-into ((b &u8-vec) (s i64) (e i64) (f i64)
+                             (ml i64) (mp i64) (mh i64) (meta !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len meta) 14) meta
+      (let* (((m !i64-vec) (reset meta 0 14)) (rc (validate b s e f ml mp mh 0)))
+        (if (fx< rc 0)
+          (i64-vec-set (i64-vec-set m 0 rc) 1 (validate b s e f ml mp mh 1))
+          (success-meta b s e m)))))
+  ;; Convenience wrapper: allocates exactly one 14-slot meta vector.
+  (def sip-uri-validate ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (mh i64)) -> i64
+    (sip-meta-rc (sip-uri-validate-into b s e f ml mp mh (sip-meta-new))))
+  ;; Convenience predicate: allocates exactly one 14-slot meta vector.
+  (def sip-uri-valid? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (mh i64)) -> bool
+    (fx= (sip-uri-validate b s e f ml mp mh) 0))
+
+  ;; One streaming field with checked bounds, seven-slot reset, and shared grammar.
+  (def- next-field ((b &u8-vec) (p i64) (e i64) (hdr bool) (out !i64-vec)) -> !i64-vec
+    (if (fx< (i64-vec-len out) 7) out
+      (let (((m !i64-vec) (reset out 0 7)))
+        (cond ((not (bounds? (u8-vec-len b) p e)) (i64-vec-set m 6 -1))
+              ((or (fx= p e) (and (not hdr) (fx= (at b p) 63)))
+               (i64-vec-set (i64-vec-set m 5 p) 6 1))
+              ((not (if hdr (or (fx= (at b p) 63) (fx= (at b p) 38)) (fx= (at b p) 59)))
+               (i64-vec-set m 6 (if hdr -12 -10)))
+              (t (let* ((s (fx+ p 1)) (fe (field-end b s e hdr)) (eq (find b s fe 61))
+                        (has (fx< eq fe)) (rc (field b s fe hdr 0)))
+                   (if (fx< rc 0) (i64-vec-set m 6 rc)
+                     (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                       (i64-vec-set (i64-vec-set (i64-vec-set m 0 s) 1 (fx- eq s))
+                         2 (if has (fx+ eq 1) -1)) 3 (if has (fx- fe (fx+ eq 1)) 0))
+                         4 (if has 1 0)) 5 fe) 6 0))))))))
+  ;; Read one parameter at ';'; stop cleanly at '?' or end.
+  (def sip-next-param-into ((b &u8-vec) (p i64) (e i64) (out !i64-vec)) -> !i64-vec
+    (next-field b p e nil out))
+  ;; Read one header at '?' or '&'; stop cleanly at end.
+  (def sip-next-header-into ((b &u8-vec) (p i64) (e i64) (out !i64-vec)) -> !i64-vec
+    (next-field b p e t out))
+  ;; Exact canonical size, or -1..-14. No metadata or scratch allocation.
+  (def sip-canonical-size ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (mh i64)) -> i64
+    (let ((rc (validate b s e f ml mp mh 0))) (if (fx< rc 0) rc (fx- e s))))
+  ;; Capacity checked before scanning; canonicalization never expands the span.
+  (def sip-emit-canonical-check ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (mh i64)
+                                (dlen i64) (wp i64)) -> i64
+    (cond ((or (not (bounds? (u8-vec-len b) s e)) (not (config? f ml mp mh))
+               (not (fixnump dlen)) (not (fixnump wp)) (fx< dlen 0) (fx< wp 0) (fx> wp dlen)) -1)
+          ((fx> (fx- e s) (fx- dlen wp)) -1)
+          (t (sip-canonical-size b s e f ml mp mh))))
+  ;; Streaming length-preserving transform after complete validation/room check.
+  ;; state 0 before params, 1 pname, 2 pvalue, 3 headers; pct counts hex bytes.
+  (def- emit-loop ((b &u8-vec) (i i64) (e i64) (scheme-end i64) (hs i64) (he i64) (tail i64)
+                   (state i64) (pct i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (decreases (fx- e i))
+    (if (fx>= i e) dst
+      (let* ((c (at b i))
+             (ns (cond ((fx< i tail) state) ((fx= state 3) 3)
+                       ((fx= c 63) 3) ((fx= c 59) 1) ((fx= c 61) 2) (t state)))
+             (out (cond ((fx> pct 0) (upper-hex c))
+                        ((or (fx< i scheme-end) (and (fx>= i hs) (fx< i he)) (fx= ns 1)) (lower c)) (t c)))
+             (np (cond ((fx> pct 0) (fx- pct 1)) ((fx= c 37) 2) (t 0))))
+        (emit-loop b (fx+ i 1) e scheme-end hs he tail ns np (u8-vec-set dst wp out) (fx+ wp 1)))))
+  ;; Zero-allocation canonical emitter, destination completely untouched on error.
+  (def sip-emit-canonical-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (mp i64) (mh i64)
+                               (dst !u8-vec) (wp i64)) -> !u8-vec
+    (let ((size (sip-emit-canonical-check b s e f ml mp mh (u8-vec-len dst) wp)))
+      (if (fx< size 0) dst
+        (let* ((sw (scheme b s e 0 0)) (us (fx+ s sw)) (atp (find b us e 64))
+               (hs (if (fx< atp e) (fx+ atp 1) us)) (tail (boundary b hs e)) (he (host-end b hs tail)))
+          (emit-loop b s e (fx+ s sw) hs he tail 0 0 dst wp))))))
