@@ -2,7 +2,7 @@
 ;;; C-ABI host stub core for libalien_embed_cuda_stub.so (zero GC, zero libc, zero TC).
 ;;; Safe on any OS thread including Alien --acr clone() worker threads.
 
-;; StubEngine flat layout (416 bytes, 8-byte aligned; addressed by byte offset from ae_cuda_host_stub.c):
+;; StubEngine flat layout (416 bytes, 8-byte aligned; addressed by byte offset from ae_cuda_host_stub.als):
 ;;   +0:   max_tokens (u32)       +4:  max_seqs (u32)
 ;;   +8:   out_dim (u32)          +12: query_err (i32)
 ;;   +16:  item_status_val (u32)  +20: item_status_pat_len (u32)
@@ -103,6 +103,13 @@
 ;; C-ABI export: ae_stub_fs_check_preset (7-arg Batch-1 freestanding stack C-ABI).
 (export-c "ae_stub_fs_check_preset" stub-fs-check-preset
   ((chk c-ptr) (prof u32) (prec u32) (mtok u32) (mseq u32) (mimg u32) (flags u32)) -> i32)
+
+;; Returns 1 iff the C string p is neither NULL nor empty.
+(def stub-fs-has-text ((p int)) -> i64 !ffi
+  (if (or (u64= p 0) (fx= (ffi-read-u8 p 0) 0)) 0 1))
+
+;; C-ABI export: ae_stub_fs_has_text.
+(export-c "ae_stub_fs_has_text" stub-fs-has-text ((p c-ptr)) -> i32)
 
 ;; Scans AE_STUB_ITEM_STATUS_PAT into eng+48..+111, returning pattern length (0..64).
 (def- load-pat-loop ((eng int) (pat int) (i i64) (plen i64)) -> i64 !ffi
@@ -206,29 +213,31 @@
 ;; C-ABI export: ae_ffi_abort_slot.
 (export-c "ae_ffi_abort_slot" stub-abort-slot ((eng c-ptr) (sid u32) (gen u64)) -> i32)
 
-;; Validates submit lease, clamps nseq, increments submit_count, and writes (bidx, delay_ms) into out_bd[2].
-;; Returns 0 on valid lease, -1 on null out-bd, or -7 (AE_ERR_INVALID_LEASE).
-(def stub-fs-submit-begin ((eng int) (sid i64) (gen int) (nseqs i64) (out-bd int)) -> i64 !ffi
-  (cond
-    ((u64= out-bd 0) -1)
-    ((or (u64= eng 0) (fx< sid 0) (fx>= sid 3)) -7)
-    (t
-     (let ((so (slot-off sid)))
-       (if (or (not (fx= (ffi-read-u32 eng so) 1)) (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen)))
-         -7
-         (let* ((mseq (ffi-read-u32 eng 4))
-                (nseq (if (fx< nseqs mseq) nseqs mseq))
-                (bidx (ffi-read-u32 eng 28))
-                (dly (ffi-read-i32 eng 24)))
-           (ffi-write-i32 eng (fx+ so 4) nseq)
-           (ffi-write-i32 eng 28 (fx+ bidx 1))
-           (ffi-write-i32 out-bd 0 bidx)
-           (ffi-write-i32 out-bd 4 (if (and (fx= bidx 0) (fx> dly 0)) dly 0))
-           0))))))
+;; Validates submit lease, clamps nseq and increments submit_count. Returns the batch index (0..2^32-1), or -7
+;; (AE_ERR_INVALID_LEASE). The index travels by value, so overlapping submits of one lease cannot replace each other's.
+(def stub-fs-submit-begin ((eng int) (sid i64) (gen int) (nseqs i64)) -> i64 !ffi
+  (if (or (u64= eng 0) (fx< sid 0) (fx>= sid 3))
+    -7
+    (let ((so (slot-off sid)))
+      (if (or (not (fx= (ffi-read-u32 eng so) 1)) (not (u64= (ffi-read-u64 eng (fx+ so 8)) gen)))
+        -7
+        (let ((mseq (ffi-read-u32 eng 4))
+              (bidx (ffi-read-u32 eng 28)))
+          (ffi-write-i32 eng (fx+ so 4) (if (fx< nseqs mseq) nseqs mseq))
+          (ffi-write-i32 eng 28 (fx+ bidx 1))
+          bidx)))))
 
 ;; C-ABI export: ae_stub_fs_submit_begin.
-(export-c "ae_stub_fs_submit_begin" stub-fs-submit-begin
-  ((eng c-ptr) (sid u32) (gen u64) (nseqs u32) (out-bd c-ptr)) -> i32)
+(export-c "ae_stub_fs_submit_begin" stub-fs-submit-begin ((eng c-ptr) (sid u32) (gen u64) (nseqs u32)) -> i64)
+
+;; Milliseconds that batch bidx sleeps between begin and finish: submit_delay_ms for batch zero when positive, otherwise 0.
+(def stub-fs-batch-delay ((eng int) (bidx i64)) -> i64 !ffi
+  (if (or (u64= eng 0) (not (fx= bidx 0)))
+    0
+    (let ((dly (ffi-read-i32 eng 24))) (if (fx> dly 0) dly 0))))
+
+;; C-ABI export: ae_stub_fs_batch_delay.
+(export-c "ae_stub_fs_batch_delay" stub-fs-batch-delay ((eng c-ptr) (bidx u32)) -> i32)
 
 ;; Populates item_status[0..nseq) and out_embeds[i * odim] = (float)(i + 1) for a submitted batch.
 (def- fill-submit-loop ((eng int) (ist-p int) (emb-p int) (odim i64)
@@ -403,7 +412,7 @@
   (load-fault-tail eng q (end-u-digits q (skip-c-sign q (skip-c-ws q 0))) 36))
 
 ;; Initializes a zeroed StubEngine: bucket sizes from max_tokens/max_seqs/profile, then the nullable AE_STUB_* env strings
-;; (QUERY_ERR, ITEM_STATUS, ITEM_STATUS_PAT, SUBMIT_DELAY_MS, EXPECT_BATCH1_MIN_SEQS, HBM_TAG) exactly like the C shim did.
+;; (QUERY_ERR, ITEM_STATUS, ITEM_STATUS_PAT, SUBMIT_DELAY_MS, EXPECT_BATCH1_MIN_SEQS, HBM_TAG).
 (def stub-fs-init ((eng int) (profile i64) (mt i64) (ms i64) (q int) (item int) (pat int)
                    (delay int) (expect int) (hbm int)) -> i64 !ffi
   (if (u64= eng 0)

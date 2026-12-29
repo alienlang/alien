@@ -72,12 +72,28 @@ aln: libalien_embed_cuda.so
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file embed_vision.aln --link-exe alien-embed-vision --link-lib alien_embed_cuda --link-dir .
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file bench_text_stock.aln --link-exe alien-embed-text --link-lib alien_embed_cuda --link-dir .
 
+# Functions that ae_cuda_host_stub.als may call: libc, then the freestanding core.
+HOST_STUB_EXTERNS := getenv:1:gpr:0 calloc:2:gpr:0 free:1:void:0 fopen:2:gpr:0 fputc:2:gpr:0 fclose:1:gpr:0 \
+	poll:3:gpr:0 ae_stub_fs_check_preset:7:gpr:0 ae_stub_fs_atoi:1:gpr:0 ae_stub_fs_has_text:1:gpr:0 \
+	ae_stub_fs_init:10:gpr:0 ae_stub_fs_buf_bytes:3:gpr:0 ae_stub_fs_submit_begin:4:gpr:0 \
+	ae_stub_fs_batch_delay:2:gpr:0 ae_stub_fs_submit_finish:3:gpr:0
+
+define compile-host-stub-core
+$(ALIEN) --lib --freestanding -O2 --caps ffi --verify-ir --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/ae_cuda_host_stub_fs.o --file tests/cuda_stubs/ae_cuda_host_stub_fs.aln
+endef
+
+# The libraries that define these functions carry no xa_leafsig symbols, so the link points each one at a no-op leaf.
+define link-host-stub
+$(ALIEN) -O2 --file tests/cuda_stubs/ae_cuda_host_stub.als --out-obj $(HOST_BUILD)/ae_cuda_host_stub_shim.o --verify-ir $(addprefix --allow-extern-leaf ,$(HOST_STUB_EXTERNS))
+$(HOST_CC) -fPIC -shared -Wl,--version-script=ae_exports.map $(HOST_BUILD)/ae_cuda_host_stub_shim.o $(HOST_BUILD)/ae_cuda_host_stub_fs.o $$(nm -u $(HOST_BUILD)/ae_cuda_host_stub_shim.o | grep xa_leafsig | awk '{print "-Wl,--defsym="$$2"=leafsig_noop"}') -o $(HOST_BUILD)/libalien_embed_cuda_stub.so
+endef
+
 # The tokenizer, packer and image regressions alone, without the end-to-end test that
 # launches its binaries from ./build. CI runs this in a temporary HOST_BUILD.
 test-tok:
 	mkdir -p $(HOST_BUILD)
-	$(ALIEN) --lib --freestanding -O2 --caps ffi --verify-ir --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/ae_cuda_host_stub_fs.o --file tests/cuda_stubs/ae_cuda_host_stub_fs.aln
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -Wl,--version-script=ae_exports.map tests/cuda_stubs/ae_cuda_host_stub.c $(HOST_BUILD)/ae_cuda_host_stub_fs.o -o $(HOST_BUILD)/libalien_embed_cuda_stub.so
+	$(compile-host-stub-core)
+	$(link-host-stub)
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file test_embed_aln.aln --link-exe $(HOST_BUILD)/test_embed_aln --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
 	LD_LIBRARY_PATH="$(HOST_BUILD):$$LD_LIBRARY_PATH" ./$(HOST_BUILD)/test_embed_aln
 
@@ -86,11 +102,11 @@ test-host:
 	$(ALIEN) -O2 --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/test_safetensors.o --file test_safetensors.aln
 	$(HOST_CC) -O2 $(HOST_BUILD)/test_safetensors.o -lpthread -ldl -lm -o $(HOST_BUILD)/test_safetensors
 	./$(HOST_BUILD)/test_safetensors
-	$(ALIEN) --lib --freestanding -O2 --caps ffi --verify-ir --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/ae_cuda_host_stub_fs.o --file tests/cuda_stubs/ae_cuda_host_stub_fs.aln
+	$(compile-host-stub-core)
+	$(link-host-stub)
 	$(ALIEN) -O2 --lib-dir $(ALIEN_LIB_DIR) --out-obj $(HOST_BUILD)/test_stub_fs_edges.o --file tests/cuda_stubs/test_stub_fs_edges.aln
-	$(HOST_CC) -O2 $(HOST_BUILD)/test_stub_fs_edges.o $(HOST_BUILD)/ae_cuda_host_stub_fs.o -lpthread -ldl -lm -o $(HOST_BUILD)/test_stub_fs_edges
-	./$(HOST_BUILD)/test_stub_fs_edges
-	$(HOST_CC) -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -Wl,--version-script=ae_exports.map tests/cuda_stubs/ae_cuda_host_stub.c $(HOST_BUILD)/ae_cuda_host_stub_fs.o -o $(HOST_BUILD)/libalien_embed_cuda_stub.so
+	$(HOST_CC) -O2 $(HOST_BUILD)/test_stub_fs_edges.o $(HOST_BUILD)/ae_cuda_host_stub_fs.o -L$(HOST_BUILD) -lalien_embed_cuda_stub -lpthread -ldl -lm -o $(HOST_BUILD)/test_stub_fs_edges
+	LD_LIBRARY_PATH="$(HOST_BUILD):$$LD_LIBRARY_PATH" ./$(HOST_BUILD)/test_stub_fs_edges
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file test_embed_aln.aln --link-exe $(HOST_BUILD)/test_embed_aln --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
 	LD_LIBRARY_PATH="$(HOST_BUILD):$$LD_LIBRARY_PATH" ./$(HOST_BUILD)/test_embed_aln
 	$(ALIEN) --acr --lib-dir $(ALIEN_LIB_DIR) --file embed_serve.aln --link-exe $(HOST_BUILD)/alien-embed-serve-host --link-lib alien_embed_cuda_stub --link-dir $(HOST_BUILD)
