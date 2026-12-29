@@ -166,13 +166,27 @@
 (def- code-flags ((flags (list str))) -> (list str)
   (kept (lambda ((f str)) -> bool (or (s/starts-with f "-O") (s/starts-with f "-f"))) flags))
 
+;; Drops `-include FILE` pairs (and attached `-includeFILE`) so the Clang -femit-all-decls probe
+;; tests <immintrin.h> alone.
+(def- strip-includes ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((equal (car xs) "-include") (if (null (cdr xs)) nil (strip-includes (cdr (cdr xs)))))
+        ((s/starts-with (car xs) "-include") (strip-includes (cdr xs)))
+        (t (cons (car xs) (strip-includes (cdr xs))))))
+
+;; Drops a leading -O0 so Clang's -emit-llvm -disable-llvm-passes IR stays free of optnone.
+(def- drop-o0 ((xs (list str))) -> (list str)
+  (if (and (not (null xs)) (equal (car xs) "-O0")) (cdr xs) xs))
+
 ;; Compiles C source src to obj, where each static function or variable of names is also a global symbol c_NAME. GCC
 ;; keeps static functions on request, and the assembler can name them again. Clang drops them from optimized code, so
 ;; the names go into its IR, before it optimizes.
 (def- build-runtime! ((obj str) (cc str) (src str) (names (list str)) (flags (list str))) -> i64 (!fs !exec)
   (let* ((clang (s/contains (must-run! "compiler version" (list cc "--version") "") "clang")) (us (if (darwin?) "_" ""))
          (mid (cat obj (if clang ".ll" ".s")))
-         (keep (if clang (list "-femit-all-decls" "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm")
+         (keep (if clang
+                 (append (drop-o0 (ch/clang-emit-all-decls-flags (list cc) (strip-includes flags)))
+                         (list "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm"))
                  (list "-fkeep-static-functions" "-fkeep-inline-functions")))
          (again (if clang (lambda ((n str)) -> str (cat "@c_" n " = alias i8, ptr @" n "\n"))
                   (lambda ((n str)) -> str (cat "\t.globl " us "c_" n "\n\t.set " us "c_" n ", " us n "\n")))))
