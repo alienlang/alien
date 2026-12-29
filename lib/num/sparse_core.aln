@@ -463,7 +463,8 @@
            (res/Ok (maybe-plan (make-csrmatrix nrows ncols rcnt (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
            (check-rows-count-both rows cols (i32-vec-make (fx+ ncols 1) 0) rcnt 0 nnz vals))))))
 
-  ;; Counts the non-zero lanes of a dense row-major buffer per row into cnt[row + 1].
+  ;; Counts the non-zero lanes of a dense row-major buffer per row into cnt[row + 1] in one flat pass over
+  ;; lanes (the general cols >= 4 counter; division runs only on non-zero lanes, so all-zero buffers pay none).
   (def- dense-count ((d f64-vec) (cnt !i32-vec) (k i64) (n i64) (cols i64)) -> !i32-vec
     (cond
       ((fx>= k n) cnt)
@@ -480,6 +481,9 @@
       (t (dense-fill d (i32-vec-set ind w (fxmod k cols)) (f64-vec-set dat w (f64-vec-ref d k)) (fx+ k 1) n cols (fx+ w 1)))))
 
   ;; Builds a canonical CsrMatrix from a dense row-major rows x cols buffer, dropping exact zeros.
+  ;; cols == 0 returns a zero-filled row pointer directly (no per-row scan); cols == 1, 2 and 3 use
+  ;; single-pass row-pointer loops (dense-indptr1/2/3, no division, no remainder, no per-row call);
+  ;; cols >= 4 uses the flat per-lane counter (dense-count) plus the shared fill.
   (def csr-from-dense ((rows i64) (cols i64) (d f64-vec)) -> (res/Result CsrMatrix str)
     (cond
       ((or (fx< rows 0) (fx< cols 0)) (res/Err "sparse: dimensions must be non-negative"))
@@ -487,12 +491,100 @@
       ((and (fx> cols 0) (fx> rows (fx/ (sparse-max-nnz) cols))) (res/Err "sparse: dense size exceeds limit"))
       ((not (fx= (f64-vec-len d) (fx* rows cols))) (res/Err "sparse: dense buffer length must be rows * cols"))
       ((not (vec-finite-p d)) (res/Err "sparse: dense buffer contains non-finite values"))
+      ((fx= cols 0)
+       (res/Ok (maybe-plan (make-csrmatrix rows 0 (i32-vec-make (fx+ rows 1) 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))))
+      ((fx= cols 1)
+       (let* ((p (dense-indptr1 d (i32-vec-make (fx+ rows 1) 0) 0 rows 0))
+              (nnz (i32-vec-ref p rows))
+              (fill (dense-fill1 d (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) p 0 rows)))
+         (res/Ok (maybe-plan (make-csrmatrix rows 1 p (car fill) (cdr fill))))))
+      ((fx= cols 2)
+       (let* ((p (dense-indptr2 d (i32-vec-make (fx+ rows 1) 0) 0 rows 0 0))
+              (nnz (i32-vec-ref p rows))
+              (fill (dense-fill d (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 (fx* rows 2) 2 0)))
+         (res/Ok (maybe-plan (make-csrmatrix rows 2 p (car fill) (cdr fill))))))
+      ((fx= cols 3)
+       (let* ((p (dense-indptr3 d (i32-vec-make (fx+ rows 1) 0) 0 rows 0 0))
+              (nnz (i32-vec-ref p rows))
+              (fill (dense-fill d (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 (fx* rows 3) 3 0)))
+         (res/Ok (maybe-plan (make-csrmatrix rows 3 p (car fill) (cdr fill))))))
       (t
        (let* ((n (fx* rows cols))
               (cnt (prefix-sum (dense-count d (i32-vec-make (fx+ rows 1) 0) 0 n cols) 1 rows 0))
               (nnz (i32-vec-ref cnt rows))
               (fill (dense-fill d (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 n cols 0)))
          (res/Ok (maybe-plan (make-csrmatrix rows cols cnt (car fill) (cdr fill))))))))
+
+  ;; Builds the CSR row pointer of a 3-column dense buffer in one pass over rows: all 8 nonzero bit
+  ;; patterns are handled by the nested conds (each lane checked in order, no division). Kept because it
+  ;; beats the flat per-lane counter for cols == 3 (the per-row aggregation saves a full prefix pass).
+  (def- dense-indptr3 ((d f64-vec) (p !i32-vec) (k i64) (rows i64) (c i64) (b i64)) -> !i32-vec
+    (cond
+      ((fx>= k rows) p)
+      ((f64= (f64-vec-ref d b) 0.0)
+       (cond
+         ((f64= (f64-vec-ref d (fx+ b 1)) 0.0)
+          (cond
+            ((f64= (f64-vec-ref d (fx+ b 2)) 0.0)
+             (dense-indptr3 d (i32-vec-set p (fx+ k 1) c) (fx+ k 1) rows c (fx+ b 3)))
+            (t (let ((c1 (fx+ c 1)))
+                 (dense-indptr3 d (i32-vec-set p (fx+ k 1) c1) (fx+ k 1) rows c1 (fx+ b 3))))))
+         (t (let ((c1 (fx+ c 1)))
+              (cond
+                ((f64= (f64-vec-ref d (fx+ b 2)) 0.0)
+                 (dense-indptr3 d (i32-vec-set p (fx+ k 1) c1) (fx+ k 1) rows c1 (fx+ b 3)))
+                (t (let ((c2 (fx+ c1 1)))
+                     (dense-indptr3 d (i32-vec-set p (fx+ k 1) c2) (fx+ k 1) rows c2 (fx+ b 3)))))))))
+      (t (let ((c1 (fx+ c 1)))
+           (cond
+             ((f64= (f64-vec-ref d (fx+ b 1)) 0.0)
+              (cond
+                ((f64= (f64-vec-ref d (fx+ b 2)) 0.0)
+                 (dense-indptr3 d (i32-vec-set p (fx+ k 1) c1) (fx+ k 1) rows c1 (fx+ b 3)))
+                (t (let ((c2 (fx+ c1 1)))
+                     (dense-indptr3 d (i32-vec-set p (fx+ k 1) c2) (fx+ k 1) rows c2 (fx+ b 3))))))
+             (t (let ((c2 (fx+ c1 1)))
+                  (cond
+                    ((f64= (f64-vec-ref d (fx+ b 2)) 0.0)
+                     (dense-indptr3 d (i32-vec-set p (fx+ k 1) c2) (fx+ k 1) rows c2 (fx+ b 3)))
+                    (t (let ((c3 (fx+ c2 1)))
+                         (dense-indptr3 d (i32-vec-set p (fx+ k 1) c3) (fx+ k 1) rows c3 (fx+ b 3))))))))))))
+
+  ;; Builds the CSR row pointer of a 1-column dense buffer in one pass: lane k is row k, so p[k + 1] is the
+  ;; running non-zero count (no division, no per-row call, no separate prefix sum; the cols == 1 fast path).
+  (def- dense-indptr1 ((d f64-vec) (p !i32-vec) (k i64) (rows i64) (c i64)) -> !i32-vec
+    (cond
+      ((fx>= k rows) p)
+      ((f64= (f64-vec-ref d k) 0.0)
+       (dense-indptr1 d (i32-vec-set p (fx+ k 1) c) (fx+ k 1) rows c))
+      (t (let ((c1 (fx+ c 1)))
+           (dense-indptr1 d (i32-vec-set p (fx+ k 1) c1) (fx+ k 1) rows c1)))))
+  ;; Copies the non-zero lanes of a 1-column dense buffer into CSR lanes (column is always 0, no remainder);
+  ;; row k's entry lands at p[k] (its row-pointer start), so no write cursor is needed.
+  (def- dense-fill1 ((d f64-vec) (ind !i32-vec) (dat !f64-vec) (p i32-vec) (k i64) (rows i64))
+      -> (pair i32-vec f64-vec)
+    (cond
+      ((fx>= k rows) (cons ind dat))
+      ((f64= (f64-vec-ref d k) 0.0) (dense-fill1 d ind dat p (fx+ k 1) rows))
+      (t (let ((w (i32-vec-ref p k)))
+           (dense-fill1 d (i32-vec-set ind w 0) (f64-vec-set dat w (f64-vec-ref d k)) p (fx+ k 1) rows)))))
+
+  ;; Builds the CSR row pointer of a 2-column dense buffer in one pass over rows (2 lanes per row, no division).
+  (def- dense-indptr2 ((d f64-vec) (p !i32-vec) (k i64) (rows i64) (c i64) (b i64)) -> !i32-vec
+    (cond
+      ((fx>= k rows) p)
+      ((f64= (f64-vec-ref d b) 0.0)
+       (cond
+         ((f64= (f64-vec-ref d (fx+ b 1)) 0.0)
+          (dense-indptr2 d (i32-vec-set p (fx+ k 1) c) (fx+ k 1) rows c (fx+ b 2)))
+         (t (let ((c1 (fx+ c 1)))
+              (dense-indptr2 d (i32-vec-set p (fx+ k 1) c1) (fx+ k 1) rows c1 (fx+ b 2))))))
+      (t (let ((c1 (fx+ c 1)))
+           (cond
+             ((f64= (f64-vec-ref d (fx+ b 1)) 0.0)
+              (dense-indptr2 d (i32-vec-set p (fx+ k 1) c1) (fx+ k 1) rows c1 (fx+ b 2)))
+             (t (let ((c2 (fx+ c1 1)))
+                  (dense-indptr2 d (i32-vec-set p (fx+ k 1) c2) (fx+ k 1) rows c2 (fx+ b 2)))))))))
 
   ;; Scatters CSR entries into a zeroed dense row-major buffer (column guard skips corrupt lanes).
   (def- dense-scatter ((p i32-vec) (ind i32-vec) (dat f64-vec) (out !f64-vec) (i i64) (n i64) (k i64) (cols i64)) -> f64-vec
@@ -1634,6 +1726,42 @@
   (def- abs-sum ((d f64-vec) (k i64) (end i64) (acc f64)) -> f64
     (if (fx>= k end) acc (abs-sum d (fx+ k 1) end (f64+ acc (f64-absv (f64-vec-ref d k))))))
 
+  ;; Scatter-accumulates |data[k]| into colsum[j] over all stored lanes (row-major order = ascending row per column,
+  ;; bit-identical to summing the CSC transpose of a validated canonical matrix per column).
+  (def- colsum-fill ((ind i32-vec) (dat f64-vec) (colsum !f64-vec) (k i64) (nnz i64)) -> f64-vec
+    (if (fx>= k nnz)
+      colsum
+      (let ((j (i32-vec-ref ind k)))
+        (colsum-fill ind dat (f64-vec-set colsum j (f64+ (f64-vec-ref colsum j) (f64-absv (f64-vec-ref dat k)))) (fx+ k 1) nnz))))
+
+  ;; Maximum v[i] over lanes [i, n) (used on non-negative column-sum buffers).
+  (def- colsum-max ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx>= i n)
+      best
+      (let ((a (f64-vec-ref v i)))
+        (colsum-max v (fx+ i 1) n (if (f64> a best) a best)))))
+
+  ;; Max column sum for csr-norm 'one, choosing between the two exact footprints by cost: the dense scatter
+  ;; buffer needs 8 * ncols bytes, while the CSC transpose (csr-to-csc) needs 4 * (ncols + 1) + 12 * nnz bytes
+  ;; (a 4-byte bucket table plus 4-byte indices and 8-byte data per entry). 8 * ncols <= 4 * (ncols + 1) + 12 * nnz
+  ;; holds whenever ncols <= 3 * nnz (3 * nnz <= 100,663,296, so the product cannot overflow), and then the
+  ;; transpose-free scatter both costs strictly less memory than BASE and keeps the full speedup; otherwise
+  ;; (wide sparse matrices) BASE's exact transpose path runs, so peak heap under ALIEN_MAX_HEAP is
+  ;; at or below BASE on every (ncols, nnz). Between 2 * nnz and 3 * nnz columns the scatter sum
+  ;; still uses less heap than the transpose (8 * ncols < 24 * nnz), so a tighter 2 * nnz switch
+  ;; would cost both heap and speed; the footprints are equal only at exactly ncols == 3 * nnz.
+  ;; nnz == 0 returns 0.0 with zero allocation.
+  (def- norm-one ((a CsrMatrix) (d f64-vec) (nnz i64)) -> f64
+    (let ((ncols (csrmatrix-ncols a)))
+      (cond
+        ((fx= nnz 0) 0.0)
+        ((fx<= ncols (fx* nnz 3))
+         (colsum-max (colsum-fill (csrmatrix-indices a) d (f64-vec-make ncols 0.0) 0 nnz) 0 ncols 0.0))
+        (t
+         (match (csr-to-csc a)
+           ((res/Err _e) (f64/ 0.0 0.0))
+           ((res/Ok c) (norm-inf-loop (cscmatrix-indptr c) (cscmatrix-data c) 0 (cscmatrix-ncols c) 0.0)))))))
+
   ;; Computes a matrix norm: 'fro (Frobenius, overflow-safe), 'inf (max row sum), 'one (max column sum) or
   ;; 'max (largest magnitude); Err on an unknown kind, non-finite data or overflow.
   (def csr-norm ((a CsrMatrix) (kind sym)) -> (res/Result f64 str)
@@ -1645,10 +1773,7 @@
                     ((eq kind 'fro) (vec-norm2 d))
                     ((eq kind 'max) (max-abs-loop d 0 nnz 0.0))
                     ((eq kind 'inf) (norm-inf-loop (csrmatrix-indptr a) d 0 (csrmatrix-nrows a) 0.0))
-                    ((eq kind 'one)
-                     (match (csr-to-csc a)
-                       ((res/Err _e) (f64/ 0.0 0.0))
-                       ((res/Ok c) (norm-inf-loop (cscmatrix-indptr c) (cscmatrix-data c) 0 (cscmatrix-ncols c) 0.0))))
+                    ((eq kind 'one) (norm-one a d nnz))
                     (t -1.0))))
           (cond
             ((f64< v 0.0) (res/Err "sparse: unknown norm kind (use 'fro, 'inf, 'one or 'max)"))
