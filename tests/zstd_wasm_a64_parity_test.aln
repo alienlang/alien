@@ -583,11 +583,13 @@
               (qtgt (if (and (fx>= qtgt-i 0) (fx> qtgt-e qtgt-i)) (sub qdis (fx+ qtgt-i 1) qtgt-e) ""))
               (qr1 (if (fx> (len qtgt) 0) (sh/exec-cmd (list objdump-bin "-d" (cat "--disassemble=" qtgt) obj) "") (vec 1 "" "")))
               (qb-asm (if (fx= (at qr1 0) 0) (at qr1 1) ""))
+              ;; Post-5e3b1a94d eager u16 pairs (8x u16 + 4x u8 stores) emit 15 add x16 ops while keeping 20 hoisted [x19, accesses.
               (qb-add16 (count-sub qb-asm "add\tx16," 0 0))
-              (qb-hoist-ok (and (fx= (at qr0 0) 0) (fx= (at qr1 0) 0) (fx> (len qb-asm) 0) (fx<= qb-add16 14) (fx>= (string-find qb-asm "[x19," 0) 0)))
+              (qb-x19 (count-sub qb-asm "[x19," 0 0))
+              (qb-hoist-ok (and (fx= (at qr0 0) 0) (fx= (at qr1 0) 0) (fx> (len qb-asm) 0) (fx<= qb-add16 15) (fx>= qb-x19 16)))
               (f2 (fx+ f1 (report qb-hoist-ok "AArch64 quad4-batch__pwf callee-saved base hoisting"
-                                  (if qb-hoist-ok (cat "add_x16=" (str qb-add16))
-                                    (cat "add_x16=" (str qb-add16) " rc0=" (str (at qr0 0)) " rc1=" (str (at qr1 0)) " err=" (st/trim (at qr0 2)) " " (st/trim (at qr1 2)))))))
+                                  (if qb-hoist-ok (cat "add_x16=" (str qb-add16) " x19=" (str qb-x19))
+                                    (cat "add_x16=" (str qb-add16) " x19=" (str qb-x19) " rc0=" (str (at qr0 0)) " rc1=" (str (at qr1 0)) " err=" (st/trim (at qr0 2)) " " (st/trim (at qr1 2)))))))
               (sr0 (sh/exec-cmd (list objdump-bin "-d" "--disassemble=zstd_seq/seq-u8-lit" obj) ""))
               (sdis (if (fx= (at sr0 0) 0) (at sr0 1) ""))
               (stgt-i (string-find sdis "<toplevel.lambda" 0))
