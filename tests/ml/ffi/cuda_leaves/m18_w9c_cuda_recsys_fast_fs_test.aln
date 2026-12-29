@@ -6,14 +6,16 @@
 ;;; --strict-unpriv, 0 UND, 0 relocs, exact 13/13 symbol census, --batch-w2 w9c/cuda-recsys-fast & w1b,
 ;;; 7-source freshness + .o SHA-256 sidecar + 13/13 .symtab binding + 0/13 leaked .dynsym on BOTH
 ;;; alien-ml-rt and libalien_ml_rt.{so,dylib} (explicit [SKIP] when unbuilt), fail-closed #error on ALL 4
-;;; headers, 13/13 direct Pure-Alien C-ABI driver, GCC -fstack-protector-all -D_FORTIFY_SOURCE=2,
-;;; trapping UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
+;;; headers, and a Pure-Alien driver of all 13 leaves through the C ABI (../w36_pure_drivers/recsys_fast_driver.aln): plain
+;;; requests, exact plans, refusals and hostile lengths, with guard bytes behind every output, and under Valgrind Memcheck
+;;; with exact blocks (0 errors, 0 leaks). Leaves and driver are Alien, so there is no C here for UBSan or a stack protector.
 
 (import sh :as sh)
 (import ml.cabi_harness :as ch)
 (import valgrind_support :as vgs)
 (import str :as s)
 (import ml_ffi_test_helpers :only (find-tool))
+(import w36_pure_drivers.driver_build :as db)
 (import ml_ffi_effect_helpers :only (path-mtime))
 (import ml_ffi_pure_helpers :only (rd-cstr rd-u32-le strip-us))
 (import ml_ffi_str_pure_helpers :only (collect-elf-globals collect-elf-rt-syms collect-nm-syms))
@@ -278,399 +280,44 @@
     (print "[OK] build_fs_leaf_obj.aln: --batch-w2 w9c + cuda-recsys-fast emit flag+.o; --batch-w2 w1b omits flag")
     t))
 
-;; Direct Pure-Alien C-ABI driver exercising all 13/13 live W9C rcf_as_* exports.
-(def- cabi-driver-src () -> str
-  (string-join
-    (list
-      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
-      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
-      "(extern-c p-mode \"rcf_as_parse_mode\" ((s c-ptr) (n i64)) -> i64)"
-      "(extern-c p-hsm \"rcf_as_hstu_smem\" ((k i64) (v i64) (nbl i64)) -> i64)"
-      "(extern-c p-hsp \"rcf_as_hstu_shape_plan\" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
-      (cat "(extern-c p-hpk \"rcf_as_hstu_pick\" ((rq c-ptr) (rn i64) (pl c-ptr) (pn i64) "
-           "(fn c-ptr) (fn_ i64) (o c-ptr) (on i64)) -> i64)")
-      "(extern-c p-tf \"rcf_as_tbe_fwd_plan\" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c p-tb \"rcf_as_tbe_bwd_plan\" ((rq c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c p-si \"rcf_as_silu_plan\" ((x i64) (n i64) (dt i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c p-tk \"rcf_as_topk_plan\" ((m i64) (b i64) (n i64) (k i64) (lg i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c p-rs \"rcf_as_recsys_plan\" ((rq c-ptr) (rn i64) (sl c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
-      "(extern-c p-vb \"rcf_as_recsys_verb\" ((s c-ptr) (n i64) (nt i64)) -> i64)"
-      (cat "(extern-c p-cs \"rcf_as_cache_slot\" ((t c-ptr) (tn i64) (st i64) (en i64) "
-           "(s i64) (c i64) (m i64) (nx i64) (op i64)) -> i64)")
-      (cat "(extern-c p-hsc \"rcf_as_hstu_schedule\" ((rq c-ptr) (rn i64) (pl c-ptr) (pn i64) "
-           "(pk c-ptr) (kn i64) (ex c-ptr) (en i64) (o c-ptr) (on i64)) -> i64)")
-      (cat "(extern-c p-tbs \"rcf_as_tbe_bwd_schedule\" ((lo c-ptr) (ln i64) (in c-ptr) (in_ i64) "
-           "(o c-ptr) (on i64)) -> i64)")
-      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"W9C CABI FAIL: \" msg))))"
-      "(def main () -> i64 (!io !ffi)"
-      (cat "  (let ((b (c-calloc 1 64)) (rq (c-calloc 1 256)) (pl (c-calloc 1 256)) "
-           "(fn (c-calloc 1 64)) (o (c-calloc 1 256)) (sl (c-calloc 1 512)) "
-           "(ex (c-calloc 1 176)) (hs (c-calloc 1 3504)))")
-      "    (ffi-write-u8 b 0 48) (chk! \"mode 0\" (fx= (p-mode b 1) 0))"
-      "    (ffi-write-u8 b 0 50) (chk! \"mode 2\" (fx= (p-mode b 1) 2))"
-      "    (chk! \"mode empty\" (fx= (p-mode b 0) 1)) (chk! \"mode neg\" (fx= (p-mode b -1) -1))"
-      "    (chk! \"hstu smem ff fwd v0\" (fx= (p-hsm 0 0 0) 45056))"
-      "    (chk! \"hstu smem tc fwd t1\" (fx= (p-hsm 3 1 0) 46080))"
-      "    (chk! \"hstu smem bad kind\" (fx= (p-hsm 6 0 0) -1))"
-      (cat "    (ffi-write-i64 rq 16 8) (ffi-write-i64 rq 64 4) (ffi-write-i64 rq 72 256) "
-           "(ffi-write-i64 rq 80 8) (ffi-write-i64 rq 88 64) (ffi-write-i64 rq 96 64) "
-           "(ffi-write-i64 rq 104 131072)")
-      "    (ffi-write-i64 rq 128 4096) (ffi-write-i64 rq 136 8192) (ffi-write-i64 rq 144 12288)"
-      (cat "    (chk! \"hstu shape_plan ok\" (and (fx= (p-hsp rq 160 pl 104) 1) "
-           "(fx= (ffi-read-i64-fx pl 0) 1) (fx= (ffi-read-i64-fx pl 96) 1)))")
-      (cat "    (ffi-write-i64 fn 0 1) (ffi-write-i64 fn 8 1) (ffi-write-i64 fn 16 108) "
-           "(ffi-write-i64 fn 24 167936) (ffi-write-i64 fn 32 3)")
-      (cat "    (chk! \"hstu pick tc\" (and (fx= (p-hpk rq 160 pl 104 fn 40 o 32) 2) "
-           "(fx= (ffi-read-i64-fx o 8) 128)))")
-      "    (chk! \"hstu schedule ok\" (fx= (p-hsc rq 160 pl 104 o 32 ex 72 hs 1200) 2))"
-      (cat "    (ffi-write-i64 rq 0 0) (ffi-write-i64 rq 8 0) (ffi-write-i64 rq 16 6400) "
-           "(ffi-write-i64 rq 24 4096) (ffi-write-i64 rq 32 8192)")
-      (cat "    (ffi-write-i64 rq 40 16) (ffi-write-i64 rq 48 4) (ffi-write-i64 rq 56 64) "
-           "(ffi-write-i64 rq 64 1024) (ffi-write-i64 rq 72 100)")
-      "    (chk! \"tbe fwd plan ok\" (and (fx= (p-tf rq 80 o 40) 1) (fx= (ffi-read-i64-fx o 0) 100)))"
-      "    (chk! \"tbe bwd plan ok\" (and (fx= (p-tb rq 80 o 176) 1) (fx> (ffi-read-i64-fx o 96) 0)))"
-      "    (ffi-write-i64 ex 56 4096) (ffi-write-i64 ex 88 1024)"
-      "    (chk! \"tbe bwd schedule ok\" (fx> (p-tbs o 176 ex 168 hs 3496) 5))"
-      "    (chk! \"cache_slot empty\" (fx= (p-cs sl 64 32 2 100 200 300 0 1) 0))"
-      "    (chk! \"silu plan ok\" (and (fx= (p-si 4096 1024 8 o 16) 1) (fx= (ffi-read-i64-fx o 0) 1)))"
-      "    (chk! \"topk plan ok\" (and (fx= (p-tk 0 1 65536 32 1 o 56) 1) (fx= (ffi-read-i64-fx o 0) 64)))"
-      "    (ffi-write-i64 rq 0 8) (ffi-write-i64 rq 16 1063675494) (ffi-write-i64 rq 24 1065336439)"
-      (cat "    (ffi-write-i64 sl 0 100) (ffi-write-i64 sl 8 4096) (ffi-write-i64 sl 16 4) "
-           "(ffi-write-i64 sl 24 16) (ffi-write-i32 sl 32 0) (ffi-write-i32 sl 36 3)")
-      "    (chk! \"recsys adam_advance ok\" (fx= (p-rs rq 88 sl 40 o 96) 0))"
-      (cat "    (ffi-write-u8 b 0 84) (ffi-write-u8 b 1 66) (ffi-write-u8 b 2 69) (ffi-write-u8 b 3 95) "
-           "(ffi-write-u8 b 4 70) (ffi-write-u8 b 5 87) (ffi-write-u8 b 6 68)")
-      "    (chk! \"verb TBE_FWD\" (fx= (p-vb b 7 14) 9))"
-      (cat "    (c-free b) (c-free rq) (c-free pl) (c-free fn) (c-free o) (c-free sl) "
-           "(c-free ex) (c-free hs))")
-      "  (print \"W9C_DIRECT_CABI_OK\") 0)")
-    "\n"))
-
-;; Compiles and runs the 13/13 direct Pure-Alien C-ABI driver linked with native W9C leaf object.
-(def- run-direct-cabi! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((al (find-tool "alien"))
-         (cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
-         (drv (sh/path-join tmp "w9c_cabi_drv.aln"))
-         (drv-o (sh/path-join tmp "w9c_cabi_drv.o"))
-         (bin (sh/path-join tmp "w9c_cabi_drv")))
-    (chk! "C linker required for W9C C-ABI driver" (pairp cc))
-    (write-file drv (cat (cabi-driver-src) "\n"))
-    (let ((cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv "--out-obj" drv-o) "")))
-      (chk! (cat "compile W9C C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
-    (let ((lr (sh/exec-cmd (append cc (list "-O2" drv-o obj "-lm" "-o" bin)) "")))
-      (chk! (cat "link W9C C-ABI driver failed: " (at lr 2)) (fx= (at lr 0) 0)))
-    (let ((rr (sh/exec-cmd (list bin) "")))
-      (chk! (cat "run W9C C-ABI driver failed: " (at rr 1) (at rr 2))
-            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9C_DIRECT_CABI_OK"))))
-    (print "[OK] Direct Pure-Alien C-ABI W9C driver passed (13/13 rcf_as_* leaves)")
+;; Runs the driver, natively or under Valgrind. Its last line must report success and exactly 247 checks.
+(def- run-driver! ((what str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (chk! (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))
+          (and (fx= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "\nW9C_RECSYS_OK checks=247")))
+    (print (cat "[OK] " what " passed (13/13 rcf_as_* leaves, 247 checks)"))
     t))
 
-;; C11 adversarial & parity harness part 1: structs, externs, parse_mode, HSTU smem/shape/pick, TBE, SiLU, TopK.
-(def- c11-harness-part1 () -> str
-  (string-join
-    (list
-      "#include <assert.h>"
-      "#include <limits.h>"
-      "#include <math.h>"
-      "#include <stddef.h>"
-      "#include <stdint.h>"
-      "#include <stdio.h>"
-      "#include <string.h>"
-      "#if defined(__x86_64__)"
-      "#include <xmmintrin.h>"
-      "#endif"
-      "typedef struct { uint64_t slot_ptr, dev_ptr; int64_t numel; uint64_t nbytes; uint32_t dtype, flags; } RcfSlot;"
-      "typedef struct { int64_t op, flags, d0, d1, d2, d3, d4, d5, d6, d7, d8; } RcfRsReq;"
-      "typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11; } RcfRsPlan;"
-      "typedef struct { int64_t is_mock, bwd, q_dtype, has_do, bmode, dBb, dHb, causal,"
-      "  nb, total_l, nh, nd, max_s, n_qkv, bias_numel, total_out; uint64_t pq, pk, pv, pdo; } RcfHstuReq;"
-      "typedef struct { int64_t v, gx, gq, nbl, vec, scratch, tail_off, alloc_numel, nblk,"
-      "  prep_n32, prep_gx, nbytes, tc_var; } RcfHstuPlan;"
-      "typedef struct { int64_t fast_mode, tc_mode, sms, smem_sm, tmask; } RcfHstuFnInfo;"
-      "typedef struct { int64_t tv, threads, smem_a, smem_b; } RcfHstuPickOut;"
-      "typedef struct { int64_t is_mock, w_dtype, w_numel; uint64_t pw, pout; int64_t nb, nt, nd, nl, nr; } RcfTbeReq;"
-      "typedef struct { int64_t nr, hi, lg, ngx, kern_sel; } RcfTbeFwdPlan;"
-      "typedef struct { int64_t hi, lg, empty, kern_sel; uint64_t key_a, key_b, val_a, val_b, heads, hist, lng, cnt, total;"
-      "  int64_t ipt, ntiles, passes, nhist, gb, gh, ctas, stage_s, lctas; } RcfTbeBwdPlan;"
-      "typedef struct { int64_t dti, gx; } RcfSiluPlan;"
-      "typedef struct { int64_t parts, out_numel, tail_off, alloc_numel, chunk32, m32, lg32; } RcfTopkPlan;"
-      "extern int64_t rcf_as_parse_mode(const uint8_t *, int64_t);"
-      "extern int64_t rcf_as_hstu_smem(int64_t, int64_t, int64_t);"
-      "extern int64_t rcf_as_hstu_shape_plan(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t rcf_as_hstu_pick(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t rcf_as_tbe_fwd_plan(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t rcf_as_tbe_bwd_plan(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t rcf_as_silu_plan(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t rcf_as_topk_plan(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t rcf_as_recsys_plan(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t rcf_as_recsys_verb(const uint8_t *, int64_t, int64_t);"
-      "static int64_t fbits(float f) {"
-      "  if (f == 0.0f) f = 0.0f;"
-      "  uint32_t u = 0; memcpy(&u, &f, 4); return (int64_t)u;"
-      "}"
-      "static void test_mode_hstu_tbe_topk(void) {"
-      "  assert(rcf_as_parse_mode(NULL, 0) == 1 && rcf_as_parse_mode(NULL, -1) == -1 && rcf_as_parse_mode(NULL, INT64_MIN) == -1);"
-      "  assert(rcf_as_parse_mode((const uint8_t *)\"0\", 1) == 0 && rcf_as_parse_mode((const uint8_t *)\"2\", 1) == 2);"
-      "  assert(rcf_as_parse_mode((const uint8_t *)\"1\", 1) == 1 && rcf_as_parse_mode((const uint8_t *)\"00\", 2) == 1);"
-      "  /* HSTU smem exact parity across all 6 kinds, all variants, nbl bounds + hostile OOB. */"
-      "  for (int v = 0; v < 3; ++v) {"
-      "    unsigned t = 64u * 16u * (4u * (2u << v) + 1u), vr = t > 17408u ? t : 17408u;"
-      "    assert(rcf_as_hstu_smem(0, v, 0) == (int64_t)(3u * t + 17408u));"
-      "    assert(rcf_as_hstu_smem(2, v, 0) == (int64_t)(3u * t + 18432u));"
-      "    assert(rcf_as_hstu_smem(1, v, 0) == (int64_t)(3u * t + vr));"
-      "    assert(rcf_as_hstu_smem(1, v, 4095) == (int64_t)(3u * t + vr + ((4095u * 4u + 15u) & ~15u)));"
-      "  }"
-      "  for (int t = 0; t < 2; ++t) {"
-      "    unsigned tc = 64u * (t ? 144u : 80u);"
-      "    assert(rcf_as_hstu_smem(3, t, 0) == (int64_t)(5u * tc) && rcf_as_hstu_smem(5, t, 0) == (int64_t)(4u * tc));"
-      "    assert(rcf_as_hstu_smem(4, t, 0) == (int64_t)(4u * tc));"
-      "    assert(rcf_as_hstu_smem(4, t, 4095) == (int64_t)(4u * tc + 17408u + ((4095u * 4u + 15u) & ~15u)));"
-      "  }"
-      "  assert(rcf_as_hstu_smem(-1, 0, 0) == -1 && rcf_as_hstu_smem(6, 0, 0) == -1 && rcf_as_hstu_smem(0, 3, 0) == -1);"
-      "  assert(rcf_as_hstu_smem(3, 2, 0) == -1 && rcf_as_hstu_smem(1, 0, -1) == -1 && rcf_as_hstu_smem(1, 0, 4096) == -1);"
-      "  assert(rcf_as_hstu_smem(4, 1, 4096) == -1 && rcf_as_hstu_smem(1, 0, INT64_MAX) == -1);"
-      "  /* HSTU shape_plan & pick: TC, CR7 auto rules A/B, rel/dense scratch cap, overflow, negative slices. */"
-      "  RcfHstuReq hr = {0, 1, 8, 1, 1, 0, 0, 1, 4, 256, 8, 64, 64, 131072, 1016, 400001, 4096, 8192, 12288, 16384};"
-      "  RcfHstuPlan hp; RcfHstuFnInfo fi = {1, 1, 108, 167936, 3}; RcfHstuPickOut pk;"
-      "  assert(rcf_as_hstu_shape_plan((const uint8_t *)&hr, -1, (uint8_t *)&hp, sizeof(hp)) == -1);"
-      "  assert(rcf_as_hstu_shape_plan((const uint8_t *)&hr, sizeof(hr), (uint8_t *)&hp, -1) == -1);"
-      "  assert(rcf_as_hstu_shape_plan((const uint8_t *)&hr, sizeof(hr), (uint8_t *)&hp, sizeof(hp)) == 1);"
-      "  assert(hp.v == 1 && hp.nbl == 127 && hp.tc_var == 1 && hp.tail_off == 400004 && hp.alloc_numel == 400004 + hp.scratch);"
-      "  assert(rcf_as_hstu_pick((const uint8_t *)&hr, sizeof(hr), (const uint8_t *)&hp, sizeof(hp), (const uint8_t *)&fi, sizeof(fi), (uint8_t *)&pk, sizeof(pk)) == 2);"
-      "  assert(pk.tv == 1 && pk.threads == 128 && pk.smem_a == rcf_as_hstu_smem(4, 1, 127));"
-      "  fi.fast_mode = 0; assert(rcf_as_hstu_pick((const uint8_t *)&hr, sizeof(hr), (const uint8_t *)&hp, sizeof(hp), (const uint8_t *)&fi, sizeof(fi), (uint8_t *)&pk, sizeof(pk)) == 0);"
-      "  fi.fast_mode = 1; hr.total_l = INT64_MAX; assert(rcf_as_hstu_pick((const uint8_t *)&hr, sizeof(hr), (const uint8_t *)&hp, sizeof(hp), (const uint8_t *)&fi, sizeof(fi), (uint8_t *)&pk, sizeof(pk)) == -1);"
-      "  hr.total_l = 256; fi.tmask = 0; fi.tc_mode = 2;"
-      "  assert(rcf_as_hstu_pick((const uint8_t *)&hr, sizeof(hr), (const uint8_t *)&hp, sizeof(hp), (const uint8_t *)&fi, sizeof(fi), (uint8_t *)&pk, sizeof(pk)) == -2);"
-      "  fi.tc_mode = 0; hr.total_l = 32; hr.max_s = 16; /* B=4,H=8 -> bh=32 < 128, seq=16 <= 20 -> Rule B fallback */"
-      "  assert(rcf_as_hstu_pick((const uint8_t *)&hr, sizeof(hr), (const uint8_t *)&hp, sizeof(hp), (const uint8_t *)&fi, sizeof(fi), (uint8_t *)&pk, sizeof(pk)) == 0);"
-      "  hr.bmode = 0; hr.nd = 128; hr.nb = 16; hr.nh = 8; hr.total_l = 128; hr.max_s = 16; /* Rule A: v=2, seq=16<=24, blocks=128>108 */"
-      "  assert(rcf_as_hstu_shape_plan((const uint8_t *)&hr, sizeof(hr), (uint8_t *)&hp, sizeof(hp)) == 1 && hp.v == 2);"
-      "  assert(rcf_as_hstu_pick((const uint8_t *)&hr, sizeof(hr), (const uint8_t *)&hp, sizeof(hp), (const uint8_t *)&fi, sizeof(fi), (uint8_t *)&pk, sizeof(pk)) == 0);"
-      "  hr.max_s = INT64_MAX; assert(rcf_as_hstu_shape_plan((const uint8_t *)&hr, sizeof(hr), (uint8_t *)&hp, sizeof(hp)) == 0);"
-      "  hr.bmode = 1; hr.max_s = 2049; assert(rcf_as_hstu_shape_plan((const uint8_t *)&hr, sizeof(hr), (uint8_t *)&hp, sizeof(hp)) == 0);"
-      "  hr.max_s = 64; hr.total_out = INT64_MAX; assert(rcf_as_hstu_shape_plan((const uint8_t *)&hr, sizeof(hr), (uint8_t *)&hp, sizeof(hp)) == 0);"
-      "  hr.total_out = 100; hr.nb = INT64_MAX; assert(rcf_as_hstu_shape_plan((const uint8_t *)&hr, sizeof(hr), (uint8_t *)&hp, sizeof(hp)) == 0);"
-      "  /* TBE fwd/bwd & SiLU plans + radix layout parity & overflow edge cases. */"
-      "  RcfTbeReq tr = {0, 8, 6400, 4096, 8192, 16, 4, 64, 5000, 100}; RcfTbeFwdPlan tfp; RcfTbeBwdPlan tbp;"
-      "  assert(rcf_as_tbe_fwd_plan((const uint8_t *)&tr, -1, (uint8_t *)&tfp, sizeof(tfp)) == -1);"
-      "  assert(rcf_as_tbe_fwd_plan((const uint8_t *)&tr, sizeof(tr), (uint8_t *)&tfp, sizeof(tfp)) == 1 && tfp.hi == 0 && tfp.kern_sel == 2);"
-      "  tr.nd = 12; assert(rcf_as_tbe_fwd_plan((const uint8_t *)&tr, sizeof(tr), (uint8_t *)&tfp, sizeof(tfp)) == 0); /* bf16 requires D%8==0 */"
-      "  tr.nd = 64; tr.nr = 256; assert(rcf_as_tbe_bwd_plan((const uint8_t *)&tr, sizeof(tr), (uint8_t *)&tbp, sizeof(tbp)) == 1 && tbp.passes == 2);"
-      "  assert((tbp.key_b & 255u) == 0 && (tbp.val_a & 255u) == 0 && (tbp.cnt & 255u) == 0 && tbp.total == tbp.cnt + 256u);"
-      "  tr.nb = 0; assert(rcf_as_tbe_bwd_plan((const uint8_t *)&tr, sizeof(tr), (uint8_t *)&tbp, sizeof(tbp)) == 1 && tbp.empty == 1);"
-      "  tr.nb = 16; tr.nl = INT32_MAX - 8192; assert(rcf_as_tbe_bwd_plan((const uint8_t *)&tr, sizeof(tr), (uint8_t *)&tbp, sizeof(tbp)) == 0);"
-      "  tr.nl = 100; tr.pw = 4098; assert(rcf_as_tbe_bwd_plan((const uint8_t *)&tr, sizeof(tr), (uint8_t *)&tbp, sizeof(tbp)) == 0);"
-      "  RcfSiluPlan sp; assert(rcf_as_silu_plan(4096, 0, 0, (uint8_t *)&sp, sizeof(sp)) == 0);"
-      "  assert(rcf_as_silu_plan(4096, 100, 2, (uint8_t *)&sp, sizeof(sp)) == -2 && rcf_as_silu_plan(4098, 100, 0, (uint8_t *)&sp, sizeof(sp)) == -3);"
-      "  assert(rcf_as_silu_plan(4096, 1000000000LL, 0, (uint8_t *)&sp, sizeof(sp)) == 1 && sp.gx == 1024 && sp.dti == 0);"
-      "  assert(rcf_as_silu_plan(4096, 100, 0, (uint8_t *)&sp, -1) == -1);"
-      "  /* Top-K fast plan: valid sweeps + hostile k==0, k>n, n<4096, u32 overflow, neg slice. */"
-      "  RcfTopkPlan tk;"
-      "  assert(rcf_as_topk_plan(0, 1, 65536, 32, 1, (uint8_t *)&tk, -1) == -1);"
-      "  assert(rcf_as_topk_plan(0, 1, 65536, 32, 1, (uint8_t *)&tk, sizeof(tk)) == 1 && tk.parts == 64 && tk.out_numel == 32 && tk.tail_off == 32 && tk.m32 == 2048);"
-      "  assert(rcf_as_topk_plan(0, 1, 4095, 16, 1, (uint8_t *)&tk, sizeof(tk)) == 0 && rcf_as_topk_plan(0, 1, 8192, 0, 1, (uint8_t *)&tk, sizeof(tk)) == 0);"
-      "  assert(rcf_as_topk_plan(0, 1, 8192, 129, 1, (uint8_t *)&tk, sizeof(tk)) == 0 && rcf_as_topk_plan(0, 1, 100, 200, 1, (uint8_t *)&tk, sizeof(tk)) == 0);"
-      "  assert(rcf_as_topk_plan(0, 65, 8192, 16, 1, (uint8_t *)&tk, sizeof(tk)) == 0 && rcf_as_topk_plan(0, 1, 4294967293LL, 16, 1, (uint8_t *)&tk, sizeof(tk)) == 0);"
-      "  assert(rcf_as_topk_plan(1, 1, 65536, 32, 1, (uint8_t *)&tk, sizeof(tk)) == 0);"
-      "}")
-    "\n"))
-
-;; C11 adversarial & parity harness part 2 (parts 2+3 cover all 13 RecSys op IDs) + all 21 RPC verbs.
-(def- c11-harness-part2 () -> str
-  (string-join
-    (list
-      "static RcfSlot mk_slot(uint64_t id, uint64_t ptr, int64_t numel, uint32_t dt) {"
-      "  uint64_t esz = (dt == 4) ? 8u : 4u;"
-      "  return (RcfSlot){ id, ptr, numel, (uint64_t)numel * esz, dt, 3u };"
-      "}"
-      "static void test_recsys_plan_and_verbs(void) {"
-      "  RcfRsReq rq; RcfRsPlan pl; RcfSlot sl[12];"
-      "  /* Op 0 TBE_FWD + Op 1 TBE_BWD_ADAGRAD */"
-      "  sl[0] = mk_slot(1, 4096, 640, 0); sl[1] = mk_slot(2, 8192, 2, 4); sl[2] = mk_slot(3, 12288, 6, 2);"
-      "  sl[3] = mk_slot(4, 16384, 17, 2); sl[4] = mk_slot(5, 20480, 1024, 0);"
-      "  rq = (RcfRsReq){0, 0, 8, 2, 64, 2, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 5 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0);"
-      "  assert(pl.v0 == 10 && pl.v1 == 6 && pl.v2 == 1 && pl.v3 == 1 && pl.v5 == 128);"
-      "  sl[0].numel = 641; /* partial row */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 5 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -3 && pl.v0 == 1);"
-      "  sl[0].numel = 640; sl[5] = mk_slot(6, 24576, 10, 0); sl[6] = mk_slot(7, 28672, 8, 2); sl[7] = mk_slot(8, 32768, 8, 2);"
-      "  sl[8] = mk_slot(9, 36864, 8, 2); sl[9] = mk_slot(10, 40960, 1, 2); sl[10] = mk_slot(11, 45056, 6, 2); sl[11] = mk_slot(12, 49152, 512, 0);"
-      "  rq = (RcfRsReq){1, 0, 8, 2, 64, 2, 0, 8, 8, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 12 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0 && pl.v5 == 1 && pl.v6 == 1 && pl.v8 == 64 && pl.v9 == 128);"
-      "  rq.d5 = 6; /* non-pow2 ht_cap -> pre-float -4 */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 12 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -4);"
-      "  rq.d5 = 8; sl[11].dev_ptr = sl[0].dev_ptr; /* post-float distinctness -> -103 (v0==8) */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 12 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -103 && pl.v0 == 8);"
-      "  sl[11].dev_ptr = 49153; /* post-float alignment -> -103 (v0==9) */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 12 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -103 && pl.v0 == 9);"
-      "  sl[11].dev_ptr = 49152;"
-      "  /* TBE_BWD_ADAGRAD [32, 256] warp-floor block-size parity sweep (D = 1, 8, 16, 32, 33, 64, 256) */"
-      "  int64_t ds[7] = {1, 8, 16, 32, 33, 64, 256}, want_np2[7] = {32, 32, 32, 32, 64, 64, 256};"
-      "  for (int di = 0; di < 7; ++di) {"
-      "    int64_t d = ds[di];"
-      "    sl[0] = mk_slot(1, 4096, 10 * d, 0); sl[4] = mk_slot(5, 20480, 16 * d, 0); sl[11] = mk_slot(12, 49152, 8 * d, 0);"
-      "    rq = (RcfRsReq){1, 0, 8, 2, d, 2, 0, 8, 8, 0, 0};"
-      "    assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 12 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0);"
-      "    assert(pl.v8 == want_np2[di] && pl.v9 == (d == 64 ? 128 : want_np2[di]));"
-      "  }"
-      "  /* Op 3 DLRM_INTERACT_BWD P < F*(F-1)/2; Op 6 BCE pre/post-float; Op 7 HINGE pre/post-float */"
-      "  sl[0] = mk_slot(1, 4096, 64, 0); sl[1] = mk_slot(2, 8192, 64, 0); sl[2] = mk_slot(3, 12288, 64, 0);"
-      "  rq = (RcfRsReq){3, 0, 2, 4, 4, 5, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 3 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -3 && pl.v0 == 11);"
-      "  sl[3] = mk_slot(4, 16384, 1, 0);"
-      "  rq = (RcfRsReq){6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; /* pre-float B<=0 -> -3 */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 4 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -3 && pl.v0 == 14);"
-      "  sl[3].slot_ptr = sl[0].slot_ptr; rq.d0 = 4; /* post-float alias -> -103 */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 4 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -103 && pl.v0 == 14);"
-      "  sl[3] = mk_slot(4, 16384, 0, 0); /* post-float slot err -> -102 */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 4 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -102 && pl.v0 == 3);"
-      "  sl[2] = mk_slot(3, 12288, 4, 2); sl[3] = mk_slot(4, 16384, 4, 0); sl[4] = mk_slot(5, 20480, 1, 0);"
-      "  rq = (RcfRsReq){7, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 5 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0 && pl.v0 == 32);"
-      "  /* Op 9 ADAM_STEP zero-numel no-op -> 1 & post-float -103; Op 11 COPY_2D_SLICE overlap/broadcast/scaled; Op 12 GEMM alias */"
-      "  for (int i = 0; i < 4; ++i) sl[i] = mk_slot((uint64_t)(i + 1), (uint64_t)(4096 * (i + 1)), 0, 0);"
-      "  sl[4] = mk_slot(5, 20480, 4, 0);"
-      "  rq = (RcfRsReq){9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 5 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 1);"
-      "  sl[1].numel = 4; /* post-float numel mismatch -> -103 (v0==18) */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 5 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -103 && pl.v0 == 18);"
-      "  sl[0] = mk_slot(1, 4096, 64, 0); sl[1] = mk_slot(2, 8192, 64, 0);"
-      "  rq = (RcfRsReq){11, 0, 4, 2, 0, 2, 8, 4, 0, 0, 0}; /* unscaled overlap ss==ds ok */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 2 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0);"
-      "  rq.flags = 1; /* scaled overlap rejected post-float (-103) */"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 2 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -103 && pl.v0 == 22);"
-      "  sl[2] = sl[0]; rq = (RcfRsReq){12, 0, 1, 8, 8, 8, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 3 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -3);"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, -1, (const uint8_t *)sl, 120, (uint8_t *)&pl, 96) == -1);"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, 88, (const uint8_t *)sl, -1, (uint8_t *)&pl, 96) == -1);"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, 88, (const uint8_t *)sl, 120, (uint8_t *)&pl, -1) == -1);"
-      "  /* All 21 RPC verbs + arity mismatches + unknown + negative length */"
-      "  struct { const char *v; int64_t ok_n, bad_n, id; } vt[21] = {"
-      "    {\"CGRAPH_BEGIN\", 3, 5, 1}, {\"CGRAPH_END\", 3, 4, 2}, {\"CGRAPH_RUN\", 4, 3, 3},"
-      "    {\"CGRAPH_RUN_MANY\", 6, 7, 4}, {\"CGRAPH_FREE\", 4, 3, 5}, {\"COPY_INTO\", 5, 4, 6},"
-      "    {\"GEMM_INTO\", 11, 10, 7}, {\"BMM_INTO\", 12, 11, 8}, {\"TBE_FWD\", 14, 13, 9},"
-      "    {\"TBE_BWD_ADAGRAD\", 25, 24, 10}, {\"DLRM_INTERACT_FWD\", 11, 10, 11}, {\"DLRM_INTERACT_BWD\", 10, 9, 12},"
-      "    {\"BIAS_RELU_FWD\", 9, 8, 13}, {\"RELU_BIAS_BWD\", 10, 9, 14}, {\"BCE_FWD_BWD\", 9, 8, 15},"
-      "    {\"HINGE_FWD_BWD\", 10, 9, 16}, {\"ADAM_ADVANCE\", 6, 5, 17}, {\"ADAM_STEP\", 14, 13, 18},"
-      "    {\"COPY_2D_TO_3D\", 9, 8, 19}, {\"COPY_3D_TO_2D\", 9, 8, 20}, {\"COPY_2D_SLICE\", 12, 10, 21}"
-      "  };"
-      "  for (int i = 0; i < 21; ++i) {"
-      "    int64_t l = (int64_t)strlen(vt[i].v);"
-      "    assert(rcf_as_recsys_verb((const uint8_t *)vt[i].v, l, vt[i].ok_n) == vt[i].id);"
-      "    assert(rcf_as_recsys_verb((const uint8_t *)vt[i].v, l, vt[i].bad_n) == -1000 - vt[i].id);"
-      "  }"
-      "  assert(rcf_as_recsys_verb((const uint8_t *)\"UNKNOWN_OP\", 10, 4) == 0);"
-      "  assert(rcf_as_recsys_verb(NULL, -1, 4) == -1);"
-      "}")
-    "\n"))
-
-;; C11 adversarial & parity harness part 3: remaining RecSys op IDs (2,4,5,8,10,12), htc overflow, alias-overlap, DAZ.
-(def- c11-harness-part3 () -> str
-  (string-join
-    (list
-      "static void test_r2_hardening_and_daz(void) {"
-      "  RcfRsReq rq; RcfRsPlan pl, pl2; RcfSlot sl[12];"
-      "  /* Op 0 flags=1 tbe_check compat + Op 1 htc=1LL<<32 upper bound + overlapping req/out buffer safety */"
-      "  sl[0] = mk_slot(1, 4096, 640, 0); sl[1] = mk_slot(2, 8192, 2, 4); sl[2] = mk_slot(3, 12288, 6, 2);"
-      "  sl[3] = mk_slot(4, 16384, 17, 2); sl[4] = mk_slot(5, 20480, 1024, 0);"
-      "  rq = (RcfRsReq){0, 1, 8, 2, 64, 2, 0, 1024, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 5 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0 && pl.v0 == 10 && pl.v1 == 6);"
-      "  rq.d5 = 0; assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 5 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -5 && pl.v0 == 0);"
-      "  rq.d5 = -1; assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 5 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -5 && pl.v0 == -1);"
-      "  sl[5] = mk_slot(6, 24576, 10, 0); sl[6] = mk_slot(7, 28672, 8, 2); sl[7] = mk_slot(8, 32768, 8, 2);"
-      "  sl[8] = mk_slot(9, 36864, 8, 2); sl[9] = mk_slot(10, 40960, 1, 2); sl[10] = mk_slot(11, 45056, 6, 2); sl[11] = mk_slot(12, 49152, 512, 0);"
-      "  rq = (RcfRsReq){1, 0, 8, 2, 64, 2, 0, (1LL << 32), 8, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 12 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -4);"
-      "  rq.d5 = 8; assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 12 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0);"
-      "  union { RcfRsReq r; RcfRsPlan p; } ov; ov.r = rq;"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&ov.r, sizeof(ov.r), (const uint8_t *)sl, 12 * sizeof(RcfSlot), (uint8_t *)&ov.p, sizeof(ov.p)) == 0);"
-      "  assert(memcmp(&ov.p, &pl, sizeof(pl)) == 0);"
-      "  /* Op 2 DLRM_INTERACT_FWD, Op 4 BIAS_RELU_FWD, Op 5 RELU_BIAS_BWD (det & non-det), Op 8 ADAM_ADVANCE, Op 10 COPY_SLICE, Op 12 GEMM ok */"
-      "  sl[0] = mk_slot(1, 4096, 32, 0); sl[1] = mk_slot(2, 8192, 6, 2); sl[2] = mk_slot(3, 12288, 6, 2); sl[3] = mk_slot(4, 16384, 20, 0);"
-      "  rq = (RcfRsReq){2, 0, 2, 4, 4, 6, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 4 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0);"
-      "  sl[0] = mk_slot(1, 4096, 1024, 0); sl[1] = mk_slot(2, 8192, 16, 0); sl[2] = mk_slot(3, 12288, 1024, 0);"
-      "  rq = (RcfRsReq){4, 0, 64, 16, 0, 0, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 3 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0 && pl.v0 == 4);"
-      "  sl[0] = mk_slot(1, 4096, 2048, 0); sl[1] = mk_slot(2, 8192, 2048, 0); sl[2] = mk_slot(3, 12288, 2048, 0); sl[3] = mk_slot(4, 16384, 16, 0);"
-      "  rq = (RcfRsReq){5, 0, 128, 16, 1, 0, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 4 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0 && pl.v1 == 2 && pl.v2 == 1);"
-      "  rq.flags = 1;"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 4 * sizeof(RcfSlot), (uint8_t *)&pl2, sizeof(pl2)) == 0 && pl2.v1 == 1 && pl2.v2 == 0);"
-      "  sl[0] = mk_slot(1, 4096, 4, 0); rq = (RcfRsReq){8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 1 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0);"
-      "  sl[0] = mk_slot(1, 4096, 16, 0); sl[1] = mk_slot(2, 8192, 64, 0); rq = (RcfRsReq){10, 1, 4, 4, 4, 2, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 2 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0 && pl.v0 == 1);"
-      "  sl[2] = mk_slot(3, 12288, 64, 0); rq = (RcfRsReq){12, 0, 1, 8, 8, 8, 0, 0, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 3 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0);"
-      "  /* Op 11 COPY_2D_SLICE pre-float dims (-3) vs post-float alias (-103) & slot (-102) ordering */"
-      "  sl[0] = mk_slot(1, 4096, 64, 0); sl[1] = mk_slot(2, 8192, 64, 0);"
-      "  rq = (RcfRsReq){11, 1, 0, 8, 0, 8, 0, 4, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 2 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -3 && pl.v0 == 22);"
-      "  rq = (RcfRsReq){11, 1, 4, 8, 0, 8, 0, 4, 0, 0, 0};"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 2 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == 0 && pl.v0 == 1);"
-      "  sl[1].numel = 2;"
-      "  assert(rcf_as_recsys_plan((const uint8_t *)&rq, sizeof(rq), (const uint8_t *)sl, 2 * sizeof(RcfSlot), (uint8_t *)&pl, sizeof(pl)) == -102 && pl.v0 == 1);"
-      "  assert(fbits(1.0f) == (int64_t)0x3f800000u);"
-      "}"
-      "int main(void) { test_mode_hstu_tbe_topk(); test_recsys_plan_and_verbs(); test_r2_hardening_and_daz(); printf(\"W9C_C11_PARITY_OK\\n\"); return 0; }")
-    "\n"))
+;; Calls every leaf of the native-format object from Alien, by itself and under Memcheck.
+(def- run-cabi-driver! ((tmp str) (obj str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
+         (_cc (chk! "C linker required for the W9C C-ABI driver" (pairp cc)))
+         (exe (db/build-driver! (find-tool "alien") cc "." tmp "recsys_fast_driver" "w9c" (list obj)))
+         (vg (sh/which "valgrind")))
+    (run-driver! "Pure-Alien W9C driver" (list exe))
+    (if (stringp vg)
+      (run-driver! "Valgrind Memcheck of the W9C driver"
+        (vgs/valgrind-argv (str vg) tmp
+          (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" exe "memcheck")))
+      (print "[SKIP] Valgrind Memcheck W9C driver: valgrind not found"))
+    t))
 
 ;; Verifies all 4 target headers fail closed with #error when -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES is omitted.
-(def- check-fail-closed-headers! ((tmp str) (cc (list str)) (hdrs (list str))) -> bool (!io !fs !exec)
+(def- check-fail-closed-headers! ((cc (list str)) (hdrs (list str))) -> bool (!io !exec)
   (if (null hdrs) t
     (let* ((h (car hdrs))
-           (tag (s/replace-all (s/replace-all h "/" "_") "." "_"))
-           (src (sh/path-join tmp (cat "neg_" tag ".c")))
-           (obj (sh/path-join tmp (cat "neg_" tag ".o")))
-           (_w (write-file src (cat "#include \"rt_common.h\"\n#include \"" h "\"\nint dummy(void) { return 0; }\n")))
-           (r (sh/exec-cmd (append cc (list "-std=c11" "-DALIEN_ML_HAVE_W2H_LEAVES" "-Iext/ml" "-c" src "-o" obj)) "")))
+           (r (sh/exec-cmd (append cc (list "-std=c11" "-DALIEN_ML_HAVE_W2H_LEAVES" "-Iext/ml" "-E" "-include" "rt_common.h" "-include" h
+                                            "-x" "c" "/dev/null")) "")))
       (chk! (cat h " must fail closed (#error) without -DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES")
             (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES")))
       (print (cat "[OK] Fail-closed #error verified on ext/ml/" h))
-      (check-fail-closed-headers! tmp cc (cdr hdrs)))))
+      (check-fail-closed-headers! cc (cdr hdrs)))))
 
-;; Runs GCC SSP+Fortify, trapping UBSan, Valgrind Memcheck, and 4-header fail-closed #error checks.
-(def- run-sanitizers-and-neg! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((csrc (sh/path-join tmp "w9c_parity.c"))
-        (gcc (sh/which "gcc"))
-        (ub-cc (ch/ubsan-cc-command))
-        (vg (sh/which "valgrind")))
-    (write-file csrc (cat (c11-harness-part1) "\n" (c11-harness-part2) "\n" (c11-harness-part3) "\n"))
-    (if (stringp gcc)
-      (let* ((bin (sh/path-join tmp "w9c_gcc_ssp"))
-             (cr (sh/exec-cmd (list (str gcc) "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
-                                    "-D_FORTIFY_SOURCE=2" "-fstack-protector-all" csrc obj "-lm" "-o" bin) ""))
-             (_c (chk! (cat "GCC SSP+Fortify compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
-             (rr (sh/exec-cmd (list bin) "")))
-        (chk! (cat "GCC SSP+Fortify run failed: " (at rr 1) (at rr 2))
-              (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9C_C11_PARITY_OK")))
-        (print "[OK] GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 W9C adversarial harness passed")
-        (if (stringp vg)
-          (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) tmp
-                                   (list "--error-exitcode=99" "--leak-check=full"
-                                         "--errors-for-leak-kinds=definite,indirect" bin)) "")))
-            (chk! (cat "Valgrind Memcheck failed: " (at vr 1) (at vr 2))
-                  (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W9C_C11_PARITY_OK")))
-            (print "[OK] Valgrind Memcheck W9C adversarial harness passed (0 errors, 0 leaks)"))
-          (print "[SKIP] Valgrind Memcheck W9C harness: valgrind not found")))
-      (print "[SKIP] GCC SSP+Fortify W9C harness: gcc not found"))
-    (if (pairp ub-cc)
-      (let* ((bin (sh/path-join tmp "w9c_ubsan"))
-             (cr (sh/exec-cmd (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                    csrc obj "-lm" "-o" bin)) ""))
-             (_c (chk! (cat "Trapping UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
-             (rr (sh/exec-cmd (list bin) "")))
-        (chk! (cat "Trapping UBSan run failed: " (at rr 1) (at rr 2))
-              (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9C_C11_PARITY_OK")))
-        (print "[OK] Trapping UBSan W9C adversarial harness passed"))
-      (print "[SKIP] Trapping UBSan W9C harness: host C compiler not found"))
-    (let ((cc (ch/compiler-command "CC" (list "gcc" "clang" "cc"))))
-      (chk! "C compiler required for fail-closed #error checks" (pairp cc))
-      (check-fail-closed-headers! tmp cc
-        (list "rt_cuda_hstu_fast.h" "rt_cuda_tbe_fast.h" "rt_cuda_recsys.h" "rt_cuda_topk_fast.h")))
-    t))
+;; Runs the 4-header fail-closed #error checks with the host C compiler.
+(def- check-headers! () -> bool (!io !fs-ro !exec !try)
+  (let ((cc (ch/compiler-command "CC" (list "gcc" "clang" "cc"))))
+    (chk! "C compiler required for fail-closed #error checks" (pairp cc))
+    (check-fail-closed-headers! cc (list "rt_cuda_hstu_fast.h" "rt_cuda_tbe_fast.h" "rt_cuda_recsys.h" "rt_cuda_topk_fast.h"))))
 
 ;; Entrypoint for Wave 9C freestanding Typed Alien-S CUDA RecSys/HSTU/TBE/Top-K fast leaf certification suite.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -694,8 +341,8 @@
                            (get-or (cdr ver-p) "rcf_as_topk_plan" nil)))
                    (test-batch-w9c! tmp)
                    (audit-symbols-and-rt! x64 a64 m64 is-mac)
-                   (run-direct-cabi! tmp host-o)
-                   (run-sanitizers-and-neg! tmp host-o)
+                   (run-cabi-driver! tmp host-o)
+                   (check-headers!)
                    t))))
          (_rm (sh/rm-rf tmp)))
     (if (eq (at tr 0) 'ok)

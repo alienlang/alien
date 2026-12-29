@@ -1,0 +1,58 @@
+;;; Drives static functions of the NCCL peer copy, Llama-3, mixture-of-experts and 8-GPU headers in the real runtime,
+;;; against fake CUDA and NCCL functions that are Alien callbacks. No CUDA library is involved. Everything runs with small
+;;; handles and device addresses, then with ones that have the top byte 0xb4, as tagged pointers on ARM64 do.
+;;; C types: RtState RtEp8MoePlan
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.multi_gpu_calls :as g)
+(import cuda_graph_drivers.runtime_calls :as rc)
+(import cuda_graph_drivers.llama3_signature :as llama3)
+(import cuda_graph_drivers.nccl_failures :as nccl)
+
+(extern-c prepare "c_rt_ep8t_moe_prep"
+  ((st c-ptr) (bwd bool) (args c-ptr) (ints c-ptr) (alpha c-ptr) (aux c-ptr) (pg c-ptr) (plan c-ptr) (slots c-ptr) (moe c-ptr)
+   (keys c-ptr) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+
+;; Words of a request without a group: the head, zeros for its tensors, and the numbers up to the weight of the auxiliary
+;; loss. topk says whether the routing weights are normalized.
+(def- request ((head (list str)) (tensors i64) (topk str) (aux str)) -> (list str) !ffi
+  (append head (append (k/listing (lambda ((_i i64)) -> any "0") tensors) (list "4" "256" "512" "8" "2" "8" "0.5" topk aux))))
+
+;; Tensors 0 are stale handles, but the numbers are parsed before that: topk, and not the scale 0.5 in front of it, is the
+;; last integer.
+(def- check-request! ((st int) (bwd bool) (words (list str)) (topk i64) (aux f64)) -> bool !ffi
+  (k/scope
+    (let ((ints (k/dirty 88 90)) (scale (k/dirty 8 90)) (weight (k/dirty 8 90)))
+      (g/refused! "mixture of experts" "ERR_STALE_HANDLE"
+        (lambda ((code int) (msg int)) -> bool
+          (prepare st bwd (rc/argv words) ints scale weight (k/zbuf 8) (k/zbuf 8) (k/zbuf 224) (c/new "RtEp8MoePlan")
+                   (if bwd (k/zbuf 88) 0) code msg 256)))
+      (x/want! ((k/w ints 10) topk) ((ffi-read-f64 scale 0) 0.5) ((ffi-read-f64 weight 0) aux)))))
+
+;; Forward and backward requests with and without normalized weights.
+(def- check-requests! () -> bool !ffi
+  (k/scope
+    (let ((st (c/new "RtState")))
+      (check-request! st nil (request '("-1" "10" "3" "1") 24 "1" "0.01") 1 0.01)
+      (check-request! st nil (request '("-1" "10" "3" "1") 24 "0" "0.01") 0 0.01)
+      (check-request! st t (request '("-1" "11" "3") 28 "1" "0.02") 1 0.02)
+      (check-request! st t (request '("-1" "11" "3") 28 "0" "0.02") 0 0.02))))
+
+;; Everything with both kinds of handles. Arguments: the facts about C and the target.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let* ((av (sys-argv)) (arm (equal (sub (nth 2 av) 0 7) "aarch64")))
+    (k/scope
+      (c/load-facts! (nth 1 av))
+      (check-requests!)
+      (llama3/check-fields!)
+      (k/each (top '(0 180))
+        (g/tag! top)
+        (llama3/check-init! arm)
+        (nccl/check-order!)
+        (nccl/check-exchanges!))))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (x/same! "number of checks before this one" (k/checks) 396)
+  (print "PASS multi_gpu_driver")
+  0)

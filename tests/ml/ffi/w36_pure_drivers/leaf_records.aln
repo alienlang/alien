@@ -1,0 +1,64 @@
+;;; Records of 64-bit words that planning leaves read and write, with their fields by name, for m18_w9c_cuda_recsys_fast_fs_test.aln
+;;; and m18_w2a_neon_gemm_fs_test.aln. A record type is the list of its field names. Fields are read as unsigned words,
+;;; since some are addresses or sizes, so C's -1 is minus-one.
+;;;
+;;; An output block has a known pattern in it and guard bytes on both sides. Under Valgrind it has neither: there its bytes
+;;; are undefined and it ends where the leaf is told, so Memcheck reports a field that nobody wrote and any overrun.
+
+(module w36_pure_drivers.leaf_records
+  (import w18_pure_drivers.driver_kit :as k)
+  (export memcheck! hx minus-one out-bytes in-bounds! record out field fields! gave!)
+
+  ;; Turns the pattern and the guard bytes of all later output blocks off, or on again.
+  (def memcheck! ((on bool)) -> int !ffi (k/tally! 0 (if on 1 0)))
+
+  ;; The number that up to 16 lowercase hexadecimal digits spell.
+  (def hx ((digits str)) -> int (hex-from digits 0 0))
+  (def- hex-from ((digits str) (i i64) (acc int)) -> int
+    (if (fx= i (len digits)) acc
+      (let ((c (byte digits i))) (hex-from digits (fx+ i 1) (+ (* 16 acc) (fx- c (if (fx< c 58) 48 87)))))))
+
+  ;; C's -1 as an unsigned word.
+  (def minus-one () -> int (k/u64max))
+
+  ;; An output block of n bytes.
+  (def out-bytes ((n i64)) -> int !ffi
+    (if (= (k/tally 0) 1) (k/buf n)
+      (k/fill-byte! (+ 32 (k/fill-byte! (k/buf (fx+ n 64)) 165 (fx+ n 64))) 90 n)))
+
+  ;; Checks the guard bytes around the output block of n bytes at p.
+  (def in-bounds! ((msg str) (p int) (n i64)) -> bool !ffi
+    (cond
+      ((= (k/tally 0) 1) t)
+      ((and (k/filled? (- p 32) 165 0 32) (k/filled? p 165 n (fx+ n 32))) t)
+      (t
+       (error (cat "driver check failed: " msg " wrote outside its " (str n) " bytes")))))
+
+  ;; A block that holds exactly these words.
+  (def record ((words (list int))) -> int !ffi (k/i64s words))
+  ;; An output block for a record of this type.
+  (def out ((type (list str))) -> int !ffi (out-bytes (fx* 8 (len type))))
+
+  ;; Number of field nm in names, of which i were before.
+  (def- index-of ((names (list str)) (nm str) (i i64)) -> i64
+    (cond ((null names) (error (cat "leaf_records: no field " nm)))
+          ((equal (car names) nm) i)
+          (t (index-of (cdr names) nm (fx+ i 1)))))
+
+  ;; Field nm of the record at p.
+  (def field ((type (list str)) (p int) (nm str)) -> int !ffi (ffi-read-u64 p (fx* 8 (index-of type nm 0))))
+
+  ;; Stores each (name . value) in the record at p, and returns p.
+  (def fields! ((type (list str)) (p int) (vs (list (pair str int)))) -> int !ffi
+    (if (null vs) p (progn (k/w! p (index-of type (car (car vs)) 0) (cdr (car vs))) (fields! type p (cdr vs)))))
+
+  ;; Checks that a leaf returned rc = want and left the values (name . value) in the output record at p.
+  (def gave! ((msg str) (type (list str)) (p int) (rc i64) (want i64) (vs (list (pair str int)))) -> bool !ffi
+    (k/chk! (cat msg " returned " (str rc) ", want " (str want)) (fx= rc want))
+    (in-bounds! msg p (fx* 8 (len type)))
+    (values! msg type p vs))
+  (def- values! ((msg str) (type (list str)) (p int) (vs (list (pair str int)))) -> bool !ffi
+    (or (null vs)
+        (let ((got (field type p (car (car vs)))))
+          (k/chk! (cat msg ": " (car (car vs)) " is " (str got) ", want " (str (cdr (car vs)))) (= got (cdr (car vs))))
+          (values! msg type p (cdr vs))))))

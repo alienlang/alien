@@ -1,0 +1,175 @@
+;;; Calls the leaves of ext/ml/kernels/rt_gemm_leaves.aln and rt_cuda_mods/rt_neon_leaves.aln through their C ABI, and the
+;;; static functions of ext/ml/rt_neon_ops.h that wrap them, under the names c_rt_* that driver_build.aln gives them.
+;;; m18_w2a_neon_gemm_fs_test.aln builds it with that header under trapping UBSan, and pins the number of checks.
+;;;
+;;; Arguments: a layout file with the values of the FE_ macros, and "memcheck" under Valgrind, which has to be able to see
+;;; undefined bytes, and which always rounds to nearest.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.c_layout :as c)
+(import w36_pure_drivers.gemm_checks :as gemm)
+(import w36_pure_drivers.leaf_records :as r)
+
+(extern-c c-round "fesetround" ((mode i32)) -> i32)
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-erfc "erfc" ((x f64)) -> f64)
+(extern-c n-round "neon_as_rne_i32" ((u i64)) -> i64)
+(extern-c n-act1 "neon_as_act_scalar_f32" ((u i64) (kind i64)) -> i64)
+(extern-c n-act "neon_as_act_unary_f32" ((x c-ptr) (y c-ptr) (n i64) (kind i64)) -> i64)
+(extern-c n-quant "neon_as_quantize_row_q8_s8" ((s c-ptr) (d c-ptr) (n i64) (scale c-ptr)) -> i64)
+(extern-c n-sdot "neon_as_sdot_i8_i64" ((a c-ptr) (b c-ptr) (kk i64)) -> i64)
+(extern-c n-sum "neon_as_sum_f64_from_f32" ((x c-ptr) (n i64)) -> i64)
+(extern-c n-sumsq "neon_as_sumsq_f64_from_f32" ((x c-ptr) (n i64)) -> i64)
+(extern-c n-dot "neon_as_fdot_f32" ((a c-ptr) (b c-ptr) (n i64)) -> i64)
+(extern-c n-dot-q8 "neon_as_dot_q8_f32_row" ((a c-ptr) (w c-ptr) (kk i64)) -> i64)
+(extern-c n-dot-q4 "neon_as_dot_q4_group_f32" ((a c-ptr) (w c-ptr) (gsz i64)) -> i64)
+(extern-c n-gemv-q4 "neon_as_q4_g32_gemv_f32" ((a c-ptr) (w c-ptr) (scales c-ptr) (o c-ptr) (args c-ptr)) -> i64)
+(extern-c n-softmax "neon_as_softmax_f32" ((x c-ptr) (y c-ptr) (rows i64) (d i64)) -> i64)
+(extern-c n-accum "neon_as_paged_attn_accum_f32" ((acc c-ptr) (v c-ptr) (w i64) (d i64)) -> i64)
+
+(extern-c h-round "c_rt_neon_rne_i32" ((x f32)) -> i32)
+(extern-c h-silu "c_rt_neon_silu_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c h-gelu "c_rt_neon_gelu_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c h-gelu-tanh "c_rt_neon_gelu_tanh_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
+(extern-c h-softmax "c_rt_neon_softmax_f32" ((x c-ptr) (y c-ptr) (rows i64) (d i64)) -> void)
+(extern-c h-attend "c_rt_neon_paged_attn_head_f32"
+  ((q c-ptr) (keys c-ptr) (vals c-ptr) (blocks c-ptr) (heads i64) (head i64) (block i64) (d i64) (limit i64) (scale f32) (o c-ptr)) -> void)
+
+;; Bits of the float x, and x rounded to a float.
+(def- bits ((x f64)) -> i64 (f64->f32-bits x))
+(def- single ((x f64)) -> f64 (f32-bits->f64 (bits x)))
+;; The word that hexadecimal digits spell, and a block that holds such words as floats.
+(def- hx ((digits str)) -> i64 (k/low32 (r/hx digits)))
+(def- floats ((ds (list str))) -> int !ffi (k/u32s (k/listing (lambda ((i i64)) -> any (hx (nth i ds))) (len ds))))
+
+;; ---- One plain call and the limits of each NEON leaf ----
+
+;; Rounding to even with saturation, and activations at 0 and where the result is a negative zero.
+(def- check-scalars! () -> bool !ffi
+  (k/each (row '(("3f000000" . 0) ("3fc00000" . 2) ("40200000" . 2) ("bfc00000" . -2) ("7fc00000" . 0) ("7f800000" . 0)
+                 ("60ad46ce" . 2147483647) ("e0ad46ce" . -2147483648)))
+    (k/chk! (cat "round the float " (car row)) (fx= (n-round (hx (car row))) (cdr row))))
+  (k/chk! "sigmoid of 0" (fx= (n-act1 0 0) (hx "3f000000")))
+  (k/chk! "SiLU of 0" (fx= (n-act1 0 1) 0))
+  (k/chk! "GELU of 0" (fx= (n-act1 0 2) 0))
+  (k/chk! "tanh GELU of 0" (fx= (n-act1 0 3) 0))
+  (k/chk! "GELU of -15 is -0" (fx= (n-act1 (bits -15.0) 2) (hx "80000000")))
+  (k/chk! "tanh GELU of -15 is -0" (fx= (n-act1 (bits -15.0) 3) (hx "80000000"))))
+
+;; Bits of acc + v * w, rounded once.
+(def- fused ((v str) (w str) (acc str)) -> i64 !ffi
+  (k/scope (let ((p (floats (list acc)))) (n-accum p (floats (list v)) (hx w) 1) (k/w32 p 0))))
+
+;; Sums that two roundings would get wrong.
+(def- check-fused! () -> bool !ffi
+  (k/chk! "fused sum just below" (fx= (fused "3f7ffe00" "3f800100" "4b800001") (hx "4b800001")))
+  (k/chk! "fused sum of a tie" (fx= (fused "3f7fffff" "3f800001" "3f000001") (hx "3fc00001")))
+  (k/chk! "fused difference" (fx= (fused "3f800100" "3f800100" "bf800000") (hx "38800080"))))
+
+;; Subnormal rows, a NaN, and a sum of products past 2^31.
+(def- check-integers! () -> bool !ffi
+  (let ((src (floats '("00000001" "80000001"))) (d (r/out-bytes 2)) (scale (r/out-bytes 4))
+        (a (k/dirty 200000 127)) (b (k/dirty 200000 127)))
+    (k/chk! "scale of a subnormal row" (and (fx= (n-quant src d 2 scale) 1) (fx= (k/w32 scale 0) 1)))
+    (r/in-bounds! "quantized row" d 2)
+    (r/in-bounds! "scale" scale 4)
+    (k/w32! src 0 (hx "7fc00000"))
+    (k/chk! "row with a NaN" (fx= (n-quant src d 2 scale) 0))
+    (k/chk! "sum past 2^31" (fx= (n-sdot a b 200000) 3225800000))))
+
+;; Whether word u holds the bits of the double x.
+(def- double? ((u int) (x f64)) -> bool (= u (f64->bits x)))
+
+;; Reductions of 1, 2, 3, their products with quantized weights, groups of odd size and a row with a NaN.
+(def- check-rows! () -> bool !ffi
+  (let ((x (k/f32s '(1.0 2.0 3.0))) (y (k/f32s '(1.0))) (row (r/out-bytes 12)) (q4 (k/bytes-of (cat (bytes-byte 169) (bytes-byte 3)))))
+    (k/chk! "sum" (double? (n-sum x 3) 6.0))
+    (k/chk! "sum of squares" (double? (n-sumsq x 3) 14.0))
+    (k/chk! "product" (fx= (n-dot x x 3) (bits 14.0)))
+    (k/chk! "product with 2, 3, -1" (fx= (n-dot-q8 x (k/bytes-of (cat (bytes-byte 2) (bytes-byte 3) (bytes-byte 255))) 3) (bits 5.0)))
+    (k/chk! "product with nibbles 9 and a" (fx= (n-dot-q4 x q4 2) (bits 5.0)))
+    (k/chk! "group of 3" (fx= (n-dot-q4 x q4 3) 0))
+    (k/each (scale '(0.0 1.0))
+      (k/f32! y 0 1.0)
+      (k/chk! (cat "row with groups of 3 and scale " (str scale))
+        (and (fx= (n-gemv-q4 x q4 (k/f32s (list scale)) y (k/i64s '(1 3 3 0))) 0) (fx= (k/w32 y 0) 0))))
+    (k/w32! x 0 (hx "7fc00000"))
+    (k/chk! "softmax with a NaN" (and (fx= (n-softmax x row 1 3) 0) (fx= (k/w32 row 0) (hx "7fc00000"))))
+    (r/in-bounds! "softmax with a NaN" row 12)))
+
+;; ---- The header's functions against the C library ----
+
+;; Rounding to even and the fused sum depend on no rounding mode, here number fe.
+(def- check-mode! ((fe i64)) -> bool !ffi
+  (k/chk! "set rounding mode" (fx= (c-round fe) 0))
+  (k/each (row (append '((0.5 . 0) (1.5 . 2) (2.5 . 2) (-0.5 . 0) (-1.5 . -2) (-2.5 . -2))
+                       (list (cons (k/nan) 0) (cons (k/inf) 0) (cons (f64- 0.0 (k/inf)) 0))))
+    (k/chk! (cat "round " (str (car row))) (fx= (h-round (car row)) (cdr row))))
+  (k/chk! "fused sum in this mode" (fx= (fused "3f7ffe00" "3f800100" "4b800001") (hx "4b800001"))))
+
+;; Distance of the floats with bits a and b in units of the last place. Both zeros are the same, and a NaN is far away.
+(def- ulps ((a i64) (b i64)) -> i64
+  (let* ((place (lambda ((u i64)) -> i64 (if (fx< u 2147483648) u (fx- 2147483648 u)))) (d (fx- (place a) (place b))))
+    (if (fx< d 0) (fx- 0 d) d)))
+
+;; Checks element i of the floats at p, which must be within 2 units of x.
+(def- close! ((what str) (p int) (i i64) (x f64)) -> bool !ffi
+  (let ((got (k/w32 p i)))
+    (k/chk! (cat what " of element " (str i)) (and (not (k/nan? (f32-bits->f64 got))) (fx<= (ulps got (bits x)) 2)))))
+
+;; Sum of e^(x - 20) over the n floats at p.
+(def- exp-sum ((p int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc (exp-sum p (fx+ i 1) n (f64+ acc (c-exp (f64- (ffi-read-f32 p (fx* 4 i)) 20.0))))))
+
+;; n floats, f of each index.
+(def- made ((n i64) (f (fn (i64) any !ffi))) -> int !ffi (k/f32s (k/listing f n)))
+
+;; Sigmoid, SiLU, both GELUs and softmax at 801 points from -20 to 20.
+(def- check-activations! () -> bool !ffi
+  (let* ((n 801) (row (lambda () -> int (r/out-bytes 3204)))
+         (in (made n (lambda ((i i64)) -> any (single (f64+ -20.0 (single (f64* (single 0.05) (f64 i))))))))
+         (sig (row)) (silu (row)) (gelu (row)) (gtanh (row)) (soft (row)))
+    (n-act in sig n 0) (h-silu in silu n) (h-gelu in gelu n) (h-gelu-tanh in gtanh n) (h-softmax in soft 1 n)
+    (k/each (o (list sig silu gelu gtanh soft)) (r/in-bounds! "activation" o 3204))
+    (let ((total (exp-sum in 0 n 0.0)))
+      (k/times (i 0 n)
+        (let* ((x (ffi-read-f32 in (fx* 4 i))) (down (f64+ 1.0 (c-exp (f64- 0.0 x))))
+               (z (f64* 0.79788456080286535588 (f64+ x (f64* (f64* (f64* 0.044715 x) x) x)))))
+          (close! "sigmoid" sig i (f64/ 1.0 down))
+          (close! "SiLU" silu i (f64/ x down))
+          (close! "GELU" gelu i (f64* (f64* 0.5 x) (c-erfc (f64* (f64- 0.0 x) 0.70710678118654752440))))
+          (close! "tanh GELU" gtanh i (f64/ x (f64+ 1.0 (c-exp (f64* -2.0 z)))))
+          (close! "softmax" soft i (f64/ (c-exp (f64- x 20.0)) total)))))
+    (let ((o (r/out-bytes 4)))
+      (h-gelu (k/f32s '(-15.0)) o 1)
+      (r/in-bounds! "GELU of -15" o 4)
+      (k/chk! "GELU of -15 is -0 through the header" (fx= (k/w32 o 0) (hx "80000000"))))))
+
+;; Attention over two keys whose scores overflow a float, with rows of 320, wider than the scratch on the stack. Every
+;; result lies between the two values.
+(def- check-attention! () -> bool !ffi
+  (let ((o (k/zbuf 1280)) (big (single 1e20)))
+    (h-attend (made 320 (lambda ((i i64)) -> any (if (fx< i 4) big 0.0)))
+              (made 640 (lambda ((i i64)) -> any (cond ((fx< i 4) big) ((and (fx>= i 320) (fx< i 324)) (f64- 0.0 big)) (t 0.0))))
+              (made 640 (lambda ((i i64)) -> any (f64 (if (fx< i 320) (fx+ i 1) (fx+ i 681)))))
+              (k/i32s '(0)) 1 0 2 320 2 1e-39 o)
+    (k/times (i 0 320)
+      (let ((y (ffi-read-f32 o (fx* 4 i))))
+        (k/chk! (cat "attention at " (str i)) (and (k/finite? y) (not (f64< y (f64 (fx+ i 1)))) (not (f64> y (f64 (fx+ i 1001))))))))))
+
+;; Runs everything.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (modes (c/load (nth 1 av))))
+    (r/memcheck! (equal (nth 2 (append av '(""))) "memcheck"))
+    (gemm/check-direct!)
+    (print "[OK] Direct C-ABI GEMM leaves (grid/shapes/O(1) 9k-churn RtWPackReg/pack_range/bt_tail OOB)")
+    (k/scope (check-scalars!) (check-fused!) (check-integers!) (check-rows!))
+    (print "[OK] Direct C-ABI NEON leaves (RNE, exact FMA, GELU -0.0f, odd-gsz, Q8/SDOT/FP64/softmax)")
+    (gemm/check-schedule!) (gemm/check-hash!) (gemm/check-grids!) (gemm/check-packing!)
+    (k/each (nm '("FE_TONEAREST" "FE_UPWARD" "FE_DOWNWARD" "FE_TOWARDZERO")) (check-mode! (c/const modes nm)))
+    (k/chk! "restore rounding mode" (fx= (c-round (c/const modes "FE_TONEAREST")) 0))
+    (k/scope (check-activations!))
+    (k/scope (check-attention!))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "W2A_NEON_GEMM_OK checks=" (str (k/checks))))
+    0))

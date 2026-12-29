@@ -1,0 +1,126 @@
+;;; Requests of all 13 RecSys operators and the 21 RPC verbs to the leaves behind ext/ml/rt_cuda_recsys.h: plans of valid
+;;; requests, and the status and place of each refusal. A refusal below -100 comes after the caller parsed its floats.
+
+(module w36_pure_drivers.recsys_request_checks
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w36_pure_drivers.leaf_records :as r)
+  (export check-operators! check-verbs!)
+
+  (extern-c c-plan "rcf_as_recsys_plan" ((rq c-ptr) (rn i64) (sl c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c c-verb "rcf_as_recsys_verb" ((s c-ptr) (n i64) (nt i64)) -> i64)
+
+  ;; Fields of a plan, whose meaning depends on the operator.
+  (def- plan () -> (list str) '("v0" "v1" "v2" "v3" "v4" "v5" "v6" "v7" "v8" "v9" "v10" "v11"))
+
+  ;; A request: the operator, its flags and nine dimensions, zero where words is shorter.
+  (def- request ((words (list int))) -> int !ffi
+    (let ((p (k/zbuf 88))) (k/copy! p (k/i64s words) (fx* 8 (len words)))))
+
+  ;; Tensor i of a request: number i + 1 at address 4096 (i + 1), with n elements of a dtype. Dtype 4 has eight bytes.
+  (def- put-slots! ((p int) (i i64) (slots (list (list i64)))) -> int !ffi
+    (if (null slots) p
+      (let ((n (nth 0 (car slots))) (dt (nth 1 (car slots))) (q (+ p (fx* 40 i))))
+        (k/w! q 0 (fx+ i 1)) (k/w! q 1 (fx* 4096 (fx+ i 1))) (k/w! q 2 n) (k/w! q 3 (fx* n (if (fx= dt 4) 8 4)))
+        (k/w32! q 8 dt) (k/w32! q 9 3)
+        (put-slots! p (fx+ i 1) (cdr slots)))))
+
+  ;; Applies changes (tensor word value) to the slots at p. Word 0 is the number, 1 the address and 2 the element count.
+  (def- change! ((p int) (changes (list (list i64)))) -> int !ffi
+    (if (null changes) p
+      (let ((c (car changes))) (k/w! (+ p (fx* 40 (nth 0 c))) (nth 1 c) (nth 2 c)) (change! p (cdr changes)))))
+
+  ;; Sends a request over slots with changes. It must return want and leave the values vs in its plan.
+  (def- ask! ((msg str) (words (list int)) (slots (list (list i64))) (changes (list (list i64))) (want i64) (vs (list (pair str int))))
+      -> bool !ffi
+    (k/scope
+      (let* ((n (fx* 40 (len slots))) (sl (change! (put-slots! (k/buf n) 0 slots) changes)) (o (r/out (plan))))
+        (r/gave! msg (plan) o (c-plan (request words) 88 sl n o 96) want vs))))
+
+  ;; The tensors of a forward and of a backward embedding table request with rows of d values.
+  (def- fwd-slots ((d i64)) -> (list (list i64)) (list (list (fx* 10 d) 0) '(2 4) '(6 2) '(17 2) (list (fx* 16 d) 0)))
+  (def- bwd-slots ((d i64)) -> (list (list i64))
+    (append (fwd-slots d) (list '(10 0) '(8 2) '(8 2) '(8 2) '(1 2) '(6 2) (list (fx* 8 d) 0))))
+  ;; A backward request for rows of d values and a hash table of cap entries.
+  (def- bwd-words ((d i64) (cap i64)) -> (list int) (list 1 0 8 2 d 2 0 cap 8))
+
+  ;; TBE_FWD (0) and TBE_BWD_ADAGRAD (1).
+  (def- check-tables! () -> bool !ffi
+    (ask! "forward" '(0 0 8 2 64 2) (fwd-slots 64) nil 0 '(("v0" . 10) ("v1" . 6) ("v2" . 1) ("v3" . 1) ("v5" . 128)))
+    (ask! "forward with a partial row" '(0 0 8 2 64 2) (fwd-slots 64) '((0 2 641)) -3 '(("v0" . 1)))
+    (ask! "forward with flag 1" '(0 1 8 2 64 2 0 1024) (fwd-slots 64) nil 0 '(("v0" . 10) ("v1" . 6)))
+    (ask! "forward with flag 1 and capacity 0" '(0 1 8 2 64 2 0 0) (fwd-slots 64) nil -5 '(("v0" . 0)))
+    (ask! "forward with flag 1 and capacity -1" '(0 1 8 2 64 2 0 -1) (fwd-slots 64) nil -5 (list (cons "v0" (r/minus-one))))
+    (ask! "backward" (bwd-words 64 8) (bwd-slots 64) nil 0 '(("v5" . 1) ("v6" . 1) ("v8" . 64) ("v9" . 128)))
+    (ask! "backward with capacity 6" (bwd-words 64 6) (bwd-slots 64) nil -4 nil)
+    (ask! "backward with capacity 2^32" (bwd-words 64 (k/two32)) (bwd-slots 64) nil -4 nil)
+    (ask! "backward with a shared address" (bwd-words 64 8) (bwd-slots 64) '((11 1 4096)) -103 '(("v0" . 8)))
+    (ask! "backward with an odd address" (bwd-words 64 8) (bwd-slots 64) '((11 1 49153)) -103 '(("v0" . 9)))
+    ;; Block sizes grow with the row in [32, 256], and the update kernel for 64 values uses 128.
+    (k/each (row '((1 32 32) (8 32 32) (16 32 32) (32 32 32) (33 64 64) (64 64 128) (256 256 256)))
+      (ask! (cat "backward with rows of " (str (nth 0 row))) (bwd-words (nth 0 row) 8) (bwd-slots (nth 0 row)) nil 0
+            (list (cons "v8" (nth 1 row)) (cons "v9" (nth 2 row))))))
+
+  ;; A plan may overwrite the request that it was made from.
+  (def- check-overlap! () -> bool !ffi
+    (k/scope
+      (let* ((words (bwd-words 64 8)) (sl (put-slots! (k/buf 480) 0 (bwd-slots 64))) (both (k/buf 96)) (o (r/out (plan))))
+        (k/copy! both (request words) 88)
+        (r/gave! "separate plan" (plan) o (c-plan (request words) 88 sl 480 o 96) 0 nil)
+        (k/chk! "plan over its request" (fx= (c-plan both 88 sl 480 both 96) 0))
+        (k/chk! "same plan over its request" (k/same-bytes? both o 96)))))
+
+  ;; DLRM_INTERACT_FWD (2) and _BWD (3), BIAS_RELU_FWD (4), RELU_BIAS_BWD (5), BCE_FWD_BWD (6) and HINGE_FWD_BWD (7).
+  (def- check-layers! () -> bool !ffi
+    (ask! "interaction" '(2 0 2 4 4 6) '((32 0) (6 2) (6 2) (20 0)) nil 0 nil)
+    (ask! "interaction backward with too few pairs" '(3 0 2 4 4 5) '((64 0) (64 0) (64 0)) nil -3 '(("v0" . 11)))
+    (ask! "bias" '(4 0 64 16) '((1024 0) (16 0) (1024 0)) nil 0 '(("v0" . 4)))
+    (ask! "bias backward" '(5 0 128 16 1) '((2048 0) (2048 0) (2048 0) (16 0)) nil 0 '(("v1" . 2) ("v2" . 1)))
+    (ask! "deterministic bias backward" '(5 1 128 16 1) '((2048 0) (2048 0) (2048 0) (16 0)) nil 0 '(("v1" . 1) ("v2" . 0)))
+    (ask! "cross entropy of no rows" '(6) '((64 0) (64 0) (64 0) (1 0)) nil -3 '(("v0" . 14)))
+    (ask! "cross entropy with a shared tensor" '(6 0 4) '((64 0) (64 0) (64 0) (1 0)) '((3 0 1)) -103 '(("v0" . 14)))
+    (ask! "cross entropy with an empty tensor" '(6 0 4) '((64 0) (64 0) (64 0) (0 0)) nil -102 '(("v0" . 3)))
+    (ask! "hinge loss" '(7 0 4) '((64 0) (64 0) (4 2) (4 0) (1 0)) nil 0 '(("v0" . 32))))
+
+  ;; ADAM_ADVANCE (8), ADAM_STEP (9), COPY_SLICE (10), COPY_2D_SLICE (11) and GEMM (12).
+  (def- check-updates! () -> bool !ffi
+    (ask! "advance" '(8) '((4 0)) nil 0 nil)
+    (ask! "step of nothing" '(9) '((0 0) (0 0) (0 0) (0 0) (4 0)) nil 1 nil)
+    (ask! "step with unequal counts" '(9) '((0 0) (0 0) (0 0) (0 0) (4 0)) '((1 2 4)) -103 '(("v0" . 18)))
+    (ask! "slice" '(10 1 4 4 4 2) '((16 0) (64 0)) nil 0 '(("v0" . 1)))
+    (ask! "overlapping copy" '(11 0 4 2 0 2 8 4) '((64 0) (64 0)) nil 0 nil)
+    (ask! "overlapping scaled copy" '(11 1 4 2 0 2 8 4) '((64 0) (64 0)) nil -103 '(("v0" . 22)))
+    (ask! "scaled copy of no rows" '(11 1 0 8 0 8 0 4) '((64 0) (64 0)) nil -3 '(("v0" . 22)))
+    (ask! "scaled broadcast" '(11 1 4 8 0 8 0 4) '((64 0) (64 0)) nil 0 '(("v0" . 1)))
+    (ask! "scaled broadcast past its source" '(11 1 4 8 0 8 0 4) '((64 0) (64 0)) '((1 2 2)) -102 '(("v0" . 1)))
+    (ask! "product" '(12 0 1 8 8 8) '((16 0) (64 0) (64 0)) nil 0 nil)
+    (ask! "product into its input" '(12 0 1 8 8 8) '((64 0) (64 0) (64 0)) '((2 0 1) (2 1 4096)) -3 nil))
+
+  ;; Every operator, then a negative length for each of the three blocks.
+  (def check-operators! () -> bool !ffi
+    (check-tables!) (check-overlap!) (check-layers!) (check-updates!)
+    (k/scope
+      (let ((rq (request '(12 0 1 8 8 8))) (o (r/out (plan)))
+            (sl (change! (put-slots! (k/buf 120) 0 '((64 0) (64 0) (64 0))) '((2 0 1) (2 1 4096)))))
+        (k/chk! "request of -1 bytes" (fx= (c-plan rq -1 sl 120 o 96) -1))
+        (k/chk! "slots of -1 bytes" (fx= (c-plan rq 88 sl -1 o 96) -1))
+        (k/chk! "plan of -1 bytes" (fx= (c-plan rq 88 sl 120 o -1) -1)))))
+
+  ;; Number of a verb with nt tokens.
+  (def- verb ((name str) (nt i64)) -> i64 !ffi (k/scope (c-verb (k/bytes-of name) (len name) nt)))
+
+  ;; Verbs in the order of their numbers, with a token count that fits and one that does not.
+  (def- verbs () -> (list (list any))
+    '(("CGRAPH_BEGIN" 3 5) ("CGRAPH_END" 3 4) ("CGRAPH_RUN" 4 3) ("CGRAPH_RUN_MANY" 6 7) ("CGRAPH_FREE" 4 3) ("COPY_INTO" 5 4)
+      ("GEMM_INTO" 11 10) ("BMM_INTO" 12 11) ("TBE_FWD" 14 13) ("TBE_BWD_ADAGRAD" 25 24) ("DLRM_INTERACT_FWD" 11 10)
+      ("DLRM_INTERACT_BWD" 10 9) ("BIAS_RELU_FWD" 9 8) ("RELU_BIAS_BWD" 10 9) ("BCE_FWD_BWD" 9 8) ("HINGE_FWD_BWD" 10 9)
+      ("ADAM_ADVANCE" 6 5) ("ADAM_STEP" 14 13) ("COPY_2D_TO_3D" 9 8) ("COPY_3D_TO_2D" 9 8) ("COPY_2D_SLICE" 12 10)))
+
+  ;; Each verb with both counts, an unknown one and a negative length.
+  (def check-verbs! () -> bool !ffi
+    (k/chk! "21 verbs" (fx= (len (verbs)) 21))
+    (k/times (i 0 21)
+      (let* ((row (nth i (verbs))) (name (nth 0 row)))
+        (k/chk! name (fx= (verb name (nth 1 row)) (fx+ i 1)))
+        (k/chk! (cat name " with a wrong token count") (fx= (verb name (nth 2 row)) (fx- -1001 i)))))
+    (k/chk! "unknown verb" (fx= (verb "UNKNOWN_OP" 4) 0))
+    (k/chk! "verb of -1 bytes" (fx= (c-verb 0 -1 4) -1))))

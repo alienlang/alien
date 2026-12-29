@@ -2,6 +2,8 @@
 ;;; tests/ml/runtime_leaves/m18_w8d_nccl_tp_ep_fs_test.aln -- Wave 8D freestanding Alien-S leaf verification suite (48 w8d_* leaves).
 ;;; Gates 1-5: fail-closed #error, ELF64+Mach-O64 parsers + 29 negative mutants + per-object liveness + 0 leaks,
 ;;; direct C-ABI differential/fuzz + production C-wrapper regressions (UBSan+Valgrind), CPU boot, and <=1500 LOC caps.
+;;; The drivers of Gate 3 are pure Alien: w14_pure_drivers/w8d_leaf_driver.aln calls the leaves, and
+;;; cuda_graph_drivers/multi_gpu_driver.aln the static functions of ext/ml/alien_ml_rt.c that wrap them.
 
 (import w14_pure_drivers.native_driver_build :as driver)
 (import sh :as sh)
@@ -597,20 +599,17 @@
       (check-byte-identical! d1 d2 (cdr mods)))))
 
 ;; Gate 1: all 4 refactored headers must fail closed with #error without -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES.
-(def- gate1-fail-closed-one! ((cc str) (dir str) (tag str) (inc-line str) (defs (list str))) -> bool (!io !fs !exec)
-  (let* ((src (sh/path-join dir (cat "fc_" tag ".c")))
-         (obj (sh/path-join dir (cat "fc_" tag ".o")))
-         (_w (write-file src (cat inc-line "\nint dummy(void) { return 0; }\n")))
-         (r (sh/exec-cmd (append (list cc "-std=c11" "-Iext/ml") (append defs (list "-c" src "-o" obj))) "")))
-    (check! (cat tag " must fail closed without -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES; got rc=" (str (at r 0)) " err=" (at r 2))
+(def- gate1-fail-closed-one! ((cc str) (hdr str) (defs (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (append (list cc "-std=c11" "-Iext/ml" "-E") (append defs (list "-include" hdr "-x" "c" "/dev/null"))) "")))
+    (check! (cat hdr " must fail closed without -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES; got rc=" (str (at r 0)) " err=" (at r 2))
             (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES")))
     t))
 
-(def- gate1-fail-closed! ((cc str) (dir str) (w2-defs-no-w8d (list str))) -> bool (!io !fs !exec)
-  (gate1-fail-closed-one! cc dir "nccl_p2p" "#include \"rt_nccl_p2p.h\"" w2-defs-no-w8d)
-  (gate1-fail-closed-one! cc dir "llama3_tp4" "#include \"rt_cuda_llama3_tp4.h\"" w2-defs-no-w8d)
-  (gate1-fail-closed-one! cc dir "ep8_train" "#include \"rt_cuda_ep8_train.h\"" w2-defs-no-w8d)
-  (gate1-fail-closed-one! cc dir "8gpu_scale" "#include \"rt_cuda_8gpu_scale.h\"" w2-defs-no-w8d)
+(def- gate1-fail-closed! ((cc str) (w2-defs-no-w8d (list str))) -> bool (!io !exec)
+  (gate1-fail-closed-one! cc "rt_nccl_p2p.h" w2-defs-no-w8d)
+  (gate1-fail-closed-one! cc "rt_cuda_llama3_tp4.h" w2-defs-no-w8d)
+  (gate1-fail-closed-one! cc "rt_cuda_ep8_train.h" w2-defs-no-w8d)
+  (gate1-fail-closed-one! cc "rt_cuda_8gpu_scale.h" w2-defs-no-w8d)
   (print "[PASS] Gate 1: all 4 headers fail closed with #error without -DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES")
   t)
 
@@ -630,7 +629,7 @@
         p
         (elf64-find-def-global-off b sym-off sym-ent cnt str-off str-lim want-name (fx+ i 1))))))
 
-;; Negative self-test: mutates probe_w8d in a copy of .so to w8d_leak with STB_GNU_UNIQUE(10) and asserts rejection.
+;; Negative self-test: renames leaf_export_probe in a copy of .so to w8d__export_probe with STB_GNU_UNIQUE(10) and asserts rejection.
 (def- check-dynsym-gnu-unique-mutant! ((dir str) (so str)) -> bool (!io !fs !fs-ro !try)
   (let* ((b (read-file so)) (n (len b))
          (shoff (rd-u64-bounded b 40 n)) (shent (u16-le b 58)) (shnum (u16-le b 60))
@@ -639,8 +638,8 @@
          (str-off (rd-u64-bounded b (fx+ str-hdr 24) n))
          (str-sz (rd-u64-bounded b (fx+ str-hdr 32) n))
          (sym-off (nth 0 dsec)) (sym-ent (nth 2 dsec)) (cnt (fx/ (nth 1 dsec) sym-ent))
-         (tp (elf64-find-def-global-off b sym-off sym-ent cnt str-off (fx+ str-off str-sz) "probe_w8d" 1))
-         (_tp (check! "dynsym target defined global probe_w8d not found for STB_GNU_UNIQUE mutant" (fx> tp 0)))
+         (tp (elf64-find-def-global-off b sym-off sym-ent cnt str-off (fx+ str-off str-sz) "leaf_export_probe" 1))
+         (_tp (check! "dynsym target defined global leaf_export_probe not found for STB_GNU_UNIQUE mutant" (fx> tp 0)))
          (sn (u32-le b tp))
          (_sb (check! "dynsym target name too short" (fx<= (fx+ sn 4) str-sz)))
          (m1 (patch-byte (patch-byte (patch-byte (patch-byte b (fx+ str-off sn) 119) (fx+ str-off (fx+ sn 1)) 56)
@@ -653,24 +652,31 @@
     (check! (cat "STB_GNU_UNIQUE dynsym mutant MUST be rejected, got: " (str r)) ok)
     t))
 
-;; Builds a fresh .so/.dylib linking the W8D archive and audits 0 dynamic w8d_* leaks.
+;; Command that builds and runs a driver of cuda_graph_drivers/, or compiles an Alien-S file for the host.
+(def- driver-argv ((args (list str))) -> (list str) (!fs-ro !exec)
+  (append (list (find-bin "build/alien-run" "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln") args))
+
+;; Linker flags that pull each of names from an archive.
+(def- undefined-flags ((names (list str)) (pre str)) -> (list str)
+  (if (null names) nil (cons (cat "-Wl,-u," pre (car names)) (undefined-flags (cdr names) pre))))
+
+;; Builds a fresh .so/.dylib from one public function and one leaf of each W8D object, and audits 0 dynamic w8d_* leaks.
 (def- check-so-visibility! ((cc str) (dir str) (w8d-a str) (darwin bool)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((so (sh/path-join dir (if darwin "libw8d_vis_probe.dylib" "libw8d_vis_probe.so")))
-         (pc (sh/path-join dir "w8d_vis_probe.c"))
-         (_w (write-file pc (cat "#include <stdint.h>\n"
-                                 "extern int64_t w8d_p2p_poll_step(int64_t, int64_t, int64_t, int64_t, int64_t);\n"
-                                 "extern int64_t w8d_l3_hf_tensor_name(int64_t, int64_t, int64_t, uint8_t *, int64_t);\n"
-                                 "extern int64_t w8d_s8_event_alloc_idx(const uint8_t *, int64_t);\n"
-                                 "__attribute__((visibility(\"default\"))) int64_t probe_w8d(int64_t x) {\n"
-                                 "  uint8_t buf[64]; return w8d_p2p_poll_step(x, 0, 100, 0, 0) + w8d_l3_hf_tensor_name(0, 0, 0, buf, 64) + w8d_s8_event_alloc_idx(buf, 0);\n"
-                                 "}\n")))
+         (probe (sh/path-join dir "export_probe.o"))
+         (rp (sh/exec-cmd (driver-argv (list "object" "tests/ml/runtime_leaves/w18_pure_drivers/export_probe.als" probe)) ""))
+         (_p (check! (cat "visibility probe build failed: " (at rp 1) (at rp 2)) (fx= (at rp 0) 0)))
+         (leaves (list "w8d_p2p_poll_step" "w8d_l3_hf_tensor_name" "w8d_s8_event_alloc_idx"))
          (argv (if darwin
-                 (list cc "-std=c11" "-O2" "-fPIC" "-dynamiclib" "-fvisibility=hidden"
-                       pc w8d-a "-Wl,-unexported_symbol,_w8d_*" "-o" so)
-                 (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
-                       pc w8d-a "-Wl,--exclude-libs,libalien_w8d_leaves.a" "-o" so)))
+                 (append (list cc "-dynamiclib" probe) (append (undefined-flags leaves "_")
+                         (list w8d-a "-Wl,-unexported_symbol,_w8d_*" "-o" so)))
+                 (append (list cc "-shared" probe) (append (undefined-flags leaves "")
+                         (list w8d-a "-Wl,--exclude-libs,libalien_w8d_leaves.a" "-o" so)))))
          (r-so (sh/exec-cmd argv ""))
-         (_ok (check! (cat "fresh .so visibility probe build failed: " (at r-so 2)) (fx= (at r-so 0) 0))))
+         (_ok (check! (cat "fresh .so visibility probe build failed: " (at r-so 2)) (fx= (at r-so 0) 0)))
+         (_in (if darwin t
+                (assert-all-syms-present! "fresh .so" leaves (syms-to-map (elf64-collect-w8d-syms! so nil nil) (map))))))
     (if darwin
       (let* ((_p1 (check-macho64-dylib-no-leaks! so))
              (nm1 (sh/exec-cmd (list "nm" "-gU" so) ""))
@@ -740,246 +746,46 @@
     (print "[PASS] Gate 2: Hardened Pure-Alien ELF64+Mach-O64 (48==48 name parity, 0 UND, 0 relocs, 0 non-hidden), 29/29 negative mutants rejected with exact reasons, per-object 48/48 live in rt.o & rt_lib.o @ -O2 & -O2 -march=native, 0 .so leaks")
     (cons w8d-a rt-o2)))
 
-;; C11 Gate 3 harness part 1: extern decls for all 48 w8d_* leaves + PRNG helpers.
-(def- c-wrapper-diff-part1 () -> str
-  (cat "#define main alien_ml_rt_orig_main\n#include \"ext/ml/alien_ml_rt.c\"\n#undef main\n#include <assert.h>\n"
-       "static RtState *g_cap_st = NULL; static int g_cap_seen = 0; static bool g_cap_batch_inv = false; static uint64_t g_cap_sig = 0;\n"
-       "static CUresult stub_ev_elapsed(float *ms, CUevent a, CUevent b){ (void)a; (void)b; if(ms) *ms=0.0f; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_mem_info(size_t *f, size_t *t){ if(f) *f=1ULL<<30; if(t) *t=2ULL<<30; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_mset16(CUdeviceptr p, unsigned short v, size_t n, CUstream s){ (void)p;(void)v;(void)n;(void)s; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_mset32(CUdeviceptr p, unsigned int v, size_t n, CUstream s){ (void)p;(void)v;(void)n;(void)s; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_mem_alloc_cap(CUdeviceptr *p, size_t n){ (void)p; (void)n; if(g_cap_st && g_cap_st->llama3_model){ g_cap_seen++; g_cap_batch_inv = g_cap_st->llama3_model->batch_inv; g_cap_sig = g_cap_st->llama3_model->input_signature; } return (CUresult)1; }\n"
-       "static int g_h1_rec_calls = 0, g_h1_wait_calls = 0; static CUstream g_h1_wait_stream = NULL; static CUevent g_h1_wait_ev = NULL;\n"
-       "static CUresult stub_h1_ev_rec(CUevent ev, CUstream s){ (void)ev; (void)s; g_h1_rec_calls++; return g_h1_rec_calls == 1 ? (CUresult)1 : CUDA_SUCCESS; }\n"
-       "static CUresult stub_h1_stream_wait(CUstream s, CUevent ev, unsigned int f){ (void)f; g_h1_wait_calls++; g_h1_wait_stream = s; g_h1_wait_ev = ev; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_q_ready(CUstream s){ (void)s; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_q_until_nccl_abort(CUstream s){ (void)s; return g_dist_groups[0].aborted ? CUDA_SUCCESS : (CUresult)RT_CUDA_ERROR_NOT_READY; }\n"
-       "static int g_gs_cnt = 0, g_ge_cnt = 0, g_destroy_ev_cnt = 0; static CUevent g_destroyed_ev = NULL;\n"
-       "static ncclResult_t stub_nccl_gs(void){ g_gs_cnt++; return ncclSuccess; }\nstatic ncclResult_t stub_nccl_ge(void){ g_ge_cnt++; return ncclSuccess; }\n"
-       "static ncclResult_t stub_nccl_send_fail(const void *p, size_t c, ncclDataType_t d, int peer, ncclComm_t cm, CUstream s){ (void)p;(void)c;(void)d;(void)peer;(void)cm;(void)s; return (ncclResult_t)2; }\n"
-       "static ncclResult_t stub_nccl_recv_ok(void *p, size_t c, ncclDataType_t d, int peer, ncclComm_t cm, CUstream s){ (void)p;(void)c;(void)d;(void)peer;(void)cm;(void)s; return ncclSuccess; }\n"
-       "static ncclResult_t stub_nccl_abort_ok(ncclComm_t cm){ (void)cm; return ncclSuccess; }\n"
-       "static CUresult stub_ev_rec_ok(CUevent ev, CUstream s){ (void)ev;(void)s; return CUDA_SUCCESS; }\nstatic CUresult stub_wait_ok(CUstream s, CUevent ev, unsigned int f){ (void)s;(void)ev;(void)f; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_stream_create_ok(CUstream *s, unsigned int f){ (void)f; if(s) *s=(CUstream)(uintptr_t)0x7000; return CUDA_SUCCESS; }\nstatic CUresult stub_ev_create_ok(CUevent *e, unsigned int f){ (void)f; if(e) *e=(CUevent)(uintptr_t)0x7001; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_ev_q_ok(CUevent e){ (void)e; return CUDA_SUCCESS; }\nstatic CUresult stub_ev_destroy(CUevent ev){ g_destroy_ev_cnt++; g_destroyed_ev = ev; return CUDA_SUCCESS; }\n"
-       "static CUresult stub_d2d_fail(CUdeviceptr d, CUdeviceptr s, size_t n){ (void)d;(void)s;(void)n; return (CUresult)1; }\nstatic CUresult stub_d2d_ok(CUdeviceptr d, CUdeviceptr s, size_t n){ (void)d;(void)s;(void)n; return CUDA_SUCCESS; }\n"))
+;; Compiler flags of the C runtime for the driver of its static functions.
+(def- runtime-flags ((w2-defs (list str))) -> (list str)
+  (append (list "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                "-I." "-Iext/ml" "-Dmain=alien_ml_rt_main_unused")
+          (append w2-defs (list "-include" "ext/ml/alien_ml_rt.c"))))
 
-(def- c-wrapper-diff-part2 () -> str
-  (cat "/* C1: rt_ep8t_moe_prep parses norm_topk from a[35] (FWD) / a[38] (BWD), never lora_alpha. */\n"
-       "static void test_c1_ep8_moe_prep(void){\n"
-       "  RtState *st = (RtState*)calloc(1, sizeof(*st)); assert(st != NULL);\n"
-       "  char ec[64]={0}, eb[256]={0}; int64_t sv[11]={0}; double la=0.0, aa=0.0;\n"
-       "  RtDistGroup *pg=NULL; RtEp8tPlan *pl=NULL; RtSlot *sl[28]={0}; RtEp8MoePlan mp={0};\n"
-       "  char *af[37]; for(int i=0;i<37;++i) af[i]=(char*)\"0\";\n"
-       "  af[0]=(char*)\"-1\"; af[1]=(char*)\"10\"; af[2]=(char*)\"3\"; af[3]=(char*)\"1\";\n"
-       "  af[28]=(char*)\"4\"; af[29]=(char*)\"256\"; af[30]=(char*)\"512\"; af[31]=(char*)\"8\"; af[32]=(char*)\"2\"; af[33]=(char*)\"8\";\n"
-       "  af[34]=(char*)\"0.5\"; af[35]=(char*)\"1\"; af[36]=(char*)\"0.01\";\n"
-       "  assert(!rt_ep8t_moe_prep(st, false, af, sv, &la, &aa, &pg, &pl, sl, &mp, NULL, ec, eb, sizeof(eb)));\n"
-       "  assert(strcmp(ec, \"ERR_STALE_HANDLE\")==0 && sv[10]==1 && la==0.5 && aa==0.01);\n"
-       "  af[35]=(char*)\"0\"; ec[0]=0;\n"
-       "  assert(!rt_ep8t_moe_prep(st, false, af, sv, &la, &aa, &pg, &pl, sl, &mp, NULL, ec, eb, sizeof(eb)));\n"
-       "  assert(strcmp(ec, \"ERR_STALE_HANDLE\")==0 && sv[10]==0 && la==0.5);\n"
-       "  char *ab[40]; for(int i=0;i<40;++i) ab[i]=(char*)\"0\"; uint64_t ko[11]={0};\n"
-       "  ab[0]=(char*)\"-1\"; ab[1]=(char*)\"11\"; ab[2]=(char*)\"3\";\n"
-       "  ab[31]=(char*)\"4\"; ab[32]=(char*)\"256\"; ab[33]=(char*)\"512\"; ab[34]=(char*)\"8\"; ab[35]=(char*)\"2\"; ab[36]=(char*)\"8\";\n"
-       "  ab[37]=(char*)\"0.5\"; ab[38]=(char*)\"1\"; ab[39]=(char*)\"0.02\"; ec[0]=0;\n"
-       "  assert(!rt_ep8t_moe_prep(st, true, ab, sv, &la, &aa, &pg, &pl, sl, &mp, ko, ec, eb, sizeof(eb)));\n"
-       "  assert(strcmp(ec, \"ERR_STALE_HANDLE\")==0 && sv[10]==1 && la==0.5 && aa==0.02);\n"
-       "  ab[38]=(char*)\"0\"; ec[0]=0;\n"
-       "  assert(!rt_ep8t_moe_prep(st, true, ab, sv, &la, &aa, &pg, &pl, sl, &mp, ko, ec, eb, sizeof(eb)));\n"
-       "  assert(strcmp(ec, \"ERR_STALE_HANDLE\")==0 && sv[10]==0 && la==0.5);\n"
-       "  free(st);\n"
-       "}\n"
-       "/* Exact 48e8b521bf reference signature helper using l3tp_as_fnv1a_bytes + l3tp_as_fnv1a_u32s. */\n"
-       "static uint64_t ref_48e8_sig(int dim, int kv, int cap, int batch, const char *src, bool bi, int kv_dt, int spec, int sh, int lam, int mic, int ppw){\n"
-       "  uint64_t sig = ((uint64_t)dim << 32) | ((uint64_t)kv << 24) | ((uint64_t)cap << 8) | (uint64_t)batch;\n"
-       "  sig = (uint64_t)l3tp_as_fnv1a_bytes((int64_t)sig, (const uint8_t *)src, (int64_t)strlen(src));\n"
-       "  static const char *const knobs[7] = {\"ALIEN_ML_LLAMA3_GEMM\",\"ALIEN_ML_LLAMA3_FUSE\",\"ALIEN_ML_LLAMA3_FAST_NORM\",\"ALIEN_ML_LLAMA3_L3_SPLITS\",\"ALIEN_ML_LLAMA3_FOLD_NORM\",\"ALIEN_ML_LLAMA3_BATCH_INVARIANT\",\"ALIEN_ML_LLAMA3_OV_BLOCKS\"};\n"
-       "  for(size_t k=0;k<7;++k){ const char *v=getenv(knobs[k]); sig=(sig^(0x100u+k))*UINT64_C(1099511628211); if(v) sig=(uint64_t)l3tp_as_fnv1a_bytes((int64_t)sig,(const uint8_t*)v,(int64_t)strlen(v)); }\n"
-       "  uint32_t tags[7]={0x200u+(unsigned)kv_dt, 0x300u+(unsigned)spec, 0x400u+(unsigned)(bi?1:0), 0x500u+(unsigned)sh, 0x600u+(unsigned)lam, 0x700u+(unsigned)mic, 0x800u+(unsigned)ppw};\n"
-       "  return (uint64_t)l3tp_as_fnv1a_u32s((int64_t)sig, (const uint8_t*)tags, (int64_t)sizeof(tags), 7);\n"
-       "}\n"
-       "/* C3 + M1: ALIEN_ML_LLAMA3_BATCH_INVARIANT=1 preserved after rt_l3t_parse_opts & bit-exact FNV1a signature parity. */\n"
-       "static void test_c3_m1_llama3_init(void){\n"
-       "  RtState *st = (RtState*)calloc(1, sizeof(*st)); assert(st != NULL);\n"
-       "  st->is_cuda = true; st->cu.loaded = true; snprintf(st->sm_arch, sizeof(st->sm_arch), \"sm_80\");\n"
-       "  st->cu.cuEventElapsedTime = stub_ev_elapsed; st->cu.cuMemGetInfo_v2 = stub_mem_info;\n"
-       "  st->cu.cuMemsetD16Async = stub_mset16; st->cu.cuMemsetD32Async = stub_mset32;\n"
-       "  st->cu.cuMemAlloc_v2 = stub_mem_alloc_cap;\n"
-       "  g_nccl_p2p.tried = true; g_nccl_p2p.cu_tried = true; g_nccl_p2p.ncclCommAbort = stub_nccl_abort_ok;\n"
-       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
-       "  g_dist_groups[0].active = true; g_dist_groups[0].is_nccl = true; g_dist_groups[0].pg_id = 0;\n"
-       "  g_dist_groups[0].rank = 0; g_dist_groups[0].world_size = 2; g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
-       "  g_dist_groups[0].owner = g_rt_reg_owner;\n"
-       "  unsetenv(\"ALIEN_ML_DIST_REJECT_TOGETHER\");\n"
-       "  setenv(\"ALIEN_ML_DIST_FAST_EXCHANGE\", \"0\", 1);\n"
-       "  setenv(\"ALIEN_ML_LLAMA3_BATCH_INVARIANT\", \"1\", 1);\n"
-       "  g_cap_st = st; g_cap_seen = 0; g_cap_batch_inv = false; g_cap_sig = 0;\n"
-       "  char ec[64]={0}, eb[256]={0}; RtLlama3Call c = {st, ec, eb, sizeof(eb)};\n"
-       "  char *args[6] = {(char*)\"full\", (char*)\"0\", (char*)\"2\", (char*)\"64\", (char*)\"0\", (char*)\"fixture\"};\n"
-       "  assert(!rt_llama3_init(c, args, \"kv=bf16\"));\n"
-       "  assert(g_cap_seen == 1 && g_cap_batch_inv == true);\n"
-       "  uint64_t r1 = ref_48e8_sig(8192, 8, 64, 2, \"fixture\", true, L3T_KV_BF16, 0, 0, 0, 0, 0);\n"
-       "  assert(g_cap_sig == r1);\n"
-       "  g_dist_groups[0].aborted = false; g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
-       "  unsetenv(\"ALIEN_ML_LLAMA3_BATCH_INVARIANT\");\n"
-       "  assert(!rt_llama3_init(c, args, \"kv=bf16\"));\n"
-       "  assert(g_cap_seen == 2 && g_cap_batch_inv == false);\n"
-       "  uint64_t r2 = ref_48e8_sig(8192, 8, 64, 2, \"fixture\", false, L3T_KV_BF16, 0, 0, 0, 0, 0);\n"
-       "  assert(g_cap_sig == r2);\n"
-       "  /* R3 Item 1: vary EVERY config field one-by-one (incl. >4096B source & env knobs): strictly distinct & bit-exact vs 48e8b521bf. */\n"
-       "  RtLlama3Model *m = (RtLlama3Model*)calloc(1, sizeof(*m)); assert(m != NULL);\n"
-       "  static const char *const kn[7]={\"ALIEN_ML_LLAMA3_GEMM\",\"ALIEN_ML_LLAMA3_FUSE\",\"ALIEN_ML_LLAMA3_FAST_NORM\",\"ALIEN_ML_LLAMA3_L3_SPLITS\",\"ALIEN_ML_LLAMA3_FOLD_NORM\",\"ALIEN_ML_LLAMA3_BATCH_INVARIANT\",\"ALIEN_ML_LLAMA3_OV_BLOCKS\"};\n"
-       "  for(int k=0;k<7;++k) unsetenv(kn[k]);\n"
-       "  char long_a[5002], long_b[5002]; memset(long_a,'a',5000); long_a[5000]='A'; long_a[5001]=0; memcpy(long_b,long_a,5002); long_b[5000]='B';\n"
-       "  uint64_t sigs[24]={0}; int ns=0;\n"
-       "  for(int v=0;v<22;++v){\n"
-       "    int dm=(v==1)?4096:8192, kv=(v==2)?4:8, cp=(v==3)?1024:512, bt=(v==4)?8:4;\n"
-       "    int kdt=(v==5)?7:0, spc=(v==6)?2:0, sh=(v==8)?1:0, lam=(v==9)?1:0, mic=(v==10)?3:0, ppw=(v==11)?4:0;\n"
-       "    bool bi=(v==7);\n"
-       "    const char *src=(v==12)?\"alt\":(v==13||v==21)?long_a:(v==14)?long_b:\"ckpt\";\n"
-       "    for(int k=0;k<7;++k) unsetenv(kn[k]);\n"
-       "    if(v>=15 && v<=21) setenv(kn[v-15], v==21?\"ov2\":\"val_x\", 1);\n"
-       "    memset(m, 0, sizeof(*m));\n"
-       "    m->kv_dtype=kdt; m->spec=spc; m->batch_inv=bi; m->shared=sh; m->local_am=lam; m->micro=mic;\n"
-       "    int64_t s=((int64_t)((uint64_t)dm<<32))|((int64_t)((uint64_t)kv<<24))|((int64_t)((uint64_t)cp<<8))|bt;\n"
-       "    s=w8d_l3_init_signature((uint8_t*)m,(int64_t)sizeof(*m),s,0,0,(const uint8_t*)src,(int64_t)strlen(src));\n"
-       "    for(int k=0;k<7;++k){ const char *ev=getenv(kn[k]); s=w8d_l3_init_signature((uint8_t*)m,(int64_t)sizeof(*m),s,k+1,0,(const uint8_t*)(ev?ev:\"\"),ev?(int64_t)strlen(ev):0); }\n"
-       "    uint64_t got=(uint64_t)w8d_l3_init_signature((uint8_t*)m,(int64_t)sizeof(*m),s,8,ppw,(const uint8_t*)\"\",0);\n"
-       "    uint64_t ref=ref_48e8_sig(dm,kv,cp,bt,src,bi,kdt,spc,sh,lam,mic,ppw);\n"
-       "    assert(got==ref && m->input_signature==ref);\n"
-       "    for(int j=0;j<ns;++j) assert(sigs[j]!=got);\n"
-       "    sigs[ns++]=got;\n"
-       "  }\n"
-       "  assert(l3tp_as_agree_meta3((int64_t)sigs[0],0)!=l3tp_as_agree_meta3((int64_t)sigs[0],1) && l3tp_as_agree_meta3((int64_t)sigs[0],1)!=l3tp_as_agree_meta3((int64_t)sigs[0],2));\n"
-       "  for(int k=0;k<7;++k) unsetenv(kn[k]);\n"
-       "  /* Also verify rt_llama3_init end-to-end with >4096B env knob & differing OV_BLOCKS produces distinct bit-exact signatures. */\n"
-       "  g_dist_groups[0].aborted=false; g_dist_groups[0].nccl_comm=(ncclComm_t)(uintptr_t)0x1;\n"
-       "  setenv(\"ALIEN_ML_LLAMA3_GEMM\",long_a,1); setenv(\"ALIEN_ML_LLAMA3_OV_BLOCKS\",\"1\",1);\n"
-       "  assert(!rt_llama3_init(c,args,\"kv=bf16\")); uint64_t sig_ov1=g_cap_sig;\n"
-       "  assert(sig_ov1==ref_48e8_sig(8192,8,64,2,\"fixture\",false,L3T_KV_BF16,0,0,0,0,0));\n"
-       "  g_dist_groups[0].aborted=false; g_dist_groups[0].nccl_comm=(ncclComm_t)(uintptr_t)0x1;\n"
-       "  setenv(\"ALIEN_ML_LLAMA3_OV_BLOCKS\",\"2\",1); assert(!rt_llama3_init(c,args,\"kv=bf16\")); uint64_t sig_ov2=g_cap_sig;\n"
-       "  assert(sig_ov2==ref_48e8_sig(8192,8,64,2,\"fixture\",false,L3T_KV_BF16,0,0,0,0,0) && sig_ov1!=sig_ov2);\n"
-       "  unsetenv(\"ALIEN_ML_LLAMA3_GEMM\"); unsetenv(\"ALIEN_ML_LLAMA3_OV_BLOCKS\"); unsetenv(\"ALIEN_ML_DIST_FAST_EXCHANGE\");\n"
-       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
-       "  free(m); free(st);\n"
-       "}\n"))
-
-(def- c-wrapper-diff-part3 () -> str
-  (cat "/* H1: rt_p2p_ar_order_before_graph does NOT mutate p2p_last_stream on CUDA error; retry still emits wait. */\n"
-       "static void test_h1_order_before_graph(void){\n"
-       "  RtState *st = (RtState*)calloc(1, sizeof(*st)); assert(st != NULL);\n"
-       "  st->is_cuda = true; st->cu.loaded = true; st->cu.cuEventRecord = stub_h1_ev_rec; st->cu.cuStreamWaitEvent = stub_h1_stream_wait;\n"
-       "  CUstream sa = (CUstream)(uintptr_t)0x1010, sb = (CUstream)(uintptr_t)0x2020;\n"
-       "  CUevent ev = (CUevent)(uintptr_t)0x3030;\n"
-       "  memset(g_dist_groups, 0, sizeof(g_dist_groups));\n"
-       "  g_dist_groups[0].active = true; g_dist_groups[0].p2p_ar_ready = true; g_dist_groups[0].owner = g_rt_reg_owner;\n"
-       "  g_dist_groups[0].p2p_has_last_stream = true; g_dist_groups[0].p2p_last_stream = sa; g_dist_groups[0].p2p_order_ev = ev;\n"
-       "  char ec[64]={0}, eb[256]={0}; g_h1_rec_calls = 0; g_h1_wait_calls = 0;\n"
-       "  assert(!rt_p2p_ar_order_before_graph(st, sb, ec, eb, sizeof(eb)));\n"
-       "  assert(strcmp(ec, \"ERR_CUDA\")==0 && g_dist_groups[0].p2p_last_stream == sa && g_dist_groups[0].p2p_has_last_stream);\n"
-       "  ec[0]=0;\n"
-       "  assert(rt_p2p_ar_order_before_graph(st, sb, ec, eb, sizeof(eb)));\n"
-       "  assert(g_h1_rec_calls == 2 && g_h1_wait_calls == 1 && g_h1_wait_stream == sb && g_h1_wait_ev == ev);\n"
-       "  /* Waiting is not launching: even a successful preflight must retain the prior arena owner. */\n"
-       "  assert(g_dist_groups[0].p2p_last_stream == sa && g_dist_groups[0].p2p_has_last_stream);\n"
-       "  memset(g_dist_groups, 0, sizeof(g_dist_groups)); free(st);\n"
-       "}\n"
-       "/* H3 + Item 8: ncclGroupEnd always paired on send failure, DIST_ALLREDUCE_ASYNC W=1 errors, temp_event_free. */\n"
-       "static void test_h3_and_item8(void){\n"
-       "  RtState *st = (RtState*)calloc(1, sizeof(*st)); assert(st != NULL);\n"
-       "  st->is_cuda = true; st->cu.loaded = true; st->cu.stream = (CUstream)(uintptr_t)0x5000;\n"
-       "  st->cu.cuEventRecord = stub_ev_rec_ok; st->cu.cuStreamWaitEvent = stub_wait_ok; st->cu.cuEventDestroy_v2 = stub_ev_destroy;\n"
-       "  st->cu.cuStreamCreate = stub_stream_create_ok; st->cu.cuEventCreate = stub_ev_create_ok; g_nccl_p2p.cuEventQuery = stub_ev_q_ok;\n"
-       "  g_nccl.loaded = true;\n"
-       "  g_nccl_p2p.tried = true; g_nccl_p2p.cu_tried = true; g_nccl_p2p.p2p_ok = true;\n"
-       "  g_nccl_p2p.ncclGroupStart = stub_nccl_gs; g_nccl_p2p.ncclGroupEnd = stub_nccl_ge;\n"
-       "  g_nccl_p2p.ncclSend = stub_nccl_send_fail; g_nccl_p2p.ncclRecv = stub_nccl_recv_ok; g_nccl_p2p.ncclCommAbort = stub_nccl_abort_ok;\n"
-       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));\n"
-       "  g_dist_groups[0].active = true; g_dist_groups[0].is_nccl = true; g_dist_groups[0].pg_id = 0;\n"
-       "  g_dist_groups[0].rank = 0; g_dist_groups[0].world_size = 2; g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
-       "  g_dist_groups[0].owner = g_rt_reg_owner;\n"
-       "  /* Setup 2 CUDA slots for ring exchange & W=1 async allreduce. */\n"
-       "  st->slots[1].in_use = true; st->slots[1].gen = 1; st->slots[1].is_cuda = true; st->slots[1].dtype = DT_F32; st->slots[1].numel = 16; st->slots[1].nbytes = 64; st->slots[1].alloc_bytes = 64; st->slots[1].dev_ptr = 0x10000;\n"
-       "  st->slots[2].in_use = true; st->slots[2].gen = 1; st->slots[2].is_cuda = true; st->slots[2].dtype = DT_F32; st->slots[2].numel = 16; st->slots[2].nbytes = 64; st->slots[2].alloc_bytes = 64; st->slots[2].dev_ptr = 0x20000;\n"
-       "  uint64_t h1 = rt_make_handle(1, 1), h2 = rt_make_handle(2, 1);\n"
-       "  RtCudaStreamsState *ss = (RtCudaStreamsState*)calloc(1, sizeof(*ss)); assert(ss != NULL);\n"
-       "  ss->streams[1] = (CUstream)(uintptr_t)0x6000; ss->stream_used[1] = true; ss->lanes[0].stream = (CUstream)(uintptr_t)0x6000;\n"
-       "  st->streams_state = ss; st->has_user_streams = true;\n"
-       "  char ec[64]={0}, eb[256]={0}; uint64_t sh[1]={h1}, rh[1]={h2};\n"
-       "  g_gs_cnt = 0; g_ge_cnt = 0;\n"
-       "  assert(!rt_nccl_ring_exchange_async(st, 0, 1, 1, 0, 0, 1, sh, rh, ec, eb, sizeof(eb)));\n"
-       "  assert(g_gs_cnt == 1 && g_ge_cnt == 1);\n"
-       "  /* Also verify rt_ep8t_alltoallv pairs ncclGroupEnd on send failure. */\n"
-       "  g_dist_groups[0].aborted = false; g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
-       "  int32_t sc[2]={0,2}, so[2]={0,0}, rc[2]={0,2}, ro[2]={0,0};\n"
-       "  assert(!rt_ep8t_alltoallv(st, &g_dist_groups[0], 0x10000, sc, so, 0x20000, rc, ro, 16, ec, eb, sizeof(eb)));\n"
-       "  assert(g_gs_cnt == 2 && g_ge_cnt == 2);\n"
-       "  /* H3b: DIST_ALLREDUCE_ASYNC W=1 when cuMemcpyDtoDAsync_v2 == NULL. */\n"
-       "  g_dist_groups[0].aborted = false; g_dist_groups[0].world_size = 1; g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
-       "  g_dist_groups[0].nccl_comm_stream = (CUstream)(uintptr_t)0x7000; g_dist_groups[0].nccl_ev_compute_ready = (CUevent)(uintptr_t)0x7001;\n"
-       "  for(int ei=0;ei<RT_NCCL_COMM_EV_SLOTS;++ei) g_dist_groups[0].nccl_ev_done[ei]=(CUevent)(uintptr_t)(0x7002+ei);\n"
-       "  g_dist_groups[0].timeout_ms = 30;\n"
-       "  st->cu.cuMemcpyDtoDAsync_v2 = NULL; st->cu.cuMemcpyDtoD_v2 = stub_d2d_fail; g_nccl_p2p.cuStreamQuery = stub_q_ready;\n"
-       "  ec[0]=0; assert(!rt_nccl_comm_run_async(st, 0, 4, \"DIST_ALLREDUCE_ASYNC\", h1, h2, 1, NULL, NULL, ncclSum, false, 0, ec, eb, sizeof(eb)));\n"
-       "  assert(strcmp(ec, \"ERR_CUDA\")==0);\n"
-       "  g_dist_groups[0].aborted = false; g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
-       "  st->cu.cuMemcpyDtoD_v2 = NULL; ec[0]=0;\n"
-       "  assert(!rt_nccl_comm_run_async(st, 0, 4, \"DIST_ALLREDUCE_ASYNC\", h1, h2, 1, NULL, NULL, ncclSum, false, 0, ec, eb, sizeof(eb)));\n"
-       "  assert(strcmp(ec, \"ERR_NO_CUDA\")==0);\n"
-       "  g_dist_groups[0].aborted = false; g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;\n"
-       "  st->cu.cuMemcpyDtoD_v2 = stub_d2d_ok; g_nccl_p2p.cuStreamQuery = stub_q_until_nccl_abort; ec[0]=0;\n"
-       "  assert(!rt_nccl_comm_run_async(st, 0, 4, \"DIST_ALLREDUCE_ASYNC\", h1, h2, 1, NULL, NULL, ncclSum, false, 0, ec, eb, sizeof(eb)));\n"
-       "  assert(strcmp(ec, \"ERR_DIST_TIMEOUT\")==0);\n"
-       "  /* Item 8: rt_scale8_temp_event_free handles high-bit CUevent pointer and rejects eid >= RT_MAX_EVENTS. */\n"
-       "  CUevent hi_ev = (CUevent)(uintptr_t)0x8000000000001234ULL;\n"
-       "  ss->events[1] = hi_ev; ss->event_used[1] = true; g_destroy_ev_cnt = 0; g_destroyed_ev = NULL;\n"
-       "  rt_scale8_temp_event_free(st, ss, RT_MAX_EVENTS);\n"
-       "  assert(g_destroy_ev_cnt == 0);\n"
-       "  rt_scale8_temp_event_free(st, ss, 1);\n"
-       "  assert(g_destroy_ev_cnt == 1 && g_destroyed_ev == hi_ev);\n"
-       "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0])); free(ss); free(st);\n"
-       "}\n"
-       "int main(void){ test_c1_ep8_moe_prep(); test_c3_m1_llama3_init(); test_h1_order_before_graph(); test_h3_and_item8(); printf(\"W8D_CWRAP_DIFF_OK\\n\"); return 0; }\n"))
-
-;; Gate 3: runs C-ABI parity + hostile fuzz AND real C-wrapper differential tests under Clang UBSan + Valgrind Memcheck,
-;; plus links standalone plain-C alien_ml_rt.o for Gate 4.
-(def- gate3-abi-fuzz-and-build-cpu! ((cc str) (dir str) (w8d-a str) (rt-o2 str) (other-objs (list str)) (w2-defs (list str))) -> str (!io !fs !fs-ro !exec)
+;; Gate 3: runs C-ABI parity + hostile fuzz AND the runtime's C wrappers, whose C is compiled with trapping UBSan, and again
+;; without it for Memcheck, plus links standalone plain-C alien_ml_rt.o for Gate 4.
+(def- gate3-abi-fuzz-and-build-cpu! ((cc str) (dir str) (w8d-a str) (rt-o2 str) (other-objs (list str)) (w2-defs (list str)))
+  -> str (!io !fs !fs-ro !exec !actors !try)
   (let* ((leaf-bin (driver/build! cc dir "w8d_leaf_driver" (list w8d-a)))
-         (wsrc (sh/path-join dir "w8d_cwrap_diff.c"))
-         (_w (write-file wsrc (cat (c-wrapper-diff-part1) (c-wrapper-diff-part2) (c-wrapper-diff-part3))))
-         (clang (sh/which "clang"))
-         (ub-cc (if (not (null clang)) (str clang) cc))
-         (cw-ub-bin (sh/path-join dir "w8d_cwrap_ubsan"))
          (vg (sh/which "valgrind"))
-         (cw-vg-bin (sh/path-join dir "w8d_cwrap_vg"))
          (rt-bin (sh/path-join dir "alien_ml_rt_w8d_cpu"))
-         (dstr (string-join w2-defs " "))
-         (ostr (string-join other-objs " "))
-         (build-cmd
-           (cat "\"$1\" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function -fsanitize=undefined -fsanitize-trap=undefined -I. -Iext/ml " dstr " \"$3\" " ostr " \"$4\" -o \"$5\" -pthread -ldl -lm & p1=$!; "
-                "\"$2\" -std=c11 -O1 -g -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -Wno-unused-function -I. -Iext/ml " dstr " \"$3\" " ostr " \"$4\" -o \"$6\" -pthread -ldl -lm & p2=$!; "
-                "\"$2\" \"$7\" " ostr " \"$4\" -o \"$8\" -pthread -ldl -lm & p3=$!; "
-                "rc=0; wait $p1 || rc=1; wait $p2 || rc=1; wait $p3 || rc=1; exit $rc"))
-         (build (sh/exec-cmd (list "/bin/sh" "-c" build-cmd "sh" ub-cc cc wsrc w8d-a cw-ub-bin cw-vg-bin rt-o2 rt-bin) ""))
-         (_build (check! (cat "Gate 3 C-wrapper and CPU daemon builds failed: " (at build 2)) (fx= (at build 0) 0))))
+         (link (append other-objs (list w8d-a)))
+         (wrapper (lambda ((tag str) (mode str) (c str) (flags (list str))) -> (list str)
+                    (driver-argv (append (list dir "multi_gpu_driver" tag mode c)
+                                         (append flags (append (runtime-flags w2-defs) (cons "--link" link)))))))
+         (runs (sh/run-parallel 3
+                 (list (vec "UBSan" (wrapper "ubsan" "run" (str (or (sh/which "clang") cc)) (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+                            nil nil 900)
+                       (vec "Memcheck" (wrapper "plain" (if (null vg) "run" "memcheck") cc nil) nil nil 900)
+                       (vec "daemon" (append (list cc rt-o2) (append link (list "-o" rt-bin "-pthread" "-ldl" "-lm"))) nil nil 900)))))
+    (check-run! "Gate 3 C wrappers under UBSan" (nth 0 runs))
+    (check-run! "Gate 3 C wrappers under Memcheck" (nth 1 runs))
+    (check-run! "Gate 3 CPU daemon link" (nth 2 runs))
     (driver/run! (list leaf-bin) "W8D_ABI_FUZZ_OK")
-    (driver/run! (list cw-ub-bin) "W8D_CWRAP_DIFF_OK")
-    (if (not (null vg))
+    (if (null vg)
+      (print "[SKIP] Gate 3 Valgrind: valgrind not found")
       (progn
         (driver/run! (vgs/valgrind-argv (str vg) dir
                        (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" "--quiet" leaf-bin))
                      "W8D_ABI_FUZZ_OK")
-        (driver/run! (vgs/valgrind-argv (str vg) dir
-                       (list "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" "--quiet" cw-vg-bin))
-                     "W8D_CWRAP_DIFF_OK")
-        (print "[PASS] Gate 3: native direct and wrapper drivers clean under Valgrind Memcheck"))
-      (progn
-        (print "[SKIP] Gate 3 Valgrind: valgrind not found")
-        (driver/run! (list cw-vg-bin) "W8D_CWRAP_DIFF_OK")))
-    (print "[PASS] Gate 3: 48/48 direct C-ABI parity, overflow guards, 256 hostile iterations and C-wrapper differential (Clang UBSan on C wrapper)")
+        (print "[PASS] Gate 3: native direct and wrapper drivers clean under Valgrind Memcheck")))
+    (print (cat "[PASS] Gate 3: 48/48 direct C-ABI parity, overflow guards, 256 hostile iterations and C-wrapper "
+                "differential (trapping UBSan on the C runtime)"))
     rt-bin))
+
+;; Fails with the output of a parallel job (name, status, stdout, stderr) unless it succeeded.
+(def- check-run! ((what str) (r (vec any))) -> bool !io
+  (check! (cat what " failed (rc=" (str (at r 1)) "): " (str (at r 2)) (str (at r 3))) (fx= (at r 1) 0)))
 
 ;; Gate 4: standalone --backend cpu READY + live CPU tensor op & W8D dispatch checks.
 (def- gate4-standalone-cpu! ((rt-bin str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -1049,7 +855,7 @@
       (filter-flags (cdr xs) mode (if keep (cons x acc) acc)))))
 
 ;; Entrypoint: runs all 5 Wave 8D freestanding leaf verification gates.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
   (let ((cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang"))))
     (if (null cc)
       (progn
@@ -1065,7 +871,7 @@
                  (w2-defs (filter-flags w2f 0 nil))
                  (w2-defs-no-w8d (filter-flags w2f 1 nil))
                  (other-objs (filter-flags w2f 2 nil)))
-            (gate1-fail-closed! (str cc) dir w2-defs-no-w8d)
+            (gate1-fail-closed! (str cc) w2-defs-no-w8d)
             (let* ((g2 (gate2-dual-target-and-liveness! (str cc) dir w2-defs))
                    (rt-bin (gate3-abi-fuzz-and-build-cpu! (str cc) dir (car g2) (cdr g2) other-objs w2-defs)))
               (gate4-standalone-cpu! rt-bin dir)

@@ -1,0 +1,196 @@
+;;; The gemm_as_* leaves of ext/ml/kernels/rt_gemm_leaves.aln: tile grids, shapes, the registry of packed weights, panel
+;;; packing and the schedule of the packed product, which is compared with its definition in floating point.
+
+(module w36_pure_drivers.gemm_checks
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w36_pure_drivers.leaf_records :as r)
+  (export check-direct! check-schedule! check-hash! check-grids! check-packing!)
+
+  (extern-c c-work "gemm_as_work_ge" ((nb i64) (m i64) (n i64) (kk i64) (least i64)) -> i64)
+  (extern-c c-covers "gemm_as_f32_covers" ((m i64) (n i64) (kk i64) (split i64)) -> i64)
+  (extern-c c-grid "gemm_as_plan_grid" ((p c-ptr) (pn i64) (nt i64) (tb i64)) -> i64)
+  (extern-c c-tile "gemm_as_tile_bounds" ((p c-ptr) (pn i64) (t0 i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c c-shapes "gemm_as_validate_shapes" ((p c-ptr) (pn i64) (an i64) (bn i64) (o c-ptr) (on i64)) -> i64)
+  (extern-c c-hash "gemm_as_wpack_hash" ((st u64) (h u64)) -> u64)
+  (extern-c c-slot "gemm_as_wpack_slot_handle" ((base u64) (end u64) (cur u64) (stride u64) (gen i64)) -> u64)
+  (extern-c c-zero "gemm_as_wpack_zero_tab" ((tab c-ptr) (tn i64)) -> i64)
+  (extern-c c-find "gemm_as_wpack_find" ((tab c-ptr) (tn i64) (st u64) (seed u64) (src u64)) -> i64)
+  (extern-c c-insert "gemm_as_wpack_insert" ((tab c-ptr) (tn i64) (rq c-ptr) (rn i64)) -> i64)
+  (extern-c c-next "gemm_as_wpack_owner_next" ((tab c-ptr) (tn i64) (st u64) (prev i64)) -> i64)
+  (extern-c c-unlink "gemm_as_wpack_unlink" ((tab c-ptr) (tn i64) (slot i64)) -> i64)
+  (extern-c c-match "gemm_as_wpack_match" ((tab c-ptr) (tn i64) (slot i64) (rq c-ptr) (rn i64)) -> i64)
+  (extern-c c-release "gemm_as_wpack_release" ((tab c-ptr) (tn i64) (st u64)) -> i64)
+  (extern-c c-invalidate "gemm_as_wpack_invalidate" ((tab c-ptr) (tn i64) (rq c-ptr) (rn i64)) -> i64)
+  (extern-c c-bytes "gemm_as_wpack_f32_bytes" ((n i64) (kk i64)) -> i64)
+  (extern-c c-schedule "gemm_as_wp_plan" ((m i64) (n i64) (kk i64) (nt i64) (p c-ptr) (pn i64)) -> i64)
+  (extern-c c-pack "gemm_as_wpack_f32_pack_range" ((s c-ptr) (sn i64) (d c-ptr) (dn i64) (job c-ptr) (jn i64)) -> i64)
+  (extern-c c-tail "gemm_as_pack_bt_tail_pad" ((s c-ptr) (sn i64) (d c-ptr) (dn i64) (job c-ptr) (jn i64)) -> i64)
+
+  ;; A product of nb matrices, split into gm by gn tiles of rows by cols, one of its tiles, the element counts that the
+  ;; operands need, and the schedule of a product with packed weights.
+  (def- grid () -> (list str) '("m" "n" "k" "nb" "gm" "gn" "rows" "cols"))
+  (def- tile () -> (list str) '("bi" "m0" "m1" "n0" "n1"))
+  (def- shapes () -> (list str) '("mk" "bmk" "kn" "bkn" "mn" "bmn"))
+  (def- schedule () -> (list str) '("kp" "abytes" "kc" "np" "gt" "chunk" "fuse_cvt" "strips64" "strips32"))
+  ;; A registry entry: who owns it, what it packs and its handle.
+  (def- entry () -> (list str) '("st" "seed" "src_h" "pack_h" "aux_h" "src_ptr" "aux_ptr" "n" "k" "fmt_state"))
+
+  ;; ---- One plain call and the refusals of each leaf ----
+
+  ;; Work bounds, the shapes that the tiled engine takes, a batched grid and its tiles, and operand sizes.
+  (def- check-plans! () -> bool !ffi
+    (k/chk! "no work" (fx= (c-work 0 100 100 100 1) 0))
+    (k/chk! "exact work" (fx= (c-work 2 10 20 30 12000) 1))
+    (k/chk! "work past 2^64" (fx= (c-work 1000000 1000000 1000000 1000000 1000000000) 1))
+    (k/chk! "one row" (fx= (c-covers 1 128 128 8) 0))
+    (k/chk! "8 rows of 64" (fx= (c-covers 8 64 16 8) 1))
+    (k/chk! "16 rows of 63" (fx= (c-covers 16 63 16 8) 0))
+    (let* ((g (r/record '(256 512 128 2 0 0 0 0))) (o (r/out (tile))) (sh (r/out (shapes))) (tasks (c-grid g 64 8 1)))
+      (k/chk! "batched grid" (fx>= tasks 2))
+      (r/gave! "first tile" (tile) o (c-tile g 64 0 o 40) 1 nil)
+      (r/gave! "tile past the last" (tile) o (c-tile g 64 tasks o 40) 0 nil)
+      (r/fields! (grid) g '(("gm" . 1)))
+      (r/gave! "exact shapes" (shapes) sh (c-shapes g 64 65536 131072 sh 48) 1 '(("bmn" . 262144)))
+      (r/gave! "short operand" (shapes) sh (c-shapes g 64 65535 131072 sh 48) 0 nil)
+      (r/fields! (grid) g '(("m" . 4000000000) ("n" . 4000000000) ("k" . 4000000000)))
+      (r/gave! "shapes past 2^64" (shapes) sh (c-shapes g 64 1 1 sh 48) 0 nil))
+    (k/chk! "slot handle" (= (c-slot 4096 8192 4352 128 7) (fx+ (fxshl 7 15) 2)))
+    (k/chk! "address between slots" (= (c-slot 4096 8192 4100 128 7) 0))
+    (k/chk! "packed bytes" (fx= (c-bytes 33 10) 2560))
+    (k/chk! "packed bytes past 2^63" (fx= (c-bytes 1000000000000 1000000000) -1)))
+
+  ;; Bytes of the registry of packed weights.
+  (def- tab-bytes () -> i64 1150992)
+
+  ;; Inserts, finds, matches, invalidates and unlinks one entry whose three keys are st, seed and src.
+  (def- check-registry! ((tab int) (rq int) (st int) (seed int) (src int)) -> bool !ffi
+    (r/fields! (entry) rq (list (cons "st" st) (cons "seed" seed) (cons "src_h" src)))
+    (let* ((n (tab-bytes)) (ins (c-insert tab n rq 80)) (slot (fxshr ins 1)))
+      (k/chk! "insert adds" (and (fx>= ins 0) (fx= (fxand ins 1) 1)))
+      (k/chk! "find" (fx= (c-find tab n st seed src) slot))
+      (k/chk! "first of its owner" (fx= (c-next tab n st -1) slot))
+      (k/chk! "last of its owner" (fx= (c-next tab n st slot) -1))
+      (k/chk! "match has format 1" (fx= (c-match tab n slot rq 80) 1))
+      (k/chk! "invalidate one" (fx= (c-invalidate tab n rq 80) 1))
+      (k/chk! "gone after invalidate" (fx= (c-find tab n st seed src) -1)))
+    (let* ((n (tab-bytes)) (ins (c-insert tab n rq 80)) (slot (fxshr ins 1)))
+      (k/chk! "insert again" (fx>= ins 0))
+      (k/chk! "unlink" (fx= (c-unlink tab n slot) 1))
+      (k/chk! "second unlink" (fx= (c-unlink tab n slot) 0))
+      (k/chk! "gone after unlink" (fx= (c-find tab n st seed src) -1))))
+
+  ;; The registry with small keys, with addresses that carry an ARM64 tag, and with 9000 owners one after another, more
+  ;; than it has slots.
+  (def- check-registries! () -> bool !ffi
+    (let ((tab (k/zbuf (tab-bytes))) (rq (r/record '(0 0 0 4444 5555 6666 7777 64 128 1))) (tag (r/hx "b400000000010000")))
+      (k/chk! "clear the registry" (fx= (c-zero tab (tab-bytes)) 0))
+      (check-registry! tab rq 1111 2222 3333)
+      (check-registry! tab rq tag (+ tag 4096) (+ tag 8192))
+      (r/fields! (entry) rq '(("seed" . 2222)))
+      (k/times (i 0 9000)
+        (r/fields! (entry) rq (list (cons "st" (fx+ 50000 i)) (cons "src_h" (fx+ 90000 i))))
+        (let ((ins (c-insert tab (tab-bytes) rq 80)))
+          (k/chk! "insert the next owner" (and (fx>= ins 0) (fx= (fxand ins 1) 1)))
+          (k/chk! "release an owner" (fx= (c-release tab (tab-bytes) (fx+ 50000 i)) 1))))))
+
+  ;; Panel packing of a 2 by 2 matrix, with blocks that are too short or claim a negative length.
+  (def- check-pack-limits! () -> bool !ffi
+    (let ((src (k/f32s '(1.0 2.0 3.0 4.0))) (d (r/out-bytes 256)) (job (k/i64s '(2 2 0 1)))
+          (tail (k/i64s '(2 2 2 1))) (o (r/out-bytes 512)) (short (r/out-bytes 8)))
+      (k/chk! "pack" (fx= (c-pack src 16 d 256 job 32) 0))
+      (r/in-bounds! "pack" d 256)
+      (k/chk! "pack into 8 bytes" (fx= (c-pack src 16 short 8 job 32) -1))
+      (r/in-bounds! "pack into 8 bytes" short 8)
+      (k/chk! "pack from 4 bytes" (fx= (c-pack src 4 d 256 job 32) -1))
+      (k/chk! "pack the tail" (fx= (c-tail src 16 o 512 tail 32) 0))
+      (r/in-bounds! "pack the tail" o 512)
+      (k/chk! "pack the tail into 8 bytes" (fx= (c-tail src 16 short 8 tail 32) -1))
+      (r/in-bounds! "pack the tail into 8 bytes" short 8)
+      (k/chk! "pack from -1 bytes" (fx= (c-pack src -1 d 256 tail 32) -1))
+      (k/chk! "pack into -1 bytes" (fx= (c-pack src 16 d -1 tail 32) -1))
+      (k/chk! "pack the tail from -1 bytes" (fx= (c-tail src -1 o 512 tail 32) -1))
+      ;; 10 columns do not reach the last vector of a panel of 32.
+      (k/chk! "tail of 10 columns" (fx= (c-tail (k/copy! (k/zbuf 512) src 16) 512 o 512 (k/i64s '(16 10 2 2)) 32) -1))))
+
+  ;; Everything above, and a schedule with its two short blocks.
+  (def check-direct! () -> bool !ffi
+    (k/scope (check-plans!))
+    (k/scope (check-registries!))
+    (k/scope (check-pack-limits!))
+    (k/scope
+      (let ((o (r/out (schedule))))
+        (r/gave! "schedule" (schedule) o (c-schedule 16 128 64 8 o 72) 0 '(("np" . 4) ("gt" . 4)))
+        (k/chk! "schedule in 71 or -1 bytes" (and (fx= (c-schedule 16 128 64 8 o 71) -1) (fx= (c-schedule 16 128 64 8 o -1) -1))))))
+
+  ;; ---- Comparison with the definitions ----
+
+  ;; Threads for np panels: with at most four rows, one for each 262,144 / 4 products of n and kk.
+  (def- threads ((m i64) (n i64) (kk i64) (nt i64) (np i64)) -> i64
+    (let* ((gt (imin2 np nt)) (cap (f64/ (f64* (f64* 4.0 (f64 n)) (f64 kk)) 262144.0)))
+      (cond ((or (fx> m 4) (fx<= gt 1)) gt) ((f64< cap 1.0) 1) ((f64< cap (f64 gt)) (f64->int cap)) (t gt))))
+  (def- imin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; The schedule by its definition.
+  (def- expected ((m i64) (n i64) (kk i64) (nt i64)) -> (list int)
+    (let* ((np (fx/ (fx+ n 31) 32)) (gt (threads m n kk nt np)))
+      (list kk 0 (if (fx<= m 12) kk 2048) np gt (if (and (fx> gt 1) (fx<= m 12) (fx>= (fx/ (fx+ np 1) 2) (fx* 2 gt))) 2 0) 0
+            (fx/ (fx+ m 5) 6) (fx/ (fx+ m 7) 8))))
+
+  ;; Schedules for nt, 1 + nt / 3 more, and so on below 70 threads.
+  (def- check-threads! ((o int) (m i64) (n i64) (kk i64) (nt i64)) -> bool !ffi
+    (if (fx>= nt 70) t
+      (progn
+        (k/fill-byte! o 90 72)
+        (k/chk! (cat "schedule of " (str (list m n kk nt)))
+          (and (fx= (c-schedule m n kk nt o 72) 0) (k/same-words? o (expected m n kk nt))))
+        (check-threads! o m n kk (fx+ nt (fx+ 1 (fx/ nt 3)))))))
+
+  ;; 1 to 39 rows, sizes around the panel and block borders and 2^40, and 12 thread counts.
+  (def check-schedule! () -> bool !ffi
+    (k/scope
+      (let ((o (k/buf 72)))
+        (k/times (m 1 40)
+          (k/each (n '(1 31 32 33 64 65 255 256 1000 4096 65536 1099511627776))
+            (k/each (kk '(1 2 17 255 256 2047 2048 2049 1099511627776)) (check-threads! o m n kk 1)))))))
+
+  ;; Slot of session st and tensor h by the definition of the hash.
+  (def- hash-of ((st int) (h int)) -> int
+    (let* ((a (u64-xor h (u64* st (r/hx "9e3779b97f4a7c15")))) (b (u64* (u64-xor a (u64-shr a 31)) (r/hx "bf58476d1ce4e5b9"))))
+      (u64-and (u64-xor b (u64-shr b 29)) 8191)))
+
+  ;; 64 sessions, first at plain addresses and then at tagged ones.
+  (def check-hash! () -> bool !ffi
+    (k/each (base (list (r/hx "100000") (r/hx "b400000000010000")))
+      (k/times (i 0 64)
+        (let ((st (+ base (fx* i 4096))) (h (fxor (fxshl (fx+ i 1) 15) (fx* i 7))))
+          (k/chk! (cat "hash of session " (str st)) (= (c-hash st h) (hash-of st h)))))))
+
+  ;; Area of the tiles t0 to tasks - 1. A tile that the leaf calls empty must be.
+  (def- area ((g int) (t0 i64) (tasks i64) (acc int)) -> int !ffi
+    (if (fx>= t0 tasks) acc
+      (area g (fx+ t0 1) tasks
+        (k/scope
+          (let* ((o (k/zbuf 40)) (ok (c-tile g 64 t0 o 40)) (at (lambda ((nm str)) -> int (r/field (tile) o nm)))
+                 (rows (- (at "m1") (at "m0"))) (cols (- (at "n1") (at "n0"))))
+            (if (not (fx= ok 0)) (+ acc (* rows cols))
+              (progn (k/chk! "empty tile" (or (<= rows 0) (<= cols 0))) acc)))))))
+
+  ;; Tiles cover each product exactly.
+  (def check-grids! () -> bool !ffi
+    (let ((ms '(13 64 130 257)) (ns '(64 129 300 513)))
+      (k/times (mi 0 4)
+        (k/times (ni 0 4)
+          (k/each (nb '(1 2 7))
+            (k/scope
+              (let* ((m (nth mi ms)) (n (nth ni ns)) (g (r/record (list m n 96 nb 1 1 m n))) (tasks (c-grid g 64 8 (fxand (fx+ mi ni) 1))))
+                (k/chk! "tasks" (and (fx>= tasks 1) (= tasks (* nb (r/field (grid) g "gm") (r/field (grid) g "gn")))))
+                (k/chk! "area of the tiles" (= (area g 0 tasks 0) (* nb m n))))))))))
+
+  ;; Packs both panels of a 13 by 37 matrix, and the last 13 rows of 19 columns for a transposed product.
+  (def check-packing! () -> bool !ffi
+    (k/scope
+      (let ((src (k/f32s (k/listing (lambda ((i i64)) -> any (f64* 0.25 (f64 (fx- (fxmod (fx* i 17) 29) 14)))) 481)))
+            (d (r/out-bytes 3328)) (bt (k/zbuf 3328)))
+        (k/chk! "pack both panels" (fx= (c-pack src 1924 d 3328 (k/i64s '(37 13 0 2)) 32) 0))
+        (r/in-bounds! "pack both panels" d 3328)
+        (k/chk! "pack a padded tail" (fx= (c-tail src 1924 bt 3328 (k/i64s '(13 19 13 2)) 32) 0))))))

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
-;;; Builds and runs one of the pure Alien drivers in this directory. Two suites use it: m18_w10d_cuda_shampoo_cg_fs_test.aln
-;;; next to this directory, and tests/ml/ffi/cuda_leaves/m18_w11_cuda_dist_graph_fs_test.aln.
+;;; Builds and runs one of the pure Alien drivers in this directory. Three suites use it: m18_w10d_cuda_shampoo_cg_fs_test.aln
+;;; and m18_w8d_nccl_tp_ep_fs_test.aln next to this directory, and tests/ml/ffi/cuda_leaves/m18_w11_cuda_dist_graph_fs_test.aln.
 ;;;
 ;;;   run_driver.aln DIR DRIVER TAG run|memcheck CC [FLAG...] --link [OBJECT-OR-FLAG...]
 ;;;   run_driver.aln object SOURCE OBJECT

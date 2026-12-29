@@ -1,0 +1,58 @@
+;;; What the drivers of the multi-GPU headers share: made-up CUDA and NCCL handles, one NCCL group, and calls that fail.
+;;; C types: g_dist_groups g_fallback
+
+(module cuda_graph_drivers.multi_gpu_calls
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (export keep! kept tag! h h! count! refused! group! clear-groups! nccl-api!)
+
+  (extern-c c-strnlen "strnlen" ((text c-ptr) (n u64)) -> u64)
+
+  ;; Keeps an unsigned 64-bit word in tally i, and reads it back. The tallies themselves are signed.
+  (def keep! ((i i64) (v int)) -> int !ffi (progn (k/tally! i (x/s64 v)) v))
+  (def kept ((i i64)) -> int !ffi (let ((v (k/tally i))) (if (< v 0) (+ v 18446744073709551616) v)))
+
+  ;; Tally 1 is the top byte of every handle and device address: 0, or 0xb4 as on ARM64 with tagged pointers.
+  (def tag! ((top i64)) -> int !ffi (keep! 1 (* top 72057594037927936)))
+
+  ;; The handle whose low digits are these.
+  (def h ((digits str)) -> int !ffi (+ (kept 1) (x/hx digits)))
+
+  ;; Ends the driver unless a handle that the runtime passes to a fake function is one of those named here. Only a failure
+  ;; counts as a check, because how often a stream is polled depends on the time.
+  (def h! ((what str) (got int) (known (list str))) -> bool !ffi
+    (or (known? got known) (k/hook-chk! (cat what " " (str got)) nil)))
+  (def- known? ((got int) (known (list str))) -> bool !ffi
+    (and (not (null known)) (or (= got (h (car known))) (known? got (cdr known)))))
+
+  ;; Adds one to tally i.
+  (def count! ((i i64)) -> int !ffi (k/tally! i (+ 1 (k/tally i))))
+
+  ;; The text at p, which must end within n bytes.
+  (def- text ((p int) (n i64)) -> str !ffi (k/chk! "terminated text" (< (c-strnlen p n) n)) (k/cstr-at p n))
+
+  ;; f gets buffers of 64 bytes for an error code and 256 for a message, full of other bytes. It must return false, and
+  ;; leave this code and some message.
+  (def refused! ((what str) (code str) (f (fn (int int) bool !ffi))) -> bool !ffi
+    (k/scope
+      (let ((ec (k/dirty 64 90)) (eb (k/dirty 256 165)))
+        (k/chk! (cat what " fails") (not (f ec eb)))
+        (x/same! (cat "code of " what) (text ec 64) code)
+        (k/chk! (cat "message of " what) (not (equal (text eb 256) ""))))))
+
+  ;; Forgets every process group, and the events that fence their streams.
+  (def clear-groups! () -> int !ffi
+    (ffi-memset (c/global "g_fallback") 0 (c/size "g_fallback"))
+    (ffi-memset (c/global "g_dist_groups") 0 (c/size "g_dist_groups")))
+
+  ;; Group 0 with nothing but the NCCL communicator h("1"), as rank 0 of world. Its owner is null, like that of this thread.
+  (def group! ((world i64)) -> int !ffi
+    (clear-groups!)
+    (c/fields! (c/global "g_dist_groups") "RtDistGroup" ("active" 1) ("is_nccl" 1) ("world_size" world) ("nccl_comm" (h "1"))))
+
+  ;; Aborts of the communicator succeed, and no library is looked up.
+  (def- on-abort ((comm int)) -> i64 !ffi (h! "aborted communicator" comm '("1")) 0)
+  (def nccl-api! () -> int !ffi
+    (c/fields! (c/global "g_nccl_p2p") "RtNcclP2pApi" ("tried" 1) ("cu_tried" 1)
+      ("ncclCommAbort" (ffi-callback on-abort ((comm c-ptr)) -> i32)))))
