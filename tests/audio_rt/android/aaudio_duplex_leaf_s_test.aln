@@ -3,7 +3,7 @@
 ;;; From the repository root:
 ;;; build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/android/aaudio_duplex_leaf_s_test.aln --run main -O2
 
-(import audio_rt_host_helpers :only (compile-aa-duplex-leaf find-tool repo-root))
+(import audio_rt_host_helpers :only (compile-aa-duplex-leaf find-tool repo-root aa-duplex-allow))
 (import sh :as sh)
 (import audio_rt_pool_helpers :only (SubJob Out job pool-check Job pool-by-label result-of))
 (import str :as s)
@@ -114,7 +114,7 @@
           (progn (print (if (equal name "") (s/trim out) (cat "[KILLED] " name " " (s/trim (sub out (len pre) (len out)))))) t)
           (bad (cat "[FAIL] duplex parity (" name ") exit " (str (at r 0)) ": " out (at r 2))))))))
 
-;; Compile each altered source with the same verification as the unmodified leaf.
+;; Compile each altered source with the same verification as the unmodified leaf, naming its mutant on failure.
 (def- check-race-mutants ((root str) (dir str) (target str) (cc str) (src str) (pre str) (xs (list (list str)))) -> bool (!io !fs !exec)
   (all-p
     (lambda ((m (list str))) -> bool
@@ -122,20 +122,13 @@
         (if-some (changed (plant-once src (cadr m) (nth 2 m)))
           (progn (write-file path changed)
                  (if-some (obj (compile-aa-duplex-leaf root dir target path "mutant"))
-                   (check-run cc dir obj (car m) pre) nil))
+                   (check-run cc dir obj (car m) pre)
+                   (bad (cat "[FAIL] duplex object build (" (car m) "): mutant failed to compile"))))
           (bad (cat "[FAIL] nonunique mutation site: " (car m)))))) xs))
 
-;; Match the shared duplex compiler's ABI allowlist for both build and strict object replay.
+;; Reuse the shared duplex compiler's ABI allowlist for both build and strict object replay.
 (def- duplex-options ((target str)) -> (list str)
-  (let ((allow (s/join-nonempty
-                    (list "adsp_s_sh_aa_dup_xrun_step:2:gpr:0"
-                          "adsp_s_sh_copy_u32:5:gpr:0" "adsp_s_sh_aa_dup_cap_finish:8:gpr:0"
-                          "adsp_s_sh_aa_dup_cap_disconn:5:gpr:0" "adsp_s_sh_deinterleave:4:gpr:0"
-                          "adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0" "adsp_s_sh_zero_u32:3:gpr:0"
-                          "adsp_s_sh_interleave:4:gpr:0" "adsp_s_sh_dup_far_finish:7:gpr:0" "adsp_s_sh_aa_validate_cb:3:gpr:0"
-                          "adsp_s_sh_aa_dup_cb_gate:6:gpr:0" "adsp_s_sh_duplex_cfg_ok:5:gpr:0"
-                          "adsp_s_sh_fifo_ok:6:gpr:0" "adsp_s_sh_aa_dup_ctx_init:11:gpr:0") ",")))
-    (list "--target" target "--allow-fp-simd" "--allow-extern-leaf" allow)))
+  (list "--target" target "--allow-fp-simd" "--allow-extern-leaf" (aa-duplex-allow)))
 
 ;; Pool deterministic semantic oracles; race mutants retain their retry loop.
 (def- check-mutants ((root str) (dir str) (target str) (cc str) (src str) (pre str) (xs (list (list str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
@@ -157,7 +150,7 @@
                                      "--emit-header" (sh/path-join (folder m) "adsp_aaudio_duplex_leaf_s.h")
                                      "--emit-mir" (sh/path-join (folder m) "mutant.mir"))) nil))
         (lambda ((m (list str)) (r Out)) -> i64
-          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] duplex object build (" target "): " (at r 1) (at r 2))))) xs)
+          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] duplex object build (" (car m) ") (" target "): " (at r 1) (at r 2))))) xs)
       (pool-check
         (lambda ((m (list str))) -> SubJob
           (job (car m) (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv")
@@ -165,7 +158,7 @@
                                (list "--air-file" (sh/path-join (folder m) "mutant.mir")
                                      "--obj-file" (sh/path-join (folder m) "mutant.o"))) nil))
         (lambda ((m (list str)) (r Out)) -> i64
-          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] duplex object audit (" target "): " (at r 1) (at r 2))))) xs)
+          (if (fx= (at r 0) 0) 0 (error (cat "[FAIL] duplex object audit (" (car m) ") (" target "): " (at r 1) (at r 2))))) xs)
       (pool-check
         (lambda ((m (list str))) -> SubJob
           (job (car m) (list cc (sh/path-join dir "driver.o") (sh/path-join dir "shim.o")

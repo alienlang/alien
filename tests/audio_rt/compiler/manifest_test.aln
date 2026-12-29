@@ -160,10 +160,141 @@
       ((equal (man/json-escape u8b) u8b) "json-escape UTF-8 past the 32 byte boundary")
       ((equal (man/json-escape "\"a\"") "\\\"a\\\"") "json-escape short quotes"))))
 
+
+;; Independent reference escape loop, so a fast-path fault cannot hide behind a shared table.
+(def- ref-escape-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+      (ref-escape-loop s (fx+ i 1) (strbuf-push-str! sb (esc-ref (byte s i))))))
+
+;; Independent RFC 8259 escape of s, built one reference byte at a time.
+(def- ref-escape ((s str)) -> str (ref-escape-loop s 0 (strbuf-new (len s))))
+
+;; Require the fast escaping in man/json-escape to match the independent reference for s.
+(def- req-ref ((s str) (msg str)) -> bool
+  (req (equal (man/json-escape s) (ref-escape s)) (cat msg " len " (str (len s)))))
+
+;; Escape bytes that must change form, plus plain controls for the \u00XX arm.
+(def- escape-bytes () -> (list i64) (list 34 92 10 13 9 8 12 0 1 11 27 31))
+
+;; Check every escape after one fixed prefix, with a tail byte a dropped slice would lose.
+(def- escapes-after-ok ((prefix str) (escs (list i64))) -> bool
+  (if (null escs) t
+      (and (req-ref (cat prefix (byte-str (car escs) 1) "b")
+                    (cat "escape " (str (car escs)) " after " (str (len prefix))))
+           (escapes-after-ok prefix (cdr escs)))))
+
+;; Check every escape after ASCII prefixes that straddle the 32-byte threshold and SWAR words.
+(def- ascii-prefixes-ok ((lens (list i64)) (escs (list i64))) -> bool
+  (if (null lens) t
+      (and (escapes-after-ok (byte-str 97 (car lens)) escs)
+           (ascii-prefixes-ok (cdr lens) escs))))
+
+;; Check every escape after high-byte runs that straddle SWAR words and alignment edges.
+(def- utf8-prefixes-ok ((lens (list i64)) (escs (list i64))) -> bool
+  (if (null lens) t
+      (and (escapes-after-ok (byte-str 195 (car lens)) escs)
+           (utf8-prefixes-ok (cdr lens) escs))))
+
+;; Check every escape after ASCII plus a high-byte run, so the run starts unaligned.
+(def- mix-prefixes-ok ((pairs (list (list i64))) (escs (list i64))) -> bool
+  (if (null pairs) t
+      (let ((p (car pairs)))
+        (and (escapes-after-ok (cat (byte-str 97 (nth 0 p)) (byte-str 169 (nth 1 p))) escs)
+             (mix-prefixes-ok (cdr pairs) escs)))))
+
+;; Check every escape as the final byte of a string of the named total length.
+(def- escapes-at-end ((total i64) (escs (list i64))) -> bool
+  (if (null escs) t
+      (and (req-ref (cat (byte-str 97 (fx- total 1)) (byte-str (car escs) 1))
+                    (cat "escape " (str (car escs)) " as last byte of " (str total)))
+           (escapes-at-end total (cdr escs)))))
+
+;; Check every escape as the last byte across length boundaries around 32 and 64.
+(def- escapes-last-ok ((lens (list i64)) (escs (list i64))) -> bool
+  (if (null lens) t
+      (and (escapes-at-end (car lens) escs) (escapes-last-ok (cdr lens) escs))))
+
+;; Check consecutive escapes of every kind after a long prefix.
+(def- consecutive-ok ((prefix str)) -> bool
+  (req-ref (cat prefix (byte-str 34 1) (byte-str 92 1) (byte-str 10 1) (byte-str 13 1)
+                            (byte-str 9 1) (byte-str 8 1) (byte-str 12 1) (byte-str 0 1) (byte-str 31 1) "x")
+           (cat "consecutive escapes after " (str (len prefix)))))
+
+;; Repeat a literal piece n times, for valid multi-byte UTF-8 runs.
+(def- repeat-loop ((piece str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-loop piece (fx- n 1) (strbuf-push-str! sb piece))))
+
+;; Check long strings without specials keep every byte, including the final slice.
+(def- plain-long-ok ((a i64) (u i64) (b i64)) -> bool
+  (let ((s (cat (byte-str 97 a) (byte-str 195 u) (byte-str 98 b))))
+    (req (equal (man/json-escape s) s) (cat "plain long identity a=" (str a) " u=" (str u) " b=" (str b)))))
+
+;; Pin each named escape literally after a long ASCII prefix, independent of the reference.
+(def- named-escapes-ok () -> bool
+  (bool-cases req
+    ((equal (man/json-escape (cat (byte-str 97 40) (byte-str 13 1) (byte-str 97 4)))
+            (cat (byte-str 97 40) "\\r" (byte-str 97 4))) "long CR literal")
+    ((equal (man/json-escape (cat (byte-str 97 40) (byte-str 9 1) (byte-str 97 4)))
+            (cat (byte-str 97 40) "\\t" (byte-str 97 4))) "long TAB literal")
+    ((equal (man/json-escape (cat (byte-str 97 40) (byte-str 8 1) (byte-str 97 4)))
+            (cat (byte-str 97 40) "\\b" (byte-str 97 4))) "long BS literal")
+    ((equal (man/json-escape (cat (byte-str 97 40) (byte-str 12 1) (byte-str 97 4)))
+            (cat (byte-str 97 40) "\\f" (byte-str 97 4))) "long FF literal")
+    ((equal (man/json-escape (cat (byte-str 97 40) (byte-str 10 1) (byte-str 97 4)))
+            (cat (byte-str 97 40) "\\n" (byte-str 97 4))) "long LF literal")
+    ((equal (man/json-escape (cat (byte-str 97 40) (byte-str 34 1) (byte-str 97 4)))
+            (cat (byte-str 97 40) "\\\"" (byte-str 97 4))) "long quote literal")
+    ((equal (man/json-escape (cat (byte-str 97 40) (byte-str 92 1) (byte-str 97 4)))
+            (cat (byte-str 97 40) "\\\\" (byte-str 97 4))) "long backslash literal")
+    ((equal (man/json-escape (cat (byte-str 195 32) (byte-str 13 1) (byte-str 97 4)))
+            (cat (byte-str 195 32) "\\r" (byte-str 97 4))) "post UTF-8 CR literal")
+    ((equal (man/json-escape (cat (byte-str 195 32) (byte-str 9 1) (byte-str 97 4)))
+            (cat (byte-str 195 32) "\\t" (byte-str 97 4))) "post UTF-8 TAB literal")
+    ((equal (man/json-escape (cat (byte-str 195 32) (byte-str 8 1) (byte-str 97 4)))
+            (cat (byte-str 195 32) "\\b" (byte-str 97 4))) "post UTF-8 BS literal")
+    ((equal (man/json-escape (cat (byte-str 195 32) (byte-str 12 1) (byte-str 97 4)))
+            (cat (byte-str 195 32) "\\f" (byte-str 97 4))) "post UTF-8 FF literal")
+    ((equal (man/json-escape (cat (byte-str 195 40) (byte-str 34 1) (byte-str 97 4)))
+            (cat (byte-str 195 40) "\\\"" (byte-str 97 4))) "post UTF-8 quote literal")))
+
+;; Pin fast-path escapes at length boundaries and long ASCII, UTF-8 and mixed prefixes.
+(def- t-json-escape-fast-paths () -> bool
+  (let ((escs (escape-bytes)))
+    (bool-cases req
+      ((ascii-prefixes-ok (list 0 1 7 8 15 16 31 32 33 39 40 41 64 65) escs)
+       "escapes after ASCII prefixes across 31/32/33 and SWAR words")
+      ((utf8-prefixes-ok (list 8 9 16 17 31 32 33 40 64) escs)
+       "escapes after high-byte runs of 8/16/32 and boundaries")
+      ((mix-prefixes-ok (list (list 1 32) (list 3 16) (list 5 8) (list 7 32) (list 8 16) (list 31 32) (list 32 8))
+       escs) "escapes after unaligned ASCII plus high-byte runs")
+      ((escapes-last-ok (list 31 32 33 39 40 41 64 65 127 128) escs)
+       "single escape as last byte across length boundaries")
+      ((consecutive-ok (byte-str 97 40)) "consecutive escapes after long ASCII")
+      ((consecutive-ok (byte-str 195 32)) "consecutive escapes after long high-byte run")
+      ((consecutive-ok (repeat-loop "é" 16 (strbuf-new 32))) "consecutive escapes after valid UTF-8")
+      ((plain-long-ok 0 0 40) "plain long ASCII identity")
+      ((plain-long-ok 40 0 0) "plain long ASCII leading identity")
+      ((plain-long-ok 40 32 40) "plain long ASCII UTF-8 ASCII identity")
+      ((plain-long-ok 1 33 1) "plain long unaligned identity")
+      ((plain-long-ok 64 64 64) "plain 192-byte identity")
+      ((named-escapes-ok) "named escapes pinned literally in long contexts")
+      ((req-ref (cat (byte-str 97 40) (byte-str 127 1) (byte-str 97 40)) "DEL passthrough in long string")
+       "DEL stays raw in long string")
+      ((req-ref (cat (byte-str 97 63) (byte-str 195 1) (byte-str 97 64)) "single high byte in long ASCII")
+       "single high byte passthrough in long ASCII")
+      ((req-ref (cat (repeat-loop "é" 4 (strbuf-new 8)) (byte-str 13 1) (byte-str 97 40)) "escape after 8-byte valid UTF-8")
+       "escape after 8-byte valid UTF-8 run")
+      ((req-ref (cat (repeat-loop "🎵" 8 (strbuf-new 32)) (byte-str 9 1) (byte-str 97 32)) "escape after 32-byte emoji run")
+       "escape after 32-byte four-byte UTF-8 run")
+      ((req-ref (cat (byte-str 97 16) "é" (byte-str 97 16) "🎵" (byte-str 34 1) (byte-str 97 16)) "mixed valid runs plus quote")
+       "mixed valid UTF-8 runs plus quote")
+      ((req-ref (cat (byte-str 97 32) "é" (byte-str 13 1) (byte-str 8 1) (byte-str 97 32)) "escape pair after boundary UTF-8")
+       "escape pair after boundary UTF-8"))))
+
 ;; Return 0 when all manifest checks pass; a failure stops with its name.
 (def main () -> i64
   (if (and (t-primitives) (t-negatives) (t-wasm-buses) (t-phase3-and-coff) (t-linear-json-escape)
-           (t-json-escape-bytes)
+           (t-json-escape-bytes) (t-json-escape-fast-paths)
            (check-kernels
              (list (list "gain_mix" "adsp_w1_gain_mix" "adsp_w1_gain_mix" "fused")
                    (list "gain_mix_unfused" "adsp_w1_gain_mix" "adsp_w1_gain_mix_unfused" "unfused")

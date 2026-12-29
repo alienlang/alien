@@ -1,6 +1,6 @@
 ;;; Shared helpers for rt_interpose_leaf_s_test.aln.
 (module linux.rt_interpose_leaf_s_core
-  (export assert-true audit-obj check-run compile-driver compile-leaf find-root leaf-syms run-oracle-obj)
+  (export assert-true audit-obj check-run compile-driver compile-leaf compile-leaf-cmd find-root leaf-syms oracle-link-cmd preload-link-cmd run-oracle-obj)
   (import sh :as sh)
   (import str :as s)
   (import bridges.leaf_suite_helpers :only (first-missing alien-s-cmd need! count-p all-p))
@@ -28,10 +28,14 @@
                    (or (not (leaf l)) (and (s/contains l " GLOBAL ") (s/contains l " HIDDEN ")))) lines)
         (count-p leaf lines) -1)))
 
+  ;; Alien-S compile command for one leaf object, with the same hidden, optimized, verified flags as `compile-leaf`.
+  (def compile-leaf-cmd ((root str) (src str) (obj str) (target str) (hdr str)) -> (list str)
+    (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir") target src obj
+      (if (equal hdr "") nil (list "--emit-header" hdr))))
+
   ;; Compile src as Typed Alien-S, writing the generated header when `hdr` isn't "".
   (def compile-leaf ((root str) (src str) (obj str) (target str) (hdr str)) -> (vec any) !exec
-    (sh/exec-cmd (alien-s-cmd root (list "--hidden" "-O2" "--verify-ir") target src obj
-                              (if (equal hdr "") nil (list "--emit-header" hdr))) ""))
+    (sh/exec-cmd (compile-leaf-cmd root src obj target hdr) ""))
 
   ;; A command result that must have succeeded, with the caller's context for a failure.
   (def check-run ((r (vec any)) (what str)) -> i64
@@ -71,9 +75,17 @@
                                                  "--out-obj" (sh/path-join tdir "lookup.o"))) "") "compile Alien lookup adapter")
       obj))
 
+  ;; Link command for the oracle binary that runs against one dispatch object.
+  (def oracle-link-cmd ((cc str) (driver str) (obj str) (bin str)) -> (list str)
+    (list cc "-Wl,-z,defs" driver obj "-ldl" "-pthread" "-o" bin))
+
+  ;; Link command for the preload library that wraps the interposer dispatch leaves.
+  (def preload-link-cmd ((base (list str)) (src str) (tdir str) (so str)) -> (list str)
+    (append base (list src (sh/path-join tdir "lookup.o") "-ldl" "-pthread" "-o" so)))
+
   ;; Link and run the same oracle against one real dispatch object. A link failure cannot kill a mutant.
   (def run-oracle-obj ((cc str) (tdir str) (driver str) (tag str) (obj str)) -> (vec any) !exec
     (let* ((bin (sh/path-join tdir tag))
-           (r (sh/exec-cmd (list cc "-Wl,-z,defs" driver obj "-ldl" "-pthread" "-o" bin) "")))
+           (r (sh/exec-cmd (oracle-link-cmd cc driver obj bin) "")))
       (check-run r (cat "link oracle " tag))
       (sh/exec-env (list (cons "ADSP_TEST_PROBE" nil)) (list bin) ""))))

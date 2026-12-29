@@ -58,8 +58,7 @@
     0))
 
 ;; Mutate and re-pin a copied page so the publish check exercises the HTML policy.
-(def- prepare-html-mutation ((root str) (tdir str) (sdir str) (name str)
-                           (old str) (new str) (needle str) (label str)) -> i64 (!fs !fs-ro !exec !try)
+(def- prepare-html-mutation ((tdir str) (sdir str) (name str) (old str) (new str)) -> i64 (!fs !fs-ro !exec !try)
   (let* ((dir (sh/path-join tdir name))
          (_copy (clone-dir sdir dir))
          (page (sh/path-join dir "index.html"))
@@ -73,14 +72,14 @@
 ;; Retain individual adversarial calls alongside the independent batch rows.
 (def- check-html-mutation ((root str) (tdir str) (sdir str) (name str)
                            (old str) (new str) (needle str) (label str)) -> i64 (!fs !fs-ro !exec !try)
-  (prepare-html-mutation root tdir sdir name old new needle label)
+  (prepare-html-mutation tdir sdir name old new)
   (expect-publish-fail root (sh/path-join tdir name) needle label))
 
 ;; Every HTML mutation row as (name old new needle label).
 (def- check-html-mutations ((root str) (tdir str) (sdir str) (rows (list (vec str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
   ;; Each negative page has its own cloned, re-pinned manifest before any publish check starts.
   (each (lambda ((d (vec str))) -> bool
-          (progn (prepare-html-mutation root tdir sdir (at d 0) (at d 1) (at d 2) (at d 3) (at d 4)) t)) rows)
+          (progn (prepare-html-mutation tdir sdir (at d 0) (at d 1) (at d 2)) t)) rows)
   (pool-check
     (lambda ((d (vec str))) -> SubJob
       (job-in (at d 0) root
