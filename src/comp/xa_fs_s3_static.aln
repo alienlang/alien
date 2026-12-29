@@ -1817,7 +1817,17 @@
            (dsig (if lnk-p nil (xa-fs-s3-dsig-sym lsym sz al cty cnt mut-p))))
       (vec local-nm lsym (cat "xeo_" lsym) sz al mut-p lnk-p dsig t cty cnt))))
 
-;; Scan leaf bodies (`def`/`def-`, skipping parameter lists & return types) and `const-ptr-table` entries for `link-addr`/`link-range`.
+;; Extract value expressions (nth 2) from `let`/`let*` binding list `bs`, skipping binder names and types.
+(def- xa-fs-s3-scan-link-let-vals (bs acc)
+  (if (not (pairp bs))
+    acc
+    (let ((b (car bs)))
+      (xa-fs-s3-scan-link-let-vals (cdr bs)
+        (if (and (pairp b) (fx>= (xa-list-len b) 3)) (cons (nth 2 b) acc) acc)))))
+
+;; Scan leaf bodies (`def`/`def-`, skipping parameter lists & return types) and `const-ptr-table` entries for `link-addr`/`link-range`,
+;; skipping binding positions (`let`/`let*`/`let-mv`/`local-buf`/`slice-sub` binders and precise `field-slice` bindings) so a param or `let` name like `link-addr` never misreads as `(link-addr <sym>)`.
+;; NOTE: `fn`/`lambda`/`def`/`quote`/`extern-c`/`extern-leaf` are NOT binding forms here: a call like `(fn (- (link-addr e) (link-addr s)))` to an `extern-c` named `fn` must scan every arg; only `(field-slice <sym> ...)` with exact 5/6-arity counts as a binding.
 (def- xa-fs-s3-scan-link-body (stk allow-eo-m eom acc)
   (if (null stk)
     (cons acc eom)
@@ -1834,6 +1844,18 @@
                 (r1 (xa-fs-s3-admit-link-sym (symbol-to-string (nth 2 x)) mut-p t allow-eo-m eom acc))
                 (r2 (xa-fs-s3-admit-link-sym (symbol-to-string (nth 3 x)) mut-p t allow-eo-m (cdr r1) (car r1))))
            (xa-fs-s3-scan-link-body rest allow-eo-m (cdr r2) (car r2))))
+        ((or (eq (car x) 'let) (eq (car x) 'let*))
+         (let ((bs (if (pairp (cdr x)) (nth 1 x) nil))
+               (bd (if (and (pairp (cdr x)) (pairp (cdr (cdr x)))) (cdr (cdr x)) nil)))
+           (xa-fs-s3-scan-link-body (xa-append-fast (xa-fs-s3-scan-link-let-vals bs nil) (xa-append-fast bd rest)) allow-eo-m eom acc)))
+        ((eq (car x) 'let-mv)
+         (let ((rhs (if (fx>= (xa-list-len x) 3) (nth 2 x) nil))
+               (bd (if (fx>= (xa-list-len x) 4) (cdr (cdr (cdr x))) nil)))
+           (xa-fs-s3-scan-link-body (cons rhs (xa-append-fast bd rest)) allow-eo-m eom acc)))
+        ((or (eq (car x) 'local-buf) (eq (car x) 'slice-sub))
+         (xa-fs-s3-scan-link-body (xa-append-fast (if (pairp (cdr x)) (cdr (cdr x)) nil) rest) allow-eo-m eom acc))
+        ((and (eq (car x) 'field-slice) (or (xa-air-rt-s-form-p x 5) (xa-air-rt-s-form-p x 6)) (symbolp (nth 1 x)))
+         (xa-fs-s3-scan-link-body (xa-append-fast (cdr (cdr x)) rest) allow-eo-m eom acc))
         (t (xa-fs-s3-scan-link-body (xa-append-fast x rest) allow-eo-m eom acc))))))
 
 (def- xa-fs-s3-scan-link-refs (forms allow-eo-m eom acc)
