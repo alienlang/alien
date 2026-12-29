@@ -1,0 +1,215 @@
+;;; tests/web/openapi_oidc_mods/review.aln -- Adversarial OIDC and OpenAPI review regressions for tests/web/pure/openapi_oidc_test.aln.
+(module openapi_oidc_mods.review
+  (export test-review-oidc test-review-openapi-paths test-review-openapi-utf8 test-review-openapi-names)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import web.html :as html)
+  (import web.openapi :as oa)
+  (import web.oidc :as oidc)
+  (import openapi_oidc_mods.common :only (chk has-p err-p err-has-p ok-p strict-json-object-p iss cid nonce state now hkey hook-key rfc-verifier hs256-raw claims good-claims vcfg verify-hs sign-hs disc-json good-disc good-client make-pad-byte es-verifier hk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Adversarial review regressions (H1, L6, L7: web.oidc)
+  ;; ---------------------------------------------------------------------------
+
+  ;; H1: one webauth verification honoring the 16 KiB cap and 0..300 s leeway; L6: typ allowlist and x5c; L7: ';'
+  ;; endpoint queries and state == nonce.
+  (def test-review-oidc () -> bool
+    (let* ((n (now))
+           (big (sign-hs (claims (iss) "\"client-abc\"" (fx+ n 600) (fx- n 10) (nonce)
+                           (cat ",\"pad\":\"" (make-pad-byte 7000 97 (strbuf-new 7000)) "\""))))
+           (late (sign-hs (claims (iss) "\"client-abc\"" (fx- n 60) (fx- n 200) (nonce) "")))
+           (lw120 (oidc/make-oidcverifycfg (iss) (cid) (nonce) n 120 nil 3600))
+           (hdr (lambda ((h str)) -> str (hs256-raw (hook-key) h (good-claims))))
+           ((good-v oidc/OidcSigVerifier) (lambda ((a str) (k (? str)) (i str) (s str)) -> (res/Result bool str) (es-verifier a k i s)))
+           ((hs-v oidc/OidcSigVerifier) (lambda ((a str) (k (? str)) (i str) (s str)) -> (res/Result bool str)
+                                          (res/Ok (crypto/ct-eq (crypto/hmac-sha256 (hkey) i) s))))
+           (es (list "ES256"))
+           (c (good-client))
+           (mk (lambda ((authz str)) -> (res/Result str str)
+                 (match (oidc/oidc-parse-discovery (disc-json (iss) authz "https://id.example.com/t" "https://id.example.com/k" "")
+                          (iss))
+                   ((res/Err e) (res/Err (cat "DISC: " e)))
+                   ((res/Ok d) (oidc/oidc-build-auth-url c d (state) (nonce) (rfc-verifier)))))))
+      (and
+        (chk "rev-h1-big-token-size" (and (fx> (len big) 9000) (fx<= (len big) (oidc/OIDC-MAX-ID-TOKEN-BYTES))))
+        (chk "rev-h1-big-token-ok" (match (verify-hs big (vcfg))
+                                     ((res/Ok cl) (equal (oidc/oidcidtokenclaims-sub cl) "user-42"))
+                                     ((res/Err e) (error (cat "FAIL: rev-h1-big-token-ok: " e)))))
+        (chk "rev-h1-big-token-hook-parity" (ok-p (oidc/oidc-verify-id-token-with-hook big (list "HS256") hs-v (vcfg))))
+        (chk "rev-h1-leeway-120-ok" (match (verify-hs late lw120)
+                                      ((res/Ok _) t)
+                                      ((res/Err e) (error (cat "FAIL: rev-h1-leeway-120-ok: " e)))))
+        (chk "rev-h1-leeway-30-expired" (err-has-p (verify-hs late (vcfg)) "expired"))
+        (chk "rev-h1-leeway-300-ok" (ok-p (verify-hs late (oidc/make-oidcverifycfg (iss) (cid) (nonce) n 300 nil 3600))))
+        (chk "rev-h1-max-age-still-enforced"
+          (err-p (verify-hs (sign-hs (claims (iss) "\"client-abc\"" (fx+ n 600) (fx- n 7200) (nonce) "")) lw120)))
+        (chk "rev-l6-logout-typ-builtin" (err-has-p (verify-hs (sign-raw-hdr "{\"alg\":\"HS256\",\"typ\":\"logout+jwt\"}") (vcfg))
+                                           "typ"))
+        (chk "rev-l6-logout-typ-hook" (err-has-p (hk (funcall hdr "{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"logout+jwt\"}") es good-v)
+                                        "typ"))
+        (chk "rev-l6-secevent-typ" (err-p (hk (funcall hdr "{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"secevent+jwt\"}") es good-v)))
+        (chk "rev-l6-dpop-typ" (err-p (hk (funcall hdr "{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"dpop+jwt\"}") es good-v)))
+        (chk "rev-l6-app-jwt-typ-ok" (ok-p (hk (funcall hdr "{\"alg\":\"ES256\",\"kid\":\"k1\",\"typ\":\"application/JWT\"}") es good-v)))
+        (chk "rev-l6-no-typ-ok" (ok-p (hk (funcall hdr "{\"alg\":\"ES256\",\"kid\":\"k1\"}") es good-v)))
+        (chk "rev-l6-x5c-hook" (err-has-p (hk (funcall hdr "{\"alg\":\"ES256\",\"kid\":\"k1\",\"x5c\":[\"MIIB\"]}") es good-v)
+                                 "untrusted"))
+        (chk "rev-l6-x5c-builtin" (err-has-p (verify-hs (sign-raw-hdr "{\"alg\":\"HS256\",\"x5c\":[\"MIIB\"]}") (vcfg)) "untrusted"))
+        (chk "rev-l7-semicolon-query" (err-has-p (funcall mk "https://id.example.com/a?prompt=login;redirect_uri=https://evil")
+                                        "conflicts"))
+        (chk "rev-l7-semicolon-only" (err-has-p (funcall mk "https://id.example.com/a?x;y") "conflicts"))
+        (chk "rev-l7-plain-query-still-ok" (ok-p (funcall mk "https://id.example.com/a?prompt=login")))
+        (chk "rev-l7-state-eq-nonce" (err-has-p (oidc/oidc-build-auth-url c (good-disc) (state) (state) (rfc-verifier))
+                                       "state must not be reused")))))
+
+  ;; HS256 JWS over the good claims under an arbitrary protected header.
+  (def- sign-raw-hdr ((h str)) -> str
+    (hs256-raw (hkey) h (good-claims)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Adversarial review regressions (H2, M3, M4, M5, L8, L9: web.openapi)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Minimal spec with one server, one schema list and one route list.
+  (def- mini-spec ((server str) (schemas (list oa/OaSchema)) (routes (list oa/OpenApiRoute))) -> oa/OpenApiSpec
+    (mini-routes (mini-schemas (oa/openapi-add-server (oa/openapi-spec-new "Mini" "1" "") server) schemas) routes))
+
+  ;; Append schemas in order.
+  (def- mini-schemas ((s oa/OpenApiSpec) (xs (list oa/OaSchema))) -> oa/OpenApiSpec
+    (if (null xs) s (mini-schemas (oa/openapi-add-schema s (car xs)) (cdr xs))))
+
+  ;; Append routes in order.
+  (def- mini-routes ((s oa/OpenApiSpec) (xs (list oa/OpenApiRoute))) -> oa/OpenApiSpec
+    (if (null xs) s (mini-routes (oa/openapi-add-route s (car xs)) (cdr xs))))
+
+  ;; Plain GET route with params.
+  (def- get-route ((p str) (op str) (ps (list oa/OaParam))) -> oa/OpenApiRoute
+    (oa/make-openapiroute "GET" p op "" "" ps nil nil nil nil))
+
+  ;; H2: protocol-relative paths are rejected and never emitted; L8: sh-quote control bytes; L9: bigint.
+  (def test-review-openapi-paths () -> bool
+    (let* ((pr (mini-spec "https://api.example.com" nil (list (get-route "//evil.com/steal" "steal" nil))))
+           (pr3 (mini-spec "https://api.example.com" nil (list (get-route "///evil.com/x" "steal3" nil))))
+           (rel (mini-spec "/" nil (list (get-route "/pets" "listPets" nil))))
+           (bad-srv (cat "https://api.example.com/" (bytes-byte 27) "[31m" (bytes-byte 10) "x" (bytes-byte 13) (bytes-byte 0)
+                         (bytes-byte 127) (bytes-byte 255) "y"))
+           (ctl (html/safehtml-bytes (oa/openapi-docs-html (mini-spec bad-srv nil (list (get-route "/pets" "listPets" nil))) "/o")))
+           (bi (mini-spec "https://api.example.com" (list (oa/make-oaschema "bigint" "" nil)) nil)))
+      (and
+        (chk "rev-h2-canonical-collapses" (equal (oa/openapi-canonical-path "//evil.com/steal") "/evil.com/steal"))
+        (chk "rev-h2-canonical-triple" (equal (oa/openapi-canonical-path "///evil.com") "/evil.com"))
+        (chk "rev-h2-canonical-only-slashes" (equal (oa/openapi-canonical-path "//") "/"))
+        (chk "rev-h2-validate-rejects" (err-has-p (oa/openapi-validate pr) "protocol-relative"))
+        (chk "rev-h2-validate-rejects-triple" (err-p (oa/openapi-validate pr3)))
+        (chk "rev-h2-json-no-pr" (and (not (has-p (oa/openapi-spec-json pr) "\"//evil"))
+                                      (has-p (oa/openapi-spec-json pr) "\"/evil.com/steal\"")))
+        (chk "rev-h2-ts-no-pr" (and (not (has-p (oa/openapi-ts-client pr) "\"//"))
+                                    (not (has-p (oa/openapi-ts-client pr3) "\"//"))))
+        (chk "rev-h2-aln-no-pr" (not (has-p (oa/openapi-aln-client pr) "\"//")))
+        (chk "rev-h2-docs-no-pr" (not (has-p (html/safehtml-bytes (oa/openapi-docs-html pr "/o")) "//evil")))
+        (chk "rev-h2-relative-server-no-pr"
+          (let ((h (html/safehtml-bytes (oa/openapi-docs-html rel "/o"))))
+            (and (has-p h "curl -X GET &#x27;/pets&#x27;") (not (has-p h "//pets")))))
+        (chk "rev-l8-no-esc" (not (has-p ctl (bytes-byte 27))))
+        (chk "rev-l8-no-cr-nul" (and (not (has-p ctl (bytes-byte 13))) (not (has-p ctl (bytes-byte 0)))))
+        (chk "rev-l8-no-high" (and (not (has-p ctl (bytes-byte 127))) (not (has-p ctl (bytes-byte 255)))))
+        (chk "rev-l8-replaced" (has-p ctl "curl -X GET &#x27;https://api.example.com/ [31m x    y/pets&#x27;"))
+        (chk "rev-l9-bigint-name" (equal (oa/openapi-schema-name "bigint") "bigint_"))
+        (chk "rev-l9-bigint-case" (equal (oa/openapi-schema-name "BigInt") "BigInt_"))
+        (chk "rev-l9-bigint-ts" (and (has-p (oa/openapi-ts-client bi) "export interface bigint_ {")
+                                     (not (has-p (oa/openapi-ts-client bi) "interface bigint {")))))))
+
+  ;; M3: valid vs invalid UTF-8 field names never emit duplicate JSON keys and fail validation.
+  (def test-review-openapi-utf8 () -> bool
+    (let* ((e-ok (cat (bytes-byte 195) (bytes-byte 169)))
+           (e-bad (bytes-byte 233))
+           (sc (oa/make-oaschema "U" "" (list (oa/make-oafield e-ok (oa/OaString) nil t "")
+                                              (oa/make-oafield e-bad (oa/OaNumber) nil t ""))))
+           (sc-rev (oa/make-oaschema "U" "" (list (oa/make-oafield e-bad (oa/OaString) nil t "")
+                                                  (oa/make-oafield e-ok (oa/OaNumber) nil t ""))))
+           (rt (oa/make-openapiroute "POST" "/u" "postU" "" "" nil "U" nil nil nil))
+           (s (mini-spec "https://api.example.com" (list sc) (list rt)))
+           (s-rev (mini-spec "https://api.example.com" (list sc-rev) (list rt)))
+           (s-good (mini-spec "https://api.example.com" (list (oa/make-oaschema "U" "" (list (oa/make-oafield e-ok (oa/OaString) nil t ""))))
+                     (list rt)))
+           (js (oa/openapi-spec-json s))
+           (ts (oa/openapi-ts-client s))
+           (h (html/safehtml-bytes (oa/openapi-docs-html s "/o"))))
+      (and
+        (chk "rev-m3-json-strict" (strict-json-object-p js))
+        (chk "rev-m3-json-rev-strict" (strict-json-object-p (oa/openapi-spec-json s-rev)))
+        (chk "rev-m3-json-first-wins" (and (has-p js (cat "\"" e-ok "\":{\"type\":\"string\"}")) (not (has-p js "u00e9"))))
+        (chk "rev-m3-required-dedup" (has-p js (cat "\"required\":[\"" e-ok "\"]")))
+        (chk "rev-m3-ts-dedup" (and (has-p ts (cat "\"" e-ok "\": string;")) (not (has-p ts "u00e9"))))
+        (chk "rev-m3-ts-rev-dedup" (not (has-p (oa/openapi-ts-client s-rev) (cat "\"" e-ok "\""))))
+        (chk "rev-m3-example-dedup" (and (has-p h "-d &#x27;{&quot;  &quot;:&quot;string&quot;}&#x27;") (not (has-p h "u00e9"))))
+        (chk "rev-m3-validate-invalid-utf8" (err-has-p (oa/openapi-validate s) "UTF-8"))
+        (chk "rev-m3-validate-invalid-utf8-first" (err-has-p (oa/openapi-validate s-rev) "UTF-8"))
+        (chk "rev-m3-validate-valid-utf8-ok" (ok-p (oa/openapi-validate s-good))))))
+
+  ;; M4: same-name params across locations get distinct TS keys; M5: op names never shadow struct accessors.
+  (def test-review-openapi-names () -> bool
+    (let* ((ps (list (oa/make-oaparam "id" (oa/InPath) (oa/OaString) t "")
+                     (oa/make-oaparam "id" (oa/InQuery) (oa/OaInteger) nil "")
+                     (oa/make-oaparam "id" (oa/InHeader) (oa/OaBoolean) nil "")
+                     (oa/make-oaparam "id_query" (oa/InQuery) (oa/OaString) nil "")))
+           (s4 (mini-spec "https://api.example.com" nil (list (get-route "/items/{id}" "getItem" ps))))
+           (ts (oa/openapi-ts-client s4))
+           (s5 (mini-spec "https://api.example.com"
+                 (list (oa/make-oaschema "GetPet" "" (list (oa/make-oafield "request" (oa/OaString) nil t "")
+                                                          (oa/make-oafield "parse" (oa/OaString) nil t ""))))
+                 (list (get-route "/gp" "getpet" nil) (get-route "/gp2" "GETPET" nil))))
+           (al (oa/openapi-aln-client s5)))
+      (and
+        (chk "rev-m4-validate-ok" (ok-p (oa/openapi-validate s4)))
+        (chk "rev-m4-ts-type" (has-p ts "params: { \"id\": string; \"id_query\"?: number; \"id_header\"?: boolean; \"id_query_query\"?: string }"))
+        (chk "rev-m4-ts-path" (has-p ts "\"/items/\" + this.encodePathParam(params[\"id\"])"))
+        (chk "rev-m4-ts-query" (has-p ts "query.set(\"id\", String(params[\"id_query\"]));"))
+        (chk "rev-m4-ts-header" (has-p ts "headers[\"id\"] = String(params[\"id_header\"]);"))
+        (chk "rev-m4-ts-literal" (has-p ts "query.set(\"id_query\", String(params[\"id_query_query\"]));"))
+        (chk "rev-m4-ts-no-dup-prop" (not (has-p ts "\"id\"?:")))
+        (chk "rev-m5-accessor-export" (has-p al "GetPet make-getpet getpet-request getpet-parse"))
+        (chk "rev-m5-no-shadow" (and (not (has-p al "(def getpet-request ")) (not (has-p al "(def getpet-parse "))))
+        (chk "rev-m5-renamed" (and (has-p al "(def getpet_2-request ((c ApiClient)) -> ApiRequest")
+                                   (has-p al "getpet_2-request getpet_2-parse")))
+        (chk "rev-m5-second-unique" (has-p al "(def getpet_3-request ((c ApiClient)) -> ApiRequest"))
+        (test-review-openapi-aln-collisions))))
+
+  ;; A-L2: generated Alien client disambiguates intra-struct getter/with-setter collisions and cross-struct make-* collisions.
+  (def- test-review-openapi-aln-collisions () -> bool
+    (let* ((s1 (mini-spec "https://api.example.com"
+                 (list (oa/make-oaschema "Bag" "" (list (oa/make-oafield "with_x" (oa/OaString) nil t "")
+                                                        (oa/make-oafield "x_f" (oa/OaString) nil t "")))
+                       (oa/make-oaschema "BagRev" "" (list (oa/make-oafield "x_f" (oa/OaString) nil t "")
+                                                           (oa/make-oafield "with_x" (oa/OaString) nil t "")))
+                       (oa/make-oaschema "Make" "" (list (oa/make-oafield "x" (oa/OaString) nil t "")))
+                       (oa/make-oaschema "X" "" (list (oa/make-oafield "v" (oa/OaString) nil t ""))))
+                 (list (get-route "/ok" "ok" nil))))
+           (a1 (oa/openapi-aln-client s1))
+           (s2 (mini-spec "https://api.example.com"
+                 (list (oa/make-oaschema "Y" "" (list (oa/make-oafield "v" (oa/OaString) nil t "")))
+                       (oa/make-oaschema "Make" "" (list (oa/make-oafield "y" (oa/OaString) nil t ""))))
+                 (list (get-route "/ok" "ok" nil))))
+           (a2 (oa/openapi-aln-client s2))
+           (s3 (mini-spec "https://api.example.com"
+                 (list (oa/make-oaschema "Make" "" (list (oa/make-oafield "make" (oa/OaString) nil t ""))))
+                 (list (get-route "/ok" "ok" nil))))
+           (a3 (oa/openapi-aln-client s3))
+           (s4 (mini-spec "https://api.example.com"
+                 (list (oa/make-oaschema "Make" "" (list (oa/make-oafield "apiclient" (oa/OaString) nil t ""))))
+                 (list (get-route "/ok" "ok" nil))))
+           (a4 (oa/openapi-aln-client s4)))
+      (and
+        (chk "a-l2-with-x-vs-x-f"
+          (and (has-p a1 "Bag make-bag bag-with-x-f bag-x-f_2")
+               (not (has-p a1 "bag-x-f "))
+               (has-p a1 "(with-x-f str)") (has-p a1 "(x-f_2 str)")))
+        (chk "a-l2-x-f-vs-with-x"
+          (and (has-p a1 "BagRev make-bagrev bagrev-x-f bagrev-with-x-f_2")
+               (has-p a1 "(x-f str)") (has-p a1 "(with-x-f_2 str)")))
+        (chk "a-l2-make-x-then-X" (and (has-p a1 "(struct Make") (has-p a1 "make-x") (has-p a1 "(struct X_2") (has-p a1 "make-x_2")))
+        (chk "a-l2-Y-then-make-y" (and (has-p a2 "(struct Y") (has-p a2 "make-y") (has-p a2 "(struct Make_2") (has-p a2 "make_2-y")))
+        (chk "a-l2-make-self-field" (and (has-p a3 "(struct Make_2") (has-p a3 "make-make_2") (has-p a3 "make_2-make")))
+        (chk "a-l2-make-apiclient-prelude" (and (has-p a4 "(struct Make_2") (has-p a4 "make_2-apiclient"))))))
+
+)

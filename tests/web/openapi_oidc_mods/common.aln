@@ -1,0 +1,139 @@
+;;; tests/web/openapi_oidc_mods/common.aln -- Shared fixtures and helpers for tests/web/pure/openapi_oidc_test.aln.
+(module openapi_oidc_mods.common
+  (export chk has-p err-p err-has-p ok-p ok-str strict-json-object-p iss cid nonce state now hkey hook-key rfc-verifier b64 hs256-raw claims good-claims vcfg verify-hs sign-hs sign-raw disc-json good-disc-json good-disc good-client make-pad-byte mk-rep-str es-verifier hk)
+  (import result :as res)
+  (import json :as json)
+  (import crypto :as crypto)
+  (import webauth :as webauth)
+  (import web.oidc :as oidc)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared helpers & fixtures
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fail loudly with label if ok is nil.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "FAIL: " label))))
+
+  ;; True iff needle occurs in hay.
+  (def has-p ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; True iff r is an Err.
+  (def (err-p a) ((r (res/Result a str))) -> bool
+    (match r ((res/Err _) t) (_ nil)))
+
+  ;; True iff r is an Err whose message contains needle.
+  (def (err-has-p a) ((r (res/Result a str)) (needle str)) -> bool
+    (match r ((res/Err e) (has-p e needle)) (_ nil)))
+
+  ;; True iff r is Ok.
+  (def (ok-p a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) t) (_ nil)))
+
+  ;; Unwrap an Ok string or fail with the error.
+  (def ok-str ((label str) (r (res/Result str str))) -> str
+    (match r ((res/Ok s) s) ((res/Err e) (error (cat "FAIL: " label ": " e)))))
+
+  ;; True iff s parses with json/parse-unique as an object.
+  (def strict-json-object-p ((s str)) -> bool
+    (let ((p (json/parse-unique s)))
+      (and (car p) (mapp (cdr p)))))
+
+  ;; Expected provider issuer.
+  (def iss () -> str "https://id.example.com")
+
+  ;; Registered client_id.
+  (def cid () -> str "client-abc")
+
+  ;; Expected ID Token nonce.
+  (def nonce () -> str "n-0123456789abcdef")
+
+  ;; Expected callback state.
+  (def state () -> str "s-0123456789abcdefXYZ")
+
+  ;; Trusted wall-clock time.
+  (def now () -> i64 1700000000)
+
+  ;; 32-byte HS256 key.
+  (def hkey () -> str "0123456789abcdef0123456789abcdef")
+
+  ;; Stand-in key of the simulated asymmetric hook verifier.
+  (def hook-key () -> str "hook-secret-key-0123456789abcdef!!")
+
+  ;; RFC 7636 Appendix B code_verifier.
+  (def rfc-verifier () -> str "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+
+  ;; Base64url (no padding) of s.
+  (def b64 ((s str)) -> str
+    (crypto/base64url-nopad-encode s))
+
+  ;; Compact JWS with an HMAC-SHA256 signature over an arbitrary header (for forged-header tests).
+  (def hs256-raw ((key str) (hdr str) (payload str)) -> str
+    (let ((inp (cat (b64 hdr) "." (b64 payload))))
+      (cat inp "." (b64 (crypto/hmac-sha256 key inp)))))
+
+  ;; Standard ID Token claims JSON with an extra raw JSON suffix.
+  (def claims ((issuer str) (aud-json str) (exp i64) (iat i64) (nonce-v str) (extra str)) -> str
+    (cat "{\"iss\":" (json/quote-str issuer) ",\"sub\":\"user-42\",\"aud\":" aud-json ",\"exp\":" (str exp)
+         ",\"iat\":" (str iat) ",\"nonce\":" (json/quote-str nonce-v) extra "}"))
+
+  ;; Valid claims for the default fixtures.
+  (def good-claims () -> str
+    (claims (iss) "\"client-abc\"" (fx+ (now) 600) (fx- (now) 10) (nonce) ""))
+
+  ;; Default verification policy (30 s leeway, no max_age, 1 h iat window).
+  (def vcfg () -> oidc/OidcVerifyCfg
+    (oidc/make-oidcverifycfg (iss) (cid) (nonce) (now) 30 nil 3600))
+
+  ;; Verify an HS256 ID Token with the built-in pinned path.
+  (def verify-hs ((tok str) (cfg oidc/OidcVerifyCfg)) -> (res/Result oidc/OidcIdTokenClaims str)
+    (oidc/oidc-verify-id-token tok (oidc/OidcKeyHs256 (hkey)) cfg))
+
+  ;; Sign claims with HS256 through webauth.
+  (def sign-hs ((payload str)) -> str
+    (ok-str "sign-hs256" (webauth/jwt-sign-hs256 (hkey) payload)))
+
+  ;; Sign arbitrary (possibly malformed) claims with HS256 under the standard header.
+  (def sign-raw ((payload str)) -> str
+    (hs256-raw (hkey) "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" payload))
+
+  ;; Minimal valid discovery JSON with extra raw members.
+  (def disc-json ((issuer str) (authz str) (tok str) (jwks str) (extra str)) -> str
+    (cat "{\"issuer\":" (json/quote-str issuer) ",\"authorization_endpoint\":" (json/quote-str authz)
+         ",\"token_endpoint\":" (json/quote-str tok) ",\"jwks_uri\":" (json/quote-str jwks) extra "}"))
+
+  ;; A good discovery document.
+  (def good-disc-json () -> str
+    (disc-json (iss) "https://id.example.com/authorize" "https://id.example.com/token" "https://id.example.com/jwks"
+      ",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"]"))
+
+  ;; Parsed good discovery.
+  (def good-disc () -> oidc/OidcDiscovery
+    (match (oidc/oidc-parse-discovery (good-disc-json) (iss))
+      ((res/Ok d) d)
+      ((res/Err e) (error (cat "FAIL: good-disc: " e)))))
+
+  ;; Validated client registration.
+  (def good-client () -> oidc/OidcClientCfg
+    (match (oidc/oidc-client-cfg-build (cid) "https://app.example.com/cb" (list "profile" "email"))
+      ((res/Ok c) c)
+      ((res/Err e) (error (cat "FAIL: good-client: " e)))))
+
+  ;; n copies of byte b.
+  (def make-pad-byte ((n i64) (b i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (make-pad-byte (fx- n 1) b (strbuf-push-byte! sb b))))
+  ;; Simulated asymmetric verifier: accepts only ES256 with kid k1 and an HMAC tag standing in for the signature.
+  (def es-verifier ((alg str) (kid (? str)) (input str) (sig str)) -> (res/Result bool str)
+    (cond
+      ((not (equal alg "ES256")) (res/Err "unexpected alg"))
+      ((not (equal kid "k1")) (res/Err "unknown kid"))
+      (t (res/Ok (crypto/ct-eq (crypto/hmac-sha256 (hook-key) input) sig)))))
+
+  ;; Hook verification under the default policy.
+  (def hk ((tk str) (algs (list str)) (vf oidc/OidcSigVerifier)) -> (res/Result oidc/OidcIdTokenClaims str)
+    (oidc/oidc-verify-id-token-with-hook tk algs vf (vcfg)))
+  ;; Build a repeated string of n copies of s using !strbuf for large-input regression tests.
+  (def mk-rep-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (mk-rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+)

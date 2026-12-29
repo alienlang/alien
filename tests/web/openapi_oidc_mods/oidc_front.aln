@@ -1,0 +1,224 @@
+;;; tests/web/openapi_oidc_mods/oidc_front.aln -- OIDC discovery, auth request, callback and token checks for tests/web/pure/openapi_oidc_test.aln.
+(module openapi_oidc_mods.oidc_front
+  (export test-discovery test-discovery-loopback test-client-cfg test-auth-url test-auth-url-query test-callback test-token-resp)
+  (import result :as res)
+  (import json :as json)
+  (import webauth :as webauth)
+  (import web.oidc :as oidc)
+  (import openapi_oidc_mods.common :only (chk has-p err-p err-has-p ok-p ok-str iss cid nonce state rfc-verifier good-claims sign-hs disc-json good-disc-json good-disc good-client make-pad-byte))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. OIDC discovery: strict JSON, exact issuer, https-only endpoints
+  ;; ---------------------------------------------------------------------------
+
+  ;; Discovery parsing and mix-up / downgrade / URL smuggling rejection.
+  (def test-discovery () -> bool
+    (let ((d (good-disc))
+          (bad (lambda ((j str)) -> bool (err-p (oidc/oidc-parse-discovery j (iss)))))
+          (ep "https://id.example.com/e"))
+      (and
+        (chk "disc-ok-issuer" (equal (oidc/oidcdiscovery-issuer d) (iss)))
+        (chk "disc-ok-token" (equal (oidc/oidcdiscovery-token-endpoint d) "https://id.example.com/token"))
+        (chk "disc-ok-s256" (equal (oidc/oidcdiscovery-code-challenge-methods d) (list "S256")))
+        (chk "disc-issuer-mixup" (err-has-p (oidc/oidc-parse-discovery (disc-json "https://evil.example.com" ep ep ep "") (iss))
+                                   "mix-up"))
+        (chk "disc-issuer-trailing-slash" (funcall bad (disc-json "https://id.example.com/" ep ep ep "")))
+        (chk "disc-issuer-case" (funcall bad (disc-json "https://ID.example.com" ep ep ep "")))
+        (chk "disc-http-token-downgrade" (err-has-p (oidc/oidc-parse-discovery (disc-json (iss) ep "http://id.example.com/t" ep "")
+                                                      (iss))
+                                           "https"))
+        (chk "disc-http-authz-downgrade" (funcall bad (disc-json (iss) "http://id.example.com/a" ep ep "")))
+        (chk "disc-http-jwks-downgrade" (funcall bad (disc-json (iss) ep ep "http://id.example.com/jwks" "")))
+        (chk "disc-javascript-authz" (funcall bad (disc-json (iss) "javascript:alert(1)" ep ep "")))
+        (chk "disc-data-uri" (funcall bad (disc-json (iss) "data:text/html,x" ep ep "")))
+        (chk "disc-protocol-relative" (funcall bad (disc-json (iss) "//evil.example.com/a" ep ep "")))
+        (chk "disc-userinfo" (funcall bad (disc-json (iss) "https://id.example.com@evil.example.com/a" ep ep "")))
+        (chk "disc-backslash" (funcall bad (disc-json (iss) "https://evil.example.com\\@id.example.com/a" ep ep "")))
+        (chk "disc-control-byte" (funcall bad (disc-json (iss) (cat "https://id.example.com/a" (bytes-byte 10)) ep ep "")))
+        (chk "disc-space" (funcall bad (disc-json (iss) "https://id.example.com/a b" ep ep "")))
+        (chk "disc-fragment" (funcall bad (disc-json (iss) "https://id.example.com/a#x" ep ep "")))
+        (chk "disc-duplicate-issuer-key"
+          (err-has-p (oidc/oidc-parse-discovery (cat "{\"issuer\":\"https://evil.example.com\","
+                                                  (sub (good-disc-json) 1 (len (good-disc-json))))
+                       (iss))
+            "duplicate"))
+        (chk "disc-duplicate-endpoint-key"
+          (funcall bad (disc-json (iss) ep ep ep ",\"token_endpoint\":\"https://evil.example.com/t\"")))
+        (chk "disc-not-object" (funcall bad "[\"https://id.example.com\"]"))
+        (chk "disc-not-json" (funcall bad "{\"issuer\":"))
+        (chk "disc-missing-jwks" (funcall bad (cat "{\"issuer\":\"https://id.example.com\",\"authorization_endpoint\":\"" ep
+                                                "\",\"token_endpoint\":\"" ep "\"}")))
+        (chk "disc-issuer-not-string" (funcall bad "{\"issuer\":42}"))
+        (chk "disc-pkce-plain-only" (err-has-p (oidc/oidc-parse-discovery
+                                                 (disc-json (iss) ep ep ep ",\"code_challenge_methods_supported\":[\"plain\"]")
+                                                 (iss))
+                                      "S256"))
+        (chk "disc-no-code-flow" (funcall bad (disc-json (iss) ep ep ep ",\"response_types_supported\":[\"token\"]")))
+        (chk "disc-bad-array" (funcall bad (disc-json (iss) ep ep ep ",\"scopes_supported\":[\"openid\",7]")))
+        (chk "disc-expected-http-issuer" (err-p (oidc/oidc-parse-discovery (disc-json "http://id.example.com" ep ep ep "")
+                                                  "http://id.example.com")))
+        (chk "disc-oversized" (funcall bad (cat (good-disc-json) (make-pad 70000 (strbuf-new 70000))))))))
+
+  ;; n spaces.
+  (def- make-pad ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (make-pad (fx- n 1) (strbuf-push-byte! sb 32))))
+
+  ;; Loopback-only http:// opt-in for local test providers.
+  (def test-discovery-loopback () -> bool
+    (let* ((li "http://127.0.0.1:8080")
+           (lj (disc-json li "http://127.0.0.1:8080/a" "http://127.0.0.1:8080/t" "http://127.0.0.1:8080/k" ""))
+           (cfg (oidc/make-oidcprovidercfg li t)))
+      (and
+        (chk "disc-loopback-flag-ok" (ok-p (oidc/oidc-parse-discovery-cfg lj cfg)))
+        (chk "disc-loopback-default-strict" (err-p (oidc/oidc-parse-discovery lj li)))
+        (chk "disc-loopback-flag-not-remote"
+          (err-p (oidc/oidc-parse-discovery-cfg (disc-json li "http://evil.example.com/a" "http://127.0.0.1:8080/t"
+                                                  "http://127.0.0.1:8080/k" "")
+                   cfg)))
+        (chk "disc-iss-param-flag"
+          (oidc/oidcdiscovery-iss-param-supported
+            (match (oidc/oidc-parse-discovery (disc-json (iss) "https://id.example.com/a" "https://id.example.com/t"
+                                                "https://id.example.com/k"
+                                                ",\"authorization_response_iss_parameter_supported\":true")
+                     (iss))
+              ((res/Ok d) d)
+              ((res/Err e) (error e))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Authorization request (PKCE S256)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Client registration validation.
+  (def test-client-cfg () -> bool
+    (let ((c (good-client)))
+      (and
+        (chk "client-openid-added" (equal (oidc/oidcclientcfg-scopes c) (list "openid" "profile" "email")))
+        (chk "client-redirect-http-remote" (err-p (oidc/oidc-client-cfg-build (cid) "http://app.example.com/cb" nil)))
+        (chk "client-redirect-loopback-native-ok" (ok-p (oidc/oidc-client-cfg-build (cid) "http://127.0.0.1:53111/cb" nil)))
+        (chk "client-redirect-fragment" (err-p (oidc/oidc-client-cfg-build (cid) "https://app.example.com/cb#x" nil)))
+        (chk "client-redirect-javascript" (err-p (oidc/oidc-client-cfg-build (cid) "javascript:alert(1)" nil)))
+        (chk "client-id-space" (err-p (oidc/oidc-client-cfg-build "client abc" "https://app.example.com/cb" nil)))
+        (chk "client-id-empty" (err-p (oidc/oidc-client-cfg-build "" "https://app.example.com/cb" nil)))
+        (chk "client-scope-injection" (err-p (oidc/oidc-client-cfg-build (cid) "https://app.example.com/cb"
+                                               (list "openid\" evil"))))
+        (chk "client-scope-space" (err-p (oidc/oidc-client-cfg-build (cid) "https://app.example.com/cb" (list "a b")))))))
+
+  ;; Authorization URL construction and input validation.
+  (def test-auth-url () -> bool
+    (let* ((c (good-client))
+           (d (good-disc))
+           (u (ok-str "auth-url" (oidc/oidc-build-auth-url c d (state) (nonce) (rfc-verifier))))
+           (bad (lambda ((st str) (nc str) (pv str)) -> bool (err-p (oidc/oidc-build-auth-url c d st nc pv)))))
+      (and
+        (chk "auth-url-prefix" (has-p u "https://id.example.com/authorize?response_type=code&client_id=client-abc"))
+        (chk "auth-url-rfc7636-challenge" (has-p u "&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"))
+        (chk "auth-url-s256" (has-p u "&code_challenge_method=S256"))
+        (chk "auth-url-redirect-encoded" (has-p u "redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb"))
+        (chk "auth-url-scope-encoded" (has-p u "scope=openid%20profile%20email"))
+        (chk "auth-url-state" (has-p u (cat "&state=" (state))))
+        (chk "auth-url-nonce" (has-p u (cat "&nonce=" (nonce))))
+        (chk "auth-url-no-verifier-leak" (not (has-p u (rfc-verifier))))
+        (chk "auth-url-parses" (ok-p (webauth/url-parse u)))
+        (chk "auth-state-short" (funcall bad "short-state" (nonce) (rfc-verifier)))
+        (chk "auth-state-bad-char" (funcall bad "s-0123456789abcdef&x=1" (nonce) (rfc-verifier)))
+        (chk "auth-nonce-short" (funcall bad (state) "n-123" (rfc-verifier)))
+        (chk "auth-nonce-bad-char" (funcall bad (state) "n-0123456789abcdef<" (rfc-verifier)))
+        (chk "auth-pkce-short" (funcall bad (state) (nonce) "too-short-verifier"))
+        (chk "auth-pkce-bad-char" (funcall bad (state) (nonce) (cat (sub (rfc-verifier) 0 42) "+")))
+        (chk "auth-pkce-equals-state" (funcall bad (rfc-verifier) (nonce) (rfc-verifier)))
+        (chk "auth-pkce-equals-nonce" (funcall bad (state) (rfc-verifier) (rfc-verifier))))))
+
+  ;; Authorization endpoints that already carry a query.
+  (def test-auth-url-query () -> bool
+    (let* ((c (good-client))
+           (mk (lambda ((authz str)) -> (res/Result str str)
+                 (match (oidc/oidc-parse-discovery (disc-json (iss) authz "https://id.example.com/t" "https://id.example.com/k" "")
+                          (iss))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok d) (oidc/oidc-build-auth-url c d (state) (nonce) (rfc-verifier)))))))
+      (and
+        (chk "auth-endpoint-query-append" (has-p (ok-str "q" (funcall mk "https://id.example.com/a?prompt=login"))
+                                            "/a?prompt=login&response_type=code"))
+        (chk "auth-endpoint-query-smuggle-client-id" (err-p (funcall mk "https://id.example.com/a?client_id=evil")))
+        (chk "auth-endpoint-query-smuggle-redirect" (err-p (funcall mk "https://id.example.com/a?redirect_uri=https%3A%2F%2Fevil")))
+        (chk "auth-endpoint-query-smuggle-challenge" (err-p (funcall mk "https://id.example.com/a?code_challenge_method=plain"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Callback (authorization response)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strict callback parsing, constant-time state check, duplicate rejection, error surfacing and RFC 9207 iss.
+  (def test-callback () -> bool
+    (let* ((st (state))
+           (cb (lambda ((q str)) -> (res/Result oidc/OidcCallback str) (oidc/oidc-validate-callback q st)))
+           (ok (match (funcall cb (cat "?code=abc123&state=" st "&session_state=x")) ((res/Ok c) c) ((res/Err e) (error e))))
+           (disc-iss (match (oidc/oidc-parse-discovery (disc-json (iss) "https://id.example.com/a" "https://id.example.com/t"
+                                                         "https://id.example.com/k"
+                                                         ",\"authorization_response_iss_parameter_supported\":true")
+                              (iss))
+                       ((res/Ok d) d)
+                       ((res/Err e) (error e)))))
+      (and
+        (chk "cb-ok-code" (equal (oidc/oidccallback-code ok) "abc123"))
+        (chk "cb-ok-state" (equal (oidc/oidccallback-state ok) st))
+        (chk "cb-no-leading-qmark" (ok-p (funcall cb (cat "code=abc&state=" st))))
+        (chk "cb-wrong-state" (err-has-p (funcall cb "code=abc&state=s-0123456789abcdefXYY") "state mismatch"))
+        (chk "cb-state-prefix" (err-p (funcall cb (cat "code=abc&state=" (sub st 0 16)))))
+        (chk "cb-missing-state" (err-has-p (funcall cb "code=abc") "missing"))
+        (chk "cb-duplicate-state" (err-has-p (funcall cb (cat "code=abc&state=" st "&state=" st)) "duplicate"))
+        (chk "cb-duplicate-code" (err-has-p (funcall cb (cat "code=abc&code=evil&state=" st)) "duplicate"))
+        (chk "cb-missing-code" (err-p (funcall cb (cat "state=" st))))
+        (chk "cb-empty-code" (err-p (funcall cb (cat "code=&state=" st))))
+        (chk "cb-bare-code" (err-p (funcall cb (cat "code&state=" st))))
+        (chk "cb-malformed-pct" (err-p (funcall cb (cat "code=%zz&state=" st))))
+        (chk "cb-error-surfaced"
+          (err-has-p (funcall cb (cat "error=access_denied&error_description=User%20said%20%3Cscript%3Eno&state=" st))
+            "access_denied: User said ?script?no"))
+        (chk "cb-error-needs-state" (err-has-p (funcall cb "error=access_denied&state=s-forged-state-000000") "state mismatch"))
+        (chk "cb-expected-state-empty" (err-p (oidc/oidc-validate-callback (cat "code=abc&state=") "")))
+        (chk "cb-iss-match" (ok-p (oidc/oidc-validate-callback-disc (cat "code=abc&state=" st "&iss=https%3A%2F%2Fid.example.com")
+                                    st (good-disc))))
+        (chk "cb-iss-mixup" (err-has-p (oidc/oidc-validate-callback-disc
+                                         (cat "code=abc&state=" st "&iss=https%3A%2F%2Fevil.example.com") st (good-disc))
+                              "mix-up"))
+        (chk "cb-iss-required" (err-p (oidc/oidc-validate-callback-disc (cat "code=abc&state=" st) st disc-iss)))
+        (chk "cb-iss-optional" (ok-p (oidc/oidc-validate-callback-disc (cat "code=abc&state=" st) st (good-disc)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Token endpoint response
+  ;; ---------------------------------------------------------------------------
+
+  ;; Strict token response parsing.
+  (def test-token-resp () -> bool
+    (let* ((idt (sign-hs (good-claims)))
+           (body (lambda ((extra str)) -> str
+                   (cat "{\"access_token\":\"at-123\",\"token_type\":\"Bearer\",\"id_token\":" (json/quote-str idt) extra "}")))
+           (ok (match (oidc/oidc-parse-token-response (funcall body ",\"expires_in\":3600,\"refresh_token\":\"rt-1\",\"scope\":\"openid email\""))
+                 ((res/Ok r) r)
+                 ((res/Err e) (error e)))))
+      (and
+        (chk "tok-ok-access" (equal (oidc/oidctokenresp-access-token ok) "at-123"))
+        (chk "tok-ok-expires" (equal (oidc/oidctokenresp-expires-in ok) 3600))
+        (chk "tok-ok-refresh" (equal (oidc/oidctokenresp-refresh-token ok) "rt-1"))
+        (chk "tok-ok-scope" (equal (oidc/oidctokenresp-scope ok) "openid email"))
+        (chk "tok-ok-id-token" (equal (oidc/oidctokenresp-id-token ok) idt))
+        (chk "tok-bearer-lowercase" (ok-p (oidc/oidc-parse-token-response
+                                            (cat "{\"access_token\":\"a\",\"token_type\":\"bearer\",\"id_token\":" (json/quote-str idt) "}"))))
+        (chk "tok-type-mac" (err-p (oidc/oidc-parse-token-response
+                                     (cat "{\"access_token\":\"a\",\"token_type\":\"mac\",\"id_token\":" (json/quote-str idt) "}"))))
+        (chk "tok-duplicate-id-token" (err-has-p (oidc/oidc-parse-token-response (funcall body ",\"id_token\":\"x.y.z\"")) "duplicate"))
+        (chk "tok-missing-id-token" (err-p (oidc/oidc-parse-token-response "{\"access_token\":\"a\",\"token_type\":\"Bearer\"}")))
+        (chk "tok-expires-string" (err-p (oidc/oidc-parse-token-response (funcall body ",\"expires_in\":\"3600\""))))
+        (chk "tok-expires-negative" (err-p (oidc/oidc-parse-token-response (funcall body ",\"expires_in\":-5"))))
+        (chk "tok-refresh-number" (err-p (oidc/oidc-parse-token-response (funcall body ",\"refresh_token\":7"))))
+        (chk "tok-access-control-char" (err-p (oidc/oidc-parse-token-response
+                                                (cat "{\"access_token\":\"a\\nb\",\"token_type\":\"Bearer\",\"id_token\":"
+                                                     (json/quote-str idt) "}"))))
+        (chk "tok-error-object" (err-has-p (oidc/oidc-parse-token-response
+                                             "{\"error\":\"invalid_grant\",\"error_description\":\"<b>bad</b> code\"}")
+                                  "invalid_grant: ?b?bad?/b? code"))
+        (chk "tok-oversized-id-token" (err-p (oidc/oidc-parse-token-response
+                                               (cat "{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"id_token\":\""
+                                                    (make-pad-byte 16400 97 (strbuf-new 16400)) "\"}")))))))
+
+)

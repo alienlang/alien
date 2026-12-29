@@ -1,0 +1,219 @@
+;;; tests/web/openapi_oidc_mods/openapi.aln -- OpenAPI 3.1 JSON, escape, TS, Alien and HTML checks for tests/web/pure/openapi_oidc_test.aln.
+(module openapi_oidc_mods.openapi
+  (export test-openapi-json test-openapi-escape test-openapi-ts test-openapi-aln test-openapi-html test-openapi-validate)
+  (import result :as res)
+  (import json :as json)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.rpc_dsl :as rpc)
+  (import web.openapi :as oa)
+  (import openapi_oidc_mods.common :only (chk has-p err-p err-has-p ok-p strict-json-object-p))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. OpenAPI 3.1
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hostile description text used across generators.
+  (def- evil () -> str
+    "*/ alert(1) /* \n</script><img src=x onerror=alert(1)> `${x}` \"' \\ ) (def evil () 1) ;")
+
+  ;; A compiled (defservice ...)-style RPC service via web.rpc_dsl.
+  (def- rpc-service () -> (rpc/RpcService !pure)
+    (match (rpc/rpc-service-build "acme.v1" "Accounts"
+             (list (rpc/make-rpcmethod 1 "get-account" (rpc/RpcUnary) (rpc/AuthRead) 2000 t
+                     (lambda ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Ok pl)))
+                   (rpc/make-rpcmethod 2 "transfer" (rpc/RpcUnary) (rpc/AuthWrite) 5000 nil
+                     (lambda ((pl str) (env wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Ok pl)))))
+      ((res/Ok s) s)
+      ((res/Err e) (error e))))
+
+  ;; Clean pet-store spec with REST routes, an RPC service and two security schemes.
+  (def- pet-spec () -> oa/OpenApiSpec
+    (let* ((s0 (oa/openapi-add-server (oa/openapi-spec-new "Pet Store" "1.0.0" "Demo API") "https://api.example.com"))
+           (s1 (oa/openapi-add-schema s0 (oa/make-oaschema "Pet" "A pet" (list (oa/make-oafield "id" (oa/OaInteger) nil t "Id")
+                                                                         (oa/make-oafield "name" (oa/OaString) nil t "")
+                                                                         (oa/make-oafield "tags" (oa/OaString) t nil "")
+                                                                         (oa/make-oafield "owner" (oa/OaRef "Owner") nil nil "")))))
+           (s2 (oa/openapi-add-schema s1 (oa/make-oaschema "Owner" "Owner" (list (oa/make-oafield "n" (oa/OaString) nil t "")))))
+           (s3 (oa/openapi-add-security (oa/openapi-add-security s2 (oa/make-oasecscheme "bearer" (oa/SecBearerJwt) "JWT"))
+                 (oa/make-oasecscheme "oidc" (oa/SecOidc "https://id.example.com/.well-known/openid-configuration") "OIDC")))
+           (s4 (oa/openapi-add-route s3 (oa/make-openapiroute "GET" "/pets/{id}" "getPet" "Get a pet" ""
+                                          (list (oa/make-oaparam "id" (oa/InPath) (oa/OaString) t "Pet id")
+                                                (oa/make-oaparam "verbose" (oa/InQuery) (oa/OaBoolean) nil ""))
+                                          nil "Pet" "bearer" nil)))
+           (s5 (oa/openapi-add-route s4 (oa/make-openapiroute "POST" "/pets" "createPet" "Create" "" nil "Pet" "Pet" "oidc" nil)))
+           (s6 (oa/openapi-add-route s5 (oa/make-openapiroute "GET" "/pets" "listPets" "List" "" nil nil nil nil nil))))
+      (oa/openapi-add-service s6 (rpc/rpcservice-meta (rpc-service))
+        (list (oa/make-oarpcbind "get-account" "Owner" "Pet" "Fetch account")) "bearer")))
+
+  ;; Hostile spec exercising every injection vector.
+  (def- evil-spec () -> oa/OpenApiSpec
+    (let* ((s0 (oa/openapi-add-server (oa/openapi-spec-new (evil) "1.0\n(evil)" (evil)) "https://api.example.com/'$(id)'"))
+           (s1 (oa/openapi-add-schema s0 (oa/make-oaschema "Promise" (evil) (list (oa/make-oafield "constructor" (oa/OaString) nil t (evil))
+                                                                            (oa/make-oafield "a b\"c" (oa/OaRef "class") nil nil (evil))
+                                                                            (oa/make-oafield "x\ny" (oa/OaNumber) nil nil "")
+                                                                            (oa/make-oafield "constructor" (oa/OaNumber) nil nil "")))))
+           (s2 (oa/openapi-add-schema (oa/openapi-add-schema s1 (oa/make-oaschema "class" "" nil)) (oa/make-oaschema "<img src=x>" "" nil)))
+           (s2 (oa/openapi-add-schema s2 (oa/make-oaschema "Json" "" (list (oa/make-oafield "body" (oa/OaString) nil t "")
+                                                                            (oa/make-oafield "nil" (oa/OaString) nil t "")
+                                                                            (oa/make-oafield "p" (oa/OaString) nil t "")
+                                                                            (oa/make-oafield "withX" (oa/OaString) nil t "")))))
+           (s2 (oa/openapi-add-schema s2 (oa/make-oaschema "promise" "" nil)))
+           (s3 (oa/openapi-add-security s2 (oa/make-oasecscheme "k" (oa/SecApiKeyHeader "X-Key\"; evil\r\nX: 1") (evil))))
+           (s4 (oa/openapi-add-route s3 (oa/make-openapiroute "POST" "/x/{id}/'; rm -rf /;`whoami`/<script>\"" "x\"); alert(1); //"
+                                          (evil) (evil)
+                                          (list (oa/make-oaparam "a\"b" (oa/InQuery) (oa/OaString) t (evil))
+                                                (oa/make-oaparam "X-Trace\r\nInjected: 1" (oa/InHeader) (oa/OaString) nil (evil)))
+                                          "Promise" "class" "k" nil)))
+           (s5 (oa/openapi-add-route s4 (oa/make-openapiroute "POST" "/request" "request" (evil) "" nil "<img src=x>" nil nil nil))))
+      (oa/openapi-add-route s5 (oa/make-openapiroute "post" "/constructor" "constructor" "" "" nil nil nil nil nil))))
+
+  ;; Strict JSON validity, structure and RPC projection of the emitted OpenAPI document.
+  (def test-openapi-json () -> bool
+    (let* ((js (oa/openapi-spec-json (pet-spec)))
+           (p (json/parse-unique js))
+           (doc (cdr p))
+           (ejs (oa/openapi-spec-json (evil-spec)))
+           (ep (json/parse-unique ejs)))
+      (and
+        (chk "oa-json-strict" (and (car p) (mapp doc)))
+        (chk "oa-json-version" (equal (json/json-get-str doc "openapi" "") "3.1.0"))
+        (chk "oa-json-components" (has-p js "\"components\":{\"schemas\":{\"Pet\":"))
+        (chk "oa-json-security-schemes" (has-p js "\"securitySchemes\":{\"bearer\":{\"type\":\"http\",\"scheme\":\"bearer\""))
+        (chk "oa-json-oidc-scheme" (has-p js "\"openIdConnectUrl\":\"https://id.example.com/.well-known/openid-configuration\""))
+        (chk "oa-json-grouped-path" (has-p js "\"/pets\":{\"post\":{\"operationId\":\"createPet\""))
+        (chk "oa-json-grouped-path-get" (has-p js "},\"get\":{\"operationId\":\"listPets\""))
+        (chk "oa-json-ref" (has-p js "{\"$ref\":\"#/components/schemas/Owner\"}"))
+        (chk "oa-json-required" (has-p js "\"required\":[\"id\",\"name\"]"))
+        (chk "oa-json-security-req" (has-p js "\"security\":[{\"bearer\":[]}]"))
+        (chk "oa-json-rpc-path" (has-p js "\"/rpc/acme.v1.Accounts/get-account\":{\"post\":"))
+        (chk "oa-json-rpc-ext" (has-p js "\"x-alien-rpc\":{\"service\":\"acme.v1.Accounts\",\"methodId\":1,\"kind\":\"unary\""))
+        (chk "oa-json-rpc-hash" (has-p js (cat "\"schemaHash\":\""
+                                               (str (rpc/rpcservice-schema-hash (rpc-service))) "\"")))
+        (chk "oa-json-rpc-bound-schema" (has-p js "\"summary\":\"Fetch account\""))
+        (chk "oa-json-evil-strict" (and (car ep) (mapp (cdr ep))))
+        (chk "oa-json-evil-title-roundtrip" (equal (json/json-get-str (get (cdr ep) "info") "title" "") (evil)))
+        (chk "oa-json-evil-path-encoded" (has-p ejs "\"/x/{id}/%27%3B%20rm%20-rf%20/%3B%60whoami%60/%3Cscript%3E%22\""))
+        (chk "oa-json-evil-no-dup-props" (not (has-p ejs "\"constructor\":{\"type\":\"number\"")))
+        (chk "oa-json-evil-param-canon" (has-p ejs "\"name\":\"X-Trace__Injected__1\""))
+        (chk "oa-json-dup-schema-dedup"
+          (strict-json-object-p (oa/openapi-spec-json (oa/openapi-add-schema (pet-spec) (oa/make-oaschema "Pet" "dup" nil)))))
+        (chk "oa-json-dup-route-dedup"
+          (strict-json-object-p (oa/openapi-spec-json (oa/openapi-add-route (pet-spec)
+                                                        (oa/make-openapiroute "GET" "/pets" "again" "" "" nil nil nil nil nil))))))))
+
+  ;; Title round-trip through the JSON escaper.
+  (def test-openapi-escape () -> bool
+    (let* ((t0 (cat "Q\"uo\\te" (bytes-byte 1) "\n</script>"))
+           (p (json/parse-unique (oa/openapi-spec-json (oa/openapi-spec-new t0 "1" ""))))
+           (info (get (cdr p) "info")))
+      (and
+        (chk "oa-escape-parse" (car p))
+        (chk "oa-escape-roundtrip" (equal (json/json-get-str info "title" "") t0)))))
+
+  ;; TypeScript generator: identifier canonicalization and comment / string injection resistance.
+  (def test-openapi-ts () -> bool
+    (let ((ts (oa/openapi-ts-client (pet-spec)))
+          (ets (oa/openapi-ts-client (evil-spec))))
+      (and
+        (chk "ts-interface" (has-p ts "export interface Pet {\n  /** Id */\n  id: number;\n  name: string;\n  tags?: Array<string>;\n  owner?: Owner;\n}"))
+        (chk "ts-method" (has-p ts "async getPet(params: { \"id\": string; \"verbose\"?: boolean }): Promise<Pet> {"))
+        (chk "ts-path-encode" (and (has-p ts "\"/pets/\" + this.encodePathParam(params[\"id\"])")
+                                   (has-p ts "if (s === \".\" || s === \"..\") {")
+                                   (has-p ts "throw new Error(\"Invalid path parameter segment\");")
+                                   (has-p ts "throw new Error(\"Invalid dot segment in request path\");")))
+        (chk "ts-body" (has-p ts "async createPet(body: Pet): Promise<Pet> {"))
+        (chk "ts-rpc-method" (has-p ts "async Accounts_get_account(body: Owner): Promise<Pet> {"))
+        (chk "ts-bearer" (has-p ts "headers[\"authorization\"] = \"Bearer \" + this.opts.token;"))
+        (chk "ts-evil-no-comment-breakout" (not (has-p ets "*/ alert(1)")))
+        (chk "ts-evil-comment-neutralized" (has-p ets "* / alert(1) /*"))
+        (chk "ts-evil-no-newline-in-comment" (not (has-p ets "\n</script>")))
+        (chk "ts-evil-opid-sanitized" (has-p ets "async x_alert_1_("))
+        (chk "ts-evil-no-opid-breakout" (not (has-p ets "\"); alert(1)")))
+        (chk "ts-evil-reserved-interface" (has-p ets "export interface Promise_ {"))
+        (chk "ts-evil-reserved-class" (has-p ets "export interface class_ {"))
+        (chk "ts-evil-quoted-key" (has-p ets "\"a b\\\"c\"?: class_;"))
+        (chk "ts-evil-newline-key" (has-p ets "\"x\\ny\"?: number;"))
+        (chk "ts-evil-dup-field-dropped" (not (has-p ets "constructor?: number;")))
+        (chk "ts-evil-no-ctor-method" (and (not (has-p ets "async constructor(")) (has-p ets "async constructor_2(")))
+        (chk "ts-evil-no-request-clash" (has-p ets "async request_2("))
+        (chk "ts-evil-path-no-shell" (not (has-p ets "rm -rf")))
+        (chk "ts-evil-header-canon" (has-p ets "headers[\"X-Key___evil__X__1\"] = this.opts.apiKey;")))))
+
+  ;; Alien client generator.
+  (def test-openapi-aln () -> bool
+    (let ((al (oa/openapi-aln-client (pet-spec)))
+          (eal (oa/openapi-aln-client (evil-spec))))
+      (and
+        (chk "aln-module" (has-p al "(module pet_store_client\n"))
+        (chk "aln-struct" (has-p al "(struct Pet\n    (id i64)\n    (name str)\n    (tags (list str))\n    (owner (? Owner)))"))
+        (chk "aln-exports-accessors" (has-p al "Pet make-pet pet-id pet-name pet-tags pet-owner"))
+        (chk "aln-request-fn" (has-p al "(def get-pet-request ((c ApiClient) (p-id str) (p-verbose (? str))) -> ApiRequest"))
+        (chk "aln-path-enc" (and (has-p al "(cat (apiclient-base-url c) \"/pets/\" (api--path-seg p-id))")
+                                 (has-p al "(if (or (equal s \".\") (equal s \"..\"))")))
+        (chk "aln-rpc-fn" (has-p al "(def accounts-get-account-request ((c ApiClient) (p-body str)) -> ApiRequest"))
+        (chk "aln-parse-fn" (has-p al "(def get-pet-parse ((body str)) -> (res/Result str str)"))
+        (chk "aln-evil-no-code-line" (and (not (has-p eal "\n(def evil")) (not (has-p eal "\n  (def evil"))))
+        (chk "aln-evil-reserved-struct" (has-p eal "(struct Promise_\n"))
+        (chk "aln-evil-class-struct" (has-p eal "(struct Class_)"))
+        (chk "aln-evil-dup-field-renamed" (has-p eal "(constructor_2 (? f64))"))
+        (chk "aln-evil-no-raw-quote-path" (not (has-p eal "rm -rf")))
+        (chk "aln-evil-helper-namespace" (and (has-p eal "(struct Json_\n    (body str)") (has-p eal "(def- api--json-body ")))
+        (chk "aln-evil-reserved-fields" (has-p eal "(nil-f str)\n    (p-f str)\n    (with-x-f str))"))
+        (chk "aln-evil-case-collision" (has-p eal "(struct Promise__2)")))))
+
+  ;; SafeHtml explorer: XSS-proof, zero inline JS, blocked dangerous spec URLs.
+  (def test-openapi-html () -> bool
+    (let ((h (html/safehtml-bytes (oa/openapi-docs-html (pet-spec) "/openapi.json")))
+          (eh (html/safehtml-bytes (oa/openapi-docs-html (evil-spec) "javascript:alert(1)"))))
+      (and
+        (chk "html-title" (has-p h "<title>Pet Store - API Explorer</title>"))
+        (chk "html-spec-link" (has-p h "<a href=\"/openapi.json\">OpenAPI 3.1 JSON</a>"))
+        (chk "html-nav-anchor" (has-p h "<a href=\"#u-op-getPet\">GET /pets/{id}</a>"))
+        (chk "html-anchor-target" (has-p h "<article id=\"u-op-getPet\" class=\"endpoint\">"))
+        (chk "html-param-row" (has-p h "<tr><td>id</td><td>path</td><td>string</td><td>yes</td><td>Pet id</td></tr>"))
+        (chk "html-schema-link" (has-p h "<a href=\"#u-schema-Pet\">Pet</a>"))
+        (chk "html-curl" (has-p h "curl -X GET &#x27;https://api.example.com/pets/{id}&#x27;"))
+        (chk "html-try-it" (has-p h "<a href=\"https://api.example.com/pets\">Try it"))
+        (chk "html-rpc-meta" (has-p h "ALNR RPC acme.v1.Accounts method 1 (unary)"))
+        (chk "html-evil-no-script" (not (has-p eh "<script")))
+        (chk "html-evil-no-img" (not (has-p eh "<img")))
+        (chk "html-evil-escaped" (has-p eh "&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;"))
+        (chk "html-evil-js-url-blocked" (and (has-p eh "href=\"#blocked-url\"") (not (has-p eh "javascript:"))))
+        (chk "html-evil-no-handler-tag" (not (has-p eh "<img src=x onerror")))
+        (chk "html-no-inline-style" (and (not (has-p h "style=")) (not (has-p h "<style"))))
+        (chk "html-evil-shell-quoted" (has-p eh "https://api.example.com/&#x27;\\&#x27;&#x27;$(id)&#x27;\\&#x27;&#x27;"))
+        (chk "html-evil-curl-apikey" (has-p eh "&quot;X-Key___evil__X__1: ${API_KEY}&quot;")))))
+
+  ;; Strict validation diagnostics.
+  (def test-openapi-validate () -> bool
+    (let* ((s (pet-spec))
+           (r (lambda ((m str) (p str) (op str) (rq (? str)) (au (? str))) -> oa/OpenApiRoute
+                (oa/make-openapiroute m p op "" "" nil rq nil au nil))))
+      (and
+        (chk "val-ok" (ok-p (oa/openapi-validate s)))
+        (chk "val-evil" (err-p (oa/openapi-validate (evil-spec))))
+        (chk "val-dup-route" (err-has-p (oa/openapi-validate (oa/openapi-add-route s (funcall r "GET" "/pets" "listAgain" nil nil)))
+                               "duplicate route"))
+        (chk "val-dup-opid" (err-has-p (oa/openapi-validate (oa/openapi-add-route s (funcall r "PUT" "/pets" "listPets" nil nil)))
+                              "duplicate operationId"))
+        (chk "val-dangling-ref" (err-has-p (oa/openapi-validate (oa/openapi-add-route s (funcall r "PUT" "/pets" "putPet" "Nope" nil)))
+                                  "unresolved"))
+        (chk "val-unknown-auth" (err-has-p (oa/openapi-validate (oa/openapi-add-route s (funcall r "PUT" "/pets" "putPet" nil "basic")))
+                                  "security scheme"))
+        (chk "val-bad-method" (err-p (oa/openapi-validate (oa/openapi-add-route s (funcall r "TRACE" "/pets" "tracePets" nil nil)))))
+        (chk "val-bad-path" (err-p (oa/openapi-validate (oa/openapi-add-route s (funcall r "PUT" "/a b" "putAb" nil nil)))))
+        (chk "val-get-body" (err-has-p (oa/openapi-validate (oa/openapi-add-route s (funcall r "GET" "/q" "getQ" "Pet" nil)))
+                              "request body"))
+        (chk "val-bad-opid" (err-p (oa/openapi-validate (oa/openapi-add-route s (funcall r "PUT" "/z" "a-b" nil nil)))))
+        (chk "val-bad-server" (err-p (oa/openapi-validate (oa/openapi-add-server s "javascript:alert(1)"))))
+        (chk "val-bad-oidc-url" (err-p (oa/openapi-validate (oa/openapi-add-security s (oa/make-oasecscheme "o2" (oa/SecOidc "http://x") "")))))
+        (chk "val-path-param-missing" (err-p (oa/openapi-validate
+                                               (oa/openapi-add-route s (oa/make-openapiroute "PUT" "/w" "putW" "" ""
+                                                                         (list (oa/make-oaparam "id" (oa/InPath) (oa/OaString) t ""))
+                                                                         nil nil nil nil)))))
+        (chk "val-canonical-path" (equal (oa/openapi-canonical-path "pets/{id}/x y") "/pets/{id}/x%20y"))
+        (chk "val-ident" (equal (oa/openapi-ident "9 bad-name!" "fb") "_9_bad_name_"))
+        (chk "val-schema-name" (equal (oa/openapi-schema-name "Record") "Record_")))))
+
+)

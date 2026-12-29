@@ -1,0 +1,165 @@
+;;; tests/web/openapi_oidc_mods/jwks_b.aln -- JWKS malformed and claims plus OpenAPI sort, ident and linear checks for tests/web/pure/openapi_oidc_test.aln.
+(module openapi_oidc_mods.jwks_b
+  (export test-jwks-malformed test-jwks-claims test-openapi-error-sort-stack test-openapi-ident-bounded test-openapi-linear-paths-and-meta)
+  (import result :as res)
+  (import json :as json)
+  (import webauth :as webauth)
+  (import x509_crypto :as xc)
+  (import web.openapi :as oa)
+  (import web.oidc :as oidc)
+  (import openapi_oidc_mods.common :only (chk err-p err-has-p ok-p ok-str iss cid nonce now b64 claims good-claims mk-rep-str))
+  (import openapi_oidc_mods.jwks_a :only (es-priv-a ed-seed-a ed-jwk jwks-of es1 vks vjs multi-jwks multi-ks))
+
+  ;; Malformed / hostile JWKS documents fail closed before any signature work.
+  (def test-jwks-malformed () -> bool
+    (let* ((good (es1 (good-claims)))
+           (pub (match (xc/p256-public-key (es-priv-a)) ((res/Ok p) p) ((res/Err e) (error e))))
+           (x (b64 (sub pub 1 33)))
+           (y (b64 (sub pub 33 65)))
+           (ec-body (cat "\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"ec-1\",\"x\":\"" x "\",\"y\":\"" y "\""))
+           (bad (lambda ((doc str)) -> bool (err-p (vjs good doc (list "ES256")))))
+           (malformed (lambda ((doc str)) -> bool (err-has-p (vjs good doc (list "ES256")) "malformed JWKS"))))
+      (and
+        (chk "jwks-json-ok-baseline" (ok-p (vjs good (cat "{\"keys\":[{" ec-body "}]}") (list "ES256"))))
+        (chk "jwks-json-empty" (funcall malformed ""))
+        (chk "jwks-json-truncated" (funcall malformed "{\"keys\":["))
+        (chk "jwks-json-array" (funcall malformed "[]"))
+        (chk "jwks-json-no-keys" (funcall malformed "{}"))
+        (chk "jwks-json-empty-keys" (funcall bad "{\"keys\":[]}"))
+        (chk "jwks-json-keys-not-array" (funcall malformed "{\"keys\":{}}"))
+        (chk "jwks-json-dup-keys" (funcall malformed (cat "{\"keys\":[{" ec-body "}],\"keys\":[{" ec-body "}]}")))
+        (chk "jwks-json-dup-member" (funcall malformed (cat "{\"keys\":[{" ec-body ",\"x\":\"" y "\"}]}")))
+        (chk "jwks-json-oct" (funcall malformed "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"ec-1\",\"k\":\"c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0\"}]}"))
+        (chk "jwks-json-private-d" (funcall malformed (cat "{\"keys\":[{" ec-body ",\"d\":\"" (b64 (es-priv-a)) "\"}]}")))
+        (chk "jwks-json-off-curve" (funcall malformed (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"ec-1\",\"x\":\"" x
+                                                       "\",\"y\":\"" x "\"}]}")))
+        (chk "jwks-json-alg-hs256" (funcall malformed (cat "{\"keys\":[{" ec-body ",\"alg\":\"HS256\"}]}")))
+        (chk "jwks-json-enc-only" (funcall bad (cat "{\"keys\":[{" ec-body ",\"use\":\"enc\"}]}")))
+        (chk "jwks-json-not-json" (funcall malformed "not json at all")))))
+
+  ;; OIDC Core 3.1.3.7 claim rules enforced on the JWKS path after a valid real signature.
+  (def test-jwks-claims () -> bool
+    (let* ((n (now))
+           (exp (fx+ n 600))
+           (iat (fx- n 10))
+           (all (list "ES256" "EdDSA"))
+           (v (lambda ((c str)) -> (res/Result oidc/OidcIdTokenClaims str) (vks (es1 c) all)))
+           (ved (lambda ((c str)) -> (res/Result oidc/OidcIdTokenClaims str)
+                  (vjs (ok-str "ed" (webauth/jwt-sign-ed25519 (ed-seed-a) c)) (jwks-of (list (ed-jwk (ed-seed-a) nil))) all))))
+      (and
+        (chk "jwks-expired" (err-has-p (funcall v (claims (iss) "\"client-abc\"" (fx- n 600) (fx- n 900) (nonce) "")) "expired"))
+        (chk "jwks-expired-ed" (err-has-p (funcall ved (claims (iss) "\"client-abc\"" (fx- n 600) (fx- n 900) (nonce) "")) "expired"))
+        (chk "jwks-exp-within-leeway" (ok-p (funcall v (claims (iss) "\"client-abc\"" (fx- n 10) (fx- n 200) (nonce) ""))))
+        (chk "jwks-exp-missing" (err-has-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"sub\":\"u\",\"aud\":\"client-abc\","
+                                                            "\"iat\":" (str iat) ",\"nonce\":\"n-0123456789abcdef\"}"))
+                                    "exp"))
+        (chk "jwks-iat-future" (err-p (funcall v (claims (iss) "\"client-abc\"" exp (fx+ n 300) (nonce) ""))))
+        (chk "jwks-iat-too-old" (err-p (funcall v (claims (iss) "\"client-abc\"" exp (fx- n 7200) (nonce) ""))))
+        (chk "jwks-nbf-future" (err-has-p (funcall v (claims (iss) "\"client-abc\"" exp iat (nonce) (cat ",\"nbf\":" (str (fx+ n 120)))))
+                                 "not yet valid"))
+        (chk "jwks-wrong-nonce" (err-has-p (funcall v (claims (iss) "\"client-abc\"" exp iat "n-ffffffffffffffff" "")) "nonce"))
+        (chk "jwks-wrong-nonce-ed" (err-has-p (funcall ved (claims (iss) "\"client-abc\"" exp iat "n-ffffffffffffffff" "")) "nonce"))
+        (chk "jwks-missing-nonce" (err-has-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"sub\":\"u\",\"aud\":\"client-abc\","
+                                                              "\"exp\":" (str exp) ",\"iat\":" (str iat) "}"))
+                                      "nonce"))
+        (chk "jwks-wrong-iss" (err-has-p (funcall v (claims "https://evil.example.com" "\"client-abc\"" exp iat (nonce) "")) "iss"))
+        (chk "jwks-wrong-aud" (err-has-p (funcall v (claims (iss) "\"other-client\"" exp iat (nonce) "")) "aud"))
+        (chk "jwks-wrong-aud-ed" (err-has-p (funcall ved (claims (iss) "\"other-client\"" exp iat (nonce) "")) "aud"))
+        (chk "jwks-multi-aud-no-azp" (err-has-p (funcall v (claims (iss) "[\"client-abc\",\"api\"]" exp iat (nonce) "")) "azp"))
+        (chk "jwks-azp-mismatch" (err-has-p (funcall v (claims (iss) "[\"client-abc\",\"api\"]" exp iat (nonce) ",\"azp\":\"api\""))
+                                   "azp"))
+        (chk "jwks-azp-mismatch-single-aud" (err-has-p (funcall v (claims (iss) "\"client-abc\"" exp iat (nonce) ",\"azp\":\"evil\""))
+                                              "azp"))
+        (chk "jwks-missing-sub" (err-has-p (funcall v (cat "{\"iss\":\"https://id.example.com\",\"aud\":\"client-abc\",\"exp\":"
+                                                            (str exp) ",\"iat\":" (str iat) ",\"nonce\":\"n-0123456789abcdef\"}"))
+                                    "sub"))
+        (chk "jwks-dup-claim" (err-p (funcall v (claims (iss) "\"client-abc\"" exp iat (nonce) ",\"nonce\":\"evil\""))))
+        (chk "jwks-max-age-exceeded"
+          (err-has-p (oidc/oidc-verify-id-token-jwks (es1 (claims (iss) "\"client-abc\"" exp iat (nonce)
+                                                        (cat ",\"auth_time\":" (str (fx- n 1000)))))
+                       (multi-ks) all (oidc/make-oidcverifycfg (iss) (cid) (nonce) n 30 300 3600))
+            "max_age"))
+        (chk "jwks-cfg-now-zero" (err-has-p (oidc/oidc-verify-id-token-jwks (es1 (good-claims)) (multi-ks) all
+                                              (oidc/make-oidcverifycfg (iss) (cid) (nonce) 0 30 nil 3600))
+                                   "fail-closed"))
+        (chk "jwks-cfg-empty-nonce-json" (err-p (oidc/oidc-verify-id-token-jwks-json (es1 (good-claims)) (multi-jwks) all
+                                                  (oidc/make-oidcverifycfg (iss) (cid) "" n 30 nil 3600)))))))
+  ;; Build a descending + duplicated list of n status codes to stress O(1)-stack Wasm32 sorting/deduplication.
+  (def- mk-err-codes ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0)
+      acc
+      (let ((c (fx+ 400 (fxmod n 2500))))
+        (mk-err-codes (fx- n 1) (cons c acc)))))
+
+  ;; Verify sort-dedup-codes runs in O(1) stack and O(N log N) time on large descending/duplicate code lists.
+  (def test-openapi-error-sort-stack () -> bool
+    (let* ((sp (oa/openapi-add-route (oa/openapi-spec-new "SortApi" "1.0.0" "")
+                 (oa/make-openapiroute "GET" "/items" "listItems" "" "" nil nil nil nil nil)))
+           (opts (oa/make-oaemitopts (mk-err-codes 4000 nil) nil nil nil nil nil))
+           (js (oa/openapi-spec-json-opts sp opts))
+           (p400 (string-find js "\"400\":{" 0))
+           (p500 (string-find js "\"500\":{" 0))
+           (p2899 (string-find js "\"2899\":{" 0))
+           (p400-dup (if (fx>= p400 0) (string-find js "\"400\":{" (fx+ p400 6)) -1)))
+      (and
+        (chk "openapi-sort-4000-valid-json" (car (json/parse-unique js)))
+        (chk "openapi-sort-4000-ascending" (and (fx>= p400 0) (fx> p500 p400) (fx> p2899 p500)))
+        (chk "openapi-sort-4000-deduped" (fx< p400-dup 0)))))
+  ;; Verify openapi-ident bounds its output and initial buffer on large inputs.
+  (def test-openapi-ident-bounded () -> bool
+    (let* ((big (mk-rep-str "a" 131072 (strbuf-new 131072)))
+           (id (oa/openapi-ident big "fb")))
+      (and (chk "openapi-ident-128k-cap-64" (fx= (len id) 64))
+           (chk "openapi-ident-128k-prefix" (equal (sub id 0 4) "aaaa")))))
+
+  ;; Verify O(R) path grouping preserves first-seen path order and per-path method order, and O(1) op-meta index works.
+  (def test-openapi-linear-paths-and-meta () -> bool
+    (let* ((rs (list (oa/make-openapiroute "GET" "/alpha" "getAlpha" "get a" "" nil nil nil nil nil)
+                     (oa/make-openapiroute "GET" "/beta" "getBeta" "get b" "" nil nil nil nil nil)
+                     (oa/make-openapiroute "POST" "/alpha" "postAlpha" "post a" "" nil nil nil nil nil)
+                     (oa/make-openapiroute "DELETE" "/beta" "delBeta" "del b" "" nil nil nil nil nil)
+                     (oa/make-openapiroute "PUT" "/alpha" "putAlpha" "put a" "" nil nil nil nil nil)))
+           (sp (oa/make-openapispec "OrderApi" "1.0.0" "" nil nil nil rs))
+           (ms (list (oa/make-oaopmeta "getAlpha" 200 "text/plain" (oa/ShapeText))
+                     (oa/make-oaopmeta "delBeta" 204 "" (oa/ShapeNone))))
+           (opts (oa/make-oaemitopts nil nil nil nil nil ms))
+           (js (oa/openapi-spec-json-opts sp opts))
+           (ts (oa/openapi-ts-client-opts sp opts))
+           (p-alpha (string-find js "\"/alpha\":{" 0))
+           (p-beta (string-find js "\"/beta\":{" 0))
+           (p-get-a (string-find js "\"operationId\":\"getAlpha\"" 0))
+           (p-post-a (string-find js "\"operationId\":\"postAlpha\"" 0))
+           (p-put-a (string-find js "\"operationId\":\"putAlpha\"" 0))
+           (p-get-b (string-find js "\"operationId\":\"getBeta\"" 0))
+           (p-del-b (string-find js "\"operationId\":\"delBeta\"" 0))
+           ;; Duplicate op-meta entry must fail validation via opts-error
+           (dup-opts (oa/make-oaemitopts nil nil nil nil nil
+                       (list (oa/make-oaopmeta "getAlpha" 200 "text/plain" (oa/ShapeText))
+                             (oa/make-oaopmeta "getAlpha" 201 "text/html" (oa/ShapeHtml)))))
+           ;; 4 distinct paths must preserve exact first-seen path order across grouping.
+           (rs4 (list (oa/make-openapiroute "GET" "/gamma" "getGamma" "g" "" nil nil nil nil nil)
+                      (oa/make-openapiroute "GET" "/alpha" "getAlpha4" "a" "" nil nil nil nil nil)
+                      (oa/make-openapiroute "POST" "/gamma" "postGamma" "pg" "" nil nil nil nil nil)
+                      (oa/make-openapiroute "GET" "/beta" "getBeta4" "b" "" nil nil nil nil nil)
+                      (oa/make-openapiroute "GET" "/delta" "getDelta" "d" "" nil nil nil nil nil)))
+           (js4 (oa/openapi-spec-json (oa/make-openapispec "FourPaths" "1.0.0" "" nil nil nil rs4)))
+           (q-gamma (string-find js4 "\"/gamma\":{" 0))
+           (q-alpha (string-find js4 "\"/alpha\":{" 0))
+           (q-beta (string-find js4 "\"/beta\":{" 0))
+           (q-delta (string-find js4 "\"/delta\":{" 0)))
+      (and
+        (chk "openapi-group-valid-json" (car (json/parse-unique js)))
+        (chk "openapi-group-path-order" (and (fx>= p-alpha 0) (fx> p-beta p-alpha)))
+        (chk "openapi-group-three-path-order"
+          (and (fx>= q-gamma 0) (fx> q-alpha q-gamma) (fx> q-beta q-alpha) (fx> q-delta q-beta)))
+        (chk "openapi-group-alpha-ops-order"
+          (and (fx> p-get-a p-alpha) (fx> p-post-a p-get-a) (fx> p-put-a p-post-a) (fx< p-put-a p-beta)))
+        (chk "openapi-group-beta-ops-order" (and (fx> p-get-b p-beta) (fx> p-del-b p-get-b)))
+        (chk "openapi-meta-map-applied-json"
+          (and (fx>= (string-find js "\"text/plain\"" 0) 0) (fx>= (string-find js "\"204\":" 0) 0)))
+        (chk "openapi-meta-map-applied-ts"
+          (and (fx>= (string-find ts "async getAlpha(): Promise<string>" 0) 0)
+               (fx>= (string-find ts "async delBeta(): Promise<void>" 0) 0)))
+        (chk "openapi-meta-dup-rejected" (err-p (oa/openapi-validate-opts sp dup-opts))))))
+
+)
