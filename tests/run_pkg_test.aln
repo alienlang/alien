@@ -413,6 +413,10 @@
 ;;;   hex_checked  hex_checked RFC 4648 Base16 text validator (0x prefix, colon-separated MAC and fingerprint text),
 ;;;         slice decoder and canonical encoder (same modes as ini_checked), again under --check-contracts at
 ;;;         -O1/-O2, plus an allocation bound over 10,000 passes of every entry point with reused buffers.
+;;;   accept_lang_checked RFC 9110 / RFC 4647 Accept-Language strict wire validator, scaled 0..1000
+;;;         q-value scanner, and canonical emitter (--strict-types --caps none, -O2
+;;;         --fail-on-opt-fallback, --check-contracts at -O1/-O2, exact 0 B steady-state allocation
+;;;         across 10,000 rounds under GC64K, AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
 ;;;   xml_checked xml_checked XML 1.0 well-formedness and resource-limit validator and canonical escaping
 ;;;         encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
 ;;;         qemu-aarch64, and Wasm32 compact), plus the scaling of its duplicate-attribute check.
@@ -2012,6 +2016,7 @@
     ((equal name "parquet_checked") '(("13600" "gc-probe-small") ("1360000" "gc-probe-large")))
     ((equal name "pdf_checked") '(("329" "gc-probe-warm") ("3290329" "gc-probe-hot")))
     ((equal name "jpeg_checked") '(("146" "probe-zero-alloc-1") ("146000" "probe-zero-alloc-1000")))
+    ((equal name "accept_lang_checked") '(("\"ALANG_ALLOC_OK\"" "gc-probe-0") ("\"ALANG_ALLOC_OK\"" "gc-probe-10000") ("0" "gc-probe-loop")))
     ((equal name "hex_checked") '(("\"HEX_GC_OK\"" "gc-probe-0") ("\"HEX_GC_OK\"" "gc-probe-10000") ("0" "gc-probe" "--args" "(0)")))
     ((equal name "cidr_checked") '(("0" "gc-probe" "--args" "(1)") ("0" "gc-probe" "--args" "(9999)") ("0" "gc-probe-loop")))
     ((equal name "mime_checked") '(("\"MIME_GC_OK\"" "gc-probe-0") ("\"MIME_GC_OK\"" "gc-probe-10000") ("0" "gc-probe" "--args" "(0)")))
@@ -4193,6 +4198,63 @@
       (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
             "tests/stdlib/checked/mime_checked_mutation_test.aln" alien)
       nil "MIME_MUTATIONS_OK" allocated)))
+
+;; Build accept_lang_checked_test at opt-flag and verify 0 B ALLOC_BYTES delta across 10,000 rounds under GC64K.
+(def- run-accept-lang-alloc-mode ((repo-dir str) (alien str) (tmp-dir str) (opt-flag str)
+                                  (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat "accept_lang_checked_alloc_" opt-flag)))
+         (t1 (run-marker-check repo-dir (cat "accept_lang_checked zero-alloc build " opt-flag)
+               (list alien opt-flag "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                 "--file" "tests/stdlib/checked/net/accept_lang_checked_test.aln" "--bin" bin)
+               nil nil tally)))
+    (if (not (sh/file-p bin)) t1
+      (let* ((r0 (sh/exec-in-dir repo-dir nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-0") ""))
+             (o0 (cat (at r0 1) (at r0 2)))
+             (r10 (sh/exec-in-dir repo-dir nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-10000") ""))
+             (o10 (cat (at r10 1) (at r10 2)))
+             (gc0 (stat-figure o0 "GC_COLLECTIONS="))
+             (gc10 (stat-figure o10 "GC_COLLECTIONS="))
+             (a0 (stat-figure o0 "ALLOC_BYTES="))
+             (a10 (stat-figure o10 "ALLOC_BYTES="))
+             (ok (and (fx= (at r0 0) 0) (fx= (at r10 0) 0)
+                      (s/contains o0 "ALANG_ALLOC_OK") (s/contains o10 "ALANG_ALLOC_OK")
+                      (fx= gc0 0) (fx= gc10 0) (fx> a0 0) (fx= a10 a0))))
+        (print (cat (if ok "[PASS] " "[FAIL] ")
+                    "accept_lang_checked " opt-flag " 0 vs 10000 rounds GC64K zero-alloc: gc0=" (str gc0)
+                    ", gc10000=" (str gc10) ", alloc0=" (str a0) ", alloc10000=" (str a10)))
+        (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1)))))))
+
+;; Verify accept_lang_checked --check-contracts (-O1/-O2), 0 B GC64K delta (-O1/-O2/-Os), and O(1) early refusal on 1 MiB.
+(def- run-accept-lang-zero-alloc ((repo-dir str) (alien str) (tmp-dir str)
+                                  (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((t1 (->> tally
+               (run-marker-check repo-dir "accept_lang_checked -O1 --check-contracts"
+                 (list alien "-O1" "--check-only" "--strict-types" "--caps" "none" "--check-contracts"
+                       "--lib-dir" "lib" "--file" "lib/checked_net_mods/accept_lang_checked.aln")
+                 nil nil)
+               (run-marker-check repo-dir "accept_lang_checked -O2 --check-contracts"
+                 (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--check-contracts"
+                       "--lib-dir" "lib" "--file" "lib/checked_net_mods/accept_lang_checked.aln")
+                 nil nil)
+               (run-accept-lang-alloc-mode repo-dir alien tmp-dir "-O1")
+               (run-accept-lang-alloc-mode repo-dir alien tmp-dir "-O2")
+               (run-accept-lang-alloc-mode repo-dir alien tmp-dir "-Os")))
+         (bin (sh/path-join tmp-dir "accept_lang_checked_alloc_-O2")))
+    (if (not (sh/file-p bin)) t1
+      (let* ((s0 (sys-time-ns))
+             (r0 (sh/exec-in-dir repo-dir nil (list bin "--call" "early-probe-0") ""))
+             (t0 (fx- (sys-time-ns) s0))
+             (s1 (sys-time-ns))
+             (r64 (sh/exec-in-dir repo-dir nil (list bin "--call" "early-probe-64") ""))
+             (t64 (fx- (sys-time-ns) s1))
+             (dms (fx/ (fx- t64 t0) 1000000))
+             (ok (and (fx= (at r0 0) 0) (fx= (at r64 0) 0)
+                      (s/contains (at r0 1) "ALANG_EARLY_OK")
+                      (s/contains (at r64 1) "ALANG_EARLY_OK")
+                      (fx< dms 25))))
+        (print (cat (if ok "[PASS] " "[FAIL] ")
+                    "accept_lang_checked O(1) early-refusal 64x10 on 1 MiB: delta_ms=" (str dms)))
+        (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1)))))))
 
 ;; Section sqlite_checked: SQLite3 header and Page-1 B-tree anti-CVE checked codec across -O1/-O2/GC64K,
 ;; -O2 --fail-on-opt-fallback, AArch64 QEMU, and Wasm32 compact.
@@ -7120,6 +7182,9 @@
     (sec "json_checked" '((rat run-checked-codec "json_checked" "tests/stdlib/checked/json_checked_test.aln" "JSON_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section ini_checked: strict INI / .env conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ini_checked" '((rat run-checked-codec "ini_checked" "tests/stdlib/checked/ini_checked_test.aln" "INI_CHECKED_OK ALL_TESTS_PASSED")))
+    ;; Section accept_lang_checked: RFC 9110 / RFC 4647 Accept-Language conformance, contracts, and 0 B GC64K probe.
+    (sec "accept_lang_checked" '((rat run-checked-codec "accept_lang_checked" "tests/stdlib/checked/net/accept_lang_checked_test.aln" "ACCEPT_LANG_CHECKED_OK ALL_TESTS_PASSED")
+      (rat run-accept-lang-zero-alloc)))
     ;; Section hex_checked: RFC 4648 Base16 conformance on x86-64, AArch64, and Wasm32 compact, contract-checked runs, and
     ;; total allocation under 4 KiB for 10,000 warm passes (one boxed word per pass would need at least 160,000 bytes).
     (sec "hex_checked" '((rat run-checked-codec "hex_checked" "tests/stdlib/checked/hex_checked_test.aln" "HEX_CHECKED_OK ALL_TESTS_PASSED")
@@ -7730,7 +7795,7 @@
            (list "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
+    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "css_color_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
@@ -7825,7 +7890,7 @@
    (append (media-sections)
            (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "utf8_checked" "cidr_checked" "uuid_checked" "ulid_checked" "mime_checked" "hex_checked" "accept_lang_checked" "json_checked" "json_pointer_checked" "graphql_checked" "base64_checked" "glob_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "css_color_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa" "rfc3339_checked"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,
@@ -8474,7 +8539,7 @@
     (cond
       ((or (null split) (not (valid-sections-in-idx-p sections idx (fx= cid 0))))
        (progn
-         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|hex_checked|uuid_checked|ulid_checked|json_pointer_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked] ..."))
+         (print-err (cat "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [--exclude SECTION]... [--list-sections] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|" (string-join (crypto-sections) "|") "|cryptoproto|wasm|wasm_checked|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|semver_checked|http1|base64|csv|template|glob|cbor|xml|cidr|cidr_checked|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|mime_checked|cron|ml|unicode|thrift|snappy|parquet|dw|dw_hot|dw_suite|dw_core|dw_regress|dw_lake|dw_gpu|dw_codec|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|" (string-join (append (media-sections) (split-names (split-suites))) "|") "|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|url_checked|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|hex_checked|uuid_checked|ulid_checked|json_pointer_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|utf8_checked|sexp_checked|css_color_checked|glob_checked|stack_depth|os_svc|os_ui|diag_json|proc_group|image_qa|rfc3339_checked|accept_lang_checked] ..."))
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
