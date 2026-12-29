@@ -10,7 +10,7 @@
   (export with-mem mv admq decode decode-reply with-cx Cx make-cx cx-chk cx-sh cx-resp cx-rlen cx-ow Op reply-end ok is
           send call sized answered-p drained-p lookup get rows get-sized rows-sized gen create open open-as try-open opened rw-p drop
           expect-all seed row2 row3 build-create-2col-ext build-create-3col-ext build-create-3col-table build-write-2col-row
-          build-write-3col-rows exec-ok op-get-pk-found exec-register-search exec-op-search search-def build-open-defs-mv
+          build-replace-2col-row build-write-3col-rows exec-ok op-get-pk-found op-get-2col-is exec-register-search exec-op-search search-def build-open-defs-mv
           vec-put nearest-2 nearest fill-empty-admh92 read-slot-gen read-disk-max-manifest-gen count-disk-logs
           defopen-find-ed-dir cur-mv-real hash-dir-tree engine-ops install-tamper-mode clear-tamper-mode tamper-applied)
 
@@ -89,7 +89,8 @@
       (let* ((it (car items)) (k (item-type it)))
         `(let ((,c ,(cond ((eq k 'list) `(tf/cur-mv-list ,p ,end ,pos)) ((eq k 'int) `(tf/cur-mv-int ,p ,end ,pos))
                           ((eq k 'bool) `(tf/cur-mv-bool ,p ,end ,pos)) ((eq k 'real) `(cur-mv-real ,p ,end ,pos))
-                          ((eq k 'bytes) `(tf/cur-mv-bytes ,p ,end ,pos)) (t (error "decode: unknown type")))))
+                          ((eq k 'bytes) `(tf/cur-mv-bytes ,p ,end ,pos)) ((eq k 'str) `(tf/cur-mv-str ,p ,end ,pos))
+                          (t (error "decode: unknown type")))))
            (if (and (fx>= (cdr ,c) 0) ,(if (pairp it) t `(fx= (car ,c) ,it)))
              (let (,@(if (pairp it) `((,(car it) (car ,c))) nil))
                ,(decode-items p end `(cdr ,c) (cdr items) body c))
@@ -97,7 +98,7 @@
 
   ;; (decode (p end pos) (item ...) body): body with the names bound that the items give to the ADMP values from pos on, or nil
   ;; unless every value has its type. A number is a list of exactly that many entries; the others are (name type), with the types
-  ;; int, bool, real (its bits), bytes and list (its count).
+  ;; int, bool, real (its bits), bytes, str and list (its count).
   (defmacro decode (at-pos items body)
     (if (and (fx= (size-of at-pos) 3) (fx> (size-of items) 0))
       (decode-items (nth 0 at-pos) (nth 1 at-pos) (nth 2 at-pos) items body `c#)
@@ -322,6 +323,10 @@
     (let ((row (row2 pk val)))
       (if (fx>= hlc-ts 0) (admq 16 (:list (:raw row)) free-b hlc-ts) (admq 16 (:list (:raw row)) free-b))))
 
+  ;; Build OP-WRITE ADMQ frame replacing the 2-column row pk of table 1, or inserting it when it is missing.
+  (def build-replace-2col-row ((pk i64) (val str) (free-b i64)) -> str !ffi
+    (admq 16 (:list (:list 2 1 (:list pk (:list pk (:str val))))) free-b))
+
   ;; Build OP-WRITE ADMQ frame inserting a list of 3-column rows (pk, title, rank).
   (def build-write-3col-rows ((xs (list (tuple i64 str i64))) (free-b i64)) -> str !ffi
     (rows-req (push-rows3 (rows-head (len xs)) xs) free-b))
@@ -338,6 +343,11 @@
   (def op-get-pk-found ((db int) (pk i64) (resp int) (rcap i64) (rlen int)) -> (pair bool bool) !ffi
     (let ((end (exec-ok db 18 (mv 1 pk) resp rcap rlen)))
       (or (decode (resp end 16) (2 (found bool)) (cons t found)) (cons nil nil))))
+
+  ;; Execute OP-GET(tid=1, pk): true iff it answers with the 2-column row (pk, val).
+  (def op-get-2col-is ((db int) (pk i64) (val str) (resp int) (rcap i64) (rlen int)) -> bool !ffi
+    (let ((end (exec-ok db 18 (mv 1 pk) resp rcap rlen)))
+      (decode (resp end 16) (2 (found bool) 2 (key int) 2 (id int) (got str)) (and found (= key pk) (= id pk) (equal got val)))))
 
   ;; Body of OP-MAINTAIN action 10: version, weight, prefix matching, shortest prefix and keystroke cache of the index on table 1.
   (def search-def ((ver i64) (w f64) (pfx bool) (min-p i64) (cache bool)) -> str

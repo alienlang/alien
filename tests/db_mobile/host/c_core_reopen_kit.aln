@@ -104,11 +104,13 @@
       (if (fx= (open-native sh nm (ffi-read-ptr c 8) 0 out fl) 0) (ffi-read-ptr out 0) 0)))
 
   ;; Writes row pk; the status of the call, or 1 when the engine refused the row.
-  (def db-write ((db int) (pk i64) (val str)) -> i64 !ffi
-    (let ((req (h/build-write-2col-row pk val 1073741824 -1)))
-      (with-scratch ((rq (tf/xalloc-bytes req)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
-        (let ((rc (api/c-db-write db rq (len req) 0 rp 65536 rl)))
-          (cond ((not (fx= rc 0)) rc) ((write-ok rp rl) 0) (t 1))))))
+  (def db-write ((db int) (pk i64) (val str)) -> i64 !ffi (db-send db (h/build-write-2col-row pk val 1073741824 -1)))
+
+  ;; Sends the write request req; the status of the call, or 1 when the engine refused it.
+  (def- db-send ((db int) (req str)) -> i64 !ffi
+    (with-scratch ((rq (tf/xalloc-bytes req)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+      (let ((rc (api/c-db-write db rq (len req) 0 rp 65536 rl)))
+        (cond ((not (fx= rc 0)) rc) ((write-ok rp rl) 0) (t 1)))))
 
   ;; Native writes are successful only when the reply within the 64 KiB scratch reports success.
   (def write-ok ((rp int) (rl int)) -> bool !ffi (tf/admr-ok-status rp (tf/read-size-bounded rl 65536)))
@@ -122,7 +124,12 @@
     (let ((pk (ffi-read-i64 c 16)))
       (with-scratch ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
         (ffi-write-i64 c 16 (fx+ pk 1))
-        (let* ((wrote (fx= (db-write db pk "row") 0)) (got (found db pk rp rl))) (and wrote got)))))
+        (let* ((wrote (fx= (db-write db pk "row") 0)) (got (h/op-get-2col-is db pk "row" rp 65536 rl))) (and wrote got)))))
+
+  ;; Replaces row pk by one with the value val and reads exactly that back.
+  (def- db-replace ((db int) (pk i64) (val str)) -> bool !ffi
+    (with-scratch ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+      (let* ((wrote (fx= (db-send db (h/build-replace-2col-row pk val 1073741824)) 0)) (got (h/op-get-2col-is db pk val rp 65536 rl))) (and wrote got))))
 
   ;; Use and close an open database, returning the original open, use or close step code on failure.
   (def use-and-close ((c int) (db int) (busy bool)) -> i64 !ffi
@@ -145,11 +152,16 @@
     (and (fx= (c-ro-close-r1 (c-ro-open-r1)) 0) (fx= (call-c-fn (c-fn () -> i32) (ffi-read-ptr (loop-ops) (abi-off "AdmEngineOps" "thread_detach"))) 0)))
 
   ;; Uses db, or with db 0 attaches and detaches this thread, until the cell of the context says stop, counting the rounds.
-  (def until-stopped ((c int) (db int)) -> bool !ffi
+  (def until-stopped ((c int) (db int)) -> bool !ffi (rounds-from c db (ffi-read-i64 c 16) 0))
+
+  ;; The rounds from number i on; first is the row of round 0. The first 8192 rounds with db write new rows. The others
+  ;; replace the same rows, each time by a value that no round wrote before, so a lost write is noticed. New rows alone fill
+  ;; the database after some 25,000 rounds, which a machine reaches when the other threads take long.
+  (def- rounds-from ((c int) (db int) (first i64) (i i64)) -> bool !ffi
     (let ((cell (ffi-read-ptr c 40)))
       (or (not (= (th/cell-get cell 0) 0))
-          (and (if (= db 0) (attach-detach) (db-use c db))
-               (progn (th/cell-add! cell 1 1) (until-stopped c db))))))
+          (and (cond ((= db 0) (attach-detach)) ((fx< i 8192) (db-use c db)) (t (db-replace db (fx+ first (fxand i 8191)) (cat "row " (str i)))))
+               (progn (th/cell-add! cell 1 1) (rounds-from c db first (fx+ i 1)))))))
 
   ;; Failed shell creation leaves no handle to visit.
   (def open-if-shell ((c int) (sh int) (nm str)) -> int !ffi (if (= sh 0) 0 (db-open c sh nm)))
