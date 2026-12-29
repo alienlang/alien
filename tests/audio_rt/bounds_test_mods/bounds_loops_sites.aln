@@ -1,0 +1,164 @@
+;;; tests/audio_rt/bounds_test_mods/bounds_loops_sites.aln -- loop, operand, access-site, and limit checks for bounds_test.aln.
+
+(module bounds_test_mods.bounds_loops_sites
+  (export t-block-loops t-deep-o1-stack t-operands sites site-is t-sites t-limits t-edges t-trip1-stride)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.bounds :as bd)
+  (import bounds_test_mods.bounds_ranges_access :only (range-is range-err kern nv ld vst))
+
+  ;; Group 7: block-buffer reads only in block steps and inside the block; loop and scope rules.
+  (def t-block-loops () -> bool
+    (and (fx= (nv (ir/SKBlock 4) (list (ir/SFor "j" 4 (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IVar "j"))))))) 0)
+         (fx= (nv (ir/SKBlock 4) (list (ir/SFor "j" 5 (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IVar "j"))))))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0))))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SFor "i" 0 nil))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SFor "i" 2 (list (ir/SFor "i" 2 nil))))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SLoopExit "i" 8 (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (ir/XInt (ir/TI32) 3))
+                                                    (list (ir/SStore (ir/TF32) "st" (ir/IVar "i") (ir/XF32 0)))))) 0)
+         (fx= (nv (ir/SKFrame) (list (ir/SIf (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0))
+                                              (list (ir/SStore (ir/TF32) "st" (ir/IConst 8) (ir/XF32 0))) nil))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SFor "i" 4 (list (ir/SSet "i" (ir/XInt (ir/TI32) 100))
+                                                           (ir/SStore (ir/TF32) "st" (ir/IVar "i") (ir/XF32 0)))))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SLoopExit "i" 8 (ir/XFCmp (ir/FLt) (ir/TF32) (ld (ir/TF32) "st" (ir/IAdd (ir/IVar "i") (ir/IConst 1))) (ir/XF32 0)) nil))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SFor "i" 2147483648 nil))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 0))) (ir/SFor "p" 2 nil))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TF32x4) (ir/XInsert (ir/TF32x4) 0 (ir/XSplat (ir/TF32x4) (ir/XF32 0)) (ld (ir/TF32) "st" (ir/IConst 9)))))) 1)
+         ;; kernel-access-sites fails closed directly on invalid loop trip counts and shadowed counters.
+         (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SFor "i" 0 (list (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst 0))))))))))
+           ((res/Err _) t) (_ nil))
+         (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SFor "i" 2 (list (ir/SFor "i" 2 (list (ir/SOut 0 (ld (ir/TF32) "tab" (ir/IConst 0))))))))))))
+           ((res/Err _) t) (_ nil))))
+
+  ;; Builds n flat SLet statements for O(1)-stack Wasm32 bounds and site-collection verification.
+  (def- mk-deep-bounds-stmts ((n i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (fx<= n 0) acc
+      (mk-deep-bounds-stmts (fx- n 1) (cons (ir/SLet (cat "b" (str n)) (ir/TF32) (ld (ir/TF32) "tab" (ir/IConst 0))) acc))))
+
+  ;; Group 9: deep flat statement lists (4000 stmts) stay O(1)-stack in kernel-bounds-violations and kernel-access-sites.
+  (def t-deep-o1-stack () -> bool
+    (let* ((ss (mk-deep-bounds-stmts 4000 nil))
+           (k (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 ss)))))
+      (and (fx= (len (bd/kernel-bounds-violations k)) 0)
+           (match (bd/kernel-access-sites k)
+             ((res/Ok xs) (fx= (len xs) 4000))
+             ((res/Err _) nil)))))
+
+  ;; Group 10: operands of modular nodes are checked on both sides, a counter is limited to 2^31 - 1 trips, a masked
+  ;; vector index keeps its whole offset and holds one mask, and only i32 scalars reach i16 regions.
+  (def t-operands () -> bool
+    (let* ((fr (ir/SKFrame)) (p (ir/IVar "p"))
+           (dp (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 3))))
+           (h (lambda ((n i64)) -> bool
+                (res/err-p (bd/iexpr-range (list (bd/make-varinfo "h" n nil)) (ir/IVar "h"))))))
+      (and (range-err (ir/IMask 3 (ir/IAdd (ir/IVar "i") (ir/IVar "nope"))))
+           (range-err (ir/IMask 3 (ir/IMulc 2147483648 p)))
+           (range-is (ir/IMask 3 (ir/IMulc 2147483647 p)) 0 7)
+           (range-is (ir/IAdd (ir/IConst 2147483645) (ir/IVar "j")) 2147483645 2147483647)
+           (fx= (nv fr (list (ir/SFor "i" 2147483647 nil))) 0)
+           ;; Only vector accesses need the wrap-safe form.
+           (fx= (nv fr (list dp (ir/SStore (ir/TF32) "st" (ir/IAdd (ir/IMask 1 p) (ir/IConst 4)) (ir/XF32 0)))) 0)
+           (not (funcall h 2147483647))
+           (funcall h 2147483648)
+           (fx= (nv fr (list dp (vst "ring12" (ir/IAdd (ir/IAdd (ir/IMulc 4 (ir/IMask 1 p)) (ir/IConst 1)) (ir/IConst 0))))) 1)
+           (fx= (nv fr (list dp (vst "st" (ir/IMulc 4 (ir/IMask 1 (ir/IMask 3 p)))))) 1)
+           (fx= (nv fr (list (ir/SLet "v" (ir/TF32) (ld (ir/TF32) "q15" (ir/IConst 0))))) 1)
+           (fx= (nv fr (list (ir/SLet "v" (ir/TI64) (ld (ir/TI64) "q15" (ir/IConst 0))))) 1))))
+
+  ;; The access sites of one frame step with body b, or nil when collection failed.
+  (def sites ((b (list ir/Stmt))) -> (list bd/AccessSite)
+    (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKFrame) 1 1 b))))
+      ((res/Ok xs) xs)
+      ((res/Err _) nil)))
+
+  ;; True when site s lies in the loops ls and touches w elements at idx in a region of count elements of eb bytes.
+  (def site-is ((s bd/AccessSite) (ls (list (pair str i64))) (idx ir/IExpr) (w i64) (count i64) (eb i64)) -> bool
+    (and (equal (bd/accesssite-loops s) ls) (equal (bd/accesssite-idx s) idx) (fx= (bd/accesssite-w s) w)
+         (fx= (bd/accesssite-count s) count) (fx= (bd/accesssite-elem-bytes s) eb)))
+
+  ;; Group 11: certificate access sites list every store, nested load, and delay access in order, with only loop counters
+  ;; as enclosing loops, and collection fails on a bad delay capacity or a block read outside a block step.
+  (def t-sites () -> bool
+    (let* ((i (ir/IVar "i")) (c1 (ir/IConst 1)) (one (ir/XInt (ir/TI32) 1))
+           (nest (sites (list (ir/SLet "p" (ir/TI32) one)
+                              (ir/SFor "i" 2 (list (ir/SFor "j" 3 (list (ir/SStore (ir/TF32) "st" i (ld (ir/TF32) "gain" c1)))))))))
+           (dl (sites (list (ir/SDelayWrite "st" (ir/XDelayRead "tab" one)))))
+           (ls (list (cons "i" 2) (cons "j" 3)))
+           (cur (ir/IMask 3 (ir/IVar "_cur"))))
+      (and (fx= (len nest) 2)
+           (site-is (car nest) ls i 1 8 4)
+           (site-is (nth 1 nest) ls c1 1 2 4)
+           (fx= (len dl) 2)
+           (site-is (car dl) nil cur 1 8 4)
+           (site-is (nth 1 dl) nil cur 1 8 4)
+           (fx= (len (sites (list (ir/SOut 0 (ir/XDelayRead "st" one))))) 1)
+           (fx= (len (sites (list (ir/SOut 0 (ir/XDelayRead "p30" one))))) 1)
+           (null (sites (list (ir/SOut 0 (ir/XDelayRead "p31" one)))))
+           (null (sites (list (ir/SOut 0 (ir/XDelayRead "ring12" one)))))
+           (null (sites (list (ir/SOut 0 (ld (ir/TF32) "nope" c1)))))
+           (null (sites (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0)))))))))
+
+  ;; Group 12: byte limit, masked/clamped strides, narrow-element alignment, and exact range edges.
+  (def t-limits () -> bool
+    (and (fx= (bd/BYTE-LIMIT) 134217728)
+         (fx= (bd/iexpr-stride (ir/IMask 3 (ir/IVar "p"))) 1)
+         (fx= (bd/iexpr-stride (ir/IClamp 0 7 (ir/IVar "p"))) 1)
+         (fx= (bd/access-align 128 2 (ir/IVar "i")) 2)
+         (fx= (bd/access-align 128 2 (ir/IMask 3 (ir/IVar "p"))) 2)
+         (fx= (bd/iexpr-stride (ir/IAdd (ir/IConst 8) (ir/IConst 4))) 4)
+         (fx= (bd/iexpr-stride (ir/IClamp 0 7 (ir/IConst 0))) 1)
+         (range-err (ir/IAdd (ir/IConst 2147483646) (ir/IVar "j")))
+         (range-is (ir/IAdd (ir/IConst 2147483644) (ir/IVar "j")) 2147483644 2147483646)
+         (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TI32) (ld (ir/TI32) "tab" (ir/IConst 0))))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TI32) (ld (ir/TI32) "st" (ir/IConst 0))))) 1)
+         (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TI16x8) (ld (ir/TI16x8) "tab" (ir/IConst 0))))) 1)))
+
+  ;; A kernel with a 3-element table for vector width edge checks.
+  (def- kern3 ((steps (list ir/Step))) -> ir/Kernel
+    (ir/make-kernel "t3" 256 1 1 (list 48000) 6 16 4 t 1000000
+                    (list (ir/make-region "c3" (ir/EF32) 3 16 (ir/KTable) ""))
+                    steps))
+
+  (def- nv3 ((k ir/StepKind) (b (list ir/Stmt))) -> i64
+    (len (bd/kernel-bounds-violations (kern3 (list (ir/make-step "n" k 1 1 b))))))
+
+  ;; A kernel with a 67M-word i16 table for the exact byte-limit edge.
+  (def- kern-hi16 ((steps (list ir/Step))) -> ir/Kernel
+    (ir/make-kernel "thi" 256 1 1 (list 48000) 6 16 4 t 1000000
+                    (list (ir/make-region "hi16" (ir/EI16) 67108865 16 (ir/KTable) ""))
+                    steps))
+
+  (def- nvh ((k ir/StepKind) (b (list ir/Stmt))) -> i64
+    (len (bd/kernel-bounds-violations (kern-hi16 (list (ir/make-step "n" k 1 1 b))))))
+
+  ;; Group 13: vector width exactly one past the region and block/delay site fields.
+  (def- sites-block ((b (list ir/Stmt))) -> (list bd/AccessSite)
+    (match (bd/kernel-access-sites (kern (list (ir/make-step "n" (ir/SKBlock 2) 1 0 b))))
+      ((res/Ok xs) xs)
+      ((res/Err _) nil)))
+
+  (def t-edges () -> bool
+    (let* ((fr (ir/SKFrame))
+          (one (ir/XInt (ir/TI32) 1))
+          (blk (sites-block (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst 0))))))
+          (dl30 (sites (list (ir/SOut 0 (ir/XDelayRead "p30" one))))))
+      (and (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32x4) "c3" (ir/IConst 0))))) 1)
+           (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32) "c3" (ir/IConst 2))))) 0)
+           (fx= (nv3 fr (list (ir/SOut 0 (ld (ir/TF32) "c3" (ir/IConst 3))))) 1)
+           (fx= (len blk) 1)
+           (site-is (car blk) nil (ir/IConst 0) 1 2 4)
+           (fx= (len dl30) 1)
+           (site-is (car dl30) nil (ir/IMask 30 (ir/IVar "_cur")) 1 1073741824 4)
+           (fx= (nvh fr (list (ir/SOut 0 (ld (ir/TI32) "hi16" (ir/IConst 67108863))))) 0)
+           (fx= (nvh fr (list (ir/SOut 0 (ld (ir/TI32) "hi16" (ir/IConst 67108864))))) 1))))
+
+  ;; Group 14: a counter with a single trip has the exact range [0, 0], and the stride of a
+  ;; negative constant uses its absolute value (0 is divided by every power of two; any other
+  ;; constant by the largest power of two dividing it).
+  (def t-trip1-stride () -> bool
+    (and (match (bd/iexpr-range (list (bd/make-varinfo "u" 1 nil)) (ir/IMulc 5 (ir/IVar "u")))
+           ((res/Ok r) (and (fx= (bd/range-lo r) 0) (fx= (bd/range-hi r) 0))) ((res/Err _) nil))
+         (fx= (bd/iexpr-stride (ir/IConst -8)) 8)
+         (fx= (bd/iexpr-stride (ir/IConst -1)) 1)
+         (fx= (bd/iexpr-stride (ir/IConst -12)) 4)))
+)
