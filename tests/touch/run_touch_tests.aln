@@ -759,6 +759,7 @@
       "tests/touch/unit/android_sdk/transform_cases.aln"
       "tests/touch/unit/android_sdk/viewport_cases.aln"
       "tests/touch/unit/test_desktop_host.aln"
+      "tests/touch/unit/test_desktop_host_edges.aln"
       "tests/touch/unit/test_web_bundle.aln"
       "tests/touch/unit/web_bundle_mods/support.aln"
       "tests/touch/unit/web_bundle_mods/shadow_template.aln"
@@ -2242,10 +2243,12 @@
                         1)))
              (+ e1 (+ e2 (+ c1 (+ c2 (+ c3 (+ c5 (+ c5b (+ lk qr)))))))))))))))
 
-;; Run the pure-Alien AM_PROFILE_UI_V1 desktop host verification suite (tests/touch/unit/test_desktop_host.aln).
+;; Run the pure-Alien AM_PROFILE_UI_V1 desktop host suites (tests/touch/unit/test_desktop_host.aln and its edge cases).
 (def- desktop-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
-  (run "Pure-Alien Desktop host suite (touch.desktop_host)"
-    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_desktop_host.aln")))
+  (+ (run "Pure-Alien Desktop host suite (touch.desktop_host)"
+       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_desktop_host.aln"))
+     (run "Pure-Alien Desktop host PPM and patch edge cases"
+       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_desktop_host_edges.aln"))))
 
 ;; Run the generated-Kotlin turn-runner probe.
 (def- kotlin-turn-runner-suite ((root str)) -> i64 (!io !exec)
