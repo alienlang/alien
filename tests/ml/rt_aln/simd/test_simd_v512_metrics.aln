@@ -80,6 +80,11 @@
 (def- overlap ((a Metrics) (x int) (xn int) (y int) (yn int)) -> i64 !ffi
   (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (metrics-overlap a) x xn y yn))
 
+;; mmap reports failure as all ones, which an i64 parameter cannot hold. Null is refused too, as the
+;; kernels reject it.
+(def- check-mmap! ((p int) (label str)) -> i64
+  (check! (not (or (= p 0) (= p 18446744073709551615))) label))
+
 ;; On Linux, the sysconf selector for _SC_PAGESIZE is 30. Use its returned
 ;; page size, never a hardcoded distance between the mapped and protected pages.
 (def- alloc ((n i64) (guard bool)) -> Buffer !ffi
@@ -88,7 +93,7 @@
       (let ((page (c-sysconf 30)))
         (check! (fx>= page size) "sysconf(_SC_PAGESIZE) is too small")
         (let* ((bytes (fx* page 2)) (p (c-mmap 0 bytes 3 34 -1 0)))
-          (check! (not (u64= p 18446744073709551615)) "mmap failed")
+          (check-mmap! p "mmap failed")
           (check! (= (c-mprotect (ffi-ptr-add p page) page 0) 0) "mprotect failed")
           (make-buffer p (ffi-ptr-add p (fx- page size)) bytes)))
       (let ((p (c-malloc size)))
@@ -454,15 +459,16 @@
 ;; Reject huge synthetic aliases before any dereference. Use PROT_NONE so an
 ;; accidental load fails immediately rather than traversing gigabytes of data.
 ;; Separate the probe's other operands far enough that they cannot mask a bug.
-(def- huge-aliases! ((a Metrics)) -> i64 (!ffi !dyn)
+(def- huge-aliases! ((a Metrics)) -> i64 (!ffi !dyn !try)
   (let* ((bytes 17179869184) (x (c-mmap 0 bytes 0 16418 -1 0))
-         (y (ffi-ptr-add x 12884901888)))
-    (check! (not (u64= x 18446744073709551615)) "sparse span reservation failed")
-    (last-overlaps! (lambda ((s i64) (d i64)) (focal a s y d 536870913 0.5 2.0))
-                    x 2147483652 4294967304 "focal >4GiB output")
-    (last-overlaps! (lambda ((s i64) (d i64)) (triplet a s y y d 3 357913942 1.0))
-                    x 4294967304 24 "triplet >4GiB input")
-    (check! (fx= (c-munmap x bytes) 0) "release sparse spans")))
+         (_mapped (check-mmap! x "sparse span reservation failed")) (y (ffi-ptr-add x 12884901888)))
+    (unwind-protect
+      (progn
+        (last-overlaps! (lambda ((s i64) (d i64)) (focal a s y d 536870913 0.5 2.0))
+                        x 2147483652 4294967304 "focal >4GiB output")
+        (last-overlaps! (lambda ((s i64) (d i64)) (triplet a s y y d 3 357913942 1.0))
+                        x 4294967304 24 "triplet >4GiB input"))
+      (check! (fx= (c-munmap x bytes) 0) "release sparse spans"))))
 
 ;; Verify every byte of an operand stayed unchanged after rejected calls.
 (def- unchanged! ((p i64) (bytes i64) (value i64)) -> i64 !ffi
