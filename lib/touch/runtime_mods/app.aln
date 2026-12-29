@@ -92,29 +92,8 @@
          (= (wave3insets-safe-right-q4 a) (wave3insets-safe-right-q4 b))
          (= (wave3insets-keyboard-bot-q4 a) (wave3insets-keyboard-bot-q4 b))))
 
-  ;; Staged turn data held between PATCH_PENDING and app-commit / app-abort.
-  (struct (StagedTurn s)
-    (state s)
-    (state-changed bool)
-    (snapshot rec/TreeSnapshot)
-    (tree-changed bool)
-    (view-epoch i64)
-    (code-epoch i64)
-    (frame-seq i64)
-    (measure-env-gen i64)
-    (display-scale-q4 i64)
-    (vp-w-q4 i64)
-    (vp-h-q4 i64)
-    (insets Wave3Insets)
-    (list-states (list ListRtState))
-    (scroll-states (list lay/ScrollViewState))
-    (pending-async (list (pair i64 i64)))
-    (next-async-id i64)
-    (effects-bytes str)
-    (has-effects bool)
-    (clear-force-reset bool))
-
-  ;; Complete immutable reference state machine for an AlienTouch application.
+  ;; Complete immutable reference state machine for an AlienTouch application. tree-current is true while the committed
+  ;; tree is what spec lays out for the committed state; staged is the whole runtime that app-commit publishes.
   (struct (AppRuntime s)
     (profile i64)
     (spec (AppSpec s))
@@ -138,7 +117,8 @@
     (scroll-states (list lay/ScrollViewState))
     (pending-async (list (pair i64 i64)))
     (next-async-id i64)
-    (staged (res/Option (StagedTurn s))))
+    (tree-current bool)
+    (staged (res/Option (AppRuntime s))))
 
   ;; Single-allocation AppRuntime updater macro validating keys at macro-expansion time and evaluating rt once.
   (defmacro upd-rt (rt &rest kvs)
@@ -146,7 +126,7 @@
                      committed-code-epoch committed-frame-seq committed-measure-env-gen
                      display-scale-q4 vp-w-q4 vp-h-q4 insets turn-state pending-token
                      force-full-reset unacked-effects committed-effects-bytes list-states
-                     scroll-states pending-async next-async-id staged))
+                     scroll-states pending-async next-async-id tree-current staged))
            (parse (lambda (self xs acc)
                     (cond
                       ((null xs) acc)
@@ -187,27 +167,19 @@
            (find-mounted-loop rest stk nid)
            (find-mounted-loop kids (if (null rest) stk (cons rest stk)) nid))))))
 
-  ;; Find a MountedNode by node-id within a single subtree (O(1) stack).
-  (def- find-mounted-in-node ((mn rec/MountedNode) (nid i64)) -> (res/Option rec/MountedNode)
-    (find-mounted-loop (list mn) nil nid))
+  ;; Prepend the reversed presentation roots of ps to acc.
+  (def- rev-pres-roots ((ps (list rec/MountedPresentEntry)) (acc (list rec/MountedNode))) -> (list rec/MountedNode)
+    (if (null ps) acc (rev-pres-roots (cdr ps) (cons (rec/mountedpresententry-root (car ps)) acc))))
 
-  ;; Find a MountedNode by node-id across main root and presentation stack.
-  (def- find-mounted-in-pres ((ps (list rec/MountedPresentEntry)) (nid i64)) -> (res/Option rec/MountedNode)
-    (if (null ps)
-      (res/None)
-      (match (find-mounted-in-node (rec/mountedpresententry-root (car ps)) nid)
-        ((res/Some found) (res/Some found))
-        ((res/None) (find-mounted-in-pres (cdr ps) nid)))))
+  ;; Every root of snap: the optional main tree, then the presentation screens in stack order.
+  (def- snap-roots ((snap rec/TreeSnapshot)) -> (list rec/MountedNode)
+    (let* ((ps (rec/treesnapshot-present-stack snap))
+           (rs (if (null ps) nil (reverse (rev-pres-roots ps nil)))))
+      (match (rec/treesnapshot-root snap) ((res/Some rn) (cons rn rs)) ((res/None) rs))))
 
   ;; Find a MountedNode by node-id anywhere in committed TreeSnapshot.
   (def- find-mounted-node ((snap rec/TreeSnapshot) (nid i64)) -> (res/Option rec/MountedNode)
-    (match (rec/treesnapshot-root snap)
-      ((res/Some rn)
-       (match (find-mounted-in-node rn nid)
-         ((res/Some found) (res/Some found))
-         ((res/None) (find-mounted-in-pres (rec/treesnapshot-present-stack snap) nid))))
-      ((res/None)
-       (find-mounted-in-pres (rec/treesnapshot-present-stack snap) nid))))
+    (find-mounted-loop (snap-roots snap) nil nid))
 
   ;; Look up committed handler-id for ev-kind on MountedNode mn (0 if unbound).
   (def- find-bound-handler ((bs (list ui/EventBind)) (evk i64)) -> i64
@@ -296,59 +268,36 @@
            (lay/listwindowinfo-jump-seq lw) new-gen (if reset-sseq 0 (listrtstate-last-sample-seq old))
            (fx/ (abs-i64 (listrtstate-velocity-q4 old)) 256))))))
 
-  ;; Explicit-stack preorder collection of ListRtStates and optional ScrollViewStates (O(1) stack on Wasm32).
-  (def- collect-scroll-and-list-loop ((xs (list rec/MountedNode)) (stk (list (list rec/MountedNode)))
-                                      (prev (list ListRtState)) (is-reset bool) (want-scroll bool)
-                                      (acc (pair (list ListRtState) (list lay/ScrollViewState))))
-    -> (pair (list ListRtState) (list lay/ScrollViewState))
+  ;; Collect the LAZY_LIST and SCROLL_VIEW nodes under xs in reverse preorder (O(1) stack on Wasm32), so later passes
+  ;; over list windows and scroll offsets never revisit the rest of the tree.
+  (def- rev-scrollables ((xs (list rec/MountedNode)) (stk (list (list rec/MountedNode))) (acc (list rec/MountedNode)))
+    -> (list rec/MountedNode)
     (if (null xs)
-      (if (null stk) acc (collect-scroll-and-list-loop (car stk) (cdr stk) prev is-reset want-scroll acc))
-      (let* ((mn (car xs)) (rest (cdr xs)) (k (rec/mountednode-kind mn))
-             (acc1 (cond
-                     ((= k (p/AM-VIEW-LAZY-LIST))
-                      (let ((nst (list-rt-from-mounted mn prev is-reset)))
-                        (if (null nst) acc (cons (put-list-rt (car acc) nst) (cdr acc)))))
-                     ((and want-scroll (= k (p/AM-VIEW-SCROLL-VIEW)))
-                      (match (rec/mountednode-scroll-info mn)
-                        ((res/None) acc)
-                        ((res/Some si)
-                         (cons (car acc)
-                               (put-scroll-sv (cdr acc)
-                                 (lay/make-scrollviewstate (rec/mountednode-key mn)
-                                   (lay/scrollviewinfo-restore-scroll-y-q4 si) (lay/scrollviewinfo-jump-seq si)))))))
-                     (t acc)))
-             (kids (rec/mountednode-children mn)))
+      (if (null stk) acc (rev-scrollables (car stk) (cdr stk) acc))
+      (let* ((mn (car xs)) (rest (cdr xs)) (k (rec/mountednode-kind mn)) (kids (rec/mountednode-children mn))
+             (acc1 (if (or (= k (p/AM-VIEW-LAZY-LIST)) (= k (p/AM-VIEW-SCROLL-VIEW))) (cons mn acc) acc)))
         (if (null kids)
-          (collect-scroll-and-list-loop rest stk prev is-reset want-scroll acc1)
-          (collect-scroll-and-list-loop kids (if (null rest) stk (cons rest stk)) prev is-reset want-scroll acc1)))))
+          (rev-scrollables rest stk acc1)
+          (rev-scrollables kids (if (null rest) stk (cons rest stk)) acc1)))))
 
-  ;; Collect updated ListRtStates from laid-out MountedNode subtree (O(1) stack).
-  (def- collect-list-rt-from-node ((mn rec/MountedNode) (prev (list ListRtState))
-                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
-    (car (collect-scroll-and-list-loop (list mn) nil prev is-reset nil (cons acc nil))))
-
-  ;; Collect updated ListRtStates from presentation stack entries.
-  (def- collect-list-rt-from-pres ((ps (list rec/MountedPresentEntry)) (prev (list ListRtState))
-                                   (is-reset bool) (acc (list ListRtState))) -> (list ListRtState)
-    (if (null ps) acc
-      (collect-list-rt-from-pres (cdr ps) prev is-reset
-        (collect-list-rt-from-node (rec/mountedpresententry-root (car ps)) prev is-reset acc))))
-
-  ;; Collect list and scroll states in one preorder traversal for each root (O(1) stack).
-  (def- collect-scroll-and-list-node ((mn rec/MountedNode) (prev (list ListRtState))
-                                      (is-reset bool)
-                                      (acc (pair (list ListRtState) (list lay/ScrollViewState))))
+  ;; Updated (list-states . scroll-states) of the scrollable nodes ns, visited in preorder.
+  (def- collect-scroll-states ((ns (list rec/MountedNode)) (prev (list ListRtState)) (is-reset bool)
+                               (ls (list ListRtState)) (ss (list lay/ScrollViewState)))
     -> (pair (list ListRtState) (list lay/ScrollViewState))
-    (collect-scroll-and-list-loop (list mn) nil prev is-reset t acc))
+    (if (null ns)
+      (cons ls ss)
+      (let* ((mn (car ns)) (nst (list-rt-from-mounted mn prev is-reset)))
+        (collect-scroll-states (cdr ns) prev is-reset (if (null nst) ls (put-list-rt ls nst))
+          (match (rec/mountednode-scroll-info mn)
+            ((res/None) ss)
+            ((res/Some si)
+             (put-scroll-sv ss (lay/make-scrollviewstate (rec/mountednode-key mn)
+                                 (lay/scrollviewinfo-restore-scroll-y-q4 si) (lay/scrollviewinfo-jump-seq si)))))))))
 
-  ;; Collect updated ListRtStates and ScrollViewStates from presentation stack entries.
-  (def- collect-scroll-and-list-pres ((ps (list rec/MountedPresentEntry)) (prev (list ListRtState))
-                                      (is-reset bool)
-                                      (acc (pair (list ListRtState) (list lay/ScrollViewState))))
+  ;; Updated (list-states . scroll-states) of every laid-out root of snap.
+  (def- snap-scroll-states ((snap rec/TreeSnapshot) (prev (list ListRtState)) (is-reset bool))
     -> (pair (list ListRtState) (list lay/ScrollViewState))
-    (if (null ps) acc
-      (collect-scroll-and-list-pres (cdr ps) prev is-reset
-        (collect-scroll-and-list-node (rec/mountedpresententry-root (car ps)) prev is-reset acc))))
+    (collect-scroll-states (reverse (rev-scrollables (snap-roots snap) nil nil)) prev is-reset nil nil))
 
   ;; Look up staged last-host-rev for node-id nid in assoc list, falling back to committed rev.
   (def- get-staged-host-rev ((revs (list (pair i64 i64))) (nid i64) (fallback i64)) -> i64
@@ -779,33 +728,79 @@
   ;; Public AppRuntime API: init, step, commit, abort, effects, recovery-reset
   ;; ---------------------------------------------------------------------------
 
-  ;; Initialize a fresh AppRuntime under explicit profile (0=LEGACY, 1=WAVE3, 2=UI_V1).
-  (def (app-init-profile s) ((profile i64) (spec (AppSpec s))) -> (res/Result (AppRuntime s) i64)
-    (if (not (p/am-profile-valid-p profile))
-      (res/Err (p/AM-ERR-INVALID))
-      (let* ((ifn (appspec-init-fn spec))
-             (s0 (ifn)))
-        (res/Ok (make-appruntime profile spec s0 (rec/empty-tree-snapshot)
-                                 0 1 1 0 0
-                                 16 0 0 (zero-insets)
-                                 (TURN-IDLE) 0 t nil ""
-                                 nil nil nil 1 (res/None))))))
-
-  ;; Initialize a fresh AppRuntime under AM_PROFILE_LEGACY_V1 at epoch 0, frame 0, IDLE.
-  (def (app-init s) ((spec (AppSpec s))) -> (AppRuntime s)
-    (let* ((ifn (appspec-init-fn spec))
-           (s0 (ifn)))
-      (make-appruntime (p/AM-PROFILE-LEGACY-V1) spec s0 (rec/empty-tree-snapshot)
+  ;; Fresh AppRuntime under a valid profile at epoch 0, frame 0, IDLE.
+  (def- (fresh-rt s) ((profile i64) (spec (AppSpec s))) -> (AppRuntime s)
+    (let ((ifn (appspec-init-fn spec)))
+      (make-appruntime profile spec (ifn) (rec/empty-tree-snapshot)
                        0 1 1 0 0
                        16 0 0 (zero-insets)
                        (TURN-IDLE) 0 t nil ""
-                       nil nil nil 1 (res/None))))
+                       nil nil nil 1 nil (res/None))))
 
-  ;; Replace the text measurer on AppRuntime spec without altering committed or staged state.
+  ;; Initialize a fresh AppRuntime under explicit profile (0=LEGACY, 1=WAVE3, 2=UI_V1).
+  (def (app-init-profile s) ((profile i64) (spec (AppSpec s))) -> (res/Result (AppRuntime s) i64)
+    (if (p/am-profile-valid-p profile) (res/Ok (fresh-rt profile spec)) (res/Err (p/AM-ERR-INVALID))))
+
+  ;; Initialize a fresh AppRuntime under AM_PROFILE_LEGACY_V1 at epoch 0, frame 0, IDLE.
+  (def (app-init s) ((spec (AppSpec s))) -> (AppRuntime s)
+    (fresh-rt (p/AM-PROFILE-LEGACY-V1) spec))
+
+  ;; Replace the text measurer on AppRuntime spec without altering committed or staged state. The committed tree may no
+  ;; longer be what the new measurer lays out, so the next turn that needs its layout runs it again.
   (def (app-with-measure-fn s) ((rt (AppRuntime s)) (mfn (fn (str i64 i64 i64 i64) (pair i64 i64)))) -> (AppRuntime s)
     (let ((sp (appruntime-spec rt)))
       (upd-rt rt spec (make-appspec (appspec-init-fn sp) (appspec-update-fn sp) (appspec-view-fn sp)
-                                    (appspec-render-row-fn sp) mfn))))
+                                    (appspec-render-row-fn sp) mfn)
+                 tree-current nil
+                 staged (match (appruntime-staged rt)
+                          ((res/None) (res/None))
+                          ((res/Some nrt) (res/Some (app-with-measure-fn nrt mfn)))))))
+
+  ;; BatchAcc holding rt's committed state before any event of the turn.
+  (def- (turn-acc s) ((rt (AppRuntime s))) -> (BatchAcc s)
+    (make-batchacc (appruntime-state rt) nil
+                   (appruntime-display-scale-q4 rt)
+                   (appruntime-vp-w-q4 rt)
+                   (appruntime-vp-h-q4 rt)
+                   (appruntime-insets rt)
+                   (appruntime-committed-measure-env-gen rt)
+                   (appruntime-list-states rt)
+                   (appruntime-scroll-states rt)
+                   nil nil nil nil
+                   (appruntime-pending-async rt) nil
+                   (appruntime-next-async-id rt) nil))
+
+  ;; Stage a turn: encode b1's effects, build the runtime app-commit publishes from b1 and rout with list states ls and
+  ;; scroll states ss, and wrap it in a PATCH_PENDING rt with its envelope. cur is the staged tree-current.
+  (def- (stage-turn s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (rout rec/ReconcileOutput) (ls (list ListRtState))
+                        (ss (list lay/ScrollViewState)) (cur bool)) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
+    (let ((effs (batchacc-emitted-effects b1))
+          (cep (appruntime-committed-code-epoch rt)))
+      (let-result ((eff-bytes (if (null effs) (res/Ok "")
+                                (cod/encode-amef-profile (appruntime-profile rt)
+                                                         (cod/make-amefpacket cep (reverse effs))))))
+        (let* ((tok (fx+ (appruntime-pending-token rt) 1))
+               (snap (rec/reconcileoutput-snapshot rout))
+               (nvep (rec/reconcileoutput-next-view-epoch rout))
+               (mgen (rec/treesnapshot-measure-env-gen snap))
+               (nrt (upd-rt rt state (batchacc-state b1) committed-snapshot snap
+                            committed-view-epoch (rec/treesnapshot-view-epoch snap) next-view-epoch nvep
+                            committed-frame-seq (rec/treesnapshot-frame-seq snap) committed-measure-env-gen mgen
+                            display-scale-q4 (batchacc-scale-q4 b1) vp-w-q4 (batchacc-vp-w-q4 b1)
+                            vp-h-q4 (batchacc-vp-h-q4 b1) insets (batchacc-insets b1)
+                            pending-token tok
+                            force-full-reset (and (appruntime-force-full-reset rt)
+                                                  (not (rec/reconcileoutput-used-full-reset rout)))
+                            unacked-effects (not (null effs)) committed-effects-bytes eff-bytes
+                            list-states ls scroll-states ss pending-async (batchacc-pending-async b1)
+                            next-async-id (batchacc-next-async-id b1) tree-current cur)))
+          (res/Ok (cons (upd-rt rt next-view-epoch nvep turn-state (TURN-PATCH-PENDING) pending-token tok
+                                staged (res/Some nrt))
+                        (make-patchenvelope tok cep mgen
+                                            (rec/reconcileoutput-bytes rout) (rec/reconcileoutput-packet rout)
+                                            (reverse (batchacc-consumed-async b1))
+                                            (reverse (batchacc-text-revs-ack b1))
+                                            (reverse (batchacc-scroll-acks b1)))))))))
 
   ;; Execute non-executing transactional async quarantine (AM_EV_FLAG_QUARANTINE_ASYNC).
   (def- (step-quarantine-async s) ((rt (AppRuntime s)) (evs (list cod/AmevRecord))) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
@@ -814,39 +809,25 @@
       (let* ((ev (car evs))
              (k (cod/amevrecord-kind ev))
              (id (cod/u32-bits (cod/amevrecord-arg1 ev)))
-             (ev-cep (cod/u32-bits (cod/amevrecord-arg3 ev))))
-        (if (or (not (or (= k (p/AM-EV-TIMER)) (= k (p/AM-EV-EFFECT-RESULT))))
-                (not (= ev-cep (appruntime-committed-code-epoch rt)))
-                ;; Quarantine retires exactly one issued completion; an unissued
-                ;; or already-consumed (kind, id) is rejected (R15 H-8).
-                (res/none-p (remove-async k id (appruntime-pending-async rt) nil)))
-          (res/Err (p/AM-ERR-INVALID))
-          (let* ((tok (fx+ (appruntime-pending-token rt) 1))
-                 (pend1 (res/some-val (remove-async k id (appruntime-pending-async rt) nil)))
-                 (pkt (cod/make-ambppacket 0 (appruntime-committed-view-epoch rt)
-                                           (appruntime-committed-frame-seq rt) nil)))
-            (let-result ((pbytes (cod/encode-ambp-profile (appruntime-profile rt) pkt)))
-              (let* ((st (make-stagedturn (appruntime-state rt) nil
-                                          (appruntime-committed-snapshot rt) nil
-                                          (appruntime-committed-view-epoch rt)
-                                          (appruntime-committed-code-epoch rt)
-                                          (appruntime-committed-frame-seq rt)
-                                          (appruntime-committed-measure-env-gen rt)
-                                          (appruntime-display-scale-q4 rt)
-                                          (appruntime-vp-w-q4 rt)
-                                          (appruntime-vp-h-q4 rt)
-                                          (appruntime-insets rt)
-                                          (appruntime-list-states rt)
-                                          (appruntime-scroll-states rt)
-                                          pend1 (appruntime-next-async-id rt)
-                                          "" nil nil))
-                     (rt1 (upd-rt rt turn-state (TURN-PATCH-PENDING) pending-token tok staged (res/Some st)))
-                     (env (make-patchenvelope tok (appruntime-committed-code-epoch rt)
-                                              (appruntime-committed-measure-env-gen rt)
-                                              pbytes pkt (list (cons k id)) nil nil)))
-                (res/Ok (cons rt1 env)))))))))
+             (snap (appruntime-committed-snapshot rt)))
+        ;; Quarantine retires exactly one issued completion; an unissued
+        ;; or already-consumed (kind, id) is rejected (R15 H-8).
+        (match (if (and (or (= k (p/AM-EV-TIMER)) (= k (p/AM-EV-EFFECT-RESULT)))
+                        (= (cod/u32-bits (cod/amevrecord-arg3 ev)) (appruntime-committed-code-epoch rt)))
+                 (remove-async k id (appruntime-pending-async rt) nil)
+                 (res/None))
+          ((res/None) (res/Err (p/AM-ERR-INVALID)))
+          ((res/Some pend1)
+           (let* ((b0 (turn-acc rt))
+                  (pkt (cod/make-ambppacket 0 (appruntime-committed-view-epoch rt)
+                                            (appruntime-committed-frame-seq rt) nil)))
+             (let-result ((pbytes (cod/encode-ambp-profile (appruntime-profile rt) pkt)))
+               (stage-turn rt (upd-ba b0 pending-async pend1 consumed-async (list (cons k id)))
+                           (rec/make-reconcileoutput snap pkt pbytes nil (appruntime-next-view-epoch rt))
+                           (appruntime-list-states rt) (appruntime-scroll-states rt) (appruntime-tree-current rt)))))))))
 
-  ;; Emit direct zero-layout recovery reset patch from committed snapshot.
+  ;; Emit direct zero-layout recovery reset patch from committed snapshot. It drops the velocity that sized each list
+  ;; window, so the reset tree is not tree-current.
   (def (app-emit-recovery-reset s) ((rt (AppRuntime s))) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
     (cond
       ((not (= (appruntime-turn-state rt) (TURN-IDLE)))
@@ -854,40 +835,12 @@
       ((appruntime-unacked-effects rt)
        (res/Err (p/AM-ERR-EFFECTS-PENDING)))
       (t
-       (match (rec/emit-recovery-reset-patch-profile (appruntime-profile rt)
-                                                     (appruntime-committed-snapshot rt)
-                                                     (appruntime-next-view-epoch rt))
-         ((res/Err e) (res/Err e))
-         ((res/Ok rout)
-          (let* ((tok (fx+ (appruntime-pending-token rt) 1))
-                 (nsnap (rec/reconcileoutput-snapshot rout))
-                 (lrt0 (match (rec/treesnapshot-root nsnap)
-                         ((res/None) nil)
-                         ((res/Some rn) (collect-list-rt-from-node rn (appruntime-list-states rt) t nil))))
-                 (lrt1 (collect-list-rt-from-pres (rec/treesnapshot-present-stack nsnap)
-                                                  (appruntime-list-states rt) t lrt0))
-                 (st (make-stagedturn (appruntime-state rt) nil
-                                      nsnap t
-                                      (rec/treesnapshot-view-epoch nsnap)
-                                      (appruntime-committed-code-epoch rt)
-                                      (rec/treesnapshot-frame-seq nsnap)
-                                      (rec/treesnapshot-measure-env-gen nsnap)
-                                      (appruntime-display-scale-q4 rt)
-                                      (appruntime-vp-w-q4 rt)
-                                      (appruntime-vp-h-q4 rt)
-                                      (appruntime-insets rt)
-                                      lrt1 (appruntime-scroll-states rt)
-                                      (appruntime-pending-async rt)
-                                      (appruntime-next-async-id rt)
-                                      "" nil t))
-                 (rt1 (upd-rt rt next-view-epoch (rec/reconcileoutput-next-view-epoch rout)
-                              turn-state (TURN-PATCH-PENDING) pending-token tok staged (res/Some st)))
-                 (env (make-patchenvelope tok (appruntime-committed-code-epoch rt)
-                                          (rec/treesnapshot-measure-env-gen nsnap)
-                                          (rec/reconcileoutput-bytes rout)
-                                          (rec/reconcileoutput-packet rout)
-                                          nil nil nil)))
-            (res/Ok (cons rt1 env))))))))
+       (let-result ((rout (rec/emit-recovery-reset-patch-profile (appruntime-profile rt)
+                                                                 (appruntime-committed-snapshot rt)
+                                                                 (appruntime-next-view-epoch rt))))
+         (stage-turn rt (turn-acc rt) rout
+                     (car (snap-scroll-states (rec/reconcileoutput-snapshot rout) (appruntime-list-states rt) t))
+                     (appruntime-scroll-states rt) nil)))))
 
   ;; True iff mn carries a per-turn has-new-jump flag (must bail once to clear on full reconcile).
   (def- node-has-new-jump? ((mn rec/MountedNode)) -> bool
@@ -898,31 +851,38 @@
           ((res/None) nil)
           ((res/Some si) (lay/scrollviewinfo-has-new-jump si)))))
 
-  ;; Explicit-stack preorder search for the sole node of want-kind, returning count=2 on >1 or pending jump (O(1) stack).
-  (def- find-sole-kind-loop ((xs (list rec/MountedNode)) (stk (list (list rec/MountedNode)))
-                             (want-kind i64) (cnt i64) (found (res/Option rec/MountedNode)))
-    -> (pair i64 (res/Option rec/MountedNode))
+  ;; The only node of want-kind among the scrollable nodes ns, or nil on none, several, or any pending jump.
+  (def- sole-scrollable ((ns (list rec/MountedNode)) (want-kind i64) (found (? rec/MountedNode))) -> (? rec/MountedNode)
     (cond
-      ((> cnt 1) (cons cnt found))
-      ((null xs)
-       (if (null stk) (cons cnt found) (find-sole-kind-loop (car stk) (cdr stk) want-kind cnt found)))
-      (t
-       (let ((mn (car xs)) (rest (cdr xs)))
-         (if (node-has-new-jump? mn)
-           (cons 2 (res/None))
-           (let* ((hit (= (rec/mountednode-kind mn) want-kind))
-                  (cnt1 (if hit (fx+ cnt 1) cnt))
-                  (f1 (if hit (res/Some mn) found))
-                  (kids (rec/mountednode-children mn)))
-             (cond
-               ((> cnt1 1) (cons cnt1 f1))
-               ((null kids) (find-sole-kind-loop rest stk want-kind cnt1 f1))
-               (t (find-sole-kind-loop kids (if (null rest) stk (cons rest stk)) want-kind cnt1 f1)))))))))
+      ((null ns) found)
+      ((node-has-new-jump? (car ns)) nil)
+      ((not (= (rec/mountednode-kind (car ns)) want-kind)) (sole-scrollable (cdr ns) want-kind found))
+      ((null found) (sole-scrollable (cdr ns) want-kind (car ns)))
+      (t nil)))
 
-  ;; Count LAZY_LIST nodes in subtree mn, returning (count . last-found-opt); returns count=2 on >1 or pending jump flag.
-  (def- find-sole-lazy-node ((mn rec/MountedNode) (cnt i64) (found (res/Option rec/MountedNode)))
-    -> (pair i64 (res/Option rec/MountedNode))
-    (find-sole-kind-loop (list mn) nil (p/AM-VIEW-LAZY-LIST) cnt found))
+  ;; True iff laying out the scrollable nodes ns again from list states ls and scroll states ss reproduces them: no
+  ;; pending jump or velocity overscan, and every window and offset equals its state.
+  (def- settled? ((ns (list rec/MountedNode)) (ls (list ListRtState)) (ss (list lay/ScrollViewState))) -> bool
+    (cond
+      ((null ns) t)
+      ((node-has-new-jump? (car ns)) nil)
+      ((match (rec/mountednode-list-window (car ns))
+         ((res/Some lw)
+          (let ((st (get-list-rt ls (lay/listwindowinfo-list-id lw))))
+            (and (= (listrtstate-velocity-q4 st) 0) (= (listrtstate-last-win-vel-bucket st) 0)
+                 (= (listrtstate-effective-scroll-y-q4 st) (lay/listwindowinfo-restore-scroll-y-q4 lw))
+                 (= (listrtstate-committed-max-scroll st) (lay/listwindowinfo-max-scroll lw))
+                 (= (listrtstate-committed-jump-seq st) (lay/listwindowinfo-jump-seq lw))
+                 (= (listrtstate-committed-scroll-gen st) (lay/listwindowinfo-scroll-gen lw)))))
+         ((res/None)
+          (match (rec/mountednode-scroll-info (car ns))
+            ((res/None) nil)
+            ((res/Some si)
+             (let ((st (get-scroll-sv ss (rec/mountednode-key (car ns)))))
+               (and (= (lay/scrollviewstate-effective-scroll-y-q4 st) (lay/scrollviewinfo-restore-scroll-y-q4 si))
+                    (= (lay/scrollviewstate-committed-jump-seq st) (lay/scrollviewinfo-jump-seq si))))))))
+       (settled? (cdr ns) ls ss))
+      (t nil)))
 
   ;; Return a copy of mn with its children replaced by nkids.
   (def- mn-replace-kids ((mn rec/MountedNode) (nkids (list rec/MountedNode))) -> rec/MountedNode
@@ -935,48 +895,39 @@
                           (rec/mountednode-last-core-rev mn) (rec/mountednode-last-host-rev mn)))
 
   ;; Rebuild only the path from the updated node back to root in O(1) stack.
-  (def- replace-mounted-up ((child rec/MountedNode)
+  (def- replace-mounted-up ((child rec/MountedNode) (left (list rec/MountedNode)) (right (list rec/MountedNode))
                             (stk (list (tuple rec/MountedNode (list rec/MountedNode) (list rec/MountedNode)))))
     -> rec/MountedNode
     (if (null stk)
       child
-      (let* ((f (car stk))
-             (nkids (rev-append (at f 1) (cons child (at f 2)))))
-        (replace-mounted-up (mn-replace-kids (at f 0) nkids) (cdr stk)))))
+      (let ((f (car stk)))
+        (replace-mounted-up (mn-replace-kids (at f 0) (rev-append left (cons child right)))
+                            (at f 1) (at f 2) (cdr stk)))))
 
-  ;; Explicit-stack zipper updating node-id nid's list-window or scroll-info in O(1) stack.
-  (def- replace-mounted-walk ((cur rec/MountedNode) (up bool) (nid i64)
-                              (nlw (res/Option lay/ListWindowInfo)) (nsi (res/Option lay/ScrollViewInfo))
+  ;; Explicit-stack zipper putting nlw and nsi on node-id nid in O(1) stack. left holds cur's earlier siblings in
+  ;; reverse and right its later ones; only a node with children allocates a frame.
+  (def- replace-mounted-walk ((cur rec/MountedNode) (left (list rec/MountedNode)) (right (list rec/MountedNode)) (up bool)
+                              (nid i64) (nlw (res/Option lay/ListWindowInfo)) (nsi (res/Option lay/ScrollViewInfo))
                               (stk (list (tuple rec/MountedNode (list rec/MountedNode) (list rec/MountedNode)))))
     -> rec/MountedNode
-    (cond
-      (up
-       (if (null stk)
-         cur
-         (let* ((f (car stk)) (par (at f 0)) (left (at f 1)) (right (at f 2)))
-           (if (null right)
-             (replace-mounted-walk par t nid nlw nsi (cdr stk))
-             (replace-mounted-walk (car right) nil nid nlw nsi
-                                   (cons (vec par (cons cur left) (cdr right)) (cdr stk)))))))
-      ((= (rec/mountednode-node-id cur) nid)
-       (let ((upd (rec/make-mountednode nid (rec/mountednode-kind cur) (rec/mountednode-key cur)
-                                        (rec/mountednode-field-id cur) (rec/mountednode-list-id cur)
-                                        (rec/mountednode-props-i32 cur) (rec/mountednode-props-str cur)
-                                        (rec/mountednode-binds cur) (rec/mountednode-frame cur)
-                                        (rec/mountednode-children cur)
-                                        (if (res/some-p nlw) nlw (rec/mountednode-list-window cur))
-                                        (if (res/some-p nsi) nsi (rec/mountednode-scroll-info cur))
-                                        (rec/mountednode-last-core-rev cur) (rec/mountednode-last-host-rev cur))))
-         (replace-mounted-up upd stk)))
-      (t
-       (let ((kids (rec/mountednode-children cur)))
-         (if (null kids)
-           (replace-mounted-walk cur t nid nlw nsi stk)
-           (replace-mounted-walk (car kids) nil nid nlw nsi (cons (vec cur nil (cdr kids)) stk)))))))
-
-  ;; Shallow path-copy updating only node-id nid's ListWindowInfo inside a committed MountedNode tree (O(1) stack).
-  (def- replace-lazy-win-node ((mn rec/MountedNode) (nid i64) (nlw lay/ListWindowInfo)) -> rec/MountedNode
-    (replace-mounted-walk mn nil nid (res/Some nlw) (res/None) nil))
+    (if (= (rec/mountednode-node-id cur) nid)
+      (replace-mounted-up
+        (rec/make-mountednode nid (rec/mountednode-kind cur) (rec/mountednode-key cur)
+                              (rec/mountednode-field-id cur) (rec/mountednode-list-id cur)
+                              (rec/mountednode-props-i32 cur) (rec/mountednode-props-str cur)
+                              (rec/mountednode-binds cur) (rec/mountednode-frame cur)
+                              (rec/mountednode-children cur) nlw nsi
+                              (rec/mountednode-last-core-rev cur) (rec/mountednode-last-host-rev cur))
+        left right stk)
+      (let ((kids (if up nil (rec/mountednode-children cur))))
+        (cond
+          ((not (null kids))
+           (replace-mounted-walk (car kids) nil (cdr kids) nil nid nlw nsi (cons (vec cur left right) stk)))
+          ((not (null right))
+           (replace-mounted-walk (car right) (cons cur left) (cdr right) nil nid nlw nsi stk))
+          ((null stk) cur)
+          (t (let ((f (car stk)))
+               (replace-mounted-walk (at f 0) (at f 1) (at f 2) t nid nlw nsi (cdr stk))))))))
 
   ;; Check whether new-clamped preserves visible row span [vis-first, vis-end) vs old-clamped.
   (def- same-vis-span? ((total i64) (h i64) (ih i64) (old-c i64) (new-c i64)) -> bool
@@ -992,73 +943,6 @@
               (nve (if (< nve0 total) nve0 total)))
          (and (= ovf nvf) (= ove nve))))))
 
-  ;; Build and stage the AMBP packet, shallow-updated TreeSnapshot, and StagedTurn for a verified
-  ;; intra-window single-LazyList scroll. Returns None if AMBP encoding declines.
-  (def- (stage-fast-intra-scroll s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (snap rec/TreeSnapshot)
-                                     (root-mn rec/MountedNode) (mn rec/MountedNode) (lw lay/ListWindowInfo)
-                                     (clamped i64) (next-gen i64) (bumped bool) (sseq i64) (nvb i64))
-    -> (res/Option (res/Result (pair (AppRuntime s) PatchEnvelope) i64))
-    (let* ((nid (rec/mountednode-node-id mn))
-           (lid (lay/listwindowinfo-list-id lw))
-           (vep (appruntime-committed-view-epoch rt))
-           (fseq1 (fx+ (appruntime-committed-frame-seq rt) 1))
-           (emit? (or (not (= clamped (lay/listwindowinfo-restore-scroll-y-q4 lw)))
-                      (not (= next-gen (lay/listwindowinfo-scroll-gen lw)))))
-           (ops (if emit?
-                  (list (cod/BpListWindow nid lid
-                                          (lay/listwindowinfo-total-items lw)
-                                          (lay/listwindowinfo-first-idx lw)
-                                          (lay/listwindowinfo-end-idx lw)
-                                          (lay/listwindowinfo-item-h-q4 lw)
-                                          (lay/listwindowinfo-content-h-q4 lw)
-                                          (lay/listwindowinfo-window-origin-y-q4 lw)
-                                          clamped next-gen
-                                          (lay/listwindowinfo-jump-seq lw)))
-                  nil))
-           (pkt (cod/make-ambppacket 0 vep fseq1 ops)))
-      (match (cod/encode-ambp-profile (appruntime-profile rt) pkt)
-        ((res/Err _) (res/None))
-        ((res/Ok pbytes)
-         (let* ((mx (lay/listwindowinfo-max-scroll lw))
-                (nlw (lay/make-listwindowinfo
-                       lid (lay/listwindowinfo-total-items lw)
-                       (lay/listwindowinfo-first-idx lw) (lay/listwindowinfo-end-idx lw)
-                       (lay/listwindowinfo-item-h-q4 lw) (lay/listwindowinfo-content-h-q4 lw)
-                       (lay/listwindowinfo-window-origin-y-q4 lw) clamped next-gen
-                       (lay/listwindowinfo-jump-seq lw) mx nil
-                       (lay/listwindowinfo-jump-target-y-q4 lw)))
-                (nroot (replace-lazy-win-node root-mn nid nlw))
-                (nsnap (rec/make-treesnapshot (res/Some nroot) nil
-                                              (rec/treesnapshot-next-node-id snap)
-                                              vep fseq1 (batchacc-mgen b1)))
-                (lrt1 (list (make-listrtstate lid clamped 0 mx
-                                              (lay/listwindowinfo-jump-seq lw)
-                                              next-gen (if bumped 0 sseq) nvb)))
-                (tok (fx+ (appruntime-pending-token rt) 1))
-                (st (make-stagedturn (batchacc-state b1) nil nsnap t
-                                     vep (appruntime-committed-code-epoch rt) fseq1
-                                     (batchacc-mgen b1) (batchacc-scale-q4 b1)
-                                     (batchacc-vp-w-q4 b1) (batchacc-vp-h-q4 b1)
-                                     (batchacc-insets b1) lrt1
-                                     (batchacc-scroll-states b1)
-                                     (batchacc-pending-async b1)
-                                     (batchacc-next-async-id b1) "" nil nil))
-                (rt1 (upd-rt rt committed-snapshot snap committed-view-epoch vep
-                             turn-state (TURN-PATCH-PENDING) pending-token tok staged (res/Some st)))
-                (env (make-patchenvelope tok (appruntime-committed-code-epoch rt)
-                                         (batchacc-mgen b1) pbytes pkt
-                                         nil nil (reverse (batchacc-scroll-acks b1)))))
-           (res/Some (res/Ok (cons rt1 env))))))))
-
-  ;; Find the sole AM_VIEW_SCROLL_VIEW in mn's subtree; returns count=2 on >1 or any node carrying has-new-jump (O(1) stack).
-  (def- find-sole-scrollview-node ((mn rec/MountedNode) (cnt i64) (found (res/Option rec/MountedNode)))
-    -> (pair i64 (res/Option rec/MountedNode))
-    (find-sole-kind-loop (list mn) nil (p/AM-VIEW-SCROLL-VIEW) cnt found))
-
-  ;; Shallow path-copy updating only node-id nid's ScrollViewInfo inside a committed MountedNode tree (O(1) stack).
-  (def- replace-scroll-info-node ((mn rec/MountedNode) (nid i64) (nsi lay/ScrollViewInfo)) -> rec/MountedNode
-    (replace-mounted-walk mn nil nid (res/None) (res/Some nsi) nil))
-
   ;; True iff every committed ListRtState has zero velocity bucket (so skipping LazyList layout preserves overscan).
   (def- all-list-vel-zero? ((ls (list ListRtState))) -> bool
     (cond
@@ -1066,131 +950,138 @@
       ((not (= (listrtstate-last-win-vel-bucket (car ls)) 0)) nil)
       (t (all-list-vel-zero? (cdr ls)))))
 
-  ;; Pure-Alien 120 Hz intra-frame AM_VIEW_SCROLL_VIEW scroll fast path mirroring C11 am_runtime.c:
-  ;; skips view(), layout, and reconcile when an unbound ScrollView scroll leaves state/viewport unchanged,
-  ;; emitting the exact 20-byte 0-op AMBP header and shallow-updating ScrollViewInfo + ScrollViewState.
-  (def- (try-fast-scroll-view s) ((rt (AppRuntime s)) (b1 (BatchAcc s))
-                                  (req-reset bool) (has-committed bool) (has-vp bool))
-    -> (res/Option (res/Result (pair (AppRuntime s) PatchEnvelope) i64))
-    (let ((snap (appruntime-committed-snapshot rt))
-          (fseq1 (fx+ (appruntime-committed-frame-seq rt) 1)))
-      (if (or (not has-committed) req-reset has-vp (appruntime-force-full-reset rt)
-              (batchacc-state-changed b1) (not (null (batchacc-scroll-acks b1)))
-              (not (null (batchacc-text-edits b1))) (not (null (batchacc-emitted-effects b1)))
-              (not (null (batchacc-consumed-async b1)))
-              (not (null (rec/treesnapshot-present-stack snap)))
-              (not (= (len (batchacc-scroll-states b1)) 1))
-              (not (all-list-vel-zero? (appruntime-list-states rt)))
-              (>= fseq1 (p/AM-ROLLOVER-LIMIT))
-              (>= (rec/treesnapshot-next-node-id snap) (p/AM-ROLLOVER-LIMIT))
-              (>= (appruntime-next-view-epoch rt) (p/AM-ROLLOVER-LIMIT))
-              (not (= (batchacc-mgen b1) (appruntime-committed-measure-env-gen rt))))
-        (res/None)
-        (match (rec/treesnapshot-root snap)
-          ((res/None) (res/None))
-          ((res/Some root-mn)
-           (let ((sole (find-sole-scrollview-node root-mn 0 (res/None))))
-             (if (not (= (car sole) 1))
-               (res/None)
-               (match (cdr sole)
-                 ((res/None) (res/None))
-                 ((res/Some mn)
-                  (match (rec/mountednode-scroll-info mn)
-                    ((res/None) (res/None))
-                    ((res/Some si)
-                     (let* ((sv-st (car (batchacc-scroll-states b1)))
-                            (mkey (rec/mountednode-key mn)))
-                       (if (or (not (= (lay/scrollviewstate-key sv-st) mkey))
-                               (not (= (lay/scrollviewstate-committed-jump-seq sv-st)
-                                       (lay/scrollviewinfo-jump-seq si))))
-                         (res/None)
-                         (let* ((vep (appruntime-committed-view-epoch rt))
-                                (pkt (cod/make-ambppacket 0 vep fseq1 nil)))
-                           (match (cod/encode-ambp-profile (appruntime-profile rt) pkt)
-                             ((res/Err _) (res/None))
-                             ((res/Ok pbytes)
-                              (let* ((ch (lay/scrollviewinfo-content-h-q4 si))
-                                     (fh (lay/frame-h-q4 (rec/mountednode-frame mn)))
-                                     (mx (if (> ch fh) (fx- ch fh) 0))
-                                     (clamped (p/am-clamp-i64 (lay/scrollviewstate-effective-scroll-y-q4 sv-st) 0 mx))
-                                     (jseq (lay/scrollviewinfo-jump-seq si))
-                                     (nsi (lay/make-scrollviewinfo ch clamped jseq nil
-                                                                   (lay/scrollviewinfo-jump-target-y-q4 si)))
-                                     (nroot (replace-scroll-info-node root-mn (rec/mountednode-node-id mn) nsi))
-                                     (nsnap (rec/make-treesnapshot (res/Some nroot) nil
-                                                                   (rec/treesnapshot-next-node-id snap)
-                                                                   vep fseq1 (batchacc-mgen b1)))
-                                     (sv1 (list (lay/make-scrollviewstate mkey clamped jseq)))
-                                     (tok (fx+ (appruntime-pending-token rt) 1))
-                                     (st (make-stagedturn (batchacc-state b1) nil nsnap t
-                                                          vep (appruntime-committed-code-epoch rt) fseq1
-                                                          (batchacc-mgen b1) (batchacc-scale-q4 b1)
-                                                          (batchacc-vp-w-q4 b1) (batchacc-vp-h-q4 b1)
-                                                          (batchacc-insets b1) (appruntime-list-states rt)
-                                                          sv1 (batchacc-pending-async b1)
-                                                          (batchacc-next-async-id b1) "" nil nil))
-                                     (rt1 (upd-rt rt committed-snapshot snap committed-view-epoch vep
-                                                  turn-state (TURN-PATCH-PENDING) pending-token tok staged (res/Some st)))
-                                     (env (make-patchenvelope tok (appruntime-committed-code-epoch rt)
-                                                              (batchacc-mgen b1) pbytes pkt
-                                                              nil nil nil)))
-                                (res/Some (res/Ok (cons rt1 env))))))))))))))))))))
+  ;; Stage an incremental turn of ops whose tree is the committed one under main root nroot, skipping view(), layout,
+  ;; and reconcile. Returns nil if AMBP encoding declines.
+  (def- (stage-shallow s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (nroot (res/Option rec/MountedNode))
+                           (ops (list cod/BpOp)) (ls (list ListRtState)) (ss (list lay/ScrollViewState)))
+    -> (? (res/Result (pair (AppRuntime s) PatchEnvelope) i64))
+    (let* ((snap (appruntime-committed-snapshot rt))
+           (vep (appruntime-committed-view-epoch rt))
+           (fseq1 (fx+ (appruntime-committed-frame-seq rt) 1))
+           (pkt (cod/make-ambppacket 0 vep fseq1 ops)))
+      (match (cod/encode-ambp-profile (appruntime-profile rt) pkt)
+        ((res/Err _) nil)
+        ((res/Ok pbytes)
+         (stage-turn rt b1
+                     (rec/make-reconcileoutput
+                       (rec/make-treesnapshot nroot (rec/treesnapshot-present-stack snap)
+                                              (rec/treesnapshot-next-node-id snap) vep fseq1 (batchacc-mgen b1))
+                       pkt pbytes nil (appruntime-next-view-epoch rt))
+                     ls ss (appruntime-tree-current rt))))))
 
-  ;; Pure-Alien intra-window single-LazyList scroll fast path mirroring C11 am_runtime.c:
-  ;; skips view(), render-row(), layout, and reconcile when an unbound scroll keeps the
-  ;; materialized window [first_idx, end_idx) unchanged. Returns None to fall back cleanly.
-  (def- (try-fast-intra-scroll s) ((rt (AppRuntime s)) (b1 (BatchAcc s))
-                                   (req-reset bool) (has-committed bool) (has-vp bool))
-    -> (res/Option (res/Result (pair (AppRuntime s) PatchEnvelope) i64))
-    (let ((snap (appruntime-committed-snapshot rt))
-          (fseq1 (fx+ (appruntime-committed-frame-seq rt) 1)))
-      (if (or (not has-committed) req-reset has-vp (appruntime-force-full-reset rt)
-              (batchacc-state-changed b1) (null (batchacc-scroll-acks b1))
-              (not (null (batchacc-text-edits b1))) (not (null (batchacc-emitted-effects b1)))
-              (not (null (batchacc-consumed-async b1)))
-              (not (null (rec/treesnapshot-present-stack snap)))
-              (not (= (len (appruntime-list-states rt)) 1))
-              (not (= (len (batchacc-list-states b1)) 1))
-              (>= fseq1 (p/AM-ROLLOVER-LIMIT))
+  ;; Pure-Alien 120 Hz intra-frame AM_VIEW_SCROLL_VIEW scroll fast path mirroring C11 am_runtime.c: a scroll of the
+  ;; sole ScrollView emits the exact 20-byte 0-op AMBP header and updates only its ScrollViewInfo + ScrollViewState.
+  (def- (try-fast-scroll-view s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (root-mn rec/MountedNode)
+                                  (ns (list rec/MountedNode)))
+    -> (? (res/Result (pair (AppRuntime s) PatchEnvelope) i64))
+    (let ((mn (sole-scrollable ns (p/AM-VIEW-SCROLL-VIEW) nil)) (ss (batchacc-scroll-states b1)))
+      (if (or (null mn) (null ss) (not (null (cdr ss)))
+              (not (all-list-vel-zero? (appruntime-list-states rt))))
+        nil
+        (match (rec/mountednode-scroll-info mn)
+          ((res/None) nil)
+          ((res/Some si)
+           (let* ((st (car ss))
+                  (mkey (rec/mountednode-key mn))
+                  (jseq (lay/scrollviewinfo-jump-seq si))
+                  (ch (lay/scrollviewinfo-content-h-q4 si))
+                  (fh (lay/frame-h-q4 (rec/mountednode-frame mn)))
+                  (mx (if (> ch fh) (fx- ch fh) 0))
+                  (clamped (p/am-clamp-i64 (lay/scrollviewstate-effective-scroll-y-q4 st) 0 mx)))
+             (if (or (not (= (lay/scrollviewstate-key st) mkey))
+                     (not (= (lay/scrollviewstate-committed-jump-seq st) jseq)))
+               nil
+               (stage-shallow rt b1
+                              (res/Some (replace-mounted-walk root-mn nil nil nil (rec/mountednode-node-id mn) (res/None)
+                                          (res/Some (lay/make-scrollviewinfo ch clamped jseq nil
+                                                      (lay/scrollviewinfo-jump-target-y-q4 si))) nil))
+                              nil (appruntime-list-states rt)
+                              (list (lay/make-scrollviewstate mkey clamped jseq))))))))))
+
+  ;; Pure-Alien intra-window single-LazyList scroll fast path mirroring C11 am_runtime.c: a scroll that keeps the
+  ;; materialized window [first_idx, end_idx) emits at most one OP_LIST_WINDOW. Returns nil to fall back cleanly.
+  (def- (try-fast-intra-scroll s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (root-mn rec/MountedNode)
+                                   (ns (list rec/MountedNode)))
+    -> (? (res/Result (pair (AppRuntime s) PatchEnvelope) i64))
+    (let ((mn (sole-scrollable ns (p/AM-VIEW-LAZY-LIST) nil))
+          (ols (appruntime-list-states rt)) (nls (batchacc-list-states b1)))
+      (if (or (null mn) (null ols) (not (null (cdr ols))) (null nls) (not (null (cdr nls))))
+        nil
+        (match (rec/mountednode-list-window mn)
+          ((res/None) nil)
+          ((res/Some lw)
+           (let* ((nid (rec/mountednode-node-id mn))
+                  (lid (lay/listwindowinfo-list-id lw))
+                  (new-lst (car nls))
+                  (sseq (listrtstate-last-sample-seq new-lst))
+                  (nvb (fx/ (abs-i64 (listrtstate-velocity-q4 new-lst)) 256))
+                  (eff (listrtstate-effective-scroll-y-q4 new-lst))
+                  (mx (lay/listwindowinfo-max-scroll lw))
+                  (clamped (p/am-clamp-i64 eff 0 mx))
+                  (old-c (lay/listwindowinfo-restore-scroll-y-q4 lw))
+                  (bumped (< clamped eff))
+                  (old-gen (lay/listwindowinfo-scroll-gen lw))
+                  (next-gen (if bumped (fx+ old-gen 1) old-gen))
+                  (total (lay/listwindowinfo-total-items lw))
+                  (ih (lay/listwindowinfo-item-h-q4 lw)))
+             (if (or (not (= lid (listrtstate-list-id (car ols))))
+                     (not (= lid (listrtstate-list-id new-lst)))
+                     (>= sseq (p/AM-ROLLOVER-LIMIT))
+                     (>= next-gen (p/AM-ROLLOVER-LIMIT))
+                     (not (= nvb (listrtstate-last-win-vel-bucket (car ols))))
+                     (not (same-vis-span? total (lay/frame-h-q4 (rec/mountednode-frame mn)) ih old-c clamped)))
+               nil
+               (let ((fi (lay/listwindowinfo-first-idx lw)) (ei (lay/listwindowinfo-end-idx lw))
+                     (ch (lay/listwindowinfo-content-h-q4 lw)) (oy (lay/listwindowinfo-window-origin-y-q4 lw))
+                     (jseq (lay/listwindowinfo-jump-seq lw)))
+                 (stage-shallow rt b1
+                                (res/Some (replace-mounted-walk root-mn nil nil nil nid
+                                            (res/Some (lay/make-listwindowinfo lid total fi ei ih ch oy clamped next-gen
+                                                        jseq mx nil (lay/listwindowinfo-jump-target-y-q4 lw)))
+                                            (res/None) nil))
+                                (if (and (= clamped old-c) (not bumped))
+                                  nil
+                                  (list (cod/BpListWindow nid lid total fi ei ih ch oy clamped next-gen jseq)))
+                                (list (make-listrtstate lid clamped 0 mx jseq next-gen (if bumped 0 sseq) nvb))
+                                (batchacc-scroll-states b1))))))))))
+
+  ;; Stage a turn that leaves the view unchanged without running view(), layout, or reconcile, else nil. The committed
+  ;; tree stands when no event reached update() or moved the viewport, or when it is tree-current and update() returned
+  ;; the identical state under the same geometry; then only a scroll offset can differ. State identity (eq) is O(1) and
+  ;; conservative: an equal copy just takes the full path.
+  (def- (try-fast-turn s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (has-vp bool) (has-scroll bool))
+    -> (? (res/Result (pair (AppRuntime s) PatchEnvelope) i64))
+    (let* ((snap (appruntime-committed-snapshot rt))
+           (cur (appruntime-tree-current rt))
+           (ran (or (batchacc-state-changed b1) has-vp))
+           (ls (appruntime-list-states rt))
+           (ss (appruntime-scroll-states rt)))
+      (if (or (appruntime-force-full-reset rt) (not (null (batchacc-text-edits b1)))
+              (and (not cur) (or ran (not has-scroll)))
+              (and ran (not (and (eq (batchacc-state b1) (appruntime-state rt))
+                                 (= (batchacc-scale-q4 b1) (appruntime-display-scale-q4 rt))
+                                 (= (batchacc-vp-w-q4 b1) (appruntime-vp-w-q4 rt))
+                                 (= (batchacc-vp-h-q4 b1) (appruntime-vp-h-q4 rt))
+                                 (insets-eq? (batchacc-insets b1) (appruntime-insets rt)))))
+              (>= (fx+ (appruntime-committed-frame-seq rt) 1) (p/AM-ROLLOVER-LIMIT))
               (>= (rec/treesnapshot-next-node-id snap) (p/AM-ROLLOVER-LIMIT))
               (>= (appruntime-next-view-epoch rt) (p/AM-ROLLOVER-LIMIT))
               (not (= (batchacc-mgen b1) (appruntime-committed-measure-env-gen rt))))
-        (res/None)
-        (match (rec/treesnapshot-root snap)
-          ((res/None) (res/None))
-          ((res/Some root-mn)
-           (let ((sole (find-sole-lazy-node root-mn 0 (res/None))))
-             (if (not (= (car sole) 1))
-               (res/None)
-               (match (cdr sole)
-                 ((res/None) (res/None))
-                 ((res/Some mn)
-                  (match (rec/mountednode-list-window mn)
-                    ((res/None) (res/None))
-                    ((res/Some lw)
-                     (let* ((lid (lay/listwindowinfo-list-id lw))
-                            (old-lst (car (appruntime-list-states rt)))
-                            (new-lst (car (batchacc-list-states b1)))
-                            (sseq (listrtstate-last-sample-seq new-lst))
-                            (nvb (fx/ (abs-i64 (listrtstate-velocity-q4 new-lst)) 256))
-                            (eff (listrtstate-effective-scroll-y-q4 new-lst))
-                            (mx (lay/listwindowinfo-max-scroll lw))
-                            (clamped (p/am-clamp-i64 eff 0 mx))
-                            (bumped (< clamped eff))
-                            (next-gen (if bumped (fx+ (lay/listwindowinfo-scroll-gen lw) 1)
-                                        (lay/listwindowinfo-scroll-gen lw)))
-                            (h (lay/frame-h-q4 (rec/mountednode-frame mn))))
-                       (if (or (not (= lid (listrtstate-list-id old-lst)))
-                               (not (= lid (listrtstate-list-id new-lst)))
-                               (>= sseq (p/AM-ROLLOVER-LIMIT))
-                               (>= next-gen (p/AM-ROLLOVER-LIMIT))
-                               (not (= nvb (listrtstate-last-win-vel-bucket old-lst)))
-                               (not (same-vis-span? (lay/listwindowinfo-total-items lw) h
-                                                    (lay/listwindowinfo-item-h-q4 lw)
-                                                    (lay/listwindowinfo-restore-scroll-y-q4 lw) clamped)))
-                         (res/None)
-                         (stage-fast-intra-scroll rt b1 snap root-mn mn lw
-                                                  clamped next-gen bumped sseq nvb))))))))))))))
+        nil
+        (let* ((ns (if (and (null ls) (null ss)) nil (rev-scrollables (snap-roots snap) nil nil)))
+               (same-ss (equal (batchacc-scroll-states b1) ss))
+               (acked (not (null (batchacc-scroll-acks b1))))
+               (scrolled
+                 (match (rec/treesnapshot-root snap)
+                   ((res/None) nil)
+                   ((res/Some root-mn)
+                    (cond
+                      ((or (not has-scroll) (not (null (rec/treesnapshot-present-stack snap)))) nil)
+                      (acked (if (and same-ss (or (not ran) (null ss))) (try-fast-intra-scroll rt b1 root-mn ns) nil))
+                      (t (try-fast-scroll-view rt b1 root-mn ns)))))))
+          (if (and (null scrolled) cur same-ss (not acked) (settled? ns ls ss))
+            (stage-shallow rt b1 (rec/treesnapshot-root snap) nil ls ss)
+            scrolled)))))
 
   ;; Run view -> offered-rect layout -> reconcile -> AMEF encode -> PatchEnvelope for a staged BatchAcc.
   (def- (finish-step-turn s) ((rt (AppRuntime s)) (b1 (BatchAcc s)) (req-reset bool) (has-committed bool))
@@ -1222,58 +1113,18 @@
            (match (layout-pres-entries vt (ui/viewtree-present-stack vt) vp-h rx ry rw rh lctx nil)
              ((res/Err e) (res/Err e))
              ((res/Ok lpres)
-              (match (rec/reconcile-admitted-trees-profile (appruntime-profile rt)
-                                                           (appruntime-committed-snapshot rt)
-                                                           lroot lpres force-rst
-                                                           (appruntime-next-view-epoch rt)
-                                                           (batchacc-mgen b1)
-                                                           (batchacc-text-edits b1))
-                ((res/Err e) (res/Err e))
-                ((res/Ok rout)
-                 (let ((eff-recs (reverse (batchacc-emitted-effects b1))))
-                   (match (if (null eff-recs)
-                            (res/Ok "")
-                            (cod/encode-amef-profile (appruntime-profile rt)
-                                                     (cod/make-amefpacket
-                                                       (appruntime-committed-code-epoch rt)
-                                                       eff-recs)))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok eff-bytes)
-                      (let* ((tok (fx+ (appruntime-pending-token rt) 1))
-                             (nsnap (rec/reconcileoutput-snapshot rout))
-                             (used-rst (rec/reconcileoutput-used-full-reset rout))
-                             (sl1 (if (and (not has-sl) (null (rec/treesnapshot-present-stack nsnap)))
-                                    (cons nil nil)
-                                    (let ((sl0 (match (rec/treesnapshot-root nsnap)
-                                                 ((res/None) (cons nil nil))
-                                                 ((res/Some rn) (collect-scroll-and-list-node rn (batchacc-list-states b1) used-rst (cons nil nil))))))
-                                      (collect-scroll-and-list-pres (rec/treesnapshot-present-stack nsnap)
-                                                                    (batchacc-list-states b1) used-rst sl0))))
-                             (lrt1 (car sl1))
-                             (sv1 (cdr sl1))
-                             (st (make-stagedturn ns (batchacc-state-changed b1)
-                                                  nsnap t
-                                                  (rec/treesnapshot-view-epoch nsnap)
-                                                  (appruntime-committed-code-epoch rt)
-                                                  (rec/treesnapshot-frame-seq nsnap)
-                                                  (batchacc-mgen b1)
-                                                  (batchacc-scale-q4 b1) vp-w vp-h (batchacc-insets b1)
-                                                  lrt1 sv1
-                                                  (batchacc-pending-async b1)
-                                                  (batchacc-next-async-id b1)
-                                                  eff-bytes (not (null eff-recs))
-                                                  used-rst))
-                             (rt1 (upd-rt rt spec spec next-view-epoch (rec/reconcileoutput-next-view-epoch rout)
-                                          turn-state (TURN-PATCH-PENDING) pending-token tok staged (res/Some st)))
-                             (env (make-patchenvelope tok
-                                                      (appruntime-committed-code-epoch rt)
-                                                      (batchacc-mgen b1)
-                                                      (rec/reconcileoutput-bytes rout)
-                                                      (rec/reconcileoutput-packet rout)
-                                                      (reverse (batchacc-consumed-async b1))
-                                                      (reverse (batchacc-text-revs-ack b1))
-                                                      (reverse (batchacc-scroll-acks b1)))))
-                        (res/Ok (cons rt1 env)))))))))))))))
+              (let-result ((rout (rec/reconcile-admitted-trees-profile (appruntime-profile rt)
+                                                                       (appruntime-committed-snapshot rt)
+                                                                       lroot lpres force-rst
+                                                                       (appruntime-next-view-epoch rt)
+                                                                       (batchacc-mgen b1)
+                                                                       (batchacc-text-edits b1))))
+                (let* ((nsnap (rec/reconcileoutput-snapshot rout))
+                       (sl1 (if (and (not has-sl) (null (rec/treesnapshot-present-stack nsnap)))
+                              (cons nil nil)
+                              (snap-scroll-states nsnap (batchacc-list-states b1)
+                                                  (rec/reconcileoutput-used-full-reset rout)))))
+                  (stage-turn rt b1 rout (car sl1) (cdr sl1) t))))))))))
 
   ;; Execute one transactional app step from an encoded AMEV v1 batch buffer.
   (def (app-step s) ((rt (AppRuntime s)) (amev-bytes str)) -> (res/Result (pair (AppRuntime s) PatchEnvelope) i64)
@@ -1316,32 +1167,14 @@
               (app-emit-recovery-reset rt))
              (t
               (let* ((allow-ui (or in-sync (not has-committed)))
-                     (b0 (make-batchacc (appruntime-state rt) nil
-                                        (appruntime-display-scale-q4 rt)
-                                        (appruntime-vp-w-q4 rt)
-                                        (appruntime-vp-h-q4 rt)
-                                        (appruntime-insets rt)
-                                        (appruntime-committed-measure-env-gen rt)
-                                        (appruntime-list-states rt)
-                                        (appruntime-scroll-states rt)
-                                        nil nil nil nil
-                                        (appruntime-pending-async rt) nil
-                                        (appruntime-next-async-id rt) nil))
+                     (b0 (turn-acc rt))
                      (bres (if pair-req
                              (process-insets-pair rt (car evs) (car (cdr evs)) has-committed b0)
                              (process-events-loop rt evs allow-ui b0))))
                 (let-result ((b1 bres))
-                  (match (cond
-                           (pair-req (res/None))
-                           ((not (null (batchacc-scroll-acks b1)))
-                            (if (equal (batchacc-scroll-states b1) (appruntime-scroll-states rt))
-                              (try-fast-intra-scroll rt b1 req-reset has-committed has-vp)
-                              (res/None)))
-                           ((has-event-kind? evs (p/AM-EV-SCROLL))
-                            (try-fast-scroll-view rt b1 req-reset has-committed has-vp))
-                           (t (res/None)))
-                    ((res/Some fast-res) fast-res)
-                    ((res/None) (finish-step-turn rt b1 req-reset has-committed))))))))))))
+                  (let ((fast (if (or req-reset (not has-committed)) nil
+                                (try-fast-turn rt b1 has-vp (has-event-kind? evs (p/AM-EV-SCROLL))))))
+                    (if (null fast) (finish-step-turn rt b1 req-reset has-committed) fast)))))))))))
 
   ;; Commit staged turn atomically in O(1), publishing state, snapshot, epochs, and effects.
   (def (app-commit s) ((rt (AppRuntime s)) (token i64)) -> (res/Result (AppRuntime s) i64)
@@ -1350,24 +1183,7 @@
       (res/Err (p/AM-ERR-INVALID))
       (match (appruntime-staged rt)
         ((res/None) (res/Err (p/AM-ERR-INVALID)))
-        ((res/Some st)
-         (let ((nstate (if (stagedturn-state-changed st) (stagedturn-state st) (appruntime-state rt)))
-               (nsnap (if (stagedturn-tree-changed st) (stagedturn-snapshot st) (appruntime-committed-snapshot rt)))
-               (nvep (if (stagedturn-tree-changed st) (stagedturn-view-epoch st) (appruntime-committed-view-epoch rt)))
-               (nfseq (if (stagedturn-tree-changed st) (stagedturn-frame-seq st) (appruntime-committed-frame-seq rt)))
-               (nmgen (if (stagedturn-tree-changed st) (stagedturn-measure-env-gen st) (appruntime-committed-measure-env-gen rt)))
-               (nforce (if (stagedturn-clear-force-reset st) nil (appruntime-force-full-reset rt))))
-           (res/Ok (upd-rt rt state nstate committed-snapshot nsnap committed-view-epoch nvep
-                           committed-code-epoch (stagedturn-code-epoch st)
-                           committed-frame-seq nfseq committed-measure-env-gen nmgen
-                           display-scale-q4 (stagedturn-display-scale-q4 st)
-                           vp-w-q4 (stagedturn-vp-w-q4 st) vp-h-q4 (stagedturn-vp-h-q4 st)
-                           insets (stagedturn-insets st) turn-state (TURN-IDLE)
-                           force-full-reset nforce unacked-effects (stagedturn-has-effects st)
-                           committed-effects-bytes (stagedturn-effects-bytes st)
-                           list-states (stagedturn-list-states st) scroll-states (stagedturn-scroll-states st)
-                           pending-async (stagedturn-pending-async st)
-                           next-async-id (stagedturn-next-async-id st) staged (res/None))))))))
+        ((res/Some nrt) (res/Ok nrt)))))
 
   ;; Abort a pending turn (MEASURE_PENDING or PATCH_PENDING) without publishing staged state.
   (def (app-abort s) ((rt (AppRuntime s)) (token i64) (reason i64)) -> (res/Result (AppRuntime s) i64)
