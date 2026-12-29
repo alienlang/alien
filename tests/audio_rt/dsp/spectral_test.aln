@@ -1,5 +1,7 @@
 ;;; Wave 4 spectral verification: FFT parity and round-trip, STFT overlap-add, partitioned reverb, log-mel, Freeverb and the music chain.
 (import audio_rt.nodes_fft :as nfft)
+(import ml.math_pure :as mp)
+(import audio_rt_ref_helpers :only (near-abs))
 (import audio_rt.nodes_spectral :as nsp)
 (import audio_rt_test_helpers :only (first-fail))
 (import dsp.sample_helpers :only (finite-p))
@@ -29,7 +31,30 @@
          (null (nfft/emit-fft-stages 0 nil nil "r" "i" "t"))
          (null (nfft/emit-fft-scale 0 "r" "i")))))
 
+;; Independent xorshift32 vectors pin the stereo seeds; sample zero is the direct impulse.
+(def- room-samples-ok ((l f64-vec) (r f64-vec) (sr f64) (left (list i64)) (right (list i64)) (i i64)) -> bool
+  (if (null left) t
+    (let* ((env (mp/exp (f64/ (f64* -6.907755278982137 (f64 i)) sr)))
+           (a (f64* 0.04 (f64* env (f64- (f64/ (f64 (car left)) 2147483648.0) 1.0))))
+           (b (f64* 0.04 (f64* env (f64- (f64/ (f64 (car right)) 2147483648.0) 1.0)))))
+      (and (near-abs (f64-vec-ref l i) a 0.000000000001)
+           (near-abs (f64-vec-ref r i) b 0.000000000001)
+           (room-samples-ok l r sr (cdr left) (cdr right) (fx+ i 1))))))
+;; Invalid rates use 48000 Hz exactly, not just a finite substitute.
+(def- room-rate-ok ((requested f64) (sr f64)) -> bool
+  (let ((h (nsp/make-synth-room-ir 8 requested)))
+    (and (fx= (f64-vec-len (car h)) 8) (fx= (f64-vec-len (cdr h)) 8)
+         (f64= (f64-vec-ref (car h) 0) 0.5) (f64= (f64-vec-ref (cdr h) 0) 0.5)
+         (room-samples-ok (car h) (cdr h) sr
+           (list 2497366906 2064144800 2008045182 3532304609 374114282 1350636274 691148861)
+           (list 3338572493 2151689054 543068331 3141187662 1783809207 1782810485 1325952579) 1))))
+;; Check exponential decay and decorrelation at two rates and every invalid-rate class.
+(def- t-room-ir () -> bool
+  (and (room-rate-ok 48000.0 48000.0) (room-rate-ok 8000.0 8000.0)
+       (room-rate-ok 0.0 48000.0) (room-rate-ok -1.0 48000.0)
+       (room-rate-ok (f64/ 0.0 0.0) 48000.0) (room-rate-ok (f64/ 1.0 0.0) 48000.0)))
+
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-fft-all-sizes) (t-stft-ola) (t-w4-conv-reverb) (t-logmel) (t-freeverb-and-w10a)
-                    (t-spectral-hostile-bounds) (t-stft-stream-bits)) 1))
+                    (t-spectral-hostile-bounds) (t-stft-stream-bits) (t-room-ir)) 1))

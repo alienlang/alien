@@ -6,7 +6,7 @@
 (import audio_rt_test_helpers :only (first-fail rep-f))
 (import compiler.backend_helpers :only (check-backends))
 (import dsp.sample_helpers :only (sample-energy sample-list finite-p))
-(import audio_rt_ref_helpers :only (start channel first-sample repeat-block profile-cases))
+(import audio_rt_ref_helpers :only (start channel first-sample repeat-block profile-cases region))
 ;; The undelayed far-end waveform is also the source of the mic echo.
 (def- far-sample ((k i64)) -> f64
   (let ((t0 (f64/ (f64 k) 16000.0)))
@@ -75,7 +75,18 @@
          (nsp (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "agc_nspec")))
     (and (not (null nsp)) (all-finite-vf-p nsp 0)
          (finite-nonzero-p (channel o3 0) nil))))
+;; A loud frame must reduce adaptive gain by at most 0.03 dB per 10 ms, independently of limiter output.
+(def- agc-slew ((rate i64) (fused bool)) -> bool
+  (let* ((p (kw5/agc2-standalone rate fused)) (st (start p rate)) (n (fx/ rate 100))
+         (o (sc/sched-process p st (list (rep-f n 0.8 nil) (rep-f n 1.0 nil)) n))
+         (before (f64-vec-ref (region st "agc_f") 5))
+         (after (f64-vec-ref (region (sc/schedout-state o) "agc_f") 5))
+         (drop (f64- before after)))
+    (and (fx= (sc/schedout-status o) (sc/ADSP-OK)) (f64> drop 0.0299) (f64< drop 0.030001))))
+;; The slew limit is physical, not a backend parity property, and is rate independent.
+(def- t-agc-slew () -> bool
+  (and (agc-slew 16000 t) (agc-slew 16000 nil) (agc-slew 32000 t) (agc-slew 48000 nil)))
 ;; Main entry point.
 (def main () -> i64
   (first-fail (list (t-agc2-backends) (t-aec-backends-and-erle) (t-w10b-backends)
-                    (t-agc2-overflow-recovery)) 1))
+                    (t-agc2-overflow-recovery) (t-agc-slew)) 1))
